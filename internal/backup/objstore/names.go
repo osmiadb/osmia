@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
@@ -37,9 +38,9 @@ type durableNames struct {
 	mu sync.Mutex
 	// settled holds the directories in which every name is durable. A change
 	// removes its directory first, and only a sync that succeeded puts it
-	// back when it was there before. The directory shards/<id>/bases stands
-	// for itself and for the directory of each base in it, so settled holds a
-	// fixed number of directories for each shard.
+	// back when it was there before. Top-level and shared log/commit
+	// directories are never cached here because another process may write to
+	// them concurrently.
 	settled map[string]struct{}
 }
 
@@ -79,9 +80,11 @@ func (n *durableNames) link(oldname, newname string) error {
 // settles that directory while holding mu and returns nil; a settle error is
 // mapped via mapSyncErr rather than ErrNotFound.
 //
-// When the directory of name is a direct child of a tracked syncChildren
-// directory, remove deletes that directory if it is empty and syncs its
-// parent, all while holding mu and only after the unlink inside it is durable.
+// When the directory of name is a base file shard directory under
+// h/<dest>/<hist>/f/<boot>/<shard>, remove deletes that directory if it is
+// empty (dropping its entry from settled) and then deletes the parent <boot>
+// directory if it is empty too, all while holding mu and only after the unlink
+// inside the child directory is durable.
 func (n *durableNames) remove(name string) error {
 	dir := path.Dir(name)
 	n.mu.Lock()
@@ -90,30 +93,45 @@ func (n *durableNames) remove(name string) error {
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return err
 	}
-	if entry, ok := lookupTrackedDir(dir); ok && entry.syncChildren && path.Dir(dir) == entry.dir {
-		return n.removeEmptyDirLocked(dir, entry.dir)
+	if _, isBaseShard := baseFileShardDir(dir); isBaseShard {
+		bootDir := path.Dir(dir)
+		filesDir := path.Dir(bootDir)
+		removed, rerr := n.removeEmptyDirLocked(dir, bootDir)
+		if rerr != nil {
+			return rerr
+		}
+		if removed {
+			delete(n.settled, dir)
+			if _, rerr := n.removeEmptyDirLocked(bootDir, filesDir); rerr != nil {
+				return rerr
+			}
+		}
 	}
 	return nil
 }
 
 // removeEmptyDirLocked removes dir when it exists and is empty, and syncs
 // parent. Callers must hold mu and ensure any removal inside dir is durable.
-func (n *durableNames) removeEmptyDirLocked(dir, parent string) error {
+// It reports whether dir was removed.
+func (n *durableNames) removeEmptyDirLocked(dir, parent string) (bool, error) {
 	entries, err := n.root.List(dir)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil
+		if serr := n.settleLocked(parent); serr != nil {
+			return false, mapSyncErr(serr)
+		}
+		return true, nil
 	}
 	if err != nil {
-		return mapFileErr(err)
+		return false, mapFileErr(err)
 	}
 	if len(entries) > 0 {
-		return nil
+		return false, nil
 	}
 	err = n.changeOrSettleLocked(parent, fs.ErrNotExist, func() error { return n.root.Remove(dir) })
 	if errors.Is(err, ErrNotFound) {
-		return nil
+		return true, nil
 	}
-	return err
+	return err == nil, err
 }
 
 // takeSettledLocked removes the tracked entry for cleaned from settled before
@@ -193,19 +211,20 @@ func (n *durableNames) settleLocked(dir string) error {
 	if _, ok := n.settled[entry.dir]; ok {
 		return nil
 	}
-	if err := n.syncIfExists(entry.dir); err != nil {
-		return err
-	}
-	if entry.syncChildren {
-		children, err := n.root.List(entry.dir)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := n.root.SyncDir(entry.dir); err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
-		for _, child := range children {
-			if err := n.syncIfExists(path.Join(entry.dir, child)); err != nil {
-				return err
+		if _, isBaseShard := baseFileShardDir(entry.dir); isBaseShard {
+			bootDir := path.Dir(entry.dir)
+			if berr := n.root.SyncDir(bootDir); berr != nil {
+				if !errors.Is(berr, fs.ErrNotExist) {
+					return berr
+				}
+				return n.syncIfExists(path.Dir(bootDir))
 			}
 		}
+		return nil
 	}
 	n.settled[entry.dir] = struct{}{}
 	return nil
@@ -260,36 +279,41 @@ func (n *durableNames) ensureDirLocked(dir string) error {
 }
 
 type trackedEntry struct {
-	dir          string
-	syncChildren bool
+	dir string
 }
 
 // lookupTrackedDir returns the entry of settled that stands for dir, and
-// reports whether settled tracks an entry for dir. Directories of unfinished
-// uploads are not tracked.
+// reports whether settled tracks an entry for dir. The top directory ("."),
+// log/, h/, h/<dest>/, and commit directories are intentionally untracked
+// because another process can write to them concurrently. Directories of
+// unfinished uploads are not tracked.
 func lookupTrackedDir(dir string) (trackedEntry, bool) {
 	cleaned := path.Clean(dir)
-	switch cleaned {
-	case ".", watermarksDirName, shardsDirName:
+	if _, ok := baseFileShardDir(cleaned); ok {
 		return trackedEntry{dir: cleaned}, true
 	}
-	shard, ok := strings.CutPrefix(cleaned, shardsDirName+"/")
+	rest, ok := strings.CutPrefix(cleaned, backupfmt.HistoriesPrefix)
 	if !ok {
 		return trackedEntry{}, false
 	}
-	id, sub, ok := strings.Cut(shard, "/")
-	if !ok {
-		return trackedEntry{dir: cleaned}, true
-	}
-	kind, _, below := strings.Cut(sub, "/")
-	switch {
-	case kind == basesDirName:
-		return trackedEntry{
-			dir:          path.Join(shardsDirName, id, basesDirName),
-			syncChildren: true,
-		}, true
-	case !below && (kind == objectsDirName || kind == walDirName):
+	// Match h/<dest>/<hist>/main/w.
+	segs := strings.Split(rest, "/")
+	if len(segs) == 4 && segs[2] == "main" && segs[3] == "w" {
 		return trackedEntry{dir: cleaned}, true
 	}
 	return trackedEntry{}, false
+}
+
+// baseFileShardDir reports whether cleaned has the shape
+// h/<dest>/<hist>/f/<boot>/<shard>.
+func baseFileShardDir(cleaned string) (string, bool) {
+	rest, ok := strings.CutPrefix(cleaned, backupfmt.HistoriesPrefix)
+	if !ok {
+		return "", false
+	}
+	segs := strings.Split(rest, "/")
+	if len(segs) != 5 || segs[2] != "f" || segs[0] == "" || segs[1] == "" || segs[3] == "" || segs[4] == "" {
+		return "", false
+	}
+	return cleaned, true
 }

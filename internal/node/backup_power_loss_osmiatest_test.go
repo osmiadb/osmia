@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"maps"
 	"slices"
 	"strings"
@@ -21,6 +20,7 @@ import (
 	"github.com/osmiadb/osmia/internal/backup/objstore"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -29,10 +29,8 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
-// basePeriod is a time after which a new base of each shard is due.
 const basePeriod = 157 * time.Hour
 
-// backupDisk holds the data directory of a node and its file:// destination.
 type backupDisk struct {
 	rec    *vfs.Recording
 	clk    *clock.Virtual
@@ -46,7 +44,6 @@ func newBackupDisk(t *testing.T) *backupDisk {
 	if err := disk.Mkdir("/backup"); err != nil {
 		t.Fatal(err)
 	}
-	// One Data Shard keeps the number of the syncs small, and of the runs.
 	shards, err := shardmap.Marshal(shardmap.Map{Epoch: 1, Ranges: []shardmap.BucketRange{
 		{Start: 0, End: keyspace.BucketCount, ShardID: shardmap.DataShardID(1)},
 	}})
@@ -56,21 +53,20 @@ func newBackupDisk(t *testing.T) *backupDisk {
 	return &backupDisk{rec: vfs.NewRecording(disk), clk: clock.NewVirtual(clock.Real{}), shards: shards}
 }
 
-// run runs a node until its work ends. inject sees the accesses to the
-// destination only.
-func (d *backupDisk) run(t *testing.T, inject vfs.Injector, work func(p *queryprocessor.Processor, ex *background.Executor)) {
+func (d *backupDisk) run(t *testing.T, inject vfs.Injector, work func(p *queryprocessor.Processor, ex *background.Executor)) bool {
 	t.Helper()
 	store, err := objstore.Open(t.Context(), "file:///backup", objstore.Options{FS: vfs.NewFault(d.rec, inject)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	d.runNode(t, d.rec, "/data", &backup.Options{Store: store, Retention: time.Hour}, work)
+	ran := d.runNode(t, d.rec, "/data", &backup.Options{Store: store, URL: "file:///backup", Retention: time.Hour}, work)
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
+	return ran
 }
 
-func (d *backupDisk) runNode(t *testing.T, fsys vfs.FS, dir string, bo *backup.Options, work func(p *queryprocessor.Processor, ex *background.Executor)) {
+func (d *backupDisk) runNode(t *testing.T, fsys vfs.FS, dir string, bo *backup.Options, work func(p *queryprocessor.Processor, ex *background.Executor)) bool {
 	t.Helper()
 	h, _, codes := testHalter()
 	ex := backgroundtest.New(t, d.clk)
@@ -82,22 +78,25 @@ func (d *backupDisk) runNode(t *testing.T, fsys vfs.FS, dir string, bo *backup.O
 	}
 	p, err := n.Lead(t.Context())
 	if err != nil {
-		t.Fatal(errors.Join(err, n.Close(context.Background(), false)))
+		cerr := n.Close(context.Background(), false)
+		if _, ok := errors.AsType[*backup.DestinationError](err); ok && cerr == nil && d.rows == 0 {
+			return false
+		}
+		t.Fatal(errors.Join(err, cerr))
 	}
 	work(p, ex)
 	if err := n.Close(context.Background(), true); err != nil {
 		t.Fatal(err)
 	}
 	if len(*codes) != 0 {
-		t.Fatalf("the node stopped with the codes %v", *codes)
+		t.Fatalf("node stopped with codes %v", *codes)
 	}
+	return true
 }
 
-// commit runs a node that commits one more row and one more table, ships its
-// WAL, publishes the bases that are due, and deletes what no restore needs.
-func (d *backupDisk) commit(t *testing.T, inject vfs.Injector) {
+func (d *backupDisk) commit(t *testing.T, inject vfs.Injector) bool {
 	t.Helper()
-	d.run(t, inject, func(p *queryprocessor.Processor, ex *background.Executor) {
+	return d.run(t, inject, func(p *queryprocessor.Processor, ex *background.Executor) {
 		if d.rows == 0 {
 			mustRun(t, p, tenant.Key{}, "CREATE TABLE t (id INT64, PRIMARY KEY (id))")
 		}
@@ -109,7 +108,6 @@ func (d *backupDisk) commit(t *testing.T, inject vfs.Injector) {
 	})
 }
 
-// idle runs a node as commit does, without a commit.
 func (d *backupDisk) idle(t *testing.T) {
 	t.Helper()
 	d.run(t, noFault, func(_ *queryprocessor.Processor, ex *background.Executor) {
@@ -124,8 +122,6 @@ func (d *backupDisk) advance(t *testing.T, by time.Duration) {
 	}
 }
 
-// checkRestoreAfterPowerLoss loses the power of the disk, and checks that
-// each published base is whole, and that a restore has every row.
 func (d *backupDisk) checkRestoreAfterPowerLoss(t *testing.T) {
 	t.Helper()
 	disk, err := d.rec.Crash(len(d.rec.Ops()), vfs.LoseUnsynced)
@@ -143,11 +139,11 @@ func (d *backupDisk) checkRestoreAfterPowerLoss(t *testing.T) {
 	}()
 	res, err := backup.Restore(t.Context(), backup.RestoreOptions{FS: disk, Store: store, DataDir: "/restored", Clock: d.clk})
 	if err != nil {
-		t.Errorf("restore after a loss of power: %v", err)
+		t.Errorf("restore after power loss: %v", err)
 		return
 	}
 	if err := checkPublishedBases(t, store, res.Shards); err != nil {
-		t.Errorf("a published base after a loss of power: %v", err)
+		t.Errorf("published base after power loss: %v", err)
 	}
 	d.runNode(t, disk, "/restored", nil, func(p *queryprocessor.Processor, _ *background.Executor) {
 		got, err := queryInts(t.Context(), p, tenant.Key{}, "SELECT id FROM t")
@@ -155,9 +151,54 @@ func (d *backupDisk) checkRestoreAfterPowerLoss(t *testing.T) {
 			t.Fatal(err)
 		}
 		if int64(len(got)) != d.rows {
-			t.Errorf("a restore after a loss of power has the rows %v, want %d rows", got, d.rows)
+			t.Errorf("restore after power loss has rows %v, want %d rows", got, d.rows)
 		}
 	})
+}
+
+func (d *backupDisk) lastBase(t *testing.T, shard ids.ShardID) string {
+	t.Helper()
+	dests, err := d.rec.List("/backup/h")
+	if err != nil || len(dests) == 0 {
+		return ""
+	}
+	slices.Sort(dests)
+	destDir := "/backup/h/" + dests[len(dests)-1]
+	hists, err := d.rec.List(destDir)
+	if err != nil || len(hists) == 0 {
+		return ""
+	}
+	slices.Sort(hists)
+	dir := destDir + "/" + hists[len(hists)-1] + "/main/c"
+	names, err := d.rec.List(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(names)
+	for _, name := range slices.Backward(names) {
+		data, err := vfs.ReadFile(d.rec, dir+"/"+name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, payload, err := backupfmt.DecodeEnvelope(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, _, err := backupfmt.DecodeCommit(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nb, ok := c.Bases.(backupfmt.NewBases)
+		if !ok {
+			continue
+		}
+		for _, b := range nb.State.Bases {
+			if b.ShardID == shard {
+				return b.Manifest.String()
+			}
+		}
+	}
+	return ""
 }
 
 func checkPublishedBases(t *testing.T, store objstore.Reader, shards []ids.ShardID) error {
@@ -180,12 +221,6 @@ func checkPublishedBases(t *testing.T, store objstore.Reader, shards []ids.Shard
 
 func noFault(vfs.Class, string) error { return nil }
 
-// A node with a file:// destination stops right before the sync of a directory
-// of the destination, and the next node goes on from the names that it sees.
-// The power fails after that. The destination holds every committed row, and
-// each base that it published is whole. The test does this for each such sync
-// of three nodes: one that publishes the first bases, one that ships only WAL,
-// and one that publishes new bases and deletes the old ones.
 func TestBackupHoldsAfterAStopBeforeASyncAndALossOfPower(t *testing.T) {
 	before := map[string]func(t *testing.T, d *backupDisk){
 		"first bases": func(*testing.T, *backupDisk) {},
@@ -207,12 +242,12 @@ func TestBackupHoldsAfterAStopBeforeASyncAndALossOfPower(t *testing.T) {
 					before[name](t, d)
 					n := 0
 					stopped = false
-					d.commit(t, func(class vfs.Class, name string) error {
+					made := d.commit(t, func(class vfs.Class, name string) error {
 						if class == vfs.ClassSync && !strings.HasPrefix(name, "/backup/.tmp") {
 							n++
 							if n == at {
 								stopped = true
-								t.Logf("the node stops before the sync of %s", name)
+								t.Logf("node stops before sync of %s", name)
 							}
 						}
 						if stopped && class != vfs.ClassRead {
@@ -220,7 +255,11 @@ func TestBackupHoldsAfterAStopBeforeASyncAndALossOfPower(t *testing.T) {
 						}
 						return nil
 					})
-					d.idle(t)
+					if made {
+						d.idle(t)
+					} else {
+						d.commit(t, noFault)
+					}
 					d.checkRestoreAfterPowerLoss(t)
 					d.advance(t, basePeriod)
 					d.idle(t)
@@ -231,28 +270,20 @@ func TestBackupHoldsAfterAStopBeforeASyncAndALossOfPower(t *testing.T) {
 	}
 }
 
-// The directory of the objects of a shard cannot be synced, and the node goes
-// on. The node publishes no base that counts on these objects until a sync of
-// the directory succeeds.
 func TestBackupPublishesNoBaseWhileItsObjectsCannotBeSynced(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		d := newBackupDisk(t)
 		var synced atomic.Bool
+		d.commit(t, noFault)
+		d.advance(t, basePeriod)
 		d.run(t, func(class vfs.Class, name string) error {
-			if class == vfs.ClassSync && name == "/backup/shards/global/objects" && !synced.Load() {
+			if class == vfs.ClassSync && strings.Contains(name, "/f/") && !synced.Load() {
 				return syscall.EIO
 			}
 			return nil
 		}, func(_ *queryprocessor.Processor, ex *background.Executor) {
-			published := func() int {
-				names, err := d.rec.List("/backup/shards/global/bases")
-				if err != nil && !errors.Is(err, fs.ErrNotExist) {
-					t.Fatal(err)
-				}
-				return len(names)
-			}
-			// The node abandons a base that makes no progress for two minutes of
-			// the monotonic clock. The next base finds the objects of that one.
+			published := func() string { return d.lastBase(t, shardmap.GlobalID) }
+			before := published()
 			tryBases := func() {
 				for range 30 {
 					ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -262,13 +293,13 @@ func TestBackupPublishesNoBaseWhileItsObjectsCannotBeSynced(t *testing.T) {
 				}
 			}
 			tryBases()
-			if n := published(); n != 0 {
-				t.Errorf("the node published %d bases of the global shard while no sync of their objects succeeded", n)
+			if now := published(); now != before {
+				t.Errorf("node published base %s of global shard while object sync failed", now)
 			}
 			synced.Store(true)
 			tryBases()
-			if n := published(); n != 1 {
-				t.Errorf("the node published %d bases of the global shard after the sync succeeded, want 1", n)
+			if published() == before {
+				t.Error("node published no base of global shard after sync succeeded")
 			}
 		})
 	})

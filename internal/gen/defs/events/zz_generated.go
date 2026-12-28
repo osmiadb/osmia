@@ -260,15 +260,85 @@ func BackupRecovered(backupPendingWalBytes uint64) Record {
 
 // BackupDestinationInUse returns a record of the event backup_destination_in_use, at the level error.
 //
-// When: The marker file at the backup destination holds the ID of another DB. The server sends nothing to the destination. It does not start again with the same destination.
+// When: The backup destination belongs to another database or holds a marker of an incompatible format. The server sends nothing to the destination. It does not start again with the same destination.
 //
 // Message: "backup destination is used by another database".
 //
 // Field database_id (string): the ID of the DB of this server.
 //
-// Field destination_database_id (string): the ID of the DB in the marker file of the destination.
+// Field destination_database_id (string): the ID of the DB at the destination, or empty when the format is incompatible.
 func BackupDestinationInUse(databaseID, destinationDatabaseID dberr.Msg) Record {
 	return Record{event: "backup_destination_in_use", level: slog.LevelError, message: "backup destination is used by another database", fields: []slog.Attr{{Key: "database_id", Value: slog.StringValue(dberr.Msg.String(databaseID))}, {Key: "destination_database_id", Value: slog.StringValue(dberr.Msg.String(destinationDatabaseID))}}}
+}
+
+// BackupHistoryConflict returns a record of the event backup_history_conflict, at the level error.
+//
+// When: Another writer took the next commit position at the backup destination, or the destination moved past this data directory. The server stops backup shipping and cleanup and keeps serving requests. Specify a new backup destination with no existing backup to resume backups from this data directory.
+//
+// Message: "backup destination holds another writer in this history".
+//
+// Field database_id (string): the ID of the DB of this server.
+func BackupHistoryConflict(databaseID dberr.Msg) Record {
+	return Record{event: "backup_history_conflict", level: slog.LevelError, message: "backup destination holds another writer in this history", fields: []slog.Attr{{Key: "database_id", Value: slog.StringValue(dberr.Msg.String(databaseID))}}}
+}
+
+// BackupDestinationMissing returns a record of the event backup_destination_missing, at the level error.
+//
+// When: Ledger or commit records that this server previously confirmed are missing at the backup destination (for example, an unmounted volume or deleted objects). The server stops backup shipping and cleanup and keeps serving requests.
+//
+// Message: "confirmed backup records disappeared from destination".
+//
+// Field database_id (string): the ID of the DB of this server.
+func BackupDestinationMissing(databaseID dberr.Msg) Record {
+	return Record{event: "backup_destination_missing", level: slog.LevelError, message: "confirmed backup records disappeared from destination", fields: []slog.Attr{{Key: "database_id", Value: slog.StringValue(dberr.Msg.String(databaseID))}}}
+}
+
+// BackupDestinationChanged returns a record of the event backup_destination_changed, at the level warn.
+//
+// When: The server initialized backups on a new destination URL after previously shipping to another URL. Files at the previous destination are no longer deleted by this server.
+//
+// Message: "backup destination changed; previous destination is no longer cleaned".
+//
+// Field database_id (string): the ID of the DB of this server.
+func BackupDestinationChanged(databaseID dberr.Msg) Record {
+	return Record{event: "backup_destination_changed", level: slog.LevelWarn, message: "backup destination changed; previous destination is no longer cleaned", fields: []slog.Attr{{Key: "database_id", Value: slog.StringValue(dberr.Msg.String(databaseID))}}}
+}
+
+// BackupClosedWithDifferentRetention returns a record of the event backup_closed_with_different_retention, at the level warn.
+//
+// When: The server accepted a retention close entry written with a `--backup-retention` setting different from its own.
+//
+// Message: "backup destination was closed with a different retention setting".
+//
+// Field configured_retention_seconds (unsigned integer).
+//
+// Field closed_retention_seconds (unsigned integer).
+//
+// Field closed_at (string): the RFC 3339 timestamp when the close entry was written.
+//
+// Field restorable_from (string): the RFC 3339 oldest restorable timestamp remaining after the close.
+func BackupClosedWithDifferentRetention(configuredRetentionSeconds, closedRetentionSeconds uint64, closedAt, restorableFrom dberr.Msg) Record {
+	return Record{event: "backup_closed_with_different_retention", level: slog.LevelWarn, message: "backup destination was closed with a different retention setting", fields: []slog.Attr{{Key: "configured_retention_seconds", Value: slog.Uint64Value(configuredRetentionSeconds)}, {Key: "closed_retention_seconds", Value: slog.Uint64Value(closedRetentionSeconds)}, {Key: "closed_at", Value: slog.StringValue(dberr.Msg.String(closedAt))}, {Key: "restorable_from", Value: slog.StringValue(dberr.Msg.String(restorableFrom))}}}
+}
+
+// BackupUnrestorableStarted returns a record of the event backup_unrestorable_started, at the level warn.
+//
+// When: A local WAL gap occurred on a shard; subsequent backup commits are marked unrestorable until a new base checkpoint covering past the gap enters the backup state on every affected shard.
+//
+// Message: "backup entered an unrestorable range until a new base checkpoint completes".
+//
+// Field shard_id (string).
+func BackupUnrestorableStarted(shardID dberr.Msg) Record {
+	return Record{event: "backup_unrestorable_started", level: slog.LevelWarn, message: "backup entered an unrestorable range until a new base checkpoint completes", fields: []slog.Attr{{Key: "shard_id", Value: slog.StringValue(dberr.Msg.String(shardID))}}}
+}
+
+// BackupUnrestorableRecovered returns a record of the event backup_unrestorable_recovered, at the level info.
+//
+// When: New base checkpoints covered past every local WAL gap, and new backup commits are restorable again.
+//
+// Message: "backup restorable range recovered with a new base checkpoint".
+func BackupUnrestorableRecovered() Record {
+	return Record{event: "backup_unrestorable_recovered", level: slog.LevelInfo, message: "backup restorable range recovered with a new base checkpoint"}
 }
 
 // JwksFetchFailing returns a record of the event jwks_fetch_failing, at the level warn.

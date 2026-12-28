@@ -321,6 +321,7 @@ var nodeComponents = map[string]Component{
 	},
 	"backup": {
 		MayUse: []string{
+			"backup/internal/ledger",
 			"backup/objstore",
 			"format/backupfmt",
 			"format/jobfmt",

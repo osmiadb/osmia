@@ -302,6 +302,10 @@ type ServerRow[V any] struct {
 	DiskSpaceLow          V // disk_space_low BOOL
 	BackupPendingWalBytes V // backup_pending_wal_bytes UINT64
 	BackupLag             V // backup_lag Nullable(INTERVAL)
+	DatabaseId            V // database_id UUID
+	BackupHaltReason      V // backup_halt_reason Nullable(STRING)
+	BackupRestorableFrom  V // backup_restorable_from Nullable(TIMESTAMP)
+	BackupRestorableTo    V // backup_restorable_to Nullable(TIMESTAMP)
 	InMemory              V // in_memory BOOL
 	MemoryLimitBytes      V // memory_limit_bytes Nullable(UINT64)
 	OutboxPaused          V // outbox_paused BOOL
@@ -310,7 +314,7 @@ type ServerRow[V any] struct {
 
 // Values returns the values of the row, in the order of the columns.
 func (r ServerRow[V]) Values() []V {
-	return []V{r.Version, r.FormatVersion, r.FeatureLevel, r.Finalized, r.MinDowngradeVersion, r.TzdataVersion, r.UnicodeVersion, r.DiskFreeBytes, r.DiskWriteStopBytes, r.DiskSpaceLow, r.BackupPendingWalBytes, r.BackupLag, r.InMemory, r.MemoryLimitBytes, r.OutboxPaused, r.BackgroundPaused}
+	return []V{r.Version, r.FormatVersion, r.FeatureLevel, r.Finalized, r.MinDowngradeVersion, r.TzdataVersion, r.UnicodeVersion, r.DiskFreeBytes, r.DiskWriteStopBytes, r.DiskSpaceLow, r.BackupPendingWalBytes, r.BackupLag, r.DatabaseId, r.BackupHaltReason, r.BackupRestorableFrom, r.BackupRestorableTo, r.InMemory, r.MemoryLimitBytes, r.OutboxPaused, r.BackgroundPaused}
 }
 
 // ClusterRow is a row of system.cluster, with one field for each column. The linter
@@ -1202,7 +1206,11 @@ var viewTable = [...]viewEntry{
 		{name: "disk_write_stop_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The threshold at which the server refuses writes, in bytes"},
 		{name: "disk_space_low", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether the free space will reach the threshold at which the server refuses writes within 72 hours, if the use keeps growing at the current rate"},
 		{name: "backup_pending_wal_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The amount of WAL that the backup has not sent, in bytes"},
-		{name: "backup_lag", typeName: "Nullable(INTERVAL)", typ: sqltypes.Interval, nullable: true, description: "The delay since the last send of the backup completed. `NULL` when no backup is set"},
+		{name: "backup_lag", typeName: "Nullable(INTERVAL)", typ: sqltypes.Interval, nullable: true, description: "The time since the backup destination was last known to have every commit, counted from completed backup commits. `NULL` when no backup is set"},
+		{name: "database_id", typeName: "UUID", typ: sqltypes.Uuid, description: "The ID of this database instance"},
+		{name: "backup_halt_reason", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "Why backup shipping and cleanup stopped permanently: `'HISTORY_CONFLICT'`, `'DESTINATION_MISSING'`, or `'DESTINATION_IN_USE'`. `NULL` when no backup is set, shipping is healthy, or a transient failure is retrying"},
+		{name: "backup_restorable_from", typeName: "Nullable(TIMESTAMP)", typ: sqltypes.Timestamp, nullable: true, description: "The oldest point in time currently restorable from the backup destination. `NULL` when no backup is set or before the first restorable backup commit"},
+		{name: "backup_restorable_to", typeName: "Nullable(TIMESTAMP)", typ: sqltypes.Timestamp, nullable: true, description: "The latest cutoff time currently restorable from the backup destination. `NULL` when no backup is set or before the first restorable backup commit"},
 		{name: "in_memory", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether the server started with `--in-memory`"},
 		{name: "memory_limit_bytes", typeName: "Nullable(UINT64)", typ: sqltypes.Uint64, nullable: true, description: "The memory limit of the Go runtime, in bytes. `NULL` when there is no limit"},
 		{name: "outbox_paused", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether `PAUSE OUTBOX` paused the delivery of the events of `EMIT ASYNC INTO`"},

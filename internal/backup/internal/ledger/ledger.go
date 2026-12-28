@@ -235,7 +235,24 @@ type Ledger struct {
 	// first moves the commits of this process into it, so it can then hold
 	// commits that are not on disk. Each Boot begins with it. What a Boot reads is only in knowledge, until
 	// it saves the ID that it sends.
-	saved knowledge
+	saved   knowledge
+	onClose func(backupfmt.CloseItem)
+	newDest bool
+}
+
+// SetOnClose registers a callback invoked whenever a CloseItem is accepted from
+// the destination log.
+func (l *Ledger) SetOnClose(fn func(backupfmt.CloseItem)) {
+	l.onClose = fn
+}
+
+// TakeNewDestination reports whether Boot completed initializing a new
+// destination log (log item 1) after this data directory had previously
+// confirmed another destination, and clears the flag.
+func (l *Ledger) TakeNewDestination() bool {
+	v := l.newDest
+	l.newDest = false
+	return v
 }
 
 // New returns a Ledger for the destination identified by canonical url.
@@ -536,6 +553,12 @@ func (l *Ledger) takeStart(first backupfmt.KnownItem, own ids.DatabaseHistory) (
 		LastItem:      first,
 	}
 	l.activate(i, h)
+	if rec, ok := l.rec.Get(); ok && len(rec.Histories) > 1 && slices.ContainsFunc(rec.Histories[1:], func(h backupfmt.LocalHistory) bool {
+		_, isKnown := h.State.(backupfmt.KnownLog)
+		return isKnown
+	}) {
+		l.newDest = true
+	}
 	return true, nil
 }
 

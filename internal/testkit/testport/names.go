@@ -157,6 +157,7 @@ const (
 	JWKSClearsCacheOnFailure                  = "jwks_clears_cache_on_failure"
 	BackgroundPausedIgnored                   = "background_paused_ignored"
 	BackupSkipsWALFrame                       = "backup_skips_wal_frame"
+	BackupReleasesWithoutProof                = "backup_releases_without_proof"
 	RestoreSkipsRefLSN                        = "restore_skips_ref_lsn"
 	CompletedSkipsUnderDiskFull               = "completed_skips_under_disk_full"
 	CompletedWrongSizeBytes                   = "completed_wrong_size_bytes"

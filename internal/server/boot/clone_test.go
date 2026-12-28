@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
@@ -126,26 +125,25 @@ type blockingRenameRoot struct {
 	release      chan struct{}
 }
 
-func (r *blockingRenameRoot) Rename(oldname, newname string) error {
+func (r *blockingRenameRoot) Link(oldname, newname string) error {
 	slashed := filepath.ToSlash(newname)
-	if strings.Contains(slashed, "/objects/") {
-		r.mu.Lock()
-		first := !*r.blocked
-		if first {
-			*r.blocked = true
-			if _, rest, ok := strings.Cut(slashed, "shards/"); ok {
-				if sid, _, ok := strings.Cut(rest, "/objects/"); ok {
-					*r.blockedShard = sid
-				}
+	if _, rest, ok := strings.Cut(slashed, "/f/"); ok {
+		parts := strings.Split(rest, "/")
+		if len(parts) >= 3 {
+			r.mu.Lock()
+			first := !*r.blocked
+			if first {
+				*r.blocked = true
+				*r.blockedShard = parts[1]
+			}
+			r.mu.Unlock()
+			if first {
+				close(r.entered)
+				<-r.release
 			}
 		}
-		r.mu.Unlock()
-		if first {
-			close(r.entered)
-			<-r.release
-		}
 	}
-	return r.Root.Rename(oldname, newname)
+	return r.Root.Link(oldname, newname)
 }
 
 func newBlockingObjectStoreFS(base vfs.FS) (vfs.FS, <-chan struct{}, chan struct{}, func() string) {
@@ -738,7 +736,7 @@ func TestCloneConcurrentWithShipperHold(t *testing.T) {
 			Logger: logger,
 			Clock:  clk,
 			Halt:   h,
-		}, mem, nil, ex, &backup.Options{Store: bs, Retention: time.Hour})
+		}, mem, nil, ex, &backup.Options{Store: bs, URL: "file://" + bdir, Retention: time.Hour})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -778,19 +776,14 @@ func TestCloneConcurrentWithShipperHold(t *testing.T) {
 			t.Fatal("failed to record shard ID blocked inside Shipper object rename")
 		}
 		var foundManifest bool
-		if err := filepath.WalkDir(filepath.Join(bdir, "shards", targetShard), func(p string, d fs.DirEntry, werr error) error {
-			if werr != nil {
-				return werr
-			}
-			if !d.IsDir() && d.Name() == "manifest.pb" {
-				foundManifest = true
-			}
-			return nil
-		}); err != nil {
-			t.Fatalf("walk backup dir for shard %q: %v", targetShard, err)
+		if sr, serr := backup.OpenSnapshotReader(ctx, bs); serr == nil {
+			foundManifest = len(sr.BaseManifests(ids.ShardID(targetShard))) > 0
+			_ = sr.Close()
+		} else {
+			t.Fatalf("OpenSnapshotReader for shard %q: %v", targetShard, serr)
 		}
 		if !foundManifest {
-			t.Fatalf("expected manifest.pb for shard %q in backup destination %s after Shipper release", targetShard, bdir)
+			t.Fatalf("expected base manifest for shard %q in backup destination %s after Shipper release", targetShard, bdir)
 		}
 		cloneFS := vfs.NewMem()
 		if _, err := replayFramesToCloneRemote(ctx, cloneFS, "clone", clk, frames); err != nil {

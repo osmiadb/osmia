@@ -153,9 +153,9 @@ func TestCloneOfflineFirstAdminLockedSourceAndFlags(t *testing.T) {
 		t.Fatal(err)
 	}
 	clk := &outboxClock{control: func(r string) { ask(r) }, ask: ask, t0: t0, now: t0}
-	waitAllBasesPresent(t, bdir, 10)
-	clk.step(2 * time.Second)
-	waitShippedPast(t, bdir, t0.Add(time.Second))
+	waitBackupReady(t, cl)
+	clk.step(time.Minute + time.Second)
+	waitRestorablePast(t, cl, t0.Add(time.Second))
 
 	// CLI flag validation errors must exit with code 3.
 	for _, args := range [][]string{
@@ -530,7 +530,7 @@ func TestCloneOnlineConcurrencyCausalityChunkingAuthAndEviction(t *testing.T) {
 		t.Fatalf("online osmia clone exit = %d, stderr = %q", r.code, r.stderr)
 	}
 	waitCloneStreamsActive(t, s, adminTok, 0)
-	waitAllBasesPresent(t, bdir, 10)
+	waitBackupReady(t, admin)
 
 	// Start a second clone and send SIGTERM to source while streaming; verify prompt termination.
 	ctxSig, cancelSig := context.WithCancel(t.Context())

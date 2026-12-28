@@ -460,11 +460,7 @@ func TestADestinationOfAnotherWriterIsRefused(t *testing.T) {
 		}, "test://x", own, isOtherWriter},
 		"old format marker": {func(t *testing.T, _ *objstore.Mem, _ *dir) *objstore.Mem {
 			s := objstore.NewMem()
-			payload, err := backupfmt.EncodeMarker(backupfmt.Marker{DatabaseID: dbID(t, 1), CreatedAt: 1})
-			if err != nil {
-				t.Fatal(err)
-			}
-			env, err := backupfmt.EncodeEnvelope(dbID(t, 1), payload)
+			env, err := backupfmt.EncodeEnvelope(dbID(t, 1), []byte("old-marker"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -693,15 +689,23 @@ func (n *noListStore) ListPage(ctx context.Context, prefix string, cursor opt.Va
 // destination without log/1 or marker do not stop Boot and List is never called.
 func TestOtherFilesAtNewDestinationDoNotStopIt(t *testing.T) {
 	base := objstore.NewMem()
-	wid, err := backupfmt.ParseWriterID("node-1")
+	otherDest := make([]byte, backupfmt.DestinationIDSize)
+	otherDest[0] = 0x7f
+	destID, err := backupfmt.DestinationIDFromBytes(otherDest)
 	if err != nil {
 		t.Fatal(err)
 	}
-	wmKey, err := backupfmt.WatermarksKey(wid)
+	hidBytes := make([]byte, ids.HistoryIDSize)
+	hidBytes[0] = 0x33
+	hid, err := ids.HistoryIDFromBytes(hidBytes)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := base.PutExclusive(t.Context(), wmKey, []byte("unrelated")); err != nil {
+	unrelatedKey, err := backupfmt.CommitKey(destID, backupfmt.HistoryRef{Index: 1, ID: hid}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := base.PutExclusive(t.Context(), unrelatedKey, []byte("unrelated")); err != nil {
 		t.Fatal(err)
 	}
 	wrapped := &noListStore{Store: base}

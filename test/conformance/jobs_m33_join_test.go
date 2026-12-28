@@ -327,7 +327,7 @@ func TestJobsM33JoinCLIRestoreCloneAuth(t *testing.T) {
 		"CREATE TABLE rc_items (id INT64, k INT64, PRIMARY KEY (id))",
 	))
 	seedIntRows(t, cl, "rc_items", 1100)
-	waitAllBasesPresent(t, bdir, 10)
+	waitBackupReady(t, cl)
 
 	ask(`{"op":"fault","kind":"disk","name":"backfill_chunk_hold","on":true}`)
 	released := false
@@ -350,7 +350,7 @@ func TestJobsM33JoinCLIRestoreCloneAuth(t *testing.T) {
 	jobID := sj.GetJobId()
 	ask(`{"op":"stalled","kind":"disk","name":"backfill_chunk_hold","count":1}`)
 	clk.step(2 * time.Second)
-	waitShippedPast(t, bdir, t0.Add(3*time.Second))
+	waitRestorablePast(t, cl, t0.Add(3*time.Second))
 
 	cloneDir := filepath.Join(t.TempDir(), "clone")
 	cr := runCLI(t, []string{"clone", "--from", s.addr, "--data-dir", cloneDir, "--token", srcAdmin}, nil, "")

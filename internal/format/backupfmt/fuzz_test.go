@@ -2,7 +2,6 @@ package backupfmt_test
 
 import (
 	"crypto/sha256"
-	"encoding/binary"
 	"hash/crc32"
 	"reflect"
 	"testing"
@@ -74,34 +73,6 @@ func FuzzDecodeEnvelope(f *testing.F) {
 			t.Fatalf("EncodeEnvelope: %v", err)
 		}
 		fuzzcheck.SameBytes(t, "envelope", data, again)
-	})
-}
-
-func FuzzDecodeMarker(f *testing.F) {
-	data, err := backupfmt.EncodeMarker(backupfmt.Marker{DatabaseID: seedDBID(f), CreatedAt: 10})
-	if err != nil {
-		f.Fatal(err)
-	}
-	f.Add(data)
-	f.Add([]byte(nil))
-	f.Add([]byte{0xff})
-	f.Fuzz(func(t *testing.T, data []byte) {
-		var m backupfmt.Marker
-		var err error
-		fuzzcheck.AllocPerByte(t, len(data), 128, func() {
-			m, err = backupfmt.DecodeMarker(data)
-		})
-		if err != nil {
-			return
-		}
-		enc, err := backupfmt.EncodeMarker(m)
-		if err != nil {
-			t.Fatalf("EncodeMarker: %v", err)
-		}
-		rt, err := backupfmt.DecodeMarker(enc)
-		if err != nil || rt != m {
-			t.Fatalf("Marker round-trip = %+v, %v, want %+v", rt, err, m)
-		}
 	})
 }
 
@@ -181,64 +152,11 @@ func FuzzDecodeWalEntryMeta(f *testing.F) {
 	})
 }
 
-func FuzzDecodeNodeWatermarks(f *testing.F) {
-	writerID, err := backupfmt.ParseWriterID("node-1")
-	if err != nil {
-		f.Fatal(err)
-	}
-	data, err := backupfmt.EncodeNodeWatermarks(backupfmt.NodeWatermarks{
-		DatabaseID: seedDBID(f),
-		WriterID:   writerID,
-		Watermarks: []backupfmt.ShardWatermark{{ShardID: "meta", ShippedLSN: 4, HighTime: 50}},
-	})
-	if err != nil {
-		f.Fatal(err)
-	}
-	f.Add(data)
-	f.Add([]byte(nil))
-	f.Add([]byte{0xff})
-	var bad [4]byte
-	binary.LittleEndian.PutUint32(bad[:], 0xffffffff)
-	f.Add(bad[:])
-	f.Fuzz(func(t *testing.T, data []byte) {
-		var w backupfmt.NodeWatermarks
-		var err error
-		fuzzcheck.AllocPerByte(t, len(data), 128, func() {
-			w, err = backupfmt.DecodeNodeWatermarks(data)
-		})
-		if err != nil {
-			return
-		}
-		enc, err := backupfmt.EncodeNodeWatermarks(w)
-		if err != nil {
-			t.Fatalf("EncodeNodeWatermarks: %v", err)
-		}
-		rt, err := backupfmt.DecodeNodeWatermarks(enc)
-		if err != nil || !reflect.DeepEqual(rt, w) {
-			t.Fatalf("NodeWatermarks round-trip = %+v, %v, want %+v", rt, err, w)
-		}
-	})
-}
-
 func FuzzParseObjectKey(f *testing.F) {
-	writerID, err := backupfmt.ParseWriterID("node-1")
-	if err != nil {
-		f.Fatal(err)
-	}
-	seed := func(key backupfmt.ObjectKey, err error) {
-		if err != nil {
-			f.Fatal(err)
-		}
-		f.Add(key.String())
-	}
-	seed(backupfmt.MarkerKey(), nil)
-	seed(backupfmt.CreateCheckKey(), nil)
-	seed(backupfmt.WatermarksKey(writerID))
-	seed(backupfmt.ObjectBlobKey("meta", sha256.Sum256([]byte("obj"))))
-	seed(backupfmt.BaseManifestKey("shard_1", 10, backupfmt.MaxBaseGen))
-	seed(backupfmt.WalSegmentKey("global", 1, 200))
+	f.Add(backupfmt.MarkerKey().String())
+	f.Add(backupfmt.CreateCheckKey().String())
 	f.Add("")
-	f.Add("shards/meta/bases/99999999999999999999-0000000000/manifest.pb")
+	f.Add("log/00000000000000000001")
 	f.Fuzz(func(t *testing.T, s string) {
 		var key backupfmt.ObjectKey
 		var err error

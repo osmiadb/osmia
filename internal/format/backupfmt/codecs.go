@@ -20,12 +20,6 @@ import (
 // Every int64 value is valid across the wire format.
 type UnixNanos int64
 
-// Marker is the payload of the backup destination ownership marker.
-type Marker struct {
-	DatabaseID ids.DatabaseID
-	CreatedAt  UnixNanos
-}
-
 // BaseFile describes one content-addressed file referenced by a BaseManifest.
 type BaseFile struct {
 	Path   string
@@ -56,53 +50,6 @@ type WalEntryMeta struct {
 	CatalogVersion ids.CatalogVersion
 	ShardMapEpoch  ids.ShardMapEpoch
 	RefLSN         opt.Val[logentry.LSN]
-}
-
-// ShardWatermark records the contiguous shipped prefix of one shard written by
-// one writer.
-type ShardWatermark struct {
-	ShardID    ids.ShardID
-	ShippedLSN logentry.LSN
-	HighTime   UnixNanos
-}
-
-// NodeWatermarks records the shard watermarks published by one writer.
-type NodeWatermarks struct {
-	DatabaseID ids.DatabaseID
-	WriterID   WriterID
-	Watermarks []ShardWatermark
-}
-
-// EncodeMarker deterministically encodes m as a Protobuf payload.
-func EncodeMarker(m Marker) ([]byte, error) {
-	if m.DatabaseID == (ids.DatabaseID{}) {
-		return nil, errors.New("encode backup marker: database ID is zero")
-	}
-	idBytes := m.DatabaseID.Bytes()
-	out, err := proto.MarshalOptions{Deterministic: true}.Marshal(&internalv1.Marker{
-		DatabaseId:        idBytes[:],
-		CreatedAtUnixNano: int64(m.CreatedAt),
-	})
-	if err != nil {
-		return nil, fmt.Errorf("encode backup marker: %w", err)
-	}
-	return out, nil
-}
-
-// DecodeMarker validates and decodes a Marker Protobuf payload.
-func DecodeMarker(data []byte) (Marker, error) {
-	var msg internalv1.Marker
-	if err := (proto.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(data, &msg); err != nil {
-		return Marker{}, fmt.Errorf("decode backup marker: %w", err)
-	}
-	dbID, err := ids.DatabaseIDFromBytes(msg.DatabaseId)
-	if err != nil {
-		return Marker{}, fmt.Errorf("decode backup marker: %w", err)
-	}
-	return Marker{
-		DatabaseID: dbID,
-		CreatedAt:  UnixNanos(msg.CreatedAtUnixNano),
-	}, nil
 }
 
 // EncodeBaseManifest validates and deterministically encodes m as a Protobuf
@@ -279,87 +226,6 @@ func DecodeWalEntryMeta(data []byte) (WalEntryMeta, error) {
 		m.RefLSN = opt.Some(logentry.LSN(*msg.RefLsn))
 	}
 	return m, nil
-}
-
-// EncodeNodeWatermarks validates and deterministically encodes w as a Protobuf
-// payload.
-func EncodeNodeWatermarks(w NodeWatermarks) ([]byte, error) {
-	if err := validateNodeWatermarks(w); err != nil {
-		return nil, fmt.Errorf("encode backup node watermarks: %w", err)
-	}
-	idBytes := w.DatabaseID.Bytes()
-	wms := make([]*internalv1.ShardWatermark, len(w.Watermarks))
-	for i, sw := range w.Watermarks {
-		wms[i] = &internalv1.ShardWatermark{
-			ShardId:          string(sw.ShardID),
-			ShippedLsn:       uint64(sw.ShippedLSN),
-			HighTimeUnixNano: int64(sw.HighTime),
-		}
-	}
-	out, err := proto.MarshalOptions{Deterministic: true}.Marshal(&internalv1.NodeWatermarks{
-		DatabaseId: idBytes[:],
-		WriterId:   w.WriterID.String(),
-		Watermarks: wms,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("encode backup node watermarks: %w", err)
-	}
-	return out, nil
-}
-
-// DecodeNodeWatermarks validates and decodes a NodeWatermarks Protobuf payload.
-func DecodeNodeWatermarks(data []byte) (NodeWatermarks, error) {
-	var msg internalv1.NodeWatermarks
-	if err := (proto.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(data, &msg); err != nil {
-		return NodeWatermarks{}, fmt.Errorf("decode backup node watermarks: %w", err)
-	}
-	dbID, err := ids.DatabaseIDFromBytes(msg.DatabaseId)
-	if err != nil {
-		return NodeWatermarks{}, fmt.Errorf("decode backup node watermarks: %w", err)
-	}
-	writerID, err := ParseWriterID(msg.WriterId)
-	if err != nil {
-		return NodeWatermarks{}, fmt.Errorf("decode backup node watermarks: %w", err)
-	}
-	var wms []ShardWatermark
-	if len(msg.Watermarks) > 0 {
-		wms = make([]ShardWatermark, 0, len(msg.Watermarks))
-		for _, sw := range msg.Watermarks {
-			wms = append(wms, ShardWatermark{
-				ShardID:    ids.ShardID(sw.ShardId),
-				ShippedLSN: logentry.LSN(sw.ShippedLsn),
-				HighTime:   UnixNanos(sw.HighTimeUnixNano),
-			})
-		}
-	}
-	w := NodeWatermarks{
-		DatabaseID: dbID,
-		WriterID:   writerID,
-		Watermarks: wms,
-	}
-	if err := validateNodeWatermarks(w); err != nil {
-		return NodeWatermarks{}, fmt.Errorf("decode backup node watermarks: %w", err)
-	}
-	return w, nil
-}
-
-func validateNodeWatermarks(w NodeWatermarks) error {
-	if w.DatabaseID == (ids.DatabaseID{}) {
-		return errors.New("database ID is zero")
-	}
-	if w.WriterID == (WriterID{}) {
-		return errors.New("writer ID is zero")
-	}
-	for i, sw := range w.Watermarks {
-		if !shardmap.IsValidShardID(sw.ShardID) {
-			return fmt.Errorf("watermark %d: shard ID %q is not a canonical shard ID", i, sw.ShardID)
-		}
-	}
-	return checkNoDuplicate(len(w.Watermarks), func(i, j int) int {
-		return cmp.Compare(w.Watermarks[i].ShardID, w.Watermarks[j].ShardID)
-	}, func(i int) string {
-		return fmt.Sprintf("duplicate shard ID %q", w.Watermarks[i].ShardID)
-	})
 }
 
 func checkNoDuplicate(n int, compare func(i, j int) int, msg func(i int) string) error {

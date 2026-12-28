@@ -358,9 +358,9 @@ func TestWatermarkRestoreAndCloneReplayReencoding(t *testing.T) {
 	}
 	wTxOld := tcRes.GetCommitted().GetWatermark()
 
-	waitAllBasesPresent(t, bdir, 10)
-	clk.step(2 * time.Second)
-	waitShippedPast(t, bdir, t0)
+	waitBackupReady(t, cl)
+	clk.step(time.Minute + time.Second)
+	waitRestorablePast(t, cl, t0)
 
 	if code := s.stop(t); code != 0 {
 		t.Fatalf("source server exit = %d, want 0", code)

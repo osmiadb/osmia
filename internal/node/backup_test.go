@@ -11,19 +11,35 @@ import (
 	"github.com/osmiadb/osmia/internal/backup"
 	"github.com/osmiadb/osmia/internal/backup/objstore"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
 )
 
-func TestVerifyMarkerAtBootRejectsBeforeStartingAutonomousWorkers(t *testing.T) {
+func TestVerifyDestinationAtBootRejectsBeforeStartingAutonomousWorkers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		foreignID, err := ids.NewDatabaseID(rand.Reader)
 		if err != nil {
 			t.Fatal(err)
 		}
-		payload, err := backupfmt.EncodeMarker(backupfmt.Marker{
-			DatabaseID: foreignID,
-			CreatedAt:  backupfmt.UnixNanos(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC).UnixNano()),
+		foreignHistID, err := ids.NewHistoryID(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		foreignDH, err := ids.NewDatabaseHistory(foreignID, 1, foreignHistID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		itemID, err := backupfmt.NewItemID(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload, err := backupfmt.EncodeLogItem(backupfmt.StartItem{
+			Version:   backupfmt.LogItemVersion,
+			ID:        itemID,
+			WrittenAt: backupfmt.UnixNanos(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC).UnixNano()),
+			Identity:  foreignDH,
+			Current:   backupfmt.HistoryRef{Index: 1, ID: foreignHistID},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -33,17 +49,19 @@ func TestVerifyMarkerAtBootRejectsBeforeStartingAutonomousWorkers(t *testing.T) 
 			t.Fatal(err)
 		}
 		mem := objstore.NewMem()
-		if err := mem.Put(t.Context(), backupfmt.MarkerKey(), env); err != nil {
+		if err := mem.Put(t.Context(), backupfmt.FirstItemKey(), env); err != nil {
 			t.Fatal(err)
 		}
 
 		h, _, _ := testHalter()
 		o := withExecutor(t, Options{
-			InMemory: true,
-			Clock:    clock.Real{},
-			Stop:     h.Stop,
+			FS:    vfs.NewMem(),
+			Dir:   "/data",
+			Clock: clock.Real{},
+			Stop:  h.Stop,
 			Backup: &backup.Options{
 				Store:     mem,
+				URL:       "mem://foreign",
 				Retention: time.Hour,
 			},
 		})
@@ -58,18 +76,18 @@ func TestVerifyMarkerAtBootRejectsBeforeStartingAutonomousWorkers(t *testing.T) 
 		})
 
 		_, err = n.Lead(t.Context())
-		if _, ok := errors.AsType[*backup.MarkerError](err); !ok {
-			t.Fatalf("node.Lead = %v, want *backup.MarkerError", err)
+		if _, ok := errors.AsType[*backup.DestinationError](err); !ok {
+			t.Fatalf("node.Lead = %v, want *backup.DestinationError", err)
 		}
 		if n.leader != nil {
-			t.Fatalf("n.leader set despite VerifyMarkerAtBoot rejection")
+			t.Fatalf("n.leader set despite VerifyDestinationAtBoot rejection")
 		}
 		if n.removal != nil {
-			t.Fatalf("n.removal started despite VerifyMarkerAtBoot rejection")
+			t.Fatalf("n.removal started despite VerifyDestinationAtBoot rejection")
 		}
 		for _, sh := range n.shards {
 			if sh.watch != nil {
-				t.Fatalf("watchLeaderships started for shard %q despite VerifyMarkerAtBoot rejection", sh.id)
+				t.Fatalf("watchLeaderships started for shard %q despite VerifyDestinationAtBoot rejection", sh.id)
 			}
 		}
 		ran := n.o.Executor.RunUntilQuiet()
@@ -78,10 +96,8 @@ func TestVerifyMarkerAtBootRejectsBeforeStartingAutonomousWorkers(t *testing.T) 
 				name == "position retirement" ||
 				name == "stream rewrite" ||
 				name == "outbox upkeep" ||
-				name == "idempotency removal" ||
-				name == "backup" ||
-				strings.HasPrefix(name, "outbox delivery ") {
-				t.Fatalf("background task %q ran despite VerifyMarkerAtBoot rejection", name)
+				strings.HasPrefix(name, "consumer") {
+				t.Fatalf("autonomous worker %q ran despite VerifyDestinationAtBoot rejection", name)
 			}
 		}
 	})

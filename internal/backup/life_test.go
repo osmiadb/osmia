@@ -1,0 +1,200 @@
+package backup
+
+import (
+	"bytes"
+	"fmt"
+	"log/slog"
+	"maps"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/backup/internal/ledger"
+	"github.com/osmiadb/osmia/internal/backup/objstore"
+	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/backupfmt"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/logging"
+	"github.com/osmiadb/osmia/internal/opt"
+)
+
+var historyT0 = time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+
+type life struct {
+	*Shipper
+	host *fakeHost
+	logs *bytes.Buffer
+}
+
+func newLife(t *testing.T, store objstore.Store, host *fakeHost) life {
+	t.Helper()
+	return newLifeWithRetention(t, store, host, time.Hour)
+}
+
+func newLifeWithRetention(t *testing.T, store objstore.Store, host *fakeHost, retention time.Duration) life {
+	t.Helper()
+	var logs bytes.Buffer
+	s, err := New(Config{
+		Store:     store,
+		URL:       urlOf(store),
+		Retention: retention,
+		Host:      host,
+		Clock:     host.clk,
+		Logger:    logging.New(&logs, slog.LevelInfo),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return life{Shipper: s, host: host, logs: &logs}
+}
+
+func urlOf(store objstore.Store) string {
+	if m, ok := store.(*objstore.Mem); ok {
+		return fmt.Sprintf("test://%p", m)
+	}
+	return "test://destination"
+}
+
+func startLife(t *testing.T, store objstore.Store, host *fakeHost) life {
+	t.Helper()
+	l := newLife(t, store, host)
+	if err := l.VerifyDestinationAtBoot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	l.pass(t)
+	return l
+}
+
+func (l life) pass(t *testing.T) {
+	t.Helper()
+	l.nextWAL = instant{}
+	driveUntilIdle(t, l.Shipper, 512)
+	l.nextLook = instant{}
+	driveUntilIdle(t, l.Shipper, 512)
+}
+
+func (l life) stopped() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.haltReason != HaltNone
+}
+
+func (l life) haltedWith() HaltReason {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.haltReason
+}
+
+func commits(t *testing.T, store objstore.Reader) []ledger.Commit {
+	t.Helper()
+	h, err := ledger.ReadHistory(t.Context(), store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, err := h.Head(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []ledger.Commit
+	if err := h.Range(t.Context(), h.Segments[0].First, head, func(_ backupfmt.HistoryRef, c ledger.Commit) error {
+		out = append(out, c)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func (h *fakeHost) dataDirCopy() *fakeHost {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	c := newFakeHost(h.history, newFakeClock(h.clk.Now()), h.shards...)
+	for shard, list := range h.entries {
+		c.entries[shard] = slices.Clone(list)
+	}
+	c.heldFiles = maps.Clone(h.heldFiles)
+	c.heldLSN = maps.Clone(h.heldLSN)
+	c.heldTime = maps.Clone(h.heldTime)
+	c.heldCat = maps.Clone(h.heldCat)
+	c.reclaimedBelow = maps.Clone(h.reclaimedBelow)
+	c.kept = h.kept
+	c.epoch = h.epoch
+	return c
+}
+
+func allObjects(t *testing.T, store objstore.Store) map[string]string {
+	t.Helper()
+	list, err := store.List(t.Context(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]string{}
+	for _, o := range list {
+		data, err := store.Get(t.Context(), o.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out[o.Key.String()] = string(data)
+	}
+	return out
+}
+
+func restoredAt(t *testing.T, store objstore.Reader, at time.Time) (map[string]string, error) {
+	t.Helper()
+	fs := vfs.NewMem()
+	if _, err := Restore(t.Context(), RestoreOptions{FS: fs, Store: store, DataDir: "/out", ToTime: opt.Some(at)}); err != nil {
+		return nil, err
+	}
+	return readRestored(t, fs), nil
+}
+
+func isCommit(key backupfmt.ObjectKey) bool {
+	parsed, ok := backupfmt.ParseHistoryObject(key)
+	if !ok {
+		return false
+	}
+	_, ok = parsed.(backupfmt.CommitObject)
+	return ok
+}
+
+func TestShipperDeadlinesWakeOnWallClockJump(t *testing.T) {
+	store := objstore.NewMem()
+	clk := newFakeClock(historyT0)
+	h := newFakeHost(mustDBHistory(t), clk, shardmap.MetaID)
+	s := newLife(t, store, h)
+	if err := s.VerifyDestinationAtBoot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	driveUntilIdle(t, s.Shipper, 64)
+	if next, err := s.Step(t.Context()); err != nil || next.More || next.After <= 0 {
+		t.Fatalf("after idle Step = (%+v, %v), want More=false After>0", next, err)
+	}
+	clk.Advance(defaultKeepaliveInterval + lookInterval)
+	next, err := s.Step(t.Context())
+	if err != nil {
+		t.Fatalf("Step after wall jump: %v", err)
+	}
+	if !next.More {
+		t.Fatalf("after wall jump with unmoved monotonic clock, Step returned More=false After=%s; want More=true", next.After)
+	}
+}
+
+func TestCommitPassRecordsCutTimeNotFinishTime(t *testing.T) {
+	store, h := objstore.NewMem(), realHost(t)
+	l := startLife(t, store, h)
+	h.clk.Advance(time.Millisecond)
+	l.pass(t)
+	cut := h.clk.Now()
+	l.nextWAL = l.now().add(time.Hour)
+	l.startPass(cut, true)
+	h.clk.Advance(2 * time.Second)
+	driveUntilIdle(t, l.Shipper, 64)
+	if !l.written.wall.Equal(cut) {
+		t.Fatalf("written.wall = %s, want cut %s", l.written.wall, cut)
+	}
+	lag, ok := l.Stats().Lag.Get()
+	if !ok || lag < 2*time.Second {
+		last, hasLast := l.led.Last().Get()
+		t.Fatalf("Lag = (%s, %t), want >= 2s; hasLast=%t last=%+v bases=%d", lag, ok, hasLast, last.Commit, len(l.led.State().Bases))
+	}
+}

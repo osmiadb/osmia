@@ -52,11 +52,11 @@ func waitServerBackgroundPausedBearer(t *testing.T, s *osmiaServer, cl *client, 
 	}
 }
 
-func waitRestoreBaseAndWAL(t *testing.T, bdir string, clk *outboxClock, after time.Time) {
+func waitRestoreBaseAndWAL(t *testing.T, cl *client, clk *outboxClock, after time.Time) {
 	t.Helper()
-	waitAllBasesPresent(t, bdir, 10)
-	clk.step(2 * time.Second)
-	waitShippedPast(t, bdir, after)
+	waitBackupReady(t, cl)
+	clk.step(time.Minute + time.Second)
+	waitRestorablePast(t, cl, after)
 }
 
 func assertUnauthInfo(t *testing.T, s *osmiaServer, bearer, label string) {
@@ -221,7 +221,7 @@ func TestAuthM30CrossRestorePreservesIssuers(t *testing.T) {
 		t.Fatal(err)
 	}
 	clk := &outboxClock{control: func(r string) { ask(r) }, ask: ask, t0: t0, now: t0}
-	waitRestoreBaseAndWAL(t, bdir, clk, t0.Add(time.Second))
+	waitRestoreBaseAndWAL(t, admin, clk, t0.Add(time.Second))
 	if code := src.stop(t); code != 0 {
 		t.Fatalf("source stop exit = %d, want 0", code)
 	}
@@ -293,7 +293,7 @@ func TestAuthM30CrossRestoreQuiesceAndAuthSync(t *testing.T) {
 		t.Fatal(err)
 	}
 	clk := &outboxClock{control: func(r string) { ask(r) }, ask: ask, t0: t0, now: t0}
-	waitRestoreBaseAndWAL(t, bdir, clk, t0.Add(time.Second))
+	waitRestoreBaseAndWAL(t, admin, clk, t0.Add(time.Second))
 	if code := src.stop(t); code != 0 {
 		t.Fatalf("source stop exit = %d, want 0", code)
 	}

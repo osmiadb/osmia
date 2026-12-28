@@ -1287,3 +1287,23 @@ func TestReadBaseManifestRefusesAnotherDestination(t *testing.T) {
 		}
 	}
 }
+
+func TestReadRejectsMismatchedEnvelopeDatabaseID(t *testing.T) {
+	store := objstore.NewMem()
+	dh1 := identity(t, 1, 1, 1)
+	dh2 := identity(t, 2, 1, 2)
+	h1 := backupfmt.HistoryRef{Index: 1, ID: dh1.HistoryID()}
+	firstID := itemID(t, 1)
+	destID := backupfmt.DestinationIDOf(firstID)
+	writeItem(t, store, 1, backupfmt.StartItem{
+		Version: backupfmt.LogItemVersion, ID: firstID, WrittenAt: 1, Identity: dh1, Current: h1,
+	})
+	putCommit(t, store, 2, destID, h1, 1, opt.None[backupfmt.CommitID](), 100, false, backupfmt.NoBases{})
+	h, err := ReadHistory(t.Context(), store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Head(t.Context()); err == nil || !strings.Contains(err.Error(), dh2.DatabaseID().String()) || !strings.Contains(err.Error(), dh1.DatabaseID().String()) {
+		t.Fatalf("Head() err = %v, want mismatch naming %s and %s", err, dh2.DatabaseID(), dh1.DatabaseID())
+	}
+}

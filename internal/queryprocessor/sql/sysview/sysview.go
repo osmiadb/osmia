@@ -181,9 +181,21 @@ func (c *Context) names() catalog.Scan {
 	}
 }
 
+// BackupStats holds the backup status exposed by system.server.
+type BackupStats struct {
+	PendingWALBytes uint64
+	Lag             opt.Val[time.Duration]
+	HaltReason      string
+	RestorableFrom  opt.Val[time.Time]
+	RestorableTo    opt.Val[time.Time]
+}
+
 // Server is the state of the server that system.server shows, beyond the
 // versions of the build.
 type Server struct {
+	// DatabaseID returns the ID of this database instance, or None before
+	// initialization.
+	DatabaseID func() opt.Val[ids.DatabaseID]
 	// InMemory is true when the server started with --in-memory.
 	InMemory bool
 	// MemoryLimit is the memory limit of the Go runtime, in bytes. 0 and
@@ -199,10 +211,9 @@ type Server struct {
 	// DiskSpaceLow reports whether the 72h/76h disk-space forecast is active.
 	// It is nil when no monitor is attached (false).
 	DiskSpaceLow func() bool
-	// BackupStats returns the unshipped WAL byte count and backup lag since
-	// the oldest shard's last completed send (None when no send has completed
-	// yet). It is nil when no backup destination is configured (0 and NULL).
-	BackupStats func() (pendingWALBytes uint64, lag opt.Val[time.Duration])
+	// BackupStats returns the backup shipping status, halt reason, and
+	// restorable range. It is nil when no backup destination is configured.
+	BackupStats func() BackupStats
 	// ConsumerWorkers returns the number of the Consume streams that are
 	// connected to the Consumer or the Queue id. It is nil for a server
 	// that connects none.
@@ -256,9 +267,13 @@ func (s Server) WithYield(yield func()) Server {
 		fn := s.DiskSpaceLow
 		s.DiskSpaceLow = func() bool { yield(); return fn() }
 	}
+	if s.DatabaseID != nil {
+		fn := s.DatabaseID
+		s.DatabaseID = func() opt.Val[ids.DatabaseID] { yield(); return fn() }
+	}
 	if s.BackupStats != nil {
 		fn := s.BackupStats
-		s.BackupStats = func() (uint64, opt.Val[time.Duration]) { yield(); return fn() }
+		s.BackupStats = func() BackupStats { yield(); return fn() }
 	}
 	if s.ConsumerWorkers != nil {
 		fn := s.ConsumerWorkers

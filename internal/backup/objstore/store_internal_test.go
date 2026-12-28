@@ -1,6 +1,7 @@
 package objstore
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"errors"
 	"io"
@@ -16,7 +17,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
-	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/ids"
 )
 
 func TestValidateSinglePutSize(t *testing.T) {
@@ -42,9 +43,18 @@ func TestFileStoreSettledDirsAreBounded(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = fs.Close() })
 
+	dest, err := backupfmt.ParseDestinationID("0123456789abcdef0123456789abcdef")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hid, err := ids.HistoryIDFromBytes(bytes.Repeat([]byte{0x11}, ids.HistoryIDSize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hist := backupfmt.HistoryRef{Index: 1, ID: hid}
 	ctx := t.Context()
 	for i := range 50 {
-		key, err := backupfmt.BaseManifestKey("meta", logentry.LSN(i+1), 0)
+		key, err := backupfmt.FileKey(dest, hist, 1, "meta", backupfmt.ObjectSeq(i+1), sha256.Sum256([]byte("manifest")))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -57,14 +67,14 @@ func TestFileStoreSettledDirsAreBounded(t *testing.T) {
 		}
 	}
 
-	walKey, err := backupfmt.WalSegmentKey("meta", 1, 10)
+	walKey, err := backupfmt.WALKey(dest, hist, 10, 1, 1, sha256.Sum256([]byte("wal")))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := fs.Put(ctx, walKey, []byte("wal")); err != nil {
 		t.Fatalf("Put(%s): %v", walKey.String(), err)
 	}
-	blobKey, err := backupfmt.ObjectBlobKey("meta", sha256.Sum256([]byte("blob")))
+	blobKey, err := backupfmt.FileKey(dest, hist, 1, "meta", 51, sha256.Sum256([]byte("blob")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,26 +98,36 @@ func TestFileStoreSettledDirsAreBounded(t *testing.T) {
 	if _, err := fs.List(ctx, ""); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{".", "shards", "shards/meta", "shards/meta/bases", "shards/meta/objects", "shards/meta/wal"}
+	histDir := strings.TrimSuffix(backupfmt.HistoryPrefix(dest, hist), "/")
+	want := []string{
+		histDir + "/f/00000000000000000001/meta",
+		histDir + "/main/w",
+	}
 	if got := settled(); !slices.Equal(got, want) {
-		t.Fatalf("settled directories with 50 bases = %q, want %q", got, want)
+		t.Fatalf("settled directories = %q, want %q", got, want)
 	}
-	if entry, ok := lookupTrackedDir("shards/bases"); !ok || entry.dir != "shards/bases" || entry.syncChildren {
-		t.Fatalf("lookupTrackedDir(shards/bases) = %+v, %t; want shards/bases with syncChildren=false", entry, ok)
+	if _, ok := lookupTrackedDir("."); ok {
+		t.Fatalf("top directory '.' must not be cached in settled")
 	}
-	for _, dir := range []string{"", ".", "./shards/meta/objects/", "shards//meta/objects"} {
+	if _, ok := lookupTrackedDir("log"); ok {
+		t.Fatalf("log directory must not be cached in settled")
+	}
+	if _, ok := lookupTrackedDir(histDir + "/main/c"); ok {
+		t.Fatalf("commit directory must not be cached in settled")
+	}
+	for _, dir := range []string{"", ".", "./" + histDir + "/main/w/", histDir + "//main/w"} {
 		if err := fs.names.ensureDir(dir); err != nil {
 			t.Fatalf("ensureDir(%q): %v", dir, err)
 		}
 	}
 
-	// Removing shards/ and writing only an object key must recreate shards/
-	// and the directories below it.
-	if err := vfs.RemoveAll(base, "/backup/shards"); err != nil {
+	// Removing h/ and writing only a file key must recreate h/ and the
+	// directories below it.
+	if err := vfs.RemoveAll(base, "/backup/h"); err != nil {
 		t.Fatal(err)
 	}
 	if err := fs.Put(ctx, blobKey, []byte("after-clear")); err != nil {
-		t.Fatalf("Put after RemoveAll(shards): %v", err)
+		t.Fatalf("Put after RemoveAll(h): %v", err)
 	}
 	got, err := fs.Get(ctx, blobKey)
 	if err != nil || string(got) != "after-clear" {
@@ -201,10 +221,12 @@ func openTracedFileStore(t *testing.T) (*fileStore, *lockTrace) {
 // its sync would take the change as durable.
 func TestFileStoreHoldsTheLockFromAChangeToTheEndOfItsSync(t *testing.T) {
 	fs, trace := openTracedFileStore(t)
-	key, err := backupfmt.ObjectBlobKey("meta", sha256.Sum256([]byte("blob")))
-	if err != nil {
-		t.Fatal(err)
-	}
+	key := testBaseManifestKey(t)
+	dir := path.Dir(key.String())
+	bootDir := path.Dir(dir)
+	filesDir := path.Dir(bootDir)
+	histDir := path.Dir(filesDir)
+	destDir := path.Dir(histDir)
 	if err := fs.Put(t.Context(), key, []byte("blob")); err != nil {
 		t.Fatal(err)
 	}
@@ -218,29 +240,34 @@ func TestFileStoreHoldsTheLockFromAChangeToTheEndOfItsSync(t *testing.T) {
 		t.Fatalf("Delete = %v, want nil", err)
 	}
 	if want := []string{
-		"mkdir .", "sync .", // .tmp has its name.
-		"mkdir .", "sync .", "mkdir shards", "sync shards", "mkdir shards/meta", "sync shards/meta", // The new directories have their names.
-		"rename shards/meta/objects", "sync shards/meta/objects", // The object has its name.
+		"mkdir .", "sync .",
+		"mkdir .", "sync .", "mkdir h", "sync h", "mkdir " + destDir, "sync " + destDir,
+		"mkdir " + histDir, "sync " + histDir, "mkdir " + filesDir, "sync " + filesDir,
+		"mkdir " + bootDir, "sync " + bootDir,
+		"rename " + dir, "sync " + dir,
 		"sync .tmp",
-		"sync shards/meta/objects",                  // The Get settles the directory.
-		"sync .", "sync shards", "sync shards/meta", // PutExclusive settles the ancestor directories.
-		"link shards/meta/objects", "remove .tmp", // PutExclusive conflict runs under the lock.
-		"remove shards/meta/objects", "sync shards/meta/objects", // Delete runs and syncs under the lock.
+		"sync " + dir,
+		"sync .", "sync .", "sync h", "sync " + destDir, "sync " + histDir, "sync " + filesDir, "sync " + bootDir,
+		"link " + dir, "remove .tmp",
+		"remove " + dir, "sync " + dir,
+		"remove " + bootDir, "sync " + bootDir,
+		"remove " + filesDir, "sync " + filesDir,
 	}; !slices.Equal(trace.seen, want) {
 		t.Fatalf("Put, Get, PutExclusive conflict, and Delete did %q, want %q", trace.seen, want)
 	}
-	// Nothing answers from the names of the unfinished uploads.
 	if want := []string{"sync .tmp", "remove .tmp"}; !slices.Equal(trace.unlocked, want) {
-		t.Fatalf("the store did %q without its lock, want %q", trace.unlocked, want)
+		t.Fatalf("store did %q without its lock, want %q", trace.unlocked, want)
 	}
 }
 
-// Delete removes the directory of a base that it empties. A Put or a
-// PutExclusive that runs between those steps and its own change of a name
-// would lose that directory.
 func TestFileStoreHoldsTheLockOverTheDirectoryOfABase(t *testing.T) {
 	fs, trace := openTracedFileStore(t)
 	key := testBaseManifestKey(t)
+	dir := path.Dir(key.String())
+	bootDir := path.Dir(dir)
+	filesDir := path.Dir(bootDir)
+	histDir := path.Dir(filesDir)
+	destDir := path.Dir(histDir)
 	if err := fs.Put(t.Context(), key, []byte("manifest")); err != nil {
 		t.Fatal(err)
 	}
@@ -250,28 +277,37 @@ func TestFileStoreHoldsTheLockOverTheDirectoryOfABase(t *testing.T) {
 	if err := fs.Delete(t.Context(), key); err != nil {
 		t.Fatalf("Delete = %v, want nil", err)
 	}
-	const base = "shards/meta/bases/00000000000000000001-0000000000"
 	if want := []string{
-		"mkdir .", "sync .", // .tmp has its name.
-		"mkdir .", "sync .", "mkdir shards", "sync shards", "mkdir shards/meta", "sync shards/meta",
-		"mkdir shards/meta/bases", "sync shards/meta/bases", // The directory of the base has its name.
-		"rename " + base, "sync " + base, // The manifest has its name.
+		"mkdir .", "sync .",
+		"mkdir .", "sync .", "mkdir h", "sync h", "mkdir " + destDir, "sync " + destDir,
+		"mkdir " + histDir, "sync " + histDir, "mkdir " + filesDir, "sync " + filesDir,
+		"mkdir " + bootDir, "sync " + bootDir,
+		"rename " + dir, "sync " + dir,
 		"sync .tmp",
-		"sync .", "sync shards", "sync shards/meta", "sync shards/meta/bases", "sync " + base, // PutExclusive settles the ancestor directories.
-		"link " + base, "remove .tmp", // PutExclusive conflict runs under the lock.
-		"remove " + base, "sync " + base, // Delete removes the manifest.
-		"remove shards/meta/bases", "sync shards/meta/bases", // Delete removes the empty directory.
+		"sync .", "sync .", "sync h", "sync " + destDir, "sync " + histDir, "sync " + filesDir, "sync " + bootDir,
+		"link " + dir, "sync " + dir, "remove .tmp",
+		"remove " + dir, "sync " + dir,
+		"remove " + bootDir, "sync " + bootDir,
+		"remove " + filesDir, "sync " + filesDir,
 	}; !slices.Equal(trace.seen, want) {
 		t.Fatalf("Put, PutExclusive conflict, and Delete did %q, want %q", trace.seen, want)
 	}
 	if want := []string{"sync .tmp", "remove .tmp"}; !slices.Equal(trace.unlocked, want) {
-		t.Fatalf("the store did %q without its lock, want %q", trace.unlocked, want)
+		t.Fatalf("store did %q without its lock, want %q", trace.unlocked, want)
 	}
 }
 
 func testBaseManifestKey(t *testing.T) backupfmt.ObjectKey {
 	t.Helper()
-	key, err := backupfmt.BaseManifestKey("meta", 1, 0)
+	dest, err := backupfmt.ParseDestinationID("0123456789abcdef0123456789abcdef")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hid, err := ids.HistoryIDFromBytes(bytes.Repeat([]byte{0x11}, ids.HistoryIDSize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := backupfmt.FileKey(dest, backupfmt.HistoryRef{Index: 1, ID: hid}, 1, "meta", 1, sha256.Sum256([]byte("manifest")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -358,9 +394,9 @@ func TestFileStoreDeleteFailsWhenItCannotListTheDirectoryOfABase(t *testing.T) {
 	if err := fs.Delete(t.Context(), key); err != nil {
 		t.Fatalf("retry Delete = %v, want nil", err)
 	}
-	dirs, err := fs.root.List(path.Dir(baseDir))
+	dirs, err := fs.root.List(path.Dir(path.Dir(baseDir)))
 	if err != nil || len(dirs) != 0 {
-		t.Fatalf("bases/ after retry Delete = %q, %v; want empty", dirs, err)
+		t.Fatalf("f/ after retry Delete = %q, %v; want empty", dirs, err)
 	}
 }
 

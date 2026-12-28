@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/backup/objstore"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
@@ -27,7 +28,7 @@ func ReadItem(ctx context.Context, store objstore.Reader, destID backupfmt.Desti
 }
 
 func readItemAt(ctx context.Context, store objstore.Reader, key backupfmt.ObjectKey, index backupfmt.LogIndex) (opt.Val[backupfmt.KnownItem], error) {
-	payload, exists, err := readPayload(ctx, store, key)
+	hdr, payload, exists, err := readPayload(ctx, store, key)
 	if !exists || err != nil {
 		return opt.None[backupfmt.KnownItem](), err
 	}
@@ -35,31 +36,39 @@ func readItemAt(ctx context.Context, store objstore.Reader, key backupfmt.Object
 	if err != nil {
 		return opt.None[backupfmt.KnownItem](), fmt.Errorf("read log item %d: %w", index, err)
 	}
+	if hdr.DatabaseID != it.ItemIdentity().DatabaseID() {
+		return opt.None[backupfmt.KnownItem](), fmt.Errorf("read log item %d: envelope database ID %s does not match item database ID %s", index, hdr.DatabaseID, it.ItemIdentity().DatabaseID())
+	}
 	return opt.Some(backupfmt.KnownItem{Index: index, Item: it}), nil
 }
 
 // ReadCommit returns commit seq of hist under destID, or None when that number
 // is free.
 func ReadCommit(ctx context.Context, store objstore.Reader, destID backupfmt.DestinationID, hist backupfmt.HistoryRef, seq backupfmt.CommitSeq) (opt.Val[Commit], error) {
+	c, _, err := readCommit(ctx, store, destID, hist, seq)
+	return c, err
+}
+
+func readCommit(ctx context.Context, store objstore.Reader, destID backupfmt.DestinationID, hist backupfmt.HistoryRef, seq backupfmt.CommitSeq) (opt.Val[Commit], ids.DatabaseID, error) {
 	key, err := backupfmt.CommitKey(destID, hist, seq)
 	if err != nil {
-		return opt.None[Commit](), err
+		return opt.None[Commit](), ids.DatabaseID{}, err
 	}
-	payload, exists, err := readPayload(ctx, store, key)
+	hdr, payload, exists, err := readPayload(ctx, store, key)
 	if !exists || err != nil {
-		return opt.None[Commit](), err
+		return opt.None[Commit](), ids.DatabaseID{}, err
 	}
 	c, id, err := backupfmt.DecodeCommit(payload)
 	if err != nil {
-		return opt.None[Commit](), fmt.Errorf("read %s: %w", key.IdentName(), err)
+		return opt.None[Commit](), ids.DatabaseID{}, fmt.Errorf("read %s: %w", key.IdentName(), err)
 	}
 	if c.Place.Seq != seq || c.Place.History != hist.Index {
-		return opt.None[Commit](), fmt.Errorf("object %s holds commit for %v", key.IdentName(), c.Place)
+		return opt.None[Commit](), ids.DatabaseID{}, fmt.Errorf("object %s holds commit for %v", key.IdentName(), c.Place)
 	}
 	if err := checkCommitObjects(destID, hist, c); err != nil {
-		return opt.None[Commit](), fmt.Errorf("object %s: %w", key.IdentName(), err)
+		return opt.None[Commit](), ids.DatabaseID{}, fmt.Errorf("object %s: %w", key.IdentName(), err)
 	}
-	return opt.Some(Commit{Commit: c, ID: id}), nil
+	return opt.Some(Commit{Commit: c, ID: id}), hdr.DatabaseID, nil
 }
 
 // ReadBaseManifest returns the base manifest at key under destID, or None when
@@ -71,13 +80,16 @@ func ReadBaseManifest(ctx context.Context, store objstore.Reader, destID backupf
 	if !ok {
 		return none, fmt.Errorf("manifest key %s does not belong to destination %s", key.IdentName(), destID)
 	}
-	payload, exists, err := readPayload(ctx, store, key)
+	hdr, payload, exists, err := readPayload(ctx, store, key)
 	if !exists || err != nil {
 		return none, err
 	}
 	m, err := backupfmt.DecodeBaseManifest(payload)
 	if err != nil {
 		return none, fmt.Errorf("read %s: %w", key.IdentName(), err)
+	}
+	if hdr.DatabaseID != m.DatabaseID {
+		return none, fmt.Errorf("read %s: envelope database ID %s does not match manifest database ID %s", key.IdentName(), hdr.DatabaseID, m.DatabaseID)
 	}
 	if m.ShardID != own.Shard {
 		return none, fmt.Errorf("object %s holds a manifest of shard %s", key.IdentName(), m.ShardID)
@@ -134,19 +146,19 @@ func checkBaseStateDestination(destID backupfmt.DestinationID, st backupfmt.Base
 	return nil
 }
 
-func readPayload(ctx context.Context, store objstore.Reader, key backupfmt.ObjectKey) ([]byte, bool, error) {
+func readPayload(ctx context.Context, store objstore.Reader, key backupfmt.ObjectKey) (backupfmt.EnvelopeHeader, []byte, bool, error) {
 	data, err := store.Get(ctx, key)
 	if errors.Is(err, objstore.ErrNotFound) {
-		return nil, false, nil
+		return backupfmt.EnvelopeHeader{}, nil, false, nil
 	}
 	if err != nil {
-		return nil, false, err
+		return backupfmt.EnvelopeHeader{}, nil, false, err
 	}
-	_, payload, err := backupfmt.DecodeEnvelope(data)
+	hdr, payload, err := backupfmt.DecodeEnvelope(data)
 	if err != nil {
-		return nil, false, fmt.Errorf("read %s: %w", key.IdentName(), err)
+		return backupfmt.EnvelopeHeader{}, nil, false, fmt.Errorf("read %s: %w", key.IdentName(), err)
 	}
-	return payload, true, nil
+	return hdr, payload, true, nil
 }
 
 // lastOf returns the largest contiguous number after from that exists, or
@@ -246,11 +258,18 @@ func lastItemFrom(ctx context.Context, store objstore.Reader, first backupfmt.Kn
 	if !ok {
 		return backupfmt.KnownItem{}, fmt.Errorf("log item %d: %w", i, objstore.ErrNotFound)
 	}
+	if firstDB, lastDB := first.Item.ItemIdentity().DatabaseID(), last.Item.ItemIdentity().DatabaseID(); lastDB != firstDB {
+		return backupfmt.KnownItem{}, fmt.Errorf("log item %d database ID %s does not match log item 1 database ID %s", i, lastDB, firstDB)
+	}
 	return last, nil
 }
 
 // StateOf returns the newest base state after commit c of hist under destID.
 func StateOf(ctx context.Context, store objstore.Reader, destID backupfmt.DestinationID, hist backupfmt.HistoryRef, c Commit) (backupfmt.BaseState, error) {
+	return stateOf(ctx, store, destID, hist, c, opt.None[ids.DatabaseID]())
+}
+
+func stateOf(ctx context.Context, store objstore.Reader, destID backupfmt.DestinationID, hist backupfmt.HistoryRef, c Commit, wantDB opt.Val[ids.DatabaseID]) (backupfmt.BaseState, error) {
 	switch b := c.Commit.Bases.(type) {
 	case backupfmt.NewBases:
 		if err := checkBaseStateDestination(destID, b.State); err != nil {
@@ -260,13 +279,16 @@ func StateOf(ctx context.Context, store objstore.Reader, destID backupfmt.Destin
 	case backupfmt.NoBases:
 		return backupfmt.BaseState{}, nil
 	case backupfmt.BasesAt:
-		sOpt, err := ReadCommit(ctx, store, destID, hist, b.Seq)
+		sOpt, dbID, err := readCommit(ctx, store, destID, hist, b.Seq)
 		if err != nil {
 			return backupfmt.BaseState{}, err
 		}
 		s, ok := sOpt.Get()
 		if !ok {
 			return backupfmt.BaseState{}, missingCommit(destID, hist, b.Seq)
+		}
+		if expected, hasWant := wantDB.Get(); hasWant && dbID != expected {
+			return backupfmt.BaseState{}, fmt.Errorf("commit %s database ID %s does not match archive database ID %s", commitKeyName(destID, hist, b.Seq), dbID, expected)
 		}
 		nb, ok := s.Commit.Bases.(backupfmt.NewBases)
 		if !ok {
@@ -428,13 +450,18 @@ func (h *History) LoadAll(ctx context.Context) error {
 }
 
 func (h *History) read(ctx context.Context, s Segment, seq backupfmt.CommitSeq) (Commit, error) {
-	cOpt, err := ReadCommit(ctx, h.store, h.Destination, s.History, seq)
+	cOpt, dbID, err := readCommit(ctx, h.store, h.Destination, s.History, seq)
 	if err != nil {
 		return Commit{}, err
 	}
 	c, ok := cOpt.Get()
 	if !ok {
 		return Commit{}, missingCommit(h.Destination, s.History, seq)
+	}
+	if h.Item != nil {
+		if wantDB := h.Item.ItemIdentity().DatabaseID(); dbID != wantDB {
+			return Commit{}, fmt.Errorf("commit %s database ID %s does not match archive database ID %s", commitKeyName(h.Destination, s.History, seq), dbID, wantDB)
+		}
 	}
 	return c, nil
 }
@@ -673,7 +700,11 @@ func (h *History) openParent(ctx context.Context, i int, closed opt.Val[backupfm
 
 // State returns the newest base state after at.
 func (h *History) State(ctx context.Context, at At) (backupfmt.BaseState, error) {
-	return StateOf(ctx, h.store, h.Destination, h.Segments[at.Segment].History, at.Commit)
+	var wantDB opt.Val[ids.DatabaseID]
+	if h.Item != nil {
+		wantDB = opt.Some(h.Item.ItemIdentity().DatabaseID())
+	}
+	return stateOf(ctx, h.store, h.Destination, h.Segments[at.Segment].History, at.Commit, wantDB)
 }
 
 // EndState returns the newest base state at the end of segment i.

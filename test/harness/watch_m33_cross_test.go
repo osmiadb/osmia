@@ -26,6 +26,7 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/procrunner"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
+	"github.com/osmiadb/osmia/test/harness/archive"
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/check/fencecheck"
 	"github.com/osmiadb/osmia/test/harness/check/watchcheck"
@@ -562,52 +563,66 @@ func TestWatchM33KillQueryVsKillWatchUnderDiskFullAndSaturation(t *testing.T) {
 	watchM33StopClean(t, proc, cl, sock)
 }
 
-func readLocalArchiveWatermarks(bdir string) (backupfmt.NodeWatermarks, int, bool) {
-	wmRaw, err := os.ReadFile(filepath.Join(bdir, "watermarks", "single.pb"))
-	if err != nil {
-		return backupfmt.NodeWatermarks{}, 0, false
-	}
-	_, payload, err := backupfmt.DecodeEnvelope(wmRaw)
-	if err != nil {
-		return backupfmt.NodeWatermarks{}, 0, false
-	}
-	wm, err := backupfmt.DecodeNodeWatermarks(payload)
-	if err != nil {
-		return backupfmt.NodeWatermarks{}, 0, false
-	}
-	manifests := 0
-	_ = filepath.WalkDir(filepath.Join(bdir, "shards"), func(p string, d os.DirEntry, err error) error {
-		if err == nil && !d.IsDir() && filepath.Base(p) == "manifest.pb" {
-			manifests++
+func readLocalArchiveRange(bdir string) (int, backupfmt.UnixNanos, bool) {
+	objs := map[string][]byte{}
+	err := filepath.WalkDir(bdir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
 		}
+		rel, rerr := filepath.Rel(bdir, p)
+		if rerr != nil {
+			return nil
+		}
+		rel = filepath.ToSlash(rel)
+		if strings.HasPrefix(rel, ".tmp/") {
+			return nil
+		}
+		b, rerr := os.ReadFile(p)
+		if rerr != nil {
+			return nil
+		}
+		objs[rel] = b
 		return nil
 	})
-	return wm, manifests, true
+	if err != nil || len(objs) == 0 {
+		return 0, 0, false
+	}
+	destOpt, findings := archive.Read(objs)
+	if len(findings) > 0 {
+		return 0, 0, false
+	}
+	dest, ok := destOpt.Get()
+	if !ok {
+		return 0, 0, false
+	}
+	snap, ok := dest.Latest().(archive.Snapshot)
+	if !ok {
+		return 0, 0, false
+	}
+	r, has := dest.Restorable().Get()
+	if !has {
+		return 0, 0, false
+	}
+	return len(snap.Shards), r.Last, true
 }
 
 func waitLocalBackupReady(t *testing.T, ctx context.Context, ctl *control, bdir string, wantShards int, minTime time.Time) {
 	t.Helper()
 	var (
-		lastManifests int
-		lastMaxHigh   time.Time
-		lastWMOK      bool
+		lastShards  int
+		lastMaxHigh time.Time
+		lastOK      bool
 	)
 	ok := procrunner.Until(15*time.Second, func() bool {
 		if ctx.Err() != nil {
 			return false
 		}
-		wm, manifests, ok := readLocalArchiveWatermarks(bdir)
-		lastManifests = manifests
-		lastWMOK = ok
+		shards, maxHigh, ok := readLocalArchiveRange(bdir)
+		lastShards = shards
+		lastOK = ok
 		if ok {
-			var maxHigh backupfmt.UnixNanos
-			for _, sw := range wm.Watermarks {
-				if sw.HighTime > maxHigh {
-					maxHigh = sw.HighTime
-				}
-			}
 			lastMaxHigh = time.Unix(0, int64(maxHigh)).UTC()
-			if manifests >= wantShards && lastMaxHigh.After(minTime) {
+			if shards >= wantShards && lastMaxHigh.After(minTime) {
 				return true
 			}
 		}
@@ -617,7 +632,7 @@ func waitLocalBackupReady(t *testing.T, ctx context.Context, ctl *control, bdir 
 		return false
 	})
 	if !ok {
-		t.Fatalf("backup archive %s did not reach %d shard bases past %s (wmOK=%t manifests=%d maxHigh=%s)", bdir, wantShards, minTime.Format(time.RFC3339Nano), lastWMOK, lastManifests, lastMaxHigh.Format(time.RFC3339Nano))
+		t.Fatalf("backup archive %s did not reach %d shard bases past %s (ok=%t shards=%d maxHigh=%s)", bdir, wantShards, minTime.Format(time.RFC3339Nano), lastOK, lastShards, lastMaxHigh.Format(time.RFC3339Nano))
 	}
 }
 

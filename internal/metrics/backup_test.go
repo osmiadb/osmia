@@ -18,10 +18,28 @@ func TestBackupMetricsOmitLagUntilEnabled(t *testing.T) {
 	if got := scrapeLine(t, r, "osmia_backup_lag_seconds"); got != "" {
 		t.Fatalf("initial lag = %q, want no series", got)
 	}
-	cur := Backup{PendingWALBytes: 4096}
+	if got := scrapeLine(t, r, "osmia_backup_unrestorable"); got != "osmia_backup_unrestorable 0" {
+		t.Fatalf("initial unrestorable = %q, want 0", got)
+	}
+	for _, reason := range backupHaltReasonLabels {
+		want := `osmia_backup_halted{reason="` + reason + `"} 0`
+		if got := scrapeLine(t, r, `osmia_backup_halted{reason="`+reason+`"}`); got != want {
+			t.Fatalf("initial halted %s = %q, want %q", reason, got, want)
+		}
+	}
+	cur := Backup{PendingWALBytes: 4096, HaltReason: "history_conflict", Unrestorable: true}
 	r.ObserveBackup(func() Backup { return cur })
 	if got := scrapeLine(t, r, "osmia_backup_pending_wal_bytes"); got != "osmia_backup_pending_wal_bytes 4096" {
 		t.Fatalf("pending = %q, want 4096", got)
+	}
+	if got := scrapeLine(t, r, "osmia_backup_unrestorable"); got != "osmia_backup_unrestorable 1" {
+		t.Fatalf("unrestorable = %q, want 1", got)
+	}
+	if got := scrapeLine(t, r, `osmia_backup_halted{reason="history_conflict"}`); got != `osmia_backup_halted{reason="history_conflict"} 1` {
+		t.Fatalf("halted history_conflict = %q, want 1", got)
+	}
+	if got := scrapeLine(t, r, `osmia_backup_halted{reason="destination_missing"}`); got != `osmia_backup_halted{reason="destination_missing"} 0` {
+		t.Fatalf("halted destination_missing = %q, want 0", got)
 	}
 	if got := scrapeLine(t, r, "osmia_backup_lag_seconds"); got != "" {
 		t.Fatalf("lag before EnableBackupLag = %q, want no series", got)

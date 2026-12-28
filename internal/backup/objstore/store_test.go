@@ -5,8 +5,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"math"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -22,10 +24,24 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/s3fake"
 )
 
+func testDest(t *testing.T) (backupfmt.DestinationID, backupfmt.HistoryRef) {
+	t.Helper()
+	dest, err := backupfmt.ParseDestinationID("0123456789abcdef0123456789abcdef")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hid, err := ids.HistoryIDFromBytes(bytes.Repeat([]byte{0x11}, ids.HistoryIDSize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dest, backupfmt.HistoryRef{Index: 1, ID: hid}
+}
+
 func testBlobKey(t *testing.T, shard ids.ShardID, label string) backupfmt.ObjectKey {
 	t.Helper()
+	dest, hist := testDest(t)
 	sum := sha256.Sum256([]byte(label))
-	k, err := backupfmt.ObjectBlobKey(shard, sum)
+	k, err := backupfmt.FileKey(dest, hist, 1, shard, 1, sum)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,7 +50,10 @@ func testBlobKey(t *testing.T, shard ids.ShardID, label string) backupfmt.Object
 
 func testWalKey(t *testing.T, shard ids.ShardID, first, last logentry.LSN) backupfmt.ObjectKey {
 	t.Helper()
-	k, err := backupfmt.WalSegmentKey(shard, first, last)
+	dest, hist := testDest(t)
+	_ = shard
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d-%d", first, last)))
+	k, err := backupfmt.WALKey(dest, hist, backupfmt.CommitSeq(last), 1, backupfmt.ObjectSeq(first), sum)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +195,8 @@ func runStoreContract(t *testing.T, st objstore.Store) {
 	if err := st.Put(ctx, shard1Blob, []byte("s1")); err != nil {
 		t.Fatal(err)
 	}
-	metaObjs, err := st.List(ctx, "shards/meta/objects/")
+	metaPrefix := path.Dir(blobA.String()) + "/"
+	metaObjs, err := st.List(ctx, metaPrefix)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +231,7 @@ func runStoreContract(t *testing.T, st objstore.Store) {
 		t.Fatalf("PartSize = %d, want %d", up.PartSize, objstore.MinMultipartPartSize)
 	}
 	// List must not expose unfinished multipart uploads.
-	listedBefore, err := st.List(ctx, "shards/meta/objects/")
+	listedBefore, err := st.List(ctx, metaPrefix)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -237,7 +257,7 @@ func runStoreContract(t *testing.T, st objstore.Store) {
 	if len(resumedParts) != 2 || resumedParts[0].PartNumber != 1 || resumedParts[1].PartNumber != 2 {
 		t.Fatalf("ListUploadedParts = %+v, want parts 1 and 2", resumedParts)
 	}
-	inc, err := st.ListIncomplete(ctx, "shards/meta/objects/")
+	inc, err := st.ListIncomplete(ctx, metaPrefix)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -265,7 +285,7 @@ func runStoreContract(t *testing.T, st objstore.Store) {
 	if _, err := st.UploadPart(ctx, upAbort, 1, []byte("partial")); err != nil {
 		t.Fatal(err)
 	}
-	incAbort, err := st.ListIncomplete(ctx, "shards/shard_1/")
+	incAbort, err := st.ListIncomplete(ctx, path.Dir(abortKey.String())+"/")
 	if err != nil || len(incAbort) != 1 {
 		t.Fatalf("ListIncomplete before abort = %+v, %v; want 1 entry", incAbort, err)
 	}
@@ -521,11 +541,8 @@ func TestFileStoreCleanupStagedTempFiles(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 
-	writer, err := backupfmt.ParseWriterID("w")
-	if err != nil {
-		t.Fatal(err)
-	}
-	key, err := backupfmt.WatermarksKey(writer)
+	dest, hist := testDest(t)
+	key, err := backupfmt.CommitKey(dest, hist, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -568,10 +585,6 @@ func longestKeys(t *testing.T) []backupfmt.ObjectKey {
 	if err != nil {
 		t.Fatal(err)
 	}
-	writer, err := backupfmt.ParseWriterID(strings.Repeat("w", 128))
-	if err != nil {
-		t.Fatal(err)
-	}
 	hist := backupfmt.HistoryRef{Index: math.MaxUint64, ID: hid}
 	shard := ids.ShardID("shard_18446744073709551615")
 	sum := sha256.Sum256([]byte("longest"))
@@ -587,10 +600,6 @@ func longestKeys(t *testing.T) []backupfmt.ObjectKey {
 		must(backupfmt.CommitKey(dest, hist, math.MaxUint64)),
 		must(backupfmt.WALKey(dest, hist, math.MaxUint64, math.MaxUint64, math.MaxUint64, sum)),
 		must(backupfmt.FileKey(dest, hist, math.MaxUint64, shard, math.MaxUint64, sum)),
-		must(backupfmt.WatermarksKey(writer)),
-		must(backupfmt.ObjectBlobKey(shard, sum)),
-		must(backupfmt.BaseManifestKey(shard, math.MaxUint64, backupfmt.MaxBaseGen)),
-		must(backupfmt.WalSegmentKey(shard, math.MaxUint64, math.MaxUint64)),
 	}
 }
 
@@ -699,21 +708,24 @@ func TestListPageBoundsAndPaginationContract(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := m.ListPage(ctx, "shards/meta/wal/", opt.None[objstore.PageCursor](), -1); err == nil {
+	dest, hist := testDest(t)
+	walPrefix := backupfmt.WALPrefix(dest, hist)
+	destPrefix := backupfmt.DestinationPrefix(dest)
+	if _, err := m.ListPage(ctx, walPrefix, opt.None[objstore.PageCursor](), -1); err == nil {
 		t.Fatal("ListPage(-1) succeeded, want error")
 	}
-	if _, err := m.ListPage(ctx, "shards/meta/wal/", opt.Some(objstore.PageCursor("")), 10); err == nil {
+	if _, err := m.ListPage(ctx, walPrefix, opt.Some(objstore.PageCursor("")), 10); err == nil {
 		t.Fatal("ListPage(Some(empty cursor)) succeeded, want error")
 	}
 	// maxKeys > MaxListPageSize must be capped to MaxListPageSize (1,000).
-	p1, err := m.ListPage(ctx, "shards/meta/wal/", opt.None[objstore.PageCursor](), 5000)
+	p1, err := m.ListPage(ctx, walPrefix, opt.None[objstore.PageCursor](), 5000)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(p1.Objects) != objstore.MaxListPageSize || !p1.NextCursor.IsSome() {
 		t.Fatalf("page 1 len=%d next=%v, want len=%d and Some cursor", len(p1.Objects), p1.NextCursor, objstore.MaxListPageSize)
 	}
-	p2, err := m.ListPage(ctx, "shards/meta/wal/", p1.NextCursor, 5000)
+	p2, err := m.ListPage(ctx, walPrefix, p1.NextCursor, 5000)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -738,14 +750,14 @@ func TestListPageBoundsAndPaginationContract(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if _, err := st.ListIncompletePage(ctx, "shards/", opt.Some(objstore.PageCursor("")), 2); err == nil {
+		if _, err := st.ListIncompletePage(ctx, destPrefix, opt.Some(objstore.PageCursor("")), 2); err == nil {
 			t.Fatal("ListIncompletePage(Some(empty cursor)) succeeded, want error")
 		}
 		var got []objstore.IncompleteUpload
 		var cursor opt.Val[objstore.PageCursor]
 		pages := 0
 		for {
-			pg, err := st.ListIncompletePage(ctx, "shards/", cursor, 2)
+			pg, err := st.ListIncompletePage(ctx, destPrefix, cursor, 2)
 			if err != nil {
 				t.Fatal(err)
 			}

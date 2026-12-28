@@ -30,3 +30,34 @@ func TestBackupKillInBaseUploadHoldBeforeBump3(t *testing.T) {
 		t.Fatalf("missing scene %s: %+v", SceneBackupRetentionGC, res.Scenes)
 	}
 }
+
+func TestBackupCopyAndRollbackFaultRuns(t *testing.T) {
+	if !*processesFlag {
+		t.Skip("pass -processes to run backup copy and rollback fault variant tests")
+	}
+	for _, tc := range []struct {
+		name  string
+		scene string
+		run   backupFaultDriver
+	}{
+		{"copy_next_to_server", SceneBackupCopyRefused, backupCopyNextToServerFaultRun},
+		{"rollback_to_snapshot", SceneBackupRollbackRefused, backupRollbackToSnapshotFaultRun},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := &Result{Seed: Seed(1), LogLayer: ServerLogLayer, Scenes: check.Scenes{}}
+			injected, err := tc.run(Context(t), t.TempDir(), res.Seed, nil, res)
+			if err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			if injected != 1 {
+				t.Fatalf("injected = %d, want 1", injected)
+			}
+			if len(res.Violations) != 0 {
+				t.Fatalf("unexpected violations: %+v", res.Violations)
+			}
+			if res.Scenes[tc.scene] != 1 {
+				t.Fatalf("missing scene %s: %+v", tc.scene, res.Scenes)
+			}
+		})
+	}
+}

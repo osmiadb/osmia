@@ -3,18 +3,12 @@ package backupcheck
 import (
 	"bytes"
 	"cmp"
-	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"fmt"
-	"hash/crc32"
 	"io"
-	"maps"
 	"path"
 	"path/filepath"
 	"slices"
-	"strconv"
-	"strings"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
@@ -24,33 +18,17 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/test/harness/archive"
 )
 
-var crc32cTable = crc32.MakeTable(crc32.Castagnoli)
-
-type decodedFrame struct {
-	meta  backupfmt.WalEntryMeta
-	entry []byte
-}
-
-type walObj struct {
-	key   string
-	first logentry.LSN
-	last  logentry.LSN
-	data  []byte
-}
-
-type baseObj struct {
-	key      string
-	manifest backupfmt.BaseManifest
-}
-
 type parsedArchive struct {
-	dbID       ids.DatabaseID
-	watermarks map[ids.ShardID]backupfmt.ShardWatermark
-	bases      map[ids.ShardID][]baseObj
-	wals       map[ids.ShardID][]walObj
-	objects    map[ids.ShardID]map[[32]byte][]byte
+	dest      archive.Destination
+	dbID      ids.DatabaseID
+	snap      archive.Snapshot
+	window    archive.RestorableRange
+	bases     map[ids.ShardID]archive.ShardSnapshot
+	allFrames map[ids.ShardID][]archive.WALFrame
+	snapWAL   map[ids.ShardID][]archive.WALFrame
 }
 
 type smPoint struct {
@@ -58,191 +36,93 @@ type smPoint struct {
 	sm   shardmap.Map
 }
 
-func parseArchive(objs map[string][]byte) (*parsedArchive, error) {
+func parseArchive(objs map[string][]byte, target opt.Val[backupfmt.UnixNanos]) (*parsedArchive, error) {
 	if len(objs) == 0 {
 		return nil, errors.New("empty archive")
 	}
-	var dbID opt.Val[ids.DatabaseID]
-	arch := &parsedArchive{
-		watermarks: map[ids.ShardID]backupfmt.ShardWatermark{},
-		bases:      map[ids.ShardID][]baseObj{},
-		wals:       map[ids.ShardID][]walObj{},
-		objects:    map[ids.ShardID]map[[32]byte][]byte{},
+	destOpt, findings := archive.Read(objs)
+	if len(findings) > 0 {
+		return nil, fmt.Errorf("archive finding: %s", findings[0])
 	}
-	for _, k := range slices.Sorted(maps.Keys(objs)) {
-		key, err := backupfmt.ParseObjectKey(k)
-		if err != nil {
-			return nil, fmt.Errorf("invalid key %q: %w", k, err)
+	dest, ok := destOpt.Get()
+	if !ok {
+		return nil, errors.New("archive has no readable destination log")
+	}
+	restRange, ok := dest.Restorable().Get()
+	if !ok {
+		return nil, errors.New("archive has no restorable commit")
+	}
+	var lookup archive.LookupResult
+	if req, hasTarget := target.Get(); hasTarget {
+		if req < restRange.First || req > restRange.Last {
+			return nil, fmt.Errorf("target %d outside [%d, %d]", req, restRange.First, restRange.Last)
 		}
-		hdr, payload, err := backupfmt.DecodeEnvelope(objs[k])
-		if err != nil {
-			return nil, fmt.Errorf("decode envelope %s: %w", key, err)
-		}
-		if cur, ok := dbID.Get(); !ok {
-			dbID = opt.Some(hdr.DatabaseID)
-			arch.dbID = hdr.DatabaseID
-		} else if cur != hdr.DatabaseID {
-			return nil, fmt.Errorf("mixed database IDs: %s and %s", cur, hdr.DatabaseID)
-		}
-		ks := key.String()
-		switch {
-		case ks == "marker":
-			if _, err := backupfmt.DecodeMarker(payload); err != nil {
-				return nil, err
+		lookup = dest.At(req)
+	} else {
+		lookup = dest.Latest()
+	}
+	var snap archive.Snapshot
+	switch r := lookup.(type) {
+	case archive.Snapshot:
+		snap = r
+	case archive.OutsideRetention:
+		return nil, fmt.Errorf("target %d outside retention (%s)", r.Time, r.Reason)
+	case archive.NotRestorable:
+		return nil, fmt.Errorf("target %d is not restorable: %s", r.Time, r.Reason)
+	case archive.NoRestorable:
+		return nil, errors.New("archive has no restorable commit")
+	default:
+		return nil, fmt.Errorf("unexpected archive lookup result %T", r)
+	}
+	bases := make(map[ids.ShardID]archive.ShardSnapshot, len(snap.Shards))
+	snapWAL := make(map[ids.ShardID][]archive.WALFrame, len(snap.Shards))
+	for _, s := range snap.Shards {
+		bases[s.ShardID] = s
+		snapWAL[s.ShardID] = s.WAL
+	}
+	byShardLSN := map[ids.ShardID]map[logentry.LSN]archive.WALFrame{}
+	for _, ci := range dest.OpenCommits() {
+		for _, cf := range ci.Frames {
+			if byShardLSN[cf.ShardID] == nil {
+				byShardLSN[cf.ShardID] = map[logentry.LSN]archive.WALFrame{}
 			}
-		case strings.HasPrefix(ks, "watermarks/"):
-			wm, err := backupfmt.DecodeNodeWatermarks(payload)
-			if err != nil {
-				return nil, err
-			}
-			for _, sw := range wm.Watermarks {
-				prev, ok := arch.watermarks[sw.ShardID]
-				if !ok || sw.HighTime > prev.HighTime || (sw.HighTime == prev.HighTime && sw.ShippedLSN > prev.ShippedLSN) {
-					arch.watermarks[sw.ShardID] = sw
-				}
-			}
-		case strings.HasPrefix(ks, "shards/"):
-			rest := strings.TrimPrefix(ks, "shards/")
-			shardStr, tail, ok := strings.Cut(rest, "/")
-			if !ok {
-				return nil, fmt.Errorf("invalid shard key %s", key)
-			}
-			sid := ids.ShardID(shardStr)
-			switch {
-			case strings.HasPrefix(tail, "bases/"):
-				m, err := backupfmt.DecodeBaseManifest(payload)
-				if err != nil {
-					return nil, err
-				}
-				arch.bases[sid] = append(arch.bases[sid], baseObj{key: ks, manifest: m})
-			case strings.HasPrefix(tail, "wal/"):
-				span, ok := strings.CutSuffix(strings.TrimPrefix(tail, "wal/"), ".wal")
-				if !ok {
-					return nil, fmt.Errorf("invalid WAL key %s", key)
-				}
-				firstStr, lastStr, ok := strings.Cut(span, "-")
-				if !ok {
-					return nil, fmt.Errorf("invalid WAL span %s", key)
-				}
-				first, ferr := strconv.ParseUint(firstStr, 10, 64)
-				last, lerr := strconv.ParseUint(lastStr, 10, 64)
-				if ferr != nil || lerr != nil {
-					return nil, fmt.Errorf("invalid WAL LSN range in %s", key)
-				}
-				arch.wals[sid] = append(arch.wals[sid], walObj{
-					key:   ks,
-					first: logentry.LSN(first),
-					last:  logentry.LSN(last),
-					data:  payload,
-				})
-			case strings.HasPrefix(tail, "objects/"):
-				rawHex := strings.TrimPrefix(tail, "objects/")
-				b, err := hex.DecodeString(rawHex)
-				if err != nil || len(b) != 32 {
-					return nil, fmt.Errorf("invalid object hash %s", key)
-				}
-				var sum [32]byte
-				copy(sum[:], b)
-				if arch.objects[sid] == nil {
-					arch.objects[sid] = map[[32]byte][]byte{}
-				}
-				arch.objects[sid][sum] = payload
-			}
+			byShardLSN[cf.ShardID][cf.Frame.Meta.LSN] = cf.Frame
 		}
 	}
-	for _, sid := range slices.Sorted(maps.Keys(arch.bases)) {
-		raw := arch.bases[sid]
-		best := map[logentry.LSN]baseObj{}
-		for _, b := range raw {
-			prev, ok := best[b.manifest.CheckpointLSN]
-			if !ok || b.manifest.Generation > prev.manifest.Generation {
-				best[b.manifest.CheckpointLSN] = b
-			}
+	allFrames := make(map[ids.ShardID][]archive.WALFrame, len(byShardLSN))
+	for sid, m := range byShardLSN {
+		frames := make([]archive.WALFrame, 0, len(m))
+		for _, fr := range m {
+			frames = append(frames, fr)
 		}
-		lsns := slices.Sorted(maps.Keys(best))
-		out := make([]baseObj, 0, len(lsns))
-		for _, lsn := range lsns {
-			out = append(out, best[lsn])
-		}
-		arch.bases[sid] = out
-	}
-	for _, sid := range slices.Sorted(maps.Keys(arch.wals)) {
-		spans := arch.wals[sid]
-		slices.SortFunc(spans, func(a, b walObj) int {
-			if c := cmp.Compare(a.first, b.first); c != 0 {
-				return c
-			}
-			return cmp.Compare(a.last, b.last)
+		slices.SortFunc(frames, func(a, b archive.WALFrame) int {
+			return cmp.Compare(a.Meta.LSN, b.Meta.LSN)
 		})
-		arch.wals[sid] = spans
+		allFrames[sid] = frames
 	}
-	return arch, nil
+	return &parsedArchive{
+		dest:      dest,
+		dbID:      dest.Identity().DatabaseID(),
+		snap:      snap,
+		window:    restRange,
+		bases:     bases,
+		allFrames: allFrames,
+		snapWAL:   snapWAL,
+	}, nil
 }
 
-func computeWindow(arch *parsedArchive) (backupfmt.UnixNanos, backupfmt.UnixNanos, []smPoint, error) {
-	metaBases := arch.bases[shardmap.MetaID]
-	if len(metaBases) == 0 {
-		return 0, 0, nil, errors.New("missing meta base checkpoint")
+func computeSMHistory(arch *parsedArchive) ([]smPoint, error) {
+	metaBase, ok := arch.bases[shardmap.MetaID]
+	if !ok {
+		return nil, errors.New("missing meta base checkpoint")
 	}
-	history, err := metaSMHistory(arch, metaBases[0])
-	if err != nil {
-		return 0, 0, nil, err
-	}
-	if len(history) == 0 {
-		return 0, 0, nil, errors.New("missing shard_map in meta")
-	}
-	latest := history[len(history)-1].sm
-	shards := append([]ids.ShardID{shardmap.MetaID, shardmap.GlobalID}, latest.ActiveTenantShards()...)
-	var tMin, tSafe backupfmt.UnixNanos
-	for i, sid := range shards {
-		bases := arch.bases[sid]
-		if len(bases) == 0 {
-			return 0, 0, nil, fmt.Errorf("missing base checkpoint for shard %q", sid)
-		}
-		wm, ok := arch.watermarks[sid]
-		if !ok {
-			return 0, 0, nil, fmt.Errorf("missing watermark for shard %q", sid)
-		}
-		minCut := bases[0].manifest.CutTime
-		for _, b := range bases[1:] {
-			minCut = min(minCut, b.manifest.CutTime)
-		}
-		if i == 0 {
-			tMin, tSafe = minCut, wm.HighTime
-		} else {
-			tMin = max(tMin, minCut)
-			tSafe = min(tSafe, wm.HighTime)
-		}
-	}
-	return tMin, tSafe, history, nil
-}
-
-func metaSMHistory(arch *parsedArchive, base baseObj) (out []smPoint, retErr error) {
 	mem := vfs.NewMem()
-	sdir := "meta"
-	if err := vfs.MkdirAll(mem, sdir); err != nil {
-		return nil, err
-	}
-	for _, f := range base.manifest.Files {
-		payload, ok := arch.objects[shardmap.MetaID][f.SHA256]
-		if !ok {
-			return nil, fmt.Errorf("missing meta object %x", f.SHA256)
-		}
-		full := filepath.Join(sdir, filepath.FromSlash(f.Path))
-		if err := vfs.MkdirAll(mem, filepath.Dir(full)); err != nil {
-			return nil, err
-		}
-		if err := writeMemFile(mem, full, payload); err != nil {
-			return nil, err
-		}
-	}
-	m, err := openInspectMachine(mem, sdir, true)
+	m, err := openBaseMachine(mem, metaBase, "meta")
 	if err != nil {
 		return nil, err
 	}
-	defer func() {
-		retErr = errors.Join(retErr, m.Close())
-	}()
+	defer func() { _ = m.Close() }()
+	var out []smPoint
 	if raw, found, err := readKey(m, keyspace.ShardMapKey()); err != nil {
 		return nil, err
 	} else if found {
@@ -250,36 +130,30 @@ func metaSMHistory(arch *parsedArchive, base baseObj) (out []smPoint, retErr err
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, smPoint{time: base.manifest.CutTime, sm: sm})
+		out = append(out, smPoint{time: metaBase.Manifest.CutTime, sm: sm})
 	}
-	nextLSN := base.manifest.CheckpointLSN + 1
-	for _, sp := range arch.wals[shardmap.MetaID] {
-		if sp.last < nextLSN {
+	nextLSN := metaBase.Manifest.CheckpointLSN + 1
+	for _, fr := range arch.allFrames[shardmap.MetaID] {
+		if fr.Meta.LSN < nextLSN {
 			continue
 		}
-		frames, err := decodeWAL(sp.data)
+		entry, err := logentry.DecodeEntry(fr.Meta.LSN, fr.Entry)
 		if err != nil {
 			return nil, err
 		}
-		for _, fr := range frames {
-			if fr.meta.LSN < nextLSN {
-				continue
-			}
-			entry, err := logentry.DecodeEntry(fr.meta.LSN, fr.entry)
-			if err != nil {
-				return nil, err
-			}
-			for _, mut := range entry.Mutations {
-				if put, ok := mut.(logentry.TablePut); ok && bytes.Equal(put.Key, keyspace.ShardMapKey()) {
-					sm, err := shardmap.Unmarshal(put.Value)
-					if err != nil {
-						return nil, err
-					}
-					out = append(out, smPoint{time: fr.meta.Time, sm: sm})
+		for _, mut := range entry.Mutations {
+			if put, ok := mut.(logentry.TablePut); ok && bytes.Equal(put.Key, keyspace.ShardMapKey()) {
+				sm, err := shardmap.Unmarshal(put.Value)
+				if err != nil {
+					return nil, err
 				}
+				out = append(out, smPoint{time: fr.Meta.Time, sm: sm})
 			}
-			nextLSN = fr.meta.LSN + 1
 		}
+		nextLSN = fr.Meta.LSN + 1
+	}
+	if len(out) == 0 {
+		return nil, errors.New("missing shard_map in meta")
 	}
 	return out, nil
 }
@@ -292,61 +166,6 @@ func shardMapAt(history []smPoint, target backupfmt.UnixNanos) shardmap.Map {
 		}
 	}
 	return chosen
-}
-
-func selectBase(arch *parsedArchive, sid ids.ShardID, target backupfmt.UnixNanos) (baseObj, error) {
-	bases := arch.bases[sid]
-	var chosen opt.Val[baseObj]
-	for _, b := range bases {
-		if b.manifest.CutTime <= target {
-			cur, ok := chosen.Get()
-			if !ok || b.manifest.CutTime > cur.manifest.CutTime ||
-				(b.manifest.CutTime == cur.manifest.CutTime && b.manifest.CheckpointLSN > cur.manifest.CheckpointLSN) {
-				chosen = opt.Some(b)
-			}
-		}
-	}
-	b, ok := chosen.Get()
-	if !ok {
-		return baseObj{}, fmt.Errorf("no base checkpoint at or before %d for shard %q", target, sid)
-	}
-	return b, nil
-}
-
-func decodeWAL(payload []byte) ([]decodedFrame, error) {
-	var out []decodedFrame
-	off := 0
-	for off < len(payload) {
-		start := off
-		if len(payload)-off < 4 {
-			return nil, fmt.Errorf("truncated WAL frame at %d", start)
-		}
-		metaLen := int(binary.LittleEndian.Uint32(payload[off : off+4]))
-		off += 4
-		if metaLen < 0 || len(payload)-off < metaLen+4 {
-			return nil, fmt.Errorf("truncated WAL metadata at %d", start)
-		}
-		metaBytes := payload[off : off+metaLen]
-		off += metaLen
-		entryLen := int(binary.LittleEndian.Uint32(payload[off : off+4]))
-		off += 4
-		if entryLen < 0 || len(payload)-off < entryLen+4 {
-			return nil, fmt.Errorf("truncated WAL entry at %d", start)
-		}
-		entryBytes := payload[off : off+entryLen]
-		off += entryLen
-		wantCRC := binary.LittleEndian.Uint32(payload[off : off+4])
-		if gotCRC := crc32.Checksum(payload[start:off], crc32cTable); gotCRC != wantCRC {
-			return nil, fmt.Errorf("WAL frame CRC mismatch at %d: got %08x want %08x", start, gotCRC, wantCRC)
-		}
-		off += 4
-		meta, err := backupfmt.DecodeWalEntryMeta(metaBytes)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, decodedFrame{meta: meta, entry: bytes.Clone(entryBytes)})
-	}
-	return out, nil
 }
 
 func readKey(m *statemachine.Machine, key []byte) ([]byte, bool, error) {
@@ -362,24 +181,20 @@ func readKey(m *statemachine.Machine, key []byte) ([]byte, bool, error) {
 	return bytes.Clone(val), found, nil
 }
 
-func openBaseMachine(mem *vfs.Mem, arch *parsedArchive, sid ids.ShardID, base baseObj, sdir string) (*statemachine.Machine, error) {
+func openBaseMachine(mem *vfs.Mem, base archive.ShardSnapshot, sdir string) (*statemachine.Machine, error) {
 	if err := vfs.MkdirAll(mem, sdir); err != nil {
 		return nil, err
 	}
-	for _, f := range base.manifest.Files {
-		payload, ok := arch.objects[sid][f.SHA256]
-		if !ok {
-			return nil, fmt.Errorf("missing object %x for shard %q file %s", f.SHA256, sid, f.Path)
-		}
-		full := filepath.Join(sdir, filepath.FromSlash(f.Path))
+	for _, f := range base.Files {
+		full := filepath.Join(sdir, filepath.FromSlash(f.Meta.Path))
 		if err := vfs.MkdirAll(mem, filepath.Dir(full)); err != nil {
 			return nil, err
 		}
-		if err := writeMemFile(mem, full, payload); err != nil {
+		if err := writeMemFile(mem, full, f.Data); err != nil {
 			return nil, err
 		}
 	}
-	return openInspectMachine(mem, sdir, sid == shardmap.MetaID)
+	return openInspectMachine(mem, sdir, base.ShardID == shardmap.MetaID)
 }
 
 func readMetaShardMapEpoch(m *statemachine.Machine) (ids.ShardMapEpoch, error) {

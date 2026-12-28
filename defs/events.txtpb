@@ -135,9 +135,53 @@ events {
   name: "backup_destination_in_use"
   level: LEVEL_ERROR
   message: "backup destination is used by another database"
-  description: "The marker file at the backup destination holds the ID of another DB. The server sends nothing to the destination. It does not start again with the same destination"
+  description: "The backup destination belongs to another database or holds a marker of an incompatible format. The server sends nothing to the destination. It does not start again with the same destination"
   fields { name: "database_id" type: TYPE_STRING note: "the ID of the DB of this server" }
-  fields { name: "destination_database_id" type: TYPE_STRING note: "the ID of the DB in the marker file of the destination" }
+  fields { name: "destination_database_id" type: TYPE_STRING note: "the ID of the DB at the destination, or empty when the format is incompatible" }
+}
+events {
+  name: "backup_history_conflict"
+  level: LEVEL_ERROR
+  message: "backup destination holds another writer in this history"
+  description: "Another writer took the next commit position at the backup destination, or the destination moved past this data directory. The server stops backup shipping and cleanup and keeps serving requests. Specify a new backup destination with no existing backup to resume backups from this data directory"
+  fields { name: "database_id" type: TYPE_STRING note: "the ID of the DB of this server" }
+}
+events {
+  name: "backup_destination_missing"
+  level: LEVEL_ERROR
+  message: "confirmed backup records disappeared from destination"
+  description: "Ledger or commit records that this server previously confirmed are missing at the backup destination (for example, an unmounted volume or deleted objects). The server stops backup shipping and cleanup and keeps serving requests"
+  fields { name: "database_id" type: TYPE_STRING note: "the ID of the DB of this server" }
+}
+events {
+  name: "backup_destination_changed"
+  level: LEVEL_WARN
+  message: "backup destination changed; previous destination is no longer cleaned"
+  description: "The server initialized backups on a new destination URL after previously shipping to another URL. Files at the previous destination are no longer deleted by this server"
+  fields { name: "database_id" type: TYPE_STRING note: "the ID of the DB of this server" }
+}
+events {
+  name: "backup_closed_with_different_retention"
+  level: LEVEL_WARN
+  message: "backup destination was closed with a different retention setting"
+  description: "The server accepted a retention close entry written with a `--backup-retention` setting different from its own"
+  fields { name: "configured_retention_seconds" type: TYPE_UNSIGNED_INTEGER }
+  fields { name: "closed_retention_seconds" type: TYPE_UNSIGNED_INTEGER }
+  fields { name: "closed_at" type: TYPE_STRING note: "the RFC 3339 timestamp when the close entry was written" }
+  fields { name: "restorable_from" type: TYPE_STRING note: "the RFC 3339 oldest restorable timestamp remaining after the close" }
+}
+events {
+  name: "backup_unrestorable_started"
+  level: LEVEL_WARN
+  message: "backup entered an unrestorable range until a new base checkpoint completes"
+  description: "A local WAL gap occurred on a shard; subsequent backup commits are marked unrestorable until a new base checkpoint covering past the gap enters the backup state on every affected shard"
+  fields { name: "shard_id" type: TYPE_STRING }
+}
+events {
+  name: "backup_unrestorable_recovered"
+  level: LEVEL_INFO
+  message: "backup restorable range recovered with a new base checkpoint"
+  description: "New base checkpoints covered past every local WAL gap, and new backup commits are restorable again"
 }
 events {
   name: "jwks_fetch_failing"

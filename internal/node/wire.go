@@ -602,8 +602,9 @@ func (n *Node) server() sysview.Server {
 		},
 	}
 	if n.shipper != nil {
-		s.BackupStats = n.shipper.Stats
+		s.BackupStats = func() sysview.BackupStats { return backupSysviewStatsOf(n.shipper) }
 	}
+	s.DatabaseID = n.DatabaseID
 	if !n.o.InMemory {
 		s.DiskFree = func() (opt.Val[uint64], error) {
 			if b, ok := n.diskMon.FreeBytes().Get(); ok {

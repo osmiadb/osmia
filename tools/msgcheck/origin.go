@@ -36,14 +36,10 @@ import (
 //     ParseOptionalTag enforcing 1..16 dot-separated segments of [a-z0-9_-]
 //     totaling at most 255 bytes.
 //   - backupfmt.ObjectKey: unexported string field constructed only by
-//     MarkerKey, WatermarksKey, ObjectBlobKey, BaseManifestKey,
-//     WalSegmentKey, FirstItemKey, ItemKey, CommitKey, WALKey, and FileKey (and
+//     MarkerKey, FirstItemKey, ItemKey, CommitKey, WALKey, and FileKey (and
 //     ParseObjectKey, which strictly validates and delegates to those
-//     constructors) from validated shard IDs, writer IDs, history IDs,
-//     digests, LSNs, indices, sequences, and generations.
-//   - backupfmt.WriterID: unexported string field constructed only by
-//     ParseWriterID after enforcing 1..128 bytes of [a-zA-Z0-9_.-] with no
-//     ".", "..", or ".." substring.
+//     constructors) from validated shard IDs, history IDs, digests, LSNs,
+//     indices, and sequences.
 //   - shardmap.ShardName: unexported string field constructed only by
 //     ShardNameOf after IsValidShardID.
 //   - logging.TraceIDName: unexported s field constructed only in
@@ -108,7 +104,6 @@ var namedTypes = map[pkgType]string{
 	{moduleInternal + "format/ids", "WatchID"}:                      "b",
 	{moduleInternal + "format/ids", "Tag"}:                          "s",
 	{moduleInternal + "format/backupfmt", "ObjectKey"}:              "s",
-	{moduleInternal + "format/backupfmt", "WriterID"}:               "s",
 	{moduleInternal + "format/shardmap", "ShardName"}:               "s",
 	{moduleInternal + "format/keyspace/outboxkey", "TargetIdent"}:   "s",
 	{moduleInternal + "logging", "TraceIDName"}:                     "s",

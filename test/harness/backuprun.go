@@ -21,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/server/boot"
 	"github.com/osmiadb/osmia/internal/testkit/s3fake"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
+	"github.com/osmiadb/osmia/test/harness/archive"
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/check/backupcheck"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
@@ -74,40 +75,43 @@ func collectPrefixedS3Objects(srv *s3fake.Server, prefix string) map[string][]by
 	return out
 }
 
-func readArchiveWatermarks(srv *s3fake.Server, prefix string) (backupfmt.NodeWatermarks, map[ids.ShardID][]logentry.LSN, bool) {
-	wmRaw, ok := srv.RawObject(prefix + "watermarks/single.pb")
+func readArchive(srv *s3fake.Server, prefix string) (archive.Destination, map[string][]byte, bool) {
+	dest, objs, findings := readArchiveWithFindings(srv, prefix)
+	return dest, objs, len(findings) == 0 && len(objs) > 0 && dest.DestinationID() != (backupfmt.DestinationID{})
+}
+
+func readArchiveWithFindings(srv *s3fake.Server, prefix string) (archive.Destination, map[string][]byte, []archive.Finding) {
+	objs := collectPrefixedS3Objects(srv, prefix)
+	if len(objs) == 0 {
+		return archive.Destination{}, nil, nil
+	}
+	destOpt, findings := archive.Read(objs)
+	if len(findings) > 0 {
+		return archive.Destination{}, objs, findings
+	}
+	dest, ok := destOpt.Get()
 	if !ok {
-		return backupfmt.NodeWatermarks{}, nil, false
+		return archive.Destination{}, objs, nil
 	}
-	_, wmPayload, err := backupfmt.DecodeEnvelope(wmRaw)
-	if err != nil {
-		return backupfmt.NodeWatermarks{}, nil, false
+	return dest, objs, nil
+}
+
+func archiveLatestEnds(dest archive.Destination) (map[ids.ShardID]logentry.LSN, map[ids.ShardID]backupfmt.UnixNanos, map[ids.ShardID][]logentry.LSN, bool) {
+	snap, ok := dest.Latest().(archive.Snapshot)
+	if !ok {
+		return nil, nil, nil, false
 	}
-	wm, err := backupfmt.DecodeNodeWatermarks(wmPayload)
-	if err != nil {
-		return backupfmt.NodeWatermarks{}, nil, false
+	ends := make(map[ids.ShardID]logentry.LSN, len(snap.Commit.Commit.Ends))
+	highTimes := make(map[ids.ShardID]backupfmt.UnixNanos, len(snap.Commit.Commit.Ends))
+	for _, e := range snap.Commit.Commit.Ends {
+		ends[e.ShardID] = e.LSN
+		highTimes[e.ShardID] = snap.EffectiveTime
 	}
-	bases := map[ids.ShardID][]logentry.LSN{}
-	for _, k := range srv.Keys() {
-		rel, hasPfx := strings.CutPrefix(k, prefix)
-		if !hasPfx || !strings.HasPrefix(rel, "shards/") || !strings.Contains(rel, "/bases/") || !strings.HasSuffix(rel, "/manifest.pb") {
-			continue
-		}
-		raw, exists := srv.RawObject(k)
-		if !exists {
-			continue
-		}
-		_, payload, derr := backupfmt.DecodeEnvelope(raw)
-		if derr != nil {
-			continue
-		}
-		m, derr := backupfmt.DecodeBaseManifest(payload)
-		if derr != nil {
-			continue
-		}
-		bases[m.ShardID] = append(bases[m.ShardID], m.CheckpointLSN)
+	bases := make(map[ids.ShardID][]logentry.LSN, len(snap.Shards))
+	for _, ss := range snap.Shards {
+		bases[ss.ShardID] = append(bases[ss.ShardID], ss.Base.CheckpointLSN)
 	}
-	return wm, bases, true
+	return ends, highTimes, bases, true
 }
 
 func waitForArchiveCondition(timeout time.Duration, pred func() bool) bool {
@@ -262,22 +266,26 @@ func executeBackupFaultRun(
 	}
 
 	wantShards := node.AllShardIDs()
+	var initFindings []archive.Finding
 	if !waitForArchiveCondition(backupShipTimeout, func() bool {
-		if _, ok := srv.RawObject(backupPrefix + "marker"); !ok {
-			return false
-		}
-		_, bases, ok := readArchiveWatermarks(srv, backupPrefix)
-		if !ok {
-			return false
-		}
-		for _, sid := range wantShards {
-			if len(bases[sid]) == 0 {
-				return false
-			}
-		}
-		return true
+		dest, _, findings := readArchiveWithFindings(srv, backupPrefix)
+		initFindings = findings
+		return len(findings) == 0 && allShardsHaveBases(dest, wantShards)
 	}) {
-		_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
+		stop, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
+		if len(initFindings) > 0 {
+			res.Stop = stop
+			res.History = rec.history()
+			res.Consumes = rec.consumeHistory()
+			for _, f := range initFindings {
+				res.Violations = append(res.Violations, history.Violation{
+					Check:     history.CheckNameBackup,
+					Invariant: "OP-2",
+					Message:   f.String(),
+				})
+			}
+			return 0, serr
+		}
 		return 0, errors.Join(fmt.Errorf("initial base manifests did not ship for shards %v; keys=%v", wantShards, srv.Keys()), serr)
 	}
 
@@ -319,38 +327,22 @@ func executeBackupFaultRun(
 	safeNanos := backupfmt.UnixNanos(safeFloor.UnixNano())
 
 	var (
-		finalWM    backupfmt.NodeWatermarks
-		finalBases map[ids.ShardID][]logentry.LSN
+		finalDest archive.Destination
+		objs      map[string][]byte
 	)
 	if !waitForArchiveCondition(backupShipTimeout, func() bool {
-		wm, bases, ok := readArchiveWatermarks(srv, backupPrefix)
-		if !ok {
+		dest, curObjs, ok := readArchive(srv, backupPrefix)
+		if !ok || !watermarksAtOrPast(dest, wantShards, safeNanos) {
 			return false
 		}
-		wmByShard := make(map[ids.ShardID]backupfmt.ShardWatermark, len(wm.Watermarks))
-		for _, sw := range wm.Watermarks {
-			wmByShard[sw.ShardID] = sw
-		}
-		for _, sid := range wantShards {
-			sw, exists := wmByShard[sid]
-			if !exists || sw.HighTime < safeNanos || len(bases[sid]) == 0 {
-				return false
-			}
-		}
-		finalWM, finalBases = wm, bases
+		finalDest, objs = dest, curObjs
 		return true
 	}) {
 		_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
-		return 0, errors.Join(fmt.Errorf("backup watermarks did not advance past %s; keys=%v", safeFloor, srv.Keys()), serr)
+		return 0, errors.Join(fmt.Errorf("backup archive did not advance past %s; keys=%v", safeFloor, srv.Keys()), serr)
 	}
 
-	wmLSNs := make(map[ids.ShardID]logentry.LSN, len(finalWM.Watermarks))
-	highTimes := make(map[ids.ShardID]backupfmt.UnixNanos, len(finalWM.Watermarks))
-	for _, sw := range finalWM.Watermarks {
-		wmLSNs[sw.ShardID] = sw.ShippedLSN
-		highTimes[sw.ShardID] = sw.HighTime
-	}
-	objs := collectPrefixedS3Objects(srv, backupPrefix)
+	wmLSNs, highTimes, finalBases, _ := archiveLatestEnds(finalDest)
 	sidecar.Observations = append(sidecar.Observations, history.BackupObservation{
 		Kind: history.ArchiveObservation{
 			Life:          0,

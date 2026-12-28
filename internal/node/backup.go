@@ -5,15 +5,21 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"path/filepath"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/backup"
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
+	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/node/internal/atomicfile"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/sysview"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 )
 
@@ -23,12 +29,8 @@ type nodeBackupHost struct {
 	n *Node
 }
 
-func (h nodeBackupHost) DatabaseID() opt.Val[ids.DatabaseID] {
-	dh, ok := h.n.DatabaseHistory().Get()
-	if !ok {
-		return opt.None[ids.DatabaseID]()
-	}
-	return opt.Some(dh.DatabaseID())
+func (h nodeBackupHost) DatabaseHistory() opt.Val[ids.DatabaseHistory] {
+	return h.n.dbID.Get()
 }
 
 func (h nodeBackupHost) ShardIDs() []ids.ShardID {
@@ -39,16 +41,47 @@ func (h nodeBackupHost) ShardIDs() []ids.ShardID {
 	return out
 }
 
-func (h nodeBackupHost) CloseShardTime(ctx context.Context, shardID ids.ShardID) (time.Time, logentry.LSN, error) {
+func (h nodeBackupHost) CloseCut(ctx context.Context) (time.Time, error) {
+	closed, err := h.n.ReserveClosedCut(ctx)
+	return closed.UTC(), err
+}
+
+func (h nodeBackupHost) CommittedLSN(shardID ids.ShardID) (logentry.LSN, error) {
 	sh := h.n.byID[shardID]
 	if sh == nil {
-		return time.Time{}, 0, fmt.Errorf("backup close shard time: unknown shard %q", shardID)
+		return 0, fmt.Errorf("backup committed LSN: unknown shard %q", shardID)
 	}
-	closed, err := h.n.CloseShardTime(ctx, shardID)
+	return sh.log.CommittedLSN(), nil
+}
+
+func (h nodeBackupHost) BackupRecord() backup.Record {
+	return recordFile{fs: h.n.o.FS, dir: h.n.o.Dir}
+}
+
+// recordFile stores the durable backup ledger record inside the data directory.
+type recordFile struct {
+	fs  vfs.FS
+	dir string
+}
+
+func (r recordFile) Load() (opt.Val[[]byte], error) {
+	path := filepath.Join(r.dir, backup.RecordFile)
+	data, err := vfs.ReadFile(r.fs, path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return opt.None[[]byte](), nil
+	}
 	if err != nil {
-		return time.Time{}, 0, err
+		return opt.None[[]byte](), diskerr.Corrupted(fmt.Errorf("read backup record %s: %w", path, err))
 	}
-	return closed, sh.log.CommittedLSN(), nil
+	return opt.Some(data), nil
+}
+
+func (r recordFile) Save(data []byte) error {
+	path := filepath.Join(r.dir, backup.RecordFile)
+	if err := atomicfile.Write(r.fs, r.dir, path, data); err != nil {
+		return diskerr.WriteFailed(fmt.Errorf("write backup record %s: %w", path, err))
+	}
+	return nil
 }
 
 func (h nodeBackupHost) ScanShardRange(ctx context.Context, shardID ids.ShardID, afterLSN, upToLSN logentry.LSN, fn func(logentry.LSN, []byte) error) error {
@@ -143,6 +176,7 @@ func initBackupShipper(n *Node, o Options) (*backup.Shipper, error) {
 	}
 	sh, err := backup.New(backup.Config{
 		Store:      o.Backup.Store,
+		URL:        o.Backup.URL,
 		Retention:  o.Backup.Retention,
 		Host:       nodeBackupHost{n: n},
 		Clock:      o.Clock,
@@ -168,8 +202,24 @@ func backupMetricsOf(n *Node) metrics.Backup {
 	if n.shipper == nil {
 		return metrics.Backup{}
 	}
-	pending, lag := n.shipper.Stats()
-	return metrics.Backup{PendingWALBytes: pending, Lag: lag}
+	st := n.shipper.Stats()
+	return metrics.Backup{
+		PendingWALBytes: st.PendingWALBytes,
+		Lag:             st.Lag,
+		HaltReason:      st.HaltReason.MetricLabel(),
+		Unrestorable:    st.Unrestorable,
+	}
+}
+
+func backupSysviewStatsOf(sh *backup.Shipper) sysview.BackupStats {
+	st := sh.Stats()
+	return sysview.BackupStats{
+		PendingWALBytes: st.PendingWALBytes,
+		Lag:             st.Lag,
+		HaltReason:      st.HaltReason.String(),
+		RestorableFrom:  st.RestorableFrom,
+		RestorableTo:    st.RestorableTo,
+	}
 }
 
 // CloneHost returns a backup.CloneHost adapter backed by n without adding
@@ -188,14 +238,6 @@ func (h nodeCloneHost) AppliedLSN(shardID ids.ShardID) (logentry.LSN, error) {
 		return 0, fmt.Errorf("clone applied LSN: unknown shard %q", shardID)
 	}
 	return sh.machine.Views().Applied()
-}
-
-func (h nodeCloneHost) CommittedLSN(shardID ids.ShardID) (logentry.LSN, error) {
-	sh := h.n.byID[shardID]
-	if sh == nil {
-		return 0, fmt.Errorf("clone committed LSN: unknown shard %q", shardID)
-	}
-	return sh.log.CommittedLSN(), nil
 }
 
 func (h nodeCloneHost) SetCloneFloor(shardID ids.ShardID, floor opt.Val[logentry.LSN]) error {

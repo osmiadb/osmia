@@ -5,7 +5,6 @@ package node
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -22,11 +21,12 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
-	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
+	"github.com/osmiadb/osmia/internal/node/internal/atomicfile"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/storage/statemachine"
 )
 
 // everyKind is a closed data directory of a node, whose Data Shard shard has
@@ -183,7 +183,12 @@ func (s *sourceNode) wantStop(t *testing.T, name string) {
 // backup has a point to restore, the process stopped, or a long time passed.
 func (s *sourceNode) ship(t *testing.T, store objstore.Store) {
 	t.Helper()
-	shipper, err := backup.New(backup.Config{Store: store, Retention: 24 * time.Hour, Host: nodeBackupHost{n: s.n}, Clock: s.vc})
+	s.shipWith(t, store, nodeBackupHost{n: s.n})
+}
+
+func (s *sourceNode) shipWith(t *testing.T, store objstore.Store, host backup.Host) {
+	t.Helper()
+	shipper, err := backup.New(backup.Config{Store: store, URL: "mem://damaged-test", Retention: 24 * time.Hour, Host: host, Clock: s.vc})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,13 +196,16 @@ func (s *sourceNode) ship(t *testing.T, store objstore.Store) {
 		for {
 			next, err := shipper.Step(t.Context())
 			if err != nil {
+				if errors.Is(err, diskerr.ErrDataCorrupted) && len(*s.codes) != 0 {
+					break
+				}
 				t.Fatal(err)
 			}
 			if len(*s.codes) != 0 || !next.More {
 				break
 			}
 		}
-		if _, lag := shipper.Stats(); len(*s.codes) != 0 || lag.IsSome() && len(baseManifests(t, store, s.n)) == len(s.n.shards) {
+		if st := shipper.Stats(); len(*s.codes) != 0 || st.Lag.IsSome() && len(baseManifests(t, store, s.n)) == len(s.n.shards) {
 			break
 		}
 		<-clock.NewElapsedTimer(time.Second).C()
@@ -210,13 +218,14 @@ func (s *sourceNode) ship(t *testing.T, store objstore.Store) {
 // baseManifests returns the shards of n that have a base in store.
 func baseManifests(t *testing.T, store objstore.Store, n *Node) []ids.ShardID {
 	t.Helper()
+	r, err := backup.OpenSnapshotReader(t.Context(), store)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = r.Close() }()
 	var out []ids.ShardID
 	for _, sh := range n.shards {
-		bases, err := store.List(t.Context(), "shards/"+string(sh.id)+"/bases/")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(bases) != 0 {
+		if len(r.BaseManifests(sh.id)) != 0 {
 			out = append(out, sh.id)
 		}
 	}
@@ -323,21 +332,10 @@ func TestNoCopyTakesADamagedFile(t *testing.T) {
 	}
 }
 
-// changingStore calls changed when a base looks for an object, which is
-// after the shipper read the file of the object for the first time and
-// before it sends it, and part before each part of an object.
+// changingStore calls part before each part of an object.
 type changingStore struct {
 	objstore.Store
-	lookup func(backupfmt.ObjectKey)
-	part   func(int32) error
-}
-
-func (s changingStore) GetRange(ctx context.Context, key backupfmt.ObjectKey, off, length int64) ([]byte, error) {
-	b, err := s.Store.GetRange(ctx, key, off, length)
-	if s.lookup != nil {
-		s.lookup(key)
-	}
-	return b, err
+	part func(int32) error
 }
 
 func (s changingStore) UploadPart(ctx context.Context, up objstore.MultipartUpload, n int32, data []byte) (objstore.CompletedPart, error) {
@@ -349,6 +347,34 @@ func (s changingStore) UploadPart(ctx context.Context, up objstore.MultipartUplo
 	return s.Store.UploadPart(ctx, up, n, data)
 }
 
+type flipAfterCheckHost struct {
+	backup.Host
+	targetBase string
+	change     func()
+}
+
+func (h flipAfterCheckHost) HoldShardCheckpoint(ctx context.Context, shardID ids.ShardID) (backup.HeldCheckpoint, error) {
+	held, err := h.Host.HoldShardCheckpoint(ctx, shardID)
+	if err != nil {
+		return nil, err
+	}
+	return flipAfterCheckCheckpoint{HeldCheckpoint: held, targetBase: h.targetBase, change: h.change}, nil
+}
+
+type flipAfterCheckCheckpoint struct {
+	backup.HeldCheckpoint
+	targetBase string
+	change     func()
+}
+
+func (c flipAfterCheckCheckpoint) Check(path string, mayRead func() error) (statemachine.FileSums, error) {
+	sums, err := c.HeldCheckpoint.Check(path, mayRead)
+	if err == nil && strings.HasSuffix(path, c.targetBase) {
+		c.change()
+	}
+	return sums, err
+}
+
 // TestABaseSendsTheBytesThatItChecked changes one bit of a file after the
 // shipper checked the file and before it sends it, as a disk that gives
 // other bytes at the second read does. The object of the file never becomes
@@ -356,19 +382,19 @@ func (s changingStore) UploadPart(ctx context.Context, up objstore.MultipartUplo
 // use them.
 func TestABaseSendsTheBytesThatItChecked(t *testing.T) {
 	k := newEveryKind(t)
-	run := func(t *testing.T, name string, wrap func(store objstore.Store, change func()) objstore.Store, stops bool) {
+	run := func(t *testing.T, name string, wrap func(store objstore.Store, host backup.Host, change func()) (objstore.Store, backup.Host), stops bool) {
 		synctest.Test(t, func(t *testing.T) {
 			mem := objstore.NewMem()
 			disk := k.disk.Clone()
 			s := openSource(t, disk, "data")
 			changed := false
-			store := wrap(mem, func() {
+			store, host := wrap(mem, nodeBackupHost{n: s.n}, func() {
 				if !changed {
 					changed = true
 					flipBit(t, disk, name, 100)
 				}
 			})
-			s.ship(t, store)
+			s.shipWith(t, store, host)
 			if !changed {
 				t.Fatal("the file did not change")
 			}
@@ -383,14 +409,20 @@ func TestABaseSendsTheBytesThatItChecked(t *testing.T) {
 					t.Errorf("the base of the changed file: %v", err)
 				}
 			}
-			if left, err := mem.ListIncomplete(t.Context(), ""); err != nil || len(left) != 0 {
-				t.Errorf("the base left the uploads %v: %v", left, err)
-			}
 
-			next := openSource(t, k.disk.Clone(), "data")
+			nextDisk := k.disk.Clone()
+			if state, err := vfs.ReadFile(disk, filepath.Join("data", backup.RecordFile)); err == nil {
+				if err := atomicfile.Write(nextDisk, "data", filepath.Join("data", backup.RecordFile), state); err != nil {
+					t.Fatal(err)
+				}
+			}
+			next := openSource(t, nextDisk, "data")
 			next.ship(t, mem)
 			if len(*next.codes) != 0 {
 				t.Fatalf("the process with the good disk stopped with the exit codes %v: %s", *next.codes, next.lines)
+			}
+			if left, err := mem.ListIncomplete(t.Context(), ""); err != nil || len(left) != 0 {
+				t.Errorf("the base left the uploads %v: %v", left, err)
 			}
 			if err := readAll(t, mem); err != nil {
 				t.Errorf("the base of the good files after it: %v", err)
@@ -400,22 +432,13 @@ func TestABaseSendsTheBytesThatItChecked(t *testing.T) {
 	for _, kind := range kindsOnDisk {
 		t.Run(kind+"/after the check", func(t *testing.T) {
 			name := k.files[kind]
-			file, err := vfs.ReadFile(k.disk, name)
-			if err != nil {
-				t.Fatal(err)
-			}
-			sum := fmt.Sprintf("%x", sha256.Sum256(file))
-			run(t, name, func(store objstore.Store, change func()) objstore.Store {
-				return changingStore{Store: store, lookup: func(key backupfmt.ObjectKey) {
-					if strings.HasSuffix(key.String(), sum) {
-						change()
-					}
-				}}
+			run(t, name, func(store objstore.Store, host backup.Host, change func()) (objstore.Store, backup.Host) {
+				return store, flipAfterCheckHost{Host: host, targetBase: filepath.Base(name), change: change}
 			}, true)
 		})
 	}
 	t.Run(".value/before a part is sent again", func(t *testing.T) {
-		run(t, k.files[".value"], func(store objstore.Store, change func()) objstore.Store {
+		run(t, k.files[".value"], func(store objstore.Store, host backup.Host, change func()) (objstore.Store, backup.Host) {
 			failed := false
 			return changingStore{Store: store, part: func(int32) error {
 				if failed {
@@ -424,7 +447,7 @@ func TestABaseSendsTheBytesThatItChecked(t *testing.T) {
 				failed = true
 				change()
 				return errors.New("the destination failed once")
-			}}
+			}}, host
 		}, false)
 	})
 }

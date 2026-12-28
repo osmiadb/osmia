@@ -80,20 +80,21 @@ type recordFile struct {
 	dir string
 }
 
+func (r recordFile) Path() string { return filepath.Join(r.dir, backup.RecordFile) }
+
 func (r recordFile) Load() (opt.Val[[]byte], error) {
-	path := filepath.Join(r.dir, backup.RecordFile)
-	data, err := vfs.ReadFile(r.fs, path)
+	data, err := vfs.ReadFile(r.fs, r.Path())
 	if errors.Is(err, fs.ErrNotExist) {
 		return opt.None[[]byte](), nil
 	}
 	if err != nil {
-		return opt.None[[]byte](), diskerr.Corrupted(fmt.Errorf("read backup record %s: %w", path, err))
+		return opt.None[[]byte](), err
 	}
 	return opt.Some(data), nil
 }
 
 func (r recordFile) Save(data []byte) error {
-	path := filepath.Join(r.dir, backup.RecordFile)
+	path := r.Path()
 	if err := atomicfile.Write(r.fs, r.dir, path, data); err != nil {
 		return diskerr.WriteFailed(fmt.Errorf("write backup record %s: %w", path, err))
 	}

@@ -5,11 +5,13 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
 
 	"github.com/osmiadb/osmia/internal/backup/objstore"
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -23,6 +25,8 @@ type countingDir struct {
 	loadErr error
 	saveErr error
 }
+
+func (d *countingDir) Path() string { return "/data/backup-state" }
 
 func (d *countingDir) Load() (opt.Val[[]byte], error) {
 	d.mu.Lock()
@@ -771,6 +775,15 @@ func TestAStartThatCannotSaveItsIDSendsNothing(t *testing.T) {
 	}
 }
 
+// wantCorruptRecord fails the test unless err is an error of corrupted data
+// that names the record.
+func wantCorruptRecord(t *testing.T, err error, path string) {
+	t.Helper()
+	if !errors.Is(err, diskerr.ErrDataCorrupted) || !strings.Contains(err.Error(), path) {
+		t.Fatalf("error = %v, want corrupted data that names %s", err, path)
+	}
+}
+
 func TestRecordStoreHasDestination(t *testing.T) {
 	t.Run("missing file", func(t *testing.T) {
 		has, err := NewRecordStore(&countingDir{}).HasDestination()
@@ -783,9 +796,11 @@ func TestRecordStoreHasDestination(t *testing.T) {
 		loadErr := errors.New("read failed")
 		d := &countingDir{loadErr: loadErr}
 		rs := NewRecordStore(d)
-		if has, err := rs.HasDestination(); has || !errors.Is(err, loadErr) {
+		has, err := rs.HasDestination()
+		if has || !errors.Is(err, loadErr) {
 			t.Fatalf("HasDestination() = (%t, %v), want (false, %v)", has, err, loadErr)
 		}
+		wantCorruptRecord(t, err, d.Path())
 		d.mu.Lock()
 		d.loadErr = nil
 		d.mu.Unlock()
@@ -800,10 +815,12 @@ func TestRecordStoreHasDestination(t *testing.T) {
 			"garbage": []byte("corrupt-backup-state"),
 		} {
 			t.Run(name, func(t *testing.T) {
-				has, err := NewRecordStore(&countingDir{data: raw}).HasDestination()
-				if err == nil || has {
-					t.Fatalf("HasDestination() = (%t, %v), want (false, non-nil error)", has, err)
+				d := &countingDir{data: raw}
+				has, err := NewRecordStore(d).HasDestination()
+				if has {
+					t.Fatalf("HasDestination() = (%t, %v), want false", has, err)
 				}
+				wantCorruptRecord(t, err, d.Path())
 			})
 		}
 	})

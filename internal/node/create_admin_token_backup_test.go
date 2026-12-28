@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/backup"
 	"github.com/osmiadb/osmia/internal/backup/objstore"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
@@ -423,6 +424,46 @@ func TestCreateAdminTokenWithoutBackupReclaimsClosedSegments(t *testing.T) {
 	}
 }
 
+// A server without a backup destination does not retain WAL for the
+// destinations that the record of its data directory names.
+func TestServerWithoutBackupReclaimsClosedSegmentsOfABackedUpDirectory(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fsys, dir, store := vfs.NewMem(), "/data", objstore.NewMem()
+		clk := clock.NewVirtual(clock.Real{})
+		var logs bytes.Buffer
+		n1, ex1, lead1 := openBackedUpAuthNode(t, fsys, dir, store, clk, &logs)
+		mustRun(t, lead1, tenant.Key{},
+			"CREATE TABLE t (id INT64, PRIMARY KEY (id))",
+			"INSERT INTO t (id) VALUES (1)",
+		)
+		waitShippedAndBackedUp(t, n1, ex1, clk, store, true, opt.None[time.Time]())
+		mustRun(t, lead1, tenant.Key{},
+			"INSERT INTO t (id) VALUES (2)",
+			"INSERT INTO t (id) VALUES (3)",
+		)
+		if err := n1.Close(t.Context(), true); err != nil {
+			t.Fatal(err)
+		}
+		has, err := backup.NewRecordStore(recordFile{fs: fsys, dir: dir}).HasDestination()
+		if err != nil || !has {
+			t.Fatalf("HasDestination() = (%t, %v), want (true, nil)", has, err)
+		}
+		beforeSegs := listWALSegments(t, fsys, dir)
+		if len(beforeSegs) < 2 {
+			t.Fatalf("expected closed WAL segments that the backup retained, got %v", beforeSegs)
+		}
+
+		n2, _, _ := openBackedUpAuthNode(t, fsys, dir, nil, clk, &logs)
+		if err := n2.Close(t.Context(), true); err != nil {
+			t.Fatal(err)
+		}
+		afterSegs := listWALSegments(t, fsys, dir)
+		if slices.Contains(afterSegs, beforeSegs[0]) {
+			t.Fatalf("closed WAL segments were not reclaimed: before=%v after=%v", beforeSegs, afterSegs)
+		}
+	})
+}
+
 func TestCreateAdminTokenFailsOnCorruptOrUnreadableBackupRecord(t *testing.T) {
 	injected := errors.New("injected backup-state read failure")
 	for _, tc := range []struct {
@@ -497,10 +538,11 @@ func TestCreateAdminTokenFailsOnCorruptOrUnreadableBackupRecord(t *testing.T) {
 			if len(beforeSegs) < 3 {
 				t.Fatalf("expected at least 3 WAL segments, got %v", beforeSegs)
 			}
-			callFS := tc.prepare(t, fsys, filepath.Join(dir, backup.RecordFile))
+			recordPath := filepath.Join(dir, backup.RecordFile)
+			callFS := tc.prepare(t, fsys, recordPath)
 			_, err = CreateAdminToken(t.Context(), callFS, dir, clk)
-			if err == nil {
-				t.Fatal("CreateAdminToken succeeded with corrupt or unreadable backup-state")
+			if !errors.Is(err, diskerr.ErrDataCorrupted) || !strings.Contains(err.Error(), recordPath) {
+				t.Fatalf("CreateAdminToken error = %v, want corrupted data that names %s", err, recordPath)
 			}
 			if tc.wantErrIs != nil && !errors.Is(err, tc.wantErrIs) {
 				t.Fatalf("CreateAdminToken error = %v, want %v", err, tc.wantErrIs)

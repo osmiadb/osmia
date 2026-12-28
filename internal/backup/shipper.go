@@ -748,7 +748,7 @@ func (s *Shipper) check(ctx context.Context) error {
 		return s.adopt(ctx, adoptSettle, opt.None[ids.ShardID]())
 	}
 	if _, err := s.led.Load(); err != nil {
-		return diskerr.Corrupted(err)
+		return err
 	}
 	dh, ok := s.host.DatabaseHistory().Get()
 	if !ok {

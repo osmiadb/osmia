@@ -19,6 +19,8 @@ import (
 // dir is a data directory. Copying its data slice simulates a restored copy.
 type dir struct{ data []byte }
 
+func (d *dir) Path() string { return "/data/backup-state" }
+
 func (d *dir) Load() (opt.Val[[]byte], error) {
 	if d.data == nil {
 		return opt.None[[]byte](), nil

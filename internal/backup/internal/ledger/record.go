@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -16,8 +17,9 @@ const maxHistories = 8
 
 // Local keeps the record of the data directory. Save makes data durable before
 // it returns, and a data directory that goes back to an earlier state takes the
-// record back with it.
+// record back with it. Path names the record in errors.
 type Local interface {
+	Path() string
 	Load() (opt.Val[[]byte], error)
 	Save(data []byte) error
 }
@@ -156,11 +158,15 @@ func cloneLocalHistory(h backupfmt.LocalHistory) backupfmt.LocalHistory {
 }
 
 // loadRecord returns the record of a data directory, or an empty BackupRecord
-// when none exists yet.
+// when none exists yet. A record that cannot be read or decoded is corrupted
+// data, and the error names it.
 func loadRecord(local Local) (backupfmt.BackupRecord, error) {
+	corrupted := func(cause error) (backupfmt.BackupRecord, error) {
+		return backupfmt.BackupRecord{}, diskerr.Corrupted(fmt.Errorf("read backup record %s: %w", local.Path(), cause))
+	}
 	data, err := local.Load()
 	if err != nil {
-		return backupfmt.BackupRecord{}, err
+		return corrupted(err)
 	}
 	raw, ok := data.Get()
 	if !ok {
@@ -168,11 +174,11 @@ func loadRecord(local Local) (backupfmt.BackupRecord, error) {
 	}
 	_, payload, err := backupfmt.DecodeEnvelope(raw)
 	if err != nil {
-		return backupfmt.BackupRecord{}, fmt.Errorf("read backup record: %w", err)
+		return corrupted(err)
 	}
 	rec, err := backupfmt.DecodeBackupRecord(payload)
 	if err != nil {
-		return backupfmt.BackupRecord{}, fmt.Errorf("read backup record: %w", err)
+		return corrupted(err)
 	}
 	return rec, nil
 }

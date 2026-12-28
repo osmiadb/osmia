@@ -267,6 +267,8 @@ func (h *fakeHost) CommittedLSN(shardID ids.ShardID) (logentry.LSN, error) {
 	return 0, nil
 }
 
+func (h *fakeHost) Path() string { return "/data/" + RecordFile }
+
 func (h *fakeHost) Load() (opt.Val[[]byte], error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()

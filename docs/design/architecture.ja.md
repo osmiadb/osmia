@@ -532,7 +532,7 @@ defs/<一覧>.txtpb                 # データ（項目の並び）
 
 ```text
 osmia/
-├── go.mod                          # 単一 Go モジュール（サーバー・CLI・検査基盤）
+├── go.mod                          # Go モジュール（サーバー・CLI・検査基盤）
 ├── buf.yaml / buf.gen.yaml         # Protobuf 定義の管理とコード生成（出力はすべて internal/gen）
 ├── .golangci.yml                   # 静的解析ルール（depguard / forbidigo / errcheck / exhaustive）
 ├── .github/CODEOWNERS              # defs/ と proto/ の変更にメンテナーのレビューを必須にする
@@ -565,7 +565,7 @@ osmia/
 └── test/                           # conformance / boundary / querygen / rangegen / recovery / applybench / leadertime / harness（history / sqlmodel / workload / check）等
 ```
 
-* リポジトリ全体は単一の `go.mod`（`github.com/osmiadb/osmia`）で構成し、`osmia.v1` を含む Protobuf 生成コードもすべて `internal/gen` の下に置く。公式 SDK は Go（`osmiadb/osmia-go`）を含めすべて言語ごとの専用リポジトリに分離し、サーバーリポジトリから SDK への依存も、外部アプリからサーバーモジュールへの Go パッケージ依存も持たない。
+* `osmia.v1` を含む Protobuf 生成コードは、すべて `internal/gen` の下に置く。公式 SDK は Go（`osmiadb/osmia-go`）を含めすべて言語ごとの専用リポジトリに分離し、サーバーリポジトリから SDK への依存も、外部アプリからサーバーモジュールへの Go パッケージ依存も持たない。
 * `internal/` のディレクトリは、パッケージか、パッケージをまとめるだけのディレクトリである。子の名前だけでは、何を共有するのかが分からないときに、子をまとめるディレクトリを作る。まとめるだけのディレクトリには、Go のファイルを置かない。よく知られた名前（`server`、`logging` など）は、`internal/` の直下に置く。
 * 配線や調停を担うハブパッケージは、状態・ロック・バックグラウンドループ・ライフサイクル・キー符号化を `<hub>/internal/<owner>` の非公開サブパッケージへ分離する。
   * `internal/node/internal/`（`catsync`、`checkpointer`、`colbuild`、`consumerupkeep`、`nodemetrics`、`refkv`、`shardcommit`、`streamupkeep`）がシャード横断の同期・保守・メトリクス・投影を所有する。

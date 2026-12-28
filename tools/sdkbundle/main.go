@@ -42,7 +42,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 
@@ -602,10 +601,12 @@ func validatePrebuiltDir(prebuiltDir string, targets []buildTarget) error {
 }
 
 func exportProtosAndDescriptors(repoDir string, pin googleapisPin, workDir, stageDir string, toolEnv []string) error {
-	bufCmd := resolveBufCmd(repoDir, toolEnv)
+	bufBin, err := resolveBufCmd(repoDir, toolEnv)
+	if err != nil {
+		return fmt.Errorf("resolve buf: %w", err)
+	}
 	runBuf := func(args ...string) error {
-		cmdArgs := slices.Concat(bufCmd[1:], args)
-		return runCmd(repoDir, toolEnv, bufCmd[0], cmdArgs...)
+		return runCmd(repoDir, toolEnv, bufBin, args...)
 	}
 
 	stageProto := filepath.Join(stageDir, "proto")
@@ -744,21 +745,20 @@ func verifyExportedProtos(protoDir string) error {
 
 const bufModfile = "tools/buf/go.mod"
 
-func resolveBufCmd(repoDir string, toolEnv []string) []string {
-	modfileFlag := "-modfile=" + filepath.FromSlash(bufModfile)
-	cmd := exec.Command("go", "tool", modfileFlag, "-n", "buf")
+// resolveBufCmd builds the buf tool that bufModfile pins and returns the path
+// of its binary.
+func resolveBufCmd(repoDir string, toolEnv []string) (string, error) {
+	args := []string{"tool", "-modfile=" + filepath.FromSlash(bufModfile), "-n", "buf"}
+	cmd := exec.Command("go", args...)
 	cmd.Dir = repoDir
 	cmd.Env = toolEnv
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
 	out, err := cmd.Output()
-	if err == nil {
-		bin := strings.TrimSpace(string(out))
-		if bin != "" {
-			if info, statErr := os.Stat(bin); statErr == nil && !info.IsDir() {
-				return []string{bin}
-			}
-		}
+	if err != nil {
+		return "", formatCmdError("go", args, err, out, stderr.Bytes())
 	}
-	return []string{"go", "tool", modfileFlag, "buf"}
+	return strings.TrimSpace(string(out)), nil
 }
 
 func stageBinaries(repoDir string, baseEnv []string, cfg cliConfig, stageDir string) error {

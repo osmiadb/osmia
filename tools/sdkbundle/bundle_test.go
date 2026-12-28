@@ -684,6 +684,25 @@ func TestBuildBundleDefgenFailure(t *testing.T) {
 	}
 }
 
+// joinedError is the form of an error that errors.Join returns.
+type joinedError interface {
+	error
+	Unwrap() []error
+}
+
+// leafErrors returns the errors that the joins of err hold.
+func leafErrors(err error) []error {
+	joined, ok := errors.AsType[joinedError](err)
+	if !ok {
+		return []error{err}
+	}
+	var leaves []error
+	for _, e := range joined.Unwrap() {
+		leaves = append(leaves, leafErrors(e)...)
+	}
+	return leaves
+}
+
 func TestBuildBundleBufFailure(t *testing.T) {
 	t.Parallel()
 
@@ -713,18 +732,25 @@ func TestBuildBundleBufFailure(t *testing.T) {
 		if err == nil {
 			t.Fatal("buildBundle succeeded with corrupt buf.yaml, want buf error")
 		}
-		for _, want := range []string{
-			"export repository protos",
-			"build osmia-v1.fds.binpb",
-			"build osmia-sdk.fds.binpb",
+		// defgen -export also runs buf build, so the joined text holds
+		// "decode buf.yaml" even when no worker reached buf. Check each error
+		// by itself.
+		leaves := leafErrors(err)
+		for _, prefix := range []string{
+			"pre-flight defgen -export: ",
+			"export repository protos: ",
+			"build osmia-v1.fds.binpb: ",
+			"build osmia-sdk.fds.binpb: ",
 		} {
-			if !strings.Contains(err.Error(), want) {
-				t.Errorf("error missing %q:\n%v", want, err)
+			i := slices.IndexFunc(leaves, func(e error) bool { return strings.HasPrefix(e.Error(), prefix) })
+			if i < 0 {
+				t.Errorf("no error with prefix %q:\n%v", prefix, err)
+				continue
+			}
+			if want := "decode buf.yaml"; !strings.Contains(leaves[i].Error(), want) {
+				t.Errorf("error with prefix %q missing %q:\n%v", prefix, want, leaves[i])
 			}
 		}
-		// defgen -export also runs buf build, so corrupt buf.yaml fails both
-		// pre-flight defgen and the buf export/build workers; assert every
-		// repository buf error is preserved in the returned error.
 		if strings.Contains(err.Error(), "pre-flight sdkcontractcheck") {
 			t.Errorf("expected sdkcontractcheck to pass, got:\n%v", err)
 		}

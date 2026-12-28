@@ -947,6 +947,16 @@ func (s *Shipper) logRefusal(ctx context.Context, reason HaltReason, err error) 
 	}
 }
 
+// waitUntil returns the schedule for the next pass due at at: More when at
+// has been reached, or After with the remaining positive duration. It never
+// returns a zero Next, which the executor treats as idle until woken.
+func (s *Shipper) waitUntil(at instant) background.Next {
+	if rem := at.until(s.now()); rem > 0 {
+		return background.Next{After: rem}
+	}
+	return background.Next{More: true}
+}
+
 // Step executes one bounded unit of work and returns the next wake schedule.
 // Transient destination failures are logged once and retried.
 func (s *Shipper) Step(ctx context.Context) (background.Next, error) {
@@ -968,7 +978,7 @@ func (s *Shipper) Step(ctx context.Context) (background.Next, error) {
 	case err == nil && more:
 		return background.Next{More: true}, nil
 	case err == nil:
-		return background.Next{After: s.nextWAL.until(s.now())}, nil
+		return s.waitUntil(s.nextWAL), nil
 	case ctx.Err() != nil:
 		return background.Next{}, ctx.Err()
 	case localFailure(err):
@@ -983,7 +993,7 @@ func (s *Shipper) Step(ctx context.Context) (background.Next, error) {
 	}
 	s.noteFailure(ctx, sub)
 	if sub == subsysRange {
-		return background.Next{After: s.nextWAL.until(s.now())}, nil
+		return s.waitUntil(s.nextWAL), nil
 	}
 	s.pass, s.gc = nil, nil
 	s.nextWAL = s.now().add(s.walInterval)

@@ -483,3 +483,46 @@ func TestTheLastSendUploadsABaseAboveAGapAfterAWaitingBase(t *testing.T) {
 		t.Errorf("restored %v, %v, want x = last", got, err)
 	}
 }
+
+// A newer history that the last send finds stops the server with exit code 3,
+// and the data directory keeps the mark.
+func TestTheLastSendFindsANewerHistory(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		unbooted bool
+	}{
+		{name: "at a look"},
+		{name: "at the first contact", unbooted: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := objstore.NewMem()
+			host := realHost(t)
+			l := startLife(t, mem, host)
+			host.put(t, tenant, "x", "1")
+			l.pass(t)
+			cut, st, fl := cutAtHead(t, mem, host.clk.Now())
+			_, dest := currentDest(t, mem)
+			newDH := makeDH(t, host.history.DatabaseID(), 2, 0x22)
+			plantHistory(t, mem, dest, 2, newDH, opt.Some(cut), truncatedHost(t, host, newDH, host.clk.Now()), 1, host.clk.Now(), 0x22, true, opt.Some(st), fl)
+			if tc.unbooted {
+				l = newLife(t, mem, host)
+			}
+			host.put(t, tenant, "x", "last")
+			if err := l.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			err := l.SendRest(t.Context(), advanceCloseCut(host))
+
+			assertExit3ViaHalt(t, err, 1, 2)
+			assertSupersededMark(t, host, host.history, 2)
+			if got := countEvent(l.logs.String(), "backup_behind_at_stop"); got != 0 {
+				t.Errorf("backup_behind_at_stop was logged %d times, want 0:\n%s", got, l.logs)
+			}
+			// The stop writes the line, so SendRest writes none.
+			if got := countEvent(l.logs.String(), "backup_superseded"); got != 0 {
+				t.Errorf("SendRest logged backup_superseded %d times, want 0:\n%s", got, l.logs)
+			}
+		})
+	}
+}

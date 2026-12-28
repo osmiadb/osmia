@@ -472,8 +472,10 @@ type CloseCutFunc func(ctx context.Context) (time.Time, error)
 // that has none or has a WAL gap. When shipping was already permanently halted,
 // SendRest sends nothing, emits no backup_behind_at_stop event, and leaves the
 // halt reason intact. Otherwise it ends when a restorable commit is proved by
-// a look, at the first failure, or when the context of Config.LastSend ends,
-// logging backup_behind_at_stop if anything remains unsent.
+// a look, at the first failure, or when the context of Config.LastSend ends.
+// When it finds a newer history, it returns *TakenOverError, whose stop writes
+// backup_superseded, and logs nothing itself. After any other failure at the
+// destination, it logs backup_behind_at_stop.
 func (s *Shipper) SendRest(ctx context.Context, closeCut CloseCutFunc) error {
 	s.mu.Lock()
 	halted := s.haltReason.IsSome()
@@ -490,6 +492,11 @@ func (s *Shipper) SendRest(ctx context.Context, closeCut CloseCutFunc) error {
 	cerr := s.releaseBase()
 	if localFailure(err) {
 		return errors.Join(err, cerr)
+	}
+	// backup_behind_at_stop says that the next run sends the rest, and a
+	// server with a newer history has none.
+	if end := s.takenOver(err); end != nil {
+		return errors.Join(end, cerr)
 	}
 	if reason, _, ok := classifyRefusal(err); ok {
 		s.logRefusal(ctx, reason, err)

@@ -1,8 +1,10 @@
 package conformance
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"os"
@@ -13,6 +15,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"google.golang.org/protobuf/encoding/protowire"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/testkit/procrunner"
@@ -546,6 +550,128 @@ func behindAtStopBytes(t *testing.T, lines []outputLine) int64 {
 		t.Fatalf("backup_pending_wal_bytes is not a number: %v", lines[i])
 	}
 	return int64(pending)
+}
+
+func TestSIGTERMFindsANewerHistory(t *testing.T) {
+	parallel(t)
+
+	srv := s3fake.New(s3fake.Options{Bucket: "stop-newer", ConditionalMode: s3fake.Conditional412})
+	defer srv.Close()
+	dir := t.TempDir()
+	s, _ := startBackupServer(t, dir, "s3://stop-newer/p", nil, s3Env(srv, false), false)
+	cl := newClient(t, s, entryGRPC)
+	cl.execDDL(t, sqlStep(createBodiesSQL))
+	waitBackupReady(t, cl)
+
+	// The first read of the running server gets no answer until the server
+	// gives it up, which it does when it stops. So only the last send can read
+	// the newer history.
+	const fromTest = "X-Test"
+	held := make(chan struct{})
+	var first atomic.Bool
+	srv.SetFault(func(r *http.Request) s3fake.FaultAction {
+		if r.Method == http.MethodGet && r.Header.Get(fromTest) == "" && first.CompareAndSwap(false, true) {
+			close(held)
+			<-r.Context().Done()
+			return accessDenied
+		}
+		return s3fake.FaultAction{}
+	})
+	<-held
+	object := func(method, key string, body []byte) []byte {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), method, srv.URL()+"/stop-newer/p/"+key, bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set(fromTest, "1")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if cerr := resp.Body.Close(); cerr != nil {
+				t.Error(cerr)
+			}
+		}()
+		got, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s %s = %d: %s", method, key, resp.StatusCode, got)
+		}
+		return got
+	}
+	key, item := newerStart(t, object(http.MethodGet, "log/00000000000000000001", nil))
+	object(http.MethodPut, key, item)
+
+	if code := s.stop(t); code != 3 {
+		t.Fatalf("exit code = %d, want 3: %v", code, s.p.logLines())
+	}
+	if !hasEvent(s.p.logLines(), "backup_superseded") {
+		t.Fatalf("missing backup_superseded: %v", s.p.logLines())
+	}
+	if hasEvent(s.p.logLines(), "backup_behind_at_stop") {
+		t.Fatalf("unexpected backup_behind_at_stop: %v", s.p.logLines())
+	}
+
+	srv.SetFault(func(*http.Request) s3fake.FaultAction { return s3fake.FaultAction{CloseConn: true} })
+	p := startOsmia(t, []string{"--listen", listenAnyPort, "--data-dir", dir, "--backup-url", "s3://stop-newer/p"}, s3Env(srv, false))
+	if code := p.wait(t); code != 3 {
+		t.Fatalf("restart exit = %d, want 3: %v", code, p.logLines())
+	}
+	if !hasEvent(p.logLines(), "startup_failed") || hasEvent(p.logLines(), "server_started") {
+		t.Fatalf("the restart served requests: %v", p.logLines())
+	}
+}
+
+// newerStart returns the name and the object of log item 2 that starts history
+// 2 of the database of log item 1, which is first.
+func newerStart(t *testing.T, first []byte) (string, []byte) {
+	t.Helper()
+	if len(first) < 36 {
+		t.Fatalf("log item 1 has %d bytes", len(first))
+	}
+	dbID := [16]byte(first[12:28])
+	var destID []byte
+	for b := first[32 : len(first)-4]; len(b) > 0; {
+		num, typ, n := protowire.ConsumeTag(b)
+		if n < 0 {
+			t.Fatal(protowire.ParseError(n))
+		}
+		b = b[n:]
+		if num == 3 && typ == protowire.BytesType {
+			destID, _ = protowire.ConsumeBytes(b)
+		}
+		if n = protowire.ConsumeFieldValue(num, typ, b); n < 0 {
+			t.Fatal(protowire.ParseError(n))
+		}
+		b = b[n:]
+	}
+	if len(destID) != 16 {
+		t.Fatalf("log item 1 has the item ID %x", destID)
+	}
+
+	varint := func(b []byte, num protowire.Number, v uint64) []byte {
+		return protowire.AppendVarint(protowire.AppendTag(b, num, protowire.VarintType), v)
+	}
+	field := func(b []byte, num protowire.Number, v []byte) []byte {
+		return protowire.AppendBytes(protowire.AppendTag(b, num, protowire.BytesType), v)
+	}
+	id := []byte("a newer history.")
+	place := varint(varint(nil, 1, 2), 2, 1)
+	floor := varint(field(field(nil, 1, place), 2, place), 3, 1)
+	// The fields of LogItem: version, kind START, item_id,
+	// written_at_unix_nano, database_id, number, current, and floor.
+	item := varint(varint(nil, 1, 1), 2, 1)
+	item = field(item, 3, id)
+	item = varint(item, 4, 1)
+	item = field(item, 5, dbID[:])
+	item = varint(item, 6, 2)
+	item = field(item, 7, field(varint(nil, 1, 2), 2, id))
+	item = field(item, 9, floor)
+	return fmt.Sprintf("log/%020d-%x", 2, destID), encodeTestEnvelope(dbID, item)
 }
 
 func TestSIGTERMWhenBackupAlreadyHalted(t *testing.T) {

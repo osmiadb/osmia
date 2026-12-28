@@ -221,9 +221,6 @@ func runTakeover(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 		}
 		return clidefs.ExitCode0
 	} else if err != nil {
-		if _, ok := errors.AsType[*LocalChangesError](err); ok {
-			return fail(sys, "osmia", err)
-		}
 		return fail(sys, takeoverName, err)
 	}
 	if !toSet || to == "" {
@@ -340,9 +337,6 @@ func runTakeover(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 			writeTakeoverStateNote(sys.Stderr, res.Plan.RunState)
 		}
 		if err := writeTakeoverJSON(sys.Stdout, res); err != nil {
-			if _, ok := errors.AsType[*LocalChangesError](err); ok {
-				return fail(sys, "osmia", err)
-			}
 			return fail(sys, takeoverName, err)
 		}
 		return clidefs.ExitCode0
@@ -352,17 +346,11 @@ func runTakeover(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 			writeTakeoverStateNote(sys.Stdout, res.Plan.RunState)
 		}
 		if err := writeTakeoverPlan(sys.Stdout, res.Plan); err != nil {
-			if _, ok := errors.AsType[*LocalChangesError](err); ok {
-				return fail(sys, "osmia", err)
-			}
 			return fail(sys, takeoverName, err)
 		}
 		return clidefs.ExitCode0
 	}
 	if err := writeTakeoverDone(sys.Stdout, res); err != nil {
-		if _, ok := errors.AsType[*LocalChangesError](err); ok {
-			return fail(sys, "osmia", err)
-		}
 		return fail(sys, takeoverName, err)
 	}
 	return clidefs.ExitCode0

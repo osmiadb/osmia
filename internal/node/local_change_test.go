@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -17,17 +19,30 @@ import (
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/backup"
 	"github.com/osmiadb/osmia/internal/backup/objstore"
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/node/internal/statstore"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/storage/statemachine"
 )
 
 type staticTestClock time.Time
@@ -157,6 +172,20 @@ func loadDirLocalChange(t *testing.T, dir string) (hasSource bool, mark opt.Val[
 	return true, src.FirstLocalChange
 }
 
+// clearLocalChange removes the mark of the record of n, so that the next
+// request is the one that sets it.
+func clearLocalChange(t *testing.T, n *Node) {
+	t.Helper()
+	if err := n.records.Update(func(rec *backupfmt.BackupRecord) error {
+		src, _ := rec.Source.Get()
+		src.FirstLocalChange = opt.None[backupfmt.UnixNanos]()
+		rec.Source = opt.Some(src)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func writeRestoredSourceFile(t *testing.T, dir string, dbID ids.DatabaseID, histID ids.HistoryID) {
 	t.Helper()
 	rs := backup.NewRecordStore(recordFile{fs: vfs.OS{}, dir: dir})
@@ -217,151 +246,299 @@ func shardAppliedSum(n *Node) uint64 {
 	return total
 }
 
+// committedSum is the sum of the last committed LSN of the WAL of each shard.
+func committedSum(n *Node) logentry.LSN {
+	var total logentry.LSN
+	for _, sh := range n.shards {
+		total += sh.log.CommittedLSN()
+	}
+	return total
+}
+
+// upkeepEffects is what the state holds of the work that the upkeep of a
+// restored directory does. Each field changes only when its own kind of work
+// commits.
+type upkeepEffects struct {
+	scheduleTicked  bool
+	ttlRowKeys      int
+	maxAgeEvents    uint64
+	outboxQueued    int
+	outboxDelivered uint64
+	truncatePending bool
+	delivering      uint64
+	statsKeys       int
+}
+
+type valueRows [][]types.Value
+
+func (r *valueRows) Columns([]exec.Column) error { return nil }
+func (r *valueRows) Row(vals []types.Value) error {
+	*r = append(*r, slices.Clone(vals))
+	return nil
+}
+
+func queryOne(t *testing.T, p *queryprocessor.Processor, sql string) types.Value {
+	t.Helper()
+	var rows valueRows
+	if err := p.Query(t.Context(), tenant.Key{}, sql, nil, &rows); err != nil {
+		t.Fatalf("%s: %v", sql, err)
+	}
+	if len(rows) != 1 || len(rows[0]) != 1 {
+		t.Fatalf("%s returned %v, want one value", sql, rows)
+	}
+	return rows[0][0]
+}
+
+func publicObjectID(t *testing.T, n *Node, name string) catalog.ObjectID {
+	t.Helper()
+	return readState(t, n.meta, func(v *statemachine.View) (catalog.ObjectID, error) {
+		target, found, err := catalog.Get(v.Get).Name(catalog.PublicID, name)
+		if err == nil && !found {
+			err = errors.New("no object " + name)
+		}
+		return target.ID, err
+	})
+}
+
+func readUpkeepEffects(t *testing.T, n *Node, p *queryprocessor.Processor) upkeepEffects {
+	t.Helper()
+	trS := publicObjectID(t, n, "tr_s")
+	e := upkeepEffects{
+		scheduleTicked:  !queryOne(t, p, "SELECT last_scheduled_at FROM system.schedule_stats WHERE schedule_name = 'due_sch'").IsNull(),
+		ttlRowKeys:      countKeys(t, n.global, tablekey.TableRowGroupSpan(publicObjectID(t, n, "ttl_t"))),
+		maxAgeEvents:    readStream(t, n.global, publicObjectID(t, n, "ma_s")).stats.VisibleCount,
+		outboxQueued:    countKeys(t, n.global, outboxkey.OutboxDestIndexAllSpan()),
+		outboxDelivered: readStream(t, n.global, publicObjectID(t, n, "ob_dst")).stats.VisibleCount,
+		truncatePending: readState(t, n.global, func(v *statemachine.View) (bool, error) {
+			_, found, err := v.Get(streamkey.StreamDiffPendingKey(trS))
+			return found, err
+		}),
+		delivering: queryOne(t, p, "SELECT delivering_count FROM system.consumer_stats WHERE consumer_name = 'dl_c'").AsUint64(),
+	}
+	for _, sh := range n.shards {
+		e.statsKeys += countKeys(t, sh, keyspace.StatementStatsSpan())
+	}
+	return e
+}
+
+// runUpkeep passes the time of a statistics flush and runs the due work.
+func runUpkeep(t *testing.T, n *Node, clk *clock.Virtual) {
+	t.Helper()
+	for range 2 {
+		if _, err := clk.Advance(2 * statstore.FlushInterval); err != nil {
+			t.Fatalf("advance clock: %v", err)
+		}
+		if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
+			t.Fatalf("AdvanceTransitions: %v", err)
+		}
+	}
+}
+
+func seedUpkeepWork(t *testing.T, n *Node, p *queryprocessor.Processor) {
+	t.Helper()
+	mustRun(t, p, tenant.Key{},
+		"CREATE TABLE ttl_t (id INT64, exp TIMESTAMP, PRIMARY KEY (id), TTL (exp)) SHARED",
+		"INSERT INTO ttl_t (id, exp) VALUES (1, TIMESTAMP '2026-12-28T14:00:05Z')",
+		"CREATE STREAM ma_s (id INT64) WITH (max_age = '10 seconds')",
+		"EMIT INTO ma_s (id) VALUES (1)",
+		"CREATE SCHEDULE due_sch WITH (cron = '* * * * *')",
+		"CREATE STREAM ob_dst (id INT64)",
+		"CREATE STREAM tr_s (id INT64)",
+		"EMIT INTO tr_s (id) VALUES (1)",
+		"CREATE TABLE jb_t (id INT64, k INT64, PRIMARY KEY (id))",
+		"INSERT INTO jb_t (id, k) VALUES (1, 0)",
+		"CREATE STREAM dl_s (id INT64)",
+		"CREATE CONSUMER dl_c ON dl_s WITH (ack_wait = '10 seconds', retry_delay_min = '10 seconds', retry_delay_max = '10 seconds')",
+		"EMIT INTO dl_s (id) VALUES (1)",
+	)
+	// Pause outbox so an outbox record stays queued.
+	if _, err := p.Control(t.Context(), "PAUSE OUTBOX", nil, internalcap.MintLoopbackControl()); err != nil {
+		t.Fatal(err)
+	}
+	mustRun(t, p, tenant.Key{}, "EMIT ASYNC INTO ob_dst (id) VALUES (1)")
+	// Deliver one event and leave it unsettled so expiry runs on restore.
+	w, err := n.Delivery().Subscribe(t.Context(), "dl_c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.AddCredits(1); err != nil {
+		t.Fatal(err)
+	}
+	n.o.Executor.RunUntilQuiet()
+	if _, err := w.Next(t.Context()); err != nil {
+		t.Fatalf("receive unsettled seed event: %v", err)
+	}
+	w.Close()
+	// Stop background work, so the retirement of the truncated events and the
+	// job stay pending in the backup.
+	pauseBackgroundTasks(n.o.Executor)
+	mustRun(t, p, tenant.Key{}, "TRUNCATE STREAM tr_s")
+	if _, _, err := p.StartJob(t.Context(), queryprocessor.StartJobRequest{
+		SQL: "START JOB ALTER TABLE jb_t ADD INDEX (k)",
+		Cap: internalcap.MintLoopbackJob(),
+	}, nil); err != nil {
+		t.Fatalf("StartJob: %v", err)
+	}
+	// Make sure outbox is unpaused in the restored state so outbox delivery runs.
+	if _, err := p.Control(t.Context(), "RESUME OUTBOX", nil, internalcap.MintLoopbackControl()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func restoreCopy(t *testing.T, store objstore.Store, quiesce bool) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "restored-copy")
+	if _, err := backup.Restore(t.Context(), backup.RestoreOptions{
+		FS:      vfs.OS{},
+		Store:   store,
+		DataDir: dir,
+		Quiesce: quiesce,
+	}); err != nil {
+		t.Fatalf("Restore(quiesce=%t): %v", quiesce, err)
+	}
+	return dir
+}
+
+// requireUnmarkedTakeover checks that dir has a source and no mark, and that
+// a takeover without --allow-local-changes succeeds.
+func requireUnmarkedTakeover(t *testing.T, store objstore.Store, dir string, clk clock.Clock) {
+	t.Helper()
+	hasSrc, mark := loadDirLocalChange(t, dir)
+	if !hasSrc {
+		t.Fatal("Source missing after look + upkeep")
+	}
+	if mark.IsSome() {
+		t.Fatalf("upkeep/SELECT set FirstLocalChange = %v, want none", mark)
+	}
+	if _, err := RunTakeover(t.Context(), TakeoverOptions{
+		FS:            vfs.OS{},
+		Dir:           dir,
+		Clock:         clk,
+		RevertSending: true,
+		Run: func(ctx context.Context, host backup.TakeoverHost, records *backup.RecordStore) (backup.TakeoverResult, error) {
+			return backup.Takeover(ctx, backup.TakeoverOptions{
+				Store:           store,
+				DestinationName: "mem://prod",
+				DestinationURL:  "mem://prod",
+				DataDir:         dir,
+				Records:         records,
+				Host:            host,
+				Clock:           clk,
+				Yes:             true,
+			})
+		},
+	}); err != nil {
+		t.Fatalf("takeover without --allow-local-changes after upkeep failed: %v", err)
+	}
+}
+
 // TestLocalChangeUpkeepAndReadsStayUnmarked verifies that starting a restored
 // directory with due schedules, table TTL, stream max_age, outbox records, a
 // pending TRUNCATE STREAM, an unfinished job, and an unsettled delivery,
-// running SELECT and upkeep (with and without --quiesce), writes upkeep WAL
-// entries yet leaves FirstLocalChange unset so takeover succeeds without
-// --allow-local-changes.
+// running SELECT and upkeep, writes each kind of upkeep yet leaves
+// FirstLocalChange unset so takeover succeeds without --allow-local-changes.
+// A restore with --quiesce and a start with --quiesce set no mark either.
 func TestLocalChangeUpkeepAndReadsStayUnmarked(t *testing.T) {
-	for _, quiesce := range []bool{false, true} {
-		name := "no_quiesce"
-		if quiesce {
-			name = "quiesce"
+	seeded := func(t *testing.T) (*clock.Virtual, objstore.Store, string) {
+		t.Helper()
+		clk := newVirtualAt(time.Date(2026, 12, 28, 14, 0, 0, 0, time.UTC))
+		store, restoredDir := seedRestoredBackupNode(t, clk, seedUpkeepWork)
+		// Advance past schedule tick, TTL, max_age, and ack_wait.
+		if _, err := clk.Advance(2 * time.Minute); err != nil {
+			t.Fatalf("advance clock: %v", err)
 		}
-		t.Run(name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				t0 := time.Date(2026, 12, 28, 14, 0, 0, 0, time.UTC)
-				clk := newVirtualAt(t0)
-				store, restoredDir := seedRestoredBackupNode(t, clk, func(t *testing.T, n *Node, p *queryprocessor.Processor) {
-					mustRun(t, p, tenant.Key{},
-						"CREATE TABLE ttl_t (id INT64, exp TIMESTAMP, PRIMARY KEY (id), TTL (exp)) SHARED",
-						"INSERT INTO ttl_t (id, exp) VALUES (1, TIMESTAMP '2026-12-28T14:00:05Z')",
-						"CREATE STREAM ma_s (id INT64) WITH (max_age = '10 seconds')",
-						"EMIT INTO ma_s (id) VALUES (1)",
-						"CREATE SCHEDULE due_sch WITH (cron = '* * * * *')",
-						"CREATE STREAM ob_dst (id INT64)",
-						"CREATE STREAM tr_s (id INT64)",
-						"EMIT INTO tr_s (id) VALUES (1)",
-						"CREATE TABLE jb_t (id INT64, k INT64, PRIMARY KEY (id))",
-						"INSERT INTO jb_t (id, k) VALUES (1, 0)",
-						"CREATE STREAM dl_s (id INT64)",
-						"CREATE CONSUMER dl_c ON dl_s WITH (ack_wait = '10 seconds', retry_delay_min = '10 seconds', retry_delay_max = '10 seconds')",
-						"EMIT INTO dl_s (id) VALUES (1)",
-					)
-					// Pause outbox so an outbox record stays queued, and truncate tr_s so
-					// retirement work is pending after restore.
-					if _, err := p.Control(t.Context(), "PAUSE OUTBOX", nil, internalcap.MintLoopbackControl()); err != nil {
-						t.Fatal(err)
-					}
-					mustRun(t, p, tenant.Key{},
-						"EMIT ASYNC INTO ob_dst (id) VALUES (1)",
-						"TRUNCATE STREAM tr_s",
-					)
-					// Deliver one event and leave it unsettled so expiry runs on restore.
-					w, err := n.Delivery().Subscribe(t.Context(), "dl_c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {}))
-					if err != nil {
-						t.Fatal(err)
-					}
-					if err := w.AddCredits(1); err != nil {
-						t.Fatal(err)
-					}
-					n.o.Executor.RunUntilQuiet()
-					if _, err := w.Next(t.Context()); err != nil {
-						t.Fatalf("receive unsettled seed event: %v", err)
-					}
-					w.Close()
-					// Start an unfinished job without driving background tasks.
-					pauseBackgroundTasks(n.o.Executor)
-					if _, _, err := p.StartJob(t.Context(), queryprocessor.StartJobRequest{
-						SQL: "START JOB ALTER TABLE jb_t ADD INDEX (k)",
-						Cap: internalcap.MintLoopbackJob(),
-					}, nil); err != nil {
-						t.Fatalf("StartJob: %v", err)
-					}
-					// Make sure outbox is unpaused in the restored state so outbox delivery runs.
-					if _, err := p.Control(t.Context(), "RESUME OUTBOX", nil, internalcap.MintLoopbackControl()); err != nil {
-						t.Fatal(err)
-					}
-				})
+		return clk, store, restoredDir
+	}
+	// run opens dir, runs a SELECT and the upkeep, calls check, and closes.
+	run := func(t *testing.T, dir string, clk *clock.Virtual, quiesce bool, check func(n *Node, p *queryprocessor.Processor, upkeep func())) {
+		t.Helper()
+		n, p, _, _, codes, closeN := openLocalChangeNode(t, dir, clk, func(o *Options) {
+			o.Quiesce = quiesce
+		})
+		check(n, p, func() {
+			// Read-only SELECT without idempotency key.
+			if err := p.Query(t.Context(), tenant.Key{}, "SELECT id FROM ttl_t", nil, &discardRows{}); err != nil {
+				t.Fatalf("SELECT: %v", err)
+			}
+			runUpkeep(t, n, clk)
+		})
+		if err := closeN(); err != nil {
+			t.Fatalf("close restored: %v", err)
+		}
+		if len(*codes) != 0 {
+			t.Fatalf("unexpected halt codes: %v", *codes)
+		}
+	}
 
-				// Advance past schedule tick, TTL, max_age, and ack_wait.
-				if _, err := clk.Advance(2 * time.Minute); err != nil {
-					t.Fatalf("advance clock: %v", err)
-				}
-				// Restore again if quiesce is requested.
-				if quiesce {
-					qDir := filepath.Join(t.TempDir(), "restored-quiesce")
-					if _, err := backup.Restore(t.Context(), backup.RestoreOptions{
-						FS:      vfs.OS{},
-						Store:   store,
-						DataDir: qDir,
-						Quiesce: true,
-					}); err != nil {
-						t.Fatalf("Restore --quiesce: %v", err)
+	t.Run("no_quiesce", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clk, store, dir := seeded(t)
+			run(t, dir, clk, false, func(n *Node, p *queryprocessor.Processor, upkeep func()) {
+				before := readUpkeepEffects(t, n, p)
+				upkeep()
+				after := readUpkeepEffects(t, n, p)
+				for _, c := range []struct {
+					kind string
+					ran  bool
+				}{
+					{"schedule tick", !before.scheduleTicked && after.scheduleTicked},
+					{"TTL row deletion", before.ttlRowKeys > 0 && after.ttlRowKeys == 0},
+					{"max_age trim", before.maxAgeEvents == 1 && after.maxAgeEvents == 0},
+					{"outbox delivery", before.outboxQueued == 1 && after.outboxQueued == 0 && before.outboxDelivered == 0 && after.outboxDelivered == 1},
+					{"TRUNCATE STREAM retirement", before.truncatePending && !after.truncatePending},
+					{"ack_wait expiry", before.delivering == 1 && after.delivering == 0},
+					{"statistics flush", after.statsKeys > before.statsKeys},
+				} {
+					if !c.ran {
+						t.Errorf("the restored node did not write the %s: before=%+v after=%+v", c.kind, before, after)
 					}
-					restoredDir = qDir
-				}
-
-				n, p, _, _, codes, closeN := openLocalChangeNode(t, restoredDir, clk, func(o *Options) {
-					o.Quiesce = quiesce
-				})
-				before := shardAppliedSum(n)
-				// Read-only SELECT without idempotency key.
-				if err := p.Query(t.Context(), tenant.Key{}, "SELECT id FROM ttl_t", nil, &discardRows{}); err != nil {
-					_ = closeN()
-					t.Fatalf("SELECT: %v", err)
-				}
-				if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
-					_ = closeN()
-					t.Fatalf("AdvanceTransitions: %v", err)
-				}
-				n.o.Executor.RunUntilQuiet()
-				after := shardAppliedSum(n)
-				if !quiesce && after <= before {
-					_ = closeN()
-					t.Fatalf("expected upkeep WAL entries to advance applied LSN sum (before=%d after=%d)", before, after)
-				}
-				if err := closeN(); err != nil {
-					t.Fatalf("close restored: %v", err)
-				}
-				if len(*codes) != 0 {
-					t.Fatalf("unexpected halt codes: %v", *codes)
-				}
-
-				hasSrc, mark := loadDirLocalChange(t, restoredDir)
-				if !hasSrc {
-					t.Fatal("Source missing after look + upkeep")
-				}
-				if mark.IsSome() {
-					t.Fatalf("upkeep/SELECT set FirstLocalChange = %v, want none", mark)
-				}
-
-				// Takeover without --allow-local-changes must succeed.
-				_, err := RunTakeover(t.Context(), TakeoverOptions{
-					FS:            vfs.OS{},
-					Dir:           restoredDir,
-					Clock:         clk,
-					RevertSending: true,
-					Run: func(ctx context.Context, host backup.TakeoverHost, records *backup.RecordStore) (backup.TakeoverResult, error) {
-						return backup.Takeover(ctx, backup.TakeoverOptions{
-							Store:           store,
-							DestinationName: "mem://prod",
-							DestinationURL:  "mem://prod",
-							DataDir:         restoredDir,
-							Records:         records,
-							Host:            host,
-							Clock:           clk,
-							Yes:             true,
-						})
-					},
-				})
-				if err != nil {
-					t.Fatalf("takeover without --allow-local-changes after upkeep failed: %v", err)
 				}
 			})
+			requireUnmarkedTakeover(t, store, dir, clk)
 		})
-	}
+	})
+
+	t.Run("quiesce_restore", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clk, store, _ := seeded(t)
+			dir := restoreCopy(t, store, true)
+			run(t, dir, clk, true, func(_ *Node, _ *queryprocessor.Processor, upkeep func()) { upkeep() })
+			requireUnmarkedTakeover(t, store, dir, clk)
+		})
+	})
+
+	// A start with --quiesce of a directory that was restored without it
+	// commits the pause itself.
+	t.Run("quiesce_start", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clk, store, plainDir := seeded(t)
+			dir := restoreCopy(t, store, false)
+			paused := func(n *Node) bool {
+				return readState(t, n.meta, func(v *statemachine.View) (bool, error) {
+					state, err := catalog.Get(v.Get).ControlState()
+					return state.BackgroundPaused, err
+				})
+			}
+			var plainLSN, quiescedLSN logentry.LSN
+			run(t, plainDir, clk, false, func(n *Node, _ *queryprocessor.Processor, _ func()) {
+				if paused(n) {
+					t.Fatal("background is paused without --quiesce")
+				}
+				plainLSN = n.meta.machine.AppliedLSN()
+			})
+			run(t, dir, clk, true, func(n *Node, _ *queryprocessor.Processor, upkeep func()) {
+				if !paused(n) {
+					t.Fatal("background is not paused after a start with --quiesce")
+				}
+				quiescedLSN = n.meta.machine.AppliedLSN()
+				upkeep()
+			})
+			if quiescedLSN <= plainLSN {
+				t.Fatalf("the start with --quiesce wrote no entry on Meta: applied LSN %d, and %d without it", quiescedLSN, plainLSN)
+			}
+			requireUnmarkedTakeover(t, store, dir, clk)
+		})
+	})
 }
 
 // TestLocalChangeBootstrapAndCreateAdminTokenUnmarked verifies initial admin
@@ -378,15 +555,28 @@ func TestLocalChangeBootstrapAndCreateAdminTokenUnmarked(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeRestoredSourceFile(t, dir, dh.DatabaseID(), dh.HistoryID())
-	// Reopen with AuthEnabled to verify startup leaves no mark.
-	_, _, _, _, _, close2 := openLocalChangeNode(t, dir, clk, func(o *Options) {
+	// A start of a directory with no admin token commits the first one.
+	n2, _, _, _, codes, close2 := openLocalChangeNode(t, dir, clk, func(o *Options) {
 		o.AuthEnabled = true
 	})
+	before := n2.meta.machine.AppliedLSN()
+	if err := n2.BootstrapAdmin(t.Context(), opt.None[fencetoken.StaticDigest]()); err != nil {
+		t.Fatalf("BootstrapAdmin: %v", err)
+	}
+	if after := n2.meta.machine.AppliedLSN(); after <= before {
+		t.Fatalf("BootstrapAdmin committed nothing: applied LSN %d, before it %d", after, before)
+	}
+	if _, err := os.Stat(filepath.Join(dir, AdminTokenFileName)); err != nil {
+		t.Fatalf("admin token file: %v", err)
+	}
 	if err := close2(); err != nil {
 		t.Fatal(err)
 	}
-	if _, mark := loadDirLocalChange(t, dir); mark.IsSome() {
-		t.Fatalf("auth startup set mark: %v", mark)
+	if len(*codes) != 0 {
+		t.Fatalf("unexpected halt codes: %v", *codes)
+	}
+	if hasSrc, mark := loadDirLocalChange(t, dir); !hasSrc || mark.IsSome() {
+		t.Fatalf("BootstrapAdmin left (hasSrc=%t mark=%v), want (true, none)", hasSrc, mark)
 	}
 	if _, err := CreateAdminToken(t.Context(), vfs.OS{}, dir, clk); err != nil {
 		t.Fatalf("CreateAdminToken: %v", err)
@@ -616,14 +806,7 @@ func TestLocalChangeMarkedByEveryClientWriteKind(t *testing.T) {
 					t.Fatal(err)
 				}
 				// Reset the mark written by delivery so ACK itself is what sets it.
-				if err := n.records.Update(func(rec *backupfmt.BackupRecord) error {
-					src, _ := rec.Source.Get()
-					src.FirstLocalChange = opt.None[backupfmt.UnixNanos]()
-					rec.Source = opt.Some(src)
-					return nil
-				}); err != nil {
-					t.Fatal(err)
-				}
+				clearLocalChange(t, n)
 				if err := settleSQL(t, n, "ACK ON lc_c $p1", d.Receipt, tenant.Key{}); err != nil {
 					t.Fatalf("ACK: %v", err)
 				}
@@ -646,14 +829,7 @@ func TestLocalChangeMarkedByEveryClientWriteKind(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := n.records.Update(func(rec *backupfmt.BackupRecord) error {
-					src, _ := rec.Source.Get()
-					src.FirstLocalChange = opt.None[backupfmt.UnixNanos]()
-					rec.Source = opt.Some(src)
-					return nil
-				}); err != nil {
-					t.Fatal(err)
-				}
+				clearLocalChange(t, n)
 				if err := n.Delivery().Extend(t.Context(), delivery.Lease{
 					Kind:    delivery.LeaseDelivery,
 					Target:  "lc_c",
@@ -711,12 +887,15 @@ func TestLocalChangeMarkedByEveryClientWriteKind(t *testing.T) {
 func TestLocalChangeNotMarkedOnNoopPreconditionFailureOrAuthDenied(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		t0 := time.Date(2026, 12, 28, 15, 0, 0, 0, time.UTC)
-		dir, _, p, closeN := seedLocalRestoredNode(t, newVirtualAt(t0), func(t *testing.T, _ *Node, p *queryprocessor.Processor) {
+		raw := "osmia_tok_" + base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+		sum := sha256.Sum256([]byte(raw))
+		dir, n, p, closeN := seedLocalRestoredNode(t, newVirtualAt(t0), func(t *testing.T, _ *Node, p *queryprocessor.Processor) {
 			mustRun(t, p, tenant.Key{},
 				"CREATE TABLE pre_t (id INT64 AUTO_INCREMENT, v INT64, PRIMARY KEY (id), CHECK (v > 0))",
 				"INSERT INTO pre_t (v) VALUES (10)",
 				"CREATE ROLE writer",
 				"GRANT INSERT ON TABLE public.pre_t TO writer",
+				"CREATE TOKEN writer_tok WITH (role = 'writer', sha256 = '"+hex.EncodeToString(sum[:])+"')",
 			)
 		})
 		defer func() {
@@ -744,14 +923,50 @@ func TestLocalChangeNotMarkedOnNoopPreconditionFailureOrAuthDenied(t *testing.T)
 		if hasSrc, mark := loadDirLocalChange(t, dir); !hasSrc || mark.IsSome() {
 			t.Fatalf("after noop/precondition failures: hasSrc=%t mark=%v, want (true, none)", hasSrc, mark)
 		}
+
+		// 5. verifyCommitAuth denies a commit whose privilege was revoked
+		// after the statement ran.
+		snap := readState(t, n.meta, func(v *statemachine.View) (catalog.AuthSnapshot, error) {
+			return n.loadMetaAuthSnapshot(v.CatalogVersion(), v.Scan)
+		}).WithAuthEnabled(true)
+		principal, af := auth.AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(raw), t0, snap, nil)
+		if af != nil {
+			t.Fatal(af)
+		}
+		live, af := auth.VerifyLiveCredential(principal, t0, snap)
+		if af != nil {
+			t.Fatal(af)
+		}
+		writer, err := auth.AuthorizeDataTx(live, tenant.Key{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Fit runs after the last statement and before the commit.
+		_, _, err = p.ExecuteBatch(t.Context(), queryprocessor.Batch{
+			Steps: []queryprocessor.Step{{SQL: "INSERT INTO pre_t (v) VALUES (30)"}},
+			Auth:  queryprocessor.DataBatch(writer),
+			Fit: func([]exec.Result) error {
+				mustRun(t, p, tenant.Key{}, "REVOKE INSERT ON TABLE public.pre_t FROM writer")
+				// The REVOKE is a client write. Clear its mark, so that
+				// only the commit of this batch can set one.
+				clearLocalChange(t, n)
+				return nil
+			},
+		})
+		if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() != reasons.PermissionDenied {
+			t.Fatalf("commit after REVOKE = %v, want the reason %v", err, reasons.PermissionDenied)
+		}
+		if hasSrc, mark := loadDirLocalChange(t, dir); !hasSrc || mark.IsSome() {
+			t.Fatalf("after a denied commit: hasSrc=%t mark=%v, want (true, none)", hasSrc, mark)
+		}
 	})
 }
 
 // TestLocalChangeWriteFailureHaltsWithoutCommitting verifies that when writing
-// backup-state fails during a transaction or a delivery, the server stops with
-// write_failed and commits zero entries to the WAL.
+// backup-state fails at any place that commits a client write, the server
+// stops with write_failed and commits zero entries to the WAL.
 func TestLocalChangeWriteFailureHaltsWithoutCommitting(t *testing.T) {
-	for _, kind := range []string{"transaction", "delivery"} {
+	for _, kind := range []string{"transaction", "delivery", "extend", "drop_outbox", "kill_cross_tenant_job"} {
 		t.Run(kind, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				t0 := time.Date(2026, 12, 28, 15, 0, 0, 0, time.UTC)
@@ -764,6 +979,28 @@ func TestLocalChangeWriteFailureHaltsWithoutCommitting(t *testing.T) {
 					"CREATE CONSUMER wf_c ON wf_s WITH (ack_wait = '1 minute')",
 					"EMIT INTO wf_s (id) VALUES (1)",
 				)
+				var jobID string
+				switch kind {
+				case "drop_outbox":
+					if _, err := p1.Control(t.Context(), "PAUSE OUTBOX", nil, internalcap.MintLoopbackControl()); err != nil {
+						t.Fatal(err)
+					}
+					mustRun(t, p1, tenant.Key{}, "EMIT ASYNC INTO wf_s (id) VALUES (2)")
+				case "kill_cross_tenant_job":
+					mustRun(t, p1, tenant.Key{},
+						"CREATE TENANT TYPE wf_tk AS STRING",
+						"CREATE TABLE wf_ct (tn wf_tk, id INT64, v INT64, PRIMARY KEY (id)) TENANT KEY (tn)",
+					)
+					pauseBackgroundTasks(n1.o.Executor)
+					started, _, err := p1.StartJob(t.Context(), queryprocessor.StartJobRequest{
+						SQL: "START JOB CROSS TENANT UPDATE wf_ct SET v = v + 1",
+						Cap: internalcap.MintLoopbackJob(),
+					}, nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					jobID = started.JobID
+				}
 				dh, _ := n1.DatabaseHistory().Get()
 				if err := close1(); err != nil {
 					t.Fatal(err)
@@ -776,24 +1013,61 @@ func TestLocalChangeWriteFailureHaltsWithoutCommitting(t *testing.T) {
 					o.FS = ffs
 				})
 				defer func() { _ = closeN() }()
-				beforeLSN := shardAppliedSum(n)
-				failWrites = true
-
-				switch kind {
-				case "transaction":
-					if _, err := p.ExecuteTx(t.Context(), tenant.Key{}, []queryprocessor.Step{{SQL: "INSERT INTO wf_t (id) VALUES (1)"}}, nil, nil); err == nil {
-						t.Fatal("expected write failure error for transaction")
-					}
-				case "delivery":
-					w, err := n.Delivery().Subscribe(t.Context(), "wf_c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {}))
+				if kind == "kill_cross_tenant_job" {
+					// Keep the job from running a chunk before the KILL.
+					pauseBackgroundTasks(n.o.Executor)
+				}
+				var w *delivery.Worker
+				var received delivery.Delivered
+				subscribe := func() {
+					var err error
+					w, err = n.Delivery().Subscribe(t.Context(), "wf_c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {}))
 					if err != nil {
 						t.Fatal(err)
 					}
-					defer w.Close()
 					if err := w.AddCredits(1); err != nil {
 						t.Fatal(err)
 					}
+				}
+				if kind == "extend" {
+					// The delivery sets the mark itself. Clear it, so that
+					// Extend is the write that fails.
+					subscribe()
 					n.o.Executor.RunUntilQuiet()
+					d, err := w.Next(t.Context())
+					if err != nil {
+						t.Fatal(err)
+					}
+					received = d
+					clearLocalChange(t, n)
+				}
+				beforeLSN := committedSum(n)
+				failWrites = true
+
+				var err error
+				switch kind {
+				case "transaction":
+					_, err = p.ExecuteTx(t.Context(), tenant.Key{}, []queryprocessor.Step{{SQL: "INSERT INTO wf_t (id) VALUES (1)"}}, nil, nil)
+				case "delivery":
+					subscribe()
+					n.o.Executor.RunUntilQuiet()
+				case "extend":
+					err = n.Delivery().Extend(t.Context(), delivery.Lease{
+						Kind:    delivery.LeaseDelivery,
+						Target:  "wf_c",
+						Receipt: received.Receipt,
+					}, 0, internalcap.MintLoopbackExtend())
+				case "drop_outbox":
+					_, err = p.Control(t.Context(), "DROP OUTBOX TO GLOBAL", nil, internalcap.MintLoopbackControl())
+				case "kill_cross_tenant_job":
+					_, err = p.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "KILL JOB '"+jobID+"'", nil, internalcap.MintLoopbackJob())
+				}
+				if w != nil {
+					defer w.Close()
+				}
+				// The delivery runs in the background and returns no error.
+				if kind != "delivery" && err == nil {
+					t.Fatal("expected a write failure error")
 				}
 				if len(*codes) == 0 || (*codes)[0] != 1 {
 					t.Fatalf("halt exit codes = %v, want [1]", *codes)
@@ -801,7 +1075,7 @@ func TestLocalChangeWriteFailureHaltsWithoutCommitting(t *testing.T) {
 				if !strings.Contains(logBuf.String(), "write_failed") {
 					t.Fatalf("halt log = %q, want write_failed", logBuf.String())
 				}
-				if after := shardAppliedSum(n); after != beforeLSN {
+				if after := committedSum(n); after != beforeLSN {
 					t.Fatalf("WAL advanced despite mark write failure: before=%d after=%d", beforeLSN, after)
 				}
 				if hasSrc, mark := loadDirLocalChange(t, dir); !hasSrc || mark.IsSome() {

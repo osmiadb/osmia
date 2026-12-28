@@ -227,8 +227,8 @@ func TestATakeoverOfARestoredDataDirectory(t *testing.T) {
 	if res.Plan.Summary.PreviousHistoryNumber != 1 || res.Plan.Summary.HistoryNumber != 2 {
 		t.Fatalf("histories = (%d -> %d), want (1 -> 2)", res.Plan.Summary.PreviousHistoryNumber, res.Plan.Summary.HistoryNumber)
 	}
-	if p, ok := res.Plan.Summary.ParentHistoryNumber.Get(); !ok || p != 1 {
-		t.Fatalf("parent history = (%d, %t), want (1, true)", p, ok)
+	if p, ok := res.Plan.Summary.Parent.(TakeoverParentCut); !ok || p.HistoryNumber != 1 {
+		t.Fatalf("parent history = (%+v, %t), want history 1", p, ok)
 	}
 	if !res.Plan.Summary.DiscardedFrom.IsSome() || !res.Plan.Summary.DiscardedTo.IsSome() {
 		t.Fatalf("expected non-empty discarded range, got %+v", res.Plan.Summary)
@@ -456,8 +456,8 @@ func TestATakeoverBeginsAgainAfterACloseAndCutClosed(t *testing.T) {
 	if !retried || !cutClosed {
 		t.Fatalf("retried=%t cutClosed=%t, want both true (res=%+v)", retried, cutClosed, res)
 	}
-	if nr, hasNR := res.Plan.NoCutReason.Get(); res.Plan.Summary.ParentHistoryNumber.IsSome() || !hasNR || nr != TakeoverNoCutClosed {
-		t.Fatalf("expected no parent after cut closed, got %+v reason=(%d,%t)", res.Plan.Summary, nr, hasNR)
+	if res.Plan.Summary.Parent != (TakeoverNoParent{Reason: TakeoverNoCutClosed}) {
+		t.Fatalf("expected no parent after cut closed, got %+v", res.Plan.Summary)
 	}
 	if res.Plan.Summary.HistoryNumber != 2 {
 		t.Fatalf("history number = %d, want 2 (Close must not bump history number)", res.Plan.Summary.HistoryNumber)
@@ -861,35 +861,42 @@ func TestCutDestinationMismatchDivergedCommitAndNoEntry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("existing dir with entry and no commit should succeed without cut: %v", err)
 	}
-	if nr, hasNR := resNC.Plan.NoCutReason.Get(); !hasNR || nr != TakeoverNoCutNoCommit || resNC.Plan.Summary.ParentHistoryNumber.IsSome() {
-		t.Fatalf("expected NoCutNoCommit, got %+v reason=(%d,%t)", resNC.Plan.Summary, nr, hasNR)
+	if resNC.Plan.Summary.Parent != (TakeoverNoParent{Reason: TakeoverNoCutNoCommit}) {
+		t.Fatalf("expected NoCutNoCommit, got %+v", resNC.Plan.Summary)
 	}
+}
+
+// seedClosedLastCommit leaves a server directory whose last commit another copy
+// closed. It needs a synctest bubble.
+func seedClosedLastCommit(t *testing.T) (*objstore.Mem, *fakeHost) {
+	t.Helper()
+	store, prod, _, _ := seedProdWithOneWrite(t)
+	copyHost := prod.dataDirCopy()
+	lCopy := newLifeWithRetention(t, store, copyHost, time.Hour)
+	if err := lCopy.VerifyDestinationAtBoot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	copyHost.clk.Advance(3 * time.Hour)
+	copyHost.put(t, tenant, "x", "new")
+	copyHost.checkpoint(t, copyHost.shards...)
+	for _, sid := range copyHost.shards {
+		copyHost.heldTime[sid] = copyHost.clk.Now()
+	}
+	lCopy.pass(t)
+	runGC(t, lCopy)
+	return store, prod
 }
 
 func TestTakeoverOfServerWhoseLastCommitIsClosed(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		store, prod, lProd, _ := seedProdWithOneWrite(t)
-		copyHost := prod.dataDirCopy()
-		lCopy := newLifeWithRetention(t, store, copyHost, time.Hour)
-		if err := lCopy.VerifyDestinationAtBoot(t.Context()); err != nil {
-			t.Fatal(err)
-		}
-		copyHost.clk.Advance(3 * time.Hour)
-		copyHost.put(t, tenant, "x", "new")
-		copyHost.checkpoint(t, copyHost.shards...)
-		for _, sid := range copyHost.shards {
-			copyHost.heldTime[sid] = copyHost.clk.Now()
-		}
-		lCopy.pass(t)
-		runGC(t, lCopy)
-		_ = lProd
+		store, prod := seedClosedLastCommit(t)
 
 		res, err := runTakeover(t, store, prod, urlOf(store), nil)
 		if err != nil {
 			t.Fatalf("takeover with closed last commit: %v", err)
 		}
-		if nr, hasNR := res.Plan.NoCutReason.Get(); !hasNR || nr != TakeoverNoCutClosed || res.Plan.Summary.ParentHistoryNumber.IsSome() {
-			t.Fatalf("expected NoCutClosed, got %+v reason=(%d,%t)", res.Plan.Summary, nr, hasNR)
+		if res.Plan.Summary.Parent != (TakeoverNoParent{Reason: TakeoverNoCutClosed}) {
+			t.Fatalf("expected NoCutClosed, got %+v", res.Plan.Summary)
 		}
 		assertRestoreWindowWorks(t, store)
 	})
@@ -1031,6 +1038,7 @@ func TestTakeoverStateTableSendingRevertsAndDryRun(t *testing.T) {
 				HistoryNumber:         2,
 				HistoryID:             makeHistoryID(t, 0x55),
 				SourceKind:            backupfmt.TakeoverSourceExisting,
+				Parent:                backupfmt.TakeoverNoParent{Reason: backupfmt.TakeoverNoCutNoCommit},
 			},
 		}}
 		return nil
@@ -1112,8 +1120,8 @@ func TestSecondTakeoverGoesBackFurther(t *testing.T) {
 	if res3.Plan.Summary.PreviousHistoryNumber != 2 || res3.Plan.Summary.HistoryNumber != 3 {
 		t.Fatalf("second takeover histories = (%d -> %d), want (2 -> 3)", res3.Plan.Summary.PreviousHistoryNumber, res3.Plan.Summary.HistoryNumber)
 	}
-	if p, ok := res3.Plan.Summary.ParentHistoryNumber.Get(); !ok || p != 1 {
-		t.Fatalf("second takeover parent history = (%d, %t), want (1, true)", p, ok)
+	if p, ok := res3.Plan.Summary.Parent.(TakeoverParentCut); !ok || p.HistoryNumber != 1 {
+		t.Fatalf("second takeover parent history = (%+v, %t), want history 1", p, ok)
 	}
 }
 
@@ -1165,8 +1173,8 @@ func TestTakeoverRefusesEvictedDestinationAndHandlesSentCommit(t *testing.T) {
 		t.Fatalf("dry-run with arrived sent commit: %v", err)
 	}
 	wantCut := time.Unix(0, int64(headAfter.Commit.Commit.CutTime)).UTC()
-	if gotCut, ok := dryRes.Plan.Summary.CutTime.Get(); !ok || !gotCut.Equal(wantCut) {
-		t.Fatalf("cut time = (%v, %t), want arrived sent commit time %v", gotCut, ok, wantCut)
+	if p, ok := dryRes.Plan.Summary.Parent.(TakeoverParentCut); !ok || !p.CutTime.Equal(wantCut) {
+		t.Fatalf("parent = %+v, want cut at arrived sent commit time %v", dryRes.Plan.Summary.Parent, wantCut)
 	}
 	if dryRes.Plan.Summary.DiscardedFrom.IsSome() || dryRes.Plan.Summary.DiscardedTo.IsSome() {
 		t.Fatalf("expected nothing discarded when sent commit is head, got %+v", dryRes.Plan.Summary)

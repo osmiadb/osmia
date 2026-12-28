@@ -245,12 +245,6 @@ func backupTakeoverFaultRun(ctx context.Context, dir string, s Seed, defects []s
 		return 0, errors.Join(err, serr)
 	}
 	rec2 := &recorder{}
-	for _, op := range workload.BackupSetupOps() {
-		if err := sendCheckedOp(ctx, cl2, 2, op, rec2, nil); err != nil {
-			// Setup tables may already exist after restore; only fail on real error after checking.
-			_ = err
-		}
-	}
 	if err := sendCheckedOp(ctx, cl2, 2, workload.ExecuteTxOp("", workload.MarkerStep(workload.BackupMarkerBase+3)), rec2, nil); err != nil {
 		cl2.close()
 		_, _, serr := endServer(p2, dir, 2, syscall.SIGTERM)

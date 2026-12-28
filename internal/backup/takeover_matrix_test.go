@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -106,8 +107,8 @@ func TestOfferedTakeoverAfterOpenStartArrived(t *testing.T) {
 	if err != nil {
 		t.Fatalf("offered takeover refused: %v", err)
 	}
-	if nr, has := res.Plan.NoCutReason.Get(); !has || nr != TakeoverNoCutNoCommit {
-		t.Fatalf("NoCutReason = (%d, %t), want NoCutNoCommit", nr, has)
+	if res.Plan.Summary.Parent != (TakeoverNoParent{Reason: TakeoverNoCutNoCommit}) {
+		t.Fatalf("parent = %+v, want no parent: TakeoverNoCutNoCommit", res.Plan.Summary.Parent)
 	}
 }
 
@@ -348,8 +349,11 @@ func TestRevertTakeoverSendingErrorIsJoined(t *testing.T) {
 	}
 }
 
-func TestTakeoverUnrestorableCutFlagInPlan(t *testing.T) {
-	store, prod, l, _ := seedProdWithOneWrite(t)
+// seedUnrestorableCut leaves a data directory whose last confirmed commit is
+// inside an unrestorable range.
+func seedUnrestorableCut(t *testing.T) (*objstore.Mem, *fakeHost) {
+	t.Helper()
+	store, prod, _, _ := seedProdWithOneWrite(t)
 	// Inject an unrestorable commit directly after head and make it the cut.
 	lh, dest := currentDest(t, store)
 	head, err := lh.Head(t.Context())
@@ -394,13 +398,17 @@ func TestTakeoverUnrestorableCutFlagInPlan(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	_ = l
+	return store, prod
+}
+
+func TestTakeoverUnrestorableCutFlagInPlan(t *testing.T) {
+	store, prod := seedUnrestorableCut(t)
 	dryRes, err := runTakeover(t, store, prod, urlOf(store), func(o *TakeoverOptions) { o.DryRun = true })
 	if err != nil {
 		t.Fatalf("dry-run on unrestorable cut: %v", err)
 	}
-	if !dryRes.Plan.ParentCutUnrestorable {
-		t.Fatalf("ParentCutUnrestorable = false, want true")
+	if p, ok := dryRes.Plan.Summary.Parent.(TakeoverParentCut); !ok || p.Restorable {
+		t.Fatalf("parent = %+v, want an unrestorable cut", dryRes.Plan.Summary.Parent)
 	}
 }
 
@@ -476,8 +484,8 @@ func TestTakeoverSentCommitBeforeClosedPlaceIsIgnored(t *testing.T) {
 		if err != nil {
 			t.Fatalf("dry-run read closed commit: %v", err)
 		}
-		if nr, has := res.Plan.NoCutReason.Get(); !has || nr != TakeoverNoCutNoCommit {
-			t.Fatalf("NoCutReason = (%d,%t), want NoCutNoCommit", nr, has)
+		if res.Plan.Summary.Parent != (TakeoverNoParent{Reason: TakeoverNoCutNoCommit}) {
+			t.Fatalf("parent = %+v, want no parent: TakeoverNoCutNoCommit", res.Plan.Summary.Parent)
 		}
 	})
 }
@@ -648,8 +656,8 @@ func TestTakeoverStopAfterClosedAndEmptiedAfterCreateAndCutBetweenClosedAndOldes
 		if err != nil {
 			t.Fatalf("takeover with cut between closed and oldest: %v", err)
 		}
-		if nr, has := res.Plan.NoCutReason.Get(); !has || nr != TakeoverNoCutClosed {
-			t.Fatalf("expected NoCutClosed, got (%d, %t)", nr, has)
+		if res.Plan.Summary.Parent != (TakeoverNoParent{Reason: TakeoverNoCutClosed}) {
+			t.Fatalf("parent = %+v, want no parent: TakeoverNoCutClosed", res.Plan.Summary.Parent)
 		}
 		assertRestoreWindowWorks(t, store)
 	})
@@ -748,6 +756,7 @@ func TestTakeoverStateMatrix(t *testing.T) {
 								HistoryNumber:         2,
 								HistoryID:             makeHistoryID(t, 0x61),
 								SourceKind:            backupfmt.TakeoverSourceExisting,
+								Parent:                backupfmt.TakeoverNoParent{Reason: backupfmt.TakeoverNoCutNoCommit},
 							},
 						}}
 						return nil
@@ -871,5 +880,158 @@ func TestTakeoverStateMatrix(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// seedNoCommit leaves a data directory that knows the destination but no commit
+// of its own.
+func seedNoCommit(t *testing.T) (*objstore.Mem, *fakeHost) {
+	t.Helper()
+	store, prod, _, _ := seedProdWithOneWrite(t)
+	if err := NewRecordStore(prod).Update(func(r *backupfmt.BackupRecord) error {
+		kl, ok := r.Histories[0].State.(backupfmt.KnownLog)
+		if !ok {
+			return fmt.Errorf("history state is %T, want KnownLog", r.Histories[0].State)
+		}
+		kl.LastCommit = opt.None[backupfmt.CommitRef]()
+		kl.SentCommitIDs = nil
+		r.Histories[0].State = kl
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return store, prod
+}
+
+// The plan of an asked or won data directory is built from the saved draft, and
+// it shows the same parent as the plan of the first run.
+func TestTakeoverDryRunKeepsParentInAskedAndWon(t *testing.T) {
+	for name, tc := range map[string]struct {
+		seed func(*testing.T) (*objstore.Mem, *fakeHost)
+		want func(TakeoverParent) bool
+	}{
+		"no_commit": {seedNoCommit, func(p TakeoverParent) bool {
+			return p == TakeoverNoParent{Reason: TakeoverNoCutNoCommit}
+		}},
+		"cut_closed": {seedClosedLastCommit, func(p TakeoverParent) bool {
+			return p == TakeoverNoParent{Reason: TakeoverNoCutClosed}
+		}},
+		"unrestorable_cut": {seedUnrestorableCut, func(p TakeoverParent) bool {
+			cut, ok := p.(TakeoverParentCut)
+			return ok && !cut.Restorable
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				store, prod := tc.seed(t)
+				dryRun := func(o *TakeoverOptions) { o.DryRun = true }
+				fresh, err := runTakeover(t, store, prod, urlOf(store), dryRun)
+				if err != nil {
+					t.Fatalf("fresh dry run: %v", err)
+				}
+				if !tc.want(fresh.Plan.Summary.Parent) {
+					t.Fatalf("fresh parent = %+v", fresh.Plan.Summary.Parent)
+				}
+
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				if _, err := Takeover(ctx, TakeoverOptions{
+					Store: store, DestinationName: urlOf(store), DestinationURL: urlOf(store), DataDir: "/data",
+					Records: NewRecordStore(prod), Host: fakeTakeoverHost{t: t, h: prod}, Clock: prod.clk, Yes: true,
+					Hook: func(s TakeoverHookStage) {
+						if s == TakeoverHookAfterAskedSaved {
+							cancel()
+						}
+					},
+				}); err == nil {
+					t.Fatal("takeover canceled after asked succeeded")
+				}
+				asked, err := runTakeover(t, store, prod, urlOf(store), dryRun)
+				if err != nil {
+					t.Fatalf("asked dry run: %v", err)
+				}
+				if _, ok := asked.Plan.RunState.(TakeoverRunAsked); !ok {
+					t.Fatalf("run state = %T, want asked", asked.Plan.RunState)
+				}
+				if asked.Plan.Summary.Parent != fresh.Plan.Summary.Parent {
+					t.Errorf("asked parent = %+v, want %+v", asked.Plan.Summary.Parent, fresh.Plan.Summary.Parent)
+				}
+
+				if _, err := runTakeover(t, store, prod, urlOf(store), nil); err != nil {
+					t.Fatalf("resume: %v", err)
+				}
+				won, err := runTakeover(t, store, prod, urlOf(store), dryRun)
+				if err != nil {
+					t.Fatalf("won dry run: %v", err)
+				}
+				if won.Plan.RunState != (TakeoverRunWon{Outcome: WonOwn}) {
+					t.Fatalf("run state = %+v, want won", won.Plan.RunState)
+				}
+				if won.Plan.Summary.Parent != fresh.Plan.Summary.Parent {
+					t.Errorf("won parent = %+v, want %+v", won.Plan.Summary.Parent, fresh.Plan.Summary.Parent)
+				}
+
+				wrong, err := runTakeover(t, store, prod, urlOf(store), func(o *TakeoverOptions) {
+					o.DryRun = true
+					o.ExpectedHistory = opt.Some[ids.HistoryNumber](9)
+				})
+				if err == nil || wrong.Plan.RunState != (TakeoverRunWon{Outcome: WonNotChecked}) {
+					t.Errorf("wrong expected history: run state = %+v, err = %v, want WonNotChecked", wrong.Plan.RunState, err)
+				}
+			})
+		})
+	}
+}
+
+// A restore to exactly the oldest restorable time, followed by a takeover,
+// leaves the oldest commit as the answer for that time. Commit 1 of the new
+// history must not take it over, with or without a log floor.
+func TestTakeoverAtOldestTimeKeepsOldestSearchable(t *testing.T) {
+	for name, withFloor := range map[string]bool{"without_floor": false, "with_floor": true} {
+		t.Run(name, func(t *testing.T) {
+			store, prod, l, _ := seedProdWithOneWrite(t)
+			if withFloor {
+				l.retention = time.Second
+				prod.clk.Advance(time.Minute)
+				prod.put(t, tenant, "x", "3")
+				prod.checkpoint(t, prod.shards...)
+				for _, sid := range prod.shards {
+					prod.heldTime[sid] = prod.clk.Now()
+				}
+				l.pass(t)
+				runGC(t, l)
+			}
+			before, err := OpenSnapshotReader(t.Context(), store)
+			if err != nil {
+				t.Fatal(err)
+			}
+			oldestTime := before.Window().TMin
+			lhBefore, _ := currentDest(t, store)
+			if _, ok := lhBefore.Item.ItemFloor().Get(); ok != withFloor {
+				t.Fatalf("log floor present = %t, want %t", ok, withFloor)
+			}
+			oldest, ok, err := lhBefore.Oldest(t.Context())
+			if err != nil || !ok {
+				t.Fatalf("oldest = (%t, %v)", ok, err)
+			}
+
+			at := time.Unix(0, int64(oldestTime)).UTC()
+			h, _ := restoreIntoFakeHost(t, store, opt.Some(at), newFakeClock(at))
+			for _, sid := range h.shards {
+				h.heldTime[sid] = at
+			}
+			if _, err := runTakeover(t, store, h, urlOf(store), nil); err != nil {
+				t.Fatalf("takeover: %v", err)
+			}
+
+			after, _ := currentDest(t, store)
+			got, ok, err := after.Search(t.Context(), oldestTime)
+			if err != nil || !ok {
+				t.Fatalf("search = (%t, %v)", ok, err)
+			}
+			if got.Commit.Commit.Place != oldest.Commit.Commit.Place {
+				t.Errorf("Search(%d) = %v, want the oldest commit %v", oldestTime, got.Commit.Commit.Place, oldest.Commit.Commit.Place)
+			}
+		})
 	}
 }

@@ -277,6 +277,20 @@ func (h nodeTakeoverHost) AdvanceWatermarkFloor(t time.Time) error {
 	return h.n.AdvanceWatermarkFloor(t)
 }
 
+// takeoverStep names the points of the first start after a takeover at which
+// it can stop before it writes something.
+type takeoverStep uint8
+
+const (
+	// takeoverBeforeJobPauses is before the entries that pause the jobs of the
+	// data shards of a restored directory.
+	takeoverBeforeJobPauses takeoverStep = iota + 1
+	// takeoverBeforeIdentity is before the Meta entry with the new identity.
+	takeoverBeforeIdentity
+	// takeoverBeforeFinish is after every entry and before the record changes.
+	takeoverBeforeFinish
+)
+
 // applyWonTakeover writes the normal CommitLog entries of the first start after
 // a won takeover (new Meta identity, plus job pausing for restored directories)
 // and atomically promotes the draft into backup-state. It runs in Node.Lead
@@ -298,9 +312,17 @@ func applyWonTakeover(ctx context.Context, n *Node) error {
 			return err
 		}
 	} else {
+		if err := n.hooks.onTakeoverStep(takeoverBeforeIdentity); err != nil {
+			return err
+		}
 		if err := commitMetaIdentity(ctx, n, won.Identity); err != nil {
 			return err
 		}
+	}
+	// The record changes only after every entry is applied, so that a start
+	// that stops in between applies them again.
+	if err := n.hooks.onTakeoverStep(takeoverBeforeFinish); err != nil {
+		return err
 	}
 	return backup.FinishTakeover(n.records)
 }
@@ -323,6 +345,9 @@ func applyRestoredTakeoverJobs(ctx context.Context, n *Node, identity ids.Databa
 		return err
 	}
 	activeLeases := make(map[backup.TableShardLease]ids.LeaseEpoch)
+	if err := n.hooks.onTakeoverStep(takeoverBeforeJobPauses); err != nil {
+		return err
+	}
 	for _, sh := range n.dataShards {
 		v, err := sh.machine.Views().View()
 		if err != nil {
@@ -351,6 +376,9 @@ func applyRestoredTakeoverJobs(ctx context.Context, n *Node, identity ids.Databa
 	metaMuts := make([]logentry.Mutation, 0, 1+len(jobMuts))
 	metaMuts = append(metaMuts, logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: raw[:]})
 	metaMuts = append(metaMuts, jobMuts...)
+	if err := n.hooks.onTakeoverStep(takeoverBeforeIdentity); err != nil {
+		return err
+	}
 	return commitMutationsOnShard(ctx, n, n.meta, metaMuts, len(jobMuts) > 0)
 }
 

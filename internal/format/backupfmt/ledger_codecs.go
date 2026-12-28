@@ -948,7 +948,7 @@ func validateTakeoverStartBytes(draft TakeoverDraft, startBytes []byte) (StartIt
 	if st.Identity.HistoryID() != draft.HistoryID {
 		return StartItem{}, errors.New("start item identity history ID does not match draft history ID")
 	}
-	if st.Cut.IsSome() != draft.Summary.ParentHistoryNumber.IsSome() {
+	if _, hasParent := draft.Summary.Parent.(TakeoverParentCut); st.Cut.IsSome() != hasParent {
 		return StartItem{}, errors.New("start item cut presence does not match summary parent history presence")
 	}
 	return st, nil
@@ -1089,11 +1089,17 @@ func encodeTakeoverSummaryMsg(s TakeoverSummary) *internalv1.TakeoverSummary {
 		UploadedBytes:         s.UploadedBytes,
 		ReusedBytes:           s.ReusedBytes,
 	}
-	if p, ok := s.ParentHistoryNumber.Get(); ok {
-		msg.ParentHistoryNumber = new(uint64(p))
-	}
-	if t, ok := s.CutTime.Get(); ok {
-		msg.CutTimeUnixNano = new(int64(t))
+	switch p := s.Parent.(type) {
+	case TakeoverParentCut:
+		msg.Parent = &internalv1.TakeoverSummary_ParentCut{ParentCut: &internalv1.TakeoverParentCut{
+			HistoryNumber:   uint64(p.HistoryNumber),
+			CutTimeUnixNano: int64(p.CutTime),
+			Restorable:      p.Restorable,
+		}}
+	case TakeoverNoParent:
+		msg.Parent = &internalv1.TakeoverSummary_NoParent{NoParent: &internalv1.TakeoverNoParent{
+			Reason: encodeTakeoverNoCutReason(p.Reason),
+		}}
 	}
 	if t, ok := s.DiscardedFrom.Get(); ok {
 		msg.DiscardedFromUnixNano = new(int64(t))
@@ -1102,6 +1108,27 @@ func encodeTakeoverSummaryMsg(s TakeoverSummary) *internalv1.TakeoverSummary {
 		msg.DiscardedToUnixNano = new(int64(t))
 	}
 	return msg
+}
+
+func encodeTakeoverNoCutReason(r TakeoverNoCutReason) internalv1.TakeoverNoCutReason {
+	switch r {
+	case TakeoverNoCutClosed:
+		return internalv1.TakeoverNoCutReason_TAKEOVER_NO_CUT_REASON_CLOSED
+	case TakeoverNoCutNoCommit:
+		return internalv1.TakeoverNoCutReason_TAKEOVER_NO_CUT_REASON_NO_COMMIT
+	}
+	return internalv1.TakeoverNoCutReason_TAKEOVER_NO_CUT_REASON_UNSPECIFIED
+}
+
+func decodeTakeoverNoCutReason(r internalv1.TakeoverNoCutReason) (TakeoverNoCutReason, error) {
+	switch r {
+	case internalv1.TakeoverNoCutReason_TAKEOVER_NO_CUT_REASON_CLOSED:
+		return TakeoverNoCutClosed, nil
+	case internalv1.TakeoverNoCutReason_TAKEOVER_NO_CUT_REASON_NO_COMMIT:
+		return TakeoverNoCutNoCommit, nil
+	case internalv1.TakeoverNoCutReason_TAKEOVER_NO_CUT_REASON_UNSPECIFIED:
+	}
+	return 0, fmt.Errorf("takeover no-cut reason %d is invalid", r)
 }
 
 func encodeTakeoverDraftMsg(d TakeoverDraft) *internalv1.TakeoverDraft {
@@ -1335,11 +1362,27 @@ func decodeTakeoverSummaryMsg(msg *internalv1.TakeoverSummary) (TakeoverSummary,
 		UploadedBytes:         msg.UploadedBytes,
 		ReusedBytes:           msg.ReusedBytes,
 	}
-	if msg.ParentHistoryNumber != nil {
-		s.ParentHistoryNumber = opt.Some(ids.HistoryNumber(*msg.ParentHistoryNumber))
-	}
-	if msg.CutTimeUnixNano != nil {
-		s.CutTime = opt.Some(UnixNanos(*msg.CutTimeUnixNano))
+	switch p := msg.Parent.(type) {
+	case *internalv1.TakeoverSummary_ParentCut:
+		if p.ParentCut == nil {
+			return TakeoverSummary{}, errors.New("parent cut is missing")
+		}
+		s.Parent = TakeoverParentCut{
+			HistoryNumber: ids.HistoryNumber(p.ParentCut.HistoryNumber),
+			CutTime:       UnixNanos(p.ParentCut.CutTimeUnixNano),
+			Restorable:    p.ParentCut.Restorable,
+		}
+	case *internalv1.TakeoverSummary_NoParent:
+		if p.NoParent == nil {
+			return TakeoverSummary{}, errors.New("no-parent reason is missing")
+		}
+		reason, err := decodeTakeoverNoCutReason(p.NoParent.Reason)
+		if err != nil {
+			return TakeoverSummary{}, err
+		}
+		s.Parent = TakeoverNoParent{Reason: reason}
+	default:
+		return TakeoverSummary{}, fmt.Errorf("takeover parent %T is unsupported", msg.Parent)
 	}
 	if msg.DiscardedFromUnixNano != nil {
 		s.DiscardedFrom = opt.Some(UnixNanos(*msg.DiscardedFromUnixNano))

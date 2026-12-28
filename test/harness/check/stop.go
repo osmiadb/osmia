@@ -74,8 +74,6 @@ func ParseLogLines(out []byte) ([]LogLine, error) {
 	return lines, nil
 }
 
-// The events of the cases where the DB stops, and the events of a stop that
-// SIGTERM asks for.
 // StopEvents maps each event of a case where the DB stops by itself to the
 // exit code required for that stop.
 var (
@@ -86,6 +84,7 @@ var (
 		events.AuditWriteFailed().Event():                  serverexitcodes.Code1.Code(),
 		events.BackupSuperseded(dberr.Msg{}, 0, 0).Event(): serverexitcodes.Code3.Code(),
 	}
+	// asked holds the events of a stop that SIGTERM asks for.
 	asked = []string{events.ServerStopping().Event(), events.ServerStopped().Event()}
 )
 

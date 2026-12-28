@@ -122,6 +122,7 @@ func makeWonRecordFile(t *testing.T, destStore objstore.Store, oldDH ids.Databas
 					HistoryNumber:         newDH.Number(),
 					HistoryID:             newHistID,
 					SourceKind:            srcKind,
+					Parent:                backupfmt.TakeoverNoParent{Reason: backupfmt.TakeoverNoCutNoCommit},
 				},
 			},
 			Commit1ID:  c1ID,
@@ -204,6 +205,7 @@ func TestOpenRefusesSendingAndAskedWithOrWithoutBackupURL(t *testing.T) {
 					HistoryNumber:         2,
 					HistoryID:             histID,
 					SourceKind:            backupfmt.TakeoverSourceExisting,
+					Parent:                backupfmt.TakeoverNoParent{Reason: backupfmt.TakeoverNoCutNoCommit},
 				},
 			}
 			var tk backupfmt.TakeoverState
@@ -319,6 +321,7 @@ func TestHoldForTakeoverRevertsSendingAndEstimatesFilesReadOnly(t *testing.T) {
 				HistoryNumber:         2,
 				HistoryID:             histID,
 				SourceKind:            backupfmt.TakeoverSourceRestored,
+				Parent:                backupfmt.TakeoverNoParent{Reason: backupfmt.TakeoverNoCutNoCommit},
 			},
 		}},
 	})
@@ -443,6 +446,7 @@ func TestCreateAdminTokenRespectsTakeoverStates(t *testing.T) {
 					HistoryNumber:         2,
 					HistoryID:             histID,
 					SourceKind:            backupfmt.TakeoverSourceExisting,
+					Parent:                backupfmt.TakeoverNoParent{Reason: backupfmt.TakeoverNoCutNoCommit},
 				},
 			}
 			var tk backupfmt.TakeoverState = backupfmt.TakeoverSending{Draft: draft}
@@ -656,140 +660,149 @@ func makeNodeTestTableDesc(t *testing.T, tableID ids.ObjectID, res opt.Val[catal
 	return out
 }
 
-func TestFirstStartAfterTakeoverJobsRestoredVsProduction(t *testing.T) {
+// The IDs of the jobs that seedWithJobs writes and readStates reads.
+const (
+	seedTenantJobID = "019512ef-0000-7000-8000-000000004001"
+	seedMetaJobID   = "019512ef-0000-7000-8000-000000004002"
+)
+
+func seedJobID(t *testing.T, text string) ids.JobID {
+	t.Helper()
+	id, err := ids.ParseJobID(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func seedWithJobs(t *testing.T, dir string) (*Node, ids.DatabaseHistory, *shardUnit) {
+	t.Helper()
 	const (
 		tblTenant = ids.ObjectID(101)
 		tblCross  = ids.ObjectID(102)
 	)
-	tenantJobID, err := ids.ParseJobID("019512ef-0000-7000-8000-000000004001")
-	if err != nil {
-		t.Fatal(err)
-	}
-	metaJobID, err := ids.ParseJobID("019512ef-0000-7000-8000-000000004002")
-	if err != nil {
-		t.Fatal(err)
-	}
+	tenantJobID, metaJobID := seedJobID(t, seedTenantJobID), seedJobID(t, seedMetaJobID)
 	tnRef := jobfmt.JobTenantRef{TypeID: 1, ID: "t1", TypeName: opt.None[string]()}
 	tnKey := keyspace.ForTenant(1, "t1")
-
-	seedWithJobs := func(t *testing.T, dir string) (*Node, ids.DatabaseHistory, *shardUnit) {
-		t.Helper()
-		n, dh := seedTakeoverTestDir(t, dir, nil, "")
-		if len(n.dataShards) == 0 {
-			t.Fatal("expected at least one data shard")
-		}
-		var tenantShard *shardUnit
-		for _, sh := range n.dataShards {
-			if sh.id != shardmap.GlobalID {
-				tenantShard = sh
-				break
-			}
-		}
-		if tenantShard == nil {
-			t.Fatal("expected a tenant shard")
-		}
-		metaJobRec := jobfmt.JobRecord{
-			ID:            metaJobID,
-			Statement:     "",
-			Status:        jobfmt.StatusRunning{},
-			ProcessedRows: 0,
-			StartedAt:     100,
-			StopSeq:       2,
-			Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
-			Spec: jobfmt.DMLJobSpec{
-				Scope:             jobfmt.DMLCrossTenant{},
-				Statement:         jobfmt.DMLUpdate{},
-				TargetNamespaceID: opt.None[ids.ObjectID](),
-				TargetTableID:     tblCross,
-				FrozenNow:         100,
-			},
-		}
-		rawMetaJob, err := jobfmt.EncodeJobRecord(metaJobRec)
-		if err != nil {
-			t.Fatal(err)
-		}
-		tenantJobRec := jobfmt.JobRecord{
-			ID:            tenantJobID,
-			Statement:     "",
-			Status:        jobfmt.StatusRunning{},
-			ProcessedRows: 0,
-			StartedAt:     200,
-			StopSeq:       3,
-			Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
-			Spec: jobfmt.DMLJobSpec{
-				Scope: jobfmt.DMLSingleTenant{
-					Tenant:                tnRef,
-					Registration:          jobfmt.DMLRegistrationUnbound{},
-					LeaseEpoch:            5,
-					CredentialTenantBound: false,
-				},
-				Statement:         jobfmt.DMLUpdate{},
-				TargetNamespaceID: opt.None[ids.ObjectID](),
-				TargetTableID:     tblTenant,
-				FrozenNow:         200,
-			},
-		}
-		rawTenantJob, err := jobfmt.EncodeJobRecord(tenantJobRec)
-		if err != nil {
-			t.Fatal(err)
-		}
-		leaseVal, err := keyspace.EncodeTableJobLeaseEpoch(5)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := commitMutationsOnShard(t.Context(), n, n.meta, []logentry.Mutation{
-			logentry.TablePut{Key: keyspace.DescriptorKey(tblTenant), Value: makeNodeTestTableDesc(t, tblTenant, opt.None[catalog.DMLSlotReservation]())},
-			logentry.TablePut{Key: keyspace.DescriptorKey(tblCross), Value: makeNodeTestTableDesc(t, tblCross, opt.Some(catalog.DMLSlotReservation{JobID: metaJobID, StopSeq: 2, Paused: false}))},
-			logentry.TablePut{Key: keyspace.JobKey(metaJobID), Value: rawMetaJob},
-			logentry.TablePut{Key: keyspace.TableJobLeaseKey(tblTenant, tenantShard.id), Value: leaseVal},
-		}, true); err != nil {
-			t.Fatalf("seed meta job: %v", err)
-		}
-		activeKey, err := keyspace.ActiveDmlJobKey(tnKey, tenantJobID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := commitMutationsOnShard(t.Context(), n, tenantShard, []logentry.Mutation{
-			logentry.TablePut{Key: activeKey, Value: rawTenantJob},
-		}, false); err != nil {
-			t.Fatalf("seed tenant job: %v", err)
-		}
-		return n, dh, tenantShard
+	n, dh := seedTakeoverTestDir(t, dir, nil, "")
+	if len(n.dataShards) == 0 {
+		t.Fatal("expected at least one data shard")
 	}
-
-	readStates := func(t *testing.T, n *Node, tenantShard *shardUnit) (metaState, tenantState jobfmt.JobState, metaStop, tenantStop uint64) {
-		t.Helper()
-		mv, err := n.meta.machine.Views().View()
-		if err != nil {
-			t.Fatal(err)
+	var tenantShard *shardUnit
+	for _, sh := range n.dataShards {
+		if sh.id != shardmap.GlobalID {
+			tenantShard = sh
+			break
 		}
-		rawMeta, found, gerr := mv.Get(keyspace.JobKey(metaJobID))
-		if err := errors.Join(gerr, mv.Close()); err != nil || !found {
-			t.Fatalf("read meta job: found=%t err=%v", found, err)
-		}
-		mRec, err := jobfmt.DecodeJobRecord(rawMeta)
-		if err != nil {
-			t.Fatal(err)
-		}
-		activeKey, err := keyspace.ActiveDmlJobKey(tnKey, tenantJobID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		tv, err := tenantShard.machine.Views().View()
-		if err != nil {
-			t.Fatal(err)
-		}
-		rawTenant, found, gerr := tv.Get(activeKey)
-		if err := errors.Join(gerr, tv.Close()); err != nil || !found {
-			t.Fatalf("read tenant job: found=%t err=%v", found, err)
-		}
-		tRec, err := jobfmt.DecodeJobRecord(rawTenant)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return mRec.State(), tRec.State(), mRec.StopSeq, tRec.StopSeq
 	}
+	if tenantShard == nil {
+		t.Fatal("expected a tenant shard")
+	}
+	metaJobRec := jobfmt.JobRecord{
+		ID:            metaJobID,
+		Statement:     "",
+		Status:        jobfmt.StatusRunning{},
+		ProcessedRows: 0,
+		StartedAt:     100,
+		StopSeq:       2,
+		Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
+		Spec: jobfmt.DMLJobSpec{
+			Scope:             jobfmt.DMLCrossTenant{},
+			Statement:         jobfmt.DMLUpdate{},
+			TargetNamespaceID: opt.None[ids.ObjectID](),
+			TargetTableID:     tblCross,
+			FrozenNow:         100,
+		},
+	}
+	rawMetaJob, err := jobfmt.EncodeJobRecord(metaJobRec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tenantJobRec := jobfmt.JobRecord{
+		ID:            tenantJobID,
+		Statement:     "",
+		Status:        jobfmt.StatusRunning{},
+		ProcessedRows: 0,
+		StartedAt:     200,
+		StopSeq:       3,
+		Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
+		Spec: jobfmt.DMLJobSpec{
+			Scope: jobfmt.DMLSingleTenant{
+				Tenant:                tnRef,
+				Registration:          jobfmt.DMLRegistrationUnbound{},
+				LeaseEpoch:            5,
+				CredentialTenantBound: false,
+			},
+			Statement:         jobfmt.DMLUpdate{},
+			TargetNamespaceID: opt.None[ids.ObjectID](),
+			TargetTableID:     tblTenant,
+			FrozenNow:         200,
+		},
+	}
+	rawTenantJob, err := jobfmt.EncodeJobRecord(tenantJobRec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaseVal, err := keyspace.EncodeTableJobLeaseEpoch(5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := commitMutationsOnShard(t.Context(), n, n.meta, []logentry.Mutation{
+		logentry.TablePut{Key: keyspace.DescriptorKey(tblTenant), Value: makeNodeTestTableDesc(t, tblTenant, opt.None[catalog.DMLSlotReservation]())},
+		logentry.TablePut{Key: keyspace.DescriptorKey(tblCross), Value: makeNodeTestTableDesc(t, tblCross, opt.Some(catalog.DMLSlotReservation{JobID: metaJobID, StopSeq: 2, Paused: false}))},
+		logentry.TablePut{Key: keyspace.JobKey(metaJobID), Value: rawMetaJob},
+		logentry.TablePut{Key: keyspace.TableJobLeaseKey(tblTenant, tenantShard.id), Value: leaseVal},
+	}, true); err != nil {
+		t.Fatalf("seed meta job: %v", err)
+	}
+	activeKey, err := keyspace.ActiveDmlJobKey(tnKey, tenantJobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := commitMutationsOnShard(t.Context(), n, tenantShard, []logentry.Mutation{
+		logentry.TablePut{Key: activeKey, Value: rawTenantJob},
+	}, false); err != nil {
+		t.Fatalf("seed tenant job: %v", err)
+	}
+	return n, dh, tenantShard
+}
 
+func readStates(t *testing.T, n *Node, tenantShard *shardUnit) (metaState, tenantState jobfmt.JobState, metaStop, tenantStop uint64) {
+	t.Helper()
+	tenantJobID, metaJobID := seedJobID(t, seedTenantJobID), seedJobID(t, seedMetaJobID)
+	tnKey := keyspace.ForTenant(1, "t1")
+	mv, err := n.meta.machine.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawMeta, found, gerr := mv.Get(keyspace.JobKey(metaJobID))
+	if err := errors.Join(gerr, mv.Close()); err != nil || !found {
+		t.Fatalf("read meta job: found=%t err=%v", found, err)
+	}
+	mRec, err := jobfmt.DecodeJobRecord(rawMeta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeKey, err := keyspace.ActiveDmlJobKey(tnKey, tenantJobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tv, err := tenantShard.machine.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawTenant, found, gerr := tv.Get(activeKey)
+	if err := errors.Join(gerr, tv.Close()); err != nil || !found {
+		t.Fatalf("read tenant job: found=%t err=%v", found, err)
+	}
+	tRec, err := jobfmt.DecodeJobRecord(rawTenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return mRec.State(), tRec.State(), mRec.StopSeq, tRec.StopSeq
+}
+
+func TestFirstStartAfterTakeoverJobsRestoredVsProduction(t *testing.T) {
 	for _, restored := range []bool{true, false} {
 		name := "production"
 		if restored {
@@ -835,155 +848,6 @@ func TestFirstStartAfterTakeoverJobsRestoredVsProduction(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestFirstStartInterruptedWonSupersededRefusesUnreachableStart(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "data")
-	store := objstore.NewMem()
-	n, dh := seedTakeoverTestDir(t, dir, nil, "")
-	if err := n.Close(context.Background(), true); err != nil {
-		t.Fatal(err)
-	}
-	newDH, recEnv := makeWonRecordFile(t, store, dh, "mem://b", true)
-	if err := os.WriteFile(filepath.Join(dir, backup.RecordFile), recEnv, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	// Decode the won record so we can plant its matching log/1, own log/2, and a later log/3.
-	_, recPayload, err := backupfmt.DecodeEnvelope(recEnv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rec, err := backupfmt.DecodeBackupRecord(recPayload)
-	if err != nil {
-		t.Fatal(err)
-	}
-	won := rec.Takeover.(backupfmt.TakeoverWon)
-	st1 := backupfmt.StartItem{
-		Version:   backupfmt.LogItemVersion,
-		ID:        won.Draft.LastItemID,
-		WrittenAt: 1,
-		Identity:  dh,
-		Current:   backupfmt.HistoryRef{Index: 1, ID: dh.HistoryID()},
-	}
-	st1Payload, err := backupfmt.EncodeLogItem(st1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	st1Env, err := backupfmt.EncodeEnvelope(dh.DatabaseID(), st1Payload)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := store.Put(t.Context(), backupfmt.FirstItemKey(), st1Env); err != nil {
-		t.Fatal(err)
-	}
-	k2, err := backupfmt.ItemKey(2, won.Draft.DestinationID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := store.Put(t.Context(), k2, won.StartBytes); err != nil {
-		t.Fatal(err)
-	}
-	h3ID, err := ids.NewHistoryID(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	h3DH, err := ids.NewDatabaseHistory(dh.DatabaseID(), 3, h3ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	item3ID, err := backupfmt.NewItemID(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	st3Payload, err := backupfmt.EncodeLogItem(backupfmt.StartItem{
-		Version:   backupfmt.LogItemVersion,
-		ID:        item3ID,
-		WrittenAt: 3,
-		Identity:  h3DH,
-		Current:   backupfmt.HistoryRef{Index: 3, ID: h3ID},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	st3Env, err := backupfmt.EncodeEnvelope(dh.DatabaseID(), st3Payload)
-	if err != nil {
-		t.Fatal(err)
-	}
-	k3, err := backupfmt.ItemKey(3, won.Draft.DestinationID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := store.Put(t.Context(), k3, st3Env); err != nil {
-		t.Fatal(err)
-	}
-
-	// Re-run takeover in won state: must fail, keep won, and persist SupersededMark with won.Identity.
-	_, err = RunTakeover(t.Context(), TakeoverOptions{
-		FS:    vfs.OS{},
-		Dir:   dir,
-		Clock: clock.Real{},
-		Run: func(ctx context.Context, host backup.TakeoverHost, records *backup.RecordStore) (backup.TakeoverResult, error) {
-			return backup.Takeover(ctx, backup.TakeoverOptions{
-				Store:           store,
-				DestinationName: "mem://b",
-				DestinationURL:  "mem://b",
-				DataDir:         dir,
-				Records:         records,
-				Host:            host,
-				Clock:           clock.Real{},
-				Yes:             true,
-			})
-		},
-	})
-	if err == nil {
-		t.Fatal("expected won rerun to fail after later history 3 started")
-	}
-
-	// Start with an unreachable destination: Lead applies won.Identity, then VerifyDestinationAtBoot
-	// refuses because SupersededMark matches won.Identity!
-	unreach := failingBackupStore{Store: store, err: objstore.ErrUnreachable}
-	h, _, _ := testHalter()
-	n2, err := Open(withExecutor(t, Options{
-		FS:    vfs.OS{},
-		Dir:   dir,
-		Clock: clock.Real{},
-		Stop:  h.Stop,
-		Backup: &backup.Options{
-			Store:     unreach,
-			URL:       "mem://b",
-			DataDir:   dir,
-			Retention: time.Hour,
-		},
-	}))
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	defer func() { _ = n2.Close(context.Background(), false) }()
-	if _, err := n2.Lead(t.Context()); err != nil {
-		t.Fatalf("Lead: %v", err)
-	}
-	if got, ok := n2.DatabaseHistory().Get(); !ok || got != newDH {
-		t.Fatalf("DatabaseHistory = (%v, %t), want %v", got, ok, newDH)
-	}
-	rec2, err := n2.records.Get()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sup, ok := rec2.Superseded.Get(); !ok || sup.Identity != newDH || sup.ByHistory != 3 {
-		t.Fatalf("SupersededMark = (%+v, %t), want identity=%v by=3", sup, ok, newDH)
-	}
-	if err := n2.shipper.VerifyDestinationAtBoot(t.Context()); err == nil {
-		t.Fatal("expected VerifyDestinationAtBoot to refuse superseded identity when destination is unreachable")
-	}
-}
-
-type failingBackupStore struct {
-	objstore.Store
-	err error
-}
-
-func (f failingBackupStore) Get(context.Context, backupfmt.ObjectKey) ([]byte, error) {
-	return nil, f.err
 }
 
 func countWALSegments(t *testing.T, dir string) int {

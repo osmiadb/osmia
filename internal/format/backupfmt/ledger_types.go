@@ -573,15 +573,60 @@ func (k TakeoverSourceKind) Validate() error {
 	}
 }
 
+// TakeoverNoCutReason explains why a takeover has no parent cut.
+type TakeoverNoCutReason uint8
+
+const (
+	// TakeoverNoCutClosed means the cut commit lies before the destination
+	// log's oldest restorable place.
+	TakeoverNoCutClosed TakeoverNoCutReason = iota + 1
+	// TakeoverNoCutNoCommit means no commit of the data directory ever arrived
+	// at the destination.
+	TakeoverNoCutNoCommit
+)
+
+// Validate reports whether r is a known reason.
+func (r TakeoverNoCutReason) Validate() error {
+	switch r {
+	case TakeoverNoCutClosed, TakeoverNoCutNoCommit:
+		return nil
+	default:
+		return fmt.Errorf("takeover no-cut reason %d is invalid", r)
+	}
+}
+
+// TakeoverParent is the sealed parent of a takeover's new history:
+// TakeoverParentCut or TakeoverNoParent.
+type TakeoverParent interface {
+	isTakeoverParent()
+}
+
+// TakeoverParentCut is the history and time that the new history continues
+// from.
+type TakeoverParentCut struct {
+	HistoryNumber ids.HistoryNumber
+	CutTime       UnixNanos
+	// Restorable is false when the cut commit lies inside an unrestorable
+	// range.
+	Restorable bool
+}
+
+// TakeoverNoParent reports that the new history has no parent, and why.
+type TakeoverNoParent struct {
+	Reason TakeoverNoCutReason
+}
+
+func (TakeoverParentCut) isTakeoverParent() {}
+func (TakeoverNoParent) isTakeoverParent()  {}
+
 // TakeoverSummary holds the fields displayed for a takeover plan or state.
 type TakeoverSummary struct {
 	DatabaseID            ids.DatabaseID
 	PreviousHistoryNumber ids.HistoryNumber
 	HistoryNumber         ids.HistoryNumber
 	HistoryID             ids.HistoryID
-	ParentHistoryNumber   opt.Val[ids.HistoryNumber]
+	Parent                TakeoverParent
 	SourceKind            TakeoverSourceKind
-	CutTime               opt.Val[UnixNanos]
 	ShardCount            uint64
 	DiscardedFrom         opt.Val[UnixNanos]
 	DiscardedTo           opt.Val[UnixNanos]
@@ -606,12 +651,17 @@ func (s TakeoverSummary) Validate() error {
 	if err := s.SourceKind.Validate(); err != nil {
 		return fmt.Errorf("takeover summary: %w", err)
 	}
-	parentNum, hasParent := s.ParentHistoryNumber.Get()
-	if hasParent && (parentNum == 0 || parentNum > s.PreviousHistoryNumber) {
-		return fmt.Errorf("takeover summary: parent history number %d is outside 1..%d", parentNum, s.PreviousHistoryNumber)
-	}
-	if s.CutTime.IsSome() != hasParent {
-		return errors.New("takeover summary: cut time and parent history number must be set together")
+	switch p := s.Parent.(type) {
+	case TakeoverParentCut:
+		if p.HistoryNumber == 0 || p.HistoryNumber > s.PreviousHistoryNumber {
+			return fmt.Errorf("takeover summary: parent history number %d is outside 1..%d", p.HistoryNumber, s.PreviousHistoryNumber)
+		}
+	case TakeoverNoParent:
+		if err := p.Reason.Validate(); err != nil {
+			return fmt.Errorf("takeover summary: %w", err)
+		}
+	default:
+		return fmt.Errorf("takeover summary: parent %T is invalid", s.Parent)
 	}
 	if s.DiscardedFrom.IsSome() != s.DiscardedTo.IsSome() {
 		return errors.New("takeover summary: discarded_from and discarded_to must be set together")

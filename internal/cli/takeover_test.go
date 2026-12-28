@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -36,9 +37,8 @@ func testTakeoverSummary(t *testing.T, kind TakeoverSourceKind, withHistID bool)
 		PreviousHistoryNumber: 1,
 		HistoryNumber:         2,
 		HistoryID:             histID,
-		ParentHistoryNumber:   opt.Some[ids.HistoryNumber](1),
+		Parent:                TakeoverParentCut{HistoryNumber: 1, CutTime: cut, Restorable: true},
 		SourceKind:            kind,
-		CutTime:               opt.Some(cut),
 		ShardCount:            10,
 		UploadedBytes:         184 * 1024,
 		ReusedBytes:           1256277606,
@@ -113,15 +113,16 @@ func TestTakeoverFlagsAndEnvIsolation(t *testing.T) {
 			if req.To != "file:///b/" || req.DataDir != "./rel" {
 				t.Fatalf("req = %+v, want CLI flags only", req)
 			}
+			summary := testTakeoverSummary(t, TakeoverSourceExisting, false)
+			summary.Parent = TakeoverParentCut{HistoryNumber: 1, CutTime: localUpTo}
 			return TakeoverResult{
 				Plan: TakeoverPlan{
-					Summary:               testTakeoverSummary(t, TakeoverSourceExisting, false),
-					ParentCutUnrestorable: true,
-					LocalStateUpTo:        opt.Some(localUpTo),
-					LocalHistoryNum:       1,
-					RunState:              TakeoverRunNone{},
-					DestinationURL:        "file:///b",
-					DataDir:               "/abs/rel",
+					Summary:         summary,
+					LocalStateUpTo:  opt.Some(localUpTo),
+					LocalHistoryNum: 1,
+					RunState:        TakeoverRunNone{},
+					DestinationURL:  "file:///b",
+					DataDir:         "/abs/rel",
 				},
 				DryRun: true,
 			}, nil
@@ -193,6 +194,8 @@ func TestTakeoverOutputJSONAndStateNotes(t *testing.T) {
 		{"asked lost", TakeoverRunAsked{Outcome: AskedLost}, errors.New("takeover lost"), clidefs.ExitCode1, "clear the takeover state back to none and exit with 1"},
 		{"won own", TakeoverRunWon{Outcome: WonOwn}, nil, clidefs.ExitCode0, "check passed; start the server"},
 		{"won lost", TakeoverRunWon{Outcome: WonLost}, errors.New("won lost"), clidefs.ExitCode1, "check failed: another start appeared"},
+		{"won not checked", TakeoverRunWon{Outcome: WonNotChecked}, errors.New("wrong expected history"), clidefs.ExitCode1, "won (the destination was not checked)"},
+		{"asked not checked", TakeoverRunAsked{Outcome: AskedNotChecked}, errors.New("wrong expected history"), clidefs.ExitCode1, "asked (the destination was not checked)"},
 		{"won unconfirmed", TakeoverRunWon{Outcome: WonUnconfirmed}, errors.New("won unconfirmed"), clidefs.ExitCode1, "check failed: the own start could not be confirmed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -247,6 +250,23 @@ func TestTakeoverOutputJSONAndStateNotes(t *testing.T) {
 	}
 	if dryGot["history_id"] != nil {
 		t.Errorf("dry-run history_id = %v, want nil", dryGot["history_id"])
+	}
+}
+
+func TestTakeoverPlanRendersNoParentReason(t *testing.T) {
+	for reason, want := range map[TakeoverNoCutReason]string{
+		TakeoverNoCutClosed:   "none (this directory's last confirmed backup is no longer kept)",
+		TakeoverNoCutNoCommit: "none (no commit of this directory arrived at the destination)",
+	} {
+		summary := testTakeoverSummary(t, TakeoverSourceExisting, false)
+		summary.Parent = TakeoverNoParent{Reason: reason}
+		var out bytes.Buffer
+		if err := writeTakeoverPlan(&out, TakeoverPlan{Summary: summary}); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("plan for reason %d missing %q:\n%s", reason, want, out.String())
+		}
 	}
 }
 
@@ -342,33 +362,42 @@ func TestTakeoverPromptAcceptRejectAndCancel(t *testing.T) {
 	}
 }
 
-func TestTakeoverPromptCancelOnBlockingPipeDoesNotLeak(t *testing.T) {
-	summary := testTakeoverSummary(t, TakeoverSourceRestored, false)
-	t.Run("io_pipe", func(t *testing.T) {
-		pr, pw := io.Pipe()
-		t.Cleanup(func() {
-			_ = pw.Close()
+// The stop signal arrives while the question waits for a line, so the read is
+// already blocked when the context ends.
+func TestTakeoverPromptCancelDuringBlockedRead(t *testing.T) {
+	// A pipe that a deadline can interrupt: the read is joined before the
+	// command returns, so the reader goroutine is gone at once.
+	t.Run("deadline", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			pr, pw := io.Pipe()
+			t.Cleanup(func() { _ = pw.Close() })
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			_, err := readLineCtx(ctx, pr, func(at time.Time) error {
+				if at.IsZero() {
+					return nil
+				}
+				return pr.CloseWithError(os.ErrDeadlineExceeded)
+			})
+			if !errors.Is(err, ErrTakeoverCanceled) {
+				t.Fatalf("err = %v, want ErrTakeoverCanceled", err)
+			}
 		})
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		var stdout, stderr bytes.Buffer
-		code := Run(ctx, []string{"takeover", "--to", "file:///b", "--data-dir", "/d"}, IO{
-			Stdin:         pr,
-			Stdout:        &stdout,
-			Stderr:        &stderr,
-			StdinTerminal: true,
-			NotifyStop: func(c context.Context) (context.Context, context.CancelFunc) {
-				return context.WithCancel(c)
-			},
-			Takeover: func(_ context.Context, req TakeoverRequest) (TakeoverResult, error) {
-				cancel()
-				_, err := req.Confirm(TakeoverPlan{Summary: summary, DestinationURL: "file:///b", DataDir: "/d"})
-				return TakeoverResult{}, err
-			},
+	})
+	// A terminal supports no deadline. A join would wait for a line forever,
+	// which the bubble reports as a deadlock.
+	t.Run("no_deadline", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			pr, pw := io.Pipe()
+			// Ends the reader goroutine that the call leaves behind.
+			defer func() { _ = pw.Close() }()
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			_, err := readLineCtx(ctx, pr, func(time.Time) error { return os.ErrNoDeadline })
+			if !errors.Is(err, ErrTakeoverCanceled) {
+				t.Fatalf("err = %v, want ErrTakeoverCanceled", err)
+			}
 		})
-		if code != clidefs.ExitCode1 {
-			t.Fatalf("code = %d, want 1", code.Code())
-		}
 	})
 	t.Run("os_pipe", func(t *testing.T) {
 		pr, pw, err := os.Pipe()
@@ -381,24 +410,17 @@ func TestTakeoverPromptCancelOnBlockingPipeDoesNotLeak(t *testing.T) {
 		})
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		var stdout, stderr bytes.Buffer
-		code := Run(ctx, []string{"takeover", "--to", "file:///b", "--data-dir", "/d"}, IO{
-			Stdin:         pr,
-			Stdout:        &stdout,
-			Stderr:        &stderr,
-			StdinTerminal: true,
-			StdinDeadline: pr.SetReadDeadline,
-			NotifyStop: func(c context.Context) (context.Context, context.CancelFunc) {
-				return context.WithCancel(c)
-			},
-			Takeover: func(_ context.Context, req TakeoverRequest) (TakeoverResult, error) {
+		// The probe runs right before the read starts, so the cancel lands
+		// while the call is under way.
+		_, err = readLineCtx(ctx, pr, func(at time.Time) error {
+			err := pr.SetReadDeadline(at)
+			if at.IsZero() {
 				cancel()
-				_, err := req.Confirm(TakeoverPlan{Summary: summary, DestinationURL: "file:///b", DataDir: "/d"})
-				return TakeoverResult{}, err
-			},
+			}
+			return err
 		})
-		if code != clidefs.ExitCode1 {
-			t.Fatalf("code = %d, want 1", code.Code())
+		if !errors.Is(err, ErrTakeoverCanceled) {
+			t.Fatalf("err = %v, want ErrTakeoverCanceled", err)
 		}
 	})
 }

@@ -93,6 +93,7 @@ func TestSettleAskedReadFailureAfterOtherStartReturnsLost(t *testing.T) {
 				HistoryNumber:         2,
 				HistoryID:             h2Own,
 				SourceKind:            backupfmt.TakeoverSourceExisting,
+				Parent:                backupfmt.TakeoverNoParent{Reason: backupfmt.TakeoverNoCutNoCommit},
 			},
 		}
 		k3, err := backupfmt.ItemKey(3, dest)
@@ -159,6 +160,7 @@ func TestSettleAskedReadFailureAfterOtherStartReturnsLost(t *testing.T) {
 				HistoryNumber:         2,
 				HistoryID:             h2Own,
 				SourceKind:            backupfmt.TakeoverSourceExisting,
+				Parent:                backupfmt.TakeoverNoParent{Reason: backupfmt.TakeoverNoCutNoCommit},
 			},
 		}
 		k4, err := backupfmt.ItemKey(4, dest)
@@ -262,23 +264,24 @@ func (s failStore) GetRange(ctx context.Context, key backupfmt.ObjectKey, off, l
 	return s.r.GetRange(ctx, key, off, length)
 }
 
-func TestSupersededErrorUsesHyphenatedHistoryUUID(t *testing.T) {
+func TestIdentityConflictErrorsNameDatabaseAndHistoryNumbers(t *testing.T) {
 	db := dbID(t, 1)
-	h1 := historyID(t, 1)
-	h2 := historyID(t, 2)
-	dh1, err := ids.NewDatabaseHistory(db, 1, h1)
+	dh1, err := ids.NewDatabaseHistory(db, 1, historyID(t, 1))
 	if err != nil {
 		t.Fatal(err)
 	}
-	dh2, err := ids.NewDatabaseHistory(db, 2, h2)
+	dh2, err := ids.NewDatabaseHistory(db, 2, historyID(t, 2))
 	if err != nil {
 		t.Fatal(err)
 	}
-	msg := (&SupersededError{Found: dh2, Own: dh1}).Error()
-	if strings.Contains(msg, h2.String()) || strings.Contains(msg, h1.String()) {
-		t.Fatalf("SupersededError contains unhyphenated history ID: %q", msg)
-	}
-	if !strings.Contains(msg, "#2-") || !strings.Contains(msg, "#1-") || strings.Count(msg, "-") < 10 {
-		t.Fatalf("SupersededError = %q, want history numbers and hyphenated UUIDs", msg)
+	for _, msg := range []string{
+		(&SupersededError{Found: dh2, Own: dh1}).Error(),
+		(&OtherBranchError{Found: dh2, Own: dh1}).Error(),
+	} {
+		for _, want := range []string{db.String(), "history 2 (own history 1)"} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("message %q missing %q", msg, want)
+			}
+		}
 	}
 }

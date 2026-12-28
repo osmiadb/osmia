@@ -128,7 +128,6 @@ import (
 	"fmt"
 	"slices"
 	"time"
-	"uuid"
 
 	"github.com/osmiadb/osmia/internal/backup/objstore"
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -161,11 +160,8 @@ type SupersededError struct {
 }
 
 func (e *SupersededError) Error() string {
-	return fmt.Sprintf(
-		"backup destination was taken over by history %s#%d-%s (own history %s#%d-%s)",
-		e.Found.DatabaseID(), e.Found.Number(), uuid.UUID(e.Found.HistoryID().Bytes()),
-		e.Own.DatabaseID(), e.Own.Number(), uuid.UUID(e.Own.HistoryID().Bytes()),
-	)
+	return dberr.Sprintf("backup destination of database %s was taken over by history %d (own history %d)",
+		dberr.IdentOf(e.Own.DatabaseID()), e.Found.Number(), e.Own.Number()).String()
 }
 
 // OtherBranchError reports that the destination belongs to the same database
@@ -176,11 +172,8 @@ type OtherBranchError struct {
 }
 
 func (e *OtherBranchError) Error() string {
-	return fmt.Sprintf(
-		"backup destination holds another branch or older history %s#%d-%s (own history %s#%d-%s)",
-		e.Found.DatabaseID(), e.Found.Number(), uuid.UUID(e.Found.HistoryID().Bytes()),
-		e.Own.DatabaseID(), e.Own.Number(), uuid.UUID(e.Own.HistoryID().Bytes()),
-	)
+	return dberr.Sprintf("backup destination of database %s holds another branch or older history %d (own history %d)",
+		dberr.IdentOf(e.Own.DatabaseID()), e.Found.Number(), e.Own.Number()).String()
 }
 
 // OtherWriterKind classifies why a history conflict occurred.

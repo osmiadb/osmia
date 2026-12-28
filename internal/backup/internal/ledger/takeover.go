@@ -13,18 +13,6 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
-// TakeoverNoCutReason explains why a takeover plan has no parent cut.
-type TakeoverNoCutReason uint8
-
-const (
-	// NoCutClosed means the cut commit lies before the destination log's oldest
-	// restorable place.
-	NoCutClosed TakeoverNoCutReason = iota + 1
-	// NoCutNoCommit means no commit of this production directory ever arrived
-	// at the destination.
-	NoCutNoCommit
-)
-
 // TakeoverCutState is the sealed cut outcome of a takeover plan.
 type TakeoverCutState interface {
 	isTakeoverCutState()
@@ -41,7 +29,7 @@ type TakeoverWithCut struct {
 
 // TakeoverNoCut carries the reason a takeover plan has no parent cut.
 type TakeoverNoCut struct {
-	Reason TakeoverNoCutReason
+	Reason backupfmt.TakeoverNoCutReason
 }
 
 func (TakeoverWithCut) isTakeoverCutState() {}
@@ -59,6 +47,16 @@ type TakeoverPlan struct {
 	Head                  opt.Val[Commit]
 	DiscardedFrom         opt.Val[backupfmt.UnixNanos]
 	DiscardedTo           opt.Val[backupfmt.UnixNanos]
+	// Oldest is the oldest restorable place of the log. It is missing when the
+	// log has no restorable commit.
+	Oldest opt.Val[TakeoverOldest]
+}
+
+// TakeoverOldest is the oldest restorable place and the first time that a
+// restore maps to it.
+type TakeoverOldest struct {
+	Place backupfmt.Place
+	Time  backupfmt.UnixNanos
 }
 
 // TakeoverOutcome is the sealed result of checking the switch item number of
@@ -155,7 +153,7 @@ func inspectTakeoverOnce(
 	var (
 		sourceKind   backupfmt.TakeoverSourceKind
 		candidateCut opt.Val[backupfmt.Cut]
-		noCutReason  TakeoverNoCutReason
+		noCutReason  backupfmt.TakeoverNoCutReason
 	)
 	if src, hasSrc := rec.Source.Get(); hasSrc {
 		sourceKind = backupfmt.TakeoverSourceRestored
@@ -237,7 +235,7 @@ func inspectTakeoverOnce(
 						CommitID: lc.ID,
 					})
 				} else {
-					noCutReason = NoCutNoCommit
+					noCutReason = backupfmt.TakeoverNoCutNoCommit
 				}
 			}
 		case backupfmt.OpenStart:
@@ -253,7 +251,7 @@ func inspectTakeoverOnce(
 				}
 				return nil, false, classifyIdentityError(lastID, localIdentity)
 			}
-			noCutReason = NoCutNoCommit
+			noCutReason = backupfmt.TakeoverNoCutNoCommit
 		}
 	}
 
@@ -279,7 +277,7 @@ func inspectTakeoverOnce(
 	if cand, hasCand := candidateCut.Get(); hasCand {
 		candPlace := backupfmt.Place{History: cand.History.Index, Seq: cand.Seq}
 		if hasFloor && candPlace.Before(fl.Oldest) {
-			cutState = TakeoverNoCut{Reason: NoCutClosed}
+			cutState = TakeoverNoCut{Reason: backupfmt.TakeoverNoCutClosed}
 		} else {
 			foundAt, err := hist.Find(ctx, candPlace)
 			if err != nil {
@@ -325,6 +323,10 @@ func inspectTakeoverOnce(
 		cutState = TakeoverNoCut{Reason: noCutReason}
 	}
 
+	oldest, err := takeoverOldest(ctx, hist)
+	if err != nil {
+		return nil, false, err
+	}
 	var (
 		head          opt.Val[Commit]
 		discardedFrom opt.Val[backupfmt.UnixNanos]
@@ -341,24 +343,9 @@ func inspectTakeoverOnce(
 				discardedFrom = opt.Some(wc.Cut.ToTime)
 				discardedTo = opt.Some(headAt.Commit.Commit.CutTime)
 			}
-		} else {
-			oldest, ok, err := hist.Oldest(ctx)
-			if err != nil {
-				return nil, false, err
-			}
-			if ok {
-				var oldestTime backupfmt.UnixNanos
-				if hasFloor {
-					oldestTime = fl.OldestTime
-				} else {
-					oldestTime, err = hist.OldestTime(ctx, opt.None[backupfmt.Place](), oldest)
-					if err != nil {
-						return nil, false, err
-					}
-				}
-				discardedFrom = opt.Some(oldestTime)
-				discardedTo = opt.Some(headAt.Commit.Commit.CutTime)
-			}
+		} else if o, ok := oldest.Get(); ok {
+			discardedFrom = opt.Some(o.Time)
+			discardedTo = opt.Some(headAt.Commit.Commit.CutTime)
 		}
 	}
 
@@ -381,7 +368,24 @@ func inspectTakeoverOnce(
 		Head:                  head,
 		DiscardedFrom:         discardedFrom,
 		DiscardedTo:           discardedTo,
+		Oldest:                oldest,
 	}, false, nil
+}
+
+func takeoverOldest(ctx context.Context, hist *History) (opt.Val[TakeoverOldest], error) {
+	at, ok, err := hist.Oldest(ctx)
+	if err != nil || !ok {
+		return opt.None[TakeoverOldest](), err
+	}
+	place := at.Commit.Commit.Place
+	if fl, ok := hist.Item.ItemFloor().Get(); ok {
+		return opt.Some(TakeoverOldest{Place: place, Time: fl.OldestTime}), nil
+	}
+	t, err := hist.OldestTime(ctx, opt.None[backupfmt.Place](), at)
+	if err != nil {
+		return opt.None[TakeoverOldest](), err
+	}
+	return opt.Some(TakeoverOldest{Place: place, Time: t}), nil
 }
 
 func sameShardEnds(a, b []backupfmt.ShardEnd) bool {

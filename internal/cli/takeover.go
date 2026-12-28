@@ -50,6 +50,28 @@ const (
 	TakeoverNoCutNoCommit
 )
 
+// TakeoverParent is the sealed parent of the new history: TakeoverParentCut or
+// TakeoverNoParent.
+type TakeoverParent interface {
+	isTakeoverParent()
+}
+
+// TakeoverParentCut is the history and time that the new history continues
+// from. Restorable is false when the cut lies inside an unrestorable range.
+type TakeoverParentCut struct {
+	HistoryNumber ids.HistoryNumber
+	CutTime       time.Time
+	Restorable    bool
+}
+
+// TakeoverNoParent reports that the new history has no parent, and why.
+type TakeoverNoParent struct {
+	Reason TakeoverNoCutReason
+}
+
+func (TakeoverParentCut) isTakeoverParent() {}
+func (TakeoverNoParent) isTakeoverParent()  {}
+
 // AskedOutcome reports what --dry-run observed at the switch item index of an
 // asked takeover.
 type AskedOutcome uint8
@@ -60,6 +82,8 @@ const (
 	AskedClosed
 	AskedLost
 	AskedUnknown
+	// AskedNotChecked means the run failed before it asked the destination.
+	AskedNotChecked
 )
 
 // WonOutcome reports what checking a won takeover observed at the destination.
@@ -69,6 +93,8 @@ const (
 	WonOwn WonOutcome = iota + 1
 	WonLost
 	WonUnconfirmed
+	// WonNotChecked means the run failed before it asked the destination.
+	WonNotChecked
 )
 
 // TakeoverRunState is the sealed record takeover state observed during a run.
@@ -105,9 +131,8 @@ type TakeoverSummary struct {
 	PreviousHistoryNumber ids.HistoryNumber
 	HistoryNumber         ids.HistoryNumber
 	HistoryID             opt.Val[ids.HistoryID]
-	ParentHistoryNumber   opt.Val[ids.HistoryNumber]
+	Parent                TakeoverParent
 	SourceKind            TakeoverSourceKind
-	CutTime               opt.Val[time.Time]
 	ShardCount            uint64
 	DiscardedFrom         opt.Val[time.Time]
 	DiscardedTo           opt.Val[time.Time]
@@ -118,20 +143,12 @@ type TakeoverSummary struct {
 // TakeoverPlan carries everything displayed on both the confirmation prompt and
 // --dry-run output.
 type TakeoverPlan struct {
-	Summary               TakeoverSummary
-	NoCutReason           opt.Val[TakeoverNoCutReason]
-	ParentCutUnrestorable bool
-	LocalStateUpTo        opt.Val[time.Time]
-	LocalHistoryNum       ids.HistoryNumber
-	RunState              TakeoverRunState
-	DestinationURL        string
-	DataDir               string
-}
-
-// WithNoCut returns a copy of p with its no-cut reason set to r.
-func (p TakeoverPlan) WithNoCut(r TakeoverNoCutReason) TakeoverPlan {
-	p.NoCutReason = opt.Some(r)
-	return p
+	Summary         TakeoverSummary
+	LocalStateUpTo  opt.Val[time.Time]
+	LocalHistoryNum ids.HistoryNumber
+	RunState        TakeoverRunState
+	DestinationURL  string
+	DataDir         string
 }
 
 // TakeoverRequest carries the validated arguments of osmia takeover.
@@ -359,11 +376,13 @@ func writeTakeoverJSON(w io.Writer, res TakeoverResult) error {
 	if histID, ok := s.HistoryID.Get(); ok {
 		out.HistoryID = new(formatHistoryUUID(histID))
 	}
-	if p, ok := s.ParentHistoryNumber.Get(); ok {
-		out.ParentHistoryNumber = new(uint64(p))
-	}
-	if t, ok := s.CutTime.Get(); ok {
-		out.CutTime = new(formatTakeoverTime(t))
+	switch p := s.Parent.(type) {
+	case TakeoverParentCut:
+		out.ParentHistoryNumber = new(uint64(p.HistoryNumber))
+		out.CutTime = new(formatTakeoverTime(p.CutTime))
+	case TakeoverNoParent:
+	default:
+		return fmt.Errorf("unknown takeover parent %T", p)
 	}
 	if t, ok := s.DiscardedFrom.Get(); ok {
 		out.DiscardedFrom = new(formatTakeoverTime(t))
@@ -396,6 +415,8 @@ func writeTakeoverStateNote(w io.Writer, state TakeoverRunState) {
 			_, _ = io.WriteString(w, "State:                asked (switch item holds the own start; another run without --dry-run will save won without asking again)\n")
 		case AskedUnknown:
 			_, _ = io.WriteString(w, "State:                asked (outcome could not be determined; run again with the same --to when the destination answers)\n")
+		case AskedNotChecked:
+			_, _ = io.WriteString(w, "State:                asked (the destination was not checked)\n")
 		default:
 			panic(fmt.Sprintf("unknown asked outcome %d", st.Outcome))
 		}
@@ -407,6 +428,8 @@ func writeTakeoverStateNote(w io.Writer, state TakeoverRunState) {
 			_, _ = io.WriteString(w, "State:                won (check failed: another start appeared after the own start; another run without --dry-run will exit with 1)\n")
 		case WonUnconfirmed:
 			_, _ = io.WriteString(w, "State:                won (check failed: the own start could not be confirmed at the destination)\n")
+		case WonNotChecked:
+			_, _ = io.WriteString(w, "State:                won (the destination was not checked)\n")
 		default:
 			panic(fmt.Sprintf("unknown won outcome %d", st.Outcome))
 		}
@@ -430,26 +453,31 @@ func writeTakeoverPlan(w io.Writer, info TakeoverPlan) error {
 	}
 	fmt.Fprintf(&b, "Destination:          %s\n", info.DestinationURL)
 	fmt.Fprintf(&b, "Current history:      %d\n", s.PreviousHistoryNumber)
-	if parent, hasParent := s.ParentHistoryNumber.Get(); hasParent {
-		cutStr := ""
-		if ct, ok := s.CutTime.Get(); ok {
-			cutStr = formatTakeoverTime(ct)
-		}
+	_, hasParent := s.Parent.(TakeoverParentCut)
+	switch p := s.Parent.(type) {
+	case TakeoverParentCut:
 		unrestorableNote := ""
-		if info.ParentCutUnrestorable {
+		if !p.Restorable {
 			unrestorableNote = "; this cut is inside an unrestorable range and cannot be restored"
 		}
 		if s.SourceKind == TakeoverSourceRestored {
-			fmt.Fprintf(&b, "Parent history:       %d (cut at %s, %d shards%s)\n", parent, cutStr, s.ShardCount, unrestorableNote)
+			fmt.Fprintf(&b, "Parent history:       %d (cut at %s, %d shards%s)\n", p.HistoryNumber, formatTakeoverTime(p.CutTime), s.ShardCount, unrestorableNote)
 		} else {
-			fmt.Fprintf(&b, "Parent history:       %d (this directory's last confirmed backup, at %s%s)\n", parent, cutStr, unrestorableNote)
+			fmt.Fprintf(&b, "Parent history:       %d (this directory's last confirmed backup, at %s%s)\n", p.HistoryNumber, formatTakeoverTime(p.CutTime), unrestorableNote)
 		}
-	} else {
-		reason := "this directory's last confirmed backup is no longer kept"
-		if nr, ok := info.NoCutReason.Get(); ok && nr == TakeoverNoCutNoCommit {
+	case TakeoverNoParent:
+		var reason string
+		switch p.Reason {
+		case TakeoverNoCutClosed:
+			reason = "this directory's last confirmed backup is no longer kept"
+		case TakeoverNoCutNoCommit:
 			reason = "no commit of this directory arrived at the destination"
+		default:
+			return fmt.Errorf("unknown takeover no-cut reason %d", p.Reason)
 		}
 		fmt.Fprintf(&b, "Parent history:       none (%s)\n", reason)
+	default:
+		return fmt.Errorf("unknown takeover parent %T", p)
 	}
 	if s.SourceKind == TakeoverSourceExisting {
 		if lt, ok := info.LocalStateUpTo.Get(); ok {
@@ -465,14 +493,14 @@ func writeTakeoverPlan(w io.Writer, info TakeoverPlan) error {
 	switch {
 	case !hasFrom || !hasTo:
 		b.WriteString("Discarded in backup:  nothing\n")
-	case s.ParentHistoryNumber.IsSome():
+	case hasParent:
 		fmt.Fprintf(&b, "Discarded in backup:  everything after %s, up to %s\n", formatTakeoverTime(from), formatTakeoverTime(to))
 	default:
 		fmt.Fprintf(&b, "Discarded in backup:  everything from %s, up to %s\n", formatTakeoverTime(from), formatTakeoverTime(to))
 	}
 	fmt.Fprintf(&b, "Base upload needed:   %s across %d shards (%s reused from the parent base)\n",
 		formatBytes(s.UploadedBytes), s.ShardCount, formatBytes(s.ReusedBytes))
-	if !s.ParentHistoryNumber.IsSome() {
+	if !hasParent {
 		b.WriteString("WARNING:              no time before this takeover can be restored afterwards.\n")
 	} else if hasFrom && hasTo && s.SourceKind == TakeoverSourceExisting {
 		b.WriteString("WARNING:              discarded writes cannot be restored after the takeover, and the other writer will stop with exit code 3 when it sees the takeover.\n")
@@ -492,18 +520,18 @@ func writeTakeoverDone(w io.Writer, res TakeoverResult) error {
 		return errors.New("takeover completed without a history ID")
 	}
 	histUUID := formatHistoryUUID(histID)
-	if parent, hasParent := s.ParentHistoryNumber.Get(); hasParent {
-		cutStr := ""
-		if ct, ok := s.CutTime.Get(); ok {
-			cutStr = formatTakeoverTime(ct)
-		}
+	switch p := s.Parent.(type) {
+	case TakeoverParentCut:
 		_, err := fmt.Fprintf(w, "took over backup destination for database %s as history %d (history id %s, parent history %d, cut at %s)\n",
-			s.DatabaseID.String(), s.HistoryNumber, histUUID, parent, cutStr)
+			s.DatabaseID.String(), s.HistoryNumber, histUUID, p.HistoryNumber, formatTakeoverTime(p.CutTime))
 		return err
+	case TakeoverNoParent:
+		_, err := fmt.Fprintf(w, "took over backup destination for database %s as history %d (history id %s, no parent history; no time before this takeover can be restored)\n",
+			s.DatabaseID.String(), s.HistoryNumber, histUUID)
+		return err
+	default:
+		return fmt.Errorf("unknown takeover parent %T", p)
 	}
-	_, err := fmt.Fprintf(w, "took over backup destination for database %s as history %d (history id %s, no parent history; no time before this takeover can be restored)\n",
-		s.DatabaseID.String(), s.HistoryNumber, histUUID)
-	return err
 }
 
 func formatTakeoverTime(t time.Time) string {
@@ -544,7 +572,11 @@ func parsePositiveUint64(raw string) (uint64, error) {
 	return n, nil
 }
 
-func readLineCtx(ctx context.Context, r io.Reader, setDeadline func(time.Time) error) (string, error) {
+// readLineCtx reads one line from r until ctx ends. When setDeadline can set a
+// deadline on r, a canceled read is interrupted and its goroutine joined. A
+// terminal supports no deadline: the call then returns at once and leaves the
+// blocked read behind, which ends with the process.
+func readLineCtx(ctx context.Context, r io.Reader, setDeadline func(time.Time) error) (line string, retErr error) {
 	if r == nil {
 		return "", io.EOF
 	}
@@ -558,44 +590,40 @@ func readLineCtx(ctx context.Context, r io.Reader, setDeadline func(time.Time) e
 		line string
 		err  error
 	}
-	var (
-		joined bool
-		stop   func() bool
-	)
-	if setDeadline != nil {
-		joined = true
-		stop = context.AfterFunc(ctx, func() {
-			_ = setDeadline(time.Unix(1, 0))
-		})
-		defer func() {
-			stop()
-			_ = setDeadline(time.Time{})
-		}()
-	} else if pr, ok := r.(*io.PipeReader); ok {
-		joined = true
-		stop = context.AfterFunc(ctx, func() {
-			_ = pr.CloseWithError(ErrTakeoverCanceled)
-		})
-		defer stop()
-	}
 	ch := make(chan readRes, 1)
-	go func() {
+	read := func() {
 		line, err := bufio.NewReader(r).ReadString('\n')
 		ch <- readRes{line: line, err: err}
-	}()
-	if joined {
-		res := <-ch
-		if ctx.Err() != nil {
+	}
+	// Probe before the read starts: whether the read can be joined depends on
+	// whether a deadline can interrupt it.
+	if setDeadline == nil || setDeadline(time.Time{}) != nil {
+		go read()
+		select {
+		case <-ctx.Done():
 			return "", ErrTakeoverCanceled
+		case res := <-ch:
+			if ctx.Err() != nil {
+				return "", ErrTakeoverCanceled
+			}
+			return res.line, res.err
 		}
-		return res.line, res.err
 	}
-	select {
-	case <-ctx.Done():
+	// The probe succeeded, so this call fails only when r is closed, and a
+	// closed r ends the read too.
+	stop := context.AfterFunc(ctx, func() { _ = setDeadline(time.Unix(1, 0)) })
+	defer func() {
+		stop()
+		if err := setDeadline(time.Time{}); err != nil && (retErr == nil || errors.Is(retErr, io.EOF)) {
+			retErr = err
+		}
+	}()
+	go read()
+	res := <-ch
+	if ctx.Err() != nil {
 		return "", ErrTakeoverCanceled
-	case res := <-ch:
-		return res.line, res.err
 	}
+	return res.line, res.err
 }
 
 func writeTakeoverHelp(w io.Writer) error {

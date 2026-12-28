@@ -224,14 +224,27 @@ func toCLITakeoverSummary(s boot.TakeoverSummary) cli.TakeoverSummary {
 		PreviousHistoryNumber: s.PreviousHistoryNumber,
 		HistoryNumber:         s.HistoryNumber,
 		HistoryID:             s.HistoryID,
-		ParentHistoryNumber:   s.ParentHistoryNumber,
+		Parent:                toCLITakeoverParent(s.Parent),
 		SourceKind:            kind,
-		CutTime:               s.CutTime,
 		ShardCount:            s.ShardCount,
 		DiscardedFrom:         s.DiscardedFrom,
 		DiscardedTo:           s.DiscardedTo,
 		UploadedBytes:         s.UploadedBytes,
 		ReusedBytes:           s.ReusedBytes,
+	}
+}
+
+func toCLITakeoverParent(p boot.TakeoverParent) cli.TakeoverParent {
+	switch p := p.(type) {
+	case nil:
+		// A run that failed before it made a plan has none.
+		return nil
+	case boot.TakeoverParentCut:
+		return cli.TakeoverParentCut{HistoryNumber: p.HistoryNumber, CutTime: p.CutTime, Restorable: p.Restorable}
+	case boot.TakeoverNoParent:
+		return cli.TakeoverNoParent{Reason: toCLITakeoverNoCut(p.Reason)}
+	default:
+		panic(fmt.Sprintf("unknown boot takeover parent %T", p))
 	}
 }
 
@@ -275,6 +288,8 @@ func toCLIAskedOutcome(o boot.AskedOutcome) cli.AskedOutcome {
 		return cli.AskedLost
 	case boot.AskedUnknown:
 		return cli.AskedUnknown
+	case boot.AskedNotChecked:
+		return cli.AskedNotChecked
 	default:
 		panic(fmt.Sprintf("unknown boot asked outcome %d", o))
 	}
@@ -288,25 +303,22 @@ func toCLIWonOutcome(o boot.WonOutcome) cli.WonOutcome {
 		return cli.WonLost
 	case boot.WonUnconfirmed:
 		return cli.WonUnconfirmed
+	case boot.WonNotChecked:
+		return cli.WonNotChecked
 	default:
 		panic(fmt.Sprintf("unknown boot won outcome %d", o))
 	}
 }
 
 func toCLITakeoverPlan(p boot.TakeoverPlan) cli.TakeoverPlan {
-	out := cli.TakeoverPlan{
-		Summary:               toCLITakeoverSummary(p.Summary),
-		ParentCutUnrestorable: p.ParentCutUnrestorable,
-		LocalStateUpTo:        p.LocalStateUpTo,
-		LocalHistoryNum:       p.LocalHistoryNum,
-		RunState:              toCLITakeoverRunState(p.RunState),
-		DestinationURL:        p.DestinationURL,
-		DataDir:               p.DataDir,
+	return cli.TakeoverPlan{
+		Summary:         toCLITakeoverSummary(p.Summary),
+		LocalStateUpTo:  p.LocalStateUpTo,
+		LocalHistoryNum: p.LocalHistoryNum,
+		RunState:        toCLITakeoverRunState(p.RunState),
+		DestinationURL:  p.DestinationURL,
+		DataDir:         p.DataDir,
 	}
-	if nr, ok := p.NoCut(); ok {
-		out = out.WithNoCut(toCLITakeoverNoCut(nr))
-	}
-	return out
 }
 
 func toCLITakeoverResult(res boot.TakeoverResult) cli.TakeoverResult {

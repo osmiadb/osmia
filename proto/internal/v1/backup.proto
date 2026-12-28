@@ -266,6 +266,29 @@ enum TakeoverSourceKind {
   TAKEOVER_SOURCE_KIND_EXISTING = 2;
 }
 
+// TakeoverNoCutReason explains why a takeover has no parent cut.
+enum TakeoverNoCutReason {
+  TAKEOVER_NO_CUT_REASON_UNSPECIFIED = 0;
+  // The cut commit lies before the oldest restorable place of the log.
+  TAKEOVER_NO_CUT_REASON_CLOSED = 1;
+  // No commit of the data directory arrived at the destination.
+  TAKEOVER_NO_CUT_REASON_NO_COMMIT = 2;
+}
+
+// TakeoverParentCut is the history and time that the new history continues
+// from.
+message TakeoverParentCut {
+  uint64 history_number = 1;
+  int64 cut_time_unix_nano = 2;
+  // False when the cut commit lies inside an unrestorable range.
+  bool restorable = 3;
+}
+
+// TakeoverNoParent reports that the new history has no parent, and why.
+message TakeoverNoParent {
+  TakeoverNoCutReason reason = 1;
+}
+
 // TakeoverSummary holds the fields displayed for a completed or active
 // takeover.
 message TakeoverSummary {
@@ -273,9 +296,12 @@ message TakeoverSummary {
   uint64 previous_history_number = 2;
   uint64 history_number = 3;
   bytes history_id = 4;
-  optional uint64 parent_history_number = 5;
+  // The parent of the new history. Exactly one is set.
+  oneof parent {
+    TakeoverParentCut parent_cut = 5;
+    TakeoverNoParent no_parent = 7;
+  }
   TakeoverSourceKind source_kind = 6;
-  optional int64 cut_time_unix_nano = 7;
   uint64 shard_count = 8;
   optional int64 discarded_from_unix_nano = 9;
   optional int64 discarded_to_unix_nano = 10;

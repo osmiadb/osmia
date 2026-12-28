@@ -2,6 +2,7 @@ package delivery
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -91,6 +92,761 @@ func TestTransientErrorKeepsReadyAndRetriesAfterBackoff(t *testing.T) {
 		ex.RunUntilQuiet()
 		if got := calls.Load(); got != 2 {
 			t.Fatalf("calls after backoff = %d, want 2", got)
+		}
+		d, err := w.Next(t.Context())
+		if err != nil || d.Receipt != "r1" {
+			t.Fatalf("Next = (%+v, %v), want receipt r1", d, err)
+		}
+	})
+}
+
+func TestMultiShardTransientErrorHonorsBackoff(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		shards []ids.ShardID
+	}{
+		{"2 shards", []ids.ShardID{"shard_1", "shard_2"}},
+		{"3 shards", []ids.ShardID{"shard_1", "shard_2", "shard_3"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				clk := clock.NewVirtual(clock.Real{})
+				ex := backgroundtest.New(t, clk)
+				base := newFakeShards(t)
+				ms := &multiTenantShards{
+					fakeShards: base,
+					dataShards: append([]ids.ShardID{fakeGlobalShard}, tc.shards...),
+				}
+				var mu sync.Mutex
+				counts := make(map[ids.ShardID]int, len(tc.shards))
+				base.commitFn = func(_ context.Context, shardID ids.ShardID, op commitrequest.StreamOp, _ keyspace.Tenant, _ commitrequest.DiskFullPolicy) (commitrequest.Answer, error) {
+					if _, ok := op.(commitrequest.ConsumerDeliver); !ok {
+						return commitrequest.Answer{Kind: commitrequest.Committed}, nil
+					}
+					mu.Lock()
+					counts[shardID]++
+					mu.Unlock()
+					return commitrequest.Answer{}, dberr.New(reasons.LeaderUnavailable, "transient")
+				}
+				svc := New(Config{Shards: ms, Executor: ex, StopOnFailure: func(err error) { t.Errorf("stop: %v", err) }})
+				t.Cleanup(func() {
+					if err := svc.Stop(); err != nil {
+						t.Errorf("Stop: %v", err)
+					}
+				})
+				wt, err := svc.Subscribe(t.Context(), "tc", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer wt.Close()
+				if err := wt.AddCredits(uint64(len(tc.shards))); err != nil {
+					t.Fatal(err)
+				}
+				ex.RunUntilQuiet()
+				for _, shID := range tc.shards {
+					mu.Lock()
+					got := counts[shID]
+					mu.Unlock()
+					if got != 1 {
+						t.Fatalf("shard %s commits with clock stopped = %d, want 1", shID, got)
+					}
+				}
+				if _, err := clk.Advance(deliveryRetryInterval - time.Millisecond); err != nil {
+					t.Fatal(err)
+				}
+				ex.RunUntilQuiet()
+				for _, shID := range tc.shards {
+					mu.Lock()
+					got := counts[shID]
+					mu.Unlock()
+					if got != 1 {
+						t.Fatalf("shard %s commits before backoff elapsed = %d, want 1", shID, got)
+					}
+				}
+				if _, err := clk.Advance(time.Millisecond); err != nil {
+					t.Fatal(err)
+				}
+				ex.RunUntilQuiet()
+				for _, shID := range tc.shards {
+					mu.Lock()
+					got := counts[shID]
+					mu.Unlock()
+					if got != 2 {
+						t.Fatalf("shard %s commits after backoff elapsed = %d, want 2", shID, got)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestHealthyShardDoesNotWakeBackedOffShard(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			failShard    ids.ShardID = "shard_1"
+			healthyShard ids.ShardID = "shard_2"
+			deliveries               = 20
+		)
+		clk := clock.NewVirtual(clock.Real{})
+		ex := backgroundtest.New(t, clk)
+		base := newFakeShards(t)
+		payload, err := codec.EncodeEventColumns(base.columns[fakeTenStream], []types.Value{types.StringValue("a"), types.BytesValue("ok")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		evRaw, err := logentry.EncodeStreamEvent(logentry.StreamEvent{EventID: [16]byte{7}, Payload: logentry.NewEventBytes(payload)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		base.events[fakeTenStream] = map[uint64][]byte{1: evRaw}
+		ms := &multiTenantShards{fakeShards: base, dataShards: []ids.ShardID{fakeGlobalShard, failShard, healthyShard}}
+		var failCalls, healthyCalls atomic.Int32
+		base.commitFn = func(_ context.Context, shardID ids.ShardID, op commitrequest.StreamOp, _ keyspace.Tenant, _ commitrequest.DiskFullPolicy) (commitrequest.Answer, error) {
+			if _, ok := op.(commitrequest.ConsumerDeliver); !ok {
+				return commitrequest.Answer{Kind: commitrequest.Committed}, nil
+			}
+			if shardID == failShard {
+				failCalls.Add(1)
+				return commitrequest.Answer{}, dberr.New(reasons.LeaderUnavailable, "transient")
+			}
+			n := healthyCalls.Add(1)
+			if n > deliveries {
+				return commitrequest.Answer{Kind: commitrequest.Committed}, nil
+			}
+			return commitrequest.Answer{
+				Kind:       commitrequest.Committed,
+				LSN:        logentry.LSN(n),
+				Deliveries: []commitrequest.Delivery{{Stream: fakeTenStream, Pos: 1, Seq: ids.StreamSeq(n), Receipt: "ok", EventID: [16]byte{7}}},
+			}, nil
+		}
+		svc := New(Config{Shards: ms, Executor: ex, StopOnFailure: func(err error) { t.Errorf("stop: %v", err) }})
+		t.Cleanup(func() {
+			if err := svc.Stop(); err != nil {
+				t.Errorf("Stop: %v", err)
+			}
+		})
+		wt, err := svc.Subscribe(t.Context(), "tc", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer wt.Close()
+		if err := wt.AddCredits(2); err != nil {
+			t.Fatal(err)
+		}
+		for range deliveries {
+			ex.RunUntilQuiet()
+			if _, err := wt.Next(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := wt.AddCredits(1); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ex.RunUntilQuiet()
+		if got := healthyCalls.Load(); got < deliveries {
+			t.Fatalf("healthy shard commits = %d, want >= %d", got, deliveries)
+		}
+		if got := failCalls.Load(); got != 1 {
+			t.Fatalf("failing shard commits while healthy shard delivered = %d, want 1", got)
+		}
+		if _, err := clk.Advance(deliveryRetryInterval); err != nil {
+			t.Fatal(err)
+		}
+		ex.RunUntilQuiet()
+		if got := failCalls.Load(); got != 2 {
+			t.Fatalf("failing shard commits after backoff = %d, want 2", got)
+		}
+	})
+}
+
+func TestMultiShardTransientErrorFreeModeBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			sh1 ids.ShardID = "shard_1"
+			sh2 ids.ShardID = "shard_2"
+		)
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Errorf("ex.Close: %v", err)
+			}
+		})
+		base := newFakeShards(t)
+		ms := &multiTenantShards{fakeShards: base, dataShards: []ids.ShardID{fakeGlobalShard, sh1, sh2}}
+		var sh1Calls, sh2Calls atomic.Int32
+		base.commitFn = func(_ context.Context, shardID ids.ShardID, op commitrequest.StreamOp, _ keyspace.Tenant, _ commitrequest.DiskFullPolicy) (commitrequest.Answer, error) {
+			if _, ok := op.(commitrequest.ConsumerDeliver); !ok {
+				return commitrequest.Answer{Kind: commitrequest.Committed}, nil
+			}
+			switch shardID {
+			case sh1:
+				sh1Calls.Add(1)
+			case sh2:
+				sh2Calls.Add(1)
+			}
+			return commitrequest.Answer{}, dberr.New(reasons.LeaderUnavailable, "transient")
+		}
+		svc := New(Config{Shards: ms, Executor: ex, StopOnFailure: func(err error) { t.Errorf("stop: %v", err) }})
+		t.Cleanup(func() {
+			if err := svc.Stop(); err != nil {
+				t.Errorf("Stop: %v", err)
+			}
+		})
+		wt, err := svc.Subscribe(t.Context(), "tc", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer wt.Close()
+		if err := wt.AddCredits(2); err != nil {
+			t.Fatal(err)
+		}
+		<-clock.NewTimer(clock.Real{}, 200*time.Millisecond).C()
+		synctest.Wait()
+		c1, c2 := sh1Calls.Load(), sh2Calls.Load()
+		if c1 < 15 || c1 > 25 || c2 < 15 || c2 > 25 {
+			t.Fatalf("free-mode 200ms commits = (sh1=%d, sh2=%d), want each in [15, 25]", c1, c2)
+		}
+	})
+}
+
+func TestConcurrentTransientErrorDoesNotBypassSiblingBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			sh1 ids.ShardID = "shard_1"
+			sh2 ids.ShardID = "shard_2"
+		)
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Errorf("ex.Close: %v", err)
+			}
+		})
+		base := newFakeShards(t)
+		ms := &multiTenantShards{fakeShards: base, dataShards: []ids.ShardID{fakeGlobalShard, sh1, sh2}}
+		relSh1 := make(chan struct{})
+		relSh2 := make(chan struct{})
+		close1 := sync.OnceFunc(func() { close(relSh1) })
+		close2 := sync.OnceFunc(func() { close(relSh2) })
+		defer close1()
+		defer close2()
+		var sh1Calls, sh2Calls atomic.Int32
+		base.commitFn = func(_ context.Context, shardID ids.ShardID, op commitrequest.StreamOp, _ keyspace.Tenant, _ commitrequest.DiskFullPolicy) (commitrequest.Answer, error) {
+			if _, ok := op.(commitrequest.ConsumerDeliver); !ok {
+				return commitrequest.Answer{Kind: commitrequest.Committed}, nil
+			}
+			switch shardID {
+			case sh1:
+				if sh1Calls.Add(1) == 1 {
+					<-relSh1
+				}
+			case sh2:
+				if sh2Calls.Add(1) == 1 {
+					<-relSh2
+				}
+			}
+			return commitrequest.Answer{}, dberr.New(reasons.LeaderUnavailable, "transient")
+		}
+		svc := New(Config{Shards: ms, Executor: ex, StopOnFailure: func(err error) { t.Errorf("stop: %v", err) }})
+		t.Cleanup(func() {
+			if err := svc.Stop(); err != nil {
+				t.Errorf("Stop: %v", err)
+			}
+		})
+		wt, err := svc.Subscribe(t.Context(), "tc", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer wt.Close()
+		if err := wt.AddCredits(2); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		// Fail sh1 while sh2 is still running its commit: sh1 must not wake sh2
+		// and defeat sh2's backoff when sh2 subsequently fails.
+		close1()
+		synctest.Wait()
+		close2()
+		synctest.Wait()
+		if c1, c2 := sh1Calls.Load(), sh2Calls.Load(); c1 != 1 || c2 != 1 {
+			t.Fatalf("commits immediately after overlapping transient failures = (sh1=%d, sh2=%d), want (1, 1)", c1, c2)
+		}
+	})
+}
+
+func TestAddCreditsDuringDispatchedStepDoesNotBypassBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Errorf("ex.Close: %v", err)
+			}
+		})
+		fs := newFakeShards(t)
+		relCheck := make(chan struct{})
+		closeCheck := sync.OnceFunc(func() { close(relCheck) })
+		defer closeCheck()
+		var checkOnce atomic.Bool
+		var calls atomic.Int32
+		fs.commitFn = func(_ context.Context, shardID ids.ShardID, op commitrequest.StreamOp, _ keyspace.Tenant, _ commitrequest.DiskFullPolicy) (commitrequest.Answer, error) {
+			if _, ok := op.(commitrequest.ConsumerDeliver); !ok || shardID != fakeGlobalShard {
+				return commitrequest.Answer{Kind: commitrequest.Committed}, nil
+			}
+			calls.Add(1)
+			return commitrequest.Answer{}, dberr.New(reasons.LeaderUnavailable, "transient")
+		}
+		svc := New(Config{
+			Shards:        fs,
+			Executor:      ex,
+			StopOnFailure: func(err error) { t.Errorf("stop: %v", err) },
+			DiskFull: func() bool {
+				if checkOnce.CompareAndSwap(false, true) {
+					<-relCheck
+				}
+				return false
+			},
+		})
+		t.Cleanup(func() {
+			if err := svc.Stop(); err != nil {
+				t.Errorf("Stop: %v", err)
+			}
+		})
+		w, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+		// Wait until stepShard is paused inside DiskFull, after the executor
+		// cleared awake and before stepShard acquired Service.mu.
+		synctest.Wait()
+		if err := w.AddCredits(1); err != nil {
+			t.Fatal(err)
+		}
+		closeCheck()
+		synctest.Wait()
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("commits after AddCredits during dispatched step = %d, want 1", got)
+		}
+	})
+}
+
+func TestMultiShardCommitOrderIsDeterministic(t *testing.T) {
+	want := []ids.ShardID{"shard_1", "shard_2", "shard_3"}
+	unsorted := []ids.ShardID{"shard_3", "shard_1", "shard_2"}
+	for iter := range 30 {
+		synctest.Test(t, func(t *testing.T) {
+			clk := clock.NewVirtual(clock.Real{})
+			ex := background.New(background.Options{Clock: clk, Stepped: true})
+			t.Cleanup(func() {
+				if err := ex.Close(); err != nil {
+					t.Errorf("ex.Close: %v", err)
+				}
+			})
+			base := newFakeShards(t)
+			ms := &multiTenantShards{fakeShards: base, dataShards: append([]ids.ShardID{fakeGlobalShard}, unsorted...)}
+			var mu sync.Mutex
+			var order []ids.ShardID
+			var diskFullMode atomic.Bool
+			diskFullMode.Store(true)
+			base.commitFn = func(_ context.Context, shardID ids.ShardID, op commitrequest.StreamOp, _ keyspace.Tenant, _ commitrequest.DiskFullPolicy) (commitrequest.Answer, error) {
+				if _, ok := op.(commitrequest.ConsumerDeliver); !ok {
+					return commitrequest.Answer{Kind: commitrequest.Committed}, nil
+				}
+				mu.Lock()
+				order = append(order, shardID)
+				mu.Unlock()
+				if diskFullMode.Load() {
+					return commitrequest.Answer{}, dberr.New(reasons.DiskFull, "hold")
+				}
+				return commitrequest.Answer{Kind: commitrequest.Committed}, nil
+			}
+			svc := New(Config{Shards: ms, Executor: ex, StopOnFailure: func(err error) { t.Errorf("stop: %v", err) }})
+			t.Cleanup(func() {
+				if err := svc.Stop(); err != nil {
+					t.Errorf("Stop: %v", err)
+				}
+			})
+			wt, err := svc.Subscribe(t.Context(), "tc", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer wt.Close()
+			ex.RunUntilQuiet()
+			// AddCredits wakes idle ready shards in shardsOrder.
+			if err := wt.AddCredits(3); err != nil {
+				t.Fatal(err)
+			}
+			ex.RunUntilQuiet()
+			mu.Lock()
+			gotWake := slices.Clone(order)
+			order = nil
+			mu.Unlock()
+			if !slices.Equal(gotWake, want) {
+				t.Fatalf("iter %d AddCredits wake order = %v, want %v", iter, gotWake, want)
+			}
+			// WakeAll wakes held shards in shardsOrder.
+			diskFullMode.Store(false)
+			svc.WakeAll()
+			ex.RunUntilQuiet()
+			mu.Lock()
+			gotAll := slices.Clone(order)
+			mu.Unlock()
+			if !slices.Equal(gotAll, want) {
+				t.Fatalf("iter %d WakeAll order = %v, want %v", iter, gotAll, want)
+			}
+		})
+	}
+}
+
+func TestGiveWakesIdleReadyShardWhenCreditsRemain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			sh1 ids.ShardID = "shard_1"
+			sh2 ids.ShardID = "shard_2"
+		)
+		base := newFakeShards(t)
+		ms := &multiTenantShards{fakeShards: base, dataShards: []ids.ShardID{fakeGlobalShard, sh1, sh2}}
+		ex := background.New(background.Options{Clock: clock.Real{}})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Errorf("ex.Close: %v", err)
+			}
+		})
+		relSh1Call1 := make(chan struct{})
+		relSh1Call2 := make(chan struct{})
+		close1 := sync.OnceFunc(func() { close(relSh1Call1) })
+		close2 := sync.OnceFunc(func() { close(relSh1Call2) })
+		defer close1()
+		defer close2()
+		var sh1Calls, sh2Calls, sh1Call2Max atomic.Int32
+		base.commitFn = func(_ context.Context, shardID ids.ShardID, op commitrequest.StreamOp, _ keyspace.Tenant, _ commitrequest.DiskFullPolicy) (commitrequest.Answer, error) {
+			deliverOp, ok := op.(commitrequest.ConsumerDeliver)
+			if !ok {
+				return commitrequest.Answer{Kind: commitrequest.Committed}, nil
+			}
+			if shardID == sh2 {
+				sh2Calls.Add(1)
+				return commitrequest.Answer{Kind: commitrequest.Committed}, nil
+			}
+			switch sh1Calls.Add(1) {
+			case 1:
+				<-relSh1Call1
+				return commitrequest.Answer{Kind: commitrequest.Committed, More: true}, nil
+			case 2:
+				sh1Call2Max.Store(int32(deliverOp.Max))
+				<-relSh1Call2
+				// Return a delivery whose event was deleted (pos 99 absent), so
+				// give runs with zero decoded events and frees both reserved credits.
+				return commitrequest.Answer{
+					Kind:       commitrequest.Committed,
+					LSN:        1,
+					Deliveries: []commitrequest.Delivery{{Stream: fakeTenStream, Pos: 99, Seq: 1, Receipt: "gone", EventID: [16]byte{9}}},
+				}, nil
+			default:
+				return commitrequest.Answer{Kind: commitrequest.Committed}, nil
+			}
+		}
+		svc := New(Config{Shards: ms, Executor: ex, StopOnFailure: func(err error) { t.Errorf("stop: %v", err) }})
+		t.Cleanup(func() {
+			if err := svc.Stop(); err != nil {
+				t.Errorf("Stop: %v", err)
+			}
+		})
+		wt, err := svc.Subscribe(t.Context(), "tc", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer wt.Close()
+		if err := wt.AddCredits(2); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if got := sh2Calls.Load(); got != 1 {
+			t.Fatalf("initial sh2 commits = %d, want 1", got)
+		}
+		close1()
+		synctest.Wait()
+		if got := sh1Call2Max.Load(); got != 2 {
+			t.Fatalf("sh1 call 2 max = %d, want 2", got)
+		}
+		// Mark sh2 ready while sh1 holds both credits so sh2 goes idle ready.
+		svc.Ready(sh2, []ids.ObjectID{fakeTenCons})
+		synctest.Wait()
+		if got := sh2Calls.Load(); got != 1 {
+			t.Fatalf("sh2 commits while sh1 held all credits = %d, want 1", got)
+		}
+		close2()
+		synctest.Wait()
+		if got := sh2Calls.Load(); got != 2 {
+			t.Fatalf("sh2 commits after give released credits = %d, want 2", got)
+		}
+	})
+}
+
+func TestGiveReleasesReservationWhenNoWorkerHasCredits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fs := newFakeShards(t)
+		fs.events[fakeStreamID] = map[uint64][]byte{
+			1: encodeTestEvent(t, fs.columns[fakeStreamID], []byte("ev1"), false),
+			2: encodeTestEvent(t, fs.columns[fakeStreamID], []byte("ev2"), false),
+		}
+		ex := background.New(background.Options{Clock: clock.Real{}})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Errorf("ex.Close: %v", err)
+			}
+		})
+		relFirst := make(chan struct{})
+		closeFirst := sync.OnceFunc(func() { close(relFirst) })
+		defer closeFirst()
+		var calls atomic.Int32
+		fs.commitFn = func(_ context.Context, shardID ids.ShardID, op commitrequest.StreamOp, _ keyspace.Tenant, _ commitrequest.DiskFullPolicy) (commitrequest.Answer, error) {
+			if _, ok := op.(commitrequest.ConsumerDeliver); !ok || shardID != fakeGlobalShard {
+				return commitrequest.Answer{Kind: commitrequest.Committed}, nil
+			}
+			switch calls.Add(1) {
+			case 1:
+				<-relFirst
+				return commitrequest.Answer{
+					Kind:       commitrequest.Committed,
+					LSN:        1,
+					Deliveries: []commitrequest.Delivery{{Stream: fakeStreamID, Pos: 1, Seq: 1, Receipt: "r1", EventID: [16]byte{1}}},
+				}, nil
+			case 2:
+				return commitrequest.Answer{
+					Kind:       commitrequest.Committed,
+					LSN:        2,
+					Deliveries: []commitrequest.Delivery{{Stream: fakeStreamID, Pos: 2, Seq: 2, Receipt: "r2", EventID: [16]byte{2}}},
+				}, nil
+			default:
+				return commitrequest.Answer{Kind: commitrequest.Committed}, nil
+			}
+		}
+		svc := New(Config{Shards: fs, Executor: ex, StopOnFailure: func(err error) { t.Errorf("stop: %v", err) }})
+		t.Cleanup(func() {
+			if err := svc.Stop(); err != nil {
+				t.Errorf("Stop: %v", err)
+			}
+		})
+		w1, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w1.AddCredits(1); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		w2, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w2.Close()
+		w1.Close()
+		closeFirst()
+		synctest.Wait()
+		if err := w2.AddCredits(1); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("commit calls after w2 AddCredits = %d, want 2 (reservation leaked)", got)
+		}
+		d, err := w2.Next(t.Context())
+		if err != nil || d.Receipt != "r2" {
+			t.Fatalf("w2.Next = (%+v, %v), want receipt r2", d, err)
+		}
+	})
+}
+
+func TestReadyDuringCommitKeepsShardReady(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fs := newFakeShards(t)
+		ex := background.New(background.Options{Clock: clock.Real{}})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Errorf("ex.Close: %v", err)
+			}
+		})
+		relFirst := make(chan struct{})
+		closeFirst := sync.OnceFunc(func() { close(relFirst) })
+		defer closeFirst()
+		var calls atomic.Int32
+		fs.commitFn = func(_ context.Context, shardID ids.ShardID, op commitrequest.StreamOp, _ keyspace.Tenant, _ commitrequest.DiskFullPolicy) (commitrequest.Answer, error) {
+			if _, ok := op.(commitrequest.ConsumerDeliver); !ok || shardID != fakeGlobalShard {
+				return commitrequest.Answer{Kind: commitrequest.Committed}, nil
+			}
+			if calls.Add(1) == 1 {
+				<-relFirst
+			}
+			return commitrequest.Answer{Kind: commitrequest.Committed}, nil
+		}
+		svc := New(Config{Shards: fs, Executor: ex, StopOnFailure: func(err error) { t.Errorf("stop: %v", err) }})
+		t.Cleanup(func() {
+			if err := svc.Stop(); err != nil {
+				t.Errorf("Stop: %v", err)
+			}
+		})
+		w, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+		if err := w.AddCredits(1); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		svc.Ready(fakeGlobalShard, []ids.ObjectID{fakeConsumerID})
+		closeFirst()
+		synctest.Wait()
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("commit calls after mid-commit Ready = %d, want 2", got)
+		}
+	})
+}
+
+func TestDetachShardScopesByHasTenant(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			sh1 ids.ShardID = "shard_1"
+			sh2 ids.ShardID = "shard_2"
+		)
+		base := newFakeShards(t)
+		ms := &multiTenantShards{fakeShards: base, dataShards: []ids.ShardID{fakeGlobalShard, sh1, sh2}}
+		ex := backgroundtest.New(t, clock.NewVirtual(clock.Real{}))
+		svc := New(Config{Shards: ms, Executor: ex, StopOnFailure: func(err error) { t.Errorf("stop: %v", err) }})
+		t.Cleanup(func() {
+			if err := svc.Stop(); err != nil {
+				t.Errorf("Stop: %v", err)
+			}
+		})
+		lost := dberr.New(reasons.LeaderUnavailable, "term ended")
+		wc, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer wc.Close()
+		wt1, err := svc.Subscribe(t.Context(), "tc", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer wt1.Close()
+
+		svc.DetachShard(sh1, lost)
+		if !wt1.Closed() || !errors.Is(wt1.Err(), lost) {
+			t.Fatalf("tenant wildcard after DetachShard(sh1): closed=%v err=%v, want closed with lost", wt1.Closed(), wt1.Err())
+		}
+		if wc.Closed() {
+			t.Fatal("global-only worker was unexpectedly detached by DetachShard(sh1)")
+		}
+
+		wt2, err := svc.Subscribe(t.Context(), "tc", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer wt2.Close()
+		svc.DetachShard(fakeGlobalShard, lost)
+		if !wc.Closed() || !errors.Is(wc.Err(), lost) {
+			t.Fatalf("global-only worker after DetachShard(global): closed=%v err=%v, want closed with lost", wc.Closed(), wc.Err())
+		}
+		if wt2.Closed() {
+			t.Fatal("tenant wildcard worker was unexpectedly detached by DetachShard(global)")
+		}
+	})
+}
+
+func TestAddCreditsWakesIdleSubscription(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := backgroundtest.New(t, clk)
+		fs := newFakeShards(t)
+		fs.events[fakeStreamID] = map[uint64][]byte{
+			1: encodeTestEvent(t, fs.columns[fakeStreamID], []byte("ev"), false),
+		}
+		var calls atomic.Int32
+		fs.commitFn = func(_ context.Context, shardID ids.ShardID, op commitrequest.StreamOp, _ keyspace.Tenant, _ commitrequest.DiskFullPolicy) (commitrequest.Answer, error) {
+			if _, ok := op.(commitrequest.ConsumerDeliver); !ok || shardID != fakeGlobalShard {
+				return commitrequest.Answer{Kind: commitrequest.Committed}, nil
+			}
+			if calls.Add(1) == 1 {
+				return commitrequest.Answer{
+					Kind:       commitrequest.Committed,
+					LSN:        1,
+					Deliveries: []commitrequest.Delivery{{Stream: fakeStreamID, Pos: 1, Seq: 1, Receipt: "r1", EventID: [16]byte{1}}},
+				}, nil
+			}
+			return commitrequest.Answer{Kind: commitrequest.Committed}, nil
+		}
+		svc := New(Config{Shards: fs, Executor: ex, StopOnFailure: func(err error) { t.Errorf("stop: %v", err) }})
+		t.Cleanup(func() {
+			if err := svc.Stop(); err != nil {
+				t.Errorf("Stop: %v", err)
+			}
+		})
+		w, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+		// Let the attach wake finish with zero credits so the task goes idle.
+		ex.RunUntilQuiet()
+		if got := calls.Load(); got != 0 {
+			t.Fatalf("commits with zero credits = %d, want 0", got)
+		}
+		if err := w.AddCredits(1); err != nil {
+			t.Fatal(err)
+		}
+		ex.RunUntilQuiet()
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("commits after AddCredits on idle subscription = %d, want 1", got)
+		}
+		d, err := w.Next(t.Context())
+		if err != nil || d.Receipt != "r1" {
+			t.Fatalf("Next = (%+v, %v), want receipt r1", d, err)
+		}
+	})
+}
+
+func TestMoreTrueContinuesWithoutReadySignal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := backgroundtest.New(t, clk)
+		fs := newFakeShards(t)
+		fs.events[fakeStreamID] = map[uint64][]byte{
+			1: encodeTestEvent(t, fs.columns[fakeStreamID], []byte("ev"), false),
+		}
+		var calls atomic.Int32
+		fs.commitFn = func(_ context.Context, shardID ids.ShardID, op commitrequest.StreamOp, _ keyspace.Tenant, _ commitrequest.DiskFullPolicy) (commitrequest.Answer, error) {
+			if _, ok := op.(commitrequest.ConsumerDeliver); !ok || shardID != fakeGlobalShard {
+				return commitrequest.Answer{Kind: commitrequest.Committed}, nil
+			}
+			if calls.Add(1) == 1 {
+				return commitrequest.Answer{Kind: commitrequest.Committed, More: true}, nil
+			}
+			return commitrequest.Answer{
+				Kind:       commitrequest.Committed,
+				LSN:        1,
+				Deliveries: []commitrequest.Delivery{{Stream: fakeStreamID, Pos: 1, Seq: 1, Receipt: "r1", EventID: [16]byte{1}}},
+			}, nil
+		}
+		svc := New(Config{Shards: fs, Executor: ex, StopOnFailure: func(err error) { t.Errorf("stop: %v", err) }})
+		t.Cleanup(func() {
+			if err := svc.Stop(); err != nil {
+				t.Errorf("Stop: %v", err)
+			}
+		})
+		w, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+		if err := w.AddCredits(1); err != nil {
+			t.Fatal(err)
+		}
+		ex.RunUntilQuiet()
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("commits with More=true = %d, want 2", got)
 		}
 		d, err := w.Next(t.Context())
 		if err != nil || d.Receipt != "r1" {

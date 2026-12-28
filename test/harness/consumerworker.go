@@ -229,11 +229,19 @@ func extractConsumeError(err error) consumeTerm {
 	return re
 }
 
+// consumeStream is the bidirectional Consume RPC stream operations used by
+// consumeConn.
+type consumeStream interface {
+	Send(*osmiav1.ConsumeRequest) error
+	Receive() (*osmiav1.ConsumeResponse, error)
+	Close() error
+}
+
 // consumeConn is a stream of Consume, and the deliveries that its reader got
 // and the worker did not take yet.
 type consumeConn struct {
 	n            int
-	stream       osmiav1connect.DatabaseServiceConsumeClientStream
+	stream       consumeStream
 	cancel       context.CancelFunc
 	reader       *testworkers.Calls
 	mu           sync.Mutex
@@ -241,6 +249,7 @@ type consumeConn struct {
 	ended        bool
 	clientClosed bool
 	term         consumeTerm
+	creditErr    error
 }
 
 // openConsume opens the stream number n of a worker of the Consumer or the
@@ -261,15 +270,18 @@ func openConsumeWith(ctx context.Context, db osmiav1connect.DatabaseServiceClien
 		cancel()
 		return nil, err
 	}
+	return startConsumeConn(stream, consumer, oneTenant, n, credits, cancel, onSub), nil
+}
+
+func startConsumeConn(stream consumeStream, consumer, oneTenant string, n int, credits uint32, cancel context.CancelFunc, onSub func(*osmiav1.SubscribeResult)) *consumeConn {
 	c := &consumeConn{n: n, stream: stream, cancel: cancel}
 	init := &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: consumer, Tenant: check.RequestTenant(oneTenant)}}}
 	if err := stream.Send(init); err == nil && credits > 0 {
 		if cerr := c.sendCredit(credits); cerr != nil {
+			// Keep the send error as a fallback so a subsequent remote error or
+			// framing violation from Receive is never overwritten.
 			c.mu.Lock()
-			c.ended = true
-			if c.term == nil {
-				c.term = consumeLocalError{err: cerr}
-			}
+			c.creditErr = cerr
 			c.mu.Unlock()
 		}
 	}
@@ -309,7 +321,11 @@ func openConsumeWith(ctx context.Context, db osmiav1connect.DatabaseServiceClien
 				}
 				c.ended = true
 				if c.term == nil && (!c.clientClosed || remote) {
-					c.term = te
+					if !remote && c.creditErr != nil {
+						c.term = consumeLocalError{err: c.creditErr}
+					} else {
+						c.term = te
+					}
 				}
 				c.mu.Unlock()
 				return nil
@@ -344,7 +360,7 @@ func openConsumeWith(ctx context.Context, db osmiav1connect.DatabaseServiceClien
 			}
 		}
 	})
-	return c, nil
+	return c
 }
 
 // credit adds n credits to the stream. A stream that ended takes none, and

@@ -8,7 +8,9 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // Worker is a worker attached to a Consumer, Queue, or Schedule: the
@@ -102,7 +104,7 @@ func (w *Worker) AddCredits(n uint64) error {
 	}
 	w.credits = sum
 	if w.sub != nil {
-		w.sub.wakeReadyLocked("")
+		w.sub.wakeReadyLocked(opt.None[ids.ShardID]())
 	}
 	return nil
 }

@@ -1294,3 +1294,177 @@ func TestConsumeMalformedStreamFramingRejected(t *testing.T) {
 		})
 	}
 }
+
+type scriptedConsumeStream struct {
+	ctx       context.Context
+	creditErr error
+	frames    []*osmiav1.ConsumeResponse
+	termErr   error
+	block     bool
+	idx       int
+}
+
+func (s *scriptedConsumeStream) Send(req *osmiav1.ConsumeRequest) error {
+	if req.GetCredit() != nil {
+		return s.creditErr
+	}
+	return nil
+}
+
+func (s *scriptedConsumeStream) Receive() (*osmiav1.ConsumeResponse, error) {
+	if s.idx < len(s.frames) {
+		f := s.frames[s.idx]
+		s.idx++
+		return f, nil
+	}
+	if s.block {
+		<-s.ctx.Done()
+		return nil, s.ctx.Err()
+	}
+	return nil, s.termErr
+}
+
+func (s *scriptedConsumeStream) Close() error { return nil }
+
+type failCreditStream struct {
+	inner     consumeStream
+	creditErr error
+}
+
+func (f *failCreditStream) Send(req *osmiav1.ConsumeRequest) error {
+	if req.GetCredit() != nil {
+		return f.creditErr
+	}
+	return f.inner.Send(req)
+}
+
+func (f *failCreditStream) Receive() (*osmiav1.ConsumeResponse, error) { return f.inner.Receive() }
+func (f *failCreditStream) Close() error                               { return f.inner.Close() }
+
+func creditErrOf(conn *consumeConn) error {
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+	return conn.creditErr
+}
+
+// TestConsumeCreditSendErrorPreservesPrimaryOutcome forces the initial
+// PullCredit Send to fail before Receive runs and verifies that remote errors
+// and framing violations still win, while a clean EOF after SubscribeResult
+// falls back to creditErr unless the client closed the stream.
+func TestConsumeCreditSendErrorPreservesPrimaryOutcome(t *testing.T) {
+	subFrame := &osmiav1.ConsumeResponse{Result: &osmiav1.ConsumeResponse_Subscribed{Subscribed: &osmiav1.SubscribeResult{Target: "public.q_old", MaxDeliver: 3}}}
+	emptyFrame := &osmiav1.ConsumeResponse{}
+	creditSendErr := errors.New("initial credit send failed")
+
+	notFound := connect.NewError(connect.CodeNotFound, "queue not found")
+	det, err := connectproto.NewErrorDetail(&errdetails.ErrorInfo{
+		Reason:   reasons.ObjectNotFound.Reason(),
+		Metadata: map[string]string{"objectType": "QUEUE", "objectName": "public.q_old"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	notFound = notFound.WithDetail(det)
+
+	t.Run("remote OBJECT_NOT_FOUND wins", func(t *testing.T) {
+		rpc := connect.NewServer()
+		osmiav1connect.RegisterDatabaseServiceHandler(rpc, &fakeConsumeHandler{frames: []*osmiav1.ConsumeResponse{subFrame}, termErr: notFound})
+		mux := http.NewServeMux()
+		connecthttp.Mount(mux, rpc)
+		srv := httptest.NewUnstartedServer(mux)
+		var protocols http.Protocols
+		protocols.SetUnencryptedHTTP2(true)
+		srv.Config.Protocols = &protocols
+		srv.Start()
+		client, err := newServerClient(srv.Listener.Addr().String(), history.EntryGRPC, authIdentity{})
+		if err != nil {
+			srv.Close()
+			t.Fatal(err)
+		}
+		defer func() {
+			client.close()
+			srv.CloseClientConnections()
+			srv.Close()
+		}()
+		ctx, cancel := context.WithCancel(Context(t))
+		realStream, err := client.db.Consume(ctx)
+		if err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		st := &failCreditStream{inner: realStream, creditErr: creditSendErr}
+		conn := startConsumeConn(st, "q_old", "", 0, 1, cancel, nil)
+		waitForEnded(t, conn)
+		if _, cerr := conn.close(); cerr != nil {
+			t.Fatalf("close returned unexpected error: %v", cerr)
+		}
+		if !errors.Is(creditErrOf(conn), creditSendErr) {
+			t.Fatalf("creditErr = %v, want %v", creditErrOf(conn), creditSendErr)
+		}
+		te, ok := termErrorOf(conn)
+		re, isRemote := te.(consumeRemoteError)
+		if !ok || !isRemote || re.reason != reasons.ObjectNotFound.Reason() || re.objectType != "QUEUE" || re.objectName != "public.q_old" {
+			t.Fatalf("termError = (%#v, %t), want consumeRemoteError OBJECT_NOT_FOUND QUEUE public.q_old", te, ok)
+		}
+	})
+
+	t.Run("empty oneof frame error wins", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(Context(t))
+		st := &scriptedConsumeStream{ctx: ctx, creditErr: creditSendErr, frames: []*osmiav1.ConsumeResponse{subFrame, emptyFrame}}
+		conn := startConsumeConn(st, "c_work", "", 0, 1, cancel, nil)
+		waitForEnded(t, conn)
+		_, cerr := conn.close()
+		if cerr == nil || !strings.Contains(cerr.Error(), "empty ConsumeResponse oneof") {
+			t.Fatalf("close err = %v, want substring %q", cerr, "empty ConsumeResponse oneof")
+		}
+		if !errors.Is(creditErrOf(conn), creditSendErr) {
+			t.Fatalf("creditErr = %v, want %v", creditErrOf(conn), creditSendErr)
+		}
+		te, ok := termErrorOf(conn)
+		if _, isFrame := te.(consumeFrameError); !ok || !isFrame {
+			t.Fatalf("termError = (%#v, %t), want consumeFrameError", te, ok)
+		}
+	})
+
+	t.Run("eof before subscribe wins", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(Context(t))
+		st := &scriptedConsumeStream{ctx: ctx, creditErr: creditSendErr, termErr: io.EOF}
+		conn := startConsumeConn(st, "c_work", "", 0, 1, cancel, nil)
+		waitForEnded(t, conn)
+		_, cerr := conn.close()
+		if cerr == nil || !strings.Contains(cerr.Error(), "EOF before SubscribeResult") {
+			t.Fatalf("close err = %v, want substring %q", cerr, "EOF before SubscribeResult")
+		}
+		te, ok := termErrorOf(conn)
+		if _, isFrame := te.(consumeFrameError); !ok || !isFrame {
+			t.Fatalf("termError = (%#v, %t), want consumeFrameError", te, ok)
+		}
+	})
+
+	t.Run("eof after subscribe falls back to creditErr", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(Context(t))
+		st := &scriptedConsumeStream{ctx: ctx, creditErr: creditSendErr, frames: []*osmiav1.ConsumeResponse{subFrame}, termErr: io.EOF}
+		conn := startConsumeConn(st, "c_work", "", 0, 1, cancel, nil)
+		waitForEnded(t, conn)
+		if _, cerr := conn.close(); cerr != nil {
+			t.Fatalf("close returned unexpected error: %v", cerr)
+		}
+		te, ok := termErrorOf(conn)
+		le, isLocal := te.(consumeLocalError)
+		if !ok || !isLocal || !errors.Is(le.err, creditSendErr) {
+			t.Fatalf("termError = (%#v, %t), want consumeLocalError wrapping creditSendErr", te, ok)
+		}
+	})
+
+	t.Run("client close suppresses creditErr fallback", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(Context(t))
+		st := &scriptedConsumeStream{ctx: ctx, creditErr: creditSendErr, frames: []*osmiav1.ConsumeResponse{subFrame}, block: true}
+		conn := startConsumeConn(st, "c_work", "", 0, 1, cancel, nil)
+		if _, cerr := conn.close(); cerr != nil {
+			t.Fatalf("close returned unexpected error: %v", cerr)
+		}
+		if te, ok := termErrorOf(conn); ok || te != nil {
+			t.Fatalf("termError = (%#v, %t), want (nil, false)", te, ok)
+		}
+	})
+}

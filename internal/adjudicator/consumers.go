@@ -156,8 +156,10 @@ func queueOf(set ConsumerSet, stream logentry.StreamID) (Consumer, bool) {
 	return c, found && c.IsQueue && c.Stream == stream
 }
 
-// ConsumerSource returns the ConsumerSet of the catalog version catalog. It
-// waits until the state of the shard has that catalog version.
+// ConsumerSource returns the ConsumerSet of the catalog version catalog. When
+// an immutable ConsumerSet for that catalog version is already available, it
+// may return it without waiting; otherwise it waits until the state of the
+// shard has that catalog version.
 type ConsumerSource func(ctx context.Context, catalog logentry.LSN) (ConsumerSet, error)
 
 // ConsumerState is what the Adjudicator knows in memory of the deliveries

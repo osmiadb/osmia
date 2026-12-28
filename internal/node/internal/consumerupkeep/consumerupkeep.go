@@ -4,11 +4,12 @@
 // inside streamupkeep's transition pass.
 //
 // Invariants:
-//   - Immutable ConsumerSet values for catalog versions > 0 are shared across
-//     Data Shards with the same global flag in a bounded version cache (up to
-//     maxCachedConsumerSets versions per flag); catalog version 0 stays cached
-//     per shard. ResetShard clears the shard's version-0 entry and its shared
-//     version cache after a snapshot install.
+//   - Immutable ConsumerSet values are shared across Data Shards with the same
+//     global flag in a bounded version cache (up to maxCachedConsumerSets
+//     versions per flag, evicting the oldest entry when full). ResetShard clears
+//     that flag's shared version cache after a snapshot install. Runner.Source
+//     returns a cached set without calling WaitCatalogApplied when a positive
+//     wantVer matches an entry in the cache.
 //   - CommitOf catches the target shard up with Meta's catalog before building
 //     its request and retries via shardcommit.CommitRetry only when BuildAgain
 //     waits for a newer catalog version.
@@ -327,18 +328,18 @@ type versionCache struct {
 	sets   []*ConsumerSet
 }
 
-func (c *versionCache) get(ver logentry.LSN) *ConsumerSet {
+func (c *versionCache) get(ver logentry.LSN) (*ConsumerSet, bool) {
 	if ver == 0 {
-		return nil
+		return nil, false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, s := range c.sets {
 		if s.catalog == ver {
-			return s
+			return s, true
 		}
 	}
-	return nil
+	return nil, false
 }
 
 func (c *versionCache) at(v *statemachine.View) (*ConsumerSet, error) {
@@ -370,36 +371,6 @@ func (c *versionCache) reset() {
 	c.sets = c.sets[:0]
 }
 
-type shardCatalog struct {
-	shared   *versionCache
-	mu       sync.Mutex
-	lastZero *ConsumerSet
-}
-
-func (c *shardCatalog) at(v *statemachine.View) (*ConsumerSet, error) {
-	if v.CatalogVersion() > 0 {
-		return c.shared.at(v)
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.lastZero != nil {
-		return c.lastZero, nil
-	}
-	set, err := buildConsumerSet(v, c.shared.global)
-	if err != nil {
-		return nil, err
-	}
-	c.lastZero = set
-	return set, nil
-}
-
-func (c *shardCatalog) reset() {
-	c.mu.Lock()
-	c.lastZero = nil
-	c.mu.Unlock()
-	c.shared.reset()
-}
-
 // Shard exposes the per-shard operations that Runner needs.
 //
 //exhaustruct:enforce
@@ -425,11 +396,11 @@ type Config struct {
 	OnScheduleFired func(shardID ids.ShardID, origin logentry.LSN, commitTime time.Time, count uint64)
 }
 
-// Runner owns per-shard ConsumerSet caches, consumer commit execution, and
+// Runner owns shared ConsumerSet caches, consumer commit execution, and
 // consumer/schedule transition steps.
 type Runner struct {
 	shards          map[ids.ShardID]Shard
-	catalogs        map[ids.ShardID]*shardCatalog
+	catalogs        map[ids.ShardID]*versionCache
 	catchUpCatalog  func(ctx context.Context, shardID ids.ShardID) error
 	consumersReady  func(shardID ids.ShardID, consumers []ids.ObjectID)
 	diskFull        func() bool
@@ -442,14 +413,14 @@ func New(cfg Config) *Runner {
 	globalCache := &versionCache{global: true}
 	tenantCache := &versionCache{global: false}
 	shards := make(map[ids.ShardID]Shard, len(cfg.DataShards))
-	catalogs := make(map[ids.ShardID]*shardCatalog, len(cfg.DataShards))
+	catalogs := make(map[ids.ShardID]*versionCache, len(cfg.DataShards))
 	for _, sh := range cfg.DataShards {
 		shards[sh.ID] = sh
 		shared := tenantCache
 		if sh.IsGlobal {
 			shared = globalCache
 		}
-		catalogs[sh.ID] = &shardCatalog{shared: shared}
+		catalogs[sh.ID] = shared
 	}
 	return &Runner{
 		shards:          shards,
@@ -496,7 +467,7 @@ func (r *Runner) Source(shardID ids.ShardID) adjudicator.ConsumerSource {
 		if !shOK || !catOK {
 			return nil, fmt.Errorf("shard %q is not open on this node", shardID)
 		}
-		if set := cat.shared.get(wantVer); set != nil {
+		if set, ok := cat.get(wantVer); ok {
 			return set, nil
 		}
 		if err := sh.WaitCatalogApplied(ctx); err != nil {

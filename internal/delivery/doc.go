@@ -31,25 +31,35 @@
 // on the node's executor (background.Autonomous, "dispatcher of the consumer
 // <name>" for a single-shard subscription, or "dispatcher of the consumer
 // <name> on shard <shard>" when a subscription watches several shards),
-// registered when the first worker attaches. While attached workers hold
-// unreserved credits, each ready shard task reserves its batch limit under
-// Service.mu (so concurrent shard tasks never pull past worker credits),
-// commits one ConsumerDeliver request through ShardAccess.Commit, waits for
-// that LSN to apply, decodes event payloads via ShardView.StreamEvent
-// (treating opt.None as an event already deleted by retention), and
-// distributes deliveries to workers with credits in round-robin order while
-// releasing its reservation under the same lock acquisition.
+// registered in sorted shard ID order when the first worker attaches so wakes
+// and retires are deterministic. While attached workers hold unreserved
+// credits, each ready shard task reserves its batch limit under Service.mu
+// (so concurrent shard tasks never pull past worker credits), commits one
+// ConsumerDeliver request through ShardAccess.Commit, waits for that LSN to
+// apply, decodes event payloads via ShardView.StreamEvent (treating opt.None
+// as an event already deleted by retention), and distributes deliveries to
+// workers with credits in round-robin order while releasing its reservation
+// under the same lock acquisition.
 //
 // A shard is marked ready when a worker attaches, when Ready notifies the
 // service that the shard can deliver more, or when ConsumerDeliver reports
 // More (or fills the requested batch limit). Clearing readiness compares the
 // per-shard signal generation captured before the commit so a concurrent
 // Ready signal is never lost. While diskFull reports true, dispatcher steps
-// hold without committing ConsumerDeliver or clearing sub.ready[shID] (also
-// on mid-flight DISK_FULL rejections), and WakeAll wakes the dispatchers of
-// every subscription when disk space recovers. On any other *dberr.Error, the
-// shard stays ready and retries after deliveryRetryInterval (monotonic in free
-// mode, executor clock in stepped mode) without blocking other ready shards.
+// hold without committing ConsumerDeliver or clearing ready (also on
+// mid-flight DISK_FULL rejections), and WakeAll wakes the dispatchers of
+// every subscription when disk space recovers. On any other *dberr.Error (when
+// the step context has not ended), the shard stays ready, is marked in backoff
+// atomically as its reservation is released, and retries after
+// deliveryRetryInterval (monotonic in free mode, executor clock in stepped
+// mode) without blocking other ready shards whenever unreserved credits remain
+// (when a single credit is reserved by a stalled shard's commit, other shards
+// wait until that reservation is released). Credit-release and credit-addition
+// wakes skip shards that are in backoff, currently executing deliver, or
+// already dispatched with a pending wake so healthy shards, sibling failures,
+// and overlapping credit additions do not defeat the backoff interval;
+// explicit wakes from Ready, WakeAll, and attach clear backoff and wake the
+// shard immediately.
 //
 // # End of a dispatcher
 //
@@ -75,8 +85,9 @@
 // strict order session.Registry.mu -> delivery.Service.mu -> conns.Conns.mu.
 // Locks are never inverted and never held across stream.Send or Receive.
 //
-// Service.mu guards subs, per-subscription worker/turn/ready/signals
-// state, and per-Worker credits/queue/closed/closeErr state. ShardAccess
+// Service.mu guards subs, per-subscription worker/turn/inFlightCredits and
+// per-shard ready/signals/backoff/inFlight/dispatched state, and per-Worker
+// credits/queue/closed/closeErr state. ShardAccess
 // calls, WaitApplied, eviction callbacks, and the wait of Stop always run
 // without holding Service.mu so deadline syscalls and the last steps of
 // dispatchers never nest under Service.mu.

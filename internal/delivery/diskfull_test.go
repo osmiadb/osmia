@@ -98,7 +98,8 @@ func TestSubscriptionKeepsReadyWhenDiskFillsBetweenCheckAndCommit(t *testing.T) 
 			}
 			return commitrequest.Answer{Kind: commitrequest.Committed}, nil
 		}
-		ex := backgroundtest.New(t, clock.NewVirtual(clock.Real{}))
+		clk := clock.NewVirtual(clock.Real{})
+		ex := backgroundtest.New(t, clk)
 		svc := New(Config{
 			Shards:        sh,
 			Executor:      ex,
@@ -123,8 +124,21 @@ func TestSubscriptionKeepsReadyWhenDiskFillsBetweenCheckAndCommit(t *testing.T) 
 			t.Fatalf("deliverCalls after mid-flight DISK_FULL = %d, want 1", got)
 		}
 
-		// Recovery must wake the exact shard whose ready bit stayed true.
+		// Mid-flight DISK_FULL must not arm a timed retry: advancing past
+		// deliveryRetryInterval without WakeAll must leave the shard held.
 		full.Store(false)
+		if _, next := ex.Quiet(); !next.IsZero() {
+			t.Fatalf("unexpected retry deadline %v after mid-flight DISK_FULL", next)
+		}
+		if _, err := clk.Advance(deliveryRetryInterval); err != nil {
+			t.Fatal(err)
+		}
+		ex.RunUntilQuiet()
+		if got := deliverCalls.Load(); got != 1 {
+			t.Fatalf("deliverCalls after advancing clock without WakeAll = %d, want 1", got)
+		}
+
+		// Recovery must wake the exact shard whose ready bit stayed true.
 		svc.WakeAll()
 		ex.RunUntilQuiet()
 		if got := firstShardCalls.Load(); got != 2 {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -658,6 +659,7 @@ func backupTornUploadAndContentionFaultRun(ctx context.Context, dir string, s Se
 	var (
 		tornKey         atomic.Pointer[string]
 		missedMarkerGet atomic.Bool
+		putLog1Seen     atomic.Bool
 	)
 	histPfx := "/" + bucket + "/" + backupPrefix + "h/"
 	log1Path := "/" + bucket + "/" + backupPrefix + backupfmt.FirstItemKey().String()
@@ -750,22 +752,28 @@ func backupTornUploadAndContentionFaultRun(ctx context.Context, dir string, s Se
 	}
 
 	// Boot a second database against a destination holding only node 1's log/1
-	// (no log/2 yet), forcing its initial GET log/1 to miss once so
-	// PutExclusiveOnce (If-None-Match: *) hits 412.
+	// (no log/2 yet). Each GET log/1 of the second node misses until it sends
+	// PUT log/1, as if log/1 appears just before that PUT, so PutExclusiveOnce
+	// (If-None-Match: *) hits 412 and the read after it finds the real log/1.
 	raceSrv := s3fake.New(s3fake.Options{Bucket: bucket, ConditionalMode: condMode})
 	defer raceSrv.Close()
 	if err := seedS3RawObject(ctx, raceSrv, log1Key, origLog1); err != nil {
 		_, _, serr := endServer(p1, dir, 0, syscall.SIGTERM)
 		return 0, errors.Join(err, serr)
 	}
-	// Match the second node by its signing key so the single injected 404 hits
-	// only the second node's initial GET log/1.
+	// Match the second node by its signing key so the injected 404 hits only the
+	// second node.
 	const secondAccessKey = "harness-second-ak"
 	raceSrv.SetFault(func(r *http.Request) s3fake.FaultAction {
-		if r.Method == http.MethodGet && r.URL.Path == log1Path && strings.Contains(r.Header.Get("Authorization"), "Credential="+secondAccessKey+"/") {
-			if missedMarkerGet.CompareAndSwap(false, true) {
-				return s3fake.FaultAction{Status: http.StatusNotFound, Code: "NoSuchKey", Message: "simulated race miss"}
-			}
+		if r.URL.Path != log1Path || !strings.Contains(r.Header.Get("Authorization"), "Credential="+secondAccessKey+"/") {
+			return s3fake.FaultAction{}
+		}
+		switch {
+		case r.Method == http.MethodPut:
+			putLog1Seen.Store(true)
+		case r.Method == http.MethodGet && !putLog1Seen.Load():
+			missedMarkerGet.Store(true)
+			return s3fake.FaultAction{Status: http.StatusNotFound, Code: "NoSuchKey", Message: "simulated race miss"}
 		}
 		return s3fake.FaultAction{}
 	})
@@ -1116,7 +1124,33 @@ func backupClockSkewRefLSNPITRFaultRun(ctx context.Context, dir string, s Seed, 
 	return 0, nil
 }
 
+// copyDirAttempts bounds the copies of a directory whose files are removed
+// while they are copied.
+const copyDirAttempts = 5
+
+// copyDirSkipLock copies src to dst without the top-level LOCK file. A server
+// may run on src and remove a file during the copy, so a copy that misses a
+// file starts again from an empty dst.
 func copyDirSkipLock(src, dst string) error {
+	return copyDirSkipLockReading(src, dst, os.ReadFile)
+}
+
+func copyDirSkipLockReading(src, dst string, readFile func(string) ([]byte, error)) error {
+	for attempt := 1; ; attempt++ {
+		err := copyDirOnce(src, dst, readFile)
+		if !errors.Is(err, fs.ErrNotExist) || attempt == copyDirAttempts {
+			return err
+		}
+		if _, serr := os.Stat(src); serr != nil {
+			return errors.Join(err, serr)
+		}
+		if rerr := os.RemoveAll(dst); rerr != nil {
+			return errors.Join(err, rerr)
+		}
+	}
+}
+
+func copyDirOnce(src, dst string, readFile func(string) ([]byte, error)) error {
 	return filepath.WalkDir(src, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -1132,7 +1166,7 @@ func copyDirSkipLock(src, dst string) error {
 		if d.IsDir() {
 			return os.MkdirAll(target, 0o755)
 		}
-		data, rerr := os.ReadFile(p)
+		data, rerr := readFile(p)
 		if rerr != nil {
 			return rerr
 		}

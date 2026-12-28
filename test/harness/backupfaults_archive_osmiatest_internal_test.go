@@ -36,13 +36,14 @@ func TestBackupCopyAndRollbackFaultRuns(t *testing.T) {
 		t.Skip("pass -processes to run backup copy and rollback fault variant tests")
 	}
 	for _, tc := range []struct {
-		name  string
-		scene string
-		run   backupFaultDriver
+		name   string
+		scenes []string
+		run    backupFaultDriver
 	}{
-		{"copy_next_to_server", SceneBackupCopyRefused, backupCopyNextToServerFaultRun},
-		{"rollback_to_snapshot", SceneBackupRollbackRefused, backupRollbackToSnapshotFaultRun},
-		{"takeover_kill_copy_retention", SceneBackupTakeover, backupTakeoverFaultRun},
+		{"copy_next_to_server", []string{SceneBackupCopyRefused}, backupCopyNextToServerFaultRun},
+		{"rollback_to_snapshot", []string{SceneBackupRollbackRefused}, backupRollbackToSnapshotFaultRun},
+		{"takeover_kill_copy_retention", []string{SceneBackupTakeover}, backupTakeoverFaultRun},
+		{"torn_upload_and_contention", []string{SceneBackupTornUploadRetried, SceneBackupDestinationInUse}, backupTornUploadAndContentionFaultRun},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			res := &Result{Seed: Seed(1), LogLayer: ServerLogLayer, Scenes: check.Scenes{}}
@@ -56,8 +57,10 @@ func TestBackupCopyAndRollbackFaultRuns(t *testing.T) {
 			if len(res.Violations) != 0 {
 				t.Fatalf("unexpected violations: %+v", res.Violations)
 			}
-			if res.Scenes[tc.scene] != 1 {
-				t.Fatalf("missing scene %s: %+v", tc.scene, res.Scenes)
+			for _, scene := range tc.scenes {
+				if res.Scenes[scene] != 1 {
+					t.Fatalf("missing scene %s: %+v", scene, res.Scenes)
+				}
 			}
 		})
 	}

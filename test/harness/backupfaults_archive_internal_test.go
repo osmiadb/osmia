@@ -3,6 +3,8 @@ package harness
 import (
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -237,5 +239,41 @@ func TestPostBase3GCPassCompleted(t *testing.T) {
 				t.Fatalf("postBase3GCPassCompleted() = %t, want %t", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestCopyDirSkipLockRetriesRemovedFile(t *testing.T) {
+	src := t.TempDir()
+	dst := filepath.Join(t.TempDir(), "copy")
+	for _, name := range []string{"LOCK", "a", "b"} {
+		if err := os.WriteFile(filepath.Join(src, name), []byte(name), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The walk has listed b when a is read, so removing b then makes the read
+	// of b miss, after a is already in dst.
+	removed := false
+	err := copyDirSkipLockReading(src, dst, func(p string) ([]byte, error) {
+		if !removed {
+			removed = true
+			if err := os.Remove(filepath.Join(src, "b")); err != nil {
+				return nil, err
+			}
+			if err := os.Rename(p, filepath.Join(src, "c")); err != nil {
+				return nil, err
+			}
+			return []byte("a"), nil
+		}
+		return os.ReadFile(p)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "c" {
+		t.Fatalf("copy has %v, want only c", entries)
 	}
 }

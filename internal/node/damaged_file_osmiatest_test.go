@@ -188,7 +188,8 @@ func (s *sourceNode) ship(t *testing.T, store objstore.Store) {
 
 func (s *sourceNode) shipWith(t *testing.T, store objstore.Store, host backup.Host) {
 	t.Helper()
-	shipper, err := backup.New(backup.Config{Store: store, URL: "mem://damaged-test", Retention: 24 * time.Hour, Host: host, Clock: s.vc})
+	records := backup.NewRecordStore(recordFile{fs: s.n.o.FS, dir: s.n.o.Dir})
+	shipper, err := backup.New(backup.Config{Store: store, URL: "mem://damaged-test", Retention: 24 * time.Hour, Records: records, Host: host, Clock: s.vc})
 	if err != nil {
 		t.Fatal(err)
 	}

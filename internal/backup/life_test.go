@@ -38,6 +38,7 @@ func newLifeWithRetention(t *testing.T, store objstore.Store, host *fakeHost, re
 		Store:     store,
 		URL:       urlOf(store),
 		Retention: retention,
+		Records:   NewRecordStore(host),
 		Host:      host,
 		Clock:     host.clk,
 		Logger:    logging.New(&logs, slog.LevelInfo),

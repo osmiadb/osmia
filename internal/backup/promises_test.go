@@ -227,7 +227,7 @@ func TestLateDeleteAfterSameContentReuploadKeepsNewFile(t *testing.T) {
 		return nil
 	}
 	s.store = wrapped
-	s.led = ledger.New(wrapped, h, urlOf(store))
+	s.led = ledger.New(wrapped, s.records, urlOf(store))
 	if err := s.check(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -672,7 +672,7 @@ func TestRetentionSweepsOverTenThousandNamesAndRetriesImmediately(t *testing.T) 
 		return nil
 	}
 	s2.store = rec
-	s2.led = ledger.New(rec, h, urlOf(store))
+	s2.led = ledger.New(rec, s2.records, urlOf(store))
 	if err := s2.check(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -894,7 +894,7 @@ func TestWALBeforeFirstBaseDiskFullBatchCapAndWatchdog(t *testing.T) {
 		return nil
 	}
 	s.store = rec
-	s.led = ledger.New(rec, h, urlOf(store))
+	s.led = ledger.New(rec, s.records, urlOf(store))
 	if err := s.check(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -993,7 +993,7 @@ func TestManifestRetryReusesBytesAcrossEpochChange(t *testing.T) {
 		return nil
 	}
 	s.store = rec
-	s.led = ledger.New(rec, h, urlOf(store))
+	s.led = ledger.New(rec, s.records, urlOf(store))
 	if err := s.check(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -1163,7 +1163,7 @@ func TestUnreachableAtBootThenEveryRule11Halt(t *testing.T) {
 				return nil
 			}
 			var logs bytes.Buffer
-			s, err := New(Config{Store: rec, URL: urlOf(store), Retention: time.Hour, Host: h, Clock: h.clk, Logger: logging.New(&logs, slog.LevelInfo)})
+			s, err := New(Config{Store: rec, URL: urlOf(store), Retention: time.Hour, Records: NewRecordStore(h), Host: h, Clock: h.clk, Logger: logging.New(&logs, slog.LevelInfo)})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1213,7 +1213,7 @@ func TestConditionalCreateUnsupportedRefused(t *testing.T) {
 		return nil
 	}
 	var logs bytes.Buffer
-	s, err := New(Config{Store: rec, URL: urlOf(store), Retention: time.Hour, Host: h, Clock: h.clk, Logger: logging.New(&logs, slog.LevelInfo)})
+	s, err := New(Config{Store: rec, URL: urlOf(store), Retention: time.Hour, Records: NewRecordStore(h), Host: h, Clock: h.clk, Logger: logging.New(&logs, slog.LevelInfo)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1312,7 +1312,7 @@ func TestCorruptManifestStopsGCAndUnknownNamesStay(t *testing.T) {
 	}
 	rec := newRecordingStore(store)
 	s.store = rec
-	s.led = ledger.New(rec, h, urlOf(store))
+	s.led = ledger.New(rec, s.records, urlOf(store))
 	if err := s.check(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -1402,7 +1402,7 @@ func TestCorruptManifestStopsGCAndUnknownNamesStay(t *testing.T) {
 			t.Fatal("missing unknown-key upload")
 		}
 		gl.store = &strayUploadStore{Store: grec, stray: all[unknown]}
-		gl.led = ledger.New(grec, gh, urlOf(gs))
+		gl.led = ledger.New(grec, gl.records, urlOf(gs))
 		if err := gl.check(t.Context()); err != nil {
 			t.Fatal(err)
 		}
@@ -1656,7 +1656,7 @@ func TestMultiShardGapAndTransientCheckRetry(t *testing.T) {
 			return nil
 		}
 		var logs bytes.Buffer
-		sh, err := New(Config{Store: rec, URL: urlOf(fs), Retention: time.Hour, Host: fh, Clock: fh.clk, Logger: logging.New(&logs, slog.LevelInfo)})
+		sh, err := New(Config{Store: rec, URL: urlOf(fs), Retention: time.Hour, Records: NewRecordStore(fh), Host: fh, Clock: fh.clk, Logger: logging.New(&logs, slog.LevelInfo)})
 		if err != nil {
 			t.Fatal(err)
 		}

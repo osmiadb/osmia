@@ -54,10 +54,6 @@ func (h nodeBackupHost) CommittedLSN(shardID ids.ShardID) (logentry.LSN, error) 
 	return sh.log.CommittedLSN(), nil
 }
 
-func (h nodeBackupHost) BackupRecord() backup.Record {
-	return recordFile{fs: h.n.o.FS, dir: h.n.o.Dir}
-}
-
 // recordFile stores the durable backup ledger record inside the data directory.
 type recordFile struct {
 	fs  vfs.FS
@@ -174,10 +170,12 @@ func initBackupShipper(n *Node, o Options) (*backup.Shipper, error) {
 			}
 		}
 	}
+	records := backup.NewRecordStore(recordFile{fs: n.o.FS, dir: n.o.Dir})
 	sh, err := backup.New(backup.Config{
 		Store:      o.Backup.Store,
 		URL:        o.Backup.URL,
 		Retention:  o.Backup.Retention,
+		Records:    records,
 		Host:       nodeBackupHost{n: n},
 		Clock:      o.Clock,
 		Logger:     o.Logger,

@@ -137,6 +137,15 @@ type HeldCheckpoint interface {
 // Record is the durable place of the ledger record in the data directory.
 type Record = ledger.Local
 
+// RecordStore owns the backup record file in one open data directory.
+type RecordStore = ledger.RecordStore
+
+// NewRecordStore returns a RecordStore backed by local. It performs no I/O
+// until first use and loads the file once.
+func NewRecordStore(local Record) *RecordStore {
+	return ledger.NewRecordStore(local)
+}
+
 // Host supplies the node operations that Shipper needs without depending on
 // package node.
 type Host interface {
@@ -151,8 +160,6 @@ type Host interface {
 	// durable on this node.
 	CommittedLSN(shardID ids.ShardID) (logentry.LSN, error)
 	MarkShipped(shardID ids.ShardID, lsn logentry.LSN) error
-	// BackupRecord is the record of the ledger in the data directory.
-	BackupRecord() ledger.Local
 	UnshippedBytes() int64
 	HoldShardCheckpoint(ctx context.Context, shardID ids.ShardID) (HeldCheckpoint, error)
 	ShardMapEpoch() ids.ShardMapEpoch
@@ -164,9 +171,11 @@ type Config struct {
 	Store     objstore.Store
 	URL       string
 	Retention time.Duration
-	Host      Host
-	Clock     clock.Clock
-	Logger    *logging.Logger
+	// Records is the sole owner of the backup record file in the data directory.
+	Records *RecordStore
+	Host    Host
+	Clock   clock.Clock
+	Logger  *logging.Logger
 	// OnFirstLag runs outside Shipper.mu once after the first restorable
 	// commit completes and backup_lag becomes non-NULL.
 	OnFirstLag func()
@@ -303,7 +312,8 @@ type Shipper struct {
 	basePeriodic      time.Duration
 	watchdogTimeout   time.Duration
 
-	led *ledger.Ledger
+	records *ledger.RecordStore
+	led     *ledger.Ledger
 	// ends, bytes, and holes are the ones of the last commit.
 	ends  map[ids.ShardID]logentry.LSN
 	bytes map[ids.ShardID]int64
@@ -352,6 +362,9 @@ func New(cfg Config) (*Shipper, error) {
 	if cfg.Store == nil {
 		return nil, errors.New("new backup shipper: store is nil")
 	}
+	if cfg.Records == nil {
+		return nil, errors.New("new backup shipper: records is nil")
+	}
 	if cfg.Host == nil {
 		return nil, errors.New("new backup shipper: host is nil")
 	}
@@ -362,13 +375,13 @@ func New(cfg Config) (*Shipper, error) {
 	if clk == nil {
 		clk = clock.Real{}
 	}
-	led := ledger.New(cfg.Store, cfg.Host.BackupRecord(), cfg.URL)
+	led := ledger.New(cfg.Store, cfg.Records, cfg.URL)
 	small := func(release, s time.Duration) time.Duration {
 		return time.Duration(testport.Threshold(int64(release), int64(s)))
 	}
 	s := &Shipper{
 		store: cfg.Store, retention: cfg.Retention, host: cfg.Host, clk: clk, logger: cfg.Logger,
-		onFirstLag: cfg.OnFirstLag, led: led,
+		onFirstLag: cfg.OnFirstLag, records: cfg.Records, led: led,
 		walInterval:       orDefault(cfg.WALInterval, defaultWALInterval),
 		keepaliveInterval: orDefault(cfg.KeepaliveInterval, small(defaultKeepaliveInterval, smallKeepaliveInterval)),
 		gcInterval:        orDefault(cfg.GCInterval, defaultGCInterval),

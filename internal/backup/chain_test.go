@@ -246,7 +246,7 @@ func TestAnUncertainCommitSettles(t *testing.T) {
 			l := startLife(t, store, h)
 			u := &uncertainStore{Store: store, late: late}
 			l.store = u
-			l.led = ledger.New(u, h, urlOf(store))
+			l.led = ledger.New(u, l.records, urlOf(store))
 			if err := l.check(t.Context()); err != nil {
 				t.Fatal(err)
 			}
@@ -498,7 +498,7 @@ func TestACommitWithABaseSettlesAfterARestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	u := &uncertainStore{Store: store}
-	l.led, l.store = ledger.New(u, h, urlOf(store)), u
+	l.led, l.store = ledger.New(u, l.records, urlOf(store)), u
 	if err := l.check(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -534,7 +534,7 @@ func TestADataDirectoryThatWentBackDuringASendStops(t *testing.T) {
 	h.put(t, tenant, "x", "1")
 	var back *fakeHost
 	snap := &snapshotStore{Store: store, before: func() { back = h.dataDirCopy() }}
-	l.led, l.store = ledger.New(snap, h, urlOf(store)), snap
+	l.led, l.store = ledger.New(snap, l.records, urlOf(store)), snap
 	if err := l.check(t.Context()); err != nil {
 		t.Fatal(err)
 	}

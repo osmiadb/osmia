@@ -209,6 +209,10 @@ type Server struct {
 	// DatabaseID returns the ID of this database instance, or None before
 	// initialization.
 	DatabaseID func() opt.Val[ids.DatabaseID]
+	// DatabaseHistory returns the database and history identity of this
+	// instance, or None before initialization. When set, readServer populates
+	// database_id, history_number, and history_id from it.
+	DatabaseHistory func() opt.Val[ids.DatabaseHistory]
 	// InMemory is true when the server started with --in-memory.
 	InMemory bool
 	// MemoryLimit is the memory limit of the Go runtime, in bytes. 0 and

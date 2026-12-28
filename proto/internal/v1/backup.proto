@@ -233,6 +233,9 @@ message BackupRecord {
   // The newer history that this data directory saw for its identity.
   // Skip: an old binary never reads a BackupRecord written with superseded.
   SupersededMark superseded = 5;
+  // The state of an unfinished or won takeover.
+  // Skip: an old binary never reads a BackupRecord written with takeover_state.
+  TakeoverState takeover_state = 6;
 }
 
 // SupersededMark records that this data directory saw a newer history for its
@@ -250,6 +253,84 @@ message BackupSource {
   // The history that was current. The point can be in one before it.
   LogHistory current = 2;
   LogCut cut = 3;
+  // The 16-byte ID of log item 1 of the destination from which the directory
+  // was restored.
+  // Skip: an old binary never reads a BackupRecord written with destination_id.
+  bytes destination_id = 4;
+}
+
+// TakeoverSourceKind classifies the data directory running a takeover.
+enum TakeoverSourceKind {
+  TAKEOVER_SOURCE_KIND_UNSPECIFIED = 0;
+  TAKEOVER_SOURCE_KIND_RESTORED = 1;
+  TAKEOVER_SOURCE_KIND_EXISTING = 2;
+}
+
+// TakeoverSummary holds the fields displayed for a completed or active
+// takeover.
+message TakeoverSummary {
+  bytes database_id = 1;
+  uint64 previous_history_number = 2;
+  uint64 history_number = 3;
+  bytes history_id = 4;
+  optional uint64 parent_history_number = 5;
+  TakeoverSourceKind source_kind = 6;
+  optional int64 cut_time_unix_nano = 7;
+  uint64 shard_count = 8;
+  optional int64 discarded_from_unix_nano = 9;
+  optional int64 discarded_to_unix_nano = 10;
+  uint64 uploaded_bytes = 11;
+  uint64 reused_bytes = 12;
+  bool cut_closed_in_meantime = 13;
+}
+
+// TakeoverDraft holds the destination and history metadata shared across all
+// non-none takeover states. It is kept outside LocalHistory until the first
+// start after a won takeover.
+message TakeoverDraft {
+  // The canonical objstore.Name of the destination.
+  string url = 1;
+  bytes destination_id = 2;
+  uint64 last_item_index = 3;
+  bytes last_item_id = 4;
+  bytes history_id = 5;
+  TakeoverSummary summary = 6;
+}
+
+// TakeoverSending records that a takeover began uploading bases before any
+// switch item was saved to send.
+message TakeoverSending {
+  TakeoverDraft draft = 1;
+}
+
+// TakeoverAsked records that a takeover is committed to sending start_bytes
+// for the switch item and cannot be undone.
+message TakeoverAsked {
+  TakeoverDraft draft = 1;
+  bytes commit1_id = 2;
+  bytes start_bytes = 3;
+}
+
+// TakeoverWon records that the takeover's start item won and awaits the first
+// server start to apply the new identity (and job pauses for restored dirs).
+message TakeoverWon {
+  TakeoverDraft draft = 1;
+  bytes commit1_id = 2;
+  bytes start_bytes = 3;
+  bytes database_id = 4;
+  uint64 number = 5;
+  bytes history_id = 6;
+  bool restored = 7;
+}
+
+// TakeoverState is the sealed state of an unfinished or won takeover. Unset
+// on BackupRecord means none.
+message TakeoverState {
+  oneof state {
+    TakeoverSending sending = 1;
+    TakeoverAsked asked = 2;
+    TakeoverWon won = 3;
+  }
 }
 
 // KnownItem pairs a log item with its 1-based log index.

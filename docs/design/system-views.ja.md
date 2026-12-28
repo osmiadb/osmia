@@ -19,7 +19,7 @@
 * `--in-memory` での起動は、[開発とテスト](operations.ja.md#開発とテスト)にある。
 * `memory_limit_bytes` の上限は、[メモリの上限](operations.ja.md#メモリの上限)にある。
 * インスタンス全体のバックグラウンド静止状態は `background_paused`（`BOOL`。[バックグラウンドの静止と複製](operations.ja.md#バックグラウンドの静止と複製)）で、Outbox 配送の一時停止状態は `outbox_paused`（`BOOL`。[Outbox の一時停止と手動破棄](streams.ja.md#outbox-の一時停止と手動破棄)）で返す。
-* インスタンスの DB の ID は `database_id`（`UUID`）で、バックアップの遅れ・恒久停止理由・現在戻せる時刻の範囲は `backup_lag`・`backup_halt_reason`（`'HISTORY_CONFLICT'`、`'DESTINATION_MISSING'`、`'DESTINATION_IN_USE'`、または正常・再試行中・未設定の `NULL`）・`backup_restorable_from`・`backup_restorable_to`（[バックアップと復元](operations.ja.md#バックアップと復元)）で返す。
+* インスタンスの DB の ID は `database_id`（`UUID`）で、いまの歴史の番号と ID は `history_number`（`UINT64`）・`history_id`（`UUID`）（[歴史](operations.ja.md#歴史)）で、バックアップの遅れ・恒久停止理由・現在戻せる時刻の範囲は `backup_lag`・`backup_halt_reason`（`'HISTORY_CONFLICT'`、`'DESTINATION_MISSING'`、`'DESTINATION_IN_USE'`、または正常・再試行中・未設定の `NULL`）・`backup_restorable_from`・`backup_restorable_to`（[バックアップと復元](operations.ja.md#バックアップと復元)）で返す。
 
 ### `system.cluster`
 

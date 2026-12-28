@@ -191,10 +191,19 @@ func initBackupShipper(n *Node, o Options) (*backup.Shipper, error) {
 			}
 		}
 	}
-	records := backup.NewRecordStore(recordFile{fs: n.o.FS, dir: n.o.Dir})
+	records := n.records
+	if records == nil {
+		records = backup.NewRecordStore(recordFile{fs: n.o.FS, dir: n.o.Dir})
+		n.records = records
+	}
+	dataDir := o.Backup.DataDir
+	if dataDir == "" {
+		dataDir = n.o.Dir
+	}
 	sh, err := backup.New(backup.Config{
 		Store:      o.Backup.Store,
 		URL:        o.Backup.URL,
+		DataDir:    dataDir,
 		Retention:  o.Backup.Retention,
 		Records:    records,
 		Host:       nodeBackupHost{n: n},

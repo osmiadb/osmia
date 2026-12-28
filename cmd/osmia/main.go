@@ -70,6 +70,36 @@ func main() {
 					ShardCount: res.ShardCount,
 				}, nil
 			},
+			Takeover: func(ctx context.Context, req cli.TakeoverRequest) (cli.TakeoverResult, error) {
+				var confirm func(boot.TakeoverConfirmInfo) (bool, error)
+				if req.Confirm != nil {
+					confirm = func(info boot.TakeoverConfirmInfo) (bool, error) {
+						return req.Confirm(toCLITakeoverConfirmInfo(info))
+					}
+				}
+				res, err := boot.Takeover(ctx, boot.TakeoverOptions{
+					To:               req.To,
+					DataDir:          req.DataDir,
+					ExpectedHistory:  req.ExpectedHistory,
+					DryRun:           req.DryRun,
+					Yes:              req.Yes,
+					LookupEnv:        os.LookupEnv,
+					Confirm:          confirm,
+					OnUploadProgress: req.OnUploadProgress,
+					OnSwitchStart:    req.OnSwitchStart,
+					OnSwitchDone:     req.OnSwitchDone,
+					OnRetry:          req.OnRetry,
+					OnCutClosed:      req.OnCutClosed,
+				})
+				cliRes := toCLITakeoverResult(res)
+				if err != nil {
+					if _, ok := errors.AsType[*server.StartupError](err); ok {
+						return cliRes, cli.NewUsageError(err)
+					}
+					return cliRes, err
+				}
+				return cliRes, nil
+			},
 			Clone: func(ctx context.Context, req cli.CloneRequest) (cli.CloneResult, error) {
 				var (
 					res boot.CloneResult
@@ -100,6 +130,9 @@ func main() {
 			},
 			NotifyInterrupt: func(ctx context.Context) (context.Context, context.CancelFunc) {
 				return signal.NotifyContext(ctx, os.Interrupt)
+			},
+			NotifyStop: func(ctx context.Context) (context.Context, context.CancelFunc) {
+				return signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 			},
 		}).Code())
 	}
@@ -178,4 +211,91 @@ func startupFailed(ctx context.Context, logger *logging.Logger, err error) serve
 	//msgcheck:allow the error of the start names settings and their values, paths, and addresses, which the rule allows, and the errors of the operating system
 	logger.Log(ctx, events.StartupFailed(dberr.Sprintf("%s", err.Error())))
 	return serverexitcodes.Code3
+}
+
+func toCLITakeoverSummary(s boot.TakeoverSummary) cli.TakeoverSummary {
+	kind := cli.TakeoverSourceExisting
+	if s.SourceKind == boot.TakeoverSourceRestored {
+		kind = cli.TakeoverSourceRestored
+	}
+	return cli.TakeoverSummary{
+		DatabaseID:            s.DatabaseID,
+		PreviousHistoryNumber: s.PreviousHistoryNumber,
+		HistoryNumber:         s.HistoryNumber,
+		HistoryID:             s.HistoryID,
+		ParentHistoryNumber:   s.ParentHistoryNumber,
+		SourceKind:            kind,
+		CutTime:               s.CutTime,
+		ShardCount:            s.ShardCount,
+		DiscardedFrom:         s.DiscardedFrom,
+		DiscardedTo:           s.DiscardedTo,
+		UploadedBytes:         s.UploadedBytes,
+		ReusedBytes:           s.ReusedBytes,
+	}
+}
+
+func toCLITakeoverNoCut(r boot.TakeoverNoCutReason) cli.TakeoverNoCutReason {
+	switch r {
+	case boot.TakeoverNoCutNone:
+		return cli.TakeoverNoCutNone
+	case boot.TakeoverNoCutClosed:
+		return cli.TakeoverNoCutClosed
+	case boot.TakeoverNoCutNoCommit:
+		return cli.TakeoverNoCutNoCommit
+	default:
+		return cli.TakeoverNoCutNone
+	}
+}
+
+func toCLITakeoverRunState(s boot.TakeoverRunState) cli.TakeoverRunState {
+	switch s {
+	case boot.TakeoverRunNone:
+		return cli.TakeoverRunNone
+	case boot.TakeoverRunSending:
+		return cli.TakeoverRunSending
+	case boot.TakeoverRunAsked:
+		return cli.TakeoverRunAsked
+	case boot.TakeoverRunWon:
+		return cli.TakeoverRunWon
+	default:
+		return cli.TakeoverRunNone
+	}
+}
+
+func toCLIAskedOutcome(o boot.AskedOutcome) cli.AskedOutcome {
+	switch o {
+	case boot.AskedFree:
+		return cli.AskedFree
+	case boot.AskedOwn:
+		return cli.AskedOwn
+	case boot.AskedLost:
+		return cli.AskedLost
+	default:
+		return cli.AskedFree
+	}
+}
+
+func toCLITakeoverConfirmInfo(info boot.TakeoverConfirmInfo) cli.TakeoverConfirmInfo {
+	return cli.TakeoverConfirmInfo{
+		Summary:         toCLITakeoverSummary(info.Summary),
+		HasHistoryID:    info.HasHistoryID,
+		NoCutReason:     toCLITakeoverNoCut(info.NoCutReason),
+		LocalStateUpTo:  info.LocalStateUpTo,
+		LocalHistoryNum: info.LocalHistoryNum,
+		RunState:        toCLITakeoverRunState(info.RunState),
+		AskedOutcome:    toCLIAskedOutcome(info.AskedOutcome),
+		DestinationURL:  info.DestinationURL,
+		DataDir:         info.DataDir,
+	}
+}
+
+func toCLITakeoverResult(res boot.TakeoverResult) cli.TakeoverResult {
+	return cli.TakeoverResult{
+		Summary:      toCLITakeoverSummary(res.Summary),
+		HasHistoryID: res.HasHistoryID,
+		NoCutReason:  toCLITakeoverNoCut(res.NoCutReason),
+		DryRun:       res.DryRun,
+		RunState:     toCLITakeoverRunState(res.RunState),
+		AskedOutcome: toCLIAskedOutcome(res.AskedOutcome),
+	}
 }

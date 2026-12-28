@@ -177,12 +177,13 @@ func FuzzDecodeBackupRecord(f *testing.F) {
 		f.Fatal(err)
 	}
 	st := backupfmt.StartItem{Version: backupfmt.LogItemVersion, ID: testItemID(f, 1), WrittenAt: 1, Identity: dh, Current: h1}
+	destID := backupfmt.DestinationIDOf(st.ID)
 	b, err := backupfmt.EncodeBackupRecord(backupfmt.BackupRecord{
 		Version: backupfmt.BackupRecordVersion,
 		Histories: []backupfmt.LocalHistory{{
 			URL: "file:///b",
 			State: backupfmt.KnownLog{
-				DestinationID: backupfmt.DestinationIDOf(st.ID),
+				DestinationID: destID,
 				LastItem:      backupfmt.KnownItem{Index: 1, Item: st},
 				LastCommit:    opt.Some(backupfmt.CommitRef{Seq: 1, ID: testCommitID(f, "c1")}),
 			},
@@ -193,8 +194,9 @@ func FuzzDecodeBackupRecord(f *testing.F) {
 				SentItemIDs: []backupfmt.ItemID{st.ID, testItemID(f, 2)},
 			},
 		}},
-		Source:     opt.Some(backupfmt.BackupSource{DatabaseID: dbID, Current: h1, Cut: backupfmt.Cut{History: h1, Seq: 1, CommitID: testCommitID(f, "c1"), ToTime: 1}}),
+		Source:     opt.Some(backupfmt.BackupSource{DestinationID: destID, DatabaseID: dbID, Current: h1, Cut: backupfmt.Cut{History: h1, Seq: 1, CommitID: testCommitID(f, "c1"), ToTime: 1}}),
 		Superseded: opt.Some(backupfmt.SupersededMark{Identity: dh, ByHistory: 2}),
+		Takeover:   backupfmt.TakeoverNone{},
 	})
 	if err != nil {
 		f.Fatal(err)
@@ -203,11 +205,64 @@ func FuzzDecodeBackupRecord(f *testing.F) {
 	markOnly, err := backupfmt.EncodeBackupRecord(backupfmt.BackupRecord{
 		Version:    backupfmt.BackupRecordVersion,
 		Superseded: opt.Some(backupfmt.SupersededMark{Identity: dh, ByHistory: 3}),
+		Takeover:   backupfmt.TakeoverNone{},
 	})
 	if err != nil {
 		f.Fatal(err)
 	}
 	f.Add(markOnly)
+	h2ID := testHistoryID(f, 2)
+	dh2, err := ids.NewDatabaseHistory(dbID, 2, h2ID)
+	if err != nil {
+		f.Fatal(err)
+	}
+	start2Payload, err := backupfmt.EncodeLogItem(backupfmt.StartItem{
+		Version:   backupfmt.LogItemVersion,
+		ID:        testItemID(f, 2),
+		WrittenAt: 2,
+		Identity:  dh2,
+		Current:   backupfmt.HistoryRef{Index: 2, ID: h2ID},
+		Cut:       opt.Some(backupfmt.Cut{History: h1, Seq: 1, CommitID: testCommitID(f, "c1"), ToTime: 1}),
+	})
+	if err != nil {
+		f.Fatal(err)
+	}
+	start2Env, err := backupfmt.EncodeEnvelope(dbID, start2Payload)
+	if err != nil {
+		f.Fatal(err)
+	}
+	draft := backupfmt.TakeoverDraft{
+		URL:           `file dir="/b"`,
+		DestinationID: destID,
+		LastItemIndex: 1,
+		LastItemID:    st.ID,
+		HistoryID:     h2ID,
+		Summary: backupfmt.TakeoverSummary{
+			DatabaseID:            dbID,
+			PreviousHistoryNumber: 1,
+			HistoryNumber:         2,
+			HistoryID:             h2ID,
+			ParentHistoryNumber:   opt.Some(ids.HistoryNumber(1)),
+			SourceKind:            backupfmt.TakeoverSourceRestored,
+			CutTime:               opt.Some(backupfmt.UnixNanos(1)),
+			ShardCount:            10,
+			DiscardedFrom:         opt.Some(backupfmt.UnixNanos(1)),
+			DiscardedTo:           opt.Some(backupfmt.UnixNanos(2)),
+			UploadedBytes:         128,
+			ReusedBytes:           256,
+		},
+	}
+	for _, ts := range []backupfmt.TakeoverState{
+		backupfmt.TakeoverSending{Draft: draft},
+		backupfmt.TakeoverAsked{Draft: draft, Commit1ID: testCommitID(f, "c2"), StartBytes: start2Env},
+		backupfmt.TakeoverWon{Draft: draft, Commit1ID: testCommitID(f, "c2"), StartBytes: start2Env, Identity: dh2, Restored: true},
+	} {
+		tb, err := backupfmt.EncodeBackupRecord(backupfmt.BackupRecord{Version: backupfmt.BackupRecordVersion, Takeover: ts})
+		if err != nil {
+			f.Fatal(err)
+		}
+		f.Add(tb)
+	}
 	f.Add([]byte(nil))
 	f.Add([]byte{0xff})
 	f.Fuzz(func(t *testing.T, data []byte) {

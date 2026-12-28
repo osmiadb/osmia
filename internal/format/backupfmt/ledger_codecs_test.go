@@ -568,7 +568,8 @@ func TestLedgerCodecsRoundTrip(t *testing.T) {
 				SentItemIDs: []backupfmt.ItemID{items[1].ItemID(), items[0].ItemID()},
 			},
 		}},
-		Source: opt.Some(backupfmt.BackupSource{DatabaseID: dbID, Current: h2, Cut: cut}),
+		Source:   opt.Some(backupfmt.BackupSource{DestinationID: dest, DatabaseID: dbID, Current: h2, Cut: cut}),
+		Takeover: backupfmt.TakeoverNone{},
 	}
 	recBytes, err := backupfmt.EncodeBackupRecord(rec)
 	if err != nil {
@@ -1067,6 +1068,7 @@ func TestLedgerDecodeRejectsMissingAndInvalidFields(t *testing.T) {
 	markOnly := backupfmt.BackupRecord{
 		Version:    backupfmt.BackupRecordVersion,
 		Superseded: opt.Some(backupfmt.SupersededMark{Identity: testIdentity(t, dbID, 2, 1), ByHistory: 2}),
+		Takeover:   backupfmt.TakeoverNone{},
 	}
 	encMark, err := backupfmt.EncodeBackupRecord(markOnly)
 	if err != nil {
@@ -1083,8 +1085,85 @@ func TestLedgerDecodeRejectsMissingAndInvalidFields(t *testing.T) {
 		if _, err := backupfmt.EncodeBackupRecord(backupfmt.BackupRecord{
 			Version:    backupfmt.BackupRecordVersion,
 			Superseded: opt.Some(bad),
+			Takeover:   backupfmt.TakeoverNone{},
 		}); err == nil {
 			t.Errorf("EncodeBackupRecord accepted superseded mark with %s", name)
 		}
+	}
+	// BackupRecord takeover state validation and round-trip.
+	tStart := testIdentity(t, dbID, 2, 2)
+	tDraft := backupfmt.TakeoverDraft{
+		URL:           `file dir="/backup"`,
+		DestinationID: dest,
+		LastItemIndex: 1,
+		LastItemID:    testItemID(t, 1),
+		HistoryID:     tStart.HistoryID(),
+		Summary: backupfmt.TakeoverSummary{
+			DatabaseID:            dbID,
+			PreviousHistoryNumber: 1,
+			HistoryNumber:         2,
+			HistoryID:             tStart.HistoryID(),
+			ParentHistoryNumber:   opt.Some(ids.HistoryNumber(1)),
+			SourceKind:            backupfmt.TakeoverSourceRestored,
+			CutTime:               opt.Some(backupfmt.UnixNanos(10)),
+			ShardCount:            10,
+			UploadedBytes:         128,
+			ReusedBytes:           1024,
+		},
+	}
+	tStartPayload, err := backupfmt.EncodeLogItem(backupfmt.StartItem{
+		Version:   backupfmt.LogItemVersion,
+		ID:        testItemID(t, 2),
+		WrittenAt: 10,
+		Identity:  tStart,
+		Current:   backupfmt.HistoryRef{Index: 2, ID: tStart.HistoryID()},
+		Cut:       opt.Some(backupfmt.Cut{History: h1, Seq: 1, CommitID: testCommitID(t, "c1"), ToTime: 10}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tStartEnv, err := backupfmt.EncodeEnvelope(dbID, tStartPayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, st := range map[string]backupfmt.TakeoverState{
+		"sending": backupfmt.TakeoverSending{Draft: tDraft},
+		"asked":   backupfmt.TakeoverAsked{Draft: tDraft, Commit1ID: testCommitID(t, "c2"), StartBytes: tStartEnv},
+		"won":     backupfmt.TakeoverWon{Draft: tDraft, Commit1ID: testCommitID(t, "c2"), StartBytes: tStartEnv, Identity: tStart, Restored: true},
+	} {
+		rec := backupfmt.BackupRecord{Version: backupfmt.BackupRecordVersion, Takeover: st}
+		enc, err := backupfmt.EncodeBackupRecord(rec)
+		if err != nil {
+			t.Fatalf("EncodeBackupRecord(%s): %v", name, err)
+		}
+		got, err := backupfmt.DecodeBackupRecord(enc)
+		if err != nil || !reflect.DeepEqual(got, rec) {
+			t.Fatalf("DecodeBackupRecord(%s) = %#v, %v; want %#v", name, got, err, rec)
+		}
+	}
+	if _, err := backupfmt.EncodeBackupRecord(backupfmt.BackupRecord{Version: backupfmt.BackupRecordVersion}); err == nil {
+		t.Error("EncodeBackupRecord accepted nil Takeover")
+	}
+	if _, err := backupfmt.EncodeBackupRecord(backupfmt.BackupRecord{
+		Version:  backupfmt.BackupRecordVersion,
+		Takeover: backupfmt.TakeoverWon{Draft: tDraft, Commit1ID: testCommitID(t, "c2"), StartBytes: tStartEnv, Identity: tStart, Restored: false},
+	}); err == nil {
+		t.Error("EncodeBackupRecord accepted won restored mismatch")
+	}
+	if _, err := backupfmt.DecodeBackupRecord(marshal(&internalv1.BackupRecord{
+		Version:       1,
+		TakeoverState: &internalv1.TakeoverState{},
+	})); err == nil {
+		t.Error("DecodeBackupRecord accepted empty TakeoverState")
+	}
+	if _, err := backupfmt.DecodeBackupRecord(marshal(&internalv1.BackupRecord{
+		Version: 1,
+		Source: &internalv1.BackupSource{
+			DatabaseId: dbBytes[:],
+			Current:    &internalv1.LogHistory{Index: 1, Id: h1Bytes[:]},
+			Cut:        &internalv1.LogCut{History: &internalv1.LogHistory{Index: 1, Id: h1Bytes[:]}, Seq: 1, CommitId: cid[:], ToTimeUnixNano: new(int64(1))},
+		},
+	})); err == nil {
+		t.Error("DecodeBackupRecord accepted BackupSource without destination_id")
 	}
 }

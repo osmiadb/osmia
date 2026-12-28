@@ -31,10 +31,11 @@
 * 各コマンドの仕様は、次の節にある。
   * `osmia status`、`osmia upgrade-check`：[アップグレード](operations.ja.md#アップグレード)
   * `osmia restore`：[バックアップと復元](operations.ja.md#バックアップと復元)
+  * `osmia takeover`：[`osmia takeover`](#osmia-takeover)
   * `osmia clone`：[`osmia clone`](#osmia-clone)（`--from` にサーバーアドレスまたは停止中データディレクトリを取り、`--data-dir` に静止状態の新しいデータディレクトリを作る）
   * `osmia create-admin-token`：[最初の管理者](security.ja.md#最初の管理者)
 
-* バックアップからの任意時点への完全な復元は `osmia restore` で行い、`--backup-url` を経由せずに稼働中サーバーまたは停止中データディレクトリから静止状態（`background_paused = TRUE`）の独立インスタンスを丸ごと複製する用途には [`osmia clone`](#osmia-clone) を使う。稼働中のサーバーから定義・マイグレーションの記録・テーブルの行を空の DB へ論理的に写す用途、および一時復元・複製したインスタンスから特定のテナントだけを書き出して稼働中の DB へ上書き復元する用途には [`osmia export` と `osmia import`](#osmia-export-と-osmia-import) を使い、アドホックなクエリ結果の抽出には [`osmia sql --format json`](#osmia-sql) を使う。`osmia schema inspect` が出力するのは定義だけであり、行とイベントは出力しない。
+* バックアップからの任意時点への完全な復元は `osmia restore` で行い、復元したディレクトリで同じ送り先のバックアップを続けるには [`osmia takeover`](#osmia-takeover) を使う。`--backup-url` を経由せずに稼働中サーバーまたは停止中データディレクトリから静止状態（`background_paused = TRUE`）の独立インスタンスを丸ごと複製する用途には [`osmia clone`](#osmia-clone) を使う。稼働中のサーバーから定義・マイグレーションの記録・テーブルの行を空の DB へ論理的に写す用途、および一時復元・複製したインスタンスから特定のテナントだけを書き出して稼働中の DB へ上書き復元する用途には [`osmia export` と `osmia import`](#osmia-export-と-osmia-import) を使い、アドホックなクエリ結果の抽出には [`osmia sql --format json`](#osmia-sql) を使う。`osmia schema inspect` が出力するのは定義だけであり、行とイベントは出力しない。
 
 ### ファイルだけを使うコマンド
 
@@ -80,6 +81,8 @@
 ### ローカル操作コマンド共通
 
 一覧は [`defs/cli.txtpb`](../../defs/cli.txtpb)（`local_options`）にある。
+
+* [`osmia takeover`](#osmia-takeover) は、この一覧のオプションを取らない。同じ名前の `--data-dir` を、自分のフラグとして持つ。
 
 ## `osmia sql`
 
@@ -231,6 +234,82 @@ osmia clone --from ./osmia-data --data-dir ./osmia-investigate
 
 * `--from <値>` と `--data-dir <新しいディレクトリ>` を必須とする。`<新しいディレクトリ>` がすでに存在し空でない場合は、既存のデータを壊さないため終了コード `1` で失敗する。失敗した複製は起動可能なデータを `--data-dir` に残さない。
 * `--from` が `/` を含まない `<host>:<port>` 形式（ホストが空でなく、ポートが `1`〜`65535` の整数）の接続先アドレスであるかをローカルパス判定より先に検査し、該当する場合は[リモート操作コマンド共通](#リモート操作コマンド共通)の接続・TLS・`--token` オプションを使って接続し（`admin` ロールを要し、`--tenant` または `--fence-token` の指定は終了コード `3` のエラー）、稼働中のサーバーを止めずに全シャードの整合チェックポイントと追従 WAL を取得する。それに該当せず、`/`、`.`、`..` を含むか既存のディレクトリパスである場合はローカルパスとして扱い、コピー元でサーバーが起動していないこと（データディレクトリロックが取得できること）を確かめてオフライン複製する（`<host>:<port>` と同じ名前のローカルディレクトリを指定する場合は `./` を付ける）。どちらにも該当しない場合は終了コード `3` のエラーとする。
+
+## `osmia takeover`
+
+```sh
+osmia takeover --to s3://my-bucket/prod --data-dir /var/lib/osmia/data --dry-run
+osmia takeover --to s3://my-bucket/prod --data-dir /var/lib/osmia/data
+osmia takeover --to s3://my-bucket/prod --data-dir /var/lib/osmia/data --expected-history 1 --yes --format json
+```
+
+止まっているデータディレクトリを、バックアップの送り先の新しい現役にする。何が起きるか、何を捨てるか、途中で止まったときにどうなるかは、[引き継ぎ](operations.ja.md#引き継ぎ)にある。
+
+* **フラグ：**
+  * `--to <URL>`（必須）：バックアップの送り先。途中で止まった引き継ぎの続きでは、前と同じ送り先を指定する（[進み方と、やめ方](operations.ja.md#進み方とやめ方)）。
+  * `--data-dir <ディレクトリ>`（必須）：引き継ぐデータディレクトリ。
+  * `--expected-history <番号>`（`1` 以上の整数。`--yes` には必須）：確認の画面の `Current history` と比べる。違えば、何も書かずに終了コード `1` で断る。途中で止まった引き継ぎの続きと、終わった引き継ぎの再実行では、引き継ぐ前の番号と比べる。そのため、同じコマンドをそのまま繰り返せる。
+  * `--dry-run`：調べるだけで終わる。確認の画面と同じ内容を、結果として書く。送り先には何も書かない。データディレクトリの DB の中身、引き継ぎの状態、まだ送っていない WAL も変えない。途中で止まった引き継ぎがあるときも同じである。そのときの `Current history` と `previous_history_number` は、引き継ぐ前の番号である。いまの状態と、もう一度実行するとどうなるかも書く（`--format json` では `stderr` に書く）。
+  * `--yes`：確認を省略する。
+  * `--format <table|json>`（既定値 `table`）：結果の形式。
+* **フラグは、すべてコマンドラインだけで受け付ける。** `OSMIA_DATA_DIR`、`OSMIA_BACKUP_URL`、`OSMIA_FORMAT` などの環境変数からは読まない。別の用途で設定した値で、違う送り先やデータディレクトリを引き継がないためである。S3 の認証情報は、標準の設定から読む（[バックアップと復元](operations.ja.md#バックアップと復元)）。
+* 確認の画面、質問、進み具合は `stderr` に、結果は `stdout` に書く。
+* 確認の画面は、次の項目を示す。
+  * `Discarded in backup`：送り先にある変更のうち、捨てる範囲。なければ `nothing` とする。あれば、その始まりと終わりの時刻を示す。書き込みがない間も時刻は進むので、範囲の中に変更が少ししかないこともある。
+  * `Parent history`：親の歴史の番号と、切り口の時刻。切り口が、戻せない区間の中にあるときは、その時刻へは戻せないことも示す。
+  * `Base upload needed`：送る量と、送らずに使う量。
+
+```text
+# 1. 復元したディレクトリ
+Database:             019412a4-7c1b-7000-8000-112233445566
+Source directory:     restored directory (./osmia-recovered)
+Destination:          s3://my-bucket/prod
+Current history:      1
+Parent history:       1 (cut at 2026-12-28T14:00:00Z, 10 shards)
+New history:          2
+Discarded in backup:  nothing
+Base upload needed:   184 KiB across 10 shards (1.17 GiB reused from the parent base)
+NOTE:                 changes made in this directory after the restore are not checked, and become part of the new history.
+NOTE:                 writes that the current server has not sent, and writes that it accepts until it sees the takeover and stops, will be lost.
+Proceed with takeover from history 1 to history 2? [y/N]: y
+Uploading initial base for history 2: 184 KiB / 184 KiB (10/10 shards)... done
+Switching active history... done
+took over backup destination for database 019412a4-7c1b-7000-8000-112233445566 as history 2 (history id 7f3c21d0-9b6e-4a52-8c11-d2a0e4c5b617, parent history 1, cut at 2026-12-28T14:00:00Z)
+
+# 2. 写しとぶつかった本番のディレクトリ（変わるところだけ）
+Source directory:     existing database directory (/var/lib/osmia/data, currently history 1)
+Parent history:       1 (this directory's last confirmed backup, at 2026-12-28T14:10:05.004Z)
+New history:          2 (includes local state in this directory up to 2026-12-28T14:18:42.911Z)
+Discarded in backup:  everything after 2026-12-28T14:10:05.004Z, up to 2026-12-28T14:15:09.330Z
+WARNING:              discarded writes cannot be restored after the takeover, and the other writer will stop with exit code 3 when it sees the takeover.
+
+# 3. 切り口を持たないとき（変わるところだけ）
+Parent history:       none (this directory's last confirmed backup is no longer kept)
+Discarded in backup:  everything from 2026-12-14T14:20:00Z, up to 2026-12-28T14:15:09.330Z
+WARNING:              no time before this takeover can be restored afterwards.
+took over backup destination for database 019412a4-7c1b-7000-8000-112233445566 as history 2 (history id 7f3c21d0-9b6e-4a52-8c11-d2a0e4c5b617, no parent history; no time before this takeover can be restored)
+
+# 4. 送っている間に現役が記録を書き、やり直すとき（stderr）
+the current server closed old backups and took the next number of the log; starting again (try 2, 2026-12-28T15:20:11Z). To let the takeover finish, stop the current server
+the point of the parent history was closed in the meantime; going on without a parent history
+```
+
+`--format json` は、次の形の 1 行を書く。
+
+```json
+{"database_id":"019412a4-7c1b-7000-8000-112233445566","previous_history_number":1,"history_number":2,"history_id":"7f3c21d0-9b6e-4a52-8c11-d2a0e4c5b617","parent_history_number":1,"source_kind":"existing","cut_time":"2026-12-28T14:10:05.004Z","shard_count":10,"discarded_from":"2026-12-28T14:10:05.004Z","discarded_to":"2026-12-28T14:15:09.330Z","uploaded_bytes":113665638,"reused_bytes":1138166333,"dry_run":false}
+```
+
+* `source_kind` は、`"restored"`（復元したディレクトリ）か `"existing"`（本番だったディレクトリ）である。
+* 切り口を持たないときは、`parent_history_number` と `cut_time` を `null` とする。捨てるものがないときは、`discarded_from` と `discarded_to` を `null` とする。
+* `--dry-run` のときは、`history_id` を `null` とし、`uploaded_bytes` と `reused_bytes` を見込みの量とする。まだ歴史の ID を決めていないためである。切り替えの記録を送ることを手元に残した引き継ぎでは、`--dry-run` でも決まった ID を書く。
+
+| 結果 | 終了コード |
+| --- | --- |
+| 引き継ぎが終わった。途中で止まった引き継ぎの続きが終わったとき、終わった引き継ぎを最初の起動の前にもう一度実行したとき、`--dry-run` で引き継げると分かったときを含む | `0` |
+| 引き継がなかった。確認への `N`、`SIGINT` と `SIGTERM`、使用中または対象外の `--data-dir`、復元元や前に使った送り先との不一致、いまの歴史の不一致、続きでの `--to` の不一致、`--expected-history` の不一致、別のデータディレクトリの引き継ぎ、送り先に届かないとき、`--dry-run` で引き継げないと分かったときを含む | `1` |
+| 引き継いだかどうかが、まだ分からない。同じコマンドをもう一度実行する必要がある | `1` |
+| フラグか URL の誤り。必須のフラグがないとき、`--yes` に `--expected-history` がないとき、`--dry-run` と `--yes` を同時に指定したとき、標準入力が端末でないのに `--yes` も `--dry-run` もないときを含む | `3` |
 
 ## `osmia ready`
 
@@ -497,8 +576,8 @@ osmia version --format json
 
 ## 安全規則と終了コード
 
-* 影響が大きい対人操作（`osmia dlq redrive`、`osmia dlq delete`、`osmia import --tenant <型名>:<ID> --replace`、`osmia finalize`、`osmia cluster remove`）は、対象や影響内容を表示して確認プロンプトを求める。
-* `--dry-run` に対応するコマンド（`osmia dlq redrive`、`osmia dlq delete`、`osmia import --tenant <型名>:<ID> --replace`、`osmia auth sync`）は、事前検査と対象件数・内訳の表示だけを行い、実行せずに終了する（`osmia auth sync --dry-run` は `ExecuteCatalogTx` の `dry_run = true` で接続先カタログ上での成否まで検証する）。`osmia migrate up` の `--dry-run` は、接続先サーバーのスナップショットとインメモリ・オーバーレイ上で未適用ファイルを連続検証し、何も確定しない（[`osmia migrate up`](migrations.ja.md#osmia-migrate-up)）。
+* 影響が大きい対人操作（`osmia dlq redrive`、`osmia dlq delete`、`osmia import --tenant <型名>:<ID> --replace`、`osmia finalize`、`osmia cluster remove`、`osmia takeover`）は、対象や影響内容を表示して確認プロンプトを求める。
+* `--dry-run` に対応するコマンド（`osmia dlq redrive`、`osmia dlq delete`、`osmia import --tenant <型名>:<ID> --replace`、`osmia auth sync`、`osmia takeover`）は、事前検査と対象件数・内訳の表示だけを行い、実行せずに終了する（`osmia auth sync --dry-run` は `ExecuteCatalogTx` の `dry_run = true` で接続先カタログ上での成否まで検証する）。`osmia migrate up` の `--dry-run` は、接続先サーバーのスナップショットとインメモリ・オーバーレイ上で未適用ファイルを連続検証し、何も確定しない（[`osmia migrate up`](migrations.ja.md#osmia-migrate-up)）。
 * 非対話環境（スクリプトや CI）では確認プロンプトを自動で承認せずエラー終了する。確認を省略する場合は `--yes` を明示する。
 * 終了コードの一覧は [`defs/cli.txtpb`](../../defs/cli.txtpb)（`exit_codes`）にある。
 

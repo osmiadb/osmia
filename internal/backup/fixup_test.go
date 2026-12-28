@@ -881,8 +881,8 @@ func TestApplyPreStartFixupBatchSizeAt1000ActiveJobs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	activeLeases := make(map[tableShardLease]ids.LeaseEpoch)
-	muts, err := reconcileDataShardDMLJobs(m1, s1, metaJobSnapshot{
+	activeLeases := make(map[TableShardLease]ids.LeaseEpoch)
+	muts, err := reconcileDataShardDMLJobs(m1, s1, MetaJobSnapshot{
 		cutTime:     ids.EpochMicrosOf(tBase),
 		liveTables:  map[ids.ObjectID]bool{tblLive: true},
 		dmlReserved: map[ids.ObjectID]bool{},
@@ -910,7 +910,7 @@ func TestApplyPreStartFixupBatchSizeAt1000ActiveJobs(t *testing.T) {
 	if len(encodedEntry) >= maxBatchBytes {
 		t.Fatalf("fixup entry size %d bytes >= %d bytes", len(encodedEntry), maxBatchBytes)
 	}
-	if gotEp := activeLeases[tableShardLease{tableID: tblLive, shardID: s1}]; gotEp != numJobs {
+	if gotEp := activeLeases[TableShardLease{TableID: tblLive, ShardID: s1}]; gotEp != numJobs {
 		t.Fatalf("reconciled epoch = %d, want %d", gotEp, numJobs)
 	}
 

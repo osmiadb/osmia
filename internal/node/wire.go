@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/adjudicator"
+	"github.com/osmiadb/osmia/internal/backup"
 	"github.com/osmiadb/osmia/internal/commithistory"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/delivery"
@@ -99,7 +100,7 @@ func streamTimelineFor(o Options, up *uptime.Tracker, gate *stream.RewriteGate, 
 
 // startNode starts the node on the opened parts. It registers the tasks of
 // the node that need no leader, and starts the runs of the Journals.
-func startNode(cl clusterLog, walGate *gate.Gate, pool *kv.Pool, memory *memlimit.Budget, colCache *columnar.ChunkCache, shards []*shardUnit, ref *refkv.Store, up *uptime.Tracker, tu *tokenuse.Tracker, onEraseStamp, onReclaim *streamupkeep.EraseNotifier, durable bool, initialWALShards []ids.ShardID, termClk *termclock.Clock, initMap opt.Val[shardmap.Map], o Options) (*Node, error) {
+func startNode(cl clusterLog, walGate *gate.Gate, pool *kv.Pool, memory *memlimit.Budget, colCache *columnar.ChunkCache, shards []*shardUnit, ref *refkv.Store, up *uptime.Tracker, tu *tokenuse.Tracker, onEraseStamp, onReclaim *streamupkeep.EraseNotifier, durable bool, initialWALShards []ids.ShardID, termClk *termclock.Clock, initMap opt.Val[shardmap.Map], records *backup.RecordStore, o Options) (*Node, error) {
 	needsStartupCP := false
 	if durable {
 		var err error
@@ -145,6 +146,7 @@ func startNode(cl clusterLog, walGate *gate.Gate, pool *kv.Pool, memory *memlimi
 		stopCh:           make(chan struct{}),
 		termClock:        termClk,
 		dbID:             dbid.New(),
+		records:          records,
 		initialWALShards: initialWALShards,
 		o:                o,
 	}
@@ -493,6 +495,9 @@ func startNode(cl clusterLog, walGate *gate.Gate, pool *kv.Pool, memory *memlimi
 		ScheduleOverdue: consumerupkeep.ScheduleOverdue,
 		Backup:          func() metrics.Backup { return backupMetricsOf(n) },
 	})
+	if o.HoldForTakeover {
+		return n, nil
+	}
 	shipper, err := initBackupShipper(n, o)
 	if err != nil {
 		return nil, errors.Join(err, n.histPool.Close())
@@ -612,6 +617,7 @@ func (n *Node) server() sysview.Server {
 	if n.shipper != nil {
 		s.BackupStats = func() sysview.BackupStats { return backupSysviewStatsOf(n.shipper) }
 	}
+	s.DatabaseHistory = n.DatabaseHistory
 	s.DatabaseID = func() opt.Val[ids.DatabaseID] {
 		dh, ok := n.DatabaseHistory().Get()
 		if !ok {

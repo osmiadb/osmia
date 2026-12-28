@@ -16,6 +16,8 @@ views {
   columns { name: "backup_pending_wal_bytes" type: "UINT64" description: "The amount of WAL that the backup has not sent, in bytes" }
   columns { name: "backup_lag" type: "INTERVAL" nullable: true description: "The time since the backup destination was last known to have every commit, counted from completed backup commits. `NULL` when no backup is set" }
   columns { name: "database_id" type: "UUID" description: "The ID of this database instance" }
+  columns { name: "history_number" type: "UINT64" description: "The number of the current history of this database. It starts at 1, and each `osmia takeover` adds 1" }
+  columns { name: "history_id" type: "UUID" description: "The ID of the current history of this database" }
   columns { name: "backup_halt_reason" type: "STRING" nullable: true description: "Why backup shipping and cleanup stopped permanently: `'HISTORY_CONFLICT'`, `'DESTINATION_MISSING'`, or `'DESTINATION_IN_USE'`. `NULL` when no backup is set, shipping is healthy, or a transient failure is retrying" }
   columns { name: "backup_restorable_from" type: "TIMESTAMP" nullable: true description: "The oldest point in time currently restorable from the backup destination. `NULL` when no backup is set or before the first restorable backup commit" }
   columns { name: "backup_restorable_to" type: "TIMESTAMP" nullable: true description: "The latest cutoff time currently restorable from the backup destination. `NULL` when no backup is set or before the first restorable backup commit" }

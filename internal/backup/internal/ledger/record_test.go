@@ -81,8 +81,9 @@ func testSource(t *testing.T, db, hist, commit byte) backupfmt.BackupSource {
 	}
 	ref := backupfmt.HistoryRef{Index: 1, ID: historyID(t, hist)}
 	return backupfmt.BackupSource{
-		DatabaseID: dbID(t, db),
-		Current:    ref,
+		DestinationID: backupfmt.DestinationIDOf(itemID(t, db)),
+		DatabaseID:    dbID(t, db),
+		Current:       ref,
 		Cut: backupfmt.Cut{
 			History:  ref,
 			Seq:      1,
@@ -115,7 +116,8 @@ func testSeedRecord(t *testing.T) backupfmt.BackupRecord {
 		Current:   backupfmt.HistoryRef{Index: 1, ID: own.HistoryID()},
 	}
 	return backupfmt.BackupRecord{
-		Version: backupfmt.BackupRecordVersion,
+		Version:  backupfmt.BackupRecordVersion,
+		Takeover: backupfmt.TakeoverNone{},
 		Histories: []backupfmt.LocalHistory{
 			{
 				URL: "test://a",

@@ -441,11 +441,16 @@ func TestCreateAdminTokenWithoutBackupReclaimsClosedSegments(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				destID, err := backupfmt.ParseDestinationID(strings.Repeat("ab", backupfmt.DestinationIDSize))
+				if err != nil {
+					t.Fatal(err)
+				}
 				rs := backup.NewRecordStore(recordFile{fs: fsys, dir: dir})
 				if err := rs.Update(func(rec *backupfmt.BackupRecord) error {
 					rec.Source = opt.Some(backupfmt.BackupSource{
-						DatabaseID: dbID,
-						Current:    backupfmt.HistoryRef{Index: 1, ID: histID},
+						DestinationID: destID,
+						DatabaseID:    dbID,
+						Current:       backupfmt.HistoryRef{Index: 1, ID: histID},
 						Cut: backupfmt.Cut{
 							History:  backupfmt.HistoryRef{Index: 1, ID: histID},
 							Seq:      1,

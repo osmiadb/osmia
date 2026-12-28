@@ -114,6 +114,13 @@ commands {
   description: "Restore from a backup to any point in time"
 }
 commands {
+  name: "takeover"
+  kind: KIND_LOCAL
+  server_state: "Must be stopped"
+  no_common_options: true
+  description: "Make a data directory the current one at its backup destination"
+}
+commands {
   name: "clone"
   kind: KIND_LOCAL
   server_state: "Live server or stopped directory; writes into a new directory"

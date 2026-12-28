@@ -90,12 +90,13 @@ type Command struct {
 }
 
 type commandFields struct {
-	name        string
-	words       []string
-	arguments   []string
-	kind        CommandKind
-	serverState string
-	description string
+	name            string
+	words           []string
+	arguments       []string
+	kind            CommandKind
+	serverState     string
+	description     string
+	noCommonOptions bool
 }
 
 // Name returns the words of the command after "osmia", separated by one
@@ -119,9 +120,15 @@ func (c Command) ServerState() string { return c.f.serverState }
 // Description returns what the command does.
 func (c Command) Description() string { return c.f.description }
 
+// NoCommonOptions reports whether the command takes no common option.
+func (c Command) NoCommonOptions() bool { return c.f.noCommonOptions }
+
 // Options returns the common options that the command takes, in the order of
 // the list.
 func (c Command) Options() []Option {
+	if c.f.noCommonOptions {
+		return nil
+	}
 	var out []Option
 	for _, o := range Options() {
 		if (o.f.scope == OptionScopeRemote && c.f.kind == CommandKindRemote) || (o.f.scope == OptionScopeLocal && c.f.kind == CommandKindLocal) {
@@ -191,7 +198,7 @@ func (e ExitCode) Meaning() string { return e.f.meaning }
 
 // Commands returns every command, in the order of the list.
 func Commands() []Command {
-	return []Command{CommandSql, CommandMigrateUp, CommandMigrateStatus, CommandSchemaInspect, CommandJobs, CommandJobsWait, CommandDlqRedrive, CommandDlqDelete, CommandClusterAdd, CommandClusterRemove, CommandClusterTransferLeader, CommandClusterPinTenant, CommandClusterUnpinTenant, CommandClusterAddLearner, CommandClusterRemoveLearner, CommandFinalize, CommandStatus, CommandUpgradeCheck, CommandRestore, CommandClone, CommandCreateAdminToken, CommandMigrateDiff, CommandMigrateNew, CommandMigrateRebase, CommandMigrateValidate, CommandAuthKeygen, CommandAuthSync, CommandVersion, CommandReady, CommandHelp}
+	return []Command{CommandSql, CommandMigrateUp, CommandMigrateStatus, CommandSchemaInspect, CommandJobs, CommandJobsWait, CommandDlqRedrive, CommandDlqDelete, CommandClusterAdd, CommandClusterRemove, CommandClusterTransferLeader, CommandClusterPinTenant, CommandClusterUnpinTenant, CommandClusterAddLearner, CommandClusterRemoveLearner, CommandFinalize, CommandStatus, CommandUpgradeCheck, CommandRestore, CommandTakeover, CommandClone, CommandCreateAdminToken, CommandMigrateDiff, CommandMigrateNew, CommandMigrateRebase, CommandMigrateValidate, CommandAuthKeygen, CommandAuthSync, CommandVersion, CommandReady, CommandHelp}
 }
 
 // Options returns every common option, in the order of the list.
@@ -201,36 +208,37 @@ func Options() []Option {
 
 // The commands, in the order of the list.
 var (
-	CommandSql                   = Command{f: commandFields{name: "sql", words: []string{"sql"}, arguments: nil, kind: CommandKindRemote, serverState: "", description: "Run SQL interactively or non-interactively"}}
-	CommandMigrateUp             = Command{f: commandFields{name: "migrate up", words: []string{"migrate", "up"}, arguments: nil, kind: CommandKindRemote, serverState: "", description: "Apply the migrations that are not applied"}}
-	CommandMigrateStatus         = Command{f: commandFields{name: "migrate status", words: []string{"migrate", "status"}, arguments: nil, kind: CommandKindRemote, serverState: "", description: "Show the state of the migrations, and the drift of the definitions"}}
-	CommandSchemaInspect         = Command{f: commandFields{name: "schema inspect", words: []string{"schema", "inspect"}, arguments: nil, kind: CommandKindRemote, serverState: "", description: "Write the definitions of the DB in the form of a schema declaration"}}
-	CommandJobs                  = Command{f: commandFields{name: "jobs", words: []string{"jobs"}, arguments: nil, kind: CommandKindRemote, serverState: "", description: "List the jobs"}}
-	CommandJobsWait              = Command{f: commandFields{name: "jobs wait", words: []string{"jobs", "wait"}, arguments: []string{"<id>"}, kind: CommandKindRemote, serverState: "", description: "Wait for a job to complete, and show its progress"}}
-	CommandDlqRedrive            = Command{f: commandFields{name: "dlq redrive", words: []string{"dlq", "redrive"}, arguments: []string{"<consumer>"}, kind: CommandKindRemote, serverState: "", description: "Send the events of a DLQ again in parts, after a check of the target"}}
-	CommandDlqDelete             = Command{f: commandFields{name: "dlq delete", words: []string{"dlq", "delete"}, arguments: []string{"<consumer>"}, kind: CommandKindRemote, serverState: "", description: "Delete the events of a DLQ in parts, after a check of the target"}}
-	CommandClusterAdd            = Command{f: commandFields{name: "cluster add", words: []string{"cluster", "add"}, arguments: []string{"<node-id>", "<raft-address>"}, kind: CommandKindRemote, serverState: "", description: "Add a node to a high availability cluster"}}
-	CommandClusterRemove         = Command{f: commandFields{name: "cluster remove", words: []string{"cluster", "remove"}, arguments: []string{"<node-id>"}, kind: CommandKindRemote, serverState: "", description: "Remove a node from a high availability cluster"}}
-	CommandClusterTransferLeader = Command{f: commandFields{name: "cluster transfer-leader", words: []string{"cluster", "transfer-leader"}, arguments: []string{"<shard-id>", "<node-id>"}, kind: CommandKindRemote, serverState: "", description: "Transfer the leadership of the given shard to the given node"}}
-	CommandClusterPinTenant      = Command{f: commandFields{name: "cluster pin-tenant", words: []string{"cluster", "pin-tenant"}, arguments: []string{"<tenant-id>"}, kind: CommandKindRemote, serverState: "", description: "Isolate a tenant on a dedicated shard"}}
-	CommandClusterUnpinTenant    = Command{f: commandFields{name: "cluster unpin-tenant", words: []string{"cluster", "unpin-tenant"}, arguments: []string{"<tenant-id>"}, kind: CommandKindRemote, serverState: "", description: "Return a pinned tenant to the shared virtual bucket shards"}}
-	CommandClusterAddLearner     = Command{f: commandFields{name: "cluster add-learner", words: []string{"cluster", "add-learner"}, arguments: []string{"<shard-id>", "<node-id>"}, kind: CommandKindRemote, serverState: "", description: "Add a read-only learner replica of the given shard on the given node"}}
-	CommandClusterRemoveLearner  = Command{f: commandFields{name: "cluster remove-learner", words: []string{"cluster", "remove-learner"}, arguments: []string{"<shard-id>", "<node-id>"}, kind: CommandKindRemote, serverState: "", description: "Remove a read-only learner replica of the given shard from the given node"}}
-	CommandFinalize              = Command{f: commandFields{name: "finalize", words: []string{"finalize"}, arguments: nil, kind: CommandKindRemote, serverState: "", description: "Switch from the compatibility mode to the new disk format"}}
-	CommandStatus                = Command{f: commandFields{name: "status", words: []string{"status"}, arguments: nil, kind: CommandKindLocal, serverState: "Running or stopped", description: "Show the disk format, the finalize state, and the releases to which the data can go back"}}
-	CommandUpgradeCheck          = Command{f: commandFields{name: "upgrade-check", words: []string{"upgrade-check"}, arguments: nil, kind: CommandKindLocal, serverState: "Stopped (or a copy of the data)", description: "Check, without a change to the data, whether the data can move to a new binary"}}
-	CommandRestore               = Command{f: commandFields{name: "restore", words: []string{"restore"}, arguments: nil, kind: CommandKindLocal, serverState: "Restores into a new directory", description: "Restore from a backup to any point in time"}}
-	CommandClone                 = Command{f: commandFields{name: "clone", words: []string{"clone"}, arguments: nil, kind: CommandKindLocal, serverState: "Live server or stopped directory; writes into a new directory", description: "Clone an instance into a new directory with background work paused"}}
-	CommandCreateAdminToken      = Command{f: commandFields{name: "create-admin-token", words: []string{"create-admin-token"}, arguments: nil, kind: CommandKindLocal, serverState: "Must be stopped", description: "Issue a new `admin` token when the token is lost"}}
-	CommandMigrateDiff           = Command{f: commandFields{name: "migrate diff", words: []string{"migrate", "diff"}, arguments: []string{"<name>"}, kind: CommandKindFiles, serverState: "", description: "Write a migration file from the difference with the schema declaration"}}
-	CommandMigrateNew            = Command{f: commandFields{name: "migrate new", words: []string{"migrate", "new"}, arguments: []string{"<name>"}, kind: CommandKindFiles, serverState: "", description: "Make an empty file to write by hand"}}
-	CommandMigrateRebase         = Command{f: commandFields{name: "migrate rebase", words: []string{"migrate", "rebase"}, arguments: []string{"<version>..."}, kind: CommandKindFiles, serverState: "", description: "Give the files new versions, and move them to the end"}}
-	CommandMigrateValidate       = Command{f: commandFields{name: "migrate validate", words: []string{"migrate", "validate"}, arguments: nil, kind: CommandKindFiles, serverState: "", description: "Check that the files apply to an empty DB, and that the result is the same as the declaration"}}
-	CommandAuthKeygen            = Command{f: commandFields{name: "auth keygen", words: []string{"auth", "keygen"}, arguments: nil, kind: CommandKindBinary, serverState: "", description: "Generate a static token and its SHA-256 digest, or a fence token with `--fence`"}}
-	CommandAuthSync              = Command{f: commandFields{name: "auth sync", words: []string{"auth", "sync"}, arguments: nil, kind: CommandKindRemote, serverState: "", description: "Synchronize static tokens and external JWT issuers from auth.toml in one atomic catalog transaction"}}
-	CommandVersion               = Command{f: commandFields{name: "version", words: []string{"version"}, arguments: nil, kind: CommandKindBinary, serverState: "", description: "Show the version of the binary"}}
-	CommandReady                 = Command{f: commandFields{name: "ready", words: []string{"ready"}, arguments: nil, kind: CommandKindRemote, serverState: "", description: "Check whether the server is ready to accept requests"}}
-	CommandHelp                  = Command{f: commandFields{name: "help", words: []string{"help"}, arguments: nil, kind: CommandKindBinary, serverState: "", description: "Show the usage of the binary, or of the command that the words after it name"}}
+	CommandSql                   = Command{f: commandFields{name: "sql", words: []string{"sql"}, arguments: nil, kind: CommandKindRemote, serverState: "", description: "Run SQL interactively or non-interactively", noCommonOptions: false}}
+	CommandMigrateUp             = Command{f: commandFields{name: "migrate up", words: []string{"migrate", "up"}, arguments: nil, kind: CommandKindRemote, serverState: "", description: "Apply the migrations that are not applied", noCommonOptions: false}}
+	CommandMigrateStatus         = Command{f: commandFields{name: "migrate status", words: []string{"migrate", "status"}, arguments: nil, kind: CommandKindRemote, serverState: "", description: "Show the state of the migrations, and the drift of the definitions", noCommonOptions: false}}
+	CommandSchemaInspect         = Command{f: commandFields{name: "schema inspect", words: []string{"schema", "inspect"}, arguments: nil, kind: CommandKindRemote, serverState: "", description: "Write the definitions of the DB in the form of a schema declaration", noCommonOptions: false}}
+	CommandJobs                  = Command{f: commandFields{name: "jobs", words: []string{"jobs"}, arguments: nil, kind: CommandKindRemote, serverState: "", description: "List the jobs", noCommonOptions: false}}
+	CommandJobsWait              = Command{f: commandFields{name: "jobs wait", words: []string{"jobs", "wait"}, arguments: []string{"<id>"}, kind: CommandKindRemote, serverState: "", description: "Wait for a job to complete, and show its progress", noCommonOptions: false}}
+	CommandDlqRedrive            = Command{f: commandFields{name: "dlq redrive", words: []string{"dlq", "redrive"}, arguments: []string{"<consumer>"}, kind: CommandKindRemote, serverState: "", description: "Send the events of a DLQ again in parts, after a check of the target", noCommonOptions: false}}
+	CommandDlqDelete             = Command{f: commandFields{name: "dlq delete", words: []string{"dlq", "delete"}, arguments: []string{"<consumer>"}, kind: CommandKindRemote, serverState: "", description: "Delete the events of a DLQ in parts, after a check of the target", noCommonOptions: false}}
+	CommandClusterAdd            = Command{f: commandFields{name: "cluster add", words: []string{"cluster", "add"}, arguments: []string{"<node-id>", "<raft-address>"}, kind: CommandKindRemote, serverState: "", description: "Add a node to a high availability cluster", noCommonOptions: false}}
+	CommandClusterRemove         = Command{f: commandFields{name: "cluster remove", words: []string{"cluster", "remove"}, arguments: []string{"<node-id>"}, kind: CommandKindRemote, serverState: "", description: "Remove a node from a high availability cluster", noCommonOptions: false}}
+	CommandClusterTransferLeader = Command{f: commandFields{name: "cluster transfer-leader", words: []string{"cluster", "transfer-leader"}, arguments: []string{"<shard-id>", "<node-id>"}, kind: CommandKindRemote, serverState: "", description: "Transfer the leadership of the given shard to the given node", noCommonOptions: false}}
+	CommandClusterPinTenant      = Command{f: commandFields{name: "cluster pin-tenant", words: []string{"cluster", "pin-tenant"}, arguments: []string{"<tenant-id>"}, kind: CommandKindRemote, serverState: "", description: "Isolate a tenant on a dedicated shard", noCommonOptions: false}}
+	CommandClusterUnpinTenant    = Command{f: commandFields{name: "cluster unpin-tenant", words: []string{"cluster", "unpin-tenant"}, arguments: []string{"<tenant-id>"}, kind: CommandKindRemote, serverState: "", description: "Return a pinned tenant to the shared virtual bucket shards", noCommonOptions: false}}
+	CommandClusterAddLearner     = Command{f: commandFields{name: "cluster add-learner", words: []string{"cluster", "add-learner"}, arguments: []string{"<shard-id>", "<node-id>"}, kind: CommandKindRemote, serverState: "", description: "Add a read-only learner replica of the given shard on the given node", noCommonOptions: false}}
+	CommandClusterRemoveLearner  = Command{f: commandFields{name: "cluster remove-learner", words: []string{"cluster", "remove-learner"}, arguments: []string{"<shard-id>", "<node-id>"}, kind: CommandKindRemote, serverState: "", description: "Remove a read-only learner replica of the given shard from the given node", noCommonOptions: false}}
+	CommandFinalize              = Command{f: commandFields{name: "finalize", words: []string{"finalize"}, arguments: nil, kind: CommandKindRemote, serverState: "", description: "Switch from the compatibility mode to the new disk format", noCommonOptions: false}}
+	CommandStatus                = Command{f: commandFields{name: "status", words: []string{"status"}, arguments: nil, kind: CommandKindLocal, serverState: "Running or stopped", description: "Show the disk format, the finalize state, and the releases to which the data can go back", noCommonOptions: false}}
+	CommandUpgradeCheck          = Command{f: commandFields{name: "upgrade-check", words: []string{"upgrade-check"}, arguments: nil, kind: CommandKindLocal, serverState: "Stopped (or a copy of the data)", description: "Check, without a change to the data, whether the data can move to a new binary", noCommonOptions: false}}
+	CommandRestore               = Command{f: commandFields{name: "restore", words: []string{"restore"}, arguments: nil, kind: CommandKindLocal, serverState: "Restores into a new directory", description: "Restore from a backup to any point in time", noCommonOptions: false}}
+	CommandTakeover              = Command{f: commandFields{name: "takeover", words: []string{"takeover"}, arguments: nil, kind: CommandKindLocal, serverState: "Must be stopped", description: "Make a data directory the current one at its backup destination", noCommonOptions: true}}
+	CommandClone                 = Command{f: commandFields{name: "clone", words: []string{"clone"}, arguments: nil, kind: CommandKindLocal, serverState: "Live server or stopped directory; writes into a new directory", description: "Clone an instance into a new directory with background work paused", noCommonOptions: false}}
+	CommandCreateAdminToken      = Command{f: commandFields{name: "create-admin-token", words: []string{"create-admin-token"}, arguments: nil, kind: CommandKindLocal, serverState: "Must be stopped", description: "Issue a new `admin` token when the token is lost", noCommonOptions: false}}
+	CommandMigrateDiff           = Command{f: commandFields{name: "migrate diff", words: []string{"migrate", "diff"}, arguments: []string{"<name>"}, kind: CommandKindFiles, serverState: "", description: "Write a migration file from the difference with the schema declaration", noCommonOptions: false}}
+	CommandMigrateNew            = Command{f: commandFields{name: "migrate new", words: []string{"migrate", "new"}, arguments: []string{"<name>"}, kind: CommandKindFiles, serverState: "", description: "Make an empty file to write by hand", noCommonOptions: false}}
+	CommandMigrateRebase         = Command{f: commandFields{name: "migrate rebase", words: []string{"migrate", "rebase"}, arguments: []string{"<version>..."}, kind: CommandKindFiles, serverState: "", description: "Give the files new versions, and move them to the end", noCommonOptions: false}}
+	CommandMigrateValidate       = Command{f: commandFields{name: "migrate validate", words: []string{"migrate", "validate"}, arguments: nil, kind: CommandKindFiles, serverState: "", description: "Check that the files apply to an empty DB, and that the result is the same as the declaration", noCommonOptions: false}}
+	CommandAuthKeygen            = Command{f: commandFields{name: "auth keygen", words: []string{"auth", "keygen"}, arguments: nil, kind: CommandKindBinary, serverState: "", description: "Generate a static token and its SHA-256 digest, or a fence token with `--fence`", noCommonOptions: false}}
+	CommandAuthSync              = Command{f: commandFields{name: "auth sync", words: []string{"auth", "sync"}, arguments: nil, kind: CommandKindRemote, serverState: "", description: "Synchronize static tokens and external JWT issuers from auth.toml in one atomic catalog transaction", noCommonOptions: false}}
+	CommandVersion               = Command{f: commandFields{name: "version", words: []string{"version"}, arguments: nil, kind: CommandKindBinary, serverState: "", description: "Show the version of the binary", noCommonOptions: false}}
+	CommandReady                 = Command{f: commandFields{name: "ready", words: []string{"ready"}, arguments: nil, kind: CommandKindRemote, serverState: "", description: "Check whether the server is ready to accept requests", noCommonOptions: false}}
+	CommandHelp                  = Command{f: commandFields{name: "help", words: []string{"help"}, arguments: nil, kind: CommandKindBinary, serverState: "", description: "Show the usage of the binary, or of the command that the words after it name", noCommonOptions: false}}
 )
 
 // The common options, in the order of the list.

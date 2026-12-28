@@ -78,12 +78,15 @@ func (FixupRestore) fixupMode()         {}
 func (FixupRestoreQuiesced) fixupMode() {}
 func (FixupClone) fixupMode()           {}
 
-type tableShardLease struct {
-	tableID ids.ObjectID
-	shardID ids.ShardID
+// TableShardLease identifies a table-and-shard job lease entry (0x29).
+type TableShardLease struct {
+	TableID ids.ObjectID
+	ShardID ids.ShardID
 }
 
-type metaJobSnapshot struct {
+// MetaJobSnapshot holds the Meta table descriptors and cut time needed to
+// reconcile unfinished background jobs across Data Shards and Meta.
+type MetaJobSnapshot struct {
 	cutTime     ids.EpochMicros
 	liveTables  map[ids.ObjectID]bool
 	dmlReserved map[ids.ObjectID]bool
@@ -164,7 +167,7 @@ func ApplyPreStartFixup(
 	}
 
 	// Pass 1: reconcile Global and every Tenant Shard before writing Meta.
-	activeLeases := make(map[tableShardLease]ids.LeaseEpoch)
+	activeLeases := make(map[TableShardLease]ids.LeaseEpoch)
 	for i, sid := range ordered[1:] {
 		m, err := openShard(sid)
 		if err != nil {
@@ -317,10 +320,10 @@ func classifyMetaDMLJob(rec jobfmt.JobRecord, spec jobfmt.DMLJobSpec, liveTables
 	return tables, metaDMLPause, nil
 }
 
-func readMetaSnapshot(openShard func(ids.ShardID) (*statemachine.Machine, error)) (snap metaJobSnapshot, retErr error) {
+func readMetaSnapshot(openShard func(ids.ShardID) (*statemachine.Machine, error)) (snap MetaJobSnapshot, retErr error) {
 	mm, err := openShard(shardmap.MetaID)
 	if err != nil {
-		return metaJobSnapshot{}, err
+		return MetaJobSnapshot{}, err
 	}
 	defer func() {
 		retErr = errors.Join(retErr, mm.Close())
@@ -328,12 +331,19 @@ func readMetaSnapshot(openShard func(ids.ShardID) (*statemachine.Machine, error)
 
 	v, err := mm.Views().View()
 	if err != nil {
-		return metaJobSnapshot{}, fmt.Errorf("apply pre-start fixup: open meta view for descriptors: %w", err)
+		return MetaJobSnapshot{}, fmt.Errorf("apply pre-start fixup: open meta view for descriptors: %w", err)
 	}
 	defer func() {
 		retErr = errors.Join(retErr, v.Close())
 	}()
 
+	return ReadMetaJobSnapshot(v, ids.EpochMicrosOf(mm.LeaderTime()))
+}
+
+// ReadMetaJobSnapshot reads live table descriptors and DML reservations from v,
+// excluding reservations held by cross-tenant DML jobs that reference a
+// missing table and will be killed. Callers own closing v.
+func ReadMetaJobSnapshot(v *statemachine.View, cutTime ids.EpochMicros) (MetaJobSnapshot, error) {
 	liveTables := make(map[ids.ObjectID]bool)
 	reservedBy := make(map[ids.ObjectID]ids.JobID)
 	dmlReserved := make(map[ids.ObjectID]bool)
@@ -358,12 +368,12 @@ func readMetaSnapshot(openShard func(ids.ShardID) (*statemachine.Machine, error)
 		}
 		return nil
 	}); err != nil {
-		return metaJobSnapshot{}, err
+		return MetaJobSnapshot{}, err
 	}
 
 	jobs, err := scanMetaJobs(v)
 	if err != nil {
-		return metaJobSnapshot{}, err
+		return MetaJobSnapshot{}, err
 	}
 	for _, rec := range jobs {
 		spec, ok := rec.Spec.(jobfmt.DMLJobSpec)
@@ -372,7 +382,7 @@ func readMetaSnapshot(openShard func(ids.ShardID) (*statemachine.Machine, error)
 		}
 		tables, action, err := classifyMetaDMLJob(rec, spec, liveTables)
 		if err != nil {
-			return metaJobSnapshot{}, err
+			return MetaJobSnapshot{}, err
 		}
 		if action != metaDMLKill {
 			continue
@@ -384,8 +394,8 @@ func readMetaSnapshot(openShard func(ids.ShardID) (*statemachine.Machine, error)
 		}
 	}
 
-	return metaJobSnapshot{
-		cutTime:     ids.EpochMicrosOf(mm.LeaderTime()),
+	return MetaJobSnapshot{
+		cutTime:     cutTime,
 		liveTables:  liveTables,
 		dmlReserved: dmlReserved,
 	}, nil
@@ -402,8 +412,8 @@ type scannedActiveDML struct {
 func reconcileDataShardDMLJobs(
 	m *statemachine.Machine,
 	sid ids.ShardID,
-	metaSnap metaJobSnapshot,
-	activeLeases map[tableShardLease]ids.LeaseEpoch,
+	metaSnap MetaJobSnapshot,
+	activeLeases map[TableShardLease]ids.LeaseEpoch,
 ) (muts []logentry.Mutation, retErr error) {
 	v, err := m.Views().View()
 	if err != nil {
@@ -412,6 +422,21 @@ func reconcileDataShardDMLJobs(
 	defer func() {
 		retErr = errors.Join(retErr, v.Close())
 	}()
+
+	return PlanDataShardJobFixup(v, sid, metaSnap, activeLeases)
+}
+
+// PlanDataShardJobFixup computes the mutations that kill orphaned or skewed
+// active DML jobs and pause surviving RUNNING/FAILED DML jobs on one Data
+// Shard view, recording surviving job lease epochs in activeLeases. Callers
+// own closing v.
+func PlanDataShardJobFixup(
+	v *statemachine.View,
+	sid ids.ShardID,
+	metaSnap MetaJobSnapshot,
+	activeLeases map[TableShardLease]ids.LeaseEpoch,
+) ([]logentry.Mutation, error) {
+	var muts []logentry.Mutation
 
 	isGlobal := sid == shardmap.GlobalID
 	var toKill []scannedActiveDML
@@ -516,7 +541,7 @@ func reconcileDataShardDMLJobs(
 	// FAILED transition to PAUSED (clearing failure fields via StatusPaused).
 	for _, entry := range surviving {
 		for _, tableID := range entry.tables {
-			lk := tableShardLease{tableID: tableID, shardID: sid}
+			lk := TableShardLease{TableID: tableID, ShardID: sid}
 			activeLeases[lk] = max(activeLeases[lk], entry.epoch)
 		}
 		rec := entry.rec
@@ -537,7 +562,7 @@ func reconcileDataShardDMLJobs(
 	return muts, nil
 }
 
-func shouldKillDataShardDML(tables []ids.ObjectID, metaSnap metaJobSnapshot) bool {
+func shouldKillDataShardDML(tables []ids.ObjectID, metaSnap MetaJobSnapshot) bool {
 	for _, tid := range tables {
 		if !metaSnap.liveTables[tid] || metaSnap.dmlReserved[tid] {
 			return true
@@ -609,8 +634,8 @@ func buildQuiescedControlPut(meta *statemachine.Machine, pausedAt ids.EpochMicro
 
 func reconcileMetaJobsAndLeases(
 	meta *statemachine.Machine,
-	metaSnap metaJobSnapshot,
-	activeLeases map[tableShardLease]ids.LeaseEpoch,
+	metaSnap MetaJobSnapshot,
+	activeLeases map[TableShardLease]ids.LeaseEpoch,
 ) (muts []logentry.Mutation, retErr error) {
 	v, err := meta.Views().View()
 	if err != nil {
@@ -619,6 +644,20 @@ func reconcileMetaJobsAndLeases(
 	defer func() {
 		retErr = errors.Join(retErr, v.Close())
 	}()
+
+	return PlanMetaJobFixup(v, metaSnap, activeLeases)
+}
+
+// PlanMetaJobFixup computes the Meta mutations that pause unfinished 0x06 jobs
+// (updating matching 0x08 PendingDDL and DMLReservation headers), kill
+// cross-tenant DML jobs referencing missing tables, and reconcile 0x29
+// table_job_lease entries to activeLeases. Callers own closing v.
+func PlanMetaJobFixup(
+	v *statemachine.View,
+	metaSnap MetaJobSnapshot,
+	activeLeases map[TableShardLease]ids.LeaseEpoch,
+) ([]logentry.Mutation, error) {
+	var muts []logentry.Mutation
 
 	jobs, err := scanMetaJobs(v)
 	if err != nil {
@@ -777,9 +816,9 @@ func reconcileMetaJobsAndLeases(
 	return muts, nil
 }
 
-func reconcileTableJobLeases(v *statemachine.View, activeLeases map[tableShardLease]ids.LeaseEpoch) ([]logentry.Mutation, error) {
+func reconcileTableJobLeases(v *statemachine.View, activeLeases map[TableShardLease]ids.LeaseEpoch) ([]logentry.Mutation, error) {
 	var muts []logentry.Mutation
-	seen := make(map[tableShardLease]bool, len(activeLeases))
+	seen := make(map[TableShardLease]bool, len(activeLeases))
 	if err := v.Scan(keys.TableJobLease.Tag(), keys.TableJobLease.End(), func(key, value []byte) error {
 		tableID, sid, kerr := keyspace.DecodeTableJobLeaseKey(key)
 		if kerr != nil {
@@ -789,7 +828,7 @@ func reconcileTableJobLeases(v *statemachine.View, activeLeases map[tableShardLe
 		if verr != nil {
 			return fmt.Errorf("apply pre-start fixup: %w", verr)
 		}
-		lk := tableShardLease{tableID: tableID, shardID: sid}
+		lk := TableShardLease{TableID: tableID, ShardID: sid}
 		wantEpoch, ok := activeLeases[lk]
 		if !ok {
 			muts = append(muts, logentry.TableDelete{Key: bytes.Clone(key)})
@@ -808,11 +847,11 @@ func reconcileTableJobLeases(v *statemachine.View, activeLeases map[tableShardLe
 		return nil, err
 	}
 
-	keysToInsert := slices.SortedFunc(maps.Keys(activeLeases), func(a, b tableShardLease) int {
-		if c := cmp.Compare(a.tableID, b.tableID); c != 0 {
+	keysToInsert := slices.SortedFunc(maps.Keys(activeLeases), func(a, b TableShardLease) int {
+		if c := cmp.Compare(a.TableID, b.TableID); c != 0 {
 			return c
 		}
-		return shardmap.CompareDataShardIDs(a.shardID, b.shardID)
+		return shardmap.CompareDataShardIDs(a.ShardID, b.ShardID)
 	})
 	for _, lk := range keysToInsert {
 		if seen[lk] {
@@ -823,7 +862,7 @@ func reconcileTableJobLeases(v *statemachine.View, activeLeases map[tableShardLe
 			return nil, fmt.Errorf("apply pre-start fixup: %w", err)
 		}
 		muts = append(muts, logentry.TablePut{
-			Key:   keyspace.TableJobLeaseKey(lk.tableID, lk.shardID),
+			Key:   keyspace.TableJobLeaseKey(lk.TableID, lk.ShardID),
 			Value: encoded,
 		})
 	}

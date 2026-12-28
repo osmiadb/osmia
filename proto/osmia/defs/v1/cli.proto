@@ -25,7 +25,8 @@ message CliCommand {
     // remote common options.
     KIND_REMOTE = 1;
     // The command works on a data directory with the storage engine of the
-    // binary. It takes the local common options.
+    // binary. It takes the local common options, unless no_common_options is
+    // set.
     KIND_LOCAL = 2;
     // The command touches only files. It takes no common option.
     KIND_FILES = 3;
@@ -46,6 +47,10 @@ message CliCommand {
   string server_state = 4;
   // What the command does.
   string description = 5;
+  // The command takes no common option. A flag of it can have the name of a
+  // common option. The command reads that flag only from the command line, and
+  // the default of the common option does not apply to it.
+  bool no_common_options = 6;
 }
 
 // CliOption is one option that every command of a kind takes.

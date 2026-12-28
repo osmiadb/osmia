@@ -167,11 +167,40 @@ func (e *OtherBranchError) Error() string {
 	).String()
 }
 
+// OtherWriterKind classifies why a history conflict occurred.
+type OtherWriterKind uint8
+
+const (
+	// OtherWriterAdvanced indicates that another writer took a log or commit
+	// position ahead of this data directory.
+	OtherWriterAdvanced OtherWriterKind = iota
+	// OtherWriterClosed indicates that retention closed a commit required by
+	// this data directory.
+	OtherWriterClosed
+)
+
 // OtherWriterError reports that another writer left an unexpected commit or log
 // item for this history, or closed a commit made by this process.
-type OtherWriterError struct{ msg string }
+type OtherWriterError struct {
+	Kind OtherWriterKind
+	msg  string
+}
 
 func (e *OtherWriterError) Error() string { return e.msg }
+
+// RestoredSourceError reports that a restored data directory started at its
+// source backup destination before taking it over, while the destination's
+// current history still matches the restored history.
+type RestoredSourceError struct {
+	DestinationID backupfmt.DestinationID
+	DatabaseID    ids.DatabaseID
+	History       backupfmt.HistoryRef
+}
+
+func (e *RestoredSourceError) Error() string {
+	return dberr.Sprintf("restored data directory has not taken over destination database %s history %d",
+		dberr.IdentOf(e.DatabaseID), e.History.Index).String()
+}
 
 // LostError reports a destination that no longer holds the log or commits that
 // this data directory wrote.
@@ -208,6 +237,7 @@ type knowledge struct {
 	probed        bool
 	pendingCloses []backupfmt.CloseItem
 	newDest       bool
+	startedOwnLog bool
 }
 
 func (k *knowledge) cur() (backupfmt.LocalHistory, bool) {
@@ -350,12 +380,17 @@ func (l *Ledger) save(next knowledge) error {
 		return errors.New("save backup ledger: active destination has no known log item")
 	}
 	entry := cloneLocalHistory(cur)
+	clearSource := next.startedOwnLog
 	if err := l.records.Update(func(rec *backupfmt.BackupRecord) error {
 		placeKnownLog(rec, entry, kl)
+		if clearSource {
+			rec.Source = opt.None[backupfmt.BackupSource]()
+		}
 		return nil
 	}); err != nil {
 		return err
 	}
+	next.startedOwnLog = false
 	next.setCur(entry)
 	l.knowledge, l.saved = next, next
 	return nil
@@ -620,6 +655,16 @@ func (l *Ledger) choose(ctx context.Context, own ids.DatabaseHistory) error {
 			if taken, err := l.takeStart(rec, firstItem, own); taken || err != nil {
 				return err
 			}
+			if src, hasSrc := rec.Source.Get(); hasSrc && backupfmt.DestinationIDOf(firstItem.Item.ItemID()) == src.DestinationID {
+				lastItem, lerr := lastItemFrom(ctx, l.store, firstItem)
+				if lerr == nil && lastItem.Item.ItemIdentity().DatabaseID() == src.DatabaseID && lastItem.Item.ItemCurrent() == src.Current {
+					return &RestoredSourceError{
+						DestinationID: src.DestinationID,
+						DatabaseID:    src.DatabaseID,
+						History:       src.Current,
+					}
+				}
+			}
 		}
 		return l.classifyDestination(ctx, firstItem, own)
 	}
@@ -686,6 +731,7 @@ func (l *Ledger) takeStart(rec backupfmt.BackupRecord, first backupfmt.KnownItem
 		LastItem:      first,
 	}
 	l.activate(h)
+	l.startedOwnLog = true
 	if slices.ContainsFunc(rec.Histories, func(other backupfmt.LocalHistory) bool {
 		_, isKnown := other.State.(backupfmt.KnownLog)
 		return isKnown
@@ -920,15 +966,13 @@ var probeContent = []byte("this object shows whether the destination refuses to 
 // Only the answer ErrAlreadyExists shows that. After any other answer the next
 // Boot probes again, also when both creates made the object: the place can have
 // been emptied between them.
-func (l *Ledger) probe(ctx context.Context) error {
-	if l.probed {
-		return nil
-	}
+// ProbeConditionalCreate verifies that store refuses to create an object that
+// already exists using create-check. Only ErrAlreadyExists confirms support.
+func ProbeConditionalCreate(ctx context.Context, store objstore.Store) error {
 	// The first create can make the object. The second one finds it.
 	for range 2 {
-		err := l.store.PutExclusive(ctx, backupfmt.CreateCheckKey(), probeContent)
+		err := store.PutExclusive(ctx, backupfmt.CreateCheckKey(), probeContent)
 		if errors.Is(err, objstore.ErrAlreadyExists) {
-			l.probed = true
 			return nil
 		}
 		if err != nil {
@@ -936,6 +980,17 @@ func (l *Ledger) probe(ctx context.Context) error {
 		}
 	}
 	return objstore.ErrConditionalCreateUnsupported
+}
+
+func (l *Ledger) probe(ctx context.Context) error {
+	if l.probed {
+		return nil
+	}
+	if err := ProbeConditionalCreate(ctx, l.store); err != nil {
+		return err
+	}
+	l.probed = true
+	return nil
 }
 
 // findLast settles any late commit sent for the number after LastCommit and
@@ -946,7 +1001,7 @@ func (l *Ledger) findLast(ctx context.Context) error {
 		if floor, hasFloor := known.Item.ItemFloor().Get(); hasFloor {
 			place := backupfmt.Place{History: known.Item.ItemCurrent().Index, Seq: 1}
 			if place.Before(floor.Closed) {
-				return &OtherWriterError{msg: "backup destination log closed commit 1"}
+				return &OtherWriterError{Kind: OtherWriterClosed, msg: "backup destination log closed commit 1"}
 			}
 		}
 	}
@@ -982,7 +1037,7 @@ func (l *Ledger) findLast(ctx context.Context) error {
 	if floor, hasFloor := known.Item.ItemFloor().Get(); hasFloor {
 		place := backupfmt.Place{History: known.Item.ItemCurrent().Index, Seq: lc.Seq}
 		if place.Before(floor.Closed) {
-			return &OtherWriterError{msg: fmt.Sprintf("backup destination log closed commit %d", lc.Seq)}
+			return &OtherWriterError{Kind: OtherWriterClosed, msg: fmt.Sprintf("backup destination log closed commit %d", lc.Seq)}
 		}
 	}
 	lastOpt, err := l.read(ctx, lc.Seq)
@@ -1319,7 +1374,7 @@ func (l *Ledger) look(ctx context.Context) error {
 		if floor, hasFloor := updated.Item.ItemFloor().Get(); hasFloor {
 			place := backupfmt.Place{History: updated.Item.ItemCurrent().Index, Seq: made}
 			if place.Before(floor.Closed) {
-				return &OtherWriterError{msg: fmt.Sprintf("backup destination log closed commit %d made by this server", made)}
+				return &OtherWriterError{Kind: OtherWriterClosed, msg: fmt.Sprintf("backup destination log closed commit %d made by this server", made)}
 			}
 		}
 		l.proved = opt.Some(made)

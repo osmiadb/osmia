@@ -73,6 +73,56 @@ func (LogKind) EnumDescriptor() ([]byte, []int) {
 	return file_internal_v1_backup_proto_rawDescGZIP(), []int{0}
 }
 
+// TakeoverSourceKind classifies the data directory running a takeover.
+type TakeoverSourceKind int32
+
+const (
+	TakeoverSourceKind_TAKEOVER_SOURCE_KIND_UNSPECIFIED TakeoverSourceKind = 0
+	TakeoverSourceKind_TAKEOVER_SOURCE_KIND_RESTORED    TakeoverSourceKind = 1
+	TakeoverSourceKind_TAKEOVER_SOURCE_KIND_EXISTING    TakeoverSourceKind = 2
+)
+
+// Enum value maps for TakeoverSourceKind.
+var (
+	TakeoverSourceKind_name = map[int32]string{
+		0: "TAKEOVER_SOURCE_KIND_UNSPECIFIED",
+		1: "TAKEOVER_SOURCE_KIND_RESTORED",
+		2: "TAKEOVER_SOURCE_KIND_EXISTING",
+	}
+	TakeoverSourceKind_value = map[string]int32{
+		"TAKEOVER_SOURCE_KIND_UNSPECIFIED": 0,
+		"TAKEOVER_SOURCE_KIND_RESTORED":    1,
+		"TAKEOVER_SOURCE_KIND_EXISTING":    2,
+	}
+)
+
+func (x TakeoverSourceKind) Enum() *TakeoverSourceKind {
+	p := new(TakeoverSourceKind)
+	*p = x
+	return p
+}
+
+func (x TakeoverSourceKind) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (TakeoverSourceKind) Descriptor() protoreflect.EnumDescriptor {
+	return file_internal_v1_backup_proto_enumTypes[1].Descriptor()
+}
+
+func (TakeoverSourceKind) Type() protoreflect.EnumType {
+	return &file_internal_v1_backup_proto_enumTypes[1]
+}
+
+func (x TakeoverSourceKind) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use TakeoverSourceKind.Descriptor instead.
+func (TakeoverSourceKind) EnumDescriptor() ([]byte, []int) {
+	return file_internal_v1_backup_proto_rawDescGZIP(), []int{1}
+}
+
 // BaseFile describes one content-addressed file referenced by a BaseManifest.
 type BaseFile struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -1315,7 +1365,10 @@ type BackupRecord struct {
 	Version uint32 `protobuf:"varint,4,opt,name=version,proto3" json:"version,omitempty"`
 	// The newer history that this data directory saw for its identity.
 	// Skip: an old binary never reads a BackupRecord written with superseded.
-	Superseded    *SupersededMark `protobuf:"bytes,5,opt,name=superseded,proto3" json:"superseded,omitempty"`
+	Superseded *SupersededMark `protobuf:"bytes,5,opt,name=superseded,proto3" json:"superseded,omitempty"`
+	// The state of an unfinished or won takeover.
+	// Skip: an old binary never reads a BackupRecord written with takeover_state.
+	TakeoverState *TakeoverState `protobuf:"bytes,6,opt,name=takeover_state,json=takeoverState,proto3" json:"takeover_state,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1374,6 +1427,13 @@ func (x *BackupRecord) GetVersion() uint32 {
 func (x *BackupRecord) GetSuperseded() *SupersededMark {
 	if x != nil {
 		return x.Superseded
+	}
+	return nil
+}
+
+func (x *BackupRecord) GetTakeoverState() *TakeoverState {
+	if x != nil {
+		return x.TakeoverState
 	}
 	return nil
 }
@@ -1453,8 +1513,12 @@ type BackupSource struct {
 	state      protoimpl.MessageState `protogen:"open.v1"`
 	DatabaseId []byte                 `protobuf:"bytes,1,opt,name=database_id,json=databaseId,proto3" json:"database_id,omitempty"`
 	// The history that was current. The point can be in one before it.
-	Current       *LogHistory `protobuf:"bytes,2,opt,name=current,proto3" json:"current,omitempty"`
-	Cut           *LogCut     `protobuf:"bytes,3,opt,name=cut,proto3" json:"cut,omitempty"`
+	Current *LogHistory `protobuf:"bytes,2,opt,name=current,proto3" json:"current,omitempty"`
+	Cut     *LogCut     `protobuf:"bytes,3,opt,name=cut,proto3" json:"cut,omitempty"`
+	// The 16-byte ID of log item 1 of the destination from which the directory
+	// was restored.
+	// Skip: an old binary never reads a BackupRecord written with destination_id.
+	DestinationId []byte `protobuf:"bytes,4,opt,name=destination_id,json=destinationId,proto3" json:"destination_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1510,6 +1574,545 @@ func (x *BackupSource) GetCut() *LogCut {
 	return nil
 }
 
+func (x *BackupSource) GetDestinationId() []byte {
+	if x != nil {
+		return x.DestinationId
+	}
+	return nil
+}
+
+// TakeoverSummary holds the fields displayed for a completed or active
+// takeover.
+type TakeoverSummary struct {
+	state                 protoimpl.MessageState `protogen:"open.v1"`
+	DatabaseId            []byte                 `protobuf:"bytes,1,opt,name=database_id,json=databaseId,proto3" json:"database_id,omitempty"`
+	PreviousHistoryNumber uint64                 `protobuf:"varint,2,opt,name=previous_history_number,json=previousHistoryNumber,proto3" json:"previous_history_number,omitempty"`
+	HistoryNumber         uint64                 `protobuf:"varint,3,opt,name=history_number,json=historyNumber,proto3" json:"history_number,omitempty"`
+	HistoryId             []byte                 `protobuf:"bytes,4,opt,name=history_id,json=historyId,proto3" json:"history_id,omitempty"`
+	ParentHistoryNumber   *uint64                `protobuf:"varint,5,opt,name=parent_history_number,json=parentHistoryNumber,proto3,oneof" json:"parent_history_number,omitempty"`
+	SourceKind            TakeoverSourceKind     `protobuf:"varint,6,opt,name=source_kind,json=sourceKind,proto3,enum=internal.v1.TakeoverSourceKind" json:"source_kind,omitempty"`
+	CutTimeUnixNano       *int64                 `protobuf:"varint,7,opt,name=cut_time_unix_nano,json=cutTimeUnixNano,proto3,oneof" json:"cut_time_unix_nano,omitempty"`
+	ShardCount            uint64                 `protobuf:"varint,8,opt,name=shard_count,json=shardCount,proto3" json:"shard_count,omitempty"`
+	DiscardedFromUnixNano *int64                 `protobuf:"varint,9,opt,name=discarded_from_unix_nano,json=discardedFromUnixNano,proto3,oneof" json:"discarded_from_unix_nano,omitempty"`
+	DiscardedToUnixNano   *int64                 `protobuf:"varint,10,opt,name=discarded_to_unix_nano,json=discardedToUnixNano,proto3,oneof" json:"discarded_to_unix_nano,omitempty"`
+	UploadedBytes         uint64                 `protobuf:"varint,11,opt,name=uploaded_bytes,json=uploadedBytes,proto3" json:"uploaded_bytes,omitempty"`
+	ReusedBytes           uint64                 `protobuf:"varint,12,opt,name=reused_bytes,json=reusedBytes,proto3" json:"reused_bytes,omitempty"`
+	CutClosedInMeantime   bool                   `protobuf:"varint,13,opt,name=cut_closed_in_meantime,json=cutClosedInMeantime,proto3" json:"cut_closed_in_meantime,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
+}
+
+func (x *TakeoverSummary) Reset() {
+	*x = TakeoverSummary{}
+	mi := &file_internal_v1_backup_proto_msgTypes[17]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TakeoverSummary) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TakeoverSummary) ProtoMessage() {}
+
+func (x *TakeoverSummary) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_v1_backup_proto_msgTypes[17]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TakeoverSummary.ProtoReflect.Descriptor instead.
+func (*TakeoverSummary) Descriptor() ([]byte, []int) {
+	return file_internal_v1_backup_proto_rawDescGZIP(), []int{17}
+}
+
+func (x *TakeoverSummary) GetDatabaseId() []byte {
+	if x != nil {
+		return x.DatabaseId
+	}
+	return nil
+}
+
+func (x *TakeoverSummary) GetPreviousHistoryNumber() uint64 {
+	if x != nil {
+		return x.PreviousHistoryNumber
+	}
+	return 0
+}
+
+func (x *TakeoverSummary) GetHistoryNumber() uint64 {
+	if x != nil {
+		return x.HistoryNumber
+	}
+	return 0
+}
+
+func (x *TakeoverSummary) GetHistoryId() []byte {
+	if x != nil {
+		return x.HistoryId
+	}
+	return nil
+}
+
+func (x *TakeoverSummary) GetParentHistoryNumber() uint64 {
+	if x != nil && x.ParentHistoryNumber != nil {
+		return *x.ParentHistoryNumber
+	}
+	return 0
+}
+
+func (x *TakeoverSummary) GetSourceKind() TakeoverSourceKind {
+	if x != nil {
+		return x.SourceKind
+	}
+	return TakeoverSourceKind_TAKEOVER_SOURCE_KIND_UNSPECIFIED
+}
+
+func (x *TakeoverSummary) GetCutTimeUnixNano() int64 {
+	if x != nil && x.CutTimeUnixNano != nil {
+		return *x.CutTimeUnixNano
+	}
+	return 0
+}
+
+func (x *TakeoverSummary) GetShardCount() uint64 {
+	if x != nil {
+		return x.ShardCount
+	}
+	return 0
+}
+
+func (x *TakeoverSummary) GetDiscardedFromUnixNano() int64 {
+	if x != nil && x.DiscardedFromUnixNano != nil {
+		return *x.DiscardedFromUnixNano
+	}
+	return 0
+}
+
+func (x *TakeoverSummary) GetDiscardedToUnixNano() int64 {
+	if x != nil && x.DiscardedToUnixNano != nil {
+		return *x.DiscardedToUnixNano
+	}
+	return 0
+}
+
+func (x *TakeoverSummary) GetUploadedBytes() uint64 {
+	if x != nil {
+		return x.UploadedBytes
+	}
+	return 0
+}
+
+func (x *TakeoverSummary) GetReusedBytes() uint64 {
+	if x != nil {
+		return x.ReusedBytes
+	}
+	return 0
+}
+
+func (x *TakeoverSummary) GetCutClosedInMeantime() bool {
+	if x != nil {
+		return x.CutClosedInMeantime
+	}
+	return false
+}
+
+// TakeoverDraft holds the destination and history metadata shared across all
+// non-none takeover states. It is kept outside LocalHistory until the first
+// start after a won takeover.
+type TakeoverDraft struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The canonical objstore.Name of the destination.
+	Url           string           `protobuf:"bytes,1,opt,name=url,proto3" json:"url,omitempty"`
+	DestinationId []byte           `protobuf:"bytes,2,opt,name=destination_id,json=destinationId,proto3" json:"destination_id,omitempty"`
+	LastItemIndex uint64           `protobuf:"varint,3,opt,name=last_item_index,json=lastItemIndex,proto3" json:"last_item_index,omitempty"`
+	LastItemId    []byte           `protobuf:"bytes,4,opt,name=last_item_id,json=lastItemId,proto3" json:"last_item_id,omitempty"`
+	HistoryId     []byte           `protobuf:"bytes,5,opt,name=history_id,json=historyId,proto3" json:"history_id,omitempty"`
+	Summary       *TakeoverSummary `protobuf:"bytes,6,opt,name=summary,proto3" json:"summary,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TakeoverDraft) Reset() {
+	*x = TakeoverDraft{}
+	mi := &file_internal_v1_backup_proto_msgTypes[18]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TakeoverDraft) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TakeoverDraft) ProtoMessage() {}
+
+func (x *TakeoverDraft) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_v1_backup_proto_msgTypes[18]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TakeoverDraft.ProtoReflect.Descriptor instead.
+func (*TakeoverDraft) Descriptor() ([]byte, []int) {
+	return file_internal_v1_backup_proto_rawDescGZIP(), []int{18}
+}
+
+func (x *TakeoverDraft) GetUrl() string {
+	if x != nil {
+		return x.Url
+	}
+	return ""
+}
+
+func (x *TakeoverDraft) GetDestinationId() []byte {
+	if x != nil {
+		return x.DestinationId
+	}
+	return nil
+}
+
+func (x *TakeoverDraft) GetLastItemIndex() uint64 {
+	if x != nil {
+		return x.LastItemIndex
+	}
+	return 0
+}
+
+func (x *TakeoverDraft) GetLastItemId() []byte {
+	if x != nil {
+		return x.LastItemId
+	}
+	return nil
+}
+
+func (x *TakeoverDraft) GetHistoryId() []byte {
+	if x != nil {
+		return x.HistoryId
+	}
+	return nil
+}
+
+func (x *TakeoverDraft) GetSummary() *TakeoverSummary {
+	if x != nil {
+		return x.Summary
+	}
+	return nil
+}
+
+// TakeoverSending records that a takeover began uploading bases before any
+// switch item was saved to send.
+type TakeoverSending struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Draft         *TakeoverDraft         `protobuf:"bytes,1,opt,name=draft,proto3" json:"draft,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TakeoverSending) Reset() {
+	*x = TakeoverSending{}
+	mi := &file_internal_v1_backup_proto_msgTypes[19]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TakeoverSending) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TakeoverSending) ProtoMessage() {}
+
+func (x *TakeoverSending) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_v1_backup_proto_msgTypes[19]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TakeoverSending.ProtoReflect.Descriptor instead.
+func (*TakeoverSending) Descriptor() ([]byte, []int) {
+	return file_internal_v1_backup_proto_rawDescGZIP(), []int{19}
+}
+
+func (x *TakeoverSending) GetDraft() *TakeoverDraft {
+	if x != nil {
+		return x.Draft
+	}
+	return nil
+}
+
+// TakeoverAsked records that a takeover is committed to sending start_bytes
+// for the switch item and cannot be undone.
+type TakeoverAsked struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Draft         *TakeoverDraft         `protobuf:"bytes,1,opt,name=draft,proto3" json:"draft,omitempty"`
+	Commit1Id     []byte                 `protobuf:"bytes,2,opt,name=commit1_id,json=commit1Id,proto3" json:"commit1_id,omitempty"`
+	StartBytes    []byte                 `protobuf:"bytes,3,opt,name=start_bytes,json=startBytes,proto3" json:"start_bytes,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TakeoverAsked) Reset() {
+	*x = TakeoverAsked{}
+	mi := &file_internal_v1_backup_proto_msgTypes[20]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TakeoverAsked) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TakeoverAsked) ProtoMessage() {}
+
+func (x *TakeoverAsked) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_v1_backup_proto_msgTypes[20]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TakeoverAsked.ProtoReflect.Descriptor instead.
+func (*TakeoverAsked) Descriptor() ([]byte, []int) {
+	return file_internal_v1_backup_proto_rawDescGZIP(), []int{20}
+}
+
+func (x *TakeoverAsked) GetDraft() *TakeoverDraft {
+	if x != nil {
+		return x.Draft
+	}
+	return nil
+}
+
+func (x *TakeoverAsked) GetCommit1Id() []byte {
+	if x != nil {
+		return x.Commit1Id
+	}
+	return nil
+}
+
+func (x *TakeoverAsked) GetStartBytes() []byte {
+	if x != nil {
+		return x.StartBytes
+	}
+	return nil
+}
+
+// TakeoverWon records that the takeover's start item won and awaits the first
+// server start to apply the new identity (and job pauses for restored dirs).
+type TakeoverWon struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Draft         *TakeoverDraft         `protobuf:"bytes,1,opt,name=draft,proto3" json:"draft,omitempty"`
+	Commit1Id     []byte                 `protobuf:"bytes,2,opt,name=commit1_id,json=commit1Id,proto3" json:"commit1_id,omitempty"`
+	StartBytes    []byte                 `protobuf:"bytes,3,opt,name=start_bytes,json=startBytes,proto3" json:"start_bytes,omitempty"`
+	DatabaseId    []byte                 `protobuf:"bytes,4,opt,name=database_id,json=databaseId,proto3" json:"database_id,omitempty"`
+	Number        uint64                 `protobuf:"varint,5,opt,name=number,proto3" json:"number,omitempty"`
+	HistoryId     []byte                 `protobuf:"bytes,6,opt,name=history_id,json=historyId,proto3" json:"history_id,omitempty"`
+	Restored      bool                   `protobuf:"varint,7,opt,name=restored,proto3" json:"restored,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TakeoverWon) Reset() {
+	*x = TakeoverWon{}
+	mi := &file_internal_v1_backup_proto_msgTypes[21]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TakeoverWon) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TakeoverWon) ProtoMessage() {}
+
+func (x *TakeoverWon) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_v1_backup_proto_msgTypes[21]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TakeoverWon.ProtoReflect.Descriptor instead.
+func (*TakeoverWon) Descriptor() ([]byte, []int) {
+	return file_internal_v1_backup_proto_rawDescGZIP(), []int{21}
+}
+
+func (x *TakeoverWon) GetDraft() *TakeoverDraft {
+	if x != nil {
+		return x.Draft
+	}
+	return nil
+}
+
+func (x *TakeoverWon) GetCommit1Id() []byte {
+	if x != nil {
+		return x.Commit1Id
+	}
+	return nil
+}
+
+func (x *TakeoverWon) GetStartBytes() []byte {
+	if x != nil {
+		return x.StartBytes
+	}
+	return nil
+}
+
+func (x *TakeoverWon) GetDatabaseId() []byte {
+	if x != nil {
+		return x.DatabaseId
+	}
+	return nil
+}
+
+func (x *TakeoverWon) GetNumber() uint64 {
+	if x != nil {
+		return x.Number
+	}
+	return 0
+}
+
+func (x *TakeoverWon) GetHistoryId() []byte {
+	if x != nil {
+		return x.HistoryId
+	}
+	return nil
+}
+
+func (x *TakeoverWon) GetRestored() bool {
+	if x != nil {
+		return x.Restored
+	}
+	return false
+}
+
+// TakeoverState is the sealed state of an unfinished or won takeover. Unset
+// on BackupRecord means none.
+type TakeoverState struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Types that are valid to be assigned to State:
+	//
+	//	*TakeoverState_Sending
+	//	*TakeoverState_Asked
+	//	*TakeoverState_Won
+	State         isTakeoverState_State `protobuf_oneof:"state"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TakeoverState) Reset() {
+	*x = TakeoverState{}
+	mi := &file_internal_v1_backup_proto_msgTypes[22]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TakeoverState) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TakeoverState) ProtoMessage() {}
+
+func (x *TakeoverState) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_v1_backup_proto_msgTypes[22]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TakeoverState.ProtoReflect.Descriptor instead.
+func (*TakeoverState) Descriptor() ([]byte, []int) {
+	return file_internal_v1_backup_proto_rawDescGZIP(), []int{22}
+}
+
+func (x *TakeoverState) GetState() isTakeoverState_State {
+	if x != nil {
+		return x.State
+	}
+	return nil
+}
+
+func (x *TakeoverState) GetSending() *TakeoverSending {
+	if x != nil {
+		if x, ok := x.State.(*TakeoverState_Sending); ok {
+			return x.Sending
+		}
+	}
+	return nil
+}
+
+func (x *TakeoverState) GetAsked() *TakeoverAsked {
+	if x != nil {
+		if x, ok := x.State.(*TakeoverState_Asked); ok {
+			return x.Asked
+		}
+	}
+	return nil
+}
+
+func (x *TakeoverState) GetWon() *TakeoverWon {
+	if x != nil {
+		if x, ok := x.State.(*TakeoverState_Won); ok {
+			return x.Won
+		}
+	}
+	return nil
+}
+
+type isTakeoverState_State interface {
+	isTakeoverState_State()
+}
+
+type TakeoverState_Sending struct {
+	Sending *TakeoverSending `protobuf:"bytes,1,opt,name=sending,proto3,oneof"`
+}
+
+type TakeoverState_Asked struct {
+	Asked *TakeoverAsked `protobuf:"bytes,2,opt,name=asked,proto3,oneof"`
+}
+
+type TakeoverState_Won struct {
+	Won *TakeoverWon `protobuf:"bytes,3,opt,name=won,proto3,oneof"`
+}
+
+func (*TakeoverState_Sending) isTakeoverState_State() {}
+
+func (*TakeoverState_Asked) isTakeoverState_State() {}
+
+func (*TakeoverState_Won) isTakeoverState_State() {}
+
 // KnownItem pairs a log item with its 1-based log index.
 type KnownItem struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -1521,7 +2124,7 @@ type KnownItem struct {
 
 func (x *KnownItem) Reset() {
 	*x = KnownItem{}
-	mi := &file_internal_v1_backup_proto_msgTypes[17]
+	mi := &file_internal_v1_backup_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1533,7 +2136,7 @@ func (x *KnownItem) String() string {
 func (*KnownItem) ProtoMessage() {}
 
 func (x *KnownItem) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_backup_proto_msgTypes[17]
+	mi := &file_internal_v1_backup_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1546,7 +2149,7 @@ func (x *KnownItem) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use KnownItem.ProtoReflect.Descriptor instead.
 func (*KnownItem) Descriptor() ([]byte, []int) {
-	return file_internal_v1_backup_proto_rawDescGZIP(), []int{17}
+	return file_internal_v1_backup_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *KnownItem) GetIndex() uint64 {
@@ -1574,7 +2177,7 @@ type CommitRef struct {
 
 func (x *CommitRef) Reset() {
 	*x = CommitRef{}
-	mi := &file_internal_v1_backup_proto_msgTypes[18]
+	mi := &file_internal_v1_backup_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1586,7 +2189,7 @@ func (x *CommitRef) String() string {
 func (*CommitRef) ProtoMessage() {}
 
 func (x *CommitRef) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_backup_proto_msgTypes[18]
+	mi := &file_internal_v1_backup_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1599,7 +2202,7 @@ func (x *CommitRef) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommitRef.ProtoReflect.Descriptor instead.
 func (*CommitRef) Descriptor() ([]byte, []int) {
-	return file_internal_v1_backup_proto_rawDescGZIP(), []int{18}
+	return file_internal_v1_backup_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *CommitRef) GetSeq() uint64 {
@@ -1637,7 +2240,7 @@ type OpenStart struct {
 
 func (x *OpenStart) Reset() {
 	*x = OpenStart{}
-	mi := &file_internal_v1_backup_proto_msgTypes[19]
+	mi := &file_internal_v1_backup_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1649,7 +2252,7 @@ func (x *OpenStart) String() string {
 func (*OpenStart) ProtoMessage() {}
 
 func (x *OpenStart) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_backup_proto_msgTypes[19]
+	mi := &file_internal_v1_backup_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1662,7 +2265,7 @@ func (x *OpenStart) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OpenStart.ProtoReflect.Descriptor instead.
 func (*OpenStart) Descriptor() ([]byte, []int) {
-	return file_internal_v1_backup_proto_rawDescGZIP(), []int{19}
+	return file_internal_v1_backup_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *OpenStart) GetDatabaseId() []byte {
@@ -1719,7 +2322,7 @@ type LocalHistory struct {
 
 func (x *LocalHistory) Reset() {
 	*x = LocalHistory{}
-	mi := &file_internal_v1_backup_proto_msgTypes[20]
+	mi := &file_internal_v1_backup_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1731,7 +2334,7 @@ func (x *LocalHistory) String() string {
 func (*LocalHistory) ProtoMessage() {}
 
 func (x *LocalHistory) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_v1_backup_proto_msgTypes[20]
+	mi := &file_internal_v1_backup_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1744,7 +2347,7 @@ func (x *LocalHistory) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LocalHistory.ProtoReflect.Descriptor instead.
 func (*LocalHistory) Descriptor() ([]byte, []int) {
-	return file_internal_v1_backup_proto_rawDescGZIP(), []int{20}
+	return file_internal_v1_backup_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *LocalHistory) GetUrl() string {
@@ -1905,26 +2508,85 @@ const file_internal_v1_backup_proto_rawDesc = "" +
 	"\x0f_checkpoint_lsnB\x15\n" +
 	"\x13_cut_time_unix_nanoB\r\n" +
 	"\v_live_bytesB\x15\n" +
-	"\x13_taken_at_unix_nano\"\xe1\x01\n" +
+	"\x13_taken_at_unix_nano\"\xa4\x02\n" +
 	"\fBackupRecord\x127\n" +
 	"\thistories\x18\x01 \x03(\v2\x19.internal.v1.LocalHistoryR\thistories\x121\n" +
 	"\x06source\x18\x02 \x01(\v2\x19.internal.v1.BackupSourceR\x06source\x12\x18\n" +
 	"\aversion\x18\x04 \x01(\rR\aversion\x12;\n" +
 	"\n" +
 	"superseded\x18\x05 \x01(\v2\x1b.internal.v1.SupersededMarkR\n" +
-	"supersededJ\x04\b\x03\x10\x04R\btakeover\"\x9c\x01\n" +
+	"superseded\x12A\n" +
+	"\x0etakeover_state\x18\x06 \x01(\v2\x1a.internal.v1.TakeoverStateR\rtakeoverStateJ\x04\b\x03\x10\x04R\btakeover\"\x9c\x01\n" +
 	"\x0eSupersededMark\x12\x1f\n" +
 	"\vdatabase_id\x18\x01 \x01(\fR\n" +
 	"databaseId\x12\x16\n" +
 	"\x06number\x18\x02 \x01(\x04R\x06number\x12\x1d\n" +
 	"\n" +
 	"history_id\x18\x03 \x01(\fR\thistoryId\x122\n" +
-	"\x15superseded_by_history\x18\x04 \x01(\x04R\x13supersededByHistory\"\x89\x01\n" +
+	"\x15superseded_by_history\x18\x04 \x01(\x04R\x13supersededByHistory\"\xb0\x01\n" +
 	"\fBackupSource\x12\x1f\n" +
 	"\vdatabase_id\x18\x01 \x01(\fR\n" +
 	"databaseId\x121\n" +
 	"\acurrent\x18\x02 \x01(\v2\x17.internal.v1.LogHistoryR\acurrent\x12%\n" +
-	"\x03cut\x18\x03 \x01(\v2\x13.internal.v1.LogCutR\x03cut\"K\n" +
+	"\x03cut\x18\x03 \x01(\v2\x13.internal.v1.LogCutR\x03cut\x12%\n" +
+	"\x0edestination_id\x18\x04 \x01(\fR\rdestinationId\"\xde\x05\n" +
+	"\x0fTakeoverSummary\x12\x1f\n" +
+	"\vdatabase_id\x18\x01 \x01(\fR\n" +
+	"databaseId\x126\n" +
+	"\x17previous_history_number\x18\x02 \x01(\x04R\x15previousHistoryNumber\x12%\n" +
+	"\x0ehistory_number\x18\x03 \x01(\x04R\rhistoryNumber\x12\x1d\n" +
+	"\n" +
+	"history_id\x18\x04 \x01(\fR\thistoryId\x127\n" +
+	"\x15parent_history_number\x18\x05 \x01(\x04H\x00R\x13parentHistoryNumber\x88\x01\x01\x12@\n" +
+	"\vsource_kind\x18\x06 \x01(\x0e2\x1f.internal.v1.TakeoverSourceKindR\n" +
+	"sourceKind\x120\n" +
+	"\x12cut_time_unix_nano\x18\a \x01(\x03H\x01R\x0fcutTimeUnixNano\x88\x01\x01\x12\x1f\n" +
+	"\vshard_count\x18\b \x01(\x04R\n" +
+	"shardCount\x12<\n" +
+	"\x18discarded_from_unix_nano\x18\t \x01(\x03H\x02R\x15discardedFromUnixNano\x88\x01\x01\x128\n" +
+	"\x16discarded_to_unix_nano\x18\n" +
+	" \x01(\x03H\x03R\x13discardedToUnixNano\x88\x01\x01\x12%\n" +
+	"\x0euploaded_bytes\x18\v \x01(\x04R\ruploadedBytes\x12!\n" +
+	"\freused_bytes\x18\f \x01(\x04R\vreusedBytes\x123\n" +
+	"\x16cut_closed_in_meantime\x18\r \x01(\bR\x13cutClosedInMeantimeB\x18\n" +
+	"\x16_parent_history_numberB\x15\n" +
+	"\x13_cut_time_unix_nanoB\x1b\n" +
+	"\x19_discarded_from_unix_nanoB\x19\n" +
+	"\x17_discarded_to_unix_nano\"\xe9\x01\n" +
+	"\rTakeoverDraft\x12\x10\n" +
+	"\x03url\x18\x01 \x01(\tR\x03url\x12%\n" +
+	"\x0edestination_id\x18\x02 \x01(\fR\rdestinationId\x12&\n" +
+	"\x0flast_item_index\x18\x03 \x01(\x04R\rlastItemIndex\x12 \n" +
+	"\flast_item_id\x18\x04 \x01(\fR\n" +
+	"lastItemId\x12\x1d\n" +
+	"\n" +
+	"history_id\x18\x05 \x01(\fR\thistoryId\x126\n" +
+	"\asummary\x18\x06 \x01(\v2\x1c.internal.v1.TakeoverSummaryR\asummary\"C\n" +
+	"\x0fTakeoverSending\x120\n" +
+	"\x05draft\x18\x01 \x01(\v2\x1a.internal.v1.TakeoverDraftR\x05draft\"\x81\x01\n" +
+	"\rTakeoverAsked\x120\n" +
+	"\x05draft\x18\x01 \x01(\v2\x1a.internal.v1.TakeoverDraftR\x05draft\x12\x1d\n" +
+	"\n" +
+	"commit1_id\x18\x02 \x01(\fR\tcommit1Id\x12\x1f\n" +
+	"\vstart_bytes\x18\x03 \x01(\fR\n" +
+	"startBytes\"\xf3\x01\n" +
+	"\vTakeoverWon\x120\n" +
+	"\x05draft\x18\x01 \x01(\v2\x1a.internal.v1.TakeoverDraftR\x05draft\x12\x1d\n" +
+	"\n" +
+	"commit1_id\x18\x02 \x01(\fR\tcommit1Id\x12\x1f\n" +
+	"\vstart_bytes\x18\x03 \x01(\fR\n" +
+	"startBytes\x12\x1f\n" +
+	"\vdatabase_id\x18\x04 \x01(\fR\n" +
+	"databaseId\x12\x16\n" +
+	"\x06number\x18\x05 \x01(\x04R\x06number\x12\x1d\n" +
+	"\n" +
+	"history_id\x18\x06 \x01(\fR\thistoryId\x12\x1a\n" +
+	"\brestored\x18\a \x01(\bR\brestored\"\xb4\x01\n" +
+	"\rTakeoverState\x128\n" +
+	"\asending\x18\x01 \x01(\v2\x1c.internal.v1.TakeoverSendingH\x00R\asending\x122\n" +
+	"\x05asked\x18\x02 \x01(\v2\x1a.internal.v1.TakeoverAskedH\x00R\x05asked\x12,\n" +
+	"\x03won\x18\x03 \x01(\v2\x18.internal.v1.TakeoverWonH\x00R\x03wonB\a\n" +
+	"\x05state\"K\n" +
 	"\tKnownItem\x12\x14\n" +
 	"\x05index\x18\x01 \x01(\x04R\x05index\x12(\n" +
 	"\x04item\x18\x02 \x01(\v2\x14.internal.v1.LogItemR\x04item\"-\n" +
@@ -1950,7 +2612,11 @@ const file_internal_v1_backup_proto_rawDesc = "" +
 	"\aLogKind\x12\x18\n" +
 	"\x14LOG_KIND_UNSPECIFIED\x10\x00\x12\x12\n" +
 	"\x0eLOG_KIND_START\x10\x01\x12\x12\n" +
-	"\x0eLOG_KIND_CLOSE\x10\x02B\x9d\x01\n" +
+	"\x0eLOG_KIND_CLOSE\x10\x02*\x80\x01\n" +
+	"\x12TakeoverSourceKind\x12$\n" +
+	" TAKEOVER_SOURCE_KIND_UNSPECIFIED\x10\x00\x12!\n" +
+	"\x1dTAKEOVER_SOURCE_KIND_RESTORED\x10\x01\x12!\n" +
+	"\x1dTAKEOVER_SOURCE_KIND_EXISTING\x10\x02B\x9d\x01\n" +
 	"\x0fcom.internal.v1B\vBackupProtoP\x01Z0github.com/osmiadb/osmia/internal/gen/internalv1\xa2\x02\x03IXX\xaa\x02\vInternal.V1\xca\x02\vInternal\\V1\xe2\x02\x17Internal\\V1\\GPBMetadata\xea\x02\fInternal::V1b\x06proto3"
 
 var (
@@ -1965,63 +2631,79 @@ func file_internal_v1_backup_proto_rawDescGZIP() []byte {
 	return file_internal_v1_backup_proto_rawDescData
 }
 
-var file_internal_v1_backup_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_internal_v1_backup_proto_msgTypes = make([]protoimpl.MessageInfo, 21)
+var file_internal_v1_backup_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
+var file_internal_v1_backup_proto_msgTypes = make([]protoimpl.MessageInfo, 27)
 var file_internal_v1_backup_proto_goTypes = []any{
-	(LogKind)(0),           // 0: internal.v1.LogKind
-	(*BaseFile)(nil),       // 1: internal.v1.BaseFile
-	(*BaseManifest)(nil),   // 2: internal.v1.BaseManifest
-	(*WalEntryMeta)(nil),   // 3: internal.v1.WalEntryMeta
-	(*LogItem)(nil),        // 4: internal.v1.LogItem
-	(*LogHistory)(nil),     // 5: internal.v1.LogHistory
-	(*LogPlace)(nil),       // 6: internal.v1.LogPlace
-	(*LogFloor)(nil),       // 7: internal.v1.LogFloor
-	(*LogCut)(nil),         // 8: internal.v1.LogCut
-	(*NoBases)(nil),        // 9: internal.v1.NoBases
-	(*LedgerCommit)(nil),   // 10: internal.v1.LedgerCommit
-	(*ShardEnd)(nil),       // 11: internal.v1.ShardEnd
-	(*CommitWal)(nil),      // 12: internal.v1.CommitWal
-	(*BaseState)(nil),      // 13: internal.v1.BaseState
-	(*ShardBase)(nil),      // 14: internal.v1.ShardBase
-	(*BackupRecord)(nil),   // 15: internal.v1.BackupRecord
-	(*SupersededMark)(nil), // 16: internal.v1.SupersededMark
-	(*BackupSource)(nil),   // 17: internal.v1.BackupSource
-	(*KnownItem)(nil),      // 18: internal.v1.KnownItem
-	(*CommitRef)(nil),      // 19: internal.v1.CommitRef
-	(*OpenStart)(nil),      // 20: internal.v1.OpenStart
-	(*LocalHistory)(nil),   // 21: internal.v1.LocalHistory
+	(LogKind)(0),            // 0: internal.v1.LogKind
+	(TakeoverSourceKind)(0), // 1: internal.v1.TakeoverSourceKind
+	(*BaseFile)(nil),        // 2: internal.v1.BaseFile
+	(*BaseManifest)(nil),    // 3: internal.v1.BaseManifest
+	(*WalEntryMeta)(nil),    // 4: internal.v1.WalEntryMeta
+	(*LogItem)(nil),         // 5: internal.v1.LogItem
+	(*LogHistory)(nil),      // 6: internal.v1.LogHistory
+	(*LogPlace)(nil),        // 7: internal.v1.LogPlace
+	(*LogFloor)(nil),        // 8: internal.v1.LogFloor
+	(*LogCut)(nil),          // 9: internal.v1.LogCut
+	(*NoBases)(nil),         // 10: internal.v1.NoBases
+	(*LedgerCommit)(nil),    // 11: internal.v1.LedgerCommit
+	(*ShardEnd)(nil),        // 12: internal.v1.ShardEnd
+	(*CommitWal)(nil),       // 13: internal.v1.CommitWal
+	(*BaseState)(nil),       // 14: internal.v1.BaseState
+	(*ShardBase)(nil),       // 15: internal.v1.ShardBase
+	(*BackupRecord)(nil),    // 16: internal.v1.BackupRecord
+	(*SupersededMark)(nil),  // 17: internal.v1.SupersededMark
+	(*BackupSource)(nil),    // 18: internal.v1.BackupSource
+	(*TakeoverSummary)(nil), // 19: internal.v1.TakeoverSummary
+	(*TakeoverDraft)(nil),   // 20: internal.v1.TakeoverDraft
+	(*TakeoverSending)(nil), // 21: internal.v1.TakeoverSending
+	(*TakeoverAsked)(nil),   // 22: internal.v1.TakeoverAsked
+	(*TakeoverWon)(nil),     // 23: internal.v1.TakeoverWon
+	(*TakeoverState)(nil),   // 24: internal.v1.TakeoverState
+	(*KnownItem)(nil),       // 25: internal.v1.KnownItem
+	(*CommitRef)(nil),       // 26: internal.v1.CommitRef
+	(*OpenStart)(nil),       // 27: internal.v1.OpenStart
+	(*LocalHistory)(nil),    // 28: internal.v1.LocalHistory
 }
 var file_internal_v1_backup_proto_depIdxs = []int32{
-	1,  // 0: internal.v1.BaseManifest.files:type_name -> internal.v1.BaseFile
+	2,  // 0: internal.v1.BaseManifest.files:type_name -> internal.v1.BaseFile
 	0,  // 1: internal.v1.LogItem.kind:type_name -> internal.v1.LogKind
-	5,  // 2: internal.v1.LogItem.current:type_name -> internal.v1.LogHistory
-	8,  // 3: internal.v1.LogItem.cut:type_name -> internal.v1.LogCut
-	7,  // 4: internal.v1.LogItem.floor:type_name -> internal.v1.LogFloor
-	6,  // 5: internal.v1.LogFloor.closed:type_name -> internal.v1.LogPlace
-	6,  // 6: internal.v1.LogFloor.oldest:type_name -> internal.v1.LogPlace
-	5,  // 7: internal.v1.LogCut.history:type_name -> internal.v1.LogHistory
-	6,  // 8: internal.v1.LedgerCommit.place:type_name -> internal.v1.LogPlace
-	6,  // 9: internal.v1.LedgerCommit.last_restorable:type_name -> internal.v1.LogPlace
-	11, // 10: internal.v1.LedgerCommit.ends:type_name -> internal.v1.ShardEnd
-	12, // 11: internal.v1.LedgerCommit.wal:type_name -> internal.v1.CommitWal
-	13, // 12: internal.v1.LedgerCommit.new_state:type_name -> internal.v1.BaseState
-	9,  // 13: internal.v1.LedgerCommit.no_bases:type_name -> internal.v1.NoBases
-	14, // 14: internal.v1.BaseState.bases:type_name -> internal.v1.ShardBase
-	6,  // 15: internal.v1.ShardBase.wal_from:type_name -> internal.v1.LogPlace
-	21, // 16: internal.v1.BackupRecord.histories:type_name -> internal.v1.LocalHistory
-	17, // 17: internal.v1.BackupRecord.source:type_name -> internal.v1.BackupSource
-	16, // 18: internal.v1.BackupRecord.superseded:type_name -> internal.v1.SupersededMark
-	5,  // 19: internal.v1.BackupSource.current:type_name -> internal.v1.LogHistory
-	8,  // 20: internal.v1.BackupSource.cut:type_name -> internal.v1.LogCut
-	4,  // 21: internal.v1.KnownItem.item:type_name -> internal.v1.LogItem
-	18, // 22: internal.v1.LocalHistory.last_item:type_name -> internal.v1.KnownItem
-	19, // 23: internal.v1.LocalHistory.last_commit:type_name -> internal.v1.CommitRef
-	20, // 24: internal.v1.LocalHistory.open_start:type_name -> internal.v1.OpenStart
-	25, // [25:25] is the sub-list for method output_type
-	25, // [25:25] is the sub-list for method input_type
-	25, // [25:25] is the sub-list for extension type_name
-	25, // [25:25] is the sub-list for extension extendee
-	0,  // [0:25] is the sub-list for field type_name
+	6,  // 2: internal.v1.LogItem.current:type_name -> internal.v1.LogHistory
+	9,  // 3: internal.v1.LogItem.cut:type_name -> internal.v1.LogCut
+	8,  // 4: internal.v1.LogItem.floor:type_name -> internal.v1.LogFloor
+	7,  // 5: internal.v1.LogFloor.closed:type_name -> internal.v1.LogPlace
+	7,  // 6: internal.v1.LogFloor.oldest:type_name -> internal.v1.LogPlace
+	6,  // 7: internal.v1.LogCut.history:type_name -> internal.v1.LogHistory
+	7,  // 8: internal.v1.LedgerCommit.place:type_name -> internal.v1.LogPlace
+	7,  // 9: internal.v1.LedgerCommit.last_restorable:type_name -> internal.v1.LogPlace
+	12, // 10: internal.v1.LedgerCommit.ends:type_name -> internal.v1.ShardEnd
+	13, // 11: internal.v1.LedgerCommit.wal:type_name -> internal.v1.CommitWal
+	14, // 12: internal.v1.LedgerCommit.new_state:type_name -> internal.v1.BaseState
+	10, // 13: internal.v1.LedgerCommit.no_bases:type_name -> internal.v1.NoBases
+	15, // 14: internal.v1.BaseState.bases:type_name -> internal.v1.ShardBase
+	7,  // 15: internal.v1.ShardBase.wal_from:type_name -> internal.v1.LogPlace
+	28, // 16: internal.v1.BackupRecord.histories:type_name -> internal.v1.LocalHistory
+	18, // 17: internal.v1.BackupRecord.source:type_name -> internal.v1.BackupSource
+	17, // 18: internal.v1.BackupRecord.superseded:type_name -> internal.v1.SupersededMark
+	24, // 19: internal.v1.BackupRecord.takeover_state:type_name -> internal.v1.TakeoverState
+	6,  // 20: internal.v1.BackupSource.current:type_name -> internal.v1.LogHistory
+	9,  // 21: internal.v1.BackupSource.cut:type_name -> internal.v1.LogCut
+	1,  // 22: internal.v1.TakeoverSummary.source_kind:type_name -> internal.v1.TakeoverSourceKind
+	19, // 23: internal.v1.TakeoverDraft.summary:type_name -> internal.v1.TakeoverSummary
+	20, // 24: internal.v1.TakeoverSending.draft:type_name -> internal.v1.TakeoverDraft
+	20, // 25: internal.v1.TakeoverAsked.draft:type_name -> internal.v1.TakeoverDraft
+	20, // 26: internal.v1.TakeoverWon.draft:type_name -> internal.v1.TakeoverDraft
+	21, // 27: internal.v1.TakeoverState.sending:type_name -> internal.v1.TakeoverSending
+	22, // 28: internal.v1.TakeoverState.asked:type_name -> internal.v1.TakeoverAsked
+	23, // 29: internal.v1.TakeoverState.won:type_name -> internal.v1.TakeoverWon
+	5,  // 30: internal.v1.KnownItem.item:type_name -> internal.v1.LogItem
+	25, // 31: internal.v1.LocalHistory.last_item:type_name -> internal.v1.KnownItem
+	26, // 32: internal.v1.LocalHistory.last_commit:type_name -> internal.v1.CommitRef
+	27, // 33: internal.v1.LocalHistory.open_start:type_name -> internal.v1.OpenStart
+	34, // [34:34] is the sub-list for method output_type
+	34, // [34:34] is the sub-list for method input_type
+	34, // [34:34] is the sub-list for extension type_name
+	34, // [34:34] is the sub-list for extension extendee
+	0,  // [0:34] is the sub-list for field type_name
 }
 
 func init() { file_internal_v1_backup_proto_init() }
@@ -2044,13 +2726,19 @@ func file_internal_v1_backup_proto_init() {
 		(*CommitWal_Object)(nil),
 	}
 	file_internal_v1_backup_proto_msgTypes[13].OneofWrappers = []any{}
+	file_internal_v1_backup_proto_msgTypes[17].OneofWrappers = []any{}
+	file_internal_v1_backup_proto_msgTypes[22].OneofWrappers = []any{
+		(*TakeoverState_Sending)(nil),
+		(*TakeoverState_Asked)(nil),
+		(*TakeoverState_Won)(nil),
+	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_internal_v1_backup_proto_rawDesc), len(file_internal_v1_backup_proto_rawDesc)),
-			NumEnums:      1,
-			NumMessages:   21,
+			NumEnums:      2,
+			NumMessages:   27,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

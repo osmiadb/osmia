@@ -364,7 +364,7 @@ kinds {
   name: "database_id"
   tag: "24"
   value: "The 40-byte identity of this database history: 16-byte database UUID, 8-byte big-endian history number, and 16-byte history UUID"
-  description: "The database and history identity written in Meta when the database is initialized, restored, or cloned. Stored as data so catalog synchronization does not copy it from Meta to Data Shards"
+  description: "The database and history identity written in Meta when the database is initialized, restored, or cloned, and at the first start after a takeover. Stored as data so catalog synchronization does not copy it from Meta to Data Shards"
   class: KEY_CLASS_DATA
 }
 kinds {

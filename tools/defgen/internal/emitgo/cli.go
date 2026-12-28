@@ -61,12 +61,13 @@ type Command struct {
 }
 
 type commandFields struct {
-	name        string
-	words       []string
-	arguments   []string
-	kind        CommandKind
-	serverState string
-	description string
+	name            string
+	words           []string
+	arguments       []string
+	kind            CommandKind
+	serverState     string
+	description     string
+	noCommonOptions bool
 }
 
 // Name returns the words of the command after "osmia", separated by one
@@ -90,9 +91,15 @@ func (c Command) ServerState() string { return c.f.serverState }
 // Description returns what the command does.
 func (c Command) Description() string { return c.f.description }
 
+// NoCommonOptions reports whether the command takes no common option.
+func (c Command) NoCommonOptions() bool { return c.f.noCommonOptions }
+
 // Options returns the common options that the command takes, in the order of
 // the list.
 func (c Command) Options() []Option {
+	if c.f.noCommonOptions {
+		return nil
+	}
 	var out []Option
 	for _, o := range Options() {
 		if (o.f.scope == OptionScopeRemote && c.f.kind == CommandKindRemote) || (o.f.scope == OptionScopeLocal && c.f.kind == CommandKindLocal) {
@@ -177,8 +184,8 @@ func (e ExitCode) Meaning() string { return e.f.meaning }
 	}
 	b.WriteString("}\n}\n\n// The commands, in the order of the list.\nvar (\n")
 	for _, c := range commands {
-		pf("\t%s = Command{f: commandFields{name: %q, words: %s, arguments: %s, kind: %s, serverState: %q, description: %q}}\n",
-			c.Ident(), c.Name(), goStrings(strings.Fields(c.Name())), goStrings(c.Arguments()), c.Kind().Ident(), c.ServerState(), c.Description())
+		pf("\t%s = Command{f: commandFields{name: %q, words: %s, arguments: %s, kind: %s, serverState: %q, description: %q, noCommonOptions: %t}}\n",
+			c.Ident(), c.Name(), goStrings(strings.Fields(c.Name())), goStrings(c.Arguments()), c.Kind().Ident(), c.ServerState(), c.Description(), c.NoCommonOptions())
 	}
 	b.WriteString(")\n\n// The common options, in the order of the list.\nvar (\n")
 	for _, o := range options {

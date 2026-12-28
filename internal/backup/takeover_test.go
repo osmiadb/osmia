@@ -150,7 +150,7 @@ func loadTestRecord(t *testing.T, h *fakeHost) backupfmt.BackupRecord {
 	t.Helper()
 	raw, ok := h.kept.Get()
 	if !ok {
-		return backupfmt.BackupRecord{Version: backupfmt.BackupRecordVersion}
+		return backupfmt.BackupRecord{Version: backupfmt.BackupRecordVersion, Takeover: backupfmt.TakeoverNone{}}
 	}
 	_, payload, err := backupfmt.DecodeEnvelope(raw)
 	if err != nil {
@@ -344,7 +344,8 @@ func plantHistory(
 		known := writeLogItem(t, store, dest, index, start)
 		out.start = opt.Some(known)
 		rec := backupfmt.BackupRecord{
-			Version: backupfmt.BackupRecordVersion,
+			Version:  backupfmt.BackupRecordVersion,
+			Takeover: backupfmt.TakeoverNone{},
 			Histories: []backupfmt.LocalHistory{{
 				URL: urlOf(store),
 				State: backupfmt.KnownLog{
@@ -530,8 +531,8 @@ func assertUnreachableRefused(t *testing.T, h *fakeHost, wantBy ids.HistoryNumbe
 	if !errors.As(err, &destErr) {
 		t.Fatalf("unreachable boot with mark = %T (%v), want *DestinationError", err, err)
 	}
-	if !strings.Contains(destErr.Msg, "newer history") || !strings.Contains(destErr.Msg, "did not answer") {
-		t.Errorf("DestinationError msg = %q, want mention of newer history and unanswered destination", destErr.Msg)
+	if !strings.Contains(destErr.Msg, "moved on to history") || !strings.Contains(destErr.Msg, "did not answer") {
+		t.Errorf("DestinationError msg = %q, want mention of moved on to history and unanswered destination", destErr.Msg)
 	}
 	if countEvent(logs.String(), "backup_failing") != 0 {
 		t.Errorf("expected no backup_failing when refused for superseded mark: %s", logs.String())

@@ -116,6 +116,65 @@ func Name(rawURL string, lookup func(string) (string, bool)) (string, error) {
 	}
 }
 
+// URLOfName extracts the canonical URL (without endpoint, region, or
+// credentials) from a string produced by Name.
+func URLOfName(name string) (string, bool) {
+	if rest, ok := strings.CutPrefix(name, "file dir="); ok {
+		dir, tail, ok := unquotePrefix(rest)
+		if !ok || tail != "" || !strings.HasPrefix(dir, "/") {
+			return "", false
+		}
+		return (&url.URL{Scheme: "file", Path: dir}).String(), true
+	}
+	rest, ok := strings.CutPrefix(name, "s3 bucket=")
+	if !ok {
+		return "", false
+	}
+	bucket, rest, ok := unquotePrefix(rest)
+	if !ok || bucket == "" {
+		return "", false
+	}
+	rest, ok = strings.CutPrefix(rest, " prefix=")
+	if !ok {
+		return "", false
+	}
+	prefix, rest, ok := unquotePrefix(rest)
+	if !ok {
+		return "", false
+	}
+	rest, ok = strings.CutPrefix(rest, " endpoint=")
+	if !ok {
+		return "", false
+	}
+	if _, rest, ok = unquotePrefix(rest); !ok {
+		return "", false
+	}
+	rest, ok = strings.CutPrefix(rest, " region=")
+	if !ok {
+		return "", false
+	}
+	if _, rest, ok = unquotePrefix(rest); !ok || rest != "" {
+		return "", false
+	}
+	prefix = strings.TrimSuffix(prefix, "/")
+	if prefix == "" {
+		return (&url.URL{Scheme: "s3", Host: bucket}).String(), true
+	}
+	return (&url.URL{Scheme: "s3", Host: bucket, Path: "/" + prefix}).String(), true
+}
+
+func unquotePrefix(s string) (string, string, bool) {
+	val, err := strconv.QuotedPrefix(s)
+	if err != nil {
+		return "", "", false
+	}
+	unquoted, err := strconv.Unquote(val)
+	if err != nil {
+		return "", "", false
+	}
+	return unquoted, s[len(val):], true
+}
+
 func resolveS3Endpoint(lookup func(string) (string, bool)) (string, error) {
 	raw := lookupString(lookup, "AWS_ENDPOINT_URL_S3")
 	if raw == "" {

@@ -628,9 +628,17 @@ func TestSystemServerShowsTheBuildAndTheServer(t *testing.T) {
 	}
 	rFrom := time.Date(2026, 12, 1, 1, 0, 0, 0, time.UTC)
 	rTo := time.Date(2026, 12, 1, 2, 0, 0, 0, time.UTC)
+	histID, err := ids.HistoryIDFromBytes([]byte{0x7f, 0x3c, 0x21, 0xd0, 0x9b, 0x6e, 0x4a, 0x52, 0x8c, 0x11, 0xd2, 0xa0, 0xe4, 0xc5, 0xb6, 0x17})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dh, err := ids.NewDatabaseHistory(dbID, 2, histID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	c := newState().context(t, "")
 	c.Server = Server{
-		DatabaseID:         func() opt.Val[ids.DatabaseID] { return opt.Some(dbID) },
+		DatabaseHistory:    func() opt.Val[ids.DatabaseHistory] { return opt.Some(dh) },
 		MemoryLimit:        1 << 30,
 		DiskFree:           func() (opt.Val[uint64], error) { return opt.Some[uint64](12345), nil },
 		DiskWriteStopBytes: func() uint64 { return 4096 },
@@ -646,7 +654,7 @@ func TestSystemServerShowsTheBuildAndTheServer(t *testing.T) {
 		},
 	}
 	got := read(t, systemviews.Server, c)
-	want := fmt.Sprintf("'%s' | %d | %d | TRUE | '%s' | '%s' | '%s' | 12345 | 4096 | TRUE | 8192 | INTERVAL 3000000 µs | UUID '%s' | 'HISTORY_CONFLICT' | TIMESTAMP %d µs | TIMESTAMP %d µs | FALSE | %d | FALSE | FALSE",
+	want := fmt.Sprintf("'%s' | %d | %d | TRUE | '%s' | '%s' | '%s' | 12345 | 4096 | TRUE | 8192 | INTERVAL 3000000 µs | UUID '%s' | 2 | UUID '7f3c21d0-9b6e-4a52-8c11-d2a0e4c5b617' | 'HISTORY_CONFLICT' | TIMESTAMP %d µs | TIMESTAMP %d µs | FALSE | %d | FALSE | FALSE",
 		version.String(), version.FormatVersion(), version.FeatureLevel(), version.String(), tzdata.Version(), version.UnicodeVersion(), dbID.String(), rFrom.UnixMicro(), rTo.UnixMicro(), 1<<30)
 	if !slices.Equal(got, []string{want}) {
 		t.Errorf("system.server has the rows %q, want %q", got, want)
@@ -655,20 +663,20 @@ func TestSystemServerShowsTheBuildAndTheServer(t *testing.T) {
 		BackupStats: func() BackupStats { return BackupStats{PendingWALBytes: 512} },
 	}
 	got = read(t, systemviews.Server, c)
-	if len(got) != 1 || !strings.Contains(got[0], " | NULL | 0 | FALSE | 512 | NULL | UUID '00000000-0000-0000-0000-000000000000' | NULL | NULL | NULL | FALSE | NULL | FALSE | FALSE") {
+	if len(got) != 1 || !strings.Contains(got[0], " | NULL | 0 | FALSE | 512 | NULL | UUID '00000000-0000-0000-0000-000000000000' | 0 | UUID '00000000-0000-0000-0000-000000000000' | NULL | NULL | NULL | FALSE | NULL | FALSE | FALSE") {
 		t.Errorf("system.server with no completed backup send has the rows %q, want 512 and NULL lag/halt/range", got)
 	}
 	c.Server = Server{
 		DiskFree: func() (opt.Val[uint64], error) { return opt.None[uint64](), nil },
 	}
 	got = read(t, systemviews.Server, c)
-	if len(got) != 1 || !strings.Contains(got[0], " | NULL | 0 | FALSE | 0 | NULL | UUID '00000000-0000-0000-0000-000000000000' | NULL | NULL | NULL | FALSE | NULL | FALSE | FALSE") {
+	if len(got) != 1 || !strings.Contains(got[0], " | NULL | 0 | FALSE | 0 | NULL | UUID '00000000-0000-0000-0000-000000000000' | 0 | UUID '00000000-0000-0000-0000-000000000000' | NULL | NULL | NULL | FALSE | NULL | FALSE | FALSE") {
 		t.Errorf("system.server with None free space has the rows %q, want NULL free space", got)
 	}
 	for _, limit := range []int64{0, math.MaxInt64} {
 		c.Server = Server{InMemory: true, MemoryLimit: limit}
 		got := read(t, systemviews.Server, c)
-		if len(got) != 1 || !strings.HasSuffix(got[0], " | NULL | 0 | FALSE | 0 | NULL | UUID '00000000-0000-0000-0000-000000000000' | NULL | NULL | NULL | TRUE | NULL | FALSE | FALSE") {
+		if len(got) != 1 || !strings.HasSuffix(got[0], " | NULL | 0 | FALSE | 0 | NULL | UUID '00000000-0000-0000-0000-000000000000' | 0 | UUID '00000000-0000-0000-0000-000000000000' | NULL | NULL | NULL | TRUE | NULL | FALSE | FALSE") {
 			t.Errorf("system.server in memory with the limit %d has the rows %q, want no free space, TRUE in memory, and no limit", limit, got)
 		}
 	}

@@ -143,7 +143,7 @@ events {
   name: "backup_history_conflict"
   level: LEVEL_ERROR
   message: "backup destination holds another writer in this history"
-  description: "Another writer took the next commit position at the backup destination, or the destination moved past this data directory. The server stops backup shipping and cleanup and keeps serving requests. Specify a new backup destination with no existing backup to resume backups from this data directory"
+  description: "Another writer took the next commit position at the backup destination, or the destination moved past this data directory. The server stops backup shipping and cleanup and keeps serving requests. Run `osmia takeover` to make this data directory the current one, or specify a new backup destination with no existing backup"
   fields { name: "database_id" type: TYPE_STRING note: "the ID of the DB of this server" }
 }
 events {

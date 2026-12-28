@@ -88,7 +88,7 @@ func ownTakeover(t *testing.T, store *objstore.Mem, floor opt.Val[backupfmt.Floo
 		Floor:   floor,
 	}
 	writeItem(t, store, 2, start)
-	rec, err := encodeRecord(backupfmt.BackupRecord{Version: backupfmt.BackupRecordVersion, Histories: []backupfmt.LocalHistory{{
+	rec, err := encodeRecord(backupfmt.BackupRecord{Version: backupfmt.BackupRecordVersion, Takeover: backupfmt.TakeoverNone{}, Histories: []backupfmt.LocalHistory{{
 		URL: "test://x",
 		State: backupfmt.KnownLog{
 			DestinationID: storeDestID(t, store),

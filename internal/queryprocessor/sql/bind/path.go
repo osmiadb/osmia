@@ -264,7 +264,7 @@ func bareLinkError(h *linkHandle) error {
 // defScope, nesting level lvl) into a linkHandle. It enforces kept-expression
 // rules, table access checks, constituent column resolution (including GROUP
 // BY), and records UseLink.
-func (b pathBinder) startLink(defScope *scope, lvl int, rel *relation, lnk *catalog.Link, at int) (*linkHandle, error) {
+func (b binder) startLink(defScope *scope, lvl int, rel *relation, lnk *catalog.Link, at int) (*linkHandle, error) {
 	if rel.asyncEvent {
 		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("RETURNING of EMIT ASYNC INTO at the offset %d follows the LINK %s of the event, whose rows are in the partition of the receiver; read them in a transaction of the receiver", at, dberr.IdentOf(*lnk)))
 	}
@@ -278,7 +278,7 @@ func (b pathBinder) startLink(defScope *scope, lvl int, rel *relation, lnk *cata
 	targetFull := targetSchema + "." + targetObject
 	pathIdent := dberr.Qualified(rel.nameIdent(), dberr.IdentOf(*lnk))
 	if b.s.ec.rule == nil {
-		across, err := stmtBinder(b).checkTableAccess(targetDef, targetFull)
+		across, err := b.checkTableAccess(targetDef, targetFull)
 		if err != nil {
 			return nil, err
 		}
@@ -347,7 +347,7 @@ func (b pathBinder) startLink(defScope *scope, lvl int, rel *relation, lnk *cata
 // resolveTenant returns the expression reading the origin row's tenant column
 // when a cross-tenant query traverses into a TENANT KEY target table, or nil
 // otherwise.
-func (b pathBinder) resolveTenant(h *linkHandle, target Table, at int) (*Expr, error) {
+func (b binder) resolveTenant(h *linkHandle, target Table, at int) (*Expr, error) {
 	if !target.EveryTenant() {
 		return nil, nil
 	}
@@ -368,7 +368,7 @@ func (b pathBinder) resolveTenant(h *linkHandle, target Table, at int) (*Expr, e
 // followLinkStep advances a linkHandle h by one name: either a column on the
 // target table (returning an *Expr) or a further LINK on the target table
 // (returning the next *linkHandle).
-func (b pathBinder) followLinkStep(h *linkHandle, name *syntax.Ident, depth int, sc *scope) (*Expr, *linkHandle, error) {
+func (b binder) followLinkStep(h *linkHandle, name *syntax.Ident, depth int, sc *scope) (*Expr, *linkHandle, error) {
 	if pos, ok := h.targetDef.ColumnIndexByName(name.Name); ok && h.targetDef.Columns[pos].Stage == catalog.StagePublic {
 		x, err := b.linkColumn(h, pos, name, name.At, depth, sc)
 		return x, nil, err
@@ -386,7 +386,7 @@ func (b pathBinder) followLinkStep(h *linkHandle, name *syntax.Ident, depth int,
 // constituent columns of a nullable link and short-circuiting to NULL if any
 // constituent column is NULL. Every other column reads the target row, and a
 // missing row of a default LINK gives NULL.
-func (b pathBinder) linkColumn(h *linkHandle, pos catalog.ColPos, ident *syntax.Ident, at, depth int, sc *scope) (*Expr, error) {
+func (b binder) linkColumn(h *linkHandle, pos catalog.ColPos, ident *syntax.Ident, at, depth int, sc *scope) (*Expr, error) {
 	col := h.targetDef.Columns[pos]
 	typ := col.Type
 	if h.orNull() {
@@ -569,7 +569,7 @@ func shortcutKey(typ types.Type, keys []*Expr, pkIdx int, nullable bool) *Expr {
 
 // stepLink advances linkHandle h through a further LINK nextLnk defined on
 // h.targetDef.
-func (b pathBinder) stepLink(h *linkHandle, nextLnk *catalog.Link, at, depth int, sc *scope) (*linkHandle, error) {
+func (b binder) stepLink(h *linkHandle, nextLnk *catalog.Link, at, depth int, sc *scope) (*linkHandle, error) {
 	if err := b.s.ec.rule.path(at); err != nil {
 		return nil, err
 	}
@@ -580,7 +580,7 @@ func (b pathBinder) stepLink(h *linkHandle, nextLnk *catalog.Link, at, depth int
 	nextFull := nextSchema + "." + nextObject
 	nextPathIdent := dberr.Qualified(h.pathIdent, dberr.IdentOf(*nextLnk))
 	if b.s.ec.rule == nil {
-		across, err := stmtBinder(b).checkTableAccess(nextTargetDef, nextFull)
+		across, err := b.checkTableAccess(nextTargetDef, nextFull)
 		if err != nil {
 			return nil, err
 		}
@@ -693,7 +693,7 @@ func missingTarget(p *Path) error {
 
 // linkTarget returns the definition of the target table of lnk, and the names
 // of its namespace and of the table.
-func (b pathBinder) linkTarget(lnk *catalog.Link) (*catalog.Table, string, string, error) {
+func (b binder) linkTarget(lnk *catalog.Link) (*catalog.Table, string, string, error) {
 	def, err := b.linkDefinition(lnk.TargetTable)
 	if err != nil {
 		return nil, "", "", err
@@ -706,7 +706,7 @@ func (b pathBinder) linkTarget(lnk *catalog.Link) (*catalog.Table, string, strin
 }
 
 // linkDefinition returns the definition of the target table id of a LINK.
-func (b pathBinder) linkDefinition(id catalog.ObjectID) (*catalog.Table, error) {
+func (b binder) linkDefinition(id catalog.ObjectID) (*catalog.Table, error) {
 	if b.s.ec.rule != nil {
 		if t, ok := b.s.ec.rule.def.table(); ok && t.ID == id {
 			return t, nil
@@ -725,7 +725,7 @@ func (b pathBinder) linkDefinition(id catalog.ObjectID) (*catalog.Table, error) 
 
 // pathTable returns the table def, the target of a path, in the TenantScope
 // of the request, as useTable gives a table that a statement names.
-func (b pathBinder) pathTable(def *catalog.Table, schema, object string) Table {
+func (b binder) pathTable(def *catalog.Table, schema, object string) Table {
 	return Table{TableRef: catalog.TableRef{Def: def, Name: schema + "." + object, NameIdent: dberr.Qualified(nameIdent("schema", schema), nameIdent("table", object))}, Scoped: b.s.cfg.scope.TenantType.IsSome(), Schema: schema, Object: object, As: object}
 }
 
@@ -738,7 +738,7 @@ func (g *passGates) addPathGate(p *Path, ec exprCtx) {
 
 // path returns the deduplicated Path of the statement for linkHandle h,
 // updating First to the earliest SQL offset that reads h's target table.
-func (b pathBinder) path(h *linkHandle, at int) *Path {
+func (b binder) path(h *linkHandle, at int) *Path {
 	key := pathKey{at: h.rel.at, name: h.pathName}
 	if p, ok := b.s.pass.pathByKey[key]; ok {
 		p.First = min(p.First, at)

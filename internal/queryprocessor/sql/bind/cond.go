@@ -32,7 +32,7 @@ import (
 // conditional returns the check of the conditional expression that SQL
 // writes as a call of the function name: COALESCE or NULLIF. It returns nil
 // for another name.
-func conditional(name string) (func(b exprBinder, e *syntax.Call, sc *scope, want typerule.Expect) (*Expr, error), dberr.Msg) {
+func conditional(name string) (func(b binder, e *syntax.Call, sc *scope, want typerule.Expect) (*Expr, error), dberr.Msg) {
 	switch name {
 	case "coalesce":
 		return compileCoalesce, dberr.Sprintf("coalesce")
@@ -44,7 +44,7 @@ func conditional(name string) (func(b exprBinder, e *syntax.Call, sc *scope, wan
 
 // compileAlike checks the expressions es in the scope sc: a group of values
 // of one type in a comparison context (BETWEEN, IN, CASE operand).
-func (b exprBinder) compileAlike(es []syntax.Expr, sc *scope) ([]*Expr, error) {
+func (b binder) compileAlike(es []syntax.Expr, sc *scope) ([]*Expr, error) {
 	return b.compileAlikeWith(es, sc, true, typerule.Expect{})
 }
 
@@ -52,7 +52,7 @@ func (b exprBinder) compileAlike(es []syntax.Expr, sc *scope) ([]*Expr, error) {
 // ParamOnly). Non-parameter literals keep Compare: true so DECIMAL literals
 // retain their own digits; '?' parameters use paramCompare, falling back to
 // fallback when no other member fixes a type.
-func (b exprBinder) compileAlikeWith(es []syntax.Expr, sc *scope, paramCompare bool, fallback typerule.Expect) ([]*Expr, error) {
+func (b binder) compileAlikeWith(es []syntax.Expr, sc *scope, paramCompare bool, fallback typerule.Expect) ([]*Expr, error) {
 	xs := make([]*Expr, len(es))
 	var want types.Type
 	for _, r := range []typerule.OperandRank{typerule.OwnType, typerule.ZoneOnly, typerule.TakesAll, typerule.ParamOnly} {
@@ -129,7 +129,7 @@ func orNull(typ types.Type, nullable bool, what dberr.ConstMsg, at int) (types.T
 // each WHEN in order up to the first that matches, and then only the value of
 // that branch, or of ELSE when none matches. Without ELSE, the value is then
 // NULL.
-func (b exprBinder) compileCase(e *syntax.Case, sc *scope, want typerule.Expect) (*Expr, error) {
+func (b binder) compileCase(e *syntax.Case, sc *scope, want typerule.Expect) (*Expr, error) {
 	var operand *Expr
 	whens := make([]*Expr, len(e.Whens))
 	if e.Operand == nil {
@@ -219,7 +219,7 @@ func (b exprBinder) compileCase(e *syntax.Case, sc *scope, want typerule.Expect)
 // arguments. It evaluates them from the left, and returns the first that is
 // not NULL, or NULL when each is. Its value is NULL only when each argument
 // can be.
-func compileCoalesce(b exprBinder, e *syntax.Call, sc *scope, want typerule.Expect) (*Expr, error) {
+func compileCoalesce(b binder, e *syntax.Call, sc *scope, want typerule.Expect) (*Expr, error) {
 	if len(e.Args) == 0 {
 		return nil, countError(dberr.Sprintf("coalesce"), 0, dberr.Sprintf("1 or more"), e.Pos())
 	}
@@ -251,7 +251,7 @@ func compileCoalesce(b exprBinder, e *syntax.Call, sc *scope, want typerule.Expe
 
 // compileNullif checks NULLIF(a, b). It evaluates a and b, and returns NULL
 // when a = b is TRUE, and a otherwise. a and b compare as the operands of =.
-func compileNullif(b exprBinder, e *syntax.Call, sc *scope, want typerule.Expect) (*Expr, error) {
+func compileNullif(b binder, e *syntax.Call, sc *scope, want typerule.Expect) (*Expr, error) {
 	if len(e.Args) != 2 {
 		return nil, countError(dberr.Sprintf("nullif"), len(e.Args), dberr.Sprintf("2"), e.Pos())
 	}
@@ -301,7 +301,7 @@ func compileNullif(b exprBinder, e *syntax.Call, sc *scope, want typerule.Expect
 // High, and NULL when an operand is NULL. NOT BETWEEN is its negation.
 // BETWEEN without NOT has BetweenForm, and NOT BETWEEN has NegatedForm with
 // NegatedBetween.
-func (b exprBinder) compileBetween(e *syntax.Between, sc *scope) (*Expr, error) {
+func (b binder) compileBetween(e *syntax.Between, sc *scope) (*Expr, error) {
 	es := []syntax.Expr{e.X, e.Low, e.High}
 	xs, err := b.compileAlike(es, sc)
 	if err != nil {
@@ -353,12 +353,12 @@ func (b exprBinder) compileBetween(e *syntax.Between, sc *scope) (*Expr, error) 
 // has InForm, and NOT IN has NegatedForm with NegatedIn. The check of IN
 // with a subquery is compileInQueryTerm, and of IN with a tuple on its left
 // compileTupleIn.
-func (b exprBinder) compileIn(e *syntax.In, sc *scope) (*Expr, error) {
+func (b binder) compileIn(e *syntax.In, sc *scope) (*Expr, error) {
 	if _, ok := e.X.(*syntax.Tuple); ok {
 		return b.compileTupleIn(e, sc)
 	}
 	if e.Query != nil {
-		x, _, err := queryBinder(b).compileInQueryTerm(e, sc)
+		x, _, err := b.compileInQueryTerm(e, sc)
 		return x, err
 	}
 	es := append([]syntax.Expr{e.X}, e.List...)
@@ -417,7 +417,7 @@ func (b exprBinder) compileIn(e *syntax.In, sc *scope) (*Expr, error) {
 // X matches Pattern, as opkernel.LikeRule says. NOT LIKE is its negation. A
 // pattern or an escape that is not valid fails when the expression is
 // evaluated, with INVALID_VALUE.
-func (b exprBinder) compileLike(e *syntax.Like, sc *scope) (*Expr, error) {
+func (b binder) compileLike(e *syntax.Like, sc *scope) (*Expr, error) {
 	name := dberr.Sprintf("the operator LIKE")
 	if e.Not {
 		name = dberr.Sprintf("the operator NOT LIKE")
@@ -480,7 +480,7 @@ func (b exprBinder) compileLike(e *syntax.Like, sc *scope) (*Expr, error) {
 // them from the left. Each value that it joins is a value that the expression
 // computes, and fails with SIZE_LIMIT_EXCEEDED over the limit, before the
 // chain builds it.
-func (b exprBinder) compileConcat(e *syntax.Chain, sc *scope, want typerule.Expect) (*Expr, error) {
+func (b binder) compileConcat(e *syntax.Chain, sc *scope, want typerule.Expect) (*Expr, error) {
 	terms := make([]*Expr, len(e.Terms))
 	var typ types.Type
 	for _, r := range []typerule.OperandRank{typerule.OwnType, typerule.ZoneOnly, typerule.TakesAll, typerule.ParamOnly} {
@@ -588,7 +588,7 @@ func (g *passGates) optionalID(out *stmtOutput, at int) OptionalID {
 // at of the text, and returns its 0-based OptionalID. A parameter that check
 // meets belongs to the item. The first call for an offset adds the item, and
 // a later call checks the same item again.
-func (b exprBinder) inOptional(at int, check func(b exprBinder) error) (OptionalID, error) {
+func (b binder) inOptional(at int, check func(b binder) error) (OptionalID, error) {
 	item := b.s.pass.optionalID(b.s.out, at)
 	optB := b
 	optB.s.ec.optional = opt.Some(item)
@@ -600,9 +600,9 @@ func (b exprBinder) inOptional(at int, check func(b exprBinder) error) (Optional
 // item gives TRUE without evaluating the condition, so its subqueries and
 // paths read nothing: the AND then holds when its other terms hold, and a
 // clause of the item alone holds for each row.
-func (b exprBinder) compileOptional(e *syntax.Optional, sc *scope) (*Expr, error) {
+func (b binder) compileOptional(e *syntax.Optional, sc *scope) (*Expr, error) {
 	var cond *Expr
-	item, err := b.inOptional(e.At, func(optB exprBinder) (err error) {
+	item, err := b.inOptional(e.At, func(optB binder) (err error) {
 		cond, err = optB.condition(e.Cond, sc, "OPTIONAL")
 		return err
 	})

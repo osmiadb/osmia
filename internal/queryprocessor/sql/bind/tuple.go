@@ -87,7 +87,7 @@ func inOpName(not bool) dberr.Msg {
 // FALSE otherwise. NOT IN is its negation.
 //
 // IN without NOT has TupleInForm, or TupleInQueryForm with the subquery.
-func (b exprBinder) compileTupleIn(e *syntax.In, sc *scope) (*Expr, error) {
+func (b binder) compileTupleIn(e *syntax.In, sc *scope) (*Expr, error) {
 	left := e.X.(*syntax.Tuple)
 	if err := checkTupleSize(left); err != nil {
 		return nil, err
@@ -179,7 +179,7 @@ func (b exprBinder) compileTupleIn(e *syntax.In, sc *scope) (*Expr, error) {
 // NOT IN), as compileInQueryTerm checks X [NOT] IN (<query>): the query has k
 // columns, and the column at each place compares with the expression at that
 // place.
-func (b exprBinder) compileTupleInQueryTerm(e *syntax.In, left *syntax.Tuple, name dberr.Msg, sc *scope) (*Expr, semiMaker, error) {
+func (b binder) compileTupleInQueryTerm(e *syntax.In, left *syntax.Tuple, name dberr.Msg, sc *scope) (*Expr, semiMaker, error) {
 	k := len(left.Elems)
 	xs := make([]*Expr, k)
 	for j, el := range left.Elems {
@@ -192,7 +192,7 @@ func (b exprBinder) compileTupleInQueryTerm(e *syntax.In, left *syntax.Tuple, na
 		}
 		xs[j] = x
 	}
-	q, err := queryBinder(b).subquery(e.Query, sc)
+	q, err := b.subquery(e.Query, sc)
 	if err != nil {
 		return nil, nil, err
 	}

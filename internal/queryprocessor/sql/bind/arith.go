@@ -48,7 +48,7 @@ import (
 // depends on the unknown scale of p) and other operators with several forms
 // (such as TIMESTAMP - p or INT64 * p) return an empty expect, so bind
 // rejects p with TYPE_MISMATCH.
-func (b exprBinder) arithParamExpect(p syntax.Expr, op syntax.BinaryOp, known types.Type, knownFirst bool) (typerule.Expect, error) {
+func (b binder) arithParamExpect(p syntax.Expr, op syntax.BinaryOp, known types.Type, knownFirst bool) (typerule.Expect, error) {
 	type outcome struct {
 		want typerule.Expect
 		err  error
@@ -90,7 +90,7 @@ func (b exprBinder) arithParamExpect(p syntax.Expr, op syntax.BinaryOp, known ty
 
 // compileArith checks a chain of the arithmetic operators of one level, such
 // as a + b - c.
-func (b exprBinder) compileArith(e *syntax.Fold, sc *scope) (*Expr, error) {
+func (b binder) compileArith(e *syntax.Fold, sc *scope) (*Expr, error) {
 	first, y0, err := b.arithFirst(e, sc)
 	if err != nil {
 		return nil, err
@@ -128,7 +128,7 @@ func (b exprBinder) compileArith(e *syntax.Fold, sc *scope) (*Expr, error) {
 // '?' and the operand of the first step has a lower rank (as in 2 * qty or
 // ? + 1), it checks that operand first, returns it as y, and the first
 // operand expects its inferred type.
-func (b exprBinder) arithFirst(e *syntax.Fold, sc *scope) (first, y *Expr, err error) {
+func (b binder) arithFirst(e *syntax.Fold, sc *scope) (first, y *Expr, err error) {
 	s := e.Steps[0]
 	r0, r1 := typerule.RankOf(e.First), typerule.RankOf(s.Y)
 	switch {
@@ -209,7 +209,7 @@ func arithStep(s syntax.Step, x types.Type, y *Expr) (foldStep, types.Type, erro
 // compileNeg checks the unary '-' of an expression other than a numeric
 // literal. It takes the operands of the forms of the operator, and is NULL
 // for NULL.
-func (b exprBinder) compileNeg(e *syntax.Unary, sc *scope, want typerule.Expect) (*Expr, error) {
+func (b binder) compileNeg(e *syntax.Unary, sc *scope, want typerule.Expect) (*Expr, error) {
 	var argWant typerule.Expect
 	if typerule.RankOf(e.X) == typerule.ParamOnly {
 		if w := want.T.NonNull(); w.Kind() == types.Int64 || w.Kind() == types.Float64 || w.Kind() == types.Interval {

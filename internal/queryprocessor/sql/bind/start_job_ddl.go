@@ -129,7 +129,7 @@ func isBuiltDDLJobAction(s *syntax.SchemaAlteration) bool {
 	return false
 }
 
-func bindStartJobAddColumn(b alterBinder, a *alteration, col catalog.Column) (*DDLJobPlan, error) {
+func bindStartJobAddColumn(b ddlBinder, a *alteration, col catalog.Column) (*DDLJobPlan, error) {
 	oldTbl, err := oldTableOf(a)
 	if err != nil {
 		return nil, err
@@ -151,7 +151,7 @@ func bindStartJobAddColumn(b alterBinder, a *alteration, col catalog.Column) (*D
 	}, nil
 }
 
-func bindStartJobAddLink(b alterBinder, s *syntax.SchemaAlteration, a *alteration) (*DDLJobPlan, error) {
+func bindStartJobAddLink(b ddlBinder, s *syntax.SchemaAlteration, a *alteration) (*DDLJobPlan, error) {
 	oldTbl, err := oldTableOf(a)
 	if err != nil {
 		return nil, err
@@ -163,7 +163,7 @@ func bindStartJobAddLink(b alterBinder, s *syntax.SchemaAlteration, a *alteratio
 	if err != nil {
 		return nil, err
 	}
-	if err := ddlBinder(b).addTableLink(a.def, s.Link, nil, a.full, map[uint64]int{}, a); err != nil {
+	if err := b.addTableLink(a.def, s.Link, nil, a.full, map[uint64]int{}, a); err != nil {
 		return nil, err
 	}
 	def, err := alteredTable(a)
@@ -181,7 +181,7 @@ func bindStartJobAddLink(b alterBinder, s *syntax.SchemaAlteration, a *alteratio
 	}, nil
 }
 
-func bindStartJobAddOnDelete(b alterBinder, s *syntax.SchemaAlteration, a *alteration) (*DDLJobPlan, error) {
+func bindStartJobAddOnDelete(b ddlBinder, s *syntax.SchemaAlteration, a *alteration) (*DDLJobPlan, error) {
 	oldTbl, err := oldTableOf(a)
 	if err != nil {
 		return nil, err
@@ -197,7 +197,7 @@ func bindStartJobAddOnDelete(b alterBinder, s *syntax.SchemaAlteration, a *alter
 	if err != nil {
 		return nil, err
 	}
-	if err := bindOneOnDeleteEmit(ddlBinder(b), def, a.full, s.OnDelete); err != nil {
+	if err := bindOneOnDeleteEmit(b, def, a.full, s.OnDelete); err != nil {
 		return nil, err
 	}
 	added := def.OnDeleteEmits[len(def.OnDeleteEmits)-1]
@@ -239,7 +239,7 @@ func checkPendingLinkDrop(t *catalog.Table, full, name string) error {
 	return nil
 }
 
-func bindStartJobAddCheck(b alterBinder, s *syntax.SchemaAlteration, a *alteration) (*DDLJobPlan, error) {
+func bindStartJobAddCheck(b ddlBinder, s *syntax.SchemaAlteration, a *alteration) (*DDLJobPlan, error) {
 	oldTbl, err := oldTableOf(a)
 	if err != nil {
 		return nil, err
@@ -251,7 +251,7 @@ func bindStartJobAddCheck(b alterBinder, s *syntax.SchemaAlteration, a *alterati
 	if err != nil {
 		return nil, err
 	}
-	if err := ddlBinder(b).checkConstraints(a.def, []*syntax.Constraint{s.Constraint}, a.full); err != nil {
+	if err := b.checkConstraints(a.def, []*syntax.Constraint{s.Constraint}, a.full); err != nil {
 		return nil, err
 	}
 	def, err := alteredTable(a)
@@ -272,7 +272,7 @@ func bindStartJobAddCheck(b alterBinder, s *syntax.SchemaAlteration, a *alterati
 	}, nil
 }
 
-func bindStartJobSetDataType(b alterBinder, a *alteration, col catalog.Column, c typeChange) (*DDLJobPlan, error) {
+func bindStartJobSetDataType(b ddlBinder, a *alteration, col catalog.Column, c typeChange) (*DDLJobPlan, error) {
 	oldTbl, err := oldTableOf(a)
 	if err != nil {
 		return nil, err
@@ -335,7 +335,7 @@ func checkNoWriteOnlyIncomingOnCol(t *catalog.Table, colID catalog.ColumnID) err
 	return nil
 }
 
-func bindStartJobAddIndex(b alterBinder, s *syntax.SchemaAlteration, a *alteration) (*DDLJobPlan, error) {
+func bindStartJobAddIndex(b ddlBinder, s *syntax.SchemaAlteration, a *alteration) (*DDLJobPlan, error) {
 	oldTbl, err := oldTableOf(a)
 	if err != nil {
 		return nil, err
@@ -366,7 +366,7 @@ func bindStartJobAddIndex(b alterBinder, s *syntax.SchemaAlteration, a *alterati
 	}, nil
 }
 
-func bindStartJobAddUnique(b alterBinder, s *syntax.SchemaAlteration, a *alteration) (*DDLJobPlan, error) {
+func bindStartJobAddUnique(b ddlBinder, s *syntax.SchemaAlteration, a *alteration) (*DDLJobPlan, error) {
 	oldTbl, err := oldTableOf(a)
 	if err != nil {
 		return nil, err
@@ -404,7 +404,7 @@ func bindStartJobAddUnique(b alterBinder, s *syntax.SchemaAlteration, a *alterat
 	}, nil
 }
 
-func bindStartJobRebuildIndex(b alterBinder, s *syntax.SchemaAlteration, a *alteration) (*DDLJobPlan, error) {
+func bindStartJobRebuildIndex(b ddlBinder, s *syntax.SchemaAlteration, a *alteration) (*DDLJobPlan, error) {
 	oldTbl, err := oldTableOf(a)
 	if err != nil {
 		return nil, err
@@ -440,7 +440,7 @@ func bindStartJobRebuildIndex(b alterBinder, s *syntax.SchemaAlteration, a *alte
 	}, nil
 }
 
-func bindStartJobRebuildConstraint(b alterBinder, s *syntax.SchemaAlteration, a *alteration) (*DDLJobPlan, error) {
+func bindStartJobRebuildConstraint(b ddlBinder, s *syntax.SchemaAlteration, a *alteration) (*DDLJobPlan, error) {
 	oldTbl, err := oldTableOf(a)
 	if err != nil {
 		return nil, err

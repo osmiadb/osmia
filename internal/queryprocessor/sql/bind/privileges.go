@@ -386,7 +386,7 @@ func (b ddlBinder) recordSchemaCascadeConsumerDrops(ns catalog.ObjectID) error {
 	})
 }
 
-func (b dmlBinder) recordInsertSelectJobSource(q *syntax.Query, cross bool) error {
+func (b binder) recordInsertSelectJobSource(q *syntax.Query, cross bool) error {
 	if q == nil || len(q.Selects) == 0 || q.Selects[0].From == nil {
 		return nil
 	}
@@ -421,7 +421,7 @@ func (b dmlBinder) recordInsertSelectJobSource(q *syntax.Query, cross bool) erro
 	return nil
 }
 
-func (b stmtBinder) recordStartJobCrossTenant(stmt syntax.Statement) error {
+func (b binder) recordStartJobCrossTenant(stmt syntax.Statement) error {
 	recordTarget := func(name *syntax.ObjectName, priv authz.Privilege) error {
 		if name == nil {
 			return dberr.Internal(errors.New("START JOB CROSS TENANT target table name is missing"))

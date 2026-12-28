@@ -25,11 +25,11 @@ type Returning struct {
 // the rows that the statement writes. The items read the columns of the
 // relation by the rules of the items of a SELECT, and the columns of the rows
 // have their names by the same rules.
-func (b dmlBinder) returningIn(items []*syntax.SelectItem, sc *scope) (Returning, error) {
+func (b binder) returningIn(items []*syntax.SelectItem, sc *scope) (Returning, error) {
 	if items == nil {
 		return Returning{}, nil
 	}
-	qb := queryBinder(b)
+	qb := b
 	qb.s.ec.returning = true
 	res, err := qb.selectItems(items, sc)
 	if err != nil {
@@ -54,7 +54,7 @@ func insertTargetScope(w writeRow, targets []int) *scope {
 // each column is one that the target takes: no value changes its type. It
 // also reports whether the query is row-indexed and direct, as bindRowQuery
 // does.
-func (b dmlBinder) bindInsertQuery(q *syntax.Query, w writeRow, targets []int) (*Query, bool, bool, error) {
+func (b binder) bindInsertQuery(q *syntax.Query, w writeRow, targets []int) (*Query, bool, bool, error) {
 	sc := insertTargetScope(w, targets)
 	out, indexed, direct, err := b.bindRowQuery(q, sc)
 	if err != nil {

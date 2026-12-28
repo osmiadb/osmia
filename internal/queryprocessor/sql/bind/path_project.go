@@ -20,7 +20,7 @@ import (
 // projected items touch only target primary key columns, no target table read
 // or Path is added. A default LINK always reads the target row, and its
 // missing row makes the whole Struct NULL.
-func (b pathBinder) projectLink(h *linkHandle, items []*syntax.ProjectItem, at, depth int, sc *scope) (*Expr, error) {
+func (b binder) projectLink(h *linkHandle, items []*syntax.ProjectItem, at, depth int, sc *scope) (*Expr, error) {
 	compiled, err := b.compileLinkProject(h, items, at, depth, sc)
 	if err != nil {
 		return nil, err
@@ -86,7 +86,7 @@ type linkItemEval func(keyVals, targetRow, row []types.Value, env *Env) (types.V
 
 // compileLinkProject compiles items against linkHandle h. The returned eval
 // function expects keyVals to be non-NULL values matching h.keys.
-func (b pathBinder) compileLinkProject(h *linkHandle, items []*syntax.ProjectItem, at, depth int, sc *scope) (compiledLinkProject, error) {
+func (b binder) compileLinkProject(h *linkHandle, items []*syntax.ProjectItem, at, depth int, sc *scope) (compiledLinkProject, error) {
 	if r := b.s.ec.rule; r != nil && r.allowLinks {
 		return compiledLinkProject{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s uses a multi-field projection at the offset %d, which a TTL expression does not allow", r.what, at))
 	}
@@ -257,7 +257,7 @@ type itemPrefetch struct {
 
 // compileLinkProjectItem compiles one item inside h.(...), starting from the
 // target row of h, which exists when the item is evaluated.
-func (b pathBinder) compileLinkProjectItem(h *linkHandle, item *syntax.ProjectItem, depth int, sc *scope) (
+func (b binder) compileLinkProjectItem(h *linkHandle, item *syntax.ProjectItem, depth int, sc *scope) (
 	typ types.Type, fn linkItemEval, needsRow bool, readAt int, queries bool, tenantExpr *Expr, pfs []itemPrefetch, err error,
 ) {
 	first := item.Parts[0]
@@ -292,7 +292,7 @@ func (b pathBinder) compileLinkProjectItem(h *linkHandle, item *syntax.ProjectIt
 // recurses only at a step that reads a row. It checks the limit of nesting
 // before it recurses, so its recursion and its evaluation stay within the
 // limit however long the item is.
-func (b pathBinder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Link, item *syntax.ProjectItem, depth int, sc *scope) (
+func (b binder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Link, item *syntax.ProjectItem, depth int, sc *scope) (
 	typ types.Type, fn linkItemEval, needsRow bool, readAt int, queries bool, tenantExpr *Expr, pfs []itemPrefetch, err error,
 ) {
 	keyGetters := make([]linkItemEval, len(nextLnk.Columns))
@@ -517,7 +517,7 @@ func (b pathBinder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog
 // lnk of h.targetDef at the offset at, and returns its handle, whose keys
 // come from the item: it has hops row-reading steps before its target, and
 // can be NULL when nullable or when lnk is not ENFORCED.
-func (b pathBinder) projectStep(h *linkHandle, lnk *catalog.Link, at, hops int, nullable bool) (*linkHandle, error) {
+func (b binder) projectStep(h *linkHandle, lnk *catalog.Link, at, hops int, nullable bool) (*linkHandle, error) {
 	if r := b.s.ec.rule; r != nil && r.allowLinks {
 		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s uses a multi-field projection at the offset %d, which a TTL expression does not allow", r.what, at))
 	}
@@ -529,7 +529,7 @@ func (b pathBinder) projectStep(h *linkHandle, lnk *catalog.Link, at, hops int, 
 		return nil, err
 	}
 	if b.s.ec.rule == nil {
-		across, err := stmtBinder(b).checkTableAccess(targetDef, schema+"."+object)
+		across, err := b.checkTableAccess(targetDef, schema+"."+object)
 		if err != nil {
 			return nil, err
 		}

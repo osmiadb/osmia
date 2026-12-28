@@ -20,7 +20,7 @@ import (
 // created.
 
 // addIndex binds ADD INDEX (<column>) on a table that the transaction created.
-func (b alterBinder) addIndex(s *syntax.SchemaAlteration, a *alteration) error {
+func (b ddlBinder) addIndex(s *syntax.SchemaAlteration, a *alteration) error {
 	t, err := alteredTable(a)
 	if err != nil {
 		return err
@@ -31,9 +31,9 @@ func (b alterBinder) addIndex(s *syntax.SchemaAlteration, a *alteration) error {
 
 // addTableConstraint binds ADD CONSTRAINT ... CHECK or UNIQUE on a table that
 // the transaction created.
-func (b alterBinder) addTableConstraint(s *syntax.SchemaAlteration, a *alteration) error {
+func (b ddlBinder) addTableConstraint(s *syntax.SchemaAlteration, a *alteration) error {
 	if s.Constraint.Kind == syntax.ConstraintCheck {
-		if err := ddlBinder(b).checkConstraints(a.def, []*syntax.Constraint{s.Constraint}, a.full); err != nil {
+		if err := b.checkConstraints(a.def, []*syntax.Constraint{s.Constraint}, a.full); err != nil {
 			return err
 		}
 		t, err := alteredTable(a)

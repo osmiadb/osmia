@@ -50,7 +50,7 @@ func CompileDeleteHooks(cat Catalog, t *catalog.Table, tableFull string, forDele
 		return nil, nil
 	}
 	schema, object := catalog.SplitName(tableFull)
-	b := dmlBinder(newBinder(bindConfig{catalog: cat}, nil, 0))
+	b := newBinder(bindConfig{catalog: cat}, nil, 0)
 	return b.deleteHooks(Table{
 		TableRef: catalog.TableRef{
 			Def:       t,
@@ -68,7 +68,7 @@ func CompileDeleteHooks(cat Catalog, t *catalog.Table, tableFull string, forDele
 // forDelete is true, only StagePublic hooks are compiled; otherwise both
 // StagePublic and StageWriteOnly hooks are compiled for write-time validation.
 // Target descriptors are read through Uses so DML records no DDL read locks.
-func (b dmlBinder) deleteHooks(t Table, forDelete bool) ([]DeleteHook, error) {
+func (b binder) deleteHooks(t Table, forDelete bool) ([]DeleteHook, error) {
 	if len(t.Def.OnDeleteEmits) == 0 {
 		return nil, nil
 	}
@@ -94,7 +94,7 @@ func (b dmlBinder) deleteHooks(t Table, forDelete bool) ([]DeleteHook, error) {
 	return out, nil
 }
 
-func (b dmlBinder) compileDeleteHook(t Table, h catalog.OnDeleteEmit) (DeleteHook, error) {
+func (b binder) compileDeleteHook(t Table, h catalog.OnDeleteEmit) (DeleteHook, error) {
 	kind, id, events, err := loadHookTargetEvents(b.s.cfg.catalog.Uses, h.Target)
 	if err != nil {
 		return DeleteHook{}, err
@@ -189,7 +189,7 @@ func (b dmlBinder) compileDeleteHook(t Table, h catalog.OnDeleteEmit) (DeleteHoo
 	if tf, ok := tenantFill.Get(); ok {
 		defaultTargets = append(defaultTargets, int(tf.Dst))
 	}
-	cb := dmlBinder(newBinder(bindConfig{catalog: b.s.cfg.catalog, scope: b.s.cfg.scope}, nil, 0))
+	cb := newBinder(bindConfig{catalog: b.s.cfg.catalog, scope: b.s.cfg.scope}, nil, 0)
 	tRow := eventRow(targetStream)
 	defaults, err := cb.insertDefaults(tRow, defaultTargets)
 	if err != nil {
@@ -233,7 +233,7 @@ func (b dmlBinder) compileDeleteHook(t Table, h catalog.OnDeleteEmit) (DeleteHoo
 	}, nil
 }
 
-func (b dmlBinder) compileDeleteHookSlot(t Table, hookWhat dberr.Msg, slot deleteHookSlot, sql string, reads *ColumnSet, usedTypes *stmtOutput) (EvalExpr, error) {
+func (b binder) compileDeleteHookSlot(t Table, hookWhat dberr.Msg, slot deleteHookSlot, sql string, reads *ColumnSet, usedTypes *stmtOutput) (EvalExpr, error) {
 	e, perr := syntax.ParseExpression(sql)
 	if perr != nil {
 		return EvalExpr{}, dberr.Internal(fmt.Errorf("parse delete hook expression on table %s: %w", t.Name, perr))

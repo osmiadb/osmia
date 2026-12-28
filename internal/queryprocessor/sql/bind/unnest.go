@@ -110,7 +110,7 @@ func (*CompletedEvents) source() {}
 // tableKernel is the kernel of a signature of a table function: it adds the
 // relation of the rows of the call c, the item f of FROM, to the scope sc of
 // the binder b, and returns the source of the rows.
-type tableKernel func(b queryBinder, c *call, f *syntax.TableFunc, sc *scope) (Source, error)
+type tableKernel func(b binder, c *call, f *syntax.TableFunc, sc *scope) (Source, error)
 
 // tableFunctions holds the kernels of the signatures of the table
 // functions.
@@ -124,7 +124,7 @@ var tableKernels = functions.TableKernels[tableKernel](tableFunctions{})
 // and the kernel of its signature adds the relation of the rows to the scope
 // sc. A name that no table function has fails with SQL_SYNTAX, as for a
 // function in an expression.
-func (b queryBinder) tableFunction(f *syntax.TableFunc, sc *scope) (Source, error) {
+func (b binder) tableFunction(f *syntax.TableFunc, sc *scope) (Source, error) {
 	name := typerule.LowerASCII(f.Name.Name)
 	fn, ok := functions.Lookup(name)
 	if ok && fn.Kind() == functions.KindTable {
@@ -150,7 +150,7 @@ func (b queryBinder) tableFunction(f *syntax.TableFunc, sc *scope) (Source, erro
 		c := &call{name: name, at: f.Pos(), sig: form.Signatures()[0], written: f.Args}
 		return tableKernels.Of(c.sig)(b, c, f, sc)
 	}
-	c, err := callBinder(b).bindCall(form, e, sc)
+	c, err := b.bindCall(form, e, sc)
 	if err != nil {
 		return nil, err
 	}
@@ -161,12 +161,12 @@ func (b queryBinder) tableFunction(f *syntax.TableFunc, sc *scope) (Source, erro
 // FROM unnest(<expr>) [AS <alias>[(<col1> [<T1>], ...)]] and 2-item
 // FROM <item>, unnest(<expr>) [AS <name>].
 func (tableFunctions) Unnest(functions.Signature) tableKernel {
-	return func(b queryBinder, c *call, f *syntax.TableFunc, sc *scope) (Source, error) {
+	return func(b binder, c *call, f *syntax.TableFunc, sc *scope) (Source, error) {
 		return b.bindUnnest(c.name, f, sc)
 	}
 }
 
-func (b queryBinder) bindUnnest(fnName string, f *syntax.TableFunc, sc *scope) (Source, error) {
+func (b binder) bindUnnest(fnName string, f *syntax.TableFunc, sc *scope) (Source, error) {
 	arg := f.Args[0]
 	if len(f.Columns) == 0 {
 		return b.bindUnnestNoCols(fnName, f, arg, sc)
@@ -176,7 +176,7 @@ func (b queryBinder) bindUnnest(fnName string, f *syntax.TableFunc, sc *scope) (
 
 // bindUnnestNoCols handles FROM unnest(<expr>) [AS <name>] and
 // FROM <item>, unnest(<expr>) [AS <name>].
-func (b queryBinder) bindUnnestNoCols(fnName string, f *syntax.TableFunc, arg syntax.Expr, sc *scope) (Source, error) {
+func (b binder) bindUnnestNoCols(fnName string, f *syntax.TableFunc, arg syntax.Expr, sc *scope) (Source, error) {
 	colName := fnName
 	colID := dberr.IdentOf(functions.Unnest)
 	if f.Alias != nil {
@@ -220,7 +220,7 @@ func (b queryBinder) bindUnnestNoCols(fnName string, f *syntax.TableFunc, arg sy
 		}
 	}
 	if x == nil {
-		x, err = exprBinder(b).compile(arg, sc)
+		x, err = b.compile(arg, sc)
 		if err != nil {
 			return nil, err
 		}
@@ -244,7 +244,7 @@ func (b queryBinder) bindUnnestNoCols(fnName string, f *syntax.TableFunc, arg sy
 }
 
 // bindUnnestWithCols handles standalone FROM unnest(<expr>) AS <alias>(<col1> [<T1>], ...).
-func (b queryBinder) bindUnnestWithCols(f *syntax.TableFunc, arg syntax.Expr, sc *scope) (Source, error) {
+func (b binder) bindUnnestWithCols(f *syntax.TableFunc, arg syntax.Expr, sc *scope) (Source, error) {
 	if len(f.Columns) > types.MaxFields {
 		return nil, dberr.New(reasons.InvalidValue, fmt.Sprintf("unnest has %d columns, more than the limit of %d fields", len(f.Columns), types.MaxFields))
 	}
@@ -316,7 +316,7 @@ func (b queryBinder) bindUnnestWithCols(f *syntax.TableFunc, arg syntax.Expr, sc
 
 // compileUnnestTyped compiles arg when column types colTypes are known (either
 // written explicitly or reverse-inferred from top-level INSERT ... SELECT).
-func (b queryBinder) compileUnnestTyped(f *syntax.TableFunc, arg syntax.Expr, sc *scope, colNames []string, colIDs []dberr.Ident, colTypes []types.Type) (*Expr, bool, error) {
+func (b binder) compileUnnestTyped(f *syntax.TableFunc, arg syntax.Expr, sc *scope, colNames []string, colIDs []dberr.Ident, colTypes []types.Type) (*Expr, bool, error) {
 	if len(colNames) >= 2 {
 		fields := make([]types.Field, len(colNames))
 		for i, name := range colNames {
@@ -343,7 +343,7 @@ func (b queryBinder) compileUnnestTyped(f *syntax.TableFunc, arg syntax.Expr, sc
 	// the parameter is inferred as 1-field Array(Struct(<col1> <T1>)).
 	c0, t0 := colNames[0], colTypes[0]
 	if typerule.RankOf(arg) < typerule.TakesAll {
-		x, err := exprBinder(b).compile(arg, sc)
+		x, err := b.compile(arg, sc)
 		if err != nil {
 			return nil, false, err
 		}
@@ -395,7 +395,7 @@ func (b queryBinder) compileUnnestTyped(f *syntax.TableFunc, arg syntax.Expr, sc
 
 // compileUnnestWrappedSingle compiles arg as Array(Struct(<fieldName> <t0>)),
 // enforcing types.MaxDepth via StructOf and ArrayOf.
-func (b queryBinder) compileUnnestWrappedSingle(arg syntax.Expr, sc *scope, fieldName string, t0 types.Type) (*Expr, error) {
+func (b binder) compileUnnestWrappedSingle(arg syntax.Expr, sc *scope, fieldName string, t0 types.Type) (*Expr, error) {
 	structType, err := types.StructOf([]types.Field{{Name: fieldName, Type: t0}})
 	if err != nil {
 		return nil, err
@@ -409,7 +409,7 @@ func (b queryBinder) compileUnnestWrappedSingle(arg syntax.Expr, sc *scope, fiel
 
 // compileUnnestArrayType compiles arg against arrType and checks that the
 // resulting type is a complete non-Nullable Array accepted by arrType.
-func (b queryBinder) compileUnnestArrayType(arg syntax.Expr, sc *scope, arrType types.Type) (*Expr, error) {
+func (b binder) compileUnnestArrayType(arg syntax.Expr, sc *scope, arrType types.Type) (*Expr, error) {
 	x, err := b.compileUnnestArray(arg, sc, arrType)
 	if err != nil {
 		return nil, err
@@ -426,8 +426,8 @@ func (b queryBinder) compileUnnestArrayType(arg syntax.Expr, sc *scope, arrType 
 // compileUnnestUntyped compiles arg when column types were omitted and not
 // reverse-inferred from a top-level INSERT ... SELECT. The argument itself
 // must have a fixed complete static Array type.
-func (b queryBinder) compileUnnestUntyped(f *syntax.TableFunc, arg syntax.Expr, sc *scope, colNames []string, colIDs []dberr.Ident) (*Expr, []types.Type, bool, error) {
-	x, err := exprBinder(b).compile(arg, sc)
+func (b binder) compileUnnestUntyped(f *syntax.TableFunc, arg syntax.Expr, sc *scope, colNames []string, colIDs []dberr.Ident) (*Expr, []types.Type, bool, error) {
+	x, err := b.compile(arg, sc)
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -470,7 +470,7 @@ func isNamedSingleStructLit(arrLit *syntax.ArrayLit, colName string) bool {
 // FROM unnest(...) AS <alias>(<colNames...>) when it is the FROM item of a
 // top-level INSERT INTO <table> (<targets...>) SELECT ... and every column in
 // colNames is wired directly into a target column.
-func (b queryBinder) inferUnnestInsertTypes(f *syntax.TableFunc, sc *scope, alias string, colNames []string, colIDs []dberr.Ident) ([]types.Type, bool, error) {
+func (b binder) inferUnnestInsertTypes(f *syntax.TableFunc, sc *scope, alias string, colNames []string, colIDs []dberr.Ident) ([]types.Type, bool, error) {
 	if sc.level == nil || sc.level != b.s.ec.insertLevel || len(sc.level.targets) == 0 {
 		return nil, false, nil
 	}
@@ -554,11 +554,11 @@ func (b queryBinder) inferUnnestInsertTypes(f *syntax.TableFunc, sc *scope, alia
 // arrType, an Array that is not Nullable. A parameter takes arrType as its
 // type, without Nullable, so that its NULL fails with TYPE_MISMATCH and is
 // not expanded to no rows.
-func (b queryBinder) compileUnnestArray(arg syntax.Expr, sc *scope, arrType types.Type) (*Expr, error) {
+func (b binder) compileUnnestArray(arg syntax.Expr, sc *scope, arrType types.Type) (*Expr, error) {
 	if p, ok := arg.(*syntax.Param); ok {
-		return exprBinder(b).compileExactParam(p, arrType)
+		return b.compileExactParam(p, arrType)
 	}
-	return exprBinder(b).compileAs(arg, sc, typerule.Expect{T: arrType})
+	return b.compileAs(arg, sc, typerule.Expect{T: arrType})
 }
 
 // checkUnnestArray verifies that typ is a complete Array type that is not
@@ -585,12 +585,12 @@ func checkUnnestArray(arg syntax.Expr, typ types.Type) error {
 // that AS gives, or else the name of the Stream or the Queue. _receipt is not
 // Nullable: each scheduled event has one.
 func (tableFunctions) ScheduledEvents(functions.Signature) tableKernel {
-	return func(b queryBinder, c *call, f *syntax.TableFunc, sc *scope) (Source, error) {
+	return func(b binder, c *call, f *syntax.TableFunc, sc *scope) (Source, error) {
 		name, err := objectArg(c, "a stream or a queue")
 		if err != nil {
 			return nil, err
 		}
-		s, err := eventBinder(b).useEvents(name, catalog.ObjectStream, catalog.KindStream, catalog.KindQueue)
+		s, err := b.useEvents(name, catalog.ObjectStream, catalog.KindStream, catalog.KindQueue)
 		if err != nil {
 			return nil, typerule.At(err, c.written[0].Pos())
 		}
@@ -628,12 +628,12 @@ func objectArg(c *call, what dberr.ConstMsg) (*syntax.ObjectName, error) {
 // Consumer or the Queue reads. The item has the name that AS gives, or else
 // the name of the Consumer or the Queue.
 func (tableFunctions) DeadLetters(functions.Signature) tableKernel {
-	return func(b queryBinder, c *call, f *syntax.TableFunc, sc *scope) (Source, error) {
+	return func(b binder, c *call, f *syntax.TableFunc, sc *scope) (Source, error) {
 		name, err := objectArg(c, "a consumer or a queue")
 		if err != nil {
 			return nil, err
 		}
-		src, err := eventBinder(b).deadLetters(name, c.written[0].Pos())
+		src, err := b.deadLetters(name, c.written[0].Pos())
 		if err != nil {
 			return nil, err
 		}
@@ -652,7 +652,7 @@ func (tableFunctions) DeadLetters(functions.Signature) tableKernel {
 
 // deadLetters returns the DLQ of the Consumer or the Queue name, written at
 // the offset pos, as eventOwner returns the object.
-func (b eventBinder) deadLetters(name *syntax.ObjectName, pos int) (*DeadLetters, error) {
+func (b binder) deadLetters(name *syntax.ObjectName, pos int) (*DeadLetters, error) {
 	owner, err := b.eventOwner(name, pos)
 	if err != nil {
 		return nil, err
@@ -667,7 +667,7 @@ func (b eventBinder) deadLetters(name *syntax.ObjectName, pos int) (*DeadLetters
 // query, whose target the object is. The statement uses the definition of
 // the object. A request out of the partition of the events fails with
 // INVALID_REQUEST: a Schedule takes no tenant and no CROSS TENANT.
-func (b eventBinder) eventOwner(name *syntax.ObjectName, pos int) (*EventOwner, error) {
+func (b binder) eventOwner(name *syntax.ObjectName, pos int) (*EventOwner, error) {
 	target, nsName, found, err := lookupObject(name, b.s.cfg.catalog.Uses)
 	if err != nil {
 		return nil, typerule.At(err, pos)
@@ -754,12 +754,12 @@ func ownerRelation(o *EventOwner, system []catalog.StreamColumn, at int, alias *
 // events of the Consumer or the Queue reads. The item has the name that AS
 // gives, or else the name of the Consumer or the Queue.
 func (tableFunctions) UnsettledEvents(functions.Signature) tableKernel {
-	return func(b queryBinder, c *call, f *syntax.TableFunc, sc *scope) (Source, error) {
+	return func(b binder, c *call, f *syntax.TableFunc, sc *scope) (Source, error) {
 		name, err := objectArg(c, "a consumer or a queue")
 		if err != nil {
 			return nil, err
 		}
-		owner, err := eventBinder(b).eventOwner(name, c.written[0].Pos())
+		owner, err := b.eventOwner(name, c.written[0].Pos())
 		if err != nil {
 			return nil, err
 		}
@@ -784,7 +784,7 @@ func (tableFunctions) UnsettledEvents(functions.Signature) tableKernel {
 // TENANT queries), and exposes the 8 fixed system columns plus the trailing
 // TENANT KEY column on TENANT KEY targets.
 func (tableFunctions) CompletedEvents(functions.Signature) tableKernel {
-	return func(b queryBinder, c *call, f *syntax.TableFunc, sc *scope) (Source, error) {
+	return func(b binder, c *call, f *syntax.TableFunc, sc *scope) (Source, error) {
 		name, err := objectArg(c, "a consumer, a queue, or a schedule")
 		if err != nil {
 			return nil, err
@@ -796,7 +796,7 @@ func (tableFunctions) CompletedEvents(functions.Signature) tableKernel {
 			full := nsName + "." + name.Name.Name
 			return nil, typerule.At(dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("completed_events() takes a consumer, a queue, or a schedule, not the %s %s", objectKindWord(target.Kind), qualifiedIdent(full))), pos)
 		}
-		owner, err := eventBinder(b).eventOwner(name, pos)
+		owner, err := b.eventOwner(name, pos)
 		if err != nil {
 			return nil, err
 		}

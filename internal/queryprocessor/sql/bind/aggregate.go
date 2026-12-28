@@ -244,7 +244,7 @@ func (s *State) Result(env *Env) (types.Value, error) {
 // statement that is no query. So does a call whose argument and FILTER read
 // the rows of the queries that enclose its query, and no row of its query.
 // FILTER takes a condition, as WHERE does, and calls no aggregate function.
-func (b callBinder) compileAggregate(form functions.Form, e *syntax.Call, sc *scope) (*Expr, error) {
+func (b binder) compileAggregate(form functions.Form, e *syntax.Call, sc *scope) (*Expr, error) {
 	name := dberr.IdentOf(form.Function())
 	g := sc.group
 	if g == nil {
@@ -271,7 +271,7 @@ func (b callBinder) compileAggregate(form functions.Form, e *syntax.Call, sc *sc
 		deps = a.Arg.Deps
 	}
 	if e.Filter != nil {
-		if a.Filter, err = exprBinder(b).condition(e.Filter, g.rows, "FILTER"); err != nil {
+		if a.Filter, err = b.condition(e.Filter, g.rows, "FILTER"); err != nil {
 			return nil, err
 		}
 		deps = deps.and(a.Filter.Deps)

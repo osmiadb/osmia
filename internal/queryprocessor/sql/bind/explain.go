@@ -27,7 +27,7 @@ func (*Explain) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink))
 // job of ALTER TABLE. A statement that Query does not send binds as in a
 // request that may write, as it binds alone, even when the EXPLAIN is sent
 // with Query or in a read-only transaction.
-func (b stmtBinder) bindExplain(e *syntax.Explain) (Statement, error) {
+func (b binder) bindExplain(e *syntax.Explain) (Statement, error) {
 	kind := e.Statement.Kind()
 	if kind == statements.Explain {
 		return nil, dberr.New(reasons.InvalidRequest, "EXPLAIN takes no EXPLAIN")
@@ -54,7 +54,7 @@ func (b stmtBinder) bindExplain(e *syntax.Explain) (Statement, error) {
 // A DML job takes no ORDER BY, LIMIT, or RETURNING: the job applies the
 // statement a chunk at a time, so it has no order of all the rows to cut, and
 // no result to return.
-func (b stmtBinder) bindStartJob(s *syntax.StartJob) (Statement, error) {
+func (b binder) bindStartJob(s *syntax.StartJob) (Statement, error) {
 	if err := jobRows(s.Statement); err != nil {
 		return nil, err
 	}

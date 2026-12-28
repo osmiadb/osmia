@@ -33,12 +33,12 @@ func deleteHookDependentCauseErr(cause error, what dberr.Msg, ownerFull string, 
 		dberr.FieldIdent(reasons.MetadataObjectName, ownerID))
 }
 
-func bindAlterAddOnDelete(b alterBinder, act *syntax.SchemaAlteration, a *alteration) error {
+func bindAlterAddOnDelete(b ddlBinder, act *syntax.SchemaAlteration, a *alteration) error {
 	t, err := alteredTable(a)
 	if err != nil {
 		return err
 	}
-	return bindOneOnDeleteEmit(ddlBinder(b), t, a.full, act.OnDelete)
+	return bindOneOnDeleteEmit(b, t, a.full, act.OnDelete)
 }
 
 func bindAlterDropOnDelete(act *syntax.SchemaAlteration, a *alteration) error {
@@ -111,7 +111,7 @@ func checkDropColumnDeleteHooks(a *alteration, col catalog.Column) error {
 	return nil
 }
 
-func checkDeleteHooksAfterColumnChange(b alterBinder, a *alteration, changedCol catalog.Column) error {
+func checkDeleteHooksAfterColumnChange(b ddlBinder, a *alteration, changedCol catalog.Column) error {
 	defTbl, isTable := a.def.table()
 	if !isTable || len(defTbl.OnDeleteEmits) == 0 {
 		return nil
@@ -120,7 +120,7 @@ func checkDeleteHooksAfterColumnChange(b alterBinder, a *alteration, changedCol 
 	cat := changedObjects{base: b.s.cfg.catalog.Uses, defs: []catalog.Descriptor{a.object}}
 	cb := newBinder(bindConfig{catalog: Catalog{Uses: cat, Reads: b.s.cfg.catalog.Reads, Snapshot: b.s.cfg.catalog.Snapshot, Scan: b.s.cfg.catalog.Scan}, scope: b.s.cfg.scope}, nil, 0)
 	for hi, h := range defTbl.OnDeleteEmits {
-		if err := bindKeptDeleteHook(alterBinder(cb), cat, defTbl, a.full, hi, h, true, nil); err != nil {
+		if err := bindKeptDeleteHook(cb.ddl(), cat, defTbl, a.full, hi, h, true, nil); err != nil {
 			return deleteHookDependentCauseErr(err, what, a.full, h.Name)
 		}
 	}
@@ -136,7 +136,7 @@ func findIncomingHookOnTable(tbl *catalog.Table, hookID ids.DeleteHookID) (catal
 	return catalog.OnDeleteEmit{}, false
 }
 
-func checkTargetAddColumnDeleteHooks(b alterBinder, a *alteration, colDef *syntax.ColumnDef, typ types.Type) error {
+func checkTargetAddColumnDeleteHooks(b ddlBinder, a *alteration, colDef *syntax.ColumnDef, typ types.Type) error {
 	if typ.Nullable() || colDef.Default != nil || colDef.Generated != nil {
 		return nil
 	}
@@ -161,7 +161,7 @@ func checkTargetAddColumnDeleteHooks(b alterBinder, a *alteration, colDef *synta
 	return deleteHookDependentErr(what, ownerFull, h.Name)
 }
 
-func checkTargetDeleteHooksAfterColumnDrop(b alterBinder, a *alteration, col catalog.Column) error {
+func checkTargetDeleteHooksAfterColumnDrop(b ddlBinder, a *alteration, col catalog.Column) error {
 	hooks, ok := catalog.IncomingDeleteHooksOf(a.object)
 	if !ok || len(hooks) == 0 {
 		return nil
@@ -188,7 +188,7 @@ func checkTargetDeleteHooksAfterColumnDrop(b alterBinder, a *alteration, col cat
 	return nil
 }
 
-func checkTargetDeleteHooksAfterChange(b alterBinder, a *alteration, changedColID catalog.ColumnID, action dberr.Msg) error {
+func checkTargetDeleteHooksAfterChange(b ddlBinder, a *alteration, changedColID catalog.ColumnID, action dberr.Msg) error {
 	hooks, ok := catalog.IncomingDeleteHooksOf(a.object)
 	if !ok || len(hooks) == 0 {
 		return nil
@@ -220,14 +220,14 @@ func checkTargetDeleteHooksAfterChange(b alterBinder, a *alteration, changedColI
 			}
 			continue
 		}
-		if err := bindKeptDeleteHook(alterBinder(cb), cat, ownerTbl, ownerFull, 0, h, false, nil); err != nil {
+		if err := bindKeptDeleteHook(cb.ddl(), cat, ownerTbl, ownerFull, 0, h, false, nil); err != nil {
 			return deleteHookDependentCauseErr(err, action, ownerFull, h.Name)
 		}
 	}
 	return nil
 }
 
-func renameFieldInDeleteHooks(b alterBinder, a *alteration, col catalog.Column, path []string, newName string) error {
+func renameFieldInDeleteHooks(b ddlBinder, a *alteration, col catalog.Column, path []string, newName string) error {
 	defTbl, isTable := a.def.table()
 	if !isTable || len(defTbl.OnDeleteEmits) == 0 {
 		return nil

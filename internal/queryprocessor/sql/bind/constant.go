@@ -28,7 +28,7 @@ func Constant(e syntax.Expr) (types.Value, types.Type, error) {
 	if err := checkConstant(e, scalarCastOnly); err != nil {
 		return types.Value{}, types.Type{}, err
 	}
-	b := exprBinder(newBinder(bindConfig{}, nil, 0))
+	b := newBinder(bindConfig{}, nil, 0)
 	x, err := b.compile(e, &scope{})
 	if err != nil {
 		return types.Value{}, types.Type{}, err

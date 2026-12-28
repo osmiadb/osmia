@@ -57,7 +57,7 @@ const excluded = "excluded"
 // statement would insert by excluded. A column that both have needs one of
 // the names in front of it, as a column of two items of FROM does. So a
 // table with the name excluded cannot have DO UPDATE.
-func (b dmlBinder) onConflict(c *syntax.OnConflict, t Table) (*OnConflict, error) {
+func (b binder) onConflict(c *syntax.OnConflict, t Table) (*OnConflict, error) {
 	keys, err := conflictKeys(c.Columns, t)
 	if err != nil {
 		return nil, err
@@ -88,7 +88,7 @@ func (b dmlBinder) onConflict(c *syntax.OnConflict, t Table) (*OnConflict, error
 		return nil, err
 	}
 	if c.Where != nil {
-		w, err := exprBinder(b).condition(c.Where, sc, "WHERE")
+		w, err := b.condition(c.Where, sc, "WHERE")
 		if err != nil {
 			return nil, err
 		}

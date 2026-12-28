@@ -24,7 +24,7 @@ import (
 // and NULLIF are conditional expressions, and no functions of the list.
 
 // testCalls holds the functions that the tests of the package add, by name.
-var testCalls = map[string]func(b exprBinder, e *syntax.Call, sc *scope) (*Expr, error){}
+var testCalls = map[string]func(b binder, e *syntax.Call, sc *scope) (*Expr, error){}
 
 // compileCall checks the call e of a function in the scope sc. A name that no
 // function has fails with SQL_SYNTAX, as a name that the grammar does not
@@ -32,10 +32,10 @@ var testCalls = map[string]func(b exprBinder, e *syntax.Call, sc *scope) (*Expr,
 // run a call of it in an expression, which fails with UNIMPLEMENTED. The call
 // of a volatile function is Volatile. FILTER follows only a call of an
 // aggregate function: after another call, it fails with INVALID_REQUEST.
-func (b callBinder) compileCall(e *syntax.Call, sc *scope, want typerule.Expect) (*Expr, error) {
+func (b binder) compileCall(e *syntax.Call, sc *scope, want typerule.Expect) (*Expr, error) {
 	name := typerule.LowerASCII(e.Name.Name)
 	if compile, ok := testCalls[name]; ok {
-		return compile(exprBinder(b), e, sc)
+		return compile(b, e, sc)
 	}
 	f, ok := functions.Lookup(name)
 	if !ok {
@@ -48,7 +48,7 @@ func (b callBinder) compileCall(e *syntax.Call, sc *scope, want typerule.Expect)
 		case e.Filter != nil:
 			return nil, filterError(condMsg, e)
 		}
-		return compile(exprBinder(b), e, sc, want)
+		return compile(b, e, sc, want)
 	}
 	if err := b.s.ec.rule.call(f, e.Pos()); err != nil {
 		return nil, err
@@ -99,7 +99,7 @@ func (b callBinder) compileCall(e *syntax.Call, sc *scope, want typerule.Expect)
 
 // volatileCall records that the place that the binder checks calls a volatile
 // function: the subquery that holds the place is Volatile.
-func (b callBinder) volatileCall() {
+func (b binder) volatileCall() {
 	if b.s.ec.in != nil {
 		b.s.ec.in.Meta.Volatile = true
 	}
@@ -199,7 +199,7 @@ type call struct {
 // bindCall checks each argument of the call e, of the form form, in the scope
 // sc, against the signatures that the arguments before it left. Then the
 // first signature left gives the type of the result.
-func (b callBinder) bindCall(form functions.Form, e *syntax.Call, sc *scope) (*call, error) {
+func (b binder) bindCall(form functions.Form, e *syntax.Call, sc *scope) (*call, error) {
 	c := &call{
 		fn:      form.Function(),
 		name:    form.Function().Name(),
@@ -263,7 +263,7 @@ func (b callBinder) bindCall(form functions.Form, e *syntax.Call, sc *scope) (*c
 // signature of sigs takes the type of its form: with the type of the first
 // signature that takes it, as round(2, 0) reads 2 as a DECIMAL. It returns
 // the signatures that take the argument, or err when none does.
-func (b callBinder) retype(c *call, sigs []functions.Signature, i int, sc *scope, err error) ([]functions.Signature, error) {
+func (b binder) retype(c *call, sigs []functions.Signature, i int, sc *scope, err error) ([]functions.Signature, error) {
 	for _, s := range sigs {
 		t := c.argType(s.Args()[c.arity.Param(i)])
 		x, rerr := t.read(b, c.written[i], sc, t.expects(c.first()))
@@ -288,7 +288,7 @@ func (c *call) param(sigs []functions.Signature, i int) argType {
 // compilePair reads the first two arguments of c, of the types t0 and t1,
 // where the type of the second comes from the first, as the operands of a
 // comparison: the one of the lower rank first.
-func (b callBinder) compilePair(c *call, t0, t1 argType, sc *scope) error {
+func (b binder) compilePair(c *call, t0, t1 argType, sc *scope) error {
 	e0, e1 := c.written[0], c.written[1]
 	var err error
 	if typerule.RankOf(e0) > typerule.RankOf(e1) {
@@ -431,7 +431,7 @@ type argType struct {
 }
 
 // read reads the argument e in the scope sc, where a literal expects want.
-func (t argType) read(b callBinder, e syntax.Expr, sc *scope, want typerule.Expect) (*Expr, error) {
+func (t argType) read(b binder, e syntax.Expr, sc *scope, want typerule.Expect) (*Expr, error) {
 	if t.readWritten != nil {
 		return t.readWritten(e)
 	}
@@ -439,14 +439,14 @@ func (t argType) read(b callBinder, e syntax.Expr, sc *scope, want typerule.Expe
 	if err != nil {
 		return nil, err
 	}
-	return exprBinder(b).compileAs(e, sc, want)
+	return b.compileAs(e, sc, want)
 }
 
 // argWant returns what the argument e expects where its parameter expects
 // want. A parameter where a function takes a base type B has the nominal type
 // M over B that its earlier places fix, so that the result of a function that
 // keeps the type of its argument has the type M.
-func (b callBinder) argWant(e syntax.Expr, want typerule.Expect) (typerule.Expect, error) {
+func (b binder) argWant(e syntax.Expr, want typerule.Expect) (typerule.Expect, error) {
 	p, ok := e.(*syntax.Param)
 	if !ok || !want.BaseArg {
 		return want, nil
@@ -469,7 +469,7 @@ func (b callBinder) argWant(e syntax.Expr, want typerule.Expect) (typerule.Expec
 // parameter p, where the signatures sigs take different types there: the type
 // of the first signature that takes the type that the earlier places of p
 // fix, or the type of any expression when they fix none.
-func (b callBinder) knownArgType(c *call, sigs []functions.Signature, i int, p *syntax.Param) (argType, error) {
+func (b binder) knownArgType(c *call, sigs []functions.Signature, i int, p *syntax.Param) (argType, error) {
 	knownSpec, err := b.s.out.knownParam(p)
 	if err != nil {
 		return argType{}, err

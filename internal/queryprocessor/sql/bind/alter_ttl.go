@@ -54,7 +54,7 @@ func tableHasTTL(t *catalog.Table) bool {
 // collectTTLDependents walks IncomingTableLinks backwards from targetDef
 // (through Reads so concurrent TTL declarations conflict) and returns every
 // other table that declares a row or column TTL.
-func collectTTLDependents(b alterBinder, targetDef *catalog.Table) ([]ttlDependent, error) {
+func collectTTLDependents(b ddlBinder, targetDef *catalog.Table) ([]ttlDependent, error) {
 	var out []ttlDependent
 	err := catalog.WalkIncomingTables(targetDef, b.readTable, func(in catalog.IncomingTableLink, def *catalog.Table) (bool, error) {
 		if tableHasTTL(def) {
@@ -70,7 +70,7 @@ func collectTTLDependents(b alterBinder, targetDef *catalog.Table) ([]ttlDepende
 
 // bindAlterTTL binds SET TTL, DROP TTL, ALTER COLUMN ... SET TTL, and
 // ALTER COLUMN ... DROP TTL on a table into a.
-func bindAlterTTL(b alterBinder, act *syntax.SchemaAlteration, a *alteration) error {
+func bindAlterTTL(b ddlBinder, act *syntax.SchemaAlteration, a *alteration) error {
 	t, err := alteredTable(a)
 	if err != nil {
 		return err
@@ -85,7 +85,7 @@ func bindAlterTTL(b alterBinder, act *syntax.SchemaAlteration, a *alteration) er
 					dberr.FieldIdent(reasons.MetadataObjectName, linkIdent))
 			}
 		}
-		refCols, linked, err := bindTTLExpr(ddlBinder(b), t, a.full, act.TTL, dberr.Sprintf("the row TTL of the table %s", qualifiedIdent(a.full)), b.s.out, nil)
+		refCols, linked, err := bindTTLExpr(b, t, a.full, act.TTL, dberr.Sprintf("the row TTL of the table %s", qualifiedIdent(a.full)), b.s.out, nil)
 		if err != nil {
 			return err
 		}
@@ -106,10 +106,10 @@ func bindAlterTTL(b alterBinder, act *syntax.SchemaAlteration, a *alteration) er
 		if err := checkPendingColumnAlter(t, a.full, col.ID, what); err != nil {
 			return err
 		}
-		if _, err := bindTTLSetExpr(ddlBinder(b), t, a.full, pos, act.TTLSet); err != nil {
+		if _, err := bindTTLSetExpr(b, t, a.full, pos, act.TTLSet); err != nil {
 			return err
 		}
-		refCols, linked, err := bindTTLExpr(ddlBinder(b), t, a.full, act.TTL, dberr.Sprintf("the TTL of the column %s of the table %s", dberr.IdentOf(col), qualifiedIdent(a.full)), b.s.out, nil)
+		refCols, linked, err := bindTTLExpr(b, t, a.full, act.TTL, dberr.Sprintf("the TTL of the column %s of the table %s", dberr.IdentOf(col), qualifiedIdent(a.full)), b.s.out, nil)
 		if err != nil {
 			return err
 		}
@@ -141,17 +141,17 @@ func bindAlterTTL(b alterBinder, act *syntax.SchemaAlteration, a *alteration) er
 
 // bindAddColumnTTL binds the TTL (<expr>) SET <constant> clause of ADD COLUMN
 // on a table at colPos.
-func bindAddColumnTTL(b alterBinder, a *alteration, c *syntax.ColumnDef, colPos int) error {
+func bindAddColumnTTL(b ddlBinder, a *alteration, c *syntax.ColumnDef, colPos int) error {
 	t, err := alteredTable(a)
 	if err != nil {
 		return err
 	}
 	pos := catalog.ColPos(colPos)
 	col := t.Columns[pos]
-	if _, err := bindTTLSetExpr(ddlBinder(b), t, a.full, pos, c.TTLSet); err != nil {
+	if _, err := bindTTLSetExpr(b, t, a.full, pos, c.TTLSet); err != nil {
 		return err
 	}
-	refCols, linked, err := bindTTLExpr(ddlBinder(b), t, a.full, c.TTL, dberr.Sprintf("the TTL of the column %s of the table %s", dberr.IdentOf(col), qualifiedIdent(a.full)), b.s.out, nil)
+	refCols, linked, err := bindTTLExpr(b, t, a.full, c.TTL, dberr.Sprintf("the TTL of the column %s of the table %s", dberr.IdentOf(col), qualifiedIdent(a.full)), b.s.out, nil)
 	if err != nil {
 		return err
 	}
@@ -167,7 +167,7 @@ func bindAddColumnTTL(b alterBinder, a *alteration, c *syntax.ColumnDef, colPos 
 // checkDropLinkTTL fails with DEPENDENTS_EXIST (objectType = "TABLE") when
 // linkID on a.old is traversed by any row or column TTL on a.old itself or on
 // another table transitively linked to a.old.
-func checkDropLinkTTL(b alterBinder, a *alteration, linkID catalog.LinkID, linkIdent dberr.Ident) error {
+func checkDropLinkTTL(b ddlBinder, a *alteration, linkID catalog.LinkID, linkIdent dberr.Ident) error {
 	oldTbl, isTable := a.old.table()
 	if !isTable {
 		return nil
@@ -196,7 +196,7 @@ func checkDropLinkTTL(b alterBinder, a *alteration, linkID catalog.LinkID, linkI
 // col on a.old is referenced by the table's row TTL, another column's TTL, or
 // any TTL traversing a link to a.old. col's own column TTL is dropped with col
 // and does not block the drop.
-func checkDropColumnTTL(b alterBinder, a *alteration, col catalog.Column) error {
+func checkDropColumnTTL(b ddlBinder, a *alteration, col catalog.Column) error {
 	oldTbl, isTable := a.old.table()
 	if !isTable {
 		return nil
@@ -238,7 +238,7 @@ func checkDropColumnTTL(b alterBinder, a *alteration, col catalog.Column) error 
 // expression on a.def and every cross-table TTL referencing changedCol on
 // a.def against the post-change descriptors, returning DEPENDENTS_EXIST
 // (objectType = "TABLE") on failure.
-func checkTTLAfterColumnChange(b alterBinder, a *alteration, changedCol catalog.Column) error {
+func checkTTLAfterColumnChange(b ddlBinder, a *alteration, changedCol catalog.Column) error {
 	defTbl, isTable := a.def.table()
 	if !isTable {
 		return nil
@@ -255,7 +255,7 @@ func checkTTLAfterColumnChange(b alterBinder, a *alteration, changedCol catalog.
 		if err != nil {
 			return err
 		}
-		if _, _, err := bindTTLExpr(ddlBinder(cb), defTbl, a.full, e, dberr.Sprintf("the row TTL of the table %s", qualifiedIdent(a.full)), nil, nil); err != nil {
+		if _, _, err := bindTTLExpr(cb.ddl(), defTbl, a.full, e, dberr.Sprintf("the row TTL of the table %s", qualifiedIdent(a.full)), nil, nil); err != nil {
 			return ttlDependentCauseErr(err, what, a.full)
 		}
 	}
@@ -268,14 +268,14 @@ func checkTTLAfterColumnChange(b alterBinder, a *alteration, changedCol catalog.
 		if err != nil {
 			return err
 		}
-		if _, _, err := bindTTLExpr(ddlBinder(cb), defTbl, a.full, e, dberr.Sprintf("the TTL of the column %s of the table %s", dberr.IdentOf(c), qualifiedIdent(a.full)), nil, nil); err != nil {
+		if _, _, err := bindTTLExpr(cb.ddl(), defTbl, a.full, e, dberr.Sprintf("the TTL of the column %s of the table %s", dberr.IdentOf(c), qualifiedIdent(a.full)), nil, nil); err != nil {
 			return ttlDependentCauseErr(err, what, a.full)
 		}
 		se, err := parseKept(a.def, spec.SetExpr.SQL)
 		if err != nil {
 			return err
 		}
-		if _, err := bindTTLSetExpr(ddlBinder(cb), defTbl, a.full, catalog.ColPos(pos), se); err != nil {
+		if _, err := bindTTLSetExpr(cb.ddl(), defTbl, a.full, catalog.ColPos(pos), se); err != nil {
 			return ttlDependentCauseErr(err, what, a.full)
 		}
 	}
@@ -300,7 +300,7 @@ func checkTTLAfterColumnChange(b alterBinder, a *alteration, changedCol catalog.
 			if err != nil {
 				return err
 			}
-			if _, _, err := bindTTLExpr(ddlBinder(cb), target, d.full, e, dberr.Sprintf("the row TTL of the table %s", qualifiedIdent(d.full)), nil, nil); err != nil {
+			if _, _, err := bindTTLExpr(cb.ddl(), target, d.full, e, dberr.Sprintf("the row TTL of the table %s", qualifiedIdent(d.full)), nil, nil); err != nil {
 				return ttlDependentCauseErr(err, what, d.full)
 			}
 		}
@@ -313,7 +313,7 @@ func checkTTLAfterColumnChange(b alterBinder, a *alteration, changedCol catalog.
 			if err != nil {
 				return err
 			}
-			if _, _, err := bindTTLExpr(ddlBinder(cb), target, d.full, e, dberr.Sprintf("the TTL of the column %s of the table %s", dberr.IdentOf(c), qualifiedIdent(d.full)), nil, nil); err != nil {
+			if _, _, err := bindTTLExpr(cb.ddl(), target, d.full, e, dberr.Sprintf("the TTL of the column %s of the table %s", dberr.IdentOf(c), qualifiedIdent(d.full)), nil, nil); err != nil {
 				return ttlDependentCauseErr(err, what, d.full)
 			}
 		}
@@ -325,7 +325,7 @@ func checkTTLAfterColumnChange(b alterBinder, a *alteration, changedCol catalog.
 // any column in cols has a column TTL whose replacement expression fails to
 // bind under t (for example after ADD UNIQUE, ADD LINK ... ENFORCED, or
 // ADD CHECK).
-func checkTTLForColumns(b alterBinder, t *catalog.Table, cols []catalog.ColumnID, full string, action dberr.ConstMsg) error {
+func checkTTLForColumns(b ddlBinder, t *catalog.Table, cols []catalog.ColumnID, full string, action dberr.ConstMsg) error {
 	for _, colID := range cols {
 		pos, found := t.ColumnIndex(colID)
 		if !found {
@@ -340,7 +340,7 @@ func checkTTLForColumns(b alterBinder, t *catalog.Table, cols []catalog.ColumnID
 		if err != nil {
 			return err
 		}
-		if _, err := bindTTLSetExpr(ddlBinder(b), t, full, pos, se); err != nil {
+		if _, err := bindTTLSetExpr(b, t, full, pos, se); err != nil {
 			return ttlDependentCauseErr(err, dberr.Sprintf("%s on the column %s of the table %s", dberr.Const(action), dberr.IdentOf(col), qualifiedIdent(full)), full)
 		}
 	}
@@ -349,7 +349,7 @@ func checkTTLForColumns(b alterBinder, t *catalog.Table, cols []catalog.ColumnID
 
 // checkTTLForAddedCheck re-checks the column TTL replacement rule for the
 // column read solely by ck when ck is a single-column CHECK constraint.
-func checkTTLForAddedCheck(b alterBinder, t *catalog.Table, ck catalog.Check, full string) error {
+func checkTTLForAddedCheck(b ddlBinder, t *catalog.Table, ck catalog.Check, full string) error {
 	if !slices.ContainsFunc(t.Columns, func(c catalog.Column) bool { return c.TTL.IsSome() }) {
 		return nil
 	}
@@ -358,7 +358,7 @@ func checkTTLForAddedCheck(b alterBinder, t *catalog.Table, ck catalog.Check, fu
 		return err
 	}
 	reads := map[int]bool{}
-	if _, err := ddlBinder(b).checkCondition(e, defRow(tableDef{t}, full), reads); err != nil {
+	if _, err := b.checkCondition(e, defRow(tableDef{t}, full), reads); err != nil {
 		return err
 	}
 	if len(reads) != 1 {
@@ -372,7 +372,7 @@ func checkTTLForAddedCheck(b alterBinder, t *catalog.Table, ck catalog.Check, fu
 
 // renameColumnInTTLPeers rewrites TTL expressions on every other table that
 // references colID on a.old via one or more LINK hops.
-func renameColumnInTTLPeers(b alterBinder, a *alteration, colID catalog.ColumnID, to string) error {
+func renameColumnInTTLPeers(b ddlBinder, a *alteration, colID catalog.ColumnID, to string) error {
 	oldTbl, isTable := a.old.table()
 	if !isTable {
 		return nil
@@ -417,7 +417,7 @@ func renameColumnInTTLPeers(b alterBinder, a *alteration, colID catalog.ColumnID
 // a.def itself (direct and self-linked) and on every other table referencing
 // (a.def.ID, col.ID) through LINK hops. It runs while col still holds the old
 // struct field name.
-func renameFieldInTTLs(b alterBinder, a *alteration, col catalog.Column, path []string, newName string) error {
+func renameFieldInTTLs(b ddlBinder, a *alteration, col catalog.Column, path []string, newName string) error {
 	defTbl, isTable := a.def.table()
 	if !isTable {
 		return nil

@@ -36,7 +36,7 @@ import (
 // value for the rows that are there, and fails with INVALID_REQUEST on a
 // table that existed before the transaction, also one without rows. A table
 // that the transaction created takes it.
-func (b alterBinder) addColumn(s *syntax.SchemaAlteration, a *alteration) (Statement, error) {
+func (b ddlBinder) addColumn(s *syntax.SchemaAlteration, a *alteration) (Statement, error) {
 	c, d, full := s.ColumnDef, a.def, a.full
 	def := d.columns()
 	name := c.Name.Name
@@ -62,7 +62,7 @@ func (b alterBinder) addColumn(s *syntax.SchemaAlteration, a *alteration) (State
 			}
 		}
 	}
-	typ, err := ddlBinder(b).bindColumnType(c.Type)
+	typ, err := b.bindColumnType(c.Type)
 	if err != nil {
 		return nil, err
 	}
@@ -78,7 +78,7 @@ func (b alterBinder) addColumn(s *syntax.SchemaAlteration, a *alteration) (State
 	switch {
 	case c.Default != nil:
 		def.Columns[pos].Default = &catalog.Expression{SQL: c.DefaultText}
-		x, err := ddlBinder(b).checkedDefault(d, full, def.Columns[pos], c.Default)
+		x, err := b.checkedDefault(d, full, def.Columns[pos], c.Default)
 		if err != nil {
 			return nil, err
 		}
@@ -88,7 +88,7 @@ func (b alterBinder) addColumn(s *syntax.SchemaAlteration, a *alteration) (State
 		a.origin = &ColumnExpr{Pos: pos, Value: x.AsEval()}
 	case c.Generated != nil:
 		def.Columns[pos].Generated = &catalog.Expression{SQL: c.GeneratedText}
-		if _, err := ddlBinder(b).generatedValue(d, full, def.Columns[pos], c.Generated); err != nil {
+		if _, err := b.generatedValue(d, full, def.Columns[pos], c.Generated); err != nil {
 			return nil, err
 		}
 		class = background
@@ -121,7 +121,7 @@ func (b alterBinder) addColumn(s *syntax.SchemaAlteration, a *alteration) (State
 	if err := b.checkAlterClass(s, a, class); err != nil {
 		return nil, err
 	}
-	if class == background && b.s.ec.job {
+	if class == background && b.s.job {
 		return bindStartJobAddColumn(b, a, def.Columns[pos])
 	}
 	return nil, nil
@@ -130,7 +130,7 @@ func (b alterBinder) addColumn(s *syntax.SchemaAlteration, a *alteration) (State
 // reaches reports whether the table from is the table to, or ENFORCED links
 // that do not allow NULL lead from it to the table to. It reads the definitions
 // through Reads, so the transaction conflicts with a change of them.
-func (b alterBinder) reaches(from, to catalog.ObjectID) (bool, error) {
+func (b ddlBinder) reaches(from, to catalog.ObjectID) (bool, error) {
 	seen := map[catalog.ObjectID]bool{}
 	for next := []catalog.ObjectID{from}; len(next) > 0; {
 		id := next[len(next)-1]
@@ -181,7 +181,7 @@ func isMandatoryLink(def *catalog.Table, l catalog.Link) (bool, error) {
 
 // readTable returns the definition of the table id, which a definition
 // names, through Reads.
-func (b alterBinder) readTable(id catalog.ObjectID) (*catalog.Table, error) {
+func (b ddlBinder) readTable(id catalog.ObjectID) (*catalog.Table, error) {
 	d, found, err := b.s.cfg.catalog.Reads.Descriptor(id)
 	if err != nil {
 		return nil, err
@@ -198,7 +198,7 @@ func (b alterBinder) readTable(id catalog.ObjectID) (*catalog.Table, error) {
 // when a alters the table, and otherwise a copy that a.peers holds, which
 // the statement writes. It reads the definition through Reads, so the
 // transaction conflicts with another change of the table.
-func (b alterBinder) peer(a *alteration, id catalog.ObjectID, name string) (*catalog.Table, error) {
+func (b ddlBinder) peer(a *alteration, id catalog.ObjectID, name string) (*catalog.Table, error) {
 	if t, ok := a.def.table(); ok && id == t.ID {
 		return t, nil
 	}
@@ -219,7 +219,7 @@ func (b alterBinder) peer(a *alteration, id catalog.ObjectID, name string) (*cat
 // of a copy of the definition that a.events holds, which the statement
 // writes. It reads the definition through Reads, so the transaction
 // conflicts with another change of the object.
-func (b alterBinder) eventPeer(a *alteration, id catalog.ObjectID, name string) (*catalog.EventSchema, error) {
+func (b ddlBinder) eventPeer(a *alteration, id catalog.ObjectID, name string) (*catalog.EventSchema, error) {
 	if i := slices.IndexFunc(a.events, func(p catalog.Definition) bool { return p.Def.Object().ID == id }); i >= 0 {
 		e, _ := catalog.EventsOf(a.events[i].Def)
 		return e, nil
@@ -291,7 +291,7 @@ func dependentsExist(column dberr.Ident, full string, objectType bindObjectType,
 // its target, go with the column. The rows keep the value of the column
 // until each is written again, and a read skips it: no column gets its ID
 // again.
-func (b alterBinder) dropColumn(s *syntax.SchemaAlteration, a *alteration) error {
+func (b ddlBinder) dropColumn(s *syntax.SchemaAlteration, a *alteration) error {
 	def, full := a.def.columns(), a.full
 	pos, err := alterColumnOf(a, s.Column, dberr.Sprintf("DROP COLUMN %s", dberr.IdentOf(s.Column)))
 	if err != nil {
@@ -367,7 +367,7 @@ func (b alterBinder) dropColumn(s *syntax.SchemaAlteration, a *alteration) error
 // the links of the table, and the tables whose links point to it, get the
 // new name too, and a CHECK constraint of the table that writes the name of
 // the table in front of a column writes the new name.
-func (b alterBinder) renameTable(s *syntax.SchemaAlteration, a *alteration) error {
+func (b ddlBinder) renameTable(s *syntax.SchemaAlteration, a *alteration) error {
 	to := s.NewName.Name
 	if err := types.CheckNameMsg(objectKindWord(a.kind), to); err != nil {
 		return err
@@ -447,7 +447,7 @@ func (b alterBinder) renameTable(s *syntax.SchemaAlteration, a *alteration) erro
 // name. When the column is the column of the primary key, the expressions
 // of the tables whose links point to the table, which read it after the
 // name of the link, write the new name too.
-func (b alterBinder) renameColumn(s *syntax.SchemaAlteration, a *alteration) error {
+func (b ddlBinder) renameColumn(s *syntax.SchemaAlteration, a *alteration) error {
 	def, full := a.def.columns(), a.full
 	pos, err := alterColumnOf(a, s.Column, dberr.Sprintf("RENAME COLUMN %s", dberr.IdentOf(s.Column)))
 	if err != nil {
@@ -501,7 +501,7 @@ func (b alterBinder) renameColumn(s *syntax.SchemaAlteration, a *alteration) err
 // INVALID_REQUEST. The column of TENANT KEY decides the tenant of each row,
 // which a statement names, and takes no DEFAULT either. A new DEFAULT
 // passes the checks of CREATE TABLE.
-func (b alterBinder) alterDefault(s *syntax.SchemaAlteration, a *alteration) error {
+func (b ddlBinder) alterDefault(s *syntax.SchemaAlteration, a *alteration) error {
 	def, full := a.def.columns(), a.full
 	what := dberr.Sprintf("SET DEFAULT on column %s", dberr.IdentOf(s.Column))
 	if s.Action == syntax.AlterDropDefault {
@@ -533,7 +533,7 @@ func (b alterBinder) alterDefault(s *syntax.SchemaAlteration, a *alteration) err
 		}
 	}
 	def.Columns[pos].Default = &catalog.Expression{SQL: s.DefaultText}
-	_, err = ddlBinder(b).checkedDefault(a.def, full, def.Columns[pos], s.Default)
+	_, err = b.checkedDefault(a.def, full, def.Columns[pos], s.Default)
 	return err
 }
 
@@ -585,7 +585,7 @@ func dropIndex(s *syntax.SchemaAlteration, a *alteration) error {
 // dropLink binds DROP LINK <name> into a: removes the link from the
 // definition of a and the incoming link record from the target table. The
 // indexes of its columns stay.
-func (b alterBinder) dropLink(s *syntax.SchemaAlteration, a *alteration) error {
+func (b ddlBinder) dropLink(s *syntax.SchemaAlteration, a *alteration) error {
 	def := a.def.columns()
 	name := s.LinkName.Name
 	if t, isTable := a.def.table(); isTable {

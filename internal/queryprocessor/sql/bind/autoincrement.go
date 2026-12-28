@@ -106,11 +106,11 @@ func (s *SetAutoIncrement) accept(v statementVisitors) { v.dml.setAutoIncrement(
 // expression has its type, as a value that an INSERT writes to the column
 // does: a literal and a bare parameter take the type of the column, also a
 // nominal type, and an expression of another type fails with TYPE_MISMATCH.
-func (b dmlBinder) bindSetAutoIncrement(s *syntax.SetAutoIncrement) (Statement, error) {
+func (b binder) bindSetAutoIncrement(s *syntax.SetAutoIncrement) (Statement, error) {
 	if err := b.checkTableWriteTarget(s.Table); err != nil {
 		return nil, err
 	}
-	t, err := stmtBinder(b).useTable(s.Table)
+	t, err := b.useTable(s.Table)
 	if err != nil {
 		return nil, err
 	}
@@ -125,7 +125,7 @@ func (b dmlBinder) bindSetAutoIncrement(s *syntax.SetAutoIncrement) (Statement, 
 	if !col.AutoIncrement {
 		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column %s of the table %s is not an AUTO_INCREMENT column, so it has no counter that SET AUTO_INCREMENT raises", dberr.IdentOf(col), qualifiedIdent(t.Name)))
 	}
-	value, err := exprBinder(b).assigned(s.Value, col, &scope{})
+	value, err := b.assigned(s.Value, col, &scope{})
 	if err != nil {
 		return nil, err
 	}

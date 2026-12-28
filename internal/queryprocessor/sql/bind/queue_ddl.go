@@ -93,7 +93,7 @@ func (b ddlBinder) bindCreateQueue(s *syntax.CreateQueue) (Statement, error) {
 		return nothingOr(n, err, statements.CreateQueue)
 	}
 	def := &catalog.Queue{}
-	if def.Schema, err = alterBinder(b).eventSchema(&s.EventDef, n.full, catalog.KindQueue); err != nil {
+	if def.Schema, err = b.eventSchema(&s.EventDef, n.full, catalog.KindQueue); err != nil {
 		return nil, err
 	}
 	if err := setEventSettings(def, s.Settings, ddlsettings.Create); err != nil {
@@ -131,7 +131,7 @@ func setQueue(def *catalog.Queue, values map[string]ddlsettings.Value) error {
 
 // bindAlterQueue binds ALTER QUEUE <queue> SET (<setting> = <value>, ...)
 // and ALTER QUEUE <queue> <action>, as bindAlterEvents does.
-func (b alterBinder) bindAlterQueue(s *syntax.AlterQueue) (Statement, error) {
+func (b ddlBinder) bindAlterQueue(s *syntax.AlterQueue) (Statement, error) {
 	return b.bindAlterEvents(catalog.KindQueue, &s.AlterEvents)
 }
 

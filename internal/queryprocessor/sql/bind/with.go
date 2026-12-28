@@ -68,7 +68,7 @@ func (*WithRef) source() {}
 // the queries inside it can read. sc is the scope of the level of q, with
 // no relation. Two queries of one WITH with one name fail with
 // INVALID_REQUEST.
-func (b queryBinder) bindWith(q *syntax.Query, sc *scope) error {
+func (b binder) bindWith(q *syntax.Query, sc *scope) error {
 	for i, cte := range q.With {
 		for _, before := range sc.level.with {
 			if before.name.Name == cte.Name.Name {
@@ -107,7 +107,7 @@ func shadow(sc *scope) *scope {
 // its rows. ok is false when name names no query of WITH, and then the item
 // is a table. A name with a namespace names a table. A name names the query
 // of WITH of the nearest level that has one of the name, before a table.
-func (b queryBinder) withQuery(name *syntax.TableName, sc *scope) (src Source, ok bool, err error) {
+func (b binder) withQuery(name *syntax.TableName, sc *scope) (src Source, ok bool, err error) {
 	if name.Name.Schema != nil {
 		return nil, false, nil
 	}

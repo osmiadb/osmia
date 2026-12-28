@@ -274,7 +274,7 @@ func newExpr(typ types.Type, eval evalFunc, xs ...*Expr) *Expr {
 
 // compile checks the expression e in the scope sc, where its place expects
 // no type, and returns it.
-func (b exprBinder) compile(e syntax.Expr, sc *scope) (*Expr, error) {
+func (b binder) compile(e syntax.Expr, sc *scope) (*Expr, error) {
 	return b.compileAs(e, sc, typerule.Expect{})
 }
 
@@ -283,7 +283,7 @@ func (b exprBinder) compile(e syntax.Expr, sc *scope) (*Expr, error) {
 // expects. Each form of expression has its check in the file of its area.
 // In a scope of a grouped query, an expression that is a key of GROUP BY
 // reads the key from the row of a group.
-func (b exprBinder) compileAs(e syntax.Expr, sc *scope, want typerule.Expect) (*Expr, error) {
+func (b binder) compileAs(e syntax.Expr, sc *scope, want typerule.Expect) (*Expr, error) {
 	if x := sc.group.key(e); x != nil {
 		return x, nil
 	}
@@ -291,7 +291,7 @@ func (b exprBinder) compileAs(e syntax.Expr, sc *scope, want typerule.Expect) (*
 }
 
 // compileForm checks the expression e by its form.
-func (b exprBinder) compileForm(e syntax.Expr, sc *scope, want typerule.Expect) (*Expr, error) {
+func (b binder) compileForm(e syntax.Expr, sc *scope, want typerule.Expect) (*Expr, error) {
 	switch e := e.(type) {
 	case *syntax.Literal:
 		return b.rowLiteral(literalExpr(typerule.ParseLiteral(e, false, want)))
@@ -336,7 +336,7 @@ func (b exprBinder) compileForm(e syntax.Expr, sc *scope, want typerule.Expect) 
 		}
 		return b.compileFold(e, sc)
 	case *syntax.Call:
-		return callBinder(b).compileCall(e, sc, want)
+		return b.compileCall(e, sc, want)
 	case *syntax.IsNull:
 		return b.compileIsNull(e, sc)
 	case *syntax.Between:
@@ -352,12 +352,12 @@ func (b exprBinder) compileForm(e syntax.Expr, sc *scope, want typerule.Expect) 
 	case *syntax.Optional:
 		return b.compileOptional(e, sc)
 	case *syntax.Exists:
-		x, _, err := queryBinder(b).compileExistsTerm(e, sc)
+		x, _, err := b.compileExistsTerm(e, sc)
 		return x, err
 	case *syntax.Subquery:
-		return queryBinder(b).compileScalarQuery(e, sc)
+		return b.compileScalarQuery(e, sc)
 	case *syntax.ArrayQuery:
-		return queryBinder(b).compileArrayQuery(e, sc)
+		return b.compileArrayQuery(e, sc)
 	}
 	return nil, notBuilt(dberr.Sprintf("this server does not run this expression"))
 }
@@ -411,7 +411,7 @@ func outerColumn(level, slot int, name string, nameID dberr.Ident, t types.Type)
 
 // compileNot checks NOT. Its operand is a BOOL, and NOT of UNKNOWN is
 // UNKNOWN.
-func (b exprBinder) compileNot(e *syntax.Unary, sc *scope) (*Expr, error) {
+func (b binder) compileNot(e *syntax.Unary, sc *scope) (*Expr, error) {
 	x, err := b.compileAs(e.X, sc, typerule.Expect{T: types.Of(types.Bool)})
 	if err != nil {
 		return nil, err
@@ -435,7 +435,7 @@ func (b exprBinder) compileNot(e *syntax.Unary, sc *scope) (*Expr, error) {
 const notBuiltBinary = "this server runs only the binary operators +, -, =, !=, <, <=, >, >=, IS DISTINCT FROM, and IS NOT DISTINCT FROM"
 
 // compileBinary checks the comparison e.
-func (b exprBinder) compileBinary(e *syntax.Binary, sc *scope) (*Expr, error) {
+func (b binder) compileBinary(e *syntax.Binary, sc *scope) (*Expr, error) {
 	name, ok := typerule.BinaryNameMsg(e.Op)
 	test := comparisons[e.Op]
 	if !ok || test == nil {
@@ -470,7 +470,7 @@ func (b exprBinder) compileBinary(e *syntax.Binary, sc *scope) (*Expr, error) {
 // operands checks the operands l and r of a comparison in the scope sc. The
 // operand of the lower rank is checked first, and the other expects its
 // type, unless both are literals that take their types from their place.
-func (b exprBinder) operands(l, r syntax.Expr, sc *scope) (*Expr, *Expr, error) {
+func (b binder) operands(l, r syntax.Expr, sc *scope) (*Expr, *Expr, error) {
 	if typerule.RankOf(r) < typerule.RankOf(l) {
 		y, x, err := b.ordered(r, l, sc)
 		return x, y, err
@@ -480,7 +480,7 @@ func (b exprBinder) operands(l, r syntax.Expr, sc *scope) (*Expr, *Expr, error) 
 
 // ordered checks first, and then second, which expects the type of first
 // unless first takes its type from its place.
-func (b exprBinder) ordered(first, second syntax.Expr, sc *scope) (*Expr, *Expr, error) {
+func (b binder) ordered(first, second syntax.Expr, sc *scope) (*Expr, *Expr, error) {
 	x, err := b.compile(first, sc)
 	if err != nil {
 		return nil, nil, err
@@ -540,7 +540,7 @@ func comparable(e *syntax.Binary, name dberr.Msg, a, b types.Type) error {
 // looks only at the value as a whole: a Struct whose fields are NULL is not
 // NULL. Its result is never NULL. IS NULL has IsNullForm, and IS NOT NULL has
 // NegatedForm with NegatedIsNull.
-func (b exprBinder) compileIsNull(e *syntax.IsNull, sc *scope) (*Expr, error) {
+func (b binder) compileIsNull(e *syntax.IsNull, sc *scope) (*Expr, error) {
 	x, err := b.compile(e.X, sc)
 	if err != nil {
 		return nil, err
@@ -571,7 +571,7 @@ func (b exprBinder) compileIsNull(e *syntax.IsNull, sc *scope) (*Expr, error) {
 // in the same order, and the planner narrows a scan by the terms of the
 // outermost chain of AND: parentheses do not change the range that a statement
 // reads.
-func (b exprBinder) compileLogic(e *syntax.Chain, sc *scope) (*Expr, error) {
+func (b binder) compileLogic(e *syntax.Chain, sc *scope) (*Expr, error) {
 	return compileLogicWith(e, func(t syntax.Expr) (*Expr, error) {
 		return b.compileAs(t, sc, typerule.Expect{T: types.Of(types.Bool)})
 	})
@@ -654,7 +654,7 @@ func compileLogicWith(e *syntax.Chain, compileTerm func(syntax.Expr) (*Expr, err
 
 // bindWhereTerm compiles one top-level AND term of WHERE, recording semi-join
 // candidate closures only for top-level EXISTS and subquery IN terms.
-func (b exprBinder) bindWhereTerm(e syntax.Expr, sc *scope, semis *semiScope) (*Expr, error) {
+func (b binder) bindWhereTerm(e syntax.Expr, sc *scope, semis *semiScope) (*Expr, error) {
 	if x := sc.group.key(e); x != nil {
 		return x, nil
 	}
@@ -666,7 +666,7 @@ func (b exprBinder) bindWhereTerm(e syntax.Expr, sc *scope, semis *semiScope) (*
 			})
 		}
 	case *syntax.Exists:
-		x, makeSemi, err := queryBinder(b).compileExistsTerm(e, sc)
+		x, makeSemi, err := b.compileExistsTerm(e, sc)
 		if err != nil {
 			return nil, err
 		}
@@ -683,7 +683,7 @@ func (b exprBinder) bindWhereTerm(e syntax.Expr, sc *scope, semis *semiScope) (*
 				}
 				x, makeSemi, err = b.compileTupleInQueryTerm(e, left, inOpName(e.Not), sc)
 			} else {
-				x, makeSemi, err = queryBinder(b).compileInQueryTerm(e, sc)
+				x, makeSemi, err = b.compileInQueryTerm(e, sc)
 			}
 			if err != nil {
 				return nil, err
@@ -699,7 +699,7 @@ func (b exprBinder) bindWhereTerm(e syntax.Expr, sc *scope, semis *semiScope) (*
 
 // condition checks the expression e of the clause clause, WHERE or ON, in
 // the scope sc. Its type is BOOL.
-func (b exprBinder) condition(e syntax.Expr, sc *scope, clause dberr.ConstMsg) (*Expr, error) {
+func (b binder) condition(e syntax.Expr, sc *scope, clause dberr.ConstMsg) (*Expr, error) {
 	x, err := b.compileAs(e, sc, typerule.Expect{T: types.Of(types.Bool)})
 	if err != nil {
 		return nil, err
@@ -713,7 +713,7 @@ func (b exprBinder) condition(e syntax.Expr, sc *scope, clause dberr.ConstMsg) (
 // where checks the condition e of the WHERE of a scan of the tables of the
 // scope sc, as condition does, and makes the semi-joins of its terms using a
 // local semiScope so semi-join candidate closures never outlive this call.
-func (b exprBinder) where(e syntax.Expr, sc *scope) (*Expr, error) {
+func (b binder) where(e syntax.Expr, sc *scope) (*Expr, error) {
 	semis := newSemiScope()
 	x, err := b.bindWhereTerm(e, sc, semis)
 	if err != nil {
@@ -722,13 +722,13 @@ func (b exprBinder) where(e syntax.Expr, sc *scope) (*Expr, error) {
 	if !typerule.IsNull(x.typ) && x.typ.Kind() != types.Bool {
 		return nil, typerule.Mismatch(e.Pos(), dberr.Sprintf("WHERE takes a condition of the type BOOL, and the expression has the type %s", dberr.IdentOf(x.typ)))
 	}
-	queryBinder(b).semiTerms(x, semis)
+	b.semiTerms(x, semis)
 	return x, nil
 }
 
 // assigned checks the expression e, whose value a statement writes to the
 // column col of a table. sc is the scope of the expression.
-func (b exprBinder) assigned(e syntax.Expr, col catalog.Column, sc *scope) (*Expr, error) {
+func (b binder) assigned(e syntax.Expr, col catalog.Column, sc *scope) (*Expr, error) {
 	x, err := b.compileAs(e, sc, typerule.Expect{T: col.Type})
 	if err != nil {
 		return nil, err

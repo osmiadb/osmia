@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/backup/objstore"
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -382,5 +383,103 @@ func TestTheLastSendWhenAlreadyHalted(t *testing.T) {
 				t.Errorf("haltReason after SendRest = %v, want %v", got, tc.wantHalt)
 			}
 		})
+	}
+}
+
+// The context that Config.LastSend gives bounds the requests of SendRest.
+func TestTheLastSendEndsWithTheContextOfLastSend(t *testing.T) {
+	rec := newRecordingStore(objstore.NewMem())
+	host := realHost(t)
+	l := newLifeWithConfig(t, rec, host, time.Hour, func(cfg *Config) {
+		cfg.LastSend = func(ctx context.Context) (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(ctx)
+			cancel()
+			return ctx, cancel
+		}
+	})
+	if err := l.VerifyDestinationAtBoot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	host.put(t, tenant, "x", "last")
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rec.ops = nil
+	if err := l.SendRest(t.Context(), advanceCloseCut(host)); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.ops) != 0 {
+		t.Errorf("SendRest made requests after the context of LastSend ended: %v", rec.ops)
+	}
+	if got := countEvent(l.logs.String(), "backup_behind_at_stop"); got != 1 {
+		t.Errorf("backup_behind_at_stop was logged %d times, want 1:\n%s", got, l.logs)
+	}
+}
+
+func TestTheLastSendReturnsAFailedLocalWrite(t *testing.T) {
+	host := realHost(t)
+	l := startLife(t, objstore.NewMem(), host)
+	host.put(t, tenant, "x", "last")
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	host.keepErr = diskerr.WriteFailed(errors.New("disk"))
+	if err := l.SendRest(t.Context(), advanceCloseCut(host)); !errors.Is(err, diskerr.ErrWriteFailed) {
+		t.Errorf("SendRest = %v, want the failed write", err)
+	}
+}
+
+func TestTheLastSendLogsThePendingBytes(t *testing.T) {
+	rec := newRecordingStore(objstore.NewMem())
+	host := realHost(t)
+	l := startLife(t, rec, host)
+	host.put(t, tenant, "x", "last")
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	host.unshipped = 4321
+	rec.onAction = func(objstore.Op, opt.Val[backupfmt.ObjectKey]) error { return objstore.ErrUnreachable }
+	if err := l.SendRest(t.Context(), advanceCloseCut(host)); err != nil {
+		t.Fatal(err)
+	}
+	if want := `"backup_pending_wal_bytes":4321`; !strings.Contains(l.logs.String(), want) {
+		t.Errorf("the log does not have %s:\n%s", want, l.logs)
+	}
+}
+
+// A base that waits at the destination does not cover a WAL gap above its
+// checkpoint, so SendRest uploads a base above the gap.
+func TestTheLastSendUploadsABaseAboveAGapAfterAWaitingBase(t *testing.T) {
+	mem := objstore.NewMem()
+	host := realHost(t)
+	l := startLife(t, mem, host)
+	host.clk.Advance(time.Millisecond)
+	host.put(t, tenant, "x", "in-base")
+	host.checkpoint(t, tenant)
+	l.enqueueBase(tenant)
+	for len(l.baseQueue) > 0 || l.base != nil {
+		if _, err := l.stepBase(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(l.uploaded) != 1 {
+		t.Fatalf("uploaded = %d bases, want 1", len(l.uploaded))
+	}
+	host.put(t, tenant, "x", "dropped")
+	host.put(t, tenant, "x", "last")
+	host.reclaimedBelow[tenant] = host.heldLSN[tenant]
+	host.checkpoint(t, tenant)
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.SendRest(t.Context(), advanceCloseCut(host)); err != nil {
+		t.Fatal(err)
+	}
+	if got := countEvent(l.logs.String(), "backup_behind_at_stop"); got != 0 {
+		t.Errorf("backup_behind_at_stop was logged %d times, want 0:\n%s", got, l.logs)
+	}
+	got, err := restoredAt(t, mem, host.clk.Now())
+	if err != nil || got["x"] != "last" {
+		t.Errorf("restored %v, %v, want x = last", got, err)
 	}
 }

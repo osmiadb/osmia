@@ -34,9 +34,14 @@ func newLife(t *testing.T, store objstore.Store, host *fakeHost) life {
 
 func newLifeWithRetention(t *testing.T, store objstore.Store, host *fakeHost, retention time.Duration) life {
 	t.Helper()
+	return newLifeWithConfig(t, store, host, retention, func(*Config) {})
+}
+
+func newLifeWithConfig(t *testing.T, store objstore.Store, host *fakeHost, retention time.Duration, edit func(*Config)) life {
+	t.Helper()
 	var logs bytes.Buffer
 	records := NewRecordStore(host)
-	s, err := New(Config{
+	cfg := Config{
 		Store:     store,
 		URL:       urlOf(store),
 		Retention: retention,
@@ -44,7 +49,9 @@ func newLifeWithRetention(t *testing.T, store objstore.Store, host *fakeHost, re
 		Host:      host,
 		Clock:     host.clk,
 		Logger:    logging.New(&logs, slog.LevelInfo),
-	})
+	}
+	edit(&cfg)
+	s, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

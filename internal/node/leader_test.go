@@ -6,18 +6,24 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/backup"
+	"github.com/osmiadb/osmia/internal/backup/objstore"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/journal/mem"
+	"github.com/osmiadb/osmia/internal/logging"
 )
 
 // setLog is a Journal whose state of the leadership the test sets.
@@ -155,4 +161,39 @@ func TestATermRaisesTheSharedLeaderClock(t *testing.T) {
 	if u := shared.NewV7(); bytes.Compare(u[:], before[:]) <= 0 || int64(binary.BigEndian.Uint64(u[:8])>>16) <= floor.UnixMilli() {
 		t.Errorf("after a term with the floor %s, the UUID %s is not after the floor", floor, u)
 	}
+}
+
+// A follower leaves the backup to the leader.
+func TestCloseOfAFollowerSendsNothing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		journals := map[ids.ShardID]journal.Log{}
+		for _, id := range AllShardIDs() {
+			l := newSetLog()
+			l.set(journal.LeaderState{Term: 2})
+			journals[id] = l
+		}
+		requests := 0
+		store := &requestStore{Store: objstore.NewMem(), onRequest: func() { requests++ }}
+		var logs bytes.Buffer
+		h, _, _ := testHalter()
+		n, err := Open(withExecutor(t, Options{
+			FS:       vfs.NewMem(),
+			Dir:      "/data",
+			Clock:    clock.Real{},
+			Stop:     h.Stop,
+			Journals: journals,
+			Logger:   logging.New(&logs, slog.LevelInfo),
+			Backup:   &backup.Options{Store: store, URL: "mem://follower", Retention: time.Hour},
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if err := n.Close(t.Context(), true); err != nil {
+			t.Fatal(err)
+		}
+		if requests != 0 || strings.Contains(logs.String(), "backup_behind_at_stop") {
+			t.Errorf("Close made %d requests and logged:\n%s", requests, &logs)
+		}
+	})
 }

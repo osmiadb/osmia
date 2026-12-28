@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -459,6 +461,91 @@ func TestSIGTERMSendsTheRestOfTheBackup(t *testing.T) {
 			t.Fatalf("restored rows = %v, want %v", got, want)
 		}
 	})
+
+	t.Run("the destination takes a request and does not answer", func(t *testing.T) {
+		srv := s3fake.New(s3fake.Options{Bucket: "stop-hang", ConditionalMode: s3fake.Conditional412})
+		defer srv.Close()
+		release := make(chan struct{})
+		defer close(release)
+		s, _ := startBackupServer(t, t.TempDir(), "s3://stop-hang/p", nil, s3Env(srv, false), false)
+		cl := newClient(t, s, entryGRPC)
+		cl.execDDL(t, sqlStep(createBodiesSQL))
+		waitBackupReady(t, cl)
+		srv.SetFault(func(*http.Request) s3fake.FaultAction {
+			<-release
+			return accessDenied
+		})
+		writeBodyRows(t, cl, 1, 3, "kept")
+		began := clock.Monotonic()
+		if code := s.stop(t); code != 0 {
+			t.Fatalf("exit code = %d, want 0", code)
+		}
+		// The server has 28 s from SIGTERM for the last send. The margins
+		// allow for a loaded machine.
+		if took := clock.Monotonic().Sub(began); took < 25*time.Second || took > 45*time.Second {
+			t.Errorf("the stop took %s, want about 28s", took)
+		}
+		if !hasEvent(s.p.logLines(), "backup_behind_at_stop") {
+			t.Fatalf("expected backup_behind_at_stop event: %v", s.p.logLines())
+		}
+	})
+
+	t.Run("SIGTERM during a start that waits for the destination", func(t *testing.T) {
+		srv := s3fake.New(s3fake.Options{Bucket: "stop-start", ConditionalMode: s3fake.Conditional412})
+		defer srv.Close()
+		dir := t.TempDir()
+		s, _ := startBackupServer(t, dir, "s3://stop-start/p", nil, s3Env(srv, false), false)
+		cl := newClient(t, s, entryGRPC)
+		cl.execDDL(t, sqlStep(createBodiesSQL))
+		waitBackupReady(t, cl)
+		srv.SetFault(func(*http.Request) s3fake.FaultAction { return accessDenied })
+		writeBodyRows(t, cl, 1, 3, "kept")
+		if err := s.p.proc.Signal(syscall.SIGKILL); err != nil {
+			t.Fatal(err)
+		}
+		s.p.wait(t)
+
+		// The first request of the next start gets no answer, so the start
+		// waits. Each later request fails.
+		asked, release := make(chan struct{}), make(chan struct{})
+		defer close(release)
+		var first atomic.Bool
+		srv.SetFault(func(*http.Request) s3fake.FaultAction {
+			if first.CompareAndSwap(false, true) {
+				close(asked)
+				<-release
+			}
+			return accessDenied
+		})
+		p := startOsmia(t, []string{"--listen", listenAnyPort, "--data-dir", dir, "--backup-url", "s3://stop-start/p"}, s3Env(srv, false))
+		<-asked
+		if err := p.proc.Signal(syscall.SIGTERM); err != nil {
+			t.Fatal(err)
+		}
+		if code := p.wait(t); code != 0 {
+			t.Fatalf("exit code = %d, want 0", code)
+		}
+		if pending := behindAtStopBytes(t, p.logLines()); pending <= 0 {
+			t.Errorf("backup_pending_wal_bytes = %d, want more than 0", pending)
+		}
+	})
+}
+
+var accessDenied = s3fake.FaultAction{Status: http.StatusForbidden, Code: "AccessDenied", Message: "denied"}
+
+// behindAtStopBytes returns backup_pending_wal_bytes of the
+// backup_behind_at_stop event of lines.
+func behindAtStopBytes(t *testing.T, lines []outputLine) int64 {
+	t.Helper()
+	i := slices.IndexFunc(lines, eventLine("backup_behind_at_stop"))
+	if i < 0 {
+		t.Fatalf("no backup_behind_at_stop event: %v", lines)
+	}
+	pending, ok := lines[i].fields["backup_pending_wal_bytes"].(float64)
+	if !ok {
+		t.Fatalf("backup_pending_wal_bytes is not a number: %v", lines[i])
+	}
+	return int64(pending)
 }
 
 func TestSIGTERMWhenBackupAlreadyHalted(t *testing.T) {

@@ -98,6 +98,25 @@ func TestAttachmentsLifecycle(t *testing.T) {
 	}
 }
 
+// TestLastSendEndsWithinTheGracePeriod counts the bound of the last send from
+// the start of the stop, and not from its own start.
+func TestLastSendEndsWithinTheGracePeriod(t *testing.T) {
+	for _, waited := range []time.Duration{0, stopWaitLimit} {
+		synctest.Test(t, func(t *testing.T) {
+			gate := NewPhaseGate(PhaseDeps{Config: config.Config{}, Logger: logging.New(&bytes.Buffer{}, slog.LevelInfo), Halt: nil, Conns: nil})
+			gate.stopping(t.Context())
+			<-clock.NewElapsedTimer(waited).C()
+			ctx, cancel := gate.LastSend(t.Context())
+			defer cancel()
+			began := clock.Monotonic()
+			<-ctx.Done()
+			if got, want := clock.Monotonic().Sub(began), lastSendLimit-waited; got != want {
+				t.Errorf("after a wait of %s, the last send ends after %s, want %s", waited, got, want)
+			}
+		})
+	}
+}
+
 type stubCloneSource struct{}
 
 func (stubCloneSource) StreamClone(context.Context, func(*osmiav1.CloneResponse) error) error {

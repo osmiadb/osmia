@@ -1,0 +1,528 @@
+package backup
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"maps"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/backup/objstore"
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
+	"github.com/osmiadb/osmia/internal/format/backupfmt"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/opt"
+)
+
+func advanceCloseCut(h *fakeHost) CloseCutFunc {
+	return func(context.Context) (time.Time, error) {
+		h.clk.Advance(time.Millisecond)
+		return h.clk.Now().UTC(), nil
+	}
+}
+
+func TestTheLastSendAfterClose(t *testing.T) {
+	ended, end := context.WithCancel(t.Context())
+	end()
+
+	for _, tc := range []struct {
+		name     string
+		ctx      context.Context
+		unbooted bool
+		before   func(t *testing.T, l life, rec *recordingStore)
+		wantVal  string
+		wantSent bool
+		behind   int
+		wantHalt opt.Val[HaltReason]
+	}{
+		{
+			name:     "it sends all",
+			ctx:      t.Context(),
+			before:   func(*testing.T, life, *recordingStore) {},
+			wantVal:  "last",
+			wantSent: true,
+		},
+		{
+			name: "a pass was in progress with an old cut",
+			ctx:  t.Context(),
+			before: func(t *testing.T, l life, _ *recordingStore) {
+				l.host.put(t, tenant, "x", "stale")
+				l.host.clk.Advance(time.Millisecond)
+				l.pass(t)
+				last, ok := l.led.Last().Get()
+				if !ok || !last.Commit.Restorable {
+					t.Fatalf("expected restorable commit before injecting old pass, got ok=%t restorable=%t", ok, last.Commit.Restorable)
+				}
+				oldCut := l.host.clk.Now()
+				l.host.clk.Advance(time.Millisecond)
+				l.host.put(t, tenant, "x", "last")
+				l.Shipper.pass = &walPass{
+					cut:             oldCut,
+					shards:          l.host.ShardIDs(),
+					ends:            maps.Clone(l.ends),
+					bytes:           maps.Clone(l.bytes),
+					holes:           maps.Clone(l.holes),
+					uploadedPostCut: map[ids.ShardID]int64{},
+				}
+			},
+			wantVal:  "last",
+			wantSent: true,
+		},
+		{
+			name: "the destination does not answer",
+			ctx:  t.Context(),
+			before: func(_ *testing.T, _ life, rec *recordingStore) {
+				rec.onAction = func(objstore.Op, opt.Val[backupfmt.ObjectKey]) error { return objstore.ErrUnreachable }
+			},
+			wantVal:  "last",
+			wantSent: false,
+			behind:   1,
+		},
+		{
+			name:     "the destination never answered",
+			ctx:      t.Context(),
+			unbooted: true,
+			before: func(t *testing.T, _ life, rec *recordingStore) {
+				asked := 0
+				rec.onAction = func(objstore.Op, opt.Val[backupfmt.ObjectKey]) error {
+					if asked++; asked > 1 {
+						t.Error("the last send asked again after the first failure")
+					}
+					return objstore.ErrUnreachable
+				}
+			},
+			wantVal:  "last",
+			wantSent: false,
+			behind:   1,
+		},
+		{
+			name:     "no time is left",
+			ctx:      ended,
+			before:   func(*testing.T, life, *recordingStore) {},
+			wantVal:  "last",
+			wantSent: false,
+			behind:   1,
+		},
+		{
+			name:     "a shard has no base",
+			ctx:      t.Context(),
+			unbooted: true,
+			before:   func(*testing.T, life, *recordingStore) {},
+			wantVal:  "last",
+			wantSent: true,
+		},
+		{
+			name:     "an empty shard has no base and clock advances during hold",
+			ctx:      t.Context(),
+			unbooted: true,
+			before: func(t *testing.T, l life, _ *recordingStore) {
+				if l.host.heldLSN[shardmap.GlobalID] != 0 {
+					t.Fatalf("expected empty global shard, got LSN %d", l.host.heldLSN[shardmap.GlobalID])
+				}
+				var onHold func(ids.ShardID) (HeldCheckpoint, error)
+				onHold = func(sh ids.ShardID) (HeldCheckpoint, error) {
+					// Advance the clock during meta's hold (before global's
+					// stepBase samples baseCut) so global's empty-shard base
+					// gets CutTime strictly after round 0's cut.
+					if sh == shardmap.MetaID {
+						l.host.clk.Advance(time.Millisecond)
+					}
+					l.host.mu.Lock()
+					l.host.onHold = nil
+					l.host.mu.Unlock()
+					held, err := l.host.HoldShardCheckpoint(t.Context(), sh)
+					l.host.mu.Lock()
+					l.host.onHold = onHold
+					l.host.mu.Unlock()
+					return held, err
+				}
+				l.host.onHold = onHold
+			},
+			wantVal:  "last",
+			wantSent: true,
+		},
+		{
+			name:     "a shard has no base and gives no checkpoint",
+			ctx:      t.Context(),
+			unbooted: true,
+			before: func(_ *testing.T, l life, _ *recordingStore) {
+				l.host.holdErr = errors.New("no checkpoint")
+			},
+			wantVal:  "last",
+			wantSent: false,
+			behind:   1,
+		},
+		{
+			name:     "the time ends during a base",
+			ctx:      t.Context(),
+			unbooted: true,
+			before: func(_ *testing.T, _ life, rec *recordingStore) {
+				rec.onAction = func(op objstore.Op, key opt.Val[backupfmt.ObjectKey]) error {
+					if k, ok := key.Get(); ok && op == objstore.OpPutExclusive && strings.Contains(k.String(), "/f/") {
+						return context.DeadlineExceeded
+					}
+					return nil
+				}
+			},
+			wantVal:  "last",
+			wantSent: false,
+			behind:   1,
+		},
+		{
+			name: "another server sent",
+			ctx:  t.Context(),
+			before: func(t *testing.T, l life, rec *recordingStore) {
+				other := l.host.dataDirCopy()
+				other.put(t, tenant, "x", "other")
+				startLife(t, rec.Store, other)
+			},
+			wantVal:  "last",
+			wantSent: false,
+			behind:   1,
+			wantHalt: opt.Some(HaltHistoryConflict),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := objstore.NewMem()
+			rec := newRecordingStore(mem)
+			host := realHost(t)
+			var l life
+			if tc.unbooted {
+				l = newLife(t, rec, host)
+			} else {
+				l = startLife(t, rec, host)
+			}
+			host.clk.Advance(time.Millisecond)
+			host.put(t, tenant, "x", tc.wantVal)
+			if tc.unbooted {
+				host.checkpoint(t, tenant)
+			}
+			tc.before(t, l, rec)
+			if err := l.Close(); err != nil {
+				t.Fatal(err)
+			}
+			rec.ops = nil
+			if err := l.SendRest(tc.ctx, advanceCloseCut(host)); err != nil {
+				t.Fatal(err)
+			}
+			if got := countEvent(l.logs.String(), "backup_behind_at_stop"); got != tc.behind {
+				t.Errorf("backup_behind_at_stop was logged %d times, want %d:\n%s", got, tc.behind, l.logs)
+			}
+			if got := l.haltedWith(); got != tc.wantHalt {
+				t.Errorf("haltReason = %v, want %v", got, tc.wantHalt)
+			}
+			for sh, held := range host.lastHeld {
+				if held != nil && !held.closed {
+					t.Errorf("held checkpoint for shard %q was not released", sh)
+				}
+			}
+			if tc.wantSent {
+				got, err := restoredAt(t, mem, host.clk.Now())
+				if err != nil {
+					t.Fatalf("restoredAt: %v", err)
+				}
+				if got["x"] != tc.wantVal {
+					t.Errorf("restored x = %q, want %q", got["x"], tc.wantVal)
+				}
+				if host.markedShipped[tenant] != host.heldLSN[tenant] {
+					t.Errorf("markedShipped[tenant] = %d, want %d", host.markedShipped[tenant], host.heldLSN[tenant])
+				}
+			} else if got, err := restoredAt(t, mem, host.clk.Now()); err == nil && got["x"] == tc.wantVal {
+				t.Errorf("restored x = %q even though send was expected to fail", got["x"])
+			}
+		})
+	}
+}
+
+func TestTheLastSendClosesAGap(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		commitGapFirst bool
+	}{
+		{name: "gap discovered at stop", commitGapFirst: false},
+		{name: "gap already present before close", commitGapFirst: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := objstore.NewMem()
+			host := realHost(t)
+			l := startLife(t, mem, host)
+			host.clk.Advance(time.Millisecond)
+			host.put(t, tenant, "x", "gap-dropped")
+			host.clk.Advance(time.Millisecond)
+			host.put(t, tenant, "x", "after-gap")
+			host.reclaimedBelow[tenant] = host.heldLSN[tenant]
+			if tc.commitGapFirst {
+				l.pass(t)
+				if len(l.holes) == 0 {
+					t.Fatal("expected gap recorded before Close")
+				}
+			}
+			host.checkpoint(t, tenant)
+			if err := l.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := l.SendRest(t.Context(), advanceCloseCut(host)); err != nil {
+				t.Fatal(err)
+			}
+			if got := countEvent(l.logs.String(), "backup_behind_at_stop"); got != 0 {
+				t.Fatalf("backup_behind_at_stop logged %d times, want 0:\n%s", got, l.logs)
+			}
+			got, err := restoredAt(t, mem, host.clk.Now())
+			if err != nil {
+				t.Fatalf("restoredAt: %v", err)
+			}
+			if got["x"] != "after-gap" {
+				t.Fatalf("restored x = %q, want %q", got["x"], "after-gap")
+			}
+		})
+	}
+}
+
+func TestTheLastSendWhenAlreadyHalted(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		wantHalt HaltReason
+		halt     func(t *testing.T, mem *objstore.Mem, host *fakeHost, l life)
+	}{
+		{
+			name:     "HISTORY_CONFLICT",
+			wantHalt: HaltHistoryConflict,
+			halt: func(t *testing.T, mem *objstore.Mem, host *fakeHost, l life) {
+				other := host.dataDirCopy()
+				other.put(t, tenant, "x", "other")
+				startLife(t, mem, other)
+				host.clk.Advance(time.Millisecond)
+				host.put(t, tenant, "x", "orig")
+				l.nextWAL = instant{}
+				driveUntilIdle(t, l.Shipper, 64)
+			},
+		},
+		{
+			name:     "DESTINATION_MISSING",
+			wantHalt: HaltDestinationMissing,
+			halt: func(t *testing.T, mem *objstore.Mem, host *fakeHost, l life) {
+				if err := mem.Delete(t.Context(), backupfmt.FirstItemKey()); err != nil {
+					t.Fatal(err)
+				}
+				host.clk.Advance(lookInterval + time.Second)
+				l.nextLook = instant{}
+				driveUntilIdle(t, l.Shipper, 64)
+			},
+		},
+		{
+			name:     "DESTINATION_IN_USE",
+			wantHalt: HaltDestinationInUse,
+			halt: func(t *testing.T, mem *objstore.Mem, host *fakeHost, l life) {
+				otherID, err := ids.NewDatabaseID(rand.Reader)
+				if err != nil {
+					t.Fatal(err)
+				}
+				otherHist, err := ids.NewHistoryID(rand.Reader)
+				if err != nil {
+					t.Fatal(err)
+				}
+				otherDH, err := ids.NewDatabaseHistory(otherID, 1, otherHist)
+				if err != nil {
+					t.Fatal(err)
+				}
+				other := newFakeHost(otherDH, newFakeClock(historyT0), host.shards...)
+				startLife(t, mem, other)
+				// Replace record's destination unreachable boot state via Step.
+				l.nextLook = instant{}
+				driveUntilIdle(t, l.Shipper, 64)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := objstore.NewMem()
+			rec := newRecordingStore(mem)
+			host := realHost(t)
+			var l life
+			if tc.wantHalt == HaltDestinationInUse {
+				// Fail initial boot check so the shipper starts unbooted, then
+				// plant a foreign DB and let Step halt with DESTINATION_IN_USE.
+				rec.onAction = func(objstore.Op, opt.Val[backupfmt.ObjectKey]) error {
+					return objstore.ErrUnreachable
+				}
+				l = newLife(t, rec, host)
+				if err := l.VerifyDestinationAtBoot(t.Context()); err != nil {
+					t.Fatalf("VerifyDestinationAtBoot with unreachable dest: %v", err)
+				}
+				rec.onAction = nil
+			} else {
+				l = startLife(t, rec, host)
+			}
+			tc.halt(t, mem, host, l)
+			if got := l.haltedWith(); got != opt.Some(tc.wantHalt) {
+				t.Fatalf("haltReason before SendRest = %v, want %v (logs:\n%s)", got, tc.wantHalt, l.logs)
+			}
+			if err := l.Close(); err != nil {
+				t.Fatal(err)
+			}
+			rec.ops = nil
+			closeCutCalled := false
+			if err := l.SendRest(t.Context(), func(context.Context) (time.Time, error) {
+				closeCutCalled = true
+				return time.Time{}, errors.New("closeCut must not be called when halted")
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if closeCutCalled {
+				t.Error("closeCut was called for an already-halted backup")
+			}
+			if len(rec.ops) != 0 {
+				t.Errorf("SendRest made %d destination requests for an already-halted backup: %v", len(rec.ops), rec.ops)
+			}
+			if got := countEvent(l.logs.String(), "backup_behind_at_stop"); got != 0 {
+				t.Errorf("backup_behind_at_stop logged %d times for an already-halted backup, want 0:\n%s", got, l.logs)
+			}
+			if got := l.haltedWith(); got != opt.Some(tc.wantHalt) {
+				t.Errorf("haltReason after SendRest = %v, want %v", got, tc.wantHalt)
+			}
+		})
+	}
+}
+
+// The context that Config.LastSend gives bounds the requests of SendRest.
+func TestTheLastSendEndsWithTheContextOfLastSend(t *testing.T) {
+	rec := newRecordingStore(objstore.NewMem())
+	host := realHost(t)
+	l := newLifeWithConfig(t, rec, host, time.Hour, func(cfg *Config) {
+		cfg.LastSend = func(ctx context.Context) (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(ctx)
+			cancel()
+			return ctx, cancel
+		}
+	})
+	if err := l.VerifyDestinationAtBoot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	host.put(t, tenant, "x", "last")
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rec.ops = nil
+	if err := l.SendRest(t.Context(), advanceCloseCut(host)); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.ops) != 0 {
+		t.Errorf("SendRest made requests after the context of LastSend ended: %v", rec.ops)
+	}
+	if got := countEvent(l.logs.String(), "backup_behind_at_stop"); got != 1 {
+		t.Errorf("backup_behind_at_stop was logged %d times, want 1:\n%s", got, l.logs)
+	}
+}
+
+func TestTheLastSendReturnsAFailedLocalWrite(t *testing.T) {
+	host := realHost(t)
+	l := startLife(t, objstore.NewMem(), host)
+	host.put(t, tenant, "x", "last")
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	host.keepErr = diskerr.WriteFailed(errors.New("disk"))
+	if err := l.SendRest(t.Context(), advanceCloseCut(host)); !errors.Is(err, diskerr.ErrWriteFailed) {
+		t.Errorf("SendRest = %v, want the failed write", err)
+	}
+}
+
+func TestTheLastSendLogsThePendingBytes(t *testing.T) {
+	rec := newRecordingStore(objstore.NewMem())
+	host := realHost(t)
+	l := startLife(t, rec, host)
+	host.put(t, tenant, "x", "last")
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	host.unshipped = 4321
+	rec.onAction = func(objstore.Op, opt.Val[backupfmt.ObjectKey]) error { return objstore.ErrUnreachable }
+	if err := l.SendRest(t.Context(), advanceCloseCut(host)); err != nil {
+		t.Fatal(err)
+	}
+	if want := `"backup_pending_wal_bytes":4321`; !strings.Contains(l.logs.String(), want) {
+		t.Errorf("the log does not have %s:\n%s", want, l.logs)
+	}
+}
+
+// A base that waits at the destination does not cover a WAL gap above its
+// checkpoint, so SendRest uploads a base above the gap.
+func TestTheLastSendUploadsABaseAboveAGapAfterAWaitingBase(t *testing.T) {
+	mem := objstore.NewMem()
+	host := realHost(t)
+	l := startLife(t, mem, host)
+	host.clk.Advance(time.Millisecond)
+	host.put(t, tenant, "x", "in-base")
+	host.checkpoint(t, tenant)
+	l.enqueueBase(tenant)
+	for len(l.baseQueue) > 0 || l.base != nil {
+		if _, err := l.stepBase(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(l.uploaded) != 1 {
+		t.Fatalf("uploaded = %d bases, want 1", len(l.uploaded))
+	}
+	host.put(t, tenant, "x", "dropped")
+	host.put(t, tenant, "x", "last")
+	host.reclaimedBelow[tenant] = host.heldLSN[tenant]
+	host.checkpoint(t, tenant)
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.SendRest(t.Context(), advanceCloseCut(host)); err != nil {
+		t.Fatal(err)
+	}
+	if got := countEvent(l.logs.String(), "backup_behind_at_stop"); got != 0 {
+		t.Errorf("backup_behind_at_stop was logged %d times, want 0:\n%s", got, l.logs)
+	}
+	got, err := restoredAt(t, mem, host.clk.Now())
+	if err != nil || got["x"] != "last" {
+		t.Errorf("restored %v, %v, want x = last", got, err)
+	}
+}
+
+// A newer history that the last send finds stops the server with exit code 3,
+// and the data directory keeps the mark.
+func TestTheLastSendFindsANewerHistory(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		unbooted bool
+	}{
+		{name: "at a look"},
+		{name: "at the first contact", unbooted: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := objstore.NewMem()
+			host := realHost(t)
+			l := startLife(t, mem, host)
+			host.put(t, tenant, "x", "1")
+			l.pass(t)
+			cut, st, fl := cutAtHead(t, mem, host.clk.Now())
+			_, dest := currentDest(t, mem)
+			newDH := makeDH(t, host.history.DatabaseID(), 2, 0x22)
+			plantHistory(t, mem, dest, 2, newDH, opt.Some(cut), truncatedHost(t, host, newDH, host.clk.Now()), 1, host.clk.Now(), 0x22, true, opt.Some(st), fl)
+			if tc.unbooted {
+				l = newLife(t, mem, host)
+			}
+			host.put(t, tenant, "x", "last")
+			if err := l.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			err := l.SendRest(t.Context(), advanceCloseCut(host))
+
+			assertExit3ViaHalt(t, err, 1, 2)
+			assertSupersededMark(t, host, host.history, 2)
+			if got := countEvent(l.logs.String(), "backup_behind_at_stop"); got != 0 {
+				t.Errorf("backup_behind_at_stop was logged %d times, want 0:\n%s", got, l.logs)
+			}
+			// The stop writes the line, so SendRest writes none.
+			if got := countEvent(l.logs.String(), "backup_superseded"); got != 0 {
+				t.Errorf("SendRest logged backup_superseded %d times, want 0:\n%s", got, l.logs)
+			}
+		})
+	}
+}

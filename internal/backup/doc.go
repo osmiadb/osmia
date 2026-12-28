@@ -104,13 +104,21 @@
 //     the record holds a durable superseded mark matching the database
 //     identity, in which case startup is refused with DestinationError.
 //   - A superseded history encountered after boot (including during first
-//     contact, look, GC check, close, or stepHalted) returns TakenOverError
+//     contact, look, GC check, close, stepHalted, or SendRest) returns TakenOverError
 //     (implementing halt.Ended) after persisting the superseded mark, stopping
 //     the process with backup_superseded and exit code 3. Other refusals
 //     encountered after boot permanently halt shipping and retention
 //     (recording backup_halt_reason and emitting backup_history_conflict,
 //     backup_destination_missing, or backup_destination_in_use) while
 //     continuing Look every 5 seconds and keeping the service running.
+//   - After Close on a planned stop, SendRest ships remaining WAL and any
+//     missing or gap-covering base checkpoint (within Config.LastSend) and
+//     proves the resulting restorable commit with a look, logging
+//     backup_behind_at_stop if anything remains unsent. A superseded history
+//     that SendRest finds returns TakenOverError in its place, without
+//     backup_behind_at_stop. If shipping was
+//     already permanently halted, SendRest sends nothing, emits no
+//     backup_behind_at_stop event, and leaves the halt reason intact.
 //   - Shipper.now is the sole function reading the wall clock and monotonic
 //     clock in Shipper.
 //

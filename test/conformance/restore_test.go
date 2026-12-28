@@ -338,15 +338,22 @@ func TestRestorePointInTimeValidationAndQuiesce(t *testing.T) {
 	t.Run("reject_after_t_safe", func(t *testing.T) {
 		parent := t.TempDir()
 		rdir := filepath.Join(parent, "restored")
-		reqStr := tSafe.Add(time.Microsecond).UTC().Format(time.RFC3339Nano)
-		safeStr := tSafe.UTC().Format(time.RFC3339Nano)
+		req := tSafe.Add(time.Microsecond).UTC()
+		reqStr := req.Format(time.RFC3339Nano)
 		r := runCLI(t, []string{"restore", "--from", "file://" + bdir, "--to-time", reqStr, "--data-dir", rdir}, nil, "")
 		if r.code != 1 {
 			t.Fatalf("exit = %d, want 1 (stderr=%q)", r.code, r.stderr)
 		}
-		rangeRe := regexp.MustCompile(`\[[0-9T:.+-]+Z, ` + regexp.QuoteMeta(safeStr) + `\]`)
-		if !strings.Contains(r.stderr, reqStr) || !rangeRe.MatchString(r.stderr) {
-			t.Fatalf("stderr = %q, want requested time %s and [T_min, %s] range", r.stderr, reqStr, safeStr)
+		// Clean SIGTERM shutdown ships a final closed cut, so the archived
+		// T_safe may be at or slightly after the pre-stop observation.
+		rangeRe := regexp.MustCompile(`\[[0-9T:.+-]+Z, ([0-9T:.+-]+Z)\]`)
+		m := rangeRe.FindStringSubmatch(r.stderr)
+		if !strings.Contains(r.stderr, reqStr) || m == nil {
+			t.Fatalf("stderr = %q, want requested time %s and [T_min, T_safe] range", r.stderr, reqStr)
+		}
+		finalSafe, perr := time.Parse(time.RFC3339Nano, m[1])
+		if perr != nil || finalSafe.Before(tSafe) || !finalSafe.Before(req) {
+			t.Fatalf("stderr range upper bound %q (err=%v), want in [%s, %s)", m[1], perr, tSafe.UTC().Format(time.RFC3339Nano), reqStr)
 		}
 		if entries, err := os.ReadDir(parent); err != nil || len(entries) != 0 {
 			t.Fatalf("parent leftover = %v, err = %v", entries, err)

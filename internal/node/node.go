@@ -1049,7 +1049,8 @@ func (e expiringViews) View() (queryprocessor.View, error) {
 // the leader and the dispatchers of the Consumers, drains all shard
 // processors, optionally syncs pending catalog
 // changes, stops shard Run loops, closes the checkpoint task, optionally
-// checkpoints all dirty shards, and
+// checkpoints all dirty shards and, when the Journals say that the node leads
+// every shard, also before Lead returned, sends the rest of the backup, and
 // closes ShardLogs, CommitLog, State Machines, and kv.Pool.
 func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 	var err error
@@ -1111,6 +1112,9 @@ func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 				err = errors.Join(err, fmt.Errorf("flush token usage on close: %w", terr))
 			}
 		}
+	}
+	if err == nil && checkpoint && n.shipper != nil && n.journalsLead() {
+		err = n.shipper.SendRest(ctx, nodeBackupHost{n: n}.closeCutAtStop)
 	}
 	for _, sh := range n.shards {
 		if cur := sh.state.Swap(nil); cur != nil {

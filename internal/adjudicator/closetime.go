@@ -30,6 +30,25 @@ func (a *Adjudicator) CloseTime(ctx context.Context) (time.Time, error) {
 	return closed, nil
 }
 
+// CloseTimeAtStop is CloseTime on a node that stops and leads the shard until
+// its Journal closes. At the limit of the stop, StopWaiting ends the waits of
+// the commits, and the term goes on. So CloseTimeAtStop waits for the Journal
+// until ctx ends, also after StopWaiting.
+func (a *Adjudicator) CloseTimeAtStop(ctx context.Context) (time.Time, error) {
+	closed := a.clock.ReserveClosedTime()
+	if err := a.lockRead(ctx); err != nil {
+		return time.Time{}, err
+	}
+	ticket := a.appender.lastTicket
+	a.unlock()
+	if !ticket.IsZero() {
+		if err := a.appender.journal.WaitCommitted(ctx, ticket); err != nil {
+			return time.Time{}, fmt.Errorf("wait for closed timestamp ticket at LSN %d at the stop: %w", ticket.LSN(), err)
+		}
+	}
+	return closed, nil
+}
+
 // WaitClosed acquires and releases serial to observe the last appended ticket
 // and waits until that ticket is durably committed in the Journal. Callers
 // that reserve a shared closed timestamp on LeaderClock across multiple shards

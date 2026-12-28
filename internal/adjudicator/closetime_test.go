@@ -60,12 +60,12 @@ type closeTimeJournal struct {
 	last      logentry.LSN
 	entries   []logentry.Entry
 	committed logentry.LSN
-	unblock   chan struct{}
+	waiting   []func()
 	holdWait  bool
 }
 
 func newCloseTimeJournal() *closeTimeJournal {
-	return &closeTimeJournal{unblock: make(chan struct{})}
+	return &closeTimeJournal{}
 }
 
 func (j *closeTimeJournal) Append(_ context.Context, data []byte) (logentry.Appended, error) {
@@ -89,9 +89,12 @@ func (j *closeTimeJournal) WaitCommitted(ctx context.Context, ticket logentry.Ti
 		j.mu.Unlock()
 		return nil
 	}
-	ch := j.unblock
+	woken := make(chan struct{})
+	wake := sync.OnceFunc(func() { close(woken) })
+	j.waiting = append(j.waiting, wake)
 	j.mu.Unlock()
-	<-ch
+	defer context.AfterFunc(ctx, wake)()
+	<-woken
 	return ctx.Err()
 }
 
@@ -99,7 +102,10 @@ func (j *closeTimeJournal) releaseAll() {
 	j.mu.Lock()
 	j.holdWait = false
 	j.committed = j.last
-	close(j.unblock)
+	for _, wake := range j.waiting {
+		wake()
+	}
+	j.waiting = nil
 	j.mu.Unlock()
 }
 
@@ -206,6 +212,39 @@ func TestCloseTimeOnEndedTermReturnsLeaderUnavailable(t *testing.T) {
 		a.StopWaiting()
 		_, err := a.CloseTime(t.Context())
 		wantReason(t, "CloseTime after StopWaiting with one append", err, reasons.LeaderUnavailable)
+	})
+}
+
+// TestCloseTimeAtStopWaitsForTheJournalAfterStopWaiting closes the time after
+// the limit of the stop passed, while the Journal still writes an entry.
+func TestCloseTimeAtStopWaitsForTheJournalAfterStopWaiting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		j := newCloseTimeJournal()
+		j.holdWait = true
+		clk := &adjustableClock{now: t0}
+		a := Start(Config{Journal: j, Clock: clk})
+		a.StopWaiting()
+		ans, err := a.Commit(t.Context(), write(0, "a"))
+		if err != nil || ans.Kind != commitrequest.Unknown {
+			t.Fatalf("the commit after the limit of the stop = %+v, %v, want Unknown", ans, err)
+		}
+		clk.set(t0.Add(time.Second))
+		closed := make(chan time.Time, 1)
+		go func() {
+			at, err := a.CloseTimeAtStop(t.Context())
+			if err != nil {
+				t.Error(err)
+			}
+			closed <- at
+		}()
+		synctest.Wait()
+		if len(closed) != 0 {
+			t.Error("CloseTimeAtStop returned before the Journal committed the entry")
+		}
+		j.releaseAll()
+		if at := <-closed; !at.Equal(t0.Add(time.Second)) {
+			t.Errorf("CloseTimeAtStop = %s, want %s", at, t0.Add(time.Second))
+		}
 	})
 }
 

@@ -63,6 +63,7 @@ func definedEvents(t *testing.T) map[string]logEvent {
 		events.BackupClosedWithDifferentRetention,
 		events.BackupUnrestorableStarted,
 		events.BackupUnrestorableRecovered,
+		events.BackupBehindAtStop,
 		events.JwksFetchFailing,
 		events.JwksFetchRecovered,
 		events.LeaderChanged,

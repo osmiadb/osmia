@@ -112,7 +112,11 @@ func encodeTestMarkerEnvelope(dbID [16]byte, createdUnixNano int64) []byte {
 	payload = append(payload, dbID[:]...)
 	payload = append(payload, 0x10)
 	payload = binary.AppendUvarint(payload, uint64(createdUnixNano))
+	return encodeTestEnvelope(dbID, payload)
+}
 
+// encodeTestEnvelope returns payload as an object of the backup of dbID.
+func encodeTestEnvelope(dbID [16]byte, payload []byte) []byte {
 	table := crc32.MakeTable(crc32.Castagnoli)
 	var hdr [32]byte
 	copy(hdr[0:8], "OSMIABKP")

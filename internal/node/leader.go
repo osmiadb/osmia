@@ -88,6 +88,17 @@ func (sh *shardUnit) leading() (*adjudicator.Adjudicator, error) {
 	return nil, notLeading(sh.id)
 }
 
+// journalsLead reports whether the Journal of every shard says that the node
+// leads it. A node that does not lead leaves the backup to the leader.
+func (n *Node) journalsLead() bool {
+	for _, sh := range n.shards {
+		if st, _ := sh.log.LeaderState(); !st.Leading {
+			return false
+		}
+	}
+	return true
+}
+
 // waitLeading waits until the Journal of sh says that the node leads sh and
 // is ready, and the State Machine of sh applied the entries up to the
 // ReadyLSN of the term.

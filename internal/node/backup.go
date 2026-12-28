@@ -46,6 +46,26 @@ func (h nodeBackupHost) CloseCut(ctx context.Context) (time.Time, error) {
 	return closed.UTC(), err
 }
 
+// closeCutAtStop is CloseCut while the node closes. The shards share one clock,
+// so the first time that it closes is before every entry that comes later.
+func (h nodeBackupHost) closeCutAtStop(ctx context.Context) (time.Time, error) {
+	var cut time.Time
+	for _, sh := range h.n.shards {
+		adj, err := sh.leading()
+		if err != nil {
+			return time.Time{}, err
+		}
+		closed, err := adj.CloseTimeAtStop(ctx)
+		if err != nil {
+			return time.Time{}, err
+		}
+		if cut.IsZero() {
+			cut = closed
+		}
+	}
+	return cut.UTC(), nil
+}
+
 func (h nodeBackupHost) CommittedLSN(shardID ids.ShardID) (logentry.LSN, error) {
 	sh := h.n.byID[shardID]
 	if sh == nil {
@@ -180,6 +200,7 @@ func initBackupShipper(n *Node, o Options) (*backup.Shipper, error) {
 		Clock:      o.Clock,
 		Logger:     o.Logger,
 		OnFirstLag: onFirstLag,
+		LastSend:   o.Backup.LastSend,
 	})
 	if err != nil {
 		return nil, err

@@ -193,6 +193,13 @@ events {
   description: "New base checkpoints covered past every local WAL gap, and new backup commits are restorable again"
 }
 events {
+  name: "backup_behind_at_stop"
+  level: LEVEL_WARN
+  message: "server stops before the backup sent everything"
+  description: "The backup destination lacks recent commits or a base checkpoint that a restore needs when the server stops. The data directory has all data. Keep it until the server runs again and sends the rest"
+  fields { name: "backup_pending_wal_bytes" type: TYPE_UNSIGNED_INTEGER }
+}
+events {
   name: "jwks_fetch_failing"
   level: LEVEL_WARN
   message: "fetching JWKS is failing"

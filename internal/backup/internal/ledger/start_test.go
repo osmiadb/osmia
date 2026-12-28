@@ -709,3 +709,16 @@ func TestACheckOfAPlaceThatWasEmptiedIsMadeAgain(t *testing.T) {
 		})
 	}
 }
+
+func TestClaimRefusesAsSupersededWhenATakeoverFollowsItemOne(t *testing.T) {
+	store, own, newer := objstore.NewMem(), identity(t, 1, 1, 1), identity(t, 1, 2, 2)
+	// Another writer makes log item 1 and a takeover before the create of the claim.
+	w := &wire{Store: store, fate: firstItemFate(func() fate {
+		commit(t, mustOpen(t, store, &dir{}, own), 1)
+		writeTakeover(t, store, own, newer, 11)
+		return onTime
+	})}
+	if _, err := openLedger(t, w, &dir{}, own, "test://x"); !isSupersededErr(err) {
+		t.Fatalf("claim = %T (%v), want *SupersededError", err, err)
+	}
+}

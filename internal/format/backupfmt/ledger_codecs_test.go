@@ -1042,6 +1042,18 @@ func TestLedgerDecodeRejectsMissingAndInvalidFields(t *testing.T) {
 	}); err == nil {
 		t.Error("EncodeBackupRecord accepted 65 sent item IDs")
 	}
+	for name, open := range map[string]backupfmt.OpenStart{
+		"no sent item ID":     {Identity: testIdentity(t, dbID, 1, 1)},
+		"a zero sent item ID": {Identity: testIdentity(t, dbID, 1, 1), SentItemIDs: []backupfmt.ItemID{{}}},
+		"a zero identity":     {SentItemIDs: []backupfmt.ItemID{testItemID(t, 1)}},
+	} {
+		if _, err := backupfmt.EncodeBackupRecord(backupfmt.BackupRecord{
+			Version:   backupfmt.BackupRecordVersion,
+			Histories: []backupfmt.LocalHistory{{URL: "file:///a", State: open}},
+		}); err == nil {
+			t.Errorf("EncodeBackupRecord accepted an open start with %s", name)
+		}
+	}
 	if _, err := backupfmt.EncodeLogItem(nil); err == nil {
 		t.Error("EncodeLogItem(nil) succeeded")
 	}

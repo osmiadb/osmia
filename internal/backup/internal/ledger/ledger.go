@@ -231,9 +231,9 @@ type Ledger struct {
 	boot    opt.Val[backupfmt.ProcessID]
 	objects backupfmt.ObjectSeq
 	knowledge
-	// saved is the knowledge at the last save, and after Boot succeeded it also
-	// holds commits that this process made without saving them to the disk.
-	// Each Boot begins with it. What a Boot reads is only in knowledge, until
+	// saved is the knowledge at the last save. A Boot after a successful one
+	// first moves the commits of this process into it, so it can then hold
+	// commits that are not on disk. Each Boot begins with it. What a Boot reads is only in knowledge, until
 	// it saves the ID that it sends.
 	saved knowledge
 }
@@ -582,7 +582,8 @@ func (l *Ledger) claim(ctx context.Context, own ids.DatabaseHistory, now time.Ti
 	if taken, err := l.takeStart(first, own); taken || err != nil {
 		return err
 	}
-	return classifyIdentityError(first.Item.ItemIdentity(), own)
+	// A takeover can already follow log item 1, so the last item tells why.
+	return l.classifyDestination(ctx, own)
 }
 
 // newStart returns log item 1 for the open start of the active entry, with a new
@@ -619,8 +620,9 @@ func (l *Ledger) newStart(now time.Time) ([]byte, error) {
 }
 
 // follow makes the last item of the log the last known one. A server that has
-// booted saves each item. Before that, the destination can still be refused, so
-// the items stay in memory.
+// booted follows to the end and saves once, and saves nothing when a later item
+// is refused. Before that, the destination can still be refused, so the items
+// stay in memory.
 func (l *Ledger) follow(ctx context.Context, own ids.DatabaseHistory) error {
 	next := l.knowledge
 	cur, _ := next.cur()

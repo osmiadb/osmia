@@ -1440,10 +1440,17 @@ func TestPendingStartSurvivesDestinationSwitch(t *testing.T) {
 		if _, err := openLedger(t, b, d, own2, "test://b"); err != nil {
 			t.Fatal(err)
 		}
+		objects, record := countObjects(t, a), bytes.Clone(d.data)
 		if _, err := openLedger(t, a, d, own2, "test://a"); err == nil {
 			t.Fatal("expected error for the mismatched identity of the open start")
 		} else if _, ok := errors.AsType[*OtherBranchError](err); !ok {
 			t.Fatalf("err = %T (%v), want *OtherBranchError", err, err)
+		}
+		if n := countObjects(t, a); n != objects {
+			t.Fatalf("refused start left %d objects, want %d", n, objects)
+		}
+		if !bytes.Equal(d.data, record) {
+			t.Fatal("refused start changed the record")
 		}
 	})
 }

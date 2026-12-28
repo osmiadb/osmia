@@ -53,6 +53,7 @@ const (
 	SceneCloneOnlineQuiesced        = "clone_online_quiesced"
 	SceneBackupCopyRefused          = "backup_copy_refused"
 	SceneBackupRollbackRefused      = "backup_rollback_refused"
+	SceneBackupTakeover             = "backup_takeover"
 )
 
 // BackupFaultSceneNames lists the parent-observed scenes guaranteed by
@@ -66,6 +67,7 @@ var BackupFaultSceneNames = []string{
 	SceneCloneOnlineQuiesced,
 	SceneBackupCopyRefused,
 	SceneBackupRollbackRefused,
+	SceneBackupTakeover,
 }
 
 const (

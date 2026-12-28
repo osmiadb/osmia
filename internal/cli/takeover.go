@@ -46,19 +46,8 @@ func (k TakeoverSourceKind) String() string {
 type TakeoverNoCutReason uint8
 
 const (
-	TakeoverNoCutNone TakeoverNoCutReason = iota
-	TakeoverNoCutClosed
+	TakeoverNoCutClosed TakeoverNoCutReason = iota + 1
 	TakeoverNoCutNoCommit
-)
-
-// TakeoverRunState reports the record takeover state observed during a run.
-type TakeoverRunState uint8
-
-const (
-	TakeoverRunNone TakeoverRunState = iota
-	TakeoverRunSending
-	TakeoverRunAsked
-	TakeoverRunWon
 )
 
 // AskedOutcome reports what --dry-run observed at the switch item index of an
@@ -66,17 +55,56 @@ const (
 type AskedOutcome uint8
 
 const (
-	AskedFree AskedOutcome = iota
+	AskedFree AskedOutcome = iota + 1
 	AskedOwn
+	AskedClosed
 	AskedLost
+	AskedUnknown
 )
+
+// WonOutcome reports what checking a won takeover observed at the destination.
+type WonOutcome uint8
+
+const (
+	WonOwn WonOutcome = iota + 1
+	WonLost
+	WonUnconfirmed
+)
+
+// TakeoverRunState is the sealed record takeover state observed during a run.
+type TakeoverRunState interface {
+	isTakeoverRunState()
+}
+
+// TakeoverRunNone reports that no takeover is in progress.
+type TakeoverRunNone struct{}
+
+// TakeoverRunSending reports that the record holds a sending takeover.
+type TakeoverRunSending struct{}
+
+// TakeoverRunAsked reports that the record holds an asked takeover together
+// with the outcome observed at the destination.
+type TakeoverRunAsked struct {
+	Outcome AskedOutcome
+}
+
+// TakeoverRunWon reports that the record holds a won takeover together with
+// the outcome of checking the destination.
+type TakeoverRunWon struct {
+	Outcome WonOutcome
+}
+
+func (TakeoverRunNone) isTakeoverRunState()    {}
+func (TakeoverRunSending) isTakeoverRunState() {}
+func (TakeoverRunAsked) isTakeoverRunState()   {}
+func (TakeoverRunWon) isTakeoverRunState()     {}
 
 // TakeoverSummary holds the display and JSON output fields of a takeover.
 type TakeoverSummary struct {
 	DatabaseID            ids.DatabaseID
 	PreviousHistoryNumber ids.HistoryNumber
 	HistoryNumber         ids.HistoryNumber
-	HistoryID             ids.HistoryID
+	HistoryID             opt.Val[ids.HistoryID]
 	ParentHistoryNumber   opt.Val[ids.HistoryNumber]
 	SourceKind            TakeoverSourceKind
 	CutTime               opt.Val[time.Time]
@@ -87,18 +115,23 @@ type TakeoverSummary struct {
 	ReusedBytes           uint64
 }
 
-// TakeoverConfirmInfo carries everything displayed on the confirmation prompt
-// or --dry-run output.
-type TakeoverConfirmInfo struct {
-	Summary         TakeoverSummary
-	HasHistoryID    bool
-	NoCutReason     TakeoverNoCutReason
-	LocalStateUpTo  opt.Val[time.Time]
-	LocalHistoryNum ids.HistoryNumber
-	RunState        TakeoverRunState
-	AskedOutcome    AskedOutcome
-	DestinationURL  string
-	DataDir         string
+// TakeoverPlan carries everything displayed on both the confirmation prompt and
+// --dry-run output.
+type TakeoverPlan struct {
+	Summary               TakeoverSummary
+	NoCutReason           opt.Val[TakeoverNoCutReason]
+	ParentCutUnrestorable bool
+	LocalStateUpTo        opt.Val[time.Time]
+	LocalHistoryNum       ids.HistoryNumber
+	RunState              TakeoverRunState
+	DestinationURL        string
+	DataDir               string
+}
+
+// WithNoCut returns a copy of p with its no-cut reason set to r.
+func (p TakeoverPlan) WithNoCut(r TakeoverNoCutReason) TakeoverPlan {
+	p.NoCutReason = opt.Some(r)
+	return p
 }
 
 // TakeoverRequest carries the validated arguments of osmia takeover.
@@ -108,22 +141,18 @@ type TakeoverRequest struct {
 	ExpectedHistory  opt.Val[ids.HistoryNumber]
 	DryRun           bool
 	Yes              bool
-	Confirm          func(info TakeoverConfirmInfo) (bool, error)
+	Confirm          func(plan TakeoverPlan) (bool, error)
 	OnUploadProgress func(uploadedBytes, totalBytes uint64, shardsDone, totalShards int, historyNumber ids.HistoryNumber)
 	OnSwitchStart    func()
-	OnSwitchDone     func()
+	OnSwitchDone     func(won bool)
 	OnRetry          func(tryNum int, at time.Time)
 	OnCutClosed      func()
 }
 
 // TakeoverResult is the result returned by IO.Takeover.
 type TakeoverResult struct {
-	Summary      TakeoverSummary
-	HasHistoryID bool
-	NoCutReason  TakeoverNoCutReason
-	DryRun       bool
-	RunState     TakeoverRunState
-	AskedOutcome AskedOutcome
+	Plan   TakeoverPlan
+	DryRun bool
 }
 
 func runTakeover(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
@@ -210,15 +239,15 @@ func runTakeover(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 		ExpectedHistory: expected,
 		DryRun:          dryRun,
 		Yes:             yes,
-		Confirm: func(info TakeoverConfirmInfo) (bool, error) {
-			if err := writeTakeoverPlan(sys.Stderr, info); err != nil {
+		Confirm: func(plan TakeoverPlan) (bool, error) {
+			if err := writeTakeoverPlan(sys.Stderr, plan); err != nil {
 				return false, err
 			}
 			if _, err := fmt.Fprintf(sys.Stderr, "Proceed with takeover from history %d to history %d? [y/N]: ",
-				info.Summary.PreviousHistoryNumber, info.Summary.HistoryNumber); err != nil {
+				plan.Summary.PreviousHistoryNumber, plan.Summary.HistoryNumber); err != nil {
 				return false, err
 			}
-			line, err := readLineCtx(ctx, sys.Stdin)
+			line, err := readLineCtx(ctx, sys.Stdin, sys.StdinDeadline)
 			if err != nil && !errors.Is(err, io.EOF) {
 				return false, err
 			}
@@ -226,16 +255,23 @@ func runTakeover(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 			return ans == "y" || ans == "Y" || strings.EqualFold(ans, "yes"), nil
 		},
 		OnUploadProgress: func(done, total uint64, shardsDone, totalShards int, historyNum ids.HistoryNumber) {
-			if shardsDone == totalShards {
-				_, _ = fmt.Fprintf(sys.Stderr, "Uploading initial base for history %d: %s / %s (%d/%d shards)... done\n",
+			if shardsDone < totalShards {
+				_, _ = fmt.Fprintf(sys.Stderr, "Uploading initial base for history %d: %s / %s (%d/%d shards)\n",
 					historyNum, formatBytes(done), formatBytes(total), shardsDone, totalShards)
+				return
 			}
+			_, _ = fmt.Fprintf(sys.Stderr, "Uploading initial base for history %d: %s / %s (%d/%d shards)... done\n",
+				historyNum, formatBytes(done), formatBytes(total), shardsDone, totalShards)
 		},
 		OnSwitchStart: func() {
 			_, _ = io.WriteString(sys.Stderr, "Switching active history... ")
 		},
-		OnSwitchDone: func() {
-			_, _ = io.WriteString(sys.Stderr, "done\n")
+		OnSwitchDone: func(won bool) {
+			if won {
+				_, _ = io.WriteString(sys.Stderr, "done\n")
+				return
+			}
+			_, _ = io.WriteString(sys.Stderr, "\n")
 		},
 		OnRetry: func(tryNum int, at time.Time) {
 			_, _ = fmt.Fprintf(sys.Stderr, "the current server closed old backups and took the next number of the log; starting again (try %d, %s). To let the takeover finish, stop the current server\n",
@@ -246,18 +282,18 @@ func runTakeover(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 		},
 	})
 	if err != nil {
-		if dryRun && res.RunState != TakeoverRunNone {
+		if dryRun && hasNonNoneRunState(res.Plan.RunState) {
 			if format == formatJSON {
-				writeTakeoverStateNote(sys.Stderr, res)
+				writeTakeoverStateNote(sys.Stderr, res.Plan.RunState)
 			} else {
-				writeTakeoverStateNote(sys.Stdout, res)
+				writeTakeoverStateNote(sys.Stdout, res.Plan.RunState)
 			}
 		}
 		return fail(sys, takeoverName, err)
 	}
 	if format == formatJSON {
-		if dryRun && res.RunState != TakeoverRunNone {
-			writeTakeoverStateNote(sys.Stderr, res)
+		if dryRun && hasNonNoneRunState(res.Plan.RunState) {
+			writeTakeoverStateNote(sys.Stderr, res.Plan.RunState)
 		}
 		if err := writeTakeoverJSON(sys.Stdout, res); err != nil {
 			return fail(sys, takeoverName, err)
@@ -265,18 +301,10 @@ func runTakeover(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 		return clidefs.ExitCode0
 	}
 	if dryRun {
-		if res.RunState != TakeoverRunNone {
-			writeTakeoverStateNote(sys.Stdout, res)
+		if hasNonNoneRunState(res.Plan.RunState) {
+			writeTakeoverStateNote(sys.Stdout, res.Plan.RunState)
 		}
-		if err := writeTakeoverPlan(sys.Stdout, TakeoverConfirmInfo{
-			Summary:        res.Summary,
-			HasHistoryID:   res.HasHistoryID,
-			NoCutReason:    res.NoCutReason,
-			RunState:       res.RunState,
-			AskedOutcome:   res.AskedOutcome,
-			DestinationURL: to,
-			DataDir:        dataDir,
-		}); err != nil {
+		if err := writeTakeoverPlan(sys.Stdout, res.Plan); err != nil {
 			return fail(sys, takeoverName, err)
 		}
 		return clidefs.ExitCode0
@@ -285,6 +313,15 @@ func runTakeover(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 		return fail(sys, takeoverName, err)
 	}
 	return clidefs.ExitCode0
+}
+
+func hasNonNoneRunState(state TakeoverRunState) bool {
+	switch state.(type) {
+	case nil, TakeoverRunNone:
+		return false
+	default:
+		return true
+	}
 }
 
 type takeoverJSON struct {
@@ -308,7 +345,7 @@ func formatHistoryUUID(id ids.HistoryID) string {
 }
 
 func writeTakeoverJSON(w io.Writer, res TakeoverResult) error {
-	s := res.Summary
+	s := res.Plan.Summary
 	out := takeoverJSON{
 		DatabaseID:            s.DatabaseID.String(),
 		PreviousHistoryNumber: uint64(s.PreviousHistoryNumber),
@@ -319,8 +356,8 @@ func writeTakeoverJSON(w io.Writer, res TakeoverResult) error {
 		ReusedBytes:           s.ReusedBytes,
 		DryRun:                res.DryRun,
 	}
-	if res.HasHistoryID {
-		out.HistoryID = new(formatHistoryUUID(s.HistoryID))
+	if histID, ok := s.HistoryID.Get(); ok {
+		out.HistoryID = new(formatHistoryUUID(histID))
 	}
 	if p, ok := s.ParentHistoryNumber.Get(); ok {
 		out.ParentHistoryNumber = new(uint64(p))
@@ -342,27 +379,43 @@ func writeTakeoverJSON(w io.Writer, res TakeoverResult) error {
 	return err
 }
 
-func writeTakeoverStateNote(w io.Writer, res TakeoverResult) {
-	switch res.RunState {
-	case TakeoverRunNone:
+func writeTakeoverStateNote(w io.Writer, state TakeoverRunState) {
+	switch st := state.(type) {
+	case nil, TakeoverRunNone:
 	case TakeoverRunSending:
 		_, _ = io.WriteString(w, "State:                sending (another run without --dry-run will go back to none and begin again)\n")
 	case TakeoverRunAsked:
-		outcome := "free"
-		switch res.AskedOutcome {
+		switch st.Outcome {
 		case AskedFree:
-		case AskedOwn:
-			outcome = "own"
+			_, _ = io.WriteString(w, "State:                asked (switch item is free; another run without --dry-run will send the switch item without asking again)\n")
+		case AskedClosed:
+			_, _ = io.WriteString(w, "State:                asked (switch item was taken by a Close; another run without --dry-run will begin again with a new draft without asking again)\n")
 		case AskedLost:
-			outcome = "lost"
+			_, _ = io.WriteString(w, "State:                asked (switch item or a later item was taken by another start; another run without --dry-run will clear the takeover state back to none and exit with 1)\n")
+		case AskedOwn:
+			_, _ = io.WriteString(w, "State:                asked (switch item holds the own start; another run without --dry-run will save won without asking again)\n")
+		case AskedUnknown:
+			_, _ = io.WriteString(w, "State:                asked (outcome could not be determined; run again with the same --to when the destination answers)\n")
+		default:
+			panic(fmt.Sprintf("unknown asked outcome %d", st.Outcome))
 		}
-		_, _ = fmt.Fprintf(w, "State:                asked (switch item is %s; another run without --dry-run will finish without asking again)\n", outcome)
 	case TakeoverRunWon:
-		_, _ = io.WriteString(w, "State:                won (start the server to complete the first start)\n")
+		switch st.Outcome {
+		case WonOwn:
+			_, _ = io.WriteString(w, "State:                won (check passed; start the server to complete the first start)\n")
+		case WonLost:
+			_, _ = io.WriteString(w, "State:                won (check failed: another start appeared after the own start; another run without --dry-run will exit with 1)\n")
+		case WonUnconfirmed:
+			_, _ = io.WriteString(w, "State:                won (check failed: the own start could not be confirmed at the destination)\n")
+		default:
+			panic(fmt.Sprintf("unknown won outcome %d", st.Outcome))
+		}
+	default:
+		panic(fmt.Sprintf("unknown takeover run state %T", state))
 	}
 }
 
-func writeTakeoverPlan(w io.Writer, info TakeoverConfirmInfo) error {
+func writeTakeoverPlan(w io.Writer, info TakeoverPlan) error {
 	s := info.Summary
 	var b strings.Builder
 	fmt.Fprintf(&b, "Database:             %s\n", s.DatabaseID.String())
@@ -382,14 +435,18 @@ func writeTakeoverPlan(w io.Writer, info TakeoverConfirmInfo) error {
 		if ct, ok := s.CutTime.Get(); ok {
 			cutStr = formatTakeoverTime(ct)
 		}
+		unrestorableNote := ""
+		if info.ParentCutUnrestorable {
+			unrestorableNote = "; this cut is inside an unrestorable range and cannot be restored"
+		}
 		if s.SourceKind == TakeoverSourceRestored {
-			fmt.Fprintf(&b, "Parent history:       %d (cut at %s, %d shards)\n", parent, cutStr, s.ShardCount)
+			fmt.Fprintf(&b, "Parent history:       %d (cut at %s, %d shards%s)\n", parent, cutStr, s.ShardCount, unrestorableNote)
 		} else {
-			fmt.Fprintf(&b, "Parent history:       %d (this directory's last confirmed backup, at %s)\n", parent, cutStr)
+			fmt.Fprintf(&b, "Parent history:       %d (this directory's last confirmed backup, at %s%s)\n", parent, cutStr, unrestorableNote)
 		}
 	} else {
 		reason := "this directory's last confirmed backup is no longer kept"
-		if info.NoCutReason == TakeoverNoCutNoCommit {
+		if nr, ok := info.NoCutReason.Get(); ok && nr == TakeoverNoCutNoCommit {
 			reason = "no commit of this directory arrived at the destination"
 		}
 		fmt.Fprintf(&b, "Parent history:       none (%s)\n", reason)
@@ -429,8 +486,12 @@ func writeTakeoverPlan(w io.Writer, info TakeoverConfirmInfo) error {
 }
 
 func writeTakeoverDone(w io.Writer, res TakeoverResult) error {
-	s := res.Summary
-	histUUID := formatHistoryUUID(s.HistoryID)
+	s := res.Plan.Summary
+	histID, ok := s.HistoryID.Get()
+	if !ok {
+		return errors.New("takeover completed without a history ID")
+	}
+	histUUID := formatHistoryUUID(histID)
 	if parent, hasParent := s.ParentHistoryNumber.Get(); hasParent {
 		cutStr := ""
 		if ct, ok := s.CutTime.Get(); ok {
@@ -483,22 +544,52 @@ func parsePositiveUint64(raw string) (uint64, error) {
 	return n, nil
 }
 
-func readLineCtx(ctx context.Context, r io.Reader) (string, error) {
+func readLineCtx(ctx context.Context, r io.Reader, setDeadline func(time.Time) error) (string, error) {
 	if r == nil {
 		return "", io.EOF
 	}
 	if ctx.Done() == nil {
 		return bufio.NewReader(r).ReadString('\n')
 	}
+	if ctx.Err() != nil {
+		return "", ErrTakeoverCanceled
+	}
 	type readRes struct {
 		line string
 		err  error
+	}
+	var (
+		joined bool
+		stop   func() bool
+	)
+	if setDeadline != nil {
+		joined = true
+		stop = context.AfterFunc(ctx, func() {
+			_ = setDeadline(time.Unix(1, 0))
+		})
+		defer func() {
+			stop()
+			_ = setDeadline(time.Time{})
+		}()
+	} else if pr, ok := r.(*io.PipeReader); ok {
+		joined = true
+		stop = context.AfterFunc(ctx, func() {
+			_ = pr.CloseWithError(ErrTakeoverCanceled)
+		})
+		defer stop()
 	}
 	ch := make(chan readRes, 1)
 	go func() {
 		line, err := bufio.NewReader(r).ReadString('\n')
 		ch <- readRes{line: line, err: err}
 	}()
+	if joined {
+		res := <-ch
+		if ctx.Err() != nil {
+			return "", ErrTakeoverCanceled
+		}
+		return res.line, res.err
+	}
 	select {
 	case <-ctx.Done():
 		return "", ErrTakeoverCanceled

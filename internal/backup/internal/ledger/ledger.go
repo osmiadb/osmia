@@ -76,6 +76,21 @@
 //   - A Boot that succeeds publishes what it accepted to the RecordStore in
 //     memory, without a write, and so does each commit after it. So the next
 //     Boot knows every log item and commit that this one accepted.
+//   - TakeoverState in BackupRecord is a sealed union (TakeoverNone,
+//     TakeoverSending, TakeoverAsked, TakeoverWon). The takeover draft stays
+//     outside Histories (which holds at most 8 destinations) until
+//     FinishTakeover promotes it on the first start after TakeoverWon.
+//   - BackupSource is written only by Restore and is cleared in exactly two
+//     places: FinishTakeover on the first start after a won takeover, and
+//     Ledger.save when this data directory confirms its own log/1 at a new
+//     empty destination.
+//   - TakeoverAsked is the point of no return: from that save on, a takeover
+//     never reverts to TakeoverNone except when SettleAsked proves OutcomeLost
+//     (atomically writing SupersededMark for an existing directory) or
+//     OutcomeClosed. CheckTakeoverAnchor runs before every retry send and after
+//     every Step-7 read before trusting the read; once another StartItem passes
+//     CheckTakeoverAnchor, any subsequent read or anchor failure returns
+//     OutcomeLost with the best history number seen so far.
 //
 // # Limits
 //
@@ -113,6 +128,7 @@ import (
 	"fmt"
 	"slices"
 	"time"
+	"uuid"
 
 	"github.com/osmiadb/osmia/internal/backup/objstore"
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -145,11 +161,11 @@ type SupersededError struct {
 }
 
 func (e *SupersededError) Error() string {
-	return dberr.Sprintf(
+	return fmt.Sprintf(
 		"backup destination was taken over by history %s#%d-%s (own history %s#%d-%s)",
-		dberr.IdentOf(e.Found.DatabaseID()), e.Found.Number(), dberr.IdentOf(e.Found.HistoryID()),
-		dberr.IdentOf(e.Own.DatabaseID()), e.Own.Number(), dberr.IdentOf(e.Own.HistoryID()),
-	).String()
+		e.Found.DatabaseID(), e.Found.Number(), uuid.UUID(e.Found.HistoryID().Bytes()),
+		e.Own.DatabaseID(), e.Own.Number(), uuid.UUID(e.Own.HistoryID().Bytes()),
+	)
 }
 
 // OtherBranchError reports that the destination belongs to the same database
@@ -160,11 +176,11 @@ type OtherBranchError struct {
 }
 
 func (e *OtherBranchError) Error() string {
-	return dberr.Sprintf(
+	return fmt.Sprintf(
 		"backup destination holds another branch or older history %s#%d-%s (own history %s#%d-%s)",
-		dberr.IdentOf(e.Found.DatabaseID()), e.Found.Number(), dberr.IdentOf(e.Found.HistoryID()),
-		dberr.IdentOf(e.Own.DatabaseID()), e.Own.Number(), dberr.IdentOf(e.Own.HistoryID()),
-	).String()
+		e.Found.DatabaseID(), e.Found.Number(), uuid.UUID(e.Found.HistoryID().Bytes()),
+		e.Own.DatabaseID(), e.Own.Number(), uuid.UUID(e.Own.HistoryID().Bytes()),
+	)
 }
 
 // OtherWriterKind classifies why a history conflict occurred.
@@ -657,13 +673,17 @@ func (l *Ledger) choose(ctx context.Context, own ids.DatabaseHistory) error {
 			}
 			if src, hasSrc := rec.Source.Get(); hasSrc && backupfmt.DestinationIDOf(firstItem.Item.ItemID()) == src.DestinationID {
 				lastItem, lerr := lastItemFrom(ctx, l.store, firstItem)
-				if lerr == nil && lastItem.Item.ItemIdentity().DatabaseID() == src.DatabaseID && lastItem.Item.ItemCurrent() == src.Current {
+				if lerr != nil {
+					return l.classifyLastItemError(ctx, firstItem, own, lerr)
+				}
+				if lastItem.Item.ItemIdentity().DatabaseID() == src.DatabaseID && lastItem.Item.ItemCurrent() == src.Current {
 					return &RestoredSourceError{
 						DestinationID: src.DestinationID,
 						DatabaseID:    src.DatabaseID,
 						History:       src.Current,
 					}
 				}
+				return classifyIdentityError(lastItem.Item.ItemIdentity(), own)
 			}
 		}
 		return l.classifyDestination(ctx, firstItem, own)
@@ -756,15 +776,19 @@ func (l *Ledger) classifyDestinationFromFirst(ctx context.Context, own ids.Datab
 func (l *Ledger) classifyDestination(ctx context.Context, first backupfmt.KnownItem, own ids.DatabaseHistory) error {
 	lastItem, err := lastItemFrom(ctx, l.store, first)
 	if err != nil {
-		if sup := l.supersededFrom(ctx, first, own); sup != nil {
-			return sup
-		}
-		if errors.Is(err, objstore.ErrNotFound) {
-			return &LostError{msg: "backup destination log disappeared during check"}
-		}
-		return err
+		return l.classifyLastItemError(ctx, first, own, err)
 	}
 	return classifyIdentityError(lastItem.Item.ItemIdentity(), own)
+}
+
+func (l *Ledger) classifyLastItemError(ctx context.Context, first backupfmt.KnownItem, own ids.DatabaseHistory, err error) error {
+	if sup := l.supersededFrom(ctx, first, own); sup != nil {
+		return sup
+	}
+	if errors.Is(err, objstore.ErrNotFound) {
+		return &LostError{msg: "backup destination log disappeared during check"}
+	}
+	return err
 }
 
 // claim makes log item 1 when the active entry is an open start. After an error
@@ -962,12 +986,10 @@ func encodeItem(it backupfmt.Item) ([]byte, error) {
 // probeContent is what the object create-check holds, at every destination.
 var probeContent = []byte("this object shows whether the destination refuses to create an object that exists\n")
 
-// probe verifies that the destination refuses to create an object that exists.
-// Only the answer ErrAlreadyExists shows that. After any other answer the next
-// Boot probes again, also when both creates made the object: the place can have
-// been emptied between them.
 // ProbeConditionalCreate verifies that store refuses to create an object that
 // already exists using create-check. Only ErrAlreadyExists confirms support.
+// After any other answer the caller probes again, also when both creates made
+// the object, because the destination may have been emptied between them.
 func ProbeConditionalCreate(ctx context.Context, store objstore.Store) error {
 	// The first create can make the object. The second one finds it.
 	for range 2 {

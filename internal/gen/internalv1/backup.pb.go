@@ -1597,7 +1597,6 @@ type TakeoverSummary struct {
 	DiscardedToUnixNano   *int64                 `protobuf:"varint,10,opt,name=discarded_to_unix_nano,json=discardedToUnixNano,proto3,oneof" json:"discarded_to_unix_nano,omitempty"`
 	UploadedBytes         uint64                 `protobuf:"varint,11,opt,name=uploaded_bytes,json=uploadedBytes,proto3" json:"uploaded_bytes,omitempty"`
 	ReusedBytes           uint64                 `protobuf:"varint,12,opt,name=reused_bytes,json=reusedBytes,proto3" json:"reused_bytes,omitempty"`
-	CutClosedInMeantime   bool                   `protobuf:"varint,13,opt,name=cut_closed_in_meantime,json=cutClosedInMeantime,proto3" json:"cut_closed_in_meantime,omitempty"`
 	unknownFields         protoimpl.UnknownFields
 	sizeCache             protoimpl.SizeCache
 }
@@ -1714,13 +1713,6 @@ func (x *TakeoverSummary) GetReusedBytes() uint64 {
 		return x.ReusedBytes
 	}
 	return 0
-}
-
-func (x *TakeoverSummary) GetCutClosedInMeantime() bool {
-	if x != nil {
-		return x.CutClosedInMeantime
-	}
-	return false
 }
 
 // TakeoverDraft holds the destination and history metadata shared across all
@@ -2529,7 +2521,7 @@ const file_internal_v1_backup_proto_rawDesc = "" +
 	"databaseId\x121\n" +
 	"\acurrent\x18\x02 \x01(\v2\x17.internal.v1.LogHistoryR\acurrent\x12%\n" +
 	"\x03cut\x18\x03 \x01(\v2\x13.internal.v1.LogCutR\x03cut\x12%\n" +
-	"\x0edestination_id\x18\x04 \x01(\fR\rdestinationId\"\xde\x05\n" +
+	"\x0edestination_id\x18\x04 \x01(\fR\rdestinationId\"\xa9\x05\n" +
 	"\x0fTakeoverSummary\x12\x1f\n" +
 	"\vdatabase_id\x18\x01 \x01(\fR\n" +
 	"databaseId\x126\n" +
@@ -2547,8 +2539,7 @@ const file_internal_v1_backup_proto_rawDesc = "" +
 	"\x16discarded_to_unix_nano\x18\n" +
 	" \x01(\x03H\x03R\x13discardedToUnixNano\x88\x01\x01\x12%\n" +
 	"\x0euploaded_bytes\x18\v \x01(\x04R\ruploadedBytes\x12!\n" +
-	"\freused_bytes\x18\f \x01(\x04R\vreusedBytes\x123\n" +
-	"\x16cut_closed_in_meantime\x18\r \x01(\bR\x13cutClosedInMeantimeB\x18\n" +
+	"\freused_bytes\x18\f \x01(\x04R\vreusedBytesB\x18\n" +
 	"\x16_parent_history_numberB\x15\n" +
 	"\x13_cut_time_unix_nanoB\x1b\n" +
 	"\x19_discarded_from_unix_nanoB\x19\n" +

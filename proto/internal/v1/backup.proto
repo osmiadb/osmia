@@ -281,7 +281,6 @@ message TakeoverSummary {
   optional int64 discarded_to_unix_nano = 10;
   uint64 uploaded_bytes = 11;
   uint64 reused_bytes = 12;
-  bool cut_closed_in_meantime = 13;
 }
 
 // TakeoverDraft holds the destination and history metadata shared across all

@@ -76,12 +76,15 @@ func ParseLogLines(out []byte) ([]LogLine, error) {
 
 // The events of the cases where the DB stops, and the events of a stop that
 // SIGTERM asks for.
+// StopEvents maps each event of a case where the DB stops by itself to the
+// exit code required for that stop.
 var (
-	StopEvents = map[string]bool{
-		events.DataCorrupted(dberr.Msg{}).Event(): true,
-		events.WriteFailed(dberr.Msg{}).Event():   true,
-		events.BugDetected(dberr.Msg{}).Event():   true,
-		events.AuditWriteFailed().Event():         true,
+	StopEvents = map[string]int{
+		events.DataCorrupted(dberr.Msg{}).Event():          serverexitcodes.Code1.Code(),
+		events.WriteFailed(dberr.Msg{}).Event():            serverexitcodes.Code1.Code(),
+		events.BugDetected(dberr.Msg{}).Event():            serverexitcodes.Code1.Code(),
+		events.AuditWriteFailed().Event():                  serverexitcodes.Code1.Code(),
+		events.BackupSuperseded(dberr.Msg{}, 0, 0).Event(): serverexitcodes.Code3.Code(),
 	}
 	asked = []string{events.ServerStopping().Event(), events.ServerStopped().Event()}
 )
@@ -114,14 +117,15 @@ func CheckStop(s Stop, windows []history.DiskSpaceWindow) []history.Violation {
 		}
 		return vs
 	}
-	if !StopEvents[s.Want] {
+	wantExit, ok := StopEvents[s.Want]
+	if !ok {
 		return el3("the run expects a stop with the event %q, which is not the event of a case where the DB stops", s.Want)
 	}
 	if !s.Stopped {
 		return el3("the DB did not stop after a fault of the case of %s", s.Want)
 	}
-	if want := serverexitcodes.Code1.Code(); s.ExitCode != want {
-		return el3("the DB stopped after a fault of the case of %s with the exit code %d, want %d", s.Want, s.ExitCode, want)
+	if s.ExitCode != wantExit {
+		return el3("the DB stopped after a fault of the case of %s with the exit code %d, want %d", s.Want, s.ExitCode, wantExit)
 	}
 	var errorLines []LogLine
 	stopping := 0

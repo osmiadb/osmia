@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/backup/internal/ledger"
@@ -81,20 +82,6 @@ func LoadWonTakeover(records *RecordStore) (opt.Val[PendingWonTakeover], error) 
 	}), nil
 }
 
-func takeoverShellQuote(s string) string {
-	var b []byte
-	b = append(b, '\'')
-	for i := range len(s) {
-		if s[i] == '\'' {
-			b = append(b, '\'', '\\', '\'', '\'')
-		} else {
-			b = append(b, s[i])
-		}
-	}
-	b = append(b, '\'')
-	return string(b)
-}
-
 // TakeoverHost supplies the stopped-node operations needed by Takeover.
 type TakeoverHost interface {
 	// LocalIdentity returns the DatabaseHistory currently stored in Meta.
@@ -102,7 +89,7 @@ type TakeoverHost interface {
 	// LocalStateUpTo returns the latest applied entry time across all shards.
 	LocalStateUpTo() time.Time
 	ShardIDs() []ids.ShardID
-	ShardMapEpoch() ids.ShardMapEpoch
+	ShardMapEpoch() (ids.ShardMapEpoch, error)
 	// PrepareCheckpoint flushes uncheckpointed entries of shardID without
 	// triggering compaction or releasing WAL. Never called during --dry-run.
 	PrepareCheckpoint(ctx context.Context, shardID ids.ShardID) error
@@ -119,20 +106,8 @@ type TakeoverHost interface {
 type TakeoverNoCutReason = ledger.TakeoverNoCutReason
 
 const (
-	TakeoverNoCutNone     = ledger.NoCutNone
 	TakeoverNoCutClosed   = ledger.NoCutClosed
 	TakeoverNoCutNoCommit = ledger.NoCutNoCommit
-)
-
-// TakeoverRunState reports the record takeover state seen by --dry-run or a
-// resumed takeover invocation.
-type TakeoverRunState uint8
-
-const (
-	TakeoverRunNone TakeoverRunState = iota
-	TakeoverRunSending
-	TakeoverRunAsked
-	TakeoverRunWon
 )
 
 // AskedOutcome reports what --dry-run observed at the switch item index of an
@@ -140,10 +115,50 @@ const (
 type AskedOutcome uint8
 
 const (
-	AskedFree AskedOutcome = iota
+	AskedFree AskedOutcome = iota + 1
 	AskedOwn
+	AskedClosed
 	AskedLost
+	AskedUnknown
 )
+
+// WonOutcome reports what checking a won takeover observed at the destination.
+type WonOutcome uint8
+
+const (
+	WonOwn WonOutcome = iota + 1
+	WonLost
+	WonUnconfirmed
+)
+
+// TakeoverRunState is the sealed record takeover state observed by --dry-run
+// or a resumed takeover invocation.
+type TakeoverRunState interface {
+	isTakeoverRunState()
+}
+
+// TakeoverRunNone reports that no takeover is in progress.
+type TakeoverRunNone struct{}
+
+// TakeoverRunSending reports that the record holds a sending takeover.
+type TakeoverRunSending struct{}
+
+// TakeoverRunAsked reports that the record holds an asked takeover together
+// with the outcome observed at the destination.
+type TakeoverRunAsked struct {
+	Outcome AskedOutcome
+}
+
+// TakeoverRunWon reports that the record holds a won takeover together with
+// the outcome of checking the destination.
+type TakeoverRunWon struct {
+	Outcome WonOutcome
+}
+
+func (TakeoverRunNone) isTakeoverRunState()    {}
+func (TakeoverRunSending) isTakeoverRunState() {}
+func (TakeoverRunAsked) isTakeoverRunState()   {}
+func (TakeoverRunWon) isTakeoverRunState()     {}
 
 // TakeoverSourceKind identifies whether a takeover runs on a restored or
 // existing data directory.
@@ -160,7 +175,7 @@ type TakeoverSummary struct {
 	DatabaseID            ids.DatabaseID
 	PreviousHistoryNumber ids.HistoryNumber
 	HistoryNumber         ids.HistoryNumber
-	HistoryID             ids.HistoryID
+	HistoryID             opt.Val[ids.HistoryID]
 	ParentHistoryNumber   opt.Val[ids.HistoryNumber]
 	SourceKind            TakeoverSourceKind
 	CutTime               opt.Val[time.Time]
@@ -169,13 +184,16 @@ type TakeoverSummary struct {
 	DiscardedTo           opt.Val[time.Time]
 	UploadedBytes         uint64
 	ReusedBytes           uint64
-	CutClosedInMeantime   bool
 }
 
-func toPublicSummary(s backupfmt.TakeoverSummary) TakeoverSummary {
+func toPublicSummary(s backupfmt.TakeoverSummary, hasHistoryID bool) TakeoverSummary {
 	kind := TakeoverSourceExisting
 	if s.SourceKind == backupfmt.TakeoverSourceRestored {
 		kind = TakeoverSourceRestored
+	}
+	var histID opt.Val[ids.HistoryID]
+	if hasHistoryID {
+		histID = opt.Some(s.HistoryID)
 	}
 	var cutTime, discFrom, discTo opt.Val[time.Time]
 	if t, ok := s.CutTime.Get(); ok {
@@ -191,7 +209,7 @@ func toPublicSummary(s backupfmt.TakeoverSummary) TakeoverSummary {
 		DatabaseID:            s.DatabaseID,
 		PreviousHistoryNumber: s.PreviousHistoryNumber,
 		HistoryNumber:         s.HistoryNumber,
-		HistoryID:             s.HistoryID,
+		HistoryID:             histID,
 		ParentHistoryNumber:   s.ParentHistoryNumber,
 		SourceKind:            kind,
 		CutTime:               cutTime,
@@ -200,22 +218,20 @@ func toPublicSummary(s backupfmt.TakeoverSummary) TakeoverSummary {
 		DiscardedTo:           discTo,
 		UploadedBytes:         s.UploadedBytes,
 		ReusedBytes:           s.ReusedBytes,
-		CutClosedInMeantime:   s.CutClosedInMeantime,
 	}
 }
 
-// TakeoverConfirmInfo carries everything displayed on the confirmation prompt
-// or --dry-run output.
-type TakeoverConfirmInfo struct {
-	Summary         TakeoverSummary
-	HasHistoryID    bool
-	NoCutReason     TakeoverNoCutReason
-	LocalStateUpTo  opt.Val[time.Time]
-	LocalHistoryNum ids.HistoryNumber
-	RunState        TakeoverRunState
-	AskedOutcome    AskedOutcome
-	DestinationURL  string
-	DataDir         string
+// TakeoverPlan carries everything displayed on both the confirmation prompt and
+// --dry-run output.
+type TakeoverPlan struct {
+	Summary               TakeoverSummary
+	NoCutReason           opt.Val[TakeoverNoCutReason]
+	ParentCutUnrestorable bool
+	LocalStateUpTo        opt.Val[time.Time]
+	LocalHistoryNum       ids.HistoryNumber
+	RunState              TakeoverRunState
+	DestinationURL        string
+	DataDir               string
 }
 
 // TakeoverOptions configures Takeover.
@@ -230,15 +246,17 @@ type TakeoverOptions struct {
 	ExpectedHistory opt.Val[ids.HistoryNumber]
 	DryRun          bool
 	Yes             bool
-	// Confirm displays info and reports whether the operator accepted. When nil
+	// Confirm displays plan and reports whether the operator accepted. When nil
 	// and Yes is false (and DryRun is false), Takeover fails.
-	Confirm func(info TakeoverConfirmInfo) (bool, error)
+	Confirm func(plan TakeoverPlan) (bool, error)
 	// OnUploadProgress reports shard base upload progress during step 4.
 	OnUploadProgress func(uploadedBytes, totalBytes uint64, shardsDone, totalShards int, historyNumber ids.HistoryNumber)
 	// OnSwitchStart is called immediately before creating log/<i+1>-<destID>.
 	OnSwitchStart func()
-	// OnSwitchDone is called after the switch completes.
-	OnSwitchDone func()
+	// OnSwitchDone is paired with OnSwitchStart and reports whether the switch
+	// won (true) or ended without winning (false). It is never called when
+	// OnSwitchStart did not fire.
+	OnSwitchDone func(won bool)
 	// OnRetry is called when a Close item decides the switch index and the
 	// command begins again without re-asking.
 	OnRetry func(tryNum int, at time.Time)
@@ -272,12 +290,8 @@ func (o TakeoverOptions) fireHook(stage TakeoverHookStage) {
 
 // TakeoverResult summarizes the completed takeover or --dry-run inspection.
 type TakeoverResult struct {
-	Summary      TakeoverSummary
-	HasHistoryID bool
-	NoCutReason  TakeoverNoCutReason
-	DryRun       bool
-	RunState     TakeoverRunState
-	AskedOutcome AskedOutcome
+	Plan   TakeoverPlan
+	DryRun bool
 }
 
 // Takeover executes the 7-step takeover protocol against opts.Store and
@@ -309,14 +323,14 @@ func Takeover(ctx context.Context, opts TakeoverOptions) (TakeoverResult, error)
 		return checkWonTakeover(ctx, opts, st)
 	case backupfmt.TakeoverSending:
 		if opts.DryRun {
-			return runFreshTakeover(ctx, opts, TakeoverRunSending)
+			return runFreshTakeover(ctx, opts, TakeoverRunSending{})
 		}
 		if err := ledger.RevertTakeoverSending(opts.Records); err != nil {
 			return TakeoverResult{}, err
 		}
-		return runFreshTakeover(ctx, opts, TakeoverRunNone)
+		return runFreshTakeover(ctx, opts, TakeoverRunNone{})
 	case backupfmt.TakeoverNone, nil:
-		return runFreshTakeover(ctx, opts, TakeoverRunNone)
+		return runFreshTakeover(ctx, opts, TakeoverRunNone{})
 	default:
 		return TakeoverResult{}, fmt.Errorf("takeover: unknown state %T", rec.Takeover)
 	}
@@ -330,12 +344,28 @@ func checkExpectedHistory(expected opt.Val[ids.HistoryNumber], actual ids.Histor
 	return fmt.Errorf("expected history %d, but current history is %d", want, actual)
 }
 
+func localStateUpToOpt(host TakeoverHost) opt.Val[time.Time] {
+	if lt := host.LocalStateUpTo(); !lt.IsZero() {
+		return opt.Some(lt.UTC())
+	}
+	return opt.None[time.Time]()
+}
+
+func draftPlan(opts TakeoverOptions, summary backupfmt.TakeoverSummary, runState TakeoverRunState) TakeoverPlan {
+	return TakeoverPlan{
+		Summary:         toPublicSummary(summary, true),
+		LocalStateUpTo:  localStateUpToOpt(opts.Host),
+		LocalHistoryNum: summary.PreviousHistoryNumber,
+		RunState:        runState,
+		DestinationURL:  opts.DestinationURL,
+		DataDir:         opts.DataDir,
+	}
+}
+
 func checkWonTakeover(ctx context.Context, opts TakeoverOptions, won backupfmt.TakeoverWon) (TakeoverResult, error) {
 	res := TakeoverResult{
-		Summary:      toPublicSummary(won.Draft.Summary),
-		HasHistoryID: true,
-		DryRun:       opts.DryRun,
-		RunState:     TakeoverRunWon,
+		Plan:   draftPlan(opts, won.Draft.Summary, TakeoverRunWon{Outcome: WonUnconfirmed}),
+		DryRun: opts.DryRun,
 	}
 	if err := checkExpectedHistory(opts.ExpectedHistory, won.Draft.Summary.PreviousHistoryNumber); err != nil {
 		return res, err
@@ -346,10 +376,10 @@ func checkWonTakeover(ctx context.Context, opts TakeoverOptions, won backupfmt.T
 	}
 	switch out := ledger.CheckWon(ctx, opts.Store, won, ownStart).(type) {
 	case ledger.OutcomeWon:
-		res.AskedOutcome = AskedOwn
+		res.Plan.RunState = TakeoverRunWon{Outcome: WonOwn}
 		return res, nil
 	case ledger.OutcomeLost:
-		res.AskedOutcome = AskedLost
+		res.Plan.RunState = TakeoverRunWon{Outcome: WonLost}
 		if !opts.DryRun {
 			if by, ok := out.ByHistory.Get(); ok {
 				if merr := ledger.MarkSuperseded(opts.Records, won.Identity, by); merr != nil {
@@ -359,21 +389,37 @@ func checkWonTakeover(ctx context.Context, opts TakeoverOptions, won backupfmt.T
 		}
 		return res, fmt.Errorf("takeover already won earlier, but another data directory later started a newer history")
 	case ledger.OutcomeUndecided:
-		if opts.DryRun {
-			return res, fmt.Errorf("takeover state is won, but the own start could not be confirmed at the destination: %w", out.Err)
-		}
+		res.Plan.RunState = TakeoverRunWon{Outcome: WonUnconfirmed}
 		return res, fmt.Errorf("takeover state is won, but the own start could not be confirmed at the destination: %w", out.Err)
 	default:
 		return res, fmt.Errorf("takeover: unexpected won check outcome %T", out)
 	}
 }
 
+func newSwitchGuard(opts TakeoverOptions) (start func(), finish func(won bool)) {
+	started := false
+	start = func() {
+		started = true
+		if opts.OnSwitchStart != nil {
+			opts.OnSwitchStart()
+		}
+	}
+	finish = func(won bool) {
+		if !started {
+			return
+		}
+		started = false
+		if opts.OnSwitchDone != nil {
+			opts.OnSwitchDone(won)
+		}
+	}
+	return start, finish
+}
+
 func resumeAsked(ctx context.Context, opts TakeoverOptions, asked backupfmt.TakeoverAsked, tryNum int, prevHadCut bool) (TakeoverResult, error) {
 	baseRes := TakeoverResult{
-		Summary:      toPublicSummary(asked.Draft.Summary),
-		HasHistoryID: true,
-		DryRun:       opts.DryRun,
-		RunState:     TakeoverRunAsked,
+		Plan:   draftPlan(opts, asked.Draft.Summary, TakeoverRunAsked{Outcome: AskedUnknown}),
+		DryRun: opts.DryRun,
 	}
 	if opts.DestinationName != asked.Draft.URL {
 		return baseRes, fmt.Errorf("takeover is waiting for the result at destination %q, not %q; rerun with the same --to destination", asked.Draft.URL, opts.DestinationName)
@@ -394,15 +440,19 @@ func resumeAsked(ctx context.Context, opts TakeoverOptions, asked backupfmt.Take
 		res := baseRes
 		switch out := outcome.(type) {
 		case ledger.OutcomeWon:
-			res.AskedOutcome = AskedOwn
+			res.Plan.RunState = TakeoverRunAsked{Outcome: AskedOwn}
 			return res, nil
 		case ledger.OutcomeLost:
-			res.AskedOutcome = AskedLost
+			res.Plan.RunState = TakeoverRunAsked{Outcome: AskedLost}
 			return res, fmt.Errorf("takeover lost: another start took the switch number or a later number")
-		case ledger.OutcomeClosed, ledger.OutcomeFree:
-			res.AskedOutcome = AskedFree
+		case ledger.OutcomeClosed:
+			res.Plan.RunState = TakeoverRunAsked{Outcome: AskedClosed}
+			return res, nil
+		case ledger.OutcomeFree:
+			res.Plan.RunState = TakeoverRunAsked{Outcome: AskedFree}
 			return res, nil
 		case ledger.OutcomeUndecided:
+			res.Plan.RunState = TakeoverRunAsked{Outcome: AskedUnknown}
 			if out.DestinationLost {
 				return res, askedAnchorError(opts.DataDir, out.Err)
 			}
@@ -412,6 +462,7 @@ func resumeAsked(ctx context.Context, opts TakeoverOptions, asked backupfmt.Take
 		}
 	}
 
+	startSwitch, finishSwitch := newSwitchGuard(opts)
 	// If the switch number is still free, verify commit 1 exists with the
 	// expected ID and re-check Step 5 before resending the switch item.
 	if _, isFree := outcome.(ledger.OutcomeFree); isFree {
@@ -425,17 +476,17 @@ func resumeAsked(ctx context.Context, opts TakeoverOptions, asked backupfmt.Take
 		if err != nil {
 			return TakeoverResult{}, err
 		}
-		if opts.OnSwitchStart != nil {
-			opts.OnSwitchStart()
-		}
+		startSwitch()
 		opts.fireHook(TakeoverHookBeforeSwitchCreate)
 		sendErr := opts.Store.PutExclusiveOnce(ctx, itemKey, asked.StartBytes)
 		opts.fireHook(TakeoverHookAfterSwitchCreate)
 		outcome = ledger.SettleAsked(ctx, opts.Store, asked.Draft, ownStart)
 		switch und2 := outcome.(type) {
 		case ledger.OutcomeFree:
+			finishSwitch(false)
 			return TakeoverResult{}, errors.Join(sendErr, fmt.Errorf("log item %d is not present after send", ownStart.Current.Index))
 		case ledger.OutcomeUndecided:
+			finishSwitch(false)
 			if und2.DestinationLost {
 				return TakeoverResult{}, askedAnchorError(opts.DataDir, errors.Join(sendErr, und2.Err))
 			}
@@ -443,7 +494,7 @@ func resumeAsked(ctx context.Context, opts TakeoverOptions, asked backupfmt.Take
 		}
 	}
 
-	return finishAskedOutcome(ctx, opts, asked, ownStart, outcome, tryNum, prevHadCut, TakeoverNoCutNone)
+	return finishAskedOutcome(ctx, opts, asked, ownStart, outcome, tryNum, prevHadCut, opt.None[TakeoverNoCutReason](), false, finishSwitch)
 }
 
 func finishAskedOutcome(
@@ -454,7 +505,9 @@ func finishAskedOutcome(
 	outcome ledger.TakeoverOutcome,
 	tryNum int,
 	prevHadCut bool,
-	noCutReason TakeoverNoCutReason,
+	noCutReason opt.Val[TakeoverNoCutReason],
+	parentCutUnrestorable bool,
+	finishSwitch func(won bool),
 ) (TakeoverResult, error) {
 	switch out := outcome.(type) {
 	case ledger.OutcomeWon:
@@ -466,19 +519,17 @@ func finishAskedOutcome(
 			Restored:   asked.Draft.Summary.SourceKind == backupfmt.TakeoverSourceRestored,
 		}
 		if err := ledger.SaveTakeoverWon(opts.Records, won); err != nil {
+			finishSwitch(false)
 			return TakeoverResult{}, err
 		}
-		if opts.OnSwitchDone != nil {
-			opts.OnSwitchDone()
-		}
-		return TakeoverResult{
-			Summary:      toPublicSummary(asked.Draft.Summary),
-			HasHistoryID: true,
-			NoCutReason:  noCutReason,
-			RunState:     TakeoverRunAsked,
-		}, nil
+		finishSwitch(true)
+		plan := draftPlan(opts, asked.Draft.Summary, TakeoverRunAsked{Outcome: AskedOwn})
+		plan.NoCutReason = noCutReason
+		plan.ParentCutUnrestorable = parentCutUnrestorable
+		return TakeoverResult{Plan: plan}, nil
 
 	case ledger.OutcomeLost:
+		finishSwitch(false)
 		opts.fireHook(TakeoverHookBeforeLostSaved)
 		isExisting := asked.Draft.Summary.SourceKind == backupfmt.TakeoverSourceExisting
 		var localID ids.DatabaseHistory
@@ -498,6 +549,7 @@ func finishAskedOutcome(
 		return TakeoverResult{}, errors.New("takeover lost: another start item appeared at the backup destination")
 
 	case ledger.OutcomeClosed:
+		finishSwitch(false)
 		if err := ledger.SaveTakeoverClosed(opts.Records); err != nil {
 			return TakeoverResult{}, err
 		}
@@ -506,25 +558,28 @@ func finishAskedOutcome(
 		if opts.OnRetry != nil {
 			opts.OnRetry(nextTry, opts.Clock.Now().UTC())
 		}
-		return runTakeoverLoop(ctx, opts, TakeoverRunNone, nextTry, true, prevHadCut || asked.Draft.Summary.ParentHistoryNumber.IsSome())
+		return runTakeoverLoop(ctx, opts, TakeoverRunNone{}, nextTry, true, prevHadCut || asked.Draft.Summary.ParentHistoryNumber.IsSome())
 
 	case ledger.OutcomeFree:
+		finishSwitch(false)
 		return TakeoverResult{}, fmt.Errorf("log item %d is not present yet", ownStart.Current.Index)
 
 	case ledger.OutcomeUndecided:
+		finishSwitch(false)
 		if out.DestinationLost {
 			return TakeoverResult{}, askedAnchorError(opts.DataDir, out.Err)
 		}
 		return TakeoverResult{}, out.Err
 
 	default:
+		finishSwitch(false)
 		return TakeoverResult{}, fmt.Errorf("takeover: unexpected outcome %T", outcome)
 	}
 }
 
 func askedAnchorError(dataDir string, err error) error {
 	if _, isLost := errors.AsType[*ledger.LostError](err); isLost {
-		return fmt.Errorf("%w; if the destination lost its contents permanently, create a new database from this directory with: osmia clone --from %s", err, takeoverShellQuote(dataDir))
+		return fmt.Errorf("%w; if the destination lost its contents permanently, create a new database from this directory with: osmia clone --from %s", err, ledger.ShellQuote(dataDir))
 	}
 	return err
 }
@@ -534,7 +589,6 @@ func runFreshTakeover(ctx context.Context, opts TakeoverOptions, dryRunState Tak
 }
 
 func runTakeoverLoop(ctx context.Context, opts TakeoverOptions, dryRunState TakeoverRunState, tryNum int, confirmed bool, prevHadCut bool) (TakeoverResult, error) {
-	cutClosedInMeantime := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return TakeoverResult{}, ErrTakeoverCanceled
@@ -551,11 +605,20 @@ func runTakeoverLoop(ctx context.Context, opts TakeoverOptions, dryRunState Take
 		if err := checkExpectedHistory(opts.ExpectedHistory, plan.PreviousHistoryNumber); err != nil {
 			return TakeoverResult{}, err
 		}
-		if prevHadCut && !plan.HasCut {
-			cutClosedInMeantime = true
-			if opts.OnCutClosed != nil {
+		var (
+			noCutReason           opt.Val[TakeoverNoCutReason]
+			parentCutUnrestorable bool
+		)
+		switch cs := plan.CutState.(type) {
+		case ledger.TakeoverWithCut:
+			parentCutUnrestorable = !cs.CutCommit.Commit.Restorable
+		case ledger.TakeoverNoCut:
+			noCutReason = opt.Some(cs.Reason)
+			if prevHadCut && opts.OnCutClosed != nil {
 				opts.OnCutClosed()
 			}
+		default:
+			return TakeoverResult{}, fmt.Errorf("takeover: unknown plan cut state %T", plan.CutState)
 		}
 
 		// Step 2: compute reuse & upload estimate, build summary, display & confirm.
@@ -575,35 +638,26 @@ func runTakeoverLoop(ctx context.Context, opts TakeoverOptions, dryRunState Take
 				return TakeoverResult{}, fmt.Errorf("takeover: generate history ID: %w", err)
 			}
 		}
-		summary := buildTakeoverSummary(plan, newHistID, uint64(len(shards)), uploadedEst, reusedEst, cutClosedInMeantime)
+		summary := buildTakeoverSummary(plan, newHistID, uint64(len(shards)), uploadedEst, reusedEst)
+		displayPlan := TakeoverPlan{
+			Summary:               toPublicSummary(summary, !opts.DryRun),
+			NoCutReason:           noCutReason,
+			ParentCutUnrestorable: parentCutUnrestorable,
+			LocalStateUpTo:        localStateUpToOpt(opts.Host),
+			LocalHistoryNum:       localID.Number(),
+			RunState:              dryRunState,
+			DestinationURL:        opts.DestinationURL,
+			DataDir:               opts.DataDir,
+		}
 		if opts.DryRun {
-			return TakeoverResult{
-				Summary:      toPublicSummary(summary),
-				HasHistoryID: false,
-				NoCutReason:  plan.NoCutReason,
-				DryRun:       true,
-				RunState:     dryRunState,
-			}, nil
+			return TakeoverResult{Plan: displayPlan, DryRun: true}, nil
 		}
 		if !confirmed {
 			if !opts.Yes {
 				if opts.Confirm == nil {
 					return TakeoverResult{}, errors.New("takeover requires confirmation or --yes")
 				}
-				var localUpTo opt.Val[time.Time]
-				if lt := opts.Host.LocalStateUpTo(); !lt.IsZero() {
-					localUpTo = opt.Some(lt.UTC())
-				}
-				ok, err := opts.Confirm(TakeoverConfirmInfo{
-					Summary:         toPublicSummary(summary),
-					HasHistoryID:    false,
-					NoCutReason:     plan.NoCutReason,
-					LocalStateUpTo:  localUpTo,
-					LocalHistoryNum: localID.Number(),
-					RunState:        dryRunState,
-					DestinationURL:  opts.DestinationURL,
-					DataDir:         opts.DataDir,
-				})
+				ok, err := opts.Confirm(displayPlan)
 				if err != nil {
 					return TakeoverResult{}, err
 				}
@@ -637,34 +691,36 @@ func runTakeoverLoop(ctx context.Context, opts TakeoverOptions, dryRunState Take
 		if err != nil {
 			return TakeoverResult{}, err
 		}
-		if opts.OnSwitchStart != nil {
-			opts.OnSwitchStart()
-		}
+		startSwitch, finishSwitch := newSwitchGuard(opts)
+		startSwitch()
 		opts.fireHook(TakeoverHookBeforeSwitchCreate)
 		sendErr := opts.Store.PutExclusiveOnce(ctx, itemKey, asked.StartBytes)
 		opts.fireHook(TakeoverHookAfterSwitchCreate)
 		outcome := ledger.SettleAsked(ctx, opts.Store, draft, ownStart)
 		switch und := outcome.(type) {
 		case ledger.OutcomeFree:
+			finishSwitch(false)
 			return TakeoverResult{}, errors.Join(sendErr, fmt.Errorf("log item %d is not present after send", ownStart.Current.Index))
 		case ledger.OutcomeUndecided:
+			finishSwitch(false)
 			if und.DestinationLost {
 				return TakeoverResult{}, askedAnchorError(opts.DataDir, errors.Join(sendErr, und.Err))
 			}
 			return TakeoverResult{}, errors.Join(sendErr, und.Err)
 		case ledger.OutcomeClosed:
+			finishSwitch(false)
 			if err := ledger.SaveTakeoverClosed(opts.Records); err != nil {
 				return TakeoverResult{}, err
 			}
 			opts.fireHook(TakeoverHookAfterClosedSaved)
 			tryNum++
-			prevHadCut = plan.HasCut
+			_, prevHadCut = plan.CutState.(ledger.TakeoverWithCut)
 			if opts.OnRetry != nil {
 				opts.OnRetry(tryNum, opts.Clock.Now().UTC())
 			}
 			continue
 		}
-		return finishAskedOutcome(ctx, opts, asked, ownStart, outcome, tryNum, prevHadCut, plan.NoCutReason)
+		return finishAskedOutcome(ctx, opts, asked, ownStart, outcome, tryNum, prevHadCut, noCutReason, parentCutUnrestorable, finishSwitch)
 	}
 }
 
@@ -676,14 +732,14 @@ func executeSendingToAsked(
 	shards []ids.ShardID,
 	reuseByShard map[ids.ShardID]map[[32]byte]backupfmt.ObjectKey,
 	uploadedEst uint64,
-) (backupfmt.TakeoverAsked, error) {
+) (asked backupfmt.TakeoverAsked, retErr error) {
 	if err := ledger.BeginTakeoverSending(opts.Records, draft); err != nil {
 		return backupfmt.TakeoverAsked{}, err
 	}
 	askedSaved := false
 	defer func() {
 		if !askedSaved {
-			_ = ledger.RevertTakeoverSending(opts.Records)
+			retErr = errors.Join(retErr, ledger.RevertTakeoverSending(opts.Records))
 		}
 	}()
 	opts.fireHook(TakeoverHookAfterSendingSaved)
@@ -708,18 +764,19 @@ func executeSendingToAsked(
 	if err != nil {
 		return backupfmt.TakeoverAsked{}, err
 	}
+	startItemID, err := backupfmt.NewItemID(rand.Reader)
+	if err != nil {
+		return backupfmt.TakeoverAsked{}, fmt.Errorf("takeover: generate start item ID: %w", err)
+	}
 	startItem := backupfmt.StartItem{
 		Version:   backupfmt.LogItemVersion,
-		ID:        mustNewItemID(),
+		ID:        startItemID,
 		WrittenAt: backupfmt.UnixNanos(opts.Clock.Now().UTC().UnixNano()),
 		Identity:  newIdentity,
 		Current:   newHist,
 	}
-	if startItem.ID == (backupfmt.ItemID{}) {
-		return backupfmt.TakeoverAsked{}, errors.New("takeover: generate start item ID failed")
-	}
-	if plan.HasCut {
-		startItem.Cut = opt.Some(plan.Cut)
+	if wc, hasCut := plan.CutState.(ledger.TakeoverWithCut); hasCut {
+		startItem.Cut = opt.Some(wc.Cut)
 		startItem.Floor = plan.LastItem.Item.ItemFloor()
 	} else {
 		first := backupfmt.Place{History: newHist.Index, Seq: 1}
@@ -755,19 +812,10 @@ func executeSendingToAsked(
 	}, nil
 }
 
-func mustNewItemID() backupfmt.ItemID {
-	id, err := backupfmt.NewItemID(rand.Reader)
-	if err != nil {
-		return backupfmt.ItemID{}
-	}
-	return id
-}
-
 func buildTakeoverSummary(
 	plan *ledger.TakeoverPlan,
 	histID ids.HistoryID,
 	shardCount, uploadedBytes, reusedBytes uint64,
-	cutClosedInMeantime bool,
 ) backupfmt.TakeoverSummary {
 	s := backupfmt.TakeoverSummary{
 		DatabaseID:            plan.DestinationDBID,
@@ -780,21 +828,21 @@ func buildTakeoverSummary(
 		DiscardedTo:           plan.DiscardedTo,
 		UploadedBytes:         uploadedBytes,
 		ReusedBytes:           reusedBytes,
-		CutClosedInMeantime:   cutClosedInMeantime,
 	}
-	if plan.HasCut {
-		s.ParentHistoryNumber = plan.ParentHistoryNumber
-		s.CutTime = opt.Some(plan.Cut.ToTime)
+	if wc, hasCut := plan.CutState.(ledger.TakeoverWithCut); hasCut {
+		s.ParentHistoryNumber = opt.Some(wc.ParentHistoryNumber)
+		s.CutTime = opt.Some(wc.Cut.ToTime)
 	}
 	return s
 }
 
 func loadCutReuseMap(ctx context.Context, store objstore.Reader, plan *ledger.TakeoverPlan) (map[ids.ShardID]map[[32]byte]backupfmt.ObjectKey, error) {
-	if !plan.HasCut {
+	wc, hasCut := plan.CutState.(ledger.TakeoverWithCut)
+	if !hasCut {
 		return nil, nil
 	}
-	out := make(map[ids.ShardID]map[[32]byte]backupfmt.ObjectKey, len(plan.CutState.Bases))
-	for _, b := range plan.CutState.Bases {
+	out := make(map[ids.ShardID]map[[32]byte]backupfmt.ObjectKey, len(wc.CutState.Bases))
+	for _, b := range wc.CutState.Bases {
 		mOpt, err := ledger.ReadBaseManifest(ctx, store, plan.DestinationID, b.Manifest)
 		if err != nil {
 			if _, isFormat := errors.AsType[*ledger.FormatError](err); isFormat {
@@ -864,7 +912,10 @@ func uploadInitialBaseAndCommit1(
 	if len(shards) == 0 {
 		return backupfmt.Commit{}, backupfmt.CommitID{}, 0, 0, errors.New("takeover: data directory has no shards")
 	}
-	epoch := opts.Host.ShardMapEpoch()
+	epoch, err := opts.Host.ShardMapEpoch()
+	if err != nil {
+		return backupfmt.Commit{}, backupfmt.CommitID{}, 0, 0, fmt.Errorf("takeover: read shard map epoch: %w", err)
+	}
 	nextFileKey := func(shard ids.ShardID, sum [32]byte) (backupfmt.ObjectKey, error) {
 		objSeq++
 		return backupfmt.FileKey(plan.DestinationID, newHist, 1, shard, objSeq, sum)
@@ -899,8 +950,20 @@ func uploadInitialBaseAndCommit1(
 	}
 
 	commit1Cut := latestCut
-	if plan.HasCut && plan.Cut.ToTime > commit1Cut {
-		commit1Cut = plan.Cut.ToTime
+	if wc, hasCut := plan.CutState.(ledger.TakeoverWithCut); hasCut {
+		if wc.Cut.ToTime > commit1Cut {
+			commit1Cut = wc.Cut.ToTime
+		}
+		if fl, hasFloor := plan.LastItem.Item.ItemFloor().Get(); hasFloor && commit1Cut <= fl.OldestTime {
+			// Commit 1 owns every time >= commit1Cut. When the parent cut sits
+			// at Floor.Oldest with cut time <= Floor.OldestTime, setting
+			// commit1Cut strictly after Floor.OldestTime keeps Floor.Oldest
+			// reachable by Search while keeping the parent cut >= Floor.Oldest.
+			if fl.OldestTime == math.MaxInt64 {
+				return backupfmt.Commit{}, backupfmt.CommitID{}, 0, 0, errors.New("takeover: floor oldest time is at maximum int64")
+			}
+			commit1Cut = fl.OldestTime + 1
+		}
 	}
 	// Advance termclock lower limit strictly before commit 1 goes out so the
 	// first entry after takeover can never precede the cut time.

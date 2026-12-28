@@ -42,6 +42,7 @@ func TestBackupCopyAndRollbackFaultRuns(t *testing.T) {
 	}{
 		{"copy_next_to_server", SceneBackupCopyRefused, backupCopyNextToServerFaultRun},
 		{"rollback_to_snapshot", SceneBackupRollbackRefused, backupRollbackToSnapshotFaultRun},
+		{"takeover_kill_copy_retention", SceneBackupTakeover, backupTakeoverFaultRun},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			res := &Result{Seed: Seed(1), LogLayer: ServerLogLayer, Scenes: check.Scenes{}}

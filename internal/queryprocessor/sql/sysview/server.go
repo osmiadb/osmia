@@ -64,10 +64,6 @@ func readServer(c *Context, yield func(row systemviews.ServerRow[types.Value]) e
 			histNum = uint64(dh.Number())
 			histUUID = uuid.UUID(dh.HistoryID().Bytes())
 		}
-	} else if c.Server.DatabaseID != nil {
-		if id, ok := c.Server.DatabaseID().Get(); ok {
-			dbUUID = uuid.UUID(id.Bytes())
-		}
 	}
 	var pendingWAL uint64
 	backupLag := types.Null()

@@ -314,7 +314,7 @@ func (cfg ProcessConfig) check() error {
 		if len(life.Disk) > 0 && !diskFaultsBuilt {
 			return fmt.Errorf("life %d has faults of the disk, which need the test-only build; run the tests with -tags osmiatest", i)
 		}
-		if life.Want != "" && !check.StopEvents[life.Want] {
+		if _, ok := check.StopEvents[life.Want]; life.Want != "" && !ok {
 			return fmt.Errorf("life %d expects a stop with the event %q, which is not the event of a case where the DB stops", i, life.Want)
 		}
 		if life.KeepState && (i == 0 || !life.StateOnDisk || !cfg.Lives[i-1].StateOnDisk) {

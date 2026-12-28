@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"io"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -14,15 +16,19 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
-func testTakeoverSummary(t *testing.T, kind TakeoverSourceKind) TakeoverSummary {
+func testTakeoverSummary(t *testing.T, kind TakeoverSourceKind, withHistID bool) TakeoverSummary {
 	t.Helper()
 	dbID, err := ids.DatabaseIDFromBytes([]byte{0x01, 0x94, 0x12, 0xa4, 0x7c, 0x1b, 0x70, 0x00, 0x80, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66})
 	if err != nil {
 		t.Fatal(err)
 	}
-	histID, err := ids.HistoryIDFromBytes([]byte{0x7f, 0x3c, 0x21, 0xd0, 0x9b, 0x6e, 0x4a, 0x52, 0x8c, 0x11, 0xd2, 0xa0, 0xe4, 0xc5, 0xb6, 0x17})
-	if err != nil {
-		t.Fatal(err)
+	var histID opt.Val[ids.HistoryID]
+	if withHistID {
+		hid, err := ids.HistoryIDFromBytes([]byte{0x7f, 0x3c, 0x21, 0xd0, 0x9b, 0x6e, 0x4a, 0x52, 0x8c, 0x11, 0xd2, 0xa0, 0xe4, 0xc5, 0xb6, 0x17})
+		if err != nil {
+			t.Fatal(err)
+		}
+		histID = opt.Some(hid)
 	}
 	cut := time.Date(2026, 12, 28, 14, 0, 0, 0, time.UTC)
 	return TakeoverSummary{
@@ -93,33 +99,56 @@ func TestTakeoverFlagsAndEnvIsolation(t *testing.T) {
 		})
 	}
 
-	// Default format must stay table even when OSMIA_FORMAT=json.
+	// Default format must stay table even when OSMIA_FORMAT=json, and dry-run
+	// renders the exact plan returned by IO.Takeover (canonical destination,
+	// canonical dir, LocalStateUpTo, and unrestorable cut note).
+	localUpTo := time.Date(2026, 12, 28, 14, 18, 42, 0, time.UTC)
 	var stdout, stderr bytes.Buffer
-	code := Run(t.Context(), []string{"takeover", "--to", "file:///b", "--data-dir", "/d", "--dry-run"}, IO{
+	code := Run(t.Context(), []string{"takeover", "--to", "file:///b/", "--data-dir", "./rel", "--dry-run"}, IO{
 		Stdin:     strings.NewReader(""),
 		Stdout:    &stdout,
 		Stderr:    &stderr,
 		LookupEnv: env,
 		Takeover: func(_ context.Context, req TakeoverRequest) (TakeoverResult, error) {
-			if req.To != "file:///b" || req.DataDir != "/d" {
+			if req.To != "file:///b/" || req.DataDir != "./rel" {
 				t.Fatalf("req = %+v, want CLI flags only", req)
 			}
-			return TakeoverResult{Summary: testTakeoverSummary(t, TakeoverSourceRestored), DryRun: true}, nil
+			return TakeoverResult{
+				Plan: TakeoverPlan{
+					Summary:               testTakeoverSummary(t, TakeoverSourceExisting, false),
+					ParentCutUnrestorable: true,
+					LocalStateUpTo:        opt.Some(localUpTo),
+					LocalHistoryNum:       1,
+					RunState:              TakeoverRunNone{},
+					DestinationURL:        "file:///b",
+					DataDir:               "/abs/rel",
+				},
+				DryRun: true,
+			}, nil
 		},
 	})
 	if code != clidefs.ExitCode0 {
 		t.Fatalf("exit = %d, want 0 (stderr=%q)", code.Code(), stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "Database:             019412a4-7c1b-7000-8000-112233445566") {
-		t.Errorf("stdout = %q, want table format output", stdout.String())
+	got := stdout.String()
+	for _, want := range []string{
+		"Database:             019412a4-7c1b-7000-8000-112233445566",
+		"Destination:          file:///b\n",
+		"existing database directory (/abs/rel, currently history 1)",
+		"includes local state in this directory up to 2026-12-28T14:18:42Z",
+		"this cut is inside an unrestorable range and cannot be restored",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("stdout missing %q:\n%s", want, got)
+		}
 	}
-	if strings.HasPrefix(strings.TrimSpace(stdout.String()), "{") {
-		t.Errorf("stdout = %q; OSMIA_FORMAT must not switch takeover to JSON", stdout.String())
+	if strings.HasPrefix(strings.TrimSpace(got), "{") {
+		t.Errorf("stdout = %q; OSMIA_FORMAT must not switch takeover to JSON", got)
 	}
 }
 
 func TestTakeoverOutputJSONAndStateNotes(t *testing.T) {
-	summary := testTakeoverSummary(t, TakeoverSourceExisting)
+	summary := testTakeoverSummary(t, TakeoverSourceExisting, true)
 	summary.DiscardedFrom = opt.Some(time.Date(2026, 12, 28, 14, 10, 5, 4_000_000, time.UTC))
 	summary.DiscardedTo = opt.Some(time.Date(2026, 12, 28, 14, 15, 9, 330_000_000, time.UTC))
 
@@ -130,7 +159,7 @@ func TestTakeoverOutputJSONAndStateNotes(t *testing.T) {
 		Stdout: &stdout,
 		Stderr: &stderr,
 		Takeover: func(context.Context, TakeoverRequest) (TakeoverResult, error) {
-			return TakeoverResult{Summary: summary, HasHistoryID: true}, nil
+			return TakeoverResult{Plan: TakeoverPlan{Summary: summary, RunState: TakeoverRunNone{}}}, nil
 		},
 	})
 	if code != clidefs.ExitCode0 {
@@ -150,42 +179,63 @@ func TestTakeoverOutputJSONAndStateNotes(t *testing.T) {
 		t.Errorf("source_kind = %v, want existing", got["source_kind"])
 	}
 
-	// Dry-run in asked state with lost outcome writes state note on stderr for JSON.
-	stdout.Reset()
-	stderr.Reset()
-	code = Run(t.Context(), []string{"takeover", "--to", "file:///b", "--data-dir", "/d", "--dry-run", "--format", "json"}, IO{
-		Stdin:  strings.NewReader(""),
-		Stdout: &stdout,
-		Stderr: &stderr,
-		Takeover: func(context.Context, TakeoverRequest) (TakeoverResult, error) {
-			return TakeoverResult{
-				Summary:      summary,
-				HasHistoryID: true,
-				DryRun:       true,
-				RunState:     TakeoverRunAsked,
-				AskedOutcome: AskedLost,
-			}, errors.New("takeover lost")
-		},
-	})
-	if code != clidefs.ExitCode1 {
-		t.Fatalf("exit = %d, want 1", code.Code())
-	}
-	if !strings.Contains(stderr.String(), "State:                asked (switch item is lost") {
-		t.Errorf("stderr = %q, want asked state note", stderr.String())
-	}
-	if stdout.Len() != 0 {
-		t.Errorf("stdout = %q, want empty on JSON dry-run error", stdout.String())
+	// Verify distinct dry-run state notes across asked and won outcomes.
+	for _, tc := range []struct {
+		name     string
+		state    TakeoverRunState
+		runErr   error
+		wantCode clidefs.ExitCode
+		wantNote string
+	}{
+		{"asked free", TakeoverRunAsked{Outcome: AskedFree}, nil, clidefs.ExitCode0, "switch item is free"},
+		{"asked closed", TakeoverRunAsked{Outcome: AskedClosed}, nil, clidefs.ExitCode0, "taken by a Close"},
+		{"asked own", TakeoverRunAsked{Outcome: AskedOwn}, nil, clidefs.ExitCode0, "holds the own start"},
+		{"asked lost", TakeoverRunAsked{Outcome: AskedLost}, errors.New("takeover lost"), clidefs.ExitCode1, "clear the takeover state back to none and exit with 1"},
+		{"won own", TakeoverRunWon{Outcome: WonOwn}, nil, clidefs.ExitCode0, "check passed; start the server"},
+		{"won lost", TakeoverRunWon{Outcome: WonLost}, errors.New("won lost"), clidefs.ExitCode1, "check failed: another start appeared"},
+		{"won unconfirmed", TakeoverRunWon{Outcome: WonUnconfirmed}, errors.New("won unconfirmed"), clidefs.ExitCode1, "check failed: the own start could not be confirmed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout.Reset()
+			stderr.Reset()
+			code := Run(t.Context(), []string{"takeover", "--to", "file:///b", "--data-dir", "/d", "--dry-run", "--format", "json"}, IO{
+				Stdin:  strings.NewReader(""),
+				Stdout: &stdout,
+				Stderr: &stderr,
+				Takeover: func(context.Context, TakeoverRequest) (TakeoverResult, error) {
+					return TakeoverResult{
+						Plan: TakeoverPlan{
+							Summary:        summary,
+							RunState:       tc.state,
+							DestinationURL: "file:///b",
+							DataDir:        "/d",
+						},
+						DryRun: true,
+					}, tc.runErr
+				},
+			})
+			if code != tc.wantCode {
+				t.Fatalf("exit = %d, want %d", code.Code(), tc.wantCode.Code())
+			}
+			if !strings.Contains(stderr.String(), tc.wantNote) {
+				t.Errorf("stderr = %q, want substring %q", stderr.String(), tc.wantNote)
+			}
+			if tc.runErr != nil && stdout.Len() != 0 {
+				t.Errorf("stdout = %q, want empty on JSON dry-run error", stdout.String())
+			}
+		})
 	}
 
 	// Dry-run in none state writes null history_id.
 	stdout.Reset()
 	stderr.Reset()
+	drySummary := testTakeoverSummary(t, TakeoverSourceExisting, false)
 	code = Run(t.Context(), []string{"takeover", "--to", "file:///b", "--data-dir", "/d", "--dry-run", "--format", "json"}, IO{
 		Stdin:  strings.NewReader(""),
 		Stdout: &stdout,
 		Stderr: &stderr,
 		Takeover: func(context.Context, TakeoverRequest) (TakeoverResult, error) {
-			return TakeoverResult{Summary: summary, HasHistoryID: false, DryRun: true, RunState: TakeoverRunNone}, nil
+			return TakeoverResult{Plan: TakeoverPlan{Summary: drySummary, RunState: TakeoverRunNone{}}, DryRun: true}, nil
 		},
 	})
 	if code != clidefs.ExitCode0 {
@@ -200,8 +250,44 @@ func TestTakeoverOutputJSONAndStateNotes(t *testing.T) {
 	}
 }
 
+func TestTakeoverUploadProgressAndSwitchPairing(t *testing.T) {
+	summary := testTakeoverSummary(t, TakeoverSourceRestored, true)
+	var stdout, stderr bytes.Buffer
+	code := Run(t.Context(), []string{"takeover", "--to", "file:///b", "--data-dir", "/d", "--expected-history", "1", "--yes"}, IO{
+		Stdin:  strings.NewReader(""),
+		Stdout: &stdout,
+		Stderr: &stderr,
+		Takeover: func(_ context.Context, req TakeoverRequest) (TakeoverResult, error) {
+			req.OnUploadProgress(1024, 3072, 1, 3, 2)
+			req.OnUploadProgress(2048, 3072, 2, 3, 2)
+			req.OnUploadProgress(3072, 3072, 3, 3, 2)
+			req.OnSwitchStart()
+			req.OnSwitchDone(false)
+			req.OnRetry(2, time.Date(2026, 12, 28, 15, 20, 11, 0, time.UTC))
+			req.OnSwitchStart()
+			req.OnSwitchDone(true)
+			return TakeoverResult{Plan: TakeoverPlan{Summary: summary, RunState: TakeoverRunNone{}}}, nil
+		},
+	})
+	if code != clidefs.ExitCode0 {
+		t.Fatalf("exit = %d, want 0", code.Code())
+	}
+	errOut := stderr.String()
+	for _, want := range []string{
+		"(1/3 shards)\n",
+		"(2/3 shards)\n",
+		"(3/3 shards)... done\n",
+		"Switching active history... \nthe current server closed",
+		"Switching active history... done\n",
+	} {
+		if !strings.Contains(errOut, want) {
+			t.Errorf("stderr missing %q:\n%s", want, errOut)
+		}
+	}
+}
+
 func TestTakeoverPromptAcceptRejectAndCancel(t *testing.T) {
-	summary := testTakeoverSummary(t, TakeoverSourceRestored)
+	summary := testTakeoverSummary(t, TakeoverSourceRestored, true)
 
 	for _, tc := range []struct {
 		name     string
@@ -229,7 +315,7 @@ func TestTakeoverPromptAcceptRejectAndCancel(t *testing.T) {
 					if tc.cancel {
 						cancel()
 					}
-					ok, err := req.Confirm(TakeoverConfirmInfo{
+					ok, err := req.Confirm(TakeoverPlan{
 						Summary:        summary,
 						DestinationURL: "file:///b",
 						DataDir:        "/d",
@@ -240,7 +326,7 @@ func TestTakeoverPromptAcceptRejectAndCancel(t *testing.T) {
 					if !ok {
 						return TakeoverResult{}, ErrTakeoverCanceled
 					}
-					return TakeoverResult{Summary: summary, HasHistoryID: true}, nil
+					return TakeoverResult{Plan: TakeoverPlan{Summary: summary, RunState: TakeoverRunNone{}}}, nil
 				},
 			})
 			if code != tc.wantCode {
@@ -254,4 +340,65 @@ func TestTakeoverPromptAcceptRejectAndCancel(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTakeoverPromptCancelOnBlockingPipeDoesNotLeak(t *testing.T) {
+	summary := testTakeoverSummary(t, TakeoverSourceRestored, false)
+	t.Run("io_pipe", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		t.Cleanup(func() {
+			_ = pw.Close()
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var stdout, stderr bytes.Buffer
+		code := Run(ctx, []string{"takeover", "--to", "file:///b", "--data-dir", "/d"}, IO{
+			Stdin:         pr,
+			Stdout:        &stdout,
+			Stderr:        &stderr,
+			StdinTerminal: true,
+			NotifyStop: func(c context.Context) (context.Context, context.CancelFunc) {
+				return context.WithCancel(c)
+			},
+			Takeover: func(_ context.Context, req TakeoverRequest) (TakeoverResult, error) {
+				cancel()
+				_, err := req.Confirm(TakeoverPlan{Summary: summary, DestinationURL: "file:///b", DataDir: "/d"})
+				return TakeoverResult{}, err
+			},
+		})
+		if code != clidefs.ExitCode1 {
+			t.Fatalf("code = %d, want 1", code.Code())
+		}
+	})
+	t.Run("os_pipe", func(t *testing.T) {
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = pr.Close()
+			_ = pw.Close()
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var stdout, stderr bytes.Buffer
+		code := Run(ctx, []string{"takeover", "--to", "file:///b", "--data-dir", "/d"}, IO{
+			Stdin:         pr,
+			Stdout:        &stdout,
+			Stderr:        &stderr,
+			StdinTerminal: true,
+			StdinDeadline: pr.SetReadDeadline,
+			NotifyStop: func(c context.Context) (context.Context, context.CancelFunc) {
+				return context.WithCancel(c)
+			},
+			Takeover: func(_ context.Context, req TakeoverRequest) (TakeoverResult, error) {
+				cancel()
+				_, err := req.Confirm(TakeoverPlan{Summary: summary, DestinationURL: "file:///b", DataDir: "/d"})
+				return TakeoverResult{}, err
+			},
+		})
+		if code != clidefs.ExitCode1 {
+			t.Fatalf("code = %d, want 1", code.Code())
+		}
+	})
 }

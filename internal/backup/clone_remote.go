@@ -733,13 +733,17 @@ func readMetaDatabaseHistory(fsys vfs.FS, stagingDir string, clk clock.Clock) (i
 	if err != nil {
 		return ids.DatabaseHistory{}, errors.Join(fmt.Errorf("read meta database_id: %w", err), ex.Close())
 	}
+	dh, err := readMetaDatabaseHistoryFrom(m)
+	return dh, errors.Join(err, m.Close(), ex.Close())
+}
+
+func readMetaDatabaseHistoryFrom(m *statemachine.Machine) (ids.DatabaseHistory, error) {
 	v, err := m.Views().View()
 	if err != nil {
-		return ids.DatabaseHistory{}, errors.Join(err, m.Close(), ex.Close())
+		return ids.DatabaseHistory{}, err
 	}
 	raw, found, gerr := v.Get(keyspace.DatabaseIdKey())
-	cerr := errors.Join(gerr, v.Close(), m.Close(), ex.Close())
-	if cerr != nil {
+	if cerr := errors.Join(gerr, v.Close()); cerr != nil {
 		return ids.DatabaseHistory{}, cerr
 	}
 	if !found {

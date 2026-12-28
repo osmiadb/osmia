@@ -52,8 +52,8 @@ func (f fakeTakeoverHost) LocalStateUpTo() time.Time {
 	return maxT
 }
 
-func (f fakeTakeoverHost) ShardIDs() []ids.ShardID          { return f.h.ShardIDs() }
-func (f fakeTakeoverHost) ShardMapEpoch() ids.ShardMapEpoch { return f.h.ShardMapEpoch() }
+func (f fakeTakeoverHost) ShardIDs() []ids.ShardID                   { return f.h.ShardIDs() }
+func (f fakeTakeoverHost) ShardMapEpoch() (ids.ShardMapEpoch, error) { return f.h.ShardMapEpoch(), nil }
 func (f fakeTakeoverHost) AdvanceWatermarkFloor(t time.Time) error {
 	return f.h.AdvanceWatermarkFloor(t)
 }
@@ -224,14 +224,14 @@ func TestATakeoverOfARestoredDataDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Takeover: %v", err)
 	}
-	if res.Summary.PreviousHistoryNumber != 1 || res.Summary.HistoryNumber != 2 {
-		t.Fatalf("histories = (%d -> %d), want (1 -> 2)", res.Summary.PreviousHistoryNumber, res.Summary.HistoryNumber)
+	if res.Plan.Summary.PreviousHistoryNumber != 1 || res.Plan.Summary.HistoryNumber != 2 {
+		t.Fatalf("histories = (%d -> %d), want (1 -> 2)", res.Plan.Summary.PreviousHistoryNumber, res.Plan.Summary.HistoryNumber)
 	}
-	if p, ok := res.Summary.ParentHistoryNumber.Get(); !ok || p != 1 {
+	if p, ok := res.Plan.Summary.ParentHistoryNumber.Get(); !ok || p != 1 {
 		t.Fatalf("parent history = (%d, %t), want (1, true)", p, ok)
 	}
-	if !res.Summary.DiscardedFrom.IsSome() || !res.Summary.DiscardedTo.IsSome() {
-		t.Fatalf("expected non-empty discarded range, got %+v", res.Summary)
+	if !res.Plan.Summary.DiscardedFrom.IsSome() || !res.Plan.Summary.DiscardedTo.IsSome() {
+		t.Fatalf("expected non-empty discarded range, got %+v", res.Plan.Summary)
 	}
 	if rec := loadTestRecord(t, rHost); !isWonState(rec.Takeover) {
 		t.Fatalf("takeover state = %T, want TakeoverWon", rec.Takeover)
@@ -303,8 +303,8 @@ func TestATakeoverOfTheRefusedServer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("prod Takeover: %v", err)
 	}
-	if res.Summary.SourceKind != TakeoverSourceExisting || res.Summary.HistoryNumber != 2 {
-		t.Fatalf("summary = %+v, want existing history 2", res.Summary)
+	if res.Plan.Summary.SourceKind != TakeoverSourceExisting || res.Plan.Summary.HistoryNumber != 2 {
+		t.Fatalf("summary = %+v, want existing history 2", res.Plan.Summary)
 	}
 	finishFirstStartHost(t, prod)
 	lProd2 := newLife(t, store, prod)
@@ -370,7 +370,7 @@ func TestATakeoverThatStopsAnywhereFinishes(t *testing.T) {
 			// Second run with fresh context finishes cleanly without asking.
 			res, err2 := runTakeover(t, store, rHost, urlOf(store), func(o *TakeoverOptions) {
 				o.Yes = false
-				o.Confirm = func(TakeoverConfirmInfo) (bool, error) {
+				o.Confirm = func(TakeoverPlan) (bool, error) {
 					if stage >= TakeoverHookAfterAskedSaved {
 						t.Fatal("asked/won resume must not ask confirmation again")
 					}
@@ -380,7 +380,7 @@ func TestATakeoverThatStopsAnywhereFinishes(t *testing.T) {
 			if err2 != nil {
 				t.Fatalf("second run at stage %d failed: %v", stage, err2)
 			}
-			if res.Summary.HistoryNumber != 2 || !isWonState(loadTestRecord(t, rHost).Takeover) {
+			if res.Plan.Summary.HistoryNumber != 2 || !isWonState(loadTestRecord(t, rHost).Takeover) {
 				t.Fatalf("second run at stage %d: res=%+v state=%T", stage, res, loadTestRecord(t, rHost).Takeover)
 			}
 		})
@@ -454,13 +454,13 @@ func TestATakeoverBeginsAgainAfterACloseAndCutClosed(t *testing.T) {
 		t.Fatalf("Takeover after Close: %v", err)
 	}
 	if !retried || !cutClosed {
-		t.Fatalf("retried=%t cutClosed=%t, want both true (res=%+v noCut=%d)", retried, cutClosed, res, res.NoCutReason)
+		t.Fatalf("retried=%t cutClosed=%t, want both true (res=%+v)", retried, cutClosed, res)
 	}
-	if res.Summary.ParentHistoryNumber.IsSome() || res.NoCutReason != TakeoverNoCutClosed {
-		t.Fatalf("expected no parent after cut closed, got %+v reason=%d", res.Summary, res.NoCutReason)
+	if nr, hasNR := res.Plan.NoCutReason.Get(); res.Plan.Summary.ParentHistoryNumber.IsSome() || !hasNR || nr != TakeoverNoCutClosed {
+		t.Fatalf("expected no parent after cut closed, got %+v reason=(%d,%t)", res.Plan.Summary, nr, hasNR)
 	}
-	if res.Summary.HistoryNumber != 2 {
-		t.Fatalf("history number = %d, want 2 (Close must not bump history number)", res.Summary.HistoryNumber)
+	if res.Plan.Summary.HistoryNumber != 2 {
+		t.Fatalf("history number = %d, want 2 (Close must not bump history number)", res.Plan.Summary.HistoryNumber)
 	}
 }
 
@@ -489,6 +489,7 @@ func TestCloseFollowedByAnotherTakeoverOnSameReadMarksProdAndRefuses(t *testing.
 				sawLost = true
 			case TakeoverHookAfterClosedSaved:
 				sawClosed = true
+			case TakeoverHookAfterSendingSaved, TakeoverHookAfterProbe, TakeoverHookAfterCommit1Uploaded, TakeoverHookAfterAskedSaved, TakeoverHookAfterSwitchCreate:
 			}
 		}
 	})
@@ -616,7 +617,7 @@ func TestAStartThatArrivesLateIsTheOwnOne(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second run failed: %v", err)
 	}
-	if res.Summary.HistoryNumber != 2 || !isWonState(loadTestRecord(t, rHost).Takeover) {
+	if res.Plan.Summary.HistoryNumber != 2 || !isWonState(loadTestRecord(t, rHost).Takeover) {
 		t.Fatalf("res=%+v state=%T", res, loadTestRecord(t, rHost).Takeover)
 	}
 }
@@ -641,7 +642,7 @@ func TestAskedChecksDestinationNameAnchorCommit1AndWonChecks(t *testing.T) {
 	dryRes, err := runTakeover(t, store, rHost, urlOf(store), func(o *TakeoverOptions) {
 		o.DryRun = true
 	})
-	if err != nil || dryRes.RunState != TakeoverRunAsked || dryRes.AskedOutcome != AskedFree {
+	if err != nil || dryRes.Plan.RunState != (TakeoverRunAsked{Outcome: AskedFree}) {
 		t.Fatalf("dry-run in asked: res=%+v err=%v", dryRes, err)
 	}
 	if !bytes.Equal(beforeBytes, hBytes(rHost)) {
@@ -860,8 +861,8 @@ func TestCutDestinationMismatchDivergedCommitAndNoEntry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("existing dir with entry and no commit should succeed without cut: %v", err)
 	}
-	if resNC.NoCutReason != TakeoverNoCutNoCommit || resNC.Summary.ParentHistoryNumber.IsSome() {
-		t.Fatalf("expected NoCutNoCommit, got %+v reason=%d", resNC.Summary, resNC.NoCutReason)
+	if nr, hasNR := resNC.Plan.NoCutReason.Get(); !hasNR || nr != TakeoverNoCutNoCommit || resNC.Plan.Summary.ParentHistoryNumber.IsSome() {
+		t.Fatalf("expected NoCutNoCommit, got %+v reason=(%d,%t)", resNC.Plan.Summary, nr, hasNR)
 	}
 }
 
@@ -887,8 +888,8 @@ func TestTakeoverOfServerWhoseLastCommitIsClosed(t *testing.T) {
 		if err != nil {
 			t.Fatalf("takeover with closed last commit: %v", err)
 		}
-		if res.NoCutReason != TakeoverNoCutClosed || res.Summary.ParentHistoryNumber.IsSome() {
-			t.Fatalf("expected NoCutClosed, got %+v reason=%d", res.Summary, res.NoCutReason)
+		if nr, hasNR := res.Plan.NoCutReason.Get(); !hasNR || nr != TakeoverNoCutClosed || res.Plan.Summary.ParentHistoryNumber.IsSome() {
+			t.Fatalf("expected NoCutClosed, got %+v reason=(%d,%t)", res.Plan.Summary, nr, hasNR)
 		}
 		assertRestoreWindowWorks(t, store)
 	})
@@ -904,8 +905,8 @@ func TestTakeoverWhatIsDiscardedNothingOnlyWhenUnchanged(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dry-run: %v", err)
 	}
-	if dryRes.Summary.DiscardedFrom.IsSome() || dryRes.Summary.DiscardedTo.IsSome() {
-		t.Fatalf("keepalive-only commits after cut should discard nothing, got %+v", dryRes.Summary)
+	if dryRes.Plan.Summary.DiscardedFrom.IsSome() || dryRes.Plan.Summary.DiscardedTo.IsSome() {
+		t.Fatalf("keepalive-only commits after cut should discard nothing, got %+v", dryRes.Plan.Summary)
 	}
 }
 
@@ -1038,7 +1039,7 @@ func TestTakeoverStateTableSendingRevertsAndDryRun(t *testing.T) {
 	}
 	// Dry-run leaves sending intact and reports TakeoverRunSending.
 	dryRes, err := runTakeover(t, store, prod, urlOf(store), func(o *TakeoverOptions) { o.DryRun = true })
-	if err != nil || dryRes.RunState != TakeoverRunSending {
+	if err != nil || dryRes.Plan.RunState != (TakeoverRunSending{}) {
 		t.Fatalf("dry-run in sending: res=%+v err=%v", dryRes, err)
 	}
 	if !isSendingState(loadTestRecord(t, prod).Takeover) {
@@ -1051,7 +1052,7 @@ func TestTakeoverStateTableSendingRevertsAndDryRun(t *testing.T) {
 	// Prompt N reverts sending to none and preserves unsent WAL.
 	_, err = runTakeover(t, store, prod, urlOf(store), func(o *TakeoverOptions) {
 		o.Yes = false
-		o.Confirm = func(TakeoverConfirmInfo) (bool, error) { return false, nil }
+		o.Confirm = func(TakeoverPlan) (bool, error) { return false, nil }
 	})
 	if !errors.Is(err, ErrTakeoverCanceled) {
 		t.Fatalf("prompt N err = %v, want ErrTakeoverCanceled", err)
@@ -1108,10 +1109,10 @@ func TestSecondTakeoverGoesBackFurther(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second takeover: %v", err)
 	}
-	if res3.Summary.PreviousHistoryNumber != 2 || res3.Summary.HistoryNumber != 3 {
-		t.Fatalf("second takeover histories = (%d -> %d), want (2 -> 3)", res3.Summary.PreviousHistoryNumber, res3.Summary.HistoryNumber)
+	if res3.Plan.Summary.PreviousHistoryNumber != 2 || res3.Plan.Summary.HistoryNumber != 3 {
+		t.Fatalf("second takeover histories = (%d -> %d), want (2 -> 3)", res3.Plan.Summary.PreviousHistoryNumber, res3.Plan.Summary.HistoryNumber)
 	}
-	if p, ok := res3.Summary.ParentHistoryNumber.Get(); !ok || p != 1 {
+	if p, ok := res3.Plan.Summary.ParentHistoryNumber.Get(); !ok || p != 1 {
 		t.Fatalf("second takeover parent history = (%d, %t), want (1, true)", p, ok)
 	}
 }
@@ -1164,11 +1165,11 @@ func TestTakeoverRefusesEvictedDestinationAndHandlesSentCommit(t *testing.T) {
 		t.Fatalf("dry-run with arrived sent commit: %v", err)
 	}
 	wantCut := time.Unix(0, int64(headAfter.Commit.Commit.CutTime)).UTC()
-	if gotCut, ok := dryRes.Summary.CutTime.Get(); !ok || !gotCut.Equal(wantCut) {
+	if gotCut, ok := dryRes.Plan.Summary.CutTime.Get(); !ok || !gotCut.Equal(wantCut) {
 		t.Fatalf("cut time = (%v, %t), want arrived sent commit time %v", gotCut, ok, wantCut)
 	}
-	if dryRes.Summary.DiscardedFrom.IsSome() || dryRes.Summary.DiscardedTo.IsSome() {
-		t.Fatalf("expected nothing discarded when sent commit is head, got %+v", dryRes.Summary)
+	if dryRes.Plan.Summary.DiscardedFrom.IsSome() || dryRes.Plan.Summary.DiscardedTo.IsSome() {
+		t.Fatalf("expected nothing discarded when sent commit is head, got %+v", dryRes.Plan.Summary)
 	}
 	_ = dest1
 }

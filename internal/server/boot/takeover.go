@@ -3,6 +3,7 @@ package boot
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"time"
 
@@ -29,19 +30,8 @@ const (
 type TakeoverNoCutReason uint8
 
 const (
-	TakeoverNoCutNone TakeoverNoCutReason = iota
-	TakeoverNoCutClosed
+	TakeoverNoCutClosed TakeoverNoCutReason = iota + 1
 	TakeoverNoCutNoCommit
-)
-
-// TakeoverRunState reports the record takeover state observed during a run.
-type TakeoverRunState uint8
-
-const (
-	TakeoverRunNone TakeoverRunState = iota
-	TakeoverRunSending
-	TakeoverRunAsked
-	TakeoverRunWon
 )
 
 // AskedOutcome reports what --dry-run observed at the switch item index of an
@@ -49,10 +39,49 @@ const (
 type AskedOutcome uint8
 
 const (
-	AskedFree AskedOutcome = iota
+	AskedFree AskedOutcome = iota + 1
 	AskedOwn
+	AskedClosed
 	AskedLost
+	AskedUnknown
 )
+
+// WonOutcome reports what checking a won takeover observed at the destination.
+type WonOutcome uint8
+
+const (
+	WonOwn WonOutcome = iota + 1
+	WonLost
+	WonUnconfirmed
+)
+
+// TakeoverRunState is the sealed record takeover state observed during a run.
+type TakeoverRunState interface {
+	isTakeoverRunState()
+}
+
+// TakeoverRunNone reports that no takeover is in progress.
+type TakeoverRunNone struct{}
+
+// TakeoverRunSending reports that the record holds a sending takeover.
+type TakeoverRunSending struct{}
+
+// TakeoverRunAsked reports that the record holds an asked takeover together
+// with the outcome observed at the destination.
+type TakeoverRunAsked struct {
+	Outcome AskedOutcome
+}
+
+// TakeoverRunWon reports that the record holds a won takeover together with
+// the outcome of checking the destination.
+type TakeoverRunWon struct {
+	Outcome WonOutcome
+}
+
+func (TakeoverRunNone) isTakeoverRunState()    {}
+func (TakeoverRunSending) isTakeoverRunState() {}
+func (TakeoverRunAsked) isTakeoverRunState()   {}
+func (TakeoverRunWon) isTakeoverRunState()     {}
 
 // TakeoverSummary carries display and JSON output fields without exposing
 // internal backup formats to callers.
@@ -60,7 +89,7 @@ type TakeoverSummary struct {
 	DatabaseID            ids.DatabaseID
 	PreviousHistoryNumber ids.HistoryNumber
 	HistoryNumber         ids.HistoryNumber
-	HistoryID             ids.HistoryID
+	HistoryID             opt.Val[ids.HistoryID]
 	ParentHistoryNumber   opt.Val[ids.HistoryNumber]
 	SourceKind            TakeoverSourceKind
 	CutTime               opt.Val[time.Time]
@@ -71,28 +100,28 @@ type TakeoverSummary struct {
 	ReusedBytes           uint64
 }
 
-// TakeoverConfirmInfo carries everything displayed on the confirmation prompt
-// or --dry-run output.
-type TakeoverConfirmInfo struct {
-	Summary         TakeoverSummary
-	HasHistoryID    bool
-	NoCutReason     TakeoverNoCutReason
-	LocalStateUpTo  opt.Val[time.Time]
-	LocalHistoryNum ids.HistoryNumber
-	RunState        TakeoverRunState
-	AskedOutcome    AskedOutcome
-	DestinationURL  string
-	DataDir         string
+// TakeoverPlan carries everything displayed on both the confirmation prompt and
+// --dry-run output.
+type TakeoverPlan struct {
+	Summary               TakeoverSummary
+	NoCutReason           opt.Val[TakeoverNoCutReason]
+	ParentCutUnrestorable bool
+	LocalStateUpTo        opt.Val[time.Time]
+	LocalHistoryNum       ids.HistoryNumber
+	RunState              TakeoverRunState
+	DestinationURL        string
+	DataDir               string
+}
+
+// NoCut reports why p has no parent cut, or false when it has one.
+func (p TakeoverPlan) NoCut() (TakeoverNoCutReason, bool) {
+	return p.NoCutReason.Get()
 }
 
 // TakeoverResult summarizes a completed takeover or --dry-run inspection.
 type TakeoverResult struct {
-	Summary      TakeoverSummary
-	HasHistoryID bool
-	NoCutReason  TakeoverNoCutReason
-	DryRun       bool
-	RunState     TakeoverRunState
-	AskedOutcome AskedOutcome
+	Plan   TakeoverPlan
+	DryRun bool
 }
 
 // TakeoverOptions configures an offline Takeover run.
@@ -104,10 +133,10 @@ type TakeoverOptions struct {
 	Yes              bool
 	LookupEnv        func(string) (string, bool)
 	IsolateEnv       bool
-	Confirm          func(info TakeoverConfirmInfo) (bool, error)
+	Confirm          func(plan TakeoverPlan) (bool, error)
 	OnUploadProgress func(uploadedBytes, totalBytes uint64, shardsDone, totalShards int, historyNumber ids.HistoryNumber)
 	OnSwitchStart    func()
-	OnSwitchDone     func()
+	OnSwitchDone     func(won bool)
 	OnRetry          func(tryNum int, at time.Time)
 	OnCutClosed      func()
 }
@@ -131,10 +160,10 @@ func Takeover(ctx context.Context, opts TakeoverOptions) (TakeoverResult, error)
 	if err != nil {
 		return TakeoverResult{}, err
 	}
-	var confirm func(backup.TakeoverConfirmInfo) (bool, error)
+	var confirm func(backup.TakeoverPlan) (bool, error)
 	if opts.Confirm != nil {
-		confirm = func(info backup.TakeoverConfirmInfo) (bool, error) {
-			return opts.Confirm(toBootConfirmInfo(info))
+		confirm = func(plan backup.TakeoverPlan) (bool, error) {
+			return opts.Confirm(toBootTakeoverPlan(plan))
 		}
 	}
 	res, err := node.RunTakeover(ctx, node.TakeoverOptions{
@@ -201,31 +230,35 @@ func toBootSummary(s backup.TakeoverSummary) TakeoverSummary {
 	}
 }
 
-func toBootNoCut(r backup.TakeoverNoCutReason) TakeoverNoCutReason {
-	switch r {
-	case backup.TakeoverNoCutNone:
-		return TakeoverNoCutNone
+func toBootNoCutOpt(r opt.Val[backup.TakeoverNoCutReason]) opt.Val[TakeoverNoCutReason] {
+	v, ok := r.Get()
+	if !ok {
+		return opt.None[TakeoverNoCutReason]()
+	}
+	switch v {
 	case backup.TakeoverNoCutClosed:
-		return TakeoverNoCutClosed
+		return opt.Some(TakeoverNoCutClosed)
 	case backup.TakeoverNoCutNoCommit:
-		return TakeoverNoCutNoCommit
+		return opt.Some(TakeoverNoCutNoCommit)
 	default:
-		return TakeoverNoCutNone
+		panic(fmt.Sprintf("unknown backup takeover no-cut reason %d", v))
 	}
 }
 
 func toBootRunState(s backup.TakeoverRunState) TakeoverRunState {
-	switch s {
+	switch st := s.(type) {
+	case nil:
+		return nil
 	case backup.TakeoverRunNone:
-		return TakeoverRunNone
+		return TakeoverRunNone{}
 	case backup.TakeoverRunSending:
-		return TakeoverRunSending
+		return TakeoverRunSending{}
 	case backup.TakeoverRunAsked:
-		return TakeoverRunAsked
+		return TakeoverRunAsked{Outcome: toBootAskedOutcome(st.Outcome)}
 	case backup.TakeoverRunWon:
-		return TakeoverRunWon
+		return TakeoverRunWon{Outcome: toBootWonOutcome(st.Outcome)}
 	default:
-		return TakeoverRunNone
+		panic(fmt.Sprintf("unknown backup takeover run state %T", s))
 	}
 }
 
@@ -235,34 +268,46 @@ func toBootAskedOutcome(o backup.AskedOutcome) AskedOutcome {
 		return AskedFree
 	case backup.AskedOwn:
 		return AskedOwn
+	case backup.AskedClosed:
+		return AskedClosed
 	case backup.AskedLost:
 		return AskedLost
+	case backup.AskedUnknown:
+		return AskedUnknown
 	default:
-		return AskedFree
+		panic(fmt.Sprintf("unknown backup asked outcome %d", o))
 	}
 }
 
-func toBootConfirmInfo(info backup.TakeoverConfirmInfo) TakeoverConfirmInfo {
-	return TakeoverConfirmInfo{
-		Summary:         toBootSummary(info.Summary),
-		HasHistoryID:    info.HasHistoryID,
-		NoCutReason:     toBootNoCut(info.NoCutReason),
-		LocalStateUpTo:  info.LocalStateUpTo,
-		LocalHistoryNum: info.LocalHistoryNum,
-		RunState:        toBootRunState(info.RunState),
-		AskedOutcome:    toBootAskedOutcome(info.AskedOutcome),
-		DestinationURL:  info.DestinationURL,
-		DataDir:         info.DataDir,
+func toBootWonOutcome(o backup.WonOutcome) WonOutcome {
+	switch o {
+	case backup.WonOwn:
+		return WonOwn
+	case backup.WonLost:
+		return WonLost
+	case backup.WonUnconfirmed:
+		return WonUnconfirmed
+	default:
+		panic(fmt.Sprintf("unknown backup won outcome %d", o))
+	}
+}
+
+func toBootTakeoverPlan(p backup.TakeoverPlan) TakeoverPlan {
+	return TakeoverPlan{
+		Summary:               toBootSummary(p.Summary),
+		NoCutReason:           toBootNoCutOpt(p.NoCutReason),
+		ParentCutUnrestorable: p.ParentCutUnrestorable,
+		LocalStateUpTo:        p.LocalStateUpTo,
+		LocalHistoryNum:       p.LocalHistoryNum,
+		RunState:              toBootRunState(p.RunState),
+		DestinationURL:        p.DestinationURL,
+		DataDir:               p.DataDir,
 	}
 }
 
 func toBootTakeoverResult(res backup.TakeoverResult) TakeoverResult {
 	return TakeoverResult{
-		Summary:      toBootSummary(res.Summary),
-		HasHistoryID: res.HasHistoryID,
-		NoCutReason:  toBootNoCut(res.NoCutReason),
-		DryRun:       res.DryRun,
-		RunState:     toBootRunState(res.RunState),
-		AskedOutcome: toBootAskedOutcome(res.AskedOutcome),
+		Plan:   toBootTakeoverPlan(res.Plan),
+		DryRun: res.DryRun,
 	}
 }

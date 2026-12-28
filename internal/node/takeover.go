@@ -135,20 +135,23 @@ func (h nodeTakeoverHost) ShardIDs() []ids.ShardID {
 	return out
 }
 
-func (h nodeTakeoverHost) ShardMapEpoch() ids.ShardMapEpoch {
+func (h nodeTakeoverHost) ShardMapEpoch() (ids.ShardMapEpoch, error) {
 	v, err := h.n.meta.machine.Views().View()
 	if err != nil {
-		return 0
+		return 0, fmt.Errorf("open meta view for shard_map epoch: %w", err)
 	}
 	raw, found, gerr := v.Get(keyspace.ShardMapKey())
-	if errors.Join(gerr, v.Close()) != nil || !found {
-		return 0
+	if err := errors.Join(gerr, v.Close()); err != nil {
+		return 0, fmt.Errorf("read meta shard_map: %w", err)
+	}
+	if !found {
+		return 0, errors.New("meta shard_map is missing")
 	}
 	sm, err := shardmap.Unmarshal(raw)
 	if err != nil {
-		return 0
+		return 0, fmt.Errorf("decode meta shard_map: %w", err)
 	}
-	return sm.Epoch
+	return sm.Epoch, nil
 }
 
 func (h nodeTakeoverHost) PrepareCheckpoint(_ context.Context, shardID ids.ShardID) error {

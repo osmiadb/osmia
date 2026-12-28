@@ -1088,7 +1088,6 @@ func encodeTakeoverSummaryMsg(s TakeoverSummary) *internalv1.TakeoverSummary {
 		ShardCount:            s.ShardCount,
 		UploadedBytes:         s.UploadedBytes,
 		ReusedBytes:           s.ReusedBytes,
-		CutClosedInMeantime:   s.CutClosedInMeantime,
 	}
 	if p, ok := s.ParentHistoryNumber.Get(); ok {
 		msg.ParentHistoryNumber = new(uint64(p))
@@ -1335,7 +1334,6 @@ func decodeTakeoverSummaryMsg(msg *internalv1.TakeoverSummary) (TakeoverSummary,
 		ShardCount:            msg.ShardCount,
 		UploadedBytes:         msg.UploadedBytes,
 		ReusedBytes:           msg.ReusedBytes,
-		CutClosedInMeantime:   msg.CutClosedInMeantime,
 	}
 	if msg.ParentHistoryNumber != nil {
 		s.ParentHistoryNumber = opt.Some(ids.HistoryNumber(*msg.ParentHistoryNumber))

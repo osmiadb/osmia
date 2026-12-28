@@ -42,6 +42,7 @@ func main() {
 	if cli.IsCommand(args) {
 		os.Exit(cli.Run(context.Background(), args, cli.IO{
 			Stdin:            os.Stdin,
+			StdinDeadline:    os.Stdin.SetReadDeadline,
 			Stdout:           os.Stdout,
 			Stderr:           os.Stderr,
 			StdinTerminal:    term.IsTerminal(int(os.Stdin.Fd())),
@@ -71,10 +72,10 @@ func main() {
 				}, nil
 			},
 			Takeover: func(ctx context.Context, req cli.TakeoverRequest) (cli.TakeoverResult, error) {
-				var confirm func(boot.TakeoverConfirmInfo) (bool, error)
+				var confirm func(boot.TakeoverPlan) (bool, error)
 				if req.Confirm != nil {
-					confirm = func(info boot.TakeoverConfirmInfo) (bool, error) {
-						return req.Confirm(toCLITakeoverConfirmInfo(info))
+					confirm = func(plan boot.TakeoverPlan) (bool, error) {
+						return req.Confirm(toCLITakeoverPlan(plan))
 					}
 				}
 				res, err := boot.Takeover(ctx, boot.TakeoverOptions{
@@ -236,29 +237,29 @@ func toCLITakeoverSummary(s boot.TakeoverSummary) cli.TakeoverSummary {
 
 func toCLITakeoverNoCut(r boot.TakeoverNoCutReason) cli.TakeoverNoCutReason {
 	switch r {
-	case boot.TakeoverNoCutNone:
-		return cli.TakeoverNoCutNone
 	case boot.TakeoverNoCutClosed:
 		return cli.TakeoverNoCutClosed
 	case boot.TakeoverNoCutNoCommit:
 		return cli.TakeoverNoCutNoCommit
 	default:
-		return cli.TakeoverNoCutNone
+		panic(fmt.Sprintf("unknown boot takeover no-cut reason %d", r))
 	}
 }
 
 func toCLITakeoverRunState(s boot.TakeoverRunState) cli.TakeoverRunState {
-	switch s {
+	switch st := s.(type) {
+	case nil:
+		return nil
 	case boot.TakeoverRunNone:
-		return cli.TakeoverRunNone
+		return cli.TakeoverRunNone{}
 	case boot.TakeoverRunSending:
-		return cli.TakeoverRunSending
+		return cli.TakeoverRunSending{}
 	case boot.TakeoverRunAsked:
-		return cli.TakeoverRunAsked
+		return cli.TakeoverRunAsked{Outcome: toCLIAskedOutcome(st.Outcome)}
 	case boot.TakeoverRunWon:
-		return cli.TakeoverRunWon
+		return cli.TakeoverRunWon{Outcome: toCLIWonOutcome(st.Outcome)}
 	default:
-		return cli.TakeoverRunNone
+		panic(fmt.Sprintf("unknown boot takeover run state %T", s))
 	}
 }
 
@@ -268,34 +269,49 @@ func toCLIAskedOutcome(o boot.AskedOutcome) cli.AskedOutcome {
 		return cli.AskedFree
 	case boot.AskedOwn:
 		return cli.AskedOwn
+	case boot.AskedClosed:
+		return cli.AskedClosed
 	case boot.AskedLost:
 		return cli.AskedLost
+	case boot.AskedUnknown:
+		return cli.AskedUnknown
 	default:
-		return cli.AskedFree
+		panic(fmt.Sprintf("unknown boot asked outcome %d", o))
 	}
 }
 
-func toCLITakeoverConfirmInfo(info boot.TakeoverConfirmInfo) cli.TakeoverConfirmInfo {
-	return cli.TakeoverConfirmInfo{
-		Summary:         toCLITakeoverSummary(info.Summary),
-		HasHistoryID:    info.HasHistoryID,
-		NoCutReason:     toCLITakeoverNoCut(info.NoCutReason),
-		LocalStateUpTo:  info.LocalStateUpTo,
-		LocalHistoryNum: info.LocalHistoryNum,
-		RunState:        toCLITakeoverRunState(info.RunState),
-		AskedOutcome:    toCLIAskedOutcome(info.AskedOutcome),
-		DestinationURL:  info.DestinationURL,
-		DataDir:         info.DataDir,
+func toCLIWonOutcome(o boot.WonOutcome) cli.WonOutcome {
+	switch o {
+	case boot.WonOwn:
+		return cli.WonOwn
+	case boot.WonLost:
+		return cli.WonLost
+	case boot.WonUnconfirmed:
+		return cli.WonUnconfirmed
+	default:
+		panic(fmt.Sprintf("unknown boot won outcome %d", o))
 	}
+}
+
+func toCLITakeoverPlan(p boot.TakeoverPlan) cli.TakeoverPlan {
+	out := cli.TakeoverPlan{
+		Summary:               toCLITakeoverSummary(p.Summary),
+		ParentCutUnrestorable: p.ParentCutUnrestorable,
+		LocalStateUpTo:        p.LocalStateUpTo,
+		LocalHistoryNum:       p.LocalHistoryNum,
+		RunState:              toCLITakeoverRunState(p.RunState),
+		DestinationURL:        p.DestinationURL,
+		DataDir:               p.DataDir,
+	}
+	if nr, ok := p.NoCut(); ok {
+		out = out.WithNoCut(toCLITakeoverNoCut(nr))
+	}
+	return out
 }
 
 func toCLITakeoverResult(res boot.TakeoverResult) cli.TakeoverResult {
 	return cli.TakeoverResult{
-		Summary:      toCLITakeoverSummary(res.Summary),
-		HasHistoryID: res.HasHistoryID,
-		NoCutReason:  toCLITakeoverNoCut(res.NoCutReason),
-		DryRun:       res.DryRun,
-		RunState:     toCLITakeoverRunState(res.RunState),
-		AskedOutcome: toCLIAskedOutcome(res.AskedOutcome),
+		Plan:   toCLITakeoverPlan(res.Plan),
+		DryRun: res.DryRun,
 	}
 }

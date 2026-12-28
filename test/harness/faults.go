@@ -285,6 +285,7 @@ func faultVariants(fault string) []faultVariant {
 			{"a RUNNING online DDL job with a committed chunk across an unreachable backup destination, recovery, restore, restore --quiesce, and authenticated clone", jobBackupDestinationScenes(), runBackupFaultVariant(jobBackupDestinationFaultRun)},
 			{"a copy of the data directory started next to a running server after idle keepalive", []string{SceneBackupCopyRefused}, runBackupFaultVariant(backupCopyNextToServerFaultRun)},
 			{"a data directory rolled back to an earlier snapshot on the same backup destination", []string{SceneBackupRollbackRefused}, runBackupFaultVariant(backupRollbackToSnapshotFaultRun)},
+			{"takeovers mixed with kills, copies, and retention checked by archive reader", []string{SceneBackupTakeover}, runBackupFaultVariant(backupTakeoverFaultRun)},
 		}
 	case FaultJWKS:
 		if !testport.Enabled {

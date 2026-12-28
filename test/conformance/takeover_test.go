@@ -2,9 +2,12 @@ package conformance
 
 import (
 	"encoding/json/v2"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -12,6 +15,8 @@ import (
 
 	clidefs "github.com/osmiadb/osmia/internal/gen/defs/cli"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
+	"github.com/osmiadb/osmia/internal/testkit/procrunner"
+	"github.com/osmiadb/osmia/internal/testkit/s3fake"
 )
 
 func TestTakeoverFlagsAndEnvIsolation(t *testing.T) {
@@ -59,10 +64,31 @@ func TestTakeoverRefusedStartAndTokensEndToEnd(t *testing.T) {
 
 	cl.execDDL(t,
 		sqlStep("CREATE TABLE tk_t (id INT64, v STRING, PRIMARY KEY (id))"),
+		sqlStep("CREATE STREAM tk_s (id INT64)"),
+		sqlStep("CREATE CONSUMER tk_c ON tk_s WITH (ack_wait = '1 hour')"),
 	)
 	cl.batch(t,
 		sqlStep("INSERT INTO tk_t (id, v) VALUES (1, 'before'), (2, 'two'), (3, 'three')"),
+		sqlStep("EMIT INTO tk_s (id) VALUES (10)"),
 	)
+	// Record an idempotency key before the cut so replay after takeover returns the committed result.
+	idemKey := "tk-idem-before-cut"
+	idemOut1 := cl.executeTx(t, &osmiav1.ExecuteTxRequest{
+		IdempotencyKey: idemKey,
+		Steps:          []*osmiav1.SqlStep{sqlStep("INSERT INTO tk_t (id, v) VALUES (10, 'idem')")},
+	})
+	if idemOut1.code != 0 {
+		t.Fatalf("idempotent seed tx failed: %v", idemOut1)
+	}
+
+	// Deliver an event before the cut and keep its receipt in-flight across the takeover.
+	csBefore := cl.consume(t, "tk_c")
+	csBefore.credit(t, 1)
+	preCutMsg := csBefore.next(t)
+	preCutReceipt := preCutMsg.GetReceipt()
+	if preCutReceipt == "" {
+		t.Fatal("expected pre-cut delivery receipt")
+	}
 
 	// Capture watermark and page_token before the cut.
 	wOut, wRes := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT id, v FROM tk_t ORDER BY id"})
@@ -83,10 +109,20 @@ func TestTakeoverRefusedStartAndTokensEndToEnd(t *testing.T) {
 	clk.step(time.Minute + time.Second)
 	cutTime := waitRestorablePast(t, cl, t0.Add(time.Second))
 
-	// Write one more row after cutTime so takeover discards it.
+	// Write a row and emit+deliver an event strictly after cutTime (both lost by takeover).
 	clk.step(time.Minute + time.Second)
-	cl.batch(t, sqlStep("INSERT INTO tk_t (id, v) VALUES (4, 'after')"))
+	cl.batch(t,
+		sqlStep("INSERT INTO tk_t (id, v) VALUES (4, 'after')"),
+		sqlStep("EMIT INTO tk_s (id) VALUES (20)"),
+	)
+	csBefore.credit(t, 1)
+	postCutMsg := csBefore.next(t)
+	postCutReceipt := postCutMsg.GetReceipt()
+	if postCutReceipt == "" {
+		t.Fatal("expected post-cut delivery receipt")
+	}
 	waitRestorablePast(t, cl, cutTime)
+	csBefore.close(t)
 
 	// Restore into a new directory.
 	restoredDir := filepath.Join(t.TempDir(), "restored")
@@ -134,6 +170,12 @@ func TestTakeoverRefusedStartAndTokensEndToEnd(t *testing.T) {
 		t.Fatalf("history_id = %v, want hyphenated UUID", tkJSON["history_id"])
 	}
 
+	// Capture a timestamp strictly between takeover commit 1 and first start's identity entry.
+	betweenTime := clk.now.Add(2 * time.Second)
+	if !betweenTime.After(cutTime) {
+		betweenTime = cutTime.Add(2 * time.Second)
+	}
+
 	// Old production server exits with code 3 when it sees the takeover.
 	if code := s.p.wait(t); code != 3 {
 		t.Fatalf("old production server exit = %d, want 3 (out=%v err=%v)", code, s.p.stdoutLines(), s.p.stderrLines())
@@ -145,8 +187,14 @@ func TestTakeoverRefusedStartAndTokensEndToEnd(t *testing.T) {
 		t.Fatalf("restarted old production server exit = %d, want 3", code)
 	}
 
-	// Start restored directory (first start after takeover) with the same --backup-url.
-	s2, _ := startBackupServer(t, restoredDir, "file://"+bdir, nil, nil, true)
+	// Start restored directory (first start after takeover) with its OS clock already past
+	// betweenTime so commit 2 carries the identity entry at > betweenTime while commit 1 is
+	// strictly before betweenTime.
+	p2, ask2 := startAskedEnv(t, []string{"--listen", listenAnyPort, "--data-dir", restoredDir, "--backup-url", "file://" + bdir}, nil)
+	ask2(`{"op":"clock","name":"` + faultOSClock + `","set":"` + betweenTime.Add(5*time.Second).UTC().Format(time.RFC3339Nano) + `"}`)
+	ask2(`{"op":"resume"}`)
+	s2 := awaitServer(t, p2)
+	s2.dataDir = restoredDir
 	cl2 := newClient(t, s2, entryGRPC)
 
 	// system.server reports history_number = 2 and matching history_id.
@@ -155,37 +203,227 @@ func TestTakeoverRefusedStartAndTokensEndToEnd(t *testing.T) {
 		t.Fatalf("system.server after takeover = %+v, want history_number=2", rows)
 	}
 
-	// Old watermark gives WATERMARK_INVALID with server_newer on Query, ExecuteTx, and BeginTx.
-	outQ, _ := cl2.query(t, &osmiav1.QueryRequest{Sql: "SELECT 1", MinWatermark: oldWatermark})
-	if outQ.reason != "WATERMARK_INVALID" || outQ.metadata["watermarkCause"] != "server_newer" {
-		t.Errorf("Query old watermark = (%s, %v), want WATERMARK_INVALID/server_newer", outQ.reason, outQ.metadata)
-	}
-	outTx := cl2.executeTx(t, &osmiav1.ExecuteTxRequest{MinWatermark: oldWatermark, Steps: []*osmiav1.SqlStep{sqlStep("SELECT 1")}})
-	if outTx.reason != "WATERMARK_INVALID" || outTx.metadata["watermarkCause"] != "server_newer" {
-		t.Errorf("ExecuteTx old watermark = (%s, %v), want WATERMARK_INVALID/server_newer", outTx.reason, outTx.metadata)
-	}
-	txStream := cl2.transaction(t)
-	outBegin, _ := txStream.call(t, "BeginTx", beginMessage(&osmiav1.BeginTx{MinWatermark: oldWatermark}))
-	if outBegin.reason != "WATERMARK_INVALID" || outBegin.metadata["watermarkCause"] != "server_newer" {
-		t.Errorf("BeginTx old watermark = (%s, %v), want WATERMARK_INVALID/server_newer", outBegin.reason, outBegin.metadata)
-	}
-	outPage, _ := cl2.query(t, &osmiav1.QueryRequest{Sql: "SELECT id, v FROM tk_t ORDER BY id", PageSize: 1, PageToken: oldPageToken})
-	if outPage.code == connect.Code(0) {
-		t.Errorf("old page_token unexpectedly succeeded after takeover")
+	checkTokensRefused := func(label string, cl *client) {
+		outQ, _ := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT 1", MinWatermark: oldWatermark})
+		if outQ.reason != "WATERMARK_INVALID" || outQ.metadata["watermarkCause"] != "server_newer" {
+			t.Errorf("%s Query old watermark = (%s, %v), want WATERMARK_INVALID/server_newer", label, outQ.reason, outQ.metadata)
+		}
+		outW := watchOutcome(t, cl, &osmiav1.WatchRequest{Sql: "SELECT id FROM tk_t", AfterWatermark: oldWatermark})
+		if outW.reason != "WATERMARK_INVALID" || outW.metadata["watermarkCause"] != "server_newer" {
+			t.Errorf("%s Watch old watermark = (%s, %v), want WATERMARK_INVALID/server_newer", label, outW.reason, outW.metadata)
+		}
+		outTx := cl.executeTx(t, &osmiav1.ExecuteTxRequest{MinWatermark: oldWatermark, Steps: []*osmiav1.SqlStep{sqlStep("SELECT 1")}})
+		if outTx.reason != "WATERMARK_INVALID" || outTx.metadata["watermarkCause"] != "server_newer" {
+			t.Errorf("%s ExecuteTx old watermark = (%s, %v), want WATERMARK_INVALID/server_newer", label, outTx.reason, outTx.metadata)
+		}
+		txStream := cl.transaction(t)
+		outBegin, _ := txStream.call(t, "BeginTx", beginMessage(&osmiav1.BeginTx{MinWatermark: oldWatermark}))
+		if outBegin.reason != "WATERMARK_INVALID" || outBegin.metadata["watermarkCause"] != "server_newer" {
+			t.Errorf("%s BeginTx old watermark = (%s, %v), want WATERMARK_INVALID/server_newer", label, outBegin.reason, outBegin.metadata)
+		}
+		outPage, _ := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT id, v FROM tk_t ORDER BY id", PageSize: 1, PageToken: oldPageToken})
+		if outPage.code == connect.Code(0) {
+			t.Errorf("%s old page_token unexpectedly succeeded after takeover", label)
+		}
 	}
 
-	// Writes after takeover succeed.
-	cl2.batch(t, sqlStep("INSERT INTO tk_t (id, v) VALUES (5, 'new-history')"))
-	if got := cl2.queryNotRecorded(t, "", "SELECT count(*) FROM tk_t WHERE id = 5"); len(got) != 1 || got[0].GetValues()[0].GetInt64Value() != 1 {
-		t.Fatalf("new write missing: %+v", got)
+	checkTokensRefused("first_start", cl2)
+
+	// Replay of recorded idempotency key from before cut succeeds cleanly.
+	idemOut2 := cl2.executeTx(t, &osmiav1.ExecuteTxRequest{
+		IdempotencyKey: idemKey,
+		Steps:          []*osmiav1.SqlStep{sqlStep("INSERT INTO tk_t (id, v) VALUES (10, 'idem')")},
+	})
+	if idemOut2.code != 0 {
+		t.Errorf("idempotency replay after takeover failed: %v", idemOut2)
 	}
+
+	// Pre-cut receipt settles delivery; post-cut lost receipt returns RECEIPT_INVALID.
+	if got := cl2.settleReasons(t, ackAction(preCutReceipt).onLease("tk_c", "")); got[0] != "" {
+		t.Errorf("pre-cut receipt ACK reason = %q, want empty (ok)", got[0])
+	}
+	if got := cl2.settleReasons(t, ackAction(postCutReceipt).onLease("tk_c", "")); got[0] != "RECEIPT_INVALID" {
+		t.Errorf("post-cut lost receipt ACK reason = %q, want RECEIPT_INVALID", got[0])
+	}
+
+	// Writes after takeover succeed; ship them so restore at betweenTime selects commit >= 2.
+	cl2.batch(t, sqlStep("INSERT INTO tk_t (id, v) VALUES (5, 'new-history')"))
+	waitRestorablePast(t, cl2, betweenTime)
+
+	// Restore strictly between takeover commit 1 and first start's identity entry.
+	betweenDir := filepath.Join(t.TempDir(), "between")
+	betweenRes := runCLIProc(t, []string{"restore", "--from", "file://" + bdir, "--to-time", betweenTime.UTC().Format(time.RFC3339Nano), "--data-dir", betweenDir}, nil)
+	betweenRes.wantExit(t, 0)
+
+	// Restart restored directory and re-check old tokens stay refused.
+	if code := s2.stop(t); code != 0 {
+		t.Fatalf("new server stop exit = %d, want 0", code)
+	}
+	s2r, _ := startBackupServer(t, restoredDir, "file://"+bdir, nil, nil, true)
+	cl2r := newClient(t, s2r, entryGRPC)
+	checkTokensRefused("after_restart", cl2r)
 
 	// Refused takeover (wrong expected history) exits 1.
 	bad := runCLIProc(t, append(clidefs.CommandTakeover.Words(), "--to", "file://"+bdir, "--data-dir", prodDir, "--expected-history", "9", "--yes"), nil)
 	bad.wantExit(t, 1)
 
-	if code := s2.stop(t); code != 0 {
-		t.Fatalf("new server stop exit = %d, want 0", code)
+	if code := s2r.stop(t); code != 0 {
+		t.Fatalf("restarted server stop exit = %d, want 0", code)
 	}
 	_ = os.RemoveAll(bdir)
+}
+
+func TestTakeoverProdTokensAndAfterCloseParentHistoryNumber(t *testing.T) {
+	parallel(t)
+	admission.AdmitWeight(t, serverWeight(false))
+
+	srv := s3fake.New(s3fake.Options{Bucket: "m51-takeover-cf", ConditionalMode: s3fake.Conditional412})
+	defer srv.Close()
+	env := s3Env(srv, false)
+	backupURL := "s3://m51-takeover-cf/arch/"
+
+	t0, err := time.Parse(time.RFC3339, clockStart)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prodDir := t.TempDir()
+	copyDir := filepath.Join(t.TempDir(), "copy")
+
+	s1, ask1 := startBackupServer(t, prodDir, backupURL, []string{"--backup-retention", "1 hour"}, env, true)
+	clk1 := &outboxClock{control: func(r string) { ask1(r) }, ask: ask1, t0: t0, now: t0}
+	cl1 := newClient(t, s1, entryGRPC)
+	cl1.execDDL(t, sqlStep("CREATE TABLE tp_t (id INT64, v STRING, PRIMARY KEY (id))"))
+	cl1.batch(t, sqlStep("INSERT INTO tp_t (id, v) VALUES (1, 'a'), (2, 'b')"))
+	wOut, wRes := cl1.query(t, &osmiav1.QueryRequest{Sql: "SELECT id, v FROM tp_t ORDER BY id"})
+	if wOut.code != 0 {
+		t.Fatalf("query: %v", wOut)
+	}
+	oldWM := wRes.GetWatermark()
+	waitBackupReady(t, cl1)
+	clk1.step(time.Minute + time.Second)
+	cut1 := waitRestorablePast(t, cl1, t0.Add(time.Second))
+	if code := s1.stop(t); code != 0 {
+		t.Fatalf("s1 stop = %d, want 0", code)
+	}
+	copyBackupDir(t, prodDir, copyDir)
+
+	// Run copy past 1h retention + GC grace so the real server writes a Close item at log index 2.
+	sCopy, askCopy := startBackupServer(t, copyDir, backupURL, []string{"--backup-retention", "1 hour"}, env, true)
+	clkCopy := &outboxClock{control: func(r string) { askCopy(r) }, ask: askCopy, t0: t0, now: t0}
+	clCopy := newClient(t, sCopy, entryGRPC)
+	clkCopy.step(2 * time.Minute)
+	clCopy.batch(t, sqlStep("INSERT INTO tp_t (id, v) VALUES (3, 'copy')"))
+	waitRestorablePast(t, clCopy, cut1)
+	clkCopy.step(2 * time.Hour)
+	if !procrunner.Until(15*time.Second, func() bool {
+		for _, k := range srv.Keys() {
+			if strings.Contains(k, "/log/00000000000000000002-") {
+				return true
+			}
+		}
+		return false
+	}) {
+		_ = sCopy.stop(t)
+		t.Fatalf("copy did not write Close item at log index 2; keys=%v", srv.Keys())
+	}
+	if code := sCopy.stop(t); code != 0 {
+		t.Fatalf("sCopy stop = %d, want 0", code)
+	}
+
+	// Refused start of prodDir (advanced) offers osmia takeover and osmia restore.
+	rp := startOsmia(t, []string{"--listen", listenAnyPort, "--data-dir", prodDir, "--backup-url", backupURL}, env)
+	if rc := rp.wait(t); rc != 3 {
+		t.Fatalf("advanced prod exit = %d, want 3", rc)
+	}
+	var outLines []string
+	for _, l := range rp.stdoutLines() {
+		outLines = append(outLines, l.text)
+	}
+	rout := strings.Join(outLines, "\n")
+	if !strings.Contains(rout, "osmia takeover --to") || !strings.Contains(rout, "osmia restore --from") {
+		t.Fatalf("advanced refused start missing repair commands: %s", rout)
+	}
+
+	// Kill a real takeover during commit/base upload to leave prodDir in sending state.
+	var sendingProc atomic.Pointer[procrunner.Process[outputLine]]
+	var killedSending atomic.Bool
+	srv.SetFault(func(r *http.Request) s3fake.FaultAction {
+		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/create-check") && !killedSending.Swap(true) {
+			if p := sendingProc.Load(); p != nil {
+				_ = p.Signal(syscall.SIGKILL)
+			}
+			return s3fake.FaultAction{CloseConn: true}
+		}
+		return s3fake.FaultAction{}
+	})
+	tpSend := startOsmia(t, []string{"takeover", "--to", backupURL, "--data-dir", prodDir, "--expected-history", "1", "--yes"}, env)
+	sendingProc.Store(tpSend.proc)
+	_ = tpSend.wait(t)
+	srv.SetFault(nil)
+
+	ps := startOsmia(t, []string{"--listen", listenAnyPort, "--data-dir", prodDir, "--backup-url", backupURL}, env)
+	if rc := ps.wait(t); rc != 3 {
+		t.Fatalf("sending start exit = %d, want 3", rc)
+	}
+	var sLines []string
+	for _, l := range ps.stdoutLines() {
+		sLines = append(sLines, l.text)
+	}
+	sOut := strings.Join(sLines, "\n")
+	if !strings.Contains(sOut, "osmia takeover --to") || !strings.Contains(sOut, "undo") {
+		t.Fatalf("sending refused start = %s, want undo + takeover command", sOut)
+	}
+
+	// Fail the switch PUT (log/00000000000000000003-) to leave prodDir in real asked state.
+	srv.SetFault(func(r *http.Request) s3fake.FaultAction {
+		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/log/00000000000000000003-") {
+			return s3fake.FaultAction{Status: http.StatusServiceUnavailable, Code: "SlowDown", Message: "drop switch"}
+		}
+		return s3fake.FaultAction{}
+	})
+	ta := runCLIProc(t, []string{"takeover", "--to", backupURL, "--data-dir", prodDir, "--expected-history", "1", "--yes"}, env)
+	ta.wantExit(t, 1)
+	srv.SetFault(nil)
+
+	pa := startOsmia(t, []string{"--listen", listenAnyPort, "--data-dir", prodDir, "--backup-url", backupURL}, env)
+	if rc := pa.wait(t); rc != 3 {
+		t.Fatalf("asked start exit = %d, want 3", rc)
+	}
+	var aLines []string
+	for _, l := range pa.stdoutLines() {
+		aLines = append(aLines, l.text)
+	}
+	aOut := strings.Join(aLines, "\n")
+	if !strings.Contains(aOut, "osmia takeover --to") || !strings.Contains(aOut, "cannot be undone") || strings.Contains(aOut, "To undo it") {
+		t.Fatalf("asked refused start = %s, want takeover command and NO undo offer", aOut)
+	}
+
+	// Resume from asked succeeds after Close at log index 2 and reports parent_history_number == 1 (not log index 2).
+	tk := runCLIProc(t, []string{"takeover", "--to", backupURL, "--data-dir", prodDir, "--expected-history", "1", "--yes", "--format", "json"}, env)
+	tk.wantExit(t, 0)
+	var tkJSON map[string]any
+	if err := json.Unmarshal([]byte(tk.stdout), &tkJSON); err != nil {
+		t.Fatalf("unmarshal %q: %v", tk.stdout, err)
+	}
+	if tkJSON["parent_history_number"] != float64(1) {
+		t.Fatalf("parent_history_number after Close = %v, want 1 (not log index 2)", tkJSON["parent_history_number"])
+	}
+
+	// Production dir first start refuses old watermark and keeps refusing after restart.
+	s2, _ := startBackupServer(t, prodDir, backupURL, nil, env, true)
+	cl2 := newClient(t, s2, entryGRPC)
+	if out, _ := cl2.query(t, &osmiav1.QueryRequest{Sql: "SELECT 1", MinWatermark: oldWM}); out.reason != "WATERMARK_INVALID" || out.metadata["watermarkCause"] != "server_newer" {
+		t.Errorf("prod first start old watermark = (%s, %v), want WATERMARK_INVALID/server_newer", out.reason, out.metadata)
+	}
+	if code := s2.stop(t); code != 0 {
+		t.Fatalf("s2 stop = %d, want 0", code)
+	}
+	s3, _ := startBackupServer(t, prodDir, backupURL, nil, env, true)
+	cl3 := newClient(t, s3, entryGRPC)
+	if out, _ := cl3.query(t, &osmiav1.QueryRequest{Sql: "SELECT 1", MinWatermark: oldWM}); out.reason != "WATERMARK_INVALID" || out.metadata["watermarkCause"] != "server_newer" {
+		t.Errorf("prod restart old watermark = (%s, %v), want WATERMARK_INVALID/server_newer", out.reason, out.metadata)
+	}
+	if code := s3.stop(t); code != 0 {
+		t.Fatalf("s3 stop = %d, want 0", code)
+	}
 }

@@ -587,7 +587,6 @@ type TakeoverSummary struct {
 	DiscardedTo           opt.Val[UnixNanos]
 	UploadedBytes         uint64
 	ReusedBytes           uint64
-	CutClosedInMeantime   bool
 }
 
 // Validate checks internal consistency of s.

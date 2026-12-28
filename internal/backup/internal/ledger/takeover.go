@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"uuid"
 
 	"github.com/osmiadb/osmia/internal/backup/objstore"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
@@ -16,15 +17,35 @@ import (
 type TakeoverNoCutReason uint8
 
 const (
-	// NoCutNone means the plan has a parent cut.
-	NoCutNone TakeoverNoCutReason = iota
 	// NoCutClosed means the cut commit lies before the destination log's oldest
 	// restorable place.
-	NoCutClosed
+	NoCutClosed TakeoverNoCutReason = iota + 1
 	// NoCutNoCommit means no commit of this production directory ever arrived
 	// at the destination.
 	NoCutNoCommit
 )
+
+// TakeoverCutState is the sealed cut outcome of a takeover plan.
+type TakeoverCutState interface {
+	isTakeoverCutState()
+}
+
+// TakeoverWithCut carries the validated parent cut commit, state, and parent
+// history number for a takeover plan that has a parent cut.
+type TakeoverWithCut struct {
+	Cut                 backupfmt.Cut
+	CutCommit           Commit
+	CutState            backupfmt.BaseState
+	ParentHistoryNumber ids.HistoryNumber
+}
+
+// TakeoverNoCut carries the reason a takeover plan has no parent cut.
+type TakeoverNoCut struct {
+	Reason TakeoverNoCutReason
+}
+
+func (TakeoverWithCut) isTakeoverCutState() {}
+func (TakeoverNoCut) isTakeoverCutState()   {}
 
 // TakeoverPlan holds the validated step-1/step-2 state of a takeover attempt.
 type TakeoverPlan struct {
@@ -34,12 +55,7 @@ type TakeoverPlan struct {
 	PreviousHistoryNumber ids.HistoryNumber
 	NewHistoryNumber      ids.HistoryNumber
 	SourceKind            backupfmt.TakeoverSourceKind
-	HasCut                bool
-	Cut                   backupfmt.Cut
-	CutCommit             opt.Val[Commit]
-	CutState              backupfmt.BaseState
-	ParentHistoryNumber   opt.Val[ids.HistoryNumber]
-	NoCutReason           TakeoverNoCutReason
+	CutState              TakeoverCutState
 	Head                  opt.Val[Commit]
 	DiscardedFrom         opt.Val[backupfmt.UnixNanos]
 	DiscardedTo           opt.Val[backupfmt.UnixNanos]
@@ -151,71 +167,93 @@ func inspectTakeoverOnce(
 		}
 		if curHist != src.Current {
 			return nil, false, fmt.Errorf("backup destination current history %d (%s) does not match restored history %s (index %d)",
-				lastID.Number(), curHist.ID, src.Current.ID, src.Current.Index)
+				lastID.Number(), uuid.UUID(curHist.ID.Bytes()).String(), uuid.UUID(src.Current.ID.Bytes()).String(), src.Current.Index)
 		}
 		candidateCut = opt.Some(src.Cut)
 	} else {
 		sourceKind = backupfmt.TakeoverSourceExisting
 		entryIdx := slices.IndexFunc(rec.Histories, func(h backupfmt.LocalHistory) bool {
-			kl, isKnown := h.State.(backupfmt.KnownLog)
-			return isKnown && kl.DestinationID == destID
+			switch st := h.State.(type) {
+			case backupfmt.KnownLog:
+				return st.DestinationID == destID
+			case backupfmt.OpenStart:
+				return st.Identity == localIdentity && slices.Contains(st.SentItemIDs, firstItem.Item.ItemID())
+			default:
+				return false
+			}
 		})
 		if entryIdx < 0 {
 			return nil, false, errors.New("this data directory has no record for this backup destination (it never used it, or used eight other destinations since and the entry is gone); start with a new empty --backup-url instead")
 		}
-		kl := rec.Histories[entryIdx].State.(backupfmt.KnownLog)
-		if lastID != localIdentity {
-			if lastID.DatabaseID() == localIdentity.DatabaseID() &&
-				(lastID.Number() > localIdentity.Number() || (lastItem.Index > kl.LastItem.Index && curHist != kl.LastItem.Item.ItemCurrent())) {
-				if !dryRun {
-					if merr := markSupersededRecord(records, localIdentity, lastID.Number()); merr != nil {
-						return nil, false, merr
+		switch st := rec.Histories[entryIdx].State.(type) {
+		case backupfmt.KnownLog:
+			if lastID != localIdentity {
+				if lastID.DatabaseID() == localIdentity.DatabaseID() &&
+					(lastID.Number() > localIdentity.Number() || (lastItem.Index > st.LastItem.Index && curHist != st.LastItem.Item.ItemCurrent())) {
+					if !dryRun {
+						if merr := markSupersededRecord(records, localIdentity, lastID.Number()); merr != nil {
+							return nil, false, merr
+						}
 					}
+					return nil, false, &SupersededError{Found: lastID, Own: localIdentity}
 				}
-				return nil, false, &SupersededError{Found: lastID, Own: localIdentity}
+				return nil, false, classifyIdentityError(lastID, localIdentity)
 			}
-			return nil, false, classifyIdentityError(lastID, localIdentity)
-		}
-		if kl.LastItem.Index > lastItem.Index {
-			return nil, false, &LostError{msg: fmt.Sprintf("backup destination is missing log item %d that this data directory wrote", kl.LastItem.Index)}
-		}
-		thereOpt, err := ReadItem(ctx, store, destID, kl.LastItem.Index)
-		if err != nil {
-			return nil, false, err
-		}
-		there, exists := thereOpt.Get()
-		if !exists || there.Item.ItemID() != kl.LastItem.Item.ItemID() {
-			return nil, false, &LostError{msg: fmt.Sprintf("backup destination log item %d differs from what this data directory wrote", kl.LastItem.Index)}
-		}
-		var sentSeq backupfmt.CommitSeq = 1
-		if lc, hasLC := kl.LastCommit.Get(); hasLC {
-			sentSeq = lc.Seq + 1
-		}
-		sentPlace := backupfmt.Place{History: curHist.Index, Seq: sentSeq}
-		if len(kl.SentCommitIDs) > 0 && (!hasFloor || !sentPlace.Before(fl.Closed)) {
-			cOpt, err := ReadCommit(ctx, store, destID, curHist, sentSeq)
+			if st.LastItem.Index > lastItem.Index {
+				return nil, false, &LostError{msg: fmt.Sprintf("backup destination is missing log item %d that this data directory wrote", st.LastItem.Index)}
+			}
+			thereOpt, err := ReadItem(ctx, store, destID, st.LastItem.Index)
 			if err != nil {
 				return nil, false, err
 			}
-			if c, exists := cOpt.Get(); exists && slices.Contains(kl.SentCommitIDs, c.ID) {
-				candidateCut = opt.Some(backupfmt.Cut{
-					History:  curHist,
-					Seq:      sentSeq,
-					CommitID: c.ID,
-					ToTime:   c.Commit.CutTime,
-				})
+			there, exists := thereOpt.Get()
+			if !exists || there.Item.ItemID() != st.LastItem.Item.ItemID() {
+				return nil, false, &LostError{msg: fmt.Sprintf("backup destination log item %d differs from what this data directory wrote", st.LastItem.Index)}
 			}
-		}
-		if !candidateCut.IsSome() {
-			if lc, hasLC := kl.LastCommit.Get(); hasLC {
-				candidateCut = opt.Some(backupfmt.Cut{
-					History:  curHist,
-					Seq:      lc.Seq,
-					CommitID: lc.ID,
-				})
-			} else {
-				noCutReason = NoCutNoCommit
+			var sentSeq backupfmt.CommitSeq = 1
+			if lc, hasLC := st.LastCommit.Get(); hasLC {
+				sentSeq = lc.Seq + 1
 			}
+			sentPlace := backupfmt.Place{History: curHist.Index, Seq: sentSeq}
+			if len(st.SentCommitIDs) > 0 && (!hasFloor || !sentPlace.Before(fl.Closed)) {
+				cOpt, err := ReadCommit(ctx, store, destID, curHist, sentSeq)
+				if err != nil {
+					return nil, false, err
+				}
+				if c, exists := cOpt.Get(); exists && slices.Contains(st.SentCommitIDs, c.ID) {
+					candidateCut = opt.Some(backupfmt.Cut{
+						History:  curHist,
+						Seq:      sentSeq,
+						CommitID: c.ID,
+						ToTime:   c.Commit.CutTime,
+					})
+				}
+			}
+			if !candidateCut.IsSome() {
+				if lc, hasLC := st.LastCommit.Get(); hasLC {
+					candidateCut = opt.Some(backupfmt.Cut{
+						History:  curHist,
+						Seq:      lc.Seq,
+						CommitID: lc.ID,
+					})
+				} else {
+					noCutReason = NoCutNoCommit
+				}
+			}
+		case backupfmt.OpenStart:
+			if lastID != localIdentity {
+				if lastID.DatabaseID() == localIdentity.DatabaseID() &&
+					(lastID.Number() > localIdentity.Number() || (lastItem.Index > firstItem.Index && curHist != firstItem.Item.ItemCurrent())) {
+					if !dryRun {
+						if merr := markSupersededRecord(records, localIdentity, lastID.Number()); merr != nil {
+							return nil, false, merr
+						}
+					}
+					return nil, false, &SupersededError{Found: lastID, Own: localIdentity}
+				}
+				return nil, false, classifyIdentityError(lastID, localIdentity)
+			}
+			noCutReason = NoCutNoCommit
 		}
 	}
 
@@ -235,17 +273,13 @@ func inspectTakeoverOnce(
 	}
 
 	var (
-		hasCut        bool
-		cut           backupfmt.Cut
-		cutCommit     opt.Val[Commit]
-		cutAt         At
-		cutState      backupfmt.BaseState
-		parentHistNum opt.Val[ids.HistoryNumber]
+		cutState TakeoverCutState
+		cutAt    At
 	)
 	if cand, hasCand := candidateCut.Get(); hasCand {
 		candPlace := backupfmt.Place{History: cand.History.Index, Seq: cand.Seq}
 		if hasFloor && candPlace.Before(fl.Oldest) {
-			noCutReason = NoCutClosed
+			cutState = TakeoverNoCut{Reason: NoCutClosed}
 		} else {
 			foundAt, err := hist.Find(ctx, candPlace)
 			if err != nil {
@@ -279,13 +313,16 @@ func inspectTakeoverOnce(
 			if err != nil {
 				return nil, false, err
 			}
-			hasCut = true
-			cut = cand
 			cutAt = foundAt
-			cutCommit = opt.Some(foundAt.Commit)
-			cutState = st
-			parentHistNum = opt.Some(parentStart.Identity.Number())
+			cutState = TakeoverWithCut{
+				Cut:                 cand,
+				CutCommit:           foundAt.Commit,
+				CutState:            st,
+				ParentHistoryNumber: parentStart.Identity.Number(),
+			}
 		}
+	} else {
+		cutState = TakeoverNoCut{Reason: noCutReason}
 	}
 
 	var (
@@ -299,9 +336,9 @@ func inspectTakeoverOnce(
 			return nil, false, err
 		}
 		head = opt.Some(headAt.Commit)
-		if hasCut {
-			if cut.History != curHist || !sameShardEnds(cutAt.Commit.Commit.Ends, headAt.Commit.Commit.Ends) || cut.ToTime != cutAt.Commit.Commit.CutTime {
-				discardedFrom = opt.Some(cut.ToTime)
+		if wc, hasCut := cutState.(TakeoverWithCut); hasCut {
+			if wc.Cut.History != curHist || !sameShardEnds(cutAt.Commit.Commit.Ends, headAt.Commit.Commit.Ends) || wc.Cut.ToTime != cutAt.Commit.Commit.CutTime {
+				discardedFrom = opt.Some(wc.Cut.ToTime)
 				discardedTo = opt.Some(headAt.Commit.Commit.CutTime)
 			}
 		} else {
@@ -340,12 +377,7 @@ func inspectTakeoverOnce(
 		PreviousHistoryNumber: lastID.Number(),
 		NewHistoryNumber:      lastID.Number() + 1,
 		SourceKind:            sourceKind,
-		HasCut:                hasCut,
-		Cut:                   cut,
-		CutCommit:             cutCommit,
 		CutState:              cutState,
-		ParentHistoryNumber:   parentHistNum,
-		NoCutReason:           noCutReason,
 		Head:                  head,
 		DiscardedFrom:         discardedFrom,
 		DiscardedTo:           discardedTo,
@@ -465,13 +497,10 @@ func SettleAsked(
 		for idx := startAt; ; idx++ {
 			moreOpt, rerr := ReadItem(ctx, store, draft.DestinationID, idx)
 			if rerr != nil {
-				if fail, ok := checkAnchor(); !ok {
-					return fail
-				}
 				break
 			}
-			if fail, ok := checkAnchor(); !ok {
-				return fail
+			if _, ok := checkAnchor(); !ok {
+				break
 			}
 			more, ok := moreOpt.Get()
 			if !ok {
@@ -728,10 +757,10 @@ type UnfinishedTakeoverError struct {
 func (e *UnfinishedTakeoverError) Error() string {
 	if e.Asked {
 		return fmt.Sprintf("this data directory may have sent the switch of backup destination %q, and does not know the result; the takeover cannot be undone any more To finish it, without another question: osmia takeover --to %s --data-dir %s",
-			e.Name, shellQuote(e.URL), shellQuote(e.DataDir))
+			e.Name, ShellQuote(e.URL), ShellQuote(e.DataDir))
 	}
 	return fmt.Sprintf("this data directory is in an unfinished takeover of backup destination %q, which has not switched it To undo it, or to begin again: osmia takeover --to %s --data-dir %s",
-		e.Name, shellQuote(e.URL), shellQuote(e.DataDir))
+		e.Name, ShellQuote(e.URL), ShellQuote(e.DataDir))
 }
 
 // CheckRecordForOpen refuses to open a data directory whose takeover state is
@@ -762,7 +791,8 @@ func CheckRecordForOpen(records *RecordStore, dataDir string, urlOfName func(str
 	}
 }
 
-func shellQuote(s string) string {
+// ShellQuote single-quotes s for POSIX shells.
+func ShellQuote(s string) string {
 	var b []byte
 	b = append(b, '\'')
 	for i := range len(s) {

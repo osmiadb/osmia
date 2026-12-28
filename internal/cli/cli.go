@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"slices"
 	"strings"
+	"time"
 
 	clidefs "github.com/osmiadb/osmia/internal/gen/defs/cli"
 )
@@ -50,6 +51,9 @@ type IO struct {
 	Clone func(ctx context.Context, req CloneRequest) (CloneResult, error)
 	// Stat overrides os.Stat for local path classification in tests.
 	Stat func(string) (fs.FileInfo, error)
+	// StdinDeadline sets a read deadline on Stdin when supported so prompt
+	// reads unblock cleanly on cancellation.
+	StdinDeadline func(time.Time) error
 }
 
 // IsCommand says whether args, the arguments of the process without its

@@ -502,7 +502,7 @@ func (s *Shipper) SendRest(ctx context.Context, closeCut CloseCutFunc) error {
 	if end := s.takenOver(err); end != nil {
 		return errors.Join(end, cerr)
 	}
-	if reason, _, ok := classifyRefusal(err); ok {
+	if reason, _, ok := s.classifyRefusal(err); ok {
 		s.logRefusal(ctx, reason, err)
 		s.mu.Lock()
 		s.haltReason = opt.Some(reason)
@@ -986,15 +986,15 @@ func (s *Shipper) classifyRefusal(err error) (HaltReason, string, bool) {
 	dir := s.dataDir
 	takeoverCmd := func() string {
 		if dir == "" {
-			return fmt.Sprintf("osmia takeover --to %s", takeoverShellQuote(rawURL))
+			return fmt.Sprintf("osmia takeover --to %s", ledger.ShellQuote(rawURL))
 		}
-		return fmt.Sprintf("osmia takeover --to %s --data-dir %s", takeoverShellQuote(rawURL), takeoverShellQuote(dir))
+		return fmt.Sprintf("osmia takeover --to %s --data-dir %s", ledger.ShellQuote(rawURL), ledger.ShellQuote(dir))
 	}
 	restoreCmd := func() string {
 		if dir == "" {
-			return fmt.Sprintf("osmia restore --from %s", takeoverShellQuote(rawURL))
+			return fmt.Sprintf("osmia restore --from %s", ledger.ShellQuote(rawURL))
 		}
-		return fmt.Sprintf("osmia restore --from %s --data-dir %s", takeoverShellQuote(rawURL), takeoverShellQuote(dir+"-restored"))
+		return fmt.Sprintf("osmia restore --from %s --data-dir %s", ledger.ShellQuote(rawURL), ledger.ShellQuote(dir+"-restored"))
 	}
 	ownHistory := uint64(0)
 	if dh, ok := s.host.DatabaseHistory().Get(); ok {

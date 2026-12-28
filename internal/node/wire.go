@@ -535,16 +535,16 @@ func startNode(cl clusterLog, walGate *gate.Gate, pool *kv.Pool, memory *memlimi
 	n.columnar.Start()
 	n.diskMon.Start(o.Executor)
 	n.histPool.Start(o.Executor)
+	pendingCol := false
 	for _, sh := range n.dataShards {
 		sh.applyMu.Lock()
-		pending := slices.ContainsFunc(sh.machine.ColumnarParts(), func(p statemachine.ColumnarPart) bool {
-			return p.Meta.GetOldestDeletedAtMicros() > 0 || p.Meta.GetMarkedRows() > 0
-		})
-		sh.applyMu.Unlock()
-		if pending {
-			n.columnar.Wake()
-			break
+		if n.columnar.StampPending(sh.id, sh.machine.ColumnarParts()) {
+			pendingCol = true
 		}
+		sh.applyMu.Unlock()
+	}
+	if pendingCol {
+		n.columnar.Wake()
 	}
 	n.uptime.Start(o.Executor, n.stopOnFailure)
 	n.tokenUsage.Start(o.Executor, n.stopOnFailure)

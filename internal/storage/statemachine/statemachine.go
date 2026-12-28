@@ -598,6 +598,7 @@ func (m *Machine) write(e logentry.Entry, r record) error {
 	if sawRangeDelete {
 		m.rangeDeletes.Add(1)
 	}
+	x.recordDirty()
 	m.views.publish(r.lsn, r.leaderTime, r.catalog)
 	return nil
 }

@@ -42,7 +42,7 @@ runs:
     - id: key
       shell: bash
       # The files that give the version of Go and of the dependencies.
-      run: echo "key=go-${{ inputs.kind }}-${{ hashFiles('go.mod', 'go.sum') }}" >> "$GITHUB_OUTPUT"
+      run: echo "key=go-${{ inputs.kind }}-${{ hashFiles('go.mod', 'go.sum', 'tools/buf/go.mod', 'tools/buf/go.sum') }}" >> "$GITHUB_OUTPUT"
     # The three steps below name the same paths: the paths are a part of the
     # identity of a cache.
     - if: inputs.lookup != 'true' && inputs.save != 'false'

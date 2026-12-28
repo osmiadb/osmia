@@ -1435,7 +1435,7 @@ func TestWritesNothingWhenASourceIsBroken(t *testing.T) {
 			edit: func(t *testing.T, dir string) {
 				replace(t, dir, "proto/osmia/defs/v1/colors.proto", "message Color {", "message Color")
 			},
-			want: "defgen: go tool buf build --as-file-descriptor-set --output",
+			want: "defgen: go tool -modfile=tools/buf/go.mod buf build --as-file-descriptor-set --output",
 		},
 	}
 	for _, tt := range tests {

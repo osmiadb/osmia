@@ -26,8 +26,8 @@ go vet -printf -printf.funcs=github.com/osmiadb/osmia/internal/dberr.Sprintf ./i
 CGO_ENABLED=0 go build -trimpath -o /dev/null ./cmd/osmia
 CGO_ENABLED=0 go build -trimpath -o /dev/null ./cmd/osmia-sdk-testserver
 go run ./tools/defgen -check
-go tool buf lint
-go tool buf build
+go tool -modfile=tools/buf/go.mod buf lint
+go tool -modfile=tools/buf/go.mod buf build
 go run ./tools/depcheck
 go run ./tools/pincheck
 go run ./tools/archcheck

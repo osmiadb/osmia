@@ -12,6 +12,8 @@ on:
     paths:
       - "go.mod"
       - "go.sum"
+      - "tools/buf/go.mod"
+      - "tools/buf/go.sum"
       - ".github/actions/go/**"
       - ".github/workflows/caches.yml"
   schedule:

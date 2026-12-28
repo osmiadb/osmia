@@ -742,8 +742,11 @@ func verifyExportedProtos(protoDir string) error {
 	return nil
 }
 
+const bufModfile = "tools/buf/go.mod"
+
 func resolveBufCmd(repoDir string, toolEnv []string) []string {
-	cmd := exec.Command("go", "tool", "-n", "buf")
+	modfileFlag := "-modfile=" + filepath.FromSlash(bufModfile)
+	cmd := exec.Command("go", "tool", modfileFlag, "-n", "buf")
 	cmd.Dir = repoDir
 	cmd.Env = toolEnv
 	out, err := cmd.Output()
@@ -755,7 +758,7 @@ func resolveBufCmd(repoDir string, toolEnv []string) []string {
 			}
 		}
 	}
-	return []string{"go", "tool", "buf"}
+	return []string{"go", "tool", modfileFlag, "buf"}
 }
 
 func stageBinaries(repoDir string, baseEnv []string, cfg cliConfig, stageDir string) error {

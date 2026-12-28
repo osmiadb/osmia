@@ -104,7 +104,7 @@ func (w *Worker) AddCredits(n uint64) error {
 	}
 	w.credits = sum
 	if w.sub != nil {
-		w.sub.wakeReadyLocked(opt.None[ids.ShardID]())
+		w.sub.dispatchLocked(opt.None[ids.ShardID]())
 	}
 	return nil
 }

@@ -193,9 +193,11 @@ type knowledge struct {
 	last    opt.Val[Commit]
 	state   backupfmt.BaseState
 	// sending holds the encoded payload of the commit without an answer yet.
-	sending opt.Val[[]byte]
-	proved  opt.Val[backupfmt.CommitSeq]
-	probed  bool
+	sending       opt.Val[[]byte]
+	proved        opt.Val[backupfmt.CommitSeq]
+	probed        bool
+	pendingCloses []backupfmt.CloseItem
+	newDest       bool
 }
 
 func (k *knowledge) cur() (backupfmt.LocalHistory, bool) {
@@ -240,10 +242,32 @@ type Ledger struct {
 	newDest bool
 }
 
-// SetOnClose registers a callback invoked whenever a CloseItem is accepted from
-// the destination log.
+// SetOnClose registers a callback invoked after Boot, Look, or Close succeeds
+// and accepted one or more CloseItems from the destination log.
 func (l *Ledger) SetOnClose(fn func(backupfmt.CloseItem)) {
 	l.onClose = fn
+}
+
+func (l *Ledger) flushCloses() {
+	closes := l.pendingCloses
+	if len(closes) == 0 {
+		return
+	}
+	l.pendingCloses = nil
+	l.saved.pendingCloses = nil
+	if l.onClose == nil {
+		return
+	}
+	for _, c := range closes {
+		l.onClose(c)
+	}
+}
+
+func (l *Ledger) finishBoot() {
+	l.newDest = l.knowledge.newDest
+	l.knowledge.newDest = false
+	l.saved.newDest = false
+	l.flushCloses()
 }
 
 // TakeNewDestination reports whether Boot completed initializing a new
@@ -327,6 +351,7 @@ func (l *Ledger) Boot(ctx context.Context, own ids.DatabaseHistory, now time.Tim
 	}
 	l.saved.bootSeq = opt.None[backupfmt.CommitSeq]()
 	l.knowledge = l.saved
+	l.newDest = false
 	if err := own.Validate(); err != nil {
 		return err
 	}
@@ -363,10 +388,11 @@ func (l *Ledger) Boot(ctx context.Context, own ids.DatabaseHistory, now time.Tim
 		}
 	}
 	if last, ok := l.last.Get(); ok && last.Commit.BootID == bootID {
-		if err := l.Look(ctx); err != nil {
+		if err := l.look(ctx); err != nil {
 			return err
 		}
 		l.bootSeq = opt.Some(last.Commit.BootSeq)
+		l.finishBoot()
 		return nil
 	}
 	for {
@@ -377,10 +403,11 @@ func (l *Ledger) Boot(ctx context.Context, own ids.DatabaseHistory, now time.Tim
 		}
 		last, _ := l.last.Get()
 		if seq == last.Commit.Place.Seq && last.Commit.BootID == bootID {
-			if err := l.Look(ctx); err != nil {
+			if err := l.look(ctx); err != nil {
 				return err
 			}
 			l.bootSeq = opt.Some(last.Commit.BootSeq)
+			l.finishBoot()
 			return nil
 		}
 		// A late commit from an earlier process arrived first and now counts.
@@ -557,7 +584,7 @@ func (l *Ledger) takeStart(first backupfmt.KnownItem, own ids.DatabaseHistory) (
 		_, isKnown := h.State.(backupfmt.KnownLog)
 		return isKnown
 	}) {
-		l.newDest = true
+		l.knowledge.newDest = true
 	}
 	return true, nil
 }
@@ -655,6 +682,7 @@ func (l *Ledger) follow(ctx context.Context, own ids.DatabaseHistory) error {
 	}
 	known := kl.LastItem
 	from := known.Index
+	var closes []backupfmt.CloseItem
 	for {
 		itemOpt, err := l.nextItem(ctx, known, own)
 		if err != nil {
@@ -664,6 +692,9 @@ func (l *Ledger) follow(ctx context.Context, own ids.DatabaseHistory) error {
 		if !ok {
 			break
 		}
+		if closeIt, isClose := item.Item.(backupfmt.CloseItem); isClose {
+			closes = append(closes, closeIt)
+		}
 		known = item
 	}
 	if known.Index == from {
@@ -672,6 +703,9 @@ func (l *Ledger) follow(ctx context.Context, own ids.DatabaseHistory) error {
 	kl.LastItem = known
 	cur.State = kl
 	next.setCur(cur)
+	if len(closes) > 0 {
+		next.pendingCloses = append(slices.Clone(next.pendingCloses), closes...)
+	}
 	if !l.Booted() {
 		l.knowledge = next
 		return nil
@@ -1062,11 +1096,11 @@ func (l *Ledger) Settle(ctx context.Context) error {
 	}
 	thereOpt, rerr := l.read(ctx, seq)
 	if rerr != nil {
-		return errors.Join(rerr, l.Look(ctx))
+		return errors.Join(rerr, l.look(ctx))
 	}
 	there, exists := thereOpt.Get()
 	if !exists {
-		if lerr := l.Look(ctx); lerr != nil {
+		if lerr := l.look(ctx); lerr != nil {
 			return lerr
 		}
 		return fmt.Errorf("backup commit %d was refused but is not present: %w", seq, err)
@@ -1096,6 +1130,14 @@ func (l *Ledger) identity() (ids.DatabaseHistory, error) {
 // follows any items after it, and proves all commits made before Look began if
 // none of them are closed.
 func (l *Ledger) Look(ctx context.Context) error {
+	if err := l.look(ctx); err != nil {
+		return err
+	}
+	l.flushCloses()
+	return nil
+}
+
+func (l *Ledger) look(ctx context.Context) error {
 	known, ok := l.Item()
 	if !ok {
 		return errors.New("look at backup log: ledger has no known log item")
@@ -1295,7 +1337,11 @@ func (l *Ledger) Close(ctx context.Context, now time.Time, floor backupfmt.Floor
 			if cerr := l.checkLog(ctx, known); cerr != nil {
 				return cerr
 			}
-			return l.follow(ctx, own)
+			if err := l.follow(ctx, own); err != nil {
+				return err
+			}
+			l.flushCloses()
+			return nil
 		}
 		if !errors.Is(err, objstore.ErrAlreadyExists) && !errors.Is(err, objstore.ErrConflict) {
 			return err

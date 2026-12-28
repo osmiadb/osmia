@@ -109,11 +109,11 @@ func waitRestorablePast(t *testing.T, cl *client, minTS time.Time) time.Time {
 	return got
 }
 
-// stepUntilErased advances clk until no backup object holds canary, and fails
-// t when one still does at deadline. The clock moves only after the server has
-// finished the work of the previous step, so that a slow machine cannot use up
-// the time to the deadline before the server acts in it.
-func stepUntilErased(t *testing.T, cl *client, clk *outboxClock, deadline time.Time, canary string, list func() map[string][]byte) {
+// stepUntilErased advances clk until no backup object holds any of canaries,
+// and fails t when one still does at deadline. The clock moves only after the
+// server has finished the work of the previous step, so that a slow machine
+// cannot use up the time to the deadline before the server acts in it.
+func stepUntilErased(t *testing.T, cl *client, clk *outboxClock, deadline time.Time, canaries [][]byte, list func() map[string][]byte) {
 	t.Helper()
 	const fine = 48 * time.Hour
 	for {
@@ -128,7 +128,7 @@ func stepUntilErased(t *testing.T, cl *client, clk *outboxClock, deadline time.T
 			}
 			return clock.Monotonic().Sub(lastChange) >= 200*time.Millisecond
 		})
-		hits := findByteMarkers(list(), [][]byte{[]byte(canary)})
+		hits := findByteMarkers(list(), canaries)
 		if len(hits) == 0 {
 			return
 		}
@@ -236,21 +236,24 @@ func TestRestorePointInTimeValidationAndQuiesce(t *testing.T) {
 	waitBackupReady(t, cl)
 	clk.step(2 * time.Second)
 	cl.batch(t, sqlStep("INSERT INTO items (id, body) VALUES (1, 'v1')"))
-	clk.step(2 * time.Second)
-	tAfterV1 := waitRestorablePast(t, cl, t0.Add(3*time.Second))
+	afterV1 := clk.now
+	clk.step(time.Minute + 2*time.Second)
+	tAfterV1 := waitRestorablePast(t, cl, afterV1.Add(time.Minute))
 
 	clk.step(10 * time.Second)
 	cl.batch(t,
 		sqlStep("UPDATE items SET body = 'v2' WHERE id = 1"),
 		sqlStep("INSERT INTO items (id, body) VALUES (2, 'v2')"),
 	)
-	clk.step(2 * time.Second)
-	waitRestorablePast(t, cl, tAfterV1.Add(11*time.Second))
+	afterV2 := clk.now
+	clk.step(time.Minute + 2*time.Second)
+	waitRestorablePast(t, cl, afterV2.Add(time.Minute))
 
 	clk.step(10 * time.Second)
 	cl.batch(t, sqlStep("INSERT INTO items (id, body) VALUES (3, 'v3')"))
-	clk.step(2 * time.Second)
-	tSafe := waitRestorablePast(t, cl, tAfterV1.Add(23*time.Second))
+	afterV3 := clk.now
+	clk.step(time.Minute + 2*time.Second)
+	tSafe := waitRestorablePast(t, cl, afterV3.Add(time.Minute))
 	srcDBID := querySingleString(t, cl, "SELECT database_id FROM system.server")
 
 	if code := s.stop(t); code != 0 {
@@ -412,11 +415,13 @@ func TestRestorePointInTimeValidationAndQuiesce(t *testing.T) {
 		wclk := &outboxClock{control: func(r string) { wask(r) }, ask: wask, t0: t0, now: t0}
 		wcl := newClient(t, ws, entryGRPC)
 		wcl.execDDL(t, sqlStep("CREATE TABLE blobs (id INT64, body STRING, PRIMARY KEY (id))"))
-		_, wt0 := waitBackupReady(t, wcl)
+		waitBackupReady(t, wcl)
 		canary := "WAL-CANARY-" + strings.Repeat("Z", 300<<10)
 		wclk.step(2 * time.Second)
 		wcl.batch(t, sqlStep("INSERT INTO blobs (id, body) VALUES (1, $p1)", stringValue(canary)))
-		waitRestorablePast(t, wcl, wt0)
+		afterCanary := wclk.now
+		wclk.step(time.Minute + 2*time.Second)
+		waitRestorablePast(t, wcl, afterCanary.Add(time.Minute))
 		if code := ws.stop(t); code != 0 {
 			t.Fatalf("wal source stop = %d, want 0", code)
 		}
@@ -774,8 +779,8 @@ func TestBackupErasurePreDeleteRestore(t *testing.T) {
 			// Advance in small steps past range erasure (retention + 8d = 216h)
 			// and single-row erasure (retention + 14d = 360h) so hourly GC
 			// closes and sweeps within the bound.
-			stepUntilErased(t, cl, clk, clk.t0.Add(216*time.Hour), rangeCanary, listAllWithTmp)
-			stepUntilErased(t, cl, clk, clk.t0.Add(360*time.Hour), rowCanary, listAllWithTmp)
+			stepUntilErased(t, cl, clk, clk.t0.Add(216*time.Hour), [][]byte{[]byte(rangeCanary)}, listAllWithTmp)
+			stepUntilErased(t, cl, clk, clk.t0.Add(360*time.Hour), [][]byte{[]byte(rowCanary)}, listAllWithTmp)
 
 			// Post-bound: pre-delete timestamp is outside [T_min, T_safe] and fails exit 1.
 			postDir := filepath.Join(t.TempDir(), "post")

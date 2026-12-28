@@ -498,6 +498,99 @@ func TestCloseWithDifferentRetentionEmitsAllFourFields(t *testing.T) {
 	}
 }
 
+func TestCloseWithDifferentRetentionDeferredUntilBootSucceeds(t *testing.T) {
+	store, h := objstore.NewMem(), realHost(t)
+	s1 := newLife(t, store, h) // retention = 1h
+	s1.nextGC = instant{wall: h.clk.Now().Add(100_000 * time.Hour), mono: s1.now().mono.Add(100_000 * time.Hour)}
+	if err := s1.VerifyDestinationAtBoot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	s1.pass(t)
+	h.clk.Advance(2 * time.Hour)
+	h.put(t, tenant, "x", "1")
+	h.checkpoint(t, h.shards...)
+	s1.pass(t)
+	// Save a snapshot of the data directory before s2 writes its 2h Close item.
+	snap := h.dataDirCopy()
+
+	// Write a CloseItem from another writer with a different retention (2h)
+	// that keeps s1's last commit open.
+	known, ok := s1.led.Item()
+	if !ok {
+		t.Fatal("s1 missing known log item")
+	}
+	lh, err := s1.led.History()
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeID, err := backupfmt.NewItemID(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := backupfmt.Place{History: 1, Seq: 1}
+	closePayload, err := backupfmt.EncodeLogItem(backupfmt.CloseItem{
+		Version:   backupfmt.LogItemVersion,
+		ID:        closeID,
+		WrittenAt: backupfmt.UnixNanos(h.clk.Now().UnixNano()),
+		Identity:  known.Item.ItemIdentity(),
+		Current:   known.Item.ItemCurrent(),
+		Floor:     backupfmt.Floor{Closed: p, Oldest: p, OldestTime: backupfmt.UnixNanos(h.clk.Now().UnixNano())},
+		Retention: backupfmt.DurationNanos(2 * time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeEnv, err := backupfmt.EncodeEnvelope(h.history.DatabaseID(), closePayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeKey, err := backupfmt.ItemKey(known.Index+1, lh.Destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PutExclusive(t.Context(), closeKey, closeEnv); err != nil {
+		t.Fatal(err)
+	}
+
+	// Refused Boot that reads the Close item must emit zero events.
+	ign := &ignoreExclusiveStore{Store: store}
+	refused := newLife(t, ign, snap)
+	err = refused.VerifyDestinationAtBoot(t.Context())
+	if _, ok := errors.AsType[*DestinationError](err); !ok {
+		t.Fatalf("refused Boot = %v, want *DestinationError", err)
+	}
+	if got := countEvent(refused.logs.String(), "backup_closed_with_different_retention"); got != 0 {
+		t.Fatalf("refused Boot emitted %d backup_closed_with_different_retention events, logs:\n%s", got, refused.logs)
+	}
+
+	// Succeeding Boot on the same snapshot emits the event once with all 4 fields.
+	okLife := newLife(t, store, snap)
+	if err := okLife.VerifyDestinationAtBoot(t.Context()); err != nil {
+		t.Fatalf("succeeding Boot = %v", err)
+	}
+	logs := okLife.logs.String()
+	if got := countEvent(logs, "backup_closed_with_different_retention"); got != 1 {
+		t.Fatalf("succeeding Boot emitted %d backup_closed_with_different_retention events, want 1, logs:\n%s", got, logs)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(logs), "\n") {
+		if !strings.Contains(line, `"event":"backup_closed_with_different_retention"`) {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatal(err)
+		}
+		for _, field := range []string{"configured_retention_seconds", "closed_retention_seconds", "closed_at", "restorable_from"} {
+			if _, ok := rec[field]; !ok {
+				t.Errorf("missing field %q in %v", field, rec)
+			}
+		}
+		if rec["configured_retention_seconds"] != float64(3600) || rec["closed_retention_seconds"] != float64(7200) {
+			t.Errorf("unexpected retentions: %v", rec)
+		}
+	}
+}
+
 func TestOldFormatDestinationRejected(t *testing.T) {
 	store, h := objstore.NewMem(), realHost(t)
 	env, err := backupfmt.EncodeEnvelope(h.history.DatabaseID(), []byte("legacy"))

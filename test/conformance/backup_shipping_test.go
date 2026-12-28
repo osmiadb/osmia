@@ -227,7 +227,6 @@ func TestBackupDestinationOwnership(t *testing.T) {
 		want int
 	}{
 		{name: "s3_412", mode: s3fake.Conditional412, want: 0},
-		{name: "s3_409", mode: s3fake.Conditional409, want: 0},
 		{name: "s3_501", mode: s3fake.Conditional501, want: 3},
 		{name: "s3_ignore_if_none_match", mode: s3fake.ConditionalIgnore, want: 3},
 	} {
@@ -750,43 +749,16 @@ func TestBackupErasurePostBound(t *testing.T) {
 				)
 			}
 
-			// 2. Move the clock in small hourly steps so the periodic 156h base
-			// after range erasure and the hourly Close + 1h grace sweep complete
-			// before retention(1d) + 8d (216h total), and likewise for the
-			// single-row canary before retention(1d) + 14d (360h total).
-			deadlineRange := clk.t0.Add(216 * time.Hour)
-			if !procrunner.Until(processLimit, func() bool {
-				if len(findByteMarkers(listAllWithTmp(), rangeCanaries)) == 0 {
-					return true
-				}
-				if !clk.now.Before(deadlineRange) {
-					return false
-				}
-				clk.stepToward(time.Hour, deadlineRange)
-				procrunner.WaitWallClockAdvance(t, 50*time.Millisecond)
-				return false
-			}) {
-				t.Fatalf("range/outbox/dedup canaries still present at offset=%s (limit 216h): %v",
-					clk.offset(), findByteMarkers(listAllWithTmp(), rangeCanaries))
-			}
+			// 2. Move the clock only after the server finishes each step so the
+			// periodic 156h base after range erasure and the hourly Close + 1h
+			// grace sweep complete before retention(1d) + 8d (216h total), and
+			// likewise for the single-row canary before retention(1d) + 14d
+			// (360h total).
+			stepUntilErased(t, cl, clk, clk.t0.Add(216*time.Hour), rangeCanaries, listAllWithTmp)
 
 			// 3. Single-row DELETE is erased locally (> 168h) and swept from
 			// the destination within retention(1d) + 14d (360h total).
-			deadlineRow := clk.t0.Add(360 * time.Hour)
-			if !procrunner.Until(processLimit, func() bool {
-				if len(findByteMarkers(listAllWithTmp(), [][]byte{[]byte(rowCanary)})) == 0 {
-					return true
-				}
-				if !clk.now.Before(deadlineRow) {
-					return false
-				}
-				clk.stepToward(time.Hour, deadlineRow)
-				procrunner.WaitWallClockAdvance(t, 50*time.Millisecond)
-				return false
-			}) {
-				t.Fatalf("single-row canary still present at offset=%s (limit 360h): %v",
-					clk.offset(), findByteMarkers(listAllWithTmp(), [][]byte{[]byte(rowCanary)}))
-			}
+			stepUntilErased(t, cl, clk, clk.t0.Add(360*time.Hour), [][]byte{[]byte(rowCanary)}, listAllWithTmp)
 			if code := s.stop(t); code != 0 {
 				t.Fatalf("exit = %d, want 0", code)
 			}

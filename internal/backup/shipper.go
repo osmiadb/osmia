@@ -615,11 +615,10 @@ func (s *Shipper) baseDue(shard ids.ShardID, now instant) bool {
 // answer, then adopts the last commit state.
 func (s *Shipper) check(ctx context.Context) error {
 	if s.led.Booted() {
-		err := s.led.Settle(ctx)
-		s.flushLedgerEvents(ctx)
-		if err != nil {
+		if err := s.led.Settle(ctx); err != nil {
 			return err
 		}
+		s.flushLedgerEvents(ctx)
 		return s.adopt(ctx, adoptSettle, opt.None[ids.ShardID]())
 	}
 	if _, err := s.led.Load(); err != nil {
@@ -630,11 +629,10 @@ func (s *Shipper) check(ctx context.Context) error {
 		return errors.New("check backup destination: database has no history identity")
 	}
 	now := s.now()
-	err := s.led.Boot(ctx, dh, now.wall)
-	s.flushLedgerEvents(ctx)
-	if err != nil {
+	if err := s.led.Boot(ctx, dh, now.wall); err != nil {
 		return err
 	}
+	s.flushLedgerEvents(ctx)
 	s.nextLook = s.now().add(lookInterval)
 	return s.adopt(ctx, adoptBoot, opt.None[ids.ShardID]())
 }
@@ -826,11 +824,10 @@ func (s *Shipper) updateRestorableRange(ctx context.Context, last ledger.Commit)
 // look checks the destination log, proves made commits, and releases WAL for
 // the proved commit.
 func (s *Shipper) look(ctx context.Context) error {
-	err := s.led.Look(ctx)
-	s.flushLedgerEvents(ctx)
-	if err != nil {
+	if err := s.led.Look(ctx); err != nil {
 		return err
 	}
+	s.flushLedgerEvents(ctx)
 	if last, ok := s.led.Last().Get(); ok {
 		s.syncRestorableFromMemory(ctx, last)
 	}
@@ -985,8 +982,9 @@ func (s *Shipper) Step(ctx context.Context) (background.Next, error) {
 // a permanent halt without writing or deleting anything.
 func (s *Shipper) stepHalted(ctx context.Context) (background.Next, error) {
 	if _, ok := s.led.Item(); ok {
-		_ = s.led.Look(ctx)
-		s.flushLedgerEvents(ctx)
+		if err := s.led.Look(ctx); err == nil {
+			s.flushLedgerEvents(ctx)
+		}
 	}
 	return background.Next{After: lookInterval}, ctx.Err()
 }

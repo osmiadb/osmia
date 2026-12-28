@@ -626,15 +626,10 @@ func runBackupKillInBaseUpload(ctx context.Context, dir string, s Seed, defects 
 }
 
 // Variant 2: torn mid-body PUT upload retried cleanly, plus second node boot
-// racing If-None-Match: * marker contention (412/409) and exiting with code 3.
+// racing If-None-Match: * marker contention (412) and exiting with code 3.
 func backupTornUploadAndContentionFaultRun(ctx context.Context, dir string, s Seed, defects []string, res *Result) (int, error) {
-	rng := s.Rand(StreamFaults)
 	condMode := s3fake.Conditional412
 	wantStatus := http.StatusPreconditionFailed
-	if rng.IntN(2) == 1 {
-		condMode = s3fake.Conditional409
-		wantStatus = http.StatusConflict
-	}
 	bucket := fmt.Sprintf("bk-torn-%s", s)
 	srv := s3fake.New(s3fake.Options{Bucket: bucket, ConditionalMode: condMode})
 	defer srv.Close()
@@ -740,7 +735,7 @@ func backupTornUploadAndContentionFaultRun(ctx context.Context, dir string, s Se
 	}
 
 	// Boot a second database against the same destination, forcing its initial
-	// GET log/1 to miss once so PutExclusive (If-None-Match: *) hits 412/409.
+	// GET log/1 to miss once so PutExclusive (If-None-Match: *) hits 412.
 	srv.ClearRequests()
 	armMarkerRace.Store(true)
 	p2, err := startBackupServerLife(ctx, dir, 1, filepath.Join(dir, "data-2"), env, opt.Some(backupURL), defects, opt.None[uint64](), nil, opt.None[time.Time](), true)

@@ -383,7 +383,9 @@ func (s *Shipper) closeOld(ctx context.Context, now time.Time) error {
 		Oldest:     at.Commit.Commit.Place,
 		OldestTime: oldestTime,
 	}
-	err = s.led.Close(ctx, now, floor, backupfmt.DurationNanos(s.retention))
+	if err := s.led.Close(ctx, now, floor, backupfmt.DurationNanos(s.retention)); err != nil {
+		return err
+	}
 	s.flushLedgerEvents(ctx)
-	return err
+	return nil
 }

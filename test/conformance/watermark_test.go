@@ -439,10 +439,12 @@ func TestRestoreBeforeDDLRejectsOldCatalogVersionUntilReached(t *testing.T) {
 	cl := newClient(t, s, entryGRPC)
 
 	cl.execDDL(t, sqlStep("CREATE TABLE items (id INT64, PRIMARY KEY (id))"))
-	cl.batch(t, sqlStep("INSERT INTO items (id) VALUES (1)"))
-	waitAllBasesPresent(t, bdir, 10)
+	waitBackupReady(t, cl)
 	clk.step(2 * time.Second)
-	tBeforeDDL := waitShippedPast(t, bdir, t0)
+	cl.batch(t, sqlStep("INSERT INTO items (id) VALUES (1)"))
+	afterInsert := clk.now
+	clk.step(time.Minute + 2*time.Second)
+	tBeforeDDL := waitRestorablePast(t, cl, afterInsert.Add(time.Minute))
 
 	// Run a DDL after the restore cut so its catalog version exceeds the
 	// restored history's version.
@@ -453,8 +455,9 @@ func TestRestoreBeforeDDLRejectsOldCatalogVersionUntilReached(t *testing.T) {
 	}
 	oldCatVerNum := parseCatalogVersionHeader(t, "post-cut DDL", oldVerHeaders)
 	oldCatVer := oldVerHeaders[0]
-	clk.step(2 * time.Second)
-	waitShippedPast(t, bdir, tBeforeDDL.Add(5*time.Second))
+	afterDDL := clk.now
+	clk.step(time.Minute + 2*time.Second)
+	waitRestorablePast(t, cl, afterDDL.Add(time.Minute))
 	if code := s.stop(t); code != 0 {
 		t.Fatalf("source server exit = %d, want 0", code)
 	}

@@ -1061,21 +1061,24 @@ func (s *Shipper) Step(ctx context.Context) (background.Next, error) {
 // a permanent halt without writing or deleting anything. A newer history stops
 // the server even when shipping halted earlier for another reason.
 func (s *Shipper) stepHalted(ctx context.Context) (background.Next, error) {
+	var err error
 	if _, ok := s.led.Item(); ok {
-		err := s.led.Look(ctx)
-		if err == nil {
-			s.flushLedgerEvents(ctx)
-			return background.Next{After: lookInterval}, ctx.Err()
-		}
-		if ctx.Err() != nil {
-			return background.Next{}, ctx.Err()
-		}
-		if localFailure(err) {
-			return background.Next{}, err
-		}
-		if end := s.takenOver(err); end != nil {
-			return background.Next{}, end
-		}
+		err = s.led.Look(ctx)
+	} else if own, ok := s.host.DatabaseHistory().Get(); ok {
+		err = s.led.CheckSuperseded(ctx, own)
+	}
+	if err == nil {
+		s.flushLedgerEvents(ctx)
+		return background.Next{After: lookInterval}, ctx.Err()
+	}
+	if ctx.Err() != nil {
+		return background.Next{}, ctx.Err()
+	}
+	if localFailure(err) {
+		return background.Next{}, err
+	}
+	if end := s.takenOver(err); end != nil {
+		return background.Next{}, end
 	}
 	return background.Next{After: lookInterval}, ctx.Err()
 }

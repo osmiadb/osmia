@@ -404,3 +404,131 @@ func TestTheEntryOfANewDestinationHasItsFirstID(t *testing.T) {
 		t.Fatalf("%d creates of the check and %d of log item 1, want 2 and 1", checks, starts)
 	}
 }
+
+type closeInterceptStore struct {
+	objstore.Store
+	target  backupfmt.ObjectKey
+	before  func()
+	after   func()
+	applied bool
+}
+
+func (s *closeInterceptStore) PutExclusive(ctx context.Context, key backupfmt.ObjectKey, data []byte) error {
+	if !s.applied && key == s.target {
+		s.applied = true
+		if s.before != nil {
+			s.before()
+		}
+		err := s.Store.PutExclusive(ctx, key, data)
+		if s.after != nil {
+			s.after()
+		}
+		return err
+	}
+	return s.Store.PutExclusive(ctx, key, data)
+}
+
+func TestClosePersistsSupersededMark(t *testing.T) {
+	own, newer := identity(t, 1, 1, 1), identity(t, 1, 2, 2)
+	for name, beforeCreate := range map[string]bool{
+		"after own create succeeds": false,
+		"after refused create":      true,
+	} {
+		t.Run(name, func(t *testing.T) {
+			store, d := serverAtX(t, own)
+			intercept := &closeInterceptStore{Store: store}
+			l, err := openLedger(t, intercept, d, own, "test://x")
+			if err != nil {
+				t.Fatal(err)
+			}
+			intercept.target = itemKeyFor(t, store, 2)
+			if beforeCreate {
+				intercept.before = func() { writeTakeover(t, store, own, newer, 21) }
+			} else {
+				intercept.after = func() { writeTakeover(t, store, own, newer, 21) }
+			}
+			beforeRec, err := l.records.Get()
+			if err != nil {
+				t.Fatal(err)
+			}
+			before, err := encodeRecord(beforeRec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := backupfmt.Place{History: 1, Seq: 1}
+			floor := backupfmt.Floor{Closed: p, Oldest: p, OldestTime: 1}
+			err = l.Close(t.Context(), now, floor, 10)
+			if sup, ok := errors.AsType[*SupersededError](err); !ok || sup.Found != newer {
+				t.Fatalf("Close = %T (%v), want *SupersededError(%v)", err, err, newer)
+			}
+			assertOnlySupersededAdded(t, d, before, own, newer.Number())
+		})
+	}
+}
+
+type failReadOnceStore struct {
+	objstore.Store
+	armed bool
+	fired bool
+}
+
+func (s *failReadOnceStore) Get(ctx context.Context, key backupfmt.ObjectKey) ([]byte, error) {
+	if s.armed && !s.fired {
+		s.fired = true
+		return nil, errDown
+	}
+	return s.Store.Get(ctx, key)
+}
+
+func (s *failReadOnceStore) PutExclusive(ctx context.Context, key backupfmt.ObjectKey, data []byte) error {
+	err := s.Store.PutExclusive(ctx, key, data)
+	if err == nil && isCommitObjectKey(key) {
+		s.armed = true
+	}
+	return err
+}
+
+func isCommitObjectKey(key backupfmt.ObjectKey) bool {
+	parsed, ok := backupfmt.ParseHistoryObject(key)
+	if !ok {
+		return false
+	}
+	_, isCommit := parsed.(backupfmt.CommitObject)
+	return isCommit
+}
+
+func TestBootClearsSupersededMarkWhenRetryingAfterOwnBootCommit(t *testing.T) {
+	own, newer := identity(t, 1, 1, 1), identity(t, 1, 2, 2)
+	x, d := serverAtX(t, own)
+	y := copyOf(t, x)
+	writeTakeover(t, y, own, newer, 11)
+	if _, err := openLedger(t, y, d, own, "test://y"); !isSupersededErr(err) {
+		t.Fatalf("expected superseded refusal at copy")
+	}
+
+	z := objstore.NewMem()
+	faulty := &failReadOnceStore{Store: z}
+	l := newLedger(t, faulty, d, "test://z")
+	if err := l.Boot(t.Context(), own, now); !errors.Is(err, errDown) {
+		t.Fatalf("first Boot at Z = %T (%v), want errDown from look after boot commit", err, err)
+	}
+	if !faulty.fired {
+		t.Fatal("look after boot commit did not fail")
+	}
+	rec, err := loadRecord(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rec.Superseded.IsSome() {
+		t.Fatal("superseded mark cleared before Boot succeeded")
+	}
+	bootID, hasBoot := l.boot.Get()
+	if last, ok := l.last.Get(); !ok || !hasBoot || last.Commit.BootID != bootID {
+		t.Fatalf("expected Boot to retain own boot commit for retry: last=%+v boot=%+v", last, l.boot)
+	}
+	// Retry on the same Ledger hits the last.Commit.BootID == bootID branch.
+	if err := l.Boot(t.Context(), own, now); err != nil {
+		t.Fatalf("retry Boot at Z = %v, want nil", err)
+	}
+	assertNoSupersededMark(t, d)
+}

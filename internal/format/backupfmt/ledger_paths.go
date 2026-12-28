@@ -137,6 +137,8 @@ func FileKey(dest DestinationID, h HistoryRef, boot CommitSeq, shard ids.ShardID
 // HistoryObject is the parsed form of a history object key: CommitObject,
 // WALObject, or FileObject.
 type HistoryObject interface {
+	ObjectDestination() DestinationID
+	ObjectHistory() HistoryRef
 	isHistoryObject()
 }
 
@@ -168,6 +170,14 @@ type FileObject struct {
 	N           ObjectSeq
 	Hash        [16]byte
 }
+
+func (o CommitObject) ObjectDestination() DestinationID { return o.Destination }
+func (o WALObject) ObjectDestination() DestinationID    { return o.Destination }
+func (o FileObject) ObjectDestination() DestinationID   { return o.Destination }
+
+func (o CommitObject) ObjectHistory() HistoryRef { return o.History }
+func (o WALObject) ObjectHistory() HistoryRef    { return o.History }
+func (o FileObject) ObjectHistory() HistoryRef   { return o.History }
 
 func (CommitObject) isHistoryObject() {}
 func (WALObject) isHistoryObject()    {}

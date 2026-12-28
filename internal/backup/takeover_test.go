@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -986,6 +987,343 @@ func TestNewerStartFollowedByReadErrorStillMarksAndExits3(t *testing.T) {
 		}
 		assertSupersededMark(t, h, h.history, 3)
 	})
+	t.Run("unknown directory with log/1 newer start then read error on log/2", func(t *testing.T) {
+		store, h := objstore.NewMem(), realHost(t)
+		newer := h.dataDirCopy()
+		newer.kept = opt.None[[]byte]()
+		newer.history = makeDH(t, h.history.DatabaseID(), 2, 0x22)
+		startLife(t, store, newer)
+		_, dest := currentDest(t, store)
+		key2, err := backupfmt.ItemKey(2, dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := newRecordingStore(store)
+		rec.onAction = func(_ objstore.Op, key opt.Val[backupfmt.ObjectKey]) error {
+			if k, ok := key.Get(); ok && k == key2 {
+				return objstore.ErrUnreachable
+			}
+			return nil
+		}
+		s, err := New(Config{Store: rec, URL: "test://elsewhere", Retention: time.Hour, Records: NewRecordStore(h), Host: h, Clock: h.clk})
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = s.VerifyDestinationAtBoot(t.Context())
+		if sup, ok := errors.AsType[*ledger.SupersededError](err); !ok || sup.Found.Number() != 2 {
+			t.Fatalf("start = %T (%v), want *DestinationError wrapping SupersededError(2)", err, err)
+		}
+		assertSupersededMark(t, h, h.history, 2)
+	})
+	t.Run("unknown directory with log/2 newer start then read error on log/4", func(t *testing.T) {
+		store, h := objstore.NewMem(), realHost(t)
+		startLife(t, store, h)
+		cut, st, fl := cutAtHead(t, store, h.clk.Now())
+		_, dest := currentDest(t, store)
+		dh2 := makeDH(t, h.history.DatabaseID(), 2, 0x22)
+		plantHistory(t, store, dest, 2, dh2, opt.Some(cut), truncatedHost(t, h, dh2, h.clk.Now()), 1, h.clk.Now(), 0x22, true, opt.Some(st), fl)
+		h.kept = opt.None[[]byte]()
+		key4, err := backupfmt.ItemKey(4, dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := newRecordingStore(store)
+		rec.onAction = func(_ objstore.Op, key opt.Val[backupfmt.ObjectKey]) error {
+			if k, ok := key.Get(); ok && k == key4 {
+				return objstore.ErrUnreachable
+			}
+			return nil
+		}
+		s, err := New(Config{Store: rec, URL: "test://elsewhere", Retention: time.Hour, Records: NewRecordStore(h), Host: h, Clock: h.clk})
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = s.VerifyDestinationAtBoot(t.Context())
+		if sup, ok := errors.AsType[*ledger.SupersededError](err); !ok || sup.Found.Number() != 2 {
+			t.Fatalf("start = %T (%v), want *DestinationError wrapping SupersededError(2)", err, err)
+		}
+		assertSupersededMark(t, h, h.history, 2)
+	})
+}
+
+func TestHaltedServerDetectsSuperseded(t *testing.T) {
+	t.Run("halted with DESTINATION_IN_USE without known item then newer history", func(t *testing.T) {
+		store := objstore.NewMem()
+		h1 := realHost(t)
+		h1.history = makeDH(t, h1.history.DatabaseID(), 2, 0x11)
+		startLife(t, store, h1)
+		h2 := h1.dataDirCopy()
+		h2.kept = opt.None[[]byte]()
+		h2.history = makeDH(t, h1.history.DatabaseID(), 2, 0x22)
+		var down atomic.Bool
+		down.Store(true)
+		rec := newRecordingStore(store)
+		rec.onAction = func(objstore.Op, opt.Val[backupfmt.ObjectKey]) error {
+			if down.Load() {
+				return objstore.ErrUnreachable
+			}
+			return nil
+		}
+		s, err := New(Config{Store: rec, URL: urlOf(store), Retention: time.Hour, Records: NewRecordStore(h2), Host: h2, Clock: h2.clk})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.VerifyDestinationAtBoot(t.Context()); err != nil {
+			t.Fatalf("unreachable boot failed: %v", err)
+		}
+		down.Store(false)
+		if _, err := s.Step(t.Context()); err != nil || s.Stats().HaltReason != opt.Some(HaltDestinationInUse) {
+			t.Fatalf("first contact: %v %v", err, s.Stats().HaltReason)
+		}
+		cut, st, fl := cutAtHead(t, store, h1.clk.Now())
+		_, dest := currentDest(t, store)
+		dh3 := makeDH(t, h1.history.DatabaseID(), 3, 0x33)
+		plantHistory(t, store, dest, 2, dh3, opt.Some(cut), truncatedHost(t, h1, dh3, h1.clk.Now()), 1, h1.clk.Now(), 0x33, true, opt.Some(st), fl)
+
+		_, err = s.Step(t.Context())
+		assertExit3ViaHalt(t, err, 2, 3)
+		assertSupersededMark(t, h2, h2.history, 3)
+	})
+
+	t.Run("halted with DESTINATION_MISSING on URL B while record head is URL A then B gets newer history", func(t *testing.T) {
+		storeB, storeA, h := objstore.NewMem(), objstore.NewMem(), realHost(t)
+		startLife(t, storeB, h)
+		startLife(t, storeA, h)
+		savedB := copyStore(t, storeB)
+		objs, err := storeB.List(t.Context(), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, o := range objs {
+			if err := storeB.Delete(t.Context(), o.Key); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var down atomic.Bool
+		down.Store(true)
+		rec := newRecordingStore(storeB)
+		rec.onAction = func(objstore.Op, opt.Val[backupfmt.ObjectKey]) error {
+			if down.Load() {
+				return objstore.ErrUnreachable
+			}
+			return nil
+		}
+		s, err := New(Config{Store: rec, URL: urlOf(storeB), Retention: time.Hour, Records: NewRecordStore(h), Host: h, Clock: h.clk})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.VerifyDestinationAtBoot(t.Context()); err != nil {
+			t.Fatalf("unreachable boot failed: %v", err)
+		}
+		down.Store(false)
+		if _, err := s.Step(t.Context()); err != nil || s.Stats().HaltReason != opt.Some(HaltDestinationMissing) {
+			t.Fatalf("first contact: %v %v", err, s.Stats().HaltReason)
+		}
+		savedObjs, err := savedB.List(t.Context(), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, o := range savedObjs {
+			data, err := savedB.Get(t.Context(), o.Key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			putObject(t, storeB, o.Key, data)
+		}
+		cut, st, fl := cutAtHead(t, storeB, h.clk.Now())
+		_, destB := currentDest(t, storeB)
+		dh2 := makeDH(t, h.history.DatabaseID(), 2, 0x22)
+		plantHistory(t, storeB, destB, 2, dh2, opt.Some(cut), truncatedHost(t, h, dh2, h.clk.Now()), 1, h.clk.Now(), 0x22, true, opt.Some(st), fl)
+
+		beforeRec := loadTestRecord(t, h)
+		_, err = s.Step(t.Context())
+		assertExit3ViaHalt(t, err, 1, 2)
+		assertSupersededMark(t, h, h.history, 2)
+		afterRec := loadTestRecord(t, h)
+		if len(afterRec.Histories) != len(beforeRec.Histories) || afterRec.Histories[0].URL != beforeRec.Histories[0].URL {
+			t.Fatalf("CheckSuperseded mutated Histories: before=%+v after=%+v", beforeRec.Histories, afterRec.Histories)
+		}
+	})
+
+	t.Run("look detects destination log replaced by newer history of same DB", func(t *testing.T) {
+		store, h := objstore.NewMem(), realHost(t)
+		old := startLife(t, store, h)
+		objs, err := store.List(t.Context(), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, o := range objs {
+			if err := store.Delete(t.Context(), o.Key); err != nil {
+				t.Fatal(err)
+			}
+		}
+		h2 := h.dataDirCopy()
+		h2.kept = opt.None[[]byte]()
+		h2.history = makeDH(t, h.history.DatabaseID(), 2, 0x22)
+		startLife(t, store, h2)
+
+		old.nextLook = instant{}
+		_, err = old.Step(t.Context())
+		assertExit3ViaHalt(t, err, 1, 2)
+		assertSupersededMark(t, h, h.history, 2)
+	})
+}
+
+func TestHaltedMarkWriteFailureStopsWithWriteFailed(t *testing.T) {
+	store, h := objstore.NewMem(), realHost(t)
+	orig := startLife(t, store, h)
+	other := h.dataDirCopy()
+	startLife(t, store, other)
+	h.put(t, tenant, "x", "orig")
+	orig.pass(t)
+	if orig.haltedWith() != opt.Some(HaltHistoryConflict) {
+		t.Fatalf("halt reason = %v, want HaltHistoryConflict", orig.haltedWith())
+	}
+	cut, st, fl := cutAtHead(t, store, other.clk.Now())
+	_, dest := currentDest(t, store)
+	dh := makeDH(t, h.history.DatabaseID(), 2, 0x44)
+	plantHistory(t, store, dest, 2, dh, opt.Some(cut), truncatedHost(t, other, dh, other.clk.Now()), 1, other.clk.Now(), 0x44, true, opt.Some(st), fl)
+	h.keepErr = diskerr.WriteFailed(errors.New("disk"))
+	_, err := orig.Step(t.Context())
+	if !errors.Is(err, diskerr.ErrWriteFailed) {
+		t.Fatalf("err = %T (%v), want ErrWriteFailed", err, err)
+	}
+	if _, ok := errors.AsType[*TakenOverError](err); ok {
+		t.Fatalf("must not return TakenOverError when mark write fails: %v", err)
+	}
+}
+
+func TestFloorInParentWithCut(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store, h := objstore.NewMem(), realHost(t)
+		s := &story{life: startLife(t, store, h), store: store}
+		// Keep automatic retention idle during setup so closed WAL and commits
+		// remain in history 1 for l2's ancestor sweep to delete.
+		s.nextGC = instant{wall: h.clk.Now().Add(1000 * time.Hour), mono: s.now().mono.Add(1000 * time.Hour)}
+		for i := range 7 {
+			if i > 0 {
+				h.clk.Advance(20 * time.Minute)
+			}
+			s.put(t)
+			h.put(t, tenant, "big", strings.Repeat(strconv.Itoa(i), 3*inlineWALBytes))
+			for _, shard := range h.shards {
+				s.base(t, shard)
+			}
+			s.pass(t)
+		}
+		runGC(t, s.life)
+		at := h.clk.Now()
+		cut, st, fl := cutAtHead(t, store, at)
+		f, ok := fl.Get()
+		if !ok || f.Closed.Seq <= 1 {
+			t.Fatalf("floor = %+v, want closed commits in history 1", fl)
+		}
+		lh, dest := currentDest(t, store)
+		h1 := lh.Segments[0].History
+		for i := range 3 {
+			h.clk.Advance(time.Minute)
+			s.put(t)
+			h.put(t, tenant, "big", strings.Repeat(strconv.Itoa(i+10), 3*inlineWALBytes))
+			s.pass(t)
+		}
+
+		oldestAt, err := lh.Find(t.Context(), f.Oldest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldestState, err := lh.State(t.Context(), oldestAt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldestManifests := map[ids.ShardID]backupfmt.FileObject{}
+		oldestKeys := map[string]bool{}
+		for _, b := range oldestState.Bases {
+			parsed, ok := backupfmt.ParseHistoryObject(b.Manifest)
+			if !ok {
+				t.Fatalf("parse manifest key %s", b.Manifest)
+			}
+			manObj := parsed.(backupfmt.FileObject)
+			oldestManifests[b.ShardID] = manObj
+			oldestKeys[b.Manifest.String()] = true
+			m, err := readManifest(t.Context(), store, dest, b.Manifest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, file := range m.Files {
+				if obj, has := file.Object.Get(); has {
+					oldestKeys[obj.String()] = true
+				}
+			}
+		}
+
+		dh2 := makeDH(t, h.history.DatabaseID(), 2, 0x22)
+		h2Host := truncatedHost(t, h, dh2, at)
+		plantHistory(t, store, dest, lh.Index+1, dh2, opt.Some(cut), h2Host, 1, at, 0x22, true, opt.Some(st), fl)
+		l2 := startLife(t, store, h2Host)
+		l2.retention = 1000 * time.Hour
+		<-clock.NewTimer(clock.Real{}, time.Hour).C()
+		h2Host.clk.Advance(time.Hour)
+
+		type counts struct {
+			cBefore, cAfter, cKept int
+			wBefore, wAfter, wKept int
+			unused, oldestFiles    int
+		}
+		measure := func() counts {
+			var c counts
+			list, err := store.List(t.Context(), backupfmt.HistoryPrefix(dest, h1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, o := range list {
+				parsed, ok := backupfmt.ParseHistoryObject(o.Key)
+				if !ok {
+					continue
+				}
+				switch obj := parsed.(type) {
+				case backupfmt.CommitObject:
+					switch {
+					case obj.Seq < f.Closed.Seq:
+						c.cBefore++
+					case obj.Seq > cut.Seq:
+						c.cAfter++
+					default:
+						c.cKept++
+					}
+				case backupfmt.WALObject:
+					switch {
+					case obj.Seq < f.Closed.Seq:
+						c.wBefore++
+					case obj.Seq > cut.Seq:
+						c.wAfter++
+					default:
+						c.wKept++
+					}
+				case backupfmt.FileObject:
+					if oldestKeys[o.Key.String()] {
+						c.oldestFiles++
+					} else if man, has := oldestManifests[obj.Shard]; has && sentBefore(obj, man) {
+						c.unused++
+					}
+				}
+			}
+			return c
+		}
+
+		before := measure()
+		if before.cBefore == 0 || before.cAfter == 0 || before.wBefore == 0 || before.wAfter == 0 || before.unused == 0 || before.oldestFiles == 0 {
+			t.Fatalf("setup missing objects to exercise ancestor sweep: %+v (closed=%d cut=%d)", before, f.Closed.Seq, cut.Seq)
+		}
+		runGC(t, l2)
+		after := measure()
+		if after.cBefore != 0 || after.cAfter != 0 || after.wBefore != 0 || after.wAfter != 0 || after.unused != 0 {
+			t.Errorf("ancestor sweep left stale objects: before=%+v after=%+v", before, after)
+		}
+		if after.cKept != before.cKept || after.wKept != before.wKept || after.oldestFiles != before.oldestFiles {
+			t.Errorf("ancestor sweep deleted retained objects: before=%+v after=%+v", before, after)
+		}
+		assertRestoreWindowWorks(t, store)
+	})
 }
 
 func TestNeverBackedUpDirectoryRefusedAtSupersededDestination(t *testing.T) {
@@ -1188,7 +1526,7 @@ func TestWhatATakeoverThrowsAwayGoes(t *testing.T) {
 			if !ok {
 				continue
 			}
-			_, hist := historyObjectMeta(parsed)
+			hist := parsed.ObjectHistory()
 			if hist != h1Ref {
 				continue
 			}
@@ -1451,17 +1789,41 @@ func TestRetentionLeavesADraftThatCanStillWin(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		store, h := objstore.NewMem(), realHost(t)
 		s := &story{life: startLife(t, store, h), store: store}
+		s.retention = 1000 * time.Hour
 		s.put(t)
 		for _, shard := range h.shards {
 			s.base(t, shard)
 		}
 		s.pass(t)
+		// Write an initial Close at log/2 with floor at 1/1.
+		h.clk.Advance(2 * time.Hour)
+		runGC(t, s.life)
+		lh, dest := currentDest(t, store)
+		if lh.Index != 2 {
+			t.Fatalf("log index after initial Close = %d, want 2", lh.Index)
+		}
 		at := h.clk.Now()
 		cut, st, fl := cutAtHead(t, store, at)
-		_, dest := currentDest(t, store)
 
-		// Find next free log index and plant a draft there without publishing StartItem.
-		lh, _ := currentDest(t, store)
+		// Restart so bootSeq exceeds 1; an incomplete upload of boot 1 proves
+		// runGC executes the real listUploads, planSweep, proof commit, and abort.
+		l2 := newLifeWithRetention(t, store, h, 1000*time.Hour)
+		if err := l2.VerifyDestinationAtBoot(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		bootSeq, ok := l2.led.BootSeq()
+		if !ok || bootSeq <= 1 {
+			t.Fatalf("restarted bootSeq = (%d, %t), want > 1", bootSeq, ok)
+		}
+		oldUpKey, err := backupfmt.FileKey(dest, lh.Segments[0].History, 1, tenant, 98, sha256.Sum256([]byte("old-mp")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.StartMultipart(t.Context(), oldUpKey, objstore.MinMultipartPartSize+1); err != nil {
+			t.Fatal(err)
+		}
+
+		// Plant a draft at the next free log index without publishing StartItem.
 		draftIdx := lh.Index + 1
 		draftDH := makeDH(t, h.history.DatabaseID(), 2, 0x77)
 		draft := plantHistory(t, store, dest, draftIdx, draftDH, opt.Some(cut), truncatedHost(t, h, draftDH, at), 1, at, 0x77, false, opt.Some(st), fl)
@@ -1477,41 +1839,19 @@ func TestRetentionLeavesADraftThatCanStillWin(t *testing.T) {
 			t.Fatalf("draft objects = %d, %v", len(draftBefore), err)
 		}
 
-		// Run whole passes of retention (without writing a Close item that takes draftIdx).
-		// Use future wall clock past gcGrace on the existing log state.
+		// Age log/2 past gcGrace while keeping retention long so closeOld does
+		// not write a new Close that takes draftIdx.
 		h.clk.Advance(2 * time.Hour)
-		s.gc = &gcPass{checked: true}
-		for s.gc != nil {
-			if err := s.listUploads(t.Context(), s.gc, sweepBatch); err != nil {
-				t.Fatal(err)
-			}
-			if !s.gc.planned {
-				s.gc.planned = true
-				if err := s.planSweep(t.Context(), s.gc); err != nil {
-					t.Fatal(err)
-				}
-			}
-			for len(s.gc.targets) > 0 {
-				if err := s.listTarget(t.Context(), s.gc, sweepBatch); err != nil {
-					t.Fatal(err)
-				}
-			}
-			s.gc.need = opt.Some(backupfmt.CommitSeq(1))
-			for len(s.gc.aborts) > 0 {
-				if err := store.AbortIncomplete(t.Context(), s.gc.aborts[0]); err != nil {
-					t.Fatal(err)
-				}
-				s.gc.aborts = s.gc.aborts[1:]
-			}
-			for len(s.gc.objects) > 0 {
-				if err := store.Delete(t.Context(), s.gc.objects[0]); err != nil {
-					t.Fatal(err)
-				}
-				s.gc.objects = s.gc.objects[1:]
-			}
-			s.gc = nil
-		}
+		runGC(t, l2)
 
+		lhAfter, _ := currentDest(t, store)
+		if lhAfter.Index != lh.Index {
+			t.Fatalf("log index advanced from %d to %d during sweep", lh.Index, lhAfter.Index)
+		}
+		oldIncomp, err := store.ListIncomplete(t.Context(), backupfmt.HistoryPrefix(dest, lh.Segments[0].History))
+		if err != nil || len(oldIncomp) != 0 {
+			t.Fatalf("runGC did not abort old incomplete upload: %+v err=%v", oldIncomp, err)
+		}
 		draftAfter, err := store.List(t.Context(), backupfmt.HistoryPrefix(dest, draft.hist))
 		if err != nil || len(draftAfter) != len(draftBefore) {
 			t.Fatalf("retention touched future draft: before=%d after=%d err=%v", len(draftBefore), len(draftAfter), err)

@@ -22,7 +22,6 @@ type gcPass struct {
 	checked bool
 	uploads bool
 	planned bool
-	dest    backupfmt.DestinationID
 	targets []gcTarget
 	cursor  opt.Val[objstore.PageCursor]
 	objects []backupfmt.ObjectKey
@@ -191,19 +190,6 @@ func (s *Shipper) listUploads(ctx context.Context, g *gcPass, maxKeys int) error
 	return nil
 }
 
-func historyObjectMeta(parsed backupfmt.HistoryObject) (backupfmt.DestinationID, backupfmt.HistoryRef) {
-	switch o := parsed.(type) {
-	case backupfmt.CommitObject:
-		return o.Destination, o.History
-	case backupfmt.WALObject:
-		return o.Destination, o.History
-	case backupfmt.FileObject:
-		return o.Destination, o.History
-	default:
-		panic(fmt.Sprintf("unexpected history object type %T", parsed))
-	}
-}
-
 // listHistories discovers distinct histories with objects under dest whose log
 // index does not exceed maxIndex, jumping past each history with SkipTo and
 // AfterHistory so the number of list calls depends on the histories present
@@ -228,14 +214,7 @@ func (s *Shipper) listHistories(ctx context.Context, dest backupfmt.DestinationI
 			cursor = page.NextCursor
 			continue
 		}
-		objDest, hist := historyObjectMeta(parsed)
-		if objDest != dest {
-			if !page.NextCursor.IsSome() {
-				return out, nil
-			}
-			cursor = page.NextCursor
-			continue
-		}
+		hist := parsed.ObjectHistory()
 		if hist.Index > maxIndex {
 			return out, nil
 		}
@@ -254,7 +233,6 @@ func (s *Shipper) planSweep(ctx context.Context, g *gcPass) error {
 	if err := h.LoadAll(ctx); err != nil {
 		return err
 	}
-	g.dest = h.Destination
 	floor, hasFloor := h.Item.ItemFloor().Get()
 	if hasFloor {
 		at, err := h.Find(ctx, floor.Oldest)
@@ -457,10 +435,6 @@ func (s *Shipper) listTarget(ctx context.Context, g *gcPass, maxKeys int) error 
 	for _, object := range page.Objects {
 		parsed, ok := backupfmt.ParseHistoryObject(object.Key)
 		if !ok {
-			continue
-		}
-		objDest, _ := historyObjectMeta(parsed)
-		if objDest != g.dest {
 			continue
 		}
 		gone, done := t.gone(parsed, object.Key)

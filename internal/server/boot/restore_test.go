@@ -88,7 +88,7 @@ func TestRestoreErrorClassificationAndSuccess(t *testing.T) {
 				Logger: logger,
 				Clock:  clk,
 				Halt:   h,
-			}, vfs.OS{}, nil, ex, &backup.Options{Store: store, Retention: time.Hour})
+			}, vfs.OS{}, nil, ex, &backup.Options{Store: store, URL: "file://" + bdir, Retention: time.Hour})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -105,6 +105,16 @@ func TestRestoreErrorClassificationAndSuccess(t *testing.T) {
 			synctest.Wait()
 			_ = ex.RunUntilQuiet()
 			synctest.Wait()
+			// Without this, a backup that never ran shows only as a failed
+			// restore, far from its cause.
+			r, err := backup.OpenSnapshotReader(ctx, store)
+			if err != nil {
+				_ = n.Close(ctx, false)
+				t.Fatalf("no restorable commit before close: %v", err)
+			}
+			if err := r.Close(); err != nil {
+				t.Fatal(err)
+			}
 			if err := n.Close(ctx, true); err != nil {
 				t.Fatal(err)
 			}

@@ -636,9 +636,11 @@ func backupTornUploadAndContentionFaultRun(ctx context.Context, dir string, s Se
 
 	var (
 		tornKey         atomic.Pointer[string]
-		armMarkerRace   atomic.Bool
 		missedMarkerGet atomic.Bool
 	)
+	// The first node keeps reading log/1 while the second one boots, so the
+	// one missed read has to pick the second node by the key that signs it.
+	const secondAccessKey = "harness-second-ak"
 	histPfx := "/" + bucket + "/" + backupPrefix + "h/"
 	log1Path := "/" + bucket + "/" + backupPrefix + backupfmt.FirstItemKey().String()
 	srv.SetFault(func(r *http.Request) s3fake.FaultAction {
@@ -647,7 +649,7 @@ func backupTornUploadAndContentionFaultRun(ctx context.Context, dir string, s Se
 				return s3fake.FaultAction{CloseConn: true, TearBodyBytes: backupFaultTearBytes}
 			}
 		}
-		if armMarkerRace.Load() && r.Method == http.MethodGet && r.URL.Path == log1Path {
+		if r.Method == http.MethodGet && r.URL.Path == log1Path && strings.Contains(r.Header.Get("Authorization"), "Credential="+secondAccessKey+"/") {
 			if missedMarkerGet.CompareAndSwap(false, true) {
 				return s3fake.FaultAction{Status: http.StatusNotFound, Code: "NoSuchKey", Message: "simulated race miss"}
 			}
@@ -737,8 +739,9 @@ func backupTornUploadAndContentionFaultRun(ctx context.Context, dir string, s Se
 	// Boot a second database against the same destination, forcing its initial
 	// GET log/1 to miss once so PutExclusive (If-None-Match: *) hits 412.
 	srv.ClearRequests()
-	armMarkerRace.Store(true)
-	p2, err := startBackupServerLife(ctx, dir, 1, filepath.Join(dir, "data-2"), env, opt.Some(backupURL), defects, opt.None[uint64](), nil, opt.None[time.Time](), true)
+	env2 := isolatedS3Env(srv)
+	env2["AWS_ACCESS_KEY_ID"] = secondAccessKey
+	p2, err := startBackupServerLife(ctx, dir, 1, filepath.Join(dir, "data-2"), env2, opt.Some(backupURL), defects, opt.None[uint64](), nil, opt.None[time.Time](), true)
 	if err != nil {
 		_, _, serr := endServer(p1, dir, 0, syscall.SIGTERM)
 		return 0, errors.Join(err, serr)

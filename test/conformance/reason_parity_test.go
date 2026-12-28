@@ -122,7 +122,11 @@ func TestSameFailureShowsSameReasonAcrossAllEntryPoints(t *testing.T) {
 		s, ask := startBackupServer(t, srcDir, "file://"+bdir, []string{"--auth"}, nil, true)
 		clk := &outboxClock{control: func(r string) { ask(r) }, ask: ask, t0: t0, now: t0}
 		checkLocal(t, clidefs.CommandReady, []string{"--addr", s.addr})
-		pcl := newClient(t, s, entryGRPC)
+		adminTok, err := os.ReadFile(filepath.Join(srcDir, "admin-token"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		pcl := newBearerClient(t, s, string(adminTok))
 		waitBackupReady(t, pcl)
 		clk.step(time.Minute + time.Second)
 		waitRestorablePast(t, pcl, t0)

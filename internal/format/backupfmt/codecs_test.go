@@ -3,7 +3,6 @@ package backupfmt_test
 import (
 	"crypto/sha256"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"hash/crc32"
 	"reflect"
@@ -25,15 +24,6 @@ func testDBID(t *testing.T) ids.DatabaseID {
 	id, err := ids.ParseDatabaseID("019512ef-0000-7000-8000-000000000001")
 	if err != nil {
 		t.Fatal(err)
-	}
-	return id
-}
-
-func testWriterID(t *testing.T, s string) backupfmt.WriterID {
-	t.Helper()
-	id, err := backupfmt.ParseWriterID(s)
-	if err != nil {
-		t.Fatalf("ParseWriterID(%q): %v", s, err)
 	}
 	return id
 }
@@ -154,17 +144,6 @@ var invalidShardIDs = []ids.ShardID{
 	ids.ShardID(strings.Repeat("a", 65)),
 }
 
-var invalidWriterIDs = []string{
-	"",
-	strings.Repeat("a", 129),
-	".",
-	"..",
-	"a/b",
-	`a\b`,
-	"a..b",
-	"bad writer",
-}
-
 var invalidBasePaths = []string{
 	"",
 	"/abs",
@@ -184,80 +163,10 @@ func TestObjectKeyConstructors(t *testing.T) {
 	if got := backupfmt.MarkerKey().IdentName(); got != "marker" {
 		t.Fatalf("MarkerKey.IdentName = %q, want marker", got)
 	}
-	wID := testWriterID(t, "node-1")
-	var _ dberr.Named = wID
-	if got := wID.String(); got != "node-1" {
-		t.Fatalf("WriterID.String = %q, want node-1", got)
-	}
-	if got := wID.IdentName(); got != "node-1" {
-		t.Fatalf("WriterID.IdentName = %q, want node-1", got)
-	}
-	if got := testWriterID(t, "writer_A.1").String(); got != "writer_A.1" {
-		t.Fatalf("WriterID.String = %q, want writer_A.1", got)
-	}
-	wm, err := backupfmt.WatermarksKey(wID)
-	if err != nil || wm.String() != "watermarks/node-1.pb" {
-		t.Fatalf("WatermarksKey = %q, %v", wm, err)
-	}
-	if _, err := backupfmt.WatermarksKey(backupfmt.WriterID{}); err == nil {
-		t.Error("WatermarksKey accepted zero WriterID")
-	}
-	sum := sha256.Sum256([]byte("payload"))
-	obj, err := backupfmt.ObjectBlobKey("shard_1", sum)
-	if err != nil || obj.String() != "shards/shard_1/objects/"+hex.EncodeToString(sum[:]) {
-		t.Fatalf("ObjectBlobKey = %q, %v", obj, err)
-	}
-	man, err := backupfmt.BaseManifestKey("meta", 42, 7)
-	if err != nil || man.String() != "shards/meta/bases/00000000000000000042-0000000007/manifest.pb" {
-		t.Fatalf("BaseManifestKey = %q, %v", man, err)
-	}
-	wal, err := backupfmt.WalSegmentKey("global", 1, 99)
-	if err != nil || wal.String() != "shards/global/wal/00000000000000000001-00000000000000000099.wal" {
-		t.Fatalf("WalSegmentKey = %q, %v", wal, err)
-	}
-
-	for _, bad := range invalidWriterIDs {
-		if _, err := backupfmt.ParseWriterID(bad); err == nil {
-			t.Errorf("ParseWriterID(%q) succeeded, want error", bad)
-		}
-	}
-	for _, bad := range invalidShardIDs {
-		if _, err := backupfmt.ObjectBlobKey(bad, sum); err == nil {
-			t.Errorf("ObjectBlobKey(%q) succeeded, want error", bad)
-		}
-		if _, err := backupfmt.BaseManifestKey(bad, 1, 0); err == nil {
-			t.Errorf("BaseManifestKey(%q) succeeded, want error", bad)
-		}
-		if _, err := backupfmt.WalSegmentKey(bad, 1, 1); err == nil {
-			t.Errorf("WalSegmentKey(%q) succeeded, want error", bad)
-		}
-	}
-	if _, err := backupfmt.BaseManifestKey("meta", 1, backupfmt.MaxBaseGen+1); err == nil {
-		t.Error("BaseManifestKey accepted generation above MaxBaseGen")
-	}
-	if _, err := backupfmt.WalSegmentKey("meta", 0, 1); err == nil {
-		t.Error("WalSegmentKey accepted firstLSN 0")
-	}
-	if _, err := backupfmt.WalSegmentKey("meta", 5, 4); err == nil {
-		t.Error("WalSegmentKey accepted lastLSN < firstLSN")
-	}
 }
 
 func TestCodecsRoundTripAndRejectInvalid(t *testing.T) {
 	dbID := testDBID(t)
-	mk := backupfmt.Marker{DatabaseID: dbID, CreatedAt: backupfmt.UnixNanos(123456)}
-	mkBytes, err := backupfmt.EncodeMarker(mk)
-	if err != nil {
-		t.Fatalf("EncodeMarker: %v", err)
-	}
-	gotMK, err := backupfmt.DecodeMarker(mkBytes)
-	if err != nil || gotMK != mk {
-		t.Fatalf("DecodeMarker = %+v, %v, want %+v", gotMK, err, mk)
-	}
-	if _, err := backupfmt.EncodeMarker(backupfmt.Marker{}); err == nil {
-		t.Error("EncodeMarker accepted zero DatabaseID")
-	}
-
 	sum := sha256.Sum256([]byte("kv"))
 	bm := backupfmt.BaseManifest{
 		Version:        backupfmt.ManifestVersion,
@@ -341,59 +250,6 @@ func TestCodecsRoundTripAndRejectInvalid(t *testing.T) {
 			t.Fatalf("DecodeWalEntryMeta = %+v, %v, want %+v", got, err, wm)
 		}
 	}
-
-	wID := testWriterID(t, "node-1")
-	nw := backupfmt.NodeWatermarks{
-		DatabaseID: dbID,
-		WriterID:   wID,
-		Watermarks: []backupfmt.ShardWatermark{
-			{ShardID: "meta", ShippedLSN: 10, HighTime: backupfmt.UnixNanos(100)},
-			{ShardID: "shard_1", ShippedLSN: 20, HighTime: backupfmt.UnixNanos(200)},
-		},
-	}
-	nwBytes, err := backupfmt.EncodeNodeWatermarks(nw)
-	if err != nil {
-		t.Fatalf("EncodeNodeWatermarks: %v", err)
-	}
-	gotNW, err := backupfmt.DecodeNodeWatermarks(nwBytes)
-	if err != nil || !reflect.DeepEqual(gotNW, nw) {
-		t.Fatalf("DecodeNodeWatermarks = %+v, %v, want %+v", gotNW, err, nw)
-	}
-	zeroNW := nw
-	zeroNW.DatabaseID = ids.DatabaseID{}
-	if _, err := backupfmt.EncodeNodeWatermarks(zeroNW); err == nil {
-		t.Error("EncodeNodeWatermarks accepted zero DatabaseID")
-	}
-	zeroWriter := nw
-	zeroWriter.WriterID = backupfmt.WriterID{}
-	if _, err := backupfmt.EncodeNodeWatermarks(zeroWriter); err == nil {
-		t.Error("EncodeNodeWatermarks accepted zero WriterID")
-	}
-	for _, badShard := range invalidShardIDs {
-		bad := nw
-		bad.Watermarks = []backupfmt.ShardWatermark{{ShardID: badShard}}
-		if _, err := backupfmt.EncodeNodeWatermarks(bad); err == nil {
-			t.Errorf("EncodeNodeWatermarks accepted bad shard ID %q", badShard)
-		}
-	}
-	dupNW := nw
-	dupNW.Watermarks = []backupfmt.ShardWatermark{{ShardID: "meta"}, {ShardID: "meta"}}
-	if _, err := backupfmt.EncodeNodeWatermarks(dupNW); err == nil {
-		t.Error("EncodeNodeWatermarks accepted duplicate shard ID")
-	}
-	manyNW := nw
-	manyNW.Watermarks = make([]backupfmt.ShardWatermark, 20)
-	for i := range manyNW.Watermarks {
-		manyNW.Watermarks[i] = backupfmt.ShardWatermark{ShardID: ids.ShardID("shard_" + strings.Repeat("1", i+1))}
-	}
-	manyNWBytes, err := backupfmt.EncodeNodeWatermarks(manyNW)
-	if err != nil {
-		t.Fatalf("EncodeNodeWatermarks(20 distinct shards): %v", err)
-	}
-	gotManyNW, err := backupfmt.DecodeNodeWatermarks(manyNWBytes)
-	if err != nil || !reflect.DeepEqual(gotManyNW, manyNW) {
-		t.Fatalf("DecodeNodeWatermarks(20 distinct shards) = %v, want round-trip match", err)
-	}
 }
 
 func TestDecodeRejectsInvalidProtos(t *testing.T) {
@@ -409,10 +265,6 @@ func TestDecodeRejectsInvalidProtos(t *testing.T) {
 			t.Fatal(err)
 		}
 		return b
-	}
-
-	if _, err := backupfmt.DecodeMarker(marshal(&internalv1.Marker{DatabaseId: zeroID})); err == nil {
-		t.Error("DecodeMarker accepted zero DatabaseID")
 	}
 
 	validBase := func() *internalv1.BaseManifest {
@@ -491,79 +343,14 @@ func TestDecodeRejectsInvalidProtos(t *testing.T) {
 	if _, err := backupfmt.DecodeBaseManifest(marshal(dupLarge)); err == nil {
 		t.Error("DecodeBaseManifest accepted duplicate file path (> 16)")
 	}
-
-	validWM := func() *internalv1.NodeWatermarks {
-		return &internalv1.NodeWatermarks{
-			DatabaseId: idBytes[:],
-			WriterId:   "node-1",
-			Watermarks: []*internalv1.ShardWatermark{
-				{ShardId: "meta", ShippedLsn: 10, HighTimeUnixNano: 100},
-			},
-		}
-	}
-	zeroWMD := validWM()
-	zeroWMD.DatabaseId = zeroID
-	if _, err := backupfmt.DecodeNodeWatermarks(marshal(zeroWMD)); err == nil {
-		t.Error("DecodeNodeWatermarks accepted zero DatabaseID")
-	}
-	for _, badWriter := range invalidWriterIDs {
-		m := validWM()
-		m.WriterId = badWriter
-		if _, err := backupfmt.DecodeNodeWatermarks(marshal(m)); err == nil {
-			t.Errorf("DecodeNodeWatermarks accepted bad writer ID %q", badWriter)
-		}
-	}
-	for _, badShard := range invalidShardIDs {
-		m := validWM()
-		m.Watermarks = []*internalv1.ShardWatermark{{ShardId: string(badShard)}}
-		if _, err := backupfmt.DecodeNodeWatermarks(marshal(m)); err == nil {
-			t.Errorf("DecodeNodeWatermarks accepted bad shard ID %q", badShard)
-		}
-	}
-	dupWMSmall := validWM()
-	dupWMSmall.Watermarks = []*internalv1.ShardWatermark{{ShardId: "meta"}, {ShardId: "meta"}}
-	if _, err := backupfmt.DecodeNodeWatermarks(marshal(dupWMSmall)); err == nil {
-		t.Error("DecodeNodeWatermarks accepted duplicate shard ID (<= 16)")
-	}
-	dupWMLarge := validWM()
-	dupWMLarge.Watermarks = make([]*internalv1.ShardWatermark, 20)
-	for i := range dupWMLarge.Watermarks {
-		dupWMLarge.Watermarks[i] = &internalv1.ShardWatermark{ShardId: "shard_" + strings.Repeat("1", i+1)}
-	}
-	dupWMLarge.Watermarks[19].ShardId = dupWMLarge.Watermarks[4].ShardId
-	if _, err := backupfmt.DecodeNodeWatermarks(marshal(dupWMLarge)); err == nil {
-		t.Error("DecodeNodeWatermarks accepted duplicate shard ID (> 16)")
-	}
 }
 
 func TestParseObjectKeyRoundTripAndRejection(t *testing.T) {
-	sum := sha256.Sum256([]byte("payload"))
-	writer := testWriterID(t, "node-1.local_2")
-	valid := []backupfmt.ObjectKey{
-		backupfmt.MarkerKey(),
-		backupfmt.CreateCheckKey(),
-		mustKey(t, func() (backupfmt.ObjectKey, error) { return backupfmt.WatermarksKey(writer) }),
-		mustKey(t, func() (backupfmt.ObjectKey, error) { return backupfmt.ObjectBlobKey("meta", sum) }),
-		mustKey(t, func() (backupfmt.ObjectKey, error) { return backupfmt.ObjectBlobKey("global", sum) }),
-		mustKey(t, func() (backupfmt.ObjectKey, error) { return backupfmt.ObjectBlobKey("shard_42", sum) }),
-		mustKey(t, func() (backupfmt.ObjectKey, error) { return backupfmt.BaseManifestKey("meta", 0, 0) }),
-		mustKey(t, func() (backupfmt.ObjectKey, error) {
-			return backupfmt.BaseManifestKey("shard_7", 12345, backupfmt.MaxBaseGen)
-		}),
-		mustKey(t, func() (backupfmt.ObjectKey, error) { return backupfmt.WalSegmentKey("meta", 1, 1) }),
-		mustKey(t, func() (backupfmt.ObjectKey, error) { return backupfmt.WalSegmentKey("shard_1", 10, 200) }),
-	}
-	for _, want := range valid {
-		got, err := backupfmt.ParseObjectKey(want.String())
-		if err != nil {
-			t.Errorf("ParseObjectKey(%q) unexpected error: %v", want.String(), err)
-			continue
-		}
-		if got != want {
-			t.Errorf("ParseObjectKey(%q) = %q, want %q", want.String(), got.String(), want.String())
+	for _, want := range []backupfmt.ObjectKey{backupfmt.MarkerKey(), backupfmt.CreateCheckKey()} {
+		if got, err := backupfmt.ParseObjectKey(want.String()); err != nil || got != want {
+			t.Fatalf("ParseObjectKey(%q) = %q, %v", want.String(), got.String(), err)
 		}
 	}
-	hexSum := hex.EncodeToString(sum[:])
 	invalid := []string{
 		"",
 		"/marker",
@@ -571,35 +358,14 @@ func TestParseObjectKeyRoundTripAndRejection(t *testing.T) {
 		"create-check/",
 		"probe",
 		"unknown",
-		"watermarks/../x.pb",
-		"watermarks/node-1.txt",
-		"shards/meta/objects/" + strings.ToUpper(hexSum),
-		"shards/meta/objects/" + hexSum[:63],
-		"shards/meta/objects/" + hexSum + "0",
-		"shards/shard_0/objects/" + hexSum,
-		"shards/bad/objects/" + hexSum,
-		"shards/meta/bases/1-0/manifest.pb",
-		"shards/meta/bases/00000000000000000001-0000000000/other.pb",
-		"shards/meta/bases/00000000000000000001-9999999999x/manifest.pb",
-		"shards/meta/bases/00000000000000000001-0000000000/manifest.pb/extra",
-		"shards/meta/wal/00000000000000000000-00000000000000000001.wal",
-		"shards/meta/wal/00000000000000000005-00000000000000000004.wal",
-		"shards/meta/wal/5-6.wal",
-		"shards/meta/wal/00000000000000000005-00000000000000000006.bin",
-		"shards/meta/other/foo",
+		"watermarks/node-1.pb",
+		"shards/meta/objects/" + strings.Repeat("a", 64),
+		"shards/meta/bases/00000000000000000001-0000000000/manifest.pb",
+		"shards/meta/wal/00000000000000000001-00000000000000000002.wal",
 	}
 	for _, bad := range invalid {
 		if got, err := backupfmt.ParseObjectKey(bad); err == nil {
 			t.Errorf("ParseObjectKey(%q) succeeded with %q, want error", bad, got.String())
 		}
 	}
-}
-
-func mustKey(t *testing.T, fn func() (backupfmt.ObjectKey, error)) backupfmt.ObjectKey {
-	t.Helper()
-	k, err := fn()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return k
 }

@@ -434,8 +434,9 @@ func jobBackupDestinationFaultRun(ctx context.Context, dir string, s Seed, defec
 		wantShards := node.AllShardIDs()
 		safeFloor := backupfmt.UnixNanos(t0.Add(5 * time.Second).UnixNano())
 		drained = waitForArchiveCondition(backupShipTimeout, func() bool {
-			return allShardsHaveBases(srv, backupPrefix, wantShards) &&
-				watermarksAtOrPast(srv, backupPrefix, wantShards, safeFloor) &&
+			dest, _, ok := readArchive(srv, backupPrefix)
+			return ok && allShardsHaveBases(dest, wantShards) &&
+				restorableAtOrPast(dest, wantShards, safeFloor) &&
 				logHasEvent(pSrc.stdout(), "backup_recovered")
 		})
 		if !drained {

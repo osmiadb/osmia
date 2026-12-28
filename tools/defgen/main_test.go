@@ -1009,12 +1009,12 @@ func TestRejectsABrokenSource(t *testing.T) {
 		{
 			name: "a counter without _total",
 			edit: metricEdit(`name: "osmia_tx_commits_total"`, `name: "osmia_tx_commits"`),
-			want: `defs/metrics.txtpb: item 18: the metric "osmia_tx_commits" is a counter, so its name must end with "_total"`,
+			want: `defs/metrics.txtpb: item 20: the metric "osmia_tx_commits" is a counter, so its name must end with "_total"`,
 		},
 		{
 			name: "a gauge with _total",
 			edit: metricEdit(`name: "osmia_queries_active"`, `name: "osmia_queries_total"`),
-			want: `defs/metrics.txtpb: item 23: the metric "osmia_queries_total" is a gauge, so its name must not end with "_total"`,
+			want: `defs/metrics.txtpb: item 25: the metric "osmia_queries_total" is a gauge, so its name must not end with "_total"`,
 		},
 		{
 			name: "a metric with another unit",
@@ -1029,7 +1029,7 @@ func TestRejectsABrokenSource(t *testing.T) {
 		{
 			name: "a counter with the unit after _total",
 			edit: metricEdit(`name: "osmia_tx_commits_total"`, `name: "osmia_tx_commits_total_bytes"`),
-			want: `defs/metrics.txtpb: item 18: the metric "osmia_tx_commits_total_bytes" is a counter, so its name must end with "_total"`,
+			want: `defs/metrics.txtpb: item 20: the metric "osmia_tx_commits_total_bytes" is a counter, so its name must end with "_total"`,
 		},
 		{
 			name: "a metric with a tenant label",
@@ -1044,7 +1044,7 @@ func TestRejectsABrokenSource(t *testing.T) {
 		{
 			name: "a histogram with the label le",
 			edit: metricEdit(`labels: "method"`+"\n  description: \"The time", `labels: "le"`+"\n  description: \"The time"),
-			want: `defs/metrics.txtpb: item 17: the metric "osmia_rpc_request_duration_seconds" is a histogram, so it must not have the label "le"`,
+			want: `defs/metrics.txtpb: item 19: the metric "osmia_rpc_request_duration_seconds" is a histogram, so it must not have the label "le"`,
 		},
 		{
 			name: "a metric with no description",
@@ -1190,14 +1190,14 @@ func TestRejectsABrokenSource(t *testing.T) {
 			edit: func(t *testing.T, dir string) {
 				replace(t, dir, eventsList, `note: "the new leader"`, `note: "the new\nleader"`)
 			},
-			want: "defs/events.txtpb: item 24: the field note of the field node_id has a line break, but an item must fit in one row of a table",
+			want: "defs/events.txtpb: item 30: the field note of the field node_id has a line break, but an item must fit in one row of a table",
 		},
 		{
 			name: "an event with a link in the note of a field",
 			edit: func(t *testing.T, dir string) {
 				replace(t, dir, eventsList, `note: "the new leader"`, `note: "the new leader ([leader](high-availability.md))"`)
 			},
-			want: "defs/events.txtpb: item 24: the field note of the field node_id has a Markdown link, but the text of a definition file must not link to the specification",
+			want: "defs/events.txtpb: item 30: the field note of the field node_id has a Markdown link, but the text of a definition file must not link to the specification",
 		},
 		{
 			name: "an event with a field name that is not valid",
@@ -1218,7 +1218,7 @@ func TestRejectsABrokenSource(t *testing.T) {
 			edit: func(t *testing.T, dir string) {
 				replace(t, dir, eventsList, `fields { name: "kind" type: TYPE_STRING }`, `fields { name: "job_i_d" type: TYPE_STRING }`)
 			},
-			want: `defs/events.txtpb: item 33: the fields "job_id" and "job_i_d" of the event "job_state_changed" give the same Go parameter jobID`,
+			want: `defs/events.txtpb: item 39: the fields "job_id" and "job_i_d" of the event "job_state_changed" give the same Go parameter jobID`,
 		},
 		{
 			name: "an event with a field that has no type",
@@ -1253,7 +1253,7 @@ func TestRejectsABrokenSource(t *testing.T) {
 			edit: func(t *testing.T, dir string) {
 				replace(t, dir, eventsList, "name: \"audit\"\n  level: LEVEL_INFO\n", "name: \"audit\"\n  level: LEVEL_WARN\n")
 			},
-			want: `defs/events.txtpb: item 36: the event "audit" has the level LEVEL_WARN, but an audit line is at the level LEVEL_INFO`,
+			want: `defs/events.txtpb: item 42: the event "audit" has the level LEVEL_WARN, but an audit line is at the level LEVEL_INFO`,
 		},
 		{
 			name: "a list of events with no audit event",

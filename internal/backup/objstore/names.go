@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
@@ -26,20 +27,20 @@ import (
 //
 // publish and link ensure parent directories while holding mu so a concurrent
 // remove cannot delete an empty directory between directory creation and name
-// publication. remove deletes an emptied direct child of a tracked
-// syncChildren directory only after the file removal inside it is durable,
-// while holding mu.
+// publication. remove deletes an emptied base file shard directory under
+// h/<dest>/<hist>/f/<boot>/<shard> (and its emptied parent <boot> directory)
+// only after the removal inside it is durable, while holding mu.
 type durableNames struct {
 	root vfs.Root
 
 	// mu is held from the change of a name until the sync of its directory
 	// ends, so that settle never takes a change that still runs as durable.
 	mu sync.Mutex
-	// settled holds the directories in which every name is durable. A change
-	// removes its directory first, and only a sync that succeeded puts it
-	// back when it was there before. The directory shards/<id>/bases stands
-	// for itself and for the directory of each base in it, so settled holds a
-	// fixed number of directories for each shard.
+	// settled holds the directories owned by this process in which every name
+	// is durable. A change removes its directory first, and only a sync that
+	// succeeded puts it back when it was there before. Top-level and shared
+	// log, commit, and WAL directories are never cached here because another
+	// process may write to them concurrently.
 	settled map[string]struct{}
 }
 
@@ -79,9 +80,11 @@ func (n *durableNames) link(oldname, newname string) error {
 // settles that directory while holding mu and returns nil; a settle error is
 // mapped via mapSyncErr rather than ErrNotFound.
 //
-// When the directory of name is a direct child of a tracked syncChildren
-// directory, remove deletes that directory if it is empty and syncs its
-// parent, all while holding mu and only after the unlink inside it is durable.
+// When the directory of name is a base file shard directory under
+// h/<dest>/<hist>/f/<boot>/<shard>, remove deletes that directory if it is
+// empty (dropping its entry from settled) and then deletes the parent <boot>
+// directory if it is empty too, all while holding mu and only after the unlink
+// inside the child directory is durable.
 func (n *durableNames) remove(name string) error {
 	dir := path.Dir(name)
 	n.mu.Lock()
@@ -90,52 +93,68 @@ func (n *durableNames) remove(name string) error {
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return err
 	}
-	if entry, ok := lookupTrackedDir(dir); ok && entry.syncChildren && path.Dir(dir) == entry.dir {
-		return n.removeEmptyDirLocked(dir, entry.dir)
+	if _, isBaseShard := baseFileShardDir(dir); isBaseShard {
+		bootDir := path.Dir(dir)
+		filesDir := path.Dir(bootDir)
+		removed, rerr := n.removeEmptyDirLocked(dir, bootDir)
+		if rerr != nil {
+			return rerr
+		}
+		if removed {
+			delete(n.settled, dir)
+			if _, rerr := n.removeEmptyDirLocked(bootDir, filesDir); rerr != nil {
+				return rerr
+			}
+		}
 	}
 	return nil
 }
 
 // removeEmptyDirLocked removes dir when it exists and is empty, and syncs
 // parent. Callers must hold mu and ensure any removal inside dir is durable.
-func (n *durableNames) removeEmptyDirLocked(dir, parent string) error {
+// It reports whether dir was removed.
+func (n *durableNames) removeEmptyDirLocked(dir, parent string) (bool, error) {
 	entries, err := n.root.List(dir)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil
+		if serr := n.settleLocked(parent); serr != nil {
+			return false, mapSyncErr(serr)
+		}
+		return true, nil
 	}
 	if err != nil {
-		return mapFileErr(err)
+		return false, mapFileErr(err)
 	}
 	if len(entries) > 0 {
-		return nil
+		return false, nil
 	}
 	err = n.changeOrSettleLocked(parent, fs.ErrNotExist, func() error { return n.root.Remove(dir) })
 	if errors.Is(err, ErrNotFound) {
-		return nil
+		return true, nil
 	}
-	return err
+	return err == nil, err
 }
 
-// takeSettledLocked removes the tracked entry for cleaned from settled before
-// a name change in cleaned. It returns that entry when it was settled before.
-func (n *durableNames) takeSettledLocked(cleaned string) opt.Val[trackedEntry] {
-	entry, ok := lookupTrackedDir(cleaned)
+// takeSettledLocked removes the tracked directory for cleaned from settled
+// before a name change in cleaned. It returns that directory when it was
+// settled before.
+func (n *durableNames) takeSettledLocked(cleaned string) opt.Val[string] {
+	dir, ok := lookupTrackedDir(cleaned)
 	if !ok {
-		return opt.None[trackedEntry]()
+		return opt.None[string]()
 	}
-	if _, was := n.settled[entry.dir]; !was {
-		return opt.None[trackedEntry]()
+	if _, was := n.settled[dir]; !was {
+		return opt.None[string]()
 	}
-	delete(n.settled, entry.dir)
-	return opt.Some(entry)
+	delete(n.settled, dir)
+	return opt.Some(dir)
 }
 
-func (n *durableNames) syncAfterChangeLocked(cleaned string, prev opt.Val[trackedEntry]) error {
+func (n *durableNames) syncAfterChangeLocked(cleaned string, prev opt.Val[string]) error {
 	if err := n.root.SyncDir(cleaned); err != nil {
 		return mapSyncErr(err)
 	}
-	if entry, ok := prev.Get(); ok {
-		n.settled[entry.dir] = struct{}{}
+	if dir, ok := prev.Get(); ok {
+		n.settled[dir] = struct{}{}
 	}
 	return nil
 }
@@ -160,8 +179,8 @@ func (n *durableNames) changeOrSettleLocked(dir string, noOpErr error, fn func()
 	prev := n.takeSettledLocked(cleaned)
 	if err := fn(); err != nil {
 		if errors.Is(err, noOpErr) {
-			if entry, ok := prev.Get(); ok {
-				n.settled[entry.dir] = struct{}{}
+			if prevDir, ok := prev.Get(); ok {
+				n.settled[prevDir] = struct{}{}
 			} else if serr := n.settleLocked(cleaned); serr != nil {
 				return mapSyncErr(serr)
 			}
@@ -186,28 +205,29 @@ func (n *durableNames) settle(dir string) error {
 
 func (n *durableNames) settleLocked(dir string) error {
 	cleaned := path.Clean(dir)
-	entry, ok := lookupTrackedDir(cleaned)
+	tracked, ok := lookupTrackedDir(cleaned)
 	if !ok {
 		return n.syncIfExists(cleaned)
 	}
-	if _, ok := n.settled[entry.dir]; ok {
+	if _, ok := n.settled[tracked]; ok {
 		return nil
 	}
-	if err := n.syncIfExists(entry.dir); err != nil {
-		return err
-	}
-	if entry.syncChildren {
-		children, err := n.root.List(entry.dir)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := n.root.SyncDir(tracked); err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
-		for _, child := range children {
-			if err := n.syncIfExists(path.Join(entry.dir, child)); err != nil {
-				return err
+		if _, isBaseShard := baseFileShardDir(tracked); isBaseShard {
+			bootDir := path.Dir(tracked)
+			if berr := n.root.SyncDir(bootDir); berr != nil {
+				if !errors.Is(berr, fs.ErrNotExist) {
+					return berr
+				}
+				return n.syncIfExists(path.Dir(bootDir))
 			}
 		}
+		return nil
 	}
-	n.settled[entry.dir] = struct{}{}
+	n.settled[tracked] = struct{}{}
 	return nil
 }
 
@@ -259,37 +279,26 @@ func (n *durableNames) ensureDirLocked(dir string) error {
 	return nil
 }
 
-type trackedEntry struct {
-	dir          string
-	syncChildren bool
+// lookupTrackedDir returns the canonical directory name cached in settled and
+// reports whether settled tracks dir. Only single-process base file shard
+// directories (h/<dest>/<hist>/f/<boot>/<shard>) are tracked. The top
+// directory ("."), log/, h/, h/<dest>/, commit directories (main/c), shared
+// WAL directories (main/w), and unfinished uploads are intentionally untracked
+// because another process can write to them concurrently.
+func lookupTrackedDir(dir string) (string, bool) {
+	return baseFileShardDir(path.Clean(dir))
 }
 
-// lookupTrackedDir returns the entry of settled that stands for dir, and
-// reports whether settled tracks an entry for dir. Directories of unfinished
-// uploads are not tracked.
-func lookupTrackedDir(dir string) (trackedEntry, bool) {
-	cleaned := path.Clean(dir)
-	switch cleaned {
-	case ".", watermarksDirName, shardsDirName:
-		return trackedEntry{dir: cleaned}, true
-	}
-	shard, ok := strings.CutPrefix(cleaned, shardsDirName+"/")
+// baseFileShardDir reports whether cleaned has the shape
+// h/<dest>/<hist>/f/<boot>/<shard>.
+func baseFileShardDir(cleaned string) (string, bool) {
+	rest, ok := strings.CutPrefix(cleaned, backupfmt.HistoriesPrefix)
 	if !ok {
-		return trackedEntry{}, false
+		return "", false
 	}
-	id, sub, ok := strings.Cut(shard, "/")
-	if !ok {
-		return trackedEntry{dir: cleaned}, true
+	segs := strings.Split(rest, "/")
+	if len(segs) != 5 || segs[2] != "f" || segs[0] == "" || segs[1] == "" || segs[3] == "" || segs[4] == "" {
+		return "", false
 	}
-	kind, _, below := strings.Cut(sub, "/")
-	switch {
-	case kind == basesDirName:
-		return trackedEntry{
-			dir:          path.Join(shardsDirName, id, basesDirName),
-			syncChildren: true,
-		}, true
-	case !below && (kind == objectsDirName || kind == walDirName):
-		return trackedEntry{dir: cleaned}, true
-	}
-	return trackedEntry{}, false
+	return cleaned, true
 }

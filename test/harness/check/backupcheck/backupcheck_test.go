@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"hash/crc32"
 	"io"
 	"path/filepath"
 	"slices"
@@ -36,6 +35,8 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/storage/stream"
+	"github.com/osmiadb/osmia/test/harness/archive"
+	"github.com/osmiadb/osmia/test/harness/archive/archivetest"
 	"github.com/osmiadb/osmia/test/harness/check/backupcheck"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 )
@@ -89,21 +90,6 @@ func makeMapWithTenants(n int) shardmap.Map {
 	return shardmap.Map{Epoch: 1, Ranges: ranges}
 }
 
-func appendFrame(t *testing.T, dst []byte, meta backupfmt.WalEntryMeta, entry []byte) []byte {
-	t.Helper()
-	mb, err := backupfmt.EncodeWalEntryMeta(meta)
-	if err != nil {
-		t.Fatal(err)
-	}
-	start := len(dst)
-	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(mb)))
-	dst = append(dst, mb...)
-	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(entry)))
-	dst = append(dst, entry...)
-	crc := crc32.Checksum(dst[start:], crc32.MakeTable(crc32.Castagnoli))
-	return binary.LittleEndian.AppendUint32(dst, crc)
-}
-
 func buildSynthArchive(t *testing.T, dbID ids.DatabaseID, sm shardmap.Map, extraWAL map[ids.ShardID][]struct {
 	meta  backupfmt.WalEntryMeta
 	entry logentry.Entry
@@ -125,14 +111,48 @@ func buildSynthArchiveWith(
 	tBase, tSafe backupfmt.UnixNanos,
 ) map[string][]byte {
 	t.Helper()
-	objs := map[string][]byte{}
+	b, _, _, _ := buildSynthArchiveBuilder(t, dbID, sm, baseMut, prepBase, extraWAL, tBase, tSafe)
+	return b.Objects()
+}
+
+func buildSynthArchiveBuilder(
+	t *testing.T,
+	dbID ids.DatabaseID,
+	sm shardmap.Map,
+	baseMut map[ids.ShardID][]logentry.Mutation,
+	prepBase func(ids.ShardID, *statemachine.Machine),
+	extraWAL map[ids.ShardID][]struct {
+		meta  backupfmt.WalEntryMeta
+		entry logentry.Entry
+	},
+	tBase, tSafe backupfmt.UnixNanos,
+) (*archivetest.Builder, backupfmt.HistoryRef, backupfmt.CommitID, backupfmt.BaseState) {
+	t.Helper()
+	b := archivetest.New(dbID)
+	histID, err := archivetest.MakeHistoryID(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hist, err := b.StartHistory(1, 1, histID, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), tBase)
+	if err != nil {
+		t.Fatal(err)
+	}
 	rawSM, err := shardmap.Marshal(sm)
 	if err != nil {
 		t.Fatal(err)
 	}
 	shards := append([]ids.ShardID{shardmap.MetaID, shardmap.GlobalID}, sm.ActiveTenantShards()...)
-	var wms []backupfmt.ShardWatermark
-	crcTbl := crc32.MakeTable(crc32.Castagnoli)
+	var (
+		baseStates []backupfmt.ShardBase
+		commitWAL  []backupfmt.CommitWAL
+		ends       []backupfmt.ShardEnd
+	)
+	commitCut := tSafe
+	for _, sid := range shards {
+		for _, fr := range extraWAL[sid] {
+			commitCut = max(commitCut, fr.meta.Time)
+		}
+	}
 
 	for _, sid := range shards {
 		mem := vfs.NewMem()
@@ -174,7 +194,7 @@ func buildSynthArchiveWith(
 		if err != nil {
 			t.Fatal(err)
 		}
-		var bfiles []backupfmt.BaseFile
+		var specs []archivetest.FileSpec
 		for _, f := range snap.Files() {
 			sr, err := snap.Open(f.Path)
 			if err != nil {
@@ -184,22 +204,7 @@ func buildSynthArchiveWith(
 			if err != nil {
 				t.Fatal(err)
 			}
-			sum := sha256.Sum256(data)
-			objKey, err := backupfmt.ObjectBlobKey(sid, sum)
-			if err != nil {
-				t.Fatal(err)
-			}
-			env, err := backupfmt.EncodeEnvelope(dbID, data)
-			if err != nil {
-				t.Fatal(err)
-			}
-			objs[objKey.String()] = env
-			bfiles = append(bfiles, backupfmt.BaseFile{
-				Path:   f.Path,
-				SHA256: sum,
-				Size:   uint64(len(data)),
-				CRC32C: crc32.Checksum(data, crcTbl),
-			})
+			specs = append(specs, archivetest.FileSpec{Path: f.Path, Data: data})
 		}
 		if err := snap.Close(); err != nil {
 			t.Fatal(err)
@@ -208,79 +213,70 @@ func buildSynthArchiveWith(
 		if err := m.Close(); err != nil {
 			t.Fatal(err)
 		}
-		mPayload, err := backupfmt.EncodeBaseManifest(backupfmt.BaseManifest{
-			Version:       backupfmt.ManifestVersion,
-			DatabaseID:    dbID,
-			ShardID:       sid,
-			CheckpointLSN: baseLSN,
-			CutTime:       tBase,
-			ShardMapEpoch: sm.Epoch,
-			Files:         bfiles,
-		})
+		sb, err := b.PutBase(hist, 1, sid, baseLSN, tBase, backupfmt.Place{History: 1, Seq: 1}, specs, tBase)
 		if err != nil {
 			t.Fatal(err)
 		}
-		mKey, err := backupfmt.BaseManifestKey(sid, baseLSN, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		mEnv, err := backupfmt.EncodeEnvelope(dbID, mPayload)
-		if err != nil {
-			t.Fatal(err)
-		}
-		objs[mKey.String()] = mEnv
+		baseStates = append(baseStates, sb)
 
 		shippedLSN := baseLSN
 		if frames := extraWAL[sid]; len(frames) > 0 {
-			var walBuf []byte
-			firstLSN := frames[0].meta.LSN
+			var frameSpecs []archivetest.WALFrameSpec
 			for _, fr := range frames {
 				enc, err := logentry.EncodeEntry(fr.entry)
 				if err != nil {
 					t.Fatal(err)
 				}
-				walBuf = appendFrame(t, walBuf, fr.meta, enc)
+				frameSpecs = append(frameSpecs, archivetest.WALFrameSpec{Meta: fr.meta, Entry: enc})
 				shippedLSN = fr.meta.LSN
 			}
-			wKey, err := backupfmt.WalSegmentKey(sid, firstLSN, shippedLSN)
+			walBuf, err := archivetest.EncodeWALFrames(frameSpecs)
 			if err != nil {
 				t.Fatal(err)
 			}
-			wEnv, err := backupfmt.EncodeEnvelope(dbID, walBuf)
-			if err != nil {
-				t.Fatal(err)
-			}
-			objs[wKey.String()] = wEnv
+			commitWAL = append(commitWAL, backupfmt.CommitWAL{
+				ShardID:  sid,
+				FirstLSN: frames[0].meta.LSN,
+				LastLSN:  frames[len(frames)-1].meta.LSN,
+				Payload:  backupfmt.InlineWAL{Frames: walBuf},
+			})
 		}
-		wms = append(wms, backupfmt.ShardWatermark{ShardID: sid, ShippedLSN: shippedLSN, HighTime: tSafe})
+		ends = append(ends, backupfmt.ShardEnd{ShardID: sid, LSN: shippedLSN})
 	}
-
-	writer, err := backupfmt.ParseWriterID("single")
-	if err != nil {
-		t.Fatal(err)
-	}
-	wmPayload, err := backupfmt.EncodeNodeWatermarks(backupfmt.NodeWatermarks{
-		DatabaseID: dbID,
-		WriterID:   writer,
-		Watermarks: wms,
+	state := backupfmt.BaseState{Bases: baseStates}
+	_, cid, err := b.PutCommit(hist, backupfmt.Commit{
+		Place:      backupfmt.Place{History: 1, Seq: 1},
+		BootSeq:    1,
+		CutTime:    commitCut,
+		Restorable: true,
+		Ends:       ends,
+		WAL:        commitWAL,
+		Bases:      backupfmt.NewBases{State: state},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	wmKey, err := backupfmt.WatermarksKey(writer)
-	if err != nil {
-		t.Fatal(err)
-	}
-	wmEnv, err := backupfmt.EncodeEnvelope(dbID, wmPayload)
-	if err != nil {
-		t.Fatal(err)
-	}
-	objs[wmKey.String()] = wmEnv
-	return objs
+	return b, hist, cid, state
 }
 
 func materializeRestored(t *testing.T, objs map[string][]byte, sm shardmap.Map, newDBID ids.DatabaseID, mode backupcheck.FixupMode, mutate func(vfs.FS, string, ids.ShardID, *statemachine.Machine), seedOffset logentry.LSN) (vfs.FS, string) {
 	t.Helper()
+	destOpt, findings := archive.Read(objs)
+	if len(findings) > 0 {
+		t.Fatalf("archive findings: %v", findings)
+	}
+	dest, ok := destOpt.Get()
+	if !ok {
+		t.Fatal("archive unreadable")
+	}
+	snap, ok := dest.Latest().(archive.Snapshot)
+	if !ok {
+		t.Fatalf("Latest() = %T, want Snapshot", dest.Latest())
+	}
+	snapByShard := map[ids.ShardID]archive.ShardSnapshot{}
+	for _, ss := range snap.Shards {
+		snapByShard[ss.ShardID] = ss
+	}
 	fsys := vfs.NewMem()
 	dir := "/restored"
 	if err := vfs.MkdirAll(fsys, filepath.Join(dir, "shards")); err != nil {
@@ -293,26 +289,8 @@ func materializeRestored(t *testing.T, objs map[string][]byte, sm shardmap.Map, 
 		if err := vfs.MkdirAll(fsys, sdir); err != nil {
 			t.Fatal(err)
 		}
-		var baseM backupfmt.BaseManifest
-		for k, env := range objs {
-			if len(k) > len("shards/"+string(sid)+"/bases/") && k[:len("shards/"+string(sid)+"/bases/")] == "shards/"+string(sid)+"/bases/" {
-				_, payload, err := backupfmt.DecodeEnvelope(env)
-				if err != nil {
-					t.Fatal(err)
-				}
-				baseM, err = backupfmt.DecodeBaseManifest(payload)
-				if err != nil {
-					t.Fatal(err)
-				}
-			}
-		}
-		for _, f := range baseM.Files {
-			objKey, _ := backupfmt.ObjectBlobKey(sid, f.SHA256)
-			_, payload, err := backupfmt.DecodeEnvelope(objs[objKey.String()])
-			if err != nil {
-				t.Fatal(err)
-			}
-			full := filepath.Join(sdir, filepath.FromSlash(f.Path))
+		for _, f := range snapByShard[sid].Files {
+			full := filepath.Join(sdir, filepath.FromSlash(f.Meta.Path))
 			if err := vfs.MkdirAll(fsys, filepath.Dir(full)); err != nil {
 				t.Fatal(err)
 			}
@@ -320,7 +298,7 @@ func materializeRestored(t *testing.T, objs map[string][]byte, sm shardmap.Map, 
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := fh.Write(payload); err != nil {
+			if _, err := fh.Write(f.Data); err != nil {
 				t.Fatal(err)
 			}
 			if err := fh.Close(); err != nil {
@@ -1311,7 +1289,7 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 	t.Run("multi_base_submicrosecond_wal_emit_beats_base_truncation", func(t *testing.T) {
 		tEmit := tBase + backupfmt.UnixNanos(10*time.Second+500*time.Nanosecond)
 		tCutSub := tBase + backupfmt.UnixNanos(10*time.Second+200*time.Nanosecond)
-		tBase1 := tBase + backupfmt.UnixNanos(20*time.Second)
+		tBase1 := tSafe + backupfmt.UnixNanos(10*time.Second)
 		_, mv, pk, pv := makeEntry(tEmit)
 		emitEntry := logentry.Entry{
 			LSN: 1, LeaderTime: time.Unix(0, int64(tEmit)).UTC(), ShardMapEpoch: 1,
@@ -1329,13 +1307,13 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 				entry: emitEntry,
 			}},
 		}
-		objs := buildSynthArchive(t, oldID, sm, extra, tBase, tSafe)
+		b, hist, cid1, state := buildSynthArchiveBuilder(t, oldID, sm, nil, nil, extra, tBase, tSafe)
+		objs := b.Objects()
 		// Materialize the valid restored state from base0 before adding base1.
 		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{}, nil, 0)
 
 		// Publish base1 at 20s on shard_1 containing the microsecond-truncated
 		// EmittedAtMicros (10s) of the event emitted at 10s+500ns.
-		crcTbl := crc32.MakeTable(crc32.Castagnoli)
 		b1Mem := vfs.NewMem()
 		sid := shardmap.DataShardID(1)
 		m, err := statemachine.Open(b1Mem, string(sid), statemachine.Options{
@@ -1356,7 +1334,7 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var bfiles []backupfmt.BaseFile
+		var specs []archivetest.FileSpec
 		for _, f := range snap.Files() {
 			sr, err := snap.Open(f.Path)
 			if err != nil {
@@ -1366,39 +1344,52 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			sum := sha256.Sum256(data)
-			objKey, err := backupfmt.ObjectBlobKey(sid, sum)
-			if err != nil {
-				t.Fatal(err)
-			}
-			env, err := backupfmt.EncodeEnvelope(oldID, data)
-			if err != nil {
-				t.Fatal(err)
-			}
-			objs[objKey.String()] = env
-			bfiles = append(bfiles, backupfmt.BaseFile{
-				Path: f.Path, SHA256: sum, Size: uint64(len(data)), CRC32C: crc32.Checksum(data, crcTbl),
-			})
+			specs = append(specs, archivetest.FileSpec{Path: f.Path, Data: data})
 		}
 		if err := errors.Join(snap.Close(), m.Close()); err != nil {
 			t.Fatal(err)
 		}
-		mPayload, err := backupfmt.EncodeBaseManifest(backupfmt.BaseManifest{
-			Version: backupfmt.ManifestVersion, DatabaseID: oldID, ShardID: sid,
-			CheckpointLSN: 1, CutTime: tBase1, ShardMapEpoch: sm.Epoch, Files: bfiles,
+		sb1, err := b.PutBase(hist, 2, sid, 1, tBase1, backupfmt.Place{History: 1, Seq: 2}, specs, tBase1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nextBases := slices.Clone(state.Bases)
+		for i := range nextBases {
+			if nextBases[i].ShardID == sid {
+				nextBases[i] = sb1
+			}
+		}
+		ends2 := make([]backupfmt.ShardEnd, 0, len(nextBases))
+		for _, sb := range nextBases {
+			ends2 = append(ends2, backupfmt.ShardEnd{ShardID: sb.ShardID, LSN: sb.CheckpointLSN})
+		}
+		// Rule 2: advance cut time to tBase1 before introducing sb1 at tBase1.
+		_, cid2, err := b.PutCommit(hist, backupfmt.Commit{
+			Place:            backupfmt.Place{History: 1, Seq: 2},
+			BootSeq:          2,
+			PreviousCommitID: opt.Some(cid1),
+			CutTime:          tBase1,
+			Restorable:       true,
+			Ends:             ends2,
+			Bases:            backupfmt.BasesAt{Seq: 1},
+			LastRestorable:   opt.Some(backupfmt.Place{History: 1, Seq: 1}),
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		mKey, err := backupfmt.BaseManifestKey(sid, 1, 0)
-		if err != nil {
+		if _, _, err := b.PutCommit(hist, backupfmt.Commit{
+			Place:            backupfmt.Place{History: 1, Seq: 3},
+			BootSeq:          2,
+			PreviousCommitID: opt.Some(cid2),
+			CutTime:          tBase1,
+			Restorable:       true,
+			Ends:             ends2,
+			Bases:            backupfmt.NewBases{State: backupfmt.BaseState{Bases: nextBases}},
+			LastRestorable:   opt.Some(backupfmt.Place{History: 1, Seq: 2}),
+		}); err != nil {
 			t.Fatal(err)
 		}
-		mEnv, err := backupfmt.EncodeEnvelope(oldID, mPayload)
-		if err != nil {
-			t.Fatal(err)
-		}
-		objs[mKey.String()] = mEnv
+		objs = b.Objects()
 
 		f := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
@@ -1711,32 +1702,29 @@ func TestCheckRestoreJobsAndFalsifiability(t *testing.T) {
 		}
 		shards := append([]ids.ShardID{shardmap.MetaID, shardmap.GlobalID}, sm.ActiveTenantShards()...)
 		var seeds []commitlog.SeedShard
+		destOpt, findings := archive.Read(objs)
+		if len(findings) > 0 {
+			t.Fatalf("archive findings: %v", findings)
+		}
+		dest, ok := destOpt.Get()
+		if !ok {
+			t.Fatal("archive unreadable")
+		}
+		snap, ok := dest.Latest().(archive.Snapshot)
+		if !ok {
+			t.Fatalf("Latest() = %T, want Snapshot", dest.Latest())
+		}
+		snapByShard := map[ids.ShardID]archive.ShardSnapshot{}
+		for _, ss := range snap.Shards {
+			snapByShard[ss.ShardID] = ss
+		}
 		for _, sid := range shards {
 			sdir := filepath.Join(dir, "shards", string(sid))
 			if err := vfs.MkdirAll(fsys, sdir); err != nil {
 				t.Fatal(err)
 			}
-			var baseM backupfmt.BaseManifest
-			for k, env := range objs {
-				pfx := "shards/" + string(sid) + "/bases/"
-				if len(k) > len(pfx) && k[:len(pfx)] == pfx {
-					_, payload, err := backupfmt.DecodeEnvelope(env)
-					if err != nil {
-						t.Fatal(err)
-					}
-					baseM, err = backupfmt.DecodeBaseManifest(payload)
-					if err != nil {
-						t.Fatal(err)
-					}
-				}
-			}
-			for _, f := range baseM.Files {
-				objKey, _ := backupfmt.ObjectBlobKey(sid, f.SHA256)
-				_, payload, err := backupfmt.DecodeEnvelope(objs[objKey.String()])
-				if err != nil {
-					t.Fatal(err)
-				}
-				full := filepath.Join(sdir, filepath.FromSlash(f.Path))
+			for _, f := range snapByShard[sid].Files {
+				full := filepath.Join(sdir, filepath.FromSlash(f.Meta.Path))
 				if err := vfs.MkdirAll(fsys, filepath.Dir(full)); err != nil {
 					t.Fatal(err)
 				}
@@ -1744,7 +1732,7 @@ func TestCheckRestoreJobsAndFalsifiability(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := fh.Write(payload); err != nil {
+				if _, err := fh.Write(f.Data); err != nil {
 					t.Fatal(err)
 				}
 				if err := fh.Close(); err != nil {
@@ -2216,4 +2204,237 @@ func TestCheckRestoreDatabaseHistoryChecks(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCheckRestoreR1Guards(t *testing.T) {
+	sm := shardmap.Default()
+	oldID := testDBID(t, "019512ef-0000-7000-8000-000000000901")
+	newID := testDBID(t, "019512ef-0000-7000-8000-000000000902")
+	newHist := testHistoryFromDBID(t, newID, 1)
+	tBase := backupfmt.UnixNanos(time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC).UnixNano())
+	t1 := tBase + backupfmt.UnixNanos(time.Second)
+	t2 := tBase + backupfmt.UnixNanos(2*time.Second)
+	tSafe := tBase + backupfmt.UnixNanos(10*time.Second)
+	tenants := sm.ActiveTenantShards()
+	if len(tenants) == 0 {
+		t.Fatal("default shard map has no tenant shards")
+	}
+	tenant := tenants[0]
+
+	t.Run("archive_read_finding_propagates_C4", func(t *testing.T) {
+		objs := buildSynthArchive(t, oldID, sm, nil, tBase, tSafe)
+		// Corrupt one commit object so archive.Read reports a finding.
+		for k, v := range objs {
+			if strings.Contains(k, "/main/c/") {
+				bad := append([]byte(nil), v...)
+				bad[len(bad)-1] ^= 0xff
+				objs[k] = bad
+				break
+			}
+		}
+		fsys, dir := materializeRestored(t, buildSynthArchive(t, oldID, sm, nil, tBase, tSafe), sm, newID, backupcheck.ModeRestore{}, nil, 0)
+		f := checkcore.NewFindings(nil, nil)
+		if err := backupcheck.CheckRestore(backupcheck.Input{
+			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, NewHistory: newHist, Mode: backupcheck.ModeRestore{}, Findings: f,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(joinedViolations(f), "archive finding") {
+			t.Fatalf("violations = %q, want archive finding (C4)", joinedViolations(f))
+		}
+	})
+
+	t.Run("out_of_range_target_rejected_C5", func(t *testing.T) {
+		objs := buildSynthArchive(t, oldID, sm, nil, tBase, tSafe)
+		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{}, nil, 0)
+		f := checkcore.NewFindings(nil, nil)
+		if err := backupcheck.CheckRestore(backupcheck.Input{
+			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, Target: opt.Some(tSafe + 1), NewHistory: newHist, Mode: backupcheck.ModeRestore{}, Findings: f,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(joinedViolations(f), "outside [") {
+			t.Fatalf("violations = %q, want outside [TMin, TSafe] range error (C5)", joinedViolations(f))
+		}
+	})
+
+	// The tenant entry refers to Global LSN 3, which lies past a hole in a
+	// later commit that is not restorable. Only the replay of the checker can
+	// see that the floor crosses the hole.
+	t.Run("wal_lsn_gap_detected_C1", func(t *testing.T) {
+		g1 := logentry.Entry{LSN: 1, LeaderTime: time.Unix(0, int64(t1)).UTC(), Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte{0x01, 'a'}, Value: []byte("1")}}}
+		te1 := logentry.Entry{LSN: 1, LeaderTime: time.Unix(0, int64(t1)).UTC(), RefLSN: opt.Some(logentry.LSN(3)), Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte{0x01, 't'}, Value: []byte("x")}}}
+		b, hist, cid, state := buildSynthArchiveBuilder(t, oldID, sm, nil, nil, map[ids.ShardID][]struct {
+			meta  backupfmt.WalEntryMeta
+			entry logentry.Entry
+		}{
+			shardmap.GlobalID: {{meta: backupfmt.WalEntryMeta{LSN: 1, Time: t1}, entry: g1}},
+			tenant:            {{meta: backupfmt.WalEntryMeta{LSN: 1, Time: t1, RefLSN: opt.Some(logentry.LSN(3))}, entry: te1}},
+		}, tBase, tSafe)
+		late := tSafe + 1
+		g3 := logentry.Entry{LSN: 3, LeaderTime: time.Unix(0, int64(late)).UTC(), Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte{0x01, 'c'}, Value: []byte("3")}}}
+		enc, err := logentry.EncodeEntry(g3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		frames, err := archivetest.EncodeWALFrames([]archivetest.WALFrameSpec{{Meta: backupfmt.WalEntryMeta{LSN: 3, Time: late}, Entry: enc}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ends := make([]backupfmt.ShardEnd, 0, len(state.Bases))
+		for _, sb := range state.Bases {
+			end := sb.CheckpointLSN
+			switch sb.ShardID {
+			case shardmap.GlobalID:
+				end = 3
+			case tenant:
+				end = 1
+			}
+			ends = append(ends, backupfmt.ShardEnd{ShardID: sb.ShardID, LSN: end})
+		}
+		if _, _, err := b.PutCommit(hist, backupfmt.Commit{
+			Place:            backupfmt.Place{History: 1, Seq: 2},
+			PreviousCommitID: opt.Some(cid),
+			BootSeq:          1,
+			CutTime:          late,
+			Ends:             ends,
+			WAL:              []backupfmt.CommitWAL{{ShardID: shardmap.GlobalID, FirstLSN: 3, LastLSN: 3, Payload: backupfmt.InlineWAL{Frames: frames}}},
+			Bases:            backupfmt.BasesAt{Seq: 1},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		objs := b.Objects()
+		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{}, nil, 0)
+		f := checkcore.NewFindings(nil, nil)
+		if err := backupcheck.CheckRestore(backupcheck.Input{
+			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, NewHistory: newHist, Mode: backupcheck.ModeRestore{}, Findings: f,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if want := `shard "global" WAL gap: got LSN 3, want 2`; !strings.Contains(joinedViolations(f), want) {
+			t.Fatalf("violations = %q, want %q (C1)", joinedViolations(f), want)
+		}
+	})
+
+	t.Run("ref_lsn_floor_enforced_C2", func(t *testing.T) {
+		g1 := logentry.Entry{LSN: 1, LeaderTime: time.Unix(0, int64(t1)).UTC(), Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte{0x01, 'a'}, Value: []byte("1")}}}
+		g2 := logentry.Entry{LSN: 2, LeaderTime: time.Unix(0, int64(tSafe)).UTC(), Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte{0x01, 'b'}, Value: []byte("2")}}}
+		te1 := logentry.Entry{LSN: 1, LeaderTime: time.Unix(0, int64(t1)).UTC(), RefLSN: opt.Some(logentry.LSN(2)), Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte{0x01, 't'}, Value: []byte("x")}}}
+		objs := buildSynthArchiveWith(t, oldID, sm, nil, nil, map[ids.ShardID][]struct {
+			meta  backupfmt.WalEntryMeta
+			entry logentry.Entry
+		}{
+			shardmap.GlobalID: {
+				{meta: backupfmt.WalEntryMeta{LSN: 1, Time: t1}, entry: g1},
+				{meta: backupfmt.WalEntryMeta{LSN: 2, Time: tSafe}, entry: g2},
+			},
+			tenant: {{meta: backupfmt.WalEntryMeta{LSN: 1, Time: t1, RefLSN: opt.Some(logentry.LSN(2))}, entry: te1}},
+		}, tBase, tSafe)
+		applyEntries := func(_ vfs.FS, _ string, sid ids.ShardID, m *statemachine.Machine) {
+			var list []logentry.Entry
+			switch sid {
+			case shardmap.GlobalID:
+				list = []logentry.Entry{g1, g2}
+			case tenant:
+				list = []logentry.Entry{te1}
+			}
+			for _, e := range list {
+				raw, err := logentry.EncodeEntry(e)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := m.Apply(e.LSN, raw); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{}, applyEntries, 0)
+		// Force target t2 (between t1 and tSafe): Global LSN 2 is after t2 yet required by tenant RefLSN=2,
+		// so enforcing the ref_lsn floor produces zero violations (and dropping it fails OP-2).
+		f := checkcore.NewFindings(nil, nil)
+		if err := backupcheck.CheckRestore(backupcheck.Input{
+			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, Target: opt.Some(t2), NewHistory: newHist, Mode: backupcheck.ModeRestore{}, Findings: f,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if vs := f.Violations(); len(vs) != 0 {
+			t.Fatalf("unexpected OP-2 violations when ref_lsn floor requires Global LSN 2 at t2: %+v", vs)
+		}
+	})
+
+	// A takeover cut the first history at t1, so a later target before the
+	// first commit of the successor restores only what was written by t1,
+	// although the parent commit holds an entry at tSafe.
+	t.Run("target_clamped_to_takeover_cut_C8", func(t *testing.T) {
+		g1 := logentry.Entry{LSN: 1, LeaderTime: time.Unix(0, int64(t1)).UTC(), Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte{0x01, 'a'}, Value: []byte("early")}}}
+		g2 := logentry.Entry{LSN: 2, LeaderTime: time.Unix(0, int64(tSafe)).UTC(), Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte{0x01, 'b'}, Value: []byte("late")}}}
+		b, hist, cid, state := buildSynthArchiveBuilder(t, oldID, sm, nil, nil, map[ids.ShardID][]struct {
+			meta  backupfmt.WalEntryMeta
+			entry logentry.Entry
+		}{
+			shardmap.GlobalID: {
+				{meta: backupfmt.WalEntryMeta{LSN: 1, Time: t1}, entry: g1},
+				{meta: backupfmt.WalEntryMeta{LSN: 2, Time: tSafe}, entry: g2},
+			},
+		}, tBase, tSafe)
+		target, childCut := tSafe+1, tSafe+2
+		histID, err := archivetest.MakeHistoryID(2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		child, err := b.StartHistory(2, 2, histID, opt.Some(backupfmt.Cut{History: hist, Seq: 1, CommitID: cid, ToTime: t1}), opt.None[backupfmt.Floor](), childCut)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ends := make([]backupfmt.ShardEnd, 0, len(state.Bases))
+		for _, sb := range state.Bases {
+			ends = append(ends, backupfmt.ShardEnd{ShardID: sb.ShardID, LSN: sb.CheckpointLSN})
+		}
+		if _, _, err := b.PutCommit(child, backupfmt.Commit{
+			Place:      backupfmt.Place{History: 2, Seq: 1},
+			BootSeq:    1,
+			CutTime:    childCut,
+			Restorable: true,
+			Ends:       ends,
+			Bases:      backupfmt.NewBases{State: state},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		objs := b.Objects()
+
+		check := func(applied ...logentry.Entry) []string {
+			apply := func(_ vfs.FS, _ string, sid ids.ShardID, m *statemachine.Machine) {
+				if sid != shardmap.GlobalID {
+					return
+				}
+				for _, e := range applied {
+					raw, err := logentry.EncodeEntry(e)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := m.Apply(e.LSN, raw); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{}, apply, 0)
+			f := checkcore.NewFindings(nil, nil)
+			if err := backupcheck.CheckRestore(backupcheck.Input{
+				ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, Target: opt.Some(target), NewHistory: newHist, Mode: backupcheck.ModeRestore{}, Findings: f,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, v := range f.Violations() {
+				got = append(got, fmt.Sprint(v))
+			}
+			return got
+		}
+		if vs := check(g1); len(vs) != 0 {
+			t.Fatalf("violations for the state at the takeover cut = %q, want none (C8)", vs)
+		}
+		if vs := check(g1, g2); len(vs) == 0 {
+			t.Fatal("CheckRestore accepted an entry past the takeover cut (C8)")
+		}
+	})
 }

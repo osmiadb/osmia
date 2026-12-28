@@ -1,159 +1,128 @@
-// Package backup ships shard WAL segments, watermarks, and content-addressed
-// base checkpoints to one objstore.Store destination and deletes objects that
-// no restore point inside retention can use.
+// Package backup ships shard WAL, base checkpoints, and retention decisions
+// to one objstore.Store destination through a ledger of immutable log items
+// and commits, and restores or clones databases from them.
 //
 // # State ownership and locking
 //
-// Shipper owns all mutable shipping state under mu: per-shard shipped LSNs,
-// recovered base checkpoint LSNs, base generation counters, last base wall and
-// monotonic cut and upload end timestamps and live byte counts, WAL bytes since the last base,
-// per-shard high timestamps, last completed send timestamps, the ref-counted
-// in-flight object hash set, the active GC reference set, the sealed marker
-// state, and per-subsystem failure state. mu is never held across store I/O,
-// host calls, logging, or test hooks.
+// internal/backup/internal/ledger owns the destination log, the commit chain,
+// the local record in the data directory (<data-dir>/backup-state), the proof
+// of commits, and History.Search (the sole mapping from a timestamp to a
+// commit).
+//
+// Shipper decides when a WAL pass, a base upload, and a retention run execute
+// and what each one sends. Shipper is the sole caller that releases local
+// CommitLog WAL via Host.MarkShipped, and it does so only for a commit proved
+// by a Look begun after the commit was made.
 //
 // A single background.Maintenance task named "backup" is the sole caller of
-// upload, recovery, and GC steps. Stats, VerifyMarkerAtBoot, and Close may
-// execute concurrently and synchronize through mu.
+// Step. Fields before mu belong exclusively to that task. Stats,
+// VerifyDestinationAtBoot, Start, and Close synchronize through mu, which is
+// never held across store I/O, host calls, logging, or test hooks.
 //
-// # Marker state machine
+// # Commits, cuts, and bases
 //
-// The marker state is a sealed set of three types:
-//   - markerUnverified: the destination marker has not yet been confirmed to
-//     belong to this database and enforce conditional create (If-None-Match:
-//     *). Nothing is uploaded or deleted until verification succeeds,
-//     including a self-probe when an own-DB marker already exists.
-//   - markerVerified: the destination marker matches this database ID and
-//     passed the conditional-create self-probe. Recovery runs once before any
-//     upload or deletion.
-//   - markerForeignHalted: the marker holds another database's ID.
-//     backup_destination_in_use is logged once and the task stays idle without
-//     sending or deleting anything.
+//   - Each WAL pass obtains one closed cut time across all shards from
+//     Host.CloseCut and includes every entry up to that cut and none after it.
+//     Small WAL payloads (up to 256 KiB total per commit) are stored inline in
+//     the commit; larger payloads are written as external objects named with
+//     commit sequence, boot sequence, object counter, and hash prefix.
+//   - A base checkpoint enters a commit's BaseState only after the preceding
+//     commit's cut time has reached the base's cut time and its end LSN has
+//     reached the base's checkpoint LSN.
+//   - A local WAL gap marks subsequent commits unrestorable until every shard
+//     with a gap has a base covering past the gap in the state; the commit that
+//     transitions Restorable back to true has a strictly later cut time than
+//     the commit before it. Entering and leaving a gap emit
+//     backup_unrestorable_started and backup_unrestorable_recovered once each.
+//   - Without new entries, a keepalive commit runs once a minute (advancing
+//     only the cut time) so backup_restorable_to stays current and a copy
+//     started after that commit is refused.
+//   - Lag counts from the last restorable commit made (and stays near zero
+//     while idle only when the latest restorable commit is also proved).
+//     Unshipped WAL bytes still count until Look proves the commit and releases
+//     local WAL.
+//
+// # Base uploads and file reuse
+//
+//   - A base is triggered when WAL bytes since the previous base exceed
+//     max(lastLiveBytes, 4 MiB) after the 5-minute upload-end cooldown, when
+//     156 hours have passed since the previous base's wall or monotonic cut
+//     time, when the shard has no base yet, or when the shard has a WAL gap.
+//   - A base reuses file object keys only from the immediately preceding
+//     state's base of the same shard, so file lifetimes stay contiguous and
+//     one manifest per shard suffices for retention. Re-uploaded content gets
+//     a new object key carrying boot sequence and object counter.
+//   - Each file from a HeldCheckpoint is read twice: Check supplies the
+//     checksums before naming and uploading, and Open withholds the last byte
+//     if bytes changed. Multipart uploads buffer the current part so retries
+//     do not re-read disk. The manifest payload, key, and walFrom are built
+//     once and reused across retries.
+//   - DISK_FULL defers queued bases and releases active holds without marking
+//     the base subsystem as failing. An upload without byte progress for 2
+//     minutes aborts and releases the hold.
+//
+// # Retention
+//
+//   - Retention runs once an hour, checking the log at round start before any
+//     listing or deletion.
+//   - Each round first handles what the previous Close item closed once at
+//     least gcGrace (1 hour) has passed since that Close item was written:
+//     commits and WAL before Floor.Closed (including WAL no commit named),
+//     base files and manifests sent before the oldest retained base manifest
+//     of their shard that the manifest does not name, and unfinished uploads
+//     under the followed DestinationID from earlier processes or abandoned
+//     attempts of this process.
+//   - Deletions wait until a commit made after listing up to 10,000 names is
+//     proved. A round with more names continues immediately without waiting
+//     another hour, and a failed round retries immediately on the next wake.
+//   - After sweeping, the round maps now - retention via History.Search
+//     (choosing the earliest commit of equal cut when falling back to the last
+//     restorable commit before the edge), computes the earliest WAL commit
+//     needed by that commit's bases and its OldestTime, and calls ledger.Close
+//     even when no place moves. A Close item accepted from another writer with
+//     a different retention emits backup_closed_with_different_retention.
+//
+// # Boot verification, permanent halts, and clock reads
+//
+//   - VerifyDestinationAtBoot rejects incompatible formats, foreign databases,
+//     other branches, history conflicts, missing confirmed logs/commits, and
+//     destinations lacking conditional create with DestinationError (exit code
+//     3). When the destination is unreachable at boot, an existing database
+//     starts and checks on first contact.
+//   - A refusal encountered after boot permanently halts shipping and
+//     retention (recording backup_halt_reason and emitting
+//     backup_history_conflict, backup_destination_missing, or
+//     backup_destination_in_use) while continuing Look every 5 seconds and
+//     keeping the service running.
+//   - Shipper.now is the sole function reading the wall clock and monotonic
+//     clock in Shipper.
 //
 // # WAL segment payload format
 //
-// Each shards/<id>/wal/<first>-<last>.wal object is wrapped in the backupfmt
-// envelope (32-byte header + payload + 4-byte trailing CRC-32C). The payload
-// is a sequence of length-prefixed, CRC-32C-checked frames:
+// Inline and external WAL payloads hold a sequence of length-prefixed,
+// CRC-32C-checked frames:
 //
 //	metaLen(uint32le) | metaBytes(WalEntryMeta) |
 //	entryLen(uint32le) | entryBytes(raw logentry) |
 //	crc32c(uint32le over preceding frame bytes)
 //
-// # Check of the content of the files
-//
-// An object or a stream never holds a file whose bytes are not the bytes that
-// the name of the file stands for. A base upload and an online clone read each
-// file that they send from a HeldCheckpoint twice. HeldCheckpoint.Check reads
-// it first, and gives the checksums that name the object and that go into
-// manifest.pb and CloneShardBegin. The reader of HeldCheckpoint.Open reads it
-// for the send, and withholds the last byte when the bytes changed after
-// Check, so that a changed file never becomes a whole object. A part of an
-// object that the destination did not take is sent again from memory. Restore,
-// CloneRemote, and CloneLocal (through TakeSnapshot) check each file with
-// statemachine.CheckFile, whether or not its sender did.
-//
-// # Upload and GC safety invariant
-//
-// Uploads and GC run in the same single task, and both cooperate through
-// inFlightHashes and gcActiveRefs:
-//   - A base upload adds each file's SHA-256 digest to inFlightHashes before
-//     checking object existence on the destination.
-//   - When a base writes manifest.pb, it adds every referenced digest into the
-//     active GC pass's gcActiveRefs before removing the digests from
-//     inFlightHashes.
-//   - If a base is abandoned after attempting Put(manifest.pb), any active GC
-//     pass is reset and gcDue is set so GC re-lists manifests before sweeping.
-//   - If a base is abandoned before attempting Put(manifest.pb), it removes its
-//     digests from inFlightHashes without adding them to gcActiveRefs.
-//   - If AbortIncomplete fails during abandonBase, gcDue is set so GC sweeps
-//     this database's orphaned incomplete uploads under "shards/", its own
-//     watermarks key, and marker.
-//   - Before deleting any object, GC checks both gcActiveRefs and
-//     inFlightHashes and verifies envelope.DatabaseID via GetRange(0, 32).
-//   - An unreadable or corrupt manifest stops GC deletions and recovery with an
-//     error; only a cleanly decoded manifest with a foreign DatabaseID is
-//     skipped.
-//   - After a restart, GC skips sweeping shards/<s>/objects/ until the shard's
-//     first base trigger check or pending base attempt finishes, so already
-//     uploaded objects are reused.
-//
-// # Decisions from the names on the destination
-//
-// The package drops local WAL, reuses objects in a base, and deletes objects
-// and manifests because of the names that the destination shows, or does not
-// show. An objstore.Store gives only answers that a loss of power does not
-// change, so no caller here syncs a directory or checks an object again. A
-// restore decides nothing about the destination, and takes the weaker
-// objstore.Reader, which the Shipper cannot take.
-//
-// # Failure reporting and DISK_FULL
-//
-// Destination failure state is tracked per subsystem (marker, recovery, WAL,
-// base, GC). backup_failing is emitted once when any subsystem enters failure,
-// and backup_recovered is emitted only when all subsystems are healthy.
-// DISK_FULL defers queued base checkpoints and aborts active base holds
-// without marking the base subsystem as failing, allowing WAL shipping and GC
-// to proceed.
-//
-// # Loop invariants
-//
-//   - WAL pass: potential is target[s] - shippedLSN[s] with target[s] fixed at
-//     pass start; each step writes at most one WAL object of at most 8 MiB of
-//     frames (or one larger frame alone), split at any pending recovered base
-//     LSN or active base cutLSN; WAL ships even before a shard's first base
-//     completes; later commits belong to the next pass.
-//   - Base upload: potential is unconfirmed held files then unsent bytes of
-//     the current file; each file progresses through the sealed baseFilePhase
-//     variants; each step transfers at most one part (8 MiB, or ceil(size /
-//     10,000) if larger); the 156h periodic cadence is measured from the wall
-//     and monotonic cut time, and the 5m cooldown from the wall and monotonic
-//     time at which the upload ended, so that retention GC has its turn however
-//     long an upload takes; manifest.CutTime stores the checkpoint's
-//     LeaderTime, or the cut time when the checkpoint has no entry; after a
-//     restart both are measured from manifest.CutTime.
-//   - Retention GC: list calls use ListPage and ListIncompletePage with page
-//     size <= 1,000 and key-based cursors that only advance; each step fetches
-//     one page, reads one manifest, deletes one candidate, or aborts one
-//     orphaned incomplete upload belonging to this database's shards, its own
-//     watermarks key, or marker. gcDue is cleared when a pass starts (not when
-//     it completes) and restored when Step discards a failed pass, so a base
-//     completing or abandoning mid-pass schedules an immediate follow-up pass.
-//   - Restart recovery: list calls use ListPage and ListIncompletePage (under
-//     "shards/", this database's watermarks key, and marker only) with page
-//     size <= 1,000 and advancing cursors; manifest and abort indices advance
-//     only on success or ErrNotFound; shippedLSN starts at the oldest retained
-//     base (or 0) and advances contiguously, jumping to a newer retained base's
-//     contiguous WAL end LSN only on ErrRangeReclaimed.
-//
 // # Offline reading, restore, and pre-start fixup
 //
-// OpenSnapshotReader scans a destination read-only (watermarks before shards,
-// with bounded re-scans on concurrent objstore.ErrNotFound) without mutating
-// identity or touching any data directory, enforces supported envelope and
-// manifest versions, rejects mixed DatabaseID values with each database's
-// [TMin, TSafe) window, and reconstructs the active shard set from Meta's
-// shard_map history per contiguous run of each base checkpoint.
+// OpenSnapshotReader opens the destination read-only without writing to it,
+// distinguishing empty destinations, old-format destinations, and histories
+// with no restorable commit yet. RestoreWindow is the closed interval
+// [TMin, TSafe], where TMin comes from Floor.OldestTime (or History.OldestTime
+// before any Close). Explicit targets are compared against [TMin, TSafe]
+// before calling History.Search.
 //
 // Restore stages files strictly through a vfs.OpenRoot handle inside a sibling
 // .osmia-restore-<hex> directory (syncing newly created ancestor directories),
-// replays tenant shards <= target, Global >= maxRefLSN, and Meta >= (maxCatVer,
-// maxShardMapEpoch) while checking WAL continuity strictly from each selected
-// base up to the shard's cut LSN and verifying frame LSNs against segment keys,
-// applies the sealed FixupMode (FixupRestore, FixupRestoreQuiesced, or
-// FixupClone) via ApplyPreStartFixup in two passes: it reads Meta's 0x08
-// descriptors and LeaderTime, reconciles Data-Shard active_dml_job (0x2a)
-// records first (killing jobs referencing missing tables or surviving Meta
-// DMLReservations while preserving 0x2b subkey 0x03, and pausing surviving
-// RUNNING/FAILED jobs), and
-// then writes one Meta entry that pauses unfinished 0x06 jobs (RUNNING DDL/DML
-// and FAILED DML), updates matching 0x08 PendingDDL and DMLReservation headers,
-// kills cross-tenant DML jobs missing a table (excluding their cleared
-// reservations from the Data-Shard kill check), and reconciles table_job_lease
-// (0x29) to surviving 0x2a jobs so startup catalog sync distributes paused
-// descriptors before job workers start), seeds CommitLog from post-fixup
-// AppliedLSN values, and publishes by atomic Rename plus durable parent
-// SyncDir, removing staging (and dataDir if parent SyncDir fails) on error.
+// replays tenant shards <= cutTime, Global >= maxRefLSN, and Meta >= (maxCatVer,
+// maxShardMapEpoch) while verifying WAL continuity and frame LSNs, applies
+// FixupRestore or FixupRestoreQuiesced via ApplyPreStartFixup in two passes,
+// seeds CommitLog from post-fixup AppliedLSN values, and publishes by atomic
+// Rename plus durable parent SyncDir, removing staging (and dataDir if parent
+// SyncDir fails) on error.
 //
 // # Online and offline clone
 //

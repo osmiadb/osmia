@@ -32,7 +32,7 @@ func TestBackupJobsRestoreAndClone(t *testing.T) {
 	for i := int64(1); i <= 4; i++ {
 		cl.batch(t, sqlStep("INSERT INTO jobs_t (id, k, pad) VALUES ($p1, $p2, $p3)", int64Value(i), int64Value(i*10), stringValue(pad)))
 	}
-	waitAllBasesPresent(t, bdir, 10)
+	waitBackupReady(t, cl)
 
 	control := func(c *client, sql string) (*osmiav1.ControlJobResponse, outcome) {
 		t.Helper()
@@ -87,7 +87,7 @@ func TestBackupJobsRestoreAndClone(t *testing.T) {
 
 	// Ensure the backup archive contains the StartJob entry and chunk 1 commit.
 	clk.step(2 * time.Second)
-	waitShippedPast(t, bdir, t0.Add(3*time.Second))
+	waitRestorablePast(t, cl, t0.Add(3*time.Second))
 
 	cloneDir := filepath.Join(t.TempDir(), "clone")
 	cr := runCLI(t, []string{"clone", "--from", s.addr, "--data-dir", cloneDir}, nil, "")

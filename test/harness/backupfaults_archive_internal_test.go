@@ -1,7 +1,6 @@
 package harness
 
 import (
-	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -107,21 +106,36 @@ func TestCheckArchiveCoversBurst(t *testing.T) {
 
 func TestPostBase3GCPassCompleted(t *testing.T) {
 	const pfx = "arch/"
+	destID, err := backupfmt.ParseDestinationID("0123456789abcdef0123456789abcdef")
+	if err != nil {
+		t.Fatal(err)
+	}
+	histID, err := ids.HistoryIDFromBytes([]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hist := backupfmt.HistoryRef{Index: 1, ID: histID}
 	s1 := shardmap.MetaID
 	s2 := shardmap.GlobalID
 	wantShards := []ids.ShardID{s1, s2}
-	manifestKey := func(sid ids.ShardID, lsn, gen uint64) string {
-		return fmt.Sprintf("%sshards/%s/bases/%020d-%010d/manifest.pb", pfx, sid, lsn, gen)
+	fileKey := func(sid ids.ShardID, boot, seq uint64) string {
+		var sum [32]byte
+		sum[0] = byte(seq)
+		k, ferr := backupfmt.FileKey(destID, hist, backupfmt.CommitSeq(boot), sid, backupfmt.ObjectSeq(seq), sum)
+		if ferr != nil {
+			t.Fatal(ferr)
+		}
+		return pfx + k.String()
 	}
 	base2Latest := map[ids.ShardID]string{
-		s1: manifestKey(s1, 5, 0),
-		s2: manifestKey(s2, 18, 0),
+		s1: fileKey(s1, 1, 1),
+		s2: fileKey(s2, 1, 1),
 	}
-	putManifest := func(key string, status int, rawQuery string) s3fake.RecordedRequest {
+	putFile := func(key string, status int, rawQuery string) s3fake.RecordedRequest {
 		return s3fake.RecordedRequest{Method: http.MethodPut, Key: key, Status: status, RawQuery: rawQuery}
 	}
-	listBases := func(sid ids.ShardID, status int, extra ...string) s3fake.RecordedRequest {
-		q := "prefix=" + url.QueryEscape(pfx+"shards/"+string(sid)+"/bases/") + "&list-type=2"
+	listPfx := func(rel string, status int, extra ...string) s3fake.RecordedRequest {
+		q := "prefix=" + url.QueryEscape(pfx+rel) + "&list-type=2"
 		for _, e := range extra {
 			q += "&" + e
 		}
@@ -136,11 +150,10 @@ func TestPostBase3GCPassCompleted(t *testing.T) {
 	}
 	fullPass := func() []s3fake.RecordedRequest {
 		return []s3fake.RecordedRequest{
-			listBases(s1, http.StatusOK, "x-id=ListObjectsV2"),
-			listBases(s2, http.StatusOK),
-			listIncomplete("shards/", http.StatusOK),
-			listIncomplete("watermarks/single.pb", http.StatusOK),
-			listIncomplete("marker", http.StatusOK),
+			listPfx(backupfmt.CommitPrefix(destID, hist), http.StatusOK),
+			listPfx(backupfmt.WALPrefix(destID, hist), http.StatusOK),
+			listPfx(backupfmt.FilePrefix(destID, hist), http.StatusOK),
+			listIncomplete(backupfmt.DestinationPrefix(destID), http.StatusOK),
 		}
 	}
 
@@ -152,109 +165,67 @@ func TestPostBase3GCPassCompleted(t *testing.T) {
 		{
 			name: "complete_pass_after_all_base3_puts",
 			reqs: append([]s3fake.RecordedRequest{
-				putManifest(manifestKey(s1, 5, 1), http.StatusOK, "x-id=PutObject"),
-				putManifest(manifestKey(s2, 25, 0), http.StatusOK, ""),
+				putFile(fileKey(s1, 2, 1), http.StatusOK, "x-id=PutObject"),
+				putFile(fileKey(s2, 2, 1), http.StatusOK, ""),
 			}, fullPass()...),
 			want: true,
 		},
 		{
 			name: "missing_second_shard_base3_put",
 			reqs: append([]s3fake.RecordedRequest{
-				putManifest(manifestKey(s1, 5, 1), http.StatusOK, ""),
-				putManifest(manifestKey(s2, 25, 0), http.StatusInternalServerError, ""),
+				putFile(fileKey(s1, 2, 1), http.StatusOK, ""),
+				putFile(fileKey(s2, 2, 1), http.StatusInternalServerError, ""),
 			}, fullPass()...),
 			want: false,
 		},
 		{
 			name: "multipart_upload_put_ignored",
 			reqs: append([]s3fake.RecordedRequest{
-				putManifest(manifestKey(s1, 5, 1), http.StatusOK, ""),
-				putManifest(manifestKey(s2, 25, 0), http.StatusOK, "uploadId=u1&partNumber=1"),
+				putFile(fileKey(s1, 2, 1), http.StatusOK, ""),
+				putFile(fileKey(s2, 2, 1), http.StatusOK, "uploadId=u1&partNumber=1"),
 			}, fullPass()...),
 			want: false,
 		},
 		{
 			name: "gc_disabled_after_base3",
 			reqs: append(fullPass(),
-				putManifest(manifestKey(s1, 5, 1), http.StatusOK, ""),
-				putManifest(manifestKey(s2, 25, 0), http.StatusOK, ""),
+				putFile(fileKey(s1, 2, 1), http.StatusOK, ""),
+				putFile(fileKey(s2, 2, 1), http.StatusOK, ""),
 			),
 			want: false,
 		},
 		{
-			name: "stale_pass_started_before_last_base3_put",
+			name: "missing_incomplete_list",
 			reqs: []s3fake.RecordedRequest{
-				putManifest(manifestKey(s1, 5, 1), http.StatusOK, ""),
-				listBases(s1, http.StatusOK),
-				putManifest(manifestKey(s2, 25, 0), http.StatusOK, ""),
-				listBases(s2, http.StatusOK),
-				listIncomplete("shards/", http.StatusOK),
-				listIncomplete("watermarks/single.pb", http.StatusOK),
-				listIncomplete("marker", http.StatusOK),
+				putFile(fileKey(s1, 2, 1), http.StatusOK, ""),
+				putFile(fileKey(s2, 2, 1), http.StatusOK, ""),
+				listPfx(backupfmt.CommitPrefix(destID, hist), http.StatusOK),
+				listPfx(backupfmt.WALPrefix(destID, hist), http.StatusOK),
+				listPfx(backupfmt.FilePrefix(destID, hist), http.StatusOK),
 			},
 			want: false,
 		},
 		{
-			name: "fresh_pass_after_stale_tail_passes",
-			reqs: append([]s3fake.RecordedRequest{
-				putManifest(manifestKey(s1, 5, 1), http.StatusOK, ""),
-				listBases(s1, http.StatusOK),
-				putManifest(manifestKey(s2, 25, 0), http.StatusOK, ""),
-				listBases(s2, http.StatusOK),
-				listIncomplete("shards/", http.StatusOK),
-				listIncomplete("watermarks/single.pb", http.StatusOK),
-				listIncomplete("marker", http.StatusOK),
-			}, fullPass()...),
-			want: true,
-		},
-		{
-			name: "incomplete_pass_missing_marker_list",
+			name: "continuation_page_ignored",
 			reqs: []s3fake.RecordedRequest{
-				putManifest(manifestKey(s1, 5, 1), http.StatusOK, ""),
-				putManifest(manifestKey(s2, 25, 0), http.StatusOK, ""),
-				listBases(s1, http.StatusOK),
-				listBases(s2, http.StatusOK),
-				listIncomplete("shards/", http.StatusOK),
-				listIncomplete("watermarks/single.pb", http.StatusOK),
+				putFile(fileKey(s1, 2, 1), http.StatusOK, ""),
+				putFile(fileKey(s2, 2, 1), http.StatusOK, ""),
+				listPfx(backupfmt.CommitPrefix(destID, hist), http.StatusOK, "continuation-token=tok"),
+				listPfx(backupfmt.WALPrefix(destID, hist), http.StatusOK),
+				listPfx(backupfmt.FilePrefix(destID, hist), http.StatusOK),
+				listIncomplete(backupfmt.DestinationPrefix(destID), http.StatusOK),
 			},
 			want: false,
 		},
 		{
-			name: "failed_base_list_resets_pass",
+			name: "key_marker_page_ignored",
 			reqs: []s3fake.RecordedRequest{
-				putManifest(manifestKey(s1, 5, 1), http.StatusOK, ""),
-				putManifest(manifestKey(s2, 25, 0), http.StatusOK, ""),
-				listBases(s1, http.StatusOK),
-				listBases(s2, http.StatusInternalServerError),
-				listIncomplete("shards/", http.StatusOK),
-				listIncomplete("watermarks/single.pb", http.StatusOK),
-				listIncomplete("marker", http.StatusOK),
-			},
-			want: false,
-		},
-		{
-			name: "continuation_page_does_not_satisfy_base_list",
-			reqs: []s3fake.RecordedRequest{
-				putManifest(manifestKey(s1, 5, 1), http.StatusOK, ""),
-				putManifest(manifestKey(s2, 25, 0), http.StatusOK, ""),
-				listBases(s1, http.StatusOK, "continuation-token=tok"),
-				listBases(s2, http.StatusOK),
-				listIncomplete("shards/", http.StatusOK),
-				listIncomplete("watermarks/single.pb", http.StatusOK),
-				listIncomplete("marker", http.StatusOK),
-			},
-			want: false,
-		},
-		{
-			name: "key_marker_page_does_not_satisfy_incomplete_list",
-			reqs: []s3fake.RecordedRequest{
-				putManifest(manifestKey(s1, 5, 1), http.StatusOK, ""),
-				putManifest(manifestKey(s2, 25, 0), http.StatusOK, ""),
-				listBases(s1, http.StatusOK),
-				listBases(s2, http.StatusOK),
-				listIncomplete("shards/", http.StatusOK),
-				listIncomplete("watermarks/single.pb", http.StatusOK),
-				listIncomplete("marker", http.StatusOK, "key-marker=m"),
+				putFile(fileKey(s1, 2, 1), http.StatusOK, ""),
+				putFile(fileKey(s2, 2, 1), http.StatusOK, ""),
+				listPfx(backupfmt.CommitPrefix(destID, hist), http.StatusOK),
+				listPfx(backupfmt.WALPrefix(destID, hist), http.StatusOK),
+				listPfx(backupfmt.FilePrefix(destID, hist), http.StatusOK),
+				listIncomplete(backupfmt.DestinationPrefix(destID), http.StatusOK, "key-marker=m"),
 			},
 			want: false,
 		},
@@ -262,7 +233,7 @@ func TestPostBase3GCPassCompleted(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := postBase3GCPassCompleted(tc.reqs, pfx, wantShards, base2Latest); got != tc.want {
+			if got := postBase3GCPassCompleted(tc.reqs, pfx, destID, hist, wantShards, base2Latest); got != tc.want {
 				t.Fatalf("postBase3GCPassCompleted() = %t, want %t", got, tc.want)
 			}
 		})

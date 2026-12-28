@@ -283,6 +283,8 @@ func faultVariants(fault string) []faultVariant {
 			{"PAUSE BACKGROUND and --quiesce with SIGKILL, overdue INFLIGHT settlement, and RESUME BACKGROUND", check.QuiesceSceneNames(), quiesceDestinationFaultRun},
 			{"an aborted online clone followed by a live concurrent clone booted quiesced with a fresh admin credential", []string{SceneCloneOnlineQuiesced}, runBackupFaultVariant(cloneOnlineQuiescedFaultRun)},
 			{"a RUNNING online DDL job with a committed chunk across an unreachable backup destination, recovery, restore, restore --quiesce, and authenticated clone", jobBackupDestinationScenes(), runBackupFaultVariant(jobBackupDestinationFaultRun)},
+			{"a copy of the data directory started next to a running server after idle keepalive", []string{SceneBackupCopyRefused}, runBackupFaultVariant(backupCopyNextToServerFaultRun)},
+			{"a data directory rolled back to an earlier snapshot on the same backup destination", []string{SceneBackupRollbackRefused}, runBackupFaultVariant(backupRollbackToSnapshotFaultRun)},
 		}
 	case FaultJWKS:
 		if !testport.Enabled {

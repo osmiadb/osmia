@@ -26,6 +26,7 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/storage/stream"
+	"github.com/osmiadb/osmia/test/harness/archive"
 	"github.com/osmiadb/osmia/test/harness/check/backupcheck"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 )
@@ -288,10 +289,26 @@ func TestCheckRestoreDMLJobsAndFalsifiability(t *testing.T) {
 		}
 	}
 
-	buildRestoredFrom := func(t *testing.T, archive map[string][]byte, mode backupcheck.FixupMode, metaExtra, globalExtra, s1Extra []logentry.Mutation) (vfs.FS, string) {
+	buildRestoredFrom := func(t *testing.T, archiveObjs map[string][]byte, mode backupcheck.FixupMode, metaExtra, globalExtra, s1Extra []logentry.Mutation) (vfs.FS, string) {
 		t.Helper()
 		fsys := vfs.NewMem()
 		dir := "/restored"
+		destOpt, findings := archive.Read(archiveObjs)
+		if len(findings) > 0 {
+			t.Fatalf("archive findings: %v", findings)
+		}
+		dest, ok := destOpt.Get()
+		if !ok {
+			t.Fatal("archive unreadable")
+		}
+		snap, ok := dest.Latest().(archive.Snapshot)
+		if !ok {
+			t.Fatalf("archive Latest() = %T, want Snapshot", dest.Latest())
+		}
+		snapByShard := map[ids.ShardID]archive.ShardSnapshot{}
+		for _, ss := range snap.Shards {
+			snapByShard[ss.ShardID] = ss
+		}
 		shards := []ids.ShardID{shardmap.MetaID, shardmap.GlobalID, s1, s2}
 		var seeds []commitlog.SeedShard
 		for _, sid := range shards {
@@ -299,27 +316,8 @@ func TestCheckRestoreDMLJobsAndFalsifiability(t *testing.T) {
 			if err := vfs.MkdirAll(fsys, sdir); err != nil {
 				t.Fatal(err)
 			}
-			var baseM backupfmt.BaseManifest
-			pfx := "shards/" + string(sid) + "/bases/"
-			for k, env := range archive {
-				if strings.HasPrefix(k, pfx) {
-					_, payloadBytes, err := backupfmt.DecodeEnvelope(env)
-					if err != nil {
-						t.Fatal(err)
-					}
-					baseM, err = backupfmt.DecodeBaseManifest(payloadBytes)
-					if err != nil {
-						t.Fatal(err)
-					}
-				}
-			}
-			for _, f := range baseM.Files {
-				objKey, _ := backupfmt.ObjectBlobKey(sid, f.SHA256)
-				_, data, err := backupfmt.DecodeEnvelope(archive[objKey.String()])
-				if err != nil {
-					t.Fatal(err)
-				}
-				full := filepath.Join(sdir, filepath.FromSlash(f.Path))
+			for _, f := range snapByShard[sid].Files {
+				full := filepath.Join(sdir, filepath.FromSlash(f.Meta.Path))
 				if err := vfs.MkdirAll(fsys, filepath.Dir(full)); err != nil {
 					t.Fatal(err)
 				}
@@ -327,7 +325,7 @@ func TestCheckRestoreDMLJobsAndFalsifiability(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := fh.Write(data); err != nil {
+				if _, err := fh.Write(f.Data); err != nil {
 					t.Fatal(err)
 				}
 				if err := fh.Close(); err != nil {

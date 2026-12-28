@@ -204,6 +204,7 @@ var registry = []Entry{
 	{Name: JWKSClearsCacheOnFailure, GoIdent: "JWKSClearsCacheOnFailure", Kind: PortDefect, Description: "A failed JWKS refresh clears the issuer's previously cached key set"},
 	{Name: BackgroundPausedIgnored, GoIdent: "BackgroundPausedIgnored", Kind: PortDefect, Description: "Autonomous background operations and transitions proceed while `background_paused` is true"},
 	{Name: BackupSkipsWALFrame, GoIdent: "BackupSkipsWALFrame", Kind: PortDefect, Description: "Backup WAL shipping omits one interior frame when a shard batch holds at least three consecutive frames"},
+	{Name: BackupReleasesWithoutProof, GoIdent: "BackupReleasesWithoutProof", Kind: PortDefect, Description: "Backup WAL shipping releases local WAL via MarkShipped right after a commit is made, without waiting for a Look begun after it to prove the commit"},
 	{Name: RestoreSkipsRefLSN, GoIdent: "RestoreSkipsRefLSN", Kind: PortDefect, Description: "Backup restore truncates Global Shard replay before maxRefLSN and skips the ref_lsn floor checks"},
 	{Name: CompletedSkipsUnderDiskFull, GoIdent: "CompletedSkipsUnderDiskFull", Kind: PortDefect, Description: "Skips writing completed_event records while free disk space is below disk_write_stop_bytes"},
 	{Name: CompletedWrongSizeBytes, GoIdent: "CompletedWrongSizeBytes", Kind: PortDefect, Description: "Overcounts each completed_event record byte size in shard and tenant metadata by one byte"},

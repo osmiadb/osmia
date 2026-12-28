@@ -43,7 +43,20 @@ metrics {
 metrics {
   name: "osmia_backup_lag_seconds"
   type: METRIC_TYPE_GAUGE
-  description: "The delay since the last send completed"
+  description: "The time since the backup destination was last known to have every commit, counted from completed backup commits"
+  nodes: METRIC_NODES_LEADER
+}
+metrics {
+  name: "osmia_backup_halted"
+  type: METRIC_TYPE_GAUGE
+  labels: "reason"
+  description: "1 if backup shipping and cleanup stopped permanently for `reason` (`history_conflict`, `destination_missing`, or `destination_in_use`), otherwise 0"
+  nodes: METRIC_NODES_LEADER
+}
+metrics {
+  name: "osmia_backup_unrestorable"
+  type: METRIC_TYPE_GAUGE
+  description: "1 if the latest backup commits are not restorable due to a local WAL gap awaiting a new base checkpoint, otherwise 0"
   nodes: METRIC_NODES_LEADER
 }
 metrics {

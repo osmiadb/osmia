@@ -23,17 +23,12 @@ import (
 )
 
 const (
-	tmpDirName        = ".tmp"
-	watermarksDirName = "watermarks"
-	shardsDirName     = "shards"
-	basesDirName      = "bases"
-	objectsDirName    = "objects"
-	walDirName        = "wal"
-	singleTmpPrefix   = "p."
-	multiTmpPrefix    = "m."
-	partFilePrefix    = "part-"
-	partHeaderSize    = sha256.Size
-	copyBufSize       = 32 << 10
+	tmpDirName      = ".tmp"
+	singleTmpPrefix = "p."
+	multiTmpPrefix  = "m."
+	partFilePrefix  = "part-"
+	partHeaderSize  = sha256.Size
+	copyBufSize     = 32 << 10
 )
 
 // fileReader reads the objects of a file:// destination.

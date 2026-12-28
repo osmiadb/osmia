@@ -409,10 +409,10 @@ func TestM33BackupRestoreAndCloneRetention(t *testing.T) {
 		t.Fatalf("PURGE TENANT FORCE %s: %v", purgeA, err)
 	}
 
-	waitAllBasesPresent(t, bdir, 10)
+	waitBackupReady(t, cl)
 	purgeDone := clk.now
-	clk.step(2 * time.Second)
-	waitShippedPast(t, bdir, purgeDone)
+	clk.step(time.Minute + time.Second)
+	waitRestorablePast(t, cl, purgeDone)
 
 	if code := s.stop(t); code != 0 {
 		t.Fatalf("source server exit = %d, want 0", code)

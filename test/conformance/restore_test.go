@@ -3,8 +3,11 @@ package conformance
 import (
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"hash/crc32"
 	"io/fs"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -14,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/testkit/procrunner"
 	"github.com/osmiadb/osmia/internal/testkit/s3fake"
 )
@@ -28,11 +33,17 @@ func copyBackupDir(t *testing.T, src, dst string) {
 		if rerr != nil {
 			return rerr
 		}
+		if d.Name() == "LOCK" && filepath.Dir(rel) == "." {
+			return nil
+		}
 		target := filepath.Join(dst, rel)
 		if d.IsDir() {
 			return os.MkdirAll(target, 0o755)
 		}
 		b, rerr := os.ReadFile(p)
+		if errors.Is(rerr, fs.ErrNotExist) {
+			return nil
+		}
 		if rerr != nil {
 			return rerr
 		}
@@ -43,92 +54,118 @@ func copyBackupDir(t *testing.T, src, dst string) {
 	}
 }
 
-func decodeWatermarkTSafe(t *testing.T, rawEnv []byte) time.Time {
+func queryNullableTimestamp(t *testing.T, cl *client, col string) (time.Time, bool) {
 	t.Helper()
-	if len(rawEnv) < 36 {
-		t.Fatalf("watermark envelope too short: %d", len(rawEnv))
+	rows := cl.queryNotRecorded(t, "", "SELECT "+col+" FROM system.server")
+	if len(rows) != 1 || len(rows[0].GetValues()) != 1 {
+		t.Fatalf("SELECT %s FROM system.server returned %+v, want 1 row x 1 col", col, rows)
 	}
-	payload := rawEnv[32 : len(rawEnv)-4]
-	var minHigh int64
-	hasMin := false
-	for len(payload) > 0 {
-		tag, n := binary.Uvarint(payload)
-		if n <= 0 {
-			t.Fatalf("bad watermark varint tag")
-		}
-		payload = payload[n:]
-		fieldNum, wireType := tag>>3, tag&0x7
-		switch wireType {
-		case 2:
-			sz, m := binary.Uvarint(payload)
-			if m <= 0 || int(sz) > len(payload)-m {
-				t.Fatalf("bad watermark len field")
-			}
-			val := payload[m : m+int(sz)]
-			payload = payload[m+int(sz):]
-			if fieldNum != 3 {
-				continue
-			}
-			var high int64
-			for len(val) > 0 {
-				ft, fn := binary.Uvarint(val)
-				if fn <= 0 {
-					t.Fatalf("bad shard watermark tag")
-				}
-				val = val[fn:]
-				fnum, fwt := ft>>3, ft&0x7
-				switch fwt {
-				case 0:
-					v, vn := binary.Uvarint(val)
-					if vn <= 0 {
-						t.Fatalf("bad shard watermark varint")
-					}
-					val = val[vn:]
-					if fnum == 3 {
-						high = int64(v)
-					}
-				case 2:
-					l, ln := binary.Uvarint(val)
-					if ln <= 0 || int(l) > len(val)-ln {
-						t.Fatalf("bad shard watermark bytes")
-					}
-					val = val[ln+int(l):]
-				default:
-					t.Fatalf("unexpected wire type %d", fwt)
-				}
-			}
-			if !hasMin || high < minHigh {
-				minHigh = high
-				hasMin = true
-			}
-		case 0:
-			_, m := binary.Uvarint(payload)
-			if m <= 0 {
-				t.Fatalf("bad varint")
-			}
-			payload = payload[m:]
-		default:
-			t.Fatalf("unexpected watermark wire type %d", wireType)
-		}
+	ts := rows[0].GetValues()[0].GetTimestampValue()
+	if ts == nil {
+		return time.Time{}, false
 	}
-	if !hasMin {
-		t.Fatal("watermark contained no shard watermarks")
-	}
-	return time.Unix(0, minHigh).UTC()
+	return ts.AsTime().UTC(), true
 }
 
-func waitShippedPast(t *testing.T, bdir string, minTS time.Time) time.Time {
+func queryNullableString(t *testing.T, cl *client, col string) (string, bool) {
 	t.Helper()
-	var got time.Time
-	eventually(t, "backup watermark advances past target", func() bool {
-		b, err := os.ReadFile(filepath.Join(bdir, "watermarks", "single.pb"))
-		if err != nil {
+	rows := cl.queryNotRecorded(t, "", "SELECT "+col+" FROM system.server")
+	if len(rows) != 1 || len(rows[0].GetValues()) != 1 {
+		t.Fatalf("SELECT %s FROM system.server returned %+v, want 1 row x 1 col", col, rows)
+	}
+	v := rows[0].GetValues()[0]
+	if _, isNull := v.GetKind().(*osmiav1.Value_Null); isNull {
+		return "", false
+	}
+	return v.GetStringValue(), true
+}
+
+func waitBackupReady(t *testing.T, cl *client) (time.Time, time.Time) {
+	t.Helper()
+	var from, to time.Time
+	eventually(t, "backup restorable window becomes non-NULL", func() bool {
+		f, fok := queryNullableTimestamp(t, cl, "backup_restorable_from")
+		r, rok := queryNullableTimestamp(t, cl, "backup_restorable_to")
+		if !fok || !rok {
 			return false
 		}
-		got = decodeWatermarkTSafe(t, b)
+		from, to = f, r
+		return true
+	})
+	return from, to
+}
+
+func waitRestorablePast(t *testing.T, cl *client, minTS time.Time) time.Time {
+	t.Helper()
+	var got time.Time
+	eventually(t, "backup_restorable_to advances past target", func() bool {
+		ts, ok := queryNullableTimestamp(t, cl, "backup_restorable_to")
+		if !ok {
+			return false
+		}
+		got = ts
 		return got.After(minTS)
 	})
 	return got
+}
+
+// stepUntilErased advances clk until no backup object holds any of canaries,
+// and fails t when one still does at deadline. The clock moves only after the
+// server has finished the work of the previous step, so that a slow machine
+// cannot use up the time to the deadline before the server acts in it.
+func stepUntilErased(t *testing.T, cl *client, clk *outboxClock, deadline time.Time, canaries [][]byte, list func() map[string][]byte) {
+	t.Helper()
+	const fine = 48 * time.Hour
+	for {
+		waitRestorablePast(t, cl, clk.now.Add(-time.Second))
+		var prev []string
+		lastChange := clock.Monotonic()
+		eventually(t, "backup destination settles", func() bool {
+			cur := slices.Sorted(maps.Keys(list()))
+			if !slices.Equal(cur, prev) {
+				prev, lastChange = cur, clock.Monotonic()
+				return false
+			}
+			return clock.Monotonic().Sub(lastChange) >= 200*time.Millisecond
+		})
+		hits := findByteMarkers(list(), canaries)
+		if len(hits) == 0 {
+			return
+		}
+		if !clk.now.Before(deadline) {
+			t.Fatalf("canary still present at offset=%s: %v", clk.offset(), hits)
+		}
+		if far := deadline.Add(-fine); clk.now.Before(far) {
+			clk.stepToward(12*time.Hour, far)
+		} else {
+			clk.stepToward(4*time.Hour, deadline)
+		}
+	}
+}
+
+var missingWALRange = regexp.MustCompile(`is missing WAL LSN range \[[1-9][0-9]*, [1-9][0-9]*\]`)
+
+func findBackupKeys(root string, match func(rel string) bool) []string {
+	var out []string
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		rel, rerr := filepath.Rel(root, p)
+		if rerr != nil {
+			return nil
+		}
+		rel = filepath.ToSlash(rel)
+		if strings.HasPrefix(rel, ".tmp/") {
+			return nil
+		}
+		if match(rel) {
+			out = append(out, p)
+		}
+		return nil
+	})
+	slices.Sort(out)
+	return out
 }
 
 func encodeShardMap65Proto() []byte {
@@ -164,14 +201,6 @@ func encodeShardMap65Proto() []byte {
 	return out
 }
 
-func waitAllBasesPresent(t *testing.T, bdir string, wantShards int) {
-	t.Helper()
-	eventually(t, "initial base checkpoints for all shards", func() bool {
-		files := collectBackupDirFiles(t, bdir)
-		return countManifests(files) >= wantShards
-	})
-}
-
 func querySingleString(t *testing.T, cl *client, sql string) string {
 	t.Helper()
 	rows := cl.queryNotRecorded(t, "", sql)
@@ -204,23 +233,28 @@ func TestRestorePointInTimeValidationAndQuiesce(t *testing.T) {
 	cl := newClient(t, s, entryGRPC)
 
 	cl.execDDL(t, sqlStep("CREATE TABLE items (id INT64, body STRING, PRIMARY KEY (id))"))
-	cl.batch(t, sqlStep("INSERT INTO items (id, body) VALUES (1, 'v1')"))
-	waitAllBasesPresent(t, bdir, 10)
+	waitBackupReady(t, cl)
 	clk.step(2 * time.Second)
-	tAfterV1 := waitShippedPast(t, bdir, t0)
+	cl.batch(t, sqlStep("INSERT INTO items (id, body) VALUES (1, 'v1')"))
+	afterV1 := clk.now
+	clk.step(time.Minute + 2*time.Second)
+	tAfterV1 := waitRestorablePast(t, cl, afterV1.Add(time.Minute))
 
 	clk.step(10 * time.Second)
 	cl.batch(t,
 		sqlStep("UPDATE items SET body = 'v2' WHERE id = 1"),
 		sqlStep("INSERT INTO items (id, body) VALUES (2, 'v2')"),
 	)
-	clk.step(2 * time.Second)
-	waitShippedPast(t, bdir, tAfterV1.Add(5*time.Second))
+	afterV2 := clk.now
+	clk.step(time.Minute + 2*time.Second)
+	waitRestorablePast(t, cl, afterV2.Add(time.Minute))
 
 	clk.step(10 * time.Second)
 	cl.batch(t, sqlStep("INSERT INTO items (id, body) VALUES (3, 'v3')"))
-	clk.step(2 * time.Second)
-	tSafe := waitShippedPast(t, bdir, tAfterV1.Add(15*time.Second))
+	afterV3 := clk.now
+	clk.step(time.Minute + 2*time.Second)
+	tSafe := waitRestorablePast(t, cl, afterV3.Add(time.Minute))
+	srcDBID := querySingleString(t, cl, "SELECT database_id FROM system.server")
 
 	if code := s.stop(t); code != 0 {
 		t.Fatalf("source server exit = %d, want 0", code)
@@ -283,18 +317,36 @@ func TestRestorePointInTimeValidationAndQuiesce(t *testing.T) {
 		}
 	})
 
-	// 4. T == T_safe rejected with exit 1, requested time + [T_min, T_safe), and zero bootable data.
-	t.Run("reject_t_safe", func(t *testing.T) {
+	// 4. T == T_safe is inclusive and restores cleanly; T_safe + 1us is rejected
+	// with exit 1, requested time + [T_min, T_safe], and zero bootable data.
+	t.Run("exact_t_safe_inclusive", func(t *testing.T) {
+		rdir := filepath.Join(t.TempDir(), "restored")
+		r := runCLI(t, []string{"restore", "--from", "file://" + bdir, "--to-time", tSafe.UTC().Format(time.RFC3339Nano), "--data-dir", rdir}, nil, "")
+		if r.code != 0 {
+			t.Fatalf("restore at exact T_safe exit = %d, stderr = %q", r.code, r.stderr)
+		}
+		rs, _ := startBackupServer(t, rdir, "file://"+t.TempDir(), nil, nil, false)
+		rcl := newClient(t, rs, entryGRPC)
+		if got := queryCount(t, rcl, "SELECT count(*) FROM items"); got != 3 {
+			t.Fatalf("count = %d, want 3", got)
+		}
+		if code := rs.stop(t); code != 0 {
+			t.Fatalf("restored server exit = %d, want 0", code)
+		}
+	})
+
+	t.Run("reject_after_t_safe", func(t *testing.T) {
 		parent := t.TempDir()
 		rdir := filepath.Join(parent, "restored")
-		reqStr := tSafe.UTC().Format(time.RFC3339Nano)
+		reqStr := tSafe.Add(time.Microsecond).UTC().Format(time.RFC3339Nano)
+		safeStr := tSafe.UTC().Format(time.RFC3339Nano)
 		r := runCLI(t, []string{"restore", "--from", "file://" + bdir, "--to-time", reqStr, "--data-dir", rdir}, nil, "")
 		if r.code != 1 {
 			t.Fatalf("exit = %d, want 1 (stderr=%q)", r.code, r.stderr)
 		}
-		rangeRe := regexp.MustCompile(`\[[0-9T:.+-]+Z, ` + regexp.QuoteMeta(reqStr) + `\)`)
+		rangeRe := regexp.MustCompile(`\[[0-9T:.+-]+Z, ` + regexp.QuoteMeta(safeStr) + `\]`)
 		if !strings.Contains(r.stderr, reqStr) || !rangeRe.MatchString(r.stderr) {
-			t.Fatalf("stderr = %q, want requested time %s and [T_min, %s) range", r.stderr, reqStr, reqStr)
+			t.Fatalf("stderr = %q, want requested time %s and [T_min, %s] range", r.stderr, reqStr, safeStr)
 		}
 		if entries, err := os.ReadDir(parent); err != nil || len(entries) != 0 {
 			t.Fatalf("parent leftover = %v, err = %v", entries, err)
@@ -317,51 +369,74 @@ func TestRestorePointInTimeValidationAndQuiesce(t *testing.T) {
 		}
 	})
 
-	// 6. Mixed DatabaseIDs rejected with exit 1 listing both IDs and window range.
+	// 6. Mixed DatabaseIDs rejected with exit 1 listing both IDs.
 	t.Run("reject_mixed_database_ids", func(t *testing.T) {
 		mixed := t.TempDir()
 		copyBackupDir(t, bdir, mixed)
-		origMarker, err := os.ReadFile(filepath.Join(bdir, "marker"))
-		if err != nil || len(origMarker) < 28 {
-			t.Fatalf("read source marker: len=%d err=%v", len(origMarker), err)
+		candidates := findBackupKeys(mixed, func(string) bool { return true })
+		if len(candidates) == 0 {
+			t.Fatal("no backup objects found in backup copy")
 		}
-		mb := origMarker[12:28]
-		srcDBID := fmt.Sprintf("%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
-			mb[0], mb[1], mb[2], mb[3], mb[4], mb[5], mb[6], mb[7],
-			mb[8], mb[9], mb[10], mb[11], mb[12], mb[13], mb[14], mb[15])
 		fid := foreignID()
-		foreignWM := encodeTestMarkerEnvelope(fid, t0.UnixNano())
-		if err := os.WriteFile(filepath.Join(mixed, "marker"), foreignWM, 0o600); err != nil {
+		var targetPath string
+		var bestSize int64 = -1
+		for _, p := range candidates {
+			info, err := os.Stat(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Size() > bestSize && info.Size() >= 36 {
+				bestSize = info.Size()
+				targetPath = p
+			}
+		}
+		raw, err := os.ReadFile(targetPath)
+		if err != nil || len(raw) < 36 {
+			t.Fatalf("read object %s: len=%d err=%v", targetPath, len(raw), err)
+		}
+		copy(raw[12:28], fid[:])
+		binary.LittleEndian.PutUint32(raw[28:32], crc32.Checksum(raw[0:28], crc32.MakeTable(crc32.Castagnoli)))
+		if err := os.WriteFile(targetPath, raw, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		r := runCLI(t, []string{"restore", "--from", "file://" + mixed, "--data-dir", filepath.Join(t.TempDir(), "out")}, nil, "")
 		if r.code != 1 {
 			t.Fatalf("exit = %d, want 1 (stderr=%q)", r.code, r.stderr)
 		}
-		srcRangeRe := regexp.MustCompile(regexp.QuoteMeta(srcDBID) + ` \[[0-9T:.+-]+Z, ` + regexp.QuoteMeta(tSafe.UTC().Format(time.RFC3339Nano)) + `\)`)
-		if !srcRangeRe.MatchString(r.stderr) {
-			t.Fatalf("stderr = %q, want source DB ID %s with [T_min, %s)", r.stderr, srcDBID, tSafe.UTC().Format(time.RFC3339Nano))
-		}
-		if !strings.Contains(r.stderr, "11000000-0000-4000-8000-000000000099") {
-			t.Fatalf("stderr missing foreign DB ID: %q", r.stderr)
+		if !strings.Contains(r.stderr, "11000000-0000-4000-8000-000000000099") || !strings.Contains(r.stderr, srcDBID) {
+			t.Fatalf("stderr = %q, want both %s and foreign DB ID", r.stderr, srcDBID)
 		}
 	})
 
-	// 7. Missing WAL segment (LSN gap) rejected with exit 1.
+	// 7. Missing WAL object (LSN gap) rejected with exit 1 naming the missing LSN range.
 	t.Run("reject_missing_wal_segment", func(t *testing.T) {
-		gapped := t.TempDir()
-		copyBackupDir(t, bdir, gapped)
-		walFiles, err := filepath.Glob(filepath.Join(gapped, "shards", "global", "wal", "*.wal"))
-		if err != nil || len(walFiles) == 0 {
-			t.Fatalf("expected global WAL files, got %v (err=%v)", walFiles, err)
+		walBdir := t.TempDir()
+		ws, wask := startBackupServer(t, t.TempDir(), "file://"+walBdir, nil, nil, true)
+		wclk := &outboxClock{control: func(r string) { wask(r) }, ask: wask, t0: t0, now: t0}
+		wcl := newClient(t, ws, entryGRPC)
+		wcl.execDDL(t, sqlStep("CREATE TABLE blobs (id INT64, body STRING, PRIMARY KEY (id))"))
+		waitBackupReady(t, wcl)
+		canary := "WAL-CANARY-" + strings.Repeat("Z", 300<<10)
+		wclk.step(2 * time.Second)
+		wcl.batch(t, sqlStep("INSERT INTO blobs (id, body) VALUES (1, $p1)", stringValue(canary)))
+		afterCanary := wclk.now
+		wclk.step(time.Minute + 2*time.Second)
+		waitRestorablePast(t, wcl, afterCanary.Add(time.Minute))
+		if code := ws.stop(t); code != 0 {
+			t.Fatalf("wal source stop = %d, want 0", code)
 		}
-		slices.Sort(walFiles)
-		if err := os.Remove(walFiles[len(walFiles)-1]); err != nil {
+		gapped := t.TempDir()
+		copyBackupDir(t, walBdir, gapped)
+		hits := findByteMarkers(collectBackupDirFiles(t, gapped), [][]byte{[]byte(canary)})
+		if len(hits) != 1 {
+			t.Fatalf("expected unique WAL canary object, found %v", hits)
+		}
+		if err := os.Remove(filepath.Join(gapped, filepath.FromSlash(hits[0]))); err != nil {
 			t.Fatal(err)
 		}
 		r := runCLI(t, []string{"restore", "--from", "file://" + gapped, "--data-dir", filepath.Join(t.TempDir(), "out")}, nil, "")
-		if r.code != 1 || !strings.Contains(r.stderr, "LSN") {
-			t.Fatalf("exit = %d stderr = %q, want exit 1 naming LSN gap", r.code, r.stderr)
+		if r.code != 1 || !missingWALRange.MatchString(r.stderr) {
+			t.Fatalf("exit = %d stderr = %q, want exit 1 naming the missing LSN range", r.code, r.stderr)
 		}
 	})
 
@@ -369,23 +444,45 @@ func TestRestorePointInTimeValidationAndQuiesce(t *testing.T) {
 	t.Run("reject_crc_corruption", func(t *testing.T) {
 		corrupt := t.TempDir()
 		copyBackupDir(t, bdir, corrupt)
-		walFiles, err := filepath.Glob(filepath.Join(corrupt, "shards", "global", "wal", "*.wal"))
-		if err != nil || len(walFiles) == 0 {
-			t.Fatalf("expected global WAL files, got %v (err=%v)", walFiles, err)
+		candidates := findBackupKeys(corrupt, func(string) bool { return true })
+		if len(candidates) == 0 {
+			t.Fatal("expected backup files")
 		}
-		slices.Sort(walFiles)
-		latest := walFiles[len(walFiles)-1]
-		data, err := os.ReadFile(latest)
+		var targetPath string
+		var bestSize int64 = -1
+		for _, p := range candidates {
+			info, err := os.Stat(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Size() > bestSize && info.Size() >= 36 {
+				bestSize = info.Size()
+				targetPath = p
+			}
+		}
+		data, err := os.ReadFile(targetPath)
 		if err != nil {
 			t.Fatal(err)
 		}
-		data[32] ^= 0x55
-		if err := os.WriteFile(latest, data, 0o600); err != nil {
+		data[len(data)-1] ^= 0x55
+		if err := os.WriteFile(targetPath, data, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		r := runCLI(t, []string{"restore", "--from", "file://" + corrupt, "--data-dir", filepath.Join(t.TempDir(), "out")}, nil, "")
-		if r.code != 1 || !strings.Contains(r.stderr, "byte offset") {
-			t.Fatalf("exit = %d stderr = %q, want exit 1 naming file and byte offset", r.code, r.stderr)
+		if r.code != 1 || !strings.Contains(r.stderr, "byte offset") || !strings.Contains(strings.ToLower(r.stderr), "crc") {
+			t.Fatalf("exit = %d stderr = %q, want exit 1 naming CRC corruption and byte offset", r.code, r.stderr)
+		}
+	})
+
+	// 8b. Old-format marker rejected by osmia restore with exit 1.
+	t.Run("reject_old_format_marker", func(t *testing.T) {
+		oldDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(oldDir, "marker"), encodeTestMarkerEnvelope(foreignID(), t0.UnixNano()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		r := runCLI(t, []string{"restore", "--from", "file://" + oldDir, "--data-dir", filepath.Join(t.TempDir(), "out")}, nil, "")
+		if r.code != 1 || !strings.Contains(strings.ToLower(r.stderr), "incompatible") {
+			t.Fatalf("exit = %d stderr = %q, want exit 1 reporting incompatible older format", r.code, r.stderr)
 		}
 	})
 
@@ -449,9 +546,24 @@ func TestRestore65Shards(t *testing.T) {
 		tn := fmt.Sprintf("tn-%03d", i)
 		cl.batchIn(t, tn, sqlStep("INSERT INTO items (id, body) VALUES ($p1, $p2)", int64Value(int64(i)), stringValue("val-"+tn)))
 	}
-	waitAllBasesPresent(t, bdir, 67)
-	clk.step(2 * time.Second)
-	tSafe := waitShippedPast(t, bdir, t0.Add(time.Second))
+	waitBackupReady(t, cl)
+	clk.step(time.Minute + time.Second)
+	var tSafe time.Time
+	if !procrunner.Until(20*time.Second, func() bool {
+		ts, ok := queryNullableTimestamp(t, cl, "backup_restorable_to")
+		if !ok {
+			return false
+		}
+		tSafe = ts
+		return tSafe.After(t0.Add(time.Minute))
+	}) {
+		f, fok := queryNullableTimestamp(t, cl, "backup_restorable_from")
+		to, tok := queryNullableTimestamp(t, cl, "backup_restorable_to")
+		halt, hok := queryNullableString(t, cl, "backup_halt_reason")
+		t.Fatalf("backup_restorable_to did not advance past %s: from=(%s,%t) to=(%s,%t) halt=(%q,%t) pending=%v lag=%v",
+			t0.Add(time.Minute).Format(time.RFC3339Nano), f, fok, to, tok, halt, hok,
+			gauge(t, s, "osmia_backup_pending_wal_bytes"), gauge(t, s, "osmia_backup_lag_seconds"))
+	}
 	t.Logf("65-shard backup tSafe=%s", tSafe.Format(time.RFC3339Nano))
 	if code := s.stop(t); code != 0 {
 		t.Fatalf("65-shard source exit = %d, want 0", code)
@@ -503,9 +615,9 @@ func TestRestoreScheduleAndConsumerRecovery(t *testing.T) {
 	)
 	controlled(t, cl, "PAUSE CONSUMER c_paused", true)
 	controlled(t, cl, "PAUSE SCHEDULE sc_paused", true)
-	waitAllBasesPresent(t, bdir, 10)
-	clk.step(2 * time.Second)
-	waitShippedPast(t, bdir, t0)
+	waitBackupReady(t, cl)
+	clk.step(time.Minute + time.Second)
+	waitRestorablePast(t, cl, t0)
 	if code := s.stop(t); code != 0 {
 		t.Fatalf("source server exit = %d, want 0", code)
 	}
@@ -599,36 +711,22 @@ func TestBackupErasurePreDeleteRestore(t *testing.T) {
 				sqlStep("INSERT INTO t_row (id, body) VALUES (1, $p1)", stringValue(rowCanary)),
 				sqlStep("INSERT INTO t_range (id, body) VALUES (1, $p1)", stringValue(rangeCanary)),
 			)
+			waitBackupReady(t, cl)
 			eventually(t, "backup captures pre-delete canaries", func() bool {
 				files := listAll()
-				return countManifests(files) >= 10 &&
-					len(findByteMarkers(files, [][]byte{[]byte(rowCanary)})) > 0 &&
+				return len(findByteMarkers(files, [][]byte{[]byte(rowCanary)})) > 0 &&
 					len(findByteMarkers(files, [][]byte{[]byte(rangeCanary)})) > 0
 			})
 			clk.step(2 * time.Second)
 			tPreDelete := clk.now
-			clk.step(2 * time.Second)
-			if kind == "file" {
-				waitShippedPast(t, bdir, tPreDelete)
-			} else {
-				eventually(t, "s3 watermark advances past pre-delete", func() bool {
-					raw, ok := srv.RawObject("p/watermarks/single.pb")
-					return ok && decodeWatermarkTSafe(t, raw).After(tPreDelete)
-				})
-			}
+			clk.step(time.Minute + time.Second)
+			waitRestorablePast(t, cl, tPreDelete)
 
 			// Delete single row and drop range table.
 			cl.batch(t, sqlStep("DELETE FROM t_row WHERE id = 1"))
 			cl.execDDL(t, sqlStep("DROP TABLE t_range"))
 			clk.step(2 * time.Second)
-			if kind == "file" {
-				waitShippedPast(t, bdir, tPreDelete.Add(3*time.Second))
-			} else {
-				eventually(t, "s3 watermark advances past delete", func() bool {
-					raw, ok := srv.RawObject("p/watermarks/single.pb")
-					return ok && decodeWatermarkTSafe(t, raw).After(tPreDelete.Add(3*time.Second))
-				})
-			}
+			waitRestorablePast(t, cl, tPreDelete.Add(time.Minute))
 
 			// While inside retention: restore --to-time <before-delete> recovers both canaries.
 			preDir := filepath.Join(t.TempDir(), "pre")
@@ -678,36 +776,22 @@ func TestBackupErasurePreDeleteRestore(t *testing.T) {
 					gauge(t, s, "osmia_storage_unverified_oldest_age_seconds"),
 				)
 			}
-			beforeRangeBase := latestShardManifests(listAll())
-			clk.step(clk.t0.Add(181 * time.Hour).Sub(clk.now))
-			eventually(t, "base cut after range erasure", func() bool {
-				return allShardsAdvanced(beforeRangeBase, latestShardManifests(listAll()))
-			})
-			clk.step(clk.t0.Add(216 * time.Hour).Sub(clk.now))
-			eventually(t, "range canary absent within retention + 8d", func() bool {
-				return len(findByteMarkers(listAllWithTmp(), [][]byte{[]byte(rangeCanary)})) == 0
-			})
+			// Advance in small steps past range erasure (retention + 8d = 216h)
+			// and single-row erasure (retention + 14d = 360h) so hourly GC
+			// closes and sweeps within the bound.
+			stepUntilErased(t, cl, clk, clk.t0.Add(216*time.Hour), [][]byte{[]byte(rangeCanary)}, listAllWithTmp)
+			stepUntilErased(t, cl, clk, clk.t0.Add(360*time.Hour), [][]byte{[]byte(rowCanary)}, listAllWithTmp)
 
-			beforeRowBase := latestShardManifests(listAll())
-			clk.step(clk.t0.Add(337 * time.Hour).Sub(clk.now))
-			eventually(t, "base cut after row erasure", func() bool {
-				return allShardsAdvanced(beforeRowBase, latestShardManifests(listAll()))
-			})
-			clk.step(clk.t0.Add(360 * time.Hour).Sub(clk.now))
-			eventually(t, "row canary absent within retention + 14d", func() bool {
-				return len(findByteMarkers(listAllWithTmp(), [][]byte{[]byte(rowCanary)})) == 0
-			})
-
-			// Post-bound: pre-delete timestamp is outside [T_min, T_safe) and fails exit 1.
+			// Post-bound: pre-delete timestamp is outside [T_min, T_safe] and fails exit 1.
 			postDir := filepath.Join(t.TempDir(), "post")
 			preStr := tPreDelete.UTC().Format(time.RFC3339Nano)
 			pr := runCLI(t, []string{"restore", "--from", backupURL, "--to-time", preStr, "--data-dir", postDir}, env, "")
 			if pr.code != 1 {
 				t.Fatalf("post-bound restore exit = %d, want 1 (stderr=%q)", pr.code, pr.stderr)
 			}
-			postRangeRe := regexp.MustCompile(`\[[0-9T:.+-]+Z, [0-9T:.+-]+Z\)`)
+			postRangeRe := regexp.MustCompile(`\[[0-9T:.+-]+Z, [0-9T:.+-]+Z\]`)
 			if !strings.Contains(pr.stderr, preStr) || !postRangeRe.MatchString(pr.stderr) {
-				t.Fatalf("post-bound stderr = %q, want requested time %s and [T_min, T_safe) range", pr.stderr, preStr)
+				t.Fatalf("post-bound stderr = %q, want requested time %s and [T_min, T_safe] range", pr.stderr, preStr)
 			}
 			if _, serr := os.Stat(postDir); serr == nil {
 				t.Fatalf("post-bound failed restore created %s", postDir)

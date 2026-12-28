@@ -930,7 +930,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 		return nil, err
 	}
 	if n.shipper != nil {
-		if err := n.shipper.VerifyMarkerAtBoot(ctx); err != nil {
+		if err := n.shipper.VerifyDestinationAtBoot(ctx); err != nil {
 			return nil, err
 		}
 	}

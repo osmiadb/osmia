@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -20,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/s3fake"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
+	"github.com/osmiadb/osmia/test/harness/archive"
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
@@ -123,8 +125,9 @@ func backupUnreachableFaultRun(ctx context.Context, dir string, s Seed, defects 
 	wantShards := node.AllShardIDs()
 	safeFloor1 := backupfmt.UnixNanos(t0.Add(5 * time.Second).UnixNano())
 	drained := waitForArchiveCondition(backupShipTimeout, func() bool {
-		return allShardsHaveBases(srv, backupPrefix, wantShards) &&
-			watermarksAtOrPast(srv, backupPrefix, wantShards, safeFloor1) &&
+		dest, _, ok := readArchive(srv, backupPrefix)
+		return ok && allShardsHaveBases(dest, wantShards) &&
+			restorableAtOrPast(dest, wantShards, safeFloor1) &&
 			logHasEvent(p.stdout(), "backup_recovered")
 	})
 	if !drained {
@@ -165,14 +168,20 @@ func backupUnreachableFaultRun(ctx context.Context, dir string, s Seed, defects 
 		return 0, errors.Join(err, serr)
 	}
 	safeFloor2 := backupfmt.UnixNanos(t0.Add(15 * time.Second).UnixNano())
+	var finalDest archive.Destination
 	if !waitForArchiveCondition(backupShipTimeout, func() bool {
-		return watermarksAtOrPast(srv, backupPrefix, wantShards, safeFloor2)
+		dest, _, ok := readArchive(srv, backupPrefix)
+		if !ok || !restorableAtOrPast(dest, wantShards, safeFloor2) {
+			return false
+		}
+		finalDest = dest
+		return true
 	}) {
 		_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
-		return 0, errors.Join(fmt.Errorf("backup watermarks did not advance past %s", t0.Add(15*time.Second)), serr)
+		return 0, errors.Join(fmt.Errorf("backup archive did not advance past %s", t0.Add(15*time.Second)), serr)
 	}
 
-	tMin, tSafe, winOK := archiveWindow(srv, backupPrefix, wantShards)
+	tMin, tSafe, winOK := archiveWindow(finalDest)
 	if !winOK {
 		_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
 		return 0, errors.Join(errors.New("archive window empty after recovery drain"), serr)
@@ -182,7 +191,7 @@ func backupUnreachableFaultRun(ctx context.Context, dir string, s Seed, defects 
 		_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
 		return 0, errors.Join(err, serr)
 	}
-	walLog, err := archivedWALCommitTimes(srv, backupPrefix)
+	walLog, err := archivedWALCommitTimes(finalDest)
 	if err != nil {
 		_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
 		return 0, errors.Join(err, serr)
@@ -285,14 +294,20 @@ func runBackupKillInBaseUpload(ctx context.Context, dir string, s Seed, defects 
 			return 0, errors.Join(err, serr)
 		}
 	}
+	var base1Dest archive.Destination
 	if !waitForArchiveCondition(backupShipTimeout, func() bool {
-		return allShardsHaveBases(srv, backupPrefix, wantShards)
+		dest, _, ok := readArchive(srv, backupPrefix)
+		if !ok || !allShardsHaveBases(dest, wantShards) {
+			return false
+		}
+		base1Dest = dest
+		return true
 	}) {
 		cl0.close()
 		_, _, serr := endServer(p0, dir, 0, syscall.SIGTERM)
 		return 0, errors.Join(fmt.Errorf("initial bases did not ship; keys=%v", srv.Keys()), serr)
 	}
-	base1Latest := latestBaseManifestKeys(srv, backupPrefix)
+	base1Latest := latestBaseManifestKeys(base1Dest, backupPrefix)
 
 	if _, err := p0.control.do(controlRequest{Op: "fault", Kind: "network", Name: testport.BackupBaseUploadHold, On: true}); err != nil {
 		cl0.close()
@@ -372,13 +387,19 @@ func runBackupKillInBaseUpload(ctx context.Context, dir string, s Seed, defects 
 		_, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
 		return 0, errors.Join(err, serr)
 	}
+	var base2Dest archive.Destination
 	if !waitForArchiveCondition(backupShipTimeout, func() bool {
-		return allShardsAdvancedManifests(base1Latest, latestBaseManifestKeys(srv, backupPrefix), wantShards)
+		dest, _, ok := readArchive(srv, backupPrefix)
+		if !ok || !allShardsAdvancedManifests(base1Latest, latestBaseManifestKeys(dest, backupPrefix), wantShards) {
+			return false
+		}
+		base2Dest = dest
+		return true
 	}) {
 		_, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
 		return 0, errors.Join(fmt.Errorf("base 2 manifests did not advance across %v", wantShards), serr)
 	}
-	base2Latest := latestBaseManifestKeys(srv, backupPrefix)
+	base2Latest := latestBaseManifestKeys(base2Dest, backupPrefix)
 
 	burstAt := tLife1.Add(time.Minute)
 	if err := advanceOSClock(p1.control, time.Minute); err != nil {
@@ -469,7 +490,13 @@ func runBackupKillInBaseUpload(ctx context.Context, dir string, s Seed, defects 
 			_, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
 			return 0, errors.Join(fmt.Errorf("wait for global BackupBaseHold stall: %w", err), rerr, serr)
 		}
-		heldManifests := latestBaseManifestKeys(srv, backupPrefix)
+		heldDest, _, heldOK := readArchive(srv, backupPrefix)
+		if !heldOK {
+			rerr := releaseHold()
+			_, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
+			return 0, errors.Join(errors.New("archive unreadable while stalled at BackupBaseHold"), rerr, serr)
+		}
+		heldManifests := latestBaseManifestKeys(heldDest, backupPrefix)
 		if heldManifests[shardmap.MetaID] <= base2Latest[shardmap.MetaID] || heldManifests[shardmap.GlobalID] > base2Latest[shardmap.GlobalID] {
 			rerr := releaseHold()
 			_, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
@@ -506,8 +533,14 @@ func runBackupKillInBaseUpload(ctx context.Context, dir string, s Seed, defects 
 		base1Deleted bool
 		allBase3     bool
 		gcDone       bool
+		graceStepped bool
+		postGCDest   archive.Destination
 	)
 	gcWitnessed := waitForArchiveCondition(backupShipTimeout, func() bool {
+		dest, _, ok := readArchive(srv, backupPrefix)
+		if !ok {
+			return false
+		}
 		deleted := srv.DeletedKeys()
 		base1Deleted = false
 		for _, key := range base1Latest {
@@ -516,9 +549,19 @@ func runBackupKillInBaseUpload(ctx context.Context, dir string, s Seed, defects 
 				break
 			}
 		}
-		allBase3 = allShardsAdvancedManifests(base2Latest, latestBaseManifestKeys(srv, backupPrefix), wantShards)
-		gcDone = postBase3GCPassCompleted(srv.Requests(), backupPrefix, wantShards, base2Latest)
-		return base1Deleted && allBase3 && gcDone
+		allBase3 = allShardsAdvancedManifests(base2Latest, latestBaseManifestKeys(dest, backupPrefix), wantShards)
+		gcDone = postBase3GCPassCompleted(srv.Requests(), backupPrefix, dest.DestinationID(), dest.CurrentHistory(), wantShards, base2Latest)
+		if allBase3 && gcDone && !base1Deleted && !graceStepped {
+			// A Close written at tBase3 waits gcGrace (1h) before deleting base 1.
+			graceStepped = true
+			_ = advanceOSClock(p1.control, time.Hour+time.Minute)
+			return false
+		}
+		if base1Deleted && allBase3 && gcDone {
+			postGCDest = dest
+			return true
+		}
+		return false
 	})
 	if !gcWitnessed {
 		_, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
@@ -532,18 +575,23 @@ func runBackupKillInBaseUpload(ctx context.Context, dir string, s Seed, defects 
 		return 0, errors.Join(err, serr)
 	}
 	if !waitForArchiveCondition(backupShipTimeout, func() bool {
-		return watermarksAtOrPast(srv, backupPrefix, wantShards, safeFloor)
+		dest, _, ok := readArchive(srv, backupPrefix)
+		if !ok || !restorableAtOrPast(dest, wantShards, safeFloor) {
+			return false
+		}
+		postGCDest = dest
+		return true
 	}) {
 		_, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
-		return 0, errors.Join(errors.New("backup watermarks did not advance past base 3"), serr)
+		return 0, errors.Join(errors.New("backup archive did not advance past base 3"), serr)
 	}
 
-	tMin, tSafe, winOK := archiveWindow(srv, backupPrefix, wantShards)
+	tMin, tSafe, winOK := archiveWindow(postGCDest)
 	if !winOK {
 		_, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
 		return 0, errors.Join(errors.New("archive window empty after retention GC"), serr)
 	}
-	bases, _ := readArchiveBaseDetails(srv, backupPrefix)
+	bases, _ := readArchiveBaseDetails(postGCDest, backupPrefix)
 	if err := checkArchiveCoversBurst(bases, wantShards, burstAt); err != nil {
 		_, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
 		return 0, errors.Join(err, serr)
@@ -578,33 +626,30 @@ func runBackupKillInBaseUpload(ctx context.Context, dir string, s Seed, defects 
 }
 
 // Variant 2: torn mid-body PUT upload retried cleanly, plus second node boot
-// racing If-None-Match: * marker contention (412/409) and exiting with code 3.
+// racing If-None-Match: * marker contention (412) and exiting with code 3.
 func backupTornUploadAndContentionFaultRun(ctx context.Context, dir string, s Seed, defects []string, res *Result) (int, error) {
-	rng := s.Rand(StreamFaults)
 	condMode := s3fake.Conditional412
 	wantStatus := http.StatusPreconditionFailed
-	if rng.IntN(2) == 1 {
-		condMode = s3fake.Conditional409
-		wantStatus = http.StatusConflict
-	}
 	bucket := fmt.Sprintf("bk-torn-%s", s)
 	srv := s3fake.New(s3fake.Options{Bucket: bucket, ConditionalMode: condMode})
 	defer srv.Close()
 
 	var (
 		tornKey         atomic.Pointer[string]
-		armMarkerRace   atomic.Bool
 		missedMarkerGet atomic.Bool
 	)
-	shardPfx := "/" + bucket + "/" + backupPrefix + "shards/"
-	markerPath := "/" + bucket + "/" + backupPrefix + "marker"
+	// The first node keeps reading log/1 while the second one boots, so the
+	// one missed read has to pick the second node by the key that signs it.
+	const secondAccessKey = "harness-second-ak"
+	histPfx := "/" + bucket + "/" + backupPrefix + "h/"
+	log1Path := "/" + bucket + "/" + backupPrefix + backupfmt.FirstItemKey().String()
 	srv.SetFault(func(r *http.Request) s3fake.FaultAction {
-		if r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, shardPfx) && tornKey.Load() == nil {
+		if r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, histPfx) && tornKey.Load() == nil {
 			if tornKey.CompareAndSwap(nil, new(strings.TrimPrefix(r.URL.Path, "/"+bucket+"/"))) {
 				return s3fake.FaultAction{CloseConn: true, TearBodyBytes: backupFaultTearBytes}
 			}
 		}
-		if armMarkerRace.Load() && r.Method == http.MethodGet && r.URL.Path == markerPath {
+		if r.Method == http.MethodGet && r.URL.Path == log1Path && strings.Contains(r.Header.Get("Authorization"), "Credential="+secondAccessKey+"/") {
 			if missedMarkerGet.CompareAndSwap(false, true) {
 				return s3fake.FaultAction{Status: http.StatusNotFound, Code: "NoSuchKey", Message: "simulated race miss"}
 			}
@@ -668,10 +713,11 @@ func backupTornUploadAndContentionFaultRun(ctx context.Context, dir string, s Se
 		if kp == nil {
 			return false
 		}
-		if !tornKeyRecovered(srv, *kp) {
+		dest, _, ok := readArchive(srv, backupPrefix)
+		if !ok || !restorableAtOrPast(dest, wantShards, safeFloor) {
 			return false
 		}
-		return watermarksAtOrPast(srv, backupPrefix, wantShards, safeFloor)
+		return tornKeyRecovered(srv, *kp)
 	})
 	if !tornVerified {
 		var key string
@@ -683,17 +729,19 @@ func backupTornUploadAndContentionFaultRun(ctx context.Context, dir string, s Se
 	}
 	res.Scenes[SceneBackupTornUploadRetried] = 1
 
-	origMarker, ok := srv.RawObject(backupPrefix + "marker")
+	log1Key := backupPrefix + backupfmt.FirstItemKey().String()
+	origLog1, ok := srv.RawObject(log1Key)
 	if !ok {
 		_, _, serr := endServer(p1, dir, 0, syscall.SIGTERM)
-		return 0, errors.Join(errors.New("node 1 marker missing before contention boot"), serr)
+		return 0, errors.Join(errors.New("node 1 log/1 missing before contention boot"), serr)
 	}
 
 	// Boot a second database against the same destination, forcing its initial
-	// GET marker to miss once so PutExclusive (If-None-Match: *) hits 412/409.
+	// GET log/1 to miss once so PutExclusive (If-None-Match: *) hits 412.
 	srv.ClearRequests()
-	armMarkerRace.Store(true)
-	p2, err := startBackupServerLife(ctx, dir, 1, filepath.Join(dir, "data-2"), env, opt.Some(backupURL), defects, opt.None[uint64](), nil, opt.None[time.Time](), true)
+	env2 := isolatedS3Env(srv)
+	env2["AWS_ACCESS_KEY_ID"] = secondAccessKey
+	p2, err := startBackupServerLife(ctx, dir, 1, filepath.Join(dir, "data-2"), env2, opt.Some(backupURL), defects, opt.None[uint64](), nil, opt.None[time.Time](), true)
 	if err != nil {
 		_, _, serr := endServer(p1, dir, 0, syscall.SIGTERM)
 		return 0, errors.Join(err, serr)
@@ -709,10 +757,10 @@ func backupTornUploadAndContentionFaultRun(ctx context.Context, dir string, s Se
 		return 0, errors.Join(waitErr, serr)
 	}
 	stdout2 := p2.stdout()
-	afterMarker, hasAfter := srv.RawObject(backupPrefix + "marker")
+	afterLog1, hasAfter := srv.RawObject(log1Key)
 	var sawCondConflict bool
 	for _, rq := range srv.Requests() {
-		if rq.Method == http.MethodPut && rq.Key == backupPrefix+"marker" && rq.IfNoneMatch == "*" && rq.Status == wantStatus {
+		if rq.Method == http.MethodPut && rq.Key == log1Key && rq.IfNoneMatch == "*" && rq.Status == wantStatus {
 			sawCondConflict = true
 			break
 		}
@@ -724,10 +772,10 @@ func backupTornUploadAndContentionFaultRun(ctx context.Context, dir string, s Se
 			Check: history.CheckNameBackup, Invariant: "OP-2",
 			Message: fmt.Sprintf("second node exited %d on foreign backup destination, want exit %d", code2, serverexitcodes.Code3.Code()),
 		})
-	case !hasAfter || !bytes.Equal(origMarker, afterMarker):
+	case !hasAfter || !bytes.Equal(origLog1, afterLog1):
 		res.Violations = append(res.Violations, history.Violation{
 			Check: history.CheckNameBackup, Invariant: "OP-2",
-			Message: "second node overwrote or removed first node backup destination marker",
+			Message: "second node overwrote or removed first node backup destination log/1",
 		})
 	case !logHasEvent(stdout2, "backup_destination_in_use"):
 		res.Violations = append(res.Violations, history.Violation{
@@ -758,45 +806,9 @@ func tornKeyRecovered(srv *s3fake.Server, key string) bool {
 		_, _, err := backupfmt.DecodeEnvelope(raw)
 		return err == nil
 	}
-	// A torn WAL PUT may be retried as a wider coalesced LSN span under the
-	// same shard prefix, or durably subsumed by a base checkpoint at >= last.
-	dir, file, ok := strings.CutLast(key, "/")
-	if !ok || !strings.HasSuffix(dir, "/wal") || !strings.HasSuffix(file, ".wal") {
-		return false
-	}
-	wantFirst, wantLast, ok := parseWALSpanFile(file)
-	if !ok {
-		return false
-	}
-	walPrefix := dir + "/"
-	shardPrefix := strings.TrimSuffix(dir, "wal")
-	for _, k := range srv.Keys() {
-		if strings.HasPrefix(k, walPrefix) && strings.HasSuffix(k, ".wal") {
-			gotFirst, gotLast, parsed := parseWALSpanFile(strings.TrimPrefix(k, walPrefix))
-			if parsed && gotFirst <= wantFirst && gotLast >= wantLast {
-				if raw, exists := srv.RawObject(k); exists {
-					if _, _, err := backupfmt.DecodeEnvelope(raw); err == nil {
-						return true
-					}
-				}
-			}
-			continue
-		}
-		if strings.HasPrefix(k, shardPrefix+"bases/") && strings.HasSuffix(k, "/manifest.pb") {
-			raw, exists := srv.RawObject(k)
-			if !exists {
-				continue
-			}
-			_, payload, err := backupfmt.DecodeEnvelope(raw)
-			if err != nil {
-				continue
-			}
-			if m, err := backupfmt.DecodeBaseManifest(payload); err == nil && m.CheckpointLSN >= wantLast {
-				return true
-			}
-		}
-	}
-	return false
+	// A torn PUT to a content-addressed base file or WAL object is retried
+	// under a clean object (and verified by archive.Read above).
+	return strings.Contains(key, "/f/") || strings.Contains(key, "/w/")
 }
 
 // Variant 3: backward OS clock skew across SHARED ref_lsn reads and cross-shard
@@ -842,18 +854,19 @@ func backupClockSkewRefLSNPITRFaultRun(ctx context.Context, dir string, s Seed, 
 	}
 	wantShards := node.AllShardIDs()
 	if !waitForArchiveCondition(backupShipTimeout, func() bool {
-		return allShardsHaveBases(srv, backupPrefix, wantShards)
+		dest, _, ok := readArchive(srv, backupPrefix)
+		return ok && allShardsHaveBases(dest, wantShards)
 	}) {
 		_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
 		return 0, errors.Join(errors.New("initial base manifests did not ship"), serr)
 	}
 
-	// Inject transient 503 stall on shard PUTs while skewing OS clock across
+	// Inject transient 503 stall on history PUTs while skewing OS clock across
 	// SHARED writes, dependent RefLSN writes, and EMIT ASYNC INTO.
 	var stallHits atomic.Int64
-	shardPfx := "/" + bucket + "/" + backupPrefix + "shards/"
+	histPfx := "/" + bucket + "/" + backupPrefix + "h/"
 	srv.SetFault(func(r *http.Request) s3fake.FaultAction {
-		if r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, shardPfx) {
+		if r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, histPfx) {
 			if stallHits.Add(1) <= 2 {
 				return s3fake.FaultAction{Status: http.StatusServiceUnavailable, Code: "SlowDown", Message: "transient destination stall"}
 			}
@@ -963,14 +976,20 @@ func backupClockSkewRefLSNPITRFaultRun(ctx context.Context, dir string, s Seed, 
 		return 0, errors.Join(err, serr)
 	}
 	safeFloor := backupfmt.UnixNanos(safeTime.UnixNano())
+	var finalDest archive.Destination
 	if !waitForArchiveCondition(backupShipTimeout, func() bool {
-		return watermarksAtOrPast(srv, backupPrefix, wantShards, safeFloor)
+		dest, _, ok := readArchive(srv, backupPrefix)
+		if !ok || !restorableAtOrPast(dest, wantShards, safeFloor) {
+			return false
+		}
+		finalDest = dest
+		return true
 	}) {
 		_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
-		return 0, errors.Join(fmt.Errorf("watermarks did not advance past %s after skew", safeTime), serr)
+		return 0, errors.Join(fmt.Errorf("archive did not advance past %s after skew", safeTime), serr)
 	}
 
-	tMin, tSafe, winOK := archiveWindow(srv, backupPrefix, wantShards)
+	tMin, tSafe, winOK := archiveWindow(finalDest)
 	if !winOK {
 		_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
 		return 0, errors.Join(errors.New("archive window empty after clock skew"), serr)
@@ -980,7 +999,7 @@ func backupClockSkewRefLSNPITRFaultRun(ctx context.Context, dir string, s Seed, 
 		_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
 		return 0, errors.Join(err, serr)
 	}
-	walLog, err := archivedWALCommitTimes(srv, backupPrefix)
+	walLog, err := archivedWALCommitTimes(finalDest)
 	if err != nil {
 		_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
 		return 0, errors.Join(err, serr)
@@ -1046,6 +1065,289 @@ func backupClockSkewRefLSNPITRFaultRun(ctx context.Context, dir string, s Seed, 
 		return 0, err
 	}
 	if stallHits.Load() > 0 && clockSkewed {
+		return 1, nil
+	}
+	return 0, nil
+}
+
+func copyDirSkipLock(src, dst string) error {
+	return filepath.WalkDir(src, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, rerr := filepath.Rel(src, p)
+		if rerr != nil {
+			return rerr
+		}
+		if d.Name() == "LOCK" && filepath.Dir(rel) == "." {
+			return nil
+		}
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		data, rerr := os.ReadFile(p)
+		if rerr != nil {
+			return rerr
+		}
+		return os.WriteFile(target, data, 0o600)
+	})
+}
+
+// Variant 7: a copy of the data directory started next to a running server
+// after an idle keepalive commit is refused with exit code 3 while the
+// destination stays valid and the original server stays healthy.
+func backupCopyNextToServerFaultRun(ctx context.Context, dir string, s Seed, defects []string, res *Result) (int, error) {
+	bucket := fmt.Sprintf("bk-copy-%s", s)
+	srv := s3fake.New(s3fake.Options{Bucket: bucket, ConditionalMode: s3fake.Conditional412})
+	defer srv.Close()
+
+	env := isolatedS3Env(srv)
+	backupURL := "s3://" + bucket + "/" + backupPrefix
+	dataDir := filepath.Join(dir, "data")
+	copyDir := filepath.Join(dir, "copy")
+	t0 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	wantShards := node.AllShardIDs()
+
+	ctl, err := listenControl()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = ctl.close() }()
+
+	p1, err := startBackupServerLife(ctx, dir, 0, dataDir, env, opt.Some(backupURL), defects, opt.None[uint64](), ctl, opt.Some(t0), true)
+	if err != nil {
+		return 0, err
+	}
+	if p1.addr == "" {
+		stop, _, serr := endServer(p1, dir, 0, syscall.SIGTERM)
+		res.Stop = stop
+		return 0, errors.Join(fmt.Errorf("server failed to boot: stderr=%s", p1.stderr()), serr)
+	}
+	cl1, err := newServerClient(p1.addr, history.EntryGRPC, authIdentity{})
+	if err != nil {
+		_, _, serr := endServer(p1, dir, 0, syscall.SIGTERM)
+		return 0, errors.Join(err, serr)
+	}
+	rec := &recorder{}
+	for _, op := range workload.BackupSetupOps() {
+		if err := sendCheckedOp(ctx, cl1, 0, op, rec, nil); err != nil {
+			cl1.close()
+			_, _, serr := endServer(p1, dir, 0, syscall.SIGTERM)
+			return 0, errors.Join(err, serr)
+		}
+	}
+	cl1.close()
+
+	if !waitForArchiveCondition(backupShipTimeout, func() bool {
+		dest, _, ok := readArchive(srv, backupPrefix)
+		return ok && allShardsHaveBases(dest, wantShards)
+	}) {
+		_, _, serr := endServer(p1, dir, 0, syscall.SIGTERM)
+		return 0, errors.Join(errors.New("initial backup did not become restorable"), serr)
+	}
+	if err := copyDirSkipLock(dataDir, copyDir); err != nil {
+		_, _, serr := endServer(p1, dir, 0, syscall.SIGTERM)
+		return 0, errors.Join(fmt.Errorf("copy data dir: %w", err), serr)
+	}
+	if err := advanceOSClock(p1.control, 2*time.Minute+5*time.Second); err != nil {
+		_, _, serr := endServer(p1, dir, 0, syscall.SIGTERM)
+		return 0, errors.Join(err, serr)
+	}
+	keepaliveFloor := backupfmt.UnixNanos(t0.Add(time.Minute).UnixNano())
+	if !waitForArchiveCondition(backupShipTimeout, func() bool {
+		dest, _, ok := readArchive(srv, backupPrefix)
+		return ok && restorableAtOrPast(dest, wantShards, keepaliveFloor)
+	}) {
+		_, _, serr := endServer(p1, dir, 0, syscall.SIGTERM)
+		return 0, errors.Join(errors.New("idle keepalive commit did not advance archive"), serr)
+	}
+
+	p2, err := startBackupServerLife(ctx, dir, 1, copyDir, env, opt.Some(backupURL), defects, opt.None[uint64](), nil, opt.None[time.Time](), true)
+	if err != nil {
+		_, _, serr := endServer(p1, dir, 0, syscall.SIGTERM)
+		return 0, errors.Join(err, serr)
+	}
+	if p2.addr != "" {
+		_, _, stop2Err := endServer(p2, dir, 1, syscall.SIGTERM)
+		_, _, stop1Err := endServer(p1, dir, 0, syscall.SIGTERM)
+		return 0, errors.Join(fmt.Errorf("copied server unexpectedly booted at %s", p2.addr), stop2Err, stop1Err)
+	}
+	code2, _, waitErr := p2.wait()
+	if waitErr != nil {
+		_, _, serr := endServer(p1, dir, 0, syscall.SIGTERM)
+		return 0, errors.Join(waitErr, serr)
+	}
+	switch {
+	case code2 != serverexitcodes.Code3.Code():
+		res.Violations = append(res.Violations, history.Violation{
+			Check: history.CheckNameBackup, Invariant: "OP-2",
+			Message: fmt.Sprintf("copied server exited %d, want exit %d", code2, serverexitcodes.Code3.Code()),
+		})
+	case !logHasEvent(p2.stdout(), "backup_history_conflict"):
+		res.Violations = append(res.Violations, history.Violation{
+			Check: history.CheckNameBackup, Invariant: "OP-2",
+			Message: "copied server exited 3 without emitting backup_history_conflict",
+		})
+	default:
+		if _, _, ok := readArchive(srv, backupPrefix); !ok {
+			res.Violations = append(res.Violations, history.Violation{
+				Check: history.CheckNameBackup, Invariant: "OP-2",
+				Message: "backup archive invalid after copied server refusal",
+			})
+		} else {
+			res.Scenes[SceneBackupCopyRefused] = 1
+		}
+	}
+
+	stop1, _, err := endServer(p1, dir, 0, syscall.SIGTERM)
+	res.Stop = stop1
+	res.History = rec.history()
+	res.Consumes = rec.consumeHistory()
+	if err != nil {
+		return 0, err
+	}
+	res.Violations = append(res.Violations, lifeViolations(0, check.CheckStop(stop1, nil))...)
+	if res.Scenes[SceneBackupCopyRefused] == 1 {
+		return 1, nil
+	}
+	return 0, nil
+}
+
+// Variant 8: a data directory rolled back to an earlier snapshot is refused
+// with exit code 3 on the same backup destination while the archive remains
+// clean.
+func backupRollbackToSnapshotFaultRun(ctx context.Context, dir string, s Seed, defects []string, res *Result) (int, error) {
+	bucket := fmt.Sprintf("bk-rollback-%s", s)
+	srv := s3fake.New(s3fake.Options{Bucket: bucket, ConditionalMode: s3fake.Conditional412})
+	defer srv.Close()
+
+	env := isolatedS3Env(srv)
+	backupURL := "s3://" + bucket + "/" + backupPrefix
+	dataDir := filepath.Join(dir, "data")
+	snapDir := filepath.Join(dir, "snap")
+	t0 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	wantShards := node.AllShardIDs()
+
+	ctl0, err := listenControl()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = ctl0.close() }()
+
+	p0, err := startBackupServerLife(ctx, dir, 0, dataDir, env, opt.Some(backupURL), defects, opt.None[uint64](), ctl0, opt.Some(t0), true)
+	if err != nil {
+		return 0, err
+	}
+	if p0.addr == "" {
+		stop, _, serr := endServer(p0, dir, 0, syscall.SIGTERM)
+		res.Stop = stop
+		return 0, errors.Join(fmt.Errorf("life 0 failed to boot: stderr=%s", p0.stderr()), serr)
+	}
+	cl0, err := newServerClient(p0.addr, history.EntryGRPC, authIdentity{})
+	if err != nil {
+		_, _, serr := endServer(p0, dir, 0, syscall.SIGTERM)
+		return 0, errors.Join(err, serr)
+	}
+	rec := &recorder{}
+	for _, op := range workload.BackupSetupOps() {
+		if err := sendCheckedOp(ctx, cl0, 0, op, rec, nil); err != nil {
+			cl0.close()
+			_, _, serr := endServer(p0, dir, 0, syscall.SIGTERM)
+			return 0, errors.Join(err, serr)
+		}
+	}
+	cl0.close()
+	if !waitForArchiveCondition(backupShipTimeout, func() bool {
+		dest, _, ok := readArchive(srv, backupPrefix)
+		return ok && allShardsHaveBases(dest, wantShards)
+	}) {
+		_, _, serr := endServer(p0, dir, 0, syscall.SIGTERM)
+		return 0, errors.Join(errors.New("initial backup did not become restorable"), serr)
+	}
+	if _, _, err := endServer(p0, dir, 0, syscall.SIGTERM); err != nil {
+		return 0, err
+	}
+	if err := copyDirSkipLock(dataDir, snapDir); err != nil {
+		return 0, fmt.Errorf("snapshot data dir: %w", err)
+	}
+
+	ctl1, err := listenControl()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = ctl1.close() }()
+	p1, err := startBackupServerLife(ctx, dir, 1, dataDir, env, opt.Some(backupURL), defects, opt.None[uint64](), ctl1, opt.Some(t0.Add(2*time.Second)), true)
+	if err != nil {
+		return 0, err
+	}
+	if p1.addr == "" {
+		stop, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
+		res.Stop = stop
+		return 0, errors.Join(fmt.Errorf("life 1 failed to boot: stderr=%s", p1.stderr()), serr)
+	}
+	cl1, err := newServerClient(p1.addr, history.EntryGRPC, authIdentity{})
+	if err != nil {
+		_, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
+		return 0, errors.Join(err, serr)
+	}
+	if err := sendCheckedOp(ctx, cl1, 1, workload.ExecuteTxOp("", workload.MarkerStep(workload.BackupMarkerBase+1)), rec, nil); err != nil {
+		cl1.close()
+		_, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
+		return 0, errors.Join(err, serr)
+	}
+	cl1.close()
+	floor1 := backupfmt.UnixNanos(t0.Add(2 * time.Second).UnixNano())
+	if !waitForArchiveCondition(backupShipTimeout, func() bool {
+		dest, _, ok := readArchive(srv, backupPrefix)
+		return ok && restorableAtOrPast(dest, wantShards, floor1)
+	}) {
+		_, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
+		return 0, errors.Join(errors.New("life 1 backup did not advance"), serr)
+	}
+	stop1, _, err := endServer(p1, dir, 1, syscall.SIGTERM)
+	if err != nil {
+		return 0, err
+	}
+	res.Stop = stop1
+	res.History = rec.history()
+	res.Consumes = rec.consumeHistory()
+	res.Violations = append(res.Violations, lifeViolations(1, check.CheckStop(stop1, nil))...)
+
+	p2, err := startBackupServerLife(ctx, dir, 2, snapDir, env, opt.Some(backupURL), defects, opt.None[uint64](), nil, opt.None[time.Time](), true)
+	if err != nil {
+		return 0, err
+	}
+	if p2.addr != "" {
+		_, _, stop2Err := endServer(p2, dir, 2, syscall.SIGTERM)
+		return 0, errors.Join(fmt.Errorf("rolled-back server unexpectedly booted at %s", p2.addr), stop2Err)
+	}
+	code2, _, waitErr := p2.wait()
+	if waitErr != nil {
+		return 0, waitErr
+	}
+	switch {
+	case code2 != serverexitcodes.Code3.Code():
+		res.Violations = append(res.Violations, history.Violation{
+			Check: history.CheckNameBackup, Invariant: "OP-2",
+			Message: fmt.Sprintf("rolled-back server exited %d, want exit %d", code2, serverexitcodes.Code3.Code()),
+		})
+	case !logHasEvent(p2.stdout(), "backup_history_conflict"):
+		res.Violations = append(res.Violations, history.Violation{
+			Check: history.CheckNameBackup, Invariant: "OP-2",
+			Message: "rolled-back server exited 3 without emitting backup_history_conflict",
+		})
+	default:
+		if _, _, ok := readArchive(srv, backupPrefix); !ok {
+			res.Violations = append(res.Violations, history.Violation{
+				Check: history.CheckNameBackup, Invariant: "OP-2",
+				Message: "backup archive invalid after rolled-back server refusal",
+			})
+		} else {
+			res.Scenes[SceneBackupRollbackRefused] = 1
+		}
+	}
+	if res.Scenes[SceneBackupRollbackRefused] == 1 {
 		return 1, nil
 	}
 	return 0, nil

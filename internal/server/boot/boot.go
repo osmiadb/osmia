@@ -69,6 +69,10 @@ func Run(ctx context.Context, d server.Deps) (runErr error) {
 	defer fsys.Close()
 	var backupOpts *backup.Options
 	if d.Config.BackupURL != "" {
+		urlName, err := objstore.Name(d.Config.BackupURL, d.LookupEnv)
+		if err != nil {
+			return server.NewStartupError(err)
+		}
 		store, err := objstore.Open(ctx, d.Config.BackupURL, objstore.Options{FS: fsys, LookupEnv: d.LookupEnv, IsolateEnv: d.IsolateBackupEnv})
 		if err != nil {
 			return server.NewStartupError(err)
@@ -78,7 +82,7 @@ func Run(ctx context.Context, d server.Deps) (runErr error) {
 				runErr = errors.Join(runErr, cerr)
 			}
 		}()
-		backupOpts = &backup.Options{Store: store, Retention: d.Config.BackupRetention}
+		backupOpts = &backup.Options{Store: store, URL: urlName, Retention: d.Config.BackupRetention}
 	}
 	var reloader *tlsreload.Reloader
 	if d.Config.TLSCert != "" {
@@ -167,7 +171,7 @@ func Run(ctx context.Context, d server.Deps) (runErr error) {
 			srv.Attach(lead, n.Delivery(), n, n, cloner)
 			err = srv.Serve(ctx, n.Failed(), lead.StopWaiting)
 		}
-	} else if _, isMarker := errors.AsType[*backup.MarkerError](err); isMarker {
+	} else if _, isDest := errors.AsType[*backup.DestinationError](err); isDest {
 		return server.NewStartupError(cleanupStartup(err))
 	} else {
 		err = srv.StopStarting(ctx, err)

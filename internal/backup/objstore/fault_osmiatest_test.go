@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"syscall"
 	"testing"
@@ -45,10 +46,12 @@ func TestFileStoreRejectsEscapingSymlinkOnWrappedStack(t *testing.T) {
 	if err := os.Symlink(secret, filepath.Join(dir, "marker")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(dir, "shards"), 0o700); err != nil {
+	escBlob := testBlobKey(t, "meta", "escape")
+	escDir := path.Dir(escBlob.String())
+	if err := os.MkdirAll(filepath.Join(dir, path.Dir(escDir)), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(outside, filepath.Join(dir, "shards", "meta")); err != nil {
+	if err := os.Symlink(outside, filepath.Join(dir, escDir)); err != nil {
 		t.Fatal(err)
 	}
 	sp := vfs.NewSpaceFS(vfs.OS{})
@@ -68,7 +71,6 @@ func TestFileStoreRejectsEscapingSymlinkOnWrappedStack(t *testing.T) {
 	if err := st.PutExclusive(t.Context(), backupfmt.MarkerKey(), []byte("overwrite")); !errors.Is(err, objstore.ErrAlreadyExists) {
 		t.Fatalf("PutExclusive on escaping symlink = %v, want ErrAlreadyExists", err)
 	}
-	escBlob := testBlobKey(t, "meta", "escape")
 	if err := st.Put(t.Context(), escBlob, []byte("overwrite")); err == nil {
 		t.Fatal("Put escaped root via directory symlink")
 	}
@@ -263,9 +265,10 @@ func TestFileStoreDurabilityAcrossLoseUnsynced(t *testing.T) {
 			t.Fatal(err)
 		}
 		rec := vfs.NewRecording(base)
+		key := testBlobKey(t, "meta", "eio-shards-retry")
 		failedOnce := false
 		fault := vfs.NewFault(rec, func(class vfs.Class, p string) error {
-			if !failedOnce && class == vfs.ClassSync && p == "/backup/shards" {
+			if !failedOnce && class == vfs.ClassSync && p == "/backup/h" {
 				failedOnce = true
 				return syscall.EIO
 			}
@@ -277,12 +280,11 @@ func TestFileStoreDurabilityAcrossLoseUnsynced(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = st.Close() })
 
-		key := testBlobKey(t, "meta", "eio-shards-retry")
 		if err := st.Put(t.Context(), key, []byte("after-eio")); err == nil {
-			t.Fatal("first Put succeeded despite EIO on SyncDir(/backup/shards)")
+			t.Fatal("first Put succeeded despite EIO on SyncDir(/backup/h)")
 		}
 		if !failedOnce {
-			t.Fatal("expected EIO injection on SyncDir(/backup/shards) to fire")
+			t.Fatal("expected EIO injection on SyncDir(/backup/h) to fire")
 		}
 		if err := st.Put(t.Context(), key, []byte("after-eio")); err != nil {
 			t.Fatalf("retry Put failed: %v", err)

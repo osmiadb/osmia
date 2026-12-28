@@ -4,6 +4,7 @@ package objstore_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"io/fs"
 	"maps"
@@ -111,9 +112,67 @@ var storeAnswers = map[string]func(t *testing.T, st objstore.Store, key backupfm
 // the change fails. Then somebody asks whether the object exists, and the
 // power fails after the answer. The test does this for each write and each
 // sync of each change.
+// TestSharedMainWDirSettlesConcurrentProcessWrite verifies that shared main/w
+// directories are never cached in durableNames.settled, so a concurrent write
+// by another process whose SyncDir did not finish is settled before returning
+// the object and survives a loss of power.
+func TestSharedMainWDirSettlesConcurrentProcessWrite(t *testing.T) {
+	rec := newBackupDisk(t)
+	dest, hist := testDest(t)
+	wal1, err := backupfmt.WALKey(dest, hist, 1, 1, 1, sha256.Sum256([]byte("wal-1")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wal2, err := backupfmt.WALKey(dest, hist, 2, 2, 1, sha256.Sum256([]byte("wal-2")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	walDir := "/backup/" + path.Dir(wal1.String())
+
+	procA := openFileStore(t, rec)
+	if err := procA.PutExclusive(t.Context(), wal1, []byte("wal-1")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := procA.Get(t.Context(), wal1); err != nil {
+		t.Fatal(err)
+	}
+
+	procB := openFileStore(t, vfs.NewFault(rec, func(class vfs.Class, name string) error {
+		if class == vfs.ClassSync && name == walDir {
+			return errors.New("process B died before syncing main/w")
+		}
+		return nil
+	}))
+	if err := procB.PutExclusive(t.Context(), wal2, []byte("wal-2")); err == nil {
+		t.Fatal("expected procB PutExclusive to fail on SyncDir")
+	}
+
+	got, err := procA.Get(t.Context(), wal2)
+	if err != nil {
+		t.Fatalf("procA.Get(wal2): %v", err)
+	}
+	if string(got) != "wal-2" {
+		t.Fatalf("got %q, want wal-2", got)
+	}
+
+	crashed, err := rec.Crash(len(rec.Ops()), vfs.LoseUnsynced)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := objstore.OpenReader(t.Context(), "file:///backup", objstore.Options{FS: crashed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reader.Close() })
+	if _, err := reader.Get(t.Context(), wal2); err != nil {
+		t.Fatalf("wal2 disappeared after power loss even though procA.Get returned it: %v", err)
+	}
+}
+
 func TestFileStoreAnswersHoldAfterALossOfPower(t *testing.T) {
 	manifest := func(lsn logentry.LSN) backupfmt.ObjectKey {
-		key, err := backupfmt.BaseManifestKey("meta", lsn, 0)
+		dest, hist := testDest(t)
+		key, err := backupfmt.FileKey(dest, hist, 1, "meta", backupfmt.ObjectSeq(lsn), sha256.Sum256([]byte("manifest")))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -252,8 +311,8 @@ func (r beforeReadRoot) List(name string) ([]string, error) {
 // A change whose sync fails goes right before the moment when a read sees the
 // names. The answer covers the names that the read saw.
 func TestFileStoreSettlesTheNamesThatAReadSaw(t *testing.T) {
-	const dir = "shards/meta/objects"
 	blob := testBlobKey(t, "meta", "blob")
+	dir := path.Dir(blob.String())
 	reads := map[string]string{"Get": blob.String(), "GetRange": blob.String(), "List": dir, "ListPage": dir}
 	for _, way := range slices.Sorted(maps.Keys(reads)) {
 		seen := reads[way]
@@ -334,7 +393,8 @@ func TestFileStoreSettlesARemovalThatAListSaw(t *testing.T) {
 // A Store that cannot sync the directory of an object does not tell whether
 // the object exists.
 func TestFileStoreGivesNoAnswerThatItCannotSync(t *testing.T) {
-	manifest, err := backupfmt.BaseManifestKey("meta", 1, 0)
+	dest, hist := testDest(t)
+	manifest, err := backupfmt.FileKey(dest, hist, 1, "meta", 1, sha256.Sum256([]byte("manifest")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -376,10 +436,10 @@ func TestFileStoreGivesNoAnswerThatItCannotSync(t *testing.T) {
 						}
 					}
 					dir := path.Join("/backup", path.Dir(key.String()))
-					if key == manifest && !present {
-						// Delete removed the empty base directory, so its
-						// parent owns the absence of the manifest.
-						dir = path.Dir(dir)
+					if strings.Contains(key.String(), "/f/") && !present {
+						// Delete removed the empty base shard and boot directories,
+						// so the parent f/ directory owns the absence.
+						dir = path.Dir(path.Dir(dir))
 					}
 					st = openFileStore(t, vfs.NewFault(rec, func(class vfs.Class, name string) error {
 						if class == vfs.ClassSync && name == dir {
@@ -411,7 +471,6 @@ func dirSyncs(ops []vfs.Op) map[string]int {
 // directory for each process, and one more after a sync that failed.
 func TestFileStoreSyncsADirectoryOnceForManyAnswers(t *testing.T) {
 	const objects = 1000
-	const dir = "/backup/shards/meta/objects"
 	rec := newBackupDisk(t)
 	keys := make([]backupfmt.ObjectKey, objects)
 	st := openFileStore(t, rec)
@@ -421,6 +480,7 @@ func TestFileStoreSyncsADirectoryOnceForManyAnswers(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	dir := "/backup/" + path.Dir(keys[0].String())
 	failSync := false
 	st = openFileStore(t, vfs.NewFault(rec, func(class vfs.Class, name string) error {
 		if failSync && class == vfs.ClassSync && name == dir {
@@ -509,9 +569,9 @@ func TestOpenReaderWritesNothingAndSyncsNothing(t *testing.T) {
 // A directory sync that fails with fs.ErrNotExist or fs.ErrExist must return
 // an I/O error, never ErrNotFound, ErrAlreadyExists, or nil.
 func TestFileStoreSyncErrorIsNeverAnAnswer(t *testing.T) {
-	const dir = "/backup/shards/meta/objects"
 	blob, other := testBlobKey(t, "meta", "blob"), testBlobKey(t, "meta", "other")
 	missing := testBlobKey(t, "meta", "missing")
+	dir := "/backup/" + path.Dir(blob.String())
 	seedUpload := func(t *testing.T, rec *vfs.Recording) objstore.MultipartUpload {
 		t.Helper()
 		up, err := openFileStore(t, rec).StartMultipart(t.Context(), other, 3)
@@ -580,7 +640,7 @@ func TestFileStoreSyncErrorIsNeverAnAnswer(t *testing.T) {
 		},
 		"ensureDir: PutExclusive, EEXIST": {
 			syncDir: func(*vfs.Recording) (string, func(objstore.Store) error) {
-				return "/backup/shards", func(s objstore.Store) error { return s.PutExclusive(t.Context(), other, []byte("new")) }
+				return "/backup/h", func(s objstore.Store) error { return s.PutExclusive(t.Context(), other, []byte("new")) }
 			},
 			err: fs.ErrExist,
 		},
@@ -704,82 +764,6 @@ func TestFileStoreSyncErrorIsNeverAnAnswer(t *testing.T) {
 	}
 }
 
-// listFailFS intercepts Root.List calls with failList.
-type listFailFS struct {
-	vfs.FS
-	failList func(name string) error
-}
-
-func (f listFailFS) OpenRoot(dir string) (vfs.Root, error) {
-	r, err := f.FS.OpenRoot(dir)
-	return listFailRoot{Root: r, failList: f.failList}, err
-}
-
-type listFailRoot struct {
-	vfs.Root
-	failList func(name string) error
-}
-
-func (r listFailRoot) List(name string) ([]string, error) {
-	if err := r.failList(name); err != nil {
-		return nil, err
-	}
-	return r.Root.List(name)
-}
-
-// The listing of the bases fails while the store settles them. The store must
-// return an error and leave shards/<id>/bases unsettled.
-func TestFileStoreFailedListOfBasesSettlesNothing(t *testing.T) {
-	key, err := backupfmt.BaseManifestKey("meta", 1, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	const baseDir = "/backup/shards/meta/bases/00000000000000000001-0000000000"
-	rec := newBackupDisk(t)
-	first := openFileStore(t, vfs.NewFault(rec, func(class vfs.Class, p string) error {
-		if class == vfs.ClassSync && p == baseDir {
-			return syscall.EIO
-		}
-		return nil
-	}))
-	if err := first.Put(t.Context(), key, []byte("data")); err == nil {
-		t.Fatal("the sync did not fail")
-	}
-	failList := true
-	hit := false
-	st := openFileStore(t, listFailFS{
-		FS: rec,
-		failList: func(name string) error {
-			if failList && name == "shards/meta/bases" {
-				hit = true
-				return syscall.EIO
-			}
-			return nil
-		},
-	})
-	_, err = st.Get(t.Context(), key)
-	if !hit {
-		t.Fatal("the list fault did not fire")
-	}
-	if _, ok := errors.AsType[*objstore.StoreError](err); !ok ||
-		errors.Is(err, objstore.ErrNotFound) ||
-		errors.Is(err, objstore.ErrAlreadyExists) {
-		t.Fatalf("Get while listing bases failed = %v, want a *StoreError for I/O failure", err)
-	}
-	failList = false
-	from := len(rec.Ops())
-	got, err := st.Get(t.Context(), key)
-	if err != nil || string(got) != "data" {
-		t.Fatalf("second Get = %q, %v; want data", got, err)
-	}
-	if syncs := dirSyncs(rec.Ops()[from:]); syncs[baseDir] != 1 {
-		t.Fatalf("second Get synced %v, want %s synced once", syncs, baseDir)
-	}
-	if _, exists := afterPowerLoss(t, rec, key); !exists {
-		t.Fatal("a loss of power removed a manifest that Get showed")
-	}
-}
-
 // closeFailFS wraps opened files matching a predicate so Close fails with
 // failClose.
 type closeFailFS struct {
@@ -824,8 +808,8 @@ func (f closeFailFile) Close() error {
 // fails with fs.ErrNotExist or fs.ErrExist, Get and GetRange return a
 // StoreError that matches neither ErrNotFound nor ErrAlreadyExists.
 func TestFileStoreCloseErrorAfterFailedSettleIsNeverAnAnswer(t *testing.T) {
-	const dir = "/backup/shards/meta/objects"
 	blob := testBlobKey(t, "meta", "blob")
+	dir := "/backup/" + path.Dir(blob.String())
 	reads := []struct {
 		name string
 		fn   func(objstore.Store, backupfmt.ObjectKey) error
@@ -893,20 +877,21 @@ func TestFileStoreCloseErrorAfterFailedSettleIsNeverAnAnswer(t *testing.T) {
 }
 
 func TestFileStoreRemovesEmptyBaseDirOnDelete(t *testing.T) {
-	const basesDir = "/backup/shards/meta/bases"
-	m1, err := backupfmt.BaseManifestKey("meta", 1, 0)
+	dest, hist := testDest(t)
+	m1, err := backupfmt.FileKey(dest, hist, 1, "meta", 1, sha256.Sum256([]byte("m1")))
 	if err != nil {
 		t.Fatal(err)
 	}
-	m2, err := backupfmt.BaseManifestKey("meta", 2, 0)
+	m2, err := backupfmt.FileKey(dest, hist, 2, "meta", 1, sha256.Sum256([]byte("m2")))
 	if err != nil {
 		t.Fatal(err)
 	}
+	filesDir := "/backup/" + strings.TrimSuffix(backupfmt.FilePrefix(dest, hist), "/")
 	listBaseDirs := func(t *testing.T, fsys vfs.FS) []string {
 		t.Helper()
-		dirs, err := fsys.List(basesDir)
+		dirs, err := fsys.List(filesDir)
 		if err != nil {
-			t.Fatalf("List(%q): %v", basesDir, err)
+			t.Fatalf("List(%q): %v", filesDir, err)
 		}
 		return dirs
 	}
@@ -941,9 +926,9 @@ func TestFileStoreRemovesEmptyBaseDirOnDelete(t *testing.T) {
 		if err := st.Delete(t.Context(), m2); err != nil {
 			t.Fatal(err)
 		}
-		wantDir := path.Base(m2Dir)
+		wantDir := path.Base(path.Dir(m2Dir))
 		if got := listBaseDirs(t, rec); !slices.Equal(got, []string{wantDir}) {
-			t.Fatalf("bases/ subdirs with sibling file = %q, want [%q]", got, wantDir)
+			t.Fatalf("f/ subdirs with sibling file = %q, want [%q]", got, wantDir)
 		}
 		if _, err := rec.Stat(extraPath); err != nil {
 			t.Fatalf("sibling file %q disappeared: %v", extraPath, err)
@@ -1014,9 +999,9 @@ func TestFileStoreRemovesEmptyBaseDirOnDelete(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		wantDir := path.Base(path.Dir(m2.String()))
+		wantDir := path.Base(path.Dir(path.Dir(m2.String())))
 		if got := listBaseDirs(t, disk); !slices.Equal(got, []string{wantDir}) {
-			t.Fatalf("bases/ subdirs after final crash = %q, want [%q]", got, wantDir)
+			t.Fatalf("f/ subdirs after final crash = %q, want [%q]", got, wantDir)
 		}
 	})
 
@@ -1027,7 +1012,7 @@ func TestFileStoreRemovesEmptyBaseDirOnDelete(t *testing.T) {
 				failBasesSync := false
 				hit := false
 				st := openFileStore(t, vfs.NewFault(rec, func(class vfs.Class, name string) error {
-					if failBasesSync && class == vfs.ClassSync && name == basesDir {
+					if failBasesSync && class == vfs.ClassSync && name == filesDir {
 						hit = true
 						return syscall.EIO
 					}
@@ -1045,7 +1030,7 @@ func TestFileStoreRemovesEmptyBaseDirOnDelete(t *testing.T) {
 					hit = false
 					err := st.Delete(t.Context(), m1)
 					if !hit {
-						t.Fatalf("%s: sync fault on %q did not fire, err = %v", attempt, basesDir, err)
+						t.Fatalf("%s: sync fault on %q did not fire, err = %v", attempt, filesDir, err)
 					}
 					if _, ok := errors.AsType[*objstore.StoreError](err); !ok ||
 						errors.Is(err, objstore.ErrNotFound) ||

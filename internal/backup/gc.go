@@ -6,478 +6,386 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/backup/internal/ledger"
 	"github.com/osmiadb/osmia/internal/backup/objstore"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
-type gcPhase uint8
-
-const (
-	gcListBases gcPhase = iota
-	gcReadManifest
-	gcDeleteManifest
-	gcListWAL
-	gcDeleteWAL
-	gcListObjects
-	gcDeleteObject
-	gcListIncomplete
-	gcAbortIncomplete
-)
-
-type gcManifestInfo struct {
-	key     backupfmt.ObjectKey
-	lsn     logentry.LSN
-	gen     backupfmt.BaseGen
-	cutTime time.Time
-	hashes  [][32]byte
+// gcPass is one run of retention. It checks the log at round start, deletes
+// what a previous Close put out of use more than gcGrace ago (plus unfinished
+// uploads of earlier or abandoned attempts), and then writes the next Close.
+type gcPass struct {
+	checked bool
+	uploads bool
+	planned bool
+	targets []gcTarget
+	cursor  opt.Val[objstore.PageCursor]
+	objects []backupfmt.ObjectKey
+	aborts  []objstore.IncompleteUpload
+	// need is the commit whose proof lets deletes begin, or None while listing.
+	need   opt.Val[backupfmt.CommitSeq]
+	oldest map[ids.ShardID]baseFiles
 }
 
-type gcPassState struct {
-	phase               gcPhase
-	shards              []ids.ShardID
-	shardIdx            int
-	floor               time.Time
-	baseCursor          opt.Val[objstore.PageCursor]
-	manifestKeys        []backupfmt.ObjectKey
-	manifestIdx         int
-	manifests           []gcManifestInfo
-	deleteKeys          []backupfmt.ObjectKey
-	deleteIdx           int
-	anchorLSN           opt.Val[logentry.LSN]
-	walCursor           opt.Val[objstore.PageCursor]
-	walKeys             []backupfmt.ObjectKey
-	walIdx              int
-	objectCursor        opt.Val[objstore.PageCursor]
-	objectKeys          []backupfmt.ObjectKey
-	objectIdx           int
-	incompletePrefixes  []string
-	incompletePrefixIdx int
-	incompleteCursor    opt.Val[objstore.PageCursor]
-	incompleteQueue     []objstore.IncompleteUpload
-	incompleteIdx       int
-	retainedRefs        map[[32]byte]struct{}
-}
+// sweepBatch bounds the object and upload names queued for one proof commit.
+const sweepBatch = 10_000
 
-func (s *Shipper) stepGC(ctx context.Context) (bool, error) {
-	myID, err := s.resolveDBID()
-	if err != nil {
-		return false, err
-	}
-	s.mu.Lock()
-	g := s.activeGC
-	s.mu.Unlock()
+// waitsForCommit reports whether the pass needs a commit after its listing.
+func (g *gcPass) waitsForCommit(made backupfmt.CommitSeq) bool {
 	if g == nil {
-		g = &gcPassState{
-			phase:        gcListBases,
-			shards:       s.host.ShardIDs(),
-			floor:        s.clk.Now().Add(-s.retention),
-			retainedRefs: map[[32]byte]struct{}{},
-		}
-		s.mu.Lock()
-		s.activeGC = g
-		// Consume gcDue when starting the pass so a completeBase or
-		// abandonBase during the pass schedules an immediate follow-up pass.
-		s.gcDue = false
-		s.mu.Unlock()
+		return false
 	}
-
-	switch g.phase {
-	case gcListBases:
-		if g.shardIdx >= len(g.shards) {
-			g.incompletePrefixes = s.incompletePrefixes()
-			g.incompletePrefixIdx = 0
-			g.incompleteCursor = opt.None[objstore.PageCursor]()
-			g.incompleteQueue = g.incompleteQueue[:0]
-			g.incompleteIdx = 0
-			g.phase = gcListIncomplete
-			return true, nil
-		}
-		shard := g.shards[g.shardIdx]
-		if !g.baseCursor.IsSome() {
-			g.manifestKeys = g.manifestKeys[:0]
-			g.manifests = g.manifests[:0]
-			g.deleteKeys = g.deleteKeys[:0]
-			g.walCursor = opt.None[objstore.PageCursor]()
-			g.walKeys = g.walKeys[:0]
-			g.objectCursor = opt.None[objstore.PageCursor]()
-			g.objectKeys = g.objectKeys[:0]
-			g.anchorLSN = opt.None[logentry.LSN]()
-			clear(g.retainedRefs)
-			s.mu.Lock()
-			if s.gcActiveRefs[shard] == nil {
-				s.gcActiveRefs[shard] = map[[32]byte]struct{}{}
-			}
-			s.mu.Unlock()
-		}
-		page, err := s.store.ListPage(ctx, fmt.Sprintf("shards/%s/bases/", shard), g.baseCursor, s.listPageSize)
-		if err != nil {
-			return false, err
-		}
-		for _, obj := range page.Objects {
-			if _, _, ok := parseBaseKey(obj.Key); ok {
-				g.manifestKeys = append(g.manifestKeys, obj.Key)
-			}
-		}
-		g.baseCursor = page.NextCursor
-		if !g.baseCursor.IsSome() {
-			g.manifestIdx = 0
-			g.phase = gcReadManifest
-		}
-		return true, nil
-
-	case gcReadManifest:
-		if g.manifestIdx >= len(g.manifestKeys) {
-			g.planBaseRetention()
-			g.deleteIdx = 0
-			g.phase = gcDeleteManifest
-			return true, nil
-		}
-		key := g.manifestKeys[g.manifestIdx]
-		g.manifestIdx++
-		data, err := s.store.Get(ctx, key)
-		if errors.Is(err, objstore.ErrNotFound) {
-			return true, nil
-		}
-		if err != nil {
-			return false, err
-		}
-		hdr, payload, err := backupfmt.DecodeEnvelope(data)
-		if err != nil {
-			// Never silently skip an unreadable manifest: stop GC for this
-			// shard so no referenced object can be swept.
-			return false, fmt.Errorf("backup GC decode manifest %s: %w", key, err)
-		}
-		if hdr.DatabaseID != myID {
-			return true, nil
-		}
-		m, err := backupfmt.DecodeBaseManifest(payload)
-		if err != nil {
-			return false, fmt.Errorf("backup GC decode manifest %s payload: %w", key, err)
-		}
-		if m.DatabaseID != myID {
-			return true, nil
-		}
-		hashes := make([][32]byte, len(m.Files))
-		for i, f := range m.Files {
-			hashes[i] = f.SHA256
-		}
-		g.manifests = append(g.manifests, gcManifestInfo{
-			key:     key,
-			lsn:     m.CheckpointLSN,
-			gen:     m.Generation,
-			cutTime: time.Unix(0, int64(m.CutTime)).UTC(),
-			hashes:  hashes,
-		})
-		return true, nil
-
-	case gcDeleteManifest:
-		shard := g.shards[g.shardIdx]
-		if g.deleteIdx >= len(g.deleteKeys) {
-			g.phase = gcListWAL
-			return true, nil
-		}
-		key := g.deleteKeys[g.deleteIdx]
-		g.deleteIdx++
-		if err := s.deleteOwnedKey(ctx, myID, shard, key, false); err != nil {
-			return false, err
-		}
-		return true, nil
-
-	case gcListWAL:
-		shard := g.shards[g.shardIdx]
-		anchor, hasAnchor := g.anchorLSN.Get()
-		if !hasAnchor {
-			g.phase = gcListObjects
-			return true, nil
-		}
-		page, err := s.store.ListPage(ctx, fmt.Sprintf("shards/%s/wal/", shard), g.walCursor, s.listPageSize)
-		if err != nil {
-			return false, err
-		}
-		g.walKeys = g.walKeys[:0]
-		for _, obj := range page.Objects {
-			if _, last, ok := parseWALKey(obj.Key); ok && last <= anchor {
-				g.walKeys = append(g.walKeys, obj.Key)
-			}
-		}
-		g.walCursor = page.NextCursor
-		g.walIdx = 0
-		g.phase = gcDeleteWAL
-		return true, nil
-
-	case gcDeleteWAL:
-		shard := g.shards[g.shardIdx]
-		if g.walIdx >= len(g.walKeys) {
-			if g.walCursor.IsSome() {
-				g.phase = gcListWAL
-			} else {
-				g.phase = gcListObjects
-			}
-			return true, nil
-		}
-		key := g.walKeys[g.walIdx]
-		g.walIdx++
-		if err := s.deleteOwnedKey(ctx, myID, shard, key, false); err != nil {
-			return false, err
-		}
-		return true, nil
-
-	case gcListObjects:
-		shard := g.shards[g.shardIdx]
-		if !g.objectCursor.IsSome() {
-			s.mu.Lock()
-			baseChecked := s.pendingBaseChecked[shard]
-			s.mu.Unlock()
-			if !baseChecked {
-				// Skip sweeping objects of this shard until its first base
-				// check or pending base attempt completes, so uploaded objects
-				// are reused.
-				s.advanceGCShard(g, shard)
-				return true, nil
-			}
-		}
-		page, err := s.store.ListPage(ctx, fmt.Sprintf("shards/%s/objects/", shard), g.objectCursor, s.listPageSize)
-		if err != nil {
-			return false, err
-		}
-		g.objectKeys = g.objectKeys[:0]
-		for _, obj := range page.Objects {
-			g.objectKeys = append(g.objectKeys, obj.Key)
-		}
-		g.objectCursor = page.NextCursor
-		g.objectIdx = 0
-		g.phase = gcDeleteObject
-		return true, nil
-
-	case gcDeleteObject:
-		shard := g.shards[g.shardIdx]
-		if g.objectIdx >= len(g.objectKeys) {
-			if g.objectCursor.IsSome() {
-				g.phase = gcListObjects
-			} else {
-				s.advanceGCShard(g, shard)
-			}
-			return true, nil
-		}
-		key := g.objectKeys[g.objectIdx]
-		g.objectIdx++
-		digest, ok := parseObjectDigest(key)
-		if !ok {
-			return true, nil
-		}
-		if s.objectReferenced(shard, g.retainedRefs, digest) {
-			return true, nil
-		}
-		if err := s.deleteOwnedKey(ctx, myID, shard, key, true); err != nil {
-			return false, err
-		}
-		return true, nil
-
-	case gcListIncomplete:
-		if g.incompletePrefixIdx >= len(g.incompletePrefixes) {
-			s.mu.Lock()
-			s.activeGC = nil
-			clear(s.gcActiveRefs)
-			s.mu.Unlock()
-			return false, nil
-		}
-		prefix := g.incompletePrefixes[g.incompletePrefixIdx]
-		page, err := s.store.ListIncompletePage(ctx, prefix, g.incompleteCursor, s.listPageSize)
-		if err != nil {
-			return false, err
-		}
-		g.incompleteQueue = g.incompleteQueue[:0]
-		for _, up := range page.Uploads {
-			if s.isOwnedIncompleteKey(g.shards, up.Key) {
-				g.incompleteQueue = append(g.incompleteQueue, up)
-			}
-		}
-		g.incompleteCursor = page.NextCursor
-		g.incompleteIdx = 0
-		if len(g.incompleteQueue) > 0 {
-			g.phase = gcAbortIncomplete
-			return true, nil
-		}
-		if !g.incompleteCursor.IsSome() {
-			g.incompletePrefixIdx++
-		}
-		return true, nil
-
-	case gcAbortIncomplete:
-		if g.incompleteIdx >= len(g.incompleteQueue) {
-			if !g.incompleteCursor.IsSome() {
-				g.incompletePrefixIdx++
-			}
-			g.phase = gcListIncomplete
-			return true, nil
-		}
-		up := g.incompleteQueue[g.incompleteIdx]
-		s.mu.Lock()
-		isActive := s.isActiveUploadLocked(up)
-		s.mu.Unlock()
-		if isActive {
-			g.incompleteIdx++
-			return true, nil
-		}
-		if err := s.store.AbortIncomplete(ctx, up); err != nil && !errors.Is(err, objstore.ErrNotFound) {
-			return false, err
-		}
-		g.incompleteIdx++
-		return true, nil
-
-	default:
-		return false, fmt.Errorf("unexpected backup GC phase %d", g.phase)
-	}
+	need, ok := g.need.Get()
+	return ok && need > made
 }
 
-func (s *Shipper) advanceGCShard(g *gcPassState, shard ids.ShardID) {
-	s.mu.Lock()
-	delete(s.gcActiveRefs, shard)
-	s.mu.Unlock()
-	g.shardIdx++
-	g.baseCursor = opt.None[objstore.PageCursor]()
-	g.phase = gcListBases
+// waitsForProof reports whether the commit that the pass needs is made and not
+// yet proved.
+func (g *gcPass) waitsForProof(made, proved backupfmt.CommitSeq) bool {
+	if g == nil {
+		return false
+	}
+	need, ok := g.need.Get()
+	return ok && need <= made && proved < need
 }
 
-func (g *gcPassState) planBaseRetention() {
-	if len(g.manifests) == 0 {
-		return
-	}
-	// Keep only the highest generation per CheckpointLSN.
-	bestByLSN := map[logentry.LSN]gcManifestInfo{}
-	for _, m := range g.manifests {
-		prev, ok := bestByLSN[m.lsn]
-		if !ok || m.gen > prev.gen {
-			if ok {
-				g.deleteKeys = append(g.deleteKeys, prev.key)
-			}
-			bestByLSN[m.lsn] = m
-		} else {
-			g.deleteKeys = append(g.deleteKeys, m.key)
-		}
-	}
-
-	// Pick B_anchor: latest base with cut_time <= floor, else oldest base.
-	var eligible opt.Val[gcManifestInfo]
-	for _, m := range bestByLSN {
-		if m.cutTime.After(g.floor) {
-			continue
-		}
-		cur, ok := eligible.Get()
-		if !ok || m.cutTime.After(cur.cutTime) ||
-			(m.cutTime.Equal(cur.cutTime) && (m.lsn > cur.lsn || (m.lsn == cur.lsn && m.gen > cur.gen))) {
-			eligible = opt.Some(m)
-		}
-	}
-	anchor, ok := eligible.Get()
+func (s *Shipper) gcReady() bool {
+	need, ok := s.gc.need.Get()
 	if !ok {
-		var oldest opt.Val[gcManifestInfo]
-		for _, m := range bestByLSN {
-			cur, has := oldest.Get()
-			if !has || m.lsn < cur.lsn || (m.lsn == cur.lsn && m.cutTime.Before(cur.cutTime)) {
-				oldest = opt.Some(m)
-			}
-		}
-		anchor, _ = oldest.Get()
-	}
-	g.anchorLSN = opt.Some(anchor.lsn)
-
-	for _, m := range bestByLSN {
-		// Retain B_anchor, every newer base by LSN, and every base whose
-		// cut_time is still inside retention.
-		if m.lsn >= anchor.lsn || m.cutTime.After(g.floor) {
-			for _, h := range m.hashes {
-				g.retainedRefs[h] = struct{}{}
-			}
-			continue
-		}
-		g.deleteKeys = append(g.deleteKeys, m.key)
-	}
-}
-
-func (s *Shipper) objectReferenced(shard ids.ShardID, retained map[[32]byte]struct{}, digest [32]byte) bool {
-	if _, ok := retained[digest]; ok {
 		return true
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.inFlightHashes[digest] > 0 {
-		return true
-	}
-	if refs := s.gcActiveRefs[shard]; refs != nil {
-		if _, ok := refs[digest]; ok {
-			return true
-		}
-	}
-	return false
+	proved, _ := s.led.Proved()
+	return proved >= need
 }
 
-func (s *Shipper) deleteOwnedKey(ctx context.Context, myID ids.DatabaseID, shard ids.ShardID, key backupfmt.ObjectKey, isObject bool) error {
-	s.fireHook(hookBeforeGCDelete, shard, key)
-	hdrBytes, err := s.store.GetRange(ctx, key, 0, backupfmt.EnvelopeHeaderSize)
-	if err != nil {
-		if errors.Is(err, objstore.ErrNotFound) {
-			return nil
+// gcTarget is one prefix to list under the followed destination log.
+type gcTarget struct {
+	prefix string
+	gone   func(o backupfmt.HistoryObject, key backupfmt.ObjectKey) (gone, done bool)
+}
+
+// baseFiles holds the manifest and file object keys referenced by one base.
+type baseFiles struct {
+	manifest backupfmt.FileObject
+	keys     map[string]bool
+}
+
+func (s *Shipper) stepGC(ctx context.Context, now instant) error {
+	if s.gc == nil {
+		s.gc = &gcPass{}
+	}
+	g := s.gc
+	if !g.checked {
+		if err := s.led.Check(ctx); err != nil {
+			return err
 		}
-		return err
+		g.checked = true
 	}
-	if len(hdrBytes) < backupfmt.EnvelopeHeaderSize {
-		return nil
+	known, ok := s.led.Item()
+	if !ok {
+		return errors.New("run backup retention: ledger has no known log item")
 	}
-	hdr, err := backupfmt.DecodeEnvelopeHeader(hdrBytes)
-	if err != nil || hdr.DatabaseID != myID {
-		return nil
-	}
-	if isObject {
-		if digest, ok := parseObjectDigest(key); ok {
-			s.mu.Lock()
-			inFlight := s.inFlightHashes[digest] > 0
-			activeRef := false
-			if refs := s.gcActiveRefs[shard]; refs != nil {
-				_, activeRef = refs[digest]
-			}
-			s.mu.Unlock()
-			if inFlight || activeRef {
-				return nil
-			}
+	hasFloor := known.Item.ItemFloor().IsSome()
+	aged := hasFloor && now.wall.Sub(time.Unix(0, int64(known.Item.ItemWrittenAt())).UTC()) >= s.gcGrace
+	waiting := len(g.aborts) + len(g.objects)
+	_, hasNeed := g.need.Get()
+	switch {
+	case hasNeed && len(g.aborts) > 0:
+		if err := s.store.AbortIncomplete(ctx, g.aborts[0]); err != nil && !errors.Is(err, objstore.ErrNotFound) {
+			return err
 		}
-	}
-	if err := s.store.Delete(ctx, key); err != nil && !errors.Is(err, objstore.ErrNotFound) {
-		return err
+		g.aborts = g.aborts[1:]
+	case hasNeed && len(g.objects) > 0:
+		s.fireHook(hookBeforeGCDelete, "", g.objects[0])
+		if err := s.store.Delete(ctx, g.objects[0]); err != nil && !errors.Is(err, objstore.ErrNotFound) {
+			return err
+		}
+		g.objects = g.objects[1:]
+	case hasNeed:
+		g.need = opt.None[backupfmt.CommitSeq]()
+	case waiting >= sweepBatch:
+		made, _ := s.led.Made()
+		g.need = opt.Some(made + 1)
+		s.nextWAL = now
+	case !g.uploads:
+		return s.listUploads(ctx, g, sweepBatch-waiting)
+	case !g.planned && aged:
+		g.planned = true
+		return s.planSweep(ctx, g)
+	case len(g.targets) > 0:
+		return s.listTarget(ctx, g, sweepBatch-waiting)
+	case waiting > 0:
+		made, _ := s.led.Made()
+		g.need = opt.Some(made + 1)
+		s.nextWAL = now
+	default:
+		s.gc = nil
+		if !hasFloor || aged {
+			return s.closeOld(ctx, now.wall)
+		}
 	}
 	return nil
 }
 
-func parseObjectDigest(key backupfmt.ObjectKey) ([32]byte, bool) {
-	var out [32]byte
-	s := key.String()
-	const marker = "/objects/"
-	idx := len(s) - 64 - len(marker)
-	if idx < 0 || s[idx:idx+len(marker)] != marker {
-		return out, false
+// listUploads finds unfinished uploads under this destination log that belong
+// to an earlier process or to an abandoned attempt of this process.
+func (s *Shipper) listUploads(ctx context.Context, g *gcPass, maxKeys int) error {
+	h, err := s.led.History()
+	if err != nil {
+		return err
 	}
-	hexPart := s[idx+len(marker):]
-	for i := range 32 {
-		hi, ok1 := fromHex(hexPart[2*i])
-		lo, ok2 := fromHex(hexPart[2*i+1])
-		if !ok1 || !ok2 {
-			return out, false
+	bootSeq, ok := s.led.BootSeq()
+	if !ok {
+		return errors.New("list incomplete backup uploads: ledger has not booted")
+	}
+	curHist := h.Segments[0].History
+	page, err := s.store.ListIncompletePage(ctx, backupfmt.DestinationPrefix(h.Destination), g.cursor, maxKeys)
+	if err != nil {
+		return err
+	}
+	activeKey, sending := s.base.sending()
+	for _, u := range page.Uploads {
+		parsed, ok := backupfmt.ParseHistoryObject(u.Key)
+		if !ok {
+			continue
 		}
-		out[i] = hi<<4 | lo
+		var dest backupfmt.DestinationID
+		var hist backupfmt.HistoryRef
+		var boot backupfmt.CommitSeq
+		switch o := parsed.(type) {
+		case backupfmt.FileObject:
+			dest, hist, boot = o.Destination, o.History, o.Boot
+		case backupfmt.WALObject:
+			dest, hist, boot = o.Destination, o.History, o.Boot
+		default:
+			continue
+		}
+		if dest != h.Destination || hist != curHist || boot > bootSeq {
+			continue
+		}
+		if boot == bootSeq && sending && u.Key == activeKey {
+			continue
+		}
+		g.aborts = append(g.aborts, u)
 	}
-	return out, true
+	g.cursor, g.uploads = page.NextCursor, !page.NextCursor.IsSome()
+	return nil
 }
 
-func fromHex(c byte) (byte, bool) {
-	switch {
-	case c >= '0' && c <= '9':
-		return c - '0', true
-	case c >= 'a' && c <= 'f':
-		return c - 'a' + 10, true
-	default:
-		return 0, false
+// planSweep selects prefixes of the followed history to delete under the
+// destination log's current Floor.
+func (s *Shipper) planSweep(ctx context.Context, g *gcPass) error {
+	h, err := s.led.History()
+	if err != nil {
+		return err
 	}
+	floor, hasFloor := h.Item.ItemFloor().Get()
+	if !hasFloor {
+		return nil
+	}
+	at, err := h.Find(ctx, floor.Oldest)
+	if err != nil {
+		return err
+	}
+	state, err := h.State(ctx, at)
+	if err != nil {
+		return err
+	}
+	oldest, err := s.filesOf(ctx, h.Destination, state)
+	if err != nil {
+		return err
+	}
+	g.oldest = oldest
+	seg := h.Segments[0]
+	if floor.Closed.History == seg.History.Index {
+		closedSeq := floor.Closed.Seq
+		beforeCommit := func(parsed backupfmt.HistoryObject, _ backupfmt.ObjectKey) (bool, bool) {
+			o, ok := parsed.(backupfmt.CommitObject)
+			if !ok {
+				return false, false
+			}
+			return o.Seq < closedSeq, o.Seq >= closedSeq
+		}
+		beforeWAL := func(parsed backupfmt.HistoryObject, _ backupfmt.ObjectKey) (bool, bool) {
+			o, ok := parsed.(backupfmt.WALObject)
+			if !ok {
+				return false, false
+			}
+			return o.Seq < closedSeq, o.Seq >= closedSeq
+		}
+		g.targets = append(g.targets,
+			gcTarget{prefix: backupfmt.CommitPrefix(h.Destination, seg.History), gone: beforeCommit},
+			gcTarget{prefix: backupfmt.WALPrefix(h.Destination, seg.History), gone: beforeWAL},
+		)
+	}
+	g.targets = append(g.targets, gcTarget{
+		prefix: backupfmt.FilePrefix(h.Destination, seg.History),
+		gone: func(parsed backupfmt.HistoryObject, key backupfmt.ObjectKey) (bool, bool) {
+			o, ok := parsed.(backupfmt.FileObject)
+			if !ok {
+				return false, false
+			}
+			return g.unused(o, key), false
+		},
+	})
+	return nil
+}
+
+func (s *Shipper) filesOf(ctx context.Context, destID backupfmt.DestinationID, state backupfmt.BaseState) (map[ids.ShardID]baseFiles, error) {
+	out := map[ids.ShardID]baseFiles{}
+	for _, b := range state.Bases {
+		mOpt, err := ledger.ReadBaseManifest(ctx, s.store, destID, b.Manifest)
+		if err != nil {
+			return nil, err
+		}
+		m, ok := mOpt.Get()
+		if !ok {
+			return nil, fmt.Errorf("read backup base manifest %s: %w", b.Manifest.IdentName(), objstore.ErrNotFound)
+		}
+		parsed, ok := backupfmt.ParseHistoryObject(b.Manifest)
+		if !ok {
+			return nil, fmt.Errorf("parse backup base manifest key %s", b.Manifest.IdentName())
+		}
+		manObj, ok := parsed.(backupfmt.FileObject)
+		if !ok {
+			return nil, fmt.Errorf("manifest key %s is not a base file object", b.Manifest.IdentName())
+		}
+		f := baseFiles{manifest: manObj, keys: map[string]bool{b.Manifest.String(): true}}
+		for _, file := range m.Files {
+			if obj, hasObj := file.Object.Get(); hasObj {
+				f.keys[obj.String()] = true
+			}
+		}
+		out[b.ShardID] = f
+	}
+	return out, nil
+}
+
+// sentBefore reports whether a was sent before b in the same history.
+func sentBefore(a, b backupfmt.FileObject) bool {
+	if a.History.Index != b.History.Index {
+		return a.History.Index < b.History.Index
+	}
+	if a.Boot != b.Boot {
+		return a.Boot < b.Boot
+	}
+	return a.N < b.N
+}
+
+// unused reports whether file object o was sent before the oldest retained
+// base manifest of its shard and is not named by that manifest.
+func (g *gcPass) unused(o backupfmt.FileObject, key backupfmt.ObjectKey) bool {
+	oldest, ok := g.oldest[o.Shard]
+	return ok && !oldest.keys[key.String()] && sentBefore(o, oldest.manifest)
+}
+
+func (s *Shipper) listTarget(ctx context.Context, g *gcPass, maxKeys int) error {
+	t := g.targets[0]
+	page, err := s.store.ListPage(ctx, t.prefix, g.cursor, maxKeys)
+	if err != nil {
+		return err
+	}
+	g.cursor = page.NextCursor
+	end := !page.NextCursor.IsSome()
+	for _, object := range page.Objects {
+		parsed, ok := backupfmt.ParseHistoryObject(object.Key)
+		if !ok {
+			continue
+		}
+		gone, done := t.gone(parsed, object.Key)
+		if gone {
+			g.objects = append(g.objects, object.Key)
+		}
+		if done {
+			end = true
+			break
+		}
+	}
+	if end {
+		g.targets, g.cursor = g.targets[1:], opt.None[objstore.PageCursor]()
+	}
+	return nil
+}
+
+// closeOld maps the retention edge with History.Search and writes a Close item
+// advancing the destination log floor (or checking the log when no place
+// moves).
+func (s *Shipper) closeOld(ctx context.Context, now time.Time) error {
+	h, err := s.led.History()
+	if err != nil {
+		return err
+	}
+	edge := backupfmt.UnixNanos(now.Add(-s.retention).UnixNano())
+	at, ok, err := h.Search(ctx, edge)
+	if err != nil {
+		return err
+	}
+	if ok {
+		if at, ok, err = h.Restorable(ctx, at); err != nil {
+			return err
+		}
+	}
+	if !ok {
+		last, hasLast := s.led.Last().Get()
+		if !hasLast {
+			return s.led.Check(ctx)
+		}
+		place := last.Commit.LastRestorable
+		if last.Commit.Restorable {
+			place = opt.Some(last.Commit.Place)
+		}
+		targetPlace, hasPlace := place.Get()
+		if !hasPlace {
+			return s.led.Check(ctx)
+		}
+		if at, err = h.Find(ctx, targetPlace); err != nil {
+			return err
+		}
+		// Re-map the cut time through Search so equal-cut commits choose the
+		// earliest one as oldest.
+		mapped, found, err := h.Search(ctx, at.Commit.Commit.CutTime)
+		if err != nil {
+			return err
+		}
+		if found {
+			if rest, hasRest, err := h.Restorable(ctx, mapped); err != nil {
+				return err
+			} else if hasRest {
+				at = rest
+			}
+		}
+	}
+	if prevFloor, hasPrev := h.Item.ItemFloor().Get(); hasPrev && at.Commit.Commit.Place.Before(prevFloor.Oldest) {
+		return s.led.Check(ctx)
+	}
+	state, err := h.State(ctx, at)
+	if err != nil {
+		return err
+	}
+	stateSeq := at.Commit.Commit.Place.Seq
+	if ba, isAt := at.Commit.Commit.Bases.(backupfmt.BasesAt); isAt {
+		stateSeq = ba.Seq
+	}
+	closed := backupfmt.Place{History: at.Commit.Commit.Place.History, Seq: stateSeq}
+	for _, b := range state.Bases {
+		if b.WalFrom.Before(closed) {
+			closed = b.WalFrom
+		}
+	}
+	oldestTime, err := h.OldestTime(ctx, opt.Some(closed), at)
+	if err != nil {
+		return err
+	}
+	floor := backupfmt.Floor{
+		Closed:     closed,
+		Oldest:     at.Commit.Commit.Place,
+		OldestTime: oldestTime,
+	}
+	if err := s.led.Close(ctx, now, floor, backupfmt.DurationNanos(s.retention)); err != nil {
+		return err
+	}
+	s.flushLedgerEvents(ctx)
+	return nil
 }

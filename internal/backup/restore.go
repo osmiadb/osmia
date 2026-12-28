@@ -32,8 +32,8 @@ type RestoreOptions struct {
 	FS      vfs.FS
 	Store   objstore.Reader
 	DataDir string
-	// ToTime selects an explicit point in time in [TMin, TSafe). When None,
-	// Restore replays all entries with timestamp <= TSafe.
+	// ToTime selects an explicit point in time in [TMin, TSafe]. When None,
+	// Restore replays all entries up to TSafe.
 	ToTime  opt.Val[time.Time]
 	Quiesce bool
 	// Clock supplies the clock used by restored State Machine KV engines.
@@ -90,9 +90,23 @@ func Restore(ctx context.Context, opts RestoreOptions) (res RestoreResult, retEr
 		return RestoreResult{}, fmt.Errorf("restore backup: data directory %s cannot be a filesystem root", dataDir)
 	}
 
-	// Validate archive versions, single-DatabaseID homogeneity, and shard_map
-	// history before touching opts.DataDir or its parent directory.
-	reader, err := OpenSnapshotReader(ctx, opts.Store)
+	var target opt.Val[backupfmt.UnixNanos]
+	if t, ok := opts.ToTime.Get(); ok {
+		if ns, inRange := unixNanosBounded(t); inRange {
+			target = opt.Some(ns)
+		} else {
+			reader, err := OpenSnapshotReader(ctx, opts.Store)
+			if err != nil {
+				return RestoreResult{}, err
+			}
+			w := reader.Window()
+			return RestoreResult{}, errors.Join(
+				fmt.Errorf("requested restore time %s is outside restorable range %s", t.UTC().Format(time.RFC3339Nano), w),
+				reader.Close(),
+			)
+		}
+	}
+	reader, err := openSnapshotReaderAt(ctx, opts.Store, target)
 	if err != nil {
 		return RestoreResult{}, err
 	}
@@ -220,8 +234,6 @@ func Restore(ctx context.Context, opts RestoreOptions) (res RestoreResult, retEr
 		return RestoreResult{}, fmt.Errorf("restore backup: meta shard_map epoch %d is below referenced shard_map_epoch %d", finalSM.Epoch, maxShardMapEpoch)
 	}
 
-	// Reconcile staged tenant shard directories with finalSM so boot's
-	// shard-map ownership check sees the exact active tenant shard set.
 	finalTenants := finalSM.ActiveTenantShards()
 	finalTenantSet := make(map[ids.ShardID]bool, len(finalTenants))
 	for _, sid := range finalTenants {
@@ -352,19 +364,23 @@ func replayShardIntoStaging(
 
 	st.maxCatalogVer = logentry.LSN(base.manifest.CatalogVersion)
 	st.maxShardMapEpoch = base.manifest.ShardMapEpoch
-	wm, hasWM := reader.db.watermarks[shardID]
+	shippedLSN, hasEnd := reader.db.ends[shardID]
 	nextLSN := base.manifest.CheckpointLSN + 1
 	prevTime := base.manifest.CutTime
-	reachedCut := hasWM && nextLSN > wm.ShippedLSN
-	for _, sp := range reader.db.wals[shardID] {
+	reachedCut := hasEnd && nextLSN > shippedLSN
+	spans := reader.db.wals[shardID]
+	for si, sp := range spans {
 		if reachedCut || sp.last < nextLSN {
 			continue
 		}
-		if hasWM && sp.first > wm.ShippedLSN {
+		if hasEnd && sp.first > shippedLSN {
 			break
 		}
-		frames, err := reader.ReadWALSegment(ctx, sp.key)
+		frames, err := readSpan(ctx, reader.store, reader.db.id, sp)
 		if err != nil {
+			if sp.object && errors.Is(err, objstore.ErrNotFound) {
+				return shardReplayStats{}, missingSpanGapError(ctx, reader.store, reader.db.id, shardID, sp, spans[si+1:], nextLSN, shippedLSN, hasEnd, prevTime)
+			}
 			return shardReplayStats{}, err
 		}
 		for _, fr := range frames {
@@ -372,8 +388,8 @@ func replayShardIntoStaging(
 				prevTime = fr.Meta.Time
 				continue
 			}
-			if hasWM && fr.Meta.LSN > wm.ShippedLSN {
-				reachedCut = nextLSN > wm.ShippedLSN
+			if hasEnd && fr.Meta.LSN > shippedLSN {
+				reachedCut = nextLSN > shippedLSN
 				break
 			}
 			if fr.Meta.LSN != nextLSN {
@@ -405,17 +421,17 @@ func replayShardIntoStaging(
 			}
 			prevTime = fr.Meta.Time
 			nextLSN++
-			if hasWM && nextLSN > wm.ShippedLSN {
+			if hasEnd && nextLSN > shippedLSN {
 				reachedCut = true
 				break
 			}
 		}
 	}
-	if !reachedCut && hasWM && nextLSN <= wm.ShippedLSN {
+	if !reachedCut && hasEnd && nextLSN <= shippedLSN {
 		return shardReplayStats{}, &LSNGapError{
 			ShardID:      shardID,
 			MissingFirst: nextLSN,
-			MissingLast:  wm.ShippedLSN,
+			MissingLast:  shippedLSN,
 			PrevTime:     opt.Some(prevTime),
 		}
 	}
@@ -455,8 +471,7 @@ func metaEpochOf(m *statemachine.Machine) (opt.Val[shardmap.Map], error) {
 }
 
 // pickNewDatabaseHistory returns the identity of a database that Restore or a
-// clone makes from the database src. Its database ID and history ID both
-// differ from the ones of src.
+// clone makes from src. Its database ID and history ID both differ from src.
 func pickNewDatabaseHistory(override opt.Val[ids.DatabaseID], src ids.DatabaseHistory) (ids.DatabaseHistory, error) {
 	var dbID ids.DatabaseID
 	if id, ok := override.Get(); ok {
@@ -498,7 +513,7 @@ func pickFreshHistoryID(source ids.HistoryID) (ids.HistoryID, error) {
 	for range 4 {
 		id, err := ids.NewHistoryID(rand.Reader)
 		if err != nil {
-			return ids.HistoryID{}, fmt.Errorf("generate history ID: %w", err)
+			return ids.HistoryID{}, err
 		}
 		if id != source {
 			return id, nil
@@ -527,10 +542,8 @@ func checkTargetDataDir(fsys vfs.FS, dataDir string) (bool, error) {
 	return true, nil
 }
 
-// ensureParentDir makes the directory dir and each parent that does not
-// exist, and syncs the parent of each directory that it makes. It syncs the
-// parent of dir also when dir exists, because a stop of the process during an
-// earlier restore or clone can leave a directory whose name is not durable.
+// ensureParentDir makes dir and each missing parent, and syncs the parent of
+// each directory it creates as well as the parent of dir when dir exists.
 func ensureParentDir(fsys vfs.FS, dir string) error {
 	dir = filepath.Clean(dir)
 	parent := filepath.Dir(dir)

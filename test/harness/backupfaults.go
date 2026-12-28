@@ -3,7 +3,6 @@ package harness
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -13,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -33,6 +31,7 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/s3fake"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
+	"github.com/osmiadb/osmia/test/harness/archive"
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/check/backupcheck"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
@@ -52,6 +51,8 @@ const (
 	SceneBackupTornUploadRetried    = "backup_torn_upload_retried"
 	SceneBackupDestinationInUse     = "backup_destination_in_use"
 	SceneCloneOnlineQuiesced        = "clone_online_quiesced"
+	SceneBackupCopyRefused          = "backup_copy_refused"
+	SceneBackupRollbackRefused      = "backup_rollback_refused"
 )
 
 // BackupFaultSceneNames lists the parent-observed scenes guaranteed by
@@ -63,6 +64,8 @@ var BackupFaultSceneNames = []string{
 	SceneBackupTornUploadRetried,
 	SceneBackupDestinationInUse,
 	SceneCloneOnlineQuiesced,
+	SceneBackupCopyRefused,
+	SceneBackupRollbackRefused,
 }
 
 const (
@@ -120,61 +123,36 @@ type archiveBaseDetail struct {
 	lsn     logentry.LSN
 }
 
-func readArchiveBaseDetails(srv *s3fake.Server, prefix string) (map[ids.ShardID][]archiveBaseDetail, bool) {
+func readArchiveBaseDetails(dest archive.Destination, prefix string) (map[ids.ShardID][]archiveBaseDetail, bool) {
 	out := map[ids.ShardID][]archiveBaseDetail{}
-	for _, k := range srv.Keys() {
-		rel, hasPfx := strings.CutPrefix(k, prefix)
-		if !hasPfx || !strings.HasPrefix(rel, "shards/") || !strings.Contains(rel, "/bases/") || !strings.HasSuffix(rel, "/manifest.pb") {
+	seen := map[string]bool{}
+	for _, ci := range dest.OpenCommits() {
+		nb, ok := ci.Commit.Bases.(backupfmt.NewBases)
+		if !ok {
 			continue
 		}
-		raw, exists := srv.RawObject(k)
-		if !exists {
-			continue
+		for _, sb := range nb.State.Bases {
+			fullKey := prefix + sb.Manifest.String()
+			if seen[fullKey] {
+				continue
+			}
+			seen[fullKey] = true
+			out[sb.ShardID] = append(out[sb.ShardID], archiveBaseDetail{
+				key:     fullKey,
+				cutTime: sb.CutTime,
+				lsn:     sb.CheckpointLSN,
+			})
 		}
-		_, payload, err := backupfmt.DecodeEnvelope(raw)
-		if err != nil {
-			continue
-		}
-		m, err := backupfmt.DecodeBaseManifest(payload)
-		if err != nil {
-			continue
-		}
-		out[m.ShardID] = append(out[m.ShardID], archiveBaseDetail{key: k, cutTime: m.CutTime, lsn: m.CheckpointLSN})
 	}
 	return out, len(out) > 0
 }
 
-func archiveWindow(srv *s3fake.Server, prefix string, wantShards []ids.ShardID) (tMin, tSafe backupfmt.UnixNanos, ok bool) {
-	wm, _, wmOK := readArchiveWatermarks(srv, prefix)
-	if !wmOK {
+func archiveWindow(dest archive.Destination) (tMin, tSafe backupfmt.UnixNanos, ok bool) {
+	r, has := dest.Restorable().Get()
+	if !has {
 		return 0, 0, false
 	}
-	wmByShard := make(map[ids.ShardID]backupfmt.ShardWatermark, len(wm.Watermarks))
-	for _, sw := range wm.Watermarks {
-		wmByShard[sw.ShardID] = sw
-	}
-	bases, baseOK := readArchiveBaseDetails(srv, prefix)
-	if !baseOK {
-		return 0, 0, false
-	}
-	for i, sid := range wantShards {
-		sb := bases[sid]
-		sw, hasWM := wmByShard[sid]
-		if len(sb) == 0 || !hasWM {
-			return 0, 0, false
-		}
-		minCut := sb[0].cutTime
-		for _, b := range sb[1:] {
-			minCut = min(minCut, b.cutTime)
-		}
-		if i == 0 {
-			tMin, tSafe = minCut, sw.HighTime
-		} else {
-			tMin = max(tMin, minCut)
-			tSafe = min(tSafe, sw.HighTime)
-		}
-	}
-	return tMin, tSafe, tSafe > tMin
+	return r.First, r.Last, r.Last >= r.First
 }
 
 func checkArchiveCoversBurst(bases map[ids.ShardID][]archiveBaseDetail, wantShards []ids.ShardID, burstAt time.Time) error {
@@ -203,52 +181,39 @@ func checkArchiveCoversBurst(bases map[ids.ShardID][]archiveBaseDetail, wantShar
 	return nil
 }
 
-func watermarksAtOrPast(srv *s3fake.Server, prefix string, wantShards []ids.ShardID, floor backupfmt.UnixNanos) bool {
-	wm, bases, ok := readArchiveWatermarks(srv, prefix)
+func restorableAtOrPast(dest archive.Destination, wantShards []ids.ShardID, floor backupfmt.UnixNanos) bool {
+	if !allShardsHaveBases(dest, wantShards) {
+		return false
+	}
+	r, ok := dest.Restorable().Get()
+	return ok && r.Last >= floor
+}
+
+func allShardsHaveBases(dest archive.Destination, wantShards []ids.ShardID) bool {
+	snap, ok := dest.Latest().(archive.Snapshot)
 	if !ok {
 		return false
 	}
-	wmByShard := make(map[ids.ShardID]backupfmt.ShardWatermark, len(wm.Watermarks))
-	for _, sw := range wm.Watermarks {
-		wmByShard[sw.ShardID] = sw
+	have := make(map[ids.ShardID]bool, len(snap.Shards))
+	for _, ss := range snap.Shards {
+		have[ss.ShardID] = true
 	}
 	for _, sid := range wantShards {
-		sw, exists := wmByShard[sid]
-		if !exists || sw.HighTime < floor || len(bases[sid]) == 0 {
+		if !have[sid] {
 			return false
 		}
 	}
 	return true
 }
 
-func allShardsHaveBases(srv *s3fake.Server, prefix string, wantShards []ids.ShardID) bool {
-	if _, ok := srv.RawObject(prefix + "marker"); !ok {
-		return false
-	}
-	_, bases, ok := readArchiveWatermarks(srv, prefix)
-	if !ok {
-		return false
-	}
-	for _, sid := range wantShards {
-		if len(bases[sid]) == 0 {
-			return false
-		}
-	}
-	return true
-}
-
-func latestBaseManifestKeys(srv *s3fake.Server, prefix string) map[ids.ShardID]string {
+func latestBaseManifestKeys(dest archive.Destination, prefix string) map[ids.ShardID]string {
 	out := map[ids.ShardID]string{}
-	bases, ok := readArchiveBaseDetails(srv, prefix)
+	snap, ok := dest.Latest().(archive.Snapshot)
 	if !ok {
 		return out
 	}
-	for sid, list := range bases {
-		for _, b := range list {
-			if b.key > out[sid] {
-				out[sid] = b.key
-			}
-		}
+	for _, ss := range snap.Shards {
+		out[ss.ShardID] = prefix + ss.Base.Manifest.String()
 	}
 	return out
 }
@@ -264,7 +229,7 @@ func allShardsAdvancedManifests(before, after map[ids.ShardID]string, wantShards
 	return true
 }
 
-func parseBaseManifestPutShard(req s3fake.RecordedRequest, prefix string) (ids.ShardID, string, bool) {
+func parseBaseFilePutShard(req s3fake.RecordedRequest, prefix string) (ids.ShardID, string, bool) {
 	if req.Method != http.MethodPut || req.Status != http.StatusOK {
 		return "", "", false
 	}
@@ -275,47 +240,43 @@ func parseBaseManifestPutShard(req s3fake.RecordedRequest, prefix string) (ids.S
 	if !ok {
 		return "", "", false
 	}
-	if _, err := backupfmt.ParseObjectKey(rel); err != nil {
-		return "", "", false
-	}
-	rest, ok := strings.CutPrefix(rel, "shards/")
+	parsed, ok := parseObjectKeyFromRel(rel)
 	if !ok {
 		return "", "", false
 	}
-	shardStr, tail, ok := strings.Cut(rest, "/")
-	if !ok || !strings.HasPrefix(tail, "bases/") || !strings.HasSuffix(tail, "/manifest.pb") {
+	fo, ok := parsed.(backupfmt.FileObject)
+	if !ok {
 		return "", "", false
 	}
-	return ids.ShardID(shardStr), req.Key, true
+	return fo.Shard, req.Key, true
+}
+
+func parseObjectKeyFromRel(rel string) (backupfmt.HistoryObject, bool) {
+	key, err := backupfmt.ParseObjectKey(rel)
+	if err != nil {
+		return nil, false
+	}
+	return backupfmt.ParseHistoryObject(key)
 }
 
 // postBase3GCPassCompleted reports whether reqs contains a successful base
-// manifest PUT newer than base2Latest for every shard in wantShards followed
-// by a complete retention GC pass (listing bases for every shard in wantShards
-// and then incomplete uploads for shards/, watermarks/single.pb, and marker).
-func postBase3GCPassCompleted(reqs []s3fake.RecordedRequest, prefix string, wantShards []ids.ShardID, base2Latest map[ids.ShardID]string) bool {
+// file PUT newer than base2Latest for every shard in wantShards followed by a
+// complete retention GC listing pass under the destination's h/<dest>/ prefix.
+func postBase3GCPassCompleted(reqs []s3fake.RecordedRequest, prefix string, destID backupfmt.DestinationID, hist backupfmt.HistoryRef, wantShards []ids.ShardID, base2Latest map[ids.ShardID]string) bool {
 	if len(wantShards) == 0 {
 		return false
 	}
 	wantSet := make(map[ids.ShardID]struct{}, len(wantShards))
-	baseListPrefixes := make(map[string]ids.ShardID, len(wantShards))
 	for _, sid := range wantShards {
 		if base2Latest[sid] == "" {
 			return false
 		}
 		wantSet[sid] = struct{}{}
-		baseListPrefixes[prefix+"shards/"+string(sid)+"/bases/"] = sid
 	}
-	wantIncomplete := map[string]struct{}{
-		prefix + "shards/":              {},
-		prefix + "watermarks/single.pb": {},
-		prefix + "marker":               {},
-	}
-
 	seenBase3 := make(map[ids.ShardID]struct{}, len(wantSet))
 	lastBase3Idx := -1
 	for i, req := range reqs {
-		sid, key, ok := parseBaseManifestPutShard(req, prefix)
+		sid, key, ok := parseBaseFilePutShard(req, prefix)
 		if !ok {
 			continue
 		}
@@ -334,60 +295,34 @@ func postBase3GCPassCompleted(reqs []s3fake.RecordedRequest, prefix string, want
 		return false
 	}
 
-	listedBases := make(map[ids.ShardID]struct{}, len(wantSet))
-	listedIncomplete := make(map[string]struct{}, len(wantIncomplete))
-	sawIncomplete := false
+	wantFileList := prefix + backupfmt.FilePrefix(destID, hist)
+	wantCommitList := prefix + backupfmt.CommitPrefix(destID, hist)
+	wantWALList := prefix + backupfmt.WALPrefix(destID, hist)
+	wantIncomplete := prefix + backupfmt.DestinationPrefix(destID)
+	var listedFiles, listedCommits, listedWAL, listedIncomplete bool
 	for _, req := range reqs[lastBase3Idx+1:] {
-		if req.Method != http.MethodGet || req.Key != "" {
+		if req.Method != http.MethodGet || req.Key != "" || req.Status != http.StatusOK {
 			continue
 		}
 		q, err := url.ParseQuery(req.RawQuery)
 		if err != nil {
 			continue
 		}
-		if q.Get("list-type") == "2" {
-			if q.Get("continuation-token") != "" {
-				continue
+		if q.Get("list-type") == "2" && q.Get("continuation-token") == "" {
+			switch q.Get("prefix") {
+			case wantFileList:
+				listedFiles = true
+			case wantCommitList:
+				listedCommits = true
+			case wantWALList:
+				listedWAL = true
 			}
-			sid, ok := baseListPrefixes[q.Get("prefix")]
-			if !ok {
-				continue
-			}
-			if req.Status != http.StatusOK {
-				clear(listedBases)
-				clear(listedIncomplete)
-				sawIncomplete = false
-				continue
-			}
-			if _, dup := listedBases[sid]; sawIncomplete || dup {
-				clear(listedBases)
-				clear(listedIncomplete)
-				sawIncomplete = false
-			}
-			listedBases[sid] = struct{}{}
-			continue
 		}
-		if q.Has("uploads") {
-			if q.Get("key-marker") != "" {
-				continue
-			}
-			pfx := q.Get("prefix")
-			if _, ok := wantIncomplete[pfx]; !ok {
-				continue
-			}
-			if req.Status != http.StatusOK {
-				clear(listedBases)
-				clear(listedIncomplete)
-				sawIncomplete = false
-				continue
-			}
-			sawIncomplete = true
-			if len(listedBases) == len(wantSet) {
-				listedIncomplete[pfx] = struct{}{}
-				if len(listedIncomplete) == len(wantIncomplete) {
-					return true
-				}
-			}
+		if q.Has("uploads") && q.Get("key-marker") == "" && q.Get("prefix") == wantIncomplete {
+			listedIncomplete = true
+		}
+		if listedFiles && listedCommits && listedWAL && listedIncomplete {
+			return true
 		}
 	}
 	return false
@@ -509,17 +444,14 @@ func sendBackupStep(ctx context.Context, client *serverClient, life int, step wo
 }
 
 func writeArchiveObs(srv *s3fake.Server, prefix, bucket string, life int, at int, sw *backupSidecarWriter) (map[string][]byte, error) {
-	wm, bases, ok := readArchiveWatermarks(srv, prefix)
+	dest, objs, ok := readArchive(srv, prefix)
 	if !ok {
-		return nil, errors.New("archive watermarks unavailable for observation")
+		return nil, errors.New("archive unavailable or invalid for observation")
 	}
-	wmLSNs := make(map[ids.ShardID]logentry.LSN, len(wm.Watermarks))
-	highTimes := make(map[ids.ShardID]backupfmt.UnixNanos, len(wm.Watermarks))
-	for _, s := range wm.Watermarks {
-		wmLSNs[s.ShardID] = s.ShippedLSN
-		highTimes[s.ShardID] = s.HighTime
+	wmLSNs, highTimes, bases, ok := archiveLatestEnds(dest)
+	if !ok {
+		return nil, errors.New("archive has no restorable commit for observation")
 	}
-	objs := collectPrefixedS3Objects(srv, prefix)
 	sw.sidecar.Observations = append(sw.sidecar.Observations, history.BackupObservation{
 		Kind: history.ArchiveObservation{
 			Life:          life,
@@ -670,45 +602,29 @@ type archivedStepRef struct {
 	marker int64
 }
 
-func loadArchiveMarkerTables(srv *s3fake.Server, prefix string, metaFrames map[logentry.LSN]backup.DecodedWALFrame) (map[ids.ObjectID]*catalog.Table, map[ids.ObjectID]string, error) {
-	bases, ok := readArchiveBaseDetails(srv, prefix)
-	if !ok || len(bases[shardmap.MetaID]) == 0 {
-		return nil, nil, errors.New("archive missing meta base checkpoint")
+func loadArchiveMarkerTables(dest archive.Destination, metaFrames map[logentry.LSN]archive.WALFrame) (map[ids.ObjectID]*catalog.Table, map[ids.ObjectID]string, error) {
+	snap, ok := dest.Latest().(archive.Snapshot)
+	if !ok {
+		return nil, nil, errors.New("archive has no restorable snapshot")
 	}
-	latest := bases[shardmap.MetaID][0]
-	for _, b := range bases[shardmap.MetaID][1:] {
-		if b.lsn > latest.lsn {
-			latest = b
+	var metaSnap opt.Val[archive.ShardSnapshot]
+	for _, ss := range snap.Shards {
+		if ss.ShardID == shardmap.MetaID {
+			metaSnap = opt.Some(ss)
+			break
 		}
 	}
-	rawManifest, exists := srv.RawObject(latest.key)
-	if !exists {
-		return nil, nil, fmt.Errorf("archive missing meta base manifest %s", latest.key)
-	}
-	_, manifestPayload, err := backupfmt.DecodeEnvelope(rawManifest)
-	if err != nil {
-		return nil, nil, fmt.Errorf("decode meta base manifest envelope %s: %w", latest.key, err)
-	}
-	manifest, err := backupfmt.DecodeBaseManifest(manifestPayload)
-	if err != nil {
-		return nil, nil, fmt.Errorf("decode meta base manifest %s: %w", latest.key, err)
+	meta, ok := metaSnap.Get()
+	if !ok {
+		return nil, nil, errors.New("archive missing meta base checkpoint")
 	}
 	mem := vfs.NewMem()
 	const metaDir = "meta"
 	if err := vfs.MkdirAll(mem, metaDir); err != nil {
 		return nil, nil, err
 	}
-	for _, f := range manifest.Files {
-		objKey := prefix + "shards/" + string(shardmap.MetaID) + "/objects/" + hex.EncodeToString(f.SHA256[:])
-		rawObj, objOK := srv.RawObject(objKey)
-		if !objOK {
-			return nil, nil, fmt.Errorf("archive missing meta object %s", objKey)
-		}
-		_, payload, err := backupfmt.DecodeEnvelope(rawObj)
-		if err != nil {
-			return nil, nil, fmt.Errorf("decode meta object %s: %w", objKey, err)
-		}
-		full := filepath.Join(metaDir, filepath.FromSlash(f.Path))
+	for _, f := range meta.Files {
+		full := filepath.Join(metaDir, filepath.FromSlash(f.Meta.Path))
 		if err := vfs.MkdirAll(mem, filepath.Dir(full)); err != nil {
 			return nil, nil, err
 		}
@@ -716,7 +632,7 @@ func loadArchiveMarkerTables(srv *s3fake.Server, prefix string, metaFrames map[l
 		if err != nil {
 			return nil, nil, err
 		}
-		_, werr := mf.Write(payload)
+		_, werr := mf.Write(f.Data)
 		serr := mf.Sync()
 		cerr := mf.Close()
 		if err := errors.Join(werr, serr, cerr); err != nil {
@@ -768,7 +684,7 @@ func loadArchiveMarkerTables(srv *s3fake.Server, prefix string, metaFrames map[l
 	// Apply meta WAL entries after the base checkpoint so marker tables
 	// created after the latest base are resolved too.
 	for _, lsn := range slices.Sorted(maps.Keys(metaFrames)) {
-		if lsn <= manifest.CheckpointLSN {
+		if lsn <= meta.Manifest.CheckpointLSN {
 			continue
 		}
 		fr := metaFrames[lsn]
@@ -797,39 +713,17 @@ func loadArchiveMarkerTables(srv *s3fake.Server, prefix string, metaFrames map[l
 	return wantTables, wantNames, nil
 }
 
-func archivedWALCommitTimes(srv *s3fake.Server, prefix string) (archivedWALLog, error) {
-	byShardLSN := map[ids.ShardID]map[logentry.LSN]backup.DecodedWALFrame{}
-	for _, k := range srv.Keys() {
-		rel, ok := strings.CutPrefix(k, prefix)
-		if !ok || !strings.HasPrefix(rel, "shards/") || !strings.HasSuffix(rel, ".wal") {
-			continue
-		}
-		rest := strings.TrimPrefix(rel, "shards/")
-		shardStr, tail, ok := strings.Cut(rest, "/")
-		if !ok || !strings.HasPrefix(tail, "wal/") {
-			continue
-		}
-		raw, exists := srv.RawObject(k)
-		if !exists {
-			continue
-		}
-		_, payload, err := backupfmt.DecodeEnvelope(raw)
-		if err != nil {
-			return archivedWALLog{}, fmt.Errorf("decode WAL envelope %s: %w", k, err)
-		}
-		frames, err := backup.DecodeWALFrames(payload)
-		if err != nil {
-			return archivedWALLog{}, fmt.Errorf("decode WAL frames in %s: %w", k, err)
-		}
-		sid := ids.ShardID(shardStr)
-		if byShardLSN[sid] == nil {
-			byShardLSN[sid] = map[logentry.LSN]backup.DecodedWALFrame{}
-		}
-		for _, fr := range frames {
-			byShardLSN[sid][fr.Meta.LSN] = fr
+func archivedWALCommitTimes(dest archive.Destination) (archivedWALLog, error) {
+	byShardLSN := map[ids.ShardID]map[logentry.LSN]archive.WALFrame{}
+	for _, ci := range dest.OpenCommits() {
+		for _, cf := range ci.Frames {
+			if byShardLSN[cf.ShardID] == nil {
+				byShardLSN[cf.ShardID] = map[logentry.LSN]archive.WALFrame{}
+			}
+			byShardLSN[cf.ShardID][cf.Frame.Meta.LSN] = cf.Frame
 		}
 	}
-	markerTables, markerNames, err := loadArchiveMarkerTables(srv, prefix, byShardLSN[shardmap.MetaID])
+	markerTables, markerNames, err := loadArchiveMarkerTables(dest, byShardLSN[shardmap.MetaID])
 	if err != nil {
 		return archivedWALLog{}, err
 	}
@@ -903,21 +797,4 @@ func checkWALMonotonicAndSplit(log archivedWALLog, early, late archivedStepRef, 
 		return fmt.Errorf("PITR cut %d did not fall in [%s=%d, %s=%d)", cut, early.label, earlyTime, late.label, lateTime)
 	}
 	return nil
-}
-
-func parseWALSpanFile(name string) (first, last logentry.LSN, ok bool) {
-	span, found := strings.CutSuffix(name, ".wal")
-	if !found {
-		return 0, 0, false
-	}
-	a, b, found := strings.Cut(span, "-")
-	if !found {
-		return 0, 0, false
-	}
-	f, ferr := strconv.ParseUint(a, 10, 64)
-	l, lerr := strconv.ParseUint(b, 10, 64)
-	if ferr != nil || lerr != nil {
-		return 0, 0, false
-	}
-	return logentry.LSN(f), logentry.LSN(l), f <= l
 }

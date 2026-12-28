@@ -503,7 +503,7 @@ func TestDMLAndTTLMultiChunkScaleBackupRestoreClone(t *testing.T) {
 		sqlStep("INSERT INTO bk_done (id, note) VALUES (1, 'd0'), (2, 'd0')"),
 		sqlStep("INSERT INTO bk_kill (id, note) VALUES (1, 'k0'), (2, 'k0')"),
 	)
-	waitAllBasesPresent(t, bdir, 10)
+	waitBackupReady(t, cl)
 
 	control := func(c *client, tn, sql string) (*osmiav1.ControlJobResponse, outcome) {
 		t.Helper()
@@ -565,7 +565,7 @@ func TestDMLAndTTLMultiChunkScaleBackupRestoreClone(t *testing.T) {
 	runningID := startJob("", "START JOB UPDATE bk_run SET note = 'r-after'")
 
 	clk.step(2 * time.Second)
-	waitShippedPast(t, bdir, t0.Add(time.Second))
+	waitRestorablePast(t, cl, t0.Add(time.Second))
 
 	cloneDir := filepath.Join(t.TempDir(), "clone")
 	if cr := runCLI(t, []string{"clone", "--from", s.addr, "--data-dir", cloneDir}, nil, ""); cr.code != 0 {

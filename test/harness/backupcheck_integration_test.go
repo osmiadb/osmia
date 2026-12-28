@@ -1,9 +1,7 @@
 package harness_test
 
 import (
-	"crypto/sha256"
 	"fmt"
-	"hash/crc32"
 	"io"
 	"math"
 	"path/filepath"
@@ -33,6 +31,7 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/storage/stream"
+	"github.com/osmiadb/osmia/test/harness/archive/archivetest"
 	"github.com/osmiadb/osmia/test/harness/check/backupcheck"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 )
@@ -92,13 +91,14 @@ func buildIntegArchive(
 ) (*objstore.Mem, map[string][]byte) {
 	t.Helper()
 	ctx := t.Context()
-	store := objstore.NewMem()
-	objs := map[string][]byte{}
-	put := func(key backupfmt.ObjectKey, data []byte) {
-		if err := store.Put(ctx, key, data); err != nil {
-			t.Fatal(err)
-		}
-		objs[key.String()] = data
+	b := archivetest.New(dbID)
+	histID, err := archivetest.MakeHistoryID(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hist, err := b.StartHistory(1, 1, histID, opt.None[backupfmt.Cut](), opt.None[backupfmt.Floor](), tBase)
+	if err != nil {
+		t.Fatal(err)
 	}
 
 	clk := clock.Real{}
@@ -113,9 +113,18 @@ func buildIntegArchive(
 		t.Fatal(err)
 	}
 	rawID := testHistoryFromDBID(t, dbID, 1).Bytes()
-	crcTbl := crc32.MakeTable(crc32.Castagnoli)
 	shards := append([]ids.ShardID{shardmap.MetaID, shardmap.GlobalID}, sm.ActiveTenantShards()...)
-	var wms []backupfmt.ShardWatermark
+	var (
+		baseStates []backupfmt.ShardBase
+		commitWAL  []backupfmt.CommitWAL
+		ends       []backupfmt.ShardEnd
+	)
+	commitCut := tSafe
+	for _, sid := range shards {
+		for _, we := range walByShard[sid] {
+			commitCut = max(commitCut, we.meta.Time)
+		}
+	}
 
 	for _, sid := range shards {
 		mem := vfs.NewMem()
@@ -150,7 +159,7 @@ func buildIntegArchive(
 		if err != nil {
 			t.Fatal(err)
 		}
-		var bfiles []backupfmt.BaseFile
+		var specs []archivetest.FileSpec
 		for _, f := range snap.Files() {
 			sr, err := snap.Open(f.Path)
 			if err != nil {
@@ -160,102 +169,67 @@ func buildIntegArchive(
 			if err != nil {
 				t.Fatal(err)
 			}
-			sum := sha256.Sum256(data)
-			objKey, err := backupfmt.ObjectBlobKey(sid, sum)
-			if err != nil {
-				t.Fatal(err)
-			}
-			env, err := backupfmt.EncodeEnvelope(dbID, data)
-			if err != nil {
-				t.Fatal(err)
-			}
-			put(objKey, env)
-			bfiles = append(bfiles, backupfmt.BaseFile{
-				Path: f.Path, SHA256: sum, Size: uint64(len(data)), CRC32C: crc32.Checksum(data, crcTbl),
-			})
+			specs = append(specs, archivetest.FileSpec{Path: f.Path, Data: data})
 		}
 		if err := snap.Close(); err != nil {
 			t.Fatal(err)
 		}
 		baseLSN := m.AppliedLSN()
-		baseCat := m.CatalogVersion()
 		if err := m.Close(); err != nil {
 			t.Fatal(err)
 		}
-		mPayload, err := backupfmt.EncodeBaseManifest(backupfmt.BaseManifest{
-			Version:        backupfmt.ManifestVersion,
-			DatabaseID:     dbID,
-			ShardID:        sid,
-			CheckpointLSN:  baseLSN,
-			CutTime:        tBase,
-			CatalogVersion: ids.CatalogVersion(baseCat),
-			ShardMapEpoch:  sm.Epoch,
-			Files:          bfiles,
-		})
+		sb, err := b.PutBase(hist, 1, sid, baseLSN, tBase, backupfmt.Place{History: 1, Seq: 1}, specs, tBase)
 		if err != nil {
 			t.Fatal(err)
 		}
-		mKey, err := backupfmt.BaseManifestKey(sid, baseLSN, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		mEnv, err := backupfmt.EncodeEnvelope(dbID, mPayload)
-		if err != nil {
-			t.Fatal(err)
-		}
-		put(mKey, mEnv)
+		baseStates = append(baseStates, sb)
 
 		shipped := baseLSN
-		for _, we := range walByShard[sid] {
-			enc, err := logentry.EncodeEntry(we.entry)
+		if wes := walByShard[sid]; len(wes) > 0 {
+			var frameSpecs []archivetest.WALFrameSpec
+			for _, we := range wes {
+				enc, err := logentry.EncodeEntry(we.entry)
+				if err != nil {
+					t.Fatal(err)
+				}
+				frameSpecs = append(frameSpecs, archivetest.WALFrameSpec{Meta: we.meta, Entry: enc})
+				shipped = max(shipped, we.meta.LSN)
+			}
+			frames, err := archivetest.EncodeWALFrames(frameSpecs)
 			if err != nil {
 				t.Fatal(err)
 			}
-			frame, err := backup.EncodeWALFrame(nil, we.meta, enc)
-			if err != nil {
-				t.Fatal(err)
-			}
-			wKey, err := backupfmt.WalSegmentKey(sid, we.meta.LSN, we.meta.LSN)
-			if err != nil {
-				t.Fatal(err)
-			}
-			wEnv, err := backupfmt.EncodeEnvelope(dbID, frame)
-			if err != nil {
-				t.Fatal(err)
-			}
-			put(wKey, wEnv)
-			shipped = max(shipped, we.meta.LSN)
+			commitWAL = append(commitWAL, backupfmt.CommitWAL{
+				ShardID:  sid,
+				FirstLSN: wes[0].meta.LSN,
+				LastLSN:  wes[len(wes)-1].meta.LSN,
+				Payload:  backupfmt.InlineWAL{Frames: frames},
+			})
 		}
-		wms = append(wms, backupfmt.ShardWatermark{ShardID: sid, ShippedLSN: shipped, HighTime: tSafe})
+		ends = append(ends, backupfmt.ShardEnd{ShardID: sid, LSN: shipped})
 	}
-	writer, err := backupfmt.ParseWriterID("single")
-	if err != nil {
+	if _, _, err := b.PutCommit(hist, backupfmt.Commit{
+		Place:      backupfmt.Place{History: 1, Seq: 1},
+		BootSeq:    1,
+		CutTime:    commitCut,
+		Restorable: true,
+		Ends:       ends,
+		WAL:        commitWAL,
+		Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: baseStates}},
+	}); err != nil {
 		t.Fatal(err)
 	}
-	wmPayload, err := backupfmt.EncodeNodeWatermarks(backupfmt.NodeWatermarks{
-		DatabaseID: dbID, WriterID: writer, Watermarks: wms,
-	})
-	if err != nil {
-		t.Fatal(err)
+	objs := b.Objects()
+	store := objstore.NewMem()
+	for k, data := range objs {
+		key, err := backupfmt.ParseObjectKey(k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Put(ctx, key, data); err != nil {
+			t.Fatal(err)
+		}
 	}
-	wmKey, err := backupfmt.WatermarksKey(writer)
-	if err != nil {
-		t.Fatal(err)
-	}
-	wmEnv, err := backupfmt.EncodeEnvelope(dbID, wmPayload)
-	if err != nil {
-		t.Fatal(err)
-	}
-	put(wmKey, wmEnv)
-	mPayload, err := backupfmt.EncodeMarker(backupfmt.Marker{DatabaseID: dbID, CreatedAt: tBase})
-	if err != nil {
-		t.Fatal(err)
-	}
-	mEnv, err := backupfmt.EncodeEnvelope(dbID, mPayload)
-	if err != nil {
-		t.Fatal(err)
-	}
-	put(backupfmt.MarkerKey(), mEnv)
 	return store, objs
 }
 

@@ -56,6 +56,12 @@ func definedEvents(t *testing.T) map[string]logEvent {
 		events.BackupFailing,
 		events.BackupRecovered,
 		events.BackupDestinationInUse,
+		events.BackupHistoryConflict,
+		events.BackupDestinationMissing,
+		events.BackupDestinationChanged,
+		events.BackupClosedWithDifferentRetention,
+		events.BackupUnrestorableStarted,
+		events.BackupUnrestorableRecovered,
 		events.JwksFetchFailing,
 		events.JwksFetchRecovered,
 		events.LeaderChanged,
@@ -385,15 +391,16 @@ func TestEventFieldNamesFollowTheRules(t *testing.T) {
 			}
 		}
 	}
-	// An unsigned integer field is a size with its unit, a dimensionless count,
-	// or a number that identifies a version, a level, or an epoch.
-	sizeUnit := regexp.MustCompile(`_bytes$`)
+	// An unsigned integer field is a size or a duration with its unit, a
+	// dimensionless count, or a number that identifies a version, a level, or
+	// an epoch.
+	unitSuffix := regexp.MustCompile(`_(bytes|seconds)$`)
 	countField := regexp.MustCompile(`(^count$|_count$)`)
 	identifier := regexp.MustCompile(`(^epoch$|_(version|level)$)`)
 	for name, e := range definedEvents(t) {
 		for k, kind := range e.kinds {
-			if kind == slog.KindUint64 && !sizeUnit.MatchString(k) && !countField.MatchString(k) && !identifier.MatchString(k) {
-				t.Errorf("the size field %s of the event %s has no unit in its name", k, name)
+			if kind == slog.KindUint64 && !unitSuffix.MatchString(k) && !countField.MatchString(k) && !identifier.MatchString(k) {
+				t.Errorf("the number field %s of the event %s has no unit in its name", k, name)
 			}
 		}
 	}

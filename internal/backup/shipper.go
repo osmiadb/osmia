@@ -10,11 +10,15 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/backup/internal/ledger"
 	"github.com/osmiadb/osmia/internal/backup/objstore"
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -23,21 +27,60 @@ import (
 )
 
 const (
-	defaultWALInterval     = time.Second
-	defaultGCInterval      = time.Hour
+	defaultWALInterval = time.Second
+	// defaultKeepaliveInterval is how often a database without new entries
+	// writes a commit that advances only the cut time, so that its restorable
+	// time moves forward and a copy started later is refused.
+	defaultKeepaliveInterval = time.Minute
+	smallKeepaliveInterval   = time.Second
+	defaultGCInterval        = time.Hour
+	// defaultGCGrace is the time between a Close item in the log and the
+	// deletion of objects closed by it.
+	defaultGCGrace = time.Hour
+	// lookInterval is how often the server checks the destination log.
+	lookInterval           = 5 * time.Second
 	defaultBaseMinBytes    = int64(4 << 20)
 	defaultBaseCooldown    = 5 * time.Minute
 	smallBaseCooldown      = time.Second
 	defaultBasePeriodic    = 156 * time.Hour
 	defaultWatchdogTimeout = 2 * time.Minute
 	maxWALObjectBytes      = 8 << 20
-	singleWriterName       = "single"
 
-	defectBackupSkipsWALFrame = testport.BackupSkipsWALFrame
-	defectRestoreSkipsRefLSN  = testport.RestoreSkipsRefLSN
+	defectBackupSkipsWALFrame        = testport.BackupSkipsWALFrame
+	defectBackupReleasesWithoutProof = testport.BackupReleasesWithoutProof
+	defectRestoreSkipsRefLSN         = testport.RestoreSkipsRefLSN
 )
 
 func defectOn(name string) bool { return testport.Enabled && testport.Defect(name) }
+
+// HaltReason identifies why backup shipping and retention stopped permanently
+// while the server keeps serving requests.
+type HaltReason uint8
+
+const (
+	// HaltHistoryConflict indicates that another writer took the next commit
+	// position or the destination moved past this data directory.
+	HaltHistoryConflict HaltReason = iota + 1
+	// HaltDestinationMissing indicates that confirmed log or commit records
+	// disappeared from the destination.
+	HaltDestinationMissing
+	// HaltDestinationInUse indicates that the destination belongs to another
+	// database, another branch, or an incompatible format.
+	HaltDestinationInUse
+)
+
+// String returns the system.server backup_halt_reason string for r.
+func (r HaltReason) String() string {
+	switch r {
+	case HaltHistoryConflict:
+		return "HISTORY_CONFLICT"
+	case HaltDestinationMissing:
+		return "DESTINATION_MISSING"
+	case HaltDestinationInUse:
+		return "DESTINATION_IN_USE"
+	}
+	return ""
+}
 
 // ErrRangeReclaimed reports that a requested WAL LSN was already reclaimed
 // locally before shipping could read it.
@@ -56,11 +99,17 @@ func (e *RangeReclaimedError) Error() string {
 
 func (e *RangeReclaimedError) Unwrap() error { return ErrRangeReclaimed }
 
-// Options carries the destination store and retention period supplied by
-// bootstrap without requiring callers to import internal/backup/objstore when
-// forwarding Options.
+// RecordFile is the name of the durable backup ledger record inside the data
+// directory.
+const RecordFile = "backup-state"
+
+// Options carries the destination store, canonical URL, and retention period
+// supplied by bootstrap.
 type Options struct {
-	Store     objstore.Store
+	Store objstore.Store
+	// URL names the destination in the data directory record, without
+	// credentials.
+	URL       string
 	Retention time.Duration
 }
 
@@ -73,9 +122,8 @@ type CheckpointFile struct {
 // HeldCheckpoint is the narrow interface over one shard's pinned checkpoint
 // files. A file passes Check before the backup or a clone uses its checksums,
 // and Open gives the last byte of the file only when all its bytes have the
-// checksums that Check returned. A file that fails either way is damaged on
-// the disk of the node, and stops the node. Check calls mayRead before each
-// read, and ends with its error.
+// checksums that Check returned. Check calls mayRead before each read, and ends
+// with its error.
 type HeldCheckpoint interface {
 	LSN() logentry.LSN
 	LeaderTime() time.Time
@@ -86,15 +134,25 @@ type HeldCheckpoint interface {
 	Close() error
 }
 
+// Record is the durable place of the ledger record in the data directory.
+type Record = ledger.Local
+
 // Host supplies the node operations that Shipper needs without depending on
 // package node.
 type Host interface {
-	DatabaseID() opt.Val[ids.DatabaseID]
+	DatabaseHistory() opt.Val[ids.DatabaseHistory]
 	ShardIDs() []ids.ShardID
-	CloseShardTime(ctx context.Context, shardID ids.ShardID) (time.Time, logentry.LSN, error)
+	// CloseCut returns one time for all shards. Every entry up to it is
+	// committed, and no later entry has a time up to it.
+	CloseCut(ctx context.Context) (time.Time, error)
 	ScanShardRange(ctx context.Context, shardID ids.ShardID, afterLSN, upToLSN logentry.LSN, fn func(logentry.LSN, []byte) error) error
 	AdvanceWatermarkFloor(t time.Time) error
+	// CommittedLSN returns the last committed LSN of the shard, which is
+	// durable on this node.
+	CommittedLSN(shardID ids.ShardID) (logentry.LSN, error)
 	MarkShipped(shardID ids.ShardID, lsn logentry.LSN) error
+	// BackupRecord is the record of the ledger in the data directory.
+	BackupRecord() ledger.Local
 	UnshippedBytes() int64
 	HoldShardCheckpoint(ctx context.Context, shardID ids.ShardID) (HeldCheckpoint, error)
 	ShardMapEpoch() ids.ShardMapEpoch
@@ -104,65 +162,89 @@ type Host interface {
 // Config configures a Shipper.
 type Config struct {
 	Store     objstore.Store
+	URL       string
 	Retention time.Duration
 	Host      Host
 	Clock     clock.Clock
 	Logger    *logging.Logger
-	// OnFirstLag runs outside Shipper.mu once after the first send completes
-	// and backup_lag becomes non-NULL.
+	// OnFirstLag runs outside Shipper.mu once after the first restorable
+	// commit completes and backup_lag becomes non-NULL.
 	OnFirstLag func()
 
 	// Optional overrides for unit tests; zero selects defaults.
-	WALInterval     time.Duration
-	GCInterval      time.Duration
-	BaseMinBytes    int64
-	BaseCooldown    time.Duration
-	BasePeriodic    time.Duration
-	WatchdogTimeout time.Duration
+	WALInterval       time.Duration
+	KeepaliveInterval time.Duration
+	GCInterval        time.Duration
+	GCGrace           time.Duration
+	BaseMinBytes      int64
+	BaseCooldown      time.Duration
+	BasePeriodic      time.Duration
+	WatchdogTimeout   time.Duration
 }
 
-type markerState interface {
-	isMarkerState()
+// Stats holds the live backup status reported to system.server and /metrics.
+type Stats struct {
+	PendingWALBytes uint64
+	Lag             opt.Val[time.Duration]
+	HaltReason      opt.Val[HaltReason]
+	RestorableFrom  opt.Val[time.Time]
+	RestorableTo    opt.Val[time.Time]
+	Unrestorable    bool
 }
-
-type (
-	markerUnverified    struct{}
-	markerVerified      struct{}
-	markerForeignHalted struct{}
-)
-
-func (markerUnverified) isMarkerState()    {}
-func (markerVerified) isMarkerState()      {}
-func (markerForeignHalted) isMarkerState() {}
 
 type failureSubsystem uint8
 
 const (
-	subsysMarker failureSubsystem = iota
-	subsysRecovery
+	subsysRecovery failureSubsystem = iota
+	subsysLook
+	subsysRange
 	subsysWAL
 	subsysBase
 	subsysGC
 	subsysCount
 )
 
+type adoptMode uint8
+
+const (
+	adoptBoot adoptMode = iota
+	adoptSettle
+	adoptCommit
+)
+
 // baseCut is the instant at which a base checkpoint was cut. The periodic
 // cadence is measured from it, and the manifest of a checkpoint without an
-// entry has it as the cut time. It is read once, before the checkpoint is held:
-// the upload takes time, and the destination can show the manifest before its
-// Put returns, or when its Put fails.
+// entry has it as the cut time. It is read once, before the checkpoint is held.
 type baseCut struct {
 	wall time.Time
 	mono time.Time
 }
 
 // baseUploaded is the instant at which the upload of a base ended. The
-// cooldown is measured from it. An upload can take longer than the cooldown,
-// so a cooldown that started at the cut would let the next base start at once,
-// and a base upload goes before retention GC.
+// cooldown is measured from it so retention GC gets its turn after a slow
+// upload.
 type baseUploaded struct {
 	wall time.Time
 	mono time.Time
+}
+
+// instant pairs a reading of the node wall clock (UTC) and the monotonic
+// clock. All clock reads in Shipper go through Shipper.now.
+type instant struct {
+	wall time.Time
+	mono time.Time
+}
+
+func (i instant) add(d time.Duration) instant {
+	return instant{wall: i.wall.Add(d), mono: i.mono.Add(d)}
+}
+
+func (i instant) reached(now instant) bool {
+	return !now.wall.Before(i.wall) || !now.mono.Before(i.mono)
+}
+
+func (i instant) until(now instant) time.Duration {
+	return min(max(0, i.wall.Sub(now.wall)), max(0, i.mono.Sub(now.mono)))
 }
 
 type baseRecord struct {
@@ -171,70 +253,101 @@ type baseRecord struct {
 	liveBytes int64
 }
 
+type uploadedBase struct {
+	base            backupfmt.ShardBase
+	postCutWALBytes int64
+}
+
 type hookStage uint8
 
 const (
-	hookAfterBaseExistenceCheck hookStage = iota + 1
+	hookAfterBaseFileUpload hookStage = iota + 1
 	hookBeforeBaseManifestWrite
 	hookBeforeGCDelete
-	hookAfterRecoveryList
 	hookAfterWALPass
 )
 
 type testHook func(stage hookStage, shard ids.ShardID, key backupfmt.ObjectKey)
 
-// Shipper owns all mutable backup shipping, base checkpoint, recovery, marker,
-// and retention GC state for one database instance.
-type Shipper struct {
-	store           objstore.Store
-	retention       time.Duration
-	host            Host
-	clk             clock.Clock
-	logger          *logging.Logger
-	onFirstLag      func()
-	writerID        backupfmt.WriterID
-	watermarksKey   backupfmt.ObjectKey
-	walInterval     time.Duration
-	gcInterval      time.Duration
-	baseMinBytes    int64
-	baseCooldown    time.Duration
-	basePeriodic    time.Duration
-	watchdogTimeout time.Duration
-	listPageSize    int
-
-	mu                       sync.Mutex
-	task                     *background.Task
-	hook                     testHook
-	dbID                     opt.Val[ids.DatabaseID]
-	marker                   markerState
-	recovered                bool
-	failingSubsys            [subsysCount]bool
-	lagReported              bool
-	lastCompletedSendAt      opt.Val[time.Time]
-	lastShardSendAt          map[ids.ShardID]time.Time
-	shippedLSN               map[ids.ShardID]logentry.LSN
-	retainedBases            map[ids.ShardID][]retainedBase
-	highTime                 map[ids.ShardID]opt.Val[time.Time]
-	nextGen                  map[ids.ShardID]backupfmt.BaseGen
-	lastBase                 map[ids.ShardID]baseRecord
-	shippedWALBytesSinceBase map[ids.ShardID]int64
-	pendingBaseChecked       map[ids.ShardID]bool
-	forceBaseAdvance         map[ids.ShardID]bool
-	inFlightHashes           map[[32]byte]int
-	gcActiveRefs             map[ids.ShardID]map[[32]byte]struct{}
-	baseQueue                []ids.ShardID
-	activeRecovery           *recoveryState
-	activeWAL                *walPassState
-	activeBase               *baseUploadState
-	activeGC                 *gcPassState
-	nextWALMono              time.Time
-	nextGCWall               time.Time
-	nextGCMono               time.Time
-	gcDue                    bool
-	closed                   bool
+type restorableCutCache struct {
+	place backupfmt.Place
+	cut   backupfmt.UnixNanos
 }
 
-// New constructs a Shipper in markerUnverified state.
+type localBehindError struct {
+	shard  ids.ShardID
+	remote logentry.LSN
+	local  logentry.LSN
+}
+
+func (e *localBehindError) Error() string {
+	return fmt.Sprintf("backup destination has shard %q up to LSN %d, and this data directory ends at LSN %d", e.shard, e.remote, e.local)
+}
+
+// Shipper decides when a WAL pass, a base, and retention run, and what they
+// send. The ledger decides what the destination holds. Only the steps of the
+// single maintenance task use the fields before mu.
+type Shipper struct {
+	store             objstore.Store
+	retention         time.Duration
+	host              Host
+	clk               clock.Clock
+	logger            *logging.Logger
+	onFirstLag        func()
+	walInterval       time.Duration
+	keepaliveInterval time.Duration
+	gcInterval        time.Duration
+	gcGrace           time.Duration
+	baseMinBytes      int64
+	baseCooldown      time.Duration
+	basePeriodic      time.Duration
+	watchdogTimeout   time.Duration
+
+	led *ledger.Ledger
+	// ends, bytes, and holes are the ones of the last commit.
+	ends  map[ids.ShardID]logentry.LSN
+	bytes map[ids.ShardID]int64
+	holes map[ids.ShardID]logentry.LSN
+	// uploaded holds bases at the destination that no commit names yet.
+	uploaded      []*uploadedBase
+	written       instant
+	pass          *walPass
+	base          *baseUploadState
+	baseQueue     []ids.ShardID
+	lastBase      map[ids.ShardID]baseRecord
+	gc            *gcPass
+	nextWAL       instant
+	nextGC        instant
+	nextLook      instant
+	pendingCloses []backupfmt.CloseItem
+	// resolveRangePending triggers a one-time History.Oldest/OldestTime read
+	// at low priority after a restart before any Close item.
+	resolveRangePending bool
+	nextRange           instant
+	cachedOldestTime    opt.Val[backupfmt.UnixNanos]
+	cachedRestorableTo  opt.Val[restorableCutCache]
+
+	mu             sync.Mutex
+	task           *background.Task
+	hook           testHook
+	haltReason     opt.Val[HaltReason]
+	failingSubsys  [subsysCount]bool
+	lagReported    bool
+	lastCompleted  opt.Val[time.Time]
+	restorableFrom opt.Val[time.Time]
+	restorableTo   opt.Val[time.Time]
+	unrestorable   bool
+	closed         bool
+}
+
+func orDefault[T ~int64](v, def T) T {
+	if v <= 0 {
+		return def
+	}
+	return v
+}
+
+// New constructs a Shipper that has not contacted the destination yet.
 func New(cfg Config) (*Shipper, error) {
 	if cfg.Store == nil {
 		return nil, errors.New("new backup shipper: store is nil")
@@ -245,76 +358,44 @@ func New(cfg Config) (*Shipper, error) {
 	if cfg.Retention < time.Second {
 		return nil, fmt.Errorf("new backup shipper: retention %s must be at least 1s", cfg.Retention)
 	}
-	writerID, err := backupfmt.ParseWriterID(singleWriterName)
-	if err != nil {
-		return nil, err
-	}
-	watermarksKey, err := backupfmt.WatermarksKey(writerID)
-	if err != nil {
-		return nil, err
-	}
 	clk := cfg.Clock
 	if clk == nil {
 		clk = clock.Real{}
 	}
-	walInterval := cfg.WALInterval
-	if walInterval <= 0 {
-		walInterval = defaultWALInterval
+	led := ledger.New(cfg.Store, cfg.Host.BackupRecord(), cfg.URL)
+	small := func(release, s time.Duration) time.Duration {
+		return time.Duration(testport.Threshold(int64(release), int64(s)))
 	}
-	gcInterval := cfg.GCInterval
-	if gcInterval <= 0 {
-		gcInterval = defaultGCInterval
+	s := &Shipper{
+		store: cfg.Store, retention: cfg.Retention, host: cfg.Host, clk: clk, logger: cfg.Logger,
+		onFirstLag: cfg.OnFirstLag, led: led,
+		walInterval:       orDefault(cfg.WALInterval, defaultWALInterval),
+		keepaliveInterval: orDefault(cfg.KeepaliveInterval, small(defaultKeepaliveInterval, smallKeepaliveInterval)),
+		gcInterval:        orDefault(cfg.GCInterval, defaultGCInterval),
+		gcGrace:           orDefault(cfg.GCGrace, defaultGCGrace),
+		baseMinBytes:      orDefault(cfg.BaseMinBytes, defaultBaseMinBytes),
+		baseCooldown:      orDefault(cfg.BaseCooldown, small(defaultBaseCooldown, smallBaseCooldown)),
+		basePeriodic:      orDefault(cfg.BasePeriodic, defaultBasePeriodic),
+		watchdogTimeout:   orDefault(cfg.WatchdogTimeout, defaultWatchdogTimeout),
+		ends:              map[ids.ShardID]logentry.LSN{},
+		bytes:             map[ids.ShardID]int64{},
+		holes:             map[ids.ShardID]logentry.LSN{},
+		lastBase:          map[ids.ShardID]baseRecord{},
 	}
-	baseMinBytes := cfg.BaseMinBytes
-	if baseMinBytes <= 0 {
-		baseMinBytes = defaultBaseMinBytes
-	}
-	baseCooldown := cfg.BaseCooldown
-	if baseCooldown <= 0 {
-		baseCooldown = time.Duration(testport.Threshold(int64(defaultBaseCooldown), int64(smallBaseCooldown)))
-	}
-	basePeriodic := cfg.BasePeriodic
-	if basePeriodic <= 0 {
-		basePeriodic = defaultBasePeriodic
-	}
-	watchdog := cfg.WatchdogTimeout
-	if watchdog <= 0 {
-		watchdog = defaultWatchdogTimeout
-	}
-	now := clk.Now()
-	mono := clock.Monotonic()
-	return &Shipper{
-		store:                    cfg.Store,
-		retention:                cfg.Retention,
-		host:                     cfg.Host,
-		clk:                      clk,
-		logger:                   cfg.Logger,
-		onFirstLag:               cfg.OnFirstLag,
-		writerID:                 writerID,
-		watermarksKey:            watermarksKey,
-		walInterval:              walInterval,
-		gcInterval:               gcInterval,
-		baseMinBytes:             baseMinBytes,
-		baseCooldown:             baseCooldown,
-		basePeriodic:             basePeriodic,
-		watchdogTimeout:          watchdog,
-		listPageSize:             objstore.MaxListPageSize,
-		marker:                   markerUnverified{},
-		lastShardSendAt:          map[ids.ShardID]time.Time{},
-		shippedLSN:               map[ids.ShardID]logentry.LSN{},
-		retainedBases:            map[ids.ShardID][]retainedBase{},
-		highTime:                 map[ids.ShardID]opt.Val[time.Time]{},
-		nextGen:                  map[ids.ShardID]backupfmt.BaseGen{},
-		lastBase:                 map[ids.ShardID]baseRecord{},
-		shippedWALBytesSinceBase: map[ids.ShardID]int64{},
-		pendingBaseChecked:       map[ids.ShardID]bool{},
-		forceBaseAdvance:         map[ids.ShardID]bool{},
-		inFlightHashes:           map[[32]byte]int{},
-		gcActiveRefs:             map[ids.ShardID]map[[32]byte]struct{}{},
-		nextWALMono:              mono,
-		nextGCWall:               now.Add(gcInterval),
-		nextGCMono:               mono.Add(gcInterval),
-	}, nil
+	led.SetOnClose(func(c backupfmt.CloseItem) {
+		s.pendingCloses = append(s.pendingCloses, c)
+	})
+	now := s.now()
+	s.nextWAL, s.nextLook = now, now
+	// The first retention round sweeps what an earlier process left.
+	s.nextGC = now
+	return s, nil
+}
+
+// now is the single place where Shipper reads the node wall clock and the
+// monotonic clock.
+func (s *Shipper) now() instant {
+	return instant{wall: s.clk.Now().UTC(), mono: clock.Monotonic()}
 }
 
 // Attach binds the background task registered by the node.
@@ -324,21 +405,20 @@ func (s *Shipper) Attach(task *background.Task) {
 	s.mu.Unlock()
 }
 
-// Start wakes the attached background task to begin recovery/shipping unless
-// the shipper is halted on a foreign destination.
+// Start wakes the attached background task unless the shipper is halted or
+// closed.
 func (s *Shipper) Start() {
 	s.mu.Lock()
 	task := s.task
-	_, halted := s.marker.(markerForeignHalted)
-	closed := s.closed
+	idle := s.haltReason.IsSome() || s.closed
 	s.mu.Unlock()
-	if task != nil && !halted && !closed {
+	if task != nil && !idle {
 		task.Wake()
 	}
 }
 
 // Close stops the attached background task and releases any active held
-// checkpoint and its in-flight hashes.
+// checkpoint.
 func (s *Shipper) Close() error {
 	s.mu.Lock()
 	s.closed = true
@@ -351,35 +431,47 @@ func (s *Shipper) Close() error {
 			err = fmt.Errorf("close the background task backup: %w", terr)
 		}
 	}
-	s.mu.Lock()
-	b := s.activeBase
-	s.activeBase = nil
-	s.activeGC = nil
-	clear(s.gcActiveRefs)
-	if b != nil {
-		s.releaseInFlightLocked(b.hashes)
-	}
-	s.mu.Unlock()
-	if b != nil && b.held != nil {
-		err = errors.Join(err, b.held.Close())
-	}
-	return err
+	return errors.Join(err, s.releaseBase())
 }
 
-// Stats returns unshipped WAL bytes and the maximum lag across shards since
-// their last completed send (None before the first completed send).
-func (s *Shipper) Stats() (pendingWALBytes uint64, lag opt.Val[time.Duration]) {
+// releaseBase releases the checkpoint of the active base without contacting
+// the destination.
+func (s *Shipper) releaseBase() error {
+	b := s.base
+	s.base = nil
+	if b == nil {
+		return nil
+	}
+	return b.held.Close()
+}
+
+// Stats returns unshipped WAL bytes, lag, permanent halt reason, current
+// restorable range, and unrestorable gap state.
+func (s *Shipper) Stats() Stats {
 	raw := s.host.UnshippedBytes()
+	var pendingWAL uint64
 	if raw > 0 {
-		pendingWALBytes = uint64(raw)
+		pendingWAL = uint64(raw)
 	}
 	s.mu.Lock()
-	lastOpt := s.lastCompletedSendAt
+	lastOpt := s.lastCompleted
+	halt := s.haltReason
+	from := s.restorableFrom
+	to := s.restorableTo
+	unrestorable := s.unrestorable
 	s.mu.Unlock()
+	var lag opt.Val[time.Duration]
 	if last, ok := lastOpt.Get(); ok {
-		lag = opt.Some(max(0, s.clk.Now().Sub(last)))
+		lag = opt.Some(max(0, s.now().wall.Sub(last)))
 	}
-	return pendingWALBytes, lag
+	return Stats{
+		PendingWALBytes: pendingWAL,
+		Lag:             lag,
+		HaltReason:      halt,
+		RestorableFrom:  from,
+		RestorableTo:    to,
+		Unrestorable:    unrestorable,
+	}
 }
 
 func (s *Shipper) setHook(h testHook) {
@@ -430,261 +522,534 @@ func (s *Shipper) noteSuccess(ctx context.Context, subsys failureSubsystem) {
 	}
 }
 
-func (s *Shipper) recordShardSendCompleted(allShardIDs, completedIDs []ids.ShardID, completedAt time.Time) {
+// noteComplete records that the destination had every entry at time at.
+func (s *Shipper) noteComplete(at time.Time) {
 	s.mu.Lock()
-	for _, id := range completedIDs {
-		s.lastShardSendAt[id] = completedAt
-	}
-	allSeen := len(allShardIDs) > 0
-	var oldest time.Time
-	for i, id := range allShardIDs {
-		t, ok := s.lastShardSendAt[id]
-		if !ok {
-			allSeen = false
-			break
-		}
-		if i == 0 || t.Before(oldest) {
-			oldest = t
-		}
-	}
-	var notifyFirst bool
-	if allSeen {
-		s.lastCompletedSendAt = opt.Some(oldest)
-		if !s.lagReported {
-			s.lagReported = true
-			notifyFirst = true
-		}
-	}
+	s.lastCompleted = opt.Some(at)
+	first := !s.lagReported
+	s.lagReported = true
 	s.mu.Unlock()
-	if notifyFirst && s.onFirstLag != nil {
+	if first && s.onFirstLag != nil {
 		s.onFirstLag()
 	}
 }
 
-func (s *Shipper) addInFlightLocked(digest [32]byte) {
-	s.inFlightHashes[digest]++
+func (s *Shipper) ownDBID() opt.Val[ids.DatabaseID] {
+	if dh, ok := s.host.DatabaseHistory().Get(); ok {
+		return opt.Some(dh.DatabaseID())
+	}
+	if known, ok := s.led.Item(); ok {
+		return opt.Some(known.Item.ItemIdentity().DatabaseID())
+	}
+	return opt.None[ids.DatabaseID]()
 }
 
-func (s *Shipper) releaseInFlightLocked(hashes map[[32]byte]struct{}) {
-	for h := range hashes {
-		if n := s.inFlightHashes[h]; n <= 1 {
-			delete(s.inFlightHashes, h)
-		} else {
-			s.inFlightHashes[h] = n - 1
+func (s *Shipper) ownDBIDMsg() dberr.Msg {
+	if id, ok := s.ownDBID().Get(); ok {
+		return dberr.Sprintf("%s", dberr.IdentOf(id))
+	}
+	return dberr.Sprintf("unknown")
+}
+
+func shardMsg(id ids.ShardID) dberr.Msg {
+	if name, ok := shardmap.ShardNameOf(id); ok {
+		return dberr.Sprintf("%s", dberr.IdentOf(name))
+	}
+	return dberr.Sprintf("unknown")
+}
+
+func formatEventTime(ns backupfmt.UnixNanos) dberr.Msg {
+	t := time.Unix(0, int64(ns)).UTC()
+	if t.Nanosecond() == 0 {
+		return dberr.Sprintf("%04d-%02d-%02dT%02d:%02d:%02dZ", t.Year(), int(t.Month()), t.Day(), t.Hour(), t.Minute(), t.Second())
+	}
+	return dberr.Sprintf("%04d-%02d-%02dT%02d:%02d:%02d.%09dZ", t.Year(), int(t.Month()), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond())
+}
+
+func (s *Shipper) flushLedgerEvents(ctx context.Context) {
+	if s.led.TakeNewDestination() && s.logger != nil {
+		s.logger.Log(ctx, events.BackupDestinationChanged(s.ownDBIDMsg()))
+	}
+	if len(s.pendingCloses) == 0 {
+		return
+	}
+	closes := s.pendingCloses
+	s.pendingCloses = nil
+	configured := backupfmt.DurationNanos(s.retention)
+	for _, c := range closes {
+		if c.Retention == configured || s.logger == nil {
+			continue
 		}
+		cfgSec := uint64(max(0, configured) / backupfmt.DurationNanos(time.Second))
+		closedSec := uint64(max(0, c.Retention) / backupfmt.DurationNanos(time.Second))
+		s.logger.Log(ctx, events.BackupClosedWithDifferentRetention(
+			cfgSec,
+			closedSec,
+			formatEventTime(c.WrittenAt),
+			formatEventTime(c.Floor.OldestTime),
+		))
 	}
 }
 
-func (s *Shipper) pruneRetainedBasesLocked(shard ids.ShardID, upTo logentry.LSN) {
-	list := s.retainedBases[shard]
-	i := 0
-	for i < len(list) && list[i].lsn <= upTo {
-		i++
-	}
-	if i == len(list) {
-		delete(s.retainedBases, shard)
-		return
-	}
-	if i > 0 {
-		s.retainedBases[shard] = slices.Clone(list[i:])
-	}
-}
-
-func (s *Shipper) gcReadyLocked(now, mono time.Time) bool {
-	return s.activeGC != nil || s.gcDue || !now.Before(s.nextGCWall) || !mono.Before(s.nextGCMono)
-}
-
-func (s *Shipper) enqueueBaseLocked(shard ids.ShardID) {
-	if s.activeBase != nil && s.activeBase.shard == shard {
-		return
-	}
-	if slices.Contains(s.baseQueue, shard) {
+func (s *Shipper) enqueueBase(shard ids.ShardID) {
+	if s.base != nil && s.base.shard == shard || slices.Contains(s.baseQueue, shard) ||
+		slices.ContainsFunc(s.uploaded, func(u *uploadedBase) bool { return u.base.ShardID == shard }) {
 		return
 	}
 	s.baseQueue = append(s.baseQueue, shard)
 }
 
-func (s *Shipper) baseDueLocked(shard ids.ShardID, now, mono time.Time) (due, advanceOnDone bool) {
-	last, hasBase := s.lastBase[shard]
-	if !hasBase {
-		return true, s.shippedLSN[shard] == 0
+func (s *Shipper) baseDue(shard ids.ShardID, now instant) bool {
+	last, ok := s.lastBase[shard]
+	if _, hole := s.holes[shard]; !ok || hole {
+		return true
 	}
-	if s.forceBaseAdvance[shard] {
-		return true, true
+	if now.wall.Sub(last.cut.wall) >= s.basePeriodic || now.mono.Sub(last.cut.mono) >= s.basePeriodic {
+		return true
 	}
-	if now.Sub(last.cut.wall) >= s.basePeriodic || mono.Sub(last.cut.mono) >= s.basePeriodic {
-		return true, false
-	}
-	threshold := max(last.liveBytes, s.baseMinBytes)
-	cooled := now.Sub(last.uploaded.wall) >= s.baseCooldown || mono.Sub(last.uploaded.mono) >= s.baseCooldown
-	if s.shippedWALBytesSinceBase[shard] > threshold && cooled {
-		return true, false
-	}
-	return false, false
+	cooled := now.wall.Sub(last.uploaded.wall) >= s.baseCooldown || now.mono.Sub(last.uploaded.mono) >= s.baseCooldown
+	return s.bytes[shard] > max(last.liveBytes, s.baseMinBytes) && cooled
 }
 
-// Step executes one bounded unit of backup work (marker retry, restart
-// recovery, WAL pass, base upload part, or retention GC step) and returns the
-// next wake schedule. It never returns a non-nil error for transient
-// destination failures; those are logged once via backup_failing and retried.
+// check boots the ledger on first contact or settles any commit without an
+// answer, then adopts the last commit state.
+func (s *Shipper) check(ctx context.Context) error {
+	if s.led.Booted() {
+		if err := s.led.Settle(ctx); err != nil {
+			return err
+		}
+		s.flushLedgerEvents(ctx)
+		return s.adopt(ctx, adoptSettle, opt.None[ids.ShardID]())
+	}
+	if _, err := s.led.Load(); err != nil {
+		return diskerr.Corrupted(err)
+	}
+	dh, ok := s.host.DatabaseHistory().Get()
+	if !ok {
+		return errors.New("check backup destination: database has no history identity")
+	}
+	now := s.now()
+	if err := s.led.Boot(ctx, dh, now.wall); err != nil {
+		return err
+	}
+	s.flushLedgerEvents(ctx)
+	s.nextLook = s.now().add(lookInterval)
+	return s.adopt(ctx, adoptBoot, opt.None[ids.ShardID]())
+}
+
+func allShardsHaveBases(state backupfmt.BaseState, shards []ids.ShardID) bool {
+	if len(shards) == 0 {
+		return false
+	}
+	for _, id := range shards {
+		if !baseOf(state, id).IsSome() {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Shipper) syncUnrestorable(ctx context.Context, emit bool, newHoleShard opt.Val[ids.ShardID], last ledger.Commit) {
+	s.mu.Lock()
+	wasUnrestorable := s.unrestorable
+	nowUnrestorable := len(s.holes) > 0 ||
+		(!last.Commit.Restorable && (wasUnrestorable ||
+			last.Commit.LastRestorable.IsSome() && allShardsHaveBases(s.led.State(), s.host.ShardIDs())))
+	s.unrestorable = nowUnrestorable
+	s.mu.Unlock()
+	if !emit || s.logger == nil {
+		return
+	}
+	if nowUnrestorable && !wasUnrestorable {
+		var shard ids.ShardID
+		if sh, ok := newHoleShard.Get(); ok {
+			shard = sh
+		} else {
+			for id := range s.holes {
+				if shard == "" || id < shard {
+					shard = id
+				}
+			}
+		}
+		s.logger.Log(ctx, events.BackupUnrestorableStarted(shardMsg(shard)))
+	} else if wasUnrestorable && !nowUnrestorable {
+		s.logger.Log(ctx, events.BackupUnrestorableRecovered())
+	}
+}
+
+// adopt refreshes in-memory commit state from ledger.
+func (s *Shipper) adopt(ctx context.Context, mode adoptMode, newHoleShard opt.Val[ids.ShardID]) error {
+	last, hasLast := s.led.Last().Get()
+	clear(s.ends)
+	clear(s.bytes)
+	clear(s.holes)
+	if !hasLast {
+		s.mu.Lock()
+		s.restorableFrom = opt.None[time.Time]()
+		s.restorableTo = opt.None[time.Time]()
+		s.unrestorable = false
+		s.mu.Unlock()
+		return nil
+	}
+	for _, e := range last.Commit.Ends {
+		id := e.ShardID
+		s.ends[id] = e.LSN
+		s.bytes[id] = int64(e.WalBytesSinceBase)
+		if h, hasHole := e.HoleLSN.Get(); hasHole {
+			s.holes[id] = h
+		}
+		committed, err := s.host.CommittedLSN(id)
+		if err != nil {
+			return err
+		}
+		if committed < s.ends[id] {
+			return &localBehindError{shard: id, remote: s.ends[id], local: committed}
+		}
+	}
+	mono := s.now().mono
+	for _, b := range s.led.State().Bases {
+		taken := time.Unix(0, int64(b.TakenAt)).UTC()
+		if old, ok := s.lastBase[b.ShardID]; !ok || taken.After(old.cut.wall) {
+			s.lastBase[b.ShardID] = baseRecord{
+				cut:       baseCut{wall: taken, mono: mono},
+				uploaded:  baseUploaded{wall: taken, mono: mono},
+				liveBytes: int64(b.LiveBytes),
+			}
+		}
+		s.uploaded = slices.DeleteFunc(s.uploaded, func(u *uploadedBase) bool { return u.base.Manifest == b.Manifest })
+	}
+	fromKnown, toKnown := s.syncRestorableFromMemory(ctx, last)
+	if mode != adoptCommit {
+		needResolve := !fromKnown || (!toKnown && last.Commit.LastRestorable.IsSome())
+		s.resolveRangePending = needResolve
+		if needResolve {
+			s.nextRange = instant{}
+		}
+	}
+	s.syncUnrestorable(ctx, mode != adoptBoot, newHoleShard, last)
+	return nil
+}
+
+func (s *Shipper) syncRestorableFromMemory(ctx context.Context, last ledger.Commit) (fromKnown, toKnown bool) {
+	known, hasKnown := s.led.Item()
+	var from opt.Val[time.Time]
+	if hasKnown {
+		if fl, hasFloor := known.Item.ItemFloor().Get(); hasFloor {
+			s.cachedOldestTime = opt.None[backupfmt.UnixNanos]()
+			from = opt.Some(time.Unix(0, int64(fl.OldestTime)).UTC())
+		} else if cached, ok := s.cachedOldestTime.Get(); ok {
+			from = opt.Some(time.Unix(0, int64(cached)).UTC())
+		}
+	}
+	var to opt.Val[time.Time]
+	if last.Commit.Restorable {
+		s.cachedRestorableTo = opt.Some(restorableCutCache{place: last.Commit.Place, cut: last.Commit.CutTime})
+		to = opt.Some(time.Unix(0, int64(last.Commit.CutTime)).UTC())
+	} else if place, ok := last.Commit.LastRestorable.Get(); ok {
+		if c, ok := s.cachedRestorableTo.Get(); ok && c.place == place {
+			to = opt.Some(time.Unix(0, int64(c.cut)).UTC())
+		}
+	}
+	s.mu.Lock()
+	s.restorableFrom = from
+	if to.IsSome() {
+		s.restorableTo = to
+	}
+	fromKnown = s.restorableFrom.IsSome()
+	toKnown = s.restorableTo.IsSome()
+	s.mu.Unlock()
+	if fromKnown && (toKnown || !last.Commit.LastRestorable.IsSome()) && s.resolveRangePending {
+		s.resolveRangePending = false
+		s.noteSuccess(ctx, subsysRange)
+	}
+	return fromKnown, toKnown
+}
+
+func (s *Shipper) updateRestorableRange(ctx context.Context, last ledger.Commit) error {
+	known, hasKnown := s.led.Item()
+	if !hasKnown {
+		return nil
+	}
+	var to opt.Val[time.Time]
+	if last.Commit.Restorable {
+		s.cachedRestorableTo = opt.Some(restorableCutCache{place: last.Commit.Place, cut: last.Commit.CutTime})
+		to = opt.Some(time.Unix(0, int64(last.Commit.CutTime)).UTC())
+	} else if place, ok := last.Commit.LastRestorable.Get(); ok {
+		if c, ok := s.cachedRestorableTo.Get(); ok && c.place == place {
+			to = opt.Some(time.Unix(0, int64(c.cut)).UTC())
+		} else {
+			h, err := s.led.History()
+			if err != nil {
+				return err
+			}
+			at, err := h.Find(ctx, place)
+			if err != nil {
+				return err
+			}
+			s.cachedRestorableTo = opt.Some(restorableCutCache{place: place, cut: at.Commit.Commit.CutTime})
+			to = opt.Some(time.Unix(0, int64(at.Commit.Commit.CutTime)).UTC())
+		}
+	}
+	var from opt.Val[time.Time]
+	if fl, hasFloor := known.Item.ItemFloor().Get(); hasFloor {
+		s.cachedOldestTime = opt.None[backupfmt.UnixNanos]()
+		from = opt.Some(time.Unix(0, int64(fl.OldestTime)).UTC())
+	} else if cached, ok := s.cachedOldestTime.Get(); ok {
+		from = opt.Some(time.Unix(0, int64(cached)).UTC())
+	} else if to.IsSome() {
+		h, err := s.led.History()
+		if err != nil {
+			return err
+		}
+		oldest, ok, err := h.Oldest(ctx)
+		if err != nil {
+			return err
+		}
+		if ok {
+			t, err := h.OldestTime(ctx, opt.None[backupfmt.Place](), oldest)
+			if err != nil {
+				return err
+			}
+			s.cachedOldestTime = opt.Some(t)
+			from = opt.Some(time.Unix(0, int64(t)).UTC())
+		}
+	}
+	s.mu.Lock()
+	s.restorableFrom = from
+	s.restorableTo = to
+	s.mu.Unlock()
+	return nil
+}
+
+// look checks the destination log, proves made commits, and releases WAL for
+// the proved commit.
+func (s *Shipper) look(ctx context.Context) error {
+	if err := s.led.Look(ctx); err != nil {
+		return err
+	}
+	s.flushLedgerEvents(ctx)
+	if last, ok := s.led.Last().Get(); ok {
+		s.syncRestorableFromMemory(ctx, last)
+	}
+	return s.releaseEnds()
+}
+
+func (s *Shipper) releaseEnds() error {
+	for id, lsn := range s.ends {
+		if lsn == 0 {
+			continue
+		}
+		if err := s.host.MarkShipped(id, lsn); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// classifyRefusal maps permanent destination failures to their HaltReason and
+// operator guidance message.
+func classifyRefusal(err error) (HaltReason, string, bool) {
+	if e, ok := errors.AsType[*ledger.OldFormatError](err); ok {
+		return HaltDestinationInUse, e.Error() + "; set --backup-url to a destination with no backup", true
+	}
+	if e, ok := errors.AsType[*ledger.ForeignDatabaseError](err); ok {
+		return HaltDestinationInUse, e.Error() + "; set --backup-url to a destination with no backup", true
+	}
+	if e, ok := errors.AsType[*ledger.OtherBranchError](err); ok {
+		return HaltDestinationInUse, e.Error() + "; set --backup-url to a destination with no backup", true
+	}
+	if e, ok := errors.AsType[*ledger.SupersededError](err); ok {
+		return HaltHistoryConflict, e.Error() + "; set --backup-url to a destination with no backup to resume backups from this data directory", true
+	}
+	if e, ok := errors.AsType[*ledger.OtherWriterError](err); ok {
+		return HaltHistoryConflict, e.Error() + "; the data directory went back or a copy started; set --backup-url to a destination with no backup to resume backups from this data directory, or restore from the destination into a new data directory", true
+	}
+	if e, ok := errors.AsType[*localBehindError](err); ok {
+		return HaltHistoryConflict, e.Error() + "; the data directory went back or a copy started; set --backup-url to a destination with no backup to resume backups from this data directory, or restore from the destination into a new data directory", true
+	}
+	if e, ok := errors.AsType[*ledger.LostError](err); ok {
+		return HaltDestinationMissing, e.Error() + "; check whether a mount is missing or objects were deleted, then remount and restart or set --backup-url to a destination with no backup", true
+	}
+	return 0, "", false
+}
+
+func localFailure(err error) bool {
+	return errors.Is(err, diskerr.ErrDataCorrupted) || errors.Is(err, diskerr.ErrWriteFailed)
+}
+
+// DestinationError reports a destination that this database must not use. It
+// stops server startup with exit code 3.
+type DestinationError struct {
+	Msg string
+	Err error
+}
+
+func (e *DestinationError) Error() string { return e.Msg }
+func (e *DestinationError) Unwrap() error { return e.Err }
+
+// VerifyDestinationAtBoot checks the destination before autonomous workers
+// start. A destination that cannot be reached allows an existing database to
+// start and defers the check to background steps.
+func (s *Shipper) VerifyDestinationAtBoot(ctx context.Context) error {
+	err := s.check(ctx)
+	if err == nil || ctx.Err() != nil || localFailure(err) {
+		return err
+	}
+	if errors.Is(err, objstore.ErrConditionalCreateUnsupported) {
+		return &DestinationError{
+			Msg: "backup destination does not support conditional create (If-None-Match: *); set --backup-url to a destination that supports conditional create",
+			Err: err,
+		}
+	}
+	if reason, msg, ok := classifyRefusal(err); ok {
+		s.logRefusal(ctx, reason, err)
+		s.mu.Lock()
+		s.haltReason = opt.Some(reason)
+		s.mu.Unlock()
+		return &DestinationError{Msg: msg, Err: err}
+	}
+	s.noteFailure(ctx, subsysRecovery)
+	return nil
+}
+
+func (s *Shipper) logRefusal(ctx context.Context, reason HaltReason, err error) {
+	if s.logger == nil {
+		return
+	}
+	ownID := s.ownDBIDMsg()
+	switch reason {
+	case HaltDestinationInUse:
+		if e, ok := errors.AsType[*ledger.ForeignDatabaseError](err); ok {
+			s.logger.Log(ctx, events.BackupDestinationInUse(ownID, dberr.Sprintf("%s", dberr.IdentOf(e.Owner))))
+			return
+		}
+		if e, ok := errors.AsType[*ledger.OtherBranchError](err); ok {
+			s.logger.Log(ctx, events.BackupDestinationInUse(ownID, dberr.Sprintf("%s", dberr.IdentOf(e.Found.DatabaseID()))))
+			return
+		}
+		s.logger.Log(ctx, events.BackupDestinationInUse(ownID, dberr.Sprintf("")))
+	case HaltHistoryConflict:
+		s.logger.Log(ctx, events.BackupHistoryConflict(ownID))
+	case HaltDestinationMissing:
+		s.logger.Log(ctx, events.BackupDestinationMissing(ownID))
+	}
+}
+
+// Step executes one bounded unit of work and returns the next wake schedule.
+// Transient destination failures are logged once and retried.
 func (s *Shipper) Step(ctx context.Context) (background.Next, error) {
 	if ctx.Err() != nil {
 		return background.Next{}, ctx.Err()
 	}
 	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return background.Next{}, nil
-	}
-	ms := s.marker
-	recovered := s.recovered
-	walActive := s.activeWAL != nil
-	baseActive := s.activeBase != nil
-	hasQueuedBase := len(s.baseQueue) > 0
-	nextWALMono := s.nextWALMono
+	closed := s.closed
+	halted := s.haltReason.IsSome()
 	s.mu.Unlock()
-
-	switch ms.(type) {
-	case markerUnverified:
-		if err := s.verifyMarkerOnce(ctx, false); err != nil {
-			if ctx.Err() != nil {
-				return background.Next{}, ctx.Err()
-			}
-			s.noteFailure(ctx, subsysMarker)
-		}
-		s.mu.Lock()
-		_, halted := s.marker.(markerForeignHalted)
-		_, verified := s.marker.(markerVerified)
-		s.mu.Unlock()
-		if halted {
-			return background.Next{}, nil
-		}
-		if verified {
-			return background.Next{More: true}, nil
-		}
-		return background.Next{After: s.walInterval}, nil
-	case markerForeignHalted:
+	if closed {
 		return background.Next{}, nil
-	case markerVerified:
 	}
-
-	if !recovered {
-		if _, err := s.stepRecovery(ctx); err != nil {
-			if ctx.Err() != nil {
-				return background.Next{}, ctx.Err()
-			}
-			s.noteFailure(ctx, subsysRecovery)
-			return background.Next{After: s.walInterval}, nil
-		}
+	if halted {
+		return s.stepHalted(ctx)
+	}
+	sub, more, err := s.step(ctx)
+	switch {
+	case err == nil && more:
 		return background.Next{More: true}, nil
+	case err == nil:
+		return background.Next{After: s.nextWAL.until(s.now())}, nil
+	case ctx.Err() != nil:
+		return background.Next{}, ctx.Err()
+	case localFailure(err):
+		return background.Next{}, err
 	}
-
-	mono := clock.Monotonic()
-	now := s.clk.Now()
-
-	if walActive || !mono.Before(nextWALMono) {
-		more, err := s.stepWAL(ctx)
-		if err != nil {
-			if ctx.Err() != nil {
-				return background.Next{}, ctx.Err()
-			}
-			s.noteFailure(ctx, subsysWAL)
-			s.mu.Lock()
-			s.activeWAL = nil
-			s.nextWALMono = clock.Monotonic().Add(s.walInterval)
-			s.mu.Unlock()
-			return background.Next{After: s.walInterval}, nil
-		}
-		if more {
-			return background.Next{More: true}, nil
-		}
-		diskFull := s.host.IsDiskFull()
-		nowAfter := s.clk.Now()
-		monoAfter := clock.Monotonic()
+	if reason, _, ok := classifyRefusal(err); ok {
+		s.logRefusal(ctx, reason, err)
 		s.mu.Lock()
-		s.nextWALMono = monoAfter.Add(s.walInterval)
-		if nowAfter.Before(s.nextGCWall.Add(-s.gcInterval)) {
-			s.nextGCWall = nowAfter.Add(s.gcInterval)
-		}
-		hasWork := s.activeBase != nil || (len(s.baseQueue) > 0 && !diskFull) || s.gcReadyLocked(nowAfter, monoAfter)
+		s.haltReason = opt.Some(reason)
 		s.mu.Unlock()
-		if hasWork {
-			return background.Next{More: true}, nil
-		}
-		return background.Next{After: s.walInterval}, nil
+		return background.Next{After: lookInterval}, s.releaseBase()
 	}
-
-	diskFull := s.host.IsDiskFull()
-	if baseActive || (hasQueuedBase && !diskFull) {
-		more, err := s.stepBase(ctx)
-		if err != nil {
-			if ctx.Err() != nil {
-				return background.Next{}, ctx.Err()
-			}
-			if !errors.Is(err, errBaseDeferredDiskFull) {
-				s.noteFailure(ctx, subsysBase)
-				return background.Next{After: s.walInterval}, nil
-			}
-			// DISK_FULL deferral is not a destination failure; yield to GC.
-		} else {
-			if more {
-				return background.Next{More: true}, nil
-			}
-			return s.nextAfterWork(), nil
-		}
+	s.noteFailure(ctx, sub)
+	if sub == subsysRange {
+		return background.Next{After: s.nextWAL.until(s.now())}, nil
 	}
-
-	s.mu.Lock()
-	if now.Before(s.nextGCWall.Add(-s.gcInterval)) {
-		s.nextGCWall = now.Add(s.gcInterval)
-	}
-	gcReady := s.gcReadyLocked(now, mono)
-	s.mu.Unlock()
-	if gcReady {
-		more, err := s.stepGC(ctx)
-		if err != nil {
-			if ctx.Err() != nil {
-				return background.Next{}, ctx.Err()
-			}
-			s.noteFailure(ctx, subsysGC)
-			s.mu.Lock()
-			s.activeGC = nil
-			clear(s.gcActiveRefs)
-			s.gcDue = true
-			s.nextGCWall = s.clk.Now().Add(s.gcInterval)
-			s.nextGCMono = clock.Monotonic().Add(s.gcInterval)
-			s.mu.Unlock()
-			return background.Next{After: s.walInterval}, nil
-		}
-		if more {
-			return background.Next{More: true}, nil
-		}
-		s.mu.Lock()
-		s.nextGCWall = s.clk.Now().Add(s.gcInterval)
-		s.nextGCMono = clock.Monotonic().Add(s.gcInterval)
-		s.mu.Unlock()
-		s.noteSuccess(ctx, subsysGC)
-		return s.nextAfterWork(), nil
-	}
-
-	return s.nextAfterWork(), nil
+	s.pass, s.gc = nil, nil
+	s.nextWAL = s.now().add(s.walInterval)
+	return background.Next{After: s.walInterval}, nil
 }
 
-func (s *Shipper) nextAfterWork() background.Next {
-	diskFull := s.host.IsDiskFull()
-	now := s.clk.Now()
-	mono := clock.Monotonic()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if now.Before(s.nextGCWall.Add(-s.gcInterval)) {
-		s.nextGCWall = now.Add(s.gcInterval)
+// stepHalted continues looking at the destination log every lookInterval after
+// a permanent halt without writing or deleting anything.
+func (s *Shipper) stepHalted(ctx context.Context) (background.Next, error) {
+	if _, ok := s.led.Item(); ok {
+		if err := s.led.Look(ctx); err == nil {
+			s.flushLedgerEvents(ctx)
+		}
 	}
-	if s.activeBase != nil || (len(s.baseQueue) > 0 && !diskFull) || s.gcReadyLocked(now, mono) || s.activeWAL != nil {
-		return background.Next{More: true}
+	return background.Next{After: lookInterval}, ctx.Err()
+}
+
+func (s *Shipper) step(ctx context.Context) (failureSubsystem, bool, error) {
+	now := s.now()
+	made, _ := s.led.Made()
+	proved, _ := s.led.Proved()
+	switch {
+	case !s.led.Ready():
+		err := s.check(ctx)
+		if err == nil {
+			s.noteSuccess(ctx, subsysRecovery)
+		}
+		return subsysRecovery, true, err
+	case s.nextLook.reached(now) || s.pass == nil && s.gc.waitsForProof(made, proved):
+		s.nextLook = now.add(lookInterval)
+		err := s.look(ctx)
+		if err == nil {
+			s.noteSuccess(ctx, subsysLook)
+		}
+		return subsysLook, true, err
+	case s.pass != nil:
+		err := s.stepPass(ctx)
+		if err == nil && s.pass == nil {
+			s.noteSuccess(ctx, subsysWAL)
+		}
+		return subsysWAL, true, err
+	case s.nextWAL.reached(now):
+		s.nextWAL = now.add(s.walInterval)
+		for _, id := range s.host.ShardIDs() {
+			if s.baseDue(id, now) {
+				s.enqueueBase(id)
+			}
+		}
+		cut, err := s.host.CloseCut(ctx)
+		if err != nil {
+			return subsysWAL, false, err
+		}
+		s.startPass(cut, false)
+		return subsysWAL, true, nil
+	case s.base != nil || len(s.baseQueue) > 0 && !s.host.IsDiskFull():
+		more, err := s.stepBase(ctx)
+		if errors.Is(err, errBaseDeferredDiskFull) {
+			return subsysBase, false, nil
+		}
+		return subsysBase, more, err
+	case s.gc != nil && s.gcReady() || s.gc == nil && s.nextGC.reached(now):
+		err := s.stepGC(ctx, now)
+		if err == nil && s.gc == nil {
+			s.nextGC = now.add(s.gcInterval)
+			s.noteSuccess(ctx, subsysGC)
+		}
+		return subsysGC, err == nil, err
+	case s.resolveRangePending && s.nextRange.reached(now):
+		s.resolveRangePending = false
+		if last, ok := s.led.Last().Get(); ok {
+			if err := s.updateRestorableRange(ctx, last); err != nil {
+				s.resolveRangePending = true
+				s.nextRange = now.add(lookInterval)
+				return subsysRange, false, err
+			}
+		}
+		s.noteSuccess(ctx, subsysRange)
+		return subsysRange, false, nil
 	}
-	rem := s.nextWALMono.Sub(mono)
-	if rem <= 0 {
-		return background.Next{More: true}
-	}
-	return background.Next{After: rem}
+	return subsysWAL, false, nil
 }

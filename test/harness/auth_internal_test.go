@@ -746,14 +746,14 @@ func TestAuthTokenLifecyclePassesTX2AndOP1(t *testing.T) {
 		restart: func(ctx context.Context, s scriptServer, life int) error {
 			ops := []workload.TxOp{
 				ddlBatch(authRunMarkers+20, "CREATE ROLE "+roleName),
-				ddlBatch(authRunMarkers+21, "CREATE TOKEN "+tokA+" WITH (role = '"+roleName+"', sha256 = '"+d1+"')"),
-				ddlBatch(authRunMarkers+22, "CREATE TOKEN IF NOT EXISTS "+tokA+" WITH (role = '"+roleName+"', sha256 = '"+d5+"')"),
-				ddlBatch(authRunMarkers+23, "ALTER TOKEN "+tokA+" SET (sha256 = '"+d2+"')"),
+				ddlBatch(authRunMarkers+21, "CREATE TOKEN "+tokA+" SET role = '"+roleName+"', sha256 = '"+d1+"'"),
+				ddlBatch(authRunMarkers+22, "CREATE TOKEN IF NOT EXISTS "+tokA+" SET role = '"+roleName+"', sha256 = '"+d5+"'"),
+				ddlBatch(authRunMarkers+23, "ALTER TOKEN "+tokA+" SET sha256 = '"+d2+"'"),
 				ddlBatch(authRunMarkers+24, "DROP TOKEN "+tokA),
 				ddlBatch(authRunMarkers+25,
-					"CREATE TOKEN "+tokTT+" WITH (role = '"+roleName+"', sha256 = '"+d3+"')",
+					"CREATE TOKEN "+tokTT+" SET role = '"+roleName+"', sha256 = '"+d3+"'",
 					"DROP TOKEN "+tokTT,
-					"CREATE TOKEN "+tokTT+" WITH (role = '"+roleName+"', sha256 = '"+d4+"')",
+					"CREATE TOKEN "+tokTT+" SET role = '"+roleName+"', sha256 = '"+d4+"'",
 					"DROP TOKEN "+tokTT,
 				),
 			}

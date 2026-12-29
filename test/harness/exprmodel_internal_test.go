@@ -5,7 +5,7 @@ import (
 )
 
 func mustInterval(text string) timeval.Interval {
-	iv, err := timeval.ParseInterval(text)
+	iv, err := timeval.ParseUnitInterval(text)
 	if err != nil {
 		panic(err)
 	}

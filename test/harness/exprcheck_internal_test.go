@@ -252,7 +252,7 @@ func TestCheckTransactionsReportsAnotherNowInOneTransaction(t *testing.T) {
 			if row[2].AsInt64() != 0 {
 				continue
 			}
-			later, ok := row[3].AsTimestamp().Add(mustInterval("1 minute"))
+			later, ok := row[3].AsTimestamp().Add(mustInterval("1m"))
 			if !ok {
 				t.Fatal("a minute after NOW() is outside the range of TIMESTAMP")
 			}

@@ -722,8 +722,8 @@ func TestJWTExpiryPrivilegeLinkOpAllowsAndTokenIssuerDDLPrivs(t *testing.T) {
 
 	// TOKEN ISSUER DDL statements are modelled admin-only.
 	for _, sql := range []string{
-		"CREATE TOKEN ISSUER x FOR 'https://x.example' WITH (jwks_url = 'https://x.example/jwks', audience = 'a', roles = ARRAY['admin'])",
-		"ALTER TOKEN ISSUER x SET (audience = 'b')",
+		"CREATE TOKEN ISSUER x FOR 'https://x.example' SET jwks_url = 'https://x.example/jwks', audience = 'a', roles = ARRAY['admin']",
+		"ALTER TOKEN ISSUER x SET audience = 'b'",
 		"DROP TOKEN ISSUER x",
 	} {
 		st := mustParseStmt(t, sql)

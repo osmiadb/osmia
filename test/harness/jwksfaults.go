@@ -455,7 +455,7 @@ func createIssuerSQL(iss jwksIssuerDef, jwksURL string) string {
 	if iss.bound {
 		opts = append(opts, "tenant_type = '"+jwksFaultTenantType+"'", "tenant_claim = '"+jwksFaultTenantClm+"'")
 	}
-	return fmt.Sprintf("CREATE TOKEN ISSUER %s FOR '%s' WITH (%s)", iss.name, iss.issuer, joinComma(opts))
+	return fmt.Sprintf("CREATE TOKEN ISSUER %s FOR '%s' SET %s", iss.name, iss.issuer, joinComma(opts))
 }
 
 func joinComma(items []string) string {

@@ -811,7 +811,7 @@ func watchCorruptionFaultRun(ctx context.Context, root string, s Seed, defects [
 			"CREATE ROLE wcorrupt_role",
 			"GRANT ANY TENANT ON TENANT TYPE "+watchTenantType+" TO wcorrupt_role",
 			"GRANT SELECT ON TABLE public."+watchTenantTable+" TO wcorrupt_role",
-			"CREATE TOKEN wcorrupt_tok WITH (role = 'wcorrupt_role', sha256 = '"+tokHex+"')",
+			"CREATE TOKEN wcorrupt_tok SET role = 'wcorrupt_role', sha256 = '"+tokHex+"'",
 		); err != nil {
 			return err
 		}

@@ -357,7 +357,7 @@ func jwksFlappingWithIssuerDDLRun(ctx context.Context, dir string, s Seed, defec
 				defer admDDL.close()
 				op := jwksDDLOp(
 					jwksFaultMarkerBase+3,
-					"ALTER TOKEN ISSUER "+issAlt.name+" SET (audience = '"+jwksFaultAudV2+"')",
+					"ALTER TOKEN ISSUER "+issAlt.name+" SET audience = '"+jwksFaultAudV2+"'",
 					"DROP TOKEN ISSUER "+issDrop.name,
 				)
 				end, _, derr := admDDL.sendOpEnd(ctx, 0, 10, op, "", env.rec)

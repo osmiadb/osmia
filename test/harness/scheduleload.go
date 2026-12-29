@@ -78,9 +78,9 @@ const (
 // among scheduleAltRules; sc_full has the least max_size, which 16,384
 // ticks fill.
 var scheduleCreates = map[string]string{
-	schedRun:  "CREATE SCHEDULE " + schedRun + " WITH (cron = '* * * * *', ack_wait = '30 seconds', max_deliver = 2, retry_delay_min = '1 second', retry_delay_max = '2 seconds')",
-	schedAlt:  "CREATE SCHEDULE " + schedAlt + " WITH (cron = '*/2 * * * *', time_zone = 'Asia/Kolkata', max_inflight = 2)",
-	schedFull: "CREATE SCHEDULE " + schedFull + " WITH (cron = '* * * * *', max_size = '1 MiB')",
+	schedRun:  "CREATE SCHEDULE " + schedRun + " SET cron = '* * * * *', ack_wait = 30s, max_deliver = 2, retry_delay_min = 1s, retry_delay_max = 2s",
+	schedAlt:  "CREATE SCHEDULE " + schedAlt + " SET cron = '*/2 * * * *', time_zone = 'Asia/Kolkata', max_delivering = 2",
+	schedFull: "CREATE SCHEDULE " + schedFull + " SET cron = '* * * * *', max_bytes = 1MiB",
 }
 
 // scheduleAltRules are the rules that ALTER SCHEDULE gives sc_alt.
@@ -798,7 +798,7 @@ func (d *scheduleDrive) step(ctx context.Context) error {
 		}
 		return d.control(ctx, action, name)
 	case k < 75:
-		return d.sendAll(ctx, d.p.DDLOp([]history.Step{{SQL: "ALTER SCHEDULE " + schedAlt + " SET (" + scheduleAltRules[d.rng.IntN(len(scheduleAltRules))] + ")"}}))
+		return d.sendAll(ctx, d.p.DDLOp([]history.Step{{SQL: "ALTER SCHEDULE " + schedAlt + " SET " + scheduleAltRules[d.rng.IntN(len(scheduleAltRules))]}}))
 	case k < 80:
 		return d.sendAll(ctx, workload.ExecuteTxOp("", d.p.Marked([]history.Step{{SQL: "REDRIVE FROM dead_letters(" + schedRun + ")"}})...))
 	case k < 83:

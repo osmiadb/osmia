@@ -146,7 +146,7 @@ func TestAuthCheckRPCOracleMatchesServer(t *testing.T) {
 			{Sql: "CREATE STREAM s (kind STRING)"},
 			{Sql: "CREATE CONSUMER c ON s"},
 			{Sql: "CREATE QUEUE q (kind STRING)"},
-			{Sql: "CREATE SCHEDULE sc WITH (cron = '0 * * * *')"},
+			{Sql: "CREATE SCHEDULE sc SET cron = '0 * * * *'"},
 			{Sql: "CREATE STREAM ts (tn tk_s, kind STRING) TENANT KEY (tn)"},
 			{Sql: "CREATE CONSUMER tc ON ts"},
 			{Sql: "CREATE ROLE r_pause"},
@@ -163,12 +163,12 @@ func TestAuthCheckRPCOracleMatchesServer(t *testing.T) {
 			{Sql: "CREATE ROLE r_all_consume"},
 			{Sql: "GRANT r_consume TO r_all_consume"},
 			{Sql: "GRANT ANY TENANT ON TENANT TYPE tk_s TO r_all_consume"},
-			{Sql: "CREATE TOKEN t_pause WITH (role = 'r_pause', sha256 = '" + pauseHex + "')"},
-			{Sql: "CREATE TOKEN t_any WITH (role = 'r_any', sha256 = '" + anyHex + "')"},
-			{Sql: "CREATE TOKEN t_drop WITH (role = 'r_drop', sha256 = '" + dropHex + "')"},
-			{Sql: "CREATE TOKEN t_cons WITH (role = 'r_consume', sha256 = '" + consHex + "')"},
-			{Sql: "CREATE TOKEN t_emit WITH (role = 'r_emit', sha256 = '" + emitHex + "')"},
-			{Sql: "CREATE TOKEN t_all_cons WITH (role = 'r_all_consume', sha256 = '" + allConsHex + "')"},
+			{Sql: "CREATE TOKEN t_pause SET role = 'r_pause', sha256 = '" + pauseHex + "'"},
+			{Sql: "CREATE TOKEN t_any SET role = 'r_any', sha256 = '" + anyHex + "'"},
+			{Sql: "CREATE TOKEN t_drop SET role = 'r_drop', sha256 = '" + dropHex + "'"},
+			{Sql: "CREATE TOKEN t_cons SET role = 'r_consume', sha256 = '" + consHex + "'"},
+			{Sql: "CREATE TOKEN t_emit SET role = 'r_emit', sha256 = '" + emitHex + "'"},
+			{Sql: "CREATE TOKEN t_all_cons SET role = 'r_all_consume', sha256 = '" + allConsHex + "'"},
 		},
 	}); err != nil {
 		t.Fatalf("ExecuteCatalogTx setup: %v", err)
@@ -178,7 +178,7 @@ func TestAuthCheckRPCOracleMatchesServer(t *testing.T) {
 	emitRes, err := admin.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{
 		Steps: []*osmiav1.SqlStep{
 			{Sql: "EMIT INTO s (kind) VALUES ('now')"},
-			{Sql: "EMIT INTO s (kind) VALUES ('later') VISIBLE AFTER INTERVAL '1 hour' RETURNING _receipt"},
+			{Sql: "EMIT INTO s (kind) VALUES ('later') VISIBLE AFTER 1h RETURNING _receipt"},
 		},
 	})
 	if err != nil {

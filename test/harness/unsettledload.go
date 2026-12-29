@@ -611,7 +611,7 @@ func (cw *consumerWorker) refusalSteps() []refusalStep {
 			return history.Step{SQL: "EMIT INTO " + workload.QueueName + " (g, type, payload) VALUES ($p1, $p2, $p3)", Params: []history.Value{history.StringValue(otherTenant), history.StringValue(workload.CwJobType), pad()}}
 		}),
 		batch(workload.RefusalEmitVisible, invalidValue, "", "", func() history.Step {
-			return history.Step{SQL: "EMIT INTO " + workload.QueueName + " (type, payload) VALUES ($p1, $p2) VISIBLE AFTER INTERVAL '366 days'", Params: []history.Value{history.StringValue(workload.CwJobType), pad()}}
+			return history.Step{SQL: "EMIT INTO " + workload.QueueName + " (type, payload) VALUES ($p1, $p2) VISIBLE AFTER 366d", Params: []history.Value{history.StringValue(workload.CwJobType), pad()}}
 		}),
 		batch(workload.RefusalDLQNotNull, notNull, "QUEUE", publicName(workload.QueueName), func() history.Step {
 			return history.Step{SQL: "INSERT INTO dead_letters(" + workload.QueueName + ") (payload) VALUES ($p1)", Params: []history.Value{pad()}}

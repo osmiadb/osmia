@@ -535,7 +535,7 @@ func TestTxModelCompletedEventAuthorization(t *testing.T) {
 	}{
 		{"ACK ON c_ten 'r'", ids.ObjectID(consID), tnA, "tenant-a"},
 		{"NAK ON c_ten 'r'", ids.ObjectID(consID), tnA, "tenant-a"},
-		{"DEFER ON q_ten 'r' DELAY '1 second'", ids.ObjectID(queueID), tnA, "tenant-a"},
+		{"DEFER ON q_ten 'r' DELAY 1s", ids.ObjectID(queueID), tnA, "tenant-a"},
 		{"TERM ON sch 'r'", ids.ObjectID(schedID), keyspace.NoTenant(), ""},
 	} {
 		t.Run("settle_ok/"+tc.sql, func(t *testing.T) {

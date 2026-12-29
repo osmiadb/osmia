@@ -226,7 +226,7 @@ func TestTheChecksOfTheUnsettledEventsLeaveAReadThatSaysNothing(t *testing.T) {
 // A read overlaps the deliveries and the settlements of the other workers,
 // and the requests with ALTER STREAM or ALTER QUEUE.
 func TestTheChecksOfTheUnsettledEventsCountTheOverlapsOfARead(t *testing.T) {
-	alter := history.Op{ID: 0, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "ALTER QUEUE alt_ev_q SET (max_inflight = 2)"}}}}, Invoked: 3, Ended: 9}
+	alter := history.Op{ID: 0, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "ALTER QUEUE alt_ev_q SET max_delivering = 2"}}}}, Invoked: 3, Ended: 9}
 	h := newConsumerHistory(t, alter)
 	w := keptWalk()
 	w.Start = 5

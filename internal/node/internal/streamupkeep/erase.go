@@ -93,7 +93,7 @@ func (r *Runner) eraseStep(ctx context.Context) (background.Next, error) {
 		if wait <= 0 {
 			return background.Next{After: retryInterval}, nil
 		}
-		return background.Next{After: wait}, nil
+		return background.Next{AtMono: r.clock.MonoNow().Add(wait)}, nil
 	}
 	return background.Next{}, nil
 }

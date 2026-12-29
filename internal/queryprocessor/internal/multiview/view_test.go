@@ -514,3 +514,39 @@ func TestScanTempShardYieldsSeat(t *testing.T) {
 		}
 	})
 }
+
+func TestMultiViewCheckExpiredIgnoresWallClockJumps(t *testing.T) {
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	m0 := clock.MonoFromElapsed(0)
+	metaMono := m0
+	shardMono := m0
+	mv := &MultiView{
+		all: []*shardSnap{
+			{id: "meta", taken: t0, takenMono: m0, monoNow: func() clock.Mono { return metaMono }},
+			{id: "shard_1", taken: t0, takenMono: m0, monoNow: func() clock.Mono { return shardMono }},
+		},
+	}
+
+	// Forward +6 m wall jump (simulated by moving taken back) leaves M at 0, so query stays alive.
+	mv.all[0].taken = t0.Add(-6 * time.Minute)
+	mv.all[1].taken = t0.Add(-6 * time.Minute)
+	if err := mv.checkExpired(); err != nil {
+		t.Fatalf("checkExpired after +6m wall jump = %v, want nil", err)
+	}
+
+	// Backward -1 h wall jump keeps query alive up to exact HoldMax on M.
+	mv.all[0].taken = t0.Add(time.Hour)
+	mv.all[1].taken = t0.Add(time.Hour)
+	shardMono = m0.Add(snapshots.HoldMax)
+	if err := mv.checkExpired(); err != nil {
+		t.Fatalf("checkExpired at HoldMax after -1h wall jump = %v, want nil", err)
+	}
+
+	// 1 ns past HoldMax on M expires the MultiView with SNAPSHOT_EXPIRED.
+	shardMono = m0.Add(snapshots.HoldMax + time.Nanosecond)
+	err := mv.checkExpired()
+	de, ok := errors.AsType[*dberr.Error](err)
+	if !ok || de.Reason() != reasons.SnapshotExpired {
+		t.Fatalf("checkExpired at HoldMax+1ns = %v, want SNAPSHOT_EXPIRED", err)
+	}
+}

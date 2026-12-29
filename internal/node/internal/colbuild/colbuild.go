@@ -15,14 +15,15 @@
 //     ends, also when the clock stops or goes back.
 //   - Stale projection builds (statemachine.ErrProjectionStale) are ignored so
 //     the next pass re-reads the updated catalog.
-//   - Callers holding a shard's apply lock call StampParts after applies and
-//     installs using only the transitioned parts returned by
-//     Machine.TakeColumnarDirtyParts, and StampPending once at startup across
-//     all Data Shards. That starts cumulative-uptime erasure timers
-//     immediately instead of waiting for a maintenance pass or KV Pool turn.
+//   - Callers holding a shard's apply lock call ApplyChanges after applies and
+//     installs using the retired and transitioned parts returned by
+//     Machine.TakeColumnarChanges, and StampPending once at startup across
+//     all Data Shards. That prunes retired stamps immediately and starts
+//     cumulative-uptime erasure timers without waiting for a maintenance pass
+//     or KV Pool turn.
 //   - work holds the shard's apply lock across ColumnarParts and
 //     syncAndCandidate so maintenance cleanup cannot race with StampPending,
-//     StampParts, or install. Lock order is AcquireShard -> apply lock -> uptime.
+//     ApplyChanges, or install. Lock order is AcquireShard -> apply lock -> uptime.
 //   - Applied coalesces wakes through armed so bursts of applies do not
 //     re-wake the task repeatedly.
 package colbuild
@@ -246,10 +247,22 @@ func (r *Runner) lazyUptime() func() time.Duration {
 	}
 }
 
+// ApplyChanges prunes retired .cpart uptime stamps and then records missing
+// cumulative-uptime stamps for dirty or deleted .cpart files returned by
+// Machine.TakeColumnarChanges, without touching pass cursor state. Callers
+// must hold shardID's apply lock. Pruning runs first so a same-hash rewrite
+// drops its old stamp before stamping the new dirty state. It returns true if
+// changes.Dirty is non-empty.
+func (r *Runner) ApplyChanges(shardID ids.ShardID, changes statemachine.ColumnarChanges) bool {
+	for _, h := range changes.Retired {
+		r.uptime.DeleteCpart(shardID, uptime.PartDigest(h))
+	}
+	return r.StampParts(shardID, changes.Dirty)
+}
+
 // StampParts records missing cumulative-uptime stamps for the dirty or deleted
-// .cpart files returned by Machine.TakeColumnarDirtyParts without deleting
-// existing stamps or touching pass cursor state. Callers must hold shardID's
-// apply lock. It returns true if parts is non-empty.
+// .cpart files without deleting existing stamps or touching pass cursor state.
+// Callers must hold shardID's apply lock. It returns true if parts is non-empty.
 func (r *Runner) StampParts(shardID ids.ShardID, parts []statemachine.ColumnarDirtyPart) bool {
 	if len(parts) == 0 {
 		return false
@@ -306,8 +319,8 @@ func (r *Runner) step(ctx context.Context) (background.Next, error) {
 			}
 			r.retryUntil = opt.None[time.Duration]()
 		} else if !r.lastPass.IsZero() {
-			if rest := r.lastPass.Add(r.passInterval).Sub(r.clock.MonoNow()); rest > 0 {
-				return background.Next{After: rest}, nil
+			if due := r.lastPass.Add(r.passInterval); r.clock.MonoNow().Before(due) {
+				return background.Next{AtMono: due}, nil
 			}
 		}
 		r.inPass, r.due, r.retryRoom = true, clock.Mono{}, false
@@ -350,13 +363,13 @@ func (r *Runner) step(ctx context.Context) (background.Next, error) {
 	if r.armed.Swap(false) {
 		// An apply during the pass found the task awake and did not re-wake it.
 		r.armed.Store(true)
-		return background.Next{After: r.passInterval}, nil
+		return background.Next{AtMono: now.Add(r.passInterval)}, nil
 	}
 	switch {
 	case r.due.IsZero():
 		return background.Next{}, nil
 	case now.Before(r.due):
-		return background.Next{After: r.due.Sub(now)}, nil
+		return background.Next{AtMono: r.due}, nil
 	}
 	// A mark became due during the pass, after the step that inspected it.
 	return background.Next{More: true}, nil
@@ -455,16 +468,13 @@ func ignoreStale(err error) error {
 	return err
 }
 
-func (r *Runner) install(sh Shard, v *statemachine.View, b *statemachine.ProjectionBuild, retiredHash opt.Val[uptime.PartDigest]) error {
+func (r *Runner) install(sh Shard, v *statemachine.View, b *statemachine.ProjectionBuild) error {
 	r.hooks.onAfterBuild(sh.ID)
 	unlock := sh.LockApply()
 	retired, err := sh.Machine.InstallProjection(b)
 	if err == nil {
-		if h, ok := retiredHash.Get(); ok {
-			r.uptime.DeleteCpart(sh.ID, h)
-		}
-		if dirty := sh.Machine.TakeColumnarDirtyParts(); len(dirty) > 0 {
-			r.StampParts(sh.ID, dirty)
+		if changes := sh.Machine.TakeColumnarChanges(); !changes.Empty() {
+			r.ApplyChanges(sh.ID, changes)
 		}
 	}
 	unlock()
@@ -525,7 +535,7 @@ func (r *Runner) sealNext(sh Shard) (uint64, bool, error) {
 	for _, part := range b.Parts() {
 		written += part.SizeBytes
 	}
-	return written, true, r.install(sh, v, b, opt.None[uptime.PartDigest]())
+	return written, true, r.install(sh, v, b)
 }
 
 func (r *Runner) sealable(m *statemachine.Machine) (def *catalog.Table, found bool, err error) {
@@ -560,7 +570,7 @@ func (r *Runner) rewrite(sh Shard, tableID ids.ObjectID, hash [sha256.Size]byte)
 	for _, part := range b.Parts() {
 		written += part.SizeBytes
 	}
-	return written, r.install(sh, v, b, opt.Some(uptime.PartDigest(hash)))
+	return written, r.install(sh, v, b)
 }
 
 func stepTableDef(v *statemachine.View, tableID ids.ObjectID) (*catalog.Table, error) {

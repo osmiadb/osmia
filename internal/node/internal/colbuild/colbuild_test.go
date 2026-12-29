@@ -724,10 +724,84 @@ func TestPassIntervalAndDueUseMonoClock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if next.After != PassInterval {
-		t.Fatalf("step after +100h wall jump returned %+v, want After=%s", next, PassInterval)
+	if want := r.lastPass.Add(PassInterval); next.AtMono != want {
+		t.Fatalf("step after +100h wall jump returned %+v, want AtMono=%v", next, want)
 	}
 	if r.due != wantDue {
 		t.Fatalf("r.due changed after wall jump: got %v, want %v", r.due, wantDue)
+	}
+}
+
+func TestFrozenVirtualDoesNotSpinNearMonoDeadline(t *testing.T) {
+	for _, short := range []time.Duration{time.Second, time.Millisecond, time.Microsecond} {
+		t.Run(short.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				v := clock.NewVirtual(clock.Real{})
+				v.Freeze()
+				ex := background.New(background.Options{Clock: v})
+				pool := kv.NewPool(kv.PoolOptions{})
+				sm, err := statemachine.Open(vfs.NewMem(), "global", statemachine.Options{
+					Tables: kv.Options{Clock: v, Pool: pool, Executor: ex},
+				})
+				if err != nil {
+					_ = pool.Close()
+					_ = ex.Close()
+					t.Fatal(err)
+				}
+				r := New(Config{
+					Clock:         v,
+					Executor:      ex,
+					Pool:          pool,
+					Cache:         columnar.NewChunkCache(0),
+					Uptime:        openTestUptime(t, v),
+					DataShards:    []Shard{{ID: "global", Machine: sm, LockApply: func() func() { return func() {} }}},
+					AllMachines:   []*statemachine.Machine{sm},
+					DiskFull:      func() bool { return false },
+					FreeBytes:     func() opt.Val[vfs.DiskBytes] { return opt.None[vfs.DiskBytes]() },
+					WakeDisk:      func() {},
+					Checkpoint:    func() error { return nil },
+					SetDue:        func() {},
+					StopOnFailure: func(err error) { t.Error(err) },
+				})
+				r.passInterval = PassInterval
+				r.lastPass = v.MonoNow()
+				r.turn = pool.Turn(func() {})
+				if _, err := v.Advance(PassInterval - short); err != nil {
+					t.Fatal(err)
+				}
+				var steps atomic.Int64
+				task := ex.Register("probe", background.Maintenance, func(ctx context.Context) (background.Next, error) {
+					steps.Add(1)
+					return r.step(ctx)
+				}, func(err error) { t.Error(err) })
+				t.Cleanup(func() {
+					_ = task.Close()
+					r.turn.Leave()
+					if cerr := sm.Close(); cerr != nil {
+						t.Error(cerr)
+					}
+					if cerr := pool.Close(); cerr != nil {
+						t.Error(cerr)
+					}
+					if cerr := ex.Close(); cerr != nil {
+						t.Error(cerr)
+					}
+				})
+				task.Wake()
+				synctest.Wait()
+				<-clock.NewElapsedTimer(100 * time.Millisecond).C()
+				synctest.Wait()
+				if got := steps.Load(); got != 1 {
+					t.Fatalf("frozen %s before due ran %d steps in 100ms, want 1", short, got)
+				}
+				if _, err := v.Advance(short); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				if got := steps.Load(); got != 2 {
+					t.Fatalf("after Advance(%s), steps = %d, want 2", short, got)
+				}
+			})
+		})
 	}
 }

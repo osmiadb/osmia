@@ -1288,3 +1288,105 @@ func TestColumnarDeletedDataAgeIgnoresWallClockCorrection(t *testing.T) {
 	}
 	c.n.o.Executor.Resume(background.Maintenance)
 }
+
+func TestColumnarDeletedAgePrunesRetiredParts(t *testing.T) {
+	c := openColNodeWith(t, nil, 64)
+	c.vc.Freeze()
+	c.createFacts()
+	c.ddl("CREATE TABLE facts2 (tn tk_string, id INT64, v INT64, PRIMARY KEY (id)) TENANT KEY (tn)")
+	tns, shards := c.tenants(6, true)
+	sh := shards[0]
+	c.insert(tns[0], 0, 40)
+	c.insert(tns[1], 100, 140)
+	c.run()
+	var v2a, v2b []string
+	for i := range 40 {
+		v2a = append(v2a, fmt.Sprintf("(%d, %d)", i, i))
+		v2b = append(v2b, fmt.Sprintf("(%d, %d)", 100+i, i))
+	}
+	c.exec(tns[2], "INSERT INTO facts2 (id, v) VALUES "+strings.Join(v2a, ", "))
+	c.exec(tns[3], "INSERT INTO facts2 (id, v) VALUES "+strings.Join(v2b, ", "))
+	c.run()
+	c.insert(tns[4], 200, 280)
+	c.run()
+	c.insert(tns[5], 300, 380)
+	c.run()
+
+	// Pause Maintenance so colbuild does not rewrite dirty or deleted parts.
+	c.n.o.Executor.Pause(background.Maintenance)
+	defer c.n.o.Executor.Resume(background.Maintenance)
+
+	v, err := sh.machine.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	factsID := ids.ObjectID(c.tableIDOf(v, "facts"))
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var factsMixedHash [sha256.Size]byte
+	for _, p := range parts(sh) {
+		if p.TableID == factsID && !p.Meta.GetSingleTenant() {
+			factsMixedHash = p.Hash
+		}
+	}
+	if factsMixedHash == ([sha256.Size]byte{}) {
+		t.Fatalf("missing mixed part for facts in %+v", parts(sh))
+	}
+
+	// Purge tns[0] -> marks facts's mixed part as deleted at U0.
+	c.exec(tns[0], "PURGE TENANT")
+	// Mark single-tenant parts for tns[4] (to TRUNCATE) and tns[5] (to PURGE TENANT).
+	c.exec(tns[4], "UPDATE facts SET v = v + 1 WHERE id = 200")
+	c.exec(tns[5], "UPDATE facts SET v = v + 1 WHERE id = 300")
+	if got := c.metric("osmia_columnar_deleted_data_parts"); got != "osmia_columnar_deleted_data_parts 1" {
+		t.Fatalf("after first purge: %q, want 1", got)
+	}
+	singleHashes := map[[sha256.Size]byte]struct{}{}
+	for _, e := range c.n.uptime.Cparts() {
+		if e.Key.Shard == sh.id && uptime.PartDigest(factsMixedHash) != e.Key.Digest {
+			singleHashes[e.Key.Digest] = struct{}{}
+		}
+	}
+	if len(singleHashes) != 2 {
+		t.Fatalf("expected 2 stamped single-tenant dirty parts, got %d (%+v)", len(singleHashes), c.n.uptime.Cparts())
+	}
+
+	// Advance M by 2 hours, then purge tns[2] -> marks facts2's mixed part as deleted at U0+2h.
+	if _, err := c.vc.Advance(2 * time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	c.exec(tns[2], "PURGE TENANT")
+	if got := c.metric("osmia_columnar_deleted_data_parts"); got != "osmia_columnar_deleted_data_parts 2" {
+		t.Fatalf("after second purge: %q, want 2", got)
+	}
+
+	// TRUNCATE TABLE and single-tenant PURGE TENANT prune their retired stamps immediately.
+	c.exec(tns[4], "TRUNCATE TABLE facts")
+	c.exec(tns[5], "PURGE TENANT")
+	for h := range singleHashes {
+		if st, ok := c.n.uptime.Cpart(sh.id, uptime.PartDigest(h)); ok {
+			t.Fatalf("retired single-tenant part %x kept uptime stamp %+v", h, st)
+		}
+	}
+
+	// DROP TABLE facts retires facts's older deleted part; only facts2's part (age 0 s) remains.
+	c.ddl("DROP TABLE facts")
+	if err := c.n.router.CatchUpCatalog(t.Context(), 0, sh.id); err != nil {
+		t.Fatalf("CatchUpCatalog: %v", err)
+	}
+	if st, ok := c.n.uptime.Cpart(sh.id, uptime.PartDigest(factsMixedHash)); ok {
+		t.Fatalf("dropped facts part %x kept uptime stamp %+v", factsMixedHash, st)
+	}
+	if got := c.metric("osmia_columnar_deleted_data_parts"); got != "osmia_columnar_deleted_data_parts 1" {
+		t.Fatalf("after DROP TABLE facts: %q, want 1", got)
+	}
+	line := c.metric("osmia_columnar_deleted_data_oldest_age_seconds")
+	var age float64
+	if _, err := fmt.Sscanf(line, "osmia_columnar_deleted_data_oldest_age_seconds %f", &age); err != nil {
+		t.Fatalf("parse %q: %v", line, err)
+	}
+	if age > 10 {
+		t.Fatalf("after DROP TABLE facts, %q reflects dropped part instead of live facts2 part (age 0s)", line)
+	}
+}

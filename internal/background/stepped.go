@@ -135,8 +135,9 @@ func (e *Executor) waitTasksLocked() bool {
 // canTakeLocked reports whether a task can run at now, in the stepped mode.
 // The caller holds mu.
 func (e *Executor) canTakeLocked(now time.Time) bool {
+	mono := e.clock.MonoNow()
 	for c := range classCount {
-		if !e.paused[c] && e.waiting[c].dueAt(now) {
+		if !e.paused[c] && (e.waiting[c].dueAt(now) || e.monoWaiting[c].dueAt(mono)) {
 			return true
 		}
 	}

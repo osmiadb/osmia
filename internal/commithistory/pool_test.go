@@ -503,22 +503,21 @@ func run64ShardShortHold(t *testing.T, scale int64, durationSec int) (peakUsed, 
 	shardCap := (128 << 20) / scale
 	segFloor := DefaultPoolSegmentFloor / scale
 	rate := int(100 / scale)
-	t0 := clock.MonoFromElapsed(0)
-	now := t0
+	clk := &syntheticMonoClock{now: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)}
 
-	pool := NewPool(clock.Real{}, nil, WithPoolLimit(poolCap), WithPoolSegmentFloor(segFloor))
+	pool := NewPool(clk, nil, WithPoolLimit(poolCap), WithPoolSegmentFloor(segFloor))
 	t.Cleanup(func() { _ = pool.Close() })
 	hs := make([]*CommitHistory, shards)
 	lsnBySec := make([]logentry.LSN, durationSec+1)
 	for i := range hs {
-		hs[i] = NewCommitHistory(0, WithBudget(shardCap), WithClock(func() clock.Mono { return now }))
+		hs[i] = NewCommitHistory(0, WithBudget(shardCap))
 		pool.Add(hs[i])
 	}
 
 	disjoint := []Range{Point([]byte("\x09disjoint"))}
 	var seq int
 	for sec := 1; sec <= durationSec; sec++ {
-		now = t0.Add(time.Duration(sec) * time.Second)
+		clk.mono.Store(int64(time.Duration(sec) * time.Second))
 		for range rate {
 			seq++
 			lsn := logentry.LSN(seq)
@@ -579,17 +578,16 @@ func runSpecLoadWindow(t *testing.T, budgetBytes, scale int64, keysPerTx, keyLen
 	segFloor := DefaultPoolSegmentFloor / scale
 	rate := int(1000 / scale)
 
-	t0 := clock.MonoFromElapsed(0)
-	now := t0
-	pool := NewPool(clock.Real{}, nil, WithPoolLimit(poolCap), WithPoolSegmentFloor(segFloor))
+	clk := &syntheticMonoClock{now: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)}
+	pool := NewPool(clk, nil, WithPoolLimit(poolCap), WithPoolSegmentFloor(segFloor))
 	t.Cleanup(func() { _ = pool.Close() })
-	h := NewCommitHistory(0, WithBudget(shardCap), WithClock(func() clock.Mono { return now }))
+	h := NewCommitHistory(0, WithBudget(shardCap))
 	pool.Add(h)
 
 	lsnBySec := make([]logentry.LSN, durationSec+1)
 	var seq int
 	for sec := 1; sec <= durationSec; sec++ {
-		now = t0.Add(time.Duration(sec) * time.Second)
+		clk.mono.Store(int64(time.Duration(sec) * time.Second))
 		for range rate {
 			seq++
 			writes := make([]Range, keysPerTx)
@@ -889,30 +887,40 @@ func TestPoolTrimRelievesExcess(t *testing.T) {
 	}
 }
 
+type hookedMonoClock struct {
+	onMono func()
+}
+
+func (c *hookedMonoClock) Now() time.Time { return clock.Real{}.Now() }
+func (c *hookedMonoClock) MonoNow() clock.Mono {
+	if c.onMono != nil {
+		c.onMono()
+	}
+	return clock.Real{}.MonoNow()
+}
+
 // A Trim that waits for one member must not keep another member from relieving
 // its own excess.
 func TestPoolTrimDoesNotBlockReliefOfOtherMembers(t *testing.T) {
 	const limit = int64(64 << 10)
 	synctest.Test(t, func(t *testing.T) {
-		pool := NewPool(clock.Real{}, nil, WithPoolLimit(limit), WithPoolSegmentFloor(4<<10))
-		t.Cleanup(func() { _ = pool.Close() })
-		writer := NewCommitHistory(0)
 		paused := make(chan struct{})
 		release := make(chan struct{})
 		var armed atomic.Bool
-		// Trim reads the clock of a member while it holds the lock of that member.
-		trimmed := NewCommitHistory(0, func(cfg *config) {
-			cfg.now = func() clock.Mono {
-				if armed.CompareAndSwap(true, false) {
-					close(paused)
-					<-release
-				}
-				return clock.Real{}.MonoNow()
+		clk := &hookedMonoClock{onMono: func() {
+			if armed.CompareAndSwap(true, false) {
+				close(paused)
+				<-release
 			}
-		})
-		pool.Add(writer)
+		}}
+		pool := NewPool(clk, nil, WithPoolLimit(limit), WithPoolSegmentFloor(4<<10))
+		t.Cleanup(func() { _ = pool.Close() })
+		trimmed := NewCommitHistory(0)
+		writer := NewCommitHistory(0)
 		pool.Add(trimmed)
+		pool.Add(writer)
 
+		// Trim reads the clock of trimmed while holding trimmed.mu.
 		armed.Store(true)
 		done := make(chan struct{})
 		go func() {
@@ -976,24 +984,24 @@ func TestPoolCheckInvariantsOnlyReads(t *testing.T) {
 // lets a relief take a live one.
 func TestPoolTrimDropsExpiredBeforeLiveSegments(t *testing.T) {
 	const limit = int64(72 << 10)
-	pool := NewPool(clock.Real{}, nil, WithPoolLimit(limit), WithPoolSegmentFloor(4<<10))
+	clk := &syntheticMonoClock{now: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)}
+	pool := NewPool(clk, nil, WithPoolLimit(limit), WithPoolSegmentFloor(4<<10))
 	t.Cleanup(func() { _ = pool.Close() })
-	now := clock.MonoFromElapsed(0)
 	live := NewCommitHistory(0)
-	stale := NewCommitHistory(0, func(cfg *config) { cfg.now = func() clock.Mono { return now } })
 	pool.Add(live)
-	pool.Add(stale)
-	live.Add(1, []Range{makeSpan('\x01', 40<<10)})
-
-	// The larger member stays locked while the smaller one grows, so the excess
-	// is left for Trim.
-	live.mu.Lock()
+	stale := NewCommitHistory(0, WithClock(clk.MonoNow))
 	stale.Add(1, []Range{makeSpan('\x02', 12<<10)})
+	clk.mono.Store(int64(Window))
+	live.Add(1, []Range{makeSpan('\x01', 40<<10)})
+	// Lock live while adopting stale (still aged exactly Window on clk) so
+	// relief cannot touch live, leaving excess over limit until Trim expires stale.
+	live.mu.Lock()
+	pool.Add(stale)
 	live.mu.unlockNoRelieve()
 	if got := pool.Used(); got <= limit {
 		t.Fatalf("setup: pool.Used() = %d, want > %d", got, limit)
 	}
-	now = now.Add(2 * Window)
+	clk.mono.Add(int64(time.Nanosecond))
 
 	pool.Trim()
 	if got := pool.Used(); got > limit {
@@ -1115,5 +1123,98 @@ func TestPoolTrimIgnoresWallClockJump(t *testing.T) {
 		if got := h.Size(); got == 0 {
 			t.Fatalf("Pool.Trim dropped segment after wall-only +20d jump; Size() = %d", got)
 		}
+	})
+}
+
+type syntheticMonoClock struct {
+	now  time.Time
+	mono atomic.Int64
+}
+
+func (c *syntheticMonoClock) Now() time.Time { return c.now }
+func (c *syntheticMonoClock) MonoNow() clock.Mono {
+	return clock.MonoFromElapsed(time.Duration(c.mono.Load()))
+}
+
+// TestPoolAddRebasesPopulatedHistoryClock verifies that adopting a history
+// already populated on another monotonic clock origin neither freezes
+// expiration forever nor drops fresh segments prematurely.
+func TestPoolAddRebasesPopulatedHistoryClock(t *testing.T) {
+	t.Run("synthetic_pool_clock_expires_after_window", func(t *testing.T) {
+		clk := &syntheticMonoClock{now: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)}
+		pool := NewPool(clk, nil)
+		t.Cleanup(func() { _ = pool.Close() })
+
+		h := NewCommitHistory(0)
+		h.Add(1, points("\x01k"))
+		pool.Add(h)
+
+		// Segment is fresh right after adoption.
+		pool.Trim()
+		if got := h.Size(); got == 0 {
+			t.Fatal("fresh pre-Add segment dropped immediately after adoption onto synthetic clock")
+		}
+		// Advancing pool clock past Window drops the adopted segment.
+		clk.mono.Add(int64(24 * time.Hour))
+		pool.Trim()
+		if got := h.Size(); got != 0 {
+			t.Fatalf("after +24h on pool clock, pre-Add segment remained (Size()=%d)", got)
+		}
+	})
+
+	t.Run("advanced_virtual_pool_clock_keeps_fresh_segment", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			v := clock.NewVirtual(clock.Real{})
+			if _, err := v.Advance(10 * time.Minute); err != nil {
+				t.Fatal(err)
+			}
+			pool := NewPool(v, nil)
+			t.Cleanup(func() { _ = pool.Close() })
+
+			h := NewCommitHistory(0)
+			h.Add(1, points("\x01k"))
+			pool.Add(h)
+
+			pool.Trim()
+			if got := h.Size(); got == 0 {
+				t.Fatal("fresh pre-Add segment dropped immediately on Pool.Trim() with advanced Virtual clock")
+			}
+			h.Add(2, points("\x01m"))
+			if r, _, abort := h.CheckConflict(0, 0, points("\x01z")); abort {
+				t.Fatalf("fresh pre-Add segment dropped on next Add: %v", r)
+			}
+			if _, err := v.Advance(Window + time.Second); err != nil {
+				t.Fatal(err)
+			}
+			pool.Trim()
+			if got := h.Size(); got != 0 {
+				t.Fatalf("after Window+1s on Virtual clock, adopted segments remained (Size()=%d)", got)
+			}
+		})
+	})
+
+	t.Run("behind_frozen_virtual_pool_clock_expires_after_window", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			v := clock.NewVirtual(clock.Real{})
+			v.Freeze()
+			<-clock.NewElapsedTimer(10 * time.Minute).C()
+			h := NewCommitHistory(0)
+			h.Add(1, points("\x01a"))
+			pool := NewPool(v, nil)
+			t.Cleanup(func() { _ = pool.Close() })
+			pool.Add(h)
+
+			pool.Trim()
+			if got := h.Size(); got == 0 {
+				t.Fatal("fresh pre-Add segment dropped immediately on adoption onto behind frozen Virtual clock")
+			}
+			if _, err := v.Advance(Window + time.Second); err != nil {
+				t.Fatal(err)
+			}
+			pool.Trim()
+			if got := h.Size(); got != 0 {
+				t.Fatalf("after Window+1s on behind frozen Virtual clock, Size()=%d, want 0", got)
+			}
+		})
 	})
 }

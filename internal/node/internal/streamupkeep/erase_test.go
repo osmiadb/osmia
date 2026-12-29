@@ -168,3 +168,95 @@ func TestRetireStepSyncsDropsAndRetriesOnFailure(t *testing.T) {
 		}
 	})
 }
+
+func TestFrozenVirtualDoesNotSpinNearEraseDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		start := clk.Freeze().Now
+		ex := background.New(background.Options{Clock: clk})
+		t.Cleanup(func() { _ = ex.Close() })
+		pool := kv.NewPool(kv.PoolOptions{})
+		t.Cleanup(func() { _ = pool.Close() })
+
+		m, err := statemachine.Open(vfs.NewMem(), "global", statemachine.Options{
+			Tables: kv.Options{OnBroken: func(error) {}, Clock: clk, Pool: pool, Executor: ex},
+			Streams: stream.Options{
+				OnBroken:    func(error) {},
+				Files:       pool.Files(),
+				SegmentSize: 1024,
+				Timeline: stream.LiveTimeline{
+					Now: func() time.Duration { return max(0, clk.Now().Sub(start)) },
+				},
+			},
+			Columnar:    columnar.Options{Cache: columnar.NewChunkCache(0), OnCorrupt: func(error) {}, OnFatalIO: func(error) {}, Files: pool.Files()},
+			CatalogOnly: false,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = m.Close() })
+
+		var lsn logentry.LSN
+		appendStreamEvents(t, m, &lsn, 1, 4)
+		lsn++
+		applyEntry(t, m, lsn, []logentry.Mutation{
+			logentry.StreamDelete{Stream: 1, Ranges: []logentry.StreamPosRange{{Start: 0, End: 1}}, Erase: true},
+		})
+		sh := Shard{
+			ID:           ids.ShardID("global"),
+			IsGlobal:     true,
+			Machine:      m,
+			CommittedLSN: func() logentry.LSN { return lsn },
+			Leading:      func() (shardcommit.Leader, error) { return &stubLeader{}, nil },
+			LeaderTime:   func() (time.Time, error) { return clk.Now(), nil },
+			HasLeader:    func() bool { return true },
+			WaitApplied:  func(context.Context) error { return nil },
+		}
+		r := New(Config{
+			Clock:            clk,
+			Executor:         ex,
+			DataShards:       []Shard{sh},
+			StopOnFailure:    func(err error) { t.Errorf("unexpected stop: %v", err) },
+			WakeRoom:         func(outbox.Room) {},
+			WakeUpkeep:       func() {},
+			WakeEmit:         func(ids.ShardID) {},
+			SyncSchedules:    func(context.Context) error { return nil },
+			SyncControlState: func(context.Context, ids.ShardID) error { return nil },
+			SyncDrops:        func(context.Context, ids.ShardID) error { return nil },
+			Checkpoint:       func() error { return m.Checkpoint() },
+			RunConsumers: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
+				return false, nil
+			},
+			RunSchedules: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
+				return false, nil
+			},
+			DiskFull: nil,
+		})
+		var steps atomic.Int64
+		task := ex.Register(eraseTaskName, background.Maintenance, func(ctx context.Context) (background.Next, error) {
+			steps.Add(1)
+			return r.eraseStep(ctx)
+		}, r.stopOnFailure)
+		r.erase.Store(task)
+		t.Cleanup(func() { _ = r.closeErase() })
+		task.Wake()
+		synctest.Wait()
+		if _, err := clk.Advance(stream.TailRotateAge - time.Microsecond); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		steps.Store(0)
+		<-clock.NewElapsedTimer(100 * time.Millisecond).C()
+		synctest.Wait()
+		if got := steps.Load(); got != 0 {
+			t.Fatalf("frozen 1us before TailRotateAge ran %d steps in 100ms, want 0", got)
+		}
+		if _, err := clk.Advance(time.Microsecond); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if got := steps.Load(); got == 0 {
+			t.Fatalf("after Advance(1us), erase step did not run")
+		}
+	})
+}

@@ -170,7 +170,6 @@ type CommitHistory struct {
 	window             time.Duration
 	segSpan            time.Duration
 	clock              func() clock.Mono
-	customClock        bool
 	hasNow             bool
 	lastNow            clock.Mono
 	appliedLSN         logentry.LSN
@@ -185,9 +184,9 @@ type CommitHistory struct {
 
 // NewCommitHistory returns an empty CommitHistory whose continuous-apply floor
 // is floor, configured with MaxHistoryBytes and Window (both overridable by
-// testport in test-only builds), SegmentSpan, and clock.Real.MonoNow (replaced
-// by the Pool's MonoNow when added to a Pool without WithClock) unless opts
-// override them.
+// testport in test-only builds), SegmentSpan, and clock.Real.MonoNow unless
+// opts override them. Pool.Add switches the member to the pool's monotonic
+// clock and rebases any already-recorded timestamps onto it.
 func NewCommitHistory(floor logentry.LSN, opts ...Option) *CommitHistory {
 	window := Window
 	if w := historyWindowOverride(); w > 0 {
@@ -203,7 +202,6 @@ func NewCommitHistory(floor logentry.LSN, opts ...Option) *CommitHistory {
 			opt(&cfg)
 		}
 	}
-	customClock := cfg.now != nil
 	if cfg.now == nil {
 		cfg.now = clock.Real{}.MonoNow
 	}
@@ -217,16 +215,15 @@ func NewCommitHistory(floor logentry.LSN, opts ...Option) *CommitHistory {
 		cfg.segSpan = min(SegmentSpan, max(time.Nanosecond, cfg.window/11))
 	}
 	return &CommitHistory{
-		conflict:    laneBounds{floor: floor},
-		watchOnly:   laneBounds{floor: floor},
-		backfill:    laneBounds{floor: floor},
-		max:         cfg.maxBytes,
-		segBytes:    max(1, cfg.maxBytes/16),
-		window:      cfg.window,
-		segSpan:     cfg.segSpan,
-		clock:       cfg.now,
-		customClock: customClock,
-		appliedLSN:  floor,
+		conflict:   laneBounds{floor: floor},
+		watchOnly:  laneBounds{floor: floor},
+		backfill:   laneBounds{floor: floor},
+		max:        cfg.maxBytes,
+		segBytes:   max(1, cfg.maxBytes/16),
+		window:     cfg.window,
+		segSpan:    cfg.segSpan,
+		clock:      cfg.now,
+		appliedLSN: floor,
 	}
 }
 
@@ -243,6 +240,27 @@ func (c *CommitHistory) nowLocked() clock.Mono {
 		c.hasNow = true
 	}
 	return c.lastNow
+}
+
+// setClockLocked switches c to next and rebases any recorded monotonic
+// timestamps onto next's origin so ages stay intact across clock adoption.
+func (c *CommitHistory) setClockLocked(next func() clock.Mono) {
+	if c.hasNow {
+		oldNow := c.nowLocked()
+		newNow := next()
+		shift := func(m clock.Mono) clock.Mono {
+			return newNow.Add(m.Sub(oldNow))
+		}
+		for i := range c.segments {
+			c.segments[i].firstAt = shift(c.segments[i].firstAt)
+			c.segments[i].lastAt = shift(c.segments[i].lastAt)
+		}
+		for i := range c.pending {
+			c.pending[i].firstAt = shift(c.pending[i].firstAt)
+		}
+		c.lastNow = newNow
+	}
+	c.clock = next
 }
 
 func (c *CommitHistory) totalSizeLocked() int64 {

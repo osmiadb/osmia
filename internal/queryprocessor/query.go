@@ -118,7 +118,6 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 			Router:    mvRouterAdapter{r: p.router, admission: admission},
 			Snapshots: p.snapshots,
 			Catalogs:  p.catalogs,
-			Now:       p.now,
 			MonoNow:   p.monoNow,
 			Lead:      p.lead,
 			Prepare: func(bindTx *multiview.MetaBindView) (multiview.PreparedScatter, error) {

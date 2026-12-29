@@ -326,7 +326,6 @@ type ScatterDeps struct {
 	Router               Router
 	Snapshots            *snapshots.Registry
 	Catalogs             *catalog.Versions
-	Now                  func() time.Time
 	MonoNow              func() clock.Mono
 	Lead                 exec.Leader
 	Prepare              func(tx *MetaBindView) (PreparedScatter, error)

@@ -18,14 +18,16 @@ func (e *Executor) armLocked() {
 		return
 	}
 	at, okAt := earliestAt(&e.waiting, &e.paused)
+	monoAt, okMono := earliestEnd(&e.monoWaiting, &e.paused)
 	end, okEnd := earliestEnd(&e.elapsing, &e.paused)
 	switch {
-	case !okAt && !okEnd:
+	case !okAt && !okMono && !okEnd:
 	case !e.timerOn:
 		e.timerOn = true
 		//detcheck:allow the goroutine of the timers of the deadlines and the durations of the background tasks
 		go e.timer()
 	case okAt && (e.armedAt.IsZero() || at.Before(e.armedAt)),
+		okMono && (e.armedMono.IsZero() || monoAt.Before(e.armedMono)),
 		okEnd && (e.armedEnd.IsZero() || end.Before(e.armedEnd)):
 		e.signalTimer()
 	}
@@ -39,6 +41,9 @@ func (e *Executor) disarmLocked() {
 		return
 	}
 	if _, ok := earliestAt(&e.waiting, &e.paused); ok {
+		return
+	}
+	if _, ok := earliestEnd(&e.monoWaiting, &e.paused); ok {
 		return
 	}
 	if _, ok := earliestEnd(&e.elapsing, &e.paused); ok {
@@ -78,12 +83,13 @@ func (e *Executor) timer() {
 	for !e.closed {
 		e.fireDueLocked(e.clock.Now())
 		at, okAt := earliestAt(&e.waiting, &e.paused)
+		monoAt, okMono := earliestEnd(&e.monoWaiting, &e.paused)
 		end, okEnd := earliestEnd(&e.elapsing, &e.paused)
-		if !okAt && !okEnd {
+		if !okAt && !okMono && !okEnd {
 			break
 		}
-		e.armedAt, e.armedEnd = time.Time{}, clock.Mono{}
-		var atC, endC <-chan time.Time
+		e.armedAt, e.armedMono, e.armedEnd = time.Time{}, clock.Mono{}, clock.Mono{}
+		var atC, monoC, endC <-chan time.Time
 		var timers []clock.Timer
 		if okAt {
 			// A timer for the time, and not for the duration from now: the
@@ -92,6 +98,11 @@ func (e *Executor) timer() {
 			// move.
 			t := clock.NewTimerAt(e.clock, at)
 			e.armedAt, atC = at, t.C()
+			timers = append(timers, t)
+		}
+		if okMono {
+			t := clock.NewMonoTimerAt(e.clock, monoAt)
+			e.armedMono, monoC = monoAt, t.C()
 			timers = append(timers, t)
 		}
 		if okEnd {
@@ -103,6 +114,7 @@ func (e *Executor) timer() {
 		//detcheck:allow the timers wait for the deadline, for the end of a duration, or for an earlier one
 		select {
 		case <-atC:
+		case <-monoC:
 		case <-endC:
 		case <-e.rearm:
 		}
@@ -112,7 +124,7 @@ func (e *Executor) timer() {
 		e.mu.Lock()
 	}
 	e.timerOn = false
-	e.armedAt, e.armedEnd = time.Time{}, clock.Mono{}
+	e.armedAt, e.armedMono, e.armedEnd = time.Time{}, clock.Mono{}, clock.Mono{}
 	e.cond.Broadcast()
 	e.mu.Unlock()
 }

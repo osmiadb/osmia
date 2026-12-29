@@ -373,8 +373,8 @@ func (a *shardApplier) apply(ctx context.Context, ticket logentry.Ticket, data [
 	catalogChanged := logentry.LSN(catVer) != catalogBefore
 	rangeDeleted := sh.machine.RangeDeletes() != rangeBefore
 	if err == nil && sh != n.meta {
-		if dirty := sh.machine.TakeColumnarDirtyParts(); len(dirty) > 0 {
-			n.columnar.StampParts(sh.id, dirty)
+		if changes := sh.machine.TakeColumnarChanges(); !changes.Empty() {
+			n.columnar.ApplyChanges(sh.id, changes)
 		}
 	}
 	sh.applyMu.Unlock()

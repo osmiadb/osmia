@@ -339,7 +339,7 @@ func (s *EngineStore) rewriteNext(at time.Time) background.Next {
 	if rem <= 0 {
 		return background.Next{More: true}
 	}
-	return background.Next{After: rem}
+	return background.Next{AtMono: s.clock.MonoNow().Add(rem)}
 }
 
 // step is the step of the task. It runs one step of the storage engine

@@ -654,7 +654,7 @@ func TestAPurgeRetiresAndRewritesTheFilesOfItsTenant(t *testing.T) {
 	if len(ps) != 1 || ps[0].Hash != mixed || ps[0].Meta.GetOldestDeletedAtMicros() != c.at.UnixMicro() {
 		t.Fatalf("after the purge the files are %v, want the file of both tenants, flagged at the purge", ps)
 	}
-	if st := c.m.ColumnarStats(); st.DeletedDataParts != 1 || st.DeletedDataOldestMicros != ids.EpochMicros(c.at.UnixMicro()) {
+	if st := c.m.ColumnarStats(); st.DeletedDataParts != 1 {
 		t.Errorf("after the purge the stats are %+v, want one file with deleted data", st)
 	}
 	if err := c.m.Checkpoint(); err != nil {
@@ -686,7 +686,7 @@ func TestAPurgeRetiresAndRewritesTheFilesOfItsTenant(t *testing.T) {
 	if len(ps) != 1 || ps[0].Meta.GetOldestDeletedAtMicros() != 0 || !ps[0].Meta.GetSingleTenant() || ps[0].Meta.GetRowCount() != 20 {
 		t.Fatalf("after the rewrite the files are %v, want one file of the 20 rows of a", ps)
 	}
-	if st := c.m.ColumnarStats(); st.DeletedDataParts != 0 || st.DeletedDataOldestMicros != 0 {
+	if st := c.m.ColumnarStats(); st.DeletedDataParts != 0 {
 		t.Errorf("after the rewrite the stats are %+v, want no file with deleted data", st)
 	}
 	v = c.view()
@@ -1387,17 +1387,17 @@ func buildFromView(m *statemachine.Machine, rewrite bool) (*colStep, error) {
 
 func TestColumnarDirtyPartsTransitions(t *testing.T) {
 	c := newColModel(t, vfs.NewMem())
-	if got := c.m.TakeColumnarDirtyParts(); len(got) != 0 {
-		t.Fatalf("initial TakeColumnarDirtyParts = %+v, want empty", got)
+	if got := c.m.TakeColumnarChanges(); !got.Empty() {
+		t.Fatalf("initial TakeColumnarChanges = %+v, want empty", got)
 	}
 	c.put("a", 1, pks("a", 20)...)
 	c.put("b", 1, pks("b", 20)...)
-	if got := c.m.TakeColumnarDirtyParts(); len(got) != 0 {
-		t.Fatalf("unsealed puts reported dirty parts %+v", got)
+	if got := c.m.TakeColumnarChanges(); !got.Empty() {
+		t.Fatalf("unsealed puts reported changes %+v", got)
 	}
 	c.seal("a", "b")
-	if got := c.m.TakeColumnarDirtyParts(); len(got) != 0 {
-		t.Fatalf("clean seal reported dirty parts %+v", got)
+	if got := c.m.TakeColumnarChanges(); !got.Empty() {
+		t.Fatalf("clean seal reported changes %+v", got)
 	}
 	abParts := c.m.ColumnarParts()
 	if len(abParts) != 1 {
@@ -1408,29 +1408,29 @@ func TestColumnarDirtyPartsTransitions(t *testing.T) {
 	// First mark on a clean part emits it without HasDeleted; draining twice
 	// returns empty, and a second mark on the already-marked part emits nothing.
 	c.put("a", 2, "a0000")
-	got := c.m.TakeColumnarDirtyParts()
+	got := c.m.TakeColumnarChanges()
 	want := []statemachine.ColumnarDirtyPart{{Hash: abHash, HasDeleted: false}}
-	if !slices.Equal(got, want) {
-		t.Fatalf("first mark TakeColumnarDirtyParts = %+v, want %+v", got, want)
+	if !slices.Equal(got.Dirty, want) || len(got.Retired) != 0 {
+		t.Fatalf("first mark TakeColumnarChanges = %+v, want dirty=%+v", got, want)
 	}
-	if got := c.m.TakeColumnarDirtyParts(); len(got) != 0 {
+	if got := c.m.TakeColumnarChanges(); !got.Empty() {
 		t.Fatalf("second drain returned %+v, want empty", got)
 	}
 	c.put("a", 3, "a0001")
-	if got := c.m.TakeColumnarDirtyParts(); len(got) != 0 {
+	if got := c.m.TakeColumnarChanges(); !got.Empty() {
 		t.Fatalf("second mark on dirty part reported %+v, want empty", got)
 	}
 
 	// Purge setting OldestDeletedAtMicros on an already-marked mixed part emits
 	// it with HasDeleted=true; a subsequent mark emits nothing.
 	c.purge("b")
-	got = c.m.TakeColumnarDirtyParts()
+	got = c.m.TakeColumnarChanges()
 	want = []statemachine.ColumnarDirtyPart{{Hash: abHash, HasDeleted: true}}
-	if !slices.Equal(got, want) {
-		t.Fatalf("purge on mixed part TakeColumnarDirtyParts = %+v, want %+v", got, want)
+	if !slices.Equal(got.Dirty, want) || len(got.Retired) != 0 {
+		t.Fatalf("purge on mixed part TakeColumnarChanges = %+v, want dirty=%+v", got, want)
 	}
 	c.put("a", 4, "a0002")
-	if got := c.m.TakeColumnarDirtyParts(); len(got) != 0 {
+	if got := c.m.TakeColumnarChanges(); !got.Empty() {
 		t.Fatalf("mark on already-deleted part reported %+v, want empty", got)
 	}
 
@@ -1452,14 +1452,14 @@ func TestColumnarDirtyPartsTransitions(t *testing.T) {
 	if cHash == ([sha256.Size]byte{}) {
 		t.Fatal("failed to find sealed part for tenant c")
 	}
-	got = c.m.TakeColumnarDirtyParts()
+	got = c.m.TakeColumnarChanges()
 	want = []statemachine.ColumnarDirtyPart{{Hash: cHash, HasDeleted: false}}
-	if !slices.Equal(got, want) {
-		t.Fatalf("install of seal with post-View mark TakeColumnarDirtyParts = %+v, want %+v", got, want)
+	if !slices.Equal(got.Dirty, want) || len(got.Retired) != 0 {
+		t.Fatalf("install of seal with post-View mark TakeColumnarChanges = %+v, want dirty=%+v", got, want)
 	}
 
 	// Mark a clean single-tenant part, leave it undrained, and rewrite it
-	// clean; the old hash must not remain pending.
+	// clean; the old hash must be retired and not remain pending dirty.
 	c.put("d", 1, pks("d", 10)...)
 	c.seal("d")
 	var dHash [sha256.Size]byte
@@ -1477,12 +1477,13 @@ func TestColumnarDirtyPartsTransitions(t *testing.T) {
 	if err := c.install(rw); err != nil {
 		t.Fatalf("Install clean rewrite: %v", err)
 	}
-	if got := c.m.TakeColumnarDirtyParts(); len(got) != 0 {
-		t.Fatalf("clean rewrite left stale pending dirty parts %+v", got)
+	if got := c.m.TakeColumnarChanges(); len(got.Dirty) != 0 || !slices.Equal(got.Retired, [][sha256.Size]byte{dHash}) {
+		t.Fatalf("clean rewrite TakeColumnarChanges = %+v, want retired=[%x] only", got, dHash)
 	}
 
 	// Marking a clean single-tenant part and purging it in the next entry
-	// without draining must remove the retired part from pending dirty parts.
+	// without draining must remove the retired part from pending dirty and
+	// report it in Retired.
 	var dNewHash [sha256.Size]byte
 	for _, p := range c.m.ColumnarParts() {
 		if p.Hash != abHash && p.Hash != cHash {
@@ -1491,8 +1492,8 @@ func TestColumnarDirtyPartsTransitions(t *testing.T) {
 	}
 	c.put("d", 3, "d0001")
 	c.purge("d")
-	if got := c.m.TakeColumnarDirtyParts(); len(got) != 0 {
-		t.Fatalf("purge retiring dirty single-tenant part %x left pending %+v", dNewHash, got)
+	if got := c.m.TakeColumnarChanges(); len(got.Dirty) != 0 || !slices.Equal(got.Retired, [][sha256.Size]byte{dNewHash}) {
+		t.Fatalf("purge retiring dirty single-tenant part %x gave %+v, want retired only", dNewHash, got)
 	}
 }
 
@@ -1507,10 +1508,10 @@ func TestColumnarDirtyPartsBetweenDrains(t *testing.T) {
 		hash := c.parts()[0].Hash
 		c.put("a", 2, "a0000")
 		c.purge("b")
-		got := c.m.TakeColumnarDirtyParts()
+		got := c.m.TakeColumnarChanges()
 		want := []statemachine.ColumnarDirtyPart{{Hash: hash, HasDeleted: true}}
-		if !slices.Equal(got, want) {
-			t.Fatalf("TakeColumnarDirtyParts = %+v, want %+v", got, want)
+		if !slices.Equal(got.Dirty, want) || len(got.Retired) != 0 {
+			t.Fatalf("TakeColumnarChanges = %+v, want dirty=%+v", got, want)
 		}
 	})
 
@@ -1526,14 +1527,15 @@ func TestColumnarDirtyPartsBetweenDrains(t *testing.T) {
 			c := newColModel(t, vfs.NewMem())
 			c.put("a", 1, pks("a", 10)...)
 			c.seal("a")
+			hash := c.parts()[0].Hash
 			row := c.rows["a"]["a0000"]
 			write := logentry.TablePut{Key: colRowKey(t, "a", "a0000"), Value: rowValue(row.rowID, 2)}
 			c.apply(append([]logentry.Mutation{write}, r.mutations(c)...)...)
 			if n := len(c.parts()); n != 0 {
 				t.Fatalf("the table has %d files, want none", n)
 			}
-			if got := c.m.TakeColumnarDirtyParts(); len(got) != 0 {
-				t.Fatalf("TakeColumnarDirtyParts = %+v, want empty", got)
+			if got := c.m.TakeColumnarChanges(); len(got.Dirty) != 0 || !slices.Equal(got.Retired, [][sha256.Size]byte{hash}) {
+				t.Fatalf("TakeColumnarChanges = %+v, want retired=[%x] only", got, hash)
 			}
 		})
 	}
@@ -1555,8 +1557,8 @@ func TestColumnarDirtyPartsBetweenDrains(t *testing.T) {
 		if err := errors.Join(err, snap.Close()); err != nil {
 			t.Fatalf("InstallSnapshot: %v", err)
 		}
-		if got := c.m.TakeColumnarDirtyParts(); len(got) != 0 {
-			t.Fatalf("TakeColumnarDirtyParts = %+v, want empty", got)
+		if got := c.m.TakeColumnarChanges(); !got.Empty() {
+			t.Fatalf("TakeColumnarChanges = %+v, want empty", got)
 		}
 	})
 
@@ -1570,13 +1572,13 @@ func TestColumnarDirtyPartsBetweenDrains(t *testing.T) {
 		for _, tn := range tenants {
 			c.put(tn, 2, tn+"0000")
 		}
-		got := c.m.TakeColumnarDirtyParts()
-		if len(got) != len(tenants) {
-			t.Fatalf("TakeColumnarDirtyParts = %+v, want %d parts", got, len(tenants))
+		got := c.m.TakeColumnarChanges()
+		if len(got.Dirty) != len(tenants) || len(got.Retired) != 0 {
+			t.Fatalf("TakeColumnarChanges = %+v, want %d dirty parts", got, len(tenants))
 		}
-		for i := 1; i < len(got); i++ {
-			if bytes.Compare(got[i-1].Hash[:], got[i].Hash[:]) >= 0 {
-				t.Fatalf("TakeColumnarDirtyParts = %+v, want increasing hashes", got)
+		for i := 1; i < len(got.Dirty); i++ {
+			if bytes.Compare(got.Dirty[i-1].Hash[:], got.Dirty[i].Hash[:]) >= 0 {
+				t.Fatalf("TakeColumnarChanges = %+v, want increasing hashes", got)
 			}
 		}
 	})

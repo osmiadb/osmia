@@ -218,7 +218,10 @@ func newTimelineID() (TimelineID, error) {
 }
 
 func (t *Tracker) advanceLocked() time.Duration {
-	now := t.clk.MonoNow()
+	return t.advanceToLocked(t.clk.MonoNow())
+}
+
+func (t *Tracker) advanceToLocked(now clock.Mono) time.Duration {
 	if t.lastClock.Before(now) {
 		d := now.Sub(t.lastClock)
 		if d > math.MaxInt64-t.uptime {
@@ -365,11 +368,14 @@ func (t *Tracker) Close() error {
 }
 
 func (t *Tracker) saveStep(context.Context) (background.Next, error) {
-	_, remaining, err := t.saveIfDue()
+	_, nextMono, err := t.saveIfDue()
 	if err != nil {
 		return background.Next{}, err
 	}
-	return background.Next{After: remaining}, nil
+	if at, ok := nextMono.Get(); ok {
+		return background.Next{AtMono: at}, nil
+	}
+	return background.Next{}, nil
 }
 
 // SaveIfDue persists state only when positive uptime progress since the last
@@ -379,21 +385,22 @@ func (t *Tracker) SaveIfDue() (bool, error) {
 	return wrote, err
 }
 
-func (t *Tracker) saveIfDue() (bool, time.Duration, error) {
+func (t *Tracker) saveIfDue() (bool, opt.Val[clock.Mono], error) {
 	if t.inMemory {
-		return false, SaveInterval, nil
+		return false, opt.None[clock.Mono](), nil
 	}
 	t.saveMu.Lock()
 	defer t.saveMu.Unlock()
 	t.mu.Lock()
-	nowUptime := t.advanceLocked()
+	now := t.clk.MonoNow()
+	nowUptime := t.advanceToLocked(now)
 	if nowUptime <= t.lastSavedUptime || nowUptime-t.lastSavedUptime < SaveInterval {
 		remaining := SaveInterval
 		if nowUptime > t.lastSavedUptime {
 			remaining = SaveInterval - (nowUptime - t.lastSavedUptime)
 		}
 		t.mu.Unlock()
-		return false, remaining, nil
+		return false, opt.Some(now.Add(remaining)), nil
 	}
 	st := State{
 		TimelineID: t.timelineID,
@@ -403,12 +410,12 @@ func (t *Tracker) saveIfDue() (bool, time.Duration, error) {
 	}
 	t.mu.Unlock()
 	if err := t.writeState(st); err != nil {
-		return false, 0, err
+		return false, opt.None[clock.Mono](), err
 	}
 	t.mu.Lock()
 	t.lastSavedUptime = max(t.lastSavedUptime, st.Uptime)
 	t.mu.Unlock()
-	return true, SaveInterval, nil
+	return true, opt.Some(now.Add(SaveInterval)), nil
 }
 
 func (t *Tracker) writeState(st State) error {

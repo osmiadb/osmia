@@ -27,6 +27,18 @@ type TimersAt interface {
 	NewTimerAt(at time.Time) Timer
 }
 
+// NewMonoTimerAt returns a Timer that fires once the monotonic reading of c
+// reaches at: the timer of c when c is a *Virtual, and a timer of the
+// operating system for at.Sub(c.MonoNow()) otherwise. A frozen Virtual holds
+// the timer until Advance moves its monotonic reading to the deadline. A timer
+// whose deadline came has fired.
+func NewMonoTimerAt(c Clock, at Mono) Timer {
+	if v, ok := c.(*Virtual); ok {
+		return v.NewMonoTimerAt(at)
+	}
+	return osTimer{time.NewTimer(at.Sub(c.MonoNow()))}
+}
+
 // NewTimerAt returns a Timer that fires once the time of c reached at: the
 // timer of c when c is a TimersAt, a timer of c for the time from c.Now() to
 // at when c is a Timers, and a timer of the operating system for that time

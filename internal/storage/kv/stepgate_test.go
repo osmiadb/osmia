@@ -321,7 +321,7 @@ func TestOwnStepSlotIsolatesGateWhileSharingResources(t *testing.T) {
 	})
 }
 
-func TestLiveTimelineWakeAtConvertsRewriteDeadlineInSynctest(t *testing.T) {
+func TestLiveTimelineConvertsRewriteDeadlineInSynctest(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := ownerFixed()
 		f.Level0MergeRuns = 3
@@ -352,6 +352,61 @@ func TestLiveTimelineWakeAtConvertsRewriteDeadlineInSynctest(t *testing.T) {
 		backgroundtest.RunFor(t, ex, v, 2*time.Second)
 		if st := stats(t, s); st.StepBytes[3] == 0 {
 			t.Fatalf("rewrite did not run at OldVersionRewriteStartAge: %+v", st)
+		}
+	})
+}
+
+func TestFrozenVirtualDoesNotSpinNearRewriteDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := ownerFixed()
+		f.Level0MergeRuns = 3
+		v := clock.NewVirtual(clock.Real{})
+		start := v.Freeze().Now
+		ex := background.New(background.Options{Clock: v})
+		tl := kv.LiveTimeline{
+			ID:  kv.TimelineID{1},
+			Now: func() time.Duration { return max(0, v.Now().Sub(start)) },
+		}
+		s, err := kv.OpenWith(vfs.NewMem(), "kv", kv.Options{
+			Clock: v, Timeline: tl, Group: keyspace.Group, Executor: ex,
+		}, &f)
+		if err != nil {
+			_ = ex.Close()
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if cerr := s.Close(); cerr != nil {
+				t.Error(cerr)
+			}
+			if cerr := ex.Close(); cerr != nil {
+				t.Error(cerr)
+			}
+		})
+
+		writeKeys(t, s, 0, 100)
+		flush(t, s)
+		synctest.Wait()
+		// Drain initial steps so the counter covers only the frozen window.
+		ex.RunUntilQuiet()
+		if _, err := v.Advance(f.OldVersionRewriteStartAge - time.Microsecond); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		<-clock.NewElapsedTimer(100 * time.Millisecond).C()
+		synctest.Wait()
+		if st := stats(t, s); st.StepBytes[3] != 0 {
+			t.Fatalf("rewrite ran while frozen 1us before OldVersionRewriteStartAge: %+v", st)
+		}
+		// Advancing Virtual by 1us wakes the monotonic deadline immediately.
+		if _, err := v.Advance(time.Microsecond); err != nil {
+			t.Fatal(err)
+		}
+		counts := ex.RunUntilQuiet()
+		if got := counts["kv store kv"]; got > 10 {
+			t.Fatalf("kv store kv ran %d steps across frozen window + Advance(1us), want <= 10", got)
+		}
+		if st := stats(t, s); st.StepBytes[3] == 0 {
+			t.Fatalf("rewrite did not run after Advance(1us): %+v", st)
 		}
 	})
 }

@@ -76,8 +76,8 @@ func queue(name *syntax.ObjectName, c catalog.Reader) (*catalog.Queue, string, e
 }
 
 // bindCreateQueue binds CREATE QUEUE [IF NOT EXISTS] <queue> [(<column,
-// constraint, or link>, ...) [TENANT KEY (<column>)]] [WITH (<setting> =
-// <value>, ...)]. It reads the names of the namespace and of the Queue
+// constraint, or link>, ...) [TENANT KEY (<column>)]] [SET <setting> =
+// <value>, ...]. It reads the names of the namespace and of the Queue
 // through Reads, so the transaction reads that the name is not used. With
 // IF NOT EXISTS, a name that an object already has binds to Nothing, and the
 // statement does not check its definition.
@@ -129,7 +129,7 @@ func setQueue(def *catalog.Queue, values map[string]ddlsettings.Value) error {
 	return ddlsettings.CheckRetryDelays(def.RetryDelayMin, def.RetryDelayMax)
 }
 
-// bindAlterQueue binds ALTER QUEUE <queue> SET (<setting> = <value>, ...)
+// bindAlterQueue binds ALTER QUEUE <queue> SET <setting> = <value>, ...
 // and ALTER QUEUE <queue> <action>, as bindAlterEvents does.
 func (b ddlBinder) bindAlterQueue(s *syntax.AlterQueue) (Statement, error) {
 	return b.bindAlterEvents(catalog.KindQueue, &s.AlterEvents)

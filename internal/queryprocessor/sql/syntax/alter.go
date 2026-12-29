@@ -166,7 +166,7 @@ func (p *parser) alterTable() *AlterTable {
 	a := &AlterTable{At: p.advance().pos}
 	p.expectKeyword("TABLE")
 	a.Name = p.objectName("the name of a table")
-	if p.isSetSettingsClause() {
+	if isWord(p.peek(), "SET") && !p.isLegacyAlterSetTTL() {
 		a.ActionAt = p.peek().pos
 		a.Settings = p.parseSettingsClause()
 		a.SettingsForm = SettingsClauseSet

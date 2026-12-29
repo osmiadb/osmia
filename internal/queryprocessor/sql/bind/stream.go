@@ -405,8 +405,8 @@ func bareEvents(name *syntax.TableName, kind catalog.ObjectKind, c catalog.Reade
 }
 
 // bindCreateStream binds CREATE STREAM [IF NOT EXISTS] <stream> [(<column,
-// constraint, or link>, ...) [TENANT KEY (<column>)]] [WITH (<setting> =
-// <value>, ...)]. A statement that writes no elements makes a Stream whose
+// constraint, or link>, ...) [TENANT KEY (<column>)]] [SET <setting> =
+// <value>, ...]. A statement that writes no elements makes a Stream whose
 // events have no column and no tenant. It reads the names of the namespace
 // and of the Stream through Reads, so the transaction reads that the name is
 // not used. With IF NOT EXISTS, a name that an object already has binds to
@@ -481,8 +481,8 @@ func nothingOr(n *newName, err error, kind statements.Kind) (Statement, error) {
 	return nil, err
 }
 
-// bindAlterStream binds ALTER STREAM <stream> SET (<setting> = <value>,
-// ...) and ALTER STREAM <stream> <action>, as bindAlterEvents does.
+// bindAlterStream binds ALTER STREAM <stream> SET <setting> = <value>,
+// ... and ALTER STREAM <stream> <action>, as bindAlterEvents does.
 func (b ddlBinder) bindAlterStream(s *syntax.AlterStream) (Statement, error) {
 	return b.bindAlterEvents(catalog.KindStream, &s.AlterEvents)
 }

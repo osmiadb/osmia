@@ -135,6 +135,142 @@ func TestLegacyParenRestrictions(t *testing.T) {
 	checkFailures(t, &tsSchema, []failure{
 		{"CREATE STREAM s WITH (expires_at = TIMESTAMP '2026-01-15T09:00:00Z')", "TYPE_MISMATCH", "TIMESTAMP"},
 	})
+
+	// Unified ByteSize name in legacy parens must recommend size literal syntax,
+	// while legacy size aliases recommend quoted space-separated size syntax.
+	for _, tc := range []struct {
+		sql  string
+		want string
+	}{
+		{"CREATE STREAM s WITH (max_bytes = '10 MiB')", "the setting max_bytes takes a size literal such as 100MiB"},
+		{"ALTER STREAM s SET (max_bytes = '64 MiB')", "the setting max_bytes takes a size literal such as 100MiB"},
+		{"CREATE STREAM s WITH (max_bytes = 1048576)", "the setting max_bytes takes a size literal such as 100MiB"},
+		{"CREATE STREAM s WITH (max_size = 1048576)", "the setting max_bytes takes a string literal of a size such as '100 MiB'"},
+	} {
+		_, err := check(t, &Stream, tc.sql)
+		if err == nil || reasonOfErr(err) != reasons.TypeMismatch || err.Error() != tc.want {
+			t.Errorf("%s = %v (reason=%s), want %q (TYPE_MISMATCH)", tc.sql, err, reasonOfErr(err).Reason(), tc.want)
+		}
+	}
+
+	// Legacy-form NULL reasons and wrong-unit/quoted integer counts.
+	legacyNullCases := []struct {
+		name string
+		sql  string
+		run  func(Op, []*syntax.Setting, syntax.SettingsForm) error
+		want reasons.Error
+	}{
+		{"stream create on_full NULL", "CREATE STREAM s WITH (on_full = NULL)", func(op Op, list []*syntax.Setting, form syntax.SettingsForm) error {
+			_, err := Stream.Check(op, list, form)
+			return err
+		}, reasons.InvalidRequest},
+		{"stream alter on_full NULL", "ALTER STREAM s SET (on_full = NULL)", func(op Op, list []*syntax.Setting, form syntax.SettingsForm) error {
+			_, err := Stream.Check(op, list, form)
+			return err
+		}, reasons.InvalidRequest},
+		{"queue ack_wait NULL", "ALTER QUEUE q SET (ack_wait = NULL)", func(op Op, list []*syntax.Setting, form syntax.SettingsForm) error {
+			_, err := CheckQueue(op, list, form, false)
+			return err
+		}, reasons.InvalidRequest},
+		{"queue completed_max_age NULL", "ALTER QUEUE q SET (completed_max_age = NULL)", func(op Op, list []*syntax.Setting, form syntax.SettingsForm) error {
+			_, err := CheckQueue(op, list, form, false)
+			return err
+		}, reasons.InvalidValue},
+		{"queue completed_max_size NULL", "ALTER QUEUE q SET (completed_max_size = NULL)", func(op Op, list []*syntax.Setting, form syntax.SettingsForm) error {
+			_, err := CheckQueue(op, list, form, false)
+			return err
+		}, reasons.InvalidValue},
+		{"consumer ack_wait NULL", "ALTER CONSUMER c SET (ack_wait = NULL)", func(op Op, list []*syntax.Setting, form syntax.SettingsForm) error {
+			_, err := CheckConsumer(op, list, form, false)
+			return err
+		}, reasons.InvalidRequest},
+		{"consumer completed_max_age NULL", "ALTER CONSUMER c SET (completed_max_age = NULL)", func(op Op, list []*syntax.Setting, form syntax.SettingsForm) error {
+			_, err := CheckConsumer(op, list, form, false)
+			return err
+		}, reasons.InvalidValue},
+		{"consumer completed_max_size NULL", "ALTER CONSUMER c SET (completed_max_size = NULL)", func(op Op, list []*syntax.Setting, form syntax.SettingsForm) error {
+			_, err := CheckConsumer(op, list, form, false)
+			return err
+		}, reasons.InvalidValue},
+		{"queue max_deliver size literal", "ALTER QUEUE q SET (max_deliver = 1KiB)", func(op Op, list []*syntax.Setting, form syntax.SettingsForm) error {
+			_, err := CheckQueue(op, list, form, false)
+			return err
+		}, reasons.TypeMismatch},
+		{"queue max_deliver quoted count", "ALTER QUEUE q SET (max_deliver = '5')", func(op Op, list []*syntax.Setting, form syntax.SettingsForm) error {
+			_, err := CheckQueue(op, list, form, false)
+			return err
+		}, reasons.TypeMismatch},
+	}
+	for _, tc := range legacyNullCases {
+		op, list, form := settingsOf(t, tc.sql)
+		if form != syntax.SettingsClauseLegacyParen {
+			t.Fatalf("%s: form = %v, want SettingsClauseLegacyParen", tc.name, form)
+		}
+		if err := tc.run(op, list, form); reasonOfErr(err) != tc.want {
+			t.Errorf("%s (%s) = %v, want %s", tc.name, tc.sql, err, tc.want.Reason())
+		}
+	}
+
+	for _, tc := range []struct {
+		sql  string
+		want reasons.Error
+	}{
+		{"CREATE SCHEDULE s WITH (cron = '0 9 * * *', ack_wait = NULL)", reasons.InvalidValue},
+		{"ALTER SCHEDULE s SET (ack_wait = NULL)", reasons.InvalidValue},
+	} {
+		parsed, err := syntax.Parse(tc.sql)
+		if err != nil {
+			t.Fatalf("Parse(%q): %v", tc.sql, err)
+		}
+		var (
+			op   Op
+			list []*syntax.Setting
+			form syntax.SettingsForm
+		)
+		switch s := parsed.Statement.(type) {
+		case *syntax.CreateSchedule:
+			op, list, form = Create, s.Settings, s.SettingsForm
+		case *syntax.AlterSchedule:
+			op, list, form = Alter, s.Settings, s.SettingsForm
+		}
+		if form != syntax.SettingsClauseLegacyParen {
+			t.Fatalf("%s: form = %v, want SettingsClauseLegacyParen", tc.sql, form)
+		}
+		if _, err := CheckSchedule(op, list, form); reasonOfErr(err) != tc.want {
+			t.Errorf("%s = %v, want %s", tc.sql, err, tc.want.Reason())
+		}
+	}
+
+	for _, sql := range []string{
+		"ALTER TOKEN t SET (role = NULL)",
+		"ALTER TOKEN t SET (sha256 = NULL)",
+	} {
+		op, list, form := parseTokenSettings(t, sql)
+		if form != syntax.SettingsClauseLegacyParen {
+			t.Fatalf("%s: form = %v, want SettingsClauseLegacyParen", sql, form)
+		}
+		if _, err := CheckToken(op, list, form); reasonOfErr(err) != reasons.InvalidValue {
+			t.Errorf("%s = %v, want INVALID_VALUE", sql, err)
+		}
+	}
+
+	for _, sql := range []string{
+		"ALTER TOKEN ISSUER c SET (jwks_url = NULL)",
+		"ALTER TOKEN ISSUER c SET (audience = NULL)",
+		"ALTER TOKEN ISSUER c SET (roles = NULL)",
+	} {
+		parsed, err := syntax.Parse(sql)
+		if err != nil {
+			t.Fatalf("Parse(%q): %v", sql, err)
+		}
+		s := parsed.Statement.(*syntax.AlterTokenIssuer)
+		if s.SettingsForm != syntax.SettingsClauseLegacyParen {
+			t.Fatalf("%s: form = %v, want SettingsClauseLegacyParen", sql, s.SettingsForm)
+		}
+		if _, err := CheckTokenIssuer(Alter, s.Settings, s.SettingsForm); reasonOfErr(err) != reasons.InvalidValue {
+			t.Errorf("%s = %v, want INVALID_VALUE", sql, err)
+		}
+	}
 }
 
 func TestLegacySizesParsing(t *testing.T) {

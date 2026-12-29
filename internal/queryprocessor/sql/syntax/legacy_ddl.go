@@ -46,15 +46,21 @@ func (p *parser) tryLegacyCreateSettings() ([]*Setting, SettingsForm, bool) {
 }
 
 // tryLegacyAlterSettings parses SET (<setting>, ...) into a when the next
-// tokens begin a parenthesized event-settings clause rather than SET TTL.
+// tokens begin a parenthesized event-settings clause.
 func (p *parser) tryLegacyAlterSettings(a *AlterEvents) bool {
-	if isWord(p.peek(), "SET") && !isWord(p.peekAt(1), "TTL") {
+	if isWord(p.peek(), "SET") && p.peekAt(1).kind == tLParen {
 		p.expectKeyword("SET")
 		a.Settings = p.settings()
 		a.SettingsForm = SettingsClauseLegacyParen
 		return true
 	}
 	return false
+}
+
+// isLegacyAlterSetTTL reports whether the next tokens begin the legacy
+// SET TTL (<expression>) action (SET followed by unquoted TTL and not '=').
+func (p *parser) isLegacyAlterSetTTL() bool {
+	return isWord(p.peek(), "SET") && isWord(p.peekAt(1), "TTL") && p.peekAt(2).kind != tEq
 }
 
 // parseLegacyAlterSettings parses SET (<setting>, ...).

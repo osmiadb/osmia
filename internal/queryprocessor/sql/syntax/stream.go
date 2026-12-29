@@ -291,12 +291,12 @@ func (p *parser) alterEvents(object, want dberr.ConstMsg) AlterEvents {
 	a := AlterEvents{At: p.advance().pos}
 	p.expectKeyword(object)
 	a.Name = p.objectName(want)
-	if p.isSetSettingsClause() {
-		a.Settings = p.parseSettingsClause()
-		a.SettingsForm = SettingsClauseSet
+	if p.tryLegacyAlterSettings(&a) {
 		return a
 	}
-	if p.tryLegacyAlterSettings(&a) {
+	if isWord(p.peek(), "SET") && !p.isLegacyAlterSetTTL() {
+		a.Settings = p.parseSettingsClause()
+		a.SettingsForm = SettingsClauseSet
 		return a
 	}
 	act := &SchemaAlteration{}
@@ -333,12 +333,6 @@ func (p *parser) ifExists() bool {
 	p.advance()
 	p.advance()
 	return true
-}
-
-// isSetSettingsClause reports whether the upcoming tokens begin a
-// parenthesless SET <ident> = ... clause.
-func (p *parser) isSetSettingsClause() bool {
-	return isWord(p.peek(), "SET") && isName(p.peekAt(1)) && p.peekAt(2).kind == tEq
 }
 
 // parseOptionalCreateSettings parses an optional trailing settings clause on a
@@ -403,7 +397,22 @@ func matchesSettingName(id *Ident, wantLower string) bool {
 	if id == nil {
 		return false
 	}
-	return id.Name == wantLower || !id.Quoted && equalFold(id.Name, wantLower)
+	if id.Name == wantLower {
+		return true
+	}
+	if id.Quoted || len(id.Name) != len(wantLower) {
+		return false
+	}
+	for i := range len(wantLower) {
+		c := id.Name[i]
+		if 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != wantLower[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func lowerCreateTableTTL(p *parser, c *CreateTable) {

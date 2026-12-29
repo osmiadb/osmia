@@ -271,11 +271,11 @@ func (st *Setting) value(object string, e syntax.Expr, form syntax.SettingsForm,
 		if st.Kind == Timestamp && typed.Type == syntax.TypeTimestamp {
 			return st.timestamp(typed.Text.Raw())
 		}
-		return Value{}, st.mismatch(e, form)
+		return Value{}, st.mismatch(e, form, usedLegacySizeAlias)
 	}
 	lit, negative, ok := literal(e)
 	if !ok {
-		return Value{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the value of the setting %s is not a literal; write %s", settingMsg(st.Name), st.form(form)))
+		return Value{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the value of the setting %s is not a literal; write %s", settingMsg(st.Name), st.form(form, usedLegacySizeAlias)))
 	}
 	if lit.Kind == syntax.LiteralNull {
 		if !st.Nullable {
@@ -287,27 +287,27 @@ func (st *Setting) value(object string, e syntax.Expr, form syntax.SettingsForm,
 	switch st.Kind {
 	case Uint64Count:
 		if lit.Kind != syntax.LiteralInt {
-			return Value{}, st.mismatch(e, form)
+			return Value{}, st.mismatch(e, form, usedLegacySizeAlias)
 		}
 		return st.integer(raw, negative)
 	case Interval:
 		if lit.Kind != syntax.LiteralInterval || negative {
-			return Value{}, st.mismatch(e, form)
+			return Value{}, st.mismatch(e, form, usedLegacySizeAlias)
 		}
 		return st.intervalLiteral(raw)
 	case ByteSize:
 		if lit.Kind != syntax.LiteralSize || negative {
-			return Value{}, st.mismatch(e, form)
+			return Value{}, st.mismatch(e, form, usedLegacySizeAlias)
 		}
 		return st.sizeLiteral(raw)
 	case Timestamp:
 		if lit.Kind != syntax.LiteralString || negative {
-			return Value{}, st.mismatch(e, form)
+			return Value{}, st.mismatch(e, form, usedLegacySizeAlias)
 		}
 		return st.timestamp(raw)
 	case Enum:
 		if lit.Kind != syntax.LiteralString || negative {
-			return Value{}, st.mismatch(e, form)
+			return Value{}, st.mismatch(e, form, usedLegacySizeAlias)
 		}
 		for _, c := range st.Choices {
 			if raw == c {
@@ -317,7 +317,7 @@ func (st *Setting) value(object string, e syntax.Expr, form syntax.SettingsForm,
 		return Value{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the setting %s takes one of %s", settingMsg(st.Name), st.choices()))
 	case Text:
 		if lit.Kind != syntax.LiteralString || negative {
-			return Value{}, st.mismatch(e, form)
+			return Value{}, st.mismatch(e, form, usedLegacySizeAlias)
 		}
 		if err := st.Text(raw); err != nil {
 			return Value{}, st.within(err)
@@ -344,11 +344,11 @@ func (st *Setting) stringArray(object string, e syntax.Expr, form syntax.Setting
 	arr, isArr := e.(*syntax.ArrayLit)
 	if !isArr {
 		if _, typed := e.(*syntax.TypedLiteral); typed {
-			return Value{}, st.mismatch(e, form)
+			return Value{}, st.mismatch(e, form, false)
 		}
 		lit, _, ok := literal(e)
 		if !ok {
-			return Value{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the value of the setting %s is not a literal; write %s", settingMsg(st.Name), st.form(form)))
+			return Value{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the value of the setting %s is not a literal; write %s", settingMsg(st.Name), st.form(form, false)))
 		}
 		if lit.Kind == syntax.LiteralNull {
 			if !st.Nullable {
@@ -356,7 +356,7 @@ func (st *Setting) stringArray(object string, e syntax.Expr, form syntax.Setting
 			}
 			return Value{Null: true}, nil
 		}
-		return Value{}, st.mismatch(e, form)
+		return Value{}, st.mismatch(e, form, false)
 	}
 	if len(arr.Elems) == 0 {
 		return Value{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the setting %s must not be an empty array", settingMsg(st.Name)))
@@ -385,8 +385,8 @@ func (st *Setting) stringArray(object string, e syntax.Expr, form syntax.Setting
 
 // mismatch returns the TYPE_MISMATCH error of the literal e, which is not of
 // the kind of the setting.
-func (st *Setting) mismatch(e syntax.Expr, form syntax.SettingsForm) error {
-	return dberr.NewMsg(reasons.TypeMismatch, dberr.Sprintf("the setting %s takes %s", settingMsg(st.Name), st.form(form)), dberr.FieldInt(reasons.MetadataSqlOffset, int64(e.Pos())))
+func (st *Setting) mismatch(e syntax.Expr, form syntax.SettingsForm, usedLegacySizeAlias bool) error {
+	return dberr.NewMsg(reasons.TypeMismatch, dberr.Sprintf("the setting %s takes %s", settingMsg(st.Name), st.form(form, usedLegacySizeAlias)), dberr.FieldInt(reasons.MetadataSqlOffset, int64(e.Pos())))
 }
 
 // literal returns the literal of e, and whether a '-' comes before it. ok
@@ -401,9 +401,9 @@ func literal(e syntax.Expr) (lit *syntax.Literal, negative, ok bool) {
 }
 
 // form says how a statement writes the value of the setting.
-func (st *Setting) form(form syntax.SettingsForm) dberr.Msg {
+func (st *Setting) form(form syntax.SettingsForm, usedLegacySizeAlias bool) dberr.Msg {
 	if form == syntax.SettingsClauseLegacyParen {
-		if msg, ok := legacyForm(st); ok {
+		if msg, ok := legacyForm(st, usedLegacySizeAlias); ok {
 			return msg
 		}
 	}

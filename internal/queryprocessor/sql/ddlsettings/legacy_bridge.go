@@ -47,14 +47,14 @@ func legacyLookup(s *Schema, name *syntax.Ident) (st *Setting, usedLegacySizeAli
 
 func legacySettingValue(st *Setting, e syntax.Expr, usedLegacySizeAlias bool) (val Value, handled bool, err error) {
 	if _, isTyped := e.(*syntax.TypedLiteral); isTyped {
-		return Value{}, true, st.mismatch(e, syntax.SettingsClauseLegacyParen)
+		return Value{}, true, st.mismatch(e, syntax.SettingsClauseLegacyParen, usedLegacySizeAlias)
 	}
 	lit, negative, ok := literal(e)
 	if !ok || lit.Kind != syntax.LiteralString {
 		return Value{}, false, nil
 	}
 	if negative {
-		return Value{}, true, st.mismatch(e, syntax.SettingsClauseLegacyParen)
+		return Value{}, true, st.mismatch(e, syntax.SettingsClauseLegacyParen, usedLegacySizeAlias)
 	}
 	raw := lit.Text.Raw()
 	switch st.Kind {
@@ -67,7 +67,7 @@ func legacySettingValue(st *Setting, e syntax.Expr, usedLegacySizeAlias bool) (v
 		return v, true, err
 	case ByteSize:
 		if !usedLegacySizeAlias {
-			return Value{}, true, st.mismatch(e, syntax.SettingsClauseLegacyParen)
+			return Value{}, true, st.mismatch(e, syntax.SettingsClauseLegacyParen, usedLegacySizeAlias)
 		}
 		n, err := parseLegacySize(raw)
 		if err != nil {
@@ -81,12 +81,15 @@ func legacySettingValue(st *Setting, e syntax.Expr, usedLegacySizeAlias bool) (v
 	return Value{}, false, nil
 }
 
-func legacyForm(st *Setting) (dberr.Msg, bool) {
+func legacyForm(st *Setting, usedLegacySizeAlias bool) (dberr.Msg, bool) {
 	switch st.Kind {
 	case Interval:
 		return dberr.Sprintf("a string literal of an interval such as '30 seconds'"), true
 	case ByteSize:
-		return dberr.Sprintf("a string literal of a size such as '100 MiB'"), true
+		if usedLegacySizeAlias {
+			return dberr.Sprintf("a string literal of a size such as '100 MiB'"), true
+		}
+		return dberr.Msg{}, false
 	case Timestamp:
 		if len(st.Choices) > 0 {
 			return dberr.Sprintf("a string literal of one of %s, or of a time such as '2026-01-15T09:00:00+09:00'", st.choices()), true

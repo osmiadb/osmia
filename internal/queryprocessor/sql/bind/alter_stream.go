@@ -132,7 +132,7 @@ func noEventElement(what dberr.Msg, full string, kind catalog.ObjectKind) error 
 }
 
 // AlterStream is an ALTER STREAM or an ALTER QUEUE of an object that
-// exists: SET (...), which changes its settings, or an action on its
+// exists: SET <setting> = <value>, ..., which changes its settings, or an action on its
 // events, which changes the definition alone.
 type AlterStream struct {
 	// Kind is KindStream or KindQueue.

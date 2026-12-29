@@ -43,7 +43,11 @@ func TestAlterTable(t *testing.T) {
 		{"START JOB ALTER TABLE t REBUILD CONSTRAINT u", "(start-job (alter-table t (rebuild-constraint u)))"},
 		{"ALTER TABLE t SET TTL (at + INTERVAL '30 days')", "(alter-table t (set-ttl (+ at (INTERVAL '30 days'))))"},
 		{"ALTER TABLE t SET ttl = at + INTERVAL '30 days'", "(alter-table t (set-ttl (+ at (INTERVAL '30 days'))))"},
+		{"ALTER TABLE t SET TTL = at + INTERVAL '30 days'", "(alter-table t (set-ttl (+ at (INTERVAL '30 days'))))"},
+		{"ALTER TABLE t SET Ttl = at", "(alter-table t (set-ttl at))"},
 		{"ALTER TABLE t SET ttl = NULL", "(alter-table t (drop-ttl))"},
+		{"ALTER TABLE t SET TTL = NULL", "(alter-table t (drop-ttl))"},
+		{"ALTER TABLE t SET Ttl = NULL", "(alter-table t (drop-ttl))"},
 		{"ALTER TABLE t SET \"ttl\" = at", "(alter-table t (set-ttl at))"},
 		{"ALTER TABLE t SET \"TTL\" = at", "(alter-table t (settings \"TTL\" = at))"},
 		{"ALTER TABLE t SET unknown = 1", "(alter-table t (settings unknown = 1))"},
@@ -76,7 +80,7 @@ func TestAlterTableErrors(t *testing.T) {
 	}{
 		{"ALTER TABLE", "", "expected the name of a table, found the end of the statement"},
 		{"ALTER TABLE t", "", "expected ADD, DROP, RENAME, ALTER, REBUILD, or SET, found the end of the statement"},
-		{"ALTER TABLE t SET (max_age = '1 day')", "(", "expected TTL, found '('"},
+		{"ALTER TABLE t SET (max_age = '1 day')", "(", "expected the name of a setting, found '('"},
 		{"ALTER TABLE t MODIFY a INT64", "MODIFY", "expected ADD, DROP, RENAME, ALTER, REBUILD, or SET, found a name"},
 		{"ALTER TABLE t ADD c INT64", "c", "expected COLUMN, INDEX, LINK, CONSTRAINT, UNIQUE, CHECK, or ON DELETE, found a name"},
 		{"ALTER TABLE t ADD PRIMARY KEY (a)", "PRIMARY", "expected COLUMN, INDEX, LINK, CONSTRAINT, UNIQUE, CHECK, or ON DELETE, found a reserved word"},
@@ -105,9 +109,11 @@ func TestAlterTableErrors(t *testing.T) {
 		{"ALTER TABLE t ADD ON DELETE h EMIT INTO q WHERE a > 0", "a", "expected '(', found a name"},
 		{"ALTER TABLE t DROP ON h", "h", "expected DELETE, found a name"},
 		{"ALTER TABLE t REBUILD c", "c", "expected INDEX or CONSTRAINT, found a name"},
-		{"ALTER TABLE t SET DEFAULT 1", "DEFAULT", "expected TTL, found a reserved word"},
-		{"ALTER TABLE t SET;", ";", "expected TTL, found ';'"},
-		{"ALTER TABLE t SET ,", ",", "expected TTL, found ','"},
+		{"ALTER TABLE t SET DEFAULT 1", "DEFAULT", "expected the name of a setting, found a reserved word"},
+		{"ALTER TABLE t SET;", ";", "expected the name of a setting, found ';'"},
+		{"ALTER TABLE t SET ,", ",", "expected the name of a setting, found ','"},
+		{"ALTER TABLE t SET foo", "", "expected '=', found the end of the statement"},
+		{`ALTER TABLE t SET "TTL" at`, "at", "expected '=', found a name"},
 		{"ALTER TABLE t SET ttl = DEFAULT", "DEFAULT", "SET requires an explicit value or NULL, not DEFAULT"},
 		{"ALTER TABLE t SET ttl = default", "default", "SET requires an explicit value or NULL, not DEFAULT"},
 		{"ALTER TABLE t DROP COLUMN a, DROP COLUMN b", ",", "expected the end of the statement, found ','"},
@@ -176,5 +182,42 @@ func TestTableSetTTLLoweringAndEquivalence(t *testing.T) {
 	}
 	if dump(pDropNew.Statement) != dump(pDropOld.Statement) || pDropNew.Statement.(*AlterTable).Action != AlterDropTTL {
 		t.Fatalf("ALTER TABLE SET ttl = NULL mismatch: new=%s old=%s", dump(pDropNew.Statement), dump(pDropOld.Statement))
+	}
+
+	// Unquoted uppercase and mixed-case TTL lower identically to lowercase ttl;
+	// quoted uppercase "TTL" does not lower.
+	for _, kw := range []string{"TTL", "Ttl"} {
+		pCreate, err := Parse("CREATE TABLE t (id INT64, at TIMESTAMP, PRIMARY KEY (id)) SET " + kw + " = at + 1d")
+		if err != nil {
+			t.Fatalf("CREATE SET %s: %v", kw, err)
+		}
+		ct := pCreate.Statement.(*CreateTable)
+		if ct.SettingsForm != SettingsClauseSet || len(ct.InTupleTTLs) != 1 || ct.InTupleTTLs[0].Text != "at + 1d" || dump(ct) != dump(ctOld) {
+			t.Fatalf("CREATE SET %s lowering mismatch: dump=%s ttls=%+v", kw, dump(ct), ct.InTupleTTLs)
+		}
+
+		pAlter, err := Parse("ALTER TABLE t SET " + kw + " = at + 1d")
+		if err != nil {
+			t.Fatalf("ALTER SET %s: %v", kw, err)
+		}
+		at := pAlter.Statement.(*AlterTable)
+		if at.SettingsForm != SettingsClauseSet || at.Action != AlterSetTTL || at.TTLText != "at + 1d" || dump(at) != dump(atOld) {
+			t.Fatalf("ALTER SET %s lowering mismatch: dump=%s action=%v text=%q", kw, dump(at), at.Action, at.TTLText)
+		}
+
+		pDrop, err := Parse("ALTER TABLE t SET " + kw + " = NULL")
+		if err != nil {
+			t.Fatalf("ALTER SET %s = NULL: %v", kw, err)
+		}
+		if pDrop.Statement.(*AlterTable).Action != AlterDropTTL || dump(pDrop.Statement) != dump(pDropOld.Statement) {
+			t.Fatalf("ALTER SET %s = NULL mismatch: dump=%s", kw, dump(pDrop.Statement))
+		}
+	}
+	pQuoted, err := Parse(`CREATE TABLE t (id INT64, at TIMESTAMP, PRIMARY KEY (id)) SET "TTL" = at`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pQuoted.Statement.(*CreateTable).InTupleTTLs) != 0 {
+		t.Fatalf(`CREATE SET "TTL" unexpectedly lowered to InTupleTTLs: %+v`, pQuoted.Statement.(*CreateTable).InTupleTTLs)
 	}
 }

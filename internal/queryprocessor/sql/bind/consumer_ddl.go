@@ -90,8 +90,8 @@ func consumer(name *syntax.ObjectName, c catalog.Reader) (*catalog.Consumer, cat
 }
 
 // bindCreateConsumer binds CREATE CONSUMER [IF NOT EXISTS] <consumer> ON
-// <stream> [START AT { LATEST | EARLIEST | TIMESTAMP <literal> }] [WITH
-// (<setting> = <value>, ...)]. The Consumer receives every event of the
+// <stream> [START AT { LATEST | EARLIEST | TIMESTAMP <literal> }] [SET
+// <setting> = <value>, ...]. The Consumer receives every event of the
 // Stream from where START AT says, LATEST without it. It reads the names of
 // the namespace and of the Consumer, and the names and the definition of
 // the Stream, through Reads: the statement writes the definition of the
@@ -99,8 +99,8 @@ func consumer(name *syntax.ObjectName, c catalog.Reader) (*catalog.Consumer, cat
 // already has binds to Nothing, and the statement checks neither the Stream
 // nor the settings.
 //
-// A Consumer of a Stream with TENANT KEY takes max_inflight_per_tenant, and
-// a Consumer of a Stream without it takes max_inflight.
+// A Consumer of a Stream with TENANT KEY takes max_delivering_per_tenant, and
+// a Consumer of a Stream without it takes max_delivering.
 func (b ddlBinder) bindCreateConsumer(s *syntax.CreateConsumer) (Statement, error) {
 	if err := b.s.out.recordSchemaPriv(authz.PrivCreate, schemaNameOf(s.Name)); err != nil {
 		return nil, err
@@ -142,10 +142,10 @@ func (b ddlBinder) bindCreateConsumer(s *syntax.CreateConsumer) (Statement, erro
 	return &CreateConsumer{Namespace: n.ns, Schema: n.schema, Name: n.name, Full: n.full, Def: def}, nil
 }
 
-// bindAlterConsumer binds ALTER CONSUMER <consumer> SET (<setting> = <value>,
-// ...). It reads the names and the definition of the Consumer through
+// bindAlterConsumer binds ALTER CONSUMER <consumer> SET <setting> = <value>,
+// ... It reads the names and the definition of the Consumer through
 // Reads, so the transaction reads the definition that it changes. The
-// Consumer takes the one of max_inflight_per_tenant and max_inflight that
+// Consumer takes the one of max_delivering_per_tenant and max_delivering that
 // it has. START AT does not change after CREATE CONSUMER.
 func (b ddlBinder) bindAlterConsumer(s *syntax.AlterConsumer) (Statement, error) {
 	if err := b.s.out.recordSchemaPriv(authz.PrivAlter, schemaNameOf(s.Name)); err != nil {

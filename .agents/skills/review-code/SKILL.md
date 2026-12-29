@@ -22,7 +22,7 @@ Judge what the diff changes and the cohesion of every touched package boundary a
 ## 2. Two-phase single-pass audit
 
 * **Phase A (mechanical probes):** Run `gofmt -l` on touched files, `go vet -printf -printf.funcs=github.com/osmiadb/osmia/internal/dberr.Sprintf` on touched packages, `-gcflags=-m` on hot paths, non-test reference counts for newly added symbols, and a diff grep for `panic(`. When changing `tools/` together with types or structure, also run a real-binary or `-overlay` probe proving the check triggers.
-* **Phase B (behavior, boundaries, and full context):** Walk `diff -u` line by line. Read touched declarations, package docs, receiver-type cohesion, and `archcheck` `MayUse`/`MayTestUse` diffs in full. Grep symmetric siblings (batch/interactive, gRPC/HTTP, encode/decode, open/close, apply/replay, success/failure) for missed updates. Flag any inverted or weakened assertion in existing tests as a red flag, and confirm every new guard has a falsifiable test. If the branch rebased onto a newer `origin/main`, verify touched package invariants against the newly merged commits (text-clean rebases can still violate sibling lock or boundary invariants) and confirm `./scripts/gate.sh` and targeted package tests ran post-rebase.
+* **Phase B (behavior, boundaries, and full context):** Walk `diff -u` line by line. Read touched declarations, package docs, receiver-type cohesion, and `tools/archcheck` layer, prohibition, and `suites.go` diffs in full. Grep symmetric siblings (batch/interactive, gRPC/HTTP, encode/decode, open/close, apply/replay, success/failure) for missed updates. Flag any inverted or weakened assertion in existing tests as a red flag, and confirm every new guard has a falsifiable test. If the branch rebased onto a newer `origin/main`, verify touched package invariants against the newly merged commits (text-clean rebases can still violate sibling lock or boundary invariants) and confirm `./scripts/gate.sh` and targeted package tests ran post-rebase.
 
 ## 3. Check the three principles
 
@@ -31,7 +31,7 @@ Triggers below apply to lines the diff adds or changes and to boundary cohesion 
 | Principle | Trigger in the diff or touched boundary |
 | --- | --- |
 | Compile-time types | Raw `uint64`/`string` for an ID, position, or unit. Sentinel (`-1`, `0`, `""`, nil) for absent. Mode field or synced booleans instead of sealed types. Sticky error field. Type assertion `x.(interface{ ... })`. |
-| One owning package | New state, mutex, loop, lifecycle, key codec, `sync.Once*`, `atomic.*`, mutable map, or unexported interface wrapper in a hub package (`internal/node`, `internal/adjudicator`, `internal/server`, root of `internal/queryprocessor`, root of `test/harness/check`). Unauthorized `MayUse` edge. Pass-through wrapper. Undocumented new invariant. |
+| One owning package | New state, mutex, loop, lifecycle, key codec, `sync.Once*`, `atomic.*`, mutable map, or unexported interface wrapper in a hub package (`internal/node`, `internal/adjudicator`, `internal/server`, root of `internal/queryprocessor`, root of `test/harness/check`). Violation of layer order, horizontal engine isolation, `<parent>/internal` -> `<parent>`, named boundary prohibitions, or suite allowlists. Pass-through wrapper. Undocumented new invariant. |
 | Compiler and local tools | Cross-package dataflow analyzer (other than `tools/detcheck`'s `go/analysis.Fact` determinism propagation). Suppression comment (`//detcheck:allow` outside `internal/storage` excluding `statemachine` and `internal/background`, or avoidable `//detcheck:allow`, `//testcheck:allow`, `//nolint`). Any new `//msgcheck:allow`. Unaudited `IdentName` or `dberr.Named` entry. Runtime check replacing a type or exhaustive `switch`. |
 
 Also enforce [run-milestone](../run-milestone/SKILL.md#5-audit-every-worker-pr-adversarially-before-merge) rules: proven defects, broken promises, missing falsifiability, and breaches of `Design` or [AGENTS.md](../../../AGENTS.md).
@@ -41,7 +41,7 @@ Also enforce [run-milestone](../run-milestone/SKILL.md#5-audit-every-worker-pr-a
 * Tie every finding to `file:line` in the diff, its broken rule, and a 1–2 line `How found:` note. Drop speculative items and style preferences.
 * `APPROVE`: zero findings remain.
 * `FIX_IN_PR`: fixable inside `Design`'s package and type boundaries (missing sibling, weak/missing test, wrong type, pass-through, missing invariant doc).
-* `REDESIGN_BOUNDARY`: requires a new owner or `MayUse` edge outside `Design`, or `Design` forces the finding. Name the state, current owner, proposed owner, and required `MayUse` edges.
+* `REDESIGN_BOUNDARY`: requires a new owner, layer change, or boundary exception outside `Design`, or `Design` forces the finding. Name the state, current owner, proposed owner, and required boundary changes.
 
 ## Output
 
@@ -50,10 +50,10 @@ VERDICT: APPROVE | FIX_IN_PR | REDESIGN_BOUNDARY
 FINDINGS:
 - <file:line> [<principle or rule>] <what the diff adds> -> <the fix>
   How found: <1-2 lines: probe or diff trace that proved it>
-BOUNDARY: <state> in <current owner> -> <proposed owner>; MayUse: <edges>   (REDESIGN_BOUNDARY only)
+BOUNDARY: <state> in <current owner> -> <proposed owner>; Boundary: <layer or prohibition change>   (REDESIGN_BOUNDARY only)
 ```
 
 ## What done looks like
 
 * Every finding cites a file/line, rule, and `How found:`, with zero unrelated noise outside touched boundaries.
-* Phase A probes ran, Phase B checked full declarations, whole-boundary cohesion, invariants, `MayUse`, siblings, post-rebase semantic verification, existing test assertions, and falsifiability.
+* Phase A probes ran, Phase B checked full declarations, whole-boundary cohesion, invariants, boundary rules, siblings, post-rebase semantic verification, existing test assertions, and falsifiability.

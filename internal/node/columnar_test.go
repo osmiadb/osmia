@@ -1339,6 +1339,9 @@ func TestColumnarDeletedAgePrunesRetiredParts(t *testing.T) {
 	// Mark single-tenant parts for tns[4] (to TRUNCATE) and tns[5] (to PURGE TENANT).
 	c.exec(tns[4], "UPDATE facts SET v = v + 1 WHERE id = 200")
 	c.exec(tns[5], "UPDATE facts SET v = v + 1 WHERE id = 300")
+	// A commit returns before the apply of its entry stamps or drops parts,
+	// so each check waits for the applies.
+	<-sh.run.caughtUp()
 	if got := c.metric("osmia_columnar_deleted_data_parts"); got != "osmia_columnar_deleted_data_parts 1" {
 		t.Fatalf("after first purge: %q, want 1", got)
 	}
@@ -1357,6 +1360,7 @@ func TestColumnarDeletedAgePrunesRetiredParts(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.exec(tns[2], "PURGE TENANT")
+	<-sh.run.caughtUp()
 	if got := c.metric("osmia_columnar_deleted_data_parts"); got != "osmia_columnar_deleted_data_parts 2" {
 		t.Fatalf("after second purge: %q, want 2", got)
 	}
@@ -1364,6 +1368,7 @@ func TestColumnarDeletedAgePrunesRetiredParts(t *testing.T) {
 	// TRUNCATE TABLE and single-tenant PURGE TENANT prune their retired stamps immediately.
 	c.exec(tns[4], "TRUNCATE TABLE facts")
 	c.exec(tns[5], "PURGE TENANT")
+	<-sh.run.caughtUp()
 	for h := range singleHashes {
 		if st, ok := c.n.uptime.Cpart(sh.id, uptime.PartDigest(h)); ok {
 			t.Fatalf("retired single-tenant part %x kept uptime stamp %+v", h, st)
@@ -1372,9 +1377,15 @@ func TestColumnarDeletedAgePrunesRetiredParts(t *testing.T) {
 
 	// DROP TABLE facts retires facts's older deleted part; only facts2's part (age 0 s) remains.
 	c.ddl("DROP TABLE facts")
-	if err := c.n.router.CatchUpCatalog(t.Context(), 0, sh.id); err != nil {
-		t.Fatalf("CatchUpCatalog: %v", err)
+	ver, err := c.n.router.MetaCatalogVersion(t.Context())
+	if err != nil {
+		t.Fatal(err)
 	}
+	if err := c.n.syncer.SyncAllTo(t.Context(), ver); err != nil {
+		t.Fatal(err)
+	}
+	// The catalog version is visible before the apply drops the stamps.
+	<-sh.run.caughtUp()
 	if st, ok := c.n.uptime.Cpart(sh.id, uptime.PartDigest(factsMixedHash)); ok {
 		t.Fatalf("dropped facts part %x kept uptime stamp %+v", factsMixedHash, st)
 	}

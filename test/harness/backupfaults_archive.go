@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/serverexitcodes"
@@ -535,14 +536,14 @@ func runBackupKillInBaseUpload(ctx context.Context, dir string, s Seed, defects 
 		}
 	}
 	var (
-		base1Deleted     bool
-		allBase3         bool
-		gcDone           bool
-		lastSteppedClose opt.Val[backupfmt.UnixNanos]
-		clockErr         error
-		postGCDest       archive.Destination
+		base1Deleted bool
+		allBase3     bool
+		gcDone       bool
+		steps        = newRetentionClock(tBase3)
+		passDue      time.Time
+		clockErr     error
+		postGCDest   archive.Destination
 	)
-	tBase3Nanos := backupfmt.UnixNanos(tBase3.UnixNano())
 	gcWitnessed := waitForArchiveCondition(backupShipTimeout, func() bool {
 		dest, _, ok := readArchive(srv, backupPrefix)
 		if !ok {
@@ -558,25 +559,27 @@ func runBackupKillInBaseUpload(ctx context.Context, dir string, s Seed, defects 
 		}
 		allBase3 = allShardsAdvancedManifests(base2Latest, latestBaseManifestKeys(dest, backupPrefix), wantShards)
 		gcDone = postBase3GCPassCompleted(srv.Requests(), backupPrefix, dest.DestinationID(), dest.CurrentHistory(), wantShards, base2Latest)
-		if allBase3 && gcDone && !base1Deleted {
-			// Wait until a post-base-3 CloseItem is written before advancing the
-			// clock past its gcGrace (1h), so the CloseItem cannot be stamped
-			// after the jump and freeze before aging out base 1.
-			if closeAt, hasClose := dest.LastCloseWrittenAt().Get(); hasClose && closeAt >= tBase3Nanos {
-				prev, hasPrev := lastSteppedClose.Get()
-				if !hasPrev || closeAt > prev {
-					lastSteppedClose = opt.Some(closeAt)
-					target := time.Unix(0, int64(closeAt)).UTC().Add(time.Hour + time.Minute)
-					if _, err := setOSClock(p1.control, target); err != nil {
-						clockErr = err
-						return true
-					}
-				}
-			}
-			return false
-		}
 		if base1Deleted && allBase3 && gcDone {
 			postGCDest = dest
+			return true
+		}
+		if !allBase3 {
+			return false
+		}
+		// A pass that was under way when the clock reached tBase3 can finish
+		// after the last base 3 upload, and its next pass is then an interval
+		// away on a clock that only the harness moves.
+		now := clock.Monotonic()
+		if passDue.IsZero() {
+			passDue = now.Add(backupFaultGCPassWait)
+		}
+		target, step := steps.next(gcDone, dest.LastCloseWrittenAt(), !now.Before(passDue)).Get()
+		if !step {
+			return false
+		}
+		passDue = now.Add(backupFaultGCPassWait)
+		if _, err := setOSClock(p1.control, target); err != nil {
+			clockErr = err
 			return true
 		}
 		return false

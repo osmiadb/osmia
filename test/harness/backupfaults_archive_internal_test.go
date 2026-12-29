@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/s3fake"
 )
 
@@ -276,4 +277,45 @@ func TestCopyDirSkipLockRetriesRemovedFile(t *testing.T) {
 	if len(entries) != 1 || entries[0].Name() != "c" {
 		t.Fatalf("copy has %v, want only c", entries)
 	}
+}
+
+func TestRetentionClockNext(t *testing.T) {
+	base := time.Date(2026, 6, 14, 10, 2, 0, 0, time.UTC)
+	step := time.Hour + time.Minute
+	nanos := func(d time.Duration) opt.Val[backupfmt.UnixNanos] {
+		return opt.Some(backupfmt.UnixNanos(base.Add(d).UnixNano()))
+	}
+	want := func(got opt.Val[time.Time], at time.Time) {
+		t.Helper()
+		if v, ok := got.Get(); !ok || !v.Equal(at) {
+			t.Fatalf("step = %v (%t), want %v", v, ok, at)
+		}
+	}
+	none := func(got opt.Val[time.Time]) {
+		t.Helper()
+		if v, ok := got.Get(); ok {
+			t.Fatalf("step = %v, want none", v)
+		}
+	}
+
+	// Every shard has its base, but the pass that ran listed before the last
+	// upload, so only a clock step makes another one due.
+	c := newRetentionClock(base)
+	none(c.next(false, nanos(time.Second), false))
+	for i := 1; i <= backupFaultMaxPassSteps; i++ {
+		want(c.next(false, nanos(time.Second), true), base.Add(time.Duration(i)*step))
+	}
+	none(c.next(false, nanos(time.Second), true))
+
+	// A pass listed the bases: only a new Close written after them steps.
+	c = newRetentionClock(base)
+	none(c.next(true, opt.None[backupfmt.UnixNanos](), true))
+	none(c.next(true, nanos(-time.Second), true))
+	want(c.next(true, nanos(time.Second), false), base.Add(time.Second+step))
+	none(c.next(true, nanos(time.Second), true))
+
+	// A Close older than an earlier step never moves the clock back.
+	c = newRetentionClock(base)
+	want(c.next(false, nanos(time.Second), true), base.Add(step))
+	want(c.next(true, nanos(time.Second), false), base.Add(2*step))
 }

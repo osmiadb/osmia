@@ -440,7 +440,7 @@ var cliParams = []struct{ column, typ, value string }{
 	{"uid", "UUID", "UUID '0190a3b4-5c6d-7e8f-9a0b-1c2d3e4f5a6b'"},
 	{"ts", "TIMESTAMP", "TIMESTAMP '2026-01-15T00:00:01.5Z'"},
 	{"dt", "DATE", "DATE '2026-01-15'"},
-	{"iv", "INTERVAL", "INTERVAL '90 minutes'"},
+	{"iv", "INTERVAL", "90m"},
 	{"j", "JSON", `JSON '{"a": [1, null]}'`},
 	{"a", "Array(INT64)", "ARRAY[1, 2]"},
 	{"st", "Struct(x INT64, y STRING)", "STRUCT(1 AS x, 'y' AS y)"},

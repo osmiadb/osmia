@@ -83,7 +83,7 @@ func (c *client) tickTimes(t *testing.T, name, trigger string) []time.Time {
 }
 
 // fillTicks adds ticks of TRIGGER SCHEDULE to the Schedule name, whose
-// max_size is 1 MiB, until its ticks that are not settled fill it: a tick
+// max_bytes is 1 MiB, until its ticks that are not settled fill it: a tick
 // takes 64 bytes.
 func (c *client) fillTicks(t *testing.T, name string) {
 	t.Helper()
@@ -182,7 +182,7 @@ func TestScheduleAutofireFiresAtMinuteBoundaries(t *testing.T) {
 			if !start.Equal(frozenScheduleStart) {
 				t.Fatalf("AdvanceClock to %v stopped at %v", frozenScheduleStart, start)
 			}
-			cl.execDDL(t, sqlStep("CREATE SCHEDULE s WITH (cron = '* * * * *')"))
+			cl.execDDL(t, sqlStep("CREATE SCHEDULE s SET cron = '* * * * *'"))
 			due := start.Add(30 * time.Second)
 			if got := cl.scheduleStat(t, "s", "next_at"); !atOf(got[0]).Equal(due) {
 				t.Fatalf("next_at after CREATE SCHEDULE at %v is %v, want %v", start, got[0], due)
@@ -417,7 +417,7 @@ func TestScheduleAutofireNextAtFollowsTheReferenceOracle(t *testing.T) {
 				now = now.Add(37 * time.Second)
 				moveTo(now)
 				name := fmt.Sprintf("o%d", i)
-				cl.execDDL(t, sqlStep(fmt.Sprintf("CREATE SCHEDULE %s WITH (cron = '%s', time_zone = '%s')", name, k.expr, k.zone)))
+				cl.execDDL(t, sqlStep(fmt.Sprintf("CREATE SCHEDULE %s SET cron = '%s', time_zone = '%s'", name, k.expr, k.zone)))
 				at := now.Unix()
 				for step := range 3 {
 					want := rule.next(z, at)
@@ -514,7 +514,7 @@ func TestScheduleAutofireFollowsDaylightSavingTime(t *testing.T) {
 				for _, expr := range exprs {
 					r := &running{name: fmt.Sprintf("d%d", n), rule: parseCronRule(t, expr), at: now.Unix()}
 					n++
-					cl.execDDL(t, sqlStep(fmt.Sprintf("CREATE SCHEDULE %s WITH (cron = '%s', time_zone = '%s')", r.name, expr, ch.zone)))
+					cl.execDDL(t, sqlStep(fmt.Sprintf("CREATE SCHEDULE %s SET cron = '%s', time_zone = '%s'", r.name, expr, ch.zone)))
 					rs = append(rs, r)
 				}
 				for {
@@ -565,7 +565,7 @@ func TestScheduleAutofireWaitsWhenTheClockGoesBack(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			cl.execDDL(t, sqlStep("CREATE SCHEDULE s WITH (cron = '* * * * *')"))
+			cl.execDDL(t, sqlStep("CREATE SCHEDULE s SET cron = '* * * * *'"))
 			moveTo(start.Add(90 * time.Second))
 			if got := cl.tickTimes(t, "s", "cron"); !slices.Equal(got, []time.Time{start.Add(time.Minute)}) {
 				t.Fatalf("at %v, the cron ticks are %v, want the one of %v", start.Add(90*time.Second), got, start.Add(time.Minute))
@@ -605,7 +605,7 @@ func TestScheduleAutofireSkipsWhileTheTickRuns(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s, start, adv := startClockControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE SCHEDULE s WITH (cron = '* * * * *')"))
+			cl.execDDL(t, sqlStep("CREATE SCHEDULE s SET cron = '* * * * *'"))
 			at := func(m int) time.Time { return start.Add(time.Duration(m) * time.Minute) }
 			adv(time.Minute)
 			cl.waitSchedule(t, "s", []string{"last_scheduled_at"}, func(v []*osmiav1.Value) bool { return atOf(v[0]).Equal(at(1)) })
@@ -651,12 +651,12 @@ func TestScheduleAutofireSkipsWhileTheTickRuns(t *testing.T) {
 	})
 }
 
-// While the ticks that are not settled fill max_size, the firing waits with
+// While the ticks that are not settled fill max_bytes, the firing waits with
 // blocked_reason 'BUFFER_FULL' and next_at in the past, which
 // osmia_schedule_overdue_seconds shows, and counts nothing. The ACK of a
 // tick makes room: the firing adds one tick for the latest time, counts the
 // others as 'MISSED', and ends the wait. An ALTER SCHEDULE that raises
-// max_size makes room too. A PAUSE SCHEDULE while the firing waits counts
+// max_bytes makes room too. A PAUSE SCHEDULE while the firing waits counts
 // the times that passed as 'MISSED', and ends the wait.
 func TestScheduleAutofireWaitsForRoom(t *testing.T) {
 	parallel(t)
@@ -668,9 +668,9 @@ func TestScheduleAutofireWaitsForRoom(t *testing.T) {
 			s, start, adv := startClockControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t,
-				sqlStep("CREATE SCHEDULE acked WITH (cron = '* * * * *', max_size = '1 MiB')"),
-				sqlStep("CREATE SCHEDULE altered WITH (cron = '* * * * *', max_size = '1 MiB')"),
-				sqlStep("CREATE SCHEDULE paused WITH (cron = '* * * * *', max_size = '1 MiB')"),
+				sqlStep("CREATE SCHEDULE acked SET cron = '* * * * *', max_bytes = 1MiB"),
+				sqlStep("CREATE SCHEDULE altered SET cron = '* * * * *', max_bytes = 1MiB"),
+				sqlStep("CREATE SCHEDULE paused SET cron = '* * * * *', max_bytes = 1MiB"),
 			)
 			names := []string{"acked", "altered", "paused"}
 			for _, name := range names {
@@ -707,10 +707,10 @@ func TestScheduleAutofireWaitsForRoom(t *testing.T) {
 			if got := scheduleSeries(t, s, "osmia_schedule_overdue_seconds", "acked"); !mapsEqual(got, map[string]float64{"": 0}) {
 				t.Errorf("osmia_schedule_overdue_seconds of acked after the ACK = %v, want 0", got)
 			}
-			cl.execDDL(t, sqlStep("ALTER SCHEDULE altered SET (max_size = '2 MiB')"))
+			cl.execDDL(t, sqlStep("ALTER SCHEDULE altered SET max_bytes = 2MiB"))
 			cl.waitSkipped(t, "altered", 2)
 			if times := cl.tickTimes(t, "altered", "cron"); !slices.Equal(times, []time.Time{at(3)}) {
-				t.Fatalf("after the ALTER that raised max_size, the cron ticks of altered are %v, want the one of %v", times, at(3))
+				t.Fatalf("after the ALTER that raised max_bytes, the cron ticks of altered are %v, want the one of %v", times, at(3))
 			}
 			controlled(t, cl, "PAUSE SCHEDULE paused", true)
 			got = cl.scheduleStat(t, "paused", "state", "blocked_reason", "next_at", "skipped_count", "last_skip_reason", "last_scheduled_at")
@@ -741,7 +741,7 @@ func TestScheduleAutofirePausesAndResumes(t *testing.T) {
 			s, start, adv := startClockControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			at := func(d time.Duration) time.Time { return start.Add(d) }
-			cl.execDDL(t, sqlStep("CREATE SCHEDULE s WITH (cron = '* * * * *')"))
+			cl.execDDL(t, sqlStep("CREATE SCHEDULE s SET cron = '* * * * *'"))
 			adv(time.Minute)
 			adv(150 * time.Second)
 			if got := cl.scheduleStat(t, "s", "skipped_count", "last_scheduled_at"); got[0].GetUint64Value() != 2 || !atOf(got[1]).Equal(at(3*time.Minute)) {
@@ -785,7 +785,7 @@ func TestScheduleAutofirePausesAndResumes(t *testing.T) {
 			if got[0].GetUint64Value() != 4 || got[1].GetStringValue() != "STILL_RUNNING" || !atOf(got[2]).Equal(at(16*time.Minute)) {
 				t.Fatalf("with the cron tick of %v pending, the state is %v, want 4 skipped, STILL_RUNNING, up to %v", at(14*time.Minute), got, at(16*time.Minute))
 			}
-			cl.execDDL(t, sqlStep("ALTER SCHEDULE s SET (cron = '0 * * * *', time_zone = 'Asia/Kolkata')"))
+			cl.execDDL(t, sqlStep("ALTER SCHEDULE s SET cron = '0 * * * *', time_zone = 'Asia/Kolkata'"))
 			if got := cl.scheduleStat(t, "s", "next_at"); !atOf(got[0]).Equal(at(30 * time.Minute)) {
 				t.Fatalf("after the ALTER to the hours of Asia/Kolkata, next_at is %v, want %v", got[0], at(30*time.Minute))
 			}
@@ -827,7 +827,7 @@ func TestScheduleAutofireCountsSurviveARestart(t *testing.T) {
 				return s, newClient(t, s, c.entryPoint), ask
 			}
 			s, cl, ask := open(start)
-			cl.execDDL(t, sqlStep("CREATE SCHEDULE s WITH (cron = '* * * * *')"))
+			cl.execDDL(t, sqlStep("CREATE SCHEDULE s SET cron = '* * * * *'"))
 			ask(`{"op":"clock","name":"` + faultOSClock + `","advance":"1m"}`)
 			cl.waitSchedule(t, "s", []string{"last_scheduled_at"}, func(v []*osmiav1.Value) bool { return atOf(v[0]).Equal(at(1)) })
 			ask(`{"op":"clock","name":"` + faultOSClock + `","advance":"2m"}`)

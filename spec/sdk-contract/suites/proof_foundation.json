@@ -471,7 +471,7 @@
               "sql": "CREATE STREAM public.ev (kind STRING)"
             },
             {
-              "sql": "CREATE CONSUMER public.w ON public.ev WITH (ack_wait = '10 seconds', retry_delay_min = '1 second', retry_delay_max = '1 second', max_deliver = 5)"
+              "sql": "CREATE CONSUMER public.w ON public.ev SET ack_wait = 10s, retry_delay_min = 1s, retry_delay_max = 1s, max_deliver = 5"
             }
           ],
           "seed_batches": [

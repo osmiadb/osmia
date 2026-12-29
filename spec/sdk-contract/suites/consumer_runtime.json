@@ -295,7 +295,7 @@
               "sql": "CREATE STREAM sc_cr_hs.ev (kind STRING)"
             },
             {
-              "sql": "CREATE CONSUMER sc_cr_hs.w ON sc_cr_hs.ev WITH (ack_wait = '30 seconds', max_deliver = 5)"
+              "sql": "CREATE CONSUMER sc_cr_hs.w ON sc_cr_hs.ev SET ack_wait = 30s, max_deliver = 5"
             }
           ],
           "seed_batches": [
@@ -2021,7 +2021,7 @@
                     "expect_client": {
                       "transaction": {
                         "execute": {
-                          "sql": "DEFER ON public.global_ev_worker $receipt DELAY INTERVAL '30 seconds' REASON $reason",
+                          "sql": "DEFER ON public.global_ev_worker $receipt DELAY 30s REASON $reason",
                           "params": {
                             "receipt": {
                               "string_value": "rcpt-glob-1"
@@ -2235,7 +2235,7 @@
             "stream_id": "tx1",
             "transaction": {
               "execute": {
-                "sql": "DEFER ON public.global_ev_worker $receipt DELAY INTERVAL '30 seconds' REASON $reason",
+                "sql": "DEFER ON public.global_ev_worker $receipt DELAY 30s REASON $reason",
                 "params": {
                   "receipt": {
                     "string_value": "$slot:r1"
@@ -2366,7 +2366,7 @@
               "sql": "UPDATE public.jobs SET state = 'RETRY' WHERE id = 1"
             },
             {
-              "sql": "DEFER ON public.global_ev_worker $receipt DELAY INTERVAL '30 seconds' REASON $reason",
+              "sql": "DEFER ON public.global_ev_worker $receipt DELAY 30s REASON $reason",
               "params": {
                 "reason": {
                   "string_value": "rate limited"
@@ -6963,10 +6963,10 @@
               "sql": "CREATE STREAM sc_cr_fp.ev (kind STRING)"
             },
             {
-              "sql": "CREATE CONSUMER sc_cr_fp.c1 ON sc_cr_fp.ev WITH (ack_wait = '30 seconds', max_deliver = 5)"
+              "sql": "CREATE CONSUMER sc_cr_fp.c1 ON sc_cr_fp.ev SET ack_wait = 30s, max_deliver = 5"
             },
             {
-              "sql": "CREATE CONSUMER sc_cr_fp.c2 ON sc_cr_fp.ev WITH (ack_wait = '30 seconds', max_deliver = 5)"
+              "sql": "CREATE CONSUMER sc_cr_fp.c2 ON sc_cr_fp.ev SET ack_wait = 30s, max_deliver = 5"
             }
           ],
           "seed_batches": [
@@ -10189,7 +10189,7 @@
               "sql": "CREATE STREAM sc_cr_ext_blk.ev (kind STRING)"
             },
             {
-              "sql": "CREATE CONSUMER sc_cr_ext_blk.w ON sc_cr_ext_blk.ev WITH (ack_wait = '10 seconds', retry_delay_min = '1 second', retry_delay_max = '1 second', max_deliver = 5)"
+              "sql": "CREATE CONSUMER sc_cr_ext_blk.w ON sc_cr_ext_blk.ev SET ack_wait = 10s, retry_delay_min = 1s, retry_delay_max = 1s, max_deliver = 5"
             }
           ],
           "seed_batches": [
@@ -13399,7 +13399,7 @@
     },
     {
       "id": "cr_graceful_shutdown_defer_and_deadline_exceeded",
-      "description": "With concurrency 1, msg_1 (rcpt-run-1, ack_wait 4s) occupies the sole handler slot while a pushed second event (rcpt-buf-1, ack_wait 4s) sits buffered unstarted; Graceful Shutdown stops PullCredit, returns only rcpt-buf-1 via 1-step DEFER DELAY INTERVAL '0 seconds', continues Extend for rcpt-run-1 during the 10s shutdown_grace, cancels msg_1 at the deadline with no NAK or DEFER, and returns DEADLINE_EXCEEDED.",
+      "description": "With concurrency 1, msg_1 (rcpt-run-1, ack_wait 4s) occupies the sole handler slot while a pushed second event (rcpt-buf-1, ack_wait 4s) sits buffered unstarted; Graceful Shutdown stops PullCredit, returns only rcpt-buf-1 via 1-step DEFER DELAY 0s, continues Extend for rcpt-run-1 during the 10s shutdown_grace, cancels msg_1 at the deadline with no NAK or DEFER, and returns DEADLINE_EXCEEDED.",
       "server_script": {
         "surrogate": {
           "match_mode": "SURROGATE_MATCH_MODE_BY_PROCEDURE_FIFO",
@@ -13484,7 +13484,7 @@
                   "execute_tx": {
                     "steps": [
                       {
-                        "sql": "DEFER ON public.w $receipt DELAY INTERVAL '0 seconds'",
+                        "sql": "DEFER ON public.w $receipt DELAY 0s",
                         "params": {
                           "receipt": {
                             "string_value": "rcpt-buf-1"
@@ -13712,7 +13712,7 @@
               "execute_tx": {
                 "steps": [
                   {
-                    "sql": "DEFER ON public.w $receipt DELAY INTERVAL '0 seconds'",
+                    "sql": "DEFER ON public.w $receipt DELAY 0s",
                     "params": {
                       "receipt": {
                         "string_value": "$slot:r_buf1"
@@ -14011,7 +14011,7 @@
               "execute_tx": {
                 "steps": [
                   {
-                    "sql": "EMIT INTO sc_cr_vis.timers (kind) VALUES ('wake') VISIBLE AFTER INTERVAL '10 seconds' RETURNING _receipt"
+                    "sql": "EMIT INTO sc_cr_vis.timers (kind) VALUES ('wake') VISIBLE AFTER 10s RETURNING _receipt"
                   }
                 ]
               }
@@ -14159,7 +14159,7 @@
             "kind": "ExecuteTx",
             "steps": [
               {
-                "sql": "EMIT INTO sc_cr_vis.timers (kind) VALUES ('wake') VISIBLE AFTER INTERVAL '10 seconds' RETURNING _receipt"
+                "sql": "EMIT INTO sc_cr_vis.timers (kind) VALUES ('wake') VISIBLE AFTER 10s RETURNING _receipt"
               }
             ],
             "capture_receipt_slot": "sched_rcpt",

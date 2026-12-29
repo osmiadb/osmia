@@ -180,7 +180,7 @@ func TestJSONBuildsAndChangesDocuments(t *testing.T) {
 				{"json_value(json_array(UUID '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'), '$[0]') = CAST(UUID '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091' AS STRING)", "Nullable(BOOL)", yes},
 				{"json_value(json_array(TIMESTAMP '2026-01-15T09:00:00.5+09:00'), '$[0]') = CAST(TIMESTAMP '2026-01-15T09:00:00.5+09:00' AS STRING)", "Nullable(BOOL)", yes},
 				{"json_value(json_array(DATE '2026-01-02'), '$[0]') = CAST(DATE '2026-01-02' AS STRING)", "Nullable(BOOL)", yes},
-				{"json_value(json_array(INTERVAL '1 day 2 hours'), '$[0]') = CAST(INTERVAL '1 day 2 hours' AS STRING)", "Nullable(BOOL)", yes},
+				{"json_value(json_array(1d2h), '$[0]') = CAST(1d2h AS STRING)", "Nullable(BOOL)", yes},
 				// The table of containment and its examples.
 				{`json_contains(JSON '{"a":1,"b":{"c":2,"d":3}}', '{"b":{"d":3.0}}')`, "BOOL", yes},
 				{`json_contains(JSON '{"a":1}', '{"a":1,"b":2}')`, "BOOL", no},

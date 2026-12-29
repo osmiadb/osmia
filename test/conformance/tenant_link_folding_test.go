@@ -54,7 +54,7 @@ func (f foldType) setUp(t *testing.T, cl *client) {
 		sqlStep("CREATE TABLE " + f.name("ev_uq") + " (tn " + tk + ", id INT64, at TIMESTAMP, PRIMARY KEY (id), CONSTRAINT " + f.name("uq") + " UNIQUE (at), LINK tenant (tn) TO " + tenants + ") TENANT KEY (tn)"),
 	}
 	cl.execDDL(t, steps...)
-	cl.batch(t, sqlStep("INSERT INTO "+plans+" (id, active, keep) VALUES (1, TRUE, INTERVAL '100 seconds'), (2, FALSE, INTERVAL '100 seconds'), (3, TRUE, INTERVAL '3652000 days')"))
+	cl.batch(t, sqlStep("INSERT INTO "+plans+" (id, active, keep) VALUES (1, TRUE, 100s), (2, FALSE, 100s), (3, TRUE, 3652000d)"))
 	for i := range 3 {
 		var inserts []*osmiav1.SqlStep
 		if i < 2 {
@@ -62,7 +62,7 @@ func (f foldType) setUp(t *testing.T, cl *client) {
 		}
 		var rows []string
 		for j := range 5 {
-			rows = append(rows, fmt.Sprintf("(%s, %d, TIMESTAMP '2026-01-01T00:00:00Z' + INTERVAL '%d seconds')", f.literals[i], 10*i+j, 60*j))
+			rows = append(rows, fmt.Sprintf("(%s, %d, TIMESTAMP '2026-01-01T00:00:00Z' + %ds)", f.literals[i], 10*i+j, 60*j))
 		}
 		for _, ev := range []string{"ev_idx", "ev_pk", "ev_uq"} {
 			inserts = append(inserts, sqlStep("INSERT INTO "+f.name(ev)+" (tn, id, at) VALUES "+strings.Join(rows, ", ")))

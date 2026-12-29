@@ -28,7 +28,7 @@
 //
 // In a parenthesless SET clause:
 //   - Uint64Count takes an integer literal (with optional leading '-').
-//   - Interval takes a unit interval literal such as 30s or 7d.
+//   - Interval takes a unit interval literal such as 30s or 7d (with optional leading '-').
 //   - ByteSize takes a binary size literal such as 10GiB or 1.5MiB.
 //   - Timestamp takes TIMESTAMP '...', an RFC 3339 string literal, or one of
 //     the setting's Choices.
@@ -291,10 +291,10 @@ func (st *Setting) value(object string, e syntax.Expr, form syntax.SettingsForm,
 		}
 		return st.integer(raw, negative)
 	case Interval:
-		if lit.Kind != syntax.LiteralInterval || negative {
+		if lit.Kind != syntax.LiteralInterval {
 			return Value{}, st.mismatch(e, form, usedLegacySizeAlias)
 		}
-		return st.intervalLiteral(raw)
+		return st.intervalLiteral(raw, negative)
 	case ByteSize:
 		if lit.Kind != syntax.LiteralSize || negative {
 			return Value{}, st.mismatch(e, form, usedLegacySizeAlias)
@@ -560,8 +560,11 @@ func (st *Setting) integer(digits string, negative bool) (Value, error) {
 	return Value{Int: n}, nil
 }
 
-// intervalLiteral parses a unit interval literal such as 30s or 7d.
-func (st *Setting) intervalLiteral(raw string) (Value, error) {
+// intervalLiteral parses a unit interval literal such as 30s, 7d, or -1s.
+func (st *Setting) intervalLiteral(raw string, negative bool) (Value, error) {
+	if negative {
+		raw = "-" + raw
+	}
 	i, err := timeval.ParseUnitInterval(raw)
 	if err != nil {
 		return Value{}, st.within(err)

@@ -36,11 +36,11 @@ var queueStreamTables = []string{
 // columns. Without (...), the object has no column and no tenant. The events
 // have no primary key, no unique constraint, no index, no AUTO_INCREMENT
 // column, no ENFORCED link, and no TTL: each fails with INVALID_REQUEST,
-// and SHARED and an empty () or WITH () are no part of the statement. A
+// and SHARED and an empty () or SET without settings are no part of the statement. A
 // LINK points to a table of the scope of the object: of the same tenant
 // type or SHARED for an object with TENANT KEY, and without TENANT KEY or
 // SHARED for an object without it. A Queue without TENANT KEY takes no
-// max_size_per_tenant and no dead_letter_max_size_per_tenant but NULL.
+// max_bytes_per_tenant and no dead_letter_max_bytes_per_tenant but NULL.
 func TestQueueStreamDDLCreate(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -57,11 +57,11 @@ func TestQueueStreamDDLCreate(t *testing.T) {
 				sqlStep("CREATE TYPE amount_t AS INT64"),
 				sqlStep("CREATE STREAM invoice_paid (ws tk_string, shop_id INT64, plan STRING, amount amount_t, total INT64, doubled INT64 AS (total * 2) STORED, "+
 					"note Nullable(STRING) DEFAULT 'none', paid_at TIMESTAMP DEFAULT NOW(), CHECK (total >= 0), LINK shop (ws, shop_id) TO shops, LINK plan_l (plan) TO plans) "+
-					"TENANT KEY (ws) WITH (max_age = '7 days', max_size = '10 GiB', max_size_per_tenant = '100 MiB', on_full = 'DROP_OLDEST')"),
+					"TENANT KEY (ws) SET max_age = 7d, max_bytes = 10GiB, max_bytes_per_tenant = 100MiB, on_full = 'DROP_OLDEST'"),
 				sqlStep("CREATE QUEUE payment_retries (ws tk_string, plan STRING, attempts Array(INT64), LINK p (plan) TO plans) TENANT KEY (ws) "+
-					"WITH (max_size_per_tenant = '64 MiB', max_inflight_per_tenant = 1000, ack_wait = '1 hour', max_deliver = 1000, max_defer = 1000, "+
-					"retry_delay_min = '1 millisecond', retry_delay_max = '24 hours', dead_letter_max_age = '1 day', dead_letter_max_size = '1 MiB', dead_letter_max_size_per_tenant = '1 MiB')"),
-				sqlStep("CREATE QUEUE welcome (region INT64, plan STRING, template STRING DEFAULT 'welcome', LINK r (region) TO regions, LINK p (plan) TO plans) WITH (max_inflight = 10000)"),
+					"SET max_bytes_per_tenant = 64MiB, max_delivering_per_tenant = 1000, ack_wait = 1h, max_deliver = 1000, max_defer = 1000, "+
+					"retry_delay_min = 1ms, retry_delay_max = 24h, dead_letter_max_age = 1d, dead_letter_max_bytes = 1MiB, dead_letter_max_bytes_per_tenant = 1MiB"),
+				sqlStep("CREATE QUEUE welcome (region INT64, plan STRING, template STRING DEFAULT 'welcome', LINK r (region) TO regions, LINK p (plan) TO plans) SET max_delivering = 10000"),
 				sqlStep("CREATE QUEUE IF NOT EXISTS jobs (a INT64, PRIMARY KEY (a))"),
 				sqlStep("CREATE STREAM IF NOT EXISTS jobs (type Nullable(STRING), payload Nullable(BYTES))"),
 			)
@@ -85,8 +85,8 @@ func TestQueueStreamDDLCreate(t *testing.T) {
 				{"CREATE STREAM s (region INT64, LINK r (region) TO regions ENFORCED)", invalidRequest},
 				{"CREATE STREAM s (region INT64, LINK _event_id (region) TO regions)", invalidValue},
 				{"CREATE QUEUE q (region INT64, LINK _r (region) TO regions)", invalidValue},
-				{"CREATE QUEUE q (at TIMESTAMP, TTL (at))", invalidRequest},
-				{"CREATE STREAM s (at TIMESTAMP TTL (at + INTERVAL '1 day') SET NULL)", invalidRequest},
+				{"CREATE QUEUE q (at TIMESTAMP) SET ttl = at", invalidRequest},
+				{"CREATE STREAM s (at TIMESTAMP TTL (at + 1d) SET NULL)", invalidRequest},
 				{"CREATE QUEUE q (ws Nullable(tk_string)) TENANT KEY (ws)", invalidRequest},
 				{"CREATE STREAM s (ws STRING) TENANT KEY (ws)", invalidRequest},
 				{"CREATE QUEUE q (ws tk_string DEFAULT 'a') TENANT KEY (ws)", invalidRequest},
@@ -98,32 +98,33 @@ func TestQueueStreamDDLCreate(t *testing.T) {
 				{"CREATE STREAM s (ws tk_string, id INT64, LINK c (ws, id) TO counters) TENANT KEY (ws)", invalidRequest},
 				{"CREATE QUEUE q (ws tk_string, id INT64, LINK sh (ws, id) TO shops)", invalidRequest},
 				{"CREATE STREAM s (a INT64 DEFAULT NULL, b INT64)", invalidRequest},
-				{"CREATE STREAM s WITH (retention = 'LIMITS')", invalidRequest},
-				{"CREATE STREAM s WITH (max_size_per_tenant = '1 MiB')", invalidRequest},
-				{"CREATE STREAM s WITH (max_age = '999 milliseconds')", invalidValue},
-				{"CREATE QUEUE q WITH (max_size_per_tenant = '1 MiB')", invalidRequest},
-				{"CREATE QUEUE q WITH (dead_letter_max_size_per_tenant = '1 MiB')", invalidRequest},
-				{"CREATE QUEUE q (ws tk_string) TENANT KEY (ws) WITH (dead_letter_max_size_per_tenant = '1023 KiB')", invalidValue},
-				{"CREATE QUEUE q WITH (max_inflight_per_tenant = 4)", invalidRequest},
-				{"CREATE QUEUE q (ws tk_string) TENANT KEY (ws) WITH (max_inflight = 4)", invalidRequest},
-				{"CREATE QUEUE q WITH (max_inflight = 10001)", invalidValue},
-				{"CREATE QUEUE q (ws tk_string) TENANT KEY (ws) WITH (max_inflight_per_tenant = 1001)", invalidValue},
-				{"CREATE QUEUE q WITH (max_defer = 1001)", invalidValue},
-				{"CREATE QUEUE q WITH (max_defer = 0)", invalidValue},
-				{"CREATE QUEUE q WITH (max_age = '1 day')", invalidRequest},
-				{"CREATE QUEUE q WITH (on_full = 'REJECT')", invalidRequest},
-				{"CREATE QUEUE q WITH (retry_delay_min = '2 seconds', retry_delay_max = '1 second')", invalidValue},
-				{"CREATE QUEUE q WITH (completed_max_age = '-1 second')", invalidValue},
-				{"CREATE QUEUE q WITH (completed_max_age = NULL)", invalidValue},
-				{"CREATE QUEUE q WITH (completed_max_size = '1023 KiB')", invalidValue},
-				{"CREATE QUEUE q WITH (completed_max_size = NULL)", invalidValue},
+				{"CREATE STREAM s SET retention = 'LIMITS'", invalidRequest},
+				{"CREATE STREAM s SET max_bytes_per_tenant = 1MiB", invalidRequest},
+				{"CREATE STREAM s SET max_age = 999ms", invalidValue},
+				{"CREATE QUEUE q SET max_bytes_per_tenant = 1MiB", invalidRequest},
+				{"CREATE QUEUE q SET dead_letter_max_bytes_per_tenant = 1MiB", invalidRequest},
+				{"CREATE QUEUE q (ws tk_string) TENANT KEY (ws) SET dead_letter_max_bytes_per_tenant = 1023KiB", invalidValue},
+				{"CREATE QUEUE q SET max_delivering_per_tenant = 4", invalidRequest},
+				{"CREATE QUEUE q (ws tk_string) TENANT KEY (ws) SET max_delivering = 4", invalidRequest},
+				{"CREATE QUEUE q SET max_delivering = 10001", invalidValue},
+				{"CREATE QUEUE q (ws tk_string) TENANT KEY (ws) SET max_delivering_per_tenant = 1001", invalidValue},
+				{"CREATE QUEUE q SET max_defer = 1001", invalidValue},
+				{"CREATE QUEUE q SET max_defer = 0", invalidValue},
+				{"CREATE QUEUE q SET max_age = 1d", invalidRequest},
+				{"CREATE QUEUE q SET on_full = 'REJECT'", invalidRequest},
+				{"CREATE QUEUE q SET retry_delay_min = 2s, retry_delay_max = 1s", invalidValue},
+				{"CREATE QUEUE q SET completed_max_age = -1s", invalidValue},
+				{"CREATE QUEUE q SET completed_max_age = NULL", invalidValue},
+				{"CREATE QUEUE q SET completed_max_bytes = 1023KiB", invalidValue},
+				{"CREATE QUEUE q SET completed_max_bytes = NULL", invalidValue},
 			} {
 				cl.execDDLFails(t, f.want, sqlStep(f.sql))
 			}
 			for _, f := range []struct{ sql, at string }{
 				{"CREATE STREAM s ()", ")"},
 				{"CREATE QUEUE q ()", ")"},
-				{"CREATE QUEUE q WITH ()", ")"},
+				{"CREATE QUEUE q SET;", ";"},
+				{"CREATE QUEUE q SET (max_bytes = 1MiB)", "("},
 				{"CREATE STREAM s (a INT64) SHARED", "SHARED"},
 				{"CREATE QUEUE q (a INT64) SHARED", "SHARED"},
 				{"CREATE QUEUE q TENANT KEY (a)", "TENANT"},
@@ -131,15 +132,15 @@ func TestQueueStreamDDLCreate(t *testing.T) {
 				cl.execDDLFails(t, sqlSyntaxAt(f.sql, f.at), sqlStep(f.sql))
 			}
 			cl.execDDL(t,
-				sqlStep("CREATE STREAM g (a INT64) WITH (max_size_per_tenant = NULL, on_full = 'REJECT')"),
-				sqlStep("CREATE QUEUE gq (a INT64) WITH (max_size_per_tenant = NULL, dead_letter_max_age = NULL, dead_letter_max_size = NULL, dead_letter_max_size_per_tenant = NULL)"),
+				sqlStep("CREATE STREAM g (a INT64) SET max_bytes_per_tenant = NULL, on_full = 'REJECT'"),
+				sqlStep("CREATE QUEUE gq (a INT64) SET max_bytes_per_tenant = NULL, dead_letter_max_age = NULL, dead_letter_max_bytes = NULL, dead_letter_max_bytes_per_tenant = NULL"),
 			)
-			cl.execDDLFails(t, invalidRequest, sqlStep("ALTER QUEUE gq SET (dead_letter_max_size_per_tenant = '1 MiB')"))
+			cl.execDDLFails(t, invalidRequest, sqlStep("ALTER QUEUE gq SET dead_letter_max_bytes_per_tenant = 1MiB"))
 			cl.execDDL(t,
-				sqlStep("ALTER QUEUE payment_retries SET (dead_letter_max_size_per_tenant = '2 MiB')"),
-				sqlStep("ALTER QUEUE payment_retries SET (dead_letter_max_size_per_tenant = NULL)"),
-				sqlStep("CREATE QUEUE qc (a INT64) WITH (completed_max_age = '0 seconds', completed_max_size = '1 MiB')"),
-				sqlStep("ALTER QUEUE qc SET (completed_max_age = '3650 days', completed_max_size = '16 TiB')"),
+				sqlStep("ALTER QUEUE payment_retries SET dead_letter_max_bytes_per_tenant = 2MiB"),
+				sqlStep("ALTER QUEUE payment_retries SET dead_letter_max_bytes_per_tenant = NULL"),
+				sqlStep("CREATE QUEUE qc (a INT64) SET completed_max_age = 0s, completed_max_bytes = 1MiB"),
+				sqlStep("ALTER QUEUE qc SET completed_max_age = 3650d, completed_max_bytes = 16TiB"),
 			)
 		},
 	})
@@ -147,10 +148,10 @@ func TestQueueStreamDDLCreate(t *testing.T) {
 
 // A Consumer receives the events of a Stream: CREATE CONSUMER ... ON a
 // Queue and SEEK CONSUMER of a Queue fail with OBJECT_NOT_FOUND. START AT
-// comes before WITH (...), which takes neither filter nor start_at, and
-// takes no settings without WITH. A Consumer of a Stream with TENANT KEY
-// takes max_inflight_per_tenant from 1 to 1,000, and a Consumer of a Stream
-// without it max_inflight from 1 to 10,000; the other fails with
+// comes before SET, which takes neither filter nor start_at, and
+// takes no settings without SET. A Consumer of a Stream with TENANT KEY
+// takes max_delivering_per_tenant from 1 to 1,000, and a Consumer of a Stream
+// without it max_delivering from 1 to 10,000; the other fails with
 // INVALID_REQUEST.
 func TestQueueStreamDDLConsumers(t *testing.T) {
 	parallel(t)
@@ -168,46 +169,48 @@ func TestQueueStreamDDLConsumers(t *testing.T) {
 				sqlStep("CREATE QUEUE jobs (a INT64)"),
 			)
 			cl.execDDL(t,
-				sqlStep("CREATE CONSUMER billing ON paid START AT EARLIEST WITH (max_inflight_per_tenant = 1000, max_defer = 1, dead_letter_max_size = '1 MiB')"),
+				sqlStep("CREATE CONSUMER billing ON paid START AT EARLIEST SET max_delivering_per_tenant = 1000, max_defer = 1, dead_letter_max_bytes = 1MiB"),
 				sqlStep("CREATE CONSUMER audit ON paid"),
-				sqlStep("CREATE CONSUMER listener ON changed START AT TIMESTAMP '2026-04-01T00:00:00Z' WITH (max_inflight = 10000, ack_wait = '30 seconds')"),
+				sqlStep("CREATE CONSUMER listener ON changed START AT TIMESTAMP '2026-04-01T00:00:00Z' SET max_delivering = 10000, ack_wait = 30s"),
 				sqlStep("CREATE CONSUMER latest ON changed START AT LATEST"),
 			)
 			cl.execDDL(t,
-				sqlStep("ALTER CONSUMER billing SET (max_inflight_per_tenant = 1, max_defer = 1000, dead_letter_max_age = NULL)"),
-				sqlStep("ALTER CONSUMER listener SET (max_inflight = 1)"),
-				sqlStep("CREATE CONSUMER comp ON changed WITH (completed_max_age = '0 seconds', completed_max_size = '1 MiB')"),
-				sqlStep("ALTER CONSUMER comp SET (completed_max_age = '3650 days', completed_max_size = '16 TiB')"),
+				sqlStep("ALTER CONSUMER billing SET max_delivering_per_tenant = 1, max_defer = 1000, dead_letter_max_age = NULL"),
+				sqlStep("ALTER CONSUMER listener SET max_delivering = 1"),
+				sqlStep("CREATE CONSUMER comp ON changed SET completed_max_age = 0s, completed_max_bytes = 1MiB"),
+				sqlStep("ALTER CONSUMER comp SET completed_max_age = 3650d, completed_max_bytes = 16TiB"),
 			)
 			for _, f := range []struct {
 				sql  string
 				want failure
 			}{
 				{"CREATE CONSUMER c ON jobs", notFoundOf("STREAM", "public.jobs")},
-				{"CREATE CONSUMER c ON jobs WITH (max_inflight = 4)", notFoundOf("STREAM", "public.jobs")},
-				{"CREATE CONSUMER c ON paid WITH (filter = '#')", invalidRequest},
-				{"CREATE CONSUMER c ON paid WITH (start_at = 'EARLIEST')", invalidRequest},
-				{"CREATE CONSUMER c ON paid WITH (max_inflight = 4)", invalidRequest},
-				{"CREATE CONSUMER c ON changed WITH (max_inflight_per_tenant = 4)", invalidRequest},
-				{"CREATE CONSUMER c ON paid WITH (max_inflight_per_tenant = 1001)", invalidValue},
-				{"CREATE CONSUMER c ON changed WITH (max_inflight = 10001)", invalidValue},
-				{"CREATE CONSUMER c ON changed WITH (max_defer = 1001)", invalidValue},
+				{"CREATE CONSUMER c ON jobs SET max_delivering = 4", notFoundOf("STREAM", "public.jobs")},
+				{"CREATE CONSUMER c ON paid SET filter = '#'", invalidRequest},
+				{"CREATE CONSUMER c ON paid SET start_at = 'EARLIEST'", invalidRequest},
+				{"CREATE CONSUMER c ON paid SET max_delivering = 4", invalidRequest},
+				{"CREATE CONSUMER c ON changed SET max_delivering_per_tenant = 4", invalidRequest},
+				{"CREATE CONSUMER c ON paid SET max_delivering_per_tenant = 1001", invalidValue},
+				{"CREATE CONSUMER c ON changed SET max_delivering = 10001", invalidValue},
+				{"CREATE CONSUMER c ON changed SET max_defer = 1001", invalidValue},
 				{"CREATE CONSUMER c ON changed START AT TIMESTAMP '2026-04-01 00:00:00'", invalidValue},
-				{"CREATE CONSUMER c ON changed WITH (completed_max_age = '-1 second')", invalidValue},
-				{"CREATE CONSUMER c ON changed WITH (completed_max_age = NULL)", invalidValue},
-				{"CREATE CONSUMER c ON changed WITH (completed_max_size = '1023 KiB')", invalidValue},
-				{"CREATE CONSUMER c ON changed WITH (completed_max_size = NULL)", invalidValue},
-				{"ALTER CONSUMER billing SET (max_inflight = 4)", invalidRequest},
-				{"ALTER CONSUMER listener SET (max_inflight_per_tenant = 4)", invalidRequest},
-				{"ALTER CONSUMER listener SET (start_at = 'EARLIEST')", invalidRequest},
+				{"CREATE CONSUMER c ON changed SET completed_max_age = -1s", invalidValue},
+				{"CREATE CONSUMER c ON changed SET completed_max_age = NULL", invalidValue},
+				{"CREATE CONSUMER c ON changed SET completed_max_bytes = 1023KiB", invalidValue},
+				{"CREATE CONSUMER c ON changed SET completed_max_bytes = NULL", invalidValue},
+				{"ALTER CONSUMER billing SET max_delivering = 4", invalidRequest},
+				{"ALTER CONSUMER listener SET max_delivering_per_tenant = 4", invalidRequest},
+				{"ALTER CONSUMER listener SET start_at = 'EARLIEST'", invalidRequest},
 			} {
 				cl.execDDLFails(t, f.want, sqlStep(f.sql))
 			}
-			const empty = "CREATE CONSUMER c ON changed WITH ()"
-			cl.execDDLFails(t, sqlSyntaxAt(empty, ")"), sqlStep(empty))
+			const empty = "CREATE CONSUMER c ON changed SET;"
+			cl.execDDLFails(t, sqlSyntaxAt(empty, ";"), sqlStep(empty))
+			const paren = "CREATE CONSUMER c ON changed SET (ack_wait = 30s)"
+			cl.execDDLFails(t, sqlSyntaxAt(paren, "("), sqlStep(paren))
 			for _, sql := range []string{
-				"CREATE CONSUMER c ON changed START AT EARLIEST (max_inflight = 4)",
-				"CREATE CONSUMER c ON changed START AT TIMESTAMP '2026-04-01T00:00:00Z' (max_inflight = 4)",
+				"CREATE CONSUMER c ON changed START AT EARLIEST (max_delivering = 4)",
+				"CREATE CONSUMER c ON changed START AT TIMESTAMP '2026-04-01T00:00:00Z' (max_delivering = 4)",
 			} {
 				cl.execDDLFails(t, sqlSyntaxAt(sql, "("), sqlStep(sql))
 			}
@@ -337,7 +340,7 @@ func TestQueueStreamDDLRenameLinkedTable(t *testing.T) {
 	})
 }
 
-// ALTER STREAM and ALTER QUEUE change the settings with SET (...) and change
+// ALTER STREAM and ALTER QUEUE change the settings with SET and change
 // the definition of the events with one action, at once, whatever the
 // events are. An action that would check or fill the events that are there
 // takes only an object that the same ExecuteCatalogTx created: ADD COLUMN
@@ -366,9 +369,9 @@ func TestQueueStreamDDLAlter(t *testing.T) {
 				)
 				if kind == "STREAM" {
 					cl.batchIn(t, "acme", sqlStep("EMIT INTO stream_ev (a, p, code, shop) VALUES (1, STRUCT(1 AS x, 'y' AS y), 'c', 1)"))
-					cl.execDDL(t, sqlStep(alter+"SET (max_age = '1 day', max_size = '1 GiB', max_size_per_tenant = '1 MiB', on_full = 'DROP_OLDEST')"))
+					cl.execDDL(t, sqlStep(alter+"SET max_age = 1d, max_bytes = 1GiB, max_bytes_per_tenant = 1MiB, on_full = 'DROP_OLDEST'"))
 				} else {
-					cl.execDDL(t, sqlStep(alter+"SET (max_size_per_tenant = '1 MiB', max_inflight_per_tenant = 4, max_defer = 5, dead_letter_max_age = '1 day')"))
+					cl.execDDL(t, sqlStep(alter+"SET max_bytes_per_tenant = 1MiB, max_delivering_per_tenant = 4, max_defer = 5, dead_letter_max_age = 1d"))
 				}
 				for _, a := range []string{
 					"ADD COLUMN note Nullable(STRING)",
@@ -416,7 +419,7 @@ func TestQueueStreamDDLAlter(t *testing.T) {
 					{[]string{"ADD COLUMN x INT64 AUTO_INCREMENT"}, invalidRequest},
 					{[]string{"ADD INDEX (a)"}, invalidRequest},
 					{[]string{"ADD UNIQUE (a)"}, invalidRequest},
-					{[]string{"SET TTL (at)"}, invalidRequest},
+					{[]string{"SET ttl = at"}, invalidRequest},
 					{[]string{"ALTER COLUMN at SET TTL (at) SET NULL"}, invalidRequest},
 					{[]string{"ADD LINK p3 (code) TO plans ENFORCED"}, invalidRequest},
 					{[]string{"ADD LINK r (a) TO regions"}, invalidRequest},
@@ -431,7 +434,7 @@ func TestQueueStreamDDLAlter(t *testing.T) {
 					{[]string{"DROP CONSTRAINT nope"}, notFoundOf("CONSTRAINT", full+".nope")},
 					{[]string{"DROP LINK nope"}, notFoundOf("LINK", full+".nope")},
 					{[]string{"RENAME TO plans"}, existsAlready(kind, "public.plans")},
-					{[]string{"SET (max_size_per_tenant = '1 KiB')"}, invalidValue},
+					{[]string{"SET max_bytes_per_tenant = 1KiB"}, invalidValue},
 				} {
 					steps := make([]string, len(f.steps))
 					for i, a := range f.steps {
@@ -441,15 +444,15 @@ func TestQueueStreamDDLAlter(t *testing.T) {
 				}
 				cl.startJobFails(t, failure{code: connect.CodeInvalidArgument, reason: "SQL_SYNTAX"}, "START JOB "+alter+"ADD COLUMN x Nullable(INT64)")
 			}
-			cl.execDDLFails(t, invalidRequest, sqlStep("ALTER STREAM stream_ev SET (retention = 'LIMITS')"))
-			cl.execDDLFails(t, invalidRequest, sqlStep("ALTER QUEUE queue_ev SET (max_inflight = 4)"))
+			cl.execDDLFails(t, invalidRequest, sqlStep("ALTER STREAM stream_ev SET retention = 'LIMITS'"))
+			cl.execDDLFails(t, invalidRequest, sqlStep("ALTER QUEUE queue_ev SET max_delivering = 4"))
 			cl.execDDLFails(t, notFoundOf("QUEUE", "public.stream_ev"), sqlStep("ALTER QUEUE stream_ev ADD COLUMN x Nullable(INT64)"))
-			cl.execDDLFails(t, notFoundOf("STREAM", "public.queue_ev"), sqlStep("ALTER STREAM queue_ev SET (max_age = NULL)"))
+			cl.execDDLFails(t, notFoundOf("STREAM", "public.queue_ev"), sqlStep("ALTER STREAM queue_ev SET max_age = NULL"))
 
 			cl.execDDL(t, sqlStep("ALTER STREAM stream_ev RENAME TO renamed"))
-			cl.execDDLFails(t, notFoundOf("STREAM", "public.stream_ev"), sqlStep("ALTER STREAM stream_ev SET (max_age = NULL)"))
+			cl.execDDLFails(t, notFoundOf("STREAM", "public.stream_ev"), sqlStep("ALTER STREAM stream_ev SET max_age = NULL"))
 			cl.execDDLFails(t, dependentsExist("CONSUMER", "public.watcher"), sqlStep("DROP STREAM renamed"))
-			cl.execDDL(t, sqlStep("ALTER CONSUMER watcher SET (max_deliver = 3)"), sqlStep("CREATE STREAM stream_ev (type Nullable(STRING), payload Nullable(BYTES))"))
+			cl.execDDL(t, sqlStep("ALTER CONSUMER watcher SET max_deliver = 3"), sqlStep("CREATE STREAM stream_ev (type Nullable(STRING), payload Nullable(BYTES))"))
 			cl.execDDL(t, sqlStep("DROP STREAM renamed CASCADE"), sqlStep("DROP CONSUMER IF EXISTS watcher"))
 
 			cl.execDDL(t,

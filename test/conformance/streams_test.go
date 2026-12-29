@@ -196,15 +196,15 @@ func TestCreateAlterAndDropStream(t *testing.T) {
 			cl.execDDL(t,
 				sqlStep(createTKString),
 				sqlStep("CREATE STREAM a (type Nullable(STRING), payload Nullable(BYTES))"),
-				sqlStep("CREATE STREAM b "+tenantEvents+" WITH (max_age = '7 days', max_size = '10 GiB', max_size_per_tenant = '100 MiB', on_full = 'DROP_OLDEST')"),
-				sqlStep("CREATE STREAM IF NOT EXISTS a (type Nullable(STRING), payload Nullable(BYTES)) WITH (max_size = '1 KiB')"),
+				sqlStep("CREATE STREAM b "+tenantEvents+" SET max_age = 7d, max_bytes = 10GiB, max_bytes_per_tenant = 100MiB, on_full = 'DROP_OLDEST'"),
+				sqlStep("CREATE STREAM IF NOT EXISTS a (type Nullable(STRING), payload Nullable(BYTES)) SET max_bytes = 1KiB"),
 			)
 			week := intervalValue(7*24*3600, 0)
 			cl.checkView(t, streamsQuery+" ORDER BY stream_name", nil, streamsColumns, []*osmiav1.Row{
 				streamRow("a", "", nil, nil, nil, "REJECT"),
 				streamRow("b", "ws", week, uint64Value(10<<30), uint64Value(100<<20), "DROP_OLDEST"),
 			}, true)
-			cl.execDDL(t, sqlStep("ALTER STREAM b SET (max_age = NULL, max_size = '1 MiB', max_size_per_tenant = NULL, on_full = 'REJECT')"))
+			cl.execDDL(t, sqlStep("ALTER STREAM b SET max_age = NULL, max_bytes = 1MiB, max_bytes_per_tenant = NULL, on_full = 'REJECT'"))
 			cl.checkView(t, streamsQuery+" WHERE stream_name = 'b'", nil, streamsColumns, []*osmiav1.Row{
 				streamRow("b", "ws", nil, uint64Value(1<<20), nil, "REJECT"),
 			}, true)
@@ -212,20 +212,20 @@ func TestCreateAlterAndDropStream(t *testing.T) {
 				sql  string
 				want failure
 			}{
-				{"ALTER STREAM b SET (retention = 'LIMITS')", failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}},
-				{"CREATE STREAM c (type Nullable(STRING)) WITH (retention = 'WORKQUEUE')", failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}},
-				{"CREATE STREAM c (type Nullable(STRING)) WITH (cron = '* * * * *')", failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}},
-				{"CREATE STREAM c (type Nullable(STRING), payload Nullable(BYTES)) WITH (max_size = '2 MiB', max_size = '3 MiB')", failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}},
-				{"CREATE STREAM c (type Nullable(STRING), payload Nullable(BYTES)) WITH (on_full = NULL)", failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}},
-				{"CREATE STREAM c (type Nullable(STRING), payload Nullable(BYTES)) WITH (max_size = '1023 KiB')", failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}},
-				{"CREATE STREAM c (type Nullable(STRING), payload Nullable(BYTES)) WITH (max_age = '999 milliseconds')", failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}},
-				{"CREATE STREAM c (type Nullable(STRING), payload Nullable(BYTES)) WITH (on_full = 'DROP_NEWEST')", failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}},
-				{"CREATE STREAM c (type Nullable(STRING), payload Nullable(BYTES)) WITH (max_age = 5)", failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": sqlOffsetOf("CREATE STREAM c (type Nullable(STRING), payload Nullable(BYTES)) WITH (max_age = 5)", "5")}}},
+				{"ALTER STREAM b SET retention = 'LIMITS'", failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}},
+				{"CREATE STREAM c (type Nullable(STRING)) SET retention = 'WORKQUEUE'", failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}},
+				{"CREATE STREAM c (type Nullable(STRING)) SET cron = '* * * * *'", failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}},
+				{"CREATE STREAM c (type Nullable(STRING), payload Nullable(BYTES)) SET max_bytes = 2MiB, max_bytes = 3MiB", failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}},
+				{"CREATE STREAM c (type Nullable(STRING), payload Nullable(BYTES)) SET on_full = NULL", failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}},
+				{"CREATE STREAM c (type Nullable(STRING), payload Nullable(BYTES)) SET max_bytes = 1023KiB", failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}},
+				{"CREATE STREAM c (type Nullable(STRING), payload Nullable(BYTES)) SET max_age = 999ms", failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}},
+				{"CREATE STREAM c (type Nullable(STRING), payload Nullable(BYTES)) SET on_full = 'DROP_NEWEST'", failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}},
+				{"CREATE STREAM c (type Nullable(STRING), payload Nullable(BYTES)) SET max_age = 5", failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": sqlOffsetOf("CREATE STREAM c (type Nullable(STRING), payload Nullable(BYTES)) SET max_age = 5", "5")}}},
 				{"CREATE STREAM a (type Nullable(STRING), payload Nullable(BYTES))", failure{code: connect.CodeAlreadyExists, reason: "OBJECT_ALREADY_EXISTS", metadata: map[string]string{"objectType": "STREAM", "objectName": "public.a"}}},
 				{"CREATE TABLE a (id INT64, PRIMARY KEY (id))", failure{code: connect.CodeAlreadyExists, reason: "OBJECT_ALREADY_EXISTS", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.a"}}},
 				{"CREATE STREAM \"Bad\"", failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}},
 				{"DROP TABLE a", failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.a"}}},
-				{"ALTER STREAM nope SET (max_size = NULL)", failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "STREAM", "objectName": "public.nope"}}},
+				{"ALTER STREAM nope SET max_bytes = NULL", failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "STREAM", "objectName": "public.nope"}}},
 			} {
 				cl.execDDLFails(t, f.want, sqlStep(f.sql))
 			}
@@ -595,8 +595,8 @@ func withField(m map[string]string, name, value string) map[string]string {
 }
 
 // The size limits of a Stream bound the bytes of its events. With on_full
-// 'REJECT', the commit of an EMIT whose event does not fit in max_size fails
-// with BUFFER_FULL, and one whose event does not fit in max_size_per_tenant
+// 'REJECT', the commit of an EMIT whose event does not fit in max_bytes fails
+// with BUFFER_FULL, and one whose event does not fit in max_bytes_per_tenant
 // with TENANT_QUOTA_EXCEEDED: only the tenant at its limit is refused. Both
 // errors name the Stream. With 'DROP_OLDEST', the oldest events make room
 // for the new one.
@@ -611,10 +611,10 @@ func TestTheSizeLimitsOfAStream(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t,
-				sqlStep(createTKString), sqlStep("CREATE STREAM full "+globalEvents+" WITH (max_size = '1 MiB')"),
-				sqlStep("CREATE STREAM dropping "+globalEvents+" WITH (max_size = '1 MiB', on_full = 'DROP_OLDEST')"),
-				sqlStep("CREATE STREAM quota "+tenantEvents+" WITH (max_size_per_tenant = '1 MiB')"),
-				sqlStep("CREATE STREAM quota_dropping "+tenantEvents+" WITH (max_size_per_tenant = '1 MiB', on_full = 'DROP_OLDEST')"),
+				sqlStep(createTKString), sqlStep("CREATE STREAM full "+globalEvents+" SET max_bytes = 1MiB"),
+				sqlStep("CREATE STREAM dropping "+globalEvents+" SET max_bytes = 1MiB, on_full = 'DROP_OLDEST'"),
+				sqlStep("CREATE STREAM quota "+tenantEvents+" SET max_bytes_per_tenant = 1MiB"),
+				sqlStep("CREATE STREAM quota_dropping "+tenantEvents+" SET max_bytes_per_tenant = 1MiB, on_full = 'DROP_OLDEST'"),
 			)
 			payload := bytesValue(make([]byte, 600<<10)...)
 			emit := func(stream, typ string) *osmiav1.SqlStep {
@@ -622,14 +622,14 @@ func TestTheSizeLimitsOfAStream(t *testing.T) {
 			}
 			cl.emitIn(t, "", emit("full", "first"))
 			// The commit decides the limits, so the error has no stepIndex.
-			checkFailure(t, "an EMIT over max_size", cl.executeTx(t, inTenant("", emit("full", "second"))), failure{code: connect.CodeResourceExhausted, reason: "BUFFER_FULL", metadata: map[string]string{"objectType": "STREAM", "objectName": "public.full"}})
+			checkFailure(t, "an EMIT over max_bytes", cl.executeTx(t, inTenant("", emit("full", "second"))), failure{code: connect.CodeResourceExhausted, reason: "BUFFER_FULL", metadata: map[string]string{"objectType": "STREAM", "objectName": "public.full"}})
 			for _, typ := range []string{"first", "second", "third"} {
 				cl.emitIn(t, "", emit("dropping", typ))
 			}
 			cl.emitIn(t, "acme", emit("quota", "first"))
 			cl.emitIn(t, "acme", emit("quota_dropping", "first"))
 			cl.emitIn(t, "acme", emit("quota_dropping", "second"))
-			checkFailure(t, "an EMIT over max_size_per_tenant", cl.executeTx(t, inTenant("acme", emit("quota", "second"))), failure{code: connect.CodeResourceExhausted, reason: "TENANT_QUOTA_EXCEEDED", metadata: map[string]string{"objectType": "STREAM", "objectName": "public.quota"}})
+			checkFailure(t, "an EMIT over max_bytes_per_tenant", cl.executeTx(t, inTenant("acme", emit("quota", "second"))), failure{code: connect.CodeResourceExhausted, reason: "TENANT_QUOTA_EXCEEDED", metadata: map[string]string{"objectType": "STREAM", "objectName": "public.quota"}})
 			cl.emitIn(t, "beta", emit("quota", "first"))
 			typed := []*osmiav1.Column{{Name: "type", Type: "Nullable(STRING)"}}
 			for _, w := range []struct {
@@ -674,8 +674,8 @@ func TestMaxAgeDeletesTheEventsThatAreTooOld(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev "+globalEvents+" WITH (max_age = '10 seconds')"),
-				sqlStep("CREATE STREAM tev "+tenantEvents+" WITH (max_age = '10 seconds')"), sqlStep("CREATE STREAM kept "+globalEvents))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev "+globalEvents+" SET max_age = 10s"),
+				sqlStep("CREATE STREAM tev "+tenantEvents+" SET max_age = 10s"), sqlStep("CREATE STREAM kept "+globalEvents))
 			advance := stopClock(t, c.configuration, cl, control)
 			cl.emitIn(t, "", sqlStep("EMIT INTO ev (type, payload) VALUES ('old', X'')"), sqlStep("EMIT INTO kept (type, payload) VALUES ('old', X'')"))
 			cl.emitIn(t, "acme", sqlStep("EMIT INTO tev (type, payload) VALUES ('old', X'')"))
@@ -1020,7 +1020,7 @@ func TestSystemStreamTenantsShowsTheTenantsOfTheTransaction(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev "+tenantEvents+" WITH (max_size_per_tenant = '1 MiB')"), sqlStep("CREATE STREAM global "+globalEvents))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev "+tenantEvents+" SET max_bytes_per_tenant = 1MiB"), sqlStep("CREATE STREAM global "+globalEvents))
 			cl.emitIn(t, "", sqlStep("EMIT INTO global (type, payload) VALUES ('e', X'0102')"))
 			cl.emitIn(t, "acme", sqlStep("EMIT INTO ev (type, payload) VALUES ('e', X'01') HEADERS MAP['k' => 'vv']"), sqlStep("EMIT INTO ev (type, payload) VALUES ('e', X'01')"))
 			cl.emitIn(t, "beta", sqlStep("EMIT INTO ev (type, payload) VALUES ('e', X'')"))
@@ -1039,7 +1039,7 @@ func TestSystemStreamTenantsShowsTheTenantsOfTheTransaction(t *testing.T) {
 }
 
 // /metrics gives the events that each Stream holds, their size, its
-// max_size, and the events that the commits emitted, with the object_type
+// max_bytes, and the events that the commits emitted, with the object_type
 // STREAM.
 func TestMetricsOfStreams(t *testing.T) {
 	parallel(t)
@@ -1050,7 +1050,7 @@ func TestMetricsOfStreams(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev "+tenantEvents+" WITH (max_size = '2 MiB')"))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev "+tenantEvents+" SET max_bytes = 2MiB"))
 			cl.emitIn(t, "acme", sqlStep("EMIT INTO ev (type, payload) VALUES ('e', X'0102')"))
 			cl.emitIn(t, "beta", sqlStep("EMIT INTO ev (type, payload) VALUES ('e', X'03')"))
 			families := endpointsScrape(t, s)

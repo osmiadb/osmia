@@ -26,7 +26,7 @@ var scheduledColumns = slices.Concat(streamColumns[:8], []*osmiav1.Column{{Name:
 // visibleAtFar returns the clause VISIBLE AT of the second s of a fixed time
 // less than 365 days after clockStart.
 func visibleAtFar(s int) string {
-	return " VISIBLE AT TIMESTAMP '2100-06-01T00:00:00Z' + INTERVAL '" + strconv.Itoa(s) + " seconds'"
+	return " VISIBLE AT TIMESTAMP '2100-06-01T00:00:00Z' + " + strconv.Itoa(s) + "s"
 }
 
 // scheduledFacts are the columns of a scheduled event that the commit does
@@ -65,12 +65,12 @@ func TestScheduledEventsReadsTheEventsThatAreNotVisibleYet(t *testing.T) {
 			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev "+globalEvents), sqlStep("CREATE STREAM tev "+tenantEvents))
 			advance := stopClock(t, c.configuration, cl, control)
 			res := cl.sendNotRecorded(t, inTenant("",
-				sqlStep("EMIT INTO ev (type, payload) VALUES ('later', X'01') ORDERING KEY 'k' HEADERS MAP['h' => 'v'] VISIBLE AFTER INTERVAL '2 hours' NAMED 'n' RETURNING _receipt"),
-				sqlStep("EMIT INTO ev (type, payload) VALUES ('soon', X'02') VISIBLE AFTER INTERVAL '1 hour' RETURNING _receipt"),
+				sqlStep("EMIT INTO ev (type, payload) VALUES ('later', X'01') ORDERING KEY 'k' HEADERS MAP['h' => 'v'] VISIBLE AFTER 2h NAMED 'n' RETURNING _receipt"),
+				sqlStep("EMIT INTO ev (type, payload) VALUES ('soon', X'02') VISIBLE AFTER 1h RETURNING _receipt"),
 				sqlStep("EMIT INTO ev (type, payload) VALUES ('plain', X'03')"),
 			))
 			emitted := []*osmiav1.Value{receiptOf(t, res.GetResults()[0]), receiptOf(t, res.GetResults()[1])}
-			cl.emitIn(t, "acme", sqlStep("EMIT INTO tev (type, payload) VALUES ('acme', X'04') VISIBLE AFTER INTERVAL '1 hour'"))
+			cl.emitIn(t, "acme", sqlStep("EMIT INTO tev (type, payload) VALUES ('acme', X'04') VISIBLE AFTER 1h"))
 
 			none := "SELECT * FROM scheduled_events(ev) WHERE _seq = 0"
 			cl.checkTx(t, "", none, scheduledColumns, nil, true)
@@ -217,9 +217,9 @@ func TestScheduledEventsReadsTheSnapshotOfItsTransaction(t *testing.T) {
 		cl.execDDL(t, sqlStep("CREATE STREAM ev (type Nullable(STRING), payload Nullable(BYTES))"))
 		advance := stopClock(t, c.configuration, cl, control)
 		res := cl.sendNotRecorded(t, inTenant("",
-			sqlStep("EMIT INTO ev (type, payload) VALUES ('soon', X'') VISIBLE AFTER INTERVAL '1 minute'"),
-			sqlStep("EMIT INTO ev (type, payload) VALUES ('kept', X'') VISIBLE AFTER INTERVAL '1 hour' RETURNING _receipt"),
-			sqlStep("EMIT INTO ev (type, payload) VALUES ('canceled', X'') VISIBLE AFTER INTERVAL '1 hour' RETURNING _receipt"),
+			sqlStep("EMIT INTO ev (type, payload) VALUES ('soon', X'') VISIBLE AFTER 1m"),
+			sqlStep("EMIT INTO ev (type, payload) VALUES ('kept', X'') VISIBLE AFTER 1h RETURNING _receipt"),
+			sqlStep("EMIT INTO ev (type, payload) VALUES ('canceled', X'') VISIBLE AFTER 1h RETURNING _receipt"),
 		))
 		kept, canceled := receiptOf(t, res.GetResults()[1]), receiptOf(t, res.GetResults()[2])
 		read := sqlStep("SELECT type FROM scheduled_events(ev) ORDER BY _seq")
@@ -227,10 +227,10 @@ func TestScheduledEventsReadsTheSnapshotOfItsTransaction(t *testing.T) {
 
 		tx := cl.begin(t, &osmiav1.BeginTx{})
 		checkResult(t, "the first read", tx.run(t, read), typeColumn, want, true)
-		tx.run(t, sqlStep("EMIT INTO ev (type, payload) VALUES ('own', X'') VISIBLE AFTER INTERVAL '1 hour'"))
+		tx.run(t, sqlStep("EMIT INTO ev (type, payload) VALUES ('own', X'') VISIBLE AFTER 1h"))
 		tx.run(t, sqlStep("CANCEL ON ev RECEIPT $p1", kept))
 		checkResult(t, "the read after the EMIT and the CANCEL of the transaction", tx.run(t, read), typeColumn, want, true)
-		cl.emitIn(t, "", sqlStep("EMIT INTO ev (type, payload) VALUES ('other', X'') VISIBLE AFTER INTERVAL '1 hour'"), sqlStep("CANCEL ON ev RECEIPT $p1", canceled))
+		cl.emitIn(t, "", sqlStep("EMIT INTO ev (type, payload) VALUES ('other', X'') VISIBLE AFTER 1h"), sqlStep("CANCEL ON ev RECEIPT $p1", canceled))
 		advance(time.Minute)
 		checkVisible(t, c, cl, "SELECT type FROM ev", typeColumn, typeRows("soon"))
 		checkResult(t, "the read after the commits of others", tx.run(t, read), typeColumn, want, true)
@@ -553,7 +553,7 @@ func TestScheduledEventsConflictOfABatchNamesTheRead(t *testing.T) {
 			r.cl.execDDL(t, sqlStep("CREATE STREAM ev (type Nullable(STRING), payload Nullable(BYTES))"))
 			r.control(`{"op":"fault","kind":"clock","name":"` + faultShortBatchLimit + `","on":true}`)
 			a := sqlBatch("SELECT _seq FROM scheduled_events(ev)", "UPDATE w SET n = n + 1 WHERE id = 1")
-			got, _ := r.conflictEachRun(t, a, sqlBatch("EMIT INTO ev (type, payload) VALUES ('e', X'') VISIBLE AFTER INTERVAL '1 hour'"))
+			got, _ := r.conflictEachRun(t, a, sqlBatch("EMIT INTO ev (type, payload) VALUES ('e', X'') VISIBLE AFTER 1h"))
 			wantError(t, "the long batch that keeps conflicting", got, connect.CodeAborted, "TX_CONFLICT", map[string]string{"stepIndex": "0", "objectType": "STREAM", "objectName": "public.ev", "keyType": "VISIBLE_AT", "rangeColumns": "", "path": "ev"})
 			r.wantN(t, 0)
 		},

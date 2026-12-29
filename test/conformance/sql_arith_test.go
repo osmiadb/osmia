@@ -163,33 +163,33 @@ func TestArithmeticGivesTheValueOfItsRule(t *testing.T) {
 				{"round(0.5, 38)", "DECIMAL(38, 38)", decimalValue("0.5" + strings.Repeat("0", 37))},
 				{"round(-0.4, -0)", "DECIMAL(38, 0)", decimalValue("0")},
 				// The times.
-				{arithT0 + " + INTERVAL '1 day 2 hours'", "TIMESTAMP", timestampValue(arithInstant+93600, 0)},
-				{arithT0 + " - INTERVAL '30 minutes'", "TIMESTAMP", timestampValue(arithInstant-1800, 0)},
+				{arithT0 + " + 1d2h", "TIMESTAMP", timestampValue(arithInstant+93600, 0)},
+				{arithT0 + " - 30m", "TIMESTAMP", timestampValue(arithInstant-1800, 0)},
 				{"TIMESTAMP '2026-01-16T00:00:00Z' - " + arithT0, "INTERVAL", intervalValue(86400, 0)},
 				{arithT0 + " - TIMESTAMP '2026-01-16T00:00:00.5Z'", "INTERVAL", intervalValue(-86400, -500000000)},
-				{"CAST(" + arithT0 + " - INTERVAL '1 hour' AS STRING)", "STRING", stringValue("2026-01-14T23:00:00.000000Z")},
-				{"DATE '2026-01-15' + INTERVAL '2 days'", "DATE", dateValue(2026, 1, 17)},
-				{"DATE '2026-01-15' + INTERVAL '-1 day'", "DATE", dateValue(2026, 1, 14)},
-				{"DATE '2026-03-01' - INTERVAL '24 hours'", "DATE", dateValue(2026, 2, 28)},
+				{"CAST(" + arithT0 + " - 1h AS STRING)", "STRING", stringValue("2026-01-14T23:00:00.000000Z")},
+				{"DATE '2026-01-15' + 2d", "DATE", dateValue(2026, 1, 17)},
+				{"DATE '2026-01-15' + -1d", "DATE", dateValue(2026, 1, 14)},
+				{"DATE '2026-03-01' - 24h", "DATE", dateValue(2026, 2, 28)},
 				{"DATE '2026-03-01' - DATE '2026-02-01'", int64Type, int64Value(28)},
 				{"DATE '2026-02-01' - DATE '2026-03-01'", int64Type, int64Value(-28)},
-				{"INTERVAL '1 day' + INTERVAL '2 hours'", "INTERVAL", intervalValue(93600, 0)},
-				{"INTERVAL '1 hour' - INTERVAL '90 minutes'", "INTERVAL", intervalValue(-1800, 0)},
-				{"INTERVAL '1 hour' * 3", "INTERVAL", intervalValue(10800, 0)},
-				{"INTERVAL '1 day' * -2", "INTERVAL", intervalValue(-172800, 0)},
-				{"INTERVAL '1 hour' * 2.0", "INTERVAL", intervalValue(7200, 0)},
-				{"INTERVAL '7 seconds' / 2", "INTERVAL", intervalValue(3, 500000000)},
-				{"INTERVAL '-3 microseconds' / 2", "INTERVAL", intervalValue(0, -1000)},
-				{"INTERVAL '1 microsecond' / 2", "INTERVAL", intervalValue(0, 0)},
-				{"3 * INTERVAL '1 hour'", "INTERVAL", intervalValue(10800, 0)},
-				{"-2 * INTERVAL '1 day'", "INTERVAL", intervalValue(-172800, 0)},
-				{"2.0 * INTERVAL '1 hour'", "INTERVAL", intervalValue(7200, 0)},
-				{"-INTERVAL '1 day 2 hours'", "INTERVAL", intervalValue(-93600, 0)},
-				{"-INTERVAL '-315576000000 seconds'", "INTERVAL", intervalValue(315576000000, 0)},
-				{"INTERVAL '1 day' / INTERVAL '1 hour'", int64Type, int64Value(24)},
-				{"INTERVAL '-90 minutes' / INTERVAL '1 hour'", int64Type, int64Value(-1)},
-				{"INTERVAL '1 microsecond' / INTERVAL '-1 day'", int64Type, int64Value(0)},
-				{"INTERVAL '315576000000 seconds' / INTERVAL '1 microsecond'", int64Type, int64Value(315576000000000000)},
+				{"1d + 2h", "INTERVAL", intervalValue(93600, 0)},
+				{"1h - 90m", "INTERVAL", intervalValue(-1800, 0)},
+				{"1h * 3", "INTERVAL", intervalValue(10800, 0)},
+				{"1d * -2", "INTERVAL", intervalValue(-172800, 0)},
+				{"1h * 2.0", "INTERVAL", intervalValue(7200, 0)},
+				{"7s / 2", "INTERVAL", intervalValue(3, 500000000)},
+				{"-3us / 2", "INTERVAL", intervalValue(0, -1000)},
+				{"1us / 2", "INTERVAL", intervalValue(0, 0)},
+				{"3 * 1h", "INTERVAL", intervalValue(10800, 0)},
+				{"-2 * 1d", "INTERVAL", intervalValue(-172800, 0)},
+				{"2.0 * 1h", "INTERVAL", intervalValue(7200, 0)},
+				{"-1d2h", "INTERVAL", intervalValue(-93600, 0)},
+				{"-(-315576000000s)", "INTERVAL", intervalValue(315576000000, 0)},
+				{"1d / 1h", int64Type, int64Value(24)},
+				{"-90m / 1h", int64Type, int64Value(-1)},
+				{"1us / -1d", int64Type, int64Value(0)},
+				{"315576000000s / 1us", int64Type, int64Value(315576000000000000)},
 				// NULL.
 				{"1 + NULL", "Nullable(INT64)", nullValue()},
 				{"NULL * 2.5", "Nullable(DECIMAL(38, 2))", nullValue()},
@@ -198,10 +198,10 @@ func TestArithmeticGivesTheValueOfItsRule(t *testing.T) {
 				{arithT0 + " - NULL", "Nullable(INTERVAL)", nullValue()},
 				{"NULL - DATE '2026-01-15'", "Nullable(INT64)", nullValue()},
 				{"DATE '2026-01-15' + NULL", "Nullable(DATE)", nullValue()},
-				{"NULL + INTERVAL '1 day'", "Nullable(INTERVAL)", nullValue()},
-				{"INTERVAL '1 day' * NULL", "Nullable(INTERVAL)", nullValue()},
-				{"NULL * INTERVAL '1 day'", "Nullable(INTERVAL)", nullValue()},
-				{"INTERVAL '1 day' / NULL", "Nullable(INT64)", nullValue()},
+				{"NULL + 1d", "Nullable(INTERVAL)", nullValue()},
+				{"1d * NULL", "Nullable(INTERVAL)", nullValue()},
+				{"NULL * 1d", "Nullable(INTERVAL)", nullValue()},
+				{"1d / NULL", "Nullable(INT64)", nullValue()},
 				{"-CAST(NULL AS INTERVAL)", "Nullable(INTERVAL)", nullValue()},
 				{"round(CAST(NULL AS FLOAT64), 1)", "Nullable(FLOAT64)", nullValue()},
 				{"-CAST(NULL AS INT64)", "Nullable(INT64)", nullValue()},
@@ -216,7 +216,7 @@ func TestArithmeticGivesTheValueOfItsRule(t *testing.T) {
 			// of NULL gives NULL for each.
 			cl.execDDL(t, sqlStep("CREATE TABLE nums (id INT64, i Nullable(INT64), u Nullable(UINT64), d Nullable(DECIMAL(12, 2)), f Nullable(FLOAT64), "+
 				"ts Nullable(TIMESTAMP), dt Nullable(DATE), iv Nullable(INTERVAL), PRIMARY KEY (id))"))
-			cl.batch(t, sqlStep("INSERT INTO nums (id, i, u, d, f, ts, dt, iv) VALUES (1, 7, 7, 10.25, 2.5, '2026-01-15T09:00:00+09:00', '2026-01-15', '1 day'), (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL)"))
+			cl.batch(t, sqlStep("INSERT INTO nums (id, i, u, d, f, ts, dt, iv) VALUES (1, 7, 7, 10.25, 2.5, '2026-01-15T09:00:00+09:00', '2026-01-15', 1d), (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL)"))
 			const selectNums = "SELECT id, -i AS a, i * CAST($p1 AS INT64) AS b, 2 * u AS c, d * 1.08 AS e, d * CAST($p2 AS DECIMAL(12, 1)) AS p, -d AS g, f / 2 AS h, ts + iv AS k, dt - iv AS m, iv * i AS n, abs(i - 10) AS o FROM nums ORDER BY id"
 			numsColumns := []*osmiav1.Column{
 				{Name: "id", Type: int64Type}, {Name: "a", Type: "Nullable(INT64)"}, {Name: "b", Type: "Nullable(INT64)"}, {Name: "c", Type: "Nullable(UINT64)"},
@@ -230,7 +230,7 @@ func TestArithmeticGivesTheValueOfItsRule(t *testing.T) {
 					float64Value(1.25), timestampValue(arithInstant+86400, 0), dateValue(2026, 1, 14), intervalValue(7*86400, 0), int64Value(3)),
 				values(int64Value(2), null, null, null, null, null, null, null, null, null, null, null),
 			}, true)
-			cl.checkBoth(t, "SELECT -iv AS a, i * iv AS b, iv / INTERVAL '1 hour' AS c, round(f / 3, 2) AS d FROM nums ORDER BY id", nil, []*osmiav1.Column{
+			cl.checkBoth(t, "SELECT -iv AS a, i * iv AS b, iv / 1h AS c, round(f / 3, 2) AS d FROM nums ORDER BY id", nil, []*osmiav1.Column{
 				{Name: "a", Type: "Nullable(INTERVAL)"}, {Name: "b", Type: "Nullable(INTERVAL)"}, {Name: "c", Type: "Nullable(INT64)"}, {Name: "d", Type: "Nullable(FLOAT64)"},
 			}, []*osmiav1.Row{
 				values(intervalValue(-86400, 0), intervalValue(7*86400, 0), int64Value(24), float64Value(0.83)),
@@ -240,12 +240,12 @@ func TestArithmeticGivesTheValueOfItsRule(t *testing.T) {
 			one1 := []*osmiav1.Row{values(int64Value(1))}
 			cl.checkBoth(t, "SELECT id FROM nums WHERE i * 2 > 10", nil, idColumn, one1, false)
 			cl.checkBoth(t, "SELECT id FROM nums WHERE id = 3 - 2", nil, idColumn, one1, false)
-			cl.checkBoth(t, "SELECT id FROM nums WHERE d * 2 = 20.50 AND ts + INTERVAL '1 hour' > $p1", []*osmiav1.Value{timestampValue(arithInstant, 0)}, idColumn, one1, false)
+			cl.checkBoth(t, "SELECT id FROM nums WHERE d * 2 = 20.50 AND ts + 1h > $p1", []*osmiav1.Value{timestampValue(arithInstant, 0)}, idColumn, one1, false)
 
 			// A value that a statement writes keeps the digits of the
 			// column: the quotient of / is not rounded to them.
 			cl.fails(t, failure{code: connect.CodeOutOfRange, reason: "VALUE_OUT_OF_RANGE"}, sqlStep("UPDATE nums SET d = d / 4"))
-			cl.batch(t, sqlStep("UPDATE nums SET d = round(d / 4, 2), i = i + 1, u = u * 2, f = f - 0.5, ts = ts + INTERVAL '1 hour', dt = dt + INTERVAL '1 day', iv = iv / 2"))
+			cl.batch(t, sqlStep("UPDATE nums SET d = round(d / 4, 2), i = i + 1, u = u * 2, f = f - 0.5, ts = ts + 1h, dt = dt + 1d, iv = iv / 2"))
 			cl.checkBoth(t, "SELECT d, i, u, f, ts, dt, iv FROM nums ORDER BY id", nil, []*osmiav1.Column{
 				{Name: "d", Type: "Nullable(DECIMAL(12, 2))"}, {Name: "i", Type: "Nullable(INT64)"}, {Name: "u", Type: "Nullable(UINT64)"}, {Name: "f", Type: "Nullable(FLOAT64)"},
 				{Name: "ts", Type: "Nullable(TIMESTAMP)"}, {Name: "dt", Type: "Nullable(DATE)"}, {Name: "iv", Type: "Nullable(INTERVAL)"},
@@ -299,22 +299,22 @@ func TestArithmeticFailsWithTheErrorOfItsRule(t *testing.T) {
 				"SELECT CAST('99999999999999999999999999999' AS DECIMAL(29, 0)) / 0.1 AS n",
 				"SELECT round(CAST('9999999999999999999999999999999999999' AS DECIMAL(37, 0)), 2) AS n",
 				"SELECT round_half_even(CAST('99999999999999999999999999999999999999' AS DECIMAL(38, 0)), 1) AS n",
-				"SELECT TIMESTAMP '9999-12-31T23:59:59Z' + INTERVAL '1 second' AS n",
-				"SELECT TIMESTAMP '0001-01-01T00:00:00Z' - INTERVAL '1 microsecond' AS n",
-				"SELECT DATE '9999-12-31' + INTERVAL '1 day' AS n",
-				"SELECT DATE '0001-01-01' - INTERVAL '1 day' AS n",
-				"SELECT INTERVAL '315576000000 seconds' + INTERVAL '1 microsecond' AS n",
-				"SELECT INTERVAL '-315576000000 seconds' - INTERVAL '1 microsecond' AS n",
-				"SELECT INTERVAL '200000000000 seconds' * 2 AS n",
-				"SELECT INTERVAL '1 day' * 9223372036854775807 AS n",
-				"SELECT 200000000000 * INTERVAL '2 seconds' AS n",
-				"SELECT -9223372036854775808 * INTERVAL '1 microsecond' AS n",
+				"SELECT TIMESTAMP '9999-12-31T23:59:59Z' + 1s AS n",
+				"SELECT TIMESTAMP '0001-01-01T00:00:00Z' - 1us AS n",
+				"SELECT DATE '9999-12-31' + 1d AS n",
+				"SELECT DATE '0001-01-01' - 1d AS n",
+				"SELECT 315576000000s + 1us AS n",
+				"SELECT -315576000000s - 1us AS n",
+				"SELECT 200000000000s * 2 AS n",
+				"SELECT 1d * 9223372036854775807 AS n",
+				"SELECT 200000000000 * 2s AS n",
+				"SELECT -9223372036854775808 * 1us AS n",
 				// The literals that the type of the other operand does not
 				// hold, and the scales of round out of its range: the check
 				// of the statement refuses them.
 				"SELECT qty + 1.5 AS n FROM items",
 				"SELECT CAST(1 AS UINT64) + -1 AS n",
-				"SELECT INTERVAL '1 day' * 1.5 AS n",
+				"SELECT 1d * 1.5 AS n",
 				"SELECT round(1.5, 39) AS n",
 				"SELECT round_half_even(1.5, -1) AS n",
 				"SELECT round(1.5, 99999999999999999999) AS n",
@@ -336,16 +336,16 @@ func TestArithmeticFailsWithTheErrorOfItsRule(t *testing.T) {
 				sqlStep("SELECT 0e0 / 0e0 AS n"),
 				sqlStep("SELECT 1.5 / 0.00 AS n"),
 				sqlStep("SELECT 0.0 / 0.0 AS n"),
-				sqlStep("SELECT INTERVAL '1 day' / 0 AS n"),
-				sqlStep("SELECT INTERVAL '1 day' / INTERVAL '0 seconds' AS n"),
+				sqlStep("SELECT 1d / 0 AS n"),
+				sqlStep("SELECT 1d / 0s AS n"),
 				sqlStep("UPDATE items SET qty = 1 / qty"),
 			} {
 				cl.fails(t, byZero, write, step)
 			}
 			invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}
 			for _, sql := range []string{
-				"SELECT DATE '2026-01-15' + INTERVAL '1 hour' AS n",
-				"SELECT DATE '2026-01-15' - INTERVAL '1 day 1 microsecond' AS n",
+				"SELECT DATE '2026-01-15' + 1h AS n",
+				"SELECT DATE '2026-01-15' - 1d1us AS n",
 			} {
 				cl.fails(t, invalid, write, sqlStep(sql))
 			}
@@ -356,15 +356,15 @@ func TestArithmeticFailsWithTheErrorOfItsRule(t *testing.T) {
 				at     string
 				params []*osmiav1.Value
 			}{
-				{"SELECT INTERVAL '1 day' + TIMESTAMP '2026-01-15T00:00:00Z' AS n", "+", nil},
-				{"SELECT INTERVAL '1 day' * INTERVAL '1 day' AS n", "*", nil},
-				{"SELECT 2 / INTERVAL '1 day' AS n", "/", nil},
-				{"SELECT INTERVAL '1 day' + DATE '2026-01-15' AS n", "+", nil},
+				{"SELECT 1d + TIMESTAMP '2026-01-15T00:00:00Z' AS n", "+", nil},
+				{"SELECT 1d * 1d AS n", "*", nil},
+				{"SELECT 2 / 1d AS n", "/", nil},
+				{"SELECT 1d + DATE '2026-01-15' AS n", "+", nil},
 				{"SELECT TIMESTAMP '2026-01-15T00:00:00Z' + TIMESTAMP '2026-01-15T00:00:00Z' AS n", "+", nil},
 				{"SELECT DATE '2026-01-15' * 2 AS n", "*", nil},
 				{"SELECT TIMESTAMP '2026-01-15T00:00:00Z' + '1 day' AS n", "+", nil},
 				{"SELECT NULL + TIMESTAMP '2026-01-15T00:00:00Z' AS n", "+", nil},
-				{"SELECT INTERVAL '1 day' * NULL * INTERVAL '1 day' AS n", "* INTERVAL", nil},
+				{"SELECT 1d * NULL * 1d AS n", "* 1d", nil},
 				{"SELECT qty + CAST(1 AS UINT64) AS n FROM items", "+", nil},
 				{"SELECT 1.5 + 2 AS n", "+", nil},
 				{"SELECT qty * CAST(1 AS FLOAT64) AS n FROM items", "*", nil},
@@ -377,15 +377,15 @@ func TestArithmeticFailsWithTheErrorOfItsRule(t *testing.T) {
 				{"SELECT -DATE '2026-01-15' AS n", "-", nil},
 				{"SELECT -name AS n FROM items", "-", nil},
 				{"SELECT abs('a') AS n", "'a'", nil},
-				{"SELECT abs(INTERVAL '1 day') AS n", "INTERVAL", nil},
+				{"SELECT abs(1d) AS n", "1d", nil},
 				{"SELECT round(qty, 2) AS n FROM items", "qty", nil},
-				{"SELECT round(INTERVAL '1 day', 2) AS n", "INTERVAL", nil},
+				{"SELECT round(1d, 2) AS n", "1d", nil},
 				{"SELECT round(1.5e0, $p1) AS n", "$p1", []*osmiav1.Value{int64Value(1)}},
 				{"SELECT round(1.5, $p1) AS n", "$p1", []*osmiav1.Value{int64Value(1)}},
 				{"SELECT round(1.5, 1.0) AS n", "1.0", nil},
 				{"SELECT round_half_even(1.5, NULL) AS n", "NULL", nil},
 				{"SELECT round(1.5, 1 + 1) AS n", "1 + 1", nil},
-				{"UPDATE items SET qty = qty / INTERVAL '1 day'", "/", nil},
+				{"UPDATE items SET qty = qty / 1d", "/", nil},
 			} {
 				want := failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": strconv.Itoa(strings.Index(cs.sql, cs.at))}}
 				cl.fails(t, want, write, sqlStep(cs.sql, cs.params...))

@@ -540,9 +540,8 @@ func TestTTLPhysicalErasure168h(t *testing.T) {
 			pad Nullable(STRING),
 			blob Nullable(STRING),
 			PRIMARY KEY (id),
-			INDEX (expires_at),
-			TTL (expires_at)
-		) TENANT KEY (tn)`),
+			INDEX (expires_at)
+		) TENANT KEY (tn) SET ttl = expires_at`),
 		sqlStep(fmt.Sprintf(`CREATE TABLE ttl_tn_col (
 			tn tk_string,
 			id STRING,
@@ -560,9 +559,8 @@ func TestTTLPhysicalErasure168h(t *testing.T) {
 			pad Nullable(STRING),
 			blob Nullable(STRING),
 			PRIMARY KEY (id),
-			INDEX (expires_at),
-			TTL (expires_at)
-		)`),
+			INDEX (expires_at)
+		) SET ttl = expires_at`),
 		sqlStep(fmt.Sprintf(`CREATE TABLE ttl_gl_col (
 			id STRING,
 			expires_at TIMESTAMP,
@@ -579,9 +577,8 @@ func TestTTLPhysicalErasure168h(t *testing.T) {
 			pad Nullable(STRING),
 			blob Nullable(STRING),
 			PRIMARY KEY (id),
-			INDEX (expires_at),
-			TTL (expires_at)
-		) SHARED`),
+			INDEX (expires_at)
+		) SHARED SET ttl = expires_at`),
 		sqlStep(fmt.Sprintf(`CREATE TABLE ttl_sh_col (
 			id STRING,
 			expires_at TIMESTAMP,

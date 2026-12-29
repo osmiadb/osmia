@@ -32,14 +32,11 @@ func TestTableTTLLinksSharedAndMissingTarget(t *testing.T) {
 			received_at TIMESTAMP,
 			PRIMARY KEY (charge_id),
 			LINK workspace (ws) TO workspaces,
-			INDEX (received_at),
-			TTL (
-				received_at + CASE
-					WHEN workspace.history_overridden THEN workspace.custom_history_for
-					ELSE workspace.plan.history_for
-				END
-			)
-		) TENANT KEY (ws)`),
+			INDEX (received_at)
+		) TENANT KEY (ws) SET ttl = received_at + CASE
+			WHEN workspace.history_overridden THEN workspace.custom_history_for
+			ELSE workspace.plan.history_for
+		END`),
 		// Per-row ENFORCED link target table (no row TTL on parent).
 		sqlStep(`CREATE TABLE policies (
 			ws ws_id,
@@ -54,9 +51,8 @@ func TestTableTTLLinksSharedAndMissingTarget(t *testing.T) {
 			created_at TIMESTAMP,
 			PRIMARY KEY (id),
 			INDEX (policy_id),
-			LINK policy (policy_id) TO policies ENFORCED,
-			TTL (created_at + policy.keep_for)
-		) TENANT KEY (ws)`),
+			LINK policy (policy_id) TO policies ENFORCED
+		) TENANT KEY (ws) SET ttl = created_at + policy.keep_for`),
 		// Per-row non-ENFORCED link target table (missing target must never expire).
 		sqlStep(`CREATE TABLE per_row_soft (
 			ws ws_id,
@@ -64,13 +60,12 @@ func TestTableTTLLinksSharedAndMissingTarget(t *testing.T) {
 			policy_id INT64,
 			created_at TIMESTAMP,
 			PRIMARY KEY (id),
-			LINK policy (policy_id) TO policies,
-			TTL (created_at + policy.keep_for)
-		) TENANT KEY (ws)`),
+			LINK policy (policy_id) TO policies
+		) TENANT KEY (ws) SET ttl = created_at + policy.keep_for`),
 	)
 
 	// SHARED plans: 'pro' initially keeps rows for 30 days.
-	cl.batch(t, sqlStep("INSERT INTO plans (plan_code, history_for) VALUES ('pro', INTERVAL '30 days')"))
+	cl.batch(t, sqlStep("INSERT INTO plans (plan_code, history_for) VALUES ('pro', 30d)"))
 
 	tA, tB, tMissing := ofType("ws_id", "ws_a"), ofType("ws_id", "ws_b"), ofType("ws_id", "ws_miss")
 	tAStamp := base.Add(-2 * 24 * time.Hour).Format(time.RFC3339)
@@ -79,12 +74,12 @@ func TestTableTTLLinksSharedAndMissingTarget(t *testing.T) {
 	cl.batchIn(t, tA,
 		sqlStep("INSERT INTO workspaces (ws, plan_code) VALUES ('ws_a', 'pro')"),
 		sqlStep(fmt.Sprintf("INSERT INTO usage_details (ws, charge_id, received_at) VALUES ('ws_a', 1, TIMESTAMP '%s')", tAStamp)),
-		sqlStep("INSERT INTO policies (ws, policy_id, keep_for) VALUES ('ws_a', 10, INTERVAL '30 days')"),
+		sqlStep("INSERT INTO policies (ws, policy_id, keep_for) VALUES ('ws_a', 10, 30d)"),
 		sqlStep(fmt.Sprintf("INSERT INTO per_row_enf (ws, id, policy_id, created_at) VALUES ('ws_a', 1, 10, TIMESTAMP '%s')", tAStamp)),
 		sqlStep(fmt.Sprintf("INSERT INTO per_row_soft (ws, id, policy_id, created_at) VALUES ('ws_a', 1, 10, TIMESTAMP '%s'), ('ws_a', 2, 999, TIMESTAMP '%s')", tAStamp, tAStamp)),
 	)
 	cl.batchIn(t, tB,
-		sqlStep("INSERT INTO workspaces (ws, plan_code, history_overridden, custom_history_for) VALUES ('ws_b', 'pro', TRUE, INTERVAL '10 days')"),
+		sqlStep("INSERT INTO workspaces (ws, plan_code, history_overridden, custom_history_for) VALUES ('ws_b', 'pro', TRUE, 10d)"),
 		sqlStep(fmt.Sprintf("INSERT INTO usage_details (ws, charge_id, received_at) VALUES ('ws_b', 1, TIMESTAMP '%s')", tAStamp)),
 	)
 	cl.batchIn(t, tMissing,
@@ -116,7 +111,7 @@ func TestTableTTLLinksSharedAndMissingTarget(t *testing.T) {
 
 	// 1. One UPDATE on SHARED plans shrinks history_for from 30d to 1d -> ws_a usage_details expires!
 	//    ws_b (override=10d) and ws_miss (missing workspace row) stay alive!
-	cl.batch(t, sqlStep("UPDATE plans SET history_for = INTERVAL '1 day' WHERE plan_code = 'pro'"))
+	cl.batch(t, sqlStep("UPDATE plans SET history_for = 1d WHERE plan_code = 'pro'"))
 	if !procrunner.Until(consumePatience, func() bool {
 		return countIn(tA, "usage_details") == 0
 	}) {
@@ -140,7 +135,7 @@ func TestTableTTLLinksSharedAndMissingTarget(t *testing.T) {
 	}
 
 	// 2. One UPDATE on tenant-constant workspaces row shrinks ws_b custom_history_for to 1d -> ws_b expires!
-	cl.batchIn(t, tB, sqlStep("UPDATE workspaces SET custom_history_for = INTERVAL '1 day' WHERE ws = 'ws_b'"))
+	cl.batchIn(t, tB, sqlStep("UPDATE workspaces SET custom_history_for = 1d WHERE ws = 'ws_b'"))
 	if !procrunner.Until(consumePatience, func() bool {
 		return countIn(tB, "usage_details") == 0
 	}) {
@@ -150,7 +145,7 @@ func TestTableTTLLinksSharedAndMissingTarget(t *testing.T) {
 	// 3. One UPDATE on per-row link target policies.keep_for shrinks to 1d:
 	//    - per_row_enf row 1 expires.
 	//    - per_row_soft row 1 expires; row 2 (missing policy 999) NEVER expires!
-	cl.batchIn(t, tA, sqlStep("UPDATE policies SET keep_for = INTERVAL '1 day' WHERE policy_id = 10"))
+	cl.batchIn(t, tA, sqlStep("UPDATE policies SET keep_for = 1d WHERE policy_id = 10"))
 	if !procrunner.Until(consumePatience, func() bool {
 		return countIn(tA, "per_row_enf") == 0 && countIn(tA, "per_row_soft") == 1
 	}) {
@@ -173,9 +168,8 @@ func TestTableTTLFencePauseAndDiskFullHolds(t *testing.T) {
 			id INT64,
 			at TIMESTAMP,
 			PRIMARY KEY (id),
-			INDEX (at),
-			TTL (at)
-		) TENANT KEY (tn)`),
+			INDEX (at)
+		) TENANT KEY (tn) SET ttl = at`),
 		sqlStep(`CREATE TABLE hold_skip (
 			id INT64,
 			at TIMESTAMP,
@@ -188,9 +182,8 @@ func TestTableTTLFencePauseAndDiskFullHolds(t *testing.T) {
 			id INT64,
 			at TIMESTAMP,
 			PRIMARY KEY (id),
-			INDEX (at),
-			TTL (at)
-		)`),
+			INDEX (at)
+		) SET ttl = at`),
 	)
 
 	tFenced, tOpen := ofType("t_id", "fenced"), ofType("t_id", "open")
@@ -315,12 +308,12 @@ func TestTableTTLDependentsExistAndEnforcedRowTTLRejected(t *testing.T) {
 	cl.execDDL(t,
 		sqlStep(`CREATE TABLE par_col (id INT64, at TIMESTAMP, code Nullable(STRING) TTL (at) SET NULL, PRIMARY KEY (id), UNIQUE (code))`),
 		sqlStep(`CREATE TABLE chi_col (id INT64, code Nullable(STRING), PRIMARY KEY (id), INDEX (code), LINK p (code) TO par_col (code) ENFORCED)`),
-		sqlStep(`CREATE TABLE par_row (id INT64, at TIMESTAMP, PRIMARY KEY (id), TTL (at))`),
+		sqlStep(`CREATE TABLE par_row (id INT64, at TIMESTAMP, PRIMARY KEY (id)) SET ttl = at`),
 		sqlStep(`CREATE TABLE par_enf (id INT64, at TIMESTAMP, PRIMARY KEY (id))`),
 		sqlStep(`CREATE TABLE chi_enf (id INT64, pid INT64, PRIMARY KEY (id), INDEX (pid), LINK p (pid) TO par_enf ENFORCED)`),
 	)
 	cl.execDDLFails(t, invalidRequest, sqlStep(`CREATE TABLE chi_row (id INT64, pid INT64, PRIMARY KEY (id), INDEX (pid), LINK p (pid) TO par_row ENFORCED)`))
-	cl.execDDLFails(t, dependentsExist("LINK", "public.chi_enf.p"), sqlStep(`ALTER TABLE par_enf SET TTL (at)`))
+	cl.execDDLFails(t, dependentsExist("LINK", "public.chi_enf.p"), sqlStep(`ALTER TABLE par_enf SET ttl = at`))
 	past := base.Add(-time.Hour).Format(time.RFC3339)
 	cl.batch(t,
 		sqlStep(fmt.Sprintf(`INSERT INTO par_col (id, at, code) VALUES (1, TIMESTAMP '%s', 'a'), (2, TIMESTAMP '%s', 'b')`, past, past)),
@@ -348,7 +341,7 @@ func TestTableTTLSameRowReplacedBase(t *testing.T) {
 	parallel(t)
 	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	_, _, control, cl := startTTLControlled(t, base)
-	cl.execDDL(t, sqlStep("CREATE TABLE rb (id INT64, at TIMESTAMP, trial_end TIMESTAMP, keep Nullable(INTERVAL) TTL (trial_end) SET INTERVAL '1 minute', PRIMARY KEY (id), TTL (at + keep))"))
+	cl.execDDL(t, sqlStep("CREATE TABLE rb (id INT64, at TIMESTAMP, trial_end TIMESTAMP, keep Nullable(INTERVAL) TTL (trial_end) SET 1m, PRIMARY KEY (id)) SET ttl = at + keep"))
 	cl.batch(t, sqlStep(fmt.Sprintf("INSERT INTO rb (id, at, trial_end, keep) VALUES (1, TIMESTAMP '%s', TIMESTAMP '%s', NULL)", base.Format(time.RFC3339), base.Add(15*time.Second).Format(time.RFC3339))))
 	setTTLClock(control, base.Add(15*time.Second))
 	if !procrunner.Until(consumePatience, func() bool {
@@ -369,15 +362,15 @@ func TestTableTTLSharedTargetReplacedByColumnTTL(t *testing.T) {
 	_, _, control, cl := startTTLControlled(t, base)
 	cl.execDDL(t,
 		sqlStep("CREATE TENANT TYPE ws_id AS STRING"),
-		sqlStep("CREATE TABLE plans (plan_code STRING, promo_end TIMESTAMP, history_for Nullable(INTERVAL) TTL (promo_end) SET INTERVAL '1 day', PRIMARY KEY (plan_code)) SHARED"),
-		sqlStep("CREATE TABLE usage_d (ws ws_id, id INT64, plan_code STRING, at TIMESTAMP, PRIMARY KEY (id), LINK plan (plan_code) TO plans, TTL (at + plan.history_for)) TENANT KEY (ws)"),
+		sqlStep("CREATE TABLE plans (plan_code STRING, promo_end TIMESTAMP, history_for Nullable(INTERVAL) TTL (promo_end) SET 1d, PRIMARY KEY (plan_code)) SHARED"),
+		sqlStep("CREATE TABLE usage_d (ws ws_id, id INT64, plan_code STRING, at TIMESTAMP, PRIMARY KEY (id), LINK plan (plan_code) TO plans) TENANT KEY (ws) SET ttl = at + plan.history_for"),
 	)
-	cl.batch(t, sqlStep(fmt.Sprintf("INSERT INTO plans (plan_code, promo_end, history_for) VALUES ('pro', TIMESTAMP '%s', INTERVAL '30 days')", base.Add(15*time.Second).Format(time.RFC3339))))
+	cl.batch(t, sqlStep(fmt.Sprintf("INSERT INTO plans (plan_code, promo_end, history_for) VALUES ('pro', TIMESTAMP '%s', 30d)", base.Add(15*time.Second).Format(time.RFC3339))))
 	tn := ofType("ws_id", "a")
 	cl.batchIn(t, tn, sqlStep(fmt.Sprintf("INSERT INTO usage_d (ws, id, plan_code, at) VALUES ('a', 1, 'pro', TIMESTAMP '%s')", base.Add(-48*time.Hour).Format(time.RFC3339))))
 	setTTLClock(control, base.Add(15*time.Second))
 	if !procrunner.Until(consumePatience, func() bool {
-		rows := queryOK(t, cl, "SELECT history_for = INTERVAL '1 day' FROM plans").GetRows()
+		rows := queryOK(t, cl, "SELECT history_for = 1d FROM plans").GetRows()
 		return len(rows) == 1 && rows[0].GetValues()[0].GetBoolValue()
 	}) {
 		t.Fatal("setup: plans.history_for was not replaced")
@@ -394,7 +387,7 @@ func TestTableTTLOverdueStartsWhilePaused(t *testing.T) {
 	parallel(t)
 	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	s, _, control, cl := startTTLControlled(t, base)
-	cl.execDDL(t, sqlStep("CREATE TABLE pz (id INT64, at TIMESTAMP, PRIMARY KEY (id), INDEX (at), TTL (at))"))
+	cl.execDDL(t, sqlStep("CREATE TABLE pz (id INT64, at TIMESTAMP, PRIMARY KEY (id), INDEX (at)) SET ttl = at"))
 	cl.batch(t, sqlStep(fmt.Sprintf("INSERT INTO pz (id, at) VALUES (1, TIMESTAMP '%s')", base.Add(15*time.Second).Format(time.RFC3339))))
 	if !procrunner.Until(consumePatience, func() bool { return len(queryOK(t, cl, "SELECT id FROM pz").GetRows()) == 1 }) {
 		t.Fatal("row missing")
@@ -410,7 +403,7 @@ func TestTableTTLGaugeOfDeletedRowWhilePaused(t *testing.T) {
 	parallel(t)
 	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	s, _, control, cl := startTTLControlled(t, base)
-	cl.execDDL(t, sqlStep("CREATE TABLE ses (id INT64, at TIMESTAMP, expires TIMESTAMP, raw Nullable(STRING) TTL (at + INTERVAL '1 hour') SET NULL, PRIMARY KEY (id), TTL (expires))"))
+	cl.execDDL(t, sqlStep("CREATE TABLE ses (id INT64, at TIMESTAMP, expires TIMESTAMP, raw Nullable(STRING) TTL (at + 1h) SET NULL, PRIMARY KEY (id)) SET ttl = expires"))
 	cl.batch(t, sqlStep(fmt.Sprintf("INSERT INTO ses (id, at, expires, raw) VALUES (1, TIMESTAMP '%s', TIMESTAMP '%s', 'a')", base.Format(time.RFC3339), base.Add(15*time.Second).Format(time.RFC3339))))
 	setTTLClock(control, base.Add(15*time.Second))
 	if !procrunner.Until(consumePatience, func() bool { return ttlMetricSum(t, s, "osmia_table_ttl_deleted_rows_total", "ses") >= 1 }) {
@@ -434,7 +427,7 @@ func TestTableTTLLinkedRowsExpire(t *testing.T) {
 			_, _, control, cl := startTTLControlled(t, base)
 			cl.execDDL(t,
 				sqlStep("CREATE TABLE tgt (id STRING, exp TIMESTAMP, PRIMARY KEY (id))"),
-				sqlStep("CREATE TABLE src (id STRING, tid STRING, PRIMARY KEY (id), LINK p (tid) TO tgt, TTL (p.exp))"))
+				sqlStep("CREATE TABLE src (id STRING, tid STRING, PRIMARY KEY (id), LINK p (tid) TO tgt) SET ttl = p.exp"))
 			exp := base.Add(24 * time.Hour).Format(time.RFC3339)
 			for from := 0; from < n; from += 1000 {
 				var a, b []string

@@ -666,8 +666,8 @@ func TestRestoreScheduleAndConsumerRecovery(t *testing.T) {
 	cl.execDDL(t,
 		sqlStep("CREATE STREAM ev_s (body STRING)"),
 		sqlStep("CREATE CONSUMER c_paused ON ev_s"),
-		sqlStep("CREATE SCHEDULE sc_active WITH (cron = '* * * * *')"),
-		sqlStep("CREATE SCHEDULE sc_paused WITH (cron = '* * * * *')"),
+		sqlStep("CREATE SCHEDULE sc_active SET cron = '* * * * *'"),
+		sqlStep("CREATE SCHEDULE sc_paused SET cron = '* * * * *'"),
 	)
 	controlled(t, cl, "PAUSE CONSUMER c_paused", true)
 	controlled(t, cl, "PAUSE SCHEDULE sc_paused", true)

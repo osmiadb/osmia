@@ -75,7 +75,7 @@ func unsettledScenario(send SendAxis, run func(t *testing.T, c combination)) sce
 // deferStep returns the DEFER of the receipt on the Consumer or the Queue
 // target, for the period of seconds, with the reason reason.
 func deferStep(target, receipt string, seconds int, reason string) *osmiav1.SqlStep {
-	return sqlStep("DEFER ON "+target+" $p1 DELAY INTERVAL '"+strconv.Itoa(seconds)+" seconds' REASON $p2", stringValue(receipt), stringValue(reason))
+	return sqlStep("DEFER ON "+target+" $p1 DELAY "+strconv.Itoa(seconds)+"s REASON $p2", stringValue(receipt), stringValue(reason))
 }
 
 // readOnlyIn returns the batch of the steps with the tenant ID tenant, with
@@ -111,7 +111,7 @@ func TestUnsettledEventsReadsTheStateOfEachEvent(t *testing.T) {
 	parallel(t)
 	runScenario(t, unsettledScenario(BatchOnly("the test reads with Query and read-only batches"), func(t *testing.T, c combination) {
 		cl, g, advance := dlqServer(t, c)
-		cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM jobs "+tenantEvents), sqlStep("CREATE CONSUMER w ON jobs WITH (ack_wait = '1 minute')"))
+		cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM jobs "+tenantEvents), sqlStep("CREATE CONSUMER w ON jobs SET ack_wait = 1m"))
 		var steps []*osmiav1.SqlStep
 		for _, typ := range []string{"inflight", "retry", "deferred", "acked", "termed"} {
 			steps = append(steps, sqlStep("EMIT INTO jobs (type, payload) VALUES ('"+typ+"', X'01')"))
@@ -151,7 +151,7 @@ func TestUnsettledEventsReadsTheStateOfEachEvent(t *testing.T) {
 		cl.checkUnsettledIn(t, "beta", "SELECT type FROM unsettled_events(w) WHERE _state <> 'PENDING' ORDER BY _due_at", []*osmiav1.Column{streamColumns[8]}, typeRows("retry", "deferred", "inflight"))
 		cl.checkUnsettledIn(t, "beta", "SELECT type FROM unsettled_events(w) WHERE _state IN ('PENDING', 'DEFERRED') ORDER BY _seq DESC", []*osmiav1.Column{streamColumns[8]}, typeRows("pending", "deferred"))
 		cl.checkUnsettledIn(t, "beta", "SELECT type FROM unsettled_events(w) WHERE has(ARRAY['INFLIGHT', 'PENDING'], _state) AND _seq > 0 ORDER BY _seq", []*osmiav1.Column{streamColumns[8]}, typeRows("inflight", "pending"))
-		cl.checkUnsettledIn(t, "beta", "SELECT type FROM unsettled_events(w) WHERE _due_at > _emitted_at + INTERVAL '15 seconds' ORDER BY _due_at DESC", []*osmiav1.Column{streamColumns[8]}, typeRows("inflight", "deferred"))
+		cl.checkUnsettledIn(t, "beta", "SELECT type FROM unsettled_events(w) WHERE _due_at > _emitted_at + 15s ORDER BY _due_at DESC", []*osmiav1.Column{streamColumns[8]}, typeRows("inflight", "deferred"))
 		cl.checkUnsettledIn(t, "beta", "SELECT type FROM unsettled_events(w) WHERE _state = 'PENDING' AND _state != 'PENDING'", []*osmiav1.Column{streamColumns[8]}, nil)
 	}))
 }
@@ -166,7 +166,7 @@ func TestUnsettledEventsKeepsTheRedrivenEventsOutOfTheStream(t *testing.T) {
 	parallel(t)
 	runScenario(t, unsettledScenario(BatchOnly("the test reads with Query and read-only batches"), func(t *testing.T, c combination) {
 		cl, g, advance := dlqServer(t, c)
-		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs WITH (ack_wait = '1 minute')"))
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs SET ack_wait = 1m"))
 		cl.emitIn(t, "", sqlStep("INSERT INTO dead_letters(w) (type, payload, _last_error) VALUES ('inserted', X'', 'imported')"))
 		cl.emitIn(t, "", emitStep("e1"), emitStep("e2"))
 		cs := g.consume(t, "w")
@@ -455,7 +455,7 @@ func TestUnsettledEventsPagination(t *testing.T) {
 	parallel(t)
 	runScenario(t, unsettledScenario(BatchOnly("the pages of a read-only batch and of a Query read the same events"), func(t *testing.T, c combination) {
 		cl, g, advance := dlqServer(t, c)
-		cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM jobs "+tenantEvents), sqlStep("CREATE CONSUMER w ON jobs WITH (ack_wait = '1 hour')"))
+		cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM jobs "+tenantEvents), sqlStep("CREATE CONSUMER w ON jobs SET ack_wait = 1h"))
 		var steps []*osmiav1.SqlStep
 		for i := 1; i <= 8; i++ {
 			key := "odd"
@@ -496,7 +496,7 @@ func TestUnsettledEventsPagination(t *testing.T) {
 			{"SELECT type FROM unsettled_events(w) WHERE _state = 'PENDING' ORDER BY _seq DESC", []string{"e8", "e7", "e6", "e5"}},
 			{"SELECT type FROM unsettled_events(w) WHERE _state != 'PENDING' ORDER BY _due_at", []string{"e3", "e4"}},
 			{"SELECT type FROM unsettled_events(w) WHERE _state IN ('RETRY_WAITING', 'DEFERRED') ORDER BY _due_at DESC", []string{"e4", "e3"}},
-			{"SELECT type FROM unsettled_events(w) WHERE _due_at > _emitted_at + INTERVAL '20 seconds' ORDER BY _due_at", []string{"e4"}},
+			{"SELECT type FROM unsettled_events(w) WHERE _due_at > _emitted_at + 20s ORDER BY _due_at", []string{"e4"}},
 			{"SELECT type FROM unsettled_events(w) WHERE _state != 'PENDING' ORDER BY _seq", []string{"e3", "e4"}},
 			{"SELECT type FROM unsettled_events(w) ORDER BY type DESC", []string{"e8", "e7", "e6", "e5", "e4", "e3"}},
 		} {
@@ -519,7 +519,7 @@ func TestUnsettledEventsPagesGoOnPastTheEventsThatWhereDrops(t *testing.T) {
 	parallel(t)
 	runScenario(t, unsettledScenario(BatchOnly("the pages of a read-only batch and of a Query read the same events"), func(t *testing.T, c combination) {
 		cl, g, advance := dlqServer(t, c)
-		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs WITH (ack_wait = '1 hour')"))
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs SET ack_wait = 1h"))
 		for i := 0; i < 150; i += 50 {
 			var steps []*osmiav1.SqlStep
 			for j := i + 1; j <= i+50; j++ {
@@ -570,7 +570,7 @@ func TestUnsettledEventsPaginationEndsAPageAt64MiBOfEvents(t *testing.T) {
 		large:  true,
 		run: func(t *testing.T, c combination) {
 			cl, g, _ := dlqServer(t, c)
-			cl.execDDL(t, sqlStep("CREATE STREAM big (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON big WITH (max_inflight = 100, ack_wait = '1 hour')"))
+			cl.execDDL(t, sqlStep("CREATE STREAM big (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON big SET max_delivering = 100, ack_wait = 1h"))
 			const headerBytes = 16 << 10
 			hdrExpr := "(" + sqlRepeatQuery('v', headerBytes-1) + ")"
 			payExpr := "CAST((" + sqlRepeatQuery('p', 1<<20-headerBytes-64) + ") AS BYTES)"
@@ -658,8 +658,8 @@ func TestUnsettledEventsExtendPreservesDeliveredAtForQueueAndSchedule(t *testing
 	runScenario(t, unsettledScenario(BatchOnly("the test reads with Query and read-only batches"), func(t *testing.T, c combination) {
 		cl, g, advance := dlqServer(t, c)
 		cl.execDDL(t,
-			sqlStep("CREATE QUEUE tasks (type Nullable(STRING), payload Nullable(BYTES)) WITH (ack_wait = '1 minute')"),
-			sqlStep("CREATE SCHEDULE billing WITH (cron = '0 9 * * *', max_inflight = 2, max_deliver = 2, ack_wait = '1 minute')"),
+			sqlStep("CREATE QUEUE tasks (type Nullable(STRING), payload Nullable(BYTES)) SET ack_wait = 1m"),
+			sqlStep("CREATE SCHEDULE billing SET cron = '0 9 * * *', max_delivering = 2, max_deliver = 2, ack_wait = 1m"),
 		)
 		cl.emitIn(t, "", sqlStep("EMIT INTO tasks (type, payload) VALUES ('q1', X'01')"), sqlStep("TRIGGER SCHEDULE billing"))
 		qcs := g.consume(t, "tasks")

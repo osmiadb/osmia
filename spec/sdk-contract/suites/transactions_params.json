@@ -4587,7 +4587,7 @@
                   "execute_catalog_tx": {
                     "statements": [
                       {
-                        "sql": "CREATE TOKEN sc_tp_tok WITH (role = 'admin', sha256 = '6ff7dcdc96637a7a820cd53068cd2c2d84dee206e540e4de5dc6958829f0edbc')"
+                        "sql": "CREATE TOKEN sc_tp_tok SET role = 'admin', sha256 = '6ff7dcdc96637a7a820cd53068cd2c2d84dee206e540e4de5dc6958829f0edbc'"
                       }
                     ]
                   }
@@ -4612,7 +4612,7 @@
                   "execute_catalog_tx": {
                     "statements": [
                       {
-                        "sql": "CREATE TOKEN sc_tp_tok WITH (role = 'admin', sha256 = '6ff7dcdc96637a7a820cd53068cd2c2d84dee206e540e4de5dc6958829f0edbc')"
+                        "sql": "CREATE TOKEN sc_tp_tok SET role = 'admin', sha256 = '6ff7dcdc96637a7a820cd53068cd2c2d84dee206e540e4de5dc6958829f0edbc'"
                       }
                     ]
                   }
@@ -4646,7 +4646,7 @@
               "execute_catalog_tx": {
                 "statements": [
                   {
-                    "sql": "CREATE TOKEN sc_tp_tok WITH (role = 'admin', sha256 = '6ff7dcdc96637a7a820cd53068cd2c2d84dee206e540e4de5dc6958829f0edbc')"
+                    "sql": "CREATE TOKEN sc_tp_tok SET role = 'admin', sha256 = '6ff7dcdc96637a7a820cd53068cd2c2d84dee206e540e4de5dc6958829f0edbc'"
                   }
                 ]
               }
@@ -4670,7 +4670,7 @@
               "execute_catalog_tx": {
                 "statements": [
                   {
-                    "sql": "CREATE TOKEN sc_tp_tok WITH (role = 'admin', sha256 = '6ff7dcdc96637a7a820cd53068cd2c2d84dee206e540e4de5dc6958829f0edbc')"
+                    "sql": "CREATE TOKEN sc_tp_tok SET role = 'admin', sha256 = '6ff7dcdc96637a7a820cd53068cd2c2d84dee206e540e4de5dc6958829f0edbc'"
                   }
                 ]
               }
@@ -4693,7 +4693,7 @@
           "kind": "ExecuteCatalogTx",
           "steps": [
             {
-              "sql": "CREATE TOKEN sc_tp_tok WITH (role = 'admin', sha256 = '6ff7dcdc96637a7a820cd53068cd2c2d84dee206e540e4de5dc6958829f0edbc')"
+              "sql": "CREATE TOKEN sc_tp_tok SET role = 'admin', sha256 = '6ff7dcdc96637a7a820cd53068cd2c2d84dee206e540e4de5dc6958829f0edbc'"
             }
           ]
         },

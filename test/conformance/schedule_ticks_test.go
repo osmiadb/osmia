@@ -88,12 +88,12 @@ func TestScheduleTicksTriggerAddsATick(t *testing.T) {
 		send:   BatchOnly("RETURNING reads _seq, which an interactive transaction cannot read; TestScheduleTicksReturningOfTheCommit sends the interactive transactions"),
 		run: func(t *testing.T, c combination) {
 			cl := newClient(t, startIn(t, c.configuration), c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE SCHEDULE s WITH (cron = '0 9 * * *')"))
+			cl.execDDL(t, sqlStep("CREATE SCHEDULE s SET cron = '0 9 * * *'"))
 
 			res := cl.emitIn(t, "",
 				sqlStep("TRIGGER SCHEDULE s RETURNING _seq, _emitted_at = _visible_at AND _scheduled_at = _emitted_at AS at_commit, _trigger, _ordering_key, _name, _headers, _caused_by, _event_id IS NOT NULL AS has_id"),
 				sqlStep("TRIGGER SCHEDULE s AT TIMESTAMP '2026-03-31 18:00:00Z' RETURNING _seq, _scheduled_at, _trigger, _visible_at = _emitted_at AS visible"),
-				sqlStep("TRIGGER SCHEDULE s AT TIMESTAMP '9999-01-01 00:00:00Z' RETURNING _scheduled_at, _visible_at <= NOW() + INTERVAL '1 hour' AS visible"),
+				sqlStep("TRIGGER SCHEDULE s AT TIMESTAMP '9999-01-01 00:00:00Z' RETURNING _scheduled_at, _visible_at <= NOW() + 1h AS visible"),
 			)
 			counted(t, "the TRIGGER SCHEDULEs", res, 1, 1, 1)
 			checkResult(t, "TRIGGER SCHEDULE without AT", res[0], []*osmiav1.Column{
@@ -148,7 +148,7 @@ func TestScheduleTicksReturningOfTheCommit(t *testing.T) {
 	parallel(t)
 	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		cl := newClient(t, startIn(t, c.configuration), c.entryPoint)
-		cl.execDDL(t, sqlStep("CREATE SCHEDULE s WITH (cron = '0 9 * * *')"))
+		cl.execDDL(t, sqlStep("CREATE SCHEDULE s SET cron = '0 9 * * *'"))
 		committed := []string{"_seq", "_emitted_at", "_visible_at", "_caused_by", "_scheduled_at", "*", "_trigger, _seq"}
 
 		for _, item := range committed {
@@ -200,7 +200,7 @@ func TestScheduleTicksReturningOfTheCommit(t *testing.T) {
 	}))
 }
 
-// The workers of a Schedule share its ticks, at most max_inflight at a
+// The workers of a Schedule share its ticks, at most max_delivering at a
 // time. A delivery of a tick has its scheduled time and its trigger, and no
 // columns, values, headers, or causes. ACK completes a tick, NAK and DEFER
 // deliver it again, Extend extends its delivery, and TERM and the last
@@ -212,12 +212,12 @@ func TestScheduleTicksAreConsumedAndSettled(t *testing.T) {
 	parallel(t)
 	runScenario(t, scheduleTicksScenario(func(t *testing.T, c combination) {
 		_, cl, g, advance := dlqOpsServer(t, c)
-		cl.execDDL(t, sqlStep("CREATE SCHEDULE billing WITH (cron = '0 9 * * *', max_inflight = 2, max_deliver = 2, ack_wait = '10 seconds', retry_delay_min = '1 millisecond', retry_delay_max = '1 millisecond')"))
+		cl.execDDL(t, sqlStep("CREATE SCHEDULE billing SET cron = '0 9 * * *', max_delivering = 2, max_deliver = 2, ack_wait = 10s, retry_delay_min = 1ms, retry_delay_max = 1ms"))
 		future := time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
 		cl.emitIn(t, "", sqlStep("TRIGGER SCHEDULE billing"), sqlStep("TRIGGER SCHEDULE billing AT TIMESTAMP '9999-01-01 00:00:00Z'"), sqlStep("TRIGGER SCHEDULE billing"))
 
 		// Each worker takes one credit first, so that each gets one tick of
-		// max_inflight whatever the order in which the credits come.
+		// max_delivering whatever the order in which the credits come.
 		w1, w2 := g.consume(t, "billing"), g.consume(t, "billing")
 		w1.credit(t, 1)
 		first := w1.take(t, 1)
@@ -329,15 +329,15 @@ func waitRows(t *testing.T, cl *client, sql string, columns []*osmiav1.Column, w
 	cl.checkQueryIn(t, "", sql, columns, want, true)
 }
 
-// A Schedule takes TRIGGER SCHEDULE up to its max_size: the tick over it
+// A Schedule takes TRIGGER SCHEDULE up to its max_bytes: the tick over it
 // fails with BUFFER_FULL, which names the Schedule. The DLQ does not count
-// in max_size, and a REDRIVE that the Schedule has no room for fails with
+// in max_bytes, and a REDRIVE that the Schedule has no room for fails with
 // BUFFER_FULL too.
 func TestScheduleTicksStayWithinMaxSize(t *testing.T) {
 	parallel(t)
 	sc := scheduleTicksScenario(func(t *testing.T, c combination) {
 		_, cl, g, _ := dlqOpsServer(t, c)
-		cl.execDDL(t, sqlStep("CREATE SCHEDULE s WITH (cron = '0 9 * * *', max_size = '1 MiB')"))
+		cl.execDDL(t, sqlStep("CREATE SCHEDULE s SET cron = '0 9 * * *', max_bytes = 1MiB"))
 		full := failure{code: connect.CodeResourceExhausted, reason: "BUFFER_FULL", metadata: map[string]string{"objectType": "SCHEDULE", "objectName": "public.s"}}
 		var n int
 		for {
@@ -347,17 +347,17 @@ func TestScheduleTicksStayWithinMaxSize(t *testing.T) {
 			}
 			got := cl.executeTx(t, inTenant("", steps...))
 			if got.code != 0 {
-				failsWithMeta(t, "a TRIGGER SCHEDULE over max_size", got, full)
+				failsWithMeta(t, "a TRIGGER SCHEDULE over max_bytes", got, full)
 				break
 			}
 			if n += len(steps); n > 64<<10 {
-				t.Fatalf("s took %d ticks of a max_size of 1 MiB, want BUFFER_FULL before", n)
+				t.Fatalf("s took %d ticks of a max_bytes of 1 MiB, want BUFFER_FULL before", n)
 			}
 		}
 		for {
 			got := cl.executeTx(t, inTenant("", sqlStep("TRIGGER SCHEDULE s")))
 			if got.code != 0 {
-				failsWithMeta(t, "a TRIGGER SCHEDULE over max_size", got, full)
+				failsWithMeta(t, "a TRIGGER SCHEDULE over max_bytes", got, full)
 				break
 			}
 		}
@@ -365,7 +365,7 @@ func TestScheduleTicksStayWithinMaxSize(t *testing.T) {
 		cs.credit(t, 1)
 		g.settleOK(t, termAction(cs.next(t).GetReceipt(), ""))
 		cl.emitIn(t, "", sqlStep("TRIGGER SCHEDULE s"))
-		failsWithMeta(t, "a REDRIVE over max_size", cl.executeTx(t, inTenant("", sqlStep("REDRIVE FROM dead_letters(s)"))), full)
+		failsWithMeta(t, "a REDRIVE over max_bytes", cl.executeTx(t, inTenant("", sqlStep("REDRIVE FROM dead_letters(s)"))), full)
 		g.checkQueryIn(t, "", "SELECT count(*) AS n FROM dead_letters(s)", []*osmiav1.Column{{Name: "n", Type: "INT64"}}, []*osmiav1.Row{values(int64Value(1))}, true)
 	})
 	sc.large = true
@@ -382,7 +382,7 @@ func TestScheduleTicksRefuseWhatAScheduleDoesNotTake(t *testing.T) {
 	parallel(t)
 	runScenario(t, scheduleTicksScenario(func(t *testing.T, c combination) {
 		cl := newClient(t, startIn(t, c.configuration), c.entryPoint)
-		cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE SCHEDULE s WITH (cron = '0 9 * * *')"))
+		cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE SCHEDULE s SET cron = '0 9 * * *'"))
 		cl.emitIn(t, "", sqlStep("TRIGGER SCHEDULE s"))
 		cs := cl.consume(t, "s")
 		cs.credit(t, 1)
@@ -450,7 +450,7 @@ func TestScheduleTicksEndWithDropSchedule(t *testing.T) {
 	parallel(t)
 	runScenario(t, scheduleTicksScenario(func(t *testing.T, c combination) {
 		s, cl, g, _ := dlqOpsServer(t, c)
-		cl.execDDL(t, sqlStep("CREATE SCHEMA ops"), sqlStep("CREATE SCHEDULE ops.s WITH (cron = '0 9 * * *', max_inflight = 3)"))
+		cl.execDDL(t, sqlStep("CREATE SCHEMA ops"), sqlStep("CREATE SCHEDULE ops.s SET cron = '0 9 * * *', max_delivering = 3"))
 		cl.emitIn(t, "", sqlStep("TRIGGER SCHEDULE ops.s"), sqlStep("TRIGGER SCHEDULE ops.s"), sqlStep("TRIGGER SCHEDULE ops.s"))
 		cs := g.consume(t, "ops.s")
 		cs.credit(t, 3)
@@ -466,7 +466,7 @@ func TestScheduleTicksEndWithDropSchedule(t *testing.T) {
 		cl.execDDL(t, sqlStep("DROP SCHEMA ops CASCADE"))
 		wantError(t, "Consume of ops.s after DROP SCHEMA CASCADE", outcomeOf(t, "Consume", nil, cs.end(t)),
 			connect.CodeNotFound, "OBJECT_NOT_FOUND", map[string]string{"objectType": "SCHEDULE", "objectName": "ops.s"})
-		cl.execDDL(t, sqlStep("CREATE SCHEMA ops"), sqlStep("CREATE SCHEDULE ops.s WITH (cron = '0 9 * * *')"))
+		cl.execDDL(t, sqlStep("CREATE SCHEMA ops"), sqlStep("CREATE SCHEDULE ops.s SET cron = '0 9 * * *'"))
 		g.checkQueryIn(t, "", "SELECT count(*) AS n FROM unsettled_events(ops.s)", []*osmiav1.Column{{Name: "n", Type: "INT64"}}, []*osmiav1.Row{values(int64Value(0))}, true)
 		g.checkQueryIn(t, "", "SELECT count(*) AS n FROM dead_letters(ops.s)", []*osmiav1.Column{{Name: "n", Type: "INT64"}}, []*osmiav1.Row{values(int64Value(0))}, true)
 

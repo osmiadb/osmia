@@ -235,7 +235,7 @@ func TestStorageStreamErasesPurgedAndDroppedDataWithinLimit(t *testing.T) {
 		sqlStep("CREATE QUEUE q_trunc (ws tk_string, body STRING) TENANT KEY (ws)"),
 		sqlStep("CREATE STREAM s_drop (body STRING)"),
 		sqlStep("CREATE QUEUE q_drop (body STRING)"),
-		sqlStep("CREATE STREAM s_dlq (ws tk_string, body STRING) TENANT KEY (ws) WITH (max_age = '5 seconds')"),
+		sqlStep("CREATE STREAM s_dlq (ws tk_string, body STRING) TENANT KEY (ws) SET max_age = 5s"),
 		sqlStep("CREATE CONSUMER c_dlq ON s_dlq"),
 	)
 	same := findSameShardTenants(t, r, 4)

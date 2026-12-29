@@ -80,11 +80,10 @@ func TestTableTTLRowColumnSameRowIdempotenceAndMetrics(t *testing.T) {
 		sqlStep(`CREATE TABLE sessions (
 			id INT64,
 			expires_at TIMESTAMP,
-			note STRING TTL (expires_at - INTERVAL '10 seconds') SET '',
+			note STRING TTL (expires_at - 10s) SET '',
 			PRIMARY KEY (id),
-			INDEX (expires_at),
-			TTL (expires_at)
-		)`),
+			INDEX (expires_at)
+		) SET ttl = expires_at`),
 		sqlStep(`CREATE TABLE masks (
 			id INT64,
 			a_exp TIMESTAMP,
@@ -95,9 +94,9 @@ func TestTableTTLRowColumnSameRowIdempotenceAndMetrics(t *testing.T) {
 			PRIMARY KEY (id),
 			CHECK (a = b)
 		)`),
-		// DROP TTL no-op on table without TTL succeeds.
+		// SET ttl = NULL no-op on table without TTL succeeds.
 		sqlStep(`CREATE TABLE plain_t (id INT64, PRIMARY KEY (id))`),
-		sqlStep(`ALTER TABLE plain_t DROP TTL`),
+		sqlStep(`ALTER TABLE plain_t SET ttl = NULL`),
 	)
 
 	// Row 1: expires_at = base+25s (column TTL expires at base+15s, row TTL at base+25s).
@@ -208,9 +207,8 @@ func TestTableTTLSkipReasonsAndWarnLog(t *testing.T) {
 			id INT64,
 			at TIMESTAMP,
 			days INT64,
-			PRIMARY KEY (id),
-			TTL (at + CASE WHEN days > 0 THEN INTERVAL '1000 days' ELSE INTERVAL '0 seconds' END)
-		)`),
+			PRIMARY KEY (id)
+		) SET ttl = at + CASE WHEN days > 0 THEN 1000d ELSE 0s END`),
 		sqlStep(`CREATE TABLE skip_check (
 			id INT64,
 			at TIMESTAMP,

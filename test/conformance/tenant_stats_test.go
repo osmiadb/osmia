@@ -46,16 +46,16 @@ func TestTenantStatsAuthModesAndAll14Columns(t *testing.T) {
 		"CREATE TENANT TYPE ts.org_id AS STRING",
 		"CREATE TABLE ts.items (org ts.org_id, id INT64, note STRING, PRIMARY KEY (id)) TENANT KEY (org)",
 		"CREATE STREAM ts.ev (org ts.org_id, kind STRING) TENANT KEY (org)",
-		"CREATE CONSUMER ts.ev_c ON ts.ev WITH (max_deliver = 3, ack_wait = '1 second', retry_delay_min = '1 millisecond', retry_delay_max = '1 millisecond')",
-		"CREATE QUEUE ts.jobs (org ts.org_id, kind STRING) TENANT KEY (org) WITH (max_deliver = 3, ack_wait = '1 second')",
+		"CREATE CONSUMER ts.ev_c ON ts.ev SET max_deliver = 3, ack_wait = 1s, retry_delay_min = 1ms, retry_delay_max = 1ms",
+		"CREATE QUEUE ts.jobs (org ts.org_id, kind STRING) TENANT KEY (org) SET max_deliver = 3, ack_wait = 1s",
 		"CREATE STREAM ts.global_ev (kind STRING)",
-		"CREATE SCHEDULE ts.tick WITH (cron = '* * * * *', time_zone = 'UTC', max_deliver = 2)",
+		"CREATE SCHEDULE ts.tick SET cron = '* * * * *', time_zone = 'UTC', max_deliver = 2",
 	))
 
 	key, jwk := makeSigningJWK("ts-kid")
 	jwksSrv := startJWKSServer(t, false, mustEncodeJWKS(t, jwk))
 	assertOK(t, "create tenant-bound issuer", execCatalogErr(t, e.admin,
-		fmt.Sprintf("CREATE TOKEN ISSUER ts_iss FOR 'https://ts.example.invalid' WITH (jwks_url = '%s', audience = 'osmia', roles = ARRAY['admin'], tenant_type = 'ts.org_id', tenant_claim = 'tenant_id')", jwksSrv.URL())))
+		fmt.Sprintf("CREATE TOKEN ISSUER ts_iss FOR 'https://ts.example.invalid' SET jwks_url = '%s', audience = 'osmia', roles = ARRAY['admin'], tenant_type = 'ts.org_id', tenant_claim = 'tenant_id'", jwksSrv.URL())))
 	boundJWT := mustSignJWT(t, key, "ES256", "ts-kid", map[string]any{
 		"iss":       "https://ts.example.invalid",
 		"aud":       "osmia",
@@ -137,8 +137,8 @@ func TestTenantStatsAuthModesAndAll14Columns(t *testing.T) {
 	ev := cs.take(t, 4)
 	for i, stmt := range []string{
 		fmt.Sprintf("ACK ON ts.ev_c '%s'", ev[0].GetReceipt()),
-		fmt.Sprintf("NAK ON ts.ev_c '%s' DELAY INTERVAL '0 seconds'", ev[1].GetReceipt()),
-		fmt.Sprintf("DEFER ON ts.ev_c '%s' DELAY INTERVAL '60 seconds'", ev[2].GetReceipt()),
+		fmt.Sprintf("NAK ON ts.ev_c '%s' DELAY 0s", ev[1].GetReceipt()),
+		fmt.Sprintf("DEFER ON ts.ev_c '%s' DELAY 60s", ev[2].GetReceipt()),
 		fmt.Sprintf("TERM ON ts.ev_c '%s'", ev[3].GetReceipt()),
 	} {
 		if _, err := e.admin.db.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{
@@ -328,7 +328,7 @@ func TestTenantStatsPurgeNonRevivalAutoScheduleAndRestartRetention(t *testing.T)
 	cl.execDDL(t,
 		sqlStep("CREATE TENANT TYPE pt AS STRING"),
 		sqlStep("CREATE TABLE pt_items (tn pt, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),
-		sqlStep("CREATE SCHEDULE auto_tick WITH (cron = '* * * * *', time_zone = 'UTC', max_deliver = 2)"),
+		sqlStep("CREATE SCHEDULE auto_tick SET cron = '* * * * *', time_zone = 'UTC', max_deliver = 2"),
 	)
 	tkPurge := &osmiav1.TenantKey{Type: "public.pt", Id: "gone"}
 	tkKeep := &osmiav1.TenantKey{Type: "public.pt", Id: "keep"}

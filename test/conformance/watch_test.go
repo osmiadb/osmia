@@ -233,9 +233,9 @@ func TestWatchAuthRevokeFenceAndDropAndSigtermDrain(t *testing.T) {
 					sqlStep("CREATE ROLE r_fence"),
 					sqlStep("GRANT ANY TENANT ON TENANT TYPE tk_string TO r_fence"),
 					sqlStep("GRANT SELECT ON TABLE public.items TO r_fence"),
-					sqlStep("CREATE TOKEN rev_tok WITH (role = 'r_rev', sha256 = '" + revHex + "')"),
-					sqlStep("CREATE TOKEN drop_tok WITH (role = 'r_drop', sha256 = '" + dropHex + "')"),
-					sqlStep("CREATE TOKEN fence_tok WITH (role = 'r_fence', sha256 = '" + fHex + "')"),
+					sqlStep("CREATE TOKEN rev_tok SET role = 'r_rev', sha256 = '" + revHex + "'"),
+					sqlStep("CREATE TOKEN drop_tok SET role = 'r_drop', sha256 = '" + dropHex + "'"),
+					sqlStep("CREATE TOKEN fence_tok SET role = 'r_fence', sha256 = '" + fHex + "'"),
 				},
 			})
 			if err != nil {
@@ -376,9 +376,9 @@ func TestWatchJWTEvictionOnAlterDropAndExpiry(t *testing.T) {
 					sqlStep("CREATE TABLE items (id INT64, PRIMARY KEY (id))"),
 					sqlStep("CREATE ROLE r_jwt"),
 					sqlStep("GRANT SELECT ON TABLE public.items TO r_jwt"),
-					sqlStep("CREATE TOKEN ISSUER w_alt FOR 'https://w-alt.example' WITH (jwks_url = '" + jwksSrv.URL() + "', audience = 'osmia', roles = ARRAY['r_jwt'])"),
-					sqlStep("CREATE TOKEN ISSUER w_drop FOR 'https://w-drop.example' WITH (jwks_url = '" + jwksSrv.URL() + "', audience = 'osmia', roles = ARRAY['r_jwt'])"),
-					sqlStep("CREATE TOKEN ISSUER w_exp FOR 'https://w-exp.example' WITH (jwks_url = '" + jwksSrv.URL() + "', audience = 'osmia', roles = ARRAY['r_jwt'])"),
+					sqlStep("CREATE TOKEN ISSUER w_alt FOR 'https://w-alt.example' SET jwks_url = '" + jwksSrv.URL() + "', audience = 'osmia', roles = ARRAY['r_jwt']"),
+					sqlStep("CREATE TOKEN ISSUER w_drop FOR 'https://w-drop.example' SET jwks_url = '" + jwksSrv.URL() + "', audience = 'osmia', roles = ARRAY['r_jwt']"),
+					sqlStep("CREATE TOKEN ISSUER w_exp FOR 'https://w-exp.example' SET jwks_url = '" + jwksSrv.URL() + "', audience = 'osmia', roles = ARRAY['r_jwt']"),
 				},
 			}); err != nil {
 				t.Fatalf("setup ExecuteCatalogTx: %v", err)
@@ -402,7 +402,7 @@ func TestWatchJWTEvictionOnAlterDropAndExpiry(t *testing.T) {
 
 			if _, err := admin.db.ExecuteCatalogTx(t.Context(), &osmiav1.ExecuteCatalogTxRequest{
 				Statements: []*osmiav1.SqlStep{
-					sqlStep("ALTER TOKEN ISSUER w_alt SET (audience = 'osmia-v2')"),
+					sqlStep("ALTER TOKEN ISSUER w_alt SET audience = 'osmia-v2'"),
 					sqlStep("DROP TOKEN ISSUER w_drop"),
 				},
 			}); err != nil {

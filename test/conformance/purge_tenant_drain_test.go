@@ -63,7 +63,7 @@ func TestPurgeTenantChecksTheEventsThatAreNotFinished(t *testing.T) {
 			cl.emitIn(t, "acme",
 				sqlStep("EMIT INTO jobs (type) VALUES ('p1'), ('p2')"),
 				sqlStep("INSERT INTO dead_letters(w) (type) VALUES ('d1')"),
-				sqlStep("EMIT INTO events (type) VALUES ('s1') VISIBLE AFTER INTERVAL '1 hour'"),
+				sqlStep("EMIT INTO events (type) VALUES ('s1') VISIBLE AFTER 1h"),
 				sqlStep("EMIT ASYNC INTO inbox (n) VALUES (1), (2), (3)"),
 			)
 			truncateJobs, truncateEvents := sqlStep("TRUNCATE QUEUE jobs"), sqlStep("TRUNCATE STREAM events")
@@ -73,9 +73,9 @@ func TestPurgeTenantChecksTheEventsThatAreNotFinished(t *testing.T) {
 			notDrained(t, "PURGE TENANT after TRUNCATE QUEUE and TRUNCATE STREAM", purge("acme", truncateJobs, truncateEvents), "outbox", 3)
 			notDrained(t, "PURGE TENANT after an EMIT of the same transaction", purge("acme", sqlStep("PURGE TENANT FORCE"), sqlStep("EMIT INTO jobs (type) VALUES ('p3')")), "pending", 1)
 			notDrained(t, "PURGE TENANT after an INSERT INTO dead_letters() of the same transaction", purge("acme", sqlStep("PURGE TENANT FORCE"), sqlStep("INSERT INTO dead_letters(w) (type) VALUES ('d2')")), "dlq", 1)
-			notDrained(t, "PURGE TENANT after a scheduled EMIT of the same transaction", purge("acme", sqlStep("PURGE TENANT FORCE"), sqlStep("EMIT INTO jobs (type) VALUES ('s2') VISIBLE AFTER INTERVAL '1 hour'")), "scheduled", 1)
+			notDrained(t, "PURGE TENANT after a scheduled EMIT of the same transaction", purge("acme", sqlStep("PURGE TENANT FORCE"), sqlStep("EMIT INTO jobs (type) VALUES ('s2') VISIBLE AFTER 1h")), "scheduled", 1)
 			notDrained(t, "PURGE TENANT after an EMIT ASYNC INTO of the same transaction", purge("acme", sqlStep("PURGE TENANT FORCE"), sqlStep("EMIT ASYNC INTO inbox (n) VALUES (4)")), "outbox", 1)
-			notDrained(t, "PURGE TENANT after an EMIT VISIBLE AT of the same transaction", purge("acme", sqlStep("PURGE TENANT FORCE"), sqlStep("EMIT INTO jobs (type) VALUES ('s3') VISIBLE AT NOW() + INTERVAL '1 hour'")), "scheduled", 1)
+			notDrained(t, "PURGE TENANT after an EMIT VISIBLE AT of the same transaction", purge("acme", sqlStep("PURGE TENANT FORCE"), sqlStep("EMIT INTO jobs (type) VALUES ('s3') VISIBLE AT NOW() + 1h")), "scheduled", 1)
 			notDrained(t, "PURGE TENANT after the failures", purge("acme"), "pending", 2)
 
 			cl.emitIn(t, "acme", sqlStep("PURGE TENANT FORCE"), sqlStep("EMIT ASYNC INTO inbox (n) VALUES (5)"))
@@ -120,7 +120,7 @@ func TestPurgeTenantFailsInADryRunAndAtTheStatement(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, drainTargets...)
-			cl.emitIn(t, "acme", sqlStep("EMIT INTO events (type) VALUES ('s1') VISIBLE AFTER INTERVAL '1 hour'"))
+			cl.emitIn(t, "acme", sqlStep("EMIT INTO events (type) VALUES ('s1') VISIBLE AFTER 1h"))
 			res, err := cl.rawTx(t.Context(), &osmiav1.ExecuteTxRequest{Tenant: tenantKey("acme"), DryRun: true, Steps: []*osmiav1.SqlStep{sqlStep("PURGE TENANT")}})
 			notDrained(t, "a dry run of PURGE TENANT", record(t, "ExecuteTx", res, err), "scheduled", 1)
 			res, err = cl.rawTx(t.Context(), &osmiav1.ExecuteTxRequest{Tenant: tenantKey("acme"), DryRun: true, Steps: []*osmiav1.SqlStep{sqlStep("PURGE TENANT FORCE"), sqlStep("PURGE TENANT")}})
@@ -157,12 +157,12 @@ func TestPurgeTenantInADryRunCountsTheStatementsBeforeIt(t *testing.T) {
 				res, err := cl.rawTx(t.Context(), &osmiav1.ExecuteTxRequest{Tenant: tenantKey("acme"), DryRun: true, Steps: append(steps, sqlStep("PURGE TENANT"))})
 				notDrained(t, what, record(t, "ExecuteTx", res, err), category, count)
 			}
-			later := sqlStep("EMIT INTO jobs (type) VALUES ('s') VISIBLE AT NOW() + INTERVAL '1 hour'")
+			later := sqlStep("EMIT INTO jobs (type) VALUES ('s') VISIBLE AT NOW() + 1h")
 			dryRun("a dry run of an EMIT VISIBLE AT a later time and PURGE TENANT", "scheduled", 1, later)
 			dryRun("a dry run of an EMIT VISIBLE AT a later time, PURGE TENANT FORCE, an EMIT, and PURGE TENANT", "pending", 1,
 				later, sqlStep("PURGE TENANT FORCE"), sqlStep("EMIT INTO jobs (type) VALUES ('p1')"))
 			dryRun("a dry run of a SEEK, PURGE TENANT FORCE, an EMIT, and PURGE TENANT", "pending", 1,
-				sqlStep("SEEK CONSUMER w TO TIMESTAMP NOW() - INTERVAL '1 hour'"), sqlStep("PURGE TENANT FORCE"), sqlStep("EMIT INTO jobs (type) VALUES ('p1')"))
+				sqlStep("SEEK CONSUMER w TO TIMESTAMP NOW() - 1h"), sqlStep("PURGE TENANT FORCE"), sqlStep("EMIT INTO jobs (type) VALUES ('p1')"))
 
 			cl.emitIn(t, "acme", sqlStep("EMIT INTO jobs (type) VALUES ('r1')"))
 			worker := newClient(t, s, entryGRPC)

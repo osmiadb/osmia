@@ -66,7 +66,7 @@ func TestTakeoverRefusedStartAndTokensEndToEnd(t *testing.T) {
 	cl.execDDL(t,
 		sqlStep("CREATE TABLE tk_t (id INT64, v STRING, PRIMARY KEY (id))"),
 		sqlStep("CREATE STREAM tk_s (id INT64)"),
-		sqlStep("CREATE CONSUMER tk_c ON tk_s WITH (ack_wait = '1 hour')"),
+		sqlStep("CREATE CONSUMER tk_c ON tk_s SET ack_wait = 1h"),
 	)
 	cl.batch(t,
 		sqlStep("INSERT INTO tk_t (id, v) VALUES (1, 'before'), (2, 'two'), (3, 'three')"),

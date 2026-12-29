@@ -2813,7 +2813,7 @@
               "sql": "CREATE STREAM sc_tt_nomc.events (id sc_tt_nomc.order_id, qty INT64)"
             },
             {
-              "sql": "CREATE CONSUMER sc_tt_nomc.w ON sc_tt_nomc.events WITH (ack_wait = '30 seconds', max_deliver = 5)"
+              "sql": "CREATE CONSUMER sc_tt_nomc.w ON sc_tt_nomc.events SET ack_wait = 30s, max_deliver = 5"
             }
           ],
           "seed_batches": [
@@ -3623,7 +3623,7 @@
               "sql": "CREATE STREAM sc_tt_addcol.ev (order_id STRING, amount INT64)"
             },
             {
-              "sql": "CREATE CONSUMER sc_tt_addcol.w ON sc_tt_addcol.ev WITH (ack_wait = '30 seconds', max_deliver = 5)"
+              "sql": "CREATE CONSUMER sc_tt_addcol.w ON sc_tt_addcol.ev SET ack_wait = 30s, max_deliver = 5"
             }
           ]
         }
@@ -5146,7 +5146,7 @@
             "procedure": "RPC_PROCEDURE_QUERY",
             "request": {
               "query": {
-                "sql": "SELECT ((SELECT at FROM sc_tt_clk.marks WHERE id = 2) - (SELECT at FROM sc_tt_clk.marks WHERE id = 1)) = INTERVAL '0 seconds' AS frozen, ((SELECT at FROM sc_tt_clk.marks WHERE id = 3) - (SELECT at FROM sc_tt_clk.marks WHERE id = 1)) = INTERVAL '10 seconds' AS advanced"
+                "sql": "SELECT ((SELECT at FROM sc_tt_clk.marks WHERE id = 2) - (SELECT at FROM sc_tt_clk.marks WHERE id = 1)) = 0s AS frozen, ((SELECT at FROM sc_tt_clk.marks WHERE id = 3) - (SELECT at FROM sc_tt_clk.marks WHERE id = 1)) = 10s AS advanced"
               }
             },
             "expect_frames": [
@@ -5247,7 +5247,7 @@
             "client_id": "client_1",
             "steps": [
               {
-                "sql": "SELECT ((SELECT at FROM sc_tt_clk.marks WHERE id = 2) - (SELECT at FROM sc_tt_clk.marks WHERE id = 1)) = INTERVAL '0 seconds' AS frozen, ((SELECT at FROM sc_tt_clk.marks WHERE id = 3) - (SELECT at FROM sc_tt_clk.marks WHERE id = 1)) = INTERVAL '10 seconds' AS advanced"
+                "sql": "SELECT ((SELECT at FROM sc_tt_clk.marks WHERE id = 2) - (SELECT at FROM sc_tt_clk.marks WHERE id = 1)) = 0s AS frozen, ((SELECT at FROM sc_tt_clk.marks WHERE id = 3) - (SELECT at FROM sc_tt_clk.marks WHERE id = 1)) = 10s AS advanced"
               }
             ]
           }
@@ -5374,7 +5374,7 @@
             "procedure": "RPC_PROCEDURE_QUERY",
             "request": {
               "query": {
-                "sql": "SELECT ((SELECT at FROM sc_tt_clkto.marks WHERE id = 2) - (SELECT at FROM sc_tt_clkto.marks WHERE id = 1)) = INTERVAL '45 seconds' AS at_target"
+                "sql": "SELECT ((SELECT at FROM sc_tt_clkto.marks WHERE id = 2) - (SELECT at FROM sc_tt_clkto.marks WHERE id = 1)) = 45s AS at_target"
               }
             },
             "expect_frames": [
@@ -5451,7 +5451,7 @@
             "client_id": "client_1",
             "steps": [
               {
-                "sql": "SELECT ((SELECT at FROM sc_tt_clkto.marks WHERE id = 2) - (SELECT at FROM sc_tt_clkto.marks WHERE id = 1)) = INTERVAL '45 seconds' AS at_target"
+                "sql": "SELECT ((SELECT at FROM sc_tt_clkto.marks WHERE id = 2) - (SELECT at FROM sc_tt_clkto.marks WHERE id = 1)) = 45s AS at_target"
               }
             ]
           }

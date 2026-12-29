@@ -297,7 +297,7 @@ func TestStreamPaginationGoesOnAfterItsBoundaryEventIsGone(t *testing.T) {
 			payload := bytesValue(make([]byte, 400<<10)...)
 			for i, order := range []string{"_seq", "_emitted_at"} {
 				ring := "ring" + strconv.Itoa(i)
-				cl.execDDL(t, sqlStep("CREATE STREAM "+ring+" "+globalEvents+" WITH (max_size = '1 MiB', on_full = 'DROP_OLDEST')"))
+				cl.execDDL(t, sqlStep("CREATE STREAM "+ring+" "+globalEvents+" SET max_bytes = 1MiB, on_full = 'DROP_OLDEST'"))
 				emit := func(typ string) {
 					cl.emitIn(t, "", sqlStep("EMIT INTO "+ring+" (type, payload) VALUES ('"+typ+"', $p1)", payload))
 				}

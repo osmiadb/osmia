@@ -302,7 +302,7 @@ var parseBindPlanSeeds = []parseBindPlanSeed{
 	{sql: "INSERT INTO items (id, computed) VALUES (1, 'bad')", mode: 2, wantReason: opt.Some(reasons.InvalidRequest)},
 	{sql: "UPDATE items SET OPTIONAL score = $score, code = $code WHERE org.name = $org_name AND id = $id RETURNING id", mode: 2},
 	{sql: "DELETE FROM items WHERE id IN (SELECT id FROM items WHERE score < $min) RETURNING id", mode: 2},
-	{sql: "EMIT INTO ev (item_id, amount, kind) VALUES ($item_id, $amount, 'ok') ORDERING KEY 'k' HEADERS MAP['a' => $h] VISIBLE AFTER INTERVAL '1 minute' NAMED 'n' ON CONFLICT IGNORE ON ROW ERROR SKIP RETURNING _event_id, _receipt", mode: 2},
+	{sql: "EMIT INTO ev (item_id, amount, kind) VALUES ($item_id, $amount, 'ok') ORDERING KEY 'k' HEADERS MAP['a' => $h] VISIBLE AFTER 1m NAMED 'n' ON CONFLICT IGNORE ON ROW ERROR SKIP RETURNING _event_id, _receipt", mode: 2},
 	{sql: "EMIT ASYNC INTO ev (tn, item_id, amount, kind) VALUES (tn, id, CAST(amt AS DECIMAL(12, 2)), code) FROM items WHERE score > 0 RETURNING _event_id", mode: 2},
 	{sql: "INSERT INTO dead_letters(w) (item_id, amount, kind, _dead_letter_reason) VALUES ($item_id, $amount, 'k', 'TERM') ON ROW ERROR SKIP RETURNING _event_id", mode: 2},
 	{sql: "REDRIVE FROM dead_letters(w) AS d WHERE d._redrive_count = 0 LIMIT 10 RETURNING _event_id", mode: 2},
@@ -311,7 +311,7 @@ var parseBindPlanSeeds = []parseBindPlanSeed{
 	{sql: "SELECT _seq, _state FROM unsettled_events(w) WHERE _state = 'delivered' ORDER BY _seq", mode: 1},
 	{sql: "SELECT _seq, _dead_lettered_at FROM dead_letters(w) ORDER BY _dead_lettered_at DESC", mode: 1},
 	{sql: "ACK ON w $receipt", mode: 2},
-	{sql: "DEFER ON w $receipt DELAY INTERVAL '30 seconds' REASON 'retry'", mode: 2},
+	{sql: "DEFER ON w $receipt DELAY 30s REASON 'retry'", mode: 2},
 	{sql: "CANCEL ON ev NAMED 'n'", mode: 2},
 	{sql: "SEEK CONSUMER w TO SEQ $seq", mode: 2},
 	{sql: "TRIGGER SCHEDULE sched AT $at RETURNING _event_id, _scheduled_at", mode: 5},
@@ -325,8 +325,8 @@ var parseBindPlanSeeds = []parseBindPlanSeed{
 	{sql: "ALTER TABLE items DROP COLUMN computed", mode: 5},
 	{sql: "CREATE STREAM s2 (tn public.tk_string, x INT64) TENANT KEY (tn)", mode: 5},
 	{sql: "CREATE QUEUE q2 (tn public.tk_string, x INT64) TENANT KEY (tn)", mode: 5},
-	{sql: "CREATE CONSUMER w2 ON ev START AT EARLIEST WITH (max_deliver = 5)", mode: 5},
-	{sql: "CREATE SCHEDULE sc2 WITH (cron = '0 * * * *', time_zone = 'UTC', max_size = '1 MiB', max_inflight = 4)", mode: 5},
+	{sql: "CREATE CONSUMER w2 ON ev START AT EARLIEST SET max_deliver = 5", mode: 5},
+	{sql: "CREATE SCHEDULE sc2 SET cron = '0 * * * *', time_zone = 'UTC', max_bytes = 1MiB, max_delivering = 4", mode: 5},
 }
 
 func fuzzBindRequests(t testing.TB) []bind.Request {

@@ -50,9 +50,9 @@ func TestEmitAsyncRefusesItsInvalidForms(t *testing.T) {
 	}
 	for _, sql := range []string{
 		"EMIT ASYNC INTO q",
-		"EMIT ASYNC INTO g (tn) VALUES ('x') VISIBLE AFTER INTERVAL '1 hour'",
+		"EMIT ASYNC INTO g (tn) VALUES ('x') VISIBLE AFTER 1h",
 		"EMIT ASYNC INTO g (tn) VALUES ('x') VISIBLE AT TIMESTAMP '2030-01-01 00:00:00'",
-		"EMIT ASYNC INTO g (tn) VALUES ('x') VISIBLE AFTER INTERVAL '1 hour' NAMED 'n' ON CONFLICT IGNORE",
+		"EMIT ASYNC INTO g (tn) VALUES ('x') VISIBLE AFTER 1h NAMED 'n' ON CONFLICT IGNORE",
 		"EMIT ASYNC INTO g (tn) VALUES ('x') RETURNING _seq",
 		"EMIT ASYNC INTO g (tn) VALUES ('x') RETURNING _visible_at",
 		"EMIT ASYNC INTO g (tn) VALUES ('x') RETURNING _receipt",

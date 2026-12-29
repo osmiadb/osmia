@@ -907,6 +907,23 @@ func TestPlanSyncCyclesAdminAndOrdering(t *testing.T) {
 	if !strings.Contains(joined, "audience = 'n''aud'") || !strings.Contains(joined, "subject = 'o''sub'") {
 		t.Fatalf("single quotes not escaped in CREATE TOKEN ISSUER:\n%s", joined)
 	}
+	wantNewIss := `CREATE TOKEN ISSUER "new_iss" FOR 'https://n.example.com' SET jwks_url = 'https://n.example.com/k', audience = 'n''aud', subject = 'o''sub', roles = ARRAY['read_all']`
+	if !slices.Contains(stmts, wantNewIss) {
+		t.Fatalf("missing canonical CREATE TOKEN ISSUER:\nwant: %s\ngot:\n%s", wantNewIss, joined)
+	}
+	wantNewTok := `CREATE TOKEN "new_tok" SET role = 'read_all', sha256 = '` + sha256Of("new") + `'`
+	if !slices.Contains(stmts, wantNewTok) {
+		t.Fatalf("missing canonical CREATE TOKEN:\nwant: %s\ngot:\n%s", wantNewTok, joined)
+	}
+	wantParkTok := `ALTER TOKEN "a" SET sha256 = '` + sha256Of("osmia-auth-sync-park-token:1") + `'`
+	if !slices.Contains(stmts, wantParkTok) {
+		t.Fatalf("missing canonical parenthesless token parking ALTER:\nwant: %s\ngot:\n%s", wantParkTok, joined)
+	}
+	if !slices.ContainsFunc(stmts, func(s string) bool {
+		return strings.HasPrefix(s, `ALTER TOKEN ISSUER "`) && strings.Contains(s, ` SET audience = 'osmia-auth-sync-park-aud:`)
+	}) {
+		t.Fatalf("missing canonical parenthesless issuer parking ALTER:\n%s", joined)
+	}
 	dropIdx := slices.Index(stmts, `DROP TOKEN ISSUER "re_iss"`)
 	createIdx := slices.IndexFunc(stmts, func(s string) bool {
 		return strings.HasPrefix(s, `CREATE TOKEN ISSUER "re_iss" FOR 'https://new.example.com'`)
@@ -1071,7 +1088,7 @@ func TestPlanSyncStepByStepModelSimulator(t *testing.T) {
 				mustResIss("i2", "https://idp.example.com", "a1", opt.Some("s2")),
 			},
 			wantStmts:    4,
-			forbidSubstr: `ALTER TOKEN ISSUER "a_tail" SET (audience = 'osmia-auth-sync-park-aud:`,
+			forbidSubstr: `ALTER TOKEN ISSUER "a_tail" SET audience = 'osmia-auth-sync-park-aud:`,
 		},
 		{
 			name: "issuer unpinned vacates for pinned without parking",
@@ -1184,8 +1201,8 @@ func TestPlanSyncNullClearing(t *testing.T) {
 	}, []LiveToken{liveTok}, []LiveTokenIssuer{liveIss})
 
 	want := []string{
-		`ALTER TOKEN "t1" SET (expires_at = NULL)`,
-		`ALTER TOKEN ISSUER "i1" SET (subject = NULL, role_claim = NULL, tenant_type = NULL, tenant_claim = NULL)`,
+		`ALTER TOKEN "t1" SET expires_at = NULL`,
+		`ALTER TOKEN ISSUER "i1" SET subject = NULL, role_claim = NULL, tenant_type = NULL, tenant_claim = NULL`,
 	}
 	got := rawStatements(plan.Statements)
 	if !slices.Equal(got, want) {
@@ -1193,6 +1210,14 @@ func TestPlanSyncNullClearing(t *testing.T) {
 	}
 	simulateSyncPlan(t, []LiveToken{liveTok}, []LiveTokenIssuer{liveIss}, []ResolvedToken{resTok}, []ResolvedTokenIssuer{resIss}, got)
 
+	subVal, err := authz.ParseSubject("svc-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	monitorRole, err := authz.ParseRoleName("monitor")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name string
 		dst  ResolvedTokenIssuer
@@ -1201,17 +1226,22 @@ func TestPlanSyncNullClearing(t *testing.T) {
 		{
 			name: "clear subject",
 			dst:  ResolvedTokenIssuer{Name: liveIss.Name, Issuer: liveIss.Issuer, JWKSURL: liveIss.JWKSURL, Audience: liveIss.Audience, Roles: liveIss.Roles, RoleClaim: liveIss.RoleClaim, Tenant: liveIss.Tenant},
-			want: `ALTER TOKEN ISSUER "i1" SET (subject = NULL)`,
+			want: `ALTER TOKEN ISSUER "i1" SET subject = NULL`,
 		},
 		{
 			name: "clear role_claim",
 			dst:  ResolvedTokenIssuer{Name: liveIss.Name, Issuer: liveIss.Issuer, JWKSURL: liveIss.JWKSURL, Audience: liveIss.Audience, Subject: liveIss.Subject, Roles: liveIss.Roles, Tenant: liveIss.Tenant},
-			want: `ALTER TOKEN ISSUER "i1" SET (role_claim = NULL)`,
+			want: `ALTER TOKEN ISSUER "i1" SET role_claim = NULL`,
 		},
 		{
 			name: "clear tenant pair",
 			dst:  ResolvedTokenIssuer{Name: liveIss.Name, Issuer: liveIss.Issuer, JWKSURL: liveIss.JWKSURL, Audience: liveIss.Audience, Subject: liveIss.Subject, Roles: liveIss.Roles, RoleClaim: liveIss.RoleClaim},
-			want: `ALTER TOKEN ISSUER "i1" SET (tenant_type = NULL, tenant_claim = NULL)`,
+			want: `ALTER TOKEN ISSUER "i1" SET tenant_type = NULL, tenant_claim = NULL`,
+		},
+		{
+			name: "subject ordered before roles",
+			dst:  ResolvedTokenIssuer{Name: liveIss.Name, Issuer: liveIss.Issuer, JWKSURL: liveIss.JWKSURL, Audience: liveIss.Audience, Subject: opt.Some(subVal), Roles: []authz.RoleName{monitorRole}, RoleClaim: liveIss.RoleClaim, Tenant: liveIss.Tenant},
+			want: `ALTER TOKEN ISSUER "i1" SET subject = 'svc-2', roles = ARRAY['monitor']`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1416,8 +1446,7 @@ func applySimStmt(t *testing.T, toks map[string]simToken, iss map[string]simIssu
 		}
 		rest = mustTrimPrefix(t, rest, " FOR ")
 		issuer, rest := parseSimString(t, rest)
-		rest = mustTrimPrefix(t, rest, " WITH (")
-		rest = mustTrimSuffix(t, rest, ")")
+		rest = mustTrimPrefix(t, rest, " SET ")
 		row := simIssuer{issuer: issuer}
 		applySimIssuerSettings(t, &row, rest)
 		iss[name] = row
@@ -1427,8 +1456,7 @@ func applySimStmt(t *testing.T, toks map[string]simToken, iss map[string]simIssu
 		if !ok {
 			t.Fatalf("ALTER missing issuer %q: %s", name, stmt)
 		}
-		rest = mustTrimPrefix(t, rest, " SET (")
-		rest = mustTrimSuffix(t, rest, ")")
+		rest = mustTrimPrefix(t, rest, " SET ")
 		applySimIssuerSettings(t, &row, rest)
 		iss[name] = row
 	case strings.HasPrefix(stmt, "CREATE TOKEN "):
@@ -1436,8 +1464,7 @@ func applySimStmt(t *testing.T, toks map[string]simToken, iss map[string]simIssu
 		if _, dup := toks[name]; dup {
 			t.Fatalf("CREATE existing token %q: %s", name, stmt)
 		}
-		rest = mustTrimPrefix(t, rest, " WITH (")
-		rest = mustTrimSuffix(t, rest, ")")
+		rest = mustTrimPrefix(t, rest, " SET ")
 		var row simToken
 		applySimTokenSettings(t, &row, rest)
 		toks[name] = row
@@ -1447,8 +1474,7 @@ func applySimStmt(t *testing.T, toks map[string]simToken, iss map[string]simIssu
 		if !ok {
 			t.Fatalf("ALTER missing token %q: %s", name, stmt)
 		}
-		rest = mustTrimPrefix(t, rest, " SET (")
-		rest = mustTrimSuffix(t, rest, ")")
+		rest = mustTrimPrefix(t, rest, " SET ")
 		applySimTokenSettings(t, &row, rest)
 		toks[name] = row
 	default:
@@ -1597,15 +1623,6 @@ func mustTrimPrefix(t *testing.T, s, prefix string) string {
 	rest, ok := strings.CutPrefix(s, prefix)
 	if !ok {
 		t.Fatalf("expected prefix %q in %q", prefix, s)
-	}
-	return rest
-}
-
-func mustTrimSuffix(t *testing.T, s, suffix string) string {
-	t.Helper()
-	rest, ok := strings.CutSuffix(s, suffix)
-	if !ok {
-		t.Fatalf("expected suffix %q in %q", suffix, s)
 	}
 	return rest
 }

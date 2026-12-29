@@ -9,7 +9,7 @@ import (
 // literal, and with parentheses that the tree needs and that it does not.
 var formatExprs = []string{
 	"1", "1.5", ".5", "1.5e-3", "30s", "1h30m", "1m0.5s", "64KiB", "1.5GiB", "'it''s'", "X'00ff'", "TRUE", "false", "NULL",
-	"DATE '2026-01-15'", "uuid '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'", "INTERVAL '1 day'", "JSON '{}'", "TIMESTAMP '2026-01-15T00:00:00Z'",
+	"DATE '2026-01-15'", "uuid '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'", "JSON '{}'", "TIMESTAMP '2026-01-15T00:00:00Z'",
 	"$p1", "$name", "a", `"A b"`, `"q""n"`, "t.a", "ns.t.a.b", `"x".y`,
 	"-a", "- -a", "-(-a)", "NOT a", "NOT NOT a", "NOT (a AND b)", "(NOT a) = b", "a = (NOT b)", "-a[1]", "(-a)[1]", "- (a + b)",
 	"a = b", "a <> b", "a != b", "a < b", "a <= b", "a > b", "a >= b", "(a < b) < c", "a < (b < c)",

@@ -23,15 +23,14 @@ func bindAuthStmt(t *testing.T, sql string) (Statement, Bound, error) {
 }
 
 func TestBindTokenIssuerStatements(t *testing.T) {
-	stmt, auth, err := bindAuthStmt(t, `CREATE TOKEN ISSUER portal FOR 'https://auth.example.com' WITH (
+	stmt, auth, err := bindAuthStmt(t, `CREATE TOKEN ISSUER portal FOR 'https://auth.example.com' SET
 		jwks_url = 'https://auth.example.com/jwks',
 		audience = 'osmia-portal',
-		roles = ARRAY['viewer', 'member'],
 		subject = 'svc-1',
+		roles = ARRAY['viewer', 'member'],
 		role_claim = 'osmia.roles',
 		tenant_type = 'ws_id',
-		tenant_claim = 'workspace_id'
-	)`)
+		tenant_claim = 'workspace_id'`)
 	if err != nil {
 		t.Fatalf("bind CREATE TOKEN ISSUER: %v", err)
 	}
@@ -61,9 +60,9 @@ func TestBindTokenIssuerStatements(t *testing.T) {
 		sql  string
 		want reasons.Error
 	}{
-		{"empty_for", "CREATE TOKEN ISSUER bad FOR '' WITH (jwks_url = 'https://i/k', audience = 'a', roles = ARRAY['r'])", reasons.InvalidValue},
-		{"tenant_type_only", "CREATE TOKEN ISSUER bad FOR 'https://i' WITH (jwks_url = 'https://i/k', audience = 'a', roles = ARRAY['r'], tenant_type = 'ws_id')", reasons.InvalidRequest},
-		{"tenant_claim_only", "CREATE TOKEN ISSUER bad FOR 'https://i' WITH (jwks_url = 'https://i/k', audience = 'a', roles = ARRAY['r'], tenant_claim = 'ws')", reasons.InvalidRequest},
+		{"empty_for", "CREATE TOKEN ISSUER bad FOR '' SET jwks_url = 'https://i/k', audience = 'a', roles = ARRAY['r']", reasons.InvalidValue},
+		{"tenant_type_only", "CREATE TOKEN ISSUER bad FOR 'https://i' SET jwks_url = 'https://i/k', audience = 'a', roles = ARRAY['r'], tenant_type = 'ws_id'", reasons.InvalidRequest},
+		{"tenant_claim_only", "CREATE TOKEN ISSUER bad FOR 'https://i' SET jwks_url = 'https://i/k', audience = 'a', roles = ARRAY['r'], tenant_claim = 'ws'", reasons.InvalidRequest},
 	} {
 		if _, _, err := bindAuthStmt(t, tc.sql); reasonOf(err) != tc.want {
 			t.Errorf("%s = %v, want %v", tc.name, err, tc.want)
@@ -71,7 +70,7 @@ func TestBindTokenIssuerStatements(t *testing.T) {
 	}
 
 	// ALTER binds partial updates (symmetry checked post-patch in ddl).
-	altStmt, altAuth, err := bindAuthStmt(t, "ALTER TOKEN ISSUER portal SET (tenant_type = 'billing.ws_id', subject = NULL, role_claim = 'r')")
+	altStmt, altAuth, err := bindAuthStmt(t, "ALTER TOKEN ISSUER portal SET tenant_type = 'billing.ws_id', subject = NULL, role_claim = 'r'")
 	if err != nil {
 		t.Fatalf("bind ALTER TOKEN ISSUER: %v", err)
 	}

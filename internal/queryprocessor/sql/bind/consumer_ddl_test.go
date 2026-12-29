@@ -63,9 +63,9 @@ func (c streamsCatalog) Descriptor(id catalog.ObjectID) (catalog.Descriptor, boo
 	return d, ok, nil
 }
 
-// A CREATE CONSUMER without START AT and WITH starts at the latest event,
-// and takes max_inflight of 16 on a Stream without TENANT KEY, and
-// max_inflight_per_tenant of 16 on a Stream with it. The untyped form with
+// A CREATE CONSUMER without START AT and SET starts at the latest event,
+// and takes max_delivering of 16 on a Stream without TENANT KEY, and
+// max_delivering_per_tenant of 16 on a Stream with it. The untyped form with
 // the settings in (...) after the name of the Stream is no statement.
 func TestABareConsumerTakesTheInflightOfItsStream(t *testing.T) {
 	c := newStreamsCatalog()
@@ -82,14 +82,14 @@ func TestABareConsumerTakesTheInflightOfItsStream(t *testing.T) {
 		}
 		def := s.(*CreateConsumer).Def
 		if def.Start != (catalog.StartLatest{}) || def.MaxInflight != x.maxInflight || def.MaxInflightPerTenant != x.perTenant {
-			t.Errorf("bind %q = %+v, want LATEST, max_inflight %+v, and max_inflight_per_tenant %+v", x.sql, def, x.maxInflight, x.perTenant)
+			t.Errorf("bind %q = %+v, want LATEST, max_delivering %+v, and max_delivering_per_tenant %+v", x.sql, def, x.maxInflight, x.perTenant)
 		}
 	}
 	for sql, want := range map[string]reasons.Error{
-		"CREATE CONSUMER c ON log WITH (filter = '#')":                reasons.InvalidRequest,
-		"CREATE CONSUMER c ON log WITH (start_at = 'EARLIEST')":       reasons.InvalidRequest,
-		"CREATE CONSUMER c ON log WITH (max_inflight_per_tenant = 4)": reasons.InvalidRequest,
-		"CREATE CONSUMER c ON orders WITH (max_inflight = 4)":         reasons.InvalidRequest,
+		"CREATE CONSUMER c ON log SET filter = '#'":                  reasons.InvalidRequest,
+		"CREATE CONSUMER c ON log SET start_at = 'EARLIEST'":         reasons.InvalidRequest,
+		"CREATE CONSUMER c ON log SET max_delivering_per_tenant = 4": reasons.InvalidRequest,
+		"CREATE CONSUMER c ON orders SET max_delivering = 4":         reasons.InvalidRequest,
 	} {
 		if _, err := bindIn(t, sql, c, c); reasonOf(err) != want {
 			t.Errorf("bind %q: %v, want the reason %v", sql, err, want)
@@ -102,7 +102,7 @@ func TestABareConsumerTakesTheInflightOfItsStream(t *testing.T) {
 // checks the retry delays of the result.
 func TestTheDefinitionOfAConsumer(t *testing.T) {
 	c := newStreamsCatalog()
-	s, err := bindIn(t, "CREATE CONSUMER c ON log START AT TIMESTAMP '1970-01-01T00:00:02+00:00' WITH (dead_letter_max_size = NULL)", c, c)
+	s, err := bindIn(t, "CREATE CONSUMER c ON log START AT TIMESTAMP '1970-01-01T00:00:02+00:00' SET dead_letter_max_bytes = NULL", c, c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,7 +120,7 @@ func TestTheDefinitionOfAConsumer(t *testing.T) {
 	if got := *s.(*CreateConsumer).Def; got != want {
 		t.Errorf("CREATE CONSUMER binds to %+v, want %+v", got, want)
 	}
-	s, err = bindIn(t, "ALTER CONSUMER mail SET (retry_delay_max = '1 second', max_deliver = 3)", c, c)
+	s, err = bindIn(t, "ALTER CONSUMER mail SET retry_delay_max = 1s, max_deliver = 3", c, c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +133,7 @@ func TestTheDefinitionOfAConsumer(t *testing.T) {
 	if *c.objects[4].(*catalog.Consumer) == got {
 		t.Error("ALTER CONSUMER changed the definition that it read")
 	}
-	_, err = bindIn(t, "ALTER CONSUMER mail SET (retry_delay_max = '999 milliseconds')", c, c)
+	_, err = bindIn(t, "ALTER CONSUMER mail SET retry_delay_max = 999ms", c, c)
 	if reasonOf(err) != reasons.InvalidValue {
 		t.Errorf("ALTER CONSUMER to a retry_delay_max under retry_delay_min: %v, want INVALID_VALUE", err)
 	}
@@ -145,12 +145,12 @@ func TestTheDefinitionOfAConsumer(t *testing.T) {
 func TestConsumerDDLWithIf(t *testing.T) {
 	c := newStreamsCatalog()
 	for sql, want := range map[string]reasons.Error{
-		"CREATE CONSUMER IF NOT EXISTS mail ON nope WITH (ack_wait = '1 nanosecond')": {},
-		"CREATE CONSUMER IF NOT EXISTS log ON jobs":                                   {},
-		"DROP CONSUMER IF EXISTS nope":                                                {},
-		"DROP CONSUMER IF EXISTS log":                                                 {},
-		"CREATE CONSUMER mail ON log":                                                 reasons.ObjectAlreadyExists,
-		"DROP CONSUMER log":                                                           reasons.ObjectNotFound,
+		"CREATE CONSUMER IF NOT EXISTS mail ON nope SET ack_wait = 999ms": {},
+		"CREATE CONSUMER IF NOT EXISTS log ON jobs":                       {},
+		"DROP CONSUMER IF EXISTS nope":                                    {},
+		"DROP CONSUMER IF EXISTS log":                                     {},
+		"CREATE CONSUMER mail ON log":                                     reasons.ObjectAlreadyExists,
+		"DROP CONSUMER log":                                               reasons.ObjectNotFound,
 	} {
 		s, err := bindIn(t, sql, c, c)
 		if got := reasonOf(err); got != want {

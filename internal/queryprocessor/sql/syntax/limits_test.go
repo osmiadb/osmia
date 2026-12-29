@@ -76,7 +76,7 @@ var nestings = map[string]func(n int) string{
 		return "CREATE TABLE t (a INT64, CHECK (" + strings.Repeat("(", n-1) + "a" + strings.Repeat(")", n-1) + "))"
 	},
 	"settings": func(n int) string {
-		return "CREATE STREAM s WITH (a = " + strings.Repeat("(", n-1) + "1" + strings.Repeat(")", n-1) + ")"
+		return "CREATE STREAM s SET a = " + strings.Repeat("(", n-1) + "1" + strings.Repeat(")", n-1)
 	},
 	"HEADERS": func(n int) string {
 		return "EMIT INTO s HEADERS MAP['a' => " + strings.Repeat("(", n-1) + "1" + strings.Repeat(")", n-1) + "]"

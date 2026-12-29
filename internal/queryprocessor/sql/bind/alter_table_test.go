@@ -34,8 +34,8 @@ var alterActions = []string{
 	"START JOB ALTER TABLE t ADD CHECK (id > 0)",
 	"ALTER TABLE t DROP CONSTRAINT u",
 	"START JOB ALTER TABLE t REBUILD CONSTRAINT u",
-	"ALTER TABLE t SET TTL (NOW())",
-	"ALTER TABLE t DROP TTL",
+	"ALTER TABLE t SET ttl = NOW()",
+	"ALTER TABLE t SET ttl = NULL",
 }
 
 // Every action of ALTER TABLE binds through the definition that the
@@ -72,8 +72,8 @@ func TestAlterTableOfTheTTLOfAStandardTable(t *testing.T) {
 		sql  string
 		want reasons.Error
 	}{
-		{"ALTER TABLE t SET TTL (NOW())", reasons.InvalidRequest},
-		{"ALTER TABLE t DROP TTL", reasons.Error{}},
+		{"ALTER TABLE t SET ttl = NOW()", reasons.InvalidRequest},
+		{"ALTER TABLE t SET ttl = NULL", reasons.Error{}},
 		{"ALTER TABLE t ALTER COLUMN name SET TTL (NOW()) SET ''", reasons.InvalidRequest},
 		{"ALTER TABLE t ALTER COLUMN name DROP TTL", reasons.Error{}},
 	} {

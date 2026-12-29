@@ -322,9 +322,9 @@ func TestPublicImmediateOnDeleteDDLAndFailClosedGates(t *testing.T) {
 		sql  string
 		snap catalog.Reader
 	}{
-		{"CREATE row TTL + ON DELETE", "CREATE TABLE tr (id INT64, at TIMESTAMP, PRIMARY KEY (id), TTL (at), ON DELETE EMIT INTO cleanup (id) VALUES (id))", c},
+		{"CREATE row TTL + ON DELETE", "CREATE TABLE tr (id INT64, at TIMESTAMP, PRIMARY KEY (id), ON DELETE EMIT INTO cleanup (id) VALUES (id)) SET ttl = at", c},
 		{"CREATE col TTL + ON DELETE", "CREATE TABLE tc (id INT64, at TIMESTAMP, note Nullable(STRING) TTL (at) SET NULL, PRIMARY KEY (id), ON DELETE EMIT INTO cleanup (id) VALUES (id))", c},
-		{"ALTER SET TTL on hooked table", "ALTER TABLE items SET TTL (TIMESTAMP '2026-01-01T00:00:00Z')", c},
+		{"ALTER SET TTL on hooked table", "ALTER TABLE items SET ttl = TIMESTAMP '2026-01-01T00:00:00Z'", c},
 		{"ALTER col SET TTL on hooked table", "ALTER TABLE items ALTER COLUMN v SET TTL (TIMESTAMP '2026-01-01T00:00:00Z') SET 0", c},
 		{"ALTER ADD COLUMN TTL on hooked table", "ALTER TABLE items ADD COLUMN memo Nullable(STRING) TTL (TIMESTAMP '2026-01-01T00:00:00Z') SET NULL", c},
 	} {
@@ -333,7 +333,7 @@ func TestPublicImmediateOnDeleteDDLAndFailClosedGates(t *testing.T) {
 		}
 	}
 	if err := func() error {
-		b, err := c.bindPublic(t, "CREATE TABLE ttl_only (id INT64, at TIMESTAMP, PRIMARY KEY (id), TTL (at))")
+		b, err := c.bindPublic(t, "CREATE TABLE ttl_only (id INT64, at TIMESTAMP, PRIMARY KEY (id)) SET ttl = at")
 		if err != nil {
 			return err
 		}

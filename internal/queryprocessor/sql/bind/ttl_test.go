@@ -114,10 +114,10 @@ func (s *ttlSchema) apply(sql string) *AlterTable {
 func TestPublicTTLDDLBinds(t *testing.T) {
 	s := newTTLSchema(t, "CREATE TABLE base (id INT64, at TIMESTAMP, memo Nullable(STRING), PRIMARY KEY (id))")
 	for _, sql := range []string{
-		"CREATE TABLE t1 (id INT64, at TIMESTAMP, PRIMARY KEY (id), TTL (at))",
+		"CREATE TABLE t1 (id INT64, at TIMESTAMP, PRIMARY KEY (id)) SET ttl = at",
 		"CREATE TABLE t2 (id INT64, at TIMESTAMP, memo Nullable(STRING) TTL (at) SET NULL, PRIMARY KEY (id))",
-		"ALTER TABLE base SET TTL (at)",
-		"ALTER TABLE base DROP TTL",
+		"ALTER TABLE base SET ttl = at",
+		"ALTER TABLE base SET ttl = NULL",
 		"ALTER TABLE base ALTER COLUMN memo SET TTL (at) SET NULL",
 		"ALTER TABLE base ALTER COLUMN memo DROP TTL",
 		"ALTER TABLE base ADD COLUMN note Nullable(STRING) TTL (at) SET NULL",
@@ -171,14 +171,13 @@ func TestTTLBindLinksAllThreeKindsAndSelectPrivileges(t *testing.T) {
 		ws_id INT64,
 		ep_id INT64,
 		received_at TIMESTAMP,
-		raw_body Nullable(STRING) TTL (received_at + INTERVAL '1 day') SET NULL,
+		raw_body Nullable(STRING) TTL (received_at + 1d) SET NULL,
 		tags Array(STRING) TTL (ep.exp_at) SET ARRAY[],
 		PRIMARY KEY (id),
 		LINK workspace (ws_id) TO public.workspaces,
 		INDEX (ep_id),
-		LINK ep (ep_id) TO public.enf_parent ENFORCED,
-		TTL (received_at + CASE WHEN workspace.override THEN workspace.custom_for ELSE workspace.plan.history_for END)
-	)`
+		LINK ep (ep_id) TO public.enf_parent ENFORCED
+	) SET ttl = received_at + CASE WHEN workspace.override THEN workspace.custom_for ELSE workspace.plan.history_for END`
 	b, err := bindTTLSQL(t, sql, pc)
 	if err != nil {
 		t.Fatalf("bind 2-hop TTL: %v", err)
@@ -218,15 +217,15 @@ func TestTTLBindLinksAllThreeKindsAndSelectPrivileges(t *testing.T) {
 	}
 
 	// Cross-schema link target records SELECT even when the TTL expression fails TYPE_MISMATCH.
-	b, err = bindTTLSQL(t, "CREATE TABLE public.bad_ts (id INT64, pid INT64, LINK p (pid) TO other.parent, PRIMARY KEY (id), TTL (p.label))", pc)
+	b, err = bindTTLSQL(t, "CREATE TABLE public.bad_ts (id INT64, pid INT64, LINK p (pid) TO other.parent, PRIMARY KEY (id)) SET ttl = p.label", pc)
 	wantError(t, "p.label TYPE_MISMATCH", err, reasons.TypeMismatch, nil)
 	if !hasPriv(b, authz.PrivSelect, authz.TableTarget(oth, vn(t, "table", "parent"))) {
 		t.Errorf("missing SELECT on other.parent after TYPE_MISMATCH: %+v", b.Privileges)
 	}
 
-	// ALTER TABLE SET TTL also records SELECT on every traversed link target via the bound TTL expression.
+	// ALTER TABLE SET ttl also records SELECT on every traversed link target via the bound TTL expression.
 	pc.add(catalog.PublicID, "usage", tbl)
-	b, err = bindTTLAlterSQL(t, "ALTER TABLE public.usage SET TTL (received_at + workspace.plan.history_for)", pc, pc)
+	b, err = bindTTLAlterSQL(t, "ALTER TABLE public.usage SET ttl = received_at + workspace.plan.history_for", pc, pc)
 	if err != nil {
 		t.Fatalf("ALTER TABLE SET TTL 2-hop: %v", err)
 	}
@@ -270,21 +269,21 @@ func TestTTLBindRejectsInvalidExpressions(t *testing.T) {
 		sql  string
 		want reasons.Error
 	}{
-		{"generated local column", "CREATE TABLE t (id INT64, at TIMESTAMP, g TIMESTAMP AS (at) STORED, PRIMARY KEY (id), TTL (g))", reasons.InvalidRequest},
-		{"generated linked column", "CREATE TABLE t (id INT64, pid INT64, PRIMARY KEY (id), LINK p (pid) TO parent, TTL (p.gen))", reasons.InvalidRequest},
-		{"NOW", "CREATE TABLE t (id INT64, PRIMARY KEY (id), TTL (NOW()))", reasons.InvalidRequest},
-		{"uuidv7", "CREATE TABLE t (id INT64, PRIMARY KEY (id), TTL (uuidv7()))", reasons.InvalidRequest},
-		{"uuidv4", "CREATE TABLE t (id INT64, PRIMARY KEY (id), TTL (uuidv4()))", reasons.InvalidRequest},
-		{"subquery", "CREATE TABLE t (id INT64, PRIMARY KEY (id), TTL ((SELECT max(at) FROM parent)))", reasons.InvalidRequest},
-		{"parameter", "CREATE TABLE t (id INT64, PRIMARY KEY (id), TTL ($p))", reasons.InvalidRequest},
-		{"projection", "CREATE TABLE t (id INT64, pid INT64, PRIMARY KEY (id), LINK p (pid) TO parent, TTL (p.(at)))", reasons.InvalidRequest},
-		{"two row TTLs", "CREATE TABLE t (id INT64, a TIMESTAMP, b TIMESTAMP, PRIMARY KEY (id), TTL (a), TTL (b))", reasons.InvalidRequest},
-		{"INT64 type", "CREATE TABLE t (id INT64, PRIMARY KEY (id), TTL (id))", reasons.TypeMismatch},
-		{"STRING type", "CREATE TABLE t (id INT64, s STRING, PRIMARY KEY (id), TTL (s))", reasons.TypeMismatch},
-		{"DATE type", "CREATE TABLE t (id INT64, d DATE, PRIMARY KEY (id), TTL (d))", reasons.TypeMismatch},
-		{"INTERVAL type", "CREATE TABLE t (id INT64, PRIMARY KEY (id), TTL (INTERVAL '1 day'))", reasons.TypeMismatch},
-		{"linked STRING type", "CREATE TABLE t (id INT64, pid INT64, PRIMARY KEY (id), LINK p (pid) TO parent, TTL (p.label))", reasons.TypeMismatch},
-		{"bare string literal", "CREATE TABLE t (id INT64, PRIMARY KEY (id), TTL ('2026-01-01T00:00:00Z'))", reasons.TypeMismatch},
+		{"generated local column", "CREATE TABLE t (id INT64, at TIMESTAMP, g TIMESTAMP AS (at) STORED, PRIMARY KEY (id)) SET ttl = g", reasons.InvalidRequest},
+		{"generated linked column", "CREATE TABLE t (id INT64, pid INT64, PRIMARY KEY (id), LINK p (pid) TO parent) SET ttl = p.gen", reasons.InvalidRequest},
+		{"NOW", "CREATE TABLE t (id INT64, PRIMARY KEY (id)) SET ttl = NOW()", reasons.InvalidRequest},
+		{"uuidv7", "CREATE TABLE t (id INT64, PRIMARY KEY (id)) SET ttl = uuidv7()", reasons.InvalidRequest},
+		{"uuidv4", "CREATE TABLE t (id INT64, PRIMARY KEY (id)) SET ttl = uuidv4()", reasons.InvalidRequest},
+		{"subquery", "CREATE TABLE t (id INT64, PRIMARY KEY (id)) SET ttl = (SELECT max(at) FROM parent)", reasons.InvalidRequest},
+		{"parameter", "CREATE TABLE t (id INT64, PRIMARY KEY (id)) SET ttl = $p", reasons.InvalidRequest},
+		{"projection", "CREATE TABLE t (id INT64, pid INT64, PRIMARY KEY (id), LINK p (pid) TO parent) SET ttl = p.(at)", reasons.InvalidRequest},
+		{"two row TTLs", "CREATE TABLE t (id INT64, a TIMESTAMP, b TIMESTAMP, PRIMARY KEY (id)) SET ttl = a, ttl = b", reasons.InvalidRequest},
+		{"INT64 type", "CREATE TABLE t (id INT64, PRIMARY KEY (id)) SET ttl = id", reasons.TypeMismatch},
+		{"STRING type", "CREATE TABLE t (id INT64, s STRING, PRIMARY KEY (id)) SET ttl = s", reasons.TypeMismatch},
+		{"DATE type", "CREATE TABLE t (id INT64, d DATE, PRIMARY KEY (id)) SET ttl = d", reasons.TypeMismatch},
+		{"INTERVAL type", "CREATE TABLE t (id INT64, PRIMARY KEY (id)) SET ttl = 1d", reasons.TypeMismatch},
+		{"linked STRING type", "CREATE TABLE t (id INT64, pid INT64, PRIMARY KEY (id), LINK p (pid) TO parent) SET ttl = p.label", reasons.TypeMismatch},
+		{"bare string literal", "CREATE TABLE t (id INT64, PRIMARY KEY (id)) SET ttl = '2026-01-01T00:00:00Z'", reasons.TypeMismatch},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := bindTTLSQL(t, tc.sql, s.tabs)
@@ -296,9 +295,8 @@ func TestTTLBindRejectsInvalidExpressions(t *testing.T) {
 func TestTTLBindValidatesNominalAndNullableTimestamps(t *testing.T) {
 	cat := tables{}
 	for _, sql := range []string{
-		"CREATE TABLE t1 (id INT64, at Nullable(TIMESTAMP), PRIMARY KEY (id), TTL (at))",
-		"CREATE TABLE t2 (id INT64, at TIMESTAMP, PRIMARY KEY (id), TTL (TIMESTAMP '2026-01-01T00:00:00Z' + INTERVAL '1 day'))",
-		"CREATE TABLE t3 (id INT64, at TIMESTAMP, PRIMARY KEY (id), TTL (NULL))",
+		"CREATE TABLE t1 (id INT64, at Nullable(TIMESTAMP), PRIMARY KEY (id)) SET ttl = at",
+		"CREATE TABLE t2 (id INT64, at TIMESTAMP, PRIMARY KEY (id)) SET ttl = TIMESTAMP '2026-01-01T00:00:00Z' + 1d",
 	} {
 		if _, err := bindTTLSQL(t, sql, cat); err != nil {
 			t.Errorf("%s: %v", sql, err)
@@ -320,8 +318,8 @@ func TestTTLBindValidatesNominalAndNullableTimestamps(t *testing.T) {
 	pc.add(catalog.PublicID, "ntbl", ntbl)
 
 	for _, sql := range []string{
-		"ALTER TABLE public.ntbl SET TTL (exp)",
-		"ALTER TABLE public.ntbl SET TTL (exp_opt)",
+		"ALTER TABLE public.ntbl SET ttl = exp",
+		"ALTER TABLE public.ntbl SET ttl = exp_opt",
 	} {
 		if _, err := bindTTLAlterSQL(t, sql, pc, pc); err != nil {
 			t.Errorf("%s: %v", sql, err)
@@ -391,9 +389,9 @@ func TestRowTTLVersusEnforcedLinks(t *testing.T) {
 		"CREATE TABLE parent (id INT64, at TIMESTAMP, note STRING, PRIMARY KEY (id))",
 		"CREATE TABLE child (id INT64, pid INT64, PRIMARY KEY (id), INDEX (pid), LINK p (pid) TO parent ENFORCED)",
 	)
-	// SET TTL on target of ENFORCED link fails with DEPENDENTS_EXIST (objectType=LINK).
-	_, err := s.alter("ALTER TABLE parent SET TTL (at)")
-	wantError(t, "SET TTL on enforced link target", err, reasons.DependentsExist, map[string]string{
+	// SET ttl on target of ENFORCED link fails with DEPENDENTS_EXIST (objectType=LINK).
+	_, err := s.alter("ALTER TABLE parent SET ttl = at")
+	wantError(t, "SET ttl on enforced link target", err, reasons.DependentsExist, map[string]string{
 		"objectType": "LINK",
 		"objectName": "public.child.p",
 	})
@@ -402,12 +400,12 @@ func TestRowTTLVersusEnforcedLinks(t *testing.T) {
 		t.Fatalf("column TTL on enforced link target: %v", err)
 	}
 	// Self-link ENFORCED + row TTL in CREATE TABLE fails with INVALID_REQUEST.
-	_, err = bindTTLSQL(t, "CREATE TABLE self_enf (id INT64, pid Nullable(INT64), at TIMESTAMP, PRIMARY KEY (id), INDEX (pid), LINK self (pid) TO self_enf ENFORCED, TTL (at))", s.tabs)
+	_, err = bindTTLSQL(t, "CREATE TABLE self_enf (id INT64, pid Nullable(INT64), at TIMESTAMP, PRIMARY KEY (id), INDEX (pid), LINK self (pid) TO self_enf ENFORCED) SET ttl = at", s.tabs)
 	wantError(t, "CREATE TABLE self ENFORCED + row TTL", err, reasons.InvalidRequest, nil)
 
 	// ENFORCED link to a table with row TTL fails with INVALID_REQUEST (CREATE TABLE, ALTER, START JOB).
 	s2 := newTTLSchema(t,
-		"CREATE TABLE exp_parent (id INT64, at TIMESTAMP, note STRING, PRIMARY KEY (id), TTL (at))",
+		"CREATE TABLE exp_parent (id INT64, at TIMESTAMP, note STRING, PRIMARY KEY (id)) SET ttl = at",
 		"CREATE TABLE col_parent (id INT64, at TIMESTAMP, note STRING TTL (at) SET '', PRIMARY KEY (id))",
 		"CREATE TABLE existing_child (id INT64, pid INT64, PRIMARY KEY (id), INDEX (pid))",
 	)
@@ -429,7 +427,7 @@ func TestTTLDependenciesAndDropFirst(t *testing.T) {
 	s := newTTLSchema(t,
 		"CREATE TABLE grand (id INT64, exp TIMESTAMP, meta Struct(at TIMESTAMP, keep INT64), PRIMARY KEY (id))",
 		"CREATE TABLE parent (id INT64, gid INT64, PRIMARY KEY (id), LINK gp (gid) TO grand)",
-		"CREATE TABLE child (id INT64, pid INT64, ref_at TIMESTAMP, memo Nullable(STRING) TTL (ref_at) SET NULL, opt_n Nullable(INT64) TTL (ref_at) SET 1, PRIMARY KEY (id), LINK p (pid) TO parent, TTL (p.gp.meta.at))",
+		"CREATE TABLE child (id INT64, pid INT64, ref_at TIMESTAMP, memo Nullable(STRING) TTL (ref_at) SET NULL, opt_n Nullable(INT64) TTL (ref_at) SET 1, PRIMARY KEY (id), LINK p (pid) TO parent) SET ttl = p.gp.meta.at",
 	)
 	wantChild := map[string]string{"objectType": "TABLE", "objectName": "public.child"}
 
@@ -478,7 +476,7 @@ func TestTTLDependenciesAndDropFirst(t *testing.T) {
 		t.Fatalf("opt_n still present after DROP COLUMN")
 	}
 	// Dropping row TTL and column TTL first allows DROP LINK / DROP COLUMN.
-	s.apply("ALTER TABLE child DROP TTL")
+	s.apply("ALTER TABLE child SET ttl = NULL")
 	s.apply("ALTER TABLE child ALTER COLUMN memo DROP TTL")
 	s.apply("ALTER TABLE child DROP LINK p")
 	s.apply("ALTER TABLE child DROP COLUMN ref_at")
@@ -488,7 +486,7 @@ func TestTTLRenameColumnAndRenameField(t *testing.T) {
 	s := newTTLSchema(t,
 		"CREATE TABLE grand (id INT64, exp TIMESTAMP, meta Struct(at TIMESTAMP, keep INT64), PRIMARY KEY (id))",
 		"CREATE TABLE parent (id INT64, gid INT64, PRIMARY KEY (id), LINK gp (gid) TO grand)",
-		"CREATE TABLE child (id INT64, pid INT64, local_at TIMESTAMP, local_meta Struct(ts TIMESTAMP), note Nullable(STRING) TTL (local_meta.ts) SET NULL, PRIMARY KEY (id), LINK p (pid) TO parent, TTL (p.gp.meta.at))",
+		"CREATE TABLE child (id INT64, pid INT64, local_at TIMESTAMP, local_meta Struct(ts TIMESTAMP), note Nullable(STRING) TTL (local_meta.ts) SET NULL, PRIMARY KEY (id), LINK p (pid) TO parent) SET ttl = p.gp.meta.at",
 	)
 	// Rename target column referenced through 2-hop link.
 	a := s.apply("ALTER TABLE grand RENAME COLUMN meta TO info")
@@ -653,7 +651,7 @@ func TestTTLRenameFieldPropagatesCatalogErrors(t *testing.T) {
 	s := newTTLSchema(t,
 		"CREATE TABLE grand (id INT64, meta Struct(at TIMESTAMP), PRIMARY KEY (id))",
 		"CREATE TABLE parent (id INT64, gid INT64, PRIMARY KEY (id), LINK gp (gid) TO grand)",
-		"CREATE TABLE child (id INT64, pid INT64, PRIMARY KEY (id), LINK p (pid) TO parent, TTL (p.gp.meta.at))",
+		"CREATE TABLE child (id INT64, pid INT64, PRIMARY KEY (id), LINK p (pid) TO parent) SET ttl = p.gp.meta.at",
 	)
 	boom := errors.New("catalog read failed")
 	grand := s.tabs["grand"]
@@ -744,8 +742,8 @@ func TestConstantUnitLiterals(t *testing.T) {
 func TestTTLRenameTableQualifiedLinkHop(t *testing.T) {
 	s := newTTLSchema(t,
 		"CREATE TABLE parent (id INT64, meta Struct(at TIMESTAMP), PRIMARY KEY (id))",
-		"CREATE TABLE child (id INT64, sid Nullable(INT64), pid INT64, PRIMARY KEY (id), LINK self (sid) TO child, LINK up (pid) TO parent, TTL (child.self.up.meta.at))",
-		"CREATE TABLE qchild (id INT64, sid Nullable(INT64), pid INT64, PRIMARY KEY (id), LINK self (sid) TO qchild, LINK up (pid) TO parent, TTL (public.qchild.self.up.meta.at))",
+		"CREATE TABLE child (id INT64, sid Nullable(INT64), pid INT64, PRIMARY KEY (id), LINK self (sid) TO child, LINK up (pid) TO parent) SET ttl = child.self.up.meta.at",
+		"CREATE TABLE qchild (id INT64, sid Nullable(INT64), pid INT64, PRIMARY KEY (id), LINK self (sid) TO qchild, LINK up (pid) TO parent) SET ttl = public.qchild.self.up.meta.at",
 	)
 	a := s.apply("ALTER TABLE child RENAME TO child2")
 	if spec, ok := a.Def.RowTTL.Get(); !ok || spec.Expr.SQL != "child2.self.up.meta.at" {
@@ -773,22 +771,17 @@ func TestTableSetTTLPrivilegesValidationAndRename(t *testing.T) {
 		t.Fatalf("add exp column to other.parent: %v", err)
 	}
 
-	// CREATE TABLE ... SET ttl = <LINK expr> requires SELECT on the link target and sets RowTTL identically to TTL (...).
+	// CREATE TABLE ... SET ttl = <LINK expr> requires SELECT on the link target and sets RowTTL.
 	bSet, err := bindTTLSQL(t, "CREATE TABLE public.s_set (id INT64, pid INT64, PRIMARY KEY (id), LINK p (pid) TO other.parent) SET ttl = p.exp", pc)
-	bLeg, errLeg := bindTTLSQL(t, "CREATE TABLE public.s_set (id INT64, pid INT64, PRIMARY KEY (id), LINK p (pid) TO other.parent, TTL (p.exp))", pc)
-	if err != nil || errLeg != nil {
-		t.Fatalf("CREATE SET ttl err = %v, TTL (...) err = %v", err, errLeg)
+	if err != nil {
+		t.Fatalf("CREATE SET ttl err = %v", err)
 	}
 	setTTL, setOK := bSet.Statement.(*CreateTable).Def.RowTTL.Get()
-	legTTL, legOK := bLeg.Statement.(*CreateTable).Def.RowTTL.Get()
-	if !setOK || !legOK || setTTL.Expr != legTTL.Expr || !slices.Equal(setTTL.ReferencedColumnIDs, legTTL.ReferencedColumnIDs) || !slices.Equal(setTTL.LinkedRefs, legTTL.LinkedRefs) {
-		t.Fatalf("CREATE TABLE SET ttl RowTTL = (%+v, %t), want identical to TTL (...) (%+v, %t)", setTTL, setOK, legTTL, legOK)
+	if !setOK || setTTL.Expr.SQL != "p.exp" || len(setTTL.LinkedRefs) != 1 {
+		t.Fatalf("CREATE TABLE SET ttl RowTTL = (%+v, %t), want Expr.SQL=p.exp with 1 LinkedRef", setTTL, setOK)
 	}
 	if !hasPriv(bSet, authz.PrivSelect, authz.TableTarget(oth, parentName)) {
 		t.Fatalf("CREATE TABLE SET ttl missing SELECT on other.parent: %+v", bSet.Privileges)
-	}
-	if !slices.Equal(bSet.Privileges, bLeg.Privileges) {
-		t.Fatalf("CREATE TABLE SET ttl privileges = %+v, want identical to TTL (...): %+v", bSet.Privileges, bLeg.Privileges)
 	}
 
 	// Verify the recorded SELECT requirement on other.parent fails when missing and succeeds when granted.
@@ -857,16 +850,14 @@ func TestTableSetTTLPrivilegesValidationAndRename(t *testing.T) {
 			t.Fatalf("CREATE TABLE SET %s = p.exp: %v", kw, err)
 		}
 		caseTTL, caseOK := bCase.Statement.(*CreateTable).Def.RowTTL.Get()
-		if !caseOK || caseTTL.Expr != legTTL.Expr || !slices.Equal(caseTTL.ReferencedColumnIDs, legTTL.ReferencedColumnIDs) || !slices.Equal(caseTTL.LinkedRefs, legTTL.LinkedRefs) {
-			t.Fatalf("CREATE TABLE SET %s RowTTL = (%+v, %t), want (%+v, true)", kw, caseTTL, caseOK, legTTL)
+		if !caseOK || caseTTL.Expr != setTTL.Expr || !slices.Equal(caseTTL.ReferencedColumnIDs, setTTL.ReferencedColumnIDs) || !slices.Equal(caseTTL.LinkedRefs, setTTL.LinkedRefs) {
+			t.Fatalf("CREATE TABLE SET %s RowTTL = (%+v, %t), want (%+v, true)", kw, caseTTL, caseOK, setTTL)
 		}
 		if !hasPriv(bCase, authz.PrivSelect, authz.TableTarget(oth, parentName)) {
 			t.Fatalf("CREATE TABLE SET %s missing SELECT on other.parent: %+v", kw, bCase.Privileges)
 		}
 		_, err = bindTTLSQL(t, "CREATE TABLE public.bad_type (id INT64, PRIMARY KEY (id)) SET "+kw+" = 123", pc)
 		wantError(t, "CREATE TABLE SET "+kw+" = 123", err, reasons.TypeMismatch, nil)
-		_, err = bindTTLSQL(t, "CREATE TABLE public.dup_case (id INT64, at TIMESTAMP, PRIMARY KEY (id), TTL (at)) SET "+kw+" = at", pc)
-		wantError(t, "CREATE TABLE TTL (at) SET "+kw+" = at", err, reasons.InvalidRequest, nil)
 	}
 
 	// Cross-schema link target records SELECT even when SET ttl fails TYPE_MISMATCH.
@@ -876,18 +867,14 @@ func TestTableSetTTLPrivilegesValidationAndRename(t *testing.T) {
 		t.Errorf("CREATE TABLE SET ttl missing SELECT on other.parent after TYPE_MISMATCH: %+v", bMismatch.Privileges)
 	}
 
-	// CREATE TABLE SET ttl = NULL leaves RowTTL unset, while legacy TTL (NULL) binds a RowTTL spec with SQL "NULL".
+	// CREATE TABLE SET ttl = NULL leaves RowTTL unset.
 	s := newTTLSchema(t,
 		"CREATE TABLE base (id INT64, at TIMESTAMP, PRIMARY KEY (id)) SET ttl = NULL",
-		"CREATE TABLE legacy_null (id INT64, at TIMESTAMP, PRIMARY KEY (id), TTL (NULL))",
 		"CREATE TABLE child_parent (id INT64, at TIMESTAMP, PRIMARY KEY (id))",
 		"CREATE TABLE child (id INT64, pid INT64, PRIMARY KEY (id), INDEX (pid), LINK p (pid) TO child_parent ENFORCED)",
 	)
 	if s.tabs["base"].RowTTL.IsSome() {
 		t.Fatalf("CREATE TABLE SET ttl = NULL set RowTTL = %+v, want None", s.tabs["base"].RowTTL)
-	}
-	if spec, ok := s.tabs["legacy_null"].RowTTL.Get(); !ok || spec.Expr.SQL != "NULL" {
-		t.Fatalf("CREATE TABLE TTL (NULL) RowTTL = (%+v, %t), want Some(Expr.SQL=%q)", spec, ok, "NULL")
 	}
 
 	// ALTER TABLE SET ttl / TTL / Ttl sets RowTTL, RENAME COLUMN rewrites it, and SET ttl / TTL / Ttl = NULL clears it.
@@ -938,10 +925,8 @@ func TestTableSetTTLPrivilegesValidationAndRename(t *testing.T) {
 		"objectName": "public.child.p",
 	})
 
-	// START JOB, combined TTL (...) + SET ttl, duplicate keys, quoted case, and unknown keys fail with INVALID_REQUEST.
+	// START JOB, duplicate keys, quoted case, and unknown keys fail with INVALID_REQUEST.
 	for _, sql := range []string{
-		"CREATE TABLE dup1 (id INT64, at TIMESTAMP, PRIMARY KEY (id), TTL (at)) SET ttl = at",
-		"CREATE TABLE dup2 (id INT64, at TIMESTAMP, PRIMARY KEY (id), TTL (at)) SET ttl = NULL",
 		"CREATE TABLE dup3 (id INT64, at TIMESTAMP, PRIMARY KEY (id)) SET ttl = at, ttl = at",
 		`CREATE TABLE case_bad (id INT64, at TIMESTAMP, PRIMARY KEY (id)) SET "TTL" = at`,
 		"CREATE TABLE unk1 (id INT64, PRIMARY KEY (id)) SET foo = 1",

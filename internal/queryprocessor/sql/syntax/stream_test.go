@@ -14,12 +14,10 @@ func TestStreamStatements(t *testing.T) {
 		// CREATE QUEUE, ALTER QUEUE, DROP QUEUE, and TRUNCATE QUEUE.
 		{"CREATE QUEUE jobs", "(create-queue jobs)"},
 		{
-			"CREATE QUEUE IF NOT EXISTS billing.payment_retries (workspace_id billing.workspace_id, note Nullable(STRING), CHECK (note <> ''), LINK ws (workspace_id) TO billing.workspaces) TENANT KEY (workspace_id) WITH (max_inflight_per_tenant = 4)",
-			"(create-queue if-not-exists billing.payment_retries (column workspace_id (named billing.workspace_id)) (column note (NULLABLE STRING)) (check (!= note '')) (link ws (workspace_id) billing.workspaces) (tenant-key workspace_id) (with (settings max_inflight_per_tenant = 4)))",
+			"CREATE QUEUE IF NOT EXISTS billing.payment_retries (workspace_id billing.workspace_id, note Nullable(STRING), CHECK (note <> ''), LINK ws (workspace_id) TO billing.workspaces) TENANT KEY (workspace_id) SET max_delivering_per_tenant = 4",
+			"(create-queue if-not-exists billing.payment_retries (column workspace_id (named billing.workspace_id)) (column note (NULLABLE STRING)) (check (!= note '')) (link ws (workspace_id) billing.workspaces) (tenant-key workspace_id) (with (settings max_delivering_per_tenant = 4)))",
 		},
-		{"CREATE QUEUE q WITH (max_inflight = 16)", "(create-queue q (with (settings max_inflight = 16)))"},
 		{"CREATE QUEUE q SET max_delivering = 16, max_bytes = 2MiB", "(create-queue q (with (settings max_delivering = 16, max_bytes = 2MiB)))"},
-		{"ALTER QUEUE q SET (ack_wait = '1 minute')", "(alter-queue q (settings ack_wait = '1 minute'))"},
 		{"ALTER QUEUE q SET ack_wait = 1m", "(alter-queue q (settings ack_wait = 1m))"},
 		{"ALTER QUEUE q SET ttl = x", "(alter-queue q (settings ttl = x))"},
 		{"ALTER QUEUE q SET TTL = x", "(alter-queue q (settings TTL = x))"},
@@ -27,25 +25,25 @@ func TestStreamStatements(t *testing.T) {
 		{"DROP QUEUE IF EXISTS app.q CASCADE", "(drop-queue if-exists app.q cascade)"},
 		{"TRUNCATE QUEUE app.q", "(truncate-queue app.q)"},
 		{
-			"create stream if not exists app.domain_events with (max_age = '7 days', max_size = NULL, n = 5, m = -1);",
-			"(create-stream if-not-exists app.domain_events (with (settings max_age = '7 days', max_size = NULL, n = 5, m = (neg 1))))",
+			"create stream if not exists app.domain_events set max_age = 7d, max_bytes = NULL, n = 5, m = -1;",
+			"(create-stream if-not-exists app.domain_events (with (settings max_age = 7d, max_bytes = NULL, n = 5, m = (neg 1))))",
 		},
 		{"CREATE STREAM if", "(create-stream if)"},
-		{"CREATE STREAM s (w workspace_id, n INT64) TENANT KEY (w) WITH (max_age = '1 day')", "(create-stream s (column w (named workspace_id)) (column n INT64) (tenant-key w) (with (settings max_age = '1 day')))"},
+		{"CREATE STREAM s (w workspace_id, n INT64) TENANT KEY (w) SET max_age = 1d", "(create-stream s (column w (named workspace_id)) (column n INT64) (tenant-key w) (with (settings max_age = 1d)))"},
 		{
-			"CREATE STREAM IF NOT EXISTS billing.invoice_paid (invoice_id billing.invoice_id, amount DECIMAL(12, 2), paid_at TIMESTAMP DEFAULT NOW(), CHECK (amount >= 0)) WITH (max_age = '7 days')",
-			"(create-stream if-not-exists billing.invoice_paid (column invoice_id (named billing.invoice_id)) (column amount (DECIMAL 12 2)) (column paid_at TIMESTAMP (default (call NOW))) (check (>= amount 0)) (with (settings max_age = '7 days')))",
+			"CREATE STREAM IF NOT EXISTS billing.invoice_paid (invoice_id billing.invoice_id, amount DECIMAL(12, 2), paid_at TIMESTAMP DEFAULT NOW(), CHECK (amount >= 0)) SET max_age = 7d",
+			"(create-stream if-not-exists billing.invoice_paid (column invoice_id (named billing.invoice_id)) (column amount (DECIMAL 12 2)) (column paid_at TIMESTAMP (default (call NOW))) (check (>= amount 0)) (with (settings max_age = 7d)))",
 		},
 
 		// ALTER STREAM.
-		{"ALTER STREAM s SET (max_age = NULL)", "(alter-stream s (settings max_age = NULL))"},
+		{"ALTER STREAM s SET max_age = NULL", "(alter-stream s (settings max_age = NULL))"},
 		{"ALTER STREAM s SET a = 1", "(alter-stream s (settings a = 1))"},
 		{"ALTER STREAM s SET max_age = 7d, max_bytes = 1GiB", "(alter-stream s (settings max_age = 7d, max_bytes = 1GiB))"},
 		{"ALTER STREAM s SET ttl = x", "(alter-stream s (settings ttl = x))"},
 		{"ALTER STREAM s SET TTL = x", "(alter-stream s (settings TTL = x))"},
 		{"ALTER STREAM s SET \"TTL\" = x", "(alter-stream s (settings \"TTL\" = x))"},
 		{"CREATE STREAM s SET max_age = 7d, max_bytes = NULL", "(create-stream s (with (settings max_age = 7d, max_bytes = NULL)))"},
-		{"alter stream app.s set (on_full = 'DROP_OLDEST', max_size = '1.5 GiB')", "(alter-stream app.s (settings on_full = 'DROP_OLDEST', max_size = '1.5 GiB'))"},
+		{"alter stream app.s set on_full = 'DROP_OLDEST', max_bytes = 1.5GiB", "(alter-stream app.s (settings on_full = 'DROP_OLDEST', max_bytes = 1.5GiB))"},
 		{"ALTER STREAM billing.invoice_paid ADD COLUMN note Nullable(STRING)", "(alter-stream billing.invoice_paid (add-column (column note (NULLABLE STRING))))"},
 		{"ALTER STREAM billing.invoice_paid RENAME TO payments", "(alter-stream billing.invoice_paid (rename-to payments))"},
 		{"ALTER STREAM billing.invoice_paid ADD CONSTRAINT c CHECK (note IS NOT NULL)", "(alter-stream billing.invoice_paid (add (check c (not-is-null note))))"},
@@ -70,12 +68,12 @@ func TestStreamStatements(t *testing.T) {
 		},
 		{"EMIT INTO s (a) VALUES (p) HEADERS h || MAP[] FROM t", "(emit s (columns a) (values p) (headers (|| h (map))) (from t))"},
 		{
-			"EMIT INTO t VISIBLE AT NOW() + INTERVAL '1 hour'",
-			"(emit t (visible-at (+ (call NOW) (INTERVAL '1 hour'))))",
+			"EMIT INTO t VISIBLE AT NOW() + 1h",
+			"(emit t (visible-at (+ (call NOW) 1h)))",
 		},
 		{
-			"EMIT INTO t (p) VALUES ($p1) VISIBLE AFTER INTERVAL '30 minutes' NAMED 'order:123:expire' ON CONFLICT IGNORE RETURNING _receipt",
-			"(emit t (columns p) (values $p1) (visible-after (INTERVAL '30 minutes') (named 'order:123:expire') on-conflict-ignore) (returning [_receipt]))",
+			"EMIT INTO t (p) VALUES ($p1) VISIBLE AFTER 30m NAMED 'order:123:expire' ON CONFLICT IGNORE RETURNING _receipt",
+			"(emit t (columns p) (values $p1) (visible-after 30m (named 'order:123:expire') on-conflict-ignore) (returning [_receipt]))",
 		},
 		{
 			"EMIT INTO t (p) VALUES ($p1) VISIBLE AT $p2 NAMED $p3 ON CONFLICT REJECT",
@@ -96,8 +94,8 @@ func TestStreamStatements(t *testing.T) {
 			"(emit billing.invoice_paid (columns invoice_id amount) (values $p1 $p2) (values 1 2) (ordering-key 'k') (headers (map (=> 'h' 'v'))) (returning [_event_id, invoice_id]))",
 		},
 		{
-			"EMIT INTO billing.invoice_overdue (invoice_id, amount) VALUES (i.id, i.amount) VISIBLE AFTER INTERVAL '1 hour' NAMED 'n' ON CONFLICT IGNORE FROM billing.invoices AS i WHERE i.status = 'UNPAID' ORDER BY i.due_date RETURNING _event_id, _receipt",
-			"(emit billing.invoice_overdue (columns invoice_id amount) (values i.id i.amount) (visible-after (INTERVAL '1 hour') (named 'n') on-conflict-ignore) (from (billing.invoices as i)) (where (= i.status 'UNPAID')) (order-by i.due_date) (returning [_event_id, _receipt]))",
+			"EMIT INTO billing.invoice_overdue (invoice_id, amount) VALUES (i.id, i.amount) VISIBLE AFTER 1h NAMED 'n' ON CONFLICT IGNORE FROM billing.invoices AS i WHERE i.status = 'UNPAID' ORDER BY i.due_date RETURNING _event_id, _receipt",
+			"(emit billing.invoice_overdue (columns invoice_id amount) (values i.id i.amount) (visible-after 1h (named 'n') on-conflict-ignore) (from (billing.invoices as i)) (where (= i.status 'UNPAID')) (order-by i.due_date) (returning [_event_id, _receipt]))",
 		},
 		{"EMIT INTO billing.daily_report_ticks", "(emit billing.daily_report_ticks)"},
 		{
@@ -105,8 +103,8 @@ func TestStreamStatements(t *testing.T) {
 			"(emit async shop.card_refresh (columns shop customer name version) (values h.shop h.customer $name $version) (from (shop.card_holders as h)) (returning [_event_id]))",
 		},
 		{
-			"EMIT INTO billing.daily_report_ticks VISIBLE AFTER INTERVAL '10 minutes'",
-			"(emit billing.daily_report_ticks (visible-after (INTERVAL '10 minutes')))",
+			"EMIT INTO billing.daily_report_ticks VISIBLE AFTER 10m",
+			"(emit billing.daily_report_ticks (visible-after 10m))",
 		},
 		{
 			"EMIT INTO billing.invoice_notices (invoice_id, send_delay) VALUES (u.invoice_id, u.send_delay) VISIBLE AFTER u.send_delay NAMED u.name FROM unnest($notices) AS u(invoice_id UUID, send_delay INTERVAL, name STRING) ON ROW ERROR SKIP RETURNING _event_id, _receipt",
@@ -135,8 +133,8 @@ func TestStreamStatements(t *testing.T) {
 			"EMIT INTO stream (type) VALUES (type) ORDERING KEY key HEADERS headers VISIBLE AT visible NAMED named ON CONFLICT IGNORE FROM ordering WHERE at = after RETURNING conflict, ignore, reject, no, set",
 			"(emit stream (columns type) (values type) (ordering-key key) (headers headers) (visible-at visible (named named) on-conflict-ignore) (from ordering) (where (= at after)) (returning [conflict, ignore, reject, no, set]))",
 		},
-		{"CREATE STREAM stream WITH (set = 1, no = NULL)", "(create-stream stream (with (settings set = 1, no = NULL)))"},
-		{"ALTER STREAM set SET (stream = 1)", "(alter-stream set (settings stream = 1))"},
+		{"CREATE STREAM stream SET set = 1, no = NULL", "(create-stream stream (with (settings set = 1, no = NULL)))"},
+		{"ALTER STREAM set SET stream = 1", "(alter-stream set (settings stream = 1))"},
 		{"TRUNCATE STREAM stream", "(truncate-stream stream)"},
 		{"TRUNCATE TABLE stream", "(truncate-table stream)"},
 		{"DROP STREAM emit", "(drop-stream emit)"},
@@ -174,12 +172,10 @@ func TestStreamStatementErrors(t *testing.T) {
 		{"CREATE STREAM s ('max_age' = NULL)", "'max_age'", "expected the name of a column or a constraint, found a string literal"},
 		{"CREATE QUEUE", "", "expected the name of a queue, found the end of the statement"},
 		{"CREATE QUEUE q ()", ")", "expected the name of a column or a constraint, found ')'"},
-		{"CREATE QUEUE q (max_age = '1 day')", "=", "expected a type, found '='"},
-		{"CREATE QUEUE q WITH ()", ")", "expected the name of a setting, found ')'"},
+		{"CREATE QUEUE q (max_age = 1d)", "=", "expected a type, found '='"},
 		{"CREATE QUEUE q (a INT64) SHARED", "SHARED", "expected the end of the statement, found a name"},
 		{"CREATE QUEUE q TENANT KEY (a)", "TENANT", "expected the end of the statement, found a name"},
-		{"CREATE QUEUE q (t tid) TENANT KEY (t) WITH (max_size = NULL) WITH (a = 1)", "WITH (a", "expected the end of the statement, found a reserved word"},
-		{"ALTER QUEUE q SET ()", ")", "expected the name of a setting, found ')'"},
+		{"CREATE QUEUE q (t tid) TENANT KEY (t) SET max_bytes = NULL SET a = 1", "SET a", "expected the end of the statement, found a name"},
 		{"ALTER QUEUE q", "", "expected ADD, DROP, RENAME, ALTER, REBUILD, or SET, found the end of the statement"},
 		{"DROP QUEUE", "", "expected the name of a queue, found the end of the statement"},
 		{"DROP QUEUE q RESTRICT", "RESTRICT", "expected the end of the statement, found a name"},
@@ -199,9 +195,7 @@ func TestStreamStatementErrors(t *testing.T) {
 		{"ALTER QUEUE q SET", "", "expected the name of a setting, found the end of the statement"},
 		{"CREATE STREAM IF EXISTS s", "EXISTS", "expected the end of the statement, found a name"},
 		{"ALTER STREAM s (a = 1)", "(", "expected ADD, DROP, RENAME, ALTER, REBUILD, or SET, found '('"},
-		{"ALTER STREAM s SET ()", ")", "expected the name of a setting, found ')'"},
 		{"ALTER STREAM s", "", "expected ADD, DROP, RENAME, ALTER, REBUILD, or SET, found the end of the statement"},
-		{"CREATE STREAM s WITH ()", ")", "expected the name of a setting, found ')'"},
 		{"DROP STREAM", "", "expected the name of a stream, found the end of the statement"},
 		{"DROP STREAM s RESTRICT", "RESTRICT", "expected the end of the statement, found a name"},
 		{"TRUNCATE STREAM", "", "expected the name of a stream, found the end of the statement"},
@@ -262,7 +256,7 @@ func TestStreamPositions(t *testing.T) {
 		t.Fatal(err)
 	}
 	e := parsed.Statement.(*Emit)
-	const create = "CREATE STREAM s WITH (max_age = '7 days', max_size = NULL)"
+	const create = "CREATE STREAM s SET max_age = 7d, max_bytes = NULL"
 	parsed, err = Parse(create)
 	if err != nil {
 		t.Fatal(err)
@@ -274,7 +268,7 @@ func TestStreamPositions(t *testing.T) {
 		t.Fatal(err)
 	}
 	tr := parsed.Statement.(*TruncateStream)
-	const alter = "ALTER STREAM s SET (on_full = 'REJECT')"
+	const alter = "ALTER STREAM s SET on_full = 'REJECT'"
 	parsed, err = Parse(alter)
 	if err != nil {
 		t.Fatal(err)
@@ -310,10 +304,10 @@ func TestStreamPositions(t *testing.T) {
 		{emit, e.OrderBy[0].Expr, "o RETURNING"},
 		{emit, e.Returning[0].Expr, "x"},
 		{create, c, "CREATE"},
-		{create, c.Name, "s WITH"},
+		{create, c.Name, "s SET"},
 		{create, c.Settings[0].Name, "max_age"},
-		{create, c.Settings[0].Value, "'7 days'"},
-		{create, c.Settings[1].Name, "max_size"},
+		{create, c.Settings[0].Value, "7d"},
+		{create, c.Settings[1].Name, "max_bytes"},
 		{create, c.Settings[1].Value, "NULL"},
 		{alter, a, "ALTER"},
 		{alter, a.Settings[0].Value, "'REJECT'"},

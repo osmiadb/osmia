@@ -55,7 +55,7 @@ func (c schedulesCatalog) Descriptor(id catalog.ObjectID) (catalog.Descriptor, b
 // and the defaults of the others.
 func TestCreateScheduleBindsItsSettings(t *testing.T) {
 	c := newSchedulesCatalog()
-	s, err := bindIn(t, "CREATE SCHEDULE billing_report WITH (cron = '0 9 * * *', time_zone = 'Asia/Tokyo', ack_wait = '2 minutes', dead_letter_max_size = '1 MiB')", c, c)
+	s, err := bindIn(t, "CREATE SCHEDULE billing_report SET cron = '0 9 * * *', time_zone = 'Asia/Tokyo', ack_wait = 2m, dead_letter_max_bytes = 1MiB", c, c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,8 +82,8 @@ func TestCreateScheduleBindsItsSettings(t *testing.T) {
 func TestCreateScheduleTakesAFreeName(t *testing.T) {
 	c := newSchedulesCatalog()
 	for _, sql := range []string{
-		"CREATE SCHEDULE IF NOT EXISTS nightly WITH (cron = '0 9 * * *')",
-		"CREATE SCHEDULE IF NOT EXISTS jobs WITH (max_inflight = 0)",
+		"CREATE SCHEDULE IF NOT EXISTS nightly SET cron = '0 9 * * *'",
+		"CREATE SCHEDULE IF NOT EXISTS jobs SET max_delivering = 0",
 	} {
 		if s, err := bindIn(t, sql, c, c); err != nil {
 			t.Errorf("bind %q: %v", sql, err)
@@ -91,17 +91,17 @@ func TestCreateScheduleTakesAFreeName(t *testing.T) {
 			t.Errorf("bind %q = %T, want Nothing", sql, s)
 		}
 	}
-	if _, err := bindIn(t, "CREATE SCHEDULE "+strings.Repeat("a", 63)+" WITH (cron = '0 9 * * *')", c, c); err != nil {
+	if _, err := bindIn(t, "CREATE SCHEDULE "+strings.Repeat("a", 63)+" SET cron = '0 9 * * *'", c, c); err != nil {
 		t.Errorf("CREATE SCHEDULE of a name of 63 bytes: %v", err)
 	}
 	for sql, want := range map[string]reasons.Error{
-		"CREATE SCHEDULE nightly WITH (cron = '0 9 * * *')":                           reasons.ObjectAlreadyExists,
-		"CREATE SCHEDULE jobs WITH (cron = '0 9 * * *')":                              reasons.ObjectAlreadyExists,
-		"CREATE SCHEDULE " + strings.Repeat("a", 64) + " WITH (cron = '0 9 * * *')":   reasons.InvalidValue,
-		`CREATE SCHEDULE "Daily" WITH (cron = '0 9 * * *')`:                           reasons.InvalidValue,
-		"CREATE SCHEDULE s WITH (cron = '0 9 * * *', retry_delay_min = '10 minutes')": reasons.InvalidValue,
+		"CREATE SCHEDULE nightly SET cron = '0 9 * * *'":                         reasons.ObjectAlreadyExists,
+		"CREATE SCHEDULE jobs SET cron = '0 9 * * *'":                            reasons.ObjectAlreadyExists,
+		"CREATE SCHEDULE " + strings.Repeat("a", 64) + " SET cron = '0 9 * * *'": reasons.InvalidValue,
+		`CREATE SCHEDULE "Daily" SET cron = '0 9 * * *'`:                         reasons.InvalidValue,
+		"CREATE SCHEDULE s SET cron = '0 9 * * *', retry_delay_min = 10m":        reasons.InvalidValue,
 		"CREATE SCHEDULE s": reasons.InvalidRequest,
-		"CREATE SCHEDULE nowhere.s WITH (cron = '0 9 * * *')": reasons.ObjectNotFound,
+		"CREATE SCHEDULE nowhere.s SET cron = '0 9 * * *'": reasons.ObjectNotFound,
 	} {
 		_, err := bindIn(t, sql, c, c)
 		if got := reasonOf(err); got != want {
@@ -116,7 +116,7 @@ func TestCreateScheduleTakesAFreeName(t *testing.T) {
 // the Schedule fails with INVALID_VALUE.
 func TestAlterScheduleChangesTheSettingsThatItWrites(t *testing.T) {
 	c := newSchedulesCatalog()
-	s, err := bindIn(t, "ALTER SCHEDULE nightly SET (cron = '0 3 * * *', max_inflight = 4)", c, c)
+	s, err := bindIn(t, "ALTER SCHEDULE nightly SET cron = '0 3 * * *', max_delivering = 4", c, c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +129,7 @@ func TestAlterScheduleChangesTheSettingsThatItWrites(t *testing.T) {
 	if c["nightly"].(*catalog.Schedule).MaxInflight != opt.Some[uint64](1) {
 		t.Error("ALTER SCHEDULE changed the definition in the catalog")
 	}
-	_, err = bindIn(t, "ALTER SCHEDULE nightly SET (retry_delay_min = '2 minutes')", c, c)
+	_, err = bindIn(t, "ALTER SCHEDULE nightly SET retry_delay_min = 2m", c, c)
 	if got := reasonOf(err); got != reasons.InvalidValue {
 		t.Errorf("ALTER SCHEDULE with a retry_delay_min over retry_delay_max: %v, want INVALID_VALUE", err)
 	}
@@ -143,7 +143,7 @@ func TestAStatementOnAScheduleFindsOnlyASchedule(t *testing.T) {
 	c := newSchedulesCatalog()
 	for _, name := range []string{"missing", "jobs", strings.Repeat("a", 64)} {
 		for _, sql := range []string{
-			"ALTER SCHEDULE " + name + " SET (max_inflight = 2)",
+			"ALTER SCHEDULE " + name + " SET max_delivering = 2",
 			"DROP SCHEDULE " + name,
 		} {
 			_, err := bindIn(t, sql, c, c)

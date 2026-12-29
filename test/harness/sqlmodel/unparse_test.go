@@ -201,3 +201,11 @@ func TestUnparsePrintsTheAliasOrderAndLimitOfAWrite(t *testing.T) {
 	checkUnparse(t, snap, cur, st, "DELETE FROM t AS a ORDER BY a.v LIMIT 2 RETURNING a.*", nil,
 		`DELETE FROM "u" AS "a" ORDER BY "a"."w" NULLS LAST LIMIT 2 RETURNING "a"."k" AS "k", "a"."w" AS "v", "a"."s" AS "s", "a"."o" AS "o"`)
 }
+
+func TestUnparseFormatsIntervalLiteralsAsUnitForm(t *testing.T) {
+	snap := snapshot(t)
+	cur := renamed(t, snap)
+	st := state(t, cur)
+	checkUnparse(t, snap, cur, st, "SELECT INTERVAL '1 day 2 hours' AS a, INTERVAL '0 seconds' AS b, INTERVAL '-90 minutes' AS c, INTERVAL '1 day' - INTERVAL '-90 minutes' AS d FROM t ORDER BY k LIMIT 1", nil,
+		`SELECT 1d2h AS "a", 0s AS "b", (-1h30m) AS "c", 1d - (-1h30m) AS "d" FROM "u" AS "t" ORDER BY "t"."k" NULLS LAST LIMIT 1`)
+}

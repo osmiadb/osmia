@@ -131,7 +131,7 @@ func init() {
 	floatLit := func(g *exprGen) string { return []string{"0.1", "1.5", "2", "-0.5", "1e300", "0"}[g.r.IntN(6)] }
 	strLit := func(g *exprGen) string { return quote(exStrings[g.r.IntN(len(exStrings))]) }
 	ivLit := func(g *exprGen) string {
-		return "INTERVAL '" + []string{"1 day", "-2 days", "3 hours", "1.5 seconds", "-1 day -1 microsecond"}[g.r.IntN(5)] + "'"
+		return []string{"1d", "(-2d)", "3h", "1.5s", "(-1d1us)"}[g.r.IntN(5)]
 	}
 	exprForms[sqltypes.Int64] = append([]exprForm{
 		binop(sqltypes.Int64, "+"), binop(sqltypes.Int64, "-"), binop(sqltypes.Int64, "*"), binop(sqltypes.Int64, "/"), binop(sqltypes.Int64, "%"),
@@ -288,7 +288,11 @@ func init() {
 		if g.r.IntN(8) == 0 {
 			return ivLit(g)
 		}
-		return "INTERVAL '" + strconv.Itoa(g.r.IntN(41)-20) + " days'"
+		d := g.r.IntN(41) - 20
+		if d < 0 {
+			return "(-" + strconv.Itoa(-d) + "d)"
+		}
+		return strconv.Itoa(d) + "d"
 	}
 	exprForms[sqltypes.Date] = []exprForm{
 		plain(func(g *exprGen, d int) string {
@@ -452,7 +456,7 @@ var comparisonLiterals = sqltypes.NewTable(sqltypes.Cases[opt.Val[string]]{
 	Uuid:      opt.None[string](),
 	Timestamp: opt.Some("'2026-06-01T00:00:00Z'"),
 	Date:      opt.Some("'2026-06-01'"),
-	Interval:  opt.Some("'1 day'"),
+	Interval:  opt.Some("1d"),
 	Json:      opt.None[string](),
 	Array:     opt.None[string](),
 	Struct:    opt.None[string](),

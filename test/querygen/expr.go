@@ -313,7 +313,7 @@ func (g *Gen) derived(sc *scope, t *typ, depth int) (string, bool) {
 		case nomDateType.base():
 			switch g.r.IntN(4) {
 			case 0:
-				return e(t) + g.one(" + ", " - ") + g.one("INTERVAL '1 day'", "INTERVAL '2 days'"), true
+				return e(t) + g.one(" + ", " - ") + g.one("1d", "2d"), true
 			case 1:
 				g.mark("query_calendar_function")
 				return "add_months(" + g.expr(sc, t, depth) + ", " + g.one("1", "-1", "13") + ")", true
@@ -468,7 +468,7 @@ func (g *Gen) derived(sc *scope, t *typ, depth int) (string, bool) {
 	case dateType.base():
 		switch g.r.IntN(5) {
 		case 0:
-			return e(t) + g.one(" + ", " - ") + g.one("INTERVAL '1 day'", "INTERVAL '2 days'", "INTERVAL '0 seconds'"), true
+			return e(t) + g.one(" + ", " - ") + g.one("1d", "2d", "0s"), true
 		case 1:
 			g.mark("query_calendar_function")
 			return "to_date(" + g.expr(sc, g.one2(timeType, nomTimeType), depth) + ", " + g.of(timeZones) + ")", true

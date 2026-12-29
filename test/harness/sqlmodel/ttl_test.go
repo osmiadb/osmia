@@ -36,7 +36,7 @@ func mustArray(t *testing.T, elem types.Type) types.Type {
 
 func mustInterval(t *testing.T, s string) Value {
 	t.Helper()
-	iv, err := timeval.ParseInterval(s)
+	iv, err := timeval.ParseUnitInterval(s)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +118,7 @@ func TestTTLMultiHopLinksPrecedenceGeneratedDeltasAndHooks(t *testing.T) {
 			{
 				ID: 4, Name: "secret", Type: mustNullable(t, types.Of(types.String)),
 				TTL: opt.Some(catalog.ColumnTTLSpec{
-					Expr:    catalog.Expression{SQL: "received_at + INTERVAL '1 hour'"},
+					Expr:    catalog.Expression{SQL: "received_at + 1h"},
 					SetExpr: catalog.Expression{SQL: "NULL"},
 				}),
 			},
@@ -173,12 +173,12 @@ func TestTTLMultiHopLinksPrecedenceGeneratedDeltasAndHooks(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := NewState(cat)
-	mustPut(t, st, idPlans, []Value{history.StringValue("short"), mustInterval(t, "2 hours")})
+	mustPut(t, st, idPlans, []Value{history.StringValue("short"), mustInterval(t, "2h")})
 	mustPut(t, st, idPlans, []Value{history.StringValue("nullplan"), history.NullValue()})
 	mustPut(t, st, idWorkspaces, []Value{history.StringValue("ws1"), history.StringValue("short"), history.BoolValue(false), history.NullValue()})
 	mustPut(t, st, idWorkspaces, []Value{history.StringValue("ws_missing_plan"), history.StringValue("deleted"), history.BoolValue(false), history.NullValue()})
 	mustPut(t, st, idWorkspaces, []Value{history.StringValue("ws_null_plan"), history.StringValue("nullplan"), history.BoolValue(false), history.NullValue()})
-	mustPut(t, st, idWorkspaces, []Value{history.StringValue("ws_overflow"), history.StringValue("short"), history.BoolValue(true), mustInterval(t, "3650000 days")})
+	mustPut(t, st, idWorkspaces, []Value{history.StringValue("ws_overflow"), history.StringValue("short"), history.BoolValue(true), mustInterval(t, "3650000d")})
 
 	bt, err := BindTTL(cat, idUsage)
 	if err != nil {
@@ -312,7 +312,7 @@ func TestTTLMultiHopLinksPrecedenceGeneratedDeltasAndHooks(t *testing.T) {
 			{
 				ID: 3, Name: "tok", Type: types.Of(types.String),
 				TTL: opt.Some(catalog.ColumnTTLSpec{
-					Expr:    catalog.Expression{SQL: "received_at + INTERVAL '1 hour'"},
+					Expr:    catalog.Expression{SQL: "received_at + 1h"},
 					SetExpr: catalog.Expression{SQL: "'redacted'"},
 				}),
 			},
@@ -393,7 +393,7 @@ func TestTTLHooksDependentsEitherDeleteOnlyAndBranches(t *testing.T) {
 	}
 	colTTLNull := func(tbl *catalog.Table) {
 		tbl.Columns[2].TTL = opt.Some(catalog.ColumnTTLSpec{
-			Expr:    catalog.Expression{SQL: "at + INTERVAL '1 hour'"},
+			Expr:    catalog.Expression{SQL: "at + 1h"},
 			SetExpr: catalog.Expression{SQL: "NULL"},
 		})
 	}
@@ -628,7 +628,7 @@ func TestTTLHooksDependentsEitherDeleteOnlyAndBranches(t *testing.T) {
 				name: "column_ttl_deadline",
 				editTbl: func(tbl *catalog.Table) {
 					tbl.Columns[2].TTL = opt.Some(catalog.ColumnTTLSpec{
-						Expr:    catalog.Expression{SQL: "CASE WHEN id IN (1, 1 / (id - 1)) THEN at + INTERVAL '1 hour' ELSE NULL END"},
+						Expr:    catalog.Expression{SQL: "CASE WHEN id IN (1, 1 / (id - 1)) THEN at + 1h ELSE NULL END"},
 						SetExpr: catalog.Expression{SQL: "'masked'"},
 					})
 				},
@@ -637,7 +637,7 @@ func TestTTLHooksDependentsEitherDeleteOnlyAndBranches(t *testing.T) {
 				name: "column_ttl_set_expr",
 				editTbl: func(tbl *catalog.Table) {
 					tbl.Columns[2].TTL = opt.Some(catalog.ColumnTTLSpec{
-						Expr:    catalog.Expression{SQL: "at + INTERVAL '1 hour'"},
+						Expr:    catalog.Expression{SQL: "at + 1h"},
 						SetExpr: catalog.Expression{SQL: "CASE WHEN 1 IN (1, 1 / 0) THEN 'masked' ELSE 'other' END"},
 					})
 				},
@@ -775,7 +775,7 @@ func TestTTLHooksDependentsEitherDeleteOnlyAndBranches(t *testing.T) {
 
 		catUpd, stUpd := newEnv(t, func(tbl *catalog.Table) {
 			tbl.Columns[2].TTL = opt.Some(catalog.ColumnTTLSpec{
-				Expr:    catalog.Expression{SQL: "at + INTERVAL '1 hour'"},
+				Expr:    catalog.Expression{SQL: "at + 1h"},
 				SetExpr: catalog.Expression{SQL: "'masked'"},
 			})
 			tbl.Indexes = []catalog.Index{{ID: 1, Column: 3, KeyVersion: catalog.NewEntryKeyVersion, Stage: catalog.StageDeleteOnly}}
@@ -917,7 +917,7 @@ func TestTTLHooksDependentsEitherDeleteOnlyAndBranches(t *testing.T) {
 				name: "column_ttl_set_expr_div_zero", evalAt: base.Add(2 * time.Hour), want: TTLSkipDivisionByZero,
 				editTbl: func(tbl *catalog.Table) {
 					tbl.Columns[2].TTL = opt.Some(catalog.ColumnTTLSpec{
-						Expr:    catalog.Expression{SQL: "at + INTERVAL '1 hour'"},
+						Expr:    catalog.Expression{SQL: "at + 1h"},
 						SetExpr: catalog.Expression{SQL: "CASE WHEN 1 / 0 = 0 THEN 'a' ELSE 'b' END"},
 					})
 				},
@@ -927,7 +927,7 @@ func TestTTLHooksDependentsEitherDeleteOnlyAndBranches(t *testing.T) {
 				editTbl: func(tbl *catalog.Table) {
 					tbl.Columns[2].Type = types.Of(types.String)
 					tbl.Columns[2].TTL = opt.Some(catalog.ColumnTTLSpec{
-						Expr:    catalog.Expression{SQL: "at + INTERVAL '1 hour'"},
+						Expr:    catalog.Expression{SQL: "at + 1h"},
 						SetExpr: catalog.Expression{SQL: "NULL"},
 					})
 				},

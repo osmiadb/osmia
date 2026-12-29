@@ -698,10 +698,10 @@ func AuthCreateTokensOp(p AuthLoadPlan, shaByName map[string]string) TxOp {
 	for _, spec := range p.TokenSpecs {
 		hexSum := shaByName[spec.Name]
 		if expAt, ok := spec.ExpiresAt.Get(); ok {
-			stmts = append(stmts, fmt.Sprintf("CREATE TOKEN %s WITH (role = '%s', sha256 = '%s', expires_at = '%s')", spec.Name, spec.Role, hexSum, expAt.UTC().Format(time.RFC3339)))
+			stmts = append(stmts, fmt.Sprintf("CREATE TOKEN %s SET role = '%s', sha256 = '%s', expires_at = '%s'", spec.Name, spec.Role, hexSum, expAt.UTC().Format(time.RFC3339)))
 			continue
 		}
-		stmts = append(stmts, fmt.Sprintf("CREATE TOKEN %s WITH (role = '%s', sha256 = '%s')", spec.Name, spec.Role, hexSum))
+		stmts = append(stmts, fmt.Sprintf("CREATE TOKEN %s SET role = '%s', sha256 = '%s'", spec.Name, spec.Role, hexSum))
 	}
 	return AuthDDLOp(authSetupMarkerBase+3, stmts...)
 }
@@ -754,7 +754,7 @@ func AuthTokenChangeOp(p AuthLoadPlan, newSHA string) TxOp {
 	if p.DropTokenChange {
 		return AuthDDLOp(authWorker1Base+1, "DROP TOKEN "+AuthTokChange)
 	}
-	return AuthDDLOp(authWorker1Base+1, "ALTER TOKEN "+AuthTokChange+" SET (sha256 = '"+newSHA+"')")
+	return AuthDDLOp(authWorker1Base+1, "ALTER TOKEN "+AuthTokChange+" SET sha256 = '"+newSHA+"'")
 }
 
 // AuthReplaySeedOp returns the keyed ExecuteTx committed by t_tx_rev before
@@ -827,7 +827,7 @@ func AuthRotateSeedOp() TxOp {
 
 // AuthRotateTokenOp rotates t_tok_rot to newSHA.
 func AuthRotateTokenOp(newSHA string) TxOp {
-	return AuthDDLOp(authWorker2Base+5, "ALTER TOKEN "+AuthTokRotate+" SET (sha256 = '"+newSHA+"')")
+	return AuthDDLOp(authWorker2Base+5, "ALTER TOKEN "+AuthTokRotate+" SET sha256 = '"+newSHA+"'")
 }
 
 // AuthMidTxInsertSteps returns the interactive Transaction steps run across a

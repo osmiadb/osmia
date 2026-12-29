@@ -46,21 +46,22 @@ func TestCheckDefsValidatesCreateAlterAndDrop(t *testing.T) {
 	}
 
 	sc := NewChecker()
-	createStmt := parse("CREATE SCHEDULE s WITH (cron = '*/5 * * * *', max_size = '8 MiB')")
+	createStmt := parse("CREATE SCHEDULE s SET cron = '*/5 * * * *', max_bytes = 8MiB, max_delivering = 2")
 	want := defaultSchedule(schedID)
 	if want.CompletedMaxAge != opt.Some(catalog.ScheduleCompletedMaxAgeDefaultMicros) || want.CompletedMaxSize != opt.Some(catalog.CompletedMaxSizeDefaultBytes) {
 		t.Fatalf("defaultSchedule completed defaults = (%+v, %+v), want (%d, %d)", want.CompletedMaxAge, want.CompletedMaxSize, catalog.ScheduleCompletedMaxAgeDefaultMicros, catalog.CompletedMaxSizeDefaultBytes)
 	}
 	want.Cron = "*/5 * * * *"
 	want.MaxSizeBytes = 8 << 20
+	want.MaxInflight = opt.Some[uint64](2)
 	want.Anchor = catalog.StampAt(ids.EpochMicrosOf(at))
 
-	// Clean create with explicit completed_max_age / completed_max_size overrides.
-	overrideStmt := parse("CREATE SCHEDULE s WITH (cron = '*/5 * * * *', completed_max_age = '0 seconds', completed_max_size = '2 MiB')")
+	// Clean create with explicit completed_max_age / completed_max_bytes overrides.
+	overrideStmt := parse("CREATE SCHEDULE s SET cron = '*/5 * * * *', completed_max_age = 0s, completed_max_bytes = 1.5MiB")
 	wantOverride := defaultSchedule(schedID)
 	wantOverride.Cron = "*/5 * * * *"
 	wantOverride.CompletedMaxAge = opt.Some[ids.DurationMicros](0)
-	wantOverride.CompletedMaxSize = opt.Some[uint64](2 << 20)
+	wantOverride.CompletedMaxSize = opt.Some[uint64](1536 << 10)
 	wantOverride.Anchor = catalog.StampAt(ids.EpochMicrosOf(at))
 	if created, vs := run(&sc, nil, map[string]catalog.ObjectID{"s": schedID}, map[catalog.ObjectID]*catalog.Schedule{schedID: wantOverride}, nil, overrideStmt); !created || len(vs) != 0 {
 		t.Fatalf("override create = (%t, %v), want (true, nil)", created, vs)
@@ -96,7 +97,7 @@ func TestCheckDefsValidatesCreateAlterAndDrop(t *testing.T) {
 	// Clean alter and wrong anchor on alter.
 	sc.defs[schedID] = want
 	alterTime := at.Add(time.Minute)
-	alterStmt := parse("ALTER SCHEDULE s SET (cron = '*/10 * * * *', completed_max_age = '1 hour', completed_max_size = '1048576 B')")
+	alterStmt := parse("ALTER SCHEDULE s SET cron = '*/10 * * * *', completed_max_age = 1h, completed_max_bytes = 1048576B")
 	wantAlter := *want
 	wantAlter.Cron = "*/10 * * * *"
 	wantAlter.CompletedMaxAge = opt.Some[ids.DurationMicros](3600_000_000)
@@ -129,5 +130,11 @@ func TestCheckDefsValidatesCreateAlterAndDrop(t *testing.T) {
 	// Unexpected schedule descriptor and name.
 	if _, vs := run(&sc, nil, map[string]catalog.ObjectID{"x": 99}, map[catalog.ObjectID]*catalog.Schedule{99: want}, nil, parse("SELECT 1")); len(vs) != 2 {
 		t.Fatalf("unexpected write violations = %v, want 2 TX-2 violations", vs)
+	}
+
+	// Unified size setting rejects a quoted string literal.
+	badSize := *want
+	if err := scheduleSettings(&badSize, parse("CREATE SCHEDULE s SET cron = '*/5 * * * *', max_bytes = '8 MiB'").(*syntax.CreateSchedule).Settings); err == nil {
+		t.Fatal("scheduleSettings accepted string literal for max_bytes, want error")
 	}
 }

@@ -21,7 +21,7 @@ import (
 // them: one with EMIT, and one with a structured EmitMutation. Each tenant
 // then has events, and each shard of the load has two events of one Stream.
 // The limits of the Streams are small, so that the load reaches them: a
-// burst of large events passes the max_size or the max_size_per_tenant of
+// burst of large events passes the max_bytes or the max_bytes_per_tenant of
 // its Stream, which then rejects the EMIT, or drops the oldest events of the
 // shard or of the tenant. One Stream keeps its events for max_age only.
 //

@@ -25,7 +25,7 @@ import (
 //     "2026-01-15T09:00:00.5Z". A parameter can have a part of a
 //     microsecond, which the server cuts.
 //   - Date and Interval hold the text forms of DATE and INTERVAL, such as
-//     "2026-01-15" and "1 day 2 hours".
+//     "2026-01-15" and "1d2h".
 //   - JSON holds the text of a JSON document. A value of a row has the text
 //     form of JSON.
 //   - Array and Struct hold the elements and the fields in their order, and

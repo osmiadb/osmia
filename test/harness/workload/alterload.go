@@ -1110,12 +1110,12 @@ const (
 // and the Streams and the Queues of the changes.
 const (
 	CreateAltEvLink        = "CREATE TABLE " + altEvLink + " (k INT64, w STRING, PRIMARY KEY (k))"
-	createAltEvStream      = "CREATE STREAM " + AltEvStream + " (k INT64, w STRING, s Nullable(Struct(a INT64, b Nullable(STRING))), p Nullable(DECIMAL(10, 2)), gx Nullable(INT64) AS (k * 10) STORED, v Nullable(STRING) DEFAULT 'x', lk Nullable(INT64), CONSTRAINT alt_ev_s_ck CHECK (k >= 0), LINK el (lk) TO " + altEvLink + ") WITH (max_size = '64 MiB')"
-	createAltEvTenant      = "CREATE STREAM " + altEvTenant + " (g h_tenant, k INT64, w STRING, v Nullable(STRING) DEFAULT 'x') TENANT KEY (g) WITH (max_size_per_tenant = '16 MiB')"
-	createAltEvQueue       = "CREATE QUEUE " + altEvQueue + " (k INT64, w STRING, s Nullable(Struct(a INT64, b Nullable(STRING))), v Nullable(STRING) DEFAULT 'x') WITH (max_size = '64 MiB', max_inflight = 4)"
-	createAltEvTenantQueue = "CREATE QUEUE " + altEvTenantQueue + " (g h_tenant, k INT64, w STRING) TENANT KEY (g) WITH (max_inflight_per_tenant = 2)"
-	createAltEvCap         = "CREATE STREAM " + altEvCap + " (g h_tenant, k INT64, pad STRING) TENANT KEY (g) WITH (max_size = '8 MiB', max_size_per_tenant = '4 MiB')"
-	createAltEvCapQueue    = "CREATE QUEUE " + altEvCapQueue + " (k INT64, pad STRING) WITH (max_size = '4 MiB')"
+	createAltEvStream      = "CREATE STREAM " + AltEvStream + " (k INT64, w STRING, s Nullable(Struct(a INT64, b Nullable(STRING))), p Nullable(DECIMAL(10, 2)), gx Nullable(INT64) AS (k * 10) STORED, v Nullable(STRING) DEFAULT 'x', lk Nullable(INT64), CONSTRAINT alt_ev_s_ck CHECK (k >= 0), LINK el (lk) TO " + altEvLink + ") SET max_bytes = 64MiB"
+	createAltEvTenant      = "CREATE STREAM " + altEvTenant + " (g h_tenant, k INT64, w STRING, v Nullable(STRING) DEFAULT 'x') TENANT KEY (g) SET max_bytes_per_tenant = 16MiB"
+	createAltEvQueue       = "CREATE QUEUE " + altEvQueue + " (k INT64, w STRING, s Nullable(Struct(a INT64, b Nullable(STRING))), v Nullable(STRING) DEFAULT 'x') SET max_bytes = 64MiB, max_delivering = 4"
+	createAltEvTenantQueue = "CREATE QUEUE " + altEvTenantQueue + " (g h_tenant, k INT64, w STRING) TENANT KEY (g) SET max_delivering_per_tenant = 2"
+	createAltEvCap         = "CREATE STREAM " + altEvCap + " (g h_tenant, k INT64, pad STRING) TENANT KEY (g) SET max_bytes = 8MiB, max_bytes_per_tenant = 4MiB"
+	createAltEvCapQueue    = "CREATE QUEUE " + altEvCapQueue + " (k INT64, pad STRING) SET max_bytes = 4MiB"
 )
 
 // altEventsLater is the period of VISIBLE AFTER of the scheduled events of
@@ -1265,7 +1265,7 @@ func (p *Planner) eventsPlan() []TxOp {
 	ddl(stream(g, "ADD COLUMN c1 Nullable(INT64) DEFAULT 3"), stream(g, "ADD COLUMN c2 INT64 DEFAULT 7"),
 		stream(g, "ADD COLUMN ct Nullable(TIMESTAMP) DEFAULT NOW()"), stream(g, "ALTER COLUMN ct DROP DEFAULT"),
 		stream(te, "ADD COLUMN c Nullable(INT64) DEFAULT 4"), queue(q, "ADD COLUMN c Nullable(INT64) DEFAULT 6"),
-		queue(tq, "ADD COLUMN c Nullable(STRING) DEFAULT 'qt'"), queue(tq, "SET (max_inflight_per_tenant = 3)"))
+		queue(tq, "ADD COLUMN c Nullable(STRING) DEFAULT 'qt'"), queue(tq, "SET max_delivering_per_tenant = 3"))
 	read("", "SELECT * FROM "+g+" ORDER BY _seq")
 	read("", "SELECT * FROM scheduled_events("+g+")")
 	read(tn, "SELECT * FROM "+te)
@@ -1348,7 +1348,7 @@ func (p *Planner) eventsPlan() []TxOp {
 		"ADD CONSTRAINT alt_ev_s_u UNIQUE (k)",
 		"ALTER COLUMN k SET DATA TYPE STRING",
 		"ALTER COLUMN s ADD FIELD z INT64",
-		"SET (max_inflight = 3)",
+		"SET max_delivering = 3",
 	} {
 		probe(invalid, stream(g, action))
 	}
@@ -1356,14 +1356,14 @@ func (p *Planner) eventsPlan() []TxOp {
 	for _, action := range []string{"DROP COLUMN g", "ALTER COLUMN g SET DATA TYPE STRING", "ALTER COLUMN g SET DEFAULT 'a'"} {
 		probe(invalid, stream(te, action))
 	}
-	for _, action := range []string{"SET (max_size_per_tenant = '1 MiB')", "SET (max_age = '1 hour')", "SET (max_inflight_per_tenant = 2)", "ADD COLUMN gq Nullable(INT64) AS (k + 1) STORED"} {
+	for _, action := range []string{"SET max_bytes_per_tenant = 1MiB", "SET max_age = 1h", "SET max_delivering_per_tenant = 2", "ADD COLUMN gq Nullable(INT64) AS (k + 1) STORED"} {
 		probe(invalid, queue(q, action))
 	}
 	// The settings, the drops of columns, and RENAME TO, while the workers
 	// emit to both names.
-	ddl(stream(g, "SET (max_age = '720 hours', max_size = '48 MiB')"), stream(g, "SET (max_age = NULL)"), stream(g, "RENAME TO "+altEvStreamR),
-		stream(te, "DROP COLUMN v"), stream(te, "SET (max_size_per_tenant = '32 MiB')"),
-		queue(q, "DROP COLUMN v"), queue(q, "SET (max_inflight = 8, ack_wait = '10 seconds', max_deliver = 5)"), queue(q, "RENAME TO "+altEvQueueR))
+	ddl(stream(g, "SET max_age = 720h, max_bytes = 48MiB"), stream(g, "SET max_age = NULL"), stream(g, "RENAME TO "+altEvStreamR),
+		stream(te, "DROP COLUMN v"), stream(te, "SET max_bytes_per_tenant = 32MiB"),
+		queue(q, "DROP COLUMN v"), queue(q, "SET max_delivering = 8, ack_wait = 10s, max_deliver = 5"), queue(q, "RENAME TO "+altEvQueueR))
 	emit("", emitStep(altEvStreamR, kw, false, row()))
 	read("", "SELECT * FROM "+altEvStreamR+" ORDER BY _seq")
 	read("", "CROSS TENANT SELECT * FROM "+te)
@@ -1384,17 +1384,17 @@ func (p *Planner) eventsPlan() []TxOp {
 	capEmit(tn, c, false, full, "")
 	capEmit("", cq, true, full, "")
 	capEmit("", cq, true, full, "")
-	ddl(stream(c, "SET (max_size_per_tenant = '1 MiB')"), queue(cq, "SET (max_size = '1 MiB')"))
+	ddl(stream(c, "SET max_bytes_per_tenant = 1MiB"), queue(cq, "SET max_bytes = 1MiB"))
 	capEmit(tn, c, false, small, reasons.TenantQuotaExceeded.Reason())
 	capEmit("", cq, true, small, reasons.BufferFull.Reason())
-	ddl(stream(c, "SET (max_size_per_tenant = '4 MiB', max_size = '1 MiB')"), queue(cq, "SET (max_size = NULL)"))
+	ddl(stream(c, "SET max_bytes_per_tenant = 4MiB, max_bytes = 1MiB"), queue(cq, "SET max_bytes = NULL"))
 	capEmit(tn, c, false, small, reasons.BufferFull.Reason())
 	capEmit("", cq, true, small, "")
-	ddl(stream(c, "SET (on_full = 'DROP_OLDEST')"))
+	ddl(stream(c, "SET on_full = 'DROP_OLDEST'"))
 	capEmit(tn, c, false, small, "")
-	ddl(stream(c, "SET (max_size = '4 MiB')"))
+	ddl(stream(c, "SET max_bytes = 4MiB"))
 	capEmit(tn, c, false, full, "")
-	ddl(stream(c, "SET (max_size = '1 MiB')"))
+	ddl(stream(c, "SET max_bytes = 1MiB"))
 	read(tn, "SELECT _event_id, _seq, k FROM "+c)
 	read("", "SELECT _event_id, _seq, k FROM scheduled_events("+cq+")")
 	return ops

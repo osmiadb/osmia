@@ -522,7 +522,7 @@ func typedValue(v history.Value, t types.Type) (types.Value, error) {
 		}
 		return types.DateValue(d), nil
 	case types.Interval:
-		iv, err := timeval.ParseInterval(*v.Interval)
+		iv, err := timeval.ParseUnitInterval(*v.Interval)
 		if err != nil {
 			return types.Value{}, err
 		}

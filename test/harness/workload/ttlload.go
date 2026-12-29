@@ -42,7 +42,7 @@ var TTLHookStreamShape = EventShape{
 var TTLStreams = []StreamSpec{{
 	Name:     TTLHookStream,
 	Shape:    TTLHookStreamShape,
-	Settings: "max_size = '16 MiB'",
+	Settings: "max_bytes = 16MiB",
 	MaxSize:  16 << 20,
 }}
 
@@ -87,10 +87,10 @@ func TTLBigString(ch string) history.Value {
 // a tenanted mixed Row/Column TTL table).
 func TTLCreateSteps() []history.Step {
 	return []history.Step{
-		{SQL: "CREATE STREAM " + TTLHookStream + " " + TTLHookStreamShape.Cols + " WITH (" + TTLStreams[0].Settings + ")"},
-		{SQL: "CREATE TABLE " + TTLRowTable + " (id INT64, exp TIMESTAMP, kind STRING, big BYTES, PRIMARY KEY (id), INDEX (kind), TTL (exp), ON DELETE EMIT INTO " + TTLHookStream + " (type, payload) VALUES (kind, big) WHERE (kind = 'emit'))"},
+		{SQL: "CREATE STREAM " + TTLHookStream + " " + TTLHookStreamShape.Cols + " SET " + TTLStreams[0].Settings},
+		{SQL: "CREATE TABLE " + TTLRowTable + " (id INT64, exp TIMESTAMP, kind STRING, big BYTES, PRIMARY KEY (id), INDEX (kind), ON DELETE EMIT INTO " + TTLHookStream + " (type, payload) VALUES (kind, big) WHERE (kind = 'emit')) SET ttl = exp"},
 		{SQL: "CREATE TABLE " + TTLColTable + " (id INT64, exp TIMESTAMP, big BYTES TTL (exp) SET X'0102', tag STRING TTL (exp) SET 'expired', gen_tag STRING AS (tag || '_g') STORED, keep_big STRING, uq Nullable(STRING) TTL (exp) SET NULL, PRIMARY KEY (id), INDEX (tag), UNIQUE (uq))"},
-		{SQL: "CREATE TABLE " + TTLTenantTable + " (g h_tenant, id INT64, row_exp Nullable(TIMESTAMP), col_exp Nullable(TIMESTAMP), note STRING TTL (col_exp) SET '', big BYTES, PRIMARY KEY (id), INDEX (note), TTL (row_exp)) TENANT KEY (g)"},
+		{SQL: "CREATE TABLE " + TTLTenantTable + " (g h_tenant, id INT64, row_exp Nullable(TIMESTAMP), col_exp Nullable(TIMESTAMP), note STRING TTL (col_exp) SET '', big BYTES, PRIMARY KEY (id), INDEX (note)) TENANT KEY (g) SET ttl = row_exp"},
 	}
 }
 

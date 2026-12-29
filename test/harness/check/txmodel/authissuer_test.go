@@ -91,7 +91,7 @@ func TestTxModelTokenIssuerLifecycleAndFalsifiability(t *testing.T) {
 	seedRoles := func(m *Model) {
 		seedAuth(t, m, 2, testRolePut(t, "r1"), testRolePut(t, "r2"))
 	}
-	createSQL := "CREATE TOKEN ISSUER iss_a FOR 'https://idp.example' WITH (jwks_url = 'http://127.0.0.1:8080/jwks.json', audience = 'aud1', roles = ARRAY['r1', 'r2'], role_claim = 'roles', tenant_type = 'h_tenant', tenant_claim = 'tid')"
+	createSQL := "CREATE TOKEN ISSUER iss_a FOR 'https://idp.example' SET jwks_url = 'http://127.0.0.1:8080/jwks.json', audience = 'aud1', roles = ARRAY['r1', 'r2'], role_claim = 'roles', tenant_type = 'h_tenant', tenant_claim = 'tid'"
 	rec1 := mustIssuerRec(t, "iss_a", "https://idp.example", "http://127.0.0.1:8080/jwks.json", "aud1", opt.None[string](), []string{"r1", "r2"}, opt.Some("roles"), opt.Some("public.h_tenant"), opt.Some("tid"), 1)
 	if vs, _ := runAuthCheckWithModel(t, seedRoles, []string{createSQL}, []AuthWrite{mustIssuerPut(t, 30, rec1)}, nil); len(vs) != 0 {
 		t.Fatalf("CREATE TOKEN ISSUER valid = %v, want none", vs)
@@ -131,7 +131,7 @@ func TestTxModelTokenIssuerLifecycleAndFalsifiability(t *testing.T) {
 	}
 
 	// ALTER TOKEN ISSUER bumps generation to 2 and clears tenant binding.
-	alterSQL := "ALTER TOKEN ISSUER iss_a SET (tenant_type = NULL, tenant_claim = NULL, roles = ARRAY['r1'])"
+	alterSQL := "ALTER TOKEN ISSUER iss_a SET tenant_type = NULL, tenant_claim = NULL, roles = ARRAY['r1']"
 	rec2 := mustIssuerRec(t, "iss_a", "https://idp.example", "http://127.0.0.1:8080/jwks.json", "aud1", opt.None[string](), []string{"r1"}, opt.Some("roles"), opt.None[string](), opt.None[string](), 2)
 	if vs, _ := runAuthCheckWithModel(t, seedWithIss, []string{alterSQL}, []AuthWrite{mustIssuerPut(t, 30, rec2)}, nil); len(vs) != 0 {
 		t.Fatalf("ALTER TOKEN ISSUER valid = %v, want none", vs)
@@ -185,12 +185,12 @@ func TestTxModelTokenIssuerLifecycleAndFalsifiability(t *testing.T) {
 		sql     string
 		wantErr bool
 	}{
-		{"duplicate unpinned (issuer, audience)", "CREATE TOKEN ISSUER dup_u FOR 'https://idp.example' WITH (jwks_url = 'http://127.0.0.1:8080/jwks.json', audience = 'aud1', roles = ARRAY['r1'])", true},
-		{"pinned colliding with unpinned", "CREATE TOKEN ISSUER pin_u FOR 'https://idp.example' WITH (jwks_url = 'http://127.0.0.1:8080/jwks.json', audience = 'aud1', subject = 's1', roles = ARRAY['r1'])", true},
-		{"unpinned colliding with pinned", "CREATE TOKEN ISSUER unpin_p FOR 'https://pin.example' WITH (jwks_url = 'http://127.0.0.1:8080/jwks.json', audience = 'audp', roles = ARRAY['r1'])", true},
-		{"duplicate pinned subject", "CREATE TOKEN ISSUER pin_dup FOR 'https://pin.example' WITH (jwks_url = 'http://127.0.0.1:8080/jwks.json', audience = 'audp', subject = 'svc-a', roles = ARRAY['r1'])", true},
-		{"distinct pinned subject allowed", "CREATE TOKEN ISSUER pin_b FOR 'https://pin.example' WITH (jwks_url = 'http://127.0.0.1:8080/jwks.json', audience = 'audp', subject = 'svc-b', roles = ARRAY['r1'])", false},
-		{"alter audience into collision", "ALTER TOKEN ISSUER pin_other SET (audience = 'aud1')", true},
+		{"duplicate unpinned (issuer, audience)", "CREATE TOKEN ISSUER dup_u FOR 'https://idp.example' SET jwks_url = 'http://127.0.0.1:8080/jwks.json', audience = 'aud1', roles = ARRAY['r1']", true},
+		{"pinned colliding with unpinned", "CREATE TOKEN ISSUER pin_u FOR 'https://idp.example' SET jwks_url = 'http://127.0.0.1:8080/jwks.json', audience = 'aud1', subject = 's1', roles = ARRAY['r1']", true},
+		{"unpinned colliding with pinned", "CREATE TOKEN ISSUER unpin_p FOR 'https://pin.example' SET jwks_url = 'http://127.0.0.1:8080/jwks.json', audience = 'audp', roles = ARRAY['r1']", true},
+		{"duplicate pinned subject", "CREATE TOKEN ISSUER pin_dup FOR 'https://pin.example' SET jwks_url = 'http://127.0.0.1:8080/jwks.json', audience = 'audp', subject = 'svc-a', roles = ARRAY['r1']", true},
+		{"distinct pinned subject allowed", "CREATE TOKEN ISSUER pin_b FOR 'https://pin.example' SET jwks_url = 'http://127.0.0.1:8080/jwks.json', audience = 'audp', subject = 'svc-b', roles = ARRAY['r1']", false},
+		{"alter audience into collision", "ALTER TOKEN ISSUER pin_other SET audience = 'aud1'", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := runBatchSQL(seedPinned, tc.sql)

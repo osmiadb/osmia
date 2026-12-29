@@ -617,14 +617,14 @@ func TestCheckRowWritesAuthPositive(t *testing.T) {
 		{
 			name:         "create_token",
 			modelMut:     seedR1,
-			sqls:         []string{"CREATE TOKEN app WITH (role = 'r1', sha256 = '" + d1 + "')"},
+			sqls:         []string{"CREATE TOKEN app SET role = 'r1', sha256 = '" + d1 + "'"},
 			auth:         []AuthWrite{tokApp, hashApp},
 			wantTokAlloc: true,
 		},
 		{
 			name:         "create_token_with_expires_at_and_clear",
 			modelMut:     seedR1,
-			sqls:         []string{"CREATE TOKEN app WITH (role = 'r1', sha256 = '" + d1 + "', expires_at = '2030-01-02T03:04:05Z')"},
+			sqls:         []string{"CREATE TOKEN app SET role = 'r1', sha256 = '" + d1 + "', expires_at = '2030-01-02T03:04:05Z'"},
 			auth:         []AuthWrite{tokAppExp, hashAppExp},
 			wantTokAlloc: true,
 		},
@@ -633,13 +633,13 @@ func TestCheckRowWritesAuthPositive(t *testing.T) {
 			modelMut: func(m *Model) {
 				seedAuth(t, m, 2, testRolePut(t, "r1"), tokAppExp, hashAppExp)
 			},
-			sqls: []string{"ALTER TOKEN app SET (expires_at = NULL)"},
+			sqls: []string{"ALTER TOKEN app SET expires_at = NULL"},
 			auth: []AuthWrite{tokAppExpCleared},
 		},
 		{
 			name:         "create_token_if_not_exists_noop_marks_alloc",
 			modelMut:     seedAppAndEvil,
-			sqls:         []string{"CREATE TOKEN IF NOT EXISTS app WITH (role = 'r1', sha256 = '" + d2 + "')"},
+			sqls:         []string{"CREATE TOKEN IF NOT EXISTS app SET role = 'r1', sha256 = '" + d2 + "'"},
 			auth:         nil,
 			wantTokAlloc: true,
 		},
@@ -647,7 +647,7 @@ func TestCheckRowWritesAuthPositive(t *testing.T) {
 			name:     "create_token_if_not_exists_then_drop_app",
 			modelMut: seedAppAndEvil,
 			sqls: []string{
-				"CREATE TOKEN IF NOT EXISTS app WITH (role = 'r1', sha256 = '" + d2 + "')",
+				"CREATE TOKEN IF NOT EXISTS app SET role = 'r1', sha256 = '" + d2 + "'",
 				"DROP TOKEN app",
 			},
 			auth: []AuthWrite{
@@ -660,9 +660,9 @@ func TestCheckRowWritesAuthPositive(t *testing.T) {
 			name:     "create_drop_create_drop_same_name_distinct_digests",
 			modelMut: seedAppAndEvil,
 			sqls: []string{
-				"CREATE TOKEN tt WITH (role = 'r1', sha256 = '" + d2 + "')",
+				"CREATE TOKEN tt SET role = 'r1', sha256 = '" + d2 + "'",
 				"DROP TOKEN tt",
-				"CREATE TOKEN tt WITH (role = 'r1', sha256 = '" + d3 + "')",
+				"CREATE TOKEN tt SET role = 'r1', sha256 = '" + d3 + "'",
 				"DROP TOKEN tt",
 			},
 			auth: []AuthWrite{
@@ -677,9 +677,9 @@ func TestCheckRowWritesAuthPositive(t *testing.T) {
 			name:     "create_drop_create_drop_same_name_same_digest",
 			modelMut: seedAppAndEvil,
 			sqls: []string{
-				"CREATE TOKEN tt WITH (role = 'r1', sha256 = '" + d2 + "')",
+				"CREATE TOKEN tt SET role = 'r1', sha256 = '" + d2 + "'",
 				"DROP TOKEN tt",
-				"CREATE TOKEN tt WITH (role = 'r1', sha256 = '" + d2 + "')",
+				"CREATE TOKEN tt SET role = 'r1', sha256 = '" + d2 + "'",
 				"DROP TOKEN tt",
 			},
 			auth: []AuthWrite{
@@ -693,8 +693,8 @@ func TestCheckRowWritesAuthPositive(t *testing.T) {
 			name:     "create_then_alter_fresh_token",
 			modelMut: seedAppAndEvil,
 			sqls: []string{
-				"CREATE TOKEN fresh WITH (role = 'r1', sha256 = '" + d2 + "')",
-				"ALTER TOKEN fresh SET (sha256 = '" + d3 + "')",
+				"CREATE TOKEN fresh SET role = 'r1', sha256 = '" + d2 + "'",
+				"ALTER TOKEN fresh SET sha256 = '" + d3 + "'",
 			},
 			auth: []AuthWrite{
 				tokFreshGen2,
@@ -706,15 +706,15 @@ func TestCheckRowWritesAuthPositive(t *testing.T) {
 		{
 			name:     "alter_token_rotate_digest",
 			modelMut: seedAppAndEvil,
-			sqls:     []string{"ALTER TOKEN app SET (sha256 = '" + d2 + "')"},
+			sqls:     []string{"ALTER TOKEN app SET sha256 = '" + d2 + "'"},
 			auth:     []AuthWrite{tokAppGen2, testHashDelete("secret-1"), hashAppGen2},
 		},
 		{
 			name:     "alter_token_rotate_away_and_back",
 			modelMut: seedAppAndEvil,
 			sqls: []string{
-				"ALTER TOKEN app SET (sha256 = '" + d2 + "')",
-				"ALTER TOKEN app SET (sha256 = '" + d1 + "')",
+				"ALTER TOKEN app SET sha256 = '" + d2 + "'",
+				"ALTER TOKEN app SET sha256 = '" + d1 + "'",
 			},
 			auth: []AuthWrite{tokAppGen3Back, testHashDelete("secret-2"), hashAppGen3Back},
 		},
@@ -731,7 +731,7 @@ func TestCheckRowWritesAuthPositive(t *testing.T) {
 			name:     "alter_rotate_then_drop_known_token",
 			modelMut: seedAppAndEvil,
 			sqls: []string{
-				"ALTER TOKEN app SET (sha256 = '" + d2 + "')",
+				"ALTER TOKEN app SET sha256 = '" + d2 + "'",
 				"DROP TOKEN app",
 			},
 			auth: []AuthWrite{
@@ -751,7 +751,7 @@ func TestCheckRowWritesAuthPositive(t *testing.T) {
 			modelMut: seedAppAndEvil,
 			sqls: []string{
 				"DROP TOKEN app",
-				"CREATE TOKEN fresh WITH (role = 'r1', sha256 = '" + d2 + "')",
+				"CREATE TOKEN fresh SET role = 'r1', sha256 = '" + d2 + "'",
 			},
 			auth: []AuthWrite{
 				{Key: catalog.TokenKey(42), Value: nil, Deleted: true},
@@ -1010,31 +1010,31 @@ func TestCheckRowWritesAuthNegative(t *testing.T) {
 		{
 			name:     "create_token_puts_wrong_name",
 			modelMut: seedR1,
-			sqls:     []string{"CREATE TOKEN app WITH (role = 'r1', sha256 = '" + d1 + "')"},
+			sqls:     []string{"CREATE TOKEN app SET role = 'r1', sha256 = '" + d1 + "'"},
 			auth:     []AuthWrite{tokEvil, hashEvil},
 		},
 		{
 			name:     "create_token_puts_mismatched_hash",
 			modelMut: seedR1,
-			sqls:     []string{"CREATE TOKEN app WITH (role = 'r1', sha256 = '" + d1 + "')"},
+			sqls:     []string{"CREATE TOKEN app SET role = 'r1', sha256 = '" + d1 + "'"},
 			auth:     []AuthWrite{tokApp, mismatchedHash},
 		},
 		{
 			name:     "alter_token_deletes_evil_hash",
 			modelMut: seedAppAndEvil,
-			sqls:     []string{"ALTER TOKEN app SET (sha256 = '" + d2 + "')"},
+			sqls:     []string{"ALTER TOKEN app SET sha256 = '" + d2 + "'"},
 			auth:     []AuthWrite{tokAppGen2, hashAppGen2, testHashDelete("secret-evil")},
 		},
 		{
 			name:     "alter_token_deletes_hash_without_rotation",
 			modelMut: seedAppAndEvil,
-			sqls:     []string{"ALTER TOKEN app SET (role = 'r2')"},
+			sqls:     []string{"ALTER TOKEN app SET role = 'r2'"},
 			auth:     []AuthWrite{tokAppRole2, testHashDelete("secret-1")},
 		},
 		{
 			name:     "alter_token_wrong_generation",
 			modelMut: seedAppAndEvil,
-			sqls:     []string{"ALTER TOKEN app SET (sha256 = '" + d2 + "')"},
+			sqls:     []string{"ALTER TOKEN app SET sha256 = '" + d2 + "'"},
 			auth: func() []AuthWrite {
 				badTok, badHash := testTokenPutGen(t, 42, "app", "r1", "secret-2", 99, opt.None[time.Time]())
 				return []AuthWrite{badTok, badHash, testHashDelete("secret-1")}
@@ -1044,7 +1044,7 @@ func TestCheckRowWritesAuthNegative(t *testing.T) {
 			name:     "create_drop_fresh_token_deletes_evil",
 			modelMut: seedAppAndEvil,
 			sqls: []string{
-				"CREATE TOKEN t WITH (role = 'r1', sha256 = '" + d2 + "')",
+				"CREATE TOKEN t SET role = 'r1', sha256 = '" + d2 + "'",
 				"DROP TOKEN t",
 			},
 			auth: []AuthWrite{
@@ -1056,7 +1056,7 @@ func TestCheckRowWritesAuthNegative(t *testing.T) {
 			name:     "create_drop_fresh_token_deletes_evil_token_with_valid_hash",
 			modelMut: seedAppAndEvil,
 			sqls: []string{
-				"CREATE TOKEN t WITH (role = 'r1', sha256 = '" + d2 + "')",
+				"CREATE TOKEN t SET role = 'r1', sha256 = '" + d2 + "'",
 				"DROP TOKEN t",
 			},
 			auth: []AuthWrite{
@@ -1067,7 +1067,7 @@ func TestCheckRowWritesAuthNegative(t *testing.T) {
 		{
 			name:     "create_token_reuses_committed_id_with_valid_hash",
 			modelMut: seedAppAndEvil,
-			sqls:     []string{"CREATE TOKEN fresh WITH (role = 'r1', sha256 = '" + d2 + "')"},
+			sqls:     []string{"CREATE TOKEN fresh SET role = 'r1', sha256 = '" + d2 + "'"},
 			auth: func() []AuthWrite {
 				tok, hash := testTokenPut(t, 99, "fresh", "r1", "secret-2")
 				return []AuthWrite{tok, hash}
@@ -1076,7 +1076,7 @@ func TestCheckRowWritesAuthNegative(t *testing.T) {
 		{
 			name:     "create_token_hash_points_to_wrong_id",
 			modelMut: seedAppAndEvil,
-			sqls:     []string{"CREATE TOKEN fresh WITH (role = 'r1', sha256 = '" + d2 + "')"},
+			sqls:     []string{"CREATE TOKEN fresh SET role = 'r1', sha256 = '" + d2 + "'"},
 			auth: func() []AuthWrite {
 				tok, _ := testTokenPut(t, 120, "fresh", "r1", "secret-2")
 				_, wrongHash := testTokenPut(t, 99, "fresh", "r1", "secret-2")
@@ -1086,7 +1086,7 @@ func TestCheckRowWritesAuthNegative(t *testing.T) {
 		{
 			name:     "create_token_wrong_role",
 			modelMut: seedR1R2,
-			sqls:     []string{"CREATE TOKEN fresh WITH (role = 'r1', sha256 = '" + d2 + "')"},
+			sqls:     []string{"CREATE TOKEN fresh SET role = 'r1', sha256 = '" + d2 + "'"},
 			auth: func() []AuthWrite {
 				badTok, hash := testTokenPut(t, 120, "fresh", "r2", "secret-2")
 				return []AuthWrite{badTok, hash}
@@ -1095,7 +1095,7 @@ func TestCheckRowWritesAuthNegative(t *testing.T) {
 		{
 			name:     "create_token_wrong_digest",
 			modelMut: seedR1,
-			sqls:     []string{"CREATE TOKEN fresh WITH (role = 'r1', sha256 = '" + d2 + "')"},
+			sqls:     []string{"CREATE TOKEN fresh SET role = 'r1', sha256 = '" + d2 + "'"},
 			auth: func() []AuthWrite {
 				badTok, _ := testTokenPut(t, 120, "fresh", "r1", "secret-3")
 				_, hash := testTokenPut(t, 120, "fresh", "r1", "secret-2")
@@ -1105,7 +1105,7 @@ func TestCheckRowWritesAuthNegative(t *testing.T) {
 		{
 			name:     "create_token_wrong_expires_at",
 			modelMut: seedR1,
-			sqls:     []string{"CREATE TOKEN fresh WITH (role = 'r1', sha256 = '" + d2 + "', expires_at = '2030-01-02T03:04:05Z')"},
+			sqls:     []string{"CREATE TOKEN fresh SET role = 'r1', sha256 = '" + d2 + "', expires_at = '2030-01-02T03:04:05Z'"},
 			auth: func() []AuthWrite {
 				wrongExp := time.Date(2030, 1, 2, 4, 4, 5, 0, time.UTC)
 				badTok, hash := testTokenPutGen(t, 120, "fresh", "r1", "secret-2", 1, opt.Some(wrongExp))
@@ -1115,7 +1115,7 @@ func TestCheckRowWritesAuthNegative(t *testing.T) {
 		{
 			name:     "alter_token_mutates_created_at",
 			modelMut: seedAppAndEvil,
-			sqls:     []string{"ALTER TOKEN app SET (role = 'r2')"},
+			sqls:     []string{"ALTER TOKEN app SET role = 'r2'"},
 			auth: func() []AuthWrite {
 				tn, err := authz.ParseTokenName("app")
 				if err != nil {
@@ -1144,7 +1144,7 @@ func TestCheckRowWritesAuthNegative(t *testing.T) {
 			name:     "create_if_not_exists_drop_app_deletes_evil",
 			modelMut: seedAppAndEvil,
 			sqls: []string{
-				"CREATE TOKEN IF NOT EXISTS app WITH (role = 'r1', sha256 = '" + d2 + "')",
+				"CREATE TOKEN IF NOT EXISTS app SET role = 'r1', sha256 = '" + d2 + "'",
 				"DROP TOKEN app",
 			},
 			auth: []AuthWrite{
@@ -1156,9 +1156,9 @@ func TestCheckRowWritesAuthNegative(t *testing.T) {
 			name:     "create_drop_twice_swaps_one_for_evil",
 			modelMut: seedAppAndEvil,
 			sqls: []string{
-				"CREATE TOKEN tt WITH (role = 'r1', sha256 = '" + d2 + "')",
+				"CREATE TOKEN tt SET role = 'r1', sha256 = '" + d2 + "'",
 				"DROP TOKEN tt",
-				"CREATE TOKEN tt WITH (role = 'r1', sha256 = '" + d3 + "')",
+				"CREATE TOKEN tt SET role = 'r1', sha256 = '" + d3 + "'",
 				"DROP TOKEN tt",
 			},
 			auth: []AuthWrite{
@@ -1697,14 +1697,14 @@ func TestAuthOverlayMatchesSimulatedDDLAcrossRandomSequences(t *testing.T) {
 		case 10:
 			return "ALTER TABLE " + tbl() + " RENAME TO " + tbl()
 		case 11:
-			return fmt.Sprintf("CREATE TOKEN %s WITH (role = '%s', sha256 = '%s')", tk(), r(), dg())
+			return fmt.Sprintf("CREATE TOKEN %s SET role = '%s', sha256 = '%s'", tk(), r(), dg())
 		case 12:
-			return fmt.Sprintf("CREATE TOKEN IF NOT EXISTS %s WITH (role = '%s', sha256 = '%s')", tk(), r(), dg())
+			return fmt.Sprintf("CREATE TOKEN IF NOT EXISTS %s SET role = '%s', sha256 = '%s'", tk(), r(), dg())
 		case 13:
 			if rng.IntN(2) == 0 {
-				return fmt.Sprintf("ALTER TOKEN %s SET (sha256 = '%s')", tk(), dg())
+				return fmt.Sprintf("ALTER TOKEN %s SET sha256 = '%s'", tk(), dg())
 			}
-			return fmt.Sprintf("ALTER TOKEN %s SET (role = '%s')", tk(), r())
+			return fmt.Sprintf("ALTER TOKEN %s SET role = '%s'", tk(), r())
 		case 14:
 			return "DROP TOKEN " + tk()
 		default:

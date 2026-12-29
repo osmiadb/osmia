@@ -41,7 +41,7 @@ func exState(t *testing.T) *sqlmodel.State {
 	}
 	st := sqlmodel.NewState(c)
 	date := must(timeval.ParseDate("2026-01-15"))
-	iv := must(timeval.ParseInterval("1 day"))
+	iv := must(timeval.ParseUnitInterval("1d"))
 	row := []sqlmodel.Value{
 		history.Int64Value(1), history.Int64Value(7), history.Uint64Value(3), history.Float64Value(1.5), history.DecimalValue("2.5000"),
 		history.DecimalValue("999999999999999999999999999999999999.99"), history.StringValue("a%b"), history.BytesValue([]byte{0, 0xff}),
@@ -91,7 +91,6 @@ func TestTheModelGivesWhatTheRulesOfTheExpressionsSay(t *testing.T) {
 		{"d / 0", nil, "error DIVISION_BY_ZERO"},
 		// The times.
 		{"ts - ts", nil, `[{"interval":"0s"}]`},
-		{"ts + INTERVAL '1 day'", nil, `[{"timestamp":"2026-01-16T09:00:00Z"}]`},
 		{"ts + 1d", nil, `[{"timestamp":"2026-01-16T09:00:00Z"}]`},
 		{"1h30m", nil, `[{"interval":"1h30m"}]`},
 		{"-1h30m", nil, `[{"interval":"-1h30m"}]`},
@@ -104,7 +103,7 @@ func TestTheModelGivesWhatTheRulesOfTheExpressionsSay(t *testing.T) {
 		{"d = 1KiB", nil, `[{"bool":false}]`},
 		{"0.5B", nil, "error INVALID_VALUE"},
 		{"0.3KiB", nil, "error INVALID_VALUE"},
-		{"dt + INTERVAL '1 day'", nil, `[{"date":"2026-01-16"}]`},
+		{"dt + 1d", nil, `[{"date":"2026-01-16"}]`},
 		// The calendar functions read the clock of their time zone.
 		{"date_trunc('day', ts, 'Asia/Tokyo')", nil, `[{"timestamp":"2026-01-14T15:00:00Z"}]`},
 		{"date_trunc('week', ts, 'America/New_York')", nil, `[{"timestamp":"2026-01-12T05:00:00Z"}]`},
@@ -124,7 +123,7 @@ func TestTheModelGivesWhatTheRulesOfTheExpressionsSay(t *testing.T) {
 		{"add_months(DATE '2024-01-31', 1)", nil, `[{"date":"2024-02-29"}]`},
 		{"add_months(dt, -24)", nil, `[{"date":"2024-01-15"}]`},
 		{"add_months(dt, 120000)", nil, "error VALUE_OUT_OF_RANGE"},
-		{"time_bucket(INTERVAL '1 day', ts)", nil, `[{"timestamp":"2026-01-15T00:00:00Z"}]`},
+		{"time_bucket(1d, ts)", nil, `[{"timestamp":"2026-01-15T00:00:00Z"}]`},
 		{"parse_timestamp('2026-01-15', 'Asia/Tokyo')", nil, `[{"timestamp":"2026-01-14T15:00:00Z"}]`},
 		{"parse_timestamp(' 2026/1/15 9:05 ', 'America/New_York')", nil, `[{"timestamp":"2026-01-15T14:05:00Z"}]`},
 		{"parse_timestamp('2026-01-15t09:00:05.1234567', 'UTC')", nil, `[{"timestamp":"2026-01-15T09:00:05.123456Z"}]`},
@@ -139,7 +138,7 @@ func TestTheModelGivesWhatTheRulesOfTheExpressionsSay(t *testing.T) {
 		{"parse_timestamp('01/15/2026', 'UTC')", nil, "error INVALID_VALUE"},
 		{"parse_timestamp('0001-01-01', 'Asia/Tokyo')", nil, "error VALUE_OUT_OF_RANGE"},
 		{"parse_timestamp('9999-12-31T23:59:59.999999-01', 'UTC')", nil, "error VALUE_OUT_OF_RANGE"},
-		{"dt + INTERVAL '1 hour'", nil, "error INVALID_VALUE"},
+		{"dt + 1h", nil, "error INVALID_VALUE"},
 		{"dt - DATE '2026-01-01'", nil, `[{"int64":14}]`},
 		{"iv * 3", nil, `[{"interval":"3d"}]`},
 		{"iv / 0", nil, "error DIVISION_BY_ZERO"},

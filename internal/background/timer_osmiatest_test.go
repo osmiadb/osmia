@@ -95,3 +95,54 @@ func TestAfterRunsAtOnceOnOSClockAdvance(t *testing.T) {
 		}
 	})
 }
+
+// TestRunUntilQuietIgnoresOSClockSetForAfter verifies that jumping the OS wall
+// clock forward without advancing the elapsed reading leaves a Next.After task
+// not due: RunUntilQuiet returns at once with no steps, and Quiet reports the
+// remaining duration relative to the new wall clock.
+func TestRunUntilQuietIgnoresOSClockSetForAfter(t *testing.T) {
+	cases := []struct {
+		name  string
+		clock func() clock.Clock
+	}{
+		{name: "real", clock: func() clock.Clock { return clock.Real{} }},
+		{name: "unfrozen_virtual", clock: func() clock.Clock { return clock.NewVirtual(clock.Real{}) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ex := background.New(background.Options{Clock: tc.clock()})
+				p := &probe{next: func(run int64) (background.Next, error) {
+					if run == 1 {
+						return background.Next{After: time.Hour}, nil
+					}
+					return background.Next{}, nil
+				}}
+				task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
+				task.Wake()
+				wantSteps(t, ex.RunUntilQuiet(), map[string]int{"probe": 1})
+				jump := (clock.Real{}).Now().UTC().Add(74 * 365 * 24 * time.Hour)
+				defer testport.SetOSClock(jump)()
+				begun := clock.Monotonic()
+				wantSteps(t, ex.RunUntilQuiet(), map[string]int{})
+				if got := clock.Monotonic().Sub(begun); got != 0 {
+					t.Fatalf("RunUntilQuiet waited %s after os_clock set +74y, want 0", got)
+				}
+				quiet, next := ex.Quiet()
+				if !quiet {
+					t.Fatal("Quiet() = false after os_clock set +74y, want true")
+				}
+				if want := jump.Add(time.Hour); !next.Equal(want) {
+					t.Fatalf("Quiet() next = %s, want %s", next, want)
+				}
+				if p.runs.Load() != 1 {
+					t.Fatalf("runs = %d after os_clock set +74y, want 1", p.runs.Load())
+				}
+				closeTask(t, task)
+				if err := ex.Close(); err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
+	}
+}

@@ -88,8 +88,8 @@
 // at once. On a running clock, Next.After has no backoff floor. While a
 // clock.Virtual is frozen, a repeated Next.After wait at the same monotonic
 // reading as the task's previous Next.After wait floors only the elapsed
-// timer wait at 10ms. This floor keeps clockAt exact and prevents a spin
-// near a monotonic deadline. The remembered reading survives Next.More
+// timer wait at 10ms. This floor keeps the unfloored elapsed end exact and
+// prevents a spin near a monotonic deadline. The remembered reading survives Next.More
 // steps and clears when the reading changes, the task wakes, the step
 // returns Next.At, or the task becomes idle. When Advance changes the
 // clock's monotonic reading, the executor releases the floor at once on all
@@ -116,15 +116,15 @@
 // can check that nothing happens later. Work of requests is not counted:
 // quiet says whether something moves when no request runs.
 //
-// For quiet, a task that waits for a duration in the free mode has the
-// deadline of the time of the clock at the end of its step plus the
-// duration, as in the stepped mode, and also has work once the duration
-// passed on the elapsed reading. Advancing a clock.Virtual past that deadline
-// also advances the elapsed reading and wakes the executor, so
-// backgroundtest.RunFor runs the step in RunUntilQuiet without waiting on
-// real time. On another clock whose time moves past the deadline without
-// advancing the elapsed reading, RunUntilQuiet waits until the duration
-// passed and the step ran.
+// In the free mode, a task waiting for a duration has work only once its
+// duration passes on the elapsed reading, never because the wall clock moved
+// ahead of it. For quiet, its earliest deadline is the current clock time
+// plus the non-negative remaining unfloored duration. Advancing a
+// clock.Virtual past that duration also advances the elapsed reading and
+// wakes the executor, so backgroundtest.RunFor runs the step in
+// RunUntilQuiet without waiting on real time. A jump of the wall clock alone
+// leaves the task not due, so RunUntilQuiet returns at once and Quiet
+// reports the remaining duration relative to the new clock time.
 //
 // # Modes
 //
@@ -335,8 +335,9 @@ func (e *Executor) Resume(c Class) {
 // the zero time when they have none.
 func (e *Executor) Quiet() (bool, time.Time) {
 	e.mu.Lock()
-	quiet := e.tasksQuietLocked(e.clock.Now())
-	next := e.earliestLocked()
+	now, mono := e.nowAndMono()
+	quiet := e.tasksQuietLocked(now, mono)
+	next := e.earliestLocked(now, mono)
 	stages := slices.Clone(e.stages)
 	e.mu.Unlock()
 	for _, s := range stages {
@@ -377,16 +378,27 @@ func (e *Executor) Close() error {
 	return nil
 }
 
+// nowAndMono returns the current clock time and, in the free mode, the
+// elapsed reading.
+func (e *Executor) nowAndMono() (time.Time, clock.Mono) {
+	now := e.clock.Now()
+	if e.stepped {
+		return now, clock.Mono{}
+	}
+	return now, clock.ElapsedNow(e.clock)
+}
+
 // tasksQuietLocked reports whether no step runs, and no task whose class is
-// not paused can run at now, or at the reading of clock.ElapsedNow. The
-// caller holds mu.
-func (e *Executor) tasksQuietLocked(now time.Time) bool {
+// not paused can run at now, or at the elapsed reading mono in the free
+// mode. In the free mode, it first releases any frozen Virtual backoff whose
+// monotonic reading moved and re-arms the timer when one changed. The caller
+// holds mu.
+func (e *Executor) tasksQuietLocked(now time.Time, mono clock.Mono) bool {
 	if e.reporting > 0 {
 		return false
 	}
-	var mono clock.Mono
-	if !e.stepped {
-		mono = clock.ElapsedNow(e.clock)
+	if !e.stepped && e.releaseBackoffLocked() {
+		e.armLocked()
 	}
 	for c := range classCount {
 		if e.running[c] > 0 {
@@ -398,7 +410,7 @@ func (e *Executor) tasksQuietLocked(now time.Time) bool {
 		if e.waiting[c].dueAt(now) {
 			return false
 		}
-		if !e.stepped && (e.elapsing[c].dueAt(mono) || e.elapsing[c].clockDueAt(now)) {
+		if !e.stepped && e.elapsing[c].dueAt(mono) {
 			return false
 		}
 	}
@@ -411,18 +423,22 @@ func (e *Executor) tasksQuietLocked(now time.Time) bool {
 }
 
 // earliestLocked returns the earliest deadline of the tasks whose class is
-// not paused, with the deadline of a task that waits for a duration in the
-// free mode as the package documentation says, or the zero time when they
-// have none. The caller holds mu.
-func (e *Executor) earliestLocked() time.Time {
+// not paused, computing the deadline of a task waiting for a duration in the
+// free mode as now plus its non-negative remaining unfloored duration from
+// mono, or the zero time when they have none. The caller holds mu.
+func (e *Executor) earliestLocked(now time.Time, mono clock.Mono) time.Time {
 	at, ok := earliestAt(&e.waiting, &e.paused)
+	if e.stepped {
+		return at
+	}
 	for c := range classCount {
 		if e.paused[c] {
 			continue
 		}
 		for t := range e.elapsing[c].All() {
-			if !ok || t.clockAt.Before(at) {
-				at, ok = t.clockAt, true
+			cand := now.Add(max(0, t.exactEnd.Sub(mono)))
+			if !ok || cand.Before(at) {
+				at, ok = cand, true
 			}
 		}
 	}
@@ -477,14 +493,16 @@ func (e *Executor) fireDueLocked(now time.Time) {
 
 // releaseBackoffLocked restores exactEnd on any backed-off task in e.elapsing
 // whose clock.Virtual monotonic reading has changed since its previous
-// Next.After wait. The caller holds mu.
-func (e *Executor) releaseBackoffLocked() {
+// Next.After wait. It reports whether any task was restored. The caller holds
+// mu.
+func (e *Executor) releaseBackoffLocked() bool {
 	v, ok := e.clock.(*clock.Virtual)
 	if !ok {
-		return
+		return false
 	}
 	var cur clock.Mono
 	haveCur := false
+	released := false
 	for c := range classCount {
 		var moved []*task
 		for t := range e.elapsing[c].All() {
@@ -502,8 +520,10 @@ func (e *Executor) releaseBackoffLocked() {
 			t.end = t.exactEnd
 			t.waitMono = opt.None[clock.Mono]()
 			e.elapsing[c].Fix(t.index)
+			released = true
 		}
 	}
+	return released
 }
 
 // fireWaitingLocked makes each task of e.waiting whose class is not paused
@@ -584,15 +604,4 @@ func newMonoDeadlines() monoDeadlines {
 func (h *monoDeadlines) dueAt(now clock.Mono) bool {
 	t, ok := h.Peek()
 	return ok && !now.Before(t.end)
-}
-
-// clockDueAt reports whether a task of h that waits for a duration has its
-// deadline on the clock at now or before it.
-func (h *monoDeadlines) clockDueAt(now time.Time) bool {
-	for t := range h.All() {
-		if !t.clockAt.After(now) {
-			return true
-		}
-	}
-	return false
 }

@@ -489,3 +489,23 @@ func TestFileLockDoubleClose(t *testing.T) {
 		t.Fatalf("second Close = %v, want os.ErrClosed", err)
 	}
 }
+
+// A file that is closed under the lock cannot be unlocked, and Close says so.
+func TestFileLockCloseReportsUnlockFailure(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "lock")
+	l, err := (OS{}).Lock(p)
+	if err != nil {
+		t.Fatalf("Lock: %v", err)
+	}
+	if err := l.(*fileLock).f.Close(); err != nil {
+		t.Fatalf("close the locked file: %v", err)
+	}
+	err = l.Close()
+	pe, ok := errors.AsType[*fs.PathError](err)
+	if !ok || pe.Op != "unlock" {
+		t.Fatalf("Close = %v, want a *fs.PathError with Op unlock", err)
+	}
+	if !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("Close = %v, want os.ErrClosed", err)
+	}
+}

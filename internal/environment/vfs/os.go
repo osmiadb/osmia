@@ -5,7 +5,6 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"sync"
 	"syscall"
 )
 
@@ -127,23 +126,12 @@ func (OS) LockCreate(name string) (io.Closer, error) {
 }
 
 // fileLock owns an *os.File holding an exclusive flock(2) lock.
-type fileLock struct {
-	mu sync.Mutex
-	f  *os.File
-}
+type fileLock struct{ f *os.File }
 
-// Close releases the lock via closeLocked. Calling Close more than once
-// returns os.ErrClosed.
-func (l *fileLock) Close() error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.f == nil {
-		return os.ErrClosed
-	}
-	f := l.f
-	l.f = nil
-	return closeLocked(f)
-}
+// Close releases the lock via closeLocked. A second call returns an error that
+// matches os.ErrClosed. Concurrent calls are safe, because os.File counts the
+// references to its descriptor.
+func (l *fileLock) Close() error { return closeLocked(l.f) }
 
 // closeLocked unlocks f's open file description before closing f. On Unix,
 // CLONE_VFORK suspends only the calling thread of forkExec, so another
@@ -265,16 +253,24 @@ func lockOpenedDir(f *os.File, name string) error {
 	if err := flock(f); err != nil {
 		return pathError("lockdir", name, err)
 	}
+	if err := verifyLockedDir(f, name); err != nil {
+		return errors.Join(err, unlockErr(f))
+	}
+	return nil
+}
+
+// verifyLockedDir reports whether f is still the directory at name.
+func verifyLockedDir(f *os.File, name string) error {
 	held, err := f.Stat()
 	if err != nil {
-		return errors.Join(err, unlockErr(f))
+		return err
 	}
 	now, err := os.Stat(name)
 	if err != nil {
-		return errors.Join(err, unlockErr(f))
+		return err
 	}
 	if !os.SameFile(held, now) {
-		return errors.Join(pathError("lockdir", name, syscall.ENOENT), unlockErr(f))
+		return pathError("lockdir", name, syscall.ENOENT)
 	}
 	return nil
 }

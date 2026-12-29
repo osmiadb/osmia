@@ -27,20 +27,12 @@
 package timeval
 
 import (
-	"errors"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/tzdata"
 )
-
-// IsOutOfRange reports whether err is a *dberr.Error with reason
-// VALUE_OUT_OF_RANGE.
-func IsOutOfRange(err error) bool {
-	e, ok := errors.AsType[*dberr.Error](err)
-	return ok && e.Reason() == reasons.ValueOutOfRange
-}
 
 const (
 	microsPerSecond = 1_000_000

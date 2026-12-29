@@ -28,7 +28,7 @@ const (
 	historyModulePolicy     = "test/harness/history may import no package of the module outside internal/"
 	archivePolicy           = "test/harness/archive may import only internal/format/..., internal/opt, and internal/testkit/leakcheck"
 	archiveModulePolicy     = "test/harness/archive/... may import of the module outside internal/ only test/harness/archive/archivetest from test/harness/archive tests"
-	sqlmodelPolicy          = "test/harness/sqlmodel may import only internal/queryprocessor/sql/syntax, internal/queryprocessor/catalog, internal/queryprocessor/types/..., internal/format/..., internal/gen/..., internal/opt, and internal/testkit/leakcheck"
+	sqlmodelPolicy          = "test/harness/sqlmodel may import only internal/dberr, internal/queryprocessor/sql/syntax, internal/queryprocessor/catalog, internal/queryprocessor/types/..., internal/format/..., internal/gen/..., internal/opt, and internal/testkit/leakcheck"
 	sqlmodelModulePolicy    = "test/harness/sqlmodel may import of the module only test/harness/history"
 )
 
@@ -85,15 +85,16 @@ func archiveAllowedModule(from, to string) bool {
 func archiveProdAllowedModule(string, string) bool { return false }
 
 var sqlmodelInternal = internalAllowlist{
-	exact:    []string{"opt", "queryprocessor/catalog", "queryprocessor/sql/syntax", "testkit/leakcheck"},
+	exact:    []string{"dberr", "opt", "queryprocessor/catalog", "queryprocessor/sql/syntax", "testkit/leakcheck"},
 	subtrees: []string{"format", "gen", "queryprocessor/types"},
 }
 
 // sqlmodelAllowedInternal reports whether test/harness/sqlmodel may import
 // internal/<to>. The model computes what a statement gives from the rules
-// of SQL, so it reads the syntax tree, the definitions of the catalog, and
-// the values of the types, and never imports the code of the server that
-// binds, plans, runs, and stores the statements, whose defects it must see.
+// of SQL, so it reads the syntax tree, the definitions of the catalog, the
+// values of the types, and the leaf error values they return, and never
+// imports the code of the server that binds, plans, runs, and stores the
+// statements, whose defects it must see.
 func sqlmodelAllowedInternal(to string) bool {
 	return sqlmodelInternal.allows(to)
 }

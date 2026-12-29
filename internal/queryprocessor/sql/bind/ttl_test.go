@@ -728,12 +728,14 @@ func TestConstantUnitLiterals(t *testing.T) {
 			t.Fatalf("Constant(%q) = %d, want %d", tc.expr, got, tc.want)
 		}
 	}
-	expr, perr := syntax.ParseExpression("- -1h30m")
-	if perr != nil {
-		t.Fatal(perr)
+	for _, bad := range []string{"- -1h30m", "NOT 1h30m"} {
+		expr, perr := syntax.ParseExpression(bad)
+		if perr != nil {
+			t.Fatalf("parse %q: %v", bad, perr)
+		}
+		_, _, err := Constant(expr)
+		wantError(t, "Constant "+bad, err, reasons.InvalidRequest, nil)
 	}
-	_, _, err := Constant(expr)
-	wantError(t, "Constant - -1h30m", err, reasons.InvalidRequest, nil)
 }
 
 func TestTTLRenameTableQualifiedLinkHop(t *testing.T) {

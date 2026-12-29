@@ -220,9 +220,9 @@ func TestUnitLiteralRankAndTyping(t *testing.T) {
 	}
 
 	// Exact 309-digit boundary stays inside big.Int; 310 digits routes to overflow.
-	size309 := &syntax.Literal{At: 0, Kind: syntax.LiteralSize, Text: syntax.NewLiteralText("1" + strings.Repeat("0", 308) + "B")}
-	if okRes, ok = ParseLiteral(size309, false, Expect{T: types.Of(types.Float64)}).(LiteralOK); !ok || okRes.Value.AsFloat64() != 1e308 {
-		t.Errorf("ParseLiteral(1e308B, FLOAT64) = %#v, want 1e308", okRes)
+	size309 := &syntax.Literal{At: 0, Kind: syntax.LiteralSize, Text: syntax.NewLiteralText("15" + strings.Repeat("0", 307) + "B")}
+	if okRes, ok = ParseLiteral(size309, false, Expect{T: types.Of(types.Float64)}).(LiteralOK); !ok || okRes.Value.AsFloat64() != 1.5e308 {
+		t.Errorf("ParseLiteral(1.5e308B, FLOAT64) = %#v, want 1.5e308", okRes)
 	}
 	size310 := &syntax.Literal{At: 0, Kind: syntax.LiteralSize, Text: syntax.NewLiteralText("1" + strings.Repeat("0", 309) + "B")}
 	if r := ParseLiteral(size310, false, Expect{T: types.Of(types.Float64)}); classify(r) != "valueErr" {

@@ -3,6 +3,7 @@ package sqlmodel_test
 import (
 	"errors"
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -95,6 +96,9 @@ func TestTheModelGivesWhatTheRulesOfTheExpressionsSay(t *testing.T) {
 		{"1h30m", nil, `[{"interval":"1h30m"}]`},
 		{"-1h30m", nil, `[{"interval":"-1h30m"}]`},
 		{"1.5s", nil, `[{"interval":"1s500ms"}]`},
+		{"1.0B", nil, `[{"int64":1}]`},
+		{"1.5" + strings.Repeat("0", 40) + "KiB", nil, `[{"int64":1536}]`},
+		{strings.Repeat("0", 320) + "1B", nil, `[{"int64":1}]`},
 		{"1.5GiB", nil, `[{"int64":1610612736}]`},
 		{"-64KiB", nil, `[{"int64":-65536}]`},
 		{"d = 1KiB", nil, `[{"bool":false}]`},

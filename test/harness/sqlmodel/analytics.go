@@ -15,6 +15,7 @@ import (
 
 	"github.com/cespare/xxhash/v2"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -127,10 +128,12 @@ func fillStep(f *syntax.Fill, name string, args []syntax.Expr) (unit string, wid
 			iv, perr = timeval.ParseInterval(text)
 		}
 		if perr != nil {
-			if timeval.IsOutOfRange(perr) {
-				return "", 0, FailRange, nil
+			if de, ok := errors.AsType[*dberr.Error](perr); ok {
+				if f := FailureOf(de.Reason().Reason()); f != 0 {
+					return "", 0, f, nil
+				}
 			}
-			return "", 0, FailInvalid, nil
+			return "", 0, 0, perr
 		}
 		if iv.Micros() <= 0 {
 			return "", 0, FailInvalid, nil

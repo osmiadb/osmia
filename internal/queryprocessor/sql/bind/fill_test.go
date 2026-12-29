@@ -246,6 +246,7 @@ func TestFillFailsForEachBrokenRule(t *testing.T) {
 		{"SELECT time_bucket(1h, at) AS b FROM e GROUP BY b FILL FROM $p1 TO $p2 STEP $s", reasons.TypeMismatch},
 		{"SELECT time_bucket(1h, at) AS b FROM e GROUP BY b FILL FROM $p1 TO $p2 STEP INTERVAL '1 hour'", reasons.TypeMismatch},
 		{"SELECT time_bucket(1h, at) AS b FROM e GROUP BY b FILL FROM $p1 TO $p2 STEP 1h + 1h", reasons.TypeMismatch},
+		{"SELECT time_bucket(1h, at) AS b FROM e GROUP BY b FILL FROM $p1 TO $p2 STEP NOT 1h", reasons.TypeMismatch},
 		{"SELECT time_bucket(INTERVAL '1 hour', at) AS b FROM e GROUP BY b FILL FROM $p1 TO $p2 STEP '1 hour' TIME ZONE 'UTC'", reasons.InvalidRequest},
 		{"SELECT time_bucket(INTERVAL '1 hour', at) AS b FROM e GROUP BY b FILL FROM $p1 TO $p2 STEP '1 fortnight'", reasons.InvalidValue},
 		{"SELECT time_bucket(INTERVAL '1 hour', at) AS b FROM e GROUP BY b FILL FROM $p1 TO $p2 STEP '0 hours'", reasons.InvalidValue},

@@ -857,8 +857,13 @@ func TestTypeOfSkipsRuntimeValidationForRefusalProbes(t *testing.T) {
 		{"negative unit step", tb + "STEP -1h", []sqlmodel.Value{from, to}, sqlmodel.FailInvalid},
 		{"zero unit step", tb + "STEP 0s", []sqlmodel.Value{from, to}, sqlmodel.FailInvalid},
 		{"sub-microsecond unit step", tb + "STEP 0.1us", []sqlmodel.Value{from, to}, sqlmodel.FailInvalid},
+		{"overflow unit step", tb + "STEP 315576000001s", []sqlmodel.Value{from, to}, sqlmodel.FailRange},
+		{"underflow unit step", tb + "STEP -315576000001s", []sqlmodel.Value{from, to}, sqlmodel.FailRange},
+		{"overflow string step", tb + "STEP '315576000001 seconds'", []sqlmodel.Value{from, to}, sqlmodel.FailRange},
 		{"approx_percentile above 1", "SELECT approx_percentile(e.f, 1.5) AS q FROM an_probe AS e", nil, sqlmodel.FailRange},
 		{"approx_percentile below 0", "SELECT approx_percentile(e.f, -0.1) AS q FROM an_probe AS e", nil, sqlmodel.FailRange},
+		{"approx_percentile size fractional byte", "SELECT approx_percentile(e.f, 0.5B) AS q FROM an_probe AS e", nil, sqlmodel.FailInvalid},
+		{"approx_percentile size above 1", "SELECT approx_percentile(e.f, 2B) AS q FROM an_probe AS e", nil, sqlmodel.FailRange},
 		{"coalesce invalid zone fill", "SELECT COALESCE(date_trunc('hour', e.at, $p3), e.at) AS b, count(*) AS c FROM an_probe AS e GROUP BY date_trunc('hour', e.at, $p3) FILL FROM $p1 TO $p2 STEP '1 hour' TIME ZONE $p3", []sqlmodel.Value{from, to, history.StringValue("Mars/Olympus_Mons")}, sqlmodel.FailInvalid},
 		{"coalesce approx_percentile above 1", "SELECT COALESCE(approx_percentile(e.f, 1.5), 0.5) AS q FROM an_probe AS e", nil, sqlmodel.FailRange},
 	} {
@@ -916,6 +921,47 @@ func TestTypeOfSkipsRuntimeValidationForRefusalProbes(t *testing.T) {
 	}
 	if _, err := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{}).Run(tbBind); failsOf(err)&sqlmodel.FailInvalid == 0 {
 		t.Fatalf("Run negative time_bucket = %v, want %s", err, sqlmodel.FailInvalid)
+	}
+
+	// Unsupported STEP forms return NotRunForm even when TIME ZONE is also present.
+	for _, tc := range []struct {
+		name   string
+		step   string
+		params []sqlmodel.Value
+	}{
+		{"param step with time zone", "STEP $p3 TIME ZONE 'UTC'", []sqlmodel.Value{from, to, history.StringValue("1 hour")}},
+		{"int step with time zone", "STEP 1 TIME ZONE 'UTC'", []sqlmodel.Value{from, to}},
+	} {
+		t.Run("fill/"+tc.name, func(t *testing.T) {
+			stmt := parse(t, tb+tc.step)
+			if _, _, err := sqlmodel.Fill(stmt.(*syntax.Query).Selects[0], tc.params); !sqlmodel.NotRun(err) {
+				t.Fatalf("Fill(%s) err = %v, want NotRunForm", tc.step, err)
+			}
+		})
+	}
+
+	// Both percentile and approx_percentile accept LiteralSize arguments.
+	for _, tc := range []struct {
+		name string
+		sql  string
+		want float64
+	}{
+		{"percentile 1B", "SELECT percentile(e.n, 1B) AS q FROM an_probe AS e", 5},
+		{"approx_percentile 1B", "SELECT approx_percentile(e.f, 1B) AS q FROM an_probe AS e", 2.5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, err := sqlmodel.Bind(st.Catalog(), parse(t, tc.sql), nil)
+			if err != nil {
+				t.Fatalf("Bind(%s) failed: %v", tc.sql, err)
+			}
+			res, err := sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{}).Run(b)
+			if err != nil {
+				t.Fatalf("Run(%s) failed: %v", tc.sql, err)
+			}
+			if got := *res.Rows[0][0].Float64; got != tc.want {
+				t.Fatalf("%s = %v, want %v", tc.sql, got, tc.want)
+			}
+		})
 	}
 }
 

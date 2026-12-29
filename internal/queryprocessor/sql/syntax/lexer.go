@@ -182,7 +182,7 @@ func (l *lexer) scanUnitLiteral(start int) (token, bool) {
 	for unitEnd < len(l.src) && isLetter(l.src[unitEnd]) {
 		unitEnd++
 	}
-	if isSizeUnit(l.src[l.off:unitEnd]) && (unitEnd >= len(l.src) || !isNumberTrailer(l.src[unitEnd])) {
+	if _, isSize := sizeUnitShifts[l.src[l.off:unitEnd]]; isSize && (unitEnd >= len(l.src) || !isNumberTrailer(l.src[unitEnd])) {
 		l.off = unitEnd
 		return token{kind: tSize, pos: start, text: l.src[start:unitEnd]}, true
 	}
@@ -196,12 +196,43 @@ func (l *lexer) scanUnitLiteral(start int) (token, bool) {
 	return token{}, false
 }
 
-func isSizeUnit(s string) bool {
-	switch s {
-	case "B", "KiB", "MiB", "GiB", "TiB":
-		return true
+var sizeUnitShifts = map[string]uint{
+	"B":   0,
+	"KiB": 10,
+	"MiB": 20,
+	"GiB": 30,
+	"TiB": 40,
+}
+
+// SplitSizeLiteral splits a size literal such as "1.5GiB" into its integer
+// digits, optional fractional digits, and binary bit shift (0 for B, 10 for
+// KiB, 20 for MiB, 30 for GiB, 40 for TiB). It returns ok=false when raw is
+// not decimal digits with an optional fraction followed directly by a known
+// size unit.
+func SplitSizeLiteral(raw string) (whole, frac string, shift uint, ok bool) {
+	i := len(raw)
+	for i > 0 && isLetter(raw[i-1]) {
+		i--
 	}
-	return false
+	mant, unit := raw[:i], raw[i:]
+	shift, ok = sizeUnitShifts[unit]
+	if !ok || mant == "" {
+		return "", "", 0, false
+	}
+	whole, frac, hasDot := strings.Cut(mant, ".")
+	if whole == "" || hasDot && frac == "" || !allDigits(whole) || !allDigits(frac) {
+		return "", "", 0, false
+	}
+	return whole, frac, shift, true
+}
+
+func allDigits(s string) bool {
+	for i := range len(s) {
+		if !isDigit(s[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 func isNumberTrailer(c byte) bool {

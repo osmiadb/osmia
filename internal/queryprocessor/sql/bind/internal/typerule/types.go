@@ -106,6 +106,15 @@ func NegativeNumber(e *syntax.Unary) (*syntax.Literal, bool) {
 	return nil, false
 }
 
+// NegativeInterval returns the interval literal after unary '-' e when e is one.
+func NegativeInterval(e *syntax.Unary) (*syntax.Literal, bool) {
+	l, ok := e.X.(*syntax.Literal)
+	if !ok || e.Op != syntax.OpNeg || l.Kind != syntax.LiteralInterval {
+		return nil, false
+	}
+	return l, true
+}
+
 // NumberOf returns the numeric literal that e is, with whether a unary '-'
 // precedes it, or nil when e is not a numeric literal.
 func NumberOf(e syntax.Expr) (l *syntax.Literal, negative bool) {

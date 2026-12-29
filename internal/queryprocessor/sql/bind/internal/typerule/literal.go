@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"strconv"
 	"strings"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -167,58 +168,49 @@ func parseIntervalLiteral(l *syntax.Literal, want Expect) LiteralResult {
 	return LiteralOK{Value: types.IntervalValue(iv), Type: resType}
 }
 
-var sizeShifts = map[string]uint{
-	"B":   0,
-	"KiB": 10,
-	"MiB": 20,
-	"GiB": 30,
-	"TiB": 40,
-}
+// maxFloat64IntDigits is the integer digit count of the largest finite FLOAT64
+// (about 1.8e+308). Any positive integer with more digits exceeds every
+// numeric SQL type.
+const maxFloat64IntDigits = 309
 
 func parseSizeBytes(raw string) (string, error) {
-	i := len(raw)
-	for i > 0 && ('a' <= raw[i-1] && raw[i-1] <= 'z' || 'A' <= raw[i-1] && raw[i-1] <= 'Z') {
-		i--
+	whole, frac, shift, ok := syntax.SplitSizeLiteral(raw)
+	if !ok {
+		return "", fmt.Errorf("the size literal is malformed")
 	}
-	mant, unit := raw[:i], raw[i:]
-	shift, ok := sizeShifts[unit]
-	if !ok || mant == "" {
-		return "", dberr.New(reasons.InvalidValue, "the size literal is malformed; write digits with an optional fraction followed by B, KiB, MiB, GiB, or TiB")
-	}
-	whole, frac, hasDot := strings.Cut(mant, ".")
-	if whole == "" || hasDot && frac == "" {
-		return "", dberr.New(reasons.InvalidValue, "the size literal is malformed; write digits with an optional fraction followed by B, KiB, MiB, GiB, or TiB")
-	}
-	for j := range len(whole) {
-		if whole[j] < '0' || whole[j] > '9' {
-			return "", dberr.New(reasons.InvalidValue, "the size literal is malformed; write digits with an optional fraction followed by B, KiB, MiB, GiB, or TiB")
-		}
-	}
-	for j := range len(frac) {
-		if frac[j] < '0' || frac[j] > '9' {
-			return "", dberr.New(reasons.InvalidValue, "the size literal is malformed; write digits with an optional fraction followed by B, KiB, MiB, GiB, or TiB")
-		}
-	}
-	// Trim trailing zeros in frac and leading zeros in whole. Since 2^shift
+	// Trim trailing zeros in frac and leading zeros in whole. Whether the
+	// literal is a whole number of bytes depends only on frac: since 2^shift
 	// and 5^len(frac) are coprime, len(frac) > shift always leaves a fraction
-	// of a byte.
+	// of a byte. Check frac first so fractional remainders are rejected before
+	// checking integer overflow, and keep big.Int bounded to at most 40 frac
+	// digits and 309 whole digits.
 	frac = strings.TrimRight(frac, "0")
 	whole = strings.TrimLeft(whole, "0")
 	if uint(len(frac)) > shift {
 		return "", dberr.New(reasons.InvalidValue, "the size literal is not a whole number of bytes")
 	}
-	if whole == "" && frac == "" {
-		return "0", nil
-	}
-	n, _ := new(big.Int).SetString("0"+whole+frac, 10)
-	n.Lsh(n, shift)
+	var fracBytes uint64
 	if len(frac) > 0 {
+		f, _ := new(big.Int).SetString(frac, 10)
+		f.Lsh(f, shift)
 		pow := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(len(frac))), nil)
-		q, r := new(big.Int).QuoRem(n, pow, new(big.Int))
+		q, r := new(big.Int).QuoRem(f, pow, new(big.Int))
 		if r.Sign() != 0 {
 			return "", dberr.New(reasons.InvalidValue, "the size literal is not a whole number of bytes")
 		}
-		return q.String(), nil
+		// frac < 10^len(frac), so q < 2^shift <= 2^40 always fits in uint64.
+		fracBytes = q.Uint64()
+	}
+	if whole == "" {
+		return strconv.FormatUint(fracBytes, 10), nil
+	}
+	if len(whole) > maxFloat64IntDigits {
+		return "1e" + strconv.Itoa(len(whole)-1), nil
+	}
+	n, _ := new(big.Int).SetString(whole, 10)
+	n.Lsh(n, shift)
+	if fracBytes > 0 {
+		n.Add(n, new(big.Int).SetUint64(fracBytes))
 	}
 	return n.String(), nil
 }
@@ -295,6 +287,9 @@ func parseNumberLiteral(l *syntax.Literal, negative bool, want Expect) LiteralRe
 	if l.Kind == syntax.LiteralSize {
 		sizeText, err := parseSizeBytes(text)
 		if err != nil {
+			if _, ok := errors.AsType[*dberr.Error](err); !ok {
+				return LiteralFatalErr{Err: fmt.Errorf("read the size literal at the offset %d: %w", l.At, err)}
+			}
 			err = literalError(err, l.At)
 			switch w.Kind() {
 			case types.Int64, types.Uint64, types.Float64:

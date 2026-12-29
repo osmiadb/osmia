@@ -97,6 +97,7 @@ func TestTheModelGivesWhatTheRulesOfTheExpressionsSay(t *testing.T) {
 		{"1.5s", nil, `[{"interval":"1s500ms"}]`},
 		{"1.5GiB", nil, `[{"int64":1610612736}]`},
 		{"-64KiB", nil, `[{"int64":-65536}]`},
+		{"d = 1KiB", nil, `[{"bool":false}]`},
 		{"0.5B", nil, "error INVALID_VALUE"},
 		{"0.3KiB", nil, "error INVALID_VALUE"},
 		{"dt + INTERVAL '1 day'", nil, `[{"date":"2026-01-16"}]`},
@@ -312,5 +313,21 @@ func TestArrayEqualityUsesThreeValuedLogic(t *testing.T) {
 				t.Errorf("%s = %s, want %s", tc.expr, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestIntervalLiteralDoesNotAdoptSiblingType(t *testing.T) {
+	st := exState(t)
+	for _, sql := range []string{
+		"SELECT COALESCE(1d, s) FROM ex",
+		"SELECT (1d, k) IN ((s, 1)) FROM ex",
+	} {
+		b, err := sqlmodel.Bind(st.Catalog(), parse(t, sql), nil)
+		if err == nil {
+			_, err = sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{}).Run(b)
+		}
+		if !sqlmodel.NotRun(err) {
+			t.Errorf("%s = %v, want NotRunForm", sql, err)
+		}
 	}
 }

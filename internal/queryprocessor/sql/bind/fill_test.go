@@ -218,6 +218,7 @@ func TestFillFailsForEachBrokenRule(t *testing.T) {
 		{"SELECT date_trunc('month', day) AS m FROM e GROUP BY m" + tail, reasons.InvalidRequest},
 		{"SELECT id FROM e GROUP BY id" + tail, reasons.InvalidRequest},
 		{"SELECT at FROM e GROUP BY at" + tail, reasons.InvalidRequest},
+		{"SELECT at FROM e GROUP BY at FILL FROM $p1 TO $p2 STEP 1", reasons.TypeMismatch},
 		{"SELECT date_trunc('day', at, 'UTC') AS d FROM e GROUP BY d FILL FROM at TO $p2 STEP '1 day' TIME ZONE 'UTC'", reasons.InvalidRequest},
 		{"SELECT date_trunc('day', at, 'UTC') AS d FROM e GROUP BY d FILL FROM 1 TO $p2 STEP '1 day' TIME ZONE 'UTC'", reasons.TypeMismatch},
 		{"SELECT date_trunc('day', at, 'UTC') AS d FROM e GROUP BY d FILL FROM $p1 TO max(at) STEP '1 day' TIME ZONE 'UTC'", reasons.InvalidRequest},

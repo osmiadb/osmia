@@ -3,6 +3,7 @@ package sqlmodel
 import (
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"math"
 	"math/big"
 	"math/bits"
@@ -93,18 +94,15 @@ func fillKey(keys []syntax.Expr) (*syntax.Call, string, Failures) {
 // statement with INVALID_REQUEST.
 func fillStep(f *syntax.Fill, name string, args []syntax.Expr) (unit string, width int64, fails Failures, err error) {
 	if name == "time_bucket" {
-		if f.TimeZone != nil {
-			return "", 0, FailRequest, nil
-		}
-		var iv timeval.Interval
-		var perr error
+		var text string
+		var unitStep bool
 		switch s := f.Step.(type) {
 		case *syntax.Literal:
 			switch s.Kind {
 			case syntax.LiteralInterval:
-				iv, perr = timeval.ParseUnitInterval(s.Text.Raw())
+				text, unitStep = s.Text.Raw(), true
 			case syntax.LiteralString:
-				iv, perr = timeval.ParseInterval(s.Text.Raw())
+				text = s.Text.Raw()
 			case syntax.LiteralInt, syntax.LiteralDecimal, syntax.LiteralFloat,
 				syntax.LiteralBytes, syntax.LiteralBool, syntax.LiteralNull, syntax.LiteralSize:
 				return "", 0, 0, NotRunForm("a STEP of FILL that is no interval or string literal")
@@ -114,11 +112,27 @@ func fillStep(f *syntax.Fill, name string, args []syntax.Expr) (unit string, wid
 			if !ok || s.Op != syntax.OpNeg || lit.Kind != syntax.LiteralInterval {
 				return "", 0, 0, NotRunForm("a STEP of FILL that is no interval or string literal")
 			}
-			iv, perr = timeval.ParseUnitInterval("-" + lit.Text.Raw())
+			text, unitStep = "-"+lit.Text.Raw(), true
 		default:
 			return "", 0, 0, NotRunForm("a STEP of FILL that is no interval or string literal")
 		}
-		if perr != nil || iv.Micros() <= 0 {
+		if f.TimeZone != nil {
+			return "", 0, FailRequest, nil
+		}
+		var iv timeval.Interval
+		var perr error
+		if unitStep {
+			iv, perr = timeval.ParseUnitInterval(text)
+		} else {
+			iv, perr = timeval.ParseInterval(text)
+		}
+		if perr != nil {
+			if timeval.IsOutOfRange(perr) {
+				return "", 0, FailRange, nil
+			}
+			return "", 0, FailInvalid, nil
+		}
+		if iv.Micros() <= 0 {
 			return "", 0, FailInvalid, nil
 		}
 		return "", iv.Micros(), 0, nil
@@ -692,7 +706,10 @@ func quantileLiteral(e syntax.Expr) (float64, Failures, error) {
 	if lit.Kind == syntax.LiteralSize {
 		var perr error
 		if raw, perr = sizeBytes(raw); perr != nil {
-			return 0, FailInvalid, nil
+			if errors.Is(perr, errFractionalByte) {
+				return 0, FailInvalid, nil
+			}
+			return 0, 0, perr
 		}
 	}
 	p, err := strconv.ParseFloat(raw, 64)

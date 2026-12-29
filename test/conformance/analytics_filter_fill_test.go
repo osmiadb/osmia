@@ -253,6 +253,7 @@ func TestAnalyticsFillGivesARowForEachBucketOfTimeBucket(t *testing.T) {
 			}
 			for _, tc := range []struct{ width, step string }{
 				{"INTERVAL '6 hours'", "'6 hours'"},
+				{"'6 hours'", "'6 hours'"},
 				{"6h", "6h"},
 			} {
 				cl.checkBoth(t, "SELECT time_bucket("+tc.width+", raw, TIMESTAMP '2026-03-01T03:00:00Z') AS b, count(*) AS n FROM obs WHERE raw >= $p1 AND raw < $p2 GROUP BY b "+

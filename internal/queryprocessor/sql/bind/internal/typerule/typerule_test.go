@@ -165,4 +165,77 @@ func TestUnitLiteralRankAndTyping(t *testing.T) {
 	if !ok || okRes.Type.Kind() != types.Decimal || okRes.Type.Scale() != 0 {
 		t.Fatalf("ParseLiteral(1.5GiB, DECIMAL compare) = %#v, want DECIMAL with scale 0", okRes)
 	}
+
+	// Long digit size literals avoid quadratic big.Int work and still check
+	// fractional byte remainders before overflow.
+	longWhole := strings.Repeat("9", 1000000)
+	longSize := &syntax.Literal{At: 0, Kind: syntax.LiteralSize, Text: syntax.NewLiteralText(longWhole + "B")}
+	for _, tc := range []struct {
+		name string
+		want Expect
+		kind string
+	}{
+		{"untyped", Expect{}, "fatalErr"},
+		{"INT64", Expect{T: types.Of(types.Int64)}, "valueErr"},
+		{"UINT64", Expect{T: types.Of(types.Uint64)}, "valueErr"},
+		{"FLOAT64", Expect{T: types.Of(types.Float64)}, "valueErr"},
+		{"DECIMAL", Expect{T: dec}, "valueErr"},
+		{"DECIMAL compare", Expect{T: dec, Compare: true}, "fatalErr"},
+	} {
+		r := ParseLiteral(longSize, false, tc.want)
+		var err error
+		switch v := r.(type) {
+		case LiteralValueErr:
+			err = v.Err
+		case LiteralFatalErr:
+			err = v.Err
+		}
+		if got := classify(r); got != tc.kind {
+			t.Errorf("ParseLiteral(1MB B, %s) = %q, want %q (err=%v)", tc.name, got, tc.kind, err)
+			continue
+		}
+		de, ok := errors.AsType[*dberr.Error](err)
+		if !ok || de.Reason() != reasons.ValueOutOfRange {
+			t.Errorf("ParseLiteral(1MB B, %s) err = %v, want VALUE_OUT_OF_RANGE", tc.name, err)
+		}
+	}
+
+	longFracOverflow := &syntax.Literal{At: 0, Kind: syntax.LiteralSize, Text: syntax.NewLiteralText(longWhole + ".5B")}
+	if r := ParseLiteral(longFracOverflow, false, Expect{T: types.Of(types.Int64)}); classify(r) != "valueErr" {
+		t.Errorf("ParseLiteral(1MB.5B, INT64) = %#v, want ValueErr", r)
+	} else if de, ok := errors.AsType[*dberr.Error](r.(LiteralValueErr).Err); !ok || de.Reason() != reasons.InvalidValue {
+		t.Errorf("ParseLiteral(1MB.5B, INT64) err = %v, want INVALID_VALUE", r.(LiteralValueErr).Err)
+	}
+
+	longFracExactOverflow := &syntax.Literal{At: 0, Kind: syntax.LiteralSize, Text: syntax.NewLiteralText(longWhole + ".5KiB")}
+	if r := ParseLiteral(longFracExactOverflow, false, Expect{T: types.Of(types.Int64)}); classify(r) != "valueErr" {
+		t.Errorf("ParseLiteral(1MB.5KiB, INT64) = %#v, want ValueErr", r)
+	} else if de, ok := errors.AsType[*dberr.Error](r.(LiteralValueErr).Err); !ok || de.Reason() != reasons.ValueOutOfRange {
+		t.Errorf("ParseLiteral(1MB.5KiB, INT64) err = %v, want VALUE_OUT_OF_RANGE", r.(LiteralValueErr).Err)
+	}
+
+	longZerosExact := &syntax.Literal{At: 0, Kind: syntax.LiteralSize, Text: syntax.NewLiteralText(strings.Repeat("0", 100000) + ".5KiB")}
+	if okRes, ok = ParseLiteral(longZerosExact, false, Expect{}).(LiteralOK); !ok || okRes.Value.AsInt64() != 512 {
+		t.Errorf("ParseLiteral(0..0.5KiB) = %#v, want INT64 512", okRes)
+	}
+
+	// Exact 309-digit boundary stays inside big.Int; 310 digits routes to overflow.
+	size309 := &syntax.Literal{At: 0, Kind: syntax.LiteralSize, Text: syntax.NewLiteralText("1" + strings.Repeat("0", 308) + "B")}
+	if okRes, ok = ParseLiteral(size309, false, Expect{T: types.Of(types.Float64)}).(LiteralOK); !ok || okRes.Value.AsFloat64() != 1e308 {
+		t.Errorf("ParseLiteral(1e308B, FLOAT64) = %#v, want 1e308", okRes)
+	}
+	size310 := &syntax.Literal{At: 0, Kind: syntax.LiteralSize, Text: syntax.NewLiteralText("1" + strings.Repeat("0", 309) + "B")}
+	if r := ParseLiteral(size310, false, Expect{T: types.Of(types.Float64)}); classify(r) != "valueErr" {
+		t.Errorf("ParseLiteral(1e309B, FLOAT64) = %#v, want ValueErr", r)
+	} else if de, ok := errors.AsType[*dberr.Error](r.(LiteralValueErr).Err); !ok || de.Reason() != reasons.ValueOutOfRange {
+		t.Errorf("ParseLiteral(1e309B, FLOAT64) err = %v, want VALUE_OUT_OF_RANGE", r.(LiteralValueErr).Err)
+	}
+
+	// A malformed LiteralSize token bypassing the lexer is an internal error, not INVALID_VALUE.
+	badSize := &syntax.Literal{At: 7, Kind: syntax.LiteralSize, Text: syntax.NewLiteralText("not-a-size")}
+	if r := ParseLiteral(badSize, false, Expect{T: types.Of(types.Int64)}); classify(r) != "fatalErr" {
+		t.Errorf("ParseLiteral(not-a-size, INT64) = %#v, want FatalErr", r)
+	} else if _, isDBErr := errors.AsType[*dberr.Error](r.(LiteralFatalErr).Err); isDBErr {
+		t.Errorf("ParseLiteral(not-a-size, INT64) err = %v, want non-dberr internal error", r.(LiteralFatalErr).Err)
+	}
 }

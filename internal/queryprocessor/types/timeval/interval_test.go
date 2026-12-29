@@ -258,6 +258,8 @@ func TestParseUnitIntervalAndFallback(t *testing.T) {
 		{"-315576000000s", -MaxIntervalMicros, ""},
 		{"315576000001s", 0, "VALUE_OUT_OF_RANGE"},
 		{"-315576000001s", 0, "VALUE_OUT_OF_RANGE"},
+		{"3652500d1us", 0, "VALUE_OUT_OF_RANGE"},
+		{"-3652500d1us", 0, "VALUE_OUT_OF_RANGE"},
 		{"99999999999999999999s", 0, "VALUE_OUT_OF_RANGE"},
 		{"0.1us", 0, "INVALID_VALUE"},
 		{"-0.1us", 0, "INVALID_VALUE"},

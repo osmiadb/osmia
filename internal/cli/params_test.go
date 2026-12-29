@@ -49,6 +49,9 @@ func TestParamValueGivesTheValueOfEachKind(t *testing.T) {
 		{"TIMESTAMP '2026-01-15T00:00:01.5Z'", &osmiav1.Value{Kind: &osmiav1.Value_TimestampValue{TimestampValue: &timestamppb.Timestamp{Seconds: 1768435201, Nanos: 500000000}}}},
 		{"DATE '2026-01-15'", &osmiav1.Value{Kind: &osmiav1.Value_DateValue{DateValue: &date.Date{Year: 2026, Month: 1, Day: 15}}}},
 		{"INTERVAL '90 minutes'", &osmiav1.Value{Kind: &osmiav1.Value_IntervalValue{IntervalValue: durationpb.New(90 * 60e9)}}},
+		{"1h30m", &osmiav1.Value{Kind: &osmiav1.Value_IntervalValue{IntervalValue: durationpb.New(90 * 60e9)}}},
+		{"-1h30m", &osmiav1.Value{Kind: &osmiav1.Value_IntervalValue{IntervalValue: durationpb.New(-90 * 60e9)}}},
+		{"-64KiB", int64Value(-65536)},
 		{"JSON '{\"a\": [1, null]}'", &osmiav1.Value{Kind: &osmiav1.Value_JsonValue{JsonValue: `{"a":[1,null]}`}}},
 		{"ARRAY[1, 2]", &osmiav1.Value{Kind: &osmiav1.Value_ArrayValue{ArrayValue: &osmiav1.ArrayValue{Values: []*osmiav1.Value{int64Value(1), int64Value(2)}}}}},
 		{"ARRAY[1.5, 2.25]", &osmiav1.Value{Kind: &osmiav1.Value_ArrayValue{ArrayValue: &osmiav1.ArrayValue{Values: []*osmiav1.Value{
@@ -98,6 +101,7 @@ func TestParamValueRefusesWhatIsNotAConstant(t *testing.T) {
 		"1 + 2",
 		"'" + secret + "' || 'x'",
 		"- -1",
+		"- -1h30m",
 		"-'" + secret + "'",
 		"NOT TRUE",
 		"CASE WHEN TRUE THEN 1 END",

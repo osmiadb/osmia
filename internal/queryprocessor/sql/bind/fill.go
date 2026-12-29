@@ -97,8 +97,8 @@ func isFillStepSyntax(e syntax.Expr) bool {
 	case *syntax.Literal:
 		return s.Kind == syntax.LiteralString || s.Kind == syntax.LiteralInterval
 	case *syntax.Unary:
-		lit, ok := s.X.(*syntax.Literal)
-		return ok && s.Op == syntax.OpNeg && lit.Kind == syntax.LiteralInterval
+		_, ok := typerule.NegativeInterval(s)
+		return ok
 	}
 	return false
 }

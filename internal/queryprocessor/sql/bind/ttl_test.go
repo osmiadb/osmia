@@ -339,6 +339,9 @@ func TestTTLBindColumnReplacementRules(t *testing.T) {
 		{"valid nullable null", "CREATE TABLE t (id INT64, at TIMESTAMP, m Nullable(STRING) TTL (at) SET NULL, PRIMARY KEY (id))", reasons.Error{}},
 		{"valid array empty", "CREATE TABLE t (id INT64, at TIMESTAMP, tags Array(STRING) TTL (at) SET ARRAY[], PRIMARY KEY (id))", reasons.Error{}},
 		{"valid negative int", "CREATE TABLE t (id INT64, at TIMESTAMP, n INT64 TTL (at) SET -1, PRIMARY KEY (id))", reasons.Error{}},
+		{"valid interval", "CREATE TABLE t (id INT64, at TIMESTAMP, iv INTERVAL TTL (at) SET 1h30m, PRIMARY KEY (id))", reasons.Error{}},
+		{"valid negative interval", "CREATE TABLE t (id INT64, at TIMESTAMP, iv INTERVAL TTL (at) SET -1h30m, PRIMARY KEY (id))", reasons.Error{}},
+		{"valid negative size", "CREATE TABLE t (id INT64, at TIMESTAMP, n INT64 TTL (at) SET -64KiB, PRIMARY KEY (id))", reasons.Error{}},
 		{"valid default link non-null col", "CREATE TABLE t (id INT64, at TIMESTAMP, pid INT64 TTL (at) SET 0, PRIMARY KEY (id), LINK p (pid) TO parent)", reasons.Error{}},
 		{"valid nullable enforced link SET NULL", "CREATE TABLE t (id INT64, at TIMESTAMP, pid Nullable(INT64) TTL (at) SET NULL, PRIMARY KEY (id), INDEX (pid), LINK p (pid) TO parent ENFORCED)", reasons.Error{}},
 		{"valid unique SET NULL", "CREATE TABLE t (id INT64, at TIMESTAMP, u Nullable(INT64) TTL (at) SET NULL, PRIMARY KEY (id), UNIQUE (u))", reasons.Error{}},
@@ -352,6 +355,7 @@ func TestTTLBindColumnReplacementRules(t *testing.T) {
 		{"set uuidv7", "CREATE TABLE t (id INT64, at TIMESTAMP, m UUID TTL (at) SET uuidv7(), PRIMARY KEY (id))", reasons.InvalidRequest},
 		{"set subquery", "CREATE TABLE t (id INT64, at TIMESTAMP, m INT64 TTL (at) SET (SELECT max(id) FROM parent), PRIMARY KEY (id))", reasons.InvalidRequest},
 		{"set operator", "CREATE TABLE t (id INT64, at TIMESTAMP, m INT64 TTL (at) SET 1 + 2, PRIMARY KEY (id))", reasons.InvalidRequest},
+		{"set double negated interval", "CREATE TABLE t (id INT64, at TIMESTAMP, iv INTERVAL TTL (at) SET - -1h30m, PRIMARY KEY (id))", reasons.InvalidRequest},
 		{"set param", "CREATE TABLE t (id INT64, at TIMESTAMP, m INT64 TTL (at) SET $p, PRIMARY KEY (id))", reasons.InvalidRequest},
 		{"set type mismatch", "CREATE TABLE t (id INT64, at TIMESTAMP, m INT64 TTL (at) SET 'x', PRIMARY KEY (id))", reasons.TypeMismatch},
 		{"set NULL non-nullable", "CREATE TABLE t (id INT64, at TIMESTAMP, m STRING TTL (at) SET NULL, PRIMARY KEY (id))", reasons.TypeMismatch},
@@ -691,6 +695,45 @@ func TestTTLConstantMessageMatchesCastRule(t *testing.T) {
 	if !strings.Contains(err.Error(), "scalar type") {
 		t.Fatalf("Constant error missing scalar type restriction: %v", err)
 	}
+}
+
+func TestConstantUnitLiterals(t *testing.T) {
+	for _, tc := range []struct {
+		expr string
+		kind types.Kind
+		want int64
+	}{
+		{"1h30m", types.Interval, 90 * 60 * 1_000_000},
+		{"-1h30m", types.Interval, -90 * 60 * 1_000_000},
+		{"-64KiB", types.Int64, -65536},
+	} {
+		expr, perr := syntax.ParseExpression(tc.expr)
+		if perr != nil {
+			t.Fatalf("parse %q: %v", tc.expr, perr)
+		}
+		v, typ, err := Constant(expr)
+		if err != nil {
+			t.Fatalf("Constant(%q): %v", tc.expr, err)
+		}
+		if typ.Kind() != tc.kind {
+			t.Fatalf("Constant(%q) type = %s, want %s", tc.expr, typ, types.Of(tc.kind))
+		}
+		var got int64
+		if tc.kind == types.Interval {
+			got = v.AsInterval().Micros()
+		} else {
+			got = v.AsInt64()
+		}
+		if got != tc.want {
+			t.Fatalf("Constant(%q) = %d, want %d", tc.expr, got, tc.want)
+		}
+	}
+	expr, perr := syntax.ParseExpression("- -1h30m")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	_, _, err := Constant(expr)
+	wantError(t, "Constant - -1h30m", err, reasons.InvalidRequest, nil)
 }
 
 func TestTTLRenameTableQualifiedLinkHop(t *testing.T) {

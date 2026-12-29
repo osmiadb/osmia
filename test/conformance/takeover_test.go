@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -302,30 +303,28 @@ func TestTakeoverProdTokensAndAfterCloseParentHistoryNumber(t *testing.T) {
 	waitBackupReady(t, cl1)
 	clk1.step(time.Minute + time.Second)
 	cut1 := waitRestorablePast(t, cl1, t0.Add(time.Second))
+	// The first retention round writes the Close item at log index 2. The clock
+	// stays within the retention, so the item leaves cut1 open. A server that
+	// stops before that round leaves the index to a later server.
+	eventually(t, "production writes the Close item at log index 2", func() bool {
+		return slices.ContainsFunc(srv.Keys(), func(k string) bool {
+			return strings.Contains(k, "/log/00000000000000000002-")
+		})
+	})
 	if code := s1.stop(t); code != 0 {
 		t.Fatalf("s1 stop = %d, want 0", code)
 	}
 	copyBackupDir(t, prodDir, copyDir)
 
-	// Run copy past 1h retention + GC grace so the real server writes a Close item at log index 2.
+	// The copy moves the destination ahead of production. Its clock stays within
+	// gcGrace of that Close item, so it closes nothing more and leaves cut1 open
+	// and log index 3 free for the switch.
 	sCopy, askCopy := startBackupServer(t, copyDir, backupURL, []string{"--backup-retention", "1 hour"}, env, true)
 	clkCopy := &outboxClock{control: func(r string) { askCopy(r) }, ask: askCopy, t0: t0, now: t0}
 	clCopy := newClient(t, sCopy, entryGRPC)
 	clkCopy.step(2 * time.Minute)
 	clCopy.batch(t, sqlStep("INSERT INTO tp_t (id, v) VALUES (3, 'copy')"))
 	waitRestorablePast(t, clCopy, cut1)
-	clkCopy.step(2 * time.Hour)
-	if !procrunner.Until(15*time.Second, func() bool {
-		for _, k := range srv.Keys() {
-			if strings.Contains(k, "/log/00000000000000000002-") {
-				return true
-			}
-		}
-		return false
-	}) {
-		_ = sCopy.stop(t)
-		t.Fatalf("copy did not write Close item at log index 2; keys=%v", srv.Keys())
-	}
 	if code := sCopy.stop(t); code != 0 {
 		t.Fatalf("sCopy stop = %d, want 0", code)
 	}

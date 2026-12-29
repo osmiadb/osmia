@@ -67,8 +67,13 @@ func TestReleaseStubsAreNoOpsWithNonNilCleanups(t *testing.T) {
 	if got := OSMonoAdvance(); got != 0 {
 		t.Fatalf("OSMonoAdvance() = %s, want 0", got)
 	}
-	if _, restore, err := MoveOSClock(now.Format(time.RFC3339Nano), ""); err != nil || restore == nil {
-		t.Fatalf("MoveOSClock() = (nil=%t, %v), want (nil=false, nil)", restore == nil, err)
+	if restore := SetOSClock(now); restore == nil {
+		t.Fatal("SetOSClock returned nil cleanup")
+	} else {
+		restore()
+	}
+	if restore, err := AdvanceOSClock(time.Hour); err != nil || restore == nil {
+		t.Fatalf("AdvanceOSClock() = (nil=%t, %v), want (nil=false, nil)", restore == nil, err)
 	} else {
 		restore()
 	}

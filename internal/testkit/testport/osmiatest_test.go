@@ -579,6 +579,49 @@ func TestClockRequestsStopAndMoveTheClock(t *testing.T) {
 	}
 }
 
+func TestSetOSClockAndAdvanceOSClock(t *testing.T) {
+	keepState(t)
+	var moves int
+	remove := OnOSClockMove(func() { moves++ })
+	defer remove()
+
+	if restore, err := AdvanceOSClock(time.Second); err == nil || restore == nil {
+		t.Fatalf("AdvanceOSClock before SetOSClock = (nil=%t, %v), want (nil=false, non-nil error)", restore == nil, err)
+	} else {
+		restore()
+	}
+	if restore, err := AdvanceOSClock(0); err == nil || restore == nil {
+		t.Fatalf("AdvanceOSClock(0) = (nil=%t, %v), want (nil=false, non-nil error)", restore == nil, err)
+	} else {
+		restore()
+	}
+	if moves != 0 {
+		t.Fatalf("failed AdvanceOSClock triggered %d move callbacks, want 0", moves)
+	}
+
+	at := time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
+	restoreSet := SetOSClock(at)
+	if moves != 1 || !OSClock(time.Unix(0, 0)).Equal(at) || OSMonoAdvance() != 0 {
+		t.Fatalf("after SetOSClock: moves=%d now=%s adv=%s", moves, OSClock(time.Unix(0, 0)), OSMonoAdvance())
+	}
+	restoreAdv, err := AdvanceOSClock(2 * time.Minute)
+	if err != nil {
+		t.Fatalf("AdvanceOSClock(2m): %v", err)
+	}
+	if moves != 2 || !OSClock(time.Unix(0, 0)).Equal(at.Add(2*time.Minute)) || OSMonoAdvance() != 2*time.Minute {
+		t.Fatalf("after AdvanceOSClock: moves=%d now=%s adv=%s", moves, OSClock(time.Unix(0, 0)), OSMonoAdvance())
+	}
+	restoreAdv()
+	if !OSClock(time.Unix(0, 0)).Equal(at) || OSMonoAdvance() != 0 {
+		t.Fatalf("after restoreAdv: now=%s adv=%s", OSClock(time.Unix(0, 0)), OSMonoAdvance())
+	}
+	restoreSet()
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	if !OSClock(now).Equal(now) || OSMonoAdvance() != 0 {
+		t.Fatalf("after restoreSet: now=%s adv=%s", OSClock(now), OSMonoAdvance())
+	}
+}
+
 func TestStartWithoutTheVariableDoesNothing(t *testing.T) {
 	t.Setenv(ControlEnv, "")
 	if err := Start(); err != nil {

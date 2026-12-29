@@ -17,11 +17,7 @@ func TestRealMonoIgnoresOSClockSet(t *testing.T) {
 		m0 := (clock.Real{}).MonoNow()
 
 		plus20d := w0.Add(20 * 24 * time.Hour).UTC()
-		_, restore1, err := testport.MoveOSClock(plus20d.Format(time.RFC3339Nano), "")
-		if err != nil {
-			t.Fatalf("set +20d: %v", err)
-		}
-		defer restore1()
+		defer testport.SetOSClock(plus20d)()
 
 		sleep(t, 5*time.Second)
 		w1 := (clock.Real{}).Now()
@@ -34,11 +30,7 @@ func TestRealMonoIgnoresOSClockSet(t *testing.T) {
 		}
 
 		minus20d := w0.Add(-20 * 24 * time.Hour).UTC()
-		_, restore2, err := testport.MoveOSClock(minus20d.Format(time.RFC3339Nano), "")
-		if err != nil {
-			t.Fatalf("set -20d: %v", err)
-		}
-		defer restore2()
+		defer testport.SetOSClock(minus20d)()
 
 		sleep(t, 3*time.Second)
 		w2 := (clock.Real{}).Now()
@@ -58,17 +50,13 @@ func TestRealMonoIgnoresOSClockSet(t *testing.T) {
 func TestRealMonoFollowsOSClockAdvance(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		start := (clock.Real{}).Now().UTC()
-		_, restoreSet, err := testport.MoveOSClock(start.Format(time.RFC3339Nano), "")
-		if err != nil {
-			t.Fatalf("set start: %v", err)
-		}
-		defer restoreSet()
+		defer testport.SetOSClock(start)()
 
 		w0 := (clock.Real{}).Now()
 		m0 := (clock.Real{}).MonoNow()
 		sleep(t, 2*time.Second)
 
-		_, restoreAdv, err := testport.MoveOSClock("", "1h")
+		restoreAdv, err := testport.AdvanceOSClock(time.Hour)
 		if err != nil {
 			t.Fatalf("advance 1h: %v", err)
 		}

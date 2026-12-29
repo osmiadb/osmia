@@ -17,9 +17,9 @@ import (
 )
 
 type adjustableClock struct {
-	mu        sync.Mutex
-	now       time.Time
-	monoStart time.Time
+	mu   sync.Mutex
+	now  time.Time
+	mono time.Duration
 }
 
 func (c *adjustableClock) Now() time.Time {
@@ -31,18 +31,12 @@ func (c *adjustableClock) Now() time.Time {
 func (c *adjustableClock) MonoNow() clock.Mono {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.monoStart.IsZero() {
-		c.monoStart = c.now
-	}
-	return clock.MonoFromElapsed(c.now.Sub(c.monoStart))
+	return clock.MonoFromElapsed(c.mono)
 }
 
 func (c *adjustableClock) set(t time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.monoStart.IsZero() {
-		c.monoStart = t
-	}
 	c.now = t
 }
 

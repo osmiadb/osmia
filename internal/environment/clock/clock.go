@@ -132,15 +132,14 @@ type Virtual struct {
 	// host is the timer of the operating system that wakes the Virtual at
 	// the first deadline of timers. It is nil until a timer needs it.
 	host *time.Timer
-	// moved holds callbacks registered by OnAdvance, keyed by lastMoved.
+	// moved holds callbacks registered by onAdvance, keyed by lastMoved.
 	moved     map[uint64]func()
 	lastMoved uint64
 }
 
 var (
-	_ Clock        = Real{}
-	_ Clock        = (*Virtual)(nil)
-	_ ElapsedClock = (*Virtual)(nil)
+	_ Clock = Real{}
+	_ Clock = (*Virtual)(nil)
 )
 
 // runMode is how a Virtual reads its time.
@@ -184,19 +183,19 @@ func (v *Virtual) MonoNow() Mono {
 	return v.monoNow()
 }
 
-// ElapsedNow returns the unfreezable elapsed reading: OS monotonic time plus
+// elapsedNow returns the unfreezable elapsed reading: OS monotonic time plus
 // test port advances plus the total advances of v. Freezing v does not stop
 // it.
-func (v *Virtual) ElapsedNow() Mono {
+func (v *Virtual) elapsedNow() Mono {
 	v.mu.Lock()
 	adv := v.advance
 	v.mu.Unlock()
 	return (Real{}).MonoNow().Add(adv)
 }
 
-// OnAdvance registers f to run after each successful Advance until remove is
+// onAdvance registers f to run after each successful Advance until remove is
 // called. f runs with no lock of v held and must not wait.
-func (v *Virtual) OnAdvance(f func()) (remove func()) {
+func (v *Virtual) onAdvance(f func()) (remove func()) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.moved == nil {

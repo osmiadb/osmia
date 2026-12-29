@@ -290,7 +290,7 @@ func TestVirtualMonoStandsWhileFrozenAndMovesByAdvance(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		v := clock.NewVirtual(clock.Real{})
 		start := v.MonoNow()
-		e0 := v.ElapsedNow()
+		e0 := clock.ElapsedNow(v)
 		sleep(t, time.Second)
 		if got := v.MonoNow().Sub(start); got != time.Second {
 			t.Fatalf("running MonoNow() moved by %s after 1s, want 1s", got)
@@ -316,7 +316,7 @@ func TestVirtualMonoStandsWhileFrozenAndMovesByAdvance(t *testing.T) {
 		}
 
 		wantElapsed := 2*time.Hour + time.Second + 7*time.Minute
-		if got := v.ElapsedNow().Sub(e0); got != wantElapsed {
+		if got := clock.ElapsedNow(v).Sub(e0); got != wantElapsed {
 			t.Fatalf("ElapsedNow() moved by %s across freeze and advances, want %s", got, wantElapsed)
 		}
 

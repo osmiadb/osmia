@@ -540,9 +540,7 @@ func (c *settable) Now() time.Time {
 	return time.Unix(0, c.at.Load()).UTC()
 }
 
-func (c *settable) MonoNow() clock.Mono {
-	return clock.MonoFromElapsed(time.Duration(c.at.Load()))
-}
+func (c *settable) MonoNow() clock.Mono { return clock.Real{}.MonoNow() }
 
 // TestAfterRunsOnElapsedTimeWhenTheClockGoesBackAndStops waits for a
 // duration of one second in the free mode, and sets the clock back by two
@@ -601,10 +599,16 @@ func TestRunUntilQuietRunsADurationAtOnceAfterVirtualAdvance(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		v := frozen()
 		ex := background.New(background.Options{Clock: v})
+		began := make(chan struct{})
+		release := make(chan struct{})
+		releaseOnce := sync.OnceFunc(func() { close(release) })
+		defer releaseOnce()
 		p := &probe{next: func(run int64) (background.Next, error) {
 			if run == 1 {
 				return background.Next{After: time.Minute}, nil
 			}
+			close(began)
+			<-release
 			return background.Next{}, nil
 		}}
 		task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
@@ -625,6 +629,11 @@ func TestRunUntilQuietRunsADurationAtOnceAfterVirtualAdvance(t *testing.T) {
 		if quiet, _ := ex.Quiet(); quiet {
 			t.Fatal("Quiet() = true after the clock passed the end of the duration")
 		}
+		<-began
+		if quiet, _ := ex.Quiet(); quiet {
+			t.Fatal("Quiet() = true while step 2 is running")
+		}
+		releaseOnce()
 		wantSteps(t, ex.RunUntilQuiet(), map[string]int{"probe": 1})
 		if got := clock.Monotonic().Sub(start); got != 0 {
 			t.Errorf("RunUntilQuiet returned after %s, want at once", got)

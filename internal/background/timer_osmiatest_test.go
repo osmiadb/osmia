@@ -74,17 +74,13 @@ func TestAfterRunsAtOnceOnOSClockAdvance(t *testing.T) {
 			t.Fatalf("after wake, runs = %d, want 1", p.runs.Load())
 		}
 		jump := (clock.Real{}).Now().UTC().Add(2 * time.Hour)
-		_, restoreSet, err := testport.MoveOSClock(jump.Format(time.RFC3339Nano), "")
-		if err != nil {
-			t.Fatalf("set os_clock: %v", err)
-		}
-		defer restoreSet()
+		defer testport.SetOSClock(jump)()
 		synctest.Wait()
 		if p.runs.Load() != 1 {
 			t.Fatalf("set os_clock +2h ran After:1h task early: runs = %d", p.runs.Load())
 		}
 		begun := clock.Monotonic()
-		_, restoreAdv, err := testport.MoveOSClock("", "1h")
+		restoreAdv, err := testport.AdvanceOSClock(time.Hour)
 		if err != nil {
 			t.Fatalf("advance os_clock: %v", err)
 		}

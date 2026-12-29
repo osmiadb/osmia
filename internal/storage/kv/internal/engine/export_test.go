@@ -46,11 +46,14 @@ func (c *TestClock) Advance(d time.Duration) {
 	c.elapsed += d
 }
 
-// Set moves the clock to t, also back.
+// Set moves the clock to t, also back. A backward move leaves the monotonic
+// reading unchanged.
 func (c *TestClock) Set(t time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.elapsed += t.Sub(c.t)
+	if d := t.Sub(c.t); d > 0 {
+		c.elapsed += d
+	}
 	c.t = t
 }
 

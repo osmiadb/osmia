@@ -86,8 +86,11 @@ func OSClock(now time.Time) time.Time { return now }
 // OSMonoAdvance returns 0 in the release build.
 func OSMonoAdvance() time.Duration { return 0 }
 
-// MoveOSClock does nothing in the release build.
-func MoveOSClock(string, string) (time.Time, func(), error) { return time.Time{}, func() {}, nil }
+// SetOSClock does nothing in the release build.
+func SetOSClock(time.Time) (restore func()) { return func() {} }
+
+// AdvanceOSClock does nothing in the release build.
+func AdvanceOSClock(time.Duration) (restore func(), err error) { return func() {}, nil }
 
 // HoldOSClock does nothing in the release build.
 func HoldOSClock(time.Time) (restore func()) { return func() {} }

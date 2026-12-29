@@ -25,11 +25,19 @@ import (
 )
 
 type manualClock struct {
-	now time.Time
+	now  time.Time
+	mono time.Duration
 }
 
 func (c *manualClock) Now() time.Time      { return c.now }
-func (c *manualClock) MonoNow() clock.Mono { return clock.MonoFromElapsed(c.now.Sub(time.Unix(0, 0))) }
+func (c *manualClock) MonoNow() clock.Mono { return clock.MonoFromElapsed(c.mono) }
+
+func (c *manualClock) set(t time.Time) { c.now = t }
+
+func (c *manualClock) advance(d time.Duration) {
+	c.now = c.now.Add(d)
+	c.mono += d
+}
 
 func TestOpenMintsFreshTimelineOnMissingAndNonEmptyDir(t *testing.T) {
 	fsys := vfs.NewMem()
@@ -80,16 +88,16 @@ func TestUptimeExcludesDowntimeAndHandlesBackwardJump(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	clk.now = t0.Add(30 * time.Second)
+	clk.advance(30 * time.Second)
 	if got := tr.Now(); got != 30*time.Second {
 		t.Fatalf("uptime after +30s = %s, want 30s", got)
 	}
 	// Backward jump adds 0 and re-anchors lastClock.
-	clk.now = t0.Add(-10 * time.Second)
+	clk.set(t0.Add(-10 * time.Second))
 	if got := tr.Now(); got != 30*time.Second {
 		t.Fatalf("uptime after backward jump = %s, want 30s", got)
 	}
-	clk.now = t0.Add(-5 * time.Second)
+	clk.advance(5 * time.Second)
 	if got := tr.Now(); got != 35*time.Second {
 		t.Fatalf("uptime after +5s from re-anchored clock = %s, want 35s", got)
 	}
@@ -104,7 +112,7 @@ func TestUptimeExcludesDowntimeAndHandlesBackwardJump(t *testing.T) {
 	}
 
 	// Simulate 48 hours of process downtime before reopen.
-	clk.now = t0.Add(48 * time.Hour)
+	clk.set(t0.Add(48 * time.Hour))
 	reopened, err := uptime.Open(fsys, "data", clk, false)
 	if err != nil {
 		t.Fatal(err)
@@ -178,7 +186,7 @@ func TestSaveIfDueRateLimitsAndInMemorySkipsDisk(t *testing.T) {
 	if err := memTr.Save(); err != nil {
 		t.Fatal(err)
 	}
-	clk.now = clk.now.Add(10 * time.Minute)
+	clk.advance(10 * time.Minute)
 	if wrote, err := memTr.SaveIfDue(); err != nil || wrote {
 		t.Fatalf("inMemory SaveIfDue = (%v, %v), want (false, nil)", wrote, err)
 	}
@@ -196,12 +204,12 @@ func TestSaveIfDueRateLimitsAndInMemorySkipsDisk(t *testing.T) {
 		t.Fatalf("frozen SaveIfDue = (%v, %v), want (false, nil)", wrote, err)
 	}
 	// Less than 1 minute: 0 writes.
-	clk.now = clk.now.Add(uptime.SaveInterval - time.Nanosecond)
+	clk.advance(uptime.SaveInterval - time.Nanosecond)
 	if wrote, err := tr.SaveIfDue(); err != nil || wrote {
 		t.Fatalf("under-interval SaveIfDue = (%v, %v), want (false, nil)", wrote, err)
 	}
 	// Exactly 1 minute: 1 write, then immediate second call writes nothing.
-	clk.now = clk.now.Add(time.Nanosecond)
+	clk.advance(time.Nanosecond)
 	if wrote, err := tr.SaveIfDue(); err != nil || !wrote {
 		t.Fatalf("at-interval SaveIfDue = (%v, %v), want (true, nil)", wrote, err)
 	}

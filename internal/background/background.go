@@ -103,10 +103,12 @@
 // For quiet, a task that waits for a duration in the free mode has the
 // deadline of the time of the clock at the end of its step plus the
 // duration, as in the stepped mode, and also has work once the duration
-// passed on the elapsed reading. So a test that moves the clock past that
-// deadline, as backgroundtest.RunFor does, waits in RunUntilQuiet until the
-// duration passed and the step ran, and the clock does not have to move
-// again for it.
+// passed on the elapsed reading. Advancing a clock.Virtual past that deadline
+// also advances the elapsed reading and wakes the executor, so
+// backgroundtest.RunFor runs the step in RunUntilQuiet without waiting on
+// real time. On another clock whose time moves past the deadline without
+// advancing the elapsed reading, RunUntilQuiet waits until the duration
+// passed and the step ran.
 //
 // # Modes
 //

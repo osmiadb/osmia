@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -1007,7 +1008,7 @@ func TestLocalChangeWriteFailureHaltsWithoutCommitting(t *testing.T) {
 				}
 				writeRestoredSourceFile(t, dir, dh.DatabaseID(), dh.HistoryID())
 
-				var failWrites bool
+				var failWrites atomic.Bool
 				ffs := &faultBackupSaveFS{FS: vfs.OS{}, fail: &failWrites}
 				n, p, _, logBuf, codes, closeN := openLocalChangeNode(t, dir, clk, func(o *Options) {
 					o.FS = ffs
@@ -1042,7 +1043,7 @@ func TestLocalChangeWriteFailureHaltsWithoutCommitting(t *testing.T) {
 					clearLocalChange(t, n)
 				}
 				beforeLSN := committedSum(n)
-				failWrites = true
+				failWrites.Store(true)
 
 				var err error
 				switch kind {
@@ -1213,11 +1214,11 @@ func TestLocalChangeClearedOnFirstStartAndNewEmptyDest(t *testing.T) {
 
 type faultBackupSaveFS struct {
 	vfs.FS
-	fail *bool
+	fail *atomic.Bool
 }
 
 func (f *faultBackupSaveFS) Create(name string) (vfs.File, error) {
-	if *f.fail && strings.Contains(filepath.Base(name), backup.RecordFile) {
+	if f.fail.Load() && strings.Contains(filepath.Base(name), backup.RecordFile) {
 		return nil, errors.New("simulated backup-state write failure")
 	}
 	return f.FS.Create(name)

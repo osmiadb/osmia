@@ -526,3 +526,153 @@ func TestTheLastSendFindsANewerHistory(t *testing.T) {
 		})
 	}
 }
+
+// A destination wiped between Close's pre-write log check and PutExclusive
+// receives that single pre-halt log item, after which Close reports LostError
+// and halts with DESTINATION_MISSING. Subsequent Step, Close, and SendRest
+// calls write or delete nothing even with pending pass, GC, and base state.
+func TestHaltedDestinationMissingFromCloseWritesNothingAfterward(t *testing.T) {
+	mem := objstore.NewMem()
+	rec := newRecordingStore(mem)
+	host := realHost(t)
+	l := newLife(t, rec, host)
+	l.nextGC = l.now().add(24 * time.Hour)
+	if err := l.VerifyDestinationAtBoot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	l.pass(t)
+	host.clk.Advance(time.Millisecond)
+	host.put(t, tenant, "x", "before-wipe")
+	l.pass(t)
+
+	// Arm a wipe immediately before Close creates log/2, and also attach an
+	// active base hold and queued base so halt handling must release the hold
+	// and never resume base work afterwards.
+	held, err := host.HoldShardCheckpoint(t.Context(), tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wiped := false
+	var wipedKey backupfmt.ObjectKey
+	rec.onAction = func(op objstore.Op, key opt.Val[backupfmt.ObjectKey]) error {
+		k, ok := key.Get()
+		if !wiped && op == objstore.OpPutExclusive && ok && strings.HasPrefix(k.String(), "log/00000000000000000002-") {
+			wiped = true
+			wipedKey = k
+			objs, err := mem.List(t.Context(), "")
+			if err != nil {
+				return err
+			}
+			for _, o := range objs {
+				if err := mem.Delete(t.Context(), o.Key); err != nil {
+					return err
+				}
+			}
+			l.base = &baseUploadState{
+				shard:            tenant,
+				cut:              baseCut{wall: host.clk.Now().UTC(), mono: host.clk.Now()},
+				held:             held,
+				lastProgressMono: host.clk.Now(),
+			}
+			l.baseQueue = []ids.ShardID{tenant}
+		}
+		return nil
+	}
+
+	host.clk.Advance(time.Millisecond)
+	host.put(t, tenant, "x", "unsent")
+	l.nextGC = instant{}
+	later := l.now().add(time.Hour)
+	l.nextWAL = later
+	l.nextLook = later
+
+	for range 8 {
+		if _, err := l.Step(t.Context()); err != nil {
+			t.Fatalf("Step triggering Close LostError: %v", err)
+		}
+		if wiped {
+			break
+		}
+	}
+	if !wiped {
+		t.Fatal("Close did not attempt to write log/2")
+	}
+	if got := l.haltedWith(); got != opt.Some(HaltDestinationMissing) {
+		t.Fatalf("haltReason = %v, want HaltDestinationMissing", got)
+	}
+	if l.base != nil {
+		t.Fatal("active base was not released on HaltDestinationMissing")
+	}
+	if fh := host.lastHeld[tenant]; fh == nil || !fh.closed {
+		t.Fatalf("held checkpoint for shard %q was not closed on HaltDestinationMissing", tenant)
+	}
+	preHaltObjs, err := mem.List(t.Context(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(preHaltObjs) != 1 || preHaltObjs[0].Key != wipedKey {
+		t.Fatalf("pre-halt objects = %v, want exactly [%s] written before LostError was detected", preHaltObjs, wipedKey)
+	}
+
+	// Set a pending walPass and run Step first while nextLook is still in the
+	// future (so a missing halted guard runs stepPass/stepBase/stepGC instead of
+	// stepHalted), then advance past look, WAL, keepalive, and GC intervals and
+	// run Step, Close, and SendRest.
+	l.Shipper.pass = &walPass{
+		cut:             host.clk.Now().UTC(),
+		shards:          host.ShardIDs(),
+		ends:            maps.Clone(l.ends),
+		bytes:           maps.Clone(l.bytes),
+		holes:           maps.Clone(l.holes),
+		uploadedPostCut: map[ids.ShardID]int64{},
+	}
+	var postOps []objstore.Op
+	rec.onAction = func(op objstore.Op, _ opt.Val[backupfmt.ObjectKey]) error {
+		postOps = append(postOps, op)
+		return nil
+	}
+	rec.ops = nil
+	l.nextLook = l.now().add(24 * time.Hour)
+	for range 20 {
+		if _, err := l.Step(t.Context()); err != nil {
+			t.Fatalf("halted Step before lookInterval: %v", err)
+		}
+	}
+	for range 3 {
+		host.clk.Advance(2 * time.Hour)
+		if _, err := l.Step(t.Context()); err != nil {
+			t.Fatalf("halted Step: %v", err)
+		}
+	}
+	for _, op := range postOps {
+		switch op {
+		case objstore.OpPut, objstore.OpPutExclusive, objstore.OpDelete,
+			objstore.OpStartMultipart, objstore.OpUploadPart, objstore.OpCompleteUpload, objstore.OpAbortIncomplete:
+			t.Errorf("unexpected mutating store op %q on halted Step (all ops: %v)", op, rec.ops)
+		case objstore.OpOpen, objstore.OpClose, objstore.OpGet, objstore.OpGetRange,
+			objstore.OpList, objstore.OpListParts, objstore.OpListIncomplete:
+		}
+	}
+	rec.ops = nil
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.SendRest(t.Context(), func(context.Context) (time.Time, error) {
+		return time.Time{}, errors.New("closeCut must not be called when halted")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.ops) != 0 {
+		t.Errorf("unexpected destination ops on halted SendRest: %v", rec.ops)
+	}
+	postHaltObjs, err := mem.List(t.Context(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(postHaltObjs) != 1 || postHaltObjs[0].Key != preHaltObjs[0].Key {
+		t.Fatalf("destination objects changed after HaltDestinationMissing: before=%v after=%v", preHaltObjs, postHaltObjs)
+	}
+	if got := countEvent(l.logs.String(), "backup_behind_at_stop"); got != 0 {
+		t.Errorf("backup_behind_at_stop logged %d times, want 0:\n%s", got, l.logs)
+	}
+}

@@ -535,7 +535,9 @@ func TestRestoredDirStartedAtNewEmptyDestRefusesOldDestTakeover(t *testing.T) {
 		dir := filepath.Join(t.TempDir(), "data")
 		oldStore := objstore.NewMem()
 		h, _, codes := testHalter()
-		n, err := Open(withExecutor(t, Options{
+		// The executor stays stepped even with -background-free because this test
+		// drives n.shipper.Step directly.
+		n, err := Open(manualExecutor(t, Options{
 			FS:    vfs.OS{},
 			Dir:   dir,
 			Clock: clock.Real{},
@@ -870,7 +872,9 @@ func TestProdUnsentWALSurvivesDryRunCancelAndSendingSignal(t *testing.T) {
 		dir := filepath.Join(t.TempDir(), "data")
 		store := objstore.NewMem()
 		h, _, codes := testHalter()
-		n, err := Open(withExecutor(t, Options{
+		// The executor stays stepped even with -background-free because this test
+		// drives n.shipper.Step directly and commits unsent WAL without shipping it.
+		n, err := Open(manualExecutor(t, Options{
 			FS:               vfs.OS{},
 			Dir:              dir,
 			Clock:            clock.Real{},
@@ -1041,7 +1045,9 @@ func TestProdUnsentWALSurvivesDryRunCancelAndSendingSignal(t *testing.T) {
 
 		// Restart normally, ship remaining WAL, and restore: the unsent entry must survive!
 		h2, _, codes2 := testHalter()
-		n2, err := Open(withExecutor(t, Options{
+		// The executor stays stepped even with -background-free because this test
+		// drives n2.shipper.Step directly.
+		n2, err := Open(manualExecutor(t, Options{
 			FS:               vfs.OS{},
 			Dir:              dir,
 			Clock:            clock.Real{},

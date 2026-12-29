@@ -1588,7 +1588,9 @@ func (cc *Checker) consumerMove(env Env, lsn logentry.LSN, i, life int, shard id
 	switch b.kind {
 	case ckInflight:
 		f := b.val.inflight
-		duePassed := f.DueAt <= now || (env.wallClockMovedAt(life) && f.Delivering())
+		duePassed := f.DueAt <= now
+		deadlineUnknown := env.wallClockMovedAt(life) && f.Delivering()
+		deadlinePassed := duePassed || deadlineUnknown
 		var wanted []string
 		switch {
 		case a.kind == ckOther && cc.leftLegally(env, lsn, ev, ranged), a.kind == ckPending && ranged:
@@ -1605,11 +1607,13 @@ func (cc *Checker) consumerMove(env Env, lsn logentry.LSN, i, life int, shard id
 		case f.Delivering() && a.kind == ckInflight && a.val.inflight.Token == f.Token:
 			wanted = []string{history.SettleExtend}
 		}
-		// The end of a delivery whose deadline passed, by its move to wait
-		// for a redelivery, or at max_deliver to the DLQ, needs no
-		// settlement: a lone settlement whose outcome is unknown does not explain it.
+		// The end of a delivery whose deadline passed (or whose wall-clock
+		// deadline is unknown because OsClock Set stopped W while M ran), by
+		// its move to wait for a redelivery, or at max_deliver to the DLQ,
+		// needs no settlement: a lone settlement whose outcome is unknown does
+		// not explain it.
 		maxed := cc.def(ev.consumer) != nil && f.DeliverCount >= cc.def(ev.consumer).MaxDeliver
-		expiry := duePassed && f.Delivering() &&
+		expiry := deadlinePassed && f.Delivering() &&
 			(a.kind == ckInflight && !a.val.inflight.Delivering() || maxed && (a.kind == ckDLQ || a.kind == ckOther && cc.dlqOver(env, g, held)))
 		fromSettle, settled := false, false
 		if len(wanted) > 0 {
@@ -1623,7 +1627,7 @@ func (cc *Checker) consumerMove(env Env, lsn logentry.LSN, i, life int, shard id
 				}
 			}
 		}
-		toDLQ := settled && (action == history.SettleTerm || action == history.SettleNak || action == history.SettleDefer) || !settled && duePassed
+		toDLQ := settled && (action == history.SettleTerm || action == history.SettleNak || action == history.SettleDefer) || !settled && (duePassed || deadlineUnknown && maxed)
 		switch {
 		case a.kind == ckOther && toDLQ && cc.dlqOver(env, g, held):
 			// The event moved to the DLQ, which deleted it for its
@@ -1655,7 +1659,7 @@ func (cc *Checker) consumerMove(env Env, lsn logentry.LSN, i, life int, shard id
 			if d := cc.def(ev.consumer); settled && action == history.SettleDefer && d != nil && (a.val.dlq.Reason != consumerkey.DeadLetterMaxDefer || f.DeferCount < d.MaxDefer) {
 				env.Findings.AddViolation("EV-4", "the DEFER of the event %s to the Consumer %s at LSN %d moves it to the DLQ with the reason %d after %d DEFERs, and max_defer is %d", tag, name, lsn, a.val.dlq.Reason, f.DeferCount, d.MaxDefer)
 			}
-			if !settled && !duePassed && f.Delivering() {
+			if !settled && !deadlinePassed && f.Delivering() {
 				env.Findings.AddViolation("EV-4", "the committed entry at LSN %d moves the event %s to the DLQ of the Consumer %s with no settlement, before the deadline of its delivery", lsn, tag, name)
 			}
 		case a.kind == ckInflight && !a.val.inflight.Delivering() && f.Delivering():
@@ -1666,7 +1670,7 @@ func (cc *Checker) consumerMove(env Env, lsn logentry.LSN, i, life int, shard id
 				env.Findings.AddViolation("EV-4", "the DEFER of the event %s to the Consumer %s commits at LSN %d, and the event is in the state %d with %d DEFERs, after %d DEFERs, and not deferred with one more", tag, name, lsn, a.val.inflight.State, a.val.inflight.DeferCount, f.DeferCount)
 			case settled && action == history.SettleNak && a.val.inflight.State != consumerkey.StateRetryWaiting:
 				env.Findings.AddViolation("EV-4", "the NAK of the event %s to the Consumer %s commits at LSN %d, and the event is in the state %d, not waiting for a redelivery", tag, name, lsn, a.val.inflight.State)
-			case !settled && !duePassed:
+			case !settled && !deadlinePassed:
 				env.Findings.AddViolation("EV-4", "the committed entry at LSN %d ends the delivery of the event %s to the Consumer %s with no settlement, at %d microseconds, before its deadline at %d", lsn, tag, name, now, f.DueAt)
 			case !settled:
 				cc.expired[deliveryKey{ev: ev, token: f.Token}] = lsn
@@ -1674,7 +1678,7 @@ func (cc *Checker) consumerMove(env Env, lsn logentry.LSN, i, life int, shard id
 			}
 		case a.kind == ckInflight && a.val.inflight.Token != f.Token && f.Delivering():
 			// An expiry and a redelivery in one entry.
-			if !settled && !duePassed {
+			if !settled && !deadlinePassed {
 				env.Findings.AddViolation("EV-4", "the committed entry at LSN %d delivers the event %s to the Consumer %s again before the deadline of its delivery", lsn, tag, name)
 			}
 			if !settled {

@@ -362,14 +362,20 @@ type serverLives struct {
 	wallClockMovedFromLife opt.Val[int]
 }
 
-// setOsClock records lifeIdx in wallClockMovedFromLife before sending
-// OsClock Set so a crash between Set and its reply is covered.
-func (l *serverLives) setOsClock(lifeIdx int, ctl *control, at time.Time) (controlResponse, error) {
+// recordWallClockMoved records lifeIdx as a life in which OsClock Set stopped
+// the wall clock while the monotonic clock kept advancing.
+func (l *serverLives) recordWallClockMoved(lifeIdx int) {
 	l.clockMu.Lock()
 	if cur, ok := l.wallClockMovedFromLife.Get(); !ok || lifeIdx < cur {
 		l.wallClockMovedFromLife = opt.Some(lifeIdx)
 	}
 	l.clockMu.Unlock()
+}
+
+// setOsClock records lifeIdx in wallClockMovedFromLife before sending
+// OsClock Set so a crash between Set and its reply is covered.
+func (l *serverLives) setOsClock(lifeIdx int, ctl *control, at time.Time) (controlResponse, error) {
+	l.recordWallClockMoved(lifeIdx)
 	return ctl.do(controlRequest{Op: "clock", Name: testport.OsClock, Set: at.UTC().Format(time.RFC3339Nano)})
 }
 
@@ -418,6 +424,7 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 		defer func() { err = errors.Join(err, ctl.close()) }()
 	}
 	if !life.clockAt.IsZero() {
+		l.recordWallClockMoved(i)
 		initReqs = append(initReqs, controlRequest{Op: "clock", Name: testport.OsClock, Set: life.clockAt.UTC().Format(time.RFC3339Nano)})
 	}
 	if cliAdvance || stopInTerm {
@@ -499,7 +506,7 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 				if cliAdvance {
 					c = p.control
 				}
-				pastLimit, cliVs, cliErr := runSQLCLIPagination(ctx, p.addr, l.auth, c, target)
+				pastLimit, cliVs, cliErr := l.runSQLCLIPagination(ctx, i, p.addr, c, target)
 				if cliErr != nil {
 					loadErr = cliErr
 				} else {

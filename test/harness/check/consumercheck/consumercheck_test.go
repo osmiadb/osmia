@@ -3362,3 +3362,49 @@ func TestWallClockMovedFromLifeAppliesOnlyFromMovedLifeOnward(t *testing.T) {
 		t.Fatalf("life 2: loss of a waiting event did not report EV-2, got %v", vs)
 	}
 }
+
+func TestWallClockMovedKeepsAckEV3AndExpiryBoundaries(t *testing.T) {
+	t.Run("moved life with succeeded ACK and kept waiting reports EV-3", func(t *testing.T) {
+		h := newConsumerHistory(t)
+		h.wallClockMovedFromLife = opt.Some(0)
+		h.settled(h.receiptOf("a", 1, 11), history.SettleAck)
+		h.entry(-1, h.pending("a", 1, ""))
+		h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
+		h.entry(-1, h.inflight("a", 1, "", 1, 11, h.now, true))
+		expectOnly(t, h.violations(), "EV-3", "keeps the event waiting for a redelivery")
+	})
+
+	t.Run("moved life with unknown lone ACK and kept waiting prefers expiry", func(t *testing.T) {
+		h := newConsumerHistory(t)
+		h.wallClockMovedFromLife = opt.Some(0)
+		h.consumes = append(h.consumes, history.ConsumeRecord{Kind: history.ConsumeSettle, Consumer: "c_test", Settle: &history.SettleRecord{
+			Actions: []history.Settlement{{Receipt: h.receiptOf("a", 1, 11), Action: history.SettleAck}}, Outcome: history.Unknown,
+		}})
+		h.entry(-1, h.pending("a", 1, ""))
+		h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
+		h.entry(-1, h.inflight("a", 1, "", 1, 11, h.now, true))
+		if vs := h.violations(); len(vs) != 0 {
+			t.Fatalf("moved life with unknown lone ACK before DueAt: violations = %v, want none", vs)
+		}
+	})
+
+	t.Run("moved life with full DLQ allows maxed expiry eviction and rejects non-maxed delete", func(t *testing.T) {
+		h := newConsumerHistory(t)
+		h.wallClockMovedFromLife = opt.Some(0)
+		h.termed(1, 524250)
+		h.cc.defs[testConsumer].DeadLetterMaxSize = opt.Some[uint64](524250)
+		h.entry(-1, h.pending("a", 2, ""))
+		h.entry(-1, h.delPending("a", 2), h.inflight("a", 2, "", 3, 12, h.now+1e6, false))
+		before := len(h.violations())
+		h.entry(-1, h.delInflight("a", 2))
+		if vs := h.violations()[before:]; len(vs) != 0 {
+			t.Fatalf("maxed expiry into full DLQ under moved wall clock: violations = %v, want none", vs)
+		}
+
+		h.entry(-1, h.pending("a", 3, ""))
+		h.entry(-1, h.delPending("a", 3), h.inflight("a", 3, "", 1, 13, h.now+1e6, false))
+		before = len(h.violations())
+		h.entry(-1, h.delInflight("a", 3))
+		expectOnly(t, h.violations()[before:], "EV-2", "with no ACK and no move to the DLQ")
+	})
+}

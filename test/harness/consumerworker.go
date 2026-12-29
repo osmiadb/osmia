@@ -229,11 +229,19 @@ func extractConsumeError(err error) consumeTerm {
 	return re
 }
 
+// consumeStream is the bidirectional Consume RPC stream operations used by
+// consumeConn.
+type consumeStream interface {
+	Send(*osmiav1.ConsumeRequest) error
+	Receive() (*osmiav1.ConsumeResponse, error)
+	Close() error
+}
+
 // consumeConn is a stream of Consume, and the deliveries that its reader got
 // and the worker did not take yet.
 type consumeConn struct {
 	n            int
-	stream       osmiav1connect.DatabaseServiceConsumeClientStream
+	stream       consumeStream
 	cancel       context.CancelFunc
 	reader       *testworkers.Calls
 	mu           sync.Mutex
@@ -261,10 +269,17 @@ func openConsumeWith(ctx context.Context, db osmiav1connect.DatabaseServiceClien
 		cancel()
 		return nil, err
 	}
+	return startConsumeConn(stream, consumer, oneTenant, n, credits, cancel, onSub), nil
+}
+
+func startConsumeConn(stream consumeStream, consumer, oneTenant string, n int, credits uint32, cancel context.CancelFunc, onSub func(*osmiav1.SubscribeResult)) *consumeConn {
 	c := &consumeConn{n: n, stream: stream, cancel: cancel}
 	init := &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: consumer, Tenant: check.RequestTenant(oneTenant)}}}
+	var creditErr error
 	if err := stream.Send(init); err == nil && credits > 0 {
-		c.credit(credits)
+		// Keep the send error as a fallback so a subsequent remote error or
+		// framing violation from Receive is never overwritten.
+		creditErr = c.sendCredit(credits)
 	}
 	c.reader = testworkers.Start(1, func(int) error {
 		failFrame := func(msg string) error {
@@ -302,7 +317,11 @@ func openConsumeWith(ctx context.Context, db osmiav1connect.DatabaseServiceClien
 				}
 				c.ended = true
 				if c.term == nil && (!c.clientClosed || remote) {
-					c.term = te
+					if !remote && creditErr != nil {
+						c.term = consumeLocalError{err: creditErr}
+					} else {
+						c.term = te
+					}
 				}
 				c.mu.Unlock()
 				return nil
@@ -337,13 +356,17 @@ func openConsumeWith(ctx context.Context, db osmiav1connect.DatabaseServiceClien
 			}
 		}
 	})
-	return c, nil
+	return c
 }
 
 // credit adds n credits to the stream. A stream that ended takes none, and
 // its reader sees the end.
 func (c *consumeConn) credit(n uint32) {
-	_ = c.stream.Send(&osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Credit{Credit: &osmiav1.PullCredit{Count: n}}})
+	_ = c.sendCredit(n)
+}
+
+func (c *consumeConn) sendCredit(n uint32) error {
+	return c.stream.Send(&osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Credit{Credit: &osmiav1.PullCredit{Count: n}}})
 }
 
 // take returns the next delivery that the reader got, if any, and whether

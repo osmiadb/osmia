@@ -3,6 +3,9 @@ package consumerupkeep
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -25,6 +28,7 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/storage/stream"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 type stubLeader struct {
@@ -495,6 +499,326 @@ func TestCompletedDueTriggersAgeZeroAndSize(t *testing.T) {
 		at, due, err = completedDue(v, c, 0)
 		if err != nil || !due || at.IsSome() {
 			t.Fatalf("age zero: (%v, %v, %v), want (None, true, nil)", at, due, err)
+		}
+	})
+}
+
+func TestBuildConsumerSetSinglePassEquivalenceAndSharedCache(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		const (
+			appNSID         ids.ObjectID = 2
+			streamID        ids.ObjectID = 10
+			consumerID      ids.ObjectID = 11
+			queueID         ids.ObjectID = 12
+			schedHighID     ids.ObjectID = 14
+			schedLowID      ids.ObjectID = 13
+			tenantTypeID    ids.ObjectID = 20
+			nonTenantTypeID ids.ObjectID = 21
+		)
+		putName := func(ns ids.ObjectID, name string, id ids.ObjectID, kind catalog.ObjectKind) logentry.TablePut {
+			raw, err := catalog.EncodeNameTarget(catalog.NameTarget{ID: id, Kind: kind})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return logentry.TablePut{Key: keyspace.NameKey(ns, name), Value: raw}
+		}
+		putDesc := func(id ids.ObjectID, desc catalog.Descriptor) logentry.TablePut {
+			raw, err := catalog.EncodeDescriptor(desc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return logentry.TablePut{Key: catalog.DescriptorKey(id), Value: raw}
+		}
+		policy := catalog.DeliveryPolicy{AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000}
+		tenLimits := catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](16)}
+		st := catalog.NewStream(streamID)
+		st.Consumers = []catalog.AttachedConsumer{{ID: consumerID, Namespace: catalog.PublicID, Schema: catalog.PublicName, Name: "c"}}
+		cons := &catalog.Consumer{ID: consumerID, Stream: streamID, StreamSchema: catalog.PublicName, StreamName: "s", Start: catalog.StartLatest{}, DeliveryPolicy: policy, TenantDeliveryLimits: tenLimits}
+		q := &catalog.Queue{ID: queueID, MaxSize: opt.Some[uint64](catalog.StreamMaxSizeMinBytes), DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](4), AckWait: 30_000_000, MaxDeliver: 5, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000}}
+		schedPolicy := catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](1), AckWait: 30_000_000, MaxDeliver: 5, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000}
+		schA := &catalog.Schedule{ID: schedHighID, Cron: "* * * * *", TimeZone: "UTC", MaxSizeBytes: 1 << 20, Anchor: catalog.StampAt(1), DeliveryPolicy: schedPolicy}
+		schZ := &catalog.Schedule{ID: schedLowID, Cron: "* * * * *", TimeZone: "UTC", MaxSizeBytes: 1 << 20, Anchor: catalog.StampAt(1), DeliveryPolicy: schedPolicy}
+		encodeTypeDesc := func(isTenant bool) []byte {
+			var inner []byte
+			if isTenant {
+				inner = protowire.AppendVarint(protowire.AppendTag(nil, 3, protowire.VarintType), 1)
+			}
+			return protowire.AppendBytes(protowire.AppendTag(nil, 5, protowire.BytesType), inner)
+		}
+		ctrlRaw, err := catalog.EncodeControlState(catalog.ControlState{OutboxPaused: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		entry, err := logentry.EncodeEntry(logentry.Entry{
+			LeaderTime:     clk.Now(),
+			CatalogVersion: 1,
+			Mutations: []logentry.Mutation{
+				putName(catalog.NoNamespace, catalog.PublicName, catalog.PublicID, catalog.KindNamespace),
+				putName(catalog.NoNamespace, "app", appNSID, catalog.KindNamespace),
+				putName(appNSID, "org", tenantTypeID, catalog.KindType),
+				logentry.TablePut{Key: catalog.DescriptorKey(tenantTypeID), Value: encodeTypeDesc(true)},
+				putName(catalog.PublicID, "plain", nonTenantTypeID, catalog.KindType),
+				logentry.TablePut{Key: catalog.DescriptorKey(nonTenantTypeID), Value: encodeTypeDesc(false)},
+				putName(catalog.PublicID, "s", streamID, catalog.KindStream),
+				putDesc(streamID, st),
+				putDesc(consumerID, cons),
+				putName(catalog.PublicID, "q", queueID, catalog.KindQueue),
+				putDesc(queueID, q),
+				// Name order ("a_sc" < "z_sc") opposes ID order (14 > 13).
+				putName(catalog.PublicID, "a_sc", schedHighID, catalog.KindSchedule),
+				putDesc(schedHighID, schA),
+				putName(catalog.PublicID, "z_sc", schedLowID, catalog.KindSchedule),
+				putDesc(schedLowID, schZ),
+				logentry.TablePut{Key: keyspace.ControlStateKey(), Value: ctrlRaw},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mg := openTestMachine(t, clk, ex)
+		m1 := openTestMachine(t, clk, ex)
+		m2 := openTestMachine(t, clk, ex)
+		for _, m := range []*statemachine.Machine{mg, m1, m2} {
+			if err := m.Apply(1, entry); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var sh2Waits atomic.Int32
+		r := New(Config{
+			DataShards: []Shard{
+				{ID: "global", IsGlobal: true, Machine: mg, CommittedLSN: func() logentry.LSN { return 1 }, CatalogVersion: func() logentry.LSN { return 1 }, Leading: nil, ConsumerState: nil, WaitCatalogApplied: func(context.Context) error { return nil }},
+				{ID: "shard_1", IsGlobal: false, Machine: m1, CommittedLSN: func() logentry.LSN { return 1 }, CatalogVersion: func() logentry.LSN { return 1 }, Leading: nil, ConsumerState: nil, WaitCatalogApplied: func(context.Context) error { return nil }},
+				{ID: "shard_2", IsGlobal: false, Machine: m2, CommittedLSN: func() logentry.LSN { return 1 }, CatalogVersion: func() logentry.LSN { return 1 }, Leading: nil, ConsumerState: nil, WaitCatalogApplied: func(context.Context) error { sh2Waits.Add(1); return nil }},
+			},
+			CatchUpCatalog:  func(context.Context, ids.ShardID) error { return nil },
+			ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
+			DiskFull:        nil,
+			OnScheduleFired: nil,
+		})
+		v1, err := m1.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = v1.Close() }()
+		v2, err := m2.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = v2.Close() }()
+		vg, err := mg.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = vg.Close() }()
+
+		set1, err := r.SetAt("shard_1", v1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		set2, err := r.SetAt("shard_2", v2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if set1 != set2 {
+			t.Fatal("tenant shards did not share immutable ConsumerSet at catalog version 1")
+		}
+		if !set1.OutboxPaused() || set1.BackgroundPaused() {
+			t.Fatalf("control state = (outbox=%v bg=%v), want (true, false)", set1.OutboxPaused(), set1.BackgroundPaused())
+		}
+		if ids, ok := set1.Stream(streamID); !ok || len(ids) != 1 || ids[0] != consumerID {
+			t.Fatalf("stream consumers = (%v, %v), want ([%d], true)", ids, ok, consumerID)
+		}
+		if _, ok := set1.Consumer(queueID); !ok {
+			t.Fatal("queue missing from ConsumerSet")
+		}
+		if name, ok := set1.TenantTypeName(ids.TenantTypeID(tenantTypeID)); !ok || name != "app.org" {
+			t.Fatalf("TenantTypeName(%d) = (%q, %v), want (\"app.org\", true)", tenantTypeID, name, ok)
+		}
+		if name, ok := set1.TenantTypeName(ids.TenantTypeID(nonTenantTypeID)); ok || name != "" {
+			t.Fatalf("non-tenant TenantTypeName(%d) = (%q, %v), want (\"\", false)", nonTenantTypeID, name, ok)
+		}
+		if _, ok := set1.Consumer(schedLowID); ok {
+			t.Fatal("schedule unexpectedly included in non-global ConsumerSet")
+		}
+		if _, ok := set1.Consumer(schedHighID); ok {
+			t.Fatal("schedule unexpectedly included in non-global ConsumerSet")
+		}
+		setG, err := r.SetAt("global", vg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantScheds := []ids.ObjectID{schedLowID, schedHighID}
+		if _, ok := setG.Consumer(schedLowID); !ok || !slices.Equal(setG.schedules, wantScheds) {
+			t.Fatalf("global ConsumerSet schedules = %v, want %v", setG.schedules, wantScheds)
+		}
+		// versionCache.get reports (set, true) on hit and (nil, false) on miss or version 0.
+		cache := r.catalogs["shard_1"]
+		if got, ok := cache.get(0); ok || got != nil {
+			t.Fatalf("versionCache.get(0) = (%p, %v), want (nil, false)", got, ok)
+		}
+		if got, ok := cache.get(99); ok || got != nil {
+			t.Fatalf("versionCache.get(99) = (%p, %v), want (nil, false)", got, ok)
+		}
+		if got, ok := cache.get(1); !ok || got != set1 {
+			t.Fatalf("versionCache.get(1) = (%p, %v), want (%p, true)", got, ok, set1)
+		}
+		// Source on shard_2 for already-cached version 1 must return immediately without WaitCatalogApplied.
+		srcSet, err := r.Source("shard_2")(t.Context(), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if srcSet != set1 {
+			t.Fatal("Source(shard_2, 1) did not return shared cached ConsumerSet")
+		}
+		if got := sh2Waits.Load(); got != 0 {
+			t.Fatalf("WaitCatalogApplied called %d times on cache hit, want 0", got)
+		}
+		// ResetShard clears the shared tenant cache, so Source waits and rebuilds.
+		r.ResetShard("shard_1")
+		if _, err := r.Source("shard_2")(t.Context(), 1); err != nil {
+			t.Fatal(err)
+		}
+		if got := sh2Waits.Load(); got != 1 {
+			t.Fatalf("WaitCatalogApplied called %d times after ResetShard, want 1", got)
+		}
+	})
+}
+
+func TestBuildConsumerSetRejectsInvalidTenantTypeName(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		const badTypeID ids.ObjectID = 30
+		pubName, err := catalog.EncodeNameTarget(catalog.NameTarget{ID: catalog.PublicID, Kind: catalog.KindNamespace})
+		if err != nil {
+			t.Fatal(err)
+		}
+		badName, err := catalog.EncodeNameTarget(catalog.NameTarget{ID: badTypeID, Kind: catalog.KindType})
+		if err != nil {
+			t.Fatal(err)
+		}
+		inner := protowire.AppendVarint(protowire.AppendTag(nil, 3, protowire.VarintType), 1)
+		badDesc := protowire.AppendBytes(protowire.AppendTag(nil, 5, protowire.BytesType), inner)
+		entry, err := logentry.EncodeEntry(logentry.Entry{
+			LeaderTime:     clk.Now(),
+			CatalogVersion: 1,
+			Mutations: []logentry.Mutation{
+				logentry.TablePut{Key: keyspace.NameKey(catalog.NoNamespace, catalog.PublicName), Value: pubName},
+				logentry.TablePut{Key: keyspace.NameKey(catalog.PublicID, "Bad"), Value: badName},
+				logentry.TablePut{Key: catalog.DescriptorKey(badTypeID), Value: badDesc},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := openTestMachine(t, clk, ex)
+		if err := m.Apply(1, entry); err != nil {
+			t.Fatal(err)
+		}
+		v, err := m.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = v.Close() }()
+		_, err = buildConsumerSet(v, false)
+		if err == nil || !strings.Contains(err.Error(), "type") {
+			t.Fatalf("buildConsumerSet err = %v, want error identifying kind type", err)
+		}
+	})
+}
+
+func TestVersionCacheBoundsToFourAndEvictsOldest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		m1 := openTestMachine(t, clk, ex)
+		m2 := openTestMachine(t, clk, ex)
+		applyVer := func(m *statemachine.Machine, ver logentry.LSN) {
+			entry, err := logentry.EncodeEntry(logentry.Entry{
+				LeaderTime:     clk.Now(),
+				CatalogVersion: ver,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Apply(ver, entry); err != nil {
+				t.Fatal(err)
+			}
+		}
+		applyVer(m2, 1)
+		var sh2Waits atomic.Int32
+		r := New(Config{
+			DataShards: []Shard{
+				{ID: "shard_1", IsGlobal: false, Machine: m1, CommittedLSN: func() logentry.LSN { return 5 }, CatalogVersion: func() logentry.LSN { return 5 }, Leading: nil, ConsumerState: nil, WaitCatalogApplied: func(context.Context) error { return nil }},
+				{ID: "shard_2", IsGlobal: false, Machine: m2, CommittedLSN: func() logentry.LSN { return 1 }, CatalogVersion: func() logentry.LSN { return 1 }, Leading: nil, ConsumerState: nil, WaitCatalogApplied: func(context.Context) error { sh2Waits.Add(1); return nil }},
+			},
+			CatchUpCatalog:  nil,
+			ConsumersReady:  nil,
+			DiskFull:        nil,
+			OnScheduleFired: nil,
+		})
+		cached := make(map[logentry.LSN]*ConsumerSet, 5)
+		for ver := logentry.LSN(1); ver <= 4; ver++ {
+			applyVer(m1, ver)
+			v, err := m1.Views().View()
+			if err != nil {
+				t.Fatal(err)
+			}
+			set, err := r.SetAt("shard_1", v)
+			_ = v.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cached[ver] = set
+		}
+		if got, err := r.Source("shard_2")(t.Context(), 1); err != nil || got != cached[1] || sh2Waits.Load() != 0 {
+			t.Fatalf("Source(1) before eviction = (%p, %v, waits=%d), want (%p, nil, waits=0)", got, err, sh2Waits.Load(), cached[1])
+		}
+		// Inserting version 5 must evict the oldest entry (version 1) and retain 2..5.
+		applyVer(m1, 5)
+		v5, err := m1.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		set5, err := r.SetAt("shard_1", v5)
+		_ = v5.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cached[5] = set5
+		for ver := logentry.LSN(2); ver <= 5; ver++ {
+			got, err := r.Source("shard_2")(t.Context(), ver)
+			if err != nil || got != cached[ver] || sh2Waits.Load() != 0 {
+				t.Fatalf("Source(%d) after eviction = (%p, %v, waits=%d), want (%p, nil, waits=0)", ver, got, err, sh2Waits.Load(), cached[ver])
+			}
+		}
+		// Version 1 must miss the cache, wait, and rebuild a distinct ConsumerSet.
+		rebuilt, err := r.Source("shard_2")(t.Context(), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sh2Waits.Load() != 1 {
+			t.Fatalf("WaitCatalogApplied calls for evicted version 1 = %d, want 1", sh2Waits.Load())
+		}
+		if rebuilt == cached[1] {
+			t.Fatal("evicted version 1 returned the stale cached pointer")
 		}
 	})
 }

@@ -25,7 +25,7 @@ func TestThePassBackfillsAndExpiresTheDeliveries(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		n := streamNode(t, clk, nil)
-		def := testStream()
+		def := tenantStream()
 		def.ID = createStream(t, n, "jobs", *def)
 		emitEvents(t, n, def.ID, *def, "tenant-a", 2)
 		c := consumerDef()

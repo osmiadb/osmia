@@ -22,27 +22,70 @@
 // verified against Meta's live auth snapshot strictly before shard resolution,
 // Data Shard catch-up, or worker attachment. A worker requests events by
 // adding credits with Worker.AddCredits. A worker that attaches for one tenant
-// gets a subscription of its own that polls only the shard owning that tenant;
-// a worker with the zero tenant.Key polls every Data Shard (or the Global
-// Shard alone for a Schedule).
+// gets a subscription of its own that polls only the shard owning that tenant.
+// A worker with the zero tenant.Key polls only the Global Shard for a Schedule
+// or a target without TENANT KEY, and every tenant Data Shard (excluding the
+// Global Shard) for a target with TENANT KEY.
 //
-// Each active subscription owns one dispatcher task on the node's executor
-// (background.Autonomous, "dispatcher of the consumer <name>"), registered
-// when the first worker attaches. Each step selects the next ready shard in
-// round-robin order while attached workers hold credits, commits one
-// ConsumerDeliver request through ShardAccess.Commit, waits for that LSN to
-// apply, decodes event payloads via ShardView.StreamEvent (treating opt.None
-// as an event already deleted by retention), and distributes deliveries to
-// workers with credits in round-robin order.
+// Each shard that can hold a subscription's events owns one dispatcher task
+// on the node's executor (background.Autonomous, "dispatcher of the consumer
+// <name>" for a single-shard subscription, or "dispatcher of the consumer
+// <name> on shard <shard>" when a subscription watches several shards),
+// registered in sorted shard ID order when the first worker attaches so wakes
+// and retires are deterministic. Under Service.mu, each active subscription
+// keeps two fixed-capacity FIFO ring buffers (readyQueue and deliveredQueue)
+// of ready shards awaiting round-robin credit reservation, and each ready
+// shard is in exactly one of three states: queued in readyQueue or
+// deliveredQueue (queued is true, reserved is 0, backoff is false),
+// dispatched/in-flight (reserved > 0, queued is false, backoff is false), or
+// backed off (backoff is true, queued is false, reserved is 0). When a shard
+// is not ready, queued is false, reserved is 0, backoff is false, and
+// emptyMore is false. Only dispatchLocked reserves credits (popping from
+// readyQueue before deliveredQueue, assigning reserved > 0 via overflow-free
+// ceiling division across competing ready shards, capped at maxDeliverBatch)
+// and wakes shard tasks for delivery; inFlightCredits always equals the sum
+// of reserved across shardsOrder so concurrent shard tasks never pull past
+// worker credits. Before committing ConsumerDeliver, stepShard trims
+// sd.reserved when sub.credits() has dropped below sub.inFlightCredits (such
+// as after a worker closed between dispatch and step), re-enqueueing the shard
+// and calling dispatchLocked without committing if its reservation reaches
+// zero. Each dispatched shard task commits one ConsumerDeliver
+// request through ShardAccess.Commit, waits for that LSN to apply, decodes
+// event payloads via ShardView.StreamEvent (treating opt.None as an event
+// already deleted by retention), distributes deliveries to workers with
+// credits in round-robin order, releases its reservation, and re-enqueues
+// itself only if More, a full batch, or a newer signal generation keeps it
+// ready: deliveries go to the tail of deliveredQueue, while a single empty
+// More continuation goes to the tail of readyQueue (clearing on the next
+// consecutive empty More so a shard with no deliveries cannot starve others).
+// Multiple shards run concurrently whenever credits allow so a slow shard
+// does not stall other shards with reserved credits.
 //
 // A shard is marked ready when a worker attaches, when Ready notifies the
 // service that the shard can deliver more, or when ConsumerDeliver reports
 // More (or fills the requested batch limit). Clearing readiness compares the
 // per-shard signal generation captured before the commit so a concurrent
-// Ready signal is never lost. While diskFull reports true, dispatcher steps
-// hold without committing ConsumerDeliver or clearing sub.ready[shID] (also
-// on mid-flight DISK_FULL rejections), and WakeAll wakes the dispatcher of
-// every subscription when disk space recovers.
+// Ready signal is never lost. While diskFull reports true, dispatchLocked
+// holds without reserving credits and dispatcher steps release any reservation,
+// enqueue the shard, and call dispatchLocked without committing ConsumerDeliver
+// (so a recovery before Service.mu is acquired dispatches immediately, as does
+// a mid-flight DISK_FULL rejection when WakeAll or Ready bumped the shard's
+// signal generation while Commit was returning); WakeAll clears backoff, bumps
+// each shard's signal generation, enqueues ready shards, and calls
+// dispatchLocked once per subscription when disk space recovers. On any
+// other *dberr.Error (when the step context has not ended), if a newer Ready
+// signal arrived during the failing commit, the shard is re-enqueued at the
+// tail immediately without backing off; otherwise the shard stays ready, is
+// marked in backoff atomically as its reservation is released (freeing its
+// credits for other queued shards), and retries after deliveryRetryInterval
+// (monotonic in free mode, executor clock in stepped mode). When the backoff
+// timer fires, stepShard clears backoff, enqueues the shard at the tail if
+// ready, and calls dispatchLocked (leaving it queued with backoff cleared if
+// no credits are available so a later AddCredits delivers). AddCredits and
+// credit release dispatch only queued ready shards (popping from readyQueue
+// before deliveredQueue), so they never wake backed-off or already-dispatched
+// shards; Ready, WakeAll, and attach clear backoff and enqueue before calling
+// dispatchLocked.
 //
 // # End of a dispatcher
 //
@@ -68,8 +111,10 @@
 // strict order session.Registry.mu -> delivery.Service.mu -> conns.Conns.mu.
 // Locks are never inverted and never held across stream.Send or Receive.
 //
-// Service.mu guards subs, per-subscription worker/turn/ready/signals
-// state, and per-Worker credits/queue/closed/closeErr state. ShardAccess
+// Service.mu guards subs, per-subscription
+// worker/turn/readyQueue/deliveredQueue/inFlightCredits and per-shard
+// ready/queued/signals/backoff/emptyMore/reserved state, and per-Worker
+// credits/queue/closed/closeErr state. ShardAccess
 // calls, WaitApplied, eviction callbacks, and the wait of Stop always run
 // without holding Service.mu so deadline syscalls and the last steps of
 // dispatchers never nest under Service.mu.

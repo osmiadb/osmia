@@ -119,6 +119,20 @@ func (s Scan) TenantTypeIDs() ([]ObjectID, error) {
 	return ids, err
 }
 
+// QualifiedName parses schema as a schema name and name as a name of kind
+// (such as "object" or "type") and returns their qualified identifier.
+func QualifiedName(schema string, kind dberr.ConstMsg, name string) (dberr.Ident, error) {
+	nsID, err := types.ParseName("schema", schema)
+	if err != nil {
+		return dberr.Ident{}, err
+	}
+	objID, err := types.ParseName(kind, name)
+	if err != nil {
+		return dberr.Ident{}, err
+	}
+	return dberr.Qualified(dberr.IdentOf(nsID), dberr.IdentOf(objID)), nil
+}
+
 // TenantTypeNames returns the name of each tenant type of the state with its
 // namespace, such as "public.org_id", by the tenant type ID of the tenant type.
 // It reads every definition, and the names of every namespace.

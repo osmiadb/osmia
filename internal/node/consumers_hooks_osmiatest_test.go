@@ -104,6 +104,9 @@ func TestResumeWakesTheWorkerAfterItsCallerStoppedWaiting(t *testing.T) {
 		if got := queuedOf(w); got != 0 {
 			t.Fatalf("while the consumer is paused the worker has %d deliveries, want 0", got)
 		}
+		if err := n.syncer.SyncAllTo(t.Context(), n.meta.catalogVersion()); err != nil {
+			t.Fatal(err)
+		}
 
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()

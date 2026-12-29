@@ -121,16 +121,22 @@ func writeTestFile(t testing.TB, e *Engine, items []base.Item, gen uint64, numbe
 	if err != nil {
 		t.Fatal(err)
 	}
+	var kr keyRangeTracker
 	for _, it := range items {
 		if err := w.Add(it); err != nil {
 			t.Fatal(err)
 		}
+		g, err := groupOf(e.group, it.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		kr.add(it.Key[:g], it.Key)
 	}
 	res, err := w.Finish()
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := manifest.DataFile{Name: res.Name, Size: uint64(res.Size), TailChecksum: res.TailChecksum, Items: res.Properties.Items, DeleteMarks: res.Properties.Deletes, ValueRefs: res.Properties.ValueRefs, RawBytes: res.Properties.RawBytes}
+	f := manifest.DataFile{Name: res.Name, Size: uint64(res.Size), TailChecksum: res.TailChecksum, Items: res.Properties.Items, DeleteMarks: res.Properties.Deletes, ValueRefs: res.Properties.ValueRefs, RawBytes: res.Properties.RawBytes, KeyRanges: kr.finish()}
 	return f, manifest.NewFile{Temp: file.Name(), Name: res.Name}
 }
 

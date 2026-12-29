@@ -24,31 +24,33 @@ const storedV1 = "" +
 	"01159dba7ca96fed1801080000007265636f7264203302000000020000002c3a" +
 	"4249d77070058649dbd822dcaf7957586fce428cfb2ca88b94741eda8b07d007" +
 	"000000000000d4c3b2a10a000000000000000200000000000000030000000000" +
-	"0000b80b00000000000000000000000000000000000000f55ff16f66f4336026" +
-	"6b95db6f8fec01d76031054306ae4a4b380598f6cfd114e803000000000000d4" +
-	"c3b2a10a0000000000000002000000000000000300000000000000b80b000000" +
-	"0000000000000000000000000000000003000000010000000100000061010100" +
-	"0000630000000001000000640101000000660100000001000000670101000000" +
-	"68010000007dc96f776c8423e57a2785489a3f9c43fb6e756876d6ad9a9cac4a" +
-	"a4e72ec193b80b000000000000d4c3b2a10a0000000000000002000000000000" +
-	"000300000000000000b80b000000000000000000000000000000000000000100" +
-	"0000000000000000000001010000006200000000000000000000000000000000" +
-	"000000000000000100000001000000d0f631ca1ddba8db3bcfcb9e057cdc98d0" +
-	"379f1bee00e75a545147a27dadd982a00f000000000000d4c3b2a10a00000000" +
-	"00000002000000000000000300000000000000b80b00000000000001155d491b" +
-	"1d69ed18000000000100000000000000010000006b01010000006d0101000000" +
-	"6c00000000000000000000000000010000000001000000010000008b53639f15" +
-	"2c8fc6ef30802fde462ba0be9cf085f7580dc69efd72e002abbb358813000000" +
-	"000000d4c3b2a10a0000000000000002000000000000000300000000000000b8" +
-	"0b00000000000000000000000000000000000000010000000000000001000000" +
-	"6e00000000000000000000020000000200000000000000fb04dcb6970e4c3d18" +
-	"73de51fd5a50d7bb46b3383113602665c350ec40b5f9907017000000000000fe" +
-	"caad0b0400000000000000a00f000000000000b80b0000000000000300000076" +
-	"2d6103000000762d7a000000000000000000000000000500000000000000ee86" +
-	"16502dd081f3f250cdef1b5f1c40a7be6b5eedd5936f26dccb2c5e312131581b" +
-	"000000000000fecaad0b0400000000000000a00f000000000000b80b00000000" +
-	"000003000000762d6103000000762d7a0115fd014c636ced1800000000b17489" +
-	"98"
+	"0000b80b00000000000000000000000000000001000000010000006401010000" +
+	"006600000000f55ff16f66f43360266b95db6f8fec01d76031054306ae4a4b38" +
+	"0598f6cfd114e803000000000000d4c3b2a10a00000000000000020000000000" +
+	"00000300000000000000b80b0000000000000000000000000000000200000001" +
+	"0000006101010000006301000000670101000000680000000003000000010000" +
+	"0001000000610101000000630000000001000000640101000000660100000001" +
+	"00000067010100000068010000007dc96f776c8423e57a2785489a3f9c43fb6e" +
+	"756876d6ad9a9cac4aa4e72ec193b80b000000000000d4c3b2a10a0000000000" +
+	"000002000000000000000300000000000000b80b000000000000000000000000" +
+	"0000000100000000000000010100000062000000000100000000000000000000" +
+	"0001010000006200000000000000000000000000000000000000000000000100" +
+	"000001000000d0f631ca1ddba8db3bcfcb9e057cdc98d0379f1bee00e75a5451" +
+	"47a27dadd982a00f000000000000d4c3b2a10a00000000000000020000000000" +
+	"00000300000000000000b80b00000000000001155d491b1d69ed180100000001" +
+	"0000006b01010000006d000000000100000000000000010000006b0101000000" +
+	"6d01010000006c00000000000000000000000000010000000001000000010000" +
+	"008b53639f152c8fc6ef30802fde462ba0be9cf085f7580dc69efd72e002abbb" +
+	"358813000000000000d4c3b2a10a000000000000000200000000000000030000" +
+	"0000000000b80b00000000000000000000000000000001000000010000006e00" +
+	"00000000000000000100000000000000010000006e0000000000000000000002" +
+	"0000000200000000000000fb04dcb6970e4c3d1873de51fd5a50d7bb46b33831" +
+	"13602665c350ec40b5f9907017000000000000fecaad0b0400000000000000a0" +
+	"0f000000000000b80b00000000000003000000762d6103000000762d7a000000" +
+	"000000000000000000000500000000000000ee8616502dd081f3f250cdef1b5f" +
+	"1c40a7be6b5eedd5936f26dccb2c5e312131581b000000000000fecaad0b0400" +
+	"000000000000a00f000000000000b80b00000000000003000000762d61030000" +
+	"00762d7a0115fd014c636ced1800000000618787d9"
 
 func stored(t testing.TB) []byte {
 	t.Helper()
@@ -109,13 +111,7 @@ func TestStoredBytesOfTheFormatVersion1Decode(t *testing.T) {
 		t.Errorf("the state has the value file 3")
 	}
 	sameState(t, "the stored manifest and the example", s, exampleState(t))
-	reenc := s.Encode()
-	got, err := Decode(reenc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sameState(t, "the re-encoded version 2 manifest and the example", got, exampleState(t))
-	fuzzcheck.SameBytes(t, "manifest v2 round-trip", reenc, got.Encode())
+	fuzzcheck.SameBytes(t, "manifest", b, s.Encode())
 }
 
 func upperKey(u base.Upper) []byte {
@@ -232,7 +228,7 @@ func TestDecodeRejectsTruncatedTimelineAndVerifiedExtensions(t *testing.T) {
 		}
 		m := (&manifest{}).header(FormatVersion).
 			u32(1).u32(1).raw(sum[:]...).u64(f.Size).u32(f.TailChecksum).u64(f.Items).u64(f.DeleteMarks).u64(f.ValueRefs).u64(f.RawBytes).u8(0).u64(0).
-			u32(0).u32(uint32(n)).raw(make([]byte, n)...).
+			u32(1).u32(0).u8(0).u32(0).u32(uint32(n)).raw(make([]byte, n)...).
 			u32(1).u32(0).u32(1).u8('a').u8(1).u32(1).u8('b').
 			u8(0).u32(0).emptyLevels(1).u32(0).seal()
 		if _, err := Decode(m); !errors.Is(err, diskerr.ErrDataCorrupted) {
@@ -250,7 +246,7 @@ func TestDecodeRejectsTruncatedTimelineAndVerifiedExtensions(t *testing.T) {
 	} {
 		m := (&manifest{}).header(FormatVersion).
 			u32(1).u32(1).raw(sum[:]...).u64(f.Size).u32(f.TailChecksum).u64(f.Items).u64(f.DeleteMarks).u64(f.ValueRefs).u64(f.RawBytes).u8(0).u64(0).
-			u32(0).u32(timeSize + hiddenSize).u8(1).u64(uint64(at.UnixNano())).u8(tc.flag).u64(tc.val).
+			u32(1).u32(0).u8(0).u32(0).u32(timeSize + hiddenSize).u8(1).u64(uint64(at.UnixNano())).u8(tc.flag).u64(tc.val).
 			u32(1).u32(0).u32(1).u8('a').u8(1).u32(1).u8('b').
 			u8(0).u32(0).emptyLevels(1).u32(0).seal()
 		if _, err := Decode(m); !errors.Is(err, diskerr.ErrDataCorrupted) {
@@ -297,10 +293,11 @@ func (m *manifest) emptyLevels(from int) *manifest {
 	return m
 }
 
-// dataFile appends the record of the data file f with no key ranges and no extension.
+// dataFile appends the record of the data file f with one full key range and
+// no extension.
 func (m *manifest) dataFile(f DataFile) *manifest {
 	sum := f.Name.Sum()
-	return m.raw(sum[:]...).u64(f.Size).u32(f.TailChecksum).u64(f.Items).u64(f.DeleteMarks).u64(f.ValueRefs).u64(f.RawBytes).u8(0).u64(0).u32(0).u32(0)
+	return m.raw(sum[:]...).u64(f.Size).u32(f.TailChecksum).u64(f.Items).u64(f.DeleteMarks).u64(f.ValueRefs).u64(f.RawBytes).u8(0).u64(0).u32(1).u32(0).u8(0).u32(0).u32(0)
 }
 
 // seal appends the checksum.
@@ -325,8 +322,8 @@ func TestDecodeRefusesBytesThatAreNotAManifest(t *testing.T) {
 		{"no byte", nil, "fewer than"},
 		{"a mark of another file", append([]byte("OSMIAMNX"), Empty().Encode()[8:]...), "mark"},
 		{"the format version 0", (&manifest{}).header(0).emptyLevels(0).u32(0).seal(), "format version 0"},
-		{"a newer format version", (&manifest{}).header(FormatVersion + 1).emptyLevels(0).u32(0).seal(), "format version 3"},
-		{"a newer format version with a bad checksum", (&manifest{}).header(FormatVersion+1).raw(1, 2, 3, 4).b, "format version 3"},
+		{"a newer format version", (&manifest{}).header(FormatVersion + 1).emptyLevels(0).u32(0).seal(), "format version 2"},
+		{"a newer format version with a bad checksum", (&manifest{}).header(FormatVersion+1).raw(1, 2, 3, 4).b, "format version 2"},
 		{"a header cut short", Empty().Encode()[:prefixSize], "fewer than"},
 		{"a changed checksum", func() []byte { b := Empty().Encode(); b[len(b)-1]++; return b }(), "checksum"},
 		{"a byte after its parts", empty().emptyLevels(0).u32(0).u8(0).seal(), "parts end"},
@@ -340,6 +337,10 @@ func TestDecodeRefusesBytesThatAreNotAManifest(t *testing.T) {
 		{"more data files than its bytes", empty().u32(1).u32(1 << 30).seal(), "count"},
 		{"more slices than its bytes", empty().u32(1).u32(1).dataFile(f).u32(1 << 30).seal(), "count"},
 		{"more key ranges than its bytes", empty().u32(1).u32(1).raw(fsum[:]...).u64(f.Size).u32(f.TailChecksum).u64(f.Items).u64(f.DeleteMarks).u64(f.ValueRefs).u64(f.RawBytes).u8(0).u64(0).u32(1 << 30).seal(), "count"},
+		{"a data file with no key range", empty().u32(1).u32(1).raw(fsum[:]...).u64(f.Size).u32(f.TailChecksum).u64(f.Items).u64(f.DeleteMarks).u64(f.ValueRefs).u64(f.RawBytes).u8(0).u64(0).u32(0).u32(0).u32(1).u32(0).u32(1).u8('a').u8(1).u32(1).u8('b').u8(0).u32(0).emptyLevels(1).u32(0).seal(), "no key range"},
+		{"a data file with more key ranges than the limit", empty().u32(1).u32(1).raw(fsum[:]...).u64(f.Size).u32(f.TailChecksum).u64(f.Items).u64(f.DeleteMarks).u64(f.ValueRefs).u64(f.RawBytes).u8(0).u64(0).u32(MaxDataFileKeyRanges + 1).raw(make([]byte, (MaxDataFileKeyRanges+1)*keyRangeSize)...).seal(), "more than the limit"},
+		{"a data file with a key range lower bound longer than the limit", empty().u32(1).u32(1).raw(fsum[:]...).u64(f.Size).u32(f.TailChecksum).u64(f.Items).u64(f.DeleteMarks).u64(f.ValueRefs).u64(f.RawBytes).u8(0).u64(0).u32(1).u32(MaxDataFileKeyRangeBound + 1).raw(make([]byte, MaxDataFileKeyRangeBound+1)...).u8(0).u32(0).seal(), "more than the limit"},
+		{"a data file with a key range upper bound longer than the limit", empty().u32(1).u32(1).raw(fsum[:]...).u64(f.Size).u32(f.TailChecksum).u64(f.Items).u64(f.DeleteMarks).u64(f.ValueRefs).u64(f.RawBytes).u8(0).u64(0).u32(1).u32(1).u8('a').u8(1).u32(MaxDataFileKeyRangeBound + 1).raw(make([]byte, MaxDataFileKeyRangeBound+1)...).seal(), "more than the limit"},
 		{"a run with no slice", empty().u32(1).u32(1).dataFile(f).u32(0).u8(0).u32(0).emptyLevels(1).u32(0).seal(), "no slice"},
 		{"a slice of a data file that the run does not hold", empty().u32(1).u32(1).dataFile(f).u32(1).u32(1).u32(0).u8(0).u32(0).u8(0).u32(0).emptyLevels(1).u32(0).seal(), "shows the data file 1"},
 		{"two runs in the level 1", empty().emptyLevels(6).u32(2).
@@ -407,6 +408,12 @@ var brokenStates = []struct {
 	}},
 	{"fewer raw bytes than the value references", func(s *State) {
 		s.levels[3].runs = []*Run{withFile(s.levels[3].runs[0], func(f *DataFile) { f.RawBytes = 3*base.ValueRefSize - 1 })}
+	}},
+	{"a data file with no key range", func(s *State) {
+		s.levels[3].runs = []*Run{withFile(s.levels[3].runs[0], func(f *DataFile) { f.KeyRanges = nil })}
+	}},
+	{"a slice that no key range of its file overlaps", func(s *State) {
+		s.levels[3].runs = []*Run{withFile(s.levels[3].runs[0], func(f *DataFile) { f.KeyRanges = []base.Range{base.RangeOf([]byte("x"), []byte("y"))} })}
 	}},
 	{"value files out of the order of their IDs", func(s *State) { s.valueFiles = []ValueFile{s.valueFiles[1], s.valueFiles[0]} }},
 	{"a value file at the next ID", func(s *State) { s.nextValueFileID = 5 }},
@@ -483,6 +490,38 @@ func withChecksum(b []byte) []byte {
 	return b
 }
 
+func TestDecodeRejectsOversizedKeyRangeCountWithoutExcessAllocation(t *testing.T) {
+	const size = 1 << 20
+	for _, tc := range []struct {
+		name   string
+		ranges bool
+	}{
+		{"oversized key range count", true},
+		{"no key range count", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := (&manifest{}).header(FormatVersion)
+			f := dataFile("f", 100)
+			sum := f.Name.Sum()
+			b = b.u32(1).u32(uint32((size - 200) / dataFileSize))
+			b = b.raw(sum[:]...).u64(f.Size).u32(f.TailChecksum).u64(f.Items).u64(f.DeleteMarks).u64(f.ValueRefs).u64(f.RawBytes).u8(0).u64(0)
+			if tc.ranges {
+				b = b.u32(uint32((size - 400) / keyRangeSize))
+			}
+			b = b.raw(make([]byte, size-len(b.b)-4)...)
+			m := b.seal()
+			var err error
+			fuzzcheck.Alloc(t, len(m), func() { _, err = Decode(m) })
+			if !errors.Is(err, diskerr.ErrDataCorrupted) {
+				t.Fatalf("Decode = %v, want ErrDataCorrupted", err)
+			}
+			if tc.ranges && !strings.Contains(err.Error(), "more than the limit") {
+				t.Fatalf("Decode = %v, want key range limit error", err)
+			}
+		})
+	}
+}
+
 func FuzzDecode(f *testing.F) {
 	f.Add(stored(f))
 	f.Add(Empty().Encode())
@@ -502,8 +541,6 @@ func FuzzDecode(f *testing.F) {
 			}
 			return
 		}
-		if le.Uint32(b[len(mark):]) == FormatVersion {
-			fuzzcheck.SameBytes(t, "manifest", b, s.Encode())
-		}
+		fuzzcheck.SameBytes(t, "manifest", b, s.Encode())
 	})
 }

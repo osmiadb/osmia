@@ -38,35 +38,19 @@ func timeOf(times []rangeTime, seq uint64) (at time.Time, ok bool) {
 	return times[i].at, true
 }
 
-// applyDeletions applies the deleted range dels to each slice of the state
-// cur, in the builder b of the state that follows it. dels are the range
-// deletions of a memtable, as OldestDeletions gives them: their union is the
-// deleted range. rawDels are all range deletions of the memtable with their
-// origin elapsed durations, used to find the oldest origin timestamp across
-// overlapping deletions (including later-seq deletions backdated earlier via
-// Elapsed). times are the times of the batches of the memtable that have a
-// delete of a range. The rules are:
+// applyDeletions applies the deleted range dels to each run and value file of
+// the state cur, in the builder b of the state that follows it. dels are the
+// range deletions of a memtable, as OldestDeletions gives them: their union
+// is the deleted range. rawDels are all range deletions of the memtable with
+// their origin elapsed durations, used to find the oldest origin timestamp
+// across overlapping deletions (including later-seq deletions backdated
+// earlier via Elapsed). times are the times of the batches of the memtable
+// that have a delete of a range. narrowRun and narrowValueFiles apply the
+// rules for data files and value files, and a merge position that dels holds
+// goes back to the start of its level.
 //
-//   - a slice whose range the deleted range holds whole leaves its run;
-//   - a slice whose range the deleted range holds in part keeps the parts
-//     that the deleted range does not hold, one slice for each part;
-//   - a data file that lost a slice or a part of one, and keeps a slice,
-//     gets the oldest origin time of the range deletions that overlap one
-//     of its slices, unless it has an older time;
-//   - a data file with no slice left leaves the state, and a run with no
-//     slice left leaves its level;
-//   - the merge position of a level that the deleted range holds goes back
-//     to the start of the level;
-//   - a value file whose keys, from the smallest to the largest, the
-//     deleted range holds whole leaves the state: each of its values is of
-//     a deleted key;
-//   - a value file whose keys the deleted range holds in part gets the
-//     oldest origin time of the range deletions that overlap them, unless
-//     it has an older time.
-//
-// It reads no file. A run that no piece overlaps stays the same run, so the
-// new state shares it, and so do the value files when no piece overlaps
-// one.
+// It reads no file. A run that no piece hits stays the same run, so the new
+// state shares it, and so do the value files when no piece overlaps one.
 func applyDeletions(b *manifest.Builder, cur *manifest.State, dels *memtable.Deletions, rawDels []memtable.Deletion, times []rangeTime) error {
 	if dels.Len() == 0 {
 		return nil
@@ -160,15 +144,17 @@ func narrowValueFiles(b *manifest.Builder, cur *manifest.State, dels *memtable.D
 }
 
 // narrowRun returns the run r after the deleted range dels, and reports
-// whether a piece of dels hit a slice (or, for files with KeyRanges, an
-// occupied key range) of r. The run is r itself when nothing hit, and nil
-// when no slice is left.
+// whether a piece of dels hit an occupied key range of any file in r. The run
+// is r itself when nothing hit, and nil when no slice is left.
 //
-// For a file with KeyRanges, narrowRun clips KeyRanges to the file's slices
+// For each file in r, narrowRun clips its KeyRanges to the file's slices
 // before subtracting dels. When no key range overlaps dels, the file and its
 // slices stay untouched; when no key range remains, the file and all its
-// slices leave the run; otherwise empty slices are dropped and KeyRanges is
-// updated to the surviving ranges (coalesced to MaxDataFileKeyRanges).
+// slices leave the run; otherwise slices that overlap no surviving key range
+// are dropped, KeyRanges is updated to the surviving ranges (coalesced to
+// MaxDataFileKeyRanges), the file gets the oldest origin time of the range
+// deletions that overlapped its clipped KeyRanges (unless it already has an
+// older time), and its Hidden estimate is cleared.
 func narrowRun(r *manifest.Run, dels *memtable.Deletions, rawDels []memtable.Deletion, times []rangeTime) (*manifest.Run, bool, error) {
 	// Fast path: check whether dels overlaps any slice at all before building
 	// per-file metadata.
@@ -189,7 +175,6 @@ func narrowRun(r *manifest.Run, dels *memtable.Deletions, rawDels []memtable.Del
 	}
 
 	type fileUpdate struct {
-		hit       bool
 		dropped   bool
 		at        time.Time
 		keyRanges []base.Range
@@ -197,69 +182,41 @@ func narrowRun(r *manifest.Run, dels *memtable.Deletions, rawDels []memtable.Del
 	updates := make(map[base.FileName]fileUpdate, len(r.Files()))
 	anyChanged := false
 	for _, f := range r.Files() {
-		if len(f.KeyRanges) == 0 {
-			continue
-		}
 		clipped := clipRanges(f.KeyRanges, fileSlices[f.Name])
 		remaining, hit, at, err := subtractKeyRanges(clipped, dels, rawDels, times)
 		if err != nil {
 			return nil, true, err
 		}
 		if !hit {
-			updates[f.Name] = fileUpdate{}
 			continue
 		}
 		anyChanged = true
 		updates[f.Name] = fileUpdate{
-			hit:       true,
 			dropped:   len(remaining) == 0,
 			at:        at,
 			keyRanges: coalesceKeyRanges(remaining, manifest.MaxDataFileKeyRanges),
 		}
 	}
+	if !anyChanged {
+		return r, false, nil
+	}
 
 	var ss []base.Slice
-	// oldest is the oldest origin time of the deletions that hit each data file.
-	oldest := make(map[base.FileName]time.Time)
 	for _, s := range r.Slices() {
-		if u, tracked := updates[s.File]; tracked {
-			if u.dropped {
-				continue
-			}
-			if !u.hit {
-				ss = append(ss, s)
-				continue
-			}
-			if old, ok := oldest[s.File]; !ok || u.at.Before(old) {
-				oldest[s.File] = u.at
-			}
-			parts, _, _ := subtract(s.Range, dels)
-			for _, p := range parts {
-				if overlapsAnyRange(p, u.keyRanges) {
-					ss = append(ss, base.Slice{File: s.File, Range: p})
-				}
-			}
-			continue
-		}
-		parts, _, hit := subtract(s.Range, dels)
+		u, hit := updates[s.File]
 		if !hit {
 			ss = append(ss, s)
 			continue
 		}
-		anyChanged = true
-		at, err := oldestOriginAt(s.Range, rawDels, times)
-		if err != nil {
-			return nil, true, err
+		if u.dropped {
+			continue
 		}
-		if old, ok := oldest[s.File]; !ok || at.Before(old) {
-			oldest[s.File] = at
-		}
+		parts, _, _ := subtract(s.Range, dels)
 		for _, p := range parts {
-			ss = append(ss, base.Slice{File: s.File, Range: p})
+			if overlapsAnyRange(p, u.keyRanges) {
+				ss = append(ss, base.Slice{File: s.File, Range: p})
+			}
 		}
-	}
-	if !anyChanged {
-		return r, false, nil
 	}
 	if len(ss) == 0 {
 		return nil, true, nil
@@ -273,12 +230,10 @@ func narrowRun(r *manifest.Run, dels *memtable.Deletions, rawDels []memtable.Del
 		if !left[f.Name] {
 			continue
 		}
-		if u, tracked := updates[f.Name]; tracked && u.hit {
+		if u, hit := updates[f.Name]; hit {
 			f.KeyRanges = u.keyRanges
-		}
-		if at, ok := oldest[f.Name]; ok {
-			if (f.RangeDeleted.IsZero() || at.Before(f.RangeDeleted)) && !defectOn(defectFlushRecordsNoDeletionTime) {
-				f.RangeDeleted = at
+			if (f.RangeDeleted.IsZero() || u.at.Before(f.RangeDeleted)) && !defectOn(defectFlushRecordsNoDeletionTime) {
+				f.RangeDeleted = u.at
 			}
 			// A cut or trimmed slice invalidates the stored Hidden estimate.
 			f.Hidden = opt.None[uint64]()

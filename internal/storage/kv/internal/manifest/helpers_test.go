@@ -23,7 +23,11 @@ func fileName(kind base.FileKind, tag string) base.FileName {
 
 // dataFile returns a data file whose name comes from tag.
 func dataFile(tag string, size uint64) DataFile {
-	return DataFile{Name: fileName(base.DataFile, tag), Size: size, TailChecksum: 0xa1b2c3d4, Items: 10, DeleteMarks: 2, ValueRefs: 3, RawBytes: 3000}
+	return DataFile{
+		Name: fileName(base.DataFile, tag), Size: size, TailChecksum: 0xa1b2c3d4,
+		Items: 10, DeleteMarks: 2, ValueRefs: 3, RawBytes: 3000,
+		KeyRanges: []base.Range{{Lower: []byte{}, Upper: base.NoUpper()}},
+	}
 }
 
 // valueFile returns a value file with the ID, whose name comes from tag.
@@ -69,9 +73,17 @@ func mustBuild(t testing.TB, b *Builder) *State {
 func exampleState(t testing.TB) *State {
 	t.Helper()
 	a1, a2, b1 := dataFile("a1", 1000), dataFile("a2", 2000), dataFile("b1", 3000)
+	a1.KeyRanges = []base.Range{
+		{Lower: []byte("a"), Upper: base.UpperAt([]byte("c"))},
+		{Lower: []byte("g"), Upper: base.UpperAt([]byte("h"))},
+	}
+	a2.KeyRanges = []base.Range{{Lower: []byte("d"), Upper: base.UpperAt([]byte("f"))}}
+	b1.KeyRanges = []base.Range{{Lower: []byte{}, Upper: base.UpperAt([]byte("b"))}}
 	c1 := dataFile("c1", 4000)
 	c1.RangeDeleted = at
+	c1.KeyRanges = []base.Range{{Lower: []byte("k"), Upper: base.UpperAt([]byte("m"))}}
 	d1 := dataFile("d1", 5000)
+	d1.KeyRanges = []base.Range{{Lower: []byte("n"), Upper: base.NoUpper()}}
 	v2, v5 := valueFile(2, "v2", 6000), valueFile(5, "v5", 7000)
 	v5.RangeDeleted = at.Add(time.Hour)
 	b := Empty().Edit()
@@ -152,24 +164,6 @@ func randomRun(t testing.TB, r *rand.Rand, n *int) *Run {
 				files[i].Hidden = opt.Some(r.Uint64())
 			}
 		}
-		if r.IntN(2) == 0 {
-			count := 1 + r.IntN(4)
-			var pts [][]byte
-			for len(pts) < 2*count {
-				b := randomBytes(r, 4)
-				if !slices.ContainsFunc(pts, func(c []byte) bool { return bytes.Equal(b, c) }) {
-					pts = append(pts, b)
-				}
-			}
-			slices.SortFunc(pts, bytes.Compare)
-			for j := range count {
-				hi := base.UpperAt(pts[2*j+1])
-				if j == count-1 && r.IntN(3) == 0 {
-					hi = base.NoUpper()
-				}
-				files[i].KeyRanges = append(files[i].KeyRanges, base.Range{Lower: pts[2*j], Upper: hi})
-			}
-		}
 	}
 	var bounds [][]byte
 	for want := 2 * (len(files) + r.IntN(3)); len(bounds) < want; {
@@ -189,14 +183,34 @@ func randomRun(t testing.TB, r *rand.Rand, n *int) *Run {
 		used[j] = true
 		out = append(out, base.Slice{File: files[j].Name, Range: base.Range{Lower: bounds[i], Upper: base.UpperAt(bounds[i+1])}})
 	}
-	var kept []DataFile
-	for i, u := range used {
-		if u {
-			kept = append(kept, files[i])
-		}
-	}
 	if r.IntN(2) == 0 && len(out) > 0 {
 		out[len(out)-1].Range.Upper = base.NoUpper()
+	}
+	var kept []DataFile
+	for i, u := range used {
+		if !u {
+			continue
+		}
+		f := files[i]
+		if r.IntN(2) == 0 {
+			var krs []base.Range
+			for _, sl := range out {
+				if sl.File != f.Name {
+					continue
+				}
+				if n := len(krs); n > 0 {
+					if prev, ok := krs[n-1].Upper.Key(); !ok || bytes.Compare(prev, sl.Range.Lower) >= 0 {
+						if base.CompareUpper(sl.Range.Upper, krs[n-1].Upper) > 0 {
+							krs[n-1].Upper = sl.Range.Upper
+						}
+						continue
+					}
+				}
+				krs = append(krs, sl.Range)
+			}
+			f.KeyRanges = krs
+		}
+		kept = append(kept, f)
 	}
 	return mustRun(t, out, kept...)
 }

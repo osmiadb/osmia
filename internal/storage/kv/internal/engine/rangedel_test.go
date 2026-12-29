@@ -848,3 +848,68 @@ func TestFlushIgnoresRangeDeletionInCoalescedGapBetweenSlices(t *testing.T) {
 		t.Fatalf("expected RangeDeleted to stay zero for deletion in gap between slices, got %v", df.RangeDeleted)
 	}
 }
+
+func TestAllFFLongKeySurvivesAdjacentRangeDeletion(t *testing.T) {
+	mem := vfs.NewMem()
+	o := options(mem, testFixed(), nil)
+	o.Group = twoByteGroup
+	e := mustOpen(t, o)
+	allFF := bytes.Repeat([]byte{0xff}, manifest.MaxDataFileKeyRangeBound+8)
+	before := bytes.Repeat([]byte{0xff}, manifest.MaxDataFileKeyRangeBound+1)
+	mustWrite(t, e, "",
+		memtable.Set([]byte("a"), []byte("drop")),
+		memtable.Set(allFF, []byte("keep")),
+	)
+	mustFlush(t, e)
+	df := e.current().Runs(0)[0].Files()[0]
+	last := df.KeyRanges[len(df.KeyRanges)-1]
+	if !last.Upper.IsNone() {
+		t.Fatalf("all-0xff key range upper = %v, want NoUpper", last.Upper)
+	}
+	mustWrite(t, e, "",
+		memtable.DeleteRange(base.Range{Lower: []byte("a"), Upper: base.UpperAt(before)}),
+	)
+	mustFlush(t, e)
+	if v, ok, err := e.Get(allFF); err != nil || !ok || string(v) != "keep" {
+		t.Fatalf("Get(allFF) = (%q, %t, %v), want (\"keep\", true, nil)", v, ok, err)
+	}
+}
+
+func TestKeyRangesCoalesceKeepsDistantTagsSeparate(t *testing.T) {
+	mem := vfs.NewMem()
+	f := testFixed()
+	f.DataFileSizeTarget = 64 << 10
+	o := options(mem, f, nil)
+	o.Group = twoByteGroup
+	e := mustOpen(t, o)
+	ops := []memtable.Op{
+		memtable.Set([]byte{0x01, 0x01, 'a'}, []byte("low")),
+	}
+	for i := range manifest.MaxDataFileKeyRanges + 3 {
+		ops = append(ops, memtable.Set([]byte{0x2c, byte(i + 1), 'a'}, []byte("mid")))
+	}
+	ops = append(ops, memtable.Set([]byte{0x30, 0x01, 'a'}, []byte("high")))
+	mustWrite(t, e, "", ops...)
+	mustFlush(t, e)
+	if files := e.current().Runs(0)[0].Files(); len(files) != 1 {
+		t.Fatalf("expected 1 flushed data file, got %d", len(files))
+	}
+	df := e.current().Runs(0)[0].Files()[0]
+	if len(df.KeyRanges) != manifest.MaxDataFileKeyRanges {
+		t.Fatalf("KeyRanges len = %d, want %d", len(df.KeyRanges), manifest.MaxDataFileKeyRanges)
+	}
+	if df.KeyRanges[0].Upper.After([]byte{0x02}) {
+		t.Fatalf("first key range merged across distant tag: %+v", df.KeyRanges[0])
+	}
+	if bytes.Compare(df.KeyRanges[1].Lower, []byte{0x2c}) < 0 {
+		t.Fatalf("second key range started before 0x2c: %+v", df.KeyRanges[1])
+	}
+	last := df.KeyRanges[len(df.KeyRanges)-1]
+	if bytes.Compare(last.Lower, []byte{0x30}) < 0 {
+		t.Fatalf("last key range merged across distant tag: %+v", last)
+	}
+	prev := df.KeyRanges[len(df.KeyRanges)-2]
+	if prev.Upper.After([]byte{0x30}) {
+		t.Fatalf("penultimate key range reached into 0x30: %+v", prev)
+	}
+}

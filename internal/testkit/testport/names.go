@@ -75,6 +75,7 @@ const (
 	SnapshotReadsLaterBatches      = "snapshot_reads_later_batches"
 	MergeKeepsOlderItem            = "merge_keeps_older_item"
 	SlicePastItsFile               = "slice_past_its_file"
+	KeyRangeMissesKey              = "key_range_misses_key"
 	FilesStayAfterTheirState       = "files_stay_after_their_state"
 	ReadSkipsChecksums             = "read_skips_checksums"
 	RefToMissingValueFile          = "ref_to_missing_value_file"

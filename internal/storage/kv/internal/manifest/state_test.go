@@ -107,6 +107,21 @@ func TestNewRunChecksKeyRanges(t *testing.T) {
 		return err
 	}
 	if err := mk(func(f *DataFile) {
+		f.KeyRanges = nil
+	}); err == nil {
+		t.Error("NewRun accepted nil key ranges")
+	}
+	if err := mk(func(f *DataFile) {
+		f.KeyRanges = []base.Range{}
+	}); err == nil {
+		t.Error("NewRun accepted empty key ranges")
+	}
+	if err := mk(func(f *DataFile) {
+		f.KeyRanges = []base.Range{{Lower: []byte("z"), Upper: base.NoUpper()}}
+	}); err == nil {
+		t.Error("NewRun accepted key ranges that do not overlap any slice of the file")
+	}
+	if err := mk(func(f *DataFile) {
 		f.KeyRanges = make([]base.Range, MaxDataFileKeyRanges+1)
 		for i := range f.KeyRanges {
 			k := []byte{byte(i)}

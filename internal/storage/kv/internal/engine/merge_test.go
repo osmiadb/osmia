@@ -30,8 +30,9 @@ func keyState(t *testing.T, places [manifest.NumLevels][][]string) *manifest.Sta
 		for _, k := range keys {
 			n++
 			name := base.FileNameOf(base.DataFile, fmt.Appendf(nil, "file %d", n))
-			ss = append(ss, base.Slice{File: name, Range: base.RangeOf([]byte(k), []byte(k))})
-			files = append(files, manifest.DataFile{Name: name, Size: 10, Items: 1})
+			rg := base.RangeOf([]byte(k), []byte(k))
+			ss = append(ss, base.Slice{File: name, Range: rg})
+			files = append(files, manifest.DataFile{Name: name, Size: 10, Items: 1, KeyRanges: []base.Range{rg}})
 		}
 		r, err := manifest.NewRun(ss, files)
 		if err != nil {

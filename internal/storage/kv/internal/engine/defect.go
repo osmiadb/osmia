@@ -20,6 +20,9 @@ const (
 	// defectSlicePastItsFile gives each new data file a slice that reaches
 	// one key past the largest key of the file (SE-4).
 	defectSlicePastItsFile = "slice_past_its_file"
+	// defectKeyRangeMissesKey drops the smallest key of each new data file
+	// that has at least two keys from its KeyRanges (SE-4).
+	defectKeyRangeMissesKey = "key_range_misses_key"
 	// defectRefToMissingValueFile makes each value reference that a step
 	// writes name a value file that the state does not hold (SE-7).
 	defectRefToMissingValueFile = "ref_to_missing_value_file"

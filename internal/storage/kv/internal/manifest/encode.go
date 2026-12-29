@@ -14,7 +14,7 @@ import (
 
 // FormatVersion is the format version of the manifests that this build
 // writes, and the newest that it reads.
-const FormatVersion = 2
+const FormatVersion = 1
 
 // mark is the first bytes of every manifest.
 const mark = "OSMIAMNF"
@@ -32,14 +32,14 @@ const (
 	hiddenSize = 1 + 8
 	// timelineIDSize is the size of a cumulative-uptime timeline ID in bytes.
 	timelineIDSize = len(base.TimelineID{})
-	// dataFileSize is the size of the record of a data file in version 1 with
-	// no extension.
-	dataFileSize = sha256.Size + 8 + 4 + 4*8 + timeSize + 4
-	// dataFileSizeV2 is the size of a version 2 data file record with no key
-	// ranges and no extension.
-	dataFileSizeV2 = dataFileSize + 4
+	// dataFileFixedSize is the fixed head of a data file record before its
+	// key ranges and extension.
+	dataFileFixedSize = sha256.Size + 8 + 4 + 4*8 + timeSize
 	// keyRangeSize is the size of a key range with two empty bounds.
 	keyRangeSize = 4 + 1 + 4
+	// dataFileSize is the smallest size of a data file record: one empty key
+	// range and no extension.
+	dataFileSize = dataFileFixedSize + 4 + keyRangeSize + 4
 	// sliceSize is the size of a slice with two empty keys.
 	sliceSize = 4 + 4 + 1 + 4
 	// runSize is the size of the smallest run: one data file, one slice.
@@ -86,7 +86,7 @@ func (s *State) EncodedSize() int {
 		for _, r := range l.runs {
 			n += 4 + 4
 			for i := range r.files {
-				n += dataFileSize + keyRangesSize(r.files[i].KeyRanges) + dataFileExtSize(r.files[i].Verified, r.files[i].Hidden, r.files[i].ext) - 4
+				n += dataFileFixedSize + keyRangesSize(r.files[i].KeyRanges) + dataFileExtSize(r.files[i].Verified, r.files[i].Hidden, r.files[i].ext)
 			}
 			for _, sl := range r.slices {
 				upper, _ := sl.Range.Upper.Key()
@@ -279,11 +279,10 @@ func Decode(b []byte) (*State, error) {
 	if string(b[:len(mark)]) != mark {
 		return nil, corrupted("the manifest does not start with the mark of a manifest")
 	}
-	version := le.Uint32(b[len(mark):])
-	switch {
-	case version > FormatVersion:
-		return nil, corrupted("the manifest has the format version %d, and this build reads the format versions up to %d", version, FormatVersion)
-	case version == 0:
+	switch v := le.Uint32(b[len(mark):]); {
+	case v > FormatVersion:
+		return nil, corrupted("the manifest has the format version %d, and this build reads the format versions up to %d", v, FormatVersion)
+	case v == 0:
 		return nil, corrupted("the manifest has the format version 0, and the format versions start at 1")
 	}
 	if len(b) < headerSize+checksumSize {
@@ -293,15 +292,15 @@ func Decode(b []byte) (*State, error) {
 	if err := block.Verify(body, le.Uint32(b[len(body):]), "manifest"); err != nil {
 		return nil, err
 	}
-	s, err := decodeBody(version, body)
+	s, err := decodeBody(body)
 	if err != nil {
 		return nil, err
 	}
 	return s, nil
 }
 
-// decodeBody decodes the manifest body of version, which has a good checksum.
-func decodeBody(version uint32, body []byte) (*State, error) {
+// decodeBody decodes the manifest body, which has a good checksum.
+func decodeBody(body []byte) (*State, error) {
 	r := reader{b: body, off: uint64(prefixSize)}
 	s := &State{}
 	s.timeline, s.ext = r.timelineExt()
@@ -315,7 +314,7 @@ func decodeBody(version uint32, body []byte) (*State, error) {
 			s.levels[lv].runs = make([]*Run, 0, n)
 		}
 		for i := range n {
-			run := r.run(version)
+			run := r.run()
 			if r.err != nil {
 				return nil, fmt.Errorf("the run %d of the level %d: %w", i, lv, r.err)
 			}
@@ -459,17 +458,13 @@ func (r *reader) sum() [sha256.Size]byte {
 	return s
 }
 
-// run reads a run of the manifest format version. The caller checks it.
-func (r *reader) run(version uint32) *Run {
+// run reads a run. The caller checks it.
+func (r *reader) run() *Run {
 	run := &Run{}
-	minFileSize := uint64(dataFileSize)
-	if version >= 2 {
-		minFileSize = dataFileSizeV2
-	}
-	if n := r.count(minFileSize); n > 0 {
+	if n := r.count(dataFileSize); n > 0 {
 		run.files = make([]DataFile, n)
 		for i := range run.files {
-			r.dataFile(version, &run.files[i])
+			r.dataFile(&run.files[i])
 		}
 	}
 	if n := r.count(sliceSize); n > 0 {
@@ -497,19 +492,41 @@ func (r *reader) run(version uint32) *Run {
 }
 
 func (r *reader) keyRanges() []base.Range {
+	at := r.off
 	n := r.count(keyRangeSize)
+	if r.err != nil {
+		return nil
+	}
 	if n == 0 {
+		r.fail(at, "a data file has no key range")
+		return nil
+	}
+	if n > MaxDataFileKeyRanges {
+		r.fail(at, "a data file has %d key ranges, more than the limit %d", n, MaxDataFileKeyRanges)
 		return nil
 	}
 	out := make([]base.Range, n)
 	for i := range out {
+		lat := r.off
 		lower := r.bytes()
+		if r.err != nil {
+			return nil
+		}
+		if len(lower) > MaxDataFileKeyRangeBound {
+			r.fail(lat, "the lower bound of key range %d has %d bytes, more than the limit %d", i, len(lower), MaxDataFileKeyRangeBound)
+			return nil
+		}
+		uat := r.off
 		upperVal := r.flagged()
 		if r.err != nil {
 			return nil
 		}
 		u := base.NoUpper()
 		if upper, ok := upperVal.Get(); ok {
+			if len(upper) > MaxDataFileKeyRangeBound {
+				r.fail(uat, "the upper bound of key range %d has %d bytes, more than the limit %d", i, len(upper), MaxDataFileKeyRangeBound)
+				return nil
+			}
 			u = base.UpperAt(upper)
 		}
 		out[i] = base.Range{Lower: lower, Upper: u}
@@ -517,7 +534,7 @@ func (r *reader) keyRanges() []base.Range {
 	return out
 }
 
-func (r *reader) dataFile(version uint32, f *DataFile) {
+func (r *reader) dataFile(f *DataFile) {
 	f.Name = base.NewFileName(base.DataFile, r.sum())
 	f.Size = r.u64()
 	f.TailChecksum = r.u32()
@@ -526,9 +543,7 @@ func (r *reader) dataFile(version uint32, f *DataFile) {
 	f.ValueRefs = r.u64()
 	f.RawBytes = r.u64()
 	f.RangeDeleted = r.time()
-	if version >= 2 {
-		f.KeyRanges = r.keyRanges()
-	}
+	f.KeyRanges = r.keyRanges()
 	f.Verified, f.Hidden, f.ext = r.dataFileExt()
 }
 

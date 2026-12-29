@@ -126,6 +126,7 @@ var registry = []Entry{
 	{Name: SnapshotReadsLaterBatches, GoIdent: "SnapshotReadsLaterBatches", Kind: PortDefect, Description: "A snapshot of the storage engine reads the batches that a Write added to its memtables after the snapshot"},
 	{Name: MergeKeepsOlderItem, GoIdent: "MergeKeepsOlderItem", Kind: PortDefect, Description: "A merge of the storage engine keeps the item of the oldest source of a key, in place of the item of the newest source"},
 	{Name: SlicePastItsFile, GoIdent: "SlicePastItsFile", Kind: PortDefect, Description: "Each data file that a step of the storage engine writes gets a slice that reaches one key past the largest key of the file"},
+	{Name: KeyRangeMissesKey, GoIdent: "KeyRangeMissesKey", Kind: PortDefect, Description: "Each data file with at least two keys that a step of the storage engine writes omits its smallest key from KeyRanges"},
 	{Name: FilesStayAfterTheirState, GoIdent: "FilesStayAfterTheirState", Kind: PortDefect, Description: "The storage engine does not remove a data file or a value file when no state keeps it"},
 	{Name: ReadSkipsChecksums, GoIdent: "ReadSkipsChecksums", Kind: PortDefect, Description: "A read of a block of a data file of the storage engine does not check the checksum of the block"},
 	{Name: RefToMissingValueFile, GoIdent: "RefToMissingValueFile", Kind: PortDefect, Description: "Each value reference that a step of the storage engine writes names a value file that the state does not hold"},

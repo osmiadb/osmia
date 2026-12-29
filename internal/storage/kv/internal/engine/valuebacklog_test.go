@@ -30,9 +30,10 @@ func backlogState(t *testing.T, runs int, dataFiles []manifest.DataFile, values 
 	var l0 []*manifest.Run
 	for i := range runs {
 		name := base.FileNameOf(base.DataFile, fmt.Appendf(nil, "l0-%d", i))
+		rg := base.RangeOf(fmt.Appendf(nil, "a%d", i), fmt.Appendf(nil, "a%d~", i))
 		r, err := manifest.NewRun(
-			[]base.Slice{{File: name, Range: base.RangeOf(fmt.Appendf(nil, "a%d", i), fmt.Appendf(nil, "a%d~", i))}},
-			[]manifest.DataFile{{Name: name, Size: 10, Items: 1}},
+			[]base.Slice{{File: name, Range: rg}},
+			[]manifest.DataFile{{Name: name, Size: 10, Items: 1, KeyRanges: []base.Range{rg}}},
 		)
 		if err != nil {
 			t.Fatal(err)
@@ -42,11 +43,14 @@ func backlogState(t *testing.T, runs int, dataFiles []manifest.DataFile, values 
 	b.SetRuns(0, l0)
 	if len(dataFiles) > 0 {
 		var ss []base.Slice
-		for i, df := range dataFiles {
+		facts := slices.Clone(dataFiles)
+		for i := range facts {
 			lo := fmt.Appendf(nil, "d%02d", i)
-			ss = append(ss, base.Slice{File: df.Name, Range: base.RangeOf(lo, append(slices.Clone(lo), '~'))})
+			rg := base.RangeOf(lo, append(slices.Clone(lo), '~'))
+			facts[i].KeyRanges = []base.Range{rg}
+			ss = append(ss, base.Slice{File: facts[i].Name, Range: rg})
 		}
-		r, err := manifest.NewRun(ss, dataFiles)
+		r, err := manifest.NewRun(ss, facts)
 		if err != nil {
 			t.Fatal(err)
 		}

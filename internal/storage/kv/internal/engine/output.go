@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/opt"
@@ -154,6 +155,9 @@ func (o *outputs) finish() error {
 	if err != nil {
 		return err
 	}
+	if defectOn(defectKeyRangeMissesKey) {
+		ranges = dropFirstKeyFromKeyRanges(ranges, res.Properties.Smallest)
+	}
 	o.news = append(o.news, manifest.NewFile{Temp: o.temp, Name: res.Name})
 	o.facts = append(o.facts, manifest.DataFile{
 		Name:         res.Name,
@@ -245,4 +249,23 @@ func groupOf(group base.GroupFunc, key []byte) (int, error) {
 		return 0, fmt.Errorf("the group of a key of %d bytes has the length %d, which is not from 0 to the length of the key", len(key), g)
 	}
 	return g, nil
+}
+
+// dropFirstKeyFromKeyRanges shifts the lower bound of the first key range past
+// smallest (or drops the first range when it holds only smallest and another
+// range follows) so a test can verify that run checks reject missing keys.
+func dropFirstKeyFromKeyRanges(ranges []base.Range, smallest []byte) []base.Range {
+	if len(ranges) == 0 {
+		return ranges
+	}
+	next := base.KeyAfter(smallest)
+	if len(next) <= manifest.MaxDataFileKeyRangeBound && ranges[0].Upper.After(next) {
+		out := slices.Clone(ranges)
+		out[0].Lower = next
+		return out
+	}
+	if len(ranges) > 1 {
+		return ranges[1:]
+	}
+	return ranges
 }

@@ -2083,17 +2083,6 @@ func TestSetWriteDeadlineDoesNotBlockConnStateOrNewRequests(t *testing.T) {
 		c3 := &stubCloseConn{}
 		cs.ConnState(c1, http.StateNew)
 
-		// Lock-free ConnState(StateActive/StateIdle) must complete while Conns.mu is held.
-		cs.mu.Lock()
-		stateDone := make(chan struct{})
-		go func() {
-			cs.ConnState(c1, http.StateActive)
-			cs.ConnState(c1, http.StateIdle)
-			close(stateDone)
-		}()
-		<-stateDone
-		cs.mu.Unlock()
-
 		enteredWrite := make(chan struct{})
 		releaseWrite := make(chan struct{})
 		releaseOnce := sync.OnceFunc(func() { close(releaseWrite) })
@@ -2175,6 +2164,17 @@ func TestSetWriteDeadlineDoesNotBlockConnStateOrNewRequests(t *testing.T) {
 		if w1.csMuHeld.Load() {
 			t.Fatal("SetWriteDeadline held Conns.mu")
 		}
+
+		// Lock-free ConnState(StateActive/StateIdle) must complete while Conns.mu is held.
+		cs.mu.Lock()
+		stateDone := make(chan struct{})
+		go func() {
+			cs.ConnState(c1, http.StateActive)
+			cs.ConnState(c1, http.StateIdle)
+			close(stateDone)
+		}()
+		<-stateDone
+		cs.mu.Unlock()
 
 		// StateNew after Stop must not close the connection so Refused(ctx) stays true.
 		cs.Stop()
@@ -2738,4 +2738,170 @@ func TestAttachBareContextBindsDoneRequest(t *testing.T) {
 			}
 		})
 	}
+}
+
+type lockCheckCloseConn struct {
+	net.Conn
+	cs       *Conns
+	closes   atomic.Int32
+	csMuHeld atomic.Bool
+}
+
+func (c *lockCheckCloseConn) Close() error {
+	c.closes.Add(1)
+	if !c.cs.mu.TryLock() {
+		c.csMuHeld.Store(true)
+		return nil
+	}
+	c.cs.mu.Unlock()
+	return nil
+}
+
+// TestEndWatchesSkipsRequestRemovedAfterDrain verifies that if one drained
+// Watch stream returns from ServeHTTP while EndWatches is running deadline
+// calls on another stream, EndWatches skips SetReadDeadline and
+// SetWriteDeadline for the removed request.
+func TestEndWatchesSkipsRequestRemovedAfterDrain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cs := New(testNow)
+		first := make(chan int, 2)
+		release := make(chan struct{})
+		ready := make(chan struct{}, 2)
+		ret := []chan struct{}{make(chan struct{}), make(chan struct{})}
+		served := []chan struct{}{make(chan struct{}), make(chan struct{})}
+		ws := make([]*lockCheckDeadlineWriter, 2)
+		var (
+			wg     sync.WaitGroup
+			endErr error
+		)
+		for i := range 2 {
+			ws[i] = &lockCheckDeadlineWriter{
+				header:     http.Header{},
+				cs:         cs,
+				checkConns: true,
+				onRead: func() {
+					first <- i
+					<-release
+				},
+			}
+			wg.Go(func() {
+				defer close(served[i])
+				req := httptestRequest(t)
+				req.ProtoMajor = 2
+				cs.Handler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+					_, st, _, derr := cs.AttachWatch(r.Context(), errors.New("stop"))
+					if derr != nil {
+						t.Errorf("AttachWatch(%d): %v", i, derr)
+						ready <- struct{}{}
+						return
+					}
+					defer st.Cancel(nil)
+					if err := st.BeginSend(); err != nil {
+						t.Errorf("BeginSend(%d): %v", i, err)
+						ready <- struct{}{}
+						return
+					}
+					ready <- struct{}{}
+					<-ret[i]
+				})).ServeHTTP(ws[i], req)
+			})
+		}
+		<-ready
+		<-ready
+		wg.Go(func() { endErr = cs.EndWatches() })
+		i := <-first
+		other := 1 - i
+		close(ret[other])
+		<-served[other]
+		close(release)
+		close(ret[i])
+		wg.Wait()
+
+		if endErr != nil {
+			t.Fatalf("EndWatches = %v, want nil", endErr)
+		}
+		if ws[i].csMuHeld.Load() || ws[other].csMuHeld.Load() {
+			t.Fatalf("Conns.mu held during deadline calls: first=%t, other=%t", ws[i].csMuHeld.Load(), ws[other].csMuHeld.Load())
+		}
+		if r, wr := ws[i].counts(); r != 1 || wr != 1 {
+			t.Fatalf("first stream deadline calls = (read=%d, write=%d), want (1, 1)", r, wr)
+		}
+		if r, wr := ws[other].counts(); r != 0 || wr != 0 {
+			t.Fatalf("removed stream deadline calls = (read=%d, write=%d), want (0, 0)", r, wr)
+		}
+	})
+}
+
+// TestLateAttachDeadlineOutsideConnsMu verifies that a late AttachWatch after
+// EndWatches calls SetReadDeadline without holding Conns.mu.
+func TestLateAttachDeadlineOutsideConnsMu(t *testing.T) {
+	cs := New(testNow)
+	if err := cs.EndWatches(); err != nil {
+		t.Fatalf("EndWatches: %v", err)
+	}
+	w := &lockCheckDeadlineWriter{header: http.Header{}, cs: cs, checkConns: true}
+	var derr error
+	cs.Handler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		_, st, _, err := cs.AttachWatch(r.Context(), errors.New("stop"))
+		derr = err
+		st.Cancel(nil)
+	})).ServeHTTP(w, httptestRequest(t))
+	if derr != nil {
+		t.Fatalf("AttachWatch deadline error = %v, want nil", derr)
+	}
+	if r, wr := w.counts(); r != 1 || wr != 0 {
+		t.Fatalf("deadline calls = (read=%d, write=%d), want (1, 0)", r, wr)
+	}
+	if w.csMuHeld.Load() {
+		t.Fatal("late attach held Conns.mu across SetReadDeadline")
+	}
+}
+
+// TestCloseAfterOutsideConnsMu verifies that CloseAfter calls net.Conn.Close
+// and request.end deadline calls without holding Conns.mu.
+func TestCloseAfterOutsideConnsMu(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cs := New(testNow)
+		drop := &lockCheckCloseConn{cs: cs}
+		keep := &lockCheckCloseConn{cs: cs}
+		cs.ConnState(drop, http.StateNew)
+		cs.ConnState(keep, http.StateNew)
+		w := &lockCheckDeadlineWriter{header: http.Header{}, cs: cs, checkConns: true}
+		started := make(chan struct{})
+		ret := make(chan struct{})
+		var (
+			wg       sync.WaitGroup
+			closeErr error
+		)
+		wg.Go(func() {
+			r := httptestRequest(t)
+			cs.Handler(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
+				close(started)
+				<-ret
+			})).ServeHTTP(w, r.WithContext(cs.ConnContext(r.Context(), keep)))
+		})
+		<-started
+		answer := cs.ConnContext(t.Context(), keep)
+		wg.Go(func() { closeErr = cs.CloseAfter([]context.Context{answer}) })
+		synctest.Wait()
+		cs.ConnState(keep, http.StateClosed)
+		close(ret)
+		wg.Wait()
+
+		if closeErr != nil {
+			t.Fatalf("CloseAfter = %v, want nil", closeErr)
+		}
+		if got := drop.closes.Load(); got != 1 {
+			t.Fatalf("drop Close calls = %d, want 1", got)
+		}
+		if got := keep.closes.Load(); got != 0 {
+			t.Fatalf("keep Close calls = %d, want 0", got)
+		}
+		if r, wr := w.counts(); r != 1 || wr != 1 {
+			t.Fatalf("deadline calls = (read=%d, write=%d), want (1, 1)", r, wr)
+		}
+		if drop.csMuHeld.Load() || w.csMuHeld.Load() {
+			t.Fatalf("Conns.mu held: Close=%t, Set*Deadline=%t", drop.csMuHeld.Load(), w.csMuHeld.Load())
+		}
+	})
 }

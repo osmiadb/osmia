@@ -107,7 +107,7 @@ func authorizeConsume(lp auth.LivePrincipal, target authz.PrivilegeTarget, hasTe
 	return auth.AuthorizePrivilege(lp, req)
 }
 
-func authorizeExtend(lp auth.LivePrincipal, kind LeaseKind, t eventTarget, tn tenant.Key) error {
+func authorizeExtend(lp auth.LivePrincipal, kind ExtensionKind, t eventTarget, tn tenant.Key) error {
 	if _, err := auth.AuthorizeExtend(lp, tn); err != nil {
 		return err
 	}
@@ -116,7 +116,7 @@ func authorizeExtend(lp auth.LivePrincipal, kind LeaseKind, t eventTarget, tn te
 		return err
 	}
 	priv := authz.PrivConsume
-	if kind == LeaseScheduled {
+	if kind == ScheduledExtension {
 		priv = authz.PrivEmit
 	}
 	req := authz.RequiredPrivilege{Privilege: priv, Target: target}

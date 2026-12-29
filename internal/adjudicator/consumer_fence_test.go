@@ -433,9 +433,10 @@ func TestASettleInTheTransactionOfAFenceFindsTheDeliveryGivenBack(t *testing.T) 
 			if err != nil {
 				t.Fatal(err)
 			}
+			target := mustReceiptTarget(t, commitrequest.ReceiptObjectConsumer, "public", fmt.Sprintf("c%d", c.ID))
 			settle := commitrequest.ConsumerSettle{
 				Stream: c.Stream, Consumer: c.ID, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "a"), EventID: r.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(),
-				Action: action, Delay: delayWhen(action == commitrequest.SettleNak || action == commitrequest.SettleDefer, time.Hour), LatestMicros: latestMicros,
+				Action: action, Delay: delayWhen(action == commitrequest.SettleNak || action == commitrequest.SettleDefer, time.Hour), LatestMicros: latestMicros, Target: target,
 			}
 			_, err = e.a.Commit(t.Context(), Request{
 				Snapshot: e.j.last, BaseCatalogVersion: ids.CatalogVersion(e.a.catalog), StreamOps: []commitrequest.StreamOp{settle},

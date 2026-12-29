@@ -274,10 +274,11 @@ var errorTable = [...]errorEntry{
 		metadata: []MetadataField{MetadataMatchedCount, MetadataChangedCount},
 	},
 	{
-		name:   "RECEIPT_INVALID",
-		reason: "RECEIPT_INVALID",
-		code:   9, // FAILED_PRECONDITION
-		retry:  osmiadefsv1.Retry_RETRY_NEVER,
+		name:     "RECEIPT_INVALID",
+		reason:   "RECEIPT_INVALID",
+		code:     9, // FAILED_PRECONDITION
+		retry:    osmiadefsv1.Retry_RETRY_NEVER,
+		metadata: []MetadataField{MetadataObjectType, MetadataObjectName},
 	},
 	{
 		name:     "WATERMARK_INVALID",

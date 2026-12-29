@@ -252,9 +252,17 @@ func (e *consumerEnv) settle(t *testing.T, c Consumer, d commitrequest.Delivery,
 	if err != nil {
 		t.Fatal(err)
 	}
+	kind, name := commitrequest.ReceiptObjectConsumer, fmt.Sprintf("c%d", c.ID)
+	switch {
+	case c.Limits.IsSchedule:
+		kind, name = commitrequest.ReceiptObjectSchedule, fmt.Sprintf("sch%d", c.ID)
+	case c.Limits.IsQueue:
+		kind, name = commitrequest.ReceiptObjectQueue, fmt.Sprintf("q%d", c.ID)
+	}
+	target := mustReceiptTarget(t, kind, "public", name)
 	_, err = e.commitOps(t, commitrequest.ConsumerSettle{
 		Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(),
-		Action: action, Delay: delayWhen(hasDelay, delay), LatestMicros: latestMicros,
+		Action: action, Delay: delayWhen(hasDelay, delay), LatestMicros: latestMicros, Target: target,
 	})
 	return err
 }

@@ -254,7 +254,7 @@ EMIT INTO orders.payment_timers (order_id)
   * `CANCEL` された。
   * イベントが削除された。
   * 対象の Stream または Queue が削除された。
-* `VISIBLE AFTER` で出したまだ見えていないイベントの `receipt` は、単一リースの `Extend` RPC（`ExtendRequest.scheduled` に対象の `<stream|queue>`、`TENANT KEY` 対象では `tenant` を指定。[API](api.ja.md#grpc-サービス定義)）で期限を延ばせる。`receipt` の照合より先にカタログ上で対象の存在（Stream でも Queue でもない場合を含め `OBJECT_NOT_FOUND`）、パーティション軸の一致（`INVALID_REQUEST`）、および必要な権限（対象の `EMIT` 権限と、`TENANT KEY` 対象ではそのテナント型の `ANY TENANT` または同じテナントに縛られた JWT。不足時は `PERMISSION_DENIED`）を静的に確かめ、Fence 中のテナントでは `TENANT_FENCED`、別パーティションの `receipt` では `TENANT_MISMATCH` を返す。有効な `VISIBLE AFTER` の `receipt` であれば、`_visible_at` を受け付けた時点からその `VISIBLE AFTER` の期間だけ後に延ばす（計算結果が `TIMESTAMP` の値域を超える場合は `VALUE_OUT_OF_RANGE`）。延長の回数に上限はなく、`receipt` は変わらない。
+* `VISIBLE AFTER` で出したまだ見えていないイベントの `receipt` は、単一期限の `Extend` RPC（`ExtendRequest.scheduled` に対象の `<stream|queue>`、`TENANT KEY` 対象では `tenant` を指定。[API](api.ja.md#grpc-サービス定義)）で期限を延ばせる。`receipt` の照合より先にカタログ上で対象の存在（Stream でも Queue でもない場合を含め `OBJECT_NOT_FOUND`）、パーティション軸の一致（`INVALID_REQUEST`）、および必要な権限（対象の `EMIT` 権限と、`TENANT KEY` 対象ではそのテナント型の `ANY TENANT` または同じテナントに縛られた JWT。不足時は `PERMISSION_DENIED`）を静的に確かめ、Fence 中のテナントでは `TENANT_FENCED`、別パーティションの `receipt` では `TENANT_MISMATCH` を返す。有効な `VISIBLE AFTER` の `receipt` であれば、`_visible_at` を受け付けた時点からその `VISIBLE AFTER` の期間だけ後に延ばす（計算結果が `TIMESTAMP` の値域を超える場合は `VALUE_OUT_OF_RANGE`）。延長の回数に上限はなく、`receipt` は変わらない。
 * `VISIBLE AT` で出したイベントは期間を持たないため、その `receipt` に対する `Extend` は `RECEIPT_INVALID` で失敗する。配信の `receipt`・別対象の `receipt`・無効になった `receipt` に対する `CANCEL` と `Extend` も、`RECEIPT_INVALID` で失敗する（空の `receipt` は `INVALID_VALUE`）。
 * 要る権限とテナントの規則は、[権限](security.ja.md#権限)および[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)にある。
 

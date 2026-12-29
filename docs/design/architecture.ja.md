@@ -74,7 +74,7 @@
 
 1. **Query Processor と Adjudicator**
    * クライアント要求を受け、SQL 内の非決定要素（`NOW()`、`uuidv7()`、`uuidv4()` など）を確定値へ解決する。
-   * 自動採番の値、`_event_id`・`_emitted_at`、リース期限切れ、時刻指定イベントの可視化、Schedule の自動発火といった時間駆動の遷移も、すべてリーダー側で確定エントリ（leader entry）として生成する。
+   * 自動採番の値、`_event_id`・`_emitted_at`、配信期限切れ、時刻指定イベントの可視化、Schedule の自動発火といった時間駆動の遷移も、すべてリーダー側で確定エントリ（leader entry）として生成する。
    * フォーマットの切り替えとデータの移行も、リーダーが確定エントリとして生成する（[アップグレード](operations.ja.md#アップグレード)）。
    * トランザクションは、リーダーがスナップショット（MVCC）に対して並行に実行する。コミットの検証（[競合の条件](transactions.ja.md#競合の条件)）と `LSN` の採番だけを直列に行い、エントリを Journal へ渡す。State Machine は SQL を再実行せず、エントリの mutation を適用するだけにする。これにより、フォロワーが SQL の再実行で遅れるのを防ぎ、バージョンの異なるノードが混在しても、古い WAL を新しいバージョンで復元しても、状態が一致する。
    * リーダーは、エントリを、Journal へ 1 回だけ渡す。確定を返さなかったエントリを、渡し直さない。エントリの書き込みは絶対値である（[適用の冪等性](#整合性性能運用を支える内部設計と周辺部品)）。渡し直したエントリが、同じキーに書いた別のエントリより後に確定すると、新しい値を古い値で上書きする。すべてのノードが同じ誤った状態になるので、ノードの状態を比べても見つからない。
@@ -353,7 +353,7 @@ Table・Row ID カウンタと対応表・単一列ビットマップ索引・St
 | TN-1 | テナントを指定したトランザクションは、他のテナント（異なるテナント型または異なるテナント ID）の行とイベントを読まず、直接書かない（他パーティションへの連携は `EMIT ASYNC INTO` の Outbox 配送に限る） | [トランザクションとテナント](tenants.ja.md#トランザクションとテナント) |
 | TN-2 | `PURGE TENANT` をコミットした後、そのテナントの、それまでの行とイベント（未配送の送信 Outbox を含む）は、読み取りにも配信にも現れない（旧送信元リーダーが分断前に送出済みだった飛行中 Outbox バッチの完了を除く）。`FORCE` を付けない `PURGE TENANT` は、同一シャード上の未処理イベント・DLQ・未可視イベント・未配送の送信 Outbox が残っている間は成功しない | [`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge) |
 | TN-3 | 文が成功したとき、その対象と結果は、リクエストと DB の状態だけで決まる。認証情報と権限は、成功するかどうかだけを変える | [トランザクションとテナント](tenants.ja.md#トランザクションとテナント)、[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲) |
-| TN-4 | `FENCE TENANT` が確定してから `UNFENCE TENANT` が確定するまでの間、有効な `fence_token` を持たないそのテナントへの読み書き（先頭が現在の公開 `fence_id` と一致する `FENCE TENANT REPLACE`・`FENCE TENANT FORCE`・または `fence_token` 空の単独 `UNFENCE TENANT FORCE` であるトランザクションを除く）・`Watch`（待機中だった不一致ストリームの即時切断を含む）・単一テナントジョブの登録（`StartJob`）と再開（`ControlJob` の `RESUME JOB`）および DML ジョブの塊の確定・決着・リース延長（`Extend`）は成功せず、そのテナントのイベントの配信およびそのテナントを発行元または宛先とする新たな Outbox 配送は行われない | [`FENCE TENANT` と `UNFENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) |
+| TN-4 | `FENCE TENANT` が確定してから `UNFENCE TENANT` が確定するまでの間、有効な `fence_token` を持たないそのテナントへの読み書き（先頭が現在の公開 `fence_id` と一致する `FENCE TENANT REPLACE`・`FENCE TENANT FORCE`・または `fence_token` 空の単独 `UNFENCE TENANT FORCE` であるトランザクションを除く）・`Watch`（待機中だった不一致ストリームの即時切断を含む）・単一テナントジョブの登録（`StartJob`）と再開（`ControlJob` の `RESUME JOB`）および DML ジョブの塊の確定・決着・期限延長（`Extend`）は成功せず、そのテナントのイベントの配信およびそのテナントを発行元または宛先とする新たな Outbox 配送は行われない | [`FENCE TENANT` と `UNFENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) |
 | OP-1 | オンラインのスキーマ変更の間も、この表の不変条件が成り立つ。失敗または強制終了した DDL のジョブの後は、変更前のスキーマの状態になる | [スキーマの変更](schema-changes.ja.md)、[ジョブ](jobs.ja.md) |
 | OP-2 | ある時点への復元の結果は、各データシャードについてその時点までにコミットしたトランザクションをコミット順に実行した状態と一致し、Meta Shard は全データシャードが参照するカタログ版および `ShardMap` と整合している。Consumer と Queue の消費状態、最後に数えた予定の時刻、採番のカウンタ、冪等キー、テナント遮断状態、その時点までに保存した文の統計とテナントの統計を含む | [バックアップと復元](operations.ja.md#バックアップと復元) |
 | OP-3 | 高可用性構成のすべてのノードは、同じ位置まで適用したとき、同じ状態になる。Columnar Store の封印と書き直しの区切りは、ここでいう状態に含まない | [高可用性構成](high-availability.ja.md)、[バックアップ・復旧・チェックポイント統一](#バックアップ復旧チェックポイント統一) |
@@ -549,7 +549,7 @@ osmia/
 │   ├── adjudicator/                # Adjudicator（競合検証・conflict history・mark・リーダー時計・internal）
 │   ├── journal/                    # Journal インターフェースと実装（commitlog / mem）
 │   ├── storage/                    # Storage（statemachine / kv / stream / columnar / filepool / internal）
-│   ├── delivery/                   # Consumer / Queue / Schedule の購読・クレジット配送・リース延長
+│   ├── delivery/                   # Consumer / Queue / Schedule の購読・クレジット配送・期限延長
 │   ├── outbox/                     # パーティション横断の非同期 Outbox 配送配線
 │   ├── node/                       # シャードの 4 責務を束ねて起動・停止するノード配線（internal 配下に各ドメインの所有者）
 │   ├── server/                     # 単一ポート HTTP/gRPC/Connect 多重化（boot / internal）

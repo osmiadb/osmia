@@ -255,7 +255,7 @@ Reserve the row before uploading so an unfinished upload expires and queues clea
 
 * **Declarative schema migrations (not implemented).** Edit `schema.sql`, generate a migration with `osmia migrate diff`, verify it in CI with `osmia migrate validate`, and apply it with `osmia migrate up`. Diff and validation are designed to run the real engine in memory without starting a server.
 * **Static query verification and typed SDK codegen (`osmia query check`, not implemented).** Write one declarative query with named `$param` parameters, `OPTIONAL` filters or `SET OPTIONAL` partial updates, and closed `ORDER BY SWITCH` branches; `osmia query check` is designed to statically prove types, OCC conflict bounds, key-ordered pagination, Stream subscriptions, and `ROLE` / `TENANT` privileges against `schema.sql` in memory and generate type-safe SDK wrappers.
-* **Official SDKs (`osmiadb/osmia-go`, `osmiadb` packages, not publicly available).** Per-language official SDKs are designed to include automatic idempotency keys, jittered retries, consumer flow control, automatic lease extension for long-running jobs, and graceful shutdown out of the box.
+* **Official SDKs (`osmiadb/osmia-go`, `osmiadb` packages, not publicly available).** Per-language official SDKs are designed to include automatic idempotency keys, jittered retries, consumer flow control, automatic deadline extension for long-running jobs, and graceful shutdown out of the box.
 * **Instant tests for time-based workflows.** Start `osmia --in-memory` in integration tests and advance its virtual clock (`AdvanceClock`) to test 30-day reminders, schedules, TTLs, and retry timeouts in milliseconds.
 
 ### Simple, predictable queries and indexes
@@ -267,7 +267,7 @@ Reserve the row before uploading so an unfinished upload expires and queues clea
 ### Reliable background jobs built in
 
 * **Serial when order matters, parallel otherwise.** Attach an `ORDERING KEY` (such as an order ID) to process events for the same entity one at a time while keeping other entities running in parallel. You do not need external distributed locks.
-* **Built-in lease protection against duplicate runs.** Each delivery carries a lease that a client can extend with `EXTEND ON` while the handler is running (official SDKs are not publicly available). If a worker stalls and its lease expires, a transaction that includes its late `ACK` is rejected, so those writes cannot overwrite or duplicate work redelivered to another worker.
+* **Built-in deadline protection against duplicate runs.** Each delivery carries a deadline that a client can extend with `EXTEND ON` while the handler is running (official SDKs are not publicly available). If a worker stalls and its deadline expires, a transaction that includes its late `ACK` is rejected, so those writes cannot overwrite or duplicate work redelivered to another worker.
 * **Retries, DLQ management, and replay out of the box.** Failed events retry automatically with backoff and move to a dead letter queue after the retry limit. Inspect failures with standard SQL (`dead_letters()`), re-queue them with `REDRIVE` or `osmia dlq`, or replay a tenant's events from an earlier point with `SEEK`.
 
 ### Multi-tenancy built in from day one

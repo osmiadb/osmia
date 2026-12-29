@@ -218,9 +218,9 @@ func TestATransactionThatFailsSettlesNothing(t *testing.T) {
 			{"a NAK of a NULL parameter", "", []*osmiav1.SqlStep{sqlStep("NAK ON w $p1", nullValue())}, invalid("INVALID_VALUE", 0)},
 			{"an ACK of an INT64", "", []*osmiav1.SqlStep{sqlStep("ACK ON w 1")}, invalid("TYPE_MISMATCH", 0, "sqlOffset", "9")},
 			{"a NAK with a DELAY of a STRING", "", []*osmiav1.SqlStep{sqlStep("NAK ON w $p1 DELAY '1 minute'", a)}, invalid("TYPE_MISMATCH", 0, "sqlOffset", "19")},
-			{"an ACK of a string that is no receipt", "", []*osmiav1.SqlStep{sqlStep("ACK ON w 'receipt'")}, invalid("RECEIPT_INVALID", 0)},
-			{"an ACK of the receipt of a scheduled event", "", []*osmiav1.SqlStep{sqlStep("ACK ON w $p1", scheduled)}, invalid("RECEIPT_INVALID", 0)},
-			{"a CANCEL of the receipt of a delivery", "", []*osmiav1.SqlStep{sqlStep("CANCEL ON jobs RECEIPT $p1", a)}, invalid("RECEIPT_INVALID", 0)},
+			{"an ACK of a string that is no receipt", "", []*osmiav1.SqlStep{sqlStep("ACK ON w 'receipt'")}, invalid("RECEIPT_INVALID", 0, "objectType", "CONSUMER", "objectName", "public.w")},
+			{"an ACK of the receipt of a scheduled event", "", []*osmiav1.SqlStep{sqlStep("ACK ON w $p1", scheduled)}, invalid("RECEIPT_INVALID", 0, "objectType", "CONSUMER", "objectName", "public.w")},
+			{"a CANCEL of the receipt of a delivery", "", []*osmiav1.SqlStep{sqlStep("CANCEL ON jobs RECEIPT $p1", a)}, invalid("RECEIPT_INVALID", 0, "objectType", "STREAM", "objectName", "public.jobs")},
 			{"an ACK of an event of a tenant with no tenant ID", "", []*osmiav1.SqlStep{sqlStep("ACK ON w $p1", ta)}, invalid("TENANT_MISMATCH", 0)},
 			{"an ACK of an event with no tenant with a tenant ID", "acme", []*osmiav1.SqlStep{sqlStep("ACK ON tw $p1", a)}, invalid("TENANT_MISMATCH", 0)},
 			{"an ACK of an event of another tenant", "other", []*osmiav1.SqlStep{sqlStep("ACK ON tw $p1", ta)}, invalid("TENANT_MISMATCH", 0)},
@@ -335,11 +335,11 @@ func TestTheSettlementStatementsOfABatch(t *testing.T) {
 			{"an EMIT of a name, and a CANCEL of the event with the name", []*osmiav1.SqlStep{emitNamed, cancelOf(named)},
 				failure{connect.CodeAlreadyExists, "NAMED_EVENT_EXISTS", withField(withField(at(0), "objectType", "STREAM"), "objectName", "public.jobs")}},
 			{"an ACK of the receipt of a scheduled event", []*osmiav1.SqlStep{ackOf(ack), ackOf(named)},
-				failure{connect.CodeFailedPrecondition, "RECEIPT_INVALID", at(1)}},
+				failure{connect.CodeFailedPrecondition, "RECEIPT_INVALID", withField(withField(at(1), "objectType", "CONSUMER"), "objectName", "public.w")}},
 			{"a CANCEL of the receipt of a delivery", []*osmiav1.SqlStep{cancelOf(ack)},
-				failure{connect.CodeFailedPrecondition, "RECEIPT_INVALID", at(0)}},
+				failure{connect.CodeFailedPrecondition, "RECEIPT_INVALID", withField(withField(at(0), "objectType", "STREAM"), "objectName", "public.jobs")}},
 			{"an ACK of an empty receipt", []*osmiav1.SqlStep{ackOf("")},
-				failure{connect.CodeFailedPrecondition, "RECEIPT_INVALID", at(0)}},
+				failure{connect.CodeFailedPrecondition, "RECEIPT_INVALID", withField(withField(at(0), "objectType", "CONSUMER"), "objectName", "public.w")}},
 			{"an ACK of an event of a tenant with no tenant ID", []*osmiav1.SqlStep{ackOf(tenant)},
 				failure{connect.CodeInvalidArgument, "TENANT_MISMATCH", at(0)}},
 			{"a NAK with a DELAY of -1 microsecond", []*osmiav1.SqlStep{nakOf(nak, micros(-time.Microsecond), "")},
@@ -417,7 +417,7 @@ func TestTheCommitChecksTheReceiptsOfItsSettlements(t *testing.T) {
 		}) {
 			t.Fatalf("delivering_count did not reach 0 after ack_wait: last rows=%v", lastDelivering)
 		}
-		stale := failure{connect.CodeFailedPrecondition, "RECEIPT_INVALID", map[string]string{}}
+		stale := failure{connect.CodeFailedPrecondition, "RECEIPT_INVALID", map[string]string{"objectType": "CONSUMER", "objectName": "public.w"}}
 		got := cl.executeTx(t, inTenant("", sqlStep("INSERT INTO done (id) VALUES (1)"), sqlStep("ACK ON w $p1", stringValue(first.GetReceipt()))))
 		checkFailure(t, "a transaction that acks a delivery after expiry committed", got, stale)
 		// The expired delivery waits for the backoff of retry_delay_min, 1
@@ -443,7 +443,7 @@ func TestTheCommitChecksTheReceiptsOfItsSettlements(t *testing.T) {
 		checkFailure(t, "a NAK on a dropped Consumer", got, failure{connect.CodeNotFound, "OBJECT_NOT_FOUND", map[string]string{"stepIndex": "0", "objectType": "CONSUMER", "objectName": "public.w"}})
 		cl.execDDL(t, sqlStep("CREATE CONSUMER w ON jobs"))
 		got = cl.executeTx(t, inTenant("", sqlStep("NAK ON w $p1", stringValue(third.GetReceipt()))))
-		checkFailure(t, "a NAK of a delivery of a dropped Consumer on a new Consumer of its name", got, failure{connect.CodeFailedPrecondition, "RECEIPT_INVALID", map[string]string{"stepIndex": "0"}})
+		checkFailure(t, "a NAK of a delivery of a dropped Consumer on a new Consumer of its name", got, failure{connect.CodeFailedPrecondition, "RECEIPT_INVALID", map[string]string{"stepIndex": "0", "objectType": "CONSUMER", "objectName": "public.w"}})
 	}))
 }
 

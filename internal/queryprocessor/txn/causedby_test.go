@@ -118,7 +118,11 @@ func TestCausedByOrderIndependenceActionFilterAndDedup(t *testing.T) {
 		settleAll := func() {
 			// Non-causal operations must be excluded.
 			rc := streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: 3, EventID: [16]byte{0x91}, Token: streamkey.NewReceiptToken(1), Tenant: kt}
-			if err := tx.Cancel(rc); err != nil {
+			target, err := commitrequest.NewReceiptTarget(commitrequest.ReceiptObjectStream, qualifiedIdent("public.s"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.Cancel(rc, target); err != nil {
 				t.Fatal(err)
 			}
 			take, err := tx.TakeDeadLetters(owner, true)

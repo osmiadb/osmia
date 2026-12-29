@@ -292,9 +292,44 @@ func TestTheChecksOfTheUnsettledEventsReportARefusalThatDiffers(t *testing.T) {
 		})
 	}
 	h := newConsumerHistory(t)
-	h.consumes = append(h.consumes, history.ConsumeRecord{Kind: workload.ConsumeRefusal, Probe: &history.ProbeRecord{Step: workload.RefusalExtendStale, Want: "RECEIPT_INVALID", Outcome: history.Fail, Reason: "RECEIPT_INVALID", ObjectType: "CONSUMER", ObjectName: "public.c_fan"}})
+	h.consumes = append(h.consumes, history.ConsumeRecord{Kind: workload.ConsumeRefusal, Probe: &history.ProbeRecord{Step: workload.RefusalExtendTenant, Want: "TENANT_MISMATCH", Outcome: history.Fail, Reason: "TENANT_MISMATCH"}})
 	if vs := h.violations(); len(vs) > 0 {
 		t.Errorf("the checks report %v for a request whose rule names no object", vs)
+	}
+	for _, probe := range []struct {
+		step, wantType, wantName, wrongType, wrongName string
+	}{
+		{workload.RefusalExtendTarget, "QUEUE", "public." + workload.QueueName, "STREAM", "public." + workload.KeepStream},
+		{workload.RefusalExtendStale, "CONSUMER", "public." + workload.CwFanName, "QUEUE", "public." + workload.QueueName},
+	} {
+		for _, tc := range []struct {
+			name, gotType, gotName, want string
+		}{
+			{"matched", probe.wantType, probe.wantName, ""},
+			{"wrong type", probe.wrongType, probe.wantName, "on the " + probe.wrongType + " " + probe.wantName},
+			{"wrong name", probe.wantType, probe.wrongName, "on the " + probe.wantType + " " + probe.wrongName},
+			{"missing object", "", "", "on the  "},
+		} {
+			t.Run(probe.step+"/"+tc.name, func(t *testing.T) {
+				h := newConsumerHistory(t)
+				p := &history.ProbeRecord{
+					Step: probe.step, Want: "RECEIPT_INVALID", WantType: probe.wantType, WantName: probe.wantName,
+					Outcome: history.Fail, Reason: "RECEIPT_INVALID", ObjectType: tc.gotType, ObjectName: tc.gotName,
+				}
+				h.consumes = append(h.consumes, history.ConsumeRecord{Kind: workload.ConsumeRefusal, Probe: p})
+				vs := h.violations()
+				if tc.want == "" {
+					if len(vs) > 0 {
+						t.Errorf("the checks report %v for a refusal matching its target", vs)
+					}
+					if h.cc.scenes[probe.step] != 1 {
+						t.Errorf("scene %s = %d, want 1", probe.step, h.cc.scenes[probe.step])
+					}
+					return
+				}
+				expectOnly(t, vs, "EV-4", tc.want)
+			})
+		}
 	}
 }
 

@@ -854,6 +854,20 @@ func useTarget(tx SchemaUseRecorder, t bind.EventTarget) {
 	tx.UseStream(t.ID, t.Schema, t.Object, t.NameIdent)
 }
 
+// receiptTargetOf builds the ReceiptTarget metadata carrier for the event
+// target t.
+func receiptTargetOf(t bind.EventTarget) (commitrequest.ReceiptTarget, error) {
+	rk, ok := t.Kind.ReceiptKind()
+	if !ok {
+		return commitrequest.ReceiptTarget{}, dberr.Internal(fmt.Errorf("event target has non-receipt object kind %s", t.Kind))
+	}
+	rt, err := commitrequest.NewReceiptTarget(rk, t.NameIdent)
+	if err != nil {
+		return commitrequest.ReceiptTarget{}, dberr.Internal(err)
+	}
+	return rt, nil
+}
+
 // cancelReceipt gives tx the deletion of the scheduled event of the Stream
 // or the Queue t that the receipt s names, at the commit, where the
 // Adjudicator checks that the event is still scheduled. So it reads no key
@@ -863,9 +877,13 @@ func useTarget(tx SchemaUseRecorder, t bind.EventTarget) {
 // receipt that a statement of the transaction named before, whatever its
 // kind, with INVALID_REQUEST.
 func cancelReceipt(tx StreamStager, txTenant tenant.Key, t bind.EventTarget, s string) error {
+	target, err := receiptTargetOf(t)
+	if err != nil {
+		return err
+	}
 	rc, err := streamkey.DecodeReceipt(s)
 	if err != nil {
-		return dberr.New(reasons.ReceiptInvalid, "the receipt of CANCEL is not a receipt; CANCEL takes the receipt of a scheduled event")
+		return target.ReceiptInvalid(dberr.Const("the receipt of CANCEL is not a receipt; CANCEL takes the receipt of a scheduled event"))
 	}
 	if err := receiptTenant(txTenant, rc.Tenant); err != nil {
 		return err
@@ -874,9 +892,9 @@ func cancelReceipt(tx StreamStager, txTenant tenant.Key, t bind.EventTarget, s s
 		return err
 	}
 	if rc.Kind != streamkey.ReceiptScheduled || catalog.ObjectID(rc.ObjectID) != t.ID {
-		return dberr.NewMsg(reasons.ReceiptInvalid, dberr.Sprintf("the receipt of CANCEL is not the receipt of a scheduled event of %s", t.NameIdent))
+		return target.ReceiptInvalid(dberr.Sprintf("the receipt of CANCEL is not the receipt of a scheduled event of %s", t.NameIdent))
 	}
-	return tx.Cancel(rc)
+	return tx.Cancel(rc, target)
 }
 
 // receiptTenant fails with TENANT_MISMATCH when the receipt of an event of

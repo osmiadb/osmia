@@ -269,7 +269,7 @@ func (d *streamDecider) cancel(c commitrequest.StreamCancel) kvstage.Step[struct
 	case !found && defectOn(defectCancelAfterVisible):
 		return kvstage.Ready(struct{}{})
 	case !found || ev.Token != c.Token:
-		return kvstage.Fault[struct{}](dberr.New(reasons.ReceiptInvalid, "the receipt names no scheduled event of the stream: the event became visible, was canceled or deleted, or the receipt is not a receipt of a scheduled event"))
+		return kvstage.Fault[struct{}](c.Target.ReceiptInvalid(dberr.Const("the receipt names no scheduled event of the stream: the event became visible, was canceled or deleted, or the receipt is not a receipt of a scheduled event")))
 	}
 	if _, ab, ok := d.unschedule(s, t, c.EventID, ev).Unwrap(); !ok {
 		return ab.Into[struct{}]()
@@ -315,7 +315,7 @@ func (d *streamDecider) extend(e commitrequest.StreamExtend) kvstage.Step[struct
 	}
 	ev, found := sev.Get()
 	if !found || ev.Token != e.Token || ev.AfterMicros <= 0 {
-		return kvstage.Fault[struct{}](dberr.New(reasons.ReceiptInvalid, "the receipt names no scheduled event of VISIBLE AFTER of the stream: the event became visible, was canceled or deleted, came from VISIBLE AT, or the receipt is not a receipt of a scheduled event"))
+		return kvstage.Fault[struct{}](e.Target.ReceiptInvalid(dberr.Const("the receipt names no scheduled event of VISIBLE AFTER of the stream: the event became visible, was canceled or deleted, came from VISIBLE AT, or the receipt is not a receipt of a scheduled event")))
 	}
 	at, overflow := bits.Add64(uint64(d.now)^1<<63, uint64(ev.AfterMicros), 0)
 	if overflow != 0 || ids.EpochMicros(at^1<<63) > e.LatestMicros {

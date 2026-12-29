@@ -13,7 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/server/internal/boundary"
 )
 
-// Extend extends one lease outside a transaction: the deadline of a
+// Extend extends one deadline outside a transaction: the deadline of a
 // delivery of the Consumer, the Queue, or the Schedule delivery, or the
 // visible_at of a VISIBLE AFTER event of the Stream or the Queue scheduled,
 // in the partition of the field tenant. A Schedule has no scheduled events,
@@ -29,12 +29,12 @@ func (s *databaseService) Extend(ctx context.Context, req *osmiav1.ExtendRequest
 	if req.GetReceipt() == "" {
 		return nil, dberr.New(reasons.InvalidValue, "the receipt of ExtendRequest is empty; send the receipt of the delivery or of the scheduled event")
 	}
-	lease := delivery.Lease{Receipt: req.GetReceipt()}
+	ext := delivery.Extension{Receipt: req.GetReceipt()}
 	switch t := req.GetTarget().(type) {
 	case *osmiav1.ExtendRequest_Delivery:
-		lease.Kind, lease.Target = delivery.LeaseDelivery, t.Delivery
+		ext.Kind, ext.Target = delivery.DeliveryExtension, t.Delivery
 	case *osmiav1.ExtendRequest_Scheduled:
-		lease.Kind, lease.Target = delivery.LeaseScheduled, t.Scheduled
+		ext.Kind, ext.Target = delivery.ScheduledExtension, t.Scheduled
 	default:
 		return nil, dberr.New(reasons.InvalidRequest, "ExtendRequest sets no target; set delivery to a consumer, a queue, or a schedule, or scheduled to a stream or a queue")
 	}
@@ -47,22 +47,22 @@ func (s *databaseService) Extend(ctx context.Context, req *osmiav1.ExtendRequest
 		return nil, err
 	}
 	var lpOpt opt.Val[auth.LivePrincipal]
-	if lease.Tenant, lpOpt, err = s.resolveTenantWithScope(ctx, l, req.GetTenant(), "ExtendRequest"); err != nil {
+	if ext.Tenant, lpOpt, err = s.resolveTenantWithScope(ctx, l, req.GetTenant(), "ExtendRequest"); err != nil {
 		return nil, err
 	}
-	ec, err := s.extendCapFrom(lpOpt, lease.Tenant)
+	ec, err := s.extendCapFrom(lpOpt, ext.Tenant)
 	if err != nil {
 		return nil, err
 	}
 	if s.boundary != nil && s.boundary.HasActive() {
 		kind := boundary.ExtendDelivery
 		objKind := dberr.ConstMsg("delivery target")
-		if lease.Kind == delivery.LeaseScheduled {
+		if ext.Kind == delivery.ScheduledExtension {
 			kind = boundary.ExtendScheduled
 			objKind = dberr.ConstMsg("scheduled target")
 		}
-		if normTarget, err := boundary.NormalizeObjectName(objKind, lease.Target); err == nil {
-			matchedTenants, err := s.resolveMatchedRuleTenants(ctx, l, lease.Tenant)
+		if normTarget, err := boundary.NormalizeObjectName(objKind, ext.Target); err == nil {
+			matchedTenants, err := s.resolveMatchedRuleTenants(ctx, l, ext.Tenant)
 			if err != nil {
 				return nil, err
 			}
@@ -71,7 +71,7 @@ func (s *databaseService) Extend(ctx context.Context, req *osmiav1.ExtendRequest
 			}
 		}
 	}
-	if err := n.Extend(ctx, lease, delivery.LSN(minVer), ec); err != nil {
+	if err := n.Extend(ctx, ext, delivery.LSN(minVer), ec); err != nil {
 		return nil, s.recordIfAuthFailure(err)
 	}
 	return &osmiav1.ExtendResponse{}, nil

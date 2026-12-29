@@ -470,7 +470,7 @@ message SdkOperation {
   string capture_page_token_slot = 31;    // Captures returned next_page_token into an SDK-expectation slot.
   string capture_receipt_slot = 32;       // Captures returned receipt into an SDK-expectation slot.
   SdkOutcomeAssertion expect = 33;        // Optional per-operation expected outcome inside operations.
-  google.protobuf.Duration lease_duration = 34;     // Lease duration for ExtendScheduled (VISIBLE AFTER).
+  google.protobuf.Duration lease_duration = 34;     // Deadline duration for ExtendScheduled (VISIBLE AFTER).
   google.protobuf.Duration shutdown_grace = 35;     // Graceful Shutdown deadline for Consume.
   bool callback_returns_app_error = 36;             // Interactive Transaction callback inspects RowErrors and returns a non-retryable app error.
   bool use_step_params = 37;                        // Batch ExecuteTx binds step_params (Col / Cols).

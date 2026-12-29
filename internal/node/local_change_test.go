@@ -832,8 +832,8 @@ func TestLocalChangeMarkedByEveryClientWriteKind(t *testing.T) {
 					t.Fatal(err)
 				}
 				clearLocalChange(t, n)
-				if err := n.Delivery().Extend(t.Context(), delivery.Lease{
-					Kind:    delivery.LeaseDelivery,
+				if err := n.Delivery().Extend(t.Context(), delivery.Extension{
+					Kind:    delivery.DeliveryExtension,
 					Target:  "lc_c",
 					Receipt: d.Receipt,
 				}, 0, internalcap.MintLoopbackExtend()); err != nil {
@@ -1054,8 +1054,8 @@ func TestLocalChangeWriteFailureHaltsWithoutCommitting(t *testing.T) {
 					subscribe()
 					n.o.Executor.RunUntilQuiet()
 				case "extend":
-					err = n.Delivery().Extend(t.Context(), delivery.Lease{
-						Kind:    delivery.LeaseDelivery,
+					err = n.Delivery().Extend(t.Context(), delivery.Extension{
+						Kind:    delivery.DeliveryExtension,
 						Target:  "wf_c",
 						Receipt: received.Receipt,
 					}, 0, internalcap.MintLoopbackExtend())

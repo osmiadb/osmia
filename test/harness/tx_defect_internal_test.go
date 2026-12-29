@@ -273,6 +273,8 @@ func TestErrorInfoMetadataDecodingRejectsMalformedAndPreservesZero(t *testing.T)
 		reasons.MetadataMatchedCount.Name(): "0",
 		reasons.MetadataChangedCount.Name(): "0",
 		reasons.MetadataStepIndex.Name():    "0",
+		reasons.MetadataObjectType.Name():   "",
+		reasons.MetadataObjectName.Name():   "",
 	})
 	info, err := errorInfoOf(ce)
 	if err != nil {
@@ -281,13 +283,28 @@ func TestErrorInfoMetadataDecodingRejectsMalformedAndPreservesZero(t *testing.T)
 	if info.matchedCount != opt.Some[uint64](0) || info.changedCount != opt.Some[uint64](0) || info.stepIndex != opt.Some[uint32](0) {
 		t.Errorf("got %+v, want all Some(0)", info)
 	}
+	if info.objectType != opt.Some("") || info.objectName != opt.Some("") {
+		t.Errorf("got %+v, want objectType and objectName Some(\"\")", info)
+	}
+
+	obj := makeErrorWithInfo(t, connect.CodeFailedPrecondition, reasons.ReceiptInvalid.Reason(), map[string]string{
+		reasons.MetadataObjectType.Name(): "STREAM",
+		reasons.MetadataObjectName.Name(): "public.ev_scap",
+	})
+	infoObj, err := errorInfoOf(obj)
+	if err != nil {
+		t.Fatalf("errorInfoOf object metadata: %v", err)
+	}
+	if infoObj.objectType != opt.Some("STREAM") || infoObj.objectName != opt.Some("public.ev_scap") {
+		t.Errorf("got %+v, want objectType Some(\"STREAM\") and objectName Some(\"public.ev_scap\")", infoObj)
+	}
 
 	absent := makeErrorWithInfo(t, connect.CodeFailedPrecondition, reasons.AssertionFailed.Reason(), map[string]string{})
 	infoAbsent, err := errorInfoOf(absent)
 	if err != nil {
 		t.Fatalf("errorInfoOf absent: %v", err)
 	}
-	if infoAbsent.matchedCount.IsSome() || infoAbsent.changedCount.IsSome() || infoAbsent.stepIndex.IsSome() {
+	if infoAbsent.matchedCount.IsSome() || infoAbsent.changedCount.IsSome() || infoAbsent.stepIndex.IsSome() || infoAbsent.objectType.IsSome() || infoAbsent.objectName.IsSome() {
 		t.Errorf("got %+v, want all None", infoAbsent)
 	}
 

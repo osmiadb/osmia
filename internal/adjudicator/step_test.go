@@ -985,7 +985,7 @@ func TestPrepareDefersUserErrorBehindEarlierMiss(t *testing.T) {
 		t.Fatal(err)
 	}
 	ops := []commitrequest.StreamOp{
-		commitrequest.StreamCancel{Stream: s1, Tenant: tn, EventID: stepEventID(1), Token: 1},
+		commitrequest.StreamCancel{Stream: s1, Tenant: tn, EventID: stepEventID(1), Token: 1, Target: mustReceiptTarget(t, commitrequest.ReceiptObjectStream, "public", "s1")},
 		commitrequest.StreamEmit{
 			Stream: s2, Name: testTargetIdent("s2"),
 			Limits: commitrequest.StreamLimits{MaxSize: opt.Some[uint64](100)},

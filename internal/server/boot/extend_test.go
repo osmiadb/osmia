@@ -69,9 +69,9 @@ func postJSON(t *testing.T, env *testServerEnv, procedure, body string) (int, st
 	return res.StatusCode, out.String()
 }
 
-// Extend serves gRPC and HTTP/JSON: it extends the lease of a delivery in
+// Extend serves gRPC and HTTP/JSON: it extends the deadline of a delivery in
 // progress, and fails with RECEIPT_INVALID on a receipt that names no
-// lease. It checks the request before the target, and the target before the
+// deadline. It checks the request before the target, and the target before the
 // receipt: an empty receipt fails with INVALID_VALUE, a request with no
 // target with INVALID_REQUEST, and a target that does not exist with
 // OBJECT_NOT_FOUND.
@@ -107,7 +107,7 @@ func TestExtendServesGRPCAndHTTP(t *testing.T) {
 			{"no target", &osmiav1.ExtendRequest{Receipt: msg.GetReceipt()}, reasons.InvalidRequest},
 			{"a target that does not exist", &osmiav1.ExtendRequest{Receipt: "nope", Target: &osmiav1.ExtendRequest_Delivery{Delivery: "missing"}}, reasons.ObjectNotFound},
 			{"a receipt of a delivery as a scheduled event", &osmiav1.ExtendRequest{Receipt: msg.GetReceipt(), Target: &osmiav1.ExtendRequest_Scheduled{Scheduled: "s"}}, reasons.ReceiptInvalid},
-			{"a receipt that names no lease", &osmiav1.ExtendRequest{Receipt: "nope", Target: &osmiav1.ExtendRequest_Delivery{Delivery: "c"}}, reasons.ReceiptInvalid},
+			{"a receipt that names no deadline", &osmiav1.ExtendRequest{Receipt: "nope", Target: &osmiav1.ExtendRequest_Delivery{Delivery: "c"}}, reasons.ReceiptInvalid},
 		} {
 			_, err := env.client.Extend(t.Context(), c.req)
 			if got := connectErrorReason(t, err); got != c.want.Reason() {
@@ -115,7 +115,7 @@ func TestExtendServesGRPCAndHTTP(t *testing.T) {
 			}
 		}
 		if code, res := postJSON(t, env, "Extend", `{"delivery":"c","receipt":"nope"}`); code == http.StatusOK || !strings.Contains(res, reasons.ReceiptInvalid.Reason()) {
-			t.Fatalf("Extend over HTTP/JSON with a receipt that names no lease = %d %s, want RECEIPT_INVALID", code, res)
+			t.Fatalf("Extend over HTTP/JSON with a receipt that names no deadline = %d %s, want RECEIPT_INVALID", code, res)
 		}
 	})
 }
@@ -218,7 +218,7 @@ func connectErrorMetadata(t *testing.T, err error) map[string]string {
 	return nil
 }
 
-// Extend of a lease of a fenced tenant fails with TENANT_FENCED, with the
+// Extend of a deadline of a fenced tenant fails with TENANT_FENCED, with the
 // tenant type, the tenant, and the fence ID in its metadata, before its
 // receipt: the receipt of a delivery and a receipt that names no scheduled
 // event fail the same way. The fence gives back the delivery, so after

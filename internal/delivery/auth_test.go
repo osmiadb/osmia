@@ -379,7 +379,7 @@ func TestSubscribeFailsClosedAndExtendChecksConsumeAndEmit(t *testing.T) {
 		wantErrReason(t, "loopback Subscribe with AuthEnabled=true and LoopbackBinding", err, reasons.Internal)
 		_, err = svc.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), validBind)
 		wantErrReason(t, "loopback Subscribe with AuthEnabled=true and RegisteredBinding", err, reasons.Internal)
-		err = svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "c", Receipt: "x"}, 0, internalcap.MintLoopbackExtend())
+		err = svc.Extend(t.Context(), Extension{Kind: DeliveryExtension, Target: "c", Receipt: "x"}, 0, internalcap.MintLoopbackExtend())
 		wantErrReason(t, "loopback Extend with AuthEnabled=true", err, reasons.Internal)
 
 		// With AuthEnabled == false, LoopbackBinding rejects nil evict and a
@@ -411,11 +411,11 @@ func TestSubscribeFailsClosedAndExtendChecksConsumeAndEmit(t *testing.T) {
 		// Tenant-mismatched ConsumeCap and ExtendCap fail closed with INTERNAL.
 		_, err = svc.Subscribe(t.Context(), "tc", tnA, 0, cc, validBind)
 		wantErrReason(t, "mismatched ConsumeCap tenant", err, reasons.Internal)
-		err = svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "c", Receipt: "x"}, 0, auth.ExtendCap{})
+		err = svc.Extend(t.Context(), Extension{Kind: DeliveryExtension, Target: "c", Receipt: "x"}, 0, auth.ExtendCap{})
 		wantErrReason(t, "zero ExtendCap", err, reasons.Internal)
 
 		ec := mintExtendCap(t, p, now, snap, tenant.Key{})
-		err = svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "tc", Tenant: tnB, Receipt: "x"}, 0, ec)
+		err = svc.Extend(t.Context(), Extension{Kind: DeliveryExtension, Target: "tc", Tenant: tnB, Receipt: "x"}, 0, ec)
 		wantErrReason(t, "mismatched ExtendCap tenant", err, reasons.Internal)
 		delivRec, err := streamkey.EncodeReceipt(streamkey.Receipt{
 			Kind: streamkey.ReceiptDelivery, ObjectID: fakeConsumerID, EventID: [16]byte{1}, Token: streamkey.NewReceiptToken(1),
@@ -429,19 +429,19 @@ func TestSubscribeFailsClosedAndExtendChecksConsumeAndEmit(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "c", Receipt: delivRec}, 0, ec); err != nil {
+		if err := svc.Extend(t.Context(), Extension{Kind: DeliveryExtension, Target: "c", Receipt: delivRec}, 0, ec); err != nil {
 			t.Fatalf("Extend delivery with CONSUME: %v", err)
 		}
-		if err := svc.Extend(t.Context(), Lease{Kind: LeaseScheduled, Target: "s", Receipt: schedRec}, 0, ec); err != nil {
+		if err := svc.Extend(t.Context(), Extension{Kind: ScheduledExtension, Target: "s", Receipt: schedRec}, 0, ec); err != nil {
 			t.Fatalf("Extend scheduled with EMIT: %v", err)
 		}
 		// Schedule without CONSUME -> PERMISSION_DENIED before inspecting receipt.
-		if err := svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "sc", Receipt: "bad"}, 0, ec); reasonOf(err) != reasons.PermissionDenied {
+		if err := svc.Extend(t.Context(), Extension{Kind: DeliveryExtension, Target: "sc", Receipt: "bad"}, 0, ec); reasonOf(err) != reasons.PermissionDenied {
 			t.Fatalf("Extend schedule without CONSUME = %v, want PERMISSION_DENIED", err)
 		}
 		// Drop token from live snapshot -> UNAUTHENTICATED.
 		fs.authSnap = fakeAuthSnap{enabled: true, tokens: map[ids.ObjectID]authz.TokenEntry{}}
-		if err := svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "c", Receipt: delivRec}, 0, ec); reasonOf(err) != reasons.Unauthenticated {
+		if err := svc.Extend(t.Context(), Extension{Kind: DeliveryExtension, Target: "c", Receipt: delivRec}, 0, ec); reasonOf(err) != reasons.Unauthenticated {
 			t.Fatalf("Extend with dropped token = %v, want UNAUTHENTICATED", err)
 		}
 	})
@@ -476,9 +476,9 @@ func TestExtendChecksAuthBeforeDataShardCatchUpAndFenceLookup(t *testing.T) {
 
 		tnA := fakeTenantKey(t, "a")
 		ec := mintExtendCap(t, p, now, snap, tnA)
-		err := svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "tc", Tenant: tnA, Receipt: "bad"}, 0, ec)
+		err := svc.Extend(t.Context(), Extension{Kind: DeliveryExtension, Target: "tc", Tenant: tnA, Receipt: "bad"}, 0, ec)
 		wantErrReason(t, "unauthorized delivery Extend on fenced tenant", err, reasons.PermissionDenied)
-		err = svc.Extend(t.Context(), Lease{Kind: LeaseScheduled, Target: "ts", Tenant: tnA, Receipt: "bad"}, 0, ec)
+		err = svc.Extend(t.Context(), Extension{Kind: ScheduledExtension, Target: "ts", Tenant: tnA, Receipt: "bad"}, 0, ec)
 		wantErrReason(t, "unauthorized scheduled Extend on fenced tenant", err, reasons.PermissionDenied)
 		for i, call := range fs.catchUps {
 			if len(call) != 0 {
@@ -761,15 +761,15 @@ func TestGlobalTargetUnboundScopePrecedenceAndVerifyLiveJWT(t *testing.T) {
 		// Missing target stays OBJECT_NOT_FOUND before scope/partition checks.
 		_, err := svc.Subscribe(t.Context(), "missing_c", tnA, 0, ccBound, validBind)
 		wantErrReason(t, "Subscribe missing target", err, reasons.ObjectNotFound)
-		err = svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "missing_c", Tenant: tnA, Receipt: "x"}, 0, ecBound)
+		err = svc.Extend(t.Context(), Extension{Kind: DeliveryExtension, Target: "missing_c", Tenant: tnA, Receipt: "x"}, 0, ecBound)
 		wantErrReason(t, "Extend missing target", err, reasons.ObjectNotFound)
 
 		// Global target with tenant-bound JWT returns PERMISSION_DENIED (NOT INVALID_REQUEST).
 		_, err = svc.Subscribe(t.Context(), "c", tnA, 0, ccBound, validBind)
 		wantErrReason(t, "Subscribe global with bound JWT", err, reasons.PermissionDenied)
-		err = svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "c", Tenant: tnA, Receipt: "x"}, 0, ecBound)
+		err = svc.Extend(t.Context(), Extension{Kind: DeliveryExtension, Target: "c", Tenant: tnA, Receipt: "x"}, 0, ecBound)
 		wantErrReason(t, "Extend delivery global with bound JWT", err, reasons.PermissionDenied)
-		err = svc.Extend(t.Context(), Lease{Kind: LeaseScheduled, Target: "s", Tenant: tnA, Receipt: "x"}, 0, ecBound)
+		err = svc.Extend(t.Context(), Extension{Kind: ScheduledExtension, Target: "s", Tenant: tnA, Receipt: "x"}, 0, ecBound)
 		wantErrReason(t, "Extend scheduled global with bound JWT", err, reasons.PermissionDenied)
 
 		// Unbound principal passing a tenant to a global target still gets INVALID_REQUEST from checkPartition.
@@ -783,7 +783,7 @@ func TestGlobalTargetUnboundScopePrecedenceAndVerifyLiveJWT(t *testing.T) {
 		ecUnbound := mintExtendCap(t, pUnbound, now, fs.authSnap, tnA)
 		_, err = svc.Subscribe(t.Context(), "c", tnA, 0, ccUnbound, validBind)
 		wantErrReason(t, "Subscribe global with unbound + tenant", err, reasons.InvalidRequest)
-		err = svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "c", Tenant: tnA, Receipt: "x"}, 0, ecUnbound)
+		err = svc.Extend(t.Context(), Extension{Kind: DeliveryExtension, Target: "c", Tenant: tnA, Receipt: "x"}, 0, ecUnbound)
 		wantErrReason(t, "Extend global with unbound + tenant", err, reasons.InvalidRequest)
 
 		// verifyLive reflects JWT issuer generation bump and expiry.

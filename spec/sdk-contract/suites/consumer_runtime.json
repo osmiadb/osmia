@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "suite_id": "consumer_runtime",
-  "description": "Consumer credit flow control, settlement, automatic lease extension, handler timeout, reconnect, graceful shutdown, golden idempotency fingerprints, and VISIBLE AFTER lease renewal scenarios.",
+  "description": "Consumer credit flow control, settlement, automatic deadline extension, handler timeout, reconnect, graceful shutdown, golden idempotency fingerprints, and VISIBLE AFTER deadline renewal scenarios.",
   "scenarios": [
     {
       "id": "cr_zero_credit_handshake_surrogate",
@@ -1235,7 +1235,7 @@
     },
     {
       "id": "cr_unreturned_handler_holds_credit_slot",
-      "description": "An unreturned handler that reaches a 100s handler timeout with a 300s ack_wait has its context cancelled without sending Extend, holds its credit slot with no PullCredit refill while unreturned, sends no auto-settlement upon eventual return past the estimated 300s lease deadline, and refills PullCredit once returned.",
+      "description": "An unreturned handler that reaches a 100s handler timeout with a 300s ack_wait has its context cancelled without sending Extend, holds its credit slot with no PullCredit refill while unreturned, sends no auto-settlement upon eventual return past the estimated 300s delivery deadline, and refills PullCredit once returned.",
       "server_script": {
         "surrogate": {
           "match_mode": "SURROGATE_MATCH_MODE_BY_PROCEDURE_FIFO",
@@ -9654,7 +9654,7 @@
                   "rpc_error": {
                     "code": "FAILED_PRECONDITION",
                     "reason": "RECEIPT_INVALID",
-                    "message": "lease expired"
+                    "message": "deadline expired"
                   }
                 }
               }
@@ -10553,7 +10553,7 @@
     },
     {
       "id": "cr_handler_timeout_default_300s_auto_nak",
-      "description": "Default max(5m, ack_wait) handler timeout cancels the context at 300s, sends no extra Extend once estimated lease deadline covers 300s, and sends NAK without DELAY even if the handler returns nil after swallowing cancellation.",
+      "description": "Default max(5m, ack_wait) handler timeout cancels the context at 300s, sends no extra Extend once estimated delivery deadline covers 300s, and sends NAK without DELAY even if the handler returns nil after swallowing cancellation.",
       "server_script": {
         "surrogate": {
           "match_mode": "SURROGATE_MATCH_MODE_BY_PROCEDURE_FIFO",
@@ -13835,7 +13835,7 @@
     },
     {
       "id": "cr_visible_after_extend_scheduled_surrogate",
-      "description": "ExtendScheduled renews a VISIBLE AFTER lease via ExtendRequest.scheduled and immediately cancels the processing context and stops further Extend calls when RECEIPT_INVALID is returned.",
+      "description": "ExtendScheduled renews a VISIBLE AFTER deadline via ExtendRequest.scheduled and immediately cancels the processing context and stops further Extend calls when RECEIPT_INVALID is returned.",
       "server_script": {
         "surrogate": {
           "match_mode": "SURROGATE_MATCH_MODE_STRICT_ORDER",

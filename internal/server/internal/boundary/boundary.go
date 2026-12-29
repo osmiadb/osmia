@@ -423,7 +423,7 @@ func effectError(effect Effect) error {
 		}
 		return dberr.New(reasons.CommitResultUnknown, "the transaction failed before commit by an active test boundary rule")
 	case ExtendBlockEffect:
-		return dberr.New(reasons.LeaderUnavailable, "the lease extension was refused by an active test boundary rule")
+		return dberr.New(reasons.LeaderUnavailable, "the deadline extension was refused by an active test boundary rule")
 	default:
 		return dberr.New(reasons.InvalidState, "the test boundary rule has no supported effect")
 	}

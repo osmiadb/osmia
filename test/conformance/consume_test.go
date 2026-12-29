@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -892,27 +893,32 @@ func TestExtendRefusesARequestThatBreaksItsForm(t *testing.T) {
 				return &osmiav1.ExtendRequest_Scheduled{Scheduled: target}
 			}
 			for _, tc := range []struct {
-				name string
-				req  *osmiav1.ExtendRequest
-				code connect.Code
-				want string
+				name     string
+				req      *osmiav1.ExtendRequest
+				code     connect.Code
+				want     string
+				metadata map[string]string
 			}{
-				{"no field", &osmiav1.ExtendRequest{}, connect.CodeInvalidArgument, "INVALID_VALUE"},
-				{"an empty receipt", &osmiav1.ExtendRequest{Target: delivery("w")}, connect.CodeInvalidArgument, "INVALID_VALUE"},
-				{"no target", &osmiav1.ExtendRequest{Receipt: "x"}, connect.CodeInvalidArgument, "INVALID_REQUEST"},
-				{"a delivery of no object", &osmiav1.ExtendRequest{Receipt: "x", Target: delivery("missing")}, connect.CodeNotFound, "OBJECT_NOT_FOUND"},
-				{"a delivery of a Stream", &osmiav1.ExtendRequest{Receipt: "x", Target: delivery("s")}, connect.CodeNotFound, "OBJECT_NOT_FOUND"},
-				{"a delivery of a table", &osmiav1.ExtendRequest{Receipt: "x", Target: delivery("t")}, connect.CodeNotFound, "OBJECT_NOT_FOUND"},
-				{"a scheduled event of a Consumer", &osmiav1.ExtendRequest{Receipt: "x", Target: scheduled("w")}, connect.CodeNotFound, "OBJECT_NOT_FOUND"},
-				{"a Queue with TENANT KEY without a tenant", &osmiav1.ExtendRequest{Receipt: "x", Target: delivery("tq")}, connect.CodeInvalidArgument, "INVALID_REQUEST"},
-				{"a Queue with TENANT KEY with another tenant type", &osmiav1.ExtendRequest{Tenant: tenantKey(ofType("tk_int64", "1")), Receipt: "x", Target: scheduled("tq")}, connect.CodeInvalidArgument, "INVALID_REQUEST"},
-				{"a global Queue with a tenant", &osmiav1.ExtendRequest{Tenant: tenantKey("acme"), Receipt: "x", Target: delivery("gq")}, connect.CodeInvalidArgument, "INVALID_REQUEST"},
-				{"a string that is no receipt", &osmiav1.ExtendRequest{Receipt: "x", Target: delivery("w")}, connect.CodeFailedPrecondition, "RECEIPT_INVALID"},
-				{"a string that is no receipt on a Queue", &osmiav1.ExtendRequest{Tenant: tenantKey("acme"), Receipt: "x", Target: delivery("public.tq")}, connect.CodeFailedPrecondition, "RECEIPT_INVALID"},
-				{"a string that is no receipt of a scheduled event", &osmiav1.ExtendRequest{Receipt: "x", Target: scheduled("gq")}, connect.CodeFailedPrecondition, "RECEIPT_INVALID"},
+				{"no field", &osmiav1.ExtendRequest{}, connect.CodeInvalidArgument, "INVALID_VALUE", nil},
+				{"an empty receipt", &osmiav1.ExtendRequest{Target: delivery("w")}, connect.CodeInvalidArgument, "INVALID_VALUE", nil},
+				{"no target", &osmiav1.ExtendRequest{Receipt: "x"}, connect.CodeInvalidArgument, "INVALID_REQUEST", nil},
+				{"a delivery of no object", &osmiav1.ExtendRequest{Receipt: "x", Target: delivery("missing")}, connect.CodeNotFound, "OBJECT_NOT_FOUND", nil},
+				{"a delivery of a Stream", &osmiav1.ExtendRequest{Receipt: "x", Target: delivery("s")}, connect.CodeNotFound, "OBJECT_NOT_FOUND", nil},
+				{"a delivery of a table", &osmiav1.ExtendRequest{Receipt: "x", Target: delivery("t")}, connect.CodeNotFound, "OBJECT_NOT_FOUND", nil},
+				{"a scheduled event of a Consumer", &osmiav1.ExtendRequest{Receipt: "x", Target: scheduled("w")}, connect.CodeNotFound, "OBJECT_NOT_FOUND", nil},
+				{"a Queue with TENANT KEY without a tenant", &osmiav1.ExtendRequest{Receipt: "x", Target: delivery("tq")}, connect.CodeInvalidArgument, "INVALID_REQUEST", nil},
+				{"a Queue with TENANT KEY with another tenant type", &osmiav1.ExtendRequest{Tenant: tenantKey(ofType("tk_int64", "1")), Receipt: "x", Target: scheduled("tq")}, connect.CodeInvalidArgument, "INVALID_REQUEST", nil},
+				{"a global Queue with a tenant", &osmiav1.ExtendRequest{Tenant: tenantKey("acme"), Receipt: "x", Target: delivery("gq")}, connect.CodeInvalidArgument, "INVALID_REQUEST", nil},
+				{"a string that is no receipt", &osmiav1.ExtendRequest{Receipt: "x", Target: delivery("w")}, connect.CodeFailedPrecondition, "RECEIPT_INVALID", map[string]string{"objectType": "CONSUMER", "objectName": "public.w"}},
+				{"a string that is no receipt on a Queue", &osmiav1.ExtendRequest{Tenant: tenantKey("acme"), Receipt: "x", Target: delivery("public.tq")}, connect.CodeFailedPrecondition, "RECEIPT_INVALID", map[string]string{"objectType": "QUEUE", "objectName": "public.tq"}},
+				{"a string that is no receipt of a scheduled event", &osmiav1.ExtendRequest{Receipt: "x", Target: scheduled("gq")}, connect.CodeFailedPrecondition, "RECEIPT_INVALID", map[string]string{"objectType": "QUEUE", "objectName": "public.gq"}},
 			} {
-				if got := cl.extend(t, tc.req); got.code != tc.code || got.reason != tc.want {
+				got := cl.extend(t, tc.req)
+				if got.code != tc.code || got.reason != tc.want {
 					t.Errorf("Extend with %s = %+v, want %s", tc.name, got, tc.want)
+				}
+				if tc.metadata != nil && !maps.Equal(got.metadata, tc.metadata) {
+					t.Errorf("Extend with %s metadata = %v, want %v", tc.name, got.metadata, tc.metadata)
 				}
 			}
 			if got := cl.settleReasons(t, ackAction("not a receipt").onLease("w", ""), cancelAction("", "s", "")); !slices.Equal(got, []string{"RECEIPT_INVALID", "RECEIPT_INVALID"}) {

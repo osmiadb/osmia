@@ -118,6 +118,7 @@ func TestTheDefectAckAfterExpiryTakesAStaleReceipt(t *testing.T) {
 	if err := e.settle(t, c, ds[1], commitrequest.SettleAck, 0, false); hasReason(err, reasons.ReceiptInvalid) || err != nil {
 		t.Fatalf("with the defect, an ACK after ConsumerExpire = %v, want it to take effect", err)
 	}
+	assertReceiptInvalidTarget(t, "stale ACK after defect settle", e.settle(t, c, ds[1], commitrequest.SettleAck, 0, false), "CONSUMER", fmt.Sprintf("public.c%d", c.ID))
 }
 
 // The clock fault delivery_expiry_hold holds the end of a delivery whose
@@ -132,17 +133,24 @@ func TestTheFaultDeliveryExpiryHoldKeepsAnExpiredDeliveryInProcess(t *testing.T)
 	m := &countMetrics{counts: map[uint64]ConsumerCounts{}, emitted: map[uint64]uint64{}}
 	e.a.streams.cons.metrics = m
 	e.mustCommit(t, e.event(1, "a", ""), e.event(1, "b", ""))
-	if ds := e.deliver(t, c, 1); len(ds) != 1 {
+	ds := e.deliver(t, c, 1)
+	if len(ds) != 1 {
 		t.Fatalf("the Consumer delivered %d events, want 1", len(ds))
 	}
 	e.clk.add(time.Minute)
 	e.run(t, commitrequest.ConsumerExpire{Stream: 1, Consumer: c.ID})
-	if ds := e.deliver(t, c, 1); len(ds) != 0 {
-		t.Fatalf("with the fault on, the deliveries after the deadline are %+v, want none", ds)
+	if got := e.deliver(t, c, 1); len(got) != 0 {
+		t.Fatalf("with the fault on, the deliveries after the deadline are %+v, want none", got)
 	}
 	if got := m.of(uint64(c.ID)); got.Expired != 0 {
 		t.Fatalf("with the fault on, %d deliveries ended after their deadline, want none", got.Expired)
 	}
+	// A delivery held past ack_wait stays valid to settle in committed state.
+	if err := e.settle(t, c, ds[0], commitrequest.SettleExtend, 0, false); err != nil {
+		t.Fatalf("with the fault on, extending held delivery past ack_wait = %v, want nil", err)
+	}
+	e.clk.add(time.Minute)
+	e.run(t, commitrequest.ConsumerExpire{Stream: 1, Consumer: c.ID})
 	testport.SetFault(testport.Clock, "delivery_expiry_hold", false)
 	e.run(t, commitrequest.ConsumerExpire{Stream: 1, Consumer: c.ID})
 	if got := m.of(uint64(c.ID)); got.Expired != 1 {

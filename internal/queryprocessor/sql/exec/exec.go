@@ -206,7 +206,7 @@ type StreamStager interface {
 	// commit. CancelNamed deletes the scheduled event of the tenant tn of
 	// the Stream id, whose name with its namespace is stream, with the name
 	// name at the commit, and reports whether there is such an event.
-	Cancel(r streamkey.Receipt) error
+	Cancel(r streamkey.Receipt, target commitrequest.ReceiptTarget) error
 	CancelNamed(id catalog.ObjectID, kind catalog.ObjectKind, stream string, streamIdent dberr.Ident, tn keyspace.Tenant, name string) (bool, error)
 	// TruncateStream deletes the events of the tenant tn of the Stream id at
 	// the commit, or its events with no tenant when tn is the zero Key.

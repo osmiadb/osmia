@@ -187,8 +187,8 @@ func (m *pageTestTxn) Trigger(catalog.ObjectID, string, dberr.Ident, logentry.St
 func (m *pageTestTxn) EmitAsync(catalog.ObjectID, catalog.ObjectKind, string, dberr.Ident, dberr.Ident, dberr.Ident, keyspace.Tenant, logentry.StreamEvent) (txn.Emitted, error) {
 	return txn.Emitted{}, nil
 }
-func (m *pageTestTxn) NameReceipt(streamkey.Receipt) error { return nil }
-func (m *pageTestTxn) Cancel(streamkey.Receipt) error      { return nil }
+func (m *pageTestTxn) NameReceipt(streamkey.Receipt) error                         { return nil }
+func (m *pageTestTxn) Cancel(streamkey.Receipt, commitrequest.ReceiptTarget) error { return nil }
 func (m *pageTestTxn) CancelNamed(catalog.ObjectID, catalog.ObjectKind, string, dberr.Ident, keyspace.Tenant, string) (bool, error) {
 	return false, nil
 }

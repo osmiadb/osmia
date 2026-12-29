@@ -46,11 +46,13 @@ type chunkStore struct {
 	// and the positions that they deleted, as the Stream layer does.
 	streams map[logentry.StreamID]*testStream
 	// rangeLimits holds the limit of each read of a range, scans each read
-	// of a range of a read of the state, and views the number of the reads
-	// of the state that readState opened.
-	rangeLimits []int
-	scans       []chunkScan
-	views       int
+	// of a range of a read of the state, views the number of the reads
+	// of the state that readState opened, and stateEntries the state reads
+	// performed (1 per Get, and 1 plus the returned entries per Scan).
+	rangeLimits  []int
+	scans        []chunkScan
+	views        int
+	stateEntries int
 }
 
 // chunkScan is a read of the range from lower up to upper, of at most limit

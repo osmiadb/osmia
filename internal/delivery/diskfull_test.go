@@ -180,7 +180,7 @@ func TestExtendPassesAdmitClientPolicyAndEmitsScene(t *testing.T) {
 			t.Fatal(err)
 		}
 		before := testport.SceneCount(testport.DiskFullReclaimAdmitted)
-		if err := svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "public.c", Receipt: rec}, 0, internalcap.MintLoopbackExtend()); err != nil {
+		if err := svc.Extend(t.Context(), Extension{Kind: DeliveryExtension, Target: "public.c", Receipt: rec}, 0, internalcap.MintLoopbackExtend()); err != nil {
 			t.Fatalf("Extend while full: %v", err)
 		}
 		if gotPolicy != commitrequest.DiskFullAdmitClient {

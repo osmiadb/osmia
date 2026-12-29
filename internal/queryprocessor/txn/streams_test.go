@@ -122,7 +122,11 @@ func TestANameIsTakenAsTheTransactionSeesIt(t *testing.T) {
 	}
 	cancel := func(id [16]byte, token uint64) {
 		t.Helper()
-		if err := tx.Cancel(streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: stream, EventID: id, Token: streamkey.NewReceiptToken(token)}); err != nil {
+		target, err := commitrequest.NewReceiptTarget(commitrequest.ReceiptObjectStream, qualifiedIdent("public.s"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Cancel(streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: stream, EventID: id, Token: streamkey.NewReceiptToken(token)}, target); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -171,12 +175,16 @@ func TestANameIsTakenAsTheTransactionSeesIt(t *testing.T) {
 func TestTheCancelsOfATransaction(t *testing.T) {
 	tx := New(newSnapshot(7), &counter{}, request(t))
 	r := streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: 3, EventID: [16]byte{1}, Token: streamkey.NewReceiptToken(5), Tenant: keyspace.ForTenant(typestest.TenantTypeID, "acme")}
-	if err := tx.Cancel(r); err != nil {
+	target, err := commitrequest.NewReceiptTarget(commitrequest.ReceiptObjectStream, qualifiedIdent("public.s"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Cancel(r, target); err != nil {
 		t.Fatal(err)
 	}
 	other := r
 	other.Token = streamkey.NewReceiptToken(other.Token.Raw() + 1)
-	if err := tx.Cancel(other); err != nil {
+	if err := tx.Cancel(other, target); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Recount(); err != nil {
@@ -187,8 +195,8 @@ func TestTheCancelsOfATransaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []commitrequest.StreamOp{
-		commitrequest.StreamCancel{Stream: 3, Tenant: keyspace.ForTenant(ids.TenantTypeID(typestest.TenantTypeID), "acme"), EventID: [16]byte{1}, Token: 5},
-		commitrequest.StreamCancel{Stream: 3, Tenant: keyspace.ForTenant(ids.TenantTypeID(typestest.TenantTypeID), "acme"), EventID: [16]byte{1}, Token: 6},
+		commitrequest.StreamCancel{Stream: 3, Tenant: keyspace.ForTenant(ids.TenantTypeID(typestest.TenantTypeID), "acme"), EventID: [16]byte{1}, Token: 5, Target: target},
+		commitrequest.StreamCancel{Stream: 3, Tenant: keyspace.ForTenant(ids.TenantTypeID(typestest.TenantTypeID), "acme"), EventID: [16]byte{1}, Token: 6, Target: target},
 	}
 	if len(ops) != len(want) || ops[0] != want[0] || ops[1] != want[1] {
 		t.Errorf("the operations are %+v, want %+v", ops, want)
@@ -197,7 +205,7 @@ func TestTheCancelsOfATransaction(t *testing.T) {
 	if _, err := full.Emit(1, catalog.KindStream, "public.s", qualifiedIdent("public.s"), logentry.StreamEvent{}, commitrequest.Schedule{}, account.WritesMax); err != nil {
 		t.Fatal(err)
 	}
-	err = full.Cancel(r)
+	err = full.Cancel(r, target)
 	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.TxTooLarge || len(full.events.ops) != 1 {
 		t.Errorf("a CANCEL over the limit of the writes = %v with %d operations, want TX_TOO_LARGE and the one event", err, len(full.events.ops))
 	}

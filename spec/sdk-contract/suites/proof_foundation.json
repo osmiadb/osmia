@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "suite_id": "proof_foundation",
-  "description": "Representative contract scenarios exercising bidi Consume handshake, real-server AFTER_COMMIT replay, blocked Extend lease expiry, and bare UNAVAILABLE no-retry.",
+  "description": "Representative contract scenarios exercising bidi Consume handshake, real-server AFTER_COMMIT replay, blocked Extend deadline expiry, and bare UNAVAILABLE no-retry.",
   "scenarios": [
     {
       "id": "consume_zero_credit_handshake",
@@ -461,7 +461,7 @@
     },
     {
       "id": "consume_extend_block_lease_expiry_redelivery",
-      "description": "Blocked Extend plus virtual clock advances expire worker_1's delivery lease into RETRY_WAITING and past backoff into worker_2 redelivery, so worker_1's stale ACK fails with RECEIPT_INVALID.",
+      "description": "Blocked Extend plus virtual clock advances expire worker_1's delivery deadline into RETRY_WAITING and past backoff into worker_2 redelivery, so worker_1's stale ACK fails with RECEIPT_INVALID.",
       "server_script": {
         "real_in_memory": {
           "isolated_process": true,

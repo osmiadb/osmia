@@ -7,6 +7,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -223,5 +224,32 @@ func TestTheLimitsOfAnObjectAreThoseOfItsDefinition(t *testing.T) {
 	sc := newSchedule(3)
 	if got, want := sc.Limits(), (Limits{MaxSize: opt.Some(sc.MaxSizeBytes), IsQueue: true, IsSchedule: true}); got != want {
 		t.Errorf("the limits of a schedule = %+v, want %+v", got, want)
+	}
+}
+
+func TestObjectKindReceiptKind(t *testing.T) {
+	cases := []struct {
+		kind     ObjectKind
+		wantKind commitrequest.ReceiptObjectKind
+		wantOK   bool
+	}{
+		{KindNamespace, 0, false},
+		{KindTable, 0, false},
+		{KindStream, commitrequest.ReceiptObjectStream, true},
+		{KindConsumer, commitrequest.ReceiptObjectConsumer, true},
+		{KindType, 0, false},
+		{KindQueue, commitrequest.ReceiptObjectQueue, true},
+		{KindSchedule, commitrequest.ReceiptObjectSchedule, true},
+	}
+	for _, tc := range cases {
+		gotKind, gotOK := tc.kind.ReceiptKind()
+		if gotKind != tc.wantKind || gotOK != tc.wantOK {
+			t.Errorf("%s.ReceiptKind() = (%v, %v), want (%v, %v)", tc.kind, gotKind, gotOK, tc.wantKind, tc.wantOK)
+		}
+	}
+	for _, k := range []ObjectKind{0, KindSchedule + 1} {
+		if gotKind, gotOK := k.ReceiptKind(); gotKind != 0 || gotOK {
+			t.Errorf("%s.ReceiptKind() = (%v, %v), want (0, false)", k, gotKind, gotOK)
+		}
 	}
 }

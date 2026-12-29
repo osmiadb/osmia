@@ -226,7 +226,7 @@ ACK ON shop.card_events $receipt;
 
 ## トランザクションとテナント
 
-トランザクション、`Query`、`Watch`、およびリアルタイムリース延長の `Extend` には、テナント（[`TenantKey`](api.ja.md#grpc-サービス定義) の `type` と `id` の組）を 1 つ指定できる。値は開始時に決まり、途中で変更できない。
+トランザクション、`Query`、`Watch`、およびリアルタイム期限延長の `Extend` には、テナント（[`TenantKey`](api.ja.md#grpc-サービス定義) の `type` と `id` の組）を 1 つ指定できる。値は開始時に決まり、途中で変更できない。
 
 * テナントは、リクエストの `tenant` だけで決まる。認証情報からは、補わない。
 * 認証情報と権限は、リクエストを通すか、断るかだけを決める。文が成功したとき、その対象と結果は、リクエストと DB の状態だけで決まり、認証情報によって変わらない（システムビューの読み取りを含む。対象を黙って絞ることはしない）。
@@ -286,7 +286,7 @@ WHERE active = TRUE;
   * `system.*` システムビューは競合範囲を持たないため、単一データシャードの KV MVCC スナップショット上に永続論理状態を持つ `system.auto_increments`（モード ① およびモード ②、`Query` と `read_only = true` の読み取り専用トランザクションで参照可）を除き、すべて読み取り専用の `Query` RPC 専用とする（書き込み可能な `ExecuteTx`・`Transaction` および `ExecuteCatalogTx` では `system.auto_increments` を含むすべての `system.*` ビューが `INVALID_REQUEST`）。また `Watch` RPC はモード ① およびモード ② のうち OCC の競合履歴を持つ対象だけを受け付け、`CROSS TENANT` クエリ（モード ③）・`unsettled_events()`・`completed_events()`・`system.*` ビューのすべてを `INVALID_REQUEST` で拒否する（[`Watch` とウォーターマーク](api.ja.md#watch-とウォーターマーク)）。
 * 横断の読み取り権限は、文が参照する `TENANT` オブジェクトが宣言するすべてのテナント型に対する `CROSS TENANT SELECT`（および各オブジェクトの `SELECT`）、ならびに横断対応の `system.*` ビューを参照する場合は `monitor` または `admin` ロールである（[権限](security.ja.md#権限)、[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）。1 つでも足りなければエラー（`PERMISSION_DENIED`）とし、対象を黙って絞ることはしない。
 * **横断 `Query` における相関サブクエリの規則：** `CROSS TENANT` クエリの中で `TENANT KEY` テーブルを読む相関サブクエリ（選択リストや `WHERE` のスカラーサブクエリ、`EXISTS`、`IN (SELECT ...)`、`ARRAY(SELECT ...)`）を書く場合、内側の対象の `TENANT KEY` 列が、そのサブクエリの `WHERE` 句の最上位の `AND` 項で外側の式（同じテナント型）と `=` で結ばれていなければならない（例：`WHERE inner_tbl.shop = outer_row.shop AND ...`）。満たさない相関サブクエリは、外側 1 行ごとに全シャード走査が走るのを構造的に防ぐためエラー（`INVALID_REQUEST`）とする。`tenant` を指定した `Query` では内側も同じ単一テナントに固定されるため不要であり、`SHARED` テーブルを読む相関サブクエリは各ノードのローカル `RefKV` 読み取りなのでこの制約を受けない。
-* 単一テナントのデータやイベントを対象とするすべての直接読み書き・決着・リース延長・単一テナント購読・ジョブ操作（単一テナントの `SELECT` とページング、`PURGE TENANT`、`FENCE TENANT`、`UNFENCE TENANT`、`TRUNCATE TABLE`、`TRUNCATE STREAM`、`TRUNCATE QUEUE`、同期 `EMIT INTO`、`CANCEL`、決着、`Extend`、`SubscribeInit.tenant` を指定した単一テナントの `Consume`、`INSERT INTO dead_letters()`、`REDRIVE`、`DELETE FROM dead_letters()`、`SEEK CONSUMER`、単一テナントの `StartJob` による DML ジョブ登録と `ControlJob` によるその状態操作）は、リクエストの `tenant` で対象テナントを指定して送る。これにより、入口ノードはリクエスト開始時に `tenant` だけで担当 Tenant Shard を一意に決められる（[クライアントからの接続](high-availability.ja.md#クライアントからの接続)）。
+* 単一テナントのデータやイベントを対象とするすべての直接読み書き・決着・期限延長・単一テナント購読・ジョブ操作（単一テナントの `SELECT` とページング、`PURGE TENANT`、`FENCE TENANT`、`UNFENCE TENANT`、`TRUNCATE TABLE`、`TRUNCATE STREAM`、`TRUNCATE QUEUE`、同期 `EMIT INTO`、`CANCEL`、決着、`Extend`、`SubscribeInit.tenant` を指定した単一テナントの `Consume`、`INSERT INTO dead_letters()`、`REDRIVE`、`DELETE FROM dead_letters()`、`SEEK CONSUMER`、単一テナントの `StartJob` による DML ジョブ登録と `ControlJob` によるその状態操作）は、リクエストの `tenant` で対象テナントを指定して送る。これにより、入口ノードはリクエスト開始時に `tenant` だけで担当 Tenant Shard を一意に決められる（[クライアントからの接続](high-availability.ja.md#クライアントからの接続)）。
 * `TENANT KEY` の列の値は、`UPDATE` および `INSERT ... ON CONFLICT DO UPDATE` で変更できない。`SET` の左辺に指定した場合は、実行時の値にかかわらずエラー（`INVALID_REQUEST`）とする（主キーの列も同じである。[主キー](tables.ja.md#主キー)）。
 * `PURGE TENANT` の対象となるデータはすべて 1 つの Tenant Shard に存在するため、シャードをまたぐ 2 相コミットなしで 1 シャード内のトランザクションとして確定する。
 
@@ -320,7 +320,7 @@ WHERE active = TRUE;
 
 ### トランザクションの外の RPC
 
-`ExecuteCatalogTx`、`ApplyMigration`、`Control` はリクエストに `tenant` フィールドを持たない（`StartJob`、`ControlJob`、および `Consume` の開始メッセージ `SubscribeInit` は任意の `tenant` を持ち、単一リースの期限を延ばす `Extend` はリクエストに `tenant` と `oneof target { delivery, scheduled }` を持って `receipt` の有効性に依存せずカタログと `tenant` だけで静的に認可を判定する）。
+`ExecuteCatalogTx`、`ApplyMigration`、`Control` はリクエストに `tenant` フィールドを持たない（`StartJob`、`ControlJob`、および `Consume` の開始メッセージ `SubscribeInit` は任意の `tenant` を持ち、単一期限を延ばす `Extend` はリクエストに `tenant` と `oneof target { delivery, scheduled }` を持って `receipt` の有効性に依存せずカタログと `tenant` だけで静的に認可を判定する）。
 
 | RPC | 対象の種別 | 縛られていない（必要なテナント型の `ANY TENANT` を持つ） | 縛られていない（必要なテナント型の `ANY TENANT` を持たない） | JWT がテナント `(T_jwt, id_jwt)` に縛られている |
 | --- | --- | --- | --- | --- |
@@ -329,7 +329,7 @@ WHERE active = TRUE;
 | `ControlJob` | 登録済みジョブの状態操作（`PAUSE` / `RESUME` / `KILL JOB`） | `tenant` 指定で単一テナント DML ジョブ、`tenant` 省略で非テナントジョブ（DDL ジョブ・非テナント DML ジョブ・横断 DML ジョブ）を（DDL ジョブは対象名前空間の `ALTER`、DML ジョブは対象権限＋`JOB`、マイグレーション紐付きは `admin` があれば）操作できる | `tenant` 省略の DDL ジョブ（`TENANT KEY` 付き対象を含む。対象名前空間の `ALTER` または `admin`、マイグレーション紐付きは `admin`）および非テナント対象の DML ジョブを操作できる。`tenant = (T, id)` 指定と `TENANT KEY (T)` 横断 DML ジョブ（非 `admin`）は断る | `tenant = (T_jwt, id_jwt)` の単一テナント DML ジョブだけを（対象の DML 権限＋`JOB` 権限、または `admin` があれば）操作できる。別テナントまたは `tenant` 省略は断る |
 | `Consume` | `TENANT KEY` Stream 上の Consumer、または `TENANT KEY` Queue（テナント型 `T`） | `SubscribeInit.tenant` 省略ですべてのテナントのイベントを、指定でその単一テナントのイベントを受け取る | 断る（未処理イベントの有無によらず静的に判定する） | `SubscribeInit.tenant = (T_jwt, id_jwt)` を指定したときだけ（`CONSUME` 権限があれば）その単一テナントのイベントを受け取る。`tenant` 省略または別テナントは断る |
 | `Consume` | グローバル Stream 上の Consumer、グローバル Queue、または Schedule | `SubscribeInit.tenant` 省略で受け取る（`tenant` 指定は `INVALID_REQUEST`） | `SubscribeInit.tenant` 省略で受け取る（`ANY TENANT` は不要） | 断る（Global Shard は単一テナントの外にあるため） |
-| `Extend` | `delivery`（Consumer / Queue / Schedule）または `scheduled`（Stream / Queue） | `TENANT KEY` 対象（テナント型 `T`）およびグローバル対象のリースを（対象権限があれば）延長できる | グローバル対象のリースだけを（対象権限があれば）延長できる。`TENANT KEY` 対象は断る | `tenant = (T_jwt, id_jwt)` の `TENANT KEY` 対象だけを（`delivery` は `CONSUME`、`scheduled` は `EMIT` 権限があれば）延長できる。別テナントまたはグローバル対象は断る |
+| `Extend` | `delivery`（Consumer / Queue / Schedule）または `scheduled`（Stream / Queue） | `TENANT KEY` 対象（テナント型 `T`）およびグローバル対象の期限を（対象権限があれば）延長できる | グローバル対象の期限だけを（対象権限があれば）延長できる。`TENANT KEY` 対象は断る | `tenant = (T_jwt, id_jwt)` の `TENANT KEY` 対象だけを（`delivery` は `CONSUME`、`scheduled` は `EMIT` 権限があれば）延長できる。別テナントまたはグローバル対象は断る |
 | `Control` | クエリ・`Watch`・クラスタ・Consumer・Queue・Schedule・Outbox・Background | 各文の権限（対象の `PAUSE`、`DROP OUTBOX { FROM \| TO } TENANT` ではそのテナント型の `ANY TENANT` と `PURGE`、または `admin`）で実行できる | 各文の権限（対象の `PAUSE` または `admin`。非 `admin` の `DROP OUTBOX { FROM \| TO } TENANT` は断る）で実行できる | 断る |
 | `Clone` | インスタンス全体の物理複製 | `admin` ロールがあれば実行できる | `admin` ロールがあれば実行できる | 断る（インスタンス全体のため） |
 

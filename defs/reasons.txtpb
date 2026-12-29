@@ -270,6 +270,7 @@ metadata_fields {
   reasons: "DIVISION_BY_ZERO"
   reasons: "INVALID_VALUE"
   reasons: "SIZE_LIMIT_EXCEEDED"
+  reasons: "RECEIPT_INVALID"
   values: "SCHEMA"
   values: "TYPE"
   values: "TABLE"
@@ -308,6 +309,7 @@ metadata_fields {
   reasons: "DIVISION_BY_ZERO"
   reasons: "INVALID_VALUE"
   reasons: "SIZE_LIMIT_EXCEEDED"
+  reasons: "RECEIPT_INVALID"
 }
 metadata_fields {
   name: "constraint"

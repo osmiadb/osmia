@@ -187,7 +187,11 @@ func TestSavepointRestoresWritesDeletesReadsSchemaEventsCountersAndAccounts(t *t
 	if err := tx.NameReceipt(rc1); err != nil {
 		t.Fatal(err)
 	}
-	if err := tx.Cancel(rc1); err != nil {
+	rt1, err := commitrequest.NewReceiptTarget(commitrequest.ReceiptObjectStream, qualifiedIdent("public.s"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Cancel(rc1, rt1); err != nil {
 		t.Fatal(err)
 	}
 	mPre := testAutoMark(t, 10, 1)
@@ -277,7 +281,11 @@ func TestSavepointRestoresWritesDeletesReadsSchemaEventsCountersAndAccounts(t *t
 	if err := tx.NameReceipt(rc2); err != nil {
 		t.Fatal(err)
 	}
-	if err := tx.Cancel(rc2); err != nil {
+	rt2, err := commitrequest.NewReceiptTarget(commitrequest.ReceiptObjectStream, qualifiedIdent("public.s"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Cancel(rc2, rt2); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.RaiseOnCommit(mPre, 100, 50); err != nil {
@@ -694,7 +702,11 @@ func TestSavepointDifferentialReplayMatchesDirectRun(t *testing.T) {
 		if err := tx.NameReceipt(rc1); err != nil {
 			t.Fatal(err)
 		}
-		if err := tx.Cancel(rc1); err != nil {
+		rt1, err := commitrequest.NewReceiptTarget(commitrequest.ReceiptObjectStream, qualifiedIdent("public.s"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Cancel(rc1, rt1); err != nil {
 			t.Fatal(err)
 		}
 		tx.Finish(priorFinish)
@@ -798,7 +810,11 @@ func TestSavepointDifferentialReplayMatchesDirectRun(t *testing.T) {
 			if err := tx.NameReceipt(rc2); err != nil {
 				t.Fatal(err)
 			}
-			if err := tx.Cancel(rc2); err != nil {
+			rt2, err := commitrequest.NewReceiptTarget(commitrequest.ReceiptObjectStream, qualifiedIdent("public.s"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.Cancel(rc2, rt2); err != nil {
 				t.Fatal(err)
 			}
 			if err := tx.Settle(commitrequest.ConsumerSettle{Stream: 3, Consumer: 9, Tenant: kt, EventID: [16]byte{6}, SeekEpoch: 1, Token: 1, Action: commitrequest.SettleAck}); err != nil {

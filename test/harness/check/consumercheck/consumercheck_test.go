@@ -1922,11 +1922,14 @@ func TestTheChecksOfTheConsumersReportAnExtendOfAScheduledEventThatFails(t *test
 		record *history.ProbeRecord
 		want   string
 	}{
-		{"scheduled", workload.ExtendProbeRecord(workload.ProbeExtendScheduled, history.OK, ""), ""},
-		{"scheduled invalid", workload.ExtendProbeRecord(workload.ProbeExtendScheduled, history.OK, invalid), "fails with RECEIPT_INVALID, and the step succeeds"},
+		{"scheduled", workload.ExtendProbeRecord(workload.ProbeExtendScheduled, history.OK, "", "", ""), ""},
+		{"scheduled invalid", workload.ExtendProbeRecord(workload.ProbeExtendScheduled, history.OK, invalid, "STREAM", "public."+workload.CapStream), "fails with RECEIPT_INVALID, and the step succeeds"},
 		{"scheduled invalid record", &history.ProbeRecord{Step: workload.ProbeExtendScheduled, Outcome: history.OK, Reason: invalid}, "fails with RECEIPT_INVALID, and the step succeeds"},
-		{"visible at", workload.ExtendProbeRecord(workload.ProbeExtendVisibleAt, history.OK, invalid), ""},
-		{"visible at extended", workload.ExtendProbeRecord(workload.ProbeExtendVisibleAt, history.OK, ""), "and the step fails with RECEIPT_INVALID"},
+		{"visible at", workload.ExtendProbeRecord(workload.ProbeExtendVisibleAt, history.OK, invalid, "STREAM", "public."+workload.CapStream), ""},
+		{"visible at wrong type", workload.ExtendProbeRecord(workload.ProbeExtendVisibleAt, history.OK, invalid, "QUEUE", "public."+workload.CapStream), `the objectType "QUEUE", and the objectName "public.` + workload.CapStream + `"`},
+		{"visible at wrong name", workload.ExtendProbeRecord(workload.ProbeExtendVisibleAt, history.OK, invalid, "STREAM", "public.other"), `the objectType "STREAM", and the objectName "public.other"`},
+		{"visible at missing object", workload.ExtendProbeRecord(workload.ProbeExtendVisibleAt, history.OK, invalid, "", ""), `the objectType "", and the objectName ""`},
+		{"visible at extended", workload.ExtendProbeRecord(workload.ProbeExtendVisibleAt, history.OK, "", "", ""), "and the step fails with RECEIPT_INVALID"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newConsumerHistory(t)
@@ -1962,12 +1965,12 @@ func TestTheChecksOfTheConsumersTakeAProbeOfTheLimitsThatAFaultEnds(t *testing.T
 		)
 	}
 	for _, r := range transient {
-		cases = append(cases, probeCase{"extend " + r, workload.ExtendProbeRecord(workload.ProbeExtendScheduled, history.Fail, r), ""})
+		cases = append(cases, probeCase{"extend " + r, workload.ExtendProbeRecord(workload.ProbeExtendScheduled, history.Fail, r, "", ""), ""})
 	}
 	cases = append(cases,
 		probeCase{"step other", workload.StepProbeRecord(workload.ProbeQueueReclaimAck, history.EndRequestEvent{Outcome: history.Fail, Reason: opt.Some(quota)}), "fails with TENANT_QUOTA_EXCEEDED, and the step succeeds"},
 		probeCase{"fail other", &history.ProbeRecord{Step: workload.ProbeQueueTenantQuota, Want: quota, WantType: "QUEUE", WantName: "public.ev_qcap", Outcome: workload.ProbeOutcome(history.Fail, reasons.BufferFull.Reason(), true), Reason: reasons.BufferFull.Reason()}, "fails with BUFFER_FULL"},
-		probeCase{"extend conflict", workload.ExtendProbeRecord(workload.ProbeExtendScheduled, history.Fail, reasons.TxConflict.Reason()), "fails with TX_CONFLICT, and the step succeeds"},
+		probeCase{"extend conflict", workload.ExtendProbeRecord(workload.ProbeExtendScheduled, history.Fail, reasons.TxConflict.Reason(), "", ""), "fails with TX_CONFLICT, and the step succeeds"},
 	)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

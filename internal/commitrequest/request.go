@@ -387,12 +387,14 @@ const MaxPromotedEvents = 1000
 // StreamCancel deletes the scheduled event of a Stream with the event ID
 // EventID, of the tenant Tenant, or with no tenant when Tenant is NoTenant.
 // When the shard has no such event that is still scheduled, or its receipt
-// has another token than Token, the request fails with RECEIPT_INVALID.
+// has another token than Token, the request fails with RECEIPT_INVALID
+// carrying the objectType and objectName metadata of Target.
 type StreamCancel struct {
 	Stream  logentry.StreamID
 	Tenant  keyspace.Tenant
 	EventID [16]byte
 	Token   uint64
+	Target  ReceiptTarget
 }
 
 // StreamExtend moves the visible_at of the scheduled event of a Stream with
@@ -400,7 +402,8 @@ type StreamCancel struct {
 // Tenant is NoTenant, to the leader time of the entry plus the period of its
 // VISIBLE AFTER. When the shard has no such event that is still scheduled,
 // its receipt has another token than Token, or the event has no period
-// because it came from VISIBLE AT, the request fails with RECEIPT_INVALID.
+// because it came from VISIBLE AT, the request fails with RECEIPT_INVALID
+// carrying the objectType and objectName metadata of Target.
 // When the new visible_at is after LatestMicros, the end of the range of
 // TIMESTAMP, it fails with VALUE_OUT_OF_RANGE.
 type StreamExtend struct {
@@ -409,6 +412,7 @@ type StreamExtend struct {
 	EventID      [16]byte
 	Token        uint64
 	LatestMicros ids.EpochMicros
+	Target       ReceiptTarget
 }
 
 // ConsumerDeliver delivers at most Max events of the Consumer Consumer of
@@ -457,7 +461,7 @@ const (
 // to the Consumer Consumer of the Stream Stream: the delivery that the
 // receipt with SeekEpoch and Token names. When that delivery is not in
 // progress at the leader time of the entry, the request fails with
-// RECEIPT_INVALID.
+// RECEIPT_INVALID carrying the objectType and objectName metadata of Target.
 // When the new deadline of a SettleExtend is after LatestMicros, the end of
 // the range of TIMESTAMP, it fails with VALUE_OUT_OF_RANGE.
 type ConsumerSettle struct {
@@ -478,6 +482,7 @@ type ConsumerSettle struct {
 	// LatestMicros is the latest deadline of a SettleExtend, in
 	// microseconds since the Unix epoch.
 	LatestMicros ids.EpochMicros
+	Target       ReceiptTarget
 }
 
 // MaxNakDelayMicros is the longest delay of a NAK or a DEFER, and

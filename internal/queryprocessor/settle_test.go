@@ -116,54 +116,49 @@ func TestASettlementChecksItsPartsAndItsReceiptAtTheCommit(t *testing.T) {
 		name string
 		tn   tenant.Key
 		st   Step
-		// want is the reason of the failure, at the statement when
-		// atStep, and at the commit otherwise.
-		want   reasons.Error
-		atStep bool
+		// want is the reason of the failure, with metadata meta.
+		want reasons.Error
+		meta map[string]string
 	}{
-		{"an ACK of NULL", tenant.Key{}, step("ACK ON w NULL"), reasons.InvalidValue, true},
-		{"a NAK of a NULL parameter", tenant.Key{}, step("NAK ON w $p1", types.Null()), reasons.InvalidValue, true},
-		{"an ACK of a string that is no receipt", tenant.Key{}, step("ACK ON w 'r'"), reasons.ReceiptInvalid, true},
-		{"an ACK of an empty string", tenant.Key{}, step("ACK ON w ''"), reasons.ReceiptInvalid, true},
-		{"an ACK of the receipt of a scheduled event", tenant.Key{}, step("ACK ON w $p1", str(scheduled)), reasons.ReceiptInvalid, true},
-		{"an ACK of a receipt of a scheduled event that names the Consumer", tenant.Key{}, step("ACK ON w $p1", str(receiptOfKind(t, streamkey.ReceiptScheduled, w, tenant.Key{}))), reasons.ReceiptInvalid, true},
-		{"a CANCEL of the receipt of a delivery", tenant.Key{}, step("CANCEL ON s RECEIPT $p1", str(none)), reasons.ReceiptInvalid, true},
-		{"an ACK of a delivery of another Consumer", tenant.Key{}, step("ACK ON w $p1", str(ofNoConsumer)), reasons.ReceiptInvalid, true},
-		{"a DEFER with a NULL DELAY", tenant.Key{}, step("DEFER ON w $p1 DELAY NULL", str(none)), reasons.InvalidValue, true},
-		{"a DEFER with a DELAY of 24 hours and 1 microsecond", tenant.Key{}, step("DEFER ON w $p1 DELAY $p2", str(none), iv(day+1)), reasons.InvalidValue, true},
-		{"a DEFER with a REASON of 1025 bytes", tenant.Key{}, step("DEFER ON w $p1 DELAY $p2 REASON $p3", str(none), iv(0), str(strings.Repeat("r", 1025))), reasons.InvalidValue, true},
-		{"a NAK with a bad DELAY of a string that is no receipt", tenant.Key{}, step("NAK ON w 'r' DELAY $p1", iv(-1)), reasons.InvalidValue, true},
-		{"a DEFER with a NULL DELAY of a NULL receipt", tenant.Key{}, step("DEFER ON w NULL DELAY NULL"), reasons.InvalidValue, true},
-		{"an ACK of an event of a tenant with no tenant ID", tenant.Key{}, step("ACK ON w $p1", str(ofAcme)), reasons.TenantMismatch, true},
-		{"an ACK of an event with no tenant with a tenant ID", acme, step("ACK ON tw $p1", str(twNone)), reasons.TenantMismatch, true},
-		{"an ACK of an event of another tenant", acme, step("ACK ON tw $p1", str(ofOther)), reasons.TenantMismatch, true},
-		{"an ACK of an event of the same tenant ID of another tenant type", acme, step("ACK ON tw $p1", str(ofAcmeOfOtherType)), reasons.TenantMismatch, true},
-		{"a CANCEL of a scheduled event of the same tenant ID of another tenant type", acme, step("CANCEL ON ts RECEIPT $p1", str(receiptOfKind(t, streamkey.ReceiptScheduled, 1, acmeOfOtherType))), reasons.TenantMismatch, true},
-		{"an ACK on a target with no tenant with a tenant ID", acme, step("ACK ON w $p1", str(none)), reasons.InvalidRequest, true},
-		{"an ACK on a target with TENANT KEY with no tenant ID", tenant.Key{}, step("ACK ON tw $p1", str(twNone)), reasons.InvalidRequest, true},
-		{"a NAK with a DELAY of -1 microsecond", tenant.Key{}, step("NAK ON w $p1 DELAY $p2", str(none), iv(-1)), reasons.InvalidValue, true},
-		{"a NAK with a DELAY of 24 hours and 1 microsecond", tenant.Key{}, step("NAK ON w $p1 DELAY $p2", str(none), iv(day+1)), reasons.InvalidValue, true},
-		{"a TERM with a REASON of 1025 bytes", tenant.Key{}, step("TERM ON w $p1 REASON $p2", str(none), str(strings.Repeat("r", 1025))), reasons.InvalidValue, true},
-		{"a NAK with a REASON of 1025 bytes", tenant.Key{}, step("NAK ON w $p1 REASON $p2", str(none), str(strings.Repeat("r", 1025))), reasons.InvalidValue, true},
-		{"an ACK", tenant.Key{}, step("ACK ON w $p1", str(none)), reasons.ReceiptInvalid, false},
-		{"an ACK with the tenant of the receipt", acme, step("ACK ON tw $p1", str(twAcme)), reasons.ReceiptInvalid, false},
-		{"a NAK with a DELAY of 0", tenant.Key{}, step("NAK ON w $p1 DELAY $p2", str(none), iv(0)), reasons.ReceiptInvalid, false},
-		{"a NAK with a DELAY of 24 hours", tenant.Key{}, step("NAK ON w $p1 DELAY $p2", str(none), iv(day)), reasons.ReceiptInvalid, false},
-		{"a NAK with a NULL DELAY and REASON", tenant.Key{}, step("NAK ON w $p1 DELAY NULL REASON NULL", str(none)), reasons.ReceiptInvalid, false},
-		{"a DEFER with a DELAY of 24 hours", tenant.Key{}, step("DEFER ON w $p1 DELAY $p2 REASON NULL", str(none), iv(day)), reasons.ReceiptInvalid, false},
-		{"a TERM with a REASON of 1024 bytes", tenant.Key{}, step("TERM ON w $p1 REASON $p2", str(none), str(strings.Repeat("r", 1024))), reasons.ReceiptInvalid, false},
-		{"an ACK of a subquery", tenant.Key{}, step("ACK ON w (SELECT CAST($p1 AS STRING))", str(none)), reasons.ReceiptInvalid, false},
+		{"an ACK of NULL", tenant.Key{}, step("ACK ON w NULL"), reasons.InvalidValue, map[string]string{"stepIndex": "1"}},
+		{"a NAK of a NULL parameter", tenant.Key{}, step("NAK ON w $p1", types.Null()), reasons.InvalidValue, map[string]string{"stepIndex": "1"}},
+		{"an ACK of a string that is no receipt", tenant.Key{}, step("ACK ON w 'r'"), reasons.ReceiptInvalid, map[string]string{"stepIndex": "1", "objectType": "CONSUMER", "objectName": "public.w"}},
+		{"an ACK of an empty string", tenant.Key{}, step("ACK ON w ''"), reasons.ReceiptInvalid, map[string]string{"stepIndex": "1", "objectType": "CONSUMER", "objectName": "public.w"}},
+		{"an ACK of the receipt of a scheduled event", tenant.Key{}, step("ACK ON w $p1", str(scheduled)), reasons.ReceiptInvalid, map[string]string{"stepIndex": "1", "objectType": "CONSUMER", "objectName": "public.w"}},
+		{"an ACK of a receipt of a scheduled event that names the Consumer", tenant.Key{}, step("ACK ON w $p1", str(receiptOfKind(t, streamkey.ReceiptScheduled, w, tenant.Key{}))), reasons.ReceiptInvalid, map[string]string{"stepIndex": "1", "objectType": "CONSUMER", "objectName": "public.w"}},
+		{"a CANCEL of the receipt of a delivery", tenant.Key{}, step("CANCEL ON s RECEIPT $p1", str(none)), reasons.ReceiptInvalid, map[string]string{"stepIndex": "1", "objectType": "STREAM", "objectName": "public.s"}},
+		{"an ACK of a delivery of another Consumer", tenant.Key{}, step("ACK ON w $p1", str(ofNoConsumer)), reasons.ReceiptInvalid, map[string]string{"stepIndex": "1", "objectType": "CONSUMER", "objectName": "public.w"}},
+		{"a DEFER with a NULL DELAY", tenant.Key{}, step("DEFER ON w $p1 DELAY NULL", str(none)), reasons.InvalidValue, map[string]string{"stepIndex": "1"}},
+		{"a DEFER with a DELAY of 24 hours and 1 microsecond", tenant.Key{}, step("DEFER ON w $p1 DELAY $p2", str(none), iv(day+1)), reasons.InvalidValue, map[string]string{"stepIndex": "1"}},
+		{"a DEFER with a REASON of 1025 bytes", tenant.Key{}, step("DEFER ON w $p1 DELAY $p2 REASON $p3", str(none), iv(0), str(strings.Repeat("r", 1025))), reasons.InvalidValue, map[string]string{"stepIndex": "1"}},
+		{"a NAK with a bad DELAY of a string that is no receipt", tenant.Key{}, step("NAK ON w 'r' DELAY $p1", iv(-1)), reasons.InvalidValue, map[string]string{"stepIndex": "1"}},
+		{"a DEFER with a NULL DELAY of a NULL receipt", tenant.Key{}, step("DEFER ON w NULL DELAY NULL"), reasons.InvalidValue, map[string]string{"stepIndex": "1"}},
+		{"an ACK of an event of a tenant with no tenant ID", tenant.Key{}, step("ACK ON w $p1", str(ofAcme)), reasons.TenantMismatch, map[string]string{"stepIndex": "1"}},
+		{"an ACK of an event with no tenant with a tenant ID", acme, step("ACK ON tw $p1", str(twNone)), reasons.TenantMismatch, map[string]string{"stepIndex": "1"}},
+		{"an ACK of an event of another tenant", acme, step("ACK ON tw $p1", str(ofOther)), reasons.TenantMismatch, map[string]string{"stepIndex": "1"}},
+		{"an ACK of an event of the same tenant ID of another tenant type", acme, step("ACK ON tw $p1", str(ofAcmeOfOtherType)), reasons.TenantMismatch, map[string]string{"stepIndex": "1"}},
+		{"a CANCEL of a scheduled event of the same tenant ID of another tenant type", acme, step("CANCEL ON ts RECEIPT $p1", str(receiptOfKind(t, streamkey.ReceiptScheduled, 1, acmeOfOtherType))), reasons.TenantMismatch, map[string]string{"stepIndex": "1"}},
+		{"an ACK on a target with no tenant with a tenant ID", acme, step("ACK ON w $p1", str(none)), reasons.InvalidRequest, map[string]string{"stepIndex": "1"}},
+		{"an ACK on a target with TENANT KEY with no tenant ID", tenant.Key{}, step("ACK ON tw $p1", str(twNone)), reasons.InvalidRequest, map[string]string{"stepIndex": "1"}},
+		{"a NAK with a DELAY of -1 microsecond", tenant.Key{}, step("NAK ON w $p1 DELAY $p2", str(none), iv(-1)), reasons.InvalidValue, map[string]string{"stepIndex": "1"}},
+		{"a NAK with a DELAY of 24 hours and 1 microsecond", tenant.Key{}, step("NAK ON w $p1 DELAY $p2", str(none), iv(day+1)), reasons.InvalidValue, map[string]string{"stepIndex": "1"}},
+		{"a TERM with a REASON of 1025 bytes", tenant.Key{}, step("TERM ON w $p1 REASON $p2", str(none), str(strings.Repeat("r", 1025))), reasons.InvalidValue, map[string]string{"stepIndex": "1"}},
+		{"a NAK with a REASON of 1025 bytes", tenant.Key{}, step("NAK ON w $p1 REASON $p2", str(none), str(strings.Repeat("r", 1025))), reasons.InvalidValue, map[string]string{"stepIndex": "1"}},
+		{"an ACK", tenant.Key{}, step("ACK ON w $p1", str(none)), reasons.ReceiptInvalid, map[string]string{"objectType": "CONSUMER", "objectName": "public.w"}},
+		{"an ACK with the tenant of the receipt", acme, step("ACK ON tw $p1", str(twAcme)), reasons.ReceiptInvalid, map[string]string{"objectType": "CONSUMER", "objectName": "public.tw"}},
+		{"a NAK with a DELAY of 0", tenant.Key{}, step("NAK ON w $p1 DELAY $p2", str(none), iv(0)), reasons.ReceiptInvalid, map[string]string{"objectType": "CONSUMER", "objectName": "public.w"}},
+		{"a NAK with a DELAY of 24 hours", tenant.Key{}, step("NAK ON w $p1 DELAY $p2", str(none), iv(day)), reasons.ReceiptInvalid, map[string]string{"objectType": "CONSUMER", "objectName": "public.w"}},
+		{"a NAK with a NULL DELAY and REASON", tenant.Key{}, step("NAK ON w $p1 DELAY NULL REASON NULL", str(none)), reasons.ReceiptInvalid, map[string]string{"objectType": "CONSUMER", "objectName": "public.w"}},
+		{"a DEFER with a DELAY of 24 hours", tenant.Key{}, step("DEFER ON w $p1 DELAY $p2 REASON NULL", str(none), iv(day)), reasons.ReceiptInvalid, map[string]string{"objectType": "CONSUMER", "objectName": "public.w"}},
+		{"a TERM with a REASON of 1024 bytes", tenant.Key{}, step("TERM ON w $p1 REASON $p2", str(none), str(strings.Repeat("r", 1024))), reasons.ReceiptInvalid, map[string]string{"objectType": "CONSUMER", "objectName": "public.w"}},
+		{"an ACK of a subquery", tenant.Key{}, step("ACK ON w (SELECT CAST($p1 AS STRING))", str(none)), reasons.ReceiptInvalid, map[string]string{"objectType": "CONSUMER", "objectName": "public.w"}},
 	} {
 		write := step("INSERT INTO rows (id) VALUES (1)")
 		if _, ok := c.tn.Get(); ok {
 			write = step("INSERT INTO notes (body) VALUES ('x')")
 		}
 		_, err := executeTx(l, t.Context(), c.tn, []Step{write, c.st}, nil, nil)
-		meta := map[string]string{}
-		if c.atStep {
-			meta["stepIndex"] = "1"
-		}
-		wantFailure(t, c.name, err, c.want, meta)
+		wantFailure(t, c.name, err, c.want, c.meta)
 		if n := rowCount(t, l); n != 0 {
 			t.Fatalf("after %s, the table has %d rows, want none", c.name, n)
 		}

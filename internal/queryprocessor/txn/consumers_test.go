@@ -54,7 +54,11 @@ func TestTheSettlementsOfATransaction(t *testing.T) {
 	if err := tx.Settle(ack); err != nil {
 		t.Fatal(err)
 	}
-	if err := tx.Cancel(cancel); err != nil {
+	target, err := commitrequest.NewReceiptTarget(commitrequest.ReceiptObjectStream, qualifiedIdent("public.s"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Cancel(cancel, target); err != nil {
 		t.Fatal(err)
 	}
 	term := ack
@@ -78,7 +82,7 @@ func TestTheSettlementsOfATransaction(t *testing.T) {
 	want := []commitrequest.StreamOp{
 		commitrequest.StreamEmit{Stream: 3, Name: qualifiedIdent("public.s"), Event: logentry.StreamEvent{CausedBy: [][16]byte{{1}}}},
 		ack,
-		commitrequest.StreamCancel{Stream: 3, Tenant: keyspace.ForTenant(ids.TenantTypeID(typestest.TenantTypeID), "acme"), EventID: [16]byte{1}, Token: 5},
+		commitrequest.StreamCancel{Stream: 3, Tenant: keyspace.ForTenant(ids.TenantTypeID(typestest.TenantTypeID), "acme"), EventID: [16]byte{1}, Token: 5, Target: target},
 		term,
 		epoch,
 	}

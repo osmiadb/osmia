@@ -2,13 +2,16 @@ package node
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -176,6 +179,21 @@ func TestTheSettlementOfATickWakesTheFiringThatWaitsForRoom(t *testing.T) {
 		if err := settleSQL(t, n, "ACK ON full $p1", d.Receipt, tenant.Key{}); err != nil {
 			t.Fatal(err)
 		}
+		assertScheduleReceiptInvalid := func(what string, err error) {
+			t.Helper()
+			de, ok := errors.AsType[*dberr.Error](err)
+			if !ok || de.Reason() != reasons.ReceiptInvalid {
+				t.Fatalf("%s = %v, want RECEIPT_INVALID", what, err)
+			}
+			if got, has := de.Value(reasons.MetadataObjectType); !has || got != "SCHEDULE" {
+				t.Errorf("%s objectType = (%q, %v), want (\"SCHEDULE\", true)", what, got, has)
+			}
+			if got, has := de.Value(reasons.MetadataObjectName); !has || got != "public.full" {
+				t.Errorf("%s objectName = (%q, %v), want (\"public.full\", true)", what, got, has)
+			}
+		}
+		assertScheduleReceiptInvalid("second ACK ON full", settleSQL(t, n, "ACK ON full $p1", d.Receipt, tenant.Key{}))
+		assertScheduleReceiptInvalid("stale Extend on full", n.Delivery().Extend(t.Context(), delivery.Extension{Kind: delivery.DeliveryExtension, Target: "full", Receipt: d.Receipt}, 0, internalcap.MintLoopbackExtend()))
 		n.o.Executor.RunUntilQuiet()
 		ticks := mustTicks(t, n.leader, "full")
 		if last := ticks[len(ticks)-1]; last.trigger != "cron" || !last.scheduledAt.Equal(first.Add(5*time.Minute)) {

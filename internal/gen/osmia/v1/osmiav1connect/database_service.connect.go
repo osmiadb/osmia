@@ -153,7 +153,7 @@ type DatabaseServiceClient interface {
 	Transaction(context.Context) (DatabaseServiceTransactionClientStream, error)
 	// Consumer subscription. Delivery is a pull with credits, and it has backpressure.
 	Consume(context.Context) (DatabaseServiceConsumeClientStream, error)
-	// Lease extension outside a transaction. It extends one lease of one partition: a delivery or a scheduled event.
+	// Deadline extension outside a transaction. It extends one deadline of one partition: a delivery or a scheduled event.
 	Extend(context.Context, *v1.ExtendRequest) (*v1.ExtendResponse, error)
 	// Statement for operational control. It is not a transaction. It sends exactly one statement.
 	Control(context.Context, *v1.ControlRequest) (*v1.ControlResponse, error)
@@ -322,7 +322,7 @@ type DatabaseServiceHandler interface {
 	Transaction(context.Context, DatabaseServiceTransactionServerStream) error
 	// Consumer subscription. Delivery is a pull with credits, and it has backpressure.
 	Consume(context.Context, DatabaseServiceConsumeServerStream) error
-	// Lease extension outside a transaction. It extends one lease of one partition: a delivery or a scheduled event.
+	// Deadline extension outside a transaction. It extends one deadline of one partition: a delivery or a scheduled event.
 	Extend(context.Context, *v1.ExtendRequest) (*v1.ExtendResponse, error)
 	// Statement for operational control. It is not a transaction. It sends exactly one statement.
 	Control(context.Context, *v1.ControlRequest) (*v1.ControlResponse, error)

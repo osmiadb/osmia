@@ -85,6 +85,7 @@ func (r *chunkStateRead) LSN() logentry.LSN { return r.at }
 func (r *chunkStateRead) Get(key []byte) (opt.Val[[]byte], error) {
 	cs := r.cs
 	cs.reads = append(cs.reads, chunkRead{key: string(key), from: r.from})
+	cs.stateEntries++
 	return valueAt(cs.chunks, key), nil
 }
 
@@ -98,6 +99,7 @@ func (r *chunkStateRead) Scan(lower, upper []byte, limit int) ([]commitrequest.K
 	for ; i < len(cs.keys) && cs.keys[i] < string(upper) && len(out) < limit; i++ {
 		out = append(out, commitrequest.KeyValue{Key: []byte(cs.keys[i]), Value: bytes.Clone(cs.chunks[cs.keys[i]])})
 	}
+	cs.stateEntries += 1 + len(out)
 	return out, nil
 }
 
@@ -111,6 +113,14 @@ func (cs *chunkStore) viewCount() int {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	return cs.views
+}
+
+// stateEntryCount returns the number of state entries read through readState
+// (1 per Get, and 1 plus the returned entries per Scan).
+func (cs *chunkStore) stateEntryCount() int {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	return cs.stateEntries
 }
 
 // streamEnv is an Adjudicator over a journal and a state in memory.

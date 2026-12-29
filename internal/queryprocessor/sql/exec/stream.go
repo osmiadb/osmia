@@ -854,14 +854,8 @@ func useTarget(tx SchemaUseRecorder, t bind.EventTarget) {
 	tx.UseStream(t.ID, t.Schema, t.Object, t.NameIdent)
 }
 
-// cancelReceipt gives tx the deletion of the scheduled event of the Stream
-// or the Queue t that the receipt s names, at the commit, where the
-// Adjudicator checks that the event is still scheduled. So it reads no key
-// of the event. A string that is not the receipt of a scheduled event of t
-// fails with RECEIPT_INVALID, the receipt of an event of another tenant
-// than txTenant with TENANT_MISMATCH, as receiptTenant says, and a
-// receipt that a statement of the transaction named before, whatever its
-// kind, with INVALID_REQUEST.
+// receiptTargetOf builds the ReceiptTarget metadata carrier for the event
+// target t.
 func receiptTargetOf(t bind.EventTarget) (commitrequest.ReceiptTarget, error) {
 	rk, ok := t.Kind.ReceiptKind()
 	if !ok {
@@ -874,6 +868,14 @@ func receiptTargetOf(t bind.EventTarget) (commitrequest.ReceiptTarget, error) {
 	return rt, nil
 }
 
+// cancelReceipt gives tx the deletion of the scheduled event of the Stream
+// or the Queue t that the receipt s names, at the commit, where the
+// Adjudicator checks that the event is still scheduled. So it reads no key
+// of the event. A string that is not the receipt of a scheduled event of t
+// fails with RECEIPT_INVALID, the receipt of an event of another tenant
+// than txTenant with TENANT_MISMATCH, as receiptTenant says, and a
+// receipt that a statement of the transaction named before, whatever its
+// kind, with INVALID_REQUEST.
 func cancelReceipt(tx StreamStager, txTenant tenant.Key, t bind.EventTarget, s string) error {
 	target, err := receiptTargetOf(t)
 	if err != nil {

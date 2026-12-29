@@ -593,6 +593,8 @@ type errorInfo struct {
 	matchedCount opt.Val[uint64]
 	changedCount opt.Val[uint64]
 	stepIndex    opt.Val[uint32]
+	objectType   string
+	objectName   string
 }
 
 func parseCanonicalUint64(raw, key string) (uint64, error) {
@@ -635,6 +637,8 @@ func errorInfoOf(ce *connect.Error) (errorInfo, error) {
 		if lim, ok := md[reasons.MetadataLimit.Name()]; ok {
 			out.limit = lim
 		}
+		out.objectType = md[reasons.MetadataObjectType.Name()]
+		out.objectName = md[reasons.MetadataObjectName.Name()]
 		if raw, ok := md[reasons.MetadataMatchedCount.Name()]; ok {
 			v, err := parseCanonicalUint64(raw, reasons.MetadataMatchedCount.Name())
 			if err != nil {

@@ -64,7 +64,7 @@ func TestWorkBaselineConsumerDeliver(t *testing.T) {
 
 func TestWorkBaselineStaleAck(t *testing.T) {
 	sizes := workmeter.Sizes{Small: 10, Large: 100}
-	workmeter.Check(t, "stale ACK state views", sizes, workmeter.Flat{Slack: 2}, func(n int) uint64 {
+	workmeter.Check(t, "stale ACK state read entries", sizes, workmeter.Flat{Slack: 2}, func(n int) uint64 {
 		e, c := setupDeliverBaseline(t, n, false)
 		ds := e.deliver(t, c, n)
 		if len(ds) != n {
@@ -73,11 +73,17 @@ func TestWorkBaselineStaleAck(t *testing.T) {
 		if err := e.settle(t, c, ds[0], commitrequest.SettleAck, 0, false); err != nil {
 			t.Fatalf("first ACK: %v", err)
 		}
+		e.dropStreamCache()
 		views := e.cs.viewCount()
+		entries := e.cs.stateEntryCount()
 		err := e.settle(t, c, ds[0], commitrequest.SettleAck, 0, false)
 		assertReceiptInvalidTarget(t, "stale ACK", err, "CONSUMER", fmt.Sprintf("public.c%d", c.ID))
 		gotViews := uint64(e.cs.viewCount() - views)
-		t.Logf("stale ACK n=%d: views=%d", n, gotViews)
-		return gotViews
+		gotEntries := uint64(e.cs.stateEntryCount() - entries)
+		if gotViews == 0 || gotEntries == 0 {
+			t.Fatalf("stale ACK n=%d ran warm: views=%d entries=%d, want both > 0", n, gotViews, gotEntries)
+		}
+		t.Logf("stale ACK n=%d: views=%d entries=%d", n, gotViews, gotEntries)
+		return gotEntries
 	})
 }

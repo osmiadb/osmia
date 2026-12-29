@@ -1141,9 +1141,17 @@ func (cw *consumerWorker) probeExtend(ctx context.Context, tn string) (bool, err
 			if err != nil {
 				return false, err
 			}
+			var objType, objName string
+			if ce, ok := errors.AsType[*connect.Error](sendErr); ok && ce.IsRemote() {
+				info, ierr := errorInfoOf(ce)
+				if ierr != nil {
+					return false, ierr
+				}
+				objType, objName = info.objectType, info.objectName
+			}
 			rec := &history.SettleRecord{Invoked: cw.rec.position(), Actions: []history.Settlement{s}, Outcome: o, Reasons: []string{reason}}
 			cw.rec.consume(history.ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: history.ConsumeSettle, Consumer: workload.CapStream, Settle: rec})
-			pr := workload.ExtendProbeRecord(vis.step, o, reason)
+			pr := workload.ExtendProbeRecord(vis.step, o, reason, objType, objName)
 			cw.rec.consume(history.ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: history.ConsumeProbe, Consumer: workload.CapStream, Probe: pr})
 			if pr.Outcome == history.Unknown {
 				return false, nil

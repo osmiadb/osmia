@@ -1121,14 +1121,16 @@ const AutoIncrementsSQL = "SELECT table_name, column_name, tenant_type, tenant, 
 
 // ExtendProbeRecord returns the record of the step step of the probes of
 // the limits, an Extend of a scheduled event, which settlementOutcome gives
-// the outcome o and the reason reason. An Extend that the server answers
-// with a reason, such as RECEIPT_INVALID, fails: the step of an event with
-// VISIBLE AT fails so, and the step of an event with VISIBLE AFTER
-// succeeds.
-func ExtendProbeRecord(step string, o history.Outcome, reason string) *history.ProbeRecord {
-	pr := &history.ProbeRecord{Step: step, Outcome: ProbeOutcome(o, reason, false), Reason: reason}
+// the outcome o and the reason reason, with the error metadata objectType and
+// objectName. An Extend that the server answers with a reason, such as
+// RECEIPT_INVALID, fails: the step of an event with VISIBLE AT fails so on
+// STREAM public.ev_scap, and the step of an event with VISIBLE AFTER succeeds.
+func ExtendProbeRecord(step string, o history.Outcome, reason, objectType, objectName string) *history.ProbeRecord {
+	pr := &history.ProbeRecord{Step: step, Outcome: ProbeOutcome(o, reason, false), Reason: reason, ObjectType: objectType, ObjectName: objectName}
 	if step == ProbeExtendVisibleAt {
 		pr.Want = reasons.ReceiptInvalid.Reason()
+		pr.WantType = "STREAM"
+		pr.WantName = "public." + CapStream
 	}
 	if pr.Outcome == history.OK && reason != "" {
 		pr.Outcome = history.Fail

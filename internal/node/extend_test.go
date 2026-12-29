@@ -291,7 +291,7 @@ func TestAWorkerWithNoTenantGetsTheEventsOfEveryTenant(t *testing.T) {
 // refuses a VISIBLE AT event. CANCEL ON the Queue deletes a scheduled event
 // by its receipt and by its name, and DEFER ON the Queue delivers the event again without a new delivery in
 // its count.
-func TestTheLeasesOfAQueue(t *testing.T) {
+func TestTheDeadlinesOfAQueue(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := streamNode(t, clock.NewVirtual(clock.Real{}), nil)
 		registerTestTenantType(t, n)

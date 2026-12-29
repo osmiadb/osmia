@@ -147,6 +147,11 @@ func Claim(ctx context.Context, cfg ClaimConfig) (id ids.DatabaseHistory, retErr
 		}
 	}()
 
+	// The record and the claim must not reach a directory that the server
+	// refuses to open.
+	if err := CheckDataDirReady(cfg.FS, cfg.Dir); err != nil {
+		return ids.DatabaseHistory{}, err
+	}
 	if cfg.RequireNoDatabase {
 		if _, err := cfg.FS.Stat(filepath.Join(cfg.Dir, walDirName)); err == nil {
 			return ids.DatabaseHistory{}, &DirInUseError{Dir: cfg.Dir}

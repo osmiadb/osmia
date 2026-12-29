@@ -312,3 +312,25 @@ func TestBootWithBackupURLStopsTheProcessOnACorruptRecord(t *testing.T) {
 		t.Fatalf("boot.Run = %v with exit codes %v, want ErrDataCorrupted and [1]", err, *codes)
 	}
 }
+
+func TestBootWithBackupURLRefusesAnUnfinishedRestoreBeforeClaiming(t *testing.T) {
+	dir, bdir := t.TempDir(), t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "lost+found"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".osmia-restore-in-progress"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d, _ := bootDeps(dir, "file://"+bdir, nil)
+	err := Run(t.Context(), d)
+	if _, ok := errors.AsType[*server.StartupError](err); !ok || !strings.Contains(err.Error(), "did not finish; run it again") {
+		t.Fatalf("boot.Run = %v, want *server.StartupError of the unfinished restore", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("data directory after the refusal = %v (err=%v), want only the mark and lost+found", entries, err)
+	}
+	if entries, err := os.ReadDir(bdir); err != nil || len(entries) != 0 {
+		t.Fatalf("destination after the refusal = %v (err=%v), want empty", entries, err)
+	}
+}

@@ -104,7 +104,9 @@
 //     performs read-only destination checks first, and then creates and locks
 //     the directory. Only the holder of the lock removes a directory that it
 //     created, so a claim that cannot take the lock removes nothing. Under the
-//     lock, Claim refuses with DirInUseError when RequireNoDatabase is set and wal/ exists,
+//     lock, Claim refuses a directory whose restore or clone did not finish
+//     (CheckDataDirReady), before it writes anything there or at the
+//     destination, refuses with DirInUseError when RequireNoDatabase is set and wal/ exists,
 //     removes any stale backup-state.tmp, refuses a record that names an earlier
 //     database, reads log/1, the legacy marker, and one bounded ListPage over
 //     log/0000000000 after log/1, probes conditional create before writing

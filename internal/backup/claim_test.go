@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/backup/internal/ledger"
+	"github.com/osmiadb/osmia/internal/backup/internal/newdir"
 	"github.com/osmiadb/osmia/internal/backup/objstore"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
@@ -977,6 +978,47 @@ func TestClaimRemovesStaleTempFileOnRefusal(t *testing.T) {
 		t.Fatalf("Remove with stale .tmp: %v", err)
 	}
 	assertDirNames(t, vfs.OS{}, dir)
+}
+
+func TestClaimDirectoryOfMountedVolume(t *testing.T) {
+	claim := func(mem objstore.Store, dir string) error {
+		_, err := Claim(t.Context(), ClaimConfig{
+			Store: mem, URL: "mem://dest", Records: newClaimRecords(vfs.OS{}, dir),
+			FS: vfs.OS{}, Dir: dir, Clock: clock.Real{},
+		})
+		return err
+	}
+	mounted := func() string {
+		dir := t.TempDir()
+		if err := os.Mkdir(filepath.Join(dir, "lost+found"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	t.Run("lost_found_is_claimed_and_kept", func(t *testing.T) {
+		dir := mounted()
+		if err := claim(objstore.NewMem(), dir); err != nil {
+			t.Fatalf("Claim: %v", err)
+		}
+		assertDirNames(t, vfs.OS{}, dir, "lost+found", RecordFile)
+	})
+
+	t.Run("unfinished_restore_is_refused_before_any_write", func(t *testing.T) {
+		mem := objstore.NewMem()
+		dir := mounted()
+		if err := os.WriteFile(filepath.Join(dir, newdir.MarkFileName), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		err := claim(mem, dir)
+		if _, ok := errors.AsType[*newdir.IncompleteError](err); !ok {
+			t.Fatalf("Claim = %v, want *newdir.IncompleteError", err)
+		}
+		assertDirNames(t, vfs.OS{}, dir, "lost+found", newdir.MarkFileName)
+		if _, err := mem.Get(t.Context(), backupfmt.FirstItemKey()); !errors.Is(err, objstore.ErrNotFound) {
+			t.Fatalf("Get of the first item after the refusal = %v, want ErrNotFound", err)
+		}
+	})
 }
 
 func TestOpenStartRefusalNamesTheNewestDestinationURL(t *testing.T) {

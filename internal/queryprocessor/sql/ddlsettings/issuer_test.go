@@ -20,9 +20,9 @@ func checkIssuerSQL(t *testing.T, sql string) (map[string]Value, error) {
 	}
 	switch s := parsed.Statement.(type) {
 	case *syntax.CreateTokenIssuer:
-		return CheckTokenIssuer(Create, s.Settings)
+		return CheckTokenIssuer(Create, s.Settings, s.SettingsForm)
 	case *syntax.AlterTokenIssuer:
-		return CheckTokenIssuer(Alter, s.Settings)
+		return CheckTokenIssuer(Alter, s.Settings, s.SettingsForm)
 	default:
 		t.Fatalf("unexpected statement %T for %q", s, sql)
 		return nil, nil
@@ -30,7 +30,7 @@ func checkIssuerSQL(t *testing.T, sql string) (map[string]Value, error) {
 }
 
 func TestCheckTokenIssuerSettingsAndStringArray(t *testing.T) {
-	vals, err := checkIssuerSQL(t, `CREATE TOKEN ISSUER corp FOR 'https://auth.example.com' WITH (
+	vals, err := checkIssuerSQL(t, `CREATE TOKEN ISSUER corp FOR 'https://auth.example.com' SET
 		jwks_url = 'https://auth.example.com/.well-known/jwks.json',
 		audience = 'osmia-portal',
 		roles = ARRAY['portal_member', 'portal_viewer'],
@@ -38,7 +38,7 @@ func TestCheckTokenIssuerSettingsAndStringArray(t *testing.T) {
 		role_claim = 'osmia.roles',
 		tenant_type = 'billing.workspace_id',
 		tenant_claim = 'workspace_id'
-	)`)
+	`)
 	if err != nil {
 		t.Fatalf("valid full CREATE: %v", err)
 	}
@@ -55,11 +55,11 @@ func TestCheckTokenIssuerSettingsAndStringArray(t *testing.T) {
 	}
 
 	// Minimal CREATE fills optional defaults to Null.
-	vals, err = checkIssuerSQL(t, `CREATE TOKEN ISSUER corp FOR 'https://auth.example.com' WITH (
+	vals, err = checkIssuerSQL(t, `CREATE TOKEN ISSUER corp FOR 'https://auth.example.com' SET
 		jwks_url = 'http://localhost:8080/jwks',
 		audience = 'aud',
 		roles = ARRAY['app']
-	)`)
+	`)
 	if err != nil {
 		t.Fatalf("minimal CREATE: %v", err)
 	}
@@ -72,13 +72,13 @@ func TestCheckTokenIssuerSettingsAndStringArray(t *testing.T) {
 	// Loopback HTTP variants and max-length subject succeed.
 	maxSub := strings.Repeat("s", authz.SubjectMaxBytes)
 	for _, u := range []string{"http://127.0.0.1:9000/jwks", "http://[::1]:9000/jwks"} {
-		if _, err := checkIssuerSQL(t, "CREATE TOKEN ISSUER c FOR 'https://i' WITH (jwks_url = '"+u+"', audience = 'a', roles = ARRAY['r'], subject = '"+maxSub+"')"); err != nil {
+		if _, err := checkIssuerSQL(t, "CREATE TOKEN ISSUER c FOR 'https://i' SET jwks_url = '"+u+"', audience = 'a', roles = ARRAY['r'], subject = '"+maxSub+"'"); err != nil {
 			t.Errorf("expected %s to pass: %v", u, err)
 		}
 	}
 
 	// ALTER allows clearing optional fields to NULL.
-	vals, err = checkIssuerSQL(t, "ALTER TOKEN ISSUER corp SET (subject = NULL, role_claim = NULL, tenant_type = NULL, tenant_claim = NULL)")
+	vals, err = checkIssuerSQL(t, "ALTER TOKEN ISSUER corp SET subject = NULL, role_claim = NULL, tenant_type = NULL, tenant_claim = NULL")
 	if err != nil {
 		t.Fatalf("ALTER clear optionals: %v", err)
 	}
@@ -89,11 +89,11 @@ func TestCheckTokenIssuerSettingsAndStringArray(t *testing.T) {
 	}
 
 	// Direct CheckTokenIssuer with empty Alter fails with INVALID_REQUEST.
-	if _, err := CheckTokenIssuer(Alter, nil); issuerReasonOf(err) != reasons.InvalidRequest {
+	if _, err := CheckTokenIssuer(Alter, nil, syntax.SettingsClauseNone); issuerReasonOf(err) != reasons.InvalidRequest {
 		t.Errorf("empty ALTER = %v, want INVALID_REQUEST", err)
 	}
 
-	const base = "CREATE TOKEN ISSUER c FOR 'https://i' WITH (jwks_url = 'https://i/jwks', audience = 'a', roles = ARRAY['r']"
+	const base = "CREATE TOKEN ISSUER c FOR 'https://i' SET jwks_url = 'https://i/jwks', audience = 'a', roles = ARRAY['r']"
 	cases := []struct {
 		name       string
 		sql        string
@@ -101,37 +101,39 @@ func TestCheckTokenIssuerSettingsAndStringArray(t *testing.T) {
 		wantOffset string
 		forbid     string
 	}{
-		{"missing_jwks_url", "CREATE TOKEN ISSUER c FOR 'https://i' WITH (audience = 'a', roles = ARRAY['r'])", reasons.InvalidRequest, "", ""},
-		{"missing_audience", "CREATE TOKEN ISSUER c FOR 'https://i' WITH (jwks_url = 'https://i/jwks', roles = ARRAY['r'])", reasons.InvalidRequest, "", ""},
-		{"missing_roles", "CREATE TOKEN ISSUER c FOR 'https://i' WITH (jwks_url = 'https://i/jwks', audience = 'a')", reasons.InvalidRequest, "", ""},
-		{"unknown_setting", base + ", bogus = 'x')", reasons.InvalidRequest, "", ""},
-		{"duplicate_setting", base + ", audience = 'b')", reasons.InvalidRequest, "", ""},
-		{"null_required_jwks", "ALTER TOKEN ISSUER c SET (jwks_url = NULL)", reasons.InvalidValue, "", ""},
-		{"null_required_audience", "ALTER TOKEN ISSUER c SET (audience = NULL)", reasons.InvalidValue, "", ""},
-		{"null_required_roles", "ALTER TOKEN ISSUER c SET (roles = NULL)", reasons.InvalidValue, "", ""},
-		{"roles_scalar_string", "ALTER TOKEN ISSUER c SET (roles = 'app')", reasons.TypeMismatch, "34", ""},
-		{"roles_scalar_int", "ALTER TOKEN ISSUER c SET (roles = 123)", reasons.TypeMismatch, "34", ""},
-		{"roles_typed_literal", "ALTER TOKEN ISSUER c SET (roles = DATE '2026-01-01')", reasons.TypeMismatch, "34", ""},
-		{"roles_param", "ALTER TOKEN ISSUER c SET (roles = $p1)", reasons.InvalidRequest, "", ""},
-		{"roles_expr", "ALTER TOKEN ISSUER c SET (roles = lower('a'))", reasons.InvalidRequest, "", ""},
-		{"roles_empty_array", "ALTER TOKEN ISSUER c SET (roles = ARRAY[])", reasons.InvalidValue, "", ""},
-		{"roles_null_elem", "ALTER TOKEN ISSUER c SET (roles = ARRAY[NULL])", reasons.InvalidValue, "", ""},
-		{"roles_int_elem", "ALTER TOKEN ISSUER c SET (roles = ARRAY[123])", reasons.InvalidValue, "", ""},
-		{"roles_param_elem", "ALTER TOKEN ISSUER c SET (roles = ARRAY[$p1])", reasons.InvalidValue, "", ""},
-		{"roles_invalid_role_name", "ALTER TOKEN ISSUER c SET (roles = ARRAY['BadRole'])", reasons.InvalidValue, "", ""},
-		{"roles_duplicate_elem", "ALTER TOKEN ISSUER c SET (roles = ARRAY['app', 'app'])", reasons.InvalidValue, "", ""},
-		{"jwks_http_remote", "ALTER TOKEN ISSUER c SET (jwks_url = 'http://secret.example.com/jwks')", reasons.InvalidValue, "", "secret.example.com"},
-		{"jwks_userinfo", "ALTER TOKEN ISSUER c SET (jwks_url = 'https://u:pw@example.com/jwks')", reasons.InvalidValue, "", "pw"},
-		{"jwks_fragment", "ALTER TOKEN ISSUER c SET (jwks_url = 'https://example.com/jwks#secretfrag')", reasons.InvalidValue, "", "secretfrag"},
-		{"subject_empty", "ALTER TOKEN ISSUER c SET (subject = '')", reasons.InvalidValue, "", ""},
-		{"subject_too_long", "ALTER TOKEN ISSUER c SET (subject = '" + maxSub + "x')", reasons.InvalidValue, "", maxSub},
-		{"audience_empty", "ALTER TOKEN ISSUER c SET (audience = '')", reasons.InvalidValue, "", ""},
-		{"role_claim_empty", "ALTER TOKEN ISSUER c SET (role_claim = '')", reasons.InvalidValue, "", ""},
-		{"tenant_claim_empty", "ALTER TOKEN ISSUER c SET (tenant_claim = '')", reasons.InvalidValue, "", ""},
-		{"tenant_type_builtin_int64", "ALTER TOKEN ISSUER c SET (tenant_type = 'INT64')", reasons.InvalidRequest, "", ""},
-		{"tenant_type_builtin_lower", "ALTER TOKEN ISSUER c SET (tenant_type = 'string')", reasons.InvalidRequest, "", ""},
-		{"tenant_type_triple_dot", "ALTER TOKEN ISSUER c SET (tenant_type = 'a.b.c')", reasons.InvalidValue, "", ""},
-		{"tenant_type_bad_ident", "ALTER TOKEN ISSUER c SET (tenant_type = 'Bad')", reasons.InvalidValue, "", ""},
+		{"missing_jwks_url", "CREATE TOKEN ISSUER c FOR 'https://i' SET audience = 'a', roles = ARRAY['r']", reasons.InvalidRequest, "", ""},
+		{"missing_audience", "CREATE TOKEN ISSUER c FOR 'https://i' SET jwks_url = 'https://i/jwks', roles = ARRAY['r']", reasons.InvalidRequest, "", ""},
+		{"missing_roles", "CREATE TOKEN ISSUER c FOR 'https://i' SET jwks_url = 'https://i/jwks', audience = 'a'", reasons.InvalidRequest, "", ""},
+		{"unknown_setting", base + ", bogus = 'x'", reasons.InvalidRequest, "", ""},
+		{"readonly_issuer", base + ", issuer = 'https://i'", reasons.InvalidRequest, "", ""},
+		{"quoted_uppercase", `ALTER TOKEN ISSUER c SET "JWKS_URL" = 'https://i/jwks'`, reasons.InvalidRequest, "", ""},
+		{"duplicate_setting", base + ", audience = 'b'", reasons.InvalidRequest, "", ""},
+		{"null_required_jwks", "ALTER TOKEN ISSUER c SET jwks_url = NULL", reasons.InvalidValue, "", ""},
+		{"null_required_audience", "ALTER TOKEN ISSUER c SET audience = NULL", reasons.InvalidValue, "", ""},
+		{"null_required_roles", "ALTER TOKEN ISSUER c SET roles = NULL", reasons.InvalidValue, "", ""},
+		{"roles_scalar_string", "ALTER TOKEN ISSUER c SET roles = 'app'", reasons.TypeMismatch, "33", ""},
+		{"roles_scalar_int", "ALTER TOKEN ISSUER c SET roles = 123", reasons.TypeMismatch, "33", ""},
+		{"roles_typed_literal", "ALTER TOKEN ISSUER c SET roles = DATE '2026-01-01'", reasons.TypeMismatch, "33", ""},
+		{"roles_param", "ALTER TOKEN ISSUER c SET roles = $p1", reasons.InvalidRequest, "", ""},
+		{"roles_expr", "ALTER TOKEN ISSUER c SET roles = lower('a')", reasons.InvalidRequest, "", ""},
+		{"roles_empty_array", "ALTER TOKEN ISSUER c SET roles = ARRAY[]", reasons.InvalidValue, "", ""},
+		{"roles_null_elem", "ALTER TOKEN ISSUER c SET roles = ARRAY[NULL]", reasons.InvalidValue, "", ""},
+		{"roles_int_elem", "ALTER TOKEN ISSUER c SET roles = ARRAY[123]", reasons.InvalidValue, "", ""},
+		{"roles_param_elem", "ALTER TOKEN ISSUER c SET roles = ARRAY[$p1]", reasons.InvalidValue, "", ""},
+		{"roles_invalid_role_name", "ALTER TOKEN ISSUER c SET roles = ARRAY['BadRole']", reasons.InvalidValue, "", ""},
+		{"roles_duplicate_elem", "ALTER TOKEN ISSUER c SET roles = ARRAY['app', 'app']", reasons.InvalidValue, "", ""},
+		{"jwks_http_remote", "ALTER TOKEN ISSUER c SET jwks_url = 'http://secret.example.com/jwks'", reasons.InvalidValue, "", "secret.example.com"},
+		{"jwks_userinfo", "ALTER TOKEN ISSUER c SET jwks_url = 'https://u:pw@example.com/jwks'", reasons.InvalidValue, "", "pw"},
+		{"jwks_fragment", "ALTER TOKEN ISSUER c SET jwks_url = 'https://example.com/jwks#secretfrag'", reasons.InvalidValue, "", "secretfrag"},
+		{"subject_empty", "ALTER TOKEN ISSUER c SET subject = ''", reasons.InvalidValue, "", ""},
+		{"subject_too_long", "ALTER TOKEN ISSUER c SET subject = '" + maxSub + "x'", reasons.InvalidValue, "", maxSub},
+		{"audience_empty", "ALTER TOKEN ISSUER c SET audience = ''", reasons.InvalidValue, "", ""},
+		{"role_claim_empty", "ALTER TOKEN ISSUER c SET role_claim = ''", reasons.InvalidValue, "", ""},
+		{"tenant_claim_empty", "ALTER TOKEN ISSUER c SET tenant_claim = ''", reasons.InvalidValue, "", ""},
+		{"tenant_type_builtin_int64", "ALTER TOKEN ISSUER c SET tenant_type = 'INT64'", reasons.InvalidRequest, "", ""},
+		{"tenant_type_builtin_lower", "ALTER TOKEN ISSUER c SET tenant_type = 'string'", reasons.InvalidRequest, "", ""},
+		{"tenant_type_triple_dot", "ALTER TOKEN ISSUER c SET tenant_type = 'a.b.c'", reasons.InvalidValue, "", ""},
+		{"tenant_type_bad_ident", "ALTER TOKEN ISSUER c SET tenant_type = 'Bad'", reasons.InvalidValue, "", ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

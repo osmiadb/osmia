@@ -4,64 +4,62 @@ import (
 	"github.com/osmiadb/osmia/internal/cron"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/tzdata"
 )
 
-// Schedule is the settings of a Schedule that WITH (...) of CREATE SCHEDULE
-// and SET (...) of ALTER SCHEDULE write: the cron expression and its time
-// zone, the size limit of the ticks, and the settings of the deliveries of
-// a global Queue, with defaults for a periodic job. CheckSchedule checks
-// them.
+var scheduleSettingSpecs = systemviews.SchedulesSettings[Setting]{
+	Cron:               Setting{Name: "cron", Kind: Text, NullIsInvalidValue: true, Mutable: true, Text: checkCron},
+	TimeZone:           Setting{Name: "time_zone", Kind: Text, NullIsInvalidValue: true, Mutable: true, Text: checkTimeZone, Default: Value{Text: "UTC"}},
+	MaxBytes:           Setting{Name: "max_bytes", Kind: ByteSize, NullIsInvalidValue: true, Mutable: true, Min: minMaxBytes, Default: Value{Size: 64 << 20}},
+	MaxDelivering:      Setting{Name: "max_delivering", Kind: Uint64Count, NullIsInvalidValue: true, Mutable: true, Min: catalog.ConsumerMaxInflightMin, Max: catalog.ConsumerMaxInflightMax, Default: Value{Int: 1}},
+	AckWait:            Setting{Name: "ack_wait", Kind: Interval, NullIsInvalidValue: true, Mutable: true, Min: catalog.ConsumerAckWaitMinMicros, Max: catalog.ConsumerAckWaitMaxMicros, Default: seconds(5 * 60)},
+	MaxDeliver:         Setting{Name: "max_deliver", Kind: Uint64Count, NullIsInvalidValue: true, Mutable: true, Min: catalog.ConsumerMaxDeliverMin, Max: catalog.ConsumerMaxDeliverMax, Default: Value{Int: 5}},
+	MaxDefer:           Setting{Name: "max_defer", Kind: Uint64Count, NullIsInvalidValue: true, Mutable: true, Min: catalog.ConsumerMaxDeferMin, Max: catalog.ConsumerMaxDeferMax, Default: Value{Int: catalog.ConsumerMaxDeferDefault}},
+	RetryDelayMin:      Setting{Name: "retry_delay_min", Kind: Interval, NullIsInvalidValue: true, Mutable: true, Min: catalog.ConsumerRetryDelayMinMicros, Max: catalog.ConsumerRetryDelayMaxMicros, Default: seconds(5)},
+	RetryDelayMax:      Setting{Name: "retry_delay_max", Kind: Interval, NullIsInvalidValue: true, Mutable: true, Min: catalog.ConsumerRetryDelayMinMicros, Max: catalog.ConsumerRetryDelayMaxMicros, Default: seconds(5 * 60)},
+	DeadLetterMaxAge:   Setting{Name: "dead_letter_max_age", Kind: Interval, Nullable: true, Mutable: true, Min: catalog.DeadLetterMaxAgeMinMicros, Default: Value{Null: true}},
+	DeadLetterMaxBytes: Setting{Name: "dead_letter_max_bytes", Kind: ByteSize, Nullable: true, Mutable: true, Min: catalog.DeadLetterMaxSizeMinBytes, Default: Value{Null: true}},
+	CompletedMaxAge:    Setting{Name: "completed_max_age", Kind: Interval, NullIsInvalidValue: true, Mutable: true, Default: seconds(int64(catalog.ScheduleCompletedMaxAgeDefaultMicros / 1_000_000))},
+	CompletedMaxBytes:  Setting{Name: "completed_max_bytes", Kind: ByteSize, NullIsInvalidValue: true, Mutable: true, Min: int64(catalog.CompletedMaxSizeMinBytes), Default: Value{Size: catalog.CompletedMaxSizeDefaultBytes}},
+}
+
+// Schedule is the settings of a Schedule written by CREATE SCHEDULE and ALTER
+// SCHEDULE. CheckSchedule checks them.
 var Schedule = Schema{
 	Object: "schedule",
 	Settings: []Setting{
-		{Name: "cron", Kind: Text, Mutable: true, Text: checkCron},
-		{Name: "time_zone", Kind: Text, Mutable: true, Text: checkTimeZone, Default: Value{Text: "UTC"}},
-		{Name: "max_size", Kind: Size, Mutable: true, Min: minMaxSize, Default: Value{Size: 64 << 20}},
-		{Name: "max_inflight", Kind: Integer, Mutable: true, Min: catalog.ConsumerMaxInflightMin, Max: catalog.ConsumerMaxInflightMax, Default: Value{Int: 1}},
-		{Name: "ack_wait", Kind: Interval, Mutable: true, Min: catalog.ConsumerAckWaitMinMicros, Max: catalog.ConsumerAckWaitMaxMicros, Default: seconds(5 * 60)},
-		{Name: "max_deliver", Kind: Integer, Mutable: true, Min: catalog.ConsumerMaxDeliverMin, Max: catalog.ConsumerMaxDeliverMax, Default: Value{Int: 5}},
-		{Name: "max_defer", Kind: Integer, Mutable: true, Min: catalog.ConsumerMaxDeferMin, Max: catalog.ConsumerMaxDeferMax, Default: Value{Int: catalog.ConsumerMaxDeferDefault}},
-		{Name: "retry_delay_min", Kind: Interval, Mutable: true, Min: catalog.ConsumerRetryDelayMinMicros, Max: catalog.ConsumerRetryDelayMaxMicros, Default: seconds(5)},
-		{Name: "retry_delay_max", Kind: Interval, Mutable: true, Min: catalog.ConsumerRetryDelayMinMicros, Max: catalog.ConsumerRetryDelayMaxMicros, Default: seconds(5 * 60)},
-		{Name: "dead_letter_max_age", Kind: Interval, Nullable: true, Mutable: true, Min: catalog.DeadLetterMaxAgeMinMicros, Default: Value{Null: true}},
-		{Name: "dead_letter_max_size", Kind: Size, Nullable: true, Mutable: true, Min: catalog.DeadLetterMaxSizeMinBytes, Default: Value{Null: true}},
-		{Name: "completed_max_age", Kind: Interval, Mutable: true, Default: seconds(int64(catalog.ScheduleCompletedMaxAgeDefaultMicros / 1_000_000))},
-		{Name: "completed_max_size", Kind: Size, Mutable: true, Min: int64(catalog.CompletedMaxSizeMinBytes), Default: Value{Size: catalog.CompletedMaxSizeDefaultBytes}},
+		scheduleSettingSpecs.Cron,
+		scheduleSettingSpecs.TimeZone,
+		scheduleSettingSpecs.MaxBytes,
+		scheduleSettingSpecs.MaxDelivering,
+		scheduleSettingSpecs.AckWait,
+		scheduleSettingSpecs.MaxDeliver,
+		scheduleSettingSpecs.MaxDefer,
+		scheduleSettingSpecs.RetryDelayMin,
+		scheduleSettingSpecs.RetryDelayMax,
+		scheduleSettingSpecs.DeadLetterMaxAge,
+		scheduleSettingSpecs.DeadLetterMaxBytes,
+		scheduleSettingSpecs.CompletedMaxAge,
+		scheduleSettingSpecs.CompletedMaxBytes,
 	},
 }
 
 // CheckSchedule checks the settings list of a CREATE SCHEDULE or an ALTER
-// SCHEDULE, as Schedule.Check does, with these differences:
-//
-//   - NULL for a setting that does not take NULL fails with INVALID_VALUE:
-//     a Schedule has a limit of the size of its ticks, and a value for each
-//     setting of its deliveries.
-//   - A CREATE SCHEDULE that does not write cron fails with
-//     INVALID_REQUEST: cron has no default.
-func CheckSchedule(op Op, list []*syntax.Setting) (map[string]Value, error) {
+// SCHEDULE written in form. NULL for any non-nullable setting fails with
+// INVALID_VALUE. CREATE SCHEDULE without cron fails with INVALID_REQUEST.
+func CheckSchedule(op Op, list []*syntax.Setting, form syntax.SettingsForm) (map[string]Value, error) {
 	s := &Schedule
-	for _, w := range list {
-		if st := s.lookup(w.Name); st != nil && !st.Nullable && isNull(w.Value) {
-			return nil, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the setting %s of a schedule does not take NULL", settingMsg(st.Name)))
-		}
-	}
-	values, err := s.Check(op, list)
+	values, err := s.Check(op, list, form)
 	if err != nil {
 		return nil, err
 	}
-	if op == Create && !s.written(list, "cron") {
-		return nil, dberr.New(reasons.InvalidRequest, "CREATE SCHEDULE has no setting cron; write WITH (cron = '<expression>'), such as cron = '0 9 * * *'")
+	if op == Create && !s.written(list, form, "cron") {
+		return nil, dberr.New(reasons.InvalidRequest, "CREATE SCHEDULE has no setting cron; write SET cron = '<expression>', such as cron = '0 9 * * *'")
 	}
 	return values, nil
-}
-
-// isNull reports whether e is the literal NULL.
-func isNull(e syntax.Expr) bool {
-	lit, ok := e.(*syntax.Literal)
-	return ok && lit.Kind == syntax.LiteralNull
 }
 
 // checkCron checks the text of a cron expression. The expression does not

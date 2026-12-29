@@ -170,3 +170,23 @@ func TestConsumerDDLWithIf(t *testing.T) {
 		}
 	}
 }
+
+func TestConsumerParentheslessSet(t *testing.T) {
+	c := newStreamsCatalog()
+	s, err := bindIn(t, "CREATE CONSUMER c ON orders SET max_delivering_per_tenant = 8, dead_letter_max_bytes_per_tenant = 2MiB, completed_max_bytes = 4MiB, ack_wait = 1m", c, c)
+	if err != nil {
+		t.Fatalf("CREATE CONSUMER SET: %v", err)
+	}
+	d := s.(*CreateConsumer).Def
+	if d.MaxInflightPerTenant != opt.Some[uint64](8) || d.DeadLetterMaxSizePerTenant != opt.Some[uint64](2<<20) || d.CompletedMaxSize != opt.Some[uint64](4<<20) || d.AckWait != 60_000_000 {
+		t.Fatalf("unexpected consumer def: %+v", d)
+	}
+	s, err = bindIn(t, "ALTER CONSUMER mail SET max_delivering = 4, retry_delay_max = 10s", c, c)
+	if err != nil {
+		t.Fatalf("ALTER CONSUMER SET: %v", err)
+	}
+	alt := s.(*AlterConsumer).Def
+	if alt.MaxInflight != opt.Some[uint64](4) || alt.RetryDelayMax != 10_000_000 {
+		t.Fatalf("unexpected altered consumer def: %+v", alt)
+	}
+}

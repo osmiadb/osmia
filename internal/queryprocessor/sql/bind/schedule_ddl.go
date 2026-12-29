@@ -100,7 +100,7 @@ func (b ddlBinder) bindCreateSchedule(s *syntax.CreateSchedule) (Statement, erro
 	if err != nil || n == nil {
 		return nothingOr(n, err, statements.CreateSchedule)
 	}
-	values, err := ddlsettings.CheckSchedule(ddlsettings.Create, s.Settings)
+	values, err := ddlsettings.CheckSchedule(ddlsettings.Create, s.Settings, s.SettingsForm)
 	if err != nil {
 		return nil, err
 	}
@@ -122,7 +122,7 @@ func (b ddlBinder) bindAlterSchedule(s *syntax.AlterSchedule) (Statement, error)
 	if err != nil {
 		return nil, err
 	}
-	values, err := ddlsettings.CheckSchedule(ddlsettings.Alter, s.Settings)
+	values, err := ddlsettings.CheckSchedule(ddlsettings.Alter, s.Settings, s.SettingsForm)
 	if err != nil {
 		return nil, err
 	}
@@ -144,7 +144,7 @@ func setSchedule(def *catalog.Schedule, values map[string]ddlsettings.Value) err
 			def.Cron = v.Text
 		case "time_zone":
 			def.TimeZone = v.Text
-		case "max_size":
+		case "max_bytes":
 			def.MaxSizeBytes = v.Size
 		default:
 			if !setDelivery(&def.DeliveryPolicy, name, v) {

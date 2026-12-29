@@ -42,6 +42,11 @@ func TestAlterTable(t *testing.T) {
 		{"ALTER TABLE t DROP CONSTRAINT positive", "(alter-table t (drop-constraint positive))"},
 		{"START JOB ALTER TABLE t REBUILD CONSTRAINT u", "(start-job (alter-table t (rebuild-constraint u)))"},
 		{"ALTER TABLE t SET TTL (at + INTERVAL '30 days')", "(alter-table t (set-ttl (+ at (INTERVAL '30 days'))))"},
+		{"ALTER TABLE t SET ttl = at + INTERVAL '30 days'", "(alter-table t (set-ttl (+ at (INTERVAL '30 days'))))"},
+		{"ALTER TABLE t SET ttl = NULL", "(alter-table t (drop-ttl))"},
+		{"ALTER TABLE t SET \"ttl\" = at", "(alter-table t (set-ttl at))"},
+		{"ALTER TABLE t SET \"TTL\" = at", "(alter-table t (settings \"TTL\" = at))"},
+		{"ALTER TABLE t SET unknown = 1", "(alter-table t (settings unknown = 1))"},
 		{"ALTER TABLE t DROP TTL", "(alter-table t (drop-ttl))"},
 		{"ALTER TABLE t ADD ON DELETE h EMIT INTO audit.q (a, b) VALUES (a, b + 1) ORDERING KEY (a) HEADERS (MAP['k' => 'v']) WHERE (b > 0)", "(alter-table t (add (on-delete h (emit-into audit.q) (a b) (values a (+ b 1)) (ordering-key a) (headers (map (=> 'k' 'v'))) (where (> b 0)))))"},
 		{"ALTER TABLE t ADD ON DELETE emit EMIT INTO q", "(alter-table t (add (on-delete emit (emit-into q))))"},
@@ -101,6 +106,10 @@ func TestAlterTableErrors(t *testing.T) {
 		{"ALTER TABLE t DROP ON h", "h", "expected DELETE, found a name"},
 		{"ALTER TABLE t REBUILD c", "c", "expected INDEX or CONSTRAINT, found a name"},
 		{"ALTER TABLE t SET DEFAULT 1", "DEFAULT", "expected TTL, found a reserved word"},
+		{"ALTER TABLE t SET;", ";", "expected TTL, found ';'"},
+		{"ALTER TABLE t SET ,", ",", "expected TTL, found ','"},
+		{"ALTER TABLE t SET ttl = DEFAULT", "DEFAULT", "SET requires an explicit value or NULL, not DEFAULT"},
+		{"ALTER TABLE t SET ttl = default", "default", "SET requires an explicit value or NULL, not DEFAULT"},
 		{"ALTER TABLE t DROP COLUMN a, DROP COLUMN b", ",", "expected the end of the statement, found ','"},
 		{"ALTER TABLE t DROP COLUMN a IN", "IN", "expected the end of the statement, found a reserved word"},
 	}
@@ -119,5 +128,53 @@ func TestAlterTableErrors(t *testing.T) {
 		if off, _ := err.Offset(); off != want || err.Error() != tt.message {
 			t.Errorf("Parse(%q) = %q at %d, want %q at %d", tt.sql, err.Error(), off, tt.message, want)
 		}
+	}
+}
+
+func TestTableSetTTLLoweringAndEquivalence(t *testing.T) {
+	pNew, err := Parse("CREATE TABLE t (id INT64, at TIMESTAMP, PRIMARY KEY (id)) SET ttl = at + 1d")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pOld, err := Parse("CREATE TABLE t (id INT64, at TIMESTAMP, PRIMARY KEY (id), TTL (at + 1d))")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctNew := pNew.Statement.(*CreateTable)
+	ctOld := pOld.Statement.(*CreateTable)
+	if ctNew.SettingsForm != SettingsClauseSet || ctOld.SettingsForm != SettingsClauseNone {
+		t.Fatalf("forms = (%v, %v)", ctNew.SettingsForm, ctOld.SettingsForm)
+	}
+	if dump(ctNew) != dump(ctOld) || len(ctNew.InTupleTTLs) != 1 || ctNew.InTupleTTLs[0].Text != "at + 1d" {
+		t.Fatalf("CREATE TABLE lowering mismatch:\n new=%s (text=%q)\n old=%s", dump(ctNew), ctNew.InTupleTTLs[0].Text, dump(ctOld))
+	}
+
+	pAltNew, err := Parse("ALTER TABLE t SET ttl = at + 1d")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pAltOld, err := Parse("ALTER TABLE t SET TTL (at + 1d)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	atNew := pAltNew.Statement.(*AlterTable)
+	atOld := pAltOld.Statement.(*AlterTable)
+	if atNew.SettingsForm != SettingsClauseSet || atOld.SettingsForm != SettingsClauseNone {
+		t.Fatalf("alter forms = (%v, %v)", atNew.SettingsForm, atOld.SettingsForm)
+	}
+	if atNew.Action != AlterSetTTL || atNew.TTLText != "at + 1d" || dump(atNew) != dump(atOld) {
+		t.Fatalf("ALTER TABLE SET ttl mismatch:\n new=%s (text=%q)\n old=%s", dump(atNew), atNew.TTLText, dump(atOld))
+	}
+
+	pDropNew, err := Parse("ALTER TABLE t SET ttl = NULL")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pDropOld, err := Parse("ALTER TABLE t DROP TTL")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dump(pDropNew.Statement) != dump(pDropOld.Statement) || pDropNew.Statement.(*AlterTable).Action != AlterDropTTL {
+		t.Fatalf("ALTER TABLE SET ttl = NULL mismatch: new=%s old=%s", dump(pDropNew.Statement), dump(pDropOld.Statement))
 	}
 }

@@ -6,18 +6,45 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
-// Consumer is the settings of a Consumer that WITH (...) of CREATE CONSUMER
-// and SET (...) of ALTER CONSUMER write: the settings of the deliveries,
-// which a Queue has too. START AT is no setting: it is a clause of CREATE
-// CONSUMER, so WITH (...) takes no start_at.
+var consumerSettingSpecs = systemviews.ConsumersSettings[Setting]{
+	MaxDeliveringPerTenant:      queueSettingSpecs.MaxDeliveringPerTenant,
+	MaxDelivering:               queueSettingSpecs.MaxDelivering,
+	AckWait:                     queueSettingSpecs.AckWait,
+	MaxDeliver:                  queueSettingSpecs.MaxDeliver,
+	MaxDefer:                    queueSettingSpecs.MaxDefer,
+	RetryDelayMin:               queueSettingSpecs.RetryDelayMin,
+	RetryDelayMax:               queueSettingSpecs.RetryDelayMax,
+	DeadLetterMaxAge:            queueSettingSpecs.DeadLetterMaxAge,
+	DeadLetterMaxBytes:          queueSettingSpecs.DeadLetterMaxBytes,
+	DeadLetterMaxBytesPerTenant: queueSettingSpecs.DeadLetterMaxBytesPerTenant,
+	CompletedMaxAge:             queueSettingSpecs.CompletedMaxAge,
+	CompletedMaxBytes:           queueSettingSpecs.CompletedMaxBytes,
+}
+
+// Consumer is the settings of a Consumer written by CREATE CONSUMER and ALTER
+// CONSUMER. START AT is a clause of CREATE CONSUMER, not a setting.
 // CheckConsumer checks them.
 var Consumer = Schema{
-	Object:   "consumer",
-	Settings: deliverySettings(),
+	Object: "consumer",
+	Settings: []Setting{
+		consumerSettingSpecs.MaxDeliveringPerTenant,
+		consumerSettingSpecs.MaxDelivering,
+		consumerSettingSpecs.AckWait,
+		consumerSettingSpecs.MaxDeliver,
+		consumerSettingSpecs.MaxDefer,
+		consumerSettingSpecs.RetryDelayMin,
+		consumerSettingSpecs.RetryDelayMax,
+		consumerSettingSpecs.DeadLetterMaxAge,
+		consumerSettingSpecs.DeadLetterMaxBytes,
+		consumerSettingSpecs.DeadLetterMaxBytesPerTenant,
+		consumerSettingSpecs.CompletedMaxAge,
+		consumerSettingSpecs.CompletedMaxBytes,
+	},
 }
 
 // seconds returns the value of an interval of n seconds.
@@ -27,17 +54,16 @@ func seconds(n int64) Value {
 }
 
 // CheckConsumer checks the settings list of a CREATE CONSUMER or an ALTER
-// CONSUMER, as CheckQueue checks the settings of a Queue: perTenant says
-// that the Consumer takes max_inflight_per_tenant, and else it takes
-// max_inflight.
-func CheckConsumer(op Op, list []*syntax.Setting, perTenant bool) (map[string]Value, error) {
-	return checkDelivery(&Consumer, op, list, perTenant)
+// CONSUMER written in form: perTenant says that the Consumer takes
+// max_delivering_per_tenant, otherwise it takes max_delivering.
+func CheckConsumer(op Op, list []*syntax.Setting, form syntax.SettingsForm, perTenant bool) (map[string]Value, error) {
+	return checkDelivery(&Consumer, op, list, form, perTenant)
 }
 
 // CheckRetryDelays checks that retry_delay_min, minMicros, is at most
-// retry_delay_max, maxMicros, in the definition of a Consumer or a Queue
-// after a CREATE or an ALTER. A retry_delay_min above retry_delay_max fails
-// with INVALID_VALUE.
+// retry_delay_max, maxMicros, in the definition of a Consumer, Queue, or
+// Schedule after a CREATE or an ALTER. A retry_delay_min above retry_delay_max
+// fails with INVALID_VALUE.
 func CheckRetryDelays(minMicros, maxMicros ids.DurationMicros) error {
 	if minMicros > maxMicros {
 		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the setting retry_delay_min of %s is above the setting retry_delay_max of %s", formatMicrosMsg(int64(minMicros)), formatMicrosMsg(int64(maxMicros))))
@@ -48,9 +74,8 @@ func CheckRetryDelays(minMicros, maxMicros ids.DurationMicros) error {
 // StartTime returns the time of START AT TIMESTAMP <literal> of a CREATE
 // CONSUMER: e is the literal, TIMESTAMP and a string literal in the form of
 // the text of a TIMESTAMP with its offset. Another expression, such as a
-// parameter, fails with INVALID_REQUEST: the time is a part of the
-// definition, which a statement writes as a literal, as it writes a setting.
-// A text that is no such time fails with INVALID_VALUE.
+// parameter, fails with INVALID_REQUEST. A text that is no such time fails
+// with INVALID_VALUE.
 func StartTime(e syntax.Expr) (timeval.Timestamp, error) {
 	lit, ok := e.(*syntax.TypedLiteral)
 	if !ok || lit.Type != syntax.TypeTimestamp {

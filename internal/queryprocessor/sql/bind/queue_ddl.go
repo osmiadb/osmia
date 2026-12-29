@@ -96,7 +96,7 @@ func (b ddlBinder) bindCreateQueue(s *syntax.CreateQueue) (Statement, error) {
 	if def.Schema, err = b.eventSchema(&s.EventDef, n.full, catalog.KindQueue); err != nil {
 		return nil, err
 	}
-	if err := setEventSettings(def, s.Settings, ddlsettings.Create); err != nil {
+	if err := setEventSettings(def, s.Settings, s.SettingsForm, ddlsettings.Create); err != nil {
 		return nil, err
 	}
 	return &CreateQueue{Namespace: n.ns, Name: n.name, Full: n.full, Def: def}, nil
@@ -108,13 +108,13 @@ func (b ddlBinder) bindCreateQueue(s *syntax.CreateQueue) (Statement, error) {
 func setQueue(def *catalog.Queue, values map[string]ddlsettings.Value) error {
 	for name, v := range values {
 		switch name {
-		case "max_size":
+		case "max_bytes":
 			if v.Null {
 				def.MaxSize = opt.None[uint64]()
 			} else {
 				def.MaxSize = opt.Some(v.Size)
 			}
-		case "max_size_per_tenant":
+		case "max_bytes_per_tenant":
 			if v.Null {
 				def.MaxSizePerTenant = opt.None[uint64]()
 			} else {

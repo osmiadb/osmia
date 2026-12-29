@@ -12,13 +12,6 @@ func parseParenthesizedTTLExpr(p *parser) (Expr, string) {
 	return e, text
 }
 
-// parseTableTTL parses a table-level TTL (<expression>) element into c.
-func parseTableTTL(p *parser, c *SchemaElements) {
-	p.advance()
-	e, text := parseParenthesizedTTLExpr(p)
-	c.InTupleTTLs = append(c.InTupleTTLs, TTLClause{Expr: e, Text: text})
-}
-
 // parseColumnTTL parses an optional column-level TTL (<expression>) SET
 // <expression> clause into c.
 func parseColumnTTL(p *parser, c *ColumnDef) {
@@ -31,13 +24,6 @@ func parseColumnTTL(p *parser, c *ColumnDef) {
 	c.TTL, c.TTLText = parseParenthesizedTTLExpr(p)
 	p.expectKeyword("SET")
 	c.TTLSet, c.TTLSetText = p.exprText()
-}
-
-// parseAlterSetTTL parses SET TTL (<expression>) after SET into a.
-func parseAlterSetTTL(p *parser, a *SchemaAlteration) {
-	p.expectKeyword("TTL")
-	a.Action = AlterSetTTL
-	a.TTL, a.TTLText = parseParenthesizedTTLExpr(p)
 }
 
 // parseAlterSetColumnTTL parses TTL (<expression>) SET <expression> after

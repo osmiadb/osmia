@@ -90,15 +90,51 @@ func TestAuthStatementsParseTypedASTs(t *testing.T) {
 				t.Fatalf("got %+v", rg)
 			}
 		}},
+		{"CREATE TOKEN issuer SET role = 'app', sha256 = 'abc'", func(t *testing.T, s Statement) {
+			ct := s.(*CreateToken)
+			if ct.Name.Name != "issuer" || ct.SettingsForm != SettingsClauseSet || len(ct.Settings) != 2 {
+				t.Fatalf("got %+v", ct)
+			}
+		}},
+		{"CREATE TOKEN issuer SET \"role\" = 'app', sha256 = 'abc'", func(t *testing.T, s Statement) {
+			ct := s.(*CreateToken)
+			if ct.Name.Name != "issuer" || ct.SettingsForm != SettingsClauseSet || len(ct.Settings) != 2 {
+				t.Fatalf("got %+v", ct)
+			}
+		}},
+		{"ALTER TOKEN issuer SET expires_at = NULL", func(t *testing.T, s Statement) {
+			at := s.(*AlterToken)
+			if at.Name.Name != "issuer" || at.SettingsForm != SettingsClauseSet || len(at.Settings) != 1 {
+				t.Fatalf("got %+v", at)
+			}
+		}},
+		{"CREATE TOKEN ISSUER set FOR 'https://auth.example.com' SET jwks_url = 'https://auth.example.com/jwks', audience = 'a', roles = ARRAY['r']", func(t *testing.T, s Statement) {
+			ci := s.(*CreateTokenIssuer)
+			if ci.Name.Name != "set" || ci.Issuer != "https://auth.example.com" || ci.SettingsForm != SettingsClauseSet || len(ci.Settings) != 3 {
+				t.Fatalf("got %+v", ci)
+			}
+		}},
+		{"ALTER TOKEN ISSUER set SET jwks_url = 'https://auth.example.com/jwks'", func(t *testing.T, s Statement) {
+			ai := s.(*AlterTokenIssuer)
+			if ai.Name.Name != "set" || ai.SettingsForm != SettingsClauseSet || len(ai.Settings) != 1 {
+				t.Fatalf("got %+v", ai)
+			}
+		}},
+		{"DROP TOKEN ISSUER set", func(t *testing.T, s Statement) {
+			di := s.(*DropTokenIssuer)
+			if di.Name.Name != "set" {
+				t.Fatalf("got %+v", di)
+			}
+		}},
 		{"CREATE TOKEN IF NOT EXISTS issuer WITH (role = 'app', sha256 = 'abc')", func(t *testing.T, s Statement) {
 			ct := s.(*CreateToken)
-			if !ct.IfNotExists || ct.Name.Name != "issuer" || len(ct.Settings) != 2 {
+			if !ct.IfNotExists || ct.Name.Name != "issuer" || ct.SettingsForm != SettingsClauseLegacyParen || len(ct.Settings) != 2 {
 				t.Fatalf("got %+v", ct)
 			}
 		}},
 		{"ALTER TOKEN issuer SET (expires_at = NULL)", func(t *testing.T, s Statement) {
 			at := s.(*AlterToken)
-			if at.Name.Name != "issuer" || len(at.Settings) != 1 {
+			if at.Name.Name != "issuer" || at.SettingsForm != SettingsClauseLegacyParen || len(at.Settings) != 1 {
 				t.Fatalf("got %+v", at)
 			}
 		}},
@@ -171,6 +207,17 @@ func TestAuthStatementsParseTypedASTs(t *testing.T) {
 		"ALTER TOKEN ISSUER foo",
 		"ALTER TOKEN ISSUER foo SET ()",
 		"CREATE TOKEN ISSUER company_auth FOR 123 WITH (audience = 'a')",
+		"CREATE TOKEN issuer FOR 'https://auth.example.com'",
+		"CREATE TOKEN issuer SET",
+		"CREATE TOKEN issuer SET ;",
+		"CREATE TOKEN issuer SET ,",
+		"CREATE TOKEN issuer SET role = DEFAULT",
+		"ALTER TOKEN issuer SET",
+		"ALTER TOKEN issuer SET ,",
+		"ALTER TOKEN issuer SET expires_at = DEFAULT",
+		"ALTER TOKEN ISSUER set SET",
+		"ALTER TOKEN ISSUER set SET audience = DEFAULT",
+		"CREATE TOKEN ISSUER set FOR 'https://auth.example.com' SET",
 	} {
 		if _, err := Parse(bad); err == nil {
 			t.Errorf("expected Parse(%q) to fail with SQL_SYNTAX", bad)

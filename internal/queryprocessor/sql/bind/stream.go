@@ -426,7 +426,7 @@ func (b ddlBinder) bindCreateStream(s *syntax.CreateStream) (Statement, error) {
 	if def.Schema, err = b.eventSchema(&s.EventDef, n.full, catalog.KindStream); err != nil {
 		return nil, err
 	}
-	if err := setEventSettings(def, s.Settings, ddlsettings.Create); err != nil {
+	if err := setEventSettings(def, s.Settings, s.SettingsForm, ddlsettings.Create); err != nil {
 		return nil, err
 	}
 	return &CreateStream{Namespace: n.ns, Name: n.name, Full: n.full, Def: def}, nil
@@ -498,13 +498,13 @@ func setStream(def *catalog.Stream, values map[string]ddlsettings.Value) error {
 			} else {
 				def.MaxAge = opt.Some(ids.DurationMicros(v.Interval.Micros()))
 			}
-		case "max_size":
+		case "max_bytes":
 			if v.Null {
 				def.MaxSize = opt.None[uint64]()
 			} else {
 				def.MaxSize = opt.Some(v.Size)
 			}
-		case "max_size_per_tenant":
+		case "max_bytes_per_tenant":
 			if v.Null {
 				def.MaxSizePerTenant = opt.None[uint64]()
 			} else {

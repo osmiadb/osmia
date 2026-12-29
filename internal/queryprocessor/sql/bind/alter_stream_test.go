@@ -359,3 +359,66 @@ func TestTruncateQueueTakesThePartitionOfTheTransaction(t *testing.T) {
 		}
 	}
 }
+
+func TestParentheslessEventSettingsBind(t *testing.T) {
+	c := eventObjects{
+		"s": catalog.NewStream(20),
+		"q": paidQueue(t),
+	}
+	cs, err := bindIn(t, "CREATE STREAM ns (id INT64) SET max_age = 7d, max_bytes = 2MiB, on_full = 'DROP_OLDEST'", c, c)
+	if err != nil {
+		t.Fatalf("CREATE STREAM SET: %v", err)
+	}
+	st := cs.(*CreateStream).Def
+	if st.MaxAge != opt.Some[ids.DurationMicros](7*86_400_000_000) || st.MaxSize != opt.Some[uint64](2<<20) || st.OnFull != catalog.OnFullDropOldest {
+		t.Fatalf("unexpected stream settings: %+v", st)
+	}
+
+	as, err := bindAlter(t, "ALTER STREAM s SET max_bytes = 4MiB, max_age = NULL", c, c, c)
+	if err != nil {
+		t.Fatalf("ALTER STREAM SET: %v", err)
+	}
+	altSt := as.(*AlterStream).Def.(*catalog.Stream)
+	if altSt.MaxSize != opt.Some[uint64](4<<20) || altSt.MaxAge.IsSome() {
+		t.Fatalf("unexpected altered stream: %+v", altSt)
+	}
+
+	cq, err := bindIn(t, "CREATE QUEUE nq (ws tk_string) TENANT KEY (ws) SET max_bytes = 4MiB, max_bytes_per_tenant = 1MiB, max_delivering_per_tenant = 8, dead_letter_max_bytes_per_tenant = 2MiB, completed_max_bytes = 8MiB", c, c)
+	if err != nil {
+		t.Fatalf("CREATE QUEUE SET: %v", err)
+	}
+	q := cq.(*CreateQueue).Def
+	if q.MaxSize != opt.Some[uint64](4<<20) || q.MaxSizePerTenant != opt.Some[uint64](1<<20) || q.MaxInflightPerTenant != opt.Some[uint64](8) || q.DeadLetterMaxSizePerTenant != opt.Some[uint64](2<<20) || q.CompletedMaxSize != opt.Some[uint64](8<<20) {
+		t.Fatalf("unexpected queue settings: %+v", q)
+	}
+
+	aq, err := bindAlter(t, "ALTER QUEUE q SET max_delivering_per_tenant = 4, ack_wait = 45s", c, c, c)
+	if err != nil {
+		t.Fatalf("ALTER QUEUE SET: %v", err)
+	}
+	altQ := aq.(*AlterStream).Def.(*catalog.Queue)
+	if altQ.MaxInflightPerTenant != opt.Some[uint64](4) || altQ.AckWait != 45_000_000 {
+		t.Fatalf("unexpected altered queue: %+v", altQ)
+	}
+
+	// SET ttl = ... on Stream and Queue is dispatched as a setting and rejected with INVALID_REQUEST.
+	for _, sql := range []string{
+		"ALTER STREAM s SET ttl = 1d",
+		"ALTER STREAM s SET TTL = 1d",
+		"ALTER QUEUE q SET ttl = 1d",
+		"ALTER QUEUE q SET TTL = 1d",
+		"ALTER STREAM s SET max_size = 2MiB",
+		"ALTER QUEUE q SET max_inflight_per_tenant = 4",
+		"ALTER STREAM s SET max_age = '7 days'",
+		"ALTER STREAM s SET max_bytes = 1048576",
+	} {
+		_, err := bindAlter(t, sql, c, c, c)
+		want := reasons.InvalidRequest
+		if sql == "ALTER STREAM s SET max_age = '7 days'" || sql == "ALTER STREAM s SET max_bytes = 1048576" {
+			want = reasons.TypeMismatch
+		}
+		if got := reasonOf(err); got != want {
+			t.Errorf("bind %q = %v, want %v", sql, err, want)
+		}
+	}
+}

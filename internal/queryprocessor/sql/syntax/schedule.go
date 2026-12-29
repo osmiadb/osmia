@@ -4,22 +4,24 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 )
 
-// CreateSchedule is CREATE SCHEDULE [IF NOT EXISTS] <schedule> [WITH
-// (<setting>, ...)]. The parser takes a statement with no WITH, so that the
-// binder refuses a Schedule with no cron with its reason.
+// CreateSchedule is CREATE SCHEDULE [IF NOT EXISTS] <schedule> [SET
+// <setting>, ...]. The parser takes a statement with no SET clause, so that
+// the binder refuses a Schedule with no cron with its reason.
 type CreateSchedule struct {
 	At          int
 	IfNotExists bool
 	Name        *ObjectName
-	// Settings is nil when the statement writes no WITH (...).
-	Settings []*Setting
+	// Settings is nil when the statement writes no settings clause.
+	Settings     []*Setting
+	SettingsForm SettingsForm
 }
 
-// AlterSchedule is ALTER SCHEDULE <schedule> SET (<setting>, ...).
+// AlterSchedule is ALTER SCHEDULE <schedule> SET <setting>, ....
 type AlterSchedule struct {
-	At       int
-	Name     *ObjectName
-	Settings []*Setting
+	At           int
+	Name         *ObjectName
+	Settings     []*Setting
+	SettingsForm SettingsForm
 }
 
 // DropSchedule is DROP SCHEDULE [IF EXISTS] <schedule> [CASCADE]. CASCADE
@@ -71,26 +73,23 @@ func (*AlterSchedule) syntaxNode()   {}
 func (*DropSchedule) syntaxNode()    {}
 func (*TriggerSchedule) syntaxNode() {}
 
-// createSchedule parses CREATE SCHEDULE [IF NOT EXISTS] <schedule> [WITH
-// (<setting>, ...)].
+// createSchedule parses CREATE SCHEDULE [IF NOT EXISTS] <schedule> [SET
+// <setting>, ...].
 func (p *parser) createSchedule() *CreateSchedule {
 	c := &CreateSchedule{At: p.advance().pos}
 	p.expectKeyword("SCHEDULE")
 	c.IfNotExists = p.ifNotExists()
 	c.Name = p.objectName("the name of a schedule")
-	if p.acceptKeyword("WITH") {
-		c.Settings = p.settings()
-	}
+	c.Settings, c.SettingsForm = p.parseOptionalCreateSettings()
 	return c
 }
 
-// alterSchedule parses ALTER SCHEDULE <schedule> SET (<setting>, ...).
+// alterSchedule parses ALTER SCHEDULE <schedule> SET <setting>, ....
 func (p *parser) alterSchedule() *AlterSchedule {
 	a := &AlterSchedule{At: p.advance().pos}
 	p.expectKeyword("SCHEDULE")
 	a.Name = p.objectName("the name of a schedule")
-	p.expectKeyword("SET")
-	a.Settings = p.settings()
+	a.Settings, a.SettingsForm = p.parseAlterSettings()
 	return a
 }
 

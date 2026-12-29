@@ -102,6 +102,12 @@ type AlterTable struct {
 	At   int
 	Name *ObjectName
 	SchemaAlteration
+	// Settings holds the written settings of a SET <name> = <expr>, ...
+	// clause. A single written ttl setting is also lowered into
+	// SchemaAlteration as AlterSetTTL or AlterDropTTL; Walk skips Settings so
+	// expressions are visited once.
+	Settings     []*Setting
+	SettingsForm SettingsForm
 }
 
 // SchemaAlteration is the action of ALTER TABLE, ALTER STREAM, and ALTER
@@ -160,6 +166,13 @@ func (p *parser) alterTable() *AlterTable {
 	a := &AlterTable{At: p.advance().pos}
 	p.expectKeyword("TABLE")
 	a.Name = p.objectName("the name of a table")
+	if p.isSetSettingsClause() {
+		a.ActionAt = p.peek().pos
+		a.Settings = p.parseSettingsClause()
+		a.SettingsForm = SettingsClauseSet
+		lowerAlterTableTTL(p, a)
+		return a
+	}
 	p.alterAction(&a.SchemaAlteration, "the name of a table")
 	return a
 }
@@ -196,7 +209,7 @@ func (p *parser) alterAction(a *SchemaAlteration, renameWant dberr.ConstMsg) {
 			p.unexpected("INDEX or CONSTRAINT")
 		}
 	case p.acceptKeyword("SET"):
-		parseAlterSetTTL(p, a)
+		parseLegacyAlterSetTTL(p, a)
 	default:
 		p.unexpected("ADD, DROP, RENAME, ALTER, REBUILD, or SET")
 	}
@@ -249,8 +262,7 @@ func (p *parser) alterDrop(a *SchemaAlteration) {
 		a.Action, a.LinkName = AlterDropLink, p.ident("the name of a link")
 	case p.acceptKeyword("CONSTRAINT"):
 		a.Action, a.ConstraintName = AlterDropConstraint, p.ident("the name of a constraint")
-	case p.acceptKeyword("TTL"):
-		a.Action = AlterDropTTL
+	case p.tryLegacyAlterDropTTL(a):
 	case p.acceptKeyword("ON"):
 		parseAlterDropOnDelete(p, a)
 	default:

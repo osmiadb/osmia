@@ -334,6 +334,10 @@ func dumpTo(b *strings.Builder, n any) {
 		items = appendTail(items, n.Returning)
 		list("delete", items...)
 	case *AlterTable:
+		if n.Action == 0 && n.Settings != nil {
+			list("alter-table", n.Name, settings(n.Settings))
+			break
+		}
 		list("alter-table", n.Name, dumpAlter(&n.SchemaAlteration))
 	case *CreateTable:
 		items := []any{}
@@ -365,6 +369,12 @@ func dumpTo(b *strings.Builder, n any) {
 		}
 		for _, h := range n.OnDeleteEmits {
 			items = append(items, dumpOnDeleteEmit(h))
+		}
+		for _, s := range n.Settings {
+			if !matchesSettingName(s.Name, "ttl") {
+				items = append(items, settings(n.Settings))
+				break
+			}
 		}
 		list("create-table", items...)
 	case *DropTable:

@@ -119,7 +119,7 @@ func (b ddlBinder) bindCreateConsumer(s *syntax.CreateConsumer) (Statement, erro
 		return nil, err
 	}
 	perTenant := st.Schema.HasTenant()
-	values, err := ddlsettings.CheckConsumer(ddlsettings.Create, s.Settings, perTenant)
+	values, err := ddlsettings.CheckConsumer(ddlsettings.Create, s.Settings, s.SettingsForm, perTenant)
 	if err != nil {
 		return nil, err
 	}
@@ -155,7 +155,7 @@ func (b ddlBinder) bindAlterConsumer(s *syntax.AlterConsumer) (Statement, error)
 	if err != nil {
 		return nil, err
 	}
-	values, err := ddlsettings.CheckConsumer(ddlsettings.Alter, s.Settings, old.MaxInflightPerTenant.IsSome())
+	values, err := ddlsettings.CheckConsumer(ddlsettings.Alter, s.Settings, s.SettingsForm, old.MaxInflightPerTenant.IsSome())
 	if err != nil {
 		return nil, err
 	}
@@ -183,7 +183,7 @@ func setConsumer(def *catalog.Consumer, values map[string]ddlsettings.Value) err
 // share.
 func setDelivery(p *catalog.DeliveryPolicy, name string, v ddlsettings.Value) bool {
 	switch name {
-	case "max_inflight":
+	case "max_delivering":
 		p.MaxInflight = opt.Some(uint64(v.Int))
 	case "ack_wait":
 		p.AckWait = ids.DurationMicros(v.Interval.Micros())
@@ -200,11 +200,11 @@ func setDelivery(p *catalog.DeliveryPolicy, name string, v ddlsettings.Value) bo
 		if !v.Null {
 			p.DeadLetterMaxAge = opt.Some(ids.DurationMicros(v.Interval.Micros()))
 		}
-	case "dead_letter_max_size":
+	case "dead_letter_max_bytes":
 		p.DeadLetterMaxSize = sizeSetting(v)
 	case "completed_max_age":
 		p.CompletedMaxAge = opt.Some(ids.DurationMicros(v.Interval.Micros()))
-	case "completed_max_size":
+	case "completed_max_bytes":
 		p.CompletedMaxSize = opt.Some(v.Size)
 	default:
 		return false
@@ -217,9 +217,9 @@ func setDelivery(p *catalog.DeliveryPolicy, name string, v ddlsettings.Value) bo
 // Queue have.
 func setTenantDelivery(l *catalog.TenantDeliveryLimits, name string, v ddlsettings.Value) bool {
 	switch name {
-	case "max_inflight_per_tenant":
+	case "max_delivering_per_tenant":
 		l.MaxInflightPerTenant = opt.Some(uint64(v.Int))
-	case "dead_letter_max_size_per_tenant":
+	case "dead_letter_max_bytes_per_tenant":
 		l.DeadLetterMaxSizePerTenant = sizeSetting(v)
 	default:
 		return false

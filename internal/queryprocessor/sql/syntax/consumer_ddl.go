@@ -13,8 +13,9 @@ type CreateConsumer struct {
 	// ConsumerStartTimestamp (with StartValue).
 	StartAt    ConsumerStart
 	StartValue Expr
-	// Settings is nil when the statement writes no WITH (...).
-	Settings []*Setting
+	// Settings is nil when the statement writes no settings clause.
+	Settings     []*Setting
+	SettingsForm SettingsForm
 }
 
 // ConsumerStart is the initial position of a CREATE CONSUMER.
@@ -28,11 +29,13 @@ const (
 	ConsumerStartTimestamp
 )
 
-// AlterConsumer is ALTER CONSUMER ... SET (...). Settings is not empty.
+// AlterConsumer is ALTER CONSUMER ... SET <name> = <expr>, .... Settings is
+// not empty.
 type AlterConsumer struct {
-	At       int
-	Name     *ObjectName
-	Settings []*Setting
+	At           int
+	Name         *ObjectName
+	Settings     []*Setting
+	SettingsForm SettingsForm
 }
 
 // DropConsumer is DROP CONSUMER. CASCADE drops what DROP CONSUMER drops
@@ -68,7 +71,7 @@ func (*DropConsumer) syntaxNode()   {}
 
 // createConsumer parses CREATE CONSUMER [IF NOT EXISTS] <consumer> ON
 // <stream> [START AT { LATEST | EARLIEST | TIMESTAMP <expression> }]
-// [WITH (<setting>, ...)].
+// [SET <setting>, ...].
 func (p *parser) createConsumer() *CreateConsumer {
 	c := &CreateConsumer{At: p.advance().pos}
 	p.expectKeyword("CONSUMER")
@@ -96,19 +99,16 @@ func (p *parser) createConsumer() *CreateConsumer {
 			p.unexpected("LATEST, EARLIEST, or TIMESTAMP")
 		}
 	}
-	if p.acceptKeyword("WITH") {
-		c.Settings = p.settings()
-	}
+	c.Settings, c.SettingsForm = p.parseOptionalCreateSettings()
 	return c
 }
 
-// alterConsumer parses ALTER CONSUMER <consumer> SET (<setting>, ...).
+// alterConsumer parses ALTER CONSUMER <consumer> SET <setting>, ....
 func (p *parser) alterConsumer() *AlterConsumer {
 	a := &AlterConsumer{At: p.advance().pos}
 	p.expectKeyword("CONSUMER")
 	a.Name = p.objectName("the name of a consumer")
-	p.expectKeyword("SET")
-	a.Settings = p.settings()
+	a.Settings, a.SettingsForm = p.parseAlterSettings()
 	return a
 }
 

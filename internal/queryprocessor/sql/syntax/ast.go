@@ -825,6 +825,11 @@ type CreateTable struct {
 	Scope     ObjectScope
 	ScopeAt   int
 	TenantKey *Ident
+	// Settings holds the written settings of a trailing SET clause. A written
+	// ttl setting is also lowered into InTupleTTLs; Walk skips Settings so
+	// expressions are visited once.
+	Settings     []*Setting
+	SettingsForm SettingsForm
 }
 
 // TTLClause holds a table-level TTL (<expression>) clause and its raw SQL

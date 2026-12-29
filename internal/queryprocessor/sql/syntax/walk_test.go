@@ -496,6 +496,11 @@ func (p *walkPopulator) fillValue(typ reflect.Type, path string, isRoot bool) re
 			if !f.IsExported() {
 				continue
 			}
+			// CreateTable and AlterTable lower a ttl setting into InTupleTTLs
+			// or SchemaAlteration; Walk skips Settings to avoid double visits.
+			if (typ == reflect.TypeFor[CreateTable]() || typ == reflect.TypeFor[AlterTable]()) && f.Name == "Settings" {
+				continue
+			}
 			child := p.fillValue(f.Type, path+"."+f.Name, false)
 			if child.IsValid() {
 				v.Field(i).Set(child)
@@ -585,6 +590,27 @@ func TestWalkCompleteness(t *testing.T) {
 	assertPanics(t, "Walk(unexpectedTableRef)", func() {
 		Walk(unexpectedTableRef{}, func(Node) WalkAction { return WalkContinue })
 	})
+
+	// Lowered table TTL expressions are visited once, not twice through Settings.
+	for _, sql := range []string{
+		"CREATE TABLE t (id INT64, expires_at TIMESTAMP, PRIMARY KEY (id)) SET ttl = expires_at + 1d",
+		"ALTER TABLE t SET ttl = expires_at + 1d",
+	} {
+		parsed, err := Parse(sql)
+		if err != nil {
+			t.Fatalf("Parse(%q): %v", sql, err)
+		}
+		var refs int
+		Walk(parsed.Statement, func(n Node) WalkAction {
+			if cr, ok := n.(*ColumnRef); ok && len(cr.Parts) == 1 && cr.Parts[0].Name == "expires_at" {
+				refs++
+			}
+			return WalkContinue
+		})
+		if refs != 1 {
+			t.Errorf("Walk(%q) visited expires_at %d times, want 1", sql, refs)
+		}
+	}
 }
 
 type samePopulator struct {

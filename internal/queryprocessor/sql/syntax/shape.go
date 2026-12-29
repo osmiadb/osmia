@@ -379,9 +379,9 @@ func NormalizeAuditDDL(parsed *Parsed) NormalizedSQL {
 	case *Revoke:
 		return truncateNormalized(formatGrantDDL("REVOKE", "FROM", s.Spec))
 	case *CreateToken:
-		return truncateNormalized(formatTokenDDL(parsed, "CREATE TOKEN", "IF NOT EXISTS", s.IfNotExists, s.Name, "WITH", s.Settings))
+		return truncateNormalized(formatTokenDDL(parsed, "CREATE TOKEN", "IF NOT EXISTS", s.IfNotExists, s.Name, s.SettingsForm, true, s.Settings))
 	case *AlterToken:
-		return truncateNormalized(formatTokenDDL(parsed, "ALTER TOKEN", "", false, s.Name, "SET", s.Settings))
+		return truncateNormalized(formatTokenDDL(parsed, "ALTER TOKEN", "", false, s.Name, s.SettingsForm, false, s.Settings))
 	case *DropToken:
 		return truncateNormalized(formatNamedRoleDDL("DROP TOKEN", "IF EXISTS", s.IfExists, s.Name))
 	case *CreateTokenIssuer:
@@ -391,12 +391,12 @@ func NormalizeAuditDDL(parsed *Parsed) NormalizedSQL {
 		f.quote(s.Issuer, '\'')
 		b.WriteString(" FOR ")
 		b.WriteString(f.b.String())
-		writeTokenIssuerSettings(parsed, &b, "WITH", s.Settings)
+		writeTokenIssuerSettings(parsed, &b, s.SettingsForm, true, s.Settings)
 		return truncateNormalized(b.String())
 	case *AlterTokenIssuer:
 		var b strings.Builder
 		b.WriteString(formatNamedRoleDDL("ALTER TOKEN ISSUER", "", false, s.Name))
-		writeTokenIssuerSettings(parsed, &b, "SET", s.Settings)
+		writeTokenIssuerSettings(parsed, &b, s.SettingsForm, false, s.Settings)
 		return truncateNormalized(b.String())
 	case *DropTokenIssuer:
 		return truncateNormalized(formatNamedRoleDDL("DROP TOKEN ISSUER", "IF EXISTS", s.IfExists, s.Name))
@@ -511,16 +511,32 @@ func formatGrantDDL(verb, dir string, spec GrantSpec) string {
 	return b.String()
 }
 
-func formatTokenDDL(parsed *Parsed, verb, cond string, hasCond bool, name *Ident, clause string, settings []*Setting) string {
+func writeSettingsOpen(b *strings.Builder, form SettingsForm, create bool) {
+	if form == SettingsClauseSet {
+		b.WriteString(" SET ")
+		return
+	}
+	if create {
+		b.WriteString(" WITH (")
+		return
+	}
+	b.WriteString(" SET (")
+}
+
+func writeSettingsClose(b *strings.Builder, form SettingsForm) {
+	if form != SettingsClauseSet {
+		b.WriteByte(')')
+	}
+}
+
+func formatTokenDDL(parsed *Parsed, verb, cond string, hasCond bool, name *Ident, form SettingsForm, create bool, settings []*Setting) string {
 	var b strings.Builder
 	b.WriteString(formatNamedRoleDDL(verb, cond, hasCond, name))
 	if len(settings) == 0 {
 		return b.String()
 	}
 	formatAllowed := allowedSettingFormatter(parsed)
-	b.WriteByte(' ')
-	b.WriteString(clause)
-	b.WriteString(" (")
+	writeSettingsOpen(&b, form, create)
 	for i, s := range settings {
 		if i > 0 {
 			b.WriteString(", ")
@@ -546,18 +562,16 @@ func formatTokenDDL(parsed *Parsed, verb, cond string, hasCond bool, name *Ident
 			b.WriteString("'?'")
 		}
 	}
-	b.WriteByte(')')
+	writeSettingsClose(&b, form)
 	return b.String()
 }
 
-func writeTokenIssuerSettings(parsed *Parsed, b *strings.Builder, clause string, settings []*Setting) {
+func writeTokenIssuerSettings(parsed *Parsed, b *strings.Builder, form SettingsForm, create bool, settings []*Setting) {
 	if len(settings) == 0 {
 		return
 	}
 	formatAllowed := allowedSettingFormatter(parsed)
-	b.WriteByte(' ')
-	b.WriteString(clause)
-	b.WriteString(" (")
+	writeSettingsOpen(b, form, create)
 	for i, s := range settings {
 		if i > 0 {
 			b.WriteString(", ")
@@ -574,7 +588,7 @@ func writeTokenIssuerSettings(parsed *Parsed, b *strings.Builder, clause string,
 			b.WriteString("'?'")
 		}
 	}
-	b.WriteByte(')')
+	writeSettingsClose(b, form)
 }
 
 // allowedSettingFormatter returns the function that writes the value of a

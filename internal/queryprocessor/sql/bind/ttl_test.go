@@ -753,3 +753,97 @@ func TestTTLRenameTableQualifiedLinkHop(t *testing.T) {
 		t.Fatalf("after RENAME TABLE qchild->qchild2, RowTTL = (%+v, %t), want %q", spec, ok, "public.qchild2.self.up.meta.at")
 	}
 }
+
+func TestTableSetTTLPrivilegesValidationAndRename(t *testing.T) {
+	pc, _ := newPrivCatalog(t)
+	oth := vn(t, "schema", "other")
+
+	// CREATE TABLE ... SET ttl = <LINK expr> requires SELECT on the link target identically to TTL (...).
+	bSet, err := bindTTLSQL(t, "CREATE TABLE public.s_set (id INT64, pid INT64, PRIMARY KEY (id), LINK p (pid) TO other.parent) SET ttl = p.exp", pc)
+	bLeg, errLeg := bindTTLSQL(t, "CREATE TABLE public.s_set (id INT64, pid INT64, PRIMARY KEY (id), LINK p (pid) TO other.parent, TTL (p.exp))", pc)
+	if err != nil || errLeg != nil {
+		// Check whether other.parent exists in newPrivCatalog and compare error/privilege identically.
+		if reasonOf(err) != reasonOf(errLeg) {
+			t.Fatalf("CREATE SET ttl err = %v, TTL (...) err = %v", err, errLeg)
+		}
+	}
+	if !hasPriv(bSet, authz.PrivSelect, authz.TableTarget(oth, vn(t, "table", "parent"))) {
+		t.Fatalf("CREATE TABLE SET ttl missing SELECT on other.parent: %+v", bSet.Privileges)
+	}
+	if !slices.Equal(bSet.Privileges, bLeg.Privileges) {
+		t.Fatalf("CREATE TABLE SET ttl privileges = %+v, want identical to TTL (...): %+v", bSet.Privileges, bLeg.Privileges)
+	}
+
+	// Cross-schema link target records SELECT even when SET ttl fails TYPE_MISMATCH.
+	bMismatch, err := bindTTLSQL(t, "CREATE TABLE public.bad_set (id INT64, pid INT64, LINK p (pid) TO other.parent, PRIMARY KEY (id)) SET ttl = p.label", pc)
+	wantError(t, "SET ttl p.label TYPE_MISMATCH", err, reasons.TypeMismatch, nil)
+	if !hasPriv(bMismatch, authz.PrivSelect, authz.TableTarget(oth, vn(t, "table", "parent"))) {
+		t.Errorf("CREATE TABLE SET ttl missing SELECT on other.parent after TYPE_MISMATCH: %+v", bMismatch.Privileges)
+	}
+
+	// CREATE TABLE SET ttl = NULL leaves RowTTL unset.
+	s := newTTLSchema(t,
+		"CREATE TABLE base (id INT64, at TIMESTAMP, PRIMARY KEY (id)) SET ttl = NULL",
+		"CREATE TABLE child_parent (id INT64, at TIMESTAMP, PRIMARY KEY (id))",
+		"CREATE TABLE child (id INT64, pid INT64, PRIMARY KEY (id), INDEX (pid), LINK p (pid) TO child_parent ENFORCED)",
+	)
+	if s.tabs["base"].RowTTL.IsSome() {
+		t.Fatalf("CREATE TABLE SET ttl = NULL set RowTTL = %+v, want None", s.tabs["base"].RowTTL)
+	}
+
+	// ALTER TABLE SET ttl = at sets RowTTL, RENAME COLUMN rewrites it, and SET ttl = NULL clears it.
+	a := s.apply("ALTER TABLE base SET ttl = at + 1d")
+	if spec, ok := a.Def.RowTTL.Get(); !ok || spec.Expr.SQL != "at + 1d" {
+		t.Fatalf("ALTER TABLE SET ttl = %+v, want at + 1d", spec)
+	}
+	s.apply("ALTER TABLE base RENAME COLUMN at TO expires_at")
+	if spec, ok := s.tabs["base"].RowTTL.Get(); !ok || spec.Expr.SQL != "expires_at + 1d" {
+		t.Fatalf("after RENAME COLUMN, RowTTL = (%+v, %t), want expires_at + 1d", spec, ok)
+	}
+	s.apply("ALTER TABLE base SET ttl = NULL")
+	if s.tabs["base"].RowTTL.IsSome() {
+		t.Fatalf("ALTER TABLE SET ttl = NULL kept RowTTL = %+v", s.tabs["base"].RowTTL)
+	}
+
+	// ALTER TABLE SET ttl = <LINK expr> records SELECT privilege identically to SET TTL (...).
+	parentTbl := s.tabs["child_parent"]
+	pc.add(catalog.PublicID, "child_parent", parentTbl)
+	linkedTbl := catalog.NewTable(199)
+	lid, _ := linkedTbl.AddColumn("id", types.Of(types.Int64))
+	lpid, _ := linkedTbl.AddColumn("pid", types.Of(types.Int64))
+	_ = linkedTbl.SetPrimaryKey("_pkey", []catalog.ColumnID{lid})
+	_, _ = linkedTbl.AddLink(catalog.NewLink(vn(t, "link", "p"), []catalog.ColumnID{lpid}, parentTbl.ID, vn(t, "schema", "public"), vn(t, "table", "child_parent"), false, 0))
+	pc.add(catalog.PublicID, "linked_set", linkedTbl)
+	bAltSet, err := bindTTLAlterSQL(t, "ALTER TABLE public.linked_set SET ttl = p.at", pc, pc)
+	if err != nil {
+		t.Fatalf("ALTER TABLE SET ttl = p.at: %v", err)
+	}
+	if !hasPriv(bAltSet, authz.PrivSelect, authz.TableTarget(vn(t, "schema", "public"), vn(t, "table", "child_parent"))) {
+		t.Fatalf("ALTER TABLE SET ttl missing SELECT on public.child_parent: %+v", bAltSet.Privileges)
+	}
+
+	// ENFORCED link target rejects ALTER TABLE SET ttl with DEPENDENTS_EXIST.
+	_, err = s.alter("ALTER TABLE child_parent SET ttl = at")
+	wantError(t, "ALTER TABLE SET ttl on enforced link target", err, reasons.DependentsExist, map[string]string{
+		"objectType": "LINK",
+		"objectName": "public.child.p",
+	})
+
+	// START JOB, combined TTL (...) + SET ttl, duplicate keys, quoted case, and unknown keys fail with INVALID_REQUEST.
+	for _, sql := range []string{
+		"CREATE TABLE dup1 (id INT64, at TIMESTAMP, PRIMARY KEY (id), TTL (at)) SET ttl = at",
+		"CREATE TABLE dup2 (id INT64, at TIMESTAMP, PRIMARY KEY (id), TTL (at)) SET ttl = NULL",
+		"CREATE TABLE dup3 (id INT64, at TIMESTAMP, PRIMARY KEY (id)) SET ttl = at, ttl = at",
+		`CREATE TABLE case_bad (id INT64, at TIMESTAMP, PRIMARY KEY (id)) SET "TTL" = at`,
+		"CREATE TABLE unk1 (id INT64, PRIMARY KEY (id)) SET foo = 1",
+		"ALTER TABLE base SET ttl = expires_at, ttl = expires_at",
+		`ALTER TABLE base SET "TTL" = expires_at`,
+		"ALTER TABLE base SET foo = 1",
+		"START JOB ALTER TABLE base SET ttl = expires_at",
+		"START JOB ALTER TABLE base SET ttl = NULL",
+		"START JOB ALTER TABLE base SET foo = 1",
+	} {
+		_, err := bindTTLAlterSQL(t, sql, s.tabs, s.tabs)
+		wantError(t, sql, err, reasons.InvalidRequest, nil)
+	}
+}

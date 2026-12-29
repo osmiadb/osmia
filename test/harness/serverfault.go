@@ -353,6 +353,8 @@ type serverLives struct {
 	// restart of the run found.
 	driveJumps      int
 	driveViolations []history.Violation
+	// wallClockMoved is true when any life moved W alone via OsClock Set.
+	wallClockMoved bool
 }
 
 // life runs life i. It returns how the server ended, the trace of its
@@ -677,6 +679,7 @@ func (l *serverLives) load(ctx context.Context, lifeIdx int, p *serverProcess, l
 			l.rec.at = nil
 			cerr := c.err
 			jumps = c.made
+			l.wallClockMoved = l.wallClockMoved || c.made > 0 || c.forwarded
 			l.rec.mu.Unlock()
 			// A jump fails when the server process ended before it, and the
 			// stop check reports a server that stopped.
@@ -902,6 +905,7 @@ type serverClock struct {
 	// which the leader time does not go back.
 	now, high time.Time
 	made      int
+	forwarded bool
 	err       error
 }
 
@@ -957,6 +961,7 @@ func (c *serverClock) forward(d time.Duration) {
 		return
 	}
 	c.high = c.now
+	c.forwarded = true
 }
 
 // clockScenes returns the scenes of the jumps of the clock made: a jump

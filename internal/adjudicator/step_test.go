@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/outboxstage"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
@@ -119,7 +120,7 @@ func newStepCache(set ConsumerSet) *streamCache {
 }
 
 func newStepTestRun(c *streamCache, loads *streamLoads, now time.Time) *runCoord {
-	r, ok := c.newRun(loads, now, 1)
+	r, ok := c.newRun(loads, now, clock.MonoFromElapsed(now.Sub(t0)), 1)
 	if !ok {
 		panic("unexpected missing ConsumerSet in step test")
 	}
@@ -162,7 +163,7 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 		}
 		c := newStepCache(newTestSet())
 		loads := newStreamLoads()
-		if run, err := c.prepare(ops, loads, t0, fenceStep{}, outboxStep{next: 1}); err != nil || run != nil {
+		if run, err := c.prepare(ops, loads, t0, clock.MonoFromElapsed(0), fenceStep{}, outboxStep{next: 1}); err != nil || run != nil {
 			t.Fatalf("first prepare = (%v, %v), want (nil, nil)", run, err)
 		}
 		if err := c.preload(t.Context(), loads, store.read); err != nil {
@@ -171,7 +172,7 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 		if store.rounds != 1 {
 			t.Fatalf("prepare preload opened %d rounds, want 1", store.rounds)
 		}
-		if run, err := c.prepare(ops, loads, t0, fenceStep{}, outboxStep{next: 1}); err != nil || run == nil {
+		if run, err := c.prepare(ops, loads, t0, clock.MonoFromElapsed(0), fenceStep{}, outboxStep{next: 1}); err != nil || run == nil {
 			t.Fatalf("second prepare = (%v, %v), want (run, nil)", run, err)
 		}
 	})
@@ -186,7 +187,7 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 			stats := consumerkey.ConsumerTenantStats{InStream: consumerkey.ConsumerBandCounts{DeliveringCount: 1}}
 			store.data[string(stepMust(consumerkey.ConsumerTenantStatsKey(cid, tn)))] = consumerkey.EncodeConsumerTenantStats(stats)
 			dueKey := stepMust(consumerkey.ConsumerStateDueKey(cid, tn, consumerkey.BandInStream, consumerkey.StateDelivering, ids.EpochMicrosOf(t0.Add(time.Second)), ids.StreamSeq(i+1)))
-			store.data[string(dueKey)] = consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{EventID: stepEventID(byte(i + 1)), Pos: ids.StreamPos(i)})
+			store.data[string(dueKey)] = consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{EventID: stepEventID(byte(i + 1)), Pos: ids.StreamPos(i), AckWaitMicros: ids.DurationMicrosOf(time.Second)})
 		}
 		c := newStepCache(set)
 		loads := newStreamLoads()
@@ -291,7 +292,7 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 				State: consumerkey.StateDelivering, DueAt: due, DeliverCount: 1,
 			}
 			store.data[string(stepMust(consumerkey.ConsumerActiveKey(cid, tn, consumerkey.BandInStream, id)))] = consumerkey.EncodeConsumerInflight(inf)
-			timers[i] = &timer{id: id, part: string(part), band: consumerkey.BandInStream, due: due, seq: ids.StreamSeq(i + 1), index: -1}
+			timers[i] = &timer{id: id, part: string(part), band: consumerkey.BandInStream, due: clock.MonoFromElapsed(-time.Second), seq: ids.StreamSeq(i + 1), index: -1}
 		}
 		c := newStepCache(set)
 		loads := newStreamLoads()
@@ -850,7 +851,7 @@ func TestDecodeFaultNeverMasksAsPreloadMiss(t *testing.T) {
 			commitrequest.StreamEmit{Stream: s1, Name: testTargetIdent("s1"), Event: logentry.StreamEvent{EventID: stepEventID(1)}},
 			commitrequest.StreamEmit{Stream: s2, Name: testTargetIdent("s2"), Event: logentry.StreamEvent{EventID: stepEventID(2)}},
 		}
-		if run, err := c.prepare(ops, loads, t0, fenceStep{}, outboxStep{next: 1}); run != nil || err == nil {
+		if run, err := c.prepare(ops, loads, t0, clock.MonoFromElapsed(0), fenceStep{}, outboxStep{next: 1}); run != nil || err == nil {
 			t.Fatalf("prepare = (%v, %v), want (nil, decode error)", run, err)
 		}
 	})
@@ -993,14 +994,14 @@ func TestPrepareDefersUserErrorBehindEarlierMiss(t *testing.T) {
 		},
 	}
 	// First pass: s1 misses, so s2's BUFFER_FULL must be deferred behind s1.
-	if run, err := c.prepare(ops, loads, t0, fenceStep{}, outboxStep{next: 1}); err != nil || run != nil {
+	if run, err := c.prepare(ops, loads, t0, clock.MonoFromElapsed(0), fenceStep{}, outboxStep{next: 1}); err != nil || run != nil {
 		t.Fatalf("first prepare = (%v, %v), want (nil, nil)", run, err)
 	}
 	if err := c.preload(t.Context(), loads, store.read); err != nil {
 		t.Fatal(err)
 	}
 	// Second pass: s1 is now loaded and reports RECEIPT_INVALID before s2.
-	_, err := c.prepare(ops, loads, t0, fenceStep{}, outboxStep{next: 1})
+	_, err := c.prepare(ops, loads, t0, clock.MonoFromElapsed(0), fenceStep{}, outboxStep{next: 1})
 	de, ok := errors.AsType[*dberr.Error](err)
 	if !ok || de.Reason() != reasons.ReceiptInvalid {
 		t.Fatalf("second prepare err = %v, want RECEIPT_INVALID", err)

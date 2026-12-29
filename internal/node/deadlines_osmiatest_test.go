@@ -161,8 +161,8 @@ func TestThePassRunsAtEachKindOfDeadline(t *testing.T) {
 				if ran() {
 					t.Fatalf("the transition of the deadline at %s ran before it", at)
 				}
-				if n.streamUpkeep.TransitionsAfter(streamupkeep.SweepIntervalDuration()).Before(at.Add(time.Microsecond)) {
-					t.Fatalf("the last pass started at %s, so the sweep comes before the deadline at %s", n.streamUpkeep.TransitionsStarted(), at)
+				if n.streamUpkeep.TransitionsAfter(streamupkeep.SweepIntervalDuration()).Before(clk.MonoNow().Add(time.Microsecond)) {
+					t.Fatalf("the last pass started at %v, so the sweep comes before the deadline at %s", n.streamUpkeep.TransitionsStarted(), at)
 				}
 				advance(t, clk, time.Microsecond)
 				boundedQuiet(t, ex)

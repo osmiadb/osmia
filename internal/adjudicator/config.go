@@ -138,11 +138,11 @@ type ConsumersConfig struct {
 	// settlement made room. The Adjudicator calls it while it decides no
 	// other request, so it does not block.
 	Ready func(consumers []ids.ObjectID)
-	// NextDue gets the earliest deadline that a committed request left, as
+	// NextDue gets the earliest deadlines that a committed request left, as
 	// the NextDue of its answer, once the Journal committed its entry: the
-	// time at which a request of the transitions over time has work. It
-	// must not block.
-	NextDue func(at ids.EpochMicros)
+	// earliest wall-clock deadline and the earliest end of an ack_wait on
+	// clock.Mono. It must not block.
+	NextDue func(due commitrequest.NextDue)
 }
 
 // SharedDataConfig is the limit of the data of the SHARED tables.

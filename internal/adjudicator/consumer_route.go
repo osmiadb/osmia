@@ -290,7 +290,7 @@ func (rt *consumerRouter) migrate(c *runConsumer, t *runCTenant, id [16]byte, ev
 			v, found := lval.Get()
 			lockHeld = found && bytes.Equal(v, id[:])
 		}
-		if _, ab, ok := rt.core.putActive(c, t, out, id, f, nil).Unwrap(); !ok {
+		if _, ab, ok := rt.core.putActive(c, t, out, id, f, nil, activeTimerMove).Unwrap(); !ok {
 			return ab.Into[struct{}]()
 		}
 		if err := rt.core.putUnsettled(c, t, out, id, f.Event, f.Place); err != nil {
@@ -416,7 +416,10 @@ func (rt *consumerRouter) deleteCTenant(c *runConsumer, t *runCTenant) kvstage.S
 	rt.core.kv.ClearRange(span)
 	part := string(t.part)
 	c.changes.truncated[part], c.delivery.skips[part], c.changes.touched[part], c.delivery.notify = true, nil, true, true
-	c.changes.timers = slices.DeleteFunc(c.changes.timers, func(op timerOp) bool { return op.t != nil && op.t.part == part })
+	c.changes.timers = slices.DeleteFunc(c.changes.timers, func(op timerOp) bool {
+		p, ok := op.timerPart()
+		return ok && p == part
+	})
 	return kvstage.Ready(struct{}{})
 }
 

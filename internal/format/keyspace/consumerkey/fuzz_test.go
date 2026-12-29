@@ -289,7 +289,7 @@ func FuzzDecodeConsumerValues(f *testing.F) {
 	f.Add(consumerkey.EncodeConsumerDeadLetter(consumerkey.ConsumerDeadLetter{Event: ev, Reason: consumerkey.DeadLetterMaxDefer, LastError: opt.Some("err"), DeliverCount: 2, DeferCount: 3, RedriveCount: 1}))
 	f.Add(consumerkey.EncodeConsumerTimeValue(math.MinInt64))
 	f.Add(consumerkey.EncodeConsumerHeldCount(1))
-	f.Add(consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{EventID: id, Pos: 7, Place: consumerkey.ConsumerQueuePos{QueuedAt: -1, EnqueueSeq: 2}}))
+	f.Add(consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{EventID: id, Pos: 7, Place: consumerkey.ConsumerQueuePos{QueuedAt: -1, EnqueueSeq: 2}, AckWaitMicros: 30_000_000}))
 	f.Add([]byte{})
 	f.Add(append(make([]byte, 36), 0x80, 0x00, 0x00))
 

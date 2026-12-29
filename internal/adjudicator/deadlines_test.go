@@ -56,8 +56,8 @@ func TestADelayedSettlementWakesTheConsumerOnlyAtTheShardCap(t *testing.T) {
 					Stream: c.Stream, Consumer: c.ID, Tenant: ds[0].Tenant, EventID: r.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(),
 					Action: action, Delay: opt.Some[ids.DurationMicros](ids.DurationMicros(delay.Microseconds())), LatestMicros: latestMicros,
 				})
-				if want := e.clk.Now().Add(delay).UnixMicro(); !ans.NextDue.IsSome() || ans.NextDue != opt.Some(ids.EpochMicros(want)) {
-					t.Errorf("the answer of the settlement gives the next time %v (%t), want %d", ans.NextDue, ans.NextDue.IsSome(), want)
+				if want := e.clk.Now().Add(delay).UnixMicro(); !ans.NextDue.Date.IsSome() || ans.NextDue.Date != opt.Some(ids.EpochMicros(want)) {
+					t.Errorf("the answer of the settlement gives the next time %v (%t), want %d", ans.NextDue.Date, ans.NextDue.Date.IsSome(), want)
 				}
 				if got, want := e.ready[c.ID], map[bool]int{true: 1, false: 0}[atCap]; got != want {
 					t.Fatalf("the settlement made the Consumer ready %d times, want %d", got, want)

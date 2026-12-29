@@ -17,7 +17,7 @@ const (
 	consumerBandCountsSize       = 5*8 + 8
 	ConsumerTimeValueSize        = 8
 	ConsumerCountValueSize       = 8
-	ConsumerUnsettledValueSize   = 16 + 8 + 8 + 8
+	ConsumerUnsettledValueSize   = 16 + 8 + 8 + 8 + 8
 )
 
 // appendPlace appends the place pos as the values have it.
@@ -500,19 +500,24 @@ func DecodeConsumerInflight(value []byte) (ConsumerInflight, error) {
 
 // ConsumerUnsettled is the value of a key of an event that is not settled,
 // by sequence number, and of an event in process by state: what finds its
-// state, which the place of the event and its event ID give.
+// state, which the place of the event and its event ID give, and for an
+// event in delivery the ack_wait with which it was delivered.
 type ConsumerUnsettled struct {
 	EventID [16]byte
 	// Pos is the position of the event in the Stream layer.
 	Pos   ids.StreamPos
 	Place ConsumerQueuePos
+	// AckWaitMicros is the ack_wait of the delivery while the event is in
+	// delivery, and 0 otherwise.
+	AckWaitMicros ids.DurationMicros
 }
 
 // EncodeConsumerUnsettled returns the value of a key of an event that is not
 // settled.
 func EncodeConsumerUnsettled(u ConsumerUnsettled) []byte {
 	v := append(make([]byte, 0, ConsumerUnsettledValueSize), u.EventID[:]...)
-	return appendPlace(binary.BigEndian.AppendUint64(v, uint64(u.Pos)), u.Place)
+	v = appendPlace(binary.BigEndian.AppendUint64(v, uint64(u.Pos)), u.Place)
+	return keyenc.AppendDuration(v, u.AckWaitMicros)
 }
 
 // DecodeConsumerUnsettled reads a value that EncodeConsumerUnsettled made.
@@ -520,7 +525,16 @@ func DecodeConsumerUnsettled(value []byte) (ConsumerUnsettled, error) {
 	if len(value) != ConsumerUnsettledValueSize {
 		return ConsumerUnsettled{}, fmt.Errorf("decode an event that is not settled: the value has %d bytes, want %d", len(value), ConsumerUnsettledValueSize)
 	}
-	return ConsumerUnsettled{EventID: [16]byte(value), Pos: ids.StreamPos(binary.BigEndian.Uint64(value[16:])), Place: decodePlace(value[24:])}, nil
+	ackWait := keyenc.DecodeDuration(value[40:])
+	if ackWait < 0 {
+		return ConsumerUnsettled{}, fmt.Errorf("decode an event that is not settled: ack_wait %d is negative", ackWait)
+	}
+	return ConsumerUnsettled{
+		EventID:       [16]byte(value),
+		Pos:           ids.StreamPos(binary.BigEndian.Uint64(value[16:])),
+		Place:         decodePlace(value[24:]),
+		AckWaitMicros: ackWait,
+	}, nil
 }
 
 // ConsumerDeadLetter is the value of a key of an event in the DLQ.

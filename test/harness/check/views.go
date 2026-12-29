@@ -106,15 +106,16 @@ func (c *TxChecker) streamEnv() streamcheck.Env {
 
 func (c *TxChecker) consumerEnv() consumercheck.Env {
 	return consumercheck.Env{
-		History:     c.historyIndex(),
-		Idem:        c.idem.Index(),
-		Model:       c.modelView(),
-		EventSchema: eventSchemaView{c: c},
-		Streams:     &c.streams,
-		Fences:      &c.fences,
-		Findings:    &c.findings,
-		Consumes:    c.consumes,
-		Hooks:       consumerHooks{c: c},
+		History:        c.historyIndex(),
+		Idem:           c.idem.Index(),
+		Model:          c.modelView(),
+		EventSchema:    eventSchemaView{c: c},
+		Streams:        &c.streams,
+		Fences:         &c.fences,
+		Findings:       &c.findings,
+		Consumes:       c.consumes,
+		Hooks:          consumerHooks{c: c},
+		WallClockMoved: c.wallClockMoved,
 	}
 }
 

@@ -544,7 +544,7 @@ type Adjudicator struct {
 	fenceChanged func(tenant keyspace.Tenant, fenced bool)
 	// nextDue is the NextDue of the ConsumersConfig, or nil when the Config
 	// has none.
-	nextDue func(at ids.EpochMicros)
+	nextDue func(due commitrequest.NextDue)
 	// bitmaps holds the bounded LRU cache of canonical 4,096-bit forward
 	// bitmap chunks.
 	bitmaps bitmapCache
@@ -1003,10 +1003,11 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		return commitrequest.Answer{}, false, err
 	}
 	now := a.clock.NowAtLeast(req.MinCommitTime)
+	mono := a.clock.MonoNow()
 	if pre.streams != nil {
 		pre.streams.catalog = a.catalog
 	}
-	if outcomes, held, retry, err := a.streams.heldDelivery(req.StreamOps, pre.streams, now); err != nil || retry {
+	if outcomes, held, retry, err := a.streams.heldDelivery(req.StreamOps, pre.streams, now, mono); err != nil || retry {
 		return commitrequest.Answer{}, retry, err
 	} else if held {
 		return commitrequest.Answer{Kind: commitrequest.Committed, OutboxDeliver: outcomes, CommitPos: opt.None[commitrequest.CommitPos]()}, false, nil
@@ -1015,7 +1016,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if err != nil {
 		return commitrequest.Answer{}, false, err
 	}
-	if retry, err = a.promoteDue(ctx, pre, now, !alone, policy); err != nil || retry {
+	if retry, err = a.promoteDue(ctx, pre, now, mono, !alone, policy); err != nil || retry {
 		return commitrequest.Answer{}, retry, err
 	}
 	if !alone {
@@ -1031,7 +1032,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if logentry.LSN(req.BaseCatalogVersion) < a.catalog || (changesCatalog && hasTarget && logentry.LSN(target) <= a.catalog) {
 		return commitrequest.Answer{Kind: commitrequest.BuildAgain, Catalog: a.CatalogLSN()}, false, nil
 	}
-	if retry, err := a.detachDropped(ctx, req, pre, now, !alone, policy); err != nil || retry {
+	if retry, err := a.detachDropped(ctx, req, pre, now, mono, !alone, policy); err != nil || retry {
 		return commitrequest.Answer{}, retry, err
 	}
 	updates, sharedChunks, missing, err := a.bitmaps.prepare(req.BitmapEdits, req.Mutations, pre.chunks)
@@ -1042,7 +1043,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if err := a.shared.check(sharedDelta); err != nil {
 		return commitrequest.Answer{}, false, err
 	}
-	run, err := a.streams.prepare(req.StreamOps, pre.streams, now, fenceStep{tenant: req.Tenant, out: fence}, outboxStep{next: a.appender.appended + 1, sender: req.Tenant})
+	run, err := a.streams.prepare(req.StreamOps, pre.streams, now, mono, fenceStep{tenant: req.Tenant, out: fence}, outboxStep{next: a.appender.appended + 1, sender: req.Tenant})
 	if errors.Is(err, errConsumerDropping) {
 		return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: commitrequest.Conflict, LSN: a.appender.appended, Read: -1}, false, nil
 	}
@@ -1217,10 +1218,8 @@ func (a *Adjudicator) fill(mutations []logentry.Mutation, marks []commitrequest.
 // answers Unknown with the error of ctx when ctx ends first.
 func (a *Adjudicator) await(ctx context.Context, ans commitrequest.Answer) (commitrequest.Answer, error) {
 	ans, err := a.awaitEntry(ctx, ans)
-	if err == nil && ans.Kind == commitrequest.Committed && a.nextDue != nil {
-		if due, ok := ans.NextDue.Get(); ok {
-			a.nextDue(due)
-		}
+	if err == nil && ans.Kind == commitrequest.Committed && a.nextDue != nil && !ans.NextDue.IsZero() {
+		a.nextDue(ans.NextDue)
 	}
 	return ans, err
 }

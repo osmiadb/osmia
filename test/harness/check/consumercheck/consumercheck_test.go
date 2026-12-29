@@ -55,7 +55,8 @@ type consumerHistory struct {
 	consumes []history.ConsumeRecord
 	lsn      logentry.LSN
 	// now is the leader time of the next entry, in microseconds.
-	now int64
+	now            int64
+	wallClockMoved bool
 }
 
 var _ Hooks = (*consumerHistory)(nil)
@@ -85,15 +86,16 @@ func (h *consumerHistory) CommitResults(lsn logentry.LSN, op int) (int, []histor
 
 func (h *consumerHistory) env() Env {
 	return Env{
-		History:     h.hi,
-		Idem:        h.idem,
-		Model:       h.model,
-		EventSchema: h.streams,
-		Streams:     h.streams,
-		Fences:      h.fences,
-		Findings:    &h.f,
-		Consumes:    h.consumes,
-		Hooks:       h,
+		History:        h.hi,
+		Idem:           h.idem,
+		Model:          h.model,
+		EventSchema:    h.streams,
+		Streams:        h.streams,
+		Fences:         h.fences,
+		Findings:       &h.f,
+		Consumes:       h.consumes,
+		Hooks:          h,
+		WallClockMoved: h.wallClockMoved,
 	}
 }
 
@@ -3256,4 +3258,35 @@ func TestCheckGiveBackUsesHistoryTenantLayout(t *testing.T) {
 			expectOnly(t, wrongF.Violations(), "EV-2", "no new fence of its tenant")
 		})
 	}
+}
+
+func TestWallClockMovedSkipsOnlyDeadlineTimeComparison(t *testing.T) {
+	t.Run("without wall clock move reports EV-4 before DueAt", func(t *testing.T) {
+		h := newConsumerHistory(t)
+		h.entry(-1, h.pending("a", 1, ""))
+		h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
+		h.entry(-1, h.inflight("a", 1, "", 1, 11, h.now, true))
+		expectOnly(t, h.violations(), "EV-4", "before its deadline")
+	})
+
+	t.Run("with wall clock move skips only DueAt comparison", func(t *testing.T) {
+		h := newConsumerHistory(t)
+		h.wallClockMoved = true
+		h.entry(-1, h.pending("a", 1, ""))
+		h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
+		h.entry(-1, h.inflight("a", 1, "", 1, 11, h.now, true))
+		if vs := h.violations(); len(vs) != 0 {
+			t.Fatalf("with WallClockMoved=true, violations = %v, want none", vs)
+		}
+
+		// Other EV-4 checks (such as settling after SEEK) stay active.
+		h2 := newConsumerHistory(t, dlqOp(0, "a", "SEEK CONSUMER c_test TO LATEST", 0))
+		h2.wallClockMoved = true
+		h2.settled(h2.receiptOf("a", 1, 11), history.SettleAck)
+		h2.entry(-1, h2.pending("a", 1, ""))
+		h2.entry(-1, h2.delPending("a", 1), h2.inflight("a", 1, "", 1, 11, h2.now+1e6, false))
+		h2.entry(0, h2.stats("a", 1))
+		h2.entry(-1, h2.delInflight("a", 1))
+		expectOnly(t, h2.violations(), "EV-4", "before the SEEK of its tenant at LSN 3 made its receipt invalid")
+	})
 }

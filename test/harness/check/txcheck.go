@@ -141,6 +141,7 @@ type TxChecker struct {
 	shardOf          map[logentry.LSN]ids.ShardID
 	consumes         []history.ConsumeRecord
 	windows          []history.DiskSpaceWindow
+	wallClockMoved   bool
 	authBootstrapped bool
 
 	model     *txmodel.Model
@@ -166,24 +167,31 @@ type TxChecker struct {
 // Consumers consumes and life-scoped DiskSpaceWindow marks windows under
 // layout, and returns the checker.
 func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf map[logentry.LSN]ids.ShardID, localOf map[logentry.LSN]logentry.LSN, consumes []history.ConsumeRecord, windows []history.DiskSpaceWindow, layout sqlmodel.TenantLayout) (*TxChecker, error) {
+	return CheckRunTransactionsWithClock(ops, commits, shardOf, localOf, consumes, windows, layout, false)
+}
+
+// CheckRunTransactionsWithClock is CheckRunTransactions with wallClockMoved
+// reporting whether a life moved the wall clock alone without moving clock.Mono.
+func CheckRunTransactionsWithClock(ops []history.Op, commits []history.Commit, shardOf map[logentry.LSN]ids.ShardID, localOf map[logentry.LSN]logentry.LSN, consumes []history.ConsumeRecord, windows []history.DiskSpaceWindow, layout sqlmodel.TenantLayout, wallClockMoved bool) (*TxChecker, error) {
 	c := &TxChecker{
-		layout:     layout,
-		ops:        ops,
-		multiShard: shardOf != nil,
-		shardOf:    shardOf,
-		consumes:   consumes,
-		windows:    windows,
-		model:      txmodel.NewModel(layout),
-		ddl:        ddlcheck.NewChecker(),
-		probes:     probecheck.NewChecker(len(ops)),
-		idem:       idempotency.NewTracker(len(ops)),
-		tables:     tablecheck.NewTracker(),
-		shared:     sharedcheck.NewTracker(),
-		streams:    streamcheck.NewChecker(),
-		consumers:  consumercheck.NewChecker(),
-		fences:     fencecheck.NewChecker(layout),
-		schedules:  schedulecheck.NewChecker(),
-		quiesce:    quiescecheck.NewChecker(consumes),
+		layout:         layout,
+		ops:            ops,
+		multiShard:     shardOf != nil,
+		shardOf:        shardOf,
+		consumes:       consumes,
+		windows:        windows,
+		wallClockMoved: wallClockMoved,
+		model:          txmodel.NewModel(layout),
+		ddl:            ddlcheck.NewChecker(),
+		probes:         probecheck.NewChecker(len(ops)),
+		idem:           idempotency.NewTracker(len(ops)),
+		tables:         tablecheck.NewTracker(),
+		shared:         sharedcheck.NewTracker(),
+		streams:        streamcheck.NewChecker(),
+		consumers:      consumercheck.NewChecker(),
+		fences:         fencecheck.NewChecker(layout),
+		schedules:      schedulecheck.NewChecker(),
+		quiesce:        quiescecheck.NewChecker(consumes),
 	}
 	c.idem.Index().TenantLayout = layout
 	c.findings.EnsureScenes(SceneManagerAndReports, SceneEqualNumbers, SceneInteractiveSameSnapshotPagination, ScenePageStoppedWithNoRow)

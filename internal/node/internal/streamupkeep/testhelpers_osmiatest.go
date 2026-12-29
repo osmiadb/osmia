@@ -5,6 +5,7 @@ package streamupkeep
 import (
 	"time"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/opt"
 )
@@ -16,11 +17,11 @@ func SweepIntervalDuration() time.Duration { return sweepInterval }
 // TransitionsName returns the executor task name of the stream transitions pass.
 func (r *Runner) TransitionsName() string { return r.transitions.name }
 
-// TransitionsStarted returns the start timestamp of the most recent transition pass.
-func (r *Runner) TransitionsStarted() time.Time { return r.transitions.started }
+// TransitionsStarted returns the monotonic start reading of the most recent transition pass.
+func (r *Runner) TransitionsStarted() clock.Mono { return r.transitions.started }
 
-// TransitionsAfter returns interval after the start of the most recent transition pass.
-func (r *Runner) TransitionsAfter(interval time.Duration) time.Time {
+// TransitionsAfter returns interval after the monotonic start of the most recent transition pass.
+func (r *Runner) TransitionsAfter(interval time.Duration) clock.Mono {
 	return r.transitions.after(interval)
 }
 

@@ -430,9 +430,13 @@ func TestTheConsumerValuesKeepTheirFields(t *testing.T) {
 			}
 		}
 	}
-	u := consumerkey.ConsumerUnsettled{EventID: ident16(0xab), Pos: math.MaxUint64, Place: consumerkey.ConsumerQueuePos{QueuedAt: math.MinInt64, EnqueueSeq: 3}}
+	u := consumerkey.ConsumerUnsettled{EventID: ident16(0xab), Pos: math.MaxUint64, Place: consumerkey.ConsumerQueuePos{QueuedAt: math.MinInt64, EnqueueSeq: 3}, AckWaitMicros: 30_000_000}
 	if got, err := consumerkey.DecodeConsumerUnsettled(consumerkey.EncodeConsumerUnsettled(u)); err != nil || got != u {
 		t.Errorf("unsettled: %+v, %v, want %+v", got, err, u)
+	}
+	neg := consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{EventID: ident16(0xab), AckWaitMicros: -1})
+	if _, err := consumerkey.DecodeConsumerUnsettled(neg); err == nil {
+		t.Errorf("DecodeConsumerUnsettled accepted negative ack_wait")
 	}
 	if got, err := consumerkey.DecodeConsumerTimeValue(consumerkey.EncodeConsumerTimeValue(math.MinInt64)); err != nil || got != math.MinInt64 {
 		t.Errorf("time: %d, %v", got, err)

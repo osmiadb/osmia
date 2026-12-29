@@ -12,6 +12,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvstage"
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
@@ -502,8 +503,8 @@ func TestCompletedSizeInlineCapAndExpireDrain(t *testing.T) {
 	if !ans.More {
 		t.Fatalf("inline eviction left excess bytes without More=true")
 	}
-	if wantDue := opt.Some(ids.EpochMicrosOf(e.clk.now)); ans.NextDue != wantDue {
-		t.Fatalf("inline eviction NextDue = %v, want %v", ans.NextDue, wantDue)
+	if wantDue := opt.Some(ids.EpochMicrosOf(e.clk.now)); ans.NextDue.Date != wantDue {
+		t.Fatalf("inline eviction NextDue = %v, want %v", ans.NextDue.Date, wantDue)
 	}
 	if deleted := countCompleted0x02Deletes(t, e, ans.LSN); deleted != commitrequest.MaxCompletedEvictPerSettle {
 		t.Fatalf("inline settle deleted %d 0x02 records, want %d", deleted, commitrequest.MaxCompletedEvictPerSettle)
@@ -927,8 +928,8 @@ func TestCompletedEvictionsDecideInConstantRounds(t *testing.T) {
 				t.Errorf("inline-settle deleted %d records, want %d", gotDel, commitrequest.MaxCompletedEvictPerSettle)
 			}
 			if tenantCount > commitrequest.MaxCompletedEvictPerSettle {
-				if wantDue := opt.Some(ids.EpochMicrosOf(e.clk.now)); ans.NextDue != wantDue || !ans.More {
-					t.Errorf("inline-settle excess left More=%t NextDue=%v, want More=true NextDue=%v", ans.More, ans.NextDue, wantDue)
+				if wantDue := opt.Some(ids.EpochMicrosOf(e.clk.now)); ans.NextDue.Date != wantDue || !ans.More {
+					t.Errorf("inline-settle excess left More=%t NextDue=%v, want More=true NextDue=%v", ans.More, ans.NextDue.Date, wantDue)
 				}
 			}
 		})
@@ -995,7 +996,7 @@ func newSpiedConsumerEnv(set *testSet) (*consumerEnv, *readSpyStats) {
 					e.ready[id]++
 				}
 			},
-			NextDue: func(ids.EpochMicros) {},
+			NextDue: func(commitrequest.NextDue) {},
 		}),
 	})
 	return e, stats
@@ -1386,6 +1387,7 @@ func testCompletedHelper(st *kvstage.Stage) *consumerCompleted {
 		kv:   st,
 		cons: nil,
 		now:  0,
+		mono: clock.Mono{},
 		set:  nil,
 		str: streamHooks{
 			preloadAllocSeq: nil,
@@ -1400,12 +1402,13 @@ func testCompletedHelper(st *kvstage.Stage) *consumerCompleted {
 			blockingTick: nil,
 			tickLeft:     nil,
 		},
-		leave:    nil,
-		setMore:  nil,
-		fence:    nil,
-		consMap:  nil,
-		consList: nil,
-		scanned:  0,
+		leave:     nil,
+		leaveMono: nil,
+		setMore:   nil,
+		fence:     nil,
+		consMap:   nil,
+		consList:  nil,
+		scanned:   0,
 	}}
 }
 

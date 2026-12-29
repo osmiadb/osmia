@@ -165,7 +165,7 @@ func TestTransitionIsSingleShotOnAbortedAndBuildAgain(t *testing.T) {
 		})
 		m := openTestMachine(t, clk, ex)
 		leaderZero := &stubLeader{answers: []commitrequest.Answer{
-			{Kind: commitrequest.Committed, LSN: 0, NextDue: opt.Some[ids.EpochMicros](100)},
+			{Kind: commitrequest.Committed, LSN: 0, NextDue: commitrequest.NextDue{Date: opt.Some[ids.EpochMicros](100)}},
 		}}
 		r, sh := newTestRunner(t, clk, ex, m, leaderZero)
 		r.transitions.done = map[Work]bool{}

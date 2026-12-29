@@ -8,6 +8,7 @@ import (
 	"connectrpc.com/connect/v2"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
+	"google.golang.org/protobuf/types/known/durationpb"
 
 	"github.com/osmiadb/osmia/internal/testkit/procrunner"
 )
@@ -235,6 +236,54 @@ func TestTheNodeOpensAtMost10000StreamsOfConsume(t *testing.T) {
 			active(limit - 1)
 			open(clients[1])
 			active(limit)
+		},
+	})
+}
+
+// FreezeClock stops the virtual clock, and AdvanceClock by exactly ack_wait
+// ends the running delivery before AdvanceClock returns.
+func TestFreezeAndAdvanceByExactAckWaitEndsDelivery(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  GRPCOnly("Consume requires bidirectional streaming over gRPC"),
+		config: InMemoryOnly("FreezeClock and AdvanceClock are served only with --in-memory"),
+		send:   BatchOnly("Consume and TestService are not interactive transactions"),
+		run: func(t *testing.T, c combination) {
+			cl := newClient(t, startIn(t, c.configuration), c.entryPoint)
+			cl.execDDL(t,
+				sqlStep("CREATE STREAM jobs "+globalEvents),
+				sqlStep("CREATE CONSUMER w ON jobs WITH (ack_wait = '10 seconds', max_deliver = 3, retry_delay_min = '1 minute', retry_delay_max = '1 minute')"),
+			)
+			freezeClock(t, cl)
+			cl.emitIn(t, "", emitStep("job"))
+			cs := cl.consume(t, "w")
+			cs.credit(t, 1)
+			_ = cs.next(t)
+
+			advance := func(d time.Duration) {
+				t.Helper()
+				res, err := cl.test.AdvanceClock(t.Context(), &osmiav1.AdvanceClockRequest{Delta: durationpb.New(d)})
+				if got := outcomeOf(t, "AdvanceClock", res, err); got.code != 0 {
+					t.Fatalf("AdvanceClock(%s) = %v, want ok", d, got)
+				}
+			}
+			stateOf := func() string {
+				t.Helper()
+				rows := cl.queryNotRecorded(t, "", "SELECT _state FROM unsettled_events(w)")
+				if len(rows) != 1 {
+					t.Fatalf("unsettled_events(w) returned %d rows, want 1", len(rows))
+				}
+				return rows[0].GetValues()[0].GetStringValue()
+			}
+
+			advance(10*time.Second - time.Nanosecond)
+			if got := stateOf(); got != "INFLIGHT" {
+				t.Fatalf("at ack_wait-1ns, state = %q, want INFLIGHT", got)
+			}
+			advance(time.Nanosecond)
+			if got := stateOf(); got != "RETRY_WAITING" {
+				t.Fatalf("immediately after AdvanceClock to exact ack_wait, state = %q, want RETRY_WAITING", got)
+			}
 		},
 	})
 }

@@ -303,8 +303,8 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !stAfter.Loaded || !stAfter.NextDue.IsSome() {
-			t.Fatalf("after cold-start transition: ConsumerState = %+v, want Loaded and a NextDue", stAfter)
+		if !stAfter.Loaded || !stAfter.NextDue.Mono.IsSome() {
+			t.Fatalf("after cold-start transition: ConsumerState = %+v, want Loaded and a NextDue.Mono", stAfter)
 		}
 
 		readMeta := func(id ids.ObjectID) consumerkey.ConsumerShardMeta {

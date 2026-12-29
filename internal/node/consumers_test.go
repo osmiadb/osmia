@@ -476,5 +476,5 @@ func TestTheConsumerSetOfEachDataShardHasThePauseOfTheOutbox(t *testing.T) {
 // consumersOnly returns the ConsumersConfig of source, whose Ready and
 // NextDue do nothing.
 func consumersOnly(source adjudicator.ConsumerSource) opt.Val[adjudicator.ConsumersConfig] {
-	return opt.Some(adjudicator.ConsumersConfig{Source: source, Ready: func([]ids.ObjectID) {}, NextDue: func(ids.EpochMicros) {}})
+	return opt.Some(adjudicator.ConsumersConfig{Source: source, Ready: func([]ids.ObjectID) {}, NextDue: func(commitrequest.NextDue) {}})
 }

@@ -209,7 +209,7 @@ func (s *consumerSettler) settle(op commitrequest.ConsumerSettle) kvstage.Step[s
 			delay = backoff(c.def, f.DeliverCount, jitter)
 		}
 		f.State, f.DueAt = consumerkey.StateRetryWaiting, s.core.now.Add(delay)
-		if _, ab, ok := s.core.putActive(c, t, b, op.EventID, f, &old).Unwrap(); !ok {
+		if _, ab, ok := s.core.putActive(c, t, b, op.EventID, f, &old, activeTimerNone).Unwrap(); !ok {
 			return ab.Into[struct{}]()
 		}
 		s.notifyWaiting(c, delay)
@@ -221,7 +221,7 @@ func (s *consumerSettler) settle(op commitrequest.ConsumerSettle) kvstage.Step[s
 		f.DeferCount++
 		delay, _ := op.Delay.Get()
 		f.State, f.DueAt = consumerkey.StateDeferred, s.core.now.Add(delay)
-		if _, ab, ok := s.core.putActive(c, t, b, op.EventID, f, &old).Unwrap(); !ok {
+		if _, ab, ok := s.core.putActive(c, t, b, op.EventID, f, &old, activeTimerNone).Unwrap(); !ok {
 			return ab.Into[struct{}]()
 		}
 		s.notifyWaiting(c, delay)
@@ -230,7 +230,7 @@ func (s *consumerSettler) settle(op commitrequest.ConsumerSettle) kvstage.Step[s
 			return kvstage.Fault[struct{}](dberr.New(reasons.ValueOutOfRange, "the time of the extension plus the ack_wait of the delivery is after the end of the range of TIMESTAMP, so the delivery has no deadline"))
 		}
 		f.DueAt = s.core.now.Add(f.AckWaitMicros)
-		return s.core.putActive(c, t, b, op.EventID, f, &old)
+		return s.core.putActive(c, t, b, op.EventID, f, &old, activeTimerStart)
 	default:
 		return kvstage.Fault[struct{}](fmt.Errorf("a settlement has the action %d, which has no meaning", op.Action))
 	}
@@ -294,7 +294,7 @@ func (s *consumerSettler) expireDeliveries(c *runConsumer, limit int) kvstage.St
 			continue
 		}
 		f, found := fv.Get()
-		if !found || !f.Delivering() || f.DueAt > s.core.now {
+		if !found || !f.Delivering() {
 			return kvstage.Fault[struct{}](fmt.Errorf("consumer %d has an expired delivery that its state does not hold", c.id))
 		}
 		items[i] = loaded{t: t, f: f}
@@ -333,7 +333,7 @@ func (s *consumerSettler) expireDeliveries(c *runConsumer, limit int) kvstage.St
 		}
 		old := f
 		f.State, f.DueAt = consumerkey.StateRetryWaiting, s.core.now.Add(backoff(c.def, f.DeliverCount, jitter))
-		if _, ab, ok := s.core.putActive(c, t, x.band, x.id, f, &old).Unwrap(); !ok {
+		if _, ab, ok := s.core.putActive(c, t, x.band, x.id, f, &old, activeTimerNone).Unwrap(); !ok {
 			return ab.Into[struct{}]()
 		}
 		c.delivery.notify = true
@@ -362,7 +362,7 @@ func (s *consumerSettler) expireConsumer(op commitrequest.ConsumerExpire) kvstag
 		return s.core.walkConsumer(c)
 	}
 	s.comp.wantShardCounts(c)
-	s.core.cons.classify(sched, s.core.now)
+	s.core.cons.classify(sched, s.core.mono)
 	if !expiryHeld() {
 		if _, ab, ok := s.expireDeliveries(c, maxConsumerChanges).Unwrap(); !ok {
 			return ab.Into[struct{}]()

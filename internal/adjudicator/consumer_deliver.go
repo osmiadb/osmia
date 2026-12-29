@@ -80,7 +80,7 @@ func (d *consumerDeliverer) redeliver(c *runConsumer, t *runCTenant, b consumerk
 	}
 	f.State, f.DueAt, f.AckWaitMicros, f.DeliveredAt = consumerkey.StateDelivering, d.core.now.Add(c.def.AckWaitMicros), c.def.AckWaitMicros, d.core.now
 	f.Token, f.ReceiptSeekEpoch = randomUint64(), t.stats.SeekEpoch
-	if _, ab, ok := d.core.putActive(c, t, b, id, f, &old).Unwrap(); !ok {
+	if _, ab, ok := d.core.putActive(c, t, b, id, f, &old, activeTimerStart).Unwrap(); !ok {
 		return ab.Into[struct{}]()
 	}
 	if err := d.delivered(c, t, id, f); err != nil {
@@ -113,7 +113,7 @@ func (d *consumerDeliverer) deliverPending(c *runConsumer, t *runCTenant, b cons
 		d.core.kv.PutConflict(lock, streamkey.EncodeStreamEventIDValue(id), false)
 		t.stats.Band(b).BlockedKeyCount++
 	}
-	if _, ab, ok := d.core.putActive(c, t, b, id, f, nil).Unwrap(); !ok {
+	if _, ab, ok := d.core.putActive(c, t, b, id, f, nil, activeTimerStart).Unwrap(); !ok {
 		return ab.Into[struct{}]()
 	}
 	if _, ab, ok := d.core.removePending(c, t, b, kv.Key, pos.QueuedAt, p.Event, true).Unwrap(); !ok {
@@ -582,7 +582,7 @@ func (d *consumerDeliverer) deliver(op commitrequest.ConsumerDeliver) kvstage.St
 	if !s.loaded {
 		return d.core.walkConsumer(c)
 	}
-	d.core.cons.classify(s, d.core.now)
+	d.core.cons.classify(s, d.core.mono)
 	if len(s.expired) > 0 {
 		if expiryHeld() {
 			return kvstage.Ready(struct{}{})

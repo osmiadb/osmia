@@ -433,9 +433,9 @@ func TestCausedByDeadLetterInsert(t *testing.T) {
 	})
 }
 
-// TestCausedByMaxSizeAndEventSizeExclusion verifies that _caused_by bytes are
+// TestCausedByMaxBytesAndEventSizeExclusion verifies that _caused_by bytes are
 // excluded from both max_bytes and the 1 MiB event-size limit.
-func TestCausedByMaxSizeAndEventSizeExclusion(t *testing.T) {
+func TestCausedByMaxBytesAndEventSizeExclusion(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
 		entry:  GRPCOnly("Consume uses HTTP/2 bidirectional streaming"),

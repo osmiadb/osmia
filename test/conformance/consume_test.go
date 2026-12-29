@@ -636,7 +636,7 @@ func TestTheTenantsOfAShardGetTheirEventsInTurn(t *testing.T) {
 // max_delivering_per_tenant bounds the events of a tenant in delivery or
 // waiting for a redelivery: a further event waits until one settles. It
 // does not bound the events of the other tenants.
-func TestMaxInflightPerTenantBoundsTheEventsOfATenantInProcess(t *testing.T) {
+func TestMaxDeliveringPerTenantBoundsTheEventsOfATenantInProcess(t *testing.T) {
 	parallel(t)
 	runScenario(t, consumeScenario(AllConfigs(), func(t *testing.T, cl *client) {
 		cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM jobs "+tenantEvents), sqlStep("CREATE CONSUMER w ON jobs SET max_delivering_per_tenant = 2"))

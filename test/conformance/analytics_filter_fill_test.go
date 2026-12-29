@@ -262,9 +262,9 @@ func TestAnalyticsFillGivesARowForEachBucketOfTimeBucket(t *testing.T) {
 	}, obsTable)
 }
 
-// The rules of FILL: STEP that is not a string literal fails with
-// TYPE_MISMATCH. FILL after a GROUP BY of two keys, of a key that is not
-// TIMESTAMP, or of a key that is no call of date_trunc or time_bucket, a
+// The rules of FILL: for date_trunc, a STEP that is not a string literal
+// fails with TYPE_MISMATCH. FILL after a GROUP BY of two keys, of a key that
+// is not TIMESTAMP, or of a key that is no call of date_trunc or time_bucket, a
 // STEP of another unit or width than the key, TIME ZONE missing for
 // date_trunc, another than the time zone of date_trunc, or present for
 // time_bucket fail with INVALID_REQUEST. A STEP that is not one unit or a

@@ -55,6 +55,7 @@ func TestStoreLoadOrInitPersistsLoadsAndRejectsCorruption(t *testing.T) {
 	var waitedLSN logentry.LSN
 	ld := &stubLeader{ans: commitrequest.Answer{Kind: commitrequest.Committed, LSN: 10}}
 	dh1, err := s.LoadOrInit(t.Context(), v, Committer{
+		NewID: Random,
 		Leading: func() (shardcommit.Leader, error) {
 			if !v.closed {
 				t.Error("view must be closed before commit")
@@ -155,9 +156,44 @@ func TestStoreLoadOrInitPersistsLoadsAndRejectsCorruption(t *testing.T) {
 	s5 := New()
 	ldAbort := &stubLeader{ans: commitrequest.Answer{Kind: commitrequest.Aborted}}
 	if _, err := s5.LoadOrInit(t.Context(), &stubView{}, Committer{
+		NewID:     Random,
 		Leading:   func() (shardcommit.Leader, error) { return ldAbort, nil },
 		Committed: shardcommit.CommittedOnly,
 	}); err == nil || s5.Get().IsSome() {
 		t.Fatalf("LoadOrInit aborted = (%v, some=%v), want error and None", err, s5.Get().IsSome())
+	}
+
+	// Missing NewID refuses instead of generating a random identity.
+	s6 := New()
+	if _, err := s6.LoadOrInit(t.Context(), &stubView{}, Committer{
+		Leading:   func() (shardcommit.Leader, error) { return ld2, nil },
+		Committed: shardcommit.CommittedOnly,
+	}); err == nil || s6.Get().IsSome() || ld2.commits != 0 {
+		t.Fatalf("LoadOrInit with nil NewID = (err=%v, some=%v, commits=%d), want error, None, 0 commits", err, s6.Get().IsSome(), ld2.commits)
+	}
+
+	// NewID error stops before committing and leaves Get unset.
+	newIDErr := errors.New("claim refused")
+	s7 := New()
+	if _, err := s7.LoadOrInit(t.Context(), &stubView{}, Committer{
+		NewID:     func(context.Context) (ids.DatabaseHistory, error) { return ids.DatabaseHistory{}, newIDErr },
+		Leading:   func() (shardcommit.Leader, error) { return ld2, nil },
+		Committed: shardcommit.CommittedOnly,
+	}); !errors.Is(err, newIDErr) || s7.Get().IsSome() || ld2.commits != 0 {
+		t.Fatalf("LoadOrInit with NewID error = (err=%v, some=%v, commits=%d), want %v, None, 0 commits", err, s7.Get().IsSome(), ld2.commits, newIDErr)
+	}
+
+	// Existing identity does not call NewID.
+	called := false
+	s8 := New()
+	if got, err := s8.LoadOrInit(t.Context(), &stubView{val: rawExisting[:], found: true}, Committer{
+		NewID: func(context.Context) (ids.DatabaseHistory, error) {
+			called = true
+			return ids.DatabaseHistory{}, newIDErr
+		},
+		Leading:   func() (shardcommit.Leader, error) { return ld2, nil },
+		Committed: shardcommit.CommittedOnly,
+	}); err != nil || got != dhExisting || called {
+		t.Fatalf("LoadOrInit existing with NewID = (%v, %v, called=%v), want (%v, nil, false)", got, err, called, dhExisting)
 	}
 }

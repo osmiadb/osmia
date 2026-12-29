@@ -286,6 +286,16 @@ func (h *fakeHost) Save(data []byte) error {
 	return nil
 }
 
+func (h *fakeHost) Remove() error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.keepErr != nil {
+		return h.keepErr
+	}
+	h.kept = opt.None[[]byte]()
+	return nil
+}
+
 func (h *fakeHost) MarkShipped(shardID ids.ShardID, lsn logentry.LSN) error {
 	h.mu.Lock()
 	h.callLog = append(h.callLog, "mark_shipped:"+string(shardID))

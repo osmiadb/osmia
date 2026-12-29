@@ -564,7 +564,7 @@ func TestDMLAndTTLMultiChunkScaleBackupRestoreClone(t *testing.T) {
 	}
 	runningID := startJob("", "START JOB UPDATE bk_run SET note = 'r-after'")
 
-	clk.step(2 * time.Second)
+	clk.step(time.Minute + 2*time.Second)
 	waitRestorablePast(t, cl, t0.Add(time.Second))
 
 	cloneDir := filepath.Join(t.TempDir(), "clone")

@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
+	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -112,6 +113,9 @@ type Options struct {
 	URL       string
 	DataDir   string
 	Retention time.Duration
+	// Records shares an already-created RecordStore for the data directory.
+	// When nil, the node creates one for <dir>/backup-state.
+	Records *RecordStore
 	// LastSend bounds the last send of a server that stops. nil sets no bound.
 	LastSend func(ctx context.Context) (context.Context, context.CancelFunc)
 }
@@ -306,6 +310,7 @@ type Shipper struct {
 	store             objstore.Store
 	destName          string
 	dataDir           string
+	records           *RecordStore
 	retention         time.Duration
 	host              Host
 	clk               clock.Clock
@@ -389,7 +394,7 @@ func New(cfg Config) (*Shipper, error) {
 		return time.Duration(testport.Threshold(int64(release), int64(s)))
 	}
 	s := &Shipper{
-		store: cfg.Store, destName: cfg.URL, dataDir: cfg.DataDir, retention: cfg.Retention, host: cfg.Host, clk: clk, logger: cfg.Logger,
+		store: cfg.Store, destName: cfg.URL, dataDir: cfg.DataDir, records: cfg.Records, retention: cfg.Retention, host: cfg.Host, clk: clk, logger: cfg.Logger,
 		onFirstLag: cfg.OnFirstLag, lastSend: cfg.LastSend, led: led,
 		walInterval:       orDefault(cfg.WALInterval, defaultWALInterval),
 		keepaliveInterval: orDefault(cfg.KeepaliveInterval, small(defaultKeepaliveInterval, smallKeepaliveInterval)),
@@ -438,6 +443,21 @@ func (s *Shipper) Start() {
 	if task != nil && !idle {
 		task.Wake()
 	}
+}
+
+// Claim claims the backup destination for a database that does not yet have an
+// identity in Meta, sharing this Shipper's store, URL, record store, clock, and
+// logger.
+func (s *Shipper) Claim(ctx context.Context, fsys vfs.FS, dir string) (ids.DatabaseHistory, error) {
+	return Claim(ctx, ClaimConfig{
+		Store:   s.store,
+		URL:     s.destName,
+		Records: s.records,
+		FS:      fsys,
+		Dir:     dir,
+		Clock:   s.clk,
+		Logger:  s.logger,
+	})
 }
 
 // Close stops the attached background task and releases any active held

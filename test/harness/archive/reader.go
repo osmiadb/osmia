@@ -17,16 +17,17 @@ import (
 )
 
 type readerState struct {
-	objs      map[string][]byte
-	used      map[string]bool
-	dbID      ids.DatabaseID
-	destID    backupfmt.DestinationID
-	floor     opt.Val[backupfmt.Floor]
-	floorKey  string
-	histories map[backupfmt.LogIndex]HistoryInfo
-	manifests map[string]cachedManifest
-	files     map[string]cachedFile
-	findings  []Finding
+	objs               map[string][]byte
+	used               map[string]bool
+	dbID               ids.DatabaseID
+	destID             backupfmt.DestinationID
+	floor              opt.Val[backupfmt.Floor]
+	floorKey           string
+	lastCloseWrittenAt opt.Val[backupfmt.UnixNanos]
+	histories          map[backupfmt.LogIndex]HistoryInfo
+	manifests          map[string]cachedManifest
+	files              map[string]cachedFile
+	findings           []Finding
 }
 
 func (r *readerState) add(kind FindingKind, obj, format string, args ...any) {
@@ -69,17 +70,18 @@ func Read(objs map[string][]byte) (opt.Val[Destination], []Finding) {
 		}
 	}
 	d := Destination{
-		destID:    r.destID,
-		identity:  identity,
-		current:   current,
-		logLen:    logLen,
-		floor:     r.floor,
-		histories: histList,
-		segments:  segments,
-		commits:   allCommits,
-		unused:    unused,
-		manifests: r.manifests,
-		files:     r.files,
+		destID:             r.destID,
+		identity:           identity,
+		current:            current,
+		logLen:             logLen,
+		floor:              r.floor,
+		lastCloseWrittenAt: r.lastCloseWrittenAt,
+		histories:          histList,
+		segments:           segments,
+		commits:            allCommits,
+		unused:             unused,
+		manifests:          r.manifests,
+		files:              r.files,
 	}
 	if fl, hasFloor := r.floor.Get(); hasFloor {
 		oldestTime, errMsg := d.verifyFloorOldestTime(fl)
@@ -267,6 +269,7 @@ func (r *readerState) readLog() (histList []HistoryInfo, current backupfmt.Histo
 			if !r.advanceFloor(e.key, it.Floor) {
 				return nil, backupfmt.HistoryRef{}, ids.DatabaseHistory{}, 0, false
 			}
+			r.lastCloseWrittenAt = opt.Some(it.WrittenAt)
 		}
 		logLen = e.idx
 	}

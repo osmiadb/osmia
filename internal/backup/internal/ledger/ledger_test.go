@@ -29,6 +29,7 @@ func (d *dir) Load() (opt.Val[[]byte], error) {
 }
 
 func (d *dir) Save(data []byte) error { d.data = data; return nil }
+func (d *dir) Remove() error          { d.data = nil; return nil }
 
 func dbID(t *testing.T, b byte) ids.DatabaseID {
 	t.Helper()

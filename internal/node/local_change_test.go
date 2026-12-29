@@ -162,7 +162,7 @@ func openLocalChangeNode(t *testing.T, dir string, clk clock.Clock, mutateOpts f
 
 func loadDirLocalChange(t *testing.T, dir string) (hasSource bool, mark opt.Val[backupfmt.UnixNanos]) {
 	t.Helper()
-	rec, err := backup.NewRecordStore(recordFile{fs: vfs.OS{}, dir: dir}).Get()
+	rec, err := backup.NewRecordStore(backup.NewFileRecord(vfs.OS{}, dir)).Get()
 	if err != nil {
 		t.Fatalf("load backup record: %v", err)
 	}
@@ -189,7 +189,7 @@ func clearLocalChange(t *testing.T, n *Node) {
 
 func writeRestoredSourceFile(t *testing.T, dir string, dbID ids.DatabaseID, histID ids.HistoryID) {
 	t.Helper()
-	rs := backup.NewRecordStore(recordFile{fs: vfs.OS{}, dir: dir})
+	rs := backup.NewRecordStore(backup.NewFileRecord(vfs.OS{}, dir))
 	itemID, err := backupfmt.NewItemID(bytes.NewReader(bytes.Repeat([]byte{0x11}, 16)))
 	if err != nil {
 		t.Fatal(err)
@@ -1182,7 +1182,7 @@ func TestLocalChangeClearedOnFirstStartAndNewEmptyDest(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, backup.RecordFile), recEnv, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		rs := backup.NewRecordStore(recordFile{fs: vfs.OS{}, dir: dir})
+		rs := backup.NewRecordStore(backup.NewFileRecord(vfs.OS{}, dir))
 		if err := rs.MarkLocalChange(t0); err != nil {
 			t.Fatal(err)
 		}

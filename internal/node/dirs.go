@@ -15,6 +15,20 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
+// HasDatabase reports whether Open began to make a database in the data
+// directory dir. A non-existent directory, an empty directory, or a directory
+// holding only other entries such as lost+found (without wal) reports false.
+func HasDatabase(fsys vfs.FS, dir string) (bool, error) {
+	_, err := fsys.Stat(filepath.Join(dir, WALDir))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read the data directory %s (%s): %w", dir, serverflags.DataDir.Name(), err)
+	}
+	return true, nil
+}
+
 func defaultShardIDs(initMap opt.Val[shardmap.Map]) []ids.ShardID {
 	if sm, ok := initMap.Get(); ok {
 		active := sm.ActiveTenantShards()

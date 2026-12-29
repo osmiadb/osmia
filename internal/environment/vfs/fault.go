@@ -149,6 +149,13 @@ func (f *Fault) LockCreate(name string) (io.Closer, error) {
 	return f.fs.LockCreate(name)
 }
 
+func (f *Fault) LockDir(name string) (io.Closer, error) {
+	if err := f.fail(ClassWrite, "lockdir", name); err != nil {
+		return nil, err
+	}
+	return f.fs.LockDir(name)
+}
+
 func (f *Fault) Statfs(name string) (DiskSpace, error) { return f.fs.Statfs(name) }
 
 // faultFile is an open file of a Fault.

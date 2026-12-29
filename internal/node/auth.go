@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/backup"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/atomicfile"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/fencetoken"
@@ -24,7 +25,6 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/gen/defs/serverexitcodes"
 	"github.com/osmiadb/osmia/internal/logging"
-	"github.com/osmiadb/osmia/internal/node/internal/atomicfile"
 	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/process/halt"
@@ -201,11 +201,21 @@ func CreateAdminToken(ctx context.Context, fsys vfs.FS, dir string, clk clock.Cl
 	if err := backup.CheckDataDirReady(fsys, dir); err != nil {
 		return "", err
 	}
+	hasDB, err := HasDatabase(fsys, dir)
+	if err != nil {
+		return "", err
+	}
+	records := backup.NewRecordStore(backup.NewFileRecord(fsys, dir))
+	if !hasDB {
+		if err := backup.CheckNoOpenStart(records, dir); err != nil {
+			return "", fmt.Errorf("create admin token: %w", err)
+		}
+	}
 	walDir := filepath.Join(dir, WALDir)
 	if err := checkExistingDir(fsys, walDir, "WAL directory"); err != nil {
 		return "", err
 	}
-	hasBackup, err := backup.NewRecordStore(recordFile{fs: fsys, dir: dir}).HasDestination()
+	hasBackup, err := records.HasDestination()
 	if err != nil {
 		return "", fmt.Errorf("create admin token: %w", err)
 	}

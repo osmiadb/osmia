@@ -18,12 +18,12 @@ import (
 
 	"github.com/osmiadb/osmia/internal/backup"
 	"github.com/osmiadb/osmia/internal/backup/objstore"
+	"github.com/osmiadb/osmia/internal/environment/atomicfile"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
-	"github.com/osmiadb/osmia/internal/node/internal/atomicfile"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
@@ -188,7 +188,7 @@ func (s *sourceNode) ship(t *testing.T, store objstore.Store) {
 
 func (s *sourceNode) shipWith(t *testing.T, store objstore.Store, host backup.Host) {
 	t.Helper()
-	records := backup.NewRecordStore(recordFile{fs: s.n.o.FS, dir: s.n.o.Dir})
+	records := backup.NewRecordStore(backup.NewFileRecord(s.n.o.FS, s.n.o.Dir))
 	shipper, err := backup.New(backup.Config{Store: store, URL: "mem://damaged-test", Retention: 24 * time.Hour, Records: records, Host: host, Clock: s.vc})
 	if err != nil {
 		t.Fatal(err)

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/backup"
@@ -73,10 +74,14 @@ var BackupFaultSceneNames = []string{
 const (
 	backupFaultBasePeriodicGap = 156*time.Hour + time.Minute
 	backupFaultBaseFenceOffset = 150 * time.Hour
-	backupFaultLargeRowBytes   = 3 << 20
-	backupFaultLargeRows       = 3
-	backupFaultTearBytes       = 64
-	backupFaultCloneBurstOps   = 3
+	// backupFaultGCPassWait is how long a run waits for a retention pass before
+	// it steps the clock so that the next one is due.
+	backupFaultGCPassWait    = 3 * time.Second
+	backupFaultMaxPassSteps  = 4
+	backupFaultLargeRowBytes = 3 << 20
+	backupFaultLargeRows     = 3
+	backupFaultTearBytes     = 64
+	backupFaultCloneBurstOps = 3
 )
 
 type backupFaultDriver func(ctx context.Context, dir string, s Seed, defects []string, res *Result) (int, error)
@@ -330,6 +335,53 @@ func postBase3GCPassCompleted(reqs []s3fake.RecordedRequest, prefix string, dest
 	return false
 }
 
+// retentionClock chooses the times to which a run steps the OS clock of the
+// server while it waits for retention to delete a base. It never moves the
+// clock back.
+type retentionClock struct {
+	// lastBase is the time at which the newest base became due.
+	lastBase backupfmt.UnixNanos
+	at       time.Time
+	aged     opt.Val[backupfmt.UnixNanos]
+	// passSteps counts the steps taken only to make a retention pass due. It is
+	// bounded so that the retention floor stays before the burst fence.
+	passSteps int
+}
+
+func newRetentionClock(lastBase time.Time) *retentionClock {
+	return &retentionClock{lastBase: backupfmt.UnixNanos(lastBase.UnixNano()), at: lastBase}
+}
+
+// next returns the time to set, once every shard has its newest base.
+// passListed says that a retention pass listed the archive after those bases,
+// and overdue says that the run waited long enough for the step to matter.
+func (c *retentionClock) next(passListed bool, lastClose opt.Val[backupfmt.UnixNanos], overdue bool) opt.Val[time.Time] {
+	from := c.at
+	if !passListed {
+		if !overdue || c.passSteps == backupFaultMaxPassSteps {
+			return opt.None[time.Time]()
+		}
+		c.passSteps++
+	} else {
+		// A Close must exist before the clock moves past its grace, or the
+		// server can stamp it after the step and it never ages.
+		closeAt, ok := lastClose.Get()
+		if !ok || closeAt < c.lastBase {
+			return opt.None[time.Time]()
+		}
+		if prev, ok := c.aged.Get(); ok && closeAt <= prev {
+			return opt.None[time.Time]()
+		}
+		c.aged = opt.Some(closeAt)
+		if t := time.Unix(0, int64(closeAt)).UTC(); t.After(from) {
+			from = t
+		}
+	}
+	// Past both the retention pass interval and the grace of a Close.
+	c.at = from.Add(time.Hour + time.Minute)
+	return opt.Some(c.at)
+}
+
 func pickPITRTarget(rng *rand.Rand, tMin, tSafe, minPref, maxPref backupfmt.UnixNanos) (time.Time, error) {
 	lo := max(tMin, minPref)
 	hi := min(tSafe, maxPref)
@@ -363,6 +415,48 @@ func (sw *backupSidecarWriter) record(eventIndex int, plan workload.BackupPreSen
 	})
 	sw.nextPreSend++
 	return history.WriteBackupSidecarFile(sw.path, sw.sidecar)
+}
+
+func initExistingBackupDataDir(
+	ctx context.Context,
+	dir string,
+	dataDir string,
+	defects []string,
+	authSeed opt.Val[uint64],
+	at time.Time,
+) error {
+	initWAL := filepath.Join(dir, fmt.Sprintf("%s-0", removedWALDir))
+	if err := os.MkdirAll(initWAL, 0o755); err != nil {
+		return fmt.Errorf("create init WAL dir: %w", err)
+	}
+	ctl, err := listenControl()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = ctl.close() }()
+	args := serverArgs(dataDir)
+	spec := serverSpec{
+		Args:              args,
+		KeepWAL:           initWAL,
+		SmallThresholds:   true,
+		Defects:           defects,
+		AuthBootstrapSeed: authSeed,
+		Scenes:            filepath.Join(dir, "init.scenes"),
+	}
+	initReq := controlRequest{Op: "clock", Name: testport.OsClock, Set: at.UTC().Format(time.RFC3339Nano)}
+	p, err := startServer(ctx, dir, "init.spec.json", spec, ctl, initReq)
+	if err != nil {
+		return err
+	}
+	_, sigErr := p.signalRunning(syscall.SIGTERM)
+	code, killed, waitErr := p.wait()
+	if err := errors.Join(sigErr, waitErr); err != nil {
+		return fmt.Errorf("stop init server before unreachable backup boot: %w", err)
+	}
+	if killed || code != 0 {
+		return fmt.Errorf("init server before unreachable backup boot exited code=%d killed=%v stderr=%s", code, killed, p.stderr())
+	}
+	return nil
 }
 
 func startBackupServerLife(

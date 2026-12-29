@@ -187,6 +187,12 @@
   * [引き継ぎ](#引き継ぎ)の切り口より後で、新しい歴史の最初の確定の切り口より前の時刻は、切り口の時刻と同じ状態に戻す。その間にデータディレクトリで変わったものは、新しい歴史の最初の確定に、まとめて入っているためである。切り口が、戻せない区間の中か、もう閉じられた範囲にあるときは、上の規則で断る。
   * 切り口を持たない引き継ぎ（[切り口と、捨てるもの](#切り口と捨てるもの)）があれば、それより前の時刻は範囲の外である。
 * 送るベースのチェックポイントと WAL のセグメントは、どれも、DB の ID を持つ。DB の ID は、空のデータディレクトリで DB を作ったときに決まる。高可用性構成では、すべてのノードが同じ ID を持つ。
+* データディレクトリにまだ DB がない状態（`lost+found` などの空のシステムディレクトリだけがある場合を含む）で `--backup-url` を指定してサーバーを起動するときは、データディレクトリにファイルやディレクトリを 1 つも作る前に必ず送り先を確かめる。
+  * 送り先にすでにバックアップの記録（最初の記録、最初の記録だけが消えて残った後の記録、または古い形式の印）がある場合は、手元に何も作らずに `startup_failed` を出し、終了コード `3` で終了する（同じバケットに無関係なファイルがあるだけでは断らない）。エラーには次を書く。
+    * 最初の記録があるとき：送り先の DB の ID と、「その DB を取り戻すなら `osmia restore` を使い、新しい DB を作るならバックアップのない送り先を `--backup-url` に指定すること」（手元は空のままなので、そのまま同じ `--data-dir` を `osmia restore` に渡せる）。
+    * 最初の記録だけが消えているときと、古い形式の印があるとき：その旨と、「バックアップのない送り先を `--backup-url` に指定すること」。どちらも `osmia restore` では復元できないので、`osmia restore` は案内しない。
+  * 送り先に届かず、バックアップの記録の有無を確かめられない場合も、手元に何も作らずに `startup_failed` を出し、終了コード `3` で終了する。新しいボリュームや空のコンテナで一時的な通信障害が重なったときに、空の新しい DB を作って `/readyz` を `200` にする事故を防ぎ、バケット名や認証情報の誤りも初回起動時に検出するためである（すでに DB が作られているデータディレクトリの起動では、送り先に届かなくてもこれまでどおり起動する）。
+  * 送り先に台帳の記録も古い形式の印もなく、条件付き作成が通る場合だけ、作る DB の ID を手元に記録して送り先の最初の記録を取ってから DB を開く。2 台の空のサーバーが同じ送り先で同時に起動した場合は、先に最初の記録を取った 1 台だけが起動し、負けた側は終了コード `3` で終了する。最初の記録を作る要求の答えが得られない場合は、手元の記録だけを残して終了コード `3` で終了し、次の起動がその続きから始める。
 * `osmia restore` で作った DB は、新しい ID を持つ。復元した時点より後の変更は、元の DB とは別の歴史になるためである。復元した DB は、`osmia takeover` で[引き継ぐ](#引き継ぎ)までは、元の DB の送り先では起動しない。引き継がないときは、バックアップのない別の送り先を `--backup-url` に指定する。
 * 送り先は、①「ないときだけ作る」条件付きの作成（S3 の `If-None-Match: *` 付き `PUT`、`file://` の排他作成）ができること、② 名前を指定した読み取りが直ちに最新の結果（「ない」および消した後の「ない」を含む）を返すこと、③ 書き込み途中のファイルが見えないこと、④ サーバーと送り先の間の中継（リバースプロキシなど）が、書き込みの要求を自分で繰り返さないこと、の 4 つを満たさなければならない（ファイル一覧の遅れは許す）。④ を満たさないと、送り先を空にして使い直したときに、前の最初の記録が遅れて届いて戻り、復元できないバックアップになることがある。サーバーはこれを検出できない。条件付き作成ができない送り先や、古い形式の印がある送り先は使えず、起動時に `startup_failed`（終了コード `3`）で断る。送り先のファイルを日数で自動的に消す設定（S3 のライフサイクル規則など）は付けない。送り先の最初の記録が消えると、残りがあっても復元できない。送り先を空にして使い直すときは、そこへ送っていたサーバーを先に止め、最初の記録（`log/` の下）を含めて全部を消す。消した後に、前のバックアップのファイルをそこへ戻さない。前のサーバーが後から書いたファイルは、新しいバックアップには混ざらないが、消えずに残る。
 * 1 つの送り先は、1 つの DB だけが使う。いまの歴史は 1 つだけであり、`osmia takeover` だけが次の歴史を始める（[引き継ぎ](#引き継ぎ)）。1 つの歴史に、2 つのデータディレクトリの変更が混ざることはない。データディレクトリは、正規化した送り先 URL（末尾 `/` の有無、`file://` の絶対パス、`s3://` のバケット・プレフィックス・エンドポイント・リージョンをそろえたもの）ごとに、自分が最後に確認した位置と送ろうとしていた候補を手元に記録する。また、起動するたびに他のファイルを送る前に送り先の列の次の位置に「起動の確定」を 1 件取り、確定を書いた後も送り先を再確認してから手元の WAL を手放す。
@@ -221,6 +227,25 @@
 バックアップの送り先を理由に起動を断るとき、サーバーは理由を `startup_failed` の `error` に書く。直し方のコマンドがあれば、そのまま打てる形で必ず書く。ほかの文面は変わることがある。下の例は、読みやすいように改行している。実際の `error` は 1 行であり、改行は空白 1 つになる。`stderr` には書かない。
 
 ```text
+# 空のディレクトリで、送り先にもうバックアップがある
+data directory "/var/lib/osmia/data" has no database, but backup destination "s3://my-bucket/prod" already holds database 019412a4-7c1b-7000-8000-112233445566
+  To restore that database into this directory: osmia restore --from 's3://my-bucket/prod' --data-dir '/var/lib/osmia/data'
+  To make the restored directory take over this backup destination afterwards: osmia takeover --to 's3://my-bucket/prod' --data-dir '/var/lib/osmia/data'
+  To make a new database instead: specify a new --backup-url that has no backup
+
+# 空のディレクトリで、送り先に届かない
+data directory "/var/lib/osmia/data" has no database, and backup destination "s3://my-bucket/prod" did not answer, so it is unknown whether a backup exists there: <cause>
+
+# 空のディレクトリで、送り先のバックアップの最初の記録だけが消えている
+data directory "/var/lib/osmia/data" has no database, but backup destination "s3://my-bucket/prod" holds records of a backup of database 019412a4-7c1b-7000-8000-112233445566 whose first record is gone; that backup cannot be restored; to make a new database, specify a new --backup-url that has no backup
+
+# 空のディレクトリで、送り先の最初の記録を作る要求に答えがない
+data directory "/var/lib/osmia/data" has no database yet: backup destination "s3://my-bucket/prod" did not answer whether its first record was made: <cause>
+  To go on from here, start the server again with the same --backup-url
+
+# 最初の記録の答えを待っているディレクトリを、--backup-url を付けずに起動した
+data directory "/var/lib/osmia/data" has no database yet, and waits for the first record at backup destination "s3://my-bucket/prod"; start the server with --backup-url 's3://my-bucket/prod' first, or use an empty data directory
+
 # 復元したディレクトリを、引き継ぐ前に復元元の送り先で起動した（復元したときの歴史が、いまの歴史である）
 this data directory was restored from backup destination "s3://my-bucket/prod", and has not taken it over
   To make THIS data directory the active history there: osmia takeover --to 's3://my-bucket/prod' --data-dir '/var/lib/osmia/data'

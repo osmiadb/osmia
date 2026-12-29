@@ -217,7 +217,12 @@ func noFault(vfs.Class, string) error { return nil }
 
 func TestBackupHoldsAfterAStopBeforeASyncAndALossOfPower(t *testing.T) {
 	before := map[string]func(t *testing.T, d *backupDisk){
-		"first bases": func(*testing.T, *backupDisk) {},
+		"first bases": func(t *testing.T, d *backupDisk) {
+			// Give the database its Meta identity before injecting destination
+			// I/O errors so the test covers power loss during the first upload
+			// of an existing database rather than an uninitialized claim.
+			d.runNode(t, d.rec, "/data", nil, func(*queryprocessor.Processor, *background.Executor) {})
+		},
 		"only WAL": func(t *testing.T, d *backupDisk) {
 			d.commit(t, noFault)
 		},

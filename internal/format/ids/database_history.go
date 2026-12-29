@@ -120,6 +120,25 @@ func NewDatabaseHistory(dbID DatabaseID, number HistoryNumber, historyID History
 	return h, nil
 }
 
+// NewInitialDatabaseHistory reads random database and history IDs from r
+// (typically crypto/rand.Reader) and returns a DatabaseHistory with history
+// number 1.
+func NewInitialDatabaseHistory(r io.Reader) (DatabaseHistory, error) {
+	dbID, err := NewDatabaseID(r)
+	if err != nil {
+		return DatabaseHistory{}, fmt.Errorf("create initial database ID: %w", err)
+	}
+	histID, err := NewHistoryID(r)
+	if err != nil {
+		return DatabaseHistory{}, fmt.Errorf("create initial history ID: %w", err)
+	}
+	id, err := NewDatabaseHistory(dbID, 1, histID)
+	if err != nil {
+		return DatabaseHistory{}, fmt.Errorf("create initial database history: %w", err)
+	}
+	return id, nil
+}
+
 // Validate reports whether h holds a non-zero database ID, a history number
 // of at least 1, and a non-zero history ID.
 func (h DatabaseHistory) Validate() error {

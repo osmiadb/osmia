@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/serverexitcodes"
@@ -58,7 +60,11 @@ func backupUnreachableFaultRun(ctx context.Context, dir string, s Seed, defects 
 	defer func() { _ = ctl.close() }()
 
 	t0 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
-	p, err := startBackupServerLife(ctx, dir, 0, filepath.Join(dir, "data"), env, opt.Some(backupURL), defects, opt.None[uint64](), ctl, opt.Some(t0), true)
+	dataDir := filepath.Join(dir, "data")
+	if err := initExistingBackupDataDir(ctx, dir, dataDir, defects, opt.None[uint64](), t0); err != nil {
+		return 0, err
+	}
+	p, err := startBackupServerLife(ctx, dir, 0, dataDir, env, opt.Some(backupURL), defects, opt.None[uint64](), ctl, opt.Some(t0), true)
 	if err != nil {
 		return 0, err
 	}
@@ -533,7 +539,9 @@ func runBackupKillInBaseUpload(ctx context.Context, dir string, s Seed, defects 
 		base1Deleted bool
 		allBase3     bool
 		gcDone       bool
-		graceStepped bool
+		steps        = newRetentionClock(tBase3)
+		passDue      time.Time
+		clockErr     error
 		postGCDest   archive.Destination
 	)
 	gcWitnessed := waitForArchiveCondition(backupShipTimeout, func() bool {
@@ -551,18 +559,35 @@ func runBackupKillInBaseUpload(ctx context.Context, dir string, s Seed, defects 
 		}
 		allBase3 = allShardsAdvancedManifests(base2Latest, latestBaseManifestKeys(dest, backupPrefix), wantShards)
 		gcDone = postBase3GCPassCompleted(srv.Requests(), backupPrefix, dest.DestinationID(), dest.CurrentHistory(), wantShards, base2Latest)
-		if allBase3 && gcDone && !base1Deleted && !graceStepped {
-			// A Close written at tBase3 waits gcGrace (1h) before deleting base 1.
-			graceStepped = true
-			_ = advanceOSClock(p1.control, time.Hour+time.Minute)
-			return false
-		}
 		if base1Deleted && allBase3 && gcDone {
 			postGCDest = dest
 			return true
 		}
+		if !allBase3 {
+			return false
+		}
+		// A pass that was under way when the clock reached tBase3 can finish
+		// after the last base 3 upload, and its next pass is then an interval
+		// away on a clock that only the harness moves.
+		now := clock.Monotonic()
+		if passDue.IsZero() {
+			passDue = now.Add(backupFaultGCPassWait)
+		}
+		target, step := steps.next(gcDone, dest.LastCloseWrittenAt(), !now.Before(passDue)).Get()
+		if !step {
+			return false
+		}
+		passDue = now.Add(backupFaultGCPassWait)
+		if _, err := setOSClock(p1.control, target); err != nil {
+			clockErr = err
+			return true
+		}
 		return false
 	})
+	if clockErr != nil {
+		_, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
+		return 0, errors.Join(clockErr, serr)
+	}
 	if !gcWitnessed {
 		_, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
 		return 0, errors.Join(fmt.Errorf("retention GC after base 3 not witnessed (base1Deleted=%t allBase3=%t postBase3GC=%t); keys=%v", base1Deleted, allBase3, gcDone, srv.Keys()), serr)
@@ -637,21 +662,14 @@ func backupTornUploadAndContentionFaultRun(ctx context.Context, dir string, s Se
 	var (
 		tornKey         atomic.Pointer[string]
 		missedMarkerGet atomic.Bool
+		putLog1Seen     atomic.Bool
 	)
-	// The first node keeps reading log/1 while the second one boots, so the
-	// one missed read has to pick the second node by the key that signs it.
-	const secondAccessKey = "harness-second-ak"
 	histPfx := "/" + bucket + "/" + backupPrefix + "h/"
 	log1Path := "/" + bucket + "/" + backupPrefix + backupfmt.FirstItemKey().String()
 	srv.SetFault(func(r *http.Request) s3fake.FaultAction {
 		if r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, histPfx) && tornKey.Load() == nil {
 			if tornKey.CompareAndSwap(nil, new(strings.TrimPrefix(r.URL.Path, "/"+bucket+"/"))) {
 				return s3fake.FaultAction{CloseConn: true, TearBodyBytes: backupFaultTearBytes}
-			}
-		}
-		if r.Method == http.MethodGet && r.URL.Path == log1Path && strings.Contains(r.Header.Get("Authorization"), "Credential="+secondAccessKey+"/") {
-			if missedMarkerGet.CompareAndSwap(false, true) {
-				return s3fake.FaultAction{Status: http.StatusNotFound, Code: "NoSuchKey", Message: "simulated race miss"}
 			}
 		}
 		return s3fake.FaultAction{}
@@ -736,10 +754,33 @@ func backupTornUploadAndContentionFaultRun(ctx context.Context, dir string, s Se
 		return 0, errors.Join(errors.New("node 1 log/1 missing before contention boot"), serr)
 	}
 
-	// Boot a second database against the same destination, forcing its initial
-	// GET log/1 to miss once so PutExclusive (If-None-Match: *) hits 412.
-	srv.ClearRequests()
-	env2 := isolatedS3Env(srv)
+	// Boot a second database against a destination holding only node 1's log/1
+	// (no log/2 yet). Each GET log/1 of the second node misses until it sends
+	// PUT log/1, as if log/1 appears just before that PUT, so PutExclusiveOnce
+	// (If-None-Match: *) hits 412 and the read after it finds the real log/1.
+	raceSrv := s3fake.New(s3fake.Options{Bucket: bucket, ConditionalMode: condMode})
+	defer raceSrv.Close()
+	if err := seedS3RawObject(ctx, raceSrv, log1Key, origLog1); err != nil {
+		_, _, serr := endServer(p1, dir, 0, syscall.SIGTERM)
+		return 0, errors.Join(err, serr)
+	}
+	// Match the second node by its signing key so the injected 404 hits only the
+	// second node.
+	const secondAccessKey = "harness-second-ak"
+	raceSrv.SetFault(func(r *http.Request) s3fake.FaultAction {
+		if r.URL.Path != log1Path || !strings.Contains(r.Header.Get("Authorization"), "Credential="+secondAccessKey+"/") {
+			return s3fake.FaultAction{}
+		}
+		switch {
+		case r.Method == http.MethodPut:
+			putLog1Seen.Store(true)
+		case r.Method == http.MethodGet && !putLog1Seen.Load():
+			missedMarkerGet.Store(true)
+			return s3fake.FaultAction{Status: http.StatusNotFound, Code: "NoSuchKey", Message: "simulated race miss"}
+		}
+		return s3fake.FaultAction{}
+	})
+	env2 := isolatedS3Env(raceSrv)
 	env2["AWS_ACCESS_KEY_ID"] = secondAccessKey
 	p2, err := startBackupServerLife(ctx, dir, 1, filepath.Join(dir, "data-2"), env2, opt.Some(backupURL), defects, opt.None[uint64](), nil, opt.None[time.Time](), true)
 	if err != nil {
@@ -757,9 +798,9 @@ func backupTornUploadAndContentionFaultRun(ctx context.Context, dir string, s Se
 		return 0, errors.Join(waitErr, serr)
 	}
 	stdout2 := p2.stdout()
-	afterLog1, hasAfter := srv.RawObject(log1Key)
+	afterLog1, hasAfter := raceSrv.RawObject(log1Key)
 	var sawCondConflict bool
-	for _, rq := range srv.Requests() {
+	for _, rq := range raceSrv.Requests() {
 		if rq.Method == http.MethodPut && rq.Key == log1Key && rq.IfNoneMatch == "*" && rq.Status == wantStatus {
 			sawCondConflict = true
 			break
@@ -799,6 +840,22 @@ func backupTornUploadAndContentionFaultRun(ctx context.Context, dir string, s Se
 		return 1, nil
 	}
 	return 0, nil
+}
+
+func seedS3RawObject(ctx context.Context, srv *s3fake.Server, key string, data []byte) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, srv.URL()+"/"+srv.Bucket()+"/"+key, bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("seed %s status = %d, want 200", key, resp.StatusCode)
+	}
+	return nil
 }
 
 func tornKeyRecovered(srv *s3fake.Server, key string) bool {
@@ -1070,7 +1127,33 @@ func backupClockSkewRefLSNPITRFaultRun(ctx context.Context, dir string, s Seed, 
 	return 0, nil
 }
 
+// copyDirAttempts bounds the copies of a directory whose files are removed
+// while they are copied.
+const copyDirAttempts = 5
+
+// copyDirSkipLock copies src to dst without the top-level LOCK file. A server
+// may run on src and remove a file during the copy, so a copy that misses a
+// file starts again from an empty dst.
 func copyDirSkipLock(src, dst string) error {
+	return copyDirSkipLockReading(src, dst, os.ReadFile)
+}
+
+func copyDirSkipLockReading(src, dst string, readFile func(string) ([]byte, error)) error {
+	for attempt := 1; ; attempt++ {
+		err := copyDirOnce(src, dst, readFile)
+		if !errors.Is(err, fs.ErrNotExist) || attempt == copyDirAttempts {
+			return err
+		}
+		if _, serr := os.Stat(src); serr != nil {
+			return errors.Join(err, serr)
+		}
+		if rerr := os.RemoveAll(dst); rerr != nil {
+			return errors.Join(err, rerr)
+		}
+	}
+}
+
+func copyDirOnce(src, dst string, readFile func(string) ([]byte, error)) error {
 	return filepath.WalkDir(src, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -1086,7 +1169,7 @@ func copyDirSkipLock(src, dst string) error {
 		if d.IsDir() {
 			return os.MkdirAll(target, 0o755)
 		}
-		data, rerr := os.ReadFile(p)
+		data, rerr := readFile(p)
 		if rerr != nil {
 			return rerr
 		}

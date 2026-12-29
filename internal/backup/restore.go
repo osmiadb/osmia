@@ -547,6 +547,16 @@ func (s stagingRecordFile) Save(data []byte) error {
 	return writeConfinedFile(s.root, RecordFile, data)
 }
 
+func (s stagingRecordFile) Remove() error {
+	if err := s.root.Remove(RecordFile); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("remove staged backup record %s: %w", s.Path(), err)
+	}
+	if err := s.root.SyncDir("."); err != nil {
+		return fmt.Errorf("sync staging directory %s: %w", s.dir, err)
+	}
+	return nil
+}
+
 func writeRestoredSource(stagingRoot vfs.Root, stagingDir string, src backupfmt.BackupSource) error {
 	records := NewRecordStore(stagingRecordFile{root: stagingRoot, dir: stagingDir})
 	if err := records.Update(func(rec *backupfmt.BackupRecord) error {

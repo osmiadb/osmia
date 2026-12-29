@@ -11,15 +11,29 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 )
 
+// RemoveTemp removes path+".tmp" if it exists and reports whether a file was
+// removed.
+func RemoveTemp(fsys vfs.FS, path string) (bool, error) {
+	tmp := path + ".tmp"
+	err := fsys.Remove(tmp)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("remove stale temp file %s: %w", tmp, err)
+	}
+	return true, nil
+}
+
 // WriteTemp removes any stale path+".tmp" file, creates path+".tmp" with
 // owner-only permissions (0600 on OS filesystems), writes all bytes of data,
 // syncs, and closes it. On error it attempts to remove path+".tmp" before
 // returning the error. Error messages never include data.
 func WriteTemp(fsys vfs.FS, path string, data []byte) error {
-	tmp := path + ".tmp"
-	if err := fsys.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("remove stale temp file %s: %w", tmp, err)
+	if _, err := RemoveTemp(fsys, path); err != nil {
+		return err
 	}
+	tmp := path + ".tmp"
 	f, err := fsys.Create(tmp)
 	if err != nil {
 		return fmt.Errorf("create temp file %s: %w", tmp, err)

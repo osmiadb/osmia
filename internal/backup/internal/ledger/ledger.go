@@ -37,7 +37,14 @@
 //     entry becomes active.
 //   - The record holds at most 8 destinations and records only what the data
 //     directory saw at each destination. The caller supplies the own
-//     ids.DatabaseHistory.
+//     ids.DatabaseHistory to Boot; Claim either reuses the identity of an open
+//     start in the record or generates a new one.
+//   - Claim refuses a record that names an earlier database (a KnownLog, a
+//     restore source, a takeover, or a superseded mark), and accepts an
+//     existing log/1 only when its ID belongs to an open start in the record
+//     (from any URL). It never settles the open start; Boot does so after Meta
+//     stores the identity. A losing claim removes only its URL's open start and
+//     removes the local record file via Local.Remove when nothing remains.
 //   - Every name except log/1 and create-check carries the ID of log item 1, the
 //     DestinationID.
 //     A reader ignores names with another ID, and refuses an object that names
@@ -829,47 +836,14 @@ func (l *Ledger) claim(ctx context.Context, own ids.DatabaseHistory, now time.Ti
 // a new ID that is durable in the record. The save of the first ID also saves
 // the entry. The caller sends the item once.
 func (l *Ledger) newStart(open backupfmt.OpenStart, now time.Time) ([]byte, error) {
-	id, err := backupfmt.NewItemID(rand.Reader)
+	_, saved, env, err := appendOpenStart(l.records, l.url, opt.Some(open.Identity), now)
 	if err != nil {
-		return nil, err
-	}
-	var saved backupfmt.LocalHistory
-	if err := l.records.Update(func(rec *backupfmt.BackupRecord) error {
-		entry := backupfmt.LocalHistory{
-			URL: l.url,
-			State: backupfmt.OpenStart{
-				Identity:    open.Identity,
-				SentItemIDs: []backupfmt.ItemID{id},
-			},
-		}
-		for _, h := range rec.Histories {
-			existing, ok := h.State.(backupfmt.OpenStart)
-			if !ok || h.URL != l.url {
-				continue
-			}
-			kept := existing.SentItemIDs[max(0, len(existing.SentItemIDs)+1-backupfmt.MaxSentItemIDs):]
-			entry.State = backupfmt.OpenStart{
-				Identity:    open.Identity,
-				SentItemIDs: append(slices.Clone(kept), id),
-			}
-			break
-		}
-		rec.Histories = pushHistory(withoutOpenStart(rec.Histories, l.url), entry)
-		saved = cloneLocalHistory(entry)
-		return nil
-	}); err != nil {
 		return nil, err
 	}
 	next := l.knowledge
 	next.setCur(saved)
 	l.knowledge, l.saved = next, next
-	return encodeItem(backupfmt.StartItem{
-		Version:   backupfmt.LogItemVersion,
-		ID:        id,
-		WrittenAt: backupfmt.UnixNanos(now.UnixNano()),
-		Identity:  open.Identity,
-		Current:   backupfmt.HistoryRef{Index: 1, ID: open.Identity.HistoryID()},
-	})
+	return env, nil
 }
 
 // follow makes the last item of the log the last known one. A server that has

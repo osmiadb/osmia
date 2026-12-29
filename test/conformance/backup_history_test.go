@@ -165,9 +165,9 @@ func TestBackupDestinationHasOneHistory(t *testing.T) {
 			reason, has := queryNullableString(t, cl1, "backup_halt_reason")
 			return has && reason == "HISTORY_CONFLICT"
 		})
-		if !hasEvent(s1.p.logLines(), "backup_history_conflict") {
-			t.Fatalf("expected backup_history_conflict event, got %v", s1.p.logLines())
-		}
+		eventually(t, "backup_history_conflict event", func() bool {
+			return hasEvent(s1.p.logLines(), "backup_history_conflict")
+		})
 		if got := consumerSeries(endpointsScrape(t, s1), "osmia_backup_halted", map[string]string{"reason": "history_conflict"})[""]; got != 1 {
 			t.Fatalf("osmia_backup_halted{reason=history_conflict} = %v, want 1", got)
 		}
@@ -204,9 +204,9 @@ func TestBackupDestinationHasOneHistory(t *testing.T) {
 			reason, has := queryNullableString(t, cl, "backup_halt_reason")
 			return has && reason == "DESTINATION_MISSING"
 		})
-		if !hasEvent(s.p.logLines(), "backup_destination_missing") {
-			t.Fatalf("expected backup_destination_missing event, got %v", s.p.logLines())
-		}
+		eventually(t, "backup_destination_missing event", func() bool {
+			return hasEvent(s.p.logLines(), "backup_destination_missing")
+		})
 		if got := consumerSeries(endpointsScrape(t, s), "osmia_backup_halted", map[string]string{"reason": "destination_missing"})[""]; got != 1 {
 			t.Fatalf("osmia_backup_halted{reason=destination_missing} = %v, want 1", got)
 		}
@@ -795,6 +795,10 @@ func TestSIGTERMWhenBackupAlreadyHalted(t *testing.T) {
 			return s3fake.FaultAction{Status: http.StatusServiceUnavailable, Code: "SlowDown", Message: "down"}
 		})
 		srcDir := t.TempDir()
+		initS := awaitServer(t, startOsmia(t, []string{"--listen", listenAnyPort, "--data-dir", srcDir}, nil))
+		if code := initS.stop(t); code != 0 {
+			t.Fatalf("init server exit = %d, want 0", code)
+		}
 		s, _ := startBackupServer(t, srcDir, "s3://halt-in-use/p", nil, s3Env(srv, false), false)
 		eventually(t, "backup_failing logged at unreachable boot", func() bool {
 			return hasEvent(s.p.logLines(), "backup_failing")
@@ -826,6 +830,258 @@ func TestSIGTERMWhenBackupAlreadyHalted(t *testing.T) {
 		pRestart := startOsmia(t, []string{"--listen", listenAnyPort, "--data-dir", srcDir, "--backup-url", "s3://halt-in-use/p"}, s3Env(srv, false))
 		if code := pRestart.wait(t); code != 3 {
 			t.Fatalf("restart exit = %d, want 3", code)
+		}
+	})
+}
+
+func TestANewDatabaseNeedsAnAnswerOfTheDestination(t *testing.T) {
+	parallel(t)
+
+	t.Run("unreachable_s3_exits_3_and_leaves_dir_empty", func(t *testing.T) {
+		srv := s3fake.New(s3fake.Options{Bucket: "m51-unreach", ConditionalMode: s3fake.Conditional412})
+		defer srv.Close()
+		srv.SetFault(func(*http.Request) s3fake.FaultAction {
+			return s3fake.FaultAction{Status: http.StatusServiceUnavailable, Code: "SlowDown", Message: "down"}
+		})
+		for _, withLostFound := range []bool{false, true} {
+			dir := t.TempDir()
+			if withLostFound {
+				if err := os.Mkdir(filepath.Join(dir, "lost+found"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			p := startOsmia(t, []string{"--listen", listenAnyPort, "--data-dir", dir, "--backup-url", "s3://m51-unreach/p"}, s3Env(srv, false))
+			if code := p.wait(t); code != 3 {
+				t.Fatalf("withLostFound=%v exit = %d, want 3 (logs=%v)", withLostFound, code, p.logLines())
+			}
+			if !hasEvent(p.logLines(), "startup_failed") || hasEvent(p.logLines(), "server_started") {
+				t.Fatalf("withLostFound=%v unexpected logs: %v", withLostFound, p.logLines())
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if withLostFound {
+				if len(entries) != 1 || entries[0].Name() != "lost+found" {
+					t.Fatalf("lost+found dir modified: %v", entries)
+				}
+			} else if len(entries) != 0 {
+				t.Fatalf("empty dir not left empty: %v", entries)
+			}
+		}
+	})
+
+	t.Run("foreign_db_exits_3_names_id_and_osmia_restore_then_restore_works", func(t *testing.T) {
+		bdir := t.TempDir()
+		s1, _ := startBackupServer(t, t.TempDir(), "file://"+bdir, nil, nil, false)
+		cl1 := newClient(t, s1, entryGRPC)
+		cl1.execDDL(t, sqlStep("CREATE TABLE t (id INT64, v STRING, PRIMARY KEY (id))"))
+		cl1.batch(t, sqlStep("INSERT INTO t (id, v) VALUES (1, 'kept')"))
+		waitBackupReady(t, cl1)
+		if code := s1.stop(t); code != 0 {
+			t.Fatalf("s1 stop = %d, want 0", code)
+		}
+		firstRaw, err := os.ReadFile(filepath.Join(bdir, "log", "00000000000000000001"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ownerID := fmt.Sprintf("%x", firstRaw[12:28])
+		// Match UUID hyphenated form emitted by ids.DatabaseID.String().
+		ownerUUID := ownerID[0:8] + "-" + ownerID[8:12] + "-" + ownerID[12:16] + "-" + ownerID[16:20] + "-" + ownerID[20:32]
+
+		dir2 := t.TempDir()
+		p2 := startOsmia(t, []string{"--listen", listenAnyPort, "--data-dir", dir2, "--backup-url", "file://" + bdir}, nil)
+		if code := p2.wait(t); code != 3 {
+			t.Fatalf("second DB exit = %d, want 3 (logs=%v)", code, p2.logLines())
+		}
+		joined := fmt.Sprint(p2.logLines())
+		if !strings.Contains(joined, ownerUUID) || !strings.Contains(joined, "osmia restore") || !strings.Contains(joined, "--backup-url") {
+			t.Fatalf("refusal logs missing owner UUID %s / osmia restore / --backup-url: %v", ownerUUID, p2.logLines())
+		}
+		if entries, err := os.ReadDir(dir2); err != nil || len(entries) != 0 {
+			t.Fatalf("dir2 not empty after refusal: entries=%v err=%v", entries, err)
+		}
+		res := runCLI(t, []string{"restore", "--from", "file://" + bdir, "--data-dir", dir2}, nil, "")
+		if res.code != 0 {
+			t.Fatalf("osmia restore into refused empty dir2 failed (%d): %s %s", res.code, res.stdout, res.stderr)
+		}
+	})
+
+	t.Run("missing_log1_with_log2_exits_3_and_leaves_dir_empty", func(t *testing.T) {
+		bdir := t.TempDir()
+		s1, _ := startBackupServer(t, t.TempDir(), "file://"+bdir, nil, nil, false)
+		waitBackupReady(t, newClient(t, s1, entryGRPC))
+		if code := s1.stop(t); code != 0 {
+			t.Fatalf("s1 stop = %d, want 0", code)
+		}
+		firstRaw, err := os.ReadFile(filepath.Join(bdir, "log", "00000000000000000001"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		key2, item2 := newerStart(t, firstRaw)
+		if err := os.WriteFile(filepath.Join(bdir, filepath.FromSlash(key2)), item2, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(bdir, "log", "00000000000000000001")); err != nil {
+			t.Fatal(err)
+		}
+
+		dir := t.TempDir()
+		p := startOsmia(t, []string{"--listen", listenAnyPort, "--data-dir", dir, "--backup-url", "file://" + bdir}, nil)
+		if code := p.wait(t); code != 3 {
+			t.Fatalf("missing log/1 exit = %d, want 3 (logs=%v)", code, p.logLines())
+		}
+		joined := fmt.Sprint(p.logLines())
+		if !hasEvent(p.logLines(), "startup_failed") || !strings.Contains(joined, "log item 1") || !strings.Contains(joined, "--backup-url") || strings.Contains(joined, "osmia restore") {
+			t.Fatalf("expected startup_failed naming log item 1 and --backup-url without osmia restore: %v", p.logLines())
+		}
+		if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+			t.Fatalf("dir not empty after missing log/1 refusal: entries=%v err=%v", entries, err)
+		}
+	})
+
+	t.Run("bucket_with_unrelated_files_starts", func(t *testing.T) {
+		srv := s3fake.New(s3fake.Options{Bucket: "m51-unrelated", ConditionalMode: s3fake.Conditional412})
+		defer srv.Close()
+		seedS3Object(t, srv, "p/other/readme.txt", []byte("not a backup"))
+		seedS3Object(t, srv, "p/log/notes.txt", []byte("also not a log item"))
+		s, _ := startBackupServer(t, t.TempDir(), "s3://m51-unrelated/p", nil, s3Env(srv, false), false)
+		waitBackupReady(t, newClient(t, s, entryGRPC))
+		if code := s.stop(t); code != 0 {
+			t.Fatalf("stop = %d, want 0", code)
+		}
+	})
+
+	t.Run("concurrent_same_dir_exits_3", func(t *testing.T) {
+		bdir := t.TempDir()
+		dir := t.TempDir()
+		f, err := os.Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = f.Close() }()
+		if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			t.Fatal(err)
+		}
+		p := startOsmia(t, []string{"--listen", listenAnyPort, "--data-dir", dir, "--backup-url", "file://" + bdir}, nil)
+		if code := p.wait(t); code != 3 {
+			t.Fatalf("locked dir exit = %d, want 3 (logs=%v)", code, p.logLines())
+		}
+		if !strings.Contains(fmt.Sprint(p.logLines()), "in use") {
+			t.Fatalf("expected in-use error, got %v", p.logLines())
+		}
+		if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+			t.Fatalf("locked dir modified: entries=%v err=%v", entries, err)
+		}
+	})
+
+	t.Run("two_empty_servers_one_destination", func(t *testing.T) {
+		srv := s3fake.New(s3fake.Options{Bucket: "m51-race", ConditionalMode: s3fake.Conditional412})
+		defer srv.Close()
+		var puts atomic.Int32
+		bothAtPut := make(chan struct{})
+		srv.SetFault(func(r *http.Request) s3fake.FaultAction {
+			if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/p/log/00000000000000000001") {
+				if puts.Add(1) == 2 {
+					close(bothAtPut)
+				}
+				<-bothAtPut
+			}
+			return s3fake.FaultAction{}
+		})
+		dir1, dir2 := t.TempDir(), t.TempDir()
+		p1 := startOsmia(t, []string{"--listen", listenAnyPort, "--data-dir", dir1, "--backup-url", "s3://m51-race/p"}, s3Env(srv, false))
+		p2 := startOsmia(t, []string{"--listen", listenAnyPort, "--data-dir", dir2, "--backup-url", "s3://m51-race/p"}, s3Env(srv, false))
+		done := func(lines []outputLine) bool {
+			return hasEvent(lines, "server_started") || hasEvent(lines, "startup_failed")
+		}
+		lines1, ok1 := p1.awaitLines(done)
+		lines2, ok2 := p2.awaitLines(done)
+		if !ok1 || !ok2 {
+			t.Fatalf("servers did not finish startup: ok1=%v lines1=%v ok2=%v lines2=%v", ok1, lines1, ok2, lines2)
+		}
+		var winner *process
+		var loserDir string
+		switch {
+		case hasEvent(lines1, "server_started") && hasEvent(lines2, "startup_failed"):
+			winner, loserDir = p1, dir2
+			if code := p2.wait(t); code != 3 {
+				t.Fatalf("loser p2 exit = %d, want 3 (logs=%v)", code, p2.logLines())
+			}
+		case hasEvent(lines2, "server_started") && hasEvent(lines1, "startup_failed"):
+			winner, loserDir = p2, dir1
+			if code := p1.wait(t); code != 3 {
+				t.Fatalf("loser p1 exit = %d, want 3 (logs=%v)", code, p1.logLines())
+			}
+		default:
+			t.Fatalf("want exactly one winner and one refusal: p1=%v p2=%v", lines1, lines2)
+		}
+		if entries, err := os.ReadDir(loserDir); err != nil || len(entries) != 0 {
+			t.Fatalf("loser data dir not empty: entries=%v err=%v", entries, err)
+		}
+		s := awaitServer(t, winner)
+		if code := s.stop(t); code != 0 {
+			t.Fatalf("winner stop = %d, want 0", code)
+		}
+	})
+
+	t.Run("lost_log1_answer_resumes_same_identity", func(t *testing.T) {
+		srv := s3fake.New(s3fake.Options{Bucket: "m51-lost", ConditionalMode: s3fake.Conditional412})
+		defer srv.Close()
+		var dropAfterPut atomic.Bool
+		var putOnce atomic.Bool
+		srv.SetFault(func(r *http.Request) s3fake.FaultAction {
+			if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/p/log/00000000000000000001") && putOnce.CompareAndSwap(false, true) {
+				dropAfterPut.Store(true)
+				return s3fake.FaultAction{}
+			}
+			if dropAfterPut.Load() && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/p/log/00000000000000000001") {
+				return s3fake.FaultAction{Status: http.StatusServiceUnavailable, Code: "SlowDown", Message: "down"}
+			}
+			return s3fake.FaultAction{}
+		})
+		dir := t.TempDir()
+		p1 := startOsmia(t, []string{"--listen", listenAnyPort, "--data-dir", dir, "--backup-url", "s3://m51-lost/p"}, s3Env(srv, false))
+		if code := p1.wait(t); code != 3 {
+			t.Fatalf("first start exit = %d, want 3 (logs=%v)", code, p1.logLines())
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil || len(entries) != 1 || entries[0].Name() != "backup-state" {
+			t.Fatalf("entries after lost log/1 answer = %v (err=%v), want only backup-state", entries, err)
+		}
+		firstRaw, ok := srv.RawObject("p/log/00000000000000000001")
+		if !ok {
+			t.Fatal("log/1 missing from s3fake")
+		}
+		srv.SetFault(nil)
+		s2, _ := startBackupServer(t, dir, "s3://m51-lost/p", nil, s3Env(srv, false), false)
+		waitBackupReady(t, newClient(t, s2, entryGRPC))
+		if code := s2.stop(t); code != 0 {
+			t.Fatalf("resumed server stop = %d, want 0", code)
+		}
+		afterRaw, ok := srv.RawObject("p/log/00000000000000000001")
+		if !ok || !bytes.Equal(firstRaw, afterRaw) {
+			t.Fatalf("log/1 changed on resume")
+		}
+	})
+
+	t.Run("existing_db_still_starts_when_unreachable", func(t *testing.T) {
+		dir := t.TempDir()
+		initS := awaitServer(t, startOsmia(t, []string{"--listen", listenAnyPort, "--data-dir", dir}, nil))
+		if code := initS.stop(t); code != 0 {
+			t.Fatalf("init stop = %d, want 0", code)
+		}
+		srv := s3fake.New(s3fake.Options{Bucket: "m51-existing", ConditionalMode: s3fake.Conditional412})
+		defer srv.Close()
+		srv.SetFault(func(*http.Request) s3fake.FaultAction {
+			return s3fake.FaultAction{Status: http.StatusServiceUnavailable, Code: "SlowDown", Message: "down"}
+		})
+		s, _ := startBackupServer(t, dir, "s3://m51-existing/p", nil, s3Env(srv, false), false)
+		eventually(t, "backup_failing logged for existing DB", func() bool {
+			return hasEvent(s.p.logLines(), "backup_failing")
+		})
+		if code := s.stop(t); code != 0 {
+			t.Fatalf("existing DB stop = %d, want 0", code)
 		}
 	})
 }

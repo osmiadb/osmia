@@ -96,6 +96,30 @@
 //
 // # Boot verification, permanent halts, and clock reads
 //
+//   - Claim claims an unused destination for a database that does not yet have
+//     an identity in Meta (or resumes an open start already recorded in
+//     <data-dir>/backup-state). When the data directory exists, Claim holds an
+//     exclusive LockDir on it (creating no file inside it) from before the
+//     first read of the record until it returns; when it does not exist, Claim
+//     performs read-only destination checks first, and then creates and locks
+//     the directory. Only the holder of the lock removes a directory that it
+//     created, so a claim that cannot take the lock removes nothing. Under the
+//     lock, Claim refuses a directory whose restore or clone did not finish
+//     (CheckDataDirReady), before it writes anything there or at the
+//     destination, refuses with DirInUseError when RequireNoDatabase is set and wal/ exists,
+//     removes any stale backup-state.tmp, refuses a record that names an earlier
+//     database, reads log/1, the legacy marker, and one bounded ListPage over
+//     log/0000000000 after log/1, probes conditional create before writing
+//     locally, persists a fresh item ID (reusing any open start identity in the
+//     record) durably in <data-dir>/backup-state, sends log/1 at most once and
+//     reads it back regardless of result (retrying up to 3 distinct IDs when
+//     absent), removes only this URL's open start (deleting backup-state when
+//     empty) when another writer won log/1, and never settles the start (Boot
+//     settles it after Meta stores the identity).
+//   - CheckNoOpenStart returns OpenStartWithoutDestinationError when opening a
+//     data directory without --backup-url (or offline create-admin-token) and
+//     backup-state holds an open start. NewIdentityWithoutDestination runs that
+//     check and makes the identity under the lock of Claim.
 //   - VerifyDestinationAtBoot rejects incompatible formats, foreign databases,
 //     other branches, superseded histories, history conflicts, missing
 //     confirmed logs/commits, and destinations lacking conditional create with

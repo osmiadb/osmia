@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/gen/defs/serverflags"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/node"
@@ -82,7 +83,22 @@ func Run(ctx context.Context, d server.Deps) (runErr error) {
 				runErr = errors.Join(runErr, cerr)
 			}
 		}()
-		backupOpts = &backup.Options{Store: store, URL: urlName, DataDir: d.Config.DataDir, Retention: d.Config.BackupRetention}
+		records := backup.NewRecordStore(backup.NewFileRecord(fsys, d.Config.DataDir))
+		backupOpts = &backup.Options{Store: store, URL: urlName, DataDir: d.Config.DataDir, Retention: d.Config.BackupRetention, Records: records}
+	} else if !d.Config.InMemory {
+		hasDB, err := node.HasDatabase(fsys, d.Config.DataDir)
+		if err != nil {
+			return server.NewStartupError(err)
+		}
+		if !hasDB {
+			records := backup.NewRecordStore(backup.NewFileRecord(fsys, d.Config.DataDir))
+			if err := backup.CheckNoOpenStart(records, d.Config.DataDir); err != nil {
+				if halt.Fatal(err) {
+					return d.Halt.Stop(ctx, err)
+				}
+				return server.NewStartupError(err)
+			}
+		}
 	}
 	var reloader *tlsreload.Reloader
 	if d.Config.TLSCert != "" {
@@ -99,7 +115,49 @@ func Run(ctx context.Context, d server.Deps) (runErr error) {
 	// WAL.
 	ln, err := net.Listen("tcp", d.Config.Listen)
 	if err != nil {
+		if reloader != nil {
+			err = errors.Join(err, reloader.Close())
+		}
 		return server.NewStartupError(fmt.Errorf("listen on %s: %w", d.Config.Listen, err))
+	}
+	if backupOpts != nil {
+		hasDB, err := node.HasDatabase(fsys, d.Config.DataDir)
+		if err != nil {
+			if reloader != nil {
+				err = errors.Join(err, reloader.Close())
+			}
+			return server.NewStartupError(errors.Join(err, ln.Close()))
+		}
+		if !hasDB {
+			if _, err := backup.Claim(ctx, backup.ClaimConfig{
+				Store:             backupOpts.Store,
+				URL:               backupOpts.URL,
+				Records:           backupOpts.Records,
+				FS:                fsys,
+				Dir:               d.Config.DataDir,
+				Clock:             d.Clock,
+				Logger:            d.Logger,
+				RequireNoDatabase: true,
+			}); err != nil {
+				cerr := ln.Close()
+				if reloader != nil {
+					cerr = errors.Join(cerr, reloader.Close())
+				}
+				if halt.Fatal(err) {
+					return d.Halt.Stop(ctx, errors.Join(err, cerr))
+				}
+				if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+					stopCtx := context.WithoutCancel(ctx)
+					d.Logger.Log(stopCtx, events.ServerStopping())
+					if cerr != nil {
+						return server.NewStartupError(cerr)
+					}
+					d.Logger.Log(stopCtx, events.ServerStopped())
+					return nil
+				}
+				return server.NewStartupError(errors.Join(err, cerr))
+			}
+		}
 	}
 	srv := server.New(d, reg)
 	if backupOpts != nil {
@@ -175,6 +233,8 @@ func Run(ctx context.Context, d server.Deps) (runErr error) {
 			err = srv.Serve(ctx, n.Failed(), lead.StopWaiting)
 		}
 	} else if _, isDest := errors.AsType[*backup.DestinationError](err); isDest {
+		return server.NewStartupError(cleanupStartup(err))
+	} else if _, isBusy := errors.AsType[*backup.DirInUseError](err); isBusy {
 		return server.NewStartupError(cleanupStartup(err))
 	} else {
 		err = srv.StopStarting(ctx, err)

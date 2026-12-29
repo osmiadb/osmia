@@ -206,6 +206,43 @@ func removeSame(name string, fi fs.FileInfo) error {
 	return os.Remove(name)
 }
 
+// LockDir takes an exclusive flock(2) lock on the existing directory at name.
+// It creates neither name nor any file inside it.
+func (OS) LockDir(name string) (io.Closer, error) {
+	f, err := openKind(name, true)
+	if err != nil {
+		return nil, err
+	}
+	if err := lockOpenedDir(f, name); err != nil {
+		if cerr := f.Close(); cerr != nil {
+			err = errors.Join(err, cerr)
+		}
+		return nil, err
+	}
+	return f, nil
+}
+
+// lockOpenedDir locks f, which was opened from name. The holder of a lock can
+// remove the directory before it releases the lock, so the lock counts only
+// when f is still the directory at name.
+func lockOpenedDir(f *os.File, name string) error {
+	if err := flock(f); err != nil {
+		return pathError("lockdir", name, err)
+	}
+	held, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	now, err := os.Stat(name)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(held, now) {
+		return pathError("lockdir", name, syscall.ENOENT)
+	}
+	return nil
+}
+
 // Statfs returns the space of the disk that holds name.
 func (OS) Statfs(name string) (DiskSpace, error) {
 	s, err := statfs(name)

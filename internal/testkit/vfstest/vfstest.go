@@ -49,6 +49,7 @@ type HookFS struct {
 	OnLock          func(base vfs.FS, name string) (io.Closer, error)
 	OnLockExisting  func(base vfs.FS, name string) (io.Closer, error)
 	OnLockCreate    func(base vfs.FS, name string) (io.Closer, error)
+	OnLockDir       func(base vfs.FS, name string) (io.Closer, error)
 	OnStatfs        func(base vfs.FS, name string) (vfs.DiskSpace, error)
 	OnOpenRoot      func(base vfs.FS, dir string) (vfs.Root, error)
 }
@@ -144,6 +145,13 @@ func (h *HookFS) LockCreate(name string) (io.Closer, error) {
 		return h.OnLockCreate(h.Base, name)
 	}
 	return h.Base.LockCreate(name)
+}
+
+func (h *HookFS) LockDir(name string) (io.Closer, error) {
+	if h.OnLockDir != nil {
+		return h.OnLockDir(h.Base, name)
+	}
+	return h.Base.LockDir(name)
 }
 
 func (h *HookFS) Statfs(name string) (vfs.DiskSpace, error) {

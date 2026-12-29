@@ -35,6 +35,8 @@ func (r savedRecord) Load() (opt.Val[[]byte], error) {
 
 func (r savedRecord) Save([]byte) error { return errors.New("the test record is read-only") }
 
+func (r savedRecord) Remove() error { return errors.New("the test record is read-only") }
+
 func TestRestoreAndCloneOnMountPointAndIncompleteSource(t *testing.T) {
 	store, h := objstore.NewMem(), realHost(t)
 	s := startLife(t, store, h)

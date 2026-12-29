@@ -4,63 +4,92 @@
 // # Lock order
 //
 // Locks across session, delivery, and connection tracking are acquired in the
-// strict order session.Registry.mu -> delivery.Service.mu -> conns.Conns.mu.
-// watchreg.mu is a leaf lock and is never held across session or conns calls.
-// Locks are never inverted and never held across stream.Send or Receive.
+// strict orders session.Registry.mu -> delivery.Service.mu -> conns.Conns.mu
+// and session.Registry.mu -> delivery.Service.mu -> conns.request.ioMu.
+// Conns.mu and request.ioMu are sibling leaf locks and are never nested in
+// either direction. watchreg.mu is a leaf lock and is never held across
+// session or conns calls. Conns.mu is never held across stream.Send, Receive,
+// SetReadDeadline, SetWriteDeadline, Flush, cancellation callbacks, or
+// net.Conn.Close. request.ioMu serializes per-request SetReadDeadline and
+// SetWriteDeadline calls and is never held across stream.Send, Receive, Flush,
+// or cancellation callbacks.
 //
 // # Invariants
 //
-//   - request.state is guarded by mu and holds one of normalState,
-//     refusedState, *txState, *consumeState, *cloneState, or *watchState
-//     (assigned once in add and optionally transitioned from normalState in
-//     AttachTx, AttachConsume, AttachClone, or AttachWatch).
+//   - Conns.mu owns registry membership (open and each connection.requests
+//     map), accepted, ended, stop-group state (consumes*, clones*, watches*),
+//     and request.state. request.state holds one of normalState, refusedState,
+//     doneState, *txState, *consumeState, *cloneState, or *watchState (assigned
+//     once in add, optionally transitioned from normalState in AttachTx,
+//     AttachConsume, AttachClone, or AttachWatch, and set to doneState in
+//     remove).
+//   - request.ioMu owns per-request deadline and teardown state: request.done,
+//     request.flushErr, Stream.sending, Stream.writeDeadline, Stream.evictErr,
+//     and serialization of req.rc.SetReadDeadline and req.rc.SetWriteDeadline.
+//     Stream.req is always non-nil; AttachTx and attachStoppable bind a
+//     detached &request{done: true} when the context carries no requestKey so
+//     request.ioMu uniformly guards Stream state while skipping all
+//     ResponseController calls.
+//   - ConnState returns immediately without acquiring any lock on StateActive
+//     and StateIdle so HTTP/2 serve goroutines never wait on Conns.mu while a
+//     deadline call is in flight. On StateNew, ConnState registers the
+//     connection even after Stop so add still assigns refusedState and
+//     Refused(ctx) keeps reporting refusal.
 //   - *txState remains counted in accepted so Stop waits for active
 //     Transaction streams, whereas *consumeState, *cloneState, and *watchState
 //     leave accepted so Stop skips them.
 //   - consumes, clones, and watches each close at most once in EndConsumes,
 //     EndClones, and EndWatches (guarded by consumesDone, clonesDone, and
-//     watchesDone). consumeReqs holds every active *consumeState registered
-//     before EndConsumes, cloneReqs holds every active *cloneState registered
-//     before EndClones, and watchReqs holds every active *watchState
-//     registered before EndWatches. Each end helper closes its channel,
-//     expires read deadlines, arms bounded future write deadlines via
-//     Stream.armWriteDeadlineLocked while sending, records stopCause on
-//     streams not already evicted, clears its map, and invokes cancellation
-//     callbacks after releasing mu.
-//   - request.done becomes true under mu in remove before ServeHTTP returns.
-//     Stream.Evict, AttachConsume, AttachClone, and AttachWatch skip
-//     ResponseController deadline calls once request.done is true so HTTP/2
-//     never dereferences a cleared writer state and HTTP/1.1 never touches a
-//     reused connection.
+//     watchesDone under Conns.mu). consumeReqs holds every active
+//     *consumeState registered before EndConsumes, cloneReqs holds every
+//     active *cloneState registered before EndClones, and watchReqs holds
+//     every active *watchState registered before EndWatches. Each end helper
+//     closes its channel and drains its map under Conns.mu, then outside
+//     Conns.mu acquires each request's ioMu to expire read deadlines and arm
+//     bounded future write deadlines via Stream.armWriteDeadlineLocked while
+//     !request.done and sending, records stopCause on streams not already
+//     evicted regardless of request.done, and invokes cancellation callbacks
+//     after releasing all locks.
+//   - remove acquires request.ioMu to set request.done = true as a teardown
+//     barrier before ServeHTTP returns, then acquires Conns.mu to update
+//     accepted/ended, transition request.state to doneState, and delete the
+//     request from stop-group and connection maps. Stream.Evict,
+//     attachStoppable, endStoppable, Stream.EndSend, and request.end check
+//     !request.done under request.ioMu so HTTP/2 never dereferences a cleared
+//     writer state and HTTP/1.1 never touches a reused connection.
 //   - Stream.Evict records the first non-nil eviction error monotonically
-//     under mu, expires the stream read deadline immediately (skipping
-//     SetReadDeadline(past) on HTTP/1.1 for server-streaming *cloneState and
-//     *watchState streams so net/http's background read does not cancel the
-//     connection-level context and poison keep-alive connections), arms a
-//     bounded future write deadline of EvictWriteGrace via
-//     armWriteDeadlineLocked when !request.done, cancels the stream context
-//     after releasing mu, and returns any joined deadline error.
-//     Stream.armWriteDeadlineLocked tightens writeDeadline if an earlier
-//     deadline is requested (for example Evict tightening a longer send
-//     timeout down to EvictWriteGrace) and never loosens an already-armed
-//     deadline or passes a past deadline.
-//   - Handler wraps each request's ResponseWriter in flushErrWriter so errors
-//     returned by FlushError (such as HTTP/2 write timeouts) are preserved
-//     even when callers invoke http.Flusher.Flush or
-//     http.ResponseController.Flush; Stream.TakeFlushErr returns and clears
-//     the joined recorded errors, joining ErrWriteDeadlineExceeded when a
+//     under request.ioMu, expires the stream read deadline immediately
+//     (skipping SetReadDeadline(past) on HTTP/1.1 for server-streaming
+//     *cloneState and *watchState streams so net/http's background read does
+//     not cancel the connection-level context and poison keep-alive
+//     connections), arms a bounded future write deadline of EvictWriteGrace
+//     via armWriteDeadlineLocked when !request.done, cancels the stream
+//     context after releasing request.ioMu, and returns any joined deadline
+//     error. Stream.armWriteDeadlineLocked tightens writeDeadline if an
+//     earlier deadline is requested (for example Evict tightening a longer
+//     send timeout down to EvictWriteGrace) and never loosens an
+//     already-armed deadline or passes a past deadline.
+//   - Handler wraps each request's ResponseWriter in flushErrWriter, which
+//     calls ResponseController.Flush outside both Conns.mu and request.ioMu
+//     so a flush blocked in flow control never stalls Evict, End*, or
+//     CloseAfter. Errors returned by FlushError (other than
+//     http.ErrNotSupported) are joined onto request.flushErr under
+//     request.ioMu. Stream.TakeFlushErr returns and clears the joined recorded
+//     errors under request.ioMu, joining ErrWriteDeadlineExceeded when a
 //     non-timeout flush error is taken while writeDeadline is armed and has
 //     elapsed.
 //   - Stream.kind holds the sealed *txState, *consumeState, *cloneState, or
 //     *watchState variant, keeping stopCause solely on *consumeState,
-//     *cloneState, and *watchState. Stream.BeginSend (and BeginSendWithTimeout)
-//     refuses to start a send after eviction (or after EndConsumes, EndClones,
-//     or EndWatches for the matching stream kind) without setting sending or
-//     setting a write deadline. Stream.EndSend clears sending; when sendErr is
-//     nil and a write deadline was armed while sending was true, EndSend
-//     clears the write deadline so trailing gRPC status frames are delivered
-//     cleanly, whereas a non-nil sendErr leaves the write deadline armed so
-//     stalled HTTP/2 DATA bytes still unblock.
+//     *cloneState, and *watchState. Stream.BeginSend (and
+//     BeginSendWithTimeout) reads the matching done flag under Conns.mu, then
+//     acquires request.ioMu and refuses to start a send after eviction or
+//     group stop without setting sending or setting a write deadline.
+//     Stream.EndSend clears sending under request.ioMu; when sendErr is nil
+//     and a write deadline was armed on an unfinished request, EndSend
+//     unconditionally clears the write deadline regardless of evictErr so
+//     trailing gRPC status frames are delivered cleanly and returns only any
+//     clear error, whereas a non-nil sendErr leaves the write deadline armed
+//     so stalled HTTP/2 DATA bytes still unblock.
 package conns
 
 import (
@@ -127,6 +156,10 @@ func (normalState) isRequestState() {}
 type refusedState struct{}
 
 func (refusedState) isRequestState() {}
+
+type doneState struct{}
+
+func (doneState) isRequestState() {}
 
 // streamKind is the sealed kind of a Stream, implemented only by *txState,
 // *consumeState, *cloneState, and *watchState.
@@ -203,7 +236,9 @@ func (*watchState) readsBodyAfterAttach() bool { return false }
 
 // Stream tracks one Transaction, Consume, Clone, or Watch stream for
 // deadline-backed eviction and monotonic error reporting. All fields are
-// unexported and guarded by cs.mu.
+// unexported; req is always non-nil (bound to a detached done request when
+// the context carries no requestKey), and req.ioMu guards sending,
+// writeDeadline, and evictErr.
 type Stream struct {
 	cs            *Conns
 	req           *request
@@ -228,11 +263,11 @@ func (s *Stream) Cancel(err error) {
 const EvictWriteGrace = 50 * time.Millisecond
 
 // armWriteDeadlineLocked schedules a bounded future write deadline while s is
-// actively sending on an unfinished HTTP request. Callers must hold s.cs.mu.
+// actively sending on an unfinished HTTP request. Callers must hold s.req.ioMu.
 // It tightens an already-armed deadline when grace yields an earlier timestamp
 // and never loosens an earlier deadline or sets a past deadline.
 func (s *Stream) armWriteDeadlineLocked(label string, grace time.Duration) error {
-	if !s.sending || s.req == nil || s.req.done {
+	if !s.sending || s.req.done {
 		return nil
 	}
 	target := s.cs.now().Add(grace)
@@ -251,19 +286,19 @@ func (s *Stream) armWriteDeadlineLocked(label string, grace time.Duration) error
 // immediately (except for HTTP/1.x Watch and Clone server-streaming streams,
 // whose unary request body is already read) and schedules a future write
 // deadline of EvictWriteGrace while inside Send. It then cancels the stream
-// context outside Conns.mu and returns any deadline error.
+// context outside request.ioMu and returns any deadline error.
 func (s *Stream) Evict(err error) error {
 	if err == nil {
 		return nil
 	}
 	var derr error
-	s.cs.mu.Lock()
+	s.req.ioMu.Lock()
 	if s.evictErr != nil {
-		s.cs.mu.Unlock()
+		s.req.ioMu.Unlock()
 		return nil
 	}
 	s.evictErr = err
-	if s.req != nil && !s.req.done {
+	if !s.req.done {
 		if s.req.protoMajor >= 2 || s.kind.readsBodyAfterAttach() {
 			if rerr := s.req.rc.SetReadDeadline(past); rerr != nil {
 				derr = errors.Join(derr, fmt.Errorf("evict the reads of a stream: %w", rerr))
@@ -273,16 +308,16 @@ func (s *Stream) Evict(err error) error {
 			derr = errors.Join(derr, werr)
 		}
 	}
-	s.cs.mu.Unlock()
+	s.req.ioMu.Unlock()
 	s.cancel(err)
 	return derr
 }
 
 // EvictErr returns the first eviction or stop error recorded on s, or nil.
 func (s *Stream) EvictErr() error {
-	s.cs.mu.Lock()
+	s.req.ioMu.Lock()
 	err := s.evictErr
-	s.cs.mu.Unlock()
+	s.req.ioMu.Unlock()
 	return err
 }
 
@@ -299,12 +334,15 @@ func (s *Stream) BeginSend() error {
 // Evict or stop tightens the deadline to EvictWriteGrace.
 func (s *Stream) BeginSendWithTimeout(timeout time.Duration) error {
 	s.cs.mu.Lock()
-	defer s.cs.mu.Unlock()
+	stopErr := s.kind.stopErr(s.cs.consumesDone, s.cs.clonesDone, s.cs.watchesDone)
+	s.cs.mu.Unlock()
+	s.req.ioMu.Lock()
+	defer s.req.ioMu.Unlock()
 	if s.evictErr != nil {
 		return s.evictErr
 	}
-	if err := s.kind.stopErr(s.cs.consumesDone, s.cs.clonesDone, s.cs.watchesDone); err != nil {
-		return err
+	if stopErr != nil {
+		return stopErr
 	}
 	s.sending = true
 	if timeout > 0 {
@@ -317,23 +355,25 @@ func (s *Stream) BeginSendWithTimeout(timeout time.Duration) error {
 }
 
 // EndSend clears the sending state set by BeginSend. When sendErr is nil and
-// Evict, stop, or BeginSendWithTimeout armed the write deadline while sending
-// was true, EndSend clears the write deadline so trailing status frames can be
-// written instead of aborting the HTTP/2 stream with INTERNAL_ERROR. When
-// sendErr is non-nil, the armed write deadline stays set so flow-stalled
-// HTTP/2 DATA bytes unblock when the deadline elapses.
+// Evict, stop, or BeginSendWithTimeout armed the write deadline on an
+// unfinished request, EndSend unconditionally clears the write deadline even
+// if s.evictErr is non-nil so trailing status frames can be written instead of
+// aborting the HTTP/2 stream with INTERNAL_ERROR, and returns only any error
+// from clearing the write deadline. When sendErr is non-nil, the armed write
+// deadline stays set so flow-stalled HTTP/2 DATA bytes unblock when the
+// deadline elapses.
 func (s *Stream) EndSend(sendErr error) error {
-	s.cs.mu.Lock()
+	s.req.ioMu.Lock()
+	defer s.req.ioMu.Unlock()
 	s.sending = false
-	var derr error
-	if sendErr == nil && s.writeDeadline.IsSome() && s.req != nil && !s.req.done {
-		s.writeDeadline = opt.None[time.Time]()
-		if werr := s.req.rc.SetWriteDeadline(time.Time{}); werr != nil {
-			derr = fmt.Errorf("clear the write deadline of a stream: %w", werr)
-		}
+	if sendErr != nil || !s.writeDeadline.IsSome() || s.req.done {
+		return nil
 	}
-	s.cs.mu.Unlock()
-	return derr
+	s.writeDeadline = opt.None[time.Time]()
+	if werr := s.req.rc.SetWriteDeadline(time.Time{}); werr != nil {
+		return fmt.Errorf("clear the write deadline of a stream: %w", werr)
+	}
+	return nil
 }
 
 // ErrWriteDeadlineExceeded marks a flush error taken at or after a stream's
@@ -355,10 +395,8 @@ func (writeDeadlineExceededError) Temporary() bool { return true }
 // ErrWriteDeadlineExceeded so transport stream-closed races at timeout are
 // attributed to the write deadline.
 func (s *Stream) TakeFlushErr() error {
-	if s.req == nil {
-		return nil
-	}
-	s.cs.mu.Lock()
+	s.req.ioMu.Lock()
+	defer s.req.ioMu.Unlock()
 	err := s.req.flushErr
 	s.req.flushErr = nil
 	if err != nil && !isTimeoutError(err) {
@@ -366,7 +404,6 @@ func (s *Stream) TakeFlushErr() error {
 			err = errors.Join(err, ErrWriteDeadlineExceeded)
 		}
 	}
-	s.cs.mu.Unlock()
 	return err
 }
 
@@ -382,13 +419,16 @@ type request struct {
 	rc         *http.ResponseController
 	protoMajor int
 	state      requestState
-	flushErr   error
-	done       bool
+	// ioMu guards done, flushErr, Stream.sending, Stream.writeDeadline,
+	// Stream.evictErr, and all rc.SetReadDeadline/SetWriteDeadline calls.
+	// It is never nested with Conns.mu in either direction.
+	ioMu     sync.Mutex
+	flushErr error
+	done     bool
 }
 
 type flushErrWriter struct {
 	http.ResponseWriter
-	cs  *Conns
 	req *request
 }
 
@@ -397,9 +437,9 @@ func (w *flushErrWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter 
 func (w *flushErrWriter) FlushError() error {
 	err := w.req.rc.Flush()
 	if err != nil && !errors.Is(err, http.ErrNotSupported) {
-		w.cs.mu.Lock()
+		w.req.ioMu.Lock()
 		w.req.flushErr = errors.Join(w.req.flushErr, err)
-		w.cs.mu.Unlock()
+		w.req.ioMu.Unlock()
 	}
 	return err
 }
@@ -443,17 +483,20 @@ func (*Conns) ConnContext(ctx context.Context, c net.Conn) context.Context {
 // ConnState is the ConnState of the HTTP server. The server reports each
 // connection as new before it reads a request on it.
 func (cs *Conns) ConnState(c net.Conn, s http.ConnState) {
-	cs.mu.Lock()
-	defer cs.mu.Unlock()
 	switch s {
+	case http.StateActive, http.StateIdle:
+		return
 	case http.StateNew:
+		cs.mu.Lock()
 		cs.open[c] = &connection{requests: map[*request]struct{}{}, closed: make(chan struct{})}
+		cs.mu.Unlock()
 	case http.StateClosed, http.StateHijacked:
+		cs.mu.Lock()
 		if cn, ok := cs.open[c]; ok {
 			close(cn.closed)
 			delete(cs.open, c)
 		}
-	case http.StateActive, http.StateIdle:
+		cs.mu.Unlock()
 	}
 }
 
@@ -467,7 +510,7 @@ func (cs *Conns) Handler(next http.Handler) http.Handler {
 		c, _ := ctx.Value(connKey{}).(net.Conn)
 		cs.add(c, req)
 		defer cs.remove(c, req)
-		next.ServeHTTP(&flushErrWriter{ResponseWriter: w, cs: cs, req: req}, r.WithContext(context.WithValue(ctx, requestKey{}, req)))
+		next.ServeHTTP(&flushErrWriter{ResponseWriter: w, req: req}, r.WithContext(context.WithValue(ctx, requestKey{}, req)))
 	})
 }
 
@@ -486,17 +529,20 @@ func (cs *Conns) add(c net.Conn, req *request) {
 }
 
 func (cs *Conns) remove(c net.Conn, req *request) {
+	req.ioMu.Lock()
+	req.done = true
+	req.ioMu.Unlock()
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
-	req.done = true
 	switch req.state.(type) {
 	case normalState, *txState:
 		cs.accepted--
 		if cs.accepted == 0 && cs.ended != nil {
 			close(cs.ended)
 		}
-	case refusedState, *consumeState, *cloneState, *watchState:
+	case refusedState, doneState, *consumeState, *cloneState, *watchState:
 	}
+	req.state = doneState{}
 	delete(cs.consumeReqs, req)
 	delete(cs.cloneReqs, req)
 	delete(cs.watchReqs, req)
@@ -526,17 +572,21 @@ func (cs *Conns) Stop() <-chan struct{} {
 // the Stream handle for deadline-backed eviction and send tracking.
 func (cs *Conns) AttachTx(ctx context.Context) (txCtx context.Context, stream *Stream) {
 	txCtx, rawCancel := context.WithCancelCause(ctx)
-	req, _ := ctx.Value(requestKey{}).(*request)
+	rawReq, _ := ctx.Value(requestKey{}).(*request)
+	req := rawReq
+	if req == nil {
+		req = &request{done: true}
+	}
 	tst := &txState{}
 	st := &Stream{cs: cs, req: req, cancel: rawCancel, kind: tst}
 	tst.stream = st
-	cs.mu.Lock()
-	if req != nil {
-		if _, isNormal := req.state.(normalState); isNormal {
-			req.state = tst
+	if rawReq != nil {
+		cs.mu.Lock()
+		if _, isNormal := rawReq.state.(normalState); isNormal {
+			rawReq.state = tst
 		}
+		cs.mu.Unlock()
 	}
-	cs.mu.Unlock()
 	return txCtx, st
 }
 
@@ -549,7 +599,11 @@ func (cs *Conns) attachStoppable(
 	insert func(*request),
 ) (streamCtx context.Context, stream *Stream, stopped <-chan struct{}, deadlineErr error) {
 	streamCtx, rawCancel := context.WithCancelCause(ctx)
-	req, _ := ctx.Value(requestKey{}).(*request)
+	rawReq, _ := ctx.Value(requestKey{}).(*request)
+	req := rawReq
+	if req == nil {
+		req = &request{done: true}
+	}
 	gs := sst.stopGroup()
 	st := &Stream{
 		cs:     cs,
@@ -558,28 +612,36 @@ func (cs *Conns) attachStoppable(
 		kind:   sst,
 	}
 	gs.stream = st
+	expireLateRead := false
 	cs.mu.Lock()
 	alreadyDone := *done
 	if alreadyDone {
 		st.evictErr = gs.stopCause
 	}
-	if req != nil && !req.done {
-		if _, isNormal := req.state.(normalState); isNormal {
-			req.state = sst
+	if rawReq != nil {
+		if _, isNormal := rawReq.state.(normalState); isNormal {
+			rawReq.state = sst
 			cs.accepted--
 			if cs.accepted == 0 && cs.ended != nil {
 				close(cs.ended)
 			}
 			if alreadyDone {
-				if rerr := req.rc.SetReadDeadline(past); rerr != nil {
-					deadlineErr = fmt.Errorf("%s: %w", lateLabel, rerr)
-				}
+				expireLateRead = true
 			} else {
-				insert(req)
+				insert(rawReq)
 			}
 		}
 	}
 	cs.mu.Unlock()
+	if expireLateRead {
+		req.ioMu.Lock()
+		if !req.done {
+			if rerr := req.rc.SetReadDeadline(past); rerr != nil {
+				deadlineErr = fmt.Errorf("%s: %w", lateLabel, rerr)
+			}
+		}
+		req.ioMu.Unlock()
+	}
 	if alreadyDone {
 		rawCancel(gs.stopCause)
 	}
@@ -638,24 +700,28 @@ func (cs *Conns) endStoppable(done *bool, ch chan struct{}, readLabel, writeLabe
 	*done = true
 	close(ch)
 	pending := drain()
+	cs.mu.Unlock()
 	var (
 		errs  []error
 		stops []streamStop
 	)
 	for _, p := range pending {
 		s := p.state.stream
-		if err := p.req.rc.SetReadDeadline(past); err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", readLabel, err))
-		}
-		if err := s.armWriteDeadlineLocked(writeLabel, EvictWriteGrace); err != nil {
-			errs = append(errs, err)
+		p.req.ioMu.Lock()
+		if !p.req.done {
+			if err := p.req.rc.SetReadDeadline(past); err != nil {
+				errs = append(errs, fmt.Errorf("%s: %w", readLabel, err))
+			}
+			if err := s.armWriteDeadlineLocked(writeLabel, EvictWriteGrace); err != nil {
+				errs = append(errs, err)
+			}
 		}
 		if s.evictErr == nil {
 			s.evictErr = p.state.stopCause
 			stops = append(stops, streamStop{cancel: s.cancel, cause: p.state.stopCause})
 		}
+		p.req.ioMu.Unlock()
 	}
-	cs.mu.Unlock()
 	for _, stop := range stops {
 		stop.cancel(stop.cause)
 	}
@@ -745,25 +811,33 @@ func (cs *Conns) CloseAfter(answers []context.Context) error {
 		}
 	}
 	var (
-		errs []error
-		wait []chan struct{}
+		toClose []net.Conn
+		toEnd   []*request
+		wait    []chan struct{}
 	)
 	cs.mu.Lock()
 	for c, cn := range cs.open {
 		if !keepConn[c] {
-			if err := c.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
-				errs = append(errs, fmt.Errorf("close the connection from %s: %w", c.RemoteAddr(), err))
-			}
+			toClose = append(toClose, c)
 			continue
 		}
 		for req := range cn.requests {
 			if !keepReq[req] {
-				errs = append(errs, req.end())
+				toEnd = append(toEnd, req)
 			}
 		}
 		wait = append(wait, cn.closed)
 	}
 	cs.mu.Unlock()
+	var errs []error
+	for _, c := range toClose {
+		if err := c.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			errs = append(errs, fmt.Errorf("close the connection from %s: %w", c.RemoteAddr(), err))
+		}
+	}
+	for _, req := range toEnd {
+		errs = append(errs, req.end())
+	}
 	for _, closed := range wait {
 		<-closed
 	}
@@ -773,10 +847,15 @@ func (cs *Conns) CloseAfter(answers []context.Context) error {
 // end ends the request req: its context, and its reads and writes.
 func (req *request) end() error {
 	req.cancel()
-	err := req.rc.SetReadDeadline(past)
-	if werr := req.rc.SetWriteDeadline(past); werr != nil {
-		err = errors.Join(err, werr)
+	var err error
+	req.ioMu.Lock()
+	if !req.done {
+		err = req.rc.SetReadDeadline(past)
+		if werr := req.rc.SetWriteDeadline(past); werr != nil {
+			err = errors.Join(err, werr)
+		}
 	}
+	req.ioMu.Unlock()
 	if err != nil {
 		return fmt.Errorf("end a request on a connection that carries an answer: %w", err)
 	}

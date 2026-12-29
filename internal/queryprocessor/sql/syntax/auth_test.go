@@ -126,16 +126,10 @@ func TestAuthStatementsParseTypedASTs(t *testing.T) {
 				t.Fatalf("got %+v", di)
 			}
 		}},
-		{"CREATE TOKEN IF NOT EXISTS issuer WITH (role = 'app', sha256 = 'abc')", func(t *testing.T, s Statement) {
+		{"CREATE TOKEN IF NOT EXISTS issuer SET role = 'app', sha256 = 'abc'", func(t *testing.T, s Statement) {
 			ct := s.(*CreateToken)
-			if !ct.IfNotExists || ct.Name.Name != "issuer" || ct.SettingsForm != SettingsClauseLegacyParen || len(ct.Settings) != 2 {
+			if !ct.IfNotExists || ct.Name.Name != "issuer" || ct.SettingsForm != SettingsClauseSet || len(ct.Settings) != 2 {
 				t.Fatalf("got %+v", ct)
-			}
-		}},
-		{"ALTER TOKEN issuer SET (expires_at = NULL)", func(t *testing.T, s Statement) {
-			at := s.(*AlterToken)
-			if at.Name.Name != "issuer" || at.SettingsForm != SettingsClauseLegacyParen || len(at.Settings) != 1 {
-				t.Fatalf("got %+v", at)
 			}
 		}},
 		{"DROP TOKEN IF EXISTS issuer", func(t *testing.T, s Statement) {
@@ -162,16 +156,10 @@ func TestAuthStatementsParseTypedASTs(t *testing.T) {
 				t.Fatalf("got %+v", dt)
 			}
 		}},
-		{"CREATE TOKEN ISSUER IF NOT EXISTS company_auth FOR 'https://auth.example.com' WITH (jwks_url = 'https://auth.example.com/jwks')", func(t *testing.T, s Statement) {
+		{"CREATE TOKEN ISSUER IF NOT EXISTS company_auth FOR 'https://auth.example.com' SET jwks_url = 'https://auth.example.com/jwks'", func(t *testing.T, s Statement) {
 			ci := s.(*CreateTokenIssuer)
-			if !ci.IfNotExists || ci.Name.Name != "company_auth" || ci.Issuer != "https://auth.example.com" || len(ci.Settings) != 1 {
+			if !ci.IfNotExists || ci.Name.Name != "company_auth" || ci.Issuer != "https://auth.example.com" || ci.SettingsForm != SettingsClauseSet || len(ci.Settings) != 1 {
 				t.Fatalf("got %+v", ci)
-			}
-		}},
-		{"ALTER TOKEN ISSUER set SET (audience = 'a')", func(t *testing.T, s Statement) {
-			ai := s.(*AlterTokenIssuer)
-			if ai.Name.Name != "set" || len(ai.Settings) != 1 {
-				t.Fatalf("got %+v", ai)
 			}
 		}},
 		{"DROP TOKEN ISSUER IF EXISTS company_auth", func(t *testing.T, s Statement) {
@@ -180,9 +168,9 @@ func TestAuthStatementsParseTypedASTs(t *testing.T) {
 				t.Fatalf("got %+v", di)
 			}
 		}},
-		{"CREATE TOKEN ISSUER empty_iss FOR '' WITH (audience = 'a')", func(t *testing.T, s Statement) {
+		{"CREATE TOKEN ISSUER empty_iss FOR '' SET audience = 'a'", func(t *testing.T, s Statement) {
 			ci := s.(*CreateTokenIssuer)
-			if ci.Issuer != "" || ci.Name.Name != "empty_iss" {
+			if ci.Issuer != "" || ci.Name.Name != "empty_iss" || ci.SettingsForm != SettingsClauseSet {
 				t.Fatalf("got %+v", ci)
 			}
 		}},
@@ -203,10 +191,8 @@ func TestAuthStatementsParseTypedASTs(t *testing.T) {
 		"CREATE TOKEN ISSUER foo",
 		"CREATE TOKEN ISSUER company_auth (jwks_url = 'x')",
 		"CREATE TOKEN ISSUER company_auth FOR 'https://auth.example.com'",
-		"CREATE TOKEN ISSUER company_auth FOR 'https://auth.example.com' WITH ()",
 		"ALTER TOKEN ISSUER foo",
-		"ALTER TOKEN ISSUER foo SET ()",
-		"CREATE TOKEN ISSUER company_auth FOR 123 WITH (audience = 'a')",
+		"CREATE TOKEN ISSUER company_auth FOR 123 SET audience = 'a'",
 		"CREATE TOKEN issuer FOR 'https://auth.example.com'",
 		"CREATE TOKEN issuer SET",
 		"CREATE TOKEN issuer SET ;",

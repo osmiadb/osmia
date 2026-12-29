@@ -159,7 +159,7 @@ func TestAddColumnOfAValueForEveryRowAppliesAtOnce(t *testing.T) {
 		{"ALTER TABLE items ADD COLUMN note Nullable(STRING) DEFAULT 'x'", "Nullable(STRING)", true, true},
 		{"ALTER TABLE items ADD COLUMN note INT64 DEFAULT 5", "INT64", true, false},
 		{"ALTER TABLE items ADD COLUMN note TIMESTAMP DEFAULT now()", "TIMESTAMP", true, false},
-		{"ALTER TABLE items ADD COLUMN note TIMESTAMP DEFAULT now() + INTERVAL '1 day'", "TIMESTAMP", true, false},
+		{"ALTER TABLE items ADD COLUMN note TIMESTAMP DEFAULT now() + 1d", "TIMESTAMP", true, false},
 	} {
 		a := s.must(c.sql)
 		n := len(a.Def.Columns)

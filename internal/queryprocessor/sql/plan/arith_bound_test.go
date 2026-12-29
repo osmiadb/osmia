@@ -80,12 +80,12 @@ func TestTheIntervalsOfAComparisonOfArithmeticAreTheRowsThatItKeepsOrFails(t *te
 		// DECIMAL(38, 0).
 		{typ: must(types.DecimalOf(38, 0)), ks: []string{"CAST(0.1 AS DECIMAL(2, 1))"}, rs: []string{"CAST(1.1 AS DECIMAL(2, 1))", "CAST(NULL AS DECIMAL(2, 1))"}},
 		{typ: types.Of(types.Float64), ks: []string{"0.1", "1.0e308", "5.0e-324", "0.0"}, rs: []string{"0.3", "0.0", "1.7976931348623157e308", "-1.0e308"}},
-		{typ: types.Of(types.Timestamp), ks: []string{"INTERVAL '1 day'", "INTERVAL '-1 day'", "INTERVAL '0.000001 seconds'"}, rs: []string{"TIMESTAMP '0001-01-01T00:00:00Z'", "TIMESTAMP '9999-12-31T23:59:59.999999Z'", "TIMESTAMP '2026-01-01T00:00:00Z'"}},
-		{typ: types.Of(types.Date), ks: []string{"INTERVAL '1 day'", "INTERVAL '-366 days'"}, rs: []string{"DATE '2024-02-29'", "DATE '9999-12-31'", "DATE '0001-01-01'"}},
-		{typ: types.Of(types.Date), ks: []string{"INTERVAL '12 hours'"}, rs: []string{"DATE '2024-02-29'"}, whole: true},
+		{typ: types.Of(types.Timestamp), ks: []string{"1d", "-1d", "1us"}, rs: []string{"TIMESTAMP '0001-01-01T00:00:00Z'", "TIMESTAMP '9999-12-31T23:59:59.999999Z'", "TIMESTAMP '2026-01-01T00:00:00Z'"}},
+		{typ: types.Of(types.Date), ks: []string{"1d", "-366d"}, rs: []string{"DATE '2024-02-29'", "DATE '9999-12-31'", "DATE '0001-01-01'"}},
+		{typ: types.Of(types.Date), ks: []string{"12h"}, rs: []string{"DATE '2024-02-29'"}, whole: true},
 		// TIMESTAMP - c falls as c rises, and its INTERVAL overflows.
-		{typ: types.Of(types.Timestamp), ks: []string{"TIMESTAMP '2026-01-01T00:00:00Z'", "TIMESTAMP '9999-12-31T23:59:59.999999Z'"}, rs: []string{"INTERVAL '1 day'", "INTERVAL '-3652000 days'"}, forms: []string{"%[1]s - c %[3]s %[2]s", "%[2]s %[3]s %[1]s - c"}},
-		{typ: types.Of(types.Interval), ks: []string{"INTERVAL '1 day'", "INTERVAL '-100000 days'"}, rs: []string{"INTERVAL '0 seconds'", "INTERVAL '3652500 days'"}},
+		{typ: types.Of(types.Timestamp), ks: []string{"TIMESTAMP '2026-01-01T00:00:00Z'", "TIMESTAMP '9999-12-31T23:59:59.999999Z'"}, rs: []string{"1d", "-3652000d"}, forms: []string{"%[1]s - c %[3]s %[2]s", "%[2]s %[3]s %[1]s - c"}},
+		{typ: types.Of(types.Interval), ks: []string{"1d", "-100000d"}, rs: []string{"0s", "3652500d"}},
 	}
 	forms := []string{"c + %[1]s %[3]s %[2]s", "%[1]s + c %[3]s %[2]s", "c - %[1]s %[3]s %[2]s", "%[1]s - c %[3]s %[2]s", "%[2]s %[3]s c + %[1]s"}
 	ops := []string{"<", "<=", "=", ">=", ">"}

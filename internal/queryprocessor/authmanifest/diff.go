@@ -385,7 +385,7 @@ func emitTokenAlters(updates []tokenUpdate, forbidden map[authz.TokenDigest]stru
 		func(u tokenUpdate) SecretText { return formatAlterToken(u.name, u.live, u.dst, false) },
 		func(u tokenUpdate) SecretText {
 			p := nextPark()
-			return NewSecretText("ALTER TOKEN " + quoteSQLIdent(u.name) + " SET (sha256 = " + quoteSQLString(digestHex(p)) + ")")
+			return NewSecretText("ALTER TOKEN " + quoteSQLIdent(u.name) + " SET sha256 = " + quoteSQLString(digestHex(p)))
 		},
 		func(u tokenUpdate) SecretText { return formatAlterToken(u.name, u.live, u.dst, true) },
 	)
@@ -422,7 +422,7 @@ func emitIssuerAlters(updates []issuerUpdate, forbidden map[string]struct{}) []S
 		func(u issuerUpdate) SecretText { return formatAlterTokenIssuer(u.name, u.live, u.dst, false) },
 		func(u issuerUpdate) SecretText {
 			p := nextPark()
-			return NewSecretText("ALTER TOKEN ISSUER " + quoteSQLIdent(u.name) + " SET (audience = " + quoteSQLString(p) + ")")
+			return NewSecretText("ALTER TOKEN ISSUER " + quoteSQLIdent(u.name) + " SET audience = " + quoteSQLString(p))
 		},
 		func(u issuerUpdate) SecretText { return formatAlterTokenIssuer(u.name, u.live, u.dst, true) },
 	)
@@ -526,7 +526,7 @@ func formatCreateToken(t ResolvedToken) SecretText {
 	if exp, ok := t.ExpiresAt.Get(); ok {
 		settings = append(settings, "expires_at = "+quoteSQLString(exp.Format()))
 	}
-	return NewSecretText("CREATE TOKEN " + quoteSQLIdent(t.Name.String()) + " WITH (" + strings.Join(settings, ", ") + ")")
+	return NewSecretText("CREATE TOKEN " + quoteSQLIdent(t.Name.String()) + " SET " + strings.Join(settings, ", "))
 }
 
 func formatAlterToken(name string, live LiveToken, dst ResolvedToken, forceDigest bool) SecretText {
@@ -544,18 +544,18 @@ func formatAlterToken(name string, live LiveToken, dst ResolvedToken, forceDiges
 			settings = append(settings, "expires_at = NULL")
 		}
 	}
-	return NewSecretText("ALTER TOKEN " + quoteSQLIdent(name) + " SET (" + strings.Join(settings, ", ") + ")")
+	return NewSecretText("ALTER TOKEN " + quoteSQLIdent(name) + " SET " + strings.Join(settings, ", "))
 }
 
 func formatCreateTokenIssuer(ti ResolvedTokenIssuer) SecretText {
 	settings := []string{
 		"jwks_url = " + quoteSQLString(ti.JWKSURL.String()),
 		"audience = " + quoteSQLString(ti.Audience.String()),
-		"roles = " + formatRoleArray(ti.Roles),
 	}
 	if sub, ok := ti.Subject.Get(); ok {
 		settings = append(settings, "subject = "+quoteSQLString(sub.CatalogText()))
 	}
+	settings = append(settings, "roles = "+formatRoleArray(ti.Roles))
 	if rc, ok := ti.RoleClaim.Get(); ok {
 		settings = append(settings, "role_claim = "+quoteSQLString(rc.String()))
 	}
@@ -565,7 +565,7 @@ func formatCreateTokenIssuer(ti ResolvedTokenIssuer) SecretText {
 	}
 	return NewSecretText("CREATE TOKEN ISSUER " + quoteSQLIdent(ti.Name.String()) +
 		" FOR " + quoteSQLString(ti.Issuer.String()) +
-		" WITH (" + strings.Join(settings, ", ") + ")")
+		" SET " + strings.Join(settings, ", "))
 }
 
 func formatAlterTokenIssuer(name string, live LiveTokenIssuer, dst ResolvedTokenIssuer, forceAudience bool) SecretText {
@@ -576,15 +576,15 @@ func formatAlterTokenIssuer(name string, live LiveTokenIssuer, dst ResolvedToken
 	if forceAudience || live.Audience != dst.Audience {
 		settings = append(settings, "audience = "+quoteSQLString(dst.Audience.String()))
 	}
-	if !slices.Equal(live.Roles, dst.Roles) {
-		settings = append(settings, "roles = "+formatRoleArray(dst.Roles))
-	}
 	if live.Subject != dst.Subject {
 		if sub, ok := dst.Subject.Get(); ok {
 			settings = append(settings, "subject = "+quoteSQLString(sub.CatalogText()))
 		} else {
 			settings = append(settings, "subject = NULL")
 		}
+	}
+	if !slices.Equal(live.Roles, dst.Roles) {
+		settings = append(settings, "roles = "+formatRoleArray(dst.Roles))
 	}
 	if live.RoleClaim != dst.RoleClaim {
 		if rc, ok := dst.RoleClaim.Get(); ok {
@@ -607,7 +607,7 @@ func formatAlterTokenIssuer(name string, live LiveTokenIssuer, dst ResolvedToken
 			}
 		}
 	}
-	return NewSecretText("ALTER TOKEN ISSUER " + quoteSQLIdent(name) + " SET (" + strings.Join(settings, ", ") + ")")
+	return NewSecretText("ALTER TOKEN ISSUER " + quoteSQLIdent(name) + " SET " + strings.Join(settings, ", "))
 }
 
 func formatRoleArray(roles []authz.RoleName) string {

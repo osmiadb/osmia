@@ -300,16 +300,16 @@ func TestPreExistenceDDLAndCascadePrivileges(t *testing.T) {
 	}
 
 	// Invalid TTL expression returns privilege alongside INVALID_REQUEST.
-	b, err = bindPriv(t, pc, "ALTER TABLE public.child SET TTL (NOW())", Request{})
+	b, err = bindPriv(t, pc, "ALTER TABLE public.child SET ttl = NOW()", Request{})
 	if reasonOf(err) != reasons.InvalidRequest || !hasPriv(b, authz.PrivAlter, authz.SchemaTarget(pub)) {
-		t.Fatalf("ALTER TABLE SET TTL = (%+v, %v), want ALTER(public) + INVALID_REQUEST", b.Privileges, err)
+		t.Fatalf("ALTER TABLE SET ttl = (%+v, %v), want ALTER(public) + INVALID_REQUEST", b.Privileges, err)
 	}
 
 	// Auth DDL (including token issuer) sets RequiresAdmin.
 	for _, sql := range []string{
 		"CREATE ROLE r1",
 		"DROP ROLE r1",
-		"CREATE TOKEN ISSUER iss FOR 'https://idp.example' WITH (jwks_url = 'https://idp.example/jwks', audience = 'aud', roles = ARRAY['read_all'])",
+		"CREATE TOKEN ISSUER iss FOR 'https://idp.example' SET jwks_url = 'https://idp.example/jwks', audience = 'aud', roles = ARRAY['read_all']",
 		"DROP TOKEN ISSUER iss",
 	} {
 		b, _ = bindPriv(t, pc, sql, Request{})
@@ -646,13 +646,13 @@ func TestTTLLinkSelectRecordedOnBind(t *testing.T) {
 	}{
 		{
 			name:    "CREATE TABLE row TTL",
-			sql:     "CREATE TABLE public.ttl_row (id INT64, pid INT64, LINK p (pid) TO other.parent, PRIMARY KEY (id), TTL (p.label))",
+			sql:     "CREATE TABLE public.ttl_row (id INT64, pid INT64, LINK p (pid) TO other.parent, PRIMARY KEY (id)) SET ttl = p.label",
 			want:    authz.PrivCreate,
 			wantErr: reasons.TypeMismatch,
 		},
 		{
 			name:    "CREATE TABLE row TTL addition RHS link",
-			sql:     "CREATE TABLE public.ttl_add (id INT64, pid INT64, created_at INT64, LINK p (pid) TO other.parent, PRIMARY KEY (id), TTL (created_at + p.id))",
+			sql:     "CREATE TABLE public.ttl_add (id INT64, pid INT64, created_at INT64, LINK p (pid) TO other.parent, PRIMARY KEY (id)) SET ttl = created_at + p.id",
 			want:    authz.PrivCreate,
 			wantErr: reasons.TypeMismatch,
 		},
@@ -663,20 +663,20 @@ func TestTTLLinkSelectRecordedOnBind(t *testing.T) {
 			wantErr: reasons.TypeMismatch,
 		},
 		{
-			name:    "ALTER TABLE SET TTL",
-			sql:     "ALTER TABLE public.child SET TTL (p.label)",
+			name:    "ALTER TABLE SET ttl",
+			sql:     "ALTER TABLE public.child SET ttl = p.label",
 			want:    authz.PrivAlter,
 			wantErr: reasons.TypeMismatch,
 		},
 		{
-			name:    "ALTER TABLE SET TTL addition RHS link",
-			sql:     "ALTER TABLE public.child SET TTL (id + p.id)",
+			name:    "ALTER TABLE SET ttl addition RHS link",
+			sql:     "ALTER TABLE public.child SET ttl = id + p.id",
 			want:    authz.PrivAlter,
 			wantErr: reasons.TypeMismatch,
 		},
 		{
-			name:    "ALTER TABLE SET TTL schema.table qualifier",
-			sql:     "ALTER TABLE public.child SET TTL (public.child.p.label)",
+			name:    "ALTER TABLE SET ttl schema.table qualifier",
+			sql:     "ALTER TABLE public.child SET ttl = public.child.p.label",
 			want:    authz.PrivAlter,
 			wantErr: reasons.TypeMismatch,
 		},
@@ -707,7 +707,7 @@ func TestTTLLinkSelectRecordedOnBind(t *testing.T) {
 	}
 
 	// Pre-existence CREATE TABLE IF NOT EXISTS still records SELECT on TTL link targets.
-	b, err := bindPriv(t, pc, "CREATE TABLE IF NOT EXISTS public.child (id INT64, pid INT64, LINK p (pid) TO other.parent, PRIMARY KEY (id), TTL (p.label))", Request{})
+	b, err := bindPriv(t, pc, "CREATE TABLE IF NOT EXISTS public.child (id INT64, pid INT64, LINK p (pid) TO other.parent, PRIMARY KEY (id)) SET ttl = p.label", Request{})
 	if err != nil {
 		t.Fatalf("pre-existence CREATE TABLE TTL err = %v, want nil", err)
 	}
@@ -722,7 +722,7 @@ func TestTTLLinkSelectRecordedOnBind(t *testing.T) {
 
 	// Pre-existence CREATE TABLE with missing link target avoids OBJECT_NOT_FOUND, keeps walking subsequent links, and preserves existence outcomes.
 	goneTarget := authz.TableTarget(oth, vn(t, "table", "gone"))
-	b, err = bindPriv(t, pc, "CREATE TABLE IF NOT EXISTS public.child (id INT64, pid INT64, LINK p (pid) TO other.gone, PRIMARY KEY (id), TTL (p.id))", Request{})
+	b, err = bindPriv(t, pc, "CREATE TABLE IF NOT EXISTS public.child (id INT64, pid INT64, LINK p (pid) TO other.gone, PRIMARY KEY (id)) SET ttl = p.id", Request{})
 	if err != nil {
 		t.Fatalf("IF NOT EXISTS missing TTL link target err = %v, want nil", err)
 	}
@@ -733,7 +733,7 @@ func TestTTLLinkSelectRecordedOnBind(t *testing.T) {
 		t.Fatalf("IF NOT EXISTS missing TTL link target privileges = %+v, want SELECT(other.gone)", b.Privileges)
 	}
 
-	b, err = bindPriv(t, pc, "CREATE TABLE IF NOT EXISTS public.child (id INT64, mid INT64, pid INT64, LINK m (mid) TO other.gone, LINK p (pid) TO other.parent, PRIMARY KEY (id), TTL (m.x + p.label))", Request{})
+	b, err = bindPriv(t, pc, "CREATE TABLE IF NOT EXISTS public.child (id INT64, mid INT64, pid INT64, LINK m (mid) TO other.gone, LINK p (pid) TO other.parent, PRIMARY KEY (id)) SET ttl = m.x + p.label", Request{})
 	if err != nil {
 		t.Fatalf("IF NOT EXISTS missing + existing TTL link targets err = %v, want nil", err)
 	}
@@ -744,7 +744,7 @@ func TestTTLLinkSelectRecordedOnBind(t *testing.T) {
 		t.Fatalf("IF NOT EXISTS missing + existing TTL link targets privileges = %+v, want SELECT(other.gone) and SELECT(other.parent)", b.Privileges)
 	}
 
-	b, err = bindPriv(t, pc, "CREATE TABLE public.child (id INT64, pid INT64, LINK p (pid) TO other.gone, PRIMARY KEY (id), TTL (p.id))", Request{})
+	b, err = bindPriv(t, pc, "CREATE TABLE public.child (id INT64, pid INT64, LINK p (pid) TO other.gone, PRIMARY KEY (id)) SET ttl = p.id", Request{})
 	if reasonOf(err) != reasons.ObjectAlreadyExists {
 		t.Fatalf("existing CREATE TABLE missing TTL link target err = %v, want OBJECT_ALREADY_EXISTS", err)
 	}
@@ -754,7 +754,7 @@ func TestTTLLinkSelectRecordedOnBind(t *testing.T) {
 
 	// Self-referential link in CREATE TABLE avoids OBJECT_NOT_FOUND and records SELECT.
 	ndTarget := authz.TableTarget(pub, vn(t, "table", "nd"))
-	b, err = bindPriv(t, pc, "CREATE TABLE public.nd (id INT64, pid INT64, LINK p (pid) TO public.nd, PRIMARY KEY (id), TTL (p.id))", Request{})
+	b, err = bindPriv(t, pc, "CREATE TABLE public.nd (id INT64, pid INT64, LINK p (pid) TO public.nd, PRIMARY KEY (id)) SET ttl = p.id", Request{})
 	if reasonOf(err) != reasons.TypeMismatch {
 		t.Fatalf("self-link CREATE TABLE TTL err = %v, want TYPE_MISMATCH", err)
 	}
@@ -763,7 +763,7 @@ func TestTTLLinkSelectRecordedOnBind(t *testing.T) {
 	}
 
 	// Self-referential link followed by another declared link traverses both targets.
-	b, err = bindPriv(t, pc, "CREATE TABLE public.nd2 (id INT64, pid INT64, qid INT64, LINK p (pid) TO public.nd2, LINK q (qid) TO other.parent, PRIMARY KEY (id), TTL (p.q.label))", Request{})
+	b, err = bindPriv(t, pc, "CREATE TABLE public.nd2 (id INT64, pid INT64, qid INT64, LINK p (pid) TO public.nd2, LINK q (qid) TO other.parent, PRIMARY KEY (id)) SET ttl = p.q.label", Request{})
 	if reasonOf(err) != reasons.TypeMismatch {
 		t.Fatalf("chained self-link CREATE TABLE TTL err = %v, want TYPE_MISMATCH", err)
 	}
@@ -773,7 +773,7 @@ func TestTTLLinkSelectRecordedOnBind(t *testing.T) {
 	}
 
 	// Pre-existence CREATE TABLE with LINK targeting system.* skips that link without aborting later links or failing IF NOT EXISTS.
-	b, err = bindPriv(t, pc, "CREATE TABLE IF NOT EXISTS public.child (id INT64, mid INT64, pid INT64, LINK m (mid) TO system.roles, LINK p (pid) TO other.parent, PRIMARY KEY (id), TTL (m.x + p.label))", Request{})
+	b, err = bindPriv(t, pc, "CREATE TABLE IF NOT EXISTS public.child (id INT64, mid INT64, pid INT64, LINK m (mid) TO system.roles, LINK p (pid) TO other.parent, PRIMARY KEY (id)) SET ttl = m.x + p.label", Request{})
 	if err != nil {
 		t.Fatalf("IF NOT EXISTS system.* TTL link target err = %v, want nil", err)
 	}
@@ -795,7 +795,7 @@ func TestTTLLinkSelectRecordedOnBind(t *testing.T) {
 		t.Run("descriptor_error/"+tc.name, func(t *testing.T) {
 			epc, _ := newPrivCatalog(t)
 			epc.descErr = map[catalog.ObjectID]error{20: tc.err}
-			_, err := bindPriv(t, epc, "CREATE TABLE IF NOT EXISTS public.child (id INT64, pid INT64, LINK p (pid) TO other.parent, PRIMARY KEY (id), TTL (p.label))", Request{})
+			_, err := bindPriv(t, epc, "CREATE TABLE IF NOT EXISTS public.child (id INT64, pid INT64, LINK p (pid) TO other.parent, PRIMARY KEY (id)) SET ttl = p.label", Request{})
 			if !errors.Is(err, tc.err) {
 				t.Fatalf("CREATE TABLE TTL with Descriptor error %v got %v, want %v", tc.err, err, tc.err)
 			}
@@ -812,19 +812,19 @@ func TestTTLLinkSelectRecordedOnBind(t *testing.T) {
 	}{
 		{
 			name:       "other_bad_missing",
-			sql:        `CREATE TABLE IF NOT EXISTS public.child (id INT64, mid INT64, pid INT64, LINK m (mid) TO other."BAD", LINK p (pid) TO other.parent, PRIMARY KEY (id), TTL (m.x + p.label))`,
+			sql:        `CREATE TABLE IF NOT EXISTS public.child (id INT64, mid INT64, pid INT64, LINK m (mid) TO other."BAD", LINK p (pid) TO other.parent, PRIMARY KEY (id)) SET ttl = m.x + p.label`,
 			wantNil:    true,
 			wantSelect: true,
 		},
 		{
 			name:       "public_bad_missing",
-			sql:        `CREATE TABLE IF NOT EXISTS public.child (id INT64, mid INT64, LINK m (mid) TO public."BAD", PRIMARY KEY (id), TTL (m.x))`,
+			sql:        `CREATE TABLE IF NOT EXISTS public.child (id INT64, mid INT64, LINK m (mid) TO public."BAD", PRIMARY KEY (id)) SET ttl = m.x`,
 			wantNil:    true,
 			wantSelect: false,
 		},
 		{
 			name:       "public_bad_self",
-			sql:        `CREATE TABLE IF NOT EXISTS public."BAD" (id INT64, mid INT64, LINK m (mid) TO public."BAD", PRIMARY KEY (id), TTL (m.x))`,
+			sql:        `CREATE TABLE IF NOT EXISTS public."BAD" (id INT64, mid INT64, LINK m (mid) TO public."BAD", PRIMARY KEY (id)) SET ttl = m.x`,
 			wantReason: reasons.InvalidValue,
 			wantSelect: false,
 		},

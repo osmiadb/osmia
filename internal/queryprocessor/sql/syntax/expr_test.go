@@ -41,7 +41,8 @@ func TestExpressions(t *testing.T) {
 		{"UUID '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'", "(UUID '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091')"},
 		{"timestamp '2026-01-15T09:00:00+09:00'", "(TIMESTAMP '2026-01-15T09:00:00+09:00')"},
 		{"DATE '2026-01-15'", "(DATE '2026-01-15')"},
-		{"INTERVAL '30 minutes'", "(INTERVAL '30 minutes')"},
+		{"30m", "30m"},
+		{"64KiB", "64KiB"},
 		{`JSON '{"a":1}'`, `(JSON '{"a":1}')`},
 		// A type name without a string after it is a column.
 		{"date", "date"},
@@ -161,7 +162,7 @@ func TestExpressions(t *testing.T) {
 		{"(SELECT max(a) FROM t)", "(subquery (query (select [(call max a)] (from t))))"},
 		{"ARRAY(SELECT l.n, l.sku FROM lines AS l WHERE l.order_id = o.id ORDER BY l.n)", "(array-query (query (select [l.n, l.sku] (from (lines as l)) (where (= l.order_id o.id))) (order-by l.n)))"},
 		{"ARRAY(WITH w AS (SELECT 1) SELECT * FROM w)[1]", "(index (array-query (query (with w (query (select [1]))) (select [*] (from w)))) 1)"},
-		{"NOW() - INTERVAL '90 days'", "(- (call NOW) (INTERVAL '90 days'))"},
+		{"NOW() - 90d", "(- (call NOW) 90d)"},
 
 		// Parameters have names.
 		{"$a + $b * $a", "(+ $a (* $b $a))"},

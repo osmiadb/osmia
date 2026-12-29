@@ -122,7 +122,7 @@ func TestComparisonsFollowTheThreeValuedLogic(t *testing.T) {
 		{"uu >= '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'", yes(b)},
 		{"ts < tz", no(b)},
 		{"ts = tz", yes(b)},
-		{"iv <= '30 minutes'", yes(b)},
+		{"iv <= 30m", yes(b)},
 		{"b > X''", yes(b)},
 		{"dt > '2026-01-14'", yes(b)},
 	} {

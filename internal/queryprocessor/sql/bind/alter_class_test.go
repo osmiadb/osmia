@@ -76,7 +76,7 @@ func TestAlterTableChecksStartJobOfTheActionsOfAFixedClass(t *testing.T) {
 		{"START JOB ALTER TABLE t DROP COLUMN name", reasons.InvalidRequest},
 		{"START JOB ALTER TABLE t RENAME TO u", reasons.InvalidRequest},
 		{"START JOB ALTER TABLE t DROP INDEX (name)", reasons.InvalidRequest},
-		{"START JOB ALTER TABLE t DROP TTL", reasons.InvalidRequest},
+		{"START JOB ALTER TABLE t SET ttl = NULL", reasons.InvalidRequest},
 		{"ALTER TABLE t ADD INDEX (name)", reasons.InvalidRequest},
 		{"ALTER TABLE t REBUILD INDEX (name)", reasons.InvalidRequest},
 		{"ALTER TABLE t ADD CONSTRAINT u UNIQUE (name)", reasons.InvalidRequest},

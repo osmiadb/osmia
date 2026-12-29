@@ -20,52 +20,52 @@ func TestNormalizeAuditDDLRedactsInvalidSHA256AndUnparsed(t *testing.T) {
 	}{
 		{
 			name: "valid_create_token",
-			sql:  "create /* secret comment */ token app with (role = 'app_role', sha256 = '" + validHex + "')",
-			want: "CREATE TOKEN app WITH (role = 'app_role', sha256 = '" + validHex + "')",
+			sql:  "create /* secret comment */ token app set role = 'app_role', sha256 = '" + validHex + "'",
+			want: "CREATE TOKEN app SET role = 'app_role', sha256 = '" + validHex + "'",
 			forbidden: []string{
 				"secret comment",
 			},
 		},
 		{
 			name:      "invalid_sha256_plaintext_token",
-			sql:       "CREATE TOKEN bad WITH (role = 'admin', sha256 = 'osmia_tok_SECRET123456789012345678901234567890')",
-			want:      "CREATE TOKEN bad WITH (role = 'admin', sha256 = '?')",
+			sql:       "CREATE TOKEN bad SET role = 'admin', sha256 = 'osmia_tok_SECRET123456789012345678901234567890'",
+			want:      "CREATE TOKEN bad SET role = 'admin', sha256 = '?'",
 			forbidden: []string{"osmia_tok_", "SECRET"},
 		},
 		{
 			name:      "uppercase_sha256_redacted",
-			sql:       "ALTER TOKEN bad SET (sha256 = '" + strings.ToUpper(validHex) + "')",
-			want:      "ALTER TOKEN bad SET (sha256 = '?')",
+			sql:       "ALTER TOKEN bad SET sha256 = '" + strings.ToUpper(validHex) + "'",
+			want:      "ALTER TOKEN bad SET sha256 = '?'",
 			forbidden: []string{strings.ToUpper(validHex)},
 		},
 		{
 			name:      "short_sha256_redacted",
-			sql:       "ALTER TOKEN bad SET (sha256 = 'deadbeef')",
-			want:      "ALTER TOKEN bad SET (sha256 = '?')",
+			sql:       "ALTER TOKEN bad SET sha256 = 'deadbeef'",
+			want:      "ALTER TOKEN bad SET sha256 = '?'",
 			forbidden: []string{"deadbeef"},
 		},
 		{
 			name:      "param_sha256_redacted",
-			sql:       "CREATE TOKEN bad WITH (role = 'app', sha256 = $tok)",
-			want:      "CREATE TOKEN bad WITH (role = 'app', sha256 = '?')",
+			sql:       "CREATE TOKEN bad SET role = 'app', sha256 = $tok",
+			want:      "CREATE TOKEN bad SET role = 'app', sha256 = '?'",
 			forbidden: []string{"$tok"},
 		},
 		{
 			name:      "create_token_issuer_preserves_definition_literals_drops_comment",
-			sql:       "create /* secret comment */ token issuer if not exists corp for 'https://auth.example.com' with (jwks_url = 'https://auth.example.com/jwks', roles = array['app', 'viewer'], subject = 'svc-1')",
-			want:      "CREATE TOKEN ISSUER IF NOT EXISTS corp FOR 'https://auth.example.com' WITH (jwks_url = 'https://auth.example.com/jwks', roles = ARRAY['app', 'viewer'], subject = 'svc-1')",
+			sql:       "create /* secret comment */ token issuer if not exists corp for 'https://auth.example.com' set jwks_url = 'https://auth.example.com/jwks', roles = array['app', 'viewer'], subject = 'svc-1'",
+			want:      "CREATE TOKEN ISSUER IF NOT EXISTS corp FOR 'https://auth.example.com' SET jwks_url = 'https://auth.example.com/jwks', roles = ARRAY['app', 'viewer'], subject = 'svc-1'",
 			forbidden: []string{"secret comment"},
 		},
 		{
 			name:      "create_token_issuer_redacts_unknown_setting",
-			sql:       "create token issuer corp for 'https://a.example' with (audience = 'aud', sha256 = 'osmia_tok_SECRET')",
-			want:      "CREATE TOKEN ISSUER corp FOR 'https://a.example' WITH (audience = 'aud', sha256 = '?')",
+			sql:       "create token issuer corp for 'https://a.example' set audience = 'aud', sha256 = 'osmia_tok_SECRET'",
+			want:      "CREATE TOKEN ISSUER corp FOR 'https://a.example' SET audience = 'aud', sha256 = '?'",
 			forbidden: []string{"osmia_tok_", "SECRET"},
 		},
 		{
 			name: "alter_token_issuer_preserves_definition_literals",
-			sql:  "alter token issuer corp set (audience = 'aud2', subject = null)",
-			want: "ALTER TOKEN ISSUER corp SET (audience = 'aud2', subject = NULL)",
+			sql:  "alter token issuer corp set audience = 'aud2', subject = null",
+			want: "ALTER TOKEN ISSUER corp SET audience = 'aud2', subject = NULL",
 		},
 		{
 			name: "drop_token_issuer_if_exists",
@@ -142,62 +142,62 @@ func TestNormalizeAuditDDLRedactsInvalidSHA256AndUnparsed(t *testing.T) {
 		},
 		{
 			name:      "create_token_allowed_expr_before_invalid_sha256",
-			sql:       "create token bad with (role = lower('x'), sha256 = 'osmia_tok_SECRET')",
-			want:      "CREATE TOKEN bad WITH (role = LOWER('x'), sha256 = '?')",
+			sql:       "create token bad set role = lower('x'), sha256 = 'osmia_tok_SECRET'",
+			want:      "CREATE TOKEN bad SET role = LOWER('x'), sha256 = '?'",
 			forbidden: []string{"osmia_tok_", "SECRET"},
 		},
 		{
 			name:      "create_token_invalid_sha256_before_allowed_expr",
-			sql:       "create token bad with (sha256 = 'osmia_tok_SECRET', role = lower('x'))",
-			want:      "CREATE TOKEN bad WITH (sha256 = '?', role = LOWER('x'))",
+			sql:       "create token bad set sha256 = 'osmia_tok_SECRET', role = lower('x')",
+			want:      "CREATE TOKEN bad SET sha256 = '?', role = LOWER('x')",
 			forbidden: []string{"osmia_tok_", "SECRET"},
 		},
 		{
 			name:      "create_token_array_and_paren_before_invalid_sha256",
-			sql:       "create token bad with (role = array['a','b'], expires_at = ('2027-01-01'), sha256 = 'osmia_tok_SECRET')",
-			want:      "CREATE TOKEN bad WITH (role = ARRAY['a', 'b'], expires_at = ('2027-01-01'), sha256 = '?')",
+			sql:       "create token bad set role = array['a','b'], expires_at = ('2027-01-01'), sha256 = 'osmia_tok_SECRET'",
+			want:      "CREATE TOKEN bad SET role = ARRAY['a', 'b'], expires_at = ('2027-01-01'), sha256 = '?'",
 			forbidden: []string{"osmia_tok_", "SECRET"},
 		},
 		{
 			name:      "create_token_invalid_sha256_before_array_and_paren",
-			sql:       "create token bad with (sha256 = 'osmia_tok_SECRET', role = array['a','b'], expires_at = ('2027-01-01'))",
-			want:      "CREATE TOKEN bad WITH (sha256 = '?', role = ARRAY['a', 'b'], expires_at = ('2027-01-01'))",
+			sql:       "create token bad set sha256 = 'osmia_tok_SECRET', role = array['a','b'], expires_at = ('2027-01-01')",
+			want:      "CREATE TOKEN bad SET sha256 = '?', role = ARRAY['a', 'b'], expires_at = ('2027-01-01')",
 			forbidden: []string{"osmia_tok_", "SECRET"},
 		},
 		{
 			name:      "alter_token_expr_and_invalid_sha256_both_orders_and_unknown_end",
-			sql:       "alter token bad set (role = lower('x'), sha256 = 'osmia_tok_SECRET', extra = 'leaked_extra')",
-			want:      "ALTER TOKEN bad SET (role = LOWER('x'), sha256 = '?', extra = '?')",
+			sql:       "alter token bad set role = lower('x'), sha256 = 'osmia_tok_SECRET', extra = 'leaked_extra'",
+			want:      "ALTER TOKEN bad SET role = LOWER('x'), sha256 = '?', extra = '?'",
 			forbidden: []string{"osmia_tok_", "SECRET", "leaked_extra"},
 		},
 		{
 			name:      "alter_token_invalid_sha256_before_expr_and_unknown_first",
-			sql:       "alter token bad set (extra = 'leaked_extra', sha256 = 'osmia_tok_SECRET', role = lower('x'))",
-			want:      "ALTER TOKEN bad SET (extra = '?', sha256 = '?', role = LOWER('x'))",
+			sql:       "alter token bad set extra = 'leaked_extra', sha256 = 'osmia_tok_SECRET', role = lower('x')",
+			want:      "ALTER TOKEN bad SET extra = '?', sha256 = '?', role = LOWER('x')",
 			forbidden: []string{"osmia_tok_", "SECRET", "leaked_extra"},
 		},
 		{
 			name:      "create_token_issuer_expr_array_and_invalid_sha256_order_a",
-			sql:       "create token issuer corp for 'https://a.example' with (role_claim = lower('x'), roles = array['a','b'], sha256 = 'osmia_tok_SECRET')",
-			want:      "CREATE TOKEN ISSUER corp FOR 'https://a.example' WITH (role_claim = LOWER('x'), roles = ARRAY['a', 'b'], sha256 = '?')",
+			sql:       "create token issuer corp for 'https://a.example' set role_claim = lower('x'), roles = array['a','b'], sha256 = 'osmia_tok_SECRET'",
+			want:      "CREATE TOKEN ISSUER corp FOR 'https://a.example' SET role_claim = LOWER('x'), roles = ARRAY['a', 'b'], sha256 = '?'",
 			forbidden: []string{"osmia_tok_", "SECRET"},
 		},
 		{
 			name:      "create_token_issuer_expr_array_and_invalid_sha256_order_b",
-			sql:       "create token issuer corp for 'https://a.example' with (sha256 = 'osmia_tok_SECRET', roles = array['a','b'], role_claim = lower('x'))",
-			want:      "CREATE TOKEN ISSUER corp FOR 'https://a.example' WITH (sha256 = '?', roles = ARRAY['a', 'b'], role_claim = LOWER('x'))",
+			sql:       "create token issuer corp for 'https://a.example' set sha256 = 'osmia_tok_SECRET', roles = array['a','b'], role_claim = lower('x')",
+			want:      "CREATE TOKEN ISSUER corp FOR 'https://a.example' SET sha256 = '?', roles = ARRAY['a', 'b'], role_claim = LOWER('x')",
 			forbidden: []string{"osmia_tok_", "SECRET"},
 		},
 		{
 			name:      "alter_token_issuer_expr_and_unknown_both_orders_a",
-			sql:       "alter token issuer corp set (audience = lower('aud2'), roles = array[lower('a'), 'b'], unknown = 'leaked_val')",
-			want:      "ALTER TOKEN ISSUER corp SET (audience = LOWER('aud2'), roles = ARRAY[LOWER('a'), 'b'], unknown = '?')",
+			sql:       "alter token issuer corp set audience = lower('aud2'), roles = array[lower('a'), 'b'], unknown = 'leaked_val'",
+			want:      "ALTER TOKEN ISSUER corp SET audience = LOWER('aud2'), roles = ARRAY[LOWER('a'), 'b'], unknown = '?'",
 			forbidden: []string{"leaked_val"},
 		},
 		{
 			name:      "alter_token_issuer_expr_and_unknown_both_orders_b",
-			sql:       "alter token issuer corp set (unknown = 'leaked_val', audience = lower('aud2'), sha256 = 'osmia_tok_SECRET')",
-			want:      "ALTER TOKEN ISSUER corp SET (unknown = '?', audience = LOWER('aud2'), sha256 = '?')",
+			sql:       "alter token issuer corp set unknown = 'leaked_val', audience = lower('aud2'), sha256 = 'osmia_tok_SECRET'",
+			want:      "ALTER TOKEN ISSUER corp SET unknown = '?', audience = LOWER('aud2'), sha256 = '?'",
 			forbidden: []string{"leaked_val", "osmia_tok_", "SECRET"},
 		},
 		{
@@ -252,20 +252,20 @@ func TestNormalizeAuditDDLRedactsNonStringLiteralSHA256(t *testing.T) {
 		digits,
 	} {
 		for _, stmt := range []struct{ head, want string }{
-			{head: "create token bad with (", want: "CREATE TOKEN bad WITH ("},
-			{head: "alter token bad set (", want: "ALTER TOKEN bad SET ("},
+			{head: "create token bad set ", want: "CREATE TOKEN bad SET "},
+			{head: "alter token bad set ", want: "ALTER TOKEN bad SET "},
 		} {
 			for _, order := range []struct{ sql, want string }{
 				{sql: "sha256 = " + value + ", role = 'app'", want: "sha256 = '?', role = 'app'"},
 				{sql: "role = 'app', sha256 = " + value, want: "role = 'app', sha256 = '?'"},
 			} {
-				sql := stmt.head + order.sql + ")"
+				sql := stmt.head + order.sql
 				p, err := Parse(sql)
 				if err != nil {
 					t.Fatalf("Parse(%q): %v", sql, err)
 				}
 				got := NormalizeAuditDDL(p).IdentName()
-				if want := stmt.want + order.want + ")"; got != want {
+				if want := stmt.want + order.want; got != want {
 					t.Errorf("NormalizeAuditDDL(%q) = %q, want %q", sql, got, want)
 				}
 				if strings.Contains(got, "SECRET") || strings.Contains(got, digits) {
@@ -277,7 +277,7 @@ func TestNormalizeAuditDDLRedactsNonStringLiteralSHA256(t *testing.T) {
 }
 
 func TestAllowedSettingFormatterRedactsUnresolvedSpan(t *testing.T) {
-	const sql = "create token t with (role = lower('x'))"
+	const sql = "create token t set role = lower('x')"
 	p, err := Parse(sql)
 	if err != nil {
 		t.Fatalf("Parse(%q): %v", sql, err)
@@ -322,7 +322,7 @@ func TestAllowedSettingFormatterRedactsUnresolvedSpan(t *testing.T) {
 	})
 	t.Run("text_that_does_not_lex", func(t *testing.T) {
 		bad := &Parsed{Text: sql + " 'unterminated", Statement: p.Statement, roles: p.roles}
-		if got, want := NormalizeAuditDDL(bad).IdentName(), "CREATE TOKEN t WITH (role = '?')"; got != want {
+		if got, want := NormalizeAuditDDL(bad).IdentName(), "CREATE TOKEN t SET role = '?'"; got != want {
 			t.Errorf("NormalizeAuditDDL = %q, want %q", got, want)
 		}
 	})
@@ -406,8 +406,8 @@ func TestStatementShapeRedactsLiteralsAndTruncatesUTF8(t *testing.T) {
 		},
 		{
 			name: "create_token_shape_preserves_setting_name_role",
-			sql:  "create token app with (role = 'admin')",
-			want: "CREATE TOKEN app WITH (role = ?)",
+			sql:  "create token app set role = 'admin'",
+			want: "CREATE TOKEN app SET role = ?",
 		},
 		{
 			name: "insert_values_keeps_distinct_shape",
@@ -611,7 +611,7 @@ func TestParsedRolesStrictlyIncreasing(t *testing.T) {
 		"INSERT INTO dead_letters(w) (coalesce, nullif, visible, key, type, date) VALUES (1, 2, 3, 4, 5, 6) ON CONFLICT (key) DO UPDATE SET type = lower(EXCLUDED.type) RETURNING dead_letters",
 		"REDRIVE FROM dead_letters(billing.w) AS d WHERE d.visible = true LIMIT 10 RETURNING d.type",
 		"CREATE TABLE t (coalesce int64, nullif string, visible bool, key int64, type string, date date, dead_letters task_id, primary key (key))",
-		"CREATE TOKEN bad WITH (role = lower('x'), sha256 = 'osmia_tok_SECRET', expires_at = ('2027-01-01'))",
+		"CREATE TOKEN bad SET role = lower('x'), sha256 = 'osmia_tok_SECRET', expires_at = ('2027-01-01')",
 	} {
 		p, err := Parse(sql)
 		if err != nil {

@@ -99,7 +99,7 @@ func eventsIn(d catalog.Descriptor) *catalog.EventSchema {
 // TENANT KEY, with the settings of a Queue with TENANT KEY or without it.
 func TestCreateQueueBindsTheEvents(t *testing.T) {
 	c := eventObjects{"t": items(t)}
-	s, err := bindIn(t, "CREATE QUEUE q (id INT64, note Nullable(STRING) DEFAULT 'n', CHECK (id > 0), LINK item (id) TO t) WITH (max_defer = 7)", c, c)
+	s, err := bindIn(t, "CREATE QUEUE q (id INT64, note Nullable(STRING) DEFAULT 'n', CHECK (id > 0), LINK item (id) TO t) SET max_defer = 7", c, c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -242,14 +242,14 @@ func TestAlterEventsTakesOnlyActionsOnTheDefinition(t *testing.T) {
 		"ALTER QUEUE q ALTER COLUMN total SET DATA TYPE UINT64": reasons.InvalidRequest,
 		"ALTER QUEUE q ADD INDEX (total)":                       reasons.InvalidRequest,
 		"ALTER QUEUE q REBUILD CONSTRAINT c":                    reasons.InvalidRequest,
-		"ALTER QUEUE q DROP TTL":                                reasons.InvalidRequest,
+		"ALTER QUEUE q SET ttl = NULL":                          reasons.InvalidRequest,
 		"ALTER QUEUE q DROP COLUMN ws":                          reasons.InvalidRequest,
 		"ALTER QUEUE q ADD COLUMN _n Nullable(INT64)":           reasons.InvalidValue,
 		"ALTER QUEUE q ADD COLUMN n INT64":                      reasons.InvalidRequest,
 		"ALTER QUEUE q ADD LINK _event_id (total) TO t":         reasons.InvalidValue,
 		"ALTER QUEUE q ADD LINK _l (total) TO t":                reasons.InvalidValue,
-		"ALTER QUEUE q SET (max_inflight = 3)":                  reasons.InvalidRequest,
-		"ALTER STREAM q SET (max_age = NULL)":                   reasons.ObjectNotFound,
+		"ALTER QUEUE q SET max_delivering = 3":                  reasons.InvalidRequest,
+		"ALTER STREAM q SET max_age = NULL":                     reasons.ObjectNotFound,
 	} {
 		_, err := bindAlter(t, sql, now, now, now)
 		if got := reasonOf(err); got != want {
@@ -274,8 +274,8 @@ func TestAlterEventsTakesOnlyActionsOnTheDefinition(t *testing.T) {
 	}
 }
 
-// CREATE CONSUMER takes max_inflight_per_tenant on a Stream with TENANT KEY
-// and max_inflight on a Stream without it, with START AT and WITH, and
+// CREATE CONSUMER takes max_delivering_per_tenant on a Stream with TENANT KEY
+// and max_delivering on a Stream without it, with START AT and SET, and
 // without them.
 func TestCreateConsumerFormsDecideTheInflightSetting(t *testing.T) {
 	tenantStream := catalog.NewStream(10)
@@ -296,7 +296,7 @@ func TestCreateConsumerFormsDecideTheInflightSetting(t *testing.T) {
 		{"CREATE CONSUMER c ON changed", opt.None[uint64](), opt.Some[uint64](16), catalog.StartLatest{}, 100},
 		{"CREATE CONSUMER c ON paid START AT EARLIEST", opt.Some[uint64](16), opt.None[uint64](), catalog.StartEarliest{}, 100},
 		{"CREATE CONSUMER c ON changed START AT LATEST", opt.None[uint64](), opt.Some[uint64](16), catalog.StartLatest{}, 100},
-		{"CREATE CONSUMER c ON changed WITH (max_inflight = 9, max_defer = 3)", opt.None[uint64](), opt.Some[uint64](9), catalog.StartLatest{}, 3},
+		{"CREATE CONSUMER c ON changed SET max_delivering = 9, max_defer = 3", opt.None[uint64](), opt.Some[uint64](9), catalog.StartLatest{}, 3},
 		{"CREATE CONSUMER c ON changed START AT TIMESTAMP '1970-01-01T00:00:02Z'", opt.None[uint64](), opt.Some[uint64](16), catalog.StartTime{At: 2_000_000}, 100},
 	} {
 		s, err := bindIn(t, tc.sql, c, c)
@@ -310,10 +310,10 @@ func TestCreateConsumerFormsDecideTheInflightSetting(t *testing.T) {
 		}
 	}
 	for sql, want := range map[string]reasons.Error{
-		"CREATE CONSUMER c ON q":                                          reasons.ObjectNotFound,
-		"CREATE CONSUMER c ON paid WITH (max_inflight = 4)":               reasons.InvalidRequest,
-		"CREATE CONSUMER c ON changed WITH (max_inflight_per_tenant = 4)": reasons.InvalidRequest,
-		"CREATE CONSUMER c ON changed START AT TIMESTAMP $p1":             reasons.InvalidRequest,
+		"CREATE CONSUMER c ON q":                                         reasons.ObjectNotFound,
+		"CREATE CONSUMER c ON paid SET max_delivering = 4":               reasons.InvalidRequest,
+		"CREATE CONSUMER c ON changed SET max_delivering_per_tenant = 4": reasons.InvalidRequest,
+		"CREATE CONSUMER c ON changed START AT TIMESTAMP $p1":            reasons.InvalidRequest,
 	} {
 		_, err := bindIn(t, sql, c, c)
 		if got := reasonOf(err); got != want {

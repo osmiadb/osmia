@@ -322,20 +322,50 @@ func (m *Mem) Stat(name string) (fs.FileInfo, error) {
 	return n.info(p), nil
 }
 
+type lockMode uint8
+
+const (
+	lockOpenOrCreate lockMode = iota
+	lockExisting
+	lockCreate
+)
+
 // Lock takes an exclusive lock on the file at name.
 func (m *Mem) Lock(name string) (io.Closer, error) {
+	return m.lock(name, lockOpenOrCreate)
+}
+
+// LockExisting takes an exclusive lock on the existing file at name without
+// creating it.
+func (m *Mem) LockExisting(name string) (io.Closer, error) {
+	return m.lock(name, lockExisting)
+}
+
+// LockCreate creates a new empty file at name and takes an exclusive lock on
+// it.
+func (m *Mem) LockCreate(name string) (io.Closer, error) {
+	return m.lock(name, lockCreate)
+}
+
+func (m *Mem) lock(name string, mode lockMode) (io.Closer, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	p := clean(name)
-	n, err := m.walk(p)
-	switch {
-	case errors.Is(err, syscall.ENOENT):
+	var n *node
+	var err error
+	if mode == lockCreate {
 		n, err = m.create(p)
-	case err != nil:
-	case n.dir:
-		err = syscall.EISDIR
-	case m.locked[n]:
-		err = syscall.EWOULDBLOCK
+	} else {
+		n, err = m.walk(p)
+		switch {
+		case errors.Is(err, syscall.ENOENT) && mode == lockOpenOrCreate:
+			n, err = m.create(p)
+		case err != nil:
+		case n.dir:
+			err = syscall.EISDIR
+		case m.locked[n]:
+			err = syscall.EWOULDBLOCK
+		}
 	}
 	if err != nil {
 		return nil, pathError("lock", name, err)

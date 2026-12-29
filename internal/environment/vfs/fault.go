@@ -135,6 +135,20 @@ func (f *Fault) Lock(name string) (io.Closer, error) {
 	return f.fs.Lock(name)
 }
 
+func (f *Fault) LockExisting(name string) (io.Closer, error) {
+	if err := f.fail(ClassWrite, "lock", name); err != nil {
+		return nil, err
+	}
+	return f.fs.LockExisting(name)
+}
+
+func (f *Fault) LockCreate(name string) (io.Closer, error) {
+	if err := f.fail(ClassWrite, "lock", name); err != nil {
+		return nil, err
+	}
+	return f.fs.LockCreate(name)
+}
+
 func (f *Fault) Statfs(name string) (DiskSpace, error) { return f.fs.Statfs(name) }
 
 // faultFile is an open file of a Fault.

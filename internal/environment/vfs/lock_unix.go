@@ -7,6 +7,12 @@ import (
 	"syscall"
 )
 
+// lockOpenFlags returns the open flags for lock files, refusing symlinks at
+// the final path component.
+func lockOpenFlags(extra int) int {
+	return os.O_RDWR | extra | syscall.O_NOFOLLOW
+}
+
 // flock takes an exclusive lock on f, and fails at once when another open
 // file holds the lock.
 func flock(f *os.File) error {

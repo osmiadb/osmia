@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/backup/internal/newdir"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -41,7 +42,8 @@ type CloneLocalOptions struct {
 // CloneLocal creates a fresh, background-paused, credential-scrubbed clone
 // from a stopped local data directory without mutating the source directory.
 // It fails immediately if the source WAL or shard KV locks are held by a
-// running server or if opts.DataDir exists and is non-empty.
+// running server, if the source directory holds an unfinished mark, or if
+// opts.DataDir is not free according to internal/backup/internal/newdir.
 func CloneLocal(ctx context.Context, opts CloneLocalOptions) (res CloneResult, retErr error) {
 	if opts.FS == nil {
 		return CloneResult{}, errors.New("clone local: filesystem is nil")
@@ -58,9 +60,8 @@ func CloneLocal(ctx context.Context, opts CloneLocalOptions) (res CloneResult, r
 	}
 	fromDir := filepath.Clean(opts.FromDir)
 	dataDir := filepath.Clean(opts.DataDir)
-	parent := filepath.Dir(dataDir)
-	if parent == dataDir {
-		return CloneResult{}, fmt.Errorf("clone local: data directory %s cannot be a filesystem root", dataDir)
+	if err := newdir.CheckFree(opts.FS, dataDir); err != nil {
+		return CloneResult{}, fmt.Errorf("clone local: %w", err)
 	}
 	if dataDir == fromDir || stringsHasPathPrefix(dataDir, fromDir) {
 		return CloneResult{}, fmt.Errorf("clone local: target data directory %s cannot be inside source directory %s", dataDir, fromDir)
@@ -68,17 +69,15 @@ func CloneLocal(ctx context.Context, opts CloneLocalOptions) (res CloneResult, r
 	if err := requireExistingDir(opts.FS, fromDir, "source directory"); err != nil {
 		return CloneResult{}, err
 	}
+	if err := newdir.CheckReady(opts.FS, fromDir); err != nil {
+		return CloneResult{}, fmt.Errorf("clone local: %w", err)
+	}
 	walDir := filepath.Join(fromDir, walDirName)
 	shardsDir := filepath.Join(fromDir, shardsDirName)
 	if err := requireExistingDir(opts.FS, walDir, "source WAL directory"); err != nil {
 		return CloneResult{}, err
 	}
 	if err := requireExistingDir(opts.FS, shardsDir, "source shards directory"); err != nil {
-		return CloneResult{}, err
-	}
-
-	targetExisted, err := checkTargetDataDir(opts.FS, dataDir)
-	if err != nil {
 		return CloneResult{}, err
 	}
 
@@ -101,34 +100,15 @@ func CloneLocal(ctx context.Context, opts CloneLocalOptions) (res CloneResult, r
 		}
 	}()
 
-	if err := ensureParentDir(opts.FS, parent); err != nil {
+	stage, err := newdir.Prepare(opts.FS, dataDir, "clone local")
+	if err != nil {
 		return CloneResult{}, err
 	}
-	stagingDir, err := createStagingDirWithPrefix(opts.FS, parent, ".osmia-clone-")
-	if err != nil {
-		return CloneResult{}, fmt.Errorf("clone local: %w", err)
-	}
-	committed := false
 	defer func() {
-		if !committed {
-			retErr = errors.Join(retErr, removeAllFS(opts.FS, stagingDir))
-		}
+		retErr = errors.Join(retErr, stage.Abort())
 	}()
-	stagingRoot, err := vfs.OpenRoot(opts.FS, stagingDir)
-	if err != nil {
-		return CloneResult{}, fmt.Errorf("clone local: open staging root %s: %w", stagingDir, err)
-	}
-	stagingClosed := false
-	closeStaging := func() error {
-		if stagingClosed {
-			return nil
-		}
-		stagingClosed = true
-		return stagingRoot.Close()
-	}
-	defer func() {
-		retErr = errors.Join(retErr, closeStaging())
-	}()
+	stagingDir := stage.Dir()
+	stagingRoot := stage.Root()
 
 	if err := stagingRoot.MkdirAll(shardsDirName); err != nil {
 		return CloneResult{}, fmt.Errorf("clone local: create staging shards dir: %w", err)
@@ -159,10 +139,9 @@ func CloneLocal(ctx context.Context, opts CloneLocalOptions) (res CloneResult, r
 	if err != nil {
 		return CloneResult{}, err
 	}
-	if err := publishStagingDir(opts.FS, stagingRoot, closeStaging, stagingDir, dataDir, parent, targetExisted, "clone local"); err != nil {
+	if err := stage.Commit(); err != nil {
 		return CloneResult{}, err
 	}
-	committed = true
 	return CloneResult{
 		DatabaseHistory: newHistory,
 		CutTime:         maxEntryTime.UTC(),

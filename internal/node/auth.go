@@ -198,6 +198,9 @@ func CreateAdminToken(ctx context.Context, fsys vfs.FS, dir string, clk clock.Cl
 	if err := checkExistingDir(fsys, dir, "data directory"); err != nil {
 		return "", err
 	}
+	if err := backup.CheckDataDirReady(fsys, dir); err != nil {
+		return "", err
+	}
 	walDir := filepath.Join(dir, WALDir)
 	if err := checkExistingDir(fsys, walDir, "WAL directory"); err != nil {
 		return "", err

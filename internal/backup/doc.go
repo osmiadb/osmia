@@ -162,14 +162,18 @@
 // FinishTakeover and Ledger.save (on a new empty destination's confirmed log/1)
 // clear BackupSource and its mark together in one write.
 //
-// Restore stages files strictly through a vfs.OpenRoot handle inside a sibling
-// .osmia-restore-<hex> directory (syncing newly created ancestor directories),
-// replays tenant shards <= cutTime, Global >= maxRefLSN, and Meta >= (maxCatVer,
+// Restore stages files strictly through a vfs.OpenRoot handle owned by
+// internal/backup/internal/newdir inside <data-dir>/.osmia-restore-<hex>
+// (syncing newly created ancestor directories and marking the target with
+// .osmia-restore-in-progress until the final publish step), replays tenant
+// shards <= cutTime, Global >= maxRefLSN, and Meta >= (maxCatVer,
 // maxShardMapEpoch) while verifying WAL continuity and frame LSNs, applies
 // FixupRestore or FixupRestoreQuiesced via ApplyPreStartFixup in two passes,
-// seeds CommitLog from post-fixup AppliedLSN values, and publishes by atomic
-// Rename plus durable parent SyncDir, removing staging (and dataDir if parent
-// SyncDir fails) on error.
+// seeds CommitLog from post-fixup AppliedLSN values, and publishes through
+// newdir.Staging.Commit (moving top-level entries up, removing the empty
+// staging dir, and removing the mark as the commit point). On error,
+// newdir.Staging.Abort removes the staged entries and mark (and removes
+// <data-dir> if Restore created it).
 //
 // # Online and offline clone
 //
@@ -197,10 +201,12 @@
 //
 // CloneLocal acquires exclusive non-blocking locks only on existing source
 // wal/LOCK and shard kv/lock files so it never mutates the source directory,
-// copies shards into a confined sibling staging directory, scans the source
-// WAL read-only, replays post-checkpoint entries while verifying shard-set
-// equality against Meta's shard_map, per-shard AppliedLSN == committedLSN, and
+// refuses a source directory with an unfinished restore/clone mark, copies
+// shards into a confined staging directory inside the target via
+// internal/backup/internal/newdir, scans the source WAL read-only, replays
+// post-checkpoint entries while verifying shard-set equality against Meta's
+// shard_map, per-shard AppliedLSN == committedLSN, and
 // ref_lsn/catalog_version/shard_map_epoch lower bounds, applies FixupClone
-// with PausedAt set to the maximum observed entry time, and publishes
-// atomically.
+// with PausedAt set to the maximum observed entry time, and publishes through
+// newdir.Staging.Commit.
 package backup

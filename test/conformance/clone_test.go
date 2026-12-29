@@ -185,17 +185,44 @@ func TestCloneOfflineFirstAdminLockedSourceAndFlags(t *testing.T) {
 		t.Fatalf("source stop exit = %d, want 0", code)
 	}
 
-	// Non-empty target must fail with exit 1.
+	// Non-empty target must fail with exit 1 preserving existing file.
 	nonEmpty := filepath.Join(t.TempDir(), "nonempty")
 	if err := os.MkdirAll(nonEmpty, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(nonEmpty, "keep"), []byte("x"), 0o600); err != nil {
+	keepPath := filepath.Join(nonEmpty, "keep")
+	if err := os.WriteFile(keepPath, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	r = runCLI(t, []string{"clone", "--from", srcDir, "--data-dir", nonEmpty}, nil, "")
 	if r.code != 1 {
 		t.Fatalf("clone into non-empty dir exit = %d (stderr=%q), want 1", r.code, r.stderr)
+	}
+	if b, err := os.ReadFile(keepPath); err != nil || string(b) != "x" {
+		t.Fatalf("existing file in non-empty target altered: %q %v", b, err)
+	}
+
+	// Offline clone into a directory with only empty lost+found succeeds.
+	lfCloneDir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(lfCloneDir, "lost+found"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r = runCLI(t, []string{"clone", "--from", srcDir, "--data-dir", lfCloneDir}, nil, "")
+	if r.code != 0 {
+		t.Fatalf("offline clone into empty lost+found exit = %d, stderr = %q", r.code, r.stderr)
+	}
+	if info, err := os.Stat(filepath.Join(lfCloneDir, "lost+found")); err != nil || !info.IsDir() {
+		t.Fatalf("lost+found lost after offline clone: info=%v err=%v", info, err)
+	}
+
+	// Offline clone from a source directory with an unfinished restore mark fails with exit 1.
+	halfSrc := t.TempDir()
+	if err := os.WriteFile(filepath.Join(halfSrc, ".osmia-restore-in-progress"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r = runCLI(t, []string{"clone", "--from", halfSrc, "--data-dir", filepath.Join(t.TempDir(), "out")}, nil, "")
+	if r.code != 1 {
+		t.Fatalf("offline clone from marked dir exit = %d (stderr=%q), want 1", r.code, r.stderr)
 	}
 
 	// Valid offline clone.
@@ -633,13 +660,30 @@ func TestCloneOnline65Shards(t *testing.T) {
 		cl.batchIn(t, tn, sqlStep("INSERT INTO items (id, body) VALUES ($p1, $p2)", int64Value(int64(i)), stringValue("val-"+tn)))
 	}
 
-	cloneDir := filepath.Join(t.TempDir(), "online65")
+	cloneDir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(cloneDir, "lost+found"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	r := runCLI(t, []string{"clone", "--from", s.addr, "--data-dir", cloneDir}, nil, "")
 	if r.code != 0 {
 		t.Fatalf("online 65-shard clone exit = %d, stderr = %q", r.code, r.stderr)
 	}
+	if info, err := os.Stat(filepath.Join(cloneDir, "lost+found")); err != nil || !info.IsDir() {
+		t.Fatalf("lost+found lost after online clone: info=%v err=%v", info, err)
+	}
 	if !strings.Contains(r.stdout, "67 shards") {
 		t.Fatalf("clone stdout = %q, want 67 shards", r.stdout)
+	}
+	busyOnline := t.TempDir()
+	busyKeep := filepath.Join(busyOnline, "keep")
+	if err := os.WriteFile(busyKeep, []byte("stay"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if rb := runCLI(t, []string{"clone", "--from", s.addr, "--data-dir", busyOnline}, nil, ""); rb.code != 1 {
+		t.Fatalf("online clone into non-empty dir exit = %d (stderr=%q), want 1", rb.code, rb.stderr)
+	}
+	if b, err := os.ReadFile(busyKeep); err != nil || string(b) != "stay" {
+		t.Fatalf("existing file altered by online clone: %q %v", b, err)
 	}
 	if code := s.stop(t); code != 0 {
 		t.Fatalf("source 65-shard exit = %d, want 0", code)

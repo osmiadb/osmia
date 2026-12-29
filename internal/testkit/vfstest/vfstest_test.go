@@ -140,6 +140,18 @@ func TestCallsWithoutHooksReachTheBase(t *testing.T) {
 				t.Error("a second Lock on the base did not fail while the decorator held the lock")
 			}
 			must(t, l.Close())
+			l, err = fsys.LockExisting(filepath.Join(dir, "lock"))
+			must(t, err)
+			if _, err := base.LockExisting(filepath.Join(dir, "lock")); err == nil {
+				t.Error("a second LockExisting on the base did not fail while the decorator held the lock")
+			}
+			must(t, l.Close())
+			l, err = fsys.LockCreate(filepath.Join(dir, "newlock"))
+			must(t, err)
+			if _, err := base.LockExisting(filepath.Join(dir, "newlock")); err == nil {
+				t.Error("LockExisting on the base did not fail while the decorator held LockCreate")
+			}
+			must(t, l.Close())
 
 			if _, err := fsys.Statfs(dir); err != nil {
 				t.Errorf("Statfs: %v", err)
@@ -189,6 +201,8 @@ func TestHooksRunInPlaceOfTheBase(t *testing.T) {
 		OnList:          func(b vfs.FS, _ string) ([]string, error) { return nil, call("List", b, vfs.FS(mem)) },
 		OnStat:          func(b vfs.FS, _ string) (fs.FileInfo, error) { return nil, call("Stat", b, vfs.FS(mem)) },
 		OnLock:          func(b vfs.FS, _ string) (io.Closer, error) { return nil, call("Lock", b, vfs.FS(mem)) },
+		OnLockExisting:  func(b vfs.FS, _ string) (io.Closer, error) { return nil, call("LockExisting", b, vfs.FS(mem)) },
+		OnLockCreate:    func(b vfs.FS, _ string) (io.Closer, error) { return nil, call("LockCreate", b, vfs.FS(mem)) },
 		OnStatfs: func(b vfs.FS, _ string) (vfs.DiskSpace, error) {
 			return vfs.DiskSpace{}, call("Statfs", b, vfs.FS(mem))
 		},
@@ -226,6 +240,8 @@ func TestHooksRunInPlaceOfTheBase(t *testing.T) {
 		{"List", second(fsys.List("/d"))},
 		{"Stat", second(fsys.Stat("/d/f"))},
 		{"Lock", second(fsys.Lock("/d/l"))},
+		{"LockExisting", second(fsys.LockExisting("/d/l"))},
+		{"LockCreate", second(fsys.LockCreate("/d/l"))},
 		{"Statfs", second(fsys.Statfs("/d"))},
 		{"File.Read", second(file.Read(p))},
 		{"File.ReadAt", second(file.ReadAt(p, 0))},

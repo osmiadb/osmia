@@ -228,6 +228,10 @@ func (w *Watch) Stat(name string) (fs.FileInfo, error) { return w.fs.Stat(name) 
 
 func (w *Watch) Lock(name string) (io.Closer, error) { return w.fs.Lock(name) }
 
+func (w *Watch) LockExisting(name string) (io.Closer, error) { return w.fs.LockExisting(name) }
+
+func (w *Watch) LockCreate(name string) (io.Closer, error) { return w.fs.LockCreate(name) }
+
 func (w *Watch) Statfs(name string) (DiskSpace, error) { return w.fs.Statfs(name) }
 
 // watchFile is an open file of a Watch.

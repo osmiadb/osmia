@@ -528,6 +528,12 @@ func open(o Options) (*Node, error) {
 		})
 	}
 	var records *backup.RecordStore
+	if !o.InMemory {
+		if err := backup.CheckDataDirReady(o.FS, o.Dir); err != nil {
+			colCache.Close()
+			return nil, errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), pool.Close())
+		}
+	}
 	switch {
 	case o.Journals != nil:
 	case o.InMemory:

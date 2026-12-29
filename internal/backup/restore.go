@@ -3,7 +3,6 @@ package backup
 import (
 	"context"
 	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -12,6 +11,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/backup/internal/newdir"
 	"github.com/osmiadb/osmia/internal/backup/objstore"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
@@ -65,12 +65,20 @@ type shardReplayStats struct {
 	metaBaseIdentity opt.Val[ids.DatabaseHistory]
 }
 
+// CheckDataDirReady refuses a data directory whose restore or clone did not
+// finish. Missing directories and non-directory paths return nil so callers
+// report their own errors.
+func CheckDataDirReady(fsys vfs.FS, dir string) error {
+	return newdir.CheckReady(fsys, dir)
+}
+
 // Restore validates the archive in opts.Store, replays a consistent cross-shard
-// cut into a sibling staging directory confined through vfs.OpenRoot, applies
-// the sealed FixupRestore or FixupRestoreQuiesced fixup, seeds a fresh
-// CommitLog from post-fixup AppliedLSN values, and atomically renames the
-// staging directory into opts.DataDir with a durable parent directory sync.
-// Any failure removes the staging directory so no bootable data remains.
+// cut into a staging directory inside opts.DataDir confined through
+// vfs.OpenRoot, applies the sealed FixupRestore or FixupRestoreQuiesced fixup,
+// seeds a fresh CommitLog from post-fixup AppliedLSN values, and publishes the
+// result into opts.DataDir via internal/backup/internal/newdir. Any failure
+// cleans up the staging directory and, when Restore created opts.DataDir,
+// removes opts.DataDir so no bootable data remains.
 func Restore(ctx context.Context, opts RestoreOptions) (res RestoreResult, retErr error) {
 	if opts.FS == nil {
 		return RestoreResult{}, errors.New("restore backup: filesystem is nil")
@@ -86,9 +94,8 @@ func Restore(ctx context.Context, opts RestoreOptions) (res RestoreResult, retEr
 		clk = clock.Real{}
 	}
 	dataDir := filepath.Clean(opts.DataDir)
-	parent := filepath.Dir(dataDir)
-	if parent == dataDir {
-		return RestoreResult{}, fmt.Errorf("restore backup: data directory %s cannot be a filesystem root", dataDir)
+	if err := newdir.CheckFree(opts.FS, dataDir); err != nil {
+		return RestoreResult{}, fmt.Errorf("restore backup: %w", err)
 	}
 
 	var target opt.Val[backupfmt.UnixNanos]
@@ -119,40 +126,15 @@ func Restore(ctx context.Context, opts RestoreOptions) (res RestoreResult, retEr
 	if err != nil {
 		return RestoreResult{}, err
 	}
-	targetExisted, err := checkTargetDataDir(opts.FS, dataDir)
+	stage, err := newdir.Prepare(opts.FS, dataDir, "restore backup")
 	if err != nil {
 		return RestoreResult{}, err
-	}
-	if err := ensureParentDir(opts.FS, parent); err != nil {
-		return RestoreResult{}, err
-	}
-
-	stagingDir, err := createStagingDir(opts.FS, parent)
-	if err != nil {
-		return RestoreResult{}, err
-	}
-	committed := false
-	defer func() {
-		if !committed {
-			retErr = errors.Join(retErr, removeAllFS(opts.FS, stagingDir))
-		}
-	}()
-
-	stagingRoot, err := vfs.OpenRoot(opts.FS, stagingDir)
-	if err != nil {
-		return RestoreResult{}, fmt.Errorf("restore backup: open staging root %s: %w", stagingDir, err)
-	}
-	stagingClosed := false
-	closeStaging := func() error {
-		if stagingClosed {
-			return nil
-		}
-		stagingClosed = true
-		return stagingRoot.Close()
 	}
 	defer func() {
-		retErr = errors.Join(retErr, closeStaging())
+		retErr = errors.Join(retErr, stage.Abort())
 	}()
+	stagingDir := stage.Dir()
+	stagingRoot := stage.Root()
 
 	if err := stagingRoot.MkdirAll(shardsDirName); err != nil {
 		return RestoreResult{}, fmt.Errorf("restore backup: create staging shards dir: %w", err)
@@ -317,10 +299,9 @@ func Restore(ctx context.Context, opts RestoreOptions) (res RestoreResult, retEr
 		return RestoreResult{}, err
 	}
 
-	if err := publishStagingDir(opts.FS, stagingRoot, closeStaging, stagingDir, dataDir, parent, targetExisted, "restore backup"); err != nil {
+	if err := stage.Commit(); err != nil {
 		return RestoreResult{}, err
 	}
-	committed = true
 	return RestoreResult{
 		SourceDatabaseID: reader.DatabaseID(),
 		DatabaseHistory:  newHistory,
@@ -551,75 +532,6 @@ func pickFreshHistoryID(source ids.HistoryID) (ids.HistoryID, error) {
 	return ids.HistoryID{}, errors.New("generated history ID matched source history ID")
 }
 
-func checkTargetDataDir(fsys vfs.FS, dataDir string) (bool, error) {
-	info, err := fsys.Stat(dataDir)
-	switch {
-	case errors.Is(err, fs.ErrNotExist):
-		return false, nil
-	case err != nil:
-		return false, fmt.Errorf("restore backup: stat data directory %s: %w", dataDir, err)
-	case !info.IsDir():
-		return false, fmt.Errorf("restore backup: data directory %s is not a directory", dataDir)
-	}
-	entries, err := fsys.List(dataDir)
-	if err != nil {
-		return false, fmt.Errorf("restore backup: list data directory %s: %w", dataDir, err)
-	}
-	if len(entries) > 0 {
-		return false, fmt.Errorf("restore backup: data directory %s is not empty", dataDir)
-	}
-	return true, nil
-}
-
-// ensureParentDir makes dir and each missing parent, and syncs the parent of
-// each directory it creates as well as the parent of dir when dir exists.
-func ensureParentDir(fsys vfs.FS, dir string) error {
-	dir = filepath.Clean(dir)
-	parent := filepath.Dir(dir)
-	info, err := fsys.Stat(dir)
-	switch {
-	case errors.Is(err, fs.ErrNotExist):
-		if parent != dir {
-			if err := ensureParentDir(fsys, parent); err != nil {
-				return err
-			}
-		}
-		if err := fsys.Mkdir(dir); err != nil {
-			return fmt.Errorf("restore backup: create parent directory %s: %w", dir, err)
-		}
-	case err != nil:
-		return fmt.Errorf("restore backup: stat parent directory %s: %w", dir, err)
-	case !info.IsDir():
-		return fmt.Errorf("restore backup: parent path %s is not a directory", dir)
-	}
-	if parent == dir {
-		return nil
-	}
-	return syncDir(fsys, parent)
-}
-
-func createStagingDir(fsys vfs.FS, parent string) (string, error) {
-	return createStagingDirWithPrefix(fsys, parent, ".osmia-restore-")
-}
-
-func createStagingDirWithPrefix(fsys vfs.FS, parent, prefix string) (string, error) {
-	var raw [8]byte
-	for range 8 {
-		if _, err := rand.Read(raw[:]); err != nil {
-			return "", fmt.Errorf("generate staging directory name: %w", err)
-		}
-		dir := filepath.Join(parent, prefix+hex.EncodeToString(raw[:]))
-		err := fsys.Mkdir(dir)
-		if err == nil {
-			return dir, nil
-		}
-		if !errors.Is(err, fs.ErrExist) {
-			return "", fmt.Errorf("create staging directory %s: %w", dir, err)
-		}
-	}
-	return "", errors.New("failed to allocate unique staging directory")
-}
-
 type stagingRecordFile struct {
 	root vfs.Root
 	dir  string
@@ -644,51 +556,6 @@ func writeRestoredSource(stagingRoot vfs.Root, stagingDir string, src backupfmt.
 		return fmt.Errorf("restore backup: write backup source record: %w", err)
 	}
 	return nil
-}
-
-func publishStagingDir(
-	fsys vfs.FS,
-	stagingRoot vfs.Root,
-	closeStaging func() error,
-	stagingDir, dataDir, parent string,
-	targetExisted bool,
-	op string,
-) error {
-	if err := stagingRoot.SyncDir(shardsDirName); err != nil {
-		return fmt.Errorf("%s: sync staging shards dir: %w", op, err)
-	}
-	if err := stagingRoot.SyncDir("."); err != nil {
-		return fmt.Errorf("%s: sync staging dir: %w", op, err)
-	}
-	if err := closeStaging(); err != nil {
-		return fmt.Errorf("%s: close staging root: %w", op, err)
-	}
-	if err := fsys.Rename(stagingDir, dataDir); err != nil {
-		if targetExisted && errors.Is(err, fs.ErrExist) {
-			if rerr := fsys.Remove(dataDir); rerr != nil {
-				return fmt.Errorf("%s: remove empty target data directory %s: %w", op, dataDir, errors.Join(err, rerr))
-			}
-			err = fsys.Rename(stagingDir, dataDir)
-		}
-		if err != nil {
-			return fmt.Errorf("%s: publish data directory %s: %w", op, dataDir, err)
-		}
-	}
-	if err := syncDir(fsys, parent); err != nil {
-		cleanupErr := errors.Join(removeAllFS(fsys, dataDir), syncDir(fsys, parent))
-		return fmt.Errorf("%s: sync parent directory %s: %w", op, parent, errors.Join(err, cleanupErr))
-	}
-	return nil
-}
-
-func syncDir(fsys vfs.FS, dir string) error {
-	d, err := fsys.OpenDir(dir)
-	if err != nil {
-		return err
-	}
-	serr := d.Sync()
-	cerr := d.Close()
-	return errors.Join(serr, cerr)
 }
 
 func removeAllFS(fsys vfs.FS, path string) error {

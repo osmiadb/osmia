@@ -178,4 +178,22 @@ func TestRestoreErrorClassificationAndSuccess(t *testing.T) {
 			t.Fatalf("restored wal dir missing: %v", err)
 		}
 	})
+
+	t.Run("server_refuses_unfinished_restore_mark_with_startup_error", func(t *testing.T) {
+		halfDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(halfDir, ".osmia-restore-in-progress"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		logger := logging.New(&bytes.Buffer{}, slog.LevelInfo)
+		h := halt.New(logger, func(int) {})
+		err := Run(t.Context(), server.Deps{
+			Config: config.Config{DataDir: halfDir, Listen: "127.0.0.1:0"},
+			Logger: logger,
+			Clock:  clock.Real{},
+			Halt:   h,
+		})
+		if _, ok := errors.AsType[*server.StartupError](err); !ok {
+			t.Fatalf("Run err = %v, want *server.StartupError (exit code 3)", err)
+		}
+	})
 }

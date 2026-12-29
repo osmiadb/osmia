@@ -464,3 +464,39 @@ func TestMakeDataDirSyncsRealParentForRelativeSpellings(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenAndCreateAdminTokenRefuseUnfinishedRestoreMark(t *testing.T) {
+	mem := vfs.NewMem()
+	dir := "/half"
+	if err := mem.Mkdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	f, err := mem.Create(filepath.Join(dir, ".osmia-restore-in-progress"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	clk := clock.NewVirtual(clock.Real{})
+	if _, err := Open(Options{
+		FS:    mem,
+		Dir:   dir,
+		Clock: clk,
+		Stop:  func(context.Context, error) error { return nil },
+	}); err == nil || !strings.Contains(err.Error(), "did not finish") || !strings.Contains(err.Error(), "run it again") {
+		t.Fatalf("Open on marked dir = %v, want unfinished restore message", err)
+	}
+	if _, err := Open(Options{
+		FS:              mem,
+		Dir:             dir,
+		Clock:           clk,
+		Stop:            func(context.Context, error) error { return nil },
+		HoldForTakeover: true,
+	}); err == nil || !strings.Contains(err.Error(), "did not finish") || !strings.Contains(err.Error(), "run it again") {
+		t.Fatalf("Open with HoldForTakeover on marked dir = %v, want unfinished restore message", err)
+	}
+	if _, err := CreateAdminToken(t.Context(), mem, dir, clk); err == nil || !strings.Contains(err.Error(), "did not finish") || !strings.Contains(err.Error(), "run it again") {
+		t.Fatalf("CreateAdminToken on marked dir = %v, want unfinished restore message", err)
+	}
+}

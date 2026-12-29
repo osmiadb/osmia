@@ -1557,23 +1557,24 @@ func TestRestoreSymlinkEscapeCleanupAndValidationErrors(t *testing.T) {
 		t.Fatalf("symlink escape created file outside staging: %v", serr)
 	}
 
-	// Non-empty target fails cleanly without leaving staging dirs.
+	// Non-empty target fails cleanly without leaving staging dirs or a mark.
 	nonEmpty := t.TempDir()
 	if err := os.WriteFile(filepath.Join(nonEmpty, "keep"), []byte("1"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	parent := filepath.Dir(nonEmpty)
 	if _, err := Restore(t.Context(), RestoreOptions{FS: vfs.OS{}, Store: store, DataDir: nonEmpty}); err == nil {
 		t.Fatal("restore into non-empty dir succeeded")
 	}
-	entries, err := os.ReadDir(parent)
+	entries, err := os.ReadDir(nonEmpty)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), ".osmia-restore-") {
-			t.Errorf("staging dir leaked: %s", e.Name())
-		}
+	names := make([]string, len(entries))
+	for i, e := range entries {
+		names[i] = e.Name()
+	}
+	if !slices.Equal(names, []string{"keep"}) {
+		t.Errorf("non-empty target entries = %v, want [keep]", names)
 	}
 
 	// Cross-shard floor check & auxiliary directories excluded.

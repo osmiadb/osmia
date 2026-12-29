@@ -110,18 +110,100 @@ func (OS) Stat(name string) (fs.FileInfo, error) { return os.Stat(name) }
 // the open file, so a second Lock on the same file fails, also in the same
 // process.
 func (OS) Lock(name string) (io.Closer, error) {
-	f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE, fileMode)
-	if err != nil {
-		return nil, err
-	}
-	if err := flock(f); err != nil {
-		err = pathError("lock", name, err)
-		if cerr := f.Close(); cerr != nil {
-			err = errors.Join(err, cerr)
+	return lockOS(name, os.O_CREATE, nil)
+}
+
+// LockExisting takes an exclusive lock on the existing file at name without
+// creating it.
+func (OS) LockExisting(name string) (io.Closer, error) {
+	return lockOS(name, 0, nil)
+}
+
+// LockCreate creates a new empty file at name and takes an exclusive lock on
+// it.
+func (OS) LockCreate(name string) (io.Closer, error) {
+	return lockOS(name, os.O_CREATE|os.O_EXCL, nil)
+}
+
+// lockOS opens name with lockOpenFlags(extraFlags), acquires flock(2), and
+// verifies via f.Stat and os.Lstat that the locked inode is still the entry
+// at name. afterOpen, when non-nil, runs once between open and flock. With
+// O_EXCL, the file must still be empty once it is locked, or the call returns
+// fs.ErrExist: another caller can lock and write the file between the open and
+// flock. A flock failure other than contention removes the file that the open
+// made, when it is still empty.
+func lockOS(name string, extraFlags int, afterOpen func(*os.File)) (io.Closer, error) {
+	create := extraFlags&os.O_CREATE != 0
+	excl := extraFlags&os.O_EXCL != 0
+	for {
+		f, err := os.OpenFile(name, lockOpenFlags(extraFlags), fileMode)
+		if err != nil {
+			return nil, err
 		}
-		return nil, err
+		// The identity of the open file, which the checks of the entry at
+		// name compare with.
+		fi, err := f.Stat()
+		if err != nil {
+			err = pathError("lock", name, err)
+			if cerr := f.Close(); cerr != nil {
+				err = errors.Join(err, cerr)
+			}
+			return nil, err
+		}
+		if afterOpen != nil {
+			cb := afterOpen
+			afterOpen = nil
+			cb(f)
+		}
+		if err := flock(f); err != nil {
+			// With contention, another holder has the file, so it stays.
+			contended := errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN)
+			err = pathError("lock", name, err)
+			if excl && !contended {
+				err = errors.Join(err, removeSame(name, fi))
+			}
+			if cerr := f.Close(); cerr != nil {
+				err = errors.Join(err, cerr)
+			}
+			return nil, err
+		}
+		pi, perr := os.Lstat(name)
+		same := perr == nil && os.SameFile(fi, pi)
+		if same && (!excl || pi.Size() == 0) {
+			return f, nil
+		}
+		if cerr := f.Close(); cerr != nil {
+			return nil, pathError("lock", name, cerr)
+		}
+		if perr != nil && !errors.Is(perr, fs.ErrNotExist) {
+			return nil, pathError("lock", name, perr)
+		}
+		switch {
+		case excl && errors.Is(perr, fs.ErrNotExist):
+			return nil, pathError("lock", name, perr)
+		case excl:
+			return nil, pathError("lock", name, syscall.EEXIST)
+		case !create && errors.Is(perr, fs.ErrNotExist):
+			return nil, pathError("lock", name, perr)
+		}
+		// The file was unlinked or replaced between open and flock; retry.
 	}
-	return f, nil
+}
+
+// removeSame removes the entry at name when it is still the file of fi and
+// that file is empty. A file with data belongs to the caller that wrote it.
+func removeSame(name string, fi fs.FileInfo) error {
+	pi, err := os.Lstat(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(fi, pi) || pi.Size() != 0 {
+		return nil
+	}
+	return os.Remove(name)
 }
 
 // Statfs returns the space of the disk that holds name.

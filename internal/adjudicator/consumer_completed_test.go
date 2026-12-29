@@ -492,7 +492,7 @@ func TestCompletedSizeInlineCapAndExpireDrain(t *testing.T) {
 		t.Fatalf("count = %d, want %d", before.shard.Count, total-1)
 	}
 
-	// Shrink completed_max_size so almost all records exceed it.
+	// Shrink completed_max_bytes so almost all records exceed it.
 	small := c
 	small.CompletedMaxSizeBytes = 300
 	e.alter(t, small)

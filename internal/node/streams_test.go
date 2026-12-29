@@ -674,7 +674,7 @@ func TestReadStateReadsOneState(t *testing.T) {
 
 // /metrics has a series of each metric of the buffers for each Stream and
 // each Queue, with its object_type, summed over the Data Shards, except the
-// series that the rules omit: the max_size of a Stream with none.
+// series that the rules omit: the max_bytes of a Stream with none.
 func TestTheMetricsOfTheStreams(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		reg, err := metrics.NewRegistry(func() uint64 { return 0 }, 0)

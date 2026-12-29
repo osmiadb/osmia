@@ -427,7 +427,7 @@ func TestSIGTERMFullDrainAndStopWaitingRace(t *testing.T) {
 		mustExecTx(t, env.client, &osmiav1.ExecuteTxRequest{
 			IdempotencyKey: "k-expire",
 			IdempotencyTtl: durationpb.New(time.Second),
-			Steps:          append([]*osmiav1.SqlStep{{Sql: "EMIT INTO s (kind, payload) VALUES ('sched', X'01') VISIBLE AFTER INTERVAL '2 seconds'"}}, incompressibleEmits(2, "s", 4)...),
+			Steps:          append([]*osmiav1.SqlStep{{Sql: "EMIT INTO s (kind, payload) VALUES ('sched', X'01') VISIBLE AFTER 2s"}}, incompressibleEmits(2, "s", 4)...),
 		})
 
 		// 1. In-flight completing interactive tx (commits row 100 at T=+3s).

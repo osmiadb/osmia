@@ -237,7 +237,7 @@ func TestSnapshotInstallWakesTableTTLAfterPublish(t *testing.T) {
 			clk := clock.NewVirtual(clock.Real{})
 			src, pSrc, dst := openPair(t, clk)
 			mustRun(t, pSrc, tenant.Key{},
-				"CREATE TABLE sh (id INT64, exp TIMESTAMP, PRIMARY KEY (id), TTL (exp)) SHARED",
+				"CREATE TABLE sh (id INT64, exp TIMESTAMP, PRIMARY KEY (id)) SHARED SET ttl = exp",
 				"INSERT INTO sh (id, exp) VALUES (1, TIMESTAMP '2026-06-01T12:00:00Z')",
 			)
 			snap, err := (shardApplier{n: src, sh: src.global}).TakeSnapshot()
@@ -295,7 +295,7 @@ func TestSnapshotInstallWakesTableTTLAfterPublish(t *testing.T) {
 			}
 			mustRun(t, pSrc, tenant.Key{},
 				"CREATE TENANT TYPE tk AS STRING",
-				"CREATE TABLE ds (tn tk, id INT64, exp TIMESTAMP, PRIMARY KEY (id), TTL (exp)) TENANT KEY (tn)",
+				"CREATE TABLE ds (tn tk, id INT64, exp TIMESTAMP, PRIMARY KEY (id)) TENANT KEY (tn) SET ttl = exp",
 			)
 			for i := 0; i < 64 && src.dataShards[1].machine.AppliedLSN() <= dst.dataShards[1].machine.AppliedLSN(); i++ {
 				id := fmt.Sprintf("t%d", i)
@@ -445,8 +445,8 @@ func TestTableTTLBufferFullRecoversAfterQueueACK(t *testing.T) {
 		}
 		pad := strings.Repeat("p", 700<<10)
 		mustRun(t, p, tenant.Key{},
-			"CREATE QUEUE jobs (id INT64, pad STRING) WITH (max_size = '1 MiB')",
-			"CREATE TABLE a (id INT64, at TIMESTAMP, pad STRING, PRIMARY KEY (id), TTL (at), ON DELETE EMIT INTO jobs (id, pad) VALUES (id, pad))",
+			"CREATE QUEUE jobs (id INT64, pad STRING) SET max_bytes = 1MiB",
+			"CREATE TABLE a (id INT64, at TIMESTAMP, pad STRING, PRIMARY KEY (id), ON DELETE EMIT INTO jobs (id, pad) VALUES (id, pad)) SET ttl = at",
 			"EMIT INTO jobs (id, pad) VALUES (99, '"+pad+"')",
 			"INSERT INTO a (id, at, pad) VALUES (1, TIMESTAMP '1999-01-01T00:00:00Z', '"+pad+"')",
 		)
@@ -505,8 +505,8 @@ func TestTableTTLDrainsChunkLargerThanEmptyQueue(t *testing.T) {
 		resume := pauseBackgroundTasks(n.o.Executor)
 		pad := strings.Repeat("p", 400<<10)
 		mustRun(t, p, tenant.Key{},
-			"CREATE QUEUE jobs (id INT64, pad STRING) WITH (max_size = '1 MiB')",
-			"CREATE TABLE a (id INT64, at TIMESTAMP, pad STRING, PRIMARY KEY (id), TTL (at), ON DELETE EMIT INTO jobs (id, pad) VALUES (id, pad))",
+			"CREATE QUEUE jobs (id INT64, pad STRING) SET max_bytes = 1MiB",
+			"CREATE TABLE a (id INT64, at TIMESTAMP, pad STRING, PRIMARY KEY (id), ON DELETE EMIT INTO jobs (id, pad) VALUES (id, pad)) SET ttl = at",
 			"INSERT INTO a (id, at, pad) VALUES (1, TIMESTAMP '1999-01-01T00:00:00Z', '"+pad+"')",
 			"INSERT INTO a (id, at, pad) VALUES (2, TIMESTAMP '1999-01-01T00:00:00Z', '"+pad+"')",
 			"INSERT INTO a (id, at, pad) VALUES (3, TIMESTAMP '1999-01-01T00:00:00Z', '"+pad+"')",
@@ -569,8 +569,8 @@ func TestTableTTLTenantQuotaSkipsOnlyFullTenant(t *testing.T) {
 		}
 		registerTestTenantType(t, n)
 		mustRun(t, p, tenant.Key{},
-			"CREATE QUEUE qt (tn tk, id INT64, pad STRING) TENANT KEY (tn) WITH (max_size_per_tenant = '1 MiB')",
-			"CREATE TABLE tt (tn tk, id INT64, at TIMESTAMP, pad STRING, PRIMARY KEY (id), TTL (at), ON DELETE EMIT INTO qt (id, pad) VALUES (id, pad)) TENANT KEY (tn)",
+			"CREATE QUEUE qt (tn tk, id INT64, pad STRING) TENANT KEY (tn) SET max_bytes_per_tenant = 1MiB",
+			"CREATE TABLE tt (tn tk, id INT64, at TIMESTAMP, pad STRING, PRIMARY KEY (id), ON DELETE EMIT INTO qt (id, pad) VALUES (id, pad)) TENANT KEY (tn) SET ttl = at",
 		)
 		sm := n.router.currentMap()
 		t1ID := "t1"
@@ -641,8 +641,8 @@ func TestTableTTLDrainsChunkLargerThanEmptyTenantQueue(t *testing.T) {
 		resume := pauseBackgroundTasks(n.o.Executor)
 		pad := strings.Repeat("p", 400<<10)
 		mustRun(t, p, tenant.Key{},
-			"CREATE QUEUE qt (tn tk, id INT64, pad STRING) TENANT KEY (tn) WITH (max_size_per_tenant = '1 MiB')",
-			"CREATE TABLE tt (tn tk, id INT64, at TIMESTAMP, pad STRING, PRIMARY KEY (id), TTL (at), ON DELETE EMIT INTO qt (id, pad) VALUES (id, pad)) TENANT KEY (tn)",
+			"CREATE QUEUE qt (tn tk, id INT64, pad STRING) TENANT KEY (tn) SET max_bytes_per_tenant = 1MiB",
+			"CREATE TABLE tt (tn tk, id INT64, at TIMESTAMP, pad STRING, PRIMARY KEY (id), ON DELETE EMIT INTO qt (id, pad) VALUES (id, pad)) TENANT KEY (tn) SET ttl = at",
 		)
 		mustRun(t, p, t1,
 			"INSERT INTO tt (id, at, pad) VALUES (1, TIMESTAMP '1999-01-01T00:00:00Z', '"+pad+"')",
@@ -711,8 +711,8 @@ func TestTableTTLBufferFullSplitPreservesSkipAndOverdue(t *testing.T) {
 		pad400 := strings.Repeat("p", 400<<10)
 		older := time.Date(1990, 1, 1, 0, 0, 0, 0, time.UTC)
 		mustRun(t, p, tenant.Key{},
-			"CREATE QUEUE jobs (id INT64, pad STRING) WITH (max_size = '1 MiB')",
-			"CREATE TABLE a (id INT64, at TIMESTAMP, colexp TIMESTAMP, keep BOOL, pad STRING, note STRING TTL (colexp) SET 'expanded', PRIMARY KEY (id), CHECK (keep OR note <> 'expanded'), TTL (at), ON DELETE EMIT INTO jobs (id, pad) VALUES (id, pad))",
+			"CREATE QUEUE jobs (id INT64, pad STRING) SET max_bytes = 1MiB",
+			"CREATE TABLE a (id INT64, at TIMESTAMP, colexp TIMESTAMP, keep BOOL, pad STRING, note STRING TTL (colexp) SET 'expanded', PRIMARY KEY (id), CHECK (keep OR note <> 'expanded'), ON DELETE EMIT INTO jobs (id, pad) VALUES (id, pad)) SET ttl = at",
 			"EMIT INTO jobs (id, pad) VALUES (99, '"+pad700+"')",
 			"INSERT INTO a (id, at, colexp, keep, pad, note) VALUES (1, TIMESTAMP '2999-01-01T00:00:00Z', TIMESTAMP '1990-01-01T00:00:00Z', false, 'x', 'init')",
 			"INSERT INTO a (id, at, colexp, keep, pad, note) VALUES (2, TIMESTAMP '1999-01-01T00:00:00Z', TIMESTAMP '2999-01-01T00:00:00Z', true, '"+pad400+"', 'ok')",
@@ -771,8 +771,8 @@ func TestTableTTLBufferFullSplitPreservesFutureDeadlineOnACK(t *testing.T) {
 		pad400 := strings.Repeat("p", 400<<10)
 		due := clk.Now().UTC().Truncate(time.Microsecond).Add(10 * time.Second)
 		mustRun(t, p, tenant.Key{},
-			"CREATE QUEUE jobs (id INT64, pad STRING) WITH (max_size = '1 MiB')",
-			"CREATE TABLE a (id INT64, at TIMESTAMP, pad STRING, PRIMARY KEY (id), TTL (at), ON DELETE EMIT INTO jobs (id, pad) VALUES (id, pad))",
+			"CREATE QUEUE jobs (id INT64, pad STRING) SET max_bytes = 1MiB",
+			"CREATE TABLE a (id INT64, at TIMESTAMP, pad STRING, PRIMARY KEY (id), ON DELETE EMIT INTO jobs (id, pad) VALUES (id, pad)) SET ttl = at",
 			"EMIT INTO jobs (id, pad) VALUES (99, '"+pad700+"')",
 		)
 		w, err := n.Delivery().Subscribe(t.Context(), "jobs", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {}))

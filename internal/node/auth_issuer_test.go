@@ -34,7 +34,7 @@ func TestBootstrapAdminSkipsWhenUnscopedAdminIssuerExists(t *testing.T) {
 
 		// Register an unscoped admin issuer via ExecuteCatalogTx.
 		if _, _, err := lead.ExecuteCatalogTx(t.Context(), []queryprocessor.Step{{
-			SQL: "CREATE TOKEN ISSUER adm_iss FOR 'https://adm.example' WITH (jwks_url = 'https://adm.example/jwks', audience = 'osmia', roles = ARRAY['admin'])",
+			SQL: "CREATE TOKEN ISSUER adm_iss FOR 'https://adm.example' SET jwks_url = 'https://adm.example/jwks', audience = 'osmia', roles = ARRAY['admin']",
 		}}, nil, nil); err != nil {
 			t.Fatalf("CREATE TOKEN ISSUER: %v", err)
 		}

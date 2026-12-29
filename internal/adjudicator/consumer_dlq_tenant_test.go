@@ -55,8 +55,8 @@ func (st *consumerState) tenantOf(t *testing.T, tenant string) *tenantState {
 var smallSize = uint64(insertDLQ(Consumer{}, "a", 1, 0).Event.Size())
 
 // An event that enters the DLQ of a tenant above its
-// dead_letter_max_size_per_tenant deletes the oldest events of that tenant
-// alone, and then dead_letter_max_size deletes the oldest events of the
+// dead_letter_max_bytes_per_tenant deletes the oldest events of that tenant
+// alone, and then dead_letter_max_bytes deletes the oldest events of the
 // shard, of any tenant.
 func TestTheTenantLimitOfTheDLQDeletesTheOldestEventsOfItsTenant(t *testing.T) {
 	c := testConsumer(10, 1)
@@ -87,10 +87,10 @@ func TestTheTenantLimitOfTheDLQDeletesTheOldestEventsOfItsTenant(t *testing.T) {
 	st = e.checkConsumer(t, c)
 	a, b = st.tenantOf(t, "a"), st.tenantOf(t, "b")
 	if len(a.dlq) != 3 || len(b.dlq) != 1 || st.meta.HeldBytes() != 4*smallSize {
-		t.Fatalf("after dead_letter_max_size the DLQ holds %d events of one tenant and %d of the other, %d bytes, want 3, 1, and 4 events", len(a.dlq), len(b.dlq), st.meta.HeldBytes())
+		t.Fatalf("after dead_letter_max_bytes the DLQ holds %d events of one tenant and %d of the other, %d bytes, want 3, 1, and 4 events", len(a.dlq), len(b.dlq), st.meta.HeldBytes())
 	}
 	if _, ok := b.dlq[insertDLQ(c, "b", 1, 1).Event.EventID]; ok {
-		t.Fatal("dead_letter_max_size kept the oldest event of the shard")
+		t.Fatal("dead_letter_max_bytes kept the oldest event of the shard")
 	}
 }
 
@@ -177,7 +177,7 @@ func TestTheRedrivenEventsCountInTheLimitsOfTheDLQ(t *testing.T) {
 	check("after the SEEK", 1, 0)
 }
 
-// An ALTER that lowers dead_letter_max_size_per_tenant leaves the bound of
+// An ALTER that lowers dead_letter_max_bytes_per_tenant leaves the bound of
 // the bytes of each tenant above the new limit, and steps of ConsumerExpire
 // bring each tenant within it: a step reads at most walkWindow tenants and
 // deletes at most maxConsumerChanges events, and a step that deletes nothing
@@ -219,7 +219,7 @@ func TestAnAlterOfTheTenantLimitConvergesInBoundedSteps(t *testing.T) {
 }
 
 // When a move to the DLQ stops at the most changes of an entry with its
-// tenant above dead_letter_max_size_per_tenant, the walk of the tenants
+// tenant above dead_letter_max_bytes_per_tenant, the walk of the tenants
 // goes back to that tenant, also when it passed it: it does not end with the
 // tenant above the limit.
 func TestTheWalkOfTheTenantLimitGoesBackToATenantLeftAboveIt(t *testing.T) {
@@ -259,7 +259,7 @@ func TestTheWalkOfTheTenantLimitGoesBackToATenantLeftAboveIt(t *testing.T) {
 	}
 }
 
-// An ALTER of dead_letter_max_size_per_tenant starts the walk of the tenants
+// An ALTER of dead_letter_max_bytes_per_tenant starts the walk of the tenants
 // again from the first tenant, also when a later ALTER sets the limit of a
 // walk that stopped before: a tenant that the stopped walk passed can grow
 // above that limit while the Consumer has another limit, and the walk does

@@ -195,8 +195,8 @@ func TestBootRunClearsOnSpaceWhenBootstrapAdminFails(t *testing.T) {
 		admin := osmiav1connect.NewDatabaseServiceClient(connect.NewClient(connecthttp.NewTransport(hc, "http://pipe", connecthttp.WithGRPC())))
 		expAt := clk.Now().Add(time.Minute).UTC().Format(time.RFC3339)
 		mustCatalogTx(t, admin,
-			"CREATE TOKEN non_admin WITH (role = 'monitor', sha256 = '"+otherHex+"')",
-			"CREATE TOKEN exp_admin WITH (role = 'admin', sha256 = '"+backupHex+"', expires_at = '"+expAt+"')",
+			"CREATE TOKEN non_admin SET role = 'monitor', sha256 = '"+otherHex+"'",
+			"CREATE TOKEN exp_admin SET role = 'admin', sha256 = '"+backupHex+"', expires_at = '"+expAt+"'",
 			"DROP TOKEN admin",
 		)
 		tr.CloseIdleConnections()

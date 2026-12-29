@@ -155,7 +155,7 @@ func TestPostApplyRenameRacingWithSubscribeNewName(t *testing.T) {
 				t.Errorf("halt codes: %v", *codes)
 			}
 		}()
-		execSQLTenant(t, lead, "", "CREATE QUEUE q (type Nullable(STRING), payload Nullable(BYTES)) WITH (max_deliver = 7)")
+		execSQLTenant(t, lead, "", "CREATE QUEUE q (type Nullable(STRING), payload Nullable(BYTES)) SET max_deliver = 7")
 		wOld, err := n.Delivery().Subscribe(t.Context(), "q", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {}))
 		if err != nil {
 			t.Fatal(err)

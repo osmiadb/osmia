@@ -283,7 +283,7 @@ func TestCreateAdminTokenRotatesIDPrunesUsageAndPreservesOtherTokens(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := runSQL(t, lead, "CREATE TOKEN other WITH (role = 'read_all', sha256 = '"+otherHex+"')"); err != nil {
+	if err := runSQL(t, lead, "CREATE TOKEN other SET role = 'read_all', sha256 = '"+otherHex+"'"); err != nil {
 		t.Fatal(err)
 	}
 	oldAdminID := findTokenIDByName(t, n, "admin")
@@ -446,7 +446,7 @@ func TestCreateAdminTokenRotatesIDPrunesUsageAndPreservesOtherTokens(t *testing.
 		_ = n3.Close(t.Context(), false)
 		t.Fatal("DROP last admin unexpectedly succeeded")
 	}
-	if err := runSQL(t, lead3, "CREATE ROLE backup_admin", "GRANT admin TO backup_admin", "ALTER TOKEN other SET (role = 'backup_admin')", "DROP TOKEN admin"); err != nil {
+	if err := runSQL(t, lead3, "CREATE ROLE backup_admin", "GRANT admin TO backup_admin", "ALTER TOKEN other SET role = 'backup_admin'", "DROP TOKEN admin"); err != nil {
 		_ = n3.Close(t.Context(), false)
 		t.Fatal(err)
 	}
@@ -575,7 +575,7 @@ func TestCreateAdminTokenUsesSteppedExecutor(t *testing.T) {
 			_ = n.Close(t.Context(), false)
 			t.Fatal(err)
 		}
-		if err := runSQL(t, lead, "CREATE STREAM ev (kind STRING) WITH (max_age = '10 seconds')"); err != nil {
+		if err := runSQL(t, lead, "CREATE STREAM ev (kind STRING) SET max_age = 10s"); err != nil {
 			_ = n.Close(t.Context(), false)
 			t.Fatal(err)
 		}

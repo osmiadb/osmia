@@ -98,7 +98,7 @@ func TestPostInterceptorAuthFailureIncrementsMetric(t *testing.T) {
 			expAt := env.clk.Now().Add(10 * time.Minute).UTC().Format(time.RFC3339)
 			mustCatalogTx(t, admin,
 				"CREATE TABLE t (id INT64, PRIMARY KEY (id))",
-				"CREATE TOKEN exp_tok WITH (role = 'admin', sha256 = '"+expHex+"', expires_at = '"+expAt+"')",
+				"CREATE TOKEN exp_tok SET role = 'admin', sha256 = '"+expHex+"', expires_at = '"+expAt+"'",
 			)
 
 			st, err := env.dbClient(expTok).Transaction(t.Context())
@@ -230,8 +230,8 @@ func TestPostInterceptorAuthFailureIncrementsMetric(t *testing.T) {
 				"CREATE TABLE t (id INT64, PRIMARY KEY (id))",
 				"CREATE STREAM s (kind STRING)",
 				"CREATE CONSUMER c ON s",
-				"CREATE TOKEN rev_tok WITH (role = 'admin', sha256 = '"+revHex+"')",
-				"CREATE TOKEN cons_tok WITH (role = 'admin', sha256 = '"+consHex+"')",
+				"CREATE TOKEN rev_tok SET role = 'admin', sha256 = '"+revHex+"'",
+				"CREATE TOKEN cons_tok SET role = 'admin', sha256 = '"+consHex+"'",
 			)
 			staleSnap, ok := lagAuth.pin()
 			if !ok {
@@ -396,9 +396,9 @@ func TestPostInterceptorAuthFailureIncrementsMetric(t *testing.T) {
 			expAt := env.clk.Now().Add(10 * time.Minute).UTC().Format(time.RFC3339)
 			mustCatalogTx(t, admin,
 				"CREATE TABLE t (id INT64, PRIMARY KEY (id))",
-				"CREATE TOKEN del_evict_tok WITH (role = 'admin', sha256 = '"+delEvictHex+"')",
-				"CREATE TOKEN del_check_tok WITH (role = 'admin', sha256 = '"+delCheckHex+"')",
-				"CREATE TOKEN exp_watch_tok WITH (role = 'admin', sha256 = '"+expHex+"', expires_at = '"+expAt+"')",
+				"CREATE TOKEN del_evict_tok SET role = 'admin', sha256 = '"+delEvictHex+"'",
+				"CREATE TOKEN del_check_tok SET role = 'admin', sha256 = '"+delCheckHex+"'",
+				"CREATE TOKEN exp_watch_tok SET role = 'admin', sha256 = '"+expHex+"', expires_at = '"+expAt+"'",
 			)
 
 			// 1. Deleted token caught by session eviction on active Watch -> delta == 1.
@@ -459,7 +459,7 @@ func TestPostInterceptorAuthFailureIncrementsMetric(t *testing.T) {
 			admin3 := env3.dbClient(adminTok3)
 			mustCatalogTx(t, admin3,
 				"CREATE TABLE t (id INT64, PRIMARY KEY (id))",
-				"CREATE TOKEN del_check_tok WITH (role = 'admin', sha256 = '"+delCheckHex+"')",
+				"CREATE TOKEN del_check_tok SET role = 'admin', sha256 = '"+delCheckHex+"'",
 			)
 			if snap3, ok := env3.node.AuthSnapshot(); ok {
 				env3.sessions.SeedSnapshot(snap3)

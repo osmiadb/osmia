@@ -717,7 +717,7 @@ func TestDLQRedriveDecidesInConstantRounds(t *testing.T) {
 
 // TestDLQRedrivenExpireAtShardCapDecidesInConstantRounds checks that expiring
 // redriven deliveries (in-stream or out-of-stream) of a non-Queue Consumer at
-// dead_letter_max_size does not trigger eviction prefetches or drop entries.
+// dead_letter_max_bytes does not trigger eviction prefetches or drop entries.
 func TestDLQRedrivenExpireAtShardCapDecidesInConstantRounds(t *testing.T) {
 	const (
 		maxDecisions = 4

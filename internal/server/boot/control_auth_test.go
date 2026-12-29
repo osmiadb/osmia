@@ -41,11 +41,11 @@ func TestControlAuthorizationAndRevocation(t *testing.T) {
 			"GRANT ANY TENANT, PURGE ON TENANT TYPE tk_a TO r_drop",
 			"CREATE ROLE r_drop_b",
 			"GRANT ANY TENANT, PURGE ON TENANT TYPE tk_b TO r_drop_b",
-			"CREATE TOKEN t_pause WITH (role = 'r_pause', sha256 = '"+pauserHex+"')",
-			"CREATE TOKEN t_any WITH (role = 'r_any', sha256 = '"+anyOnlyHex+"')",
-			"CREATE TOKEN t_purge WITH (role = 'r_purge', sha256 = '"+purgeOnlyHex+"')",
-			"CREATE TOKEN t_drop WITH (role = 'r_drop', sha256 = '"+dropHex+"')",
-			"CREATE TOKEN t_drop_b WITH (role = 'r_drop_b', sha256 = '"+dropBHex+"')",
+			"CREATE TOKEN t_pause SET role = 'r_pause', sha256 = '"+pauserHex+"'",
+			"CREATE TOKEN t_any SET role = 'r_any', sha256 = '"+anyOnlyHex+"'",
+			"CREATE TOKEN t_purge SET role = 'r_purge', sha256 = '"+purgeOnlyHex+"'",
+			"CREATE TOKEN t_drop SET role = 'r_drop', sha256 = '"+dropHex+"'",
+			"CREATE TOKEN t_drop_b SET role = 'r_drop_b', sha256 = '"+dropBHex+"'",
 		)
 
 		pauser := env.dbClient(pauserTok)

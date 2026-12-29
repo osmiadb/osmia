@@ -129,10 +129,11 @@ func (e *engine) next(c change) (*State, []NewFile, error) {
 				return nil, nil, err
 			}
 			news = append(news, nf)
-			f := DataFile{Name: nf.Name, Size: size, Items: 1}
-			files = append(files, f)
 			key := []byte(fmt.Sprintf("key %06d", e.n))
-			sl = append(sl, base.Slice{File: f.Name, Range: base.RangeOf(key, key)})
+			rg := base.RangeOf(key, key)
+			f := DataFile{Name: nf.Name, Size: size, Items: 1, KeyRanges: []base.Range{rg}}
+			files = append(files, f)
+			sl = append(sl, base.Slice{File: f.Name, Range: rg})
 		}
 		run, err := NewRun(sl, files)
 		if err != nil {

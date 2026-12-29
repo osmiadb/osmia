@@ -12,7 +12,8 @@
 // newest. The levels 1 to 6 hold one run at most. A Run holds its slices in
 // the order of their keys, and the facts of the data files that its slices
 // show, in the order of their names. All the slices of one data file are in
-// one run.
+// one run. Each slice of a run overlaps at least one key range of its data
+// file.
 //
 // Edit starts a new state from a state, with the next generation, and Build
 // checks it. A new state shares the runs of each level that it does not
@@ -64,6 +65,11 @@
 //	8     the number of the value references
 //	8     the raw bytes of the items (base.Fixed.RawBytes)
 //	1+8   the time of the oldest range deletion, flagged
+//	4+... the key ranges: count k (1 to MaxDataFileKeyRanges) and k pairs
+//	      of 4+l lower bound and 1+4+u flagged upper bound, each at most
+//	      MaxDataFileKeyRangeBound bytes, sorted, non-overlapping, and
+//	      non-touching; each slice of the run overlaps at least one key
+//	      range of its data file
 //	4+e   the extension of the record: empty when absent, or a 9-byte flagged
 //	      verified time, optionally followed by a 9-byte flagged estimate of
 //	      hidden bytes in lower levels and trailing bytes that this build skips

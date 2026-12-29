@@ -19,6 +19,13 @@ const NumLevels = 7
 // file.
 const firstValueFileID base.ValueFileID = 1
 
+// MaxDataFileKeyRanges is the most key ranges recorded on one DataFile.
+const MaxDataFileKeyRanges = 32
+
+// MaxDataFileKeyRangeBound is the longest lower or upper key bound recorded in
+// one range of DataFile.KeyRanges.
+const MaxDataFileKeyRangeBound = 64
+
 // DataFile is what the manifest holds of a data file.
 type DataFile struct {
 	Name base.FileName
@@ -45,6 +52,11 @@ type DataFile struct {
 	// marks hide in lower levels, or none when unmeasured. It is an
 	// estimate and filter, not an exact upper bound.
 	Hidden opt.Val[uint64]
+	// KeyRanges is a non-empty conservative superset of the keys in the file,
+	// in sorted, non-overlapping, non-touching order, bounded by
+	// MaxDataFileKeyRanges and MaxDataFileKeyRangeBound. Each slice of the
+	// file in its run overlaps at least one range in KeyRanges.
+	KeyRanges []base.Range
 
 	// ext holds any trailing extension bytes after Verified and Hidden.
 	ext []byte
@@ -165,7 +177,8 @@ func sortFiles(files []DataFile) {
 // check returns an error when the run breaks a rule: a run has a slice or
 // more, the slices are in the order of their keys with no overlap and no
 // empty range, the files are in the order of their names with no name
-// twice, each slice shows a file of the run, and each file has a slice.
+// twice, each slice shows a file of the run and overlaps at least one key
+// range of that file, and each file has a slice.
 func (r *Run) check() error {
 	if len(r.slices) == 0 {
 		return fmt.Errorf("a run has no slice")
@@ -196,6 +209,9 @@ func (r *Run) check() error {
 		j, ok := r.index(s.File)
 		if !ok {
 			return fmt.Errorf("the slice %d of the run shows the data file %s, which the run does not hold", i, s.File)
+		}
+		if !slices.ContainsFunc(r.files[j].KeyRanges, func(kr base.Range) bool { return s.Range.Overlaps(kr) }) {
+			return fmt.Errorf("the slice %d of the run does not overlap any key range of its data file %s", i, s.File)
 		}
 		used[j] = true
 	}
@@ -254,7 +270,40 @@ func (f *DataFile) check() error {
 			return err
 		}
 	}
+	if err := checkKeyRanges(f.KeyRanges, f.Name); err != nil {
+		return err
+	}
 	return checkTime(f.RangeDeleted, "the time of the range deletion of the data file "+f.Name.String())
+}
+
+// checkKeyRanges verifies that ranges are non-empty, stay within the manifest
+// bounds, and are non-empty ranges in sorted, non-overlapping, non-touching
+// order.
+func checkKeyRanges(ranges []base.Range, name base.FileName) error {
+	if len(ranges) == 0 {
+		return fmt.Errorf("the data file %s has no key range", name)
+	}
+	if len(ranges) > MaxDataFileKeyRanges {
+		return fmt.Errorf("the data file %s has %d key ranges, more than the limit %d", name, len(ranges), MaxDataFileKeyRanges)
+	}
+	for i, rg := range ranges {
+		if err := checkRange(rg); err != nil {
+			return fmt.Errorf("the key range %d of the data file %s: %w", i, name, err)
+		}
+		if len(rg.Lower) > MaxDataFileKeyRangeBound {
+			return fmt.Errorf("the lower bound of key range %d of the data file %s has %d bytes, more than the limit %d", i, name, len(rg.Lower), MaxDataFileKeyRangeBound)
+		}
+		if upper, ok := rg.Upper.Key(); ok && len(upper) > MaxDataFileKeyRangeBound {
+			return fmt.Errorf("the upper bound of key range %d of the data file %s has %d bytes, more than the limit %d", i, name, len(upper), MaxDataFileKeyRangeBound)
+		}
+		if i > 0 {
+			prev, ok := ranges[i-1].Upper.Key()
+			if !ok || base.Compare(prev, rg.Lower) >= 0 {
+				return fmt.Errorf("the key range %d of the data file %s is not strictly after the range before it", i, name)
+			}
+		}
+	}
+	return nil
 }
 
 // check returns an error when the facts of the value file break a rule.

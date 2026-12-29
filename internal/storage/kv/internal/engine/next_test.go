@@ -43,9 +43,10 @@ func (sh shape) state(t *testing.T) *manifest.State {
 	run := func(size uint64) *manifest.Run {
 		n++
 		name := base.FileNameOf(base.DataFile, fmt.Appendf(nil, "file %d", n))
+		rg := base.RangeOf([]byte("a"), []byte("z"))
 		r, err := manifest.NewRun(
-			[]base.Slice{{File: name, Range: base.RangeOf([]byte("a"), []byte("z"))}},
-			[]manifest.DataFile{{Name: name, Size: size, Items: 1}},
+			[]base.Slice{{File: name, Range: rg}},
+			[]manifest.DataFile{{Name: name, Size: size, Items: 1, KeyRanges: []base.Range{rg}}},
 		)
 		if err != nil {
 			t.Fatal(err)
@@ -164,7 +165,10 @@ func TestTheSizeOfALevelCountsEachDataFileOnce(t *testing.T) {
 			{File: b, Range: base.Range{Lower: []byte("b"), Upper: base.UpperAt([]byte("c"))}},
 			{File: a, Range: base.Range{Lower: []byte("c"), Upper: base.UpperAt([]byte("d"))}},
 		},
-		[]manifest.DataFile{{Name: a, Size: 100, Items: 1}, {Name: b, Size: 7, Items: 1}},
+		[]manifest.DataFile{
+			{Name: a, Size: 100, Items: 1, KeyRanges: []base.Range{keyRange("a", "b"), keyRange("c", "d")}},
+			{Name: b, Size: 7, Items: 1, KeyRanges: []base.Range{keyRange("b", "c")}},
+		},
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -198,9 +202,10 @@ func rewriteShape(t *testing.T, runs int, files ...rf) *manifest.State {
 	var l0 []*manifest.Run
 	for i := range runs {
 		name := base.FileNameOf(base.DataFile, fmt.Appendf(nil, "run %d", i))
+		rg := base.RangeOf([]byte("a"), []byte("z"))
 		r, err := manifest.NewRun(
-			[]base.Slice{{File: name, Range: base.RangeOf([]byte("a"), []byte("z"))}},
-			[]manifest.DataFile{{Name: name, Size: 10, Items: 1}},
+			[]base.Slice{{File: name, Range: rg}},
+			[]manifest.DataFile{{Name: name, Size: 10, Items: 1, KeyRanges: []base.Range{rg}}},
 		)
 		if err != nil {
 			t.Fatal(err)
@@ -212,11 +217,14 @@ func rewriteShape(t *testing.T, runs int, files ...rf) *manifest.State {
 	var facts []manifest.DataFile
 	for _, f := range files {
 		name := base.FileNameOf(base.DataFile, []byte(f.name))
+		var krs []base.Range
 		for i := range f.slices {
 			lower := fmt.Sprintf("%s%d", f.name, i)
-			ss = append(ss, base.Slice{File: name, Range: keyRange(lower, lower+"x")})
+			rg := keyRange(lower, lower+"x")
+			ss = append(ss, base.Slice{File: name, Range: rg})
+			krs = append(krs, rg)
 		}
-		facts = append(facts, manifest.DataFile{Name: name, Size: 10, Items: 1, RangeDeleted: f.at})
+		facts = append(facts, manifest.DataFile{Name: name, Size: 10, Items: 1, RangeDeleted: f.at, KeyRanges: coalesceKeyRanges(krs, manifest.MaxDataFileKeyRanges)})
 	}
 	if len(ss) > 0 {
 		slices.SortFunc(ss, func(a, b base.Slice) int { return bytes.Compare(a.Range.Lower, b.Range.Lower) })

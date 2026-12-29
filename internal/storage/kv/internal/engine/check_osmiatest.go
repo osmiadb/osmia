@@ -5,6 +5,7 @@ package engine
 import (
 	"bytes"
 	"fmt"
+	"sort"
 
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/cache"
@@ -164,10 +165,26 @@ func runRules(e *Engine, s *manifest.State, keys bool) error {
 				if !base.RangeOf(props.Smallest, props.Largest).Covers(sl.Range) {
 					return fmt.Errorf("the slice %d of %s is not within the keys of its data file %s", j, where, sl.File)
 				}
+				it := rd.IterWith(sl.Range, datafile.PeekCache{})
+				for ok := it.First(); ok; ok = it.Next() {
+					if k := it.Item().Key; !containsKeyRange(f.KeyRanges, k) {
+						return base.JoinErr(fmt.Errorf("the data file %s holds key %x in slice %d of %s outside its KeyRanges", sl.File, k, j, where), it.Close())
+					}
+				}
+				if err := base.JoinErr(it.Err(), it.Close()); err != nil {
+					return err
+				}
 			}
 		}
 	}
 	return nil
+}
+
+func containsKeyRange(ranges []base.Range, key []byte) bool {
+	i := sort.Search(len(ranges), func(i int) bool {
+		return ranges[i].Upper.After(key)
+	})
+	return i < len(ranges) && ranges[i].Contains(key)
 }
 
 // checkRefs breaks the engine unless each key whose first item in the

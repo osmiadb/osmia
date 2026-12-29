@@ -9,6 +9,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // The tests below turn on a deliberate defect that removes one rule of the
@@ -76,5 +77,27 @@ func TestARewriteThatLosesAnItemBreaksTheEngine(t *testing.T) {
 	}
 	if b.count() != 1 || e.current().Generation() != gen {
 		t.Fatalf("the owner heard of %d breaks, and the generation moved from %d to %d", b.count(), gen, e.current().Generation())
+	}
+}
+
+// TestTheCheckOfTheRunsFindsADataFileKeyOutsideKeyRanges turns on the defect
+// that omits the smallest key of a new data file from its KeyRanges, flushes
+// a file with multiple keys, and verifies that the check of the runs reports
+// SE-4.
+func TestTheCheckOfTheRunsFindsADataFileKeyOutsideKeyRanges(t *testing.T) {
+	testport.SetDefect(testport.KeyRangeMissesKey, true)
+	t.Cleanup(func() { testport.SetDefect(testport.KeyRangeMissesKey, false) })
+	b := &breaks{}
+	e := mustOpen(t, options(vfs.NewMem(), testFixed(), b))
+	mustWrite(t, e, "", set("a", "1"), set("b", "2"), set("c", "3"))
+	mustFlush(t, e)
+	if err := runRules(e, e.current(), true); err == nil || !strings.Contains(err.Error(), "outside its KeyRanges") {
+		t.Fatalf("runRules with %s = %v, want KeyRanges containment error", testport.KeyRangeMissesKey, err)
+	}
+	if err := e.checkRuns(true); err == nil || !strings.Contains(err.Error(), "SE-4") || !strings.Contains(err.Error(), "outside its KeyRanges") {
+		t.Fatalf("checkRuns with %s = %v, want SE-4 KeyRanges containment error", testport.KeyRangeMissesKey, err)
+	}
+	if b.count() != 1 {
+		t.Fatalf("the owner heard of %d breaks, want 1", b.count())
 	}
 }

@@ -290,9 +290,10 @@ func TestRewriteDueAndOldestPlaceFirstTieBreaking(t *testing.T) {
 
 	makeFile := func(name string, delAt time.Time, ver time.Time) *manifest.Run {
 		fn := base.FileNameOf(base.DataFile, []byte(name))
+		rg := keyRange("a", "z")
 		r, err := manifest.NewRun(
-			[]base.Slice{{File: fn, Range: keyRange("a", "z")}},
-			[]manifest.DataFile{{Name: fn, Size: 100, Items: 1, RangeDeleted: delAt, Verified: opt.Some(ver)}},
+			[]base.Slice{{File: fn, Range: rg}},
+			[]manifest.DataFile{{Name: fn, Size: 100, Items: 1, RangeDeleted: delAt, Verified: opt.Some(ver), KeyRanges: []base.Range{rg}}},
 		)
 		if err != nil {
 			t.Fatal(err)

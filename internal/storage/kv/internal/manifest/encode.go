@@ -32,9 +32,14 @@ const (
 	hiddenSize = 1 + 8
 	// timelineIDSize is the size of a cumulative-uptime timeline ID in bytes.
 	timelineIDSize = len(base.TimelineID{})
-	// dataFileSize is the size of the record of a data file with no
-	// extension.
-	dataFileSize = sha256.Size + 8 + 4 + 4*8 + timeSize + 4
+	// dataFileFixedSize is the fixed head of a data file record before its
+	// key ranges and extension.
+	dataFileFixedSize = sha256.Size + 8 + 4 + 4*8 + timeSize
+	// keyRangeSize is the size of a key range with two empty bounds.
+	keyRangeSize = 4 + 1 + 4
+	// dataFileSize is the smallest size of a data file record: one empty key
+	// range and no extension.
+	dataFileSize = dataFileFixedSize + 4 + keyRangeSize + 4
 	// sliceSize is the size of a slice with two empty keys.
 	sliceSize = 4 + 4 + 1 + 4
 	// runSize is the size of the smallest run: one data file, one slice.
@@ -81,7 +86,7 @@ func (s *State) EncodedSize() int {
 		for _, r := range l.runs {
 			n += 4 + 4
 			for i := range r.files {
-				n += dataFileSize + dataFileExtSize(r.files[i].Verified, r.files[i].Hidden, r.files[i].ext) - 4
+				n += dataFileFixedSize + keyRangesSize(r.files[i].KeyRanges) + dataFileExtSize(r.files[i].Verified, r.files[i].Hidden, r.files[i].ext)
 			}
 			for _, sl := range r.slices {
 				upper, _ := sl.Range.Upper.Key()
@@ -211,6 +216,29 @@ func timelineExtSize(id opt.Val[base.TimelineID], ext []byte) int {
 	return 4 + timelineIDSize + len(ext)
 }
 
+func keyRangesSize(ranges []base.Range) int {
+	n := 4
+	for _, rg := range ranges {
+		upper, _ := rg.Upper.Key()
+		n += keyRangeSize + len(rg.Lower) + len(upper)
+	}
+	return n
+}
+
+func appendKeyRanges(b []byte, ranges []base.Range) []byte {
+	b = le.AppendUint32(b, uint32(len(ranges)))
+	for _, rg := range ranges {
+		b = appendBytes(b, rg.Lower)
+		upper, ok := rg.Upper.Key()
+		var v opt.Val[[]byte]
+		if ok {
+			v = opt.Some(upper)
+		}
+		b = appendFlagged(b, v)
+	}
+	return b
+}
+
 func appendDataFile(b []byte, f *DataFile) []byte {
 	sum := f.Name.Sum()
 	b = append(b, sum[:]...)
@@ -221,6 +249,7 @@ func appendDataFile(b []byte, f *DataFile) []byte {
 	b = le.AppendUint64(b, f.ValueRefs)
 	b = le.AppendUint64(b, f.RawBytes)
 	b = appendTime(b, f.RangeDeleted)
+	b = appendKeyRanges(b, f.KeyRanges)
 	return appendDataFileExt(b, f.Verified, f.Hidden, f.ext)
 }
 
@@ -462,6 +491,49 @@ func (r *reader) run() *Run {
 	return run
 }
 
+func (r *reader) keyRanges() []base.Range {
+	at := r.off
+	n := r.count(keyRangeSize)
+	if r.err != nil {
+		return nil
+	}
+	if n == 0 {
+		r.fail(at, "a data file has no key range")
+		return nil
+	}
+	if n > MaxDataFileKeyRanges {
+		r.fail(at, "a data file has %d key ranges, more than the limit %d", n, MaxDataFileKeyRanges)
+		return nil
+	}
+	out := make([]base.Range, n)
+	for i := range out {
+		lat := r.off
+		lower := r.bytes()
+		if r.err != nil {
+			return nil
+		}
+		if len(lower) > MaxDataFileKeyRangeBound {
+			r.fail(lat, "the lower bound of key range %d has %d bytes, more than the limit %d", i, len(lower), MaxDataFileKeyRangeBound)
+			return nil
+		}
+		uat := r.off
+		upperVal := r.flagged()
+		if r.err != nil {
+			return nil
+		}
+		u := base.NoUpper()
+		if upper, ok := upperVal.Get(); ok {
+			if len(upper) > MaxDataFileKeyRangeBound {
+				r.fail(uat, "the upper bound of key range %d has %d bytes, more than the limit %d", i, len(upper), MaxDataFileKeyRangeBound)
+				return nil
+			}
+			u = base.UpperAt(upper)
+		}
+		out[i] = base.Range{Lower: lower, Upper: u}
+	}
+	return out
+}
+
 func (r *reader) dataFile(f *DataFile) {
 	f.Name = base.NewFileName(base.DataFile, r.sum())
 	f.Size = r.u64()
@@ -471,6 +543,7 @@ func (r *reader) dataFile(f *DataFile) {
 	f.ValueRefs = r.u64()
 	f.RawBytes = r.u64()
 	f.RangeDeleted = r.time()
+	f.KeyRanges = r.keyRanges()
 	f.Verified, f.Hidden, f.ext = r.dataFileExt()
 }
 

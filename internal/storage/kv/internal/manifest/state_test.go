@@ -99,6 +99,78 @@ func TestNewRunRefusesHiddenWithoutVerified(t *testing.T) {
 	}
 }
 
+func TestNewRunChecksKeyRanges(t *testing.T) {
+	mk := func(fn func(*DataFile)) error {
+		f := dataFile("k", 100)
+		fn(&f)
+		_, err := NewRun([]base.Slice{slice(f, "a", "z")}, []DataFile{f})
+		return err
+	}
+	if err := mk(func(f *DataFile) {
+		f.KeyRanges = nil
+	}); err == nil {
+		t.Error("NewRun accepted nil key ranges")
+	}
+	if err := mk(func(f *DataFile) {
+		f.KeyRanges = []base.Range{}
+	}); err == nil {
+		t.Error("NewRun accepted empty key ranges")
+	}
+	if err := mk(func(f *DataFile) {
+		f.KeyRanges = []base.Range{{Lower: []byte("z"), Upper: base.NoUpper()}}
+	}); err == nil {
+		t.Error("NewRun accepted key ranges that do not overlap any slice of the file")
+	}
+	if err := mk(func(f *DataFile) {
+		f.KeyRanges = make([]base.Range, MaxDataFileKeyRanges+1)
+		for i := range f.KeyRanges {
+			k := []byte{byte(i)}
+			f.KeyRanges[i] = base.RangeOf(k, k)
+		}
+	}); err == nil {
+		t.Error("NewRun accepted more than MaxDataFileKeyRanges key ranges")
+	}
+	if err := mk(func(f *DataFile) {
+		f.KeyRanges = []base.Range{{Lower: make([]byte, MaxDataFileKeyRangeBound+1), Upper: base.NoUpper()}}
+	}); err == nil {
+		t.Error("NewRun accepted a lower bound longer than MaxDataFileKeyRangeBound")
+	}
+	if err := mk(func(f *DataFile) {
+		f.KeyRanges = []base.Range{{Lower: []byte("a"), Upper: base.UpperAt(make([]byte, MaxDataFileKeyRangeBound+1))}}
+	}); err == nil {
+		t.Error("NewRun accepted an upper bound longer than MaxDataFileKeyRangeBound")
+	}
+	if err := mk(func(f *DataFile) {
+		f.KeyRanges = []base.Range{{Lower: []byte("b"), Upper: base.UpperAt([]byte("b"))}}
+	}); err == nil {
+		t.Error("NewRun accepted an empty key range")
+	}
+	if err := mk(func(f *DataFile) {
+		f.KeyRanges = []base.Range{
+			{Lower: []byte("a"), Upper: base.UpperAt([]byte("m"))},
+			{Lower: []byte("m"), Upper: base.UpperAt([]byte("z"))},
+		}
+	}); err == nil {
+		t.Error("NewRun accepted touching key ranges")
+	}
+	if err := mk(func(f *DataFile) {
+		f.KeyRanges = []base.Range{
+			{Lower: []byte("a"), Upper: base.UpperAt([]byte("n"))},
+			{Lower: []byte("m"), Upper: base.UpperAt([]byte("z"))},
+		}
+	}); err == nil {
+		t.Error("NewRun accepted overlapping key ranges")
+	}
+	if err := mk(func(f *DataFile) {
+		f.KeyRanges = []base.Range{
+			{Lower: []byte("a"), Upper: base.UpperAt([]byte("c"))},
+			{Lower: []byte("e"), Upper: base.NoUpper()},
+		}
+	}); err != nil {
+		t.Errorf("NewRun rejected valid key ranges: %v", err)
+	}
+}
+
 func TestNewRunSortsTheFilesByTheirNames(t *testing.T) {
 	a, b, c := dataFile("a", 1), dataFile("b", 2), dataFile("c", 3)
 	sl := []base.Slice{slice(a, "a", "b"), slice(b, "b", "c"), slice(c, "c", "")}

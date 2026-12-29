@@ -71,7 +71,7 @@ func TestMetaAppliesWhileTheLastStepOfADispatcherWaitsForARunAlone(t *testing.T)
 				for i := range rows {
 					rows[i] = fmt.Sprintf("(%d)", i)
 				}
-				if err := execOn(t.Context(), n.leader, tenant.Key{}, "EMIT INTO q (id) VALUES "+strings.Join(rows, ", ")+" VISIBLE AT NOW() + INTERVAL '10 seconds'"); err != nil {
+				if err := execOn(t.Context(), n.leader, tenant.Key{}, "EMIT INTO q (id) VALUES "+strings.Join(rows, ", ")+" VISIBLE AT NOW() + 10s"); err != nil {
 					t.Fatal(err)
 				}
 				ex.RunUntilQuiet()

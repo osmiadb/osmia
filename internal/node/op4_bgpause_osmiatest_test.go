@@ -79,7 +79,7 @@ func TestGlobalSyncedBeforeMetaPublish(t *testing.T) {
 		t.Run(fmt.Sprint(race), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				n, p, clk := openOP4ProbeNode(t, manualExecutor)
-				mustRun(t, p, tenant.Key{}, "CREATE TABLE g (id INT64, exp TIMESTAMP, PRIMARY KEY (id), TTL (exp))")
+				mustRun(t, p, tenant.Key{}, "CREATE TABLE g (id INT64, exp TIMESTAMP, PRIMARY KEY (id)) SET ttl = exp")
 				if err := op4ProbeControl(t.Context(), p, "PAUSE BACKGROUND"); err != nil {
 					t.Fatal(err)
 				}
@@ -125,7 +125,7 @@ func TestTenantAfterCancelledResume(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				n, p, clk := openOP4ProbeNode(t, withExecutor)
 				registerTestTenantType(t, n)
-				mustRun(t, p, tenant.Key{}, "CREATE TABLE tt (tn tk, id INT64, exp TIMESTAMP, PRIMARY KEY (id), TTL (exp)) TENANT KEY (tn)")
+				mustRun(t, p, tenant.Key{}, "CREATE TABLE tt (tn tk, id INT64, exp TIMESTAMP, PRIMARY KEY (id)) TENANT KEY (tn) SET ttl = exp")
 				if err := op4ProbeControl(t.Context(), p, "PAUSE BACKGROUND"); err != nil {
 					t.Fatal(err)
 				}

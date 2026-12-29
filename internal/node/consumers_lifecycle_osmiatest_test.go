@@ -43,7 +43,7 @@ func TestConsumerLifecycleOrphanDeliveryAckWaitBoundary(t *testing.T) {
 		const ackWait = 10 * time.Second
 		execSQLTenant(t, lead, "",
 			typedStream,
-			"CREATE CONSUMER c ON s WITH (ack_wait = '10 seconds', max_deliver = 3)",
+			"CREATE CONSUMER c ON s SET ack_wait = 10s, max_deliver = 3",
 		)
 		cid := consumerID(t, n, "c")
 
@@ -198,8 +198,8 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 			execSQLTenant(t, lead1, "",
 				"CREATE STREAM sa (type Nullable(STRING), payload Nullable(BYTES))",
 				"CREATE STREAM sb (type Nullable(STRING), payload Nullable(BYTES))",
-				"CREATE CONSUMER c1 ON sa WITH (ack_wait = '10 seconds', max_deliver = 3, dead_letter_max_age = '30 seconds')",
-				"CREATE CONSUMER c2 ON sb WITH (ack_wait = '10 seconds', max_deliver = 3, dead_letter_max_size = '2 MiB')",
+				"CREATE CONSUMER c1 ON sa SET ack_wait = 10s, max_deliver = 3, dead_letter_max_age = 30s",
+				"CREATE CONSUMER c2 ON sb SET ack_wait = 10s, max_deliver = 3, dead_letter_max_bytes = 2MiB",
 			)
 			cid1, cid2 = consumerID(t, n1, "c1"), consumerID(t, n1, "c2")
 
@@ -262,7 +262,7 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 			}
 
 			// Shrink c2 dead_letter_max_size so 1 of its 2 DLQ items (~1.4 MiB) must be evicted on cold restart.
-			execSQLTenant(t, lead1, "", "ALTER CONSUMER c2 SET (dead_letter_max_size = '1 MiB')")
+			execSQLTenant(t, lead1, "", "ALTER CONSUMER c2 SET dead_letter_max_bytes = 1MiB")
 
 			closed1 = true
 			if err := n1.Close(context.Background(), true); err != nil {

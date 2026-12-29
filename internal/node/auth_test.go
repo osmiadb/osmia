@@ -105,7 +105,7 @@ func TestAuthDDLEndToEndLastAdminObserverAndTokenUsage(t *testing.T) {
 	hex2 := hex.EncodeToString(sum2[:])
 
 	// Secret-safe error: accidentally pasting plaintext token into sha256 never echoes it.
-	err := runSQL(t, lead, "CREATE TOKEN bad WITH (role = 'admin', sha256 = 'osmia_tok_SECRETVALUE12345678901234567890123456')")
+	err := runSQL(t, lead, "CREATE TOKEN bad SET role = 'admin', sha256 = 'osmia_tok_SECRETVALUE12345678901234567890123456'")
 	assertNodeReason(t, "bad sha256", err, reasons.InvalidValue)
 	if strings.Contains(err.Error(), "osmia_tok_") {
 		t.Fatalf("error message leaked secret prefix: %q", err.Error())
@@ -116,7 +116,7 @@ func TestAuthDDLEndToEndLastAdminObserverAndTokenUsage(t *testing.T) {
 		"CREATE ROLE ops",
 		"GRANT admin TO ops",
 		"GRANT SELECT ON TABLE public.invoices TO ops",
-		"CREATE TOKEN t1 WITH (role = 'ops', sha256 = '"+hex1+"')",
+		"CREATE TOKEN t1 SET role = 'ops', sha256 = '"+hex1+"'",
 	); err != nil {
 		t.Fatalf("auth setup: %v", err)
 	}
@@ -126,19 +126,19 @@ func TestAuthDDLEndToEndLastAdminObserverAndTokenUsage(t *testing.T) {
 	// Revoking admin from ops while t1 is the only admin token fails with INVALID_STATE.
 	assertNodeReason(t, "REVOKE last admin inheritance", runSQL(t, lead, "REVOKE admin FROM ops"), reasons.InvalidState)
 	// Altering the last admin token to a non-admin role fails with INVALID_STATE.
-	assertNodeReason(t, "ALTER last admin token role", runSQL(t, lead, "ALTER TOKEN t1 SET (role = 'read_all')"), reasons.InvalidState)
+	assertNodeReason(t, "ALTER last admin token role", runSQL(t, lead, "ALTER TOKEN t1 SET role = 'read_all'"), reasons.InvalidState)
 	// Expiring the last active unscoped admin token via expires_at <= now fails with INVALID_STATE.
 	past := n.o.Clock.Now().UTC().Add(-time.Minute).Format(time.RFC3339)
-	assertNodeReason(t, "ALTER last admin token expires_at <= now", runSQL(t, lead, "ALTER TOKEN t1 SET (expires_at = '"+past+"')"), reasons.InvalidState)
+	assertNodeReason(t, "ALTER last admin token expires_at <= now", runSQL(t, lead, "ALTER TOKEN t1 SET expires_at = '"+past+"'"), reasons.InvalidState)
 	// Replacing the last admin token with an already-expired admin token in the same tx fails with INVALID_STATE.
 	assertNodeReason(t, "replace last admin with expired token", runSQL(t, lead,
 		"DROP TOKEN t1",
-		"CREATE TOKEN t2 WITH (role = 'admin', sha256 = '"+hex2+"', expires_at = '"+past+"')",
+		"CREATE TOKEN t2 SET role = 'admin', sha256 = '"+hex2+"', expires_at = '"+past+"'",
 	), reasons.InvalidState)
 	// Replacing the last admin token atomically in the same transaction succeeds.
 	if err := runSQL(t, lead,
 		"DROP TOKEN t1",
-		"CREATE TOKEN t2 WITH (role = 'admin', sha256 = '"+hex2+"')",
+		"CREATE TOKEN t2 SET role = 'admin', sha256 = '"+hex2+"'",
 	); err != nil {
 		t.Fatalf("atomic replace admin token: %v", err)
 	}
@@ -270,13 +270,13 @@ func TestAlterLastAdminExpiresAtBoundaryAndCrashReplayPreservesLastUsedAt(t *tes
 		execSQLTenant(t, lead, "",
 			"CREATE TABLE pad (id INT64, PRIMARY KEY (id))",
 			"CREATE ROLE ops",
-			"CREATE TOKEN t0 WITH (role = 'ops', sha256 = '"+hex2+"')",
-			"CREATE TOKEN t1 WITH (role = 'admin', sha256 = '"+hex1+"')",
+			"CREATE TOKEN t0 SET role = 'ops', sha256 = '"+hex2+"'",
+			"CREATE TOKEN t1 SET role = 'admin', sha256 = '"+hex1+"'",
 		)
 
 		// Exact boundary expires_at == now fails with INVALID_STATE.
 		nowText := n.o.Clock.Now().UTC().Format(time.RFC3339)
-		assertNodeReason(t, "ALTER last admin expires_at == now", runSQL(t, lead, "ALTER TOKEN t1 SET (expires_at = '"+nowText+"')"), reasons.InvalidState)
+		assertNodeReason(t, "ALTER last admin expires_at == now", runSQL(t, lead, "ALTER TOKEN t1 SET expires_at = '"+nowText+"'"), reasons.InvalidState)
 
 		<-n.meta.run.caughtUp()
 		t0ID := findTokenIDByName(t, n, "t0")
@@ -368,8 +368,8 @@ func TestStepByStepCommittedLSNReplayPreservesLastUsedAt(t *testing.T) {
 		sum2 := sha256.Sum256([]byte("osmia_tok_step_22222222222222222222222222222222222"))
 		execSQLTenant(t, lead, "", "CREATE TABLE pad (id INT64, PRIMARY KEY (id))")
 		execSQLTenant(t, lead, "", "CREATE ROLE ops")
-		execSQLTenant(t, lead, "", "CREATE TOKEN t0 WITH (role = 'ops', sha256 = '"+hex.EncodeToString(sum2[:])+"')")
-		execSQLTenant(t, lead, "", "CREATE TOKEN t1 WITH (role = 'admin', sha256 = '"+hex.EncodeToString(sum1[:])+"')")
+		execSQLTenant(t, lead, "", "CREATE TOKEN t0 SET role = 'ops', sha256 = '"+hex.EncodeToString(sum2[:])+"'")
+		execSQLTenant(t, lead, "", "CREATE TOKEN t1 SET role = 'admin', sha256 = '"+hex.EncodeToString(sum1[:])+"'")
 		// In production, observers only see t1 (and can call RecordTokenUse) after
 		// journalRun finishes notifyMetaCatalog and advances tokenUsage's watermark.
 		<-n.meta.run.caughtUp()
@@ -483,7 +483,7 @@ func TestMetaSnapshotInstallNotifiesObserverAndPrunesDroppedTokens(t *testing.T)
 		sum := sha256.Sum256([]byte("osmia_tok_snap_11111111111111111111111111111111111"))
 		execSQLTenant(t, srcLead, "",
 			"CREATE ROLE ops",
-			"CREATE TOKEN t1 WITH (role = 'ops', sha256 = '"+hex.EncodeToString(sum[:])+"')",
+			"CREATE TOKEN t1 SET role = 'ops', sha256 = '"+hex.EncodeToString(sum[:])+"'",
 		)
 		t1ID := findTokenIDByName(t, src, "t1")
 		srcVer := ids.CatalogVersion(src.meta.catalogVersion())

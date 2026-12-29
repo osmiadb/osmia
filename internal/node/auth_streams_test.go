@@ -119,7 +119,7 @@ func TestExecuteCatalogTxWaitsForNotifyMetaCatalogAndEviction(t *testing.T) {
 
 		// Case 1: CREATE TOKEN must not return until AuthSnapshot contains the new token.
 		runLinearCase(
-			"CREATE TOKEN lin_tok WITH (role = 'admin', sha256 = '"+hex1+"')",
+			"CREATE TOKEN lin_tok SET role = 'admin', sha256 = '"+hex1+"'",
 			func(logentry.LSN) {
 				if tokID := findTokenIDByNameIfExists(t, n, "lin_tok"); tokID != 0 {
 					if snap, ok := n.AuthSnapshot(); ok {
@@ -144,7 +144,7 @@ func TestExecuteCatalogTxWaitsForNotifyMetaCatalogAndEviction(t *testing.T) {
 		// Case 2: ALTER TOKEN must not return until catalog observer (eviction path) ran for generation 2.
 		prevVer := observerVer
 		runLinearCase(
-			"ALTER TOKEN lin_tok SET (sha256 = '"+hex2+"')",
+			"ALTER TOKEN lin_tok SET sha256 = '"+hex2+"'",
 			func(logentry.LSN) {
 				if observerSawGen2 || observerVer != prevVer {
 					t.Fatalf("observer ran early before release: ver=%d prev=%d gen2=%t", observerVer, prevVer, observerSawGen2)

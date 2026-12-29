@@ -358,7 +358,7 @@ func TestTheDeadlinesOfAQueue(t *testing.T) {
 		if err := n.Delivery().Extend(t.Context(), delivery.Extension{Kind: delivery.ScheduledExtension, Target: "jobs", Tenant: tn, Receipt: named}, 0, internalcap.MintLoopbackExtend()); !hasReasonOf(err, reasons.ReceiptInvalid) {
 			t.Errorf("Extend of the event of the queue that CANCEL NAMED canceled = %v, want RECEIPT_INVALID", err)
 		}
-		if err := settleSQL(t, n, "DEFER ON jobs $p1 DELAY INTERVAL '1 second'", d.Receipt, tn); err != nil {
+		if err := settleSQL(t, n, "DEFER ON jobs $p1 DELAY 1s", d.Receipt, tn); err != nil {
 			t.Fatalf("DEFER ON the queue = %v", err)
 		}
 		sleepBubble(2 * time.Second)

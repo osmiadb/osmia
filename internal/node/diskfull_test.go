@@ -67,8 +67,8 @@ func TestDueScheduleDuringDiskFullDoesNotStarveTenantStreamReclaim(t *testing.T)
 
 		mustSQL(t, n,
 			"CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING",
-			"CREATE SCHEDULE tick WITH (cron = '* * * * *')",
-			"CREATE STREAM events (tn tk_string, kind STRING) TENANT KEY (tn) WITH (max_age = '10 seconds')",
+			"CREATE SCHEDULE tick SET cron = '* * * * *'",
+			"CREATE STREAM events (tn tk_string, kind STRING) TENANT KEY (tn) SET max_age = 10s",
 		)
 		ver, err := n.router.MetaCatalogVersion(t.Context())
 		if err != nil {
@@ -347,7 +347,7 @@ func TestConsumerBackfillAndStreamPromoteHoldAndRecoverOnDiskFull(t *testing.T) 
 		if err := execOn(t.Context(), n.leader, tenant.Key{}, "EMIT INTO s_bf (id) VALUES (1)"); err != nil {
 			t.Fatal(err)
 		}
-		if err := execOn(t.Context(), n.leader, tenant.Key{}, "EMIT INTO q_prom (id) VALUES (1) VISIBLE AT NOW() + INTERVAL '10 seconds'"); err != nil {
+		if err := execOn(t.Context(), n.leader, tenant.Key{}, "EMIT INTO q_prom (id) VALUES (1) VISIBLE AT NOW() + 10s"); err != nil {
 			t.Fatal(err)
 		}
 		n.o.Executor.RunUntilQuiet()

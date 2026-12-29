@@ -48,7 +48,6 @@ func TestParamValueGivesTheValueOfEachKind(t *testing.T) {
 		{"CAST('0190a3b4-5c6d-7e8f-9a0b-1c2d3e4f5a6b' AS UUID)", &osmiav1.Value{Kind: &osmiav1.Value_UuidValue{UuidValue: "0190a3b4-5c6d-7e8f-9a0b-1c2d3e4f5a6b"}}},
 		{"TIMESTAMP '2026-01-15T00:00:01.5Z'", &osmiav1.Value{Kind: &osmiav1.Value_TimestampValue{TimestampValue: &timestamppb.Timestamp{Seconds: 1768435201, Nanos: 500000000}}}},
 		{"DATE '2026-01-15'", &osmiav1.Value{Kind: &osmiav1.Value_DateValue{DateValue: &date.Date{Year: 2026, Month: 1, Day: 15}}}},
-		{"INTERVAL '90 minutes'", &osmiav1.Value{Kind: &osmiav1.Value_IntervalValue{IntervalValue: durationpb.New(90 * 60e9)}}},
 		{"1h30m", &osmiav1.Value{Kind: &osmiav1.Value_IntervalValue{IntervalValue: durationpb.New(90 * 60e9)}}},
 		{"-1h30m", &osmiav1.Value{Kind: &osmiav1.Value_IntervalValue{IntervalValue: durationpb.New(-90 * 60e9)}}},
 		{"-64KiB", int64Value(-65536)},

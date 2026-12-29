@@ -988,7 +988,7 @@ func TestNodeRunWatchAuthRecheckAtLeastPosCatalogVersion(t *testing.T) {
 			{SQL: "GRANT ANY TENANT ON TENANT TYPE tk_string TO watcher"},
 			{SQL: "GRANT SELECT ON TABLE public.t1 TO watcher"},
 			{SQL: "GRANT SELECT ON TABLE public.t2 TO watcher"},
-			{SQL: "CREATE TOKEN w_tok WITH (role = 'watcher', sha256 = '" + hexTok + "')"},
+			{SQL: "CREATE TOKEN w_tok SET role = 'watcher', sha256 = '" + hexTok + "'"},
 		}, nil, nil); err != nil {
 			t.Fatalf("setup ExecuteCatalogTx: %v", err)
 		}

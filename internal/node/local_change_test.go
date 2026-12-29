@@ -339,18 +339,18 @@ func runUpkeep(t *testing.T, n *Node, clk *clock.Virtual) {
 func seedUpkeepWork(t *testing.T, n *Node, p *queryprocessor.Processor) {
 	t.Helper()
 	mustRun(t, p, tenant.Key{},
-		"CREATE TABLE ttl_t (id INT64, exp TIMESTAMP, PRIMARY KEY (id), TTL (exp)) SHARED",
+		"CREATE TABLE ttl_t (id INT64, exp TIMESTAMP, PRIMARY KEY (id)) SHARED SET ttl = exp",
 		"INSERT INTO ttl_t (id, exp) VALUES (1, TIMESTAMP '2026-12-28T14:00:05Z')",
-		"CREATE STREAM ma_s (id INT64) WITH (max_age = '10 seconds')",
+		"CREATE STREAM ma_s (id INT64) SET max_age = 10s",
 		"EMIT INTO ma_s (id) VALUES (1)",
-		"CREATE SCHEDULE due_sch WITH (cron = '* * * * *')",
+		"CREATE SCHEDULE due_sch SET cron = '* * * * *'",
 		"CREATE STREAM ob_dst (id INT64)",
 		"CREATE STREAM tr_s (id INT64)",
 		"EMIT INTO tr_s (id) VALUES (1)",
 		"CREATE TABLE jb_t (id INT64, k INT64, PRIMARY KEY (id))",
 		"INSERT INTO jb_t (id, k) VALUES (1, 0)",
 		"CREATE STREAM dl_s (id INT64)",
-		"CREATE CONSUMER dl_c ON dl_s WITH (ack_wait = '10 seconds', retry_delay_min = '10 seconds', retry_delay_max = '10 seconds')",
+		"CREATE CONSUMER dl_c ON dl_s SET ack_wait = 10s, retry_delay_min = 10s, retry_delay_max = 10s",
 		"EMIT INTO dl_s (id) VALUES (1)",
 	)
 	// Pause outbox so an outbox record stays queued.
@@ -598,10 +598,10 @@ func TestLocalChangeMarkedByEveryClientWriteKind(t *testing.T) {
 			"INSERT INTO lc_t (id, v, k) VALUES (1, 'seed', 0)",
 			"CREATE STREAM lc_s (id INT64)",
 			"CREATE STREAM lc_empty (id INT64)",
-			"CREATE CONSUMER lc_c ON lc_s WITH (ack_wait = '1 minute')",
-			"CREATE CONSUMER lc_empty_c ON lc_empty WITH (ack_wait = '1 minute')",
+			"CREATE CONSUMER lc_c ON lc_s SET ack_wait = 1m",
+			"CREATE CONSUMER lc_empty_c ON lc_empty SET ack_wait = 1m",
 			"EMIT INTO lc_s (id) VALUES (10)",
-			"EMIT INTO lc_s (id) VALUES (20) VISIBLE AFTER '1 minute'",
+			"EMIT INTO lc_s (id) VALUES (20) VISIBLE AFTER 1m",
 		)
 	}
 
@@ -659,7 +659,7 @@ func TestLocalChangeMarkedByEveryClientWriteKind(t *testing.T) {
 			seed: seedBase,
 			mutate: func(t *testing.T, _ *Node, p *queryprocessor.Processor) {
 				sum := sha256.Sum256([]byte("tok-secret"))
-				mustRun(t, p, tenant.Key{}, "CREATE TOKEN tok_lc WITH (role = 'admin', sha256 = '"+hex.EncodeToString(sum[:])+"')")
+				mustRun(t, p, tenant.Key{}, "CREATE TOKEN tok_lc SET role = 'admin', sha256 = '"+hex.EncodeToString(sum[:])+"'")
 			},
 		},
 		{
@@ -897,7 +897,7 @@ func TestLocalChangeNotMarkedOnNoopPreconditionFailureOrAuthDenied(t *testing.T)
 				"INSERT INTO pre_t (v) VALUES (10)",
 				"CREATE ROLE writer",
 				"GRANT INSERT ON TABLE public.pre_t TO writer",
-				"CREATE TOKEN writer_tok WITH (role = 'writer', sha256 = '"+hex.EncodeToString(sum[:])+"')",
+				"CREATE TOKEN writer_tok SET role = 'writer', sha256 = '"+hex.EncodeToString(sum[:])+"'",
 			)
 		})
 		defer func() {
@@ -978,7 +978,7 @@ func TestLocalChangeWriteFailureHaltsWithoutCommitting(t *testing.T) {
 				mustRun(t, p1, tenant.Key{},
 					"CREATE TABLE wf_t (id INT64, PRIMARY KEY (id))",
 					"CREATE STREAM wf_s (id INT64)",
-					"CREATE CONSUMER wf_c ON wf_s WITH (ack_wait = '1 minute')",
+					"CREATE CONSUMER wf_c ON wf_s SET ack_wait = 1m",
 					"EMIT INTO wf_s (id) VALUES (1)",
 				)
 				var jobID string

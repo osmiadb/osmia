@@ -232,7 +232,7 @@ func TestPauseHoldsTheDeliveriesAndResumeWakesTheWorker(t *testing.T) {
 		}()
 		execSQLTenant(t, lead, "",
 			"CREATE STREAM s (type Nullable(STRING), payload Nullable(BYTES))",
-			"CREATE CONSUMER c ON s WITH (ack_wait = '10 seconds', retry_delay_min = '1 hour', retry_delay_max = '1 hour')",
+			"CREATE CONSUMER c ON s SET ack_wait = 10s, retry_delay_min = 1h, retry_delay_max = 1h",
 		)
 		w, err := n.Delivery().Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {}))
 		if err != nil {

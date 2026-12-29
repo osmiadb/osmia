@@ -156,7 +156,7 @@ func TestResumeRaceHoldsAllDataShardExecutors(t *testing.T) {
 			clk := clock.NewVirtual(clock.Real{})
 			n, metaProc, coord := openOP4Node(t, clk)
 			mustRun(t, metaProc, tenant.Key{},
-				"CREATE TABLE ttl_op4 (id INT64, exp TIMESTAMP, PRIMARY KEY (id), TTL (exp))",
+				"CREATE TABLE ttl_op4 (id INT64, exp TIMESTAMP, PRIMARY KEY (id)) SET ttl = exp",
 				"INSERT INTO ttl_op4 (id, exp) VALUES (1, TIMESTAMP '1999-01-01T00:00:00Z')",
 			)
 			tableID := lookupTableID(t, n.global, "ttl_op4")

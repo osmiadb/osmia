@@ -95,7 +95,7 @@ func TestAScheduleFiresWhenTheFrozenClockReachesItsTime(t *testing.T) {
 		v := clock.NewVirtual(clock.Real{})
 		n := streamNode(t, v, nil)
 		v.Freeze()
-		mustSQL(t, n, "CREATE SCHEDULE tick WITH (cron = '* * * * *')")
+		mustSQL(t, n, "CREATE SCHEDULE tick SET cron = '* * * * *'")
 		next := v.Now().Truncate(time.Minute).Add(time.Minute)
 		advanceTo(t, n, v, next.Add(-time.Microsecond))
 		if got := mustTicks(t, n.leader, "tick"); len(got) != 0 {
@@ -129,7 +129,7 @@ func TestTheSettlementOfATickWakesTheFiringThatWaitsForRoom(t *testing.T) {
 		v := clock.NewVirtual(clock.Real{})
 		n := streamNode(t, v, nil)
 		v.Freeze()
-		mustSQL(t, n, "CREATE SCHEDULE full WITH (cron = '* * * * *', max_size = '1 MiB', max_inflight = 1)")
+		mustSQL(t, n, "CREATE SCHEDULE full SET cron = '* * * * *', max_bytes = 1MiB, max_delivering = 1")
 		first := v.Now().Truncate(time.Minute).Add(time.Minute)
 		fillTicks(t, n, "full")
 		advanceTo(t, n, v, first.Add(2*time.Minute+time.Second))
@@ -217,7 +217,7 @@ func TestANewLeaderFiresATimeThatTheOldLeaderLostOnce(t *testing.T) {
 		c := newSimCluster(t, 11, 3, 3)
 		defer c.close()
 		p1 := c.lead(1)
-		c.mustDDL(p1, "CREATE SCHEDULE tick WITH (cron = '* * * * *')")
+		c.mustDDL(p1, "CREATE SCHEDULE tick SET cron = '* * * * *'")
 		next := clock.Real{}.Now().Truncate(time.Minute).Add(time.Minute)
 		c.sim.Advance(next.Add(-time.Second).Sub(clock.Real{}.Now()))
 		g := c.groupOf("global")
@@ -263,11 +263,11 @@ func TestAlterScheduleCountsTheOldRuleAndMakesRoom(t *testing.T) {
 		v := clock.NewVirtual(clock.Real{})
 		n := streamNode(t, v, nil)
 		v.Freeze()
-		mustSQL(t, n, "CREATE SCHEDULE alt WITH (cron = '* * * * *', max_size = '1 MiB')")
+		mustSQL(t, n, "CREATE SCHEDULE alt SET cron = '* * * * *', max_bytes = 1MiB")
 		first := v.Now().Truncate(time.Minute).Add(time.Minute)
 		fillTicks(t, n, "alt")
 		advanceTo(t, n, v, first.Add(time.Minute+30*time.Second))
-		mustSQL(t, n, "ALTER SCHEDULE alt SET (cron = '*/10 * * * *')")
+		mustSQL(t, n, "ALTER SCHEDULE alt SET cron = '*/10 * * * *'")
 		if got := scheduleStat(t, n.leader, "alt", "skipped_count").AsUint64(); got != 2 {
 			t.Fatalf("after the change of the cron expression, skipped_count is %d, want the 2 times of the old rule", got)
 		}
@@ -283,7 +283,7 @@ func TestAlterScheduleCountsTheOldRuleAndMakesRoom(t *testing.T) {
 		if got := scheduleStat(t, n.leader, "alt", "blocked_reason"); got.IsNull() {
 			t.Fatal("with no room, blocked_reason is NULL, want 'BUFFER_FULL'")
 		}
-		mustSQL(t, n, "ALTER SCHEDULE alt SET (max_size = '2 MiB')")
+		mustSQL(t, n, "ALTER SCHEDULE alt SET max_bytes = 2MiB")
 		n.o.Executor.RunUntilQuiet()
 		ticks := mustTicks(t, n.leader, "alt")
 		if last := ticks[len(ticks)-1]; last.trigger != "cron" || !last.scheduledAt.Equal(next.Add(20*time.Minute)) {

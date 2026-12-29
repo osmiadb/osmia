@@ -23,7 +23,7 @@ func TestTheDefectFiresAScheduleBeforeItsTime(t *testing.T) {
 		v := clock.NewVirtual(clock.Real{})
 		n := streamNode(t, v, nil)
 		v.Freeze()
-		mustSQL(t, n, "CREATE SCHEDULE tick WITH (cron = '* * * * *')")
+		mustSQL(t, n, "CREATE SCHEDULE tick SET cron = '* * * * *'")
 		next := v.Now().Truncate(time.Minute).Add(time.Minute)
 		advanceTo(t, n, v, next.Add(-time.Second))
 		var rows collectRows
@@ -50,7 +50,7 @@ func TestTheDefectFiresAPausedSchedule(t *testing.T) {
 		v := clock.NewVirtual(clock.Real{})
 		n := streamNode(t, v, nil)
 		v.Freeze()
-		mustSQL(t, n, "CREATE SCHEDULE tick WITH (cron = '* * * * *')")
+		mustSQL(t, n, "CREATE SCHEDULE tick SET cron = '* * * * *'")
 		if _, err := n.leader.Control(t.Context(), "PAUSE SCHEDULE tick", nil, internalcap.MintLoopbackControl()); err != nil {
 			t.Fatal(err)
 		}

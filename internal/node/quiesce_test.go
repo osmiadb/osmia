@@ -61,7 +61,7 @@ func TestQuiesceFlagPersistsBeforeWorkersAndMetricTracksPauseState(t *testing.T)
 			t.Fatalf("global ControlState after --quiesce = (%+v, %v), want paused with timestamp", ctrl, cerr)
 		}
 
-		mustSQL(t, n, "CREATE SCHEDULE tick WITH (cron = '* * * * *')", "CREATE STREAM s (n INT64)")
+		mustSQL(t, n, "CREATE SCHEDULE tick SET cron = '* * * * *'", "CREATE STREAM s (n INT64)")
 		next := v.Now().Truncate(time.Minute).Add(time.Minute)
 		advanceTo(t, n, v, next.Add(2*time.Minute))
 		if ticks := mustTicks(t, n.leader, "tick"); len(ticks) != 0 {
@@ -117,7 +117,7 @@ func TestBackgroundPausedIgnoredDefectLetsTransitionPassRun(t *testing.T) {
 		v := clock.NewVirtual(clock.Real{})
 		v.Freeze()
 		n := leadNode(t, withExecutor(t, Options{InMemory: true, Clock: v, Quiesce: true}))
-		mustSQL(t, n, "CREATE SCHEDULE tick WITH (cron = '* * * * *')")
+		mustSQL(t, n, "CREATE SCHEDULE tick SET cron = '* * * * *'")
 		advanceTo(t, n, v, v.Now().Truncate(time.Minute).Add(time.Minute))
 		var rows collectRows
 		if err := n.leader.Query(t.Context(), tenant.Key{}, "SELECT count(*) FROM unsettled_events(tick)", nil, &rows); err != nil {

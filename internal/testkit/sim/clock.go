@@ -90,6 +90,10 @@ func (c *NodeClock) Now() time.Time {
 	return c.wall.Add(e)
 }
 
+// MonoNow returns the elapsed time of the node since virtual time 0 as a
+// non-zero monotonic reading. Jump does not move it.
+func (c *NodeClock) MonoNow() clock.Mono { return clock.MonoFromElapsed(c.Elapsed()) }
+
 // Elapsed returns the elapsed time of the node since virtual time 0.
 func (c *NodeClock) Elapsed() time.Duration { return time.Duration(c.elapsed(uint64(c.s.Now()))) }
 

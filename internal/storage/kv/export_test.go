@@ -77,8 +77,9 @@ func NextPlan(s *EngineStore) (engine.Plan, error) { return s.e.Plan() }
 // TestClock is a clock that a test moves. It moves only when the test moves
 // it. It is safe for concurrent use.
 type TestClock struct {
-	mu sync.Mutex
-	t  time.Time
+	mu      sync.Mutex
+	t       time.Time
+	elapsed time.Duration
 }
 
 // NewTestClock returns a TestClock at t.
@@ -91,11 +92,19 @@ func (c *TestClock) Now() time.Time {
 	return c.t
 }
 
+// MonoNow returns the monotonic reading of the clock.
+func (c *TestClock) MonoNow() clock.Mono {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return clock.MonoFromElapsed(c.elapsed)
+}
+
 // Advance moves the clock forward by d.
 func (c *TestClock) Advance(d time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.t = c.t.Add(d)
+	c.elapsed += d
 }
 
 // SteppedStore is a Store whose background work runs on the executor of a

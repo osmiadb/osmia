@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -16,8 +17,9 @@ import (
 )
 
 type adjustableClock struct {
-	mu  sync.Mutex
-	now time.Time
+	mu        sync.Mutex
+	now       time.Time
+	monoStart time.Time
 }
 
 func (c *adjustableClock) Now() time.Time {
@@ -26,9 +28,21 @@ func (c *adjustableClock) Now() time.Time {
 	return c.now
 }
 
+func (c *adjustableClock) MonoNow() clock.Mono {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.monoStart.IsZero() {
+		c.monoStart = c.now
+	}
+	return clock.MonoFromElapsed(c.now.Sub(c.monoStart))
+}
+
 func (c *adjustableClock) set(t time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.monoStart.IsZero() {
+		c.monoStart = t
+	}
 	c.now = t
 }
 

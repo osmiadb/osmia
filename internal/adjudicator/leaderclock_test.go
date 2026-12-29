@@ -14,8 +14,9 @@ import (
 
 // setClock is a clock that a test sets to any time, also to an earlier one.
 type setClock struct {
-	mu  sync.Mutex
-	now time.Time
+	mu        sync.Mutex
+	now       time.Time
+	monoStart time.Time
 }
 
 func (c *setClock) Now() time.Time {
@@ -24,9 +25,21 @@ func (c *setClock) Now() time.Time {
 	return c.now
 }
 
+func (c *setClock) MonoNow() clock.Mono {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.monoStart.IsZero() {
+		c.monoStart = c.now
+	}
+	return clock.MonoFromElapsed(c.now.Sub(c.monoStart))
+}
+
 func (c *setClock) set(t time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.monoStart.IsZero() {
+		c.monoStart = t
+	}
 	c.now = t
 }
 
@@ -147,6 +160,12 @@ func (c *jumpClock) Now() time.Time {
 	return t0.Add(c.offset)
 }
 
+func (c *jumpClock) MonoNow() clock.Mono {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return clock.MonoFromElapsed(c.offset)
+}
+
 func (c *jumpClock) wentBack() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -179,5 +198,18 @@ func TestNowAtLeastMovesTheLeaderTimeToItsFloor(t *testing.T) {
 	base.set(later)
 	if got := l.NowAtLeast(floor); !got.Equal(later) {
 		t.Fatalf("NowAtLeast when the clock passed the floor = %s, want the time of the clock %s", got, later)
+	}
+}
+
+func TestLeaderClockMonoNowDelegatesToBase(t *testing.T) {
+	base := &setClock{now: t0}
+	l := adjudicator.NewLeaderClock(base, t0.Add(time.Hour))
+	m0 := l.MonoNow()
+	if got := base.MonoNow().Sub(m0); got != 0 {
+		t.Fatalf("initial MonoNow() mismatch: delta = %s", got)
+	}
+	base.set(t0.Add(-2 * time.Hour))
+	if got := l.MonoNow().Sub(base.MonoNow()); got != 0 {
+		t.Fatalf("MonoNow() did not delegate to base after backward move: delta = %s", got)
 	}
 }

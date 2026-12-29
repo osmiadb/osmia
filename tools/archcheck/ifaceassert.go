@@ -34,6 +34,12 @@ var ifaceAssertAllowlist = []ifaceAssertAllowEntry{
 		why:  "optional deadline timer factory implemented by controllable clocks",
 	},
 	{
+		file: "internal/environment/clock/timer.go",
+		src:  "internal/environment/clock.Clock",
+		dst:  "internal/environment/clock.ElapsedClock",
+		why:  "optional unfreezable elapsed reading and advance hook implemented by controllable clocks",
+	},
+	{
 		file: "internal/process/halt/halt.go",
 		src:  "error",
 		dst:  "internal/process/halt.singleUnwrapper",

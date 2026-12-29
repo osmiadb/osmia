@@ -64,6 +64,34 @@ func NewTimer(c Clock, d time.Duration) Timer {
 	return osTimer{time.NewTimer(d)}
 }
 
+// ElapsedClock is a Clock whose unfreezable elapsed reading includes advances
+// made to the clock, such as a Virtual, without stopping while the clock is
+// frozen. OnAdvance registers f to run after each advance until remove is
+// called; f runs with no lock of the clock held and must not wait.
+type ElapsedClock interface {
+	Clock
+	ElapsedNow() Mono
+	OnAdvance(f func()) (remove func())
+}
+
+// ElapsedNow returns the unfreezable elapsed reading for c: c.ElapsedNow()
+// when c is an ElapsedClock, and Real.MonoNow() otherwise.
+func ElapsedNow(c Clock) Mono {
+	if ec, ok := c.(ElapsedClock); ok {
+		return ec.ElapsedNow()
+	}
+	return Real{}.MonoNow()
+}
+
+// OnElapsedAdvance registers f to run after each advance of c when c is an
+// ElapsedClock, and returns a no-op remove function otherwise.
+func OnElapsedAdvance(c Clock, f func()) (remove func()) {
+	if ec, ok := c.(ElapsedClock); ok {
+		return ec.OnAdvance(f)
+	}
+	return func() {}
+}
+
 // NewElapsedTimer returns a Timer that fires once d passed on the monotonic
 // clock of the operating system, as Monotonic reads it. No Clock moves it,
 // so a clock that goes back or stops neither delays it nor holds it.

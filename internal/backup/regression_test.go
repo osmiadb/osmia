@@ -1303,6 +1303,8 @@ func (c *advancingClock) Now() time.Time {
 	return c.base.Now()
 }
 
+func (c *advancingClock) MonoNow() clock.Mono { return c.base.MonoNow() }
+
 // setupUnrestorableTip creates a destination whose last commit is unrestorable
 // and follows an earlier restorable commit, with no new base uploaded yet.
 func setupUnrestorableTip(t *testing.T) (*objstore.Mem, *fakeHost, logentry.LSN) {

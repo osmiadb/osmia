@@ -264,7 +264,8 @@ func readState[T any](t *testing.T, sh *shardUnit, read func(v *statemachine.Vie
 // fixedClock is a clock that stays at one time, the base of a Virtual clock.
 type fixedClock struct{ at time.Time }
 
-func (c fixedClock) Now() time.Time { return c.at }
+func (c fixedClock) Now() time.Time      { return c.at }
+func (c fixedClock) MonoNow() clock.Mono { return clock.MonoFromElapsed(0) }
 
 // testHalter returns a Halter whose exit function records the codes instead
 // of ending the process, the buffer of its lines, and the codes.

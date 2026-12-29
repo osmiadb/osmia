@@ -145,6 +145,7 @@ var measuredTenant = purgeKept(measuredKept)
 type stoppedClock struct{ now time.Time }
 
 func (c stoppedClock) Now() time.Time                     { return c.now }
+func (c stoppedClock) MonoNow() clock.Mono                { return clock.MonoFromElapsed(0) }
 func (c stoppedClock) NewTimer(time.Duration) clock.Timer { return stoppedTimer{} }
 
 // stoppedTimer is a timer that never fires.

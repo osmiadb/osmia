@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/keyrange"
@@ -46,7 +47,8 @@ var t0 = time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 // fixedClock is a clock that stays at t0.
 type fixedClock struct{}
 
-func (fixedClock) Now() time.Time { return t0 }
+func (fixedClock) Now() time.Time      { return t0 }
+func (fixedClock) MonoNow() clock.Mono { return clock.MonoFromElapsed(0) }
 
 // journal is a Journal in memory. It gives the LSNs after the LSN that it
 // starts at, keeps the bytes of each entry, and commits each entry at once.

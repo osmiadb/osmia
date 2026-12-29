@@ -540,6 +540,10 @@ func (c *settable) Now() time.Time {
 	return time.Unix(0, c.at.Load()).UTC()
 }
 
+func (c *settable) MonoNow() clock.Mono {
+	return clock.MonoFromElapsed(time.Duration(c.at.Load()))
+}
+
 // TestAfterRunsOnElapsedTimeWhenTheClockGoesBackAndStops waits for a
 // duration of one second in the free mode, and sets the clock back by two
 // hours and stops it while the task waits. The task runs when the second
@@ -589,12 +593,11 @@ func TestAfterRunsOnElapsedTimeWhenTheClockGoesBackAndStops(t *testing.T) {
 	})
 }
 
-// TestRunUntilQuietWaitsForADurationThatTheClockPassed moves the clock past
-// the deadline of a task that waits for a duration in the free mode, before
-// the duration passed on the monotonic clock. The executor is not quiet
-// then, and RunUntilQuiet returns after the duration passed and the step
-// ran.
-func TestRunUntilQuietWaitsForADurationThatTheClockPassed(t *testing.T) {
+// TestRunUntilQuietRunsADurationAtOnceAfterVirtualAdvance moves the virtual
+// clock past the end of a task's Next.After duration in the free mode. The
+// advance wakes the executor and runs the task immediately without waiting on
+// real time.
+func TestRunUntilQuietRunsADurationAtOnceAfterVirtualAdvance(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		v := frozen()
 		ex := background.New(background.Options{Clock: v})
@@ -611,16 +614,105 @@ func TestRunUntilQuietWaitsForADurationThatTheClockPassed(t *testing.T) {
 		if quiet, next := ex.Quiet(); !quiet || !next.Equal(at) {
 			t.Fatalf("Quiet() = %t, %s, want true and %s", quiet, next, at)
 		}
-		if _, err := v.Advance(time.Minute); err != nil {
+		if _, err := v.Advance(time.Minute - time.Nanosecond); err != nil {
+			t.Fatal(err)
+		}
+		wantSteps(t, ex.RunUntilQuiet(), map[string]int{})
+		start := clock.Monotonic()
+		if _, err := v.Advance(time.Nanosecond); err != nil {
 			t.Fatal(err)
 		}
 		if quiet, _ := ex.Quiet(); quiet {
-			t.Fatal("Quiet() = true after the clock passed the deadline of the duration")
+			t.Fatal("Quiet() = true after the clock passed the end of the duration")
 		}
-		start := clock.Monotonic()
 		wantSteps(t, ex.RunUntilQuiet(), map[string]int{"probe": 1})
-		if got := clock.Monotonic().Sub(start); got != time.Minute {
-			t.Errorf("RunUntilQuiet returned after %s, want the minute of the duration", got)
+		if got := clock.Monotonic().Sub(start); got != 0 {
+			t.Errorf("RunUntilQuiet returned after %s, want at once", got)
+		}
+		closeTask(t, task)
+		if err := ex.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// TestAfterRunsAtOnceOnVirtualAdvance verifies that in free mode, a task
+// waiting for After: time.Hour runs at once when a Virtual clock advances by
+// 1 hour, both while frozen and while running.
+func TestAfterRunsAtOnceOnVirtualAdvance(t *testing.T) {
+	for _, freeze := range []bool{false, true} {
+		name := "running"
+		if freeze {
+			name = "frozen"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				v := clock.NewVirtual(clock.Real{})
+				if freeze {
+					v.Freeze()
+				}
+				ex := background.New(background.Options{Clock: v})
+				p := &probe{next: func(run int64) (background.Next, error) {
+					if run == 1 {
+						return background.Next{After: time.Hour}, nil
+					}
+					return background.Next{}, nil
+				}}
+				task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
+				task.Wake()
+				synctest.Wait()
+				if p.runs.Load() != 1 {
+					t.Fatalf("after wake, runs = %d, want 1", p.runs.Load())
+				}
+				begun := clock.Monotonic()
+				if _, err := v.Advance(time.Hour); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				if p.runs.Load() != 2 {
+					t.Fatalf("after Advance(1h), runs = %d, want 2", p.runs.Load())
+				}
+				if got := clock.Monotonic().Sub(begun); got != 0 {
+					t.Errorf("task ran %s after Advance(1h), want at once", got)
+				}
+				closeTask(t, task)
+				if err := ex.Close(); err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
+	}
+}
+
+// TestAfterKeepsRunningWhileVirtualIsFrozen verifies that freezing a Virtual
+// clock does not stop Next.After durations in free mode.
+func TestAfterKeepsRunningWhileVirtualIsFrozen(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := frozen()
+		ex := background.New(background.Options{Clock: v})
+		p := &probe{next: func(run int64) (background.Next, error) {
+			if run == 1 {
+				return background.Next{After: 10 * time.Millisecond}, nil
+			}
+			return background.Next{}, nil
+		}}
+		task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
+		task.Wake()
+		synctest.Wait()
+		if p.runs.Load() != 1 {
+			t.Fatalf("after wake, runs = %d, want 1", p.runs.Load())
+		}
+		w0, m0 := v.Now(), v.MonoNow()
+		sleep(t, 10*time.Millisecond-time.Nanosecond)
+		if p.runs.Load() != 1 {
+			t.Fatalf("task ran before 10ms elapsed while frozen: runs = %d", p.runs.Load())
+		}
+		sleep(t, time.Nanosecond)
+		if p.runs.Load() != 2 {
+			t.Fatalf("task did not run after 10ms elapsed while frozen: runs = %d, want 2", p.runs.Load())
+		}
+		if !v.Now().Equal(w0) || v.MonoNow().Sub(m0) != 0 {
+			t.Fatalf("frozen Virtual moved while After ran: now=%s->%s monoDelta=%s", w0, v.Now(), v.MonoNow().Sub(m0))
 		}
 		closeTask(t, task)
 		if err := ex.Close(); err != nil {

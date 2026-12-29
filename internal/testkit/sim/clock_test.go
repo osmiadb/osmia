@@ -198,3 +198,24 @@ func TestNodeClockJumpDoesNotWrap(t *testing.T) {
 		t.Fatalf("a jump back of the largest duration moved the clock from %s to %s", before, after)
 	}
 }
+
+func TestNodeClockMonoFollowsElapsedAndIgnoresJump(t *testing.T) {
+	s := sim.NewScheduler(sim.SchedulerConfig{Seed: 1, Budget: 10})
+	c := sim.NewNodeClock(s, sim.ClockConfig{Epoch: epoch, DriftPPM: 0})
+	m0 := c.MonoNow()
+	if m0.IsZero() {
+		t.Fatal("MonoNow() at elapsed 0 reported IsZero() == true")
+	}
+	c.Jump(24 * time.Hour)
+	if got := c.MonoNow().Sub(m0); got != 0 {
+		t.Fatalf("Jump moved MonoNow() by %s, want 0", got)
+	}
+	runTo(s, time.Minute)
+	if got := c.MonoNow().Sub(m0); got != time.Minute {
+		t.Fatalf("MonoNow() moved by %s after 1m elapsed, want 1m", got)
+	}
+	c.Jump(-48 * time.Hour)
+	if got := c.MonoNow().Sub(m0); got != time.Minute {
+		t.Fatalf("backward Jump moved MonoNow() to %s, want 1m", got)
+	}
+}

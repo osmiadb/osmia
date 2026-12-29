@@ -36,8 +36,9 @@ var t0 = time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
 // osClock stands in for the clock of the operating system. The test sets it
 // to any time, also to an earlier one.
 type osClock struct {
-	mu  sync.Mutex
-	now time.Time
+	mu        sync.Mutex
+	now       time.Time
+	monoStart time.Time
 }
 
 func (c *osClock) Now() time.Time {
@@ -46,9 +47,21 @@ func (c *osClock) Now() time.Time {
 	return c.now
 }
 
+func (c *osClock) MonoNow() clock.Mono {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.monoStart.IsZero() {
+		c.monoStart = c.now
+	}
+	return clock.MonoFromElapsed(c.now.Sub(c.monoStart))
+}
+
 func (c *osClock) set(t time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.monoStart.IsZero() {
+		c.monoStart = t
+	}
 	c.now = t
 }
 

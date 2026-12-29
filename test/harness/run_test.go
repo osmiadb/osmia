@@ -112,6 +112,8 @@ func (c *backClock) Now() time.Time {
 	return c.base.Now()
 }
 
+func (c *backClock) MonoNow() clock.Mono { return c.base.MonoNow() }
+
 // recordedFaults records the calls of the run, and makes the clock of the
 // leader go back.
 type recordedFaults struct {

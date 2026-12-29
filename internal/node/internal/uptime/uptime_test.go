@@ -28,7 +28,8 @@ type manualClock struct {
 	now time.Time
 }
 
-func (c *manualClock) Now() time.Time { return c.now }
+func (c *manualClock) Now() time.Time      { return c.now }
+func (c *manualClock) MonoNow() clock.Mono { return clock.MonoFromElapsed(c.now.Sub(time.Unix(0, 0))) }
 
 func TestOpenMintsFreshTimelineOnMissingAndNonEmptyDir(t *testing.T) {
 	fsys := vfs.NewMem()

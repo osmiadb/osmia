@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net"
 	"os"
 	"slices"
@@ -146,6 +147,7 @@ var (
 	clockMu      sync.Mutex
 	clockStopped bool
 	clockAt      time.Time
+	monoAdvance  time.Duration
 	spaceClock   func() time.Time
 	moved        = map[uint64]func(){}
 	lastMoved    uint64
@@ -380,9 +382,36 @@ func OSClock(now time.Time) time.Time {
 	return clockAt
 }
 
+// OSMonoAdvance returns the total duration by which advance clock requests
+// moved the operating system clock. set requests and HoldOSClock do not
+// change it.
+func OSMonoAdvance() time.Duration {
+	clockMu.Lock()
+	defer clockMu.Unlock()
+	return monoAdvance
+}
+
+// MoveOSClock applies a set or advance clock request for an in-process test,
+// invokes OnOSClockMove callbacks, and returns the resulting wall time and a
+// restore function that reverts clockStopped, clockAt, and monoAdvance.
+func MoveOSClock(set, advance string) (time.Time, func(), error) {
+	clockMu.Lock()
+	prevStopped, prevAt, prevMono := clockStopped, clockAt, monoAdvance
+	clockMu.Unlock()
+	at, err := moveClock(set, advance)
+	if err != nil {
+		return time.Time{}, func() {}, err
+	}
+	return at, func() {
+		clockMu.Lock()
+		clockStopped, clockAt, monoAdvance = prevStopped, prevAt, prevMono
+		clockMu.Unlock()
+	}, nil
+}
+
 // HoldOSClock pins OSClock to at for an in-process test and returns a restore
 // function that reverts the previous stopped state and time. It does not call
-// OnOSClockMove callbacks.
+// OnOSClockMove callbacks or advance OSMonoAdvance.
 func HoldOSClock(at time.Time) (restore func()) {
 	clockMu.Lock()
 	prevStopped, prevAt := clockStopped, clockAt
@@ -467,7 +496,11 @@ func setClock(set, advance string) (time.Time, error) {
 		if !clockStopped {
 			return time.Time{}, fmt.Errorf("the clock request advances the clock by %s before a clock request set it; set the clock first", d)
 		}
+		if d > time.Duration(math.MaxInt64)-monoAdvance {
+			return time.Time{}, fmt.Errorf("the clock request advances the clock by %s; the total advance would pass the limit of %s, and the clock has advanced by %s", d, time.Duration(math.MaxInt64), monoAdvance)
+		}
 		clockAt = clockAt.Add(d)
+		monoAdvance += d
 		return clockAt, nil
 	}
 	return time.Time{}, errors.New("the clock request has neither set nor advance; it takes one of them")

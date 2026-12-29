@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
@@ -18,7 +19,8 @@ import (
 
 type fixedClock struct{ now time.Time }
 
-func (c fixedClock) Now() time.Time { return c.now }
+func (c fixedClock) Now() time.Time      { return c.now }
+func (c fixedClock) MonoNow() clock.Mono { return clock.MonoFromElapsed(0) }
 
 func FuzzDecodeWatermarkFloor(f *testing.F) {
 	valid, err := EncodeWatermarkFloor(time.Date(2026, 12, 23, 12, 0, 0, 123, time.UTC))

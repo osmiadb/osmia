@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
@@ -19,8 +20,9 @@ import (
 // setClock is a clock that stands still at the time that the test sets.
 // Other goroutines can read it while the test sets it.
 type setClock struct {
-	mu  sync.Mutex
-	now time.Time
+	mu        sync.Mutex
+	now       time.Time
+	monoStart time.Time
 }
 
 func (c *setClock) Now() time.Time {
@@ -29,9 +31,21 @@ func (c *setClock) Now() time.Time {
 	return c.now
 }
 
+func (c *setClock) MonoNow() clock.Mono {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.monoStart.IsZero() {
+		c.monoStart = c.now
+	}
+	return clock.MonoFromElapsed(c.now.Sub(c.monoStart))
+}
+
 func (c *setClock) set(t time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.monoStart.IsZero() {
+		c.monoStart = t
+	}
 	c.now = t
 }
 
@@ -104,16 +118,24 @@ func TestABatchThatHoldsItsSnapshotPastTheLimitFails(t *testing.T) {
 // moves forward by its tick at each read, as the time goes on while the
 // Query Processor works.
 type tickClock struct {
-	mu   sync.Mutex
-	now  time.Time
-	tick time.Duration
+	mu      sync.Mutex
+	now     time.Time
+	tick    time.Duration
+	elapsed time.Duration
 }
 
 func (c *tickClock) Now() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.now = c.now.Add(c.tick)
+	c.elapsed += c.tick
 	return c.now
+}
+
+func (c *tickClock) MonoNow() clock.Mono {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return clock.MonoFromElapsed(c.elapsed)
 }
 
 // start makes each later read move c forward by tick.

@@ -610,7 +610,8 @@ func TestBackwardClockStepClampsNextRefreshAndCooldown(t *testing.T) {
 
 type funcClock func() time.Time
 
-func (f funcClock) Now() time.Time { return f() }
+func (f funcClock) Now() time.Time      { return f() }
+func (f funcClock) MonoNow() clock.Mono { return clock.MonoFromElapsed(f().Sub(time.Unix(0, 0))) }
 
 type countingReadCloser struct {
 	data []byte

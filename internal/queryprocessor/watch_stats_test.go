@@ -7,6 +7,7 @@ import (
 	"connectrpc.com/connect/v2"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -428,14 +429,18 @@ func TestRunWatchStatsHandoffRetryAndReopen(t *testing.T) {
 }
 
 type stepClock struct {
-	now  time.Time
-	step time.Duration
+	now     time.Time
+	step    time.Duration
+	elapsed time.Duration
 }
 
 func (c *stepClock) Now() time.Time {
 	t := c.now
 	c.now = c.now.Add(c.step)
+	c.elapsed += c.step
 	return t
 }
+
+func (c *stepClock) MonoNow() clock.Mono { return clock.MonoFromElapsed(c.elapsed) }
 
 func (c *stepClock) Since(t time.Time) time.Duration { return c.Now().Sub(t) }

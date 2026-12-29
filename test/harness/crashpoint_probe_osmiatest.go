@@ -66,6 +66,12 @@ func (c *probeClock) Now() time.Time {
 	return c.now
 }
 
+func (c *probeClock) MonoNow() clock.Mono {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return clock.MonoFromElapsed(c.now.Sub(time.Unix(0, 0)))
+}
+
 func (c *probeClock) Advance(d time.Duration) time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()

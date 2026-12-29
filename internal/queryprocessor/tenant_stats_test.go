@@ -197,9 +197,10 @@ func mustResolveTenant(t *testing.T, l *Processor, typ, id string) tenant.Key {
 }
 
 type steppingStatsClock struct {
-	mu   sync.Mutex
-	cur  time.Time
-	step time.Duration
+	mu      sync.Mutex
+	cur     time.Time
+	step    time.Duration
+	elapsed time.Duration
 }
 
 func (c *steppingStatsClock) Now() time.Time {
@@ -207,12 +208,20 @@ func (c *steppingStatsClock) Now() time.Time {
 	defer c.mu.Unlock()
 	t := c.cur
 	c.cur = c.cur.Add(c.step)
+	c.elapsed += c.step
 	return t
+}
+
+func (c *steppingStatsClock) MonoNow() clock.Mono {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return clock.MonoFromElapsed(c.elapsed)
 }
 
 func (c *steppingStatsClock) advance(d time.Duration) {
 	c.mu.Lock()
 	c.cur = c.cur.Add(d)
+	c.elapsed += d
 	c.mu.Unlock()
 }
 

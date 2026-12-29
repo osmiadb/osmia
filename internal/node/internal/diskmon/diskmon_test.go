@@ -129,8 +129,9 @@ func TestStopBytesFormulaAndUnsupportedOrInMemory(t *testing.T) {
 }
 
 type stepClock struct {
-	mu  sync.Mutex
-	now time.Time
+	mu      sync.Mutex
+	now     time.Time
+	elapsed time.Duration
 }
 
 func newStepClock(t time.Time) *stepClock { return &stepClock{now: t} }
@@ -139,6 +140,12 @@ func (c *stepClock) Now() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.now
+}
+
+func (c *stepClock) MonoNow() clock.Mono {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return clock.MonoFromElapsed(c.elapsed)
 }
 
 func (c *stepClock) After(d time.Duration) <-chan time.Time {
@@ -151,6 +158,7 @@ func (c *stepClock) Advance(d time.Duration) (time.Time, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.now = c.now.Add(d)
+	c.elapsed += d
 	return c.now, nil
 }
 

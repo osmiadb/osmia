@@ -72,7 +72,8 @@ type durationClock struct {
 	asked []time.Duration
 }
 
-func (c *durationClock) Now() time.Time { return c.now }
+func (c *durationClock) Now() time.Time      { return c.now }
+func (c *durationClock) MonoNow() clock.Mono { return clock.MonoFromElapsed(0) }
 
 func (c *durationClock) NewTimer(d time.Duration) clock.Timer {
 	c.asked = append(c.asked, d)

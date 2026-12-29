@@ -30,9 +30,9 @@ func TestDiskFullCompletedSettlementsCancelExtend(t *testing.T) {
 	cl.execDDL(t,
 		sqlStep("CREATE TABLE t (id INT64, v INT64, PRIMARY KEY (id))"),
 		sqlStep("CREATE STREAM s (label STRING)"),
-		sqlStep("CREATE CONSUMER c ON s WITH (ack_wait = '10 seconds', max_deliver = 2)"),
-		sqlStep("CREATE CONSUMER c_exp ON s WITH (ack_wait = '10 seconds', max_deliver = 1)"),
-		sqlStep("CREATE QUEUE q (label STRING) WITH (ack_wait = '10 seconds', max_deliver = 2)"),
+		sqlStep("CREATE CONSUMER c ON s SET ack_wait = 10s, max_deliver = 2"),
+		sqlStep("CREATE CONSUMER c_exp ON s SET ack_wait = 10s, max_deliver = 1"),
+		sqlStep("CREATE QUEUE q (label STRING) SET ack_wait = 10s, max_deliver = 2"),
 	)
 	if out := cl.executeTx(t, &osmiav1.ExecuteTxRequest{
 		Steps: []*osmiav1.SqlStep{sqlStep("INSERT INTO t (id, v) VALUES (1, 10)")},
@@ -54,11 +54,11 @@ func TestDiskFullCompletedSettlementsCancelExtend(t *testing.T) {
 	}
 	// Emit scheduled events for all four CANCEL combinations (RECEIPT/NAMED x stream/queue) and Extend(scheduled).
 	schedRes := cl.emitIn(t, "",
-		sqlStep("EMIT INTO s (label) VALUES ('cancel-s-rcpt') VISIBLE AFTER INTERVAL '1 minute' RETURNING _receipt"),
-		sqlStep("EMIT INTO s (label) VALUES ('cancel-s-named') VISIBLE AFTER INTERVAL '1 minute' NAMED 's-named' RETURNING _receipt"),
-		sqlStep("EMIT INTO s (label) VALUES ('ext-s') VISIBLE AFTER INTERVAL '1 minute' NAMED 's-ext' RETURNING _receipt"),
-		sqlStep("EMIT INTO q (label) VALUES ('cancel-q-rcpt') VISIBLE AFTER INTERVAL '1 minute' RETURNING _receipt"),
-		sqlStep("EMIT INTO q (label) VALUES ('cancel-q-named') VISIBLE AFTER INTERVAL '1 minute' NAMED 'q-named' RETURNING _receipt"),
+		sqlStep("EMIT INTO s (label) VALUES ('cancel-s-rcpt') VISIBLE AFTER 1m RETURNING _receipt"),
+		sqlStep("EMIT INTO s (label) VALUES ('cancel-s-named') VISIBLE AFTER 1m NAMED 's-named' RETURNING _receipt"),
+		sqlStep("EMIT INTO s (label) VALUES ('ext-s') VISIBLE AFTER 1m NAMED 's-ext' RETURNING _receipt"),
+		sqlStep("EMIT INTO q (label) VALUES ('cancel-q-rcpt') VISIBLE AFTER 1m RETURNING _receipt"),
+		sqlStep("EMIT INTO q (label) VALUES ('cancel-q-named') VISIBLE AFTER 1m NAMED 'q-named' RETURNING _receipt"),
 	)
 	cancelStreamReceipt := schedRes[0].GetRows().GetRows()[0].GetValues()[0].GetStringValue()
 	extendSchedReceipt := schedRes[2].GetRows().GetRows()[0].GetValues()[0].GetStringValue()
@@ -126,12 +126,12 @@ func TestDiskFullCompletedSettlementsCancelExtend(t *testing.T) {
 		t.Fatalf("standalone ACK with ttl=1h during DISK_FULL failed: %s", out)
 	}
 	if out := cl.executeTx(t, &osmiav1.ExecuteTxRequest{
-		Steps: []*osmiav1.SqlStep{sqlStep("NAK ON c $p1 DELAY INTERVAL '1 hour' REASON 'nak-err'", stringValue(delivered["nak"].GetReceipt()))},
+		Steps: []*osmiav1.SqlStep{sqlStep("NAK ON c $p1 DELAY 1h REASON 'nak-err'", stringValue(delivered["nak"].GetReceipt()))},
 	}); out.code != 0 {
 		t.Fatalf("standalone NAK during DISK_FULL failed: %s", out)
 	}
 	if out := cl.executeTx(t, &osmiav1.ExecuteTxRequest{
-		Steps: []*osmiav1.SqlStep{sqlStep("DEFER ON c $p1 DELAY INTERVAL '1 hour' REASON 'defer-err'", stringValue(delivered["defer"].GetReceipt()))},
+		Steps: []*osmiav1.SqlStep{sqlStep("DEFER ON c $p1 DELAY 1h REASON 'defer-err'", stringValue(delivered["defer"].GetReceipt()))},
 	}); out.code != 0 {
 		t.Fatalf("standalone DEFER during DISK_FULL failed: %s", out)
 	}

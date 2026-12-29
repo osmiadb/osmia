@@ -97,7 +97,7 @@ func (e *jwtMatrixEnv) newBoundJWTClient(t *testing.T, prefix, boundID, sub stri
 		quoted[i] = "'" + r + "'"
 	}
 	setup = append(setup,
-		fmt.Sprintf("CREATE TOKEN ISSUER %s FOR '%s' WITH (jwks_url = '%s', audience = 'osmia-matrix', roles = ARRAY[%s], tenant_type = '%s', tenant_claim = 'tid')",
+		fmt.Sprintf("CREATE TOKEN ISSUER %s FOR '%s' SET jwks_url = '%s', audience = 'osmia-matrix', roles = ARRAY[%s], tenant_type = '%s', tenant_claim = 'tid'",
 			issName, issClaim, e.srv.URL(), strings.Join(quoted, ", "), jwtMatrixT0Type),
 	)
 	if err := execCatalogErr(t, e.admin, setup...); err != nil {
@@ -594,7 +594,7 @@ func TestAuthJWTScopeMatrixStreamsConsumeExtendAndJobs(t *testing.T) {
 	// Scheduled Extend on (T_0, id_0).
 	res, err := emitJWT.db.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{
 		Tenant: t0,
-		Steps:  []*osmiav1.SqlStep{sqlStep("EMIT INTO public.s_ten (kind) VALUES ('later') VISIBLE AFTER INTERVAL '1 hour' RETURNING _receipt")},
+		Steps:  []*osmiav1.SqlStep{sqlStep("EMIT INTO public.s_ten (kind) VALUES ('later') VISIBLE AFTER 1h RETURNING _receipt")},
 	})
 	assertOK(t, "emit scheduled event", err)
 	schedReceipt := receiptOf(t, res.GetResults()[0]).GetStringValue()
@@ -645,7 +645,7 @@ func TestAuthJWTScopeMatrixUnboundDenialsAndReplay(t *testing.T) {
 		"CREATE STREAM rp_s (kind STRING)",
 		"CREATE CONSUMER rp_c ON rp_s",
 		"CREATE QUEUE rp_q (kind STRING)",
-		"CREATE SCHEDULE rp_sc WITH (cron = '0 * * * *')",
+		"CREATE SCHEDULE rp_sc SET cron = '0 * * * *'",
 		"CREATE STREAM rp_ts (tn tk_string, kind STRING) TENANT KEY (tn)",
 		"CREATE CONSUMER rp_tc ON rp_ts",
 	); err != nil {
@@ -687,7 +687,7 @@ func TestAuthJWTScopeMatrixUnboundDenialsAndReplay(t *testing.T) {
 		},
 		statements.KillQuery:    {"KILL QUERY 'q1'"},
 		statements.KillWatch:    {"KILL WATCH 'w1'"},
-		statements.AlterCluster: {"ALTER CLUSTER SET (min_version = '0.1.0')"},
+		statements.AlterCluster: {"ALTER CLUSTER SET min_version = '0.1.0'"},
 	}
 	var ctrlSQLs []string
 	for _, k := range statements.All() {
@@ -707,8 +707,8 @@ func TestAuthJWTScopeMatrixUnboundDenialsAndReplay(t *testing.T) {
 		}
 		for _, ddl := range []string{
 			"CREATE ROLE denied_by_scope",
-			"CREATE TOKEN ISSUER denied_iss FOR 'https://denied.example' WITH (jwks_url = '" + e.srv.URL() + "', audience = 'x', roles = ARRAY['admin'])",
-			"ALTER TOKEN ISSUER " + bc.caller.issName + " SET (audience = 'other')",
+			"CREATE TOKEN ISSUER denied_iss FOR 'https://denied.example' SET jwks_url = '" + e.srv.URL() + "', audience = 'x', roles = ARRAY['admin']",
+			"ALTER TOKEN ISSUER " + bc.caller.issName + " SET audience = 'other'",
 			"DROP TOKEN ISSUER " + bc.caller.issName,
 		} {
 			assertPermDenied(t, bc.label+" ExecuteCatalogTx "+ddl, execCatalogErr(t, bc.caller.client, ddl))

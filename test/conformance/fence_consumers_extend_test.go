@@ -64,7 +64,7 @@ func TestFenceConsumersGivesBackTheDeliveriesOfTheTenant(t *testing.T) {
 	parallel(t)
 	runScenario(t, consumeScenario(AllConfigs(), func(t *testing.T, cl *client) {
 		cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM jobs "+tenantEvents),
-			sqlStep("CREATE CONSUMER w ON jobs WITH (max_deliver = 2, max_inflight_per_tenant = 100)"))
+			sqlStep("CREATE CONSUMER w ON jobs SET max_deliver = 2, max_delivering_per_tenant = 100"))
 		ts := probeSameShardTenants(t, cl.srv, cl, 3)
 		a := ts[0]
 		cl.batchIn(t, a,
@@ -154,7 +154,7 @@ func TestFenceConsumersGivesBackTheDeliveriesOfTheTenant(t *testing.T) {
 func TestFenceQueuesGivesBackTheDeliveriesOfTheTenant(t *testing.T) {
 	parallel(t)
 	runScenario(t, consumeScenario(AllConfigs(), func(t *testing.T, cl *client) {
-		cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE QUEUE q "+tenantEvents+" WITH (max_deliver = 1)"))
+		cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE QUEUE q "+tenantEvents+" SET max_deliver = 1"))
 		cl.emitN(t, "a", "q", "e", 1)
 		mine := cl.consumeFor(t, "q", "a")
 		mine.credit(t, 10)
@@ -194,7 +194,7 @@ func TestFenceExtendRejectsTheLeasesOfAFencedTenant(t *testing.T) {
 		for _, tn := range []string{"a", "b"} {
 			res := cl.batchIn(t, tn,
 				sqlStep("EMIT INTO jobs (type, payload) VALUES ('now', X'')"),
-				sqlStep("EMIT INTO jobs (type, payload) VALUES ('later', X'') VISIBLE AFTER INTERVAL '1 hour' RETURNING _receipt"))
+				sqlStep("EMIT INTO jobs (type, payload) VALUES ('later', X'') VISIBLE AFTER 1h RETURNING _receipt"))
 			receipts[tn] = receiptOf(t, res[1]).GetStringValue()
 		}
 		delivered := map[string]string{}

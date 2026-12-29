@@ -50,10 +50,10 @@ func TestAuthIdempotencyReplayConfidentialityAndDropFallbacks(t *testing.T) {
 			sqlStep("CREATE ROLE schema_mgr"),
 			sqlStep("GRANT ANY TENANT ON TENANT TYPE tk_string TO schema_mgr"),
 			sqlStep("GRANT ALL ON SCHEMA s1 TO schema_mgr"),
-			sqlStep("CREATE TOKEN app_tok WITH (role = 'app', sha256 = '" + appHex + "')"),
-			sqlStep("CREATE TOKEN other_tok WITH (role = 'other', sha256 = '" + otherHex + "')"),
-			sqlStep("CREATE TOKEN mgr_tok WITH (role = 'schema_mgr', sha256 = '" + schemaAllHex + "')"),
-			sqlStep("CREATE TOKEN exp_tok WITH (role = 'app', sha256 = '" + expHex + "', expires_at = '2100-01-01T00:05:00Z')"),
+			sqlStep("CREATE TOKEN app_tok SET role = 'app', sha256 = '" + appHex + "'"),
+			sqlStep("CREATE TOKEN other_tok SET role = 'other', sha256 = '" + otherHex + "'"),
+			sqlStep("CREATE TOKEN mgr_tok SET role = 'schema_mgr', sha256 = '" + schemaAllHex + "'"),
+			sqlStep("CREATE TOKEN exp_tok SET role = 'app', sha256 = '" + expHex + "', expires_at = '2100-01-01T00:05:00Z'"),
 		},
 	}); err != nil {
 		t.Fatalf("admin setup: %v", err)

@@ -252,8 +252,6 @@ func TestAnalyticsFillGivesARowForEachBucketOfTimeBucket(t *testing.T) {
 				values(ts("2026-03-01T21:00:00Z"), i(0)),
 			}
 			for _, tc := range []struct{ width, step string }{
-				{"INTERVAL '6 hours'", "'6 hours'"},
-				{"'6 hours'", "'6 hours'"},
 				{"6h", "6h"},
 			} {
 				cl.checkBoth(t, "SELECT time_bucket("+tc.width+", raw, TIMESTAMP '2026-03-01T03:00:00Z') AS b, count(*) AS n FROM obs WHERE raw >= $p1 AND raw < $p2 GROUP BY b "+
@@ -290,7 +288,6 @@ func TestAnalyticsFillFailsForEachBrokenRule(t *testing.T) {
 				params []*osmiav1.Value
 			}{
 				{"TYPE_MISMATCH", key + "FILL FROM $p1 TO $p2 STEP $p3 TIME ZONE 'UTC'", []*osmiav1.Value{a, b, stringValue("1 day")}},
-				{"TYPE_MISMATCH", key + "FILL FROM $p1 TO $p2 STEP INTERVAL '1 day' TIME ZONE 'UTC'", []*osmiav1.Value{a, b}},
 				{"TYPE_MISMATCH", key + "FILL FROM $p1 TO $p2 STEP 1d TIME ZONE 'UTC'", []*osmiav1.Value{a, b}},
 				{"INVALID_REQUEST", "SELECT region, date_trunc('day', raw, 'UTC') AS day, count(*) AS n FROM obs GROUP BY region, day FILL FROM $p1 TO $p2 STEP '1 day' TIME ZONE 'UTC'", []*osmiav1.Value{a, b}},
 				{"INVALID_REQUEST", "SELECT d, count(*) AS n FROM obs GROUP BY d FILL FROM $p1 TO $p2 STEP '1 day' TIME ZONE 'UTC'", []*osmiav1.Value{a, b}},
@@ -298,10 +295,10 @@ func TestAnalyticsFillFailsForEachBrokenRule(t *testing.T) {
 				{"INVALID_REQUEST", key + "FILL FROM $p1 TO $p2 STEP '1 hour' TIME ZONE 'UTC'", []*osmiav1.Value{a, b}},
 				{"INVALID_REQUEST", key + "FILL FROM $p1 TO $p2 STEP '1 day'", []*osmiav1.Value{a, b}},
 				{"INVALID_REQUEST", key + "FILL FROM $p1 TO $p2 STEP '1 day' TIME ZONE 'Asia/Tokyo'", []*osmiav1.Value{a, b}},
-				{"INVALID_REQUEST", "SELECT time_bucket(INTERVAL '1 hour', raw) AS b, count(*) AS n FROM obs GROUP BY b FILL FROM $p1 TO $p2 STEP '2 hours'", []*osmiav1.Value{a, b}},
-				{"INVALID_REQUEST", "SELECT time_bucket(INTERVAL '1 hour', raw) AS b, count(*) AS n FROM obs GROUP BY b FILL FROM $p1 TO $p2 STEP '1 hour' TIME ZONE 'UTC'", []*osmiav1.Value{a, b}},
+				{"INVALID_REQUEST", "SELECT time_bucket(1h, raw) AS b, count(*) AS n FROM obs GROUP BY b FILL FROM $p1 TO $p2 STEP 2h", []*osmiav1.Value{a, b}},
+				{"INVALID_REQUEST", "SELECT time_bucket(1h, raw) AS b, count(*) AS n FROM obs GROUP BY b FILL FROM $p1 TO $p2 STEP 1h TIME ZONE 'UTC'", []*osmiav1.Value{a, b}},
 				{"INVALID_VALUE", key + "FILL FROM $p1 TO $p2 STEP '1 dya' TIME ZONE 'UTC'", []*osmiav1.Value{a, b}},
-				{"INVALID_VALUE", "SELECT time_bucket(INTERVAL '1 hour', raw) AS b, count(*) AS n FROM obs GROUP BY b FILL FROM $p1 TO $p2 STEP '0 hours'", []*osmiav1.Value{a, b}},
+				{"INVALID_VALUE", "SELECT time_bucket(1h, raw) AS b, count(*) AS n FROM obs GROUP BY b FILL FROM $p1 TO $p2 STEP 0h", []*osmiav1.Value{a, b}},
 				{"INVALID_VALUE", "SELECT time_bucket(1h, raw) AS b, count(*) AS n FROM obs GROUP BY b FILL FROM $p1 TO $p2 STEP -1h", []*osmiav1.Value{a, b}},
 				{"INVALID_VALUE", key + "FILL FROM $p1 TO $p2 STEP '1 day' TIME ZONE 'UTC'", []*osmiav1.Value{nullValue(), b}},
 				{"INVALID_VALUE", key + "FILL FROM $p1 TO $p2 STEP '1 day' TIME ZONE 'UTC'", []*osmiav1.Value{b, a}},

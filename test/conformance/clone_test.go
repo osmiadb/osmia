@@ -137,9 +137,9 @@ func TestCloneOfflineFirstAdminLockedSourceAndFlags(t *testing.T) {
 			sqlStep("CREATE CONSUMER c ON evs"),
 			sqlStep("CREATE ROLE r_keep"),
 			sqlStep("GRANT SELECT ON TABLE public.items TO r_keep"),
-			sqlStep("CREATE TOKEN tok_prod WITH (role = 'r_keep', sha256 = '" + prodDig + "')"),
-			sqlStep("CREATE TOKEN ISSUER iss_prod FOR 'https://prod.example' WITH (jwks_url = '" + jwksSrv.URL() + "', audience = 'osmia', roles = ARRAY['r_keep'])"),
-			sqlStep("CREATE SCHEDULE sch WITH (cron = '* * * * *')"),
+			sqlStep("CREATE TOKEN tok_prod SET role = 'r_keep', sha256 = '" + prodDig + "'"),
+			sqlStep("CREATE TOKEN ISSUER iss_prod FOR 'https://prod.example' SET jwks_url = '" + jwksSrv.URL() + "', audience = 'osmia', roles = ARRAY['r_keep']"),
+			sqlStep("CREATE SCHEDULE sch SET cron = '* * * * *'"),
 		},
 	}); err != nil {
 		t.Fatalf("source DDL: %v", err)
@@ -352,9 +352,9 @@ func TestCloneOnlineConcurrencyCausalityChunkingAuthAndEviction(t *testing.T) {
 			sqlStep("CREATE TABLE src_log (ws tk_string, seq INT64, PRIMARY KEY (seq)) TENANT KEY (ws)"),
 			sqlStep("CREATE ROLE r_reader"),
 			sqlStep("GRANT SELECT ON TABLE public.fg TO r_reader"),
-			sqlStep("CREATE TOKEN tok_non_admin WITH (role = 'r_reader', sha256 = '" + nonAdminDig + "')"),
-			sqlStep("CREATE TOKEN tok_revoke WITH (role = 'admin', sha256 = '" + revokeDig + "')"),
-			sqlStep("CREATE TOKEN ISSUER iss_bound FOR 'https://bound.example' WITH (jwks_url = '" + jwksSrv.URL() + "', audience = 'osmia', tenant_type = 'tk_string', tenant_claim = 'tid', roles = ARRAY['admin'])"),
+			sqlStep("CREATE TOKEN tok_non_admin SET role = 'r_reader', sha256 = '" + nonAdminDig + "'"),
+			sqlStep("CREATE TOKEN tok_revoke SET role = 'admin', sha256 = '" + revokeDig + "'"),
+			sqlStep("CREATE TOKEN ISSUER iss_bound FOR 'https://bound.example' SET jwks_url = '" + jwksSrv.URL() + "', audience = 'osmia', tenant_type = 'tk_string', tenant_claim = 'tid', roles = ARRAY['admin']"),
 		},
 	}); err != nil {
 		t.Fatalf("setup DDL: %v", err)

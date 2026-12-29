@@ -632,7 +632,7 @@ func TestAQueryOnlyExecuteTxRefusesAnIdempotencyKey(t *testing.T) {
 			sqlStep("CREATE TABLE docs (id INT64, body STRING, PRIMARY KEY (id))"),
 			sqlStep("CREATE ROLE reader"),
 			sqlStep("GRANT SELECT ON TABLE public.docs TO reader"),
-			sqlStep("CREATE TOKEN reader_tok WITH (role = 'reader', sha256 = '" + readerHex + "')"),
+			sqlStep("CREATE TOKEN reader_tok SET role = 'reader', sha256 = '" + readerHex + "'"),
 		},
 	}); err != nil {
 		t.Fatalf("admin catalog setup: %v", err)

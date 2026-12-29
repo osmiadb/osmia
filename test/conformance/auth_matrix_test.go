@@ -359,7 +359,7 @@ func buildDeliveryReceipt(t *testing.T, e *authMatrixEnv, emitSQL, consumeTarget
 
 func buildScheduledReceipt(t *testing.T, e *authMatrixEnv, target string) string {
 	t.Helper()
-	res := e.admin.batch(t, sqlStep("EMIT INTO "+target+" (kind, payload) VALUES ('later', X'01') VISIBLE AFTER INTERVAL '1 hour' RETURNING _receipt"))
+	res := e.admin.batch(t, sqlStep("EMIT INTO "+target+" (kind, payload) VALUES ('later', X'01') VISIBLE AFTER 1h RETURNING _receipt"))
 	return receiptOf(t, res[0]).GetStringValue()
 }
 
@@ -425,7 +425,7 @@ var authStatementTable = statements.NewTable(statements.Cases[authStmtSpec]{
 		grants: []string{"GRANT CONSUME ON CONSUMER s1.c1 TO %s"},
 		runSQL: func(t *testing.T, e *authMatrixEnv) string {
 			rec := buildDeliveryReceipt(t, e, "EMIT INTO s1.ev (kind, payload) VALUES ('def', X'01')", "s1.c1")
-			return "DEFER ON s1.c1 '" + rec + "' DELAY INTERVAL '1 second'"
+			return "DEFER ON s1.c1 '" + rec + "' DELAY 1s"
 		},
 	},
 	Term: stmtTxSpec{
@@ -556,7 +556,7 @@ var authStatementTable = statements.NewTable(statements.Cases[authStmtSpec]{
 	AlterStream: stmtCatalogSpec{
 		grants: []string{"GRANT ALTER ON SCHEMA s1 TO %s"},
 		runSQL: func(*testing.T, *authMatrixEnv) (string, func()) {
-			return "ALTER STREAM s1.ev SET (max_age = '1 hour')", nil
+			return "ALTER STREAM s1.ev SET max_age = 1h", nil
 		},
 	},
 	DropStream: stmtCatalogSpec{
@@ -576,7 +576,7 @@ var authStatementTable = statements.NewTable(statements.Cases[authStmtSpec]{
 	AlterQueue: stmtCatalogSpec{
 		grants: []string{"GRANT ALTER ON SCHEMA s1 TO %s"},
 		runSQL: func(*testing.T, *authMatrixEnv) (string, func()) {
-			return "ALTER QUEUE s1.q1 SET (max_deliver = 4)", nil
+			return "ALTER QUEUE s1.q1 SET max_deliver = 4", nil
 		},
 	},
 	DropQueue: stmtCatalogSpec{
@@ -599,7 +599,7 @@ var authStatementTable = statements.NewTable(statements.Cases[authStmtSpec]{
 	AlterConsumer: stmtCatalogSpec{
 		grants: []string{"GRANT ALTER ON SCHEMA s1 TO %s"},
 		runSQL: func(*testing.T, *authMatrixEnv) (string, func()) {
-			return "ALTER CONSUMER s1.c1 SET (max_deliver = 4)", nil
+			return "ALTER CONSUMER s1.c1 SET max_deliver = 4", nil
 		},
 	},
 	DropConsumer: stmtCatalogSpec{
@@ -613,20 +613,20 @@ var authStatementTable = statements.NewTable(statements.Cases[authStmtSpec]{
 	CreateSchedule: stmtCatalogSpec{
 		grants: []string{"GRANT CREATE ON SCHEMA s1 TO %s"},
 		runSQL: func(_ *testing.T, e *authMatrixEnv) (string, func()) {
-			return "CREATE SCHEDULE s1." + e.nextName("sh") + " WITH (cron = '0 * * * *')", nil
+			return "CREATE SCHEDULE s1." + e.nextName("sh") + " SET cron = '0 * * * *'", nil
 		},
 	},
 	AlterSchedule: stmtCatalogSpec{
 		grants: []string{"GRANT ALTER ON SCHEMA s1 TO %s"},
 		runSQL: func(*testing.T, *authMatrixEnv) (string, func()) {
-			return "ALTER SCHEDULE s1.sc1 SET (cron = '30 * * * *')", nil
+			return "ALTER SCHEDULE s1.sc1 SET cron = '30 * * * *'", nil
 		},
 	},
 	DropSchedule: stmtCatalogSpec{
 		grants: []string{"GRANT DROP ON SCHEMA s1 TO %s"},
 		runSQL: func(t *testing.T, e *authMatrixEnv) (string, func()) {
 			n := "s1." + e.nextName("dsh")
-			assertOK(t, "setup "+n, execCatalogErr(t, e.admin, "CREATE SCHEDULE "+n+" WITH (cron = '0 * * * *')"))
+			assertOK(t, "setup "+n, execCatalogErr(t, e.admin, "CREATE SCHEDULE "+n+" SET cron = '0 * * * *'"))
 			return "DROP SCHEDULE " + n, nil
 		},
 	},
@@ -660,14 +660,14 @@ var authStatementTable = statements.NewTable(statements.Cases[authStmtSpec]{
 		adminOnly: true,
 		runSQL: func(t *testing.T, e *authMatrixEnv) (string, func()) {
 			_, hexSum := makeBearerToken(t)
-			return "CREATE TOKEN " + e.nextName("adm_tok") + " WITH (role = 'r_admin_tgt', sha256 = '" + hexSum + "')", nil
+			return "CREATE TOKEN " + e.nextName("adm_tok") + " SET role = 'r_admin_tgt', sha256 = '" + hexSum + "'", nil
 		},
 	},
 	AlterToken: stmtCatalogSpec{
 		adminOnly: true,
 		runSQL: func(t *testing.T, e *authMatrixEnv) (string, func()) {
 			_, hexSum := makeBearerToken(t)
-			return "ALTER TOKEN t_admin_tgt SET (sha256 = '" + hexSum + "')", nil
+			return "ALTER TOKEN t_admin_tgt SET sha256 = '" + hexSum + "'", nil
 		},
 	},
 	DropToken: stmtCatalogSpec{
@@ -675,7 +675,7 @@ var authStatementTable = statements.NewTable(statements.Cases[authStmtSpec]{
 		runSQL: func(t *testing.T, e *authMatrixEnv) (string, func()) {
 			_, hexSum := makeBearerToken(t)
 			name := e.nextName("dt_tok")
-			assertOK(t, "setup "+name, execCatalogErr(t, e.admin, "CREATE TOKEN "+name+" WITH (role = 'r_admin_tgt', sha256 = '"+hexSum+"')"))
+			assertOK(t, "setup "+name, execCatalogErr(t, e.admin, "CREATE TOKEN "+name+" SET role = 'r_admin_tgt', sha256 = '"+hexSum+"'"))
 			return "DROP TOKEN " + name, nil
 		},
 	},
@@ -683,22 +683,22 @@ var authStatementTable = statements.NewTable(statements.Cases[authStmtSpec]{
 		adminOnly: true,
 		runSQL: func(_ *testing.T, e *authMatrixEnv) (string, func()) {
 			name := e.nextName("cti_iss")
-			return "CREATE TOKEN ISSUER " + name + " FOR 'https://issuer.example.invalid' WITH (jwks_url = 'https://issuer.example.invalid/jwks', audience = '" + name + "', roles = ARRAY['r_admin_tgt'])", nil
+			return "CREATE TOKEN ISSUER " + name + " FOR 'https://issuer.example.invalid' SET jwks_url = 'https://issuer.example.invalid/jwks', audience = '" + name + "', roles = ARRAY['r_admin_tgt']", nil
 		},
 	},
 	AlterTokenIssuer: stmtCatalogSpec{
 		adminOnly: true,
 		runSQL: func(t *testing.T, e *authMatrixEnv) (string, func()) {
 			name := e.nextName("ati_iss")
-			assertOK(t, "setup "+name, execCatalogErr(t, e.admin, "CREATE TOKEN ISSUER "+name+" FOR 'https://issuer.example.invalid' WITH (jwks_url = 'https://issuer.example.invalid/jwks', audience = '"+name+"', roles = ARRAY['r_admin_tgt'])"))
-			return "ALTER TOKEN ISSUER " + name + " SET (jwks_url = 'https://issuer.example.invalid/jwks2')", nil
+			assertOK(t, "setup "+name, execCatalogErr(t, e.admin, "CREATE TOKEN ISSUER "+name+" FOR 'https://issuer.example.invalid' SET jwks_url = 'https://issuer.example.invalid/jwks', audience = '"+name+"', roles = ARRAY['r_admin_tgt']"))
+			return "ALTER TOKEN ISSUER " + name + " SET jwks_url = 'https://issuer.example.invalid/jwks2'", nil
 		},
 	},
 	DropTokenIssuer: stmtCatalogSpec{
 		adminOnly: true,
 		runSQL: func(t *testing.T, e *authMatrixEnv) (string, func()) {
 			name := e.nextName("dti_iss")
-			assertOK(t, "setup "+name, execCatalogErr(t, e.admin, "CREATE TOKEN ISSUER "+name+" FOR 'https://issuer.example.invalid' WITH (jwks_url = 'https://issuer.example.invalid/jwks', audience = '"+name+"', roles = ARRAY['r_admin_tgt'])"))
+			assertOK(t, "setup "+name, execCatalogErr(t, e.admin, "CREATE TOKEN ISSUER "+name+" FOR 'https://issuer.example.invalid' SET jwks_url = 'https://issuer.example.invalid/jwks', audience = '"+name+"', roles = ARRAY['r_admin_tgt']"))
 			return "DROP TOKEN ISSUER " + name, nil
 		},
 	},
@@ -813,7 +813,7 @@ var authStatementTable = statements.NewTable(statements.Cases[authStmtSpec]{
 	AlterCluster: stmtControlSpec{
 		adminOnly: true,
 		wantOK:    connect.CodeUnimplemented,
-		runSQL:    func(*testing.T, *authMatrixEnv) string { return "ALTER CLUSTER SET (min_version = '0.1.0')" },
+		runSQL:    func(*testing.T, *authMatrixEnv) string { return "ALTER CLUSTER SET min_version = '0.1.0'" },
 	},
 	Begin: stmtRPCOnlySpec{
 		standaloneSQL: "BEGIN",
@@ -1046,7 +1046,7 @@ var authMatrixEndpointCases = []authEndpointCase{
 		assertCode(t, "unauth Extend", uerr, connect.CodeUnauthenticated)
 		_, oerr := other.db.Extend(t.Context(), &osmiav1.ExtendRequest{Receipt: "bad", Target: &osmiav1.ExtendRequest_Delivery{Delivery: "s1.ep_c"}})
 		assertPermDenied(t, "other Extend", oerr)
-		res := adminMatrix.batch(t, sqlStep("EMIT INTO s1.ep_s (kind) VALUES ('later') VISIBLE AFTER INTERVAL '1 hour' RETURNING _receipt"))
+		res := adminMatrix.batch(t, sqlStep("EMIT INTO s1.ep_s (kind) VALUES ('later') VISIBLE AFTER 1h RETURNING _receipt"))
 		_, aerr := adminMatrix.db.Extend(t.Context(), &osmiav1.ExtendRequest{Receipt: receiptOf(t, res[0]).GetStringValue(), Target: &osmiav1.ExtendRequest_Scheduled{Scheduled: "s1.ep_s"}})
 		assertOK(t, "admin Extend", aerr)
 	}},
@@ -1168,7 +1168,7 @@ func createRoleMatrixClient(t *testing.T, s *osmiaServer, admin *client, role, t
 	for _, g := range grants {
 		stmts = append(stmts, sqlStep(g))
 	}
-	stmts = append(stmts, sqlStep("CREATE TOKEN "+tokName+" WITH (role = '"+role+"', sha256 = '"+shaHex+"')"))
+	stmts = append(stmts, sqlStep("CREATE TOKEN "+tokName+" SET role = '"+role+"', sha256 = '"+shaHex+"'"))
 	if _, err := admin.db.ExecuteCatalogTx(t.Context(), &osmiav1.ExecuteCatalogTxRequest{Statements: stmts}); err != nil {
 		t.Fatalf("createRoleWithToken(%s): %v", role, err)
 	}
@@ -1293,11 +1293,11 @@ func TestAuthPrivilegeMatrixStatements(t *testing.T) {
 		"CREATE TABLE s1.empty_t (id INT64, val INT64, PRIMARY KEY (id))",
 		"CREATE STREAM s1.ev (kind STRING, payload BYTES)",
 		"CREATE STREAM s2.ev2 (kind STRING)",
-		"CREATE QUEUE s1.q1 (kind STRING, payload BYTES) WITH (ack_wait = '10 seconds', max_deliver = 3)",
-		"CREATE CONSUMER s1.c1 ON s1.ev WITH (ack_wait = '10 seconds', max_deliver = 3)",
-		"CREATE SCHEDULE s1.sc1 WITH (cron = '0 * * * *', ack_wait = '10 seconds', max_deliver = 3)",
+		"CREATE QUEUE s1.q1 (kind STRING, payload BYTES) SET ack_wait = 10s, max_deliver = 3",
+		"CREATE CONSUMER s1.c1 ON s1.ev SET ack_wait = 10s, max_deliver = 3",
+		"CREATE SCHEDULE s1.sc1 SET cron = '0 * * * *', ack_wait = 10s, max_deliver = 3",
 		"CREATE ROLE r_admin_tgt",
-		"CREATE TOKEN t_admin_tgt WITH (role = 'r_admin_tgt', sha256 = '"+tokHex+"')",
+		"CREATE TOKEN t_admin_tgt SET role = 'r_admin_tgt', sha256 = '"+tokHex+"'",
 	); err != nil {
 		t.Fatalf("setup statement matrix: %v", err)
 	}
@@ -1355,7 +1355,7 @@ func TestAuthPrivilegeMatrixCatalogAndAuthDDL(t *testing.T) {
 	assertOK(t, "inline LINK CREATE+ALTER", execCatalogErr(t, s1CreateAndS2Alter, linkDDL))
 
 	// TTL referencing LINK requires CREATE on s1 + ALTER on s2 + SELECT on s2.parent.
-	ttlLinkDDL := "CREATE TABLE s1.child_ttl (id INT64, pid INT64, LINK p (pid) TO s2.parent, PRIMARY KEY (id), TTL (p.ts))"
+	ttlLinkDDL := "CREATE TABLE s1.child_ttl (id INT64, pid INT64, LINK p (pid) TO s2.parent, PRIMARY KEY (id)) SET ttl = p.ts"
 	assertPermDenied(t, "TTL LINK drop CREATE on s1", execCatalogErr(t, s2AlterAndS2Select, ttlLinkDDL))
 	assertPermDenied(t, "TTL LINK drop ALTER on s2", execCatalogErr(t, s1CreateAndS2Select, ttlLinkDDL))
 	assertPermDenied(t, "TTL LINK drop SELECT on s2.parent", execCatalogErr(t, s1CreateAndS2Alter, ttlLinkDDL))
@@ -1457,9 +1457,9 @@ func TestAuthPrivilegeMatrixStreamsConsumersSchedules(t *testing.T) {
 	if err := execCatalogErr(t, e.admin,
 		"CREATE TENANT TYPE tk_string AS STRING",
 		"CREATE STREAM s (kind STRING, payload BYTES)",
-		"CREATE QUEUE q (kind STRING, payload BYTES) WITH (ack_wait = '10 seconds', max_deliver = 3)",
-		"CREATE CONSUMER c ON s WITH (ack_wait = '10 seconds', max_deliver = 3)",
-		"CREATE SCHEDULE sc WITH (cron = '0 * * * *', ack_wait = '10 seconds', max_deliver = 3)",
+		"CREATE QUEUE q (kind STRING, payload BYTES) SET ack_wait = 10s, max_deliver = 3",
+		"CREATE CONSUMER c ON s SET ack_wait = 10s, max_deliver = 3",
+		"CREATE SCHEDULE sc SET cron = '0 * * * *', ack_wait = 10s, max_deliver = 3",
 		"CREATE STREAM ts (tn tk_string, kind STRING, payload BYTES) TENANT KEY (tn)",
 	); err != nil {
 		t.Fatalf("setup events: %v", err)
@@ -1507,7 +1507,7 @@ func TestAuthPrivilegeMatrixStreamsConsumersSchedules(t *testing.T) {
 		}{
 			{"ACK", "ACK ON %s '%s'"},
 			{"NAK", "NAK ON %s '%s'"},
-			{"DEFER", "DEFER ON %s '%s' DELAY INTERVAL '1 second'"},
+			{"DEFER", "DEFER ON %s '%s' DELAY 1s"},
 			{"TERM", "TERM ON %s '%s'"},
 		} {
 			rec := tgt.seed()

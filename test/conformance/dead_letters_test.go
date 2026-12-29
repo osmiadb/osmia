@@ -109,7 +109,7 @@ func TestDeadLettersReadsTheDLQOfAConsumer(t *testing.T) {
 		cl, g, advance := dlqServer(t, c)
 		cl.execDDL(t,
 			sqlStep(createTKString), sqlStep("CREATE STREAM jobs "+tenantEvents),
-			sqlStep("CREATE CONSUMER w ON jobs WITH (max_deliver = 2)"),
+			sqlStep("CREATE CONSUMER w ON jobs SET max_deliver = 2"),
 			sqlStep("CREATE TABLE notes (k STRING, PRIMARY KEY (k)) SHARED"),
 		)
 		cl.batch(t, sqlStep("INSERT INTO notes (k) VALUES ('o1')"))
@@ -159,17 +159,17 @@ func TestDeadLettersReadsTheDLQOfAConsumer(t *testing.T) {
 
 // The DLQ keeps the bytes of its events after the Stream deletes them when
 // its max_age passes. The limits of the DLQ delete the oldest events:
-// dead_letter_max_age when it passes, and dead_letter_max_size when the
+// dead_letter_max_age when it passes, and dead_letter_max_bytes when the
 // DLQ holds more. system.consumer_stats counts the events that they deleted.
 func TestTheDLQKeepsItsEventsUntilItsLimits(t *testing.T) {
 	parallel(t)
 	runScenario(t, dlqScenario(BatchOnly("the test checks the reads of the DLQ, which do not depend on the send mode"), func(t *testing.T, c combination) {
 		cl, g, advance := dlqServer(t, c)
 		cl.execDDL(t,
-			sqlStep("CREATE STREAM lim (type Nullable(STRING), payload Nullable(BYTES)) WITH (max_age = '1 minute')"),
-			sqlStep("CREATE CONSUMER l ON lim WITH (dead_letter_max_age = '10 minutes')"),
+			sqlStep("CREATE STREAM lim (type Nullable(STRING), payload Nullable(BYTES)) SET max_age = 1m"),
+			sqlStep("CREATE CONSUMER l ON lim SET dead_letter_max_age = 10m"),
 			sqlStep("CREATE STREAM small (type Nullable(STRING), payload Nullable(BYTES))"),
-			sqlStep("CREATE CONSUMER s ON small WITH (dead_letter_max_size = '1 MiB')"),
+			sqlStep("CREATE CONSUMER s ON small SET dead_letter_max_bytes = 1MiB"),
 		)
 		cl.emitIn(t, "", sqlStep("EMIT INTO lim (type, payload) VALUES ('l1', X'02')"))
 		terminate(t, g, g.consume(t, "l"), advance, 1, "")
@@ -187,7 +187,7 @@ func TestTheDLQKeepsItsEventsUntilItsLimits(t *testing.T) {
 		cl.emitIn(t, "", sqlStep("EMIT INTO small (type, payload) VALUES ('s1', $p1)", half), sqlStep("EMIT INTO small (type, payload) VALUES ('s2', $p1)", half))
 		terminate(t, g, g.consume(t, "s"), advance, 2, "")
 		// A pass deletes the oldest event of the DLQ after the TERM that
-		// passed dead_letter_max_size, and no move of the clock comes after
+		// passed dead_letter_max_bytes, and no move of the clock comes after
 		// that TERM, so the test waits for the pass.
 		awaitRows(t, cl, "", "SELECT type FROM dead_letters(s)", typeRows("s2"))
 	}))
@@ -329,7 +329,7 @@ func TestDeadLettersPaginationGoesOnAfterItsBoundaryEventIsGone(t *testing.T) {
 	parallel(t)
 	runScenario(t, dlqScenario(BatchOnly("the test reads the pages with Query"), func(t *testing.T, c combination) {
 		cl, g, advance := dlqServer(t, c)
-		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs WITH (dead_letter_max_age = '1 minute')"))
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs SET dead_letter_max_age = 1m"))
 		cl.emitIn(t, "", sqlStep("EMIT INTO jobs (type, payload) VALUES ('e1', X'')"), sqlStep("EMIT INTO jobs (type, payload) VALUES ('e2', X'')"))
 		cs := g.consume(t, "w")
 		terminate(t, g, cs, advance, 2, "")
@@ -382,7 +382,7 @@ func TestDeadLettersPaginationEndsAPageAt64MiBOfEvents(t *testing.T) {
 		large:  true,
 		run: func(t *testing.T, c combination) {
 			cl, g, advance := dlqServer(t, c)
-			cl.execDDL(t, sqlStep("CREATE STREAM big (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON big WITH (max_inflight = 100, ack_wait = '1 hour')"))
+			cl.execDDL(t, sqlStep("CREATE STREAM big (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON big SET max_delivering = 100, ack_wait = 1h"))
 			const headerBytes = 16 << 10
 			hdrExpr := "(" + sqlRepeatQuery('v', headerBytes-1) + ")"
 			payExpr := "CAST((" + sqlRepeatQuery('p', 1<<20-headerBytes-64) + ") AS BYTES)"
@@ -519,7 +519,7 @@ func TestDeadLettersConflictsOnlyInTheRangeThatItRead(t *testing.T) {
 			{"a deletion in the first page", 1, "beta", true, true},
 		} {
 			stream, consumer := "ev"+strconv.Itoa(i), "w"+strconv.Itoa(i)
-			cl.execDDL(t, sqlStep("CREATE STREAM "+stream+" "+tenantEvents), sqlStep("CREATE CONSUMER "+consumer+" ON "+stream+" WITH (dead_letter_max_age = '1 minute')"))
+			cl.execDDL(t, sqlStep("CREATE STREAM "+stream+" "+tenantEvents), sqlStep("CREATE CONSUMER "+consumer+" ON "+stream+" SET dead_letter_max_age = 1m"))
 			var steps []*osmiav1.SqlStep
 			for range 4 {
 				steps = append(steps, sqlStep("EMIT INTO "+stream+" (type, payload) VALUES ('e', X'')"))
@@ -775,7 +775,7 @@ func TestInsertIntoDeadLettersChecksItsColumns(t *testing.T) {
 	}))
 }
 
-// INSERT INTO dead_letters() keeps the DLQ within its dead_letter_max_size:
+// INSERT INTO dead_letters() keeps the DLQ within its dead_letter_max_bytes:
 // an insertion over the limit deletes the oldest events of the DLQ.
 func TestInsertIntoDeadLettersKeepsTheDLQWithinItsLimit(t *testing.T) {
 	parallel(t)
@@ -786,7 +786,7 @@ func TestInsertIntoDeadLettersKeepsTheDLQWithinItsLimit(t *testing.T) {
 		large:  true,
 		run: func(t *testing.T, c combination) {
 			cl, _, advance := dlqServer(t, c)
-			cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs WITH (dead_letter_max_size = '1 MiB')"))
+			cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs SET dead_letter_max_bytes = 1MiB"))
 			for _, typ := range []string{"i1", "i2", "i3"} {
 				advance(time.Second)
 				counted(t, "the insertion of "+typ, cl.batch(t, sqlStep("INSERT INTO dead_letters(w) (type, payload) VALUES ($p1, $p2)", stringValue(typ), bytesValue(make([]byte, 400<<10)...))), 1)
@@ -836,7 +836,7 @@ func TestTheReturningOfInsertIntoDeadLettersReadsTheEvent(t *testing.T) {
 	}))
 }
 
-// dead_letter_max_size_per_tenant keeps the DLQ of each tenant within it on
+// dead_letter_max_bytes_per_tenant keeps the DLQ of each tenant within it on
 // its own: an insertion over the limit deletes the oldest events of its
 // tenant, and not the older event of another tenant. The events that a
 // REDRIVE moved back count in the limit until they are settled, so an
@@ -855,7 +855,7 @@ func TestTheDLQOfEachTenantKeepsItsOwnLimit(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			cl, _, advance := dlqServer(t, c)
 			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM jobs "+tenantEvents),
-				sqlStep("CREATE CONSUMER w ON jobs WITH (dead_letter_max_size_per_tenant = '1 MiB')"), sqlStep("CREATE CONSUMER later ON jobs"))
+				sqlStep("CREATE CONSUMER w ON jobs SET dead_letter_max_bytes_per_tenant = 1MiB"), sqlStep("CREATE CONSUMER later ON jobs"))
 			insertInto := func(consumer, tenant, typ string) {
 				t.Helper()
 				advance(time.Second)
@@ -890,7 +890,7 @@ func TestTheDLQOfEachTenantKeepsItsOwnLimit(t *testing.T) {
 			for _, typ := range []string{"l1", "l2", "l3"} {
 				insertInto("later", "acme", typ)
 			}
-			cl.execDDL(t, sqlStep("ALTER CONSUMER later SET (dead_letter_max_size_per_tenant = '1 MiB')"))
+			cl.execDDL(t, sqlStep("ALTER CONSUMER later SET dead_letter_max_bytes_per_tenant = 1MiB"))
 			awaitRows(t, cl, "acme", "SELECT type FROM dead_letters(later) ORDER BY _dead_lettered_at", typeRows("l2", "l3"))
 		},
 	})

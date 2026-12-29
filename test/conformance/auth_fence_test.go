@@ -41,8 +41,8 @@ func TestAuthFenceReplayBranchesAndLifecycleOnly(t *testing.T) {
 			sqlStep("CREATE ROLE fencer"),
 			sqlStep("GRANT FENCE ON TENANT TYPE tk_string TO fencer"),
 			sqlStep("GRANT INSERT ON TABLE public.t TO fencer"),
-			sqlStep("CREATE TOKEN app_tok WITH (role = 'app', sha256 = '" + appHex + "')"),
-			sqlStep("CREATE TOKEN fencer_tok WITH (role = 'fencer', sha256 = '" + fencerHex + "')"),
+			sqlStep("CREATE TOKEN app_tok SET role = 'app', sha256 = '" + appHex + "'"),
+			sqlStep("CREATE TOKEN fencer_tok SET role = 'fencer', sha256 = '" + fencerHex + "'"),
 		},
 	}); err != nil {
 		t.Fatalf("admin setup: %v", err)

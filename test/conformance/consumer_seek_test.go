@@ -95,7 +95,7 @@ func TestASeekGivesTheEventsFromItsPlace(t *testing.T) {
 			{sqlStep("SEEK CONSUMER w TO EARLIEST"), []string{"e1", "e2", "e3"}},
 			{sqlStep("SEEK CONSUMER w TO LATEST"), nil},
 			{sqlStep("SEEK CONSUMER w TO TIMESTAMP $p1", e2[0]), []string{"e2", "e3"}},
-			{sqlStep("SEEK CONSUMER w TO TIMESTAMP NOW() - INTERVAL '1 hour'"), []string{"e1", "e2", "e3"}},
+			{sqlStep("SEEK CONSUMER w TO TIMESTAMP NOW() - 1h"), []string{"e1", "e2", "e3"}},
 			{sqlStep("SEEK CONSUMER w TO SEQ $p1", e2[1]), []string{"e2", "e3"}},
 			{sqlStep("SEEK CONSUMER public.w TO SEQ 0"), []string{"e1", "e2", "e3"}},
 		} {
@@ -125,7 +125,7 @@ func TestASeekGivesTheEventsFromItsPlace(t *testing.T) {
 
 		// A sequence number after the visible events: the scheduled event
 		// emitted before the SEEK is below it.
-		cl.emitIn(t, "", sqlStep("EMIT INTO jobs (type, payload) VALUES ('s2', X'') VISIBLE AFTER INTERVAL '10 minutes'"), emitStep("n3"))
+		cl.emitIn(t, "", sqlStep("EMIT INTO jobs (type, payload) VALUES ('s2', X'') VISIBLE AFTER 10m"), emitStep("n3"))
 		w.ack(t, "n3")
 		cl.emitIn(t, "", sqlStep("SEEK CONSUMER w TO SEQ (SELECT max(_seq) FROM jobs WHERE type = 'n3') + 1"))
 		cl.emitIn(t, "", emitStep("n4"))
@@ -140,14 +140,14 @@ func TestASeekGivesTheEventsFromItsPlace(t *testing.T) {
 // A SEEK makes the receipts of the deliveries of its tenant invalid at
 // once: ACK, NAK, and TERM in a transaction, and Extend, fail with
 // RECEIPT_INVALID. Its events in process leave
-// max_inflight_per_tenant at once, so the tenant takes a delivery again
+// max_delivering_per_tenant at once, so the tenant takes a delivery again
 // before their ack_wait passes. The deliveries of the other tenants stay
 // valid.
 func TestASeekMakesTheReceiptsOfItsTenantInvalid(t *testing.T) {
 	parallel(t)
 	runScenario(t, dlqScenario(EachSendMode(), func(t *testing.T, c combination) {
 		_, cl, g, _ := dlqOpsServer(t, c)
-		cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM jobs "+tenantEvents), sqlStep("CREATE CONSUMER w ON jobs WITH (max_inflight_per_tenant = 1, ack_wait = '1 hour')"))
+		cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM jobs "+tenantEvents), sqlStep("CREATE CONSUMER w ON jobs SET max_delivering_per_tenant = 1, ack_wait = 1h"))
 		cl.emitIn(t, "acme", emitStep("a1"), emitStep("a2"))
 		cl.emitIn(t, "beta", emitStep("b1"), emitStep("b2"))
 		w := newSeekWorker(t, g, "w")
@@ -215,7 +215,7 @@ func TestASeekOfManyEventsGivesEachEventOnce(t *testing.T) {
 	parallel(t)
 	runScenario(t, dlqScenario(EachSendMode(), func(t *testing.T, c combination) {
 		_, cl, g, advance := dlqOpsServer(t, c)
-		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs WITH (max_inflight = 1000)"))
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs SET max_delivering = 1000"))
 		const events = 600
 		var types []string
 		for i := 0; i < events; i += 200 {

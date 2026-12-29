@@ -45,9 +45,9 @@ func TestAuthJWTEvictionOnAlterDropAndExpiry(t *testing.T) {
 			sqlStep("CREATE ROLE r_jwt"),
 			sqlStep("GRANT SELECT, INSERT ON TABLE public.t TO r_jwt"),
 			sqlStep("GRANT CONSUME ON CONSUMER public.c TO r_jwt"),
-			sqlStep("CREATE TOKEN ISSUER iss_alt FOR 'https://alt.example' WITH (jwks_url = '" + srv.URL() + "', audience = 'osmia', roles = ARRAY['r_jwt'])"),
-			sqlStep("CREATE TOKEN ISSUER iss_drop FOR 'https://drop.example' WITH (jwks_url = '" + srv.URL() + "', audience = 'osmia', roles = ARRAY['r_jwt'])"),
-			sqlStep("CREATE TOKEN ISSUER iss_exp FOR 'https://exp.example' WITH (jwks_url = '" + srv.URL() + "', audience = 'osmia', roles = ARRAY['r_jwt'])"),
+			sqlStep("CREATE TOKEN ISSUER iss_alt FOR 'https://alt.example' SET jwks_url = '" + srv.URL() + "', audience = 'osmia', roles = ARRAY['r_jwt']"),
+			sqlStep("CREATE TOKEN ISSUER iss_drop FOR 'https://drop.example' SET jwks_url = '" + srv.URL() + "', audience = 'osmia', roles = ARRAY['r_jwt']"),
+			sqlStep("CREATE TOKEN ISSUER iss_exp FOR 'https://exp.example' SET jwks_url = '" + srv.URL() + "', audience = 'osmia', roles = ARRAY['r_jwt']"),
 		},
 	}); err != nil {
 		t.Fatalf("setup ExecuteCatalogTx: %v", err)
@@ -101,7 +101,7 @@ func TestAuthJWTEvictionOnAlterDropAndExpiry(t *testing.T) {
 
 	// 1. ALTER TOKEN ISSUER evicts both Consume and Transaction with UNAUTHENTICATED.
 	if _, err := admin.db.ExecuteCatalogTx(t.Context(), &osmiav1.ExecuteCatalogTxRequest{
-		Statements: []*osmiav1.SqlStep{sqlStep("ALTER TOKEN ISSUER iss_alt SET (audience = 'osmia-v2')")},
+		Statements: []*osmiav1.SqlStep{sqlStep("ALTER TOKEN ISSUER iss_alt SET audience = 'osmia-v2'")},
 	}); err != nil {
 		t.Fatal(err)
 	}

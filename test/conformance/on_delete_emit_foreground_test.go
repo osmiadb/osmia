@@ -346,8 +346,8 @@ func TestOnDeleteEmitForegroundAtomicEmissionAndNonEmittingOps(t *testing.T) {
 				sqlStep("CREATE TENANT TYPE ws_id AS STRING"),
 				sqlStep("CREATE STREAM order_s (id INT64, tag STRING, def_col STRING DEFAULT 'dval', gen_col STRING AS (tag || '!') STORED)"),
 				sqlStep("CREATE QUEUE trigger_q (msg STRING)"),
-				sqlStep("CREATE QUEUE small_q (id INT64, pad STRING) WITH (max_size = '1 MiB')"),
-				sqlStep("CREATE QUEUE quota_q (ws ws_id, id INT64, pad STRING) TENANT KEY (ws) WITH (max_size_per_tenant = '1 MiB')"),
+				sqlStep("CREATE QUEUE small_q (id INT64, pad STRING) SET max_bytes = 1MiB"),
+				sqlStep("CREATE QUEUE quota_q (ws ws_id, id INT64, pad STRING) TENANT KEY (ws) SET max_bytes_per_tenant = 1MiB"),
 				sqlStep(`CREATE TABLE items (
 					id INT64,
 					note STRING,
@@ -393,7 +393,7 @@ func TestOnDeleteEmitForegroundAtomicEmissionAndNonEmittingOps(t *testing.T) {
 				t.Fatalf("order_s has %d events after rolled-back DELETE, want 0", n)
 			}
 
-			// Queue max_size (BUFFER_FULL) and max_size_per_tenant (TENANT_QUOTA_EXCEEDED) fail whole tx.
+			// Queue max_bytes (BUFFER_FULL) and max_bytes_per_tenant (TENANT_QUOTA_EXCEEDED) fail whole tx.
 			cl.batch(t, sqlStep("INSERT INTO small_t (id, pad) VALUES (1, $p1), (2, $p1)", pad700))
 			gotFull := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{sqlStep("DELETE FROM small_t ORDER BY id")}})
 			checkFailure(t, "BUFFER_FULL on DELETE", gotFull, failure{

@@ -101,7 +101,7 @@ func TestAuthAuditEmitsAtErrorLevelAndSkipsNonAppliedAndReplay(t *testing.T) {
 			sqlStep("CREATE STREAM ev (ws tk_string, n INT64) TENANT KEY (ws)"),
 			sqlStep("CREATE CONSUMER c ON ev"),
 			sqlStep("CREATE ROLE app_role"),
-			sqlStep("CREATE TOKEN app_tok WITH (role = 'app_role', sha256 = '" + tokHex + "')"),
+			sqlStep("CREATE TOKEN app_tok SET role = 'app_role', sha256 = '" + tokHex + "'"),
 		},
 	}
 	if _, err := admin.db.ExecuteCatalogTx(t.Context(), catReq); err != nil {

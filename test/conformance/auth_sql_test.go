@@ -66,9 +66,9 @@ func TestAuthSQLPrivilegesAndSysviews(t *testing.T) {
 			{Sql: "CREATE ROLE writer"},
 			{Sql: "GRANT INSERT, UPDATE ON TABLE app.child TO writer"},
 			{Sql: "GRANT CREATE ON SCHEMA app TO writer"},
-			{Sql: "CREATE TOKEN w_tok WITH (role = 'writer', sha256 = '" + appSum + "')"},
-			{Sql: "CREATE TOKEN r_tok WITH (role = 'read_all', sha256 = '" + readSum + "')"},
-			{Sql: "CREATE TOKEN m_tok WITH (role = 'monitor', sha256 = '" + monSum + "')"},
+			{Sql: "CREATE TOKEN w_tok SET role = 'writer', sha256 = '" + appSum + "'"},
+			{Sql: "CREATE TOKEN r_tok SET role = 'read_all', sha256 = '" + readSum + "'"},
+			{Sql: "CREATE TOKEN m_tok SET role = 'monitor', sha256 = '" + monSum + "'"},
 		},
 	})
 	if err != nil {

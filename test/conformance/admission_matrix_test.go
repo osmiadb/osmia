@@ -72,11 +72,11 @@ func TestAdmissionMatrix(t *testing.T) {
 			sqlStep("GRANT SELECT, UPDATE, JOB ON TABLE s2.t2 TO creator_only"),
 			sqlStep("CREATE ROLE ddl_role"),
 			sqlStep("GRANT ALTER ON SCHEMA public TO ddl_role"),
-			sqlStep("CREATE TOKEN tok_writer WITH (role = 'writer', sha256 = '" + writerHex + "')"),
-			sqlStep("CREATE TOKEN tok_other WITH (role = 'other', sha256 = '" + otherHex + "')"),
-			sqlStep("CREATE TOKEN tok_ca WITH (role = 'creator_any', sha256 = '" + caHex + "')"),
-			sqlStep("CREATE TOKEN tok_co WITH (role = 'creator_only', sha256 = '" + coHex + "')"),
-			sqlStep("CREATE TOKEN tok_ddl WITH (role = 'ddl_role', sha256 = '" + ddlHex + "')"),
+			sqlStep("CREATE TOKEN tok_writer SET role = 'writer', sha256 = '" + writerHex + "'"),
+			sqlStep("CREATE TOKEN tok_other SET role = 'other', sha256 = '" + otherHex + "'"),
+			sqlStep("CREATE TOKEN tok_ca SET role = 'creator_any', sha256 = '" + caHex + "'"),
+			sqlStep("CREATE TOKEN tok_co SET role = 'creator_only', sha256 = '" + coHex + "'"),
+			sqlStep("CREATE TOKEN tok_ddl SET role = 'ddl_role', sha256 = '" + ddlHex + "'"),
 		},
 	}); err != nil {
 		t.Fatalf("admin setup: %v", err)

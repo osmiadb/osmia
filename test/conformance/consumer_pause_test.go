@@ -89,7 +89,7 @@ func TestConsumerPauseChangesTheStateOfConsumersAndQueues(t *testing.T) {
 				}
 				advance(time.Second)
 				controlled(t, cl, "PAUSE "+o.kind+" "+o.name, false)
-				alter := "ALTER " + o.kind + " " + o.name + " SET (max_deliver = 7)"
+				alter := "ALTER " + o.kind + " " + o.name + " SET max_deliver = 7"
 				cl.execDDL(t, sqlStep(alter))
 				if o.kind == "CONSUMER" {
 					cl.batchIn(t, "", sqlStep("SEEK CONSUMER "+o.name+" TO LATEST"))
@@ -181,7 +181,7 @@ func TestConsumerPauseHoldsTheDeliveriesUntilResume(t *testing.T) {
 	parallel(t)
 	runScenario(t, dlqScenario(EachSendMode(), func(t *testing.T, c combination) {
 		cl, g, advance := dlqServer(t, c)
-		cl.execDDL(t, sqlStep("CREATE STREAM jobs "+globalEvents), sqlStep("CREATE CONSUMER w ON jobs WITH (ack_wait = '10 seconds', max_deliver = 1)"))
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs "+globalEvents), sqlStep("CREATE CONSUMER w ON jobs SET ack_wait = 10s, max_deliver = 1"))
 		cs := g.consume(t, "w")
 		cs.credit(t, 10)
 		cl.emitIn(t, "", sqlStep("EMIT INTO jobs (type) VALUES ('e1')"), sqlStep("EMIT INTO jobs (type) VALUES ('e2')"), sqlStep("EMIT INTO jobs (type) VALUES ('e3')"))

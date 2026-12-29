@@ -46,7 +46,7 @@ func newConsumerFixture(t *testing.T, c combination) *consumerFixture {
 	f := &consumerFixture{s: s, cl: newClient(t, s, c.entryPoint), g: newClient(t, s, entryGRPC)}
 	f.cl.execDDL(t,
 		sqlStep(createTKString), sqlStep("CREATE STREAM jobs "+tenantEvents),
-		sqlStep("CREATE CONSUMER w ON jobs WITH (max_inflight_per_tenant = 5, ack_wait = '10 seconds', max_deliver = 2, retry_delay_min = '2 seconds', retry_delay_max = '1 minute', dead_letter_max_age = '1 day', dead_letter_max_size = '2 MiB', dead_letter_max_size_per_tenant = '1 MiB')"),
+		sqlStep("CREATE CONSUMER w ON jobs SET max_delivering_per_tenant = 5, ack_wait = 10s, max_deliver = 2, retry_delay_min = 2s, retry_delay_max = 1m, dead_letter_max_age = 1d, dead_letter_max_bytes = 2MiB, dead_letter_max_bytes_per_tenant = 1MiB"),
 	)
 	f.advance = stopClock(t, c.configuration, f.cl, control)
 	f.cl.emitIn(t, "beta",
@@ -278,7 +278,7 @@ func TestTheConsumersCountTheEventsThatTheStreamDropped(t *testing.T) {
 	runScenario(t, dlqScenario(BatchOnly("the test checks the counts of the Consumers, which do not depend on the send mode"), func(t *testing.T, c combination) {
 		s, control := startControlledIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
-		cl.execDDL(t, sqlStep("CREATE STREAM old (type Nullable(STRING), payload Nullable(BYTES)) WITH (max_age = '1 minute')"), sqlStep("CREATE CONSUMER o ON old"))
+		cl.execDDL(t, sqlStep("CREATE STREAM old (type Nullable(STRING), payload Nullable(BYTES)) SET max_age = 1m"), sqlStep("CREATE CONSUMER o ON old"))
 		advance := stopClock(t, c.configuration, cl, control)
 		cl.emitIn(t, "", sqlStep("EMIT INTO old (type, payload) VALUES ('e1', X'')"))
 		advance(2 * time.Minute)
@@ -308,9 +308,9 @@ func TestTheQueueViewsAndMetricsShowTheStateOfTheQueues(t *testing.T) {
 		s, control := startControlledIn(t, c.configuration)
 		cl, g := newClient(t, s, c.entryPoint), newClient(t, s, entryGRPC)
 		cl.execDDL(t, sqlStep(createTKString), sqlStep(createTKInt64),
-			sqlStep("CREATE QUEUE tq (ws tk_string, type STRING) TENANT KEY (ws) WITH (max_size_per_tenant = '1 MiB', max_inflight_per_tenant = 5, max_deliver = 2, dead_letter_max_size_per_tenant = '1 MiB')"),
+			sqlStep("CREATE QUEUE tq (ws tk_string, type STRING) TENANT KEY (ws) SET max_bytes_per_tenant = 1MiB, max_delivering_per_tenant = 5, max_deliver = 2, dead_letter_max_bytes_per_tenant = 1MiB"),
 			sqlStep("CREATE QUEUE uq (org tk_int64, type STRING) TENANT KEY (org)"),
-			sqlStep("CREATE QUEUE gq (type STRING) WITH (max_size = '2 MiB', max_inflight = 8, max_defer = 3)"),
+			sqlStep("CREATE QUEUE gq (type STRING) SET max_bytes = 2MiB, max_delivering = 8, max_defer = 3"),
 		)
 		advance := stopClock(t, c.configuration, cl, control)
 		start, err := time.Parse(time.RFC3339, clockStart)

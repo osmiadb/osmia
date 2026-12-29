@@ -401,7 +401,7 @@ func TestConsumeDeliversTheEventsAndAckCompletesThem(t *testing.T) {
 	runScenario(t, consumeScenario(AllConfigs(), func(t *testing.T, cl *client) {
 		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"))
 		cl.batch(t, sqlStep("EMIT INTO jobs (type, payload) VALUES ('before', X'00')"))
-		cl.execDDL(t, sqlStep("CREATE CONSUMER w ON jobs WITH (ack_wait = '10 seconds')"))
+		cl.execDDL(t, sqlStep("CREATE CONSUMER w ON jobs SET ack_wait = 10s"))
 		cl.batch(t,
 			sqlStep("EMIT INTO jobs (type, payload) VALUES ('a.b', X'01') ORDERING KEY 'k' HEADERS MAP['h' => 'v']"),
 			sqlStep("EMIT INTO jobs (type, payload) VALUES ('c', X'02')"),
@@ -601,7 +601,7 @@ func TestTheWorkersOfAConsumerShareItsEventsByTheirCredits(t *testing.T) {
 func TestTheTenantsOfAShardGetTheirEventsInTurn(t *testing.T) {
 	parallel(t)
 	runScenario(t, consumeScenario(AllConfigs(), func(t *testing.T, cl *client) {
-		cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM jobs "+tenantEvents), sqlStep("CREATE CONSUMER w ON jobs WITH (max_inflight_per_tenant = 100)"))
+		cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM jobs "+tenantEvents), sqlStep("CREATE CONSUMER w ON jobs SET max_delivering_per_tenant = 100"))
 		ts := probeSameShardTenants(t, cl.srv, cl, 3)
 		cl.emitN(t, ts[0], "jobs", ts[0], 12)
 		cl.emitN(t, ts[1], "jobs", ts[1], 6)
@@ -633,13 +633,13 @@ func TestTheTenantsOfAShardGetTheirEventsInTurn(t *testing.T) {
 	}))
 }
 
-// max_inflight_per_tenant bounds the events of a tenant in delivery or
+// max_delivering_per_tenant bounds the events of a tenant in delivery or
 // waiting for a redelivery: a further event waits until one settles. It
 // does not bound the events of the other tenants.
 func TestMaxInflightPerTenantBoundsTheEventsOfATenantInProcess(t *testing.T) {
 	parallel(t)
 	runScenario(t, consumeScenario(AllConfigs(), func(t *testing.T, cl *client) {
-		cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM jobs "+tenantEvents), sqlStep("CREATE CONSUMER w ON jobs WITH (max_inflight_per_tenant = 2)"))
+		cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM jobs "+tenantEvents), sqlStep("CREATE CONSUMER w ON jobs SET max_delivering_per_tenant = 2"))
 		ts := probeDistinctTenants(t, cl.srv, cl, 2)
 		tn := ts[0]
 		cl.emitN(t, tn, "jobs", "t", 3)
@@ -707,7 +707,7 @@ func TestTheEventsOfAnOrderingKeyAreInProcessOneAtATime(t *testing.T) {
 func TestAnExpiredDeliveryComesAgainAndItsReceiptIsInvalid(t *testing.T) {
 	parallel(t)
 	runScenario(t, consumeClockScenario(func(t *testing.T, cl *client, adv func(time.Duration) time.Time) {
-		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs WITH (ack_wait = '10 seconds', max_deliver = 3)"))
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs SET ack_wait = 10s, max_deliver = 3"))
 		cl.batch(t, sqlStep("EMIT INTO jobs (type, payload) VALUES ('e', X'')"))
 		gone := cl.consume(t, "w")
 		gone.credit(t, 1)
@@ -746,7 +746,7 @@ func TestAnExpiredDeliveryComesAgainAndItsReceiptIsInvalid(t *testing.T) {
 func TestANakDelaysTheRedelivery(t *testing.T) {
 	parallel(t)
 	runScenario(t, consumeClockScenario(func(t *testing.T, cl *client, adv func(time.Duration) time.Time) {
-		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs WITH (retry_delay_min = '4 seconds', retry_delay_max = '8 seconds', max_deliver = 10)"))
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs SET retry_delay_min = 4s, retry_delay_max = 8s, max_deliver = 10"))
 		cl.batch(t, sqlStep("EMIT INTO jobs (type, payload) VALUES ('e', X'')"))
 		cs := cl.consume(t, "w")
 		cs.credit(t, 10)
@@ -777,12 +777,12 @@ func TestANakDelaysTheRedelivery(t *testing.T) {
 func TestTheAckWaitOfADeliveryIsTheOneOfItsDelivery(t *testing.T) {
 	parallel(t)
 	runScenario(t, consumeClockScenario(func(t *testing.T, cl *client, adv func(time.Duration) time.Time) {
-		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs WITH (ack_wait = '10 seconds')"))
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs SET ack_wait = 10s"))
 		cl.batch(t, sqlStep("EMIT INTO jobs (type, payload) VALUES ('e', X'')"))
 		cs := cl.consume(t, "w")
 		cs.credit(t, 10)
 		first := cs.next(t)
-		cl.execDDL(t, sqlStep("ALTER CONSUMER w SET (ack_wait = '1 minute')"))
+		cl.execDDL(t, sqlStep("ALTER CONSUMER w SET ack_wait = 1m"))
 		adv(8 * time.Second)
 		cl.settleOK(t, extendAction(first.GetReceipt()))
 		adv(8 * time.Second)
@@ -804,7 +804,7 @@ func TestTheAckWaitOfADeliveryIsTheOneOfItsDelivery(t *testing.T) {
 func TestADeliveryThatReachesMaxDeliverComesNoMore(t *testing.T) {
 	parallel(t)
 	runScenario(t, consumeClockScenario(func(t *testing.T, cl *client, adv func(time.Duration) time.Time) {
-		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs WITH (ack_wait = '10 seconds', max_deliver = 2)"))
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs SET ack_wait = 10s, max_deliver = 2"))
 		cl.batch(t, sqlStep("EMIT INTO jobs (type, payload) VALUES ('nak', X'')"), sqlStep("EMIT INTO jobs (type, payload) VALUES ('expire', X'')"))
 		cs := cl.consume(t, "w")
 		cs.credit(t, 10)
@@ -849,13 +849,13 @@ func TestExtendAndCancelOfScheduledEvents(t *testing.T) {
 			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON ev"),
 				sqlStep("CREATE STREAM tev "+tenantEvents))
 			res := cl.sendNotRecorded(t, inTenant("",
-				sqlStep("EMIT INTO ev (type, payload) VALUES ('after', X'') VISIBLE AFTER INTERVAL '10 seconds' RETURNING _receipt"),
+				sqlStep("EMIT INTO ev (type, payload) VALUES ('after', X'') VISIBLE AFTER 10s RETURNING _receipt"),
 				sqlStep("EMIT INTO ev (type, payload) VALUES ('at', X'') VISIBLE AT $p1 RETURNING _receipt", timestampValue(now.Add(time.Hour).Unix(), 0)),
-				sqlStep("EMIT INTO ev (type, payload) VALUES ('cancel', X'') VISIBLE AFTER INTERVAL '10 seconds' RETURNING _receipt"),
+				sqlStep("EMIT INTO ev (type, payload) VALUES ('cancel', X'') VISIBLE AFTER 10s RETURNING _receipt"),
 			)).GetResults()
 			after, at, cancel := receiptOf(t, res[0]).GetStringValue(), receiptOf(t, res[1]).GetStringValue(), receiptOf(t, res[2]).GetStringValue()
 			tres := cl.sendNotRecorded(t, inTenant("acme",
-				sqlStep("EMIT INTO tev (type, payload) VALUES ('tafter', X'') VISIBLE AFTER INTERVAL '10 seconds' RETURNING _receipt"),
+				sqlStep("EMIT INTO tev (type, payload) VALUES ('tafter', X'') VISIBLE AFTER 10s RETURNING _receipt"),
 			)).GetResults()
 			ofAcme := receiptOf(t, tres[0]).GetStringValue()
 			checkFailure(t, "Extend of a scheduled receipt of a tenant without a tenant",
@@ -1002,7 +1002,7 @@ func TestSIGTERMEndsTheStreamsOfConsume(t *testing.T) {
 }
 
 // A Consumer has at most 10,000 events of one shard in delivery or waiting
-// for a redelivery, also with a max_inflight of 10,000: a further event waits
+// for a redelivery, also with a max_delivering of 10,000: a further event waits
 // without an error until one settles. A redelivery takes no new place, so a
 // NAK at the limit still comes again. The Consumer has the longest
 // ack_wait, so no delivery of the test goes back to waiting while the
@@ -1011,7 +1011,7 @@ func TestAConsumerHasAtMostTenThousandEventsInProcessOnAShard(t *testing.T) {
 	parallel(t)
 	runScenario(t, consumeScenario(AllConfigs(), func(t *testing.T, cl *client) {
 		const limit = 10_000
-		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs WITH (ack_wait = '1 hour', max_inflight = 10000)"), sqlStep("CREATE TABLE ids (id INT64, PRIMARY KEY (id))"))
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs SET ack_wait = 1h, max_delivering = 10000"), sqlStep("CREATE TABLE ids (id INT64, PRIMARY KEY (id))"))
 		var sql strings.Builder
 		sql.WriteString("INSERT INTO ids (id) VALUES ")
 		for i := range limit + 1 {
@@ -1228,13 +1228,13 @@ func TestConsumeSubscribeResultHandshakeAndNoCatalogVersionHeader(t *testing.T) 
 			sqlStep(createTKString),
 			sqlStep("CREATE SCHEMA s"),
 			sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"),
-			sqlStep("CREATE CONSUMER work ON jobs WITH (max_deliver = 1)"),
+			sqlStep("CREATE CONSUMER work ON jobs SET max_deliver = 1"),
 			sqlStep("CREATE STREAM s.jobs (type Nullable(STRING), payload Nullable(BYTES))"),
-			sqlStep("CREATE CONSUMER s.work ON s.jobs WITH (max_deliver = 7)"),
-			sqlStep("CREATE QUEUE q (type Nullable(STRING), payload Nullable(BYTES)) WITH (max_deliver = 1000)"),
-			sqlStep("CREATE SCHEDULE tick WITH (cron = '* * * * *', max_deliver = 5)"),
+			sqlStep("CREATE CONSUMER s.work ON s.jobs SET max_deliver = 7"),
+			sqlStep("CREATE QUEUE q (type Nullable(STRING), payload Nullable(BYTES)) SET max_deliver = 1000"),
+			sqlStep("CREATE SCHEDULE tick SET cron = '* * * * *', max_deliver = 5"),
 			sqlStep("CREATE STREAM tjobs "+tenantEvents),
-			sqlStep("CREATE CONSUMER tw ON tjobs WITH (max_deliver = 12)"),
+			sqlStep("CREATE CONSUMER tw ON tjobs SET max_deliver = 12"),
 		)
 		for _, tc := range []struct {
 			target     string
@@ -1314,16 +1314,16 @@ func TestConsumeSubscribeResultHandshakeAndNoCatalogVersionHeader(t *testing.T) 
 }
 
 // DeliveredMessage.max_deliver reflects online ALTER {CONSUMER|QUEUE|SCHEDULE}
-// SET (max_deliver = ...) across initial delivery, NAK, ack_wait timeout,
+// SET max_deliver = ... across initial delivery, NAK, ack_wait timeout,
 // DEFER, and reconnect.
 func TestConsumePropagatesPerDeliveryMaxDeliverAcrossAlter(t *testing.T) {
 	parallel(t)
 	runScenario(t, consumeClockScenario(func(t *testing.T, cl *client, adv func(time.Duration) time.Time) {
 		cl.execDDL(t,
 			sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"),
-			sqlStep("CREATE CONSUMER w ON jobs WITH (ack_wait = '10 seconds', retry_delay_min = '1 second', max_deliver = 1000)"),
-			sqlStep("CREATE QUEUE q (type Nullable(STRING), payload Nullable(BYTES)) WITH (ack_wait = '10 seconds', retry_delay_min = '1 second', max_deliver = 10)"),
-			sqlStep("CREATE SCHEDULE tick WITH (cron = '* * * * *', ack_wait = '10 seconds', retry_delay_min = '1 second', max_deliver = 20)"),
+			sqlStep("CREATE CONSUMER w ON jobs SET ack_wait = 10s, retry_delay_min = 1s, max_deliver = 1000"),
+			sqlStep("CREATE QUEUE q (type Nullable(STRING), payload Nullable(BYTES)) SET ack_wait = 10s, retry_delay_min = 1s, max_deliver = 10"),
+			sqlStep("CREATE SCHEDULE tick SET cron = '* * * * *', ack_wait = 10s, retry_delay_min = 1s, max_deliver = 20"),
 		)
 
 		// Consumer: 1000 -> NAK -> 5 -> timeout -> DEFER -> 1 (reconnect).
@@ -1337,13 +1337,13 @@ func TestConsumePropagatesPerDeliveryMaxDeliverAcrossAlter(t *testing.T) {
 		if m1.GetMaxDeliver() != 1000 || m1.GetDeliverCount() != 1 {
 			t.Fatalf("consumer m1 = max_deliver:%d deliver_count:%d, want 1000/1", m1.GetMaxDeliver(), m1.GetDeliverCount())
 		}
-		cl.execDDL(t, sqlStep("ALTER CONSUMER w SET (max_deliver = 5)"))
+		cl.execDDL(t, sqlStep("ALTER CONSUMER w SET max_deliver = 5"))
 		cl.settleOK(t, nakAction(m1.GetReceipt(), durationpb.New(0), "retry"))
 		m2 := cs.next(t)
 		if m2.GetMaxDeliver() != 5 || m2.GetDeliverCount() != 2 {
 			t.Fatalf("consumer m2 after NAK = max_deliver:%d deliver_count:%d, want 5/2", m2.GetMaxDeliver(), m2.GetDeliverCount())
 		}
-		cl.execDDL(t, sqlStep("ALTER CONSUMER w SET (max_deliver = 4)"))
+		cl.execDDL(t, sqlStep("ALTER CONSUMER w SET max_deliver = 4"))
 		adv(10 * time.Second)
 		cs.quiet(t)
 		adv(2500 * time.Millisecond)
@@ -1351,15 +1351,15 @@ func TestConsumePropagatesPerDeliveryMaxDeliverAcrossAlter(t *testing.T) {
 		if m3.GetMaxDeliver() != 4 || m3.GetDeliverCount() != 3 {
 			t.Fatalf("consumer m3 after timeout = max_deliver:%d deliver_count:%d, want 4/3", m3.GetMaxDeliver(), m3.GetDeliverCount())
 		}
-		cl.execDDL(t, sqlStep("ALTER CONSUMER w SET (max_deliver = 6)"))
-		cl.batch(t, sqlStep("DEFER ON w $p1 DELAY INTERVAL '0 seconds'", stringValue(m3.GetReceipt())))
+		cl.execDDL(t, sqlStep("ALTER CONSUMER w SET max_deliver = 6"))
+		cl.batch(t, sqlStep("DEFER ON w $p1 DELAY 0s", stringValue(m3.GetReceipt())))
 		m4 := cs.next(t)
 		if m4.GetMaxDeliver() != 6 || m4.GetDeferCount() != 1 {
 			t.Fatalf("consumer m4 after DEFER = max_deliver:%d defer_count:%d, want 6/1", m4.GetMaxDeliver(), m4.GetDeferCount())
 		}
 		cl.settleOK(t, ackAction(m4.GetReceipt()))
 		cs.close(t)
-		cl.execDDL(t, sqlStep("ALTER CONSUMER w SET (max_deliver = 1)"))
+		cl.execDDL(t, sqlStep("ALTER CONSUMER w SET max_deliver = 1"))
 		cs2 := cl.consume(t, "w")
 		if sub := cs2.awaitSubscribed(t); sub.GetMaxDeliver() != 1 {
 			t.Fatalf("consumer reconnect SubscribeResult.max_deliver = %d, want 1", sub.GetMaxDeliver())
@@ -1381,7 +1381,7 @@ func TestConsumePropagatesPerDeliveryMaxDeliverAcrossAlter(t *testing.T) {
 		if qm1.GetMaxDeliver() != 10 {
 			t.Fatalf("queue m1 max_deliver = %d, want 10", qm1.GetMaxDeliver())
 		}
-		cl.execDDL(t, sqlStep("ALTER QUEUE q SET (max_deliver = 3)"))
+		cl.execDDL(t, sqlStep("ALTER QUEUE q SET max_deliver = 3"))
 		cl.settleOK(t, nakAction(qm1.GetReceipt(), durationpb.New(0), "retry"))
 		if qm2 := qs.next(t); qm2.GetMaxDeliver() != 3 || qm2.GetDeliverCount() != 2 {
 			t.Fatalf("queue m2 = max_deliver:%d deliver_count:%d, want 3/2", qm2.GetMaxDeliver(), qm2.GetDeliverCount())
@@ -1398,7 +1398,7 @@ func TestConsumePropagatesPerDeliveryMaxDeliverAcrossAlter(t *testing.T) {
 		if sm1.GetMaxDeliver() != 20 {
 			t.Fatalf("schedule m1 max_deliver = %d, want 20", sm1.GetMaxDeliver())
 		}
-		cl.execDDL(t, sqlStep("ALTER SCHEDULE tick SET (max_deliver = 2)"))
+		cl.execDDL(t, sqlStep("ALTER SCHEDULE tick SET max_deliver = 2"))
 		cl.settleOK(t, nakAction(sm1.GetReceipt(), durationpb.New(0), "retry"))
 		if sm2 := ss.next(t); sm2.GetMaxDeliver() != 2 || sm2.GetDeliverCount() != 2 {
 			t.Fatalf("schedule m2 = max_deliver:%d deliver_count:%d, want 2/2", sm2.GetMaxDeliver(), sm2.GetDeliverCount())
@@ -1424,7 +1424,7 @@ func TestConsumeDetachesWithExactObjectTypeOnDropAndQueueRename(t *testing.T) {
 				sqlStep("CREATE QUEUE q (type Nullable(STRING), payload Nullable(BYTES))"),
 				sqlStep("CREATE QUEUE qd (type Nullable(STRING), payload Nullable(BYTES))"),
 				sqlStep("CREATE QUEUE r (type Nullable(STRING), payload Nullable(BYTES))"),
-				sqlStep("CREATE SCHEDULE tick WITH (cron = '* * * * *')"),
+				sqlStep("CREATE SCHEDULE tick SET cron = '* * * * *'"),
 			)
 
 			// Exact objectType on DROP across Consumer, Queue, and Schedule.

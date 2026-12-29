@@ -82,7 +82,7 @@ func TestEmitAsyncChecksItsTargetAndItsClauses(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, append(slices.Clone(asyncTargets), sqlStep("CREATE TABLE tab (id INT64, PRIMARY KEY (id))"), sqlStep("CREATE SCHEDULE sch WITH (cron = '0 * * * *')"))...)
+			cl.execDDL(t, append(slices.Clone(asyncTargets), sqlStep("CREATE TABLE tab (id INT64, PRIMARY KEY (id))"), sqlStep("CREATE SCHEDULE sch SET cron = '0 * * * *'"))...)
 			invalid := map[string]string{}
 			withStream := func(kv ...string) map[string]string {
 				m := map[string]string{"objectType": "STREAM", "objectName": "public.shop_events"}
@@ -104,9 +104,9 @@ func TestEmitAsyncChecksItsTargetAndItsClauses(t *testing.T) {
 				{"acme", "EMIT ASYNC INTO shop_events (ws, n) VALUES ('', 1)", connect.CodeInvalidArgument, "INVALID_VALUE", invalid},
 				{"acme", "EMIT ASYNC INTO shop_events (ws, n) VALUES ('beta', NULL)", connect.CodeFailedPrecondition, "NOT_NULL_VIOLATION", withStream("column", "n")},
 				{"acme", "EMIT ASYNC INTO shop_events (ws, n) VALUES ('beta', -1)", connect.CodeFailedPrecondition, "CHECK_VIOLATION", withStream("constraint", "n_ok")},
-				{"acme", "EMIT ASYNC INTO global_events (n) VALUES (1) VISIBLE AFTER INTERVAL '1 hour'", connect.CodeInvalidArgument, "INVALID_REQUEST", invalid},
+				{"acme", "EMIT ASYNC INTO global_events (n) VALUES (1) VISIBLE AFTER 1h", connect.CodeInvalidArgument, "INVALID_REQUEST", invalid},
 				{"acme", "EMIT ASYNC INTO global_events (n) VALUES (1) VISIBLE AT TIMESTAMP '2099-01-01 00:00:00'", connect.CodeInvalidArgument, "INVALID_REQUEST", invalid},
-				{"acme", "EMIT ASYNC INTO global_events (n) VALUES (1) VISIBLE AFTER INTERVAL '1 hour' NAMED 'x' ON CONFLICT IGNORE", connect.CodeInvalidArgument, "INVALID_REQUEST", invalid},
+				{"acme", "EMIT ASYNC INTO global_events (n) VALUES (1) VISIBLE AFTER 1h NAMED 'x' ON CONFLICT IGNORE", connect.CodeInvalidArgument, "INVALID_REQUEST", invalid},
 				{"acme", "EMIT ASYNC INTO global_events (n) VALUES (1) RETURNING _seq", connect.CodeInvalidArgument, "INVALID_REQUEST", invalid},
 				{"acme", "EMIT ASYNC INTO global_events (n) VALUES (1) RETURNING _visible_at", connect.CodeInvalidArgument, "INVALID_REQUEST", invalid},
 				{"acme", "EMIT ASYNC INTO global_events (n) VALUES (1) RETURNING _receipt", connect.CodeInvalidArgument, "INVALID_REQUEST", invalid},

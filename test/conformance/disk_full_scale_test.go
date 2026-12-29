@@ -330,7 +330,7 @@ func TestDiskFullScaleRangeEraseAndClientRecovery24h(t *testing.T) {
 		sqlStep("CREATE STREAM s_drop (body STRING)"),
 		sqlStep("CREATE QUEUE q_drop (body STRING)"),
 		sqlStep("CREATE STREAM s_keep (body STRING)"),
-		sqlStep("CREATE STREAM s_dlq (ws tk_string, body STRING) TENANT KEY (ws) WITH (max_age = '10 minutes')"),
+		sqlStep("CREATE STREAM s_dlq (ws tk_string, body STRING) TENANT KEY (ws) SET max_age = 10m"),
 		sqlStep("CREATE CONSUMER c_dlq ON s_dlq"),
 		sqlStep("CREATE STREAM s_outbox (ws tk_string, body STRING) TENANT KEY (ws)"),
 	)

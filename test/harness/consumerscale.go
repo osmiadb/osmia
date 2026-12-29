@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -171,12 +172,17 @@ func (m ConsumerMemory) String() string {
 		scaleActiveTenants, active[0], ConsumerScaleFactor*scaleActiveTenants, active[1], m.Heaps)
 }
 
-// ConsumerDisk is what MeasureConsumerDisk measured: the bytes of the files
-// of the data directory after each round, and the number of the segments of
-// the Stream layer that the node compacted.
+// ConsumerDisk is what MeasureConsumerDisk measured: after each round, the
+// total bytes of the files under the data directory, the bytes of all files
+// whose names do not end in ".manifest", and the bytes of all files whose
+// names end in ".manifest", together with the number of segments of the
+// Stream layer that the node compacted. Bytes[i] equals
+// DataBytes[i] + ManifestBytes[i].
 type ConsumerDisk struct {
-	Bytes     []int64
-	Compacted uint64
+	Bytes         []int64
+	DataBytes     []int64
+	ManifestBytes []int64
+	Compacted     uint64
 }
 
 // scaleClock is a clock whose time moves only when a measure moves it, and
@@ -547,20 +553,23 @@ func MeasureConsumerDiskWithFlushes(ctx context.Context, dir string, flushAt fun
 			}
 		}
 		s.runFor(2 * time.Second)
-		n, err := dirBytes(dir)
+		total, data, manifest, err := dirDiskBytes(dir)
 		if err != nil {
 			return ConsumerDisk{}, err
 		}
-		d.Bytes = append(d.Bytes, n)
+		d.Bytes = append(d.Bytes, total)
+		d.DataBytes = append(d.DataBytes, data)
+		d.ManifestBytes = append(d.ManifestBytes, manifest)
 	}
 	d.Compacted = testport.SceneCount(check.SceneStreamSegmentCompacted) - compacted
 	return d, nil
 }
 
-// dirBytes returns the bytes of the files under dir.
-func dirBytes(dir string) (int64, error) {
-	var n int64
-	err := filepath.WalkDir(dir, func(_ string, e fs.DirEntry, err error) error {
+// dirDiskBytes returns the total bytes, the bytes of non-manifest files, and
+// the bytes of files whose names end in ".manifest" under dir. total equals
+// data + manifest.
+func dirDiskBytes(dir string) (total, data, manifest int64, err error) {
+	err = filepath.WalkDir(dir, func(_ string, e fs.DirEntry, err error) error {
 		if err != nil || e.IsDir() {
 			return err
 		}
@@ -571,8 +580,15 @@ func dirBytes(dir string) (int64, error) {
 			}
 			return err
 		}
-		n += info.Size()
+		if strings.HasSuffix(e.Name(), ".manifest") {
+			manifest += info.Size()
+		} else {
+			data += info.Size()
+		}
 		return nil
 	})
-	return n, err
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	return data + manifest, data, manifest, nil
 }

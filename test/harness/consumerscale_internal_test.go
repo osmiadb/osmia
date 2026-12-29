@@ -55,13 +55,13 @@ func TestAScaleNodeRunsNoBackgroundWorkWhileTimePasses(t *testing.T) {
 			}
 		})
 		defer kv.SetStepHook(nil)
-		before, err := dirBytes(dir)
+		before, _, _, err := dirDiskBytes(dir)
 		if err != nil {
 			t.Fatal(err)
 		}
 		<-clock.NewElapsedTimer(time.Hour).C()
 		synctest.Wait()
-		after, err := dirBytes(dir)
+		after, _, _, err := dirDiskBytes(dir)
 		if err != nil {
 			t.Fatal(err)
 		}

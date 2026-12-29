@@ -246,6 +246,7 @@ type consumeConn struct {
 	reader       *testworkers.Calls
 	mu           sync.Mutex
 	got          []*osmiav1.DeliveredMessage
+	subscribed   bool
 	ended        bool
 	clientClosed bool
 	term         consumeTerm
@@ -341,6 +342,9 @@ func startConsumeConn(stream consumeStream, consumer, oneTenant string, n int, c
 				if onSub != nil {
 					onSub(r.Subscribed)
 				}
+				c.mu.Lock()
+				c.subscribed = true
+				c.mu.Unlock()
 			case *osmiav1.ConsumeResponse_Message:
 				if !sawSub {
 					return failFrame("received DeliveredMessage before SubscribeResult")
@@ -379,6 +383,29 @@ func (c *consumeConn) take() (msg *osmiav1.DeliveredMessage, ok, ended bool) {
 		return msg, true, false
 	}
 	return nil, false, c.ended
+}
+
+// subscribeState reports whether SubscribeResult has arrived (after onSub
+// returned) and whether the stream has ended.
+func (c *consumeConn) subscribeState() (subscribed, ended bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.subscribed, c.ended
+}
+
+// termErr returns the terminal receive error recorded by the reader, if any.
+func (c *consumeConn) termErr() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	switch te := c.term.(type) {
+	case consumeFrameError:
+		return te.err
+	case consumeRemoteError:
+		return te.err
+	case consumeLocalError:
+		return te.err
+	}
+	return nil
 }
 
 // close ends the stream from the client, waits for its reader, and returns
@@ -683,6 +710,29 @@ func (cw *consumerWorker) awaitDelivery(wait time.Duration) deliveryWait {
 	}
 }
 
+// awaitSubscribed waits up to wait for SubscribeResult on the stream of cw.
+// It returns nil once onSub has returned and SubscribeResult is recorded.
+func (cw *consumerWorker) awaitSubscribed(ctx context.Context, wait time.Duration) error {
+	deadline := clock.Real{}.Now().Add(wait)
+	for {
+		subscribed, ended := cw.conn.subscribeState()
+		switch {
+		case subscribed:
+			return nil
+		case ended:
+			if err := cw.conn.termErr(); err != nil {
+				return fmt.Errorf("consume on %s ended before SubscribeResult: %w", cw.consumer, err)
+			}
+			return fmt.Errorf("consume on %s ended before SubscribeResult", cw.consumer)
+		case ctx.Err() != nil:
+			return ctx.Err()
+		case clock.Real{}.Now().After(deadline):
+			return fmt.Errorf("consume on %s timed out waiting for SubscribeResult", cw.consumer)
+		}
+		<-clock.NewTimer(clock.Real{}, consumerPoll).C()
+	}
+}
+
 // deadlineOf returns when the ack_wait of the delivery msg passes on the
 // clock of the worker.
 func deadlineOf(msg *osmiav1.DeliveredMessage) time.Time {
@@ -871,11 +921,13 @@ var LimitProbeSceneNames = []string{
 // The probes of the limits. probePad is the length of the payload of an
 // event of the probes that fills a limit: two such events of a tenant pass
 // the max_size_per_tenant of 1 MiB of ev_qcap and ev_scap, and three of
-// three tenants their max_size of 1536 KiB, and probeWait is the longest
-// wait for a delivery of a probe.
+// three tenants their max_size of 1536 KiB, probeWait is the longest wait
+// for a delivery of a probe, and subscribeHandshakeWait is the longest wait
+// for SubscribeResult before delivery timing starts.
 const (
-	probePad  = 540 << 10
-	probeWait = 3 * time.Second
+	probePad               = 540 << 10
+	probeWait              = 3 * time.Second
+	subscribeHandshakeWait = 15 * time.Second
 )
 
 // publicName returns the name of the object name of the namespace public

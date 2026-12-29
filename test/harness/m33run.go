@@ -365,6 +365,9 @@ func takeM33LightDeliveries(
 			marks = append(marks, consumeMark{invoke: invMark, done: doneMark})
 		}
 	}()
+	if err := cw.awaitSubscribed(ctx, subscribeHandshakeWait); err != nil {
+		return nil, nil, err
+	}
 	out := make([]workload.CompletedDelivery, 0, want)
 	// Drain at most a few stale NAK/DEFER deliveries from an earlier life on
 	// another tenant before failing with a clear timeout.

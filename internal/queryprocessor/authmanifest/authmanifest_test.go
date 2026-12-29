@@ -915,10 +915,9 @@ func TestPlanSyncCyclesAdminAndOrdering(t *testing.T) {
 	if !slices.Contains(stmts, wantNewTok) {
 		t.Fatalf("missing canonical CREATE TOKEN:\nwant: %s\ngot:\n%s", wantNewTok, joined)
 	}
-	if !slices.ContainsFunc(stmts, func(s string) bool {
-		return strings.HasPrefix(s, `ALTER TOKEN "`) && strings.Contains(s, ` SET sha256 = '`)
-	}) {
-		t.Fatalf("missing canonical parenthesless token parking ALTER:\n%s", joined)
+	wantParkTok := `ALTER TOKEN "a" SET sha256 = '` + sha256Of("osmia-auth-sync-park-token:1") + `'`
+	if !slices.Contains(stmts, wantParkTok) {
+		t.Fatalf("missing canonical parenthesless token parking ALTER:\nwant: %s\ngot:\n%s", wantParkTok, joined)
 	}
 	if !slices.ContainsFunc(stmts, func(s string) bool {
 		return strings.HasPrefix(s, `ALTER TOKEN ISSUER "`) && strings.Contains(s, ` SET audience = 'osmia-auth-sync-park-aud:`)

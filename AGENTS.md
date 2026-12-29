@@ -52,7 +52,7 @@ The three principles below shape the code. Each one gives its reason.
 2. Give each piece of state one owning package.
    * Put new state, a mutex, a background loop, a lifecycle, or a key codec in the package of its domain. When one parent alone uses it, put it in `<parent>/internal/<name>`.
    * Do not add such state to a hub package, such as `internal/node` or `internal/adjudicator`. A hub package connects other packages.
-   * Keep the `MayUse` list of each component narrow.
+   * Respect the layer order, horizontal engine isolation, and named boundary prohibitions enforced by `tools/archcheck`.
    * Do not add a package or a type that only passes calls on and hides no state.
    * Write the invariants of a package in its package documentation.
    * Why: behind a narrow boundary, a reader checks an invariant in one package. In a hub, many places change the state, so no one place can check it. A pass-through adds a name to learn and hides nothing.

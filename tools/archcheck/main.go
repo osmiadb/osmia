@@ -2,78 +2,84 @@
 // module, enforces exhaustive defs-table dispatch, interface assertion rules,
 // and teardown error handling, and rejects banned suppression directives.
 //
-// Under internal/, each package has a rule of its exact path, and a package
-// without one is a finding. A directory that only groups packages, such as
-// internal/environment, holds no Go files, so it needs no rule. A package
-// belongs to one of these tiers:
+// Under internal/, every non-test-only package outside internal/gen/ belongs to
+// one of these tiers:
 //
 //   - test-only helpers: packages under internal/testkit/ (except
 //     internal/testkit/testport) and packages whose directory name ends in
 //     "test". Only test files and other test-only helpers import them. A
-//     helper is test code of the package of its parent directory, and the
-//     helpers under internal/testkit/ are test code of a platform package. An
-//     import of a helper outside internal/testkit/ is an import of the package
-//     whose test code it is.
+//     helper outside internal/testkit/ is test code of the package of its
+//     parent directory, and a helper under internal/testkit/ is test code of a
+//     platform package.
 //   - generated definitions: packages under internal/gen/. They import no other
 //     internal package, except the exact imports that genImports lists.
 //   - leaf foundation packages (Leaf): errors, cron expressions, time zones,
-//     version, the tokens that clients make, the kinds of disk errors, the
-//     generic heap, the values that may be missing, the release of a pin,
-//     the cursor of a range of keys, and the domain ID types. They import only
-//     other leaf packages and internal/gen/.
+//     version, client fence tokens, disk error kinds, the generic heap,
+//     optional values, pin release handles, key-range cursors, and domain ID
+//     types. They import only other leaf packages and internal/gen/.
 //   - platform foundation packages (Platform): logs, metrics, background
 //     execution, the clock, the file system, the memory limit, and the test
 //     ports. They import only foundation packages and internal/gen/.
-//   - components: packages with an explicit list of the components they may
-//     import (MayUse).
+//   - components: all other packages under internal/, classified automatically
+//     by their first path element (root) in defaultRules.Roots. An unclassified
+//     root is a finding.
 //
-// Component rules are partitioned across seven subsystem rule files
-// (rules_queryprocessor.go, rules_sql.go, rules_storage.go, rules_journal.go,
-// rules_node.go, rules_adjudicator_server.go, rules_harness.go) and merged
-// into defaultRules.Components without duplicate keys.
-//
-// The first element of the path of a component is its root, and the root
-// gives the kind of the component. The kinds rank from the bottom up:
+// The roots rank from the bottom up:
 //
 //	format < boundary < engine < wiring < entry
 //
 // The byte formats (format) are at the bottom. The values that cross the
-// responsibilities (commitrequest) are the boundary. The four responsibilities
-// (queryprocessor, adjudicator, journal, storage) are the engines. The node
-// and the process (node, process) wire the engines together. The server and
-// the command line (server, cli) are the entries. Each entry of MayUse and
-// MayTestUse obeys three rules. It never names a component of a higher kind,
-// so the tests of a component that is not an entry never import an entry. In
-// MayUse, an engine names another engine only under its own root. It names a
-// private package only from under the parent of that package. A component
-// imports the foundation packages and internal/gen/, except that a format
-// component imports no platform package.
+// responsibilities (commithistory, commitrequest, keyrange) are the boundary.
+// The four responsibilities (queryprocessor, adjudicator, journal, storage) are
+// the engines. The wiring packages (node, backup, delivery, outbox, process)
+// connect the engines. The server and the command line (server, cli) are the
+// entries.
 //
-// A package <parent>/internal, or a package under it, is private to <parent>,
-// as Go makes it. When <parent> is not a root, it is a component of its own.
-// A private package is a component of its own path. It takes its kind from its
-// root, takes nothing of the MayUse of its parent, and never lists its parent
-// in MayUse. So a component splits its code into private packages, each with a
-// rule of its own, without a new root.
+// Component imports obey these direct layer rules:
 //
-// The test files of a package of internal/ may import what the package may
-// import, the test-only helpers, and the components that the MayTestUse of
-// its component lists, such as a white-box test that runs the component with
-// other components.
+//   - No component imports a component of a higher kind in production or test
+//     files.
+//   - Format components import no platform foundation package.
+//   - In production code, an engine imports no engine of a different root.
+//     White-box engine tests and test-only helpers may import sibling engines,
+//     never wiring or entry packages.
+//   - In production code, no package under <parent>/internal/... imports
+//     <parent>, so private subtrees cannot cycle back into their owner.
+//     Public subpackages such as server/boot -> server and format/keyspace/* ->
+//     format/keyspace, and external white-box tests under <parent>/internal/...,
+//     remain allowed.
 //
-// Outside internal/, archcheck checks cmd/, cmd/osmia-sdk-testserver,
+// topology.go additionally enforces named direct and transitive boundary
+// prohibitions over the live package graph of each build:
+//
+//   - Production code of internal/storage/kv and its subpackages (excluding
+//     test-only helpers) never transitively reaches internal/format/** except
+//     the leaf package internal/format/ids.
+//   - internal/server and its subpackages outside internal/server/boot never
+//     transitively reach internal/storage/**, and no package under
+//     internal/server/** (including internal/server/boot) directly imports
+//     internal/storage/**.
+//   - Direct imports of internal/queryprocessor/auth/internalcap are restricted
+//     to exact internal/queryprocessor and internal/server in production code,
+//     and additionally exact internal/delivery, internal/node, and test/harness
+//     in test code (including non-testdata files under test/** and test-only
+//     helpers under internal/).
+//   - test/harness/archive/**, test/harness/check/**, test/harness/sqlmodel/**,
+//     and test/harness/workload/** (including their test files and transitively
+//     imported packages) never reach forbiddenLiveServer.
+//   - test/harness/workload/** (including its test files) never transitively
+//     reaches internal/storage/**.
+//   - internal/cli and its subpackages (including their test files) never
+//     transitively reach the exact root package internal/queryprocessor.
+//
+// Outside internal/, suites.go checks cmd/, cmd/osmia-sdk-testserver,
 // test/conformance, test/sdkcontract, test/querygen, test/rangegen,
-// test/boundary, test/harness/archive, test/harness/history, test/harness/sqlmodel,
-// test/harness/workload, and test/harness/check via rules_harness.go.
+// test/boundary, test/harness/archive, test/harness/history,
+// test/harness/sqlmodel, test/harness/workload, and test/harness/check via
+// positive allowlists and forbiddenLiveServer.
 //
 // directives.go scans Go comments under cmd/, internal/, tools/, and test/
 // (skipping testdata directories) and rejects banned suppression directives.
-//
-// topology.go proves transitively that no component or test-only helper
-// permitted for test/harness/check, test/harness/sqlmodel, or
-// test/harness/workload reaches a forbidden live-server component, that
-// storage/kv cannot reach format, and that workload-allowed components cannot
-// reach storage/.
 //
 // defstables.go enforces exhaustive table dispatch for table- and kernel-backed
 // token types under internal/gen/defs/: it rejects switches over those tokens
@@ -109,7 +115,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"os/exec"
 	"path"
@@ -154,55 +159,13 @@ func (k Kind) String() string {
 	return fmt.Sprintf("Kind(%d)", int(k))
 }
 
-// Component defines the dependency boundary of one package under internal/.
-// The package imports foundation packages, internal/gen/..., and the
-// components in MayUse. Its test files also import the test-only helpers and
-// the components in MayTestUse, such as a white-box test that runs the
-// component with other components.
-type Component struct {
-	MayUse     []string
-	MayTestUse []string
-}
-
-// Rules holds the architectural classification and allowed component edges.
-// Each entry of Leaf, Platform, and Components is the exact path of one
-// package under internal/.
+// Rules holds the layer classification of internal/ packages.
+// Roots maps each component root directory name to its layer Kind.
+// Each entry of Leaf and Platform is the exact path of one package under internal/.
 type Rules struct {
-	Roots      map[string]Kind
-	Leaf       []string
-	Platform   []string
-	Components map[string]Component
-}
-
-type componentSet struct {
-	name       string
-	components map[string]Component
-}
-
-var defaultComponentSets = []componentSet{
-	{name: "queryprocessor", components: queryprocessorComponents},
-	{name: "sql", components: sqlComponents},
-	{name: "storage", components: storageComponents},
-	{name: "journal", components: journalComponents},
-	{name: "node", components: nodeComponents},
-	{name: "adjudicator_server", components: adjudicatorServerComponents},
-}
-
-func mergeComponentSets(sets []componentSet) (map[string]Component, []string) {
-	merged := map[string]Component{}
-	owners := map[string]string{}
-	var dups []string
-	for _, s := range sets {
-		for _, k := range slices.Sorted(maps.Keys(s.components)) {
-			if prev, exists := owners[k]; exists {
-				dups = append(dups, fmt.Sprintf("component %q is registered in both %s and %s", k, prev, s.name))
-				continue
-			}
-			owners[k] = s.name
-			merged[k] = s.components[k]
-		}
-	}
-	return merged, dups
+	Roots    map[string]Kind
+	Leaf     []string
+	Platform []string
 }
 
 // genImports are the packages of internal/ outside internal/gen that a
@@ -213,51 +176,47 @@ var genImports = map[string][]string{
 	"gen/defs/events": {"dberr"},
 }
 
-var defaultRules = func() Rules {
-	comps, _ := mergeComponentSets(defaultComponentSets)
-	return Rules{
-		Roots: map[string]Kind{
-			"format":         Format,
-			"commithistory":  Boundary,
-			"commitrequest":  Boundary,
-			"keyrange":       Boundary,
-			"queryprocessor": Engine,
-			"adjudicator":    Engine,
-			"journal":        Engine,
-			"storage":        Engine,
-			"node":           Wiring,
-			"backup":         Wiring,
-			"delivery":       Wiring,
-			"outbox":         Wiring,
-			"process":        Wiring,
-			"server":         Entry,
-			"cli":            Entry,
-		},
-		Leaf: []string{
-			"closeonce",
-			"cron",
-			"cursor",
-			"dberr",
-			"environment/diskerr",
-			"fencetoken",
-			"format/ids",
-			"heapx",
-			"opt",
-			"tzdata",
-			"version",
-		},
-		Platform: []string{
-			"background",
-			"environment/clock",
-			"environment/vfs",
-			"logging",
-			"metrics",
-			"process/memlimit",
-			"testkit/testport",
-		},
-		Components: comps,
-	}
-}()
+var defaultRules = Rules{
+	Roots: map[string]Kind{
+		"format":         Format,
+		"commithistory":  Boundary,
+		"commitrequest":  Boundary,
+		"keyrange":       Boundary,
+		"queryprocessor": Engine,
+		"adjudicator":    Engine,
+		"journal":        Engine,
+		"storage":        Engine,
+		"node":           Wiring,
+		"backup":         Wiring,
+		"delivery":       Wiring,
+		"outbox":         Wiring,
+		"process":        Wiring,
+		"server":         Entry,
+		"cli":            Entry,
+	},
+	Leaf: []string{
+		"closeonce",
+		"cron",
+		"cursor",
+		"dberr",
+		"environment/diskerr",
+		"fencetoken",
+		"format/ids",
+		"heapx",
+		"opt",
+		"tzdata",
+		"version",
+	},
+	Platform: []string{
+		"background",
+		"environment/clock",
+		"environment/vfs",
+		"logging",
+		"metrics",
+		"process/memlimit",
+		"testkit/testport",
+	},
+}
 
 func main() {
 	if len(os.Args) > 1 {
@@ -273,13 +232,10 @@ func main() {
 }
 
 func run(w io.Writer) (int, error) {
-	if _, dups := mergeComponentSets(defaultComponentSets); len(dups) > 0 {
-		return 0, fmt.Errorf("duplicate component rules: %s", strings.Join(dups, "; "))
-	}
 	if err := validateRules(defaultRules); err != nil {
 		return 0, fmt.Errorf("invalid architecture rules: %w", err)
 	}
-	findings := checkRuleInvariants(defaultRules)
+	var findings []string
 	for _, tag := range tags {
 		pkgs, err := list(".", tag)
 		if err != nil {
@@ -362,15 +318,12 @@ func root(rel string) string {
 // privateParent returns the directory that holds the last internal element
 // of the path rel: Go lets only the packages under it import rel.
 func privateParent(rel string) (string, bool) {
-	i := strings.LastIndex(rel+"/", "/internal/")
-	if i < 0 {
-		return "", false
-	}
-	return rel[:i], true
+	p, _, ok := strings.CutLast(rel+"/", "/internal/")
+	return p, ok
 }
 
-// edgeErr returns why the component a may not list the component b in MayUse,
-// or in MayTestUse when test is true, or nil when it may.
+// edgeErr returns why component a may not import component b (in test code
+// when test is true), or nil when the layer rules permit it.
 func edgeErr(r Rules, a, b string, test bool) error {
 	ka, kb := r.Roots[root(a)], r.Roots[root(b)]
 	switch {
@@ -387,8 +340,8 @@ func edgeErr(r Rules, a, b string, test bool) error {
 	return nil
 }
 
-// validateRules checks that r is internally consistent, that each edge obeys
-// edgeErr, and that MayUse forms a directed acyclic graph.
+// validateRules checks that r has valid root entries and disjoint, valid Leaf
+// and Platform paths.
 func validateRules(r Rules) error {
 	for name, k := range r.Roots {
 		if name == "" || strings.Contains(name, "/") || k < Format || k > Entry {
@@ -396,7 +349,7 @@ func validateRules(r Rules) error {
 		}
 	}
 	seen := map[string]bool{}
-	for _, p := range slices.Concat(r.Leaf, r.Platform, slices.Sorted(maps.Keys(r.Components))) {
+	for _, p := range slices.Concat(r.Leaf, r.Platform) {
 		switch {
 		case p == "":
 			return errors.New("the rules contain an empty path")
@@ -406,73 +359,6 @@ func validateRules(r Rules) error {
 			return fmt.Errorf("rule %q overlaps gen or test-only packages", p)
 		}
 		seen[p] = true
-	}
-
-	compNames := slices.Sorted(maps.Keys(r.Components))
-	for _, name := range compNames {
-		if _, ok := r.Roots[root(name)]; !ok {
-			return fmt.Errorf("component %q has the unclassified root %q", name, root(name))
-		}
-		if p, ok := privateParent(name); ok && p != root(name) {
-			if _, ok := r.Components[p]; !ok {
-				return fmt.Errorf("component %q is private to internal/%s, which is no component", name, p)
-			}
-		}
-		comp := r.Components[name]
-		for i, list := range [][]string{comp.MayUse, comp.MayTestUse} {
-			field := []string{"MayUse", "MayTestUse"}[i]
-			for j, target := range list {
-				switch {
-				case target == name:
-					return fmt.Errorf("component %q lists itself in %s", name, field)
-				case slices.Contains(list[:j], target):
-					return fmt.Errorf("component %q lists %q twice in %s", name, target, field)
-				case i == 1 && slices.Contains(comp.MayUse, target):
-					return fmt.Errorf("component %q lists %q in both MayUse and MayTestUse", name, target)
-				}
-				if _, ok := r.Components[target]; !ok {
-					return fmt.Errorf("component %q %s references unknown component %q", name, field, target)
-				}
-				if err := edgeErr(r, name, target, i == 1); err != nil {
-					return fmt.Errorf("component %q %s: %w", name, field, err)
-				}
-			}
-		}
-	}
-
-	const (
-		unvisited = 0
-		visiting  = 1
-		visited   = 2
-	)
-	state := make(map[string]int, len(compNames))
-	var stack []string
-	var visit func(string) error
-	visit = func(n string) error {
-		state[n] = visiting
-		stack = append(stack, n)
-		for _, next := range r.Components[n].MayUse {
-			switch state[next] {
-			case visiting:
-				i := slices.Index(stack, next)
-				cycle := append(slices.Clone(stack[i:]), next)
-				return fmt.Errorf("component MayUse cycle: %s", strings.Join(cycle, " -> "))
-			case unvisited:
-				if err := visit(next); err != nil {
-					return err
-				}
-			}
-		}
-		stack = stack[:len(stack)-1]
-		state[n] = visited
-		return nil
-	}
-	for _, name := range compNames {
-		if state[name] == unvisited {
-			if err := visit(name); err != nil {
-				return err
-			}
-		}
 	}
 	return nil
 }
@@ -559,7 +445,7 @@ func ownerOf(r Rules, rel string) owner {
 	case slices.Contains(r.Platform, rel):
 		return owner{tier: Platform}
 	}
-	if _, ok := r.Components[rel]; ok {
+	if _, ok := r.Roots[root(rel)]; ok {
 		return owner{tier: Comp, comp: rel}
 	}
 	return owner{}
@@ -586,9 +472,10 @@ func imported(rel string) string {
 	return rel
 }
 
-// check returns a finding for each package under internal/ without a rule,
-// each forbidden import across internal/ boundaries, and each forbidden import
-// of cmd/... and of the suites under test/.
+// check returns a finding for each unclassified package under internal/, each
+// forbidden direct import across internal/ layer boundaries, each forbidden
+// import of cmd/... and suites under test/, and each violation of the named
+// direct and transitive prohibitions checked by topology.go.
 func check(r Rules, pkgs []Package) []string {
 	var findings []string
 	for _, p := range pkgs {
@@ -638,7 +525,7 @@ func check(r Rules, pkgs []Package) []string {
 			}
 		}
 	}
-	return findings
+	return append(findings, checkTopology(pkgs)...)
 }
 
 // checkPackage returns the findings of the package internal/<from>.
@@ -721,17 +608,10 @@ func importErr(r Rules, o owner, to string, test bool) string {
 		return ""
 	case Comp:
 	}
-	comp := r.Components[o.comp]
-	if t.comp == o.comp || slices.Contains(comp.MayUse, t.comp) || test && slices.Contains(comp.MayTestUse, t.comp) {
-		return ""
-	}
 	if err := edgeErr(r, o.comp, t.comp, test); err != nil {
 		return err.Error()
 	}
-	if test {
-		return fmt.Sprintf("component %s lists %s in neither MayUse nor MayTestUse", o.comp, t.comp)
-	}
-	return fmt.Sprintf("component %s does not list %s in MayUse", o.comp, t.comp)
+	return ""
 }
 
 func checkSuiteImports(p Package, allowed func(string) bool, policy string) []string {

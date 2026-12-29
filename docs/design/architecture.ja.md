@@ -417,7 +417,7 @@ Go の型検査では防げない誤りを抑えるため、静的解析で次�
 * `internal/storage` と `internal/format` で、UUID の生成（`uuid.New*`）を禁止する（`forbidigo`）。生成はリーダーの前処理で行う。
 * `internal/storage`、`internal/format`（およびそれらが推移的に呼ぶ内部パッケージ）で、`map` の巡回順に依存する処理、決定論オプションのない Protobuf・`encoding/json/v2` の直列化、goroutine の起動、`select`、GC タイミング依存（`runtime.SetFinalizer`・`runtime.AddCleanup`・`weak.Make`）、ポインタアドレス（`reflect.Value.Pointer`・`UnsafeAddr`）や `runtime.NumGoroutine` の参照、乱数および非決定論的なインターフェース束縛を禁止し、`internal/storage`（`internal/storage/statemachine` を除く）と `internal/background` 以外での `//detcheck:allow` も禁止する。`map` を巡回するときは、キーを並べ替えてから巡回する。これらは実行ごとに結果が変わり、`golangci-lint` の既存の検査では防げないため、自作の analyzer（[`tools/detcheck`](../../tools/detcheck)）で検査する。
 * エラーとログを組み立てる呼び出し（`dberr.New`、`dberr.Field`、`logging` の `Debug`、生成した `event` の関数）で、`message` を定数に限り、引数を定数と整数・浮動小数点数・真偽値の型に限る（自作の analyzer [`tools/msgcheck`](../../tools/msgcheck)）。データの値が入らないことを、テストが通らない経路も含めて確かめるためである（[エラーとログに書かないもの](errors-and-logs.ja.md#エラーとログに書かないもの)）。名前など書いてよい値を渡す場所には、理由を添えた印（`//msgcheck:allow`）を付ける。
-* パッケージ間の依存境界、禁止ディレクティブ、定義テーブル網羅、インターフェース型アサーション規則、終了処理のエラー保持規則、および外部モジュールの許可リストは、それぞれ [`tools/archcheck`](../../tools/archcheck) と [`tools/depcheck`](../../tools/depcheck) の Go コードと単体テストを正本として強制する（[ディレクトリ構成](#ディレクトリ構成)）。
+* パッケージ間の層順序・エンジン分離・直接／推移的な依存禁止・スイート許可リスト、禁止ディレクティブ、定義テーブル網羅、インターフェース型アサーション規則、終了処理のエラー保持規則、および外部モジュールの許可リストは、それぞれ [`tools/archcheck`](../../tools/archcheck) と [`tools/depcheck`](../../tools/depcheck) の Go コードと単体テストを正本として強制する（[ディレクトリ構成](#ディレクトリ構成)）。
 
 ### 主要な部品
 
@@ -577,9 +577,9 @@ osmia/
   * `internal/journal/commitlog/internal/`（`logstate`、`reclaim`、`segindex`、`walformat`）および `internal/storage/kv/internal/`・`internal/storage/internal/`・`internal/format/keyspace/internal/` も同様に永続化内部状態を非公開サブパッケージに閉じ込める。
   * `test/harness/check/` は共通の読み取り索引と収集器を `checkcore` に、トランザクションモデルとドメイン別検査を `txmodel`、`consumercheck`、`ddlcheck`、`fencecheck`、`idempotency`、`outboxcheck`、`probecheck`、`schedulecheck`、`sharedcheck`、`streamcheck`、`tablecheck` のサブオラクルに分離する。
 * `format` は、別の版のバイナリが読む、または書いたバイト列の定義をまとめる。WAL のエントリ（`format/logentry`）、KV Store のキー（`format/keyspace`）、列投影（`format/colpart`）、シャード配置表（`format/shardmap`）である。`format` の下を変えるときは、互換性を確かめる。なお `format/ids` は永続バイト列ではなく、パッケージをまたぐ ID・版・単位の Go 型を収める（[`tools/archcheck`](../../tools/archcheck) の Leaf 層）。
-* [`tools/archcheck`](../../tools/archcheck) が強制する各規則（[技術選定](#実装言語と最初の公式-sdk)）は、文書とコードの両方に一覧を持たず、[`tools/archcheck`](../../tools/archcheck) の型付きルールと単体テストを正本として通常のビルドと `osmiatest` のビルドの両方で検査する。
-  * [責務と、その境界](#責務とその境界)で定めた 4 つの責務（Query Processor、Adjudicator、Journal、Storage）は互いのパッケージを参照せず、境界の値（`commitrequest`、`format`）だけを介して `node` が結び付ける。永続バイト列を定める `format` はどの責務にも `commitrequest` にも依存せず、キーと値を不透明なバイト列として扱う `storage/kv` は `format` に依存しない。
-  * `internal/testkit`（`testkit/testport` を除く）および末尾が `test` の補助パッケージはテスト専用とし、製品コードからの参照を禁じる。またブラックボックス検証である `test/conformance` と Journal 境界検証である `test/boundary` についても、`internal/` への参照範囲を `tools/archcheck` で制限する。
+* [`tools/archcheck`](../../tools/archcheck) が強制する各規則（[技術選定](#実装言語と最初の公式-sdk)）は、文書とコードの両方に一覧を持たず、パッケージごとの許可リストではなく、実際の依存グラフに対する層順序（`format < boundary < engine < wiring < entry`）、`<parent>/internal` から `<parent>` への製品依存禁止、エンジン間水平分離、名前付きの直接／推移的禁止規則、およびコマンド／テストスイートの許可リストを正本として通常のビルドと `osmiatest` のビルドの両方で検査する。
+  * [責務と、その境界](#責務とその境界)で定めた 4 つの責務（Query Processor、Adjudicator、Journal、Storage）は製品コードで互いのパッケージを参照せず、境界の値（`commitrequest`、`format`）だけを介して `node` が結び付ける。永続バイト列を定める `format` はどの責務にも `commitrequest` にも `Platform` にも依存せず、キーと値を不透明なバイト列として扱う `storage/kv` は製品コードで Leaf 層の `format/ids` を除く `format` に推移的にも依存しない。
+  * `internal/testkit`（`testkit/testport` を除く）および末尾が `test` の補助パッケージはテスト専用とし、製品コードからの参照を禁じる。またブラックボックス検証である `test/conformance`、Journal 境界検証である `test/boundary`、および `test/harness` の独立オラクル群についても、`internal/` への参照範囲とライブサーバー非依存を `tools/archcheck` で制限する。
 * 外部モジュールの許可リストと `CGO_ENABLED=0` の制約は、[`tools/depcheck`](../../tools/depcheck) を正本として検査する。
 
 ## 外部の部品の障害

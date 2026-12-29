@@ -25,6 +25,11 @@ type Cases[V any] struct{ A V }
 
 func (k Kind) Match[R any](c Cases[R]) R { return c.A }
 `)
+	writeTempFile(t, dir, "internal/format/colpart/colpart.go", "package colpart\n")
+	writeTempFile(t, dir, "internal/storage/kv/kv.go", `package kv
+
+import _ "`+module+`/internal/format/colpart"
+`)
 	writeTempFile(t, dir, "internal/unruled/unruled.go", `package unruled
 
 import "`+module+`/internal/gen/defs/sample"
@@ -72,9 +77,6 @@ func Assert(x any) bool {
 	}
 	t.Chdir(dir)
 
-	rules := defaultRules
-	t.Cleanup(func() { defaultRules = rules })
-	defaultRules = withEdge("storage/kv", "format/colpart", false)
 	allowlist := ifaceAssertAllowlist
 	t.Cleanup(func() { ifaceAssertAllowlist = allowlist })
 	ifaceAssertAllowlist = []ifaceAssertAllowEntry{{file: "internal/gone/gone.go", src: "any", dst: "Gone", why: "no file has it"}}
@@ -86,7 +88,7 @@ func Assert(x any) bool {
 	}
 	findings := strings.Split(out.String(), "\n")
 	for _, want := range []string{
-		"storage/kv reaches format/colpart",                    // checkRuleInvariants
+		"storage/kv reaches internal/format/colpart",           // checkTopology
 		"internal/unruled has no architecture rule",            // check
 		"internal/unruledrelease has no architecture rule",     // check, release build
 		"internal/unruledtagged has no architecture rule",      // check, osmiatest build
@@ -104,25 +106,36 @@ func Assert(x any) bool {
 	}
 }
 
+func TestRunReturnsExitCode3OnNamedTopologyViolation(t *testing.T) {
+	dir := t.TempDir()
+	writeTempFile(t, dir, "go.mod", "module "+module+"\n\ngo 1.27\n")
+	writeTempFile(t, dir, "internal/queryprocessor/qp.go", "package queryprocessor\n")
+	writeTempFile(t, dir, "internal/cli/cli.go", `package cli
+
+import _ "`+module+`/internal/queryprocessor"
+`)
+	for _, root := range directiveRoots {
+		writeTempFile(t, dir, root+"/empty/empty.go", "package empty\n")
+	}
+	t.Chdir(dir)
+
+	var out strings.Builder
+	code, err := run(&out)
+	if err != nil || code != 3 {
+		t.Fatalf("run = %d, %v, want 3, nil; output:\n%s", code, err, out.String())
+	}
+	if !strings.Contains(out.String(), "internal/cli reaches internal/queryprocessor") {
+		t.Errorf("run output misses cli violation:\n%s", out.String())
+	}
+}
+
 func TestRunRejectsInvalidRules(t *testing.T) {
-	t.Run("duplicate component", func(t *testing.T) {
-		sets := defaultComponentSets
-		t.Cleanup(func() { defaultComponentSets = sets })
-		defaultComponentSets = append(slices.Clone(sets), sets[0])
+	rules := defaultRules
+	t.Cleanup(func() { defaultRules = rules })
+	defaultRules.Leaf = append(slices.Clone(rules.Leaf), rules.Leaf[0])
 
-		_, err := run(&strings.Builder{})
-		if err == nil || !strings.Contains(err.Error(), "duplicate component rules") {
-			t.Errorf("run error = %v, want duplicate component rules", err)
-		}
-	})
-	t.Run("invalid rules", func(t *testing.T) {
-		rules := defaultRules
-		t.Cleanup(func() { defaultRules = rules })
-		defaultRules = withEdge("storage/kv", "storage/kv", false)
-
-		_, err := run(&strings.Builder{})
-		if err == nil || !strings.Contains(err.Error(), "invalid architecture rules") {
-			t.Errorf("run error = %v, want invalid architecture rules", err)
-		}
-	})
+	_, err := run(&strings.Builder{})
+	if err == nil || !strings.Contains(err.Error(), "invalid architecture rules") {
+		t.Errorf("run error = %v, want invalid architecture rules", err)
+	}
 }

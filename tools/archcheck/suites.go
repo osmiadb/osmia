@@ -392,17 +392,13 @@ func boundaryAllowedInternal(to string) bool {
 	return boundaryInternal.allows(to)
 }
 
-type harnessAllowlist struct {
-	name        string
-	allowed     func(string) bool
-	testHelpers []string
-}
-
-var harnessAllowlists = []harnessAllowlist{
-	{name: "archive", allowed: archiveAllowedInternal},
-	{name: "check", allowed: checkAllowedInternal, testHelpers: testHelpersOf(checkInternal)},
-	{name: "sqlmodel", allowed: sqlmodelAllowedInternal},
-	{name: "workload", allowed: workloadAllowedInternal},
+// oracleSuites are the test/harness subtrees that must never reach any package
+// matching forbiddenLiveServer.
+var oracleSuites = []string{
+	"test/harness/archive",
+	"test/harness/check",
+	"test/harness/sqlmodel",
+	"test/harness/workload",
 }
 
 var forbiddenLiveServer = []string{

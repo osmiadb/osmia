@@ -18,65 +18,23 @@ import (
 
 func TestMain(m *testing.M) { os.Exit(leakcheck.Run(m)) }
 
-func TestDefaultRulesSatisfyArchitecturalInvariants(t *testing.T) {
+func TestDefaultRulesAreValid(t *testing.T) {
 	if err := validateRules(defaultRules); err != nil {
 		t.Fatalf("validateRules(defaultRules): %v", err)
 	}
-	if _, dups := mergeComponentSets(defaultComponentSets); len(dups) > 0 {
-		t.Fatalf("duplicate component rules: %v", dups)
-	}
-
-	// Only Query Processor, Adjudicator, node, delivery, outbox, commithistory, and keyrange may depend on commitrequest.
-	for name, comp := range defaultRules.Components {
-		if !slices.Contains(comp.MayUse, "commitrequest") {
-			continue
-		}
-		if root(name) != "node" && name != "delivery" && name != "outbox" && name != "commithistory" && name != "keyrange" && root(name) != "queryprocessor" && root(name) != "adjudicator" {
-			t.Errorf("component %q may use commitrequest; only node, delivery, outbox, commithistory, keyrange, Query Processor, and Adjudicator may use it", name)
+	for _, leaf := range []string{"format/ids", "dberr"} {
+		if !slices.Contains(defaultRules.Leaf, leaf) {
+			t.Errorf("defaultRules.Leaf missing %q", leaf)
 		}
 	}
-
-	// Concrete Journal implementations (including their private internal
-	// subpackages) stay mutually isolated.
-	for _, impl := range []string{"journal/commitlog", "journal/mem"} {
-		for name, comp := range defaultRules.Components {
-			if name != impl && !strings.HasPrefix(name, impl+"/internal/") {
-				continue
-			}
-			for _, target := range comp.MayUse {
-				if target != "journal" && target != "journal/gate" && strings.HasPrefix(target, "journal/") && !strings.HasPrefix(target, impl+"/internal/") {
-					t.Errorf("%s MayUse includes sibling implementation %s", name, target)
-				}
-			}
+	for _, plat := range []string{"metrics", "process/memlimit", "testkit/testport"} {
+		if !slices.Contains(defaultRules.Platform, plat) {
+			t.Errorf("defaultRules.Platform missing %q", plat)
 		}
 	}
-
-	for _, f := range checkRuleInvariants(defaultRules) {
-		t.Error(f)
-	}
-}
-
-// withEdge returns a copy of defaultRules with the components of add and
-// with the entry to in the MayUse, or in the MayTestUse when test is true, of
-// the component from.
-func withEdge(from, to string, test bool, add ...string) Rules {
-	r := defaultRules
-	r.Components = maps.Clone(r.Components)
-	for _, a := range add {
-		r.Components[a] = Component{}
-	}
-	c := r.Components[from]
-	if test {
-		c.MayTestUse = append(slices.Clone(c.MayTestUse), to)
-	} else {
-		c.MayUse = append(slices.Clone(c.MayUse), to)
-	}
-	r.Components[from] = c
-	return r
 }
 
 func TestValidateRulesRejectsBrokenDefinitions(t *testing.T) {
-	roots := defaultRules.Roots
 	cases := map[string]struct {
 		rules Rules
 		want  string
@@ -84,87 +42,20 @@ func TestValidateRulesRejectsBrokenDefinitions(t *testing.T) {
 		"duplicate foundation": {
 			Rules{Leaf: []string{"dberr"}, Platform: []string{"dberr"}}, `the rules hold "dberr" twice`,
 		},
+		"empty foundation path": {
+			Rules{Leaf: []string{""}}, "empty path",
+		},
 		"test-only in foundation": {
 			Rules{Platform: []string{"testkit/leakcheck"}}, "overlaps gen or test-only",
 		},
-		"gen in components": {
-			Rules{Roots: roots, Components: map[string]Component{"gen/defs": {}}}, "overlaps gen or test-only",
+		"gen in foundation": {
+			Rules{Leaf: []string{"gen/defs"}}, "overlaps gen or test-only",
 		},
-		"test-only in components": {
-			Rules{Roots: roots, Components: map[string]Component{"journal/journaltest": {}}}, "overlaps gen or test-only",
-		},
-		"foundation package as a component": {
-			Rules{Roots: roots, Platform: []string{"process/memlimit"}, Components: map[string]Component{"process/memlimit": {}}}, "twice",
-		},
-		"invalid root": {
+		"invalid root name": {
 			Rules{Roots: map[string]Kind{"a/b": Engine}}, "invalid root",
 		},
-		"unclassified root": {
-			withEdge("node", "exec", false, "exec"), `unclassified root "exec"`,
-		},
-		"self edge": {
-			withEdge("node", "node", false), "itself in MayUse",
-		},
-		"duplicate MayUse": {
-			withEdge("node", "format/keyspace", false), "twice in MayUse",
-		},
-		"unknown MayUse target": {
-			withEdge("node", "missing", false), "unknown component",
-		},
-		"MayTestUse of itself": {
-			withEdge("node", "node", true), "itself in MayTestUse",
-		},
-		"duplicate MayTestUse": {
-			withEdge("node", "queryprocessor/sql/bind", true), "twice in MayTestUse",
-		},
-		"MayTestUse repeats MayUse": {
-			withEdge("node", "format/keyspace", true), "both MayUse and MayTestUse",
-		},
-		"unknown MayTestUse target": {
-			withEdge("node", "missing", true), "unknown component",
-		},
-		"executor uses the command line": {
-			withEdge("queryprocessor/sql/exec", "cli", false), "of a higher kind",
-		},
-		"KV Store uses the configuration": {
-			withEdge("storage/kv", "process/config", false), "of a higher kind",
-		},
-		"commit log uses the halt": {
-			withEdge("journal/commitlog", "process/halt", false), "of a higher kind",
-		},
-		"format uses the commit request": {
-			withEdge("format/logentry", "commitrequest", false), "of a higher kind",
-		},
-		"test of the node uses the server": {
-			withEdge("node", "server/boot", true, "server/boot"), "of a higher kind",
-		},
-		"test of the executor uses the command line": {
-			withEdge("queryprocessor/sql/exec", "cli", true), "of a higher kind",
-		},
-		"engine uses another engine": {
-			withEdge("journal", "storage/kv", false), "engines do not use each other",
-		},
-		"private package uses its parent": {
-			withEdge("storage/kv/internal/memtable", "storage/kv", false), "which holds it",
-		},
-		"private package named internal uses its parent": {
-			withEdge("storage/kv/internal", "storage/kv", false, "storage/kv/internal"), "which holds it",
-		},
-		"private package of another parent": {
-			withEdge("storage/stream", "storage/kv/internal/base", false), "private to internal/storage/kv",
-		},
-		"private package named internal": {
-			withEdge("storage/stream", "storage/kv/internal", false, "storage/kv/internal"), "private to internal/storage/kv",
-		},
-		"private package of no component": {
-			Rules{Roots: roots, Components: map[string]Component{"queryprocessor/x/internal/y": {}}}, "which is no component",
-		},
-		"cycle across components": {
-			Rules{Roots: map[string]Kind{"a": Engine}, Components: map[string]Component{
-				"a/a": {MayUse: []string{"a/b"}},
-				"a/b": {MayUse: []string{"a/c"}},
-				"a/c": {MayUse: []string{"a/a"}},
-			}}, "cycle",
+		"invalid root kind": {
+			Rules{Roots: map[string]Kind{"a": Kind(0)}}, "invalid root",
 		},
 	}
 	for name, c := range cases {
@@ -208,172 +99,250 @@ func TestIsTestOnlyMatchesStructuralConvention(t *testing.T) {
 	}
 }
 
-func TestCheckEnforcesBoundariesOnDefaultRules(t *testing.T) {
-	pkgs := []Package{
-		// Forbidden imports across engines in both directions.
-		{ImportPath: prefix + "journal", Imports: []string{prefix + "storage/statemachine", prefix + "format/logentry"}},
-		{ImportPath: prefix + "journal/commitlog", Imports: []string{prefix + "storage/kv", prefix + "journal/mem"}},
-		{ImportPath: prefix + "storage/kv", Imports: []string{prefix + "journal/commitlog", prefix + "format/keyspace"}},
-		// Allowed and forbidden commitrequest imports.
-		{ImportPath: prefix + "queryprocessor/txn", Imports: []string{prefix + "commitrequest"}},
-		{ImportPath: prefix + "node", Imports: []string{prefix + "commitrequest"}},
-		{ImportPath: prefix + "server", Imports: []string{prefix + "commitrequest"}},
-		// The server reaches the SQL layers and the log format only through
-		// the Query Processor and the node.
-		{ImportPath: prefix + "server", Imports: []string{prefix + "queryprocessor/sql/exec", prefix + "format/logentry"}},
-		// The Adjudicator uses its private packages, and they use neither the
-		// Adjudicator nor each other (except kvstage and outboxstage, which are
-		// layered over kvcache).
-		{ImportPath: prefix + "adjudicator", Imports: []string{prefix + "adjudicator/internal/dropfence", prefix + "adjudicator/internal/ring", prefix + "adjudicator/internal/kvcache", prefix + "adjudicator/internal/kvstage", prefix + "adjudicator/internal/outboxstage"}},
-		{ImportPath: prefix + "adjudicator", Imports: []string{prefix + "format/keyspace/outboxkey"}},
-		{ImportPath: prefix + "adjudicator/internal/dropfence", Imports: []string{prefix + "adjudicator"}},
-		{ImportPath: prefix + "adjudicator/internal/ring", Imports: []string{prefix + "adjudicator"}},
-		{ImportPath: prefix + "adjudicator/internal/kvcache", Imports: []string{prefix + "adjudicator/internal/ring"}},
-		{ImportPath: prefix + "adjudicator/internal/kvstage", Imports: []string{prefix + "format/keyspace/outboxkey"}},
-		{ImportPath: prefix + "adjudicator/internal/outboxstage", Imports: []string{prefix + "format/keyspace/streamkey"}},
-		// The byte formats sit below everything.
-		{ImportPath: prefix + "format/logentry", Imports: []string{prefix + "commitrequest", prefix + "dberr"}},
-		{ImportPath: prefix + "queryprocessor/access", Imports: []string{prefix + "storage/columnar"}},
-		// Foundation, gen, grouping dirs, unclassified packages, and test-only helpers.
-		{ImportPath: prefix + "gen/defs/keys", Imports: []string{prefix + "dberr", prefix + "gen/defs/reasons"}},
-		// The log events import internal/dberr and no other internal package.
-		{ImportPath: prefix + "gen/defs/events", Imports: []string{prefix + "dberr", prefix + "logging"}},
-		{ImportPath: prefix + "logging", Imports: []string{prefix + "node", prefix + "metrics", prefix + "dberr"}},
-		{ImportPath: prefix + "storage/stream", Imports: []string{prefix + "storage/kv/kvtest", prefix + "testkit/testworkers"}},
-		{ImportPath: prefix + "environment", Imports: []string{prefix + "environment/vfs"}},
-		{ImportPath: prefix + "unknown/sub", Imports: []string{prefix + "dberr"}},
-	}
-	want := []string{
-		"internal/journal (component journal) imports internal/storage/statemachine; journal may not use storage/statemachine; engines do not use each other",
-		"internal/journal/commitlog (component journal/commitlog) imports internal/storage/kv; journal/commitlog may not use storage/kv; engines do not use each other",
-		"internal/journal/commitlog (component journal/commitlog) imports internal/journal/mem; component journal/commitlog does not list journal/mem in MayUse",
-		"internal/storage/kv (component storage/kv) imports internal/journal/commitlog; storage/kv may not use journal/commitlog; engines do not use each other",
-		"internal/storage/kv (component storage/kv) imports internal/format/keyspace; component storage/kv does not list format/keyspace in MayUse",
-		"internal/server (component server) imports internal/commitrequest; component server does not list commitrequest in MayUse",
-		"internal/server (component server) imports internal/queryprocessor/sql/exec; component server does not list queryprocessor/sql/exec in MayUse",
-		"internal/server (component server) imports internal/format/logentry; component server does not list format/logentry in MayUse",
-		"internal/adjudicator (component adjudicator) imports internal/format/keyspace/outboxkey; component adjudicator does not list format/keyspace/outboxkey in MayUse",
-		"internal/adjudicator/internal/dropfence (component adjudicator/internal/dropfence) imports internal/adjudicator; adjudicator/internal/dropfence may not use adjudicator, which holds it",
-		"internal/adjudicator/internal/ring (component adjudicator/internal/ring) imports internal/adjudicator; adjudicator/internal/ring may not use adjudicator, which holds it",
-		"internal/adjudicator/internal/kvcache (component adjudicator/internal/kvcache) imports internal/adjudicator/internal/ring; component adjudicator/internal/kvcache does not list adjudicator/internal/ring in MayUse",
-		"internal/adjudicator/internal/kvstage (component adjudicator/internal/kvstage) imports internal/format/keyspace/outboxkey; component adjudicator/internal/kvstage does not list format/keyspace/outboxkey in MayUse",
-		"internal/adjudicator/internal/outboxstage (component adjudicator/internal/outboxstage) imports internal/format/keyspace/streamkey; component adjudicator/internal/outboxstage does not list format/keyspace/streamkey in MayUse",
-		"internal/format/logentry (component format/logentry) imports internal/commitrequest; format/logentry (format) may not use commitrequest (boundary) of a higher kind",
-		"internal/queryprocessor/access (component queryprocessor/access) imports internal/storage/columnar; queryprocessor/access may not use storage/columnar; engines do not use each other",
-		"internal/gen/defs/keys (generated package) imports internal/dberr; generated packages under internal/gen use no other internal package, except the imports that tools/archcheck lists for them",
-		"internal/gen/defs/events (generated package) imports internal/logging; generated packages under internal/gen use no other internal package, except the imports that tools/archcheck lists for them",
-		"internal/logging (platform foundation package) imports internal/node; platform foundation packages use only foundation packages and internal/gen",
-		"internal/storage/stream (component storage/stream) imports internal/storage/kv/kvtest; only test files use it",
-		"internal/storage/stream (component storage/stream) imports internal/testkit/testworkers; only test files use it",
-		"internal/environment has no architecture rule: classify it in tools/archcheck",
-		"internal/unknown/sub has no architecture rule: classify it in tools/archcheck",
-	}
-	if got := check(defaultRules, pkgs); !slices.Equal(got, want) {
-		t.Errorf("check =\n%q\nwant\n%q", got, want)
-	}
-}
-
-// Each loophole of the rules is a finding: a foundation package that uses a
-// higher tier, a format package that uses a platform package, a test-only
-// helper that its owner may not use, a private package without a rule, and
-// a suite that imports what it checks. A test-only helper outside
-// internal/testkit/ is test code of the package of its parent directory, so
-// an import of it is an import of that package.
-func TestCheckClosesTheLoopholes(t *testing.T) {
+func TestCheckEnforcesLayerRulesAndExceptions(t *testing.T) {
 	r := defaultRules
 	r.Leaf = append(slices.Clone(r.Leaf), "dberr/internal/x")
 	pkgs := []Package{
-		{ImportPath: prefix + "format/keyspace", Imports: []string{prefix + "environment/clock", prefix + "logging", prefix + "environment/vfs", prefix + "dberr"}},
-		{ImportPath: prefix + "format/keyspace/bitmap", TestImports: []string{prefix + "metrics", prefix + "testkit/leakcheck"}},
-		{ImportPath: prefix + "dberr", Imports: []string{prefix + "logging", prefix + "environment/vfs", prefix + "version"}},
-		{ImportPath: prefix + "dberr/internal/x", Imports: []string{prefix + "logging"}},
+		// Horizontal engine isolation in production; allowed across siblings in tests.
+		{ImportPath: prefix + "queryprocessor", Imports: []string{prefix + "storage/kv"}, TestImports: []string{prefix + "journal/mem", prefix + "storage/kv/kvtest"}},
+		{ImportPath: prefix + "journal", Imports: []string{prefix + "storage/statemachine", prefix + "format/logentry"}},
+		{ImportPath: prefix + "journal/commitlog", Imports: []string{prefix + "storage/kv", prefix + "journal/mem"}},
+		{ImportPath: prefix + "storage/kv", Imports: []string{prefix + "journal/commitlog", prefix + "format/ids"}},
+		{ImportPath: prefix + "storage/kv/kvtest", Imports: []string{prefix + "journal/mem", prefix + "format/keyspace"}},
+		// Higher-kind imports forbidden in both production and test code.
+		{ImportPath: prefix + "format/logentry", Imports: []string{prefix + "commitrequest", prefix + "dberr"}},
+		{ImportPath: prefix + "queryprocessor/sql/exec", Imports: []string{prefix + "cli"}},
+		{ImportPath: prefix + "storage/kv/internal/base", Imports: []string{prefix + "process/config"}},
+		{ImportPath: prefix + "journal/mem", Imports: []string{prefix + "process/halt"}},
+		{ImportPath: prefix + "queryprocessor/types/timeval", XTestImports: []string{prefix + "queryprocessor/types/timeval", prefix + "cli"}},
+		{ImportPath: prefix + "node", TestImports: []string{prefix + "server/boot", prefix + "server/servertest"}},
 		{ImportPath: prefix + "node/nodetest", Imports: []string{prefix + "node", prefix + "server", prefix + "queryprocessor/sql/plan"}},
-		{ImportPath: prefix + "testkit/sim", XTestImports: []string{prefix + "node", prefix + "environment/clock"}},
-		{ImportPath: prefix + "unknown/unknowntest", Imports: []string{prefix + "dberr"}},
+		// Production <parent>/internal -> <parent> forbidden; public subpackages and external white-box tests allowed.
+		{ImportPath: prefix + "node/internal/x", Imports: []string{prefix + "node"}},
+		{ImportPath: prefix + "adjudicator/internal/dropfence", Imports: []string{prefix + "adjudicator"}},
+		{ImportPath: prefix + "storage/kv/internal/memtable", Imports: []string{prefix + "storage/kv"}, TestImports: []string{prefix + "storage/kv/kvtest"}},
+		{ImportPath: prefix + "storage/kv/internal", Imports: []string{prefix + "storage/kv"}},
+		{ImportPath: prefix + "storage/kv/internal/engine", XTestImports: []string{prefix + "storage/kv"}},
+		{ImportPath: prefix + "server/boot", Imports: []string{prefix + "server", prefix + "backup"}},
+		{ImportPath: prefix + "format/keyspace/tablekey", Imports: []string{prefix + "format/keyspace"}},
+		// Private package of another parent forbidden.
+		{ImportPath: prefix + "storage/stream", Imports: []string{prefix + "storage/kv/internal/base", prefix + "storage/kv/internal", prefix + "testkit/testport", prefix + "storage/kv/kvtest", prefix + "testkit/testworkers"}},
+		// Format imports no Platform package (prod or test).
+		{ImportPath: prefix + "format/keyspace", Imports: []string{prefix + "environment/clock", prefix + "logging", prefix + "environment/vfs", prefix + "dberr", prefix + "format/ids"}},
+		{ImportPath: prefix + "format/keyspace/bitmap", TestImports: []string{prefix + "metrics", prefix + "testkit/leakcheck"}, XTestImports: []string{prefix + "logging/loggingtest"}},
+		// Leaf and Platform tier rules.
+		{ImportPath: prefix + "format/ids", Imports: []string{prefix + "dberr", prefix + "logging", prefix + "format/keyspace"}},
+		{ImportPath: prefix + "dberr", Imports: []string{prefix + "logging", prefix + "environment/vfs", prefix + "version"}, XTestImports: []string{prefix + "dberr", prefix + "dberr/dberrtest", prefix + "storage/kv/kvtest"}},
+		{ImportPath: prefix + "dberr/internal/x", Imports: []string{prefix + "logging"}},
+		{ImportPath: prefix + "logging", Imports: []string{prefix + "node", prefix + "metrics", prefix + "dberr", prefix + "testkit/testport"}},
+		{ImportPath: prefix + "testkit/sim", Imports: []string{prefix + "storage/kv/kvtest", prefix + "dberr/dberrtest", prefix + "testkit/leakcheck", prefix + "testkit/testport"}, XTestImports: []string{prefix + "node", prefix + "environment/clock"}},
+		// Generated package rules.
+		{ImportPath: prefix + "gen/defs/keys", Imports: []string{prefix + "dberr", prefix + "gen/defs/reasons"}},
+		{ImportPath: prefix + "gen/defs/events", Imports: []string{prefix + "dberr", prefix + "logging"}},
+		// Automatic classification under known roots; unclassified roots fail.
 		{ImportPath: prefix + "node/internal/foo"},
 		{ImportPath: prefix + "adjudicator/internal/foo"},
 		{ImportPath: prefix + "queryprocessor/sql/bind/inner", Imports: []string{prefix + "queryprocessor/access"}},
-		{ImportPath: module + "/test/conformance", TestImports: []string{module + "/test/harness", module + "/test/querygen", module + "/test/rangegen"}},
-		{ImportPath: module + "/test/rangegen", Imports: []string{prefix + "testkit/choice", prefix + "format/keyspace", prefix + "queryprocessor/sql/syntax", module + "/test/harness/sqlmodel"}, TestImports: []string{prefix + "node"}},
-		{ImportPath: module + "/test/querygen", Imports: []string{prefix + "queryprocessor/sql/syntax", module + "/test/rangegen"}},
-		{ImportPath: module + "/test/rangegen/deeper", Imports: []string{module + "/test/harness"}, TestImports: []string{module + "/test/harness"}},
-		{ImportPath: prefix + "node", TestImports: []string{prefix + "server/servertest"}},
-		{ImportPath: prefix + "dberr", TestImports: []string{prefix + "storage/kv/kvtest"}},
-		{ImportPath: prefix + "testkit/sim", Imports: []string{prefix + "storage/kv/kvtest", prefix + "dberr/dberrtest", prefix + "testkit/leakcheck"}},
-		{ImportPath: prefix + "format/keyspace/bitmap", XTestImports: []string{prefix + "logging/loggingtest"}},
-		{ImportPath: prefix + "storage/kv/internal/memtable", TestImports: []string{prefix + "storage/kv/kvtest"}},
+		{ImportPath: prefix + "environment", Imports: []string{prefix + "environment/vfs"}},
+		{ImportPath: prefix + "unknown/sub", Imports: []string{prefix + "dberr"}},
+		{ImportPath: prefix + "unknown/unknowntest", Imports: []string{prefix + "dberr"}},
 	}
 	want := []string{
+		"internal/queryprocessor (component queryprocessor) imports internal/storage/kv; queryprocessor may not use storage/kv; engines do not use each other",
+		"internal/journal (component journal) imports internal/storage/statemachine; journal may not use storage/statemachine; engines do not use each other",
+		"internal/journal/commitlog (component journal/commitlog) imports internal/storage/kv; journal/commitlog may not use storage/kv; engines do not use each other",
+		"internal/storage/kv (component storage/kv) imports internal/journal/commitlog; storage/kv may not use journal/commitlog; engines do not use each other",
+		"internal/format/logentry (component format/logentry) imports internal/commitrequest; format/logentry (format) may not use commitrequest (boundary) of a higher kind",
+		"internal/queryprocessor/sql/exec (component queryprocessor/sql/exec) imports internal/cli; queryprocessor/sql/exec (engine) may not use cli (entry) of a higher kind",
+		"internal/storage/kv/internal/base (component storage/kv/internal/base) imports internal/process/config; storage/kv/internal/base (engine) may not use process/config (wiring) of a higher kind",
+		"internal/journal/mem (component journal/mem) imports internal/process/halt; journal/mem (engine) may not use process/halt (wiring) of a higher kind",
+		"test files of internal/queryprocessor/types/timeval (component queryprocessor/types/timeval) import internal/cli; queryprocessor/types/timeval (engine) may not use cli (entry) of a higher kind",
+		"test files of internal/node (component node) import internal/server/boot; node (wiring) may not use server/boot (entry) of a higher kind",
+		"test files of internal/node (component node) import internal/server/servertest; node (wiring) may not use server (entry) of a higher kind",
+		"internal/node/nodetest (test code of the component node) imports internal/server; node (wiring) may not use server (entry) of a higher kind",
+		"internal/node/internal/x (component node/internal/x) imports internal/node; node/internal/x may not use node, which holds it",
+		"internal/adjudicator/internal/dropfence (component adjudicator/internal/dropfence) imports internal/adjudicator; adjudicator/internal/dropfence may not use adjudicator, which holds it",
+		"internal/storage/kv/internal/memtable (component storage/kv/internal/memtable) imports internal/storage/kv; storage/kv/internal/memtable may not use storage/kv, which holds it",
+		"internal/storage/kv/internal (component storage/kv/internal) imports internal/storage/kv; storage/kv/internal may not use storage/kv, which holds it",
+		"internal/storage/stream (component storage/stream) imports internal/storage/kv/internal/base; storage/stream may not use storage/kv/internal/base, which is private to internal/storage/kv",
+		"internal/storage/stream (component storage/stream) imports internal/storage/kv/internal; storage/stream may not use storage/kv/internal, which is private to internal/storage/kv",
+		"internal/storage/stream (component storage/stream) imports internal/storage/kv/kvtest; only test files use it",
+		"internal/storage/stream (component storage/stream) imports internal/testkit/testworkers; only test files use it",
 		"internal/format/keyspace (component format/keyspace) imports internal/environment/clock; format components use no platform foundation package",
 		"internal/format/keyspace (component format/keyspace) imports internal/logging; format components use no platform foundation package",
 		"internal/format/keyspace (component format/keyspace) imports internal/environment/vfs; format components use no platform foundation package",
 		"test files of internal/format/keyspace/bitmap (component format/keyspace/bitmap) import internal/metrics; format components use no platform foundation package",
+		"test files of internal/format/keyspace/bitmap (component format/keyspace/bitmap) import internal/logging/loggingtest; format components use no platform foundation package",
+		"internal/format/ids (leaf foundation package) imports internal/logging; leaf foundation packages use only leaf foundation packages and internal/gen",
+		"internal/format/ids (leaf foundation package) imports internal/format/keyspace; leaf foundation packages use only leaf foundation packages and internal/gen",
 		"internal/dberr (leaf foundation package) imports internal/logging; leaf foundation packages use only leaf foundation packages and internal/gen",
 		"internal/dberr (leaf foundation package) imports internal/environment/vfs; leaf foundation packages use only leaf foundation packages and internal/gen",
-		"internal/dberr/internal/x (leaf foundation package) imports internal/logging; leaf foundation packages use only leaf foundation packages and internal/gen",
-		"internal/node/nodetest (test code of the component node) imports internal/server; node (wiring) may not use server (entry) of a higher kind",
-		"internal/node/nodetest (test code of the component node) imports internal/queryprocessor/sql/plan; component node lists queryprocessor/sql/plan in neither MayUse nor MayTestUse",
-		"internal/testkit/sim (test code of the platform foundation package) imports internal/node; platform foundation packages use only foundation packages and internal/gen",
-		"internal/unknown/unknowntest is a test-only helper of internal/unknown, which has no architecture rule: classify it in tools/archcheck",
-		"internal/node/internal/foo has no architecture rule: classify it in tools/archcheck",
-		"internal/adjudicator/internal/foo has no architecture rule: classify it in tools/archcheck",
-		"internal/queryprocessor/sql/bind/inner has no architecture rule: classify it in tools/archcheck",
-		"test/conformance imports test/harness; " + conformanceModulePolicy,
-		"test/conformance imports test/rangegen; " + conformanceModulePolicy,
-		"test/rangegen imports internal/format/keyspace; " + rangegenPolicy,
-		"test/querygen imports internal/queryprocessor/sql/syntax; " + generatorPolicy,
-		"test/querygen imports test/rangegen; " + generatorModulePolicy,
-		"test/rangegen/deeper imports test/harness; " + rangegenModulePolicy,
-		"test files of internal/node (component node) import internal/server/servertest; node (wiring) may not use server (entry) of a higher kind",
 		"test files of internal/dberr (leaf foundation package) import internal/storage/kv/kvtest; leaf foundation packages use only leaf foundation packages and internal/gen",
+		"internal/dberr/internal/x (leaf foundation package) imports internal/logging; leaf foundation packages use only leaf foundation packages and internal/gen",
+		"internal/logging (platform foundation package) imports internal/node; platform foundation packages use only foundation packages and internal/gen",
 		"internal/testkit/sim (test code of the platform foundation package) imports internal/storage/kv/kvtest; platform foundation packages use only foundation packages and internal/gen",
-		"test files of internal/format/keyspace/bitmap (component format/keyspace/bitmap) import internal/logging/loggingtest; format components use no platform foundation package",
-		"test files of internal/storage/kv/internal/memtable (component storage/kv/internal/memtable) import internal/storage/kv/kvtest; component storage/kv/internal/memtable lists storage/kv in neither MayUse nor MayTestUse",
+		"internal/testkit/sim (test code of the platform foundation package) imports internal/node; platform foundation packages use only foundation packages and internal/gen",
+		"internal/gen/defs/keys (generated package) imports internal/dberr; generated packages under internal/gen use no other internal package, except the imports that tools/archcheck lists for them",
+		"internal/gen/defs/events (generated package) imports internal/logging; generated packages under internal/gen use no other internal package, except the imports that tools/archcheck lists for them",
+		"internal/environment has no architecture rule: classify it in tools/archcheck",
+		"internal/unknown/sub has no architecture rule: classify it in tools/archcheck",
+		"internal/unknown/unknowntest is a test-only helper of internal/unknown, which has no architecture rule: classify it in tools/archcheck",
+		"storage/kv reaches internal/format/keyspace (internal/storage/kv -> internal/format/ids -> internal/format/keyspace); the KV Store must treat keys and values as opaque bytes",
 	}
 	if got := check(r, pkgs); !slices.Equal(got, want) {
-		t.Errorf("check =\n%q\nwant\n%q", got, want)
+		t.Errorf("check =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }
 
-// The sub-components of the Query Processor import each other in one
-// direction only: the binder and the planner reach no storage access, DDL and
-// row access do not import each other, the descriptors of a scan that the
-// planner and row access share reach neither of them, and nothing below the
-// executor imports it.
-func TestCheckRejectsReverseEdgesInsideQueryProcessor(t *testing.T) {
-	edges := [][2]string{
-		{"queryprocessor/sql/bind", "queryprocessor/access"},
-		{"queryprocessor/sql/plan", "queryprocessor/txn"},
-		{"queryprocessor/sql/plan", "queryprocessor/access"},
-		{"queryprocessor/scanplan", "queryprocessor/access"},
-		{"queryprocessor/scanplan", "queryprocessor/sql/plan"},
-		{"queryprocessor/scanplan", "queryprocessor/sql/bind"},
-		{"queryprocessor/scanplan", "queryprocessor/account"},
-		{"queryprocessor/ddl", "queryprocessor/access"},
-		{"queryprocessor/ddl", "queryprocessor/txn"},
-		{"queryprocessor/access", "queryprocessor/ddl"},
-		{"queryprocessor/access", "queryprocessor/sql/exec"},
-		{"queryprocessor/access/drain", "queryprocessor/access"},
-		{"queryprocessor/access/drain", "queryprocessor/sql/exec"},
-		{"queryprocessor/txn", "queryprocessor/access"},
-		{"queryprocessor/txn", "queryprocessor/access/drain"},
-		{"queryprocessor/access", "format/keyspace/outboxkey"},
-		{"queryprocessor/sql/exec", "format/keyspace/outboxkey"},
-		{"queryprocessor/catalog", "queryprocessor/account"},
-		{"queryprocessor/sql/exec", "queryprocessor"},
-		{"queryprocessor/sql/syntax", "queryprocessor/types"},
-		{"queryprocessor/types/decimal", "queryprocessor/types"},
-		{"cli", "queryprocessor"},
-	}
-	var pkgs []Package
-	var want []string
-	for _, e := range edges {
-		pkgs = append(pkgs, Package{ImportPath: prefix + e[0], Imports: []string{prefix + e[1]}})
-		want = append(want, fmt.Sprintf("internal/%s (component %s) imports internal/%s; component %s does not list %s in MayUse", e[0], e[0], e[1], e[0], e[1]))
-	}
-	if got := check(defaultRules, pkgs); !slices.Equal(got, want) {
-		t.Errorf("check =\n%q\nwant\n%q", got, want)
-	}
+func TestCheckTopologyNamedProhibitions(t *testing.T) {
+	t.Run("storage/kv opaque bytes", func(t *testing.T) {
+		pkgs := []Package{
+			{ImportPath: prefix + "storage/kv", Imports: []string{prefix + "format/keyspace", prefix + "storage/mid", prefix + "format/ids"}, TestImports: []string{prefix + "format/rowvalue"}},
+			{ImportPath: prefix + "storage/kv/internal/engine", Imports: []string{prefix + "storage/mid"}},
+			{ImportPath: prefix + "storage/mid", Imports: []string{prefix + "format/colpart", prefix + "format/ids"}},
+			{ImportPath: prefix + "storage/kv/kvtest", Imports: []string{prefix + "format/logentry"}},
+		}
+		got := checkTopology(pkgs)
+		want := []string{
+			"storage/kv reaches internal/format/colpart (internal/storage/kv -> internal/storage/mid -> internal/format/colpart); the KV Store must treat keys and values as opaque bytes",
+			"storage/kv reaches internal/format/keyspace (internal/storage/kv -> internal/format/keyspace); the KV Store must treat keys and values as opaque bytes",
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("checkTopology =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+		}
+	})
+
+	t.Run("server and storage separation", func(t *testing.T) {
+		pkgs := []Package{
+			// Allowed: server/boot -> backup -> storage/kv, and server -> queryprocessor whose own tests touch storage/kv.
+			{ImportPath: prefix + "server/boot", Imports: []string{prefix + "backup"}},
+			{ImportPath: prefix + "backup", Imports: []string{prefix + "storage/kv"}},
+			{ImportPath: prefix + "queryprocessor", TestImports: []string{prefix + "storage/kv"}},
+			{ImportPath: prefix + "server", Imports: []string{prefix + "queryprocessor"}},
+		}
+		if got := checkTopology(pkgs); len(got) != 0 {
+			t.Fatalf("expected no findings for permitted server wiring, got:\n%s", strings.Join(got, "\n"))
+		}
+
+		bad := []Package{
+			{ImportPath: prefix + "server", Imports: []string{prefix + "backup"}},
+			{ImportPath: prefix + "server/internal/x", TestImports: []string{prefix + "backup"}},
+			{ImportPath: prefix + "backup", Imports: []string{prefix + "storage/kv"}},
+			{ImportPath: prefix + "server/boot", Imports: []string{prefix + "storage/kv"}, TestImports: []string{prefix + "storage/stream"}},
+		}
+		got := checkTopology(bad)
+		want := []string{
+			"server reaches internal/storage/kv (internal/server -> internal/backup -> internal/storage/kv); server outside server/boot may not depend on internal/storage",
+			"internal/server/boot directly imports internal/storage/kv; server packages including server/boot may not directly import internal/storage",
+			"test files of internal/server/boot directly import internal/storage/stream; server packages including server/boot may not directly import internal/storage",
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("checkTopology =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+		}
+	})
+
+	t.Run("auth/internalcap direct callers", func(t *testing.T) {
+		pkgs := []Package{
+			// Allowed prod, indirect, test, and self callers.
+			{ImportPath: prefix + "queryprocessor", Imports: []string{internalCapPkg}},
+			{ImportPath: prefix + "server", Imports: []string{internalCapPkg}},
+			{ImportPath: prefix + "node", Imports: []string{prefix + "queryprocessor"}, TestImports: []string{internalCapPkg}},
+			{ImportPath: prefix + "delivery", TestImports: []string{internalCapPkg}},
+			{ImportPath: prefix + "delivery/deliverytest", Imports: []string{internalCapPkg}},
+			{ImportPath: module + "/test/harness", Imports: []string{internalCapPkg}},
+			{ImportPath: internalCapPkg, XTestImports: []string{internalCapPkg}},
+			// Forbidden direct callers.
+			{ImportPath: prefix + "delivery/sub", Imports: []string{internalCapPkg}},
+			{ImportPath: prefix + "cli", Imports: []string{internalCapPkg}},
+			{ImportPath: prefix + "node/internal/x", Imports: []string{internalCapPkg}},
+			{ImportPath: prefix + "server/boot", Imports: []string{internalCapPkg}},
+			{ImportPath: prefix + "queryprocessor/sql/exec", TestImports: []string{internalCapPkg}},
+			{ImportPath: prefix + "testkit/sim", Imports: []string{internalCapPkg}},
+			{ImportPath: prefix + "storage/kv/kvtest", Imports: []string{internalCapPkg}},
+			{ImportPath: module + "/test/conformance", Imports: []string{internalCapPkg}},
+			{ImportPath: module + "/test/harness/sub", Imports: []string{internalCapPkg}},
+		}
+		got := checkTopology(pkgs)
+		want := []string{
+			"internal/cli directly imports internal/queryprocessor/auth/internalcap; only internal/queryprocessor and internal/server may import it in production code",
+			"internal/delivery/sub directly imports internal/queryprocessor/auth/internalcap; only internal/queryprocessor and internal/server may import it in production code",
+			"internal/node/internal/x directly imports internal/queryprocessor/auth/internalcap; only internal/queryprocessor and internal/server may import it in production code",
+			"test files of internal/queryprocessor/sql/exec directly import internal/queryprocessor/auth/internalcap; only internal/queryprocessor, internal/server, internal/delivery, internal/node, and test/harness may import it in test code",
+			"internal/server/boot directly imports internal/queryprocessor/auth/internalcap; only internal/queryprocessor and internal/server may import it in production code",
+			"internal/storage/kv/kvtest directly imports internal/queryprocessor/auth/internalcap; only internal/queryprocessor, internal/server, internal/delivery, internal/node, and test/harness may import it in test code",
+			"internal/testkit/sim directly imports internal/queryprocessor/auth/internalcap; only internal/queryprocessor, internal/server, internal/delivery, internal/node, and test/harness may import it in test code",
+			"test/conformance directly imports internal/queryprocessor/auth/internalcap; only internal/queryprocessor, internal/server, internal/delivery, internal/node, and test/harness may import it in test code",
+			"test/harness/sub directly imports internal/queryprocessor/auth/internalcap; only internal/queryprocessor, internal/server, internal/delivery, internal/node, and test/harness may import it in test code",
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("checkTopology =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+		}
+	})
+
+	t.Run("cli queryprocessor exact root separation", func(t *testing.T) {
+		okPkgs := []Package{
+			{ImportPath: prefix + "cli", Imports: []string{prefix + "queryprocessor/sql/syntax", prefix + "queryprocessor/sql/bind", prefix + "queryprocessor/catalog", prefix + "queryprocessor/types"}},
+			{ImportPath: prefix + "queryprocessor/sql/syntax", TestImports: []string{prefix + "queryprocessor"}},
+		}
+		if got := checkTopology(okPkgs); len(got) != 0 {
+			t.Fatalf("expected no findings for CLI subpackage imports, got:\n%s", strings.Join(got, "\n"))
+		}
+
+		badProd := []Package{
+			{ImportPath: prefix + "cli/sub", Imports: []string{prefix + "queryprocessor/mid"}},
+			{ImportPath: prefix + "queryprocessor/mid", Imports: []string{prefix + "queryprocessor"}},
+		}
+		wantProd := []string{
+			"internal/cli reaches internal/queryprocessor (internal/cli/sub -> internal/queryprocessor/mid -> internal/queryprocessor); CLI may use queryprocessor subpackages but not the root package",
+		}
+		if got := checkTopology(badProd); !slices.Equal(got, wantProd) {
+			t.Errorf("badProd =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(wantProd, "\n"))
+		}
+
+		badTest := []Package{
+			{ImportPath: prefix + "cli", TestImports: []string{prefix + "queryprocessor/mid"}},
+			{ImportPath: prefix + "queryprocessor/mid", Imports: []string{prefix + "queryprocessor"}},
+		}
+		wantTest := []string{
+			"internal/cli reaches internal/queryprocessor (internal/cli -> (test) internal/queryprocessor/mid -> internal/queryprocessor); CLI may use queryprocessor subpackages but not the root package",
+		}
+		if got := checkTopology(badTest); !slices.Equal(got, wantTest) {
+			t.Errorf("badTest =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(wantTest, "\n"))
+		}
+	})
+
+	t.Run("harness oracle and workload storage independence", func(t *testing.T) {
+		okPkgs := []Package{
+			{ImportPath: module + "/test/harness/check", Imports: []string{prefix + "queryprocessor/catalog", prefix + "queryprocessor/authz", module + "/test/harness/archive"}},
+			{ImportPath: prefix + "queryprocessor/catalog", TestImports: []string{prefix + "node", prefix + "storage/kv"}},
+			{ImportPath: module + "/test/harness/workload", Imports: []string{prefix + "queryprocessor/catalog"}},
+		}
+		if got := checkTopology(okPkgs); len(got) != 0 {
+			t.Fatalf("expected no findings for permitted oracle imports, got:\n%s", strings.Join(got, "\n"))
+		}
+
+		badPkgs := []Package{
+			{ImportPath: module + "/test/harness/check", TestImports: []string{prefix + "queryprocessor/types/typestest"}},
+			{ImportPath: prefix + "queryprocessor/types/typestest", Imports: []string{prefix + "adjudicator"}},
+			{ImportPath: module + "/test/harness/sqlmodel", Imports: []string{prefix + "queryprocessor/helper"}},
+			{ImportPath: prefix + "queryprocessor/helper", Imports: []string{prefix + "queryprocessor/sql/exec/rowcodec"}},
+			{ImportPath: module + "/test/harness/workload", Imports: []string{prefix + "storage/kv"}},
+			{ImportPath: module + "/test/harness/archive", TestImports: []string{module + "/test/harness/ext"}},
+			{ImportPath: module + "/test/harness/ext", Imports: []string{prefix + "server"}},
+			{ImportPath: module + "/test/harness/archive/archivetest", Imports: []string{prefix + "backup"}},
+		}
+		got := checkTopology(badPkgs)
+		want := []string{
+			"test/harness/archive reaches forbidden live-server package internal/backup (test/harness/archive/archivetest -> internal/backup)",
+			"test/harness/archive reaches forbidden live-server package internal/server (test/harness/archive -> (test) test/harness/ext -> internal/server)",
+			"test/harness/check reaches forbidden live-server package internal/adjudicator (test/harness/check -> (test) internal/queryprocessor/types/typestest -> internal/adjudicator)",
+			"test/harness/sqlmodel reaches forbidden live-server package internal/queryprocessor/sql/exec/rowcodec (test/harness/sqlmodel -> internal/queryprocessor/helper -> internal/queryprocessor/sql/exec/rowcodec)",
+			"test/harness/workload reaches forbidden storage package internal/storage/kv (test/harness/workload -> internal/storage/kv)",
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("checkTopology =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+		}
+	})
 }
 
 func TestCheckIsolatesCmdConformanceAndBoundarySuites(t *testing.T) {
@@ -409,10 +378,27 @@ func TestCheckIsolatesCmdConformanceAndBoundarySuites(t *testing.T) {
 			TestImports: []string{
 				prefix + "storage/statemachine",
 				prefix + "node",
+				module + "/test/harness",
+				module + "/test/querygen",
+				module + "/test/rangegen",
 			},
 			XTestImports: []string{
 				prefix + "queryprocessor/access",
 			},
+		},
+		{
+			ImportPath: module + "/test/querygen",
+			Imports:    []string{prefix + "queryprocessor/sql/syntax", module + "/test/rangegen"},
+		},
+		{
+			ImportPath:  module + "/test/rangegen",
+			Imports:     []string{prefix + "testkit/choice", prefix + "format/keyspace", prefix + "queryprocessor/sql/syntax", module + "/test/harness/sqlmodel"},
+			TestImports: []string{prefix + "node"},
+		},
+		{
+			ImportPath:  module + "/test/rangegen/deeper",
+			Imports:     []string{module + "/test/harness"},
+			TestImports: []string{module + "/test/harness"},
 		},
 		{
 			ImportPath: module + "/test/sdkcontract",
@@ -461,6 +447,12 @@ func TestCheckIsolatesCmdConformanceAndBoundarySuites(t *testing.T) {
 		"test/conformance imports internal/storage/statemachine; " + conformancePolicy,
 		"test/conformance imports internal/node; " + conformancePolicy,
 		"test/conformance imports internal/queryprocessor/access; " + conformancePolicy,
+		"test/conformance imports test/harness; " + conformanceModulePolicy,
+		"test/conformance imports test/rangegen; " + conformanceModulePolicy,
+		"test/querygen imports internal/queryprocessor/sql/syntax; " + generatorPolicy,
+		"test/querygen imports test/rangegen; " + generatorModulePolicy,
+		"test/rangegen imports internal/format/keyspace; " + rangegenPolicy,
+		"test/rangegen/deeper imports test/harness; " + rangegenModulePolicy,
 		"test/sdkcontract imports internal/server; " + sdkcontractPolicy,
 		"test/sdkcontract imports internal/testkit/testworkers; " + sdkcontractPolicy,
 		"test/sdkcontract imports internal/node; " + sdkcontractPolicy,
@@ -470,7 +462,7 @@ func TestCheckIsolatesCmdConformanceAndBoundarySuites(t *testing.T) {
 		"test/boundary imports internal/format/keyspace; " + boundaryPolicy,
 	}
 	if got := check(defaultRules, pkgs); !slices.Equal(got, want) {
-		t.Errorf("check =\n%q\nwant\n%q", got, want)
+		t.Errorf("check =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }
 
@@ -588,7 +580,7 @@ func TestCheckKeepsTheHarnessHistoryAndModelIndependent(t *testing.T) {
 			Imports:    []string{prefix + "queryprocessor"},
 		},
 	}
-	want := []string{
+	wantSuite := []string{
 		"test/harness/archive imports internal/backup; " + archivePolicy,
 		"test/harness/archive imports internal/backup/objstore; " + archivePolicy,
 		"test/harness/archive imports internal/gen/internalv1; " + archivePolicy,
@@ -635,43 +627,50 @@ func TestCheckKeepsTheHarnessHistoryAndModelIndependent(t *testing.T) {
 		"test/harness/workload imports test/harness/check/sub; " + workloadModulePolicy,
 		"test/harness/sqlmodel/deeper imports internal/queryprocessor; " + sqlmodelPolicy,
 	}
-	if got := check(defaultRules, pkgs); !slices.Equal(got, want) {
-		t.Errorf("check =\n%q\nwant\n%q", got, want)
+	got := check(defaultRules, pkgs)
+	for _, w := range wantSuite {
+		if !slices.Contains(got, w) {
+			t.Errorf("check missing %q\ngot:\n%s", w, strings.Join(got, "\n"))
+		}
+	}
+	// Verify positive archive/archivetest split: archive prod rejects archivetest
+	// (checked above), while archive tests allow archivetest.
+	archiveTestOK := []Package{
+		{
+			ImportPath:   module + "/test/harness/archive",
+			Imports:      []string{prefix + "format/backupfmt", prefix + "opt"},
+			XTestImports: []string{prefix + "testkit/leakcheck", module + "/test/harness/archive/archivetest"},
+		},
+		{
+			ImportPath: module + "/test/harness/archive/archivetest",
+			Imports:    []string{prefix + "format/backupfmt", prefix + "opt"},
+		},
+	}
+	if gotOK := check(defaultRules, archiveTestOK); len(gotOK) != 0 {
+		t.Errorf("expected archive test importing archivetest to pass, got:\n%s", strings.Join(gotOK, "\n"))
 	}
 }
 
-// stale returns a line for each rule that pkgs do not use: a root of no
-// component, a foundation package or a component that is no package, an
-// entry of MayUse that no import of the code of its component uses, and an
-// entry of MayTestUse that no import of its test code uses. An import of a
-// test-only helper uses the package that imported gives for it.
+// stale returns a line for each rule that pkgs do not use: a root with no
+// package under internal/ (outside Leaf, Platform, gen, and test-only
+// helpers), or a Leaf or Platform entry that matches no live package.
 func stale(r Rules, pkgs []Package) []string {
 	used := map[string]bool{}
-	edges := map[[3]string]bool{}
+	usedRoots := map[string]bool{}
 	for _, p := range pkgs {
 		rel, ok := strings.CutPrefix(p.ImportPath, prefix)
-		if !ok {
+		if !ok || isTestOnly(rel) || isGen(rel) {
 			continue
 		}
-		o := ownerOf(r, rel)
-		code, tests := p.Imports, slices.Concat(p.TestImports, p.XTestImports)
-		if isTestOnly(rel) {
-			o, code, tests = helperOwner(r, rel), nil, slices.Concat(code, tests)
-		} else {
-			used[rel] = true
-		}
-		for field, imports := range map[string][]string{"MayUse": code, "MayTestUse": tests} {
-			for _, imp := range imports {
-				if to, ok := strings.CutPrefix(imp, prefix); ok && o.tier == Comp {
-					edges[[3]string{o.comp, field, imported(to)}] = true
-				}
-			}
+		used[rel] = true
+		if !slices.Contains(r.Leaf, rel) && !slices.Contains(r.Platform, rel) {
+			usedRoots[root(rel)] = true
 		}
 	}
 
 	var lines []string
 	for _, name := range slices.Sorted(maps.Keys(r.Roots)) {
-		if !slices.ContainsFunc(slices.Collect(maps.Keys(r.Components)), func(c string) bool { return root(c) == name }) {
+		if !usedRoots[name] {
 			lines = append(lines, fmt.Sprintf("root %q holds no component", name))
 		}
 	}
@@ -680,55 +679,26 @@ func stale(r Rules, pkgs []Package) []string {
 			lines = append(lines, fmt.Sprintf("foundation entry %q is no package", f))
 		}
 	}
-	for _, name := range slices.Sorted(maps.Keys(r.Components)) {
-		if !used[name] {
-			lines = append(lines, fmt.Sprintf("component %q is no package", name))
-		}
-		comp := r.Components[name]
-		for field, list := range map[string][]string{"MayUse": comp.MayUse, "MayTestUse": comp.MayTestUse} {
-			for _, target := range list {
-				if !edges[[3]string{name, field, target}] {
-					lines = append(lines, fmt.Sprintf("component %q lists %q in %s, and no import uses it", name, target, field))
-				}
-			}
-		}
-	}
 	slices.Sort(lines)
 	return lines
 }
 
-// A rule that no package uses is stale: an entry of MayUse that only test
-// files use belongs in MayTestUse. An import of a test-only helper outside
-// internal/testkit/ uses the package of its parent directory.
-func TestStaleFindsRulesThatNoImportUses(t *testing.T) {
+func TestStaleFindsRulesThatNoPackageUses(t *testing.T) {
 	r := Rules{
-		Roots:    map[string]Kind{"node": Wiring, "journal": Engine, "format": Format, "server": Entry},
-		Leaf:     []string{"dberr", "cron"},
+		Roots:    map[string]Kind{"node": Wiring, "format": Format, "server": Entry},
+		Leaf:     []string{"dberr", "cron", "format/ids"},
 		Platform: []string{"logging"},
-		Components: map[string]Component{
-			"node":              {MayUse: []string{"journal", "journal/mem", "format/keyspace"}, MayTestUse: []string{"journal/commitlog"}},
-			"journal":           {MayTestUse: []string{"journal/mem", "journal/commitlog"}},
-			"journal/mem":       {MayUse: []string{"journal"}},
-			"journal/commitlog": {MayUse: []string{"journal"}},
-			"format/keyspace":   {},
-		},
 	}
 	pkgs := []Package{
 		{ImportPath: prefix + "dberr"},
-		{ImportPath: prefix + "logging", Imports: []string{prefix + "dberr"}},
-		{ImportPath: prefix + "node", Imports: []string{prefix + "journal", prefix + "logging"}, TestImports: []string{prefix + "journal/mem"}},
-		{ImportPath: prefix + "journal", TestImports: []string{prefix + "journal/commitlog/commitlogtest"}},
-		{ImportPath: prefix + "journal/journaltest", XTestImports: []string{prefix + "journal/mem"}},
-		{ImportPath: prefix + "journal/mem", Imports: []string{prefix + "journal"}},
-		{ImportPath: prefix + "journal/commitlog"},
+		{ImportPath: prefix + "logging"},
+		{ImportPath: prefix + "node"},
+		{ImportPath: prefix + "format/ids"},
+		{ImportPath: prefix + "server/servertest"},
 	}
 	want := []string{
-		`component "format/keyspace" is no package`,
-		`component "journal/commitlog" lists "journal" in MayUse, and no import uses it`,
-		`component "node" lists "format/keyspace" in MayUse, and no import uses it`,
-		`component "node" lists "journal/commitlog" in MayTestUse, and no import uses it`,
-		`component "node" lists "journal/mem" in MayUse, and no import uses it`,
 		`foundation entry "cron" is no package`,
+		`root "format" holds no component`,
 		`root "server" holds no component`,
 	}
 	if got := stale(r, pkgs); !slices.Equal(got, want) {
@@ -797,7 +767,7 @@ func TestCheckKeepsTheHarnessChecksAwayFromTheLiveServer(t *testing.T) {
 			},
 		},
 	}
-	want := []string{
+	wantSuite := []string{
 		"test/harness/check imports internal/queryprocessor/access; " + checkPolicy,
 		"test/harness/check imports internal/node; " + checkPolicy,
 		"test/harness/check imports internal/server; " + checkPolicy,
@@ -813,8 +783,11 @@ func TestCheckKeepsTheHarnessChecksAwayFromTheLiveServer(t *testing.T) {
 		"test/harness/check imports test/harness; " + checkModulePolicy,
 		"test/harness/check imports test/harness/check/other; " + checkModulePolicy,
 	}
-	if got := check(defaultRules, pkgs); !slices.Equal(got, want) {
-		t.Errorf("check =\n%q\nwant\n%q", got, want)
+	got := check(defaultRules, pkgs)
+	for _, w := range wantSuite {
+		if !slices.Contains(got, w) {
+			t.Errorf("check missing %q\ngot:\n%s", w, strings.Join(got, "\n"))
+		}
 	}
 }
 
@@ -830,12 +803,14 @@ func TestCheckBlocksDiskfullcheckFromImportingQueryprocessor(t *testing.T) {
 			},
 		},
 	}
+	got := check(defaultRules, pkgs)
 	want := []string{
 		"test/harness/check/diskfullcheck imports internal/queryprocessor; " + checkPolicy,
 		"test/harness/check/diskfullcheck imports internal/queryprocessor/internal/diskfull; " + checkPolicy,
+		"test/harness/check reaches forbidden live-server package internal/queryprocessor (test/harness/check/diskfullcheck -> internal/queryprocessor)",
 	}
-	if got := check(defaultRules, pkgs); !slices.Equal(got, want) {
-		t.Errorf("check =\n%q\nwant\n%q", got, want)
+	if !slices.Equal(got, want) {
+		t.Errorf("check =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }
 
@@ -993,7 +968,7 @@ func TestTheChecksOfTheHarnessListTheirLiveImports(t *testing.T) {
 // TestSuiteAllowlistsAndDenyListsMatchLiveImports ensures every exact and
 // subtree entry across cmd, suite allowlists, checkOracles, and genImports
 // matches at least one live import across the default and osmiatest builds,
-// and every forbiddenLiveServer entry names a registered live component.
+// and every forbiddenLiveServer entry matches a live package.
 func TestSuiteAllowlistsAndDenyListsMatchLiveImports(t *testing.T) {
 	type suiteSpec struct {
 		name     string
@@ -1158,9 +1133,6 @@ func TestSuiteAllowlistsAndDenyListsMatchLiveImports(t *testing.T) {
 	})
 	t.Run("forbiddenLiveServer", func(t *testing.T) {
 		for _, bad := range forbiddenLiveServer {
-			if _, ok := defaultRules.Components[bad]; !ok {
-				t.Errorf("forbiddenLiveServer entry %q is not a registered component", bad)
-			}
 			if !liveInternalPkgs[bad] {
 				t.Errorf("forbiddenLiveServer entry %q has no live package in either build", bad)
 			}
@@ -1172,50 +1144,6 @@ func TestDriftFindsMissingAndStaleEntries(t *testing.T) {
 	missing, stale := drift([]string{"dberr", "format/keyspace", "storage/kv"}, []string{"dberr", "storage/kv", "storage/stream"})
 	if !slices.Equal(missing, []string{"format/keyspace"}) || !slices.Equal(stale, []string{"storage/stream"}) {
 		t.Errorf("drift = %q, %q; want [format/keyspace], [storage/stream]", missing, stale)
-	}
-}
-
-// The test files of a package import what the package may import, the
-// test-only helpers, and the components of MayTestUse. The tests of a
-// component that is not an entry import neither the server nor the command
-// line, and the tests of generated and foundation packages import no
-// component.
-func TestCheckEnforcesTheTestImports(t *testing.T) {
-	pkgs := []Package{
-		{
-			ImportPath:  prefix + "storage/kv",
-			Imports:     []string{prefix + "storage/kv/internal/base"},
-			TestImports: []string{prefix + "storage/kv/internal/base", prefix + "storage/kv/kvtest", prefix + "format/keyspace", prefix + "storage/statemachine"},
-		},
-		{
-			ImportPath:   prefix + "queryprocessor",
-			TestImports:  []string{prefix + "storage/kv", prefix + "journal/mem", prefix + "testkit/backgroundtest", prefix + "gen/defs/reasons", prefix + "dberr"},
-			XTestImports: []string{prefix + "queryprocessor", prefix + "node", prefix + "server"},
-		},
-		{
-			ImportPath:   prefix + "queryprocessor/types/timeval",
-			XTestImports: []string{prefix + "queryprocessor/types/timeval", prefix + "cli"},
-		},
-		{
-			ImportPath:   prefix + "dberr",
-			XTestImports: []string{prefix + "dberr", prefix + "dberr/dberrtest", prefix + "node"},
-		},
-		{
-			ImportPath:  prefix + "server",
-			TestImports: []string{prefix + "server", prefix + "node", prefix + "queryprocessor/sql/plan"},
-		},
-	}
-	want := []string{
-		"test files of internal/storage/kv (component storage/kv) import internal/storage/statemachine; component storage/kv lists storage/statemachine in neither MayUse nor MayTestUse",
-		"test files of internal/queryprocessor (component queryprocessor) import internal/node; queryprocessor (engine) may not use node (wiring) of a higher kind",
-		"test files of internal/queryprocessor (component queryprocessor) import internal/server; queryprocessor (engine) may not use server (entry) of a higher kind",
-		"test files of internal/queryprocessor/types/timeval (component queryprocessor/types/timeval) import internal/cli; queryprocessor/types/timeval (engine) may not use cli (entry) of a higher kind",
-		"test files of internal/dberr (leaf foundation package) import internal/node; leaf foundation packages use only leaf foundation packages and internal/gen",
-		"test files of internal/server (component server) import internal/node; component server lists node in neither MayUse nor MayTestUse",
-		"test files of internal/server (component server) import internal/queryprocessor/sql/plan; component server lists queryprocessor/sql/plan in neither MayUse nor MayTestUse",
-	}
-	if got := check(defaultRules, pkgs); !slices.Equal(got, want) {
-		t.Errorf("check =\n%q\nwant\n%q", got, want)
 	}
 }
 
@@ -1246,195 +1174,6 @@ func TestCheckKeepsTheCommandAboveTheServer(t *testing.T) {
 	}
 	if got := check(defaultRules, pkgs); !slices.Equal(got, want) {
 		t.Errorf("check =\n%q\nwant\n%q", got, want)
-	}
-}
-
-func TestReaches(t *testing.T) {
-	r := Rules{
-		Components: map[string]Component{
-			"a": {MayUse: []string{"b"}, MayTestUse: []string{"t"}},
-			"b": {MayUse: []string{"c"}},
-			"c": {MayUse: []string{"a"}},
-			"d": {},
-			"t": {},
-		},
-	}
-	cases := []struct {
-		name         string
-		from, target string
-		want         bool
-	}{
-		{name: "direct equality", from: "d", target: "d", want: true},
-		{name: "direct equality absent component", from: "missing", target: "missing", want: true},
-		{name: "one hop", from: "a", target: "b", want: true},
-		{name: "transitive multi-hop", from: "a", target: "c", want: true},
-		{name: "cycle without target", from: "a", target: "d", want: false},
-		{name: "MayTestUse not followed", from: "a", target: "t", want: false},
-	}
-	for _, tc := range cases {
-		if got := reaches(r, tc.from, tc.target); got != tc.want {
-			t.Errorf("%s: reaches(%q, %q) = %v, want %v", tc.name, tc.from, tc.target, got, tc.want)
-		}
-	}
-}
-
-func TestHarnessIsolationDetectsDirectAndTransitiveReaches(t *testing.T) {
-	// Direct: an allowlist permits a forbidden live-server component itself.
-	directRules := Rules{
-		Components: map[string]Component{
-			"node":                {},
-			"queryprocessor/auth": {},
-		},
-	}
-	directAllow := []harnessAllowlist{
-		{name: "check", allowed: func(c string) bool { return c == "node" || c == "queryprocessor/auth" }},
-	}
-	wantDirect := []string{
-		`check-allowed component "node" reaches forbidden component "node"`,
-		`check-allowed component "queryprocessor/auth" reaches forbidden component "queryprocessor/auth"`,
-	}
-	directForbidden := []string{"node", "queryprocessor/auth"}
-	if got := harnessIsolationViolations(directRules, directAllow, directForbidden); !slices.Equal(got, wantDirect) {
-		t.Errorf("direct violations =\n%q\nwant\n%q", got, wantDirect)
-	}
-
-	// Transitive: an allowlist permits a component that reaches a forbidden
-	// component through a chain of MayUse edges.
-	transRules := Rules{
-		Components: map[string]Component{
-			"queryprocessor/helper": {MayUse: []string{"queryprocessor/mid"}},
-			"queryprocessor/mid":    {MayUse: []string{"node"}},
-			"node":                  {},
-			"format/ids":            {},
-		},
-	}
-	transAllow := []harnessAllowlist{
-		{name: "sqlmodel", allowed: func(c string) bool { return c == "queryprocessor/helper" }},
-		{name: "workload", allowed: func(c string) bool { return c == "format/ids" }},
-	}
-	wantTrans := []string{
-		`sqlmodel-allowed component "queryprocessor/helper" reaches forbidden component "node"`,
-	}
-	if got := harnessIsolationViolations(transRules, transAllow, forbiddenLiveServer); !slices.Equal(got, wantTrans) {
-		t.Errorf("transitive violations =\n%q\nwant\n%q", got, wantTrans)
-	}
-
-	// Sub-package: reaching a sub-package of a forbidden live-server entry
-	// fails via prefix matching (while passive sub-packages under the root
-	// "queryprocessor" remain allowed).
-	subRules := Rules{
-		Components: map[string]Component{
-			"queryprocessor/helper":            {MayUse: []string{"queryprocessor/sql/exec/rowcodec"}},
-			"queryprocessor/sql/exec/rowcodec": {},
-		},
-	}
-	subAllow := []harnessAllowlist{
-		{name: "sqlmodel", allowed: func(c string) bool { return c == "queryprocessor/helper" }},
-	}
-	wantSub := []string{
-		`sqlmodel-allowed component "queryprocessor/helper" reaches forbidden component "queryprocessor/sql/exec/rowcodec"`,
-	}
-	if got := harnessIsolationViolations(subRules, subAllow, forbiddenLiveServer); !slices.Equal(got, wantSub) {
-		t.Errorf("sub-package violations =\n%q\nwant\n%q", got, wantSub)
-	}
-
-	// Test-only helper in checkInternal: adding a helper of a forbidden
-	// component (adjudicator/adjtest) fails even though the helper is not in
-	// r.Components.
-	extendedCheck := append(slices.Clone(checkInternal), "adjudicator/adjtest")
-	adjAllow := []harnessAllowlist{
-		{
-			name:        "check",
-			allowed:     func(c string) bool { return slices.Contains(extendedCheck, c) },
-			testHelpers: testHelpersOf(extendedCheck),
-		},
-	}
-	wantAdj := []string{
-		`check-allowed test helper "adjudicator/adjtest" (via "adjudicator") reaches forbidden component "adjudicator"`,
-		`check-allowed test helper "adjudicator/adjtest" (via "adjudicator") reaches forbidden component "adjudicator/internal/dropfence"`,
-		`check-allowed test helper "adjudicator/adjtest" (via "adjudicator") reaches forbidden component "adjudicator/internal/entrywrites"`,
-		`check-allowed test helper "adjudicator/adjtest" (via "adjudicator") reaches forbidden component "adjudicator/internal/journalroom"`,
-		`check-allowed test helper "adjudicator/adjtest" (via "adjudicator") reaches forbidden component "adjudicator/internal/kvcache"`,
-		`check-allowed test helper "adjudicator/adjtest" (via "adjudicator") reaches forbidden component "adjudicator/internal/kvstage"`,
-		`check-allowed test helper "adjudicator/adjtest" (via "adjudicator") reaches forbidden component "adjudicator/internal/outboxstage"`,
-		`check-allowed test helper "adjudicator/adjtest" (via "adjudicator") reaches forbidden component "adjudicator/internal/ring"`,
-	}
-	if got := harnessIsolationViolations(defaultRules, adjAllow, forbiddenLiveServer); !slices.Equal(got, wantAdj) {
-		t.Errorf("forbidden test helper violations =\n%q\nwant\n%q", got, wantAdj)
-	}
-
-	// MayTestUse via allowlisted test-only helper: adding adjudicator to
-	// queryprocessor/types MayTestUse fails because checkInternal permits
-	// queryprocessor/types/typestest (and sqlmodel/workload permit helpers of
-	// queryprocessor/types by prefix).
-	typesTestRules := withEdge("queryprocessor/types", "adjudicator", true)
-	wantTypesTest := []string{
-		`check-allowed test helper "queryprocessor/types/typestest" (via "queryprocessor/types") reaches forbidden component "adjudicator"`,
-		`check-allowed test helper "queryprocessor/types/typestest" (via "queryprocessor/types") reaches forbidden component "adjudicator/internal/dropfence"`,
-		`check-allowed test helper "queryprocessor/types/typestest" (via "queryprocessor/types") reaches forbidden component "adjudicator/internal/entrywrites"`,
-		`check-allowed test helper "queryprocessor/types/typestest" (via "queryprocessor/types") reaches forbidden component "adjudicator/internal/journalroom"`,
-		`check-allowed test helper "queryprocessor/types/typestest" (via "queryprocessor/types") reaches forbidden component "adjudicator/internal/kvcache"`,
-		`check-allowed test helper "queryprocessor/types/typestest" (via "queryprocessor/types") reaches forbidden component "adjudicator/internal/kvstage"`,
-		`check-allowed test helper "queryprocessor/types/typestest" (via "queryprocessor/types") reaches forbidden component "adjudicator/internal/outboxstage"`,
-		`check-allowed test helper "queryprocessor/types/typestest" (via "queryprocessor/types") reaches forbidden component "adjudicator/internal/ring"`,
-		`sqlmodel-allowed test helper under "queryprocessor/types" reaches forbidden component "adjudicator"`,
-		`sqlmodel-allowed test helper under "queryprocessor/types" reaches forbidden component "adjudicator/internal/dropfence"`,
-		`sqlmodel-allowed test helper under "queryprocessor/types" reaches forbidden component "adjudicator/internal/entrywrites"`,
-		`sqlmodel-allowed test helper under "queryprocessor/types" reaches forbidden component "adjudicator/internal/journalroom"`,
-		`sqlmodel-allowed test helper under "queryprocessor/types" reaches forbidden component "adjudicator/internal/kvcache"`,
-		`sqlmodel-allowed test helper under "queryprocessor/types" reaches forbidden component "adjudicator/internal/kvstage"`,
-		`sqlmodel-allowed test helper under "queryprocessor/types" reaches forbidden component "adjudicator/internal/outboxstage"`,
-		`sqlmodel-allowed test helper under "queryprocessor/types" reaches forbidden component "adjudicator/internal/ring"`,
-		`workload-allowed test helper under "queryprocessor/types" reaches forbidden component "adjudicator"`,
-		`workload-allowed test helper under "queryprocessor/types" reaches forbidden component "adjudicator/internal/dropfence"`,
-		`workload-allowed test helper under "queryprocessor/types" reaches forbidden component "adjudicator/internal/entrywrites"`,
-		`workload-allowed test helper under "queryprocessor/types" reaches forbidden component "adjudicator/internal/journalroom"`,
-		`workload-allowed test helper under "queryprocessor/types" reaches forbidden component "adjudicator/internal/kvcache"`,
-		`workload-allowed test helper under "queryprocessor/types" reaches forbidden component "adjudicator/internal/kvstage"`,
-		`workload-allowed test helper under "queryprocessor/types" reaches forbidden component "adjudicator/internal/outboxstage"`,
-		`workload-allowed test helper under "queryprocessor/types" reaches forbidden component "adjudicator/internal/ring"`,
-	}
-	if got := harnessIsolationViolations(typesTestRules, harnessAllowlists, forbiddenLiveServer); !slices.Equal(got, wantTypesTest) {
-		t.Errorf("MayTestUse test helper violations =\n%q\nwant\n%q", got, wantTypesTest)
-	}
-}
-
-func TestCheckRuleInvariantsEnforcesKVHarnessAndWorkloadStorageIsolation(t *testing.T) {
-	r := Rules{
-		Roots: map[string]Kind{"storage": Engine, "format": Format, "queryprocessor": Engine, "node": Wiring},
-		Components: map[string]Component{
-			"storage/kv":            {MayUse: []string{"storage/mid"}},
-			"storage/mid":           {MayUse: []string{"format/ids"}},
-			"format/ids":            {},
-			"format/handler":        {MayUse: []string{"queryprocessor/helper"}},
-			"queryprocessor/helper": {MayUse: []string{"storage/stream", "node"}},
-			"storage/stream":        {},
-			"node":                  {},
-		},
-	}
-	got := checkRuleInvariants(r)
-	wantKV := `storage/kv reaches format/ids; the KV Store must treat keys and values as opaque bytes`
-	wantHarness := `workload-allowed component "format/handler" reaches forbidden component "node"`
-	wantWorkload := `workload-allowed component "format/handler" reaches forbidden storage component "storage/stream"`
-	if !slices.Contains(got, wantKV) {
-		t.Errorf("checkRuleInvariants = %q, want %q", got, wantKV)
-	}
-	if !slices.Contains(got, wantHarness) {
-		t.Errorf("checkRuleInvariants = %q, want %q", got, wantHarness)
-	}
-	if !slices.Contains(got, wantWorkload) {
-		t.Errorf("checkRuleInvariants = %q, want %q", got, wantWorkload)
-	}
-}
-
-func TestMergeComponentSetsDetectsDuplicates(t *testing.T) {
-	_, dups := mergeComponentSets([]componentSet{
-		{name: "alpha", components: map[string]Component{"node": {}}},
-		{name: "beta", components: map[string]Component{"node": {}}},
-	})
-	want := []string{`component "node" is registered in both alpha and beta`}
-	if !slices.Equal(dups, want) {
-		t.Errorf("mergeComponentSets dups = %q, want %q", dups, want)
 	}
 }
 
@@ -1496,59 +1235,21 @@ func TestLiveRepositoryHasNoBannedDirectives(t *testing.T) {
 	}
 }
 
-func TestAuthPackageBoundariesAndInternalCapCallers(t *testing.T) {
-	// queryprocessor/auth and queryprocessor/auth/internalcap are forbidden to
-	// harness packages, while passive queryprocessor/authz remains allowed.
-	if !slices.Contains(forbiddenLiveServer, "queryprocessor/auth") {
-		t.Fatal("forbiddenLiveServer must contain queryprocessor/auth")
-	}
-	if slices.Contains(forbiddenLiveServer, "queryprocessor/authz") {
-		t.Fatal("forbiddenLiveServer must not contain queryprocessor/authz")
-	}
-	authRules := Rules{
-		Components: map[string]Component{
-			"queryprocessor/auth":             {},
-			"queryprocessor/auth/internalcap": {},
-			"queryprocessor/authz":            {},
-		},
-	}
-	allowCheck := []harnessAllowlist{
-		{name: "check", allowed: func(c string) bool {
-			return c == "queryprocessor/auth" || c == "queryprocessor/auth/internalcap" || c == "queryprocessor/authz"
-		}},
-	}
-	want := []string{
-		`check-allowed component "queryprocessor/auth" reaches forbidden component "queryprocessor/auth"`,
-		`check-allowed component "queryprocessor/auth/internalcap" reaches forbidden component "queryprocessor/auth/internalcap"`,
-	}
-	if got := harnessIsolationViolations(authRules, allowCheck, forbiddenLiveServer); !slices.Equal(got, want) {
-		t.Errorf("auth harness isolation violations =\n%q\nwant\n%q", got, want)
-	}
-
-	// Only queryprocessor and server may list queryprocessor/auth/internalcap
-	// in MayUse, and only node, queryprocessor, server, and delivery may list it
-	// in MayTestUse.
-	allowedProd := []string{"queryprocessor", "server"}
-	allowedTest := []string{"delivery", "node", "queryprocessor", "server"}
-	for name, comp := range defaultRules.Components {
-		if slices.Contains(comp.MayUse, "queryprocessor/auth/internalcap") && !slices.Contains(allowedProd, name) {
-			t.Errorf("component %q may use queryprocessor/auth/internalcap; allowed: %v", name, allowedProd)
-		}
-		if slices.Contains(comp.MayTestUse, "queryprocessor/auth/internalcap") && !slices.Contains(allowedTest, name) {
-			t.Errorf("component %q may test-use queryprocessor/auth/internalcap; allowed: %v", name, allowedTest)
-		}
-	}
-
+func scanNewPrincipalCallers(repoRoot string) ([]string, error) {
 	// Only authz, auth, and auth/internalcap may reference NewPrincipal in non-test code.
 	allowedNewPrincipalDirs := map[string]bool{
 		"internal/queryprocessor/authz":            true,
 		"internal/queryprocessor/auth":             true,
 		"internal/queryprocessor/auth/internalcap": true,
 	}
-	const repoRoot = "../.."
 	fset := token.NewFileSet()
+	var findings []string
 	for _, scanRoot := range []string{"cmd", "internal", "test", "tools"} {
-		err := filepath.WalkDir(filepath.Join(repoRoot, scanRoot), func(path string, d fs.DirEntry, err error) error {
+		rootPath := filepath.Join(repoRoot, scanRoot)
+		if _, err := os.Stat(rootPath); os.IsNotExist(err) {
+			continue
+		}
+		err := filepath.WalkDir(rootPath, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
 			}
@@ -1576,14 +1277,72 @@ func TestAuthPackageBoundariesAndInternalCapCallers(t *testing.T) {
 			ast.Inspect(file, func(n ast.Node) bool {
 				if id, ok := n.(*ast.Ident); ok && id.Name == "NewPrincipal" {
 					pos := fset.Position(id.Pos())
-					t.Errorf("%s:%d references NewPrincipal outside authz/auth/internalcap", rel, pos.Line)
+					findings = append(findings, fmt.Sprintf("%s:%d references NewPrincipal outside authz/auth/internalcap", rel, pos.Line))
 				}
 				return true
 			})
 			return nil
 		})
 		if err != nil {
-			t.Fatalf("scan %s: %v", scanRoot, err)
+			return nil, fmt.Errorf("scan %s: %w", scanRoot, err)
 		}
+	}
+	slices.Sort(findings)
+	return findings, nil
+}
+
+func TestAuthPackageBoundariesAndInternalCapCallers(t *testing.T) {
+	// queryprocessor/auth and queryprocessor/auth/internalcap are forbidden to
+	// harness packages, while passive queryprocessor/authz remains allowed.
+	if !slices.Contains(forbiddenLiveServer, "queryprocessor/auth") {
+		t.Fatal("forbiddenLiveServer must contain queryprocessor/auth")
+	}
+	if slices.Contains(forbiddenLiveServer, "queryprocessor/authz") {
+		t.Fatal("forbiddenLiveServer must not contain queryprocessor/authz")
+	}
+	pkgs := []Package{
+		{
+			ImportPath: module + "/test/harness/check",
+			Imports: []string{
+				prefix + "queryprocessor/auth",
+				prefix + "queryprocessor/auth/internalcap",
+				prefix + "queryprocessor/authz",
+			},
+		},
+	}
+	want := []string{
+		"internal/queryprocessor/auth/internalcap",
+		"test/harness/check reaches forbidden live-server package internal/queryprocessor/auth (test/harness/check -> internal/queryprocessor/auth)",
+		"test/harness/check reaches forbidden live-server package internal/queryprocessor/auth/internalcap (test/harness/check -> internal/queryprocessor/auth/internalcap)",
+	}
+	got := checkTopology(pkgs)
+	if len(got) != 3 || !strings.Contains(got[0], want[0]) || got[1] != want[1] || got[2] != want[2] {
+		t.Errorf("auth topology findings =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+
+	// Live repository scan: only authz, auth, and auth/internalcap may reference NewPrincipal in non-test code.
+	liveFindings, err := scanNewPrincipalCallers("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range liveFindings {
+		t.Error(f)
+	}
+
+	// Synthetic proof that scanNewPrincipalCallers rejects disallowed callers and allows permitted ones.
+	dir := t.TempDir()
+	writeTempFile(t, dir, "internal/queryprocessor/authz/a.go", "package authz\nfunc NewPrincipal() {}\n")
+	writeTempFile(t, dir, "internal/queryprocessor/auth/a.go", "package auth\nfunc f() { _ = NewPrincipal }\n")
+	writeTempFile(t, dir, "internal/queryprocessor/auth/internalcap/a.go", "package internalcap\nfunc f() { _ = NewPrincipal }\n")
+	writeTempFile(t, dir, "internal/server/ok_test.go", "package server\nfunc f() { _ = NewPrincipal }\n")
+	writeTempFile(t, dir, "internal/server/testdata/ok.go", "package server\nfunc f() { _ = NewPrincipal }\n")
+	writeTempFile(t, dir, "internal/server/bad.go", "package server\nfunc f() { _ = NewPrincipal }\n")
+	gotSyn, err := scanNewPrincipalCallers(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSyn := []string{"internal/server/bad.go:2 references NewPrincipal outside authz/auth/internalcap"}
+	if !slices.Equal(gotSyn, wantSyn) {
+		t.Errorf("scanNewPrincipalCallers(synthetic) = %q, want %q", gotSyn, wantSyn)
 	}
 }

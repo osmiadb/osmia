@@ -35,7 +35,7 @@
 //
 //	offset  size  field
 //	0       8     the mark, "OSMIAMNF"
-//	8       4     the format version, 1
+//	8       4     the format version, 2 (version 1 also decodes)
 //	12      4+e   the extension of the manifest: empty when absent, or a
 //	              16-byte cumulative-uptime timeline ID followed by trailing
 //	              bytes that this build skips
@@ -64,6 +64,10 @@
 //	8     the number of the value references
 //	8     the raw bytes of the items (base.Fixed.RawBytes)
 //	1+8   the time of the oldest range deletion, flagged
+//	4+... the key ranges (version 2 only): count k (0 to MaxDataFileKeyRanges)
+//	      and k pairs of 4+l lower bound and 1+4+u flagged upper bound, each
+//	      at most MaxDataFileKeyRangeBound bytes, sorted, non-overlapping, and
+//	      non-touching; empty means untracked
 //	4+e   the extension of the record: empty when absent, or a 9-byte flagged
 //	      verified time, optionally followed by a 9-byte flagged estimate of
 //	      hidden bytes in lower levels and trailing bytes that this build skips

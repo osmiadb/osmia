@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/manifest"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/memtable"
@@ -462,16 +463,25 @@ func rewriteLevelZero(t *testing.T) error {
 	t.Helper()
 	f := testFixed()
 	e := mustOpen(t, options(vfs.NewMem(), f, nil))
-	mustWrite(t, e, "", set("a", "1"), set("k", "v"), set("z", "1"))
+	oldOps := []memtable.Op{set("a", "1"), set("k", "v"), set("z", "1")}
+	newOps := []memtable.Op{del("k"), set("a", "2"), set("z", "2")}
+	want := map[string]string{"a": "2", "z": "2"}
+	for i := range f.DataFileSlicesMax + 1 {
+		mk := fmt.Sprintf("m%d0", i)
+		oldOps = append(oldOps, set(mk, "1"))
+		newOps = append(newOps, set(mk, "2"))
+		want[mk] = "2"
+	}
+	mustWrite(t, e, "", oldOps...)
 	mustFlush(t, e)
-	mustWrite(t, e, "", del("k"), set("a", "2"), set("z", "2"))
+	mustWrite(t, e, "", newOps...)
 	mustFlush(t, e)
 	if len(e.current().Runs(0)) != 2 {
 		t.Fatalf("level 0 has %d runs, want 2", len(e.current().Runs(0)))
 	}
 	var holes []memtable.Op
 	for i := range f.DataFileSlicesMax {
-		holes = append(holes, delRange(fmt.Sprintf("m%d", i), fmt.Sprintf("m%dx", i)))
+		holes = append(holes, delRange(fmt.Sprintf("m%d1", i), fmt.Sprintf("m%d9", i)))
 	}
 	mustWrite(t, e, "", holes...)
 	if err := e.Freeze(); err != nil {
@@ -506,7 +516,7 @@ func rewriteLevelZero(t *testing.T) error {
 	if found {
 		return fmt.Errorf("after the rewrites, k has the value %q: the delete mark of the newer run is gone", v)
 	}
-	return checkContents(e, map[string]string{"a": "2", "z": "2"}, "k")
+	return checkContents(e, want, "k")
 }
 
 // TestASnapshotFromBeforeTheFlushOfADeleteOfARangeReadsTheRange opens a
@@ -666,4 +676,175 @@ func deletedBytesLeave(t *testing.T) error {
 		return fmt.Errorf("24 hours after the delete of the range, the files %q hold the marker", got)
 	}
 	return checkContents(e, map[string]string{"a": "keep", "z": "keep"}, key(0))
+}
+
+func twoByteGroup(key []byte) int {
+	return min(2, len(key))
+}
+
+func TestFlushDropsFileSpanningDisjointDeletedGroups(t *testing.T) {
+	mem := vfs.NewMem()
+	o := options(mem, testFixed(), nil)
+	o.Group = twoByteGroup
+	e := mustOpen(t, o)
+	mustWrite(t, e, "",
+		memtable.Set([]byte{0x01, 0x02, 'r'}, []byte("row")),
+		memtable.Set([]byte{0x19, 0x02, 'm'}, []byte("map")),
+		memtable.Set([]byte{0x2c, 0x02, 'c'}, []byte("cell")),
+	)
+	mustFlush(t, e)
+	if len(e.current().Files()) != 1 {
+		t.Fatalf("expected 1 flushed file, got %d", len(e.current().Files()))
+	}
+	name := e.current().Files()[0].Name
+	mustWrite(t, e, "",
+		memtable.DeleteRange(base.Range{Lower: []byte{0x01, 0x02}, Upper: base.UpperAt([]byte{0x01, 0x03})}),
+		memtable.DeleteRange(base.Range{Lower: []byte{0x19, 0x02}, Upper: base.UpperAt([]byte{0x19, 0x03})}),
+		memtable.DeleteRange(base.Range{Lower: []byte{0x2c, 0x02}, Upper: base.UpperAt([]byte{0x2c, 0x03})}),
+	)
+	mustFlush(t, e)
+	if got := e.current().Files(); len(got) != 0 {
+		t.Fatalf("after deleting all disjoint groups, state still holds %d files: %v", len(got), got)
+	}
+	if onDisk(t, mem, name) {
+		t.Fatalf("data file %s stayed on disk after deleting all its groups", name)
+	}
+}
+
+func TestFlushDropsEmptySlicesAndKeepsLiveKey(t *testing.T) {
+	mem := vfs.NewMem()
+	o := options(mem, testFixed(), nil)
+	o.Group = twoByteGroup
+	e := mustOpen(t, o)
+	mustWrite(t, e, "",
+		memtable.Set([]byte{0x01, 0x02, 'r'}, []byte("row")),
+		memtable.Set([]byte{0x08, 0x01}, []byte("schema")),
+		memtable.Set([]byte{0x15, 0x02, 'p'}, []byte("part")),
+		memtable.Set([]byte{0x19, 0x02, 'm'}, []byte("map")),
+		memtable.Set([]byte{0x2c, 0x02, 'c'}, []byte("cell")),
+	)
+	mustFlush(t, e)
+	name := e.current().Files()[0].Name
+	mustWrite(t, e, "",
+		memtable.DeleteRange(base.Range{Lower: []byte{0x01, 0x02}, Upper: base.UpperAt([]byte{0x01, 0x03})}),
+		memtable.DeleteRange(base.Range{Lower: []byte{0x15, 0x02}, Upper: base.UpperAt([]byte{0x15, 0x03})}),
+		memtable.DeleteRange(base.Range{Lower: []byte{0x19, 0x02}, Upper: base.UpperAt([]byte{0x19, 0x03})}),
+		memtable.DeleteRange(base.Range{Lower: []byte{0x2c, 0x02}, Upper: base.UpperAt([]byte{0x2c, 0x03})}),
+	)
+	mustFlush(t, e)
+	runs := e.current().Runs(0)
+	if len(runs) != 1 || len(runs[0].Slices()) != 1 {
+		t.Fatalf("expected 1 run with 1 surviving slice, got %v", rangesOf(e.current(), 0))
+	}
+	df := fileOf(t, e, name)
+	if df.RangeDeleted.IsZero() {
+		t.Fatal("expected RangeDeleted to be stamped on narrowed file")
+	}
+	if len(df.KeyRanges) != 1 || !df.KeyRanges[0].Contains([]byte{0x08, 0x01}) {
+		t.Fatalf("unexpected surviving KeyRanges: %+v", df.KeyRanges)
+	}
+	// Deleting the remaining live group removes the file immediately.
+	mustWrite(t, e, "",
+		memtable.DeleteRange(base.Range{Lower: []byte{0x08, 0x01}, Upper: base.UpperAt([]byte{0x08, 0x02})}),
+	)
+	mustFlush(t, e)
+	if got := e.current().Files(); len(got) != 0 || onDisk(t, mem, name) {
+		t.Fatalf("expected file %s removed after deleting last live group, files=%v", name, got)
+	}
+}
+
+func TestFlushIgnoresRangeDeletionInEmptyGap(t *testing.T) {
+	mem := vfs.NewMem()
+	e := mustOpen(t, options(mem, testFixed(), nil))
+	mustWrite(t, e, "", set("a", "1"), set("z", "2"))
+	mustFlush(t, e)
+	name := e.current().Files()[0].Name
+	setFileHidden(t, e, 0, 0, name, opt.Some(uint64(123)))
+	mustWrite(t, e, "", delRange("m", "n"))
+	mustFlush(t, e)
+	if got := rangesOf(e.current(), 0); !slices.Equal(got, []string{`["a", "z\x00")`}) {
+		t.Fatalf("expected slice to stay unsplit across empty gap, got %v", got)
+	}
+	df := fileOf(t, e, name)
+	if !df.RangeDeleted.IsZero() {
+		t.Fatalf("expected RangeDeleted to stay zero, got %v", df.RangeDeleted)
+	}
+	if h, ok := df.Hidden.Get(); !ok || h != 123 {
+		t.Fatalf("expected Hidden=123 preserved, got (%d, %t)", h, ok)
+	}
+}
+
+func TestKeyRangesCoalesceAndBoundLongKeys(t *testing.T) {
+	mem := vfs.NewMem()
+	o := options(mem, testFixed(), nil)
+	o.Group = twoByteGroup
+	e := mustOpen(t, o)
+	var ops []memtable.Op
+	for i := range manifest.MaxDataFileKeyRanges + 20 {
+		ops = append(ops, memtable.Set([]byte{0x01, byte(i + 1), 'x'}, []byte("v")))
+	}
+	longKey := append([]byte{0x2c, 0x02}, bytes.Repeat([]byte{'a'}, 200)...)
+	allFF := append([]byte{0x2c, 0x03}, bytes.Repeat([]byte{0xff}, 200)...)
+	ops = append(ops, memtable.Set(longKey, []byte("long")), memtable.Set(allFF, []byte("ff")))
+	mustWrite(t, e, "", ops...)
+	mustFlush(t, e)
+	df := e.current().Runs(0)[0].Files()[0]
+	if len(df.KeyRanges) == 0 || len(df.KeyRanges) > manifest.MaxDataFileKeyRanges {
+		t.Fatalf("KeyRanges len = %d, want 1..%d", len(df.KeyRanges), manifest.MaxDataFileKeyRanges)
+	}
+	// Long delete bounds must narrow cleanly without violating MaxDataFileKeyRangeBound.
+	longCut := append([]byte{0x2c, 0x02}, bytes.Repeat([]byte{'a'}, 180)...)
+	mustWrite(t, e, "", memtable.DeleteRange(base.Range{Lower: longCut, Upper: base.UpperAt([]byte{0x2c, 0x03})}))
+	mustFlush(t, e)
+	if v, ok, err := e.Get(allFF); err != nil || !ok || string(v) != "ff" {
+		t.Fatalf("Get(allFF) = (%q, %t, %v), want (\"ff\", true, nil)", v, ok, err)
+	}
+	if _, ok, err := e.Get(longKey); err != nil || ok {
+		t.Fatalf("Get(longKey) = (%t, %v), want deleted", ok, err)
+	}
+	// Deleting all remaining groups removes the file cleanly.
+	mustWrite(t, e, "",
+		memtable.DeleteRange(base.Range{Lower: []byte{0x01, 0x00}, Upper: base.UpperAt([]byte{0x02, 0x00})}),
+		memtable.DeleteRange(base.Range{Lower: []byte{0x2c, 0x02}, Upper: base.UpperAt([]byte{0x2c, 0x04})}),
+	)
+	mustFlush(t, e)
+	if got := e.current().Files(); len(got) != 0 {
+		t.Fatalf("expected all files removed after deleting coalesced and long-key groups, got %v", got)
+	}
+}
+
+func TestFlushIgnoresRangeDeletionInCoalescedGapBetweenSlices(t *testing.T) {
+	mem := vfs.NewMem()
+	e := mustOpen(t, options(mem, testFixed(), nil))
+	// Build a run where f1's KeyRanges coalesced across [b, y) while its active
+	// slices only cover [a, b) and [y, z\0), and f2 holds [m, n) so the run
+	// enters narrowRun's per-file loop. Deleting [m, n) must drop f2 without
+	// marking f1.
+	n := layout(t, e, levelSpecs{
+		6: {{
+			fileSpec{items: []base.Item{val("a", "1"), val("z", "2")}, ranges: []base.Range{keyRange("a", "b"), keyRange("y", "z\x00")}},
+			file(val("m", "3")),
+		}},
+	})
+	name := n[6][0][0]
+	testStep(t, e, nil, func(b *manifest.Builder, cur *manifest.State) {
+		r := cur.Runs(6)[0]
+		files := slices.Clone(r.Files())
+		for i := range files {
+			if files[i].Name == name {
+				files[i].RangeDeleted = time.Time{}
+				files[i].KeyRanges = []base.Range{keyRange("a", "z\x00")}
+			}
+		}
+		nr, err := manifest.NewRun(slices.Clone(r.Slices()), files)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.SetRuns(6, []*manifest.Run{nr})
+	})
+	mustWrite(t, e, "", delRange("m", "n"))
+	mustFlush(t, e)
+	if df := fileOf(t, e, name); !df.RangeDeleted.IsZero() {
+		t.Fatalf("expected RangeDeleted to stay zero for deletion in gap between slices, got %v", df.RangeDeleted)
+	}
 }

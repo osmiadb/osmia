@@ -324,21 +324,29 @@
 // # Range deletions
 //
 // Each data file of the state holds only batches older than each range
-// deletion of the frozen memtable. The deleted range is the union of the
-// range deletions of the memtable. The flush applies it to each slice of
-// each run, and reads no file:
+// deletion of the frozen memtable. Each data file written by this build
+// records KeyRanges in the manifest: a bounded, conservative, sorted,
+// non-overlapping, non-touching superset of its keys (grouped by GroupFunc,
+// bounds truncated conservatively to MaxDataFileKeyRangeBound bytes, and
+// coalesced by longest common lower prefix down to MaxDataFileKeyRanges).
+// The deleted range is the union of the range deletions of the memtable. The
+// flush applies it to each slice of each run, and reads no file:
 //
-//   - a slice whose range the deleted range holds whole leaves its run;
-//   - a slice that the deleted range holds in part becomes the parts that
-//     it does not hold, in the order of their keys: one part when the
-//     deleted range holds a start or an end of the slice, and more when it
-//     holds a range in the middle;
+//   - for a data file with KeyRanges, the flush clips KeyRanges to the file's
+//     slices and subtracts the deleted range. If no key range overlaps the
+//     deleted range, the file and its slices stay untouched. If no key range
+//     remains, the file and all its slices leave the run; otherwise slices
+//     that overlap no surviving key range are dropped, KeyRanges is updated,
+//     and the file receives the oldest overlapping origin time;
+//   - for a data file without KeyRanges, a slice whose range the deleted
+//     range holds whole leaves its run, and a slice that the deleted range
+//     holds in part becomes the parts that it does not hold;
 //   - a data file with no slice left leaves the state, and a run with no
 //     slice left leaves its level. The switch removes the file from the
 //     disk when no snapshot holds it;
 //   - a data file that lost a slice, or a part of one, and keeps a slice,
 //     is narrowed: it gets the time of the oldest range deletion of the
-//     memtable that overlaps one of its slices, unless it has an older time;
+//     memtable that hit it, unless it has an older time;
 //   - the merge position of a level that the deleted range holds goes back
 //     to the start of the level, so that no deleted key stays in the
 //     manifest.

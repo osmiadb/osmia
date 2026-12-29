@@ -108,8 +108,14 @@ func TestStoredBytesOfTheFormatVersion1Decode(t *testing.T) {
 	if _, ok := s.ValueFile(3); ok {
 		t.Errorf("the state has the value file 3")
 	}
-	fuzzcheck.SameBytes(t, "manifest", b, s.Encode())
 	sameState(t, "the stored manifest and the example", s, exampleState(t))
+	reenc := s.Encode()
+	got, err := Decode(reenc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sameState(t, "the re-encoded version 2 manifest and the example", got, exampleState(t))
+	fuzzcheck.SameBytes(t, "manifest v2 round-trip", reenc, got.Encode())
 }
 
 func upperKey(u base.Upper) []byte {
@@ -226,7 +232,7 @@ func TestDecodeRejectsTruncatedTimelineAndVerifiedExtensions(t *testing.T) {
 		}
 		m := (&manifest{}).header(FormatVersion).
 			u32(1).u32(1).raw(sum[:]...).u64(f.Size).u32(f.TailChecksum).u64(f.Items).u64(f.DeleteMarks).u64(f.ValueRefs).u64(f.RawBytes).u8(0).u64(0).
-			u32(uint32(n)).raw(make([]byte, n)...).
+			u32(0).u32(uint32(n)).raw(make([]byte, n)...).
 			u32(1).u32(0).u32(1).u8('a').u8(1).u32(1).u8('b').
 			u8(0).u32(0).emptyLevels(1).u32(0).seal()
 		if _, err := Decode(m); !errors.Is(err, diskerr.ErrDataCorrupted) {
@@ -244,7 +250,7 @@ func TestDecodeRejectsTruncatedTimelineAndVerifiedExtensions(t *testing.T) {
 	} {
 		m := (&manifest{}).header(FormatVersion).
 			u32(1).u32(1).raw(sum[:]...).u64(f.Size).u32(f.TailChecksum).u64(f.Items).u64(f.DeleteMarks).u64(f.ValueRefs).u64(f.RawBytes).u8(0).u64(0).
-			u32(timeSize + hiddenSize).u8(1).u64(uint64(at.UnixNano())).u8(tc.flag).u64(tc.val).
+			u32(0).u32(timeSize + hiddenSize).u8(1).u64(uint64(at.UnixNano())).u8(tc.flag).u64(tc.val).
 			u32(1).u32(0).u32(1).u8('a').u8(1).u32(1).u8('b').
 			u8(0).u32(0).emptyLevels(1).u32(0).seal()
 		if _, err := Decode(m); !errors.Is(err, diskerr.ErrDataCorrupted) {
@@ -291,17 +297,17 @@ func (m *manifest) emptyLevels(from int) *manifest {
 	return m
 }
 
-// dataFile appends the record of the data file f with no extension.
+// dataFile appends the record of the data file f with no key ranges and no extension.
 func (m *manifest) dataFile(f DataFile) *manifest {
 	sum := f.Name.Sum()
-	return m.raw(sum[:]...).u64(f.Size).u32(f.TailChecksum).u64(f.Items).u64(f.DeleteMarks).u64(f.ValueRefs).u64(f.RawBytes).u8(0).u64(0).u32(0)
+	return m.raw(sum[:]...).u64(f.Size).u32(f.TailChecksum).u64(f.Items).u64(f.DeleteMarks).u64(f.ValueRefs).u64(f.RawBytes).u8(0).u64(0).u32(0).u32(0)
 }
 
 // seal appends the checksum.
 func (m *manifest) seal() []byte { return binary.LittleEndian.AppendUint32(m.b, block.Checksum(m.b)) }
 
 func TestTheEmptyStateHasTheLayoutOfThePackage(t *testing.T) {
-	want := (&manifest{}).header(1).emptyLevels(0).u32(0).seal()
+	want := (&manifest{}).header(FormatVersion).emptyLevels(0).u32(0).seal()
 	if got := Empty().Encode(); !bytes.Equal(got, want) {
 		t.Fatalf("the empty state encodes to %x, want %x", got, want)
 	}
@@ -309,7 +315,8 @@ func TestTheEmptyStateHasTheLayoutOfThePackage(t *testing.T) {
 
 func TestDecodeRefusesBytesThatAreNotAManifest(t *testing.T) {
 	f := dataFile("f", 100)
-	empty := func() *manifest { return (&manifest{}).header(1) }
+	fsum := f.Name.Sum()
+	empty := func() *manifest { return (&manifest{}).header(FormatVersion) }
 	cases := []struct {
 		name  string
 		bytes []byte
@@ -318,20 +325,21 @@ func TestDecodeRefusesBytesThatAreNotAManifest(t *testing.T) {
 		{"no byte", nil, "fewer than"},
 		{"a mark of another file", append([]byte("OSMIAMNX"), Empty().Encode()[8:]...), "mark"},
 		{"the format version 0", (&manifest{}).header(0).emptyLevels(0).u32(0).seal(), "format version 0"},
-		{"a newer format version", (&manifest{}).header(2).emptyLevels(0).u32(0).seal(), "format version 2"},
-		{"a newer format version with a bad checksum", (&manifest{}).header(2).raw(1, 2, 3, 4).b, "format version 2"},
+		{"a newer format version", (&manifest{}).header(FormatVersion + 1).emptyLevels(0).u32(0).seal(), "format version 3"},
+		{"a newer format version with a bad checksum", (&manifest{}).header(FormatVersion+1).raw(1, 2, 3, 4).b, "format version 3"},
 		{"a header cut short", Empty().Encode()[:prefixSize], "fewer than"},
 		{"a changed checksum", func() []byte { b := Empty().Encode(); b[len(b)-1]++; return b }(), "checksum"},
 		{"a byte after its parts", empty().emptyLevels(0).u32(0).u8(0).seal(), "parts end"},
 		{"a body cut short", empty().emptyLevels(0).seal(), "needs 4 bytes"},
-		{"a flag byte of 2", (&manifest{}).raw([]byte(mark)...).u32(1).u32(0).u64(1).u64(1).u8(2).u64(0).u8(0).u32(0).emptyLevels(0).u32(0).seal(), "flag"},
-		{"a time that is not set and is not 0", (&manifest{}).raw([]byte(mark)...).u32(1).u32(0).u64(1).u64(1).u8(0).u64(5).u8(0).u32(0).emptyLevels(0).u32(0).seal(), "not 0"},
-		{"an applied record that is not set and has bytes", (&manifest{}).raw([]byte(mark)...).u32(1).u32(0).u64(1).u64(1).u8(0).u64(0).u8(0).u32(1).u8('x').emptyLevels(0).u32(0).seal(), "not set"},
+		{"a flag byte of 2", (&manifest{}).raw([]byte(mark)...).u32(FormatVersion).u32(0).u64(1).u64(1).u8(2).u64(0).u8(0).u32(0).emptyLevels(0).u32(0).seal(), "flag"},
+		{"a time that is not set and is not 0", (&manifest{}).raw([]byte(mark)...).u32(FormatVersion).u32(0).u64(1).u64(1).u8(0).u64(5).u8(0).u32(0).emptyLevels(0).u32(0).seal(), "not 0"},
+		{"an applied record that is not set and has bytes", (&manifest{}).raw([]byte(mark)...).u32(FormatVersion).u32(0).u64(1).u64(1).u8(0).u64(0).u8(0).u32(1).u8('x').emptyLevels(0).u32(0).seal(), "not set"},
 		{"a position that is not set and has a key", empty().u32(0).u8(0).u32(1).u8('x').emptyLevels(1).u32(0).seal(), "not set"},
 		{"more runs than its bytes", empty().u32(1 << 30).emptyLevels(1).u32(0).seal(), "count"},
 		{"more value files than its bytes", empty().emptyLevels(0).u32(1 << 30).seal(), "count"},
 		{"more data files than its bytes", empty().u32(1).u32(1 << 30).seal(), "count"},
 		{"more slices than its bytes", empty().u32(1).u32(1).dataFile(f).u32(1 << 30).seal(), "count"},
+		{"more key ranges than its bytes", empty().u32(1).u32(1).raw(fsum[:]...).u64(f.Size).u32(f.TailChecksum).u64(f.Items).u64(f.DeleteMarks).u64(f.ValueRefs).u64(f.RawBytes).u8(0).u64(0).u32(1 << 30).seal(), "count"},
 		{"a run with no slice", empty().u32(1).u32(1).dataFile(f).u32(0).u8(0).u32(0).emptyLevels(1).u32(0).seal(), "no slice"},
 		{"a slice of a data file that the run does not hold", empty().u32(1).u32(1).dataFile(f).u32(1).u32(1).u32(0).u8(0).u32(0).u8(0).u32(0).emptyLevels(1).u32(0).seal(), "shows the data file 1"},
 		{"two runs in the level 1", empty().emptyLevels(6).u32(2).
@@ -494,6 +502,8 @@ func FuzzDecode(f *testing.F) {
 			}
 			return
 		}
-		fuzzcheck.SameBytes(t, "manifest", b, s.Encode())
+		if le.Uint32(b[len(mark):]) == FormatVersion {
+			fuzzcheck.SameBytes(t, "manifest", b, s.Encode())
+		}
 	})
 }

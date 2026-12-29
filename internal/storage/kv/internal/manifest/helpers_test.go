@@ -152,6 +152,24 @@ func randomRun(t testing.TB, r *rand.Rand, n *int) *Run {
 				files[i].Hidden = opt.Some(r.Uint64())
 			}
 		}
+		if r.IntN(2) == 0 {
+			count := 1 + r.IntN(4)
+			var pts [][]byte
+			for len(pts) < 2*count {
+				b := randomBytes(r, 4)
+				if !slices.ContainsFunc(pts, func(c []byte) bool { return bytes.Equal(b, c) }) {
+					pts = append(pts, b)
+				}
+			}
+			slices.SortFunc(pts, bytes.Compare)
+			for j := range count {
+				hi := base.UpperAt(pts[2*j+1])
+				if j == count-1 && r.IntN(3) == 0 {
+					hi = base.NoUpper()
+				}
+				files[i].KeyRanges = append(files[i].KeyRanges, base.Range{Lower: pts[2*j], Upper: hi})
+			}
+		}
 	}
 	var bounds [][]byte
 	for want := 2 * (len(files) + r.IntN(3)); len(bounds) < want; {

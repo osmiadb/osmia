@@ -42,6 +42,7 @@ type outputs struct {
 	// nil.
 	w    *datafile.Writer
 	temp string
+	kr   keyRangeTracker
 	// vw writes the current value file under the temporary name vtemp, with
 	// the ID vid, for the group vgroup, or is nil.
 	vw     *valuefile.Writer
@@ -69,11 +70,11 @@ func (o *outputs) size() int64 { return o.w.Size() }
 // when none is open. A large value of a group of split goes into a value
 // file, and the data file gets a reference to it.
 func (o *outputs) add(it base.Item) error {
+	g, err := groupOf(o.e.group, it.Key)
+	if err != nil {
+		return err
+	}
 	if o.split != nil && it.Kind == base.KindValue && int64(len(it.Value)) >= o.e.fixed.LargeValueThreshold {
-		g, err := groupOf(o.e.group, it.Key)
-		if err != nil {
-			return err
-		}
 		if o.split[string(it.Key[:g])] {
 			ref, err := o.addValue(it.Key[:g], it.Key, it.Value)
 			if err != nil {
@@ -103,7 +104,11 @@ func (o *outputs) add(it base.Item) error {
 			return err
 		}
 	}
-	return o.w.Add(it)
+	if err := o.w.Add(it); err != nil {
+		return err
+	}
+	o.kr.add(it.Key[:g], it.Key)
+	return nil
 }
 
 // addValue writes the value of key, of the group prefix, into the current
@@ -145,6 +150,7 @@ func (o *outputs) finish() error {
 	}
 	res, err := o.w.Finish()
 	o.w = nil
+	ranges := o.kr.finish()
 	if err != nil {
 		return err
 	}
@@ -158,6 +164,7 @@ func (o *outputs) finish() error {
 		ValueRefs:    res.Properties.ValueRefs,
 		RawBytes:     res.Properties.RawBytes,
 		Verified:     o.verified,
+		KeyRanges:    ranges,
 	})
 	rg := base.RangeOf(res.Properties.Smallest, res.Properties.Largest)
 	if defectOn(defectSlicePastItsFile) {

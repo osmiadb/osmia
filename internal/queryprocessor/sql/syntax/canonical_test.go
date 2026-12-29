@@ -110,11 +110,20 @@ func TestCanonicalTokenStreamNormalization(t *testing.T) {
 		{"SELECT CAST(a AS task_id) FROM t ORDER BY id", "SELECT CAST(a AS TASK_ID) FROM t ORDER BY id"},
 		{"SELECT a FROM unnest($p1) AS u(a task_id) ORDER BY a", "SELECT a FROM unnest($p1) AS u(a TASK_ID) ORDER BY a"},
 		{"CROSS TENANT SELECT a FROM t ORDER BY id", "CROSS TENANT EXCLUDING FENCED SELECT a FROM t ORDER BY id"},
+		{"SELECT a FROM t WHERE d = 1h30m ORDER BY id", "SELECT a FROM t WHERE d = 90m ORDER BY id"},
+		{"SELECT a FROM t WHERE s = 1KiB ORDER BY id", "SELECT a FROM t WHERE s = 1024B ORDER BY id"},
+		{"SELECT a FROM t WHERE s = 1KiB ORDER BY id", "SELECT a FROM t WHERE s = 1024 ORDER BY id"},
 	}
 	for _, pair := range diff {
 		a, b := canonicalOf(t, pair[0]), canonicalOf(t, pair[1])
 		if bytes.Equal(a, b) {
 			t.Errorf("canonical unexpectedly equal for distinct queries:\n  %q\n  %q", pair[0], pair[1])
 		}
+	}
+}
+
+func TestUnitLiteralTokenKindsFollowFatArrow(t *testing.T) {
+	if tInterval != tFatArrow+1 || tSize != tFatArrow+2 {
+		t.Fatalf("tInterval=%d, tSize=%d; want %d, %d immediately after tFatArrow=%d", tInterval, tSize, tFatArrow+1, tFatArrow+2, tFatArrow)
 	}
 }

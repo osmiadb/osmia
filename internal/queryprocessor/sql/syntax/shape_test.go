@@ -417,6 +417,12 @@ func TestStatementShapeRedactsLiteralsAndTruncatesUTF8(t *testing.T) {
 			want:      "KILL WATCH ?",
 			forbidden: []string{"0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091"},
 		},
+		{
+			name:      "unit_literals_redacted_in_statement_shape",
+			sql:       "SELECT * FROM t WHERE d = 1h30m AND neg_d = -15m AND s = 64KiB AND neg_s = -4GiB AND d IN (1s, 2s) AND a = ARRAY[512B, 1TiB]",
+			want:      "SELECT * FROM t WHERE d = ? AND neg_d = -? AND s = ? AND neg_s = -? AND d IN (?, ...) AND a = ARRAY[?, ...]",
+			forbidden: []string{"1h30m", "15m", "64KiB", "4GiB", "1s", "2s", "512B", "1TiB"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, err := Parse(tc.sql)

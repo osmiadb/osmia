@@ -66,10 +66,6 @@ func (b binder) bindFill(f *syntax.Fill, g *grouping, sc *scope) (*Fill, error) 
 		return nil, err
 	}
 	out.To = to.AsEval()
-	step, ok := f.Step.(*syntax.Literal)
-	if !ok || step.Kind != syntax.LiteralString {
-		return nil, typerule.Mismatch(f.Step.Pos(), dberr.Sprintf("STEP of FILL takes a string literal"))
-	}
 	key, _ := g.keys[0].(*syntax.Call)
 	name := ""
 	if key != nil {
@@ -77,16 +73,34 @@ func (b binder) bindFill(f *syntax.Fill, g *grouping, sc *scope) (*Fill, error) 
 	}
 	switch name {
 	case "date_trunc":
+		step, ok := f.Step.(*syntax.Literal)
+		if !ok || step.Kind != syntax.LiteralString {
+			return nil, typerule.Mismatch(f.Step.Pos(), dberr.Sprintf("STEP of FILL takes a string literal"))
+		}
 		err = b.fillDateTrunc(f, key, step, sc, out)
 	case "time_bucket":
-		err = b.fillTimeBucket(f, key, step, sc, out)
+		err = b.fillTimeBucket(f, key, sc, out)
 	default:
+		if !isFillStepSyntax(f.Step) {
+			return nil, typerule.Mismatch(f.Step.Pos(), dberr.Sprintf("STEP of FILL takes an interval literal or a string literal"))
+		}
 		err = fillError(f.At, dberr.Sprintf("the key of GROUP BY is not a call of date_trunc or time_bucket"))
 	}
 	if err != nil {
 		return nil, err
 	}
 	return out, nil
+}
+
+func isFillStepSyntax(e syntax.Expr) bool {
+	switch s := e.(type) {
+	case *syntax.Literal:
+		return s.Kind == syntax.LiteralString || s.Kind == syntax.LiteralInterval
+	case *syntax.Unary:
+		lit, ok := s.X.(*syntax.Literal)
+		return ok && s.Op == syntax.OpNeg && lit.Kind == syntax.LiteralInterval
+	}
+	return false
 }
 
 // fillBound checks the bound e of FILL, which clause names: an expression of
@@ -168,21 +182,35 @@ func stepUnit(text string) (timeval.Unit, bool) {
 }
 
 // fillTimeBucket checks STEP of f for the key key, a call of time_bucket:
-// a positive INTERVAL, which the width of the call has when the query runs.
-// f has no TIME ZONE.
-func (b binder) fillTimeBucket(f *syntax.Fill, key *syntax.Call, step *syntax.Literal, sc *scope, out *Fill) error {
+// a positive interval literal or string literal, which the width of the call
+// has when the query runs. f has no TIME ZONE.
+func (b binder) fillTimeBucket(f *syntax.Fill, key *syntax.Call, sc *scope, out *Fill) error {
+	if !isFillStepSyntax(f.Step) {
+		return typerule.Mismatch(f.Step.Pos(), dberr.Sprintf("STEP of FILL takes an interval literal or a string literal"))
+	}
 	if f.TimeZone != nil {
 		return fillError(f.TimeZone.Pos(), dberr.Sprintf("FILL of a key of time_bucket takes no TIME ZONE"))
 	}
-	iv, err := timeval.ParseInterval(step.Text.Raw())
+	var iv timeval.Interval
+	var err error
+	switch s := f.Step.(type) {
+	case *syntax.Literal:
+		if s.Kind == syntax.LiteralInterval {
+			iv, err = timeval.ParseUnitInterval(s.Text.Raw())
+		} else {
+			iv, err = timeval.ParseInterval(s.Text.Raw())
+		}
+	case *syntax.Unary:
+		iv, err = timeval.ParseUnitInterval("-" + s.X.(*syntax.Literal).Text.Raw())
+	}
 	if err != nil {
 		if e, ok := errors.AsType[*dberr.Error](err); ok {
-			return e.Within(fmt.Sprintf("STEP of FILL at the offset %d", step.At))
+			return e.Within(fmt.Sprintf("STEP of FILL at the offset %d", f.Step.Pos()))
 		}
 		return err
 	}
 	if iv.Micros() <= 0 {
-		return dberr.New(reasons.InvalidValue, fmt.Sprintf("STEP of FILL at the offset %d is not a positive INTERVAL", step.At))
+		return dberr.New(reasons.InvalidValue, fmt.Sprintf("STEP of FILL at the offset %d is not a positive INTERVAL", f.Step.Pos()))
 	}
 	out.Step = iv
 	width, err := b.fillArg(key.Args[0], types.Interval, sc, dberr.Sprintf("the width of time_bucket in the key of GROUP BY ... FILL"))

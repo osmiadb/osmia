@@ -315,7 +315,7 @@ func (f *formatter) not(not bool) {
 
 func (f *formatter) literal(e *Literal) {
 	switch e.Kind {
-	case LiteralInt, LiteralDecimal, LiteralFloat, LiteralBool:
+	case LiteralInt, LiteralDecimal, LiteralFloat, LiteralInterval, LiteralSize, LiteralBool:
 		f.b.WriteString(e.Text.Raw())
 		return
 	case LiteralString:
@@ -375,8 +375,8 @@ func (f *formatter) fold(e *Fold) {
 		}
 	case *Literal:
 		f.operand(x, prec+1)
-		// A number takes a '.' right after it.
-		if (first == OpField || first == OpProject) && (x.Kind == LiteralInt || x.Kind == LiteralDecimal || x.Kind == LiteralFloat) {
+		// A number, interval, or size literal rejects '.' right after it.
+		if (first == OpField || first == OpProject) && (x.Kind == LiteralInt || x.Kind == LiteralDecimal || x.Kind == LiteralFloat || x.Kind == LiteralInterval || x.Kind == LiteralSize) {
 			f.b.WriteByte(' ')
 		}
 	default:

@@ -116,7 +116,7 @@ func TestCastConvertsEachValueByItsRule(t *testing.T) {
 		{"the first TIMESTAMP to STRING with a year of 4 digits", tsT, stringT, text(t, tsT, "0001-01-01T00:00:00Z"), types.StringValue("0001-01-01T00:00:00.000000Z"), ok},
 		{"the last TIMESTAMP to STRING in UTC", tsT, stringT, text(t, tsT, "9999-12-31T23:59:59.999999Z"), types.StringValue("9999-12-31T23:59:59.999999Z"), ok},
 		{"a DATE to STRING", dateT, stringT, text(t, dateT, "2026-01-15"), types.StringValue("2026-01-15"), ok},
-		{"an INTERVAL to STRING", intervalT, stringT, text(t, intervalT, "-90 minutes"), types.StringValue("-1 hour -30 minutes"), ok},
+		{"an INTERVAL to STRING", intervalT, stringT, text(t, intervalT, "-90 minutes"), types.StringValue("-1h30m"), ok},
 
 		{"a STRING to BOOL in any case", stringT, boolT, types.StringValue("TRUE"), types.BoolValue(true), ok},
 		{"a STRING that is no BOOL", stringT, boolT, types.StringValue("yes"), types.Value{}, invalid},
@@ -339,7 +339,7 @@ func TestCastOfAStructOrAMapToJSON(t *testing.T) {
 		typestest.JSON(`{"x":[1.10]}`), types.Float64Value(1e21), m, types.Uint64Value(math.MaxUint64), types.Null(),
 	})
 	got, err := cast.ToJSON(v, row)
-	want := `{"a":["2026-01-14T15:00:00.000000Z"],"b":"AP8=","f":1e+21,"j":{"x":[1.10]},"m":{"y":"0 seconds","z":"1 day"},"n":1.50,"s":"é\"\n","t":null,"u":18446744073709551615}`
+	want := `{"a":["2026-01-14T15:00:00.000000Z"],"b":"AP8=","f":1e+21,"j":{"x":[1.10]},"m":{"y":"0s","z":"1d"},"n":1.50,"s":"é\"\n","t":null,"u":18446744073709551615}`
 	if err != nil || got.Text() != want {
 		t.Errorf("ToJSON = %s, %v, want %s", got.Text(), err, want)
 	}

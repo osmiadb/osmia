@@ -92,6 +92,10 @@ const (
 	LiteralBool
 	// LiteralNull is NULL.
 	LiteralNull
+	// LiteralInterval is a duration literal such as 30s or 1h30m.
+	LiteralInterval
+	// LiteralSize is a binary size literal such as 64KiB or 1.5GiB.
+	LiteralSize
 )
 
 // LiteralText holds the unvalidated text of a SQL literal or typed literal.
@@ -117,10 +121,10 @@ func (t LiteralText) IsEmpty() bool { return t.s == "" }
 type Literal struct {
 	At   int
 	Kind LiteralKind
-	// Text is the text of a number as the statement writes it, the value of
-	// a string, the hexadecimal digits of bytes, "TRUE" or "FALSE" for a
-	// boolean, and empty for NULL. The parser checks neither the range of a
-	// number nor the digits of bytes.
+	// Text is the text of a number, interval, or size literal as the statement
+	// writes it, the value of a string, the hexadecimal digits of bytes, "TRUE"
+	// or "FALSE" for a boolean, and empty for NULL. The parser checks neither
+	// the range of a number, interval, or size nor the digits of bytes.
 	Text LiteralText
 }
 

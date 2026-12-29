@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math/big"
 	"strings"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -13,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/cast"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/numeric"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
 // LiteralResult is the sealed outcome of parsing a scalar literal.
@@ -143,10 +145,82 @@ func ParseLiteral(l *syntax.Literal, negative bool, want Expect) LiteralResult {
 			return LiteralValueErr{Type: t, Err: badBytes(l)}
 		}
 		return LiteralOK{Value: types.BytesValue(string(b)), Type: t}
-	case syntax.LiteralInt, syntax.LiteralDecimal, syntax.LiteralFloat:
+	case syntax.LiteralInterval:
+		return parseIntervalLiteral(l, want)
+	case syntax.LiteralInt, syntax.LiteralDecimal, syntax.LiteralFloat, syntax.LiteralSize:
 		return parseNumberLiteral(l, negative, want)
 	}
 	return LiteralFatalErr{Err: fmt.Errorf("the literal at the offset %d has the kind %d, which bind does not know", l.At, l.Kind)}
+}
+
+func parseIntervalLiteral(l *syntax.Literal, want Expect) LiteralResult {
+	resType := types.Of(types.Interval)
+	if w := want.T.NonNull(); w.Kind() == types.Nominal {
+		if base, ok := w.BaseType(); ok && base.Kind() == types.Interval {
+			resType = w
+		}
+	}
+	iv, err := timeval.ParseUnitInterval(l.Text.Raw())
+	if err != nil {
+		return LiteralValueErr{Type: resType, Err: literalError(err, l.At)}
+	}
+	return LiteralOK{Value: types.IntervalValue(iv), Type: resType}
+}
+
+var sizeShifts = map[string]uint{
+	"B":   0,
+	"KiB": 10,
+	"MiB": 20,
+	"GiB": 30,
+	"TiB": 40,
+}
+
+func parseSizeBytes(raw string) (string, error) {
+	i := len(raw)
+	for i > 0 && ('a' <= raw[i-1] && raw[i-1] <= 'z' || 'A' <= raw[i-1] && raw[i-1] <= 'Z') {
+		i--
+	}
+	mant, unit := raw[:i], raw[i:]
+	shift, ok := sizeShifts[unit]
+	if !ok || mant == "" {
+		return "", dberr.New(reasons.InvalidValue, "the size literal is malformed; write digits with an optional fraction followed by B, KiB, MiB, GiB, or TiB")
+	}
+	whole, frac, hasDot := strings.Cut(mant, ".")
+	if whole == "" || hasDot && frac == "" {
+		return "", dberr.New(reasons.InvalidValue, "the size literal is malformed; write digits with an optional fraction followed by B, KiB, MiB, GiB, or TiB")
+	}
+	for j := range len(whole) {
+		if whole[j] < '0' || whole[j] > '9' {
+			return "", dberr.New(reasons.InvalidValue, "the size literal is malformed; write digits with an optional fraction followed by B, KiB, MiB, GiB, or TiB")
+		}
+	}
+	for j := range len(frac) {
+		if frac[j] < '0' || frac[j] > '9' {
+			return "", dberr.New(reasons.InvalidValue, "the size literal is malformed; write digits with an optional fraction followed by B, KiB, MiB, GiB, or TiB")
+		}
+	}
+	// Trim trailing zeros in frac and leading zeros in whole. Since 2^shift
+	// and 5^len(frac) are coprime, len(frac) > shift always leaves a fraction
+	// of a byte.
+	frac = strings.TrimRight(frac, "0")
+	whole = strings.TrimLeft(whole, "0")
+	if uint(len(frac)) > shift {
+		return "", dberr.New(reasons.InvalidValue, "the size literal is not a whole number of bytes")
+	}
+	if whole == "" && frac == "" {
+		return "0", nil
+	}
+	n, _ := new(big.Int).SetString("0"+whole+frac, 10)
+	n.Lsh(n, shift)
+	if len(frac) > 0 {
+		pow := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(len(frac))), nil)
+		q, r := new(big.Int).QuoRem(n, pow, new(big.Int))
+		if r.Sign() != 0 {
+			return "", dberr.New(reasons.InvalidValue, "the size literal is not a whole number of bytes")
+		}
+		return q.String(), nil
+	}
+	return n.String(), nil
 }
 
 // badBytes returns the INVALID_VALUE error of the bytes literal l, whose
@@ -200,14 +274,6 @@ func ParseTextLiteral(at int, text string, kind types.Kind, want Expect) Literal
 // want. negative is true when l follows a unary '-'. It returns LiteralOK,
 // LiteralValueErr, or LiteralFatalErr as ParseLiteral says.
 func parseNumberLiteral(l *syntax.Literal, negative bool, want Expect) LiteralResult {
-	text := l.Text.Raw()
-	if negative {
-		text = "-" + text
-	}
-	n, err := numeric.ParseNumber(text)
-	if err != nil {
-		return LiteralFatalErr{Err: fmt.Errorf("read the numeric literal at the offset %d: %w", l.At, err)}
-	}
 	w := want.T.NonNull()
 	var nom types.Type
 	if w.Kind() == types.Nominal {
@@ -224,6 +290,31 @@ func parseNumberLiteral(l *syntax.Literal, negative bool, want Expect) LiteralRe
 			ValueErr: func(r LiteralValueErr) LiteralResult { r.Type = nom; return r },
 			FatalErr: func(r LiteralFatalErr) LiteralResult { return r },
 		})
+	}
+	text := l.Text.Raw()
+	if l.Kind == syntax.LiteralSize {
+		sizeText, err := parseSizeBytes(text)
+		if err != nil {
+			err = literalError(err, l.At)
+			switch w.Kind() {
+			case types.Int64, types.Uint64, types.Float64:
+				return wrapNominal(LiteralValueErr{Type: types.Of(w.Kind()), Err: err})
+			case types.Decimal:
+				return wrapNominal(LiteralValueErr{Type: w, Err: err})
+			case types.Bool, types.String, types.Bytes, types.UUID, types.Timestamp,
+				types.Date, types.Interval, types.JSON, types.Array, types.Struct,
+				types.Map, types.Nominal:
+			}
+			return LiteralFatalErr{Err: err}
+		}
+		text = sizeText
+	}
+	if negative {
+		text = "-" + text
+	}
+	n, err := numeric.ParseNumber(text)
+	if err != nil {
+		return LiteralFatalErr{Err: fmt.Errorf("read the numeric literal at the offset %d: %w", l.At, err)}
 	}
 	switch w.Kind() {
 	case types.Int64:
@@ -255,7 +346,7 @@ func parseNumberLiteral(l *syntax.Literal, negative bool, want Expect) LiteralRe
 		res = decimalLiteral(text, l.At)
 	case syntax.LiteralFloat:
 		res = float64Literal(n, l.At)
-	case syntax.LiteralInt, syntax.LiteralString, syntax.LiteralBytes, syntax.LiteralBool, syntax.LiteralNull:
+	case syntax.LiteralInt, syntax.LiteralSize, syntax.LiteralString, syntax.LiteralBytes, syntax.LiteralBool, syntax.LiteralNull, syntax.LiteralInterval:
 		res = int64Literal(n, l.At)
 	}
 	return MatchLiteralResult(res, LiteralResultCases[LiteralResult]{

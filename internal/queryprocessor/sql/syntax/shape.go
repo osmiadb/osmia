@@ -653,7 +653,7 @@ func lexTokens(src string) (tokens []token, ok bool) {
 
 func isLiteralToken(k tokenKind) bool {
 	switch k {
-	case tInt, tDecimal, tFloat, tString, tBytes:
+	case tInt, tDecimal, tFloat, tInterval, tSize, tString, tBytes:
 		return true
 	case tEOF, tIdent, tQuotedIdent, tKeyword, tParam,
 		tComma, tSemicolon, tDot, tLParen, tRParen, tLBracket, tRBracket,
@@ -681,7 +681,7 @@ func formatSingleToken(src string, t token) string {
 		return f.b.String()
 	case tParam:
 		return "$" + t.text
-	case tEOF, tIdent, tInt, tDecimal, tFloat:
+	case tEOF, tIdent, tInt, tDecimal, tFloat, tInterval, tSize:
 		return t.text
 	case tComma, tSemicolon, tDot, tLParen, tRParen, tLBracket, tRBracket,
 		tPlus, tMinus, tStar, tSlash, tPercent, tEq, tNe, tLt, tLe, tGt, tGe,
@@ -698,13 +698,13 @@ func needsTokenSpace(prev, cur tokenKind, curRedacted bool) bool {
 	switch cur {
 	case tComma, tRParen, tRBracket, tSemicolon, tDot, tLBracket, tArrow, tArrowText:
 		return false
-	case tEOF, tIdent, tQuotedIdent, tKeyword, tInt, tDecimal, tFloat, tString, tBytes, tParam,
+	case tEOF, tIdent, tQuotedIdent, tKeyword, tInt, tDecimal, tFloat, tInterval, tSize, tString, tBytes, tParam,
 		tLParen, tPlus, tMinus, tStar, tSlash, tPercent, tEq, tNe, tLt, tLe, tGt, tGe, tConcat, tFatArrow:
 	}
 	switch prev {
 	case tLParen, tLBracket, tDot, tArrow, tArrowText:
 		return false
-	case tEOF, tIdent, tQuotedIdent, tKeyword, tInt, tDecimal, tFloat, tString, tBytes, tParam,
+	case tEOF, tIdent, tQuotedIdent, tKeyword, tInt, tDecimal, tFloat, tInterval, tSize, tString, tBytes, tParam,
 		tComma, tSemicolon, tRParen, tRBracket, tPlus, tMinus, tStar, tSlash, tPercent,
 		tEq, tNe, tLt, tLe, tGt, tGe, tConcat, tFatArrow:
 	}

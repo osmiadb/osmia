@@ -394,7 +394,7 @@ func (u *unparser) expr(e syntax.Expr, sc *uscope) {
 			u.w("X", quoteString(e.Text.Raw()))
 		case syntax.LiteralNull:
 			u.w("NULL")
-		case syntax.LiteralInt, syntax.LiteralDecimal, syntax.LiteralFloat, syntax.LiteralBool:
+		case syntax.LiteralInt, syntax.LiteralDecimal, syntax.LiteralFloat, syntax.LiteralBool, syntax.LiteralInterval, syntax.LiteralSize:
 			u.w(e.Text.Raw())
 		}
 	case *syntax.TypedLiteral:

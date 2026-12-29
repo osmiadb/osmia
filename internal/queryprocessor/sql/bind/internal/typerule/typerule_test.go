@@ -85,3 +85,84 @@ func TestParseLiteralSealedVariants(t *testing.T) {
 		t.Fatalf("Mismatch returned %v, want TYPE_MISMATCH", err)
 	}
 }
+
+func TestUnitLiteralRankAndTyping(t *testing.T) {
+	classify := func(r LiteralResult) string {
+		return MatchLiteralResult(r, LiteralResultCases[string]{
+			OK:       func(LiteralOK) string { return "ok" },
+			ValueErr: func(LiteralValueErr) string { return "valueErr" },
+			FatalErr: func(LiteralFatalErr) string { return "fatalErr" },
+		})
+	}
+	ivLit := &syntax.Literal{At: 0, Kind: syntax.LiteralInterval, Text: syntax.NewLiteralText("1h30m")}
+	if got := RankOf(ivLit); got != ZoneOnly {
+		t.Fatalf("RankOf(LiteralInterval) = %v, want ZoneOnly", got)
+	}
+	negIv := &syntax.Unary{At: 0, Op: syntax.OpNeg, X: ivLit}
+	if _, ok := NegativeNumber(negIv); ok {
+		t.Fatalf("NegativeNumber(-1h30m) = true, want false")
+	}
+	if got := RankOf(negIv); got != OwnType {
+		t.Fatalf("RankOf(-1h30m) = %v, want OwnType", got)
+	}
+	if l, _ := NumberOf(ivLit); l != nil {
+		t.Fatalf("NumberOf(1h30m) != nil, want nil")
+	}
+
+	nomIv := types.NominalOf(types.NominalTarget{ID: 1, Schema: "public", Name: "dur"}, types.Of(types.Interval))
+	res := ParseLiteral(ivLit, false, Expect{T: nomIv})
+	okRes, ok := res.(LiteralOK)
+	if !ok || !okRes.Type.Equal(nomIv) || okRes.Value.AsInterval().Micros() != 90*60*1_000_000 {
+		t.Fatalf("ParseLiteral(1h30m, nomIv) = %#v, want nominal INTERVAL 90m", res)
+	}
+
+	// Fractional byte size literal returns ValueErr for numeric want and FatalErr otherwise.
+	fracSize := &syntax.Literal{At: 0, Kind: syntax.LiteralSize, Text: syntax.NewLiteralText("0.5B")}
+	if got := RankOf(fracSize); got != TakesAll {
+		t.Fatalf("RankOf(LiteralSize) = %v, want TakesAll", got)
+	}
+	if l, _ := NumberOf(fracSize); l != fracSize {
+		t.Fatalf("NumberOf(0.5B) != fracSize")
+	}
+	if _, ok := NegativeNumber(&syntax.Unary{Op: syntax.OpNeg, X: fracSize}); !ok {
+		t.Fatalf("NegativeNumber(-0.5B) = false, want true")
+	}
+	if got := classify(ParseLiteral(fracSize, false, Expect{T: types.Of(types.Int64)})); got != "valueErr" {
+		t.Fatalf("ParseLiteral(0.5B, INT64) = %q, want valueErr", got)
+	}
+	if got := classify(ParseLiteral(fracSize, false, Expect{T: types.Of(types.Uint64)})); got != "valueErr" {
+		t.Fatalf("ParseLiteral(0.5B, UINT64) = %q, want valueErr", got)
+	}
+	if got := classify(ParseLiteral(fracSize, false, Expect{T: types.Of(types.Float64)})); got != "valueErr" {
+		t.Fatalf("ParseLiteral(0.5B, FLOAT64) = %q, want valueErr", got)
+	}
+	dec, err := types.DecimalOf(10, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := classify(ParseLiteral(fracSize, false, Expect{T: dec})); got != "valueErr" {
+		t.Fatalf("ParseLiteral(0.5B, DECIMAL) = %q, want valueErr", got)
+	}
+	nomInt := types.NominalOf(types.NominalTarget{ID: 2, Schema: "public", Name: "bytes_n"}, types.Of(types.Int64))
+	if r := ParseLiteral(fracSize, false, Expect{T: nomInt}); classify(r) != "valueErr" || !r.(LiteralValueErr).Type.Equal(nomInt) {
+		t.Fatalf("ParseLiteral(0.5B, nomInt) = %#v, want ValueErr of nomInt", r)
+	}
+	if got := classify(ParseLiteral(fracSize, false, Expect{})); got != "fatalErr" {
+		t.Fatalf("ParseLiteral(0.5B, untyped) = %q, want fatalErr", got)
+	}
+	if got := classify(ParseLiteral(fracSize, false, Expect{T: types.Of(types.String)})); got != "fatalErr" {
+		t.Fatalf("ParseLiteral(0.5B, STRING) = %q, want fatalErr", got)
+	}
+
+	// Exact fractional-mantissa size literal (1.5GiB) yields INT64 1610612736, not DECIMAL.
+	halfGiB := &syntax.Literal{At: 0, Kind: syntax.LiteralSize, Text: syntax.NewLiteralText("1.5GiB")}
+	okRes, ok = ParseLiteral(halfGiB, false, Expect{}).(LiteralOK)
+	if !ok || okRes.Type.Kind() != types.Int64 || okRes.Value.AsInt64() != 1610612736 {
+		t.Fatalf("ParseLiteral(1.5GiB, untyped) = %#v, want INT64 1610612736", okRes)
+	}
+	// Under DECIMAL compare context, 1.5GiB keeps scale 0.
+	okRes, ok = ParseLiteral(halfGiB, false, Expect{T: dec, Compare: true}).(LiteralOK)
+	if !ok || okRes.Type.Kind() != types.Decimal || okRes.Type.Scale() != 0 {
+		t.Fatalf("ParseLiteral(1.5GiB, DECIMAL compare) = %#v, want DECIMAL with scale 0", okRes)
+	}
+}

@@ -824,6 +824,7 @@ func TestTypeOfSkipsRuntimeValidationForRefusalProbes(t *testing.T) {
 		{"missing fill time zone", sel + "STEP '1 hour'", []sqlmodel.Value{from, to}},
 		{"mismatched fill time zone", sel + "STEP '1 hour' TIME ZONE 'Europe/London'", []sqlmodel.Value{from, to}},
 		{"time_bucket with time zone", tb + "STEP '1 hour' TIME ZONE 'UTC'", []sqlmodel.Value{from, to}},
+		{"time_bucket unit step with time zone", tb + "STEP 1h TIME ZONE 'UTC'", []sqlmodel.Value{from, to}},
 		{"time_bucket mismatched width", "SELECT time_bucket($p3, e.at) AS b, count(*) AS c FROM an_probe AS e GROUP BY b FILL FROM $p1 TO $p2 STEP '1 hour'", []sqlmodel.Value{from, to, iv30m}},
 		{"fill without trunc or bucket", "SELECT e.at AS b, count(*) AS c FROM an_probe AS e GROUP BY b FILL FROM $p1 TO $p2 STEP '1 hour'", []sqlmodel.Value{from, to}},
 	} {
@@ -853,6 +854,9 @@ func TestTypeOfSkipsRuntimeValidationForRefusalProbes(t *testing.T) {
 		{"invalid zone param", "SELECT date_trunc('hour', e.at, $p3) AS b, count(*) AS c FROM an_probe AS e GROUP BY b FILL FROM $p1 TO $p2 STEP '1 hour' TIME ZONE $p3", []sqlmodel.Value{from, to, history.StringValue("Mars/Olympus_Mons")}, sqlmodel.FailInvalid},
 		{"null zone param", "SELECT date_trunc('hour', e.at, $p3) AS b, count(*) AS c FROM an_probe AS e GROUP BY b FILL FROM $p1 TO $p2 STEP '1 hour' TIME ZONE $p3", []sqlmodel.Value{from, to, history.NullValue()}, sqlmodel.FailInvalid},
 		{"negative step", tb + "STEP '-1 hour'", []sqlmodel.Value{from, to}, sqlmodel.FailInvalid},
+		{"negative unit step", tb + "STEP -1h", []sqlmodel.Value{from, to}, sqlmodel.FailInvalid},
+		{"zero unit step", tb + "STEP 0s", []sqlmodel.Value{from, to}, sqlmodel.FailInvalid},
+		{"sub-microsecond unit step", tb + "STEP 0.1us", []sqlmodel.Value{from, to}, sqlmodel.FailInvalid},
 		{"approx_percentile above 1", "SELECT approx_percentile(e.f, 1.5) AS q FROM an_probe AS e", nil, sqlmodel.FailRange},
 		{"approx_percentile below 0", "SELECT approx_percentile(e.f, -0.1) AS q FROM an_probe AS e", nil, sqlmodel.FailRange},
 		{"coalesce invalid zone fill", "SELECT COALESCE(date_trunc('hour', e.at, $p3), e.at) AS b, count(*) AS c FROM an_probe AS e GROUP BY date_trunc('hour', e.at, $p3) FILL FROM $p1 TO $p2 STEP '1 hour' TIME ZONE $p3", []sqlmodel.Value{from, to, history.StringValue("Mars/Olympus_Mons")}, sqlmodel.FailInvalid},

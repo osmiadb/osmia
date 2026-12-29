@@ -6,6 +6,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
 // lexer splits a statement into tokens. It reads one token at a time, so
@@ -134,19 +135,27 @@ func (l *lexer) quoted(start int, q byte, msg dberr.ConstMsg) string {
 	}
 }
 
-// number reads a numeric literal: digits with an optional fraction and an
-// optional exponent. A letter or a digit right after the literal is an
-// error, so that "1abc" is not read as "1" and a name.
+// number reads a numeric literal (digits with an optional fraction and an
+// optional exponent) or, when a digit-leading integer or decimal mantissa with
+// no exponent is immediately followed by an ASCII letter, a size literal or an
+// interval literal. Any other letter, digit, '_', '.', or non-ASCII byte
+// right after the literal is a syntax error, so that "1abc" is not read as
+// "1" and a name.
 func (l *lexer) number() token {
 	start := l.off
 	kind := tInt
 	l.digits()
+	fracEmpty := false
 	if l.off < len(l.src) && l.src[l.off] == '.' {
 		kind = tDecimal
 		l.off++
+		fracStart := l.off
 		l.digits()
+		fracEmpty = l.off == fracStart
 	}
+	hasExp := false
 	if l.off < len(l.src) && (l.src[l.off] == 'e' || l.src[l.off] == 'E') {
+		hasExp = true
 		kind = tFloat
 		l.off++
 		if l.off < len(l.src) && (l.src[l.off] == '+' || l.src[l.off] == '-') {
@@ -157,12 +166,46 @@ func (l *lexer) number() token {
 		}
 		l.digits()
 	}
-	if l.off < len(l.src) {
-		if c := l.src[l.off]; isDigit(c) || isLetter(c) || c == '_' || c == '.' || c >= utf8.RuneSelf {
-			fail(l.off, "a number is followed by a letter, a digit, or '.'")
+	if !hasExp && !fracEmpty && isDigit(l.src[start]) && l.off < len(l.src) && isLetter(l.src[l.off]) {
+		if tok, ok := l.scanUnitLiteral(start); ok {
+			return tok
 		}
 	}
+	if l.off < len(l.src) && isNumberTrailer(l.src[l.off]) {
+		fail(l.off, "a number is followed by a letter, a digit, or '.'")
+	}
 	return token{kind: kind, pos: start, text: l.src[start:l.off]}
+}
+
+func (l *lexer) scanUnitLiteral(start int) (token, bool) {
+	unitEnd := l.off
+	for unitEnd < len(l.src) && isLetter(l.src[unitEnd]) {
+		unitEnd++
+	}
+	if isSizeUnit(l.src[l.off:unitEnd]) && (unitEnd >= len(l.src) || !isNumberTrailer(l.src[unitEnd])) {
+		l.off = unitEnd
+		return token{kind: tSize, pos: start, text: l.src[start:unitEnd]}, true
+	}
+	if n, ok := timeval.ScanUnitInterval(l.src[start:]); ok {
+		end := start + n
+		if end >= len(l.src) || !isNumberTrailer(l.src[end]) {
+			l.off = end
+			return token{kind: tInterval, pos: start, text: l.src[start:end]}, true
+		}
+	}
+	return token{}, false
+}
+
+func isSizeUnit(s string) bool {
+	switch s {
+	case "B", "KiB", "MiB", "GiB", "TiB":
+		return true
+	}
+	return false
+}
+
+func isNumberTrailer(c byte) bool {
+	return isDigit(c) || isLetter(c) || c == '_' || c == '.' || c >= utf8.RuneSelf
 }
 
 func (l *lexer) digits() {

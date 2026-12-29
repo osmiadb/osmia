@@ -44,53 +44,172 @@ const (
 	microsPerHour   = 60 * microsPerMinute
 )
 
-// AppendFormat appends the text of the interval: the terms of days, hours,
-// minutes, and seconds, in this order, without the terms that are 0. A
-// fraction of a second is a decimal fraction of the seconds, without
-// trailing zeros. The unit of a term whose number is 1 is singular, and the
-// others are plural. Every term of a negative interval has '-'. The
-// interval 0 is "0 seconds".
+// AppendFormat appends the canonical unit text of the interval: "0s" for 0,
+// and otherwise an optional leading '-' followed by the greedy decomposition
+// of its magnitude across d, h, m, s, ms, and us with no spaces.
 func (i Interval) AppendFormat(b []byte) []byte {
 	if i.micros == 0 {
-		return append(b, "0 seconds"...)
+		return append(b, "0s"...)
 	}
 	m := uint64(i.micros)
 	if i.micros < 0 {
+		b = append(b, '-')
 		m = uint64(-i.micros)
 	}
-	first := true
-	term := func(n, micros uint64, unit string) {
-		if n == 0 && micros == 0 {
-			return
-		}
-		if !first {
-			b = append(b, ' ')
-		}
-		first = false
-		if i.micros < 0 {
-			b = append(b, '-')
-		}
-		b = strconv.AppendUint(b, n, 10)
-		if micros != 0 {
-			b = append(b, '.')
-			start := len(b)
-			b = appendDigits(b, int64(micros), 6)
-			for len(b) > start && b[len(b)-1] == '0' {
-				b = b[:len(b)-1]
-			}
-		}
-		b = append(b, ' ')
-		b = append(b, unit...)
-		if n != 1 || micros != 0 {
-			b = append(b, 's')
+	for _, u := range unitIntervalUnits {
+		if q := m / u.micros; q != 0 {
+			b = strconv.AppendUint(b, q, 10)
+			b = append(b, u.name...)
+			m %= u.micros
 		}
 	}
-	term(m/microsPerDay, 0, "day")
-	term(m%microsPerDay/microsPerHour, 0, "hour")
-	term(m%microsPerHour/microsPerMinute, 0, "minute")
-	sec := m % microsPerMinute
-	term(sec/microsPerSecond, sec%microsPerSecond, "second")
 	return b
+}
+
+// unitIntervalUnits lists the units of the unit-interval form in strictly
+// descending order, with each unit's length in microseconds.
+var unitIntervalUnits = [...]struct {
+	name   string
+	micros uint64
+}{
+	{"d", microsPerDay},
+	{"h", microsPerHour},
+	{"m", microsPerMinute},
+	{"s", microsPerSecond},
+	{"ms", 1000},
+	{"us", 1},
+}
+
+func unitIntervalIndex(name string) int {
+	for i, u := range unitIntervalUnits {
+		if u.name == name {
+			return i
+		}
+	}
+	return -1
+}
+
+func isASCIILetter(c byte) bool {
+	return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z'
+}
+
+// ScanUnitInterval scans a unit-interval literal starting at the beginning of
+// s (without a leading '-'). It matches one or more <digits>[.<digits>]<unit>
+// segments with units strictly descending in {d, h, m, s, ms, us} and '.' at
+// most on the final segment. It returns the byte length of the matched prefix
+// and true, or (0, false) when s does not start with a valid unit interval.
+// Range and sub-microsecond checks are performed by ParseUnitInterval.
+func ScanUnitInterval(s string) (end int, ok bool) {
+	i := 0
+	prev := -1
+	for {
+		intStart := i
+		for i < len(s) && isDigit(s[i]) {
+			i++
+		}
+		if i == intStart {
+			return 0, false
+		}
+		hasDot := false
+		if i < len(s) && s[i] == '.' {
+			hasDot = true
+			i++
+			fracStart := i
+			for i < len(s) && isDigit(s[i]) {
+				i++
+			}
+			if i == fracStart {
+				return 0, false
+			}
+		}
+		unitStart := i
+		for i < len(s) && isASCIILetter(s[i]) {
+			i++
+		}
+		idx := unitIntervalIndex(s[unitStart:i])
+		if idx < 0 || idx <= prev {
+			return 0, false
+		}
+		prev = idx
+		if hasDot || i >= len(s) || !isDigit(s[i]) {
+			return i, true
+		}
+	}
+}
+
+// ParseUnitInterval parses a unit-interval text: an optional single leading
+// '-' followed by one or more <digits>[.<digits>]<unit> segments with units
+// strictly descending in {d, h, m, s, ms, us}, '.' at most on the final
+// segment, and no spaces. It fails with INVALID_VALUE when s does not match
+// the form or has a fraction of a microsecond, and with VALUE_OUT_OF_RANGE
+// when the total is outside the range of INTERVAL.
+func ParseUnitInterval(s string) (Interval, error) {
+	iv, matched, err := scanAndParseUnitInterval(s)
+	if !matched {
+		return Interval{}, dberr.New(reasons.InvalidValue, "the INTERVAL text does not match the unit form such as 1h30m, 500ms, or 0s")
+	}
+	return iv, err
+}
+
+func scanAndParseUnitInterval(s string) (iv Interval, matched bool, err error) {
+	if s == "" {
+		return Interval{}, false, nil
+	}
+	negative := s[0] == '-'
+	body := s
+	offset := 0
+	if negative {
+		body = s[1:]
+		offset = 1
+	}
+	end, ok := ScanUnitInterval(body)
+	if !ok || end != len(body) {
+		return Interval{}, false, nil
+	}
+	var total uint64
+	overflow := false
+	for i := 0; i < len(body); {
+		segStart := i
+		intStart := i
+		for i < len(body) && isDigit(body[i]) {
+			i++
+		}
+		intDigits := body[intStart:i]
+		var fracDigits string
+		if i < len(body) && body[i] == '.' {
+			i++
+			fracStart := i
+			for i < len(body) && isDigit(body[i]) {
+				i++
+			}
+			fracDigits = body[fracStart:i]
+		}
+		unitStart := i
+		for i < len(body) && isASCIILetter(body[i]) {
+			i++
+		}
+		idx := unitIntervalIndex(body[unitStart:i])
+		m, exact, fits := termMicros(intDigits, fracDigits, unitIntervalUnits[idx].micros)
+		if !exact {
+			return Interval{}, true, intervalFault(subMicro, offset+segStart)
+		}
+		if !fits {
+			overflow = true
+			continue
+		}
+		var carry uint64
+		total, carry = bits.Add64(total, m, 0)
+		if carry != 0 || total > MaxIntervalMicros {
+			overflow = true
+		}
+	}
+	if overflow {
+		return Interval{}, true, dberr.New(reasons.ValueOutOfRange, "the INTERVAL text is outside "+intervalRange)
+	}
+	if negative {
+		return Interval{micros: -int64(total)}, true, nil
+	}
+	return Interval{micros: int64(total)}, true, nil
 }
 
 // Format returns the text of the interval, as AppendFormat writes it.
@@ -107,9 +226,20 @@ var units = map[string]uint64{
 	"microsecond": 1, "microseconds": 1,
 }
 
-// ParseInterval reads the text of an interval: one or more terms, each a
-// number and a unit, with spaces between the terms and between the number
-// and the unit. The interval is the sum of the terms.
+// ParseInterval reads an interval in either the unit form accepted by
+// ParseUnitInterval or the space-separated word form accepted by
+// parseLegacyInterval. When s matches the unit grammar, errors such as
+// VALUE_OUT_OF_RANGE or a sub-microsecond INVALID_VALUE are returned directly.
+func ParseInterval(s string) (Interval, error) {
+	if iv, matched, err := scanAndParseUnitInterval(s); matched {
+		return iv, err
+	}
+	return parseLegacyInterval(s)
+}
+
+// parseLegacyInterval reads the space-separated word form of an interval: one
+// or more terms, each a number and a unit, with spaces between the terms and
+// between the number and the unit. The interval is the sum of the terms.
 //
 //   - A number is decimal, with an optional '-' before it and an optional
 //     fraction after a '.'. Leading zeros are accepted.
@@ -122,7 +252,7 @@ var units = map[string]uint64{
 // whole number of microseconds. It fails with VALUE_OUT_OF_RANGE when the
 // sum is outside the range of INTERVAL. A term outside the range counts
 // only through the sum, so 4000000 days -1000000 days is 3000000 days.
-func ParseInterval(s string) (Interval, error) {
+func parseLegacyInterval(s string) (Interval, error) {
 	if s == "" {
 		return Interval{}, dberr.New(reasons.InvalidValue, "the INTERVAL text is empty; write one or more terms such as 30 minutes")
 	}

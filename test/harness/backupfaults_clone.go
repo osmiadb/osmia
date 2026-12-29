@@ -47,7 +47,7 @@ import (
 // overdue INFLIGHT receipts were settled in life 2 while paused, and life 2
 // resumed background work.
 func quiesceDestinationFaultRun(ctx context.Context, root string, s Seed, defects []string) (*Result, int, error) {
-	res, life2Settled, life2Resumed, err := runQuiesceFault(ctx, root, s, defects)
+	res, life2Settled, life2Resumed, err := runQuiesceFault(ctx, root, s, defects, 0)
 	if err != nil {
 		return nil, 0, err
 	}

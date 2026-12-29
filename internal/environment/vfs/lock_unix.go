@@ -18,3 +18,18 @@ func lockOpenFlags(extra int) int {
 func flock(f *os.File) error {
 	return syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 }
+
+// unlockFlock releases the flock(2) lock on f's open file description.
+func unlockFlock(f *os.File) error {
+	rc, err := f.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var uerr error
+	if err := rc.Control(func(fd uintptr) {
+		uerr = syscall.Flock(int(fd), syscall.LOCK_UN)
+	}); err != nil {
+		return err
+	}
+	return uerr
+}

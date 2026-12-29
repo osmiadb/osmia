@@ -5,6 +5,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"sync"
 	"syscall"
 )
 
@@ -125,6 +126,41 @@ func (OS) LockCreate(name string) (io.Closer, error) {
 	return lockOS(name, os.O_CREATE|os.O_EXCL, nil)
 }
 
+// fileLock owns an *os.File holding an exclusive flock(2) lock.
+type fileLock struct {
+	mu sync.Mutex
+	f  *os.File
+}
+
+// Close releases the lock via closeLocked. Calling Close more than once
+// returns os.ErrClosed.
+func (l *fileLock) Close() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.f == nil {
+		return os.ErrClosed
+	}
+	f := l.f
+	l.f = nil
+	return closeLocked(f)
+}
+
+// closeLocked unlocks f's open file description before closing f. On Unix,
+// CLONE_VFORK suspends only the calling thread of forkExec, so another
+// thread's Close can run while a child still holds a duplicate O_CLOEXEC
+// descriptor before execve; unlocking the open file description ensures the
+// lock is released before Close returns.
+func closeLocked(f *os.File) error {
+	return errors.Join(unlockErr(f), f.Close())
+}
+
+func unlockErr(f *os.File) error {
+	if err := unlockFlock(f); err != nil {
+		return pathError("unlock", f.Name(), err)
+	}
+	return nil
+}
+
 // lockOS opens name with lockOpenFlags(extraFlags), acquires flock(2), and
 // verifies via f.Stat and os.Lstat that the locked inode is still the entry
 // at name. afterOpen, when non-nil, runs once between open and flock. With
@@ -170,10 +206,10 @@ func lockOS(name string, extraFlags int, afterOpen func(*os.File)) (io.Closer, e
 		pi, perr := os.Lstat(name)
 		same := perr == nil && os.SameFile(fi, pi)
 		if same && (!excl || pi.Size() == 0) {
-			return f, nil
+			return &fileLock{f: f}, nil
 		}
-		if cerr := f.Close(); cerr != nil {
-			return nil, pathError("lock", name, cerr)
+		if cerr := closeLocked(f); cerr != nil {
+			return nil, cerr
 		}
 		if perr != nil && !errors.Is(perr, fs.ErrNotExist) {
 			return nil, pathError("lock", name, perr)
@@ -219,7 +255,7 @@ func (OS) LockDir(name string) (io.Closer, error) {
 		}
 		return nil, err
 	}
-	return f, nil
+	return &fileLock{f: f}, nil
 }
 
 // lockOpenedDir locks f, which was opened from name. The holder of a lock can
@@ -231,14 +267,14 @@ func lockOpenedDir(f *os.File, name string) error {
 	}
 	held, err := f.Stat()
 	if err != nil {
-		return err
+		return errors.Join(err, unlockErr(f))
 	}
 	now, err := os.Stat(name)
 	if err != nil {
-		return err
+		return errors.Join(err, unlockErr(f))
 	}
 	if !os.SameFile(held, now) {
-		return pathError("lockdir", name, syscall.ENOENT)
+		return errors.Join(pathError("lockdir", name, syscall.ENOENT), unlockErr(f))
 	}
 	return nil
 }

@@ -14,3 +14,6 @@ func lockOpenFlags(extra int) int {
 
 // flock fails, because this operating system has no flock(2).
 func flock(*os.File) error { return errors.ErrUnsupported }
+
+// unlockFlock fails, because this operating system has no flock(2).
+func unlockFlock(*os.File) error { return errors.ErrUnsupported }

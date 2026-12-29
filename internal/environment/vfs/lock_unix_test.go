@@ -4,6 +4,7 @@ package vfs
 
 import (
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -112,7 +113,7 @@ func TestLockOSDetectsUnlinkedAndReplacedInode(t *testing.T) {
 			t.Fatalf("Lock after unlink: %v", err)
 		}
 		defer func() { _ = l.Close() }()
-		fi, err := l.(*os.File).Stat()
+		fi, err := l.(*fileLock).f.Stat()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -301,4 +302,190 @@ func TestLockOSDetectsUnlinkedAndReplacedInode(t *testing.T) {
 			t.Fatalf("outside file altered: got=%q err=%v", got, err)
 		}
 	})
+}
+
+func dupLockFD(t *testing.T, l io.Closer) int {
+	t.Helper()
+	dupFD, err := syscall.Dup(int(l.(*fileLock).f.Fd()))
+	if err != nil {
+		t.Fatalf("dup lock fd: %v", err)
+	}
+	t.Cleanup(func() { _ = syscall.Close(dupFD) })
+	return dupFD
+}
+
+// TestLockCloseReleasesWithDupFD duplicates the locked descriptor to force a
+// second reference to the same open file description (matching a forked child
+// between clone and execve) and verifies Close still releases the flock before
+// returning.
+func TestLockCloseReleasesWithDupFD(t *testing.T) {
+	t.Run("Lock", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "lock")
+		l, err := (OS{}).Lock(p)
+		if err != nil {
+			t.Fatalf("Lock: %v", err)
+		}
+		_ = dupLockFD(t, l)
+		if err := l.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		l2, err := (OS{}).Lock(p)
+		if err != nil {
+			t.Fatalf("Lock after Close with dup fd open: %v", err)
+		}
+		if err := l2.Close(); err != nil {
+			t.Fatalf("second Close: %v", err)
+		}
+	})
+
+	t.Run("LockExisting", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "lock")
+		if err := os.WriteFile(p, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		l, err := (OS{}).LockExisting(p)
+		if err != nil {
+			t.Fatalf("LockExisting: %v", err)
+		}
+		_ = dupLockFD(t, l)
+		if err := l.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		l2, err := (OS{}).LockExisting(p)
+		if err != nil {
+			t.Fatalf("LockExisting after Close with dup fd open: %v", err)
+		}
+		if err := l2.Close(); err != nil {
+			t.Fatalf("second Close: %v", err)
+		}
+	})
+
+	t.Run("LockCreate", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "lock")
+		l, err := (OS{}).LockCreate(p)
+		if err != nil {
+			t.Fatalf("LockCreate: %v", err)
+		}
+		_ = dupLockFD(t, l)
+		if err := l.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		l2, err := (OS{}).LockExisting(p)
+		if err != nil {
+			t.Fatalf("LockExisting after LockCreate.Close with dup fd open: %v", err)
+		}
+		if err := l2.Close(); err != nil {
+			t.Fatalf("second Close: %v", err)
+		}
+	})
+
+	t.Run("LockDir", func(t *testing.T) {
+		d := filepath.Join(t.TempDir(), "dir")
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		l, err := (OS{}).LockDir(d)
+		if err != nil {
+			t.Fatalf("LockDir: %v", err)
+		}
+		_ = dupLockFD(t, l)
+		if err := l.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		l2, err := (OS{}).LockDir(d)
+		if err != nil {
+			t.Fatalf("LockDir after Close with dup fd open: %v", err)
+		}
+		if err := l2.Close(); err != nil {
+			t.Fatalf("second Close: %v", err)
+		}
+	})
+}
+
+func TestLockOSFailureAfterFlockReleasesWithDupFD(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "mark")
+	var dupFD int
+	_, err := lockOS(p, os.O_CREATE|os.O_EXCL, func(f *os.File) {
+		var derr error
+		dupFD, derr = syscall.Dup(int(f.Fd()))
+		if derr != nil {
+			t.Errorf("dup: %v", derr)
+		}
+		if werr := os.WriteFile(p, []byte("x"), 0o600); werr != nil {
+			t.Errorf("write: %v", werr)
+		}
+	})
+	t.Cleanup(func() {
+		if dupFD > 0 {
+			_ = syscall.Close(dupFD)
+		}
+	})
+	if !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("lockOS = %v, want fs.ErrExist", err)
+	}
+	l2, err := (OS{}).LockExisting(p)
+	if err != nil {
+		t.Fatalf("LockExisting after failed lockOS with dup fd open: %v", err)
+	}
+	if err := l2.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
+func TestLockOpenedDirFailureAfterFlockReleasesWithDupFD(t *testing.T) {
+	for _, replaced := range []bool{false, true} {
+		name := "removed"
+		if replaced {
+			name = "replaced"
+		}
+		t.Run(name, func(t *testing.T) {
+			d := filepath.Join(t.TempDir(), "dir")
+			if err := os.Mkdir(d, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			f, err := openKind(d, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = f.Close() })
+			check, err := openKind(d, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = check.Close() })
+			dupFD, err := syscall.Dup(int(f.Fd()))
+			if err != nil {
+				t.Fatalf("dup: %v", err)
+			}
+			t.Cleanup(func() { _ = syscall.Close(dupFD) })
+			if err := os.Remove(d); err != nil {
+				t.Fatal(err)
+			}
+			if replaced {
+				if err := os.Mkdir(d, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := lockOpenedDir(f, d); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("lockOpenedDir = %v, want fs.ErrNotExist", err)
+			}
+			if err := flock(check); err != nil {
+				t.Fatalf("flock on old dir after failed lockOpenedDir with dup fd open: %v", err)
+			}
+		})
+	}
+}
+
+func TestFileLockDoubleClose(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "lock")
+	l, err := (OS{}).Lock(p)
+	if err != nil {
+		t.Fatalf("Lock: %v", err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatalf("first Close: %v", err)
+	}
+	if err := l.Close(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("second Close = %v, want os.ErrClosed", err)
+	}
 }

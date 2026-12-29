@@ -38,14 +38,14 @@ func TestCreateAlterAndDropConsumer(t *testing.T) {
 				sqlStep(createTKString),
 				sqlStep("CREATE STREAM async_jobs "+tenantEvents),
 				sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"),
-				sqlStep("CREATE CONSUMER email_worker ON async_jobs WITH (max_inflight_per_tenant = 4, ack_wait = '30 seconds', max_deliver = 5, dead_letter_max_age = '30 days', dead_letter_max_size = '1 GiB')"),
+				sqlStep("CREATE CONSUMER email_worker ON async_jobs SET max_delivering_per_tenant = 4, ack_wait = 30s, max_deliver = 5, dead_letter_max_age = 30d, dead_letter_max_bytes = 1GiB"),
 				sqlStep("CREATE CONSUMER public.audit ON public.async_jobs"),
 				sqlStep("CREATE CONSUMER IF NOT EXISTS email_worker ON nope"),
 				sqlStep("CREATE CONSUMER IF NOT EXISTS t ON async_jobs"),
 			)
 			cl.execDDL(t,
-				sqlStep("ALTER CONSUMER email_worker SET (ack_wait = '1 minute', max_deliver = 10, retry_delay_min = '2 seconds', retry_delay_max = '1 hour', max_inflight_per_tenant = 1, dead_letter_max_age = NULL, dead_letter_max_size = NULL)"),
-				sqlStep("ALTER CONSUMER email_worker SET (dead_letter_max_age = '1 day', dead_letter_max_size = '2 MiB')"),
+				sqlStep("ALTER CONSUMER email_worker SET ack_wait = 1m, max_deliver = 10, retry_delay_min = 2s, retry_delay_max = 1h, max_delivering_per_tenant = 1, dead_letter_max_age = NULL, dead_letter_max_bytes = NULL"),
+				sqlStep("ALTER CONSUMER email_worker SET dead_letter_max_age = 1d, dead_letter_max_bytes = 2MiB"),
 			)
 			for _, f := range []struct {
 				sql  string
@@ -61,12 +61,12 @@ func TestCreateAlterAndDropConsumer(t *testing.T) {
 				{"CREATE CONSUMER c ON audit", notFoundOf("STREAM", "public.audit")},
 				{"CREATE CONSUMER c ON nope.async_jobs", notFoundOf("SCHEMA", "nope")},
 				{"CREATE CONSUMER \"Bad\" ON async_jobs", invalidValue},
-				{"ALTER CONSUMER nope SET (max_deliver = 3)", notFoundOf("CONSUMER", "public.nope")},
-				{"ALTER CONSUMER async_jobs SET (max_deliver = 3)", notFoundOf("CONSUMER", "public.async_jobs")},
-				{"ALTER CONSUMER t SET (max_deliver = 3)", notFoundOf("CONSUMER", "public.t")},
-				{"ALTER CONSUMER email_worker SET (filter = '#')", invalidRequest},
-				{"ALTER CONSUMER email_worker SET (start_at = 'EARLIEST')", invalidRequest},
-				{"ALTER STREAM audit SET (max_size = NULL)", notFoundOf("STREAM", "public.audit")},
+				{"ALTER CONSUMER nope SET max_deliver = 3", notFoundOf("CONSUMER", "public.nope")},
+				{"ALTER CONSUMER async_jobs SET max_deliver = 3", notFoundOf("CONSUMER", "public.async_jobs")},
+				{"ALTER CONSUMER t SET max_deliver = 3", notFoundOf("CONSUMER", "public.t")},
+				{"ALTER CONSUMER email_worker SET filter = '#'", invalidRequest},
+				{"ALTER CONSUMER email_worker SET start_at = 'EARLIEST'", invalidRequest},
+				{"ALTER STREAM audit SET max_bytes = NULL", notFoundOf("STREAM", "public.audit")},
 				{"DROP STREAM audit", notFoundOf("STREAM", "public.audit")},
 				{"DROP TABLE audit", notFoundOf("TABLE", "public.audit")},
 				{"DROP CONSUMER t", notFoundOf("CONSUMER", "public.t")},
@@ -97,9 +97,9 @@ func TestCreateAlterAndDropConsumer(t *testing.T) {
 
 // Each setting of a Consumer takes the values of its range, and its default
 // when CREATE CONSUMER does not write it. A Consumer of a Stream with
-// TENANT KEY takes max_inflight_per_tenant and dead_letter_max_size_per_tenant,
-// and one of a Stream without it max_inflight and no
-// dead_letter_max_size_per_tenant but NULL. A value out of the range fails with INVALID_VALUE, a
+// TENANT KEY takes max_delivering_per_tenant and dead_letter_max_bytes_per_tenant,
+// and one of a Stream without it max_delivering and no
+// dead_letter_max_bytes_per_tenant but NULL. A value out of the range fails with INVALID_VALUE, a
 // literal of the wrong kind with TYPE_MISMATCH at the offset of the
 // literal, and NULL for a setting that has no NULL, an unknown setting, the
 // setting of the other kind of Stream, and a setting written twice with
@@ -120,26 +120,26 @@ func TestTheSettingsOfAConsumer(t *testing.T) {
 				{"ev", "START AT EARLIEST"},
 				{"ev", "START AT LATEST"},
 				{"ev", "START AT TIMESTAMP '2026-01-15T09:00:00+09:00'"},
-				{"ev", "WITH (max_inflight = 1)"},
-				{"ev", "WITH (max_inflight = 10000)"},
-				{"tev", "WITH (max_inflight_per_tenant = 1)"},
-				{"tev", "WITH (max_inflight_per_tenant = 1000)"},
-				{"ev", "WITH (ack_wait = '1 second')"},
-				{"ev", "WITH (ack_wait = '1 hour')"},
-				{"ev", "WITH (max_deliver = 1)"},
-				{"ev", "WITH (max_deliver = 1000)"},
-				{"ev", "WITH (retry_delay_min = '1 millisecond')"},
-				{"ev", "WITH (retry_delay_min = '5 minutes')"},
-				{"ev", "WITH (retry_delay_max = '1 second')"},
-				{"ev", "WITH (retry_delay_max = '24 hours')"},
-				{"ev", "WITH (retry_delay_min = '24 hours', retry_delay_max = '24 hours')"},
-				{"ev", "WITH (dead_letter_max_age = '1 second')"},
-				{"ev", "WITH (dead_letter_max_age = NULL)"},
-				{"ev", "WITH (dead_letter_max_size = '1 MiB')"},
-				{"ev", "WITH (dead_letter_max_size = NULL)"},
-				{"tev", "WITH (dead_letter_max_size_per_tenant = '1 MiB')"},
-				{"tev", "WITH (dead_letter_max_size_per_tenant = NULL)"},
-				{"ev", "WITH (dead_letter_max_size_per_tenant = NULL)"},
+				{"ev", "SET max_delivering = 1"},
+				{"ev", "SET max_delivering = 10000"},
+				{"tev", "SET max_delivering_per_tenant = 1"},
+				{"tev", "SET max_delivering_per_tenant = 1000"},
+				{"ev", "SET ack_wait = 1s"},
+				{"ev", "SET ack_wait = 1h"},
+				{"ev", "SET max_deliver = 1"},
+				{"ev", "SET max_deliver = 1000"},
+				{"ev", "SET retry_delay_min = 1ms"},
+				{"ev", "SET retry_delay_min = 5m"},
+				{"ev", "SET retry_delay_max = 1s"},
+				{"ev", "SET retry_delay_max = 24h"},
+				{"ev", "SET retry_delay_min = 24h, retry_delay_max = 24h"},
+				{"ev", "SET dead_letter_max_age = 1s"},
+				{"ev", "SET dead_letter_max_age = NULL"},
+				{"ev", "SET dead_letter_max_bytes = 1MiB"},
+				{"ev", "SET dead_letter_max_bytes = NULL"},
+				{"tev", "SET dead_letter_max_bytes_per_tenant = 1MiB"},
+				{"tev", "SET dead_letter_max_bytes_per_tenant = NULL"},
+				{"ev", "SET dead_letter_max_bytes_per_tenant = NULL"},
 			} {
 				cl.execDDL(t, sqlStep("CREATE CONSUMER c ON "+w.stream+" "+w.clauses), sqlStep("DROP CONSUMER c"))
 			}
@@ -148,55 +148,55 @@ func TestTheSettingsOfAConsumer(t *testing.T) {
 				want            failure
 			}{
 				{"ev", "START AT TIMESTAMP '2026-01-15 09:00:00'", invalidValue},
-				{"ev", "WITH (filter = '#')", invalidRequest},
-				{"ev", "WITH (start_at = 'EARLIEST')", invalidRequest},
-				{"ev", "WITH (max_inflight = 0)", invalidValue},
-				{"ev", "WITH (max_inflight = 10001)", invalidValue},
-				{"ev", "WITH (max_inflight_per_tenant = 1)", invalidRequest},
-				{"tev", "WITH (max_inflight = 1)", invalidRequest},
-				{"tev", "WITH (max_inflight_per_tenant = 0)", invalidValue},
-				{"tev", "WITH (max_inflight_per_tenant = 1001)", invalidValue},
-				{"ev", "WITH (ack_wait = '999 milliseconds')", invalidValue},
-				{"ev", "WITH (ack_wait = '3601 seconds')", invalidValue},
-				{"ev", "WITH (ack_wait = NULL)", invalidRequest},
-				{"ev", "WITH (max_deliver = 0)", invalidValue},
-				{"ev", "WITH (max_deliver = 1001)", invalidValue},
-				{"ev", "WITH (retry_delay_min = '999 microseconds')", invalidValue},
-				{"ev", "WITH (retry_delay_max = '86401 seconds')", invalidValue},
-				{"ev", "WITH (retry_delay_min = '6 minutes')", invalidValue},
-				{"ev", "WITH (retry_delay_max = '999 milliseconds')", invalidValue},
-				{"ev", "WITH (retry_delay_min = '2 seconds', retry_delay_max = '1 second')", invalidValue},
-				{"ev", "WITH (dead_letter_max_age = '999 milliseconds')", invalidValue},
-				{"ev", "WITH (dead_letter_max_size = '1023 KiB')", invalidValue},
-				{"ev", "WITH (dead_letter_max_size_per_tenant = '1 MiB')", invalidRequest},
-				{"tev", "WITH (dead_letter_max_size_per_tenant = '1023 KiB')", invalidValue},
-				{"ev", "WITH (retention = 'LIMITS')", invalidRequest},
-				{"ev", "WITH (max_deliver = 2, max_deliver = 3)", invalidRequest},
-				{"ev", "WITH (max_deliver = 1 + 1)", invalidRequest},
+				{"ev", "SET filter = '#'", invalidRequest},
+				{"ev", "SET start_at = 'EARLIEST'", invalidRequest},
+				{"ev", "SET max_delivering = 0", invalidValue},
+				{"ev", "SET max_delivering = 10001", invalidValue},
+				{"ev", "SET max_delivering_per_tenant = 1", invalidRequest},
+				{"tev", "SET max_delivering = 1", invalidRequest},
+				{"tev", "SET max_delivering_per_tenant = 0", invalidValue},
+				{"tev", "SET max_delivering_per_tenant = 1001", invalidValue},
+				{"ev", "SET ack_wait = 999ms", invalidValue},
+				{"ev", "SET ack_wait = 3601s", invalidValue},
+				{"ev", "SET ack_wait = NULL", invalidRequest},
+				{"ev", "SET max_deliver = 0", invalidValue},
+				{"ev", "SET max_deliver = 1001", invalidValue},
+				{"ev", "SET retry_delay_min = 999us", invalidValue},
+				{"ev", "SET retry_delay_max = 86401s", invalidValue},
+				{"ev", "SET retry_delay_min = 6m", invalidValue},
+				{"ev", "SET retry_delay_max = 999ms", invalidValue},
+				{"ev", "SET retry_delay_min = 2s, retry_delay_max = 1s", invalidValue},
+				{"ev", "SET dead_letter_max_age = 999ms", invalidValue},
+				{"ev", "SET dead_letter_max_bytes = 1023KiB", invalidValue},
+				{"ev", "SET dead_letter_max_bytes_per_tenant = 1MiB", invalidRequest},
+				{"tev", "SET dead_letter_max_bytes_per_tenant = 1023KiB", invalidValue},
+				{"ev", "SET retention = 'LIMITS'", invalidRequest},
+				{"ev", "SET max_deliver = 2, max_deliver = 3", invalidRequest},
+				{"ev", "SET max_deliver = 1 + 1", invalidRequest},
 			} {
 				cl.execDDLFails(t, f.want, sqlStep("CREATE CONSUMER c ON "+f.stream+" "+f.clauses))
 			}
 			for _, f := range []struct{ stream, settings, literal string }{
-				{"tev", "max_inflight_per_tenant = '4'", "'4'"},
-				{"ev", "max_inflight = '4'", "'4'"},
+				{"tev", "max_delivering_per_tenant = '4'", "'4'"},
+				{"ev", "max_delivering = '4'", "'4'"},
 				{"ev", "ack_wait = 30", "30"},
 				{"ev", "max_deliver = '5'", "'5'"},
-				{"ev", "retry_delay_min = INTERVAL '1 second'", "INTERVAL"},
-				{"ev", "dead_letter_max_size = 1048576", "1048576"},
+				{"ev", "retry_delay_min = '1s'", "'1s'"},
+				{"ev", "dead_letter_max_bytes = 1048576", "1048576"},
 			} {
-				sql := "CREATE CONSUMER c ON " + f.stream + " WITH (" + f.settings + ")"
+				sql := "CREATE CONSUMER c ON " + f.stream + " SET " + f.settings
 				cl.execDDLFails(t, failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": sqlOffsetOf(sql, f.literal)}}, sqlStep(sql))
 			}
 			cl.execDDL(t, sqlStep("CREATE CONSUMER c ON ev"))
-			cl.execDDLFails(t, invalidValue, sqlStep("ALTER CONSUMER c SET (retry_delay_max = '999 milliseconds')"))
-			cl.execDDLFails(t, invalidValue, sqlStep("ALTER CONSUMER c SET (retry_delay_min = '6 minutes')"))
-			cl.execDDLFails(t, invalidValue, sqlStep("ALTER CONSUMER c SET (max_deliver = 1001)"))
-			cl.execDDLFails(t, invalidRequest, sqlStep("ALTER CONSUMER c SET (max_deliver = NULL)"))
-			cl.execDDL(t, sqlStep("ALTER CONSUMER c SET (retry_delay_min = '10 minutes', retry_delay_max = '1 hour')"))
-			cl.execDDLFails(t, invalidValue, sqlStep("ALTER CONSUMER c SET (retry_delay_max = '5 minutes')"))
-			cl.execDDL(t, sqlStep("ALTER CONSUMER c SET (retry_delay_max = '10 minutes')"))
-			cl.execDDLFails(t, invalidRequest, sqlStep("ALTER CONSUMER c SET (dead_letter_max_size_per_tenant = '1 MiB')"))
-			cl.execDDL(t, sqlStep("CREATE CONSUMER tc ON tev"), sqlStep("ALTER CONSUMER tc SET (dead_letter_max_size_per_tenant = '2 MiB')"))
+			cl.execDDLFails(t, invalidValue, sqlStep("ALTER CONSUMER c SET retry_delay_max = 999ms"))
+			cl.execDDLFails(t, invalidValue, sqlStep("ALTER CONSUMER c SET retry_delay_min = 6m"))
+			cl.execDDLFails(t, invalidValue, sqlStep("ALTER CONSUMER c SET max_deliver = 1001"))
+			cl.execDDLFails(t, invalidRequest, sqlStep("ALTER CONSUMER c SET max_deliver = NULL"))
+			cl.execDDL(t, sqlStep("ALTER CONSUMER c SET retry_delay_min = 10m, retry_delay_max = 1h"))
+			cl.execDDLFails(t, invalidValue, sqlStep("ALTER CONSUMER c SET retry_delay_max = 5m"))
+			cl.execDDL(t, sqlStep("ALTER CONSUMER c SET retry_delay_max = 10m"))
+			cl.execDDLFails(t, invalidRequest, sqlStep("ALTER CONSUMER c SET dead_letter_max_bytes_per_tenant = 1MiB"))
+			cl.execDDL(t, sqlStep("CREATE CONSUMER tc ON tev"), sqlStep("ALTER CONSUMER tc SET dead_letter_max_bytes_per_tenant = 2MiB"))
 		},
 	})
 }
@@ -285,7 +285,7 @@ func TestConsumerDDLRunsOnlyInABatchOfDDL(t *testing.T) {
 					t.Errorf("%s = %v, want INVALID_REQUEST", what, got)
 				}
 			}
-			for _, sql := range []string{"CREATE CONSUMER d ON ev", "ALTER CONSUMER c SET (max_deliver = 3)", "DROP CONSUMER c"} {
+			for _, sql := range []string{"CREATE CONSUMER d ON ev", "ALTER CONSUMER c SET max_deliver = 3", "DROP CONSUMER c"} {
 				got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: sql})
 				invalid("Query of "+sql, got)
 				invalid("ExecuteTx with a tenant ID of "+sql, cl.executeTx(t, inTenant("a", sqlStep(sql))))
@@ -293,9 +293,9 @@ func TestConsumerDDLRunsOnlyInABatchOfDDL(t *testing.T) {
 				invalid("ExecuteTx with SELECT of "+sql, cl.executeTx(t, sqlBatch("SELECT 1", sql)))
 			}
 			cl.execDDLFails(t, existsAlready("CONSUMER", "public.c"), sqlStep("CREATE CONSUMER c ON ev"))
-			cl.execDDL(t, sqlStep("ALTER CONSUMER c SET (max_deliver = 3)"))
+			cl.execDDL(t, sqlStep("ALTER CONSUMER c SET max_deliver = 3"))
 			versions := make([]uint64, 0, 3)
-			for _, sql := range []string{"CREATE CONSUMER d ON ev", "ALTER CONSUMER d SET (max_deliver = 3)", "DROP CONSUMER d"} {
+			for _, sql := range []string{"CREATE CONSUMER d ON ev", "ALTER CONSUMER d SET max_deliver = 3", "DROP CONSUMER d"} {
 				got, _, hdrs := cl.execTxWithHeaders(t, sqlBatch(sql))
 				if got.code != 0 {
 					t.Fatalf("%s = %v", sql, got)

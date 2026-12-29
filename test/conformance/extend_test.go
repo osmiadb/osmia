@@ -34,7 +34,7 @@ func (c *client) extendWith(t *testing.T, req *osmiav1.ExtendRequest, minVersion
 func TestExtendMovesTheDeadlineOfADelivery(t *testing.T) {
 	parallel(t)
 	runScenario(t, settleClockScenario(BatchOnly("Extend is no transaction"), func(t *testing.T, cl, worker *client, adv func(time.Duration) time.Time) {
-		const settings = " WITH (ack_wait = '10 seconds', max_deliver = 5, retry_delay_min = '1 hour', retry_delay_max = '1 hour')"
+		const settings = " SET ack_wait = 10s, max_deliver = 5, retry_delay_min = 1h, retry_delay_max = 1h"
 		cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM jobs "+globalEvents), sqlStep("CREATE CONSUMER w ON jobs"+settings),
 			sqlStep("CREATE STREAM tjobs "+tenantEvents), sqlStep("CREATE CONSUMER tw ON tjobs"+settings))
 		cl.emitIn(t, "", emitStep("a"), emitStep("b"))
@@ -86,13 +86,13 @@ func TestExtendMovesTheDeadlineOfADelivery(t *testing.T) {
 func TestDeferDeliversTheEventAgainWithItsDeliverCount(t *testing.T) {
 	parallel(t)
 	runScenario(t, consumeClockScenario(func(t *testing.T, cl *client, adv func(time.Duration) time.Time) {
-		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs WITH (max_defer = 2)"))
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs SET max_defer = 2"))
 		cl.emitIn(t, "", emitStep("d"))
 		cs := cl.consume(t, "w")
 		cs.credit(t, 1)
 		first := cs.next(t)
 		cl.failsIn(t, "", failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}, sqlStep("DEFER ON w 'no receipt' DELAY NULL"))
-		cl.batch(t, sqlStep("DEFER ON w $p1 DELAY INTERVAL '5 seconds' REASON 'rate limited'", stringValue(first.GetReceipt())))
+		cl.batch(t, sqlStep("DEFER ON w $p1 DELAY 5s REASON 'rate limited'", stringValue(first.GetReceipt())))
 		cs.credit(t, 1)
 		cs.quiet(t)
 		adv(5 * time.Second)
@@ -101,7 +101,7 @@ func TestDeferDeliversTheEventAgainWithItsDeliverCount(t *testing.T) {
 			t.Fatalf("after DEFER, the stream got %v, want the event again with the deliver_count %d", second, first.GetDeliverCount())
 		}
 		tx := cl.begin(t, &osmiav1.BeginTx{})
-		tx.run(t, sqlStep("DEFER ON w $p1 DELAY INTERVAL '0 seconds'", stringValue(second.GetReceipt())))
+		tx.run(t, sqlStep("DEFER ON w $p1 DELAY 0s", stringValue(second.GetReceipt())))
 		if got := tx.commit(t); got.code != 0 {
 			t.Fatalf("CommitTx after a DEFER = %v, want committed", got)
 		}
@@ -110,7 +110,7 @@ func TestDeferDeliversTheEventAgainWithItsDeliverCount(t *testing.T) {
 		if third.GetDeliverCount() != first.GetDeliverCount() {
 			t.Fatalf("after the second DEFER, the stream got %v, want the deliver_count %d", third, first.GetDeliverCount())
 		}
-		cl.batch(t, sqlStep("DEFER ON w $p1 DELAY INTERVAL '0 seconds'", stringValue(third.GetReceipt())))
+		cl.batch(t, sqlStep("DEFER ON w $p1 DELAY 0s", stringValue(third.GetReceipt())))
 		cs.credit(t, 1)
 		cs.quiet(t)
 		cl.checkTx(t, "", "SELECT type, _dead_letter_reason, _last_error FROM dead_letters(w)",

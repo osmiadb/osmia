@@ -275,8 +275,8 @@ func TestAuthJWTAlgorithmsTransportsAndAudit(t *testing.T) {
 	admin := newBearerClient(t, s, string(rawAdmin))
 	if _, err := admin.db.ExecuteCatalogTx(t.Context(), &osmiav1.ExecuteCatalogTxRequest{
 		Statements: []*osmiav1.SqlStep{
-			sqlStep("CREATE TOKEN ISSUER https_idp FOR 'https://tls-idp.example' WITH (jwks_url = '" + tlsSrv.URL() + "', audience = 'osmia', roles = ARRAY['admin'])"),
-			sqlStep("CREATE TOKEN ISSUER http_idp FOR 'https://http-idp.example' WITH (jwks_url = '" + httpSrv.URL() + "', audience = 'osmia', roles = ARRAY['admin'])"),
+			sqlStep("CREATE TOKEN ISSUER https_idp FOR 'https://tls-idp.example' SET jwks_url = '" + tlsSrv.URL() + "', audience = 'osmia', roles = ARRAY['admin']"),
+			sqlStep("CREATE TOKEN ISSUER http_idp FOR 'https://http-idp.example' SET jwks_url = '" + httpSrv.URL() + "', audience = 'osmia', roles = ARRAY['admin']"),
 		},
 	}); err != nil {
 		t.Fatalf("create issuers: %v", err)
@@ -363,13 +363,13 @@ func TestAuthJWTAll15FailureCausesAndStage9AndCooldown(t *testing.T) {
 	if _, err := admin.db.ExecuteCatalogTx(t.Context(), &osmiav1.ExecuteCatalogTxRequest{
 		Statements: []*osmiav1.SqlStep{
 			sqlStep("CREATE ROLE r_app"),
-			sqlStep("CREATE TOKEN exp_tok WITH (role = 'r_app', sha256 = '" + expTokHex + "', expires_at = '" + expiredAt + "')"),
-			sqlStep("CREATE TOKEN ISSUER idp_main FOR 'https://idp.example' WITH (jwks_url = '" + mainSrv.URL() + "', audience = 'osmia-main', roles = ARRAY['r_app'], role_claim = 'osmia_roles')"),
-			sqlStep("CREATE TOKEN ISSUER idp_pin_a FOR 'https://idp.example' WITH (jwks_url = '" + mainSrv.URL() + "', audience = 'osmia-pin', subject = 'svc-a', roles = ARRAY['monitor'])"),
-			sqlStep("CREATE TOKEN ISSUER idp_pin_b FOR 'https://idp.example' WITH (jwks_url = '" + mainSrv.URL() + "', audience = 'osmia-pin', subject = 'svc-b', roles = ARRAY['r_app'])"),
-			sqlStep("CREATE TOKEN ISSUER idp_pin_c FOR 'https://idp.example' WITH (jwks_url = '" + mainSrv.URL() + "', audience = 'osmia-pin-c', subject = 'svc-c', roles = ARRAY['r_app'])"),
-			sqlStep("CREATE TOKEN ISSUER idp_other FOR 'https://idp.example' WITH (jwks_url = '" + mainSrv.URL() + "', audience = 'osmia-other', roles = ARRAY['r_app'])"),
-			sqlStep("CREATE TOKEN ISSUER idp_unavail FOR 'https://unavail.example' WITH (jwks_url = '" + unavailSrv.URL() + "', audience = 'osmia', roles = ARRAY['r_app'])"),
+			sqlStep("CREATE TOKEN exp_tok SET role = 'r_app', sha256 = '" + expTokHex + "', expires_at = '" + expiredAt + "'"),
+			sqlStep("CREATE TOKEN ISSUER idp_main FOR 'https://idp.example' SET jwks_url = '" + mainSrv.URL() + "', audience = 'osmia-main', roles = ARRAY['r_app'], role_claim = 'osmia_roles'"),
+			sqlStep("CREATE TOKEN ISSUER idp_pin_a FOR 'https://idp.example' SET jwks_url = '" + mainSrv.URL() + "', audience = 'osmia-pin', subject = 'svc-a', roles = ARRAY['monitor']"),
+			sqlStep("CREATE TOKEN ISSUER idp_pin_b FOR 'https://idp.example' SET jwks_url = '" + mainSrv.URL() + "', audience = 'osmia-pin', subject = 'svc-b', roles = ARRAY['r_app']"),
+			sqlStep("CREATE TOKEN ISSUER idp_pin_c FOR 'https://idp.example' SET jwks_url = '" + mainSrv.URL() + "', audience = 'osmia-pin-c', subject = 'svc-c', roles = ARRAY['r_app']"),
+			sqlStep("CREATE TOKEN ISSUER idp_other FOR 'https://idp.example' SET jwks_url = '" + mainSrv.URL() + "', audience = 'osmia-other', roles = ARRAY['r_app']"),
+			sqlStep("CREATE TOKEN ISSUER idp_unavail FOR 'https://unavail.example' SET jwks_url = '" + unavailSrv.URL() + "', audience = 'osmia', roles = ARRAY['r_app']"),
 		},
 	}); err != nil {
 		t.Fatalf("setup ExecuteCatalogTx: %v", err)
@@ -596,7 +596,7 @@ func TestAuthJWTLastAdminIssuerActivation(t *testing.T) {
 		Statements: []*osmiav1.SqlStep{
 			sqlStep("CREATE TENANT TYPE ws_id AS STRING"),
 			sqlStep("CREATE ROLE r_non_admin"),
-			sqlStep("CREATE TOKEN ISSUER adm_iss FOR 'https://adm.example' WITH (jwks_url = '" + admSrv.URL() + "', audience = 'osmia', roles = ARRAY['admin'])"),
+			sqlStep("CREATE TOKEN ISSUER adm_iss FOR 'https://adm.example' SET jwks_url = '" + admSrv.URL() + "', audience = 'osmia', roles = ARRAY['admin']"),
 		},
 	}); err != nil {
 		t.Fatalf("create adm_iss: %v", err)
@@ -626,8 +626,8 @@ func TestAuthJWTLastAdminIssuerActivation(t *testing.T) {
 
 	for name, sql := range map[string]string{
 		"drop_last_admin_issuer":  "DROP TOKEN ISSUER adm_iss",
-		"scope_last_admin_issuer": "ALTER TOKEN ISSUER adm_iss SET (tenant_type = 'ws_id', tenant_claim = 'ws')",
-		"strip_admin_role_issuer": "ALTER TOKEN ISSUER adm_iss SET (roles = ARRAY['r_non_admin'])",
+		"scope_last_admin_issuer": "ALTER TOKEN ISSUER adm_iss SET tenant_type = 'ws_id', tenant_claim = 'ws'",
+		"strip_admin_role_issuer": "ALTER TOKEN ISSUER adm_iss SET roles = ARRAY['r_non_admin']",
 	} {
 		_, err := jwtAdmin.db.ExecuteCatalogTx(t.Context(), &osmiav1.ExecuteCatalogTxRequest{
 			Statements: []*osmiav1.SqlStep{sqlStep(sql)},
@@ -642,7 +642,7 @@ func TestAuthJWTLastAdminIssuerActivation(t *testing.T) {
 	if _, err := jwtAdmin.db.ExecuteCatalogTx(t.Context(), &osmiav1.ExecuteCatalogTxRequest{
 		Statements: []*osmiav1.SqlStep{
 			sqlStep("DROP TOKEN ISSUER adm_iss"),
-			sqlStep("CREATE TOKEN ISSUER adm_iss_2 FOR 'https://adm2.example' WITH (jwks_url = '" + admSrv.URL() + "', audience = 'osmia', roles = ARRAY['admin'])"),
+			sqlStep("CREATE TOKEN ISSUER adm_iss_2 FOR 'https://adm2.example' SET jwks_url = '" + admSrv.URL() + "', audience = 'osmia', roles = ARRAY['admin']"),
 		},
 	}); err != nil {
 		t.Fatalf("atomic issuer handoff failed: %v", err)

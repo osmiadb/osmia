@@ -53,7 +53,7 @@ func crossFencedServer(t *testing.T, c combination) fenceClient {
 		cl.batchIn(t, tn,
 			sqlStep("INSERT INTO cf_t (k, v) VALUES ($p1, $p2), ($p3, $p2)", int64Value(10*n), int64Value(n), int64Value(10*n+1)),
 			sqlStep("EMIT INTO cf_s (n) VALUES ($p1)", int64Value(n)),
-			sqlStep("EMIT INTO cf_s (n) VALUES ($p1) VISIBLE AFTER INTERVAL '1 hour'", int64Value(-n)),
+			sqlStep("EMIT INTO cf_s (n) VALUES ($p1) VISIBLE AFTER 1h", int64Value(-n)),
 			sqlStep("EMIT INTO cf_q (n) VALUES ($p1)", int64Value(n)),
 			sqlStep("INSERT INTO dead_letters(cf_q) (n) VALUES ($p1)", int64Value(n)))
 	}

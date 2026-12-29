@@ -104,12 +104,12 @@ func TestAuthEvictionAlterDropRevokeExpiryAndHeldStreams(t *testing.T) {
 			sqlStep("GRANT CONSUME ON CONSUMER public.c_disk TO r_disk_rev"),
 			sqlStep("CREATE ROLE r_exp"),
 			sqlStep("GRANT CONSUME ON CONSUMER public.c TO r_exp"),
-			sqlStep("CREATE TOKEN alt_tok WITH (role = 'r_alt', sha256 = '" + altHex + "')"),
-			sqlStep("CREATE TOKEN drop_tok WITH (role = 'r_drop', sha256 = '" + dropHex + "')"),
-			sqlStep("CREATE TOKEN rev_tok WITH (role = 'r_rev', sha256 = '" + revHex + "')"),
-			sqlStep("CREATE TOKEN fence_rev_tok WITH (role = 'r_fence_rev', sha256 = '" + fenceRevHex + "')"),
-			sqlStep("CREATE TOKEN disk_rev_tok WITH (role = 'r_disk_rev', sha256 = '" + diskRevHex + "')"),
-			sqlStep("CREATE TOKEN exp_tok WITH (role = 'r_exp', sha256 = '" + expHex + "', expires_at = '" + expAt + "')"),
+			sqlStep("CREATE TOKEN alt_tok SET role = 'r_alt', sha256 = '" + altHex + "'"),
+			sqlStep("CREATE TOKEN drop_tok SET role = 'r_drop', sha256 = '" + dropHex + "'"),
+			sqlStep("CREATE TOKEN rev_tok SET role = 'r_rev', sha256 = '" + revHex + "'"),
+			sqlStep("CREATE TOKEN fence_rev_tok SET role = 'r_fence_rev', sha256 = '" + fenceRevHex + "'"),
+			sqlStep("CREATE TOKEN disk_rev_tok SET role = 'r_disk_rev', sha256 = '" + diskRevHex + "'"),
+			sqlStep("CREATE TOKEN exp_tok SET role = 'r_exp', sha256 = '" + expHex + "', expires_at = '" + expAt + "'"),
 		},
 	}); err != nil {
 		t.Fatalf("admin setup: %v", err)
@@ -119,7 +119,7 @@ func TestAuthEvictionAlterDropRevokeExpiryAndHeldStreams(t *testing.T) {
 	csAlt := newBearerClient(t, s, altTok).consume(t, "c")
 	csAlt.awaitSubscribed(t)
 	if _, err := admin.db.ExecuteCatalogTx(t.Context(), &osmiav1.ExecuteCatalogTxRequest{
-		Statements: []*osmiav1.SqlStep{sqlStep("ALTER TOKEN alt_tok SET (sha256 = '" + altNewHex + "')")},
+		Statements: []*osmiav1.SqlStep{sqlStep("ALTER TOKEN alt_tok SET sha256 = '" + altNewHex + "'")},
 	}); err != nil {
 		t.Fatal(err)
 	}

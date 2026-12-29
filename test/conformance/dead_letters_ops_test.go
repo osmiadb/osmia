@@ -273,9 +273,9 @@ func TestARedrivenEventKeepsItsBytesAfterTheStreamDeletesIt(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			_, cl, g, advance := dlqOpsServer(t, c)
 			cl.execDDL(t,
-				sqlStep("CREATE STREAM aged (type Nullable(STRING), payload Nullable(BYTES)) WITH (max_age = '1 minute')"),
+				sqlStep("CREATE STREAM aged (type Nullable(STRING), payload Nullable(BYTES)) SET max_age = 1m"),
 				sqlStep("CREATE CONSUMER a ON aged"),
-				sqlStep("CREATE STREAM ring (type Nullable(STRING), payload Nullable(BYTES)) WITH (max_size = '1 MiB', on_full = 'DROP_OLDEST')"),
+				sqlStep("CREATE STREAM ring (type Nullable(STRING), payload Nullable(BYTES)) SET max_bytes = 1MiB, on_full = 'DROP_OLDEST'"),
 				sqlStep("CREATE CONSUMER r ON ring"),
 			)
 			cl.emitIn(t, "",
@@ -400,7 +400,7 @@ func TestARedriveOverTheLimitOfTheWritesRepeatsWithLimit(t *testing.T) {
 			_, cl, g, advance := dlqOpsServer(t, c)
 			cl.execDDL(t,
 				sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"),
-				sqlStep("CREATE CONSUMER w ON jobs WITH (max_deliver = 1, ack_wait = '1 second', max_inflight = 1000)"),
+				sqlStep("CREATE CONSUMER w ON jobs SET max_deliver = 1, ack_wait = 1s, max_delivering = 1000"),
 				sqlStep("CREATE TABLE pad (id INT64, v BYTES, PRIMARY KEY (id))"),
 			)
 			const events = 1000
@@ -491,7 +491,7 @@ func TestRedriveReturnsTheEventsAsTheDLQHadThem(t *testing.T) {
 }
 
 // A REDRIVE of the DLQ of a Queue moves its events back to the Queue, which
-// counts them in its max_size and max_size_per_tenant: a REDRIVE that the
+// counts them in its max_bytes and max_bytes_per_tenant: a REDRIVE that the
 // Queue has no room for fails with BUFFER_FULL or TENANT_QUOTA_EXCEEDED, and
 // leaves the DLQ as it was. The DLQ of a Queue does not count in its limits,
 // and a DELETE FROM dead_letters() deletes its events.
@@ -506,8 +506,8 @@ func TestARedriveOfAQueueChecksItsLimits(t *testing.T) {
 			_, cl, g, _ := dlqOpsServer(t, c)
 			cl.execDDL(t,
 				sqlStep(createTKString),
-				sqlStep("CREATE QUEUE gq (type Nullable(STRING), payload Nullable(BYTES)) WITH (max_size = '1 MiB')"),
-				sqlStep("CREATE QUEUE tq "+tenantEvents+" WITH (max_size_per_tenant = '1 MiB')"),
+				sqlStep("CREATE QUEUE gq (type Nullable(STRING), payload Nullable(BYTES)) SET max_bytes = 1MiB"),
+				sqlStep("CREATE QUEUE tq "+tenantEvents+" SET max_bytes_per_tenant = 1MiB"),
 			)
 			big := bytesValue(make([]byte, 600<<10)...)
 			for _, x := range []struct {

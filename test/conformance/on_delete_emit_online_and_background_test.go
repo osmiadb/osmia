@@ -220,8 +220,8 @@ func TestOnDeleteEmitOnlineAndBackgroundDMLJobs(t *testing.T) {
 			cl.execDDL(t,
 				sqlStep(createTKString),
 				sqlStep("CREATE QUEUE gj_q (id INT64, note STRING)"),
-				sqlStep("CREATE QUEUE gj_rej_q (id INT64, pad STRING) WITH (max_size = '1 MiB')"),
-				sqlStep("CREATE STREAM gj_drop_s (id INT64, pad STRING) WITH (max_size = '1 MiB', on_full = 'DROP_OLDEST')"),
+				sqlStep("CREATE QUEUE gj_rej_q (id INT64, pad STRING) SET max_bytes = 1MiB"),
+				sqlStep("CREATE STREAM gj_drop_s (id INT64, pad STRING) SET max_bytes = 1MiB, on_full = 'DROP_OLDEST'"),
 				sqlStep("CREATE QUEUE gj_bad_q (id INT64, note STRING)"),
 				sqlStep("CREATE TABLE gj_del (id INT64, note STRING, PRIMARY KEY (id), ON DELETE h1 EMIT INTO gj_q (id, note) VALUES (id, note), ON DELETE h2 EMIT INTO gj_q (id, note) VALUES (id, note || '-2'))"),
 				sqlStep("CREATE TABLE gj_rej (id INT64, pad STRING, PRIMARY KEY (id), ON DELETE EMIT INTO gj_rej_q (id, pad) VALUES (id, pad))"),
@@ -419,9 +419,9 @@ func TestOnDeleteEmitOnlineAndBackgroundTableTTL(t *testing.T) {
 	s, p, _, cl := startTTLControlled(t, base)
 
 	cl.execDDL(t,
-		sqlStep("CREATE QUEUE q_full (id INT64, pad STRING) WITH (max_size = '1 MiB')"),
+		sqlStep("CREATE QUEUE q_full (id INT64, pad STRING) SET max_bytes = 1MiB"),
 		sqlStep("CREATE QUEUE q_ok (id INT64, pad STRING)"),
-		sqlStep("CREATE STREAM s_drop (id INT64, pad STRING) WITH (max_size = '1 MiB', on_full = 'DROP_OLDEST')"),
+		sqlStep("CREATE STREAM s_drop (id INT64, pad STRING) SET max_bytes = 1MiB, on_full = 'DROP_OLDEST'"),
 		sqlStep("CREATE QUEUE q_col (id INT64, note STRING, CONSTRAINT note_ok CHECK (note <> 'bad'))"),
 		sqlStep(`CREATE TABLE ttl_bf (
 			id INT64,
@@ -429,18 +429,16 @@ func TestOnDeleteEmitOnlineAndBackgroundTableTTL(t *testing.T) {
 			route STRING,
 			pad STRING,
 			PRIMARY KEY (id),
-			TTL (at),
 			ON DELETE h_full EMIT INTO q_full (id, pad) VALUES (id, pad) WHERE (route = 'full'),
 			ON DELETE h_ok EMIT INTO q_ok (id, pad) VALUES (id, pad) WHERE (route = 'ok')
-		)`),
+		) SET ttl = at`),
 		sqlStep(`CREATE TABLE ttl_drop (
 			id INT64,
 			at TIMESTAMP,
 			pad STRING,
 			PRIMARY KEY (id),
-			TTL (at),
 			ON DELETE EMIT INTO s_drop (id, pad) VALUES (id, pad)
-		)`),
+		) SET ttl = at`),
 		sqlStep(`CREATE TABLE ttl_col (
 			id INT64,
 			at TIMESTAMP,

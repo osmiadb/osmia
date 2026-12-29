@@ -489,7 +489,7 @@ roles = ["r2"]
 	// manifest -> server blocks with INVALID_STATE and rolls back ALL drops atomically!
 	admin2Plain := "osmia_tok_" + base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x33}, 32))
 	admin2SHA := authSyncDigest(admin2Plain)
-	execAuthSyncSQL(t, admin, fmt.Sprintf("CREATE TOKEN admin2 WITH (role = 'admin', sha256 = '%s')", admin2SHA))
+	execAuthSyncSQL(t, admin, fmt.Sprintf("CREATE TOKEN admin2 SET role = 'admin', sha256 = '%s'", admin2SHA))
 	admin2 := authSyncBearerClient(s.addr, admin2Plain)
 	execAuthSyncSQL(t, admin2, "DROP TOKEN admin")
 

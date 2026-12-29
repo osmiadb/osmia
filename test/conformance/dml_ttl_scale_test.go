@@ -217,10 +217,10 @@ func TestDMLAndTTLMultiChunkScaleMatrix(t *testing.T) {
 			cl.execDDL(t,
 				sqlStep(createTKString),
 				sqlStep("CREATE QUEUE sc_g_del_q (id INT64, note STRING)"),
-				sqlStep("CREATE TABLE sc_g (id INT64, note STRING, secret STRING TTL (col_exp) SET 'CLEARED', col_exp TIMESTAMP, row_exp TIMESTAMP, pad STRING, PRIMARY KEY (id), INDEX (col_exp), INDEX (row_exp), TTL (row_exp))"),
+				sqlStep("CREATE TABLE sc_g (id INT64, note STRING, secret STRING TTL (col_exp) SET 'CLEARED', col_exp TIMESTAMP, row_exp TIMESTAMP, pad STRING, PRIMARY KEY (id), INDEX (col_exp), INDEX (row_exp)) SET ttl = row_exp"),
 				sqlStep("CREATE TABLE sc_g_dst (id INT64, note STRING, pad STRING, PRIMARY KEY (id), ON DELETE EMIT INTO sc_g_del_q (id, note) VALUES (id, note))"),
 				sqlStep("CREATE QUEUE sc_t_del_q (tn tk_string, id INT64, note STRING) TENANT KEY (tn)"),
-				sqlStep("CREATE TABLE sc_t (tn tk_string, id INT64, note STRING, secret STRING TTL (col_exp) SET 'CLEARED', col_exp TIMESTAMP, row_exp TIMESTAMP, pad STRING, PRIMARY KEY (id), INDEX (col_exp), INDEX (row_exp), TTL (row_exp)) TENANT KEY (tn)"),
+				sqlStep("CREATE TABLE sc_t (tn tk_string, id INT64, note STRING, secret STRING TTL (col_exp) SET 'CLEARED', col_exp TIMESTAMP, row_exp TIMESTAMP, pad STRING, PRIMARY KEY (id), INDEX (col_exp), INDEX (row_exp)) TENANT KEY (tn) SET ttl = row_exp"),
 				sqlStep("CREATE TABLE sc_t_dst (tn tk_string, id INT64, note STRING, pad STRING, PRIMARY KEY (id), ON DELETE EMIT INTO sc_t_del_q (id, note) VALUES (id, note)) TENANT KEY (tn)"),
 			)
 

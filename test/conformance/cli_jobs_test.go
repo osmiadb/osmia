@@ -68,7 +68,7 @@ func TestCLIJobsModesFormatsTagAndAuth(t *testing.T) {
 		"CREATE TABLE cj.items (id INT64, k INT64, PRIMARY KEY (id))",
 		"CREATE ROLE jobs_reader",
 		"GRANT SELECT ON TABLE system.jobs TO jobs_reader",
-		"CREATE TOKEN jobs_reader_tok WITH (role = 'jobs_reader', sha256 = '"+readerSHA+"')",
+		"CREATE TOKEN jobs_reader_tok SET role = 'jobs_reader', sha256 = '"+readerSHA+"'",
 	))
 	assertOK(t, "seed row", execTxErrTenant(t, e.admin, nil, "", "INSERT INTO cj.items (id, k) VALUES (1, 10)"))
 

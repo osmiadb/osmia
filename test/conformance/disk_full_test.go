@@ -33,7 +33,7 @@ func TestDiskFullAdmissionAndRecovery(t *testing.T) {
 		sqlStep("CREATE TABLE t (id INT64, v INT64, PRIMARY KEY (id), INDEX (v))"),
 		sqlStep("CREATE STREAM s (id INT64)"),
 		sqlStep("CREATE CONSUMER c ON s"),
-		sqlStep("CREATE SCHEDULE sc WITH (cron = '* * * * *')"),
+		sqlStep("CREATE SCHEDULE sc SET cron = '* * * * *'"),
 	)
 	if out := cl.executeTx(t, &osmiav1.ExecuteTxRequest{
 		Steps: []*osmiav1.SqlStep{sqlStep("INSERT INTO t (id, v) VALUES (1, 10)")},
@@ -205,8 +205,8 @@ func TestDiskFullAuthFenceNineStagePrecedence(t *testing.T) {
 			sqlStep("CREATE ROLE app_writer"),
 			sqlStep("GRANT ANY TENANT ON TENANT TYPE tk_string TO app_writer"),
 			sqlStep("GRANT SELECT, INSERT ON TABLE public.t TO app_writer"),
-			sqlStep("CREATE TOKEN sel_tok WITH (role = 'app_select', sha256 = '" + selSum + "')"),
-			sqlStep("CREATE TOKEN wri_tok WITH (role = 'app_writer', sha256 = '" + wriSum + "')"),
+			sqlStep("CREATE TOKEN sel_tok SET role = 'app_select', sha256 = '" + selSum + "'"),
+			sqlStep("CREATE TOKEN wri_tok SET role = 'app_writer', sha256 = '" + wriSum + "'"),
 		},
 	}); err != nil {
 		t.Fatalf("admin setup ExecuteCatalogTx: %v", err)

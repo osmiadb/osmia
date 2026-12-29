@@ -300,7 +300,7 @@ func TestAuthOutputLeaksAcrossWireLogsSysviewsAndDisk(t *testing.T) {
 			sqlStep("CREATE ROLE app"),
 			sqlStep("GRANT ANY TENANT ON TENANT TYPE tk_string TO app"),
 			sqlStep("GRANT INSERT ON TABLE public.t TO app"),
-			sqlStep("CREATE TOKEN app_tok WITH (role = 'app', sha256 = '" + appHex + "')"),
+			sqlStep("CREATE TOKEN app_tok SET role = 'app', sha256 = '" + appHex + "'"),
 		},
 	}); err != nil {
 		_ = s.stop(t)
@@ -311,8 +311,8 @@ func TestAuthOutputLeaksAcrossWireLogsSysviewsAndDisk(t *testing.T) {
 
 	// Invalid CREATE TOKEN and ALTER TOKEN passing plaintext osmia_tok_ values as sha256.
 	for _, badSQL := range []string{
-		"CREATE TOKEN leak1 WITH (role = 'app', sha256 = '" + appTok + "')",
-		"ALTER TOKEN app_tok SET (sha256 = '" + badTok + "')",
+		"CREATE TOKEN leak1 SET role = 'app', sha256 = '" + appTok + "'",
+		"ALTER TOKEN app_tok SET sha256 = '" + badTok + "'",
 	} {
 		res, err := admin.db.ExecuteCatalogTx(t.Context(), &osmiav1.ExecuteCatalogTxRequest{
 			Statements: []*osmiav1.SqlStep{sqlStep(badSQL)},

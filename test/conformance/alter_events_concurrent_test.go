@@ -20,7 +20,7 @@ import (
 var eventKinds = []string{"STREAM", "QUEUE"}
 
 // later makes an event of EMIT visible an hour after the commit.
-const later = " VISIBLE AFTER INTERVAL '1 hour'"
+const later = " VISIBLE AFTER 1h"
 
 // eventsSetUp creates the object ev of the kind kind, the table evp that a
 // LINK of ev points to with its row 'p', and the nominal type ev_at over

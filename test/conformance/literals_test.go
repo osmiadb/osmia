@@ -39,7 +39,7 @@ func TestALiteralOfEachFormHasItsType(t *testing.T) {
 				{"UUID '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'", "UUID", uuidValue("0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091")},
 				{"TIMESTAMP '2026-01-15T09:00:00.5+09:00'", "TIMESTAMP", timestampValue(castInstant, 500000000)},
 				{"DATE '2026-01-15'", "DATE", dateValue(2026, 1, 15)},
-				{"INTERVAL '-1 hour -30 minutes'", "INTERVAL", intervalValue(-5400, 0)},
+				{"-1h30m", "INTERVAL", intervalValue(-5400, 0)},
 				{`JSON '{ "b": 1.10, "a": [] }'`, "JSON", jsonValue(`{"a":[],"b":1.10}`)},
 				{"ARRAY['a', 'b']", "Array(STRING)", arrayValue(stringValue("a"), stringValue("b"))},
 				{"ARRAY[1.5, 22.25]", "Array(DECIMAL(4, 2))", arrayValue(decimalValue("1.50"), decimalValue("22.25"))},
@@ -97,7 +97,7 @@ func TestALiteralTakesTheTypeOfItsPlace(t *testing.T) {
 			one := []*osmiav1.Row{values(int64Value(1))}
 			for _, where := range []string{
 				"u = 18446744073709551615", "u > 0", "18446744073709551615 = u", "d = 0.50", "d = 0.5", "d < 0.501", "d < 1", "f = 0.1",
-				"uu = '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'", "dt = '2026-01-15'", "iv > '0 seconds'", "u = 18446744073709551615 AND tz = '2026-01-15T09:00:00+09:00'",
+				"uu = '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'", "dt = '2026-01-15'", "iv > 0s", "u = 18446744073709551615 AND tz = '2026-01-15T09:00:00+09:00'",
 				"u > 0 AND tz = TIMESTAMP '2026-01-15T00:00:00Z'", "'2026-01-15' = DATE '2026-01-15' AND u > 0",
 			} {
 				cl.checkBoth(t, "SELECT id FROM placed WHERE "+where, nil, ids, one, false)
@@ -111,7 +111,7 @@ func TestALiteralTakesTheTypeOfItsPlace(t *testing.T) {
 			mismatch := func(at int) failure {
 				return failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": strconv.Itoa(at)}}
 			}
-			const insert = "INSERT INTO placed (id, u, d, f, uu, tz, dt, iv, j, a, r, m) VALUES (3, 3, 0, 0, '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091', '2026-01-15T09:00:00+09:00', '2026-01-15', '1 day', '1', ARRAY[], NULL, MAP[])"
+			const insert = "INSERT INTO placed (id, u, d, f, uu, tz, dt, iv, j, a, r, m) VALUES (3, 3, 0, 0, '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091', '2026-01-15T09:00:00+09:00', '2026-01-15', 1d, '1', ARRAY[], NULL, MAP[])"
 			for _, cs := range []struct {
 				old, new string
 				want     failure
@@ -126,7 +126,7 @@ func TestALiteralTakesTheTypeOfItsPlace(t *testing.T) {
 				{"'2026-01-15'", "'2026-02-30'", invalid},
 				{"'2026-01-15T09:00:00+09:00'", "'2026-01-15T09:00:00'", invalid},
 				{"'2026-01-15T09:00:00+09:00'", "'0000-12-31T23:59:59Z'", outOfRange},
-				{"'1 day'", "'3652501 days'", outOfRange},
+				{"1d", "3652501d", outOfRange},
 				{"'1', ARRAY", "'{', ARRAY", invalid},
 				{"ARRAY[]", "ARRAY[1.234]", outOfRange},
 				{"ARRAY[]", "ARRAY[NULL]", invalid},
@@ -164,10 +164,10 @@ func TestALiteralTakesTheTypeOfItsPlace(t *testing.T) {
 	}, func(t *testing.T, admin *client) {
 		admin.execDDL(t, sqlStep("CREATE TABLE placed (id INT64, u UINT64, d DECIMAL(12, 2), f FLOAT64, uu UUID, tz TIMESTAMP, dt DATE, iv INTERVAL, j JSON, "+
 			"a Array(DECIMAL(12, 2)), r Nullable(Struct(x INT64, y Nullable(STRING))), m Map(STRING, Array(UINT64)), PRIMARY KEY (u))"))
-		admin.batch(t, sqlStep("INSERT INTO placed (id, u, d, f, uu, tz, dt, iv, j, a, r, m) VALUES (1, 18446744073709551615, 0.5, 0.1, '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091', '2026-01-15T09:00:00+09:00', '2026-01-15', '30 minutes', "+
+		admin.batch(t, sqlStep("INSERT INTO placed (id, u, d, f, uu, tz, dt, iv, j, a, r, m) VALUES (1, 18446744073709551615, 0.5, 0.1, '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091', '2026-01-15T09:00:00+09:00', '2026-01-15', 30m, "+
 			"'{\"a\": 1}', ARRAY[1, 2.5, 1e1], STRUCT(1, NULL), MAP['k' => ARRAY[1]])"),
 			sqlStep("INSERT INTO placed (id, u, d, f, uu, tz, dt, iv, j, a, r, m) VALUES (2, 0, 100, 1, '00000000-0000-0000-0000-000000000000', TIMESTAMP '2026-01-15T00:00:00Z', "+
-				"'0001-01-01', '0 seconds', 'null', ARRAY[], STRUCT(2 AS x, 'z' AS y), MAP[])"))
+				"'0001-01-01', 0s, 'null', ARRAY[], STRUCT(2 AS x, 'z' AS y), MAP[])"))
 	})
 }
 
@@ -189,7 +189,7 @@ func TestTheRangeOfIntervalHoldsBothEnds(t *testing.T) {
 				values(intervalValue(-315576000000, 0)), values(intervalValue(-315575913600, 0)),
 				values(intervalValue(315575913600, 0)), values(intervalValue(315576000000, 0)),
 			}, true)
-			cl.checkBoth(t, "SELECT INTERVAL '3652500 days' AS a, CAST('-315576000000 seconds' AS INTERVAL) AS b, CAST($p1 AS INTERVAL) AS c", []*osmiav1.Value{intervalValue(-315575999999, -999999000)},
+			cl.checkBoth(t, "SELECT 3652500d AS a, CAST('-315576000000s' AS INTERVAL) AS b, CAST($p1 AS INTERVAL) AS c", []*osmiav1.Value{intervalValue(-315575999999, -999999000)},
 				[]*osmiav1.Column{{Name: "a", Type: "INTERVAL"}, {Name: "b", Type: "INTERVAL"}, {Name: "c", Type: "INTERVAL"}},
 				[]*osmiav1.Row{values(intervalValue(315576000000, 0), intervalValue(-315576000000, 0), intervalValue(-315575999999, -999999000))}, true)
 			outOfRange := failure{code: connect.CodeOutOfRange, reason: "VALUE_OUT_OF_RANGE"}
@@ -200,17 +200,17 @@ func TestTheRangeOfIntervalHoldsBothEnds(t *testing.T) {
 				}
 			}
 			for _, sql := range []string{
-				"SELECT INTERVAL '3652500 days 1 microsecond' AS a",
-				"SELECT INTERVAL '-3652500 days -1 microsecond' AS a",
-				"SELECT CAST('315576000000.000001 seconds' AS INTERVAL) AS a",
-				"INSERT INTO spans (k) VALUES ('-315576000000.000001 seconds')",
-				"SELECT CAST(JSON '[\"3652501 days\"]' AS Array(INTERVAL)) AS a",
+				"SELECT 3652500d1us AS a",
+				"SELECT -3652500d1us AS a",
+				"SELECT CAST('315576000000.000001s' AS INTERVAL) AS a",
+				"INSERT INTO spans (k) VALUES (-315576000000.000001s)",
+				"SELECT CAST(JSON '[\"3652501d\"]' AS Array(INTERVAL)) AS a",
 			} {
 				cl.fails(t, outOfRange, sqlStep(sql))
 			}
 		},
 	}, func(t *testing.T, admin *client) {
 		admin.execDDL(t, sqlStep("CREATE TABLE spans (k INTERVAL, PRIMARY KEY (k))"))
-		admin.batch(t, sqlStep("INSERT INTO spans (k) VALUES ($p1), ($p2), (INTERVAL '-3652499 days'), ('3652499 days')", intervalValue(315576000000, 0), intervalValue(-315576000000, 0)))
+		admin.batch(t, sqlStep("INSERT INTO spans (k) VALUES ($p1), ($p2), (-3652499d), (3652499d)", intervalValue(315576000000, 0), intervalValue(-315576000000, 0)))
 	})
 }

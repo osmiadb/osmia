@@ -26,9 +26,8 @@ func TestFenceTenantMaintenanceDMLAndTTL(t *testing.T) {
 			expires_at TIMESTAMP,
 			note STRING,
 			PRIMARY KEY (id),
-			INDEX (expires_at),
-			TTL (expires_at)
-		) TENANT KEY (tn)`),
+			INDEX (expires_at)
+		) TENANT KEY (tn) SET ttl = expires_at`),
 		sqlStep(`CREATE TABLE fm_col_ttl (
 			tn tk_string,
 			id INT64,

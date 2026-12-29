@@ -54,12 +54,12 @@ func TestCompletedEventsSQLTargetsOutcomesRedriveAndMaxAge(t *testing.T) {
 		cl.execDDL(t,
 			sqlStep(createTKString),
 			sqlStep("CREATE STREAM jobs "+globalEvents),
-			sqlStep("CREATE CONSUMER w ON jobs WITH (ack_wait = '1 minute', max_deliver = 2, max_defer = 2, retry_delay_min = '1 second', retry_delay_max = '1 second')"),
-			sqlStep("CREATE QUEUE gq "+globalEvents+" WITH (ack_wait = '1 minute', max_deliver = 2, max_defer = 2)"),
-			sqlStep("CREATE SCHEDULE sc WITH (cron = '0 0 * * *', ack_wait = '1 minute')"),
+			sqlStep("CREATE CONSUMER w ON jobs SET ack_wait = 1m, max_deliver = 2, max_defer = 2, retry_delay_min = 1s, retry_delay_max = 1s"),
+			sqlStep("CREATE QUEUE gq "+globalEvents+" SET ack_wait = 1m, max_deliver = 2, max_defer = 2"),
+			sqlStep("CREATE SCHEDULE sc SET cron = '0 0 * * *', ack_wait = 1m"),
 			sqlStep("CREATE STREAM tjobs "+tenantEvents),
-			sqlStep("CREATE CONSUMER tw ON tjobs WITH (ack_wait = '1 minute')"),
-			sqlStep("CREATE QUEUE tq "+tenantEvents+" WITH (ack_wait = '1 minute')"),
+			sqlStep("CREATE CONSUMER tw ON tjobs SET ack_wait = 1m"),
+			sqlStep("CREATE QUEUE tq "+tenantEvents+" SET ack_wait = 1m"),
 		)
 
 		// Exact 8-column global and 9-column TENANT KEY schemas.
@@ -155,7 +155,7 @@ func TestCompletedEventsSQLTargetsOutcomesRedriveAndMaxAge(t *testing.T) {
 		}
 
 		// Forward & backward pagination (key-ordered vs heap) across QueryPage and read-only ExecuteTx
-		// before completed_max_age = '0 seconds' drains the records.
+		// before completed_max_age = 0s drains the records.
 		for _, tc := range []struct {
 			sql  string
 			want []string
@@ -178,14 +178,14 @@ func TestCompletedEventsSQLTargetsOutcomesRedriveAndMaxAge(t *testing.T) {
 			completedWalkTx(t, cl, "", tc.sql, 2).check(t, "ReadOnlyTx "+tc.sql, want)
 		}
 
-		// completed_max_age = '0 seconds' stops recording new terminal events.
-		cl.execDDL(t, sqlStep("ALTER CONSUMER w SET (completed_max_age = '0 seconds')"))
+		// completed_max_age = 0s stops recording new terminal events.
+		cl.execDDL(t, sqlStep("ALTER CONSUMER w SET completed_max_age = 0s"))
 		cl.emitIn(t, "", emitStep("after_zero"))
 		cs.credit(t, 1)
 		mZero := cs.next(t)
 		g.settleOK(t, ackAction(mZero.GetReceipt()))
 		if r := cl.queryNotRecorded(t, "", "SELECT _seq FROM completed_events(w) WHERE _seq = 5"); len(r) != 0 {
-			t.Errorf("completed_max_age = '0 seconds' still recorded seq=5: %v", r)
+			t.Errorf("completed_max_age = 0s still recorded seq=5: %v", r)
 		}
 
 		// Queue and Schedule completion records.
@@ -241,7 +241,7 @@ func TestCompletedEventsSQLTargetsOutcomesRedriveAndMaxAge(t *testing.T) {
 		// EXPLAIN output (unpaginated and paginated key_ordered true vs false).
 		cl.checkQueryIn(t, "", "EXPLAIN SELECT * FROM completed_events(w)", explainColumns, []*osmiav1.Row{completedExplainRow("CONSUMER", "w", nil)}, true)
 		cl.checkQueryIn(t, "", "EXPLAIN SELECT * FROM completed_events(gq) WHERE _event_id = UUID '"+termEvID+"'", explainColumns, []*osmiav1.Row{completedExplainRow("QUEUE", "gq", nil, "_event_id")}, true)
-		cl.checkQueryIn(t, "", "EXPLAIN SELECT * FROM completed_events(sc) WHERE _completed_at >= NOW() - INTERVAL '1 hour'", explainColumns, []*osmiav1.Row{completedExplainRow("SCHEDULE", "sc", nil, "_completed_at")}, true)
+		cl.checkQueryIn(t, "", "EXPLAIN SELECT * FROM completed_events(sc) WHERE _completed_at >= NOW() - 1h", explainColumns, []*osmiav1.Row{completedExplainRow("SCHEDULE", "sc", nil, "_completed_at")}, true)
 		tTrue, tFalse := true, false
 		for _, tc := range []struct {
 			sql     string
@@ -365,7 +365,7 @@ func TestCompletedEventsSQLAuthModesAndBoundJWT(t *testing.T) {
 		"CREATE STREAM gs (k INT64)",
 		"CREATE CONSUMER gc ON gs",
 		"CREATE QUEUE gq (k INT64)",
-		"CREATE SCHEDULE gsc WITH (cron = '0 0 * * *')",
+		"CREATE SCHEDULE gsc SET cron = '0 0 * * *'",
 		"CREATE STREAM ts (ws public.tk_string, k INT64) TENANT KEY (ws)",
 		"CREATE CONSUMER tc ON ts",
 		"CREATE QUEUE tq (ws public.tk_string, k INT64) TENANT KEY (ws)",
@@ -399,20 +399,20 @@ func TestCompletedEventsSQLAuthModesAndBoundJWT(t *testing.T) {
 		"GRANT SELECT ON SCHEDULE public.gsc TO r_ce_sel",
 		"GRANT SELECT ON CONSUMER public.tc TO r_ce_sel",
 		"GRANT SELECT ON QUEUE public.tq TO r_ce_sel",
-		"CREATE TOKEN tok_ce_sel WITH (role = 'r_ce_sel', sha256 = '"+unboundSelSum+"')",
+		"CREATE TOKEN tok_ce_sel SET role = 'r_ce_sel', sha256 = '"+unboundSelSum+"'",
 		"CREATE ROLE r_ce_any_sel",
 		"GRANT ANY TENANT ON TENANT TYPE public.tk_string TO r_ce_any_sel",
 		"GRANT SELECT ON CONSUMER public.tc TO r_ce_any_sel",
 		"GRANT SELECT ON QUEUE public.tq TO r_ce_any_sel",
-		"CREATE TOKEN tok_ce_any_sel WITH (role = 'r_ce_any_sel', sha256 = '"+unboundAnySelSum+"')",
+		"CREATE TOKEN tok_ce_any_sel SET role = 'r_ce_any_sel', sha256 = '"+unboundAnySelSum+"'",
 		"CREATE ROLE r_ce_cross_only",
 		"GRANT CROSS TENANT SELECT ON TENANT TYPE public.tk_string TO r_ce_cross_only",
-		"CREATE TOKEN tok_ce_cross_only WITH (role = 'r_ce_cross_only', sha256 = '"+unboundCrossOnlySum+"')",
+		"CREATE TOKEN tok_ce_cross_only SET role = 'r_ce_cross_only', sha256 = '"+unboundCrossOnlySum+"'",
 		"CREATE ROLE r_ce_both",
 		"GRANT SELECT ON CONSUMER public.tc TO r_ce_both",
 		"GRANT SELECT ON QUEUE public.tq TO r_ce_both",
 		"GRANT CROSS TENANT SELECT ON TENANT TYPE public.tk_string TO r_ce_both",
-		"CREATE TOKEN tok_ce_both WITH (role = 'r_ce_both', sha256 = '"+unboundBothSum+"')",
+		"CREATE TOKEN tok_ce_both SET role = 'r_ce_both', sha256 = '"+unboundBothSum+"'",
 	); err != nil {
 		t.Fatalf("setup unbound roles: %v", err)
 	}

@@ -31,7 +31,7 @@ var castTypes = []castType{
 	{"UUID", "UUID '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'"},
 	{"TIMESTAMP", "TIMESTAMP '2026-01-15T09:00:00+09:00'"},
 	{"DATE", "DATE '2026-01-15'"},
-	{"INTERVAL", "INTERVAL '1 day 2 hours'"},
+	{"INTERVAL", "1d2h"},
 	{"JSON", `JSON '{"a": 1}'`},
 	{"Array(INT64)", "ARRAY[1, 2]"},
 	{"Struct(a INT64)", "STRUCT(1 AS a)"},
@@ -107,7 +107,7 @@ var conversions = map[[2]string]conversion{
 	{"STRING", "UUID"}:           {from: "'0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'", want: uuidValue("0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091")},
 	{"STRING", "TIMESTAMP"}:      {from: "'2026-01-15 09:00:00.1234567+09:00'", want: timestampValue(castInstant, 123456000)},
 	{"STRING", "DATE"}:           {from: "'2026-01-15'", want: dateValue(2026, 1, 15)},
-	{"STRING", "INTERVAL"}:       {from: "'1 day 2 hours'", want: intervalValue(93600, 0)},
+	{"STRING", "INTERVAL"}:       {from: "'1d2h'", want: intervalValue(93600, 0)},
 	// STRING and BYTES each way, and STRING and BYTES to JSON and back.
 	{"STRING", "BYTES"}: {from: "'é'", want: bytesValue(0xc3, 0xa9)},
 	{"BYTES", "STRING"}: {from: "X'c3a9'", want: stringValue("é")},
@@ -126,7 +126,7 @@ var conversions = map[[2]string]conversion{
 	{"JSON", "UUID"}:           {from: `JSON '"0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091"'`, want: uuidValue("0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091"), typ: "Nullable(UUID)"},
 	{"JSON", "TIMESTAMP"}:      {from: `JSON '"2026-01-15T09:00:00+09:00"'`, want: timestampValue(castInstant, 0), typ: "Nullable(TIMESTAMP)"},
 	{"JSON", "DATE"}:           {from: `JSON '"2026-01-15"'`, want: dateValue(2026, 1, 15), typ: "Nullable(DATE)"},
-	{"JSON", "INTERVAL"}:       {from: `JSON '"1 day 2 hours"'`, want: intervalValue(93600, 0), typ: "Nullable(INTERVAL)"},
+	{"JSON", "INTERVAL"}:       {from: `JSON '"1d2h"'`, want: intervalValue(93600, 0), typ: "Nullable(INTERVAL)"},
 	// JSON to an Array, a Struct, and a Map with STRING keys, and an Array, a
 	// Struct, and a Map with STRING keys to JSON.
 	{"JSON", "Array(INT64)"}:       {from: `JSON '[1, 2.0, 3e0]'`, want: arrayValue(int64Value(1), int64Value(2), int64Value(3)), typ: "Nullable(Array(INT64))"},
@@ -259,7 +259,7 @@ func TestCastOfAValueFollowsTheRuleOfItsPair(t *testing.T) {
 				{"CAST(JSON '\"2026-02-30\"' AS DATE)", invalid},
 				{"CAST(JSON '[1]' AS INT64)", invalid},
 				{"CAST(JSON '{}' AS INTERVAL)", invalid},
-				{"CAST(JSON '\"3652501 days\"' AS INTERVAL)", outOfRange},
+				{"CAST(JSON '\"3652501d\"' AS INTERVAL)", outOfRange},
 				{"CAST(JSON 'null' AS Struct(a INT64))", invalid},
 				{"CAST('0000-12-31T23:59:59Z' AS TIMESTAMP)", outOfRange},
 				{"CAST('10000-01-01T08:59:59+09:00' AS TIMESTAMP)", invalid},

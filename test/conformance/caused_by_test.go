@@ -66,7 +66,7 @@ func TestCausedBySettlementActionsOrderAndExclusions(t *testing.T) {
 				sqlStep("EMIT INTO src (n) VALUES (1), (2), (3), (4), (5)"),
 			)
 			schedRes := cl.batch(t,
-				sqlStep("EMIT INTO src (n) VALUES (6) VISIBLE AFTER INTERVAL '1 hour' RETURNING _receipt"),
+				sqlStep("EMIT INTO src (n) VALUES (6) VISIBLE AFTER 1h RETURNING _receipt"),
 			)
 			schedReceipt := receiptOf(t, schedRes[0]).GetStringValue()
 
@@ -96,9 +96,9 @@ func TestCausedBySettlementActionsOrderAndExclusions(t *testing.T) {
 				sqlStep("CANCEL ON src RECEIPT $p1", stringValue(schedReceipt)),
 				sqlStep("REDRIVE FROM dead_letters(w1)"),
 				sqlStep("ACK ON w1 $p1", stringValue(m1[2].GetReceipt())),
-				sqlStep("NAK ON w1 $p1 DELAY INTERVAL '1 second'", stringValue(m1[1].GetReceipt())),
+				sqlStep("NAK ON w1 $p1 DELAY 1s", stringValue(m1[1].GetReceipt())),
 				sqlStep("ACK ON w2 $p1", stringValue(m2[2].GetReceipt())),
-				sqlStep("DEFER ON w1 $p1 DELAY INTERVAL '1 second'", stringValue(m1[4].GetReceipt())),
+				sqlStep("DEFER ON w1 $p1 DELAY 1s", stringValue(m1[4].GetReceipt())),
 				sqlStep("TERM ON w1 $p1 REASON 'done'", stringValue(m1[3].GetReceipt())),
 				sqlStep("SEEK CONSUMER w2 TO LATEST"),
 			)
@@ -324,7 +324,7 @@ func TestCausedByTriggerScheduleAndAutoTick(t *testing.T) {
 			cl.execDDL(t,
 				sqlStep("CREATE STREAM src (n INT64)"),
 				sqlStep("CREATE CONSUMER w ON src"),
-				sqlStep("CREATE SCHEDULE sc WITH (cron = '* * * * *', max_inflight = 2)"),
+				sqlStep("CREATE SCHEDULE sc SET cron = '* * * * *', max_delivering = 2"),
 			)
 			cl.batch(t, sqlStep("EMIT INTO src (n) VALUES (1)"))
 			cs := cl.consume(t, "w")
@@ -433,9 +433,9 @@ func TestCausedByDeadLetterInsert(t *testing.T) {
 	})
 }
 
-// TestCausedByMaxSizeAndEventSizeExclusion verifies that _caused_by bytes are
-// excluded from both max_size and the 1 MiB event-size limit.
-func TestCausedByMaxSizeAndEventSizeExclusion(t *testing.T) {
+// TestCausedByMaxBytesAndEventSizeExclusion verifies that _caused_by bytes are
+// excluded from both max_bytes and the 1 MiB event-size limit.
+func TestCausedByMaxBytesAndEventSizeExclusion(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
 		entry:  GRPCOnly("Consume uses HTTP/2 bidirectional streaming"),
@@ -476,7 +476,7 @@ func TestCausedByMaxSizeAndEventSizeExclusion(t *testing.T) {
 			if exactBytes != oneMiB {
 				t.Fatalf("probe size_bytes = %d, want %d", exactBytes, oneMiB)
 			}
-			cl.execDDL(t, sqlStep("ALTER STREAM exact_max SET (max_size = '1 MiB')"))
+			cl.execDDL(t, sqlStep("ALTER STREAM exact_max SET max_bytes = 1MiB"))
 
 			steps := make([]*osmiav1.SqlStep, 0, len(msgs)+1)
 			want := make([]string, len(msgs))
@@ -486,7 +486,7 @@ func TestCausedByMaxSizeAndEventSizeExclusion(t *testing.T) {
 			}
 			steps = append(steps, sqlStep("EMIT INTO exact_max (p) VALUES ($p1) RETURNING _caused_by", bytesValue(maxPayload...)))
 			res := cl.batch(t, steps...)
-			checkCausedBySlice(t, "1 MiB / exact max_size emit RETURNING", causedByStrings(res[len(res)-1].GetRows().GetRows()[0].GetValues()[0]), want)
+			checkCausedBySlice(t, "1 MiB / exact max_bytes emit RETURNING", causedByStrings(res[len(res)-1].GetRows().GetRows()[0].GetValues()[0]), want)
 			cs.close(t)
 		},
 	})
@@ -509,8 +509,8 @@ func TestCausedByWritesMaxLimit(t *testing.T) {
 				sqlStep(createWide()),
 				sqlStep("CREATE STREAM src (n INT64)"),
 				sqlStep("CREATE STREAM dst (n INT64)"),
-				sqlStep("CREATE CONSUMER w1 ON src WITH (ack_wait = '1 hour')"),
-				sqlStep("CREATE CONSUMER w2 ON src WITH (ack_wait = '1 hour')"),
+				sqlStep("CREATE CONSUMER w1 ON src SET ack_wait = 1h"),
+				sqlStep("CREATE CONSUMER w2 ON src SET ack_wait = 1h"),
 			)
 			sz := measureStringKeyTable(t, s, cl, "wide")
 			cl.batch(t, sqlStep("EMIT INTO src (n) VALUES (1), (2)"))

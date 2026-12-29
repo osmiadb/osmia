@@ -84,8 +84,8 @@ func TestAuthM30CrossOfflineAndOnlineCloneWipesIssuers(t *testing.T) {
 			sqlStep("CREATE TABLE items (id INT64, body STRING, PRIMARY KEY (id))"),
 			sqlStep("CREATE ROLE r_keep"),
 			sqlStep("GRANT SELECT ON TABLE public.items TO r_keep"),
-			sqlStep("CREATE TOKEN tok_prod WITH (role = 'r_keep', sha256 = '" + prodDig + "')"),
-			sqlStep("CREATE TOKEN ISSUER iss_prod FOR 'https://src-prod.example' WITH (jwks_url = '" + jwksSrv.URL() + "', audience = 'osmia', roles = ARRAY['r_keep'])"),
+			sqlStep("CREATE TOKEN tok_prod SET role = 'r_keep', sha256 = '" + prodDig + "'"),
+			sqlStep("CREATE TOKEN ISSUER iss_prod FOR 'https://src-prod.example' SET jwks_url = '" + jwksSrv.URL() + "', audience = 'osmia', roles = ARRAY['r_keep']"),
 		},
 	}); err != nil {
 		t.Fatalf("source setup DDL: %v", err)
@@ -209,7 +209,7 @@ func TestAuthM30CrossRestorePreservesIssuers(t *testing.T) {
 			sqlStep("CREATE TABLE items (id INT64, body STRING, PRIMARY KEY (id))"),
 			sqlStep("CREATE ROLE r_app"),
 			sqlStep("GRANT SELECT ON TABLE public.items TO r_app"),
-			sqlStep("CREATE TOKEN ISSUER iss_keep FOR 'https://restore.example' WITH (jwks_url = '" + jwksSrv.URL() + "', audience = 'osmia', roles = ARRAY['r_app'])"),
+			sqlStep("CREATE TOKEN ISSUER iss_keep FOR 'https://restore.example' SET jwks_url = '" + jwksSrv.URL() + "', audience = 'osmia', roles = ARRAY['r_app']"),
 		},
 	}); err != nil {
 		t.Fatalf("source setup: %v", err)
@@ -278,11 +278,11 @@ func TestAuthM30CrossRestoreQuiesceAndAuthSync(t *testing.T) {
 	if _, err := admin.db.ExecuteCatalogTx(t.Context(), &osmiav1.ExecuteCatalogTxRequest{
 		Statements: []*osmiav1.SqlStep{
 			sqlStep("CREATE TABLE items (id INT64, PRIMARY KEY (id))"),
-			sqlStep("CREATE SCHEDULE sch WITH (cron = '* * * * *')"),
+			sqlStep("CREATE SCHEDULE sch SET cron = '* * * * *'"),
 			sqlStep("CREATE ROLE r_ops"),
 			sqlStep("GRANT SELECT ON TABLE public.items TO r_ops"),
-			sqlStep("CREATE TOKEN tok_old WITH (role = 'r_ops', sha256 = '" + oldStaticDig + "')"),
-			sqlStep("CREATE TOKEN ISSUER iss_old FOR 'https://old.example' WITH (jwks_url = '" + srvOld.URL() + "', audience = 'osmia', roles = ARRAY['r_ops'])"),
+			sqlStep("CREATE TOKEN tok_old SET role = 'r_ops', sha256 = '" + oldStaticDig + "'"),
+			sqlStep("CREATE TOKEN ISSUER iss_old FOR 'https://old.example' SET jwks_url = '" + srvOld.URL() + "', audience = 'osmia', roles = ARRAY['r_ops']"),
 		},
 	}); err != nil {
 		t.Fatalf("source setup: %v", err)
@@ -418,8 +418,8 @@ func TestAuthM30CrossPauseResumeBackgroundScopeAndAudit(t *testing.T) {
 	if _, err := admin.db.ExecuteCatalogTx(t.Context(), &osmiav1.ExecuteCatalogTxRequest{
 		Statements: []*osmiav1.SqlStep{
 			sqlStep(createTKString),
-			sqlStep("CREATE TOKEN ISSUER iss_bound FOR 'https://bound-bg.example' WITH (jwks_url = '" + jwksSrv.URL() + "', audience = 'osmia', tenant_type = 'tk_string', tenant_claim = 'tid', roles = ARRAY['admin'])"),
-			sqlStep("CREATE TOKEN ISSUER iss_unscoped FOR 'https://unscoped-bg.example' WITH (jwks_url = '" + jwksSrv.URL() + "', audience = 'osmia', roles = ARRAY['admin'])"),
+			sqlStep("CREATE TOKEN ISSUER iss_bound FOR 'https://bound-bg.example' SET jwks_url = '" + jwksSrv.URL() + "', audience = 'osmia', tenant_type = 'tk_string', tenant_claim = 'tid', roles = ARRAY['admin']"),
+			sqlStep("CREATE TOKEN ISSUER iss_unscoped FOR 'https://unscoped-bg.example' SET jwks_url = '" + jwksSrv.URL() + "', audience = 'osmia', roles = ARRAY['admin']"),
 		},
 	}); err != nil {
 		t.Fatalf("setup DDL: %v", err)
@@ -527,8 +527,8 @@ func TestAuthM30CrossCloneRPCTenantBoundAndUnscoped(t *testing.T) {
 		Statements: []*osmiav1.SqlStep{
 			sqlStep(createTKString),
 			sqlStep("CREATE TABLE items (id INT64, body STRING, PRIMARY KEY (id))"),
-			sqlStep("CREATE TOKEN ISSUER iss_bound FOR 'https://bound-clone.example' WITH (jwks_url = '" + jwksSrv.URL() + "', audience = 'osmia', tenant_type = 'tk_string', tenant_claim = 'tid', roles = ARRAY['admin'])"),
-			sqlStep("CREATE TOKEN ISSUER iss_unscoped FOR 'https://unscoped-clone.example' WITH (jwks_url = '" + jwksSrv.URL() + "', audience = 'osmia', roles = ARRAY['admin'])"),
+			sqlStep("CREATE TOKEN ISSUER iss_bound FOR 'https://bound-clone.example' SET jwks_url = '" + jwksSrv.URL() + "', audience = 'osmia', tenant_type = 'tk_string', tenant_claim = 'tid', roles = ARRAY['admin']"),
+			sqlStep("CREATE TOKEN ISSUER iss_unscoped FOR 'https://unscoped-clone.example' SET jwks_url = '" + jwksSrv.URL() + "', audience = 'osmia', roles = ARRAY['admin']"),
 		},
 	}); err != nil {
 		t.Fatalf("setup DDL: %v", err)

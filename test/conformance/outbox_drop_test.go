@@ -117,7 +117,7 @@ func TestOutboxDropChecksItsStatement(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, asyncTargets...)
-			cl.execDDL(t, sqlStep("CREATE TYPE plain AS STRING"), sqlStep("CREATE TABLE tbl (id INT64, PRIMARY KEY (id))"), sqlStep("CREATE SCHEDULE tick WITH (cron = '0 * * * *')"))
+			cl.execDDL(t, sqlStep("CREATE TYPE plain AS STRING"), sqlStep("CREATE TABLE tbl (id INT64, PRIMARY KEY (id))"), sqlStep("CREATE SCHEDULE tick SET cron = '0 * * * *'"))
 			controlled(t, cl, "PAUSE OUTBOX", true)
 			cl.emitIn(t, "snd", sqlStep("EMIT ASYNC INTO shop_events (ws, n) VALUES ('acme', 1)"), sqlStep("EMIT ASYNC INTO gq (n) VALUES (2)"))
 			for _, f := range []struct {

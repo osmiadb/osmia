@@ -167,7 +167,7 @@ func TestBoundaryRulesAuthRequiresAdmin(t *testing.T) {
 			if _, err := admin.db.ExecuteCatalogTx(t.Context(), &osmiav1.ExecuteCatalogTxRequest{
 				Statements: []*osmiav1.SqlStep{
 					sqlStep("CREATE ROLE app_role"),
-					sqlStep("CREATE TOKEN app_tok WITH (role = 'app_role', sha256 = '" + tokHex + "')"),
+					sqlStep("CREATE TOKEN app_tok SET role = 'app_role', sha256 = '" + tokHex + "'"),
 				},
 			}); err != nil {
 				t.Fatalf("create non-admin token: %v", err)
@@ -364,7 +364,7 @@ func TestBoundaryRulesTxConflictAndCommitUnknown(t *testing.T) {
 			cl.execDDL(t,
 				sqlStep("CREATE TENANT TYPE tk_uuid AS UUID"),
 				sqlStep("CREATE TABLE titems (tn tk_uuid, id INT64, PRIMARY KEY (tn, id)) TENANT KEY (tn)"),
-				sqlStep("CREATE QUEUE q (type Nullable(STRING), payload Nullable(BYTES)) WITH (ack_wait = '10 seconds')"),
+				sqlStep("CREATE QUEUE q (type Nullable(STRING), payload Nullable(BYTES)) SET ack_wait = 10s"),
 			)
 			// Single-tenant-type shorthand + uppercase UUID match lowercase UUID tenant.
 			const lowerUUID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
@@ -647,8 +647,8 @@ func TestBoundaryRulesExtendBlockAndLeaseExpiry(t *testing.T) {
 			cl.execDDL(t,
 				sqlStep(createTKString),
 				sqlStep("CREATE STREAM jobs "+tenantEvents),
-				sqlStep("CREATE CONSUMER w ON jobs WITH (ack_wait = '10 seconds', max_deliver = 3, retry_delay_min = '4 seconds', retry_delay_max = '4 seconds')"),
-				sqlStep("CREATE QUEUE q (type Nullable(STRING), payload Nullable(BYTES)) WITH (ack_wait = '10 seconds', max_deliver = 3)"),
+				sqlStep("CREATE CONSUMER w ON jobs SET ack_wait = 10s, max_deliver = 3, retry_delay_min = 4s, retry_delay_max = 4s"),
+				sqlStep("CREATE QUEUE q (type Nullable(STRING), payload Nullable(BYTES)) SET ack_wait = 10s, max_deliver = 3"),
 			)
 
 			// Refuses nonexistent target with LEADER_UNAVAILABLE before OBJECT_NOT_FOUND.
@@ -663,7 +663,7 @@ func TestBoundaryRulesExtendBlockAndLeaseExpiry(t *testing.T) {
 			// Tenant-scoped Extend block fires before TENANT_FENCED and isolates tenant B.
 			cl.emitIn(t, "a", sqlStep("EMIT INTO jobs (type, payload) VALUES ('ea', X'01')"))
 			cl.emitIn(t, "b", sqlStep("EMIT INTO jobs (type, payload) VALUES ('eb', X'02')"))
-			cl.emitIn(t, "", sqlStep("EMIT INTO q (type, payload) VALUES ('sched', X'03') VISIBLE AFTER '10 seconds'"))
+			cl.emitIn(t, "", sqlStep("EMIT INTO q (type, payload) VALUES ('sched', X'03') VISIBLE AFTER 10s"))
 			schedRec := cl.queryNotRecorded(t, "", "SELECT _receipt FROM scheduled_events(q)")[0].GetValues()[0].GetStringValue()
 
 			csA := g.consumeFor(t, "w", "a")

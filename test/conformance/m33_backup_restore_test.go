@@ -292,9 +292,9 @@ func TestM33BackupRestoreAndCloneRetention(t *testing.T) {
 			sqlStep("CREATE TABLE m33_items (g m33_org, id INT64, note STRING, PRIMARY KEY (id)) TENANT KEY (g)"),
 			sqlStep("CREATE TABLE m33_g_items (id INT64, note STRING, PRIMARY KEY (id))"),
 			sqlStep("CREATE STREAM m33_ev (g m33_org, kind STRING) TENANT KEY (g)"),
-			sqlStep("CREATE CONSUMER m33_c ON m33_ev WITH (completed_max_age = '1 day', completed_max_size = '1 MiB')"),
+			sqlStep("CREATE CONSUMER m33_c ON m33_ev SET completed_max_age = 1d, completed_max_bytes = 1MiB"),
 			sqlStep("CREATE STREAM m33_gev (kind STRING)"),
-			sqlStep("CREATE CONSUMER m33_gc ON m33_gev WITH (completed_max_age = '1 day', completed_max_size = '1 MiB')"),
+			sqlStep("CREATE CONSUMER m33_gc ON m33_gev SET completed_max_age = 1d, completed_max_bytes = 1MiB"),
 		},
 	}); err != nil {
 		t.Fatalf("source DDL: %v", err)

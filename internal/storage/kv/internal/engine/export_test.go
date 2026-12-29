@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/manifest"
 )
 
@@ -15,8 +16,9 @@ var Start = time.Date(2026, time.March, 1, 0, 0, 0, 0, time.UTC)
 // TestClock is a clock that a test moves. It starts at Start, and moves only
 // when the test moves it. It is safe for concurrent use.
 type TestClock struct {
-	mu sync.Mutex
-	t  time.Time
+	mu      sync.Mutex
+	t       time.Time
+	elapsed time.Duration
 }
 
 // NewTestClock returns a TestClock at Start.
@@ -29,17 +31,29 @@ func (c *TestClock) Now() time.Time {
 	return c.t
 }
 
+// MonoNow returns the monotonic reading of the clock.
+func (c *TestClock) MonoNow() clock.Mono {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return clock.MonoFromElapsed(c.elapsed)
+}
+
 // Advance moves the clock forward by d.
 func (c *TestClock) Advance(d time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.t = c.t.Add(d)
+	c.elapsed += d
 }
 
-// Set moves the clock to t, also back.
+// Set moves the clock to t, also back. A backward move leaves the monotonic
+// reading unchanged.
 func (c *TestClock) Set(t time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if d := t.Sub(c.t); d > 0 {
+		c.elapsed += d
+	}
 	c.t = t
 }
 

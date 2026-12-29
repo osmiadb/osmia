@@ -9,12 +9,15 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
+// adjustableClock moves only the wall clock via set; its monotonic reading
+// stays at zero.
 type adjustableClock struct {
 	mu  sync.Mutex
 	now time.Time
@@ -24,6 +27,10 @@ func (c *adjustableClock) Now() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.now
+}
+
+func (c *adjustableClock) MonoNow() clock.Mono {
+	return clock.MonoFromElapsed(0)
 }
 
 func (c *adjustableClock) set(t time.Time) {

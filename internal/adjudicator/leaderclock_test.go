@@ -13,9 +13,12 @@ import (
 )
 
 // setClock is a clock that a test sets to any time, also to an earlier one.
+// mono is separate from now so setting the wall clock back does not move the
+// monotonic reading back.
 type setClock struct {
-	mu  sync.Mutex
-	now time.Time
+	mu   sync.Mutex
+	now  time.Time
+	mono time.Duration
 }
 
 func (c *setClock) Now() time.Time {
@@ -24,10 +27,22 @@ func (c *setClock) Now() time.Time {
 	return c.now
 }
 
+func (c *setClock) MonoNow() clock.Mono {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return clock.MonoFromElapsed(c.mono)
+}
+
 func (c *setClock) set(t time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.now = t
+}
+
+func (c *setClock) advanceMono(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.mono += d
 }
 
 var t0 = time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
@@ -128,10 +143,11 @@ func TestLeaderClockTimesFollowTheOrderOfTheCalls(t *testing.T) {
 // jumpClock moves forward by three seconds on each reading, except every
 // third reading, on which it goes back by two seconds.
 type jumpClock struct {
-	mu     sync.Mutex
-	reads  int
-	offset time.Duration
-	back   bool
+	mu      sync.Mutex
+	reads   int
+	offset  time.Duration
+	elapsed time.Duration
+	back    bool
 }
 
 func (c *jumpClock) Now() time.Time {
@@ -143,8 +159,15 @@ func (c *jumpClock) Now() time.Time {
 		c.back = true
 	} else {
 		c.offset += 3 * time.Second
+		c.elapsed += 3 * time.Second
 	}
 	return t0.Add(c.offset)
+}
+
+func (c *jumpClock) MonoNow() clock.Mono {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return clock.MonoFromElapsed(c.elapsed)
 }
 
 func (c *jumpClock) wentBack() bool {
@@ -179,5 +202,25 @@ func TestNowAtLeastMovesTheLeaderTimeToItsFloor(t *testing.T) {
 	base.set(later)
 	if got := l.NowAtLeast(floor); !got.Equal(later) {
 		t.Fatalf("NowAtLeast when the clock passed the floor = %s, want the time of the clock %s", got, later)
+	}
+}
+
+func TestLeaderClockMonoNowDelegatesToBase(t *testing.T) {
+	base := &setClock{now: t0}
+	l := adjudicator.NewLeaderClock(base, t0.Add(time.Hour))
+	m0 := l.MonoNow()
+	if got := base.MonoNow().Sub(m0); got != 0 {
+		t.Fatalf("initial MonoNow() mismatch: delta = %s", got)
+	}
+	base.set(t0.Add(-2 * time.Hour))
+	if got := l.MonoNow().Sub(m0); got != 0 {
+		t.Fatalf("backward wall move changed MonoNow() by %s, want 0", got)
+	}
+	base.advanceMono(5 * time.Second)
+	if got := l.MonoNow().Sub(m0); got != 5*time.Second {
+		t.Fatalf("MonoNow() moved by %s after base mono advanced 5s, want 5s", got)
+	}
+	if got := l.MonoNow().Sub(base.MonoNow()); got != 0 {
+		t.Fatalf("MonoNow() did not delegate to base: delta = %s", got)
 	}
 }

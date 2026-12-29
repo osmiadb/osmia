@@ -34,7 +34,8 @@ const walDir = "wal"
 var t0 = time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
 
 // osClock stands in for the clock of the operating system. The test sets it
-// to any time, also to an earlier one.
+// to any time, also to an earlier one. It moves only the wall clock; its
+// monotonic reading stays at zero.
 type osClock struct {
 	mu  sync.Mutex
 	now time.Time
@@ -44,6 +45,10 @@ func (c *osClock) Now() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.now
+}
+
+func (c *osClock) MonoNow() clock.Mono {
+	return clock.MonoFromElapsed(0)
 }
 
 func (c *osClock) set(t time.Time) {

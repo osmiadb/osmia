@@ -48,7 +48,8 @@ import (
 
 type staticTestClock time.Time
 
-func (c staticTestClock) Now() time.Time { return time.Time(c) }
+func (c staticTestClock) Now() time.Time      { return time.Time(c) }
+func (c staticTestClock) MonoNow() clock.Mono { return clock.MonoFromElapsed(0) }
 
 func newVirtualAt(t0 time.Time) *clock.Virtual {
 	return clock.NewVirtual(staticTestClock(t0.UTC()))

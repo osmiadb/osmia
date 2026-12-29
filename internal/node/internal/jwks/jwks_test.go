@@ -543,9 +543,10 @@ func TestBackwardClockStepClampsNextRefreshAndCooldown(t *testing.T) {
 	vclk.Freeze()
 	// Wrap Virtual so we can step time backward explicitly.
 	var offset atomic.Int64
-	steppedClk := funcClock(func() time.Time {
-		return vclk.Now().Add(time.Duration(offset.Load()))
-	})
+	steppedClk := funcClock{
+		now:  func() time.Time { return vclk.Now().Add(time.Duration(offset.Load())) },
+		mono: vclk.MonoNow,
+	}
 	ex := background.New(background.Options{Clock: steppedClk, Stepped: true})
 	defer func() { mustClose(t, "executor", ex.Close) }()
 	m := New(Config{
@@ -608,9 +609,13 @@ func TestBackwardClockStepClampsNextRefreshAndCooldown(t *testing.T) {
 	}
 }
 
-type funcClock func() time.Time
+type funcClock struct {
+	now  func() time.Time
+	mono func() clock.Mono
+}
 
-func (f funcClock) Now() time.Time { return f() }
+func (f funcClock) Now() time.Time      { return f.now() }
+func (f funcClock) MonoNow() clock.Mono { return f.mono() }
 
 type countingReadCloser struct {
 	data []byte
@@ -949,35 +954,38 @@ func TestLookupKeysClockReadUnderMutex(t *testing.T) {
 	releaseCommit := make(chan struct{})
 	var pauseOnce atomic.Bool
 
-	clk := funcClock(func() time.Time {
-		if armed.Load() {
-			if m.mu.TryLock() {
-				// Caller read clock before acquiring m.mu.
-				m.mu.Unlock()
-				if armed.CompareAndSwap(true, false) {
-					hookFiredOutsideLock.Store(true)
-					staleNow := vclk.Now()
-					if _, err := vclk.Advance(time.Microsecond); err != nil {
-						t.Errorf("Advance in clock hook: %v", err)
-					}
-					close(releaseCommit)
-					for {
-						m.mu.Lock()
-						last, ok := m.byID[issuer.ID].lastAttemptAt.Get()
-						m.mu.Unlock()
-						if ok && !last.Equal(initialAttemptAt) {
-							break
+	clk := funcClock{
+		now: func() time.Time {
+			if armed.Load() {
+				if m.mu.TryLock() {
+					// Caller read clock before acquiring m.mu.
+					m.mu.Unlock()
+					if armed.CompareAndSwap(true, false) {
+						hookFiredOutsideLock.Store(true)
+						staleNow := vclk.Now()
+						if _, err := vclk.Advance(time.Microsecond); err != nil {
+							t.Errorf("Advance in clock hook: %v", err)
 						}
-						runtime.Gosched()
+						close(releaseCommit)
+						for {
+							m.mu.Lock()
+							last, ok := m.byID[issuer.ID].lastAttemptAt.Get()
+							m.mu.Unlock()
+							if ok && !last.Equal(initialAttemptAt) {
+								break
+							}
+							runtime.Gosched()
+						}
+						return staleNow
 					}
-					return staleNow
+				} else if armed.CompareAndSwap(true, false) {
+					hookSawLocked.Store(true)
 				}
-			} else if armed.CompareAndSwap(true, false) {
-				hookSawLocked.Store(true)
 			}
-		}
-		return vclk.Now()
-	})
+			return vclk.Now()
+		},
+		mono: vclk.MonoNow,
+	}
 	m = New(Config{
 		Executor:      ex,
 		Clock:         clk,
@@ -1139,9 +1147,10 @@ func TestBackwardClockStepOnNewIssuerAndURLChangeFetchesImmediately(t *testing.T
 	vclk := clock.NewVirtual(clock.Real{})
 	vclk.Freeze()
 	var offset atomic.Int64
-	steppedClk := funcClock(func() time.Time {
-		return vclk.Now().Add(time.Duration(offset.Load()))
-	})
+	steppedClk := funcClock{
+		now:  func() time.Time { return vclk.Now().Add(time.Duration(offset.Load())) },
+		mono: vclk.MonoNow,
+	}
 	ex := background.New(background.Options{Clock: steppedClk, Stepped: true})
 	defer func() { mustClose(t, "executor", ex.Close) }()
 	m := New(Config{

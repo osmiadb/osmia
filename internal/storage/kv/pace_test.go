@@ -21,7 +21,8 @@ import (
 // operating system does after a test stops it.
 type standingClock struct{ at time.Time }
 
-func (c standingClock) Now() time.Time { return c.at }
+func (c standingClock) Now() time.Time      { return c.at }
+func (c standingClock) MonoNow() clock.Mono { return clock.MonoFromElapsed(0) }
 
 // backAndStopped returns a clock that stands two hours before the time of
 // the clock of the operating system, as after a step back of the clock and

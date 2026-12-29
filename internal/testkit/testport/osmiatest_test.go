@@ -77,6 +77,9 @@ func stateLeft() string {
 	if clockStopped {
 		left = append(left, "the clock is stopped at "+clockAt.String())
 	}
+	if monoAdvance != 0 {
+		left = append(left, "the monotonic clock advance is "+monoAdvance.String())
+	}
 	slices.Sort(left)
 	return strings.Join(left, "; ")
 }
@@ -92,7 +95,7 @@ func keepState(t *testing.T) {
 	hWin, hCap := historyWindow, historyPoolCap
 	clockMu.Lock()
 	defer clockMu.Unlock()
-	stopped, at := clockStopped, clockAt
+	stopped, at, mono := clockStopped, clockAt, monoAdvance
 	t.Cleanup(func() {
 		mu.Lock()
 		defer mu.Unlock()
@@ -100,7 +103,7 @@ func keepState(t *testing.T) {
 		historyWindow, historyPoolCap = hWin, hCap
 		clockMu.Lock()
 		defer clockMu.Unlock()
-		clockStopped, clockAt = stopped, at
+		clockStopped, clockAt, monoAdvance = stopped, at, mono
 	})
 }
 
@@ -540,23 +543,82 @@ func TestClockRequestsStopAndMoveTheClock(t *testing.T) {
 		t.Fatalf("OSClock before the first clock request = %s, want the time of the operating system %s", got, now)
 	}
 	steps := []struct {
-		req  string
-		want time.Time
+		req     string
+		want    time.Time
+		wantAdv time.Duration
 	}{
-		{`{"op":"clock","name":"os_clock","set":"2100-01-01T00:00:00Z"}`, time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)},
-		{`{"op":"clock","name":"os_clock","advance":"5m0.000000001s"}`, time.Date(2100, 1, 1, 0, 5, 0, 1, time.UTC)},
-		{`{"op":"clock","name":"os_clock","set":"2099-12-31T23:00:00Z"}`, time.Date(2099, 12, 31, 23, 0, 0, 0, time.UTC)},
-		{`{"op":"clock","name":"os_clock","advance":"1h"}`, time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)},
+		{`{"op":"clock","name":"os_clock","set":"2100-01-01T00:00:00Z"}`, time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC), 0},
+		{`{"op":"clock","name":"os_clock","advance":"5m0.000000001s"}`, time.Date(2100, 1, 1, 0, 5, 0, 1, time.UTC), 5*time.Minute + time.Nanosecond},
+		{`{"op":"clock","name":"os_clock","set":"2099-12-31T23:00:00Z"}`, time.Date(2099, 12, 31, 23, 0, 0, 0, time.UTC), 5*time.Minute + time.Nanosecond},
+		{`{"op":"clock","name":"os_clock","advance":"1h"}`, time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC), time.Hour + 5*time.Minute + time.Nanosecond},
 	}
 	for _, s := range steps {
 		resp := handle([]byte(s.req), func() { t.Errorf("%s resumed the process", s.req) })
 		if resp.Error != "" || resp.Now != s.want.Format(time.RFC3339Nano) {
 			t.Fatalf("%s got %+v, want the time %s", s.req, resp, s.want.Format(time.RFC3339Nano))
 		}
+		if got := OSMonoAdvance(); got != s.wantAdv {
+			t.Fatalf("OSMonoAdvance() after %s = %s, want %s", s.req, got, s.wantAdv)
+		}
 		now = now.Add(time.Hour)
 		if got := OSClock(now); !got.Equal(s.want) {
 			t.Fatalf("OSClock an hour after %s = %s, want the clock to stand still at %s", s.req, got, s.want)
 		}
+	}
+	restore := HoldOSClock(time.Date(2101, 1, 1, 0, 0, 0, 0, time.UTC))
+	restore()
+	if got := OSMonoAdvance(); got != time.Hour+5*time.Minute+time.Nanosecond {
+		t.Fatalf("HoldOSClock changed OSMonoAdvance() to %s", got)
+	}
+	overflow := handle([]byte(`{"op":"clock","name":"os_clock","advance":"2562047h"}`), func() { t.Error("overflow advance resumed the process") })
+	if overflow.Error == "" {
+		t.Fatal("advance past MaxInt64 succeeded, want an error")
+	}
+	if got := OSMonoAdvance(); got != time.Hour+5*time.Minute+time.Nanosecond {
+		t.Fatalf("failed overflow advance changed OSMonoAdvance() to %s", got)
+	}
+}
+
+func TestSetOSClockAndAdvanceOSClock(t *testing.T) {
+	keepState(t)
+	var moves int
+	remove := OnOSClockMove(func() { moves++ })
+	defer remove()
+
+	if restore, err := AdvanceOSClock(time.Second); err == nil || restore == nil {
+		t.Fatalf("AdvanceOSClock before SetOSClock = (nil=%t, %v), want (nil=false, non-nil error)", restore == nil, err)
+	} else {
+		restore()
+	}
+	if restore, err := AdvanceOSClock(0); err == nil || restore == nil {
+		t.Fatalf("AdvanceOSClock(0) = (nil=%t, %v), want (nil=false, non-nil error)", restore == nil, err)
+	} else {
+		restore()
+	}
+	if moves != 0 {
+		t.Fatalf("failed AdvanceOSClock triggered %d move callbacks, want 0", moves)
+	}
+
+	at := time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
+	restoreSet := SetOSClock(at)
+	if moves != 1 || !OSClock(time.Unix(0, 0)).Equal(at) || OSMonoAdvance() != 0 {
+		t.Fatalf("after SetOSClock: moves=%d now=%s adv=%s", moves, OSClock(time.Unix(0, 0)), OSMonoAdvance())
+	}
+	restoreAdv, err := AdvanceOSClock(2 * time.Minute)
+	if err != nil {
+		t.Fatalf("AdvanceOSClock(2m): %v", err)
+	}
+	if moves != 2 || !OSClock(time.Unix(0, 0)).Equal(at.Add(2*time.Minute)) || OSMonoAdvance() != 2*time.Minute {
+		t.Fatalf("after AdvanceOSClock: moves=%d now=%s adv=%s", moves, OSClock(time.Unix(0, 0)), OSMonoAdvance())
+	}
+	restoreAdv()
+	if !OSClock(time.Unix(0, 0)).Equal(at) || OSMonoAdvance() != 0 {
+		t.Fatalf("after restoreAdv: now=%s adv=%s", OSClock(time.Unix(0, 0)), OSMonoAdvance())
+	}
+	restoreSet()
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	if !OSClock(now).Equal(now) || OSMonoAdvance() != 0 {
+		t.Fatalf("after restoreSet: now=%s adv=%s", OSClock(now), OSMonoAdvance())
 	}
 }
 

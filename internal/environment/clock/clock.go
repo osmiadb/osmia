@@ -5,7 +5,9 @@
 package clock
 
 import (
+	"maps"
 	"math"
+	"slices"
 	"sync"
 	"time"
 
@@ -14,9 +16,39 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
-// Clock gives the current time.
+// Mono is a reading of a monotonic clock, which measures the time that
+// passes. Compare and subtract a Mono only with other readings from the same
+// clock. It has no conversion to time.Time, so comparing a monotonic reading
+// with a wall-clock date does not compile.
+type Mono struct {
+	t time.Time
+}
+
+// monoEpoch is a non-zero origin used by MonoFromElapsed so elapsed 0 is not
+// confused with the zero Mono value.
+var monoEpoch = time.Unix(0, 0).UTC()
+
+// MonoFromElapsed returns a non-zero Mono offset from a fixed origin by d.
+// Synthetic and test clocks use it to construct monotonic readings from an
+// elapsed duration without exposing a conversion back to time.Time.
+func MonoFromElapsed(d time.Duration) Mono { return Mono{t: monoEpoch.Add(d)} }
+
+// Add returns m moved forward or backward by d.
+func (m Mono) Add(d time.Duration) Mono { return Mono{t: m.t.Add(d)} }
+
+// Sub returns the duration m - u.
+func (m Mono) Sub(u Mono) time.Duration { return m.t.Sub(u.t) }
+
+// Before reports whether m is before u.
+func (m Mono) Before(u Mono) bool { return m.t.Before(u.t) }
+
+// IsZero reports whether m is the zero value.
+func (m Mono) IsZero() bool { return m.t.IsZero() }
+
+// Clock gives the current wall time and monotonic reading.
 type Clock interface {
 	Now() time.Time
+	MonoNow() Mono
 }
 
 // Real is the clock of the operating system. In the test-only build, a test
@@ -31,6 +63,18 @@ func init() {
 
 // Now returns the current time of the operating system.
 func (Real) Now() time.Time { return testport.OSClock(time.Now()) }
+
+// MonoNow returns the monotonic reading of the operating system plus the
+// total of the advance requests of the test port in the test-only build. A
+// set request or HoldOSClock does not change it. In a bubble of
+// testing/synctest, it runs on the virtual time of the bubble.
+func (Real) MonoNow() Mono {
+	now := time.Now()
+	if testport.Enabled {
+		now = now.Add(testport.OSMonoAdvance())
+	}
+	return Mono{t: now}
+}
 
 // Monotonic returns a reading of the monotonic clock of the operating
 // system, which measures the time that passes. No Clock moves it: a clock
@@ -47,6 +91,11 @@ func Monotonic() time.Time { return time.Now() }
 // unfrozen Virtual runs again from the time at which it stood, so the time
 // for which it stood frozen does not count, and its time no longer follows
 // the wall clock of the base clock. No operation moves it back.
+//
+// Its monotonic reading (MonoNow) follows the same rule on the base clock's
+// monotonic reading: it stands while frozen and advances only on Advance. Its
+// unfreezable elapsed reading (ElapsedNow) counts OS monotonic time, test
+// port advances, and Virtual advances, and does not stop while frozen.
 //
 // The times of a Virtual hold no monotonic clock reading, so that times of
 // a Virtual compare by their wall clock.
@@ -73,13 +122,25 @@ type Virtual struct {
 	// it resumed, it is the time at which it ran again, when the base clock
 	// read since.
 	at, since time.Time
+	// monoAt is the monotonic reading at which the Virtual stands while it
+	// is frozen. Once it resumed, it is the monotonic reading at which it
+	// ran again, when the base clock read monoSince.
+	monoAt, monoSince Mono
 	// timers holds the timers that did not fire and were not stopped, with
 	// the first deadline first.
 	timers heapx.Heap[*virtualTimer]
 	// host is the timer of the operating system that wakes the Virtual at
 	// the first deadline of timers. It is nil until a timer needs it.
 	host *time.Timer
+	// moved holds callbacks registered by onAdvance, keyed by lastMoved.
+	moved     map[uint64]func()
+	lastMoved uint64
 }
+
+var (
+	_ Clock = Real{}
+	_ Clock = (*Virtual)(nil)
+)
 
 // runMode is how a Virtual reads its time.
 type runMode uint8
@@ -112,6 +173,54 @@ type Reading struct {
 
 // Now returns the time of the Virtual.
 func (v *Virtual) Now() time.Time { return v.Read().Now }
+
+// MonoNow returns the monotonic reading of the Virtual. While running, it
+// moves with its base clock plus the total of its advances. While frozen, it
+// stands and moves only when Advance moves it.
+func (v *Virtual) MonoNow() Mono {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.monoNow()
+}
+
+// elapsedNow returns the unfreezable elapsed reading: OS monotonic time plus
+// test port advances plus the total advances of v. Freezing v does not stop
+// it.
+func (v *Virtual) elapsedNow() Mono {
+	v.mu.Lock()
+	adv := v.advance
+	v.mu.Unlock()
+	return (Real{}).MonoNow().Add(adv)
+}
+
+// onAdvance registers f to run after each successful Advance until remove is
+// called. f runs with no lock of v held and must not wait.
+func (v *Virtual) onAdvance(f func()) (remove func()) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.moved == nil {
+		v.moved = make(map[uint64]func())
+	}
+	v.lastMoved++
+	id := v.lastMoved
+	v.moved[id] = f
+	return func() {
+		v.mu.Lock()
+		defer v.mu.Unlock()
+		delete(v.moved, id)
+	}
+}
+
+func (v *Virtual) movedCallsLocked() []func() {
+	if len(v.moved) == 0 {
+		return nil
+	}
+	calls := make([]func(), 0, len(v.moved))
+	for _, id := range slices.Sorted(maps.Keys(v.moved)) {
+		calls = append(calls, v.moved[id])
+	}
+	return calls
+}
 
 // Read returns the time of the Virtual, and whether it is frozen.
 func (v *Virtual) Read() Reading {
@@ -180,20 +289,27 @@ func (v *Virtual) Advance(d time.Duration) (Reading, error) {
 		return Reading{}, &AdvanceNonPositiveError{Delta: d}
 	}
 	v.mu.Lock()
-	defer v.mu.Unlock()
 	if d > maxAdvance-v.advance {
+		v.mu.Unlock()
 		return Reading{}, &AdvanceOverLimitError{Delta: d, Limit: maxAdvance, Total: v.advance}
 	}
 	if v.now().Add(d).After(maxTime) {
+		v.mu.Unlock()
 		return Reading{}, &AdvancePastMaxTimeError{Delta: d, MaxTime: maxTime}
 	}
 	v.advance += d
 	if v.run != following {
 		v.at = v.at.Add(d)
+		v.monoAt = v.monoAt.Add(d)
 	}
 	r := v.readingLocked()
 	v.fireLocked(r.Now)
 	v.armLocked(r.Now)
+	calls := v.movedCallsLocked()
+	v.mu.Unlock()
+	for _, f := range calls {
+		f()
+	}
 	return r, nil
 }
 
@@ -204,7 +320,7 @@ func (v *Virtual) Freeze() Reading {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.run != frozen {
-		v.at, v.run = v.now(), frozen
+		v.at, v.monoAt, v.run = v.now(), v.monoNow(), frozen
 		v.fireLocked(v.at)
 		v.armLocked(v.at)
 	}
@@ -219,7 +335,7 @@ func (v *Virtual) Unfreeze() Reading {
 	if v.run != frozen {
 		return v.readingLocked()
 	}
-	v.since, v.run = v.base.Now(), resumed
+	v.since, v.monoSince, v.run = v.base.Now(), v.base.MonoNow(), resumed
 	v.armLocked(v.at)
 	return Reading{Now: v.at}
 }
@@ -242,6 +358,18 @@ func (v *Virtual) now() time.Time {
 	case following:
 	}
 	return wall(v.base.Now().Add(v.advance))
+}
+
+// monoNow returns the monotonic reading of v. The caller holds mu.
+func (v *Virtual) monoNow() Mono {
+	switch v.run {
+	case frozen:
+		return v.monoAt
+	case resumed:
+		return v.monoAt.Add(v.base.MonoNow().Sub(v.monoSince))
+	case following:
+	}
+	return v.base.MonoNow().Add(v.advance)
 }
 
 // wall returns t without its monotonic clock reading.

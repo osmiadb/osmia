@@ -17,8 +17,8 @@ func (e *Executor) armLocked() {
 	if e.stepped || e.closed {
 		return
 	}
-	at, okAt := earliestOf(&e.waiting, &e.paused)
-	end, okEnd := earliestOf(&e.elapsing, &e.paused)
+	at, okAt := earliestAt(&e.waiting, &e.paused)
+	end, okEnd := earliestEnd(&e.elapsing, &e.paused)
 	switch {
 	case !okAt && !okEnd:
 	case !e.timerOn:
@@ -38,10 +38,10 @@ func (e *Executor) disarmLocked() {
 	if !e.timerOn {
 		return
 	}
-	if _, ok := earliestOf(&e.waiting, &e.paused); ok {
+	if _, ok := earliestAt(&e.waiting, &e.paused); ok {
 		return
 	}
-	if _, ok := earliestOf(&e.elapsing, &e.paused); ok {
+	if _, ok := earliestEnd(&e.elapsing, &e.paused); ok {
 		return
 	}
 	e.signalTimer()
@@ -67,20 +67,22 @@ var osClockMoves = testport.OnOSClockMove
 // class is not paused waits for either, and when the executor closes. A
 // wake, a close, or a pause that leaves no such task wakes it, so that it
 // ends then. A move of the clock of the operating system by a test of the
-// test-only build wakes it too, so that it reads the clock again.
+// test-only build, or an advance of a clock.Virtual, wakes it too, so that
+// it reads the clock and elapsed reading again.
 func (e *Executor) timer() {
 	if testport.Enabled {
 		defer osClockMoves(e.signalTimer)()
 	}
+	defer clock.OnElapsedAdvance(e.clock, e.signalTimer)()
 	e.mu.Lock()
 	for !e.closed {
 		e.fireDueLocked(e.clock.Now())
-		at, okAt := earliestOf(&e.waiting, &e.paused)
-		end, okEnd := earliestOf(&e.elapsing, &e.paused)
+		at, okAt := earliestAt(&e.waiting, &e.paused)
+		end, okEnd := earliestEnd(&e.elapsing, &e.paused)
 		if !okAt && !okEnd {
 			break
 		}
-		e.armedAt, e.armedEnd = time.Time{}, time.Time{}
+		e.armedAt, e.armedEnd = time.Time{}, clock.Mono{}
 		var atC, endC <-chan time.Time
 		var timers []clock.Timer
 		if okAt {
@@ -93,7 +95,7 @@ func (e *Executor) timer() {
 			timers = append(timers, t)
 		}
 		if okEnd {
-			t := clock.NewElapsedTimer(end.Sub(clock.Monotonic()))
+			t := clock.NewElapsedTimer(end.Sub(clock.ElapsedNow(e.clock)))
 			e.armedEnd, endC = end, t.C()
 			timers = append(timers, t)
 		}
@@ -110,7 +112,7 @@ func (e *Executor) timer() {
 		e.mu.Lock()
 	}
 	e.timerOn = false
-	e.armedAt, e.armedEnd = time.Time{}, time.Time{}
+	e.armedAt, e.armedEnd = time.Time{}, clock.Mono{}
 	e.cond.Broadcast()
 	e.mu.Unlock()
 }

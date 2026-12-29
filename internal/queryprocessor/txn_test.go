@@ -47,7 +47,8 @@ var t0 = time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 // fixedClock is a clock whose time the test sets.
 type fixedClock struct{ now time.Time }
 
-func (c *fixedClock) Now() time.Time { return c.now }
+func (c *fixedClock) Now() time.Time      { return c.now }
+func (c *fixedClock) MonoNow() clock.Mono { return clock.MonoFromElapsed(c.now.Sub(t0)) }
 
 // recordingLog is a Journal in memory that keeps the bytes of each entry
 // that Append took, in the order of their LSNs.

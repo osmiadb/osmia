@@ -700,15 +700,23 @@ func TestDMLChunkFailureExecutionTime(t *testing.T) {
 
 // steppingClock is a wall clock that moves by one millisecond at each read.
 type steppingClock struct {
-	mu  sync.Mutex
-	now time.Time
+	mu      sync.Mutex
+	now     time.Time
+	elapsed time.Duration
 }
 
 func (c *steppingClock) Now() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.now = c.now.Add(time.Millisecond)
+	c.elapsed += time.Millisecond
 	return c.now
+}
+
+func (c *steppingClock) MonoNow() clock.Mono {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return clock.MonoFromElapsed(c.elapsed)
 }
 
 func TestDMLChunkCommitOutcomesAndUnclassifiedRetries(t *testing.T) {

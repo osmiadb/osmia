@@ -12,8 +12,9 @@ import (
 
 // setClock is a base clock whose time the test sets. It makes no timers.
 type setClock struct {
-	mu  sync.Mutex
-	now time.Time
+	mu      sync.Mutex
+	now     time.Time
+	elapsed time.Duration
 }
 
 func (c *setClock) Now() time.Time {
@@ -22,10 +23,17 @@ func (c *setClock) Now() time.Time {
 	return c.now
 }
 
+func (c *setClock) MonoNow() clock.Mono {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return clock.MonoFromElapsed(c.elapsed)
+}
+
 func (c *setClock) add(d time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.now = c.now.Add(d)
+	c.elapsed += d
 }
 
 // read checks that the reading of v is at want, and frozen as frozen.
@@ -256,6 +264,73 @@ func TestATimerOfAVirtualClockOnRealFiresOnTheVirtualTime(t *testing.T) {
 		advance(t, v, 10*time.Second)
 		if !fired(tm) {
 			t.Error("the advance of a frozen clock to the deadline did not fire the timer")
+		}
+	})
+}
+
+func TestMonoValueAndFromElapsed(t *testing.T) {
+	var zero clock.Mono
+	if !zero.IsZero() {
+		t.Fatal("zero Mono reported IsZero() == false")
+	}
+	m0 := clock.MonoFromElapsed(0)
+	if m0.IsZero() {
+		t.Fatal("MonoFromElapsed(0) reported IsZero() == true")
+	}
+	m1 := m0.Add(5 * time.Second)
+	if !m0.Before(m1) || m1.Before(m0) || m0.Before(m0) {
+		t.Fatalf("Before ordering wrong for %v and %v", m0, m1)
+	}
+	if got := m1.Sub(m0); got != 5*time.Second {
+		t.Fatalf("m1.Sub(m0) = %s, want 5s", got)
+	}
+}
+
+func TestVirtualMonoStandsWhileFrozenAndMovesByAdvance(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		start := v.MonoNow()
+		e0 := clock.ElapsedNow(v)
+		sleep(t, time.Second)
+		if got := v.MonoNow().Sub(start); got != time.Second {
+			t.Fatalf("running MonoNow() moved by %s after 1s, want 1s", got)
+		}
+		advance(t, v, 2*time.Minute)
+		if got := v.MonoNow().Sub(start); got != 2*time.Minute+time.Second {
+			t.Fatalf("running MonoNow() moved by %s after 1s and Advance(2m), want 2m1s", got)
+		}
+
+		v.Freeze()
+		frozenAt := v.MonoNow()
+		sleep(t, time.Hour)
+		if got := v.MonoNow().Sub(frozenAt); got != 0 {
+			t.Fatalf("frozen MonoNow() moved by %s while base moved 1h, want 0", got)
+		}
+		advance(t, v, 5*time.Minute)
+		if got := v.MonoNow().Sub(frozenAt); got != 5*time.Minute {
+			t.Fatalf("frozen MonoNow() moved by %s after Advance(5m), want 5m", got)
+		}
+		sleep(t, time.Hour)
+		if got := v.MonoNow().Sub(frozenAt); got != 5*time.Minute {
+			t.Fatalf("frozen MonoNow() moved by %s after another 1h sleep, want 5m", got)
+		}
+
+		wantElapsed := 2*time.Hour + time.Second + 7*time.Minute
+		if got := clock.ElapsedNow(v).Sub(e0); got != wantElapsed {
+			t.Fatalf("ElapsedNow() moved by %s across freeze and advances, want %s", got, wantElapsed)
+		}
+
+		v.Unfreeze()
+		if got := v.MonoNow().Sub(frozenAt); got != 5*time.Minute {
+			t.Fatalf("MonoNow() right after Unfreeze() moved to %s, want 5m", got)
+		}
+		sleep(t, time.Second)
+		if got := v.MonoNow().Sub(frozenAt); got != 5*time.Minute+time.Second {
+			t.Fatalf("MonoNow() 1s after Unfreeze() moved to %s, want 5m1s", got)
+		}
+		advance(t, v, time.Minute)
+		if got := v.MonoNow().Sub(frozenAt); got != 6*time.Minute+time.Second {
+			t.Fatalf("MonoNow() after resumed Advance(1m) moved to %s, want 6m1s", got)
 		}
 	})
 }

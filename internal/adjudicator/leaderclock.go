@@ -59,6 +59,9 @@ func (l *LeaderClock) Now() time.Time {
 	return l.now()
 }
 
+// MonoNow returns the monotonic reading of the clock under the LeaderClock.
+func (l *LeaderClock) MonoNow() clock.Mono { return l.base.MonoNow() }
+
 // NowAtLeast returns the time that Now returns, or floor when floor is
 // later. The leader time then moves forward to floor: no later call returns
 // a time before it. So an entry whose leader time comes after a time of

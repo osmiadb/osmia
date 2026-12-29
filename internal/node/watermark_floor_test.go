@@ -41,7 +41,8 @@ func readWatermarkFloorFile(t *testing.T, dir string) time.Time {
 
 type fixedNodeClock struct{ now time.Time }
 
-func (c fixedNodeClock) Now() time.Time { return c.now }
+func (c fixedNodeClock) Now() time.Time      { return c.now }
+func (c fixedNodeClock) MonoNow() clock.Mono { return clock.MonoFromElapsed(0) }
 
 func TestWatermarkFloorSurvivesBackwardClockAcrossRestart(t *testing.T) {
 	h, _, codes := testHalter()

@@ -64,6 +64,26 @@ func NewTimer(c Clock, d time.Duration) Timer {
 	return osTimer{time.NewTimer(d)}
 }
 
+// ElapsedNow returns the unfreezable elapsed reading for c: for a *Virtual,
+// OS monotonic time plus test port advances plus its advances without stopping
+// while frozen; and Real.MonoNow() otherwise.
+func ElapsedNow(c Clock) Mono {
+	if v, ok := c.(*Virtual); ok {
+		return v.elapsedNow()
+	}
+	return Real{}.MonoNow()
+}
+
+// OnElapsedAdvance registers f to run after each advance of c when c is a
+// *Virtual, and returns a no-op remove function otherwise. f runs with no lock
+// of c held and must not wait.
+func OnElapsedAdvance(c Clock, f func()) (remove func()) {
+	if v, ok := c.(*Virtual); ok {
+		return v.onAdvance(f)
+	}
+	return func() {}
+}
+
 // NewElapsedTimer returns a Timer that fires once d passed on the monotonic
 // clock of the operating system, as Monotonic reads it. No Clock moves it,
 // so a clock that goes back or stops neither delays it nor holds it.

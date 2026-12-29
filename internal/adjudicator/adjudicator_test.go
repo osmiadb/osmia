@@ -13,6 +13,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -428,15 +429,24 @@ func TestAnEntryIsAtOrAfterTheMinCommitTimeOfItsRequest(t *testing.T) {
 // tickClock is a clock that moves forward by one nanosecond at each reading,
 // so that two readings never give the same time.
 type tickClock struct {
-	mu  sync.Mutex
-	now time.Time
+	mu      sync.Mutex
+	now     time.Time
+	elapsed time.Duration
 }
 
 func (c *tickClock) Now() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.now = c.now.Add(time.Nanosecond)
+	c.elapsed += time.Nanosecond
 	return c.now
+}
+
+func (c *tickClock) MonoNow() clock.Mono {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.elapsed += time.Nanosecond
+	return clock.MonoFromElapsed(c.elapsed)
 }
 
 // A Data Shard catalog sync entry carries CatalogVersion > 0 with

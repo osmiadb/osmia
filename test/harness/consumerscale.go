@@ -188,14 +188,21 @@ type ConsumerDisk struct {
 // scaleClock is a clock whose time moves only when a measure moves it, and
 // whose timers never fire.
 type scaleClock struct {
-	mu  sync.Mutex
-	now time.Time
+	mu      sync.Mutex
+	now     time.Time
+	elapsed time.Duration
 }
 
 func (c *scaleClock) Now() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.now
+}
+
+func (c *scaleClock) MonoNow() clock.Mono {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return clock.MonoFromElapsed(c.elapsed)
 }
 
 func (*scaleClock) NewTimer(time.Duration) clock.Timer { return stoppedTimer{} }
@@ -205,6 +212,7 @@ func (c *scaleClock) advance(d time.Duration) time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.now = c.now.Add(d)
+	c.elapsed += d
 	return c.now
 }
 

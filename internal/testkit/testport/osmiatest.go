@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net"
 	"os"
 	"slices"
@@ -146,6 +147,7 @@ var (
 	clockMu      sync.Mutex
 	clockStopped bool
 	clockAt      time.Time
+	monoAdvance  time.Duration
 	spaceClock   func() time.Time
 	moved        = map[uint64]func(){}
 	lastMoved    uint64
@@ -380,9 +382,87 @@ func OSClock(now time.Time) time.Time {
 	return clockAt
 }
 
+// OSMonoAdvance returns the total duration by which advance clock requests
+// moved the operating system clock. set requests and HoldOSClock do not
+// change it.
+func OSMonoAdvance() time.Duration {
+	clockMu.Lock()
+	defer clockMu.Unlock()
+	return monoAdvance
+}
+
+// SetOSClock pins OSClock to at for an in-process test, invokes OnOSClockMove
+// callbacks, and returns a restore function that reverts clockStopped,
+// clockAt, and monoAdvance. It does not change OSMonoAdvance.
+func SetOSClock(at time.Time) (restore func()) {
+	prevStopped, prevAt, prevMono := setOSClockAt(at)
+	notifyOSClockMove()
+	return restoreOSClock(prevStopped, prevAt, prevMono)
+}
+
+// AdvanceOSClock advances OSClock and OSMonoAdvance by d for an in-process
+// test, invokes OnOSClockMove callbacks, and returns a restore function that
+// reverts clockStopped, clockAt, and monoAdvance. It fails without changing
+// state when d is not positive, when the clock was not set first, or when the
+// total advance would overflow time.Duration.
+func AdvanceOSClock(d time.Duration) (restore func(), err error) {
+	prevStopped, prevAt, prevMono, _, err := advanceOSClockBy(d)
+	if err != nil {
+		return func() {}, err
+	}
+	notifyOSClockMove()
+	return restoreOSClock(prevStopped, prevAt, prevMono), nil
+}
+
+func restoreOSClock(prevStopped bool, prevAt time.Time, prevMono time.Duration) func() {
+	return func() {
+		clockMu.Lock()
+		clockStopped, clockAt, monoAdvance = prevStopped, prevAt, prevMono
+		clockMu.Unlock()
+	}
+}
+
+func setOSClockAt(at time.Time) (prevStopped bool, prevAt time.Time, prevMono time.Duration) {
+	clockMu.Lock()
+	defer clockMu.Unlock()
+	prevStopped, prevAt, prevMono = clockStopped, clockAt, monoAdvance
+	clockStopped, clockAt = true, at
+	return prevStopped, prevAt, prevMono
+}
+
+func advanceOSClockBy(d time.Duration) (prevStopped bool, prevAt time.Time, prevMono time.Duration, nextAt time.Time, err error) {
+	if d <= 0 {
+		return false, time.Time{}, 0, time.Time{}, fmt.Errorf("the clock request advances the clock by %s; an advance moves the clock forward, so it is positive", d)
+	}
+	clockMu.Lock()
+	defer clockMu.Unlock()
+	if !clockStopped {
+		return false, time.Time{}, 0, time.Time{}, fmt.Errorf("the clock request advances the clock by %s before a clock request set it; set the clock first", d)
+	}
+	if d > time.Duration(math.MaxInt64)-monoAdvance {
+		return false, time.Time{}, 0, time.Time{}, fmt.Errorf("the clock request advances the clock by %s; the total advance would pass the limit of %s, and the clock has advanced by %s", d, time.Duration(math.MaxInt64), monoAdvance)
+	}
+	prevStopped, prevAt, prevMono = clockStopped, clockAt, monoAdvance
+	clockAt = clockAt.Add(d)
+	monoAdvance += d
+	return prevStopped, prevAt, prevMono, clockAt, nil
+}
+
+func notifyOSClockMove() {
+	clockMu.Lock()
+	var calls []func()
+	for _, id := range slices.Sorted(maps.Keys(moved)) {
+		calls = append(calls, moved[id])
+	}
+	clockMu.Unlock()
+	for _, f := range calls {
+		f()
+	}
+}
+
 // HoldOSClock pins OSClock to at for an in-process test and returns a restore
 // function that reverts the previous stopped state and time. It does not call
-// OnOSClockMove callbacks.
+// OnOSClockMove callbacks or advance OSMonoAdvance.
 func HoldOSClock(at time.Time) (restore func()) {
 	clockMu.Lock()
 	prevStopped, prevAt := clockStopped, clockAt
@@ -427,15 +507,7 @@ func moveClock(set, advance string) (time.Time, error) {
 	if err != nil {
 		return time.Time{}, err
 	}
-	clockMu.Lock()
-	var calls []func()
-	for _, id := range slices.Sorted(maps.Keys(moved)) {
-		calls = append(calls, moved[id])
-	}
-	clockMu.Unlock()
-	for _, f := range calls {
-		f()
-	}
+	notifyOSClockMove()
 	return at, nil
 }
 
@@ -450,25 +522,15 @@ func setClock(set, advance string) (time.Time, error) {
 		if err != nil {
 			return time.Time{}, fmt.Errorf("the time %q of the clock request is not an RFC 3339 time: %w", set, err)
 		}
-		clockMu.Lock()
-		defer clockMu.Unlock()
-		clockStopped, clockAt = true, t
-		return clockAt, nil
+		setOSClockAt(t)
+		return t, nil
 	case advance != "":
 		d, err := time.ParseDuration(advance)
 		if err != nil {
 			return time.Time{}, fmt.Errorf("the duration %q of the clock request is not a duration: %w", advance, err)
 		}
-		if d <= 0 {
-			return time.Time{}, fmt.Errorf("the clock request advances the clock by %s; an advance moves the clock forward, so it is positive", d)
-		}
-		clockMu.Lock()
-		defer clockMu.Unlock()
-		if !clockStopped {
-			return time.Time{}, fmt.Errorf("the clock request advances the clock by %s before a clock request set it; set the clock first", d)
-		}
-		clockAt = clockAt.Add(d)
-		return clockAt, nil
+		_, _, _, nextAt, err := advanceOSClockBy(d)
+		return nextAt, err
 	}
 	return time.Time{}, errors.New("the clock request has neither set nor advance; it takes one of them")
 }

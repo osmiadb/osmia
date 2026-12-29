@@ -968,6 +968,8 @@ func (c *jumpClock) Now() time.Time {
 	return t
 }
 
+func (c *jumpClock) MonoNow() clock.Mono { return c.base.MonoNow() }
+
 // clockFaults makes the clock under the leader clock of a run jump forward
 // and back.
 type clockFaults struct {

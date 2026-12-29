@@ -44,9 +44,9 @@ const (
 	// waiting: the task has work at its deadline, in the heap of the
 	// deadlines of its class.
 	waiting
-	// elapsing: the task has work once a time passed on the monotonic
-	// clock of the operating system, in the free mode, in the heap of the
-	// durations of its class.
+	// elapsing: the task has work once a time passed on the unfreezable
+	// elapsed reading, in the free mode, in the heap of the durations of
+	// its class.
 	elapsing
 	// running: a step of the task runs.
 	running
@@ -83,11 +83,12 @@ type task struct {
 	state taskState
 	// closing is true once Close or Member.Retire began: no more steps start.
 	closing bool
-	// at is the deadline of the task while it is waiting, or the reading
-	// of clock.Monotonic at which its duration passed while it is
-	// elapsing. clockAt is the deadline on the clock of an elapsing task,
-	// for quiet. index is its place in the heap that holds it, or -1.
+	// at is the deadline of the task while it is waiting. end is the
+	// reading of clock.ElapsedNow at which its duration passed while it is
+	// elapsing, and clockAt is its deadline on the clock, for quiet. index
+	// is its place in the heap that holds it, or -1.
 	at, clockAt time.Time
+	end         clock.Mono
 	index       int
 	// slot is the place of the task in the tasks of the executor.
 	slot int
@@ -280,7 +281,7 @@ func (e *Executor) waitLocked(t *task, next Next) bool {
 		e.holdLocked(t, waiting, &e.waiting[t.class], e.clock.Now().Add(next.After))
 	case next.After > 0:
 		t.clockAt = e.clock.Now().Add(next.After)
-		e.holdLocked(t, elapsing, &e.elapsing[t.class], clock.Monotonic().Add(next.After))
+		e.holdElapsingLocked(t, clock.ElapsedNow(e.clock).Add(next.After))
 	default:
 		t.state = idle
 	}
@@ -292,6 +293,14 @@ func (e *Executor) waitLocked(t *task, next Next) bool {
 func (e *Executor) holdLocked(t *task, st taskState, h *deadlines, at time.Time) {
 	t.state, t.at = st, at
 	h.Push(t)
+	e.armLocked()
+}
+
+// holdElapsingLocked puts t into e.elapsing until end. The caller holds the
+// lock of e.
+func (e *Executor) holdElapsingLocked(t *task, end clock.Mono) {
+	t.state, t.end = elapsing, end
+	e.elapsing[t.class].Push(t)
 	e.armLocked()
 }
 

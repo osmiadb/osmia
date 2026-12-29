@@ -98,9 +98,10 @@ func newLoad(seed Seed) load {
 // Each reading moves it forward by 0 to 2 milliseconds, by the seed. So its
 // times depend only on the seed and on the number of readings.
 type seedClock struct {
-	mu  sync.Mutex
-	now time.Time
-	rng *rand.Rand
+	mu      sync.Mutex
+	now     time.Time
+	elapsed time.Duration
+	rng     *rand.Rand
 }
 
 var _ clock.Clock = (*seedClock)(nil)
@@ -114,8 +115,16 @@ func (c *seedClock) Now() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	t := c.now
-	c.now = c.now.Add(time.Duration(c.rng.IntN(3)) * time.Millisecond)
+	d := time.Duration(c.rng.IntN(3)) * time.Millisecond
+	c.now = c.now.Add(d)
+	c.elapsed += d
 	return t
+}
+
+func (c *seedClock) MonoNow() clock.Mono {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return clock.MonoFromElapsed(c.elapsed)
 }
 
 // leader stands in for the Client / Leader layer. It gives each entry its

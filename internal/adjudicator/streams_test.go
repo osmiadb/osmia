@@ -15,6 +15,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
@@ -34,9 +35,10 @@ func hasReason(err error, r reasons.Error) bool {
 // streamClock is a clock that a test moves. It counts the times that it is
 // read: once for each decision of a request.
 type streamClock struct {
-	mu    sync.Mutex
-	now   time.Time
-	reads int
+	mu      sync.Mutex
+	now     time.Time
+	elapsed time.Duration
+	reads   int
 }
 
 func (c *streamClock) Now() time.Time {
@@ -44,6 +46,12 @@ func (c *streamClock) Now() time.Time {
 	defer c.mu.Unlock()
 	c.reads++
 	return c.now
+}
+
+func (c *streamClock) MonoNow() clock.Mono {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return clock.MonoFromElapsed(c.elapsed)
 }
 
 func (c *streamClock) readCount() int {
@@ -56,6 +64,7 @@ func (c *streamClock) add(d time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.now = c.now.Add(d)
+	c.elapsed += d
 }
 
 // readState opens a read of the state after the last entry of the journal,

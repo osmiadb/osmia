@@ -107,27 +107,27 @@ var invalidQueues = []struct {
 	change func(*Queue)
 }{
 	{"no object ID", func(q *Queue) { q.ID = 0 }},
-	{"a max_size under 1 MiB", func(q *Queue) { q.MaxSize = opt.Some[uint64](StreamMaxSizeMinBytes - 1) }},
-	{"a max_size_per_tenant under 1 MiB", func(q *Queue) { q.MaxSizePerTenant = opt.Some[uint64](1) }},
-	{"a max_size_per_tenant with no TENANT KEY", func(q *Queue) {
+	{"a max_bytes under 1 MiB", func(q *Queue) { q.MaxSize = opt.Some[uint64](StreamMaxSizeMinBytes - 1) }},
+	{"a max_bytes_per_tenant under 1 MiB", func(q *Queue) { q.MaxSizePerTenant = opt.Some[uint64](1) }},
+	{"a max_bytes_per_tenant with no TENANT KEY", func(q *Queue) {
 		q.Schema = EventSchema{}
 		q.MaxInflightPerTenant, q.MaxInflight = opt.None[uint64](), opt.Some[uint64](16)
 		q.MaxSizePerTenant = opt.Some[uint64](StreamMaxSizeMinBytes)
 	}},
-	{"a dead_letter_max_size_per_tenant under 1 MiB", func(q *Queue) {
+	{"a dead_letter_max_bytes_per_tenant under 1 MiB", func(q *Queue) {
 		q.DeadLetterMaxSizePerTenant = opt.Some[uint64](DeadLetterMaxSizeMinBytes - 1)
 	}},
-	{"a dead_letter_max_size_per_tenant with no TENANT KEY", func(q *Queue) {
+	{"a dead_letter_max_bytes_per_tenant with no TENANT KEY", func(q *Queue) {
 		q.Schema = EventSchema{}
 		q.MaxInflightPerTenant, q.MaxInflight = opt.None[uint64](), opt.Some[uint64](16)
 		q.DeadLetterMaxSizePerTenant = opt.Some[uint64](DeadLetterMaxSizeMinBytes)
 	}},
-	{"a max_inflight with TENANT KEY", func(q *Queue) { q.MaxInflight = opt.Some[uint64](16) }},
-	{"no max_inflight_per_tenant with TENANT KEY", func(q *Queue) { q.MaxInflightPerTenant = opt.None[uint64]() }},
-	{"a max_inflight_per_tenant with no TENANT KEY", func(q *Queue) { q.Schema = EventSchema{}; q.MaxInflight = opt.Some[uint64](16) }},
-	{"no max_inflight with no TENANT KEY", func(q *Queue) { q.Schema = EventSchema{}; q.MaxInflightPerTenant = opt.None[uint64]() }},
-	{"a max_inflight_per_tenant over 1000", func(q *Queue) { q.MaxInflightPerTenant = opt.Some[uint64](ConsumerMaxInflightPerTenantMax + 1) }},
-	{"a max_inflight over 10000", func(q *Queue) {
+	{"a max_delivering with TENANT KEY", func(q *Queue) { q.MaxInflight = opt.Some[uint64](16) }},
+	{"no max_delivering_per_tenant with TENANT KEY", func(q *Queue) { q.MaxInflightPerTenant = opt.None[uint64]() }},
+	{"a max_delivering_per_tenant with no TENANT KEY", func(q *Queue) { q.Schema = EventSchema{}; q.MaxInflight = opt.Some[uint64](16) }},
+	{"no max_delivering with no TENANT KEY", func(q *Queue) { q.Schema = EventSchema{}; q.MaxInflightPerTenant = opt.None[uint64]() }},
+	{"a max_delivering_per_tenant over 1000", func(q *Queue) { q.MaxInflightPerTenant = opt.Some[uint64](ConsumerMaxInflightPerTenantMax + 1) }},
+	{"a max_delivering over 10000", func(q *Queue) {
 		q.Schema = EventSchema{}
 		q.MaxInflightPerTenant, q.MaxInflight = opt.None[uint64](), opt.Some[uint64](ConsumerMaxInflightMax+1)
 	}},
@@ -137,9 +137,9 @@ var invalidQueues = []struct {
 	{"a max_defer over 1000", func(q *Queue) { q.MaxDefer = ConsumerMaxDeferMax + 1 }},
 	{"a retry_delay_min over retry_delay_max", func(q *Queue) { q.RetryDelayMin = q.RetryDelayMax + 1 }},
 	{"a dead_letter_max_age under one second", func(q *Queue) { q.DeadLetterMaxAge = opt.Some[ids.DurationMicros](DeadLetterMaxAgeMinMicros - 1) }},
-	{"a dead_letter_max_size under 1 MiB", func(q *Queue) { q.DeadLetterMaxSize = opt.Some[uint64](1) }},
+	{"a dead_letter_max_bytes under 1 MiB", func(q *Queue) { q.DeadLetterMaxSize = opt.Some[uint64](1) }},
 	{"a completed_max_age below zero", func(q *Queue) { q.CompletedMaxAge = opt.Some[ids.DurationMicros](-1) }},
-	{"a completed_max_size under 1 MiB", func(q *Queue) { q.CompletedMaxSize = opt.Some(CompletedMaxSizeMinBytes - 1) }},
+	{"a completed_max_bytes under 1 MiB", func(q *Queue) { q.CompletedMaxSize = opt.Some(CompletedMaxSizeMinBytes - 1) }},
 	{"events that break a rule", func(q *Queue) { q.Schema.Columns[1].Name = "_invoice_id" }},
 }
 
@@ -167,8 +167,8 @@ func TestTheCatalogRefusesAQueueThatABuildCannotUse(t *testing.T) {
 		name   string
 		change func(*internalv1.QueueDescriptor)
 	}{
-		{"a max_size with no max_size", func(m *internalv1.QueueDescriptor) { m.MaxSizeBytes = StreamMaxSizeMinBytes }},
-		{"a max_size_per_tenant with no max_size_per_tenant", func(m *internalv1.QueueDescriptor) { m.MaxSizePerTenantBytes = StreamMaxSizeMinBytes }},
+		{"a max_bytes with no max_bytes", func(m *internalv1.QueueDescriptor) { m.MaxSizeBytes = StreamMaxSizeMinBytes }},
+		{"a max_bytes_per_tenant with no max_bytes_per_tenant", func(m *internalv1.QueueDescriptor) { m.MaxSizePerTenantBytes = StreamMaxSizeMinBytes }},
 		{"a paused time with no pause", func(m *internalv1.QueueDescriptor) { m.PausedAtMicros = 1 }},
 	} {
 		qm, err := queueMessage(newQueue(5))

@@ -119,24 +119,24 @@ func TestExecAuthTokenIssuerParkingHandoffAndUnscopedAdminIssuerGuard(t *testing
 		t.Fatal(err)
 	}
 	// Create two pinned issuers on the same (issuer, audience).
-	if err := run("CREATE TOKEN ISSUER a FOR 'https://idp.example.com' WITH (jwks_url = 'https://idp.example.com/k', audience = 'aud', subject = 'sub-1', roles = ARRAY['app'])"); err != nil {
+	if err := run("CREATE TOKEN ISSUER a FOR 'https://idp.example.com' SET jwks_url = 'https://idp.example.com/k', audience = 'aud', subject = 'sub-1', roles = ARRAY['app']"); err != nil {
 		t.Fatal(err)
 	}
-	if err := run("CREATE TOKEN ISSUER b FOR 'https://idp.example.com' WITH (jwks_url = 'https://idp.example.com/k', audience = 'aud', subject = 'sub-2', roles = ARRAY['app'])"); err != nil {
+	if err := run("CREATE TOKEN ISSUER b FOR 'https://idp.example.com' SET jwks_url = 'https://idp.example.com/k', audience = 'aud', subject = 'sub-2', roles = ARRAY['app']"); err != nil {
 		t.Fatal(err)
 	}
 	// Direct swap fails without parking.
-	if err := run("ALTER TOKEN ISSUER a SET (subject = 'sub-2')"); execReasonOf(err) != reasons.InvalidRequest {
+	if err := run("ALTER TOKEN ISSUER a SET subject = 'sub-2'"); execReasonOf(err) != reasons.InvalidRequest {
 		t.Fatalf("direct swap = %v, want INVALID_REQUEST", err)
 	}
 	// Multi-statement parking ALTER handoff succeeds across uncommitted writes.
-	if err := run("ALTER TOKEN ISSUER b SET (subject = 'sub-temp')"); err != nil {
+	if err := run("ALTER TOKEN ISSUER b SET subject = 'sub-temp'"); err != nil {
 		t.Fatalf("park b: %v", err)
 	}
-	if err := run("ALTER TOKEN ISSUER a SET (subject = 'sub-2')"); err != nil {
+	if err := run("ALTER TOKEN ISSUER a SET subject = 'sub-2'"); err != nil {
 		t.Fatalf("move a to sub-2: %v", err)
 	}
-	if err := run("ALTER TOKEN ISSUER b SET (subject = 'sub-1')"); err != nil {
+	if err := run("ALTER TOKEN ISSUER b SET subject = 'sub-1'"); err != nil {
 		t.Fatalf("move b to sub-1: %v", err)
 	}
 	// Verify generation counters incremented properly (a: 2, b: 3).
@@ -163,7 +163,7 @@ func TestExecAuthTokenIssuerParkingHandoffAndUnscopedAdminIssuerGuard(t *testing
 	if err := run("DROP TOKEN ISSUER b"); err != nil {
 		t.Fatalf("drop b: %v", err)
 	}
-	if err := run("ALTER TOKEN ISSUER a SET (subject = NULL)"); err != nil {
+	if err := run("ALTER TOKEN ISSUER a SET subject = NULL"); err != nil {
 		t.Fatalf("widen a after dropping b: %v", err)
 	}
 	if err := tx.runDeferred(); err != nil {
@@ -185,10 +185,10 @@ func TestExecAuthTokenIssuerParkingHandoffAndUnscopedAdminIssuerGuard(t *testing
 	}
 	sum := sha256.Sum256([]byte("static-admin-secret"))
 	tx2, run2 := newRunner()
-	if err := run2("CREATE TOKEN adm_tok WITH (role = 'admin', sha256 = '" + hex.EncodeToString(sum[:]) + "')"); err != nil {
+	if err := run2("CREATE TOKEN adm_tok SET role = 'admin', sha256 = '" + hex.EncodeToString(sum[:]) + "'"); err != nil {
 		t.Fatalf("create static admin token: %v", err)
 	}
-	if err := run2("CREATE TOKEN ISSUER adm_iss FOR 'https://adm.example.com' WITH (jwks_url = 'https://adm.example.com/k', audience = 'osmia', roles = ARRAY['admin'])"); err != nil {
+	if err := run2("CREATE TOKEN ISSUER adm_iss FOR 'https://adm.example.com' SET jwks_url = 'https://adm.example.com/k', audience = 'osmia', roles = ARRAY['admin']"); err != nil {
 		t.Fatalf("create unscoped admin issuer: %v", err)
 	}
 	if err := run2("DROP TOKEN adm_tok"); err != nil {
@@ -200,7 +200,7 @@ func TestExecAuthTokenIssuerParkingHandoffAndUnscopedAdminIssuerGuard(t *testing
 
 	// Dropping the last unscoped admin issuer fails with INVALID_STATE.
 	txDrop, runDrop := newRunner()
-	if err := runDrop("CREATE TOKEN ISSUER adm_iss FOR 'https://adm.example.com' WITH (jwks_url = 'https://adm.example.com/k', audience = 'osmia', roles = ARRAY['admin'])"); err != nil {
+	if err := runDrop("CREATE TOKEN ISSUER adm_iss FOR 'https://adm.example.com' SET jwks_url = 'https://adm.example.com/k', audience = 'osmia', roles = ARRAY['admin']"); err != nil {
 		t.Fatal(err)
 	}
 	if err := runDrop("DROP TOKEN ISSUER adm_iss"); err != nil {
@@ -215,10 +215,10 @@ func TestExecAuthTokenIssuerParkingHandoffAndUnscopedAdminIssuerGuard(t *testing
 	if err := runAlterRole("CREATE ROLE app"); err != nil {
 		t.Fatal(err)
 	}
-	if err := runAlterRole("CREATE TOKEN ISSUER adm_iss FOR 'https://adm.example.com' WITH (jwks_url = 'https://adm.example.com/k', audience = 'osmia', roles = ARRAY['admin'])"); err != nil {
+	if err := runAlterRole("CREATE TOKEN ISSUER adm_iss FOR 'https://adm.example.com' SET jwks_url = 'https://adm.example.com/k', audience = 'osmia', roles = ARRAY['admin']"); err != nil {
 		t.Fatal(err)
 	}
-	if err := runAlterRole("ALTER TOKEN ISSUER adm_iss SET (roles = ARRAY['app'])"); err != nil {
+	if err := runAlterRole("ALTER TOKEN ISSUER adm_iss SET roles = ARRAY['app']"); err != nil {
 		t.Fatal(err)
 	}
 	if err := txAlterRole.runDeferred(); execReasonOf(err) != reasons.InvalidState {
@@ -228,10 +228,10 @@ func TestExecAuthTokenIssuerParkingHandoffAndUnscopedAdminIssuerGuard(t *testing
 	// Scoping the last unscoped admin issuer to a tenant type fails with INVALID_STATE.
 	txScope, runScope := newRunner()
 	seedTenantType(t, txScope, 50, "ws_id")
-	if err := runScope("CREATE TOKEN ISSUER adm_iss FOR 'https://adm.example.com' WITH (jwks_url = 'https://adm.example.com/k', audience = 'osmia', roles = ARRAY['admin'])"); err != nil {
+	if err := runScope("CREATE TOKEN ISSUER adm_iss FOR 'https://adm.example.com' SET jwks_url = 'https://adm.example.com/k', audience = 'osmia', roles = ARRAY['admin']"); err != nil {
 		t.Fatal(err)
 	}
-	if err := runScope("ALTER TOKEN ISSUER adm_iss SET (tenant_type = 'ws_id', tenant_claim = 'ws')"); err != nil {
+	if err := runScope("ALTER TOKEN ISSUER adm_iss SET tenant_type = 'ws_id', tenant_claim = 'ws'"); err != nil {
 		t.Fatal(err)
 	}
 	if err := txScope.runDeferred(); execReasonOf(err) != reasons.InvalidState {
@@ -240,13 +240,13 @@ func TestExecAuthTokenIssuerParkingHandoffAndUnscopedAdminIssuerGuard(t *testing
 
 	// Replacing the last unscoped admin issuer atomically in one tx succeeds.
 	txSwap, runSwap := newRunner()
-	if err := runSwap("CREATE TOKEN ISSUER adm_a FOR 'https://a.example.com' WITH (jwks_url = 'https://a.example.com/k', audience = 'osmia', roles = ARRAY['admin'])"); err != nil {
+	if err := runSwap("CREATE TOKEN ISSUER adm_a FOR 'https://a.example.com' SET jwks_url = 'https://a.example.com/k', audience = 'osmia', roles = ARRAY['admin']"); err != nil {
 		t.Fatal(err)
 	}
 	if err := runSwap("DROP TOKEN ISSUER adm_a"); err != nil {
 		t.Fatal(err)
 	}
-	if err := runSwap("CREATE TOKEN ISSUER adm_b FOR 'https://b.example.com' WITH (jwks_url = 'https://b.example.com/k', audience = 'osmia', roles = ARRAY['admin'])"); err != nil {
+	if err := runSwap("CREATE TOKEN ISSUER adm_b FOR 'https://b.example.com' SET jwks_url = 'https://b.example.com/k', audience = 'osmia', roles = ARRAY['admin']"); err != nil {
 		t.Fatal(err)
 	}
 	if err := txSwap.runDeferred(); err != nil {
@@ -261,7 +261,7 @@ func TestExecAuthTokenIssuerParkingHandoffAndUnscopedAdminIssuerGuard(t *testing
 	if err := runRevoke("GRANT admin TO ops_admin"); err != nil {
 		t.Fatal(err)
 	}
-	if err := runRevoke("CREATE TOKEN ISSUER adm_iss FOR 'https://adm.example.com' WITH (jwks_url = 'https://adm.example.com/k', audience = 'osmia', roles = ARRAY['ops_admin'])"); err != nil {
+	if err := runRevoke("CREATE TOKEN ISSUER adm_iss FOR 'https://adm.example.com' SET jwks_url = 'https://adm.example.com/k', audience = 'osmia', roles = ARRAY['ops_admin']"); err != nil {
 		t.Fatal(err)
 	}
 	if err := runRevoke("REVOKE admin FROM ops_admin"); err != nil {
@@ -274,10 +274,10 @@ func TestExecAuthTokenIssuerParkingHandoffAndUnscopedAdminIssuerGuard(t *testing
 	// A tenant-scoped admin issuer does NOT protect the last static admin token.
 	txScoped, runScoped := newRunner()
 	seedTenantType(t, txScoped, 50, "ws_id")
-	if err := runScoped("CREATE TOKEN adm_tok WITH (role = 'admin', sha256 = '" + hex.EncodeToString(sum[:]) + "')"); err != nil {
+	if err := runScoped("CREATE TOKEN adm_tok SET role = 'admin', sha256 = '" + hex.EncodeToString(sum[:]) + "'"); err != nil {
 		t.Fatal(err)
 	}
-	if err := runScoped("CREATE TOKEN ISSUER scoped_adm FOR 'https://adm.example.com' WITH (jwks_url = 'https://adm.example.com/k', audience = 'osmia', roles = ARRAY['admin'], tenant_type = 'ws_id', tenant_claim = 'ws')"); err != nil {
+	if err := runScoped("CREATE TOKEN ISSUER scoped_adm FOR 'https://adm.example.com' SET jwks_url = 'https://adm.example.com/k', audience = 'osmia', roles = ARRAY['admin'], tenant_type = 'ws_id', tenant_claim = 'ws'"); err != nil {
 		t.Fatal(err)
 	}
 	if err := runScoped("DROP TOKEN adm_tok"); err != nil {

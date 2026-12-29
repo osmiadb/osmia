@@ -523,7 +523,7 @@ func TestScheduledEventsConflictMetadataReportsAliasPath(t *testing.T) {
 	tx := begin(t, l)
 	runIn(t, tx, step("SELECT s._seq FROM scheduled_events(ev) AS s"))
 	runIn(t, tx, step("INSERT INTO t (id) VALUES (1)"))
-	batch(t, l, step("EMIT INTO ev (body) VALUES ('x') VISIBLE AFTER INTERVAL '1 minute'"))
+	batch(t, l, step("EMIT INTO ev (body) VALUES ('x') VISIBLE AFTER 1m"))
 	err := commitTx(t.Context(), l, tx, l.adj.Commit)
 	ce, ok := errors.AsType[conflictError](err)
 	if !ok {

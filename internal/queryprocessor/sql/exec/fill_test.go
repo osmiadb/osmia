@@ -144,8 +144,8 @@ func TestFillGivesARowForEachBucket(t *testing.T) {
 	if err != nil || !slices.Equal(got, want) || in.passed != len(rows) {
 		t.Errorf("the Group with FILL = %v with %q after %d rows, want %q after %d", err, got, in.passed, want, len(rows))
 	}
-	n, _ = eventsGroupOf(t, "SELECT time_bucket(INTERVAL '90 minutes', at, TIMESTAMP '2026-03-01T00:30:00Z') AS b, count(*) AS c FROM t GROUP BY b "+
-		"FILL FROM TIMESTAMP '2026-03-03T08:00:00Z' TO TIMESTAMP '2026-03-03T12:00:00Z' STEP '90 minutes'", rows...)
+	n, _ = eventsGroupOf(t, "SELECT time_bucket(1h30m, at, TIMESTAMP '2026-03-01T00:30:00Z') AS b, count(*) AS c FROM t GROUP BY b "+
+		"FILL FROM TIMESTAMP '2026-03-03T08:00:00Z' TO TIMESTAMP '2026-03-03T12:00:00Z' STEP 1h30m", rows...)
 	got, err = runFill(t, n)
 	want = []string{
 		"2026-03-03T08:00:00Z,0",
@@ -292,7 +292,7 @@ func TestFillCountsTheBucketsAcrossSubqueries(t *testing.T) {
 // STEP fails with INVALID_REQUEST. Each fails before the Group reads a row.
 func TestFillFailsForBadValues(t *testing.T) {
 	const day = "SELECT date_trunc('day', at, $p1) AS d, count(*) AS c FROM t GROUP BY d FILL FROM $p2 TO $p3 STEP '1 day' TIME ZONE $p1"
-	const bucket = "SELECT time_bucket($p1, at, $p2) AS b, count(*) AS c FROM t GROUP BY b FILL FROM $p3 TO $p4 STEP '1 hour'"
+	const bucket = "SELECT time_bucket($p1, at, $p2) AS b, count(*) AS c FROM t GROUP BY b FILL FROM $p3 TO $p4 STEP 1h"
 	a, b := types.TimestampValue(ts(t, "2026-01-01T00:00:00Z")), types.TimestampValue(ts(t, "2026-01-02T00:00:00Z"))
 	hour, _ := timeval.IntervalFromMicros(3_600_000_000)
 	halfHour, _ := timeval.IntervalFromMicros(1_800_000_000)

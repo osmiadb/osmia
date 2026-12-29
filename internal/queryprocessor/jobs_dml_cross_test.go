@@ -129,7 +129,7 @@ func TestCrossTenantDMLRegistrationAuthSlotsAndPayload(t *testing.T) {
 	wantReason(t, "fence set", verr, reasons.InvalidRequest)
 
 	// Auth: bound JWT, missing ANY TENANT, and missing subquery SELECT all fail PERMISSION_DENIED.
-	batch(t, l, step("CREATE TOKEN ISSUER idp FOR 'https://idp.example' WITH (jwks_url = 'https://idp.example/jwks', audience = 'osmia', roles = ARRAY['r_full'], tenant_type = 'tk_string', tenant_claim = 'tn')"))
+	batch(t, l, step("CREATE TOKEN ISSUER idp FOR 'https://idp.example' SET jwks_url = 'https://idp.example/jwks', audience = 'osmia', roles = ARRAY['r_full'], tenant_type = 'tk_string', tenant_claim = 'tn'"))
 	vAuth, err := l.storage.View()
 	if err != nil {
 		t.Fatal(err)

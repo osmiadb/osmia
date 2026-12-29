@@ -22,11 +22,11 @@ import (
 //
 //	TABLE accounts (id INT64, PRIMARY KEY (id))
 //	STREAM audit (note STRING, CONSTRAINT short CHECK (length(note) < 10))
-//	  WITH (max_age = '1 hour')
+//	  SET max_age = 1h
 //	QUEUE jobs (tn tk_string, n INT64 DEFAULT 1, d INT64 AS (n * 2) STORED,
 //	  CONSTRAINT positive CHECK (n > 0), LINK acct (n) REFERENCES accounts)
-//	  TENANT KEY (tn) WITH (max_size = '2 MiB', max_size_per_tenant =
-//	  '1 MiB', max_inflight_per_tenant = 4, dead_letter_max_age = '1 day')
+//	  TENANT KEY (tn) SET max_bytes = 2MiB, max_bytes_per_tenant =
+//	  1MiB, max_delivering_per_tenant = 4, dead_letter_max_age = 1d
 func eventCatalog(t *testing.T, s *state) *catalog.Queue {
 	t.Helper()
 	s.object(t, catalog.NoNamespace, catalog.PublicName, &catalog.Namespace{ID: catalog.PublicID})
@@ -125,8 +125,8 @@ func TestTheViewsOfTheDefinitionsListTheStreamsAndTheQueues(t *testing.T) {
 // and of their deliveries, and system.queue_tenants has a row for each
 // tenant with events that the Queue keeps, visible or scheduled, or holds
 // in its DLQ. In both, inflight_count is the sum of the events in each
-// state, and utilization_pct is the use of max_size on the fullest shard,
-// or of max_size_per_tenant by the tenant. A Query with a tenant sees the
+// state, and utilization_pct is the use of max_bytes on the fullest shard,
+// or of max_bytes_per_tenant by the tenant. A Query with a tenant sees the
 // row of its tenant alone.
 func TestTheQueueViewsReadTheStateOfEachShard(t *testing.T) {
 	s, shard := newState(), newState()

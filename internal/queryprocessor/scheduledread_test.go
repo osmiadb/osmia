@@ -39,7 +39,7 @@ func TestAReadOfTheScheduledEventsConflictsOnlyWithTheScheduledEventsOfItsRange(
 			}
 		}
 	}
-	later := "VISIBLE AFTER INTERVAL '1 hour'"
+	later := "VISIBLE AFTER 1h"
 	emit("s", later)()
 	emit("s", later)()
 	cancelOne := func() {
@@ -74,7 +74,7 @@ func TestAReadOfTheScheduledEventsConflictsOnlyWithTheScheduledEventsOfItsRange(
 			return step("SELECT * FROM scheduled_events(s) WHERE _seq < $p1", types.Uint64Value(next))
 		}, cancelOne, nil},
 		{"a cancel in the read", nil, func() Step { return step("SELECT * FROM scheduled_events(s)") }, cancelOne, map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "VISIBLE_AT", "rangeColumns": "", "path": "s"}},
-		{"the move to the visible events", emit("s", "VISIBLE AFTER INTERVAL '1 minute'"), func() Step { return step("SELECT * FROM scheduled_events(s)") }, func() {
+		{"the move to the visible events", emit("s", "VISIBLE AFTER 1m"), func() Step { return step("SELECT * FROM scheduled_events(s)") }, func() {
 			c.now = c.now.Add(2 * time.Minute)
 			emit("s", "")()
 		}, map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "VISIBLE_AT", "rangeColumns": "", "path": "s"}},

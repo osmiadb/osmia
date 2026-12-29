@@ -83,16 +83,16 @@ var invalidSchedules = []struct {
 	{"a cron expression that restricts both days", func(s *Schedule) { s.Cron = "0 9 1 * 1" }},
 	{"a time zone that the server does not have", func(s *Schedule) { s.TimeZone = "asia/tokyo" }},
 	{"no time zone", func(s *Schedule) { s.TimeZone = "" }},
-	{"a max_size under 1 MiB", func(s *Schedule) { s.MaxSizeBytes = StreamMaxSizeMinBytes - 1 }},
-	{"no max_inflight", func(s *Schedule) { s.MaxInflight = opt.None[uint64]() }},
-	{"a max_inflight over 10000", func(s *Schedule) { s.MaxInflight = opt.Some[uint64](ConsumerMaxInflightMax + 1) }},
+	{"a max_bytes under 1 MiB", func(s *Schedule) { s.MaxSizeBytes = StreamMaxSizeMinBytes - 1 }},
+	{"no max_delivering", func(s *Schedule) { s.MaxInflight = opt.None[uint64]() }},
+	{"a max_delivering over 10000", func(s *Schedule) { s.MaxInflight = opt.Some[uint64](ConsumerMaxInflightMax + 1) }},
 	{"an ack_wait under one second", func(s *Schedule) { s.AckWait = ConsumerAckWaitMinMicros - 1 }},
 	{"a max_deliver over 1000", func(s *Schedule) { s.MaxDeliver = ConsumerMaxDeliverMax + 1 }},
 	{"a max_defer of 0", func(s *Schedule) { s.MaxDefer = 0 }},
 	{"a retry_delay_min over retry_delay_max", func(s *Schedule) { s.RetryDelayMin = s.RetryDelayMax + 1 }},
-	{"a dead_letter_max_size under 1 MiB", func(s *Schedule) { s.DeadLetterMaxSize = opt.Some[uint64](DeadLetterMaxSizeMinBytes - 1) }},
+	{"a dead_letter_max_bytes under 1 MiB", func(s *Schedule) { s.DeadLetterMaxSize = opt.Some[uint64](DeadLetterMaxSizeMinBytes - 1) }},
 	{"a completed_max_age below zero", func(s *Schedule) { s.CompletedMaxAge = opt.Some[ids.DurationMicros](-1) }},
-	{"a completed_max_size under 1 MiB", func(s *Schedule) { s.CompletedMaxSize = opt.Some(CompletedMaxSizeMinBytes - 1) }},
+	{"a completed_max_bytes under 1 MiB", func(s *Schedule) { s.CompletedMaxSize = opt.Some(CompletedMaxSizeMinBytes - 1) }},
 }
 
 func TestTheCatalogRefusesAScheduleThatABuildCannotUse(t *testing.T) {

@@ -837,7 +837,7 @@ func TestSystemViewsProjectTTLExpressions(t *testing.T) {
 		t.Fatal(err)
 	}
 	tbl.RowTTL = opt.Some(catalog.TableTTLSpec{
-		Expr:                catalog.Expression{SQL: "expires_at + INTERVAL '1 day'"},
+		Expr:                catalog.Expression{SQL: "expires_at + 1d"},
 		ReferencedColumnIDs: []catalog.ColumnID{exp},
 	})
 	memoPos, _ := tbl.ColumnIndex(memo)
@@ -849,7 +849,7 @@ func TestSystemViewsProjectTTLExpressions(t *testing.T) {
 	s.object(t, catalog.PublicID, "sessions", tbl)
 
 	c := s.context(t, "")
-	wantTables := []string{"'public' | 'sessions' | 'GLOBAL' | NULL | NULL | 'expires_at + INTERVAL ''1 day'''"}
+	wantTables := []string{"'public' | 'sessions' | 'GLOBAL' | NULL | NULL | 'expires_at + 1d'"}
 	if got := read(t, systemviews.Tables, c); !slices.Equal(got, wantTables) {
 		t.Errorf("system.tables =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(wantTables, "\n"))
 	}

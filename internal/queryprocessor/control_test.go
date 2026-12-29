@@ -70,12 +70,12 @@ func TestPauseAndResumeChangeTheStateOnce(t *testing.T) {
 		step("CREATE STREAM events (n INT64)"),
 		step("CREATE CONSUMER w ON events"),
 		step("CREATE QUEUE jobs (tn tk_string, n INT64) TENANT KEY (tn)"),
-		step("CREATE SCHEDULE tick WITH (cron = '0 * * * *')"),
+		step("CREATE SCHEDULE tick SET cron = '0 * * * *'"),
 	)
 	for i, o := range []struct{ kind, name, view, alter string }{
-		{"CONSUMER", "w", "SELECT consumer_name, state, paused_at FROM system.consumer_stats", "ALTER CONSUMER w SET (max_deliver = 7)"},
-		{"QUEUE", "jobs", "SELECT queue_name, state, paused_at FROM system.queue_stats", "ALTER QUEUE jobs SET (max_deliver = 7)"},
-		{"SCHEDULE", "tick", "SELECT schedule_name, state, paused_at FROM system.schedule_stats", "ALTER SCHEDULE tick SET (max_deliver = 7)"},
+		{"CONSUMER", "w", "SELECT consumer_name, state, paused_at FROM system.consumer_stats", "ALTER CONSUMER w SET max_deliver = 7"},
+		{"QUEUE", "jobs", "SELECT queue_name, state, paused_at FROM system.queue_stats", "ALTER QUEUE jobs SET max_deliver = 7"},
+		{"SCHEDULE", "tick", "SELECT schedule_name, state, paused_at FROM system.schedule_stats", "ALTER SCHEDULE tick SET max_deliver = 7"},
 	} {
 		// The leader time does not go back, so each object starts later.
 		base := t0.Add(time.Duration(i) * 3 * time.Hour)
@@ -121,7 +121,7 @@ func TestPauseAndResumeChangeTheStateOnce(t *testing.T) {
 func TestControlFindsItsObjectByKind(t *testing.T) {
 	l := newEnv(t, true).start(t, &fixedClock{t0})
 	batch(t, l, step("CREATE STREAM events (n INT64)"), step("CREATE CONSUMER w ON events"), step("CREATE QUEUE jobs (n INT64)"),
-		step("CREATE SCHEDULE tick WITH (cron = '0 * * * *')"))
+		step("CREATE SCHEDULE tick SET cron = '0 * * * *'"))
 	for _, c := range []struct {
 		sql, objectType string
 	}{
@@ -185,7 +185,7 @@ func TestControlWaitsForTheShardsOfTheObject(t *testing.T) {
 		step("CREATE CONSUMER tw ON tev"),
 		step("CREATE QUEUE gq (n INT64)"),
 		step("CREATE QUEUE tq (tn tk_string, n INT64) TENANT KEY (tn)"),
-		step("CREATE SCHEDULE gs WITH (cron = '0 * * * *')"),
+		step("CREATE SCHEDULE gs SET cron = '0 * * * *'"),
 	)
 	every := append([]ids.ShardID{shardmap.GlobalID}, shardmap.DefaultDataShardIDs()...)
 	for _, c := range []struct {
@@ -239,7 +239,7 @@ func nextAtOf(t *testing.T, l *Processor, name string) types.Value {
 func TestResumeScheduleMovesTheAnchorOnce(t *testing.T) {
 	c := &fixedClock{t0}
 	l := newEnv(t, true).start(t, c)
-	batch(t, l, step("CREATE SCHEDULE tick WITH (cron = '0 * * * *')"))
+	batch(t, l, step("CREATE SCHEDULE tick SET cron = '0 * * * *'"))
 	if got, want := nextAtOf(t, l, "tick"), timestampAt(t, t0.Add(time.Hour)); !types.Equal(got, want) {
 		t.Fatalf("after CREATE SCHEDULE at %v, next_at is %v, want %v", t0, got, want)
 	}
@@ -341,7 +341,7 @@ func TestDropOutboxChecksItsStatement(t *testing.T) {
 		step("CREATE STREAM ints (ik tk_int64, n INT64) TENANT KEY (ik)"),
 		step("CREATE STREAM g (n INT64)"),
 		step("CREATE TABLE tbl (id INT64, PRIMARY KEY (id))"),
-		step("CREATE SCHEDULE tick WITH (cron = '0 * * * *')"),
+		step("CREATE SCHEDULE tick SET cron = '0 * * * *'"),
 	)
 	ev, q, g := ids.ObjectID(metaObjectID(t, e, "ev")), ids.ObjectID(metaObjectID(t, e, "q")), ids.ObjectID(metaObjectID(t, e, "g"))
 	tenantKeyOf := func(typ, id string) (keyspace.Tenant, tenant.Key) {

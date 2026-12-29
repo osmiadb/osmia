@@ -44,7 +44,7 @@ func TestTTLChunkOriginFenceIdleClockAndNoRewrite(t *testing.T) {
 	batch(t, l,
 		step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
 		step("CREATE TABLE ttl_t (tn tk_string, id INT64, exp TIMESTAMP, note STRING TTL (exp) SET '', PRIMARY KEY (id), INDEX (exp)) TENANT KEY (tn)"),
-		step("CREATE TABLE ttl_del (id INT64, exp TIMESTAMP, PRIMARY KEY (id), TTL (exp))"),
+		step("CREATE TABLE ttl_del (id INT64, exp TIMESTAMP, PRIMARY KEY (id)) SET ttl = exp"),
 	)
 	tn, err := tkString(l, "t1")
 	if err != nil {
@@ -239,7 +239,7 @@ func TestTTLChunkDependentsExistRowAndColumn(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		l := newEnv(t, true).start(t, clk)
 		batch(t, l,
-			step("CREATE TABLE par (id INT64, at TIMESTAMP, PRIMARY KEY (id), TTL (at))"),
+			step("CREATE TABLE par (id INT64, at TIMESTAMP, PRIMARY KEY (id)) SET ttl = at"),
 		)
 		if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{step("CREATE TABLE chi (id INT64, pid INT64, PRIMARY KEY (id), INDEX (pid), LINK p (pid) TO par ENFORCED)")}, nil, nil); err == nil {
 			t.Fatal("expected ENFORCED link to row-TTL table to be rejected")
@@ -248,8 +248,8 @@ func TestTTLChunkDependentsExistRowAndColumn(t *testing.T) {
 			step("CREATE TABLE par2 (id INT64, at TIMESTAMP, PRIMARY KEY (id))"),
 			step("CREATE TABLE chi2 (id INT64, pid INT64, PRIMARY KEY (id), INDEX (pid), LINK p (pid) TO par2 ENFORCED)"),
 		)
-		if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{step("ALTER TABLE par2 SET TTL (at)")}, nil, nil); err == nil {
-			t.Fatal("expected ALTER TABLE SET TTL on ENFORCED link target to be rejected")
+		if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{step("ALTER TABLE par2 SET ttl = at")}, nil, nil); err == nil {
+			t.Fatal("expected ALTER TABLE SET ttl on ENFORCED link target to be rejected")
 		}
 	})
 }
@@ -259,7 +259,7 @@ func TestTTLChunkIndexNextFutureAndMaskedRow(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		l := newEnv(t, true).start(t, clk)
 		base := clk.Now().Truncate(time.Microsecond)
-		batch(t, l, step("CREATE TABLE ud (id INT64, received_at TIMESTAMP, raw Nullable(STRING) TTL (received_at + INTERVAL '1 day') SET NULL, PRIMARY KEY (id), INDEX (received_at), TTL (received_at + INTERVAL '400 days'))"))
+		batch(t, l, step("CREATE TABLE ud (id INT64, received_at TIMESTAMP, raw Nullable(STRING) TTL (received_at + 1d) SET NULL, PRIMARY KEY (id), INDEX (received_at)) SET ttl = received_at + 400d"))
 		batch(t, l, step(fmt.Sprintf("INSERT INTO ud (id, received_at, raw) VALUES (1, %s, 'a'), (2, %s, 'b')", ttlTS(base.Add(-48*time.Hour)), ttlTS(base))))
 		id := tableIDOf(t, l, "ud")
 		_, cleared, next, idx, _ := runTTLPass(t, l, id, opt.None[keyspace.Tenant]())
@@ -283,7 +283,7 @@ func TestTTLChunkIndexNextFutureAndMaskedRow(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		l := newEnv(t, true).start(t, clk)
 		base := clk.Now().Truncate(time.Microsecond)
-		batch(t, l, step("CREATE TABLE two (id INT64, a TIMESTAMP, b TIMESTAMP, note STRING TTL (a) SET '', PRIMARY KEY (id), INDEX (a), INDEX (b), TTL (b))"))
+		batch(t, l, step("CREATE TABLE two (id INT64, a TIMESTAMP, b TIMESTAMP, note STRING TTL (a) SET '', PRIMARY KEY (id), INDEX (a), INDEX (b)) SET ttl = b"))
 		batch(t, l, step(fmt.Sprintf("INSERT INTO two (id, a, b, note) VALUES (1, %s, %s, 'x'), (2, %s, %s, 'y')",
 			ttlTS(base.Add(-time.Hour)), ttlTS(base.Add(1000*time.Hour)),
 			ttlTS(base.Add(time.Hour)), ttlTS(base.Add(2*time.Hour)))))
@@ -301,7 +301,7 @@ func TestTTLChunkReplacedBaseSamePass(t *testing.T) {
 	clk := clock.NewVirtual(clock.Real{})
 	l := newEnv(t, true).start(t, clk)
 	base := clk.Now().Truncate(time.Microsecond)
-	batch(t, l, step("CREATE TABLE rb (id INT64, at TIMESTAMP, trial_end TIMESTAMP, keep Nullable(INTERVAL) TTL (trial_end) SET INTERVAL '1 day', PRIMARY KEY (id), TTL (at + keep))"))
+	batch(t, l, step("CREATE TABLE rb (id INT64, at TIMESTAMP, trial_end TIMESTAMP, keep Nullable(INTERVAL) TTL (trial_end) SET 1d, PRIMARY KEY (id)) SET ttl = at + keep"))
 	batch(t, l, step(fmt.Sprintf("INSERT INTO rb (id, at, trial_end, keep) VALUES (1, %s, %s, NULL)", ttlTS(base.Add(-time.Hour)), ttlTS(base.Add(-time.Minute)))))
 	_, cleared, next1, _, _ := runTTLPass(t, l, tableIDOf(t, l, "rb"), opt.None[keyspace.Tenant]())
 	if cleared != 1 {
@@ -342,12 +342,12 @@ func TestTTLChunkResumeOrder(t *testing.T) {
 		name, ddl, cols string
 		reverseTS       bool
 	}{
-		{"or", "CREATE TABLE q (id INT64, exp TIMESTAMP, e2 TIMESTAMP, pad STRING TTL (e2) SET '', PRIMARY KEY (id), INDEX (exp), INDEX (e2), TTL (exp))", "id, exp, e2, pad", false},
-		{"compositepk", "CREATE TABLE q (id INT64, exp TIMESTAMP, e2 TIMESTAMP, pad STRING, PRIMARY KEY (id, e2), INDEX (exp), TTL (exp))", "id, exp, e2, pad", false},
-		{"interval", "CREATE TABLE q (id INT64, exp TIMESTAMP, e2 TIMESTAMP, pad STRING, PRIMARY KEY (id), INDEX (exp), TTL (exp + INTERVAL '1 second'))", "id, exp, e2, pad", false},
-		{"pkrange", "CREATE TABLE q (id INT64, exp TIMESTAMP, e2 TIMESTAMP, pad STRING, PRIMARY KEY (exp, id), TTL (exp))", "id, exp, e2, pad", false},
-		{"unique_composite", "CREATE TABLE q (id INT64, exp TIMESTAMP, e2 TIMESTAMP, pad STRING, PRIMARY KEY (id), UNIQUE (exp, id), TTL (exp))", "id, exp, e2, pad", false},
-		{"unique_reverse_pk", "CREATE TABLE q (id INT64, exp TIMESTAMP, pad STRING, PRIMARY KEY (id), UNIQUE (exp), TTL (exp))", "id, exp, pad", true},
+		{"or", "CREATE TABLE q (id INT64, exp TIMESTAMP, e2 TIMESTAMP, pad STRING TTL (e2) SET '', PRIMARY KEY (id), INDEX (exp), INDEX (e2)) SET ttl = exp", "id, exp, e2, pad", false},
+		{"compositepk", "CREATE TABLE q (id INT64, exp TIMESTAMP, e2 TIMESTAMP, pad STRING, PRIMARY KEY (id, e2), INDEX (exp)) SET ttl = exp", "id, exp, e2, pad", false},
+		{"interval", "CREATE TABLE q (id INT64, exp TIMESTAMP, e2 TIMESTAMP, pad STRING, PRIMARY KEY (id), INDEX (exp)) SET ttl = exp + 1s", "id, exp, e2, pad", false},
+		{"pkrange", "CREATE TABLE q (id INT64, exp TIMESTAMP, e2 TIMESTAMP, pad STRING, PRIMARY KEY (exp, id)) SET ttl = exp", "id, exp, e2, pad", false},
+		{"unique_composite", "CREATE TABLE q (id INT64, exp TIMESTAMP, e2 TIMESTAMP, pad STRING, PRIMARY KEY (id), UNIQUE (exp, id)) SET ttl = exp", "id, exp, e2, pad", false},
+		{"unique_reverse_pk", "CREATE TABLE q (id INT64, exp TIMESTAMP, pad STRING, PRIMARY KEY (id), UNIQUE (exp)) SET ttl = exp", "id, exp, pad", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			clk := clock.NewVirtual(clock.Real{})
@@ -377,7 +377,7 @@ func TestTTLChunkPeekSkipsOverflow(t *testing.T) {
 	clk := clock.NewVirtual(clock.Real{})
 	l := newEnv(t, true).start(t, clk)
 	base := clk.Now().Truncate(time.Microsecond)
-	batch(t, l, step("CREATE TABLE pf (id INT64, exp TIMESTAMP, PRIMARY KEY (id), INDEX (exp), TTL (exp + INTERVAL '30 days'))"))
+	batch(t, l, step("CREATE TABLE pf (id INT64, exp TIMESTAMP, PRIMARY KEY (id), INDEX (exp)) SET ttl = exp + 30d"))
 	batch(t, l, step(fmt.Sprintf("INSERT INTO pf (id, exp) VALUES (1, TIMESTAMP '9999-12-31T00:00:00Z'), (2, %s)", ttlTS(base.Add(time.Hour)))))
 	_, _, next, _, _ := runTTLPass(t, l, tableIDOf(t, l, "pf"), opt.None[keyspace.Tenant]())
 	want := base.Add(time.Hour + 30*24*time.Hour)
@@ -390,7 +390,7 @@ func TestTTLChunkSharedDataDeltaAndDiskFullPolicy(t *testing.T) {
 	clk := clock.NewVirtual(clock.Real{})
 	l := newEnv(t, true).start(t, clk)
 	base := clk.Now().Truncate(time.Microsecond)
-	batch(t, l, step("CREATE TABLE sh (id INT64, exp TIMESTAMP, pad STRING, PRIMARY KEY (id), TTL (exp)) SHARED"))
+	batch(t, l, step("CREATE TABLE sh (id INT64, exp TIMESTAMP, pad STRING, PRIMARY KEY (id)) SHARED SET ttl = exp"))
 	batch(t, l, step(fmt.Sprintf("INSERT INTO sh (id, exp, pad) VALUES (1, %s, '%s')", ttlTS(base.Add(-time.Hour)), strings.Repeat("s", 1024))))
 	origAdj := l.adj
 	var captured []commitrequest.Request
@@ -427,7 +427,7 @@ func TestTTLChunkTenantSkipNextDeadline(t *testing.T) {
 	batch(t, l,
 		step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
 		step("CREATE TABLE pol (tn tk_string, exp TIMESTAMP, PRIMARY KEY (tn)) TENANT KEY (tn)"),
-		step("CREATE TABLE dep (tn tk_string, id INT64, PRIMARY KEY (id), LINK p (tn) TO pol, TTL (p.exp)) TENANT KEY (tn)"),
+		step("CREATE TABLE dep (tn tk_string, id INT64, PRIMARY KEY (id), LINK p (tn) TO pol) TENANT KEY (tn) SET ttl = p.exp"),
 	)
 	tn, err := tkString(l, "t1")
 	if err != nil {
@@ -508,7 +508,7 @@ func TestTTLChunkTxTooLargeBreaksAndAfterPKAndPeekRealError(t *testing.T) {
 		}{
 			{
 				name: "delete",
-				ddl:  "CREATE TABLE d (id INT64, exp TIMESTAMP, PRIMARY KEY (id), TTL (exp))",
+				ddl:  "CREATE TABLE d (id INT64, exp TIMESTAMP, PRIMARY KEY (id)) SET ttl = exp",
 				ins:  "INSERT INTO d (id, exp) VALUES (1, %s), (2, %s)",
 			},
 			{
@@ -569,7 +569,7 @@ func TestTTLChunkTxTooLargeBreaksAndAfterPKAndPeekRealError(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		l := newEnv(t, true).start(t, clk)
 		base := clk.Now().Truncate(time.Microsecond)
-		batch(t, l, step("CREATE TABLE ap (id INT64, exp TIMESTAMP, PRIMARY KEY (id), TTL (exp))"))
+		batch(t, l, step("CREATE TABLE ap (id INT64, exp TIMESTAMP, PRIMARY KEY (id)) SET ttl = exp"))
 		batch(t, l, step(fmt.Sprintf("INSERT INTO ap (id, exp) VALUES (1, %s), (2, %s)", ttlTS(base.Add(-time.Hour)), ttlTS(base.Add(-time.Hour)))))
 		tid := tableIDOf(t, l, "ap")
 		s, err := l.sharedRefs.TenantSnapshot(t.Context(), tenant.Key{}, 0)
@@ -619,7 +619,7 @@ func TestTTLChunkTxTooLargeBreaksAndAfterPKAndPeekRealError(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		l := newEnv(t, true).start(t, clk)
 		base := clk.Now().Truncate(time.Microsecond)
-		batch(t, l, step("CREATE TABLE pr (id INT64, exp TIMESTAMP, PRIMARY KEY (id), TTL (exp))"))
+		batch(t, l, step("CREATE TABLE pr (id INT64, exp TIMESTAMP, PRIMARY KEY (id)) SET ttl = exp"))
 		batch(t, l, step(fmt.Sprintf("INSERT INTO pr (id, exp) VALUES (1, %s)", ttlTS(base.Add(time.Hour)))))
 		s, err := l.sharedRefs.TenantSnapshot(t.Context(), tenant.Key{}, 0)
 		if err != nil {
@@ -670,7 +670,7 @@ func TestTTLChunkLinkReadRecord(t *testing.T) {
 			base := clk.Now().Truncate(time.Microsecond)
 			batch(t, l,
 				step("CREATE TABLE tgt (id STRING, exp TIMESTAMP, PRIMARY KEY (id))"),
-				step("CREATE TABLE src (id STRING, tid STRING, PRIMARY KEY (id), LINK p (tid) TO tgt, TTL (p.exp))"))
+				step("CREATE TABLE src (id STRING, tid STRING, PRIMARY KEY (id), LINK p (tid) TO tgt) SET ttl = p.exp"))
 			ttlBulkInsert(t, l, "tgt (id, exp)", n, func(i int) string {
 				return fmt.Sprintf("('%s', %s)", ttlTestUUID(1, i), ttlTS(base.Add(-time.Hour)))
 			})
@@ -736,7 +736,7 @@ func TestTTLChunkDeletedRowNoFutureDeadline(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		l := newEnv(t, true).start(t, clk)
 		base := clk.Now().Truncate(time.Microsecond)
-		batch(t, l, step("CREATE TABLE ses (id INT64, at TIMESTAMP, expires TIMESTAMP, raw Nullable(STRING) TTL (at + INTERVAL '1 day') SET NULL, PRIMARY KEY (id), TTL (expires))"))
+		batch(t, l, step("CREATE TABLE ses (id INT64, at TIMESTAMP, expires TIMESTAMP, raw Nullable(STRING) TTL (at + 1d) SET NULL, PRIMARY KEY (id)) SET ttl = expires"))
 		batch(t, l, step(fmt.Sprintf("INSERT INTO ses (id, at, expires, raw) VALUES (1, %s, %s, 'a')", ttlTS(base), ttlTS(base.Add(-time.Minute)))))
 		d, _, next, _, _ := runTTLPass(t, l, tableIDOf(t, l, "ses"), opt.None[keyspace.Tenant]())
 		if d != 1 || next.IsSome() {
@@ -749,7 +749,7 @@ func TestTTLChunkDeletedRowNoFutureDeadline(t *testing.T) {
 		l := newEnv(t, true).start(t, clk)
 		base := clk.Now().Truncate(time.Microsecond)
 		future := base.Add(24 * time.Hour)
-		batch(t, l, step("CREATE TABLE skf (id INT64, at TIMESTAMP, bad TIMESTAMP, raw Nullable(STRING) TTL (at + INTERVAL '1 day') SET NULL, PRIMARY KEY (id), TTL (bad + INTERVAL '1000 days'))"))
+		batch(t, l, step("CREATE TABLE skf (id INT64, at TIMESTAMP, bad TIMESTAMP, raw Nullable(STRING) TTL (at + 1d) SET NULL, PRIMARY KEY (id)) SET ttl = bad + 1000d"))
 		batch(t, l, step(fmt.Sprintf("INSERT INTO skf (id, at, bad, raw) VALUES (1, %s, TIMESTAMP '9999-12-31T00:00:00Z', 'a')", ttlTS(base))))
 		d, _, next, _, _ := runTTLPass(t, l, tableIDOf(t, l, "skf"), opt.None[keyspace.Tenant]())
 		if got, ok := next.Get(); d != 0 || !ok || !got.Equal(future) {
@@ -871,7 +871,7 @@ func TestTTLChunkExternalCellEstDeltaAndReadBudget(t *testing.T) {
 		l := newEnv(t, true).start(t, clk)
 		base := clk.Now().Truncate(time.Microsecond)
 		due := base.Add(-time.Hour)
-		batch(t, l, step("CREATE TABLE ttl_rb (id INT64, exp TIMESTAMP, body BYTES, PRIMARY KEY (id), TTL (exp))"))
+		batch(t, l, step("CREATE TABLE ttl_rb (id INT64, exp TIMESTAMP, body BYTES, PRIMARY KEY (id)) SET ttl = exp"))
 		big1M := types.BytesValue(string(bytes.Repeat([]byte("m"), 1<<20)))
 		for i := int64(1); i <= 8; i++ {
 			if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
@@ -900,7 +900,7 @@ func TestTTLChunkNeedOfWriteColumns(t *testing.T) {
 	base := clk.Now().Truncate(time.Microsecond)
 	batch(t, l,
 		step("CREATE TABLE p (id INT64, PRIMARY KEY (id))"),
-		step("CREATE TABLE nd (id INT64, rowexp TIMESTAMP, colexp TIMESTAMP, ix INT64, uq STRING, pid INT64, keepme STRING, note STRING TTL (colexp) SET '', up STRING AS (note || '!') STORED, PRIMARY KEY (id), INDEX (ix), INDEX (pid), UNIQUE (uq), LINK l (pid) TO p ENFORCED, TTL (rowexp))"))
+		step("CREATE TABLE nd (id INT64, rowexp TIMESTAMP, colexp TIMESTAMP, ix INT64, uq STRING, pid INT64, keepme STRING, note STRING TTL (colexp) SET '', up STRING AS (note || '!') STORED, PRIMARY KEY (id), INDEX (ix), INDEX (pid), UNIQUE (uq), LINK l (pid) TO p ENFORCED) SET ttl = rowexp"))
 	past, far := ttlTS(base.Add(-time.Hour)), ttlTS(base.Add(time.Hour))
 	batch(t, l, step("INSERT INTO p (id) VALUES (1), (2)"),
 		step(fmt.Sprintf("INSERT INTO nd (id, rowexp, colexp, ix, uq, pid, keepme, note) VALUES (1, %s, %s, 7, 'u1', 1, 'k1', 'n1'), (2, %s, %s, 7, 'u2', 2, 'k2', 'n2')", past, far, far, past)))
@@ -1119,7 +1119,7 @@ func TestTTLChunkScanSplitMetadataAndMaxScanRows(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		l := newEnv(t, true).start(t, clk)
 		base := clk.Now().Truncate(time.Microsecond)
-		batch(t, l, step("CREATE TABLE sc (id INT64, exp TIMESTAMP, PRIMARY KEY (id), TTL (exp))"))
+		batch(t, l, step("CREATE TABLE sc (id INT64, exp TIMESTAMP, PRIMARY KEY (id)) SET ttl = exp"))
 		batch(t, l, step(fmt.Sprintf("INSERT INTO sc (id, exp) VALUES (1, %s), (2, %s), (3, %s)",
 			ttlTS(base.Add(-time.Hour)), ttlTS(base.Add(-time.Hour)), ttlTS(base.Add(-time.Hour)))))
 		tid := tableIDOf(t, l, "sc")
@@ -1256,7 +1256,7 @@ func TestTTLChunkScanSplitMetadataAndMaxScanRows(t *testing.T) {
 			r1Vals = append(r1Vals, fmt.Sprintf("'1-%02d-' || s", i))
 			r2Vals = append(r2Vals, fmt.Sprintf("'2-%02d-' || s", i))
 		}
-		batch(t, l, step("CREATE TABLE rsrc (id INT64, "+strings.Join(cols, ", ")+", PRIMARY KEY (id), "+strings.Join(links, ", ")+", TTL (COALESCE("+strings.Join(exprs, ", ")+")))"))
+		batch(t, l, step("CREATE TABLE rsrc (id INT64, "+strings.Join(cols, ", ")+", PRIMARY KEY (id), "+strings.Join(links, ", ")+") SET ttl = COALESCE("+strings.Join(exprs, ", ")+")"))
 		batch(t, l, step("INSERT INTO rsrc (id, "+strings.Join(colNames, ", ")+") SELECT 1, "+strings.Join(r1Vals, ", ")+" FROM seed UNION ALL SELECT 2, "+strings.Join(r2Vals, ", ")+" FROM seed"))
 		out, err := NewJobCoordinator(l).ExecuteTTLChunk(t.Context(), shardmap.GlobalID, TTLChunkRequest{TableID: tableIDOf(t, l, "rsrc")})
 		if err != nil {
@@ -1311,7 +1311,7 @@ func TestTTLChunkScanSplitMetadataAndMaxScanRows(t *testing.T) {
 			r1Vals = append(r1Vals, fmt.Sprintf("'1-%02d-' || s", i))
 			r2Vals = append(r2Vals, fmt.Sprintf("'2-%02d-' || s", i))
 		}
-		batch(t, l, step("CREATE TABLE rsrc2 (id INT64, "+strings.Join(cols, ", ")+", PRIMARY KEY (id), "+strings.Join(links, ", ")+", TTL (COALESCE("+strings.Join(exprs, ", ")+")))"))
+		batch(t, l, step("CREATE TABLE rsrc2 (id INT64, "+strings.Join(cols, ", ")+", PRIMARY KEY (id), "+strings.Join(links, ", ")+") SET ttl = COALESCE("+strings.Join(exprs, ", ")+")"))
 		batch(t, l, step("INSERT INTO rsrc2 (id, "+strings.Join(colNames, ", ")+") SELECT 1, "+strings.Join(r1Vals, ", ")+" FROM seed2 UNION ALL SELECT 2, "+strings.Join(r2Vals, ", ")+" FROM seed2"))
 		out, err := NewJobCoordinator(l).ExecuteTTLChunk(t.Context(), shardmap.GlobalID, TTLChunkRequest{TableID: tableIDOf(t, l, "rsrc2")})
 		if err != nil {
@@ -1329,7 +1329,7 @@ func TestTTLChunkFirstRowPhase2SplitErrReportsFailedPK(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		l := newEnv(t, true).start(t, clk)
 		base := clk.Now().Truncate(time.Microsecond)
-		batch(t, l, step("CREATE TABLE p2d (id INT64, exp TIMESTAMP, PRIMARY KEY (id), TTL (exp))"))
+		batch(t, l, step("CREATE TABLE p2d (id INT64, exp TIMESTAMP, PRIMARY KEY (id)) SET ttl = exp"))
 		batch(t, l, step(fmt.Sprintf("INSERT INTO p2d (id, exp) VALUES (1, %s), (2, %s)", ttlTS(base.Add(-time.Hour)), ttlTS(base.Add(-time.Hour)))))
 		tid := tableIDOf(t, l, "p2d")
 		s, err := l.sharedRefs.TenantSnapshot(t.Context(), tenant.Key{}, 0)
@@ -1362,7 +1362,7 @@ func TestTTLChunkFirstRowPhase2SplitErrReportsFailedPK(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		l := newEnv(t, true).start(t, clk)
 		base := clk.Now().Truncate(time.Microsecond)
-		batch(t, l, step("CREATE TABLE p2u (id INT64, exp TIMESTAMP, PRIMARY KEY (id), TTL (exp))"))
+		batch(t, l, step("CREATE TABLE p2u (id INT64, exp TIMESTAMP, PRIMARY KEY (id)) SET ttl = exp"))
 		batch(t, l, step(fmt.Sprintf("INSERT INTO p2u (id, exp) VALUES (1, %s), (2, %s)", ttlTS(base.Add(time.Hour)), ttlTS(base.Add(-time.Hour)))))
 		tid := tableIDOf(t, l, "p2u")
 		s, err := l.sharedRefs.TenantSnapshot(t.Context(), tenant.Key{}, 0)
@@ -1605,7 +1605,7 @@ func TestTTLChunkPhase1BudgetsAndScanErrors(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		l := newEnv(t, true).start(t, clk)
 		base := clk.Now().Truncate(time.Microsecond)
-		batch(t, l, step("CREATE TABLE ma (id INT64, exp TIMESTAMP, PRIMARY KEY (id), TTL (exp))"))
+		batch(t, l, step("CREATE TABLE ma (id INT64, exp TIMESTAMP, PRIMARY KEY (id)) SET ttl = exp"))
 		batch(t, l, step(fmt.Sprintf("INSERT INTO ma (id, exp) VALUES (1, %s), (2, %s)", ttlTS(base.Add(-time.Hour)), ttlTS(base.Add(-time.Hour)))))
 		tid := tableIDOf(t, l, "ma")
 		s, err := l.sharedRefs.TenantSnapshot(t.Context(), tenant.Key{}, 0)
@@ -1638,7 +1638,7 @@ func TestTTLChunkPhase1BudgetsAndScanErrors(t *testing.T) {
 		base := clk.Now().Truncate(time.Microsecond)
 		batch(t, l,
 			step("CREATE TABLE rt (id INT64, exp TIMESTAMP, PRIMARY KEY (id))"),
-			step("CREATE TABLE rs (id INT64, tid INT64, pad STRING, PRIMARY KEY (id), LINK p (tid) TO rt, TTL (p.exp))"),
+			step("CREATE TABLE rs (id INT64, tid INT64, pad STRING, PRIMARY KEY (id), LINK p (tid) TO rt) SET ttl = p.exp"),
 		)
 		batch(t, l,
 			step(fmt.Sprintf("INSERT INTO rt (id, exp) VALUES (1, %s), (2, %s)", ttlTS(base.Add(-time.Hour)), ttlTS(base.Add(-time.Hour)))),
@@ -1694,7 +1694,7 @@ func TestTTLChunkPhase1BudgetsAndScanErrors(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		l := newEnv(t, true).start(t, clk)
 		base := clk.Now().Truncate(time.Microsecond)
-		batch(t, l, step("CREATE TABLE rb2 (id INT64, exp TIMESTAMP, pad STRING, PRIMARY KEY (id), TTL (exp))"))
+		batch(t, l, step("CREATE TABLE rb2 (id INT64, exp TIMESTAMP, pad STRING, PRIMARY KEY (id)) SET ttl = exp"))
 		pad := strings.Repeat("p", 512)
 		batch(t, l, step(fmt.Sprintf("INSERT INTO rb2 (id, exp, pad) VALUES (1, %s, '%s'), (2, %s, '%s')",
 			ttlTS(base.Add(-time.Hour)), pad, ttlTS(base.Add(-time.Hour)), pad)))
@@ -1732,7 +1732,7 @@ func TestTTLChunkPhase1BudgetsAndScanErrors(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		l := newEnv(t, true).start(t, clk)
 		base := clk.Now().Truncate(time.Microsecond)
-		batch(t, l, step("CREATE TABLE opb (id INT64, exp TIMESTAMP, PRIMARY KEY (id), TTL (exp))"))
+		batch(t, l, step("CREATE TABLE opb (id INT64, exp TIMESTAMP, PRIMARY KEY (id)) SET ttl = exp"))
 		batch(t, l, step(fmt.Sprintf("INSERT INTO opb (id, exp) VALUES (1, %s), (2, %s)", ttlTS(base.Add(-time.Hour)), ttlTS(base.Add(-time.Hour)))))
 		tid := tableIDOf(t, l, "opb")
 		s, err := l.sharedRefs.TenantSnapshot(t.Context(), tenant.Key{}, 0)
@@ -1783,7 +1783,7 @@ func TestTTLChunkPhase1BudgetsAndScanErrors(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		l := newEnv(t, true).start(t, clk)
 		base := clk.Now().Truncate(time.Microsecond)
-		batch(t, l, step("CREATE TABLE p2r (id INT64, exp TIMESTAMP, PRIMARY KEY (id), TTL (exp))"))
+		batch(t, l, step("CREATE TABLE p2r (id INT64, exp TIMESTAMP, PRIMARY KEY (id)) SET ttl = exp"))
 		batch(t, l, step(fmt.Sprintf("INSERT INTO p2r (id, exp) VALUES (1, %s), (2, %s)", ttlTS(base.Add(-time.Hour)), ttlTS(base.Add(-time.Hour)))))
 		tid := tableIDOf(t, l, "p2r")
 		s, err := l.sharedRefs.TenantSnapshot(t.Context(), tenant.Key{}, 0)
@@ -1824,7 +1824,7 @@ func TestTTLChunkPhase1BudgetsAndScanErrors(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		l := newEnv(t, true).start(t, clk)
 		base := clk.Now().Truncate(time.Microsecond)
-		batch(t, l, step("CREATE TABLE ixs (id INT64, exp TIMESTAMP, pad STRING, PRIMARY KEY (exp, id), TTL (exp))"))
+		batch(t, l, step("CREATE TABLE ixs (id INT64, exp TIMESTAMP, pad STRING, PRIMARY KEY (exp, id)) SET ttl = exp"))
 		batch(t, l, step(fmt.Sprintf("INSERT INTO ixs (id, exp, pad) VALUES (1, %s, '%s')", ttlTS(base.Add(-time.Hour)), strings.Repeat("p", 1024))))
 		tid := tableIDOf(t, l, "ixs")
 		s, err := l.sharedRefs.TenantSnapshot(t.Context(), tenant.Key{}, 0)
@@ -1901,7 +1901,7 @@ func TestTTLChunkPhase1BudgetsAndScanErrors(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		l := newEnv(t, true).start(t, clk)
 		base := clk.Now().Truncate(time.Microsecond)
-		batch(t, l, step("CREATE TABLE dlp (id INT64, exp TIMESTAMP, bad TIMESTAMP, PRIMARY KEY (id), TTL (CASE WHEN id = 1 THEN bad + INTERVAL '1000 days' ELSE exp END))"))
+		batch(t, l, step("CREATE TABLE dlp (id INT64, exp TIMESTAMP, bad TIMESTAMP, PRIMARY KEY (id)) SET ttl = CASE WHEN id = 1 THEN bad + 1000d ELSE exp END"))
 		batch(t, l, step(fmt.Sprintf("INSERT INTO dlp (id, exp, bad) VALUES (1, %s, TIMESTAMP '9999-12-31T00:00:00Z'), (2, %s, %s), (3, %s, %s)",
 			ttlTS(base.Add(-time.Hour)),
 			ttlTS(base.Add(-time.Hour)), ttlTS(base.Add(-time.Hour)),

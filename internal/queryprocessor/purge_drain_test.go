@@ -39,7 +39,7 @@ func drainEnv(t *testing.T, c *fixedClock) (*Processor, tenant.Key) {
 func TestPurgeTenantCountsADueScheduledEventOfAStreamAsVisible(t *testing.T) {
 	c := &fixedClock{t0}
 	l, tn := drainEnv(t, c)
-	if _, err := executeTx(l, t.Context(), tn, []Step{step("EMIT INTO events (type) VALUES ('s') VISIBLE AFTER INTERVAL '1 second'")}, nil, nil); err != nil {
+	if _, err := executeTx(l, t.Context(), tn, []Step{step("EMIT INTO events (type) VALUES ('s') VISIBLE AFTER 1s")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	c.now = t0.Add(2 * time.Second)
@@ -54,7 +54,7 @@ func TestPurgeTenantCountsADueScheduledEventOfAStreamAsVisible(t *testing.T) {
 func TestPurgeTenantCountsADueScheduledEventForAConsumerAsPending(t *testing.T) {
 	c := &fixedClock{t0}
 	l, tn := drainEnv(t, c)
-	if _, err := executeTx(l, t.Context(), tn, []Step{step("EMIT INTO tasks (type) VALUES ('s') VISIBLE AFTER INTERVAL '1 second'")}, nil, nil); err != nil {
+	if _, err := executeTx(l, t.Context(), tn, []Step{step("EMIT INTO tasks (type) VALUES ('s') VISIBLE AFTER 1s")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	c.now = t0.Add(2 * time.Second)

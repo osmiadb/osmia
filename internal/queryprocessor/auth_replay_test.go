@@ -62,7 +62,7 @@ func TestCommitCatalogBuildAgainRechecksLiveAuth(t *testing.T) {
 		},
 		{
 			name:      "alter_token_role_between_retries",
-			mutateSQL: "ALTER TOKEN tok_app SET (role = 'reader')",
+			mutateSQL: "ALTER TOKEN tok_app SET role = 'reader'",
 			want:      reasons.Unauthenticated,
 		},
 		{
@@ -1106,7 +1106,7 @@ func TestTenantScopeReplayOfPrivAnyTenantRegression(t *testing.T) {
 		step("GRANT INSERT ON TABLE public.r TO tenant_writer"),
 		step("CREATE ROLE tenant_reader"),
 		step("GRANT SELECT ON TABLE public.r TO tenant_reader"),
-		step("CREATE TOKEN ISSUER idp FOR 'https://idp.example' WITH (jwks_url = 'https://idp.example/jwks', audience = 'osmia', roles = ARRAY['tenant_writer', 'tenant_reader'], tenant_type = 'tk_string', tenant_claim = 'tn')"),
+		step("CREATE TOKEN ISSUER idp FOR 'https://idp.example' SET jwks_url = 'https://idp.example/jwks', audience = 'osmia', roles = ARRAY['tenant_writer', 'tenant_reader'], tenant_type = 'tk_string', tenant_claim = 'tn'"),
 	)
 	_, unboundLP := mintNamedToken(t, f.l, "writer", "tok_unbound_writer", 99)
 	unboundCap, err := auth.AuthorizeDataTx(unboundLP, f.tn)

@@ -142,7 +142,7 @@ func insertEvents(e *multiEnv, tn string, first, n int) {
 	for start := 0; start < n; start += 1000 {
 		var rows []string
 		for i := start; i < min(n, start+1000); i++ {
-			rows = append(rows, fmt.Sprintf("(%d, TIMESTAMP '2026-01-01T00:00:00Z' + INTERVAL '%d seconds')", first+i, i))
+			rows = append(rows, fmt.Sprintf("(%d, TIMESTAMP '2026-01-01T00:00:00Z' + %ds)", first+i, i))
 		}
 		e.execTenant(tn, step("INSERT INTO events (id, at) VALUES "+strings.Join(rows, ", ")))
 	}
@@ -158,7 +158,7 @@ func TestAConstantFalseTenantReadsNoRowsWhateverItsSize(t *testing.T) {
 	for _, n := range []int{10, 20_000} {
 		e := newMultiEnv(t)
 		e.ddl(foldDDL...)
-		e.execShared(step("INSERT INTO plans (id, active, keep) VALUES (1, FALSE, INTERVAL '1 day'), (2, TRUE, INTERVAL '1 day')"))
+		e.execShared(step("INSERT INTO plans (id, active, keep) VALUES (1, FALSE, 1d), (2, TRUE, 1d)"))
 		e.execTenant("off", step("INSERT INTO tenants (tn, plan_id) VALUES ('off', 1)"))
 		e.execTenant("on", step("INSERT INTO tenants (tn, plan_id) VALUES ('on', 2)"))
 		insertEvents(e, "off", 0, n)
@@ -203,7 +203,7 @@ func TestAConstantFalseTenantReadsNoRowsWhateverItsSize(t *testing.T) {
 func TestAFoldedArithmeticConditionReadsTheRangeOfTheKey(t *testing.T) {
 	e := newMultiEnv(t)
 	e.ddl(foldDDL...)
-	e.execShared(step("INSERT INTO plans (id, active, keep) VALUES (1, TRUE, INTERVAL '100 seconds')"))
+	e.execShared(step("INSERT INTO plans (id, active, keep) VALUES (1, TRUE, 100s)"))
 	e.execTenant("x", step("INSERT INTO tenants (tn, plan_id) VALUES ('x', 1)"))
 	insertEvents(e, "x", 0, 1000)
 	e.execTenant("x", step("INSERT INTO events_pk (id, at) SELECT id, at FROM events"), step("INSERT INTO events_uq (id, at) SELECT id, at FROM events"))
@@ -256,7 +256,7 @@ func TestAPaginatedReadSettlesItsTenantAndTheRangeOfItsKey(t *testing.T) {
 	e := newMultiEnv(t)
 	e.tenantType = querygen.TenantType
 	e.ddl(foldDDLOf(querygen.TenantType)...)
-	e.execShared(step("INSERT INTO plans (id, active, keep) VALUES (1, TRUE, INTERVAL '100 seconds'), (2, FALSE, INTERVAL '100 seconds')"))
+	e.execShared(step("INSERT INTO plans (id, active, keep) VALUES (1, TRUE, 100s), (2, FALSE, 100s)"))
 	e.execTenant("x", step("INSERT INTO tenants (tn, plan_id) VALUES ('x', 1)"))
 	e.execTenant("off", step("INSERT INTO tenants (tn, plan_id) VALUES ('off', 2)"))
 	insertEvents(e, "x", 0, 1000)

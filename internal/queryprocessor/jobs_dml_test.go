@@ -677,7 +677,7 @@ func TestDMLJobUnboundAnyTenantBoundJWTAndFenceLifecycle(t *testing.T) {
 		step("GRANT ANY TENANT ON TENANT TYPE tk_string TO r_no_job"),
 		step("CREATE ROLE r_bound"),
 		step("GRANT UPDATE, JOB ON TABLE items TO r_bound"),
-		step("CREATE TOKEN ISSUER idp FOR 'https://idp.example' WITH (jwks_url = 'https://idp.example/jwks', audience = 'osmia', roles = ARRAY['r_bound'], tenant_type = 'tk_string', tenant_claim = 'tn')"),
+		step("CREATE TOKEN ISSUER idp FOR 'https://idp.example' SET jwks_url = 'https://idp.example/jwks', audience = 'osmia', roles = ARRAY['r_bound'], tenant_type = 'tk_string', tenant_claim = 'tn'"),
 	)
 	tn, err := tkString(l, "t1")
 	if err != nil {

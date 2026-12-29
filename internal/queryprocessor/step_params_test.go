@@ -54,7 +54,7 @@ func TestStepParamsCoreAndEdgeCases(t *testing.T) {
 		step("CREATE TABLE blobs (id INT64, payload BYTES, PRIMARY KEY (id))"),
 		step("CREATE STREAM ev (v INT64)"),
 		step("CREATE CONSUMER sub ON ev"),
-		step("CREATE SCHEDULE job_sched WITH (cron = '0 * * * *')"),
+		step("CREATE SCHEDULE job_sched SET cron = '0 * * * *'"),
 	)
 	dec1, err := decimal.Parse("12.34")
 	if err != nil {
@@ -183,7 +183,7 @@ func TestStepParamsCoreAndEdgeCases(t *testing.T) {
 		})
 	}
 	if _, err := executeTx(l, t.Context(), tenant.Key{}, []Step{
-		step("EMIT INTO ev (v) VALUES (1) VISIBLE AFTER INTERVAL '5 seconds' RETURNING _event_id, _receipt, _seq"),
+		step("EMIT INTO ev (v) VALUES (1) VISIBLE AFTER 5s RETURNING _event_id, _receipt, _seq"),
 		{SQL: "SELECT CAST($id AS UUID), CAST($rcpt AS STRING)", StepParams: map[string]StepRef{"id": refCol(0, "_event_id"), "rcpt": refCol(0, "_receipt")}},
 	}, nil, nil); err != nil {
 		t.Errorf("pre-commit _event_id and _receipt = %v, want nil", err)

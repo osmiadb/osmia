@@ -18,7 +18,7 @@ func TestDefectScheduleFiresPastTicksOnResume(t *testing.T) {
 	t.Cleanup(func() { testport.SetDefect("schedule_fires_past_ticks_on_resume", false) })
 	c := &fixedClock{t0}
 	l := newEnv(t, true).start(t, c)
-	batch(t, l, step("CREATE SCHEDULE tick WITH (cron = '0 * * * *')"))
+	batch(t, l, step("CREATE SCHEDULE tick SET cron = '0 * * * *'"))
 	c.now = t0.Add(90 * time.Minute)
 	control(t, l, "PAUSE SCHEDULE tick")
 	c.now = t0.Add(5*time.Hour + 30*time.Minute)

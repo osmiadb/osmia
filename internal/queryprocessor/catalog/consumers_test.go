@@ -31,7 +31,7 @@ func newConsumer(id ObjectID) *Consumer {
 
 // someConsumers are definitions of Consumers that a build can read and
 // write: the default one, one at the lowest bounds, one at the highest, and
-// one of a Stream without TENANT KEY at the highest max_inflight.
+// one of a Stream without TENANT KEY at the highest max_delivering.
 func someConsumers() []*Consumer {
 	lowest := newConsumer(8)
 	lowest.Start = StartEarliest{}
@@ -57,7 +57,7 @@ func someConsumers() []*Consumer {
 }
 
 // A new Consumer has the default max_defer, completed_max_age, and
-// completed_max_size, and no limit of its DLQ.
+// completed_max_bytes, and no limit of its DLQ.
 func TestANewConsumerHasTheDefaultMaxDefer(t *testing.T) {
 	c := NewConsumer(5, "public", "jobs")
 	want := Consumer{Stream: 5, StreamSchema: "public", StreamName: "jobs", DeliveryPolicy: DeliveryPolicy{
@@ -100,10 +100,10 @@ var invalidConsumers = []struct {
 	{"no name of the stream", func(c *Consumer) { c.StreamName = "" }},
 	{"no namespace of the stream", func(c *Consumer) { c.StreamSchema = "" }},
 	{"no start", func(c *Consumer) { c.Start = nil }},
-	{"neither max_inflight_per_tenant nor max_inflight", func(c *Consumer) { c.MaxInflightPerTenant = opt.None[uint64]() }},
-	{"both max_inflight_per_tenant and max_inflight", func(c *Consumer) { c.MaxInflight = opt.Some[uint64](1) }},
-	{"a max_inflight_per_tenant over 1000", func(c *Consumer) { c.MaxInflightPerTenant = opt.Some[uint64](ConsumerMaxInflightPerTenantMax + 1) }},
-	{"a max_inflight over 10000", func(c *Consumer) {
+	{"neither max_delivering_per_tenant nor max_delivering", func(c *Consumer) { c.MaxInflightPerTenant = opt.None[uint64]() }},
+	{"both max_delivering_per_tenant and max_delivering", func(c *Consumer) { c.MaxInflight = opt.Some[uint64](1) }},
+	{"a max_delivering_per_tenant over 1000", func(c *Consumer) { c.MaxInflightPerTenant = opt.Some[uint64](ConsumerMaxInflightPerTenantMax + 1) }},
+	{"a max_delivering over 10000", func(c *Consumer) {
 		c.MaxInflightPerTenant, c.MaxInflight = opt.None[uint64](), opt.Some[uint64](ConsumerMaxInflightMax+1)
 	}},
 	{"a max_defer of 0", func(c *Consumer) { c.MaxDefer = 0 }},
@@ -116,18 +116,18 @@ var invalidConsumers = []struct {
 	{"a retry_delay_max over one day", func(c *Consumer) { c.RetryDelayMax = ConsumerRetryDelayMaxMicros + 1 }},
 	{"a retry_delay_min over retry_delay_max", func(c *Consumer) { c.RetryDelayMin = c.RetryDelayMax + 1 }},
 	{"a dead_letter_max_age under one second", func(c *Consumer) { c.DeadLetterMaxAge = opt.Some[ids.DurationMicros](DeadLetterMaxAgeMinMicros - 1) }},
-	{"a dead_letter_max_size under 1 MiB", func(c *Consumer) { c.DeadLetterMaxSize = opt.Some[uint64](DeadLetterMaxSizeMinBytes - 1) }},
-	{"a dead_letter_max_size_per_tenant under 1 MiB", func(c *Consumer) {
+	{"a dead_letter_max_bytes under 1 MiB", func(c *Consumer) { c.DeadLetterMaxSize = opt.Some[uint64](DeadLetterMaxSizeMinBytes - 1) }},
+	{"a dead_letter_max_bytes_per_tenant under 1 MiB", func(c *Consumer) {
 		c.DeadLetterMaxSizePerTenant = opt.Some[uint64](DeadLetterMaxSizeMinBytes - 1)
 	}},
-	{"a dead_letter_max_size_per_tenant of a Stream without TENANT KEY", func(c *Consumer) {
+	{"a dead_letter_max_bytes_per_tenant of a Stream without TENANT KEY", func(c *Consumer) {
 		c.MaxInflightPerTenant, c.MaxInflight = opt.None[uint64](), opt.Some[uint64](16)
 		c.DeadLetterMaxSizePerTenant = opt.Some[uint64](DeadLetterMaxSizeMinBytes)
 	}},
 	{"a completed_max_age below zero", func(c *Consumer) {
 		c.CompletedMaxAge = opt.Some[ids.DurationMicros](-1)
 	}},
-	{"a completed_max_size under 1 MiB", func(c *Consumer) {
+	{"a completed_max_bytes under 1 MiB", func(c *Consumer) {
 		c.CompletedMaxSize = opt.Some(CompletedMaxSizeMinBytes - 1)
 	}},
 }
@@ -310,8 +310,8 @@ func TestTheCatalogRefusesADeliveryValueThatTheMessageMarksAsMissing(t *testing.
 		change func(m marks)
 	}{
 		{"dead_letter_max_age", func(m marks) { *m.hasAge, *m.age = false, DeadLetterMaxAgeMinMicros }},
-		{"dead_letter_max_size", func(m marks) { *m.hasSize, *m.size = false, DeadLetterMaxSizeMinBytes }},
-		{"dead_letter_max_size_per_tenant", func(m marks) {
+		{"dead_letter_max_bytes", func(m marks) { *m.hasSize, *m.size = false, DeadLetterMaxSizeMinBytes }},
+		{"dead_letter_max_bytes_per_tenant", func(m marks) {
 			if m.hasPerTenant != nil {
 				*m.hasPerTenant, *m.perTenant = false, DeadLetterMaxSizeMinBytes
 			}
@@ -330,7 +330,7 @@ func TestTheCatalogRefusesADeliveryValueThatTheMessageMarksAsMissing(t *testing.
 			"consumer": {Kind: &internalv1.Descriptor_Consumer{Consumer: cm}},
 			"queue":    {Kind: &internalv1.Descriptor_Queue{Queue: qm}},
 		}
-		if c.name != "dead_letter_max_size_per_tenant" {
+		if c.name != "dead_letter_max_bytes_per_tenant" {
 			msgs["schedule"] = &internalv1.Descriptor{Kind: &internalv1.Descriptor_Schedule{Schedule: sm}}
 		}
 		for kind, msg := range msgs {

@@ -443,7 +443,7 @@ func TestTwoAxisCountsAcrossStatementKindsAndZeroRowEarlyReturns(t *testing.T) {
 		step("CREATE TABLE items (id INT64, v INT64, PRIMARY KEY (id))"),
 		step("CREATE STREAM events (id INT64)"),
 		step("CREATE CONSUMER cg ON events"),
-		step("CREATE SCHEDULE job WITH (cron = '0 * * * *')"),
+		step("CREATE SCHEDULE job SET cron = '0 * * * *'"),
 	)
 	tx := begin(t, l)
 	for i, c := range []struct {

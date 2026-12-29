@@ -62,7 +62,7 @@ func newWorkBaselineEnv(t *testing.T, tableCount int) *workBaselineEnv {
 		end := min(start+batchSize, tableCount)
 		steps := make([]Step, 0, end-start)
 		for i := start; i < end; i++ {
-			steps = append(steps, step(fmt.Sprintf("CREATE TABLE ttl_base_%d (id INT64, exp TIMESTAMP, PRIMARY KEY (id), TTL (exp))", i)))
+			steps = append(steps, step(fmt.Sprintf("CREATE TABLE ttl_base_%d (id INT64, exp TIMESTAMP, PRIMARY KEY (id)) SET ttl = exp", i)))
 		}
 		if _, _, err := p.ExecuteCatalogTx(t.Context(), steps, nil, nil); err != nil {
 			t.Fatalf("create tables [%d,%d): %v", start, end, err)

@@ -71,7 +71,7 @@ func putShard(t *testing.T, s *state, id catalog.ObjectID, e events) {
 }
 
 // system.stream_stats sums the counts of the shards that SystemLookup reads, and
-// its utilization_pct is that of the shard closest to max_size, which
+// its utilization_pct is that of the shard closest to max_bytes, which
 // bounds each shard. event_count and size_bytes count the visible and the
 // scheduled events, and scheduled_event_count the scheduled ones, the next
 // of which on any shard gives next_scheduled_at.

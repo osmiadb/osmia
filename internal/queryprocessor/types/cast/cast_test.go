@@ -116,7 +116,7 @@ func TestCastConvertsEachValueByItsRule(t *testing.T) {
 		{"the first TIMESTAMP to STRING with a year of 4 digits", tsT, stringT, text(t, tsT, "0001-01-01T00:00:00Z"), types.StringValue("0001-01-01T00:00:00.000000Z"), ok},
 		{"the last TIMESTAMP to STRING in UTC", tsT, stringT, text(t, tsT, "9999-12-31T23:59:59.999999Z"), types.StringValue("9999-12-31T23:59:59.999999Z"), ok},
 		{"a DATE to STRING", dateT, stringT, text(t, dateT, "2026-01-15"), types.StringValue("2026-01-15"), ok},
-		{"an INTERVAL to STRING", intervalT, stringT, text(t, intervalT, "-90 minutes"), types.StringValue("-1h30m"), ok},
+		{"an INTERVAL to STRING", intervalT, stringT, text(t, intervalT, "-1h30m"), types.StringValue("-1h30m"), ok},
 
 		{"a STRING to BOOL in any case", stringT, boolT, types.StringValue("TRUE"), types.BoolValue(true), ok},
 		{"a STRING that is no BOOL", stringT, boolT, types.StringValue("yes"), types.Value{}, invalid},
@@ -133,7 +133,7 @@ func TestCastConvertsEachValueByItsRule(t *testing.T) {
 		{"a STRING of a TIMESTAMP before the range", stringT, tsT, types.StringValue("0000-12-31T23:59:59Z"), types.Value{}, outOfRange},
 		{"a STRING of a TIMESTAMP with a year of 5 digits", stringT, tsT, types.StringValue("10000-01-01T00:00:00+09:00"), types.Value{}, invalid},
 		{"a STRING of a DATE that does not exist", stringT, dateT, types.StringValue("2026-02-30"), types.Value{}, invalid},
-		{"a STRING of an INTERVAL too long", stringT, intervalT, types.StringValue("3652501 days"), types.Value{}, outOfRange},
+		{"a STRING of an INTERVAL too long", stringT, intervalT, types.StringValue("3652501d"), types.Value{}, outOfRange},
 		{"a STRING to BYTES", stringT, bytesT, types.StringValue("é"), types.BytesValue("é"), ok},
 		{"a STRING to JSON", stringT, jsonT, types.StringValue(`{ "b": 1, "a": 2 }`), typestest.JSON(`{"a":2,"b":1}`), ok},
 		{"a STRING that is no JSON", stringT, jsonT, types.StringValue(`{"a":`), types.Value{}, invalid},
@@ -333,7 +333,7 @@ func TestCastOfAStructOrAMapToJSON(t *testing.T) {
 		types.Field{Name: "u", Type: uint64T},
 		types.Field{Name: "t", Type: typestest.Nullable(boolT)},
 	)
-	m := must(types.MapValue([]types.Value{types.StringValue("z"), types.StringValue("y")}, []types.Value{text(t, intervalT, "1 day"), text(t, intervalT, "0 seconds")}))
+	m := must(types.MapValue([]types.Value{types.StringValue("z"), types.StringValue("y")}, []types.Value{text(t, intervalT, "1d"), text(t, intervalT, "0s")}))
 	v := types.StructValue([]types.Value{
 		types.StringValue("é\"\n"), types.BytesValue("\x00\xff"), dec(t, "1.5"), types.ArrayValue([]types.Value{text(t, tsT, "2026-01-14T15:00:00Z")}),
 		typestest.JSON(`{"x":[1.10]}`), types.Float64Value(1e21), m, types.Uint64Value(math.MaxUint64), types.Null(),
@@ -392,7 +392,7 @@ func TestCastOfJSONToAType(t *testing.T) {
 		{`["2026-01-15T00:00:00+09:00"]`, arrayT(tsT), types.ArrayValue([]types.Value{text(t, tsT, "2026-01-14T15:00:00Z")}), ok},
 		{`["2026-01-15T00:00:00"]`, arrayT(tsT), types.Value{}, invalid},
 		{`["2026-02-30"]`, arrayT(dateT), types.Value{}, invalid},
-		{`["1 day", "-3652500 days"]`, arrayT(intervalT), types.ArrayValue([]types.Value{text(t, intervalT, "1 day"), text(t, intervalT, "-3652500 days")}), ok},
+		{`["1d", "-3652500d"]`, arrayT(intervalT), types.ArrayValue([]types.Value{text(t, intervalT, "1d"), text(t, intervalT, "-3652500d")}), ok},
 		{`["0193A4B2-7C1E-7D3F-9A2B-4C5D6E7F8091"]`, arrayT(uuidT), types.ArrayValue([]types.Value{text(t, uuidT, "0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091")}), ok},
 		{`["{0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091}"]`, arrayT(uuidT), types.Value{}, invalid},
 		{`[]`, arrayT(int64T), types.ArrayValue(nil), ok},
@@ -442,7 +442,7 @@ func TestCastOfJSONToAType(t *testing.T) {
 		{`"2026-01-15T00:00:00+09:00"`, tsT, text(t, tsT, "2026-01-14T15:00:00Z"), ok},
 		{`"2026-01-15T00:00:00"`, tsT, types.Value{}, invalid},
 		{`"2026-02-30"`, dateT, types.Value{}, invalid},
-		{`"1 day"`, intervalT, text(t, intervalT, "1 day"), ok},
+		{`"1d"`, intervalT, text(t, intervalT, "1d"), ok},
 		{`1`, intervalT, types.Value{}, invalid},
 		{`[1]`, int64T, types.Value{}, invalid},
 		{`null`, int64T, types.Null(), ok},

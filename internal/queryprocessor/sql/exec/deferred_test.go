@@ -155,7 +155,7 @@ func TestResultDeferredFlags(t *testing.T) {
 		},
 		{
 			name: "EMIT ASYNC INTO explicit cols and expr",
-			sql:  "EMIT ASYNC INTO ev (k) VALUES (1) RETURNING _event_id, k, _emitted_at, _caused_by, _emitted_at + INTERVAL '1 second' AS next_at",
+			sql:  "EMIT ASYNC INTO ev (k) VALUES (1) RETURNING _event_id, k, _emitted_at, _caused_by, _emitted_at + 1s AS next_at",
 			want: []bool{false, false, true, true, true},
 			rows: 1,
 		},
@@ -187,7 +187,7 @@ func TestResultDeferredFlags(t *testing.T) {
 		},
 		{
 			name: "TRIGGER SCHEDULE without AT",
-			sql:  "TRIGGER SCHEDULE sc RETURNING _event_id, _scheduled_at, _seq, _emitted_at, _visible_at, _caused_by, _scheduled_at + INTERVAL '1 second' AS next_at",
+			sql:  "TRIGGER SCHEDULE sc RETURNING _event_id, _scheduled_at, _seq, _emitted_at, _visible_at, _caused_by, _scheduled_at + 1s AS next_at",
 			want: []bool{false, true, true, true, true, true, true},
 			rows: 1,
 		},

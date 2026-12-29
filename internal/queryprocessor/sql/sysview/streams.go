@@ -80,15 +80,15 @@ func readStreams(c *Context, yield func(row systemviews.StreamsRow[types.Value])
 			return err
 		}
 		row := systemviews.StreamsRow[types.Value]{
-			SchemaName:            types.StringValue(schema),
-			StreamName:            types.StringValue(name),
-			Scope:                 scope,
-			TenantType:            tenantType,
-			TenantKeyColumn:       tenantColumn,
-			MaxAge:                types.Null(),
-			MaxSizeBytes:          types.Null(),
-			MaxSizePerTenantBytes: types.Null(),
-			OnFull:                types.StringValue(onFull(s)),
+			SchemaName:        types.StringValue(schema),
+			StreamName:        types.StringValue(name),
+			Scope:             scope,
+			TenantType:        tenantType,
+			TenantKeyColumn:   tenantColumn,
+			MaxAge:            types.Null(),
+			MaxBytes:          types.Null(),
+			MaxBytesPerTenant: types.Null(),
+			OnFull:            types.StringValue(onFull(s)),
 		}
 		if ageMicros, has := s.MaxAge.Get(); has {
 			age, ok := timeval.IntervalFromMicros(int64(ageMicros))
@@ -98,10 +98,10 @@ func readStreams(c *Context, yield func(row systemviews.StreamsRow[types.Value])
 			row.MaxAge = types.IntervalValue(age)
 		}
 		if size, has := s.MaxSize.Get(); has {
-			row.MaxSizeBytes = types.Uint64Value(size)
+			row.MaxBytes = types.Uint64Value(size)
 		}
 		if size, has := s.MaxSizePerTenant.Get(); has {
-			row.MaxSizePerTenantBytes = types.Uint64Value(size)
+			row.MaxBytesPerTenant = types.Uint64Value(size)
 		}
 		return yield(row)
 	})

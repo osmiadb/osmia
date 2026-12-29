@@ -1311,25 +1311,29 @@ func TestCommandsValidateAndSendTheTag(t *testing.T) {
 }
 
 func TestSessionPageTokenOptValDistinguishesEmptyFromAbsent(t *testing.T) {
+	parsed, err := syntax.Parse("SELECT 1")
+	if err != nil {
+		t.Fatal(err)
+	}
 	s := session{pageSize: 10}
-	if size, tok, paginate := s.pageFor("SELECT 1"); size != 10 || tok != "" || paginate {
+	if size, tok, paginate := s.pageFor(parsed.Statement); size != 10 || tok != "" || paginate {
 		t.Fatalf("absent token on SELECT 1 = (%d, %q, %t), want (10, \"\", false)", size, tok, paginate)
 	}
 	s.pageToken = opt.Some("")
-	if size, tok, paginate := s.pageFor("SELECT 1"); size != 10 || tok != "" || !paginate {
+	if size, tok, paginate := s.pageFor(parsed.Statement); size != 10 || tok != "" || !paginate {
 		t.Fatalf("empty present token on SELECT 1 = (%d, %q, %t), want (10, \"\", true)", size, tok, paginate)
 	}
 	if s.pageToken.IsSome() {
 		t.Fatal("empty present token was not cleared after pageFor")
 	}
 	s.pageToken = opt.Some("tok-1")
-	if size, tok, paginate := s.pageFor("SELECT 1"); size != 10 || tok != "tok-1" || !paginate {
+	if size, tok, paginate := s.pageFor(parsed.Statement); size != 10 || tok != "tok-1" || !paginate {
 		t.Fatalf("present token on SELECT 1 = (%d, %q, %t), want (10, \"tok-1\", true)", size, tok, paginate)
 	}
 	if s.pageToken.IsSome() {
 		t.Fatal("present token was not cleared after pageFor")
 	}
-	if size, tok, paginate := s.pageFor("SELECT 1"); size != 10 || tok != "" || paginate {
+	if size, tok, paginate := s.pageFor(parsed.Statement); size != 10 || tok != "" || paginate {
 		t.Fatalf("second call after consume = (%d, %q, %t), want (10, \"\", false)", size, tok, paginate)
 	}
 }

@@ -176,7 +176,7 @@ func writeManifestDiagnostics(w io.Writer, path string, diags []authmanifest.Dia
 }
 
 func queryLiveTokens(ctx context.Context, db osmiav1connect.DatabaseServiceClient, tag string) ([]authmanifest.LiveToken, error) {
-	const sql = "SELECT name, role_name, sha256, expires_at FROM system.tokens"
+	const sql = "SELECT name, role, sha256, expires_at FROM system.tokens"
 	var out []authmanifest.LiveToken
 	err := readQueryRows(ctx, db, &osmiav1.QueryRequest{Sql: sql, Tag: tag}, "query system.tokens", func(vals []*osmiav1.Value) error {
 		if len(vals) != 4 {
@@ -188,7 +188,7 @@ func queryLiveTokens(ctx context.Context, db osmiav1connect.DatabaseServiceClien
 		}
 		role, ok := rowStringValue(vals[1])
 		if !ok {
-			return errors.New("system.tokens row has a non-string role_name")
+			return errors.New("system.tokens row has a non-string role")
 		}
 		digest, ok := rowStringValue(vals[2])
 		if !ok {

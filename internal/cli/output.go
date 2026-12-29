@@ -12,9 +12,11 @@ import (
 	"unicode/utf8"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/cast"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/wirevalue"
@@ -25,6 +27,9 @@ import (
 type resultWriter interface {
 	// columns starts a result with rows.
 	columns(cols []*osmiav1.Column) error
+	// queryColumns starts a result with rows produced by stmt so table output
+	// can format direct byte-size definition-view setting columns.
+	queryColumns(stmt syntax.Statement, cols []*osmiav1.Column) error
 	// row writes one row of the result that columns started.
 	row(values []*osmiav1.Value) error
 	// end ends the result that columns started.
@@ -119,6 +124,10 @@ func (j *jsonWriter) columns(cols []*osmiav1.Column) error {
 	}
 	j.keys = jsonKeys(j.cols)
 	return nil
+}
+
+func (j *jsonWriter) queryColumns(_ syntax.Statement, cols []*osmiav1.Column) error {
+	return j.columns(cols)
 }
 
 // jsonKeys returns the key of each of the columns cols in an object of
@@ -305,16 +314,147 @@ func text(v types.Value, t types.Type) string {
 	return cast.Format(v, t)
 }
 
+var byteSizeUnits = [...]struct {
+	size   uint64
+	suffix string
+}{
+	{1 << 40, "TiB"},
+	{1 << 30, "GiB"},
+	{1 << 20, "MiB"},
+	{1 << 10, "KiB"},
+}
+
+// formatByteSize renders v using the largest exact power-of-1024 unit in
+// {TiB, GiB, MiB, KiB, B} that divides v without remainder.
+func formatByteSize(v uint64) string {
+	if v == 0 {
+		return "0B"
+	}
+	for _, unit := range byteSizeUnits {
+		if v%unit.size == 0 {
+			return strconv.FormatUint(v/unit.size, 10) + unit.suffix
+		}
+	}
+	return strconv.FormatUint(v, 10) + "B"
+}
+
+// classifyByteSizeColumns marks output columns of a single non-set-op,
+// non-GROUP BY SELECT from one system.<view> table that project a byte-size
+// setting column via *, <qual>.*, or a direct ColumnRef (with or without AS).
+// Classification runs once per result in O(columns).
+func classifyByteSizeColumns(stmt syntax.Statement, cols []*osmiav1.Column, lookup func(systemviews.View, string) bool) []bool {
+	if stmt == nil || len(cols) == 0 {
+		return nil
+	}
+	q, ok := stmt.(*syntax.Query)
+	if !ok || len(q.With) != 0 || len(q.Unions) != 0 || len(q.Selects) != 1 {
+		return nil
+	}
+	sel := q.Selects[0]
+	if sel.From == nil || sel.From.Unnest != nil || len(sel.GroupBy) != 0 || sel.Fill != nil || sel.Having != nil {
+		return nil
+	}
+	tn, ok := sel.From.First.(*syntax.TableName)
+	if !ok || tn.Name == nil || tn.Name.Schema == nil || tn.Name.Name == nil || tn.Name.Schema.Name != "system" {
+		return nil
+	}
+	view, ok := systemviews.Lookup(tn.Name.Name.Name)
+	if !ok {
+		return nil
+	}
+	matchesQualifier := func(obj *syntax.ObjectName) bool {
+		if obj == nil || obj.Name == nil {
+			return false
+		}
+		if tn.Alias != nil {
+			return obj.Schema == nil && obj.Name.Name == tn.Alias.Name
+		}
+		if obj.Schema == nil {
+			return obj.Name.Name == view.Name()
+		}
+		return obj.Schema.Name == "system" && obj.Name.Name == view.Name()
+	}
+	matchesRef := func(ref *syntax.ColumnRef) (string, bool) {
+		switch len(ref.Parts) {
+		case 1:
+			return ref.Parts[0].Name, true
+		case 2:
+			if tn.Alias != nil {
+				if ref.Parts[0].Name != tn.Alias.Name {
+					return "", false
+				}
+			} else if ref.Parts[0].Name != view.Name() {
+				return "", false
+			}
+			return ref.Parts[1].Name, true
+		case 3:
+			if tn.Alias != nil || ref.Parts[0].Name != "system" || ref.Parts[1].Name != view.Name() {
+				return "", false
+			}
+			return ref.Parts[2].Name, true
+		default:
+			return "", false
+		}
+	}
+	out := make([]bool, len(cols))
+	idx := 0
+	var viewCols []systemviews.Column
+	for _, item := range sel.Items {
+		if item.Star {
+			if item.Table != nil && !matchesQualifier(item.Table) {
+				return nil
+			}
+			if viewCols == nil {
+				viewCols = view.Columns()
+			}
+			if idx+len(viewCols) > len(cols) {
+				return nil
+			}
+			for _, vc := range viewCols {
+				if cols[idx].GetName() != vc.Name() {
+					return nil
+				}
+				out[idx] = lookup(view, vc.Name())
+				idx++
+			}
+			continue
+		}
+		if idx >= len(cols) {
+			return nil
+		}
+		if ref, ok := item.Expr.(*syntax.ColumnRef); ok {
+			if sourceCol, ok := matchesRef(ref); ok {
+				out[idx] = lookup(view, sourceCol)
+			}
+		}
+		idx++
+	}
+	if idx != len(cols) {
+		return nil
+	}
+	return out
+}
+
 // tableWriter writes a table for a person. It holds the rows of a result
 // until the end, to know the width of each column.
 type tableWriter struct {
-	w     io.Writer
-	types []column
-	cols  []string
-	rows  [][]string
+	w              io.Writer
+	types          []column
+	cols           []string
+	byteSize       []bool
+	rows           [][]string
+	lookupByteSize func(systemviews.View, string) bool
 }
 
 func (t *tableWriter) columns(cols []*osmiav1.Column) error {
+	return t.setColumns(cols, nil)
+}
+
+func (t *tableWriter) queryColumns(stmt syntax.Statement, cols []*osmiav1.Column) error {
+	return t.setColumns(cols, stmt)
+}
+
+func (t *tableWriter) setColumns(cols []*osmiav1.Column, stmt syntax.Statement) error {
 	var err error
 	if t.types, err = resultColumns(cols); err != nil {
 		return err
@@ -322,6 +462,15 @@ func (t *tableWriter) columns(cols []*osmiav1.Column) error {
 	t.cols = make([]string, len(cols))
 	for i, c := range t.types {
 		t.cols[i] = c.name
+	}
+	if stmt != nil {
+		lookup := t.lookupByteSize
+		if lookup == nil {
+			lookup = systemviews.IsByteSizeSetting
+		}
+		t.byteSize = classifyByteSizeColumns(stmt, cols, lookup)
+	} else {
+		t.byteSize = nil
 	}
 	t.rows = nil
 	return nil
@@ -334,6 +483,10 @@ func (t *tableWriter) row(values []*osmiav1.Value) error {
 	}
 	cells := make([]string, len(vs))
 	for i, v := range vs {
+		if i < len(t.byteSize) && t.byteSize[i] && !v.IsNull() && v.Kind() == types.Uint64 {
+			cells[i] = formatByteSize(v.AsUint64())
+			continue
+		}
 		cells[i] = oneLine(text(v, t.types[i].typ))
 	}
 	t.rows = append(t.rows, cells)

@@ -172,7 +172,7 @@ func TestAuthDDLEndToEndLastAdminObserverAndTokenUsage(t *testing.T) {
 		return rows
 	}
 
-	tokRows := query("SELECT name, role_name, sha256, last_used_at FROM system.tokens")
+	tokRows := query("SELECT name, role, sha256, last_used_at FROM system.tokens")
 	if len(tokRows) != 1 || tokRows[0][0] != "t2" || tokRows[0][1] != "admin" || tokRows[0][2] != hex2 {
 		t.Fatalf("system.tokens = %v", tokRows)
 	}

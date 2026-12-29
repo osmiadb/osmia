@@ -181,22 +181,22 @@ func readConsumers(c *Context, yield func(row systemviews.ConsumersRow[types.Val
 			return err
 		}
 		return yield(systemviews.ConsumersRow[types.Value]{
-			SchemaName:                      types.StringValue(schema),
-			ConsumerName:                    types.StringValue(name),
-			StreamSchema:                    types.StringValue(d.StreamSchema),
-			StreamName:                      types.StringValue(d.StreamName),
-			MaxInflightPerTenant:            v.MaxInflightPerTenant,
-			MaxInflight:                     v.MaxInflight,
-			AckWait:                         v.AckWait,
-			MaxDeliver:                      v.MaxDeliver,
-			MaxDefer:                        v.MaxDefer,
-			RetryDelayMin:                   v.RetryDelayMin,
-			RetryDelayMax:                   v.RetryDelayMax,
-			DeadLetterMaxAge:                v.DeadLetterMaxAge,
-			DeadLetterMaxSizeBytes:          v.DeadLetterMaxSize,
-			DeadLetterMaxSizePerTenantBytes: v.DeadLetterMaxSizePerTenant,
-			CompletedMaxAge:                 completedMaxAge,
-			CompletedMaxSizeBytes:           types.Uint64Value(d.EffectiveCompletedMaxSize()),
+			SchemaName:                  types.StringValue(schema),
+			ConsumerName:                types.StringValue(name),
+			StreamSchema:                types.StringValue(d.StreamSchema),
+			StreamName:                  types.StringValue(d.StreamName),
+			MaxDeliveringPerTenant:      v.MaxInflightPerTenant,
+			MaxDelivering:               v.MaxInflight,
+			AckWait:                     v.AckWait,
+			MaxDeliver:                  v.MaxDeliver,
+			MaxDefer:                    v.MaxDefer,
+			RetryDelayMin:               v.RetryDelayMin,
+			RetryDelayMax:               v.RetryDelayMax,
+			DeadLetterMaxAge:            v.DeadLetterMaxAge,
+			DeadLetterMaxBytes:          v.DeadLetterMaxSize,
+			DeadLetterMaxBytesPerTenant: v.DeadLetterMaxSizePerTenant,
+			CompletedMaxAge:             completedMaxAge,
+			CompletedMaxBytes:           types.Uint64Value(d.EffectiveCompletedMaxSize()),
 		})
 	})
 }

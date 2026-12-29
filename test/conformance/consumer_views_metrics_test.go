@@ -85,9 +85,9 @@ func TestTheConsumerViewsShowTheStateOfTheConsumers(t *testing.T) {
 		f := newConsumerFixture(t, c)
 		cl := f.cl
 		consumers := []string{
-			"schema_name", "consumer_name", "stream_schema", "stream_name", "max_inflight_per_tenant", "max_inflight", "ack_wait", "max_deliver",
-			"max_defer", "retry_delay_min", "retry_delay_max", "dead_letter_max_age", "dead_letter_max_size_bytes", "dead_letter_max_size_per_tenant_bytes",
-			"completed_max_age", "completed_max_size_bytes",
+			"schema_name", "consumer_name", "stream_schema", "stream_name", "max_delivering_per_tenant", "max_delivering", "ack_wait", "max_deliver",
+			"max_defer", "retry_delay_min", "retry_delay_max", "dead_letter_max_age", "dead_letter_max_bytes", "dead_letter_max_bytes_per_tenant",
+			"completed_max_age", "completed_max_bytes",
 		}
 		sql := "SELECT * FROM system.consumers ORDER BY consumer_name"
 		want := []*osmiav1.Row{
@@ -346,8 +346,8 @@ func TestTheQueueViewsAndMetricsShowTheStateOfTheQueues(t *testing.T) {
 
 		str, u64, null, yes := stringValue, uint64Value, nullValue(), boolValue(true)
 		queues := []string{
-			"schema_name", "queue_name", "scope", "tenant_type", "tenant_key_column", "max_size_bytes", "max_size_per_tenant_bytes",
-			"max_inflight_per_tenant", "max_inflight", "max_deliver", "max_defer", "dead_letter_max_size_per_tenant_bytes",
+			"schema_name", "queue_name", "scope", "tenant_type", "tenant_key_column", "max_bytes", "max_bytes_per_tenant",
+			"max_delivering_per_tenant", "max_delivering", "max_deliver", "max_defer", "dead_letter_max_bytes_per_tenant",
 		}
 		queuesSQL := "SELECT " + strings.Join(queues, ", ") + " FROM system.queues ORDER BY queue_name"
 		cl.checkQueryIn(t, "", queuesSQL, columnsOf(t, systemviews.Queues, queues...), []*osmiav1.Row{

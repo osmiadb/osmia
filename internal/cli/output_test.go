@@ -12,9 +12,11 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/testkit/workmeter"
 )
 
 func int64Value(i int64) *osmiav1.Value {
@@ -347,4 +349,207 @@ func TestStepCountsOmitsAbsentAxisAndHandlesMissingKind(t *testing.T) {
 			t.Errorf("stepCounts(%s) with no kind or counts = %q, want %q", tc.format, got, tc.wantNoKindOK)
 		}
 	}
+}
+
+func uint64Value(u uint64) *osmiav1.Value {
+	return &osmiav1.Value{Kind: &osmiav1.Value_Uint64Value{Uint64Value: u}}
+}
+
+func TestFormatByteSizeExactBinaryUnits(t *testing.T) {
+	tests := []struct {
+		in   uint64
+		want string
+	}{
+		{0, "0B"},
+		{1, "1B"},
+		{1023, "1023B"},
+		{1024, "1KiB"},
+		{1536, "1536B"},
+		{1 << 20, "1MiB"},
+		{64 << 20, "64MiB"},
+		{64<<20 + 1, "67108865B"},
+		{1 << 30, "1GiB"},
+		{3 << 30, "3GiB"},
+		{1 << 40, "1TiB"},
+		{math.MaxUint64, "18446744073709551615B"},
+	}
+	for _, tc := range tests {
+		if got := formatByteSize(tc.in); got != tc.want {
+			t.Errorf("formatByteSize(%d) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestTableFormatsDirectByteSizeSettingsAndKeepsOthersRaw(t *testing.T) {
+	parse := func(tb testing.TB, sql string) syntax.Statement {
+		tb.Helper()
+		p, err := syntax.Parse(sql)
+		if err != nil {
+			tb.Fatalf("parse %q: %v", sql, err)
+		}
+		return p.Statement
+	}
+	viewCols := func(v systemviews.View) []*osmiav1.Column {
+		cols := v.Columns()
+		out := make([]*osmiav1.Column, len(cols))
+		for i, c := range cols {
+			out[i] = &osmiav1.Column{Name: c.Name(), Type: c.TypeName()}
+		}
+		return out
+	}
+	render := func(format string, stmt syntax.Statement, cols []*osmiav1.Column, rows ...[]*osmiav1.Value) string {
+		t.Helper()
+		var b strings.Builder
+		w := newResultWriter(format, &b)
+		if err := w.queryColumns(stmt, cols); err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range rows {
+			if err := w.row(r); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := w.end(); err != nil {
+			t.Fatal(err)
+		}
+		return b.String()
+	}
+
+	// Direct projection, alias, qualifier, and Nullable(UINT64) vs NULL vs non-exact value.
+	cols := []*osmiav1.Column{
+		{Name: "stream_name", Type: "STRING"},
+		{Name: "max_bytes", Type: "Nullable(UINT64)"},
+		{Name: "tenant_cap", Type: "Nullable(UINT64)"},
+		{Name: "half", Type: "Nullable(UINT64)"},
+	}
+	stmt := parse(t, "SELECT s.stream_name, s.max_bytes, s.max_bytes_per_tenant AS tenant_cap, s.max_bytes / 2 AS half FROM system.streams AS s")
+	rows := [][]*osmiav1.Value{
+		{stringValue("a"), uint64Value(64 << 20), uint64Value(0), uint64Value(32 << 20)},
+		{stringValue("b"), uint64Value(64<<20 + 1), nullValue(), uint64Value(33554432)},
+	}
+	gotTable := render(formatTable, stmt, cols, rows...)
+	wantTable := "stream_name | max_bytes | tenant_cap | half\n" +
+		"------------+-----------+------------+---------\n" +
+		"a           | 64MiB     | 0B         | 33554432\n" +
+		"b           | 67108865B | NULL       | 33554432\n" +
+		"(2 rows)\n"
+	if gotTable != wantTable {
+		t.Errorf("table output:\n%s\nwant:\n%s", gotTable, wantTable)
+	}
+	gotJSON := render(formatJSON, stmt, cols, rows...)
+	wantJSON := `{"stream_name":"a","max_bytes":67108864,"tenant_cap":0,"half":33554432}` + "\n" +
+		`{"stream_name":"b","max_bytes":67108865,"tenant_cap":null,"half":33554432}` + "\n"
+	if gotJSON != wantJSON {
+		t.Errorf("json output:\n%s\nwant:\n%s", gotJSON, wantJSON)
+	}
+
+	// Wildcard * and <alias>.* format byte_size columns; 3-part qualified column also matches.
+	streamCols := viewCols(systemviews.Streams)
+	starRow := []*osmiav1.Value{
+		stringValue("public"), stringValue("s"), stringValue("TENANT"), stringValue("public.tk"), stringValue("ws"),
+		nullValue(), uint64Value(10 << 30), uint64Value(100 << 20), stringValue("REJECT"),
+	}
+	for _, sql := range []string{"SELECT * FROM system.streams", "SELECT st.* FROM system.streams AS st"} {
+		got := render(formatTable, parse(t, sql), streamCols, starRow)
+		if !strings.Contains(got, "10GiB") || !strings.Contains(got, "100MiB") {
+			t.Errorf("%q table output did not format byte_size columns:\n%s", sql, got)
+		}
+	}
+	qualStmt := parse(t, "SELECT system.streams.max_bytes FROM system.streams")
+	if got := render(formatTable, qualStmt, []*osmiav1.Column{{Name: "max_bytes", Type: "Nullable(UINT64)"}}, []*osmiav1.Value{uint64Value(1 << 40)}); !strings.Contains(got, "1TiB") {
+		t.Errorf("3-part qualified column was not formatted:\n%s", got)
+	}
+
+	// Excluded shapes remain exact UINT64 integers.
+	nonFormatted := []struct {
+		name string
+		sql  string
+		cols []*osmiav1.Column
+		val  uint64
+		raw  string
+	}{
+		{"computed expression", "SELECT max_bytes / 2 AS mb FROM system.streams", []*osmiav1.Column{{Name: "mb", Type: "Nullable(UINT64)"}}, 64 << 20, "67108864"},
+		{"cast expression", "SELECT CAST(max_bytes AS UINT64) AS mb FROM system.streams", []*osmiav1.Column{{Name: "mb", Type: "UINT64"}}, 64 << 20, "67108864"},
+		{"union all", "SELECT max_bytes FROM system.streams UNION ALL SELECT max_bytes FROM system.queues", []*osmiav1.Column{{Name: "max_bytes", Type: "Nullable(UINT64)"}}, 64 << 20, "67108864"},
+		{"group by", "SELECT max_bytes FROM system.streams GROUP BY max_bytes", []*osmiav1.Column{{Name: "max_bytes", Type: "Nullable(UINT64)"}}, 64 << 20, "67108864"},
+		{"with cte", "WITH s AS (SELECT max_bytes FROM system.streams) SELECT max_bytes FROM s", []*osmiav1.Column{{Name: "max_bytes", Type: "Nullable(UINT64)"}}, 64 << 20, "67108864"},
+		{"unnest join", "SELECT max_bytes FROM system.streams, unnest(ARRAY[1]) AS u", []*osmiav1.Column{{Name: "max_bytes", Type: "Nullable(UINT64)"}}, 64 << 20, "67108864"},
+		{"stats size_bytes", "SELECT size_bytes FROM system.stream_stats", []*osmiav1.Column{{Name: "size_bytes", Type: "UINT64"}}, 64 << 20, "67108864"},
+		{"non-system table", "SELECT max_bytes FROM public.streams", []*osmiav1.Column{{Name: "max_bytes", Type: "UINT64"}}, 64 << 20, "67108864"},
+		{"unqualified table", "SELECT max_bytes FROM streams", []*osmiav1.Column{{Name: "max_bytes", Type: "UINT64"}}, 64 << 20, "67108864"},
+		{"wrong alias qualifier", "SELECT streams.max_bytes FROM system.streams AS s", []*osmiav1.Column{{Name: "max_bytes", Type: "Nullable(UINT64)"}}, 64 << 20, "67108864"},
+		{"explain", "EXPLAIN SELECT max_bytes FROM system.streams", []*osmiav1.Column{{Name: "max_bytes", Type: "Nullable(UINT64)"}}, 64 << 20, "67108864"},
+	}
+	for _, tc := range nonFormatted {
+		t.Run(tc.name, func(t *testing.T) {
+			got := render(formatTable, parse(t, tc.sql), tc.cols, []*osmiav1.Value{uint64Value(tc.val)})
+			if !strings.Contains(got, tc.raw) || strings.Contains(got, "MiB") {
+				t.Errorf("%q table output = %q, want raw %s", tc.sql, got, tc.raw)
+			}
+		})
+	}
+
+	// Plain columns() resets any prior byte_size classification.
+	var b strings.Builder
+	tw := &tableWriter{w: &b}
+	if err := tw.queryColumns(parse(t, "SELECT max_bytes FROM system.streams"), []*osmiav1.Column{{Name: "max_bytes", Type: "Nullable(UINT64)"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.columns([]*osmiav1.Column{{Name: "max_bytes", Type: "UINT64"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.row([]*osmiav1.Value{uint64Value(64 << 20)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.end(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(b.String(), "67108864") || strings.Contains(b.String(), "MiB") {
+		t.Errorf("columns() did not reset byteSize state:\n%s", b.String())
+	}
+}
+
+func TestByteSizeClassificationIsOColumnsNotORows(t *testing.T) {
+	parsed, err := syntax.Parse("SELECT * FROM system.streams")
+	if err != nil {
+		t.Fatal(err)
+	}
+	viewCols := systemviews.Streams.Columns()
+	cols := make([]*osmiav1.Column, len(viewCols))
+	for i, c := range viewCols {
+		cols[i] = &osmiav1.Column{Name: c.Name(), Type: c.TypeName()}
+	}
+	row := []*osmiav1.Value{
+		stringValue("public"), stringValue("s"), stringValue("GLOBAL"), nullValue(), nullValue(),
+		nullValue(), uint64Value(64 << 20), nullValue(), stringValue("REJECT"),
+	}
+	workmeter.Check(t, "IsByteSizeSetting lookups", workmeter.Sizes{Small: 10, Large: 1000}, workmeter.Flat{}, func(n int) uint64 {
+		var lookups uint64
+		var b strings.Builder
+		tw := &tableWriter{
+			w: &b,
+			lookupByteSize: func(v systemviews.View, col string) bool {
+				lookups++
+				return systemviews.IsByteSizeSetting(v, col)
+			},
+		}
+		if err := tw.queryColumns(parsed.Statement, cols); err != nil {
+			t.Fatal(err)
+		}
+		for range n {
+			if err := tw.row(row); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := tw.end(); err != nil {
+			t.Fatal(err)
+		}
+		if lookups == 0 {
+			t.Fatalf("expected IsByteSizeSetting lookups > 0 for n=%d, got 0", n)
+		}
+		if !strings.Contains(b.String(), "64MiB") {
+			t.Fatalf("expected formatted 64MiB in output for n=%d", n)
+		}
+		return lookups
+	})
 }

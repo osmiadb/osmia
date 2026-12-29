@@ -74,7 +74,7 @@ views {
   columns { name: "scope" type: "STRING" description: "`'TENANT'` (the table declares `TENANT KEY`), `'GLOBAL'`, or `'SHARED'` (the table declares `SHARED`)" }
   columns { name: "tenant_type" type: "STRING" nullable: true description: "The tenant type of `TENANT KEY`, as `<schema>.<type>`. `NULL` unless `scope` is `'TENANT'`" }
   columns { name: "tenant_key_column" type: "STRING" nullable: true description: "The name of the column that `TENANT KEY` declares. `NULL` unless `scope` is `'TENANT'`" }
-  columns { name: "ttl_expr" type: "STRING" nullable: true description: "The row `TTL` expression. `NULL` when no row `TTL` is declared" }
+  columns { name: "ttl" type: "STRING" nullable: true description: "The row `TTL` expression. `NULL` when no row `TTL` is declared" setting_group: SETTING_GROUP_RETENTION }
 }
 views {
   name: "table_stats"
@@ -181,10 +181,10 @@ views {
   columns { name: "scope" type: "STRING" description: "`'TENANT'` with `TENANT KEY`, and `'GLOBAL'` without it" }
   columns { name: "tenant_type" type: "STRING" nullable: true description: "The tenant type of the `TENANT KEY` column, as `<schema>.<type>`. `NULL` without `TENANT KEY`" }
   columns { name: "tenant_key_column" type: "STRING" nullable: true description: "The name of the `TENANT KEY` column. `NULL` without `TENANT KEY`" }
-  columns { name: "max_age" type: "INTERVAL" nullable: true description: "The setting `max_age`. `NULL` when there is no limit" }
-  columns { name: "max_size_bytes" type: "UINT64" nullable: true description: "The setting `max_size`, in bytes. `NULL` when there is no limit" }
-  columns { name: "max_size_per_tenant_bytes" type: "UINT64" nullable: true description: "The setting `max_size_per_tenant`, in bytes. `NULL` when there is no limit" }
-  columns { name: "on_full" type: "STRING" description: "`'REJECT'` or `'DROP_OLDEST'`" }
+  columns { name: "max_age" type: "INTERVAL" nullable: true description: "The setting `max_age`. `NULL` when there is no limit" setting_group: SETTING_GROUP_CAPACITY }
+  columns { name: "max_bytes" type: "UINT64" nullable: true description: "The setting `max_bytes`, in bytes. `NULL` when there is no limit" setting_group: SETTING_GROUP_CAPACITY byte_size: true }
+  columns { name: "max_bytes_per_tenant" type: "UINT64" nullable: true description: "The setting `max_bytes_per_tenant`, in bytes. `NULL` when there is no limit" setting_group: SETTING_GROUP_CAPACITY byte_size: true }
+  columns { name: "on_full" type: "STRING" description: "`'REJECT'` or `'DROP_OLDEST'`" setting_group: SETTING_GROUP_CAPACITY }
 }
 views {
   name: "stream_stats"
@@ -193,7 +193,7 @@ views {
   columns { name: "scope" type: "STRING" description: "`'TENANT'` with `TENANT KEY`, and `'GLOBAL'` without it" }
   columns { name: "event_count" type: "UINT64" description: "The number of the events that it holds, visible and scheduled" }
   columns { name: "size_bytes" type: "UINT64" description: "The size of what it holds, in bytes" }
-  columns { name: "utilization_pct" type: "FLOAT64" nullable: true description: "The use relative to `max_size` (0 to 100), on the shard that is closest to the limit. `NULL` when there is no limit" }
+  columns { name: "utilization_pct" type: "FLOAT64" nullable: true description: "The use relative to `max_bytes` (0 to 100), on the shard that is closest to the limit. `NULL` when there is no limit" }
   columns { name: "scheduled_event_count" type: "UINT64" description: "The number of the scheduled events that it holds and that are not visible" }
   columns { name: "next_scheduled_at" type: "TIMESTAMP" nullable: true description: "The time at which the earliest of those events becomes visible. `NULL` when there is none" }
 }
@@ -205,7 +205,7 @@ views {
   columns { name: "tenant" type: "STRING" description: "The tenant ID" }
   columns { name: "event_count" type: "UINT64" description: "The number of the events of the tenant that it holds, visible and scheduled" }
   columns { name: "size_bytes" type: "UINT64" description: "The size of what it holds of the tenant, in bytes" }
-  columns { name: "utilization_pct" type: "FLOAT64" nullable: true description: "The use relative to `max_size_per_tenant` (0 to 100). `NULL` when there is no limit" }
+  columns { name: "utilization_pct" type: "FLOAT64" nullable: true description: "The use relative to `max_bytes_per_tenant` (0 to 100). `NULL` when there is no limit" }
   columns { name: "scheduled_event_count" type: "UINT64" description: "The number of the scheduled events that it holds and that are not visible" }
   columns { name: "next_scheduled_at" type: "TIMESTAMP" nullable: true description: "The time at which the earliest of those events becomes visible. `NULL` when there is none" }
 }
@@ -216,20 +216,20 @@ views {
   columns { name: "scope" type: "STRING" description: "`'TENANT'` with `TENANT KEY`, and `'GLOBAL'` without it" }
   columns { name: "tenant_type" type: "STRING" nullable: true description: "The tenant type of the `TENANT KEY` column, as `<schema>.<type>`. `NULL` without `TENANT KEY`" }
   columns { name: "tenant_key_column" type: "STRING" nullable: true description: "The name of the `TENANT KEY` column. `NULL` without `TENANT KEY`" }
-  columns { name: "max_size_bytes" type: "UINT64" nullable: true description: "The setting `max_size`, in bytes. `NULL` when there is no limit" }
-  columns { name: "max_size_per_tenant_bytes" type: "UINT64" nullable: true description: "The setting `max_size_per_tenant`, in bytes. `NULL` when there is no limit" }
-  columns { name: "max_inflight_per_tenant" type: "UINT64" nullable: true description: "The setting `max_inflight_per_tenant`. `NULL` for a Queue without `TENANT KEY`" }
-  columns { name: "max_inflight" type: "UINT64" nullable: true description: "The setting `max_inflight`. `NULL` for a Queue with `TENANT KEY`" }
-  columns { name: "ack_wait" type: "INTERVAL" description: "The setting `ack_wait`" }
-  columns { name: "max_deliver" type: "UINT64" description: "The setting `max_deliver`" }
-  columns { name: "max_defer" type: "UINT64" description: "The setting `max_defer`" }
-  columns { name: "retry_delay_min" type: "INTERVAL" description: "The setting `retry_delay_min`" }
-  columns { name: "retry_delay_max" type: "INTERVAL" description: "The setting `retry_delay_max`" }
-  columns { name: "dead_letter_max_age" type: "INTERVAL" nullable: true description: "The setting `dead_letter_max_age`. `NULL` when there is no limit" }
-  columns { name: "dead_letter_max_size_bytes" type: "UINT64" nullable: true description: "The setting `dead_letter_max_size`, in bytes. `NULL` when there is no limit" }
-  columns { name: "dead_letter_max_size_per_tenant_bytes" type: "UINT64" nullable: true description: "The setting `dead_letter_max_size_per_tenant`, in bytes. `NULL` when there is no limit" }
-  columns { name: "completed_max_age" type: "INTERVAL" description: "The setting `completed_max_age`" }
-  columns { name: "completed_max_size_bytes" type: "UINT64" description: "The setting `completed_max_size`, in bytes" }
+  columns { name: "max_bytes" type: "UINT64" nullable: true description: "The setting `max_bytes`, in bytes. `NULL` when there is no limit" setting_group: SETTING_GROUP_CAPACITY byte_size: true }
+  columns { name: "max_bytes_per_tenant" type: "UINT64" nullable: true description: "The setting `max_bytes_per_tenant`, in bytes. `NULL` when there is no limit" setting_group: SETTING_GROUP_CAPACITY byte_size: true }
+  columns { name: "max_delivering_per_tenant" type: "UINT64" nullable: true description: "The setting `max_delivering_per_tenant`: the maximum unsettled events per tenant across `INFLIGHT`, `RETRY_WAITING`, and `DEFERRED`. `NULL` for a Queue without `TENANT KEY`" setting_group: SETTING_GROUP_DELIVERY }
+  columns { name: "max_delivering" type: "UINT64" nullable: true description: "The setting `max_delivering`: the maximum unsettled events across `INFLIGHT`, `RETRY_WAITING`, and `DEFERRED`. `NULL` for a Queue with `TENANT KEY`" setting_group: SETTING_GROUP_DELIVERY }
+  columns { name: "ack_wait" type: "INTERVAL" description: "The setting `ack_wait`" setting_group: SETTING_GROUP_DELIVERY }
+  columns { name: "max_deliver" type: "UINT64" description: "The setting `max_deliver`" setting_group: SETTING_GROUP_RETRY }
+  columns { name: "max_defer" type: "UINT64" description: "The setting `max_defer`" setting_group: SETTING_GROUP_RETRY }
+  columns { name: "retry_delay_min" type: "INTERVAL" description: "The setting `retry_delay_min`" setting_group: SETTING_GROUP_RETRY }
+  columns { name: "retry_delay_max" type: "INTERVAL" description: "The setting `retry_delay_max`" setting_group: SETTING_GROUP_RETRY }
+  columns { name: "dead_letter_max_age" type: "INTERVAL" nullable: true description: "The setting `dead_letter_max_age`. `NULL` when there is no limit" setting_group: SETTING_GROUP_DEAD_LETTER }
+  columns { name: "dead_letter_max_bytes" type: "UINT64" nullable: true description: "The setting `dead_letter_max_bytes`, in bytes. `NULL` when there is no limit" setting_group: SETTING_GROUP_DEAD_LETTER byte_size: true }
+  columns { name: "dead_letter_max_bytes_per_tenant" type: "UINT64" nullable: true description: "The setting `dead_letter_max_bytes_per_tenant`, in bytes. `NULL` when there is no limit" setting_group: SETTING_GROUP_DEAD_LETTER byte_size: true }
+  columns { name: "completed_max_age" type: "INTERVAL" description: "The setting `completed_max_age`" setting_group: SETTING_GROUP_COMPLETED }
+  columns { name: "completed_max_bytes" type: "UINT64" description: "The setting `completed_max_bytes`, in bytes" setting_group: SETTING_GROUP_COMPLETED byte_size: true }
 }
 views {
   name: "queue_stats"
@@ -245,7 +245,7 @@ views {
   columns { name: "retry_waiting_count" type: "UINT64" description: "The number of the events that wait for a redelivery (`'RETRY_WAITING'`)" }
   columns { name: "deferred_count" type: "UINT64" description: "The number of the events that a `DEFER` made wait (`'DEFERRED'`)" }
   columns { name: "size_bytes" type: "UINT64" description: "The size of the events that it holds, in bytes" }
-  columns { name: "utilization_pct" type: "FLOAT64" nullable: true description: "The use relative to `max_size` (0 to 100), on the shard that is closest to the limit. `NULL` when there is no limit" }
+  columns { name: "utilization_pct" type: "FLOAT64" nullable: true description: "The use relative to `max_bytes` (0 to 100), on the shard that is closest to the limit. `NULL` when there is no limit" }
   columns { name: "oldest_pending_age" type: "INTERVAL" nullable: true description: "How long the oldest event that waits for a delivery has waited. `NULL` when no event waits" }
   columns { name: "blocked_ordering_key_count" type: "UINT64" description: "The number of the ordering keys that are stopped until the event before is settled" }
   columns { name: "scheduled_event_count" type: "UINT64" description: "The number of the scheduled events that it holds and that are not visible" }
@@ -253,7 +253,7 @@ views {
   columns { name: "dead_letter_count" type: "UINT64" description: "The number of the events in the DLQ now" }
   columns { name: "dead_letter_size_bytes" type: "UINT64" description: "The size of the DLQ now, in bytes" }
   columns { name: "dead_letter_held_bytes" type: "UINT64" description: "The bytes that the limits of the DLQ count now: the size of the DLQ, in bytes" }
-  columns { name: "dead_letter_dropped_count" type: "UINT64" description: "The total number of the events that `dead_letter_max_age`, `dead_letter_max_size_per_tenant`, or `dead_letter_max_size` removed from the DLQ" }
+  columns { name: "dead_letter_dropped_count" type: "UINT64" description: "The total number of the events that `dead_letter_max_age`, `dead_letter_max_bytes_per_tenant`, or `dead_letter_max_bytes` removed from the DLQ" }
   columns { name: "completed_count" type: "UINT64" description: "The number of the completed-event records kept now" }
   columns { name: "completed_size_bytes" type: "UINT64" description: "The size of the completed-event records kept now, in bytes" }
 }
@@ -269,7 +269,7 @@ views {
   columns { name: "retry_waiting_count" type: "UINT64" description: "The number of the events that wait for a redelivery (`'RETRY_WAITING'`)" }
   columns { name: "deferred_count" type: "UINT64" description: "The number of the events that a `DEFER` made wait (`'DEFERRED'`)" }
   columns { name: "size_bytes" type: "UINT64" description: "The size of the events of the tenant that it holds, in bytes" }
-  columns { name: "utilization_pct" type: "FLOAT64" nullable: true description: "The use relative to `max_size_per_tenant` (0 to 100). `NULL` when there is no limit" }
+  columns { name: "utilization_pct" type: "FLOAT64" nullable: true description: "The use relative to `max_bytes_per_tenant` (0 to 100). `NULL` when there is no limit" }
   columns { name: "oldest_pending_age" type: "INTERVAL" nullable: true description: "How long the oldest event that waits for a delivery has waited. `NULL` when no event waits" }
   columns { name: "blocked_ordering_key_count" type: "UINT64" description: "The number of the ordering keys that are stopped until the event before is settled" }
   columns { name: "scheduled_event_count" type: "UINT64" description: "The number of the scheduled events that it holds and that are not visible" }
@@ -286,18 +286,18 @@ views {
   columns { name: "consumer_name" type: "STRING" description: "The name of the Consumer" }
   columns { name: "stream_schema" type: "STRING" description: "The namespace of the Stream that it reads" }
   columns { name: "stream_name" type: "STRING" description: "The name of the Stream that it reads" }
-  columns { name: "max_inflight_per_tenant" type: "UINT64" nullable: true description: "The setting `max_inflight_per_tenant`. `NULL` for a Consumer of a Stream without `TENANT KEY`" }
-  columns { name: "max_inflight" type: "UINT64" nullable: true description: "The setting `max_inflight`. `NULL` for a Consumer of a Stream with `TENANT KEY`" }
-  columns { name: "ack_wait" type: "INTERVAL" description: "The setting `ack_wait`" }
-  columns { name: "max_deliver" type: "UINT64" description: "The setting `max_deliver`" }
-  columns { name: "max_defer" type: "UINT64" description: "The setting `max_defer`" }
-  columns { name: "retry_delay_min" type: "INTERVAL" description: "The setting `retry_delay_min`" }
-  columns { name: "retry_delay_max" type: "INTERVAL" description: "The setting `retry_delay_max`" }
-  columns { name: "dead_letter_max_age" type: "INTERVAL" nullable: true description: "The setting `dead_letter_max_age`. `NULL` when there is no limit" }
-  columns { name: "dead_letter_max_size_bytes" type: "UINT64" nullable: true description: "The setting `dead_letter_max_size`, in bytes. `NULL` when there is no limit" }
-  columns { name: "dead_letter_max_size_per_tenant_bytes" type: "UINT64" nullable: true description: "The setting `dead_letter_max_size_per_tenant`, in bytes. `NULL` when there is no limit" }
-  columns { name: "completed_max_age" type: "INTERVAL" description: "The setting `completed_max_age`" }
-  columns { name: "completed_max_size_bytes" type: "UINT64" description: "The setting `completed_max_size`, in bytes" }
+  columns { name: "max_delivering_per_tenant" type: "UINT64" nullable: true description: "The setting `max_delivering_per_tenant`: the maximum unsettled events per tenant across `INFLIGHT`, `RETRY_WAITING`, and `DEFERRED`. `NULL` for a Consumer of a Stream without `TENANT KEY`" setting_group: SETTING_GROUP_DELIVERY }
+  columns { name: "max_delivering" type: "UINT64" nullable: true description: "The setting `max_delivering`: the maximum unsettled events across `INFLIGHT`, `RETRY_WAITING`, and `DEFERRED`. `NULL` for a Consumer of a Stream with `TENANT KEY`" setting_group: SETTING_GROUP_DELIVERY }
+  columns { name: "ack_wait" type: "INTERVAL" description: "The setting `ack_wait`" setting_group: SETTING_GROUP_DELIVERY }
+  columns { name: "max_deliver" type: "UINT64" description: "The setting `max_deliver`" setting_group: SETTING_GROUP_RETRY }
+  columns { name: "max_defer" type: "UINT64" description: "The setting `max_defer`" setting_group: SETTING_GROUP_RETRY }
+  columns { name: "retry_delay_min" type: "INTERVAL" description: "The setting `retry_delay_min`" setting_group: SETTING_GROUP_RETRY }
+  columns { name: "retry_delay_max" type: "INTERVAL" description: "The setting `retry_delay_max`" setting_group: SETTING_GROUP_RETRY }
+  columns { name: "dead_letter_max_age" type: "INTERVAL" nullable: true description: "The setting `dead_letter_max_age`. `NULL` when there is no limit" setting_group: SETTING_GROUP_DEAD_LETTER }
+  columns { name: "dead_letter_max_bytes" type: "UINT64" nullable: true description: "The setting `dead_letter_max_bytes`, in bytes. `NULL` when there is no limit" setting_group: SETTING_GROUP_DEAD_LETTER byte_size: true }
+  columns { name: "dead_letter_max_bytes_per_tenant" type: "UINT64" nullable: true description: "The setting `dead_letter_max_bytes_per_tenant`, in bytes. `NULL` when there is no limit" setting_group: SETTING_GROUP_DEAD_LETTER byte_size: true }
+  columns { name: "completed_max_age" type: "INTERVAL" description: "The setting `completed_max_age`" setting_group: SETTING_GROUP_COMPLETED }
+  columns { name: "completed_max_bytes" type: "UINT64" description: "The setting `completed_max_bytes`, in bytes" setting_group: SETTING_GROUP_COMPLETED byte_size: true }
 }
 views {
   name: "consumer_stats"
@@ -319,7 +319,7 @@ views {
   columns { name: "dead_letter_count" type: "UINT64" description: "The number of the events in the DLQ now" }
   columns { name: "dead_letter_size_bytes" type: "UINT64" description: "The size of the DLQ now, in bytes" }
   columns { name: "dead_letter_held_bytes" type: "UINT64" description: "The bytes that the limits of the DLQ count now: the size of the DLQ, and of the events that `REDRIVE` moved back and that are not settled, in bytes" }
-  columns { name: "dead_letter_dropped_count" type: "UINT64" description: "The total number of the events that `dead_letter_max_age`, `dead_letter_max_size_per_tenant`, or `dead_letter_max_size` removed from the DLQ" }
+  columns { name: "dead_letter_dropped_count" type: "UINT64" description: "The total number of the events that `dead_letter_max_age`, `dead_letter_max_bytes_per_tenant`, or `dead_letter_max_bytes` removed from the DLQ" }
   columns { name: "completed_count" type: "UINT64" description: "The number of the completed-event records kept now" }
   columns { name: "completed_size_bytes" type: "UINT64" description: "The size of the completed-event records kept now, in bytes" }
 }
@@ -361,19 +361,19 @@ views {
   name: "schedules"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
   columns { name: "schedule_name" type: "STRING" description: "The name of the Schedule" }
-  columns { name: "cron" type: "STRING" description: "The setting `cron`" }
-  columns { name: "time_zone" type: "STRING" description: "The setting `time_zone`" }
-  columns { name: "max_size_bytes" type: "UINT64" description: "The setting `max_size`, in bytes" }
-  columns { name: "max_inflight" type: "UINT64" description: "The setting `max_inflight`" }
-  columns { name: "ack_wait" type: "INTERVAL" description: "The setting `ack_wait`" }
-  columns { name: "max_deliver" type: "UINT64" description: "The setting `max_deliver`" }
-  columns { name: "max_defer" type: "UINT64" description: "The setting `max_defer`" }
-  columns { name: "retry_delay_min" type: "INTERVAL" description: "The setting `retry_delay_min`" }
-  columns { name: "retry_delay_max" type: "INTERVAL" description: "The setting `retry_delay_max`" }
-  columns { name: "dead_letter_max_age" type: "INTERVAL" nullable: true description: "The setting `dead_letter_max_age`. `NULL` when there is no limit" }
-  columns { name: "dead_letter_max_size_bytes" type: "UINT64" nullable: true description: "The setting `dead_letter_max_size`, in bytes. `NULL` when there is no limit" }
-  columns { name: "completed_max_age" type: "INTERVAL" description: "The setting `completed_max_age`" }
-  columns { name: "completed_max_size_bytes" type: "UINT64" description: "The setting `completed_max_size`, in bytes" }
+  columns { name: "cron" type: "STRING" description: "The setting `cron`" setting_group: SETTING_GROUP_FIRING }
+  columns { name: "time_zone" type: "STRING" description: "The setting `time_zone`" setting_group: SETTING_GROUP_FIRING }
+  columns { name: "max_bytes" type: "UINT64" description: "The setting `max_bytes`, in bytes" setting_group: SETTING_GROUP_CAPACITY byte_size: true }
+  columns { name: "max_delivering" type: "UINT64" description: "The setting `max_delivering`: the maximum unsettled ticks across `INFLIGHT`, `RETRY_WAITING`, and `DEFERRED`" setting_group: SETTING_GROUP_DELIVERY }
+  columns { name: "ack_wait" type: "INTERVAL" description: "The setting `ack_wait`" setting_group: SETTING_GROUP_DELIVERY }
+  columns { name: "max_deliver" type: "UINT64" description: "The setting `max_deliver`" setting_group: SETTING_GROUP_RETRY }
+  columns { name: "max_defer" type: "UINT64" description: "The setting `max_defer`" setting_group: SETTING_GROUP_RETRY }
+  columns { name: "retry_delay_min" type: "INTERVAL" description: "The setting `retry_delay_min`" setting_group: SETTING_GROUP_RETRY }
+  columns { name: "retry_delay_max" type: "INTERVAL" description: "The setting `retry_delay_max`" setting_group: SETTING_GROUP_RETRY }
+  columns { name: "dead_letter_max_age" type: "INTERVAL" nullable: true description: "The setting `dead_letter_max_age`. `NULL` when there is no limit" setting_group: SETTING_GROUP_DEAD_LETTER }
+  columns { name: "dead_letter_max_bytes" type: "UINT64" nullable: true description: "The setting `dead_letter_max_bytes`, in bytes. `NULL` when there is no limit" setting_group: SETTING_GROUP_DEAD_LETTER byte_size: true }
+  columns { name: "completed_max_age" type: "INTERVAL" description: "The setting `completed_max_age`" setting_group: SETTING_GROUP_COMPLETED }
+  columns { name: "completed_max_bytes" type: "UINT64" description: "The setting `completed_max_bytes`, in bytes" setting_group: SETTING_GROUP_COMPLETED byte_size: true }
 }
 views {
   name: "schedule_stats"
@@ -393,11 +393,11 @@ views {
   columns { name: "retry_waiting_count" type: "UINT64" description: "The number of the ticks that wait for a redelivery (`'RETRY_WAITING'`)" }
   columns { name: "deferred_count" type: "UINT64" description: "The number of the ticks that a `DEFER` made wait (`'DEFERRED'`)" }
   columns { name: "size_bytes" type: "UINT64" description: "The size of the ticks that are not settled, in bytes" }
-  columns { name: "utilization_pct" type: "FLOAT64" description: "The use relative to `max_size` (0 to 100)" }
+  columns { name: "utilization_pct" type: "FLOAT64" description: "The use relative to `max_bytes` (0 to 100)" }
   columns { name: "oldest_pending_age" type: "INTERVAL" nullable: true description: "How long the oldest tick that waits for a delivery has waited. `NULL` when no tick waits" }
   columns { name: "dead_letter_count" type: "UINT64" description: "The number of the ticks in the DLQ now" }
   columns { name: "dead_letter_size_bytes" type: "UINT64" description: "The size of the DLQ now, in bytes" }
-  columns { name: "dead_letter_dropped_count" type: "UINT64" description: "The total number of the ticks that `dead_letter_max_age` or `dead_letter_max_size` removed from the DLQ" }
+  columns { name: "dead_letter_dropped_count" type: "UINT64" description: "The total number of the ticks that `dead_letter_max_age` or `dead_letter_max_bytes` removed from the DLQ" }
   columns { name: "completed_count" type: "UINT64" description: "The number of the completed-event records kept now" }
   columns { name: "completed_size_bytes" type: "UINT64" description: "The size of the completed-event records kept now, in bytes" }
 }
@@ -500,23 +500,23 @@ views {
 views {
   name: "tokens"
   columns { name: "name" type: "STRING" description: "The name of the token" }
-  columns { name: "role_name" type: "STRING" description: "The role that it is bound to" }
-  columns { name: "sha256" type: "STRING" description: "The SHA-256 digest of the token value, in 64 lowercase hex digits" }
+  columns { name: "role" type: "STRING" description: "The role that it is bound to" setting_group: SETTING_GROUP_RETENTION }
+  columns { name: "sha256" type: "STRING" description: "The SHA-256 digest of the token value, in 64 lowercase hex digits" setting_group: SETTING_GROUP_RETENTION }
   columns { name: "created_at" type: "TIMESTAMP" description: "The time at which it was created" }
-  columns { name: "expires_at" type: "TIMESTAMP" nullable: true description: "The time at which it expires" }
+  columns { name: "expires_at" type: "TIMESTAMP" nullable: true description: "The time at which it expires" setting_group: SETTING_GROUP_RETENTION }
   columns { name: "last_used_at" type: "TIMESTAMP" nullable: true description: "The time at which it was last used" }
 }
 views {
   name: "token_issuers"
   columns { name: "name" type: "STRING" description: "The name of the issuer" }
   columns { name: "issuer" type: "STRING" description: "The value of the claim `iss` that the server checks" }
-  columns { name: "jwks_url" type: "STRING" description: "The URL from which the server fetches the public keys (JWKS)" }
-  columns { name: "audience" type: "STRING" description: "The value of the claim `aud` that the server checks" }
-  columns { name: "subject" type: "STRING" nullable: true description: "The exact `sub` claim required when set. `NULL` when any non-empty `sub` is accepted" }
-  columns { name: "roles" type: "Array" element: "STRING" description: "The allowlist of roles that this issuer may grant" }
-  columns { name: "role_claim" type: "STRING" nullable: true description: "The top-level claim intersected with `roles`. `NULL` when all `roles` are granted" }
-  columns { name: "tenant_type" type: "STRING" nullable: true description: "The tenant type that tokens from this issuer are bound to, as `<schema>.<type>`. `NULL` when unbound" }
-  columns { name: "tenant_claim" type: "STRING" nullable: true description: "The top-level claim holding the tenant ID. `NULL` when unbound" }
+  columns { name: "jwks_url" type: "STRING" description: "The URL from which the server fetches the public keys (JWKS)" setting_group: SETTING_GROUP_RETENTION }
+  columns { name: "audience" type: "STRING" description: "The value of the claim `aud` that the server checks" setting_group: SETTING_GROUP_RETENTION }
+  columns { name: "subject" type: "STRING" nullable: true description: "The exact `sub` claim required when set. `NULL` when any non-empty `sub` is accepted" setting_group: SETTING_GROUP_RETENTION }
+  columns { name: "roles" type: "Array" element: "STRING" description: "The allowlist of roles that this issuer may grant" setting_group: SETTING_GROUP_RETENTION }
+  columns { name: "role_claim" type: "STRING" nullable: true description: "The top-level claim intersected with `roles`. `NULL` when all `roles` are granted" setting_group: SETTING_GROUP_RETENTION }
+  columns { name: "tenant_type" type: "STRING" nullable: true description: "The tenant type that tokens from this issuer are bound to, as `<schema>.<type>`. `NULL` when unbound" setting_group: SETTING_GROUP_RETENTION }
+  columns { name: "tenant_claim" type: "STRING" nullable: true description: "The top-level claim holding the tenant ID. `NULL` when unbound" setting_group: SETTING_GROUP_RETENTION }
 }
 views {
   name: "token_issuer_stats"
@@ -606,3 +606,23 @@ retired: "streams.cron_blocked_reason"
 retired: "streams.cron_last_scheduled_at"
 retired: "streams.cron_skipped_count"
 retired: "statement_stats.total_count"
+retired: "tables.ttl_expr"
+retired: "streams.max_size_bytes"
+retired: "streams.max_size_per_tenant_bytes"
+retired: "queues.max_size_bytes"
+retired: "queues.max_size_per_tenant_bytes"
+retired: "queues.max_inflight_per_tenant"
+retired: "queues.max_inflight"
+retired: "queues.dead_letter_max_size_bytes"
+retired: "queues.dead_letter_max_size_per_tenant_bytes"
+retired: "queues.completed_max_size_bytes"
+retired: "consumers.max_inflight_per_tenant"
+retired: "consumers.max_inflight"
+retired: "consumers.dead_letter_max_size_bytes"
+retired: "consumers.dead_letter_max_size_per_tenant_bytes"
+retired: "consumers.completed_max_size_bytes"
+retired: "schedules.max_size_bytes"
+retired: "schedules.max_inflight"
+retired: "schedules.dead_letter_max_size_bytes"
+retired: "schedules.completed_max_size_bytes"
+retired: "tokens.role_name"

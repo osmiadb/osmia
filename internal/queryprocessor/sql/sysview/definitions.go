@@ -189,10 +189,10 @@ func readTables(c *Context, yield func(row systemviews.TablesRow[types.Value]) e
 			Scope:           types.StringValue(scopeName(t)),
 			TenantType:      types.Null(),
 			TenantKeyColumn: types.Null(),
-			TtlExpr:         types.Null(),
+			Ttl:             types.Null(),
 		}
 		if spec, ok := t.RowTTL.Get(); ok {
-			row.TtlExpr = types.StringValue(spec.Expr.SQL)
+			row.Ttl = types.StringValue(spec.Expr.SQL)
 		}
 		if t.HasTenant() {
 			col, typeName, err := tenantKey(t)

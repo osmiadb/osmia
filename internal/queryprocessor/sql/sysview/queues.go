@@ -68,31 +68,31 @@ func readQueues(c *Context, yield func(row systemviews.QueuesRow[types.Value]) e
 			return err
 		}
 		row := systemviews.QueuesRow[types.Value]{
-			SchemaName:                      types.StringValue(schema),
-			QueueName:                       types.StringValue(name),
-			Scope:                           scope,
-			TenantType:                      tenantType,
-			TenantKeyColumn:                 tenantColumn,
-			MaxSizeBytes:                    types.Null(),
-			MaxSizePerTenantBytes:           types.Null(),
-			MaxInflightPerTenant:            v.MaxInflightPerTenant,
-			MaxInflight:                     v.MaxInflight,
-			AckWait:                         v.AckWait,
-			MaxDeliver:                      v.MaxDeliver,
-			MaxDefer:                        v.MaxDefer,
-			RetryDelayMin:                   v.RetryDelayMin,
-			RetryDelayMax:                   v.RetryDelayMax,
-			DeadLetterMaxAge:                v.DeadLetterMaxAge,
-			DeadLetterMaxSizeBytes:          v.DeadLetterMaxSize,
-			DeadLetterMaxSizePerTenantBytes: v.DeadLetterMaxSizePerTenant,
-			CompletedMaxAge:                 completedMaxAge,
-			CompletedMaxSizeBytes:           types.Uint64Value(q.EffectiveCompletedMaxSize()),
+			SchemaName:                  types.StringValue(schema),
+			QueueName:                   types.StringValue(name),
+			Scope:                       scope,
+			TenantType:                  tenantType,
+			TenantKeyColumn:             tenantColumn,
+			MaxBytes:                    types.Null(),
+			MaxBytesPerTenant:           types.Null(),
+			MaxDeliveringPerTenant:      v.MaxInflightPerTenant,
+			MaxDelivering:               v.MaxInflight,
+			AckWait:                     v.AckWait,
+			MaxDeliver:                  v.MaxDeliver,
+			MaxDefer:                    v.MaxDefer,
+			RetryDelayMin:               v.RetryDelayMin,
+			RetryDelayMax:               v.RetryDelayMax,
+			DeadLetterMaxAge:            v.DeadLetterMaxAge,
+			DeadLetterMaxBytes:          v.DeadLetterMaxSize,
+			DeadLetterMaxBytesPerTenant: v.DeadLetterMaxSizePerTenant,
+			CompletedMaxAge:             completedMaxAge,
+			CompletedMaxBytes:           types.Uint64Value(q.EffectiveCompletedMaxSize()),
 		}
 		if size, has := q.MaxSize.Get(); has {
-			row.MaxSizeBytes = types.Uint64Value(size)
+			row.MaxBytes = types.Uint64Value(size)
 		}
 		if size, has := q.MaxSizePerTenant.Get(); has {
-			row.MaxSizePerTenantBytes = types.Uint64Value(size)
+			row.MaxBytesPerTenant = types.Uint64Value(size)
 		}
 		return yield(row)
 	})

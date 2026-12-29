@@ -992,7 +992,7 @@ func TestRunPagedChecksTheContextBeforeEachPage(t *testing.T) {
 		pager: func(bool, bool) (pagerAction, error) { return pagerQuit, errors.New("the pager is not asked") },
 	}
 	var tokens []string
-	err := s.runPaged(ctx, "", func(token string, _ bool) (pageResult, error) {
+	err := s.runPaged(ctx, nil, "", func(token string, _ bool) (pageResult, error) {
 		tokens = append(tokens, token)
 		switch len(tokens) {
 		case 3:

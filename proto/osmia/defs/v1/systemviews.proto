@@ -42,6 +42,29 @@ message StatementRows {
   repeated Column columns = 2;
 }
 
+// SettingGroup classifies a setting column of a system definition view and
+// fixes the monotonic group order of setting columns within each view.
+enum SettingGroup {
+  // Not a setting column.
+  SETTING_GROUP_UNSPECIFIED = 0;
+  // Rate-limiting settings.
+  SETTING_GROUP_RATE = 1;
+  // Retention and authentication-binding settings.
+  SETTING_GROUP_RETENTION = 2;
+  // Schedule firing settings.
+  SETTING_GROUP_FIRING = 3;
+  // Buffer capacity and age-eviction settings.
+  SETTING_GROUP_CAPACITY = 4;
+  // Delivery concurrency and lease settings.
+  SETTING_GROUP_DELIVERY = 5;
+  // Retry and defer settings.
+  SETTING_GROUP_RETRY = 6;
+  // Dead-letter queue retention settings.
+  SETTING_GROUP_DEAD_LETTER = 7;
+  // Completed-event retention settings.
+  SETTING_GROUP_COMPLETED = 8;
+}
+
 // Column is one column of a view or of the rows of a statement.
 message Column {
   // The name of the column, in lower case, such as "schema_name".
@@ -57,4 +80,10 @@ message Column {
   bool nullable = 4;
   // What a value of the column is.
   string description = 5;
+  // The setting group of a definition-view setting column, or
+  // SETTING_GROUP_UNSPECIFIED for non-setting columns and statement rows.
+  SettingGroup setting_group = 6;
+  // Whether a UINT64 setting column holds a byte count formatted in exact
+  // binary units in table output.
+  bool byte_size = 7;
 }

@@ -671,7 +671,7 @@ func TestAnIdleInteractiveTransactionGetsSnapshotExpiredPastTheLimit(t *testing.
 		s, control := startControlledIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
-		advance := stopClock(t, c.configuration, cl, control)
+		advance := stopAndFreezeClock(t, c.configuration, cl, control)
 		expired := failure{connect.CodeResourceExhausted, "SNAPSHOT_EXPIRED", map[string]string{}}
 
 		holdAlive := snapshotHoldMax

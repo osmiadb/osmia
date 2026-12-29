@@ -37,19 +37,13 @@ const clockStart = "2100-01-01T00:00:00Z"
 const snapshotHoldMax = 5 * time.Minute
 
 // stopClock stops the clock of the server at clockStart through the
-// control connection (and freezes the virtual clock on --in-memory so M stands
-// too), and returns the function that moves the clock of the server forward
-// by d: the virtual clock on --in-memory, through cl, and the clock of the
-// operating system on a disk.
+// control connection, and returns the function that moves the clock of the
+// server forward by d: the virtual clock on --in-memory, through cl, and the
+// clock of the operating system on a disk. On --in-memory, the virtual clock
+// still follows later moves of the clock of the operating system.
 func stopClock(t *testing.T, cf configuration, cl *client, control func(string)) func(d time.Duration) {
 	t.Helper()
 	control(`{"op":"clock","name":"` + faultOSClock + `","set":"` + clockStart + `"}`)
-	if cf == configInMemory {
-		res, err := cl.test.FreezeClock(t.Context(), &osmiav1.FreezeClockRequest{})
-		if o := outcomeOf(t, "FreezeClock", res, err); o.code != 0 {
-			t.Fatalf("FreezeClock = %v, want a response", o)
-		}
-	}
 	return func(d time.Duration) {
 		t.Helper()
 		if cf != configInMemory {
@@ -65,6 +59,21 @@ func stopClock(t *testing.T, cf configuration, cl *client, control func(string))
 	}
 }
 
+// stopAndFreezeClock is stopClock for a test that asserts the age of a
+// snapshot or the limit of its hold exactly. On --in-memory, it also freezes
+// the virtual clock, so the age moves only by the returned function.
+func stopAndFreezeClock(t *testing.T, cf configuration, cl *client, control func(string)) func(d time.Duration) {
+	t.Helper()
+	advance := stopClock(t, cf, cl, control)
+	if cf == configInMemory {
+		res, err := cl.test.FreezeClock(t.Context(), &osmiav1.FreezeClockRequest{})
+		if o := outcomeOf(t, "FreezeClock", res, err); o.code != 0 {
+			t.Fatalf("FreezeClock = %v, want a response", o)
+		}
+	}
+	return advance
+}
+
 // A batch that holds its snapshot for the limit commits. One that holds it
 // 1 ns longer fails with SNAPSHOT_EXPIRED, writes nothing, and does not run
 // again. Each batch waits at the hold point while the clock moves.
@@ -78,7 +87,7 @@ func TestABatchThatHoldsItsSnapshotPastTheLimitGetsSnapshotExpired(t *testing.T)
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
-			advance := stopClock(t, c.configuration, cl, control)
+			advance := stopAndFreezeClock(t, c.configuration, cl, control)
 			holdAlive := snapshotHoldMax
 			if c.configuration != configInMemory {
 				holdAlive = 290 * time.Second
@@ -120,7 +129,7 @@ func TestTheMetricOfTheOldestSnapshotShowsItsAge(t *testing.T) {
 			if age := gauge(t, s, name); age != 0 {
 				t.Fatalf("with no live snapshot, %s = %v, want 0", name, age)
 			}
-			advance := stopClock(t, c.configuration, cl, control)
+			advance := stopAndFreezeClock(t, c.configuration, cl, control)
 			checkAge := func(label string, got float64, adv time.Duration) {
 				t.Helper()
 				want := adv.Seconds()
@@ -357,7 +366,7 @@ func TestAQueryThatHoldsItsSnapshotPastTheLimitGetsSnapshotExpiredAfterItsRows(t
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			fillBig(t, cl)
-			advance := stopClock(t, c.configuration, cl, control)
+			advance := stopAndFreezeClock(t, c.configuration, cl, control)
 			slow := newSmallBufferClient(t, s, c.entryPoint)
 
 			q := startBigQuery(t, slow, "SELECT * FROM t")

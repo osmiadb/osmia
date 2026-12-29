@@ -12,6 +12,7 @@ import (
 	"time"
 
 	clidefs "github.com/osmiadb/osmia/internal/gen/defs/cli"
+	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -331,7 +332,7 @@ func writeAuthSyncOutput(w io.Writer, format string, out authSyncOutput) error {
 		_, err = w.Write(b)
 		return err
 	}
-	t := &tableWriter{w: w}
+	t := newTableWriter(w, systemviews.IsByteSizeSetting)
 	cols := []*osmiav1.Column{
 		{Name: "kind", Type: "STRING"},
 		{Name: "action", Type: "STRING"},

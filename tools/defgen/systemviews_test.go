@@ -256,6 +256,22 @@ func TestRejectsABrokenListOfSystemViews(t *testing.T) {
 			want: "setting column max_bytes disagrees between system.streams (UINT64, SETTING_GROUP_CAPACITY, byte_size=true) and system.schedules (INT64, SETTING_GROUP_CAPACITY, byte_size=false)",
 		},
 		{
+			name: "shared non-auth Array setting column disagrees on element type",
+			edit: func(t *testing.T, dir string) {
+				replace(t, dir, systemViewsPath,
+					`  columns { name: "on_full" type: "STRING" description: "`+"`'REJECT'` or `'DROP_OLDEST'`"+`" setting_group: SETTING_GROUP_CAPACITY }`,
+					`  columns { name: "on_full" type: "STRING" description: "`+"`'REJECT'` or `'DROP_OLDEST'`"+`" setting_group: SETTING_GROUP_CAPACITY }`+"\n"+
+						`  columns { name: "allowed_tags" type: "Array" element: "STRING" description: "Allowed tags" setting_group: SETTING_GROUP_CAPACITY }`)
+				replace(t, dir, systemViewsPath,
+					`  columns { name: "max_bytes_per_tenant" type: "UINT64" nullable: true description: "The setting `+"`max_bytes_per_tenant`"+`, in bytes. `+"`NULL`"+` when there is no limit" setting_group: SETTING_GROUP_CAPACITY byte_size: true }`+"\n"+
+						`  columns { name: "max_delivering_per_tenant"`,
+					`  columns { name: "max_bytes_per_tenant" type: "UINT64" nullable: true description: "The setting `+"`max_bytes_per_tenant`"+`, in bytes. `+"`NULL`"+` when there is no limit" setting_group: SETTING_GROUP_CAPACITY byte_size: true }`+"\n"+
+						`  columns { name: "allowed_tags" type: "Array" element: "INT64" description: "Allowed tags" setting_group: SETTING_GROUP_CAPACITY }`+"\n"+
+						`  columns { name: "max_delivering_per_tenant"`)
+			},
+			want: "setting column allowed_tags disagrees between system.streams (Array(STRING), SETTING_GROUP_CAPACITY, byte_size=false) and system.queues (Array(INT64), SETTING_GROUP_CAPACITY, byte_size=false)",
+		},
+		{
 			name: "shared setting column between auth and non-auth disagrees on setting_group",
 			edit: edit(systemViewsPath,
 				`  columns { name: "role" type: "STRING" description: "The role that it is bound to" setting_group: SETTING_GROUP_RETENTION }`,

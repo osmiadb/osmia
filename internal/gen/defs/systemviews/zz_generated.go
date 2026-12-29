@@ -13,6 +13,14 @@
 // one field for each column. A reader passes its rows as values of that
 // type, so a column that the list renames or removes does not compile, and
 // Values puts the values in the order of the columns.
+//
+// Each view with setting columns also has a settings type, such as
+// TablesSettings, with one field for each setting column. The linter
+// exhaustruct fails on a literal of it that does not set every field.
+//
+// Each setting column name has one SettingGroup across all views, including
+// tokens and token_issuers. tools/defgen enforces this rule, so
+// SettingGroupByName takes a column name without a view.
 package systemviews
 
 import (

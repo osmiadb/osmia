@@ -46,7 +46,7 @@ func newResultWriter(format string, w io.Writer) resultWriter {
 	if format == formatJSON {
 		return &jsonWriter{w: w}
 	}
-	return &tableWriter{w: w}
+	return newTableWriter(w, systemviews.IsByteSizeSetting)
 }
 
 // column is a column of a result: its name and its type.
@@ -446,6 +446,13 @@ type tableWriter struct {
 	lookupByteSize func(systemviews.View, string) bool
 }
 
+func newTableWriter(w io.Writer, lookupByteSize func(systemviews.View, string) bool) *tableWriter {
+	return &tableWriter{
+		w:              w,
+		lookupByteSize: lookupByteSize,
+	}
+}
+
 func (t *tableWriter) columns(cols []*osmiav1.Column) error {
 	return t.setColumns(cols, nil)
 }
@@ -464,11 +471,7 @@ func (t *tableWriter) setColumns(cols []*osmiav1.Column, stmt syntax.Statement) 
 		t.cols[i] = c.name
 	}
 	if stmt != nil {
-		lookup := t.lookupByteSize
-		if lookup == nil {
-			lookup = systemviews.IsByteSizeSetting
-		}
-		t.byteSize = classifyByteSizeColumns(stmt, cols, lookup)
+		t.byteSize = classifyByteSizeColumns(stmt, cols, t.lookupByteSize)
 	} else {
 		t.byteSize = nil
 	}

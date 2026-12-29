@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	clidefs "github.com/osmiadb/osmia/internal/gen/defs/cli"
+	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 )
 
@@ -98,7 +99,7 @@ func writeKeys(w io.Writer, format string, cols, values []string) error {
 		_, err := io.WriteString(w, b.String())
 		return err
 	}
-	t := &tableWriter{w: w}
+	t := newTableWriter(w, systemviews.IsByteSizeSetting)
 	columns := make([]*osmiav1.Column, len(cols))
 	row := make([]*osmiav1.Value, len(cols))
 	for i, c := range cols {

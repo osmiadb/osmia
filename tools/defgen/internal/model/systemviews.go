@@ -157,14 +157,18 @@ func (c *ColumnDef) ByteSize() bool { return c.byteSize }
 
 // TypeName returns the column type as SQL writes it.
 func (c *ColumnDef) TypeName() string {
-	name := c.typ.name
-	if c.element != nil {
-		name += "(" + c.element.name + ")"
-	}
+	name := c.nonNullType()
 	if c.nullable {
 		name = "Nullable(" + name + ")"
 	}
 	return name
+}
+
+func (c *ColumnDef) nonNullType() string {
+	if c.element != nil {
+		return c.typ.name + "(" + c.element.name + ")"
+	}
+	return c.typ.name
 }
 
 type systemViewSchema struct {
@@ -443,7 +447,7 @@ func (l *SystemViewList) checkSettingColumns() error {
 			if c.settingGroup.IsNone() {
 				continue
 			}
-			sig := settingSig{view: v.name, typ: c.typ.name, group: c.settingGroup, byteSize: c.byteSize}
+			sig := settingSig{view: v.name, typ: c.nonNullType(), group: c.settingGroup, byteSize: c.byteSize}
 			if prev, ok := groupSeen[c.name]; ok && prev.group.number != sig.group.number {
 				return fmt.Errorf("setting column %s has setting_group %s in system.%s and %s in system.%s; shared setting column names must share one setting_group", c.name, prev.group.name, prev.view, sig.group.name, sig.view)
 			}
@@ -452,7 +456,7 @@ func (l *SystemViewList) checkSettingColumns() error {
 				continue
 			}
 			if prev, ok := schemaSeen[c.name]; ok {
-				if prev.typ != sig.typ || prev.group.number != sig.group.number || prev.byteSize != sig.byteSize {
+				if prev.typ != sig.typ || prev.byteSize != sig.byteSize {
 					return fmt.Errorf("setting column %s disagrees between system.%s (%s, %s, byte_size=%t) and system.%s (%s, %s, byte_size=%t); shared setting columns must have identical type, setting_group, and byte_size",
 						c.name, prev.view, prev.typ, prev.group.name, prev.byteSize, sig.view, sig.typ, sig.group.name, sig.byteSize)
 				}

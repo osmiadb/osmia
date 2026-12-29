@@ -491,7 +491,7 @@ func TestTableFormatsDirectByteSizeSettingsAndKeepsOthersRaw(t *testing.T) {
 
 	// Plain columns() resets any prior byte_size classification.
 	var b strings.Builder
-	tw := &tableWriter{w: &b}
+	tw := newTableWriter(&b, systemviews.IsByteSizeSetting)
 	if err := tw.queryColumns(parse(t, "SELECT max_bytes FROM system.streams"), []*osmiav1.Column{{Name: "max_bytes", Type: "Nullable(UINT64)"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -526,13 +526,10 @@ func TestByteSizeClassificationIsOColumnsNotORows(t *testing.T) {
 	workmeter.Check(t, "IsByteSizeSetting lookups", workmeter.Sizes{Small: 10, Large: 1000}, workmeter.Flat{}, func(n int) uint64 {
 		var lookups uint64
 		var b strings.Builder
-		tw := &tableWriter{
-			w: &b,
-			lookupByteSize: func(v systemviews.View, col string) bool {
-				lookups++
-				return systemviews.IsByteSizeSetting(v, col)
-			},
-		}
+		tw := newTableWriter(&b, func(v systemviews.View, col string) bool {
+			lookups++
+			return systemviews.IsByteSizeSetting(v, col)
+		})
 		if err := tw.queryColumns(parsed.Statement, cols); err != nil {
 			t.Fatal(err)
 		}

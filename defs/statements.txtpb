@@ -65,10 +65,6 @@ classes {
   name: "tx_control"
   title: "Transaction control"
 }
-classes {
-  name: "lease_control"
-  title: "Lease extension"
-}
 statements {
   name: "SELECT"
   class: "query"
@@ -474,13 +470,10 @@ statements {
   class: "tx_control"
   result {}
 }
-statements {
-  name: "EXTEND ON"
-  class: "lease_control"
-  result {}
-}
 retired: "CREATE INDEX"
 retired: "ALTER INDEX"
 retired: "DROP INDEX"
 retired: "CREATE APPEND ONLY TABLE"
 retired: "REDRIVE CONSUMER"
+retired: "lease_control"
+retired: "EXTEND ON"

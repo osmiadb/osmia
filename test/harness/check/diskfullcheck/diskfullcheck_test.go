@@ -78,37 +78,6 @@ func TestCheckOpsDetectsUnexpectedAndBypassedDiskFull(t *testing.T) {
 	}
 }
 
-func TestExtendOnIsClassifiedAsExemptWrite(t *testing.T) {
-	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
-	windows := []history.DiskSpaceWindow{{
-		Life:    0,
-		SetMark: opt.Some(markAt(1, t0, 1, 100, 50)),
-		AckMark: opt.Some(markAt(2, t0, 2, 100, 50)),
-	}}
-	okExtend := history.Op{
-		ID: 1, Invoked: 3, Ended: 4, Outcome: history.OK,
-		Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "EXTEND ON c DELIVERY 'r1'"}}}},
-	}
-	var fOK checkcore.Findings
-	CheckOps(windows, []history.Op{okExtend}, nil, &fOK)
-	if vs := fOK.Violations(); len(vs) != 0 {
-		t.Fatalf("admitted EXTEND ON produced violations: %v", vs)
-	}
-	if fOK.Scenes()[SceneDiskFullReclaimAdmitted] != 1 {
-		t.Fatalf("expected SceneDiskFullReclaimAdmitted = 1, got %v", fOK.Scenes())
-	}
-
-	rejExtend := history.Op{
-		ID: 2, Invoked: 3, Ended: 4, Outcome: history.Fail, Reason: reasons.DiskFull.Reason(),
-		Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "EXTEND ON c DELIVERY 'r1'"}}}},
-	}
-	var fRej checkcore.Findings
-	CheckOps(windows, []history.Op{rejExtend}, nil, &fRej)
-	if vs := fRej.Violations(); len(vs) != 1 {
-		t.Fatalf("rejected EXTEND ON violations = %v, want 1", vs)
-	}
-}
-
 func TestDiskSpaceWindowLifeScopingAndBoundaries(t *testing.T) {
 	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	// Uncleared life-0 window must not affect life-1 writes or mask spurious life-1 DISK_FULL.

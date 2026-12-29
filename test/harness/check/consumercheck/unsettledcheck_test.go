@@ -301,6 +301,7 @@ func TestTheChecksOfTheUnsettledEventsReportARefusalThatDiffers(t *testing.T) {
 	}{
 		{workload.RefusalExtendTarget, "QUEUE", "public." + workload.QueueName, "STREAM", "public." + workload.KeepStream},
 		{workload.RefusalExtendStale, "CONSUMER", "public." + workload.CwFanName, "QUEUE", "public." + workload.QueueName},
+		{workload.RefusalExtendWrongKind, "STREAM", "public." + workload.CwFanName, "CONSUMER", "public." + workload.KeepStream},
 	} {
 		for _, tc := range []struct {
 			name, gotType, gotName, want string

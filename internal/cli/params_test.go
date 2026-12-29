@@ -192,8 +192,7 @@ func TestParamFlagsRefuseAnError(t *testing.T) {
 
 // Each statement goes with the parameters that it names, and with no other,
 // in each request that takes parameters: Query, ExecuteTx, the Transaction
-// stream, StartJob, ControlJob, and Control. ExecuteCatalogTx and Extend
-// take none.
+// stream, StartJob, ControlJob, and Control. ExecuteCatalogTx takes none.
 func TestSessionSendsEachStatementOnlyItsParameters(t *testing.T) {
 	rec := &recordingDB{}
 	addr := startServer(t, rec)
@@ -206,7 +205,6 @@ func TestSessionSendsEachStatementOnlyItsParameters(t *testing.T) {
 		"PAUSE JOB $b",
 		"KILL QUERY $a",
 		"CREATE TABLE u (id INT64 DEFAULT $a, PRIMARY KEY (id))",
-		"EXTEND ON w DELIVERY 'r'",
 		"SELECT $c",
 		"BEGIN",
 		"SELECT $b",
@@ -232,7 +230,6 @@ func TestSessionSendsEachStatementOnlyItsParameters(t *testing.T) {
 		"ControlJob:PAUSE JOB $b $b",
 		"Control:KILL QUERY $a $a",
 		"ExecuteCatalogTx:CREATE TABLE u (id INT64 DEFAULT $a, PRIMARY KEY (id))",
-		"Extend:delivery w r",
 		"Query:SELECT $c",
 		"Transaction:BEGIN",
 		"Transaction:SELECT $b $b",

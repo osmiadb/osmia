@@ -248,7 +248,6 @@ var settleActions = statements.NewTable(statements.Cases[opt.Val[commitrequest.S
 	Begin:                  opt.None[commitrequest.SettleAction](),
 	Commit:                 opt.None[commitrequest.SettleAction](),
 	Rollback:               opt.None[commitrequest.SettleAction](),
-	ExtendOn:               opt.None[commitrequest.SettleAction](),
 })
 
 // takeDeadLetters runs the match m of a REDRIVE, when redrive is true, or of

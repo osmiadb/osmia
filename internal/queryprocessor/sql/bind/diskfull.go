@@ -163,5 +163,4 @@ var nothingDiskFullClasses = statements.NewTable(statements.Cases[DiskFullClass]
 	Begin:                  DiskFullRejectClient,
 	Commit:                 DiskFullRejectClient,
 	Rollback:               DiskFullRejectClient,
-	ExtendOn:               DiskFullRejectClient,
 })

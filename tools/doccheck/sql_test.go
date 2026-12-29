@@ -28,7 +28,6 @@ ACK ON w $p3;
 NAK ON w $p4 DELAY INTERVAL '10 minutes' REASON 'timeout';
 DEFER ON w $p6 DELAY INTERVAL '30 seconds';
 TERM ON w $p5 REASON 'invalid order';
-EXTEND ON w DELIVERY 'r';
 SEEK CONSUMER w TO TIMESTAMP NOW() - INTERVAL '2 hours';
 DROP TABLE invoices
 ` + "```\n\n" + "```sql\n" + `-- The syntax of a statement is not an example.
@@ -139,7 +138,6 @@ func TestParsedInFull(t *testing.T) {
 		statements.Nak:                    true,
 		statements.Defer:                  true,
 		statements.Term:                   true,
-		statements.ExtendOn:               true,
 		statements.RedriveFromDeadLetters: true,
 		statements.InsertIntoDeadLetters:  true,
 		statements.SeekConsumer:           true,

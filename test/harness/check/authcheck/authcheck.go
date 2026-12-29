@@ -560,7 +560,6 @@ var unscopedBoundJWTStmts = statements.NewTable(statements.Cases[bool]{
 	Begin:                  false,
 	Commit:                 false,
 	Rollback:               false,
-	ExtendOn:               false,
 })
 
 func authErrLabel(op history.Op) string {

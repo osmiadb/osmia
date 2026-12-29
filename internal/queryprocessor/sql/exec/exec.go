@@ -408,9 +408,6 @@ func notSendable(kind statements.Kind, rpc statements.Rpc) error {
 		}
 	}
 	why := dberr.Sprintf("; the server runs no statement of the class: the statements of one %s or %s are one transaction", rpcMsg(statements.RpcExecuteTx), rpcMsg(statements.RpcTransaction))
-	if class == statements.ExtendOn.Class() {
-		why = dberr.Sprintf("; the server runs no statement of the class: send the extension of one lease with the RPC Extend, outside a transaction")
-	}
 	if len(class.Rpcs()) > 0 {
 		why = dberr.Sprintf("; send it with %s", can)
 	}

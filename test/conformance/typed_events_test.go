@@ -338,27 +338,3 @@ func TestAQueueTakesTypedEventsWithItsLeases(t *testing.T) {
 		mine.quiet(t)
 	}))
 }
-
-// osmia sql sends EXTEND ON a Queue with Extend: DELIVERY extends a delivery
-// of the Queue, and SCHEDULED a scheduled event of the Queue, with the
-// tenant of --tenant.
-func TestSQLCLIExtendsTheLeasesOfAQueue(t *testing.T) {
-	parallel(t)
-	s := startServer(t)
-	sqlCLI(t, s, "", "-c", createTKString+"; CREATE QUEUE tq (ws tk_string, job STRING) TENANT KEY (ws)").wantExit(t, 0)
-	cl := newClient(t, s, entryGRPC)
-	res := cl.sendNotRecorded(t, inTenant("acme",
-		sqlStep("EMIT INTO tq (job) VALUES ('now')"),
-		sqlStep("EMIT INTO tq (job) VALUES ('later') VISIBLE AFTER INTERVAL '1 hour' RETURNING _receipt"),
-	)).GetResults()
-	scheduled := receiptOf(t, res[1]).GetStringValue()
-	cs := cl.consumeFor(t, "tq", "acme")
-	cs.credit(t, 1)
-	delivery := cs.next(t).GetReceipt()
-	sqlCLI(t, s, "", "--tenant", "tk_string:acme", "-c", "EXTEND ON tq DELIVERY '"+delivery+"'").wantExit(t, 0)
-	sqlCLI(t, s, "", "--tenant", "tk_string:acme", "-c", "EXTEND ON tq SCHEDULED '"+scheduled+"'").wantExit(t, 0)
-	sqlCLI(t, s, "", "-c", "EXTEND ON tq DELIVERY '"+delivery+"'").wantExit(t, 1)
-	if r := cl.settleReasons(t, ackAction(delivery)); r[0] != "" {
-		t.Errorf("the ACK of the extended delivery = %s, want the delivery in progress", r[0])
-	}
-}

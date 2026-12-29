@@ -326,53 +326,6 @@ func TestSessionRoutesEachClassToItsRPCAndAbortsInTransaction(t *testing.T) {
 	}
 }
 
-// EXTEND ON outside a transaction goes through Extend, with the kind of its
-// lease, its target, its receipt, and the tenant of --tenant. Inside BEGIN
-// and BEGIN CATALOG, it aborts the transaction with INVALID_REQUEST, and
-// sends nothing. It takes no --page-token.
-func TestSessionSendsExtendOnWithExtend(t *testing.T) {
-	s, rec := startRecordingSession(t)
-	ctx := t.Context()
-	for _, sql := range []string{"EXTEND ON w DELIVERY 'r1'", "extend on billing.jobs scheduled 'r''2'"} {
-		if err := s.run(ctx, sql); err != nil {
-			t.Fatalf("run %q: %v", sql, err)
-		}
-	}
-	s.opts.tenant = &osmiav1.TenantKey{Type: "public.acme", Id: "tenant_1"}
-	if err := s.run(ctx, "EXTEND ON q DELIVERY 'r3'"); err != nil {
-		t.Fatalf("run EXTEND ON with --tenant: %v", err)
-	}
-	want := []string{"Extend:delivery w r1", "Extend:scheduled billing.jobs r'2", "Extend(public.acme:tenant_1):delivery q r3"}
-	if !slices.Equal(rec.calls, want) {
-		t.Fatalf("calls = %v, want %v", rec.calls, want)
-	}
-	s.opts.tenant = nil
-	for _, begin := range []string{"BEGIN", "BEGIN CATALOG"} {
-		rec.calls = nil
-		if err := s.run(ctx, begin); err != nil {
-			t.Fatalf("run %s: %v", begin, err)
-		}
-		err := s.run(ctx, "EXTEND ON w DELIVERY 'r'")
-		se, ok := errors.AsType[*statementError](err)
-		if !ok || !se.aborted || !strings.Contains(err.Error(), "INVALID_REQUEST") || !s.aborted() {
-			t.Fatalf("EXTEND ON after %s = %v, want INVALID_REQUEST that aborts the transaction", begin, err)
-		}
-		for _, call := range rec.calls {
-			if strings.HasPrefix(call, "Extend") || strings.Contains(call, "EXTEND") {
-				t.Fatalf("EXTEND ON after %s sent %q, want nothing", begin, call)
-			}
-		}
-		if err := s.run(ctx, "ROLLBACK"); err != nil {
-			t.Fatal(err)
-		}
-	}
-	rec.calls = nil
-	s.pageToken = opt.Some("tok")
-	if err := s.run(ctx, "EXTEND ON w DELIVERY 'r'"); err == nil || len(rec.calls) != 0 {
-		t.Fatalf("EXTEND ON with --page-token = %v and the calls %v, want an error and no call", err, rec.calls)
-	}
-}
-
 // PAUSE and RESUME outside a transaction go through Control, and print the
 // kind of the statement. They take no --tenant and no --page-token, and send
 // nothing then. Inside BEGIN and BEGIN CATALOG, they abort the transaction
@@ -923,7 +876,7 @@ const testFenceToken = "osmia_fence_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 // tenant. Without --tenant, the BeginTx of BEGIN [READ ONLY] FOR TENANT
 // carries it, and the statements of the transaction go on its stream. A
 // statement whose request takes no fence token fails, sends nothing, and
-// leaves no transaction: a request with no tenant, Control, Extend,
+// leaves no transaction: a request with no tenant, Control,
 // ExecuteCatalogTx, START JOB ALTER TABLE, START JOB CROSS TENANT, and a
 // CROSS TENANT query.
 func TestSessionSendsTheFenceTokenOnlyWithTheRequestsOfOneTenant(t *testing.T) {
@@ -987,7 +940,6 @@ func TestSessionSendsTheFenceTokenOnlyWithTheRequestsOfOneTenant(t *testing.T) {
 	unfencedEverywhere := []string{
 		"CROSS TENANT SELECT * FROM t",
 		"PAUSE CONSUMER c",
-		"EXTEND ON w DELIVERY 'r'",
 		"CREATE TABLE u (id INT64, PRIMARY KEY (id))",
 		"GRANT SELECT ON TABLE t TO reader",
 		"BEGIN CATALOG",

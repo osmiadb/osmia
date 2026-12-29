@@ -181,7 +181,6 @@ var needsNameProbe = statements.NewTable(statements.Cases[bool]{
 	Begin:                  false,
 	Commit:                 false,
 	Rollback:               false,
-	ExtendOn:               false,
 })
 
 // parsedInFull reports whether the parser parses the statements of the kind

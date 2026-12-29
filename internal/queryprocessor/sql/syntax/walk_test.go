@@ -301,7 +301,6 @@ func allStmtTypes() []reflect.Type {
 		reflect.TypeFor[*AlterConsumer](),
 		reflect.TypeFor[*DropConsumer](),
 		reflect.TypeFor[*Settle](),
-		reflect.TypeFor[*ExtendOn](),
 		reflect.TypeFor[*Redrive](),
 		reflect.TypeFor[*SeekConsumer](),
 		reflect.TypeFor[*PauseTarget](),

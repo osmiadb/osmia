@@ -452,7 +452,6 @@ func TestStatementKinds(t *testing.T) {
 		{"commit", statements.Commit},
 		{"ROLLBACK;", statements.Rollback},
 		{"DEFER ON w $p1 DELAY INTERVAL '30 seconds'", statements.Defer},
-		{"EXTEND ON w DELIVERY 'r'", statements.ExtendOn},
 	}
 	seen := map[statements.Kind]bool{}
 	for _, tt := range tests {

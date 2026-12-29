@@ -110,7 +110,6 @@ var settleDelayModes = statements.NewTable(statements.Cases[settleDelayMode]{
 	Begin:                  settleDelayNone,
 	Commit:                 settleDelayNone,
 	Rollback:               settleDelayNone,
-	ExtendOn:               settleDelayNone,
 })
 
 // settle parses ACK ON <target> <expression>, NAK ON <target> <expression>
@@ -136,42 +135,6 @@ func (p *parser) settle(action statements.Kind) *Settle {
 		s.Reason = p.expr()
 	}
 	return s
-}
-
-// ExtendOn is EXTEND ON <target> { DELIVERY | SCHEDULED } <receipt>: the
-// extension of one lease, which a client sends with the Extend RPC and no
-// RPC of SQL takes. The receipt is a string literal.
-type ExtendOn struct {
-	At     int
-	Target *ObjectName
-	// Scheduled is true for SCHEDULED, the visible_at of a scheduled event
-	// of a Stream or a Queue, and false for DELIVERY, the deadline of a
-	// delivery of a Consumer or a Queue.
-	Scheduled bool
-	Receipt   string
-}
-
-// Pos returns the offset of EXTEND.
-func (n *ExtendOn) Pos() int { return n.At }
-
-// Kind returns statements.ExtendOn.
-func (*ExtendOn) Kind() statements.Kind { return statements.ExtendOn }
-
-// extendOn parses EXTEND ON <target> { DELIVERY | SCHEDULED }
-// <string_literal>.
-func (p *parser) extendOn() *ExtendOn {
-	x := &ExtendOn{At: p.advance().pos}
-	p.expectKeyword("ON")
-	x.Target = p.objectName("the name of a consumer, a queue, or a stream")
-	switch {
-	case p.acceptKeyword("DELIVERY"):
-	case p.acceptKeyword("SCHEDULED"):
-		x.Scheduled = true
-	default:
-		p.unexpected("DELIVERY or SCHEDULED")
-	}
-	x.Receipt = p.expect(tString).text
-	return x
 }
 
 // Redrive is REDRIVE FROM dead_letters(<target>) [AS <alias>] [WHERE
@@ -251,7 +214,6 @@ func (n *SeekConsumer) Pos() int { return n.At }
 func (*SeekConsumer) Kind() statements.Kind { return statements.SeekConsumer }
 
 func (*Settle) syntaxNode()       {}
-func (*ExtendOn) syntaxNode()     {}
 func (*Redrive) syntaxNode()      {}
 func (*SeekConsumer) syntaxNode() {}
 

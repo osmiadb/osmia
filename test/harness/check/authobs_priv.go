@@ -99,7 +99,6 @@ var statementPrivModes = statements.NewTable(statements.Cases[stmtPrivMode]{
 	Begin:                  stmtPrivUnmodelled,
 	Commit:                 stmtPrivUnmodelled,
 	Rollback:               stmtPrivUnmodelled,
-	ExtendOn:               stmtPrivUnmodelled,
 })
 
 func combinePriv(a, b checkcore.PrivilegeOutcome) checkcore.PrivilegeOutcome {

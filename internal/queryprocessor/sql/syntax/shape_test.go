@@ -406,12 +406,6 @@ func TestStatementShapeRedactsLiteralsAndTruncatesUTF8(t *testing.T) {
 			want: "SELECT key FROM t WHERE OPTIONAL (a = $a) ORDER BY SWITCH $s DEFAULT ? WHEN ? THEN key DESC END",
 		},
 		{
-			name:      "extend_delivery_redacts_receipt",
-			sql:       "EXTEND ON billing.worker DELIVERY 'receipt-secret-value'",
-			want:      "EXTEND ON billing.worker DELIVERY ?",
-			forbidden: []string{"receipt-secret-value"},
-		},
-		{
 			name:      "kill_watch_normalizes_and_redacts_literal",
 			sql:       "kill watch '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091';",
 			want:      "KILL WATCH ?",

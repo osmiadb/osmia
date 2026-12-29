@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -191,6 +192,60 @@ func TestCheckEnforcesLayerRulesAndExceptions(t *testing.T) {
 	}
 	if got := check(r, pkgs); !slices.Equal(got, want) {
 		t.Errorf("check =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// Each case has one package that only one part of the source selection, the
+// traversal, or an exemption finds, so no other source hides a lost part.
+func TestCheckTopologyIsolatedSources(t *testing.T) {
+	const testCallers = "only internal/queryprocessor, internal/server, internal/delivery, internal/node, and test/harness may import it in test code"
+	const prodCallers = "only internal/queryprocessor and internal/server may import it in production code"
+	cases := map[string]struct {
+		pkgs []Package
+		want string
+	}{
+		"storage/kv subpackage": {
+			[]Package{{ImportPath: prefix + "storage/kv/internal/engine", Imports: []string{prefix + "format/keyspace"}}},
+			"storage/kv reaches internal/format/keyspace (internal/storage/kv/internal/engine -> internal/format/keyspace); the KV Store must treat keys and values as opaque bytes",
+		},
+		"format/ids subpackage is not exempt": {
+			[]Package{{ImportPath: prefix + "storage/kv", Imports: []string{prefix + "format/ids/sub"}}},
+			"storage/kv reaches internal/format/ids/sub (internal/storage/kv -> internal/format/ids/sub); the KV Store must treat keys and values as opaque bytes",
+		},
+		"server subpackage test import": {
+			[]Package{
+				{ImportPath: prefix + "server/internal/x", TestImports: []string{prefix + "backup"}},
+				{ImportPath: prefix + "backup", Imports: []string{prefix + "storage/kv"}},
+			},
+			"server reaches internal/storage/kv (internal/server/internal/x -> (test) internal/backup -> internal/storage/kv); server outside server/boot may not depend on internal/storage",
+		},
+		"direct storage external test import": {
+			[]Package{{ImportPath: prefix + "server/boot", XTestImports: []string{prefix + "storage/kv"}}},
+			"test files of internal/server/boot directly import internal/storage/kv; server packages including server/boot may not directly import internal/storage",
+		},
+		"internalcap external test import": {
+			[]Package{{ImportPath: prefix + "queryprocessor/sql/exec", XTestImports: []string{internalCapPkg}}},
+			"test files of internal/queryprocessor/sql/exec directly import internal/queryprocessor/auth/internalcap; " + testCallers,
+		},
+		"oracle external test import": {
+			[]Package{{ImportPath: module + "/test/harness/check", XTestImports: []string{prefix + "node"}}},
+			"test/harness/check reaches forbidden live-server package internal/node (test/harness/check -> (test) internal/node)",
+		},
+		"delivery production import of internalcap": {
+			[]Package{{ImportPath: prefix + "delivery", Imports: []string{internalCapPkg}}},
+			"internal/delivery directly imports internal/queryprocessor/auth/internalcap; " + prodCallers,
+		},
+		"node production import of internalcap": {
+			[]Package{{ImportPath: prefix + "node", Imports: []string{internalCapPkg}}},
+			"internal/node directly imports internal/queryprocessor/auth/internalcap; " + prodCallers,
+		},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			if got := checkTopology(c.pkgs); !slices.Equal(got, []string{c.want}) {
+				t.Errorf("checkTopology = %q, want %q", got, c.want)
+			}
+		})
 	}
 }
 
@@ -1246,9 +1301,6 @@ func scanNewPrincipalCallers(repoRoot string) ([]string, error) {
 	var findings []string
 	for _, scanRoot := range []string{"cmd", "internal", "test", "tools"} {
 		rootPath := filepath.Join(repoRoot, scanRoot)
-		if _, err := os.Stat(rootPath); os.IsNotExist(err) {
-			continue
-		}
 		err := filepath.WalkDir(rootPath, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
@@ -1331,6 +1383,14 @@ func TestAuthPackageBoundariesAndInternalCapCallers(t *testing.T) {
 
 	// Synthetic proof that scanNewPrincipalCallers rejects disallowed callers and allows permitted ones.
 	dir := t.TempDir()
+	if _, err := scanNewPrincipalCallers(dir); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("scanNewPrincipalCallers without scan roots = %v, want fs.ErrNotExist", err)
+	}
+	for _, scanRoot := range []string{"cmd", "test", "tools"} {
+		if err := os.Mkdir(filepath.Join(dir, scanRoot), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
 	writeTempFile(t, dir, "internal/queryprocessor/authz/a.go", "package authz\nfunc NewPrincipal() {}\n")
 	writeTempFile(t, dir, "internal/queryprocessor/auth/a.go", "package auth\nfunc f() { _ = NewPrincipal }\n")
 	writeTempFile(t, dir, "internal/queryprocessor/auth/internalcap/a.go", "package internalcap\nfunc f() { _ = NewPrincipal }\n")

@@ -5,6 +5,8 @@ import (
 	"maps"
 	"slices"
 	"strings"
+
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 const (
@@ -47,7 +49,8 @@ func newModuleGraph(pkgs []Package) moduleGraph {
 	return moduleGraph{byPath: byPath, ordered: ordered}
 }
 
-type reachStep struct {
+// reachEdge is the import edge that discovered a package.
+type reachEdge struct {
 	from string
 	test bool
 }
@@ -56,15 +59,15 @@ type reachStep struct {
 // packages in sources, following Imports transitively and, when
 // includeSourceTests is true, direct TestImports and XTestImports of sources
 // only. Each reached import path maps to the edge used to discover it;
-// packages in sources map to a zero reachStep.
-func (g moduleGraph) reachFrom(sources []string, includeSourceTests bool) map[string]reachStep {
-	reached := make(map[string]reachStep, len(sources))
+// packages in sources map to no edge.
+func (g moduleGraph) reachFrom(sources []string, includeSourceTests bool) map[string]opt.Val[reachEdge] {
+	reached := make(map[string]opt.Val[reachEdge], len(sources))
 	queue := make([]string, 0, len(sources))
 	for _, src := range sources {
 		if _, seen := reached[src]; seen {
 			continue
 		}
-		reached[src] = reachStep{}
+		reached[src] = opt.None[reachEdge]()
 		queue = append(queue, src)
 	}
 	enqueue := func(from string, imports []string, test bool) {
@@ -75,7 +78,7 @@ func (g moduleGraph) reachFrom(sources []string, includeSourceTests bool) map[st
 			if _, seen := reached[imp]; seen {
 				continue
 			}
-			reached[imp] = reachStep{from: from, test: test}
+			reached[imp] = opt.Some(reachEdge{from: from, test: test})
 			queue = append(queue, imp)
 		}
 	}
@@ -94,7 +97,7 @@ func (g moduleGraph) reachFrom(sources []string, includeSourceTests bool) map[st
 	}
 	for head := 0; head < len(queue); head++ {
 		cur := queue[head]
-		if includeSourceTests && reached[cur].from == "" {
+		if includeSourceTests && !reached[cur].IsSome() {
 			continue
 		}
 		p, ok := g.byPath[cur]
@@ -258,21 +261,21 @@ func checkInternalCapCaller(p Package) []string {
 	return findings
 }
 
-func witnessChain(reached map[string]reachStep, target string) string {
+func witnessChain(reached map[string]opt.Val[reachEdge], target string) string {
 	var parts []string
 	cur := target
 	for {
 		name := shortModulePath(cur)
-		step := reached[cur]
-		if step.from == "" {
+		edge, ok := reached[cur].Get()
+		if !ok {
 			parts = append(parts, name)
 			break
 		}
-		if step.test {
+		if edge.test {
 			name = "(test) " + name
 		}
 		parts = append(parts, name)
-		cur = step.from
+		cur = edge.from
 	}
 	slices.Reverse(parts)
 	return strings.Join(parts, " -> ")

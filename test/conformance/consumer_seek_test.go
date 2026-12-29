@@ -160,7 +160,7 @@ func TestASeekMakesTheReceiptsOfItsTenantInvalid(t *testing.T) {
 		wantAll(t, "Settle of a receipt from before the SEEK", g.settleReasons(t,
 			ackAction(a1), nakAction(a1, nil, "x"), termAction(a1, "x"), extendAction(a1),
 		), "RECEIPT_INVALID")
-		stale := failure{connect.CodeFailedPrecondition, "RECEIPT_INVALID", map[string]string{}}
+		stale := failure{connect.CodeFailedPrecondition, "RECEIPT_INVALID", map[string]string{"objectType": "CONSUMER", "objectName": "public.w"}}
 		for _, sql := range []string{"ACK ON w $p1", "NAK ON w $p1", "TERM ON w $p1"} {
 			checkFailure(t, sql+" in a transaction of a receipt from before the SEEK", cl.executeTx(t, inTenant("acme", sqlStep(sql, stringValue(a1)))), stale)
 		}

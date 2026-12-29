@@ -22,7 +22,7 @@ import (
 )
 
 // Delivery returns the node's delivery service for worker subscriptions and
-// lease extension.
+// deadline extension.
 func (n *Node) Delivery() *delivery.Service { return n.consumers }
 
 // deliveryAccess adapts Node to delivery.ShardAccess so internal/delivery

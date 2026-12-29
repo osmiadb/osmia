@@ -862,10 +862,26 @@ func useTarget(tx SchemaUseRecorder, t bind.EventTarget) {
 // than txTenant with TENANT_MISMATCH, as receiptTenant says, and a
 // receipt that a statement of the transaction named before, whatever its
 // kind, with INVALID_REQUEST.
+func receiptTargetOf(t bind.EventTarget) (commitrequest.ReceiptTarget, error) {
+	rk, ok := t.Kind.ReceiptKind()
+	if !ok {
+		return commitrequest.ReceiptTarget{}, dberr.Internal(fmt.Errorf("event target has non-receipt object kind %s", t.Kind))
+	}
+	rt, err := commitrequest.NewReceiptTarget(rk, t.NameIdent)
+	if err != nil {
+		return commitrequest.ReceiptTarget{}, dberr.Internal(err)
+	}
+	return rt, nil
+}
+
 func cancelReceipt(tx StreamStager, txTenant tenant.Key, t bind.EventTarget, s string) error {
+	target, err := receiptTargetOf(t)
+	if err != nil {
+		return err
+	}
 	rc, err := streamkey.DecodeReceipt(s)
 	if err != nil {
-		return dberr.New(reasons.ReceiptInvalid, "the receipt of CANCEL is not a receipt; CANCEL takes the receipt of a scheduled event")
+		return target.ReceiptInvalid(dberr.Const("the receipt of CANCEL is not a receipt; CANCEL takes the receipt of a scheduled event"))
 	}
 	if err := receiptTenant(txTenant, rc.Tenant); err != nil {
 		return err
@@ -874,9 +890,9 @@ func cancelReceipt(tx StreamStager, txTenant tenant.Key, t bind.EventTarget, s s
 		return err
 	}
 	if rc.Kind != streamkey.ReceiptScheduled || catalog.ObjectID(rc.ObjectID) != t.ID {
-		return dberr.NewMsg(reasons.ReceiptInvalid, dberr.Sprintf("the receipt of CANCEL is not the receipt of a scheduled event of %s", t.NameIdent))
+		return target.ReceiptInvalid(dberr.Sprintf("the receipt of CANCEL is not the receipt of a scheduled event of %s", t.NameIdent))
 	}
-	return tx.Cancel(rc)
+	return tx.Cancel(rc, target)
 }
 
 // receiptTenant fails with TENANT_MISMATCH when the receipt of an event of

@@ -345,7 +345,7 @@ Milestone は、完了の条件がすべて通ったときに、完了とする�
 SDK の契約テストは、[公式 SDK の契約](design/sdk.ja.md)を確かめる。
 
 * 筋書きは、言語によらない形で `spec/sdk-contract/` に 1 回だけ書く。別リポジトリで管理するすべての言語の公式 SDK（`osmiadb/osmia-go`、`osmiadb/osmia-ts`、`osmiadb/osmia-py` など）が、同じ筋書きをそれぞれの実行器で通る。
-* サーバーの側には、本物の `osmia` バイナリ（`--in-memory` の `TestService` による境界応答・リース失効注入を含む）と、決めたとおりにトランスポートエラーや任意の応答列を返す独立した代役サーバーのバイナリをこのリポジトリから配布して使う。
+* サーバーの側には、本物の `osmia` バイナリ（`--in-memory` の `TestService` による境界応答・期限失効注入を含む）と、決めたとおりにトランスポートエラーや任意の応答列を返す独立した代役サーバーのバイナリをこのリポジトリから配布して使う。
 
 ## Milestone の一覧
 
@@ -1729,14 +1729,14 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 
 **作るもの**
 
-* 言語中立の [SDK の契約テスト](#sdk-の契約テスト)（`spec/sdk-contract/`）：[公式 SDK の契約](design/sdk.ja.md)が定める全規則（接続時の `GetServerInfo` 機能レベル検査、`x-osmia-catalog-version` 記憶と全後続 RPC への `x-osmia-min-catalog-version` 自動添付、静的トークンと動的トークン更新コールバック、`idempotency_key` 自動付与、[エラー](design/api.ja.md#エラー)の全行とコード単独フォールバックの自動やり直し／非やり直し、`Query` 初回行送信前やり直し、`64 MiB` 走査打ち切りの短ページ・0 行ページをそのまま返す 1 ページ 1 RPC の取得と、`next_page_token` が空でない限り次ページへ進む自動反復、`Watch` とデバウンス・自動再接続付き `WatchQuery`（[自動やり直しと冪等性](design/sdk.ja.md#自動やり直しと冪等性)、[トランザクション API](design/sdk.ja.md#トランザクション-api)）、通常版 `Transaction` と外部冪等キー版 `IdempotentTransaction`、`ExecuteTx`・`ExecuteCatalogTx`・`StartJob`・`ControlJob`・`WaitJob`・`Control`、3 値パラメータとコレクション空値／`NULL` 正規化、`Extend` ヘルパー、Consumer ランタイムのクレジット制御・`Scope()` および明示的に `ACK` を添付する `AckTransaction` / `AckIdempotentTransaction` / `AckBatch`・自動リース延長・ハンドラ実行時間上限・各配信の最終試行判定・`reason` UTF-8 境界切り詰め・自動再接続・Graceful Shutdown・列名照合と未知追加列読み飛ばし）を網羅する機械可読テストスイート。公式 SDK の実装自体は Go（`osmiadb/osmia-go`）を含めすべて言語別の外部リポジトリ（`osmiadb/osmia-<言語>`）で行い、このリポジトリの `test/harness` や適合テストはどの SDK にも依存しない。
-* `--in-memory` 用の `osmia.v1.TestService` 境界注入拡張と、独立した代役サーバー（`osmia-sdk-testserver`）：本物の `osmia --in-memory` 上で任意の `(target, tenant)` 単位の配信／スケジュール済みリース失効を決定論的に起こす `TestService` RPC（同一 `(target, tenant)` の並行配信を `receipt` 単位で選別して失効させる試験は代役サーバー `osmia-sdk-testserver` で行う）、および `ErrorInfo` なしトランスポート切断・任意の gRPC コード／`reason` 列・ストリーム途中切断・未知フィールド付き応答・短ページ／0 行打ち切りページを台本どおりに返す単体バイナリ。
+* 言語中立の [SDK の契約テスト](#sdk-の契約テスト)（`spec/sdk-contract/`）：[公式 SDK の契約](design/sdk.ja.md)が定める全規則（接続時の `GetServerInfo` 機能レベル検査、`x-osmia-catalog-version` 記憶と全後続 RPC への `x-osmia-min-catalog-version` 自動添付、静的トークンと動的トークン更新コールバック、`idempotency_key` 自動付与、[エラー](design/api.ja.md#エラー)の全行とコード単独フォールバックの自動やり直し／非やり直し、`Query` 初回行送信前やり直し、`64 MiB` 走査打ち切りの短ページ・0 行ページをそのまま返す 1 ページ 1 RPC の取得と、`next_page_token` が空でない限り次ページへ進む自動反復、`Watch` とデバウンス・自動再接続付き `WatchQuery`（[自動やり直しと冪等性](design/sdk.ja.md#自動やり直しと冪等性)、[トランザクション API](design/sdk.ja.md#トランザクション-api)）、通常版 `Transaction` と外部冪等キー版 `IdempotentTransaction`、`ExecuteTx`・`ExecuteCatalogTx`・`StartJob`・`ControlJob`・`WaitJob`・`Control`、3 値パラメータとコレクション空値／`NULL` 正規化、`Extend` ヘルパー、Consumer ランタイムのクレジット制御・`Scope()` および明示的に `ACK` を添付する `AckTransaction` / `AckIdempotentTransaction` / `AckBatch`・自動期限延長・ハンドラ実行時間上限・各配信の最終試行判定・`reason` UTF-8 境界切り詰め・自動再接続・Graceful Shutdown・列名照合と未知追加列読み飛ばし）を網羅する機械可読テストスイート。公式 SDK の実装自体は Go（`osmiadb/osmia-go`）を含めすべて言語別の外部リポジトリ（`osmiadb/osmia-<言語>`）で行い、このリポジトリの `test/harness` や適合テストはどの SDK にも依存しない。
+* `--in-memory` 用の `osmia.v1.TestService` 境界注入拡張と、独立した代役サーバー（`osmia-sdk-testserver`）：本物の `osmia --in-memory` 上で任意の `(target, tenant)` 単位の配信／スケジュール済み期限失効を決定論的に起こす `TestService` RPC（同一 `(target, tenant)` の並行配信を `receipt` 単位で選別して失効させる試験は代役サーバー `osmia-sdk-testserver` で行う）、および `ErrorInfo` なしトランスポート切断・任意の gRPC コード／`reason` 列・ストリーム途中切断・未知フィールド付き応答・短ページ／0 行打ち切りページを台本どおりに返す単体バイナリ。
 * 外部 SDK リポジトリ向けのリリース仕様バンドル（`osmia-sdk-spec`）：`tools/defgen -export` が出力する `osmia-spec.json`、`proto/osmia/v1`、`proto/osmia/sdkcontract/v1`、`spec/sdk-contract/`、および各 OS/Arch 向けの `osmia` と `osmia-sdk-testserver` バイナリを束ねてリリース成果物として配布する仕組み。
 
 **完了の条件**
 
 * `spec/sdk-contract/` の全ケースのスキーマ検証と参照検査が通り、[エラー](design/api.ja.md#エラー)の表のすべての行およびコード単独フォールバック規則について、やり直す場合とやり直さない場合の契約ケースが漏れなく揃っていることを自動検査で確かめる。
-* 本物の `osmia --in-memory`（`TestService` 境界注入を含む）と代役サーバー `osmia-sdk-testserver` に対してリファレンス検証ハーネスで `spec/sdk-contract/` のサーバー側台本をすべて実行し、期待どおりの応答列・切断・リース失効（短ページ／0 行ページは代役サーバーの台本）が再現されることを確かめる。
+* 本物の `osmia --in-memory`（`TestService` 境界注入を含む）と代役サーバー `osmia-sdk-testserver` に対してリファレンス検証ハーネスで `spec/sdk-contract/` のサーバー側台本をすべて実行し、期待どおりの応答列・切断・期限失効（短ページ／0 行ページは代役サーバーの台本）が再現されることを確かめる。
 * リリース仕様バンドルが単一コマンドで決定論的に生成でき、`osmia-spec.json`・`proto/osmia/v1`・`proto/osmia/sdkcontract/v1`・`spec/sdk-contract/` だけで外部ディレクトリからサーバー内部パッケージを一切参照せずに契約ケースを解釈できることを確かめる。
 * 同じ失敗が、gRPC、HTTP/JSON、CLI で、同じ `reason` に見える（[どの入り口でも同じに見せる](design/errors-and-logs.ja.md#どの入り口でも同じに見せる)）。
 

@@ -617,12 +617,15 @@ func (t *Tx) Emits() int { return t.events.emits }
 // is its receipt: t reads nothing. The statement names r with NameReceipt
 // first. A CANCEL counts in the writes of t the most that the entry of the
 // commit writes for it, as commitrequest.StreamCancel.MaxWrites says.
-func (t *Tx) Cancel(r streamkey.Receipt) error {
+func (t *Tx) Cancel(r streamkey.Receipt, target commitrequest.ReceiptTarget) error {
+	if err := target.Check(); err != nil {
+		return dberr.Internal(err)
+	}
 	idKey, err := streamkey.StreamSchedByIDKey(r.ObjectID, r.Tenant, r.EventID)
 	if err != nil {
 		return err
 	}
-	op := commitrequest.StreamCancel{Stream: r.ObjectID, Tenant: r.Tenant, EventID: r.EventID, Token: r.Token.Raw()}
+	op := commitrequest.StreamCancel{Stream: r.ObjectID, Tenant: r.Tenant, EventID: r.EventID, Token: r.Token.Raw(), Target: target}
 	size, err := op.MaxWrites()
 	if err != nil {
 		return err
@@ -652,6 +655,14 @@ func (t *Tx) Cancel(r streamkey.Receipt) error {
 // conflict of t. Both reads are the read of the event name of the Stream,
 // as for an EMIT.
 func (t *Tx) CancelNamed(id catalog.ObjectID, kind catalog.ObjectKind, stream string, streamIdent dberr.Ident, tn keyspace.Tenant, name string) (bool, error) {
+	rk, ok := kind.ReceiptKind()
+	if !ok {
+		return false, dberr.Internal(fmt.Errorf("cancel target has non-receipt object kind %s", kind))
+	}
+	target, err := commitrequest.NewReceiptTarget(rk, streamIdent)
+	if err != nil {
+		return false, dberr.Internal(err)
+	}
 	key, err := streamkey.StreamSchedByNameKey(id, tn, name)
 	if err != nil {
 		return false, err
@@ -678,7 +689,7 @@ func (t *Tx) CancelNamed(id catalog.ObjectID, kind catalog.ObjectKind, stream st
 	if err := t.NameReceipt(ev.receipt); err != nil {
 		return false, err
 	}
-	return true, t.Cancel(ev.receipt)
+	return true, t.Cancel(ev.receipt, target)
 }
 
 // KeyTypeEventName is the kind of the key of the read of the name of a

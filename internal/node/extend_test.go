@@ -92,7 +92,7 @@ func typedQueue() catalog.Queue {
 }
 
 // Extend checks its target before its receipt: a name of no object of the
-// kind of the lease fails with OBJECT_NOT_FOUND, and a partition that the
+// kind of the extension fails with OBJECT_NOT_FOUND, and a partition that the
 // events of the target do not have with INVALID_REQUEST, whatever the
 // receipt. Then a receipt of another partition fails with TENANT_MISMATCH,
 // and a receipt that does not decode, of the other kind, or of another
@@ -116,23 +116,23 @@ func TestExtendChecksItsTargetBeforeItsReceipt(t *testing.T) {
 		none := reasons.Error{}
 		for _, c := range []struct {
 			name string
-			l    delivery.Lease
+			l    delivery.Extension
 			want reasons.Error
 		}{
-			{"a delivery of no target", delivery.Lease{Kind: delivery.LeaseDelivery, Target: "missing", Receipt: global}, reasons.ObjectNotFound},
-			{"a delivery of a Stream", delivery.Lease{Kind: delivery.LeaseDelivery, Target: "jobs", Receipt: global}, reasons.ObjectNotFound},
-			{"a scheduled event of a Consumer", delivery.Lease{Kind: delivery.LeaseScheduled, Target: "w", Receipt: global}, reasons.ObjectNotFound},
-			{"a tenant on a global typed Queue", delivery.Lease{Kind: delivery.LeaseDelivery, Target: "q", Tenant: tenantA, Receipt: "nope"}, reasons.InvalidRequest},
-			{"a tenant on a global Consumer", delivery.Lease{Kind: delivery.LeaseDelivery, Target: "w", Tenant: tenantA, Receipt: "nope"}, reasons.InvalidRequest},
-			{"no tenant on a Consumer with TENANT KEY", delivery.Lease{Kind: delivery.LeaseDelivery, Target: "tw", Receipt: "nope"}, reasons.InvalidRequest},
-			{"a receipt that does not decode", delivery.Lease{Kind: delivery.LeaseDelivery, Target: "w", Receipt: "nope"}, reasons.ReceiptInvalid},
-			{"a receipt of a tenant with no tenant", delivery.Lease{Kind: delivery.LeaseDelivery, Target: "w", Receipt: a}, reasons.TenantMismatch},
-			{"a receipt with no tenant with a tenant", delivery.Lease{Kind: delivery.LeaseDelivery, Target: "tw", Tenant: tenantA, Receipt: global}, reasons.TenantMismatch},
-			{"a receipt of another tenant", delivery.Lease{Kind: delivery.LeaseDelivery, Target: "tw", Tenant: testTenant(t, "tenant-b"), Receipt: a}, reasons.TenantMismatch},
-			{"a receipt of a delivery as a scheduled event", delivery.Lease{Kind: delivery.LeaseScheduled, Target: "jobs", Receipt: global}, reasons.ReceiptInvalid},
-			{"a receipt of a delivery of another object", delivery.Lease{Kind: delivery.LeaseDelivery, Target: "q", Receipt: global}, reasons.ReceiptInvalid},
-			{"the delivery with no tenant", delivery.Lease{Kind: delivery.LeaseDelivery, Target: "w", Receipt: global}, none},
-			{"the delivery of a tenant", delivery.Lease{Kind: delivery.LeaseDelivery, Target: "public.tw", Tenant: tenantA, Receipt: a}, none},
+			{"a delivery of no target", delivery.Extension{Kind: delivery.DeliveryExtension, Target: "missing", Receipt: global}, reasons.ObjectNotFound},
+			{"a delivery of a Stream", delivery.Extension{Kind: delivery.DeliveryExtension, Target: "jobs", Receipt: global}, reasons.ObjectNotFound},
+			{"a scheduled event of a Consumer", delivery.Extension{Kind: delivery.ScheduledExtension, Target: "w", Receipt: global}, reasons.ObjectNotFound},
+			{"a tenant on a global typed Queue", delivery.Extension{Kind: delivery.DeliveryExtension, Target: "q", Tenant: tenantA, Receipt: "nope"}, reasons.InvalidRequest},
+			{"a tenant on a global Consumer", delivery.Extension{Kind: delivery.DeliveryExtension, Target: "w", Tenant: tenantA, Receipt: "nope"}, reasons.InvalidRequest},
+			{"no tenant on a Consumer with TENANT KEY", delivery.Extension{Kind: delivery.DeliveryExtension, Target: "tw", Receipt: "nope"}, reasons.InvalidRequest},
+			{"a receipt that does not decode", delivery.Extension{Kind: delivery.DeliveryExtension, Target: "w", Receipt: "nope"}, reasons.ReceiptInvalid},
+			{"a receipt of a tenant with no tenant", delivery.Extension{Kind: delivery.DeliveryExtension, Target: "w", Receipt: a}, reasons.TenantMismatch},
+			{"a receipt with no tenant with a tenant", delivery.Extension{Kind: delivery.DeliveryExtension, Target: "tw", Tenant: tenantA, Receipt: global}, reasons.TenantMismatch},
+			{"a receipt of another tenant", delivery.Extension{Kind: delivery.DeliveryExtension, Target: "tw", Tenant: testTenant(t, "tenant-b"), Receipt: a}, reasons.TenantMismatch},
+			{"a receipt of a delivery as a scheduled event", delivery.Extension{Kind: delivery.ScheduledExtension, Target: "jobs", Receipt: global}, reasons.ReceiptInvalid},
+			{"a receipt of a delivery of another object", delivery.Extension{Kind: delivery.DeliveryExtension, Target: "q", Receipt: global}, reasons.ReceiptInvalid},
+			{"the delivery with no tenant", delivery.Extension{Kind: delivery.DeliveryExtension, Target: "w", Receipt: global}, none},
+			{"the delivery of a tenant", delivery.Extension{Kind: delivery.DeliveryExtension, Target: "public.tw", Tenant: tenantA, Receipt: a}, none},
 		} {
 			err := n.Delivery().Extend(t.Context(), c.l, 0, internalcap.MintLoopbackExtend())
 			if (c.want == none) != (err == nil) || (err != nil && !hasReasonOf(err, c.want)) {
@@ -160,7 +160,7 @@ func TestExtendMovesTheDeadlineOfTheDelivery(t *testing.T) {
 		global := deliverAll(t, n, "w", tenant.Key{}, 1)[""]
 		a := deliverAll(t, n, "tw", tenant.Key{}, 1)["tenant-a"]
 		sleepBubble(20 * time.Second)
-		if err := n.Delivery().Extend(t.Context(), delivery.Lease{Kind: delivery.LeaseDelivery, Target: "w", Receipt: global.Receipt}, 0, internalcap.MintLoopbackExtend()); err != nil {
+		if err := n.Delivery().Extend(t.Context(), delivery.Extension{Kind: delivery.DeliveryExtension, Target: "w", Receipt: global.Receipt}, 0, internalcap.MintLoopbackExtend()); err != nil {
 			t.Fatal(err)
 		}
 		sleepBubble(15 * time.Second)
@@ -285,7 +285,7 @@ func TestAWorkerWithNoTenantGetsTheEventsOfEveryTenant(t *testing.T) {
 	})
 }
 
-// A Queue takes the leases of its deliveries and of its scheduled events: a
+// A Queue extends the deadlines of its deliveries and of its scheduled events: a
 // worker of one tenant gets the events of its tenant, Extend moves the
 // deadline of a delivery and the visible_at of a VISIBLE AFTER event, and
 // refuses a VISIBLE AT event. CANCEL ON the Queue deletes a scheduled event
@@ -334,19 +334,19 @@ func TestTheLeasesOfAQueue(t *testing.T) {
 		if p := payloadOf(d); len(p) != 1 || p[0] != 2 || d.DeliverCount != 1 {
 			t.Fatalf("the worker of %s got the event %v with %d deliveries, want its visible event", first, p, d.DeliverCount)
 		}
-		if err := n.Delivery().Extend(t.Context(), delivery.Lease{Kind: delivery.LeaseDelivery, Target: "jobs", Tenant: tn, Receipt: d.Receipt}, 0, internalcap.MintLoopbackExtend()); err != nil {
+		if err := n.Delivery().Extend(t.Context(), delivery.Extension{Kind: delivery.DeliveryExtension, Target: "jobs", Tenant: tn, Receipt: d.Receipt}, 0, internalcap.MintLoopbackExtend()); err != nil {
 			t.Errorf("Extend of a delivery of the queue = %v", err)
 		}
-		if err := n.Delivery().Extend(t.Context(), delivery.Lease{Kind: delivery.LeaseScheduled, Target: "jobs", Tenant: tn, Receipt: after}, 0, internalcap.MintLoopbackExtend()); err != nil {
+		if err := n.Delivery().Extend(t.Context(), delivery.Extension{Kind: delivery.ScheduledExtension, Target: "jobs", Tenant: tn, Receipt: after}, 0, internalcap.MintLoopbackExtend()); err != nil {
 			t.Errorf("Extend of a VISIBLE AFTER event of the queue = %v", err)
 		}
-		if err := n.Delivery().Extend(t.Context(), delivery.Lease{Kind: delivery.LeaseScheduled, Target: "jobs", Tenant: tn, Receipt: at}, 0, internalcap.MintLoopbackExtend()); !hasReasonOf(err, reasons.ReceiptInvalid) {
+		if err := n.Delivery().Extend(t.Context(), delivery.Extension{Kind: delivery.ScheduledExtension, Target: "jobs", Tenant: tn, Receipt: at}, 0, internalcap.MintLoopbackExtend()); !hasReasonOf(err, reasons.ReceiptInvalid) {
 			t.Errorf("Extend of a VISIBLE AT event of the queue = %v, want RECEIPT_INVALID", err)
 		}
 		if _, err := executeTx(n.leader, t.Context(), tn, []queryprocessor.Step{{SQL: "CANCEL ON jobs RECEIPT $p1", Params: paramsOf(types.StringValue(canceled))}}, nil, nil); err != nil {
 			t.Errorf("CANCEL ON the queue = %v", err)
 		}
-		if err := n.Delivery().Extend(t.Context(), delivery.Lease{Kind: delivery.LeaseScheduled, Target: "jobs", Tenant: tn, Receipt: canceled}, 0, internalcap.MintLoopbackExtend()); !hasReasonOf(err, reasons.ReceiptInvalid) {
+		if err := n.Delivery().Extend(t.Context(), delivery.Extension{Kind: delivery.ScheduledExtension, Target: "jobs", Tenant: tn, Receipt: canceled}, 0, internalcap.MintLoopbackExtend()); !hasReasonOf(err, reasons.ReceiptInvalid) {
 			t.Errorf("Extend of a canceled event of the queue = %v, want RECEIPT_INVALID", err)
 		}
 		for i, want := range []uint64{1, 0} {
@@ -355,7 +355,7 @@ func TestTheLeasesOfAQueue(t *testing.T) {
 				t.Errorf("CANCEL ON the queue NAMED 'n' %d = %+v, %v, want matched_count=%d changed_count=%d", i+1, res, err, want, want)
 			}
 		}
-		if err := n.Delivery().Extend(t.Context(), delivery.Lease{Kind: delivery.LeaseScheduled, Target: "jobs", Tenant: tn, Receipt: named}, 0, internalcap.MintLoopbackExtend()); !hasReasonOf(err, reasons.ReceiptInvalid) {
+		if err := n.Delivery().Extend(t.Context(), delivery.Extension{Kind: delivery.ScheduledExtension, Target: "jobs", Tenant: tn, Receipt: named}, 0, internalcap.MintLoopbackExtend()); !hasReasonOf(err, reasons.ReceiptInvalid) {
 			t.Errorf("Extend of the event of the queue that CANCEL NAMED canceled = %v, want RECEIPT_INVALID", err)
 		}
 		if err := settleSQL(t, n, "DEFER ON jobs $p1 DELAY INTERVAL '1 second'", d.Receipt, tn); err != nil {

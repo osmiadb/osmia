@@ -99,7 +99,7 @@ func distinctGateTenants(t *testing.T, n *Node, count int) []string {
 	return nil
 }
 
-// Scenario 1: INSERT, queue ACK, and lease Extend all block at
+// Scenario 1: INSERT, queue ACK, and deadline Extend all block at
 // journalroom.Append when the WAL gate reaches 3 * CheckpointAmount, while
 // already-committed entries continue applying; releasing the checkpoint lets
 // all three commit.
@@ -198,8 +198,8 @@ func TestWALGateBlocksInsertAckExtendWhileCommittedEntriesApply(t *testing.T) {
 				}}, nil, nil)
 				ackDone <- err
 			case 2:
-				extDone <- n.Delivery().Extend(t.Context(), delivery.Lease{
-					Kind:    delivery.LeaseDelivery,
+				extDone <- n.Delivery().Extend(t.Context(), delivery.Extension{
+					Kind:    delivery.DeliveryExtension,
 					Target:  "tq",
 					Tenant:  deliveredTenant(t, dB),
 					Receipt: dB.Receipt,

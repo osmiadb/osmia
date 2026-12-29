@@ -73,6 +73,8 @@ func TestExtendMovesTheDeadlineOfADelivery(t *testing.T) {
 		if r := cl.settleReasons(t, ackAction(a).onLease("w", ""), ackAction(tn).onLease("tw", "acme"), ackAction(b).onLease("w", "")); r[0] != "" || r[1] != "" || r[2] != "RECEIPT_INVALID" {
 			t.Errorf("the ACKs after expiry committed = %q, want the extended deliveries in progress and the other expired", r)
 		}
+		checkFailure(t, "Extend of the expired delivery", cl.extend(t, &osmiav1.ExtendRequest{Receipt: b, Target: delivery}),
+			failure{connect.CodeFailedPrecondition, "RECEIPT_INVALID", map[string]string{"objectType": "CONSUMER", "objectName": "public.w"}})
 	}))
 }
 

@@ -622,10 +622,10 @@ func (cw *consumerWorker) refusalSteps() []refusalStep {
 		}),
 		func(ctx context.Context) (bool, error) { return cw.scheduleForExtend(ctx, tn, &sched) },
 		func(ctx context.Context) (bool, error) {
-			return cw.refuseExtend(ctx, workload.RefusalExtendTenant, &sched, history.Settlement{Action: history.SettleExtendScheduled, Target: workload.KeepStream, Tenant: otherTenant}, mismatch)
+			return cw.refuseExtend(ctx, workload.RefusalExtendTenant, &sched, history.Settlement{Action: history.SettleExtendScheduled, Target: workload.KeepStream, Tenant: otherTenant}, mismatch, "", "")
 		},
 		func(ctx context.Context) (bool, error) {
-			return cw.refuseExtend(ctx, workload.RefusalExtendTarget, &sched, history.Settlement{Action: history.SettleExtend, Target: workload.QueueName, Tenant: tn}, reasons.ReceiptInvalid.Reason())
+			return cw.refuseExtend(ctx, workload.RefusalExtendTarget, &sched, history.Settlement{Action: history.SettleExtend, Target: workload.QueueName, Tenant: tn}, reasons.ReceiptInvalid.Reason(), "QUEUE", publicName(workload.QueueName))
 		},
 	}
 }
@@ -761,7 +761,11 @@ func (cw *consumerWorker) refuseStaleExtend(ctx context.Context) (sent, done boo
 		return false, false, nil
 	}
 	serr := sendSettlement(ctx, cw.client.db, history.Settlement{Receipt: acked.Receipt, Action: history.SettleExtend, Target: acked.Target, Tenant: acked.Tenant})
-	done, err = cw.recordRefusal(workload.RefusalExtendStale, reasons.ReceiptInvalid.Reason(), "", "", serr, false)
+	typ := "CONSUMER"
+	if workload.IsQueueName(acked.Target) {
+		typ = "QUEUE"
+	}
+	done, err = cw.recordRefusal(workload.RefusalExtendStale, reasons.ReceiptInvalid.Reason(), typ, publicName(acked.Target), serr, false)
 	return true, done, err
 }
 
@@ -789,15 +793,16 @@ func (cw *consumerWorker) scheduleForExtend(ctx context.Context, tn string, sche
 }
 
 // refuseExtend sends the Extend s of the receipt of the scheduled event of
-// sched, which fails with the reason want, and records the answer as the
-// step step. It sends nothing when the EMIT of the event did not succeed.
-func (cw *consumerWorker) refuseExtend(ctx context.Context, step string, sched *scheduledProbe, s history.Settlement, want string) (bool, error) {
+// sched, which fails with the reason want and metadata (typ, name) unless typ
+// is "", and records the answer as the step step. It sends nothing when the
+// EMIT of the event did not succeed.
+func (cw *consumerWorker) refuseExtend(ctx context.Context, step string, sched *scheduledProbe, s history.Settlement, want, typ, name string) (bool, error) {
 	if sched.receipt == "" {
 		return true, nil
 	}
 	s.Receipt = sched.receipt
 	err := sendSettlement(ctx, cw.client.db, s)
-	return cw.recordRefusal(step, want, "", "", err, false)
+	return cw.recordRefusal(step, want, typ, name, err, false)
 }
 
 // The reads of reconcileUnsettled: reconcileReads is the most reads of all

@@ -141,9 +141,13 @@ func settleReceipt(tx ConsumerDMLContext, receipts receiptNamer, txTenant tenant
 	if reason, ok := s.Reason.Get(); ok && len(reason) > commitrequest.MaxReasonBytes {
 		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the REASON has %d bytes, more than the limit of %d bytes", len(reason), commitrequest.MaxReasonBytes))
 	}
+	target, err := receiptTargetOf(s.Target)
+	if err != nil {
+		return err
+	}
 	rc, err := streamkey.DecodeReceipt(s.Receipt)
 	if err != nil {
-		return dberr.NewMsg(reasons.ReceiptInvalid, dberr.Sprintf("the receipt is not a receipt; %s takes the receipt of a delivery", dberr.IdentOf(s.Action)))
+		return target.ReceiptInvalid(dberr.Sprintf("the receipt is not a receipt; %s takes the receipt of a delivery", dberr.IdentOf(s.Action)))
 	}
 	if err := receiptTenant(txTenant, rc.Tenant); err != nil {
 		return err
@@ -152,12 +156,12 @@ func settleReceipt(tx ConsumerDMLContext, receipts receiptNamer, txTenant tenant
 		return err
 	}
 	if rc.Kind != streamkey.ReceiptDelivery || catalog.ObjectID(rc.ObjectID) != s.Target.ID {
-		return dberr.NewMsg(reasons.ReceiptInvalid, dberr.Sprintf("the receipt is not the receipt of a delivery of %s", s.Target.NameIdent))
+		return target.ReceiptInvalid(dberr.Sprintf("the receipt is not the receipt of a delivery of %s", s.Target.NameIdent))
 	}
 	op := commitrequest.ConsumerSettle{
 		Stream: s.Target.Stream, Consumer: rc.ObjectID, Tenant: rc.Tenant,
 		EventID: rc.EventID, SeekEpoch: uint64(rc.SeekEpoch), Token: rc.Token.Raw(),
-		Reason: s.Reason,
+		Reason: s.Reason, Target: target,
 	}
 	if delay, ok := s.Delay.Get(); ok {
 		op.Delay = opt.Some(ids.DurationMicros(delay.Micros()))

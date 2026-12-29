@@ -458,22 +458,22 @@ func TestExtendChecksOrderAndReceipts(t *testing.T) {
 		}()
 
 		fs.ready = false
-		if err := svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "c", Receipt: "x"}, 0, internalcap.MintLoopbackExtend()); reasonOf(err) != reasons.LeaderUnavailable {
+		if err := svc.Extend(t.Context(), Extension{Kind: DeliveryExtension, Target: "c", Receipt: "x"}, 0, internalcap.MintLoopbackExtend()); reasonOf(err) != reasons.LeaderUnavailable {
 			t.Fatalf("not ready: got %v, want LEADER_UNAVAILABLE", err)
 		}
 		fs.ready = true
 
-		if err := svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "missing", Receipt: "x"}, 0, internalcap.MintLoopbackExtend()); reasonOf(err) != reasons.ObjectNotFound {
+		if err := svc.Extend(t.Context(), Extension{Kind: DeliveryExtension, Target: "missing", Receipt: "x"}, 0, internalcap.MintLoopbackExtend()); reasonOf(err) != reasons.ObjectNotFound {
 			t.Fatalf("missing target: got %v, want OBJECT_NOT_FOUND", err)
 		}
 		tnA := fakeTenantKey(t, "a")
-		if err := svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "c", Tenant: tnA, Receipt: "x"}, 0, internalcap.MintLoopbackExtend()); reasonOf(err) != reasons.InvalidRequest {
+		if err := svc.Extend(t.Context(), Extension{Kind: DeliveryExtension, Target: "c", Tenant: tnA, Receipt: "x"}, 0, internalcap.MintLoopbackExtend()); reasonOf(err) != reasons.InvalidRequest {
 			t.Fatalf("partition mismatch: got %v, want INVALID_REQUEST", err)
 		}
 
 		// Fenced tenant fails before inspecting receipt.
 		fs.fenced["a"] = [16]byte{7}
-		if err := svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "tc", Tenant: tnA, Receipt: "invalid"}, 0, internalcap.MintLoopbackExtend()); reasonOf(err) != reasons.TenantFenced {
+		if err := svc.Extend(t.Context(), Extension{Kind: DeliveryExtension, Target: "tc", Tenant: tnA, Receipt: "invalid"}, 0, internalcap.MintLoopbackExtend()); reasonOf(err) != reasons.TenantFenced {
 			t.Fatalf("fenced before receipt: got %v, want TENANT_FENCED", err)
 		}
 		delete(fs.fenced, "a")
@@ -485,26 +485,26 @@ func TestExtendChecksOrderAndReceipts(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, tc := range []struct {
-			name  string
-			lease Lease
-			want  reasons.Error
+			name string
+			ext  Extension
+			want reasons.Error
 		}{
-			{"bad receipt", Lease{Kind: LeaseDelivery, Target: "tc", Tenant: tnA, Receipt: "not-a-receipt"}, reasons.ReceiptInvalid},
-			{"tenant mismatch", Lease{Kind: LeaseDelivery, Target: "tc", Tenant: fakeTenantKey(t, "b"), Receipt: validDelivery}, reasons.TenantMismatch},
-			{"wrong kind", Lease{Kind: LeaseScheduled, Target: "ts", Tenant: tnA, Receipt: validDelivery}, reasons.ReceiptInvalid},
+			{"bad receipt", Extension{Kind: DeliveryExtension, Target: "tc", Tenant: tnA, Receipt: "not-a-receipt"}, reasons.ReceiptInvalid},
+			{"tenant mismatch", Extension{Kind: DeliveryExtension, Target: "tc", Tenant: fakeTenantKey(t, "b"), Receipt: validDelivery}, reasons.TenantMismatch},
+			{"wrong kind", Extension{Kind: ScheduledExtension, Target: "ts", Tenant: tnA, Receipt: validDelivery}, reasons.ReceiptInvalid},
 		} {
-			if err := svc.Extend(t.Context(), tc.lease, 0, internalcap.MintLoopbackExtend()); reasonOf(err) != tc.want {
+			if err := svc.Extend(t.Context(), tc.ext, 0, internalcap.MintLoopbackExtend()); reasonOf(err) != tc.want {
 				t.Fatalf("%s: got %v, want %v", tc.name, err, tc.want)
 			}
 		}
-		if err := svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "tc", Tenant: tnA, Receipt: validDelivery}, 0, internalcap.MintLoopbackExtend()); err != nil {
+		if err := svc.Extend(t.Context(), Extension{Kind: DeliveryExtension, Target: "tc", Tenant: tnA, Receipt: validDelivery}, 0, internalcap.MintLoopbackExtend()); err != nil {
 			t.Fatalf("valid delivery extend: %v", err)
 		}
 		// Fenced at commit time.
 		fs.commitFn = func(context.Context, ids.ShardID, commitrequest.StreamOp, keyspace.Tenant, commitrequest.DiskFullPolicy) (commitrequest.Answer, error) {
 			return commitrequest.Answer{}, &commitrequest.FenceRejected{Fenced: true, FenceID: [16]byte{9}}
 		}
-		if err := svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "tc", Tenant: tnA, Receipt: validDelivery}, 0, internalcap.MintLoopbackExtend()); reasonOf(err) != reasons.TenantFenced {
+		if err := svc.Extend(t.Context(), Extension{Kind: DeliveryExtension, Target: "tc", Tenant: tnA, Receipt: validDelivery}, 0, internalcap.MintLoopbackExtend()); reasonOf(err) != reasons.TenantFenced {
 			t.Fatalf("fenced at commit: got %v, want TENANT_FENCED", err)
 		}
 		// Invalid zero object ID passes decode but settleReceipt rejects it.

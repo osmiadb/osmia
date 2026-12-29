@@ -137,8 +137,8 @@ func wantConsumerExpire(l *kvstage.Loads, op commitrequest.ConsumerExpire) {
 
 // receiptInvalid is the failure of a settlement whose receipt names no
 // delivery in progress.
-func receiptInvalid() error {
-	return dberr.New(reasons.ReceiptInvalid, "the receipt names no delivery in progress: the delivery was settled, its expiry committed, a SEEK or a FENCE TENANT of its tenant came after it, its event or its Consumer was deleted, or the receipt is not a receipt of a delivery")
+func receiptInvalid(target commitrequest.ReceiptTarget) error {
+	return target.ReceiptInvalid(dberr.Const("the receipt names no delivery in progress: the delivery was settled, its expiry committed, a SEEK or a FENCE TENANT of its tenant came after it, its event or its Consumer was deleted, or the receipt is not a receipt of a delivery"))
 }
 
 // settle settles the delivery that op names. It fails with RECEIPT_INVALID
@@ -158,14 +158,14 @@ func (s *consumerSettler) settle(op commitrequest.ConsumerSettle) kvstage.Step[s
 		return ab.Into[struct{}]()
 	}
 	if !found || c.sched.dropFence.Active() || !c.metaHas {
-		return kvstage.Fault[struct{}](receiptInvalid())
+		return kvstage.Fault[struct{}](receiptInvalid(op.Target))
 	}
 	t, ab, ok := s.core.ctenant(c, op.Tenant).Unwrap()
 	if !ok {
 		return ab.Into[struct{}]()
 	}
 	if !t.has {
-		return kvstage.Fault[struct{}](receiptInvalid())
+		return kvstage.Fault[struct{}](receiptInvalid(op.Target))
 	}
 	f, b, step := s.core.activeOf(c, t, op.EventID)
 	found, ab, ok = step.Unwrap()
@@ -174,9 +174,9 @@ func (s *consumerSettler) settle(op commitrequest.ConsumerSettle) kvstage.Step[s
 	}
 	switch {
 	case !found || f.Token != op.Token || uint64(f.ReceiptSeekEpoch) != op.SeekEpoch:
-		return kvstage.Fault[struct{}](receiptInvalid())
+		return kvstage.Fault[struct{}](receiptInvalid(op.Target))
 	case !f.Delivering() && (f.State != consumerkey.StateRetryWaiting || !defectOn(defectAckAfterExpiry)):
-		return kvstage.Fault[struct{}](receiptInvalid())
+		return kvstage.Fault[struct{}](receiptInvalid(op.Target))
 	}
 	if op.Reason.IsSome() && op.Action != commitrequest.SettleAck && op.Action != commitrequest.SettleExtend {
 		f.LastError = op.Reason

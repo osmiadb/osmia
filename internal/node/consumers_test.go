@@ -176,7 +176,7 @@ func (closedJournal) Append(context.Context, []byte) (logentry.Appended, error) 
 func (closedJournal) WaitCommitted(context.Context, logentry.Ticket) error { return journal.ErrClosed }
 
 // Extend runs on the shard of the partition of the request alone: on a
-// shard that takes no entry it fails with LEADER_UNAVAILABLE, and a lease of
+// shard that takes no entry it fails with LEADER_UNAVAILABLE, and a deadline of
 // another partition keeps its shard.
 func TestExtendOfAShardThatIsNotAvailableFailsAlone(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -199,10 +199,10 @@ func TestExtendOfAShardThatIsNotAvailableFailsAlone(t *testing.T) {
 			ReadChunk: queryprocessor.ReadChunk(stateViews{views}), ReadState: stateReader(views), Consumers: consumersOnly(n.consumerUpkeep.Source(sh.id)),
 		})})
 		t.Cleanup(func() { sh.state.Store(live) })
-		if err := n.Delivery().Extend(t.Context(), delivery.Lease{Kind: delivery.LeaseDelivery, Target: "tw", Tenant: deliveredTenant(t, a), Receipt: a.Receipt}, 0, internalcap.MintLoopbackExtend()); !hasReasonOf(err, reasons.LeaderUnavailable) {
+		if err := n.Delivery().Extend(t.Context(), delivery.Extension{Kind: delivery.DeliveryExtension, Target: "tw", Tenant: deliveredTenant(t, a), Receipt: a.Receipt}, 0, internalcap.MintLoopbackExtend()); !hasReasonOf(err, reasons.LeaderUnavailable) {
 			t.Fatalf("Extend on the shard that takes no entry = %v, want LEADER_UNAVAILABLE", err)
 		}
-		if err := n.Delivery().Extend(t.Context(), delivery.Lease{Kind: delivery.LeaseDelivery, Target: "w", Receipt: global.Receipt}, 0, internalcap.MintLoopbackExtend()); err != nil {
+		if err := n.Delivery().Extend(t.Context(), delivery.Extension{Kind: delivery.DeliveryExtension, Target: "w", Receipt: global.Receipt}, 0, internalcap.MintLoopbackExtend()); err != nil {
 			t.Fatalf("Extend on the Global Shard = %v, want nil", err)
 		}
 	})

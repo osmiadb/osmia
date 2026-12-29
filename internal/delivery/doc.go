@@ -1,5 +1,5 @@
 // Package delivery manages worker subscriptions, pull-credit dispatching,
-// event column decoding, and lease extension (Extend) for Consumers, Queues,
+// event column decoding, and deadline extension (Extend) for Consumers, Queues,
 // and Schedules across a node's Data Shards.
 //
 // The package isolates consumer delivery behind narrow interfaces
@@ -140,13 +140,13 @@
 // Stop cancels Service.ctx, detaches every worker, and waits for the last step
 // of every dispatcher.
 //
-// # Lease extension
+// # Deadline extension
 //
 // Extend checks cap.CheckTenant(l.Tenant) first and rejects loopback caps
 // while AuthEnabled is true. It validates the target object in Meta and
 // partition ownership before live authorization (for non-loopback caps),
 // shard resolution, Data Shard catch-up, tenant fence lookup, or receipt
 // decoding, rejecting mismatched partitions with TENANT_MISMATCH and
-// malformed, wrong-kind, wrong-object, or inactive leases with
+// malformed, wrong-kind, wrong-object, or inactive receipts with
 // RECEIPT_INVALID.
 package delivery

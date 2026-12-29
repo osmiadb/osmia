@@ -67,7 +67,7 @@ CREATE SCHEDULE sync_exchange_rates WITH (
 ## 受け取りと決着
 
 * ワーカーは `Consume` RPC で Schedule に直接つなぐ（`SubscribeInit.target` に Schedule の名前を指定し、`tenant` は指定しない。[API](api.ja.md#grpc-サービス定義)）。1 つの Schedule に複数のワーカーをつなぐと、ティックを競合消費する。
-* 決着は `ACK / NAK / DEFER / TERM ON <schedule> <receipt>` で行い、リースの延長は `Extend` RPC（`delivery`）で行う（[`ACK` / `NAK` / `DEFER` / `TERM`](consumers.ja.md#ack--nak--defer--term)）。決着はテナントを指定しない Global Shard のトランザクションで送る。同じトランザクションで、グローバルテーブルの更新や、テナントの Queue への [`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) とあわせて確定できる。
+* 決着は `ACK / NAK / DEFER / TERM ON <schedule> <receipt>` で行い、期限の延長は `Extend` RPC（`delivery`）で行う（[`ACK` / `NAK` / `DEFER` / `TERM`](consumers.ja.md#ack--nak--defer--term)）。決着はテナントを指定しない Global Shard のトランザクションで送る。同じトランザクションで、グローバルテーブルの更新や、テナントの Queue への [`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) とあわせて確定できる。
 * `EMIT INTO <schedule>` と `CANCEL ON <schedule>` は書けない（`INVALID_REQUEST`）。ティックを積めるのは、自動発火と `TRIGGER SCHEDULE` だけである。
 * 未決着のティックの読み取り（`FROM unsettled_events(<schedule>)`）、DLQ の読み取り・再投入・削除（`FROM dead_letters(<schedule>)`、`REDRIVE FROM dead_letters(<schedule>)`、`DELETE FROM dead_letters(<schedule>)`）、および完了記録の読み取り（`FROM completed_events(<schedule>)`）は、[Queue を読む](queues.ja.md#queue-を読む)と同じ規則で働く。`unsettled_events(<schedule>)` と `dead_letters(<schedule>)` の列は、基本システム列、`_scheduled_at`、`_trigger` の後ろに、それぞれの関数の状態列が並ぶ。`completed_events(<schedule>)` の列は、グローバル Queue の場合と同じである。`scheduled_events(<schedule>)` は持たない（ティックは積んだ時点で見える）。
 * 再投入（`REDRIVE`）は `max_size` の上限を検査し、超える場合は `BUFFER_FULL` とする。

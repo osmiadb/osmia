@@ -24,7 +24,7 @@ import (
 // leads alone.
 //
 // The Adjudicator keeps the deliveries of the Consumers from a fenced
-// tenant itself. Extend extends no lease of a fenced tenant: it checks the
+// tenant itself. Extend extends no deadline of a fenced tenant: it checks the
 // fence before the receipt, and its commit fails when the tenant is fenced
 // at the commit.
 

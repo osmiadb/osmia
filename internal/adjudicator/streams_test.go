@@ -176,7 +176,15 @@ func named(e commitrequest.StreamEmit, name string, ignore bool) commitrequest.S
 
 // cancelOf returns a CANCEL of the event of the scheduled EMIT e.
 func cancelOf(e commitrequest.StreamEmit) commitrequest.StreamCancel {
-	return commitrequest.StreamCancel{Stream: e.Stream, Tenant: tenantOfParts(e.Event.HasTenant, ids.TenantTypeID(e.Event.TenantTypeID), e.Event.Tenant), EventID: e.Event.EventID, Token: e.Schedule.Token}
+	kind := commitrequest.ReceiptObjectStream
+	if e.Limits.IsQueue {
+		kind = commitrequest.ReceiptObjectQueue
+	}
+	target, err := commitrequest.NewReceiptTarget(kind, dberr.Qualified(testTargetIdent("public"), testTargetIdent(fmt.Sprintf("s%d", e.Stream))))
+	if err != nil {
+		panic(err)
+	}
+	return commitrequest.StreamCancel{Stream: e.Stream, Tenant: tenantOfParts(e.Event.HasTenant, ids.TenantTypeID(e.Event.TenantTypeID), e.Event.Tenant), EventID: e.Event.EventID, Token: e.Schedule.Token, Target: target}
 }
 
 // commitOps commits the operations as one request.

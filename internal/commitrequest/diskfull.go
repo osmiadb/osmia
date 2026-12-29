@@ -15,7 +15,7 @@ const (
 	DiskFullAllowInternal
 	// DiskFullAdmitClient admits client operations guaranteed to reclaim space
 	// or stop further growth (TRUNCATE, DROP, PURGE TENANT, CANCEL,
-	// DROP OUTBOX, settlements, scheduled lease extensions, and tenant fences).
+	// DROP OUTBOX, settlements, scheduled event deadline extensions, and tenant fences).
 	DiskFullAdmitClient
 	// DiskFullRejectClient rejects the commit with DISK_FULL while free disk
 	// space is below disk_write_stop_bytes.

@@ -61,3 +61,23 @@ func TestWorkBaselineConsumerDeliver(t *testing.T) {
 		})
 	})
 }
+
+func TestWorkBaselineStaleAck(t *testing.T) {
+	sizes := workmeter.Sizes{Small: 10, Large: 100}
+	workmeter.Check(t, "stale ACK state views", sizes, workmeter.Flat{Slack: 2}, func(n int) uint64 {
+		e, c := setupDeliverBaseline(t, n, false)
+		ds := e.deliver(t, c, n)
+		if len(ds) != n {
+			t.Fatalf("deliver(%d) returned %d deliveries, want %d", n, len(ds), n)
+		}
+		if err := e.settle(t, c, ds[0], commitrequest.SettleAck, 0, false); err != nil {
+			t.Fatalf("first ACK: %v", err)
+		}
+		views := e.cs.viewCount()
+		err := e.settle(t, c, ds[0], commitrequest.SettleAck, 0, false)
+		assertReceiptInvalidTarget(t, "stale ACK", err, "CONSUMER", fmt.Sprintf("public.c%d", c.ID))
+		gotViews := uint64(e.cs.viewCount() - views)
+		t.Logf("stale ACK n=%d: views=%d", n, gotViews)
+		return gotViews
+	})
+}

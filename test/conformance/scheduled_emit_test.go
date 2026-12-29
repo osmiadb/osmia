@@ -365,7 +365,10 @@ func TestCancelDeletesAScheduledEvent(t *testing.T) {
 			res = cl.sendNotRecorded(t, inTenant("acme", emitInto("tev", "purged", "VISIBLE AFTER INTERVAL '1 hour'")))
 			receipts["purged"] = receiptOf(t, res.GetResults()[0])
 
-			invalid := failure{code: connect.CodeFailedPrecondition, reason: "RECEIPT_INVALID"}
+			invalid := failure{code: connect.CodeFailedPrecondition, reason: "RECEIPT_INVALID", metadata: map[string]string{"objectType": "STREAM", "objectName": "public.ev"}}
+			invalidTev := failure{code: connect.CodeFailedPrecondition, reason: "RECEIPT_INVALID", metadata: map[string]string{"objectType": "STREAM", "objectName": "public.tev"}}
+			invalidGQ := failure{code: connect.CodeFailedPrecondition, reason: "RECEIPT_INVALID", metadata: map[string]string{"objectType": "QUEUE", "objectName": "public.gq"}}
+			invalidTQ := failure{code: connect.CodeFailedPrecondition, reason: "RECEIPT_INVALID", metadata: map[string]string{"objectType": "QUEUE", "objectName": "public.tq"}}
 			cancel := func(typ string) *osmiav1.SqlStep { return sqlStep("CANCEL ON ev RECEIPT $p1", receipts[typ]) }
 			tenantCancel := func(typ string) *osmiav1.SqlStep { return sqlStep("CANCEL ON tev RECEIPT $p1", receipts[typ]) }
 			checkCount(t, "a CANCEL", cl.emitIn(t, "", cancel("canceled"))[0], 1)
@@ -390,7 +393,7 @@ func TestCancelDeletesAScheduledEvent(t *testing.T) {
 			cl.emitIn(t, "", sqlStep("TRUNCATE STREAM ev"))
 			checkFailure(t, "a CANCEL after TRUNCATE STREAM", cl.executeTx(t, inTenant("", cancel("truncated"))), invalid)
 			cl.emitIn(t, "acme", sqlStep("PURGE TENANT FORCE"))
-			checkFailure(t, "a CANCEL after PURGE TENANT", cl.executeTx(t, inTenant("acme", tenantCancel("purged"))), invalid)
+			checkFailure(t, "a CANCEL after PURGE TENANT", cl.executeTx(t, inTenant("acme", tenantCancel("purged"))), invalidTev)
 			cl.failsIn(t, "", invalid, cancel("dropped"))
 			cl.execDDL(t, sqlStep("DROP STREAM dropped"))
 			cl.failsIn(t, "", failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "STREAM", "objectName": "public.dropped"}},
@@ -402,8 +405,8 @@ func TestCancelDeletesAScheduledEvent(t *testing.T) {
 			wrongPartition := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}
 			cl.failsIn(t, "", wrongPartition, sqlStep("CANCEL ON tq RECEIPT $p1", receipts["kept"]))
 			cl.failsIn(t, "acme", wrongPartition, sqlStep("CANCEL ON gq NAMED 'n'"))
-			cl.failsIn(t, "", invalid, sqlStep("CANCEL ON gq RECEIPT $p1", receipts["kept"]))
-			cl.failsIn(t, "acme", invalid, sqlStep("CANCEL ON tq RECEIPT $p1", receipts["acme"]))
+			cl.failsIn(t, "", invalidGQ, sqlStep("CANCEL ON gq RECEIPT $p1", receipts["kept"]))
+			cl.failsIn(t, "acme", invalidTQ, sqlStep("CANCEL ON tq RECEIPT $p1", receipts["acme"]))
 			checkCount(t, "a CANCEL by a name that no event of the queue has", cl.emitIn(t, "acme", sqlStep("CANCEL ON tq NAMED 'n'"))[0], 0)
 			for _, target := range []string{"w", "missing"} {
 				got := cl.executeTx(t, inTenant("", sqlStep("CANCEL ON "+target+" RECEIPT $p1", receipts["kept"])))
@@ -682,7 +685,7 @@ func TestAnInteractiveTransactionCancelsItsOwnScheduledEvent(t *testing.T) {
 			t.Errorf("the Stream has the scheduled events %v, and the statements returned %v, want the event of the EMIT after the CANCEL alone, with its ID and receipt", scheduled, returned[0])
 		}
 		got := cl.executeTx(t, inTenant("", sqlStep("CANCEL ON ev RECEIPT $p1", stringValue(returned[0][1]))))
-		checkFailure(t, "a CANCEL of the canceled event", got, failure{code: connect.CodeFailedPrecondition, reason: "RECEIPT_INVALID"})
+		checkFailure(t, "a CANCEL of the canceled event", got, failure{code: connect.CodeFailedPrecondition, reason: "RECEIPT_INVALID", metadata: map[string]string{"objectType": "STREAM", "objectName": "public.ev"}})
 		cl.emitIn(t, "", sqlStep("CANCEL ON ev RECEIPT $p1", stringValue(returned[0][3])))
 	}))
 }

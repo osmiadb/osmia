@@ -36,7 +36,7 @@ func queued(_ *Node, w *delivery.Worker) (int, bool) {
 
 // A fenced tenant takes no delivery: the worker of the tenant alone stays
 // open and gets nothing, and the worker of every tenant gets the events of
-// the other tenant of the shard. The commit of an extension of a lease of
+// the other tenant of the shard. The commit of an extension of a deadline of
 // the fenced tenant fails with the fence. UNFENCE TENANT wakes the workers,
 // and the worker of the tenant gets the event that the fence gave back
 // again, with one delivery, and the next event.

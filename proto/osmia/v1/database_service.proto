@@ -32,7 +32,7 @@ service DatabaseService {
   // Consumer subscription. Delivery is a pull with credits, and it has backpressure.
   rpc Consume(stream ConsumeRequest) returns (stream ConsumeResponse);
 
-  // Lease extension outside a transaction. It extends one lease of one partition: a delivery or a scheduled event.
+  // Deadline extension outside a transaction. It extends one deadline of one partition: a delivery or a scheduled event.
   rpc Extend(ExtendRequest) returns (ExtendResponse);
 
   // Statement for operational control. It is not a transaction. It sends exactly one statement.

@@ -110,7 +110,13 @@ func TestEveryTxMutatorReturnsTxTooLargeImmediately(t *testing.T) {
 			_, err := tx.EmitAsync(3, catalog.KindStream, "public.s", qualifiedIdent("public.s"), nameIdent("schema", "public"), nameIdent("object", "s"), kt, logentry.StreamEvent{Payload: logentry.NewEventBytes([]byte("p"))})
 			return err
 		}},
-		{"Cancel", func(_ *testing.T, tx *Tx) error { return tx.Cancel(receipt) }},
+		{"Cancel", func(_ *testing.T, tx *Tx) error {
+			target, err := commitrequest.NewReceiptTarget(commitrequest.ReceiptObjectStream, qualifiedIdent("public.s"))
+			if err != nil {
+				return err
+			}
+			return tx.Cancel(receipt, target)
+		}},
 		{"Settle", func(_ *testing.T, tx *Tx) error {
 			return tx.Settle(commitrequest.ConsumerSettle{Stream: 3, Consumer: 9, Tenant: kt, EventID: [16]byte{1}, SeekEpoch: 1, Token: 1, Action: commitrequest.SettleAck})
 		}},

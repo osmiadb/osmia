@@ -6,6 +6,7 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -114,6 +115,24 @@ func (k ObjectKind) ObjectType() string {
 		return ObjectSchedule
 	}
 	return k.String()
+}
+
+// ReceiptKind maps a catalog object kind that owns receipts to its
+// commitrequest.ReceiptObjectKind.
+func (k ObjectKind) ReceiptKind() (commitrequest.ReceiptObjectKind, bool) {
+	switch k {
+	case KindStream:
+		return commitrequest.ReceiptObjectStream, true
+	case KindQueue:
+		return commitrequest.ReceiptObjectQueue, true
+	case KindConsumer:
+		return commitrequest.ReceiptObjectConsumer, true
+	case KindSchedule:
+		return commitrequest.ReceiptObjectSchedule, true
+	case KindNamespace, KindTable, KindType:
+		return 0, false
+	}
+	return 0, false
 }
 
 // DescriptorKey returns the descriptor key of the object id.

@@ -454,7 +454,7 @@ func FuzzEvalParameterizedQueries(f *testing.F) {
 		[]byte("Asia/Tokyo"),
 		[]byte("America/New_York"),
 		[]byte("2026-01-15T09:00:00Z"),
-		[]byte("1 day"),
+		[]byte("1d"),
 		[]byte(`{"a":1}`),
 		[]byte("x"),
 		[]byte(execFuzzSentinel),

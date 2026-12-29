@@ -92,7 +92,9 @@ type task struct {
 	// at is the deadline of the task while it is waiting. end is the
 	// reading of clock.ElapsedNow at which the elapsed timer wakes the task
 	// while it is elapsing (possibly floored by frozenWaitBackoff), and
-	// exactEnd is the unfloored elapsed end. waitMono records the
+	// exactEnd is the unfloored elapsed end. clockEnd is the reading of the
+	// MonoNow of the clock at which the duration has passed, from which
+	// Quiet reports the deadline. waitMono records the
 	// clock.Virtual monotonic reading at the previous Next.After wait in
 	// free mode, preserved across Next.More steps, so repeated zero-progress
 	// waits back off without delaying clock advances. index is its place in
@@ -100,6 +102,7 @@ type task struct {
 	at       time.Time
 	end      clock.Mono
 	exactEnd clock.Mono
+	clockEnd clock.Mono
 	waitMono opt.Val[clock.Mono]
 	index    int
 	// slot is the place of the task in the tasks of the executor.
@@ -316,9 +319,10 @@ func (e *Executor) waitLocked(t *task, next Next) bool {
 	case next.After > 0:
 		elapsed := clock.ElapsedNow(e.clock)
 		t.exactEnd = elapsed.Add(next.After)
+		mono := e.clock.MonoNow()
+		t.clockEnd = mono.Add(next.After)
 		end := t.exactEnd
 		if v, ok := e.clock.(*clock.Virtual); ok && v.Read().Frozen {
-			mono := v.MonoNow()
 			if prev, has := t.waitMono.Get(); has && mono == prev {
 				end = elapsed.Add(max(next.After, frozenWaitBackoff))
 			}

@@ -742,7 +742,7 @@ func TestFrozenVirtualAfterBackoffPreservesAdvancePrecision(t *testing.T) {
 			if !quiet {
 				t.Fatal("Quiet() = false while backed off with no Advance, want true")
 			}
-			if want := v.Now(); !next.Equal(want) {
+			if want := v.Now().Add(time.Nanosecond); !next.Equal(want) {
 				t.Fatalf("Quiet() next = %s, want %s", next, want)
 			}
 			closeTask(t, task)
@@ -930,6 +930,83 @@ func TestPauseAdvanceResumeReleasesBackoff(t *testing.T) {
 		}
 		closeTask(t, task)
 		closeTask(t, other)
+		if err := ex.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// TestFrozenVirtualBackedOffTaskRunsByAdvancingToQuiet verifies that a loop
+// of RunUntilQuiet and Advance to the deadline of Quiet reaches a backed-off
+// task after OS time passed its duration on a frozen Virtual.
+func TestFrozenVirtualBackedOffTaskRunsByAdvancingToQuiet(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := frozen()
+		ex := background.New(background.Options{Clock: v})
+		due := v.MonoNow().Add(time.Nanosecond)
+		var steps atomic.Int64
+		var done atomic.Bool
+		task := ex.Register("probe", background.Maintenance, func(context.Context) (background.Next, error) {
+			steps.Add(1)
+			if rem := due.Sub(v.MonoNow()); rem > 0 {
+				return background.Next{After: rem}, nil
+			}
+			done.Store(true)
+			return background.Next{}, nil
+		}, noFailure(t))
+		task.Wake()
+		synctest.Wait()
+		// The second wait at the same frozen MonoNow activates the backoff.
+		sleep(t, time.Nanosecond)
+		if got := steps.Load(); got != 2 {
+			t.Fatalf("after second wait at frozen instant, steps = %d, want 2", got)
+		}
+		// OS monotonic time passes the duration, inside the backoff.
+		sleep(t, time.Millisecond)
+		// The bound makes a deadline that does not move the clock fail the
+		// test instead of spinning.
+		for range 10 {
+			ex.RunUntilQuiet()
+			if done.Load() {
+				break
+			}
+			_, next := ex.Quiet()
+			if d := next.Sub(v.Now()); d > 0 {
+				if _, err := v.Advance(d); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if !done.Load() {
+			t.Fatalf("task did not run by advancing to the deadline of Quiet, steps = %d", steps.Load())
+		}
+		closeTask(t, task)
+		if err := ex.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// TestFrozenVirtualQuietDeadlineDoesNotDrift verifies that the deadline of a
+// task waiting for a duration stays while OS time passes on a frozen Virtual.
+func TestFrozenVirtualQuietDeadlineDoesNotDrift(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := frozen()
+		ex := background.New(background.Options{Clock: v})
+		task := ex.Register("probe", background.Maintenance, func(context.Context) (background.Next, error) {
+			return background.Next{After: 10 * time.Second}, nil
+		}, noFailure(t))
+		task.Wake()
+		synctest.Wait()
+		want := v.Now().Add(10 * time.Second)
+		if quiet, next := ex.Quiet(); !quiet || !next.Equal(want) {
+			t.Fatalf("Quiet() = (%t, %s), want (true, %s)", quiet, next, want)
+		}
+		sleep(t, time.Second)
+		if quiet, next := ex.Quiet(); !quiet || !next.Equal(want) {
+			t.Fatalf("Quiet() after 1s of OS time = (%t, %s), want (true, %s)", quiet, next, want)
+		}
+		closeTask(t, task)
 		if err := ex.Close(); err != nil {
 			t.Fatal(err)
 		}

@@ -119,8 +119,13 @@
 // In the free mode, a task waiting for a duration has work only once its
 // duration passes on the elapsed reading, never because the wall clock moved
 // ahead of it. For quiet, its earliest deadline is the current clock time
-// plus the non-negative remaining unfloored duration. Advancing a
-// clock.Virtual past that duration also advances the elapsed reading and
+// plus the non-negative part of the unfloored duration that the monotonic
+// reading of the clock has not passed. That reading stands on a frozen
+// clock.Virtual, so the deadline does not come closer as OS time passes,
+// and an advance to the deadline reaches the duration even while the task
+// is backed off. A set of the wall clock does not move the reading.
+// Advancing a clock.Virtual past that duration also advances the elapsed
+// reading and
 // wakes the executor, so backgroundtest.RunFor runs the step in
 // RunUntilQuiet without waiting on real time. A jump of the wall clock alone
 // leaves the task not due, so RunUntilQuiet returns at once and Quiet
@@ -337,7 +342,7 @@ func (e *Executor) Quiet() (bool, time.Time) {
 	e.mu.Lock()
 	now, mono := e.nowAndMono()
 	quiet := e.tasksQuietLocked(now, mono)
-	next := e.earliestLocked(now, mono)
+	next := e.earliestLocked(now)
 	stages := slices.Clone(e.stages)
 	e.mu.Unlock()
 	for _, s := range stages {
@@ -423,20 +428,23 @@ func (e *Executor) tasksQuietLocked(now time.Time, mono clock.Mono) bool {
 }
 
 // earliestLocked returns the earliest deadline of the tasks whose class is
-// not paused, computing the deadline of a task waiting for a duration in the
-// free mode as now plus its non-negative remaining unfloored duration from
-// mono, or the zero time when they have none. The caller holds mu.
-func (e *Executor) earliestLocked(now time.Time, mono clock.Mono) time.Time {
+// not paused, or the zero time when they have none. In the free mode, the
+// deadline of a task waiting for a duration is now plus the non-negative
+// time from the monotonic reading of the clock to its clockEnd. The elapsed
+// reading is not used here, because it moves while now stands on a frozen
+// clock.Virtual. The caller holds mu.
+func (e *Executor) earliestLocked(now time.Time) time.Time {
 	at, ok := earliestAt(&e.waiting, &e.paused)
 	if e.stepped {
 		return at
 	}
+	clockMono := e.clock.MonoNow()
 	for c := range classCount {
 		if e.paused[c] {
 			continue
 		}
 		for t := range e.elapsing[c].All() {
-			cand := now.Add(max(0, t.exactEnd.Sub(mono)))
+			cand := now.Add(max(0, t.clockEnd.Sub(clockMono)))
 			if !ok || cand.Before(at) {
 				at, ok = cand, true
 			}

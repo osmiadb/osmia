@@ -655,8 +655,8 @@ func TestExplainNamesTheReadsOfAStreamAsTheirConflictsDo(t *testing.T) {
 		for i, tc := range []struct{ read, write string }{
 			{"SELECT _seq FROM %s AS e WHERE _seq >= 1", "EMIT INTO %s (type, payload) VALUES ('e', X'')"},
 			{"SELECT _seq FROM %s WHERE _emitted_at >= NOW()", "EMIT INTO %s (type, payload) VALUES ('e', X'')"},
-			{"SELECT _seq FROM scheduled_events(%s) AS s", "EMIT INTO %s (type, payload) VALUES ('e', X'') VISIBLE AFTER INTERVAL '1 hour'"},
-			{"SELECT _seq FROM scheduled_events(%s)", "EMIT INTO %s (type, payload) VALUES ('e', X'') VISIBLE AFTER INTERVAL '1 hour'"},
+			{"SELECT _seq FROM scheduled_events(%s) AS s", "EMIT INTO %s (type, payload) VALUES ('e', X'') VISIBLE AFTER 1h"},
+			{"SELECT _seq FROM scheduled_events(%s)", "EMIT INTO %s (type, payload) VALUES ('e', X'') VISIBLE AFTER 1h"},
 		} {
 			stream := "ev" + strconv.Itoa(i)
 			cl.execDDL(t, sqlStep("CREATE STREAM "+stream+" "+globalEvents))
@@ -756,7 +756,7 @@ func TestExplainNamesTheReadsOfABatchAsItsConflictsDo(t *testing.T) {
 					return sqlBatch("EMIT INTO ev (type, payload) VALUES ('e', X'')")
 				}},
 				{"SELECT _seq FROM scheduled_events(ev)", func(int) *osmiav1.ExecuteTxRequest {
-					return sqlBatch("EMIT INTO ev (type, payload) VALUES ('e', X'') VISIBLE AFTER INTERVAL '1 hour'")
+					return sqlBatch("EMIT INTO ev (type, payload) VALUES ('e', X'') VISIBLE AFTER 1h")
 				}},
 				{"SELECT _seq FROM dead_letters(dlq)", func(i int) *osmiav1.ExecuteTxRequest {
 					return sqlBatch("DELETE FROM dead_letters(dlq) WHERE _seq = " + strconv.Itoa(i+1))

@@ -438,8 +438,8 @@ func setupParitySchema(t *testing.T, s *osmiaServer, bootstrapAdmin, admin *clie
 			sqlStep("CREATE QUEUE parity_q (ws tk_string, type Nullable(STRING)) TENANT KEY (ws)"),
 			sqlStep("CREATE ROLE r_parity_reader"),
 			sqlStep("GRANT SELECT ON TABLE public.parity_t TO r_parity_reader"),
-			sqlStep("CREATE TOKEN parity_reader_tok WITH (role = 'r_parity_reader', sha256 = '" + readerSHA + "')"),
-			sqlStep("CREATE TOKEN admin2 WITH (role = 'admin', sha256 = '" + admin2SHA + "')"),
+			sqlStep("CREATE TOKEN parity_reader_tok SET role = 'r_parity_reader', sha256 = '" + readerSHA + "'"),
+			sqlStep("CREATE TOKEN admin2 SET role = 'admin', sha256 = '" + admin2SHA + "'"),
 		},
 	}); err != nil {
 		t.Fatalf("setup parity schema: %v", err)

@@ -61,12 +61,12 @@ func TestScheduleDDLCreatesAltersAndDropsASchedule(t *testing.T) {
 			long := strings.Repeat("s", 63)
 			cl.execDDL(t,
 				sqlStep("CREATE SCHEMA billing"),
-				sqlStep("CREATE SCHEDULE billing.daily_report WITH (cron = '0 9 * * *', time_zone = 'Asia/Tokyo')"),
-				sqlStep("CREATE SCHEDULE sync_exchange_rates WITH (cron = '0 * * * *', ack_wait = '2 minutes')"),
+				sqlStep("CREATE SCHEDULE billing.daily_report SET cron = '0 9 * * *', time_zone = 'Asia/Tokyo'"),
+				sqlStep("CREATE SCHEDULE sync_exchange_rates SET cron = '0 * * * *', ack_wait = 2m"),
 				sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"),
-				sqlStep("CREATE SCHEDULE IF NOT EXISTS sync_exchange_rates WITH (cron = 'not a cron')"),
-				sqlStep("CREATE SCHEDULE IF NOT EXISTS t WITH (max_inflight = 0)"),
-				sqlStep("CREATE SCHEDULE "+long+" WITH (cron = '*/5 * * * *')"),
+				sqlStep("CREATE SCHEDULE IF NOT EXISTS sync_exchange_rates SET cron = 'not a cron'"),
+				sqlStep("CREATE SCHEDULE IF NOT EXISTS t SET max_delivering = 0"),
+				sqlStep("CREATE SCHEDULE "+long+" SET cron = '*/5 * * * *'"),
 			)
 			rates := scheduleRow("public", "sync_exchange_rates", "0 * * * *", "UTC")
 			rates.GetValues()[6] = intervalValue(120, 0)
@@ -76,12 +76,12 @@ func TestScheduleDDLCreatesAltersAndDropsASchedule(t *testing.T) {
 				rates,
 			)
 
-			cl.execDDL(t, sqlStep("ALTER SCHEDULE sync_exchange_rates SET (cron = '30 */2 * * 1-5', time_zone = 'America/New_York', max_size = '1 MiB', max_inflight = 10000, ack_wait = '1 hour', max_deliver = 1000, max_defer = 1000, retry_delay_min = '1 millisecond', retry_delay_max = '24 hours', dead_letter_max_age = '1 second', dead_letter_max_size = '1 MiB')"))
+			cl.execDDL(t, sqlStep("ALTER SCHEDULE sync_exchange_rates SET cron = '30 */2 * * 1-5', time_zone = 'America/New_York', max_bytes = 1MiB, max_delivering = 10000, ack_wait = 1h, max_deliver = 1000, max_defer = 1000, retry_delay_min = 1ms, retry_delay_max = 24h, dead_letter_max_age = 1s, dead_letter_max_bytes = 1MiB"))
 			altered := values(stringValue("public"), stringValue("sync_exchange_rates"), stringValue("30 */2 * * 1-5"), stringValue("America/New_York"), uint64Value(1<<20), uint64Value(10_000),
 				intervalValue(3600, 0), uint64Value(1000), uint64Value(1000), intervalValue(0, 1_000_000), intervalValue(24*3600, 0), intervalValue(1, 0), uint64Value(1<<20),
 				intervalValue(7*24*3600, 0), uint64Value(64<<20))
 			cl.checkSchedules(t, scheduleRow("billing", "daily_report", "0 9 * * *", "Asia/Tokyo"), scheduleRow("public", long, "*/5 * * * *", "UTC"), altered)
-			cl.execDDL(t, sqlStep("ALTER SCHEDULE public.sync_exchange_rates SET (dead_letter_max_age = NULL, dead_letter_max_size = NULL, max_inflight = 1)"))
+			cl.execDDL(t, sqlStep("ALTER SCHEDULE public.sync_exchange_rates SET dead_letter_max_age = NULL, dead_letter_max_bytes = NULL, max_delivering = 1"))
 			altered.GetValues()[5], altered.GetValues()[11], altered.GetValues()[12] = uint64Value(1), nullValue(), nullValue()
 			cl.checkSchedules(t, scheduleRow("billing", "daily_report", "0 9 * * *", "Asia/Tokyo"), scheduleRow("public", long, "*/5 * * * *", "UTC"), altered)
 
@@ -89,18 +89,18 @@ func TestScheduleDDLCreatesAltersAndDropsASchedule(t *testing.T) {
 				sql  string
 				want failure
 			}{
-				{"CREATE SCHEDULE sync_exchange_rates WITH (cron = '0 9 * * *')", existsAlready("SCHEDULE", "public.sync_exchange_rates")},
-				{"CREATE SCHEDULE t WITH (cron = '0 9 * * *')", existsAlready("SCHEDULE", "public.t")},
+				{"CREATE SCHEDULE sync_exchange_rates SET cron = '0 9 * * *'", existsAlready("SCHEDULE", "public.sync_exchange_rates")},
+				{"CREATE SCHEDULE t SET cron = '0 9 * * *'", existsAlready("SCHEDULE", "public.t")},
 				{"CREATE TABLE sync_exchange_rates (id INT64, PRIMARY KEY (id))", existsAlready("TABLE", "public.sync_exchange_rates")},
 				{"CREATE QUEUE billing.daily_report (type STRING)", existsAlready("QUEUE", "billing.daily_report")},
-				{"CREATE SCHEDULE " + long + "s WITH (cron = '0 9 * * *')", invalidValue},
-				{"CREATE SCHEDULE \"Daily\" WITH (cron = '0 9 * * *')", invalidValue},
-				{"CREATE SCHEDULE nope.s WITH (cron = '0 9 * * *')", notFoundOf("SCHEMA", "nope")},
-				{"ALTER SCHEDULE nope SET (max_inflight = 2)", notFoundOf("SCHEDULE", "public.nope")},
-				{"ALTER SCHEDULE t SET (max_inflight = 2)", notFoundOf("SCHEDULE", "public.t")},
-				{"ALTER SCHEDULE daily_report SET (max_inflight = 2)", notFoundOf("SCHEDULE", "public.daily_report")},
-				{"ALTER SCHEDULE " + long + "s SET (max_inflight = 2)", notFoundOf("SCHEDULE", "public."+long+"s")},
-				{"ALTER QUEUE sync_exchange_rates SET (max_inflight = 2)", notFoundOf("QUEUE", "public.sync_exchange_rates")},
+				{"CREATE SCHEDULE " + long + "s SET cron = '0 9 * * *'", invalidValue},
+				{"CREATE SCHEDULE \"Daily\" SET cron = '0 9 * * *'", invalidValue},
+				{"CREATE SCHEDULE nope.s SET cron = '0 9 * * *'", notFoundOf("SCHEMA", "nope")},
+				{"ALTER SCHEDULE nope SET max_delivering = 2", notFoundOf("SCHEDULE", "public.nope")},
+				{"ALTER SCHEDULE t SET max_delivering = 2", notFoundOf("SCHEDULE", "public.t")},
+				{"ALTER SCHEDULE daily_report SET max_delivering = 2", notFoundOf("SCHEDULE", "public.daily_report")},
+				{"ALTER SCHEDULE " + long + "s SET max_delivering = 2", notFoundOf("SCHEDULE", "public."+long+"s")},
+				{"ALTER QUEUE sync_exchange_rates SET max_delivering = 2", notFoundOf("QUEUE", "public.sync_exchange_rates")},
 				{"DROP SCHEDULE nope", notFoundOf("SCHEDULE", "public.nope")},
 				{"DROP SCHEDULE t", notFoundOf("SCHEDULE", "public.t")},
 				{"DROP TABLE sync_exchange_rates", notFoundOf("TABLE", "public.sync_exchange_rates")},
@@ -120,7 +120,7 @@ func TestScheduleDDLCreatesAltersAndDropsASchedule(t *testing.T) {
 			cl.execDDLFails(t, notFoundOf("SCHEDULE", "public.sync_exchange_rates"), sqlStep("DROP SCHEDULE sync_exchange_rates"))
 			cl.execDDL(t,
 				sqlStep("CREATE TABLE sync_exchange_rates (id INT64, PRIMARY KEY (id))"),
-				sqlStep("CREATE SCHEDULE billing.daily_report WITH (cron = '0 10 * * *')"),
+				sqlStep("CREATE SCHEDULE billing.daily_report SET cron = '0 10 * * *'"),
 			)
 			cl.checkSchedules(t, scheduleRow("billing", "daily_report", "0 10 * * *", "UTC"))
 		},
@@ -129,7 +129,7 @@ func TestScheduleDDLCreatesAltersAndDropsASchedule(t *testing.T) {
 
 // Each setting of a Schedule takes the values of its range, and fails with
 // INVALID_VALUE out of it. NULL fails with INVALID_VALUE for each setting
-// but dead_letter_max_age and dead_letter_max_size. A CREATE SCHEDULE
+// but dead_letter_max_age and dead_letter_max_bytes. A CREATE SCHEDULE
 // without cron, and a setting that a Schedule does not have, fail with
 // INVALID_REQUEST. retry_delay_min is at most retry_delay_max after the
 // statement, also when ALTER SCHEDULE writes only one of them.
@@ -147,31 +147,31 @@ func TestScheduleDDLChecksTheSettings(t *testing.T) {
 				"cron = '0-59/15 0,12 * 1-12 0-6'",
 				"time_zone = 'UTC'",
 				"time_zone = 'Australia/Lord_Howe'",
-				"max_size = '1 MiB'",
-				"max_inflight = 1",
-				"max_inflight = 10000",
-				"ack_wait = '1 second'",
-				"ack_wait = '1 hour'",
+				"max_bytes = 1MiB",
+				"max_delivering = 1",
+				"max_delivering = 10000",
+				"ack_wait = 1s",
+				"ack_wait = 1h",
 				"max_deliver = 1",
 				"max_deliver = 1000",
 				"max_defer = 1",
 				"max_defer = 1000",
-				"retry_delay_min = '1 millisecond'",
-				"retry_delay_min = '5 minutes'",
-				"retry_delay_max = '5 seconds'",
-				"retry_delay_max = '24 hours'",
-				"dead_letter_max_age = '1 second'",
+				"retry_delay_min = 1ms",
+				"retry_delay_min = 5m",
+				"retry_delay_max = 5s",
+				"retry_delay_max = 24h",
+				"dead_letter_max_age = 1s",
 				"dead_letter_max_age = NULL",
-				"dead_letter_max_size = '1 MiB'",
-				"dead_letter_max_size = NULL",
-				"completed_max_age = '0 seconds'",
-				"completed_max_age = '3650 days'",
-				"completed_max_size = '1 MiB'",
-				"completed_max_size = '16 TiB'",
+				"dead_letter_max_bytes = 1MiB",
+				"dead_letter_max_bytes = NULL",
+				"completed_max_age = 0s",
+				"completed_max_age = 3650d",
+				"completed_max_bytes = 1MiB",
+				"completed_max_bytes = 16TiB",
 			} {
-				cl.execDDL(t, sqlStep("CREATE SCHEDULE s WITH ("+withCron(w)+")"), sqlStep("DROP SCHEDULE s"))
+				cl.execDDL(t, sqlStep("CREATE SCHEDULE s SET "+withCron(w)), sqlStep("DROP SCHEDULE s"))
 			}
-			cl.execDDL(t, sqlStep("CREATE SCHEDULE s WITH (cron = '0 9 * * *')"))
+			cl.execDDL(t, sqlStep("CREATE SCHEDULE s SET cron = '0 9 * * *'"))
 			for _, f := range []struct {
 				setting string
 				want    failure
@@ -181,44 +181,44 @@ func TestScheduleDDLChecksTheSettings(t *testing.T) {
 				{"cron = '0 9 1 * 1'", invalidValue},
 				{"cron = '0 9 31 2 *'", invalidValue},
 				{"time_zone = 'asia/tokyo'", invalidValue},
-				{"max_size = '1023 KiB'", invalidValue},
-				{"max_inflight = 0", invalidValue},
-				{"max_inflight = 10001", invalidValue},
-				{"ack_wait = '999 milliseconds'", invalidValue},
-				{"ack_wait = '61 minutes'", invalidValue},
+				{"max_bytes = 1023KiB", invalidValue},
+				{"max_delivering = 0", invalidValue},
+				{"max_delivering = 10001", invalidValue},
+				{"ack_wait = 999ms", invalidValue},
+				{"ack_wait = 61m", invalidValue},
 				{"max_deliver = 0", invalidValue},
 				{"max_deliver = 1001", invalidValue},
 				{"max_defer = 0", invalidValue},
 				{"max_defer = 1001", invalidValue},
-				{"retry_delay_min = '999 microseconds'", invalidValue},
-				{"retry_delay_min = '6 minutes'", invalidValue},
-				{"retry_delay_max = '4 seconds'", invalidValue},
-				{"retry_delay_max = '25 hours'", invalidValue},
-				{"dead_letter_max_age = '999 milliseconds'", invalidValue},
-				{"dead_letter_max_size = '1023 KiB'", invalidValue},
+				{"retry_delay_min = 999us", invalidValue},
+				{"retry_delay_min = 6m", invalidValue},
+				{"retry_delay_max = 4s", invalidValue},
+				{"retry_delay_max = 25h", invalidValue},
+				{"dead_letter_max_age = 999ms", invalidValue},
+				{"dead_letter_max_bytes = 1023KiB", invalidValue},
 				{"cron = NULL", invalidValue},
 				{"time_zone = NULL", invalidValue},
-				{"max_size = NULL", invalidValue},
-				{"max_inflight = NULL", invalidValue},
+				{"max_bytes = NULL", invalidValue},
+				{"max_delivering = NULL", invalidValue},
 				{"ack_wait = NULL", invalidValue},
 				{"max_deliver = NULL", invalidValue},
 				{"max_defer = NULL", invalidValue},
 				{"retry_delay_min = NULL", invalidValue},
 				{"retry_delay_max = NULL", invalidValue},
-				{"max_age = '1 day'", invalidRequest},
+				{"max_age = 1d", invalidRequest},
 				{"on_full = 'REJECT'", invalidRequest},
-				{"max_size_per_tenant = '1 MiB'", invalidRequest},
-				{"max_inflight_per_tenant = 4", invalidRequest},
-				{"completed_max_age = '-1 second'", invalidValue},
+				{"max_bytes_per_tenant = 1MiB", invalidRequest},
+				{"max_delivering_per_tenant = 4", invalidRequest},
+				{"completed_max_age = -1s", invalidValue},
 				{"completed_max_age = NULL", invalidValue},
-				{"completed_max_size = '1023 KiB'", invalidValue},
-				{"completed_max_size = NULL", invalidValue},
+				{"completed_max_bytes = 1023KiB", invalidValue},
+				{"completed_max_bytes = NULL", invalidValue},
 			} {
-				cl.execDDLFails(t, f.want, sqlStep("ALTER SCHEDULE s SET ("+f.setting+")"))
-				cl.execDDLFails(t, f.want, sqlStep("CREATE SCHEDULE s2 WITH ("+withCron(f.setting)+")"))
+				cl.execDDLFails(t, f.want, sqlStep("ALTER SCHEDULE s SET "+f.setting))
+				cl.execDDLFails(t, f.want, sqlStep("CREATE SCHEDULE s2 SET "+withCron(f.setting)))
 			}
 			cl.execDDLFails(t, invalidRequest, sqlStep("CREATE SCHEDULE s2"))
-			cl.execDDLFails(t, invalidRequest, sqlStep("CREATE SCHEDULE s2 WITH (time_zone = 'UTC')"))
+			cl.execDDLFails(t, invalidRequest, sqlStep("CREATE SCHEDULE s2 SET time_zone = 'UTC'"))
 			cl.checkSchedules(t, scheduleRow("public", "s", "0 9 * * *", "UTC"))
 		},
 	})
@@ -238,9 +238,9 @@ func TestScheduleDDLDropSchemaDropsItsSchedulesOnlyWithCascade(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t,
 				sqlStep("CREATE SCHEMA jobs"),
-				sqlStep("CREATE SCHEDULE jobs.nightly WITH (cron = '0 2 * * *')"),
-				sqlStep("CREATE SCHEDULE jobs.hourly WITH (cron = '0 * * * *')"),
-				sqlStep("CREATE SCHEDULE nightly WITH (cron = '0 3 * * *')"),
+				sqlStep("CREATE SCHEDULE jobs.nightly SET cron = '0 2 * * *'"),
+				sqlStep("CREATE SCHEDULE jobs.hourly SET cron = '0 * * * *'"),
+				sqlStep("CREATE SCHEDULE nightly SET cron = '0 3 * * *'"),
 			)
 			cl.execDDLFails(t, dependents("SCHEMA", "jobs"), sqlStep("DROP SCHEMA jobs"))
 			cl.checkSchedules(t,
@@ -250,7 +250,7 @@ func TestScheduleDDLDropSchemaDropsItsSchedulesOnlyWithCascade(t *testing.T) {
 			)
 			cl.execDDL(t, sqlStep("DROP SCHEMA jobs CASCADE"))
 			cl.checkSchedules(t, scheduleRow("public", "nightly", "0 3 * * *", "UTC"))
-			cl.execDDL(t, sqlStep("CREATE SCHEMA jobs"), sqlStep("CREATE SCHEDULE jobs.nightly WITH (cron = '0 4 * * *')"))
+			cl.execDDL(t, sqlStep("CREATE SCHEMA jobs"), sqlStep("CREATE SCHEDULE jobs.nightly SET cron = '0 4 * * *'"))
 			cl.checkSchedules(t, scheduleRow("jobs", "nightly", "0 4 * * *", "UTC"), scheduleRow("public", "nightly", "0 3 * * *", "UTC"))
 		},
 	})
@@ -269,10 +269,10 @@ func TestScheduleDDLInOneCatalogTransaction(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t,
-				sqlStep("CREATE SCHEDULE a WITH (cron = '0 9 * * *')"),
-				sqlStep("ALTER SCHEDULE a SET (max_inflight = 3)"),
-				sqlStep("ALTER SCHEDULE a SET (cron = '0 10 * * *')"),
-				sqlStep("CREATE SCHEDULE b WITH (cron = '0 9 * * *')"),
+				sqlStep("CREATE SCHEDULE a SET cron = '0 9 * * *'"),
+				sqlStep("ALTER SCHEDULE a SET max_delivering = 3"),
+				sqlStep("ALTER SCHEDULE a SET cron = '0 10 * * *'"),
+				sqlStep("CREATE SCHEDULE b SET cron = '0 9 * * *'"),
 				sqlStep("DROP SCHEDULE b"),
 				sqlStep("CREATE TABLE b (id INT64, PRIMARY KEY (id))"),
 			)
@@ -280,14 +280,14 @@ func TestScheduleDDLInOneCatalogTransaction(t *testing.T) {
 			a.GetValues()[5] = uint64Value(3)
 			cl.checkSchedules(t, a)
 			cl.execDDLFails(t, invalidValue,
-				sqlStep("CREATE SCHEDULE c WITH (cron = '0 9 * * *')"),
-				sqlStep("ALTER SCHEDULE a SET (max_inflight = 4)"),
+				sqlStep("CREATE SCHEDULE c SET cron = '0 9 * * *'"),
+				sqlStep("ALTER SCHEDULE a SET max_delivering = 4"),
 				sqlStep("DROP SCHEDULE a"),
-				sqlStep("ALTER SCHEDULE c SET (max_defer = 0)"),
+				sqlStep("ALTER SCHEDULE c SET max_defer = 0"),
 			)
 			cl.execDDLFails(t, existsAlready("SCHEDULE", "public.a"),
-				sqlStep("ALTER SCHEDULE a SET (max_inflight = 5)"),
-				sqlStep("CREATE SCHEDULE a WITH (cron = '0 9 * * *')"),
+				sqlStep("ALTER SCHEDULE a SET max_delivering = 5"),
+				sqlStep("CREATE SCHEDULE a SET cron = '0 9 * * *'"),
 			)
 			cl.checkSchedules(t, a)
 		},
@@ -306,7 +306,7 @@ func TestScheduleDDLViewIsReadWithoutATenant(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE SCHEDULE s WITH (cron = '0 9 * * *')"))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE SCHEDULE s SET cron = '0 9 * * *'"))
 			cl.checkSchedules(t, scheduleRow("public", "s", "0 9 * * *", "UTC"))
 			cl.queryFailsIn(t, "acme", schedulesSQL, invalidRequest)
 			cl.queryFailsIn(t, "", "CROSS TENANT "+schedulesSQL, invalidRequest)

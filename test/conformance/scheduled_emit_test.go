@@ -81,12 +81,12 @@ func TestAScheduledEventBecomesVisibleAtItsTime(t *testing.T) {
 			advance := stopClock(t, c.configuration, cl, control)
 			scheduled := "RETURNING _receipt IS NOT NULL AS scheduled"
 			results := cl.emitIn(t, "",
-				sqlStep("EMIT INTO ev (type, payload) VALUES ('at', X'01') VISIBLE AT NOW() + INTERVAL '1 hour' "+scheduled),
+				sqlStep("EMIT INTO ev (type, payload) VALUES ('at', X'01') VISIBLE AT NOW() + 1h "+scheduled),
 				sqlStep("EMIT INTO ev (type, payload) VALUES ('after', X'02') VISIBLE AFTER $p1 "+scheduled, intervalValue(2*3600, 0)),
 				sqlStep("EMIT INTO ev (type, payload) VALUES ('now', X'03') VISIBLE AT NOW() "+scheduled),
 				sqlStep("EMIT INTO ev (type, payload) VALUES ('past', X'04') VISIBLE AT $p1 "+scheduled, timestampValue(946684800, 0)),
-				sqlStep("EMIT INTO ev (type, payload) VALUES ('zero', X'05') VISIBLE AFTER INTERVAL '0 seconds' "+scheduled),
-				sqlStep("EMIT INTO ev (type, payload) VALUES ('negative', X'06') VISIBLE AFTER INTERVAL '-1 hour' "+scheduled),
+				sqlStep("EMIT INTO ev (type, payload) VALUES ('zero', X'05') VISIBLE AFTER 0s "+scheduled),
+				sqlStep("EMIT INTO ev (type, payload) VALUES ('negative', X'06') VISIBLE AFTER -1h "+scheduled),
 				sqlStep("EMIT INTO ev (type, payload) VALUES ('plain', X'07') RETURNING _receipt"),
 			)
 			for i, r := range results[:6] {
@@ -103,10 +103,10 @@ func TestAScheduledEventBecomesVisibleAtItsTime(t *testing.T) {
 			checkVisible(t, c, cl, sql, typeColumn, typeRows("at", "now", "past", "zero", "negative", "plain"))
 			advance(time.Hour)
 			checkVisible(t, c, cl, sql, typeColumn, typeRows("at", "after", "now", "past", "zero", "negative", "plain"))
-			cl.checkQueryIn(t, "", "SELECT _seq, type, _visible_at - _emitted_at = INTERVAL '2 hours' AS exact FROM ev WHERE type = 'after'", []*osmiav1.Column{
+			cl.checkQueryIn(t, "", "SELECT _seq, type, _visible_at - _emitted_at = 2h AS exact FROM ev WHERE type = 'after'", []*osmiav1.Column{
 				{Name: "_seq", Type: "UINT64"}, {Name: "type", Type: "Nullable(STRING)"}, {Name: "exact", Type: "BOOL"},
 			}, []*osmiav1.Row{values(uint64Value(2), stringValue("after"), boolValue(true))}, true)
-			cl.checkQueryIn(t, "", "SELECT _seq, _visible_at - _emitted_at > INTERVAL '59 minutes' AND _visible_at - _emitted_at <= INTERVAL '1 hour' AS near FROM ev WHERE type = 'at'", []*osmiav1.Column{
+			cl.checkQueryIn(t, "", "SELECT _seq, _visible_at - _emitted_at > 59m AND _visible_at - _emitted_at <= 1h AS near FROM ev WHERE type = 'at'", []*osmiav1.Column{
 				{Name: "_seq", Type: "UINT64"}, {Name: "near", Type: "BOOL"},
 			}, []*osmiav1.Row{values(uint64Value(1), boolValue(true))}, true)
 		},
@@ -143,17 +143,17 @@ func TestTheValuesOfAScheduledEmit(t *testing.T) {
 				{emit("VISIBLE AT NULL"), nil, invalidValue},
 				{emit("VISIBLE AT $p1"), []*osmiav1.Value{nullValue()}, invalidValue},
 				{emit("VISIBLE AFTER NULL"), nil, invalidValue},
-				{emit("VISIBLE AFTER INTERVAL '366 days'"), nil, invalidValue},
-				{emit("VISIBLE AFTER INTERVAL '315576000000 seconds'"), nil, invalidValue},
-				{emit("VISIBLE AT NOW() + INTERVAL '366 days'"), nil, invalidValue},
+				{emit("VISIBLE AFTER 366d"), nil, invalidValue},
+				{emit("VISIBLE AFTER 315576000000s"), nil, invalidValue},
+				{emit("VISIBLE AT NOW() + 366d"), nil, invalidValue},
 				{emit("VISIBLE AT TIMESTAMP '9999-12-31T23:59:59.999999Z'"), nil, invalidValue},
-				{"EMIT INTO ev (type) VALUES ('a'), ('b') VISIBLE AFTER INTERVAL '366 days'", nil, failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE", metadata: map[string]string{"rowIndex": "0"}}},
+				{"EMIT INTO ev (type) VALUES ('a'), ('b') VISIBLE AFTER 366d", nil, failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE", metadata: map[string]string{"rowIndex": "0"}}},
 				{"EMIT INTO ev (type) VALUES (u.t) VISIBLE AFTER u.d FROM unnest($p1) AS u(t STRING, d INTERVAL)", []*osmiav1.Value{arrayValue(
 					structValue(stringValue("a"), intervalValue(3600, 0)), structValue(stringValue("b"), intervalValue(366*24*3600, 0)),
 				)}, failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE", metadata: map[string]string{"rowIndex": "1"}}},
-				{emit("VISIBLE AFTER INTERVAL '1 hour' NAMED ''"), nil, invalidValue},
-				{emit("VISIBLE AFTER INTERVAL '1 hour' NAMED $p1"), name(markerEventName + strings.Repeat("n", 256-len(markerEventName))), invalidValue},
-				{emit("VISIBLE AFTER INTERVAL '1 hour' NAMED $p1"), name(markerEventName + "\n"), invalidValue},
+				{emit("VISIBLE AFTER 1h NAMED ''"), nil, invalidValue},
+				{emit("VISIBLE AFTER 1h NAMED $p1"), name(markerEventName + strings.Repeat("n", 256-len(markerEventName))), invalidValue},
+				{emit("VISIBLE AFTER 1h NAMED $p1"), name(markerEventName + "\n"), invalidValue},
 				{emit("VISIBLE AT NOW() NAMED $p1"), name("a\u0085" + markerEventName), invalidValue},
 				{emit("VISIBLE AT 5"), nil, mismatch(emit("VISIBLE AT 5"), "5")},
 				{emit("VISIBLE AFTER NOW()"), nil, mismatch(emit("VISIBLE AFTER NOW()"), "NOW()")},
@@ -162,12 +162,12 @@ func TestTheValuesOfAScheduledEmit(t *testing.T) {
 				cl.fails(t, f.want, sqlStep(f.sql, f.params...))
 			}
 			results := cl.emitIn(t, "",
-				sqlStep(emit("VISIBLE AFTER INTERVAL '1 hour' NAMED $p1"), stringValue(strings.Repeat("n", 255))),
-				sqlStep(emit("VISIBLE AFTER INTERVAL '1 hour' NAMED $p1"), stringValue(strings.Repeat("é", 127)+"n")),
-				sqlStep(emit("VISIBLE AT NOW() + INTERVAL '365 days'")),
-				sqlStep(emit("VISIBLE AFTER INTERVAL '365 days'")),
-				sqlStep(emit("VISIBLE AFTER INTERVAL '1 hour' NAMED NULL")),
-				sqlStep(emit("VISIBLE AFTER INTERVAL '1 hour' NAMED NULL ON CONFLICT REJECT")),
+				sqlStep(emit("VISIBLE AFTER 1h NAMED $p1"), stringValue(strings.Repeat("n", 255))),
+				sqlStep(emit("VISIBLE AFTER 1h NAMED $p1"), stringValue(strings.Repeat("é", 127)+"n")),
+				sqlStep(emit("VISIBLE AT NOW() + 365d")),
+				sqlStep(emit("VISIBLE AFTER 365d")),
+				sqlStep(emit("VISIBLE AFTER 1h NAMED NULL")),
+				sqlStep(emit("VISIBLE AFTER 1h NAMED NULL ON CONFLICT REJECT")),
 			)
 			for i, r := range results {
 				if r.GetChangedCount() != 1 {
@@ -201,7 +201,7 @@ func TestANamedEventIsUniqueAmongTheScheduledEvents(t *testing.T) {
 				sqlStep("CREATE TABLE keys (id INT64, name STRING, PRIMARY KEY (id))"))
 			advance := stopClock(t, c.configuration, cl, control)
 			named := func(stream, name, conflict string) *osmiav1.SqlStep {
-				return sqlStep("EMIT INTO "+stream+" (type, payload) VALUES ('e', X'') VISIBLE AFTER INTERVAL '1 hour' NAMED $p1 "+conflict+" RETURNING type", stringValue(name))
+				return sqlStep("EMIT INTO "+stream+" (type, payload) VALUES ('e', X'') VISIBLE AFTER 1h NAMED $p1 "+conflict+" RETURNING type", stringValue(name))
 			}
 			exists := failure{code: connect.CodeAlreadyExists, reason: "NAMED_EVENT_EXISTS", metadata: map[string]string{"objectType": "STREAM", "objectName": "public.ev"}}
 			one, none := typeRows("e"), []*osmiav1.Row(nil)
@@ -224,11 +224,11 @@ func TestANamedEventIsUniqueAmongTheScheduledEvents(t *testing.T) {
 			check("the name of a transaction that failed", cl.emitIn(t, "", named("ev", "twice", ""))[0], one)
 
 			cl.emitIn(t, "", sqlStep("INSERT INTO keys (id, name) VALUES (1, 'k'), (2, 'k'), (3, 'j')"))
-			from := cl.emitIn(t, "", sqlStep("EMIT INTO ev (type, payload) VALUES ('from', X'') VISIBLE AFTER INTERVAL '1 hour' NAMED name ON CONFLICT IGNORE FROM keys ORDER BY id RETURNING type"))[0]
+			from := cl.emitIn(t, "", sqlStep("EMIT INTO ev (type, payload) VALUES ('from', X'') VISIBLE AFTER 1h NAMED name ON CONFLICT IGNORE FROM keys ORDER BY id RETURNING type"))[0]
 			check("an EMIT ... FROM whose rows have one name twice", from, typeRows("from", "from"))
 
 			var steps []*osmiav1.SqlStep
-			for i, visibility := range []string{"VISIBLE AT TIMESTAMP '2000-01-01T00:00:00Z'", "VISIBLE AT NOW()", "VISIBLE AFTER INTERVAL '0 seconds'", "VISIBLE AFTER INTERVAL '-1 hour'"} {
+			for i, visibility := range []string{"VISIBLE AT TIMESTAMP '2000-01-01T00:00:00Z'", "VISIBLE AT NOW()", "VISIBLE AFTER 0s", "VISIBLE AFTER -1h"} {
 				name := "visible-" + strconv.Itoa(i)
 				steps = append(steps, sqlStep("EMIT INTO ev (type, payload) VALUES ('e', X'')"+visibility+" NAMED $p1 RETURNING type", stringValue(name)), named("ev", name, ""))
 			}
@@ -241,12 +241,12 @@ func TestANamedEventIsUniqueAmongTheScheduledEvents(t *testing.T) {
 
 			cl.emitIn(t, "", sqlStep("EMIT INTO ev (type, payload) VALUES ('past', X'') VISIBLE AT TIMESTAMP '2000-01-01T00:00:00Z' NAMED 'gone'"))
 			check("the name of a visible event", cl.emitIn(t, "", named("ev", "gone", ""))[0], one)
-			cl.emitIn(t, "", sqlStep("EMIT INTO ev (type, payload) VALUES ('soon', X'') VISIBLE AFTER INTERVAL '1 minute' NAMED 'soon'"))
+			cl.emitIn(t, "", sqlStep("EMIT INTO ev (type, payload) VALUES ('soon', X'') VISIBLE AFTER 1m NAMED 'soon'"))
 			advance(time.Minute)
 			checkVisible(t, c, cl, "SELECT type FROM ev WHERE type = 'soon'", typeColumn, typeRows("soon"))
 			check("the name of an event that became visible", cl.emitIn(t, "", named("ev", "soon", ""))[0], one)
 
-			res := cl.sendNotRecorded(t, inTenant("", sqlStep("EMIT INTO ev (type, payload) VALUES ('held', X'') VISIBLE AFTER INTERVAL '1 hour' NAMED 'held' RETURNING _receipt")))
+			res := cl.sendNotRecorded(t, inTenant("", sqlStep("EMIT INTO ev (type, payload) VALUES ('held', X'') VISIBLE AFTER 1h NAMED 'held' RETURNING _receipt")))
 			receipt := receiptOf(t, res.GetResults()[0])
 			results = cl.emitIn(t, "", sqlStep("CANCEL ON ev RECEIPT $p1", receipt), named("ev", "held", ""))
 			check("the name of an event that the transaction canceled", results[1], one)
@@ -286,27 +286,27 @@ func TestANullNameEmitsAnEventWithoutANameWithOnConflict(t *testing.T) {
 				emit := func(typ, clauses string) string {
 					return "EMIT INTO " + target + " (type, payload) VALUES ('" + typ + "', X'') " + clauses
 				}
-				cl.emitIn(t, "", sqlStep(emit("taken", "VISIBLE AFTER INTERVAL '1 hour' NAMED 'taken'")))
+				cl.emitIn(t, "", sqlStep(emit("taken", "VISIBLE AFTER 1h NAMED 'taken'")))
 				results := cl.emitIn(t, "",
-					sqlStep(emit("literal", "VISIBLE AFTER INTERVAL '1 hour' NAMED NULL ON CONFLICT IGNORE")),
+					sqlStep(emit("literal", "VISIBLE AFTER 1h NAMED NULL ON CONFLICT IGNORE")),
 					sqlStep(emit("param", "VISIBLE AFTER $p1 NAMED $p2 ON CONFLICT IGNORE"), intervalValue(3600, 0), nullValue()),
-					sqlStep(emit("at", "VISIBLE AT NOW() + INTERVAL '1 hour' NAMED NULL ON CONFLICT IGNORE")),
-					sqlStep(emit("reject", "VISIBLE AFTER INTERVAL '1 hour' NAMED NULL ON CONFLICT REJECT")),
-					sqlStep("EMIT INTO "+target+" (type, payload) VALUES ('rows', X''), ('rows', X'') VISIBLE AFTER INTERVAL '1 hour' NAMED NULL ON CONFLICT IGNORE"),
+					sqlStep(emit("at", "VISIBLE AT NOW() + 1h NAMED NULL ON CONFLICT IGNORE")),
+					sqlStep(emit("reject", "VISIBLE AFTER 1h NAMED NULL ON CONFLICT REJECT")),
+					sqlStep("EMIT INTO "+target+" (type, payload) VALUES ('rows', X''), ('rows', X'') VISIBLE AFTER 1h NAMED NULL ON CONFLICT IGNORE"),
 				)
 				for i, want := range []uint64{1, 1, 1, 1, 2} {
 					checkCount(t, target+": the EMIT "+strconv.Itoa(i)+" with a NULL name", results[i], want)
 				}
-				returned := cl.emitIn(t, "", sqlStep(emit("returned", "VISIBLE AFTER INTERVAL '1 hour' NAMED NULL ON CONFLICT IGNORE RETURNING type, _name")))
+				returned := cl.emitIn(t, "", sqlStep(emit("returned", "VISIBLE AFTER 1h NAMED NULL ON CONFLICT IGNORE RETURNING type, _name")))
 				checkResult(t, target+": RETURNING of an EMIT with a NULL name", returned[0], nameColumns, unnamed("returned"), true)
-				from := cl.emitIn(t, "", sqlStep("EMIT INTO "+target+" (type, payload) VALUES (type, X'') VISIBLE AFTER INTERVAL '1 hour' NAMED name ON CONFLICT IGNORE FROM keys ORDER BY id RETURNING type, _name"))
+				from := cl.emitIn(t, "", sqlStep("EMIT INTO "+target+" (type, payload) VALUES (type, X'') VISIBLE AFTER 1h NAMED name ON CONFLICT IGNORE FROM keys ORDER BY id RETURNING type, _name"))
 				checkResult(t, target+": an EMIT ... FROM with a NULL name and a name that is taken", from[0], nameColumns, unnamed("from-null-1", "from-null-3"), true)
-				unnest := cl.emitIn(t, "", sqlStep("EMIT INTO "+target+" (type, payload) VALUES (u.t, X'') VISIBLE AFTER INTERVAL '1 hour' NAMED u.n ON CONFLICT IGNORE FROM unnest($p1) AS u(t STRING, n Nullable(STRING)) RETURNING type, _name",
+				unnest := cl.emitIn(t, "", sqlStep("EMIT INTO "+target+" (type, payload) VALUES (u.t, X'') VISIBLE AFTER 1h NAMED u.n ON CONFLICT IGNORE FROM unnest($p1) AS u(t STRING, n Nullable(STRING)) RETURNING type, _name",
 					arrayValue(structValue(stringValue("unnest-taken"), stringValue("taken")), structValue(stringValue("unnest-null"), nullValue()))))
 				checkResult(t, target+": an EMIT ... FROM unnest() with a name that is taken and a NULL name", unnest[0], nameColumns, unnamed("unnest-null"), true)
 				for _, step := range []*osmiav1.SqlStep{
-					sqlStep(emit("empty", "VISIBLE AFTER INTERVAL '1 hour' NAMED '' ON CONFLICT IGNORE")),
-					sqlStep(emit("empty", "VISIBLE AFTER INTERVAL '1 hour' NAMED $p1 ON CONFLICT IGNORE"), stringValue("")),
+					sqlStep(emit("empty", "VISIBLE AFTER 1h NAMED '' ON CONFLICT IGNORE")),
+					sqlStep(emit("empty", "VISIBLE AFTER 1h NAMED $p1 ON CONFLICT IGNORE"), stringValue("")),
 				} {
 					cl.failsIn(t, "", failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}, step)
 				}
@@ -349,20 +349,20 @@ func TestCancelDeletesAScheduledEvent(t *testing.T) {
 			}
 			emit := func(typ, visibility string) *osmiav1.SqlStep { return emitInto("ev", typ, visibility) }
 			res := cl.sendNotRecorded(t, inTenant("",
-				emit("canceled", "VISIBLE AFTER INTERVAL '1 hour'"),
-				emit("kept", "VISIBLE AFTER INTERVAL '1 hour'"),
-				emit("soon", "VISIBLE AFTER INTERVAL '1 minute'"),
+				emit("canceled", "VISIBLE AFTER 1h"),
+				emit("kept", "VISIBLE AFTER 1h"),
+				emit("soon", "VISIBLE AFTER 1m"),
 				emit("now", "VISIBLE AT NOW()"),
-				emit("truncated", "VISIBLE AFTER INTERVAL '1 hour'"),
-				sqlStep("EMIT INTO dropped (type, payload) VALUES ('e', X'') VISIBLE AFTER INTERVAL '1 hour' RETURNING _receipt"),
+				emit("truncated", "VISIBLE AFTER 1h"),
+				sqlStep("EMIT INTO dropped (type, payload) VALUES ('e', X'') VISIBLE AFTER 1h RETURNING _receipt"),
 			))
 			receipts := map[string]*osmiav1.Value{}
 			for i, typ := range []string{"canceled", "kept", "soon", "now", "truncated", "dropped"} {
 				receipts[typ] = receiptOf(t, res.GetResults()[i])
 			}
-			res = cl.sendNotRecorded(t, inTenant("acme", emitInto("tev", "acme", "VISIBLE AFTER INTERVAL '1 hour'")))
+			res = cl.sendNotRecorded(t, inTenant("acme", emitInto("tev", "acme", "VISIBLE AFTER 1h")))
 			receipts["acme"] = receiptOf(t, res.GetResults()[0])
-			res = cl.sendNotRecorded(t, inTenant("acme", emitInto("tev", "purged", "VISIBLE AFTER INTERVAL '1 hour'")))
+			res = cl.sendNotRecorded(t, inTenant("acme", emitInto("tev", "purged", "VISIBLE AFTER 1h")))
 			receipts["purged"] = receiptOf(t, res.GetResults()[0])
 
 			invalid := failure{code: connect.CodeFailedPrecondition, reason: "RECEIPT_INVALID", metadata: map[string]string{"objectType": "STREAM", "objectName": "public.ev"}}
@@ -416,9 +416,9 @@ func TestCancelDeletesAScheduledEvent(t *testing.T) {
 			}
 
 			res = cl.sendNotRecorded(t, inTenant("",
-				emit("kept", "VISIBLE AFTER INTERVAL '1 hour'"),
-				emit("soon", "VISIBLE AFTER INTERVAL '1 minute'"),
-				emit("canceled", "VISIBLE AFTER INTERVAL '1 hour'"),
+				emit("kept", "VISIBLE AFTER 1h"),
+				emit("soon", "VISIBLE AFTER 1m"),
+				emit("canceled", "VISIBLE AFTER 1h"),
 			))
 			receipts["kept"], receipts["soon"], receipts["canceled"] = receiptOf(t, res.GetResults()[0]), receiptOf(t, res.GetResults()[1]), receiptOf(t, res.GetResults()[2])
 			cl.emitIn(t, "", cancel("canceled"))
@@ -452,7 +452,7 @@ func TestCancelByNameDeletesTheScheduledEventWithTheName(t *testing.T) {
 			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev "+globalEvents), sqlStep("CREATE STREAM other "+globalEvents), sqlStep("CREATE STREAM tev "+tenantEvents))
 			advance := stopClock(t, c.configuration, cl, control)
 			emit := func(stream, typ, name, after string) *osmiav1.SqlStep {
-				return sqlStep("EMIT INTO "+stream+" (type) VALUES ('"+typ+"') VISIBLE AFTER INTERVAL '"+after+"' NAMED $p1", stringValue(name))
+				return sqlStep("EMIT INTO "+stream+" (type) VALUES ('"+typ+"') VISIBLE AFTER "+after+" NAMED $p1", stringValue(name))
 			}
 			cancel := func(name string) *osmiav1.SqlStep { return sqlStep("CANCEL ON ev NAMED $p1", stringValue(name)) }
 			scheduled := func(tenant string, want ...string) {
@@ -463,8 +463,8 @@ func TestCancelByNameDeletesTheScheduledEventWithTheName(t *testing.T) {
 				}
 				cl.checkTx(t, tenant, "SELECT type FROM scheduled_events("+stream+") ORDER BY _seq", typeColumn, typeRows(want...), true)
 			}
-			cl.emitIn(t, "", emit("ev", "x", "x", "1 hour"), emit("ev", "kept", "kept", "1 hour"), emit("other", "x", "x", "1 hour"), emit("ev", "soon", "soon", "1 minute"))
-			cl.emitIn(t, "acme", emit("tev", "x", "x", "1 hour"))
+			cl.emitIn(t, "", emit("ev", "x", "x", "1h"), emit("ev", "kept", "kept", "1h"), emit("other", "x", "x", "1h"), emit("ev", "soon", "soon", "1m"))
+			cl.emitIn(t, "acme", emit("tev", "x", "x", "1h"))
 
 			checkCount(t, "a CANCEL by name", cl.emitIn(t, "", cancel("x"))[0], 1)
 			scheduled("", "kept", "soon")
@@ -475,13 +475,13 @@ func TestCancelByNameDeletesTheScheduledEventWithTheName(t *testing.T) {
 			checkCount(t, "a CANCEL by name in a tenant", cl.emitIn(t, "acme", sqlStep("CANCEL ON public.tev NAMED 'x'"))[0], 1)
 			scheduled("acme")
 
-			results := cl.emitIn(t, "", emit("ev", "own", "own", "1 hour"), cancel("own"), cancel("own"), cancel("kept"), cancel("kept"))
+			results := cl.emitIn(t, "", emit("ev", "own", "own", "1h"), cancel("own"), cancel("own"), cancel("kept"), cancel("kept"))
 			for i, want := range []uint64{1, 1, 0, 1, 0} {
 				checkCount(t, "the statement "+strconv.Itoa(i)+" of a transaction that emits and cancels by name", results[i], want)
 			}
 			scheduled("", "soon")
 
-			cl.emitIn(t, "", emit("ev", "kept", "kept", "1 hour"))
+			cl.emitIn(t, "", emit("ev", "kept", "kept", "1h"))
 			cl.failsIn(t, "", failure{code: connect.CodeOutOfRange, reason: "DIVISION_BY_ZERO"}, cancel("kept"), sqlStep("SELECT 1 / 0"))
 			scheduled("", "soon", "kept")
 			cl.failsIn(t, "", failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}, sqlStep("CANCEL ON ev NAMED NULL"))
@@ -509,7 +509,7 @@ func TestACancelByNameConflictsWithTheEventBecomingVisible(t *testing.T) {
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep("CREATE STREAM ev (type Nullable(STRING), payload Nullable(BYTES))"))
 		advance := stopClock(t, c.configuration, cl, control)
-		cl.batch(t, sqlStep("EMIT INTO ev (type) VALUES ('soon') VISIBLE AFTER INTERVAL '1 minute' NAMED 'n'"))
+		cl.batch(t, sqlStep("EMIT INTO ev (type) VALUES ('soon') VISIBLE AFTER 1m NAMED 'n'"))
 
 		a := cl.begin(t, &osmiav1.BeginTx{})
 		checkCount(t, "a CANCEL by name before the event becomes visible", a.run(t, sqlStep("CANCEL ON ev NAMED 'n'")), 1)
@@ -549,7 +549,7 @@ func TestAnEmitTakesItsVisibilityAndNameFromParameters(t *testing.T) {
 			req := &osmiav1.ExecuteTxRequest{
 				IdempotencyKey: "scheduled",
 				Steps: []*osmiav1.SqlStep{
-					sqlStep("EMIT INTO ev (type, payload) VALUES ('sql', X'') VISIBLE AFTER INTERVAL '1 hour' NAMED 'n' ON CONFLICT IGNORE RETURNING _receipt"),
+					sqlStep("EMIT INTO ev (type, payload) VALUES ('sql', X'') VISIBLE AFTER 1h NAMED 'n' ON CONFLICT IGNORE RETURNING _receipt"),
 					sqlStep("EMIT INTO ev (type, payload) VALUES ('named', X'') VISIBLE AFTER $p1 NAMED $p2"+returning, hour, stringValue(markerEventName)),
 					sqlStep("EMIT INTO ev (type, payload) VALUES ('past', X'') VISIBLE AT $p1"+returning, past),
 					sqlStep("EMIT INTO ev (type, payload) VALUES ('ignored', X'') VISIBLE AFTER $p1 NAMED $p2 ON CONFLICT IGNORE"+returning, hour, stringValue(markerEventName)),
@@ -629,7 +629,7 @@ func TestAnInteractiveTransactionCancelsItsOwnScheduledEvent(t *testing.T) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep("CREATE STREAM ev (type Nullable(STRING), payload Nullable(BYTES))"))
-		named := "EMIT INTO ev (type, payload) VALUES ($p1, X'') VISIBLE AFTER INTERVAL '1 hour' NAMED 'n' "
+		named := "EMIT INTO ev (type, payload) VALUES ($p1, X'') VISIBLE AFTER 1h NAMED 'n' "
 		var answers []*osmiav1.CommitTxResult
 		var returned [][]string
 		for range 2 {

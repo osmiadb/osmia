@@ -360,7 +360,7 @@ func TestCreateTableChecksTheExpressionsOfItsColumns(t *testing.T) {
 			checkFailure(t, "Query of the table that the failed batches created", got, missingTable("bad"))
 
 			cl.execDDL(t, sqlStep("CREATE TABLE good (id INT64, a INT64 DEFAULT -abs(-3) + 1, b STRING DEFAULT lower('X') || 'y', "+
-				"at TIMESTAMP DEFAULT NOW() + INTERVAL '1 day', u STRING DEFAULT CAST(uuidv7() AS STRING), "+
+				"at TIMESTAMP DEFAULT NOW() + 1d, u STRING DEFAULT CAST(uuidv7() AS STRING), "+
 				"c INT64 AS (CASE WHEN a > 0 THEN a ELSE -a END) STORED, d STRING AS (b || CAST(a AS STRING)) STORED, PRIMARY KEY (id))"))
 			cl.batch(t, sqlStep("INSERT INTO good (id) VALUES (1)"))
 			cl.checkBoth(t, "SELECT a, b, c, d FROM good", nil,

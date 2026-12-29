@@ -415,7 +415,7 @@ func TestMode2SysviewMinWatermarkPermissionDeniedWins(t *testing.T) {
 		sqlStep("CREATE TABLE items (id INT64, PRIMARY KEY (id))"),
 		sqlStep("CREATE ROLE r_reader"),
 		sqlStep("GRANT SELECT ON TABLE items TO r_reader"),
-		sqlStep("CREATE TOKEN reader_tok WITH (role = 'r_reader', sha256 = '"+readerHex+"')"),
+		sqlStep("CREATE TOKEN reader_tok SET role = 'r_reader', sha256 = '"+readerHex+"'"),
 	)
 	readerCL := newBearerClient(t, s, readerTok)
 	qGot, _ := readerCL.query(t, &osmiav1.QueryRequest{Sql: "SELECT name FROM system.tokens", MinWatermark: "not-a-watermark"})

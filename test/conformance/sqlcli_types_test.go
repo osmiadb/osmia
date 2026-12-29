@@ -16,7 +16,7 @@ const (
 		"mt Map(TIMESTAMP, Array(TIMESTAMP)), n Nullable(STRING), PRIMARY KEY (id))"
 	insertEveryType = "INSERT INTO every (id, b, u, f, d, s, bt, uu, ts, tz, dt, iv, j, a, r, m, mk, mt, n) VALUES " +
 		"(1, TRUE, 18446744073709551615, 1.5e2, 1234.5, 'a\"b', X'dead', '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091', " +
-		"TIMESTAMP '2026-01-15T00:00:00.5Z', TIMESTAMP '2026-01-15T00:00:00Z', DATE '2026-01-15', '1 day 2 hours 0.25 seconds', " +
+		"TIMESTAMP '2026-01-15T00:00:00.5Z', TIMESTAMP '2026-01-15T00:00:00Z', DATE '2026-01-15', 1d2h250ms, " +
 		"'{\"b\": [1, 2], \"a\": null}', ARRAY[1, 2.5], STRUCT(1, NULL, STRUCT(X'00')), MAP['k' => ARRAY[1, 2], 'e' => ARRAY[]], " +
 		"MAP[2 => X'00', -1 => X'ff'], MAP[TIMESTAMP '2026-01-15T00:00:00Z' => ARRAY[TIMESTAMP '2026-01-15T15:00:00Z']], NULL)"
 )
@@ -88,7 +88,7 @@ func TestSQLWritesEachDigitOfANumberAsJSON(t *testing.T) {
 func TestSQLCLIFormatsByteSizeSettingsInTableOnly(t *testing.T) {
 	parallel(t)
 	s := startServer(t)
-	sqlCLI(t, s, "", "-c", createTKString+"; CREATE STREAM ev (ws tk_string, type STRING) TENANT KEY (ws) WITH (max_size = '64 MiB', max_size_per_tenant = '1536 KiB')").wantExit(t, 0)
+	sqlCLI(t, s, "", "-c", createTKString+"; CREATE STREAM ev (ws tk_string, type STRING) TENANT KEY (ws) SET max_bytes = 64MiB, max_bytes_per_tenant = 1536KiB").wantExit(t, 0)
 
 	// Wildcard SELECT * header and formatted byte-size values in table mode.
 	star := sqlCLI(t, s, "", "--format", "table", "-c", "SELECT * FROM system.streams")

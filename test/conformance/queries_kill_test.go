@@ -64,7 +64,7 @@ func TestQueriesAndKillQuery(t *testing.T) {
 	key, jwk := makeSigningJWK("kq-kid")
 	jwksSrv := startJWKSServer(t, false, mustEncodeJWKS(t, jwk))
 	assertOK(t, "create issuer", execCatalogErr(t, e.admin,
-		fmt.Sprintf("CREATE TOKEN ISSUER kq_iss FOR 'https://kq.example.invalid' WITH (jwks_url = '%s', audience = 'osmia', roles = ARRAY['admin'], tenant_type = 'tk_string', tenant_claim = 'tenant_id')", jwksSrv.URL())))
+		fmt.Sprintf("CREATE TOKEN ISSUER kq_iss FOR 'https://kq.example.invalid' SET jwks_url = '%s', audience = 'osmia', roles = ARRAY['admin'], tenant_type = 'tk_string', tenant_claim = 'tenant_id'", jwksSrv.URL())))
 	boundJWT := mustSignJWT(t, key, "ES256", "kq-kid", map[string]any{
 		"iss":       "https://kq.example.invalid",
 		"aud":       "osmia",

@@ -273,7 +273,7 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 	s0 := startScaleServerAt(t, dir, false, scaleCapNone{}, base)
 	s0.cl.execDDL(t,
 		sqlStep(createTKString),
-		sqlStep("CREATE STREAM pj_tiny_s (tn tk_string, id STRING, body STRING) TENANT KEY (tn) WITH (max_size = '1 MiB', on_full = 'REJECT')"),
+		sqlStep("CREATE STREAM pj_tiny_s (tn tk_string, id STRING, body STRING) TENANT KEY (tn) SET max_bytes = 1MiB, on_full = 'REJECT'"),
 		sqlStep("CREATE TABLE pj_st (tn tk_string, id STRING, kind STRING, flag INT64, note STRING, pad STRING, PRIMARY KEY (id)) TENANT KEY (tn)"),
 		sqlStep("CREATE TABLE pj_ct (tn tk_string, id STRING, kind STRING, flag INT64, note STRING, pad STRING, PRIMARY KEY (id)) TENANT KEY (tn)"),
 		sqlStep("CREATE TABLE pj_ct_pause (tn tk_string, id STRING, kind STRING, flag INT64, note STRING, pad STRING, PRIMARY KEY (id), ON DELETE EMIT INTO pj_tiny_s (id, body) VALUES (id, pad)) TENANT KEY (tn)"),

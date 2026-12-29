@@ -152,7 +152,7 @@ func TestSystemWatchesAndKillWatch(t *testing.T) {
 					}
 					stmts = append(stmts, g)
 				}
-				stmts = append(stmts, "CREATE TOKEN "+tok+" WITH (role = '"+role+"', sha256 = '"+shaHex+"')")
+				stmts = append(stmts, "CREATE TOKEN "+tok+" SET role = '"+role+"', sha256 = '"+shaHex+"'")
 				if err := execCatalogErr(t, admin, stmts...); err != nil {
 					t.Fatalf("newRole(%s): %v", prefix, err)
 				}
@@ -163,7 +163,7 @@ func TestSystemWatchesAndKillWatch(t *testing.T) {
 				stmts := make([]string, 0, len(grants)+2)
 				stmts = append(stmts, "CREATE ROLE "+role)
 				stmts = append(stmts, grants...)
-				stmts = append(stmts, "CREATE TOKEN "+tokName+" WITH (role = '"+role+"', sha256 = '"+shaHex+"')")
+				stmts = append(stmts, "CREATE TOKEN "+tokName+" SET role = '"+role+"', sha256 = '"+shaHex+"'")
 				if err := execCatalogErr(t, admin, stmts...); err != nil {
 					t.Fatalf("createNamedRole(%s): %v", role, err)
 				}
@@ -208,8 +208,8 @@ func TestSystemWatchesAndKillWatch(t *testing.T) {
 			key, jwk := makeSigningJWK("sw-kid")
 			jwksSrv := startJWKSServer(t, false, mustEncodeJWKS(t, jwk))
 			assertOK(t, "create issuers", execCatalogErr(t, admin,
-				fmt.Sprintf("CREATE TOKEN ISSUER sw_iss FOR 'https://sw.example.invalid' WITH (jwks_url = '%s', audience = 'osmia', roles = ARRAY['sw_role'], role_claim = 'roles')", jwksSrv.URL()),
-				fmt.Sprintf("CREATE TOKEN ISSUER sw_bound_iss FOR 'https://sw-bound.example.invalid' WITH (jwks_url = '%s', audience = 'osmia', roles = ARRAY['admin'], tenant_type = 'tk_string', tenant_claim = 'tenant_id')", jwksSrv.URL()),
+				fmt.Sprintf("CREATE TOKEN ISSUER sw_iss FOR 'https://sw.example.invalid' SET jwks_url = '%s', audience = 'osmia', roles = ARRAY['sw_role'], role_claim = 'roles'", jwksSrv.URL()),
+				fmt.Sprintf("CREATE TOKEN ISSUER sw_bound_iss FOR 'https://sw-bound.example.invalid' SET jwks_url = '%s', audience = 'osmia', roles = ARRAY['admin'], tenant_type = 'tk_string', tenant_claim = 'tenant_id'", jwksSrv.URL()),
 			))
 			unboundJWT := mustSignJWT(t, key, "ES256", "sw-kid", map[string]any{
 				"iss":   "https://sw.example.invalid",

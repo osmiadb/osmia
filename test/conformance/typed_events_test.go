@@ -173,7 +173,7 @@ func TestTheReadsOfEventsFollowTheLinksOfTheirStream(t *testing.T) {
 		cl.emitIn(t, "acme",
 			sqlStep("EMIT INTO sales (shop, plan) VALUES (1, 1)"),
 			sqlStep("EMIT INTO sales (shop, plan) VALUES (2, 1)"),
-			sqlStep("EMIT INTO sales (shop, plan) VALUES (1, 9) VISIBLE AFTER INTERVAL '1 hour'"),
+			sqlStep("EMIT INTO sales (shop, plan) VALUES (1, 9) VISIBLE AFTER 1h"),
 		)
 		cs := cl.consumeFor(t, "w", "acme")
 		cs.credit(t, 1)
@@ -233,7 +233,7 @@ func TestAnAddedColumnGivesEarlierEventsItsDefault(t *testing.T) {
 		cl.emitIn(t, "acme",
 			sqlStep("EMIT INTO ev (a) VALUES (1)"),
 			sqlStep("EMIT INTO ev (a) VALUES (2)"),
-			sqlStep("EMIT INTO ev (a) VALUES (3) VISIBLE AFTER INTERVAL '1 hour'"),
+			sqlStep("EMIT INTO ev (a) VALUES (3) VISIBLE AFTER 1h"),
 		)
 		cs := cl.consumeFor(t, "w", "acme")
 		cs.credit(t, 2)
@@ -251,7 +251,7 @@ func TestAnAddedColumnGivesEarlierEventsItsDefault(t *testing.T) {
 		cl.checkQueryIn(t, "acme", "SELECT a, b FROM ev ORDER BY _seq", ab, []*osmiav1.Row{values(int64Value(1), int64Value(7)), values(int64Value(2), int64Value(7))}, true)
 		cl.checkQueryIn(t, "acme", "SELECT a, b FROM scheduled_events(ev)", ab, []*osmiav1.Row{values(int64Value(3), int64Value(7))}, true)
 		cl.checkQueryIn(t, "acme", "SELECT a, b FROM dead_letters(w)", ab, []*osmiav1.Row{values(int64Value(2), int64Value(7))}, true)
-		cl.batchIn(t, "acme", sqlStep("DEFER ON w $p1 DELAY INTERVAL '0 seconds'", stringValue(first.GetReceipt())))
+		cl.batchIn(t, "acme", sqlStep("DEFER ON w $p1 DELAY 0s", stringValue(first.GetReceipt())))
 		cs.credit(t, 1)
 		again := cs.next(t)
 		if names := deliveredNames(again); len(names) != 3 || names[2] != "b" || deliveredValue(again, "b").GetInt64Value() != 7 || again.GetDeferCount() != 1 || again.GetDeliverCount() != first.GetDeliverCount() {
@@ -280,8 +280,8 @@ func TestAQueueTakesTypedEventsWithItsLeases(t *testing.T) {
 	parallel(t)
 	runScenario(t, settleClockScenario(BatchOnly("Extend is no transaction, and the settlements go in batches"), func(t *testing.T, cl, worker *client, adv func(time.Duration) time.Time) {
 		cl.execDDL(t, sqlStep(createTKString),
-			sqlStep("CREATE QUEUE tq (ws tk_string, job STRING) TENANT KEY (ws) WITH (ack_wait = '10 seconds', max_deliver = 5)"),
-			sqlStep("CREATE QUEUE gq (job STRING) WITH (ack_wait = '10 seconds')"),
+			sqlStep("CREATE QUEUE tq (ws tk_string, job STRING) TENANT KEY (ws) SET ack_wait = 10s, max_deliver = 5"),
+			sqlStep("CREATE QUEUE gq (job STRING) SET ack_wait = 10s"),
 		)
 		cl.emitIn(t, "acme", sqlStep("EMIT INTO tq (job) VALUES ('a1')"))
 		cl.emitIn(t, "beta", sqlStep("EMIT INTO tq (job) VALUES ('b1')"))
@@ -315,7 +315,7 @@ func TestAQueueTakesTypedEventsWithItsLeases(t *testing.T) {
 		if r := cl.settleReasons(t, ackAction(g1.GetReceipt()).onLease("gq", ""), ackAction(byTenant["beta"].GetReceipt()).onLease("tq", "beta")); r[0] != "" || r[1] != "RECEIPT_INVALID" {
 			t.Errorf("the ACKs after the first deadline = %q, want the extended delivery in progress and the other expired", r)
 		}
-		cl.batchIn(t, "acme", sqlStep("DEFER ON tq $p1 DELAY INTERVAL '0 seconds'", stringValue(a1.GetReceipt())))
+		cl.batchIn(t, "acme", sqlStep("DEFER ON tq $p1 DELAY 0s", stringValue(a1.GetReceipt())))
 		mine := worker.consumeFor(t, "tq", "acme")
 		mine.credit(t, 1)
 		again := mine.next(t)
@@ -325,15 +325,15 @@ func TestAQueueTakesTypedEventsWithItsLeases(t *testing.T) {
 		worker.settleOK(t, ackAction(again.GetReceipt()))
 
 		res := cl.sendNotRecorded(t, inTenant("acme",
-			sqlStep("EMIT INTO tq (job) VALUES ('later') VISIBLE AFTER INTERVAL '1 hour' RETURNING _receipt"),
-			sqlStep("EMIT INTO tq (job) VALUES ('canceled') VISIBLE AFTER INTERVAL '1 hour' RETURNING _receipt"),
+			sqlStep("EMIT INTO tq (job) VALUES ('later') VISIBLE AFTER 1h RETURNING _receipt"),
+			sqlStep("EMIT INTO tq (job) VALUES ('canceled') VISIBLE AFTER 1h RETURNING _receipt"),
 		)).GetResults()
 		later, canceled := receiptOf(t, res[0]).GetStringValue(), receiptOf(t, res[1]).GetStringValue()
 		adv(30 * time.Minute)
 		if got := cl.settleReasons(t, extendScheduled(later, "tq", "acme"), cancelAction(canceled, "tq", "acme")); got[0] != "" || got[1] != "" {
 			t.Fatalf("Extend and CANCEL ON tq of scheduled events = %q, want both to take effect", got)
 		}
-		cl.checkQueryIn(t, "acme", "SELECT job, _visible_at - _emitted_at > INTERVAL '1 hour' AS moved FROM scheduled_events(tq)", []*osmiav1.Column{{Name: "job", Type: "STRING"}, {Name: "moved", Type: "BOOL"}},
+		cl.checkQueryIn(t, "acme", "SELECT job, _visible_at - _emitted_at > 1h AS moved FROM scheduled_events(tq)", []*osmiav1.Column{{Name: "job", Type: "STRING"}, {Name: "moved", Type: "BOOL"}},
 			[]*osmiav1.Row{values(stringValue("later"), boolValue(true))}, true)
 		mine.quiet(t)
 	}))

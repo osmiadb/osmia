@@ -99,8 +99,8 @@ func TestBackgroundPauseKeepsInflightReceiptsValidAndLiquidatesSchedules(t *test
 	runScenario(t, settleClockScenario(BatchOnly("batch checks receipt and schedule promises"), func(t *testing.T, cl, worker *client, adv func(time.Duration) time.Time) {
 		cl.execDDL(t,
 			sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"),
-			sqlStep("CREATE CONSUMER w ON jobs WITH (ack_wait = '10 seconds', max_deliver = 5)"),
-			sqlStep("CREATE SCHEDULE s WITH (cron = '* * * * *')"),
+			sqlStep("CREATE CONSUMER w ON jobs SET ack_wait = 10s, max_deliver = 5"),
+			sqlStep("CREATE SCHEDULE s SET cron = '* * * * *'"),
 		)
 		cl.emitIn(t, "", emitStep("first"), emitStep("second"))
 		cs := worker.consume(t, "w")

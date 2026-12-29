@@ -273,7 +273,6 @@ func TestStreamSettingErrors(t *testing.T) {
 		{"CREATE STREAM s SET max_age = '7 days'", "TYPE_MISMATCH", "'7 days'"},
 		{"CREATE STREAM s SET max_age = '7d'", "TYPE_MISMATCH", "'7d'"},
 		{"CREATE STREAM s SET max_age = INTERVAL '7 days'", "TYPE_MISMATCH", "INTERVAL"},
-		{"CREATE STREAM s SET max_age = -7d", "TYPE_MISMATCH", "-"},
 		{"CREATE STREAM s SET max_bytes = 1048576", "TYPE_MISMATCH", "1048576"},
 		{"CREATE STREAM s SET max_bytes = 1048576.0", "TYPE_MISMATCH", "1048576.0"},
 		{"CREATE STREAM s SET max_bytes = 1e6", "TYPE_MISMATCH", "1e6"},
@@ -289,7 +288,9 @@ func TestStreamSettingErrors(t *testing.T) {
 		// Intervals.
 		{"CREATE STREAM s SET max_age = 999ms", "INVALID_VALUE", ""},
 		{"CREATE STREAM s SET max_age = 0s", "INVALID_VALUE", ""},
+		{"CREATE STREAM s SET max_age = -7d", "INVALID_VALUE", ""},
 		{"CREATE STREAM s SET max_age = 99999999999d", "VALUE_OUT_OF_RANGE", ""},
+		{"CREATE STREAM s SET max_age = -99999999999d", "VALUE_OUT_OF_RANGE", ""},
 
 		// Sizes.
 		{"CREATE STREAM s SET max_bytes = 1023KiB", "INVALID_VALUE", ""},

@@ -345,13 +345,13 @@ func TestTheCalendarFunctionsKeepANominalType(t *testing.T) {
 			ts := func(s string) *osmiav1.Value { return instant(t, s) }
 			for _, q := range []valueCase{
 				{"SELECT date_trunc('day', at, z) AS v FROM evs", "public.ev_at", ts("2026-01-31T15:00:00Z")},
-				{"SELECT time_bucket(INTERVAL '1 day', at) AS v FROM evs", "public.ev_at", ts("2026-01-31T00:00:00Z")},
-				{"SELECT time_bucket(INTERVAL '1 day', at, at) AS v FROM evs", "public.ev_at", ts("2026-01-31T15:00:00Z")},
-				{"SELECT at + INTERVAL '1 hour' AS v FROM evs", "public.ev_at", ts("2026-01-31T16:00:00Z")},
+				{"SELECT time_bucket(1d, at) AS v FROM evs", "public.ev_at", ts("2026-01-31T00:00:00Z")},
+				{"SELECT time_bucket(1d, at, at) AS v FROM evs", "public.ev_at", ts("2026-01-31T15:00:00Z")},
+				{"SELECT at + 1h AS v FROM evs", "public.ev_at", ts("2026-01-31T16:00:00Z")},
 				{"SELECT at - at AS v FROM evs", "INTERVAL", intervalValue(0, 0)},
 				{"SELECT add_months(d, 1) AS v FROM evs", "public.due_on", dateValue(2026, 2, 28)},
 				{"SELECT date_trunc('month', d) AS v FROM evs", "public.due_on", dateValue(2026, 1, 1)},
-				{"SELECT d + INTERVAL '1 day' AS v FROM evs", "public.due_on", dateValue(2026, 2, 1)},
+				{"SELECT d + 1d AS v FROM evs", "public.due_on", dateValue(2026, 2, 1)},
 				{"SELECT d - d AS v FROM evs", "INT64", int64Value(0)},
 				{"SELECT to_date(at, z) AS v FROM evs", "DATE", dateValue(2026, 2, 1)},
 				{"SELECT to_timestamp(d, z) AS v FROM evs", "TIMESTAMP", ts("2026-01-30T15:00:00Z")},
@@ -373,9 +373,9 @@ func TestTheCalendarFunctionsKeepANominalType(t *testing.T) {
 				{"SELECT add_months($p1, 1) AS v FROM evs WHERE d = $p1", []*osmiav1.Value{day}, "Nullable(public.due_on)", dateValue(2026, 2, 28)},
 				{"SELECT date_trunc('month', $p1) AS v FROM evs WHERE d = $p1", []*osmiav1.Value{day}, "Nullable(public.due_on)", dateValue(2026, 1, 1)},
 				{"SELECT date_trunc('day', $p1, $p2) AS v FROM evs WHERE at = $p1", []*osmiav1.Value{at, stringValue("Asia/Tokyo")}, "Nullable(public.ev_at)", at},
-				{"SELECT time_bucket('1 hour', $p1) AS v FROM evs WHERE at = $p1", []*osmiav1.Value{at}, "Nullable(public.ev_at)", at},
-				{"SELECT time_bucket('1 day', $p1, at) AS v FROM evs WHERE at = $p1", []*osmiav1.Value{at}, "Nullable(public.ev_at)", at},
-				{"SELECT time_bucket('1 day', at, $p1) AS v FROM evs WHERE at = $p1", []*osmiav1.Value{at}, "Nullable(public.ev_at)", at},
+				{"SELECT time_bucket(1h, $p1) AS v FROM evs WHERE at = $p1", []*osmiav1.Value{at}, "Nullable(public.ev_at)", at},
+				{"SELECT time_bucket(1d, $p1, at) AS v FROM evs WHERE at = $p1", []*osmiav1.Value{at}, "Nullable(public.ev_at)", at},
+				{"SELECT time_bucket(1d, at, $p1) AS v FROM evs WHERE at = $p1", []*osmiav1.Value{at}, "Nullable(public.ev_at)", at},
 				{"SELECT $p1 - at AS v FROM evs", []*osmiav1.Value{ts("2026-01-31T16:00:00Z")}, "Nullable(INTERVAL)", intervalValue(3600, 0)},
 				{"SELECT $p1 - d AS v FROM evs", []*osmiav1.Value{dateValue(2026, 2, 2)}, "Nullable(INT64)", int64Value(2)},
 				{"SELECT byte_length($p1) AS v FROM evs WHERE z = $p1", []*osmiav1.Value{stringValue("Asia/Tokyo")}, "Nullable(INT64)", int64Value(10)},
@@ -386,15 +386,15 @@ func TestTheCalendarFunctionsKeepANominalType(t *testing.T) {
 				sql    string
 				params []*osmiav1.Value
 			}{
-				{"SELECT id FROM evs WHERE at = $p1 AND date_trunc('day', $p1, 'UTC') <= at AND time_bucket('1 hour', $p1) = at", []*osmiav1.Value{at}},
+				{"SELECT id FROM evs WHERE at = $p1 AND date_trunc('day', $p1, 'UTC') <= at AND time_bucket(1h, $p1) = at", []*osmiav1.Value{at}},
 				{"SELECT id FROM evs WHERE d = $p1 AND add_months($p1, 0) = d AND date_trunc('month', $p1) <= d", []*osmiav1.Value{day}},
-				{"SELECT id FROM evs WHERE raw >= to_timestamp($p1, $p2) AND raw < to_timestamp($p1 + INTERVAL '1 day', $p2)", []*osmiav1.Value{dateValue(2026, 2, 1), stringValue("Asia/Tokyo")}},
+				{"SELECT id FROM evs WHERE raw >= to_timestamp($p1, $p2) AND raw < to_timestamp($p1 + 1d, $p2)", []*osmiav1.Value{dateValue(2026, 2, 1), stringValue("Asia/Tokyo")}},
 			} {
 				cl.checkBoth(t, q.sql, q.params, cols("id", "INT64"), []*osmiav1.Row{values(int64Value(1))}, false)
 			}
 			for _, sql := range []string{
-				"SELECT time_bucket('1 hour', at, $p1) AS v FROM evs WHERE at2 = $p1",
-				"SELECT time_bucket('1 hour', $p1, at) AS v FROM evs WHERE at2 = $p1",
+				"SELECT time_bucket(1h, at, $p1) AS v FROM evs WHERE at2 = $p1",
+				"SELECT time_bucket(1h, $p1, at) AS v FROM evs WHERE at2 = $p1",
 				"SELECT $p1 - at AS v FROM evs WHERE at2 = $p1",
 				"SELECT byte_length($p1) AS v FROM evs",
 			} {
@@ -404,7 +404,7 @@ func TestTheCalendarFunctionsKeepANominalType(t *testing.T) {
 				"SELECT at - at2 AS v FROM evs",
 				"SELECT at - raw AS v FROM evs",
 				"SELECT at - $p1 AS v FROM evs",
-				"SELECT time_bucket(INTERVAL '1 day', at, at2) AS v FROM evs",
+				"SELECT time_bucket(1d, at, at2) AS v FROM evs",
 				"SELECT date_part('day', at) AS v FROM evs",
 				"SELECT z || 'x' AS v FROM evs",
 				"SELECT id FROM evs WHERE z = $p1 AND json_value(JSON '{}', $p1) IS NULL",
@@ -431,13 +431,13 @@ func TestTimeBucketRoundsDownToTheStartOfItsBucket(t *testing.T) {
 				return valueCase{"SELECT time_bucket(" + args + ") AS v", "TIMESTAMP", instant(t, want)}
 			}
 			checkValues(t, cl, []valueCase{
-				bucket("INTERVAL '15 minutes', TIMESTAMP '2026-08-15T12:34:56Z'", "2026-08-15T12:30:00Z"),
-				bucket("INTERVAL '15 minutes', TIMESTAMP '2026-08-15T12:30:00Z'", "2026-08-15T12:30:00Z"),
-				bucket("INTERVAL '15 minutes', TIMESTAMP '1969-12-31T23:59:59.999999Z'", "1969-12-31T23:45:00Z"),
-				bucket("INTERVAL '1 day', TIMESTAMP '0001-01-01T12:00:00Z'", "0001-01-01T00:00:00Z"),
-				bucket("INTERVAL '7 days', TIMESTAMP '2026-08-15T12:00:00Z', TIMESTAMP '2026-08-10T00:00:00Z'", "2026-08-10T00:00:00Z"),
-				bucket("INTERVAL '7 days', TIMESTAMP '2026-08-09T12:00:00Z', TIMESTAMP '2026-08-10T00:00:00Z'", "2026-08-03T00:00:00Z"),
-				bucket("INTERVAL '1 hour', TIMESTAMP '2026-08-15T18:19:56+05:45'", "2026-08-15T12:00:00Z"),
+				bucket("15m, TIMESTAMP '2026-08-15T12:34:56Z'", "2026-08-15T12:30:00Z"),
+				bucket("15m, TIMESTAMP '2026-08-15T12:30:00Z'", "2026-08-15T12:30:00Z"),
+				bucket("15m, TIMESTAMP '1969-12-31T23:59:59.999999Z'", "1969-12-31T23:45:00Z"),
+				bucket("1d, TIMESTAMP '0001-01-01T12:00:00Z'", "0001-01-01T00:00:00Z"),
+				bucket("7d, TIMESTAMP '2026-08-15T12:00:00Z', TIMESTAMP '2026-08-10T00:00:00Z'", "2026-08-10T00:00:00Z"),
+				bucket("7d, TIMESTAMP '2026-08-09T12:00:00Z', TIMESTAMP '2026-08-10T00:00:00Z'", "2026-08-03T00:00:00Z"),
+				bucket("1h, TIMESTAMP '2026-08-15T18:19:56+05:45'", "2026-08-15T12:00:00Z"),
 			})
 		},
 	})
@@ -457,7 +457,7 @@ func TestTheFunctionsOfTimeReadTheRows(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep(`CREATE TABLE readings (id INT64, at TIMESTAMP, ms FLOAT64,
 				day TIMESTAMP AS (date_trunc('day', at, 'Asia/Tokyo')) STORED,
-				slot TIMESTAMP AS (time_bucket(INTERVAL '6 hours', at)) STORED,
+				slot TIMESTAMP AS (time_bucket(6h, at)) STORED,
 				PRIMARY KEY (id), CONSTRAINT weekdays CHECK (date_part('dow', at, 'Asia/Tokyo') <= 5))`))
 			cl.batch(t, sqlStep(`INSERT INTO readings (id, at, ms) VALUES
 				(1, TIMESTAMP '2026-08-13T20:00:00Z', 1.0),
@@ -600,14 +600,14 @@ func TestTheFunctionsOfTimeSeriesRejectBadArguments(t *testing.T) {
 				{"SELECT date_part('day', at, unit) FROM samples", nil, func(string) failure { return invalid }},
 				{"SELECT date_trunc('day', at, 'Mars/Olympus') FROM samples", nil, func(string) failure { return invalid }},
 				{"SELECT date_part('day', at, 'asia/tokyo') FROM samples", nil, func(string) failure { return invalid }},
-				{"SELECT time_bucket(INTERVAL '0 seconds', at) FROM samples", nil, func(string) failure { return invalid }},
-				{"SELECT time_bucket(INTERVAL '0 seconds' - INTERVAL '1 hour', at) FROM samples", nil, func(string) failure { return invalid }},
+				{"SELECT time_bucket(0s, at) FROM samples", nil, func(string) failure { return invalid }},
+				{"SELECT time_bucket(0s - 1h, at) FROM samples", nil, func(string) failure { return invalid }},
 				{"SELECT percentile(ms, 1.5) FROM samples", nil, func(string) failure { return outOfRange }},
 				{"SELECT percentile(ms, -0.1) FROM samples", nil, func(string) failure { return outOfRange }},
 				{"SELECT percentile(ms, 1.0000001) FROM samples", nil, func(string) failure { return outOfRange }},
 				// In New York, 0001-01-01T00:00:00Z reads a time of the year 0.
 				{"SELECT date_trunc('year', TIMESTAMP '0001-01-01T00:00:00Z', 'America/New_York') FROM samples", nil, func(string) failure { return outOfRange }},
-				{"SELECT time_bucket(INTERVAL '3 seconds', TIMESTAMP '0001-01-01T00:00:00Z', TIMESTAMP '1970-01-01T00:00:00.000001Z') FROM samples", nil, func(string) failure { return outOfRange }},
+				{"SELECT time_bucket(3s, TIMESTAMP '0001-01-01T00:00:00Z', TIMESTAMP '1970-01-01T00:00:00.000001Z') FROM samples", nil, func(string) failure { return outOfRange }},
 				{"SELECT id FROM samples WHERE percentile(ms, 0.5) > 0", nil, func(string) failure {
 					return failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}
 				}},

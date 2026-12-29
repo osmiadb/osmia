@@ -159,7 +159,7 @@ func TestSecretsAndDataValuesStayOutOfErrorsAndLogs(t *testing.T) {
 				IdempotencyKey: markerIdempotencyKey,
 				Steps: []*osmiav1.SqlStep{
 					{Sql: sql, Params: paramsOf(params...)},
-					sqlStep("EMIT INTO orders (type, payload) VALUES ('order_created', $p3) ORDERING KEY $p1 HEADERS MAP['source' => $p2] VISIBLE AFTER INTERVAL '1 minute' NAMED $p4",
+					sqlStep("EMIT INTO orders (type, payload) VALUES ('order_created', $p3) ORDERING KEY $p1 HEADERS MAP['source' => $p2] VISIBLE AFTER 1m NAMED $p4",
 						stringValue(markerOrderingKey), stringValue(markerHeaderValue), bytesValue([]byte(markerPayload)...), stringValue(markerEventName)),
 					sqlStep("ACK ON w $p1", stringValue(markerReceipt)),
 				},

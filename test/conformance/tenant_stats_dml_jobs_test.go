@@ -196,7 +196,7 @@ func TestTenantStatsDMLJobsZeroForMetaControlAndTTL(t *testing.T) {
 	s, _, control, cl := startTTLControlled(t, base)
 	cl.execDDL(t,
 		sqlStep(createTKString),
-		sqlStep("CREATE TABLE tsz_t (tn tk_string, id INT64, exp TIMESTAMP, PRIMARY KEY (id), TTL (exp)) TENANT KEY (tn)"),
+		sqlStep("CREATE TABLE tsz_t (tn tk_string, id INT64, exp TIMESTAMP, PRIMARY KEY (id)) TENANT KEY (tn) SET ttl = exp"),
 		sqlStep("CREATE TABLE tsz_ddl (id INT64, k INT64, PRIMARY KEY (id))"),
 	)
 	cl.batch(t, sqlStep("INSERT INTO tsz_ddl (id, k) VALUES (1, 10)"))

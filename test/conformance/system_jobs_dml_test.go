@@ -280,7 +280,7 @@ func TestSystemJobsDMLPrivilegesAndControlFallback(t *testing.T) {
 		"GRANT SELECT ON TABLE system.jobs TO sjp_sel_role",
 	))
 	assertOK(t, "create tenant-bound issuer", execCatalogErr(t, e.admin,
-		fmt.Sprintf("CREATE TOKEN ISSUER sjp_iss FOR 'https://sjp.example.invalid' WITH (jwks_url = '%s', audience = 'osmia', roles = ARRAY['sjp_sel_role'], tenant_type = 'sjp.org', tenant_claim = 'tenant_id')", jwksSrv.URL())))
+		fmt.Sprintf("CREATE TOKEN ISSUER sjp_iss FOR 'https://sjp.example.invalid' SET jwks_url = '%s', audience = 'osmia', roles = ARRAY['sjp_sel_role'], tenant_type = 'sjp.org', tenant_claim = 'tenant_id'", jwksSrv.URL())))
 	boundJWT := mustSignJWT(t, key, "ES256", "sjp-kid", map[string]any{
 		"iss":       "https://sjp.example.invalid",
 		"aud":       "osmia",

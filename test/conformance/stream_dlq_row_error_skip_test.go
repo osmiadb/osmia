@@ -97,7 +97,7 @@ func TestOnRowErrorSkipOfAnEmitSkipsTheFailingEvents(t *testing.T) {
 				sqlStep("CREATE STREAM bare_ev (ws tk_string) TENANT KEY (ws)"), sqlStep("CREATE QUEUE bare_q (ws tk_string) TENANT KEY (ws)"))
 			for _, target := range []struct{ objectType, name, bare string }{{"STREAM", "ev", "bare_ev"}, {"QUEUE", "q", "bare_q"}} {
 				what := func(s string) string { return s + " into the " + target.objectType + " " + target.name }
-				cl.emitIn(t, "acme", sqlStep("EMIT INTO "+target.name+" (k, note) VALUES (0, 'pre') VISIBLE AFTER INTERVAL '1 hour' NAMED 'pre'"))
+				cl.emitIn(t, "acme", sqlStep("EMIT INTO "+target.name+" (k, note) VALUES (0, 'pre') VISIBLE AFTER 1h NAMED 'pre'"))
 				one := cl.emitIn(t, "acme",
 					sqlStep("EMIT INTO "+target.name+" (k, note) VALUES (5, 'g') ON ROW ERROR SKIP RETURNING k"),
 					sqlStep("EMIT INTO "+target.name+" (k, note) VALUES (-5, 'h') ON ROW ERROR SKIP RETURNING k"),
@@ -218,10 +218,10 @@ func TestTheRowsOfAnEmitReturnTheirInputPositions(t *testing.T) {
 			cl.execDDL(t, sqlStep("CREATE STREAM strict (k INT64)"), sqlStep("CREATE STREAM skip (k INT64)"), sqlStep("CREATE STREAM dry (k INT64)"),
 				sqlStep("CREATE CONSUMER strict_w ON strict"), sqlStep("CREATE CONSUMER skip_w ON skip"), sqlStep("CREATE QUEUE dq (k INT64)"))
 			for _, name := range []string{"strict", "skip"} {
-				cl.emitIn(t, "", sqlStep("EMIT INTO "+name+" (k) VALUES (0) VISIBLE AFTER INTERVAL '1 hour' NAMED 'taken'"))
+				cl.emitIn(t, "", sqlStep("EMIT INTO "+name+" (k) VALUES (0) VISIBLE AFTER 1h NAMED 'taken'"))
 			}
 			row := func(k int64, name *osmiav1.Value) *osmiav1.Value { return structValue(int64Value(k), name) }
-			const emit = "EMIT INTO %s (k) VALUES (u.k) VISIBLE AFTER INTERVAL '1 hour' NAMED u.n ON CONFLICT IGNORE FROM unnest($p1) AS u(k INT64, n Nullable(STRING))%s RETURNING k, _seq, _event_id IS NOT NULL AS id, _receipt IS NOT NULL AS receipt, _visible_at - _emitted_at AS later"
+			const emit = "EMIT INTO %s (k) VALUES (u.k) VISIBLE AFTER 1h NAMED u.n ON CONFLICT IGNORE FROM unnest($p1) AS u(k INT64, n Nullable(STRING))%s RETURNING k, _seq, _event_id IS NOT NULL AS id, _receipt IS NOT NULL AS receipt, _visible_at - _emitted_at AS later"
 			strict := cl.emitIn(t, "", sqlStep(fmt.Sprintf(emit, "strict", ""), arrayValue(
 				row(1, stringValue("a")), row(2, stringValue("taken")), row(3, nullValue()), row(5, stringValue("a")), row(6, stringValue("b")))))[0]
 			req := inTenant("", sqlStep(fmt.Sprintf(emit, "skip", " ON ROW ERROR SKIP"), arrayValue(
@@ -246,7 +246,7 @@ func TestTheRowsOfAnEmitReturnTheirInputPositions(t *testing.T) {
 				t.Errorf("the replay of the EMIT = %v, want replayed with the same result as %v", replay, skip)
 			}
 
-			dry := inTenant("", sqlStep("EMIT INTO dry (k) VALUES (u.k) VISIBLE AFTER INTERVAL '1 hour' NAMED u.n FROM unnest($p1) AS u(k INT64, n Nullable(STRING)) ON ROW ERROR SKIP RETURNING k",
+			dry := inTenant("", sqlStep("EMIT INTO dry (k) VALUES (u.k) VISIBLE AFTER 1h NAMED u.n FROM unnest($p1) AS u(k INT64, n Nullable(STRING)) ON ROW ERROR SKIP RETURNING k",
 				arrayValue(row(1, stringValue("a")), row(2, stringValue("")), row(3, stringValue("a")))))
 			dry.DryRun = true
 			checkSkipped(t, "the EMIT with dry_run", cl.emitTx(t, dry).GetResults()[0], []int64{1}, []uint32{0}, []string{"1 INVALID_VALUE", "2 NAMED_EVENT_EXISTS"})
@@ -341,10 +341,10 @@ func TestASkippedNameConflictsWithACancelOfTheName(t *testing.T) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep("CREATE STREAM ev (k INT64)"))
-		cl.batch(t, sqlStep("EMIT INTO ev (k) VALUES (0) VISIBLE AFTER INTERVAL '1 hour' NAMED 'n'"))
+		cl.batch(t, sqlStep("EMIT INTO ev (k) VALUES (0) VISIBLE AFTER 1h NAMED 'n'"))
 
 		a := cl.begin(t, &osmiav1.BeginTx{})
-		checkSkipped(t, "an EMIT of a taken name", a.run(t, sqlStep("EMIT INTO ev (k) VALUES (1), (2) VISIBLE AFTER INTERVAL '1 hour' NAMED 'n' ON ROW ERROR SKIP RETURNING k")), nil, nil, []string{"0 NAMED_EVENT_EXISTS", "1 NAMED_EVENT_EXISTS"})
+		checkSkipped(t, "an EMIT of a taken name", a.run(t, sqlStep("EMIT INTO ev (k) VALUES (1), (2) VISIBLE AFTER 1h NAMED 'n' ON ROW ERROR SKIP RETURNING k")), nil, nil, []string{"0 NAMED_EVENT_EXISTS", "1 NAMED_EVENT_EXISTS"})
 		a.run(t, sqlStep("EMIT INTO ev (k) VALUES (3)"))
 		checkCount(t, "the CANCEL of the name", cl.batch(t, sqlStep("CANCEL ON ev NAMED 'n'"))[0], 1)
 		wantError(t, "the commit after the CANCEL of the name", a.commit(t), connect.CodeAborted, "TX_CONFLICT",
@@ -416,9 +416,9 @@ func TestOnRowErrorSkipDoesNotSkipTheErrorsOfTheTransaction(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE STREAM full (k INT64, payload BYTES) WITH (max_size = '1 MiB')"))
+			cl.execDDL(t, sqlStep("CREATE STREAM full (k INT64, payload BYTES) SET max_bytes = 1MiB"))
 			payload := bytesValue(make([]byte, 600<<10)...)
-			checkFailure(t, "an EMIT with ON ROW ERROR SKIP over max_size", cl.executeTx(t, inTenant("", sqlStep("EMIT INTO full (k, payload) VALUES (1, $p1), (1 / 0, $p1), (2, $p1) ON ROW ERROR SKIP", payload))),
+			checkFailure(t, "an EMIT with ON ROW ERROR SKIP over max_bytes", cl.executeTx(t, inTenant("", sqlStep("EMIT INTO full (k, payload) VALUES (1, $p1), (1 / 0, $p1), (2, $p1) ON ROW ERROR SKIP", payload))),
 				failure{code: connect.CodeResourceExhausted, reason: "BUFFER_FULL", metadata: map[string]string{"objectType": "STREAM", "objectName": "public.full"}})
 			checkFailure(t, "an EMIT with ON ROW ERROR SKIP whose assert fails", cl.executeTx(t, inTenant("", &osmiav1.SqlStep{Sql: "EMIT INTO full (k, payload) VALUES (1, X'01'), (1 / 0, X'02') ON ROW ERROR SKIP", Assert: changedEq(2)})),
 				failure{code: connect.CodeFailedPrecondition, reason: "ASSERTION_FAILED", metadata: map[string]string{"stepIndex": "0", "changedCount": "1"}})
@@ -468,7 +468,7 @@ func TestOnRowErrorSkipOfAnEventWriteMatchesOneRowAtATime(t *testing.T) {
 			for _, name := range []string{"batch", "ref"} {
 				cl.execDDL(t, sqlStep("CREATE STREAM "+name+" (k INT64, CHECK (k % 7 <> 3))"), sqlStep("CREATE CONSUMER "+name+"_w ON "+name))
 			}
-			const emit = "EMIT INTO %s (k) VALUES (u.k + 100 / u.d) VISIBLE AFTER INTERVAL '1 hour' NAMED u.n FROM unnest($p1) AS u(k INT64, d INT64, n Nullable(STRING)) ON ROW ERROR SKIP RETURNING k"
+			const emit = "EMIT INTO %s (k) VALUES (u.k + 100 / u.d) VISIBLE AFTER 1h NAMED u.n FROM unnest($p1) AS u(k INT64, d INT64, n Nullable(STRING)) ON ROW ERROR SKIP RETURNING k"
 			const dlq = "INSERT INTO dead_letters(%s_w) (k, _deliver_count, _name) SELECT u.k + 100 / u.d, CAST(u.d AS UINT64), u.n FROM unnest($p1) AS u(k INT64, d INT64, n Nullable(STRING)) ON ROW ERROR SKIP RETURNING k"
 			rng := rand.New(rand.NewPCG(1454, 2))
 			names := []*osmiav1.Value{nullValue(), nullValue(), stringValue("a"), stringValue("b"), stringValue("")}

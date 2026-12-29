@@ -1923,7 +1923,7 @@
             "kind": "ExecuteTx",
             "steps": [
               {
-                "sql": "EMIT INTO sc_ca_cv.ev (kind) VALUES ('held') VISIBLE AFTER INTERVAL '1 hour' RETURNING _receipt"
+                "sql": "EMIT INTO sc_ca_cv.ev (kind) VALUES ('held') VISIBLE AFTER 1h RETURNING _receipt"
               }
             ],
             "capture_receipt_slot": "r1"
@@ -1962,7 +1962,7 @@
               "sql": "CREATE ROLE sc_ca_static_role"
             },
             {
-              "sql": "CREATE TOKEN sc_ca_static_tok WITH (role = 'sc_ca_static_role', sha256 = '365793c8c3d70ad1766e2328cb58868541e6252ba3fd45f487e7dce09680bf53')"
+              "sql": "CREATE TOKEN sc_ca_static_tok SET role = 'sc_ca_static_role', sha256 = '365793c8c3d70ad1766e2328cb58868541e6252ba3fd45f487e7dce09680bf53'"
             }
           ]
         }

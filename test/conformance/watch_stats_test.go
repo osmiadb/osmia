@@ -82,7 +82,7 @@ func TestWatchStatsTagInFlightKillQueryAndCompletedEvents(t *testing.T) {
 				stmts := make([]string, 0, len(grants)+2)
 				stmts = append(stmts, "CREATE ROLE "+role)
 				stmts = append(stmts, grants...)
-				stmts = append(stmts, "CREATE TOKEN "+tokName+" WITH (role = '"+role+"', sha256 = '"+shaHex+"')")
+				stmts = append(stmts, "CREATE TOKEN "+tokName+" SET role = '"+role+"', sha256 = '"+shaHex+"'")
 				if err := execCatalogErr(t, admin, stmts...); err != nil {
 					t.Fatalf("createRole(%s): %v", role, err)
 				}
@@ -96,9 +96,9 @@ func TestWatchStatsTagInFlightKillQueryAndCompletedEvents(t *testing.T) {
 				"CREATE TABLE ws.shared_cfg (id INT64, lim INT64, PRIMARY KEY (id)) SHARED",
 				"CREATE TABLE ws.t_items (org ws.org_id, id INT64, note STRING, PRIMARY KEY (id)) TENANT KEY (org)",
 				"CREATE STREAM ws.ev (kind STRING)",
-				"CREATE CONSUMER ws.ev_c ON ws.ev WITH (max_deliver = 3, ack_wait = '1 second')",
-				"CREATE QUEUE ws.q (kind STRING) WITH (max_deliver = 3, ack_wait = '1 second')",
-				"CREATE SCHEDULE ws.sc WITH (cron = '0 0 1 1 *', time_zone = 'UTC', max_deliver = 2)",
+				"CREATE CONSUMER ws.ev_c ON ws.ev SET max_deliver = 3, ack_wait = 1s",
+				"CREATE QUEUE ws.q (kind STRING) SET max_deliver = 3, ack_wait = 1s",
+				"CREATE SCHEDULE ws.sc SET cron = '0 0 1 1 *', time_zone = 'UTC', max_deliver = 2",
 			))
 
 			tkWatch := &osmiav1.TenantKey{Type: "ws.org_id", Id: "org-watch"}

@@ -333,7 +333,7 @@ func waitRows(t *testing.T, cl *client, sql string, columns []*osmiav1.Column, w
 // fails with BUFFER_FULL, which names the Schedule. The DLQ does not count
 // in max_bytes, and a REDRIVE that the Schedule has no room for fails with
 // BUFFER_FULL too.
-func TestScheduleTicksStayWithinMaxSize(t *testing.T) {
+func TestScheduleTicksStayWithinMaxBytes(t *testing.T) {
 	parallel(t)
 	sc := scheduleTicksScenario(func(t *testing.T, c combination) {
 		_, cl, g, _ := dlqOpsServer(t, c)

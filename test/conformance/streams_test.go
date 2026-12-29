@@ -156,7 +156,7 @@ var streamsColumns = viewColumns(systemviews.Streams)
 // whose TENANT KEY column is tenantKey of the tenant type
 // public.tk_string, or which has no TENANT KEY when tenantKey is empty. A
 // nil value is NULL.
-func streamRow(name, tenantKey string, maxAge, maxSize, maxSizePerTenant *osmiav1.Value, onFull string) *osmiav1.Row {
+func streamRow(name, tenantKey string, maxAge, maxBytes, maxBytesPerTenant *osmiav1.Value, onFull string) *osmiav1.Row {
 	orNull := func(v *osmiav1.Value) *osmiav1.Value {
 		if v == nil {
 			return nullValue()
@@ -167,7 +167,7 @@ func streamRow(name, tenantKey string, maxAge, maxSize, maxSizePerTenant *osmiav
 	if tenantKey != "" {
 		scope, tenantType, column = stringValue("TENANT"), stringValue("public.tk_string"), stringValue(tenantKey)
 	}
-	return values(stringValue("public"), stringValue(name), scope, tenantType, column, orNull(maxAge), orNull(maxSize), orNull(maxSizePerTenant), stringValue(onFull))
+	return values(stringValue("public"), stringValue(name), scope, tenantType, column, orNull(maxAge), orNull(maxBytes), orNull(maxBytesPerTenant), stringValue(onFull))
 }
 
 // streamsQuery selects every column of system.streams.

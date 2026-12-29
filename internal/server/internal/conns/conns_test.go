@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -151,9 +152,14 @@ func TestBeginSendReturnsErrorAfterEndConsumes(t *testing.T) {
 			}
 			isSending := func() bool {
 				cs.mu.Lock()
-				defer cs.mu.Unlock()
 				st, ok := req.state.(*consumeState)
-				return ok && st.stream.sending
+				cs.mu.Unlock()
+				if !ok {
+					return false
+				}
+				st.stream.req.ioMu.Lock()
+				defer st.stream.req.ioMu.Unlock()
+				return st.stream.sending
 			}
 			if err := stream.BeginSend(); err != nil {
 				t.Errorf("BeginSend before EndConsumes = %v, want nil", err)
@@ -1984,6 +1990,751 @@ func TestEvictReadDeadlineByKindAndProtoMajor(t *testing.T) {
 			})).ServeHTTP(fw, req)
 			if fw.reads != tc.wantReads {
 				t.Fatalf("SetReadDeadline calls = %d, want %d", fw.reads, tc.wantReads)
+			}
+		})
+	}
+}
+
+type stubCloseConn struct {
+	net.Conn
+	closes atomic.Int32
+}
+
+func (c *stubCloseConn) Close() error {
+	c.closes.Add(1)
+	return nil
+}
+
+type lockCheckDeadlineWriter struct {
+	header     http.Header
+	cs         *Conns
+	onRead     func()
+	onWrite    func(time.Time)
+	mu         sync.Mutex
+	reads      int
+	writes     []time.Time
+	csMuHeld   atomic.Bool
+	writeClear error
+	checkConns bool
+}
+
+func (w *lockCheckDeadlineWriter) Header() http.Header         { return w.header }
+func (w *lockCheckDeadlineWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (w *lockCheckDeadlineWriter) WriteHeader(int)             {}
+
+func (w *lockCheckDeadlineWriter) assertConnsMuFree() {
+	if !w.checkConns {
+		return
+	}
+	if !w.cs.mu.TryLock() {
+		w.csMuHeld.Store(true)
+		return
+	}
+	w.cs.mu.Unlock()
+}
+
+func (w *lockCheckDeadlineWriter) SetReadDeadline(time.Time) error {
+	w.assertConnsMuFree()
+	if w.onRead != nil {
+		w.onRead()
+	}
+	w.mu.Lock()
+	w.reads++
+	w.mu.Unlock()
+	return nil
+}
+
+func (w *lockCheckDeadlineWriter) SetWriteDeadline(t time.Time) error {
+	w.assertConnsMuFree()
+	if w.onWrite != nil {
+		w.onWrite(t)
+	}
+	w.mu.Lock()
+	w.writes = append(w.writes, t)
+	w.mu.Unlock()
+	if t.IsZero() && w.writeClear != nil {
+		return w.writeClear
+	}
+	return nil
+}
+
+func (w *lockCheckDeadlineWriter) counts() (reads, writes int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.reads, len(w.writes)
+}
+
+func (w *lockCheckDeadlineWriter) deadlines() []time.Time {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := make([]time.Time, len(w.writes))
+	copy(out, w.writes)
+	return out
+}
+
+// TestSetWriteDeadlineDoesNotBlockConnStateOrNewRequests verifies that deadline
+// calls never hold Conns.mu and that ConnState(StateActive/StateIdle) takes no
+// lock, breaking the HTTP/2 serve-loop AB-BA deadlock.
+func TestSetWriteDeadlineDoesNotBlockConnStateOrNewRequests(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cs := New(testNow)
+		c1 := &stubCloseConn{}
+		c2 := &stubCloseConn{}
+		c3 := &stubCloseConn{}
+		cs.ConnState(c1, http.StateNew)
+
+		// Lock-free ConnState(StateActive/StateIdle) must complete while Conns.mu is held.
+		cs.mu.Lock()
+		stateDone := make(chan struct{})
+		go func() {
+			cs.ConnState(c1, http.StateActive)
+			cs.ConnState(c1, http.StateIdle)
+			close(stateDone)
+		}()
+		<-stateDone
+		cs.mu.Unlock()
+
+		enteredWrite := make(chan struct{})
+		releaseWrite := make(chan struct{})
+		releaseOnce := sync.OnceFunc(func() { close(releaseWrite) })
+		var enteredOnce sync.Once
+		w1 := &lockCheckDeadlineWriter{
+			header:     http.Header{},
+			cs:         cs,
+			checkConns: true,
+			onWrite: func(time.Time) {
+				enteredOnce.Do(func() { close(enteredWrite) })
+				<-releaseWrite
+			},
+		}
+
+		var wg sync.WaitGroup
+		defer wg.Wait()
+		defer releaseOnce()
+		wg.Go(func() {
+			req := httptestRequest(t)
+			req = req.WithContext(cs.ConnContext(req.Context(), c1))
+			cs.Handler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				_, st, _, derr := cs.AttachWatch(r.Context(), errors.New("stop"))
+				if derr != nil {
+					t.Errorf("AttachWatch: %v", derr)
+					return
+				}
+				defer st.Cancel(nil)
+				if err := st.BeginSendWithTimeout(time.Second); err != nil {
+					t.Errorf("BeginSendWithTimeout: %v", err)
+					return
+				}
+				if err := st.EndSend(nil); err != nil {
+					t.Errorf("EndSend: %v", err)
+				}
+			})).ServeHTTP(w1, req)
+		})
+
+		<-enteredWrite
+		if w1.csMuHeld.Load() {
+			releaseOnce()
+			t.Fatal("SetWriteDeadline ran while Conns.mu was held")
+		}
+
+		// While w1's SetWriteDeadline is blocked, StateIdle, StateNew, a new
+		// request on c2, and SetReadDeadline on c2 must all proceed freely.
+		cs.ConnState(c1, http.StateActive)
+		cs.ConnState(c1, http.StateIdle)
+		cs.ConnState(c2, http.StateNew)
+
+		w2 := &lockCheckDeadlineWriter{
+			header:     http.Header{},
+			cs:         cs,
+			checkConns: true,
+		}
+		req2 := httptestRequest(t)
+		req2.ProtoMajor = 2
+		req2 = req2.WithContext(cs.ConnContext(req2.Context(), c2))
+		cs.Handler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			_, st, _, derr := cs.AttachWatch(r.Context(), errors.New("stop"))
+			if derr != nil {
+				t.Errorf("AttachWatch on c2: %v", derr)
+				return
+			}
+			defer st.Cancel(nil)
+			if err := st.Evict(errors.New("evict c2")); err != nil {
+				t.Errorf("Evict on c2: %v", err)
+			}
+		})).ServeHTTP(w2, req2)
+		if w2.csMuHeld.Load() {
+			releaseOnce()
+			t.Fatal("SetReadDeadline on c2 ran while Conns.mu was held")
+		}
+		if r2, _ := w2.counts(); r2 != 1 {
+			t.Fatalf("c2 SetReadDeadline calls = %d, want 1", r2)
+		}
+
+		releaseOnce()
+		wg.Wait()
+		if w1.csMuHeld.Load() {
+			t.Fatal("SetWriteDeadline held Conns.mu")
+		}
+
+		// StateNew after Stop must not close the connection so Refused(ctx) stays true.
+		cs.Stop()
+		cs.ConnState(c3, http.StateNew)
+		if got := c3.closes.Load(); got != 0 {
+			t.Fatalf("StateNew after Stop closed connection %d times, want 0", got)
+		}
+		var refused bool
+		req3 := httptestRequest(t)
+		req3 = req3.WithContext(cs.ConnContext(req3.Context(), c3))
+		cs.Handler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			refused = cs.Refused(r.Context())
+		})).ServeHTTP(&lockCheckDeadlineWriter{header: http.Header{}, cs: cs}, req3)
+		if !refused {
+			t.Fatal("request on connection opened after Stop was not marked Refused")
+		}
+	})
+}
+
+type blockedFlushWriter struct {
+	header         http.Header
+	cs             *Conns
+	flushErr       error
+	flushEntered   chan struct{}
+	flushUnblock   chan struct{}
+	enteredOnce    sync.Once
+	unblockOnce    sync.Once
+	csMuHeld       atomic.Bool
+	mu             sync.Mutex
+	writeDeadlines []time.Time
+}
+
+func (w *blockedFlushWriter) Header() http.Header         { return w.header }
+func (w *blockedFlushWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (w *blockedFlushWriter) WriteHeader(int)             {}
+
+func (w *blockedFlushWriter) checkMu() {
+	if !w.cs.mu.TryLock() {
+		w.csMuHeld.Store(true)
+		return
+	}
+	w.cs.mu.Unlock()
+}
+
+func (w *blockedFlushWriter) SetReadDeadline(time.Time) error {
+	w.checkMu()
+	return nil
+}
+
+func (w *blockedFlushWriter) SetWriteDeadline(t time.Time) error {
+	w.checkMu()
+	w.mu.Lock()
+	w.writeDeadlines = append(w.writeDeadlines, t)
+	w.mu.Unlock()
+	if !t.IsZero() {
+		w.unblockOnce.Do(func() { close(w.flushUnblock) })
+	}
+	return nil
+}
+
+func (w *blockedFlushWriter) FlushError() error {
+	w.enteredOnce.Do(func() { close(w.flushEntered) })
+	<-w.flushUnblock
+	return w.flushErr
+}
+
+// TestEvictDuringBlockedFlush verifies that ResponseController.Flush executes
+// outside both Conns.mu and request.ioMu so Evict arms EvictWriteGrace,
+// unblocks the flush, and TakeFlushErr attributes the elapsed write deadline.
+func TestEvictDuringBlockedFlush(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		start := clk.Now()
+		cs := New(clk.Now)
+		streamClosed := errors.New("http2: stream closed")
+		evictCause := errors.New("token revoked")
+		bw := &blockedFlushWriter{
+			header:       http.Header{},
+			cs:           cs,
+			flushErr:     streamClosed,
+			flushEntered: make(chan struct{}),
+			flushUnblock: make(chan struct{}),
+		}
+		streamCh := make(chan *Stream, 1)
+		advanceDone := make(chan struct{})
+		var (
+			takenFlushErr error
+			endErr        error
+		)
+
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			cs.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, st, _, derr := cs.AttachWatch(r.Context(), errors.New("stop"))
+				if derr != nil {
+					t.Errorf("AttachWatch: %v", derr)
+					return
+				}
+				defer st.Cancel(nil)
+				if err := st.BeginSend(); err != nil {
+					t.Errorf("BeginSend: %v", err)
+					return
+				}
+				streamCh <- st
+				ferr := http.NewResponseController(w).Flush()
+				<-advanceDone
+				takenFlushErr = st.TakeFlushErr()
+				endErr = st.EndSend(ferr)
+			})).ServeHTTP(bw, httptestRequest(t))
+		})
+
+		st := <-streamCh
+		<-bw.flushEntered
+		if err := st.Evict(evictCause); err != nil {
+			t.Fatalf("Evict during blocked Flush: %v", err)
+		}
+		if _, err := clk.Advance(EvictWriteGrace); err != nil {
+			t.Fatalf("Advance: %v", err)
+		}
+		close(advanceDone)
+		wg.Wait()
+
+		if bw.csMuHeld.Load() {
+			t.Fatal("deadline call ran while Conns.mu was held")
+		}
+		if endErr != nil {
+			t.Fatalf("EndSend(flushErr) = %v, want nil", endErr)
+		}
+		if !errors.Is(st.EvictErr(), evictCause) {
+			t.Fatalf("EvictErr = %v, want %v", st.EvictErr(), evictCause)
+		}
+		if !errors.Is(takenFlushErr, streamClosed) || !errors.Is(takenFlushErr, ErrWriteDeadlineExceeded) || !isTimeoutError(takenFlushErr) {
+			t.Fatalf("TakeFlushErr = %v, want joined %v and %v", takenFlushErr, streamClosed, ErrWriteDeadlineExceeded)
+		}
+		bw.mu.Lock()
+		gotDeadlines := append([]time.Time(nil), bw.writeDeadlines...)
+		bw.mu.Unlock()
+		want := start.Add(EvictWriteGrace)
+		if len(gotDeadlines) != 1 || !gotDeadlines[0].Equal(want) {
+			t.Fatalf("write deadlines = %v, want [%v]", gotDeadlines, want)
+		}
+	})
+}
+
+// TestEvictVsEndSendNilBothOrders verifies trailer-safety across both forced
+// orderings of Evict and EndSend(nil): EndSend(nil) clears any armed write
+// deadline even when evictErr is already set, returns only any clear error
+// (never evictErr), and preserves EvictErr().
+func TestEvictVsEndSendNilBothOrders(t *testing.T) {
+	evictCause := errors.New("token expired")
+	clearErr := errors.New("clear deadline failed")
+
+	t.Run("evict_before_end_send", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			cs := New(testNow)
+			w := &lockCheckDeadlineWriter{header: http.Header{}, cs: cs, checkConns: true}
+			streamCh := make(chan *Stream, 1)
+			evictDone := make(chan struct{})
+			var (
+				endErr   error
+				evictErr error
+			)
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				cs.Handler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+					_, st, _, derr := cs.AttachWatch(r.Context(), errors.New("stop"))
+					if derr != nil {
+						t.Errorf("AttachWatch: %v", derr)
+						return
+					}
+					defer st.Cancel(nil)
+					if err := st.BeginSendWithTimeout(60 * time.Second); err != nil {
+						t.Errorf("BeginSendWithTimeout: %v", err)
+						return
+					}
+					streamCh <- st
+					<-evictDone
+					endErr = st.EndSend(nil)
+				})).ServeHTTP(w, httptestRequest(t))
+			})
+
+			st := <-streamCh
+			evictErr = st.Evict(evictCause)
+			close(evictDone)
+			wg.Wait()
+
+			if evictErr != nil {
+				t.Fatalf("Evict = %v, want nil", evictErr)
+			}
+			if endErr != nil {
+				t.Fatalf("EndSend(nil) = %v, want nil (must never return evictErr)", endErr)
+			}
+			if !errors.Is(st.EvictErr(), evictCause) {
+				t.Fatalf("EvictErr = %v, want %v", st.EvictErr(), evictCause)
+			}
+			if w.csMuHeld.Load() {
+				t.Fatal("deadline call ran while Conns.mu was held")
+			}
+			got := w.deadlines()
+			if len(got) != 3 || !got[0].Equal(testNow().Add(60*time.Second)) || !got[1].Equal(testNow().Add(EvictWriteGrace)) || !got[2].IsZero() {
+				t.Fatalf("write deadlines = %v, want [now+60s, now+EvictWriteGrace, zero]", got)
+			}
+		})
+	})
+
+	t.Run("evict_before_end_send_returns_only_clear_err", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			cs := New(testNow)
+			w := &lockCheckDeadlineWriter{header: http.Header{}, cs: cs, checkConns: true, writeClear: clearErr}
+			var endErr error
+			var evErr error
+			var recorded error
+			cs.Handler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				_, st, _, derr := cs.AttachWatch(r.Context(), errors.New("stop"))
+				if derr != nil {
+					t.Errorf("AttachWatch: %v", derr)
+					return
+				}
+				defer st.Cancel(nil)
+				if err := st.BeginSend(); err != nil {
+					t.Errorf("BeginSend: %v", err)
+					return
+				}
+				evErr = st.Evict(evictCause)
+				endErr = st.EndSend(nil)
+				recorded = st.EvictErr()
+			})).ServeHTTP(w, httptestRequest(t))
+
+			if evErr != nil {
+				t.Fatalf("Evict = %v, want nil", evErr)
+			}
+			if !errors.Is(endErr, clearErr) || errors.Is(endErr, evictCause) {
+				t.Fatalf("EndSend(nil) = %v, want %v and not %v", endErr, clearErr, evictCause)
+			}
+			if !errors.Is(recorded, evictCause) {
+				t.Fatalf("EvictErr = %v, want %v", recorded, evictCause)
+			}
+			got := w.deadlines()
+			if len(got) != 2 || !got[0].Equal(testNow().Add(EvictWriteGrace)) || !got[1].IsZero() {
+				t.Fatalf("write deadlines = %v, want [now+EvictWriteGrace, zero]", got)
+			}
+		})
+	})
+
+	t.Run("end_send_before_evict", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			cs := New(testNow)
+			w := &lockCheckDeadlineWriter{header: http.Header{}, cs: cs, checkConns: true}
+			streamCh := make(chan *Stream, 1)
+			endDone := make(chan struct{})
+			evictDone := make(chan struct{})
+			var (
+				endErr   error
+				evictErr error
+			)
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				cs.Handler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+					_, st, _, derr := cs.AttachWatch(r.Context(), errors.New("stop"))
+					if derr != nil {
+						t.Errorf("AttachWatch: %v", derr)
+						return
+					}
+					defer st.Cancel(nil)
+					if err := st.BeginSendWithTimeout(60 * time.Second); err != nil {
+						t.Errorf("BeginSendWithTimeout: %v", err)
+						return
+					}
+					streamCh <- st
+					endErr = st.EndSend(nil)
+					close(endDone)
+					<-evictDone
+				})).ServeHTTP(w, httptestRequest(t))
+			})
+
+			st := <-streamCh
+			<-endDone
+			evictErr = st.Evict(evictCause)
+			close(evictDone)
+			wg.Wait()
+
+			if endErr != nil {
+				t.Fatalf("EndSend(nil) = %v, want nil", endErr)
+			}
+			if evictErr != nil {
+				t.Fatalf("Evict = %v, want nil", evictErr)
+			}
+			if !errors.Is(st.EvictErr(), evictCause) {
+				t.Fatalf("EvictErr = %v, want %v", st.EvictErr(), evictCause)
+			}
+			if w.csMuHeld.Load() {
+				t.Fatal("deadline call ran while Conns.mu was held")
+			}
+			got := w.deadlines()
+			if len(got) != 2 || !got[0].Equal(testNow().Add(60*time.Second)) || !got[1].IsZero() {
+				t.Fatalf("write deadlines = %v, want [now+60s, zero]", got)
+			}
+		})
+	})
+}
+
+// TestRemoveTeardownBarrier verifies that SetWriteDeadline holds request.ioMu,
+// remove waits on request.ioMu before marking request.done and returning from
+// ServeHTTP, and post-return Evict, EndWatches, and CloseAfter perform zero
+// deadline calls.
+func TestRemoveTeardownBarrier(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cs := New(testNow)
+		c := &stubCloseConn{}
+		cs.ConnState(c, http.StateNew)
+
+		enteredWrite := make(chan struct{})
+		releaseWrite := make(chan struct{})
+		releaseOnce := sync.OnceFunc(func() { close(releaseWrite) })
+		allowReturn := make(chan struct{})
+		allowReturnOnce := sync.OnceFunc(func() { close(allowReturn) })
+		serveDone := make(chan struct{})
+		sendDone := make(chan struct{})
+		var (
+			enteredOnce    sync.Once
+			reqPtr         atomic.Pointer[request]
+			ioMuWasFree    atomic.Bool
+			doneWhileBusy  atomic.Bool
+			st             *Stream
+			streamRecorded = make(chan struct{})
+		)
+		w := &lockCheckDeadlineWriter{
+			header:     http.Header{},
+			cs:         cs,
+			checkConns: true,
+			onWrite: func(time.Time) {
+				enteredOnce.Do(func() {
+					if r := reqPtr.Load(); r != nil && r.ioMu.TryLock() {
+						ioMuWasFree.Store(true)
+						r.ioMu.Unlock()
+					}
+					close(enteredWrite)
+				})
+				<-releaseWrite
+				if r := reqPtr.Load(); r != nil && r.done {
+					doneWhileBusy.Store(true)
+				}
+			},
+		}
+
+		var wg sync.WaitGroup
+		defer wg.Wait()
+		defer releaseOnce()
+		defer allowReturnOnce()
+		wg.Go(func() {
+			defer close(serveDone)
+			httpReq := httptestRequest(t)
+			httpReq = httpReq.WithContext(cs.ConnContext(httpReq.Context(), c))
+			cs.Handler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				rawReq, ok := r.Context().Value(requestKey{}).(*request)
+				if !ok {
+					t.Errorf("request missing from context")
+					close(streamRecorded)
+					return
+				}
+				reqPtr.Store(rawReq)
+				_, attached, _, derr := cs.AttachWatch(r.Context(), errors.New("stop"))
+				if derr != nil {
+					t.Errorf("AttachWatch: %v", derr)
+					close(streamRecorded)
+					return
+				}
+				st = attached
+				close(streamRecorded)
+				<-allowReturn
+			})).ServeHTTP(w, httpReq)
+		})
+
+		<-streamRecorded
+		if st == nil {
+			t.Fatal("stream was not attached")
+		}
+		defer st.Cancel(nil)
+
+		wg.Go(func() {
+			defer close(sendDone)
+			if err := st.BeginSendWithTimeout(time.Second); err != nil {
+				t.Errorf("BeginSendWithTimeout: %v", err)
+			}
+		})
+
+		<-enteredWrite
+		if ioMuWasFree.Load() {
+			t.Fatal("SetWriteDeadline ran without holding request.ioMu")
+		}
+		if w.csMuHeld.Load() {
+			t.Fatal("SetWriteDeadline ran while Conns.mu was held")
+		}
+
+		// Enter ServeHTTP return (remove) while SetWriteDeadline still holds request.ioMu.
+		// Yield instead of calling synctest.Wait because waiting on a contended
+		// sync.Mutex is not durably blocking.
+		allowReturnOnce()
+		for range 100 {
+			runtime.Gosched()
+			select {
+			case <-serveDone:
+				t.Fatal("ServeHTTP returned while SetWriteDeadline was still in flight")
+			default:
+			}
+		}
+
+		releaseOnce()
+		<-sendDone
+		<-serveDone
+		if doneWhileBusy.Load() {
+			t.Fatal("request.done became true while SetWriteDeadline was still in flight")
+		}
+
+		readsAfter, writesAfter := w.counts()
+		if err := st.Evict(errors.New("post-remove evict")); err != nil {
+			t.Fatalf("post-remove Evict = %v, want nil", err)
+		}
+		if err := cs.EndWatches(); err != nil {
+			t.Fatalf("post-remove EndWatches = %v, want nil", err)
+		}
+		cs.mu.Lock()
+		reqCount := len(cs.open[c].requests)
+		cs.mu.Unlock()
+		if reqCount != 0 {
+			t.Fatalf("connection requests after remove = %d, want 0", reqCount)
+		}
+		if err := cs.CloseAfter(nil); err != nil {
+			t.Fatalf("post-remove CloseAfter = %v, want nil", err)
+		}
+		if err := reqPtr.Load().end(); err != nil {
+			t.Fatalf("post-remove req.end() = %v, want nil", err)
+		}
+		gotReads, gotWrites := w.counts()
+		if gotReads != readsAfter || gotWrites != writesAfter {
+			t.Fatalf("post-remove deadline calls = (read=%d, write=%d), want (%d, %d)", gotReads, gotWrites, readsAfter, writesAfter)
+		}
+	})
+}
+
+// TestEndWatchesScalingNoConnsMuAcrossDeadlines proves EndWatches invokes
+// SetReadDeadline and SetWriteDeadline once per attached sending Watch stream
+// (1 and 64) and never holds Conns.mu during any deadline call.
+func TestEndWatchesScalingNoConnsMuAcrossDeadlines(t *testing.T) {
+	for _, n := range []int{1, 64} {
+		name := "1_stream"
+		if n == 64 {
+			name = "64_streams"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				clk := clock.NewVirtual(clock.Real{})
+				start := clk.Now()
+				cs := New(clk.Now)
+				var (
+					readCalls  atomic.Int64
+					writeCalls atomic.Int64
+					csMuHeld   atomic.Bool
+				)
+				ready := make(chan struct{}, n)
+				stopWatch := errors.New("stop watch")
+				var wg sync.WaitGroup
+				for range n {
+					wg.Go(func() {
+						w := &lockCheckDeadlineWriter{
+							header:     http.Header{},
+							cs:         cs,
+							checkConns: true,
+							onRead:     func() { readCalls.Add(1) },
+							onWrite: func(deadline time.Time) {
+								writeCalls.Add(1)
+								if !deadline.Equal(start.Add(EvictWriteGrace)) {
+									t.Errorf("write deadline = %v, want %v", deadline, start.Add(EvictWriteGrace))
+								}
+							},
+						}
+						req := httptestRequest(t)
+						req.ProtoMajor = 2
+						cs.Handler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+							ctx, st, _, derr := cs.AttachWatch(r.Context(), stopWatch)
+							if derr != nil {
+								t.Errorf("AttachWatch: %v", derr)
+								ready <- struct{}{}
+								return
+							}
+							defer st.Cancel(nil)
+							if err := st.BeginSend(); err != nil {
+								t.Errorf("BeginSend: %v", err)
+								ready <- struct{}{}
+								return
+							}
+							ready <- struct{}{}
+							<-ctx.Done()
+							if w.csMuHeld.Load() {
+								csMuHeld.Store(true)
+							}
+						})).ServeHTTP(w, req)
+					})
+				}
+				for range n {
+					<-ready
+				}
+				if err := cs.EndWatches(); err != nil {
+					t.Fatalf("EndWatches(%d): %v", n, err)
+				}
+				wg.Wait()
+				if csMuHeld.Load() {
+					t.Fatalf("EndWatches(%d) held Conns.mu during a deadline call", n)
+				}
+				if got := readCalls.Load(); got != int64(n) {
+					t.Fatalf("EndWatches(%d) SetReadDeadline calls = %d, want %d", n, got, n)
+				}
+				if got := writeCalls.Load(); got != int64(n) {
+					t.Fatalf("EndWatches(%d) SetWriteDeadline calls = %d, want %d", n, got, n)
+				}
+			})
+		})
+	}
+}
+
+func TestAttachBareContextBindsDoneRequest(t *testing.T) {
+	evictCause := errors.New("evicted")
+	stopWatch := errors.New("stop watch")
+	for _, tc := range []struct {
+		name   string
+		attach func(*Conns, context.Context) (context.Context, *Stream)
+	}{
+		{"tx", (*Conns).AttachTx},
+		{"watch", func(cs *Conns, ctx context.Context) (context.Context, *Stream) {
+			sctx, st, _, err := cs.AttachWatch(ctx, stopWatch)
+			if err != nil {
+				t.Fatalf("AttachWatch: %v", err)
+			}
+			return sctx, st
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cs := New(testNow)
+			ctx, st := tc.attach(cs, t.Context())
+			defer st.Cancel(nil)
+			if st.req == nil || !st.req.done || st.req.rc != nil {
+				t.Fatalf("bare context bound req = %+v, want non-nil done request with nil rc", st.req)
+			}
+			if err := st.BeginSendWithTimeout(time.Second); err != nil {
+				t.Fatalf("BeginSendWithTimeout = %v, want nil", err)
+			}
+			if err := st.TakeFlushErr(); err != nil {
+				t.Fatalf("TakeFlushErr = %v, want nil", err)
+			}
+			if err := st.EndSend(nil); err != nil {
+				t.Fatalf("EndSend(nil) = %v, want nil", err)
+			}
+			if err := st.Evict(evictCause); err != nil {
+				t.Fatalf("Evict = %v, want nil", err)
+			}
+			if !errors.Is(context.Cause(ctx), evictCause) || !errors.Is(st.EvictErr(), evictCause) {
+				t.Fatalf("cause/EvictErr = (%v, %v), want %v", context.Cause(ctx), st.EvictErr(), evictCause)
+			}
+			if err := st.BeginSend(); !errors.Is(err, evictCause) {
+				t.Fatalf("BeginSend after Evict = %v, want %v", err, evictCause)
 			}
 		})
 	}

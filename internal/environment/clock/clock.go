@@ -127,9 +127,8 @@ type Virtual struct {
 	// ran again, when the base clock read monoSince.
 	monoAt, monoSince Mono
 	// timers holds the timers that did not fire and were not stopped, with
-	// the first deadline first. monoTimers holds the monotonic timers.
-	timers     heapx.Heap[*virtualTimer]
-	monoTimers heapx.Heap[*virtualMonoTimer]
+	// the first deadline first.
+	timers heapx.Heap[*virtualTimer]
 	// host is the timer of the operating system that wakes the Virtual at
 	// the first deadline of timers. It is nil until a timer needs it.
 	host *time.Timer
@@ -159,18 +158,10 @@ const (
 // NewVirtual returns a Virtual that starts at the time of base.
 func NewVirtual(base Clock) *Virtual {
 	_, onOS := base.(Real)
-	return &Virtual{
-		base:     base,
-		osTimers: onOS,
-		timers: heapx.NewIndexed(
-			func(a, b *virtualTimer) bool { return a.deadline.Before(b.deadline) },
-			func(tm *virtualTimer, i int) { tm.index = i },
-		),
-		monoTimers: heapx.NewIndexed(
-			func(a, b *virtualMonoTimer) bool { return a.deadline.Before(b.deadline) },
-			func(tm *virtualMonoTimer, i int) { tm.index = i },
-		),
-	}
+	return &Virtual{base: base, osTimers: onOS, timers: heapx.NewIndexed(
+		func(a, b *virtualTimer) bool { return a.deadline.Before(b.deadline) },
+		func(tm *virtualTimer, i int) { tm.index = i },
+	)}
 }
 
 // Reading is the time of a Virtual, and whether it was frozen, at one
@@ -312,9 +303,7 @@ func (v *Virtual) Advance(d time.Duration) (Reading, error) {
 		v.monoAt = v.monoAt.Add(d)
 	}
 	r := v.readingLocked()
-	monoNow := v.monoNow()
 	v.fireLocked(r.Now)
-	v.fireMonoLocked(r.Now, monoNow)
 	v.armLocked(r.Now)
 	calls := v.movedCallsLocked()
 	v.mu.Unlock()
@@ -333,7 +322,6 @@ func (v *Virtual) Freeze() Reading {
 	if v.run != frozen {
 		v.at, v.monoAt, v.run = v.now(), v.monoNow(), frozen
 		v.fireLocked(v.at)
-		v.fireMonoLocked(v.at, v.monoAt)
 		v.armLocked(v.at)
 	}
 	return v.readingLocked()
@@ -418,24 +406,6 @@ func (v *Virtual) timerLocked(now, at time.Time) Timer {
 	return tm
 }
 
-// NewMonoTimerAt returns a timer that fires once the monotonic reading of v
-// reaches at. A timer whose at came has fired. A frozen Virtual never fires it
-// until Advance moves monoNow to at.
-func (v *Virtual) NewMonoTimerAt(at Mono) Timer {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	tm := &virtualMonoTimer{v: v, c: make(chan time.Time, 1), index: -1}
-	monoNow := v.monoNow()
-	if !monoNow.Before(at) {
-		tm.c <- v.now()
-		return tm
-	}
-	tm.deadline = at
-	v.monoTimers.Push(tm)
-	v.armLocked(v.now())
-	return tm
-}
-
 // fireLocked fires each timer whose deadline is at now or before it. The
 // caller holds mu.
 func (v *Virtual) fireLocked(now time.Time) {
@@ -449,40 +419,18 @@ func (v *Virtual) fireLocked(now time.Time) {
 	}
 }
 
-// fireMonoLocked fires each monotonic timer whose deadline is at monoNow or
-// before it. The caller holds mu.
-func (v *Virtual) fireMonoLocked(now time.Time, monoNow Mono) {
-	for {
-		tm, ok := v.monoTimers.Peek()
-		if !ok || monoNow.Before(tm.deadline) {
-			return
-		}
-		v.monoTimers.Pop()
-		tm.c <- now
-	}
-}
-
 // armLocked sets the timer of the operating system to the first deadline of
 // the timers of v, now being the time of v, or stops it when no timer of v
 // waits for the time of the operating system. The caller holds mu.
 func (v *Virtual) armLocked(now time.Time) {
 	first, ok := v.timers.Peek()
-	firstMono, okMono := v.monoTimers.Peek()
-	if !v.osTimers || v.run == frozen || (!ok && !okMono) {
+	if !v.osTimers || v.run == frozen || !ok {
 		if v.host != nil {
 			v.host.Stop()
 		}
 		return
 	}
-	var d time.Duration
-	switch {
-	case ok && okMono:
-		d = min(first.deadline.Sub(now), firstMono.deadline.Sub(v.monoNow()))
-	case ok:
-		d = first.deadline.Sub(now)
-	default:
-		d = firstMono.deadline.Sub(v.monoNow())
-	}
+	d := first.deadline.Sub(now)
 	if v.host == nil {
 		v.host = afterOS(d, v.wake)
 		return
@@ -498,9 +446,8 @@ func (v *Virtual) armLocked(now time.Time) {
 func (v *Virtual) wake() {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	now, monoNow := v.now(), v.monoNow()
+	now := v.now()
 	v.fireLocked(now)
-	v.fireMonoLocked(now, monoNow)
 	v.armLocked(now)
 }
 
@@ -525,33 +472,6 @@ func (tm *virtualTimer) Stop() bool {
 	}
 	first := tm.index == 0
 	v.timers.Remove(tm.index)
-	if first {
-		v.armLocked(v.now())
-	}
-	return true
-}
-
-// virtualMonoTimer is a monotonic timer of a Virtual.
-type virtualMonoTimer struct {
-	v        *Virtual
-	deadline Mono
-	c        chan time.Time
-	// index is the place of the timer in monoTimers of v, or -1 when the
-	// timer fired or stopped. v.mu guards it.
-	index int
-}
-
-func (tm *virtualMonoTimer) C() <-chan time.Time { return tm.c }
-
-func (tm *virtualMonoTimer) Stop() bool {
-	v := tm.v
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if tm.index < 0 {
-		return false
-	}
-	first := tm.index == 0
-	v.monoTimers.Remove(tm.index)
 	if first {
 		v.armLocked(v.now())
 	}

@@ -210,6 +210,7 @@ type Runner struct {
 	eraseDue          opt.Val[time.Duration]
 	eraseRoomBlocked  bool
 	eraseCheckpointed bool
+	eraseWaitMono     opt.Val[clock.Mono]
 }
 
 // New constructs a Runner without yet registering its background tasks.

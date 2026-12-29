@@ -37,8 +37,8 @@
 // waiting for a later deadline, Schedule moves that deadline earlier. When
 // the given time is at or before the current clock time, the task becomes
 // able to run now, as Wake does. Unlike Wake, Schedule does nothing when the
-// task is ready, running, waiting at or before the given time, waiting on a
-// monotonic deadline, elapsing, failed, or closed.
+// task is ready, running, waiting at or before the given time, elapsing,
+// failed, or closed.
 //
 // Task.ScheduleAfter does not wait. It arms an idle task to run after a
 // duration, measured as Next.After is. When the duration is not positive, the
@@ -64,34 +64,30 @@
 //
 // # Deadlines and durations
 //
-// A task waits for one of three kinds of time. Next.At is a time on the clock
+// A task waits for one of two kinds of time. Next.At is a time on the clock
 // of the executor, for work that the time of the data makes due, such as an
 // expiry: a clock that goes back delays it, and a clock that stops holds
-// it, as they hold the data. Next.AtMono is a monotonic reading of the clock
-// of the executor, for work paced on MonoNow: a wall-clock jump neither
-// delays it nor fires it early, and a frozen clock.Virtual holds it until
-// Advance moves MonoNow to the deadline. Next.After is a duration that passes
-// after the step, for work that only spaces itself out, such as a pace. The
-// executor measures it as Elapsed does: on its clock in the stepped mode, so
-// that a test moves through it with the clock; and in the free mode on OS
-// monotonic time plus advances of test clocks (testport os_clock advances and
+// it, as they hold the data. Next.After is a duration that passes after the
+// step, for work that only spaces itself out, such as a pace. The executor
+// measures it as Elapsed does: on its clock in the stepped mode, so that a
+// test moves through it with the clock; and in the free mode on OS monotonic
+// time plus advances of test clocks (testport os_clock advances and
 // clock.Virtual advances), never on the wall clock or a frozen Virtual, so
 // that a clock that goes back, stops, or freezes neither delays it nor holds
 // it.
 //
-// In the free mode, the goroutine of the timer waits on three timers: one
-// from clock.NewTimerAt on the clock, for the earliest wall-clock deadline of
-// the tasks whose class is not paused; one from clock.NewMonoTimerAt on the
-// clock, for the earliest monotonic deadline of those tasks; and one from
-// clock.NewElapsedTimer, for the earliest end of their durations. When a timer
-// fires, the executor reads the clock, its monotonic reading, and the elapsed
-// reading again, and runs each task whose time came. A move of the
+// In the free mode, the goroutine of the timer waits on two timers: one
+// from clock.NewTimerAt on the clock, for the earliest deadline of the
+// tasks whose class is not paused, so a clock.Virtual fires it on virtual
+// time; and one from clock.NewElapsedTimer, for the earliest end of their
+// durations. When a timer fires, the executor reads the clock and the
+// elapsed reading again, and runs each task whose time came. A move of the
 // operating system clock by a test of the test-only build, or an advance of
-// a clock.Virtual, wakes the goroutine of the timer so it reads all three
-// again at once. In the stepped mode, the executor has no timer: a duration is
-// the deadline at the time of the clock at the end of the step plus the
-// duration, and the executor compares the deadlines with the clock (and
-// monotonic deadlines with MonoNow) when the test asks for a step.
+// a clock.Virtual, wakes the goroutine of the timer so it reads both again
+// at once. In the stepped mode, the executor has no timer: a duration is the deadline at
+// the time of the clock at the end of the step plus the duration, and the
+// executor compares the deadlines with the clock when the test asks for a
+// step.
 //
 // # Classes and pause
 //
@@ -223,13 +219,11 @@ type Executor struct {
 	// order in which they became able to run. In the free mode, it holds
 	// only tasks of a paused class.
 	ready []*task
-	// waiting holds the tasks with a wall-clock deadline of each class,
-	// monoWaiting holds the tasks with a monotonic deadline of each class, and
-	// elapsing holds the tasks that wait for a duration in the free mode, each
-	// with the earliest deadline first.
-	waiting     [classCount]deadlines
-	monoWaiting [classCount]monoDeadlines
-	elapsing    [classCount]monoDeadlines
+	// waiting holds the tasks with a deadline of each class, with the
+	// earliest deadline first, and elapsing the tasks that wait for a
+	// duration in the free mode, with the earliest end first.
+	waiting  [classCount]deadlines
+	elapsing [classCount]monoDeadlines
 	// gen changes when a task wakes or a step starts.
 	gen uint64
 	// steps is the number of the steps that ended since the last return of
@@ -237,15 +231,13 @@ type Executor struct {
 	steps map[string]int
 
 	// timerOn is true while the goroutine of the timer runs, in the free
-	// mode. armedAt is the wall-clock deadline for which it waits, armedMono
-	// the monotonic deadline, and armedEnd the end of a duration as
-	// clock.ElapsedNow reads it; each is zero when it waits for none. rearm
-	// wakes it.
-	timerOn   bool
-	armedAt   time.Time
-	armedMono clock.Mono
-	armedEnd  clock.Mono
-	rearm     chan struct{}
+	// mode. armedAt is the deadline for which it waits, and armedEnd the
+	// end of a duration, as clock.ElapsedNow reads it; each is zero when it
+	// waits for none. rearm wakes it.
+	timerOn  bool
+	armedAt  time.Time
+	armedEnd clock.Mono
+	rearm    chan struct{}
 
 	// startedAt is the time of the clock at New in the stepped mode, and
 	// startedEnd is the reading of clock.ElapsedNow at New in the free mode.
@@ -266,7 +258,6 @@ func New(o Options) *Executor {
 	}
 	for c := range classCount {
 		e.waiting[c] = newDeadlines()
-		e.monoWaiting[c] = newMonoDeadlines()
 		e.elapsing[c] = newMonoDeadlines()
 	}
 	e.cond.L = &e.mu
@@ -381,10 +372,9 @@ func (e *Executor) tasksQuietLocked(now time.Time) bool {
 	if e.reporting > 0 {
 		return false
 	}
-	monoNow := e.clock.MonoNow()
-	var elapsed clock.Mono
+	var mono clock.Mono
 	if !e.stepped {
-		elapsed = clock.ElapsedNow(e.clock)
+		mono = clock.ElapsedNow(e.clock)
 	}
 	for c := range classCount {
 		if e.running[c] > 0 {
@@ -393,10 +383,10 @@ func (e *Executor) tasksQuietLocked(now time.Time) bool {
 		if e.paused[c] {
 			continue
 		}
-		if e.waiting[c].dueAt(now) || e.monoWaiting[c].dueAt(monoNow) {
+		if e.waiting[c].dueAt(now) {
 			return false
 		}
-		if !e.stepped && (e.elapsing[c].dueAt(elapsed) || e.elapsing[c].clockDueAt(now)) {
+		if !e.stepped && (e.elapsing[c].dueAt(mono) || e.elapsing[c].clockDueAt(now)) {
 			return false
 		}
 	}
@@ -414,8 +404,6 @@ func (e *Executor) tasksQuietLocked(now time.Time) bool {
 // have none. The caller holds mu.
 func (e *Executor) earliestLocked() time.Time {
 	at, ok := earliestAt(&e.waiting, &e.paused)
-	now := e.clock.Now()
-	monoNow := e.clock.MonoNow()
 	for c := range classCount {
 		if e.paused[c] {
 			continue
@@ -423,12 +411,6 @@ func (e *Executor) earliestLocked() time.Time {
 		for t := range e.elapsing[c].All() {
 			if !ok || t.clockAt.Before(at) {
 				at, ok = t.clockAt, true
-			}
-		}
-		for t := range e.monoWaiting[c].All() {
-			cand := now.Add(t.end.Sub(monoNow))
-			if !ok || cand.Before(at) {
-				at, ok = cand, true
 			}
 		}
 	}
@@ -475,9 +457,8 @@ func earliestEnd(hs *[classCount]monoDeadlines, paused *[classCount]bool) (clock
 // holds mu.
 func (e *Executor) fireDueLocked(now time.Time) {
 	e.fireWaitingLocked(now)
-	e.fireMonoHeapLocked(&e.monoWaiting, e.clock.MonoNow())
 	if !e.stepped {
-		e.fireMonoHeapLocked(&e.elapsing, clock.ElapsedNow(e.clock))
+		e.fireElapsingLocked(clock.ElapsedNow(e.clock))
 	}
 }
 
@@ -504,25 +485,25 @@ func (e *Executor) fireWaitingLocked(now time.Time) {
 	}
 }
 
-// fireMonoHeapLocked makes each task of hs whose class is not paused and whose
-// monotonic end is at now or before it able to run, in end order. The caller
-// holds mu.
-func (e *Executor) fireMonoHeapLocked(hs *[classCount]monoDeadlines, now clock.Mono) {
+// fireElapsingLocked makes each task of e.elapsing whose class is not paused
+// and whose elapsed end is at now or before it able to run, in end order.
+// The caller holds mu.
+func (e *Executor) fireElapsingLocked(now clock.Mono) {
 	for {
 		first := -1
 		var firstEnd clock.Mono
 		for c := range classCount {
-			if e.paused[c] || !hs[c].dueAt(now) {
+			if e.paused[c] || !e.elapsing[c].dueAt(now) {
 				continue
 			}
-			if top, _ := hs[c].Peek(); first < 0 || top.end.Before(firstEnd) {
+			if top, _ := e.elapsing[c].Peek(); first < 0 || top.end.Before(firstEnd) {
 				first, firstEnd = c, top.end
 			}
 		}
 		if first < 0 {
 			return
 		}
-		t, _ := hs[first].Pop()
+		t, _ := e.elapsing[first].Pop()
 		e.readyLocked(t)
 	}
 }

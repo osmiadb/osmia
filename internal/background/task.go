@@ -11,9 +11,9 @@ import (
 )
 
 // Next says when a task has work again. A step returns it. When More is
-// false, At and AtMono are zero, and After is not positive, the task has work
-// only when something wakes it. A step sets one field at most: the executor
-// takes More first, then At, then AtMono, then After.
+// false, At is zero, and After is not positive, the task has work only when
+// something wakes it. A step sets one field at most: the executor takes
+// More first, then At, then After.
 type Next struct {
 	// More is true when the task has work now: its next step runs without a
 	// wake or a deadline.
@@ -22,11 +22,6 @@ type Next struct {
 	// which the task has work: work that the time of the data makes due,
 	// such as an expiry. A time that came already is now.
 	At time.Time
-	// AtMono, when it is not zero, is the reading of the monotonic clock of
-	// the executor at which the task has work. Wall-clock jumps neither delay
-	// nor advance it, and a frozen clock.Virtual holds it until Advance moves
-	// MonoNow to the deadline. A reading that came already is now.
-	AtMono clock.Mono
 	// After, when it is positive, is the time that passes after the end of
 	// the step before the task has work, such as a pace. The executor
 	// measures it as Elapsed does.
@@ -46,12 +41,9 @@ const (
 	// ready: the task can run, and waits for a step, in the ready list of
 	// the executor.
 	ready
-	// waiting: the task has work at its wall-clock deadline, in the heap of
-	// the deadlines of its class.
+	// waiting: the task has work at its deadline, in the heap of the
+	// deadlines of its class.
 	waiting
-	// monoWaiting: the task has work at its monotonic deadline, in the heap
-	// of monotonic deadlines of its class.
-	monoWaiting
 	// elapsing: the task has work once a time passed on the unfreezable
 	// elapsed reading, in the free mode, in the heap of the durations of
 	// its class.
@@ -181,10 +173,6 @@ func (t *task) wake() {
 		e.waiting[t.class].Remove(t.index)
 		e.readyLocked(t)
 		e.disarmLocked()
-	case monoWaiting:
-		e.monoWaiting[t.class].Remove(t.index)
-		e.readyLocked(t)
-		e.disarmLocked()
 	case elapsing:
 		e.elapsing[t.class].Remove(t.index)
 		e.readyLocked(t)
@@ -196,8 +184,7 @@ func (t *task) wake() {
 // Schedule arms an idle task for at, or moves the deadline of a waiting task
 // earlier to at. If at is at or before the current clock time, the task
 // becomes able to run now. Unlike Wake, Schedule does nothing when the task
-// is ready, running, waiting at or before at, waiting on a monotonic
-// deadline, elapsing, failed, or closed.
+// is ready, running, waiting at or before at, elapsing, failed, or closed.
 func (t *Task) Schedule(at time.Time) { t.t.schedule(at) }
 
 func (t *task) schedule(at time.Time) {
@@ -229,7 +216,7 @@ func (t *task) schedule(at time.Time) {
 			return
 		}
 		e.holdLocked(t, waiting, &e.waiting[t.class], at)
-	case ready, running, monoWaiting, elapsing, failed, closed:
+	case ready, running, elapsing, failed, closed:
 	}
 }
 
@@ -287,9 +274,6 @@ func (e *Executor) removeLocked(t *task) {
 	case waiting:
 		e.waiting[t.class].Remove(t.index)
 		e.disarmLocked()
-	case monoWaiting:
-		e.monoWaiting[t.class].Remove(t.index)
-		e.disarmLocked()
 	case elapsing:
 		e.elapsing[t.class].Remove(t.index)
 		e.disarmLocked()
@@ -312,16 +296,11 @@ func (e *Executor) waitLocked(t *task, next Next) bool {
 			return false
 		}
 		e.holdLocked(t, waiting, &e.waiting[t.class], next.At)
-	case !next.AtMono.IsZero():
-		if !e.clock.MonoNow().Before(next.AtMono) {
-			return false
-		}
-		e.holdMonoLocked(t, monoWaiting, &e.monoWaiting[t.class], next.AtMono)
 	case next.After > 0 && e.stepped:
 		e.holdLocked(t, waiting, &e.waiting[t.class], e.clock.Now().Add(next.After))
 	case next.After > 0:
 		t.clockAt = e.clock.Now().Add(next.After)
-		e.holdMonoLocked(t, elapsing, &e.elapsing[t.class], clock.ElapsedNow(e.clock).Add(next.After))
+		e.holdElapsingLocked(t, clock.ElapsedNow(e.clock).Add(next.After))
 	default:
 		t.state = idle
 	}
@@ -336,11 +315,11 @@ func (e *Executor) holdLocked(t *task, st taskState, h *deadlines, at time.Time)
 	e.armLocked()
 }
 
-// holdMonoLocked puts t into the heap h in the state st, until end. The
-// caller holds the lock of e.
-func (e *Executor) holdMonoLocked(t *task, st taskState, h *monoDeadlines, end clock.Mono) {
-	t.state, t.end = st, end
-	h.Push(t)
+// holdElapsingLocked puts t into e.elapsing until end. The caller holds the
+// lock of e.
+func (e *Executor) holdElapsingLocked(t *task, end clock.Mono) {
+	t.state, t.end = elapsing, end
+	e.elapsing[t.class].Push(t)
 	e.armLocked()
 }
 

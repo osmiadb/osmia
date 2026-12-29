@@ -212,6 +212,7 @@ func TestFrozenVirtualDoesNotSpinNearEraseDeadline(t *testing.T) {
 			HasLeader:    func() bool { return true },
 			WaitApplied:  func(context.Context) error { return nil },
 		}
+		var checkpoints atomic.Int64
 		r := New(Config{
 			Clock:            clk,
 			Executor:         ex,
@@ -223,7 +224,10 @@ func TestFrozenVirtualDoesNotSpinNearEraseDeadline(t *testing.T) {
 			SyncSchedules:    func(context.Context) error { return nil },
 			SyncControlState: func(context.Context, ids.ShardID) error { return nil },
 			SyncDrops:        func(context.Context, ids.ShardID) error { return nil },
-			Checkpoint:       func() error { return m.Checkpoint() },
+			Checkpoint: func() error {
+				checkpoints.Add(1)
+				return m.Checkpoint()
+			},
 			RunConsumers: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
 				return false, nil
 			},
@@ -248,15 +252,20 @@ func TestFrozenVirtualDoesNotSpinNearEraseDeadline(t *testing.T) {
 		steps.Store(0)
 		<-clock.NewElapsedTimer(100 * time.Millisecond).C()
 		synctest.Wait()
-		if got := steps.Load(); got != 0 {
-			t.Fatalf("frozen 1us before TailRotateAge ran %d steps in 100ms, want 0", got)
+		if got := steps.Load(); got > 20 {
+			t.Fatalf("frozen 1us before TailRotateAge ran %d steps in 100ms, want <= 20", got)
 		}
+		if got := checkpoints.Load(); got != 0 {
+			t.Fatalf("erase checkpoint ran %d times while frozen 1us before TailRotateAge, want 0", got)
+		}
+		before := steps.Load()
 		if _, err := clk.Advance(time.Microsecond); err != nil {
 			t.Fatal(err)
 		}
+		<-clock.NewElapsedTimer(frozenWaitBackoff).C()
 		synctest.Wait()
-		if got := steps.Load(); got == 0 {
-			t.Fatalf("after Advance(1us), erase step did not run")
+		if got := steps.Load(); got <= before {
+			t.Fatalf("after Advance(1us), erase step did not run: before=%d, after=%d", before, got)
 		}
 	})
 }

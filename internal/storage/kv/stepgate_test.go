@@ -394,17 +394,19 @@ func TestFrozenVirtualDoesNotSpinNearRewriteDeadline(t *testing.T) {
 		synctest.Wait()
 		<-clock.NewElapsedTimer(100 * time.Millisecond).C()
 		synctest.Wait()
+		if frozen := ex.RunUntilQuiet(); frozen["kv store kv"] > 20 {
+			t.Fatalf("kv store kv ran %d steps while frozen 1us before OldVersionRewriteStartAge, want <= 20", frozen["kv store kv"])
+		}
 		if st := stats(t, s); st.StepBytes[3] != 0 {
 			t.Fatalf("rewrite ran while frozen 1us before OldVersionRewriteStartAge: %+v", st)
 		}
-		// Advancing Virtual by 1us wakes the monotonic deadline immediately.
+		// Advancing Virtual by 1us lets the rewrite run once the bounded backoff expires.
 		if _, err := v.Advance(time.Microsecond); err != nil {
 			t.Fatal(err)
 		}
-		counts := ex.RunUntilQuiet()
-		if got := counts["kv store kv"]; got > 10 {
-			t.Fatalf("kv store kv ran %d steps across frozen window + Advance(1us), want <= 10", got)
-		}
+		<-clock.NewElapsedTimer(10 * time.Millisecond).C()
+		synctest.Wait()
+		ex.RunUntilQuiet()
 		if st := stats(t, s); st.StepBytes[3] == 0 {
 			t.Fatalf("rewrite did not run after Advance(1us): %+v", st)
 		}

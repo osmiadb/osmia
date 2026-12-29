@@ -637,29 +637,6 @@ func TestScheduleAfterNoOpsInOtherStates(t *testing.T) {
 		})
 	})
 
-	t.Run("mono_waiting", func(t *testing.T) {
-		inBoth(t, func(t *testing.T, ex *background.Executor, v *clock.Virtual) {
-			due := v.MonoNow().Add(time.Hour)
-			p := &probe{next: func(run int64) (background.Next, error) {
-				if run == 1 {
-					return background.Next{AtMono: due}, nil
-				}
-				return background.Next{}, nil
-			}}
-			task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
-			task.Wake()
-			wantSteps(t, ex.RunUntilQuiet(), map[string]int{"probe": 1})
-			task.ScheduleAfter(0)
-			task.ScheduleAfter(time.Second)
-			wantSteps(t, ex.RunUntilQuiet(), map[string]int{})
-			if _, err := v.Advance(time.Hour); err != nil {
-				t.Fatal(err)
-			}
-			wantSteps(t, ex.RunUntilQuiet(), map[string]int{"probe": 1})
-			closeTask(t, task)
-		})
-	})
-
 	t.Run("elapsing", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			v := frozen()

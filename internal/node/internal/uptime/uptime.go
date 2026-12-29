@@ -50,7 +50,12 @@ const FileName = "uptime"
 // via SaveIfDue.
 const SaveInterval = time.Minute
 
+// saveTaskName is the task name for periodic uptime saves.
 const saveTaskName = "save uptime"
+
+// frozenWaitBackoff bounds how often saveStep re-checks SaveInterval while
+// clock.MonoNow makes zero progress (for example under a frozen clock.Virtual).
+const frozenWaitBackoff = 10 * time.Millisecond
 
 const (
 	magic         = "OSMIAUPT"
@@ -135,6 +140,8 @@ type Tracker struct {
 
 	task   *background.Task
 	saveMu sync.Mutex
+	// Only saveStep accesses lastWaitMono.
+	lastWaitMono opt.Val[clock.Mono]
 
 	mu              sync.Mutex
 	lastClock       clock.Mono
@@ -367,27 +374,42 @@ func (t *Tracker) Close() error {
 	return nil
 }
 
+func (t *Tracker) monoWaitAfter(now clock.Mono, wait time.Duration) time.Duration {
+	if prev, ok := t.lastWaitMono.Get(); ok && now == prev {
+		return max(wait, frozenWaitBackoff)
+	}
+	t.lastWaitMono = opt.Some(now)
+	return wait
+}
+
 func (t *Tracker) saveStep(context.Context) (background.Next, error) {
-	_, nextMono, err := t.saveIfDue()
+	wrote, now, remaining, err := t.saveIfDue()
 	if err != nil {
+		t.lastWaitMono = opt.None[clock.Mono]()
 		return background.Next{}, err
 	}
-	if at, ok := nextMono.Get(); ok {
-		return background.Next{AtMono: at}, nil
+	wait, ok := remaining.Get()
+	if !ok {
+		t.lastWaitMono = opt.None[clock.Mono]()
+		return background.Next{}, nil
 	}
-	return background.Next{}, nil
+	if wrote {
+		t.lastWaitMono = opt.None[clock.Mono]()
+		return background.Next{After: wait}, nil
+	}
+	return background.Next{After: t.monoWaitAfter(now, wait)}, nil
 }
 
 // SaveIfDue persists state only when positive uptime progress since the last
 // save is at least SaveInterval. It returns whether a save was written.
 func (t *Tracker) SaveIfDue() (bool, error) {
-	wrote, _, err := t.saveIfDue()
+	wrote, _, _, err := t.saveIfDue()
 	return wrote, err
 }
 
-func (t *Tracker) saveIfDue() (bool, opt.Val[clock.Mono], error) {
+func (t *Tracker) saveIfDue() (bool, clock.Mono, opt.Val[time.Duration], error) {
 	if t.inMemory {
-		return false, opt.None[clock.Mono](), nil
+		return false, clock.Mono{}, opt.None[time.Duration](), nil
 	}
 	t.saveMu.Lock()
 	defer t.saveMu.Unlock()
@@ -400,7 +422,7 @@ func (t *Tracker) saveIfDue() (bool, opt.Val[clock.Mono], error) {
 			remaining = SaveInterval - (nowUptime - t.lastSavedUptime)
 		}
 		t.mu.Unlock()
-		return false, opt.Some(now.Add(remaining)), nil
+		return false, now, opt.Some(remaining), nil
 	}
 	st := State{
 		TimelineID: t.timelineID,
@@ -410,12 +432,12 @@ func (t *Tracker) saveIfDue() (bool, opt.Val[clock.Mono], error) {
 	}
 	t.mu.Unlock()
 	if err := t.writeState(st); err != nil {
-		return false, opt.None[clock.Mono](), err
+		return false, now, opt.None[time.Duration](), err
 	}
 	t.mu.Lock()
 	t.lastSavedUptime = max(t.lastSavedUptime, st.Uptime)
 	t.mu.Unlock()
-	return true, opt.Some(now.Add(SaveInterval)), nil
+	return true, now, opt.Some(SaveInterval), nil
 }
 
 func (t *Tracker) writeState(st State) error {

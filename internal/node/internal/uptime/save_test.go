@@ -2,6 +2,8 @@ package uptime
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -46,15 +48,19 @@ func TestFrozenVirtualDoesNotSpinNearSaveDeadline(t *testing.T) {
 		synctest.Wait()
 		<-clock.NewElapsedTimer(100 * time.Millisecond).C()
 		synctest.Wait()
-		if got := steps.Load(); got != 1 {
-			t.Fatalf("frozen 1us before SaveInterval ran %d steps in 100ms, want 1", got)
+		if got := steps.Load(); got > 20 {
+			t.Fatalf("frozen 1us before SaveInterval ran %d steps in 100ms, want <= 20", got)
+		}
+		if _, err := fsys.Stat("data/" + FileName); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("uptime file existed while frozen 1us before SaveInterval: err=%v", err)
 		}
 		if _, err := v.Advance(time.Microsecond); err != nil {
 			t.Fatal(err)
 		}
+		<-clock.NewElapsedTimer(frozenWaitBackoff).C()
 		synctest.Wait()
-		if got := steps.Load(); got != 2 {
-			t.Fatalf("after Advance(1us), steps = %d, want 2", got)
+		if _, err := fsys.Stat("data/" + FileName); err != nil {
+			t.Fatalf("uptime file missing after Advance(1us): %v", err)
 		}
 	})
 }

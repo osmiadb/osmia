@@ -724,8 +724,8 @@ func TestPassIntervalAndDueUseMonoClock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := r.lastPass.Add(PassInterval); next.AtMono != want {
-		t.Fatalf("step after +100h wall jump returned %+v, want AtMono=%v", next, want)
+	if next.After != PassInterval {
+		t.Fatalf("step after +100h wall jump returned %+v, want After=%s", next, PassInterval)
 	}
 	if r.due != wantDue {
 		t.Fatalf("r.due changed after wall jump: got %v, want %v", r.due, wantDue)
@@ -764,7 +764,8 @@ func TestFrozenVirtualDoesNotSpinNearMonoDeadline(t *testing.T) {
 					StopOnFailure: func(err error) { t.Error(err) },
 				})
 				r.passInterval = PassInterval
-				r.lastPass = v.MonoNow()
+				initLastPass := v.MonoNow()
+				r.lastPass = initLastPass
 				r.turn = pool.Turn(func() {})
 				if _, err := v.Advance(PassInterval - short); err != nil {
 					t.Fatal(err)
@@ -791,15 +792,28 @@ func TestFrozenVirtualDoesNotSpinNearMonoDeadline(t *testing.T) {
 				synctest.Wait()
 				<-clock.NewElapsedTimer(100 * time.Millisecond).C()
 				synctest.Wait()
-				if got := steps.Load(); got != 1 {
+				got := steps.Load()
+				if got > 20 {
+					t.Fatalf("frozen %s before due ran %d steps in 100ms, want <= 20", short, got)
+				}
+				if short >= 100*time.Millisecond && got != 1 {
 					t.Fatalf("frozen %s before due ran %d steps in 100ms, want 1", short, got)
+				}
+				if r.lastPass != initLastPass {
+					t.Fatalf("pass ran while frozen %s before due: lastPass=%v, init=%v", short, r.lastPass, initLastPass)
 				}
 				if _, err := v.Advance(short); err != nil {
 					t.Fatal(err)
 				}
+				if short < frozenWaitBackoff {
+					<-clock.NewElapsedTimer(frozenWaitBackoff).C()
+				}
 				synctest.Wait()
-				if got := steps.Load(); got != 2 {
-					t.Fatalf("after Advance(%s), steps = %d, want 2", short, got)
+				if r.lastPass != v.MonoNow() {
+					t.Fatalf("after Advance(%s), lastPass=%v, want %v", short, r.lastPass, v.MonoNow())
+				}
+				if short >= 100*time.Millisecond && steps.Load() != 2 {
+					t.Fatalf("after Advance(%s), steps = %d, want 2", short, steps.Load())
 				}
 			})
 		})

@@ -913,3 +913,59 @@ func TestKeyRangesCoalesceKeepsDistantTagsSeparate(t *testing.T) {
 		t.Fatalf("penultimate key range reached into 0x30: %+v", prev)
 	}
 }
+
+func TestFlushDoesNotSplitSliceAtEmptyGapAlongsideLiveHit(t *testing.T) {
+	mem := vfs.NewMem()
+	o := options(mem, testFixed(), nil)
+	o.Group = twoByteGroup
+	e := mustOpen(t, o)
+	mustWrite(t, e, "",
+		memtable.Set([]byte{0x01, 0x02, 'r'}, []byte("row")),
+		memtable.Set([]byte{0x08, 0x01}, []byte("schema")),
+		memtable.Set([]byte{0x18, 0x02, 'a'}, []byte("c1")),
+		memtable.Set([]byte{0x18, 0x02, 'b'}, []byte("c2")),
+		memtable.Set([]byte{0x19, 0x02, 'm'}, []byte("map")),
+	)
+	mustFlush(t, e)
+
+	// Delete two empty gaps (0x05/0x02 between 0x01/0x02 and 0x08/0x01, and
+	// 0x18/0x04 between 0x18/0x02 and 0x19/0x02) in the same memtable as a
+	// live key deletion (0x18/0x02/'a'). Only the live hit may split the slice.
+	mustWrite(t, e, "",
+		memtable.DeleteRange(base.Range{Lower: []byte{0x05, 0x02}, Upper: base.UpperAt([]byte{0x05, 0x03})}),
+		memtable.DeleteRange(base.Range{Lower: []byte{0x18, 0x02, 'a'}, Upper: base.UpperAt([]byte{0x18, 0x02, 'b'})}),
+		memtable.DeleteRange(base.Range{Lower: []byte{0x18, 0x04}, Upper: base.UpperAt([]byte{0x18, 0x05})}),
+	)
+	mustFlush(t, e)
+
+	ss := e.current().Runs(0)[0].Slices()
+	if len(ss) != 2 {
+		t.Fatalf("expected 2 slices (split only at live hit 0x18/0x02/'a'), got %d: %v", len(ss), rangesOf(e.current(), 0))
+	}
+	wantLower0 := []byte{0x01, 0x02, 'r'}
+	wantUpper0 := []byte{0x18, 0x02, 'a'}
+	wantLower1 := []byte{0x18, 0x02, 'b'}
+	wantUpper1 := []byte{0x19, 0x02, 'm', 0x00}
+	if u0, ok := ss[0].Range.Upper.Key(); !ok || !bytes.Equal(ss[0].Range.Lower, wantLower0) || !bytes.Equal(u0, wantUpper0) {
+		t.Fatalf("slice[0] = [%x, %v), want [%x, %x)", ss[0].Range.Lower, ss[0].Range.Upper, wantLower0, wantUpper0)
+	}
+	if u1, ok := ss[1].Range.Upper.Key(); !ok || !bytes.Equal(ss[1].Range.Lower, wantLower1) || !bytes.Equal(u1, wantUpper1) {
+		t.Fatalf("slice[1] = [%x, %v), want [%x, %x)", ss[1].Range.Lower, ss[1].Range.Upper, wantLower1, wantUpper1)
+	}
+	for _, tc := range []struct {
+		key  []byte
+		want string
+	}{
+		{[]byte{0x01, 0x02, 'r'}, "row"},
+		{[]byte{0x08, 0x01}, "schema"},
+		{[]byte{0x18, 0x02, 'b'}, "c2"},
+		{[]byte{0x19, 0x02, 'm'}, "map"},
+	} {
+		if v, ok, err := e.Get(tc.key); err != nil || !ok || string(v) != tc.want {
+			t.Fatalf("Get(%x) = (%q, %t, %v), want (%q, true, nil)", tc.key, v, ok, err, tc.want)
+		}
+	}
+	if _, ok, err := e.Get([]byte{0x18, 0x02, 'a'}); err != nil || ok {
+		t.Fatalf("Get(0x180261) = (%t, %v), want deleted", ok, err)
+	}
+}

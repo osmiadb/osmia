@@ -87,10 +87,10 @@ const PurgeCostFactor = 10
 //
 // The second file ends with the catalog and with the row ID counters and
 // the row ID map of t, which the merge of fill writes into it after the
-// rows. So a purge also cuts it at the ranges of the gap that are past the
-// rows: of its row ID counter and its row ID map entries, of its
-// idempotency keys, and of the rows and the row ID counter of u. Each purge
-// keeps the same number of range deletions, 6 in all. The second file gets
+// rows. So a purge also cuts it at the gap's row ID counter and row ID map
+// entries of t. Deletions in empty gaps (idempotency keys, and the rows and
+// row ID counter of u, which hold no keys) do not split the file. Each purge
+// keeps the same number of range deletions, 3 in all. The second file gets
 // more than DataFileSlicesMax slices. The measure pauses the maintenance
 // tasks after the merge of fill, so no rewrite runs, and the measure keeps
 // both files as they are.

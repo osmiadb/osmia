@@ -150,11 +150,13 @@ func narrowValueFiles(b *manifest.Builder, cur *manifest.State, dels *memtable.D
 // For each file in r, narrowRun clips its KeyRanges to the file's slices
 // before subtracting dels. When no key range overlaps dels, the file and its
 // slices stay untouched; when no key range remains, the file and all its
-// slices leave the run; otherwise slices that overlap no surviving key range
-// are dropped, KeyRanges is updated to the surviving ranges (coalesced to
-// MaxDataFileKeyRanges), the file gets the oldest origin time of the range
-// deletions that overlapped its clipped KeyRanges (unless it already has an
-// older time), and its Hidden estimate is cleared.
+// slices leave the run; otherwise only the pieces of dels that overlapped
+// the file's clipped KeyRanges are subtracted from the file's slices, slices
+// that overlap no surviving key range are dropped, KeyRanges is updated to the
+// surviving ranges (coalesced to MaxDataFileKeyRanges), the file gets the
+// oldest origin time of the range deletions that overlapped its clipped
+// KeyRanges (unless it already has an older time), and its Hidden estimate is
+// cleared.
 func narrowRun(r *manifest.Run, dels *memtable.Deletions, rawDels []memtable.Deletion, times []rangeTime) (*manifest.Run, bool, error) {
 	// Fast path: check whether dels overlaps any slice at all before building
 	// per-file metadata.
@@ -178,6 +180,7 @@ func narrowRun(r *manifest.Run, dels *memtable.Deletions, rawDels []memtable.Del
 		dropped   bool
 		at        time.Time
 		keyRanges []base.Range
+		hitDels   []base.Range
 	}
 	updates := make(map[base.FileName]fileUpdate, len(r.Files()))
 	anyChanged := false
@@ -191,10 +194,15 @@ func narrowRun(r *manifest.Run, dels *memtable.Deletions, rawDels []memtable.Del
 			continue
 		}
 		anyChanged = true
+		var hitDels []base.Range
+		if len(remaining) > 0 {
+			hitDels = overlappingDeletions(dels, clipped)
+		}
 		updates[f.Name] = fileUpdate{
 			dropped:   len(remaining) == 0,
 			at:        at,
 			keyRanges: coalesceKeyRanges(remaining, manifest.MaxDataFileKeyRanges),
+			hitDels:   hitDels,
 		}
 	}
 	if !anyChanged {
@@ -211,8 +219,7 @@ func narrowRun(r *manifest.Run, dels *memtable.Deletions, rawDels []memtable.Del
 		if u.dropped {
 			continue
 		}
-		parts, _, _ := subtract(s.Range, dels)
-		for _, p := range parts {
+		for _, p := range subtractRanges(s.Range, u.hitDels) {
 			if overlapsAnyRange(p, u.keyRanges) {
 				ss = append(ss, base.Slice{File: s.File, Range: p})
 			}
@@ -428,6 +435,54 @@ func subtractKeyRanges(ranges []base.Range, dels *memtable.Deletions, rawDels []
 		remaining = append(remaining, parts...)
 	}
 	return remaining, anyHit, oldest, nil
+}
+
+// overlappingDeletions returns the pieces of dels that overlap at least one
+// range in targets, in sorted, non-overlapping order. Both arguments are
+// sorted and non-overlapping.
+func overlappingDeletions(dels *memtable.Deletions, targets []base.Range) []base.Range {
+	var out []base.Range
+	j := 0
+	for i := range dels.Len() {
+		p, _ := dels.At(i)
+		for j < len(targets) && !targets[j].Upper.After(p.Lower) {
+			j++
+		}
+		if j < len(targets) && p.Upper.After(targets[j].Lower) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// subtractRanges returns the parts of rg that no piece of dels holds, in the
+// order of their keys, with no empty part. dels must be sorted and
+// non-overlapping. The parts own bounds copied from dels so the state does
+// not keep memtable memory.
+func subtractRanges(rg base.Range, dels []base.Range) []base.Range {
+	i := sort.Search(len(dels), func(i int) bool {
+		return dels[i].Upper.After(rg.Lower)
+	})
+	var parts []base.Range
+	lower := rg.Lower
+	for ; i < len(dels); i++ {
+		p := dels[i]
+		if !rg.Upper.After(p.Lower) {
+			break
+		}
+		if bytes.Compare(p.Lower, lower) > 0 {
+			parts = append(parts, base.Range{Lower: lower, Upper: base.UpperAt(bytes.Clone(p.Lower))})
+		}
+		k, ok := p.Upper.Key()
+		if !ok {
+			return parts
+		}
+		lower = bytes.Clone(k)
+	}
+	if rg.Upper.After(lower) {
+		parts = append(parts, base.Range{Lower: lower, Upper: rg.Upper})
+	}
+	return parts
 }
 
 func overlapsAnyRange(rg base.Range, ranges []base.Range) bool {

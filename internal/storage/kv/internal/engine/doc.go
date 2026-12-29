@@ -336,10 +336,11 @@
 //   - for each data file, the flush clips KeyRanges to the file's slices and
 //     subtracts the deleted range. If no key range overlaps the deleted
 //     range, the file and its slices stay untouched. If no key range remains,
-//     the file and all its slices leave the run; otherwise slices that
-//     overlap no surviving key range are dropped, KeyRanges is updated, and
-//     the file receives the oldest overlapping origin time (unless it has an
-//     older time);
+//     the file and all its slices leave the run; otherwise only the deleted
+//     pieces that overlapped the clipped KeyRanges are subtracted from the
+//     file's slices, slices that overlap no surviving key range are dropped,
+//     KeyRanges is updated, and the file receives the oldest overlapping
+//     origin time (unless it has an older time);
 //   - a data file with no slice left leaves the state, and a run with no
 //     slice left leaves its level. The switch removes the file from the
 //     disk when no snapshot holds it;

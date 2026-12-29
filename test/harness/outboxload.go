@@ -671,7 +671,7 @@ func (d *outboxDrive) full(ctx context.Context) error {
 				break
 			}
 			if fits++; fits > outboxFillMax {
-				return fmt.Errorf("%d events of %d bytes fit in %s for %s, which has a lower max_size_per_tenant", fits, size, obQuotaStream, obFull)
+				return fmt.Errorf("%d events of %d bytes fit in %s for %s, which has a lower max_bytes_per_tenant", fits, size, obQuotaStream, obFull)
 			}
 		}
 		if size == 0 {

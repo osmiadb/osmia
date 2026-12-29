@@ -485,15 +485,15 @@ func eventsCases() []eventsCase {
 		}
 	}
 	return []eventsCase{
-		{name: "lower max_size", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s SET max_bytes = 1MiB"},
+		{name: "lower max_bytes", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s SET max_bytes = 1MiB"},
 			edit:   func(_ *testing.T, d sqlmodel.EventDef) { d.Stream.MaxSize = opt.Some[uint64](1 << 20) },
 			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"settings": otherSize}},
-		{name: "lower max_size_per_tenant and DROP_OLDEST", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s SET max_bytes_per_tenant = 1MiB, on_full = 'DROP_OLDEST'"},
+		{name: "lower max_bytes_per_tenant and DROP_OLDEST", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s SET max_bytes_per_tenant = 1MiB, on_full = 'DROP_OLDEST'"},
 			edit: func(_ *testing.T, d sqlmodel.EventDef) {
 				d.Stream.MaxSizePerTenant, d.Stream.OnFull = opt.Some[uint64](1<<20), catalog.OnFullDropOldest
 			},
 			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"settings": func(_ *testing.T, d sqlmodel.EventDef) { d.Stream.OnFull = catalog.OnFullReject }}},
-		{name: "max_age and no max_size", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s SET max_age = 720h, max_bytes = NULL"},
+		{name: "max_age and no max_bytes", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s SET max_age = 720h, max_bytes = NULL"},
 			edit: func(_ *testing.T, d sqlmodel.EventDef) {
 				d.Stream.MaxAge = opt.Some(ids.DurationMicrosOf(720 * time.Hour))
 				d.Stream.MaxSize = opt.None[uint64]()

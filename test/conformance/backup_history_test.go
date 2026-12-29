@@ -751,12 +751,17 @@ func TestSIGTERMWhenBackupAlreadyHalted(t *testing.T) {
 			reason, has := queryNullableString(t, cl, "backup_halt_reason")
 			return has && reason == "DESTINATION_MISSING"
 		})
+		// Snapshot after halt so a pre-halt upload or close item that landed
+		// before DESTINATION_MISSING was detected does not mask post-halt writes.
+		before := collectBackupDirFilesIncludingTmp(t, bdir)
 		cl.batch(t, sqlStep("INSERT INTO t (id, v) VALUES (1, 'unsent')"))
 		if code := s.stop(t); code != 0 {
 			t.Fatalf("stop = %d, want 0", code)
 		}
-		if got := collectBackupDirFiles(t, bdir); len(got) != 0 {
-			t.Fatalf("destination received %d files after DESTINATION_MISSING + SIGTERM, want 0", len(got))
+		after := collectBackupDirFilesIncludingTmp(t, bdir)
+		if !maps.EqualFunc(before, after, bytes.Equal) {
+			t.Fatalf("destination changed after DESTINATION_MISSING + SIGTERM: before=%v after=%v",
+				slices.Sorted(maps.Keys(before)), slices.Sorted(maps.Keys(after)))
 		}
 		if hasEvent(s.p.logLines(), "backup_behind_at_stop") {
 			t.Fatalf("unexpected backup_behind_at_stop after DESTINATION_MISSING: %v", s.p.logLines())

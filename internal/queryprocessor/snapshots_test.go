@@ -18,11 +18,13 @@ import (
 )
 
 // setClock is a clock that stands still at the time that the test sets.
-// Other goroutines can read it while the test sets it.
+// Other goroutines can read it while the test sets it. mono is separate from
+// now so set moves only the wall clock and never moves the monotonic reading
+// backwards; advance moves both forward.
 type setClock struct {
-	mu        sync.Mutex
-	now       time.Time
-	monoStart time.Time
+	mu   sync.Mutex
+	now  time.Time
+	mono time.Duration
 }
 
 func (c *setClock) Now() time.Time {
@@ -34,26 +36,24 @@ func (c *setClock) Now() time.Time {
 func (c *setClock) MonoNow() clock.Mono {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.monoStart.IsZero() {
-		c.monoStart = c.now
-	}
-	return clock.MonoFromElapsed(c.now.Sub(c.monoStart))
+	return clock.MonoFromElapsed(c.mono)
 }
 
 func (c *setClock) set(t time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.monoStart.IsZero() {
-		c.monoStart = t
-	}
 	c.now = t
 }
 
 // advance returns the function that moves c forward by d, for the fit of a
 // batch or the wait of a query. The function moves c once, at its first call.
 func (c *setClock) advance(d time.Duration) func() {
-	var once sync.Once
-	return func() { once.Do(func() { c.set(c.Now().Add(d)) }) }
+	return sync.OnceFunc(func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.now = c.now.Add(d)
+		c.mono += d
+	})
 }
 
 // fill creates the table t with the columns id and s, and inserts the rows

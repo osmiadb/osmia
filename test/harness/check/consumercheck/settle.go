@@ -90,5 +90,4 @@ var settleActionNames = statements.NewTable(statements.Cases[string]{
 	Begin:                  history.SettleTerm,
 	Commit:                 history.SettleTerm,
 	Rollback:               history.SettleTerm,
-	ExtendOn:               history.SettleTerm,
 })

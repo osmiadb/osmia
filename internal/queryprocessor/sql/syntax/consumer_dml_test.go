@@ -98,42 +98,20 @@ func TestSettlePositions(t *testing.T) {
 	}
 }
 
-// EXTEND ON names its target and the kind of the lease, and takes the
-// receipt as a string literal alone.
-func TestExtendOnStatements(t *testing.T) {
-	for _, tt := range []struct {
-		sql, want string
-	}{
-		{"EXTEND ON billing_worker DELIVERY 'r1'", `(extend (on billing_worker) (delivery "r1"))`},
-		{"extend on billing.jobs scheduled 'it''s';", `(extend (on billing.jobs) (scheduled "it's"))`},
-		{"SELECT extend FROM extend", "(query (select [extend] (from extend)))"},
-	} {
-		parsed, err := Parse(tt.sql)
-		if err != nil {
-			t.Errorf("Parse(%q): %v", tt.sql, err)
-			continue
-		}
-		if got := dump(parsed.Statement); got != tt.want {
-			t.Errorf("%s:\n got %s\nwant %s", tt.sql, got, tt.want)
-		}
-		if k := parsed.Statement.Kind(); strings.HasPrefix(tt.want, "(extend") && k != statements.ExtendOn {
-			t.Errorf("%s: the kind %s, want EXTEND ON", tt.sql, k)
-		}
+// EXTEND ON is not a SQL statement, and extend remains a valid identifier.
+func TestExtendOnIsRejectedAsSyntaxError(t *testing.T) {
+	parsed, err := Parse("SELECT extend FROM extend")
+	if err != nil {
+		t.Fatalf("Parse(SELECT extend FROM extend): %v", err)
 	}
-	for _, tt := range []struct {
-		sql, at, message string
-	}{
-		{"EXTEND ON w", "", "expected DELIVERY or SCHEDULED, found the end of the statement"},
-		{"EXTEND ON w LEASE 'r'", "LEASE", "expected DELIVERY or SCHEDULED, found a name"},
-		{"EXTEND ON w DELIVERY $p1", "$p1", "expected a string literal, found a parameter"},
-		{"EXTEND ON w DELIVERY 'r' || 'x'", "||", "expected the end of the statement, found '||'"},
-		{"EXTEND ON w DELIVERY", "", "expected a string literal, found the end of the statement"},
+	if got, want := dump(parsed.Statement), "(query (select [extend] (from extend)))"; got != want {
+		t.Errorf("got %s, want %s", got, want)
+	}
+	for _, sql := range []string{
+		"EXTEND ON w DELIVERY 'r1'",
+		"extend on billing.jobs scheduled 'it''s'",
 	} {
-		off := len(tt.sql)
-		if tt.at != "" {
-			off = strings.LastIndex(tt.sql, tt.at)
-		}
-		checkError(t, tt.sql, "SQL_SYNTAX", off, tt.message)
+		checkError(t, sql, "SQL_SYNTAX", 0, "expected a statement, found a name")
 	}
 }
 

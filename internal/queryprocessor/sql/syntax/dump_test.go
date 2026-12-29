@@ -564,12 +564,6 @@ func dumpTo(b *strings.Builder, n any) {
 		} else {
 			list("cancel", "(on "+dump(n.Target)+")", "(receipt "+dump(n.Receipt)+")")
 		}
-	case *ExtendOn:
-		lease := "delivery"
-		if n.Scheduled {
-			lease = "scheduled"
-		}
-		list("extend", "(on "+dump(n.Target)+")", "("+lease+" "+strconv.Quote(n.Receipt)+")")
 	case *Settle:
 		items := []any{"(on " + dump(n.Target) + ")", n.Receipt}
 		if n.Delay != nil {

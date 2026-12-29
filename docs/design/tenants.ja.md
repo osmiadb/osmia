@@ -353,7 +353,7 @@ BEGIN FOR TENANT workspace_id '019512ef-0000-7000-8000-000000000001';
 COMMIT;
 ```
 
-* この 3 つは `osmia sql` への指示であり、SQL としてサーバーに送られることはない。`osmia sql` は、`BEGIN` で Global Shard の `Transaction` RPC を、`BEGIN FOR TENANT <型名> '<テナント ID>'` で指定テナントの `Transaction` RPC を開始し（`READ ONLY` を付けた場合は `BeginTx.read_only = true` の[読み取り専用のトランザクション](transactions.ja.md#読み取り専用のトランザクション)として開始し）、`COMMIT` または `ROLLBACK` でそれを終える。また、`BEGIN CATALOG` は後続の即座に完了する DDL・認証と権限の文をクライアント側で溜め、`COMMIT` で 1 回の `ExecuteCatalogTx` として原子的に確定する（`ROLLBACK` は溜めた文を破棄し、`START JOB` と `EXTEND ON` は `BEGIN` / `BEGIN CATALOG` の外でそれぞれ単発の `StartJob` と `Extend` として送る。[API](api.ja.md)、[CLI](cli.ja.md#osmia-sql)）。`<型名>` はテナント型の名前（`<名前空間>.<型名>`、または `public` の `<型名>`）で書き、テナント ID は正規形式の文字列リテラルで書く。`<型名>` を省いた場合は、`type` を空にしたリクエストとして送る（[テナント ID](#テナント-id)）。
+* この 3 つは `osmia sql` への指示であり、SQL としてサーバーに送られることはない。`osmia sql` は、`BEGIN` で Global Shard の `Transaction` RPC を、`BEGIN FOR TENANT <型名> '<テナント ID>'` で指定テナントの `Transaction` RPC を開始し（`READ ONLY` を付けた場合は `BeginTx.read_only = true` の[読み取り専用のトランザクション](transactions.ja.md#読み取り専用のトランザクション)として開始し）、`COMMIT` または `ROLLBACK` でそれを終える。また、`BEGIN CATALOG` は後続の即座に完了する DDL・認証と権限の文をクライアント側で溜め、`COMMIT` で 1 回の `ExecuteCatalogTx` として原子的に確定する（`ROLLBACK` は溜めた文を破棄し、`START JOB` は `BEGIN` / `BEGIN CATALOG` の外で単発の `StartJob` として送る。[API](api.ja.md)、[CLI](cli.ja.md#osmia-sql)）。`<型名>` はテナント型の名前（`<名前空間>.<型名>`、または `public` の `<型名>`）で書き、テナント ID は正規形式の文字列リテラルで書く。`<型名>` を省いた場合は、`type` を空にしたリクエストとして送る（[テナント ID](#テナント-id)）。
 * サーバーに `BEGIN`、`COMMIT`、`ROLLBACK` を送った場合はエラー（`INVALID_REQUEST`）とし、`ExecuteTx`、`Transaction`、`ExecuteCatalogTx`、または `StartJob` の API を使うよう伝える。
 * テナントは、トランザクションの開始時に一度だけ指定する。接続ごとの変数としてテナントを途中で切り替える仕組みは設けない。
 

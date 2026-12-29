@@ -267,7 +267,7 @@ Reserve the row before uploading so an unfinished upload expires and queues clea
 ### Reliable background jobs built in
 
 * **Serial when order matters, parallel otherwise.** Attach an `ORDERING KEY` (such as an order ID) to process events for the same entity one at a time while keeping other entities running in parallel. You do not need external distributed locks.
-* **Built-in deadline protection against duplicate runs.** Each delivery carries a deadline that a client can extend with `EXTEND ON` while the handler is running (official SDKs are not publicly available). If a worker stalls and its deadline expires, a transaction that includes its late `ACK` is rejected, so those writes cannot overwrite or duplicate work redelivered to another worker.
+* **Built-in deadline protection against duplicate runs.** Each delivery carries a deadline that a client can extend with the `Extend` RPC while the handler is running (official SDKs are not publicly available). If a worker stalls and its deadline expires, a transaction that includes its late `ACK` is rejected, so those writes cannot overwrite or duplicate work redelivered to another worker.
 * **Retries, DLQ management, and replay out of the box.** Failed events retry automatically with backoff and move to a dead letter queue after the retry limit. Inspect failures with standard SQL (`dead_letters()`), re-queue them with `REDRIVE` or `osmia dlq`, or replay a tenant's events from an earlier point with `SEEK`.
 
 ### Multi-tenancy built in from day one

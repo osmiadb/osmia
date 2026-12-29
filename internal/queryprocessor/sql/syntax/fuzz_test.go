@@ -72,7 +72,6 @@ func FuzzParse(f *testing.F) {
 		"CREATE TABLE orders (id INT64, customer_id INT64, PRIMARY KEY (id), LINK customer (customer_id) TO customers ENFORCED)",
 		"ACK ON billing.worker $receipt",
 		"DEFER ON billing.worker $receipt DELAY INTERVAL '30 seconds' REASON 'rate limited'",
-		"EXTEND ON billing.worker DELIVERY 'receipt'",
 		"CROSS TENANT SELECT * FROM billing.invoices",
 		"CROSS TENANT EXCLUDING FENCED SELECT * FROM billing.invoices",
 		"CREATE CONSUMER w ON s START AT EARLIEST WITH (max_deliver = 5)",
@@ -158,7 +157,6 @@ func FuzzStatementShape(f *testing.F) {
 		"CREATE TOKEN ISSUER i FOR 'https://example.com' WITH (jwks_url = 'https://example.com/k')",
 		"FENCE TENANT REPLACE 'osmia_tok_SECRETVALUE'",
 		"DROP OUTBOX TO TENANT public.org 'tenant-id' ON public.s",
-		"EXTEND ON w DELIVERY 'osmia_tok_SECRETVALUE'",
 		`SELECT "` + strings.Repeat("あ", 1600) + `" FROM t`,
 		"/* osmia_tok_SECRETVALUE */ GRANT SELECT ON TABLE public.t TO r",
 	} {

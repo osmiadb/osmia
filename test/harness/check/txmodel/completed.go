@@ -88,7 +88,6 @@ var settleWritesCompleted = statements.NewTable(statements.Cases[bool]{
 	Begin:                  false,
 	Commit:                 false,
 	Rollback:               false,
-	ExtendOn:               false,
 })
 
 // completedExpect tracks the completed_event (0x26) point keys and delete

@@ -591,9 +591,14 @@ func (cw *consumerWorker) refusalSteps() []refusalStep {
 		func(ctx context.Context) (bool, error) {
 			return cw.refuseQuery(ctx, workload.RefusalBareConsumer, tn, "SELECT _seq FROM "+workload.CwFanName, "CONSUMER", publicName(workload.CwFanName))
 		},
-		batch(workload.RefusalExtendSQL, invalid, "", "", func() history.Step {
-			return history.Step{SQL: "EXTEND ON " + workload.QueueName + " DELIVERY 'r'"}
-		}),
+		func(ctx context.Context) (bool, error) {
+			_, err := cw.client.db.Extend(ctx, &osmiav1.ExtendRequest{
+				Tenant:  check.RequestTenant(tn),
+				Receipt: "r",
+				Target:  &osmiav1.ExtendRequest_Scheduled{Scheduled: workload.CwFanName},
+			})
+			return cw.recordRefusal(workload.RefusalExtendWrongKind, reasons.ObjectNotFound.Reason(), "STREAM", publicName(workload.CwFanName), err, false)
+		},
 		ddl(workload.RefusalDropStreamType, "DROP TYPE "+workload.TpsType, publicName(workload.TpsStream)+".g"),
 		ddl(workload.RefusalDropQueueType, "DROP TYPE "+workload.TpqType, publicName(workload.TpqQueue)+".t"),
 		batch(workload.RefusalEmitNotNull, notNull, "QUEUE", publicName(workload.QueueName), func() history.Step {

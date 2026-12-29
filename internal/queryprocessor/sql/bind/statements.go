@@ -90,7 +90,6 @@ func init() {
 		Begin:                  unbuilt,
 		Commit:                 unbuilt,
 		Rollback:               unbuilt,
-		ExtendOn:               unbuilt,
 	})
 }
 

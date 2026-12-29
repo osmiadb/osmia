@@ -310,10 +310,6 @@ func (w *walker) stmt(s Statement) {
 		if n != nil {
 			w.visit(n)
 		}
-	case *ExtendOn:
-		if n != nil {
-			w.visit(n)
-		}
 	case *PauseTarget:
 		if n != nil {
 			w.visit(n)

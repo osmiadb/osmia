@@ -145,7 +145,7 @@ func (c Class) Explain() bool { return classTable[c.i].explain }
 
 // All returns every kind, in the order of the list.
 func All() []Kind {
-	return []Kind{Select, Explain, Insert, Update, Delete, TruncateTable, SetAutoIncrement, Emit, Cancel, Ack, Nak, Defer, Term, InsertIntoDeadLetters, RedriveFromDeadLetters, DeleteFromDeadLetters, SeekConsumer, TruncateStream, TruncateQueue, TriggerSchedule, PurgeTenant, FenceTenant, UnfenceTenant, CreateSchema, DropSchema, CreateType, DropType, CreateTable, AlterTable, DropTable, CreateStream, AlterStream, DropStream, CreateQueue, AlterQueue, DropQueue, CreateConsumer, AlterConsumer, DropConsumer, CreateSchedule, AlterSchedule, DropSchedule, CreateRole, DropRole, Grant, Revoke, CreateToken, AlterToken, DropToken, CreateTokenIssuer, AlterTokenIssuer, DropTokenIssuer, StartJob, PauseJob, ResumeJob, KillJob, PauseConsumer, ResumeConsumer, PauseQueue, ResumeQueue, PauseSchedule, ResumeSchedule, PauseOutbox, ResumeOutbox, PauseBackground, ResumeBackground, DropOutbox, KillQuery, KillWatch, AlterCluster, Begin, Commit, Rollback, ExtendOn}
+	return []Kind{Select, Explain, Insert, Update, Delete, TruncateTable, SetAutoIncrement, Emit, Cancel, Ack, Nak, Defer, Term, InsertIntoDeadLetters, RedriveFromDeadLetters, DeleteFromDeadLetters, SeekConsumer, TruncateStream, TruncateQueue, TriggerSchedule, PurgeTenant, FenceTenant, UnfenceTenant, CreateSchema, DropSchema, CreateType, DropType, CreateTable, AlterTable, DropTable, CreateStream, AlterStream, DropStream, CreateQueue, AlterQueue, DropQueue, CreateConsumer, AlterConsumer, DropConsumer, CreateSchedule, AlterSchedule, DropSchedule, CreateRole, DropRole, Grant, Revoke, CreateToken, AlterToken, DropToken, CreateTokenIssuer, AlterTokenIssuer, DropTokenIssuer, StartJob, PauseJob, ResumeJob, KillJob, PauseConsumer, ResumeConsumer, PauseQueue, ResumeQueue, PauseSchedule, ResumeSchedule, PauseOutbox, ResumeOutbox, PauseBackground, ResumeBackground, DropOutbox, KillQuery, KillWatch, AlterCluster, Begin, Commit, Rollback}
 }
 
 // The kinds of the list, in the order of the list.
@@ -223,7 +223,6 @@ var (
 	Begin                  = Kind{71} // BEGIN
 	Commit                 = Kind{72} // COMMIT
 	Rollback               = Kind{73} // ROLLBACK
-	ExtendOn               = Kind{74} // EXTEND ON
 )
 
 type kindEntry struct {
@@ -316,7 +315,6 @@ var kindTable = [...]kindEntry{
 	{name: "BEGIN", class: Class{10}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
 	{name: "COMMIT", class: Class{10}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
 	{name: "ROLLBACK", class: Class{10}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
-	{name: "EXTEND ON", class: Class{11}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
 }
 
 // classTable holds the classes. Its first entry is the zero value of Class.
@@ -332,11 +330,10 @@ var classTable = [...]classEntry{
 	{title: "Job control", rpcs: []Rpc{RpcControlJob}, tenantID: true, explain: false},                                        // job_control
 	{title: "Operational control", rpcs: []Rpc{RpcControl}, tenantID: false, explain: false},                                  // control
 	{title: "Transaction control", rpcs: []Rpc{}, tenantID: false, explain: false},                                            // tx_control
-	{title: "Lease extension", rpcs: []Rpc{}, tenantID: false, explain: false},                                                // lease_control
 }
 
 // Count is the number of the kinds of the list.
-const Count = 74
+const Count = 73
 
 // kindTable has one entry for each kind, after the entry of the zero Kind.
 var _ *[Count + 1]kindEntry = &kindTable
@@ -424,7 +421,6 @@ type Cases[V any] struct {
 	Begin                  V
 	Commit                 V
 	Rollback               V
-	ExtendOn               V
 }
 
 // Table holds one value of V for each kind of the list.
@@ -508,7 +504,6 @@ func NewTable[V any](c Cases[V]) Table[V] {
 		71: c.Begin,
 		72: c.Commit,
 		73: c.Rollback,
-		74: c.ExtendOn,
 	}}
 }
 
@@ -665,8 +660,6 @@ func (k Kind) Match[R any](c Cases[R]) R {
 		return c.Commit
 	case 73:
 		return c.Rollback
-	case 74:
-		return c.ExtendOn
 	}
 	var zero R
 	return zero

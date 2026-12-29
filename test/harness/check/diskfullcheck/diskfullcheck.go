@@ -202,7 +202,7 @@ func classifyOp(op history.Op) (exempt, hasWrite, parseOK bool) {
 		switch parsed.Statement.(type) {
 		case *syntax.Query, *syntax.Explain:
 			sawOtherExempt = true
-		case *syntax.TruncateTable, *syntax.TruncateStream, *syntax.TruncateQueue, *syntax.Cancel, *syntax.Settle, *syntax.ExtendOn:
+		case *syntax.TruncateTable, *syntax.TruncateStream, *syntax.TruncateQueue, *syntax.Cancel, *syntax.Settle:
 			sawOtherExempt = true
 			sawDataWrite = true
 		case *syntax.PurgeTenant:

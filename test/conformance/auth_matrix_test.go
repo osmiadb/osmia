@@ -861,23 +861,6 @@ var authStatementTable = statements.NewTable(statements.Cases[authStmtSpec]{
 			}
 		},
 	},
-	ExtendOn: stmtRPCOnlySpec{
-		standaloneSQL: "EXTEND ON s1.c1 DELIVERY 'bad'",
-		verifyRPC: func(t *testing.T, e *authMatrixEnv) {
-			delivRec := buildDeliveryReceipt(t, e, "EMIT INTO s1.ev (kind, payload) VALUES ('ext', X'01')", "s1.c1")
-			schedRec := buildScheduledReceipt(t, e, "s1.ev")
-			cons := e.newRoleClient(t, "ext_cons", "GRANT CONSUME ON CONSUMER s1.c1 TO %s")
-			emit := e.newRoleClient(t, "ext_emit", "GRANT EMIT ON STREAM s1.ev TO %s")
-			_, derr := emit.db.Extend(t.Context(), &osmiav1.ExtendRequest{Receipt: delivRec, Target: &osmiav1.ExtendRequest_Delivery{Delivery: "s1.c1"}})
-			assertPermDenied(t, "Extend delivery without CONSUME", derr)
-			_, oerr := cons.db.Extend(t.Context(), &osmiav1.ExtendRequest{Receipt: delivRec, Target: &osmiav1.ExtendRequest_Delivery{Delivery: "s1.c1"}})
-			assertOK(t, "Extend delivery with CONSUME", oerr)
-			_, sderr := cons.db.Extend(t.Context(), &osmiav1.ExtendRequest{Receipt: schedRec, Target: &osmiav1.ExtendRequest_Scheduled{Scheduled: "s1.ev"}})
-			assertPermDenied(t, "Extend scheduled without EMIT", sderr)
-			_, soerr := emit.db.Extend(t.Context(), &osmiav1.ExtendRequest{Receipt: schedRec, Target: &osmiav1.ExtendRequest_Scheduled{Scheduled: "s1.ev"}})
-			assertOK(t, "Extend scheduled with EMIT", soerr)
-		},
-	},
 })
 
 func (e *authMatrixEnv) nextID() int {

@@ -265,7 +265,6 @@ func TestStatementsAllClassificationCoverage(t *testing.T) {
 		Begin:                  stmtCase{mode: modeRejectRPC, sql: "BEGIN"},
 		Commit:                 stmtCase{mode: modeRejectRPC, sql: "COMMIT"},
 		Rollback:               stmtCase{mode: modeRejectRPC, sql: "ROLLBACK"},
-		ExtendOn:               stmtCase{mode: modeRejectRPC, sql: "EXTEND ON c DELIVERY 'r'"},
 	})
 
 	for _, k := range statements.All() {

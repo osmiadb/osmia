@@ -844,24 +844,34 @@ func TestExtendAndCancelOfScheduledEvents(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s, now, adv := startClockControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE STREAM ev (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON ev"))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON ev"),
+				sqlStep("CREATE STREAM tev "+tenantEvents))
 			res := cl.sendNotRecorded(t, inTenant("",
 				sqlStep("EMIT INTO ev (type, payload) VALUES ('after', X'') VISIBLE AFTER INTERVAL '10 seconds' RETURNING _receipt"),
 				sqlStep("EMIT INTO ev (type, payload) VALUES ('at', X'') VISIBLE AT $p1 RETURNING _receipt", timestampValue(now.Add(time.Hour).Unix(), 0)),
 				sqlStep("EMIT INTO ev (type, payload) VALUES ('cancel', X'') VISIBLE AFTER INTERVAL '10 seconds' RETURNING _receipt"),
 			)).GetResults()
 			after, at, cancel := receiptOf(t, res[0]).GetStringValue(), receiptOf(t, res[1]).GetStringValue(), receiptOf(t, res[2]).GetStringValue()
+			tres := cl.sendNotRecorded(t, inTenant("acme",
+				sqlStep("EMIT INTO tev (type, payload) VALUES ('tafter', X'') VISIBLE AFTER INTERVAL '10 seconds' RETURNING _receipt"),
+			)).GetResults()
+			ofAcme := receiptOf(t, tres[0]).GetStringValue()
+			checkFailure(t, "Extend of a scheduled receipt of a tenant without a tenant",
+				cl.extend(t, &osmiav1.ExtendRequest{Receipt: ofAcme, Target: &osmiav1.ExtendRequest_Scheduled{Scheduled: "ev"}}),
+				failure{connect.CodeInvalidArgument, "TENANT_MISMATCH", map[string]string{}})
 			adv(5 * time.Second)
-			got := cl.settleReasons(t, extendScheduled(after, "ev", ""), extendScheduled(at, "ev", ""), cancelAction(cancel, "ev", ""),
+			got := cl.settleReasons(t, extendScheduled(after, "ev", ""), extendScheduled(ofAcme, "public.tev", "acme"), extendScheduled(at, "ev", ""), cancelAction(cancel, "ev", ""),
 				ackAction(after).onLease("w", ""), nakAction(at, nil, "").onLease("w", ""), extendAction(after).onLease("w", ""))
-			if want := []string{"", "RECEIPT_INVALID", "", "RECEIPT_INVALID", "RECEIPT_INVALID", "RECEIPT_INVALID"}; !slices.Equal(got, want) {
+			if want := []string{"", "", "RECEIPT_INVALID", "", "RECEIPT_INVALID", "RECEIPT_INVALID", "RECEIPT_INVALID"}; !slices.Equal(got, want) {
 				t.Errorf("the leases of the scheduled events = %q, want %q", got, want)
 			}
 			adv(6 * time.Second)
 			cl.checkTx(t, "", "SELECT type FROM ev ORDER BY _seq", []*osmiav1.Column{{Name: "type", Type: "Nullable(STRING)"}}, nil, true)
+			cl.checkTx(t, "acme", "SELECT type FROM tev ORDER BY _seq", []*osmiav1.Column{{Name: "type", Type: "Nullable(STRING)"}}, nil, true)
 			adv(5 * time.Second)
 			checkVisible(t, c, cl, "SELECT type FROM ev ORDER BY _seq", []*osmiav1.Column{{Name: "type", Type: "Nullable(STRING)"}}, typeRows("after"))
-			if got := cl.settleReasons(t, extendScheduled(after, "ev", ""), cancelAction(cancel, "ev", "")); !slices.Equal(got, []string{"RECEIPT_INVALID", "RECEIPT_INVALID"}) {
+			cl.checkTx(t, "acme", "SELECT type FROM tev ORDER BY _seq", []*osmiav1.Column{{Name: "type", Type: "Nullable(STRING)"}}, typeRows("tafter"), true)
+			if got := cl.settleReasons(t, extendScheduled(after, "ev", ""), extendScheduled(ofAcme, "public.tev", "acme"), cancelAction(cancel, "ev", "")); !slices.Equal(got, []string{"RECEIPT_INVALID", "RECEIPT_INVALID", "RECEIPT_INVALID"}) {
 				t.Errorf("Extend and CANCEL of an event that is visible or canceled = %q, want RECEIPT_INVALID", got)
 			}
 		},

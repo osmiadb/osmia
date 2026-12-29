@@ -108,7 +108,6 @@ var statementAuditModes = statements.NewTable(statements.Cases[auditMode]{
 	Begin:                  auditNone,
 	Commit:                 auditNone,
 	Rollback:               auditNone,
-	ExtendOn:               auditNone,
 })
 
 func buildAuditEntry(parsed *syntax.Parsed, tn tenant.Key, tenantType opt.Val[dberr.Ident]) (interactive.AuditEntry, bool) {

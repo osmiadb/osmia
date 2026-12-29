@@ -522,7 +522,7 @@ func UnsettledTargetOf(name string) (UnsettledTarget, bool) {
 // RefusalSceneNames are the requests of the probes of the refusals, each a
 // scene when the server answered as the request says.
 var RefusalSceneNames = []string{
-	RefusalUnsettledInBatch, RefusalUnsettledInTransaction, RefusalBareQueue, RefusalBareConsumer, RefusalExtendSQL,
+	RefusalUnsettledInBatch, RefusalUnsettledInTransaction, RefusalBareQueue, RefusalBareConsumer, RefusalExtendWrongKind,
 	RefusalDropStreamType, RefusalDropQueueType, RefusalEmitNotNull, RefusalEmitCheck, RefusalEmitTenant, RefusalEmitVisible,
 	RefusalDLQNotNull, RefusalDLQCheck, RefusalDLQTenant, RefusalDLQReason,
 	RefusalExtendStale, RefusalExtendTenant, RefusalExtendTarget,
@@ -532,7 +532,7 @@ var RefusalSceneNames = []string{
 // when the server does not answer as it says.
 var RefusalInvariant = map[string]string{
 	RefusalUnsettledInBatch: "TX-3", RefusalUnsettledInTransaction: "TX-3", RefusalBareQueue: "TX-3", RefusalBareConsumer: "TX-3",
-	RefusalExtendSQL: "TX-2", RefusalDropStreamType: "TX-5", RefusalDropQueueType: "TX-5",
+	RefusalExtendWrongKind: "EV-4", RefusalDropStreamType: "TX-5", RefusalDropQueueType: "TX-5",
 	RefusalEmitNotNull: "TX-5", RefusalEmitCheck: "TX-5", RefusalEmitTenant: "TN-1", RefusalEmitVisible: "EV-5",
 	RefusalDLQNotNull: "TX-5", RefusalDLQCheck: "TX-5", RefusalDLQTenant: "TN-1", RefusalDLQReason: "TX-5",
 	RefusalExtendStale: "EV-4", RefusalExtendTenant: "TN-1", RefusalExtendTarget: "EV-4",
@@ -780,7 +780,7 @@ const (
 	RefusalUnsettledInTransaction = "refused_unsettled_events_in_write_transaction"
 	RefusalBareQueue              = "refused_bare_from_queue"
 	RefusalBareConsumer           = "refused_bare_from_consumer"
-	RefusalExtendSQL              = "refused_extend_on_in_sql"
+	RefusalExtendWrongKind        = "refused_extend_scheduled_of_consumer"
 	RefusalDropStreamType         = "refused_drop_type_of_stream"
 	RefusalDropQueueType          = "refused_drop_type_of_queue"
 	RefusalEmitNotNull            = "refused_emit_not_null"

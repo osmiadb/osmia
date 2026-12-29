@@ -365,7 +365,7 @@ func (b ddlBinder) bindCreateToken(s *syntax.CreateToken) (Statement, error) {
 	if name.IsReservedAdmin() {
 		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the token name %s is reserved for the initial admin token", dberr.IdentOf(name)))
 	}
-	vals, err := ddlsettings.CheckToken(ddlsettings.Create, s.Settings)
+	vals, err := ddlsettings.CheckToken(ddlsettings.Create, s.Settings, s.SettingsForm)
 	if err != nil {
 		return nil, err
 	}
@@ -399,7 +399,7 @@ func (b ddlBinder) bindAlterToken(s *syntax.AlterToken) (Statement, error) {
 	if name.IsReservedAdmin() {
 		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the token name %s is reserved and cannot be altered", dberr.IdentOf(name)))
 	}
-	vals, err := ddlsettings.CheckToken(ddlsettings.Alter, s.Settings)
+	vals, err := ddlsettings.CheckToken(ddlsettings.Alter, s.Settings, s.SettingsForm)
 	if err != nil {
 		return nil, err
 	}
@@ -462,7 +462,7 @@ func bindCreateTokenIssuer(b ddlBinder, s *syntax.CreateTokenIssuer) (Statement,
 	if err != nil {
 		return nil, dberr.New(reasons.InvalidValue, "the issuer claim of FOR must be a non-empty valid UTF-8 string")
 	}
-	vals, err := ddlsettings.CheckTokenIssuer(ddlsettings.Create, s.Settings)
+	vals, err := ddlsettings.CheckTokenIssuer(ddlsettings.Create, s.Settings, s.SettingsForm)
 	if err != nil {
 		return nil, err
 	}
@@ -539,7 +539,7 @@ func bindAlterTokenIssuer(b ddlBinder, s *syntax.AlterTokenIssuer) (Statement, e
 	if err != nil {
 		return nil, err
 	}
-	vals, err := ddlsettings.CheckTokenIssuer(ddlsettings.Alter, s.Settings)
+	vals, err := ddlsettings.CheckTokenIssuer(ddlsettings.Alter, s.Settings, s.SettingsForm)
 	if err != nil {
 		return nil, err
 	}

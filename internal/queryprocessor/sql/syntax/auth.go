@@ -87,19 +87,21 @@ type Revoke struct {
 	Spec GrantSpec
 }
 
-// CreateToken is CREATE TOKEN [IF NOT EXISTS] <token> [WITH (<setting>, ...)].
+// CreateToken is CREATE TOKEN [IF NOT EXISTS] <token> [SET <setting>, ...].
 type CreateToken struct {
-	At          int
-	IfNotExists bool
-	Name        *Ident
-	Settings    []*Setting
+	At           int
+	IfNotExists  bool
+	Name         *Ident
+	Settings     []*Setting
+	SettingsForm SettingsForm
 }
 
-// AlterToken is ALTER TOKEN <token> SET (<setting>, ...).
+// AlterToken is ALTER TOKEN <token> SET <setting>, ....
 type AlterToken struct {
-	At       int
-	Name     *Ident
-	Settings []*Setting
+	At           int
+	Name         *Ident
+	Settings     []*Setting
+	SettingsForm SettingsForm
 }
 
 // DropToken is DROP TOKEN [IF EXISTS] <token>.
@@ -109,20 +111,22 @@ type DropToken struct {
 	Name     *Ident
 }
 
-// CreateTokenIssuer is CREATE TOKEN ISSUER [IF NOT EXISTS] <name> FOR '<issuer>' WITH (<setting>, ...).
+// CreateTokenIssuer is CREATE TOKEN ISSUER [IF NOT EXISTS] <name> FOR '<issuer>' SET <setting>, ....
 type CreateTokenIssuer struct {
-	At          int
-	IfNotExists bool
-	Name        *Ident
-	Issuer      string
-	Settings    []*Setting
+	At           int
+	IfNotExists  bool
+	Name         *Ident
+	Issuer       string
+	Settings     []*Setting
+	SettingsForm SettingsForm
 }
 
-// AlterTokenIssuer is ALTER TOKEN ISSUER <name> SET (<setting>, ...).
+// AlterTokenIssuer is ALTER TOKEN ISSUER <name> SET <setting>, ....
 type AlterTokenIssuer struct {
-	At       int
-	Name     *Ident
-	Settings []*Setting
+	At           int
+	Name         *Ident
+	Settings     []*Setting
+	SettingsForm SettingsForm
 }
 
 // DropTokenIssuer is DROP TOKEN ISSUER [IF EXISTS] <name>.
@@ -168,16 +172,20 @@ func (*AlterTokenIssuer) syntaxNode()  {}
 func (*DropTokenIssuer) syntaxNode()   {}
 
 // isStaticTokenStmt distinguishes static TOKEN DDL from TOKEN ISSUER DDL when
-// the third token may be the unquoted word "issuer" used as a token name.
+// the token after TOKEN is the unquoted word "issuer" (ASCII case-insensitive).
 func isStaticTokenStmt(p *parser) bool {
-	if !isWord(p.peekAt(2), "ISSUER") {
+	const nameIdx = 2
+	if !isWord(p.peekAt(nameIdx), "ISSUER") {
 		return true
 	}
-	after := p.peekAt(3)
-	if isKeyword(after, "FOR") || isKeyword(after, "WITH") || after.kind == tEOF || after.kind == tSemicolon {
+	after := p.peekAt(nameIdx + 1)
+	if after.kind == tEOF || after.kind == tSemicolon {
 		return true
 	}
-	return isWord(p.peek(), "ALTER") && isWord(after, "SET") && p.peekAt(4).kind == tLParen
+	if isWord(after, "SET") && isName(p.peekAt(nameIdx+2)) && p.peekAt(nameIdx+3).kind == tEq {
+		return true
+	}
+	return legacyIsStaticTokenStmt(p, nameIdx)
 }
 
 func parseCreateRole(p *parser) *CreateRole {
@@ -352,9 +360,7 @@ func parseCreateToken(p *parser) *CreateToken {
 		c.IfNotExists = true
 	}
 	c.Name = p.ident("the name of a token")
-	if p.acceptKeyword("WITH") {
-		c.Settings = p.settings()
-	}
+	c.Settings, c.SettingsForm = p.parseOptionalCreateSettings()
 	return c
 }
 
@@ -362,8 +368,7 @@ func parseAlterToken(p *parser) *AlterToken {
 	a := &AlterToken{At: p.advance().pos}
 	p.expectKeyword("TOKEN")
 	a.Name = p.ident("the name of a token")
-	p.expectKeyword("SET")
-	a.Settings = p.settings()
+	a.Settings, a.SettingsForm = p.parseAlterSettings()
 	return a
 }
 
@@ -392,8 +397,7 @@ func parseCreateTokenIssuer(p *parser) *CreateTokenIssuer {
 	c.Name = p.ident("the name of a token issuer")
 	p.expectKeyword("FOR")
 	c.Issuer = p.expect(tString).text
-	p.expectKeyword("WITH")
-	c.Settings = p.settings()
+	c.Settings, c.SettingsForm = p.parseRequiredCreateSettings()
 	return c
 }
 
@@ -402,8 +406,7 @@ func parseAlterTokenIssuer(p *parser) *AlterTokenIssuer {
 	p.expectKeyword("TOKEN")
 	p.expectKeyword("ISSUER")
 	a.Name = p.ident("the name of a token issuer")
-	p.expectKeyword("SET")
-	a.Settings = p.settings()
+	a.Settings, a.SettingsForm = p.parseAlterSettings()
 	return a
 }
 

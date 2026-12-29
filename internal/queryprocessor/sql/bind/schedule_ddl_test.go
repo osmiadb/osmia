@@ -171,3 +171,23 @@ func TestAStatementOnAScheduleFindsOnlyASchedule(t *testing.T) {
 		}
 	}
 }
+
+func TestScheduleParentheslessSet(t *testing.T) {
+	c := newSchedulesCatalog()
+	s, err := bindIn(t, "CREATE SCHEDULE weekly SET cron = '0 9 * * 1', max_bytes = 4MiB, max_delivering = 2, ack_wait = 2m", c, c)
+	if err != nil {
+		t.Fatalf("CREATE SCHEDULE SET: %v", err)
+	}
+	def := s.(*CreateSchedule).Def
+	if def.Cron != "0 9 * * 1" || def.MaxSizeBytes != 4<<20 || def.MaxInflight != opt.Some[uint64](2) || def.AckWait != 120_000_000 {
+		t.Fatalf("unexpected schedule def: %+v", def)
+	}
+	s, err = bindIn(t, "ALTER SCHEDULE nightly SET max_bytes = 8MiB, max_delivering = 3", c, c)
+	if err != nil {
+		t.Fatalf("ALTER SCHEDULE SET: %v", err)
+	}
+	alt := s.(*AlterSchedule).Def
+	if alt.MaxSizeBytes != 8<<20 || alt.MaxInflight != opt.Some[uint64](3) {
+		t.Fatalf("unexpected altered schedule def: %+v", alt)
+	}
+}

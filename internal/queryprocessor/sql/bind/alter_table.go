@@ -6,6 +6,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/ddlsettings"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -112,6 +113,11 @@ func (b ddlBinder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 	def := t.Clone()
 	a := &alteration{name: s.Name, full: nsName + "." + s.Name.Name.Name, kind: catalog.KindTable, old: tableDef{t}, def: tableDef{def}, object: def}
 	act := &s.SchemaAlteration
+	if s.SettingsForm != syntax.SettingsClauseNone {
+		if _, err := ddlsettings.CheckTable(ddlsettings.Alter, s.Settings, s.SettingsForm); err != nil {
+			return nil, err
+		}
+	}
 	if s.Action == syntax.AlterAddOnDelete {
 		if err := recordOnDeleteEmitPriv(b.s.out, b.s.cfg.catalog.Uses, act.OnDelete); err != nil {
 			return nil, err

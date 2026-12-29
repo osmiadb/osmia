@@ -6,42 +6,44 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
-// Token is the settings schema for WITH (...) of CREATE TOKEN and SET (...)
-// of ALTER TOKEN.
+var tokenSettingSpecs = systemviews.TokensSettings[Setting]{
+	Role:      Setting{Name: "role", Kind: Text, NullIsInvalidValue: true, Mutable: true, Text: checkTokenRole},
+	Sha256:    Setting{Name: "sha256", Kind: Text, NullIsInvalidValue: true, Mutable: true, Text: checkSHA256Text},
+	ExpiresAt: Setting{Name: "expires_at", Kind: Timestamp, Nullable: true, Mutable: true, Default: Value{Null: true}},
+}
+
+// Token is the settings schema for CREATE TOKEN and ALTER TOKEN.
 var Token = Schema{
 	Object: "token",
 	Settings: []Setting{
-		{Name: "role", Kind: Text, Mutable: true, Text: checkTokenRole},
-		{Name: "sha256", Kind: Text, Mutable: true, Text: checkSHA256Text},
-		{Name: "expires_at", Kind: Timestamp, Nullable: true, Mutable: true, Default: Value{Null: true}},
+		tokenSettingSpecs.Role,
+		tokenSettingSpecs.Sha256,
+		tokenSettingSpecs.ExpiresAt,
 	},
 }
 
-// CheckToken validates the settings list of CREATE TOKEN or ALTER TOKEN.
-// For Create, both role and sha256 are required. For Alter, at least one
-// setting is required. NULL for role or sha256 fails with INVALID_VALUE.
-func CheckToken(op Op, list []*syntax.Setting) (map[string]Value, error) {
+// CheckToken validates the settings list of CREATE TOKEN or ALTER TOKEN
+// written in form. For Create, both role and sha256 are required. For Alter,
+// at least one setting is required. NULL for role or sha256 fails with
+// INVALID_VALUE.
+func CheckToken(op Op, list []*syntax.Setting, form syntax.SettingsForm) (map[string]Value, error) {
 	s := &Token
 	if op == Alter && len(list) == 0 {
 		return nil, dberr.New(reasons.InvalidRequest, "ALTER TOKEN requires at least one setting (role, sha256, or expires_at)")
 	}
-	for _, w := range list {
-		if st := s.lookup(w.Name); st != nil && !st.Nullable && isNull(w.Value) {
-			return nil, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the setting %s of a token does not take NULL", settingMsg(st.Name)))
-		}
-	}
-	values, err := s.Check(op, list)
+	values, err := s.Check(op, list, form)
 	if err != nil {
 		return nil, err
 	}
 	if op == Create {
 		for _, req := range []string{"role", "sha256"} {
-			if !s.written(list, req) {
-				return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("CREATE TOKEN has no setting %s; write WITH (role = '<role>', sha256 = '<64 lowercase hex>')", settingMsg(req)))
+			if !s.written(list, form, req) {
+				return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("CREATE TOKEN has no setting %s; write SET role = '<role>', sha256 = '<64 lowercase hex>'", settingMsg(req)))
 			}
 		}
 	}

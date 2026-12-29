@@ -13,6 +13,11 @@ func (p *parser) createTable() *CreateTable {
 	c.Name = p.objectName("the name of a table")
 	p.tableElements(&c.SchemaElements)
 	c.Scope, c.ScopeAt, c.TenantKey = p.parseTrailingScope(true)
+	if isWord(p.peek(), "SET") {
+		c.Settings = p.parseSettingsClause()
+		c.SettingsForm = SettingsClauseSet
+		lowerCreateTableTTL(p, c)
+	}
 	return c
 }
 
@@ -53,7 +58,7 @@ func (p *parser) tableElements(c *SchemaElements) {
 		case p.startsLink():
 			c.Links = append(c.Links, p.linkDef())
 		case isWord(t, "TTL") && p.peekAt(1).kind == tLParen:
-			parseTableTTL(p, c)
+			parseLegacyTableTTL(p, c)
 		case isKeyword(t, "ON") && isWord(p.peekAt(1), "DELETE"):
 			parseTableOnDeleteEmit(p, c)
 		default:

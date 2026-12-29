@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/typerule"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/ddlsettings"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -236,25 +237,34 @@ func checkSingleColumnChecks(b ddlBinder, t *catalog.Table, full string, colPos 
 }
 
 func bindCreateTableTTL(b ddlBinder, t *catalog.Table, s *syntax.CreateTable, full string) error {
+	if s.SettingsForm != syntax.SettingsClauseNone {
+		if _, err := ddlsettings.CheckTable(ddlsettings.Create, s.Settings, s.SettingsForm); err != nil {
+			return err
+		}
+	}
 	if len(s.InTupleTTLs) > 1 {
 		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the table %s declares %d row TTL clauses; a table declares at most one", qualifiedIdent(full), len(s.InTupleTTLs)))
 	}
 	if len(s.InTupleTTLs) == 1 {
-		for _, in := range t.IncomingTableLinks {
-			if in.Enforced {
-				return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the table %s cannot declare both a row TTL and the ENFORCED link %s pointing to itself", qualifiedIdent(full), in.LinkIdent()))
-			}
-		}
 		ttl := s.InTupleTTLs[0]
-		refCols, linked, err := bindTTLExpr(b, t, full, ttl.Expr, dberr.Sprintf("the row TTL of the table %s", qualifiedIdent(full)), b.s.out, nil)
-		if err != nil {
-			return err
+		if lit, ok := ttl.Expr.(*syntax.Literal); s.SettingsForm == syntax.SettingsClauseSet && ok && lit.Kind == syntax.LiteralNull {
+			// Setting ttl = NULL leaves the table without a row TTL.
+		} else {
+			for _, in := range t.IncomingTableLinks {
+				if in.Enforced {
+					return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the table %s cannot declare both a row TTL and the ENFORCED link %s pointing to itself", qualifiedIdent(full), in.LinkIdent()))
+				}
+			}
+			refCols, linked, err := bindTTLExpr(b, t, full, ttl.Expr, dberr.Sprintf("the row TTL of the table %s", qualifiedIdent(full)), b.s.out, nil)
+			if err != nil {
+				return err
+			}
+			t.RowTTL = opt.Some(catalog.TableTTLSpec{
+				Expr:                catalog.Expression{SQL: ttl.Text},
+				ReferencedColumnIDs: refCols,
+				LinkedRefs:          linked,
+			})
 		}
-		t.RowTTL = opt.Some(catalog.TableTTLSpec{
-			Expr:                catalog.Expression{SQL: ttl.Text},
-			ReferencedColumnIDs: refCols,
-			LinkedRefs:          linked,
-		})
 	}
 	for i, c := range s.Columns {
 		if c.TTL == nil {

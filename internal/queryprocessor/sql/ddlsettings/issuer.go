@@ -8,47 +8,53 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
+	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
-// TokenIssuer is the settings schema for WITH (...) of CREATE TOKEN ISSUER
-// and SET (...) of ALTER TOKEN ISSUER.
+var tokenIssuerSettingSpecs = systemviews.TokenIssuersSettings[Setting]{
+	JwksUrl:     Setting{Name: "jwks_url", Kind: Text, NullIsInvalidValue: true, Mutable: true, Text: checkJWKSURL},
+	Audience:    Setting{Name: "audience", Kind: Text, NullIsInvalidValue: true, Mutable: true, Text: checkAudience},
+	Subject:     Setting{Name: "subject", Kind: Text, Nullable: true, Mutable: true, Text: checkSubject, Default: Value{Null: true}},
+	Roles:       Setting{Name: "roles", Kind: StringArray, NullIsInvalidValue: true, Mutable: true, Text: checkTokenRole},
+	RoleClaim:   Setting{Name: "role_claim", Kind: Text, Nullable: true, Mutable: true, Text: checkClaimKey, Default: Value{Null: true}},
+	TenantType:  Setting{Name: "tenant_type", Kind: Text, Nullable: true, Mutable: true, Text: checkTenantTypeSyntax, Default: Value{Null: true}},
+	TenantClaim: Setting{Name: "tenant_claim", Kind: Text, Nullable: true, Mutable: true, Text: checkClaimKey, Default: Value{Null: true}},
+}
+
+// TokenIssuer is the settings schema for CREATE TOKEN ISSUER and ALTER TOKEN
+// ISSUER.
 var TokenIssuer = Schema{
 	Object: "token issuer",
 	Settings: []Setting{
-		{Name: "jwks_url", Kind: Text, Mutable: true, Text: checkJWKSURL},
-		{Name: "audience", Kind: Text, Mutable: true, Text: checkAudience},
-		{Name: "roles", Kind: StringArray, Mutable: true, Text: checkTokenRole},
-		{Name: "subject", Kind: Text, Nullable: true, Mutable: true, Text: checkSubject, Default: Value{Null: true}},
-		{Name: "role_claim", Kind: Text, Nullable: true, Mutable: true, Text: checkClaimKey, Default: Value{Null: true}},
-		{Name: "tenant_type", Kind: Text, Nullable: true, Mutable: true, Text: checkTenantTypeSyntax, Default: Value{Null: true}},
-		{Name: "tenant_claim", Kind: Text, Nullable: true, Mutable: true, Text: checkClaimKey, Default: Value{Null: true}},
+		tokenIssuerSettingSpecs.JwksUrl,
+		tokenIssuerSettingSpecs.Audience,
+		tokenIssuerSettingSpecs.Subject,
+		tokenIssuerSettingSpecs.Roles,
+		tokenIssuerSettingSpecs.RoleClaim,
+		tokenIssuerSettingSpecs.TenantType,
+		tokenIssuerSettingSpecs.TenantClaim,
 	},
 }
 
 // CheckTokenIssuer validates the settings list of CREATE TOKEN ISSUER or
-// ALTER TOKEN ISSUER. For Create, jwks_url, audience, and roles are required.
-// For Alter, at least one setting is required. NULL for a non-nullable setting
-// fails with INVALID_VALUE.
-func CheckTokenIssuer(op Op, list []*syntax.Setting) (map[string]Value, error) {
+// ALTER TOKEN ISSUER written in form. For Create, jwks_url, audience, and
+// roles are required. For Alter, at least one setting is required. NULL for a
+// non-nullable setting fails with INVALID_VALUE.
+func CheckTokenIssuer(op Op, list []*syntax.Setting, form syntax.SettingsForm) (map[string]Value, error) {
 	s := &TokenIssuer
 	if op == Alter && len(list) == 0 {
 		return nil, dberr.New(reasons.InvalidRequest, "ALTER TOKEN ISSUER requires at least one setting")
 	}
-	for _, w := range list {
-		if st := s.lookup(w.Name); st != nil && !st.Nullable && isNull(w.Value) {
-			return nil, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the setting %s of a token issuer does not take NULL", settingMsg(st.Name)))
-		}
-	}
-	values, err := s.Check(op, list)
+	values, err := s.Check(op, list, form)
 	if err != nil {
 		return nil, err
 	}
 	if op == Create {
 		for _, req := range []string{"jwks_url", "audience", "roles"} {
-			if !s.written(list, req) {
+			if !s.written(list, form, req) {
 				return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("CREATE TOKEN ISSUER has no setting %s", settingMsg(req)))
 			}
 		}

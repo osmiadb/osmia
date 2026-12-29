@@ -86,8 +86,8 @@ func schedule(name *syntax.ObjectName, c catalog.Reader) (*catalog.Schedule, cat
 	return s, ns, nsName, nil
 }
 
-// bindCreateSchedule binds CREATE SCHEDULE [IF NOT EXISTS] <schedule> WITH
-// (cron = <expression>, <setting> = <value>, ...). It reads the names of the
+// bindCreateSchedule binds CREATE SCHEDULE [IF NOT EXISTS] <schedule> SET
+// cron = <expression> [, <setting> = <value>, ...]. It reads the names of the
 // namespace and of the Schedule through Reads, so the transaction reads
 // that the name is not used. With IF NOT EXISTS, a name that an object
 // already has binds to Nothing, and the statement does not check the
@@ -100,7 +100,7 @@ func (b ddlBinder) bindCreateSchedule(s *syntax.CreateSchedule) (Statement, erro
 	if err != nil || n == nil {
 		return nothingOr(n, err, statements.CreateSchedule)
 	}
-	values, err := ddlsettings.CheckSchedule(ddlsettings.Create, s.Settings)
+	values, err := ddlsettings.CheckSchedule(ddlsettings.Create, s.Settings, s.SettingsForm)
 	if err != nil {
 		return nil, err
 	}
@@ -111,8 +111,8 @@ func (b ddlBinder) bindCreateSchedule(s *syntax.CreateSchedule) (Statement, erro
 	return &CreateSchedule{Namespace: n.ns, Name: n.name, Full: n.full, Def: def}, nil
 }
 
-// bindAlterSchedule binds ALTER SCHEDULE <schedule> SET (<setting> = <value>,
-// ...). It reads the names and the definition of the Schedule through
+// bindAlterSchedule binds ALTER SCHEDULE <schedule> SET <setting> = <value>,
+// ... It reads the names and the definition of the Schedule through
 // Reads, so the transaction reads the definition that it changes.
 func (b ddlBinder) bindAlterSchedule(s *syntax.AlterSchedule) (Statement, error) {
 	if err := b.s.out.recordSchemaPriv(authz.PrivAlter, schemaNameOf(s.Name)); err != nil {
@@ -122,7 +122,7 @@ func (b ddlBinder) bindAlterSchedule(s *syntax.AlterSchedule) (Statement, error)
 	if err != nil {
 		return nil, err
 	}
-	values, err := ddlsettings.CheckSchedule(ddlsettings.Alter, s.Settings)
+	values, err := ddlsettings.CheckSchedule(ddlsettings.Alter, s.Settings, s.SettingsForm)
 	if err != nil {
 		return nil, err
 	}
@@ -144,7 +144,7 @@ func setSchedule(def *catalog.Schedule, values map[string]ddlsettings.Value) err
 			def.Cron = v.Text
 		case "time_zone":
 			def.TimeZone = v.Text
-		case "max_size":
+		case "max_bytes":
 			def.MaxSizeBytes = v.Size
 		default:
 			if !setDelivery(&def.DeliveryPolicy, name, v) {

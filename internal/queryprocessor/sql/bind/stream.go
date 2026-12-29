@@ -405,8 +405,8 @@ func bareEvents(name *syntax.TableName, kind catalog.ObjectKind, c catalog.Reade
 }
 
 // bindCreateStream binds CREATE STREAM [IF NOT EXISTS] <stream> [(<column,
-// constraint, or link>, ...) [TENANT KEY (<column>)]] [WITH (<setting> =
-// <value>, ...)]. A statement that writes no elements makes a Stream whose
+// constraint, or link>, ...) [TENANT KEY (<column>)]] [SET <setting> =
+// <value>, ...]. A statement that writes no elements makes a Stream whose
 // events have no column and no tenant. It reads the names of the namespace
 // and of the Stream through Reads, so the transaction reads that the name is
 // not used. With IF NOT EXISTS, a name that an object already has binds to
@@ -426,7 +426,7 @@ func (b ddlBinder) bindCreateStream(s *syntax.CreateStream) (Statement, error) {
 	if def.Schema, err = b.eventSchema(&s.EventDef, n.full, catalog.KindStream); err != nil {
 		return nil, err
 	}
-	if err := setEventSettings(def, s.Settings, ddlsettings.Create); err != nil {
+	if err := setEventSettings(def, s.Settings, s.SettingsForm, ddlsettings.Create); err != nil {
 		return nil, err
 	}
 	return &CreateStream{Namespace: n.ns, Name: n.name, Full: n.full, Def: def}, nil
@@ -481,8 +481,8 @@ func nothingOr(n *newName, err error, kind statements.Kind) (Statement, error) {
 	return nil, err
 }
 
-// bindAlterStream binds ALTER STREAM <stream> SET (<setting> = <value>,
-// ...) and ALTER STREAM <stream> <action>, as bindAlterEvents does.
+// bindAlterStream binds ALTER STREAM <stream> SET <setting> = <value>,
+// ... and ALTER STREAM <stream> <action>, as bindAlterEvents does.
 func (b ddlBinder) bindAlterStream(s *syntax.AlterStream) (Statement, error) {
 	return b.bindAlterEvents(catalog.KindStream, &s.AlterEvents)
 }
@@ -498,13 +498,13 @@ func setStream(def *catalog.Stream, values map[string]ddlsettings.Value) error {
 			} else {
 				def.MaxAge = opt.Some(ids.DurationMicros(v.Interval.Micros()))
 			}
-		case "max_size":
+		case "max_bytes":
 			if v.Null {
 				def.MaxSize = opt.None[uint64]()
 			} else {
 				def.MaxSize = opt.Some(v.Size)
 			}
-		case "max_size_per_tenant":
+		case "max_bytes_per_tenant":
 			if v.Null {
 				def.MaxSizePerTenant = opt.None[uint64]()
 			} else {

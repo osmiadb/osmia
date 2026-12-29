@@ -200,6 +200,30 @@ func TestNormalizeAuditDDLRedactsInvalidSHA256AndUnparsed(t *testing.T) {
 			want:      "ALTER TOKEN ISSUER corp SET (unknown = '?', audience = LOWER('aud2'), sha256 = '?')",
 			forbidden: []string{"leaked_val", "osmia_tok_", "SECRET"},
 		},
+		{
+			name:      "create_token_parenthesless_set_redacts_invalid_sha256",
+			sql:       "create token bad set role = 'admin', sha256 = 'osmia_tok_SECRET', extra = 'leaked_extra'",
+			want:      "CREATE TOKEN bad SET role = 'admin', sha256 = '?', extra = '?'",
+			forbidden: []string{"osmia_tok_", "SECRET", "leaked_extra"},
+		},
+		{
+			name:      "alter_token_parenthesless_set_redacts_invalid_sha256",
+			sql:       "alter token bad set sha256 = 'osmia_tok_SECRET', expires_at = timestamp '2027-01-01T00:00:00Z'",
+			want:      "ALTER TOKEN bad SET sha256 = '?', expires_at = TIMESTAMP '2027-01-01T00:00:00Z'",
+			forbidden: []string{"osmia_tok_", "SECRET"},
+		},
+		{
+			name:      "create_token_issuer_parenthesless_set_redacts_unknown",
+			sql:       "create token issuer corp for 'https://auth.example.com' set jwks_url = 'https://auth.example.com/jwks', roles = array['app'], sha256 = 'osmia_tok_SECRET'",
+			want:      "CREATE TOKEN ISSUER corp FOR 'https://auth.example.com' SET jwks_url = 'https://auth.example.com/jwks', roles = ARRAY['app'], sha256 = '?'",
+			forbidden: []string{"osmia_tok_", "SECRET"},
+		},
+		{
+			name:      "alter_token_issuer_parenthesless_set_redacts_unknown",
+			sql:       "alter token issuer corp set audience = 'aud2', unknown = 'leaked_val'",
+			want:      "ALTER TOKEN ISSUER corp SET audience = 'aud2', unknown = '?'",
+			forbidden: []string{"leaked_val"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, err := Parse(tc.sql)

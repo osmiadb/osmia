@@ -2,6 +2,7 @@ package bind
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -111,5 +112,41 @@ func TestBindTokenIssuerStatements(t *testing.T) {
 	}
 	if ClassifyStatement(di) != DiskFullRejectClient {
 		t.Errorf("DropTokenIssuer DiskFullClass = %v, want DiskFullRejectClient", ClassifyStatement(di))
+	}
+}
+
+func TestBindTokenAndIssuerParentheslessSet(t *testing.T) {
+	hexSum := strings.Repeat("ab", 32)
+	stmt, _, err := bindAuthStmt(t, "CREATE TOKEN issuer SET role = 'app_server', sha256 = '"+hexSum+"', expires_at = TIMESTAMP '2027-03-31T00:00:00+09:00'")
+	if err != nil {
+		t.Fatalf("CREATE TOKEN issuer SET: %v", err)
+	}
+	ct, ok := stmt.(*CreateToken)
+	if !ok || ct.Name.String() != "issuer" || !ct.ExpiresAt.IsSome() {
+		t.Fatalf("got %#v, want CreateToken(issuer)", stmt)
+	}
+	stmt, _, err = bindAuthStmt(t, "ALTER TOKEN issuer SET expires_at = NULL")
+	if err != nil {
+		t.Fatalf("ALTER TOKEN issuer SET: %v", err)
+	}
+	at, ok := stmt.(*AlterToken)
+	if !ok || at.Name.String() != "issuer" {
+		t.Fatalf("got %#v, want AlterToken(issuer)", stmt)
+	}
+	stmt, _, err = bindAuthStmt(t, "CREATE TOKEN ISSUER set FOR 'https://auth.example.com' SET jwks_url = 'https://auth.example.com/jwks', audience = 'aud', roles = ARRAY['r']")
+	if err != nil {
+		t.Fatalf("CREATE TOKEN ISSUER set SET: %v", err)
+	}
+	ci, ok := stmt.(*CreateTokenIssuer)
+	if !ok || ci.Name.String() != "set" {
+		t.Fatalf("got %#v, want CreateTokenIssuer(set)", stmt)
+	}
+	stmt, _, err = bindAuthStmt(t, "ALTER TOKEN ISSUER set SET jwks_url = 'https://auth.example.com/jwks2'")
+	if err != nil {
+		t.Fatalf("ALTER TOKEN ISSUER set SET: %v", err)
+	}
+	ai, ok := stmt.(*AlterTokenIssuer)
+	if !ok || ai.Name.String() != "set" {
+		t.Fatalf("got %#v, want AlterTokenIssuer(set)", stmt)
 	}
 }

@@ -76,8 +76,8 @@ func queue(name *syntax.ObjectName, c catalog.Reader) (*catalog.Queue, string, e
 }
 
 // bindCreateQueue binds CREATE QUEUE [IF NOT EXISTS] <queue> [(<column,
-// constraint, or link>, ...) [TENANT KEY (<column>)]] [WITH (<setting> =
-// <value>, ...)]. It reads the names of the namespace and of the Queue
+// constraint, or link>, ...) [TENANT KEY (<column>)]] [SET <setting> =
+// <value>, ...]. It reads the names of the namespace and of the Queue
 // through Reads, so the transaction reads that the name is not used. With
 // IF NOT EXISTS, a name that an object already has binds to Nothing, and the
 // statement does not check its definition.
@@ -96,7 +96,7 @@ func (b ddlBinder) bindCreateQueue(s *syntax.CreateQueue) (Statement, error) {
 	if def.Schema, err = b.eventSchema(&s.EventDef, n.full, catalog.KindQueue); err != nil {
 		return nil, err
 	}
-	if err := setEventSettings(def, s.Settings, ddlsettings.Create); err != nil {
+	if err := setEventSettings(def, s.Settings, s.SettingsForm, ddlsettings.Create); err != nil {
 		return nil, err
 	}
 	return &CreateQueue{Namespace: n.ns, Name: n.name, Full: n.full, Def: def}, nil
@@ -108,13 +108,13 @@ func (b ddlBinder) bindCreateQueue(s *syntax.CreateQueue) (Statement, error) {
 func setQueue(def *catalog.Queue, values map[string]ddlsettings.Value) error {
 	for name, v := range values {
 		switch name {
-		case "max_size":
+		case "max_bytes":
 			if v.Null {
 				def.MaxSize = opt.None[uint64]()
 			} else {
 				def.MaxSize = opt.Some(v.Size)
 			}
-		case "max_size_per_tenant":
+		case "max_bytes_per_tenant":
 			if v.Null {
 				def.MaxSizePerTenant = opt.None[uint64]()
 			} else {
@@ -129,7 +129,7 @@ func setQueue(def *catalog.Queue, values map[string]ddlsettings.Value) error {
 	return ddlsettings.CheckRetryDelays(def.RetryDelayMin, def.RetryDelayMax)
 }
 
-// bindAlterQueue binds ALTER QUEUE <queue> SET (<setting> = <value>, ...)
+// bindAlterQueue binds ALTER QUEUE <queue> SET <setting> = <value>, ...
 // and ALTER QUEUE <queue> <action>, as bindAlterEvents does.
 func (b ddlBinder) bindAlterQueue(s *syntax.AlterQueue) (Statement, error) {
 	return b.bindAlterEvents(catalog.KindQueue, &s.AlterEvents)

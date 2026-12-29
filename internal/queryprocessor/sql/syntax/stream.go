@@ -6,8 +6,8 @@ import (
 )
 
 // Setting is <name> = <value> in the settings of a DDL statement, such as
-// max_age = '7 days'. The parser keeps the value as an expression: the
-// checker of the settings decides which values a setting takes.
+// max_age = 7d. The parser keeps the value as an expression: the checker of
+// the settings decides which values a setting takes.
 type Setting struct {
 	Name  *Ident
 	Value Expr
@@ -19,16 +19,17 @@ type Setting struct {
 
 // EventDef is the definition of the events of a CREATE STREAM or a CREATE
 // QUEUE: the elements in (...), TENANT KEY (<column>) after them, and the
-// settings of WITH (...). The parser takes the elements that a table has,
-// so that the binder refuses those that the events do not have with their
-// reason.
+// settings of SET <name> = <expr>, .... The parser takes the elements that a
+// table has, so that the binder refuses those that the events do not have with
+// their reason.
 type EventDef struct {
 	SchemaElements
 	// TenantKey is the column of TENANT KEY (<column>) after the elements,
 	// or nil.
 	TenantKey *Ident
-	// Settings is nil when the statement writes no WITH (...).
-	Settings []*Setting
+	// Settings is nil when the statement writes no settings clause.
+	Settings     []*Setting
+	SettingsForm SettingsForm
 }
 
 // CreateStream is CREATE STREAM.
@@ -48,20 +49,24 @@ type CreateQueue struct {
 }
 
 // AlterEvents is the part of ALTER STREAM and ALTER QUEUE after ALTER:
-// SET (...), or an action of the form of an action of ALTER TABLE.
+// SET <name> = <expr>, ..., or an action of the form of an action of ALTER
+// TABLE.
 type AlterEvents struct {
-	At       int
-	Name     *ObjectName
-	Settings []*Setting
+	At           int
+	Name         *ObjectName
+	Settings     []*Setting
+	SettingsForm SettingsForm
 	// Alter holds a column, constraint, rename, or other action of the
 	// form of an action of ALTER TABLE when Settings is nil.
 	Alter *SchemaAlteration
 }
 
-// AlterStream is ALTER STREAM ... SET (...) or ALTER STREAM ... <action>.
+// AlterStream is ALTER STREAM ... SET <name> = <expr>, ... or ALTER STREAM
+// ... <action>.
 type AlterStream struct{ AlterEvents }
 
-// AlterQueue is ALTER QUEUE ... SET (...) or ALTER QUEUE ... <action>.
+// AlterQueue is ALTER QUEUE ... SET <name> = <expr>, ... or ALTER QUEUE ...
+// <action>.
 type AlterQueue struct{ AlterEvents }
 
 // DropStream is DROP STREAM.
@@ -223,8 +228,7 @@ func (*Emit) Kind() statements.Kind { return statements.Emit }
 func (*Cancel) Kind() statements.Kind { return statements.Cancel }
 
 // createStream parses CREATE STREAM [IF NOT EXISTS] <stream> [(<column,
-// constraint, or link>, ...) [TENANT KEY (<column>)]] [WITH (<setting>,
-// ...)].
+// constraint, or link>, ...) [TENANT KEY (<column>)]] [SET <setting>, ...].
 func (p *parser) createStream() *CreateStream {
 	c := &CreateStream{At: p.advance().pos}
 	p.expectKeyword("STREAM")
@@ -235,8 +239,7 @@ func (p *parser) createStream() *CreateStream {
 }
 
 // createQueue parses CREATE QUEUE [IF NOT EXISTS] <queue> [(<column,
-// constraint, or link>, ...) [TENANT KEY (<column>)]] [WITH (<setting>,
-// ...)].
+// constraint, or link>, ...) [TENANT KEY (<column>)]] [SET <setting>, ...].
 func (p *parser) createQueue() *CreateQueue {
 	c := &CreateQueue{At: p.advance().pos}
 	p.expectKeyword("QUEUE")
@@ -258,41 +261,42 @@ func (p *parser) ifNotExists() bool {
 	return true
 }
 
-// eventDef parses [(<element>, ...) [TENANT KEY (<column>)]] [WITH
-// (<setting>, ...)] into d. The elements are the elements of a table, and
-// TENANT KEY is the only scope: SHARED is no part of the statement.
+// eventDef parses [(<element>, ...) [TENANT KEY (<column>)]] [SET <setting>,
+// ...] into d. The elements are the elements of a table, and TENANT KEY is
+// the only scope: SHARED is no part of the statement.
 func (p *parser) eventDef(d *EventDef) {
 	if p.peek().kind == tLParen {
 		p.tableElements(&d.SchemaElements)
 		_, _, d.TenantKey = p.parseTrailingScope(false)
 	}
-	if p.acceptKeyword("WITH") {
-		d.Settings = p.settings()
-	}
+	d.Settings, d.SettingsForm = p.parseOptionalCreateSettings()
 }
 
-// alterStream parses ALTER STREAM <stream> SET (<setting>, ...) or
+// alterStream parses ALTER STREAM <stream> SET <setting>, ... or
 // ALTER STREAM <stream> <action>.
 func (p *parser) alterStream() *AlterStream {
 	return &AlterStream{p.alterEvents("STREAM", "the name of a stream")}
 }
 
-// alterQueue parses ALTER QUEUE <queue> SET (<setting>, ...) or ALTER QUEUE
+// alterQueue parses ALTER QUEUE <queue> SET <setting>, ... or ALTER QUEUE
 // <queue> <action>.
 func (p *parser) alterQueue() *AlterQueue {
 	return &AlterQueue{p.alterEvents("QUEUE", "the name of a queue")}
 }
 
-// alterEvents parses ALTER <object> <name> SET (<setting>, ...) or ALTER
+// alterEvents parses ALTER <object> <name> SET <setting>, ... or ALTER
 // <object> <name> <action>, where object is the keyword of the kind of the
 // object and want names its name in an error.
 func (p *parser) alterEvents(object, want dberr.ConstMsg) AlterEvents {
 	a := AlterEvents{At: p.advance().pos}
 	p.expectKeyword(object)
 	a.Name = p.objectName(want)
-	if isWord(p.peek(), "SET") && !isWord(p.peekAt(1), "TTL") {
-		p.expectKeyword("SET")
-		a.Settings = p.settings()
+	if p.tryLegacyAlterSettings(&a) {
+		return a
+	}
+	if isWord(p.peek(), "SET") && !p.isLegacyAlterSetTTL() {
+		a.Settings = p.parseSettingsClause()
+		a.SettingsForm = SettingsClauseSet
 		return a
 	}
 	act := &SchemaAlteration{}
@@ -331,15 +335,52 @@ func (p *parser) ifExists() bool {
 	return true
 }
 
-// settings parses '(' <name> = <expression>, ... ')' with at least one
-// setting.
-func (p *parser) settings() []*Setting {
-	p.expect(tLParen)
+// parseOptionalCreateSettings parses an optional trailing settings clause on a
+// CREATE statement.
+func (p *parser) parseOptionalCreateSettings() ([]*Setting, SettingsForm) {
+	if isWord(p.peek(), "SET") {
+		return p.parseSettingsClause(), SettingsClauseSet
+	}
+	if list, form, ok := p.tryLegacyCreateSettings(); ok {
+		return list, form
+	}
+	return nil, SettingsClauseNone
+}
+
+// parseRequiredCreateSettings parses a required trailing settings clause on a
+// CREATE statement.
+func (p *parser) parseRequiredCreateSettings() ([]*Setting, SettingsForm) {
+	if isWord(p.peek(), "SET") {
+		return p.parseSettingsClause(), SettingsClauseSet
+	}
+	if list, form, ok := p.tryLegacyCreateSettings(); ok {
+		return list, form
+	}
+	p.unexpected("SET")
+	return nil, SettingsClauseNone
+}
+
+// parseAlterSettings parses the settings clause of an ALTER statement.
+func (p *parser) parseAlterSettings() ([]*Setting, SettingsForm) {
+	if isWord(p.peek(), "SET") && p.peekAt(1).kind == tLParen {
+		return p.parseLegacyAlterSettings()
+	}
+	return p.parseSettingsClause(), SettingsClauseSet
+}
+
+// parseSettingsClause parses SET <name> = <expression> [, <name> = <expression>]*
+// without parentheses. It requires at least one setting and rejects unquoted
+// DEFAULT immediately after '=' with SQL_SYNTAX.
+func (p *parser) parseSettingsClause() []*Setting {
+	p.expectKeyword("SET")
 	p.enter()
 	var list []*Setting
 	for {
 		name := p.ident("the name of a setting")
 		p.expect(tEq)
+		if isWord(p.peek(), "DEFAULT") {
+			fail(p.peek().pos, "SET requires an explicit value or NULL, not DEFAULT")
+		}
 		start := p.peek().pos
 		val := p.expr()
 		list = append(list, &Setting{Name: name, Value: val, valueStart: start, valueEnd: p.last})
@@ -349,8 +390,54 @@ func (p *parser) settings() []*Setting {
 		p.advance()
 	}
 	p.leave()
-	p.expect(tRParen)
 	return list
+}
+
+func matchesSettingName(id *Ident, wantLower string) bool {
+	if id == nil {
+		return false
+	}
+	if id.Name == wantLower {
+		return true
+	}
+	if id.Quoted || len(id.Name) != len(wantLower) {
+		return false
+	}
+	for i := range len(wantLower) {
+		c := id.Name[i]
+		if 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != wantLower[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func lowerCreateTableTTL(p *parser, c *CreateTable) {
+	for _, s := range c.Settings {
+		if matchesSettingName(s.Name, "ttl") {
+			c.InTupleTTLs = append(c.InTupleTTLs, TTLClause{
+				Expr: s.Value,
+				Text: p.lex.src[s.valueStart:s.valueEnd],
+			})
+		}
+	}
+}
+
+func lowerAlterTableTTL(p *parser, a *AlterTable) {
+	if len(a.Settings) != 1 || !matchesSettingName(a.Settings[0].Name, "ttl") {
+		return
+	}
+	s := a.Settings[0]
+	if lit, ok := s.Value.(*Literal); ok && lit.Kind == LiteralNull {
+		a.Action = AlterDropTTL
+		return
+	}
+	a.Action = AlterSetTTL
+	a.TTL = s.Value
+	a.TTLText = p.lex.src[s.valueStart:s.valueEnd]
 }
 
 // truncateStream parses TRUNCATE STREAM <stream>.

@@ -185,7 +185,7 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 		// Session 1: emit 4 events:
 		//  - e1: delivered and left inflight across restart
 		//  - e2: delivered and TERMed -> DLQ (will expire by dead_letter_max_age)
-		//  - Consumer c2 (size-bounded DLQ): 2 TERMed events, then ALTER CONSUMER shrinks dead_letter_max_size before restart.
+		//  - Consumer c2 (size-bounded DLQ): 2 TERMed events, then ALTER CONSUMER shrinks dead_letter_max_bytes before restart.
 		var cid1, cid2 ids.ObjectID
 		func() {
 			n1, lead1, codes1, _ := openMemNode(t, mem)
@@ -261,7 +261,7 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 				}
 			}
 
-			// Shrink c2 dead_letter_max_size so 1 of its 2 DLQ items (~1.4 MiB) must be evicted on cold restart.
+			// Shrink c2 dead_letter_max_bytes so 1 of its 2 DLQ items (~1.4 MiB) must be evicted on cold restart.
 			execSQLTenant(t, lead1, "", "ALTER CONSUMER c2 SET dead_letter_max_bytes = 1MiB")
 
 			closed1 = true
@@ -295,7 +295,7 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 		}
 
 		// Run transitions once: this must load inflight deadlines (Loaded, and a NextDue)
-		// and enforce c2's dead_letter_max_size immediately.
+		// and enforce c2's dead_letter_max_bytes immediately.
 		if err := n2.AdvanceTransitions(t.Context(), clock.Real{}.Now()); err != nil {
 			t.Fatal(err)
 		}

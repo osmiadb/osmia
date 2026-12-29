@@ -47,7 +47,7 @@ func createQueue(t *testing.T, n *Node, name string, q catalog.Queue) catalog.Ob
 	return q.ID
 }
 
-// testQueueDef returns a global Queue with a max_size of 1 MiB.
+// testQueueDef returns a global Queue with a max_bytes of 1 MiB.
 func testQueueDef() catalog.Queue {
 	return catalog.Queue{
 		Schema:         withPayload(catalog.EventSchema{}),
@@ -100,7 +100,7 @@ func keysOf(t *testing.T, n *Node, span keyspace.Span) int {
 
 // A worker subscribes to a Queue by its name and gets its events, which go
 // straight to the Queue and to no visible index of a Stream. Its ACK takes
-// the event out of the Queue at once: its bytes leave the max_size of the
+// the event out of the Queue at once: its bytes leave the max_bytes of the
 // Queue, so an EMIT that did not fit fits after it.
 func TestAWorkerOfAQueueGetsItsEventsAndAnACKFreesItsRoom(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -111,7 +111,7 @@ func TestAWorkerOfAQueueGetsItsEventsAndAnACKFreesItsRoom(t *testing.T) {
 			t.Fatal(err)
 		}
 		if err := emitQueue(t, n, q, 2, 700<<10); reasonOf(err) != reasons.BufferFull {
-			t.Fatalf("an EMIT over the max_size of the queue = %v, want BUFFER_FULL", err)
+			t.Fatalf("an EMIT over the max_bytes of the queue = %v, want BUFFER_FULL", err)
 		}
 		if got := keysOf(t, n, streamkey.StreamEventGroupSpan(q.ID)); got != 1 {
 			t.Fatalf("the Stream of the queue has %d keys, want the counts of the events alone", got)

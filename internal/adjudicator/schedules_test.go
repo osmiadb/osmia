@@ -17,7 +17,7 @@ import (
 var scheduleStart = time.Date(2026, time.December, 1, 9, 0, 0, 0, time.UTC)
 
 // testSchedule returns the Schedule id whose cron expression is expr in
-// UTC, with the anchor scheduleStart and the max_size of maxSize bytes.
+// UTC, with the anchor scheduleStart and the max_bytes of maxSize bytes.
 func testSchedule(t *testing.T, id uint64, expr string, maxSize uint64) Consumer {
 	t.Helper()
 	rule, err := cron.Parse(expr, "UTC")

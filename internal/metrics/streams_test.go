@@ -14,7 +14,7 @@ import (
 // TestTheMetricsOfTheBuffersReadTheStreamsAndTheQueues reads the metrics of
 // the Streams and the Queues. Before the server observes them, they have no
 // series. After it, each Stream and each Queue has a series of each metric
-// with its object_type, except one with no max_size, which has no series of
+// with its object_type, except one with no max_bytes, which has no series of
 // osmia_buffer_max_size_bytes. When they cannot give their numbers,
 // /metrics answers 500.
 func TestTheMetricsOfTheBuffersReadTheStreamsAndTheQueues(t *testing.T) {

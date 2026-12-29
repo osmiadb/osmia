@@ -109,7 +109,7 @@ func TestAScheduleFiresWhenTheFrozenClockReachesItsTime(t *testing.T) {
 }
 
 // fillTicks adds ticks of TRIGGER SCHEDULE to the Schedule name until its
-// ticks that are not settled fill its max_size of 1 MiB.
+// ticks that are not settled fill its max_bytes of 1 MiB.
 func fillTicks(t *testing.T, n *Node, name string) {
 	t.Helper()
 	const batch, total = 1024, 1 << 20 / 64
@@ -118,7 +118,7 @@ func fillTicks(t *testing.T, n *Node, name string) {
 	}
 }
 
-// While the ticks of a Schedule fill its max_size, its firing waits with
+// While the ticks of a Schedule fill its max_bytes, its firing waits with
 // 'BUFFER_FULL' and the next scheduled time in the past, and adds no tick. A
 // PAUSE while the firing waits counts the times that passed as 'MISSED',
 // and ends the wait. After a RESUME, the firing waits again, and the ACK of
@@ -255,7 +255,7 @@ func TestANewLeaderFiresATimeThatTheOldLeaderLostOnce(t *testing.T) {
 // An ALTER SCHEDULE that changes the cron expression of a firing that waits
 // counts the times of the old rule that passed as 'MISSED', ends the wait,
 // and moves the anchor to its commit: the next scheduled time is the first
-// one of the new rule after it. An ALTER SCHEDULE that raises max_size
+// one of the new rule after it. An ALTER SCHEDULE that raises max_bytes
 // wakes the firing that waits on a frozen clock, which adds one tick for
 // the latest time.
 func TestAlterScheduleCountsTheOldRuleAndMakesRoom(t *testing.T) {

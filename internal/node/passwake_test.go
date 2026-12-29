@@ -197,7 +197,7 @@ func TestAWokenPassReadsTheEntryThatWokeIt(t *testing.T) {
 }
 
 // A move to the DLQ that stops at the most changes of an entry, with its
-// tenant above dead_letter_max_size_per_tenant, wakes the pass, which
+// tenant above dead_letter_max_bytes_per_tenant, wakes the pass, which
 // deletes the rest of the oldest events of the tenant. The DLQ holds 1005
 // small events of the tenant within the limit, and a large event then needs
 // the delete of all of them.

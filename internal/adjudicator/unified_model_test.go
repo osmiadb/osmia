@@ -417,7 +417,7 @@ func (m *unifiedAdjModel) verifyD1(cid uint64, now int64) {
 	if uint64(len(mc.inflight)) >= m.a.streams.cons.maxShardInflight {
 		return
 	}
-	// Check for any due retry (redeliveries bypass max_inflight caps).
+	// Check for any due retry (redeliveries bypass max_delivering caps).
 	for _, rt := range mc.retry {
 		if rt.nextRetry <= now {
 			m.t.Fatalf("D-1 violation: consumer %d returned More=false with due retry event %x (nextRetry=%d <= now=%d)", cid, rt.ev.eventID, rt.nextRetry, now)

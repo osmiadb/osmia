@@ -57,9 +57,9 @@ func (e *consumerEnv) queueBytes(t *testing.T, c Consumer) (uint64, int) {
 
 // The events of a Queue go straight to its delivery state, and to no index
 // of the visible events of a Stream. An ACK takes an event out of the Queue
-// at once: its bytes leave the max_size, and its position is deleted. A
-// move to the DLQ takes its bytes out of the max_size too, and the DLQ holds
-// its position. A REDRIVE counts the events in the max_size again, and
+// at once: its bytes leave the max_bytes, and its position is deleted. A
+// move to the DLQ takes its bytes out of the max_bytes too, and the DLQ holds
+// its position. A REDRIVE counts the events in the max_bytes again, and
 // fails with BUFFER_FULL, naming the Queue, when they have no room. Each
 // event counts 64 bytes, the least size of an event.
 func TestAQueueFreesItsRoomAtAnACKAndAtTheDLQ(t *testing.T) {
@@ -68,7 +68,7 @@ func TestAQueueFreesItsRoomAtAnACKAndAtTheDLQ(t *testing.T) {
 	e := newConsumerEnv(newTestSet().add(c))
 	e.mustCommit(t, e.queueEvent(c, ""), e.queueEvent(c, ""), e.queueEvent(c, ""))
 	if _, err := e.commitOps(t, e.queueEvent(c, "")); !hasReason(err, reasons.BufferFull) {
-		t.Fatalf("an EMIT over the max_size of the queue = %v, want BUFFER_FULL", err)
+		t.Fatalf("an EMIT over the max_bytes of the queue = %v, want BUFFER_FULL", err)
 	}
 	if bytes, visible := e.queueBytes(t, c); bytes != 192 || visible != 0 {
 		t.Fatalf("the queue has %d bytes and %d visible keys, want 192 bytes and none", bytes, visible)
@@ -91,7 +91,7 @@ func TestAQueueFreesItsRoomAtAnACKAndAtTheDLQ(t *testing.T) {
 	_, err := e.commitOps(t, e.redriveOf(t, c, ds[1]))
 	var de *dberr.Error
 	if !hasReason(err, reasons.BufferFull) || !errors.As(err, &de) {
-		t.Fatalf("a REDRIVE over the max_size of the queue = %v, want BUFFER_FULL", err)
+		t.Fatalf("a REDRIVE over the max_bytes of the queue = %v, want BUFFER_FULL", err)
 	}
 	if e.checkConsumer(t, c).meta.ShardDLQCount != 1 {
 		t.Fatal("the REDRIVE that failed changed the DLQ")
@@ -122,7 +122,7 @@ func TestASeekOfAQueueFails(t *testing.T) {
 }
 
 // A REDRIVE of a Queue with TENANT KEY fails with TENANT_QUOTA_EXCEEDED
-// when the tenant has no room for its events in max_size_per_tenant.
+// when the tenant has no room for its events in max_bytes_per_tenant.
 func TestARedriveOfAQueueChecksTheRoomOfTheTenant(t *testing.T) {
 	c := testQueue(5, commitrequest.StreamLimits{MaxSizePerTenant: opt.Some[uint64](128)})
 	e := newConsumerEnv(newTestSet().add(c))
@@ -131,14 +131,14 @@ func TestARedriveOfAQueueChecksTheRoomOfTheTenant(t *testing.T) {
 	e.settleAll(t, c, commitrequest.SettleTerm, ds...)
 	e.mustCommit(t, e.queueEvent(c, "a"))
 	if _, err := e.commitOps(t, e.redriveOf(t, c, ds...)); !hasReason(err, reasons.TenantQuotaExceeded) {
-		t.Fatalf("a REDRIVE over the max_size_per_tenant of the queue = %v, want TENANT_QUOTA_EXCEEDED", err)
+		t.Fatalf("a REDRIVE over the max_bytes_per_tenant of the queue = %v, want TENANT_QUOTA_EXCEEDED", err)
 	}
 	e.checkConsumer(t, c)
 }
 
 // A DEFER makes the event wait for the delay of the DEFER, in process: it
 // keeps its place, its deliveries, and the ordering key, and counts in
-// max_inflight_per_tenant, but not in the limit of the shard. Its next
+// max_delivering_per_tenant, but not in the limit of the shard. Its next
 // delivery does not count in its deliveries. A DEFER at max_defer moves the
 // event to the DLQ with the reason MAX_DEFER, and does not count one more
 // DEFER.

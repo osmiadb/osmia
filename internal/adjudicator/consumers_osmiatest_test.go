@@ -77,7 +77,7 @@ func TestTheSchedulerOverItsBudgetWalksTheTenantsInTurn(t *testing.T) {
 }
 
 // The defect cap_blocks_redelivery makes a redelivery count against
-// max_inflight_per_tenant, so a NAK at the limit never comes again: the test
+// max_delivering_per_tenant, so a NAK at the limit never comes again: the test
 // of the redeliveries finds it.
 func TestTheDefectCapBlocksRedeliveryHoldsBackARedelivery(t *testing.T) {
 	testport.SetDefect("cap_blocks_redelivery", true)
@@ -504,7 +504,7 @@ func TestAWalkingSchedulerKeepsTheScanCursorAcrossWrapAround(t *testing.T) {
 
 // Randomized model-based checks over immediate and scheduled EMITs, deliveries,
 // ACK, NAK (delay 0, explicit delay, and jittered backoff), TERM, TRUNCATE,
-// ALTER max_inflight_per_tenant, and clock advances verify (I1), (I2), (I3),
+// ALTER max_delivering_per_tenant, and clock advances verify (I1), (I2), (I3),
 // round-robin fairness (diff <= 1), (visible_at, seq) order across pending
 // events and due redeliveries, and both in-process caps (including reaching
 // the shard limit) in walking mode and under the normal 16 MiB bound. The

@@ -947,7 +947,7 @@ func TestTheTenantsOfAShardTakeTurns(t *testing.T) {
 	e.checkConsumer(t, c)
 }
 
-// A redelivery is not held back by max_inflight_per_tenant: the event
+// A redelivery is not held back by max_delivering_per_tenant: the event
 // already counts among the events in process of its tenant.
 func TestARedeliveryIsNotHeldBackByTheLimitsOfTheEventsInProcess(t *testing.T) {
 	c := testConsumer(10, 1)
@@ -956,7 +956,7 @@ func TestARedeliveryIsNotHeldBackByTheLimitsOfTheEventsInProcess(t *testing.T) {
 	e.mustCommit(t, e.event(1, "a", ""), e.event(1, "a", ""))
 	first := e.deliver(t, c, 5)
 	if len(first) != 1 {
-		t.Fatalf("the first deliveries are %d, want 1 at max_inflight_per_tenant 1", len(first))
+		t.Fatalf("the first deliveries are %d, want 1 at max_delivering_per_tenant 1", len(first))
 	}
 	if err := e.settle(t, c, first[0], commitrequest.SettleNak, 0, true); err != nil {
 		t.Fatal(err)
@@ -1108,7 +1108,7 @@ func TestMaxAgeDeletesTheStateOfTheConsumersOutsideTheDLQ(t *testing.T) {
 }
 
 // The DLQ keeps its events up to dead_letter_max_age and
-// dead_letter_max_size on the shard: an older or an excess event leaves it,
+// dead_letter_max_bytes on the shard: an older or an excess event leaves it,
 // from the oldest across the tenants, and the position of an event that the
 // Stream no longer holds is deleted: an event of a Queue leaves the Queue
 // when it moves to the DLQ. The answer of a ConsumerExpire gives the time at
@@ -1165,7 +1165,7 @@ func TestTheLimitsOfTheDLQDeleteItsOldestEvents(t *testing.T) {
 	e.run(t, commitrequest.ConsumerExpire{Stream: 1, Consumer: c.ID})
 	st = e.checkConsumer(t, c)
 	if st.meta.ShardDLQCount != 1 || st.meta.DLQDroppedCount != 3 {
-		t.Fatalf("after a smaller dead_letter_max_size the counts are %+v, want 1 left", st.meta)
+		t.Fatalf("after a smaller dead_letter_max_bytes the counts are %+v, want 1 left", st.meta)
 	}
 }
 
@@ -2221,7 +2221,7 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]i
 			c.MaxInflightPerTenant, c.MaxInflight = limit, limit
 			m.maxTenantCapSeen = max(m.maxTenantCapSeen, c.MaxInflight)
 			e.alter(t, c)
-			m.reached["ALTER of max_inflight_per_tenant"]++
+			m.reached["ALTER of max_delivering_per_tenant"]++
 		}
 		m.pruneWaiting(t, step, c, e.clk.now.UnixMicro())
 		checkSchedulerBudget(t, &e.a.streams.cons)
@@ -2276,7 +2276,7 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]i
 }
 
 // Random sequences of immediate and scheduled EMITs, deliveries, ACK, NAK,
-// TERM, TRUNCATE, ALTER max_inflight_per_tenant, and clock advances under the
+// TERM, TRUNCATE, ALTER max_delivering_per_tenant, and clock advances under the
 // normal scheduler budget and at the shard in-process limit obey invariants
 // (I1), (I2), and (I3), round-robin fairness (diff <= 1), (visible_at, seq)
 // delivery order across pending events and due redeliveries, and both caps.
@@ -2303,7 +2303,7 @@ var schedModelKinds = []string{
 	"ACK", "TERM", "NAK at max_deliver", "NAK with no delay", "NAK with a delay", "NAK with backoff",
 	"settlement of an expired delivery", "clock advance", "ConsumerExpire", "expiry step",
 	"expiry to a redelivery", "expiry to the DLQ", "TRUNCATE", "truncation of an event",
-	"ALTER of max_inflight_per_tenant", "shard at its limit", "tenant at its limit",
+	"ALTER of max_delivering_per_tenant", "shard at its limit", "tenant at its limit",
 	"ordering key held", "scan cursor inside a tenant",
 }
 
@@ -2527,7 +2527,7 @@ func TestADeletionFromTheDLQDeletesThePositionsThatNothingHolds(t *testing.T) {
 }
 
 // An event that an earlier operation of the same request removed from the
-// DLQ, as dead_letter_max_size does after a TERM, is not in the DLQ for a
+// DLQ, as dead_letter_max_bytes does after a TERM, is not in the DLQ for a
 // REDRIVE or a deletion after it, which skip it.
 func TestARedriveSkipsAnEventThatTheRequestRemovedFromTheDLQ(t *testing.T) {
 	c := testConsumer(10, 1)

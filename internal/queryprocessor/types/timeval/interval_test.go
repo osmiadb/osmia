@@ -20,23 +20,23 @@ func TestFormatInterval(t *testing.T) {
 		micros int64
 		want   string
 	}{
-		{0, "0 seconds"},
-		{day + 2*hour + 30*second, "1 day 2 hours 30 seconds"},
-		{1500 * ms, "1.5 seconds"},
-		{-90 * minute, "-1 hour -30 minutes"},
-		{30 * minute, "30 minutes"},
-		{-day, "-1 day"},
-		{second, "1 second"},
-		{2 * second, "2 seconds"},
-		{us, "0.000001 seconds"},
-		{-us, "-0.000001 seconds"},
-		{500 * ms, "0.5 seconds"},
-		{second + us, "1.000001 seconds"},
-		{2*day + hour + minute + second, "2 days 1 hour 1 minute 1 second"},
-		{day + 120*ms, "1 day 0.12 seconds"},
-		{MaxIntervalMicros, "3652500 days"},
-		{-MaxIntervalMicros, "-3652500 days"},
-		{MaxIntervalMicros - us, "3652499 days 23 hours 59 minutes 59.999999 seconds"},
+		{0, "0s"},
+		{day + 2*hour + 30*second, "1d2h30s"},
+		{1500 * ms, "1s500ms"},
+		{-90 * minute, "-1h30m"},
+		{30 * minute, "30m"},
+		{-day, "-1d"},
+		{second, "1s"},
+		{2 * second, "2s"},
+		{us, "1us"},
+		{-us, "-1us"},
+		{500 * ms, "500ms"},
+		{second + us, "1s1us"},
+		{2*day + hour + minute + second, "2d1h1m1s"},
+		{day + 120*ms, "1d120ms"},
+		{MaxIntervalMicros, "3652500d"},
+		{-MaxIntervalMicros, "-3652500d"},
+		{MaxIntervalMicros - us, "3652499d23h59m59s999ms999us"},
 	}
 	for _, tt := range tests {
 		if got := mustInterval(t, tt.micros).Format(); got != tt.want {
@@ -191,5 +191,119 @@ func TestFormatThenParseInterval(t *testing.T) {
 		if got, err := ParseInterval(text); err != nil || got.Micros() != v {
 			t.Errorf("ParseInterval(%q) = %d, %v, want %d", text, got.Micros(), err, v)
 		}
+		if got, err := ParseUnitInterval(text); err != nil || got.Micros() != v {
+			t.Errorf("ParseUnitInterval(%q) = %d, %v, want %d", text, got.Micros(), err, v)
+		}
+	}
+}
+
+func TestScanUnitInterval(t *testing.T) {
+	tests := []struct {
+		in      string
+		wantEnd int
+		wantOK  bool
+	}{
+		{"0s", 2, true},
+		{"100us", 5, true},
+		{"500ms", 5, true},
+		{"30s", 3, true},
+		{"1h30m", 5, true},
+		{"14d", 3, true},
+		{"1.5s", 4, true},
+		{"1m0.5s", 6, true},
+		{"1d2h3m4s5ms6us", 14, true},
+		{"0.1us", 5, true},
+		{"315576000001s", 13, true},
+		{"1h+2m", 2, true},
+		{"1.5h30m", 4, true},
+		{"1h2h", 0, false},
+		{"30m1h", 0, false},
+		{"30S", 0, false},
+		{"14D", 0, false},
+		{".5s", 0, false},
+		{"1.s", 0, false},
+		{"1e3s", 0, false},
+		{"1us1ms", 0, false},
+		{"1msx", 0, false},
+		{"1h30", 0, false},
+		{"-1h", 0, false},
+		{"", 0, false},
+	}
+	for _, tt := range tests {
+		end, ok := ScanUnitInterval(tt.in)
+		if end != tt.wantEnd || ok != tt.wantOK {
+			t.Errorf("ScanUnitInterval(%q) = (%d, %v), want (%d, %v)", tt.in, end, ok, tt.wantEnd, tt.wantOK)
+		}
+	}
+}
+
+func TestParseUnitIntervalAndFallback(t *testing.T) {
+	tests := []struct {
+		text       string
+		want       int64
+		wantReason string
+	}{
+		{"0s", 0, ""},
+		{"-0s", 0, ""},
+		{"100us", 100 * us, ""},
+		{"500ms", 500 * ms, ""},
+		{"30s", 30 * second, ""},
+		{"1h30m", 90 * minute, ""},
+		{"14d", 14 * day, ""},
+		{"1.5s", 1500 * ms, ""},
+		{"1m0.5s", minute + 500*ms, ""},
+		{"-1h30m", -90 * minute, ""},
+		{"1d2h3m4s5ms6us", day + 2*hour + 3*minute + 4*second + 5*ms + 6*us, ""},
+		{"315576000000s", MaxIntervalMicros, ""},
+		{"-315576000000s", -MaxIntervalMicros, ""},
+		{"315576000001s", 0, "VALUE_OUT_OF_RANGE"},
+		{"-315576000001s", 0, "VALUE_OUT_OF_RANGE"},
+		{"3652500d1us", 0, "VALUE_OUT_OF_RANGE"},
+		{"-3652500d1us", 0, "VALUE_OUT_OF_RANGE"},
+		{"99999999999999999999s", 0, "VALUE_OUT_OF_RANGE"},
+		{"0.1us", 0, "INVALID_VALUE"},
+		{"-0.1us", 0, "INVALID_VALUE"},
+		{"0.0000001s", 0, "INVALID_VALUE"},
+		{"315576000001s0.1us", 0, "INVALID_VALUE"},
+		{"1h2h", 0, "INVALID_VALUE"},
+		{"30m1h", 0, "INVALID_VALUE"},
+		{"30S", 0, "INVALID_VALUE"},
+		{"14D", 0, "INVALID_VALUE"},
+		{"1.5h30m", 0, "INVALID_VALUE"},
+		{".5s", 0, "INVALID_VALUE"},
+		{"1.s", 0, "INVALID_VALUE"},
+		{"1e3s", 0, "INVALID_VALUE"},
+		{" 30s", 0, "INVALID_VALUE"},
+		{"30s ", 0, "INVALID_VALUE"},
+		{"--30s", 0, "INVALID_VALUE"},
+		{"+30s", 0, "INVALID_VALUE"},
+		{"30 minutes", 0, "INVALID_VALUE"},
+		{"", 0, "INVALID_VALUE"},
+	}
+	for _, tt := range tests {
+		got, err := ParseUnitInterval(tt.text)
+		if reason(err) != tt.wantReason || tt.wantReason == "" && got.Micros() != tt.want {
+			t.Errorf("ParseUnitInterval(%q) = (%d, %v), want (%d, %q)", tt.text, got.Micros(), err, tt.want, tt.wantReason)
+		}
+	}
+
+	// ParseInterval returns unit-grammar errors directly instead of falling back
+	// to the legacy word-form error.
+	for _, tc := range []struct {
+		text       string
+		wantReason string
+	}{
+		{"315576000001s", "VALUE_OUT_OF_RANGE"},
+		{"-315576000001s", "VALUE_OUT_OF_RANGE"},
+		{"0.1us", "INVALID_VALUE"},
+		{"0.0000001s", "INVALID_VALUE"},
+	} {
+		if _, err := ParseInterval(tc.text); reason(err) != tc.wantReason {
+			t.Errorf("ParseInterval(%q) reason = %q, want %q (err=%v)", tc.text, reason(err), tc.wantReason, err)
+		}
+	}
+	// ParseInterval still parses legacy word-form intervals.
+	if got, err := ParseInterval("1 day 2 hours"); err != nil || got.Micros() != day+2*hour {
+		t.Errorf("ParseInterval(legacy) = (%d, %v), want %d", got.Micros(), err, day+2*hour)
 	}
 }

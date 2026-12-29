@@ -357,7 +357,9 @@ func (modelForms) DivideIntervalInterval(operators.Form) opt.Val[formKernel] {
 }
 
 func (modelForms) NegateInterval(operators.Form) opt.Val[formKernel] {
-	return opt.None[formKernel]()
+	return opt.Some(formKernel{result: ofKind(types.Interval), value: func(vs []Value, t types.Type) outcome {
+		return intervalOutcome(new(big.Int).Neg(big.NewInt(intervalMicros(vs[0]))), t)
+	}})
 }
 
 func (modelForms) AndBoolBool(operators.Form) opt.Val[formKernel] { return opt.None[formKernel]() }

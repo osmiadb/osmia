@@ -38,7 +38,7 @@ func (p *parser) canonical(s Statement) []byte {
 			}
 		case tBytes:
 			text = upperASCII(text)
-		case tEOF, tQuotedIdent, tKeyword, tInt, tDecimal, tFloat, tString, tParam,
+		case tEOF, tQuotedIdent, tKeyword, tInt, tDecimal, tFloat, tInterval, tSize, tString, tParam,
 			tComma, tSemicolon, tDot, tLParen, tRParen, tLBracket, tRBracket,
 			tPlus, tMinus, tStar, tSlash, tPercent, tEq, tNe, tLt, tLe, tGt, tGe,
 			tConcat, tArrow, tArrowText, tFatArrow:

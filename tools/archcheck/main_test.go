@@ -576,6 +576,7 @@ func TestCheckKeepsTheHarnessHistoryAndModelIndependent(t *testing.T) {
 		{
 			ImportPath: module + "/test/harness/sqlmodel",
 			Imports: []string{
+				prefix + "dberr",
 				prefix + "queryprocessor/sql/syntax", prefix + "queryprocessor/catalog", prefix + "queryprocessor/types/timeval",
 				prefix + "format/keyspace", prefix + "gen/defs/reasons", module + "/test/harness/history", prefix + "gen/osmia/v1",
 				prefix + "opt",

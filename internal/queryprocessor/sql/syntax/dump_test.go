@@ -49,7 +49,7 @@ func dumpTo(b *strings.Builder, n any) {
 			w("x'%s'", n.Text.Raw())
 		case LiteralNull:
 			w("NULL")
-		case LiteralInt, LiteralDecimal, LiteralFloat, LiteralBool:
+		case LiteralInt, LiteralDecimal, LiteralFloat, LiteralInterval, LiteralSize, LiteralBool:
 			w("%s", n.Text.Raw())
 		}
 	case *TypedLiteral:

@@ -490,56 +490,37 @@ func (st *Setting) outOfBounds(min, max dberr.Msg) error {
 	return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the setting %s is outside the range from %s to %s", settingMsg(st.Name), min, max))
 }
 
-// formatMicrosMsg returns the text of the interval of micros microseconds.
+// formatMicrosMsg returns the canonical unit text of the interval of micros
+// microseconds.
 func formatMicrosMsg(micros int64) dberr.Msg {
 	if micros == 0 {
-		return dberr.Sprintf("0 seconds")
+		return dberr.Sprintf("0s")
 	}
 	const (
+		usPerMs   = uint64(1_000)
 		usPerSec  = uint64(1_000_000)
 		usPerMin  = 60 * usPerSec
 		usPerHour = 60 * usPerMin
 		usPerDay  = 24 * usPerHour
 	)
 	m := uint64(micros)
-	sign := dberr.Sprintf("")
+	out := dberr.Sprintf("")
 	if micros < 0 {
 		m = uint64(-micros)
-		sign = dberr.Sprintf("-")
+		out = dberr.Sprintf("-")
 	}
-	var out dberr.Msg
-	first := true
-	term := func(n, frac uint64, unit dberr.Msg) {
-		if n == 0 && frac == 0 {
-			return
-		}
-		plural := dberr.Sprintf("")
-		if n != 1 || frac != 0 {
-			plural = dberr.Sprintf("s")
-		}
-		var part dberr.Msg
-		if frac == 0 {
-			part = dberr.Sprintf("%s%d %s%s", sign, n, unit, plural)
-		} else {
-			width := 6
-			for frac%10 == 0 {
-				frac /= 10
-				width--
-			}
-			part = dberr.Sprintf("%s%d.%0*d %s%s", sign, n, width, frac, unit, plural)
-		}
-		if first {
-			out = part
-			first = false
-		} else {
-			out = dberr.Sprintf("%s %s", out, part)
+	term := func(unit uint64, suffix dberr.Msg) {
+		if q := m / unit; q != 0 {
+			out = dberr.Sprintf("%s%d%s", out, q, suffix)
+			m %= unit
 		}
 	}
-	term(m/usPerDay, 0, dberr.Sprintf("day"))
-	term(m%usPerDay/usPerHour, 0, dberr.Sprintf("hour"))
-	term(m%usPerHour/usPerMin, 0, dberr.Sprintf("minute"))
-	sec := m % usPerMin
-	term(sec/usPerSec, sec%usPerSec, dberr.Sprintf("second"))
+	term(usPerDay, dberr.Sprintf("d"))
+	term(usPerHour, dberr.Sprintf("h"))
+	term(usPerMin, dberr.Sprintf("m"))
+	term(usPerSec, dberr.Sprintf("s"))
+	term(usPerMs, dberr.Sprintf("ms"))
+	term(1, dberr.Sprintf("us"))
 	return out
 }
 

@@ -8,7 +8,7 @@ import (
 // formatExprs are expressions with each kind of node, operator, and
 // literal, and with parentheses that the tree needs and that it does not.
 var formatExprs = []string{
-	"1", "1.5", ".5", "1.5e-3", "'it''s'", "X'00ff'", "TRUE", "false", "NULL",
+	"1", "1.5", ".5", "1.5e-3", "30s", "1h30m", "1m0.5s", "64KiB", "1.5GiB", "'it''s'", "X'00ff'", "TRUE", "false", "NULL",
 	"DATE '2026-01-15'", "uuid '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'", "INTERVAL '1 day'", "JSON '{}'", "TIMESTAMP '2026-01-15T00:00:00Z'",
 	"$p1", "$name", "a", `"A b"`, `"q""n"`, "t.a", "ns.t.a.b", `"x".y`,
 	"-a", "- -a", "-(-a)", "NOT a", "NOT NOT a", "NOT (a AND b)", "(NOT a) = b", "a = (NOT b)", "-a[1]", "(-a)[1]", "- (a + b)",
@@ -16,7 +16,7 @@ var formatExprs = []string{
 	"a IS DISTINCT FROM b", "a IS NOT DISTINCT FROM b", "(a IS NULL) = b", "a = b IS NULL", "(a IS DISTINCT FROM b) IS NULL",
 	"a AND b AND c", "a AND (b AND c)", "(a AND b) AND c", "a OR b AND c", "(a OR b) AND c", "a || b || c", "a || (b || c)",
 	"a + b - c", "a + (b - c)", "(a + b) * c", "a * b / c % d", "a * (b / c)", "a - -b", "a + b * c", "-a * b",
-	"a[1]", "a[1][2]", "a.b[1].c", "(a).b", "(a.b).c", "a[1].b", "f(x).b", "(1).a", "1 .a", "1.5 .a", "$p.a", "'s'.a", "(a, b).c",
+	"a[1]", "a[1][2]", "a.b[1].c", "(a).b", "(a.b).c", "a[1].b", "f(x).b", "(1).a", "1 .a", "1.5 .a", "30s .a", "64KiB .a", "$p.a", "'s'.a", "(a, b).c",
 	"doc->'a'->>'b'", "(doc->'a') = 'x'", "t.project.(id, name AS title, owner.(id, name))", "x.(a.b, c AS d)",
 	"a IS NULL", "a IS NOT NULL", "a BETWEEN 1 AND 2", "a NOT BETWEEN b + 1 AND (c AND d)", "(a BETWEEN 1 AND 2) BETWEEN 3 AND 4",
 	"a IN (1, 2)", "a NOT IN (1)", "(a, b) IN ((1, 2), (3, 4))", "a IN (SELECT b FROM u)", "(a IN (1)) IN (TRUE)",

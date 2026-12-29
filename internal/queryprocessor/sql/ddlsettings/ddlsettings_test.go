@@ -321,3 +321,22 @@ func TestIntegersAndTimestamps(t *testing.T) {
 		{"CREATE STREAM s WITH (start_at = TIMESTAMP '2026-01-15T09:00:00Z')", "TYPE_MISMATCH", "TIMESTAMP"},
 	})
 }
+
+func TestFormatMicrosMsgCanonicalUnits(t *testing.T) {
+	for _, tc := range []struct {
+		micros int64
+		want   string
+	}{
+		{0, "0s"},
+		{1, "1us"},
+		{-1, "-1us"},
+		{1_500_000, "1s500ms"},
+		{-90 * 60 * 1_000_000, "-1h30m"},
+		{(86_400 + 2*3_600 + 30) * 1_000_000, "1d2h30s"},
+		{315_576_000_000*1_000_000 - 1, "3652499d23h59m59s999ms999us"},
+	} {
+		if got := formatMicrosMsg(tc.micros).String(); got != tc.want {
+			t.Errorf("formatMicrosMsg(%d) = %q, want %q", tc.micros, got, tc.want)
+		}
+	}
+}

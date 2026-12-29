@@ -697,10 +697,17 @@ func percentileOf(vs []Value, p *big.Rat) outcome {
 // checkRange is true, p must be from 0 to 1.
 func percentileArg(e syntax.Expr, checkRange bool) (*big.Rat, error) {
 	lit, ok := e.(*syntax.Literal)
-	if !ok || (lit.Kind != syntax.LiteralDecimal && lit.Kind != syntax.LiteralFloat && lit.Kind != syntax.LiteralInt) {
+	if !ok || !isNumber(lit.Kind) {
 		return nil, NotRunForm("percentile with a p that is not a numeric literal")
 	}
-	p, ok := new(big.Rat).SetString(lit.Text.Raw())
+	raw := lit.Text.Raw()
+	if lit.Kind == syntax.LiteralSize {
+		var perr error
+		if raw, perr = sizeBytes(raw); perr != nil {
+			return nil, NotRunForm("percentile with p %s: %v", strconv.Quote(lit.Text.Raw()), perr)
+		}
+	}
+	p, ok := new(big.Rat).SetString(raw)
 	if !ok || checkRange && (p.Sign() < 0 || p.Cmp(big.NewRat(1, 1)) > 0) {
 		return nil, NotRunForm("percentile with p %s, which the load does not send", strconv.Quote(lit.Text.Raw()))
 	}

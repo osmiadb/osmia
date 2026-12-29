@@ -68,7 +68,12 @@ func RankOf(e syntax.Expr) OperandRank {
 	switch e := e.(type) {
 	case *syntax.Param:
 		return ParamOnly
-	case *syntax.Literal, *syntax.ArrayLit, *syntax.StructLit, *syntax.MapLit:
+	case *syntax.Literal:
+		if e.Kind == syntax.LiteralInterval {
+			return ZoneOnly
+		}
+		return TakesAll
+	case *syntax.ArrayLit, *syntax.StructLit, *syntax.MapLit:
 		return TakesAll
 	case *syntax.TypedLiteral:
 		return ZoneOnly
@@ -94,11 +99,20 @@ func NegativeNumber(e *syntax.Unary) (*syntax.Literal, bool) {
 		return nil, false
 	}
 	switch l.Kind {
-	case syntax.LiteralInt, syntax.LiteralDecimal, syntax.LiteralFloat:
+	case syntax.LiteralInt, syntax.LiteralDecimal, syntax.LiteralFloat, syntax.LiteralSize:
 		return l, true
-	case syntax.LiteralString, syntax.LiteralBytes, syntax.LiteralBool, syntax.LiteralNull:
+	case syntax.LiteralString, syntax.LiteralBytes, syntax.LiteralBool, syntax.LiteralNull, syntax.LiteralInterval:
 	}
 	return nil, false
+}
+
+// NegativeInterval returns the interval literal after unary '-' e when e is one.
+func NegativeInterval(e *syntax.Unary) (*syntax.Literal, bool) {
+	l, ok := e.X.(*syntax.Literal)
+	if !ok || e.Op != syntax.OpNeg || l.Kind != syntax.LiteralInterval {
+		return nil, false
+	}
+	return l, true
 }
 
 // NumberOf returns the numeric literal that e is, with whether a unary '-'
@@ -112,9 +126,9 @@ func NumberOf(e syntax.Expr) (l *syntax.Literal, negative bool) {
 		return nil, false
 	}
 	switch l.Kind {
-	case syntax.LiteralInt, syntax.LiteralDecimal, syntax.LiteralFloat:
+	case syntax.LiteralInt, syntax.LiteralDecimal, syntax.LiteralFloat, syntax.LiteralSize:
 		return l, false
-	case syntax.LiteralString, syntax.LiteralBytes, syntax.LiteralBool, syntax.LiteralNull:
+	case syntax.LiteralString, syntax.LiteralBytes, syntax.LiteralBool, syntax.LiteralNull, syntax.LiteralInterval:
 	}
 	return nil, false
 }

@@ -3,6 +3,7 @@ package sqlmodel
 import (
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"math"
 	"math/big"
 	"math/bits"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/cespare/xxhash/v2"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -92,19 +94,55 @@ func fillKey(keys []syntax.Expr) (*syntax.Call, string, Failures) {
 // INTERVAL fails with INVALID_VALUE, and the other rules refuse the
 // statement with INVALID_REQUEST.
 func fillStep(f *syntax.Fill, name string, args []syntax.Expr) (unit string, width int64, fails Failures, err error) {
-	step, ok := f.Step.(*syntax.Literal)
-	if !ok || step.Kind != syntax.LiteralString {
-		return "", 0, 0, NotRunForm("a STEP of FILL that is no string literal")
-	}
 	if name == "time_bucket" {
+		var text string
+		var unitStep bool
+		switch s := f.Step.(type) {
+		case *syntax.Literal:
+			switch s.Kind {
+			case syntax.LiteralInterval:
+				text, unitStep = s.Text.Raw(), true
+			case syntax.LiteralString:
+				text = s.Text.Raw()
+			case syntax.LiteralInt, syntax.LiteralDecimal, syntax.LiteralFloat,
+				syntax.LiteralBytes, syntax.LiteralBool, syntax.LiteralNull, syntax.LiteralSize:
+				return "", 0, 0, NotRunForm("a STEP of FILL that is no interval or string literal")
+			}
+		case *syntax.Unary:
+			lit, ok := s.X.(*syntax.Literal)
+			if !ok || s.Op != syntax.OpNeg || lit.Kind != syntax.LiteralInterval {
+				return "", 0, 0, NotRunForm("a STEP of FILL that is no interval or string literal")
+			}
+			text, unitStep = "-"+lit.Text.Raw(), true
+		default:
+			return "", 0, 0, NotRunForm("a STEP of FILL that is no interval or string literal")
+		}
 		if f.TimeZone != nil {
 			return "", 0, FailRequest, nil
 		}
-		iv, err := timeval.ParseInterval(step.Text.Raw())
-		if err != nil || iv.Micros() <= 0 {
+		var iv timeval.Interval
+		var perr error
+		if unitStep {
+			iv, perr = timeval.ParseUnitInterval(text)
+		} else {
+			iv, perr = timeval.ParseInterval(text)
+		}
+		if perr != nil {
+			if de, ok := errors.AsType[*dberr.Error](perr); ok {
+				if f := FailureOf(de.Reason().Reason()); f != 0 {
+					return "", 0, f, nil
+				}
+			}
+			return "", 0, 0, perr
+		}
+		if iv.Micros() <= 0 {
 			return "", 0, FailInvalid, nil
 		}
 		return "", iv.Micros(), 0, nil
+	}
+	step, ok := f.Step.(*syntax.Literal)
+	if !ok || step.Kind != syntax.LiteralString {
+		return "", 0, 0, NotRunForm("a STEP of FILL that is no string literal")
 	}
 	n, u, found := strings.Cut(step.Text.Raw(), " ")
 	u = strings.TrimSuffix(u, "s")
@@ -667,7 +705,17 @@ func quantileLiteral(e syntax.Expr) (float64, Failures, error) {
 	if !ok || !isNumber(lit.Kind) {
 		return 0, 0, NotRunForm("approx_percentile with a p that is not a numeric literal")
 	}
-	p, err := strconv.ParseFloat(lit.Text.Raw(), 64)
+	raw := lit.Text.Raw()
+	if lit.Kind == syntax.LiteralSize {
+		var perr error
+		if raw, perr = sizeBytes(raw); perr != nil {
+			if errors.Is(perr, errFractionalByte) {
+				return 0, FailInvalid, nil
+			}
+			return 0, 0, perr
+		}
+	}
+	p, err := strconv.ParseFloat(raw, 64)
 	if err != nil {
 		return 0, 0, err
 	}

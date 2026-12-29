@@ -13,8 +13,9 @@ import (
 // 1.5 a DECIMAL(2, 1), and '2026-01-15' a STRING. A constant is one of
 // these:
 //
-//   - NULL, TRUE, FALSE, a number with or without a unary '-', a string, a
-//     bytes literal, or a typed literal, such as DATE '2026-01-15'.
+//   - NULL, TRUE, FALSE, a number or interval literal with or without a unary
+//     '-', a string, a bytes literal, or a typed literal, such as DATE
+//     '2026-01-15'.
 //   - CAST(<constant> AS <type>), where the type is a scalar type of the DB,
 //     such as UINT64 or DECIMAL(10, 2), and not a named type, an Array, a
 //     Struct, a Map, or a Nullable.
@@ -67,6 +68,9 @@ func checkConstant(e syntax.Expr, casts constantCastRule) error {
 		if _, ok := typerule.NegativeNumber(e); ok {
 			return nil
 		}
+		if _, ok := typerule.NegativeInterval(e); ok {
+			return nil
+		}
 		return notConstant(e.At, dberr.Sprintf("an operator"), casts)
 	case *syntax.Cast:
 		if casts == scalarCastOnly && (e.Type.Kind < syntax.TypeBool || e.Type.Kind > syntax.TypeJSON) {
@@ -116,5 +120,5 @@ func notConstant(at int, what dberr.Msg, casts constantCastRule) error {
 	if casts == anyCastTarget {
 		castHint = "CAST of a constant"
 	}
-	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the expression at the offset %d is %s, which is not a constant; a constant is NULL, a boolean, a number, a string, a bytes literal, a typed literal, %s, or ARRAY[...], STRUCT(...), or MAP[...] of constants", at, what, dberr.Const(castHint)))
+	return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the expression at the offset %d is %s, which is not a constant; a constant is NULL, a boolean, a number, an interval literal, a string, a bytes literal, a typed literal, %s, or ARRAY[...], STRUCT(...), or MAP[...] of constants", at, what, dberr.Const(castHint)))
 }

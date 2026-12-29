@@ -78,9 +78,9 @@ func TestTableWritesTheTextOfEachType(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "ts                          | iv                | bt      | r                    | n\n" +
-		"----------------------------+-------------------+---------+----------------------+-----\n" +
-		`2026-01-15T00:00:00.000000Z | 1 hour 30 minutes | x'dead' | {"order":null,"x":7} | NULL` + "\n(1 row)\n"
+	want := "ts                          | iv    | bt      | r                    | n\n" +
+		"----------------------------+-------+---------+----------------------+-----\n" +
+		`2026-01-15T00:00:00.000000Z | 1h30m | x'dead' | {"order":null,"x":7} | NULL` + "\n(1 row)\n"
 	if got != want {
 		t.Errorf("the table is\n%s\nwant\n%s", got, want)
 	}

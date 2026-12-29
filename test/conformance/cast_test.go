@@ -96,7 +96,7 @@ var conversions = map[[2]string]conversion{
 	{"UUID", "STRING"}:           {want: stringValue("0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091")},
 	{"TIMESTAMP", "STRING"}:      {want: stringValue("2026-01-15T00:00:00.000000Z")},
 	{"DATE", "STRING"}:           {want: stringValue("2026-01-15")},
-	{"INTERVAL", "STRING"}:       {want: stringValue("1 day 2 hours")},
+	{"INTERVAL", "STRING"}:       {want: stringValue("1d2h")},
 	// STRING to BOOL, the numeric types, UUID, TIMESTAMP, DATE, and INTERVAL,
 	// from their text forms.
 	{"STRING", "BOOL"}:           {from: "'TRUE'", want: boolValue(true)},

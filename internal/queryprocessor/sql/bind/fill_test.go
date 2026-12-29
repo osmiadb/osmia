@@ -164,6 +164,11 @@ func TestFillBindsTheBucketsOfTheKey(t *testing.T) {
 	if f := s.Fill; f == nil || f.Unit != 0 || f.Step.Micros() != 15*60_000_000 || !f.Width.IsSome() || !f.Origin.IsSome() || f.Zone.IsSome() {
 		t.Errorf("the Fill of %s = %+v, want a STEP of 15 minutes with the width and the origin", bucket, f)
 	}
+	bucketUnit := "SELECT time_bucket(15m, at, $o) AS b FROM e GROUP BY b FILL FROM TIMESTAMP '2026-01-01T00:00:00Z' TO $p2 STEP 15m"
+	s = selectIn(t, bucketUnit, c)
+	if f := s.Fill; f == nil || f.Unit != 0 || f.Step.Micros() != 15*60_000_000 || !f.Width.IsSome() || !f.Origin.IsSome() || f.Zone.IsSome() {
+		t.Errorf("the Fill of %s = %+v, want a STEP of 15m with the width and the origin", bucketUnit, f)
+	}
 	for _, sql := range []string{
 		"SELECT date_trunc('week', at, 'UTC') AS wk FROM e GROUP BY wk FILL FROM CAST(NULL AS TIMESTAMP) TO now() STEP '1 week' TIME ZONE 'UTC'",
 		"SELECT date_trunc('month', at, 'Asia/' || 'Tokyo') AS m FROM e GROUP BY date_trunc('month', at, 'Asia/' || 'Tokyo') FILL FROM $p1 TO $p2 STEP '1 months' TIME ZONE 'Asia/' || 'Tokyo'",
@@ -213,11 +218,13 @@ func TestFillFailsForEachBrokenRule(t *testing.T) {
 		{"SELECT date_trunc('month', day) AS m FROM e GROUP BY m" + tail, reasons.InvalidRequest},
 		{"SELECT id FROM e GROUP BY id" + tail, reasons.InvalidRequest},
 		{"SELECT at FROM e GROUP BY at" + tail, reasons.InvalidRequest},
+		{"SELECT at FROM e GROUP BY at FILL FROM $p1 TO $p2 STEP 1", reasons.TypeMismatch},
 		{"SELECT date_trunc('day', at, 'UTC') AS d FROM e GROUP BY d FILL FROM at TO $p2 STEP '1 day' TIME ZONE 'UTC'", reasons.InvalidRequest},
 		{"SELECT date_trunc('day', at, 'UTC') AS d FROM e GROUP BY d FILL FROM 1 TO $p2 STEP '1 day' TIME ZONE 'UTC'", reasons.TypeMismatch},
 		{"SELECT date_trunc('day', at, 'UTC') AS d FROM e GROUP BY d FILL FROM $p1 TO max(at) STEP '1 day' TIME ZONE 'UTC'", reasons.InvalidRequest},
 		{"SELECT date_trunc('day', at, 'UTC') AS d FROM e GROUP BY d FILL FROM $p1 TO $p2 STEP $s TIME ZONE 'UTC'", reasons.TypeMismatch},
 		{"SELECT date_trunc('day', at, 'UTC') AS d FROM e GROUP BY d FILL FROM $p1 TO $p2 STEP INTERVAL '1 day' TIME ZONE 'UTC'", reasons.TypeMismatch},
+		{"SELECT date_trunc('day', at, 'UTC') AS d FROM e GROUP BY d FILL FROM $p1 TO $p2 STEP 1d TIME ZONE 'UTC'", reasons.TypeMismatch},
 		{"SELECT date_trunc('day', at, 'UTC') AS d FROM e GROUP BY d FILL FROM $p1 TO $p2 STEP 1 TIME ZONE 'UTC'", reasons.TypeMismatch},
 		{"SELECT date_trunc('day', at, 'UTC') AS d FROM e GROUP BY d FILL FROM $p1 TO $p2 STEP '2 days' TIME ZONE 'UTC'", reasons.InvalidValue},
 		{"SELECT date_trunc('day', at, 'UTC') AS d FROM e GROUP BY d FILL FROM $p1 TO $p2 STEP '1 Day' TIME ZONE 'UTC'", reasons.InvalidValue},
@@ -228,6 +235,18 @@ func TestFillFailsForEachBrokenRule(t *testing.T) {
 		{"SELECT date_trunc('day', at, tz) AS d FROM e GROUP BY d FILL FROM $p1 TO $p2 STEP '1 day' TIME ZONE tz", reasons.InvalidRequest},
 		{"SELECT date_trunc('day', at, 'UTC') AS d FROM e GROUP BY d FILL FROM $p1 TO $p2 STEP '1 day' TIME ZONE 1", reasons.TypeMismatch},
 		{"SELECT time_bucket(INTERVAL '1 hour', at) AS b FROM e GROUP BY b FILL FROM $p1 TO $p2 STEP '1 hour'", reasons.Error{}},
+		{"SELECT time_bucket(1h, at) AS b FROM e GROUP BY b FILL FROM $p1 TO $p2 STEP 1h", reasons.Error{}},
+		{"SELECT time_bucket(1h, at) AS b FROM e GROUP BY b FILL FROM $p1 TO $p2 STEP 1h TIME ZONE 'UTC'", reasons.InvalidRequest},
+		{"SELECT time_bucket(1h, at) AS b FROM e GROUP BY b FILL FROM $p1 TO $p2 STEP 0s", reasons.InvalidValue},
+		{"SELECT time_bucket(1h, at) AS b FROM e GROUP BY b FILL FROM $p1 TO $p2 STEP -1h", reasons.InvalidValue},
+		{"SELECT time_bucket(1h, at) AS b FROM e GROUP BY b FILL FROM $p1 TO $p2 STEP -0s", reasons.InvalidValue},
+		{"SELECT time_bucket(1h, at) AS b FROM e GROUP BY b FILL FROM $p1 TO $p2 STEP -315576000001s", reasons.ValueOutOfRange},
+		{"SELECT time_bucket(1h, at) AS b FROM e GROUP BY b FILL FROM $p1 TO $p2 STEP 0.1us", reasons.InvalidValue},
+		{"SELECT time_bucket(1h, at) AS b FROM e GROUP BY b FILL FROM $p1 TO $p2 STEP 1", reasons.TypeMismatch},
+		{"SELECT time_bucket(1h, at) AS b FROM e GROUP BY b FILL FROM $p1 TO $p2 STEP $s", reasons.TypeMismatch},
+		{"SELECT time_bucket(1h, at) AS b FROM e GROUP BY b FILL FROM $p1 TO $p2 STEP INTERVAL '1 hour'", reasons.TypeMismatch},
+		{"SELECT time_bucket(1h, at) AS b FROM e GROUP BY b FILL FROM $p1 TO $p2 STEP 1h + 1h", reasons.TypeMismatch},
+		{"SELECT time_bucket(1h, at) AS b FROM e GROUP BY b FILL FROM $p1 TO $p2 STEP NOT 1h", reasons.TypeMismatch},
 		{"SELECT time_bucket(INTERVAL '1 hour', at) AS b FROM e GROUP BY b FILL FROM $p1 TO $p2 STEP '1 hour' TIME ZONE 'UTC'", reasons.InvalidRequest},
 		{"SELECT time_bucket(INTERVAL '1 hour', at) AS b FROM e GROUP BY b FILL FROM $p1 TO $p2 STEP '1 fortnight'", reasons.InvalidValue},
 		{"SELECT time_bucket(INTERVAL '1 hour', at) AS b FROM e GROUP BY b FILL FROM $p1 TO $p2 STEP '0 hours'", reasons.InvalidValue},

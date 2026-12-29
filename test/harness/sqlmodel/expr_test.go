@@ -3,6 +3,7 @@ package sqlmodel_test
 import (
 	"errors"
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -89,8 +90,20 @@ func TestTheModelGivesWhatTheRulesOfTheExpressionsSay(t *testing.T) {
 		{"e + 0.01", nil, "error VALUE_OUT_OF_RANGE"},
 		{"d / 0", nil, "error DIVISION_BY_ZERO"},
 		// The times.
-		{"ts - ts", nil, `[{"interval":"0 seconds"}]`},
+		{"ts - ts", nil, `[{"interval":"0s"}]`},
 		{"ts + INTERVAL '1 day'", nil, `[{"timestamp":"2026-01-16T09:00:00Z"}]`},
+		{"ts + 1d", nil, `[{"timestamp":"2026-01-16T09:00:00Z"}]`},
+		{"1h30m", nil, `[{"interval":"1h30m"}]`},
+		{"-1h30m", nil, `[{"interval":"-1h30m"}]`},
+		{"1.5s", nil, `[{"interval":"1s500ms"}]`},
+		{"1.0B", nil, `[{"int64":1}]`},
+		{"1.5" + strings.Repeat("0", 40) + "KiB", nil, `[{"int64":1536}]`},
+		{strings.Repeat("0", 320) + "1B", nil, `[{"int64":1}]`},
+		{"1.5GiB", nil, `[{"int64":1610612736}]`},
+		{"-64KiB", nil, `[{"int64":-65536}]`},
+		{"d = 1KiB", nil, `[{"bool":false}]`},
+		{"0.5B", nil, "error INVALID_VALUE"},
+		{"0.3KiB", nil, "error INVALID_VALUE"},
 		{"dt + INTERVAL '1 day'", nil, `[{"date":"2026-01-16"}]`},
 		// The calendar functions read the clock of their time zone.
 		{"date_trunc('day', ts, 'Asia/Tokyo')", nil, `[{"timestamp":"2026-01-14T15:00:00Z"}]`},
@@ -128,7 +141,7 @@ func TestTheModelGivesWhatTheRulesOfTheExpressionsSay(t *testing.T) {
 		{"parse_timestamp('9999-12-31T23:59:59.999999-01', 'UTC')", nil, "error VALUE_OUT_OF_RANGE"},
 		{"dt + INTERVAL '1 hour'", nil, "error INVALID_VALUE"},
 		{"dt - DATE '2026-01-01'", nil, `[{"int64":14}]`},
-		{"iv * 3", nil, `[{"interval":"3 days"}]`},
+		{"iv * 3", nil, `[{"interval":"3d"}]`},
 		{"iv / 0", nil, "error DIVISION_BY_ZERO"},
 		// The order of the evaluation, and the expressions that the result
 		// does not need.
@@ -304,5 +317,21 @@ func TestArrayEqualityUsesThreeValuedLogic(t *testing.T) {
 				t.Errorf("%s = %s, want %s", tc.expr, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestIntervalLiteralDoesNotAdoptSiblingType(t *testing.T) {
+	st := exState(t)
+	for _, sql := range []string{
+		"SELECT COALESCE(1d, s) FROM ex",
+		"SELECT (1d, k) IN ((s, 1)) FROM ex",
+	} {
+		b, err := sqlmodel.Bind(st.Catalog(), parse(t, sql), nil)
+		if err == nil {
+			_, err = sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{}).Run(b)
+		}
+		if !sqlmodel.NotRun(err) {
+			t.Errorf("%s = %v, want NotRunForm", sql, err)
+		}
 	}
 }

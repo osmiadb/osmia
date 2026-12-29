@@ -191,7 +191,7 @@ func (p *parser) infixPrec() int {
 		return precMul
 	case tLBracket, tDot, tArrow, tArrowText:
 		return precPostfix
-	case tEOF, tQuotedIdent, tInt, tDecimal, tFloat, tString, tBytes, tParam,
+	case tEOF, tQuotedIdent, tInt, tDecimal, tFloat, tInterval, tSize, tString, tBytes, tParam,
 		tComma, tSemicolon, tLParen, tRParen, tRBracket, tFatArrow:
 	}
 	return 0
@@ -343,7 +343,7 @@ func (p *parser) postfix() Step {
 			op = OpJSONText
 		}
 		return Step{At: t.pos, Op: op, Y: &Literal{At: k.pos, Kind: LiteralString, Text: NewLiteralText(k.text)}}
-	case tEOF, tIdent, tQuotedIdent, tKeyword, tInt, tDecimal, tFloat, tString, tBytes, tParam,
+	case tEOF, tIdent, tQuotedIdent, tKeyword, tInt, tDecimal, tFloat, tInterval, tSize, tString, tBytes, tParam,
 		tComma, tSemicolon, tLParen, tRParen, tRBracket, tPlus, tMinus, tStar, tSlash, tPercent,
 		tEq, tNe, tLt, tLe, tGt, tGe, tConcat, tFatArrow:
 	}
@@ -409,18 +409,20 @@ var typedLiterals = map[string]TypeKind{
 }
 
 var literalKinds = map[tokenKind]LiteralKind{
-	tInt:     LiteralInt,
-	tDecimal: LiteralDecimal,
-	tFloat:   LiteralFloat,
-	tString:  LiteralString,
-	tBytes:   LiteralBytes,
+	tInt:      LiteralInt,
+	tDecimal:  LiteralDecimal,
+	tFloat:    LiteralFloat,
+	tInterval: LiteralInterval,
+	tSize:     LiteralSize,
+	tString:   LiteralString,
+	tBytes:    LiteralBytes,
 }
 
 // primary parses an operand without operators.
 func (p *parser) primary() Expr {
 	t := p.peek()
 	switch t.kind {
-	case tInt, tDecimal, tFloat, tString, tBytes:
+	case tInt, tDecimal, tFloat, tInterval, tSize, tString, tBytes:
 		p.advance()
 		return &Literal{At: t.pos, Kind: literalKinds[t.kind], Text: NewLiteralText(t.text)}
 	case tParam:

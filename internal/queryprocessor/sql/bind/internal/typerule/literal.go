@@ -4,6 +4,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math/big"
+	"strconv"
 	"strings"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -13,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/cast"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/numeric"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
 // LiteralResult is the sealed outcome of parsing a scalar literal.
@@ -143,10 +146,73 @@ func ParseLiteral(l *syntax.Literal, negative bool, want Expect) LiteralResult {
 			return LiteralValueErr{Type: t, Err: badBytes(l)}
 		}
 		return LiteralOK{Value: types.BytesValue(string(b)), Type: t}
-	case syntax.LiteralInt, syntax.LiteralDecimal, syntax.LiteralFloat:
+	case syntax.LiteralInterval:
+		return parseIntervalLiteral(l, want)
+	case syntax.LiteralInt, syntax.LiteralDecimal, syntax.LiteralFloat, syntax.LiteralSize:
 		return parseNumberLiteral(l, negative, want)
 	}
 	return LiteralFatalErr{Err: fmt.Errorf("the literal at the offset %d has the kind %d, which bind does not know", l.At, l.Kind)}
+}
+
+func parseIntervalLiteral(l *syntax.Literal, want Expect) LiteralResult {
+	resType := types.Of(types.Interval)
+	if w := want.T.NonNull(); w.Kind() == types.Nominal {
+		if base, ok := w.BaseType(); ok && base.Kind() == types.Interval {
+			resType = w
+		}
+	}
+	iv, err := timeval.ParseUnitInterval(l.Text.Raw())
+	if err != nil {
+		return LiteralValueErr{Type: resType, Err: literalError(err, l.At)}
+	}
+	return LiteralOK{Value: types.IntervalValue(iv), Type: resType}
+}
+
+// maxFloat64IntDigits is the integer digit count of the largest finite FLOAT64
+// (about 1.8e+308). Any positive integer with more digits exceeds every
+// numeric SQL type.
+const maxFloat64IntDigits = 309
+
+func parseSizeBytes(raw string) (string, error) {
+	whole, frac, shift, ok := syntax.SplitSizeLiteral(raw)
+	if !ok {
+		return "", fmt.Errorf("the size literal is malformed")
+	}
+	// Trim trailing zeros in frac and leading zeros in whole. Whether the
+	// literal is a whole number of bytes depends only on frac: since 2^shift
+	// and 5^len(frac) are coprime, len(frac) > shift always leaves a fraction
+	// of a byte. Check frac first so fractional remainders are rejected before
+	// checking integer overflow, and keep big.Int bounded to at most 40 frac
+	// digits and 309 whole digits.
+	frac = strings.TrimRight(frac, "0")
+	whole = strings.TrimLeft(whole, "0")
+	if uint(len(frac)) > shift {
+		return "", dberr.New(reasons.InvalidValue, "the size literal is not a whole number of bytes")
+	}
+	var fracBytes uint64
+	if len(frac) > 0 {
+		f, _ := new(big.Int).SetString(frac, 10)
+		f.Lsh(f, shift)
+		pow := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(len(frac))), nil)
+		q, r := new(big.Int).QuoRem(f, pow, new(big.Int))
+		if r.Sign() != 0 {
+			return "", dberr.New(reasons.InvalidValue, "the size literal is not a whole number of bytes")
+		}
+		// frac < 10^len(frac), so q < 2^shift <= 2^40 always fits in uint64.
+		fracBytes = q.Uint64()
+	}
+	if whole == "" {
+		return strconv.FormatUint(fracBytes, 10), nil
+	}
+	if len(whole) > maxFloat64IntDigits {
+		return "1e" + strconv.Itoa(len(whole)-1), nil
+	}
+	n, _ := new(big.Int).SetString(whole, 10)
+	n.Lsh(n, shift)
+	if fracBytes > 0 {
+		n.Add(n, new(big.Int).SetUint64(fracBytes))
+	}
+	return n.String(), nil
 }
 
 // badBytes returns the INVALID_VALUE error of the bytes literal l, whose
@@ -200,14 +266,6 @@ func ParseTextLiteral(at int, text string, kind types.Kind, want Expect) Literal
 // want. negative is true when l follows a unary '-'. It returns LiteralOK,
 // LiteralValueErr, or LiteralFatalErr as ParseLiteral says.
 func parseNumberLiteral(l *syntax.Literal, negative bool, want Expect) LiteralResult {
-	text := l.Text.Raw()
-	if negative {
-		text = "-" + text
-	}
-	n, err := numeric.ParseNumber(text)
-	if err != nil {
-		return LiteralFatalErr{Err: fmt.Errorf("read the numeric literal at the offset %d: %w", l.At, err)}
-	}
 	w := want.T.NonNull()
 	var nom types.Type
 	if w.Kind() == types.Nominal {
@@ -224,6 +282,34 @@ func parseNumberLiteral(l *syntax.Literal, negative bool, want Expect) LiteralRe
 			ValueErr: func(r LiteralValueErr) LiteralResult { r.Type = nom; return r },
 			FatalErr: func(r LiteralFatalErr) LiteralResult { return r },
 		})
+	}
+	text := l.Text.Raw()
+	if l.Kind == syntax.LiteralSize {
+		sizeText, err := parseSizeBytes(text)
+		if err != nil {
+			if _, ok := errors.AsType[*dberr.Error](err); !ok {
+				return LiteralFatalErr{Err: fmt.Errorf("read the size literal at the offset %d: %w", l.At, err)}
+			}
+			err = literalError(err, l.At)
+			switch w.Kind() {
+			case types.Int64, types.Uint64, types.Float64:
+				return wrapNominal(LiteralValueErr{Type: types.Of(w.Kind()), Err: err})
+			case types.Decimal:
+				return wrapNominal(LiteralValueErr{Type: w, Err: err})
+			case types.Bool, types.String, types.Bytes, types.UUID, types.Timestamp,
+				types.Date, types.Interval, types.JSON, types.Array, types.Struct,
+				types.Map, types.Nominal:
+			}
+			return LiteralFatalErr{Err: err}
+		}
+		text = sizeText
+	}
+	if negative {
+		text = "-" + text
+	}
+	n, err := numeric.ParseNumber(text)
+	if err != nil {
+		return LiteralFatalErr{Err: fmt.Errorf("read the numeric literal at the offset %d: %w", l.At, err)}
 	}
 	switch w.Kind() {
 	case types.Int64:
@@ -255,7 +341,7 @@ func parseNumberLiteral(l *syntax.Literal, negative bool, want Expect) LiteralRe
 		res = decimalLiteral(text, l.At)
 	case syntax.LiteralFloat:
 		res = float64Literal(n, l.At)
-	case syntax.LiteralInt, syntax.LiteralString, syntax.LiteralBytes, syntax.LiteralBool, syntax.LiteralNull:
+	case syntax.LiteralInt, syntax.LiteralSize, syntax.LiteralString, syntax.LiteralBytes, syntax.LiteralBool, syntax.LiteralNull, syntax.LiteralInterval:
 		res = int64Literal(n, l.At)
 	}
 	return MatchLiteralResult(res, LiteralResultCases[LiteralResult]{

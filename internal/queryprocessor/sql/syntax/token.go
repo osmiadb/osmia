@@ -38,6 +38,8 @@ const (
 	tArrow
 	tArrowText
 	tFatArrow
+	tInterval
+	tSize
 )
 
 // String returns the name of the kind of the token. An error names the kind
@@ -110,6 +112,10 @@ func (k tokenKind) msg() dberr.Msg {
 		return dberr.Sprintf("'->>'")
 	case tFatArrow:
 		return dberr.Sprintf("'=>'")
+	case tInterval:
+		return dberr.Sprintf("an interval literal")
+	case tSize:
+		return dberr.Sprintf("a size literal")
 	}
 	return dberr.Sprintf("a token")
 }

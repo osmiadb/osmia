@@ -487,7 +487,7 @@ func ScaleOf(text string) int {
 func isLiteral(e syntax.Expr) bool {
 	switch e := e.(type) {
 	case *syntax.Literal:
-		return e.Kind != syntax.LiteralBool && e.Kind != syntax.LiteralBytes
+		return e.Kind != syntax.LiteralBool && e.Kind != syntax.LiteralBytes && e.Kind != syntax.LiteralInterval
 	case *syntax.Unary:
 		l, ok := e.X.(*syntax.Literal)
 		return e.Op == syntax.OpNeg && ok && isNumber(l.Kind)
@@ -496,7 +496,44 @@ func isLiteral(e syntax.Expr) bool {
 }
 
 func isNumber(k syntax.LiteralKind) bool {
-	return k == syntax.LiteralInt || k == syntax.LiteralDecimal || k == syntax.LiteralFloat
+	return k == syntax.LiteralInt || k == syntax.LiteralDecimal || k == syntax.LiteralFloat || k == syntax.LiteralSize
+}
+
+var errFractionalByte = errors.New("fractional byte remainder")
+
+func sizeBytes(raw string) (string, error) {
+	whole, frac, shift, ok := syntax.SplitSizeLiteral(raw)
+	if !ok {
+		return "", errors.New("malformed size literal")
+	}
+	frac = strings.TrimRight(frac, "0")
+	whole = strings.TrimLeft(whole, "0")
+	if uint(len(frac)) > shift {
+		return "", errFractionalByte
+	}
+	var fracBytes uint64
+	if len(frac) > 0 {
+		f, _ := new(big.Int).SetString(frac, 10)
+		f.Lsh(f, shift)
+		pow := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(len(frac))), nil)
+		q, r := new(big.Int).QuoRem(f, pow, new(big.Int))
+		if r.Sign() != 0 {
+			return "", errFractionalByte
+		}
+		fracBytes = q.Uint64()
+	}
+	if whole == "" {
+		return strconv.FormatUint(fracBytes, 10), nil
+	}
+	if len(whole) > 309 {
+		return "1e309", nil
+	}
+	n, _ := new(big.Int).SetString(whole, 10)
+	n.Lsh(n, shift)
+	if fracBytes > 0 {
+		n.Add(n, new(big.Int).SetUint64(fracBytes))
+	}
+	return n.String(), nil
 }
 
 // literal returns the value of the literal e in a place that expects the
@@ -545,9 +582,29 @@ func literal(e *syntax.Literal, want types.Type, neg bool) (outcome, error) {
 			Struct:   str,
 			Map:      str,
 		})()
-	case syntax.LiteralInt, syntax.LiteralDecimal, syntax.LiteralFloat:
+	case syntax.LiteralInterval:
+		iv, err := timeval.ParseUnitInterval(e.Text.Raw())
+		if err != nil {
+			return outcome{}, NotRunForm("the INTERVAL literal %q: %v", e.Text.Raw(), err)
+		}
+		return give(IntervalValue(iv), types.Of(types.Interval)), nil
+	case syntax.LiteralInt, syntax.LiteralDecimal, syntax.LiteralFloat, syntax.LiteralSize:
 	}
 	text := e.Text.Raw()
+	if e.Kind == syntax.LiteralSize {
+		sizeText, err := sizeBytes(text)
+		if err != nil {
+			if !errors.Is(err, errFractionalByte) {
+				return outcome{}, err
+			}
+			errType := int64Type
+			if want.Kind() == types.Int64 || want.Kind() == types.Uint64 || want.Kind() == types.Float64 || want.Kind() == types.Decimal {
+				errType = want
+			}
+			return fail(errType, FailInvalid), nil
+		}
+		text = sizeText
+	}
 	if neg {
 		text = "-" + text
 	}
@@ -573,14 +630,14 @@ func literal(e *syntax.Literal, want types.Type, neg bool) (outcome, error) {
 		return give(history.Float64Value(f+0), types.Of(types.Float64)), nil
 	}
 	switch {
-	case e.Kind == syntax.LiteralDecimal || e.Kind == syntax.LiteralInt && want.Kind() == types.Decimal:
+	case e.Kind == syntax.LiteralDecimal || (e.Kind == syntax.LiteralInt || e.Kind == syntax.LiteralSize) && want.Kind() == types.Decimal:
 		s := ScaleOf(text)
 		v, ok := decimalValue(r, s)
 		if !ok {
 			return outcome{}, NotRunForm("the number %s outside DECIMAL", text)
 		}
 		return give(v, decimalType(s)), nil
-	case e.Kind == syntax.LiteralInt:
+	case e.Kind == syntax.LiteralInt || e.Kind == syntax.LiteralSize:
 		v, ok := intValue(r, types.Int64)
 		if !ok {
 			return outcome{}, NotRunForm("the number %s outside INT64", text)

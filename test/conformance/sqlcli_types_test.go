@@ -33,10 +33,10 @@ func TestSQLWritesEveryTypeAsJSON(t *testing.T) {
 	r.wantExit(t, 0)
 	want := `{"id":1,"b":true,"u":18446744073709551615,"f":150,"d":1234.50,"s":"a\"b","bt":"3q0=",` +
 		`"uu":"0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091","ts":"2026-01-15T00:00:00.500000Z","tz":"2026-01-15T00:00:00.000000Z",` +
-		`"dt":"2026-01-15","iv":"1 day 2 hours 0.25 seconds","j":{"a":null,"b":[1,2]},"a":[1.0,2.5],` +
+		`"dt":"2026-01-15","iv":"1d2h250ms","j":{"a":null,"b":[1,2]},"a":[1.0,2.5],` +
 		`"r":{"x":1,"y":null,"z":{"w":"AA=="}},"m":{"e":[],"k":[1,2]},"mk":{"-1":"/w==","2":"AA=="},` +
 		`"mt":{"2026-01-15T00:00:00.000000Z":["2026-01-15T15:00:00.000000Z"]},"n":null,` +
-		`"tz_text":"2026-01-15T00:00:00.000000Z","iv_text":"1 day 2 hours 0.25 seconds","f_text":"150"}` + "\n"
+		`"tz_text":"2026-01-15T00:00:00.000000Z","iv_text":"1d2h250ms","f_text":"150"}` + "\n"
 	if r.stdout != want {
 		t.Errorf("osmia sql wrote\n%s\nwant\n%s", r.stdout, want)
 	}

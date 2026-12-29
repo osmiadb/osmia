@@ -78,6 +78,7 @@ func (s openTestShard) ID() ids.ShardID                         { return s.id }
 func (s openTestShard) Storage() snapshots.Storage              { return s.storage }
 func (s openTestShard) Journal() snapshots.Journal              { return s.journal }
 func (s openTestShard) LeaderTime() time.Time                   { return time.Unix(10, 0) }
+func (s openTestShard) MonoNow() clock.Mono                     { return clock.MonoFromElapsed(0) }
 func (s openTestShard) BeginInFlight() (func(), error)          { return func() {}, nil }
 func (s openTestShard) Snapshots() (*snapshots.Registry, bool)  { return nil, false }
 func (s openTestShard) WaitAllRefTickets(context.Context) error { return nil }
@@ -109,11 +110,12 @@ func TestOpenShardsParallelFirstNonCancelErrorWins(t *testing.T) {
 
 func TestMultiViewCloseReleasesRootAndShardRegistryEntries(t *testing.T) {
 	t0 := time.Unix(10, 0)
-	now := func() time.Time { return t0 }
+	m0 := clock.MonoFromElapsed(0)
+	now := func() clock.Mono { return m0 }
 	rootReg := snapshots.NewRegistry(now)
 	subReg := snapshots.NewRegistry(now)
-	rootEntry := rootReg.Track(1, t0, snapshots.HolderQuery, func(error) {})
-	subEntry := subReg.Track(2, t0, snapshots.HolderQuery, func(error) {})
+	rootEntry := rootReg.Track(1, t0, m0, snapshots.HolderQuery, func(error) {})
+	subEntry := subReg.Track(2, t0, m0, snapshots.HolderQuery, func(error) {})
 	v := &trackedCloseView{}
 	ctx, cancel := context.WithCancel(t.Context())
 	mv := &MultiView{
@@ -396,6 +398,7 @@ func (s *bypassTrackingShard) ID() ids.ShardID            { return s.id }
 func (s *bypassTrackingShard) Storage() snapshots.Storage { return s.storage }
 func (s *bypassTrackingShard) Journal() snapshots.Journal { return s.journal }
 func (s *bypassTrackingShard) LeaderTime() time.Time      { return time.Unix(10, 0) }
+func (s *bypassTrackingShard) MonoNow() clock.Mono        { return clock.MonoFromElapsed(0) }
 func (s *bypassTrackingShard) Snapshots() (*snapshots.Registry, bool) {
 	return nil, false
 }

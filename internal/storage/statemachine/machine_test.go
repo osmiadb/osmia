@@ -343,9 +343,8 @@ func TestApplyForwardsTableDeleteRangeElapsed(t *testing.T) {
 	start := vc.Freeze().Now
 	ex := backgroundtest.New(t, vc)
 	tl := kv.LiveTimeline{
-		ID:     kv.TimelineID{1},
-		Now:    func() time.Duration { return 15*time.Hour + max(0, vc.Now().Sub(start)) },
-		WakeAt: func(rem time.Duration) time.Time { return vc.Now().Add(max(0, rem)) },
+		ID:  kv.TimelineID{1},
+		Now: func() time.Duration { return 15*time.Hour + max(0, vc.Now().Sub(start)) },
 	}
 	m, err := statemachine.Open(vfs.NewMem(), "state", statemachine.Options{
 		Tables: kv.Options{Clock: vc, Timeline: tl, Executor: ex},

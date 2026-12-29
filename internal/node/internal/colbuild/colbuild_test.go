@@ -109,7 +109,7 @@ func TestSyncAndCandidateOrderingAndUptimeAge(t *testing.T) {
 	if _, ok := up.Cpart("shard_1", uptime.PartDigest(hLow)); !ok {
 		t.Fatal("missing uptime stamp for dirty part hLow")
 	}
-	if got, want := r.due, vc.Now().Add(MarkRewriteAge-time.Second); !got.Equal(want) {
+	if got, want := r.due, vc.MonoNow().Add(MarkRewriteAge-time.Second); got != want {
 		t.Fatalf("r.due = %v, want %v", got, want)
 	}
 	// 20% ratio wins immediately (keep markedOld present so its uptime stamp survives).
@@ -298,7 +298,7 @@ func TestAMarkThatComesDueDuringAPassKeepsTheTaskAwake(t *testing.T) {
 	}()
 	r.inPass, r.busy, r.shard = true, false, 0
 	r.armed.Store(false)
-	r.due = vc.Now()
+	r.due = vc.MonoNow()
 	next, err := r.step(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -313,14 +313,14 @@ type countingClock struct {
 	onNow func()
 }
 
-func (c *countingClock) Now() time.Time {
+func (c *countingClock) Now() time.Time { return c.base.Now() }
+
+func (c *countingClock) MonoNow() clock.Mono {
 	if c.onNow != nil {
 		c.onNow()
 	}
-	return c.base.Now()
+	return c.base.MonoNow()
 }
-
-func (c *countingClock) MonoNow() clock.Mono { return c.base.MonoNow() }
 
 func TestStampPendingAndPartsPreserveExistingAndUseLazyClock(t *testing.T) {
 	start := time.Unix(1_700_000_000, 0).UTC()
@@ -697,4 +697,37 @@ func TestRoomRetryRunsWhileTheClockStands(t *testing.T) {
 			t.Fatalf("after RoomRetryInterval with a stopped clock LockApply was called %d times, want 1", got)
 		}
 	})
+}
+
+func TestPassIntervalAndDueUseMonoClock(t *testing.T) {
+	start := time.Unix(1_700_000_000, 0).UTC()
+	vc := newStepClock(start)
+	up := openTestUptime(t, vc)
+	r := &Runner{clock: vc, uptime: up, passInterval: PassInterval}
+
+	var hMark [sha256.Size]byte
+	hMark[0] = 0x11
+	r.syncAndCandidate("shard_1", []statemachine.ColumnarPart{{
+		Hash: hMark,
+		Meta: &internalv1.ColumnarPartMeta{RowCount: 100, MarkedRows: 1},
+	}})
+	wantDue := vc.MonoNow().Add(MarkRewriteAge)
+	if r.due != wantDue {
+		t.Fatalf("r.due = %v, want %v", r.due, wantDue)
+	}
+	// Jumping wall clock forward 100 hours must not move r.due or end passInterval.
+	vc.mu.Lock()
+	vc.now = vc.now.Add(100 * time.Hour)
+	vc.mu.Unlock()
+	r.lastPass = vc.MonoNow()
+	next, err := r.step(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next.After != PassInterval {
+		t.Fatalf("step after +100h wall jump returned %+v, want After=%s", next, PassInterval)
+	}
+	if r.due != wantDue {
+		t.Fatalf("r.due changed after wall jump: got %v, want %v", r.due, wantDue)
+	}
 }

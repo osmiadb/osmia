@@ -30,9 +30,8 @@ func TestPoolStepGateEnforcesSingleSlotFlushPriorityAndReleasesBeforeAfterFlush(
 			}
 		})
 		tl := kv.LiveTimeline{
-			ID:     kv.TimelineID{1},
-			Now:    func() time.Duration { return max(0, v.Now().Sub(start)) },
-			WakeAt: func(rem time.Duration) time.Time { return v.Now().Add(max(0, rem)) },
+			ID:  kv.TimelineID{1},
+			Now: func() time.Duration { return max(0, v.Now().Sub(start)) },
 		}
 
 		var mu sync.Mutex
@@ -153,9 +152,8 @@ func TestEngineStoreCloseAcquiresStepSlotPerFlush(t *testing.T) {
 		start := v.Freeze().Now
 		ex := backgroundtest.New(t, v)
 		tl := kv.LiveTimeline{
-			ID:     kv.TimelineID{1},
-			Now:    func() time.Duration { return max(0, v.Now().Sub(start)) },
-			WakeAt: func(rem time.Duration) time.Time { return v.Now().Add(max(0, rem)) },
+			ID:  kv.TimelineID{1},
+			Now: func() time.Duration { return max(0, v.Now().Sub(start)) },
 		}
 
 		var mu sync.Mutex
@@ -271,9 +269,8 @@ func TestOwnStepSlotIsolatesGateWhileSharingResources(t *testing.T) {
 		start := v.Freeze().Now
 		ex := backgroundtest.New(t, v)
 		tl := kv.LiveTimeline{
-			ID:     kv.TimelineID{1},
-			Now:    func() time.Duration { return max(0, v.Now().Sub(start)) },
-			WakeAt: func(rem time.Duration) time.Time { return v.Now().Add(max(0, rem)) },
+			ID:  kv.TimelineID{1},
+			Now: func() time.Duration { return max(0, v.Now().Sub(start)) },
 		}
 		entered, release := make(chan struct{}), make(chan struct{})
 		releaseOnce := sync.OnceFunc(func() { close(release) })
@@ -332,15 +329,9 @@ func TestLiveTimelineWakeAtConvertsRewriteDeadlineInSynctest(t *testing.T) {
 		start := v.Freeze().Now
 		ex := backgroundtest.New(t, v)
 
-		var sawWakeAt []time.Time
 		tl := kv.LiveTimeline{
 			ID:  kv.TimelineID{1},
 			Now: func() time.Duration { return max(0, v.Now().Sub(start)) },
-			WakeAt: func(rem time.Duration) time.Time {
-				at := v.Now().Add(max(0, rem))
-				sawWakeAt = append(sawWakeAt, at)
-				return at
-			},
 		}
 		s, err := kv.OpenWith(vfs.NewMem(), "kv", kv.Options{
 			Clock: v, Timeline: tl, Group: keyspace.Group, Executor: ex,
@@ -353,14 +344,6 @@ func TestLiveTimelineWakeAtConvertsRewriteDeadlineInSynctest(t *testing.T) {
 		writeKeys(t, s, 0, 100)
 		flush(t, s)
 		ex.RunUntilQuiet()
-		if len(sawWakeAt) == 0 {
-			t.Fatal("expected WakeAt to be called after flush")
-		}
-		for _, at := range sawWakeAt {
-			if at.Year() < 2000 {
-				t.Fatalf("WakeAt returned raw epoch deadline %v", at)
-			}
-		}
 		// Advance to OldVersionRewriteStartAge and verify rewrite runs.
 		backgroundtest.RunFor(t, ex, v, f.OldVersionRewriteStartAge-time.Second)
 		if st := stats(t, s); st.StepBytes[3] != 0 {
@@ -381,9 +364,8 @@ func TestEngineStoreStatsReportsUnverifiedOldestAge(t *testing.T) {
 		start := v.Freeze().Now
 		ex := backgroundtest.New(t, v)
 		tl := kv.LiveTimeline{
-			ID:     kv.TimelineID{1},
-			Now:    func() time.Duration { return max(0, v.Now().Sub(start)) },
-			WakeAt: func(rem time.Duration) time.Time { return v.Now().Add(max(0, rem)) },
+			ID:  kv.TimelineID{1},
+			Now: func() time.Duration { return max(0, v.Now().Sub(start)) },
 		}
 		s, err := kv.OpenWith(mem, "kv", kv.Options{Clock: v, Timeline: tl, Group: keyspace.Group, Executor: ex}, &f)
 		if err != nil {

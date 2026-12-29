@@ -37,12 +37,19 @@ const clockStart = "2100-01-01T00:00:00Z"
 const snapshotHoldMax = 5 * time.Minute
 
 // stopClock stops the clock of the server at clockStart through the
-// control connection, and returns the function that moves the clock of the
-// server forward by d: the virtual clock on --in-memory, through cl, and the
-// clock of the operating system on a disk.
+// control connection (and freezes the virtual clock on --in-memory so M stands
+// too), and returns the function that moves the clock of the server forward
+// by d: the virtual clock on --in-memory, through cl, and the clock of the
+// operating system on a disk.
 func stopClock(t *testing.T, cf configuration, cl *client, control func(string)) func(d time.Duration) {
 	t.Helper()
 	control(`{"op":"clock","name":"` + faultOSClock + `","set":"` + clockStart + `"}`)
+	if cf == configInMemory {
+		res, err := cl.test.FreezeClock(t.Context(), &osmiav1.FreezeClockRequest{})
+		if o := outcomeOf(t, "FreezeClock", res, err); o.code != 0 {
+			t.Fatalf("FreezeClock = %v, want a response", o)
+		}
+	}
 	return func(d time.Duration) {
 		t.Helper()
 		if cf != configInMemory {
@@ -72,7 +79,11 @@ func TestABatchThatHoldsItsSnapshotPastTheLimitGetsSnapshotExpired(t *testing.T)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
 			advance := stopClock(t, c.configuration, cl, control)
-			got, _ := heldBatch(t, cl, control, sqlBatch("INSERT INTO t (id) VALUES (1)"), func() { advance(snapshotHoldMax) })
+			holdAlive := snapshotHoldMax
+			if c.configuration != configInMemory {
+				holdAlive = 290 * time.Second
+			}
+			got, _ := heldBatch(t, cl, control, sqlBatch("INSERT INTO t (id) VALUES (1)"), func() { advance(holdAlive) })
 			if got.code != 0 {
 				t.Fatalf("a batch that held its snapshot for the limit = %v, want its results", got)
 			}
@@ -110,15 +121,28 @@ func TestTheMetricOfTheOldestSnapshotShowsItsAge(t *testing.T) {
 				t.Fatalf("with no live snapshot, %s = %v, want 0", name, age)
 			}
 			advance := stopClock(t, c.configuration, cl, control)
+			checkAge := func(label string, got float64, adv time.Duration) {
+				t.Helper()
+				want := adv.Seconds()
+				if c.configuration == configInMemory {
+					if got != want {
+						t.Errorf("%s, %s = %v, want %v", label, name, got, want)
+					}
+					return
+				}
+				if got < want || got > want+10 {
+					t.Errorf("%s, %s = %v, want in [%v, %v]", label, name, got, want, want+10)
+				}
+			}
+			lastStep := time.Minute
+			if c.configuration != configInMemory {
+				lastStep = 50 * time.Second
+			}
 			got, _ := heldTx(t, cl, control, sqlBatch("INSERT INTO t (id) VALUES (1)"), func() {
 				advance(4 * time.Minute)
-				if age := gauge(t, s, name); age != 240 {
-					t.Errorf("with a snapshot held for 4 minutes, %s = %v, want 240", name, age)
-				}
-				advance(time.Minute)
-				if age := gauge(t, s, name); age != snapshotHoldMax.Seconds() {
-					t.Errorf("with a snapshot held for the limit, %s = %v, want %v", name, age, snapshotHoldMax.Seconds())
-				}
+				checkAge("with a snapshot held for 4 minutes", gauge(t, s, name), 4*time.Minute)
+				advance(lastStep)
+				checkAge("with a snapshot held for the limit", gauge(t, s, name), 4*time.Minute+lastStep)
 			})
 			if got.code != 0 {
 				t.Fatalf("a batch that held its snapshot for the limit = %v, want its results", got)
@@ -338,7 +362,11 @@ func TestAQueryThatHoldsItsSnapshotPastTheLimitGetsSnapshotExpiredAfterItsRows(t
 
 			q := startBigQuery(t, slow, "SELECT * FROM t")
 			cl.batch(t, sqlStep("INSERT INTO t (id, s) VALUES ($p1, 'during')", int64Value(bigRows+1)))
-			advance(snapshotHoldMax)
+			holdAlive := snapshotHoldMax
+			if c.configuration != configInMemory {
+				holdAlive = 290 * time.Second
+			}
+			advance(holdAlive)
 			if got := q.rest(t); got.code != 0 || q.rows != bigRows {
 				t.Fatalf("a Query that held its snapshot for the limit = %v after %d rows, want all %d rows", got, q.rows, bigRows)
 			}

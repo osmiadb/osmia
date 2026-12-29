@@ -990,6 +990,7 @@ func TestTTLChunkBufferFullOutcomeFields(t *testing.T) {
 					Snapshots: l.snapshots,
 					Catalogs:  l.catalogs,
 					Now:       l.now,
+					MonoNow:   l.monoNow,
 					ReadLSN:   l.readLSN,
 					ConfirmedSnapshot: func(ctx context.Context, minLSN logentry.LSN) (*snapshots.Handle, error) {
 						snapCalls++
@@ -1046,6 +1047,7 @@ func TestTTLChunkBufferFullOutcomeFields(t *testing.T) {
 			Snapshots: l.snapshots,
 			Catalogs:  l.catalogs,
 			Now:       l.now,
+			MonoNow:   l.monoNow,
 			ReadLSN:   l.readLSN,
 			ConfirmedSnapshot: func(ctx context.Context, minLSN logentry.LSN) (*snapshots.Handle, error) {
 				snapCalls++
@@ -1091,6 +1093,7 @@ func TestTTLChunkBufferFullOutcomeFields(t *testing.T) {
 			Snapshots: l.snapshots,
 			Catalogs:  l.catalogs,
 			Now:       l.now,
+			MonoNow:   l.monoNow,
 			ReadLSN:   l.readLSN,
 			ConfirmedSnapshot: func(ctx context.Context, minLSN logentry.LSN) (*snapshots.Handle, error) {
 				snapCalls++
@@ -1437,6 +1440,7 @@ func TestTTLChunkPostCommitPeekFailure(t *testing.T) {
 			Snapshots: l.snapshots,
 			Catalogs:  l.catalogs,
 			Now:       l.now,
+			MonoNow:   l.monoNow,
 			ReadLSN:   l.readLSN,
 			ConfirmedSnapshot: func(ctx context.Context, minLSN logentry.LSN) (*snapshots.Handle, error) {
 				snapCalls++
@@ -1479,6 +1483,7 @@ func TestTTLChunkPostCommitPeekFailure(t *testing.T) {
 			Snapshots: l.snapshots,
 			Catalogs:  l.catalogs,
 			Now:       l.now,
+			MonoNow:   l.monoNow,
 			ReadLSN:   l.readLSN,
 			ConfirmedSnapshot: func(ctx context.Context, minLSN logentry.LSN) (*snapshots.Handle, error) {
 				snapCalls++
@@ -1529,6 +1534,7 @@ func TestTTLChunkPostCommitPeekFailure(t *testing.T) {
 			Snapshots: l.snapshots,
 			Catalogs:  l.catalogs,
 			Now:       l.now,
+			MonoNow:   l.monoNow,
 			ReadLSN:   l.readLSN,
 			ConfirmedSnapshot: func(ctx context.Context, minLSN logentry.LSN) (*snapshots.Handle, error) {
 				snapCalls++
@@ -1573,6 +1579,7 @@ func TestTTLChunkPostCommitPeekFailure(t *testing.T) {
 			Snapshots: l.snapshots,
 			Catalogs:  l.catalogs,
 			Now:       l.now,
+			MonoNow:   l.monoNow,
 			ReadLSN:   l.readLSN,
 			ConfirmedSnapshot: func(ctx context.Context, minLSN logentry.LSN) (*snapshots.Handle, error) {
 				snapCalls++

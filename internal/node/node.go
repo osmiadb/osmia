@@ -619,9 +619,8 @@ func open(o Options) (*Node, error) {
 		return nil, closePreShard(err)
 	}
 	opts.Tables.Timeline = kv.LiveTimeline{
-		ID:     kv.TimelineID(up.TimelineID()),
-		Now:    up.Now,
-		WakeAt: up.WakeAt,
+		ID:  kv.TimelineID(up.TimelineID()),
+		Now: up.Now,
 	}
 	tu, err = tokenuse.Open(o.FS, o.Dir, o.Clock, o.InMemory)
 	if err != nil {

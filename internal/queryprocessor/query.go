@@ -41,9 +41,8 @@ import (
 // A query is not a transaction: it keeps no record of its reads, so the size
 // of what it reads has no limit. While out makes the query wait, as a client
 // that does not read does, the query reads no more. When the query holds its
-// snapshot more than snapshots.HoldMax of leader time, it fails with
-// SNAPSHOT_EXPIRED. The rows that it passed to out before an error are the
-// first rows of the result.
+// snapshot more than snapshots.HoldMax, it fails with SNAPSHOT_EXPIRED. The
+// rows that it passed to out before an error are the first rows of the result.
 func (p *Processor) Query(ctx context.Context, tn tenant.Key, sql string, params ParamMap, out exec.Rows) error {
 	_, err := p.QueryPage(ctx, tn, sql, params, 0, "", out)
 	return err
@@ -120,6 +119,7 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 			Snapshots: p.snapshots,
 			Catalogs:  p.catalogs,
 			Now:       p.now,
+			MonoNow:   p.monoNow,
 			Lead:      p.lead,
 			Prepare: func(bindTx *multiview.MetaBindView) (multiview.PreparedScatter, error) {
 				ss := stmtStatsOf(p)

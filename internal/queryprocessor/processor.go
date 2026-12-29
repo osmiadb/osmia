@@ -458,7 +458,7 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 		stats:         c.Stats,
 		onClientWrite: c.OnClientWrite,
 	}
-	p.reader = newReader(c.Journal, c.Storage, adj.LeaderTime, services{
+	p.reader = newReader(c.Journal, c.Storage, adj.LeaderTime, c.Clock.MonoNow, services{
 		v7:     adj.NewV7,
 		server: srv,
 		sysLookup: func(ctx context.Context, tn tenant.Key, localLook catalog.Scan, yield func()) sysview.LookupFunc {
@@ -497,6 +497,7 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 		Snapshots:         p.snapshots,
 		Catalogs:          p.catalogs,
 		Now:               p.now,
+		MonoNow:           p.monoNow,
 		ReadLSN:           p.readLSN,
 		ConfirmedSnapshot: p.confirmedSnapshot,
 		SnapshotAt:        p.snapshot,
@@ -667,6 +668,7 @@ type reader struct {
 	journal   Journal
 	storage   Storage
 	now       func() time.Time
+	monoNow   func() clock.Mono
 	lead      exec.Leader
 	snapshots *snapshots.Registry
 	catalogs  *catalog.Versions
@@ -686,13 +688,14 @@ func (r *reader) statement(tx *account.Transaction) (*account.Statement, error) 
 	return st, nil
 }
 
-func newReader(journal Journal, storage Storage, now func() time.Time, lead exec.Leader, budget *memlimit.Budget) *reader {
+func newReader(journal Journal, storage Storage, now func() time.Time, monoNow func() clock.Mono, lead exec.Leader, budget *memlimit.Budget) *reader {
 	return &reader{
 		journal:   journal,
 		storage:   storage,
 		now:       now,
+		monoNow:   monoNow,
 		lead:      lead,
-		snapshots: snapshots.NewRegistry(now),
+		snapshots: snapshots.NewRegistry(monoNow),
 		catalogs:  catalog.NewVersions(),
 		plans:     plancache.New(budget),
 	}
@@ -739,7 +742,7 @@ func (r *reader) snapshot(ctx context.Context, lsn logentry.LSN, alone bool) (*s
 	if !alone {
 		view = r.stale.Apply(r.storage, view)
 	}
-	return snapshots.OpenHandle(view, r.snapshots, r.now(), r.catalogs), nil
+	return snapshots.OpenHandle(view, r.snapshots, r.now(), r.monoNow(), r.catalogs), nil
 }
 
 func (r *reader) readLSN(ctx context.Context) (logentry.LSN, error) {

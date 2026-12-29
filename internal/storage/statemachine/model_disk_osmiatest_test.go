@@ -640,9 +640,8 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 		start := v.Freeze().Now
 		ex := backgroundtest.New(t, v)
 		tl := kv.LiveTimeline{
-			ID:     kv.TimelineID{1},
-			Now:    func() time.Duration { return max(0, v.Now().Sub(start)) },
-			WakeAt: func(rem time.Duration) time.Time { return v.Now().Add(max(0, rem)) },
+			ID:  kv.TimelineID{1},
+			Now: func() time.Duration { return max(0, v.Now().Sub(start)) },
 		}
 		m, err := statemachine.Open(csfs, umDir, statemachine.Options{
 			Tables:            kv.Options{Clock: v, Timeline: tl, Executor: ex},

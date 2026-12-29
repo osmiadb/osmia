@@ -567,6 +567,7 @@ func installPauseOnConfirmedSnapshot(t *testing.T, p *Processor, adj Adjudicator
 		Snapshots: p.snapshots,
 		Catalogs:  p.catalogs,
 		Now:       p.now,
+		MonoNow:   p.monoNow,
 		ReadLSN:   p.readLSN,
 		ConfirmedSnapshot: func(ctx context.Context, minLSN logentry.LSN) (*snapshots.Handle, error) {
 			n := snapCalls.Add(1)

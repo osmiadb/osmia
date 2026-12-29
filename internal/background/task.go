@@ -220,6 +220,25 @@ func (t *task) schedule(at time.Time) {
 	}
 }
 
+// ScheduleAfter arms an idle task to run after d, measured as Next.After is.
+// Unlike Wake, it does nothing when the task is not idle. If d is not
+// positive, the task becomes able to run now.
+func (t *Task) ScheduleAfter(d time.Duration) { t.t.scheduleAfter(d) }
+
+func (t *task) scheduleAfter(d time.Duration) {
+	e := t.e
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if t.closing || t.state != idle {
+		return
+	}
+	e.gen++
+	if d <= 0 || !e.waitLocked(t, Next{After: d}) {
+		t.awake.Store(true)
+		e.readyLocked(t)
+	}
+}
+
 // Close starts no more steps of the task, cancels the context of its steps,
 // waits for the step in flight, and removes the task from the executor. It
 // does not wait for a failure function that is already running; Executor.Close

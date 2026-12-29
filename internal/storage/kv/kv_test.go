@@ -75,9 +75,8 @@ func openSteppedWith(t *testing.T, f base.Fixed, group func(key []byte) int) kvt
 	v.Freeze()
 	ex := backgroundtest.New(t, v)
 	tl := kv.LiveTimeline{
-		ID:     kv.TimelineID{1},
-		Now:    func() time.Duration { return max(0, v.Now().Sub(start)) },
-		WakeAt: func(rem time.Duration) time.Time { return v.Now().Add(max(0, rem)) },
+		ID:  kv.TimelineID{1},
+		Now: func() time.Duration { return max(0, v.Now().Sub(start)) },
 	}
 	return func(fsys vfs.FS, dir string, o kv.Options) (kv.Store, error) {
 		o.Clock, o.Group, o.Executor = v, group, ex

@@ -203,6 +203,9 @@ func (p *Pool) Add(h *CommitHistory) {
 	}
 	h.mu.Lock()
 	h.mu.pool = p
+	if !h.customClock {
+		h.clock = p.clk.MonoNow
+	}
 	cur := h.memoryLocked()
 	h.countedBytes.Store(cur)
 	h.hasDroppable.Store(len(h.segments) > 0 || len(h.pending) > 0)
@@ -224,7 +227,7 @@ func (p *Pool) Start(ex *background.Executor) {
 	p.mu.Lock()
 	p.task = t
 	p.unlock()
-	t.Schedule(p.clk.Now().Add(p.trimSpan))
+	t.ScheduleAfter(p.trimSpan)
 }
 
 // Close stops the periodic trim task if started and releases the shared
@@ -315,7 +318,7 @@ func (p *Pool) CheckInvariants() error {
 
 func (p *Pool) step(context.Context) (background.Next, error) {
 	p.Trim()
-	return background.Next{At: p.clk.Now().Add(p.trimSpan)}, nil
+	return background.Next{After: p.trimSpan}, nil
 }
 
 func (p *Pool) addUsed(delta int64) {

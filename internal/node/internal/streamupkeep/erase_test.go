@@ -83,7 +83,6 @@ func TestEraseStepCheckpointsWhenNeedsCheckpoint(t *testing.T) {
 				cpCalls.Add(1)
 				return m.Checkpoint()
 			},
-			UptimeWake: func(d time.Duration) time.Time { return clk.Now().Add(max(0, d)) },
 			RunConsumers: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
 				return false, nil
 			},
@@ -146,7 +145,6 @@ func TestRetireStepSyncsDropsAndRetriesOnFailure(t *testing.T) {
 				return nil
 			},
 			Checkpoint: func() error { return nil },
-			UptimeWake: func(d time.Duration) time.Time { return clk.Now().Add(max(0, d)) },
 			RunConsumers: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
 				return false, nil
 			},

@@ -62,9 +62,8 @@ func TestValueBacklogSustainedOverwrites(t *testing.T) {
 		start := clk.Freeze().Now
 		ex := backgroundtest.New(t, clk)
 		tl := kv.LiveTimeline{
-			ID:     kv.TimelineID{1},
-			Now:    func() time.Duration { return max(0, clk.Now().Sub(start)) },
-			WakeAt: func(rem time.Duration) time.Time { return clk.Now().Add(max(0, rem)) },
+			ID:  kv.TimelineID{1},
+			Now: func() time.Duration { return max(0, clk.Now().Sub(start)) },
 		}
 		s, err := kv.Open(fsys, "kv", kv.Options{
 			Clock:        clk,

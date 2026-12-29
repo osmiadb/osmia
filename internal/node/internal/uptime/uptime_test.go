@@ -101,12 +101,6 @@ func TestUptimeExcludesDowntimeAndHandlesBackwardJump(t *testing.T) {
 	if got := tr.Now(); got != 35*time.Second {
 		t.Fatalf("uptime after +5s from re-anchored clock = %s, want 35s", got)
 	}
-	if got, want := tr.WakeAt(-time.Second), clk.now; !got.Equal(want) {
-		t.Fatalf("WakeAt(-1s) = %v, want %v", got, want)
-	}
-	if got, want := tr.WakeAt(2*time.Minute), clk.now.Add(2*time.Minute); !got.Equal(want) {
-		t.Fatalf("WakeAt(2m) = %v, want %v", got, want)
-	}
 	if err := tr.Save(); err != nil {
 		t.Fatal(err)
 	}
@@ -119,6 +113,34 @@ func TestUptimeExcludesDowntimeAndHandlesBackwardJump(t *testing.T) {
 	}
 	if got := reopened.Now(); got != 35*time.Second {
 		t.Fatalf("uptime after 48h downtime = %s, want 35s", got)
+	}
+}
+
+func TestUptimeIgnoresWallClockJump(t *testing.T) {
+	fsys := vfs.NewMem()
+	if err := fsys.Mkdir("data"); err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	clk := &manualClock{now: t0}
+	tr, err := uptime.Open(fsys, "data", clk, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clk.set(t0.Add(20 * 24 * time.Hour))
+	if got := tr.Now(); got != 0 {
+		t.Fatalf("uptime after +20d wall jump = %s, want 0", got)
+	}
+	wrote, err := tr.SaveIfDue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wrote {
+		t.Fatal("SaveIfDue wrote after +20d wall jump with 0 monotonic progress")
+	}
+	clk.advance(time.Minute)
+	if got := tr.Now(); got != time.Minute {
+		t.Fatalf("uptime after +1m monotonic advance = %s, want 1m0s", got)
 	}
 }
 

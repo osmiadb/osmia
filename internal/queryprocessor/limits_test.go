@@ -38,6 +38,7 @@ func idleLeader() *Processor {
 			Snapshots:         nil,
 			Catalogs:          nil,
 			Now:               nil,
+			MonoNow:           nil,
 			ReadLSN:           nil,
 			ConfirmedSnapshot: nil,
 			SnapshotAt:        nil,

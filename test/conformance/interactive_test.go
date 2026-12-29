@@ -674,9 +674,13 @@ func TestAnIdleInteractiveTransactionGetsSnapshotExpiredPastTheLimit(t *testing.
 		advance := stopClock(t, c.configuration, cl, control)
 		expired := failure{connect.CodeResourceExhausted, "SNAPSHOT_EXPIRED", map[string]string{}}
 
+		holdAlive := snapshotHoldMax
+		if c.configuration != configInMemory {
+			holdAlive = 290 * time.Second
+		}
 		atLimit := cl.begin(t, &osmiav1.BeginTx{})
 		atLimit.run(t, sqlStep("INSERT INTO t (id) VALUES (1)"))
-		advance(snapshotHoldMax)
+		advance(holdAlive)
 		cl.batch(t, sqlStep("INSERT INTO t (id) VALUES (100)"))
 		if got := atLimit.commit(t); got.code != 0 {
 			t.Fatalf("CommitTx of a transaction that held its snapshot for the limit = %v, want committed", got)

@@ -121,8 +121,8 @@ type Runner struct {
 	busy       bool
 	retryRoom  bool
 	retryUntil opt.Val[time.Duration] // a reading of executor.Elapsed
-	lastPass   time.Time
-	due        time.Time
+	lastPass   clock.Mono
+	due        clock.Mono
 
 	sealBytes, rewriteBytes atomic.Uint64
 	sealRows                int64
@@ -305,10 +305,12 @@ func (r *Runner) step(ctx context.Context) (background.Next, error) {
 				return background.Next{After: rest}, nil
 			}
 			r.retryUntil = opt.None[time.Duration]()
-		} else if next := r.lastPass.Add(r.passInterval); !r.lastPass.IsZero() && r.clock.Now().Before(next) {
-			return background.Next{At: next}, nil
+		} else if !r.lastPass.IsZero() {
+			if rest := r.lastPass.Add(r.passInterval).Sub(r.clock.MonoNow()); rest > 0 {
+				return background.Next{After: rest}, nil
+			}
 		}
-		r.inPass, r.due, r.retryRoom = true, time.Time{}, false
+		r.inPass, r.due, r.retryRoom = true, clock.Mono{}, false
 		r.armed.Store(false)
 	}
 	ok, rest := r.turn.Claim(r.executor.Elapsed())
@@ -340,20 +342,21 @@ func (r *Runner) step(ctx context.Context) (background.Next, error) {
 	if r.retryRoom {
 		r.retryRoom = false
 		r.retryUntil = opt.Some(r.executor.Elapsed() + storagefixed.RoomRetryInterval)
-		r.lastPass = time.Time{}
+		r.lastPass = clock.Mono{}
 		return background.Next{After: storagefixed.RoomRetryInterval}, nil
 	}
-	r.lastPass = r.clock.Now()
+	now := r.clock.MonoNow()
+	r.lastPass = now
 	if r.armed.Swap(false) {
 		// An apply during the pass found the task awake and did not re-wake it.
 		r.armed.Store(true)
-		return background.Next{At: r.lastPass.Add(r.passInterval)}, nil
+		return background.Next{After: r.passInterval}, nil
 	}
 	switch {
 	case r.due.IsZero():
 		return background.Next{}, nil
-	case r.due.After(r.lastPass):
-		return background.Next{At: r.due}, nil
+	case now.Before(r.due):
+		return background.Next{After: r.due.Sub(now)}, nil
 	}
 	// A mark became due during the pass, after the step that inspected it.
 	return background.Next{More: true}, nil
@@ -404,7 +407,7 @@ func (r *Runner) syncAndCandidate(shardID ids.ShardID, parts []statemachine.Colu
 		st := r.ensurePartStamp(shardID, digest, hasDel, readNow)
 		if hasMark {
 			remaining := MarkRewriteAge - max(0, uptimeNow-st.MarkedAt)
-			due := r.uptime.WakeAt(remaining)
+			due := r.clock.MonoNow().Add(max(0, remaining))
 			if r.due.IsZero() || due.Before(r.due) {
 				r.due = due
 			}
@@ -581,21 +584,29 @@ func OnCorrupt(stop func(error)) func(error) {
 // Metrics aggregates osmia_columnar_* across all configured shards.
 func (r *Runner) Metrics() (metrics.Columnar, error) {
 	var out metrics.Columnar
-	var oldest int64
 	for _, m := range r.allMachines {
 		s := m.ColumnarStats()
 		out.SizeBytes += s.SizeBytes
 		out.Parts += s.Parts
 		out.PinnedBytes += s.PinnedBytes
 		out.DeletedDataParts += s.DeletedDataParts
-		if at := int64(s.DeletedDataOldestMicros); at > 0 && (oldest == 0 || at < oldest) {
-			oldest = at
-		}
 	}
 	out.CacheBytes = r.cache.Bytes()
 	out.SealBytes, out.RewriteBytes = r.sealBytes.Load(), r.rewriteBytes.Load()
-	if oldest > 0 {
-		out.DeletedDataOldestAge = max(r.clock.Now().Sub(time.UnixMicro(oldest)), 0)
+	if out.DeletedDataParts > 0 {
+		var oldest opt.Val[time.Duration]
+		for _, e := range r.uptime.Cparts() {
+			del, ok := e.Stamp.DeletedAt.Get()
+			if !ok {
+				continue
+			}
+			if cur, has := oldest.Get(); !has || del < cur {
+				oldest = opt.Some(del)
+			}
+		}
+		if del, ok := oldest.Get(); ok {
+			out.DeletedDataOldestAge = max(r.uptime.Now()-del, 0)
+		}
 	}
 	return out, nil
 }

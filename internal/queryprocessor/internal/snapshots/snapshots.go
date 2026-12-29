@@ -1,11 +1,12 @@
 // Package snapshots defines the storage snapshot contracts, the registry of
-// live snapshots with leader-time expiry, the snapshot Handle implementing
+// live snapshots with monotonic-clock expiry, the snapshot Handle implementing
 // txn.Snapshot, and the test-only stale-view defect switch.
 //
 // # Invariants
 //
-//   - Snapshot.lsn and Snapshot.taken are immutable after registration; only
-//     Registry.mu guards Snapshot.ended, Registry.live, and Registry.ended.
+//   - Snapshot.lsn, Snapshot.taken, and Snapshot.takenMono are immutable after
+//     registration; only Registry.mu guards Snapshot.ended, Registry.live, and
+//     Registry.ended.
 //   - External callers cannot register unwatched entries directly: OpenHandle
 //     registers a Handle owned snapshot, and Track atomically registers and
 //     attaches a watcher.
@@ -29,6 +30,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -92,11 +94,11 @@ type Journal interface {
 	ReadLSN(ctx context.Context) (logentry.LSN, error)
 }
 
-// HoldMax is the longest leader time for which a transaction or a query holds
-// its snapshot: from the leader time at which the leader took the snapshot, to
-// the last read of a query, or to the commit of a transaction. A transaction
-// or a query that holds its snapshot longer fails with SNAPSHOT_EXPIRED. The
-// limit keeps bounded the old versions that a snapshot keeps on the disk.
+// HoldMax is the longest monotonic duration for which a transaction or a query
+// holds its snapshot: from when the leader took the snapshot, to the last read
+// of a query, or to the commit of a transaction. A transaction or a query that
+// holds its snapshot longer fails with SNAPSHOT_EXPIRED. The limit keeps
+// bounded the old versions that a snapshot keeps on the disk.
 const HoldMax = commitrequest.HoldMax
 
 // defectStaleSnapshot gives a transaction that does not run alone, or a query,
@@ -144,13 +146,13 @@ func StateStopped() error {
 }
 
 // ExpiredError returns the SNAPSHOT_EXPIRED error of holder, which held its
-// snapshot for the leader time held.
+// snapshot for held.
 func ExpiredError(holder Holder, held time.Duration) error {
 	h := dberr.Sprintf("the transaction")
 	if holder == HolderQuery {
 		h = dberr.Sprintf("the query")
 	}
-	msg := dberr.Sprintf("%s held its snapshot for %s of leader time, which is over the limit of %s", h, dberr.DurationMsg(held), dberr.DurationMsg(HoldMax))
+	msg := dberr.Sprintf("%s held its snapshot for %s, which is over the limit of %s", h, dberr.DurationMsg(held), dberr.DurationMsg(HoldMax))
 	if holder == HolderQuery {
 		msg = dberr.Sprintf("%s; a new query that starts after the last row that arrived reads the rest", msg)
 	}
@@ -161,8 +163,8 @@ func ExpiredError(holder Holder, held time.Duration) error {
 // transactions and the queries in progress read. Its methods are safe for
 // concurrent use.
 type Registry struct {
-	// now gives the leader time.
-	now func() time.Time
+	// now gives the monotonic clock reading used to measure snapshot lifetimes.
+	now func() clock.Mono
 
 	mu sync.Mutex
 	// live maps each live snapshot to its holder that ends it when it
@@ -181,13 +183,15 @@ type watcher struct {
 	expire func(error)
 }
 
-// Snapshot is one live snapshot entry in a Registry. Its lsn and taken fields
-// are immutable after registration.
+// Snapshot is one live snapshot entry in a Registry. Its lsn, taken, and
+// takenMono fields are immutable after registration.
 type Snapshot struct {
 	// lsn is the LSN of the state that the snapshot reads.
 	lsn logentry.LSN
 	// taken is the leader time at which the leader took the snapshot.
 	taken time.Time
+	// takenMono is the monotonic clock reading at which the snapshot was taken.
+	takenMono clock.Mono
 	// ended is the error of EndAll that ended the snapshot, or nil. The
 	// mutex of the registry guards it.
 	ended error
@@ -199,16 +203,19 @@ func (s Snapshot) LSN() logentry.LSN { return s.lsn }
 // Taken returns the leader time at which the leader took the snapshot.
 func (s Snapshot) Taken() time.Time { return s.taken }
 
-// NewRegistry returns an empty registry whose limit is measured in the leader
-// time that now gives.
-func NewRegistry(now func() time.Time) *Registry {
+// TakenMono returns the monotonic clock reading at which the snapshot was taken.
+func (s Snapshot) TakenMono() clock.Mono { return s.takenMono }
+
+// NewRegistry returns an empty registry whose limit is measured on the
+// monotonic clock that now gives.
+func NewRegistry(now func() clock.Mono) *Registry {
 	return &Registry{now: now, live: map[*Snapshot]*watcher{}}
 }
 
-// add registers the snapshot of the state at lsn that the leader took at the
-// leader time taken.
-func (s *Registry) add(lsn logentry.LSN, taken time.Time) *Snapshot {
-	snap := &Snapshot{lsn: lsn, taken: taken}
+// add registers the snapshot of the state at lsn taken at leader time taken
+// and monotonic reading takenMono.
+func (s *Registry) add(lsn logentry.LSN, taken time.Time, takenMono clock.Mono) *Snapshot {
+	snap := &Snapshot{lsn: lsn, taken: taken, takenMono: takenMono}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	snap.ended = s.ended
@@ -216,11 +223,11 @@ func (s *Registry) add(lsn logentry.LSN, taken time.Time) *Snapshot {
 	return snap
 }
 
-// Track atomically registers a snapshot at (lsn, taken) and watches it with
-// holder and expire. If EndAll is already active, expire is called with the
-// ending error immediately after releasing the registry lock.
-func (s *Registry) Track(lsn logentry.LSN, taken time.Time, holder Holder, expire func(error)) *Snapshot {
-	snap := &Snapshot{lsn: lsn, taken: taken}
+// Track atomically registers a snapshot at (lsn, taken, takenMono) and watches
+// it with holder and expire. If EndAll is already active, expire is called with
+// the ending error immediately after releasing the registry lock.
+func (s *Registry) Track(lsn logentry.LSN, taken time.Time, takenMono clock.Mono, holder Holder, expire func(error)) *Snapshot {
+	snap := &Snapshot{lsn: lsn, taken: taken, takenMono: takenMono}
 	s.mu.Lock()
 	snap.ended = s.ended
 	s.live[snap] = &watcher{holder: holder, expire: expire}
@@ -255,9 +262,8 @@ func (s *Registry) Release(snap *Snapshot) {
 	delete(s.live, snap)
 }
 
-// Check returns SNAPSHOT_EXPIRED when the leader time is more than HoldMax
-// after the leader took snap. It returns the error of EndAll when EndAll ended
-// snap.
+// Check returns SNAPSHOT_EXPIRED when the monotonic clock is more than HoldMax
+// after snap was taken. It returns the error of EndAll when EndAll ended snap.
 func (s *Registry) Check(snap *Snapshot, holder Holder) error {
 	s.mu.Lock()
 	ended := snap.ended
@@ -265,7 +271,7 @@ func (s *Registry) Check(snap *Snapshot, holder Holder) error {
 	if ended != nil {
 		return ended
 	}
-	if held := s.now().Sub(snap.taken); held > HoldMax {
+	if held := s.now().Sub(snap.takenMono); held > HoldMax {
 		return ExpiredError(holder, held)
 	}
 	return nil
@@ -282,7 +288,7 @@ func (s *Registry) Expire() {
 	var ends []ending
 	s.mu.Lock()
 	for snap, w := range s.live {
-		if held := now.Sub(snap.taken); w != nil && held > HoldMax {
+		if held := now.Sub(snap.takenMono); w != nil && held > HoldMax {
 			ends = append(ends, ending{w.expire, ExpiredError(w.holder, held)})
 		}
 	}
@@ -354,15 +360,15 @@ func (s *Registry) Len() int {
 	return len(s.live)
 }
 
-// OldestAge returns the leader time since the leader took the oldest live
-// snapshot, or 0 when no snapshot lives.
+// OldestAge returns the monotonic duration since the oldest live snapshot was
+// taken, or 0 when no snapshot lives.
 func (s *Registry) OldestAge() time.Duration {
 	now := s.now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var age time.Duration
 	for snap := range s.live {
-		age = max(age, now.Sub(snap.taken))
+		age = max(age, now.Sub(snap.takenMono))
 	}
 	return age
 }
@@ -381,12 +387,13 @@ type Handle struct {
 
 var _ txn.Snapshot = (*Handle)(nil)
 
-// OpenHandle registers view in reg at taken, takes its decoded catalog version
-// from catalogs, and returns a Handle owning all three resources.
-func OpenHandle(view View, reg *Registry, taken time.Time, catalogs *catalog.Versions) *Handle {
+// OpenHandle registers view in reg at taken and takenMono, takes its decoded
+// catalog version from catalogs, and returns a Handle owning all three
+// resources.
+func OpenHandle(view View, reg *Registry, taken time.Time, takenMono clock.Mono, catalogs *catalog.Versions) *Handle {
 	return &Handle{
 		View:      view,
-		entry:     reg.add(view.LSN(), taken),
+		entry:     reg.add(view.LSN(), taken, takenMono),
 		snapshots: reg,
 		catalog:   catalogs.Take(view.CatalogVersion()),
 		catalogs:  catalogs,
@@ -401,6 +408,9 @@ func (h *Handle) Registry() *Registry { return h.snapshots }
 
 // Taken returns the leader time at which the leader took the snapshot.
 func (h *Handle) Taken() time.Time { return h.entry.taken }
+
+// TakenMono returns the monotonic clock reading at which the snapshot was taken.
+func (h *Handle) TakenMono() clock.Mono { return h.entry.takenMono }
 
 // Catalog returns the decoded catalog of the catalog version of the state.
 func (h *Handle) Catalog() *catalog.Version { return h.catalog }

@@ -51,7 +51,7 @@ func TestPoolWindowOverrideSetsTrimSpanToHalfWindow(t *testing.T) {
 
 func TestPoolScenesAndHistoryDropSkipsLimitedDefect(t *testing.T) {
 	t.Run("age_emptied_scene_counts_only_nonempty_pool_ending_empty", func(t *testing.T) {
-		t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+		t0 := clock.MonoFromElapsed(0)
 		now := t0
 		emptyPool := NewPool(clock.Real{}, nil)
 		t.Cleanup(func() { _ = emptyPool.Close() })
@@ -63,7 +63,7 @@ func TestPoolScenesAndHistoryDropSkipsLimitedDefect(t *testing.T) {
 
 		pool := NewPool(clock.Real{}, nil)
 		t.Cleanup(func() { _ = pool.Close() })
-		h := NewCommitHistory(0, WithWindow(200*time.Millisecond), WithClock(func() time.Time { return now }))
+		h := NewCommitHistory(0, WithWindow(200*time.Millisecond), WithClock(func() clock.Mono { return now }))
 		pool.Add(h)
 		h.Add(5, points("\x01a"))
 

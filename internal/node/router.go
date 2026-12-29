@@ -10,6 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -34,6 +35,9 @@ func (s nodeShard) Storage() queryprocessor.Storage { return stateViews{s.unit.m
 func (s nodeShard) Journal() queryprocessor.Journal { return s.unit.log }
 func (s nodeShard) LeaderTime() time.Time {
 	return termAdjudicator{n: s.n, sh: s.unit}.LeaderTime()
+}
+func (s nodeShard) MonoNow() clock.Mono {
+	return s.n.o.Clock.MonoNow()
 }
 func (s nodeShard) Processor() (*queryprocessor.Processor, bool) {
 	return s.unit.proc, s.unit.proc != nil

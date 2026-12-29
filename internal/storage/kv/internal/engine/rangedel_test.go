@@ -194,9 +194,8 @@ func TestTheFlushAppliesTheDeletedRangeToEachSlice(t *testing.T) {
 	mem := vfs.NewMem()
 	o := options(mem, mergeFixed(), nil)
 	o.Timeline = LiveTimeline{
-		ID:     base.TimelineID{1},
-		Now:    func() time.Duration { return max(0, o.Clock.Now().Sub(Start)) },
-		WakeAt: func(d time.Duration) time.Time { return o.Clock.Now().Add(max(0, d)) },
+		ID:  base.TimelineID{1},
+		Now: func() time.Duration { return max(0, o.Clock.Now().Sub(Start)) },
 	}
 	e := mustOpen(t, o)
 	f1, f2, f3, f5, f4 := layoutTimes(t, e)
@@ -363,9 +362,8 @@ func TestAfterTheOpenAnOldTimeCountsFromTheOpen(t *testing.T) {
 	// Verified, and newest to localNow in a single manifest write.
 	c.Advance(72 * time.Hour)
 	o.Timeline = LiveTimeline{
-		ID:     base.TimelineID{2},
-		Now:    func() time.Duration { return max(0, c.Now().Sub(Start)) },
-		WakeAt: func(d time.Duration) time.Time { return c.Now().Add(max(0, d)) },
+		ID:  base.TimelineID{2},
+		Now: func() time.Duration { return max(0, c.Now().Sub(Start)) },
 	}
 	e = mustOpen(t, o)
 	next := func() step { return nextStep(e.current(), false, e.tick(), false, &e.fixed) }

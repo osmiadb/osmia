@@ -85,7 +85,7 @@ func TestACommitEndsTheSnapshotOfAQueryThatWaitsPastTheLimit(t *testing.T) {
 		if n := l.Snapshots().Len(); n != 1 {
 			t.Fatalf("%d snapshots live after a commit before the limit of the query, want the snapshot of the query", n)
 		}
-		c.set(t0.Add(snapshots.HoldMax + time.Nanosecond))
+		c.advance(snapshots.HoldMax + time.Nanosecond)()
 		batch(t, l, step("INSERT INTO t (id, s) VALUES (-2, 'after')"))
 		if n := l.Snapshots().Len(); n != 0 {
 			t.Errorf("%d snapshots live after a commit past the limit of the query, want none", n)

@@ -108,7 +108,7 @@ type config struct {
 	window     time.Duration
 	segSpan    time.Duration
 	hasSegSpan bool
-	now        func() time.Time
+	now        func() clock.Mono
 }
 
 // Option configures a CommitHistory at construction time.
@@ -142,7 +142,7 @@ func WithSegmentSpan(d time.Duration) Option {
 }
 
 // WithClock overrides the monotonic clock source read under CommitHistory.mu.
-func WithClock(now func() time.Time) Option {
+func WithClock(now func() clock.Mono) Option {
 	return func(cfg *config) {
 		if now != nil {
 			cfg.now = now
@@ -169,9 +169,10 @@ type CommitHistory struct {
 	segBytes           int64
 	window             time.Duration
 	segSpan            time.Duration
-	clock              func() time.Time
+	clock              func() clock.Mono
+	customClock        bool
 	hasNow             bool
-	lastNow            time.Time
+	lastNow            clock.Mono
 	appliedLSN         logentry.LSN
 	appliedTail        []appliedEntry
 	appliedHead        int
@@ -184,7 +185,8 @@ type CommitHistory struct {
 
 // NewCommitHistory returns an empty CommitHistory whose continuous-apply floor
 // is floor, configured with MaxHistoryBytes and Window (both overridable by
-// testport in test-only builds), SegmentSpan, and clock.Monotonic unless opts
+// testport in test-only builds), SegmentSpan, and clock.Real.MonoNow (replaced
+// by the Pool's MonoNow when added to a Pool without WithClock) unless opts
 // override them.
 func NewCommitHistory(floor logentry.LSN, opts ...Option) *CommitHistory {
 	window := Window
@@ -195,12 +197,15 @@ func NewCommitHistory(floor logentry.LSN, opts ...Option) *CommitHistory {
 		maxBytes: testport.WatchHistoryBudget(MaxHistoryBytes),
 		window:   window,
 		segSpan:  SegmentSpan,
-		now:      clock.Monotonic,
 	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
 		}
+	}
+	customClock := cfg.now != nil
+	if cfg.now == nil {
+		cfg.now = clock.Real{}.MonoNow
 	}
 	if cfg.maxBytes <= 0 {
 		cfg.maxBytes = MaxHistoryBytes
@@ -212,15 +217,16 @@ func NewCommitHistory(floor logentry.LSN, opts ...Option) *CommitHistory {
 		cfg.segSpan = min(SegmentSpan, max(time.Nanosecond, cfg.window/11))
 	}
 	return &CommitHistory{
-		conflict:   laneBounds{floor: floor},
-		watchOnly:  laneBounds{floor: floor},
-		backfill:   laneBounds{floor: floor},
-		max:        cfg.maxBytes,
-		segBytes:   max(1, cfg.maxBytes/16),
-		window:     cfg.window,
-		segSpan:    cfg.segSpan,
-		clock:      cfg.now,
-		appliedLSN: floor,
+		conflict:    laneBounds{floor: floor},
+		watchOnly:   laneBounds{floor: floor},
+		backfill:    laneBounds{floor: floor},
+		max:         cfg.maxBytes,
+		segBytes:    max(1, cfg.maxBytes/16),
+		window:      cfg.window,
+		segSpan:     cfg.segSpan,
+		clock:       cfg.now,
+		customClock: customClock,
+		appliedLSN:  floor,
 	}
 }
 
@@ -230,9 +236,9 @@ func NewCommitHistoryWithBudget(floor logentry.LSN, maxBytes int64) *CommitHisto
 	return NewCommitHistory(floor, WithBudget(maxBytes))
 }
 
-func (c *CommitHistory) nowLocked() time.Time {
+func (c *CommitHistory) nowLocked() clock.Mono {
 	raw := c.clock()
-	if !c.hasNow || raw.After(c.lastNow) {
+	if !c.hasNow || c.lastNow.Before(raw) {
 		c.lastNow = raw
 		c.hasNow = true
 	}
@@ -332,7 +338,7 @@ func (c *CommitHistory) compactEmptyPendingLocked() {
 	}
 }
 
-func (c *CommitHistory) trimExpiredLocked(now time.Time) {
+func (c *CommitHistory) trimExpiredLocked(now clock.Mono) {
 	dropped := 0
 	skipLimited := defectHistoryDropSkipsLimited()
 	for dropped < len(c.segments) && now.Sub(c.segments[dropped].lastAt) > c.window {
@@ -411,7 +417,7 @@ func (c *CommitHistory) consumeAppliedTicketLocked(ticket logentry.Ticket) bool 
 	return false
 }
 
-func (c *CommitHistory) appliedTargetLocked(lsn logentry.LSN, term logentry.Term, now time.Time, estBytes int64) int {
+func (c *CommitHistory) appliedTargetLocked(lsn logentry.LSN, term logentry.Term, now clock.Mono, estBytes int64) int {
 	// Keep c.segments ordered by non-decreasing maxLSN.
 	if n := len(c.segments); n > 0 && lsn <= c.segments[n-1].maxLSN {
 		i := sort.Search(n, func(i int) bool { return c.segments[i].maxLSN >= lsn })
@@ -551,7 +557,7 @@ func (c *CommitHistory) drainPendingThroughLocked(targetLSN logentry.LSN, matchT
 	return matchedConflict, matchedBackfill
 }
 
-func (c *CommitHistory) pendingTargetLocked(term logentry.Term, lsn logentry.LSN, now time.Time, addRanges int, addBytes int64) *pendingSegment {
+func (c *CommitHistory) pendingTargetLocked(term logentry.Term, lsn logentry.LSN, now clock.Mono, addRanges int, addBytes int64) *pendingSegment {
 	if n := len(c.pending); n > 0 {
 		last := &c.pending[n-1]
 		if last.term == term &&

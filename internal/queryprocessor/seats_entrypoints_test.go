@@ -1491,6 +1491,7 @@ func newCoordinatorForTest(sp *Processor, role sharedrefs.ShardRole) *sharedrefs
 		Snapshots:         sp.snapshots,
 		Catalogs:          sp.catalogs,
 		Now:               sp.now,
+		MonoNow:           sp.monoNow,
 		ReadLSN:           sp.readLSN,
 		ConfirmedSnapshot: sp.confirmedSnapshot,
 		SnapshotAt:        sp.snapshot,

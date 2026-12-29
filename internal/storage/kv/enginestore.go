@@ -111,7 +111,6 @@ type EngineStore struct {
 	brokenCtx    context.Context
 	cancelBroken context.CancelFunc
 	liveNow      func() time.Duration
-	liveWakeAt   func(remaining time.Duration) time.Time
 
 	// flush owns flush-stage wake scheduling, catch-up signaling, and
 	// no-room / View-release retry coordination.
@@ -228,7 +227,6 @@ func Open(fsys vfs.FS, dir string, o Options) (*EngineStore, error) {
 	}
 	if live, ok := engineTimeline.(engine.LiveTimeline); ok {
 		s.liveNow = live.Now
-		s.liveWakeAt = live.WakeAt
 	}
 	e, err := engine.Open(engine.Options{
 		FS: fsys, Dir: dir, Fixed: fixed, Group: o.Group, Clock: o.Clock,
@@ -333,12 +331,15 @@ func (s *EngineStore) releaseActiveStep() {
 	}
 }
 
-func (s *EngineStore) wakeAtDeadline(at time.Time) time.Time {
-	if at.IsZero() || s.liveNow == nil || s.liveWakeAt == nil {
-		return time.Time{}
+func (s *EngineStore) rewriteNext(at time.Time) background.Next {
+	if at.IsZero() || s.liveNow == nil {
+		return background.Next{}
 	}
 	rem := at.Sub(base.UptimeOrigin()) - max(0, s.liveNow())
-	return s.liveWakeAt(rem)
+	if rem <= 0 {
+		return background.Next{More: true}
+	}
+	return background.Next{After: rem}
 }
 
 // step is the step of the task. It runs one step of the storage engine
@@ -364,7 +365,7 @@ func (s *EngineStore) step(context.Context) (background.Next, error) {
 	case p.Kind == engine.StepNone:
 		s.stepSlot.leaveTask(s.taskWaiter)
 		s.turn.Leave()
-		return background.Next{At: s.wakeAtDeadline(p.Rewrite)}, nil
+		return s.rewriteNext(p.Rewrite), nil
 	}
 	var lease *stepLease
 	heldTurn := false

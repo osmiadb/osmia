@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -60,7 +61,8 @@ func (r *stubRef) Check(logentry.LSN, []commitrequest.Range) (commitrequest.Reas
 }
 
 func TestAlignRetriesOnCatalogMismatchAndClosesStaleSnapshots(t *testing.T) {
-	reg := snapshots.NewRegistry(func() time.Time { return time.Unix(10, 0) })
+	m0 := clock.MonoFromElapsed(0)
+	reg := snapshots.NewRegistry(func() clock.Mono { return m0 })
 	cats := catalog.NewVersions()
 	barrier := &stubBarrier{}
 	d1 := &stubView{lsn: 1, catVer: 10}
@@ -85,11 +87,12 @@ func TestAlignRetriesOnCatalogMismatchAndClosesStaleSnapshots(t *testing.T) {
 		Snapshots: reg,
 		Catalogs:  cats,
 		Now:       func() time.Time { return time.Unix(10, 0) },
+		MonoNow:   func() clock.Mono { return m0 },
 		ReadLSN:   func(context.Context) (logentry.LSN, error) { return 1, nil },
 		ConfirmedSnapshot: func(context.Context, logentry.LSN) (*snapshots.Handle, error) {
 			v := dataViews[dataIdx]
 			dataIdx++
-			return snapshots.OpenHandle(v, reg, time.Unix(10, 0), cats), nil
+			return snapshots.OpenHandle(v, reg, time.Unix(10, 0), m0, cats), nil
 		},
 		SnapshotAt: func(context.Context, logentry.LSN, bool) (*snapshots.Handle, error) {
 			return nil, errors.New("unexpected SnapshotAt")
@@ -101,7 +104,7 @@ func TestAlignRetriesOnCatalogMismatchAndClosesStaleSnapshots(t *testing.T) {
 		},
 		MinCatalogVersion: func(context.Context) (logentry.LSN, bool) { return 0, false },
 	})
-	s := snapshots.OpenHandle(d1, reg, time.Unix(10, 0), cats)
+	s := snapshots.OpenHandle(d1, reg, time.Unix(10, 0), m0, cats)
 	data, shared, err := coord.Align(t.Context(), tenant.Key{}, s, 0, func(*snapshots.Handle) (bool, error) { return true, nil })
 	if err != nil {
 		t.Fatal(err)
@@ -138,6 +141,7 @@ func TestTenantSnapshotPropagatesBarrierError(t *testing.T) {
 		Snapshots: nil,
 		Catalogs:  nil,
 		Now:       nil,
+		MonoNow:   nil,
 		ReadLSN:   nil,
 		ConfirmedSnapshot: func(context.Context, logentry.LSN) (*snapshots.Handle, error) {
 			t.Fatal("ConfirmedSnapshot must not run when barrier fails")
@@ -181,6 +185,7 @@ func TestShardRoleTopologyAndRefAccess(t *testing.T) {
 			Snapshots:         nil,
 			Catalogs:          nil,
 			Now:               nil,
+			MonoNow:           nil,
 			ReadLSN:           nil,
 			ConfirmedSnapshot: nil,
 			SnapshotAt:        nil,

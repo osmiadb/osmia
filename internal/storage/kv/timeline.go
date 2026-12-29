@@ -25,11 +25,10 @@ func (InspectMode) engineMode() engine.TimelineMode { return engine.InspectMode{
 
 // LiveTimeline binds an EngineStore to a node's cumulative-uptime timeline.
 type LiveTimeline struct {
-	ID     TimelineID
-	Now    func() time.Duration
-	WakeAt func(remaining time.Duration) time.Time
+	ID  TimelineID
+	Now func() time.Duration
 }
 
 func (l LiveTimeline) engineMode() engine.TimelineMode {
-	return engine.LiveTimeline{ID: l.ID, Now: l.Now, WakeAt: l.WakeAt}
+	return engine.LiveTimeline{ID: l.ID, Now: l.Now}
 }

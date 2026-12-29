@@ -1223,3 +1223,68 @@ func TestColbuildSameHashRewriteStampsDirtyPart(t *testing.T) {
 		t.Fatalf("stamp after same-hash dirty rewrite = (%+v, %v), want MarkedAt=%v without DeletedAt", st, ok, wantAt)
 	}
 }
+
+type wallOffsetClock struct {
+	base *clock.Virtual
+	wall atomic.Int64
+}
+
+func (c *wallOffsetClock) Now() time.Time      { return c.base.Now().Add(time.Duration(c.wall.Load())) }
+func (c *wallOffsetClock) MonoNow() clock.Mono { return c.base.MonoNow() }
+
+func TestColumnarDeletedDataAgeIgnoresWallClockCorrection(t *testing.T) {
+	h, _, codes := testHalter()
+	disk := newLimitedDisk(1 << 40)
+	reg, err := metrics.NewRegistry(func() uint64 { return 0 }, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vc := clock.NewVirtual(clock.Real{})
+	clk := &wallOffsetClock{base: vc}
+	n, err := Open(withExecutor(t, Options{FS: disk, Dir: "data", Clock: clk, Stop: h.Stop, Metrics: reg}))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	n.columnar.SetSealRows(64)
+	p, err := n.Lead(t.Context())
+	if err != nil {
+		_ = n.Close(context.Background(), false)
+		t.Fatalf("Lead: %v", err)
+	}
+	c := &colNode{t: t, n: n, p: p, vc: vc, disk: disk, reg: reg, codes: codes, sealRows: 64}
+	t.Cleanup(func() {
+		disk.avail.Store(1 << 40)
+		if cerr := n.Close(context.Background(), true); cerr != nil {
+			t.Errorf("Close: %v", cerr)
+		}
+		if len(*codes) != 0 {
+			t.Errorf("the process stopped with the exit codes %v", *codes)
+		}
+	})
+	c.createFacts()
+	tns, _ := c.tenants(2, true)
+	c.insert(tns[0], 0, 40)
+	c.insert(tns[1], 100, 140)
+	c.run()
+
+	// Wall clock ran ahead by 2 hours when PURGE TENANT commits, then is corrected back.
+	c.n.o.Executor.Pause(background.Maintenance)
+	clk.wall.Store(int64(2 * time.Hour))
+	c.exec(tns[0], "PURGE TENANT")
+	if got := c.metric("osmia_columnar_deleted_data_parts"); got != "osmia_columnar_deleted_data_parts 1" {
+		t.Fatalf("after purge /metrics has %q, want 1 deleted part", got)
+	}
+	clk.wall.Store(0)
+	if _, err := vc.Advance(time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	line := c.metric("osmia_columnar_deleted_data_oldest_age_seconds")
+	var age float64
+	if _, err := fmt.Sscanf(line, "osmia_columnar_deleted_data_oldest_age_seconds %f", &age); err != nil {
+		t.Fatalf("parse %q: %v", line, err)
+	}
+	if age < 60 || age > 70 {
+		t.Fatalf("%q after correcting +2h wall clock back and advancing M 1m, want age in [60, 70]", line)
+	}
+	c.n.o.Executor.Resume(background.Maintenance)
+}

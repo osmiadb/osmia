@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -41,6 +42,7 @@ type Shard interface {
 	Storage() snapshots.Storage
 	Journal() snapshots.Journal
 	LeaderTime() time.Time
+	MonoNow() clock.Mono
 	BeginInFlight() (release func(), err error)
 	Snapshots() (*snapshots.Registry, bool)
 	WaitAllRefTickets(ctx context.Context) error
@@ -92,10 +94,11 @@ func CrossScope(ref sharedrefs.RefAccess) QueryScope { return crossScope{ref: re
 type shardSnap struct {
 	shard           Shard
 	id              ids.ShardID
-	now             func() time.Time
+	monoNow         func() clock.Mono
 	view            snapshots.View
 	lsn             logentry.LSN
 	taken           time.Time
+	takenMono       clock.Mono
 	releaseInFlight func()
 
 	mu       sync.RWMutex
@@ -214,10 +217,11 @@ func openShardSnapshot(ctx context.Context, sh Shard, minLSN logentry.LSN) (*sha
 	return &shardSnap{
 		shard:           sh,
 		id:              sh.ID(),
-		now:             sh.LeaderTime,
+		monoNow:         sh.MonoNow,
 		view:            view,
 		lsn:             view.LSN(),
 		taken:           sh.LeaderTime(),
+		takenMono:       sh.MonoNow(),
 		releaseInFlight: release,
 	}, nil
 }
@@ -323,6 +327,7 @@ type ScatterDeps struct {
 	Snapshots            *snapshots.Registry
 	Catalogs             *catalog.Versions
 	Now                  func() time.Time
+	MonoNow              func() clock.Mono
 	Lead                 exec.Leader
 	Prepare              func(tx *MetaBindView) (PreparedScatter, error)
 	NewStatement         func(tx *account.Transaction) (*account.Statement, error)
@@ -476,7 +481,7 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 		var opened []*shardSnap
 		var ref *shardSnap
 		if shared {
-			ref, opened, err = openCrossShards(ctx, crossRef, deps.Now, targetShards, sharedTables(pl), metaCatVer)
+			ref, opened, err = openCrossShards(ctx, crossRef, deps.MonoNow, targetShards, sharedTables(pl), metaCatVer)
 		} else if scope.isCross() && len(targetShards) > 0 {
 			opened, err = openTenantShards(ctx, targetShards)
 		} else if len(targetShards) > 0 {
@@ -543,7 +548,7 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 			mv.tableType[path.Target.Def.ID] = path.Target.Def.TenantTypeID()
 		}
 
-		mv.snapEntry = deps.Snapshots.Track(metaSnap.lsn, metaSnap.taken, snapshots.HolderQuery, mv.expire)
+		mv.snapEntry = deps.Snapshots.Track(metaSnap.lsn, metaSnap.taken, metaSnap.takenMono, snapshots.HolderQuery, mv.expire)
 		mv.watchShards()
 
 		if deps.EnableSeats != nil {
@@ -566,7 +571,7 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 
 var errCatalogAdvanced = errors.New("the projection of the SHARED tables has a later catalog than the query")
 
-func openCrossShards(ctx context.Context, ref sharedrefs.RefAccess, now func() time.Time, shards []Shard, tables []ids.ObjectID, catVer logentry.LSN) (*shardSnap, []*shardSnap, error) {
+func openCrossShards(ctx context.Context, ref sharedrefs.RefAccess, monoNow func() clock.Mono, shards []Shard, tables []ids.ObjectID, catVer logentry.LSN) (*shardSnap, []*shardSnap, error) {
 	reads := make([]commitrequest.Range, 0, 4*len(tables))
 	for _, id := range tables {
 		for _, sp := range catalog.SharedSpans(id) {
@@ -595,7 +600,7 @@ func openCrossShards(ctx context.Context, ref sharedrefs.RefAccess, now func() t
 			return nil, nil, errors.Join(err, g1.Close())
 		}
 		if _, _, moved := ref.Ref().Check(g1.LSN(), reads); !moved {
-			snap := &shardSnap{id: "ref", now: now, view: snapshots.HandleView{Handle: g1}, lsn: g1.LSN(), taken: g1.Taken()}
+			snap := &shardSnap{id: "ref", monoNow: monoNow, view: snapshots.HandleView{Handle: g1}, lsn: g1.LSN(), taken: g1.Taken(), takenMono: g1.TakenMono()}
 			return snap, opened, nil
 		}
 		for _, sn := range opened {
@@ -720,7 +725,7 @@ func (mv *MultiView) checkExpired() error {
 		return err
 	}
 	for _, sn := range mv.all {
-		if held := sn.now().Sub(sn.taken); held > snapshots.HoldMax {
+		if held := sn.monoNow().Sub(sn.takenMono); held > snapshots.HoldMax {
 			return snapshots.ExpiredError(snapshots.HolderQuery, held)
 		}
 	}
@@ -757,7 +762,7 @@ func (mv *MultiView) watchShards() {
 		if !ok || subReg == mv.snapshots {
 			continue
 		}
-		e := subReg.Track(sn.lsn, sn.taken, snapshots.HolderQuery, mv.expire)
+		e := subReg.Track(sn.lsn, sn.taken, sn.takenMono, snapshots.HolderQuery, mv.expire)
 		mv.shardEntries = append(mv.shardEntries, shardEntry{subReg, e})
 	}
 }

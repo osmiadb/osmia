@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -50,6 +51,7 @@ func TestOpenCrossShardsRetriesAfterAWriteToAnyRowData(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := func() time.Time { return time.Unix(10, 0) }
+	monoNow := func() clock.Mono { return clock.MonoFromElapsed(0) }
 	for name, span := range map[string]keyspace.Span{
 		"row":          tablekey.TableRowGroupSpan(id),
 		"index entry":  ix,
@@ -63,9 +65,10 @@ func TestOpenCrossShardsRetriesAfterAWriteToAnyRowData(t *testing.T) {
 		}
 		access, ok := sharedrefs.NewCoordinator(sharedrefs.Deps{
 			Role:              role,
-			Snapshots:         snapshots.NewRegistry(now),
+			Snapshots:         snapshots.NewRegistry(monoNow),
 			Catalogs:          catalog.NewVersions(),
 			Now:               now,
+			MonoNow:           monoNow,
 			ReadLSN:           nil,
 			ConfirmedSnapshot: nil,
 			SnapshotAt:        nil,
@@ -75,7 +78,7 @@ func TestOpenCrossShardsRetriesAfterAWriteToAnyRowData(t *testing.T) {
 		if !ok {
 			t.Fatal("the coordinator of the Meta Shard has no CrossRef")
 		}
-		snap, _, err := openCrossShards(t.Context(), access, now, nil, []catalog.ObjectID{id}, 1)
+		snap, _, err := openCrossShards(t.Context(), access, monoNow, nil, []catalog.ObjectID{id}, 1)
 		if err != nil {
 			t.Fatalf("%s: openCrossShards: %v", name, err)
 		}

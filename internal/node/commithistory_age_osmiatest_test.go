@@ -223,9 +223,9 @@ func TestShortWindowTxConflictAndReadOnlyQuery(t *testing.T) {
 
 		// Install a short-window CommitHistory via constructor options on shA
 		// and restart shA's term so its Adjudicator uses the short window.
-		now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+		now := clock.MonoFromElapsed(0)
 		var nowMu sync.Mutex
-		readNow := func() time.Time {
+		readNow := func() clock.Mono {
 			nowMu.Lock()
 			defer nowMu.Unlock()
 			return now

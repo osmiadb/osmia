@@ -830,11 +830,13 @@ func TestADeliveryThatReachesMaxDeliverComesNoMore(t *testing.T) {
 }
 
 // Extend of the receipt of a scheduled event of VISIBLE AFTER moves its
-// visible_at to the time of the Extend plus its period. An event of VISIBLE
-// AT has no period, so Extend of its receipt fails with RECEIPT_INVALID.
-// CANCEL ON the Stream with the receipt deletes the
-// event. A receipt of a scheduled event does not settle, and the extension
-// of a delivery does not take it.
+// visible_at to the time of the Extend plus its period, both for a global
+// Stream and for a Stream with TENANT KEY. Extend of a scheduled receipt of
+// a tenant on a global target without a tenant fails with TENANT_MISMATCH.
+// An event of VISIBLE AT has no period, so Extend of its receipt fails with
+// RECEIPT_INVALID. CANCEL ON the Stream with the receipt deletes the event.
+// A receipt of a scheduled event does not settle, and the extension of a
+// delivery does not take it.
 func TestExtendAndCancelOfScheduledEvents(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -870,7 +872,7 @@ func TestExtendAndCancelOfScheduledEvents(t *testing.T) {
 			cl.checkTx(t, "acme", "SELECT type FROM tev ORDER BY _seq", []*osmiav1.Column{{Name: "type", Type: "Nullable(STRING)"}}, nil, true)
 			adv(5 * time.Second)
 			checkVisible(t, c, cl, "SELECT type FROM ev ORDER BY _seq", []*osmiav1.Column{{Name: "type", Type: "Nullable(STRING)"}}, typeRows("after"))
-			cl.checkTx(t, "acme", "SELECT type FROM tev ORDER BY _seq", []*osmiav1.Column{{Name: "type", Type: "Nullable(STRING)"}}, typeRows("tafter"), true)
+			checkAfterAdvance(t, c.configuration, cl, "acme", "SELECT type FROM tev ORDER BY _seq", typeRows("tafter"))
 			if got := cl.settleReasons(t, extendScheduled(after, "ev", ""), extendScheduled(ofAcme, "public.tev", "acme"), cancelAction(cancel, "ev", "")); !slices.Equal(got, []string{"RECEIPT_INVALID", "RECEIPT_INVALID", "RECEIPT_INVALID"}) {
 				t.Errorf("Extend and CANCEL of an event that is visible or canceled = %q, want RECEIPT_INVALID", got)
 			}

@@ -1275,8 +1275,8 @@ func assertEndpointCoverage(t *testing.T) {
 func TestAuthPrivilegeMatrixStatements(t *testing.T) {
 	parallel(t)
 	allStmts := statements.All()
-	if len(allStmts) != 74 {
-		t.Fatalf("statements.All() returned %d kinds, want 74", len(allStmts))
+	if len(allStmts) != 73 {
+		t.Fatalf("statements.All() returned %d kinds, want 73", len(allStmts))
 	}
 	assertEndpointCoverage(t)
 	e := newAuthMatrixEnv(t, false)

@@ -136,7 +136,7 @@ func TestEachRPCSendsOnlyItsClassesOfStatements(t *testing.T) {
 		checkFailure(t, "Transaction of EXTEND ON", gotExtend, failure{
 			code:     connect.CodeInvalidArgument,
 			reason:   "SQL_SYNTAX",
-			metadata: map[string]string{"stepIndex": "1"},
+			metadata: map[string]string{"sqlOffset": "0", "stepIndex": "1"},
 		})
 		got, res := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT * FROM accounts"})
 		if got.code != 0 || len(res.GetRows()) != 1 {

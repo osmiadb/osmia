@@ -1720,4 +1720,59 @@ func TestConsumeAwaitSubscribed(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("EOF after SubscribeResult before first poll still succeeds awaitSubscribed", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			stream := &delayedConnectStream{
+				steps: []delayedConsumeStep{{frame: subFrame}, {err: io.EOF}},
+			}
+			cw := &consumerWorker{w: 1, consumer: queue, rec: &recorder{}, client: newFakeConsumeClient(stream)}
+			if err := cw.openWith(t.Context(), 1); err != nil {
+				t.Fatalf("openWith: %v", err)
+			}
+			defer func() {
+				if err := cw.closeConn(); err != nil {
+					t.Errorf("closeConn: %v", err)
+				}
+			}()
+			synctest.Wait()
+			if err := cw.awaitSubscribed(t.Context(), subscribeHandshakeWait); err != nil {
+				t.Fatalf("awaitSubscribed: %v", err)
+			}
+			if w, ok := cw.awaitDelivery(probeWait).(deliveryStreamEnded); !ok {
+				t.Fatalf("awaitDelivery = %T, want deliveryStreamEnded", w)
+			}
+		})
+	})
+
+	t.Run("subscribed becomes true strictly after onSub finishes", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			stream := &delayedConnectStream{
+				steps: []delayedConsumeStep{{frame: subFrame}},
+				block: true,
+				gate:  make(chan struct{}),
+			}
+			cl := newFakeConsumeClient(stream)
+			ctx, cancel := context.WithCancel(t.Context())
+			s, err := cl.db.Consume(ctx)
+			if err != nil {
+				cancel()
+				t.Fatalf("Consume: %v", err)
+			}
+			c := startConsumeConn(s, queue, "", 0, 1, cancel, func(*osmiav1.SubscribeResult) {
+				<-clock.NewTimer(clock.Real{}, time.Second).C()
+			})
+			synctest.Wait()
+			early, _ := c.subscribeState()
+			<-clock.NewTimer(clock.Real{}, 2*time.Second).C()
+			synctest.Wait()
+			late, _ := c.subscribeState()
+			if _, err := c.close(); err != nil {
+				t.Errorf("close: %v", err)
+			}
+			if early || !late {
+				t.Fatalf("subscribed during onSub = %t, after onSub = %t, want false then true", early, late)
+			}
+		})
+	})
 }

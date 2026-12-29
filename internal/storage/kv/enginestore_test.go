@@ -98,9 +98,8 @@ func openOn(t *testing.T, fsys vfs.FS, f base.Fixed, onBroken func(error)) (*kv.
 	start := v.Freeze().Now
 	ex := backgroundtest.New(t, v)
 	tl := kv.LiveTimeline{
-		ID:     kv.TimelineID{1},
-		Now:    func() time.Duration { return max(0, v.Now().Sub(start)) },
-		WakeAt: func(rem time.Duration) time.Time { return v.Now().Add(max(0, rem)) },
+		ID:  kv.TimelineID{1},
+		Now: func() time.Duration { return max(0, v.Now().Sub(start)) },
 	}
 	s, err := kv.OpenWith(fsys, "kv", kv.Options{OnBroken: onBroken, Clock: v, Timeline: tl, Group: keyspace.Group, Executor: ex}, &f)
 	if err != nil {
@@ -488,9 +487,8 @@ func TestTheBackgroundWorkKeepsNoBlockInTheCache(t *testing.T) {
 		start := v.Freeze().Now
 		ex := backgroundtest.New(t, v)
 		tl := kv.LiveTimeline{
-			ID:     kv.TimelineID{1},
-			Now:    func() time.Duration { return max(0, v.Now().Sub(start)) },
-			WakeAt: func(rem time.Duration) time.Time { return v.Now().Add(max(0, rem)) },
+			ID:  kv.TimelineID{1},
+			Now: func() time.Duration { return max(0, v.Now().Sub(start)) },
 		}
 		s, err := kv.OpenWith(vfs.NewMem(), "kv", kv.Options{Clock: v, Timeline: tl, Group: func([]byte) int { return 0 }, Executor: ex, Pool: pool}, &f)
 		if err != nil {
@@ -575,9 +573,8 @@ func TestNoRoomFlushFallbackRetryPacing(t *testing.T) {
 		start := v.Freeze().Now
 		ex := backgroundtest.New(t, v)
 		tl := kv.LiveTimeline{
-			ID:     kv.TimelineID{1},
-			Now:    func() time.Duration { return max(0, v.Now().Sub(start)) },
-			WakeAt: func(rem time.Duration) time.Time { return v.Now().Add(max(0, rem)) },
+			ID:  kv.TimelineID{1},
+			Now: func() time.Duration { return max(0, v.Now().Sub(start)) },
 		}
 		o := kv.WithFlushPass(kv.Options{Clock: v, Timeline: tl, Group: keyspace.Group, Executor: ex}, func() {
 			attempts.Add(1)
@@ -673,9 +670,8 @@ func stageValueBacklog(t *testing.T, pool *kv.Pool, f base.Fixed, pass func(*kv.
 	start := v.Freeze().Now
 	ex := backgroundtest.New(t, v)
 	tl := kv.LiveTimeline{
-		ID:     kv.TimelineID{1},
-		Now:    func() time.Duration { return max(0, v.Now().Sub(start)) },
-		WakeAt: func(rem time.Duration) time.Time { return v.Now().Add(max(0, rem)) },
+		ID:  kv.TimelineID{1},
+		Now: func() time.Duration { return max(0, v.Now().Sub(start)) },
 	}
 	var s *kv.EngineStore
 	o := kv.WithFlushPass(kv.Options{Clock: v, Timeline: tl, Group: keyspace.Group, Executor: ex, Pool: pool}, func() { pass(s) })

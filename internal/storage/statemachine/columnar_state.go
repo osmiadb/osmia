@@ -165,15 +165,16 @@ type colState struct {
 	// snapshot. A build of a View before it is stale.
 	rowsDeletedAt logentry.LSN
 	tables        map[ids.ObjectID]*colTable
-	// deletedParts and deletedOldest are the numbers of DeletedDataParts
-	// and DeletedDataOldestMicros of ColumnarStats, which reads them from
-	// any goroutine.
-	deletedParts, deletedOldest atomic.Int64
+	// deletedParts is the number of DeletedDataParts of ColumnarStats, which
+	// reads it from any goroutine.
+	deletedParts atomic.Int64
 	// pendingDirty holds the live .cpart hashes that transitioned from clean
 	// to marked or from non-deleted to deleted since the last
-	// TakeColumnarDirtyParts call, mapped to whether the part holds deleted
-	// rows.
+	// TakeColumnarChanges call, mapped to whether the part holds deleted rows.
 	pendingDirty map[[sha256.Size]byte]bool
+	// pendingRetired holds the .cpart hashes retired since the last
+	// TakeColumnarChanges call.
+	pendingRetired map[[sha256.Size]byte]struct{}
 }
 
 // colTable is the projection of one table.
@@ -242,7 +243,7 @@ type colPart struct {
 // the state of tables names, and loads the projection of each table, which
 // the state at lsn holds.
 func (c *colState) load(m *Machine, tables *kv.EngineStore, dir string, lsn logentry.LSN) error {
-	c.tables, c.rowsDeletedAt, c.pendingDirty = map[ids.ObjectID]*colTable{}, lsn, nil
+	c.tables, c.rowsDeletedAt, c.pendingDirty, c.pendingRetired = map[ids.ObjectID]*colTable{}, lsn, nil, nil
 	descs := map[ids.ObjectID]*internalv1.TableDescriptor{}
 	table := func(id ids.ObjectID) (*colTable, error) {
 		if t := c.tables[id]; t != nil {
@@ -934,15 +935,15 @@ func (x *colTx) noteDirty(p *colPart) {
 	x.dirtyParts[p] = struct{}{}
 }
 
-// recordDirty records the live dirty transitions of the entry and drops any
-// retired parts from c.pendingDirty after the entry's batch is written.
+// recordDirty records the live dirty transitions and retired parts of the
+// entry after its batch is written.
 func (x *colTx) recordDirty() {
 	if x == nil || (len(x.dirtyParts) == 0 && len(x.retire) == 0) {
 		return
 	}
 	for _, id := range slices.Sorted(maps.Keys(x.retire)) {
 		for _, h := range x.retire[id] {
-			delete(x.c.pendingDirty, h)
+			x.c.recordRetired(h)
 		}
 	}
 	for _, p := range slices.SortedFunc(maps.Keys(x.dirtyParts), func(a, b *colPart) int { return bytes.Compare(a.hash[:], b.hash[:]) }) {
@@ -959,6 +960,16 @@ func (c *colState) recordDirty(hash [sha256.Size]byte, hasDeleted bool) {
 		c.pendingDirty = map[[sha256.Size]byte]bool{}
 	}
 	c.pendingDirty[hash] = c.pendingDirty[hash] || hasDeleted
+}
+
+// recordRetired drops hash from c.pendingDirty and records it in
+// c.pendingRetired so callers prune any stale stamp before stamping Dirty.
+func (c *colState) recordRetired(hash [sha256.Size]byte) {
+	delete(c.pendingDirty, hash)
+	if c.pendingRetired == nil {
+		c.pendingRetired = map[[sha256.Size]byte]struct{}{}
+	}
+	c.pendingRetired[hash] = struct{}{}
 }
 
 // installRetired retires the files of the entry from the Store, after the
@@ -980,10 +991,8 @@ func (x *colTx) installRetired() error {
 type ColumnarStats struct {
 	columnar.Stats
 	// DeletedDataParts is the number of the files that hold rows that a
-	// purge or a truncate deleted, and DeletedDataOldestMicros the earliest
-	// time of such a deletion, in microseconds since the Unix epoch, or 0.
-	DeletedDataParts        int
-	DeletedDataOldestMicros ids.EpochMicros
+	// purge or a truncate deleted.
+	DeletedDataParts int
 }
 
 // ColumnarDirtyPart identifies a live .cpart file that transitioned from
@@ -993,23 +1002,42 @@ type ColumnarDirtyPart struct {
 	HasDeleted bool
 }
 
-// TakeColumnarDirtyParts drains and returns the live .cpart files that
-// transitioned from clean to marked or from non-deleted to deleted since the
-// last call, in increasing hash order. The owner calls it under the apply lock
-// after Apply or InstallProjection.
-func (m *Machine) TakeColumnarDirtyParts() []ColumnarDirtyPart {
+// ColumnarChanges holds the retired and newly dirty .cpart files drained by
+// TakeColumnarChanges. Callers process Retired before Dirty so a same-hash
+// rewrite drops its old stamp before stamping the new dirty state.
+type ColumnarChanges struct {
+	Retired [][sha256.Size]byte
+	Dirty   []ColumnarDirtyPart
+}
+
+// Empty reports whether c holds no retired or dirty parts.
+func (c ColumnarChanges) Empty() bool {
+	return len(c.Retired) == 0 && len(c.Dirty) == 0
+}
+
+// TakeColumnarChanges drains and returns the .cpart files retired and the
+// live .cpart files that transitioned from clean to marked or from
+// non-deleted to deleted since the last call, each in increasing hash order.
+// The owner calls it under the apply lock after Apply or InstallProjection.
+func (m *Machine) TakeColumnarChanges() ColumnarChanges {
 	c := m.col
-	if len(c.pendingDirty) == 0 {
-		return nil
+	var out ColumnarChanges
+	if len(c.pendingRetired) > 0 {
+		out.Retired = slices.SortedFunc(maps.Keys(c.pendingRetired), func(a, b [sha256.Size]byte) int {
+			return bytes.Compare(a[:], b[:])
+		})
+		c.pendingRetired = nil
 	}
-	hashes := slices.SortedFunc(maps.Keys(c.pendingDirty), func(a, b [sha256.Size]byte) int {
-		return bytes.Compare(a[:], b[:])
-	})
-	out := make([]ColumnarDirtyPart, len(hashes))
-	for i, h := range hashes {
-		out[i] = ColumnarDirtyPart{Hash: h, HasDeleted: c.pendingDirty[h]}
+	if len(c.pendingDirty) > 0 {
+		hashes := slices.SortedFunc(maps.Keys(c.pendingDirty), func(a, b [sha256.Size]byte) int {
+			return bytes.Compare(a[:], b[:])
+		})
+		out.Dirty = make([]ColumnarDirtyPart, len(hashes))
+		for i, h := range hashes {
+			out.Dirty[i] = ColumnarDirtyPart{Hash: h, HasDeleted: c.pendingDirty[h]}
+		}
+		c.pendingDirty = nil
 	}
-	c.pendingDirty = nil
 	return out
 }
 
@@ -1019,7 +1047,7 @@ func (m *Machine) TakeColumnarDirtyParts() []ColumnarDirtyPart {
 // can be of two moments next to each other.
 func (m *Machine) ColumnarStats() ColumnarStats {
 	c := m.col
-	s := ColumnarStats{DeletedDataParts: int(c.deletedParts.Load()), DeletedDataOldestMicros: ids.EpochMicros(c.deletedOldest.Load())}
+	s := ColumnarStats{DeletedDataParts: int(c.deletedParts.Load())}
 	if store := c.live.Load(); store != nil {
 		s.Stats = store.Stats()
 	}
@@ -1029,20 +1057,16 @@ func (m *Machine) ColumnarStats() ColumnarStats {
 // publishDeleted counts the files that hold rows that a purge or a truncate
 // deleted, for ColumnarStats.
 func (c *colState) publishDeleted() {
-	var n, oldest int64
+	var n int64
 	for _, id := range slices.Sorted(maps.Keys(c.tables)) {
 		t := c.tables[id]
 		for _, h := range sortedHashes(t.parts) {
-			if at := t.parts[h].meta.GetOldestDeletedAtMicros(); at > 0 {
+			if t.parts[h].meta.GetOldestDeletedAtMicros() > 0 {
 				n++
-				if oldest == 0 || at < oldest {
-					oldest = at
-				}
 			}
 		}
 	}
 	c.deletedParts.Store(n)
-	c.deletedOldest.Store(oldest)
 }
 
 // ColumnarPart is a live .cpart file of a table, as ColumnarParts gives it.

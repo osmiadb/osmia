@@ -433,6 +433,7 @@ func TestTenantNonSharedWatermarkDoesZeroRefKVCallsAndSharedWaits(t *testing.T) 
 		Snapshots:         tProc.snapshots,
 		Catalogs:          tProc.catalogs,
 		Now:               tProc.now,
+		MonoNow:           tProc.monoNow,
 		ReadLSN:           tProc.readLSN,
 		ConfirmedSnapshot: tProc.confirmedSnapshot,
 		SnapshotAt:        tProc.snapshot,
@@ -680,10 +681,11 @@ func TestQueryMode1AuthPrecedesFenceAndWatermarkAndAlignUsesMinLSN(t *testing.T)
 			Snapshots: f.l.snapshots,
 			Catalogs:  f.l.catalogs,
 			Now:       f.l.now,
+			MonoNow:   f.l.monoNow,
 			ReadLSN:   f.l.readLSN,
 			ConfirmedSnapshot: func(ctx context.Context, minLSN logentry.LSN) (*snapshots.Handle, error) {
 				if snapCalls.Add(1) == 1 && minLSN == 0 {
-					return snapshots.OpenHandle(&nonClosingView{View: staleView}, f.l.snapshots, f.l.now(), f.l.catalogs), nil
+					return snapshots.OpenHandle(&nonClosingView{View: staleView}, f.l.snapshots, f.l.now(), f.l.monoNow(), f.l.catalogs), nil
 				}
 				return f.l.confirmedSnapshot(ctx, minLSN)
 			},
@@ -781,6 +783,7 @@ func TestQueryMode1AuthPrecedesFenceAndWatermarkAndAlignUsesMinLSN(t *testing.T)
 			Snapshots: tProc.snapshots,
 			Catalogs:  tProc.catalogs,
 			Now:       tProc.now,
+			MonoNow:   tProc.monoNow,
 			ReadLSN: func(ctx context.Context) (logentry.LSN, error) {
 				if readCalls.Add(1) == 1 {
 					return staleView.LSN(), nil
@@ -796,7 +799,7 @@ func TestQueryMode1AuthPrecedesFenceAndWatermarkAndAlignUsesMinLSN(t *testing.T)
 				n := len(minLSNs)
 				mu.Unlock()
 				if n == 1 && minLSN == 0 {
-					return snapshots.OpenHandle(&nonClosingView{View: staleView}, tProc.snapshots, tProc.now(), tProc.catalogs), nil
+					return snapshots.OpenHandle(&nonClosingView{View: staleView}, tProc.snapshots, tProc.now(), tProc.monoNow(), tProc.catalogs), nil
 				}
 				if minLSN == wantLSN && skewed.CompareAndSwap(false, true) {
 					execLocalDDL(t, gProc, Step{SQL: "ALTER TABLE plans ADD COLUMN note INT64 DEFAULT 1"})
@@ -1211,6 +1214,7 @@ func TestSharedRefLSNAndLaggingRefReopenAcrossRPCs(t *testing.T) {
 		Snapshots:         tProc.snapshots,
 		Catalogs:          tProc.catalogs,
 		Now:               tProc.now,
+		MonoNow:           tProc.monoNow,
 		ReadLSN:           tProc.readLSN,
 		ConfirmedSnapshot: tProc.confirmedSnapshot,
 		SnapshotAt:        tProc.snapshot,

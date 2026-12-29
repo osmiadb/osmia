@@ -120,7 +120,7 @@ func TestACommitPastTheLimitAbortsAWaitingInteractiveTransaction(t *testing.T) {
 		w := newWaiting(1, Commit)
 		go func() { w.done <- l.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, w.run) }()
 		<-w.waiting
-		c.set(t0.Add(snapshots.HoldMax + time.Nanosecond))
+		c.advance(snapshots.HoldMax + time.Nanosecond)()
 		batch(t, l, step("INSERT INTO t (id, name, ok) VALUES (2, 'b', NULL)"))
 		wantEnded(t, "after a commit past the limit of the waiting transaction", l, metrics)
 		err = w.finish()

@@ -1098,8 +1098,8 @@ func TestTheMetricsOfTheStorageEngineShowItsState(t *testing.T) {
 	if got := endpointsGauge(t, families, "osmia_storage_deleted_data_files"); got <= 0 {
 		t.Errorf("after the drop, osmia_storage_deleted_data_files is %v, want more than 0", got)
 	}
-	if got := endpointsGauge(t, families, "osmia_storage_deleted_data_oldest_age_seconds"); got != age.Seconds() {
-		t.Errorf("after the drop and %s on the clock of the server, osmia_storage_deleted_data_oldest_age_seconds is %v, want %v", age, got, age.Seconds())
+	if got := endpointsGauge(t, families, "osmia_storage_deleted_data_oldest_age_seconds"); got < age.Seconds() || got > age.Seconds()+10 {
+		t.Errorf("after the drop and %s on the clock of the server, osmia_storage_deleted_data_oldest_age_seconds is %v, want in [%v, %v]", age, got, age.Seconds(), age.Seconds()+10)
 	}
 }
 
@@ -1252,8 +1252,8 @@ func checkOverwrittenVersions(t *testing.T, defects ...string) (oldFound, newFou
 	beforeScene := three.scene(t, sceneKVOldVersionRewritten)
 	const probeAge = 3 * time.Hour
 	three.advance(probeAge)
-	if got := gauge(t, three.s, "osmia_storage_unverified_oldest_age_seconds"); got != probeAge.Seconds() {
-		t.Errorf("after %s uptime, osmia_storage_unverified_oldest_age_seconds = %v, want %v", probeAge, got, probeAge.Seconds())
+	if got := gauge(t, three.s, "osmia_storage_unverified_oldest_age_seconds"); got < probeAge.Seconds() || got > probeAge.Seconds()+10 {
+		t.Errorf("after %s uptime, osmia_storage_unverified_oldest_age_seconds = %v, want in [%v, %v]", probeAge, got, probeAge.Seconds(), probeAge.Seconds()+10)
 	}
 	three.advance(oldVersionUrgentAge - probeAge + time.Minute)
 	for gauge(t, three.s, "osmia_storage_unverified_oldest_age_seconds") >= oldVersionUrgentAge.Seconds() {

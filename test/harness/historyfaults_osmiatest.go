@@ -138,14 +138,13 @@ func historyDropFaultRun(ctx context.Context, root string, s Seed, defects []str
 		}
 
 		// 5. Stop writing and wait until commit_history_age_emptied rises by 2.
-		// runWatchScenario pins OsClock, which schedules Pool.step while segment
-		// expiry reads clock.Monotonic, so wait past the retention window on
-		// monotonic time and advance OsClock one trim period per pass.
+		// Pool.step waits with Next.After and CommitHistory reads the Pool's
+		// monotonic clock, so advancing OsClock moves both past the retention
+		// window without changing real wall time.
 		beforeAgeEmptied, err := sceneCountOf(e.ctl, testport.CommitHistoryAgeEmptied)
 		if err != nil {
 			return nil, err
 		}
-		<-clock.NewElapsedTimer(historyDropWindow + 50*time.Millisecond).C()
 		targetAgeEmptied := beforeAgeEmptied + 2
 		// The trim task schedules its next pass after it counts the scene, so
 		// an advance can come before the schedule and fire nothing. Advance

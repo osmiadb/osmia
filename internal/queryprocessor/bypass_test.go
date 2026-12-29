@@ -258,7 +258,7 @@ func TestMetaAndGlobalSaturatedBypassAndControlJob(t *testing.T) {
 		Router:    mvRouterAdapter{r: g.router, admission: slotgate.Bypass},
 		Snapshots: g.query.snapshots,
 		Catalogs:  g.query.catalogs,
-		Now:       g.query.now,
+		MonoNow:   g.query.monoNow,
 		Lead:      g.query.lead,
 		Prepare: func(bindTx *multiview.MetaBindView) (multiview.PreparedScatter, error) {
 			cp, err := g.query.plans.LookupPlan(bindTx, parsed, bind.Request{Query: true, ReadOnly: true}, nil)
@@ -305,7 +305,7 @@ func TestMetaAndGlobalSaturatedBypassAndControlJob(t *testing.T) {
 		Router:    mvRouterAdapter{r: g.router, admission: slotgate.Bypass},
 		Snapshots: g.query.snapshots,
 		Catalogs:  g.query.catalogs,
-		Now:       g.query.now,
+		MonoNow:   g.query.monoNow,
 		Lead:      g.query.lead,
 		Prepare: func(*multiview.MetaBindView) (multiview.PreparedScatter, error) {
 			return multiview.PreparedScatter{

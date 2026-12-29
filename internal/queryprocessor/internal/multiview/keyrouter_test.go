@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
@@ -26,6 +27,7 @@ func (s stubShard) ID() ids.ShardID                       { return s.id }
 func (stubShard) Storage() snapshots.Storage              { return nil }
 func (stubShard) Journal() snapshots.Journal              { return nil }
 func (stubShard) LeaderTime() time.Time                   { return time.Time{} }
+func (stubShard) MonoNow() clock.Mono                     { return clock.MonoFromElapsed(0) }
 func (stubShard) BeginInFlight() (func(), error)          { return func() {}, nil }
 func (stubShard) Snapshots() (*snapshots.Registry, bool)  { return nil, false }
 func (stubShard) WaitAllRefTickets(context.Context) error { return nil }

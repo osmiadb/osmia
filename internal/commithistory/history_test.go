@@ -1766,8 +1766,8 @@ func TestCommitHistoryHeapAccuracy(t *testing.T) {
 		runtime.GC()
 		var before, after runtime.MemStats
 		runtime.ReadMemStats(&before)
-		now := time.Unix(1000, 0)
-		h := NewCommitHistory(0, WithWindow(24*time.Hour), WithClock(func() time.Time { return now }))
+		now := clock.MonoFromElapsed(1000 * time.Second)
+		h := NewCommitHistory(0, WithWindow(24*time.Hour), WithClock(func() clock.Mono { return now }))
 		const segs = 1000
 		lsn := logentry.LSN(0)
 		for s := range segs {
@@ -1809,14 +1809,14 @@ func TestCommitHistoryDeepPendingCompactionAndTermMismatch(t *testing.T) {
 	type rec struct {
 		tk     logentry.Ticket
 		c, b   []Range
-		at     time.Time
+		at     clock.Mono
 		landed bool
 	}
 	var hits, cleans, compactions, termMismatches int
 	for seed := range uint64(12) {
 		r := rand.New(rand.NewPCG(seed+1, 77))
-		now := time.Unix(1000, 0)
-		h := NewCommitHistory(0, WithClock(func() time.Time { return now }))
+		now := clock.MonoFromElapsed(1000 * time.Second)
+		h := NewCommitHistory(0, WithClock(func() clock.Mono { return now }))
 		rk := func() []byte {
 			b := make([]byte, 3)
 			b[0] = 1
@@ -1916,8 +1916,8 @@ func TestCommitHistoryDeepPendingCompactionAndTermMismatch(t *testing.T) {
 
 func TestCommitHistoryPendingSegmentRangeCap(t *testing.T) {
 	const wantCap = 512
-	now := time.Unix(1000, 0)
-	h := NewCommitHistory(0, WithClock(func() time.Time { return now }))
+	now := clock.MonoFromElapsed(1000 * time.Second)
+	h := NewCommitHistory(0, WithClock(func() clock.Mono { return now }))
 	for i := range wantCap {
 		h.RecordPending(logentry.NewTicket(1, logentry.LSN(i+1)), []Range{Point(fmt.Appendf(nil, "\x01k%04d", i))})
 	}
@@ -1932,7 +1932,7 @@ func TestCommitHistoryPendingSegmentRangeCap(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	hMulti := NewCommitHistory(0, WithClock(func() time.Time { return now }))
+	hMulti := NewCommitHistory(0, WithClock(func() clock.Mono { return now }))
 	for i := range wantCap - 7 {
 		hMulti.RecordPending(logentry.NewTicket(1, logentry.LSN(i+1)), []Range{Point(fmt.Appendf(nil, "\x01m%04d", i))})
 	}

@@ -180,6 +180,7 @@ func TestRunWatchStatsHandoffRetryAndReopen(t *testing.T) {
 			Snapshots:         tProc.snapshots,
 			Catalogs:          tProc.catalogs,
 			Now:               tProc.now,
+			MonoNow:           tProc.monoNow,
 			ReadLSN:           tProc.readLSN,
 			ConfirmedSnapshot: tProc.confirmedSnapshot,
 			SnapshotAt:        tProc.snapshot,

@@ -2,10 +2,10 @@ package commithistory
 
 import (
 	"fmt"
-	"time"
 	"unsafe"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/keyrange"
@@ -274,8 +274,8 @@ type segment struct {
 	backfill  appliedWriteSet
 	minLSN    logentry.LSN
 	maxLSN    logentry.LSN
-	firstAt   time.Time
-	lastAt    time.Time
+	firstAt   clock.Mono
+	lastAt    clock.Mono
 	term      logentry.Term
 	keyBytes  int64
 }
@@ -288,7 +288,7 @@ func (s *segment) heapBytes() int64 {
 	return s.arena.heapBytes + s.spanArena.heapBytes + s.conflict.heapBytes() + s.watchOnly.heapBytes() + s.backfill.heapBytes()
 }
 
-func (s *segment) touch(lsn logentry.LSN, term logentry.Term, now time.Time) {
+func (s *segment) touch(lsn logentry.LSN, term logentry.Term, now clock.Mono) {
 	if s.minLSN == 0 || lsn < s.minLSN {
 		s.minLSN = lsn
 	}
@@ -298,7 +298,7 @@ func (s *segment) touch(lsn logentry.LSN, term logentry.Term, now time.Time) {
 	if s.firstAt.IsZero() {
 		s.firstAt = now
 		s.lastAt = now
-	} else if now.After(s.lastAt) {
+	} else if s.lastAt.Before(now) {
 		s.lastAt = now
 	}
 	if term != 0 {
@@ -351,7 +351,7 @@ type pendingSegment struct {
 	spanArena      spanArena
 	term           logentry.Term
 	maxLSN         logentry.LSN
-	firstAt        time.Time
+	firstAt        clock.Mono
 	conflict       pendingWriteSet
 	backfill       pendingWriteSet
 	records        []pendingRecord

@@ -562,7 +562,7 @@ func openTempShardSnapshot(ctx context.Context, sh Shard) (*shardSnap, error) {
 	if err != nil {
 		return nil, snapshots.StateStopped()
 	}
-	return &shardSnap{shard: sh, view: view, taken: sh.LeaderTime()}, nil
+	return &shardSnap{shard: sh, view: view, taken: sh.LeaderTime(), takenMono: sh.MonoNow()}, nil
 }
 
 // SystemShardLookupFunc builds a sysview.ShardLookupFunc reading tn's local

@@ -384,7 +384,6 @@ func startNode(cl clusterLog, walGate *gate.Gate, pool *kv.Pool, memory *memlimi
 			return n.syncer.SyncShardsTo(ctx, target, shardID)
 		},
 		Checkpoint:   func() error { return n.checkpointer.Checkpoint() },
-		UptimeWake:   n.uptime.WakeAt,
 		RunConsumers: n.consumerUpkeep.RunConsumers,
 		RunSchedules: n.consumerUpkeep.RunSchedules,
 	})

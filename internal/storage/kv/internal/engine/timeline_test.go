@@ -14,9 +14,8 @@ import (
 
 func liveAt(id base.TimelineID, now *time.Duration) LiveTimeline {
 	return LiveTimeline{
-		ID:     id,
-		Now:    func() time.Duration { return *now },
-		WakeAt: func(rem time.Duration) time.Time { return Start.Add(*now + max(0, rem)) },
+		ID:  id,
+		Now: func() time.Duration { return *now },
 	}
 }
 

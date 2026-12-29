@@ -77,7 +77,6 @@ func TestScheduleEraseMidStepSurvivesAndArmsDeadline(t *testing.T) {
 			SyncControlState: func(context.Context, ids.ShardID) error { return nil },
 			SyncDrops:        func(context.Context, ids.ShardID) error { return nil },
 			Checkpoint:       func() error { return nil },
-			UptimeWake:       func(d time.Duration) time.Time { return clk.Now().Add(max(0, d)) },
 			RunConsumers: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
 				return false, nil
 			},
@@ -174,7 +173,6 @@ func TestRetireStepSyncsControlStateEvenWithDropSyncHoldAndRetries(t *testing.T)
 				return nil
 			},
 			Checkpoint: func() error { return nil },
-			UptimeWake: func(d time.Duration) time.Time { return clk.Now().Add(max(0, d)) },
 			RunConsumers: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
 				return false, nil
 			},

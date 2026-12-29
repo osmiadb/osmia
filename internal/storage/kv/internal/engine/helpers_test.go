@@ -73,9 +73,8 @@ func (b *breaks) count() int {
 // testTimeline returns a LiveTimeline bound to clk starting at Start.
 func testTimeline(clk interface{ Now() time.Time }) LiveTimeline {
 	return LiveTimeline{
-		ID:     base.TimelineID{1},
-		Now:    func() time.Duration { return max(0, clk.Now().Sub(Start)) },
-		WakeAt: func(rem time.Duration) time.Time { return clk.Now().Add(max(0, rem)) },
+		ID:  base.TimelineID{1},
+		Now: func() time.Duration { return max(0, clk.Now().Sub(Start)) },
 	}
 }
 

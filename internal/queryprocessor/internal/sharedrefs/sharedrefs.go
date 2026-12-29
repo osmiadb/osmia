@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -64,6 +65,7 @@ type RefAccess struct {
 	snaps    *snapshots.Registry
 	catalogs *catalog.Versions
 	now      func() time.Time
+	monoNow  func() clock.Mono
 }
 
 // Ref returns the underlying non-nil SHARED-table projection.
@@ -85,7 +87,7 @@ func (a RefAccess) RefSnapshot() (*snapshots.Handle, error) {
 	if err != nil {
 		return nil, snapshots.StateStopped()
 	}
-	return snapshots.OpenHandle(view, a.snaps, a.now(), a.catalogs), nil
+	return snapshots.OpenHandle(view, a.snaps, a.now(), a.monoNow(), a.catalogs), nil
 }
 
 // TenantAccess holds the topology identity and non-nil SHARED-table
@@ -207,6 +209,7 @@ type Deps struct {
 	Snapshots         *snapshots.Registry
 	Catalogs          *catalog.Versions
 	Now               func() time.Time
+	MonoNow           func() clock.Mono
 	ReadLSN           func(ctx context.Context) (logentry.LSN, error)
 	ConfirmedSnapshot func(ctx context.Context, minLSN logentry.LSN) (*snapshots.Handle, error)
 	SnapshotAt        func(ctx context.Context, lsn logentry.LSN, alone bool) (*snapshots.Handle, error)
@@ -263,6 +266,7 @@ func (c *Coordinator) TenantAccess() (TenantRef, bool) {
 			snaps:    c.deps.Snapshots,
 			catalogs: c.deps.Catalogs,
 			now:      c.deps.Now,
+			monoNow:  c.deps.MonoNow,
 		},
 	}, true
 }
@@ -280,6 +284,7 @@ func (c *Coordinator) CrossRef() (RefAccess, bool) {
 		snaps:    c.deps.Snapshots,
 		catalogs: c.deps.Catalogs,
 		now:      c.deps.Now,
+		monoNow:  c.deps.MonoNow,
 	}, true
 }
 

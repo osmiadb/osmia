@@ -11,6 +11,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -66,9 +67,10 @@ func (stubBarrier) WaitRefTickets(context.Context, keyspace.Tenant) error { retu
 func (stubBarrier) WaitAllRefTickets(context.Context) error               { return nil }
 
 func TestLazySharedRejectsConflictAndCatalogMismatch(t *testing.T) {
-	reg := snapshots.NewRegistry(func() time.Time { return time.Unix(10, 0) })
+	m0 := clock.MonoFromElapsed(0)
+	reg := snapshots.NewRegistry(func() clock.Mono { return m0 })
 	cats := catalog.NewVersions()
-	local := snapshots.OpenHandle(&stubView{lsn: 1, catVer: 5}, reg, time.Unix(10, 0), cats)
+	local := snapshots.OpenHandle(&stubView{lsn: 1, catVer: 5}, reg, time.Unix(10, 0), m0, cats)
 	defer func() {
 		if err := local.Close(); err != nil {
 			t.Errorf("local.Close: %v", err)
@@ -93,6 +95,7 @@ func TestLazySharedRejectsConflictAndCatalogMismatch(t *testing.T) {
 			Snapshots:         reg,
 			Catalogs:          cats,
 			Now:               func() time.Time { return time.Unix(10, 0) },
+			MonoNow:           func() clock.Mono { return m0 },
 			ReadLSN:           nil,
 			ConfirmedSnapshot: nil,
 			SnapshotAt:        nil,
@@ -191,9 +194,10 @@ func TestSessionExpireSkipsWhenLockedAndEndsOnce(t *testing.T) {
 	it.deps.Slots = gates
 	it.deps.Kind = slotgate.KindInteractive
 	it.deps.OnEnd = func(error) {}
-	reg := snapshots.NewRegistry(func() time.Time { return time.Unix(10, 0) })
+	m0 := clock.MonoFromElapsed(0)
+	reg := snapshots.NewRegistry(func() clock.Mono { return m0 })
 	cats := catalog.NewVersions()
-	h := snapshots.OpenHandle(&stubView{lsn: 1, catVer: 1}, reg, time.Unix(10, 0), cats)
+	h := snapshots.OpenHandle(&stubView{lsn: 1, catVer: 1}, reg, time.Unix(10, 0), m0, cats)
 	it.tx = txn.New(h, nil, nil)
 	it.mu.Lock()
 	it.expire(errors.New("must skip"))
@@ -213,9 +217,10 @@ func TestSessionExpireSkipsWhenLockedAndEndsOnce(t *testing.T) {
 }
 
 func TestRecordStepAuthDeduplicatesPrivilegesAndAuditsWithoutLimit(t *testing.T) {
-	reg := snapshots.NewRegistry(func() time.Time { return time.Unix(10, 0) })
+	m0 := clock.MonoFromElapsed(0)
+	reg := snapshots.NewRegistry(func() clock.Mono { return m0 })
 	cats := catalog.NewVersions()
-	h := snapshots.OpenHandle(&stubView{lsn: 1, catVer: 1}, reg, time.Unix(10, 0), cats)
+	h := snapshots.OpenHandle(&stubView{lsn: 1, catVer: 1}, reg, time.Unix(10, 0), m0, cats)
 	defer func() {
 		if err := h.Close(); err != nil {
 			t.Errorf("h.Close: %v", err)
@@ -274,9 +279,10 @@ func TestSessionMapsErrorsViaCallbackNotContextCause(t *testing.T) {
 		if err := gates.Begin(slotgate.KindInteractive); err != nil {
 			t.Fatal(err)
 		}
-		reg := snapshots.NewRegistry(func() time.Time { return time.Unix(10, 0) })
+		m0 := clock.MonoFromElapsed(0)
+		reg := snapshots.NewRegistry(func() clock.Mono { return m0 })
 		cats := catalog.NewVersions()
-		h := snapshots.OpenHandle(&stubView{lsn: 1, catVer: 1}, reg, time.Unix(10, 0), cats)
+		h := snapshots.OpenHandle(&stubView{lsn: 1, catVer: 1}, reg, time.Unix(10, 0), m0, cats)
 		var events []string
 		it := &Session[struct{}]{
 			ctx:       ctx,
@@ -393,7 +399,8 @@ func (c fixedClockSource) LeaderTime() time.Time { return c.now }
 func testInteractiveDeps(t *testing.T, views []*mapView, checkDB func() error, onCommit func(opt.Val[commitrequest.CommitPos], logentry.LSN, logentry.LSN, opt.Val[logentry.LSN], logentry.LSN) error, onReplay func(opt.Val[commitrequest.CommitPos]) error) Deps[struct{}] {
 	t.Helper()
 	t0 := time.Unix(100, 0)
-	reg := snapshots.NewRegistry(func() time.Time { return t0 })
+	m0 := clock.MonoFromElapsed(0)
+	reg := snapshots.NewRegistry(func() clock.Mono { return m0 })
 	cats := catalog.NewVersions()
 	gates := slotgate.New(func(slotgate.Kind, int) {})
 	role := sharedrefs.SingleShard()
@@ -404,13 +411,14 @@ func testInteractiveDeps(t *testing.T, views []*mapView, checkDB func() error, o
 			v = views[len(views)-1]
 		}
 		opens++
-		return snapshots.OpenHandle(v, reg, t0, cats), nil
+		return snapshots.OpenHandle(v, reg, t0, m0, cats), nil
 	}
 	coord := sharedrefs.NewCoordinator(sharedrefs.Deps{
 		Role:              role,
 		Snapshots:         reg,
 		Catalogs:          cats,
 		Now:               func() time.Time { return t0 },
+		MonoNow:           func() clock.Mono { return m0 },
 		ReadLSN:           func(context.Context) (logentry.LSN, error) { return views[len(views)-1].lsn, nil },
 		ConfirmedSnapshot: func(_ context.Context, minLSN logentry.LSN) (*snapshots.Handle, error) { return open(minLSN) },
 		SnapshotAt:        func(_ context.Context, lsn logentry.LSN, _ bool) (*snapshots.Handle, error) { return open(lsn) },

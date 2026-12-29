@@ -165,7 +165,6 @@ type Config struct {
 	SyncControlState func(ctx context.Context, shardID ids.ShardID) error
 	SyncDrops        func(ctx context.Context, shardID ids.ShardID) error
 	Checkpoint       func() error
-	UptimeWake       func(time.Duration) time.Time
 	RunConsumers     func(ctx context.Context, sh Shard, v *statemachine.View, now ids.EpochMicros, p *Pass) (bool, error)
 	RunSchedules     func(ctx context.Context, sh Shard, v *statemachine.View, now ids.EpochMicros, p *Pass) (bool, error)
 }
@@ -196,7 +195,6 @@ type Runner struct {
 	syncControlState func(ctx context.Context, shardID ids.ShardID) error
 	syncDrops        func(ctx context.Context, shardID ids.ShardID) error
 	checkpoint       func() error
-	uptimeWake       func(time.Duration) time.Time
 	runConsumers     func(ctx context.Context, sh Shard, v *statemachine.View, now ids.EpochMicros, p *Pass) (bool, error)
 	runSchedules     func(ctx context.Context, sh Shard, v *statemachine.View, now ids.EpochMicros, p *Pass) (bool, error)
 
@@ -237,7 +235,6 @@ func New(cfg Config) *Runner {
 		syncControlState: cfg.SyncControlState,
 		syncDrops:        cfg.SyncDrops,
 		checkpoint:       cfg.Checkpoint,
-		uptimeWake:       cfg.UptimeWake,
 		runConsumers:     cfg.RunConsumers,
 		runSchedules:     cfg.RunSchedules,
 		shards:           shards,

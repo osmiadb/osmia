@@ -135,6 +135,8 @@ func (c *tickClock) Now() time.Time {
 func (c *tickClock) MonoNow() clock.Mono {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.now = c.now.Add(c.tick)
+	c.elapsed += c.tick
 	return clock.MonoFromElapsed(c.elapsed)
 }
 
@@ -172,4 +174,61 @@ func TestAQueryFailsWhenTheEvaluationOfOneRowPassesTheLimit(t *testing.T) {
 	if got := l.Snapshots().Len(); got != 0 {
 		t.Errorf("%d snapshots live after the query ended, want 0", got)
 	}
+}
+
+// TestSnapshotLifeIgnoresWallClockJumps checks that moving only the wall clock
+// forward or backward neither expires a snapshot nor alters its reported age,
+// while moving the monotonic clock past HoldMax expires both transactions and
+// paged queries.
+func TestSnapshotLifeIgnoresWallClockJumps(t *testing.T) {
+	e := newEnv(t, true)
+	c := &setClock{now: t0}
+	l, err := startOn(t.Context(), e.log, e.machine.Views(), c, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch(t, l, step("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
+	batch(t, l, step("INSERT INTO t (id) VALUES (1), (2), (3)"))
+
+	// Forward +1h wall jump keeps both a transaction and a paged query alive with age 0.
+	jumpFwd := func([]exec.Result) error {
+		c.set(t0.Add(time.Hour))
+		if age := l.Snapshots().OldestAge(); age != 0 {
+			t.Errorf("OldestAge after +1h wall jump = %s, want 0", age)
+		}
+		return nil
+	}
+	if _, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("INSERT INTO t (id) VALUES (4)")}, jumpFwd, nil); err != nil {
+		t.Fatalf("tx after +1h wall jump = %v, want commit", err)
+	}
+	var qRows queryRows
+	qRows.wait = func() {
+		c.set(t0.Add(2 * time.Hour))
+		if age := l.Snapshots().OldestAge(); age != 0 {
+			t.Errorf("query OldestAge after +1h wall jump = %s, want 0", age)
+		}
+	}
+	if _, err := l.QueryPage(t.Context(), tenant.Key{}, "SELECT id FROM t ORDER BY id", nil, 2, "", &qRows); err != nil {
+		t.Fatalf("paged query after +1h wall jump = %v, want success", err)
+	}
+
+	// Backward -1h wall jump followed by HoldMax+1ns monotonic advance expires both.
+	backThenExpire := func(d time.Duration) func() {
+		move := c.advance(d)
+		return func() {
+			c.set(t0.Add(-time.Hour))
+			move()
+		}
+	}
+	moveTx := backThenExpire(snapshots.HoldMax + time.Nanosecond)
+	_, err = executeTx(l, t.Context(), tenant.Key{}, []Step{step("INSERT INTO t (id) VALUES (5)")}, func([]exec.Result) error {
+		moveTx()
+		return nil
+	}, nil)
+	wantReason(t, "tx after -1h wall jump and HoldMax+1ns mono", err, reasons.SnapshotExpired)
+
+	moveQ := backThenExpire(snapshots.HoldMax + time.Nanosecond)
+	qRows = queryRows{wait: moveQ}
+	err = l.Query(t.Context(), tenant.Key{}, "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t AS u WHERE u.id = t.id LIMIT 1) ORDER BY id", nil, &qRows)
+	wantReason(t, "query after -1h wall jump and HoldMax+1ns mono", err, reasons.SnapshotExpired)
 }

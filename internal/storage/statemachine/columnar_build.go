@@ -818,7 +818,7 @@ func (in *projInstall) commit() (retired bool, err error) {
 	t.since = max(t.since, b.view.LSN())
 	c.publishDeleted()
 	if !b.seal {
-		delete(c.pendingDirty, b.old)
+		c.recordRetired(b.old)
 	}
 	for _, h := range in.dirtyParts {
 		c.recordDirty(h, t.parts[h].meta.GetOldestDeletedAtMicros() > 0)

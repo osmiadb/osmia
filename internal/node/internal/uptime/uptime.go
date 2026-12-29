@@ -4,9 +4,9 @@
 // Invariants:
 //   - All fields of Tracker are unexported so hub packages holding *Tracker do
 //     not expose internal synchronization or map state.
-//   - Cumulative uptime advances monotonically by max(0, clk.Now()-lastClock)
+//   - Cumulative uptime advances monotonically by max(0, clk.MonoNow()-lastClock)
 //     from the anchor taken at Open; downtime between process runs is never
-//     counted, and backward clock jumps add 0 and re-anchor lastClock.
+//     counted, and backward monotonic readings add 0 and re-anchor lastClock.
 //   - Lock order: saveMu -> mu (never the reverse). File I/O never holds mu.
 //   - Encode emits entries in strictly sorted key order so every valid state
 //     has one canonical byte representation with a trailing CRC-32C.
@@ -50,6 +50,7 @@ const FileName = "uptime"
 // via SaveIfDue.
 const SaveInterval = time.Minute
 
+// saveTaskName is the task name for periodic uptime saves.
 const saveTaskName = "save uptime"
 
 const (
@@ -137,7 +138,7 @@ type Tracker struct {
 	saveMu sync.Mutex
 
 	mu              sync.Mutex
-	lastClock       time.Time
+	lastClock       clock.Mono
 	uptime          time.Duration
 	lastSavedUptime time.Duration
 	cparts          map[CpartKey]CpartStamp
@@ -154,7 +155,7 @@ func Open(fsys vfs.FS, dir string, clk clock.Clock, inMemory bool) (*Tracker, er
 	if !inMemory && fsys == nil {
 		return nil, errors.New("open the uptime tracker: filesystem is nil")
 	}
-	now := clk.Now()
+	now := clk.MonoNow()
 	t := &Tracker{
 		fs:        fsys,
 		dir:       dir,
@@ -218,8 +219,11 @@ func newTimelineID() (TimelineID, error) {
 }
 
 func (t *Tracker) advanceLocked() time.Duration {
-	now := t.clk.Now()
-	if now.After(t.lastClock) {
+	return t.advanceToLocked(t.clk.MonoNow())
+}
+
+func (t *Tracker) advanceToLocked(now clock.Mono) time.Duration {
+	if t.lastClock.Before(now) {
 		d := now.Sub(t.lastClock)
 		if d > math.MaxInt64-t.uptime {
 			t.uptime = math.MaxInt64
@@ -231,17 +235,12 @@ func (t *Tracker) advanceLocked() time.Duration {
 	return t.uptime
 }
 
-// Now advances cumulative uptime by max(0, clk.Now()-lastClock), re-anchors
-// lastClock to the current clock reading, and returns the cumulative uptime.
+// Now advances cumulative uptime by max(0, clk.MonoNow()-lastClock), re-anchors
+// lastClock to the current monotonic reading, and returns the cumulative uptime.
 func (t *Tracker) Now() time.Duration {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.advanceLocked()
-}
-
-// WakeAt returns clk.Now().Add(max(0, remaining)).
-func (t *Tracker) WakeAt(remaining time.Duration) time.Time {
-	return t.clk.Now().Add(max(0, remaining))
 }
 
 // TimelineID returns the immutable TimelineID of t.
@@ -355,7 +354,7 @@ func (t *Tracker) Start(ex *background.Executor, stopOnFailure func(error)) {
 		return
 	}
 	t.task = ex.Register(saveTaskName, background.Maintenance, t.saveStep, stopOnFailure)
-	t.task.Schedule(t.WakeAt(SaveInterval))
+	t.task.ScheduleAfter(SaveInterval)
 }
 
 // Close stops the periodic save task if started.
@@ -374,7 +373,10 @@ func (t *Tracker) saveStep(context.Context) (background.Next, error) {
 	if err != nil {
 		return background.Next{}, err
 	}
-	return background.Next{At: t.WakeAt(remaining)}, nil
+	if wait, ok := remaining.Get(); ok {
+		return background.Next{After: wait}, nil
+	}
+	return background.Next{}, nil
 }
 
 // SaveIfDue persists state only when positive uptime progress since the last
@@ -384,9 +386,9 @@ func (t *Tracker) SaveIfDue() (bool, error) {
 	return wrote, err
 }
 
-func (t *Tracker) saveIfDue() (bool, time.Duration, error) {
+func (t *Tracker) saveIfDue() (bool, opt.Val[time.Duration], error) {
 	if t.inMemory {
-		return false, SaveInterval, nil
+		return false, opt.None[time.Duration](), nil
 	}
 	t.saveMu.Lock()
 	defer t.saveMu.Unlock()
@@ -398,7 +400,7 @@ func (t *Tracker) saveIfDue() (bool, time.Duration, error) {
 			remaining = SaveInterval - (nowUptime - t.lastSavedUptime)
 		}
 		t.mu.Unlock()
-		return false, remaining, nil
+		return false, opt.Some(remaining), nil
 	}
 	st := State{
 		TimelineID: t.timelineID,
@@ -408,12 +410,12 @@ func (t *Tracker) saveIfDue() (bool, time.Duration, error) {
 	}
 	t.mu.Unlock()
 	if err := t.writeState(st); err != nil {
-		return false, 0, err
+		return false, opt.None[time.Duration](), err
 	}
 	t.mu.Lock()
 	t.lastSavedUptime = max(t.lastSavedUptime, st.Uptime)
 	t.mu.Unlock()
-	return true, SaveInterval, nil
+	return true, opt.Some(SaveInterval), nil
 }
 
 func (t *Tracker) writeState(st State) error {

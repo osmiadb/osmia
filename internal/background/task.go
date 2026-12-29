@@ -8,7 +8,13 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/opt"
 )
+
+// frozenWaitBackoff floors repeated Next.After elapsed waits in free mode
+// while a frozen clock.Virtual makes no monotonic progress, preventing tight
+// spin loops near monotonic deadlines.
+const frozenWaitBackoff = 10 * time.Millisecond
 
 // Next says when a task has work again. A step returns it. When More is
 // false, At is zero, and After is not positive, the task has work only when
@@ -84,12 +90,21 @@ type task struct {
 	// closing is true once Close or Member.Retire began: no more steps start.
 	closing bool
 	// at is the deadline of the task while it is waiting. end is the
-	// reading of clock.ElapsedNow at which its duration passed while it is
-	// elapsing, and clockAt is its deadline on the clock, for quiet. index
-	// is its place in the heap that holds it, or -1.
-	at, clockAt time.Time
-	end         clock.Mono
-	index       int
+	// reading of clock.ElapsedNow at which the elapsed timer wakes the task
+	// while it is elapsing (possibly floored by frozenWaitBackoff), and
+	// exactEnd is the unfloored elapsed end. clockEnd is the reading of the
+	// MonoNow of the clock at which the duration has passed, from which
+	// Quiet reports the deadline. waitMono records the
+	// clock.Virtual monotonic reading at the previous Next.After wait in
+	// free mode, preserved across Next.More steps, so repeated zero-progress
+	// waits back off without delaying clock advances. index is its place in
+	// the heap that holds it, or -1.
+	at       time.Time
+	end      clock.Mono
+	exactEnd clock.Mono
+	clockEnd clock.Mono
+	waitMono opt.Val[clock.Mono]
+	index    int
 	// slot is the place of the task in the tasks of the executor.
 	slot int
 }
@@ -165,6 +180,7 @@ func (t *task) wake() {
 	if t.closing {
 		return
 	}
+	t.waitMono = opt.None[clock.Mono]()
 	e.gen++
 	switch t.state {
 	case idle:
@@ -217,6 +233,25 @@ func (t *task) schedule(at time.Time) {
 		}
 		e.holdLocked(t, waiting, &e.waiting[t.class], at)
 	case ready, running, elapsing, failed, closed:
+	}
+}
+
+// ScheduleAfter arms an idle task to run after d, measured as Next.After is.
+// Unlike Wake, it does nothing when the task is not idle. If d is not
+// positive, the task becomes able to run now.
+func (t *Task) ScheduleAfter(d time.Duration) { t.t.scheduleAfter(d) }
+
+func (t *task) scheduleAfter(d time.Duration) {
+	e := t.e
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if t.closing || t.state != idle {
+		return
+	}
+	e.gen++
+	if d <= 0 || !e.waitLocked(t, Next{After: d}) {
+		t.awake.Store(true)
+		e.readyLocked(t)
 	}
 }
 
@@ -273,16 +308,31 @@ func (e *Executor) removeLocked(t *task) {
 func (e *Executor) waitLocked(t *task, next Next) bool {
 	switch {
 	case !next.At.IsZero():
+		t.waitMono = opt.None[clock.Mono]()
 		if !next.At.After(e.clock.Now()) {
 			return false
 		}
 		e.holdLocked(t, waiting, &e.waiting[t.class], next.At)
 	case next.After > 0 && e.stepped:
+		t.waitMono = opt.None[clock.Mono]()
 		e.holdLocked(t, waiting, &e.waiting[t.class], e.clock.Now().Add(next.After))
 	case next.After > 0:
-		t.clockAt = e.clock.Now().Add(next.After)
-		e.holdElapsingLocked(t, clock.ElapsedNow(e.clock).Add(next.After))
+		elapsed := clock.ElapsedNow(e.clock)
+		t.exactEnd = elapsed.Add(next.After)
+		mono := e.clock.MonoNow()
+		t.clockEnd = mono.Add(next.After)
+		end := t.exactEnd
+		if v, ok := e.clock.(*clock.Virtual); ok && v.Read().Frozen {
+			if prev, has := t.waitMono.Get(); has && mono == prev {
+				end = elapsed.Add(max(next.After, frozenWaitBackoff))
+			}
+			t.waitMono = opt.Some(mono)
+		} else {
+			t.waitMono = opt.None[clock.Mono]()
+		}
+		e.holdElapsingLocked(t, end)
 	default:
+		t.waitMono = opt.None[clock.Mono]()
 		t.state = idle
 	}
 	return true
@@ -384,6 +434,11 @@ func (e *Executor) endStepLocked(t *task, next Next, err error) (again, report b
 		return false, true
 	case !next.More && !t.awake.Load() && e.waitLocked(t, next):
 		return false, false
+	}
+	// Preserve waitMono across Next.More so multi-step passes (such as
+	// scanning shards before waiting) still back off on a frozen Virtual.
+	if t.awake.Load() {
+		t.waitMono = opt.None[clock.Mono]()
 	}
 	if e.stepped || e.paused[t.class] {
 		t.state = ready

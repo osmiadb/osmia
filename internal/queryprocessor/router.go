@@ -5,8 +5,8 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
-
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -40,6 +40,7 @@ type Shard interface {
 	Storage() Storage
 	Journal() Journal
 	LeaderTime() time.Time
+	MonoNow() clock.Mono
 	BeginInFlight(mode SlotAdmission) (release func(), err error)
 	Processor() (*Processor, bool)
 }
@@ -115,6 +116,7 @@ func (s singleShard) ID() ids.ShardID                             { return shard
 func (s singleShard) Storage() Storage                            { return s.reader.storage }
 func (s singleShard) Journal() Journal                            { return s.reader.journal }
 func (s singleShard) LeaderTime() time.Time                       { return s.reader.now() }
+func (s singleShard) MonoNow() clock.Mono                         { return s.reader.monoNow() }
 func (s singleShard) BeginInFlight(SlotAdmission) (func(), error) { return func() {}, nil }
 func (s singleShard) Processor() (*Processor, bool)               { return nil, false }
 
@@ -188,6 +190,7 @@ func (a mvShardAdapter) ID() ids.ShardID            { return a.sh.ID() }
 func (a mvShardAdapter) Storage() snapshots.Storage { return a.sh.Storage() }
 func (a mvShardAdapter) Journal() snapshots.Journal { return a.sh.Journal() }
 func (a mvShardAdapter) LeaderTime() time.Time      { return a.sh.LeaderTime() }
+func (a mvShardAdapter) MonoNow() clock.Mono        { return a.sh.MonoNow() }
 func (a mvShardAdapter) BeginInFlight() (func(), error) {
 	return a.sh.BeginInFlight(a.admission)
 }

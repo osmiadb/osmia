@@ -92,6 +92,9 @@ func WithPoolSegmentFloor(floor int64) PoolOption {
 //     so dropping one segment removes a small fraction of one member's share.
 //   - Members are stored in a slice and trimmed in registration order so
 //     iteration is deterministic.
+//   - Every member reads the Pool's monotonic clock. Add adopts h onto
+//     p.clk.MonoNow and rebases any previously recorded timestamps so no
+//     CommitHistory ever compares clock.Mono readings from two origins.
 type Pool struct {
 	mu       sync.Mutex
 	members  []*CommitHistory
@@ -186,8 +189,10 @@ func NewPool(clk clock.Clock, onFail func(error), opts ...PoolOption) *Pool {
 	}
 }
 
-// Add registers h with p, updates the member-scaled segment limit, charges h's
-// current counted heap bytes to p, and relieves any excess after unlocking.
+// Add registers h with p, switches h to p's monotonic clock (rebasing any
+// recorded timestamps onto p.clk.MonoNow), updates the member-scaled segment
+// limit, charges h's current counted heap bytes to p, and relieves any excess
+// after unlocking.
 func (p *Pool) Add(h *CommitHistory) {
 	if h == nil {
 		return
@@ -203,6 +208,7 @@ func (p *Pool) Add(h *CommitHistory) {
 	}
 	h.mu.Lock()
 	h.mu.pool = p
+	h.setClockLocked(p.clk.MonoNow)
 	cur := h.memoryLocked()
 	h.countedBytes.Store(cur)
 	h.hasDroppable.Store(len(h.segments) > 0 || len(h.pending) > 0)
@@ -224,7 +230,7 @@ func (p *Pool) Start(ex *background.Executor) {
 	p.mu.Lock()
 	p.task = t
 	p.unlock()
-	t.Schedule(p.clk.Now().Add(p.trimSpan))
+	t.ScheduleAfter(p.trimSpan)
 }
 
 // Close stops the periodic trim task if started and releases the shared
@@ -315,7 +321,7 @@ func (p *Pool) CheckInvariants() error {
 
 func (p *Pool) step(context.Context) (background.Next, error) {
 	p.Trim()
-	return background.Next{At: p.clk.Now().Add(p.trimSpan)}, nil
+	return background.Next{After: p.trimSpan}, nil
 }
 
 func (p *Pool) addUsed(delta int64) {

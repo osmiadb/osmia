@@ -106,11 +106,13 @@ func (e *Executor) RunUntilQuiet() map[string]int {
 			continue
 		}
 		e.mu.Lock()
-		if e.gen == gen && e.tasksQuietLocked(e.clock.Now()) {
-			ran := e.steps
-			e.steps = make(map[string]int)
-			e.mu.Unlock()
-			return ran
+		if e.gen == gen {
+			if now, mono := e.nowAndMono(); e.tasksQuietLocked(now, mono) {
+				ran := e.steps
+				e.steps = make(map[string]int)
+				e.mu.Unlock()
+				return ran
+			}
 		}
 		e.mu.Unlock()
 	}
@@ -121,8 +123,8 @@ func (e *Executor) RunUntilQuiet() map[string]int {
 // for the caller to run it. The caller holds mu.
 func (e *Executor) waitTasksLocked() bool {
 	for {
-		now := e.clock.Now()
-		if e.tasksQuietLocked(now) {
+		now, mono := e.nowAndMono()
+		if e.tasksQuietLocked(now, mono) {
 			return true
 		}
 		if e.stepped && e.canTakeLocked(now) {

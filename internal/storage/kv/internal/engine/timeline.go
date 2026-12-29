@@ -26,9 +26,8 @@ func (InspectMode) timelineMode() {}
 
 // LiveTimeline binds the engine to a node's cumulative-uptime timeline.
 type LiveTimeline struct {
-	ID     base.TimelineID
-	Now    func() time.Duration
-	WakeAt func(remaining time.Duration) time.Time
+	ID  base.TimelineID
+	Now func() time.Duration
 }
 
 func (LiveTimeline) timelineMode() {}
@@ -43,9 +42,6 @@ func validateTimeline(m TimelineMode) error {
 		}
 		if t.Now == nil {
 			return errors.New("open the storage engine: live timeline Now callback is nil")
-		}
-		if t.WakeAt == nil {
-			return errors.New("open the storage engine: live timeline WakeAt callback is nil")
 		}
 		return nil
 	default:

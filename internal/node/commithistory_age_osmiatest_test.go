@@ -5,11 +5,15 @@ package node
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commithistory"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -17,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
@@ -223,9 +228,9 @@ func TestShortWindowTxConflictAndReadOnlyQuery(t *testing.T) {
 
 		// Install a short-window CommitHistory via constructor options on shA
 		// and restart shA's term so its Adjudicator uses the short window.
-		now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+		now := clock.MonoFromElapsed(0)
 		var nowMu sync.Mutex
-		readNow := func() time.Time {
+		readNow := func() clock.Mono {
 			nowMu.Lock()
 			defer nowMu.Unlock()
 			return now
@@ -292,6 +297,120 @@ func TestShortWindowTxConflictAndReadOnlyQuery(t *testing.T) {
 		}
 		if rows.count != 2 {
 			t.Fatalf("read-only Query saw %d rows, want 2", rows.count)
+		}
+	})
+}
+
+// TestSnapshotAndCommitHistoryShareMonoClock verifies that snapshots and the
+// commit-history Pool share the node's monotonic clock: a transaction stays
+// alive across 290 s of virtual advances while other rows commit and commits
+// cleanly, then after 400 s more and a Pool.step run the history drops those
+// commits and osmia_tx_history_bytes falls.
+func TestSnapshotAndCommitHistoryShareMonoClock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		v.Freeze()
+		ex := background.New(background.Options{Clock: v})
+		reg, err := metrics.NewRegistry(func() uint64 { return 0 }, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, _, codes := testHalter()
+		n, err := Open(Options{
+			FS:       vfs.NewMem(),
+			Dir:      "mem",
+			Clock:    v,
+			Executor: ex,
+			Stop:     h.Stop,
+			Metrics:  reg,
+		})
+		if err != nil {
+			_ = ex.Close()
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if cerr := n.Close(context.Background(), false); cerr != nil {
+				t.Errorf("Close: %v", cerr)
+			}
+			if cerr := ex.Close(); cerr != nil {
+				t.Errorf("ex.Close: %v", cerr)
+			}
+			if len(*codes) != 0 {
+				t.Errorf("unexpected halt codes: %v", *codes)
+			}
+		})
+		p, err := n.Lead(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		tnA, _, shardA, _ := distinctShardTenants(t, p)
+		shA := n.byID[ids.ShardID(shardA)]
+
+		mustRun(t, p, tenant.Key{},
+			"CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING",
+			"CREATE TABLE t1 (tn tk_string, id INT64, v INT64, PRIMARY KEY (id)) TENANT KEY (tn)",
+			"CREATE TABLE t2 (tn tk_string, id INT64, pad STRING, PRIMARY KEY (id)) TENANT KEY (tn)",
+		)
+		mustRun(t, p, tnA, "INSERT INTO t1 (id, v) VALUES (1, 100)")
+		ex.RunUntilQuiet()
+
+		pad := strings.Repeat("p", 512)
+		txErr := p.Transaction(t.Context(), queryprocessor.Begin{
+			Tenant: tnA,
+			Cap:    internalcap.MintLoopbackDataTx(),
+		}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
+			if _, err := it.Execute(queryprocessor.Step{SQL: "SELECT v FROM t1 WHERE id = 1"}); err != nil {
+				return queryprocessor.Rollback, err
+			}
+			for i := range 10 {
+				if _, err := v.Advance(29 * time.Second); err != nil {
+					return queryprocessor.Rollback, err
+				}
+				mustRun(t, p, tnA, fmt.Sprintf("INSERT INTO t2 (id, pad) VALUES (%d, '%s')", i+1, pad))
+			}
+			if _, err := it.Execute(queryprocessor.Step{SQL: "INSERT INTO t1 (id, v) VALUES (2, 200)"}); err != nil {
+				return queryprocessor.Rollback, err
+			}
+			return queryprocessor.Commit, nil
+		})
+		if txErr != nil {
+			t.Fatalf("interactive tx across 290 s of advances failed: %v", txErr)
+		}
+		ex.RunUntilQuiet()
+		committedLSN := shA.history.AppliedLSN()
+
+		txHistoryBytes := func() int64 {
+			t.Helper()
+			line := scrapeMetricLines(t, reg)["osmia_tx_history_bytes"]
+			raw, ok := strings.CutPrefix(line, "osmia_tx_history_bytes ")
+			if !ok {
+				t.Fatalf("missing or malformed osmia_tx_history_bytes line: %q", line)
+			}
+			val, perr := strconv.ParseInt(raw, 10, 64)
+			if perr != nil {
+				t.Fatalf("parse osmia_tx_history_bytes %q: %v", line, perr)
+			}
+			return val
+		}
+		before := txHistoryBytes()
+		if before <= 0 {
+			t.Fatalf("osmia_tx_history_bytes before trim = %d, want > 0", before)
+		}
+
+		// Advance 400 s more (past the 330 s Window) and run Pool.step via the executor.
+		if _, err := v.Advance(400 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+		ex.RunUntilQuiet()
+		synctest.Wait()
+
+		cLim, _, _ := shA.history.LimitedLSNs()
+		if cLim < committedLSN {
+			t.Fatalf("conflict limited LSN after +400 s = %d, want >= %d", cLim, committedLSN)
+		}
+		after := txHistoryBytes()
+		if after >= before {
+			t.Fatalf("osmia_tx_history_bytes did not fall after +400 s and trim: before=%d after=%d", before, after)
 		}
 	})
 }

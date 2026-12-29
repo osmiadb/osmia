@@ -78,6 +78,7 @@ func (s openTestShard) ID() ids.ShardID                         { return s.id }
 func (s openTestShard) Storage() snapshots.Storage              { return s.storage }
 func (s openTestShard) Journal() snapshots.Journal              { return s.journal }
 func (s openTestShard) LeaderTime() time.Time                   { return time.Unix(10, 0) }
+func (s openTestShard) MonoNow() clock.Mono                     { return clock.MonoFromElapsed(0) }
 func (s openTestShard) BeginInFlight() (func(), error)          { return func() {}, nil }
 func (s openTestShard) Snapshots() (*snapshots.Registry, bool)  { return nil, false }
 func (s openTestShard) WaitAllRefTickets(context.Context) error { return nil }
@@ -109,11 +110,12 @@ func TestOpenShardsParallelFirstNonCancelErrorWins(t *testing.T) {
 
 func TestMultiViewCloseReleasesRootAndShardRegistryEntries(t *testing.T) {
 	t0 := time.Unix(10, 0)
-	now := func() time.Time { return t0 }
+	m0 := clock.MonoFromElapsed(0)
+	now := func() clock.Mono { return m0 }
 	rootReg := snapshots.NewRegistry(now)
 	subReg := snapshots.NewRegistry(now)
-	rootEntry := rootReg.Track(1, t0, snapshots.HolderQuery, func(error) {})
-	subEntry := subReg.Track(2, t0, snapshots.HolderQuery, func(error) {})
+	rootEntry := rootReg.Track(1, t0, m0, snapshots.HolderQuery, func(error) {})
+	subEntry := subReg.Track(2, t0, m0, snapshots.HolderQuery, func(error) {})
 	v := &trackedCloseView{}
 	ctx, cancel := context.WithCancel(t.Context())
 	mv := &MultiView{
@@ -396,6 +398,7 @@ func (s *bypassTrackingShard) ID() ids.ShardID            { return s.id }
 func (s *bypassTrackingShard) Storage() snapshots.Storage { return s.storage }
 func (s *bypassTrackingShard) Journal() snapshots.Journal { return s.journal }
 func (s *bypassTrackingShard) LeaderTime() time.Time      { return time.Unix(10, 0) }
+func (s *bypassTrackingShard) MonoNow() clock.Mono        { return clock.MonoFromElapsed(0) }
 func (s *bypassTrackingShard) Snapshots() (*snapshots.Registry, bool) {
 	return nil, false
 }
@@ -510,4 +513,40 @@ func TestScanTempShardYieldsSeat(t *testing.T) {
 			t.Fatalf("seats running inside temp shard Wait = %d, want 0", runningInWait)
 		}
 	})
+}
+
+func TestMultiViewCheckExpiredIgnoresWallClockJumps(t *testing.T) {
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	m0 := clock.MonoFromElapsed(0)
+	metaMono := m0
+	shardMono := m0
+	mv := &MultiView{
+		all: []*shardSnap{
+			{id: "meta", taken: t0, takenMono: m0, monoNow: func() clock.Mono { return metaMono }},
+			{id: "shard_1", taken: t0, takenMono: m0, monoNow: func() clock.Mono { return shardMono }},
+		},
+	}
+
+	// Forward +6 m wall jump (simulated by moving taken back) leaves M at 0, so query stays alive.
+	mv.all[0].taken = t0.Add(-6 * time.Minute)
+	mv.all[1].taken = t0.Add(-6 * time.Minute)
+	if err := mv.checkExpired(); err != nil {
+		t.Fatalf("checkExpired after +6m wall jump = %v, want nil", err)
+	}
+
+	// Backward -1 h wall jump keeps query alive up to exact HoldMax on M.
+	mv.all[0].taken = t0.Add(time.Hour)
+	mv.all[1].taken = t0.Add(time.Hour)
+	shardMono = m0.Add(snapshots.HoldMax)
+	if err := mv.checkExpired(); err != nil {
+		t.Fatalf("checkExpired at HoldMax after -1h wall jump = %v, want nil", err)
+	}
+
+	// 1 ns past HoldMax on M expires the MultiView with SNAPSHOT_EXPIRED.
+	shardMono = m0.Add(snapshots.HoldMax + time.Nanosecond)
+	err := mv.checkExpired()
+	de, ok := errors.AsType[*dberr.Error](err)
+	if !ok || de.Reason() != reasons.SnapshotExpired {
+		t.Fatalf("checkExpired at HoldMax+1ns = %v, want SNAPSHOT_EXPIRED", err)
+	}
 }

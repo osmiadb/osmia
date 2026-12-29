@@ -175,9 +175,8 @@ func TestDenseFastDeleteFlushBytesStayBounded(t *testing.T) {
 		start := clk.Freeze().Now
 		f := base.LoadFixed(0)
 		tl := engine.LiveTimeline{
-			ID:     base.TimelineID{1},
-			Now:    func() time.Duration { return max(0, clk.Now().Sub(start)) },
-			WakeAt: func(rem time.Duration) time.Time { return clk.Now().Add(max(0, rem)) },
+			ID:  base.TimelineID{1},
+			Now: func() time.Duration { return max(0, clk.Now().Sub(start)) },
 		}
 		e, err := engine.Open(engine.Options{
 			FS:       vfs.NewMem(),

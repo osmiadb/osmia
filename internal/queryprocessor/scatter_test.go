@@ -66,6 +66,7 @@ func (s *instrumentedShard) ID() ids.ShardID               { return ids.ShardID(
 func (s *instrumentedShard) Storage() Storage              { return instrumentedStorage{s: s} }
 func (s *instrumentedShard) Journal() Journal              { return s.log }
 func (s *instrumentedShard) LeaderTime() time.Time         { return s.clock.Now() }
+func (s *instrumentedShard) MonoNow() clock.Mono           { return s.clock.MonoNow() }
 func (s *instrumentedShard) Processor() (*Processor, bool) { return nil, false }
 
 func (s *instrumentedShard) BeginInFlight(mode SlotAdmission) (func(), error) {
@@ -1555,6 +1556,7 @@ func TestACrossTenantQueryOfASharedTableTakesItsSnapshotsAgainAfterAWrite(t *tes
 		Snapshots:         e.query.snapshots,
 		Catalogs:          e.query.catalogs,
 		Now:               e.query.now,
+		MonoNow:           e.query.monoNow,
 		ReadLSN:           e.query.readLSN,
 		ConfirmedSnapshot: e.query.confirmedSnapshot,
 		SnapshotAt:        e.query.snapshot,
@@ -1717,6 +1719,7 @@ func TestQueryTargetRejectsCrossTenantWithoutCrossRef(t *testing.T) {
 			Snapshots:         nil,
 			Catalogs:          nil,
 			Now:               nil,
+			MonoNow:           nil,
 			ReadLSN:           nil,
 			ConfirmedSnapshot: nil,
 			SnapshotAt:        nil,

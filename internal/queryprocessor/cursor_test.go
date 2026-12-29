@@ -237,7 +237,7 @@ func TestTheEndOfTheSnapshotOfAQueryClosesItsCursorsFirst(t *testing.T) {
 			done <- l.Query(t.Context(), tenant.Key{}, "SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM l WHERE l.oid = o.id LIMIT 1)", nil, rows)
 		}()
 		<-reached
-		c.set(t0.Add(snapshots.HoldMax + time.Nanosecond))
+		c.advance(snapshots.HoldMax + time.Nanosecond)()
 		batch(t, l, step("INSERT INTO log (id) VALUES (1)"))
 		close(resume)
 		wantReason(t, "the query that waited past the limit", <-done, reasons.SnapshotExpired)

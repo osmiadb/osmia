@@ -59,6 +59,11 @@ func anyOverlapAfter(recs []oracleRecord, pick func(oracleRecord) []Range, snap 
 	return false
 }
 
+type monoFuncClock func() clock.Mono
+
+func (f monoFuncClock) Now() time.Time      { return time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC) }
+func (f monoFuncClock) MonoNow() clock.Mono { return f() }
+
 // TestCommitHistoryFullOracleModel compares conflict, watchOnly, and backfill
 // queries against an unbounded exact oracle across age drops, applied/pending
 // shard-cap drops, late pending records overflowing the 64-ticket ring, term
@@ -103,20 +108,19 @@ func runCommitHistoryFullOracleModel(t *testing.T, pooled bool) {
 		seenAppliedCapDrop                                    int
 	)
 
-	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	for seed := range seeds {
 		r := rand.New(rand.NewPCG(uint64(seed)+1, 0x9e3779b9))
 		floor := logentry.LSN(r.IntN(3))
 		budget := int64(24 + r.IntN(48))
 		window := time.Duration(40+r.IntN(80)) * time.Second
 		segSpan := 10 * time.Second
-		now := t0
+		now := clock.MonoFromElapsed(0)
 		h := NewCommitHistory(
 			floor,
 			WithBudget(budget),
 			WithWindow(window),
 			WithSegmentSpan(segSpan),
-			WithClock(func() time.Time { return now }),
+			WithClock(func() clock.Mono { return now }),
 		)
 		var (
 			pool      *Pool
@@ -124,9 +128,9 @@ func runCommitHistoryFullOracleModel(t *testing.T, pooled bool) {
 		)
 		if pooled {
 			poolLimit = int64(2000 + r.IntN(3000))
-			pool = NewPool(clock.Real{}, nil, WithPoolLimit(poolLimit), WithPoolSegmentFloor(4))
-			peerA := NewCommitHistory(0, WithBudget(budget), WithWindow(window), WithSegmentSpan(segSpan), WithClock(func() time.Time { return now }))
-			peerB := NewCommitHistory(0, WithBudget(budget), WithWindow(window), WithSegmentSpan(segSpan), WithClock(func() time.Time { return now }))
+			pool = NewPool(monoFuncClock(func() clock.Mono { return now }), nil, WithPoolLimit(poolLimit), WithPoolSegmentFloor(4))
+			peerA := NewCommitHistory(0, WithBudget(budget), WithWindow(window), WithSegmentSpan(segSpan))
+			peerB := NewCommitHistory(0, WithBudget(budget), WithWindow(window), WithSegmentSpan(segSpan))
 			pool.Add(h)
 			pool.Add(peerA)
 			pool.Add(peerB)

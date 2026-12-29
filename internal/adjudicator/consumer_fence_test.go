@@ -311,7 +311,11 @@ func TestAnUnfenceGivesTheTimeOfTheWaitingEventsOfItsTenant(t *testing.T) {
 	c := fencedConsumer(10)
 	e := newConsumerEnv(newTestSet().add(c))
 	var due []int64
-	e.a.nextDue = func(at ids.EpochMicros) { due = append(due, int64(at)) }
+	e.a.nextDue = func(d commitrequest.NextDue) {
+		if at, ok := d.Date.Get(); ok {
+			due = append(due, int64(at))
+		}
+	}
 	e.mustCommit(t, e.event(1, "a", ""))
 	ds := e.deliver(t, c, 1)
 	if len(ds) != 1 {

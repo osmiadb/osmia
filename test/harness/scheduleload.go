@@ -728,7 +728,7 @@ func (d *scheduleDrive) clockBack(ctx context.Context) error {
 		return err
 	}
 	back := d.now.Add(-3 * time.Minute)
-	if _, err := d.s.ctl.do(controlRequest{Op: "clock", Name: testport.OsClock, Set: back.UTC().Format(time.RFC3339Nano)}); err != nil {
+	if _, err := d.s.setClock(back); err != nil {
 		return fmt.Errorf("move the clock of the server back: %w", err)
 	}
 	high := d.now

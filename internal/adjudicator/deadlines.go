@@ -4,7 +4,8 @@ package adjudicator
 // the state of the shard changes with no request of a client, so that a
 // request of the transitions over time must run then. The kinds are
 // closed. Each operation whose run creates such a time leaves it with its
-// kind, and the answer of the request gives the earliest one as NextDue.
+// kind, and the answer of the request gives the earliest date and the
+// earliest monotonic end as NextDue.
 //
 // Work that is due at once is no deadline: a DLQ over its
 // dead_letter_max_size, which the change of the catalog that lowers the

@@ -175,9 +175,7 @@ func newUnifiedAdjModel(t *testing.T, cfg Config) *unifiedAdjModel {
 }
 
 func (m *unifiedAdjModel) advance(d time.Duration) {
-	m.clk.mu.Lock()
-	m.clk.now = m.clk.now.Add(d)
-	m.clk.mu.Unlock()
+	m.clk.add(d)
 }
 
 func (m *unifiedAdjModel) nextEventID() [16]byte {

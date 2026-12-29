@@ -110,7 +110,7 @@ func newConsumerEnvWithBudget(set *testSet, schedBytes int64) *consumerEnv {
 					e.ready[id]++
 				}
 			},
-			NextDue: func(ids.EpochMicros) {},
+			NextDue: func(commitrequest.NextDue) {},
 		}),
 		MaxConsumerSchedBytes: schedBytes,
 	})
@@ -120,7 +120,7 @@ func newConsumerEnvWithBudget(set *testSet, schedBytes int64) *consumerEnv {
 // consumersOf returns the ConsumersConfig of source, whose Ready and NextDue
 // do nothing.
 func consumersOf(source ConsumerSource) opt.Val[ConsumersConfig] {
-	return opt.Some(ConsumersConfig{Source: source, Ready: func([]ids.ObjectID) {}, NextDue: func(ids.EpochMicros) {}})
+	return opt.Some(ConsumersConfig{Source: source, Ready: func([]ids.ObjectID) {}, NextDue: func(commitrequest.NextDue) {}})
 }
 
 // stateKeys returns the number of the keys of the state of the Consumer c in
@@ -560,7 +560,11 @@ func (e *consumerEnv) checkConsumer(t *testing.T, c Consumer) *consumerState {
 			b := ts.bandOf[id]
 			counts[b].Add(f.State, 1)
 			note(id, b, f.Event, f.Place, f.FromRedrive)
-			if ref, ok := ts.states[id]; !ok || ref.state != f.State || ids.EpochMicros(ref.due) != f.DueAt || ids.StreamSeq(ref.seq) != f.Event.Seq || ref.ref != (consumerkey.ConsumerUnsettled{EventID: id, Pos: f.Event.Pos, Place: f.Place}) {
+			var wantAckWait opt.Val[ids.DurationMicros]
+			if f.Delivering() {
+				wantAckWait = opt.Some(f.AckWaitMicros)
+			}
+			if ref, ok := ts.states[id]; !ok || ref.state != f.State || ids.EpochMicros(ref.due) != f.DueAt || ids.StreamSeq(ref.seq) != f.Event.Seq || ref.ref != (consumerkey.ConsumerUnsettled{EventID: id, Pos: f.Event.Pos, Place: f.Place, AckWaitMicros: wantAckWait}) {
 				t.Fatalf("consumer %d: an event in process %+v has the key by state %+v", c.ID, f, ref)
 			}
 			if !f.Delivering() {
@@ -1147,8 +1151,8 @@ func TestTheLimitsOfTheDLQDeleteItsOldestEvents(t *testing.T) {
 	if err != nil || ans.Kind != Committed || ans.More {
 		t.Fatalf("the ConsumerExpire = %+v, %v, want committed with no more work", ans, err)
 	}
-	if next := termed[1].Add(time.Hour).UnixMicro(); !ans.NextDue.IsSome() || ans.NextDue != opt.Some(ids.EpochMicros(next)) {
-		t.Errorf("the ConsumerExpire left the deadline %v (%t), want %d: the age of the events that stay", ans.NextDue, ans.NextDue.IsSome(), next)
+	if next := termed[1].Add(time.Hour).UnixMicro(); !ans.NextDue.Date.IsSome() || ans.NextDue.Date != opt.Some(ids.EpochMicros(next)) {
+		t.Errorf("the ConsumerExpire left the deadline %v (%t), want %d: the age of the events that stay", ans.NextDue.Date, ans.NextDue.Date.IsSome(), next)
 	}
 	st = e.checkConsumer(t, c)
 	if st.meta.ShardDLQCount != 2 || st.meta.DLQDroppedCount != 2 {

@@ -127,12 +127,12 @@ func TestAFiringAddsOneTickForTheLatestTime(t *testing.T) {
 	s := testSchedule(t, 7, "* * * * *", 1<<20)
 	e, m := scheduleEnv(t, s)
 	e.at(30 * time.Second)
-	if ans := e.fire(t, s); ans.LSN != 0 || !ans.NextDue.IsSome() || ans.NextDue != opt.Some(ids.EpochMicros(schedMicros(time.Minute))) {
+	if ans := e.fire(t, s); ans.LSN != 0 || !ans.NextDue.Date.IsSome() || ans.NextDue.Date != opt.Some(ids.EpochMicros(schedMicros(time.Minute))) {
 		t.Fatalf("a firing before the first time = %+v, want no entry and the next time %d", ans, schedMicros(time.Minute))
 	}
 	e.at(3*time.Minute + 10*time.Second)
 	ans := e.fire(t, s)
-	if len(ans.Emits) != 1 || !ans.NextDue.IsSome() || ans.NextDue != opt.Some(ids.EpochMicros(schedMicros(4*time.Minute))) {
+	if len(ans.Emits) != 1 || !ans.NextDue.Date.IsSome() || ans.NextDue.Date != opt.Some(ids.EpochMicros(schedMicros(4*time.Minute))) {
 		t.Fatalf("the firing after three times = %+v, want one tick and the next time %d", ans, schedMicros(4*time.Minute))
 	}
 	ticks := e.ticksOf(t, s)
@@ -151,7 +151,7 @@ func TestAFiringAddsOneTickForTheLatestTime(t *testing.T) {
 	if got := m.skippedOf(uint64(s.ID)); got != (ScheduleSkips{Missed: 2}) {
 		t.Fatalf("the metrics count the skipped times %+v, want 2 missed", got)
 	}
-	if ans := e.fire(t, s); ans.LSN != 0 || len(ans.Emits) != 0 || ans.NextDue != opt.Some(ids.EpochMicros(schedMicros(4*time.Minute))) {
+	if ans := e.fire(t, s); ans.LSN != 0 || len(ans.Emits) != 0 || ans.NextDue.Date != opt.Some(ids.EpochMicros(schedMicros(4*time.Minute))) {
 		t.Fatalf("a second firing at the same time = %+v, want no entry", ans)
 	}
 	e.checkConsumer(t, s)
@@ -171,7 +171,7 @@ func TestAFiringSkipsWhileItsTickIsNotSettled(t *testing.T) {
 		t.Fatalf("the delivery gave %d ticks, want 1", len(ds))
 	}
 	e.at(3*time.Minute + time.Second)
-	if ans := e.fire(t, s); len(ans.Emits) != 0 || ans.NextDue != opt.Some(ids.EpochMicros(schedMicros(4*time.Minute))) {
+	if ans := e.fire(t, s); len(ans.Emits) != 0 || ans.NextDue.Date != opt.Some(ids.EpochMicros(schedMicros(4*time.Minute))) {
 		t.Fatalf("a firing while the tick is in delivery = %+v, want no tick and the next time %d", ans, schedMicros(4*time.Minute))
 	}
 	st := e.firingOf(t, s)
@@ -236,7 +236,7 @@ func TestAFiringWaitsForRoom(t *testing.T) {
 	e.mustCommit(t, e.manual(s), e.manual(s))
 	e.at(time.Minute)
 	ans := e.fire(t, s)
-	if len(ans.Emits) != 0 || ans.LSN == 0 || ans.NextDue.IsSome() {
+	if len(ans.Emits) != 0 || ans.LSN == 0 || !ans.NextDue.IsZero() {
 		t.Fatalf("the firing with no room = %+v, want an entry with no tick and no next time", ans)
 	}
 	st := e.firingOf(t, s)
@@ -265,10 +265,10 @@ func TestAPausedScheduleDoesNotFire(t *testing.T) {
 	s.Firing.Paused = true
 	e, _ := scheduleEnv(t, s)
 	e.at(5 * time.Minute)
-	if ans := e.fire(t, s); ans.LSN != 0 || ans.NextDue.IsSome() {
+	if ans := e.fire(t, s); ans.LSN != 0 || !ans.NextDue.IsZero() {
 		t.Fatalf("the firing of a paused schedule = %+v, want nothing", ans)
 	}
-	if ans := e.mustCommit(t, commitrequest.ScheduleFire{Schedule: 99}); ans.LSN != 0 || ans.NextDue.IsSome() {
+	if ans := e.mustCommit(t, commitrequest.ScheduleFire{Schedule: 99}); ans.LSN != 0 || !ans.NextDue.IsZero() {
 		t.Fatalf("the firing of a schedule that the catalog does not have = %+v, want nothing", ans)
 	}
 	if got := e.ticksOf(t, s); len(got) != 0 {

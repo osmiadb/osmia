@@ -42,9 +42,10 @@ import (
 // runs the setup of the load, and then one worker of c_fan that a test
 // drives one step at a time (consumerRun): it emits events after the setup,
 // takes their deliveries, settles them, SEEKs, REDRIVEs, and purges, and
-// moves the clock of the server. The clock of the operating system, as the
-// server reads it, stands still from the start of that life, so an
-// ack_wait passes only when the test moves the clock. The last life reads
+// moves the clock of the server. The wall clock of the operating system, as
+// the server reads it, stands still from the start of that life while the
+// monotonic clock keeps running in real time, so an ack_wait passes either in
+// real time or when the test advances the clock. The last life reads
 // the Streams of the Consumers, their DLQs, and the events in process.
 
 // consumerDrive is the worker of c_fan of a run of consumerRun, with the
@@ -203,6 +204,38 @@ func (d *consumerDrive) expired(ctx context.Context) error {
 func tagOf(op workload.TxOp, k int) string {
 	m, _ := workload.OpMarker(op)
 	return check.PayloadTag([]byte(workload.EventTag(m, k)))
+}
+
+// TestClockAtRecordsWallClockMoveForRealTimeExpiry verifies that a life
+// started with clockAt records wallClockMovedFromLife so a delivery whose
+// ack_wait expires in real time (while OsClock Set stops W and M keeps
+// advancing) does not report a false EV-4.
+func TestClockAtRecordsWallClockMoveForRealTimeExpiry(t *testing.T) {
+	NeedProcesses(t)
+	res, _, err := consumerRun(func(ctx context.Context, d *consumerDrive) error {
+		if err := d.open(ctx); err != nil {
+			return err
+		}
+		if err := d.send(ctx, d.events(workload.FirstTenant, workload.EventTypes[0], 1, 10, "")); err != nil {
+			return err
+		}
+		if _, err := d.take(1); err != nil {
+			return err
+		}
+		// Close the Consume stream so no spare credit redelivers the event
+		// after it expires and moves to retry waiting.
+		if err := d.cw.closeConn(); err != nil {
+			return err
+		}
+		<-clock.NewTimer(clock.Real{}, 2*time.Second).C()
+		return d.expired(ctx)
+	})(Context(t), t.TempDir(), Seed(1), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Violations) > 0 {
+		t.Fatalf("real-time ack_wait expiry under clockAt reported violations: %v", res.Violations)
+	}
 }
 
 // TestRunFaultsReportsAnExpiredDeliveryThatTheConsumerDrops runs a delivery

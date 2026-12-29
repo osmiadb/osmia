@@ -1727,8 +1727,8 @@ func TestAStreamTransitionGivesTheTimeOfTheNextOne(t *testing.T) {
 	e.mustCommit(t, at(e.emit(1, "a", 10, none), micros(2*time.Second), 0), at(e.emit(1, "b", 10, none), micros(3*time.Second), 1))
 	next := func(what string, ans Answer, has bool, want int64) {
 		t.Helper()
-		if ans.NextDue.IsSome() != has || has && ans.NextDue != opt.Some(ids.EpochMicros(want)) {
-			t.Errorf("the answer of %s gives the next time %v (%t), want %d (%t)", what, ans.NextDue, ans.NextDue.IsSome(), want, has)
+		if ans.NextDue.Date.IsSome() != has || has && ans.NextDue.Date != opt.Some(ids.EpochMicros(want)) {
+			t.Errorf("the answer of %s gives the next time %v (%t), want %d (%t)", what, ans.NextDue.Date, ans.NextDue.Date.IsSome(), want, has)
 		}
 	}
 	next("a StreamPromote before the first visible_at", e.mustCommit(t, commitrequest.StreamPromote{Stream: 1}), true, micros(2*time.Second))

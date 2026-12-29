@@ -3,7 +3,6 @@ package adjudicator
 import (
 	"bytes"
 	"fmt"
-	"slices"
 
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvcache"
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvstage"
@@ -12,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // consumerRouter routes visible Stream events, purges/truncates Consumer
@@ -290,7 +290,7 @@ func (rt *consumerRouter) migrate(c *runConsumer, t *runCTenant, id [16]byte, ev
 			v, found := lval.Get()
 			lockHeld = found && bytes.Equal(v, id[:])
 		}
-		if _, ab, ok := rt.core.putActive(c, t, out, id, f, nil).Unwrap(); !ok {
+		if _, ab, ok := rt.core.putActive(c, t, out, id, f, nil, activeTimerMove).Unwrap(); !ok {
 			return ab.Into[struct{}]()
 		}
 		if err := rt.core.putUnsettled(c, t, out, id, f.Event, f.Place); err != nil {
@@ -416,7 +416,7 @@ func (rt *consumerRouter) deleteCTenant(c *runConsumer, t *runCTenant) kvstage.S
 	rt.core.kv.ClearRange(span)
 	part := string(t.part)
 	c.changes.truncated[part], c.delivery.skips[part], c.changes.touched[part], c.delivery.notify = true, nil, true, true
-	c.changes.timers = slices.DeleteFunc(c.changes.timers, func(op timerOp) bool { return op.t != nil && op.t.part == part })
+	c.changes.timers = append(c.changes.timers, timerRemoveTenant{part: part, band: opt.None[consumerkey.ConsumerBand]()})
 	return kvstage.Ready(struct{}{})
 }
 

@@ -456,6 +456,9 @@ type LifeEnds struct {
 	// operating system, as the server reads it, before the server opened
 	// its storage, or the zero time for a life that did not.
 	Starts []time.Time
+	// WallClockMovedFromLife is the earliest life index in which a life
+	// moved the wall clock alone without advancing the monotonic clock.
+	WallClockMovedFromLife opt.Val[int]
 }
 
 const (

@@ -11,7 +11,6 @@ import (
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvstage"
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/outboxstage"
 	"github.com/osmiadb/osmia/internal/commitrequest"
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -94,11 +93,11 @@ func (c *streamCache) preload(ctx context.Context, loads *streamLoads, read comm
 
 // TransitionSchedule is what the operation of a run left for the
 // transitions over time: More is true when it left work that a next request
-// of the same operation does now, and NextDue is the earliest deadline that
-// it left, in microseconds since the Unix epoch.
+// of the same operation does now, and NextDue holds the earliest wall-clock
+// deadline and the earliest monotonic end of an ack_wait that it left.
 type TransitionSchedule struct {
 	More    bool
-	NextDue opt.Val[ids.EpochMicros]
+	NextDue commitrequest.NextDue
 }
 
 // transitionOnly reports whether req does nothing but the changes over time

@@ -5,6 +5,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
@@ -23,15 +24,22 @@ type Hooks interface {
 // Env supplies the read-only indexes, live views, findings collector, and root
 // hooks that consumercheck reads while checking Consumer and Queue state.
 type Env struct {
-	History     *checkcore.HistoryIndex
-	Idem        *checkcore.IdempotencyIndex
-	Model       checkcore.ModelView
-	EventSchema checkcore.EventSchemaView
-	Streams     checkcore.StreamView
-	Fences      checkcore.FenceView
-	Findings    *checkcore.Findings
-	Consumes    []history.ConsumeRecord
-	Hooks       Hooks
+	History                *checkcore.HistoryIndex
+	Idem                   *checkcore.IdempotencyIndex
+	Model                  checkcore.ModelView
+	EventSchema            checkcore.EventSchemaView
+	Streams                checkcore.StreamView
+	Fences                 checkcore.FenceView
+	Findings               *checkcore.Findings
+	Consumes               []history.ConsumeRecord
+	Hooks                  Hooks
+	WallClockMovedFromLife opt.Val[int]
+}
+
+// wallClockMovedAt reports whether life is at or after WallClockMovedFromLife.
+func (e Env) wallClockMovedAt(life int) bool {
+	from, ok := e.WallClockMovedFromLife.Get()
+	return ok && life >= from
 }
 
 // ApplyChanges carries the borrowed slices and maps from one decoded entry

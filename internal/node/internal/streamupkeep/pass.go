@@ -4,14 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // WorkKind identifies the operation kind of a Pass work item.
@@ -39,25 +41,31 @@ type Work struct {
 //   - A wake arriving during a pass increments wakes past seen so another pass
 //     starts immediately after the last shard completes.
 //   - Only the task's step function accesses the non-atomic cursor fields
-//     (seen, shard, done, retry, started, pending, again); background.Executor
-//     guarantees steps of one task never overlap.
-//   - A pass counts its idle interval from started rather than completion so a
-//     deadline missed while walking earlier shards runs immediately afterward.
-//   - waitAt holds math.MinInt64 while a pass is running and the published wait
-//     deadline otherwise, allowing wakeBefore to wake a sleeping task without
-//     incrementing wakes.
+//     (seen, shard, done, retry, started, pending, pendingMono, retryMono,
+//     again); background.Executor guarantees steps of one task never overlap.
+//   - A pass counts its idle interval from started on clock.Mono rather than
+//     completion or wall clock so a deadline missed while walking earlier
+//     shards or during a wall-clock step back runs without extra delay.
+//   - waitMu guards waiting, waitDate, and waitMono so wakeBeforeDate and
+//     wakeBeforeMono wake a sleeping task without tearing or incrementing wakes.
 type Pass struct {
-	name    string
-	task    atomic.Pointer[background.Task]
-	wakes   atomic.Uint64
-	seen    uint64
-	shard   int
-	done    map[Work]bool
-	retry   bool
-	started time.Time
-	pending ids.EpochMicros
-	again   bool
-	waitAt  atomic.Int64
+	name        string
+	task        atomic.Pointer[background.Task]
+	wakes       atomic.Uint64
+	seen        uint64
+	shard       int
+	done        map[Work]bool
+	retry       bool
+	started     clock.Mono
+	pending     ids.EpochMicros
+	pendingMono opt.Val[clock.Mono]
+	retryMono   bool
+	again       bool
+
+	waitMu   sync.Mutex
+	waiting  bool
+	waitDate ids.EpochMicros
+	waitMono clock.Mono
 }
 
 func (p *Pass) register(ex *background.Executor, class background.Class, step background.Step, stop func(error)) {
@@ -76,12 +84,18 @@ func (p *Pass) wake() {
 
 func (p *Pass) at(clk clock.Clock, shards []*shardState) *shardState {
 	if !p.running() {
-		p.waitAt.Store(math.MinInt64)
+		p.waitMu.Lock()
+		p.waiting = false
+		p.waitDate = noTransition
+		p.waitMono = clock.Mono{}
+		p.waitMu.Unlock()
 		p.seen = p.wakes.Load()
 		p.again = false
 		p.Begin()
-		p.started = clk.Now()
+		p.started = clk.MonoNow()
 		p.pending = noTransition
+		p.pendingMono = opt.None[clock.Mono]()
+		p.retryMono = false
 	}
 	return shards[p.shard]
 }
@@ -90,15 +104,37 @@ func (p *Pass) running() bool { return p.shard != 0 || p.done != nil }
 
 func (p *Pass) woken() bool { return p.again || p.wakes.Load() != p.seen }
 
-func (p *Pass) waitUntil(at ids.EpochMicros) { p.waitAt.Store(int64(at)) }
+func (p *Pass) waitUntil(date ids.EpochMicros, mono clock.Mono) {
+	p.waitMu.Lock()
+	p.waiting = true
+	p.waitDate = date
+	p.waitMono = mono
+	p.waitMu.Unlock()
+}
 
-func (p *Pass) wakeBefore(at ids.EpochMicros) {
-	if t := p.task.Load(); t != nil && int64(at) < p.waitAt.Load() {
-		t.Wake()
+func (p *Pass) wakeBeforeDate(at ids.EpochMicros) {
+	p.waitMu.Lock()
+	wake := p.waiting && at < p.waitDate
+	p.waitMu.Unlock()
+	if wake {
+		if t := p.task.Load(); t != nil {
+			t.Wake()
+		}
 	}
 }
 
-func (p *Pass) after(interval time.Duration) time.Time { return p.started.Add(interval) }
+func (p *Pass) wakeBeforeMono(at clock.Mono) {
+	p.waitMu.Lock()
+	wake := p.waiting && at.Before(p.waitMono)
+	p.waitMu.Unlock()
+	if wake {
+		if t := p.task.Load(); t != nil {
+			t.Wake()
+		}
+	}
+}
+
+func (p *Pass) after(interval time.Duration) clock.Mono { return p.started.Add(interval) }
 
 // Begin starts a fresh per-shard work set for the current pass step.
 func (p *Pass) Begin() { p.done = map[Work]bool{} }
@@ -109,12 +145,35 @@ func (p *Pass) Finished(w Work) bool { return p.done[w] }
 // Finish records that the current shard step finished w.
 func (p *Pass) Finish(w Work) { p.done[w] = true }
 
-// Pend records an upcoming deadline found on the current shard during this pass.
+// Pend records an upcoming wall-clock deadline found on the current shard during this pass.
 func (p *Pass) Pend(at ids.EpochMicros) { p.pending = min(p.pending, at) }
+
+// PendMono records an upcoming ack_wait end on clock.Mono found on the current shard during this pass.
+func (p *Pass) PendMono(at clock.Mono) {
+	if cur, ok := p.pendingMono.Get(); !ok || at.Before(cur) {
+		p.pendingMono = opt.Some(at)
+	}
+}
+
+// PendDue records both wall-clock and monotonic deadlines from due.
+func (p *Pass) PendDue(due commitrequest.NextDue) {
+	if at, ok := due.Date.Get(); ok {
+		p.Pend(at)
+	}
+	if at, ok := due.Mono.Get(); ok {
+		p.PendMono(at)
+	}
+}
+
+// RetryMono records that a due monotonic delivery remained unhandled after its
+// pass step finished so the next transition waits at most retryInterval.
+func (p *Pass) RetryMono() { p.retryMono = true }
 
 func (p *Pass) advance(total int) bool {
 	p.Begin()
 	p.pending = noTransition
+	p.pendingMono = opt.None[clock.Mono]()
+	p.retryMono = false
 	p.shard++
 	if p.shard < total {
 		return true

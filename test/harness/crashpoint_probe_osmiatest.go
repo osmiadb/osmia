@@ -50,8 +50,9 @@ import (
 // never race with explicit AdvanceTransitions calls, and Stop cancels cleanly
 // on node.Close without allocating OS timers.
 type probeClock struct {
-	mu  sync.Mutex
-	now time.Time
+	mu      sync.Mutex
+	now     time.Time
+	elapsed time.Duration
 }
 
 var _ clock.Timers = (*probeClock)(nil)
@@ -69,13 +70,14 @@ func (c *probeClock) Now() time.Time {
 func (c *probeClock) MonoNow() clock.Mono {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return clock.MonoFromElapsed(c.now.Sub(time.Unix(0, 0)))
+	return clock.MonoFromElapsed(c.elapsed)
 }
 
 func (c *probeClock) Advance(d time.Duration) time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.now = c.now.Add(d)
+	c.elapsed += d
 	return c.now
 }
 
@@ -781,6 +783,13 @@ func probeScheduledAndConsumer(
 		return nil, false, false
 	}
 
+	// Load cold-start in-flight delivery timers before advancing MonoNow so
+	// each recovered delivery gets its full ack_wait from the load.
+	if activeInflightBefore > 0 {
+		if err := n.AdvanceTransitions(ctx, clk.Now()); err != nil {
+			return append(vs, history.Violation{Check: history.CheckNameHistory, Invariant: "EV-2", Message: fmt.Sprintf("cold-start AdvanceTransitions failed: %v", err)}), false, false
+		}
+	}
 	clk.Advance(advanceBy)
 	if err := n.AdvanceTransitions(ctx, clk.Now()); err != nil {
 		return append(vs, history.Violation{Check: history.CheckNameHistory, Invariant: "EV-5", Message: fmt.Sprintf("AdvanceTransitions after clock advance failed: %v", err)}), false, false

@@ -145,6 +145,14 @@ func (c *hookClock) Now() time.Time {
 	return now
 }
 
+func (c *hookClock) MonoNow() clock.Mono {
+	now := c.Clock.MonoNow()
+	if f := c.after.Load(); f != nil && calledFrom("(*Adjudicator).ConsumerState") && c.after.CompareAndSwap(f, nil) {
+		(*f)()
+	}
+	return now
+}
+
 // calledFrom reports whether a caller of its caller is a function whose
 // name ends with name.
 func calledFrom(name string) bool {

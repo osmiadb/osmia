@@ -7,11 +7,13 @@
 //   - Transition and retirement passes advance one operation per executor step
 //     and use shardcommit.Committer.CommitOnce so Aborted and BuildAgain finish
 //     the work item and yield instead of spinning inline.
-//   - Each shard tracks nextTransition (last pass read) and noted (earliest
-//     NextDue reported since the pass last read the shard); the effective
-//     deadline is min(nextTransition, noted).
-//   - waitPass publishes the wait deadline before re-reading shard deadlines so
-//     a concurrent NoteTransition never loses an earlier wake.
+//   - Each shard tracks wall-clock deadlines (nextTransition and noted) and
+//     monotonic ack_wait ends (nextMono and notedMono); the effective deadline
+//     of each kind is the earlier of the pass read and the noted value.
+//   - waitPass publishes both wait deadlines before re-reading shard deadlines
+//     so a concurrent NoteTransition never loses an earlier wake, and returns
+//     background.Next{After: ...} so a step back of the wall clock does not
+//     delay a running pass.
 //   - streamCatalog caches Stream and Queue definitions keyed by catalog version
 //     and clears on ResetShard after snapshot install.
 //   - diff_pending ({Cursor, NeedsPass}) drives bounded scattered retirement:
@@ -173,12 +175,66 @@ type shardState struct {
 	shard          Shard
 	nextTransition atomic.Int64
 	noted          atomic.Int64
+	monoMu         sync.Mutex
+	nextMono       opt.Val[clock.Mono]
+	notedMono      opt.Val[clock.Mono]
 	resetGen       atomic.Uint64
 	held           atomic.Pointer[heldCache]
 }
 
 func (s *shardState) transitionAt() int64 {
 	return min(s.nextTransition.Load(), s.noted.Load())
+}
+
+func minOptMono(a, b opt.Val[clock.Mono]) opt.Val[clock.Mono] {
+	va, okA := a.Get()
+	vb, okB := b.Get()
+	switch {
+	case !okA:
+		return b
+	case !okB:
+		return a
+	case vb.Before(va):
+		return b
+	default:
+		return a
+	}
+}
+
+func (s *shardState) monoTransitionAt() opt.Val[clock.Mono] {
+	s.monoMu.Lock()
+	defer s.monoMu.Unlock()
+	return minOptMono(s.nextMono, s.notedMono)
+}
+
+func (s *shardState) monoDue(now clock.Mono) bool {
+	at, ok := s.monoTransitionAt().Get()
+	return ok && !now.Before(at)
+}
+
+func (s *shardState) noteMono(at clock.Mono) {
+	s.monoMu.Lock()
+	s.notedMono = minOptMono(s.notedMono, opt.Some(at))
+	s.monoMu.Unlock()
+}
+
+func (s *shardState) setNextMono(at opt.Val[clock.Mono]) {
+	s.monoMu.Lock()
+	s.nextMono = at
+	s.monoMu.Unlock()
+}
+
+func (s *shardState) clearNotedMono() {
+	s.monoMu.Lock()
+	s.notedMono = opt.None[clock.Mono]()
+	s.monoMu.Unlock()
+}
+
+func (s *shardState) clearMono() {
+	s.monoMu.Lock()
+	s.nextMono = opt.None[clock.Mono]()
+	s.notedMono = opt.None[clock.Mono]()
+	s.monoMu.Unlock()
 }
 
 // Runner owns the stream transition and position retirement passes, the cached
@@ -270,6 +326,7 @@ func (r *Runner) ResetShard(shardID ids.ShardID) {
 	if st := r.byID[shardID]; st != nil {
 		st.nextTransition.Store(noTransition)
 		st.noted.Store(noTransition)
+		st.clearMono()
 		st.resetGen.Add(1)
 		st.held.Store(nil)
 	}
@@ -280,26 +337,34 @@ func (r *Runner) ResetShard(shardID ids.ShardID) {
 // WakeIfDue wakes the transitions pass if shardID's effective deadline has come.
 func (r *Runner) WakeIfDue(shardID ids.ShardID) {
 	st := r.byID[shardID]
-	if st == nil || st.transitionAt() > r.clock.Now().UnixMicro() {
+	if st == nil {
 		return
 	}
-	r.transitions.wake()
+	if st.transitionAt() <= r.clock.Now().UnixMicro() || st.monoDue(r.clock.MonoNow()) {
+		r.transitions.wake()
+	}
 }
 
-// NoteTransition records that a commit on shardID left deadline at and wakes
-// the transitions pass if it is waiting past at.
-func (r *Runner) NoteTransition(shardID ids.ShardID, at ids.EpochMicros) {
+// NoteTransition records that a commit on shardID left deadlines due and wakes
+// the transitions pass if it is waiting past either deadline.
+func (r *Runner) NoteTransition(shardID ids.ShardID, due commitrequest.NextDue) {
 	st := r.byID[shardID]
 	if st == nil {
 		return
 	}
-	for {
-		cur := st.noted.Load()
-		if int64(at) >= cur || st.noted.CompareAndSwap(cur, int64(at)) {
-			break
+	if at, ok := due.Date.Get(); ok {
+		for {
+			cur := st.noted.Load()
+			if int64(at) >= cur || st.noted.CompareAndSwap(cur, int64(at)) {
+				break
+			}
 		}
+		r.transitions.wakeBeforeDate(at)
 	}
-	r.transitions.wakeBefore(at)
+	if at, ok := due.Mono.Get(); ok {
+		st.noteMono(at)
+		r.transitions.wakeBeforeMono(at)
+	}
 }
 
 // WakeForCommit wakes the transition pass, retirement pass, or outbox tasks
@@ -510,11 +575,37 @@ func deadRanges(root stream.StreamRoot, below uint64, limit int) []logentry.Stre
 	return out
 }
 
+type passTarget struct {
+	date ids.EpochMicros
+	mono clock.Mono
+}
+
+func waitUntilDate(at, now ids.EpochMicros, limit time.Duration) time.Duration {
+	if at <= now {
+		return 0
+	}
+	diff := uint64(at) - uint64(now)
+	if maxMicros := uint64(limit.Microseconds()); diff >= maxMicros {
+		return limit
+	}
+	return time.Duration(diff) * time.Microsecond
+}
+
+func waitUntilMono(at, now clock.Mono, limit time.Duration) time.Duration {
+	if !now.Before(at) {
+		return 0
+	}
+	if d := at.Sub(now); d < limit {
+		return d
+	}
+	return limit
+}
+
 func (r *Runner) transitionStep(ctx context.Context) (background.Next, error) {
 	p := &r.transitions
 	if !p.running() && !p.woken() {
-		if at := r.nextPass(); at.After(r.clock.Now()) {
-			return r.waitPass(at), nil
+		if target := r.nextPass(); target.date > ids.EpochMicrosOf(r.clock.Now()) && r.clock.MonoNow().Before(target.mono) {
+			return r.waitPass(target), nil
 		}
 	}
 	st := p.at(r.clock, r.shards)
@@ -528,32 +619,47 @@ func (r *Runner) transitionStep(ctx context.Context) (background.Next, error) {
 	return r.waitPass(r.nextPass()), nil
 }
 
-func (r *Runner) nextPass() time.Time {
-	next := r.transitions.after(sweepInterval)
+func (r *Runner) nextPass() passTarget {
+	target := passTarget{
+		date: noTransition,
+		mono: r.transitions.after(sweepInterval),
+	}
 	for _, st := range r.shards {
-		if at := st.transitionAt(); at < next.UnixMicro() {
-			next = time.UnixMicro(at)
+		target.date = min(target.date, ids.EpochMicros(st.transitionAt()))
+		if at, ok := st.monoTransitionAt().Get(); ok && at.Before(target.mono) {
+			target.mono = at
 		}
 	}
-	return next
+	return target
 }
 
-func (r *Runner) waitPass(at time.Time) background.Next {
+func (r *Runner) waitPass(target passTarget) background.Next {
 	for {
-		r.transitions.waitUntil(ids.EpochMicrosOf(at))
+		r.transitions.waitUntil(target.date, target.mono)
 		next := r.nextPass()
-		if !next.Before(at) {
-			return background.Next{At: at}
+		if next.date >= target.date && !next.mono.Before(target.mono) {
+			nowW := ids.EpochMicrosOf(r.clock.Now())
+			nowM := r.clock.MonoNow()
+			after := min(
+				waitUntilDate(target.date, nowW, sweepInterval),
+				waitUntilMono(target.mono, nowM, sweepInterval),
+			)
+			if after <= 0 {
+				return background.Next{More: true}
+			}
+			return background.Next{After: after}
 		}
-		at = next
+		target = next
 	}
 }
 
 func (r *Runner) shardTransition(ctx context.Context, st *shardState) (bool, error) {
 	st.noted.Store(noTransition)
+	st.clearNotedMono()
 	sh := st.shard
 	if !sh.HasLeader() {
 		st.nextTransition.Store(noTransition)
+		st.setNextMono(opt.None[clock.Mono]())
 		return false, nil
 	}
 	if sh.IsGlobal {
@@ -574,6 +680,7 @@ func (r *Runner) shardTransition(ctx context.Context, st *shardState) (bool, err
 	}
 	if control.BackgroundPaused && !backgroundPausedIgnored() {
 		st.nextTransition.Store(noTransition)
+		st.setNextMono(opt.None[clock.Mono]())
 		return false, v.Close()
 	}
 	lt, err := sh.LeaderTime()
@@ -581,6 +688,7 @@ func (r *Runner) shardTransition(ctx context.Context, st *shardState) (bool, err
 		return false, errors.Join(err, v.Close())
 	}
 	now := ids.EpochMicrosOf(lt)
+	nowM := r.clock.MonoNow()
 	defs, err := r.streamDefs.of(v)
 	ran := false
 	if err == nil {
@@ -593,7 +701,7 @@ func (r *Runner) shardTransition(ctx context.Context, st *shardState) (bool, err
 		ran, err = r.runSchedules(ctx, sh, v, now, &r.transitions)
 	}
 	if err == nil && !ran {
-		err = setNextTransition(st, v, defs, now, r.transitions.pending)
+		err = setNextTransition(st, v, defs, now, nowM, r.transitions.pending, r.transitions.pendingMono, r.transitions.retryMono)
 	}
 	return ran, errors.Join(err, v.Close())
 }
@@ -641,9 +749,7 @@ func (r *Runner) transition(ctx context.Context, sh Shard, catalogVersion logent
 			}, nil
 		},
 		Committed: func(_ context.Context, ans commitrequest.Answer) error {
-			if due, ok := ans.NextDue.Get(); ok {
-				r.transitions.Pend(due)
-			}
+			r.transitions.PendDue(ans.NextDue)
 			if ans.LSN != 0 {
 				if room, ok := outbox.RoomOf(sh.ID, op); ok {
 					r.wakeRoom(room)
@@ -794,7 +900,7 @@ func (r *Runner) retire(ctx context.Context, sh Shard, v *statemachine.View, d l
 	return err
 }
 
-func setNextTransition(st *shardState, v *statemachine.View, defs []eventObject, now, pending ids.EpochMicros) error {
+func setNextTransition(st *shardState, v *statemachine.View, defs []eventObject, now ids.EpochMicros, nowM clock.Mono, pendingDate ids.EpochMicros, pendingMono opt.Val[clock.Mono], retryMono bool) error {
 	next := ids.EpochMicros(noTransition)
 	for _, d := range defs {
 		times, err := readStreamTimes(v, d.id)
@@ -813,6 +919,14 @@ func setNextTransition(st *shardState, v *statemachine.View, defs []eventObject,
 	if next <= now {
 		next = now.Add(ids.DurationMicrosOf(retryInterval))
 	}
-	st.nextTransition.Store(int64(min(next, pending)))
+	st.nextTransition.Store(int64(min(next, pendingDate)))
+	// Do not clamp pendingMono up to nowM + retryInterval: a monotonic
+	// deadline that passed after ConsumerState read it must stay at its
+	// original time so waitPass and WakeIfDue run the next pass immediately.
+	mono := pendingMono
+	if retryMono {
+		mono = minOptMono(mono, opt.Some(nowM.Add(retryInterval)))
+	}
+	st.setNextMono(mono)
 	return nil
 }

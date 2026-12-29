@@ -262,7 +262,7 @@ func (n *Node) startTerm(sh *shardUnit, st journal.LeaderState) error {
 		c.Consumers = opt.Some(adjudicator.ConsumersConfig{
 			Source:  n.consumerUpkeep.Source(shID),
 			Ready:   func(consumers []ids.ObjectID) { n.consumers.Ready(shID, consumers) },
-			NextDue: func(at ids.EpochMicros) { n.streamUpkeep.NoteTransition(shID, at) },
+			NextDue: func(due commitrequest.NextDue) { n.streamUpkeep.NoteTransition(shID, due) },
 		})
 	}
 	if sh == n.global {

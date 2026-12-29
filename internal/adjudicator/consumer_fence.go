@@ -290,7 +290,7 @@ func (f *consumerFencer) undeliver(c *runConsumer, t *runCTenant, b consumerkey.
 	n.Add(consumerkey.StateDelivering, -1)
 	c.meta.ShardInProcessCount--
 	c.meta.ShardDeliveringCount--
-	c.changes.timers = append(c.changes.timers, timerOp{id: id, band: b})
+	c.changes.timers = append(c.changes.timers, timerRemove{id: id, band: b})
 	pkey, err := consumerkey.ConsumerPendingKey(c.id, t.tenant, b, rec.Place, id)
 	if err != nil {
 		return kvstage.Fault[struct{}](err)

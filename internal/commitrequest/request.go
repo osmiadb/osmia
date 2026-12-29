@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
@@ -1123,6 +1124,32 @@ const (
 	BeforeFloor
 )
 
+// NextDue holds the earliest deadlines left by a transition or held in
+// memory for a Consumer: Date is the earliest deadline on the wall clock, and
+// Mono is the earliest end of an ack_wait on clock.Mono.
+type NextDue struct {
+	Date opt.Val[ids.EpochMicros]
+	Mono opt.Val[clock.Mono]
+}
+
+// Merge returns the earlier deadline of each kind from n and other.
+func (n NextDue) Merge(other NextDue) NextDue {
+	if d, ok := other.Date.Get(); ok {
+		if cur, has := n.Date.Get(); !has || d < cur {
+			n.Date = opt.Some(d)
+		}
+	}
+	if m, ok := other.Mono.Get(); ok {
+		if cur, has := n.Mono.Get(); !has || m.Before(cur) {
+			n.Mono = opt.Some(m)
+		}
+	}
+	return n
+}
+
+// IsZero reports whether neither Date nor Mono holds a deadline.
+func (n NextDue) IsZero() bool { return !n.Date.IsSome() && !n.Mono.IsSome() }
+
 // Answer is the answer to a commit request.
 type Answer struct {
 	Kind Kind
@@ -1171,15 +1198,15 @@ type Answer struct {
 	// OutboxSweep of the request left work that a next request of the same
 	// operation does now.
 	More bool
-	// NextDue is, for Committed, the earliest deadline that
-	// the ConsumerExpire, the StreamPromote, the StreamExpire, or the
-	// ScheduleFire of the request left, after the leader time of the request, in microseconds
-	// since the Unix epoch: the time at which the oldest event left in the
-	// DLQ of the Consumer passes its dead_letter_max_age, the visible_at of
-	// the next scheduled event of the Stream, or the time at which its
-	// oldest visible event passes max_age, or the next scheduled time of
-	// the Schedule.
-	NextDue opt.Val[ids.EpochMicros]
+	// NextDue is, for Committed, the earliest deadlines that the request left:
+	// Date is the earliest wall-clock deadline (the time at which the oldest
+	// event left in the DLQ of the Consumer passes its dead_letter_max_age,
+	// the oldest completed record passes completed_max_age, a waiting event
+	// becomes due again, the visible_at of the next scheduled event of the
+	// Stream, the time at which its oldest visible event passes max_age, or
+	// the next scheduled time of the Schedule), and Mono is the earliest end
+	// of an ack_wait on clock.Mono.
+	NextDue NextDue
 	// TickLeft is, for Committed, true when the request settled a tick of
 	// a Schedule or moved one to its DLQ: the ticks that are not settled
 	// have room for another tick.

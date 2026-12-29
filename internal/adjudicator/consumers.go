@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvstage"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
@@ -170,15 +171,15 @@ type ConsumerState struct {
 	// Loaded is true when the Adjudicator holds the deadlines of all the
 	// deliveries of the Consumer.
 	Loaded bool
-	// Due is true when a delivery expired, and NextDue is the earliest
-	// deadline of a delivery after the current leader time, in microseconds
-	// since the Unix epoch, which holds no value when no delivery has one.
+	// Due is true when a delivery expired, and NextDue.Mono is the earliest
+	// deadline of a delivery after the current monotonic reading, which holds
+	// no value when no delivery has one.
 	Due     bool
-	NextDue opt.Val[ids.EpochMicros]
+	NextDue commitrequest.NextDue
 }
 
 // ConsumerState returns what the Adjudicator knows of the deliveries of the
-// Consumer id at the leader time now.
+// Consumer id at the current monotonic reading.
 func (a *Adjudicator) ConsumerState(ctx context.Context, id ids.ObjectID) (ConsumerState, error) {
 	if err := a.lockRead(ctx); err != nil {
 		return ConsumerState{}, err
@@ -189,11 +190,11 @@ func (a *Adjudicator) ConsumerState(ctx context.Context, id ids.ObjectID) (Consu
 	if !ok {
 		return ConsumerState{}, nil
 	}
-	now := ids.EpochMicrosOf(a.clock.Now())
-	cs.classify(s, now)
+	mono := a.clock.MonoNow()
+	cs.classify(s, mono)
 	st := ConsumerState{Loaded: s.loaded, Due: len(s.expired) > 0}
 	if next, ok := s.nextDue(); ok {
-		st.NextDue = opt.Some(next)
+		st.NextDue.Mono = opt.Some(next)
 	}
 	return st, nil
 }
@@ -203,18 +204,20 @@ func (a *Adjudicator) ConsumerState(ctx context.Context, id ids.ObjectID) (Consu
 //
 //exhaustruct:enforce
 type consumerDecider struct {
-	kv       *kvstage.Stage
-	cons     *consumers
-	now      ids.EpochMicros
-	set      ConsumerSet
-	str      streamHooks
-	sch      scheduleHooks
-	leave    func(DeadlineKind, ids.EpochMicros)
-	setMore  func(bool)
-	fence    *runFenceState
-	consMap  map[ids.ObjectID]*runConsumer
-	consList []*runConsumer
-	scanned  int
+	kv        *kvstage.Stage
+	cons      *consumers
+	now       ids.EpochMicros
+	mono      clock.Mono
+	set       ConsumerSet
+	str       streamHooks
+	sch       scheduleHooks
+	leave     func(DeadlineKind, ids.EpochMicros)
+	leaveMono func(clock.Mono)
+	setMore   func(bool)
+	fence     *runFenceState
+	consMap   map[ids.ObjectID]*runConsumer
+	consList  []*runConsumer
+	scanned   int
 }
 
 // runTenantChanges holds the tenant lifecycle flags and delivery timer updates
@@ -306,16 +309,68 @@ type runCTenant struct {
 	scans [numWindowKinds]*kvcache.Window
 }
 
-// timerOp is a change of the deadline of a delivery: its new timer, or the
-// removal of its timer in the band band when t is nil. The removal names the
-// band, so that the move of a delivery to the band out of the Stream, which
-// gives it its new timer before it deletes its record in the Stream, keeps
-// the new timer.
-type timerOp struct {
+// timerOp is a sealed change to the in-memory deadline timers of a Consumer.
+type timerOp interface {
+	apply(cs *consumers, s *consumerSched)
+}
+
+// timerSet installs or replaces the timer of a delivery.
+type timerSet struct{ t *timer }
+
+func (op timerSet) apply(cs *consumers, s *consumerSched) { cs.addTimer(s, op.t) }
+
+// timerMove updates the band of an existing delivery timer without changing
+// its deadline, and creates no timer when the start-of-term walk has not
+// loaded the delivery yet.
+type timerMove struct {
+	id   [16]byte
+	part string
+	band consumerkey.ConsumerBand
+}
+
+func (op timerMove) apply(_ *consumers, s *consumerSched) {
+	if tm := s.timers[op.id]; tm != nil {
+		tm.band = op.band
+	}
+}
+
+// timerRemove removes a delivery timer only if it still belongs to band, so
+// removing the old in-Stream record after a timerMove keeps the moved timer.
+type timerRemove struct {
 	id   [16]byte
 	band consumerkey.ConsumerBand
-	t    *timer
 }
+
+func (op timerRemove) apply(cs *consumers, s *consumerSched) {
+	if tm := s.timers[op.id]; tm != nil && tm.band == op.band {
+		cs.removeTimer(s, op.id)
+	}
+}
+
+// timerRemoveTenant removes every delivery timer of part, restricted to band
+// when it holds a value.
+type timerRemoveTenant struct {
+	part string
+	band opt.Val[consumerkey.ConsumerBand]
+}
+
+func (op timerRemoveTenant) apply(cs *consumers, s *consumerSched) {
+	cs.removeTenantTimers(s, op.part, op.band)
+}
+
+// activeTimerAction specifies how putActive updates the in-memory delivery timer.
+type activeTimerAction uint8
+
+const (
+	// activeTimerRemove removes the delivery timer when an event leaves
+	// StateDelivering.
+	activeTimerRemove activeTimerAction = iota
+	// activeTimerStart installs or replaces the delivery timer from r.mono.
+	activeTimerStart
+	// activeTimerMove updates the band of an existing delivery timer when
+	// migrating a record into BandOutOfStream with old == nil.
+	activeTimerMove
+)
 
 // consumerOf returns the Consumer id of the Stream stream in the run, with
 // its state on the shard. The returned kvstage.Step[bool] is false when the set has
@@ -615,6 +670,7 @@ func (r *consumerDecider) noteInserted(c *runConsumer, t *runCTenant, key []byte
 // putUnsettled writes the keys of the event ev of t, a tenant of c, with the
 // event ID id and the place pos, among the events of the band b that are not
 // settled: by sequence number, and by ordering key when it has one.
+// AckWaitMicros is stored only on the by-state key written by putActive.
 func (r *consumerDecider) putUnsettled(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, id [16]byte, ev consumerkey.ConsumerEvent, pos consumerkey.ConsumerQueuePos) error {
 	key, err := consumerkey.ConsumerUnsettledKey(c.id, t.tenant, b, ev.Seq)
 	if err != nil {
@@ -732,8 +788,9 @@ func waiting(f consumerkey.ConsumerInflight) bool { return !f.Delivering() }
 // putActive writes the record f of the event id of t, a tenant of c, in
 // process in the band b, in place of the record old, or as a new record
 // when old is nil, with its key by state, and counts it. It writes the
-// counts of t when they changed.
-func (r *consumerDecider) putActive(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, id [16]byte, f consumerkey.ConsumerInflight, old *consumerkey.ConsumerInflight) kvstage.Step[struct{}] {
+// counts of t when they changed. timerAction selects how the in-memory
+// delivery timer is updated (remove, start from r.mono, or move to band b).
+func (r *consumerDecider) putActive(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, id [16]byte, f consumerkey.ConsumerInflight, old *consumerkey.ConsumerInflight, timerAction activeTimerAction) kvstage.Step[struct{}] {
 	key, err := consumerkey.ConsumerActiveKey(c.id, t.tenant, b, id)
 	if err != nil {
 		return kvstage.Fault[struct{}](err)
@@ -754,7 +811,11 @@ func (r *consumerDecider) putActive(c *runConsumer, t *runCTenant, b consumerkey
 		if err != nil {
 			return kvstage.Fault[struct{}](err)
 		}
-		ref := consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{EventID: id, Pos: f.Event.Pos, Place: f.Place})
+		var ackWait opt.Val[ids.DurationMicros]
+		if f.Delivering() {
+			ackWait = opt.Some(f.AckWaitMicros)
+		}
+		ref := consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{EventID: id, Pos: f.Event.Pos, Place: f.Place, AckWaitMicros: ackWait})
 		r.kv.PutConflict(newKey, ref, false)
 		t.state(b, f.State).Insert(newKey, ref)
 	}
@@ -798,17 +859,35 @@ func (r *consumerDecider) putActive(c *runConsumer, t *runCTenant, b consumerkey
 	if t.stats != before {
 		r.putCStats(c, t)
 	}
-	switch {
-	case f.Delivering():
-		r.leave(DeadlineAckWait, f.DueAt)
-	case moved && f.DueAt > r.now:
-		r.leave(DeadlineRedelivery, f.DueAt)
+	switch timerAction {
+	case activeTimerStart:
+		if !f.Delivering() {
+			return kvstage.Fault[struct{}](fmt.Errorf("consumer %d starts a timer for a non-delivering event in state %d", c.id, f.State))
+		}
+		d, ok := f.AckWaitMicros.Duration()
+		if !ok || d <= 0 {
+			return kvstage.Fault[struct{}](fmt.Errorf("consumer %d has a delivery with invalid ack_wait %d", c.id, f.AckWaitMicros))
+		}
+		due := r.mono.Add(d)
+		r.leaveMono(due)
+		c.changes.timers = append(c.changes.timers, timerSet{t: &timer{id: id, part: string(t.part), band: b, due: due, seq: f.Event.Seq, index: -1}})
+	case activeTimerMove:
+		if old != nil {
+			return kvstage.Fault[struct{}](fmt.Errorf("consumer %d moves a delivery timer while replacing an existing record", c.id))
+		}
+		if f.Delivering() {
+			c.changes.timers = append(c.changes.timers, timerMove{id: id, part: string(t.part), band: b})
+		}
+	case activeTimerRemove:
+		if f.Delivering() {
+			return kvstage.Fault[struct{}](fmt.Errorf("consumer %d removes a timer for a delivering event", c.id))
+		}
+		if old != nil && old.Delivering() {
+			c.changes.timers = append(c.changes.timers, timerRemove{id: id, band: b})
+		}
 	}
-	switch {
-	case f.Delivering():
-		c.changes.timers = append(c.changes.timers, timerOp{id: id, t: &timer{id: id, part: string(t.part), band: b, due: f.DueAt, seq: f.Event.Seq, index: -1}})
-	case old != nil && old.Delivering():
-		c.changes.timers = append(c.changes.timers, timerOp{id: id, band: b})
+	if waiting(f) && moved && f.DueAt > r.now {
+		r.leave(DeadlineRedelivery, f.DueAt)
 	}
 	if waiting(f) && f.DueAt <= r.now {
 		c.unparkInPlan(string(t.part))
@@ -848,7 +927,7 @@ func (r *consumerDecider) removeActive(c *runConsumer, t *runCTenant, b consumer
 	c.meta.ShardInProcessCount--
 	if f.Delivering() {
 		c.meta.ShardDeliveringCount--
-		c.changes.timers = append(c.changes.timers, timerOp{id: id, band: b})
+		c.changes.timers = append(c.changes.timers, timerRemove{id: id, band: b})
 	}
 	var removedAt *ids.EpochMicros
 	if waiting(f) {

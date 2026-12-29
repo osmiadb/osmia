@@ -103,7 +103,7 @@ func TestCheckRunTransactionsChecksScheduleEnds(t *testing.T) {
 			},
 		},
 	}
-	c, err := CheckRunTransactions(nil, commits, shardOf, nil, consumes, nil, sqlmodel.DefaultTenantLayout())
+	c, err := CheckRunTransactions(nil, commits, shardOf, nil, consumes, nil, sqlmodel.DefaultTenantLayout(), opt.None[int]())
 	if err != nil {
 		t.Fatalf("CheckRunTransactions: %v", err)
 	}
@@ -256,7 +256,7 @@ func TestBuildEpochCommitsAndCheckRunTransactionsQuiescePipeline(t *testing.T) {
 				Changed: true,
 			},
 		}}
-		c, err := CheckRunTransactions(nil, commits, shardOf, nil, consumes, nil, sqlmodel.DefaultTenantLayout())
+		c, err := CheckRunTransactions(nil, commits, shardOf, nil, consumes, nil, sqlmodel.DefaultTenantLayout(), opt.None[int]())
 		if err != nil {
 			t.Fatalf("CheckRunTransactions: %v", err)
 		}
@@ -308,7 +308,7 @@ func TestBuildEpochCommitsAndCheckRunTransactionsQuiescePipeline(t *testing.T) {
 		if err != nil {
 			t.Fatalf("BuildEpochCommits: %v", err)
 		}
-		c, err := CheckRunTransactions(nil, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout())
+		c, err := CheckRunTransactions(nil, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int]())
 		if err != nil {
 			t.Fatalf("CheckRunTransactions: %v", err)
 		}
@@ -343,7 +343,7 @@ func TestBuildEpochCommitsAndCheckRunTransactionsQuiescePipeline(t *testing.T) {
 		if err != nil {
 			t.Fatalf("BuildEpochCommits: %v", err)
 		}
-		c, err := CheckRunTransactions(nil, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout())
+		c, err := CheckRunTransactions(nil, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int]())
 		if err != nil {
 			t.Fatalf("CheckRunTransactions: %v", err)
 		}
@@ -370,7 +370,7 @@ func TestBuildEpochCommitsAndCheckRunTransactionsQuiescePipeline(t *testing.T) {
 		if err != nil {
 			t.Fatalf("BuildEpochCommits: %v", err)
 		}
-		c, err := CheckRunTransactions(nil, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout())
+		c, err := CheckRunTransactions(nil, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int]())
 		if err != nil {
 			t.Fatalf("CheckRunTransactions: %v", err)
 		}
@@ -400,7 +400,7 @@ func TestBuildEpochCommitsAndCheckRunTransactionsQuiescePipeline(t *testing.T) {
 		if err != nil {
 			t.Fatalf("BuildEpochCommits: %v", err)
 		}
-		c, err := CheckRunTransactions(nil, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout())
+		c, err := CheckRunTransactions(nil, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int]())
 		if err != nil {
 			t.Fatalf("CheckRunTransactions: %v", err)
 		}
@@ -539,7 +539,7 @@ func TestCheckRunTransactionsWiresAuthObs(t *testing.T) {
 			Code:    "permission_denied",
 		},
 	}
-	c, err := CheckRunTransactions(ops, commits, shardOf, nil, nil, nil, sqlmodel.AuthTenantLayout())
+	c, err := CheckRunTransactions(ops, commits, shardOf, nil, nil, nil, sqlmodel.AuthTenantLayout(), opt.None[int]())
 	if err != nil {
 		t.Fatalf("CheckRunTransactions: %v", err)
 	}
@@ -612,7 +612,7 @@ func TestCheckRunTransactionsTableTTLRejectsMarkerAndUsesLocalGlobalLSN(t *testi
 		if err != nil {
 			t.Fatal(err)
 		}
-		c, err := CheckRunTransactions(nil, commits, shardOf, localOf, nil, nil, sqlmodel.DefaultTenantLayout())
+		c, err := CheckRunTransactions(nil, commits, shardOf, localOf, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int]())
 		if err != nil {
 			t.Fatalf("CheckRunTransactions: %v", err)
 		}
@@ -722,7 +722,7 @@ func TestCheckRunTransactionsTableTTLRejectsMarkerAndUsesLocalGlobalLSN(t *testi
 		}) {
 			t.Fatalf("expected Global local LSN 2 to map to a distinct merged LSN; localOf=%v", localOf)
 		}
-		c, err := CheckRunTransactions(nil, commits, shardOf, localOf, nil, nil, layout)
+		c, err := CheckRunTransactions(nil, commits, shardOf, localOf, nil, nil, layout, opt.None[int]())
 		if err != nil {
 			t.Fatalf("CheckRunTransactions: %v", err)
 		}

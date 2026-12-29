@@ -17,7 +17,8 @@ const (
 	consumerBandCountsSize       = 5*8 + 8
 	ConsumerTimeValueSize        = 8
 	ConsumerCountValueSize       = 8
-	ConsumerUnsettledValueSize   = 16 + 8 + 8 + 8
+	consumerUnsettledBaseSize    = 16 + 8 + 8 + 8 + 1
+	ConsumerUnsettledValueSize   = consumerUnsettledBaseSize + 8
 )
 
 // appendPlace appends the place pos as the values have it.
@@ -500,27 +501,63 @@ func DecodeConsumerInflight(value []byte) (ConsumerInflight, error) {
 
 // ConsumerUnsettled is the value of a key of an event that is not settled,
 // by sequence number, and of an event in process by state: what finds its
-// state, which the place of the event and its event ID give.
+// state, which the place of the event and its event ID give, and for an
+// event in delivery the ack_wait with which it was delivered.
 type ConsumerUnsettled struct {
 	EventID [16]byte
 	// Pos is the position of the event in the Stream layer.
 	Pos   ids.StreamPos
 	Place ConsumerQueuePos
+	// AckWaitMicros is the ack_wait of the delivery while the event is in
+	// delivery, and none otherwise.
+	AckWaitMicros opt.Val[ids.DurationMicros]
 }
 
 // EncodeConsumerUnsettled returns the value of a key of an event that is not
 // settled.
 func EncodeConsumerUnsettled(u ConsumerUnsettled) []byte {
-	v := append(make([]byte, 0, ConsumerUnsettledValueSize), u.EventID[:]...)
-	return appendPlace(binary.BigEndian.AppendUint64(v, uint64(u.Pos)), u.Place)
+	size := consumerUnsettledBaseSize
+	ackWait, hasAckWait := u.AckWaitMicros.Get()
+	if hasAckWait {
+		size = ConsumerUnsettledValueSize
+	}
+	v := append(make([]byte, 0, size), u.EventID[:]...)
+	v = appendPlace(binary.BigEndian.AppendUint64(v, uint64(u.Pos)), u.Place)
+	if !hasAckWait {
+		return append(v, 0)
+	}
+	return keyenc.AppendDuration(append(v, 1), ackWait)
 }
 
 // DecodeConsumerUnsettled reads a value that EncodeConsumerUnsettled made.
 func DecodeConsumerUnsettled(value []byte) (ConsumerUnsettled, error) {
-	if len(value) != ConsumerUnsettledValueSize {
-		return ConsumerUnsettled{}, fmt.Errorf("decode an event that is not settled: the value has %d bytes, want %d", len(value), ConsumerUnsettledValueSize)
+	if len(value) < consumerUnsettledBaseSize {
+		return ConsumerUnsettled{}, fmt.Errorf("decode an event that is not settled: the value has %d bytes, want %d or %d", len(value), consumerUnsettledBaseSize, ConsumerUnsettledValueSize)
 	}
-	return ConsumerUnsettled{EventID: [16]byte(value), Pos: ids.StreamPos(binary.BigEndian.Uint64(value[16:])), Place: decodePlace(value[24:])}, nil
+	u := ConsumerUnsettled{
+		EventID: [16]byte(value),
+		Pos:     ids.StreamPos(binary.BigEndian.Uint64(value[16:])),
+		Place:   decodePlace(value[24:]),
+	}
+	switch value[40] {
+	case 0:
+		if len(value) != consumerUnsettledBaseSize {
+			return ConsumerUnsettled{}, fmt.Errorf("decode an event that is not settled: the value has %d bytes with no ack_wait, want %d", len(value), consumerUnsettledBaseSize)
+		}
+		return u, nil
+	case 1:
+		if len(value) != ConsumerUnsettledValueSize {
+			return ConsumerUnsettled{}, fmt.Errorf("decode an event that is not settled: the value has %d bytes with ack_wait, want %d", len(value), ConsumerUnsettledValueSize)
+		}
+		ackWait := keyenc.DecodeDuration(value[41:])
+		if ackWait <= 0 {
+			return ConsumerUnsettled{}, fmt.Errorf("decode an event that is not settled: ack_wait %d is not positive", ackWait)
+		}
+		u.AckWaitMicros = opt.Some(ackWait)
+		return u, nil
+	default:
+		return ConsumerUnsettled{}, fmt.Errorf("decode an event that is not settled: the ack_wait flag %#02x is not 0 or 1", value[40])
+	}
 }
 
 // ConsumerDeadLetter is the value of a key of an event in the DLQ.

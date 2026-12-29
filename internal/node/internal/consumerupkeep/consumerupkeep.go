@@ -591,9 +591,7 @@ func (r *Runner) RunConsumers(ctx context.Context, sh streamupkeep.Shard, v *sta
 		if err != nil {
 			return false, err
 		}
-		if next, ok := st.NextDue.Get(); ok {
-			p.Pend(next)
-		}
+		p.PendDue(st.NextDue)
 		if at, ok := dlqAt.Get(); ok && at > now {
 			p.Pend(at)
 		}
@@ -616,7 +614,11 @@ func (r *Runner) RunConsumers(ctx context.Context, sh streamupkeep.Shard, v *sta
 			}
 		}
 		coldInflight := !st.Loaded && meta.ShardDeliveringCount > 0 && !defectOn(defectConsumerColdStartIgnoresInflight)
-		if w := (streamupkeep.Work{Kind: streamupkeep.ConsumerExpireWork, ID: id}); !p.Finished(w) && (st.Due || due || compDue || coldInflight) {
+		w := streamupkeep.Work{Kind: streamupkeep.ConsumerExpireWork, ID: id}
+		if p.Finished(w) && st.Due {
+			p.RetryMono()
+		}
+		if !p.Finished(w) && (st.Due || due || compDue || coldInflight) {
 			return true, r.consumerOp(ctx, sh.ID, commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: id}, w, p, commitrequest.DiskFullAllowInternal)
 		}
 	}
@@ -634,9 +636,7 @@ func (r *Runner) consumerOp(ctx context.Context, shardID ids.ShardID, op commitr
 	if err != nil {
 		return err
 	}
-	if due, ok := ans.NextDue.Get(); ok {
-		p.Pend(due)
-	}
+	p.PendDue(ans.NextDue)
 	if ans.More {
 		return nil
 	}
@@ -698,9 +698,7 @@ func (r *Runner) fireSchedule(ctx context.Context, shardID ids.ShardID, id ids.O
 	if len(ans.Emits) > 0 && r.onScheduleFired != nil {
 		r.onScheduleFired(shardID, ans.LSN, ans.CommitTime, uint64(len(ans.Emits)))
 	}
-	if due, ok := ans.NextDue.Get(); ok {
-		p.Pend(due)
-	}
+	p.PendDue(ans.NextDue)
 	return nil
 }
 

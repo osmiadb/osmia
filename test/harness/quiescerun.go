@@ -19,6 +19,13 @@ import (
 	"github.com/osmiadb/osmia/test/harness/workload"
 )
 
+// quiesceConsumer takes the events of the Stream of c_fan. Its ack_wait
+// passes in real time also while the wall clock stands still, and lives hold
+// its deliveries while the server runs its background work, so it has an
+// ack_wait far above the time of those steps and below the jumps of the clock
+// that make the deliveries overdue.
+const quiesceConsumer = workload.CwIdleName
+
 const (
 	quiesceTakeTries = 2000
 	quiesceTakePoll  = 5 * time.Millisecond
@@ -36,6 +43,13 @@ type quiesceDrive struct {
 	overdueInFlight []*osmiav1.DeliveredMessage
 	life2Settled    bool
 	life2Resumed    bool
+	// hold is how long life 0 waits in real time, at each point where it
+	// holds deliveries that the server can end.
+	hold time.Duration
+}
+
+func (d *quiesceDrive) holdDeliveries() {
+	<-clock.NewTimer(clock.Real{}, d.hold).C()
 }
 
 func (d *quiesceDrive) marker() int64 {
@@ -113,9 +127,9 @@ func (d *quiesceDrive) takeBatch(cw *consumerWorker, want int) ([]*osmiav1.Deliv
 			got = append(got, msg)
 			continue
 		case ended:
-			return got, fmt.Errorf("consume stream of %s ended after %d of %d deliveries", workload.CwFanName, len(got), want)
+			return got, fmt.Errorf("consume stream of %s ended after %d of %d deliveries", quiesceConsumer, len(got), want)
 		case i == quiesceTakeTries:
-			return got, fmt.Errorf("consume stream of %s delivered %d of %d events", workload.CwFanName, len(got), want)
+			return got, fmt.Errorf("consume stream of %s delivered %d of %d events", quiesceConsumer, len(got), want)
 		}
 		<-clock.NewTimer(clock.Real{}, quiesceTakePoll).C()
 	}
@@ -161,11 +175,11 @@ func (d *quiesceDrive) closeQuiesceObs(dir string, life, endAt int) error {
 // --quiesce restart, SIGKILL, and TRIGGER SCHEDULE. quiescecheck inside
 // CheckRunTransactions is the sole observer of OP-4 and quiescecheck.SceneNames.
 func QuiesceFaultRun(ctx context.Context, root string, s Seed, defects []string) (*Result, int, error) {
-	res, _, _, err := runQuiesceFault(ctx, root, s, defects)
+	res, _, _, err := runQuiesceFault(ctx, root, s, defects, 0)
 	return res, 0, err
 }
 
-func runQuiesceFault(ctx context.Context, root string, s Seed, defects []string) (*Result, bool, bool, error) {
+func runQuiesceFault(ctx context.Context, root string, s Seed, defects []string, hold time.Duration) (*Result, bool, bool, error) {
 	if !testport.Enabled {
 		return nil, false, false, errors.New("a quiesce harness run uses the control clock of the test-only build; run the tests with -tags osmiatest")
 	}
@@ -190,6 +204,7 @@ func runQuiesceFault(ctx context.Context, root string, s Seed, defects []string)
 		tLife1:   tLife1,
 		tLife2:   tLife2,
 		sidecars: map[int]*history.BackupSidecar{},
+		hold:     hold,
 	}
 	ackWait := strconv.FormatInt(int64(workload.BackupConsumerAckWait/time.Second), 10) + " seconds"
 	run := serverRun{
@@ -225,7 +240,7 @@ func (d *quiesceDrive) runLife0(ctx context.Context, srv scriptServer) error {
 	defer client.close()
 
 	cw := &consumerWorker{
-		w: srv.worker, consumer: workload.CwFanName, oneTenant: d.src,
+		w: srv.worker, consumer: quiesceConsumer, oneTenant: d.src,
 		rng: rand.New(rand.NewPCG(0, 0)), rec: srv.rec, client: client,
 		markers: consumerMarkers, layout: srv.layout, acked: map[string]int{}, termed: map[string]int{},
 	}
@@ -253,6 +268,7 @@ func (d *quiesceDrive) runLife0(ctx context.Context, srv scriptServer) error {
 	if err != nil {
 		return err
 	}
+	d.holdDeliveries()
 
 	pauseStart := srv.rec.position()
 	if err := d.controlBG(ctx, client.db, srv.rec, srv.worker, 0, "PAUSE", true); err != nil {
@@ -323,8 +339,8 @@ func (d *quiesceDrive) runLife0(ctx context.Context, srv scriptServer) error {
 	}
 
 	// Extend the fifth delivery immediately after RESUME BACKGROUND, then ACK
-	// it so c_fan has capacity for a fresh 5-event batch held INFLIGHT across
-	// life-1 SIGKILL.
+	// it, and take a fresh 5-event batch held INFLIGHT across life-1 SIGKILL.
+	d.holdDeliveries()
 	if err := cw.settle(ctx, inFlight[4], history.Settlement{Receipt: inFlight[4].GetReceipt(), Action: history.SettleExtend}); err != nil {
 		return err
 	}
@@ -356,6 +372,7 @@ func (d *quiesceDrive) runLife0(ctx context.Context, srv scriptServer) error {
 		return err
 	}
 	d.overdueInFlight = overdue
+	d.holdDeliveries()
 	return cw.closeConn()
 }
 
@@ -376,12 +393,12 @@ func (d *quiesceDrive) takeFreshBatch(ctx context.Context, cw *consumerWorker, w
 			got = append(got, msg)
 			continue
 		case ended:
-			return got, fmt.Errorf("consume stream of %s ended after %d of %d fresh deliveries", workload.CwFanName, len(got), want)
+			return got, fmt.Errorf("consume stream of %s ended after %d of %d fresh deliveries", quiesceConsumer, len(got), want)
 		case i == quiesceTakeTries:
 			if len(d.defects) > 0 {
 				return got, nil
 			}
-			return got, fmt.Errorf("consume stream of %s delivered %d of %d fresh events", workload.CwFanName, len(got), want)
+			return got, fmt.Errorf("consume stream of %s delivered %d of %d fresh events", quiesceConsumer, len(got), want)
 		case len(d.defects) > 0 && i >= 50:
 			return got, nil
 		}
@@ -435,7 +452,7 @@ func (d *quiesceDrive) runRestart(ctx context.Context, srv scriptServer, life in
 			return fmt.Errorf("life %d carried %d overdue INFLIGHT receipts, want 5", life, len(d.overdueInFlight))
 		}
 		cw := &consumerWorker{
-			w: srv.worker, life: life, consumer: workload.CwFanName, oneTenant: d.src,
+			w: srv.worker, life: life, consumer: quiesceConsumer, oneTenant: d.src,
 			rng: rand.New(rand.NewPCG(0, 0)), rec: srv.rec, client: client,
 			markers: consumerMarkers, layout: srv.layout, acked: map[string]int{}, termed: map[string]int{},
 		}

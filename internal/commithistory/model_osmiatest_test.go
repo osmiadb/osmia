@@ -59,15 +59,15 @@ func anyOverlapAfter(recs []oracleRecord, pick func(oracleRecord) []Range, snap 
 	return false
 }
 
-// TestCommitHistoryFullOracleModel compares conflict, watchOnly, and backfill
-// queries against an unbounded exact oracle across age drops, applied/pending
-// shard-cap drops, late pending records overflowing the 64-ticket ring, term
-// drops, and a non-monotonic jumping clock.
 type monoFuncClock func() clock.Mono
 
 func (f monoFuncClock) Now() time.Time      { return time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC) }
 func (f monoFuncClock) MonoNow() clock.Mono { return f() }
 
+// TestCommitHistoryFullOracleModel compares conflict, watchOnly, and backfill
+// queries against an unbounded exact oracle across age drops, applied/pending
+// shard-cap drops, late pending records overflowing the 64-ticket ring, term
+// drops, and a non-monotonic jumping clock.
 func TestCommitHistoryFullOracleModel(t *testing.T) {
 	runCommitHistoryFullOracleModel(t, false)
 }

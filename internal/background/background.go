@@ -74,7 +74,8 @@
 // time plus advances of test clocks (testport os_clock advances and
 // clock.Virtual advances), never on the wall clock or a frozen Virtual, so
 // that a clock that goes back, stops, or freezes neither delays it nor holds
-// it.
+// it. While a clock.Virtual is frozen, the executor applies the 10ms floor
+// described below to repeated Next.After waits at the same monotonic reading.
 //
 // In the free mode, the goroutine of the timer waits on two timers: one
 // from clock.NewTimerAt on the clock, for the earliest deadline of the
@@ -84,16 +85,20 @@
 // elapsed reading again, and runs each task whose time came. A move of the
 // operating system clock by a test of the test-only build, or an advance of
 // a clock.Virtual, wakes the goroutine of the timer so it reads both again
-// at once. In the free mode, when a task returns Next.After again while a
-// frozen clock.Virtual's monotonic reading has not changed since the task's
-// previous Next.After wait, the executor floors only the elapsed timer wait
-// at 10ms so the task cannot spin near a monotonic deadline, while keeping
-// clockAt exact; once the clock's monotonic reading changes, the executor
-// restores the unfloored elapsed end and fires immediately if it already
-// passed. In the stepped mode, the executor has no timer and applies no
-// backoff: a duration is the deadline at the time of the clock at the end of
-// the step plus the duration, and the executor compares the deadlines with
-// the clock when the test asks for a step.
+// at once. On a running clock, Next.After has no backoff floor. While a
+// clock.Virtual is frozen, a repeated Next.After wait at the same monotonic
+// reading as the task's previous Next.After wait floors only the elapsed
+// timer wait at 10ms. This floor keeps clockAt exact and prevents a spin
+// near a monotonic deadline. The remembered reading survives Next.More
+// steps and clears when the reading changes, the task wakes, the step
+// returns Next.At, or the task becomes idle. When Advance changes the
+// clock's monotonic reading, the executor releases the floor at once on all
+// elapsing tasks, including those of a paused class, restores the unfloored
+// elapsed end, and fires any unpaused task whose end already passed. In the
+// stepped mode, the executor has no timer and applies no backoff: a duration
+// is the deadline at the time of the clock at the end of the step plus the
+// duration, and the executor compares the deadlines with the clock when the
+// test asks for a step.
 //
 // # Classes and pause
 //
@@ -481,9 +486,6 @@ func (e *Executor) releaseBackoffLocked() {
 	var cur clock.Mono
 	haveCur := false
 	for c := range classCount {
-		if e.paused[c] {
-			continue
-		}
 		var moved []*task
 		for t := range e.elapsing[c].All() {
 			if t.end == t.exactEnd {

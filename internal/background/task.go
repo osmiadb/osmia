@@ -94,9 +94,9 @@ type task struct {
 	// while it is elapsing (possibly floored by frozenWaitBackoff), exactEnd
 	// is the unfloored elapsed end, and clockAt is its deadline on the clock,
 	// for quiet. waitMono records the clock.Virtual monotonic reading at the
-	// previous Next.After wait in free mode so repeated zero-progress waits
-	// back off without delaying clock advances. index is its place in the
-	// heap that holds it, or -1.
+	// previous Next.After wait in free mode, preserved across Next.More
+	// steps, so repeated zero-progress waits back off without delaying clock
+	// advances. index is its place in the heap that holds it, or -1.
 	at, clockAt time.Time
 	end         clock.Mono
 	exactEnd    clock.Mono
@@ -177,7 +177,6 @@ func (t *task) wake() {
 	if t.closing {
 		return
 	}
-	t.exactEnd = clock.Mono{}
 	t.waitMono = opt.None[clock.Mono]()
 	e.gen++
 	switch t.state {
@@ -306,14 +305,12 @@ func (e *Executor) removeLocked(t *task) {
 func (e *Executor) waitLocked(t *task, next Next) bool {
 	switch {
 	case !next.At.IsZero():
-		t.exactEnd = clock.Mono{}
 		t.waitMono = opt.None[clock.Mono]()
 		if !next.At.After(e.clock.Now()) {
 			return false
 		}
 		e.holdLocked(t, waiting, &e.waiting[t.class], next.At)
 	case next.After > 0 && e.stepped:
-		t.exactEnd = clock.Mono{}
 		t.waitMono = opt.None[clock.Mono]()
 		e.holdLocked(t, waiting, &e.waiting[t.class], e.clock.Now().Add(next.After))
 	case next.After > 0:
@@ -332,7 +329,6 @@ func (e *Executor) waitLocked(t *task, next Next) bool {
 		}
 		e.holdElapsingLocked(t, end)
 	default:
-		t.exactEnd = clock.Mono{}
 		t.waitMono = opt.None[clock.Mono]()
 		t.state = idle
 	}
@@ -436,8 +432,11 @@ func (e *Executor) endStepLocked(t *task, next Next, err error) (again, report b
 	case !next.More && !t.awake.Load() && e.waitLocked(t, next):
 		return false, false
 	}
-	t.exactEnd = clock.Mono{}
-	t.waitMono = opt.None[clock.Mono]()
+	// Preserve waitMono across Next.More so multi-step passes (such as
+	// scanning shards before waiting) still back off on a frozen Virtual.
+	if t.awake.Load() {
+		t.waitMono = opt.None[clock.Mono]()
+	}
 	if e.stepped || e.paused[t.class] {
 		t.state = ready
 		e.ready = append(e.ready, t)

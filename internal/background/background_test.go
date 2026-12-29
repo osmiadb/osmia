@@ -786,3 +786,111 @@ func TestFrozenVirtualAfterBackoffPreservesAdvancePrecision(t *testing.T) {
 		})
 	})
 }
+
+// TestFrozenVirtualAfterBackoffAcrossMore verifies that Next.More steps
+// between Next.After waits at the same frozen monotonic instant preserve the
+// backoff state and do not spin, while still firing immediately on Advance.
+func TestFrozenVirtualAfterBackoffAcrossMore(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := frozen()
+		ex := background.New(background.Options{Clock: v})
+		due := v.MonoNow().Add(time.Microsecond)
+		var steps, passes atomic.Int64
+		var done atomic.Bool
+		first := true
+		task := ex.Register("probe", background.Maintenance, func(context.Context) (background.Next, error) {
+			steps.Add(1)
+			if first {
+				first = false
+				return background.Next{More: true}, nil
+			}
+			first = true
+			passes.Add(1)
+			if rem := due.Sub(v.MonoNow()); rem > 0 {
+				return background.Next{After: rem}, nil
+			}
+			done.Store(true)
+			return background.Next{}, nil
+		}, noFailure(t))
+		task.Wake()
+		synctest.Wait()
+		sleep(t, 100*time.Millisecond)
+		if done.Load() {
+			t.Fatal("task ran past due while frozen 1us before deadline")
+		}
+		if got := passes.Load(); got == 0 || got > 20 || steps.Load() != 2*got {
+			t.Fatalf("frozen 1us before due with More between waits ran %d passes (%d steps) in 100ms, want 1..20 passes of 2 steps", got, steps.Load())
+		}
+		begun := clock.Monotonic()
+		if _, err := v.Advance(time.Microsecond); err != nil {
+			t.Fatal(err)
+		}
+		ran := ex.RunUntilQuiet()
+		wantSteps(t, ran, map[string]int{"probe": int(steps.Load())})
+		if !done.Load() {
+			t.Fatal("task did not run after Advance(1us)")
+		}
+		if got := clock.Monotonic().Sub(begun); got != 0 {
+			t.Errorf("after Advance(1us), task ran after %s, want immediately", got)
+		}
+		closeTask(t, task)
+		if err := ex.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// TestPauseAdvanceResumeReleasesBackoff verifies that Advance releases the
+// frozen Virtual backoff even while a task's class is paused, so Resume runs
+// the due task immediately instead of waiting for an earlier timer of another
+// class.
+func TestPauseAdvanceResumeReleasesBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := frozen()
+		ex := background.New(background.Options{Clock: v})
+		due := v.MonoNow().Add(time.Millisecond)
+		var steps atomic.Int64
+		var done atomic.Bool
+		task := ex.Register("m", background.Maintenance, func(context.Context) (background.Next, error) {
+			steps.Add(1)
+			if rem := due.Sub(v.MonoNow()); rem > 0 {
+				return background.Next{After: rem}, nil
+			}
+			done.Store(true)
+			return background.Next{}, nil
+		}, noFailure(t))
+		task.Wake()
+		synctest.Wait()
+		sleep(t, time.Millisecond)
+		if got := steps.Load(); got != 2 {
+			t.Fatalf("after second wait at frozen instant, steps = %d, want 2", got)
+		}
+		other := ex.Register("a", background.Autonomous, func(context.Context) (background.Next, error) {
+			return background.Next{After: 8 * time.Millisecond}, nil
+		}, noFailure(t))
+		other.Wake()
+		synctest.Wait()
+		ex.Pause(background.Maintenance)
+		if _, err := v.Advance(time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if done.Load() {
+			t.Fatal("paused task ran before Resume")
+		}
+		begun := clock.Monotonic()
+		ex.Resume(background.Maintenance)
+		synctest.Wait()
+		if !done.Load() {
+			t.Fatal("due task did not run immediately after Resume")
+		}
+		if got := clock.Monotonic().Sub(begun); got != 0 {
+			t.Errorf("after Resume, due task waited %s, want immediately", got)
+		}
+		closeTask(t, task)
+		closeTask(t, other)
+		if err := ex.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}

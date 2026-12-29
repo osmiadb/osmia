@@ -15,6 +15,7 @@ import (
 
 	clidefs "github.com/osmiadb/osmia/internal/gen/defs/cli"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -610,7 +611,7 @@ func (r *dlqRun) write(w io.Writer, plan dlqPlan, processed *uint64) error {
 	if len(plan.groups) == 0 {
 		return nil
 	}
-	t := &tableWriter{w: w}
+	t := newTableWriter(w, systemviews.IsByteSizeSetting)
 	if err := t.columns([]*osmiav1.Column{{Name: "tenant", Type: "Nullable(STRING)"}, {Name: "dead_letter_reason", Type: "STRING"}, {Name: "count", Type: "UINT64"}}); err != nil {
 		return err
 	}

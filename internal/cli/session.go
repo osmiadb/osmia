@@ -192,15 +192,10 @@ func crossTenant(stmt syntax.Statement) bool {
 	return ok && q.CrossTenant
 }
 
-// pagedQuery returns the query of sql when sql is a SELECT or EXPLAIN
-// <SELECT> statement, which are the statements to which --page-size
-// applies, and nil otherwise.
-func pagedQuery(sql string) *syntax.Query {
-	parsed, err := syntax.Parse(sql)
-	if err != nil {
-		return nil
-	}
-	stmt := parsed.Statement
+// queryOf returns the query of stmt when stmt is a SELECT or EXPLAIN
+// <SELECT> statement, which are the statements to which --page-size applies,
+// and nil otherwise.
+func queryOf(stmt syntax.Statement) *syntax.Query {
 	if ex, ok := stmt.(*syntax.Explain); ok {
 		stmt = ex.Statement
 	}
@@ -217,14 +212,14 @@ func (s *session) takePageToken() (string, bool) {
 	return tok, ok
 }
 
-// pageFor returns the page_size and initial page_token to use for sql, and
+// pageFor returns the page_size and initial page_token to use for stmt, and
 // whether pagination is active for this statement. Without --page-token, a
 // query whose shape takes no pagination with any ORDER BY runs without it.
-func (s *session) pageFor(sql string) (uint32, string, bool) {
+func (s *session) pageFor(stmt syntax.Statement) (uint32, string, bool) {
 	if s.pageSize == 0 {
 		return 0, "", false
 	}
-	if q := pagedQuery(sql); q != nil {
+	if q := queryOf(stmt); q != nil {
 		if tok, ok := s.takePageToken(); ok {
 			return s.pageSize, tok, true
 		}
@@ -275,17 +270,17 @@ func (s *session) run(ctx context.Context, sql string) error {
 		return &statementError{err: ferr}
 	}
 	if err != nil {
-		pageSize, pageToken, _ := s.pageFor(sql)
+		pageSize, pageToken, _ := s.pageFor(nil)
 		return s.execute(ctx, sql, nil, pageSize, pageToken)
 	}
 	switch c := parsed.Statement.Kind().Class(); {
 	case c.Sends(statements.RpcQuery):
-		if pageSize, pageToken, paginate := s.pageFor(sql); paginate {
-			return s.runPaged(ctx, pageToken, func(tok string, writeEmpty bool) (pageResult, error) {
-				return s.fetchQueryPage(ctx, sql, pageSize, tok, writeEmpty)
+		if pageSize, pageToken, paginate := s.pageFor(stmt); paginate {
+			return s.runPaged(ctx, stmt, pageToken, func(tok string, writeEmpty bool) (pageResult, error) {
+				return s.fetchQueryPage(ctx, sql, stmt, pageSize, tok, writeEmpty)
 			})
 		}
-		_, err := s.fetchQueryPage(ctx, sql, 0, "", true)
+		_, err := s.fetchQueryPage(ctx, sql, stmt, 0, "", true)
 		return err
 	case c.Sends(statements.RpcExecuteCatalogTx):
 		if s.opts.tenant != nil {
@@ -320,7 +315,7 @@ func (s *session) run(ctx context.Context, sql string) error {
 		}
 		return s.out.controlCount(res.GetCount())
 	}
-	pageSize, pageToken, _ := s.pageFor(sql)
+	pageSize, pageToken, _ := s.pageFor(stmt)
 	return s.execute(ctx, sql, stmt, pageSize, pageToken)
 }
 
@@ -413,8 +408,8 @@ func (s *session) runInTx(ctx context.Context, sql string, parsed *syntax.Parsed
 	if parsed != nil {
 		stmt = parsed.Statement
 	}
-	if pageSize, pageToken, paginate := s.pageFor(sql); paginate {
-		return s.runPaged(ctx, pageToken, func(tok string, writeEmpty bool) (pageResult, error) {
+	if pageSize, pageToken, paginate := s.pageFor(stmt); paginate {
+		return s.runPaged(ctx, stmt, pageToken, func(tok string, writeEmpty bool) (pageResult, error) {
 			return s.fetchStepPage(sql, stmt, pageSize, tok, writeEmpty)
 		})
 	}
@@ -432,7 +427,7 @@ func (s *session) runInTx(ctx context.Context, sql string, parsed *syntax.Parsed
 // ends. A last page with no row shows the empty result, and the pager still
 // offers the page in the other direction. Outside the interactive mode, it
 // writes every page until next_page_token is empty.
-func (s *session) runPaged(ctx context.Context, initialToken string, fetch func(token string, writeEmpty bool) (pageResult, error)) error {
+func (s *session) runPaged(ctx context.Context, stmt syntax.Statement, initialToken string, fetch func(token string, writeEmpty bool) (pageResult, error)) error {
 	if s.pager != nil {
 		token, back := initialToken, false
 		for {
@@ -493,7 +488,7 @@ func (s *session) runPaged(ctx context.Context, initialToken string, fetch func(
 		}
 		if res.nextToken == "" {
 			if !emitted {
-				if err := s.out.columns(lastCols); err != nil {
+				if err := s.out.queryColumns(stmt, lastCols); err != nil {
 					return err
 				}
 				return s.out.end()
@@ -717,7 +712,7 @@ func (s *session) fetchStepPage(sql string, stmt syntax.Statement, pageSize uint
 	return res, nil
 }
 
-func (s *session) fetchQueryPage(ctx context.Context, sql string, pageSize uint32, pageToken string, writeEmpty bool) (pageResult, error) {
+func (s *session) fetchQueryPage(ctx context.Context, sql string, stmt syntax.Statement, pageSize uint32, pageToken string, writeEmpty bool) (pageResult, error) {
 	stream, err := s.db.Query(ctx, &osmiav1.QueryRequest{
 		Sql:        sql,
 		Params:     s.paramsOf(sql),
@@ -743,7 +738,7 @@ func (s *session) fetchQueryPage(ctx context.Context, sql string, pageSize uint3
 		if !started {
 			started = true
 			res.cols = resp.GetColumns()
-			if err := s.out.columns(res.cols); err != nil {
+			if err := s.out.queryColumns(stmt, res.cols); err != nil {
 				return pageResult{}, errors.Join(err, stream.Close())
 			}
 		}
@@ -812,7 +807,7 @@ func (s *session) writeStep(stmt syntax.Statement, r *osmiav1.StepResult, writeE
 		}
 		return pageResult{wroteCount: true}, writeRowErrors(s.errOut, s.opts.format, r.GetRowErrors())
 	}
-	if err := s.out.columns(cols); err != nil {
+	if err := s.out.queryColumns(stmt, cols); err != nil {
 		return pageResult{}, err
 	}
 	rows := r.GetRows().GetRows()

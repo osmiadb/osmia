@@ -263,7 +263,7 @@ func TestSameFailureShowsSameReasonAcrossAllEntryPoints(t *testing.T) {
 					Statements: []*osmiav1.SqlStep{sqlStep("DROP TOKEN admin2")},
 				})
 				authSyncInvalid := record(t, "ExecuteCatalogTx", dropAdminRes, dropAdminErr)
-				authTokensReq := &osmiav1.QueryRequest{Sql: "SELECT name, role_name, sha256, expires_at FROM system.tokens"}
+				authTokensReq := &osmiav1.QueryRequest{Sql: "SELECT name, role, sha256, expires_at FROM system.tokens"}
 				authSyncUnauth, _ := anon.query(t, authTokensReq)
 				authSyncDenied, _ := reader.query(t, authTokensReq)
 				authSyncArgs := []string{"--addr", s.addr, "--auth", emptyAuth}

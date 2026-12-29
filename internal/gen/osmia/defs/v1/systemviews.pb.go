@@ -21,6 +21,84 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+// SettingGroup classifies a setting column of a system definition view and
+// fixes the monotonic group order of setting columns within each view.
+type SettingGroup int32
+
+const (
+	// Not a setting column.
+	SettingGroup_SETTING_GROUP_UNSPECIFIED SettingGroup = 0
+	// Rate-limiting settings.
+	SettingGroup_SETTING_GROUP_RATE SettingGroup = 1
+	// Retention and authentication-binding settings.
+	SettingGroup_SETTING_GROUP_RETENTION SettingGroup = 2
+	// Schedule firing settings.
+	SettingGroup_SETTING_GROUP_FIRING SettingGroup = 3
+	// Buffer capacity and age-eviction settings.
+	SettingGroup_SETTING_GROUP_CAPACITY SettingGroup = 4
+	// Delivery concurrency and lease settings.
+	SettingGroup_SETTING_GROUP_DELIVERY SettingGroup = 5
+	// Retry and defer settings.
+	SettingGroup_SETTING_GROUP_RETRY SettingGroup = 6
+	// Dead-letter queue retention settings.
+	SettingGroup_SETTING_GROUP_DEAD_LETTER SettingGroup = 7
+	// Completed-event retention settings.
+	SettingGroup_SETTING_GROUP_COMPLETED SettingGroup = 8
+)
+
+// Enum value maps for SettingGroup.
+var (
+	SettingGroup_name = map[int32]string{
+		0: "SETTING_GROUP_UNSPECIFIED",
+		1: "SETTING_GROUP_RATE",
+		2: "SETTING_GROUP_RETENTION",
+		3: "SETTING_GROUP_FIRING",
+		4: "SETTING_GROUP_CAPACITY",
+		5: "SETTING_GROUP_DELIVERY",
+		6: "SETTING_GROUP_RETRY",
+		7: "SETTING_GROUP_DEAD_LETTER",
+		8: "SETTING_GROUP_COMPLETED",
+	}
+	SettingGroup_value = map[string]int32{
+		"SETTING_GROUP_UNSPECIFIED": 0,
+		"SETTING_GROUP_RATE":        1,
+		"SETTING_GROUP_RETENTION":   2,
+		"SETTING_GROUP_FIRING":      3,
+		"SETTING_GROUP_CAPACITY":    4,
+		"SETTING_GROUP_DELIVERY":    5,
+		"SETTING_GROUP_RETRY":       6,
+		"SETTING_GROUP_DEAD_LETTER": 7,
+		"SETTING_GROUP_COMPLETED":   8,
+	}
+)
+
+func (x SettingGroup) Enum() *SettingGroup {
+	p := new(SettingGroup)
+	*p = x
+	return p
+}
+
+func (x SettingGroup) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (SettingGroup) Descriptor() protoreflect.EnumDescriptor {
+	return file_osmia_defs_v1_systemviews_proto_enumTypes[0].Descriptor()
+}
+
+func (SettingGroup) Type() protoreflect.EnumType {
+	return &file_osmia_defs_v1_systemviews_proto_enumTypes[0]
+}
+
+func (x SettingGroup) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use SettingGroup.Descriptor instead.
+func (SettingGroup) EnumDescriptor() ([]byte, []int) {
+	return file_osmia_defs_v1_systemviews_proto_rawDescGZIP(), []int{0}
+}
+
 // SystemViewList is the list of the views of the namespace system and
 // their columns. It also holds the columns of the rows that a statement
 // returns, when the statement returns rows of fixed columns, as a view
@@ -220,7 +298,13 @@ type Column struct {
 	// Whether the column is Nullable.
 	Nullable bool `protobuf:"varint,4,opt,name=nullable,proto3" json:"nullable,omitempty"`
 	// What a value of the column is.
-	Description   string `protobuf:"bytes,5,opt,name=description,proto3" json:"description,omitempty"`
+	Description string `protobuf:"bytes,5,opt,name=description,proto3" json:"description,omitempty"`
+	// The setting group of a definition-view setting column, or
+	// SETTING_GROUP_UNSPECIFIED for non-setting columns and statement rows.
+	SettingGroup SettingGroup `protobuf:"varint,6,opt,name=setting_group,json=settingGroup,proto3,enum=osmia.defs.v1.SettingGroup" json:"setting_group,omitempty"`
+	// Whether a UINT64 setting column holds a byte count formatted in exact
+	// binary units in table output.
+	ByteSize      bool `protobuf:"varint,7,opt,name=byte_size,json=byteSize,proto3" json:"byte_size,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -290,6 +374,20 @@ func (x *Column) GetDescription() string {
 	return ""
 }
 
+func (x *Column) GetSettingGroup() SettingGroup {
+	if x != nil {
+		return x.SettingGroup
+	}
+	return SettingGroup_SETTING_GROUP_UNSPECIFIED
+}
+
+func (x *Column) GetByteSize() bool {
+	if x != nil {
+		return x.ByteSize
+	}
+	return false
+}
+
 var File_osmia_defs_v1_systemviews_proto protoreflect.FileDescriptor
 
 const file_osmia_defs_v1_systemviews_proto_rawDesc = "" +
@@ -307,13 +405,25 @@ const file_osmia_defs_v1_systemviews_proto_rawDesc = "" +
 	"\acolumns\x18\x03 \x03(\v2\x15.osmia.defs.v1.ColumnR\acolumnsJ\x04\b\x02\x10\x03R\x06access\"T\n" +
 	"\rStatementRows\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12/\n" +
-	"\acolumns\x18\x02 \x03(\v2\x15.osmia.defs.v1.ColumnR\acolumns\"\x88\x01\n" +
+	"\acolumns\x18\x02 \x03(\v2\x15.osmia.defs.v1.ColumnR\acolumns\"\xe7\x01\n" +
 	"\x06Column\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x12\x18\n" +
 	"\aelement\x18\x03 \x01(\tR\aelement\x12\x1a\n" +
 	"\bnullable\x18\x04 \x01(\bR\bnullable\x12 \n" +
-	"\vdescription\x18\x05 \x01(\tR\vdescriptionB\xb7\x01\n" +
+	"\vdescription\x18\x05 \x01(\tR\vdescription\x12@\n" +
+	"\rsetting_group\x18\x06 \x01(\x0e2\x1b.osmia.defs.v1.SettingGroupR\fsettingGroup\x12\x1b\n" +
+	"\tbyte_size\x18\a \x01(\bR\bbyteSize*\x89\x02\n" +
+	"\fSettingGroup\x12\x1d\n" +
+	"\x19SETTING_GROUP_UNSPECIFIED\x10\x00\x12\x16\n" +
+	"\x12SETTING_GROUP_RATE\x10\x01\x12\x1b\n" +
+	"\x17SETTING_GROUP_RETENTION\x10\x02\x12\x18\n" +
+	"\x14SETTING_GROUP_FIRING\x10\x03\x12\x1a\n" +
+	"\x16SETTING_GROUP_CAPACITY\x10\x04\x12\x1a\n" +
+	"\x16SETTING_GROUP_DELIVERY\x10\x05\x12\x17\n" +
+	"\x13SETTING_GROUP_RETRY\x10\x06\x12\x1d\n" +
+	"\x19SETTING_GROUP_DEAD_LETTER\x10\a\x12\x1b\n" +
+	"\x17SETTING_GROUP_COMPLETED\x10\bB\xb7\x01\n" +
 	"\x11com.osmia.defs.v1B\x10SystemviewsProtoP\x01Z:github.com/osmiadb/osmia/internal/gen/osmia/defs/v1;defsv1\xa2\x02\x03ODX\xaa\x02\rOsmia.Defs.V1\xca\x02\rOsmia\\Defs\\V1\xe2\x02\x19Osmia\\Defs\\V1\\GPBMetadata\xea\x02\x0fOsmia::Defs::V1b\x06proto3"
 
 var (
@@ -328,23 +438,26 @@ func file_osmia_defs_v1_systemviews_proto_rawDescGZIP() []byte {
 	return file_osmia_defs_v1_systemviews_proto_rawDescData
 }
 
+var file_osmia_defs_v1_systemviews_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
 var file_osmia_defs_v1_systemviews_proto_msgTypes = make([]protoimpl.MessageInfo, 4)
 var file_osmia_defs_v1_systemviews_proto_goTypes = []any{
-	(*SystemViewList)(nil), // 0: osmia.defs.v1.SystemViewList
-	(*SystemView)(nil),     // 1: osmia.defs.v1.SystemView
-	(*StatementRows)(nil),  // 2: osmia.defs.v1.StatementRows
-	(*Column)(nil),         // 3: osmia.defs.v1.Column
+	(SettingGroup)(0),      // 0: osmia.defs.v1.SettingGroup
+	(*SystemViewList)(nil), // 1: osmia.defs.v1.SystemViewList
+	(*SystemView)(nil),     // 2: osmia.defs.v1.SystemView
+	(*StatementRows)(nil),  // 3: osmia.defs.v1.StatementRows
+	(*Column)(nil),         // 4: osmia.defs.v1.Column
 }
 var file_osmia_defs_v1_systemviews_proto_depIdxs = []int32{
-	1, // 0: osmia.defs.v1.SystemViewList.views:type_name -> osmia.defs.v1.SystemView
-	2, // 1: osmia.defs.v1.SystemViewList.statements:type_name -> osmia.defs.v1.StatementRows
-	3, // 2: osmia.defs.v1.SystemView.columns:type_name -> osmia.defs.v1.Column
-	3, // 3: osmia.defs.v1.StatementRows.columns:type_name -> osmia.defs.v1.Column
-	4, // [4:4] is the sub-list for method output_type
-	4, // [4:4] is the sub-list for method input_type
-	4, // [4:4] is the sub-list for extension type_name
-	4, // [4:4] is the sub-list for extension extendee
-	0, // [0:4] is the sub-list for field type_name
+	2, // 0: osmia.defs.v1.SystemViewList.views:type_name -> osmia.defs.v1.SystemView
+	3, // 1: osmia.defs.v1.SystemViewList.statements:type_name -> osmia.defs.v1.StatementRows
+	4, // 2: osmia.defs.v1.SystemView.columns:type_name -> osmia.defs.v1.Column
+	4, // 3: osmia.defs.v1.StatementRows.columns:type_name -> osmia.defs.v1.Column
+	0, // 4: osmia.defs.v1.Column.setting_group:type_name -> osmia.defs.v1.SettingGroup
+	5, // [5:5] is the sub-list for method output_type
+	5, // [5:5] is the sub-list for method input_type
+	5, // [5:5] is the sub-list for extension type_name
+	5, // [5:5] is the sub-list for extension extendee
+	0, // [0:5] is the sub-list for field type_name
 }
 
 func init() { file_osmia_defs_v1_systemviews_proto_init() }
@@ -357,13 +470,14 @@ func file_osmia_defs_v1_systemviews_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_osmia_defs_v1_systemviews_proto_rawDesc), len(file_osmia_defs_v1_systemviews_proto_rawDesc)),
-			NumEnums:      0,
+			NumEnums:      1,
 			NumMessages:   4,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
 		GoTypes:           file_osmia_defs_v1_systemviews_proto_goTypes,
 		DependencyIndexes: file_osmia_defs_v1_systemviews_proto_depIdxs,
+		EnumInfos:         file_osmia_defs_v1_systemviews_proto_enumTypes,
 		MessageInfos:      file_osmia_defs_v1_systemviews_proto_msgTypes,
 	}.Build()
 	File_osmia_defs_v1_systemviews_proto = out.File

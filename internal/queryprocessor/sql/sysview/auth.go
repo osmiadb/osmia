@@ -156,7 +156,7 @@ func readTokens(c *Context, yield func(row systemviews.TokensRow[types.Value]) e
 		}
 		if err := yield(systemviews.TokensRow[types.Value]{
 			Name:       types.StringValue(tr.rec.Name.String()),
-			RoleName:   types.StringValue(tr.rec.Role.String()),
+			Role:       types.StringValue(tr.rec.Role.String()),
 			Sha256:     types.StringValue(hex.EncodeToString(sum[:])),
 			CreatedAt:  types.TimestampValue(created),
 			ExpiresAt:  expires,

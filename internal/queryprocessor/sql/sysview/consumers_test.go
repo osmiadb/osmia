@@ -94,7 +94,7 @@ func consumerViews(t *testing.T, s, shard *state, now time.Time) {
 }
 
 // system.consumers has the settings of each Consumer, with NULL for the one
-// of max_inflight_per_tenant and max_inflight that it does not have.
+// of max_delivering_per_tenant and max_delivering that it does not have.
 // dead_letter_held_bytes sums the bytes of the DLQ, of the events that came
 // back from it in the Stream, and of the events out of the Stream.
 // system.consumer_stats sums the counts of the shards that SystemLookup
@@ -203,7 +203,7 @@ func putCompleted(t *testing.T, s *state, id catalog.ObjectID, kt keyspace.Tenan
 	}
 }
 
-// Live completed_max_age, completed_max_size_bytes, completed_count, and
+// Live completed_max_age, completed_max_bytes, completed_count, and
 // completed_size_bytes show up across system.consumers, system.consumer_stats,
 // and system.consumer_tenants, including tenants whose only remaining state is
 // 0x26 completed_event records (both mode 1 and CROSS TENANT).

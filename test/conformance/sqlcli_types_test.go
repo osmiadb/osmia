@@ -3,6 +3,8 @@ package conformance
 import (
 	"strings"
 	"testing"
+
+	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 )
 
 // The SQL of a table with a column of each type, and of a row with a value
@@ -77,5 +79,56 @@ func TestSQLWritesEachDigitOfANumberAsJSON(t *testing.T) {
 		`"d_text":"-9999999999999999999999999999.9999999999"}` + "\n"
 	if r.stdout != want {
 		t.Errorf("osmia sql wrote\n%s\nwant\n%s", r.stdout, want)
+	}
+}
+
+// osmia sql --format table renders direct byte_size definition-view columns in
+// exact binary units while keeping computed expressions, *_stats.size_bytes,
+// and --format json as exact UINT64 integers.
+func TestSQLCLIFormatsByteSizeSettingsInTableOnly(t *testing.T) {
+	parallel(t)
+	s := startServer(t)
+	sqlCLI(t, s, "", "-c", createTKString+"; CREATE STREAM ev (ws tk_string, type STRING) TENANT KEY (ws) WITH (max_size = '64 MiB', max_size_per_tenant = '1536 KiB')").wantExit(t, 0)
+
+	// Wildcard SELECT * header and formatted byte-size values in table mode.
+	star := sqlCLI(t, s, "", "--format", "table", "-c", "SELECT * FROM system.streams")
+	star.wantExit(t, 0)
+	lines := strings.Split(star.stdout, "\n")
+	if len(lines) < 3 {
+		t.Fatalf("SELECT * FROM system.streams table output too short:\n%s", star.stdout)
+	}
+	headerParts := strings.Split(lines[0], "|")
+	wantCols := systemviews.Streams.Columns()
+	if len(headerParts) != len(wantCols) {
+		t.Fatalf("header has %d columns (%q), want %d", len(headerParts), lines[0], len(wantCols))
+	}
+	for i, c := range wantCols {
+		if got := strings.TrimSpace(headerParts[i]); got != c.Name() {
+			t.Errorf("header col %d = %q, want %q", i, got, c.Name())
+		}
+	}
+	if !strings.Contains(lines[2], "64MiB") || !strings.Contains(lines[2], "1536KiB") {
+		t.Errorf("SELECT * FROM system.streams row = %q, want 64MiB and 1536KiB", lines[2])
+	}
+
+	// Computed expression stays raw integer while direct aliased column formats.
+	expr := sqlCLI(t, s, "", "--format", "table", "-c", "SELECT max_bytes AS mb, max_bytes / 2 AS half FROM system.streams")
+	expr.wantExit(t, 0)
+	if !strings.Contains(expr.stdout, "64MiB") || !strings.Contains(expr.stdout, "33554432") || strings.Contains(expr.stdout, "32MiB") {
+		t.Errorf("table output for direct + computed:\n%s", expr.stdout)
+	}
+
+	// *_stats.size_bytes stays raw integer in table mode.
+	stats := sqlCLI(t, s, "", "--format", "table", "-c", "SELECT size_bytes FROM system.stream_stats")
+	stats.wantExit(t, 0)
+	if strings.Contains(stats.stdout, "0B") || !strings.Contains(stats.stdout, "\n0\n") {
+		t.Errorf("table output for stream_stats.size_bytes:\n%s", stats.stdout)
+	}
+
+	// --format json keeps exact integer UINT64 values.
+	js := sqlCLI(t, s, "", "--format", "json", "-c", "SELECT max_bytes, max_bytes_per_tenant FROM system.streams")
+	js.wantExit(t, 0)
+	if want := "{\"max_bytes\":67108864,\"max_bytes_per_tenant\":1572864}\n"; js.stdout != want {
+		t.Errorf("json output = %q, want %q", js.stdout, want)
 	}
 }

@@ -18,7 +18,7 @@ import (
 // The views of the Schedules list the Schedules by namespace and then by
 // name. system.schedules reads the definitions alone: a Schedule has the
 // settings of the deliveries of a global Queue, which the view shows as
-// system.queues shows them, with no max_inflight_per_tenant.
+// system.queues shows them, with no max_delivering_per_tenant.
 // system.schedule_stats reads the state of the firing and the counts of the
 // ticks, which the Global Shard holds, as system.queue_stats reads those of
 // a global Queue.
@@ -58,21 +58,21 @@ func readSchedules(c *Context, yield func(row systemviews.SchedulesRow[types.Val
 			return err
 		}
 		return yield(systemviews.SchedulesRow[types.Value]{
-			SchemaName:             types.StringValue(schema),
-			ScheduleName:           types.StringValue(name),
-			Cron:                   types.StringValue(s.Cron),
-			TimeZone:               types.StringValue(s.TimeZone),
-			MaxSizeBytes:           types.Uint64Value(s.MaxSizeBytes),
-			MaxInflight:            v.MaxInflight,
-			AckWait:                v.AckWait,
-			MaxDeliver:             v.MaxDeliver,
-			MaxDefer:               v.MaxDefer,
-			RetryDelayMin:          v.RetryDelayMin,
-			RetryDelayMax:          v.RetryDelayMax,
-			DeadLetterMaxAge:       v.DeadLetterMaxAge,
-			DeadLetterMaxSizeBytes: v.DeadLetterMaxSize,
-			CompletedMaxAge:        completedMaxAge,
-			CompletedMaxSizeBytes:  types.Uint64Value(s.EffectiveCompletedMaxSize()),
+			SchemaName:         types.StringValue(schema),
+			ScheduleName:       types.StringValue(name),
+			Cron:               types.StringValue(s.Cron),
+			TimeZone:           types.StringValue(s.TimeZone),
+			MaxBytes:           types.Uint64Value(s.MaxSizeBytes),
+			MaxDelivering:      v.MaxInflight,
+			AckWait:            v.AckWait,
+			MaxDeliver:         v.MaxDeliver,
+			MaxDefer:           v.MaxDefer,
+			RetryDelayMin:      v.RetryDelayMin,
+			RetryDelayMax:      v.RetryDelayMax,
+			DeadLetterMaxAge:   v.DeadLetterMaxAge,
+			DeadLetterMaxBytes: v.DeadLetterMaxSize,
+			CompletedMaxAge:    completedMaxAge,
+			CompletedMaxBytes:  types.Uint64Value(s.EffectiveCompletedMaxSize()),
 		})
 	})
 }

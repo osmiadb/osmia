@@ -28,6 +28,14 @@ func emitSystemViews(l model.SystemViewList) (map[string][]byte, error) {
 // one field for each column. A reader passes its rows as values of that
 // type, so a column that the list renames or removes does not compile, and
 // Values puts the values in the order of the columns.
+//
+// Each view with setting columns also has a settings type, such as
+// TablesSettings, with one field for each setting column. The linter
+// exhaustruct fails on a literal of it that does not set every field.
+//
+// Each setting column name has one SettingGroup across all views, including
+// tokens and token_issuers. tools/defgen enforces this rule, so
+// SettingGroupByName takes a column name without a view.
 package systemviews
 
 import (
@@ -37,6 +45,25 @@ import (
 )
 
 `)
+	p(`// SettingGroup classifies a setting column of a system definition view and
+// fixes the monotonic group order of setting columns within each view.
+type SettingGroup int32
+
+// The values of SettingGroup.
+const (
+`)
+	groups := l.SettingGroups()
+	for _, g := range groups {
+		for _, line := range g.Doc() {
+			p("\t// %s\n", line)
+		}
+		p("\t%s SettingGroup = %d\n", g.Ident(), g.Number())
+	}
+	p(")\n\n// String returns the name of the setting group in lower case, or \"\" for a\n// number that is not a value.\nfunc (g SettingGroup) String() string {\n\tswitch g {\n")
+	for _, g := range groups {
+		p("\tcase %s:\n\t\treturn %q\n", g.Ident(), g.Short())
+	}
+	p("\t}\n\treturn \"\"\n}\n\n")
 	p(`// View is one view of the namespace system. Code outside this package can
 // make only the zero value, which is not a view of the list.
 type View struct {
@@ -90,7 +117,8 @@ func Lookup(name string) (View, bool) {
 type Column struct {
 	name, typeName, description string
 	typ, element                sqltypes.Type
-	nullable                    bool
+	settingGroup                SettingGroup
+	nullable, byteSize          bool
 }
 
 // Name returns the name of the column.
@@ -113,6 +141,44 @@ func (c Column) TypeName() string { return c.typeName }
 
 // Description returns what a value of the column is.
 func (c Column) Description() string { return c.description }
+
+// SettingGroup returns the setting group of the column, or SettingGroupNone
+// for a non-setting column or a statement row column.
+func (c Column) SettingGroup() SettingGroup { return c.settingGroup }
+
+// ByteSize reports whether the column is a UINT64 setting formatted in exact
+// binary units in table output.
+func (c Column) ByteSize() bool { return c.byteSize }
+
+// SettingGroupByName returns the setting group of a setting column name across
+// the views. The second result is false when col is not a setting column.
+func SettingGroupByName(col string) (SettingGroup, bool) {
+	switch col {
+`)
+	seenSetting := map[string]bool{}
+	for _, v := range views {
+		for _, c := range v.SettingColumns() {
+			if seenSetting[c.Name()] {
+				continue
+			}
+			seenSetting[c.Name()] = true
+			p("\tcase %s:\n\t\treturn %s, true\n", strconv.Quote(c.Name()), c.SettingGroup().Ident())
+		}
+	}
+	p(`	}
+	return SettingGroupNone, false
+}
+
+// IsByteSizeSetting reports whether col in view v is a byte-size setting
+// column. It returns false for the zero View or any non-byte-size column.
+func IsByteSizeSetting(v View, col string) bool {
+	for _, c := range viewTable[v.i].columns {
+		if c.name == col {
+			return c.byteSize
+		}
+	}
+	return false
+}
 
 `)
 	for _, r := range statements {
@@ -161,6 +227,9 @@ func values[C, V any, R interface{ Values() []V }](r Reader[C, R]) Reader[C, []V
 `)
 	for _, v := range views {
 		writeRowType(&b, v.Ident()+"Row", "a row of system."+v.Name(), v.Columns())
+		if settings := v.SettingColumns(); len(settings) > 0 {
+			writeSettingsType(&b, v.Ident()+"Settings", "system."+v.Name(), settings)
+		}
 	}
 	for _, r := range statements {
 		writeRowType(&b, r.Ident()+"Row", "a row of "+r.Name(), r.Columns())
@@ -208,6 +277,14 @@ func writeRowType(b *bytes.Buffer, typ, what string, cols []*model.ColumnDef) {
 	b.WriteString("}\n}\n\n")
 }
 
+func writeSettingsType(b *bytes.Buffer, typ, viewName string, cols []*model.ColumnDef) {
+	fmt.Fprintf(b, "// %s holds one value of V for each setting column of\n// %s. The linter exhaustruct fails on a literal of it that does\n// not set every field.\n//\n//exhaustruct:enforce\ntype %s[V any] struct {\n", typ, viewName, typ)
+	for _, c := range cols {
+		fmt.Fprintf(b, "\t%s V // %s %s\n", c.Ident(), c.Name(), c.TypeName())
+	}
+	b.WriteString("}\n\n")
+}
+
 func writeColumns(b *bytes.Buffer, cols []*model.ColumnDef) {
 	for _, c := range cols {
 		fmt.Fprintf(b, "\t\t{name: %s, typeName: %s, typ: sqltypes.%s", strconv.Quote(c.Name()), strconv.Quote(c.TypeName()), c.Type().Ident())
@@ -216,6 +293,12 @@ func writeColumns(b *bytes.Buffer, cols []*model.ColumnDef) {
 		}
 		if c.Nullable() {
 			b.WriteString(", nullable: true")
+		}
+		if sg := c.SettingGroup(); !sg.IsNone() {
+			fmt.Fprintf(b, ", settingGroup: %s", sg.Ident())
+		}
+		if c.ByteSize() {
+			b.WriteString(", byteSize: true")
 		}
 		fmt.Fprintf(b, ", description: %s},\n", strconv.Quote(c.Description()))
 	}

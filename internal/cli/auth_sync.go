@@ -12,6 +12,7 @@ import (
 	"time"
 
 	clidefs "github.com/osmiadb/osmia/internal/gen/defs/cli"
+	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -176,7 +177,7 @@ func writeManifestDiagnostics(w io.Writer, path string, diags []authmanifest.Dia
 }
 
 func queryLiveTokens(ctx context.Context, db osmiav1connect.DatabaseServiceClient, tag string) ([]authmanifest.LiveToken, error) {
-	const sql = "SELECT name, role_name, sha256, expires_at FROM system.tokens"
+	const sql = "SELECT name, role, sha256, expires_at FROM system.tokens"
 	var out []authmanifest.LiveToken
 	err := readQueryRows(ctx, db, &osmiav1.QueryRequest{Sql: sql, Tag: tag}, "query system.tokens", func(vals []*osmiav1.Value) error {
 		if len(vals) != 4 {
@@ -188,7 +189,7 @@ func queryLiveTokens(ctx context.Context, db osmiav1connect.DatabaseServiceClien
 		}
 		role, ok := rowStringValue(vals[1])
 		if !ok {
-			return errors.New("system.tokens row has a non-string role_name")
+			return errors.New("system.tokens row has a non-string role")
 		}
 		digest, ok := rowStringValue(vals[2])
 		if !ok {
@@ -331,7 +332,7 @@ func writeAuthSyncOutput(w io.Writer, format string, out authSyncOutput) error {
 		_, err = w.Write(b)
 		return err
 	}
-	t := &tableWriter{w: w}
+	t := newTableWriter(w, systemviews.IsByteSizeSetting)
 	cols := []*osmiav1.Column{
 		{Name: "kind", Type: "STRING"},
 		{Name: "action", Type: "STRING"},

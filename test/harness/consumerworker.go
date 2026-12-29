@@ -1147,7 +1147,8 @@ func (cw *consumerWorker) probeExtend(ctx context.Context, tn string) (bool, err
 				if ierr != nil {
 					return false, ierr
 				}
-				objType, objName = info.objectType, info.objectName
+				objType, _ = info.objectType.Get()
+				objName, _ = info.objectName.Get()
 			}
 			rec := &history.SettleRecord{Invoked: cw.rec.position(), Actions: []history.Settlement{s}, Outcome: o, Reasons: []string{reason}}
 			cw.rec.consume(history.ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: history.ConsumeSettle, Consumer: workload.CapStream, Settle: rec})

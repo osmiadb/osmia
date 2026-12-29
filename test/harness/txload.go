@@ -593,8 +593,8 @@ type errorInfo struct {
 	matchedCount opt.Val[uint64]
 	changedCount opt.Val[uint64]
 	stepIndex    opt.Val[uint32]
-	objectType   string
-	objectName   string
+	objectType   opt.Val[string]
+	objectName   opt.Val[string]
 }
 
 func parseCanonicalUint64(raw, key string) (uint64, error) {
@@ -614,8 +614,9 @@ func parseCanonicalUint32(raw, key string) (uint32, error) {
 }
 
 // errorInfoOf decodes the single google.rpc.ErrorInfo detail of ce and
-// validates its structured metadata fields (limit, matchedCount, changedCount,
-// stepIndex), keeping absent distinct from "0".
+// validates its structured metadata fields (limit, objectType, objectName,
+// matchedCount, changedCount, stepIndex), keeping absent distinct from "0"
+// and "".
 func errorInfoOf(ce *connect.Error) (errorInfo, error) {
 	var out errorInfo
 	seen := false
@@ -637,8 +638,12 @@ func errorInfoOf(ce *connect.Error) (errorInfo, error) {
 		if lim, ok := md[reasons.MetadataLimit.Name()]; ok {
 			out.limit = lim
 		}
-		out.objectType = md[reasons.MetadataObjectType.Name()]
-		out.objectName = md[reasons.MetadataObjectName.Name()]
+		if v, ok := md[reasons.MetadataObjectType.Name()]; ok {
+			out.objectType = opt.Some(v)
+		}
+		if v, ok := md[reasons.MetadataObjectName.Name()]; ok {
+			out.objectName = opt.Some(v)
+		}
 		if raw, ok := md[reasons.MetadataMatchedCount.Name()]; ok {
 			v, err := parseCanonicalUint64(raw, reasons.MetadataMatchedCount.Name())
 			if err != nil {

@@ -68,7 +68,6 @@ func newFreeTransitionRunner(t *testing.T, clk clock.Clock, ex *background.Execu
 		SyncControlState: func(context.Context, ids.ShardID) error { return nil },
 		SyncDrops:        func(context.Context, ids.ShardID) error { return nil },
 		Checkpoint:       func() error { return nil },
-		UptimeWake:       func(d time.Duration) time.Time { return clk.Now().Add(max(0, d)) },
 		RunConsumers:     runConsumers,
 		RunSchedules: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
 			return false, nil
@@ -190,42 +189,117 @@ func TestTransitionPassIgnoresWallStepBack(t *testing.T) {
 			}
 		})
 	})
+}
 
-	t.Run("frozen virtual clock right before mono deadline backs off instead of spinning", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			vclk := clock.NewVirtual(clock.Real{})
-			vclk.Freeze()
-			ex := background.New(background.Options{Clock: vclk})
-			t.Cleanup(func() {
-				if err := ex.Close(); err != nil {
-					t.Error(err)
-				}
+func TestTransitionPassRunsAtExactNotedMonoDeadline(t *testing.T) {
+	for _, stepped := range []bool{true, false} {
+		mode := "free"
+		if stepped {
+			mode = "stepped"
+		}
+		for _, ends := range [][]time.Duration{
+			{5 * time.Millisecond},
+			{500 * time.Millisecond, 400 * time.Millisecond, 300 * time.Millisecond, 200 * time.Millisecond, 100 * time.Millisecond},
+		} {
+			last := ends[len(ends)-1]
+			t.Run(mode+"/"+last.String(), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					vclk := clock.NewVirtual(clock.Real{})
+					vclk.Freeze()
+					ex := background.New(background.Options{Clock: vclk, Stepped: stepped})
+					t.Cleanup(func() {
+						if err := ex.Close(); err != nil {
+							t.Error(err)
+						}
+					})
+					var calls atomic.Int32
+					r, sh := newFreeTransitionRunner(t, vclk, ex, func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
+						calls.Add(1)
+						return false, nil
+					})
+					r.Start()
+					t.Cleanup(func() {
+						if err := r.Close(); err != nil {
+							t.Error(err)
+						}
+					})
+					quiet := func() {
+						ex.RunUntilQuiet()
+						synctest.Wait()
+					}
+					quiet()
+					before := calls.Load()
+					if before != 1 {
+						t.Fatalf("initial calls = %d, want 1", before)
+					}
+					m0 := vclk.MonoNow()
+					for _, d := range ends {
+						r.NoteTransition(sh.ID, commitrequest.NextDue{Mono: opt.Some(m0.Add(d))})
+						quiet()
+					}
+					if got := calls.Load(); got != before {
+						t.Fatalf("pass ran early before Advance(%s): calls = %d, want %d", last, got, before)
+					}
+					if _, err := vclk.Advance(last); err != nil {
+						t.Fatal(err)
+					}
+					quiet()
+					if calls.Load() == before {
+						var late time.Duration
+						for calls.Load() == before && late < 2*time.Second {
+							late += time.Millisecond
+							if _, err := vclk.Advance(time.Millisecond); err != nil {
+								t.Fatal(err)
+							}
+							quiet()
+						}
+						t.Fatalf("Advance(%s) to exact monotonic deadline did not run pass; ran %s late", last, late)
+					}
+				})
 			})
-			var calls atomic.Int32
-			r, sh := newFreeTransitionRunner(t, vclk, ex, func(_ context.Context, _ Shard, _ *statemachine.View, _ ids.EpochMicros, p *Pass) (bool, error) {
-				calls.Add(1)
-				p.PendMono(vclk.MonoNow().Add(time.Millisecond))
-				return false, nil
-			})
-			r.Start()
-			t.Cleanup(func() {
-				if err := r.Close(); err != nil {
-					t.Error(err)
-				}
-			})
-			synctest.Wait()
-			waitElapsed(2 * time.Second)
-			synctest.Wait()
-			if got := calls.Load(); got > 20 {
-				t.Fatalf("frozen clock spun pass %d times in 2s, want bounded backoff (<= 20)", got)
-			}
-			// Explicitly waking runs the pass immediately.
-			before := calls.Load()
-			r.WakeTransitions()
-			synctest.Wait()
-			if calls.Load() <= before {
-				t.Fatalf("WakeTransitions did not run pass on frozen clock (before=%d after=%d, shard=%q)", before, calls.Load(), sh.ID)
+		}
+	}
+}
+
+func TestTransitionPassFreeFrozenAdvancePrecisionAfterElapsed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		vclk := clock.NewVirtual(clock.Real{})
+		vclk.Freeze()
+		ex := background.New(background.Options{Clock: vclk})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Error(err)
 			}
 		})
+		var calls atomic.Int32
+		due := vclk.MonoNow().Add(5 * time.Millisecond)
+		r, _ := newFreeTransitionRunner(t, vclk, ex, func(_ context.Context, _ Shard, _ *statemachine.View, _ ids.EpochMicros, p *Pass) (bool, error) {
+			calls.Add(1)
+			if vclk.MonoNow().Before(due) {
+				p.PendMono(due)
+			}
+			return false, nil
+		})
+		r.Start()
+		t.Cleanup(func() {
+			if err := r.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		synctest.Wait()
+		waitElapsed(50 * time.Millisecond)
+		synctest.Wait()
+		before := calls.Load()
+		if before > 10 {
+			t.Fatalf("frozen clock spun pass %d times in 50ms, want <= 10", before)
+		}
+		if _, err := vclk.Advance(5 * time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+		ex.RunUntilQuiet()
+		synctest.Wait()
+		if got := calls.Load(); got <= before {
+			t.Fatalf("frozen Virtual Advance(5ms)+RunUntilQuiet did not run pass (before=%d after=%d)", before, got)
+		}
 	})
 }

@@ -35,11 +35,6 @@ type Work struct {
 	ID   ids.ObjectID
 }
 
-// minFrozenBackoff is the initial repeat backoff when a pass wakes with the
-// same monotonic reading (for example, on a frozen clock.Virtual) and a
-// deadline shorter than retryInterval.
-const minFrozenBackoff = 10 * time.Millisecond
-
 // Pass runs a background task over a node's Data Shards, one step per shard.
 //
 // Invariants:
@@ -47,29 +42,25 @@ const minFrozenBackoff = 10 * time.Millisecond
 //     starts immediately after the last shard completes.
 //   - Only the task's step function accesses the non-atomic cursor fields
 //     (seen, shard, done, retry, started, pending, pendingMono, retryMono,
-//     again, hasLastWaitMono, lastWaitMono, repeatBackoff);
-//     background.Executor guarantees steps of one task never overlap.
+//     again); background.Executor guarantees steps of one task never overlap.
 //   - A pass counts its idle interval from started on clock.Mono rather than
 //     completion or wall clock so a deadline missed while walking earlier
 //     shards or during a wall-clock step back runs without extra delay.
 //   - waitMu guards waiting, waitDate, and waitMono so wakeBeforeDate and
 //     wakeBeforeMono wake a sleeping task without tearing or incrementing wakes.
 type Pass struct {
-	name            string
-	task            atomic.Pointer[background.Task]
-	wakes           atomic.Uint64
-	seen            uint64
-	shard           int
-	done            map[Work]bool
-	retry           bool
-	started         clock.Mono
-	pending         ids.EpochMicros
-	pendingMono     opt.Val[clock.Mono]
-	retryMono       bool
-	again           bool
-	hasLastWaitMono bool
-	lastWaitMono    clock.Mono
-	repeatBackoff   time.Duration
+	name        string
+	task        atomic.Pointer[background.Task]
+	wakes       atomic.Uint64
+	seen        uint64
+	shard       int
+	done        map[Work]bool
+	retry       bool
+	started     clock.Mono
+	pending     ids.EpochMicros
+	pendingMono opt.Val[clock.Mono]
+	retryMono   bool
+	again       bool
 
 	waitMu   sync.Mutex
 	waiting  bool
@@ -100,8 +91,6 @@ func (p *Pass) at(clk clock.Clock, shards []*shardState) *shardState {
 		p.waitMu.Unlock()
 		p.seen = p.wakes.Load()
 		p.again = false
-		p.hasLastWaitMono = false
-		p.repeatBackoff = 0
 		p.Begin()
 		p.started = clk.MonoNow()
 		p.pending = noTransition
@@ -146,29 +135,6 @@ func (p *Pass) wakeBeforeMono(at clock.Mono) {
 }
 
 func (p *Pass) after(interval time.Duration) clock.Mono { return p.started.Add(interval) }
-
-func (p *Pass) resetRepeatBackoff() {
-	p.hasLastWaitMono = false
-	p.repeatBackoff = 0
-}
-
-func (p *Pass) paceFrozenWait(nowM clock.Mono, after time.Duration) time.Duration {
-	if !p.hasLastWaitMono || nowM != p.lastWaitMono {
-		p.hasLastWaitMono = true
-		p.lastWaitMono = nowM
-		p.repeatBackoff = 0
-		return after
-	}
-	if after >= retryInterval {
-		return after
-	}
-	if p.repeatBackoff == 0 {
-		p.repeatBackoff = minFrozenBackoff
-	} else {
-		p.repeatBackoff = min(p.repeatBackoff*2, retryInterval)
-	}
-	return min(retryInterval, max(after, p.repeatBackoff))
-}
 
 // Begin starts a fresh per-shard work set for the current pass step.
 func (p *Pass) Begin() { p.done = map[Work]bool{} }

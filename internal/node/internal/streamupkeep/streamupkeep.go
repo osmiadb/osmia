@@ -645,10 +645,9 @@ func (r *Runner) waitPass(target passTarget) background.Next {
 				waitUntilMono(target.mono, nowM, sweepInterval),
 			)
 			if after <= 0 {
-				r.transitions.resetRepeatBackoff()
 				return background.Next{More: true}
 			}
-			return background.Next{After: r.transitions.paceFrozenWait(nowM, after)}
+			return background.Next{After: after}
 		}
 		target = next
 	}

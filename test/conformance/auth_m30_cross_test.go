@@ -334,7 +334,7 @@ func TestAuthM30CrossRestoreQuiesceAndAuthSync(t *testing.T) {
 		return vs[0].GetUint64Value(), vs[1].GetUint64Value()
 	}
 	basePending, baseSkipped := readSchCounts()
-	askR(`{"op":"clock","name":"` + faultOSClock + `","set":"` + rNow.Add(5*time.Minute).UTC().Format(time.RFC3339) + `"}`)
+	askR(`{"op":"clock","name":"` + faultOSClock + `","advance":"` + (5 * time.Minute).String() + `"}`)
 
 	// Replace non-admin tokens and issuers via osmia auth sync while still quiesced.
 	manifest := fmt.Sprintf(`version = 1
@@ -385,7 +385,7 @@ roles = ["r_ops"]
 	// passes, the schedule transitions autonomously.
 	controlled(t, rAdmin, "RESUME BACKGROUND", true)
 	waitServerBackgroundPausedBearer(t, rSrv, rAdmin, adminTok, false)
-	askR(`{"op":"clock","name":"` + faultOSClock + `","set":"` + rNow.Add(6*time.Minute).UTC().Format(time.RFC3339) + `"}`)
+	askR(`{"op":"clock","name":"` + faultOSClock + `","advance":"` + time.Minute.String() + `"}`)
 	var resumedPending, resumedSkipped uint64
 	if !procrunner.Until(consumePatience, func() bool {
 		resumedPending, resumedSkipped = readSchCounts()

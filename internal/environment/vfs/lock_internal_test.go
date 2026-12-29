@@ -57,7 +57,7 @@ func TestLockDirConcurrentWithRemoveAndMake(t *testing.T) {
 			if err != nil {
 				continue // held by another worker, or removed by it
 			}
-			held, herr := lock.(*os.File).Stat()
+			held, herr := lock.(*fileLock).f.Stat()
 			now, nerr := os.Stat(dir)
 			if herr != nil || nerr != nil || !os.SameFile(held, now) {
 				return errors.Join(errors.New("the lock is on a directory that is not at the path"), herr, nerr, lock.Close())

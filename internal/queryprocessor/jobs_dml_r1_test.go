@@ -301,7 +301,7 @@ func TestSingleShardBoundJWTControlJobLifecycle(t *testing.T) {
 		step("CREATE TABLE t (tn tk_string, id INT64, v INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),
 		step("CREATE ROLE r_jwt"),
 		step("GRANT SELECT, UPDATE, JOB ON TABLE t TO r_jwt"),
-		step("CREATE TOKEN ISSUER idp FOR 'https://idp.example' WITH (jwks_url = 'https://idp.example/jwks', audience = 'osmia', roles = ARRAY['r_jwt'], tenant_type = 'tk_string', tenant_claim = 'tn')"),
+		step("CREATE TOKEN ISSUER idp FOR 'https://idp.example' SET jwks_url = 'https://idp.example/jwks', audience = 'osmia', roles = ARRAY['r_jwt'], tenant_type = 'tk_string', tenant_claim = 'tn'"),
 	)
 	tn, err := tkString(l, "t1")
 	if err != nil {

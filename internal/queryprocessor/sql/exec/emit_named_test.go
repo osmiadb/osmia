@@ -81,7 +81,7 @@ func TestANullNameIgnoresNoConflict(t *testing.T) {
 		return types.ArrayValue(elems)
 	}
 	row := func(k int64, name types.Value) [2]types.Value { return [2]types.Value{types.Int64Value(k), name} }
-	const after = " VISIBLE AFTER INTERVAL '1 hour'"
+	const after = " VISIBLE AFTER 1h"
 	for _, kind := range []catalog.ObjectKind{catalog.KindStream, catalog.KindQueue} {
 		for _, c := range []struct {
 			sql    string
@@ -91,7 +91,7 @@ func TestANullNameIgnoresNoConflict(t *testing.T) {
 			reason reasons.Error
 		}{
 			{sql: "EMIT INTO ev (k) VALUES (1)" + after + " NAMED NULL ON CONFLICT IGNORE", count: 1, want: []string{"-"}},
-			{sql: "EMIT INTO ev (k) VALUES (1) VISIBLE AT NOW() + INTERVAL '1 hour' NAMED NULL ON CONFLICT IGNORE", count: 1, want: []string{"-"}},
+			{sql: "EMIT INTO ev (k) VALUES (1) VISIBLE AT NOW() + 1h NAMED NULL ON CONFLICT IGNORE", count: 1, want: []string{"-"}},
 			{sql: "EMIT INTO ev (k) VALUES (1)" + after + " NAMED $p1 ON CONFLICT IGNORE", params: []types.Value{types.Null()}, count: 1, want: []string{"-"}},
 			{sql: "EMIT INTO ev (k) VALUES (1)" + after + " NAMED NULL ON CONFLICT IGNORE RETURNING _event_id, _name", count: 1, want: []string{"-"}},
 			{sql: "EMIT INTO ev (k) VALUES (1), (2)" + after + " NAMED NULL ON CONFLICT IGNORE", count: 2, want: []string{"-", "-"}},

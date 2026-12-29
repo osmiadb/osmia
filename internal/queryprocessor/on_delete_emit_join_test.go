@@ -233,10 +233,9 @@ func TestTTLBlockedTargetsAndDMLChunkHookEmitBudget(t *testing.T) {
 			route STRING,
 			pad STRING,
 			PRIMARY KEY (id),
-			TTL (at),
 			ON DELETE h1 EMIT INTO qb1 (id, pad) VALUES (id, pad) WHERE (route = 'b1'),
 			ON DELETE h2 EMIT INTO qb2 (id, pad) VALUES (id, pad) WHERE (route = 'b2')
-		)`),
+		) SET ttl = at`),
 	)
 	if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
 		step("INSERT INTO tt_hook (id, at, route, pad) VALUES (1, TIMESTAMP '2020-01-01T00:00:00Z', 'b1', 'one'), (2, TIMESTAMP '2020-01-01T00:00:00Z', 'b2', 'two')"),
@@ -370,7 +369,7 @@ func TestTTLBlockedTargetsAndDMLChunkHookEmitBudget(t *testing.T) {
 	// Row TTL deletes an expired row under a valid StageWriteOnly hook without emitting events.
 	batch(t, l,
 		step("CREATE STREAM q_wo_row (id INT64, note STRING)"),
-		step("CREATE TABLE t_wo_row (id INT64, at TIMESTAMP, note STRING, PRIMARY KEY (id), TTL (at))"),
+		step("CREATE TABLE t_wo_row (id INT64, at TIMESTAMP, note STRING, PRIMARY KEY (id)) SET ttl = at"),
 	)
 	if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
 		step("INSERT INTO t_wo_row (id, at, note) VALUES (1, TIMESTAMP '2020-01-01T00:00:00Z', 'ok')"),
@@ -413,11 +412,10 @@ func TestTTLBlockedTargetsAndDMLChunkHookEmitBudget(t *testing.T) {
 			at TIMESTAMP,
 			pad STRING,
 			PRIMARY KEY (id),
-			TTL (at),
 			ON DELETE h1 EMIT INTO qw_ttl1 (id, pad) VALUES (id, pad),
 			ON DELETE h2 EMIT INTO qw_ttl2 (id, pad) VALUES (id, pad),
 			ON DELETE h3 EMIT INTO qw_ttl3 (id, pad) VALUES (id, pad)
-		)`),
+		) SET ttl = at`),
 	)
 	ttlPad := strings.Repeat("p", 400<<10)
 	if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
@@ -501,8 +499,8 @@ func TestTTLBlockedTargetsAndDMLChunkHookEmitBudget(t *testing.T) {
 	// ExecuteTTLChunk records the overflowing tenant on TENANT_QUOTA_EXCEEDED.
 	batch(t, l,
 		step("CREATE TENANT TYPE tk_q AS STRING"),
-		step("CREATE STREAM q_tq (tn tk_q, id INT64, pad STRING) TENANT KEY (tn) WITH (max_size_per_tenant = '1 MiB')"),
-		step("CREATE TABLE t_tq (tn tk_q, id INT64, at TIMESTAMP, pad STRING, PRIMARY KEY (id), TTL (at), ON DELETE EMIT INTO q_tq (id, pad) VALUES (id, pad)) TENANT KEY (tn)"),
+		step("CREATE STREAM q_tq (tn tk_q, id INT64, pad STRING) TENANT KEY (tn) SET max_bytes_per_tenant = 1MiB"),
+		step("CREATE TABLE t_tq (tn tk_q, id INT64, at TIMESTAMP, pad STRING, PRIMARY KEY (id), ON DELETE EMIT INTO q_tq (id, pad) VALUES (id, pad)) TENANT KEY (tn) SET ttl = at"),
 	)
 	v5, err := l.storage.View()
 	if err != nil {

@@ -58,7 +58,7 @@ func TestTheAnchorOfAScheduleIsTheCommitOfItsRule(t *testing.T) {
 	}
 	m.commit(t, t1)
 	if got := scheduleIn(t, m, 5); got.Anchor != catalog.StampAt(ids.EpochMicrosOf(t1)) || got.MaxInflight != opt.Some[uint64](3) {
-		t.Fatalf("the schedule after the commit = %+v, want the anchor %d and max_inflight 3", got, t1.UnixMicro())
+		t.Fatalf("the schedule after the commit = %+v, want the anchor %d and max_delivering 3", got, t1.UnixMicro())
 	}
 
 	paused := scheduleIn(t, m, 5).Clone()

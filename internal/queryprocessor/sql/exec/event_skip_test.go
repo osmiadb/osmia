@@ -149,8 +149,8 @@ func kd(rows ...[2]int64) types.Value {
 // first error fails the statement, and names its row by rowIndex with two
 // or more rows. A statement with one row of VALUES returns its position too.
 func TestOnRowErrorSkipSkipsTheRowsOfAnEventWrite(t *testing.T) {
-	const after = " VISIBLE AFTER INTERVAL '1 hour'"
-	const big = "INTERVAL '366 days'"
+	const after = " VISIBLE AFTER 1h"
+	const big = "366d"
 	const kds = " FROM unnest($p1) AS u(k INT64, d INT64)"
 	for _, c := range []struct {
 		sql       string
@@ -176,7 +176,7 @@ func TestOnRowErrorSkipSkipsTheRowsOfAnEventWrite(t *testing.T) {
 			strict:    "1 INVALID_VALUE",
 		},
 		{
-			sql:       "EMIT INTO ev (k) VALUES (u.k) VISIBLE AFTER CASE WHEN u.d = 0 THEN " + big + " ELSE INTERVAL '-1 hour' END" + kds + " RETURNING k",
+			sql:       "EMIT INTO ev (k) VALUES (u.k) VISIBLE AFTER CASE WHEN u.d = 0 THEN " + big + " ELSE -1h END" + kds + " RETURNING k",
 			params:    []types.Value{kd([2]int64{1, 1}, [2]int64{2, 1}, [2]int64{3, 0})},
 			ks:        []int64{1, 2},
 			indices:   []uint32{0, 1},
@@ -222,7 +222,7 @@ func TestOnRowErrorSkipSkipsTheRowsOfAnEventWrite(t *testing.T) {
 			strict:    "1 DIVISION_BY_ZERO",
 		},
 		{
-			sql:       "EMIT INTO ev (k) VALUES (u.k) VISIBLE AFTER u.d * INTERVAL '1 day' FROM unnest($p1) AS u(k INT64, d INT64) RETURNING k",
+			sql:       "EMIT INTO ev (k) VALUES (u.k) VISIBLE AFTER u.d * 1d FROM unnest($p1) AS u(k INT64, d INT64) RETURNING k",
 			params:    []types.Value{kd([2]int64{1, 400}, [2]int64{2, 1})},
 			ks:        []int64{2},
 			indices:   []uint32{1},
@@ -315,7 +315,7 @@ func TestAnEmitWithoutPositionsReturnsNone(t *testing.T) {
 func TestVisibleAfterPastTheLastTimestampFailsTheRow(t *testing.T) {
 	tx := newStagedEvents(t, catalog.KindStream)
 	tx.now = time.Date(9999, 12, 31, 12, 0, 0, 0, time.UTC)
-	sql := "EMIT INTO ev (k) VALUES (u.k) VISIBLE AFTER u.d * INTERVAL '1 hour' FROM unnest($p1) AS u(k INT64, d INT64) ON ROW ERROR SKIP"
+	sql := "EMIT INTO ev (k) VALUES (u.k) VISIBLE AFTER u.d * 1h FROM unnest($p1) AS u(k INT64, d INT64) ON ROW ERROR SKIP"
 	res, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx.pageTestTxn, sql, nil, false), bind.Values(kd([2]int64{1, 11}, [2]int64{2, 13}, [2]int64{3, -1})), &pageTestLeader{})
 	if err != nil || !slices.Equal(rowErrorsOf(res.RowErrors), []string{"1 VALUE_OUT_OF_RANGE"}) || !slices.Equal(tx.ks(t), []int64{1, 3}) {
 		t.Errorf("%s = %+v, %v; want the events 1 and 3, and VALUE_OUT_OF_RANGE of the row 1", sql, res, err)
@@ -374,7 +374,7 @@ func TestTheCommitCompletesTheRowsOfTheEventsThatItTook(t *testing.T) {
 // names, or not at all.
 func TestOnRowErrorSkipOfAnEventWriteMatchesOneRowAtATime(t *testing.T) {
 	rng := rand.New(rand.NewPCG(1454, 1))
-	const emit = "EMIT INTO ev (k, e) VALUES (u.k, 10 / u.d) VISIBLE AFTER INTERVAL '1 hour' NAMED 'n' || CAST(u.k % 4 AS STRING) FROM unnest($p1) AS u(k INT64, d INT64) ON ROW ERROR SKIP RETURNING k"
+	const emit = "EMIT INTO ev (k, e) VALUES (u.k, 10 / u.d) VISIBLE AFTER 1h NAMED 'n' || CAST(u.k % 4 AS STRING) FROM unnest($p1) AS u(k INT64, d INT64) ON ROW ERROR SKIP RETURNING k"
 	const dlq = "INSERT INTO dead_letters(w) (k, e, _deliver_count) SELECT u.k, 10 / u.d, CAST(u.d AS UINT64) FROM unnest($p1) AS u(k INT64, d INT64) ON ROW ERROR SKIP RETURNING k"
 	for range 50 {
 		for _, sql := range []string{emit, dlq} {

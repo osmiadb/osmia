@@ -10,7 +10,7 @@ import (
 
 // eventsLater makes an event of EMIT visible an hour after the commit, so
 // that scheduled_events() reads it.
-const eventsLater = " VISIBLE AFTER INTERVAL '1 hour'"
+const eventsLater = " VISIBLE AFTER 1h"
 
 // A transaction that emitted an event with a value of a column of the
 // events of a Stream, which an ALTER STREAM after its snapshot dropped,

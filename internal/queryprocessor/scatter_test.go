@@ -1282,7 +1282,7 @@ func TestMultiViewReadsTheScheduledEventsOfEveryShard(t *testing.T) {
 	e := newMultiEnv(t)
 	e.ddl(step("CREATE STREAM ev (type Nullable(STRING), payload Nullable(BYTES))"), step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
 		step("CREATE STREAM tev (tn tk_string, type Nullable(STRING), payload Nullable(BYTES)) TENANT KEY (tn)"))
-	later := " VISIBLE AFTER INTERVAL '1 hour'"
+	later := " VISIBLE AFTER 1h"
 	byShard := tenantsAcrossAllDataShards(e.router.placement, tkStringID(t, e.query), 1)
 	var tenants []string
 	for _, sid := range shardmap.DefaultDataShardIDs() {

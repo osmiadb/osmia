@@ -92,7 +92,7 @@ func TestASettlementChecksItsPartsAndItsReceiptAtTheCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	scheduled := receiptIn(t, l, "EMIT INTO s (type, payload) VALUES ('e', X'') VISIBLE AFTER INTERVAL '1 hour' RETURNING _receipt").AsString()
+	scheduled := receiptIn(t, l, "EMIT INTO s (type, payload) VALUES ('e', X'') VISIBLE AFTER 1h RETURNING _receipt").AsString()
 	other, err := tkString(l, "other")
 	if err != nil {
 		t.Fatal(err)
@@ -171,7 +171,7 @@ func TestExplainOfASettlement(t *testing.T) {
 	l, _, _ := settleEnv(t)
 	for _, st := range []Step{
 		step("EXPLAIN ACK ON w 'not a receipt'"),
-		step("EXPLAIN NAK ON w NULL DELAY INTERVAL '25 hours' REASON 'r'"),
+		step("EXPLAIN NAK ON w NULL DELAY 25h REASON 'r'"),
 		step("EXPLAIN TERM ON w $p1 REASON NULL", types.StringValue("r")),
 		step("EXPLAIN DEFER ON w 'r' DELAY NULL"),
 	} {
@@ -187,7 +187,7 @@ func TestExplainOfASettlement(t *testing.T) {
 func TestATransactionNamesAReceiptOnce(t *testing.T) {
 	l, w, _ := settleEnv(t)
 	r := deliveryReceipt(t, w, tenant.Key{})
-	scheduled := receiptIn(t, l, "EMIT INTO s (type, payload) VALUES ('e', X'') VISIBLE AFTER INTERVAL '1 hour' RETURNING _receipt").AsString()
+	scheduled := receiptIn(t, l, "EMIT INTO s (type, payload) VALUES ('e', X'') VISIBLE AFTER 1h RETURNING _receipt").AsString()
 	for _, c := range []struct {
 		name string
 		b    Batch

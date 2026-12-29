@@ -50,7 +50,7 @@ func newCrossFenceEnv(t *testing.T) *crossFenceEnv {
 		e.execTenant(tn,
 			step("INSERT INTO items (id, v) VALUES ($p1, $p2), ($p3, $p2)", types.Int64Value(10*n), types.Int64Value(n), types.Int64Value(10*n+1)),
 			step("EMIT INTO tev (n) VALUES ($p1)", types.Int64Value(n)),
-			step("EMIT INTO tev (n) VALUES ($p1) VISIBLE AFTER INTERVAL '1 hour'", types.Int64Value(-n)))
+			step("EMIT INTO tev (n) VALUES ($p1) VISIBLE AFTER 1h", types.Int64Value(-n)))
 		if tn != e.fenced {
 			e.live = append(e.live, tn)
 		}

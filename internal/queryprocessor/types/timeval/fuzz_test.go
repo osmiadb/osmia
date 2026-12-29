@@ -83,8 +83,8 @@ func FuzzParseDate(f *testing.F) {
 // the text of each interval that it reads names the same interval.
 func FuzzParseInterval(f *testing.F) {
 	for _, s := range []string{
-		"30 minutes", "-1 day", "1 day 2 hours 30 seconds", "1.5 seconds", "-1 hour -30 minutes",
-		"0.0000000003125 days", "3652500 days", "9223372036854775807 microseconds", "0.0000005 seconds", "",
+		"30m", "-1d", "1d2h30s", "1.5s", "-1h30m",
+		"0.0000000003125d", "3652500d", "9223372036854775807us", "0.0000005s", "",
 	} {
 		f.Add(s)
 	}

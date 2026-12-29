@@ -18,7 +18,7 @@ func TestControlAuthOrderBeforeLookupAndDiskFull(t *testing.T) {
 		step("CREATE STREAM ts (tn tk_s, id INT64) TENANT KEY (tn)"),
 		step("CREATE CONSUMER c ON s"),
 		step("CREATE QUEUE q (id INT64)"),
-		step("CREATE SCHEDULE sc WITH (cron = '0 * * * *')"),
+		step("CREATE SCHEDULE sc SET cron = '0 * * * *'"),
 		step("CREATE ROLE r_none"),
 		step("CREATE ROLE r_pause"),
 		step("GRANT PAUSE ON CONSUMER public.c TO r_pause"),

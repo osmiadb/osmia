@@ -96,7 +96,7 @@ func TestPauseRaceRejectsInFlightDataShardCommits(t *testing.T) {
 		var full atomic.Bool
 		l, hookAdj := startWithDiskFull(t, &full, true)
 		coord := NewJobCoordinator(l)
-		batch(t, l, step("CREATE TABLE ttl_race (id INT64, exp TIMESTAMP, PRIMARY KEY (id), TTL (exp))"))
+		batch(t, l, step("CREATE TABLE ttl_race (id INT64, exp TIMESTAMP, PRIMARY KEY (id)) SET ttl = exp"))
 		if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
 			step("INSERT INTO ttl_race (id, exp) VALUES (1, TIMESTAMP '1999-01-01T00:00:00Z')"),
 		}, nil, nil); err != nil {
@@ -589,7 +589,7 @@ func TestSnapshotGuardCatchesPauseAfterPrecheck(t *testing.T) {
 		var full atomic.Bool
 		l, hookAdj := startWithDiskFull(t, &full, true)
 		coord := NewJobCoordinator(l)
-		batch(t, l, step("CREATE TABLE ttl_snap (id INT64, exp TIMESTAMP, PRIMARY KEY (id), TTL (exp))"))
+		batch(t, l, step("CREATE TABLE ttl_snap (id INT64, exp TIMESTAMP, PRIMARY KEY (id)) SET ttl = exp"))
 		if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
 			step("INSERT INTO ttl_snap (id, exp) VALUES (1, TIMESTAMP '1999-01-01T00:00:00Z')"),
 		}, nil, nil); err != nil {

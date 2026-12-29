@@ -233,7 +233,7 @@ func cacheCases() []cacheCase {
 		s("CANCEL ON ev NAMED 'no event'"),
 		s("ACK ON w $p1", receipt),
 		s("NAK ON w $p1", receipt),
-		s("DEFER ON w $p1 DELAY INTERVAL '5 seconds'", receipt),
+		s("DEFER ON w $p1 DELAY 5s", receipt),
 		s("TERM ON w $p1", receipt),
 		s("REDRIVE FROM dead_letters(w) WHERE n = 1 LIMIT 1"),
 		s("INSERT INTO dead_letters(w) (n) VALUES (3) RETURNING tn, n"),
@@ -281,7 +281,7 @@ func setUpCacheObjects(t *testing.T, l *Processor) (a, b, seven, bad tenant.Key)
 			step("INSERT INTO items (id, v) VALUES (1, $p1), (2, $p2), (3, $p3)", types.Int64Value(n), types.Int64Value(n+1), types.Int64Value(n+2)),
 			step("INSERT INTO orgs (id, name) VALUES (1, $p1)", types.StringValue(fmt.Sprintf("org of %d", n))),
 			step("INSERT INTO custs (id, org_id) VALUES (1, 1), (2, 1)"),
-			step("EMIT INTO ev (n) VALUES ($p1) VISIBLE AFTER INTERVAL '1 hour'", types.Int64Value(n)),
+			step("EMIT INTO ev (n) VALUES ($p1) VISIBLE AFTER 1h", types.Int64Value(n)),
 		}, nil, nil); err != nil {
 			t.Fatal(err)
 		}

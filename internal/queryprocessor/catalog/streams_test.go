@@ -56,8 +56,8 @@ var invalidStreams = []struct {
 	{"no object ID", func(s *Stream) { s.ID = 0 }},
 	{"no on_full", func(s *Stream) { s.OnFull = 0 }},
 	{"a max_age under one second", func(s *Stream) { s.MaxAge = opt.Some[ids.DurationMicros](StreamMaxAgeMinMicros - 1) }},
-	{"a max_size under 1 MiB", func(s *Stream) { s.MaxSize = opt.Some[uint64](StreamMaxSizeMinBytes - 1) }},
-	{"a max_size_per_tenant of 0", func(s *Stream) { s.MaxSizePerTenant = opt.Some[uint64](0) }},
+	{"a max_bytes under 1 MiB", func(s *Stream) { s.MaxSize = opt.Some[uint64](StreamMaxSizeMinBytes - 1) }},
+	{"a max_bytes_per_tenant of 0", func(s *Stream) { s.MaxSizePerTenant = opt.Some[uint64](0) }},
 }
 
 func TestTheCatalogRefusesAStreamThatABuildCannotUse(t *testing.T) {
@@ -88,8 +88,8 @@ func TestTheCatalogRefusesAStreamThatABuildCannotUse(t *testing.T) {
 		change func(*internalv1.StreamDescriptor)
 	}{
 		{"a max_age with no max_age", func(m *internalv1.StreamDescriptor) { m.MaxAgeMicros = StreamMaxAgeMinMicros }},
-		{"a max_size with no max_size", func(m *internalv1.StreamDescriptor) { m.MaxSizeBytes = StreamMaxSizeMinBytes }},
-		{"a max_size_per_tenant with no max_size_per_tenant", func(m *internalv1.StreamDescriptor) { m.MaxSizePerTenantBytes = 1 << 30 }},
+		{"a max_bytes with no max_bytes", func(m *internalv1.StreamDescriptor) { m.MaxSizeBytes = StreamMaxSizeMinBytes }},
+		{"a max_bytes_per_tenant with no max_bytes_per_tenant", func(m *internalv1.StreamDescriptor) { m.MaxSizePerTenantBytes = 1 << 30 }},
 	} {
 		msg, err := streamMessage(NewStream(5))
 		if err != nil {

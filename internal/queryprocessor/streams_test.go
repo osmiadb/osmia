@@ -292,7 +292,7 @@ func TestPurgeTenantDeletesTheEventsOfAStreamCreatedAfterItsSnapshot(t *testing.
 func TestAnEmitCommitsAfterAnotherChangeOfTheCatalog(t *testing.T) {
 	e := newEnv(t, true)
 	l := e.start(t, &fixedClock{t0})
-	if _, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("CREATE STREAM s (type Nullable(STRING), payload Nullable(BYTES)) WITH (max_size = '1 MiB')")}, nil, nil); err != nil {
+	if _, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("CREATE STREAM s (type Nullable(STRING), payload Nullable(BYTES)) SET max_bytes = 1MiB")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	tx := begin(t, l)

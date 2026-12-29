@@ -150,8 +150,8 @@ func TestAGroupOfComputedKeysAndArgumentsGivesTheResultOfTheKVStore(t *testing.T
 	}{
 		{"SELECT date_trunc('hour', ts, 'UTC') AS h, count(*) AS c, max(f) AS s FROM t WHERE a > 0 AND a < 500 GROUP BY h", true},
 		{"SELECT date_trunc('day', ts, 'Asia/Tokyo') AS d, sum(a + b) AS s, min(a - b) AS lo, max(a * b) AS hi FROM t WHERE a BETWEEN -900 AND 900 AND b < 1001 GROUP BY d", true},
-		{"SELECT time_bucket(INTERVAL '90 minutes', ts) AS w, count(*) AS c, max(f * 2.0) AS m, min(f - 1.5) AS n FROM t GROUP BY w", true},
-		{"SELECT time_bucket(INTERVAL '1 hour', ts, TIMESTAMP '2026-01-01T00:20:00Z') AS w, sum(b - 1) AS s FROM t WHERE b < 1001 GROUP BY w", true},
+		{"SELECT time_bucket(1h30m, ts) AS w, count(*) AS c, max(f * 2.0) AS m, min(f - 1.5) AS n FROM t GROUP BY w", true},
+		{"SELECT time_bucket(1h, ts, TIMESTAMP '2026-01-01T00:20:00Z') AS w, sum(b - 1) AS s FROM t WHERE b < 1001 GROUP BY w", true},
 		{"SELECT sum(a * b) AS s FROM t", true},
 		{"SELECT sum(a * b) AS s FROM t WHERE b < 1001 AND a < 1001", true},
 		{"SELECT sum(a + b) FILTER (WHERE b < 1001) AS s, count(*) FILTER (WHERE a IS NULL) AS n FROM t WHERE a < 1001", true},

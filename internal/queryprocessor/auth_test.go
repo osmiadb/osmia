@@ -28,7 +28,7 @@ func mintNamedToken(t *testing.T, l *Processor, role string, name string, seed b
 	buf[0] = seed
 	raw = "osmia_tok_" + base64.RawURLEncoding.EncodeToString(buf[:])
 	sum := sha256.Sum256([]byte(raw))
-	batch(t, l, step("CREATE TOKEN "+name+" WITH (role = '"+role+"', sha256 = '"+hex.EncodeToString(sum[:])+"')"))
+	batch(t, l, step("CREATE TOKEN "+name+" SET role = '"+role+"', sha256 = '"+hex.EncodeToString(sum[:])+"'"))
 	s, err := l.confirmedSnapshot(t.Context(), 0)
 	if err != nil {
 		t.Fatal(err)

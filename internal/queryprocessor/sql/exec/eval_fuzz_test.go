@@ -67,8 +67,8 @@ func newEvalFuzzFixture(t testing.TB) (*catalog.Table, *pageTestTxn) {
 	ts2, _ := timeval.ParseTimestamp("2026-03-08T01:30:00-05:00")
 	dt1, _ := timeval.ParseDate("2026-01-15")
 	dt2, _ := timeval.ParseDate("2000-02-29")
-	iv1, _ := timeval.ParseInterval("1 day 2 hours")
-	iv2, _ := timeval.ParseInterval("-30 seconds")
+	iv1, _ := timeval.ParseUnitInterval("1d2h")
+	iv2, _ := timeval.ParseUnitInterval("-30s")
 	j1 := typestest.JSON(`{"a":1,"b":"ok","c":[true,null,2.5]}`)
 	j2 := typestest.JSON(`{"a":1.0,"d":{"k":"v"}}`)
 	m1, _ := types.MapValue([]types.Value{types.StringValue("k"), types.StringValue("z")}, []types.Value{types.Int64Value(1), types.Int64Value(-2)})
@@ -189,7 +189,7 @@ func fuzzWireValue(data []byte, t types.Type) *osmiav1.Value {
 			Day:   int32(buf[3]),
 		}}}
 	case types.Interval:
-		if iv, err := timeval.ParseInterval(string(data)); err == nil {
+		if iv, err := timeval.ParseUnitInterval(string(data)); err == nil {
 			micros := iv.Micros()
 			return &osmiav1.Value{Kind: &osmiav1.Value_IntervalValue{IntervalValue: &durationpb.Duration{
 				Seconds: micros / 1e6,
@@ -395,7 +395,7 @@ func evalFuzzTemplates() []evalFuzzTemplate {
 			seed: []byte("UTC"),
 		},
 		{
-			sql:  "SELECT add_months(d, $p1), time_bucket(INTERVAL '1 hour', ts, ts), span / $p1, ts + span FROM t ORDER BY id",
+			sql:  "SELECT add_months(d, $p1), time_bucket(1h, ts, ts), span / $p1, ts + span FROM t ORDER BY id",
 			seed: []byte{2, 0, 0, 0, 0, 0, 0, 0},
 		},
 		{

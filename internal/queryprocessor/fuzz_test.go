@@ -145,13 +145,13 @@ func newFuzzHarness(tb testing.TB, clk clock.Clock, ex *background.Executor) *fu
 			"('t1', 2, 'c2', 20, '{\"a\":2,\"nested\":{\"flag\":true}}', ARRAY['y','z'], STRUCT('Osaka', NULL), MAP[], NULL), " +
 			"('t1', 5, 'c5', 10, '{\"a\":5,\"b\":\"bye\"}', ARRAY['x'], STRUCT('Tokyo', 2), MAP['k' => 'w'], 1)"),
 		step("INSERT INTO ledger (tn, id, amt, ratio, span, org_id) VALUES " +
-			"('t1', 1, -12.50, -0.0e0, INTERVAL '-1 hour', 1), " +
-			"('t1', 2, 0.00, 0.0e0, INTERVAL '0 seconds', NULL), " +
-			"('t1', 3, 12.50, 1.5e0, INTERVAL '30 minutes', 1)"),
+			"('t1', 1, -12.50, -0.0e0, -1h, 1), " +
+			"('t1', 2, 0.00, 0.0e0, 0s, NULL), " +
+			"('t1', 3, 12.50, 1.5e0, 30m, 1)"),
 		step("EMIT INTO alerts (type, payload) VALUES ('a1', X'01')"),
 		step("EMIT INTO alerts (type, payload) VALUES ('a2', X'02')"),
-		step("EMIT INTO alerts (type, payload) VALUES ('sched1', X'03') VISIBLE AFTER INTERVAL '1 hour'"),
-		step("EMIT INTO alerts (type, payload) VALUES ('sched2', X'04') VISIBLE AFTER INTERVAL '2 hours'"),
+		step("EMIT INTO alerts (type, payload) VALUES ('sched1', X'03') VISIBLE AFTER 1h"),
+		step("EMIT INTO alerts (type, payload) VALUES ('sched2', X'04') VISIBLE AFTER 2h"),
 	}, nil, nil); err != nil {
 		h.close(tb)
 		tb.Fatalf("seed t1 data failed: %v", err)
@@ -162,7 +162,7 @@ func newFuzzHarness(tb testing.TB, clk clock.Clock, ex *background.Executor) *fu
 		step("INSERT INTO items (tn, id, code, score, doc, tags, meta, attrs, org_id) VALUES " +
 			"('t2', 10, 'c10', 30, '{\"a\":3}', ARRAY['z'], STRUCT('Kyoto', 3), MAP['role' => 'admin'], 2)"),
 		step("INSERT INTO ledger (tn, id, amt, ratio, span, org_id) VALUES " +
-			"('t2', 10, 42.00, 2.5e0, INTERVAL '10 minutes', 2)"),
+			"('t2', 10, 42.00, 2.5e0, 10m, 2)"),
 		step("EMIT INTO alerts (type, payload) VALUES ('b1', X'10')"),
 	}, nil, nil); err != nil {
 		h.close(tb)
@@ -787,7 +787,7 @@ func FuzzExecuteAndQuerySQL(f *testing.F) {
 		// DML and DDL: INSERT, UPSERT (ON CONFLICT), UPDATE, DELETE, EMIT, ALTER TABLE, TRUNCATE, PURGE.
 		{"INSERT INTO items (tn, id, code, score, doc, tags, meta, attrs, org_id) VALUES ('t1', 3, 'c3', 50, '{}', ARRAY['a'], STRUCT('Nagoya', 2), MAP['m' => 'n'], 1) RETURNING id, city", "t1", nil, 0, ""},
 		{"INSERT INTO items (tn, id, code, score, doc, tags, meta, attrs, org_id) VALUES ('t1', 1, 'c1', 99, '{}', ARRAY[], STRUCT('Sapporo', NULL), MAP[], NULL) ON CONFLICT (id) DO UPDATE SET score = excluded.score", "t1", nil, 0, ""},
-		{"INSERT INTO ledger (tn, id, amt, ratio, span, org_id) VALUES ('t1', 1, 99.95, -0.0e0, INTERVAL '5 minutes', 1) ON CONFLICT (id) DO UPDATE SET amt = excluded.amt, ratio = excluded.ratio RETURNING id, amt, org.name", "t1", nil, 0, ""},
+		{"INSERT INTO ledger (tn, id, amt, ratio, span, org_id) VALUES ('t1', 1, 99.95, -0.0e0, 5m, 1) ON CONFLICT (id) DO UPDATE SET amt = excluded.amt, ratio = excluded.ratio RETURNING id, amt, org.name", "t1", nil, 0, ""},
 		{"UPDATE items SET score = score + 1, meta = STRUCT('Kobe', 5) WHERE id = 1 RETURNING id, city", "t1", nil, 0, ""},
 		{"DELETE FROM items WHERE id = 2 RETURNING id", "t1", nil, 0, ""},
 		{"ALTER TABLE shared_kv ADD COLUMN extra Nullable(STRING)", "", nil, 0, ""},
@@ -1189,7 +1189,7 @@ func newCowMultiFuzzBase(tb testing.TB) *cowMultiFuzzBase {
 		step("INSERT INTO f_orgs (id, name, tier) VALUES (1, 'alpha', 1), (2, 'beta', 2)"),
 		step("INSERT INTO f_items (id, code, score, amt, city, tags, org_id) VALUES (1, 'c1', 10, 1.50, 'Tokyo', ARRAY['x','y'], 1), (2, 'c2', 20, -0.50, 'Osaka', ARRAY['y'], 2), (3, NULL, NULL, NULL, NULL, ARRAY[], NULL)"),
 		step("EMIT INTO f_stream (type, payload) VALUES ('s_now', X'01')"),
-		step("EMIT INTO f_stream (type, payload) VALUES ('s_sched', X'02') VISIBLE AFTER INTERVAL '1 hour' NAMED 'f_sh_1'"),
+		step("EMIT INTO f_stream (type, payload) VALUES ('s_sched', X'02') VISIBLE AFTER 1h NAMED 'f_sh_1'"),
 	); err != nil {
 		tb.Fatalf("seed cow multi shared data: %v", err)
 	}
@@ -1591,12 +1591,12 @@ func FuzzMultiShardStatefulSQL(f *testing.F) {
 				nm := fmt.Sprintf("fn_%d", arg%4)
 				if arg&1 == 0 {
 					_ = cluster.execShared(t,
-						step(fmt.Sprintf("EMIT INTO f_stream (type, payload) VALUES ('e_%d', X'aa') VISIBLE AFTER INTERVAL '1 hour' NAMED '%s' ON CONFLICT IGNORE", arg, nm)),
+						step(fmt.Sprintf("EMIT INTO f_stream (type, payload) VALUES ('e_%d', X'aa') VISIBLE AFTER 1h NAMED '%s' ON CONFLICT IGNORE", arg, nm)),
 						step(fmt.Sprintf("CANCEL ON f_stream NAMED '%s'", nm)),
 					)
 				} else {
 					_ = cluster.execTenant(t, tn,
-						step(fmt.Sprintf("EMIT INTO f_tn_stream (type, payload) VALUES ('te_%d', X'bb') VISIBLE AFTER INTERVAL '1 hour' NAMED '%s' ON CONFLICT IGNORE", arg, nm)),
+						step(fmt.Sprintf("EMIT INTO f_tn_stream (type, payload) VALUES ('te_%d', X'bb') VISIBLE AFTER 1h NAMED '%s' ON CONFLICT IGNORE", arg, nm)),
 					)
 				}
 			case 6: // PURGE TENANT.

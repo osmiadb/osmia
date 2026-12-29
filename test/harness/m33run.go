@@ -68,9 +68,10 @@ func (life serverLife) isCleanLife() bool {
 func (l *serverLives) newScriptServer(lifeIdx int, p *serverProcess) scriptServer {
 	return scriptServer{
 		dir: l.dir, addr: p.addr, auth: l.auth, layout: l.layout, ctl: p.control, rec: l.rec, worker: l.driver() + 1, scenes: l.scenes,
-		kill:    func() error { return l.killProcess(lifeIdx, p) },
-		jumped:  func() { l.driveJumps++ },
-		violate: func(v history.Violation) { l.driveViolations = append(l.driveViolations, v) },
+		kill:     func() error { return l.killProcess(lifeIdx, p) },
+		jumped:   func() { l.driveJumps++ },
+		setClock: func(at time.Time) (controlResponse, error) { return l.setOsClock(lifeIdx, p.control, at) },
+		violate:  func(v history.Violation) { l.driveViolations = append(l.driveViolations, v) },
 		lightOps: func(ctx context.Context) error {
 			if len(l.run.defects) != 0 || l.run.authSeed.IsSome() || p.addr == "" || l.lifeKilled.Load() || p.hasExited() {
 				return nil

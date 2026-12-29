@@ -560,9 +560,9 @@ func (e *consumerEnv) checkConsumer(t *testing.T, c Consumer) *consumerState {
 			b := ts.bandOf[id]
 			counts[b].Add(f.State, 1)
 			note(id, b, f.Event, f.Place, f.FromRedrive)
-			var wantAckWait ids.DurationMicros
+			var wantAckWait opt.Val[ids.DurationMicros]
 			if f.Delivering() {
-				wantAckWait = f.AckWaitMicros
+				wantAckWait = opt.Some(f.AckWaitMicros)
 			}
 			if ref, ok := ts.states[id]; !ok || ref.state != f.State || ids.EpochMicros(ref.due) != f.DueAt || ids.StreamSeq(ref.seq) != f.Event.Seq || ref.ref != (consumerkey.ConsumerUnsettled{EventID: id, Pos: f.Event.Pos, Place: f.Place, AckWaitMicros: wantAckWait}) {
 				t.Fatalf("consumer %d: an event in process %+v has the key by state %+v", c.ID, f, ref)

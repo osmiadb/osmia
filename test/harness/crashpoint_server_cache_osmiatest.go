@@ -26,6 +26,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/node"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // probeMemoKey identifies a distinct node recovery topology for the full
@@ -176,7 +177,7 @@ func (sc *serverScenario) evalHist(b int, lsns crashLSNs) ([]history.Violation, 
 			entry.err = fmt.Errorf("read the history: %w", err)
 			return
 		}
-		tc, err := check.CheckRunTransactions(ops, globalCommits, shardOf, localOf, consumes, windows, sqlmodel.DefaultTenantLayout())
+		tc, err := check.CheckRunTransactions(ops, globalCommits, shardOf, localOf, consumes, windows, sqlmodel.DefaultTenantLayout(), opt.None[int]())
 		if err != nil {
 			entry.err = fmt.Errorf("check the history: %w", err)
 			return

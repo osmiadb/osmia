@@ -354,6 +354,10 @@ type Checker struct {
 	// oneTenant holds the names of the Consumers and the Queues that a stream
 	// of Consume of one tenant (SubscribeInit.tenant) took a delivery of.
 	oneTenant map[string]bool
+	// life tracks the highest server life observed across committed entries
+	// with an associated operation, so autonomous entries reuse it when
+	// gating per-life WallClockMovedFromLife checks.
+	life int
 }
 
 // dlqCount is the REDRIVE or the delete from a DLQ what, statement step of
@@ -1327,11 +1331,18 @@ func (cc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 	// fromDLQ holds the events of each tenant that left the DLQ in the
 	// entry: back to waiting, or out of the state, other than by a range.
 	fromDLQ := map[cgroup][]cval{}
+	entryLife := cc.life
+	if i >= 0 && i < len(env.History.Ops) && env.History.Ops[i].Request != nil {
+		entryLife = env.History.Ops[i].Request.Life
+		if entryLife > cc.life {
+			cc.life = entryLife
+		}
+	}
 	for _, ev := range slices.SortedFunc(maps.Keys(before), compareCEvents) {
 		g := groupOf[ev]
 		b, a := before[ev], s.StateOf(g, ev.id)
 		cc.checkSeekPlace(env, lsn, g, ev, b, a, ranged[ev])
-		cc.consumerMove(env, lsn, i, shard, g, ev, b, a, ranged[ev], dlqBefore, acts, stmts, ids.EpochMicros(now))
+		cc.consumerMove(env, lsn, i, entryLife, shard, g, ev, b, a, ranged[ev], dlqBefore, acts, stmts, ids.EpochMicros(now))
 		switch {
 		case b.kind == ckPending && a.kind == ckInflight, b.kind == ckOther && a.kind == ckInflight:
 			place := queuePlace{pos: consumerkey.VisibleQueuePos(a.val.event), id: ev.id}
@@ -1509,7 +1520,7 @@ func (cc *Checker) leftLegally(env Env, lsn logentry.LSN, ev cevent, ranged bool
 // batch has the settlements acts, at the leader time now. held is the bytes
 // that the limits of the DLQs count before the entry, with the events that
 // left delivery for the DLQ or out of the state in the entry.
-func (cc *Checker) consumerMove(env Env, lsn logentry.LSN, i int, shard ids.ShardID, g cgroup, ev cevent, b, a cstate, ranged bool, held dlqHeld, acts []settleAct, stmts entryDLQStmts, now ids.EpochMicros) {
+func (cc *Checker) consumerMove(env Env, lsn logentry.LSN, i, life int, shard ids.ShardID, g cgroup, ev cevent, b, a cstate, ranged bool, held dlqHeld, acts []settleAct, stmts entryDLQStmts, now ids.EpochMicros) {
 	name, tag := cc.consumerName(ev.consumer), eventTagOf(env.Streams, ev.id)
 	redrive := b.kind == ckDLQ && a.kind == ckPending && has(stmts.redrives, g)
 	giveBack := b.kind == ckInflight && b.val.inflight.Delivering() && a.kind == ckPending && !ranged
@@ -1577,7 +1588,7 @@ func (cc *Checker) consumerMove(env Env, lsn logentry.LSN, i int, shard ids.Shar
 	switch b.kind {
 	case ckInflight:
 		f := b.val.inflight
-		duePassed := env.WallClockMoved || f.DueAt <= now
+		duePassed := f.DueAt <= now || (env.wallClockMovedAt(life) && f.Delivering())
 		var wanted []string
 		switch {
 		case a.kind == ckOther && cc.leftLegally(env, lsn, ev, ranged), a.kind == ckPending && ranged:

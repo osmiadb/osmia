@@ -582,7 +582,7 @@ func verifyJobScenarioRun(
 	if err != nil {
 		return keepErr(err)
 	}
-	txc, err := check.CheckRunTransactions(ops, globalCommits, shardOf, localOf, env.consumes, env.opRec.diskSpaceWindows(), env.layout)
+	txc, err := check.CheckRunTransactions(ops, globalCommits, shardOf, localOf, env.consumes, env.opRec.diskSpaceWindows(), env.layout, opt.None[int]())
 	if err != nil {
 		return keepErr(err)
 	}

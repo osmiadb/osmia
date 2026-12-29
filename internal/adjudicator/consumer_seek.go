@@ -178,11 +178,7 @@ func (s *consumerSeeker) forget(c *runConsumer, t *runCTenant) kvstage.Step[stru
 	}
 	part := string(t.part)
 	c.changes.forgotten[part], c.delivery.skips[part], c.changes.touched[part], c.delivery.notify = true, nil, true, true
-	c.changes.timers = slices.DeleteFunc(c.changes.timers, func(op timerOp) bool {
-		p, okP := op.timerPart()
-		b, okB := op.timerBand()
-		return okP && okB && p == part && b == consumerkey.BandInStream
-	})
+	c.changes.timers = append(c.changes.timers, timerRemoveTenant{part: part, band: opt.Some(consumerkey.BandInStream)})
 	return kvstage.Ready(struct{}{})
 }
 

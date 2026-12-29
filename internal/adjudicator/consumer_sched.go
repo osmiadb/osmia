@@ -625,11 +625,12 @@ func (cs *consumers) removeTimer(s *consumerSched, id [16]byte) {
 	s.expired = slices.DeleteFunc(s.expired, func(x *timer) bool { return x == t })
 }
 
-// removeTenantTimers lets go of the timers of the tenant part of s, of the
-// band in the Stream alone when inStream is true.
-func (cs *consumers) removeTenantTimers(s *consumerSched, part string, inStream bool) {
+// removeTenantTimers lets go of the timers of the tenant part of s, limited
+// to band when it holds a value.
+func (cs *consumers) removeTenantTimers(s *consumerSched, part string, band opt.Val[consumerkey.ConsumerBand]) {
+	wantBand, filterBand := band.Get()
 	for _, id := range slices.SortedFunc(maps.Keys(s.timers), func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) }) {
-		if t := s.timers[id]; t.part == part && (!inStream || t.band == consumerkey.BandInStream) {
+		if t := s.timers[id]; t.part == part && (!filterBand || t.band == wantBand) {
 			cs.removeTimer(s, id)
 		}
 	}
@@ -719,9 +720,13 @@ func (r *consumerDecider) walkConsumer(c *runConsumer) kvstage.Step[struct{}] {
 					if err != nil {
 						return kvstage.Fault[struct{}](fmt.Errorf("consumer %d: %w", c.id, err))
 					}
-					d, ok := u.AckWaitMicros.Duration()
-					if !ok || d < 0 {
-						return kvstage.Fault[struct{}](fmt.Errorf("consumer %d has a delivery with invalid ack_wait %d", c.id, u.AckWaitMicros))
+					ackWait, hasAckWait := u.AckWaitMicros.Get()
+					if !hasAckWait {
+						return kvstage.Fault[struct{}](fmt.Errorf("consumer %d has a delivery with no ack_wait", c.id))
+					}
+					d, ok := ackWait.Duration()
+					if !ok || d <= 0 {
+						return kvstage.Fault[struct{}](fmt.Errorf("consumer %d has a delivery with invalid ack_wait %d", c.id, ackWait))
 					}
 					due := r.mono.Add(d)
 					r.leaveMono(due)
@@ -781,7 +786,7 @@ func (c *streamCache) applyConsumers(r *runCoord) {
 		}
 		if w := rc.delivery.walk; w != nil {
 			for _, obs := range w.tenants {
-				cs.removeTenantTimers(s, obs.part, false)
+				cs.removeTenantTimers(s, obs.part, opt.None[consumerkey.ConsumerBand]())
 				for _, t := range obs.timers {
 					cs.addTimer(s, t)
 				}
@@ -796,7 +801,6 @@ func (c *streamCache) applyConsumers(r *runCoord) {
 			cs.fit(s)
 		}
 		for _, part := range slices.Sorted(maps.Keys(rc.changes.truncated)) {
-			cs.removeTenantTimers(s, part, false)
 			if st := cs.member(s, part, false); st != nil {
 				st.lag = false
 				cs.leave(s, st)
@@ -804,7 +808,6 @@ func (c *streamCache) applyConsumers(r *runCoord) {
 			cs.truncateCursor(s, part)
 		}
 		for _, part := range slices.Sorted(maps.Keys(rc.changes.forgotten)) {
-			cs.removeTenantTimers(s, part, true)
 			cs.truncateCursor(s, part)
 			cs.resetSkip(s, part, nil)
 		}

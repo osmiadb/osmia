@@ -187,7 +187,7 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 			stats := consumerkey.ConsumerTenantStats{InStream: consumerkey.ConsumerBandCounts{DeliveringCount: 1}}
 			store.data[string(stepMust(consumerkey.ConsumerTenantStatsKey(cid, tn)))] = consumerkey.EncodeConsumerTenantStats(stats)
 			dueKey := stepMust(consumerkey.ConsumerStateDueKey(cid, tn, consumerkey.BandInStream, consumerkey.StateDelivering, ids.EpochMicrosOf(t0.Add(time.Second)), ids.StreamSeq(i+1)))
-			store.data[string(dueKey)] = consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{EventID: stepEventID(byte(i + 1)), Pos: ids.StreamPos(i), AckWaitMicros: ids.DurationMicrosOf(time.Second)})
+			store.data[string(dueKey)] = consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{EventID: stepEventID(byte(i + 1)), Pos: ids.StreamPos(i), AckWaitMicros: opt.Some(ids.DurationMicrosOf(time.Second))})
 		}
 		c := newStepCache(set)
 		loads := newStreamLoads()
@@ -402,7 +402,7 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 		for i := range batchN {
 			id := stepEventID(byte(i + 1))
 			dueKey := stepMust(consumerkey.ConsumerStateDueKey(cid, tn, consumerkey.BandInStream, consumerkey.StateDelivering, due, ids.StreamSeq(i+1)))
-			store2.data[string(dueKey)] = consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{EventID: id, Pos: ids.StreamPos(i)})
+			store2.data[string(dueKey)] = consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{EventID: id, Pos: ids.StreamPos(i), AckWaitMicros: opt.Some(ids.DurationMicrosOf(time.Second))})
 			inf := consumerkey.ConsumerInflight{
 				Event: consumerkey.ConsumerEvent{StreamEventRef: streamkey.StreamEventRef{Pos: ids.StreamPos(i), Size: 4}, Seq: ids.StreamSeq(i + 1)},
 				State: consumerkey.StateDelivering, DueAt: due, DeliverCount: 1,
@@ -783,7 +783,7 @@ func TestDecodeFaultNeverMasksAsPreloadMiss(t *testing.T) {
 		for i := range 2 {
 			id := stepEventID(byte(i + 1))
 			dueKey := stepMust(consumerkey.ConsumerStateDueKey(cid, tn, consumerkey.BandInStream, consumerkey.StateDelivering, due, ids.StreamSeq(i+1)))
-			store.data[string(dueKey)] = consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{EventID: id, Pos: ids.StreamPos(i)})
+			store.data[string(dueKey)] = consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{EventID: id, Pos: ids.StreamPos(i), AckWaitMicros: opt.Some(ids.DurationMicrosOf(time.Second))})
 		}
 		store.data[string(stepMust(consumerkey.ConsumerActiveKey(cid, tn, consumerkey.BandInStream, stepEventID(1))))] = corrupt
 		c := newStepCache(set)

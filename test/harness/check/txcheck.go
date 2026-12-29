@@ -91,13 +91,13 @@ func CheckTransactions(ops []history.Op, commits []history.Commit) ([]history.Vi
 // Transactions runs the checks of CheckTransactions, and returns the
 // checker with what it read.
 func Transactions(ops []history.Op, commits []history.Commit) (*TxChecker, error) {
-	return CheckRunTransactions(ops, commits, nil, nil, nil, nil, sqlmodel.DefaultTenantLayout())
+	return CheckRunTransactions(ops, commits, nil, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int]())
 }
 
 // TransactionsOnShards runs the checks of CheckTransactions on the commits
 // of the shards of shardOf, and returns the checker with what it read.
 func TransactionsOnShards(ops []history.Op, commits []history.Commit, shardOf map[logentry.LSN]ids.ShardID) (*TxChecker, error) {
-	return CheckRunTransactions(ops, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout())
+	return CheckRunTransactions(ops, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int]())
 }
 
 // Violations returns the violations that the checks of c found.
@@ -135,14 +135,14 @@ func (c *TxChecker) Ops() []history.Op { return c.ops }
 //     Entry.TTLOrigin.
 //   - findings collects violations and scene counts across all checks.
 type TxChecker struct {
-	layout           sqlmodel.TenantLayout
-	ops              []history.Op
-	multiShard       bool
-	shardOf          map[logentry.LSN]ids.ShardID
-	consumes         []history.ConsumeRecord
-	windows          []history.DiskSpaceWindow
-	wallClockMoved   bool
-	authBootstrapped bool
+	layout                 sqlmodel.TenantLayout
+	ops                    []history.Op
+	multiShard             bool
+	shardOf                map[logentry.LSN]ids.ShardID
+	consumes               []history.ConsumeRecord
+	windows                []history.DiskSpaceWindow
+	wallClockMovedFromLife opt.Val[int]
+	authBootstrapped       bool
 
 	model     *txmodel.Model
 	ddl       ddlcheck.Checker
@@ -165,33 +165,28 @@ type TxChecker struct {
 // merged-to-shard-local LSN map localOf from BuildEpochCommits so RefLSN
 // lookups resolve against shard-local Global LSNs), with the record of the
 // Consumers consumes and life-scoped DiskSpaceWindow marks windows under
-// layout, and returns the checker.
-func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf map[logentry.LSN]ids.ShardID, localOf map[logentry.LSN]logentry.LSN, consumes []history.ConsumeRecord, windows []history.DiskSpaceWindow, layout sqlmodel.TenantLayout) (*TxChecker, error) {
-	return CheckRunTransactionsWithClock(ops, commits, shardOf, localOf, consumes, windows, layout, false)
-}
-
-// CheckRunTransactionsWithClock is CheckRunTransactions with wallClockMoved
-// reporting whether a life moved the wall clock alone without moving clock.Mono.
-func CheckRunTransactionsWithClock(ops []history.Op, commits []history.Commit, shardOf map[logentry.LSN]ids.ShardID, localOf map[logentry.LSN]logentry.LSN, consumes []history.ConsumeRecord, windows []history.DiskSpaceWindow, layout sqlmodel.TenantLayout, wallClockMoved bool) (*TxChecker, error) {
+// layout. wallClockMovedFromLife holds the earliest life index in which the
+// wall clock moved alone without moving clock.Mono.
+func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf map[logentry.LSN]ids.ShardID, localOf map[logentry.LSN]logentry.LSN, consumes []history.ConsumeRecord, windows []history.DiskSpaceWindow, layout sqlmodel.TenantLayout, wallClockMovedFromLife opt.Val[int]) (*TxChecker, error) {
 	c := &TxChecker{
-		layout:         layout,
-		ops:            ops,
-		multiShard:     shardOf != nil,
-		shardOf:        shardOf,
-		consumes:       consumes,
-		windows:        windows,
-		wallClockMoved: wallClockMoved,
-		model:          txmodel.NewModel(layout),
-		ddl:            ddlcheck.NewChecker(),
-		probes:         probecheck.NewChecker(len(ops)),
-		idem:           idempotency.NewTracker(len(ops)),
-		tables:         tablecheck.NewTracker(),
-		shared:         sharedcheck.NewTracker(),
-		streams:        streamcheck.NewChecker(),
-		consumers:      consumercheck.NewChecker(),
-		fences:         fencecheck.NewChecker(layout),
-		schedules:      schedulecheck.NewChecker(),
-		quiesce:        quiescecheck.NewChecker(consumes),
+		layout:                 layout,
+		ops:                    ops,
+		multiShard:             shardOf != nil,
+		shardOf:                shardOf,
+		consumes:               consumes,
+		windows:                windows,
+		wallClockMovedFromLife: wallClockMovedFromLife,
+		model:                  txmodel.NewModel(layout),
+		ddl:                    ddlcheck.NewChecker(),
+		probes:                 probecheck.NewChecker(len(ops)),
+		idem:                   idempotency.NewTracker(len(ops)),
+		tables:                 tablecheck.NewTracker(),
+		shared:                 sharedcheck.NewTracker(),
+		streams:                streamcheck.NewChecker(),
+		consumers:              consumercheck.NewChecker(),
+		fences:                 fencecheck.NewChecker(layout),
+		schedules:              schedulecheck.NewChecker(),
+		quiesce:                quiescecheck.NewChecker(consumes),
 	}
 	c.idem.Index().TenantLayout = layout
 	c.findings.EnsureScenes(SceneManagerAndReports, SceneEqualNumbers, SceneInteractiveSameSnapshotPagination, ScenePageStoppedWithNoRow)

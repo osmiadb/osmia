@@ -132,11 +132,14 @@ type scriptServer struct {
 	worker int
 	// kill ends the server process with SIGKILL. jumped counts a jump of
 	// the clock of the server that the drive made, as a clock fault of the
-	// run, and scenes holds the scenes that the drive counts. lightOps runs
+	// run, and setClock moves the OS clock through the harness helper so the
+	// life is recorded as having moved the wall clock alone before Set is
+	// sent. scenes holds the scenes that the drive counts. lightOps runs
 	// light stats/completed-event traffic, and probe runs the post-drain
 	// system.queries leak probe against the live server before a kill.
 	kill     func() error
 	jumped   func()
+	setClock func(time.Time) (controlResponse, error)
 	scenes   check.Scenes
 	lightOps func(context.Context) error
 	probe    func(context.Context) error
@@ -353,8 +356,21 @@ type serverLives struct {
 	// restart of the run found.
 	driveJumps      int
 	driveViolations []history.Violation
-	// wallClockMoved is true when any life moved W alone via OsClock Set.
-	wallClockMoved bool
+	// clockMu guards wallClockMovedFromLife, the earliest life index in
+	// which the harness called OsClock Set on the server process.
+	clockMu                sync.Mutex
+	wallClockMovedFromLife opt.Val[int]
+}
+
+// setOsClock records lifeIdx in wallClockMovedFromLife before sending
+// OsClock Set so a crash between Set and its reply is covered.
+func (l *serverLives) setOsClock(lifeIdx int, ctl *control, at time.Time) (controlResponse, error) {
+	l.clockMu.Lock()
+	if cur, ok := l.wallClockMovedFromLife.Get(); !ok || lifeIdx < cur {
+		l.wallClockMovedFromLife = opt.Some(lifeIdx)
+	}
+	l.clockMu.Unlock()
+	return ctl.do(controlRequest{Op: "clock", Name: testport.OsClock, Set: at.UTC().Format(time.RFC3339Nano)})
 }
 
 // life runs life i. It returns how the server ended, the trace of its
@@ -662,7 +678,10 @@ func (l *serverLives) load(ctx context.Context, lifeIdx int, p *serverProcess, l
 	}
 	var forward func()
 	if len(life.clock) > 0 {
-		c := &serverClock{control: p.control, jumps: life.clock}
+		c := &serverClock{
+			jumps:    life.clock,
+			setClock: func(at time.Time) (controlResponse, error) { return l.setOsClock(lifeIdx, p.control, at) },
+		}
 		l.rec.mu.Lock()
 		l.rec.at = c.at
 		l.rec.mu.Unlock()
@@ -679,7 +698,6 @@ func (l *serverLives) load(ctx context.Context, lifeIdx int, p *serverProcess, l
 			l.rec.at = nil
 			cerr := c.err
 			jumps = c.made
-			l.wallClockMoved = l.wallClockMoved || c.made > 0 || c.forwarded
 			l.rec.mu.Unlock()
 			// A jump fails when the server process ended before it, and the
 			// stop check reports a server that stopped.
@@ -896,7 +914,7 @@ func serverClockPlan(s Seed, plan workload.TxLoad) []workload.ClockJump {
 // control connection. Its fields are guarded by the mutex of the recorder
 // whose hook at runs it.
 type serverClock struct {
-	control *control
+	setClock func(time.Time) (controlResponse, error)
 	// jumps are the jumps that are not made yet, in order.
 	jumps []workload.ClockJump
 	// now is the time of the clock after the last jump, or zero before the
@@ -905,7 +923,6 @@ type serverClock struct {
 	// which the leader time does not go back.
 	now, high time.Time
 	made      int
-	forwarded bool
 	err       error
 }
 
@@ -923,7 +940,7 @@ func (c *serverClock) at(events int) {
 		if base.After(c.high) {
 			c.high = base
 		}
-		res, err := c.control.do(controlRequest{Op: "clock", Name: testport.OsClock, Set: base.Add(j.By).UTC().Format(time.RFC3339Nano)})
+		res, err := c.setClock(base.Add(j.By))
 		if err != nil {
 			c.err = fmt.Errorf("make the jump of the clock by %s after event %d: %w", j.By, j.At, err)
 			return
@@ -951,7 +968,7 @@ func (c *serverClock) forward(d time.Duration) {
 	if c.now.IsZero() {
 		base = clock.Real{}.Now()
 	}
-	res, err := c.control.do(controlRequest{Op: "clock", Name: testport.OsClock, Set: base.Add(d).UTC().Format(time.RFC3339Nano)})
+	res, err := c.setClock(base.Add(d))
 	if err != nil {
 		c.err = fmt.Errorf("move the clock forward by %s for the Consumers: %w", d, err)
 		return
@@ -961,7 +978,6 @@ func (c *serverClock) forward(d time.Duration) {
 		return
 	}
 	c.high = c.now
-	c.forwarded = true
 }
 
 // clockScenes returns the scenes of the jumps of the clock made: a jump

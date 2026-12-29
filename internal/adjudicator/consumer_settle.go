@@ -209,7 +209,7 @@ func (s *consumerSettler) settle(op commitrequest.ConsumerSettle) kvstage.Step[s
 			delay = backoff(c.def, f.DeliverCount, jitter)
 		}
 		f.State, f.DueAt = consumerkey.StateRetryWaiting, s.core.now.Add(delay)
-		if _, ab, ok := s.core.putActive(c, t, b, op.EventID, f, &old, activeTimerNone).Unwrap(); !ok {
+		if _, ab, ok := s.core.putActive(c, t, b, op.EventID, f, &old, activeTimerRemove).Unwrap(); !ok {
 			return ab.Into[struct{}]()
 		}
 		s.notifyWaiting(c, delay)
@@ -221,7 +221,7 @@ func (s *consumerSettler) settle(op commitrequest.ConsumerSettle) kvstage.Step[s
 		f.DeferCount++
 		delay, _ := op.Delay.Get()
 		f.State, f.DueAt = consumerkey.StateDeferred, s.core.now.Add(delay)
-		if _, ab, ok := s.core.putActive(c, t, b, op.EventID, f, &old, activeTimerNone).Unwrap(); !ok {
+		if _, ab, ok := s.core.putActive(c, t, b, op.EventID, f, &old, activeTimerRemove).Unwrap(); !ok {
 			return ab.Into[struct{}]()
 		}
 		s.notifyWaiting(c, delay)
@@ -333,7 +333,7 @@ func (s *consumerSettler) expireDeliveries(c *runConsumer, limit int) kvstage.St
 		}
 		old := f
 		f.State, f.DueAt = consumerkey.StateRetryWaiting, s.core.now.Add(backoff(c.def, f.DeliverCount, jitter))
-		if _, ab, ok := s.core.putActive(c, t, x.band, x.id, f, &old, activeTimerNone).Unwrap(); !ok {
+		if _, ab, ok := s.core.putActive(c, t, x.band, x.id, f, &old, activeTimerRemove).Unwrap(); !ok {
 			return ab.Into[struct{}]()
 		}
 		c.delivery.notify = true

@@ -430,13 +430,24 @@ func TestTheConsumerValuesKeepTheirFields(t *testing.T) {
 			}
 		}
 	}
-	u := consumerkey.ConsumerUnsettled{EventID: ident16(0xab), Pos: math.MaxUint64, Place: consumerkey.ConsumerQueuePos{QueuedAt: math.MinInt64, EnqueueSeq: 3}, AckWaitMicros: 30_000_000}
+	u := consumerkey.ConsumerUnsettled{EventID: ident16(0xab), Pos: math.MaxUint64, Place: consumerkey.ConsumerQueuePos{QueuedAt: math.MinInt64, EnqueueSeq: 3}, AckWaitMicros: opt.Some[ids.DurationMicros](30_000_000)}
 	if got, err := consumerkey.DecodeConsumerUnsettled(consumerkey.EncodeConsumerUnsettled(u)); err != nil || got != u {
-		t.Errorf("unsettled: %+v, %v, want %+v", got, err, u)
+		t.Errorf("unsettled with ack_wait: %+v, %v, want %+v", got, err, u)
 	}
-	neg := consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{EventID: ident16(0xab), AckWaitMicros: -1})
-	if _, err := consumerkey.DecodeConsumerUnsettled(neg); err == nil {
-		t.Errorf("DecodeConsumerUnsettled accepted negative ack_wait")
+	uNoAck := consumerkey.ConsumerUnsettled{EventID: ident16(0xcd), Pos: math.MaxUint64, Place: consumerkey.ConsumerQueuePos{QueuedAt: -1, EnqueueSeq: 2}}
+	if got, err := consumerkey.DecodeConsumerUnsettled(consumerkey.EncodeConsumerUnsettled(uNoAck)); err != nil || got != uNoAck {
+		t.Errorf("unsettled without ack_wait: %+v, %v, want %+v", got, err, uNoAck)
+	}
+	for name, bad := range map[string][]byte{
+		"zero ack_wait":            consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{EventID: ident16(0xab), AckWaitMicros: opt.Some[ids.DurationMicros](0)}),
+		"negative ack_wait":        consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{EventID: ident16(0xab), AckWaitMicros: opt.Some[ids.DurationMicros](-1)}),
+		"invalid ack_wait flag":    append(consumerkey.EncodeConsumerUnsettled(uNoAck)[:40], 2),
+		"absent flag with payload": append(bytes.Clone(consumerkey.EncodeConsumerUnsettled(uNoAck)), 0),
+		"present flag truncated":   consumerkey.EncodeConsumerUnsettled(u)[:45],
+	} {
+		if _, err := consumerkey.DecodeConsumerUnsettled(bad); err == nil {
+			t.Errorf("DecodeConsumerUnsettled accepted %s", name)
+		}
 	}
 	if got, err := consumerkey.DecodeConsumerTimeValue(consumerkey.EncodeConsumerTimeValue(math.MinInt64)); err != nil || got != math.MinInt64 {
 		t.Errorf("time: %d, %v", got, err)
@@ -745,7 +756,7 @@ func TestTheSizesOfTheValuesOfAConsumerAreTheLengthsOfTheirEncodings(t *testing.
 		name      string
 		size, got int
 	}{
-		{"ConsumerUnsettledValueSize", consumerkey.ConsumerUnsettledValueSize, len(consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{Pos: math.MaxUint64}))},
+		{"ConsumerUnsettledValueSize", consumerkey.ConsumerUnsettledValueSize, len(consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{Pos: math.MaxUint64, AckWaitMicros: opt.Some[ids.DurationMicros](math.MaxInt64)}))},
 		{"ConsumerShardMetaValueSize", consumerkey.ConsumerShardMetaValueSize, len(consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{}))},
 		{"ConsumerTenantStatsValueSize", consumerkey.ConsumerTenantStatsValueSize, len(consumerkey.EncodeConsumerTenantStats(consumerkey.ConsumerTenantStats{}))},
 		{"ConsumerTimeValueSize", consumerkey.ConsumerTimeValueSize, len(consumerkey.EncodeConsumerTimeValue(math.MaxInt64))},

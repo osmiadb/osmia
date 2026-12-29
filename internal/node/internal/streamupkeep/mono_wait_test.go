@@ -84,7 +84,7 @@ func waitElapsed(d time.Duration) {
 }
 
 func TestTransitionPassIgnoresWallStepBack(t *testing.T) {
-	t.Run("scheduled date and mono end wake within one minute after wall jumps back 1h", func(t *testing.T) {
+	t.Run("mono_only", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			clk := &wallShiftClock{}
 			ex := background.New(background.Options{Clock: clk})
@@ -96,7 +96,6 @@ func TestTransitionPassIgnoresWallStepBack(t *testing.T) {
 			var calls atomic.Int32
 			r, sh := newFreeTransitionRunner(t, clk, ex, func(_ context.Context, _ Shard, _ *statemachine.View, _ ids.EpochMicros, p *Pass) (bool, error) {
 				if calls.Add(1) == 1 {
-					p.Pend(ids.EpochMicrosOf(clk.Now().Add(10 * time.Second)))
 					p.PendMono(clk.MonoNow().Add(10 * time.Second))
 				}
 				return false, nil
@@ -111,12 +110,49 @@ func TestTransitionPassIgnoresWallStepBack(t *testing.T) {
 			if got := calls.Load(); got != 1 {
 				t.Fatalf("initial calls = %d, want 1", got)
 			}
-			// W jumps back by 1 hour while the pass waits for Next.After(10s).
+			// W jumps back by 1 hour while the pass waits for the 10s monotonic end.
 			clk.shiftWall(-time.Hour)
 			waitElapsed(10 * time.Second)
 			synctest.Wait()
 			if got := calls.Load(); got < 2 {
 				t.Fatalf("after 10s elapsed with W 1h behind, calls = %d, want >= 2 (shard %q)", got, sh.ID)
+			}
+		})
+	})
+
+	t.Run("date_only", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clk := &wallShiftClock{}
+			ex := background.New(background.Options{Clock: clk})
+			t.Cleanup(func() {
+				if err := ex.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			var calls atomic.Int32
+			r, sh := newFreeTransitionRunner(t, clk, ex, func(_ context.Context, _ Shard, _ *statemachine.View, _ ids.EpochMicros, p *Pass) (bool, error) {
+				if calls.Add(1) == 1 {
+					p.Pend(ids.EpochMicrosOf(clk.Now().Add(10 * time.Second)))
+				}
+				return false, nil
+			})
+			r.Start()
+			t.Cleanup(func() {
+				if err := r.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			synctest.Wait()
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("initial calls = %d, want 1", got)
+			}
+			// W jumps back by 1 hour while the pass waits for the 10s date deadline;
+			// the pass must wake within sweepInterval (1m) and not stall for 1h.
+			clk.shiftWall(-time.Hour)
+			waitElapsed(sweepInterval)
+			synctest.Wait()
+			if got := calls.Load(); got < 2 {
+				t.Fatalf("after sweepInterval with W 1h behind, calls = %d, want >= 2 (shard %q)", got, sh.ID)
 			}
 		})
 	})

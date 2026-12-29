@@ -983,7 +983,7 @@ func (d *outboxDrive) sweepsBy(ctx context.Context, moves ...time.Duration) erro
 func (d *outboxDrive) clockBack(ctx context.Context) error {
 	d.high = d.now
 	back := d.now.Add(-outboxClockBack)
-	if _, err := d.s.ctl.do(controlRequest{Op: "clock", Name: testport.OsClock, Set: back.UTC().Format(time.RFC3339Nano)}); err != nil {
+	if _, err := d.s.setClock(back); err != nil {
 		return fmt.Errorf("move the clock of the server back: %w", err)
 	}
 	d.now = back

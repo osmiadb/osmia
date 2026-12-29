@@ -51,7 +51,7 @@ func (s *consumerSeeker) keptInProcess(c *runConsumer, t *runCTenant, id [16]byt
 // is the record before the settlement.
 func (s *consumerSettler) redeliverAcked(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, id [16]byte, f consumerkey.ConsumerInflight, old *consumerkey.ConsumerInflight) kvstage.Step[struct{}] {
 	f.State, f.DueAt = consumerkey.StateRetryWaiting, s.core.now
-	if _, ab, ok := s.core.putActive(c, t, b, id, f, old, activeTimerNone).Unwrap(); !ok {
+	if _, ab, ok := s.core.putActive(c, t, b, id, f, old, activeTimerRemove).Unwrap(); !ok {
 		return ab.Into[struct{}]()
 	}
 	c.delivery.notify = true

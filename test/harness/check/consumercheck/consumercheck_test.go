@@ -55,8 +55,8 @@ type consumerHistory struct {
 	consumes []history.ConsumeRecord
 	lsn      logentry.LSN
 	// now is the leader time of the next entry, in microseconds.
-	now            int64
-	wallClockMoved bool
+	now                    int64
+	wallClockMovedFromLife opt.Val[int]
 }
 
 var _ Hooks = (*consumerHistory)(nil)
@@ -86,16 +86,16 @@ func (h *consumerHistory) CommitResults(lsn logentry.LSN, op int) (int, []histor
 
 func (h *consumerHistory) env() Env {
 	return Env{
-		History:        h.hi,
-		Idem:           h.idem,
-		Model:          h.model,
-		EventSchema:    h.streams,
-		Streams:        h.streams,
-		Fences:         h.fences,
-		Findings:       &h.f,
-		Consumes:       h.consumes,
-		Hooks:          h,
-		WallClockMoved: h.wallClockMoved,
+		History:                h.hi,
+		Idem:                   h.idem,
+		Model:                  h.model,
+		EventSchema:            h.streams,
+		Streams:                h.streams,
+		Fences:                 h.fences,
+		Findings:               &h.f,
+		Consumes:               h.consumes,
+		Hooks:                  h,
+		WallClockMovedFromLife: h.wallClockMovedFromLife,
 	}
 }
 
@@ -3271,17 +3271,17 @@ func TestWallClockMovedSkipsOnlyDeadlineTimeComparison(t *testing.T) {
 
 	t.Run("with wall clock move skips only DueAt comparison", func(t *testing.T) {
 		h := newConsumerHistory(t)
-		h.wallClockMoved = true
+		h.wallClockMovedFromLife = opt.Some(0)
 		h.entry(-1, h.pending("a", 1, ""))
 		h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
 		h.entry(-1, h.inflight("a", 1, "", 1, 11, h.now, true))
 		if vs := h.violations(); len(vs) != 0 {
-			t.Fatalf("with WallClockMoved=true, violations = %v, want none", vs)
+			t.Fatalf("with WallClockMovedFromLife=Some(0), violations = %v, want none", vs)
 		}
 
 		// Other EV-4 checks (such as settling after SEEK) stay active.
 		h2 := newConsumerHistory(t, dlqOp(0, "a", "SEEK CONSUMER c_test TO LATEST", 0))
-		h2.wallClockMoved = true
+		h2.wallClockMovedFromLife = opt.Some(0)
 		h2.settled(h2.receiptOf("a", 1, 11), history.SettleAck)
 		h2.entry(-1, h2.pending("a", 1, ""))
 		h2.entry(-1, h2.delPending("a", 1), h2.inflight("a", 1, "", 1, 11, h2.now+1e6, false))
@@ -3289,4 +3289,76 @@ func TestWallClockMovedSkipsOnlyDeadlineTimeComparison(t *testing.T) {
 		h2.entry(-1, h2.delInflight("a", 1))
 		expectOnly(t, h2.violations(), "EV-4", "before the SEEK of its tenant at LSN 3 made its receipt invalid")
 	})
+}
+
+func TestWallClockMovedStillReportsWaitingEventLoss(t *testing.T) {
+	for _, fromLife := range []opt.Val[int]{opt.None[int](), opt.Some(0)} {
+		h := newConsumerHistory(t)
+		h.wallClockMovedFromLife = fromLife
+		h.termed(1, 524250)
+		h.cc.defs[testConsumer].DeadLetterMaxSize = opt.Some[uint64](1)
+		h.entry(-1, h.pending("a", 2, ""))
+		h.entry(-1, h.delPending("a", 2), h.inflight("a", 2, "", 1, 12, h.now+3600e6, true))
+		before := len(h.violations())
+		h.entry(-1, h.delInflight("a", 2))
+		vs := h.violations()[before:]
+		if !slices.ContainsFunc(vs, func(v history.Violation) bool {
+			return v.Invariant == "EV-2" && strings.Contains(v.Message, "deletes the event")
+		}) {
+			t.Fatalf("fromLife=%v: loss of a waiting event did not report EV-2, got %v", fromLife, vs)
+		}
+	}
+}
+
+func TestWallClockMovedFromLifeAppliesOnlyFromMovedLifeOnward(t *testing.T) {
+	lifeOp := func(id, life int) history.Op {
+		return history.Op{ID: id, Outcome: history.OK, Request: &history.Request{Life: life, Body: history.ExecuteTxRequest{}}}
+	}
+	h := newConsumerHistory(t, lifeOp(0, 0), lifeOp(1, 1), lifeOp(2, 2))
+	h.wallClockMovedFromLife = opt.Some(1)
+
+	// Life 0 op (strictly before moved life 1): premature expiry reports EV-4.
+	h.entry(0, h.pending("a", 1, ""))
+	h.entry(0, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
+	before := len(h.violations())
+	h.entry(0, h.inflight("a", 1, "", 1, 11, h.now, true))
+	expectOnly(t, h.violations()[before:], "EV-4", "before its deadline")
+
+	// Autonomous entry in life 0 (before any life 1 op): still reports EV-4.
+	h.entry(-1, h.pending("a", 2, ""))
+	h.entry(-1, h.delPending("a", 2), h.inflight("a", 2, "", 1, 12, h.now+1e6, false))
+	before = len(h.violations())
+	h.entry(-1, h.inflight("a", 2, "", 1, 12, h.now, true))
+	expectOnly(t, h.violations()[before:], "EV-4", "before its deadline")
+
+	// Life 1 (at moved life): delivering DueAt comparison is relaxed.
+	h.entry(1, h.pending("a", 3, ""))
+	h.entry(1, h.delPending("a", 3), h.inflight("a", 3, "", 1, 13, h.now+1e6, false))
+	before = len(h.violations())
+	h.entry(1, h.inflight("a", 3, "", 1, 13, h.now, true))
+	if vs := h.violations()[before:]; len(vs) != 0 {
+		t.Fatalf("life 1 (at WallClockMovedFromLife=1): violations = %v, want none", vs)
+	}
+
+	// Life 2 (after moved life): delivering DueAt comparison stays relaxed,
+	// while deleting a waiting event before DueAt still reports EV-2.
+	h.entry(2, h.pending("a", 4, ""))
+	h.entry(2, h.delPending("a", 4), h.inflight("a", 4, "", 1, 14, h.now+1e6, false))
+	before = len(h.violations())
+	h.entry(2, h.inflight("a", 4, "", 1, 14, h.now, true))
+	if vs := h.violations()[before:]; len(vs) != 0 {
+		t.Fatalf("life 2 (after WallClockMovedFromLife=1): violations = %v, want none", vs)
+	}
+
+	h.termed(10, 524250)
+	h.cc.defs[testConsumer].DeadLetterMaxSize = opt.Some[uint64](1)
+	h.entry(2, h.pending("a", 5, ""))
+	h.entry(2, h.delPending("a", 5), h.inflight("a", 5, "", 1, 15, h.now+3600e6, true))
+	before = len(h.violations())
+	h.entry(2, h.delInflight("a", 5))
+	if vs := h.violations()[before:]; !slices.ContainsFunc(vs, func(v history.Violation) bool {
+		return v.Invariant == "EV-2" && strings.Contains(v.Message, "deletes the event")
+	}) {
+		t.Fatalf("life 2: loss of a waiting event did not report EV-2, got %v", vs)
+	}
 }

@@ -427,6 +427,90 @@ func TestMigrateTimerPreservesEndAndCreatesNoTimerBeforeWalk(t *testing.T) {
 	})
 }
 
+func TestMigrateAndSeekInSameEntryKeepsOutOfStreamTimer(t *testing.T) {
+	c := testConsumer(10, 1)
+	c.AckWaitMicros = ids.DurationMicrosOf(30 * time.Second)
+	c.MaxDeliver = 3
+	e := newDualConsumerEnv(newTestSet().add(c), t0, 0)
+	d := redrivenInDeliveryDual(t, e, c)
+
+	e.dclk.advanceBoth(10 * time.Second)
+	emit := e.event(1, "a", "")
+	emit.Limits.MaxAge = opt.Some(ids.DurationMicrosOf(time.Second))
+	seek := commitrequest.ConsumerSeek{
+		Stream:   c.Stream,
+		Consumer: c.ID,
+		Tenant:   d.Tenant,
+		To:       commitrequest.SeekLatest,
+	}
+	e.mustCommitDual(t, emit, seek)
+
+	f, b := e.checkConsumer(t, c).stateOf(t, d.EventID)
+	if b != consumerkey.BandOutOfStream || !f.Delivering() {
+		t.Fatalf("after emit+seek: band=%d state=%d, want OutOfStream Delivering", b, f.State)
+	}
+	wantDue := clock.MonoFromElapsed(0).Add(30 * time.Second)
+	tm := e.a.streams.cons.scheds[c.ID].timers[d.EventID]
+	if tm == nil || tm.band != consumerkey.BandOutOfStream || tm.due != wantDue {
+		t.Fatalf("after emit+seek: timer=%+v, want band=%d due=%v", tm, consumerkey.BandOutOfStream, wantDue)
+	}
+
+	e.dclk.advanceMono(60 * time.Second)
+	e.mustCommitDual(t, commitrequest.ConsumerExpire{Stream: 1, Consumer: c.ID})
+	if f2, b2 := e.checkConsumer(t, c).stateOf(t, d.EventID); f2.Delivering() {
+		tm2 := e.a.streams.cons.scheds[c.ID].timers[d.EventID]
+		t.Fatalf("delivery %x in band %d stayed Delivering after 60s (>30s ack_wait), timer=%+v", d.EventID, b2, tm2)
+	}
+}
+
+func TestWalkConsumerFaultsOnMissingAckWait(t *testing.T) {
+	store := newStepMapStore()
+	const cid, sid = ids.ObjectID(92), logentry.StreamID(92)
+	set := newTestSet().add(stepConsumer(cid, sid))
+	tn := testStepTenant(1)
+	store.data[string(consumerkey.ConsumerShardMetaKey(cid))] = consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{BackfillDone: true, ShardInProcessCount: 1, ShardDeliveringCount: 1})
+	store.data[string(stepMust(consumerkey.ConsumerTenantStatsKey(cid, tn)))] = consumerkey.EncodeConsumerTenantStats(consumerkey.ConsumerTenantStats{InStream: consumerkey.ConsumerBandCounts{DeliveringCount: 1}})
+	k := stepMust(consumerkey.ConsumerStateDueKey(cid, tn, consumerkey.BandInStream, consumerkey.StateDelivering, ids.EpochMicrosOf(t0.Add(time.Hour)), 1))
+	store.data[string(k)] = consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{EventID: stepEventID(1)})
+	cache := newStepCache(set)
+	loads := newStreamLoads()
+	ops := []commitrequest.StreamOp{commitrequest.ConsumerExpire{Stream: sid, Consumer: cid}}
+	for range 20 {
+		run, err := cache.prepare(ops, loads, t0, clock.MonoFromElapsed(0), fenceStep{}, outboxStep{next: 1})
+		if err != nil {
+			return
+		}
+		if run != nil {
+			due, _ := run.nextDue().Mono.Get()
+			t.Fatalf("walkConsumer accepted a delivering key with no ack_wait, due=%v", due)
+		}
+		if err := cache.preload(t.Context(), loads, store.read); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Fatal("walkConsumer did not reach a decision")
+}
+
+func TestMigrateOfWaitingEventLeavesDeadlineRedelivery(t *testing.T) {
+	c := testConsumer(10, 1)
+	c.AckWaitMicros = ids.DurationMicrosOf(30 * time.Second)
+	e := newDualConsumerEnv(newTestSet().add(c), t0, 0)
+	d := redrivenInDeliveryDual(t, e, c)
+	if err := e.settle(t, c, d, commitrequest.SettleNak, time.Hour, true); err != nil {
+		t.Fatal(err)
+	}
+	e.dclk.advanceBoth(10 * time.Second)
+	ans := e.mustCommitDual(t, commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: ids.DurationMicrosOf(time.Second)})
+	f, b := e.checkConsumer(t, c).stateOf(t, d.EventID)
+	if b != consumerkey.BandOutOfStream || f.Delivering() {
+		t.Fatalf("after migrate: band=%d state=%d, want OutOfStream waiting", b, f.State)
+	}
+	got, ok := ans.NextDue.Date.Get()
+	if !ok || got != f.DueAt {
+		t.Fatalf("after migrate of waiting event: NextDue.Date=%v, want %d", ans.NextDue.Date, f.DueAt)
+	}
+}
+
 func redrivenInDeliveryDual(t *testing.T, e *dualConsumerEnv, c Consumer) commitrequest.Delivery {
 	t.Helper()
 	e.mustCommitDual(t, e.event(1, "a", ""))

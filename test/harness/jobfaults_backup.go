@@ -282,7 +282,7 @@ func verifyBackupSourceTxAndCatalog(ctx context.Context, dir, dataDir, keepWAL s
 	if err != nil {
 		return fmt.Errorf("source build epoch commits: %w", err)
 	}
-	txc, err := check.CheckRunTransactions(ops, globalCommits, shardOf, localOf, env.consumes, env.opRec.diskSpaceWindows(), env.layout)
+	txc, err := check.CheckRunTransactions(ops, globalCommits, shardOf, localOf, env.consumes, env.opRec.diskSpaceWindows(), env.layout, opt.None[int]())
 	if err != nil {
 		return fmt.Errorf("source CheckRunTransactions: %w", err)
 	}

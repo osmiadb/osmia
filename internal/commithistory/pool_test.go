@@ -1218,3 +1218,49 @@ func TestPoolAddRebasesPopulatedHistoryClock(t *testing.T) {
 		})
 	})
 }
+
+// TestPoolAddRebasesPendingSegmentClock verifies that pending[i].firstAt is
+// rebased onto the pool's monotonic clock origin on Pool.Add so subsequent
+// pending records split at segSpan in both clock directions.
+func TestPoolAddRebasesPendingSegmentClock(t *testing.T) {
+	const segSpan = 10 * time.Second
+	for _, tc := range []struct {
+		name      string
+		oldStart  time.Duration
+		poolStart time.Duration
+	}{
+		{name: "pool_clock_behind", oldStart: 10 * time.Minute, poolStart: 0},
+		{name: "pool_clock_ahead", oldStart: 0, poolStart: 10 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldClk := &syntheticMonoClock{now: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)}
+			oldClk.mono.Store(int64(tc.oldStart))
+			poolClk := &syntheticMonoClock{now: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)}
+			poolClk.mono.Store(int64(tc.poolStart))
+			pool := NewPool(poolClk, nil)
+			t.Cleanup(func() { _ = pool.Close() })
+
+			h := NewCommitHistory(0, WithSegmentSpan(segSpan), WithClock(oldClk.MonoNow))
+			h.RecordPending(logentry.NewTicket(1, 1), points("\x01a"))
+			if len(h.pending) != 1 {
+				t.Fatalf("setup: len(pending) = %d, want 1", len(h.pending))
+			}
+
+			pool.Add(h)
+			poolClk.mono.Store(int64(tc.poolStart + segSpan - time.Nanosecond))
+			h.RecordPending(logentry.NewTicket(1, 2), points("\x01b"))
+			if len(h.pending) != 1 {
+				t.Fatalf("at segSpan-1ns on pool clock, len(pending) = %d, want 1", len(h.pending))
+			}
+
+			poolClk.mono.Store(int64(tc.poolStart + segSpan))
+			h.RecordPending(logentry.NewTicket(1, 3), points("\x01c"))
+			if len(h.pending) != 2 {
+				t.Fatalf("at segSpan on pool clock, len(pending) = %d, want 2", len(h.pending))
+			}
+			if err := pool.CheckInvariants(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

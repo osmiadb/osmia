@@ -63,10 +63,6 @@ const MarkRewriteAge = 72 * time.Hour
 const (
 	PassInterval      = 10 * time.Second
 	SmallPassInterval = 100 * time.Millisecond
-	// frozenWaitBackoff bounds how often step re-checks a monotonic deadline
-	// while clock.MonoNow makes zero progress (for example under a frozen
-	// clock.Virtual).
-	frozenWaitBackoff = 10 * time.Millisecond
 )
 
 // Shard exposes the per-shard state needed by Runner.
@@ -121,14 +117,13 @@ type Runner struct {
 	armed atomic.Bool
 
 	// Only step accesses the pass cursor fields below.
-	shard        int
-	inPass       bool
-	busy         bool
-	retryRoom    bool
-	retryUntil   opt.Val[time.Duration] // a reading of executor.Elapsed
-	lastPass     clock.Mono
-	due          clock.Mono
-	lastWaitMono opt.Val[clock.Mono]
+	shard      int
+	inPass     bool
+	busy       bool
+	retryRoom  bool
+	retryUntil opt.Val[time.Duration] // a reading of executor.Elapsed
+	lastPass   clock.Mono
+	due        clock.Mono
 
 	sealBytes, rewriteBytes atomic.Uint64
 	sealRows                int64
@@ -315,36 +310,25 @@ func (r *Runner) ensurePartStamp(shardID ids.ShardID, digest uptime.PartDigest, 
 	return st
 }
 
-func (r *Runner) monoWaitAfter(now clock.Mono, wait time.Duration) time.Duration {
-	if prev, ok := r.lastWaitMono.Get(); ok && now == prev {
-		return max(wait, frozenWaitBackoff)
-	}
-	r.lastWaitMono = opt.Some(now)
-	return wait
-}
-
 // step runs one maintenance step on the current shard of the pass.
 func (r *Runner) step(ctx context.Context) (background.Next, error) {
 	if !r.inPass {
 		if until, ok := r.retryUntil.Get(); ok {
 			if rest := until - r.executor.Elapsed(); rest > 0 {
-				r.lastWaitMono = opt.None[clock.Mono]()
 				return background.Next{After: rest}, nil
 			}
 			r.retryUntil = opt.None[time.Duration]()
 		} else if !r.lastPass.IsZero() {
 			now := r.clock.MonoNow()
 			if due := r.lastPass.Add(r.passInterval); now.Before(due) {
-				return background.Next{After: r.monoWaitAfter(now, due.Sub(now))}, nil
+				return background.Next{After: due.Sub(now)}, nil
 			}
 		}
 		r.inPass, r.due, r.retryRoom = true, clock.Mono{}, false
-		r.lastWaitMono = opt.None[clock.Mono]()
 		r.armed.Store(false)
 	}
 	ok, rest := r.turn.Claim(r.executor.Elapsed())
 	if !ok {
-		r.lastWaitMono = opt.None[clock.Mono]()
 		return background.Next{After: rest}, nil
 	}
 	sh := r.dataShards[r.shard]
@@ -373,7 +357,6 @@ func (r *Runner) step(ctx context.Context) (background.Next, error) {
 		r.retryRoom = false
 		r.retryUntil = opt.Some(r.executor.Elapsed() + storagefixed.RoomRetryInterval)
 		r.lastPass = clock.Mono{}
-		r.lastWaitMono = opt.None[clock.Mono]()
 		return background.Next{After: storagefixed.RoomRetryInterval}, nil
 	}
 	now := r.clock.MonoNow()
@@ -381,17 +364,15 @@ func (r *Runner) step(ctx context.Context) (background.Next, error) {
 	if r.armed.Swap(false) {
 		// An apply during the pass found the task awake and did not re-wake it.
 		r.armed.Store(true)
-		return background.Next{After: r.monoWaitAfter(now, r.passInterval)}, nil
+		return background.Next{After: r.passInterval}, nil
 	}
 	switch {
 	case r.due.IsZero():
-		r.lastWaitMono = opt.None[clock.Mono]()
 		return background.Next{}, nil
 	case now.Before(r.due):
-		return background.Next{After: r.monoWaitAfter(now, r.due.Sub(now))}, nil
+		return background.Next{After: r.due.Sub(now)}, nil
 	}
 	// A mark became due during the pass, after the step that inspected it.
-	r.lastWaitMono = opt.None[clock.Mono]()
 	return background.Next{More: true}, nil
 }
 

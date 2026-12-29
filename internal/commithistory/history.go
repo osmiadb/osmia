@@ -142,6 +142,8 @@ func WithSegmentSpan(d time.Duration) Option {
 }
 
 // WithClock overrides the monotonic clock source read under CommitHistory.mu.
+// Pool.Add replaces the member's clock with the pool's monotonic clock and
+// rebases any already-recorded timestamps onto it.
 func WithClock(now func() clock.Mono) Option {
 	return func(cfg *config) {
 		if now != nil {

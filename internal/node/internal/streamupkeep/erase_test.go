@@ -262,7 +262,6 @@ func TestFrozenVirtualDoesNotSpinNearEraseDeadline(t *testing.T) {
 		if _, err := clk.Advance(time.Microsecond); err != nil {
 			t.Fatal(err)
 		}
-		<-clock.NewElapsedTimer(frozenWaitBackoff).C()
 		synctest.Wait()
 		if got := steps.Load(); got <= before {
 			t.Fatalf("after Advance(1us), erase step did not run: before=%d, after=%d", before, got)

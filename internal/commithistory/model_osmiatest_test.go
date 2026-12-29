@@ -63,6 +63,11 @@ func anyOverlapAfter(recs []oracleRecord, pick func(oracleRecord) []Range, snap 
 // queries against an unbounded exact oracle across age drops, applied/pending
 // shard-cap drops, late pending records overflowing the 64-ticket ring, term
 // drops, and a non-monotonic jumping clock.
+type monoFuncClock func() clock.Mono
+
+func (f monoFuncClock) Now() time.Time      { return time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC) }
+func (f monoFuncClock) MonoNow() clock.Mono { return f() }
+
 func TestCommitHistoryFullOracleModel(t *testing.T) {
 	runCommitHistoryFullOracleModel(t, false)
 }
@@ -123,9 +128,9 @@ func runCommitHistoryFullOracleModel(t *testing.T, pooled bool) {
 		)
 		if pooled {
 			poolLimit = int64(2000 + r.IntN(3000))
-			pool = NewPool(clock.Real{}, nil, WithPoolLimit(poolLimit), WithPoolSegmentFloor(4))
-			peerA := NewCommitHistory(0, WithBudget(budget), WithWindow(window), WithSegmentSpan(segSpan), WithClock(func() clock.Mono { return now }))
-			peerB := NewCommitHistory(0, WithBudget(budget), WithWindow(window), WithSegmentSpan(segSpan), WithClock(func() clock.Mono { return now }))
+			pool = NewPool(monoFuncClock(func() clock.Mono { return now }), nil, WithPoolLimit(poolLimit), WithPoolSegmentFloor(4))
+			peerA := NewCommitHistory(0, WithBudget(budget), WithWindow(window), WithSegmentSpan(segSpan))
+			peerB := NewCommitHistory(0, WithBudget(budget), WithWindow(window), WithSegmentSpan(segSpan))
 			pool.Add(h)
 			pool.Add(peerA)
 			pool.Add(peerB)

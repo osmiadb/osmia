@@ -57,7 +57,6 @@ func TestFrozenVirtualDoesNotSpinNearSaveDeadline(t *testing.T) {
 		if _, err := v.Advance(time.Microsecond); err != nil {
 			t.Fatal(err)
 		}
-		<-clock.NewElapsedTimer(frozenWaitBackoff).C()
 		synctest.Wait()
 		if _, err := fsys.Stat("data/" + FileName); err != nil {
 			t.Fatalf("uptime file missing after Advance(1us): %v", err)

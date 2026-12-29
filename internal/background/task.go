@@ -8,7 +8,13 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/opt"
 )
+
+// frozenWaitBackoff floors repeated Next.After elapsed waits in free mode
+// while a frozen clock.Virtual makes no monotonic progress, preventing tight
+// spin loops near monotonic deadlines.
+const frozenWaitBackoff = 10 * time.Millisecond
 
 // Next says when a task has work again. A step returns it. When More is
 // false, At is zero, and After is not positive, the task has work only when
@@ -84,11 +90,17 @@ type task struct {
 	// closing is true once Close or Member.Retire began: no more steps start.
 	closing bool
 	// at is the deadline of the task while it is waiting. end is the
-	// reading of clock.ElapsedNow at which its duration passed while it is
-	// elapsing, and clockAt is its deadline on the clock, for quiet. index
-	// is its place in the heap that holds it, or -1.
+	// reading of clock.ElapsedNow at which the elapsed timer wakes the task
+	// while it is elapsing (possibly floored by frozenWaitBackoff), exactEnd
+	// is the unfloored elapsed end, and clockAt is its deadline on the clock,
+	// for quiet. waitMono records the clock.Virtual monotonic reading at the
+	// previous Next.After wait in free mode so repeated zero-progress waits
+	// back off without delaying clock advances. index is its place in the
+	// heap that holds it, or -1.
 	at, clockAt time.Time
 	end         clock.Mono
+	exactEnd    clock.Mono
+	waitMono    opt.Val[clock.Mono]
 	index       int
 	// slot is the place of the task in the tasks of the executor.
 	slot int
@@ -165,6 +177,8 @@ func (t *task) wake() {
 	if t.closing {
 		return
 	}
+	t.exactEnd = clock.Mono{}
+	t.waitMono = opt.None[clock.Mono]()
 	e.gen++
 	switch t.state {
 	case idle:
@@ -292,16 +306,34 @@ func (e *Executor) removeLocked(t *task) {
 func (e *Executor) waitLocked(t *task, next Next) bool {
 	switch {
 	case !next.At.IsZero():
+		t.exactEnd = clock.Mono{}
+		t.waitMono = opt.None[clock.Mono]()
 		if !next.At.After(e.clock.Now()) {
 			return false
 		}
 		e.holdLocked(t, waiting, &e.waiting[t.class], next.At)
 	case next.After > 0 && e.stepped:
+		t.exactEnd = clock.Mono{}
+		t.waitMono = opt.None[clock.Mono]()
 		e.holdLocked(t, waiting, &e.waiting[t.class], e.clock.Now().Add(next.After))
 	case next.After > 0:
+		elapsed := clock.ElapsedNow(e.clock)
 		t.clockAt = e.clock.Now().Add(next.After)
-		e.holdElapsingLocked(t, clock.ElapsedNow(e.clock).Add(next.After))
+		t.exactEnd = elapsed.Add(next.After)
+		end := t.exactEnd
+		if v, ok := e.clock.(*clock.Virtual); ok && v.Read().Frozen {
+			mono := v.MonoNow()
+			if prev, has := t.waitMono.Get(); has && mono == prev {
+				end = elapsed.Add(max(next.After, frozenWaitBackoff))
+			}
+			t.waitMono = opt.Some(mono)
+		} else {
+			t.waitMono = opt.None[clock.Mono]()
+		}
+		e.holdElapsingLocked(t, end)
 	default:
+		t.exactEnd = clock.Mono{}
+		t.waitMono = opt.None[clock.Mono]()
 		t.state = idle
 	}
 	return true
@@ -404,6 +436,8 @@ func (e *Executor) endStepLocked(t *task, next Next, err error) (again, report b
 	case !next.More && !t.awake.Load() && e.waitLocked(t, next):
 		return false, false
 	}
+	t.exactEnd = clock.Mono{}
+	t.waitMono = opt.None[clock.Mono]()
 	if e.stepped || e.paused[t.class] {
 		t.state = ready
 		e.ready = append(e.ready, t)

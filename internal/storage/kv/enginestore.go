@@ -12,7 +12,6 @@ import (
 	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
-	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/engine"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/manifest"
@@ -112,8 +111,6 @@ type EngineStore struct {
 	brokenCtx    context.Context
 	cancelBroken context.CancelFunc
 	liveNow      func() time.Duration
-	// Only step accesses lastRewriteWait.
-	lastRewriteWait opt.Val[clock.Mono]
 
 	// flush owns flush-stage wake scheduling, catch-up signaling, and
 	// no-room / View-release retry coordination.
@@ -334,26 +331,13 @@ func (s *EngineStore) releaseActiveStep() {
 	}
 }
 
-// frozenWaitBackoff bounds how often step re-checks a rewrite deadline while
-// clock.MonoNow makes zero progress (for example under a frozen
-// clock.Virtual).
-const frozenWaitBackoff = 10 * time.Millisecond
-
 func (s *EngineStore) rewriteNext(at time.Time) background.Next {
 	if at.IsZero() || s.liveNow == nil {
-		s.lastRewriteWait = opt.None[clock.Mono]()
 		return background.Next{}
 	}
 	rem := at.Sub(base.UptimeOrigin()) - max(0, s.liveNow())
 	if rem <= 0 {
-		s.lastRewriteWait = opt.None[clock.Mono]()
 		return background.Next{More: true}
-	}
-	now := s.clock.MonoNow()
-	if prev, ok := s.lastRewriteWait.Get(); ok && now == prev {
-		rem = max(rem, frozenWaitBackoff)
-	} else {
-		s.lastRewriteWait = opt.Some(now)
 	}
 	return background.Next{After: rem}
 }
@@ -371,7 +355,6 @@ func (s *EngineStore) step(context.Context) (background.Next, error) {
 	}
 	switch {
 	case p.Frozen:
-		s.lastRewriteWait = opt.None[clock.Mono]()
 		s.stepSlot.leaveTask(s.taskWaiter)
 		s.turn.Leave()
 		next, wakeStage := s.flush.retryAction(s.executor.Elapsed())
@@ -384,7 +367,6 @@ func (s *EngineStore) step(context.Context) (background.Next, error) {
 		s.turn.Leave()
 		return s.rewriteNext(p.Rewrite), nil
 	}
-	s.lastRewriteWait = opt.None[clock.Mono]()
 	var lease *stepLease
 	heldTurn := false
 	if p.Urgent {

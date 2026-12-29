@@ -51,9 +51,8 @@ func TestPoolWindowOverrideSetsTrimSpanToHalfWindow(t *testing.T) {
 
 func TestPoolScenesAndHistoryDropSkipsLimitedDefect(t *testing.T) {
 	t.Run("age_emptied_scene_counts_only_nonempty_pool_ending_empty", func(t *testing.T) {
-		t0 := clock.MonoFromElapsed(0)
-		now := t0
-		emptyPool := NewPool(clock.Real{}, nil)
+		clk := &syntheticMonoClock{now: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)}
+		emptyPool := NewPool(clk, nil)
 		t.Cleanup(func() { _ = emptyPool.Close() })
 		beforeEmpty := testport.SceneCount(testport.CommitHistoryAgeEmptied)
 		emptyPool.Trim()
@@ -61,9 +60,9 @@ func TestPoolScenesAndHistoryDropSkipsLimitedDefect(t *testing.T) {
 			t.Fatalf("empty pool Trim incremented %s: %d -> %d", testport.CommitHistoryAgeEmptied, beforeEmpty, got)
 		}
 
-		pool := NewPool(clock.Real{}, nil)
+		pool := NewPool(clk, nil)
 		t.Cleanup(func() { _ = pool.Close() })
-		h := NewCommitHistory(0, WithWindow(200*time.Millisecond), WithClock(func() clock.Mono { return now }))
+		h := NewCommitHistory(0, WithWindow(200*time.Millisecond))
 		pool.Add(h)
 		h.Add(5, points("\x01a"))
 
@@ -75,7 +74,7 @@ func TestPoolScenesAndHistoryDropSkipsLimitedDefect(t *testing.T) {
 
 		testport.SetDefect(testport.DefectHistoryDropSkipsLimited, true)
 		t.Cleanup(func() { testport.SetDefect(testport.DefectHistoryDropSkipsLimited, false) })
-		now = t0.Add(time.Second)
+		clk.mono.Store(int64(time.Second))
 		pool.Trim()
 		if got := testport.SceneCount(testport.CommitHistoryAgeEmptied); got != before+1 {
 			t.Fatalf("Trim emptying pool under defect incremented %s to %d, want %d", testport.CommitHistoryAgeEmptied, got, before+1)

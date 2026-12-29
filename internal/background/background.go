@@ -84,10 +84,16 @@
 // elapsed reading again, and runs each task whose time came. A move of the
 // operating system clock by a test of the test-only build, or an advance of
 // a clock.Virtual, wakes the goroutine of the timer so it reads both again
-// at once. In the stepped mode, the executor has no timer: a duration is the deadline at
-// the time of the clock at the end of the step plus the duration, and the
-// executor compares the deadlines with the clock when the test asks for a
-// step.
+// at once. In the free mode, when a task returns Next.After again while a
+// frozen clock.Virtual's monotonic reading has not changed since the task's
+// previous Next.After wait, the executor floors only the elapsed timer wait
+// at 10ms so the task cannot spin near a monotonic deadline, while keeping
+// clockAt exact; once the clock's monotonic reading changes, the executor
+// restores the unfloored elapsed end and fires immediately if it already
+// passed. In the stepped mode, the executor has no timer and applies no
+// backoff: a duration is the deadline at the time of the clock at the end of
+// the step plus the duration, and the executor compares the deadlines with
+// the clock when the test asks for a step.
 //
 // # Classes and pause
 //
@@ -146,6 +152,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/heapx"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // Class is a class of tasks. Pause and Resume stop and start the tasks of
@@ -458,7 +465,42 @@ func earliestEnd(hs *[classCount]monoDeadlines, paused *[classCount]bool) (clock
 func (e *Executor) fireDueLocked(now time.Time) {
 	e.fireWaitingLocked(now)
 	if !e.stepped {
+		e.releaseBackoffLocked()
 		e.fireElapsingLocked(clock.ElapsedNow(e.clock))
+	}
+}
+
+// releaseBackoffLocked restores exactEnd on any backed-off task in e.elapsing
+// whose clock.Virtual monotonic reading has changed since its previous
+// Next.After wait. The caller holds mu.
+func (e *Executor) releaseBackoffLocked() {
+	v, ok := e.clock.(*clock.Virtual)
+	if !ok {
+		return
+	}
+	var cur clock.Mono
+	haveCur := false
+	for c := range classCount {
+		if e.paused[c] {
+			continue
+		}
+		var moved []*task
+		for t := range e.elapsing[c].All() {
+			if t.end == t.exactEnd {
+				continue
+			}
+			if !haveCur {
+				cur, haveCur = v.MonoNow(), true
+			}
+			if prev, has := t.waitMono.Get(); has && cur != prev {
+				moved = append(moved, t)
+			}
+		}
+		for _, t := range moved {
+			t.end = t.exactEnd
+			t.waitMono = opt.None[clock.Mono]()
+			e.elapsing[c].Fix(t.index)
+		}
 	}
 }
 

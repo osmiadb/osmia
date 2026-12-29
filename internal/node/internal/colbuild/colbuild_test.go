@@ -805,9 +805,6 @@ func TestFrozenVirtualDoesNotSpinNearMonoDeadline(t *testing.T) {
 				if _, err := v.Advance(short); err != nil {
 					t.Fatal(err)
 				}
-				if short < frozenWaitBackoff {
-					<-clock.NewElapsedTimer(frozenWaitBackoff).C()
-				}
 				synctest.Wait()
 				if r.lastPass != v.MonoNow() {
 					t.Fatalf("after Advance(%s), lastPass=%v, want %v", short, r.lastPass, v.MonoNow())

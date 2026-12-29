@@ -8,18 +8,11 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
-	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/gen/defs/storagefixed"
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
-const (
-	eraseTaskName = "stream rewrite"
-	// frozenWaitBackoff bounds how often eraseStep re-checks an erasure
-	// deadline while clock.MonoNow makes zero progress (for example under a
-	// frozen clock.Virtual).
-	frozenWaitBackoff = 10 * time.Millisecond
-)
+const eraseTaskName = "stream rewrite"
 
 // EraseNotifier connects Stream Store stamp callbacks registered during shard
 // open to the Runner started afterward without placing synchronization state
@@ -55,14 +48,6 @@ func (r *Runner) WakeErase() {
 	}
 }
 
-func (r *Runner) eraseWaitAfter(now clock.Mono, wait time.Duration) time.Duration {
-	if prev, ok := r.eraseWaitMono.Get(); ok && now == prev {
-		return max(wait, frozenWaitBackoff)
-	}
-	r.eraseWaitMono = opt.Some(now)
-	return wait
-}
-
 func (r *Runner) eraseStep(ctx context.Context) (background.Next, error) {
 	if ctx.Err() != nil {
 		return background.Next{}, ctx.Err()
@@ -77,7 +62,6 @@ func (r *Runner) eraseStep(ctx context.Context) (background.Next, error) {
 	}
 	if res.NeedsCheckpoint && !r.eraseCheckpointed {
 		r.eraseCheckpointed = true
-		r.eraseWaitMono = opt.None[clock.Mono]()
 		if err := r.checkpoint(); err != nil {
 			return background.Next{}, fmt.Errorf("checkpoint for stream erasure on shard %q: %w", sh.ID, err)
 		}
@@ -99,22 +83,18 @@ func (r *Runner) eraseStep(ctx context.Context) (background.Next, error) {
 	due := r.eraseDue
 	r.eraseDue = opt.None[time.Duration]()
 	if r.eraseDirty.Swap(false) {
-		r.eraseWaitMono = opt.None[clock.Mono]()
 		return background.Next{More: true}, nil
 	}
 	eraseAfterDirtySwap()
 	if blocked {
-		r.eraseWaitMono = opt.None[clock.Mono]()
 		return background.Next{After: storagefixed.RoomRetryInterval}, nil
 	}
 	if wait, ok := due.Get(); ok {
 		if wait <= 0 {
-			r.eraseWaitMono = opt.None[clock.Mono]()
 			return background.Next{After: retryInterval}, nil
 		}
-		return background.Next{After: r.eraseWaitAfter(r.clock.MonoNow(), wait)}, nil
+		return background.Next{After: wait}, nil
 	}
-	r.eraseWaitMono = opt.None[clock.Mono]()
 	return background.Next{}, nil
 }
 

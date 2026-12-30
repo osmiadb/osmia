@@ -1,16 +1,23 @@
 package adjudicator
 
 import (
+	"context"
+	"errors"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
 func testOrderedConsumer(id ids.ObjectID, stream logentry.StreamID) Consumer {
@@ -177,6 +184,28 @@ func TestSeekAndStartAtTimestampDuringBackfill(t *testing.T) {
 
 		// SEEK TO TIMESTAMP (past T = t2) while e5 becomes visible during backfill.
 		e.mustCommit(t, commitrequest.ConsumerSeek{Stream: streamID, Consumer: c.ID, To: commitrequest.SeekTime, TimeMicros: t2})
+		checkSeekFloor := func(label string, want consumerkey.ConsumerSeekFloor) {
+			t.Helper()
+			key, err := consumerkey.ConsumerTenantStatsKey(c.ID, keyspace.NoTenant())
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.cs.mu.Lock()
+			e.cs.applyLocked()
+			val, found := e.cs.chunks[string(key)]
+			e.cs.mu.Unlock()
+			if !found {
+				t.Fatalf("%s: stats key missing", label)
+			}
+			st, err := consumerkey.DecodeConsumerTenantStats(val)
+			if err != nil {
+				t.Fatalf("%s: decode stats: %v", label, err)
+			}
+			if st.SeekFloor != want {
+				t.Fatalf("%s: SeekFloor = %d, want %d", label, st.SeekFloor, want)
+			}
+		}
+		checkSeekFloor("past T", consumerkey.SeekFloorTimePast)
 		emit(e, "e5")
 		e.backfillAll(t, c)
 		got = drainAll(t, e, c)
@@ -184,10 +213,16 @@ func TestSeekAndStartAtTimestampDuringBackfill(t *testing.T) {
 			t.Fatalf("seek past timestamp (t1=%d t2=%d t3=%d) got %v, want [e2 e3 e4 e5]", t1, t2, t3, got)
 		}
 
+		// Exact boundary T == commit saves SeekFloorTimePast.
+		exactT := e.a.clock.peekNow().Next().EpochMicros()
+		e.mustCommit(t, commitrequest.ConsumerSeek{Stream: streamID, Consumer: c.ID, To: commitrequest.SeekTime, TimeMicros: exactT})
+		checkSeekFloor("exact T == commit", consumerkey.SeekFloorTimePast)
+
 		// SEEK TO TIMESTAMP (future T = now + 10s): events before T are excluded;
 		// events at or after T are delivered once.
 		futureT := e.a.clock.Now().Add(ids.DurationMicrosOf(10 * time.Second)).EpochMicros()
 		e.mustCommit(t, commitrequest.ConsumerSeek{Stream: streamID, Consumer: c.ID, To: commitrequest.SeekTime, TimeMicros: futureT})
+		checkSeekFloor("future T", consumerkey.SeekFloorTime)
 		e.clk.add(5 * time.Second)
 		emit(e, "before-T")
 		e.clk.add(6 * time.Second)
@@ -408,5 +443,120 @@ func TestCounterEntriesTakeStrictlyGrowingStamps(t *testing.T) {
 			t.Fatalf("LSN %d stamp %d <= previous stamp %d", lsn, ent.LeaderTime, p)
 		}
 		prev = opt.Some(ent.LeaderTime)
+	}
+}
+
+// Calling Now() concurrently and from decision hooks while the clock ticks
+// forward must never starve or livelock a commit after Next takes the stamp.
+func TestNextDuringPrepareDoesNotLivelock(t *testing.T) {
+	const streamID = logentry.StreamID(104)
+	e := newConsumerEnv(newTestSet())
+	// Warm the stream cache so the measured commits only exercise stamp taking.
+	warm := e.event(streamID, "", "")
+	warm.Event.EventID = emitID(999)
+	e.mustCommit(t, warm)
+	var retries atomic.Int64
+	e.a.afterRetry = func(context.Context) { retries.Add(1) }
+	e.a.beforeFill = func() {
+		e.clk.add(time.Microsecond)
+		e.a.clock.Now()
+	}
+	defer func() {
+		e.a.afterRetry = nil
+		e.a.beforeFill = nil
+	}()
+	var stop atomic.Bool
+	w := testworkers.Start(1, func(int) error {
+		for !stop.Load() {
+			e.a.clock.Now()
+		}
+		return nil
+	})
+	for i := range 8 {
+		ev := e.event(streamID, "", "")
+		ev.Event.EventID = emitID(uint64(1000 + i))
+		e.mustCommit(t, ev)
+	}
+	stop.Store(true)
+	if err := w.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if got := retries.Load(); got != 0 {
+		t.Fatalf("commits retried %d times under concurrent Now(), want 0", got)
+	}
+}
+
+// When promoting stream B advances the decision stamp by +1us past the stamp
+// at which stream A (earlier in sorted order) was checked, decide re-checks
+// and promotes stream A's newly due event before running StreamCancel, so
+// StreamCancel fails with RECEIPT_INVALID.
+func TestPromoteDueRechecksWhenDecideStampAdvances(t *testing.T) {
+	const (
+		streamA = logentry.StreamID(105)
+		streamB = logentry.StreamID(106)
+	)
+	e := newConsumerEnv(newTestSet())
+	// Warm both streams' caches, including stream B's schedByTime window via
+	// an earlier promoted event, so promoteDue promotes stream B at dueB
+	// without a cache-miss retry advancing past dueA.
+	for i, sid := range []logentry.StreamID{streamA, streamB} {
+		w := e.event(sid, "", "")
+		w.Event.EventID = emitID(uint64(100 + i))
+		e.mustCommit(t, w)
+	}
+	warmB := e.event(streamB, "", "")
+	warmB.Event.EventID = emitID(102)
+	warmBAt := e.a.clock.peekNow().Add(5)
+	warmB.Schedule = commitrequest.Schedule{Kind: commitrequest.ScheduleAt, AtMicros: warmBAt.EpochMicros(), Token: 76}
+	e.mustCommit(t, warmB)
+	e.clk.set(warmBAt.Time())
+	e.mustCommit(t, commitrequest.StreamPromote{Stream: streamB})
+
+	base := e.a.clock.peekNow().Add(10)
+	dueB := base.EpochMicros()
+	dueA := base.Next().EpochMicros()
+
+	evA := e.event(streamA, "", "")
+	evA.Event.EventID = emitID(42)
+	evA.Schedule = commitrequest.Schedule{Kind: commitrequest.ScheduleAt, AtMicros: dueA, Token: 77}
+	e.mustCommit(t, evA)
+
+	evB := e.event(streamB, "", "")
+	evB.Event.EventID = emitID(43)
+	evB.Schedule = commitrequest.Schedule{Kind: commitrequest.ScheduleAt, AtMicros: dueB, Token: 78}
+	emitBAns := e.mustCommit(t, evB)
+
+	// Set wall clock to dueB so stream A (checked first) is not yet due while
+	// stream B promotes at dueB and advances the decision stamp to dueA.
+	e.clk.set(base.Time())
+	target, err := commitrequest.NewReceiptTarget(commitrequest.ReceiptObjectStream, dberr.Qualified(testTargetIdent("public"), testTargetIdent("s")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = e.commitOps(t,
+		commitrequest.StreamCancel{
+			Stream:  streamA,
+			Tenant:  keyspace.NoTenant(),
+			EventID: evA.Event.EventID,
+			Token:   evA.Schedule.Token,
+			Target:  target,
+		},
+		e.event(streamB, "", ""),
+	)
+	if err == nil {
+		t.Fatal("StreamCancel succeeded on an event due at CommitStamp; expected RECEIPT_INVALID after promotion")
+	}
+	de, ok := errors.AsType[*dberr.Error](err)
+	if !ok || de.Reason() != reasons.ReceiptInvalid {
+		t.Fatalf("StreamCancel err = %v, want RECEIPT_INVALID", err)
+	}
+	if e.j.last != emitBAns.LSN+2 {
+		t.Fatalf("expected two promotion entries (stream B then stream A): j.last=%d emitBLSN=%d", e.j.last, emitBAns.LSN)
+	}
+	if got := e.j.entry(t, emitBAns.LSN+1).LeaderTime.EpochMicros(); got != dueB {
+		t.Fatalf("stream B promotion stamp = %d, want %d", got, dueB)
+	}
+	if got := e.j.entry(t, emitBAns.LSN+2).LeaderTime.EpochMicros(); got <= dueA {
+		t.Fatalf("stream A promotion stamp = %d, want > %d", got, dueA)
 	}
 }

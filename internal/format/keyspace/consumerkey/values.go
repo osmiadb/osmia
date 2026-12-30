@@ -40,7 +40,8 @@ func decodePlace(v []byte) ConsumerQueuePos {
 type ConsumerShardMeta struct {
 	// StartVisibleAt is the visible_at, in microseconds since the Unix
 	// epoch, from which the Consumer takes the events, and LatestMode says
-	// that it takes only the events that become visible after its creation.
+	// that every event becoming visible later is taken without comparing
+	// StartVisibleAt, while BackfillDone and StartVisibleAt decide earlier ones.
 	StartVisibleAt ids.EpochMicros
 	LatestMode     bool
 	// BackfillDone says that the Consumer took every event before its

@@ -3408,3 +3408,51 @@ func TestWallClockMovedKeepsAckEV3AndExpiryBoundaries(t *testing.T) {
 		expectOnly(t, h.violations()[before:], "EV-2", "with no ACK and no move to the DLQ")
 	})
 }
+
+func TestAddSeeksChecksSavedFloorKind(t *testing.T) {
+	run := func(targetOffset time.Duration, floor consumerkey.ConsumerSeekFloor, wantViolation bool) {
+		t.Helper()
+		h := newConsumerHistory(t)
+		leader := time.UnixMicro(h.now).UTC()
+		target := leader.Add(targetOffset)
+		key, err := consumerkey.ConsumerTenantStatsKey(testConsumer, keyspace.NoTenant())
+		if err != nil {
+			t.Fatal(err)
+		}
+		g := cgroup{consumer: testConsumer, tenant: keyspace.NoTenant()}
+		s := &cshard{kv: map[string]*cval{
+			string(key): {stats: consumerkey.ConsumerTenantStats{
+				SeekFloor:   floor,
+				SeekFloorAt: ids.EpochMicrosOf(target),
+			}},
+		}}
+		env := Env{
+			History:  &checkcore.HistoryIndex{LeaderTime: map[logentry.LSN]time.Time{1: leader}},
+			Streams:  h.streams,
+			Findings: checkcore.NewFindings(nil, nil),
+		}
+		stmts := entryDLQStmts{
+			seeks: []dlqStmt{{group: g, seek: &syntax.SeekConsumer{To: syntax.SeekTimestamp}}},
+		}
+		h.cc.addSeeks(env, 1, s, stmts, nil, func(cgroup, [16]byte) bool { return false })
+		vs := env.Findings.Violations()
+		if wantViolation {
+			if len(vs) == 0 || !strings.Contains(vs[0].Message, "saved SeekFloor") {
+				t.Fatalf("offset=%v floor=%d: violations = %v, want saved SeekFloor violation", targetOffset, floor, vs)
+			}
+			return
+		}
+		for _, v := range vs {
+			if strings.Contains(v.Message, "saved SeekFloor") {
+				t.Fatalf("offset=%v floor=%d: unexpected saved SeekFloor violation: %v", targetOffset, floor, v)
+			}
+		}
+	}
+
+	run(-time.Second, consumerkey.SeekFloorTimePast, false)
+	run(0, consumerkey.SeekFloorTimePast, false)
+	run(time.Second, consumerkey.SeekFloorTime, false)
+	run(-time.Second, consumerkey.SeekFloorTime, true)
+	run(0, consumerkey.SeekFloorTime, true)
+	run(time.Second, consumerkey.SeekFloorTimePast, true)
+}

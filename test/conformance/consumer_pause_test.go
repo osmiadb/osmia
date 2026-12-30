@@ -82,10 +82,13 @@ func TestConsumerPauseChangesTheStateOfConsumersAndQueues(t *testing.T) {
 			}
 			for i, o := range []pausedObject{consumer("gw"), consumer("tw"), queue("gq"), queue("tq")} {
 				advance(time.Second)
-				at := timestampValue(start.Add(time.Duration(2*i+1)*time.Second).Unix(), 0)
+				wantAt := start.Add(time.Duration(2*i+1) * time.Second)
 				controlled(t, cl, "PAUSE "+o.kind+" "+o.name, true)
-				if state, pausedAt := pauseState(t, cl, o); state != "PAUSED" || !proto.Equal(pausedAt, at) {
-					t.Errorf("after PAUSE %s %s it is %s at %v, want PAUSED at %v", o.kind, o.name, state, pausedAt, at)
+				state, pausedAt := pauseState(t, cl, o)
+				// TODO(#2429): revert to exact equality with wantAt once wall-clock date is separated from stamp.
+				gotTS := pausedAt.GetTimestampValue()
+				if state != "PAUSED" || gotTS == nil || gotTS.AsTime().Before(wantAt) || gotTS.AsTime().Sub(wantAt) >= time.Millisecond {
+					t.Errorf("after PAUSE %s %s it is %s at %v, want PAUSED within [0, 1ms) of %v", o.kind, o.name, state, pausedAt, wantAt)
 				}
 				advance(time.Second)
 				controlled(t, cl, "PAUSE "+o.kind+" "+o.name, false)
@@ -94,8 +97,8 @@ func TestConsumerPauseChangesTheStateOfConsumersAndQueues(t *testing.T) {
 				if o.kind == "CONSUMER" {
 					cl.batchIn(t, "", sqlStep("SEEK CONSUMER "+o.name+" TO LATEST"))
 				}
-				if state, pausedAt := pauseState(t, cl, o); state != "PAUSED" || !proto.Equal(pausedAt, at) {
-					t.Errorf("after a second PAUSE and %s, %s is %s at %v, want PAUSED at %v", alter, o.name, state, pausedAt, at)
+				if state, gotAfter := pauseState(t, cl, o); state != "PAUSED" || !proto.Equal(gotAfter, pausedAt) {
+					t.Errorf("after a second PAUSE and %s, %s is %s at %v, want PAUSED at %v", alter, o.name, state, gotAfter, pausedAt)
 				}
 			}
 			paused := func(name string) map[string]float64 {

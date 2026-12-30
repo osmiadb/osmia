@@ -242,10 +242,8 @@ func (d *streamDecider) added(s *runStream, t *runTenant, wasLive bool, pos uint
 		t.has, t.stats.MinLivePos = true, ids.StreamPos(pos)
 		d.kv.Put(minPosKey(s, t), t.part, false)
 	}
-	if int64(d.stamp) > int64(emittedAt) {
-		if delay := uint64(d.stamp) - uint64(emittedAt); delay > t.stats.MaxEmitDelay {
-			t.stats.MaxEmitDelay = delay
-		}
+	if delay := d.stamp.DelaySince(emittedAt); delay > t.stats.MaxEmitDelay {
+		t.stats.MaxEmitDelay = delay
 	}
 	d.putStats(t)
 }

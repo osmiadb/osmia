@@ -1036,8 +1036,19 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if err != nil {
 		return commitrequest.Answer{}, false, err
 	}
-	if retry, err = a.promoteDue(ctx, pre, req.MinCommitTime, mono, deletable, !alone, policy); err != nil || retry {
-		return commitrequest.Answer{}, retry, err
+	var (
+		stamp        ids.Stamp
+		hasStamp     bool
+		promotedUpTo opt.Val[ids.Stamp]
+	)
+	if pre.streams != nil && len(pre.streams.streams) > 0 {
+		stamp = a.clock.Next(req.MinCommitTime)
+		hasStamp = true
+		deletable = min(deletable, stamp.EpochMicros())
+		stamp, promotedUpTo, retry, err = a.promoteDue(ctx, pre, stamp, mono, deletable, !alone, policy)
+		if err != nil || retry {
+			return commitrequest.Answer{}, retry, err
+		}
 	}
 	if !alone {
 		if ans, ok := a.conflict(req); ok {
@@ -1052,7 +1063,11 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if logentry.LSN(req.BaseCatalogVersion) < a.catalog || (changesCatalog && hasTarget && logentry.LSN(target) <= a.catalog) {
 		return commitrequest.Answer{Kind: commitrequest.BuildAgain, Catalog: a.CatalogLSN()}, false, nil
 	}
-	if retry, err := a.detachDropped(ctx, req, pre, req.MinCommitTime, mono, !alone, policy); err != nil || retry {
+	if !hasStamp {
+		stamp = a.clock.Next(req.MinCommitTime)
+	}
+	stamp, retry, err = a.detachDropped(ctx, req, pre, stamp, mono, !alone, policy)
+	if err != nil || retry {
 		return commitrequest.Answer{}, retry, err
 	}
 	updates, sharedChunks, missing, err := a.bitmaps.prepare(req.BitmapEdits, req.Mutations, pre.chunks)
@@ -1063,7 +1078,15 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if err := a.shared.check(sharedDelta); err != nil {
 		return commitrequest.Answer{}, false, err
 	}
-	stamp := a.clock.PeekNext(req.MinCommitTime)
+	if ceiling, hasCeiling := promotedUpTo.Get(); hasCeiling && stamp > ceiling {
+		due, ok, err := a.streams.hasDueScheduled(pre.streams, stamp, mono)
+		if err != nil {
+			return commitrequest.Answer{}, false, err
+		}
+		if !ok || due {
+			return commitrequest.Answer{}, true, nil
+		}
+	}
 	now := stamp.Time()
 	deletable = min(deletable, stamp.EpochMicros())
 	run, err := a.streams.prepare(req.StreamOps, pre.streams, stamp, mono, deletable, fenceStep{tenant: req.Tenant, out: fence}, outboxStep{next: a.appender.appended + 1, sender: req.Tenant})
@@ -1081,9 +1104,6 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		a.streams.applyConsumers(run)
 		return commitrequest.Answer{Kind: commitrequest.Committed, LSN: pre.promoted.LSN(), Ticket: pre.promoted, CommitPos: opt.None[commitrequest.CommitPos](), More: run.more(), NextDue: run.nextDue(), TickLeft: run.tickGone(),
 			OutboxDeliver: run.outboxDeliver(), OutboxDiscarded: run.outboxDiscarded(), OutboxSweepNext: run.outboxSweepNext()}, false, nil
-	}
-	if !a.clock.TryTake(stamp) {
-		return commitrequest.Answer{}, true, nil
 	}
 	var token [32]byte
 	if req.FencePrecondition != nil {

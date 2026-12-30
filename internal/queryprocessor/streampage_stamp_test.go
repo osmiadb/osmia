@@ -213,6 +213,141 @@ func TestConsumerStartAtTimestampDecisionSavedAtCreate(t *testing.T) {
 	checkCatalog("c_future", false)
 }
 
+// CREATE CONSUMER ... START AT TIMESTAMP <past> followed by ALTER CONSUMER or
+// ALTER STREAM RENAME in the same catalog transaction keeps the pending
+// commit-time decision and commits with takesLater == true.
+func TestCreateConsumerStartAtPastSurvivesAlterAndRenameInSameTx(t *testing.T) {
+	tPast := t0.Add(-10 * time.Second).UTC().Format(time.RFC3339Nano)
+	for _, tc := range []struct {
+		name     string
+		followUp string
+	}{
+		{"alter_consumer", "ALTER CONSUMER c_past SET max_deliver = 7"},
+		{"alter_stream_rename", "ALTER STREAM cs RENAME TO cs_renamed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t, true)
+			clk := &fixedClock{now: t0}
+			p := e.start(t, clk)
+			batch(t, p,
+				step("CREATE STREAM cs (type Nullable(STRING), payload Nullable(BYTES))"),
+				step("CREATE CONSUMER c_past ON cs START AT TIMESTAMP '"+tPast+"'"),
+				step(tc.followUp),
+			)
+			view, err := p.storage.View()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = view.Close() }()
+			cat := p.catalogs.Take(view.CatalogVersion())
+			nt, found, err := cat.Reader(view.Get).Name(catalog.PublicID, "c_past")
+			if err != nil || !found {
+				t.Fatalf("consumer c_past lookup = (%+v, %v, %v)", nt, found, err)
+			}
+			desc, found, err := cat.Reader(view.Get).Descriptor(nt.ID)
+			if err != nil || !found {
+				t.Fatalf("consumer c_past descriptor = (%v, %v)", found, err)
+			}
+			_, takesLater, err := desc.(*catalog.Consumer).CommittedStartTime()
+			if err != nil {
+				t.Fatalf("CommittedStartTime: %v", err)
+			}
+			if !takesLater {
+				t.Fatalf("%s: saved takesLater = false, want true", tc.name)
+			}
+		})
+	}
+}
+
+// A partial ASC page (PageSize: 1, !reachedUpper) with a lower _emitted_at
+// bound records the skipped _seq prefix (prevSeq, firstSeq] so a scheduled
+// event with _emitted_at >= T1 promoting into that gap triggers TX_CONFLICT,
+// while promoting an earlier event with stamp < T1 commits cleanly.
+func TestScanStreamPageScheduledPromotionConflict(t *testing.T) {
+	run := func(t *testing.T, name string, setup func(t *testing.T, p *Processor, clk *fixedClock), wantConflict bool) {
+		t.Helper()
+		e := newEnv(t, true)
+		clk := &fixedClock{now: t0}
+		p := e.start(t, clk)
+		batch(t, p,
+			step("CREATE TABLE marker (id INT64, PRIMARY KEY (id))"),
+			step("CREATE STREAM s (type Nullable(STRING), payload Nullable(BYTES))"),
+		)
+		sid := mustStreamID(t, p, "s")
+		setup(t, p, clk)
+		lo := t0.Add(15 * time.Second).UTC().Format(time.RFC3339Nano)
+		sql := "SELECT _seq FROM s WHERE _emitted_at >= TIMESTAMP '" + lo + "' ORDER BY _seq"
+
+		err := p.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(it *Interactive) (End, error) {
+			if _, err := it.Execute(Step{SQL: sql, PageSize: 1}); err != nil {
+				return Rollback, err
+			}
+			if _, err := it.Execute(step("INSERT INTO marker (id) VALUES (1)")); err != nil {
+				return Rollback, err
+			}
+			// Promote the scheduled event through the real StreamPromote path.
+			clk.now = t0.Add(120 * time.Second)
+			lsn := mustReadLSN(t, p.journal)
+			ans, err := p.adj.Commit(t.Context(), commitrequest.Request{
+				Snapshot:           lsn,
+				BaseCatalogVersion: ids.CatalogVersion(lsn),
+				StreamOps:          []commitrequest.StreamOp{commitrequest.StreamPromote{Stream: sid}},
+			})
+			if err != nil || ans.Kind != commitrequest.Committed {
+				t.Fatalf("%s: concurrent StreamPromote = (%+v, %v)", name, ans, err)
+			}
+			p.adj.Release(ans.Ticket)
+			<-p.storage.Wait(ans.LSN)
+			return Commit, nil
+		})
+		if wantConflict {
+			if errorReason(err) != reasons.TxConflict {
+				t.Fatalf("%s: err = %v, want TX_CONFLICT", name, err)
+			}
+		} else if err != nil {
+			t.Fatalf("%s: unexpected err = %v", name, err)
+		}
+	}
+
+	vis := t0.Add(100 * time.Second).UTC().Format(time.RFC3339Nano)
+	t.Run("gap_after_earlier_visible_conflicts", func(t *testing.T) {
+		run(t, "gap_after_earlier_visible_conflicts", func(t *testing.T, p *Processor, clk *fixedClock) {
+			clk.now = t0.Add(10 * time.Second)
+			batch(t, p, step("EMIT INTO s (type, payload) VALUES ('e1', X'01')"))
+			clk.now = t0.Add(20 * time.Second)
+			batch(t, p, step("EMIT INTO s (type, payload) VALUES ('sched', X'02') VISIBLE AT TIMESTAMP '"+vis+"'"))
+			clk.now = t0.Add(30 * time.Second)
+			batch(t, p, step("EMIT INTO s (type, payload) VALUES ('e3', X'03')"))
+			clk.now = t0.Add(40 * time.Second)
+			batch(t, p, step("EMIT INTO s (type, payload) VALUES ('e4', X'04')"))
+		}, true)
+	})
+
+	t.Run("no_earlier_visible_conflicts", func(t *testing.T) {
+		run(t, "no_earlier_visible_conflicts", func(t *testing.T, p *Processor, clk *fixedClock) {
+			clk.now = t0.Add(20 * time.Second)
+			batch(t, p, step("EMIT INTO s (type, payload) VALUES ('sched', X'02') VISIBLE AT TIMESTAMP '"+vis+"'"))
+			clk.now = t0.Add(30 * time.Second)
+			batch(t, p, step("EMIT INTO s (type, payload) VALUES ('e2', X'03')"))
+			clk.now = t0.Add(40 * time.Second)
+			batch(t, p, step("EMIT INTO s (type, payload) VALUES ('e3', X'04')"))
+		}, true)
+	})
+
+	t.Run("earlier_stamp_before_t1_commits", func(t *testing.T) {
+		run(t, "earlier_stamp_before_t1_commits", func(t *testing.T, p *Processor, clk *fixedClock) {
+			clk.now = t0.Add(5 * time.Second)
+			batch(t, p, step("EMIT INTO s (type, payload) VALUES ('early_sched', X'01') VISIBLE AT TIMESTAMP '"+vis+"'"))
+			clk.now = t0.Add(10 * time.Second)
+			batch(t, p, step("EMIT INTO s (type, payload) VALUES ('e2', X'02')"))
+			clk.now = t0.Add(30 * time.Second)
+			batch(t, p, step("EMIT INTO s (type, payload) VALUES ('e3', X'03')"))
+			clk.now = t0.Add(40 * time.Second)
+			batch(t, p, step("EMIT INTO s (type, payload) VALUES ('e4', X'04')"))
+		}, false)
+	})
+}
+
 func mustStreamID(t *testing.T, p *Processor, name string) ids.ObjectID {
 	t.Helper()
 	view, err := p.storage.View()

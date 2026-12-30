@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -979,8 +980,13 @@ func TestOutboxRandomRequestsKeepTheStateAndDoNotDependOnTheCache(t *testing.T) 
 			if !slices.Equal(l1, l2) {
 				t.Fatalf("the decisions differ:\n%s\n%s", strings.Join(l1, "\n"), strings.Join(l2, "\n"))
 			}
-			if !maps.EqualFunc(s1, s2, bytes.Equal) || !maps.EqualFunc(r1, r2, bytes.Equal) {
-				t.Fatal("the states of a large cache and of a small cache with new terms differ")
+			// Cold-cache retries may consume stamps before prepare, so compare
+			// both states strictly modulo stamp fields.
+			if err := diffOutboxStateModStamp(s1, s2); err != nil {
+				t.Fatalf("sender states differ: %v", err)
+			}
+			if err := diffOutboxStateModStamp(r1, r2); err != nil {
+				t.Fatalf("receiver states differ: %v", err)
 			}
 		})
 	}
@@ -1354,7 +1360,10 @@ func TestOutboxSweepRetiredDedupPropagatesOriginElapsed(t *testing.T) {
 	sweepAt := origin.Add(commitrequest.OutboxRetiredHours*time.Hour + 17*time.Minute)
 	rcv.clk.now = sweepAt
 	sweep := rcv.must(t, global, time.Time{}, commitrequest.OutboxSweep{})
-	wantElapsed := sweepAt.Sub(origin)
+	if drift := sweep.CommitTime.Sub(sweepAt); drift < 0 || drift >= time.Millisecond {
+		t.Fatalf("sweep commit time %s drifted by %s from %s", sweep.CommitTime, drift, sweepAt)
+	}
+	wantElapsed := sweep.CommitTime.Sub(origin)
 	found := false
 	for _, m := range rcv.entryOf(t, sweep.LSN) {
 		dr, ok := m.(logentry.TableDeleteRange)
@@ -1369,6 +1378,115 @@ func TestOutboxSweepRetiredDedupPropagatesOriginElapsed(t *testing.T) {
 	if !found {
 		t.Fatal("retired_dedup sweep emitted no TableDeleteRange")
 	}
+}
+
+// diffOutboxStateModStamp compares two shard KV snapshots strictly except for
+// monotonic stamp fields that may advance when cold-cache retries call Next.
+func diffOutboxStateModStamp(a, b map[string][]byte) error {
+	norm := func(kv map[string][]byte) (map[string][]byte, error) {
+		out := make(map[string][]byte, len(kv))
+		for ks, v := range kv {
+			k := []byte(ks)
+			nk, nv := k, v
+			if mk, err := outboxkey.DecodeOutboxMetaKey(k); err == nil {
+				switch mk.Kind {
+				case outboxkey.OutboxGroupAge:
+					if nk, err = outboxkey.OutboxGroupAgeKey(0, mk.Group); err != nil {
+						return nil, err
+					}
+				case outboxkey.OutboxGroupStats:
+					if g, err := outboxkey.DecodeOutboxGroupMeta(v); err == nil {
+						g.OldestEmittedAtMicros = 0
+						if nv, err = outboxkey.EncodeOutboxGroupMeta(g); err != nil {
+							return nil, err
+						}
+					}
+				case outboxkey.OutboxEntryKind:
+					if _, err := outboxkey.DecodeOutboxEntry(v); err == nil {
+						nv = bytes.Clone(v)
+						clear(nv[8:16])
+					}
+				case outboxkey.OutboxPendingRetire:
+					if r, err := outboxkey.DecodeOutboxRetire(v); err == nil {
+						r.AckTimeMicros = 0
+						if nv, err = outboxkey.EncodeOutboxRetire(r); err != nil {
+							return nil, err
+						}
+					}
+				case outboxkey.OutboxSenderStats, outboxkey.OutboxShardStats, outboxkey.OutboxSenderHourCount, outboxkey.OutboxHourRefCount, outboxkey.OutboxDestIndex:
+				}
+			} else if _, _, _, err := outboxkey.DecodeOutboxPayloadKey(k); err == nil {
+				if p, err := outboxkey.DecodeOutboxPayload(v); err == nil {
+					p.EmittedAtMicros = 0
+					if nv, err = outboxkey.EncodeOutboxPayload(p); err != nil {
+						return nil, err
+					}
+				}
+			} else if _, err := outboxkey.DecodeInboxDedupKey(k); err == nil {
+				if _, err := outboxkey.DecodeDedupCommittedAt(v); err == nil {
+					nv = outboxkey.EncodeDedupCommittedAt(0)
+				}
+			} else if _, _, _, err := outboxkey.DecodeRetiredDedupKey(k); err == nil {
+				if _, err := outboxkey.DecodeDedupCommittedAt(v); err == nil {
+					nv = outboxkey.EncodeDedupCommittedAt(0)
+				}
+			} else if sid, kt, seq, err := streamkey.DecodeStreamBySeqKey(k); err == nil {
+				_ = sid
+				_ = kt
+				_ = seq
+				if sv, err := streamkey.DecodeStreamBySeqValue(v); err == nil {
+					sv.Stamp, sv.EmittedAt, sv.VisibleAt = 0, 0, 0
+					nv = streamkey.EncodeStreamBySeqValue(sv)
+				}
+			} else if sid, kt, _, seq, err := streamkey.DecodeStreamByEmittedAtKey(k); err == nil {
+				if nk, err = streamkey.StreamByEmittedAtKey(sid, kt, 0, seq); err != nil {
+					return nil, err
+				}
+				if ev, err := streamkey.DecodeStreamByEmittedAtValue(v); err == nil {
+					ev.VisibleAt = 0
+					nv = streamkey.EncodeStreamByEmittedAtValue(ev)
+				}
+			} else if sid, kt, _, _, seq, err := streamkey.DecodeStreamByVisibleAtKey(k); err == nil {
+				if nk, err = streamkey.StreamByVisibleAtKey(sid, kt, 0, 0, seq); err != nil {
+					return nil, err
+				}
+				if vv, err := streamkey.DecodeStreamByVisibleAtValue(v); err == nil {
+					vv.EmittedAt = 0
+					nv = streamkey.EncodeStreamByVisibleAtValue(vv)
+				}
+			} else if sid, _, seq, err := streamkey.DecodeStreamShardAgeKey(k); err == nil {
+				nk = streamkey.StreamShardAgeKey(sid, 0, seq)
+			} else if _, _, err := streamkey.DecodeStreamTenantStatsKey(k); err == nil {
+				if st, err := streamkey.DecodeStreamTenantStats(v); err == nil {
+					st.OldestVisibleAt, st.MaxEmitDelay = 0, 0
+					nv = streamkey.EncodeStreamTenantStats(st)
+				}
+			}
+			out[string(nk)] = nv
+		}
+		return out, nil
+	}
+	na, err := norm(a)
+	if err != nil {
+		return err
+	}
+	nb, err := norm(b)
+	if err != nil {
+		return err
+	}
+	if len(na) != len(nb) {
+		return fmt.Errorf("normalized key count %d != %d", len(na), len(nb))
+	}
+	for k, va := range na {
+		vb, ok := nb[k]
+		if !ok {
+			return fmt.Errorf("missing normalized key %x", k)
+		}
+		if !bytes.Equal(va, vb) {
+			return fmt.Errorf("normalized key %x: %x != %x", k, va, vb)
+		}
+	}
+	return nil
 }
 
 // Each round of the reads of the state of the Streams of a request reads

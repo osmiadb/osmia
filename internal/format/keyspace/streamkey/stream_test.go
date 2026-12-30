@@ -346,7 +346,7 @@ func TestTheStreamValuesKeepTheirFields(t *testing.T) {
 	ts := streamkey.StreamTenantStats{
 		VisibleCount: 3, VisibleBytes: 1 << 40, OldestVisibleAt: math.MinInt64, OldestVisibleSeq: 7,
 		ScheduledCount: math.MaxUint64, ScheduledBytes: 5, NextScheduledAt: math.MaxInt64, NextScheduledSeq: math.MaxUint64 - 2, MinLivePos: math.MaxUint64 - 1,
-		MaxEmitDelay: math.MaxUint64 - 3,
+		MaxEmitDelay: math.MaxInt64 - 3,
 	}
 	if got, err := streamkey.DecodeStreamTenantStats(streamkey.EncodeStreamTenantStats(ts)); err != nil || got != ts {
 		t.Errorf("counts of a tenant: %+v, %v, want %+v", got, err, ts)
@@ -357,6 +357,10 @@ func TestTheStreamValuesKeepTheirFields(t *testing.T) {
 	}
 	if n, b := ts.Events(); n != 2 || b != 1<<40+5 {
 		t.Errorf("the events of a tenant are %d of %d bytes, want the sums of the visible and the scheduled ones", n, b)
+	}
+	negStats := streamkey.EncodeStreamTenantStats(streamkey.StreamTenantStats{MaxEmitDelay: -1})
+	if _, err := streamkey.DecodeStreamTenantStats(negStats); err == nil {
+		t.Error("DecodeStreamTenantStats accepted a negative MaxEmitDelay")
 	}
 }
 

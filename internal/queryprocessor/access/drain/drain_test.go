@@ -16,7 +16,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -252,7 +251,7 @@ func TestCheckPromotesDueScheduledEvents(t *testing.T) {
 	// not take the due event, even when the current clock is before At.
 	rStart := newMemReader(now)
 	cStart := memCatalog{descs: map[catalog.ObjectID]catalog.Descriptor{}}
-	streamWithConsumer(rStart, cStart, 10, 21, catalog.StartTime{At: nowMicros + 10, TakesLater: opt.Some(false)})
+	streamWithConsumer(rStart, cStart, 10, 21, catalog.StartTime{At: nowMicros + 10, Decision: catalog.StartDecisionCompares})
 	rStart.kv[string(dueKey)] = nil
 	putStreamStats(t, rStart, 10, kt, streamkey.StreamTenantStats{ScheduledCount: 1, NextScheduledAt: nowMicros})
 	if err := Check(rStart, cStart, nil, tn); err != nil {
@@ -263,7 +262,7 @@ func TestCheckPromotesDueScheduledEvents(t *testing.T) {
 	// event even when the current clock is before At.
 	rPast := newMemReader(now)
 	cPast := memCatalog{descs: map[catalog.ObjectID]catalog.Descriptor{}}
-	streamWithConsumer(rPast, cPast, 10, 22, catalog.StartTime{At: nowMicros + 10, TakesLater: opt.Some(true)})
+	streamWithConsumer(rPast, cPast, 10, 22, catalog.StartTime{At: nowMicros + 10, Decision: catalog.StartDecisionTakesLater})
 	rPast.kv[string(dueKey)] = nil
 	putStreamStats(t, rPast, 10, kt, streamkey.StreamTenantStats{ScheduledCount: 1, NextScheduledAt: nowMicros})
 	wantNotDrained(t, "saved TakesLater=true ignores current clock", Check(rPast, cPast, nil, tn), "pending", 1)

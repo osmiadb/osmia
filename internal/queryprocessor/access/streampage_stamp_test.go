@@ -161,7 +161,7 @@ func (m *countingStreamTxn) addBySeq(t *testing.T, kt keyspace.Tenant, seq ids.S
 	m.entries = append(m.entries, sortedKV{key: string(bySeq), value: val})
 }
 
-func (m *countingStreamTxn) setStats(t *testing.T, kt keyspace.Tenant, maxEmitDelay uint64) {
+func (m *countingStreamTxn) setStats(t *testing.T, kt keyspace.Tenant, maxEmitDelay ids.DurationMicros) {
 	t.Helper()
 	k, err := streamkey.StreamTenantStatsKey(pageStreamID, kt)
 	if err != nil {
@@ -275,9 +275,9 @@ func TestScanStreamPageAsyncEmitDistancePerTenant(t *testing.T) {
 			tx.addBySeq(t, kt, seq, ids.Stamp(at), at, i < windowSecs)
 			seq++
 		}
-		var delay uint64
+		var delay ids.DurationMicros
 		if withAsync {
-			delay = uint64(ids.EpochMicros((windowSecs+hourSecs+1)*secMicros) - ids.EpochMicros(windowSecs*secMicros))
+			delay = ids.Stamp((windowSecs + hourSecs + 1) * secMicros).DelaySince(ids.EpochMicros(windowSecs * secMicros))
 		}
 		tx.setStats(t, kt, delay)
 	}
@@ -326,7 +326,7 @@ func TestScanStreamPageSkippedKeysCountTowardScanBound(t *testing.T) {
 	asyncSeq := ids.StreamSeq(2 + skipCount)
 	asyncStamp := ids.Stamp((5000 + skipCount) * secMicros)
 	tx.addBySeq(t, kt, asyncSeq, asyncStamp, ids.EpochMicros(200*secMicros), true)
-	tx.setStats(t, kt, uint64(asyncStamp-ids.Stamp(200*secMicros)))
+	tx.setStats(t, kt, asyncStamp.DelaySince(ids.EpochMicros(200*secMicros)))
 	tx.sortEntries()
 
 	rng := StreamRange{Tenant: kt, Index: catalog.IndexEmittedAt, TimeLower: opt.Some[ids.EpochMicros](secMicros), TimeUpper: opt.Some[ids.EpochMicros](1000 * secMicros)}
@@ -463,5 +463,94 @@ func TestScanStreamPageRecordsEmittedAtReadRange(t *testing.T) {
 				t.Fatalf("recorded _emitted_at range = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// When both TimeLower and TimeUpper are present and TimeLower >= TimeUpper,
+// ScanStreamPage returns an empty non-cutoff result without scanning any key
+// even under a large MaxEmitDelay.
+func TestScanStreamPageInvertedTimeBoundsSkipScan(t *testing.T) {
+	kt := keyspace.ForTenant(typestest.TenantTypeID, "inv")
+	s := testRef()
+	tx := newCountingStreamTxn()
+	for i := range 5 {
+		at := ids.EpochMicros((i + 1) * 1000)
+		tx.addBySeq(t, kt, ids.StreamSeq(i+1), ids.Stamp(at), at, true)
+	}
+	tx.setStats(t, kt, ids.DurationMicros(10_000_000))
+	tx.sortEntries()
+
+	for _, tc := range []struct {
+		name   string
+		lo, hi ids.EpochMicros
+	}{
+		{"greater", 5000, 1000},
+		{"equal", 3000, 3000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tx.resetCounts()
+			rng := StreamRange{Tenant: kt, Index: catalog.IndexEmittedAt, TimeLower: opt.Some(tc.lo), TimeUpper: opt.Some(tc.hi)}
+			got, res := runCountingPage(t, tx, s, kt, rng, StreamPageOptions{ScanLimit: mustBytesLimit(t, 128)}, 10)
+			if len(got) != 0 || tx.keysRead != 0 || res.HasMore || res.CutOff || len(tx.recordedFull) != 0 {
+				t.Fatalf("inverted bounds got rows=%v keysRead=%d res=%+v ranges=%d, want empty zero-read result", got, tx.keysRead, res, len(tx.recordedFull))
+			}
+		})
+	}
+}
+
+// visibleReader.skippedRow populates the TENANT KEY column so page tokens built
+// on skipped keys preserve the tenant column for ORDER BY <tenant_col>, _seq.
+func TestScanStreamPageSkippedRowPopulatesTenantKey(t *testing.T) {
+	const secMicros = 1_000_000
+	kt := keyspace.ForTenant(typestest.TenantTypeID, "acme")
+	s := catalog.StreamRef{
+		Kind: catalog.KindStream,
+		ID:   pageStreamID,
+		Name: "public.s",
+		Events: &catalog.EventSchema{
+			ColumnSchema: catalog.ColumnSchema{
+				Columns: []catalog.Column{
+					{ID: 1, Name: "tn", Type: types.Of(types.String)},
+					{ID: 2, Name: "p", Type: typestest.Nullable(types.Of(types.Bytes))},
+				},
+				MaxColumnID:  2,
+				TenantColumn: 1,
+				TenantType:   typestest.TenantTypeID,
+			},
+		},
+	}
+	tx := newCountingStreamTxn()
+	tx.addBySeq(t, kt, 1, ids.Stamp(100*secMicros), ids.EpochMicros(100*secMicros), true)
+	for i := range 20 {
+		at := ids.EpochMicros((5000 + i) * secMicros)
+		tx.addBySeq(t, kt, ids.StreamSeq(2+i), ids.Stamp(at), at, false)
+	}
+	asyncSeq := ids.StreamSeq(22)
+	asyncStamp := ids.Stamp(5020 * secMicros)
+	tx.addBySeq(t, kt, asyncSeq, asyncStamp, ids.EpochMicros(200*secMicros), true)
+	tx.setStats(t, kt, asyncStamp.DelaySince(ids.EpochMicros(200*secMicros)))
+	tx.sortEntries()
+
+	rng := StreamRange{Tenant: kt, Index: catalog.IndexEmittedAt, TimeLower: opt.Some[ids.EpochMicros](secMicros), TimeUpper: opt.Some[ids.EpochMicros](1000 * secMicros)}
+	_, res := runCountingPage(t, tx, s, kt, rng, StreamPageOptions{ScanLimit: mustBytesLimit(t, 400)}, 100)
+	if !res.CutOff || !res.HasMore {
+		t.Fatalf("expected page cutoff on skipped keys, got %+v", res)
+	}
+	if res.LastScannedRow[catalog.EventSystemColumnCount].Kind() != types.String || res.LastScannedRow[catalog.EventSystemColumnCount].AsString() != "acme" {
+		t.Fatalf("skipped LastScannedRow tenant col = %+v, want string \"acme\"", res.LastScannedRow[catalog.EventSystemColumnCount])
+	}
+}
+
+// Scheduled-event lookahead checks only the index key without issuing a second
+// lookup for the lookahead entry's by-ID record.
+func TestScanScheduledPageLookaheadUsesSingleLookup(t *testing.T) {
+	tx, s := newScheduledTxn(t, 10, keyspace.NoTenant())
+	tx.lookupCount = 0
+	got, res := scheduledPageOf(t, tx, s, StreamRange{Tenant: keyspace.NoTenant()}, StreamPageOptions{ScanLimit: UnlimitedPageScan()}, 1)
+	if len(got) != 1 || !res.HasMore || res.CutOff {
+		t.Fatalf("scheduled page got=%v res=%+v, want 1 row with HasMore=true CutOff=false", got, res)
+	}
+	if tx.lookupCount != 1 {
+		t.Fatalf("scheduled lookahead performed %d lookups, want 1", tx.lookupCount)
 	}
 }

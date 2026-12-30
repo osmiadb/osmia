@@ -192,9 +192,10 @@ func checkColumnTypes(t *catalog.Table) error {
 // the change of the size of the definition, as catalog.CheckGrowth checks.
 // Nothing is written when a limit fails.
 //
-// A Schedule with an anchor at the commit goes through PutOnCommit: the
-// commit writes the definition with its commit time in that anchor. The time is a fixed-size field, so the definition has the
-// size that the limits checked.
+// A Schedule with an anchor at the commit, or a Consumer with a START AT
+// TIMESTAMP decision at the commit, goes through PutOnCommit: the commit
+// writes the definition with its commit-time value in that fixed-size field,
+// so the definition has the size that the limits checked.
 func putDefinition(tx Txn, d catalog.Descriptor, name string) error {
 	return putNamed(tx, d, qualifiedIdent(name))
 }
@@ -231,29 +232,18 @@ func putWithLazyName(tx Txn, d catalog.Descriptor, resolveName func() (dberr.Ide
 	if err != nil {
 		return err
 	}
-	if c, ok := d.(*catalog.Consumer); ok && c.StampsAtCommit() {
-		c = c.Clone()
-		placeholder, err := catalog.EncodeDescriptor(c.Placeholder())
-		if err != nil {
-			return err
-		}
-		after := before + int64(len(placeholder))
-		if found {
-			after -= int64(len(old))
-		}
-		if err := catalog.CheckGrowth(before, after); err != nil {
-			return err
-		}
-		return tx.PutOnCommit(key, placeholder, func(commitTime time.Time) ([]byte, error) {
-			return catalog.EncodeDescriptor(c.AtCommit(commitTime))
-		})
-	}
 	after := before + int64(len(descriptor))
 	if found {
 		after -= int64(len(old))
 	}
 	if err := catalog.CheckGrowth(before, after); err != nil {
 		return err
+	}
+	if c, ok := d.(*catalog.Consumer); ok && c.StampsAtCommit() {
+		c = c.Clone()
+		return tx.PutOnCommit(key, descriptor, func(commitTime time.Time) ([]byte, error) {
+			return catalog.EncodeDescriptor(c.AtCommit(commitTime))
+		})
 	}
 	if s, ok := d.(*catalog.Schedule); ok && s.StampsAtCommit() {
 		s = s.Clone()

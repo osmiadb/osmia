@@ -160,7 +160,10 @@ func buildConsumerSet(v *statemachine.View, global bool) (*ConsumerSet, error) {
 					if !found || !ok {
 						return fmt.Errorf("the stream %d has the consumer %d, which has no definition of a consumer", st.ID, a.ID)
 					}
-					ac := adjudicatorConsumer(c)
+					ac, err := adjudicatorConsumer(c)
+					if err != nil {
+						return err
+					}
 					ac.TenantType = st.Schema.TenantType
 					set.consumers[a.ID] = ac
 					sst.consumers = append(sst.consumers, a.ID)
@@ -296,12 +299,13 @@ func adjudicatorQueue(q *catalog.Queue, name dberr.Ident) adjudicator.Consumer {
 	}, q.DeliveryPolicy, q.TenantDeliveryLimits, catalog.ConsumerCompletedMaxAgeDefaultMicros)
 }
 
-func adjudicatorConsumer(c *catalog.Consumer) adjudicator.Consumer {
+func adjudicatorConsumer(c *catalog.Consumer) (adjudicator.Consumer, error) {
 	out := withDelivery(adjudicator.Consumer{
 		ID:     c.ID,
 		Stream: c.Stream,
 		Paused: c.PausedAt.IsSome(),
 	}, c.DeliveryPolicy, c.TenantDeliveryLimits, catalog.ConsumerCompletedMaxAgeDefaultMicros)
+	var convErr error
 	catalog.MatchConsumerStart(c.Start, catalog.ConsumerStartCases[struct{}]{
 		Earliest: func(catalog.StartEarliest) struct{} {
 			out.Start = adjudicator.ConsumerStartEarliest
@@ -311,14 +315,22 @@ func adjudicatorConsumer(c *catalog.Consumer) adjudicator.Consumer {
 			out.Start = adjudicator.ConsumerStartLatest
 			return struct{}{}
 		},
-		Time: func(s catalog.StartTime) struct{} {
+		Time: func(catalog.StartTime) struct{} {
+			at, takesLater, err := c.CommittedStartTime()
+			if err != nil {
+				convErr = err
+				return struct{}{}
+			}
 			out.Start = adjudicator.ConsumerStartTime
-			out.StartAtMicros = s.At
-			out.StartTakesLater, _ = s.TakesLater.Get()
+			out.StartAtMicros = at
+			out.StartTakesLater = takesLater
 			return struct{}{}
 		},
 	})
-	return out
+	if convErr != nil {
+		return adjudicator.Consumer{}, convErr
+	}
+	return out, nil
 }
 
 const maxCachedConsumerSets = 4

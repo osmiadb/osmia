@@ -461,6 +461,44 @@ func (c *streamCache) heldDelivery(ops []commitrequest.StreamOp, loads *streamLo
 	return outcomes, held, false, err
 }
 
+// hasDueScheduled reports whether any stream in loads has a scheduled event
+// due at stamp. ok is false when the cache no longer holds a stream's
+// scheduled head window or catalog version.
+func (c *streamCache) hasDueScheduled(loads *streamLoads, stamp ids.Stamp, mono clock.Mono) (due, ok bool, err error) {
+	if loads == nil || len(loads.streams) == 0 {
+		return false, true, nil
+	}
+	r, ok := c.newRun(loads, stamp, mono, stamp.EpochMicros(), 0)
+	if !ok {
+		return false, false, nil
+	}
+	if r.str.set.BackgroundPaused() && !defectOn(defectBackgroundPausedIgnored) {
+		return false, true, nil
+	}
+	for _, id := range loads.streams {
+		s := r.str.stream(id)
+		fkv, ab, ok := r.str.kv.First(s.scheds).Unwrap()
+		if !ok {
+			if ab.IsFault() {
+				return false, false, ab.Err()
+			}
+			return false, false, nil
+		}
+		kv, found := fkv.Get()
+		if !found {
+			continue
+		}
+		_, at, _, err := streamkey.DecodeStreamShardSchedKey(kv.Key)
+		if err != nil {
+			return false, false, fmt.Errorf("stream %d: %w", s.id, err)
+		}
+		if r.str.due(at) {
+			return true, true, nil
+		}
+	}
+	return false, true, nil
+}
+
 // prepare decides ops at stamp, monotonic reading mono, and age-deletion
 // cutoff deletable without modifying the cache. It returns (nil, nil) when
 // more state must be preloaded.

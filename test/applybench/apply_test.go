@@ -38,15 +38,14 @@ const keys = 4096
 // leaderTime is the leader time of each entry.
 var leaderTime = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 
-// entries returns one encoded entry for each key. An entry has puts table
-// changes, each with a value of 100 bytes.
-func entries(b *testing.B, puts int) [][]byte {
+// encodeBatch writes one encoded entry for each cycling key starting at
+// offset, with strictly growing stamps base + offset + i.
+func encodeBatch(b *testing.B, dst [][]byte, puts, offset int) {
 	b.Helper()
 	value := make([]byte, 100)
-	encoded := make([][]byte, keys)
 	base := ids.StampOf(leaderTime)
-	for i := range encoded {
-		e := logentry.Entry{LeaderTime: base.Add(ids.DurationMicros(i))}
+	for i := range dst {
+		e := logentry.Entry{LeaderTime: base.Add(ids.DurationMicros(offset + i))}
 		for p := range puts {
 			e.Mutations = append(e.Mutations, logentry.TablePut{Key: fmt.Appendf(nil, "key %06d %02d", i, p), Value: value})
 		}
@@ -54,9 +53,8 @@ func entries(b *testing.B, puts int) [][]byte {
 		if err != nil {
 			b.Fatalf("EncodeEntry: %v", err)
 		}
-		encoded[i] = data
+		dst[i] = data
 	}
-	return encoded
 }
 
 // machine returns a Machine with the empty state on a disk in memory. It
@@ -75,12 +73,20 @@ func machine(b *testing.B) *statemachine.Machine {
 	return m
 }
 
-// apply applies b.N entries to m, and times only that.
-func apply(b *testing.B, m *statemachine.Machine, encoded [][]byte) {
+// apply applies b.N entries to m, and times only Apply. It re-encodes batches
+// of keys entries with the timer stopped so stamps strictly grow past keys.
+func apply(b *testing.B, m *statemachine.Machine, puts int) {
 	b.Helper()
+	encoded := make([][]byte, keys)
+	encodeBatch(b, encoded, puts, 0)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
+		if i > 0 && i%keys == 0 {
+			b.StopTimer()
+			encodeBatch(b, encoded, puts, i)
+			b.StartTimer()
+		}
 		if err := m.Apply(logentry.LSN(i+1), encoded[i%keys]); err != nil {
 			b.Fatal(err)
 		}
@@ -93,7 +99,7 @@ func apply(b *testing.B, m *statemachine.Machine, encoded [][]byte) {
 func BenchmarkApply(b *testing.B) {
 	for _, puts := range []int{1, 10} {
 		b.Run(fmt.Sprintf("puts=%d", puts), func(b *testing.B) {
-			apply(b, machine(b), entries(b, puts))
+			apply(b, machine(b), puts)
 		})
 	}
 }
@@ -102,14 +108,13 @@ func BenchmarkApply(b *testing.B) {
 // that never waits, as on a server whose CPUs all have work.
 func BenchmarkApplyBusy(b *testing.B) {
 	m := machine(b)
-	encoded := entries(b, 1)
 	var stop atomic.Bool
 	busy := testworkers.Start(runtime.GOMAXPROCS(0)-1, func(int) error {
 		for !stop.Load() {
 		}
 		return nil
 	})
-	apply(b, m, encoded)
+	apply(b, m, 1)
 	stop.Store(true)
 	if err := busy.Wait(); err != nil {
 		b.Fatal(err)

@@ -2043,7 +2043,7 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]i
 	m := newSchedRefModel(shardCap, c.MaxInflight)
 
 	commitEmits := func(emits []commitrequest.StreamEmit) {
-		m.promoteAt(e.a.clock.PeekNext(opt.None[ids.Stamp]()).Time().UnixMicro())
+		m.promoteAt(e.a.clock.peekNow().Time().UnixMicro())
 		for len(emits) > 0 {
 			before := e.j.last
 			n := min(len(emits), 500)
@@ -2092,7 +2092,7 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]i
 			cur := e.a.streams.cons.scheds[c.ID]
 			wasLoaded := cur != nil && cur.loaded
 			before := e.j.last
-			peek := e.a.clock.PeekNext(opt.None[ids.Stamp]()).Time().UnixMicro()
+			peek := e.a.clock.peekNow().Time().UnixMicro()
 			ans, err := e.commitOps(t, commitrequest.ConsumerDeliver{Stream: c.Stream, Consumer: c.ID, Max: limit})
 			if err != nil || ans.Kind != Committed {
 				t.Fatalf("step %d: ConsumerDeliver = %+v, %v", step, ans, err)
@@ -2133,7 +2133,7 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]i
 			cur := e.a.streams.cons.scheds[c.ID]
 			wasLoaded := cur != nil && cur.loaded
 			before := e.j.last
-			peek := e.a.clock.PeekNext(opt.None[ids.Stamp]()).Time().UnixMicro()
+			peek := e.a.clock.peekNow().Time().UnixMicro()
 			ans, err := e.commitOps(t, commitrequest.ConsumerDeliver{Stream: c.Stream, Consumer: c.ID, Max: limit})
 			if err != nil || ans.Kind != Committed {
 				t.Fatalf("step %d: ConsumerDeliver = %+v, %v", step, ans, err)
@@ -2267,7 +2267,7 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]i
 			m.reached["clock advance"]++
 		case r == 13:
 			tn := hot[rnd.IntN(len(hot))]
-			now := e.a.clock.PeekNext(opt.None[ids.Stamp]()).Time().UnixMicro()
+			now := e.a.clock.peekNow().Time().UnixMicro()
 			m.promoteAt(now)
 			before := e.j.last
 			e.mustCommit(t, commitrequest.StreamTruncate{Stream: 1, Tenant: tenantOfParts(tn != "", testTenantType, tn)})
@@ -2794,6 +2794,9 @@ func TestAnExtensionPastTheEndOfTimestampFails(t *testing.T) {
 	if after := inflight(); !reflect.DeepEqual(after, before) {
 		t.Fatalf("after the extension that failed, the delivery is %+v, want %+v", after, before)
 	}
+	// The rejected request may consume a stamp before failing; recompute the
+	// exact inclusive boundary for the next commit attempt.
+	edge = ids.DurationMicros(e.a.Stamp().Next().Time().UnixMicro()) + c.AckWaitMicros
 	if err := extend(int64(edge)); err != nil {
 		t.Fatalf("an extension up to the end of TIMESTAMP = %v", err)
 	}

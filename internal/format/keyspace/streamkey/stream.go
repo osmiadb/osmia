@@ -824,7 +824,7 @@ type StreamTenantStats struct {
 	// of the entry that assigned an event's sequence number and the event's
 	// emitted_at, in microseconds, over events added while the tenant holds
 	// events in the stream.
-	MaxEmitDelay uint64
+	MaxEmitDelay ids.DurationMicros
 }
 
 // Events returns the number of the events of s, visible and scheduled, and
@@ -846,13 +846,17 @@ func EncodeStreamTenantStats(s StreamTenantStats) []byte {
 	v = keyenc.AppendTime(v, s.NextScheduledAt)
 	v = binary.BigEndian.AppendUint64(v, uint64(s.NextScheduledSeq))
 	v = binary.BigEndian.AppendUint64(v, uint64(s.MinLivePos))
-	return binary.BigEndian.AppendUint64(v, s.MaxEmitDelay)
+	return keyenc.AppendDuration(v, s.MaxEmitDelay)
 }
 
 // DecodeStreamTenantStats reads a value that EncodeStreamTenantStats made.
 func DecodeStreamTenantStats(value []byte) (StreamTenantStats, error) {
 	if len(value) != StreamTenantStatsValueSize {
 		return StreamTenantStats{}, fmt.Errorf("decode the counts of the events of a tenant: the value has %d bytes, want %d", len(value), StreamTenantStatsValueSize)
+	}
+	maxEmitDelay := keyenc.DecodeDuration(value[72:])
+	if maxEmitDelay < 0 {
+		return StreamTenantStats{}, fmt.Errorf("decode the counts of the events of a tenant: max_emit_delay %d is negative", maxEmitDelay)
 	}
 	return StreamTenantStats{
 		VisibleCount:     binary.BigEndian.Uint64(value),
@@ -864,7 +868,7 @@ func DecodeStreamTenantStats(value []byte) (StreamTenantStats, error) {
 		NextScheduledAt:  keyenc.DecodeTime(value[48:]),
 		NextScheduledSeq: ids.StreamSeq(binary.BigEndian.Uint64(value[56:])),
 		MinLivePos:       ids.StreamPos(binary.BigEndian.Uint64(value[64:])),
-		MaxEmitDelay:     binary.BigEndian.Uint64(value[72:]),
+		MaxEmitDelay:     maxEmitDelay,
 	}, nil
 }
 

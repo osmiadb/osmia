@@ -1877,7 +1877,11 @@ func (cc *Checker) addSeeks(env Env, lsn logentry.LSN, s *cshard, stmts entryDLQ
 			}
 			k.at = v.stats.SeekFloorAt
 			k.past = v.stats.SeekFloor == consumerkey.SeekFloorTimePast
-			if now := env.History.LeaderTime[lsn].UnixMicro(); k.at > ids.EpochMicros(now) {
+			now := env.History.LeaderTime[lsn].UnixMicro()
+			if wantPast := k.at <= ids.EpochMicros(now); k.past != wantPast {
+				env.Findings.AddViolation("TX-3", "the committed entry at LSN %d of a SEEK TO TIMESTAMP of the Consumer %s %s saved SeekFloor %d for target %d microseconds at leader time %d, want past=%t", lsn, cc.consumerName(d.group.consumer), describeGroupTenant(d.group), v.stats.SeekFloor, k.at, now, wantPast)
+			}
+			if k.at > ids.EpochMicros(now) {
 				env.Findings.AddViolation("TX-3", "the committed entry at LSN %d of a SEEK TO TIMESTAMP of the Consumer %s %s takes the events from %d microseconds, after its leader time %d, and the place of the load is before NOW()", lsn, cc.consumerName(d.group.consumer), describeGroupTenant(d.group), k.at, now)
 			}
 		case syntax.SeekSeq:

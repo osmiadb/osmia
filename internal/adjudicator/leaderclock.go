@@ -67,33 +67,6 @@ func (l *LeaderClock) MonoNow() clock.Mono { return l.base.MonoNow() }
 func (l *LeaderClock) Next(cause opt.Val[ids.Stamp]) ids.Stamp {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	t := l.peekNext(cause)
-	l.last = opt.Some(t)
-	return t
-}
-
-// PeekNext returns max(last + 1us, W, cause + 1us) without recording it as
-// last, so callers that may retry preload or append nothing do not burn a stamp.
-func (l *LeaderClock) PeekNext(cause opt.Val[ids.Stamp]) ids.Stamp {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.peekNext(cause)
-}
-
-// TryTake records stamp as last if it is strictly after the current last
-// stamp (or if last is unset). It returns false when another caller moved last
-// to or past stamp after PeekNext.
-func (l *LeaderClock) TryTake(stamp ids.Stamp) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if last, ok := l.last.Get(); ok && stamp <= last && !defectOn(defectLeaderTimeGoesBack) {
-		return false
-	}
-	l.last = opt.Some(stamp)
-	return true
-}
-
-func (l *LeaderClock) peekNext(cause opt.Val[ids.Stamp]) ids.Stamp {
 	t := ids.StampOf(l.base.Now())
 	if last, ok := l.last.Get(); ok && !defectOn(defectLeaderTimeGoesBack) {
 		if next := last.Next(); next > t {
@@ -105,6 +78,7 @@ func (l *LeaderClock) peekNext(cause opt.Val[ids.Stamp]) ids.Stamp {
 			t = next
 		}
 	}
+	l.last = opt.Some(t)
 	return t
 }
 

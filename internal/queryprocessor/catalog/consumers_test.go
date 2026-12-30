@@ -43,7 +43,7 @@ func someConsumers() []*Consumer {
 	lowest.DeadLetterMaxSizePerTenant = opt.Some[uint64](DeadLetterMaxSizeMinBytes)
 	lowest.CompletedMaxAge, lowest.CompletedMaxSize = opt.Some[ids.DurationMicros](0), opt.Some(CompletedMaxSizeMinBytes)
 	highest := newConsumer(math.MaxUint64)
-	highest.Start = StartTime{At: -1}
+	highest.Start = StartTime{At: -1, Decision: StartDecisionTakesLater}
 	highest.MaxInflightPerTenant, highest.AckWait, highest.MaxDeliver = opt.Some[uint64](ConsumerMaxInflightPerTenantMax), ConsumerAckWaitMaxMicros, ConsumerMaxDeliverMax
 	highest.MaxDefer = ConsumerMaxDeferMax
 	highest.RetryDelayMin, highest.RetryDelayMax = ConsumerRetryDelayMaxMicros, ConsumerRetryDelayMaxMicros
@@ -162,11 +162,19 @@ func TestTheCatalogRefusesAConsumerThatABuildCannotUse(t *testing.T) {
 		{"a time with earliest start", func(m *internalv1.ConsumerDescriptor) {
 			m.StartAtKind, m.StartAtMicros = internalv1.ConsumerStartAt_CONSUMER_START_AT_EARLIEST, 1
 		}},
-		{"a takes_later with earliest start", func(m *internalv1.ConsumerDescriptor) {
-			m.StartAtKind, m.StartAtTakesLater = internalv1.ConsumerStartAt_CONSUMER_START_AT_EARLIEST, new(true)
+		{"a start_at_decision with earliest start", func(m *internalv1.ConsumerDescriptor) {
+			m.StartAtKind, m.StartAtDecision = internalv1.ConsumerStartAt_CONSUMER_START_AT_EARLIEST, internalv1.ConsumerStartAtDecision_CONSUMER_START_AT_DECISION_TAKES_LATER
 		}},
-		{"a takes_later with latest start", func(m *internalv1.ConsumerDescriptor) {
-			m.StartAtKind, m.StartAtTakesLater = internalv1.ConsumerStartAt_CONSUMER_START_AT_LATEST, new(false)
+		{"a start_at_decision with latest start", func(m *internalv1.ConsumerDescriptor) {
+			m.StartAtKind, m.StartAtDecision = internalv1.ConsumerStartAt_CONSUMER_START_AT_LATEST, internalv1.ConsumerStartAtDecision_CONSUMER_START_AT_DECISION_COMPARES
+		}},
+		{"an unspecified start_at_decision with time start", func(m *internalv1.ConsumerDescriptor) {
+			m.StartAtKind, m.StartAtMicros = internalv1.ConsumerStartAt_CONSUMER_START_AT_TIME, 1
+			m.StartAtDecision = internalv1.ConsumerStartAtDecision_CONSUMER_START_AT_DECISION_UNSPECIFIED
+		}},
+		{"an unknown start_at_decision with time start", func(m *internalv1.ConsumerDescriptor) {
+			m.StartAtKind, m.StartAtMicros = internalv1.ConsumerStartAt_CONSUMER_START_AT_TIME, 1
+			m.StartAtDecision = 9
 		}},
 		{"a time with no time to start", func(m *internalv1.ConsumerDescriptor) { m.StartAtMicros = 1 }},
 		{"a paused time with no pause", func(m *internalv1.ConsumerDescriptor) { m.PausedAtMicros = 1 }},
@@ -401,14 +409,24 @@ func TestConsumerStartTimeStampsAtCommitWithFixedSize(t *testing.T) {
 	c := newConsumer(7)
 	c.Start = StartTime{At: 1_000_000}
 	if !c.StampsAtCommit() {
-		t.Fatal("StartTime without TakesLater should StampsAtCommit")
+		t.Fatal("StartTime with StartDecisionPending should StampsAtCommit")
 	}
 	if _, _, err := c.CommittedStartTime(); err == nil {
 		t.Fatal("CommittedStartTime should fail before commit")
 	}
-	ph, err := EncodeDescriptor(c.Placeholder())
+	pendingEnc, err := EncodeDescriptor(c)
 	if err != nil {
 		t.Fatal(err)
+	}
+	pendingDec, err := DecodeDescriptor(7, pendingEnc)
+	if err != nil {
+		t.Fatalf("DecodeDescriptor(pending): %v", err)
+	}
+	if !pendingDec.(*Consumer).StampsAtCommit() {
+		t.Fatal("decoded pending consumer should preserve StampsAtCommit")
+	}
+	if _, _, err := pendingDec.(*Consumer).CommittedStartTime(); err == nil {
+		t.Fatal("decoded pending consumer CommittedStartTime should fail")
 	}
 	pastEnc, err := EncodeDescriptor(c.AtCommit(time.UnixMicro(1_000_000)))
 	if err != nil {
@@ -418,8 +436,8 @@ func TestConsumerStartTimeStampsAtCommitWithFixedSize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(ph) != len(pastEnc) || len(ph) != len(futureEnc) {
-		t.Fatalf("encoded sizes differ: placeholder=%d past=%d future=%d", len(ph), len(pastEnc), len(futureEnc))
+	if len(pendingEnc) != len(pastEnc) || len(pendingEnc) != len(futureEnc) {
+		t.Fatalf("encoded sizes differ: pending=%d past=%d future=%d", len(pendingEnc), len(pastEnc), len(futureEnc))
 	}
 	past, err := DecodeDescriptor(7, pastEnc)
 	if err != nil {

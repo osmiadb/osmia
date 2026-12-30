@@ -1,6 +1,7 @@
 package node
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -16,9 +17,23 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
-type mutableNodeClock struct{ now time.Time }
+type mutableNodeClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
 
-func (c *mutableNodeClock) Now() time.Time      { return c.now }
+func (c *mutableNodeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *mutableNodeClock) set(t time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = t
+}
+
 func (c *mutableNodeClock) MonoNow() clock.Mono { return clock.MonoFromElapsed(0) }
 
 // While the OS clock stands still, commits on two distinct shards share the
@@ -130,7 +145,7 @@ func TestConsumerStartAtTimestampUsesSavedDecisionOnFirstEvent(t *testing.T) {
 
 	// Jump forward 1 minute so tFuture is now in the past when the first event
 	// initializes ConsumerShardMeta on the Global Shard.
-	clk.now = t0.Add(time.Minute)
+	clk.set(t0.Add(time.Minute))
 	if _, err := executeTx(lead, t.Context(), tenant.Key{}, []queryprocessor.Step{
 		{SQL: "EMIT INTO cs (type, payload) VALUES ('e1', X'01')"},
 	}, nil, nil); err != nil {

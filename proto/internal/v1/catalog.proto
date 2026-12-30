@@ -628,12 +628,23 @@ message ConsumerDescriptor {
   //
   // Skip: as max_inflight.
   optional uint64 completed_max_size_bytes = 23;
-  // For CONSUMER_START_AT_TIME, whether start_at_micros was at or before the
-  // commit time of CREATE CONSUMER, so every event that becomes visible later
-  // is taken regardless of later clock steps. Absent for other start kinds.
+  // For CONSUMER_START_AT_TIME, records whether start_at_micros was at or
+  // before the commit time of CREATE CONSUMER (TAKES_LATER), after it
+  // (COMPARES), or pending commit (PENDING inside an uncommitted transaction
+  // placeholder). UNSPECIFIED for other start kinds.
   //
   // Skip: as max_inflight.
-  optional bool start_at_takes_later = 24;
+  ConsumerStartAtDecision start_at_decision = 24;
+}
+
+// ConsumerStartAtDecision records the commit-time comparison for
+// CONSUMER_START_AT_TIME. PENDING is only valid inside an uncommitted
+// transaction placeholder and is replaced at commit time.
+enum ConsumerStartAtDecision {
+  CONSUMER_START_AT_DECISION_UNSPECIFIED = 0;
+  CONSUMER_START_AT_DECISION_PENDING = 1;
+  CONSUMER_START_AT_DECISION_TAKES_LATER = 2;
+  CONSUMER_START_AT_DECISION_COMPARES = 3;
 }
 
 // ScheduleDescriptor is the definition of a Schedule. A limit that the

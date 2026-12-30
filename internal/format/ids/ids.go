@@ -42,7 +42,11 @@
 // Go conversion. The package imports only internal/opt.
 package ids
 
-import "time"
+import (
+	"math"
+	"math/bits"
+	"time"
+)
 
 // ObjectID is the ID of a namespace, nominal type, table, Stream, Queue,
 // Consumer, Schedule, or token. The instance gives the IDs from 1 up, and
@@ -125,6 +129,19 @@ func (e EpochMicros) Time() time.Time {
 // around past the range of an EpochMicros.
 func (e EpochMicros) Add(d DurationMicros) EpochMicros { return e + EpochMicros(d) }
 
+// StampAfter returns the stamp d microseconds after e. When d is negative or
+// the sum exceeds math.MaxInt64, it returns math.MaxInt64 and false.
+func (e EpochMicros) StampAfter(d DurationMicros) (Stamp, bool) {
+	if d < 0 {
+		return Stamp(math.MaxInt64), false
+	}
+	sum, carry := bits.Add64(uint64(e)^1<<63, uint64(d), 0)
+	if carry != 0 {
+		return Stamp(math.MaxInt64), false
+	}
+	return Stamp(sum ^ 1<<63), true
+}
+
 // Sub returns the time d before e. Like the difference of two int64, it
 // wraps around past the range of an EpochMicros.
 func (e EpochMicros) Sub(d DurationMicros) EpochMicros { return e - EpochMicros(d) }
@@ -161,6 +178,20 @@ func (s Stamp) Add(d DurationMicros) Stamp { return s + Stamp(d) }
 // Sub returns the stamp d before s. Like the difference of two int64, it
 // wraps around past the range of a Stamp.
 func (s Stamp) Sub(d DurationMicros) Stamp { return s - Stamp(d) }
+
+// DelaySince returns the non-negative difference from at to s in
+// microseconds, returning 0 when s is not after at and saturating at
+// math.MaxInt64.
+func (s Stamp) DelaySince(at EpochMicros) DurationMicros {
+	if int64(s) <= int64(at) {
+		return 0
+	}
+	diff := uint64(s) - uint64(at)
+	if diff > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return DurationMicros(diff)
+}
 
 // DurationMicros is a length of time, in microseconds.
 type DurationMicros int64

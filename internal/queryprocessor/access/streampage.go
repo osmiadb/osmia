@@ -79,8 +79,9 @@ type StreamPageOptions struct {
 // stamps stored in StreamBySeqValue and the tenant's maximum async emit
 // delay from StreamTenantStats, skips entries whose emitted_at falls outside
 // time while counting skipped keys toward the scan bound, and records a read
-// range on the index by emitted_at when reaching the upper end of the range
-// (or on the first page for DESC).
+// range on the index by emitted_at for the part that the lower time bound
+// skips, and for the whole time range when reaching its upper end (or on the
+// first page for DESC).
 func ScanStreamPage(tx source.EventScanSource, src catalog.ReadSource, acct *account.Statement, s catalog.StreamRef, seq, time StreamRange, opts StreamPageOptions, fn func(values []types.Value, size int) (PageAction, error)) (PageScanResult, error) {
 	id := s.ID
 	r := StreamRange{Tenant: seq.Tenant, SeqLower: seq.SeqLower, SeqUpper: seq.SeqUpper}
@@ -126,54 +127,31 @@ func ScanStreamPage(tx source.EventScanSource, src catalog.ReadSource, acct *acc
 		}
 		return tx.RecordReadRange(src, emittedLower, emittedUpper)
 	}
-	callerLower, callerUpper := r.SeqLower, r.SeqUpper
+	callerLower := r.SeqLower
 	if lo, has := time.TimeLower.Get(); has {
-		prevSeq, seqOpt, err := firstSeqFrom(tx, acct, id, seq.Tenant, ids.Stamp(lo))
+		firstOpt, err := firstSeqFrom(tx, acct, id, seq.Tenant, ids.Stamp(lo))
 		if err != nil {
 			return PageScanResult{}, err
 		}
-		v, found := seqOpt.Get()
+		first, found := firstOpt.Get()
 		if !found {
 			return PageScanResult{}, recordEmittedRead(true)
 		}
+		v := first.seq
 		if prevLower, hadCaller := callerLower.Get(); !hadCaller || v > prevLower {
-			// Record the skipped _seq prefix (prevSeq, v] so a scheduled event
-			// with _emitted_at >= lo promoting into that gap conflicts even
-			// when this page does not reach the upper bound.
+			// Record the skipped part on the index by emitted_at, so a
+			// scheduled event with _emitted_at >= lo promoting before v
+			// conflicts even when this page does not reach the upper bound.
+			// Such an event has emitted_at <= its stamp <= the stamp of v. An
+			// event with _emitted_at < lo is outside the recorded keys.
 			if bnd, hasBnd := opts.Boundary.Get(); opts.Reverse || !hasBnd || bnd.Seq < v {
-				whole, werr := streamkey.StreamBySeqSpan(id, seq.Tenant)
-				if werr == nil {
-					prefixStart := whole.Start
-					if hadCaller {
-						k, kerr := streamkey.StreamBySeqKey(id, seq.Tenant, prevLower)
-						if kerr != nil {
-							return PageScanResult{}, kerr
-						}
-						prefixStart = k
-					}
-					if p, hasPrev := prevSeq.Get(); hasPrev {
-						k, kerr := streamkey.StreamBySeqKey(id, seq.Tenant, p)
-						if kerr != nil {
-							return PageScanResult{}, kerr
-						}
-						prefixStart = maxKey(prefixStart, codec.KeyAfter(k))
-					}
-					vKey, kerr := streamkey.StreamBySeqKey(id, seq.Tenant, v)
-					if kerr != nil {
-						return PageScanResult{}, kerr
-					}
-					prefixEnd := codec.KeyAfter(vKey)
-					if hiSeq, hasUpper := callerUpper.Get(); hasUpper {
-						k, kerr := streamkey.StreamBySeqKey(id, seq.Tenant, hiSeq)
-						if kerr != nil {
-							return PageScanResult{}, kerr
-						}
-						prefixEnd = minKey(prefixEnd, k)
-					}
-					if bytes.Compare(prefixStart, prefixEnd) < 0 {
-						if err := tx.RecordReadRange(src, prefixStart, prefixEnd); err != nil {
-							return PageScanResult{}, err
-						}
+				k, err := streamkey.StreamByEmittedAtKey(id, seq.Tenant, first.stamp.EpochMicros(), v)
+				if err != nil {
+					return PageScanResult{}, err
+				}
+				if end := minKey(codec.KeyAfter(k), emittedUpper); bytes.Compare(emittedLower, end) < 0 {
+					if err := tx.RecordReadRange(src, emittedLower, end); err != nil {
+						return PageScanResult{}, err
 					}
 				}
 			}
@@ -201,12 +179,12 @@ func ScanStreamPage(tx source.EventScanSource, src catalog.ReadSource, acct *acc
 			maxDelay = st.MaxEmitDelay
 		}
 		if hiStamp, ok := hi.StampAfter(maxDelay); ok {
-			_, seqOpt, err := firstSeqFrom(tx, acct, id, seq.Tenant, hiStamp)
+			firstOpt, err := firstSeqFrom(tx, acct, id, seq.Tenant, hiStamp)
 			if err != nil {
 				return PageScanResult{}, err
 			}
-			if v, found := seqOpt.Get(); found {
-				upperAt(v)
+			if first, found := firstOpt.Get(); found {
+				upperAt(first.seq)
 			}
 		}
 	}
@@ -634,17 +612,23 @@ func (r StreamRange) scheduledSpan(id ids.ObjectID) (lower, upper []byte, ok boo
 	return nil, nil, false, nil
 }
 
-// firstSeqFrom returns the sequence number of the last visible event of the
-// tenant kt of the Stream id whose StreamBySeqValue stamp is before target
-// (prev) and the first whose stamp is at or after target (first). Stamps in
-// StreamBySeqValue are non-decreasing along _seq, so it binary searches over
-// StreamBySeqSpan.
-func firstSeqFrom(tx source.EventScanSource, acct *account.Statement, id ids.ObjectID, kt keyspace.Tenant, target ids.Stamp) (prev, first opt.Val[ids.StreamSeq], err error) {
+// seqStamp is the sequence number of an event and the stamp in its
+// StreamBySeqValue.
+type seqStamp struct {
+	seq   ids.StreamSeq
+	stamp ids.Stamp
+}
+
+// firstSeqFrom returns the first visible event of the tenant kt of the Stream
+// id whose StreamBySeqValue stamp is at or after target, or opt.None when no
+// event is. Stamps in StreamBySeqValue are non-decreasing along _seq, so it
+// binary searches over StreamBySeqSpan.
+func firstSeqFrom(tx source.EventScanSource, acct *account.Statement, id ids.ObjectID, kt keyspace.Tenant, target ids.Stamp) (opt.Val[seqStamp], error) {
 	whole, err := streamkey.StreamBySeqSpan(id, kt)
 	if err != nil {
 		// A tenant ID with the byte that ends a tenant ID in a key has no
 		// event.
-		return opt.None[ids.StreamSeq](), opt.None[ids.StreamSeq](), nil
+		return opt.None[seqStamp](), nil
 	}
 	lookupFirst := func(loKey, hiKey []byte) (ids.StreamSeq, ids.Stamp, bool, error) {
 		var (
@@ -701,42 +685,42 @@ func firstSeqFrom(tx source.EventScanSource, acct *account.Statement, id ids.Obj
 
 	loSeq, loStamp, ok, err := lookupFirst(whole.Start, whole.End)
 	if err != nil || !ok {
-		return opt.None[ids.StreamSeq](), opt.None[ids.StreamSeq](), err
+		return opt.None[seqStamp](), err
 	}
 	if loStamp >= target {
-		return opt.None[ids.StreamSeq](), opt.Some(loSeq), nil
+		return opt.Some(seqStamp{seq: loSeq, stamp: loStamp}), nil
 	}
 	hiSeq, hiStamp, ok, err := lookupLast(whole.Start, whole.End)
 	if err != nil || !ok {
-		return opt.None[ids.StreamSeq](), opt.None[ids.StreamSeq](), err
+		return opt.None[seqStamp](), err
 	}
 	if hiStamp < target {
-		return opt.Some(hiSeq), opt.None[ids.StreamSeq](), nil
+		return opt.None[seqStamp](), nil
 	}
-	ansSeq, searchHi := hiSeq, hiSeq
+	ans, searchHi := seqStamp{seq: hiSeq, stamp: hiStamp}, hiSeq
 	for searchHi-loSeq > 1 {
 		mid := loSeq + (searchHi-loSeq)/2
 		midKey, err := streamkey.StreamBySeqKey(id, kt, mid)
 		if err != nil {
-			return opt.None[ids.StreamSeq](), opt.None[ids.StreamSeq](), err
+			return opt.None[seqStamp](), err
 		}
 		hiKey, err := streamkey.StreamBySeqKey(id, kt, searchHi)
 		if err != nil {
-			return opt.None[ids.StreamSeq](), opt.None[ids.StreamSeq](), err
+			return opt.None[seqStamp](), err
 		}
 		kSeq, kStamp, found, err := lookupFirst(midKey, hiKey)
 		if err != nil {
-			return opt.None[ids.StreamSeq](), opt.None[ids.StreamSeq](), err
+			return opt.None[seqStamp](), err
 		}
 		switch {
 		case !found:
 			searchHi = mid
 		case kStamp >= target:
-			ansSeq = kSeq
+			ans = seqStamp{seq: kSeq, stamp: kStamp}
 			searchHi = mid
 		default:
 			loSeq = kSeq
 		}
 	}
-	return opt.Some(loSeq), opt.Some(ansSeq), nil
+	return opt.Some(ans), nil
 }

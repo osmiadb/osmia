@@ -263,10 +263,10 @@ func (c *Consumer) validate() error {
 		return fmt.Errorf("the consumer %d has no stream", c.ID)
 	case c.Start == nil:
 		return fmt.Errorf("the consumer %d has a start_at that this build does not know", c.ID)
-	case c.DeadLetterMaxSizePerTenant.IsSome() && !c.MaxInflightPerTenant.IsSome():
-		return fmt.Errorf("the consumer %d has a dead_letter_max_size_per_tenant and a stream without TENANT KEY", c.ID)
 	case c.MaxInflightPerTenant.IsSome() == c.MaxInflight.IsSome():
 		return fmt.Errorf("the consumer %d has a max_inflight_per_tenant of %d and a max_inflight of %d, and has one of them", c.ID, orZero(c.MaxInflightPerTenant), orZero(c.MaxInflight))
+	case c.DeadLetterMaxSizePerTenant.IsSome() && !c.MaxInflightPerTenant.IsSome():
+		return fmt.Errorf("the consumer %d has a dead_letter_max_size_per_tenant and a stream without TENANT KEY", c.ID)
 	}
 	if s, ok := c.Start.(StartTime); ok && s.Decision > StartDecisionCompares {
 		return fmt.Errorf("the consumer %d has a start_at_decision %d that this build does not know", c.ID, s.Decision)

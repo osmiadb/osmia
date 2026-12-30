@@ -31,6 +31,9 @@ type testSet struct {
 	outboxPaused         bool
 	backgroundPaused     bool
 	scheduleResumeMicros opt.Val[ids.EpochMicros]
+	// onStream, when non-nil, runs in Stream, which a decision calls while
+	// it prepares an EMIT.
+	onStream func()
 }
 
 func newTestSet() *testSet {
@@ -40,6 +43,9 @@ func newTestSet() *testSet {
 func (s *testSet) Catalog() logentry.LSN { return s.catalog }
 
 func (s *testSet) Stream(id logentry.StreamID) ([]ids.ObjectID, bool) {
+	if s.onStream != nil {
+		s.onStream()
+	}
 	idList, ok := s.byStream[id]
 	return idList, ok
 }

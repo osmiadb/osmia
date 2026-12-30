@@ -259,10 +259,11 @@ func TestCreateConsumerStartAtPastSurvivesAlterAndRenameInSameTx(t *testing.T) {
 	}
 }
 
-// A partial ASC page (PageSize: 1, !reachedUpper) with a lower _emitted_at
-// bound records the skipped _seq prefix (prevSeq, firstSeq] so a scheduled
-// event with _emitted_at >= T1 promoting into that gap triggers TX_CONFLICT,
-// while promoting an earlier event with stamp < T1 commits cleanly.
+// A partial ASC page (PageSize: 1) with a lower _emitted_at bound T1 records
+// the part that the bound skips, so a scheduled event with _emitted_at >= T1
+// promoting into it triggers TX_CONFLICT, while promoting an event with
+// _emitted_at < T1 commits cleanly, also when it lies between visible events
+// before and after T1.
 func TestScanStreamPageScheduledPromotionConflict(t *testing.T) {
 	run := func(t *testing.T, name string, setup func(t *testing.T, p *Processor, clk *fixedClock), wantConflict bool) {
 		t.Helper()
@@ -332,6 +333,19 @@ func TestScanStreamPageScheduledPromotionConflict(t *testing.T) {
 			clk.now = t0.Add(40 * time.Second)
 			batch(t, p, step("EMIT INTO s (type, payload) VALUES ('e3', X'04')"))
 		}, true)
+	})
+
+	t.Run("gap_before_t1_commits", func(t *testing.T) {
+		run(t, "gap_before_t1_commits", func(t *testing.T, p *Processor, clk *fixedClock) {
+			clk.now = t0.Add(5 * time.Second)
+			batch(t, p, step("EMIT INTO s (type, payload) VALUES ('e1', X'01')"))
+			clk.now = t0.Add(10 * time.Second)
+			batch(t, p, step("EMIT INTO s (type, payload) VALUES ('early_sched', X'02') VISIBLE AT TIMESTAMP '"+vis+"'"))
+			clk.now = t0.Add(30 * time.Second)
+			batch(t, p, step("EMIT INTO s (type, payload) VALUES ('e3', X'03')"))
+			clk.now = t0.Add(40 * time.Second)
+			batch(t, p, step("EMIT INTO s (type, payload) VALUES ('e4', X'04')"))
+		}, false)
 	})
 
 	t.Run("earlier_stamp_before_t1_commits", func(t *testing.T) {

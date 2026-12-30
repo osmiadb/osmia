@@ -40,13 +40,17 @@ type streamClock struct {
 	now     time.Time
 	elapsed time.Duration
 	reads   int
+	// tick is the advance of the clock at each read of Now.
+	tick time.Duration
 }
 
 func (c *streamClock) Now() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.reads++
-	return c.now
+	now := c.now
+	c.now = c.now.Add(c.tick)
+	return now
 }
 
 func (c *streamClock) MonoNow() clock.Mono {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,7 +16,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
 func testOrderedConsumer(id ids.ObjectID, stream logentry.StreamID) Consumer {
@@ -446,43 +444,43 @@ func TestCounterEntriesTakeStrictlyGrowingStamps(t *testing.T) {
 	}
 }
 
-// Calling Now() concurrently and from decision hooks while the clock ticks
-// forward must never starve or livelock a commit after Next takes the stamp.
+// A Now() of another caller while a decision prepares its entry, on a clock
+// that advances at each read, does not make the commit retry.
 func TestNextDuringPrepareDoesNotLivelock(t *testing.T) {
-	const streamID = logentry.StreamID(104)
+	const (
+		streamID = logentry.StreamID(104)
+		// maxRetries stops the Now() calls, so that a decision that retries
+		// because of them ends and fails the test.
+		maxRetries = 8
+	)
 	e := newConsumerEnv(newTestSet())
 	// Warm the stream cache so the measured commits only exercise stamp taking.
 	warm := e.event(streamID, "", "")
 	warm.Event.EventID = emitID(999)
 	e.mustCommit(t, warm)
-	var retries atomic.Int64
-	e.a.afterRetry = func(context.Context) { retries.Add(1) }
-	e.a.beforeFill = func() {
-		e.clk.add(time.Microsecond)
-		e.a.clock.Now()
+	retries, reads := 0, 0
+	e.a.afterRetry = func(context.Context) { retries++ }
+	e.clk.tick = time.Microsecond
+	e.set.onStream = func() {
+		if retries < maxRetries {
+			reads++
+			e.a.clock.Now()
+		}
 	}
 	defer func() {
 		e.a.afterRetry = nil
-		e.a.beforeFill = nil
+		e.set.onStream = nil
 	}()
-	var stop atomic.Bool
-	w := testworkers.Start(1, func(int) error {
-		for !stop.Load() {
-			e.a.clock.Now()
-		}
-		return nil
-	})
 	for i := range 8 {
 		ev := e.event(streamID, "", "")
 		ev.Event.EventID = emitID(uint64(1000 + i))
 		e.mustCommit(t, ev)
 	}
-	stop.Store(true)
-	if err := w.Wait(); err != nil {
-		t.Fatal(err)
+	if reads == 0 {
+		t.Fatal("no Now() ran while a decision prepared its entry")
 	}
-	if got := retries.Load(); got != 0 {
-		t.Fatalf("commits retried %d times under concurrent Now(), want 0", got)
+	if retries != 0 {
+		t.Fatalf("commits retried %d times under concurrent Now(), want 0", retries)
 	}
 }
 

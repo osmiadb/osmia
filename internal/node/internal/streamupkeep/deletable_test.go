@@ -243,8 +243,8 @@ func TestSetNextTransitionDueDeleteSemantics(t *testing.T) {
 				t.Fatalf("st.nextDelete = %d, want noTransition (%d)", got, noTransition)
 			}
 			next := r.waitPass(r.nextPass())
-			if next.More || next.After != retryInterval {
-				t.Fatalf("waitPass = %+v, want (More: false, After: %s)", next, retryInterval)
+			if next != background.After(retryInterval) {
+				t.Fatalf("waitPass = %+v, want After(%s)", next, retryInterval)
 			}
 		})
 	})
@@ -273,8 +273,8 @@ func TestSetNextTransitionDueDeleteSemantics(t *testing.T) {
 				t.Fatalf("st.monoTransitionAt = %v, want None (must not set retryMono)", mono)
 			}
 			next := r.waitPass(r.nextPass())
-			if !next.More {
-				t.Fatalf("waitPass = %+v, want More: true for pendingDelete <= deletable", next)
+			if next != background.Now() {
+				t.Fatalf("waitPass = %+v, want Now() for pendingDelete <= deletable", next)
 			}
 		})
 	})

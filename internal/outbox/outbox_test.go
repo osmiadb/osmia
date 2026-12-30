@@ -353,8 +353,8 @@ func TestTheNextPassOfTheDeliveryIsAfterNow(t *testing.T) {
 			want     time.Duration
 		}{{false, RetryMin}, {true, RetryMax}} {
 			s.pass.retryAll = tc.retryAll
-			if got := e.nextTry(s).After; got != tc.want {
-				t.Errorf("after a pass with a failed shard %t, the next pass comes in %v, want %v", tc.retryAll, got, tc.want)
+			if got := e.nextTry(s); got != background.Until(ex.Elapsed()+tc.want) {
+				t.Errorf("after a pass with a failed shard %t, nextTry = %+v, want Until(%v)", tc.retryAll, got, ex.Elapsed()+tc.want)
 			}
 		}
 		s.pass.retryAll = false

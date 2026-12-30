@@ -475,13 +475,13 @@ func NewRemoval(deps RemovalDeps) *Removal {
 // Step executes one removal chunk and reports when Step should run next.
 func (r *Removal) Step(ctx context.Context) (background.Next, error) {
 	if r.held.Load() {
-		return background.Next{}, nil
+		return background.Idle(), nil
 	}
 	if r.shards == nil {
 		r.shards = r.deps.Shards()
 		if err := r.begin(0); err != nil {
 			r.shards = nil
-			return background.Next{}, err
+			return background.Idle(), err
 		}
 	}
 	sp := r.shards[r.shard]
@@ -491,7 +491,7 @@ func (r *Removal) Step(ctx context.Context) (background.Next, error) {
 	}
 	if err == nil && next != nil {
 		r.lower = next
-		return background.Next{More: true}, nil
+		return background.Now(), nil
 	}
 	if err == nil {
 		sp.Records.Counted(r.n, r.bytes)
@@ -499,19 +499,19 @@ func (r *Removal) Step(ctx context.Context) (background.Next, error) {
 		sp.Records.Discard()
 		if ctx.Err() != nil {
 			r.shards = nil
-			return background.Next{}, ctx.Err()
+			return background.Idle(), ctx.Err()
 		}
 		if _, ok := errors.AsType[*dberr.Error](err); !ok {
 			r.shards = nil
-			return background.Next{}, err
+			return background.Idle(), err
 		}
 	}
 	if r.shard+1 < len(r.shards) {
 		if err := r.begin(r.shard + 1); err != nil {
 			r.shards = nil
-			return background.Next{}, err
+			return background.Idle(), err
 		}
-		return background.Next{More: true}, nil
+		return background.Now(), nil
 	}
 	r.shards = nil
 	return r.after(), nil
@@ -534,11 +534,11 @@ func (r *Removal) after() background.Next {
 	if testport.Enabled {
 		r.held.Store(true)
 		if testport.Hold(testport.Clock, faultRemovalTurn, r.goOn) {
-			return background.Next{}
+			return background.Idle()
 		}
 		r.held.Store(false)
 	}
-	return background.Next{After: removalInterval}
+	return background.After(removalInterval)
 }
 
 func (r *Removal) goOn() {

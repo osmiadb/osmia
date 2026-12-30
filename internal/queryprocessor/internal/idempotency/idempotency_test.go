@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -440,8 +441,8 @@ func TestRemovalAbortedCommitLeavesCountUnchanged(t *testing.T) {
 		Wake:   func() {},
 	})
 	next, err := r.Step(t.Context())
-	if err != nil || next.More {
-		t.Fatalf("Removal.Step on Aborted = (%+v, %v), want (More:false, nil)", next, err)
+	if err != nil || next == background.Now() {
+		t.Fatalf("Removal.Step on Aborted = (%+v, %v), want not Now()", next, err)
 	}
 	if committer.calls != 1 {
 		t.Fatalf("Commit calls = %d, want 1", committer.calls)
@@ -515,7 +516,7 @@ func TestRemovalAfterIgnoresWallClock(t *testing.T) {
 		Wake:   func() {},
 	})
 	next := r.after()
-	if next.After != removalInterval {
-		t.Fatalf("Removal.after() = %+v, want After:%s", next, removalInterval)
+	if next != background.After(removalInterval) {
+		t.Fatalf("Removal.after() = %+v, want After(%s)", next, removalInterval)
 	}
 }

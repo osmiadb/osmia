@@ -47,7 +47,7 @@ func TestRetireDoesNotWaitForTheStepAndCloseOfTheGroupDoes(t *testing.T) {
 			steps++
 			stepCtx = ctx
 			_, err := b.step(ctx)
-			return background.Next{More: true}, err
+			return background.Now(), err
 		}, noFailure(t))
 		inFlight(ex, m, b)
 		if stepCtx.Err() != nil {
@@ -98,7 +98,7 @@ func TestRetireRemovesATaskWithNoStepInFlight(t *testing.T) {
 	}{
 		{name: "idle", steps: 1},
 		{name: "ready", paused: true},
-		{name: "elapsing", next: background.Next{After: time.Hour}, steps: 1},
+		{name: "elapsing", next: background.After(time.Hour), steps: 1},
 		{name: "failed", err: errors.New("broken"), steps: 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -141,7 +141,7 @@ func TestAStepRetiresItsOwnTask(t *testing.T) {
 		m = g.Register("probe", background.Maintenance, func(context.Context) (background.Next, error) {
 			steps++
 			m.Retire()
-			return background.Next{More: true}, nil
+			return background.Now(), nil
 		}, noFailure(t))
 		m.Wake()
 		ex.RunUntilQuiet()
@@ -311,7 +311,7 @@ func TestExecutorCloseWaitsForTheFailureFunctionOfASingleTask(t *testing.T) {
 		var task *background.Task
 		var reports []error
 		task = ex.Register("probe", background.Maintenance, func(context.Context) (background.Next, error) {
-			return background.Next{}, broken
+			return background.Idle(), broken
 		}, func(err error) {
 			if cerr := task.Close(); cerr != nil {
 				t.Errorf("close the task from its failure function: %v", cerr)
@@ -362,9 +362,9 @@ func TestGroupCloseRetiresInDeterministicOrder(t *testing.T) {
 		armOnce := func() background.Step {
 			p := &probe{next: func(run int64) (background.Next, error) {
 				if run == 1 {
-					return background.Next{After: 10 * time.Second}, nil
+					return background.After(10 * time.Second), nil
 				}
-				return background.Next{}, nil
+				return background.Idle(), nil
 			}}
 			return p.step
 		}

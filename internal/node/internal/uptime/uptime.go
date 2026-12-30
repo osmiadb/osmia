@@ -472,23 +472,23 @@ func (t *Tracker) saveStep(context.Context) (background.Next, error) {
 		if nowUptime > t.lastSavedUptime && nowUptime-t.lastSavedUptime >= SaveInterval {
 			t.lastSavedUptime = nowUptime
 			t.mu.Unlock()
-			return background.Next{After: SaveInterval}, nil
+			return background.After(SaveInterval), nil
 		}
 		remaining := SaveInterval
 		if nowUptime > t.lastSavedUptime {
 			remaining = SaveInterval - (nowUptime - t.lastSavedUptime)
 		}
 		t.mu.Unlock()
-		return background.Next{After: remaining}, nil
+		return background.After(remaining), nil
 	}
 	_, remaining, err := t.saveIfDue()
 	if err != nil {
-		return background.Next{}, err
+		return background.Idle(), err
 	}
 	if wait, ok := remaining.Get(); ok {
-		return background.Next{After: wait}, nil
+		return background.After(wait), nil
 	}
-	return background.Next{}, nil
+	return background.Idle(), nil
 }
 
 // SaveIfDue persists state only when positive uptime progress since the last

@@ -1175,3 +1175,47 @@ func TestPeriodicCheckpointIgnoresBackwardWallJump(t *testing.T) {
 		}
 	})
 }
+
+func TestTimerStepReturnsUntilDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: v, Stepped: true})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		var pending atomic.Int64
+		var made atomic.Int64
+		cp := amountCheckpointer(t, ex, &pending, 0, &made)
+		cp.Start()
+		const period = 30 * time.Minute
+
+		cp.SetDue()
+		due, ok := cp.due().Get()
+		if !ok {
+			t.Fatal("due is None after SetDue")
+		}
+		next, err := cp.timerStep(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := next; got != background.Until(due) {
+			t.Fatalf("timerStep() = %+v, want Until(%s)", got, due)
+		}
+		if _, err := v.Advance(period); err != nil {
+			t.Fatal(err)
+		}
+		next, err = cp.timerStep(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if next != background.Idle() {
+			t.Fatalf("timerStep() at due = %+v, want Idle()", next)
+		}
+		ex.RunUntilQuiet()
+		if got := made.Load(); got != 1 {
+			t.Fatalf("checkpoints after due elapsed = %d, want 1", got)
+		}
+	})
+}

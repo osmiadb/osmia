@@ -67,7 +67,7 @@ func TestNewFailsTheTestThatLeavesATask(t *testing.T) {
 	r := &recorder{TB: t}
 	ex := New(r, clock.Real{})
 	task := ex.Register("left", background.Maintenance, func(context.Context) (background.Next, error) {
-		return background.Next{}, nil
+		return background.Idle(), nil
 	}, func(err error) { t.Errorf("the step failed: %v", err) })
 	r.end()
 	if len(r.failures) != 1 {
@@ -87,7 +87,7 @@ func ticker(v *clock.Virtual, start time.Time, period time.Duration, at *[]time.
 	return func(context.Context) (background.Next, error) {
 		now := v.WallNow().Time()
 		*at = append(*at, now.Sub(start))
-		return background.Next{After: period}, nil
+		return background.After(period), nil
 	}
 }
 
@@ -151,7 +151,7 @@ func TestRunForMovesTheClockThroughTheDurations(t *testing.T) {
 					var at []time.Duration
 					task := ex.Register("paced", background.Maintenance, func(context.Context) (background.Next, error) {
 						at = append(at, v.WallNow().Time().Sub(start))
-						return background.Next{After: 10 * time.Second}, nil
+						return background.After(10 * time.Second), nil
 					}, func(err error) {
 						t.Errorf("the step failed: %v", err)
 					})

@@ -35,6 +35,28 @@ func NewTimer(c Clock, d time.Duration) Timer {
 	return osTimer{time.NewTimer(d)}
 }
 
+// ElapsedSnapshot holds an unfreezable elapsed reading, a monotonic clock
+// reading, and whether the clock is a frozen *Virtual, all observed together.
+type ElapsedSnapshot struct {
+	Elapsed Mono
+	Mono    Mono
+	Frozen  bool
+}
+
+// ElapsedSnapshotNow returns Elapsed, Mono, and Frozen at the same instant:
+// under a single lock for a *Virtual, and from Real.MonoNow and c.MonoNow
+// otherwise.
+func ElapsedSnapshotNow(c Clock) ElapsedSnapshot {
+	if v, ok := c.(*Virtual); ok {
+		return v.elapsedSnapshotNow()
+	}
+	mono := c.MonoNow()
+	if _, ok := c.(Real); ok {
+		return ElapsedSnapshot{Elapsed: mono, Mono: mono}
+	}
+	return ElapsedSnapshot{Elapsed: Real{}.MonoNow(), Mono: mono}
+}
+
 // ElapsedNow returns the unfreezable elapsed reading for c: for a *Virtual,
 // OS monotonic time plus test port advances plus its advances without stopping
 // while frozen; and Real.MonoNow() otherwise.

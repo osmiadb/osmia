@@ -146,7 +146,7 @@ func (s *tenantShardState) evictStep(ctx context.Context, tid termID, nextTick b
 			t.pruneTenantsLocked(afterPeriod)
 		})
 		s.mu.Unlock()
-		return background.Next{More: true}, nil
+		return background.Now(), nil
 	}
 
 	mv, hasMV := curMinVis.Get()
@@ -224,7 +224,7 @@ func (s *tenantShardState) evictStep(ctx context.Context, tid termID, nextTick b
 		})
 		s.mu.Unlock()
 		if more {
-			return background.Next{More: true}, nil
+			return background.Now(), nil
 		}
 		return nextTick, nil
 	}
@@ -255,7 +255,7 @@ func (s *tenantShardState) evictStep(ctx context.Context, tid termID, nextTick b
 	})
 	s.mu.Unlock()
 	if more {
-		return background.Next{More: true}, nil
+		return background.Now(), nil
 	}
 	return nextTick, nil
 }

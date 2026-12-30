@@ -20,7 +20,7 @@ import (
 func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next, error) {
 	cfg := r.cfg.Load()
 	if cfg == nil || !cfg.ShardLeading(w.shardID) {
-		return background.Next{}, nil
+		return background.Idle(), nil
 	}
 	paused, err := cfg.IsBackgroundPaused(ctx)
 	if err == nil && !paused {
@@ -29,27 +29,27 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 	if err != nil {
 		if isLeaderLost(err) {
 			if cfg.ShardLeading(w.shardID) {
-				return background.Next{After: retryInterval}, nil
+				return background.After(retryInterval), nil
 			}
-			return background.Next{}, nil
+			return background.Idle(), nil
 		}
-		return background.Next{After: retryInterval}, nil
+		return background.After(retryInterval), nil
 	}
 	if paused && (!testport.Enabled || !testport.Defect(testport.DefectJobRunsWhileBackgroundPaused)) {
-		return background.Next{}, nil
+		return background.Idle(), nil
 	}
 	if w.sweepNeeded.Swap(false) {
 		swept, err := cfg.SweepOrphanProgress(ctx, w.shardID)
 		if err != nil {
 			w.sweepNeeded.Store(true)
 			if isLeaderLost(err) {
-				return background.Next{}, nil
+				return background.Idle(), nil
 			}
-			return background.Next{After: retryInterval}, nil
+			return background.After(retryInterval), nil
 		}
 		if !swept.IsSome() {
 			w.sweepNeeded.Store(true)
-			return background.Next{After: retryInterval}, nil
+			return background.After(retryInterval), nil
 		}
 	}
 	var dmlTasks []queryprocessor.ActiveDMLTask
@@ -57,9 +57,9 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 		dmlTasks, err = cfg.ListShardActiveDMLJobs(ctx, w.shardID)
 		if err != nil {
 			if isLeaderLost(err) {
-				return background.Next{}, nil
+				return background.Idle(), nil
 			}
-			return background.Next{After: retryInterval}, nil
+			return background.After(retryInterval), nil
 		}
 	}
 	var crossTasks []queryprocessor.CrossTenantDMLTask
@@ -67,9 +67,9 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 		crossTasks, err = cfg.ListShardCrossTenantDMLJobs(ctx, w.shardID)
 		if err != nil {
 			if isLeaderLost(err) {
-				return background.Next{}, nil
+				return background.Idle(), nil
 			}
-			return background.Next{After: retryInterval}, nil
+			return background.After(retryInterval), nil
 		}
 	}
 	if cfg.IsDiskFull() {
@@ -85,24 +85,24 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 			w.mu.Unlock()
 			return r.runCrossTenantDMLTask(ctx, cfg, w, task, len(crossTasks) > 1)
 		}
-		return background.Next{After: diskFullWaitInterval}, nil
+		return background.After(diskFullWaitInterval), nil
 	}
 	tasks, err := cfg.ListShardPendingDDL(ctx, w.shardID)
 	if err != nil {
 		if isLeaderLost(err) {
-			return background.Next{}, nil
+			return background.Idle(), nil
 		}
-		return background.Next{After: retryInterval}, nil
+		return background.After(retryInterval), nil
 	}
 	if len(tasks) == 0 && len(dmlTasks) == 0 && len(crossTasks) == 0 {
-		return background.Next{}, nil
+		return background.Idle(), nil
 	}
 
 	w.mu.Lock()
 	if cfg.ForegroundCount(w.shardID) > 0 && w.consecutiveYields < maxConsecutiveYields {
 		w.consecutiveYields++
 		w.mu.Unlock()
-		return background.Next{After: foregroundYieldInterval}, nil
+		return background.After(foregroundYieldInterval), nil
 	}
 	w.consecutiveYields = 0
 	const (
@@ -133,14 +133,14 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 		dmlTask := pickDMLRoundRobin(dmlTasks, w.lastDML)
 		w.mu.Unlock()
 		if cfg.ExecuteDMLChunk == nil {
-			return background.Next{}, nil
+			return background.Idle(), nil
 		}
 		return r.runDMLTask(ctx, cfg, w, dmlTask, totalOther > 0)
 	case pickCross:
 		crossTask := pickCrossDMLRoundRobin(crossTasks, w.lastCrossDML)
 		w.mu.Unlock()
 		if cfg.ExecuteCrossTenantDMLChunk == nil {
-			return background.Next{}, nil
+			return background.Idle(), nil
 		}
 		return r.runCrossTenantDMLTask(ctx, cfg, w, crossTask, totalOther > 0)
 	}
@@ -155,16 +155,16 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 	metaJobs, err := cfg.ListActiveMetaDDLJobs(ctx)
 	if err != nil {
 		if isLeaderLost(err) {
-			return background.Next{}, nil
+			return background.Idle(), nil
 		}
-		return background.Next{After: retryInterval}, nil
+		return background.After(retryInterval), nil
 	}
 	i := slices.IndexFunc(metaJobs, func(j queryprocessor.MetaDDLJob) bool { return j.Record.ID == task.JobID })
 	ignoreStopFence := testport.Enabled && testport.Defect(testport.DefectJobChunkIgnoresStopFence)
 	if i < 0 || (!ignoreStopFence && (metaJobs[i].Record.State().IsTerminal(metaJobs[i].Record.Spec.Kind()) || metaJobs[i].Record.State() == jobfmt.JobStatePaused)) {
 		w.advance(task)
 		r.WakeMeta()
-		return background.Next{After: retryInterval}, nil
+		return background.After(retryInterval), nil
 	}
 	job := metaJobs[i]
 
@@ -175,14 +175,14 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 		if errors.Is(err, context.Canceled) && ctx.Err() == nil {
 			w.advance(task)
 			w.clearJob(task.JobID)
-			return background.Next{More: true}, nil
+			return background.Now(), nil
 		}
 		if isLeaderLost(err) {
-			return background.Next{}, nil
+			return background.Idle(), nil
 		}
 		w.advance(task)
 		cfg.ReportChunkError(ctx, w.shardID, task.JobID, err)
-		return background.Next{After: retryInterval}, nil
+		return background.After(retryInterval), nil
 	}
 	switch out := outcome.(type) {
 	case queryprocessor.ChunkAdvanced:
@@ -198,10 +198,10 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 		if out.Done {
 			r.WakeMeta()
 			if len(tasks) == 1 && len(dmlTasks) == 0 && len(crossTasks) == 0 {
-				return background.Next{}, nil
+				return background.Idle(), nil
 			}
 		}
-		return background.Next{More: true}, nil
+		return background.Now(), nil
 	case queryprocessor.ChunkConflict:
 		w.mu.Lock()
 		if maxRows > 1 {
@@ -210,42 +210,42 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 			w.singleConflicts[task.JobID]++
 		}
 		w.mu.Unlock()
-		return background.Next{After: conflictBackoffInterval}, nil
+		return background.After(conflictBackoffInterval), nil
 	case queryprocessor.ChunkFenceChanged:
 		w.advance(task)
 		w.clearJob(task.JobID)
 		r.WakeMeta()
-		return background.Next{After: retryInterval}, nil
+		return background.After(retryInterval), nil
 	case queryprocessor.ChunkFailed:
 		w.advance(task)
 		w.clearJob(task.JobID)
 		res, ferr := cfg.FailDDLJob(ctx, task.JobID, task.TableID, out.Reason, out.Message)
 		if ferr != nil {
 			if isLeaderLost(ferr) {
-				return background.Next{}, nil
+				return background.Idle(), nil
 			}
-			return background.Next{After: retryInterval}, nil
+			return background.After(retryInterval), nil
 		}
 		if res.BackgroundOff || res.Paused {
-			return background.Next{}, nil
+			return background.Idle(), nil
 		}
 		r.requestOrphanSweep(job)
 		if res.CatalogVersion > 0 {
 			if serr := cfg.SyncAllTo(ctx, res.CatalogVersion); serr != nil {
 				if isLeaderLost(serr) {
-					return background.Next{}, nil
+					return background.Idle(), nil
 				}
-				return background.Next{After: retryInterval}, nil
+				return background.After(retryInterval), nil
 			}
 		}
 		r.WakeMeta()
-		return background.Next{After: retryInterval}, nil
+		return background.After(retryInterval), nil
 	case queryprocessor.ChunkDiskFull:
-		return background.Next{After: diskFullWaitInterval}, nil
+		return background.After(diskFullWaitInterval), nil
 	case queryprocessor.ChunkBackgroundPaused, queryprocessor.ChunkNotLeader:
-		return background.Next{}, nil
+		return background.Idle(), nil
 	default:
-		return background.Next{After: retryInterval}, nil
+		return background.After(retryInterval), nil
 	}
 }
 

@@ -13,7 +13,7 @@
 //     wall-clock deadline is the earlier of the pass read and the noted value.
 //   - waitPass publishes both wait deadlines before re-reading shard deadlines
 //     so a concurrent NoteTransition never loses an earlier wake, and returns
-//     background.Next{After: ...} so a step back of the wall clock does not
+//     background.After(...) so a step back of the wall clock does not
 //     delay a running pass. Deadlines passed on W but not yet on D sit in
 //     nextDelete and sleep via WaitFor instead of retrying every second.
 //   - streamCatalog caches Stream and Queue definitions keyed by catalog version
@@ -644,7 +644,7 @@ func (r *Runner) transitionStep(ctx context.Context) (background.Next, error) {
 		return p.failed(ctx, retryInterval, fmt.Errorf("run the transitions of the streams of shard %q: %w", st.shard.ID, err))
 	}
 	if ran || p.advance(len(r.shards)) {
-		return background.Next{More: true}, nil
+		return background.Now(), nil
 	}
 	return r.waitPass(r.nextPass()), nil
 }
@@ -680,9 +680,9 @@ func (r *Runner) waitPass(target passTarget) background.Next {
 				after = min(after, r.waitFor(target.deleteDate))
 			}
 			if after <= 0 {
-				return background.Next{More: true}
+				return background.Now()
 			}
-			return background.Next{After: after}
+			return background.After(after)
 		}
 		target = next
 	}
@@ -825,13 +825,13 @@ func (r *Runner) retireStep(ctx context.Context) (background.Next, error) {
 		return p.failed(ctx, retryInterval, fmt.Errorf("retire the positions of the streams of shard %q: %w", st.shard.ID, err))
 	}
 	if ran || p.advance(len(r.shards)) {
-		return background.Next{More: true}, nil
+		return background.Now(), nil
 	}
 	if p.retry {
 		p.retry = false
-		return background.Next{After: retryInterval}, nil
+		return background.After(retryInterval), nil
 	}
-	return background.Next{}, nil
+	return background.Idle(), nil
 }
 
 func (r *Runner) shardRetire(ctx context.Context, st *shardState) (bool, error) {

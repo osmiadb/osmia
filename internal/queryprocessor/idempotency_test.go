@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -568,7 +569,7 @@ func removeAll(ctx context.Context, l *Processor) error {
 	r := l.Removal(func() {})
 	for {
 		next, err := r.Step(ctx)
-		if err != nil || !next.More {
+		if err != nil || next != background.Now() {
 			return err
 		}
 	}

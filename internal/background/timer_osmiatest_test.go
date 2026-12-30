@@ -20,9 +20,9 @@ func TestAfterRunsAtOnceOnOSClockAdvance(t *testing.T) {
 		ex := background.New(background.Options{Clock: clock.Real{}})
 		p := &probe{next: func(run int64) (background.Next, error) {
 			if run == 1 {
-				return background.Next{After: time.Hour}, nil
+				return background.After(time.Hour), nil
 			}
-			return background.Next{}, nil
+			return background.Idle(), nil
 		}}
 		task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
 		task.Wake()
@@ -54,7 +54,7 @@ func TestAfterRunsAtOnceOnOSClockAdvance(t *testing.T) {
 }
 
 // TestRunUntilQuietIgnoresOSClockSetForAfter verifies that jumping the OS wall
-// clock forward without advancing the elapsed reading leaves a Next.After task
+// clock forward without advancing the elapsed reading leaves an After task
 // not due: RunUntilQuiet returns at once with no steps, and Quiet reports the
 // remaining duration relative to the new wall clock.
 func TestRunUntilQuietIgnoresOSClockSetForAfter(t *testing.T) {
@@ -71,9 +71,9 @@ func TestRunUntilQuietIgnoresOSClockSetForAfter(t *testing.T) {
 				ex := background.New(background.Options{Clock: tc.clock()})
 				p := &probe{next: func(run int64) (background.Next, error) {
 					if run == 1 {
-						return background.Next{After: time.Hour}, nil
+						return background.After(time.Hour), nil
 					}
-					return background.Next{}, nil
+					return background.Idle(), nil
 				}}
 				task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
 				task.Wake()

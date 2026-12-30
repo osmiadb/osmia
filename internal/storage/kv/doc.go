@@ -167,7 +167,7 @@
 // urgent when a frozen memtable waits, or when RowUrgent or RowSlices of the
 // order of the steps holds. An urgent step does not wait. The pace is a
 // duration of the time that passes, as the executor measures it for
-// Next.After: on the monotonic clock of the operating system in the server,
+// After: on the monotonic clock of the operating system in the server,
 // so a clock that goes back does not lengthen it, and a clock that stops
 // does not hold it. The pace of an urgent step is the pace of the next step
 // of its store that is not urgent, and the pace of the other steps is the

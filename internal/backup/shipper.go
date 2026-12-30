@@ -1167,28 +1167,28 @@ func (s *Shipper) logRefusal(ctx context.Context, reason HaltReason, err error) 
 	}
 }
 
-// waitUntil returns the schedule for the next pass due at at: More when at
+// waitUntil returns the schedule for the next pass due at at: Now when at
 // has been reached, or After with the remaining positive duration. It never
-// returns a zero Next, which the executor treats as idle until woken.
+// returns Idle, which the executor treats as idle until woken.
 func (s *Shipper) waitUntil(at clock.Mono) background.Next {
 	if rem := at.Sub(s.now().mono); rem > 0 {
-		return background.Next{After: rem}
+		return background.After(rem)
 	}
-	return background.Next{More: true}
+	return background.Now()
 }
 
 // Step executes one bounded unit of work and returns the next wake schedule.
 // Transient destination failures are logged once and retried.
 func (s *Shipper) Step(ctx context.Context) (background.Next, error) {
 	if ctx.Err() != nil {
-		return background.Next{}, ctx.Err()
+		return background.Idle(), ctx.Err()
 	}
 	s.mu.Lock()
 	closed := s.closed
 	halted := s.haltReason.IsSome()
 	s.mu.Unlock()
 	if closed {
-		return background.Next{}, nil
+		return background.Idle(), nil
 	}
 	if halted {
 		return s.stepHalted(ctx)
@@ -1196,23 +1196,23 @@ func (s *Shipper) Step(ctx context.Context) (background.Next, error) {
 	sub, more, err := s.step(ctx)
 	switch {
 	case err == nil && more:
-		return background.Next{More: true}, nil
+		return background.Now(), nil
 	case err == nil:
 		return s.waitUntil(s.nextWAL), nil
 	case ctx.Err() != nil:
-		return background.Next{}, ctx.Err()
+		return background.Idle(), ctx.Err()
 	case localFailure(err):
-		return background.Next{}, err
+		return background.Idle(), err
 	}
 	if end := s.takenOver(err); end != nil {
-		return background.Next{}, errors.Join(end, s.releaseBase())
+		return background.Idle(), errors.Join(end, s.releaseBase())
 	}
 	if reason, _, ok := s.classifyRefusal(err); ok {
 		s.logRefusal(ctx, reason, err)
 		s.mu.Lock()
 		s.haltReason = opt.Some(reason)
 		s.mu.Unlock()
-		return background.Next{After: lookInterval}, s.releaseBase()
+		return background.After(lookInterval), s.releaseBase()
 	}
 	s.noteFailure(ctx, sub)
 	if sub == subsysRange {
@@ -1220,7 +1220,7 @@ func (s *Shipper) Step(ctx context.Context) (background.Next, error) {
 	}
 	s.pass, s.gc = nil, nil
 	s.nextWAL = s.now().mono.Add(s.walInterval)
-	return background.Next{After: s.walInterval}, nil
+	return background.After(s.walInterval), nil
 }
 
 // stepHalted continues looking at the destination log every lookInterval after
@@ -1235,18 +1235,18 @@ func (s *Shipper) stepHalted(ctx context.Context) (background.Next, error) {
 	}
 	if err == nil {
 		s.flushLedgerEvents(ctx)
-		return background.Next{After: lookInterval}, ctx.Err()
+		return background.After(lookInterval), ctx.Err()
 	}
 	if ctx.Err() != nil {
-		return background.Next{}, ctx.Err()
+		return background.Idle(), ctx.Err()
 	}
 	if localFailure(err) {
-		return background.Next{}, err
+		return background.Idle(), err
 	}
 	if end := s.takenOver(err); end != nil {
-		return background.Next{}, end
+		return background.Idle(), end
 	}
-	return background.Next{After: lookInterval}, ctx.Err()
+	return background.After(lookInterval), ctx.Err()
 }
 
 func (s *Shipper) step(ctx context.Context) (failureSubsystem, bool, error) {

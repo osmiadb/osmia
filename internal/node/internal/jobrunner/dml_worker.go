@@ -27,14 +27,14 @@ func (r *Runner) runDMLTask(ctx context.Context, cfg *Config, w *shardWorker, ta
 		if errors.Is(err, context.Canceled) && ctx.Err() == nil {
 			w.advanceDML(task)
 			w.clearDMLJob(task.JobID)
-			return background.Next{More: true}, nil
+			return background.Now(), nil
 		}
 		if isLeaderLost(err) {
-			return background.Next{}, nil
+			return background.Idle(), nil
 		}
 		w.advanceDML(task)
 		cfg.ReportChunkError(ctx, w.shardID, task.JobID, err)
-		return background.Next{After: retryInterval}, nil
+		return background.After(retryInterval), nil
 	}
 	switch out := outcome.(type) {
 	case queryprocessor.DMLChunkAdvanced:
@@ -47,39 +47,39 @@ func (r *Runner) runDMLTask(ctx context.Context, cfg *Config, w *shardWorker, ta
 		}
 		w.mu.Unlock()
 		if out.Done && !hasMore {
-			return background.Next{}, nil
+			return background.Idle(), nil
 		}
-		return background.Next{More: true}, nil
+		return background.Now(), nil
 	case queryprocessor.DMLChunkConflict:
 		w.mu.Lock()
 		w.lastDML = taskCursor{tableID: task.TableID, jobID: task.JobID}
 		w.dmlChunkSizes[task.JobID] = max(1, maxRows/2)
 		w.mu.Unlock()
-		return background.Next{After: conflictBackoffInterval}, nil
+		return background.After(conflictBackoffInterval), nil
 	case queryprocessor.DMLChunkTooLarge:
 		w.mu.Lock()
 		w.lastDML = taskCursor{tableID: task.TableID, jobID: task.JobID}
 		w.dmlChunkSizes[task.JobID] = max(1, maxRows/2)
 		w.mu.Unlock()
-		return background.Next{More: true}, nil
+		return background.Now(), nil
 	case queryprocessor.DMLChunkStopped, queryprocessor.DMLChunkFailed:
 		w.advanceDML(task)
 		w.clearDMLJob(task.JobID)
 		if !hasMore {
-			return background.Next{}, nil
+			return background.Idle(), nil
 		}
-		return background.Next{More: true}, nil
+		return background.Now(), nil
 	case queryprocessor.DMLChunkBackgroundPaused:
-		return background.Next{}, nil
+		return background.Idle(), nil
 	case queryprocessor.DMLChunkNotLeader:
 		if cfg.ShardLeading(w.shardID) {
 			// The Data Shard itself still leads; Meta or a dependency was
 			// unavailable, so retry instead of sleeping without a timer.
-			return background.Next{After: retryInterval}, nil
+			return background.After(retryInterval), nil
 		}
-		return background.Next{}, nil
+		return background.Idle(), nil
 	default:
-		return background.Next{After: retryInterval}, nil
+		return background.After(retryInterval), nil
 	}
 }
 

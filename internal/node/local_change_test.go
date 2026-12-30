@@ -101,7 +101,7 @@ func seedRestoredBackupNode(t *testing.T, clk *clock.Virtual, seedFn func(t *tes
 			if err != nil {
 				t.Fatalf("shipper.Step: %v", err)
 			}
-			if !next.More {
+			if next != background.Now() {
 				break
 			}
 		}

@@ -137,16 +137,16 @@ func (r *Registry) SeedSnapshot(snap authz.Snapshot) {
 // at maxExpiryWait so a forward jump of W re-checks within a minute.
 func expiryWait(now, nextAt clock.Wall) background.Next {
 	if !now.Before(nextAt) {
-		return background.Next{More: true}
+		return background.Now()
 	}
 	diff := nextAt.EpochMicros().DelaySince(now.EpochMicros())
 	if diff == 0 {
-		return background.Next{After: time.Microsecond}
+		return background.After(time.Microsecond)
 	}
 	if d, ok := diff.Duration(); ok && d < maxExpiryWait {
-		return background.Next{After: d}
+		return background.After(d)
 	}
-	return background.Next{After: maxExpiryWait}
+	return background.After(maxExpiryWait)
 }
 
 // Start registers the expiry maintenance task on ex.
@@ -157,7 +157,7 @@ func (r *Registry) Start(ex *background.Executor, stopOnFailure func(error)) {
 		if nextAt, ok := r.ExpireAt(now).Get(); ok {
 			return expiryWait(now, nextAt), nil
 		}
-		return background.Next{}, nil
+		return background.Idle(), nil
 	}, stopOnFailure)
 	r.task = task
 	_, hasNext := r.expiries.Peek()

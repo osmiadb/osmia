@@ -156,7 +156,7 @@ func (r *Reloader) Start(ex *background.Executor, stopOnFailure func(error)) {
 	r.mu.Lock()
 	task := ex.Register(taskName, background.Maintenance, func(ctx context.Context) (background.Next, error) {
 		r.Reload(ctx)
-		return background.Next{After: ReloadInterval}, nil
+		return background.After(ReloadInterval), nil
 	}, stopOnFailure)
 	r.task = task
 	r.mu.Unlock()

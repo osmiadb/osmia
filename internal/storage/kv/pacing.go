@@ -4,6 +4,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/engine"
 )
 
@@ -21,12 +22,13 @@ func newUrgentPace(speed int64, pool *pacer) urgentPace {
 	return urgentPace{speed: speed, pool: pool}
 }
 
-// remaining returns how long a non-urgent step must still wait at now.
-func (p *urgentPace) remaining(now time.Duration) time.Duration {
-	if rest := time.Duration(p.end.Load()) - now; rest > 0 {
-		return rest
+// until returns the Executor.Elapsed deadline at which a non-urgent step may
+// run, or None when no urgent pace is active at now.
+func (p *urgentPace) until(now time.Duration) opt.Val[time.Duration] {
+	if end := time.Duration(p.end.Load()); now < end {
+		return opt.Some(end)
 	}
-	return 0
+	return opt.None[time.Duration]()
 }
 
 // record updates pacing after step r completed at now. Urgent steps pace this

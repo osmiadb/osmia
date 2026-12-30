@@ -303,8 +303,8 @@ func TestAMarkThatComesDueDuringAPassKeepsTheTaskAwake(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.inPass || !next.More {
-		t.Fatalf("after a pass with a due mark Step returned %+v (inPass=%v), want More=true and inPass=false", next, r.inPass)
+	if r.inPass || next != background.Now() {
+		t.Fatalf("after a pass with a due mark Step returned %+v (inPass=%v), want Now() and inPass=false", next, r.inPass)
 	}
 }
 
@@ -724,8 +724,8 @@ func TestPassIntervalAndDueUseMonoClock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if next.After != PassInterval {
-		t.Fatalf("step after +100h wall jump returned %+v, want After=%s", next, PassInterval)
+	if next != background.After(PassInterval) {
+		t.Fatalf("step after +100h wall jump returned %+v, want After(%s)", next, PassInterval)
 	}
 	if r.due != wantDue {
 		t.Fatalf("r.due changed after wall jump: got %v, want %v", r.due, wantDue)
@@ -815,4 +815,85 @@ func TestFrozenVirtualDoesNotSpinNearMonoDeadline(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestStepReturnsUntilDeadlines(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		v.Freeze()
+		ex := background.New(background.Options{Clock: v, Stepped: true})
+		pool := kv.NewPool(kv.PoolOptions{})
+		r := New(Config{
+			Clock:         v,
+			Executor:      ex,
+			Pool:          pool,
+			Cache:         columnar.NewChunkCache(0),
+			Uptime:        openTestUptime(t, v),
+			DataShards:    nil,
+			AllMachines:   nil,
+			DiskFull:      func() bool { return false },
+			FreeBytes:     func() opt.Val[vfs.DiskBytes] { return opt.None[vfs.DiskBytes]() },
+			WakeDisk:      func() {},
+			Checkpoint:    func() error { return nil },
+			SetDue:        func() {},
+			StopOnFailure: func(err error) { t.Error(err) },
+		})
+		r.turn = pool.Turn(func() {})
+		other := pool.Turn(func() {})
+		t.Cleanup(func() {
+			r.turn.Leave()
+			other.Leave()
+			if err := pool.Close(); err != nil {
+				t.Error(err)
+			}
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+
+		if _, err := v.Advance(3 * time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+		wantRetry := ex.Elapsed() + storagefixed.RoomRetryInterval
+		r.retryUntil = opt.Some(wantRetry)
+		if _, err := v.Advance(time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+		next, err := r.step(t.Context())
+		if err != nil {
+			t.Fatalf("retryUntil step: %v", err)
+		}
+		if next != background.Until(wantRetry) {
+			t.Fatalf("retryUntil step() = %+v, want Until(%s)", next, wantRetry)
+		}
+
+		r.retryUntil = opt.None[time.Duration]()
+		r.lastPass = clock.Mono{}
+		now := ex.Elapsed()
+		ok, _ := other.Claim(now)
+		if !ok {
+			t.Fatal("other.Claim failed on idle pool")
+		}
+		other.Done(now, 1<<20)
+		// Claim once while paced to learn the exact pool pace deadline.
+		ok, wantOpt := r.turn.Claim(now)
+		wantTurn, has := wantOpt.Get()
+		if ok || !has {
+			t.Fatalf("probe r.turn.Claim = (%t, %v), want (false, Some)", ok, wantOpt)
+		}
+		stepAdv := (wantTurn - now) / 4
+		if stepAdv <= 0 {
+			t.Fatalf("pool pace duration %s is too short", wantTurn-now)
+		}
+		if _, err := v.Advance(stepAdv); err != nil {
+			t.Fatal(err)
+		}
+		next, err = r.step(t.Context())
+		if err != nil {
+			t.Fatalf("paced turn step: %v", err)
+		}
+		if next != background.Until(wantTurn) {
+			t.Fatalf("paced turn step() = %+v, want Until(%s)", next, wantTurn)
+		}
+	})
 }

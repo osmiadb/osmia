@@ -255,17 +255,17 @@ func (r *Runner) isLeading(cfg *Config, shardID ids.ShardID) bool {
 func (r *Runner) retentionError(ctx context.Context, cfg *Config, rw *retentionWorker, err error) background.Next {
 	if isLeaderLost(err) {
 		rw.clearMetrics()
-		return background.Next{}
+		return background.Idle()
 	}
 	cfg.ReportRetentionError(ctx, rw.shardID, err)
-	return background.Next{After: rw.recordError()}
+	return background.After(rw.recordError())
 }
 
 func (r *Runner) retentionStep(ctx context.Context, rw *retentionWorker) (background.Next, error) {
 	cfg := r.cfg.Load()
 	if cfg == nil || !r.isLeading(cfg, rw.shardID) {
 		rw.clearMetrics()
-		return background.Next{}, nil
+		return background.Idle(), nil
 	}
 	paused, err := cfg.IsBackgroundPaused(ctx)
 	if err == nil && !paused && rw.shardID != shardmap.MetaID {
@@ -280,7 +280,7 @@ func (r *Runner) retentionStep(ctx context.Context, rw *retentionWorker) (backgr
 		rw.clearScan()
 		rw.clearWait()
 		rw.resetErrors()
-		return background.Next{}, nil
+		return background.Idle(), nil
 	}
 	cur, hasScan := rw.takeScan()
 	if !hasScan {
@@ -290,7 +290,7 @@ func (r *Runner) retentionStep(ctx context.Context, rw *retentionWorker) (backgr
 		rw.mu.Unlock()
 		if hasWait && rw.dirtyGen.Load() == waitGen {
 			if wait := cfg.WaitFor(waitExp); wait > 0 {
-				return background.Next{After: min(max(wait, retentionMinWait), retentionMaxWait)}, nil
+				return background.After(min(max(wait, retentionMinWait), retentionMaxWait)), nil
 			}
 		}
 		rw.clearWait()
@@ -315,7 +315,7 @@ func (r *Runner) retentionStep(ctx context.Context, rw *retentionWorker) (backgr
 	if nextID, more := chunk.Next.Get(); more {
 		cur.cursor = opt.Some(nextID)
 		rw.storeScan(cur)
-		return background.Next{More: true}, nil
+		return background.Now(), nil
 	}
 	rw.storeMetrics(cur.gen, cur.metricsGen, cur.counts)
 
@@ -328,20 +328,20 @@ func (r *Runner) retentionStep(ctx context.Context, rw *retentionWorker) (backgr
 		}
 		if bgOff {
 			rw.resetErrors()
-			return background.Next{}, nil
+			return background.Idle(), nil
 		}
 		rw.resetErrors()
 		if deleted > 0 {
 			rw.dirtyGen.Add(1)
-			return background.Next{More: true}, nil
+			return background.Now(), nil
 		}
 		if plan.More {
-			return background.Next{More: true}, nil
+			return background.Now(), nil
 		}
 	}
 	rw.resetErrors()
 	if rw.dirtyGen.Load() != cur.gen {
-		return background.Next{More: true}, nil
+		return background.Now(), nil
 	}
 	next, waitExp := nextRetentionWait(plan, r.policy.maxAge, cfg.WaitFor)
 	if exp, ok := waitExp.Get(); ok {
@@ -353,11 +353,11 @@ func (r *Runner) retentionStep(ctx context.Context, rw *retentionWorker) (backgr
 func nextRetentionWait(plan RetentionPlan, maxAge time.Duration, waitFor func(ids.EpochMicros) time.Duration) (background.Next, opt.Val[ids.EpochMicros]) {
 	oldest, ok := plan.OldestRemaining.Get()
 	if !ok {
-		return background.Next{}, opt.None[ids.EpochMicros]()
+		return background.Idle(), opt.None[ids.EpochMicros]()
 	}
 	age := ids.DurationMicrosOf(maxAge)
 	if oldest > ids.EpochMicros(math.MaxInt64).Sub(age)-1 {
-		return background.Next{After: retentionMaxWait}, opt.None[ids.EpochMicros]()
+		return background.After(retentionMaxWait), opt.None[ids.EpochMicros]()
 	}
 	expiresAt := oldest.Add(age) + 1
 	wait := waitFor(expiresAt)
@@ -365,7 +365,7 @@ func nextRetentionWait(plan RetentionPlan, maxAge time.Duration, waitFor func(id
 	if wait > 0 {
 		waitExp = opt.Some(expiresAt)
 	}
-	return background.Next{After: min(max(wait, retentionMinWait), retentionMaxWait)}, waitExp
+	return background.After(min(max(wait, retentionMinWait), retentionMaxWait)), waitExp
 }
 
 // JobMetrics returns osmia_jobs and osmia_job_records_bytes values for every

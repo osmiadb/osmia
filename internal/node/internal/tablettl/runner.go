@@ -467,10 +467,10 @@ func (r *Runner) finishTablePass(w *shardWorker, tableID ids.ObjectID, oldest, n
 func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next, error) {
 	cfg := r.cfg.Load()
 	if cfg == nil || !cfg.ShardLeading(w.shardID) {
-		return background.Next{}, nil
+		return background.Idle(), nil
 	}
 	if !w.catalogDirty.Load() && !w.hasTables.Load() {
-		return background.Next{}, nil
+		return background.Idle(), nil
 	}
 	if !testport.Enabled || !testport.Defect(testport.DefectTableTTLIgnoreBackgroundPaused) {
 		paused, err := cfg.IsBackgroundPaused(ctx)
@@ -479,17 +479,17 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 		}
 		if err != nil {
 			if ctx.Err() != nil {
-				return background.Next{}, nil
+				return background.Idle(), nil
 			}
 			cfg.ReportError(ctx, w.shardID, 0, err)
-			return background.Next{After: retryInterval}, nil
+			return background.After(retryInterval), nil
 		}
 		if paused {
-			return background.Next{}, nil
+			return background.Idle(), nil
 		}
 	}
 	if cfg.IsDiskFull() {
-		return background.Next{}, nil
+		return background.Idle(), nil
 	}
 
 	el := r.executor.Elapsed()
@@ -502,7 +502,7 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 	w.mu.Unlock()
 	if at, ok := idleDeadline.Get(); ok {
 		if rem := cfg.WaitFor(ids.EpochMicrosOf(at)); rem > 0 {
-			return background.Next{After: rem}, nil
+			return background.After(rem), nil
 		}
 	}
 	w.mu.Lock()
@@ -511,16 +511,15 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 		since := el - lastData
 		if since >= 0 && since < dataWakeCoalesceInterval {
 			hasDue := false
-			wait := dataWakeCoalesceInterval - since
+			deferUntil := lastData + dataWakeCoalesceInterval
 			for _, ts := range w.tables {
 				if bu, has := ts.backoffUntilElapsed.Get(); has {
-					rem := bu - el
-					if rem <= 0 {
+					if bu <= el {
 						hasDue = true
 						break
 					}
-					if rem < wait {
-						wait = rem
+					if bu < deferUntil {
+						deferUntil = bu
 					}
 				}
 				if d, ok := ts.knownNextDeadline.Get(); ok {
@@ -529,15 +528,15 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 						hasDue = true
 						break
 					}
-					if rem < wait {
-						wait = rem
+					if rem < deferUntil-el {
+						deferUntil = el + rem
 					}
 				}
 			}
 			if !hasDue {
-				w.dataDeferredUntilElapsed = opt.Some(el + wait)
+				w.dataDeferredUntilElapsed = opt.Some(deferUntil)
 				w.mu.Unlock()
-				return background.Next{After: wait}, nil
+				return background.Until(deferUntil), nil
 			}
 		}
 	}
@@ -554,15 +553,15 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 	if err != nil {
 		w.catalogDirty.Store(true)
 		if ctx.Err() != nil {
-			return background.Next{}, nil
+			return background.Idle(), nil
 		}
 		cfg.ReportError(ctx, w.shardID, 0, err)
-		return background.Next{After: retryInterval}, nil
+		return background.After(retryInterval), nil
 	}
 	w.hasTables.Store(len(tables) > 0)
 	r.pruneTables(w, tables)
 	if len(tables) == 0 {
-		return background.Next{}, nil
+		return background.Idle(), nil
 	}
 
 	startIdx := 0
@@ -576,10 +575,10 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 	}
 
 	var (
-		shardNextWake   opt.Val[time.Time]
-		shardBackoff    opt.Val[time.Duration]
-		shardIncomplete bool
-		nextStartID     opt.Val[ids.ObjectID]
+		shardNextWake     opt.Val[time.Time]
+		shardBackoffUntil opt.Val[time.Duration]
+		shardIncomplete   bool
+		nextStartID       opt.Val[ids.ObjectID]
 	)
 	minDur := func(cur opt.Val[time.Duration], next time.Duration) opt.Val[time.Duration] {
 		if prev, ok := cur.Get(); ok && prev <= next {
@@ -589,13 +588,13 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 	}
 	for offset := range len(tables) {
 		if ctx.Err() != nil {
-			return background.Next{}, nil
+			return background.Idle(), nil
 		}
 		idx := (startIdx + offset) % len(tables)
 		tbl := tables[idx]
 		r.ensureTable(w, tbl)
 		if bu, has := r.tableBackoff(w, tbl.TableID); has && el < bu && bu-el <= conflictBackoffInterval {
-			shardBackoff = minDur(shardBackoff, bu-el)
+			shardBackoffUntil = minDur(shardBackoffUntil, bu)
 			continue
 		}
 		next, held, conflict, incomplete, nextFuture := r.runTablePass(ctx, cfg, w, tbl)
@@ -604,8 +603,9 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 			return next, nil
 		}
 		if conflict {
-			r.setTableBackoff(w, tbl.TableID, opt.Some(r.executor.Elapsed()+conflictBackoffInterval))
-			shardBackoff = minDur(shardBackoff, conflictBackoffInterval)
+			until := r.executor.Elapsed() + conflictBackoffInterval
+			r.setTableBackoff(w, tbl.TableID, opt.Some(until))
+			shardBackoffUntil = minDur(shardBackoffUntil, until)
 			if !nextStartID.IsSome() {
 				nextStartID = opt.Some(tables[(idx+1)%len(tables)].TableID)
 			}
@@ -620,19 +620,19 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 	w.nextTableID = nextStartID
 	w.mu.Unlock()
 	if shardIncomplete {
-		shardBackoff = minDur(shardBackoff, retryInterval)
+		shardBackoffUntil = minDur(shardBackoffUntil, r.executor.Elapsed()+retryInterval)
 	}
-	if wait, has := shardBackoff.Get(); has {
+	if until, has := shardBackoffUntil.Get(); has {
 		if at, hasAt := shardNextWake.Get(); hasAt {
 			rem := cfg.WaitFor(ids.EpochMicrosOf(at))
 			if rem <= 0 {
 				rem = retryInterval
 			}
-			if rem < wait {
-				return background.Next{After: rem}, nil
+			if rem < until-r.executor.Elapsed() {
+				return background.After(rem), nil
 			}
 		}
-		return background.Next{After: wait}, nil
+		return background.Until(until), nil
 	}
 	if at, has := shardNextWake.Get(); has {
 		rem := cfg.WaitFor(ids.EpochMicrosOf(at))
@@ -645,9 +645,9 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 			}
 			w.mu.Unlock()
 		}
-		return background.Next{After: rem}, nil
+		return background.After(rem), nil
 	}
-	return background.Next{}, nil
+	return background.Idle(), nil
 }
 
 func (r *Runner) runTablePass(ctx context.Context, cfg *Config, w *shardWorker, tbl queryprocessor.TTLTableTarget) (holdNext background.Next, held bool, conflict bool, incomplete bool, nextFuture opt.Val[time.Time]) {
@@ -660,7 +660,7 @@ func (r *Runner) runTablePass(ctx context.Context, cfg *Config, w *shardWorker, 
 			if ctx.Err() == nil {
 				cfg.ReportError(ctx, w.shardID, tbl.TableID, err)
 			}
-			return background.Next{After: retryInterval}, true, false, true, opt.None[time.Time]()
+			return background.After(retryInterval), true, false, true, opt.None[time.Time]()
 		}
 		partitions = make([]opt.Val[keyspace.Tenant], len(tenants))
 		for i, kt := range tenants {
@@ -677,7 +677,7 @@ func (r *Runner) runTablePass(ctx context.Context, cfg *Config, w *shardWorker, 
 
 	for _, tnOpt := range partitions {
 		if ctx.Err() != nil {
-			return background.Next{}, true, false, true, nextFuture
+			return background.Idle(), true, false, true, nextFuture
 		}
 		if kt, has := tnOpt.Get(); has && !skipFenceDefect {
 			fenced, err := cfg.IsTTLTenantFenced(ctx, w.shardID, kt)
@@ -685,7 +685,7 @@ func (r *Runner) runTablePass(ctx context.Context, cfg *Config, w *shardWorker, 
 				if ctx.Err() == nil {
 					cfg.ReportError(ctx, w.shardID, tbl.TableID, err)
 				}
-				return background.Next{After: retryInterval}, true, false, true, nextFuture
+				return background.After(retryInterval), true, false, true, nextFuture
 			}
 			if fenced {
 				continue
@@ -698,7 +698,7 @@ func (r *Runner) runTablePass(ctx context.Context, cfg *Config, w *shardWorker, 
 		case partDone, partFenced:
 		case partTableGone:
 			r.deleteTable(w, tbl.TableID)
-			return background.Next{}, false, false, false, nextFuture
+			return background.Idle(), false, false, false, nextFuture
 		case partHeld:
 			return pRes.holdNext, true, false, true, nextFuture
 		case partConflict:
@@ -712,10 +712,10 @@ func (r *Runner) runTablePass(ctx context.Context, cfg *Config, w *shardWorker, 
 		r.finishTablePass(w, tbl.TableID, passOldest, nextFuture, passSkips)
 	}
 	if passConflict {
-		return background.Next{After: conflictBackoffInterval}, false, true, true, nextFuture
+		return background.After(conflictBackoffInterval), false, true, true, nextFuture
 	}
 	_, hasBufferFull := passSkips[metrics.TableTTLSkipBufferFull]
-	return background.Next{}, false, false, passIncomplete || hasBufferFull, nextFuture
+	return background.Idle(), false, false, passIncomplete || hasBufferFull, nextFuture
 }
 
 type partStatus uint8
@@ -1039,7 +1039,7 @@ func (r *Runner) runPartitionPass(
 
 		case queryprocessor.TTLChunkHeld:
 			res.status = partHeld
-			res.holdNext = background.Next{}
+			res.holdNext = background.Idle()
 			return res
 
 		case queryprocessor.TTLChunkTableGone:
@@ -1048,7 +1048,7 @@ func (r *Runner) runPartitionPass(
 
 		case queryprocessor.TTLChunkNotLeader:
 			res.status = partHeld
-			res.holdNext = background.Next{}
+			res.holdNext = background.Idle()
 			return res
 
 		default:

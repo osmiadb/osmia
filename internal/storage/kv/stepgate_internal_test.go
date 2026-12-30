@@ -197,7 +197,7 @@ func TestPoolStepGateSamePriorityFIFO(t *testing.T) {
 					t.Fatalf("w2Wakes after l1.release = %d, want 1", got)
 				}
 
-				// w1 re-claims before w2 runs (as when a More step repeats on
+				// w1 re-claims before w2 runs (as when a Now step repeats on
 				// the same goroutine). It must queue behind w2 and re-wake w2.
 				if _, ok := g.claimTask(w1, prio); ok {
 					t.Fatal("w1 bypassed queued same-priority waiter w2")

@@ -1058,13 +1058,13 @@ func (sub *subscription) stepShard(ctx context.Context, sd *shardDispatcher) (ba
 		sub.enqueueReadyLocked(sd)
 		sub.dispatchLocked(opt.None[ids.ShardID]())
 		s.mu.Unlock()
-		return background.Next{}, nil
+		return background.Idle(), nil
 	}
 	if sd.reserved == 0 {
 		sub.dispatchLocked(opt.Some(sd.id))
 		if sd.reserved == 0 {
 			s.mu.Unlock()
-			return background.Next{}, nil
+			return background.Idle(), nil
 		}
 	}
 	if total := sub.credits(); total < sub.inFlightCredits {
@@ -1075,7 +1075,7 @@ func (sub *subscription) stepShard(ctx context.Context, sd *shardDispatcher) (ba
 			sub.enqueueReadyLocked(sd)
 			sub.dispatchLocked(opt.None[ids.ShardID]())
 			s.mu.Unlock()
-			return background.Next{}, nil
+			return background.Idle(), nil
 		}
 	}
 	limit := int(sd.reserved)
@@ -1085,26 +1085,26 @@ func (sub *subscription) stepShard(ctx context.Context, sd *shardDispatcher) (ba
 	shouldBackoff, err := sub.deliver(ctx, sd, limit, signals)
 	if err != nil {
 		if ctx.Err() != nil {
-			return background.Next{}, ctx.Err()
+			return background.Idle(), ctx.Err()
 		}
 		de, ok := errors.AsType[*dberr.Error](err)
 		if !ok {
-			return background.Next{}, fmt.Errorf("deliver the events of the consumer %s on shard %q: %w", sub.name, sd.id, err)
+			return background.Idle(), fmt.Errorf("deliver the events of the consumer %s on shard %q: %w", sub.name, sd.id, err)
 		}
 		if de.Reason() == reasons.DiskFull {
 			// Keep sd.ready true so WakeAll resumes delivery on recovery.
-			return background.Next{}, nil
+			return background.Idle(), nil
 		}
 		if shouldBackoff {
 			// Keep sd.ready true and retry after a short backoff so a transient
 			// failure never strands events committed before Subscribe.
-			return background.Next{After: deliveryRetryInterval}, nil
+			return background.After(deliveryRetryInterval), nil
 		}
 		// A fresh Ready arrived during the failing commit; dispatchLocked
 		// already woke this shard if credits remain.
-		return background.Next{}, nil
+		return background.Idle(), nil
 	}
-	return background.Next{}, nil
+	return background.Idle(), nil
 }
 
 func (sub *subscription) failed(err error) {

@@ -140,12 +140,12 @@ func (f *flushScheduler) retryAction(now time.Duration) (next background.Next, w
 	f.mu.Unlock()
 	at, waits := retry.Get()
 	if !waits {
-		return background.Next{}, false
+		return background.Idle(), false
 	}
-	if rest := at - now; rest > 0 {
-		return background.Next{After: rest}, false
+	if now < at {
+		return background.Until(at), false
 	}
-	return background.Next{}, true
+	return background.Idle(), true
 }
 
 // viewClosed records a View.Close and reports whether the caller should wake

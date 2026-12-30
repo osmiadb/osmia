@@ -11,6 +11,7 @@ import (
 	"time"
 	"weak"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/backup/internal/ledger"
 	"github.com/osmiadb/osmia/internal/backup/objstore"
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -200,16 +201,16 @@ func TestShipperDeadlinesWakeOnWallClockJump(t *testing.T) {
 		t.Fatal(err)
 	}
 	driveUntilIdle(t, s.Shipper, 64)
-	if next, err := s.Step(t.Context()); err != nil || next.More || next.After <= 0 {
-		t.Fatalf("after idle Step = (%+v, %v), want More=false After>0", next, err)
+	if next, err := s.Step(t.Context()); err != nil || next == background.Idle() || next == background.Now() {
+		t.Fatalf("after idle Step = (%+v, %v), want After>0", next, err)
 	}
 	clk.AdvanceWall(defaultKeepaliveInterval + lookInterval)
 	next, err := s.Step(t.Context())
 	if err != nil {
 		t.Fatalf("Step after wall jump: %v", err)
 	}
-	if next.More || next.After <= 0 {
-		t.Fatalf("after wall jump with unmoved monotonic clock, Step returned More=%t After=%s; want More=false After>0", next.More, next.After)
+	if next == background.Idle() || next == background.Now() {
+		t.Fatalf("after wall jump with unmoved monotonic clock, Step returned %+v; want After>0", next)
 	}
 }
 

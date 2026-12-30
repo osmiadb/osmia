@@ -366,3 +366,45 @@ func TestVirtualMonoStandsWhileFrozenAndMovesByAdvance(t *testing.T) {
 		}
 	})
 }
+
+func TestElapsedSnapshotNowModes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		s0 := clock.ElapsedSnapshotNow(v)
+		if s0.Frozen {
+			t.Fatal("initial Virtual snapshot reported Frozen=true")
+		}
+		if s0.Elapsed != s0.Mono {
+			t.Fatalf("following Real snapshot Elapsed=%v != Mono=%v", s0.Elapsed, s0.Mono)
+		}
+		sleep(t, time.Second)
+		advance(t, v, 2*time.Minute)
+		s1 := clock.ElapsedSnapshotNow(v)
+		if s1.Frozen || s1.Elapsed.Sub(s0.Elapsed) != 2*time.Minute+time.Second || s1.Mono.Sub(s0.Mono) != 2*time.Minute+time.Second {
+			t.Fatalf("following snapshot delta = (elapsed+%s, mono+%s, frozen=%t), want (2m1s, 2m1s, false)",
+				s1.Elapsed.Sub(s0.Elapsed), s1.Mono.Sub(s0.Mono), s1.Frozen)
+		}
+
+		v.Freeze()
+		sleep(t, time.Hour)
+		s2 := clock.ElapsedSnapshotNow(v)
+		if !s2.Frozen || s2.Elapsed.Sub(s1.Elapsed) != time.Hour || s2.Mono.Sub(s1.Mono) != 0 {
+			t.Fatalf("frozen snapshot delta = (elapsed+%s, mono+%s, frozen=%t), want (1h, 0, true)",
+				s2.Elapsed.Sub(s1.Elapsed), s2.Mono.Sub(s1.Mono), s2.Frozen)
+		}
+		advance(t, v, 5*time.Minute)
+		s3 := clock.ElapsedSnapshotNow(v)
+		if !s3.Frozen || s3.Elapsed.Sub(s2.Elapsed) != 5*time.Minute || s3.Mono.Sub(s2.Mono) != 5*time.Minute {
+			t.Fatalf("frozen advance snapshot delta = (elapsed+%s, mono+%s, frozen=%t), want (5m, 5m, true)",
+				s3.Elapsed.Sub(s2.Elapsed), s3.Mono.Sub(s2.Mono), s3.Frozen)
+		}
+
+		v.Unfreeze()
+		sleep(t, time.Second)
+		s4 := clock.ElapsedSnapshotNow(v)
+		if s4.Frozen || s4.Elapsed.Sub(s3.Elapsed) != time.Second || s4.Mono.Sub(s3.Mono) != time.Second {
+			t.Fatalf("resumed snapshot delta = (elapsed+%s, mono+%s, frozen=%t), want (1s, 1s, false)",
+				s4.Elapsed.Sub(s3.Elapsed), s4.Mono.Sub(s3.Mono), s4.Frozen)
+		}
+	})
+}

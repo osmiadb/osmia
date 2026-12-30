@@ -283,7 +283,7 @@ func TestDMLWorkerFairnessOnConflictTooLargeAndGradualGrowth(t *testing.T) {
 		w := r.byID[sh]
 		// Step 1: j1 conflicts -> advances cursor to j1 and halves 4096 -> 2048.
 		next1, err := r.shardStep(t.Context(), w)
-		if err != nil || next1.After != conflictBackoffInterval {
+		if err != nil || next1 != background.After(conflictBackoffInterval) {
 			t.Fatalf("step 1 = (%+v, %v), want conflict backoff", next1, err)
 		}
 		// Step 2: j2 MUST run next (no starvation by j1).
@@ -296,8 +296,8 @@ func TestDMLWorkerFairnessOnConflictTooLargeAndGradualGrowth(t *testing.T) {
 		// Step 3: j2 completes and j1 gets TooLarge -> halves 2048 -> 1024 and advances.
 		j2Done = false
 		next3, err := r.shardStep(t.Context(), w)
-		if err != nil || !next3.More {
-			t.Fatalf("step 3 = (%+v, %v), want More=true", next3, err)
+		if err != nil || next3 != background.Now() {
+			t.Fatalf("step 3 = (%+v, %v), want Now()", next3, err)
 		}
 		if _, err := r.shardStep(t.Context(), w); err != nil {
 			t.Fatalf("step 4: %v", err)
@@ -357,16 +357,16 @@ func TestDMLWorkerRetriesWhileShardLeadsAndWakesOnMetaLeadership(t *testing.T) {
 		w.sweepNeeded.Store(false)
 		// While Data Shard still leads, NotLeader from Meta dependency schedules retryInterval.
 		next, err := r.runDMLTask(t.Context(), &cfg, w, queryprocessor.ActiveDMLTask{TableID: 10, JobID: jobID, Tenant: opt.None[keyspace.Tenant](), StopSeq: 0}, false)
-		if err != nil || next.After != retryInterval {
-			t.Fatalf("NotLeader while Data Shard leads = (%+v, %v), want After=%v", next, err, retryInterval)
+		if err != nil || next != background.After(retryInterval) {
+			t.Fatalf("NotLeader while Data Shard leads = (%+v, %v), want After(%v)", next, err, retryInterval)
 		}
 		// Losing Data Shard leadership sleeps without a timer.
 		f.mu.Lock()
 		f.shardLeading[sh] = false
 		f.mu.Unlock()
 		nextLost, err := r.runDMLTask(t.Context(), &cfg, w, queryprocessor.ActiveDMLTask{TableID: 10, JobID: jobID, Tenant: opt.None[keyspace.Tenant](), StopSeq: 0}, false)
-		if err != nil || nextLost != (background.Next{}) {
-			t.Fatalf("NotLeader after losing Data Shard leadership = (%+v, %v), want zero Next", nextLost, err)
+		if err != nil || nextLost != background.Idle() {
+			t.Fatalf("NotLeader after losing Data Shard leadership = (%+v, %v), want Idle()", nextLost, err)
 		}
 		// Meta leadership start wakes sleeping Data Shard workers without setting sweepNeeded.
 		// Start with Data Shard paused so w parks with no timer, then resume and wake via Meta.
@@ -409,8 +409,8 @@ func TestShardStepRetriesPausedLookupWhenLeaderUnavailable(t *testing.T) {
 		w := r.byID[sh]
 
 		next, err := r.shardStep(t.Context(), w)
-		if err != nil || next.After != retryInterval {
-			t.Fatalf("shardStep(LeaderUnavailable while ShardLeading=true) = (%+v, %v), want After=%v", next, err, retryInterval)
+		if err != nil || next != background.After(retryInterval) {
+			t.Fatalf("shardStep(LeaderUnavailable while ShardLeading=true) = (%+v, %v), want After(%v)", next, err, retryInterval)
 		}
 
 		cfg.IsBackgroundPaused = func(context.Context) (bool, error) {
@@ -421,8 +421,8 @@ func TestShardStepRetriesPausedLookupWhenLeaderUnavailable(t *testing.T) {
 		}
 		r.cfg.Store(&cfg)
 		nextLost, err := r.shardStep(t.Context(), w)
-		if err != nil || nextLost != (background.Next{}) {
-			t.Fatalf("shardStep(LeaderUnavailable after losing ShardLeading) = (%+v, %v), want zero Next", nextLost, err)
+		if err != nil || nextLost != background.Idle() {
+			t.Fatalf("shardStep(LeaderUnavailable after losing ShardLeading) = (%+v, %v), want Idle()", nextLost, err)
 		}
 	})
 }

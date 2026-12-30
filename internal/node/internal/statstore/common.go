@@ -288,7 +288,7 @@ func (s *shardCore[T, K, V]) nextAfterFlush(tid termID, nextTick background.Next
 	}
 	s.mu.Unlock()
 	if more {
-		return background.Next{More: true}
+		return background.Now()
 	}
 	return nextTick
 }
@@ -367,12 +367,12 @@ func (s *shardCore[T, K, V]) handleFlushFailure(ctx context.Context, tid termID,
 	if mergeBack(tid, fid, curPeriod, errIsDiskFull) {
 		return nextTick, nil
 	}
-	return background.Next{More: true}, nil
+	return background.Now(), nil
 }
 
 func (s *shardCore[T, K, V]) handleEvictErr(ctx context.Context, aborted bool, err error, nextTick background.Next) (background.Next, error) {
 	if aborted {
-		return background.Next{More: true}, nil
+		return background.Now(), nil
 	}
 	switch classifyCommitErr(ctx, err) {
 	case commitErrDiskFull, commitErrLeaderUnavailable, commitErrUnknown:
@@ -395,7 +395,7 @@ type flushStepHooks[T any] struct {
 
 func (s *shardCore[T, K, V]) runFlushStep(ctx context.Context, hooks flushStepHooks[T]) (background.Next, error) {
 	elapsed := s.executor.Elapsed()
-	defaultTick := background.Next{After: FlushInterval}
+	defaultTick := background.Until(elapsed + FlushInterval)
 	s.mu.Lock()
 	t, ok := s.term.Get()
 	if !ok {
@@ -420,7 +420,7 @@ func (s *shardCore[T, K, V]) runFlushStep(ctx context.Context, hooks flushStepHo
 			return defaultTick, lerr
 		}
 		if stale {
-			return background.Next{More: true}, nil
+			return background.Now(), nil
 		}
 	}
 
@@ -497,9 +497,9 @@ func loadMinVisible(view View, minVisKey []byte) (opt.Val[ids.StatsPeriodStart],
 
 func nextIdleTick(now, nextFlush time.Duration) background.Next {
 	if nextFlush > now {
-		return background.Next{After: nextFlush - now}
+		return background.Until(nextFlush)
 	}
-	return background.Next{After: FlushInterval}
+	return background.Until(now + FlushInterval)
 }
 
 type buildTransition uint8

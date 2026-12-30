@@ -22,6 +22,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/storagefixed"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
@@ -789,8 +790,8 @@ func TestTheStorePacesTheRewriteOfAValueBacklog(t *testing.T) {
 	}
 	// The Pool owes a pace of 10 seconds, at 1 MiB/s.
 	const owed = 10 * time.Second
-	// claim returns the wait that the Pool asks of a step that is not urgent.
-	claim := func(pool *kv.Pool, ex *background.Executor) (bool, time.Duration) {
+	// claim returns the wait deadline that the Pool asks of a step that is not urgent.
+	claim := func(pool *kv.Pool, ex *background.Executor) (bool, opt.Val[time.Duration]) {
 		turn := pool.Turn(func() {})
 		defer turn.Leave()
 		return turn.Claim(ex.Elapsed())
@@ -822,8 +823,10 @@ func TestTheStorePacesTheRewriteOfAValueBacklog(t *testing.T) {
 			if at := time.Duration(ranAt.Load()); at < due {
 				t.Fatalf("the rewrite ran at %s, want not before %s, the end of the pace of the Pool", at, due)
 			}
-			if ok, rest := claim(pool, ex); ok || rest <= 0 {
-				t.Fatalf("after the rewrite, Claim = (%t, %s), want a wait for the pace of its bytes", ok, rest)
+			if ok, waitUntil := claim(pool, ex); ok {
+				t.Fatalf("after the rewrite, Claim = (%t, %+v), want a wait for the pace of its bytes", ok, waitUntil)
+			} else if at, has := waitUntil.Get(); !has || at <= ex.Elapsed() {
+				t.Fatalf("after the rewrite, Claim = (%t, %+v), want a wait past %s", ok, waitUntil, ex.Elapsed())
 			}
 		})
 	})
@@ -860,8 +863,10 @@ func TestTheStorePacesTheRewriteOfAValueBacklog(t *testing.T) {
 			if st := stats(t, s); st.ValueGarbageBytes != 0 || s.Unflushed() {
 				t.Fatalf("with a pace of the Pool that runs, Stats = %+v, unflushed %t, want the rewrite and the flush with no wait", st, s.Unflushed())
 			}
-			if ok, rest := claim(pool, ex); ok || ex.Elapsed()+rest <= due {
-				t.Fatalf("after the rewrite, Claim = (%t, %s), want a wait past %s, the end of the pace owed before it", ok, rest, due)
+			if ok, waitUntil := claim(pool, ex); ok {
+				t.Fatalf("after the rewrite, Claim = (%t, %+v), want a wait past %s, the end of the pace owed before it", ok, waitUntil, due)
+			} else if at, has := waitUntil.Get(); !has || at <= due {
+				t.Fatalf("after the rewrite, Claim = (%t, %+v), want a wait past %s, the end of the pace owed before it", ok, waitUntil, due)
 			}
 		})
 	})

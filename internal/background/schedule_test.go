@@ -156,9 +156,9 @@ func TestScheduleAfterNoOpsInOtherStates(t *testing.T) {
 			ex := background.New(background.Options{Clock: v})
 			p := &probe{next: func(run int64) (background.Next, error) {
 				if run == 1 {
-					return background.Next{After: time.Hour}, nil
+					return background.After(time.Hour), nil
 				}
-				return background.Next{}, nil
+				return background.Idle(), nil
 			}}
 			task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
 			task.Wake()
@@ -247,7 +247,7 @@ func TestScheduleAfterNoOpsInOtherStates(t *testing.T) {
 	t.Run("failed", func(t *testing.T) {
 		inBoth(t, func(t *testing.T, ex *background.Executor, v *clock.Virtual) {
 			broken := errors.New("broken")
-			p := &probe{next: func(int64) (background.Next, error) { return background.Next{}, broken }}
+			p := &probe{next: func(int64) (background.Next, error) { return background.Idle(), broken }}
 			var reported int
 			task := ex.Register("probe", background.Maintenance, p.step, func(error) { reported++ })
 			task.Wake()

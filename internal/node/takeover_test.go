@@ -10,6 +10,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/backup"
 	"github.com/osmiadb/osmia/internal/backup/objstore"
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -568,7 +569,7 @@ func TestRestoredDirStartedAtNewEmptyDestRefusesOldDestTakeover(t *testing.T) {
 				if err != nil {
 					t.Fatalf("shipper.Step: %v", err)
 				}
-				if !next.More {
+				if next != background.Now() {
 					break
 				}
 			}
@@ -901,7 +902,7 @@ func TestProdUnsentWALSurvivesDryRunCancelAndSendingSignal(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if !next.More {
+				if next != background.Now() {
 					break
 				}
 			}
@@ -1075,7 +1076,7 @@ func TestProdUnsentWALSurvivesDryRunCancelAndSendingSignal(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if !next.More {
+				if next != background.Now() {
 					break
 				}
 			}

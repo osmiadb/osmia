@@ -8,6 +8,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -256,8 +257,8 @@ func TestRunnerConflictBackoffNotLengthenedWhenWaitForZero(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if next.After != conflictBackoffInterval {
-			t.Fatalf("conflict backoff After = %s, want %s (must not lengthen to retryInterval=%s)", next.After, conflictBackoffInterval, retryInterval)
+		if next != background.Until(ex.Elapsed()+conflictBackoffInterval) {
+			t.Fatalf("conflict backoff next = %+v, want Until(%s) (must not lengthen to retryInterval=%s)", next, ex.Elapsed()+conflictBackoffInterval, retryInterval)
 		}
 	})
 }

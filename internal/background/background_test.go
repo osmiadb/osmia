@@ -31,7 +31,7 @@ type probe struct {
 func (p *probe) step(context.Context) (background.Next, error) {
 	n := p.runs.Add(1)
 	if p.next == nil {
-		return background.Next{}, nil
+		return background.Idle(), nil
 	}
 	return p.next(n)
 }
@@ -124,7 +124,7 @@ func TestWakeDuringAStepRunsOneMoreStep(t *testing.T) {
 				task.Wake()
 				task.Wake()
 			}
-			return background.Next{}, nil
+			return background.Idle(), nil
 		}}
 		task = ex.Register("probe", background.Maintenance, p.step, noFailure(t))
 		task.Wake()
@@ -136,7 +136,10 @@ func TestWakeDuringAStepRunsOneMoreStep(t *testing.T) {
 func TestMoreRunsTheNextStepAtOnce(t *testing.T) {
 	inBoth(t, func(t *testing.T, ex *background.Executor, _ *clock.Virtual) {
 		p := &probe{next: func(run int64) (background.Next, error) {
-			return background.Next{More: run < 3}, nil
+			if run < 3 {
+				return background.Now(), nil
+			}
+			return background.Idle(), nil
 		}}
 		task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
 		task.Wake()
@@ -150,9 +153,9 @@ func TestAfterRunsTheTaskOnTheVirtualClock(t *testing.T) {
 		at := v.WallNow().Time().Add(10 * time.Second)
 		p := &probe{next: func(run int64) (background.Next, error) {
 			if run == 1 {
-				return background.Next{After: 10 * time.Second}, nil
+				return background.After(10 * time.Second), nil
 			}
-			return background.Next{}, nil
+			return background.Idle(), nil
 		}}
 		task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
 		task.Wake()
@@ -182,10 +185,10 @@ func TestEarlierAfterRunsFirst(t *testing.T) {
 		register := func(name string, after time.Duration) *background.Task {
 			p := &probe{next: func(run int64) (background.Next, error) {
 				if run == 1 {
-					return background.Next{After: after}, nil
+					return background.After(after), nil
 				}
 				order = append(order, name)
-				return background.Next{}, nil
+				return background.Idle(), nil
 			}}
 			return ex.Register(name, background.Maintenance, p.step, noFailure(t))
 		}
@@ -219,9 +222,9 @@ func TestNonPositiveAfterIsIdle(t *testing.T) {
 		inBoth(t, func(t *testing.T, ex *background.Executor, _ *clock.Virtual) {
 			p := &probe{next: func(run int64) (background.Next, error) {
 				if run == 1 {
-					return background.Next{After: after}, nil
+					return background.After(after), nil
 				}
-				return background.Next{}, nil
+				return background.Idle(), nil
 			}}
 			task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
 			task.Wake()
@@ -242,9 +245,9 @@ func TestAfterRunsTheTaskWhenTheClockPassesItInTheSteppedMode(t *testing.T) {
 	ex := background.New(background.Options{Clock: v, Stepped: true})
 	p := &probe{next: func(run int64) (background.Next, error) {
 		if run == 1 {
-			return background.Next{After: 10 * time.Second}, nil
+			return background.After(10 * time.Second), nil
 		}
-		return background.Next{}, nil
+		return background.Idle(), nil
 	}}
 	task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
 	task.Wake()
@@ -271,38 +274,15 @@ func TestAfterRunsTheTaskWhenTheClockPassesItInTheSteppedMode(t *testing.T) {
 	}
 }
 
-// TestAStepTakesMoreOverAfter checks that More wins over After.
-func TestAStepTakesMoreOverAfter(t *testing.T) {
-	inBoth(t, func(t *testing.T, ex *background.Executor, v *clock.Virtual) {
-		at := v.WallNow().Time().Add(time.Minute)
-		p := &probe{next: func(run int64) (background.Next, error) {
-			switch run {
-			case 1:
-				return background.Next{More: true, After: time.Hour}, nil
-			case 2:
-				return background.Next{After: time.Minute}, nil
-			}
-			return background.Next{}, nil
-		}}
-		task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
-		task.Wake()
-		wantSteps(t, ex.RunUntilQuiet(), map[string]int{"probe": 2})
-		if quiet, next := ex.Quiet(); !quiet || !next.Equal(at) {
-			t.Fatalf("Quiet() = %t, %s, want true and %s", quiet, next, at)
-		}
-		closeTask(t, task)
-	})
-}
-
 // TestWakeBeforeTheEndOfADurationRunsTheTaskNow wakes a task that waits for
 // a duration. Its step runs at once, and its duration no longer counts.
 func TestWakeBeforeTheEndOfADurationRunsTheTaskNow(t *testing.T) {
 	inBoth(t, func(t *testing.T, ex *background.Executor, _ *clock.Virtual) {
 		p := &probe{next: func(run int64) (background.Next, error) {
 			if run == 1 {
-				return background.Next{After: time.Hour}, nil
+				return background.After(time.Hour), nil
 			}
-			return background.Next{}, nil
+			return background.Idle(), nil
 		}}
 		task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
 		task.Wake()
@@ -345,9 +325,9 @@ func TestPauseStopsOnlyItsClass(t *testing.T) {
 				for _, c := range classes {
 					p := &probe{next: func(run int64) (background.Next, error) {
 						if run == 1 {
-							return background.Next{After: wait[c]}, nil
+							return background.After(wait[c]), nil
 						}
-						return background.Next{}, nil
+						return background.Idle(), nil
 					}}
 					tasks = append(tasks, ex.Register(c.String(), c, p.step, noFailure(t)))
 				}
@@ -398,7 +378,7 @@ func TestPausedClassRunsNoStepOfTasksThatRegisterLater(t *testing.T) {
 func TestFailedStepStopsTheTask(t *testing.T) {
 	inBoth(t, func(t *testing.T, ex *background.Executor, _ *clock.Virtual) {
 		broken := errors.New("broken")
-		p := &probe{next: func(int64) (background.Next, error) { return background.Next{More: true}, broken }}
+		p := &probe{next: func(int64) (background.Next, error) { return background.Now(), broken }}
 		var reported []error
 		task := ex.Register("probe", background.Maintenance, p.step, func(err error) { reported = append(reported, err) })
 		task.Wake()
@@ -414,7 +394,7 @@ func TestFailedStepStopsTheTask(t *testing.T) {
 
 func TestWakeOfAClosedTaskDoesNothing(t *testing.T) {
 	inBoth(t, func(t *testing.T, ex *background.Executor, v *clock.Virtual) {
-		p := &probe{next: func(int64) (background.Next, error) { return background.Next{After: time.Second}, nil }}
+		p := &probe{next: func(int64) (background.Next, error) { return background.After(time.Second), nil }}
 		task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
 		task.Wake()
 		ex.RunUntilQuiet()
@@ -495,9 +475,9 @@ func TestStepPicksInTheOrderOfTheWakes(t *testing.T) {
 		after := map[string]time.Duration{"d": 2 * time.Second, "e": time.Second}[name]
 		p := &probe{next: func(run int64) (background.Next, error) {
 			if run == 1 && after > 0 {
-				return background.Next{After: after}, nil
+				return background.After(after), nil
 			}
-			return background.Next{}, nil
+			return background.Idle(), nil
 		}}
 		// d and e are of different classes, so that the order of the
 		// deadlines holds across the classes too.
@@ -603,7 +583,7 @@ func TestStepWithNoWorkReturnsFalse(t *testing.T) {
 	}
 }
 
-// TestFrozenVirtualAfterDoesNotSpin verifies that repeated Next.After waits
+// TestFrozenVirtualAfterDoesNotSpin verifies that repeated After waits
 // in free mode while a frozen Virtual clock makes no monotonic progress are
 // bounded by the executor's backoff, and still fire immediately once Advance
 // reaches the deadline.
@@ -617,10 +597,10 @@ func TestFrozenVirtualAfterDoesNotSpin(t *testing.T) {
 		task := ex.Register("probe", background.Maintenance, func(context.Context) (background.Next, error) {
 			steps.Add(1)
 			if rem := due.Sub(v.MonoNow()); rem > 0 {
-				return background.Next{After: rem}, nil
+				return background.After(rem), nil
 			}
 			done.Store(true)
-			return background.Next{}, nil
+			return background.Idle(), nil
 		}, noFailure(t))
 		task.Wake()
 		synctest.Wait()
@@ -651,7 +631,7 @@ func TestFrozenVirtualAfterDoesNotSpin(t *testing.T) {
 }
 
 // TestFrozenVirtualAfterBackoffPreservesAdvancePrecision verifies that two
-// Next.After waits at the same frozen instant 1ms before due preserve the
+// After waits at the same frozen instant 1ms before due preserve the
 // exact Quiet deadline and run promptly after Advance in both modes.
 func TestFrozenVirtualAfterBackoffPreservesAdvancePrecision(t *testing.T) {
 	t.Run("free", func(t *testing.T) {
@@ -665,10 +645,10 @@ func TestFrozenVirtualAfterBackoffPreservesAdvancePrecision(t *testing.T) {
 			task := ex.Register("probe", background.Maintenance, func(context.Context) (background.Next, error) {
 				steps.Add(1)
 				if rem := due.Sub(v.MonoNow()); rem > 0 {
-					return background.Next{After: rem}, nil
+					return background.After(rem), nil
 				}
 				done.Store(true)
-				return background.Next{}, nil
+				return background.Idle(), nil
 			}, noFailure(t))
 			task.Wake()
 			synctest.Wait()
@@ -707,9 +687,9 @@ func TestFrozenVirtualAfterBackoffPreservesAdvancePrecision(t *testing.T) {
 			task := ex.Register("probe", background.Maintenance, func(context.Context) (background.Next, error) {
 				steps.Add(1)
 				if rem := due.Sub(v.MonoNow()); rem > 0 {
-					return background.Next{After: rem}, nil
+					return background.After(rem), nil
 				}
-				return background.Next{}, nil
+				return background.Idle(), nil
 			}, noFailure(t))
 			task.Wake()
 			synctest.Wait()
@@ -748,9 +728,9 @@ func TestFrozenVirtualAfterBackoffPreservesAdvancePrecision(t *testing.T) {
 			task := ex.Register("probe", background.Maintenance, func(context.Context) (background.Next, error) {
 				steps.Add(1)
 				if rem := due.Sub(v.MonoNow()); rem > 0 {
-					return background.Next{After: rem}, nil
+					return background.After(rem), nil
 				}
-				return background.Next{}, nil
+				return background.Idle(), nil
 			}, noFailure(t))
 			task.Wake()
 			synctest.Wait()
@@ -788,10 +768,10 @@ func TestFrozenVirtualAfterBackoffPreservesAdvancePrecision(t *testing.T) {
 			task := ex.Register("probe", background.Maintenance, func(context.Context) (background.Next, error) {
 				steps.Add(1)
 				if rem := due.Sub(v.MonoNow()); rem > 0 {
-					return background.Next{After: rem}, nil
+					return background.After(rem), nil
 				}
 				done.Store(true)
-				return background.Next{}, nil
+				return background.Idle(), nil
 			}, noFailure(t))
 			task.Wake()
 			wantSteps(t, ex.RunUntilQuiet(), map[string]int{"probe": 1})
@@ -815,10 +795,10 @@ func TestFrozenVirtualAfterBackoffPreservesAdvancePrecision(t *testing.T) {
 	})
 }
 
-// TestFrozenVirtualAfterBackoffAcrossMore verifies that Next.More steps
-// between Next.After waits at the same frozen monotonic instant preserve the
+// TestFrozenVirtualAfterBackoffAcrossNow verifies that Now steps
+// between After waits at the same frozen monotonic instant preserve the
 // backoff state and do not spin, while still firing immediately on Advance.
-func TestFrozenVirtualAfterBackoffAcrossMore(t *testing.T) {
+func TestFrozenVirtualAfterBackoffAcrossNow(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		v := frozen()
 		ex := background.New(background.Options{Clock: v})
@@ -830,15 +810,15 @@ func TestFrozenVirtualAfterBackoffAcrossMore(t *testing.T) {
 			steps.Add(1)
 			if first {
 				first = false
-				return background.Next{More: true}, nil
+				return background.Now(), nil
 			}
 			first = true
 			passes.Add(1)
 			if rem := due.Sub(v.MonoNow()); rem > 0 {
-				return background.Next{After: rem}, nil
+				return background.After(rem), nil
 			}
 			done.Store(true)
-			return background.Next{}, nil
+			return background.Idle(), nil
 		}, noFailure(t))
 		task.Wake()
 		synctest.Wait()
@@ -882,10 +862,10 @@ func TestPauseAdvanceResumeReleasesBackoff(t *testing.T) {
 		task := ex.Register("m", background.Maintenance, func(context.Context) (background.Next, error) {
 			steps.Add(1)
 			if rem := due.Sub(v.MonoNow()); rem > 0 {
-				return background.Next{After: rem}, nil
+				return background.After(rem), nil
 			}
 			done.Store(true)
-			return background.Next{}, nil
+			return background.Idle(), nil
 		}, noFailure(t))
 		task.Wake()
 		synctest.Wait()
@@ -894,7 +874,7 @@ func TestPauseAdvanceResumeReleasesBackoff(t *testing.T) {
 			t.Fatalf("after second wait at frozen instant, steps = %d, want 2", got)
 		}
 		other := ex.Register("a", background.Autonomous, func(context.Context) (background.Next, error) {
-			return background.Next{After: 8 * time.Millisecond}, nil
+			return background.After(8 * time.Millisecond), nil
 		}, noFailure(t))
 		other.Wake()
 		synctest.Wait()
@@ -936,10 +916,10 @@ func TestFrozenVirtualBackedOffTaskRunsByAdvancingToQuiet(t *testing.T) {
 		task := ex.Register("probe", background.Maintenance, func(context.Context) (background.Next, error) {
 			steps.Add(1)
 			if rem := due.Sub(v.MonoNow()); rem > 0 {
-				return background.Next{After: rem}, nil
+				return background.After(rem), nil
 			}
 			done.Store(true)
-			return background.Next{}, nil
+			return background.Idle(), nil
 		}, noFailure(t))
 		task.Wake()
 		synctest.Wait()
@@ -981,7 +961,7 @@ func TestFrozenVirtualQuietDeadlineDoesNotDrift(t *testing.T) {
 		v := frozen()
 		ex := background.New(background.Options{Clock: v})
 		task := ex.Register("probe", background.Maintenance, func(context.Context) (background.Next, error) {
-			return background.Next{After: 10 * time.Second}, nil
+			return background.After(10 * time.Second), nil
 		}, noFailure(t))
 		task.Wake()
 		synctest.Wait()

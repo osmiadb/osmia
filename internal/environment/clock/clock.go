@@ -228,6 +228,37 @@ func (v *Virtual) MonoNow() Mono {
 	return v.monoNow()
 }
 
+// elapsedSnapshotNow reads the unfreezable elapsed reading, the monotonic
+// reading, and the frozen flag under a single lock so callers see one instant
+// without interleaving with Advance, Freeze, or Unfreeze.
+func (v *Virtual) elapsedSnapshotNow() ElapsedSnapshot {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	realMono := (Real{}).MonoNow()
+	var mono Mono
+	switch v.run {
+	case frozen:
+		mono = v.monoAt
+	case resumed:
+		if v.osTimers {
+			mono = v.monoAt.Add(realMono.Sub(v.monoSince))
+		} else {
+			mono = v.monoAt.Add(v.base.MonoNow().Sub(v.monoSince))
+		}
+	case following:
+		if v.osTimers {
+			mono = realMono.Add(v.advance)
+		} else {
+			mono = v.base.MonoNow().Add(v.advance)
+		}
+	}
+	return ElapsedSnapshot{
+		Elapsed: realMono.Add(v.advance),
+		Mono:    mono,
+		Frozen:  v.run == frozen,
+	}
+}
+
 // elapsedNow returns the unfreezable elapsed reading: OS monotonic time plus
 // test port advances plus the total advances of v. Freezing v does not stop
 // it.

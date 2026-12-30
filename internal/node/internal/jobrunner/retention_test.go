@@ -300,14 +300,6 @@ func TestRetentionErrorReportsAndBacksOff(t *testing.T) {
 		bind(r, cfg)
 
 		// Consecutive errors double backoff from 100ms up to 1m, stopping any 100ms spin.
-		var delays []time.Duration
-		for range 12 {
-			next, err := r.retentionStep(t.Context(), r.metaRetention)
-			if err != nil {
-				t.Fatalf("retentionStep returned unexpected fatal err: %v", err)
-			}
-			delays = append(delays, next.After)
-		}
 		wantDelays := []time.Duration{
 			100 * time.Millisecond,
 			200 * time.Millisecond,
@@ -322,8 +314,14 @@ func TestRetentionErrorReportsAndBacksOff(t *testing.T) {
 			time.Minute,
 			time.Minute,
 		}
-		if !slices.Equal(delays, wantDelays) {
-			t.Fatalf("backoff delays = %v, want %v", delays, wantDelays)
+		for i, want := range wantDelays {
+			next, err := r.retentionStep(t.Context(), r.metaRetention)
+			if err != nil {
+				t.Fatalf("retentionStep returned unexpected fatal err: %v", err)
+			}
+			if next != background.After(want) {
+				t.Fatalf("backoff delay step %d = %+v, want After(%s)", i, next, want)
+			}
 		}
 		mu.Lock()
 		gotReports := len(reports)
@@ -344,22 +342,17 @@ func TestRetentionErrorReportsAndBacksOff(t *testing.T) {
 			return queryprocessor.JobShardSnapshotChunk{}, errors.New("corrupt record in chunk 2")
 		}
 		bind(r, cfg)
-		var chunkErrDelays []time.Duration
-		for range 2 {
-			// Step 1: chunk 1 returns More: true.
+		for _, want := range []time.Duration{100 * time.Millisecond, 200 * time.Millisecond} {
+			// Step 1: chunk 1 returns Now().
 			n1, err := r.retentionStep(t.Context(), r.metaRetention)
-			if err != nil || !n1.More {
-				t.Fatalf("chunk 1 = (%+v, %v), want More=true", n1, err)
+			if err != nil || n1 != background.Now() {
+				t.Fatalf("chunk 1 = (%+v, %v), want Now()", n1, err)
 			}
 			// Step 2: chunk 2 fails.
 			n2, err := r.retentionStep(t.Context(), r.metaRetention)
-			if err != nil {
-				t.Fatalf("chunk 2 err = %v", err)
+			if err != nil || n2 != background.After(want) {
+				t.Fatalf("chunk 2 = (%+v, %v), want After(%s)", n2, err, want)
 			}
-			chunkErrDelays = append(chunkErrDelays, n2.After)
-		}
-		if !slices.Equal(chunkErrDelays, []time.Duration{100 * time.Millisecond, 200 * time.Millisecond}) {
-			t.Fatalf("chunk-2 error delays = %v, want [100ms 200ms]", chunkErrDelays)
 		}
 
 		// A clean full step resets backoff back to base.
@@ -375,8 +368,8 @@ func TestRetentionErrorReportsAndBacksOff(t *testing.T) {
 		}
 		bind(r, cfg)
 		resetNext, err := r.retentionStep(t.Context(), r.metaRetention)
-		if err != nil || resetNext.After != retentionErrBackoffBase {
-			t.Fatalf("post-reset error next = (%+v, %v), want After=%v", resetNext, err, retentionErrBackoffBase)
+		if err != nil || resetNext != background.After(retentionErrBackoffBase) {
+			t.Fatalf("post-reset error next = (%+v, %v), want After(%v)", resetNext, err, retentionErrBackoffBase)
 		}
 
 		// LEADER_UNAVAILABLE clears metrics without invoking ReportRetentionError.
@@ -388,7 +381,7 @@ func TestRetentionErrorReportsAndBacksOff(t *testing.T) {
 		}
 		bind(r, cfg)
 		llNext, err := r.retentionStep(t.Context(), r.metaRetention)
-		if err != nil || llNext != (background.Next{}) {
+		if err != nil || llNext != (background.Idle()) {
 			t.Fatalf("LEADER_UNAVAILABLE step = (%+v, %v), want empty Next", llNext, err)
 		}
 		mu.Lock()
@@ -521,19 +514,19 @@ func TestWakeMetaDoesNotScanRetentionAndChunkedScanBoundsWork(t *testing.T) {
 	bind(r, cfg)
 
 	n1, err := r.retentionStep(t.Context(), r.metaRetention)
-	if err != nil || !n1.More || len(evicted) != 0 {
-		t.Fatalf("step 1 = (%+v, %v, evicted=%v), want More=true and 0 evicted", n1, err, evicted)
+	if err != nil || n1 != background.Now() || len(evicted) != 0 {
+		t.Fatalf("step 1 = (%+v, %v, evicted=%v), want Now() and 0 evicted", n1, err, evicted)
 	}
 	if _, cached := r.metaRetention.cachedIfFresh(); cached {
 		t.Fatal("partial chunk prematurely populated cached metrics")
 	}
 	n2, err := r.retentionStep(t.Context(), r.metaRetention)
-	if err != nil || !n2.More || len(evicted) != 0 {
-		t.Fatalf("step 2 = (%+v, %v, evicted=%v), want More=true and 0 evicted", n2, err, evicted)
+	if err != nil || n2 != background.Now() || len(evicted) != 0 {
+		t.Fatalf("step 2 = (%+v, %v, evicted=%v), want Now() and 0 evicted", n2, err, evicted)
 	}
 	n3, err := r.retentionStep(t.Context(), r.metaRetention)
-	if err != nil || !n3.More {
-		t.Fatalf("step 3 = (%+v, %v), want More=true after deleting expired jobs", n3, err)
+	if err != nil || n3 != background.Now() {
+		t.Fatalf("step 3 = (%+v, %v), want Now() after deleting expired jobs", n3, err)
 	}
 	if !slices.Equal(scanSizes, []int{2, 2, 1}) {
 		t.Fatalf("scanSizes = %v, want [2 2 1]", scanSizes)
@@ -580,7 +573,7 @@ func TestRetentionInvalidationDuringChunkedScanRescans(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		more = next.More
+		more = next == background.Now()
 	}
 	if fullScans != 2 {
 		t.Fatalf("full scans = %d, want 2", fullScans)
@@ -686,12 +679,12 @@ func TestInvalidateJobMetricsDoesNotWakeOrRestartRetention(t *testing.T) {
 	bind(r, cfg)
 
 	next1, err := r.retentionStep(t.Context(), r.metaRetention)
-	if err != nil || !next1.More {
-		t.Fatalf("step 1 = (%+v, %v), want More=true", next1, err)
+	if err != nil || next1 != background.Now() {
+		t.Fatalf("step 1 = (%+v, %v), want Now()", next1, err)
 	}
 	next2, err := r.retentionStep(t.Context(), r.metaRetention)
-	if err != nil || next2.More {
-		t.Fatalf("step 2 = (%+v, %v), want More=false (no restart)", next2, err)
+	if err != nil || next2 == background.Now() {
+		t.Fatalf("step 2 = (%+v, %v), want not Now() (no restart)", next2, err)
 	}
 	if fullScans != 1 {
 		t.Fatalf("full scans = %d, want 1", fullScans)

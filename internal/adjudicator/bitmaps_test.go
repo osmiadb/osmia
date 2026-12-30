@@ -1101,7 +1101,7 @@ func TestADeleteRaisesTheBitmapFloorOnlyForAForwardChunkKey(t *testing.T) {
 	if got := a.bitmaps.floor; got != floor {
 		t.Errorf("the deletes of rows and reverse keys raised the floor of the bitmap cache from %d to %d", floor, got)
 	}
-	if got := a.streams.cache.Floor(true); got != 0 {
+	if got := a.streams.cache.LooseFloor(keyspace.Span{Start: k0, End: append(bytes.Clone(k0), 0)}); got != 0 {
 		t.Errorf("the deletes of rows and reverse keys raised the floor of the loose windows to %d", got)
 	}
 	ans := commit(t, a, Request{Snapshot: e.j.last, Mutations: []logentry.Mutation{logentry.TableDelete{Key: k0}}, BaseCatalogVersion: ids.CatalogVersion(e.j.last)})

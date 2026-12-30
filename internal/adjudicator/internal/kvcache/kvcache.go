@@ -18,38 +18,70 @@
 // changed its key or its range, except through a commit that updates the
 // item. A point holds the value of its key as of its LSN, and a known window
 // holds the first keys of its range, or all of them when it is complete.
-// For a key or a range with no item, every state at the floor or after it
-// holds the same value or keys. For a loose window, a range that no run
-// replays, the same holds from the loose floor.
+// For a key or a strict window with no item, every state at the strict floor
+// or after it holds the same value or keys. For a loose window, a range that
+// no run replays, the cache keeps a bounded log of recent point writes. The
+// loose floor covers only writes that left that log (because a log limit was
+// exceeded, or space or pool pressure dropped an entry). Range writes raise
+// the strict floor instead. LooseFloor starts from the later of the strict
+// floor and the loose floor. For a loose window over a span with no item,
+// every state at LooseFloor(span) or after it holds the same keys.
 //
-// Fresh tells whether a read of a key or a range from the state at an LSN
-// holds what the current state holds: the read is at the floor or after it,
-// and at the LSN of the item of the key or the range or after it. A read
-// that is not fresh is read again from a later state.
+// Fresh tells whether a read of a key or a strict window from the state at an
+// LSN holds what the current state holds: the read is at the strict floor or
+// after it, and at the LSN of the item of the key or the window or after it.
+// FreshLoose tells the same for a loose window over a span: the read is at
+// or after both the strict floor and the loose floor, at or after the LSN of
+// the item of the window, and no entry in the recent write log newer than the
+// read writes a key in the span. A read that is not fresh is read again from
+// a later state.
 //
 // The invariant holds when the caller gives each entry to ApplyCommit, which
-// drops each item in a range that the entry writes, drops each loose window
-// that a key or a range of the entry falls in, holds the new value of each
-// key that the entry writes, and replays each Window that records a change
-// of a range, in this order. The Ranges of a Commit may leave out a key of
-// its Points, and the Window of a change of a range records the change in
-// each window that is not loose and covers it.
+// drops each item in a range that the entry writes (raising the strict floor),
+// records the sorted unique point keys of the entry in the recent write log
+// when its LSN is after the strict floor, drops each loose window that a point
+// key of the entry falls in (without raising the strict floor), holds the new
+// value of each key that the entry writes, and replays each Window that
+// records a change of a range, in this order. The Ranges of a Commit may
+// leave out a key of its Points, and the Window of a change of a range
+// records the change in each window that is not loose and covers it. Because
+// dropping a loose item does not raise the strict floor, every entry that
+// writes a span that any caller reads strictly must record that change in a
+// Window or in Commit.Ranges.
 //
 // # Memory
 //
-// The cache counts the bytes of each item: the size of the item, its ID,
-// its keys and values, and the size of each entry of a window. Bytes is the
-// sum over the items that it holds, and stays at maxBytes or below. A Put
-// lets go of the least recently used items until the cache fits, and holds
-// no item larger than maxBytes. Letting go of an item raises the floor to
-// its LSN, so that the states from the floor still agree on what it held.
+// The cache counts the bytes of each item (the size of the item, its ID, its
+// keys and values, and the size of each entry of a window) and of each entry
+// in the recent write log (the entry struct, one string header per unique key,
+// and the key bytes). Allocator rounding and the spare capacity of the outer
+// log slice are not counted; that spare capacity stays bounded by the entry
+// limit. Bytes is the sum of the item sizes and the log sizes, and stays at
+// maxBytes or below when an operation returns. The log is bounded by entry
+// count, key count, and maxBytes / 4.
+//
+// A put lets go of the least recently used items (other than the item that it
+// puts) while the cache is over maxBytes, and removes the oldest log entries
+// only if it is still over maxBytes, so on a full cache the log can take up
+// to maxBytes / 4 from items. A put holds no item larger than maxBytes;
+// instead it raises the strict floor to the LSN of that item, which also
+// removes log entries at or before that LSN. Letting go of an item raises the
+// strict floor to its LSN, so that the states from the strict floor still
+// agree on what it held.
 //
 // A Cache that Share gave a pool of the budget of the node holds Bytes in
-// its Account. While the pool is over its limit, a put lets go of the least
-// recently used items over the part of the Cache in the pool too, but of no
-// item whose LSN the State Machine has not applied. A floor above the last
-// applied LSN would make each read of a key with no item wait for the sync
-// of the entries before it.
+// its Account. Inside an operation, bytes are published to the Account before
+// the cache makes room. While the cache is over its part in an over-limit
+// pool, a put trims only applied LSNs, in this order:
+//
+//  1. Remove the oldest log entries while the log is over a quarter of the
+//     part of the cache.
+//  2. Let go of the least recently used items (other than the item that it
+//     puts) while the cache is over its part.
+//  3. If the cache is still over its part, remove the remaining log entries.
+//
+// A floor above the last applied LSN would make each read of a key with no
+// item wait for the sync of the entries before it.
 //
 // The cache uses no clock and no randomness, and walks its items in the
 // order of its list or of their IDs, never in the order of a map. A Cache is
@@ -71,10 +103,54 @@ import (
 	"github.com/osmiadb/osmia/internal/process/memlimit"
 )
 
-var (
-	sizeOfItem  = int64(uintptr(unsafe.Sizeof(*new(Item))))
-	sizeOfEntry = int64(uintptr(unsafe.Sizeof(*new(commitrequest.KeyValue))))
+const (
+	defaultMaxRecent     = 1024
+	defaultMaxRecentKeys = 65536
 )
+
+var (
+	sizeOfItem      = int64(uintptr(unsafe.Sizeof(*new(Item))))
+	sizeOfEntry     = int64(uintptr(unsafe.Sizeof(*new(commitrequest.KeyValue))))
+	sizeOfRecentLog = int64(uintptr(unsafe.Sizeof(*new(recentWrite))))
+	sizeOfStringHdr = int64(uintptr(unsafe.Sizeof("")))
+)
+
+// recentWrite records the sorted unique point keys written by one entry at
+// lsn, together with its accounted byte size.
+type recentWrite struct {
+	lsn  logentry.LSN
+	keys []string
+	size int64
+}
+
+func recentWriteSize(keys []string) int64 {
+	n := sizeOfRecentLog + int64(len(keys))*sizeOfStringHdr
+	for _, k := range keys {
+		n += int64(len(k))
+	}
+	return n
+}
+
+// hasKeyInRange reports whether the sorted slice keys contains a key in
+// [start, end). It compares strings directly with string(b) in relational
+// operators so Go keeps the comparison on the stack with zero allocations even
+// when keys or bounds exceed 32 bytes.
+func hasKeyInRange(keys []string, start, end []byte) bool {
+	lo, hi := 0, len(keys)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if keys[mid] < string(start) {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo < len(keys) && keys[lo] < string(end)
+}
+
+func (r recentWrite) touches(span keyspace.Span) bool {
+	return hasKeyInRange(r.keys, span.Start, span.End)
+}
 
 // PointID returns the ID of the item of key.
 func PointID(key []byte) string { return "p" + string(key) }
@@ -143,7 +219,12 @@ type Cache struct {
 	looseFloor logentry.LSN
 	// loose holds the loose windows: the ranges that no run replays, which
 	// ApplyCommit drops when an entry writes into them.
-	loose map[string]*Item
+	loose         map[string]*Item
+	recent        []recentWrite
+	recentKeys    int
+	recentBytes   int64
+	maxRecent     int
+	maxRecentKeys int
 	// shared is the pool of the budget of the node that holds the bytes of
 	// the cache, when Share gave one.
 	shared opt.Val[sharedPool]
@@ -160,21 +241,30 @@ type sharedPool struct {
 
 // New returns an empty Cache whose floor is floor, bounded at maxBytes.
 func New(floor logentry.LSN, maxBytes int64) *Cache {
-	return &Cache{items: map[string]*Item{}, maxBytes: maxBytes, floor: floor, looseFloor: floor, loose: map[string]*Item{}}
+	return &Cache{
+		items:         map[string]*Item{},
+		maxBytes:      maxBytes,
+		floor:         floor,
+		looseFloor:    floor,
+		loose:         map[string]*Item{},
+		maxRecent:     defaultMaxRecent,
+		maxRecentKeys: defaultMaxRecentKeys,
+	}
 }
 
+func (c *Cache) maxRecentBytes() int64 { return c.maxBytes / 4 }
+
 // Share makes the Account mem hold the bytes of c in the pool of the budget
-// of the node, from now on, and makes each put let go of the least recently
-// used items while the pool is over its limit, down to the part of c in the
-// pool, to the item that it puts, or to an item whose LSN applied does not
-// report as applied.
+// of the node, from now on, and makes each put trim applied log entries and
+// items while c is over its part in an over-limit pool, protecting the item
+// that it puts.
 func (c *Cache) Share(pool *memlimit.Class, mem *memlimit.Account, applied func(logentry.LSN) bool) {
 	c.shared = opt.Some(sharedPool{pool: pool, mem: mem, applied: applied})
 	mem.Set(c.bytes)
 }
 
-// account adds delta to the bytes of the items that c holds, and to its
-// Account in the pool of the node when it has one.
+// account adds delta to the bytes of c (items and recent write log), and to
+// its Account in the pool of the node when it has one.
 func (c *Cache) account(delta int64) {
 	c.bytes += delta
 	if s, ok := c.shared.Get(); ok {
@@ -189,7 +279,7 @@ func (c *Cache) yields() bool {
 	return ok && s.pool.OverPart(c.bytes) && s.applied(c.tail.lsn)
 }
 
-// Bytes returns the bytes of the items that c holds.
+// Bytes returns the bytes of the items and the recent write log that c holds.
 func (c *Cache) Bytes() int64 { return c.bytes }
 
 // Get returns the item with the ID id, or nil. It does not change the order
@@ -202,22 +292,54 @@ func (c *Cache) Touch(it *Item) {
 	c.pushFront(it)
 }
 
-// Floor returns the LSN from which every state holds the same value or keys
-// for a key or a range with no item: the floor, or for a loose window the
-// later of the floor and the loose floor.
-func (c *Cache) Floor(loose bool) logentry.LSN {
-	if loose {
-		return max(c.floor, c.looseFloor)
-	}
-	return c.floor
+// Floor returns the strict floor: the LSN from which every state holds the
+// same value or keys for a key or a strict window with no item.
+func (c *Cache) Floor() logentry.LSN { return c.floor }
+
+// Fresh reports whether a read of the key or the strict window with the ID id
+// from the state at the LSN at holds what the current state holds.
+func (c *Cache) Fresh(id string, at logentry.LSN) bool {
+	it := c.items[id]
+	return at >= c.floor && (it == nil || it.lsn <= at)
 }
 
-// Fresh reports whether a read of the key or the range with the ID id from
-// the state at the LSN at holds what the current state holds. loose is true
-// for a loose window.
-func (c *Cache) Fresh(id string, at logentry.LSN, loose bool) bool {
-	it := c.items[id]
-	return at >= c.Floor(loose) && (it == nil || it.lsn <= at)
+// LooseFloor returns the LSN from which every state holds the same keys for a
+// loose window over span with no item. It starts from the later of the strict
+// floor and the loose floor, then scans the recent write log backward and
+// returns the LSN of the first newer entry that writes a key in span.
+func (c *Cache) LooseFloor(span keyspace.Span) logentry.LSN {
+	floor := max(c.floor, c.looseFloor)
+	for i := len(c.recent) - 1; i >= 0; i-- {
+		r := c.recent[i]
+		if r.lsn <= floor {
+			break
+		}
+		if r.touches(span) {
+			return r.lsn
+		}
+	}
+	return floor
+}
+
+// FreshLoose reports whether a read of the loose window with the ID id over
+// span from the state at the LSN at holds what the current state holds.
+func (c *Cache) FreshLoose(id string, span keyspace.Span, at logentry.LSN) bool {
+	if at < max(c.floor, c.looseFloor) {
+		return false
+	}
+	if it := c.items[id]; it != nil && it.lsn > at {
+		return false
+	}
+	for i := len(c.recent) - 1; i >= 0; i-- {
+		r := c.recent[i]
+		if r.lsn <= at {
+			break
+		}
+		if r.touches(span) {
+			return false
+		}
+	}
+	return true
 }
 
 // PutPoint holds value as the value of key in the state at lsn. An empty
@@ -277,29 +399,112 @@ func (c *Cache) unlink(it *Item) {
 	it.prev, it.next = nil, nil
 }
 
-// drop removes it, and raises the floor to its LSN: the states from there
-// hold what it held.
-func (c *Cache) drop(it *Item) {
+// advanceFloor raises the strict floor to lsn if higher, and drops every
+// recent write log entry at or before the new strict floor.
+func (c *Cache) advanceFloor(lsn logentry.LSN) {
+	if lsn <= c.floor {
+		return
+	}
+	c.floor = lsn
+	var removed int64
+	var i int
+	for i < len(c.recent) && c.recent[i].lsn <= c.floor {
+		removed += c.recent[i].size
+		c.recentKeys -= len(c.recent[i].keys)
+		c.recent[i] = recentWrite{}
+		i++
+	}
+	if i == 0 {
+		return
+	}
+	c.recent = c.recent[i:]
+	if len(c.recent) == 0 {
+		c.recent = nil
+	}
+	c.recentBytes -= removed
+	c.account(-removed)
+}
+
+// dropOldestRecent removes the oldest entry from the recent write log and
+// raises the loose floor to its LSN.
+func (c *Cache) dropOldestRecent() {
+	old := c.recent[0]
+	c.recent[0] = recentWrite{}
+	c.recent = c.recent[1:]
+	if len(c.recent) == 0 {
+		c.recent = nil
+	}
+	c.recentKeys -= len(old.keys)
+	c.recentBytes -= old.size
+	c.account(-old.size)
+	c.looseFloor = max(c.looseFloor, old.lsn)
+}
+
+// clearRecent removes every entry from the recent write log and raises the
+// loose floor to the highest removed LSN.
+func (c *Cache) clearRecent() {
+	if len(c.recent) == 0 {
+		return
+	}
+	for i := range c.recent {
+		c.looseFloor = max(c.looseFloor, c.recent[i].lsn)
+		c.recent[i] = recentWrite{}
+	}
+	c.recent = nil
+	c.recentKeys = 0
+	removed := c.recentBytes
+	c.recentBytes = 0
+	c.account(-removed)
+}
+
+// recordRecent appends written (sorted, unique, non-empty) at lsn when lsn is
+// after the strict floor, trimming or clearing older entries as limits require.
+func (c *Cache) recordRecent(lsn logentry.LSN, written []string) {
+	if lsn <= c.floor || len(written) == 0 {
+		return
+	}
+	size := recentWriteSize(written)
+	if len(written) > c.maxRecentKeys || size > c.maxRecentBytes() {
+		c.clearRecent()
+		c.looseFloor = max(c.looseFloor, lsn)
+		return
+	}
+	c.recent = append(c.recent, recentWrite{lsn: lsn, keys: written, size: size})
+	c.recentKeys += len(written)
+	c.recentBytes += size
+	c.account(size)
+	for len(c.recent) > c.maxRecent || c.recentKeys > c.maxRecentKeys || c.recentBytes > c.maxRecentBytes() {
+		c.dropOldestRecent()
+	}
+}
+
+// removeItem unlinks it and removes it from the maps and byte count without
+// raising the strict floor.
+func (c *Cache) removeItem(it *Item) {
 	c.unlink(it)
 	delete(c.items, it.id)
 	delete(c.loose, it.id)
 	c.account(-it.size)
-	c.floor = max(c.floor, it.lsn)
+}
+
+// drop removes it, and raises the strict floor to its LSN: the states from
+// there hold what it held.
+func (c *Cache) drop(it *Item) {
+	c.removeItem(it)
+	c.advanceFloor(it.lsn)
 }
 
 // put holds it in place of the item with its ID, and lets go of the least
-// recently used items over the budget. An item larger than the budget is not
-// held.
+// recently used items (then oldest log entries) over maxBytes. Under pressure
+// of the shared pool, applied entries leave in order: log over part/4, items
+// other than it, then remaining log. An item larger than maxBytes is not held.
 func (c *Cache) put(it *Item) {
 	if old, ok := c.items[it.id]; ok {
-		c.unlink(old)
-		delete(c.items, old.id)
-		delete(c.loose, old.id)
-		c.account(-old.size)
+		c.removeItem(old)
 	}
 	it.size = it.sizeOf()
 	if it.size > c.maxBytes {
-		c.floor = max(c.floor, it.lsn)
+		c.advanceFloor(it.lsn)
 		return
 	}
 	c.items[it.id] = it
@@ -308,8 +513,24 @@ func (c *Cache) put(it *Item) {
 	}
 	c.pushFront(it)
 	c.account(it.size)
-	for c.bytes > c.maxBytes || (c.tail != it && c.yields()) {
+	for c.bytes > c.maxBytes && c.tail != nil && c.tail != it {
 		c.drop(c.tail)
+	}
+	for c.bytes > c.maxBytes && len(c.recent) > 0 {
+		c.dropOldestRecent()
+	}
+	if s, ok := c.shared.Get(); ok {
+		// recordRecent keeps c.recentBytes <= c.maxBytes/4 <= math.MaxInt64/4,
+		// so 4*c.recentBytes cannot overflow int64.
+		for len(c.recent) > 0 && s.pool.OverPart(c.bytes) && s.pool.OverPart(4*c.recentBytes) && s.applied(c.recent[0].lsn) {
+			c.dropOldestRecent()
+		}
+		for c.tail != nil && c.tail != it && c.yields() {
+			c.drop(c.tail)
+		}
+		for len(c.recent) > 0 && s.pool.OverPart(c.bytes) && s.applied(c.recent[0].lsn) {
+			c.dropOldestRecent()
+		}
 	}
 }
 
@@ -348,7 +569,14 @@ func (c *Cache) ApplyCommit(e Commit) {
 		written = append(written, string(p.Key))
 	}
 	slices.Sort(written)
-	c.dropLoose(e.LSN, slices.Compact(written), e.Ranges)
+	n := len(written)
+	written = slices.Compact(written)
+	if len(written) < n {
+		compact := make([]string, len(written))
+		copy(compact, written)
+		written = compact
+	}
+	c.dropLoose(e.LSN, written)
 	for _, p := range e.Points {
 		c.putValue(p.Key, p.Value, e.LSN)
 	}
@@ -358,8 +586,8 @@ func (c *Cache) ApplyCommit(e Commit) {
 }
 
 // invalidate drops each item whose key or range one of ranges holds, and
-// raises the floor to lsn, the LSN of the entry that writes ranges. It does
-// nothing when ranges is empty.
+// raises the strict floor to lsn, the LSN of the entry that writes ranges. It
+// does nothing when ranges is empty.
 func (c *Cache) invalidate(lsn logentry.LSN, ranges []commitrequest.Range) {
 	if len(ranges) == 0 {
 		return
@@ -378,31 +606,25 @@ func (c *Cache) invalidate(lsn logentry.LSN, ranges []commitrequest.Range) {
 		}
 		cur = next
 	}
-	c.floor = max(c.floor, lsn)
+	c.advanceFloor(lsn)
 }
 
-// dropLoose drops each loose window that a key of written, which is in
-// increasing order, or a range of ranges falls in, and raises the loose
-// floor to lsn, the LSN of the entry that writes them. It does nothing when
-// the entry writes nothing.
-func (c *Cache) dropLoose(lsn logentry.LSN, written []string, ranges []commitrequest.Range) {
-	if len(written) == 0 && len(ranges) == 0 {
+// dropLoose records written, which is in increasing order with no duplicates,
+// in the recent write log when lsn is after the strict floor, and drops each
+// loose window that a key of written falls in without raising the strict
+// floor. It does nothing when written is empty.
+func (c *Cache) dropLoose(lsn logentry.LSN, written []string) {
+	if len(written) == 0 {
 		return
 	}
-	c.looseFloor = max(c.looseFloor, lsn)
+	c.recordRecent(lsn, written)
 	if len(c.loose) == 0 {
 		return
 	}
 	for _, id := range slices.Sorted(maps.Keys(c.loose)) {
 		it := c.loose[id]
-		i, _ := slices.BinarySearch(written, string(it.key))
-		hit := i < len(written) && written[i] < string(it.end)
-		for _, rg := range ranges {
-			hit = hit || (bytes.Compare(it.key, rg.Upper) < 0 && bytes.Compare(rg.Lower, it.end) < 0)
-		}
-		if hit {
-			c.drop(it)
-			c.floor = max(c.floor, lsn)
+		if hasKeyInRange(written, it.key, it.end) {
+			c.removeItem(it)
 		}
 	}
 }

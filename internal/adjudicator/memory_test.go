@@ -424,9 +424,9 @@ func TestNilWaitAppliedCountsEveryEntryAsApplied(t *testing.T) {
 	for i := range 64 {
 		a.streams.cache.PutPoint(fmt.Appendf(nil, "k%03d", i+1), data, logentry.LSN(i+1))
 	}
-	if a.streams.cache.Bytes() > part || a.streams.cache.Floor(false) == 0 {
+	if a.streams.cache.Bytes() > part || a.streams.cache.Floor() == 0 {
 		t.Fatalf("with nil WaitApplied, stream cache holds %d bytes (floor %d), want at most %d bytes and floor > 0",
-			a.streams.cache.Bytes(), a.streams.cache.Floor(false), part)
+			a.streams.cache.Bytes(), a.streams.cache.Floor(), part)
 	}
 }
 

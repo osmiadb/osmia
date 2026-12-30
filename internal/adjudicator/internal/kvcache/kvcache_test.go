@@ -39,11 +39,12 @@ var (
 		for i, k := range modelKeys {
 			out = append(out, span(k, k+"~"), span(k, modelKeys[min(i+4, len(modelKeys)-1)]+"~"))
 		}
-		return out
+		return append(out, fixedSpans...)
 	}()
-	readSizes  = []int{1, 2, 4, 8, 64}
-	budgets    = []int64{150, 700, 1500, 1 << 20}
-	startFloor = logentry.LSN(5)
+	readSizes    = []int{1, 2, 4, 8, 64}
+	budgets      = []int64{150, 700, 1500, 1 << 20}
+	recentLimits = []struct{ entries, keys int }{{2, 6}, {4, 12}, {defaultMaxRecent, defaultMaxRecentKeys}}
+	startFloor   = logentry.LSN(5)
 )
 
 func span(start, end string) keyspace.Span {
@@ -108,7 +109,21 @@ type cacheModel struct {
 }
 
 type cacheCoverage struct {
-	hits, fills, stale, staleByItem, evicted, oversized, knownReplays, markerReplays, looseDrops, invalidated int
+	hits, fills, stale, staleByItem, evicted, oversized, knownReplays, markerReplays, looseDrops, invalidated, recentOverflows int
+}
+
+func (m *cacheModel) floorOf(w want) logentry.LSN {
+	if w.loose {
+		return m.c.LooseFloor(w.span)
+	}
+	return m.c.Floor()
+}
+
+func (m *cacheModel) fresh(w want, at logentry.LSN) bool {
+	if w.loose {
+		return m.c.FreshLoose(w.id, w.span, at)
+	}
+	return m.c.Fresh(w.id, at)
 }
 
 func (m *cacheModel) last() logentry.LSN { return startFloor + logentry.LSN(len(m.states)-1) }
@@ -155,10 +170,10 @@ func (m *cacheModel) start(w want) (read, bool, error) {
 		m.cov.hits++
 		return read{}, false, nil
 	}
-	if !m.c.Fresh(w.id, m.last(), w.loose) {
+	if !m.fresh(w, m.last()) {
 		return read{}, false, fmt.Errorf("a read of %q from the last state %d is not fresh", w.id, m.last())
 	}
-	from := m.c.Floor(w.loose)
+	from := m.floorOf(w)
 	if it != nil {
 		from = max(from, it.LSN())
 	}
@@ -172,9 +187,9 @@ func (m *cacheModel) start(w want) (read, bool, error) {
 // finish holds r when it is fresh, and checks that a fresh read holds what
 // the last state holds.
 func (m *cacheModel) finish(r read) error {
-	if !m.c.Fresh(r.w.id, r.at, r.w.loose) {
+	if !m.fresh(r.w, r.at) {
 		m.cov.stale++
-		if r.at >= m.c.Floor(r.w.loose) {
+		if r.at >= m.floorOf(r.w) {
 			m.cov.staleByItem++
 		}
 		return nil
@@ -297,7 +312,11 @@ func (m *cacheModel) commit() {
 		it := m.c.items[w.ID()]
 		known[w.ID()] = it != nil && it.known
 	}
+	looseBefore := m.c.looseFloor
 	m.c.ApplyCommit(e)
+	if m.c.looseFloor > looseBefore {
+		m.cov.recentOverflows++
+	}
 	for id, it := range before {
 		if m.c.items[id] != nil {
 			continue
@@ -388,8 +407,48 @@ func (m *cacheModel) check() error {
 	if len(c.loose) > n {
 		return fmt.Errorf("loose map holds %d items, the cache %d", len(c.loose), n)
 	}
-	if total != c.bytes || c.bytes > m.max {
-		return fmt.Errorf("cache counts %d bytes, holds %d, budget %d", c.bytes, total, m.max)
+	var recentTotal int64
+	var recentKeys int
+	if c.recent == nil && len(c.recent) != 0 {
+		return fmt.Errorf("nil recent slice has length %d", len(c.recent))
+	}
+	if len(c.recent) == 0 && c.recent != nil {
+		return fmt.Errorf("empty recent slice is not nil")
+	}
+	if len(c.recent) > c.maxRecent {
+		return fmt.Errorf("recent log holds %d entries, limit %d", len(c.recent), c.maxRecent)
+	}
+	var prevLSN logentry.LSN
+	for i, r := range c.recent {
+		if r.lsn <= c.floor || r.lsn > m.last() {
+			return fmt.Errorf("recent entry %d has LSN %d outside (%d, %d]", i, r.lsn, c.floor, m.last())
+		}
+		if i > 0 && r.lsn < prevLSN {
+			return fmt.Errorf("recent entry %d LSN %d precedes %d", i, r.lsn, prevLSN)
+		}
+		prevLSN = r.lsn
+		if len(r.keys) == 0 || !slices.IsSorted(r.keys) {
+			return fmt.Errorf("recent entry %d has empty or unsorted keys %v", i, r.keys)
+		}
+		for j := 1; j < len(r.keys); j++ {
+			if r.keys[j] == r.keys[j-1] {
+				return fmt.Errorf("recent entry %d has duplicate key %q", i, r.keys[j])
+			}
+		}
+		if wantSz := recentWriteSize(r.keys); r.size != wantSz {
+			return fmt.Errorf("recent entry %d counts %d bytes, want %d", i, r.size, wantSz)
+		}
+		recentTotal += r.size
+		recentKeys += len(r.keys)
+	}
+	if recentKeys != c.recentKeys || c.recentKeys > c.maxRecentKeys {
+		return fmt.Errorf("recent log counts %d keys, has %d, limit %d", c.recentKeys, recentKeys, c.maxRecentKeys)
+	}
+	if recentTotal != c.recentBytes || c.recentBytes > c.maxRecentBytes() {
+		return fmt.Errorf("recent log counts %d bytes, has %d, limit %d", c.recentBytes, recentTotal, c.maxRecentBytes())
+	}
+	if total+recentTotal != c.bytes || c.bytes > m.max {
+		return fmt.Errorf("cache counts %d bytes, holds %d items + %d log = %d, budget %d", c.bytes, total, recentTotal, total+recentTotal, m.max)
 	}
 	var wants []want
 	for _, k := range modelKeys {
@@ -402,16 +461,18 @@ func (m *cacheModel) check() error {
 		wants = append(wants, want{id: WindowID(sp), span: sp, win: true, n: len(modelKeys) + 1})
 	}
 	for _, w := range wants {
-		if c.items[w.id] == nil && !m.agree(w, c.Floor(w.loose)) {
-			return fmt.Errorf("%q has no item, and a state after the floor %d changed it", w.id, c.Floor(w.loose))
+		if c.items[w.id] == nil && !m.agree(w, m.floorOf(w)) {
+			return fmt.Errorf("%q (loose=%v) has no item, and a state after the floor %d changed it", w.id, w.loose, m.floorOf(w))
 		}
 	}
 	return nil
 }
 
 func runCacheModel(src *choice.Source, steps int) (cacheCoverage, error) {
+	lim := choice.Pick(src, recentLimits)
 	m := &cacheModel{src: src, max: choice.Pick(src, budgets)}
 	m.c = New(startFloor, m.max)
+	m.c.maxRecent, m.c.maxRecentKeys = lim.entries, lim.keys
 	m.floor, m.loose = startFloor, startFloor
 	first := state{}
 	for _, k := range modelKeys[:20] {
@@ -488,12 +549,13 @@ func TestCacheMatchesAVersionedState(t *testing.T) {
 		total.markerReplays += cov.markerReplays
 		total.looseDrops += cov.looseDrops
 		total.invalidated += cov.invalidated
+		total.recentOverflows += cov.recentOverflows
 	}
 	for name, n := range map[string]int{
 		"hit": total.hits, "fill": total.fills, "stale read": total.stale, "read older than its item": total.staleByItem, "eviction": total.evicted,
 		"oversized item": total.oversized, "replay into a known window": total.knownReplays,
 		"replay that marks a range": total.markerReplays, "drop of a loose window": total.looseDrops,
-		"invalidated item": total.invalidated,
+		"invalidated item": total.invalidated, "recent log overflow": total.recentOverflows,
 	} {
 		if n == 0 {
 			t.Errorf("no run reached a %s", name)
@@ -526,8 +588,8 @@ func TestItemBytes(t *testing.T) {
 		t.Fatalf("Bytes = %d, want %d + %d", c.Bytes(), point, window)
 	}
 	c.ApplyCommit(Commit{LSN: 4, Ranges: []commitrequest.Range{commitrequest.Point([]byte("b"))}})
-	if c.Bytes() != point || c.Get(WindowID(sp)) != nil || c.Floor(false) != 4 {
-		t.Fatalf("after the invalidation of the window: Bytes = %d, floor %d", c.Bytes(), c.Floor(false))
+	if c.Bytes() != point || c.Get(WindowID(sp)) != nil || c.Floor() != 4 {
+		t.Fatalf("after the invalidation of the window: Bytes = %d, floor %d", c.Bytes(), c.Floor())
 	}
 }
 
@@ -542,18 +604,18 @@ func TestPutEvictsTheLeastRecentlyUsed(t *testing.T) {
 	c.PutPoint([]byte("c"), []byte("1"), 4)
 	c.Touch(c.Get(PointID([]byte("a"))))
 	c.PutPoint([]byte("d"), []byte("1"), 5)
-	if c.Get(PointID([]byte("b"))) != nil || c.Get(PointID([]byte("a"))) == nil || c.Floor(false) != 3 {
+	if c.Get(PointID([]byte("b"))) != nil || c.Get(PointID([]byte("a"))) == nil || c.Floor() != 3 {
 		t.Fatalf("after a fourth item: b held = %v, a held = %v, floor %d; want b evicted and floor 3",
-			c.Get(PointID([]byte("b"))) != nil, c.Get(PointID([]byte("a"))) != nil, c.Floor(false))
+			c.Get(PointID([]byte("b"))) != nil, c.Get(PointID([]byte("a"))) != nil, c.Floor())
 	}
 	c.PutPoint([]byte("big"), bytes.Repeat([]byte("x"), int(3*one)), 9)
-	if c.Get(PointID([]byte("big"))) != nil || c.Floor(false) != 9 || c.Bytes() != 3*one {
-		t.Fatalf("oversized item: held = %v, floor %d, Bytes = %d", c.Get(PointID([]byte("big"))) != nil, c.Floor(false), c.Bytes())
+	if c.Get(PointID([]byte("big"))) != nil || c.Floor() != 9 || c.Bytes() != 3*one {
+		t.Fatalf("oversized item: held = %v, floor %d, Bytes = %d", c.Get(PointID([]byte("big"))) != nil, c.Floor(), c.Bytes())
 	}
-	if c.Fresh(PointID([]byte("e")), 8, false) || !c.Fresh(PointID([]byte("e")), 9, false) {
+	if c.Fresh(PointID([]byte("e")), 8) || !c.Fresh(PointID([]byte("e")), 9) {
 		t.Fatal("a read below the floor is fresh, or a read at it is not")
 	}
-	if !c.Fresh(PointID([]byte("d")), 9, false) || !New(1, 10).Fresh(PointID([]byte("d")), 1, false) {
+	if !c.Fresh(PointID([]byte("d")), 9) || !New(1, 10).Fresh(PointID([]byte("d")), 1) {
 		t.Fatal("a read after the LSN of the item is not fresh")
 	}
 }
@@ -615,27 +677,367 @@ func TestReplay(t *testing.T) {
 	}
 }
 
-// dropLoose drops the loose windows that a written key or range falls in,
-// and raises the loose floor, and leaves the floor where it is when it drops
-// nothing.
+// dropLoose records written point keys in the recent write log and drops only
+// overlapping loose windows without raising the strict floor. LooseFloor and
+// FreshLoose reflect only writes touching the queried span, while an
+// overlapping range commit raises the strict floor.
 func TestDropLoose(t *testing.T) {
 	c := New(1, 1<<20)
-	c.PutWindow(span("b", "d"), nil, true, 2, true)
-	c.PutWindow(span("f", "h"), nil, true, 2, true)
-	c.PutWindow(span("b", "d"), nil, true, 2, true)
-	c.PutWindow(span("j", "l"), nil, true, 2, false)
-	c.dropLoose(3, nil, nil)
-	if c.Floor(true) != 1 || len(c.loose) != 2 {
-		t.Fatalf("DropLoose of nothing: loose floor %d, %d loose windows", c.Floor(true), len(c.loose))
+	bd := span("b", "d")
+	fh := span("f", "h")
+	jl := span("j", "l")
+	c.PutWindow(bd, nil, true, 2, true)
+	c.PutWindow(fh, nil, true, 2, true)
+	c.PutWindow(bd, nil, true, 2, true)
+	c.PutWindow(jl, nil, true, 2, false)
+	c.dropLoose(3, nil)
+	if c.LooseFloor(bd) != 1 || len(c.loose) != 2 || c.recent != nil {
+		t.Fatalf("dropLoose of nothing: LooseFloor(b..d)=%d, %d loose windows, recent=%v", c.LooseFloor(bd), len(c.loose), c.recent)
 	}
-	c.dropLoose(4, []string{"a", "e", "k"}, nil)
-	if c.Floor(true) != 4 || c.Floor(false) != 1 || len(c.loose) != 2 || c.Get(WindowID(span("j", "l"))) == nil {
-		t.Fatalf("DropLoose of keys outside: floors %d/%d, %d loose windows", c.Floor(false), c.Floor(true), len(c.loose))
+	c.dropLoose(4, []string{"a", "e", "k"})
+	if c.LooseFloor(bd) != 1 || c.LooseFloor(fh) != 1 || c.Floor() != 1 || len(c.loose) != 2 || c.Get(WindowID(jl)) == nil {
+		t.Fatalf("dropLoose of keys outside: floor=%d, b..d=%d, f..h=%d, %d loose windows", c.Floor(), c.LooseFloor(bd), c.LooseFloor(fh), len(c.loose))
 	}
-	c.dropLoose(5, []string{"c"}, []commitrequest.Range{{Lower: []byte("g"), Upper: []byte("i")}})
-	if len(c.loose) != 0 || len(c.items) != 1 || c.Floor(false) != 5 {
-		t.Fatalf("DropLoose of keys inside: %d loose windows, %d items, floor %d", len(c.loose), len(c.items), c.Floor(false))
+	if c.LooseFloor(span("a", "b")) != 4 || c.LooseFloor(span("e", "f")) != 4 || c.LooseFloor(span("k", "l")) != 4 {
+		t.Fatalf("dropLoose did not scope LooseFloor to written keys: a..b=%d e..f=%d k..l=%d", c.LooseFloor(span("a", "b")), c.LooseFloor(span("e", "f")), c.LooseFloor(span("k", "l")))
 	}
+	if !c.FreshLoose(WindowID(bd), bd, 2) || c.FreshLoose(WindowID(span("a", "b")), span("a", "b"), 3) || !c.FreshLoose(WindowID(span("a", "b")), span("a", "b"), 4) {
+		t.Fatal("FreshLoose did not split at the written key boundary")
+	}
+	c.dropLoose(5, []string{"c"})
+	if c.Get(WindowID(bd)) != nil || c.Get(WindowID(fh)) == nil || c.Get(WindowID(jl)) == nil || c.Floor() != 1 {
+		t.Fatalf("overlapping point write: bd=%v fh=%v jl=%v floor=%d, want bd dropped, fh/jl kept, floor 1",
+			c.Get(WindowID(bd)) != nil, c.Get(WindowID(fh)) != nil, c.Get(WindowID(jl)) != nil, c.Floor())
+	}
+	if c.LooseFloor(bd) != 5 || c.LooseFloor(fh) != 1 || c.FreshLoose(WindowID(bd), bd, 4) || !c.FreshLoose(WindowID(fh), fh, 4) {
+		t.Fatalf("after overlapping point write: bd floor=%d fh floor=%d", c.LooseFloor(bd), c.LooseFloor(fh))
+	}
+	c.ApplyCommit(Commit{LSN: 6, Ranges: []commitrequest.Range{{Lower: []byte("g"), Upper: []byte("i")}}})
+	if len(c.loose) != 0 || len(c.items) != 1 || c.Floor() != 6 || c.recent != nil {
+		t.Fatalf("overlapping range commit: %d loose windows, %d items, floor %d, recent=%v", len(c.loose), len(c.items), c.Floor(), c.recent)
+	}
+}
+
+// TestRecentLogLimitsAndAccounting covers entry, key, and byte limits,
+// memlimit.Account charging, tiny budgets, oversized single-point commits,
+// duplicate-key slice compaction, and disjoint range+point commits.
+func TestRecentLogLimitsAndAccounting(t *testing.T) {
+	t.Run("rangeAndDisjointLoosePoint", func(t *testing.T) {
+		c := New(1, 1<<20)
+		sp := span("b", "d")
+		c.PutWindow(sp, nil, true, 2, true)
+		c.ApplyCommit(Commit{
+			LSN:    5,
+			Ranges: []commitrequest.Range{{Lower: []byte("x"), Upper: []byte("y")}},
+			Points: []Point{{Key: []byte("c"), Value: opt.Some([]byte("v"))}},
+		})
+		if c.Get(WindowID(sp)) != nil || c.Floor() != 5 || c.recent != nil {
+			t.Fatalf("range+point commit: loose=%v floor=%d recent=%v, want dropped, floor 5, nil recent",
+				c.Get(WindowID(sp)) != nil, c.Floor(), c.recent)
+		}
+	})
+
+	t.Run("entryLimitOverflow", func(t *testing.T) {
+		c := New(1, 1<<20)
+		c.maxRecent = 3
+		disjoint := span("y", "z")
+		for i := range 4 {
+			c.ApplyCommit(Commit{
+				LSN:    logentry.LSN(i + 2),
+				Points: []Point{{Key: fmt.Appendf(nil, "a%d", i), Value: opt.Some([]byte("v"))}},
+			})
+		}
+		if len(c.recent) != 3 || c.LooseFloor(disjoint) != 2 || c.Floor() != 1 {
+			t.Fatalf("after maxRecent+1: len=%d LooseFloor=%d Floor=%d, want 3, 2, 1", len(c.recent), c.LooseFloor(disjoint), c.Floor())
+		}
+		c.clearRecent()
+		if c.recent != nil || c.recentBytes != 0 || c.recentKeys != 0 || c.LooseFloor(disjoint) != 5 {
+			t.Fatalf("after clearRecent: recent=%v bytes=%d keys=%d LooseFloor=%d", c.recent, c.recentBytes, c.recentKeys, c.LooseFloor(disjoint))
+		}
+	})
+
+	t.Run("keyLimitOverflow", func(t *testing.T) {
+		disjoint := span("y", "z")
+		// Summed across commits.
+		c := New(1, 1<<20)
+		c.maxRecentKeys = 5
+		c.ApplyCommit(Commit{LSN: 2, Points: []Point{{Key: []byte("a1")}, {Key: []byte("a2")}, {Key: []byte("a3")}}})
+		c.ApplyCommit(Commit{LSN: 3, Points: []Point{{Key: []byte("b1")}, {Key: []byte("b2")}, {Key: []byte("b3")}}})
+		if len(c.recent) != 1 || c.recent[0].lsn != 3 || c.recentKeys != 3 || c.LooseFloor(disjoint) != 2 {
+			t.Fatalf("summed key overflow: recent=%v keys=%d LooseFloor=%d, want [lsn 3], 3, 2", c.recent, c.recentKeys, c.LooseFloor(disjoint))
+		}
+		// Single commit over key limit.
+		c.ApplyCommit(Commit{LSN: 4, Points: []Point{
+			{Key: []byte("c1")}, {Key: []byte("c2")}, {Key: []byte("c3")},
+			{Key: []byte("c4")}, {Key: []byte("c5")}, {Key: []byte("c6")},
+		}})
+		if c.recent != nil || c.recentKeys != 0 || c.recentBytes != 0 || c.LooseFloor(disjoint) != 4 {
+			t.Fatalf("single-commit key overflow: recent=%v keys=%d bytes=%d LooseFloor=%d", c.recent, c.recentKeys, c.recentBytes, c.LooseFloor(disjoint))
+		}
+	})
+
+	t.Run("bytesAccountAndTinyBudget", func(t *testing.T) {
+		b := memlimit.NewBudget(64 << 20)
+		pool := b.Caches()
+		acct := b.Account(memlimit.AdjudicatorCaches)
+		defer acct.Close()
+		c := New(1, 4096)
+		c.Share(pool, acct, everyLSN)
+		key := []byte("alpha")
+		val := []byte("v")
+		c.ApplyCommit(Commit{LSN: 2, Points: []Point{{Key: key, Value: opt.Some(val)}}})
+		wantLog := recentWriteSize([]string{string(key)})
+		wantItem := sizeOfItem + int64(len(PointID(key))+len(key)+len(val))
+		if c.recentBytes != wantLog || c.Bytes() != wantItem+wantLog || pool.Used() != c.Bytes() {
+			t.Fatalf("accounting: recentBytes=%d Bytes=%d pool=%d, want log=%d total=%d", c.recentBytes, c.Bytes(), pool.Used(), wantLog, wantItem+wantLog)
+		}
+		// Single commit exceeding maxBytes/4 overflows and clears the log.
+		bigKey := bytes.Repeat([]byte("k"), 1025)
+		c.ApplyCommit(Commit{LSN: 3, Points: []Point{{Key: bigKey, Value: opt.Some(val)}}})
+		if c.recent != nil || c.recentBytes != 0 || c.LooseFloor(span("y", "z")) != 3 || pool.Used() != c.Bytes() {
+			t.Fatalf("byte overflow: recent=%v recentBytes=%d LooseFloor=%d pool=%d Bytes=%d", c.recent, c.recentBytes, c.LooseFloor(span("y", "z")), pool.Used(), c.Bytes())
+		}
+		// Tiny maxBytes stays within budget with nil log.
+		for _, maxB := range []int64{0, 1, 16, sizeOfRecentLog} {
+			tc := New(1, maxB)
+			tc.ApplyCommit(Commit{LSN: 2, Points: []Point{{Key: []byte("a"), Value: opt.Some([]byte("b"))}}})
+			if tc.Bytes() > maxB || tc.recent != nil {
+				t.Fatalf("tiny maxBytes=%d: Bytes=%d recent=%v", maxB, tc.Bytes(), tc.recent)
+			}
+		}
+	})
+
+	t.Run("fullCacheOversizedSinglePoint", func(t *testing.T) {
+		key := []byte("a")
+		val := []byte("1")
+		one := sizeOfItem + int64(len(PointID(key))+len(key)+len(val))
+		c := New(1, 4*one)
+		for i := range 4 {
+			c.PutPoint([]byte{byte('a' + i)}, val, logentry.LSN(i+2))
+		}
+		if c.Bytes() != 4*one {
+			t.Fatalf("setup Bytes=%d, want %d", c.Bytes(), 4*one)
+		}
+		c.ApplyCommit(Commit{LSN: 10, Points: []Point{{Key: []byte("z"), Value: opt.Some(bytes.Repeat([]byte("x"), int(4*one)))}}})
+		if c.Bytes() > 4*one || c.Floor() != 10 || c.recent != nil {
+			t.Fatalf("oversized single point on full cache: Bytes=%d floor=%d recent=%v", c.Bytes(), c.Floor(), c.recent)
+		}
+	})
+
+	t.Run("duplicateKeyCompactsCapacity", func(t *testing.T) {
+		c := New(1, 8192)
+		pts := make([]Point, 8192)
+		for i := range pts {
+			pts[i] = Point{Key: []byte("same"), Value: opt.Some([]byte("v"))}
+		}
+		c.ApplyCommit(Commit{LSN: 2, Points: pts})
+		if len(c.recent) != 1 || len(c.recent[0].keys) != 1 || cap(c.recent[0].keys) != 1 {
+			t.Fatalf("duplicate compaction: entries=%d len=%d cap=%d, want 1, 1, 1",
+				len(c.recent), len(c.recent[0].keys), cap(c.recent[0].keys))
+		}
+		wantLog := recentWriteSize([]string{"same"})
+		if c.recentBytes != wantLog {
+			t.Fatalf("recentBytes=%d, want %d", c.recentBytes, wantLog)
+		}
+	})
+
+	t.Run("maxBytesEvictsItemsBeforeLog", func(t *testing.T) {
+		val := opt.Some([]byte("1"))
+		one := (&Item{id: PointID([]byte("a")), key: []byte("a"), value: val}).sizeOf()
+		maxBytes := 8 * one
+		c := New(1, maxBytes)
+		for i := range 8 {
+			c.PutPoint([]byte{byte('a' + i)}, []byte("1"), logentry.LSN(i+2))
+		}
+		if c.Bytes() != maxBytes || c.Floor() != 1 {
+			t.Fatalf("setup invalid: Bytes=%d maxBytes=%d floor=%d", c.Bytes(), maxBytes, c.Floor())
+		}
+		c.ApplyCommit(Commit{LSN: 20, Points: []Point{{Key: []byte("z"), Value: val}}})
+		disjoint := span("m", "n")
+		if c.Bytes() > maxBytes || c.Get(PointID([]byte("a"))) != nil {
+			t.Fatalf("full cache did not evict LRU item within budget: Bytes=%d maxBytes=%d aHeld=%v",
+				c.Bytes(), maxBytes, c.Get(PointID([]byte("a"))) != nil)
+		}
+		if len(c.recent) != 1 || c.recent[0].lsn != 20 {
+			t.Fatalf("full cache dropped recent write log before LRU items: recent=%+v floor=%d", c.recent, c.Floor())
+		}
+		if got := c.LooseFloor(disjoint); got >= 20 {
+			t.Fatalf("LooseFloor(disjoint) = %d, want < 20 (strict floor %d)", got, c.Floor())
+		}
+		if !c.FreshLoose(WindowID(disjoint), disjoint, 19) || c.LooseFloor(span("z", "z~")) != 20 {
+			t.Fatalf("recent write log entry lost: FreshLoose(disjoint, 19)=%v LooseFloor(z..z~)=%d",
+				c.FreshLoose(WindowID(disjoint), disjoint, 19), c.LooseFloor(span("z", "z~")))
+		}
+	})
+
+	t.Run("clearedSlotAndZeroAllocs", func(t *testing.T) {
+		c := New(1, 1<<20)
+		c.ApplyCommit(Commit{LSN: 2, Points: []Point{{Key: []byte("a")}}})
+		c.ApplyCommit(Commit{LSN: 3, Points: []Point{{Key: []byte("b")}}})
+		orig := c.recent
+		c.dropOldestRecent()
+		if orig[0].keys != nil || orig[0].lsn != 0 || orig[0].size != 0 {
+			t.Fatalf("dropOldestRecent did not clear removed slot: %+v", orig[0])
+		}
+		c.dropOldestRecent()
+		if c.recent != nil {
+			t.Fatalf("empty recent slice is not nil: %#v", c.recent)
+		}
+		c.ApplyCommit(Commit{LSN: 4, Points: []Point{{Key: []byte("m")}}})
+		sp := span("a", "b")
+		id := WindowID(sp)
+		if allocs := testing.AllocsPerRun(100, func() { _ = c.LooseFloor(sp) }); allocs != 0 {
+			t.Fatalf("LooseFloor allocated %v times, want 0", allocs)
+		}
+		if allocs := testing.AllocsPerRun(100, func() { _ = c.FreshLoose(id, sp, 3) }); allocs != 0 {
+			t.Fatalf("FreshLoose allocated %v times, want 0", allocs)
+		}
+
+		// Exceed Go's 32-byte stack buffer for string/[]byte conversions across
+		// a full recent write log, with keys ordered after end so every entry
+		// exercises both the Start search and the End comparison.
+		full := New(1, 1<<30)
+		prefix := bytes.Repeat([]byte("k"), 48)
+		for i := range defaultMaxRecent {
+			key := fmt.Appendf(slices.Clone(prefix), "z%04d", i)
+			full.dropLoose(logentry.LSN(i+2), []string{string(key)})
+		}
+		if len(full.recent) != defaultMaxRecent {
+			t.Fatalf("setup invalid: len(recent)=%d, want %d", len(full.recent), defaultMaxRecent)
+		}
+		missSpan := keyspace.Span{
+			Start: append(slices.Clone(prefix), "a0"...),
+			End:   append(slices.Clone(prefix), "a9"...),
+		}
+		missID := WindowID(missSpan)
+		if got := full.LooseFloor(missSpan); got != 1 {
+			t.Fatalf("LooseFloor(missSpan) = %d, want 1", got)
+		}
+		if !full.FreshLoose(missID, missSpan, 1) {
+			t.Fatal("FreshLoose(missSpan, 1) = false, want true")
+		}
+		if allocs := testing.AllocsPerRun(20, func() { _ = full.LooseFloor(missSpan) }); allocs != 0 {
+			t.Fatalf("LooseFloor(>32B missSpan, %d entries) allocated %v times, want 0", defaultMaxRecent, allocs)
+		}
+		if allocs := testing.AllocsPerRun(20, func() { _ = full.FreshLoose(missID, missSpan, 1) }); allocs != 0 {
+			t.Fatalf("FreshLoose(>32B missSpan, %d entries) allocated %v times, want 0", defaultMaxRecent, allocs)
+		}
+		hitSpan := keyspace.Span{
+			Start: append(slices.Clone(prefix), "z0000"...),
+			End:   append(slices.Clone(prefix), "z0001"...),
+		}
+		hitID := WindowID(hitSpan)
+		if got := full.LooseFloor(hitSpan); got != 2 {
+			t.Fatalf("LooseFloor(hitSpan) = %d, want 2", got)
+		}
+		if full.FreshLoose(hitID, hitSpan, 1) {
+			t.Fatal("FreshLoose(hitSpan, 1) = true, want false")
+		}
+		if allocs := testing.AllocsPerRun(20, func() { _ = full.LooseFloor(hitSpan) }); allocs != 0 {
+			t.Fatalf("LooseFloor(>32B hitSpan, %d entries) allocated %v times, want 0", defaultMaxRecent, allocs)
+		}
+		if allocs := testing.AllocsPerRun(20, func() { _ = full.FreshLoose(hitID, hitSpan, 1) }); allocs != 0 {
+			t.Fatalf("FreshLoose(>32B hitSpan, %d entries) allocated %v times, want 0", defaultMaxRecent, allocs)
+		}
+	})
+}
+
+// TestPoolPressureTrimsLogOrderAndUnapplied verifies that under shared pool
+// pressure: (1) log entries above part/4 are trimmed first, (2) applied items
+// go before remaining log entries once the log is at or below part/4, and
+// (3) unapplied log entries and items stay intact.
+func TestPoolPressureTrimsLogOrderAndUnapplied(t *testing.T) {
+	t.Run("itemsGoBeforeLogAtQuarterPart", func(t *testing.T) {
+		b := memlimit.NewBudget(64 << 20)
+		pool := b.Caches()
+		c := New(0, 1<<30)
+		acct := b.Account(memlimit.AdjudicatorCaches)
+		defer acct.Close()
+		filler := b.Account(memlimit.AdjudicatorCaches)
+		defer filler.Close()
+		// 32 accounts total -> part = 8 MiB / 32 = 256 KiB, part/4 = 64 KiB.
+		for range 30 {
+			extra := b.Account(memlimit.AdjudicatorCaches)
+			defer extra.Close()
+		}
+		c.Share(pool, acct, everyLSN)
+		part := pool.Limit() / 32
+		val := bytes.Repeat([]byte{1}, 32<<10)
+		for i := range 10 {
+			c.PutPoint(fmt.Appendf(nil, "i%02d", i), val, logentry.LSN(i+1))
+		}
+		// Add a small log entry well below part/4.
+		c.ApplyCommit(Commit{LSN: 20, Points: []Point{{Key: []byte("logkey"), Value: opt.Some([]byte("v"))}}})
+		wantLog := c.recentBytes
+		if wantLog > part/4 || c.Bytes() <= part {
+			t.Fatalf("setup invalid: recentBytes=%d part/4=%d Bytes=%d part=%d", wantLog, part/4, c.Bytes(), part)
+		}
+		filler.Add(pool.Limit())
+		// Trigger pool pressure via a new small put.
+		c.PutPoint([]byte("trigger"), []byte("v"), 21)
+		if c.Bytes() > part {
+			t.Fatalf("Bytes=%d exceeds part=%d after pool trim", c.Bytes(), part)
+		}
+		if len(c.recent) != 1 || c.recentBytes != wantLog {
+			t.Fatalf("log was dropped before items: recent=%v recentBytes=%d want %d", c.recent, c.recentBytes, wantLog)
+		}
+	})
+
+	t.Run("logOverQuarterPartTrimsFirst", func(t *testing.T) {
+		b := memlimit.NewBudget(64 << 20)
+		pool := b.Caches()
+		c := New(0, 1<<30)
+		acct := b.Account(memlimit.AdjudicatorCaches)
+		defer acct.Close()
+		filler := b.Account(memlimit.AdjudicatorCaches)
+		defer filler.Close()
+		for range 30 {
+			extra := b.Account(memlimit.AdjudicatorCaches)
+			defer extra.Close()
+		}
+		c.Share(pool, acct, everyLSN)
+		part := pool.Limit() / 32
+		// Put older items first so evicting them does not advance the strict
+		// floor past the newer log entries.
+		val := bytes.Repeat([]byte{1}, 64<<10)
+		for i := range 4 {
+			c.PutPoint(fmt.Appendf(nil, "p%d", i), val, logentry.LSN(i+1))
+		}
+		// Fill log past part/4 (64 KiB) with four 20 KiB entries (80 KiB total).
+		for i := range 4 {
+			c.ApplyCommit(Commit{
+				LSN:    logentry.LSN(10 + i),
+				Points: []Point{{Key: bytes.Repeat([]byte{byte('a' + i)}, 20<<10), Value: opt.Some([]byte("v"))}},
+			})
+		}
+		if c.recentBytes <= part/4 || c.Bytes() <= part {
+			t.Fatalf("setup invalid: recentBytes=%d part/4=%d Bytes=%d part=%d", c.recentBytes, part/4, c.Bytes(), part)
+		}
+		filler.Add(pool.Limit())
+		c.PutPoint([]byte("trigger"), []byte("v"), 20)
+		if c.recentBytes > part/4 || len(c.recent) != 3 || c.Bytes() > part {
+			t.Fatalf("log over part/4 not trimmed to <= part/4: recent=%d recentBytes=%d part/4=%d Bytes=%d part=%d",
+				len(c.recent), c.recentBytes, part/4, c.Bytes(), part)
+		}
+	})
+
+	t.Run("unappliedLogAndItemsStay", func(t *testing.T) {
+		b := memlimit.NewBudget(64 << 20)
+		pool := b.Caches()
+		c := New(0, 1<<30)
+		acct := b.Account(memlimit.AdjudicatorCaches)
+		defer acct.Close()
+		filler := b.Account(memlimit.AdjudicatorCaches)
+		defer filler.Close()
+		applied := logentry.LSN(5)
+		c.Share(pool, acct, func(lsn logentry.LSN) bool { return lsn <= applied })
+		filler.Add(pool.Limit())
+		bigKey := bytes.Repeat([]byte("u"), (1<<20)+(64<<10))
+		c.ApplyCommit(Commit{LSN: 6, Points: []Point{{Key: bigKey, Value: opt.Some(bytes.Repeat([]byte{2}, 4<<20))}}})
+		if len(c.recent) != 1 || c.recent[0].lsn != 6 || len(c.items) != 1 || c.Floor() != 0 {
+			t.Fatalf("unapplied entry was dropped under pool pressure: recent=%d items=%d floor=%d", len(c.recent), len(c.items), c.Floor())
+		}
+	})
 }
 
 // everyLSN reports every entry as applied.
@@ -662,33 +1064,48 @@ func TestAPutKeepsThePartOfTheCacheInThePoolOfTheNode(t *testing.T) {
 	c.PutPoint([]byte("k064"), value, 65)
 	size := c.head.size
 	want := int(pool.Limit() / 2 / size)
-	if want >= 64 || len(c.items) != want || c.Get(PointID([]byte("k064"))) == nil || c.Floor(false) != logentry.LSN(65-want) || pool.Used() != pool.Limit()+c.Bytes() {
+	if want >= 64 || len(c.items) != want || c.Get(PointID([]byte("k064"))) == nil || c.Floor() != logentry.LSN(65-want) || pool.Used() != pool.Limit()+c.Bytes() {
 		t.Fatalf("under the pressure of the pool the cache holds %d items of %d bytes, floor %d, and the pool %d bytes, want the last %d items, floor %d, and %d",
-			len(c.items), size, c.Floor(false), pool.Used(), want, 65-want, pool.Limit()+c.Bytes())
+			len(c.items), size, c.Floor(), pool.Used(), want, 65-want, pool.Limit()+c.Bytes())
 	}
 }
 
 // TestThePoolKeepsTheNewestItemOverThePart opens enough Accounts that a
 // single item is larger than the part of the cache, fills the pool with
 // another owner, and checks that the cache keeps its newest item even when
-// every entry counts as applied.
+// every entry counts as applied, both through PutPoint and ApplyCommit.
 func TestThePoolKeepsTheNewestItemOverThePart(t *testing.T) {
-	const extra = 197
-	b := memlimit.NewBudget(64 << 20)
-	pool := b.Caches()
-	c := New(0, 1<<30)
-	c.Share(pool, b.Account(memlimit.AdjudicatorCaches), everyLSN)
-	for range extra {
-		b.Account(memlimit.AdjudicatorCaches)
-	}
-	b.Account(memlimit.AdjudicatorCaches).Add(pool.Limit())
-	part := pool.Limit() / (extra + 2)
-	value := bytes.Repeat([]byte{1}, 64<<10)
-	c.PutPoint([]byte("k1"), value, 1)
-	c.PutPoint([]byte("k2"), value, 2)
-	if len(c.items) != 1 || c.head == nil || c.head.size <= part || c.head.lsn != 2 || c.Floor(false) != 1 {
-		t.Fatalf("the cache holds %d items (head present=%t, floor %d, part %d), want only the newest item (lsn 2, larger than part) and floor 1",
-			len(c.items), c.head != nil, c.Floor(false), part)
+	for _, viaCommit := range []bool{false, true} {
+		name := "PutPoint"
+		if viaCommit {
+			name = "ApplyCommit"
+		}
+		t.Run(name, func(t *testing.T) {
+			const extra = 197
+			b := memlimit.NewBudget(64 << 20)
+			pool := b.Caches()
+			c := New(0, 1<<30)
+			c.Share(pool, b.Account(memlimit.AdjudicatorCaches), everyLSN)
+			for range extra {
+				b.Account(memlimit.AdjudicatorCaches)
+			}
+			b.Account(memlimit.AdjudicatorCaches).Add(pool.Limit())
+			part := pool.Limit() / (extra + 2)
+			value := bytes.Repeat([]byte{1}, 64<<10)
+			put := func(key string, lsn logentry.LSN) {
+				if viaCommit {
+					c.ApplyCommit(Commit{LSN: lsn, Points: []Point{{Key: []byte(key), Value: opt.Some(value)}}})
+					return
+				}
+				c.PutPoint([]byte(key), value, lsn)
+			}
+			put("k1", 1)
+			put("k2", 2)
+			if len(c.items) != 1 || c.head == nil || c.head.size <= part || c.head.lsn != 2 || c.Floor() != 1 || c.recent != nil || c.bytes != c.head.size {
+				t.Fatalf("the cache holds %d items (head present=%t, floor %d, part %d, recent=%v, bytes=%d), want only the newest item (lsn 2, larger than part), floor 1, and nil recent",
+					len(c.items), c.head != nil, c.Floor(), part, c.recent, c.bytes)
+			}
+		})
 	}
 }
 
@@ -713,9 +1130,9 @@ func TestCacheKeepsMaxBytesForUnappliedItems(t *testing.T) {
 	for i := range 5 {
 		c.PutPoint(fmt.Appendf(nil, "k%03d", i+1), value, logentry.LSN(i+1))
 	}
-	if c.Bytes() > maxBytes || len(c.items) != 3 || c.Floor(false) != 2 {
+	if c.Bytes() > maxBytes || len(c.items) != 3 || c.Floor() != 2 {
 		t.Fatalf("with unapplied items, the cache holds %d items and %d bytes (floor %d), want 3 items, at most %d bytes, and floor 2",
-			len(c.items), c.Bytes(), c.Floor(false), maxBytes)
+			len(c.items), c.Bytes(), c.Floor(), maxBytes)
 	}
 }
 
@@ -736,8 +1153,8 @@ func TestThePoolTakesNoItemThatTheShardHasNotApplied(t *testing.T) {
 	for i := range 100 {
 		put(i + 1)
 	}
-	if len(c.items) != 90 || c.Floor(false) != 10 {
-		t.Fatalf("with the entries up to LSN 10 applied, the cache holds %d of 100 items, and its floor is %d, want 90 and 10", len(c.items), c.Floor(false))
+	if len(c.items) != 90 || c.Floor() != 10 {
+		t.Fatalf("with the entries up to LSN 10 applied, the cache holds %d of 100 items, and its floor is %d, want 90 and 10", len(c.items), c.Floor())
 	}
 	applied = 100
 	put(101)
@@ -765,31 +1182,43 @@ func TestPutLooseIDRangeTracking(t *testing.T) {
 		t.Fatalf("Bytes = %d, want %d", c.Bytes(), wantBytes)
 	}
 
-	// Unrelated points ("a", exclusive end "d", "z"), unrelated range [d, f),
-	// and Window replay on WindowID(sp) leave both loose items intact.
+	// Unrelated point-only commit leaves LooseFloor(sp) at 1 and both loose
+	// items intact while advancing LooseFloor of the written span.
+	c.ApplyCommit(Commit{
+		LSN:    3,
+		Points: []Point{{Key: []byte("a"), Value: opt.Some([]byte("1"))}, {Key: []byte("d"), Value: opt.Some([]byte("2"))}, {Key: []byte("z"), Value: opt.Some([]byte("3"))}},
+	})
+	if c.Floor() != 1 || c.LooseFloor(sp) != 1 || !c.FreshLoose(id1, sp, 2) || c.LooseFloor(span("a", "b")) != 3 || c.Get(id1) == nil || c.Get(id2) == nil {
+		t.Fatalf("unrelated point commit disturbed PutLooseID items: floor=%d loose(sp)=%d loose(a..b)=%d id1=%v id2=%v",
+			c.Floor(), c.LooseFloor(sp), c.LooseFloor(span("a", "b")), c.Get(id1) != nil, c.Get(id2) != nil)
+	}
+
+	// Unrelated range [d, f) and Window replay on WindowID(sp) leave both loose
+	// items intact and raise the strict floor.
 	w := NewWindow(sp)
 	w.Insert([]byte("b2"), []byte("x"))
 	c.ApplyCommit(Commit{
-		LSN:     3,
-		Points:  []Point{{Key: []byte("a"), Value: opt.Some([]byte("1"))}, {Key: []byte("d"), Value: opt.Some([]byte("2"))}, {Key: []byte("z"), Value: opt.Some([]byte("3"))}},
+		LSN:     4,
 		Ranges:  []commitrequest.Range{{Lower: []byte("d"), Upper: []byte("f")}},
 		Windows: []*Window{w},
 	})
-	if c.Floor(true) != 3 || c.Get(id1) == nil || c.Get(id2) == nil {
-		t.Fatalf("unrelated commit dropped PutLooseID items: floor(true)=%d id1=%v id2=%v", c.Floor(true), c.Get(id1) != nil, c.Get(id2) != nil)
+	if c.Floor() != 4 || c.Get(id1) == nil || c.Get(id2) == nil {
+		t.Fatalf("unrelated range/replay dropped PutLooseID items: floor=%d id1=%v id2=%v", c.Floor(), c.Get(id1) != nil, c.Get(id2) != nil)
 	}
 
-	// Overlapping point drops both and raises floor.
-	c.ApplyCommit(Commit{LSN: 4, Points: []Point{{Key: []byte("c"), Value: opt.Some([]byte("4"))}}})
-	if c.Get(id1) != nil || c.Get(id2) != nil || c.Floor(false) != 4 {
-		t.Fatalf("overlapping point did not drop PutLooseID items: id1=%v id2=%v floor=%d", c.Get(id1) != nil, c.Get(id2) != nil, c.Floor(false))
+	// Overlapping point drops both without raising strict floor, and advances
+	// LooseFloor(sp).
+	c.ApplyCommit(Commit{LSN: 5, Points: []Point{{Key: []byte("c"), Value: opt.Some([]byte("4"))}}})
+	if c.Get(id1) != nil || c.Get(id2) != nil || c.Floor() != 4 || c.LooseFloor(sp) != 5 || c.FreshLoose(id1, sp, 4) {
+		t.Fatalf("overlapping point did not handle PutLooseID items: id1=%v id2=%v floor=%d loose(sp)=%d",
+			c.Get(id1) != nil, c.Get(id2) != nil, c.Floor(), c.LooseFloor(sp))
 	}
 
-	// Overlapping range without points drops both and raises floor.
-	c.PutLooseID(id1, sp, entries, false, 4)
-	c.PutLooseID(id2, sp, entries[:1], true, 4)
-	c.ApplyCommit(Commit{LSN: 5, Ranges: []commitrequest.Range{{Lower: []byte("c"), Upper: []byte("e")}}})
-	if c.Get(id1) != nil || c.Get(id2) != nil || c.Floor(false) != 5 {
-		t.Fatalf("overlapping range did not drop PutLooseID items: id1=%v id2=%v floor=%d", c.Get(id1) != nil, c.Get(id2) != nil, c.Floor(false))
+	// Overlapping range without points drops both and raises strict floor.
+	c.PutLooseID(id1, sp, entries, false, 5)
+	c.PutLooseID(id2, sp, entries[:1], true, 5)
+	c.ApplyCommit(Commit{LSN: 6, Ranges: []commitrequest.Range{{Lower: []byte("c"), Upper: []byte("e")}}})
+	if c.Get(id1) != nil || c.Get(id2) != nil || c.Floor() != 6 {
+		t.Fatalf("overlapping range did not drop PutLooseID items: id1=%v id2=%v floor=%d", c.Get(id1) != nil, c.Get(id2) != nil, c.Floor())
 	}
 }

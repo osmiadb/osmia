@@ -542,23 +542,36 @@ func TestSkipOverlayEdgeCasesAndFreshness(t *testing.T) {
 		t.Fatalf("SkipOverlay after overlapping ClearRange returned ok=%t ab=%v, want miss", ok, ab)
 	}
 
-	// 6. Concurrent commit during readWants forces Preload to retry.
-	attempts := 0
-	retryRead := func(_ context.Context, from logentry.LSN) (commitrequest.StateRead, error) {
-		attempts++
-		at := max(from, 4)
-		if attempts == 1 {
-			c.ApplyCommit(kvcacheCommit(5, []byte("concurrent"), []byte("v")))
-		}
-		return newMemStateRead(base, at), nil
-	}
-	l2 := NewLoads()
-	l2.WantSkip(span, 4, groupSkipRule)
-	if err := c.Preload(t.Context(), l2, retryRead); err != nil {
-		t.Fatal(err)
-	}
-	if attempts != 2 {
-		t.Fatalf("Preload made %d attempts under concurrent commit, want 2", attempts)
+	// 6. Concurrent commit during readWants: writing outside the span succeeds
+	// in 1 attempt, while writing inside the span forces a retry (2 attempts).
+	for _, tc := range []struct {
+		name         string
+		writeKey     []byte
+		wantAttempts int
+	}{
+		{name: "outside span", writeKey: []byte("zz"), wantAttempts: 1},
+		{name: "inside span", writeKey: []byte("concurrent"), wantAttempts: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cc := NewCache(1, 1<<20)
+			attempts := 0
+			retryRead := func(_ context.Context, from logentry.LSN) (commitrequest.StateRead, error) {
+				attempts++
+				at := max(from, 4)
+				if attempts == 1 {
+					cc.ApplyCommit(kvcacheCommit(5, tc.writeKey, []byte("v")))
+				}
+				return newMemStateRead(base, at), nil
+			}
+			l2 := NewLoads()
+			l2.WantSkip(span, 4, groupSkipRule)
+			if err := cc.Preload(t.Context(), l2, retryRead); err != nil {
+				t.Fatal(err)
+			}
+			if attempts != tc.wantAttempts {
+				t.Fatalf("Preload made %d attempts under concurrent commit of %q, want %d", attempts, tc.writeKey, tc.wantAttempts)
+			}
+		})
 	}
 
 	// 7. next returning ok=false or <= key stops cleanly as complete.
@@ -589,6 +602,11 @@ func TestSkipOverlayEdgeCasesAndFreshness(t *testing.T) {
 	}
 	if r, _, ok := se.SkipOverlay(span, 0, groupSkipRule).Unwrap(); !ok || r.Complete || len(r.Entries) != 0 {
 		t.Fatalf("limit=0 SkipOverlay = (%+v, ok=%t), want empty incomplete", r, ok)
+	}
+	lw := NewLoads()
+	lw.WantSkip(span, 4, groupSkipRule)
+	if err := c.Preload(t.Context(), lw, read); err != nil {
+		t.Fatal(err)
 	}
 	if r, _, ok := c.NewStage(NewLoads()).SkipOverlay(span, 0, groupSkipRule).Unwrap(); !ok || !r.Complete || len(r.Entries) != 3 {
 		t.Fatalf("warm cache limit=0 SkipOverlay = (%+v, ok=%t), want cached 3 entries complete", r, ok)

@@ -1274,7 +1274,7 @@ func TestTheCacheOfTheStreamsKeepsItsBudget(t *testing.T) {
 		}
 	}
 	e.check(t, m)
-	if e.a.streams.cache.Floor(false) == 0 {
+	if e.a.streams.cache.Floor() == 0 {
 		t.Fatal("the cache dropped no item")
 	}
 }

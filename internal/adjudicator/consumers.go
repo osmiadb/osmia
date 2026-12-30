@@ -315,6 +315,9 @@ type runCTenant struct {
 	// window of the first keys of the range does not hold it, by window
 	// kind.
 	scans [numWindowKinds]*kvcache.Window
+	// lockReads counts successful ordering-key lock reads for this tenant in
+	// the current decision attempt.
+	lockReads int
 }
 
 // timerOp is a sealed change to the in-memory deadline timers of a Consumer.

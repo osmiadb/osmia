@@ -256,8 +256,12 @@
 // read bound after it read one key of the scan keeps the cursor on that
 // tenant so the next decision resumes there. An entry that releases an
 // ordering key of the tenant, or adds an event in either band below the
-// cursor, resets it. A ConsumerDeliver for one tenant visits that tenant
-// alone, and leaves the cursor of the other tenants.
+// cursor, resets it. On an ordering-key lock miss, the scan only adds wants
+// for the ordering-key locks of at most
+// min(lockLookahead*max(1, lockReads), walkWindow) already-loaded pending
+// entries per band, stopping at the SEEK gate and the place bound, and faults
+// if an entry in that range is corrupt. A ConsumerDeliver for one tenant
+// visits that tenant alone, and leaves the cursor of the other tenants.
 // While the active tenants of the schedulers of the shard fit within their
 // memory budget (16 MiB, and 64 KiB with the small thresholds of the
 // test-only build), the scheduler holds them in a key-ordered ring and parks

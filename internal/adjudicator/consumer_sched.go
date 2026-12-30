@@ -728,7 +728,7 @@ func (r *consumerDecider) walkConsumer(c *runConsumer) kvstage.Step[struct{}] {
 					if !ok || d <= 0 {
 						return kvstage.Fault[struct{}](fmt.Errorf("consumer %d has a delivery with invalid ack_wait %d", c.id, ackWait))
 					}
-					due := r.mono.Add(d)
+					due := r.monoStart.Add(d)
 					r.leaveMono(due)
 					obs.timers = append(obs.timers, &timer{id: u.EventID, part: wt.part, band: b, due: due, seq: seq, index: -1})
 				}

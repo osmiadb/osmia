@@ -3,6 +3,8 @@ package adjudicator
 import (
 	"context"
 	"fmt"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -23,7 +25,8 @@ type dualClock struct {
 	mu     sync.Mutex
 	wall   time.Time
 	mono   time.Duration
-	onWall func() time.Duration // optional per-Now wall adjustment
+	onWall func() time.Duration // optional per-WallNow wall adjustment
+	onMono func()               // optional per-MonoNow adjustment
 }
 
 func (c *dualClock) WallNow() clock.Wall {
@@ -38,6 +41,9 @@ func (c *dualClock) WallNow() clock.Wall {
 func (c *dualClock) MonoNow() clock.Mono {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.onMono != nil {
+		c.onMono()
+	}
 	return clock.MonoFromElapsed(c.mono)
 }
 
@@ -478,7 +484,8 @@ func TestWalkConsumerFaultsOnMissingAckWait(t *testing.T) {
 	loads := newStreamLoads()
 	ops := []commitrequest.StreamOp{commitrequest.ConsumerExpire{Stream: sid, Consumer: cid}}
 	for range 20 {
-		run, err := cache.prepare(ops, loads, ids.StampOf(t0), ids.EpochMicrosOf(t0), clock.MonoFromElapsed(0), ids.EpochMicrosOf(t0), fenceStep{}, outboxStep{next: 1})
+		et := entryTime{stamp: ids.StampOf(t0), date: ids.EpochMicrosOf(t0), monoCheck: clock.MonoFromElapsed(0), monoStart: clock.MonoFromElapsed(0)}
+		run, err := cache.prepare(ops, loads, et, ids.EpochMicrosOf(t0), fenceStep{}, outboxStep{next: 1})
 		if err != nil {
 			return
 		}
@@ -510,6 +517,328 @@ func TestMigrateOfWaitingEventLeavesDeadlineRedelivery(t *testing.T) {
 	got, ok := ans.NextDue.Date.Get()
 	if !ok || got != f.DueAt {
 		t.Fatalf("after migrate of waiting event: NextDue.Date=%v, want %d", ans.NextDue.Date, f.DueAt)
+	}
+}
+
+func callerHasSuffix(suffix string) bool {
+	var pcs [16]uintptr
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs[:])])
+	for {
+		f, more := frames.Next()
+		if strings.HasSuffix(f.Function, suffix) {
+			return true
+		}
+		if !more {
+			return false
+		}
+	}
+}
+
+func TestDeliveryDoesNotExpireBeforeDueAtWhenClockAdvancesInNext(t *testing.T) {
+	const (
+		ackWait = time.Second
+		gap     = 40 * time.Millisecond
+	)
+	c := testConsumer(10, 1)
+	c.AckWaitMicros = ids.DurationMicrosOf(ackWait)
+	c.MaxDeliver = 3
+	e := newDualConsumerEnv(newTestSet().add(c), t0, 0)
+	e.mustCommitDual(t, e.event(1, "a", ""))
+	// Load the consumer scheduler before arming the clock hook.
+	e.mustCommitDual(t, commitrequest.ConsumerExpire{Stream: 1, Consumer: c.ID})
+
+	fired := 0
+	e.dclk.mu.Lock()
+	e.dclk.onWall = func() time.Duration {
+		if callerHasSuffix("(*LeaderClock).Next") {
+			fired++
+			e.dclk.mono += gap
+			return gap
+		}
+		return 0
+	}
+	e.dclk.mu.Unlock()
+
+	ds := e.deliverDual(t, c, 1)
+	e.dclk.mu.Lock()
+	e.dclk.onWall = nil
+	e.dclk.mu.Unlock()
+
+	if fired < 1 {
+		t.Fatalf("LeaderClock.Next hook fired %d times, want >= 1", fired)
+	}
+	if len(ds) != 1 {
+		t.Fatalf("delivered %d events, want 1", len(ds))
+	}
+	due := e.checkConsumer(t, c).mustInflight(t, ds[0].EventID).DueAt
+	wantDue := ids.EpochMicrosOf(t0.Add(time.Duration(fired)*gap + ackWait))
+	if due != wantDue {
+		t.Fatalf("DueAt = t0 + %v, want t0 + %v", due.Time().Sub(t0), wantDue.Time().Sub(t0))
+	}
+
+	// ack_wait after the pre-Next instant, gap before DueAt.
+	e.dclk.advanceBoth(ackWait - gap)
+	e.mustCommitDual(t, commitrequest.ConsumerExpire{Stream: 1, Consumer: c.ID})
+	if f, _ := e.checkConsumer(t, c).stateOf(t, ds[0].EventID); !f.Delivering() {
+		t.Fatalf("delivery ended %v before DueAt (state %d)", due.Time().Sub(e.dclk.WallNow().Time()), f.State)
+	}
+
+	e.dclk.advanceBoth(gap - time.Nanosecond)
+	e.mustCommitDual(t, commitrequest.ConsumerExpire{Stream: 1, Consumer: c.ID})
+	if f, _ := e.checkConsumer(t, c).stateOf(t, ds[0].EventID); !f.Delivering() {
+		t.Fatalf("delivery ended 1ns before DueAt (state %d)", f.State)
+	}
+
+	e.dclk.advanceBoth(time.Nanosecond)
+	e.mustCommitDual(t, commitrequest.ConsumerExpire{Stream: 1, Consumer: c.ID})
+	if f, _ := e.checkConsumer(t, c).stateOf(t, ds[0].EventID); f.State != consumerkey.StateRetryWaiting {
+		t.Fatalf("at DueAt: state = %d, want RetryWaiting", f.State)
+	}
+}
+
+func TestExtendDoesNotExpireBeforeDueAtWhenClockAdvancesInNext(t *testing.T) {
+	const (
+		ackWait = time.Second
+		gap     = 40 * time.Millisecond
+	)
+	c := testConsumer(10, 1)
+	c.AckWaitMicros = ids.DurationMicrosOf(ackWait)
+	c.MaxDeliver = 3
+	e := newDualConsumerEnv(newTestSet().add(c), t0, 0)
+	e.mustCommitDual(t, e.event(1, "a", ""))
+	ds := e.deliverDual(t, c, 1)
+	if len(ds) != 1 {
+		t.Fatalf("delivered %d events, want 1", len(ds))
+	}
+
+	for round := 1; round <= 2; round++ {
+		e.dclk.advanceBoth(100 * time.Millisecond)
+		fired := 0
+		e.dclk.mu.Lock()
+		base := e.dclk.wall
+		e.dclk.onWall = func() time.Duration {
+			if callerHasSuffix("(*LeaderClock).Next") {
+				fired++
+				e.dclk.mono += gap
+				return gap
+			}
+			return 0
+		}
+		e.dclk.mu.Unlock()
+
+		if err := e.settle(t, c, ds[0], commitrequest.SettleExtend, 0, false); err != nil {
+			t.Fatalf("EXTEND round %d failed: %v", round, err)
+		}
+		e.dclk.mu.Lock()
+		e.dclk.onWall = nil
+		e.dclk.mu.Unlock()
+
+		if fired != 1 {
+			t.Fatalf("round %d: LeaderClock.Next hook fired %d times, want 1", round, fired)
+		}
+		due := e.checkConsumer(t, c).mustInflight(t, ds[0].EventID).DueAt
+		wantDue := ids.EpochMicrosOf(base.Add(gap + ackWait))
+		if due != wantDue {
+			t.Fatalf("round %d: DueAt = t0 + %v, want t0 + %v", round, due.Time().Sub(t0), wantDue.Time().Sub(t0))
+		}
+
+		e.dclk.advanceBoth(ackWait - gap)
+		e.mustCommitDual(t, commitrequest.ConsumerExpire{Stream: 1, Consumer: c.ID})
+		if f, _ := e.checkConsumer(t, c).stateOf(t, ds[0].EventID); !f.Delivering() {
+			t.Fatalf("round %d: extended delivery ended %v before DueAt (state %d)", round, due.Time().Sub(e.dclk.WallNow().Time()), f.State)
+		}
+
+		e.dclk.advanceBoth(gap - time.Nanosecond)
+		e.mustCommitDual(t, commitrequest.ConsumerExpire{Stream: 1, Consumer: c.ID})
+		if f, _ := e.checkConsumer(t, c).stateOf(t, ds[0].EventID); !f.Delivering() {
+			t.Fatalf("round %d: extended delivery ended 1ns before DueAt (state %d)", round, f.State)
+		}
+
+		if round == 2 {
+			e.dclk.advanceBoth(time.Nanosecond)
+			e.mustCommitDual(t, commitrequest.ConsumerExpire{Stream: 1, Consumer: c.ID})
+			if f, _ := e.checkConsumer(t, c).stateOf(t, ds[0].EventID); f.State != consumerkey.StateRetryWaiting {
+				t.Fatalf("round %d: at DueAt state = %d, want RetryWaiting", round, f.State)
+			}
+		}
+	}
+}
+
+func TestDeliveryAndExtendAfterPromoteDueDoNotExpireBeforeDueAt(t *testing.T) {
+	const (
+		ackWait    = time.Second
+		schedDelay = 10 * time.Millisecond
+		gap        = 40 * time.Millisecond
+	)
+	for _, tc := range []struct {
+		name   string
+		extend bool
+	}{
+		{"deliver", false},
+		{"extend", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testConsumer(10, 1)
+			c.AckWaitMicros = ids.DurationMicrosOf(ackWait)
+			c.MaxDeliver = 3
+			e := newDualConsumerEnv(newTestSet().add(c), t0, 0)
+
+			var existing commitrequest.Delivery
+			if tc.extend {
+				e.mustCommitDual(t, e.event(1, "a", ""))
+				ds := e.deliverDual(t, c, 1)
+				if len(ds) != 1 {
+					t.Fatalf("delivered %d events, want 1", len(ds))
+				}
+				existing = ds[0]
+			} else {
+				// Warm up tenant "a" and the consumer scheduler so deliver
+				// runs in the same decide call as promoteDue without a retry.
+				e.mustCommitDual(t, e.event(1, "a", ""))
+				ds := e.deliverDual(t, c, 1)
+				if len(ds) != 1 {
+					t.Fatalf("warmup delivered %d events, want 1", len(ds))
+				}
+				if err := e.settle(t, c, ds[0], commitrequest.SettleAck, 0, false); err != nil {
+					t.Fatalf("warmup ACK failed: %v", err)
+				}
+			}
+
+			schedTenant := "a"
+			if tc.extend {
+				schedTenant = "b"
+			}
+			sched := e.event(1, schedTenant, "")
+			sched.Schedule = commitrequest.Schedule{Kind: commitrequest.ScheduleAt, AtMicros: ids.EpochMicrosOf(t0.Add(schedDelay))}
+			e.mustCommitDual(t, sched)
+			e.dclk.advanceBoth(schedDelay)
+
+			fired := 0
+			e.dclk.mu.Lock()
+			e.dclk.onWall = func() time.Duration {
+				if callerHasSuffix("(*Adjudicator).promoteDue") && callerHasSuffix("(*LeaderClock).Next") {
+					fired++
+					e.dclk.mono += gap
+					return gap
+				}
+				return 0
+			}
+			e.dclk.mu.Unlock()
+
+			var targetID [16]byte
+			if tc.extend {
+				if err := e.settle(t, c, existing, commitrequest.SettleExtend, 0, false); err != nil {
+					t.Fatalf("EXTEND after promoteDue failed: %v", err)
+				}
+				targetID = existing.EventID
+			} else {
+				ds := e.deliverDual(t, c, 1)
+				if len(ds) != 1 {
+					t.Fatalf("delivered %d events after promoteDue, want 1", len(ds))
+				}
+				targetID = ds[0].EventID
+			}
+			e.dclk.mu.Lock()
+			e.dclk.onWall = nil
+			e.dclk.mu.Unlock()
+
+			if fired != 1 {
+				t.Fatalf("promoteDue LeaderClock.Next hook fired %d times, want 1", fired)
+			}
+			due := e.checkConsumer(t, c).mustInflight(t, targetID).DueAt
+			wantDue := ids.EpochMicrosOf(t0.Add(schedDelay + gap + ackWait))
+			if due != wantDue {
+				t.Fatalf("DueAt = t0 + %v, want t0 + %v", due.Time().Sub(t0), wantDue.Time().Sub(t0))
+			}
+
+			e.dclk.advanceBoth(ackWait - gap)
+			e.mustCommitDual(t, commitrequest.ConsumerExpire{Stream: 1, Consumer: c.ID})
+			if f, _ := e.checkConsumer(t, c).stateOf(t, targetID); !f.Delivering() {
+				t.Fatalf("delivery ended %v before DueAt after promoteDue (state %d)", due.Time().Sub(e.dclk.WallNow().Time()), f.State)
+			}
+
+			e.dclk.advanceBoth(gap - time.Nanosecond)
+			e.mustCommitDual(t, commitrequest.ConsumerExpire{Stream: 1, Consumer: c.ID})
+			if f, _ := e.checkConsumer(t, c).stateOf(t, targetID); !f.Delivering() {
+				t.Fatalf("delivery ended 1ns before DueAt after promoteDue (state %d)", f.State)
+			}
+
+			e.dclk.advanceBoth(time.Nanosecond)
+			e.mustCommitDual(t, commitrequest.ConsumerExpire{Stream: 1, Consumer: c.ID})
+			if f, _ := e.checkConsumer(t, c).stateOf(t, targetID); f.State != consumerkey.StateRetryWaiting {
+				t.Fatalf("at DueAt after promoteDue: state = %d, want RetryWaiting", f.State)
+			}
+		})
+	}
+}
+
+func TestExpireDoesNotCommitBeforeDueAtWhenClockAdvancesAfterWall(t *testing.T) {
+	const (
+		ackWait = time.Second
+		gap     = 40 * time.Millisecond
+	)
+	for _, tc := range []struct {
+		name string
+		op   commitrequest.StreamOp
+	}{
+		{"ConsumerExpire", commitrequest.ConsumerExpire{Stream: 1, Consumer: 10}},
+		{"ConsumerDeliver", commitrequest.ConsumerDeliver{Stream: 1, Consumer: 10, Max: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testConsumer(10, 1)
+			c.AckWaitMicros = ids.DurationMicrosOf(ackWait)
+			c.MaxDeliver = 3
+			e := newDualConsumerEnv(newTestSet().add(c), t0, 0)
+			e.mustCommitDual(t, e.event(1, "a", ""))
+			ds := e.deliverDual(t, c, 1)
+			if len(ds) != 1 {
+				t.Fatalf("delivered %d events, want 1", len(ds))
+			}
+			due := e.checkConsumer(t, c).mustInflight(t, ds[0].EventID).DueAt
+
+			// Stop gap before DueAt. Advance both W and M on the MonoNow read
+			// that happens after LeaderClock.Next has already returned W.
+			e.dclk.advanceBoth(ackWait - gap)
+			afterWall := false
+			fired := 0
+			var expiryWall time.Time
+			e.dclk.mu.Lock()
+			e.dclk.onWall = func() time.Duration {
+				if callerHasSuffix("(*LeaderClock).Next") {
+					afterWall = true
+					expiryWall = e.dclk.wall
+				}
+				return 0
+			}
+			e.dclk.onMono = func() {
+				if afterWall {
+					afterWall = false
+					fired++
+					e.dclk.wall = e.dclk.wall.Add(gap)
+					e.dclk.mono += gap
+				}
+			}
+			e.dclk.mu.Unlock()
+
+			e.mustCommitDual(t, tc.op)
+			e.dclk.mu.Lock()
+			e.dclk.onWall = nil
+			e.dclk.onMono = nil
+			e.dclk.mu.Unlock()
+
+			if fired != 1 {
+				t.Fatalf("post-Wall MonoNow hook fired %d times, want 1", fired)
+			}
+			if f, _ := e.checkConsumer(t, c).stateOf(t, ds[0].EventID); !f.Delivering() {
+				t.Fatalf("%s expired delivery at W=t0+%v before DueAt=t0+%v (state %d)", tc.name, expiryWall.Sub(t0), due.Time().Sub(t0), f.State)
+			}
+
+			// Now W and M are both at DueAt; the next call expires it.
+			e.mustCommitDual(t, tc.op)
+			if f, _ := e.checkConsumer(t, c).stateOf(t, ds[0].EventID); f.State != consumerkey.StateRetryWaiting {
+				t.Fatalf("%s at DueAt: state = %d, want RetryWaiting", tc.name, f.State)
+			}
+		})
 	}
 }
 

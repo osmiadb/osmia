@@ -73,6 +73,40 @@ func (l *LeaderClock) Now() ids.EpochMicros {
 // MonoNow returns the monotonic reading of the clock under the LeaderClock.
 func (l *LeaderClock) MonoNow() clock.Mono { return l.base.MonoNow() }
 
+// entryTime binds one entry's stamp and wall-clock date W to monotonic
+// readings bracketed around the read of W:
+//
+//	monoCheck <= W <= monoStart
+//
+// Comparing delivery deadlines against monoCheck prevents an expiry decision
+// from ending a delivery before the entry's date W reaches its deadline
+// (absent a backward jump of W). Starting delivery timers from monoStart
+// prevents a delivery's monotonic deadline from expiring before its persisted
+// DueAt (date + ack_wait), even if execution pauses between reading W and
+// reading Mono.
+type entryTime struct {
+	stamp     ids.Stamp
+	date      ids.EpochMicros
+	monoCheck clock.Mono
+	monoStart clock.Mono
+}
+
+// nextTime returns the stamp and wall-clock date W from Next together with
+// monotonic readings sampled immediately before and after Next. MonoNow runs
+// outside mu to keep LeaderClock contention bounded while preserving the
+// call-order guarantee monoCheck <= W <= monoStart.
+func (l *LeaderClock) nextTime(cause opt.Val[ids.Stamp]) entryTime {
+	monoCheck := l.base.MonoNow()
+	stamp, date := l.Next(cause)
+	monoStart := l.base.MonoNow()
+	return entryTime{
+		stamp:     stamp,
+		date:      date,
+		monoCheck: monoCheck,
+		monoStart: monoStart,
+	}
+}
+
 // Next reads W once and returns (max(last + 1us, W, cause + 1us), W),
 // recording the returned stamp as last.
 func (l *LeaderClock) Next(cause opt.Val[ids.Stamp]) (ids.Stamp, ids.EpochMicros) {

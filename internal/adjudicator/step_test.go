@@ -120,7 +120,9 @@ func newStepCache(set ConsumerSet) *streamCache {
 }
 
 func newStepTestRun(c *streamCache, loads *streamLoads, now time.Time) *runCoord {
-	r, ok := c.newRun(loads, ids.StampOf(now), ids.EpochMicrosOf(now), clock.MonoFromElapsed(now.Sub(t0)), ids.EpochMicrosOf(now.Truncate(time.Microsecond)), 1)
+	mono := clock.MonoFromElapsed(now.Sub(t0))
+	et := entryTime{stamp: ids.StampOf(now), date: ids.EpochMicrosOf(now), monoCheck: mono, monoStart: mono}
+	r, ok := c.newRun(loads, et, ids.EpochMicrosOf(now.Truncate(time.Microsecond)), 1)
 	if !ok {
 		panic("unexpected missing ConsumerSet in step test")
 	}
@@ -163,7 +165,8 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 		}
 		c := newStepCache(newTestSet())
 		loads := newStreamLoads()
-		if run, err := c.prepare(ops, loads, ids.StampOf(t0), ids.EpochMicrosOf(t0), clock.MonoFromElapsed(0), ids.EpochMicrosOf(t0), fenceStep{}, outboxStep{next: 1}); err != nil || run != nil {
+		et := entryTime{stamp: ids.StampOf(t0), date: ids.EpochMicrosOf(t0), monoCheck: clock.MonoFromElapsed(0), monoStart: clock.MonoFromElapsed(0)}
+		if run, err := c.prepare(ops, loads, et, ids.EpochMicrosOf(t0), fenceStep{}, outboxStep{next: 1}); err != nil || run != nil {
 			t.Fatalf("first prepare = (%v, %v), want (nil, nil)", run, err)
 		}
 		if err := c.preload(t.Context(), loads, store.read); err != nil {
@@ -172,7 +175,7 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 		if store.rounds != 1 {
 			t.Fatalf("prepare preload opened %d rounds, want 1", store.rounds)
 		}
-		if run, err := c.prepare(ops, loads, ids.StampOf(t0), ids.EpochMicrosOf(t0), clock.MonoFromElapsed(0), ids.EpochMicrosOf(t0), fenceStep{}, outboxStep{next: 1}); err != nil || run == nil {
+		if run, err := c.prepare(ops, loads, et, ids.EpochMicrosOf(t0), fenceStep{}, outboxStep{next: 1}); err != nil || run == nil {
 			t.Fatalf("second prepare = (%v, %v), want (run, nil)", run, err)
 		}
 	})
@@ -851,7 +854,8 @@ func TestDecodeFaultNeverMasksAsPreloadMiss(t *testing.T) {
 			commitrequest.StreamEmit{Stream: s1, Name: testTargetIdent("s1"), Event: logentry.StreamEvent{EventID: stepEventID(1)}},
 			commitrequest.StreamEmit{Stream: s2, Name: testTargetIdent("s2"), Event: logentry.StreamEvent{EventID: stepEventID(2)}},
 		}
-		if run, err := c.prepare(ops, loads, ids.StampOf(t0), ids.EpochMicrosOf(t0), clock.MonoFromElapsed(0), ids.EpochMicrosOf(t0), fenceStep{}, outboxStep{next: 1}); run != nil || err == nil {
+		et := entryTime{stamp: ids.StampOf(t0), date: ids.EpochMicrosOf(t0), monoCheck: clock.MonoFromElapsed(0), monoStart: clock.MonoFromElapsed(0)}
+		if run, err := c.prepare(ops, loads, et, ids.EpochMicrosOf(t0), fenceStep{}, outboxStep{next: 1}); run != nil || err == nil {
 			t.Fatalf("prepare = (%v, %v), want (nil, decode error)", run, err)
 		}
 	})
@@ -994,14 +998,15 @@ func TestPrepareDefersUserErrorBehindEarlierMiss(t *testing.T) {
 		},
 	}
 	// First pass: s1 misses, so s2's BUFFER_FULL must be deferred behind s1.
-	if run, err := c.prepare(ops, loads, ids.StampOf(t0), ids.EpochMicrosOf(t0), clock.MonoFromElapsed(0), ids.EpochMicrosOf(t0), fenceStep{}, outboxStep{next: 1}); err != nil || run != nil {
+	et := entryTime{stamp: ids.StampOf(t0), date: ids.EpochMicrosOf(t0), monoCheck: clock.MonoFromElapsed(0), monoStart: clock.MonoFromElapsed(0)}
+	if run, err := c.prepare(ops, loads, et, ids.EpochMicrosOf(t0), fenceStep{}, outboxStep{next: 1}); err != nil || run != nil {
 		t.Fatalf("first prepare = (%v, %v), want (nil, nil)", run, err)
 	}
 	if err := c.preload(t.Context(), loads, store.read); err != nil {
 		t.Fatal(err)
 	}
 	// Second pass: s1 is now loaded and reports RECEIPT_INVALID before s2.
-	_, err := c.prepare(ops, loads, ids.StampOf(t0), ids.EpochMicrosOf(t0), clock.MonoFromElapsed(0), ids.EpochMicrosOf(t0), fenceStep{}, outboxStep{next: 1})
+	_, err := c.prepare(ops, loads, et, ids.EpochMicrosOf(t0), fenceStep{}, outboxStep{next: 1})
 	de, ok := errors.AsType[*dberr.Error](err)
 	if !ok || de.Reason() != reasons.ReceiptInvalid {
 		t.Fatalf("second prepare err = %v, want RECEIPT_INVALID", err)

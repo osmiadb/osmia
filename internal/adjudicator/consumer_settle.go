@@ -362,7 +362,7 @@ func (s *consumerSettler) expireConsumer(op commitrequest.ConsumerExpire) kvstag
 		return s.core.walkConsumer(c)
 	}
 	s.comp.wantShardCounts(c)
-	s.core.cons.classify(sched, s.core.mono)
+	s.core.cons.classify(sched, s.core.monoCheck)
 	if !expiryHeld() {
 		if _, ab, ok := s.expireDeliveries(c, maxConsumerChanges).Unwrap(); !ok {
 			return ab.Into[struct{}]()

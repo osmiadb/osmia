@@ -6,8 +6,8 @@
 //
 // The package does not import streamkey, consumerkey, tablekey, bitmap, ring,
 // or cron. All target Stream or Queue checks, capacity enforcement, event
-// appending, pause status, and receiver fence status flow through
-// DeliverTarget.
+// appending flow through DeliverTarget. Pause status and receiver fence status
+// flow through HoldTarget, which DeliverTarget embeds.
 //
 // # Invariants
 //

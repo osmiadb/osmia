@@ -43,7 +43,7 @@ func WantAck(l *kvstage.Loads, op commitrequest.OutboxAck) {
 
 // HeldDelivery returns the outcomes of an OutboxDeliver held back by PAUSE
 // OUTBOX or a receiver fence so it commits no entry.
-func HeldDelivery(ops []commitrequest.StreamOp, target DeliverTarget) (outcomes []commitrequest.OutboxDeliverOutcome, held bool, err error) {
+func HeldDelivery(ops []commitrequest.StreamOp, target HoldTarget) (outcomes []commitrequest.OutboxDeliverOutcome, held bool, err error) {
 	if len(ops) != 1 {
 		return nil, false, nil
 	}

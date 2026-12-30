@@ -83,24 +83,35 @@ type scheduleStreamHooks struct {
 	lastEmit     func() commitrequest.AssignedEmit
 }
 
-var _ outboxstage.DeliverTarget = (*streamOutboxTarget)(nil)
+var (
+	_ outboxstage.HoldTarget    = (*streamHoldTarget)(nil)
+	_ outboxstage.DeliverTarget = (*streamOutboxTarget)(nil)
+)
+
+// streamHoldTarget adapts the pause and receiver-fence policy of a run to
+// outboxstage.HoldTarget without carrying delivery callbacks.
+//
+//exhaustruct:enforce
+type streamHoldTarget struct {
+	outboxPaused     func() bool
+	backgroundPaused func() bool
+	receiverFenced   func(dst keyspace.Tenant) bool
+}
+
+func (t *streamHoldTarget) OutboxPaused() bool     { return t.outboxPaused() }
+func (t *streamHoldTarget) BackgroundPaused() bool { return t.backgroundPaused() }
+func (t *streamHoldTarget) ReceiverFenced(dst keyspace.Tenant) bool {
+	return t.receiverFenced(dst)
+}
 
 // streamOutboxTarget adapts Stream/Queue capacity and append operations to
 // outboxstage.DeliverTarget with the pause and fence policy of the run.
 //
 //exhaustruct:enforce
 type streamOutboxTarget struct {
-	outboxPaused     func() bool
-	backgroundPaused func() bool
-	receiverFenced   func(dst keyspace.Tenant) bool
-	checkCapacity    func(id logentry.StreamID, queue bool, tn keyspace.Tenant, check outboxstage.TargetCheck) kvstage.Step[outboxstage.TargetRoom]
-	appendDelivered  func(id logentry.StreamID, queue bool, tn keyspace.Tenant, item outboxstage.DeliveredEvent) kvstage.Step[struct{}]
-}
-
-func (t *streamOutboxTarget) OutboxPaused() bool     { return t.outboxPaused() }
-func (t *streamOutboxTarget) BackgroundPaused() bool { return t.backgroundPaused() }
-func (t *streamOutboxTarget) ReceiverFenced(dst keyspace.Tenant) bool {
-	return t.receiverFenced(dst)
+	streamHoldTarget
+	checkCapacity   func(id logentry.StreamID, queue bool, tn keyspace.Tenant, check outboxstage.TargetCheck) kvstage.Step[outboxstage.TargetRoom]
+	appendDelivered func(id logentry.StreamID, queue bool, tn keyspace.Tenant, item outboxstage.DeliveredEvent) kvstage.Step[struct{}]
 }
 
 func (*streamOutboxTarget) WantTarget(loads *kvstage.Loads, id logentry.StreamID, tn keyspace.Tenant) {
@@ -462,12 +473,10 @@ func (c *streamCache) heldDelivery(ops []commitrequest.StreamOp, loads *streamLo
 	if !ok {
 		return nil, false, true, nil
 	}
-	outcomes, held, err = outboxstage.HeldDelivery(ops, &streamOutboxTarget{
+	outcomes, held, err = outboxstage.HeldDelivery(ops, &streamHoldTarget{
 		outboxPaused:     set.OutboxPaused,
 		backgroundPaused: set.BackgroundPaused,
 		receiverFenced:   c.cons.fenced,
-		checkCapacity:    nil,
-		appendDelivered:  nil,
 	})
 	return outcomes, held, false, err
 }

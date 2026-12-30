@@ -441,8 +441,22 @@
 // The LeaderClock returns the machine clock W as the date and a monotonic
 // stamp that grows across commits, restarts, and backward jumps of W. The
 // stamp orders entries, events, UUIDv7 values, and outbox hours; the date W
-// supplies NOW(), event times, TTL and schedule deadlines, and ages. When W
-// is wrong or steps back, the following limits apply:
+// supplies NOW(), event times, TTL and schedule deadlines, and ages.
+//
+// For ack_wait, each entry pairs its wall-clock date W with two readings of
+// the monotonic clock M taken immediately before and after reading W:
+// monoCheck and monoStart. Letting M(W) be the instant of M when W is read,
+// the call order keeps monoCheck <= M(W) <= monoStart. A delivery records
+// DueAt (W_d + ack_wait) and starts its in-memory timer from monoStart_d. An
+// expiry check compares that timer against monoCheck_e. When the timer expires
+// (monoCheck_e >= monoStart_d + ack_wait), the bounds M(W_d) <= monoStart_d
+// and monoCheck_e <= M(W_e) ensure M(W_e) - M(W_d) >= ack_wait. This holds
+// even if execution pauses between readings. Absent a backward jump of W, W_e
+// does not reach DueAt before the timer expires. Both readings always stay
+// paired with the same entry's W. A retry or promotion step that reads a new W
+// takes a new pair.
+//
+// When W is wrong or steps back, the following limits apply:
 //
 //   - While W is ahead, waiting events become due early, and each schedule
 //     ticks at once for its latest planned time and then at each planned time

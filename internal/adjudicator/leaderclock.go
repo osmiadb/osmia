@@ -43,11 +43,6 @@ func NewLeaderClock(base clock.Clock, floor opt.Val[ids.Stamp]) *LeaderClock {
 	return &LeaderClock{base: base, last: floor, ids: v7}
 }
 
-// peekDate returns W in whole microseconds without moving last.
-func (l *LeaderClock) peekDate() ids.EpochMicros {
-	return l.base.WallNow().EpochMicros()
-}
-
 // StampNow returns the later of W and the last stamp, moving last up to W
 // without taking a stamp.
 func (l *LeaderClock) StampNow() ids.Stamp {
@@ -73,17 +68,17 @@ func (l *LeaderClock) Now() ids.EpochMicros {
 // MonoNow returns the monotonic reading of the clock under the LeaderClock.
 func (l *LeaderClock) MonoNow() clock.Mono { return l.base.MonoNow() }
 
-// entryTime binds one entry's stamp and wall-clock date W to monotonic
-// readings bracketed around the read of W:
+// entryTime binds one entry's stamp and wall-clock date W to two readings of
+// the monotonic clock M taken immediately before and after reading W. Letting
+// M(W) be the instant of M when W is read, the call order keeps:
 //
-//	monoCheck <= W <= monoStart
+//	monoCheck <= M(W) <= monoStart
 //
-// Comparing delivery deadlines against monoCheck prevents an expiry decision
-// from ending a delivery before the entry's date W reaches its deadline
-// (absent a backward jump of W). Starting delivery timers from monoStart
-// prevents a delivery's monotonic deadline from expiring before its persisted
-// DueAt (date + ack_wait), even if execution pauses between reading W and
-// reading Mono.
+// Comparing delivery deadlines against monoCheck keeps an expiry decision from
+// ending a delivery before M(W_e) - M(W_d) >= ack_wait, and therefore before
+// W reaches DueAt absent a backward jump of W. Starting delivery timers from
+// monoStart keeps M(W_d) <= monoStart_d even if execution pauses between
+// reading W and reading M. Both readings stay paired with the same entry's W.
 type entryTime struct {
 	stamp     ids.Stamp
 	date      ids.EpochMicros
@@ -93,8 +88,9 @@ type entryTime struct {
 
 // nextTime returns the stamp and wall-clock date W from Next together with
 // monotonic readings sampled immediately before and after Next. MonoNow runs
-// outside mu to keep LeaderClock contention bounded while preserving the
-// call-order guarantee monoCheck <= W <= monoStart.
+// outside mu to keep LeaderClock contention bounded while preserving
+// monoCheck <= M(W) <= monoStart, where M(W) is the instant of M when W is
+// read.
 func (l *LeaderClock) nextTime(cause opt.Val[ids.Stamp]) entryTime {
 	monoCheck := l.base.MonoNow()
 	stamp, date := l.Next(cause)

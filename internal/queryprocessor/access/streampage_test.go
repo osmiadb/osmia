@@ -665,10 +665,14 @@ func TestScanStreamPageReverseBoundaryRecordsClippedTail(t *testing.T) {
 		}
 		return k
 	}
-	newSnap := func() *countingStreamTxn {
+	newSnap := func(omit opt.Val[ids.StreamSeq]) *countingStreamTxn {
+		skipSeq, hasOmit := omit.Get()
 		tx := newCountingStreamTxn()
 		for i := range 6 {
 			seq := ids.StreamSeq(i + 1)
+			if hasOmit && seq == skipSeq {
+				continue
+			}
 			at := ids.EpochMicros((i + 1) * 100)
 			tx.addBySeq(t, kt, seq, ids.Stamp(at), at, true)
 		}
@@ -686,14 +690,14 @@ func TestScanStreamPageReverseBoundaryRecordsClippedTail(t *testing.T) {
 
 	cases := []struct {
 		name         string
+		omitSeq      opt.Val[ids.StreamSeq]
 		seqRng       StreamRange
 		timeRng      StreamRange
 		opts         StreamPageOptions
 		pageSize     int
 		wantRows     []uint64
-		wantSeqRange [2][]byte
+		wantSeqRange opt.Val[[2][]byte]
 		wantEmitted  bool
-		skipSeqCheck bool
 	}{
 		{
 			name:         "exclusive boundary past time upper full scan",
@@ -702,7 +706,7 @@ func TestScanStreamPageReverseBoundaryRecordsClippedTail(t *testing.T) {
 			opts:         StreamPageOptions{Reverse: true, Boundary: opt.Some(StreamBoundary{Seq: 8})},
 			pageSize:     10,
 			wantRows:     []uint64{3, 2},
-			wantSeqRange: [2][]byte{seqKey(2), seqKey(8)},
+			wantSeqRange: opt.Some([2][]byte{seqKey(2), seqKey(8)}),
 		},
 		{
 			name:         "exclusive boundary past time upper partial lookahead",
@@ -711,7 +715,7 @@ func TestScanStreamPageReverseBoundaryRecordsClippedTail(t *testing.T) {
 			opts:         StreamPageOptions{Reverse: true, Boundary: opt.Some(StreamBoundary{Seq: 8})},
 			pageSize:     1,
 			wantRows:     []uint64{3},
-			wantSeqRange: [2][]byte{seqKey(2), seqKey(8)},
+			wantSeqRange: opt.Some([2][]byte{seqKey(2), seqKey(8)}),
 		},
 		{
 			name:         "exclusive boundary past time upper byte cutoff",
@@ -720,7 +724,7 @@ func TestScanStreamPageReverseBoundaryRecordsClippedTail(t *testing.T) {
 			opts:         StreamPageOptions{Reverse: true, Boundary: opt.Some(StreamBoundary{Seq: 8}), ScanLimit: mustBytesLimit(t, 64)},
 			pageSize:     10,
 			wantRows:     []uint64{3},
-			wantSeqRange: [2][]byte{seqKey(3), seqKey(8)},
+			wantSeqRange: opt.Some([2][]byte{seqKey(3), seqKey(8)}),
 		},
 		{
 			name:         "inclusive boundary at time upper clips boundary seq",
@@ -729,7 +733,7 @@ func TestScanStreamPageReverseBoundaryRecordsClippedTail(t *testing.T) {
 			opts:         StreamPageOptions{Reverse: true, Boundary: opt.Some(StreamBoundary{Seq: 4, Inclusive: true})},
 			pageSize:     10,
 			wantRows:     []uint64{3, 2},
-			wantSeqRange: [2][]byte{seqKey(2), seqKey(5)},
+			wantSeqRange: opt.Some([2][]byte{seqKey(2), seqKey(5)}),
 		},
 		{
 			name:         "inclusive MaxUint64 boundary extends to tenant span end",
@@ -738,7 +742,7 @@ func TestScanStreamPageReverseBoundaryRecordsClippedTail(t *testing.T) {
 			opts:         StreamPageOptions{Reverse: true, Boundary: opt.Some(StreamBoundary{Seq: math.MaxUint64, Inclusive: true})},
 			pageSize:     10,
 			wantRows:     []uint64{3, 2},
-			wantSeqRange: [2][]byte{seqKey(2), wholeSeq.End},
+			wantSeqRange: opt.Some([2][]byte{seqKey(2), wholeSeq.End}),
 		},
 		{
 			name:         "caller SeqUpper clamps clipped tail",
@@ -747,26 +751,35 @@ func TestScanStreamPageReverseBoundaryRecordsClippedTail(t *testing.T) {
 			opts:         StreamPageOptions{Reverse: true, Boundary: opt.Some(StreamBoundary{Seq: 9})},
 			pageSize:     10,
 			wantRows:     []uint64{3, 2},
-			wantSeqRange: [2][]byte{seqKey(2), seqKey(6)},
+			wantSeqRange: opt.Some([2][]byte{seqKey(2), seqKey(6)}),
 		},
 		{
-			name:         "empty scan below time upper still records clipped tail",
-			seqRng:       StreamRange{Tenant: kt, SeqLower: opt.Some[ids.StreamSeq](3)},
-			timeRng:      StreamRange{Tenant: kt, Index: catalog.IndexEmittedAt, TimeUpper: opt.Some[ids.EpochMicros](300)},
-			opts:         StreamPageOptions{Reverse: true, Boundary: opt.Some(StreamBoundary{Seq: 8})},
-			pageSize:     10,
-			wantRows:     nil,
-			wantEmitted:  true,
-			skipSeqCheck: true,
+			name:        "empty scan below time upper records emitted_at",
+			seqRng:      StreamRange{Tenant: kt, SeqLower: opt.Some[ids.StreamSeq](3)},
+			timeRng:     StreamRange{Tenant: kt, Index: catalog.IndexEmittedAt, TimeUpper: opt.Some[ids.EpochMicros](300)},
+			opts:        StreamPageOptions{Reverse: true, Boundary: opt.Some(StreamBoundary{Seq: 8})},
+			pageSize:    10,
+			wantRows:    nil,
+			wantEmitted: true,
 		},
 		{
-			name:         "empty scan with non-inverted seq bounds merges clipped tail",
+			name:         "caller SeqLower with clipped tail",
 			seqRng:       StreamRange{Tenant: kt, SeqLower: opt.Some[ids.StreamSeq](3)},
 			timeRng:      StreamRange{Tenant: kt, Index: catalog.IndexEmittedAt, TimeUpper: opt.Some[ids.EpochMicros](400)},
 			opts:         StreamPageOptions{Reverse: true, Boundary: opt.Some(StreamBoundary{Seq: 8})},
 			pageSize:     10,
 			wantRows:     []uint64{3},
-			wantSeqRange: [2][]byte{seqKey(3), seqKey(8)},
+			wantSeqRange: opt.Some([2][]byte{seqKey(3), seqKey(8)}),
+		},
+		{
+			name:         "zero-entry non-empty span records clipped tail",
+			omitSeq:      opt.Some[ids.StreamSeq](3),
+			seqRng:       StreamRange{Tenant: kt, SeqLower: opt.Some[ids.StreamSeq](3)},
+			timeRng:      StreamRange{Tenant: kt, Index: catalog.IndexEmittedAt, TimeUpper: opt.Some[ids.EpochMicros](400)},
+			opts:         StreamPageOptions{Reverse: true, Boundary: opt.Some(StreamBoundary{Seq: 8})},
+			pageSize:     10,
+			wantRows:     nil,
+			wantSeqRange: opt.Some([2][]byte{seqKey(3), seqKey(8)}),
 		},
 		{
 			name:         "exclusive boundary equal to time upper clips nothing",
@@ -775,7 +788,7 @@ func TestScanStreamPageReverseBoundaryRecordsClippedTail(t *testing.T) {
 			opts:         StreamPageOptions{Reverse: true, Boundary: opt.Some(StreamBoundary{Seq: 4})},
 			pageSize:     10,
 			wantRows:     []uint64{3, 2},
-			wantSeqRange: [2][]byte{seqKey(2), seqKey(4)},
+			wantSeqRange: opt.Some([2][]byte{seqKey(2), seqKey(4)}),
 		},
 		{
 			name:         "time upper beyond all stamps clips nothing",
@@ -784,7 +797,7 @@ func TestScanStreamPageReverseBoundaryRecordsClippedTail(t *testing.T) {
 			opts:         StreamPageOptions{Reverse: true, Boundary: opt.Some(StreamBoundary{Seq: 8})},
 			pageSize:     10,
 			wantRows:     []uint64{6, 5, 4, 3, 2},
-			wantSeqRange: [2][]byte{seqKey(2), seqKey(8)},
+			wantSeqRange: opt.Some([2][]byte{seqKey(2), seqKey(8)}),
 		},
 		{
 			name:         "reverse first page without boundary keeps emitted_at range",
@@ -793,24 +806,23 @@ func TestScanStreamPageReverseBoundaryRecordsClippedTail(t *testing.T) {
 			opts:         StreamPageOptions{Reverse: true},
 			pageSize:     1,
 			wantRows:     []uint64{3},
-			wantSeqRange: [2][]byte{seqKey(2), seqKey(4)},
+			wantSeqRange: opt.Some([2][]byte{seqKey(2), seqKey(4)}),
 			wantEmitted:  true,
 		},
 		{
-			name:         "empty scan between time lower and time upper records emitted_at",
-			seqRng:       StreamRange{Tenant: kt},
-			timeRng:      StreamRange{Tenant: kt, Index: catalog.IndexEmittedAt, TimeLower: opt.Some[ids.EpochMicros](420), TimeUpper: opt.Some[ids.EpochMicros](450)},
-			opts:         StreamPageOptions{Reverse: true, Boundary: opt.Some(StreamBoundary{Seq: 8})},
-			pageSize:     10,
-			wantRows:     nil,
-			wantEmitted:  true,
-			skipSeqCheck: true,
+			name:        "empty scan between time lower and time upper records emitted_at",
+			seqRng:      StreamRange{Tenant: kt},
+			timeRng:     StreamRange{Tenant: kt, Index: catalog.IndexEmittedAt, TimeLower: opt.Some[ids.EpochMicros](420), TimeUpper: opt.Some[ids.EpochMicros](450)},
+			opts:        StreamPageOptions{Reverse: true, Boundary: opt.Some(StreamBoundary{Seq: 8})},
+			pageSize:    10,
+			wantRows:    nil,
+			wantEmitted: true,
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tx := newSnap()
+			tx := newSnap(tc.omitSeq)
 			var got []uint64
 			_, err := ScanStreamPage(source.TransactionalEventScan(tx, tx), nil, pageStatement(t), s, tc.seqRng, tc.timeRng, tc.opts, func(values []types.Value, _ int) (PageAction, error) {
 				got = append(got, values[catalog.SeqColumn].AsUint64())
@@ -825,20 +837,23 @@ func TestScanStreamPageReverseBoundaryRecordsClippedTail(t *testing.T) {
 			if !slices.Equal(got, tc.wantRows) {
 				t.Fatalf("rows = %v, want %v", got, tc.wantRows)
 			}
-			if !tc.skipSeqCheck {
-				seqRanges := 0
-				matched := false
-				for _, r := range tx.recordedFull {
-					if bytes.HasPrefix(r[0], wholeSeq.Start) {
-						seqRanges++
-						if bytes.Equal(r[0], tc.wantSeqRange[0]) && bytes.Equal(r[1], tc.wantSeqRange[1]) {
-							matched = true
-						}
+			seqRanges := 0
+			matched := false
+			wantSeq, checkSeq := tc.wantSeqRange.Get()
+			for _, r := range tx.recordedFull {
+				if bytes.HasPrefix(r[0], wholeSeq.Start) {
+					seqRanges++
+					if checkSeq && bytes.Equal(r[0], wantSeq[0]) && bytes.Equal(r[1], wantSeq[1]) {
+						matched = true
 					}
 				}
-				if seqRanges != 1 || !matched {
-					t.Errorf("StreamBySeq ranges = %x (count=%d), want single range [%x %x]", tx.recordedFull, seqRanges, tc.wantSeqRange[0], tc.wantSeqRange[1])
+			}
+			if !checkSeq {
+				if seqRanges != 0 {
+					t.Errorf("StreamBySeq ranges = %x (count=%d), want none", tx.recordedFull, seqRanges)
 				}
+			} else if seqRanges != 1 || !matched {
+				t.Errorf("StreamBySeq ranges = %x (count=%d), want single range [%x %x]", tx.recordedFull, seqRanges, wantSeq[0], wantSeq[1])
 			}
 			gotEmitted := slices.ContainsFunc(tx.recordedFull, func(r [2][]byte) bool {
 				loWant, hiWant := emittedWhole.Start, emittedWhole.End
@@ -858,7 +873,7 @@ func TestScanStreamPageReverseBoundaryRecordsClippedTail(t *testing.T) {
 
 	// Verify exact conflict precision against a late event at seq 7 and the
 	// token event itself at seq 8 (exclusive boundary).
-	tx := newSnap()
+	tx := newSnap(opt.None[ids.StreamSeq]())
 	var got []uint64
 	_, err = ScanStreamPage(source.TransactionalEventScan(tx, tx), nil, pageStatement(t), s, StreamRange{Tenant: kt}, timeRng, StreamPageOptions{Reverse: true, Boundary: opt.Some(StreamBoundary{Seq: 8})}, func(values []types.Value, _ int) (PageAction, error) {
 		got = append(got, values[catalog.SeqColumn].AsUint64())
@@ -883,9 +898,12 @@ func TestScanStreamPageReverseBoundaryRecordsClippedTail(t *testing.T) {
 // TestScanStreamPageRecordedRangesMatchModel generates deterministic random
 // stream snapshots, page options, and concurrent mutations (late async
 // deliveries exceeding MaxEmitDelay, clock step-backs, scheduled promotions,
-// and deletions). Whenever a mutation changes the page result, at least one
-// recorded OCC read range must contain the mutation's StreamBySeq or
-// StreamByEmittedAt key.
+// and deletions). When neither snapshot hits a byte-limit cutoff, any change
+// to the returned page or HasMore must be covered by a recorded OCC read range
+// containing the mutation's StreamBySeq or StreamByEmittedAt key. When either
+// snapshot hits CutOff, any change to the matching visible events within the
+// first page's extent (through beforeRes.LastScannedRow in scan order when
+// beforeRes.HasMore, or the full matching range otherwise) must be covered.
 func TestScanStreamPageRecordedRangesMatchModel(t *testing.T) {
 	kt := keyspace.ForTenant(typestest.TenantTypeID, "prop")
 	s := testRef()
@@ -1011,6 +1029,73 @@ func TestScanStreamPageRecordedRangesMatchModel(t *testing.T) {
 
 		baseTx := buildTxn(events)
 		before, beforeRes := runPage(baseTx, seqRng, timeRng, opts, pageSize)
+		baseRecorded := slices.Clone(baseTx.recordedFull)
+		matchingWithinExtent := func(evts []modelEvent) []ids.StreamSeq {
+			if lo, hasLo := timeRng.TimeLower.Get(); hasLo {
+				if hi, hasHi := timeRng.TimeUpper.Get(); hasHi && lo >= hi {
+					return nil
+				}
+			}
+			effLower, effUpper := seqRng.SeqLower, seqRng.SeqUpper
+			if bnd, has := opts.Boundary.Get(); has {
+				b := bnd.Seq
+				switch {
+				case !opts.Reverse && bnd.Inclusive:
+					if prev, ok := effLower.Get(); !ok || b > prev {
+						effLower = opt.Some(b)
+					}
+				case !opts.Reverse && b == math.MaxUint64:
+					return nil
+				case !opts.Reverse:
+					if prev, ok := effLower.Get(); !ok || b+1 > prev {
+						effLower = opt.Some(b + 1)
+					}
+				case !bnd.Inclusive:
+					if prev, ok := effUpper.Get(); !ok || b < prev {
+						effUpper = opt.Some(b)
+					}
+				case b != math.MaxUint64:
+					if prev, ok := effUpper.Get(); !ok || b+1 < prev {
+						effUpper = opt.Some(b + 1)
+					}
+				}
+			}
+			var lastSeq opt.Val[ids.StreamSeq]
+			if beforeRes.HasMore {
+				if len(beforeRes.LastScannedRow) == 0 {
+					t.Fatalf("trial %d: HasMore with empty LastScannedRow (before=%v res=%+v)", trial, before, beforeRes)
+				}
+				lastSeq = opt.Some(ids.StreamSeq(beforeRes.LastScannedRow[catalog.SeqColumn].AsUint64()))
+			}
+			var seqs []ids.StreamSeq
+			for _, ev := range evts {
+				if !ev.visible {
+					continue
+				}
+				if lo, has := timeRng.TimeLower.Get(); has && ev.emittedAt < lo {
+					continue
+				}
+				if hi, has := timeRng.TimeUpper.Get(); has && ev.emittedAt >= hi {
+					continue
+				}
+				if lo, has := effLower.Get(); has && ev.seq < lo {
+					continue
+				}
+				if hi, has := effUpper.Get(); has && ev.seq >= hi {
+					continue
+				}
+				if last, has := lastSeq.Get(); has {
+					if !opts.Reverse && ev.seq > last {
+						continue
+					}
+					if opts.Reverse && ev.seq < last {
+						continue
+					}
+				}
+				seqs = append(seqs, ev.seq)
+			}
+			return seqs
+		}
 
 		// Build mutations covering late async delivery, clock step-back,
 		// scheduled event promotion, visible event deletion, and a newer-token
@@ -1044,34 +1129,13 @@ func TestScanStreamPageRecordedRangesMatchModel(t *testing.T) {
 		for _, m := range muts {
 			afterTx := buildTxn(m.next)
 			after, afterRes := runPage(afterTx, seqRng, timeRng, opts, pageSize)
-			// When a byte-limit cutoff triggers on either snapshot, a mutation
-			// that only grows MaxEmitDelay with an out-of-window event can
-			// shift where the cutoff lands on skipped keys without changing
-			// the sequence of matching rows. Compare the full page walk in
-			// that case, and compare the single page + lookahead otherwise.
+			// When a byte-limit cutoff triggers on either snapshot, compare
+			// matching visible events within the extent the first page covered
+			// (without re-running the page on baseTx, which would mutate its
+			// recorded ranges). Compare the single page and HasMore otherwise.
 			var changed bool
 			if beforeRes.CutOff || afterRes.CutOff {
-				walk := func(tx *countingStreamTxn) []uint64 {
-					var all []uint64
-					curOpts := opts
-					for range 32 {
-						rows, res := runPage(tx, seqRng, timeRng, curOpts, pageSize)
-						all = append(all, rows...)
-						if !res.HasMore {
-							return all
-						}
-						if len(rows) > 0 && !res.CutOff {
-							curOpts.Boundary = opt.Some(StreamBoundary{Seq: ids.StreamSeq(rows[len(rows)-1])})
-						} else if len(res.LastScannedRow) > 0 {
-							curOpts.Boundary = opt.Some(StreamBoundary{Seq: ids.StreamSeq(res.LastScannedRow[catalog.SeqColumn].AsUint64())})
-						} else {
-							return all
-						}
-					}
-					t.Fatalf("trial %d mut %s: page walk did not terminate", trial, m.name)
-					return nil
-				}
-				changed = !slices.Equal(walk(baseTx), walk(afterTx))
+				changed = !slices.Equal(matchingWithinExtent(events), matchingWithinExtent(m.next))
 			} else {
 				changed = !slices.Equal(before, after) || beforeRes.HasMore != afterRes.HasMore
 			}
@@ -1088,14 +1152,14 @@ func TestScanStreamPageRecordedRangesMatchModel(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if keyInRecorded(baseTx.recordedFull, bySeq) || keyInRecorded(baseTx.recordedFull, byEmitted) {
+				if keyInRecorded(baseRecorded, bySeq) || keyInRecorded(baseRecorded, byEmitted) {
 					hit = true
 					break
 				}
 			}
 			if !hit {
 				t.Fatalf("trial %d mut %s: page changed %v -> %v (res %+v -> %+v) without OCC conflict (seqRng=%+v timeRng=%+v opts=%+v pageSize=%d targets=%+v events=%+v ranges=%x)",
-					trial, m.name, before, after, beforeRes, afterRes, seqRng, timeRng, opts, pageSize, m.targets, events, baseTx.recordedFull)
+					trial, m.name, before, after, beforeRes, afterRes, seqRng, timeRng, opts, pageSize, m.targets, events, baseRecorded)
 			}
 		}
 	}

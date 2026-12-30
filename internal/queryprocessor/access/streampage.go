@@ -340,8 +340,9 @@ func scanEventPage(tx source.EventScanSource, acct *account.Statement, src catal
 	return scanEventPageRecorded(tx, acct, src, lower, upper, opts, opt.None[[]byte](), er, fn)
 }
 
-// scanEventPageRecorded reads a page like scanEventPage, extending the
-// recorded upper end to recordUpper when it is set and lies past upper.
+// scanEventPageRecorded reads a page like scanEventPage. For reverse scans,
+// it extends the recorded upper end to recordUpper when set and past upper;
+// recordUpper is ignored for forward scans.
 func scanEventPageRecorded(tx source.EventScanSource, acct *account.Statement, src catalog.ReadSource, lower, upper []byte, opts StreamPageOptions, recordUpper opt.Val[[]byte], er eventReader, fn func(values []types.Value, size int) (PageAction, error)) (PageScanResult, PageAction, error) {
 	limitBytes, hasLimit := opts.ScanLimit.resolve().Get()
 	var (
@@ -405,7 +406,7 @@ func scanEventPageRecorded(tx source.EventScanSource, acct *account.Statement, s
 	if err != nil {
 		return res, mode, err
 	}
-	if end, has := recordUpper.Get(); has && bytes.Compare(end, upper) > 0 {
+	if end, has := recordUpper.Get(); opts.Reverse && has && bytes.Compare(end, upper) > 0 {
 		recLower := lower
 		if stopped {
 			if l, _, ok := cs.StoppedBounds(); ok {

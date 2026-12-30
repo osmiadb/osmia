@@ -538,7 +538,7 @@ func TestVirtualClockTimeoutAndImmediateCloseCancel(t *testing.T) {
 	}
 }
 
-func TestBackwardClockStepClampsNextRefreshAndCooldown(t *testing.T) {
+func TestBackwardWallClockStepKeepsNextRefreshAndCooldownOnElapsed(t *testing.T) {
 	vclk := clock.NewVirtual(clock.Real{})
 	vclk.Freeze()
 	// Wrap Virtual so we can step time backward explicitly.
@@ -592,7 +592,7 @@ func TestBackwardClockStepClampsNextRefreshAndCooldown(t *testing.T) {
 		t.Fatalf("nextRefreshAt after backward jump = (%v, %v), want <= %v", due, hasDue, maxWant)
 	}
 	if reqs.Load() != 1 {
-		t.Fatalf("clamping wake unexpectedly issued HTTP request: %d", reqs.Load())
+		t.Fatalf("wake after backward wall-clock jump unexpectedly issued HTTP request: %d", reqs.Load())
 	}
 	// Cooldown uses executor elapsed time, so a backward wall-clock jump neither
 	// wedges nor bypasses FailureCooldown: LookupKeys fast-fails until FailureCooldown passes.

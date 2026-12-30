@@ -154,16 +154,10 @@ func (r *Registry) Start(ex *background.Executor, stopOnFailure func(error)) {
 		return background.Next{}, nil
 	}, stopOnFailure)
 	r.task = task
-	var (
-		hasNext bool
-		nextAt  time.Time
-	)
-	if top, ok := r.expiries.Peek(); ok {
-		nextAt, hasNext = top.expiresAt.Get()
-	}
+	_, hasNext := r.expiries.Peek()
 	r.mu.Unlock()
 	if hasNext {
-		task.ScheduleAfter(min(nextAt.Sub(r.clk.Now()), maxExpiryWait))
+		task.Wake()
 	}
 }
 

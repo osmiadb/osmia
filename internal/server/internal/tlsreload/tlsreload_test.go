@@ -13,10 +13,12 @@ import (
 	"math/big"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/logging"
@@ -205,11 +207,21 @@ func TestReloadSkipsUnchangedLogsTransitionsAndRunsPeriodically(t *testing.T) {
 	})
 }
 
+type wallJumpClock struct {
+	*clock.Virtual
+	wallOffset atomic.Int64
+}
+
+func (c *wallJumpClock) Now() time.Time {
+	return c.Virtual.Now().Add(time.Duration(c.wallOffset.Load()))
+}
+
 func TestPeriodicReloadRunsTwiceAfterBackwardWallJump(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fsys := vfs.NewMem()
 		v := clock.NewVirtual(clock.Real{})
 		v.Freeze()
+		clk := &wallJumpClock{Virtual: v}
 		base := v.Now().UTC().Truncate(time.Second)
 		certA, keyA := generateCertPair(t, "a", base.Add(24*time.Hour))
 		writeFile(t, fsys, "cert.pem", certA)
@@ -219,7 +231,12 @@ func TestPeriodicReloadRunsTwiceAfterBackwardWallJump(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ex := backgroundtest.New(t, v)
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Errorf("Close executor: %v", err)
+			}
+		})
 		r.Start(ex, func(err error) { t.Errorf("unexpected reload task failure: %v", err) })
 		defer func() {
 			if cerr := r.Close(); cerr != nil {
@@ -227,9 +244,24 @@ func TestPeriodicReloadRunsTwiceAfterBackwardWallJump(t *testing.T) {
 			}
 		}()
 
-		ran := backgroundtest.RunFor(t, ex, v, 2*ReloadInterval)
-		if got := ran[taskName]; got != 2 {
-			t.Fatalf("reload ran %d times in 2 intervals, want 2", got)
+		clk.wallOffset.Store(-int64(time.Hour))
+		if _, err := v.Advance(ReloadInterval - time.Nanosecond); err != nil {
+			t.Fatal(err)
+		}
+		if ran := ex.RunUntilQuiet()[taskName]; ran != 0 {
+			t.Fatalf("reload ran %d times before ReloadInterval with -1h wall jump, want 0", ran)
+		}
+		if _, err := v.Advance(time.Nanosecond); err != nil {
+			t.Fatal(err)
+		}
+		if ran := ex.RunUntilQuiet()[taskName]; ran != 1 {
+			t.Fatalf("reload ran %d times at ReloadInterval with -1h wall jump, want 1", ran)
+		}
+		if _, err := v.Advance(ReloadInterval); err != nil {
+			t.Fatal(err)
+		}
+		if ran := ex.RunUntilQuiet()[taskName]; ran != 1 {
+			t.Fatalf("reload ran %d times at second ReloadInterval with -1h wall jump, want 1", ran)
 		}
 	})
 }

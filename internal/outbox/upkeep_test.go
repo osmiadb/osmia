@@ -183,3 +183,141 @@ func TestRetryBackoffIgnoresBackwardWallJump(t *testing.T) {
 		}
 	})
 }
+
+func newHourRefEngine(t *testing.T, base time.Time, onSweep func() error) (*Engine, *background.Executor, *clock.Virtual, *fakeLeader) {
+	t.Helper()
+	v := clock.NewVirtual(clock.Real{})
+	v.Freeze()
+	clk := &wallJumpClock{Virtual: v}
+	clk.offset.Store(int64(base.Sub(v.Now())))
+	hour, ok := outboxkey.OutboxHour(ids.StampOf(clk.Now()))
+	if !ok {
+		t.Fatal("failed to compute outbox hour")
+	}
+	kv := newFakeKV()
+	kv.put(outboxkey.OutboxHourRefKey(hour), outboxkey.EncodeOutboxCount(1))
+	leader := &fakeLeader{time: clk.Now()}
+	sh := &fakeShard{id: "shard_1", kv: kv, leader: leader}
+
+	ex := background.New(background.Options{Clock: clk, Stepped: true})
+	t.Cleanup(func() {
+		if err := ex.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	e := New(Config{
+		Transport: &fakeTransport{
+			deliverFn: func(context.Context, Send) (Receipt, error) { return Receipt{}, nil },
+			retireFn:  func(context.Context, keyspace.Tenant, [][16]byte, opt.Val[ids.Stamp]) error { return nil },
+			shardFn:   func(keyspace.Tenant) (ids.ShardID, error) { return sh.id, nil },
+		},
+		Committer: &fakeCommitter{
+			outboxFn: func(_ context.Context, _ ids.ShardID, op commitrequest.StreamOp, _ opt.Val[ids.Stamp]) (commitrequest.Answer, error) {
+				if _, isSweep := op.(commitrequest.OutboxSweep); isSweep {
+					if err := onSweep(); err != nil {
+						return commitrequest.Answer{}, err
+					}
+				}
+				return commitrequest.Answer{Kind: commitrequest.Committed}, nil
+			},
+			dropFn: func(context.Context, ids.ShardID, commitrequest.StreamOp, CommitPolicy) (commitrequest.Answer, error) {
+				return commitrequest.Answer{Kind: commitrequest.Committed}, nil
+			},
+		},
+		Placement: &fakePlacement{
+			m:     shardmap.Map{Epoch: 1},
+			mapFn: func(shardmap.Map, keyspace.Tenant) (ids.ShardID, error) { return sh.id, nil },
+		},
+		Shards:        []Shard{sh},
+		Executor:      ex,
+		Clock:         clk,
+		StopOnFailure: func(err error) { t.Errorf("unexpected outbox failure: %v", err) },
+	})
+	e.Register()
+	t.Cleanup(func() {
+		if err := e.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return e, ex, v, leader
+}
+
+func TestUpkeepSweepsAtExactHourBoundary(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const rem = 10 * time.Second
+		nextHour := time.Date(2030, 5, 1, 11, 0, 0, 0, time.UTC)
+		base := nextHour.Add(-rem)
+		var sweeps atomic.Int64
+		e, ex, v, leader := newHourRefEngine(t, base, func() error {
+			sweeps.Add(1)
+			return nil
+		})
+		e.WakeUpkeep()
+		ex.RunUntilQuiet()
+		if got := sweeps.Load(); got != 1 {
+			t.Fatalf("initial sweeps = %d, want 1", got)
+		}
+
+		if _, err := v.Advance(rem - time.Nanosecond); err != nil {
+			t.Fatal(err)
+		}
+		leader.mu.Lock()
+		leader.time = nextHour.Add(-time.Nanosecond)
+		leader.mu.Unlock()
+		ex.RunUntilQuiet()
+		if got := sweeps.Load(); got != 1 {
+			t.Fatalf("sweeps at 1ns before hour boundary = %d, want 1", got)
+		}
+
+		if _, err := v.Advance(time.Nanosecond); err != nil {
+			t.Fatal(err)
+		}
+		leader.mu.Lock()
+		leader.time = nextHour
+		leader.mu.Unlock()
+		ex.RunUntilQuiet()
+		if got := sweeps.Load(); got != 2 {
+			t.Fatalf("sweeps at hour boundary = %d, want 2", got)
+		}
+	})
+}
+
+func TestUpkeepRetryCapsWaitAtHourBoundary(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const rem = RetryMax / 2
+		nextHour := time.Date(2030, 5, 1, 11, 0, 0, 0, time.UTC)
+		base := nextHour.Add(-rem)
+		var sweeps atomic.Int64
+		e, ex, v, leader := newHourRefEngine(t, base, func() error {
+			sweeps.Add(1)
+			return dberr.New(reasons.LeaderUnavailable, "unavailable")
+		})
+		e.WakeUpkeep()
+		ex.RunUntilQuiet()
+		if got := sweeps.Load(); got != 1 {
+			t.Fatalf("initial failed sweeps = %d, want 1", got)
+		}
+
+		if _, err := v.Advance(rem - time.Nanosecond); err != nil {
+			t.Fatal(err)
+		}
+		leader.mu.Lock()
+		leader.time = nextHour.Add(-time.Nanosecond)
+		leader.mu.Unlock()
+		ex.RunUntilQuiet()
+		if got := sweeps.Load(); got != 1 {
+			t.Fatalf("sweeps at 1ns before hour boundary during retry = %d, want 1", got)
+		}
+
+		if _, err := v.Advance(time.Nanosecond); err != nil {
+			t.Fatal(err)
+		}
+		leader.mu.Lock()
+		leader.time = nextHour
+		leader.mu.Unlock()
+		ex.RunUntilQuiet()
+		if got := sweeps.Load(); got != 2 {
+			t.Fatalf("sweeps at hour boundary during retry = %d, want 2", got)
+		}
+	})
+}

@@ -2146,26 +2146,43 @@ func TestPeriodicFlushAndPurgeGuardIgnoreBackwardWallJump(t *testing.T) {
 	}
 
 	t.Run("purge_guard_ttl_uses_mono", func(t *testing.T) {
-		v := clock.NewVirtual(clock.Real{})
-		v.Freeze()
-		wclk := &wallJumpClock{Virtual: v}
-		ex := background.New(background.Options{Clock: wclk, Stepped: true})
-		t.Cleanup(func() {
-			if err := ex.Close(); err != nil {
-				t.Error(err)
-			}
-		})
+		ts := newTestShardWithOptions(t, ids.ShardID("shard_1"), testBase, true, false)
+		wclk := &wallJumpClock{Virtual: ts.clk}
+		ts.coord.clk = wclk
+		ts.coord.shards[ts.id].clk = wclk
+		ts.coord.shards[ts.id].tenant.clk = wclk
+		ts.coord.OnBecameLeader(ts.id)
+		ts.coord.StartShard(ts.id)
+		t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
+
 		tn := keyspace.ForTenant(1, "purged")
-		term := tenantLeaderTerm{purgedAt: map[keyspace.Tenant]purgeRecord{}}
-		term.recordPurgeLocked(tn, 10, ex.Elapsed())
-		// Step wall clock back 1h; advancing M past purgeGuardTTL must still prune.
-		wclk.offset.Store(-int64(time.Hour))
-		if _, err := v.Advance(purgeGuardTTL + time.Second); err != nil {
+		// Shift W ahead before committing PURGE and back afterward so both
+		// single-site W misuse in preApplyEntry and dual W misuse across
+		// preApplyEntry and flush fail to expire the guard on M.
+		wclk.offset.Store(int64(time.Hour))
+		testPurgeSpanCommit(t, ts, ts.adj, tn)
+		st := ts.coord.shards[ts.id].tenant
+		st.mu.Lock()
+		tm, ok := st.term.Get()
+		_, present := tm.purgedAt[tn]
+		st.mu.Unlock()
+		if !ok || !present {
+			t.Fatalf("expected purge guard for %v after PreApplyEntry (hasTerm=%v, present=%v)", tn, ok, present)
+		}
+
+		// Step wall clock back 1h; advancing M past purgeGuardTTL and running
+		// the flush task must clear the purge guard.
+		wclk.offset.Store(0)
+		if _, err := ts.clk.Advance(purgeGuardTTL + time.Second); err != nil {
 			t.Fatal(err)
 		}
-		term.prunePurgedLocked(ex.Elapsed())
-		if _, ok := term.purgedAt[tn]; ok {
-			t.Fatal("purge guard stayed after purgeGuardTTL on M following -1h wall jump")
+		ts.ex.RunUntilQuiet()
+		st.mu.Lock()
+		tm, ok = st.term.Get()
+		_, present = tm.purgedAt[tn]
+		st.mu.Unlock()
+		if !ok || present {
+			t.Fatalf("purge guard stayed after purgeGuardTTL on M following -1h wall jump (hasTerm=%v, present=%v)", ok, present)
 		}
 	})
 }

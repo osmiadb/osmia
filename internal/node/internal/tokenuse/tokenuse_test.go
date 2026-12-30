@@ -32,7 +32,7 @@ func TestTrackerPersistencePruningAndCadence(t *testing.T) {
 	start := clk.Now().UTC().Truncate(time.Microsecond)
 	ex := background.New(background.Options{Clock: clk, Stepped: true})
 
-	tr, err := Open(fsys, dir, clk, false)
+	tr, err := Open(fsys, dir, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +61,7 @@ func TestTrackerPersistencePruningAndCadence(t *testing.T) {
 	}
 
 	// Re-open from disk and confirm timestamps survive.
-	tr2, err := Open(fsys, dir, clk, false)
+	tr2, err := Open(fsys, dir, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +77,7 @@ func TestTrackerPersistencePruningAndCadence(t *testing.T) {
 	if err := tr2.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	tr3, err := Open(fsys, dir, clk, false)
+	tr3, err := Open(fsys, dir, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,8 +89,7 @@ func TestTrackerPersistencePruningAndCadence(t *testing.T) {
 	}
 
 	// Memory-only mode never writes to disk.
-	memClk := clock.NewVirtual(clock.Real{})
-	memTr, err := Open(nil, "", memClk, true)
+	memTr, err := Open(nil, "", true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +111,7 @@ func TestTrackerPruneMonotonicCatalogVersion(t *testing.T) {
 	clk := clock.NewVirtual(clock.Real{})
 	usedAt := clk.Now().UTC().Truncate(time.Microsecond)
 
-	tr, err := Open(fsys, dir, clk, false)
+	tr, err := Open(fsys, dir, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +124,7 @@ func TestTrackerPruneMonotonicCatalogVersion(t *testing.T) {
 	}
 
 	// Reopen from disk; catalogVersion 5 must be restored.
-	tr2, err := Open(fsys, dir, clk, false)
+	tr2, err := Open(fsys, dir, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +165,7 @@ func TestTrackerPruneMonotonicCatalogVersion(t *testing.T) {
 	if err := tr2.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	tr3, err := Open(fsys, dir, clk, false)
+	tr3, err := Open(fsys, dir, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -235,7 +234,7 @@ func TestTrackerFlushWakePreventsLostSchedule(t *testing.T) {
 			start := clk.Now().UTC().Truncate(time.Microsecond)
 			ex := background.New(background.Options{Clock: clk, Stepped: true})
 
-			tr, err := Open(fsys, dir, clk, false)
+			tr, err := Open(fsys, dir, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -267,7 +266,7 @@ func TestTrackerFlushWakePreventsLostSchedule(t *testing.T) {
 			}
 
 			// The mutation must remain unpersisted until the next FlushInterval elapses.
-			mid, err := Open(fsys, dir, clk, false)
+			mid, err := Open(fsys, dir, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -286,7 +285,7 @@ func TestTrackerFlushWakePreventsLostSchedule(t *testing.T) {
 				t.Fatalf("background error after second flush: %v", bgErr)
 			}
 
-			reloaded, err := Open(fsys, dir, clk, false)
+			reloaded, err := Open(fsys, dir, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -317,7 +316,7 @@ func TestOpenReturnsDataCorruptedAndFlushReturnsWriteFailed(t *testing.T) {
 		t.Fatal(err)
 	}
 	clk := clock.NewVirtual(clock.Real{})
-	if _, err := Open(corrupt, dir, clk, false); !errors.Is(err, diskerr.ErrDataCorrupted) {
+	if _, err := Open(corrupt, dir, false); !errors.Is(err, diskerr.ErrDataCorrupted) {
 		t.Fatalf("corrupt Open error = %v, want diskerr.ErrDataCorrupted", err)
 	}
 
@@ -338,7 +337,7 @@ func TestOpenReturnsDataCorruptedAndFlushReturnsWriteFailed(t *testing.T) {
 	}
 	start := clk.Now().UTC().Truncate(time.Microsecond)
 	ex := background.New(background.Options{Clock: clk, Stepped: true})
-	tr, err := Open(hooked, dir, clk, false)
+	tr, err := Open(hooked, dir, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -359,7 +358,7 @@ func TestOpenReturnsDataCorruptedAndFlushReturnsWriteFailed(t *testing.T) {
 	if err := tr.Flush(); err != nil {
 		t.Fatalf("Flush after write error cleared: %v", err)
 	}
-	reloaded, err := Open(clean, dir, clk, false)
+	reloaded, err := Open(clean, dir, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -466,7 +465,7 @@ func TestPeriodicFlushIgnoresBackwardWallJump(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	tr, err := Open(fsys, dir, clk, false)
+	tr, err := Open(fsys, dir, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -486,7 +485,7 @@ func TestPeriodicFlushIgnoresBackwardWallJump(t *testing.T) {
 		t.Fatal(err)
 	}
 	ex.RunUntilQuiet()
-	loaded, err := Open(fsys, dir, clk, false)
+	loaded, err := Open(fsys, dir, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -500,11 +499,85 @@ func TestPeriodicFlushIgnoresBackwardWallJump(t *testing.T) {
 		t.Fatal(err)
 	}
 	ex.RunUntilQuiet()
-	loaded, err = Open(fsys, dir, clk, false)
+	loaded, err = Open(fsys, dir, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := loaded.LastUsed(2); !ok {
 		t.Fatal("second flush did not persist token 2 after -1h wall jump")
+	}
+}
+
+func TestPreStartFlushDoesNotSetStaleNextFlush(t *testing.T) {
+	fsys := vfs.NewMem()
+	dir := "/data"
+	if err := fsys.Mkdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	clk := clock.NewVirtual(clock.Real{})
+	clk.Freeze()
+	ex := background.New(background.Options{Clock: clk, Stepped: true})
+	t.Cleanup(func() {
+		if err := ex.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	tr, err := Open(fsys, dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t0 := clk.Now().UTC().Truncate(time.Microsecond)
+	tr.RecordTokenUse(1, t0)
+	if err := tr.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Advance past FlushInterval before Start so any stale nextFlush = FlushInterval
+	// stored by the pre-Start Flush would appear already due.
+	if _, err := clk.Advance(5 * time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	tr.Start(ex, func(err error) { t.Errorf("unexpected flush error: %v", err) })
+	t.Cleanup(func() {
+		if cerr := tr.Close(); cerr != nil {
+			t.Error(cerr)
+		}
+	})
+
+	tr.RecordTokenUse(2, t0.Add(5*time.Minute))
+	ex.RunUntilQuiet()
+	loaded, err := Open(fsys, dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := loaded.LastUsed(1); !ok {
+		t.Fatal("pre-Start Flush did not persist token 1")
+	}
+	if _, ok := loaded.LastUsed(2); ok {
+		t.Fatal("RecordTokenUse after Start flushed immediately due to stale pre-Start nextFlush")
+	}
+
+	if _, err := clk.Advance(FlushInterval - time.Nanosecond); err != nil {
+		t.Fatal(err)
+	}
+	ex.RunUntilQuiet()
+	loaded, err = Open(fsys, dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := loaded.LastUsed(2); ok {
+		t.Fatal("token 2 flushed before FlushInterval elapsed after Start")
+	}
+
+	if _, err := clk.Advance(time.Nanosecond); err != nil {
+		t.Fatal(err)
+	}
+	ex.RunUntilQuiet()
+	loaded, err = Open(fsys, dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := loaded.LastUsed(2); !ok {
+		t.Fatal("token 2 did not flush once FlushInterval elapsed after Start")
 	}
 }

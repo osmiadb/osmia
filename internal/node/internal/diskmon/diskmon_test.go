@@ -704,3 +704,111 @@ func TestStartWaitsForFirstPeriodAndIgnoresBackwardWallJump(t *testing.T) {
 		}
 	})
 }
+
+func TestWakeDebounceAndNoStarvation(t *testing.T) {
+	newMon := func(t *testing.T) (*Monitor, *background.Executor, *clock.Virtual, *atomic.Int64) {
+		t.Helper()
+		v := clock.NewVirtual(clock.Real{})
+		v.Freeze()
+		ex := background.New(background.Options{Clock: v, Stepped: true})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		var calls atomic.Int64
+		fsys := &vfstest.HookFS{
+			Base: vfs.NewMem(),
+			OnStatfs: func(vfs.FS, string) (vfs.DiskSpace, error) {
+				calls.Add(1)
+				return vfs.DiskSpace{Avail: 1 << 40, Total: 1 << 40}, nil
+			},
+		}
+		m := New(Config{
+			FS:            fsys,
+			Dir:           "data",
+			InMemory:      false,
+			Clock:         v,
+			Logger:        nil,
+			StopOnFailure: func(err error) { t.Errorf("unexpected stop: %v", err) },
+			KVStores:      nil,
+			RefStepMax:    func() int64 { return 0 },
+			DataShards:    nil,
+		})
+		m.Start(ex)
+		t.Cleanup(func() {
+			if err := m.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		return m, ex, v, &calls
+	}
+
+	t.Run("two_wakes_same_instant_refresh_once", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			m, ex, _, calls := newMon(t)
+			m.Wake()
+			m.Wake()
+			ex.RunUntilQuiet()
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("Statfs called %d times after two wakes at the same instant, want 1", got)
+			}
+		})
+	})
+
+	t.Run("continuous_wakes_do_not_starve", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			m, ex, v, calls := newMon(t)
+			for range 1000 {
+				m.Wake()
+				m.Wake()
+				ex.RunUntilQuiet()
+				if _, err := v.Advance(WakeDebounce); err != nil {
+					t.Fatal(err)
+				}
+			}
+			m.Wake()
+			m.Wake()
+			ex.RunUntilQuiet()
+			if got := calls.Load(); got != 1001 {
+				t.Fatalf("Statfs called %d times across 1000 WakeDebounce windows, want 1001", got)
+			}
+		})
+	})
+
+	t.Run("rapid_wakes_debounced_until_interval_elapses", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			m, ex, v, calls := newMon(t)
+			m.Wake()
+			ex.RunUntilQuiet()
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("initial Statfs calls = %d, want 1", got)
+			}
+			if _, err := v.Advance(time.Millisecond); err != nil {
+				t.Fatal(err)
+			}
+			m.Wake()
+			ex.RunUntilQuiet()
+			if _, err := v.Advance(4 * time.Millisecond); err != nil {
+				t.Fatal(err)
+			}
+			m.Wake()
+			ex.RunUntilQuiet()
+			if _, err := v.Advance(WakeDebounce - 5*time.Millisecond - time.Nanosecond); err != nil {
+				t.Fatal(err)
+			}
+			m.Wake()
+			ex.RunUntilQuiet()
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("Statfs called %d times before WakeDebounce elapsed, want 1", got)
+			}
+			if _, err := v.Advance(time.Nanosecond); err != nil {
+				t.Fatal(err)
+			}
+			ex.RunUntilQuiet()
+			if got := calls.Load(); got != 2 {
+				t.Fatalf("Statfs called %d times once WakeDebounce elapsed, want 2", got)
+			}
+		})
+	})
+}

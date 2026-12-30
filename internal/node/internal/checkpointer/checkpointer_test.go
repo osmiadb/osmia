@@ -70,7 +70,6 @@ func TestSetDueAndCheckpointReArmsWhenCommittedAheadOfSaved(t *testing.T) {
 		var refFlushed int
 		var cpCalls []logentry.LSN
 		cp := New(Config{
-			Clock:        clk,
 			Executor:     ex,
 			Amount:       100,
 			Interval:     30 * time.Minute,
@@ -141,10 +140,9 @@ func TestSetDueAndCheckpointReArmsWhenCommittedAheadOfSaved(t *testing.T) {
 // amountCheckpointer returns a Checkpointer of no shard with the amount 100,
 // whose pending bytes are *pending. Each checkpoint adds one to *made, sets
 // *pending to left, and flushes nothing.
-func amountCheckpointer(t *testing.T, ex *background.Executor, clk clock.Clock, pending *atomic.Int64, left int64, made *atomic.Int64) *Checkpointer {
+func amountCheckpointer(t *testing.T, ex *background.Executor, pending *atomic.Int64, left int64, made *atomic.Int64) *Checkpointer {
 	t.Helper()
 	cp := New(Config{
-		Clock:        clk,
 		Executor:     ex,
 		Amount:       100,
 		Interval:     30 * time.Minute,
@@ -181,7 +179,7 @@ func TestAfterApplyWakesTheTaskAtTheAmount(t *testing.T) {
 		})
 		var pending atomic.Int64
 		var made atomic.Int64
-		cp := amountCheckpointer(t, ex, clk, &pending, 0, &made)
+		cp := amountCheckpointer(t, ex, &pending, 0, &made)
 		cp.Start()
 		for _, c := range []struct {
 			name    string
@@ -229,7 +227,7 @@ func TestTheTaskWaitsForAnApplyWhenACheckpointLeavesTheAmount(t *testing.T) {
 		var pending atomic.Int64
 		pending.Store(150)
 		var made atomic.Int64
-		cp := amountCheckpointer(t, ex, clk, &pending, 150, &made)
+		cp := amountCheckpointer(t, ex, &pending, 150, &made)
 		cp.Start()
 		for want := int64(1); want <= 2; want++ {
 			cp.AfterApply(ids.ShardID("global"), logentry.LSN(want))
@@ -258,7 +256,6 @@ func TestTheTaskDoesNotSpinWhenCommittedEntryKeepsPendingAtAmount(t *testing.T) 
 		var saved logentry.LSN
 		var made atomic.Int64
 		cp := New(Config{
-			Clock:        clk,
 			Executor:     ex,
 			Amount:       100,
 			Interval:     30 * time.Minute,
@@ -309,7 +306,6 @@ func TestSetDueImmediatelyAfterNewWakesTask(t *testing.T) {
 			}
 		})
 		cp := New(Config{
-			Clock:         clk,
 			Executor:      ex,
 			Amount:        100,
 			Interval:      time.Minute,
@@ -355,7 +351,6 @@ func TestAcquireSerializesWithCheckpoint(t *testing.T) {
 			}
 		})
 		cp := New(Config{
-			Clock:         clk,
 			Executor:      ex,
 			Amount:        100,
 			Interval:      30 * time.Minute,
@@ -416,7 +411,6 @@ func TestCheckpointSavesUptimeBeforeFlushAndAbortsOnError(t *testing.T) {
 		saveErr := wantErr
 		var wakeDiskCalls int
 		cp := New(Config{
-			Clock:        clk,
 			Executor:     ex,
 			Amount:       100,
 			Interval:     30 * time.Minute,
@@ -518,7 +512,6 @@ func TestWALRecoveryAfterFlushBeforeCheckpointed(t *testing.T) {
 		saved := m.AppliedLSN()
 		var cpCalls []logentry.LSN
 		cp := New(Config{
-			Clock:        clk,
 			Executor:     ex,
 			Amount:       100,
 			Interval:     30 * time.Minute,
@@ -575,7 +568,6 @@ func TestTriggerAfterReplayWaitsUntilAllShardsReplay(t *testing.T) {
 		var cpMu sync.Mutex
 		var cpCalls1, cpCalls2 []logentry.LSN
 		cp := New(Config{
-			Clock:        clk,
 			Executor:     ex,
 			Amount:       100,
 			Interval:     30 * time.Minute,
@@ -704,7 +696,6 @@ func TestTheStartupReplayWaitsForNoCheckpoint(t *testing.T) {
 		var saved logentry.LSN
 		made := 0
 		cp := New(Config{
-			Clock:        clk,
 			Executor:     ex,
 			Amount:       100,
 			Interval:     30 * time.Minute,
@@ -765,7 +756,6 @@ func TestCheckpointOutsideTaskWakesTaskForRearmedDeadline(t *testing.T) {
 		var saved logentry.LSN
 		var made atomic.Int64
 		cp := New(Config{
-			Clock:        clk,
 			Executor:     ex,
 			Amount:       100,
 			Interval:     30 * time.Minute,
@@ -824,7 +814,7 @@ func TestCheckpointClearsStaleAmountDue(t *testing.T) {
 		var pending atomic.Int64
 		pending.Store(100)
 		var made atomic.Int64
-		cp := amountCheckpointer(t, ex, clk, &pending, 0, &made)
+		cp := amountCheckpointer(t, ex, &pending, 0, &made)
 
 		cp.AfterApply(ids.ShardID("global"), 1)
 		if err := cp.Checkpoint(); err != nil {
@@ -866,7 +856,6 @@ func TestCheckpointedFailureRollsBackSavedAndRetries(t *testing.T) {
 		failOnce := true
 		var calls []logentry.LSN
 		cp := New(Config{
-			Clock:        clk,
 			Executor:     ex,
 			Amount:       100,
 			Interval:     30 * time.Minute,
@@ -939,7 +928,6 @@ func TestStageRemainsBusyAcrossPendingBytes(t *testing.T) {
 		var pendingVal atomic.Int64
 		pendingVal.Store(100)
 		cp := New(Config{
-			Clock:    clk,
 			Executor: ex,
 			Amount:   100,
 			Interval: 30 * time.Minute,
@@ -1067,7 +1055,6 @@ func TestCheckpointedCapsAtCutTarget(t *testing.T) {
 				var cpCalls []logentry.LSN
 
 				cp := New(Config{
-					Clock:        clk,
 					Executor:     ex,
 					Amount:       100,
 					Interval:     30 * time.Minute,
@@ -1161,7 +1148,7 @@ func TestPeriodicCheckpointIgnoresBackwardWallJump(t *testing.T) {
 		})
 		var pending atomic.Int64
 		var made atomic.Int64
-		cp := amountCheckpointer(t, ex, clk, &pending, 0, &made)
+		cp := amountCheckpointer(t, ex, &pending, 0, &made)
 		cp.Start()
 		const period = 30 * time.Minute
 

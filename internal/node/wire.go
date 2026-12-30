@@ -431,7 +431,6 @@ func startNode(cl clusterLog, walGate *gate.Gate, pool *kv.Pool, memory *memlimi
 		},
 	})
 	n.checkpointer = checkpointer.New(checkpointer.Config{
-		Clock:    o.Clock,
 		Executor: o.Executor,
 		Amount:   o.CheckpointAmount,
 		Interval: checkpointTime,

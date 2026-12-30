@@ -379,10 +379,6 @@ func (s *issuerState) step(stepCtx context.Context) (background.Next, error) {
 		if now >= due {
 			periodicDue = true
 		} else {
-			if maxDue := now + RefreshInterval; maxDue < due {
-				due = maxDue
-				s.nextRefreshAt = opt.Some(due)
-			}
 			wait = due - now
 		}
 	} else {

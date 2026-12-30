@@ -622,7 +622,7 @@ func open(o Options) (*Node, error) {
 		ID:  kv.TimelineID(up.TimelineID()),
 		Now: up.Now,
 	}
-	tu, err = tokenuse.Open(o.FS, o.Dir, o.Clock, o.InMemory)
+	tu, err = tokenuse.Open(o.FS, o.Dir, o.InMemory)
 	if err != nil {
 		if !o.InMemory {
 			err = fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err)

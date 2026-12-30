@@ -54,7 +54,8 @@ func cloneOptBytes(v opt.Val[[]byte]) opt.Val[[]byte] {
 // OutboxSweep. After the last shard, the task has work at once when a wake
 // came during the pass or the pass retired records, RetryMax later when a
 // request of the pass failed, and at the next hour on the clock of the node
-// when a shard holds what a later sweep removes. The pass after a retirement
+// (re-checked against wall time at least every minute) when a shard holds what
+// a later sweep removes. The pass after a retirement
 // sees the records that it moved onto a shard that the pass had left, and
 // gives that shard its next hour.
 func (e *Engine) upkeepStep(ctx context.Context) (background.Next, error) {

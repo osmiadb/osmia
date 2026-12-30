@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -394,14 +395,38 @@ func TestStatstoreFuturePeriodIgnoredForAgeAndSizeAndDiskFullCutMovesBack(t *tes
 }
 
 func TestStatstoreNewRequiresDeletableUpTo(t *testing.T) {
+	clk := clock.NewVirtual(clock.Real{})
+	ex := background.New(background.Options{Clock: clk, Stepped: true})
+	t.Cleanup(func() {
+		if err := ex.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	defer func() {
 		if r := recover(); r == nil {
 			t.Fatal("statstore.New with nil DeletableUpTo did not panic")
 		}
 	}()
 	New(Config{
-		Clock:         clock.NewVirtual(clock.Real{}),
+		Clock:         clk,
 		DeletableUpTo: nil,
+		Executor:      ex,
+		DiskState:     nil,
+		StopOnFailure: nil,
+		Shards:        nil,
+	})
+}
+
+func TestStatstoreNewRequiresExecutor(t *testing.T) {
+	clk := clock.NewVirtual(clock.Real{})
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatal("statstore.New with nil Executor did not panic")
+		}
+	}()
+	New(Config{
+		Clock:         clk,
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
 		Executor:      nil,
 		DiskState:     nil,
 		StopOnFailure: nil,

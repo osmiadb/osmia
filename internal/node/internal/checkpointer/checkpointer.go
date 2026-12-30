@@ -65,7 +65,6 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
-	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -118,7 +117,6 @@ type Shard struct {
 //
 //exhaustruct:enforce
 type Config struct {
-	Clock         clock.Clock
 	Executor      *background.Executor
 	Amount        int64
 	Interval      time.Duration
@@ -134,7 +132,6 @@ type Config struct {
 // Checkpointer serializes checkpoints with snapshot installs and schedules
 // both amount-driven and time-driven checkpoints on a background stage.
 type Checkpointer struct {
-	clock         clock.Clock
 	executor      *background.Executor
 	amount        int64
 	interval      time.Duration
@@ -170,7 +167,6 @@ func New(cfg Config) *Checkpointer {
 	shards := make([]Shard, len(cfg.Shards))
 	copy(shards, cfg.Shards)
 	c := &Checkpointer{
-		clock:         cfg.Clock,
 		executor:      cfg.Executor,
 		amount:        cfg.Amount,
 		interval:      cfg.Interval,

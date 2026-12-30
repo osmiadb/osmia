@@ -47,12 +47,6 @@ func (e *Executor) signalTimer() {
 	}
 }
 
-// osClockMoves makes each move of the clock of the operating system that a
-// test of the test-only build makes call a function, until the function
-// that it returns is called. Such a move fires no timer of the operating
-// system.
-var osClockMoves = testport.OnOSClockMove
-
 // timer is the goroutine of the timer. It runs each task whose duration passed,
 // and waits for the earliest end of a duration that remains. It ends when no
 // task whose class is not paused waits for one, and when the executor closes.
@@ -62,7 +56,7 @@ var osClockMoves = testport.OnOSClockMove
 // reads the elapsed reading again.
 func (e *Executor) timer() {
 	if testport.Enabled {
-		defer osClockMoves(e.signalTimer)()
+		defer testport.OnOSClockMove(e.signalTimer)()
 	}
 	defer clock.OnElapsedAdvance(e.clock, e.signalTimer)()
 	e.mu.Lock()

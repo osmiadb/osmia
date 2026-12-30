@@ -365,7 +365,7 @@ func TestCreateAdminTokenRotatesIDPrunesUsageAndPreservesOtherTokens(t *testing.
 	}
 
 	// Verify retired admin token_id was pruned from token-usage while other stayed.
-	tu, err := tokenuse.Open(mem, dir, clk, false)
+	tu, err := tokenuse.Open(mem, dir, false)
 	if err != nil {
 		t.Fatalf("open tokenuse: %v", err)
 	}

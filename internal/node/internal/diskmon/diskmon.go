@@ -148,10 +148,11 @@ type Monitor struct {
 	refStepMax    func() int64
 	dataShards    []*statemachine.Machine
 
-	ex        atomic.Pointer[background.Executor]
-	task      atomic.Pointer[background.Task]
-	lastWake  atomic.Pointer[time.Duration]
-	debounced atomic.Bool
+	ex          atomic.Pointer[background.Executor]
+	task        atomic.Pointer[background.Task]
+	wakePending atomic.Bool
+	// lastRefresh is owned solely by step.
+	lastRefresh opt.Val[time.Duration]
 
 	hasFree      atomic.Bool
 	freeBytes    atomic.Uint64
@@ -283,35 +284,21 @@ func (m *Monitor) Wake() {
 		return
 	}
 	t := m.task.Load()
-	ex := m.ex.Load()
-	if t == nil || ex == nil {
+	if t == nil {
 		return
 	}
-	now := ex.Elapsed()
-	for {
-		last := m.lastWake.Load()
-		if last != nil && now >= *last && now-*last < WakeDebounce {
-			if !m.debounced.Swap(true) {
-				t.Wake()
-			}
-			return
-		}
-		if m.lastWake.CompareAndSwap(last, new(now)) {
-			m.debounced.Store(false)
-			t.Wake()
-			return
-		}
+	if !m.wakePending.Swap(true) {
+		t.Wake()
 	}
 }
 
 func (m *Monitor) step(context.Context) (background.Next, error) {
-	if m.debounced.Load() {
-		now := m.ex.Load().Elapsed()
-		if last := m.lastWake.Load(); last != nil && now >= *last && now-*last < WakeDebounce {
-			return background.Next{After: WakeDebounce - (now - *last)}, nil
-		}
-		m.debounced.Store(false)
+	now := m.ex.Load().Elapsed()
+	if last, ok := m.lastRefresh.Get(); ok && now-last < WakeDebounce {
+		return background.Next{After: WakeDebounce - (now - last)}, nil
 	}
+	m.lastRefresh = opt.Some(now)
+	m.wakePending.Store(false)
 	if err := m.refresh(); err != nil {
 		return background.Next{}, err
 	}

@@ -374,3 +374,62 @@ func tryNextEvent(w *delivery.Worker) (delivery.Delivered, bool) {
 	}
 	return ev, true
 }
+
+func TestPlannedStopCloseCutRecordsWallDateWhenClockSteppedBack(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		sc := &wallShiftClock{base: v}
+		mem := vfs.NewMem()
+		store := objstore.NewMem()
+		h, _, codes := testHalter()
+
+		ex := backgroundtest.New(t, sc)
+		n, err := Open(Options{
+			FS: mem, Dir: "/data", Clock: sc, Stop: h.Stop, Executor: ex,
+			SegmentSize: 1,
+			Backup:      &backup.Options{Store: store, URL: "mem://dest", Retention: 24 * time.Hour},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := n.Lead(t.Context())
+		if err != nil {
+			t.Fatal(errors.Join(err, n.Close(context.Background(), false)))
+		}
+		mustRun(t, p, tenant.Key{},
+			"CREATE TABLE t (id INT64, PRIMARY KEY (id))",
+			"INSERT INTO t (id) VALUES (1)",
+		)
+		// Jump W +20 days ahead so the term clock stamp sits 20 days ahead.
+		sc.setOffset(20 * 24 * time.Hour)
+		mustRun(t, p, tenant.Key{}, "INSERT INTO t (id) VALUES (2)")
+		backgroundtest.RunFor(t, ex, v, 5*time.Second)
+
+		// Step W back to real virtual time immediately before planned stop so
+		// only closeCutAtStop observes W < cut.
+		tBack := v.Now().UTC()
+		sc.setOffset(0)
+		if err := n.Close(t.Context(), true); err != nil {
+			t.Fatal(err)
+		}
+		if len(*codes) != 0 {
+			t.Fatalf("node stopped with codes %v", *codes)
+		}
+
+		rfs := vfs.NewMem()
+		res, err := backup.Restore(t.Context(), backup.RestoreOptions{
+			FS: rfs, Store: store, DataDir: "/restored", Clock: sc,
+		})
+		if err != nil {
+			t.Fatalf("restore after planned stop: %v", err)
+		}
+		if res.TSafe >= res.CutTime {
+			t.Fatalf("TSafe (%s) >= CutTime (%s); stop commit did not record stepped-back CutDate",
+				time.Unix(0, int64(res.TSafe)).UTC(), time.Unix(0, int64(res.CutTime)).UTC())
+		}
+		safeTime := time.Unix(0, int64(res.TSafe)).UTC()
+		if safeTime.Before(tBack.Add(-time.Second)) || safeTime.After(tBack.Add(time.Minute)) {
+			t.Fatalf("TSafe = %s, want near stepped-back wall time %s", safeTime, tBack)
+		}
+	})
+}

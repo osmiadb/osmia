@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -529,6 +530,21 @@ func TestRestoreCrossesTakeoverAndRespectsCutToTime(t *testing.T) {
 		if !res.ClockWentBack {
 			t.Fatal("restore to 08:50 reported ClockWentBack=false, want true")
 		}
+		lh, err := ledger.ReadHistory(t.Context(), store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		head, err := lh.Head(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantCutDate := opt.Some(backupfmt.UnixNanos(t0800.Add(55 * time.Minute).UnixNano()))
+		if head.Commit.Commit.CutDate != wantCutDate {
+			t.Fatalf("takeover commit 1 CutDate = %v, want %v", head.Commit.Commit.CutDate, wantCutDate)
+		}
+		if head.Commit.Commit.CutTime <= head.Commit.Commit.Date() {
+			t.Fatalf("takeover commit 1 CutTime = %d, want > Date() %d", head.Commit.Commit.CutTime, head.Commit.Commit.Date())
+		}
 	})
 
 	t.Run("takeover_after_mid_commit_restore_drops_discarded_rows", func(t *testing.T) {
@@ -703,5 +719,263 @@ func TestBootCommitCopiesCutDate(t *testing.T) {
 	}
 	if bootCommit.Commit.LastDated != opt.Some(prev.Commit.Place) {
 		t.Fatalf("boot LastDated = %v, want %v", bootCommit.Commit.LastDated, prev.Commit.Place)
+	}
+}
+
+func TestGapErrorReportsDatesAndBothBoundsRestore(t *testing.T) {
+	store, h := objstore.NewMem(), realHost(t)
+	t0800 := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
+	tAhead := t0800.Add(20 * 24 * time.Hour)
+	t0840 := t0800.Add(40 * time.Minute)
+	t0841_30 := t0800.Add(41*time.Minute + 30*time.Second)
+	t0842 := t0800.Add(42 * time.Minute)
+	t0844 := t0800.Add(44 * time.Minute)
+
+	h.clk.SetWall(tAhead)
+	l := startLife(t, store, h)
+	l.nextGC = l.now().mono.Add(100_000 * time.Hour)
+
+	stamp1 := tAhead.Add(time.Second)
+	h.clk.SetWall(t0840)
+	h.stampFloor = opt.Some(ids.StampOf(stamp1))
+	h.appendEntryWithDate(tenant, stamp1, t0840, "x", "at-0840")
+	l.pass(t)
+
+	stamp2 := tAhead.Add(2 * time.Second)
+	stamp3 := tAhead.Add(3 * time.Second)
+	h.appendEntryWithDate(tenant, stamp2, t0800.Add(41*time.Minute), "x", "hole-1")
+	hole2LSN := h.appendEntryWithDate(tenant, stamp3, t0842, "x", "hole-2")
+	h.reclaimedBelow[tenant] = hole2LSN
+	h.clk.SetWall(t0842)
+	h.stampFloor = opt.Some(ids.StampOf(stamp3))
+	l.pass(t)
+	if last, ok := l.led.Last().Get(); !ok || last.Commit.Restorable {
+		t.Fatalf("expected unrestorable head during gap, got %+v (ok=%t)", last.Commit, ok)
+	}
+
+	// Before healing: RestorableTo is 08:40:00Z and restoring to it succeeds.
+	toBefore, ok := l.Stats().RestorableTo.Get()
+	if !ok || !toBefore.Equal(t0840) {
+		t.Fatalf("RestorableTo before heal = (%v, %t), want %v", toBefore, ok, t0840)
+	}
+	got, _, err := restoreWithResult(t, store, toBefore)
+	if err != nil {
+		t.Fatalf("restore to RestorableTo (%v) across gap before heal: %v", toBefore, err)
+	}
+	if got["x"] != "at-0840" {
+		t.Fatalf("restore to RestorableTo returned x=%q, want at-0840", got["x"])
+	}
+	if _, _, err := restoreWithResult(t, store, t0841_30); err == nil {
+		t.Fatal("restore past unhealed RestorableTo succeeded, want *RangeError")
+	} else if _, ok := errors.AsType[*RangeError](err); !ok {
+		t.Fatalf("restore past unhealed RestorableTo = %v, want *RangeError", err)
+	}
+
+	// Heal the gap at 08:44:00Z while stamps remain +20 days ahead.
+	h.checkpoint(t, tenant)
+	stamp4 := tAhead.Add(4 * time.Second)
+	h.clk.SetWall(t0844)
+	h.stampFloor = opt.Some(ids.StampOf(stamp4))
+	h.appendEntryWithDate(tenant, stamp4, t0844, "x", "at-0844")
+	l.pass(t)
+	l.enqueueBase(tenant)
+	for l.base != nil || len(l.baseQueue) > 0 {
+		if _, err := l.stepBase(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stamp5 := tAhead.Add(5 * time.Second)
+	h.stampFloor = opt.Some(ids.StampOf(stamp5))
+	l.pass(t)
+	healed, ok := l.led.Last().Get()
+	if !ok || !healed.Commit.Restorable || healed.Commit.Date() != backupfmt.UnixNanos(t0844.UnixNano()) {
+		t.Fatalf("expected restorable healed commit at %v, got %+v (ok=%t)", t0844, healed.Commit, ok)
+	}
+
+	_, _, err = restoreWithResult(t, store, t0841_30)
+	ge, ok := errors.AsType[*GapError](err)
+	if !ok {
+		t.Fatalf("restore to 08:41:30 = %v, want *GapError", err)
+	}
+	wantAfter := backupfmt.UnixNanos(t0840.UnixNano())
+	wantUntil := backupfmt.UnixNanos(t0844.UnixNano())
+	if ge.After != opt.Some(wantAfter) || ge.Until != opt.Some(wantUntil) {
+		t.Fatalf("GapError = After:%v Until:%v, want After:%d Until:%d", ge.After, ge.Until, wantAfter, wantUntil)
+	}
+	msg := ge.Error()
+	if !strings.Contains(msg, "2026-12-01T08:40:00Z") || !strings.Contains(msg, "2026-12-01T08:44:00Z") {
+		t.Fatalf("GapError.Error() = %q, want both 2026-12-01T08:40:00Z and 2026-12-01T08:44:00Z", msg)
+	}
+
+	afterTime := time.Unix(0, int64(wantAfter)).UTC()
+	gotAfter, _, err := restoreWithResult(t, store, afterTime)
+	if err != nil {
+		t.Fatalf("restore to GapError.After (%v): %v", afterTime, err)
+	}
+	if gotAfter["x"] != "at-0840" {
+		t.Fatalf("restore to GapError.After returned x=%q, want at-0840", gotAfter["x"])
+	}
+
+	untilTime := time.Unix(0, int64(wantUntil)).UTC()
+	gotUntil, _, err := restoreWithResult(t, store, untilTime)
+	if err != nil {
+		t.Fatalf("restore to GapError.Until (%v): %v", untilTime, err)
+	}
+	if gotUntil["x"] != "at-0844" {
+		t.Fatalf("restore to GapError.Until returned x=%q, want at-0844", gotUntil["x"])
+	}
+}
+
+func TestRestoreWithoutToTimeAndTSafeUsesDate(t *testing.T) {
+	store, h := objstore.NewMem(), realHost(t)
+	t0800 := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
+	tAhead := t0800.Add(20 * 24 * time.Hour)
+	t0840 := t0800.Add(40 * time.Minute)
+
+	h.clk.SetWall(tAhead)
+	l := startLife(t, store, h)
+	l.nextGC = l.now().mono.Add(100_000 * time.Hour)
+
+	stamp := tAhead.Add(time.Second)
+	h.clk.SetWall(t0840)
+	h.stampFloor = opt.Some(ids.StampOf(stamp))
+	h.appendEntryWithDate(tenant, stamp, t0840, "x", "latest")
+	l.pass(t)
+
+	// Restore without ToTime ends at the cut stamp (tAhead+1s), not Date() (08:40).
+	fs := vfs.NewMem()
+	res, err := Restore(t.Context(), RestoreOptions{FS: fs, Store: store, DataDir: "/out"})
+	if err != nil {
+		t.Fatalf("restore without ToTime: %v", err)
+	}
+	wantCut := backupfmt.UnixNanos(stamp.UnixNano())
+	wantDate := backupfmt.UnixNanos(t0840.UnixNano())
+	if res.CutTime != wantCut {
+		t.Fatalf("restore without ToTime CutTime = %d, want cut stamp %d (date=%d)", res.CutTime, wantCut, wantDate)
+	}
+	if res.TSafe != wantDate {
+		t.Fatalf("restore without ToTime TSafe = %d, want date %d", res.TSafe, wantDate)
+	}
+	if got := readRestored(t, fs); got["x"] != "latest" {
+		t.Fatalf("restore without ToTime returned x=%q, want latest", got["x"])
+	}
+
+	// ToTime between Date() and CutTime is outside [TMin, TSafe] and refused with *RangeError.
+	_, _, err = restoreWithResult(t, store, t0840.Add(time.Minute))
+	re, ok := errors.AsType[*RangeError](err)
+	if !ok {
+		t.Fatalf("restore to 08:41 (> Date, <= CutTime) = %v, want *RangeError", err)
+	}
+	if re.Window.TSafe != wantDate {
+		t.Fatalf("RangeError.Window.TSafe = %d, want date %d", re.Window.TSafe, wantDate)
+	}
+}
+
+func TestUpdateRestorableRangeAfterRestartWithGapAndClockAhead(t *testing.T) {
+	store, h := objstore.NewMem(), realHost(t)
+	t0800 := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
+	tAhead := t0800.Add(20 * 24 * time.Hour)
+	t0840 := t0800.Add(40 * time.Minute)
+	t0842 := t0800.Add(42 * time.Minute)
+
+	h.clk.SetWall(tAhead)
+	l := startLife(t, store, h)
+	l.nextGC = l.now().mono.Add(100_000 * time.Hour)
+
+	stamp1 := tAhead.Add(time.Second)
+	h.clk.SetWall(t0840)
+	h.stampFloor = opt.Some(ids.StampOf(stamp1))
+	h.appendEntryWithDate(tenant, stamp1, t0840, "x", "at-0840")
+	l.pass(t)
+
+	stamp2 := tAhead.Add(2 * time.Second)
+	stamp3 := tAhead.Add(3 * time.Second)
+	h.appendEntryWithDate(tenant, stamp2, t0800.Add(41*time.Minute), "x", "hole-1")
+	hole2LSN := h.appendEntryWithDate(tenant, stamp3, t0842, "x", "hole-2")
+	h.reclaimedBelow[tenant] = hole2LSN
+	h.clk.SetWall(t0842)
+	h.stampFloor = opt.Some(ids.StampOf(stamp3))
+	l.pass(t)
+
+	// Restart so cachedOldestTime and cachedRestorableTo start empty and
+	// updateRestorableRange resolves LastRestorable and OldestTime from the archive.
+	l2 := newLife(t, store, h)
+	l2.nextGC = l2.now().mono.Add(100_000 * time.Hour)
+	if err := l2.VerifyDestinationAtBoot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for range 32 {
+		if !l2.resolveRangePending {
+			break
+		}
+		l2.nextRange = clock.Mono{}
+		if _, err := l2.Step(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if l2.resolveRangePending {
+		t.Fatal("resolveRangePending did not clear after restart")
+	}
+	st := l2.Stats()
+	if from, ok := st.RestorableFrom.Get(); !ok || !from.Equal(t0840) {
+		t.Fatalf("after restart RestorableFrom = (%v, %t), want %v", from, ok, t0840)
+	}
+	if to, ok := st.RestorableTo.Get(); !ok || !to.Equal(t0840) {
+		t.Fatalf("after restart RestorableTo = (%v, %t), want %v", to, ok, t0840)
+	}
+}
+
+func TestRestoreBeforeFirstBaseWithClockAheadReturnsRangeError(t *testing.T) {
+	store, h := objstore.NewMem(), realHost(t)
+	t0800 := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
+	t0801 := t0800.Add(time.Minute)
+	tAhead := t0800.Add(20 * 24 * time.Hour)
+
+	h.diskFull = true
+	h.clk.SetWall(tAhead)
+	l := newLife(t, store, h)
+	l.nextGC = l.now().mono.Add(100_000 * time.Hour)
+	if err := l.VerifyDestinationAtBoot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// Commits 2..5 are unrestorable at 08:00 while stamps stay +20 days ahead.
+	h.clk.SetWall(t0800)
+	for i := 1; i <= 4; i++ {
+		st := tAhead.Add(time.Duration(i) * time.Second)
+		h.stampFloor = opt.Some(ids.StampOf(st))
+		h.appendEntryWithDate(tenant, st, t0800, "x", fmt.Sprintf("u-%d", i))
+		l.pass(t)
+	}
+	// Commit 6 uploads the first bases and becomes restorable at 08:01.
+	h.diskFull = false
+	h.clk.SetWall(t0801)
+	st6 := tAhead.Add(5 * time.Second)
+	h.stampFloor = opt.Some(ids.StampOf(st6))
+	for _, sh := range h.shards {
+		h.checkpoint(t, sh)
+		l.enqueueBase(sh)
+	}
+	for l.base != nil || len(l.baseQueue) > 0 {
+		if _, err := l.stepBase(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	l.pass(t)
+
+	lh, err := ledger.ReadHistory(t.Context(), store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, err := lh.Head(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if head.Commit.Commit.Place.Seq != 6 || !head.Commit.Commit.Restorable {
+		t.Fatalf("head = seq %d restorable=%t, want seq 6 restorable=true", head.Commit.Commit.Place.Seq, head.Commit.Commit.Restorable)
+	}
+
+	_, _, err = restoreWithResult(t, store, t0800.Add(10*time.Second))
+	if _, ok := errors.AsType[*RangeError](err); !ok {
+		t.Fatalf("restore to 08:00:10 before first restorable commit = %v, want *RangeError", err)
 	}
 }

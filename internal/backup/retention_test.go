@@ -281,7 +281,7 @@ func TestATimeBeforeTheOldestCommitIsOutside(t *testing.T) {
 	// Write an equal-cut commit directly via startPass(prevCut, prevCut, true).
 	prev, _ := s.led.Last().Get()
 	prevCut := time.Unix(0, int64(prev.Commit.CutTime)).UTC()
-	s.startPass(prevCut, prevCut, true)
+	s.startPass(ids.StampOf(prevCut), ids.EpochMicrosOf(prevCut), true)
 	for s.Shipper.pass != nil {
 		if err := s.stepPass(t.Context()); err != nil {
 			t.Fatal(err)

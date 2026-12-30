@@ -200,25 +200,25 @@ func (n *Node) CloseShardTime(ctx context.Context, shardID ids.ShardID) (time.Ti
 // shard on this node can commit an entry with LeaderTime <= closed.
 func (n *Node) ReserveClosedCut(ctx context.Context) (time.Time, error) {
 	closed, _, err := n.reserveClosedCutWithDate(ctx)
-	return closed, err
+	return closed.Time(), err
 }
 
-func (n *Node) reserveClosedCutWithDate(ctx context.Context) (cut, date time.Time, err error) {
+func (n *Node) reserveClosedCutWithDate(ctx context.Context) (cut ids.Stamp, date ids.EpochMicros, err error) {
 	adjs := make([]*adjudicator.Adjudicator, len(n.shards))
 	for i, sh := range n.shards {
 		adj, err := sh.leading()
 		if err != nil {
-			return time.Time{}, time.Time{}, err
+			return 0, 0, err
 		}
 		adjs[i] = adj
 	}
 	closed, w := n.termClock.Clock().ReserveClosedCut()
 	for _, adj := range adjs {
 		if err := adj.WaitClosed(ctx); err != nil {
-			return time.Time{}, time.Time{}, err
+			return 0, 0, err
 		}
 	}
-	return closed.Time(), w.Time(), nil
+	return closed, w, nil
 }
 
 // startTerm starts the Adjudicator of the term st of sh, on the state of sh,

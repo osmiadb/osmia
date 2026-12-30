@@ -11,7 +11,6 @@ import (
 	"maps"
 	"math"
 	"slices"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/backup/internal/ledger"
 	"github.com/osmiadb/osmia/internal/backup/objstore"
@@ -107,8 +106,8 @@ const inlineWALBytes = 256 << 10
 // walPass collects what one commit adds. Its cut is one time for all shards,
 // and it takes only entries up to the cut.
 type walPass struct {
-	cut             time.Time
-	date            time.Time
+	cut             ids.Stamp
+	date            ids.EpochMicros
 	startedMono     clock.Mono
 	shards          []ids.ShardID
 	ends            map[ids.ShardID]logentry.LSN
@@ -125,7 +124,7 @@ type walPass struct {
 // startPass starts a pass up to cut when a commit is due. Without force, a
 // commit is due for a new entry, a waiting base, a retention proof commit, or
 // keepaliveInterval.
-func (s *Shipper) startPass(cut, date time.Time, force bool) {
+func (s *Shipper) startPass(cut ids.Stamp, date ids.EpochMicros, force bool) {
 	now := s.now()
 	made, _ := s.led.Made()
 	p := &walPass{
@@ -142,7 +141,7 @@ func (s *Shipper) startPass(cut, date time.Time, force bool) {
 	due := force || len(s.uploaded) > 0 || s.gc.waitsForCommit(made) ||
 		now.mono.Sub(s.written) >= s.keepaliveInterval
 	if !due && len(s.holes) == 0 {
-		if last, ok := s.led.Last().Get(); ok && !last.Commit.Restorable && cut.UTC().UnixNano() > int64(last.Commit.CutTime) {
+		if last, ok := s.led.Last().Get(); ok && !last.Commit.Restorable && cut.Time().UnixNano() > int64(last.Commit.CutTime) {
 			st := s.led.State()
 			allHaveBases := len(p.shards) > 0
 			for _, id := range p.shards {
@@ -287,7 +286,7 @@ func (s *Shipper) commitPass(ctx context.Context, p *walPass) error {
 		effectiveState = prevState
 	}
 
-	cutNanos := backupfmt.UnixNanos(p.cut.UTC().UnixNano())
+	cutNanos := backupfmt.UnixNanos(p.cut.Time().UnixNano())
 	if hasLast && cutNanos < last.Commit.CutTime {
 		cutNanos = last.Commit.CutTime
 	}
@@ -313,7 +312,7 @@ func (s *Shipper) commitPass(ctx context.Context, p *walPass) error {
 	}
 
 	// No entry of this node gets a time up to the cut after a restart.
-	if err := s.host.AdvanceWatermarkFloor(p.cut); err != nil {
+	if err := s.host.AdvanceWatermarkFloor(p.cut.Time()); err != nil {
 		return err
 	}
 
@@ -338,7 +337,7 @@ func (s *Shipper) commitPass(ctx context.Context, p *walPass) error {
 		}
 	}
 
-	dateNanos := backupfmt.UnixNanos(p.date.UTC().UnixNano())
+	dateNanos := backupfmt.UnixNanos(p.date.Time().UnixNano())
 	var cutDate opt.Val[backupfmt.UnixNanos]
 	if dateNanos != cutNanos {
 		cutDate = opt.Some(dateNanos)
@@ -399,7 +398,7 @@ func (s *Shipper) readWALBatch(
 	ctx context.Context,
 	shardID ids.ShardID,
 	afterLSN, upToLSN logentry.LSN,
-	cut time.Time,
+	cut ids.Stamp,
 	baseCutLSN, uploadedCutLSN opt.Val[logentry.LSN],
 ) (b walBatch, err error) {
 	if afterLSN >= upToLSN {
@@ -440,7 +439,7 @@ func (s *Shipper) readWALBatch(
 		if derr != nil {
 			return fmt.Errorf("decode WAL entry of shard %q at LSN %d: %w", shardID, lsn, derr)
 		}
-		if entry.LeaderTime.Time().After(cut) || len(b.payload) > 0 && len(b.payload)+len(data)+walFrameOverhead+64 > maxWALObjectBytes {
+		if entry.LeaderTime > cut || len(b.payload) > 0 && len(b.payload)+len(data)+walFrameOverhead+64 > maxWALObjectBytes {
 			return errWALBatchFull
 		}
 		meta := backupfmt.WalEntryMeta{

@@ -659,8 +659,11 @@ func (h *History) cutLimit(at At) backupfmt.UnixNanos {
 // SearchDate maps wall-clock date target to the last moment (an entry or a
 // commit cut, in stamp order) whose date is not after target. It first locates
 // the search commit via Search, then walks backward from head along LastDated
-// to the last commit whose own CutDate is at or before target, stopping before
-// the search commit and oldestPlace. scan inspects one commit's WAL entries
+// to the last commit whose own CutDate is at or before target, stopping if the
+// walk would pass before the search commit or oldestPlace (both inclusive).
+// If the next commit after that dated commit is not restorable, SearchDate
+// still returns the dated commit when it is restorable and its CutDate equals
+// target; otherwise it returns DateGap. scan inspects one commit's WAL entries
 // with stamp <= maxStamp and returns the largest stamp whose entry date is
 // <= maxDate.
 func (h *History) SearchDate(
@@ -691,6 +694,9 @@ func (h *History) SearchDate(
 			}
 			nextAt := At{Segment: dated.Segment, Commit: nextCommit, Time: nextCommit.Commit.CutTime}
 			if !nextCommit.Commit.Restorable {
+				if dated.Commit.Commit.Restorable && dated.Commit.Commit.Date() == target {
+					return DateFound{At: dated, CutTime: h.cutLimit(dated), ClockWentBack: true}, nil
+				}
 				return DateGap{At: nextAt}, nil
 			}
 			matched, err := scan(nextAt, h.cutLimit(nextAt), target)

@@ -792,22 +792,28 @@ func TestBaseCadenceCooldownAndPostCutWALBytes(t *testing.T) {
 		if !s.lastBase[tenant].cut.wall.Equal(cut2) {
 			t.Fatalf("cut2 = %v, want %v", s.lastBase[tenant].cut.wall, cut2)
 		}
-		// At T+155h59m (145h59m post-upload), base is not due yet.
-		h.clk.Advance(145*time.Hour + 59*time.Minute)
-		<-clock.NewTimer(clock.Real{}, 145*time.Hour+59*time.Minute).C()
+		// At T+155h59m on wall clock alone (mono still at T+10h), base is not due yet.
+		h.clk.AdvanceWall(145*time.Hour + 59*time.Minute)
 		if s.baseDue(tenant, s.now()) {
-			t.Error("periodic base due before 156h from cut")
+			t.Error("periodic base due before 156h from cut on wall clock")
 		}
-		// At T+156h (146h post-upload), periodic base is due on wall clock.
-		h.clk.Advance(time.Minute)
+		// At T+156h on wall clock alone (mono still at T+10h), periodic base is due.
+		h.clk.AdvanceWall(time.Minute)
 		if !s.baseDue(tenant, s.now()) {
-			t.Error("periodic base not due at 156h from cut on wall clock (measured from upload end?)")
+			t.Error("periodic base not due at 156h from cut on wall clock alone")
 		}
-		// Roll wall clock back to cut2; monotonic clock alone must still fire at 156h from cut2.
+		// Roll wall clock back to cut2; monotonic clock alone must stay idle until 156h.
 		h.clk.AdvanceWall(-156 * time.Hour)
-		<-clock.NewTimer(clock.Real{}, time.Minute).C()
+		if s.baseDue(tenant, s.now()) {
+			t.Error("periodic base due with both wall and monotonic clocks before 156h")
+		}
+		h.clk.AdvanceMono(145*time.Hour + 59*time.Minute)
+		if s.baseDue(tenant, s.now()) {
+			t.Error("periodic base due before 156h from cut on monotonic clock")
+		}
+		h.clk.AdvanceMono(time.Minute)
 		if !s.baseDue(tenant, s.now()) {
-			t.Error("periodic base not due at 156h from cut on monotonic clock")
+			t.Error("periodic base not due at 156h from cut on monotonic clock alone")
 		}
 		h.clk.AdvanceWall(156 * time.Hour)
 

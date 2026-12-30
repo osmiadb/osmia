@@ -81,7 +81,7 @@ func TestWalFromNewShardAfterRetentionClose(t *testing.T) {
 	h.put(t, shard2, "c", "3")
 	h.heldLSN[shard2] = cpLSN
 	now := h.clk.Now()
-	s.startPass(now, now, true)
+	s.startPass(ids.StampOf(now), ids.EpochMicrosOf(now), true)
 	for s.Shipper.pass != nil {
 		if err := s.stepPass(t.Context()); err != nil {
 			t.Fatal(err)
@@ -225,7 +225,7 @@ func TestUnrestorablePersistsAcrossRestartAfterEqualCut(t *testing.T) {
 	}
 	prevLast, _ := l.led.Last().Get()
 	eqCut := time.Unix(0, int64(prevLast.Commit.CutTime)).UTC()
-	l.startPass(eqCut, eqCut, true)
+	l.startPass(ids.StampOf(eqCut), ids.EpochMicrosOf(eqCut), true)
 	for l.Shipper.pass != nil {
 		if err := l.stepPass(t.Context()); err != nil {
 			t.Fatal(err)
@@ -735,7 +735,7 @@ func TestWALReleasedOnlyAfterLookProofAndLagStaysUnreset(t *testing.T) {
 	prevComplete := l.lastCompleted
 	h.clk.Advance(5 * time.Second)
 	now := h.clk.Now()
-	l.startPass(now, now, false)
+	l.startPass(ids.StampOf(now), ids.EpochMicrosOf(now), false)
 	if l.lastCompleted != prevComplete {
 		t.Fatalf("lastCompleted advanced before Look proof: %v -> %v (W9)", prevComplete, l.lastCompleted)
 	}
@@ -750,7 +750,7 @@ func TestWALReleasedOnlyAfterLookProofAndLagStaysUnreset(t *testing.T) {
 	// With no new entries and less than keepaliveInterval elapsed, startPass must stay idle (kills W7b).
 	h.clk.Advance(20 * time.Second)
 	now = h.clk.Now()
-	l.startPass(now, now, false)
+	l.startPass(ids.StampOf(now), ids.EpochMicrosOf(now), false)
 	if l.Shipper.pass != nil {
 		t.Fatal("startPass started a commit 20s after last commit with no new entries (W7b)")
 	}
@@ -824,7 +824,7 @@ func TestRetentionEqualCutRemapsToEarliestCommit(t *testing.T) {
 	firstEq, _ := l.led.Last().Get()
 	// Create a second restorable commit with the exact same cut time.
 	h.put(t, tenant, "x", "2")
-	l.startPass(eqCutTime, eqCutTime, true)
+	l.startPass(ids.StampOf(eqCutTime), ids.EpochMicrosOf(eqCutTime), true)
 	for l.Shipper.pass != nil {
 		if err := l.stepPass(t.Context()); err != nil {
 			t.Fatal(err)

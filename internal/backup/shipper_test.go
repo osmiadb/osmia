@@ -251,19 +251,19 @@ func (h *fakeHost) appendEntry(shard ids.ShardID, lt time.Time, payload []byte) 
 	return lsn
 }
 
-func (h *fakeHost) CloseCut(context.Context) (cut, date time.Time, err error) {
+func (h *fakeHost) CloseCut(context.Context) (cut ids.Stamp, date ids.EpochMicros, err error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	w := h.clk.Now().UTC()
-	cut = w
-	if floor, ok := h.stampFloor.Get(); ok && cut.Before(floor.Time()) {
-		cut = floor.Time()
+	cutTime := w
+	if floor, ok := h.stampFloor.Get(); ok && cutTime.Before(floor.Time()) {
+		cutTime = floor.Time()
 	}
-	if !h.lastCut.IsZero() && cut.Before(h.lastCut) {
-		cut = h.lastCut
+	if !h.lastCut.IsZero() && cutTime.Before(h.lastCut) {
+		cutTime = h.lastCut
 	}
-	h.lastCut = cut
-	return cut, w, nil
+	h.lastCut = cutTime
+	return ids.StampOf(cutTime), ids.EpochMicrosOf(w), nil
 }
 
 func (h *fakeHost) DeletableUpTo() ids.EpochMicros {

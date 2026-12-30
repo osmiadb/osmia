@@ -19,10 +19,10 @@ import (
 )
 
 func advanceCloseCut(h *fakeHost) CloseCutFunc {
-	return func(context.Context) (cut, date time.Time, err error) {
+	return func(context.Context) (cut ids.Stamp, date ids.EpochMicros, err error) {
 		h.clk.Advance(time.Millisecond)
 		now := h.clk.Now().UTC()
-		return now, now, nil
+		return ids.StampOf(now), ids.EpochMicrosOf(now), nil
 	}
 }
 
@@ -62,7 +62,7 @@ func TestTheLastSendAfterClose(t *testing.T) {
 				l.host.clk.Advance(time.Millisecond)
 				l.host.put(t, tenant, "x", "last")
 				l.Shipper.pass = &walPass{
-					cut:             oldCut,
+					cut:             ids.StampOf(oldCut),
 					shards:          l.host.ShardIDs(),
 					ends:            maps.Clone(l.ends),
 					bytes:           maps.Clone(l.bytes),
@@ -366,9 +366,9 @@ func TestTheLastSendWhenAlreadyHalted(t *testing.T) {
 			}
 			rec.ops = nil
 			closeCutCalled := false
-			if err := l.SendRest(t.Context(), func(context.Context) (time.Time, time.Time, error) {
+			if err := l.SendRest(t.Context(), func(context.Context) (ids.Stamp, ids.EpochMicros, error) {
 				closeCutCalled = true
-				return time.Time{}, time.Time{}, errors.New("closeCut must not be called when halted")
+				return 0, 0, errors.New("closeCut must not be called when halted")
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -621,7 +621,7 @@ func TestHaltedDestinationMissingFromCloseWritesNothingAfterward(t *testing.T) {
 	// stepHalted), then advance past look, WAL, keepalive, and GC intervals and
 	// run Step, Close, and SendRest.
 	l.Shipper.pass = &walPass{
-		cut:             host.clk.Now().UTC(),
+		cut:             ids.StampOf(host.clk.Now().UTC()),
 		shards:          host.ShardIDs(),
 		ends:            maps.Clone(l.ends),
 		bytes:           maps.Clone(l.bytes),
@@ -659,8 +659,8 @@ func TestHaltedDestinationMissingFromCloseWritesNothingAfterward(t *testing.T) {
 	if err := l.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := l.SendRest(t.Context(), func(context.Context) (time.Time, time.Time, error) {
-		return time.Time{}, time.Time{}, errors.New("closeCut must not be called when halted")
+	if err := l.SendRest(t.Context(), func(context.Context) (ids.Stamp, ids.EpochMicros, error) {
+		return 0, 0, errors.New("closeCut must not be called when halted")
 	}); err != nil {
 		t.Fatal(err)
 	}

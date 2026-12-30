@@ -273,6 +273,7 @@ func openHistoryAt(ctx context.Context, store objstore.Reader, h *ledger.History
 		if !ok {
 			oldest = last
 		}
+		oldestPlace = opt.Some(oldest.Commit.Commit.Place)
 		tMin, err := h.OldestTime(ctx, opt.None[backupfmt.Place](), oldest)
 		if err != nil {
 			if errors.Is(err, objstore.ErrNotFound) {
@@ -367,7 +368,7 @@ func gapErrorAt(ctx context.Context, h *ledger.History, oldestPlace opt.Val[back
 				}
 				return toArchiveError(err)
 			}
-			e.After = opt.Some(before.Commit.Commit.CutTime)
+			e.After = opt.Some(before.Commit.Commit.Date())
 		}
 	}
 	after, ok, err := h.Restorable(ctx, at)
@@ -385,7 +386,7 @@ func gapErrorAt(ctx context.Context, h *ledger.History, oldestPlace opt.Val[back
 			}
 			return toArchiveError(err)
 		}
-		e.Until = opt.Some(until)
+		e.Until = opt.Some(min(until, after.Commit.Commit.Date()))
 	}
 	return e
 }

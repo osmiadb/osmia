@@ -614,7 +614,7 @@ func TestAHoleEndsWithTheNextBase(t *testing.T) {
 	// First commit brings s.ends[tenant] >= ref.CheckpointLSN while ref.CutTime > prevLast.CutTime
 	// only if the checkpoint had a newer leader time; here make sure eqCut keeps Restorable=false.
 	eqCut := time.Unix(0, int64(prevLast.Commit.CutTime)).UTC()
-	l.startPass(eqCut, eqCut, true)
+	l.startPass(ids.StampOf(eqCut), ids.EpochMicrosOf(eqCut), true)
 	for l.Shipper.pass != nil {
 		if err := l.stepPass(t.Context()); err != nil {
 			t.Fatal(err)

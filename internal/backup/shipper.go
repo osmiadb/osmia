@@ -161,7 +161,7 @@ type Host interface {
 	// CloseCut returns one cut stamp and the wall-clock date W read at the same
 	// moment for all shards. Every entry up to the cut is committed, and no
 	// later entry has a stamp up to it.
-	CloseCut(ctx context.Context) (cut, date time.Time, err error)
+	CloseCut(ctx context.Context) (cut ids.Stamp, date ids.EpochMicros, err error)
 	// DeletableUpTo returns the bounded deletion date min(W, D).
 	DeletableUpTo() ids.EpochMicros
 	ScanShardRange(ctx context.Context, shardID ids.ShardID, afterLSN, upToLSN logentry.LSN, fn func(logentry.LSN, []byte) error) error
@@ -473,7 +473,7 @@ func (s *Shipper) releaseBase() error {
 }
 
 // CloseCutFunc closes a cut, as Host.CloseCut does.
-type CloseCutFunc func(ctx context.Context) (cut, date time.Time, err error)
+type CloseCutFunc func(ctx context.Context) (cut ids.Stamp, date ids.EpochMicros, err error)
 
 // SendRest sends what a restore needs and the destination still lacks, after
 // Close, for a server that stops: the remaining WAL, and a base of each shard

@@ -913,7 +913,15 @@ type LedgerCommit struct {
 	Nonce []byte `protobuf:"bytes,12,opt,name=nonce,proto3" json:"nonce,omitempty"`
 	// The version of the format. The current version is 1.
 	// Skip: an old binary never reads a LedgerCommit written with version.
-	Version       uint32 `protobuf:"varint,13,opt,name=version,proto3" json:"version,omitempty"`
+	Version uint32 `protobuf:"varint,13,opt,name=version,proto3" json:"version,omitempty"`
+	// The wall-clock date of the cut, in nanoseconds since the Unix epoch, set
+	// only when it differs from cut_time_unix_nano.
+	// Skip: an old binary never reads a LedgerCommit written with cut_date_unix_nano.
+	CutDateUnixNano *int64 `protobuf:"varint,15,opt,name=cut_date_unix_nano,json=cutDateUnixNano,proto3,oneof" json:"cut_date_unix_nano,omitempty"`
+	// The last commit before this one that has cut_date_unix_nano set, when one
+	// exists.
+	// Skip: an old binary never reads a LedgerCommit written with last_dated.
+	LastDated     *LogPlace `protobuf:"bytes,16,opt,name=last_dated,json=lastDated,proto3" json:"last_dated,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1057,6 +1065,20 @@ func (x *LedgerCommit) GetVersion() uint32 {
 		return x.Version
 	}
 	return 0
+}
+
+func (x *LedgerCommit) GetCutDateUnixNano() int64 {
+	if x != nil && x.CutDateUnixNano != nil {
+		return *x.CutDateUnixNano
+	}
+	return 0
+}
+
+func (x *LedgerCommit) GetLastDated() *LogPlace {
+	if x != nil {
+		return x.LastDated
+	}
+	return nil
 }
 
 type isLedgerCommit_Bases interface {
@@ -2652,7 +2674,7 @@ const file_internal_v1_backup_proto_rawDesc = "" +
 	"\tcommit_id\x18\x03 \x01(\fR\bcommitId\x12.\n" +
 	"\x11to_time_unix_nano\x18\x04 \x01(\x03H\x00R\x0etoTimeUnixNano\x88\x01\x01B\x14\n" +
 	"\x12_to_time_unix_nano\"\t\n" +
-	"\aNoBases\"\xf1\x04\n" +
+	"\aNoBases\"\xf0\x05\n" +
 	"\fLedgerCommit\x12+\n" +
 	"\x05place\x18\x01 \x01(\v2\x15.internal.v1.LogPlaceR\x05place\x12,\n" +
 	"\x12previous_commit_id\x18\x02 \x01(\fR\x10previousCommitId\x12\x19\n" +
@@ -2670,10 +2692,14 @@ const file_internal_v1_backup_proto_rawDesc = "" +
 	"\tstate_seq\x18\v \x01(\x04H\x00R\bstateSeq\x121\n" +
 	"\bno_bases\x18\x0e \x01(\v2\x14.internal.v1.NoBasesH\x00R\anoBases\x12\x14\n" +
 	"\x05nonce\x18\f \x01(\fR\x05nonce\x12\x18\n" +
-	"\aversion\x18\r \x01(\rR\aversionB\a\n" +
+	"\aversion\x18\r \x01(\rR\aversion\x120\n" +
+	"\x12cut_date_unix_nano\x18\x0f \x01(\x03H\x03R\x0fcutDateUnixNano\x88\x01\x01\x124\n" +
+	"\n" +
+	"last_dated\x18\x10 \x01(\v2\x15.internal.v1.LogPlaceR\tlastDatedB\a\n" +
 	"\x05basesB\x15\n" +
 	"\x13_cut_time_unix_nanoB\r\n" +
-	"\v_restorable\"\xc0\x01\n" +
+	"\v_restorableB\x15\n" +
+	"\x13_cut_date_unix_nano\"\xc0\x01\n" +
 	"\bShardEnd\x12\x19\n" +
 	"\bshard_id\x18\x01 \x01(\tR\ashardId\x12\x15\n" +
 	"\x03lsn\x18\x02 \x01(\x04H\x00R\x03lsn\x88\x01\x01\x124\n" +
@@ -2890,34 +2916,35 @@ var file_internal_v1_backup_proto_depIdxs = []int32{
 	14, // 11: internal.v1.LedgerCommit.wal:type_name -> internal.v1.CommitWal
 	15, // 12: internal.v1.LedgerCommit.new_state:type_name -> internal.v1.BaseState
 	11, // 13: internal.v1.LedgerCommit.no_bases:type_name -> internal.v1.NoBases
-	16, // 14: internal.v1.BaseState.bases:type_name -> internal.v1.ShardBase
-	8,  // 15: internal.v1.ShardBase.wal_from:type_name -> internal.v1.LogPlace
-	31, // 16: internal.v1.BackupRecord.histories:type_name -> internal.v1.LocalHistory
-	19, // 17: internal.v1.BackupRecord.source:type_name -> internal.v1.BackupSource
-	18, // 18: internal.v1.BackupRecord.superseded:type_name -> internal.v1.SupersededMark
-	27, // 19: internal.v1.BackupRecord.takeover_state:type_name -> internal.v1.TakeoverState
-	7,  // 20: internal.v1.BackupSource.current:type_name -> internal.v1.LogHistory
-	10, // 21: internal.v1.BackupSource.cut:type_name -> internal.v1.LogCut
-	2,  // 22: internal.v1.TakeoverNoParent.reason:type_name -> internal.v1.TakeoverNoCutReason
-	20, // 23: internal.v1.TakeoverSummary.parent_cut:type_name -> internal.v1.TakeoverParentCut
-	21, // 24: internal.v1.TakeoverSummary.no_parent:type_name -> internal.v1.TakeoverNoParent
-	1,  // 25: internal.v1.TakeoverSummary.source_kind:type_name -> internal.v1.TakeoverSourceKind
-	22, // 26: internal.v1.TakeoverDraft.summary:type_name -> internal.v1.TakeoverSummary
-	23, // 27: internal.v1.TakeoverSending.draft:type_name -> internal.v1.TakeoverDraft
-	23, // 28: internal.v1.TakeoverAsked.draft:type_name -> internal.v1.TakeoverDraft
-	23, // 29: internal.v1.TakeoverWon.draft:type_name -> internal.v1.TakeoverDraft
-	24, // 30: internal.v1.TakeoverState.sending:type_name -> internal.v1.TakeoverSending
-	25, // 31: internal.v1.TakeoverState.asked:type_name -> internal.v1.TakeoverAsked
-	26, // 32: internal.v1.TakeoverState.won:type_name -> internal.v1.TakeoverWon
-	6,  // 33: internal.v1.KnownItem.item:type_name -> internal.v1.LogItem
-	28, // 34: internal.v1.LocalHistory.last_item:type_name -> internal.v1.KnownItem
-	29, // 35: internal.v1.LocalHistory.last_commit:type_name -> internal.v1.CommitRef
-	30, // 36: internal.v1.LocalHistory.open_start:type_name -> internal.v1.OpenStart
-	37, // [37:37] is the sub-list for method output_type
-	37, // [37:37] is the sub-list for method input_type
-	37, // [37:37] is the sub-list for extension type_name
-	37, // [37:37] is the sub-list for extension extendee
-	0,  // [0:37] is the sub-list for field type_name
+	8,  // 14: internal.v1.LedgerCommit.last_dated:type_name -> internal.v1.LogPlace
+	16, // 15: internal.v1.BaseState.bases:type_name -> internal.v1.ShardBase
+	8,  // 16: internal.v1.ShardBase.wal_from:type_name -> internal.v1.LogPlace
+	31, // 17: internal.v1.BackupRecord.histories:type_name -> internal.v1.LocalHistory
+	19, // 18: internal.v1.BackupRecord.source:type_name -> internal.v1.BackupSource
+	18, // 19: internal.v1.BackupRecord.superseded:type_name -> internal.v1.SupersededMark
+	27, // 20: internal.v1.BackupRecord.takeover_state:type_name -> internal.v1.TakeoverState
+	7,  // 21: internal.v1.BackupSource.current:type_name -> internal.v1.LogHistory
+	10, // 22: internal.v1.BackupSource.cut:type_name -> internal.v1.LogCut
+	2,  // 23: internal.v1.TakeoverNoParent.reason:type_name -> internal.v1.TakeoverNoCutReason
+	20, // 24: internal.v1.TakeoverSummary.parent_cut:type_name -> internal.v1.TakeoverParentCut
+	21, // 25: internal.v1.TakeoverSummary.no_parent:type_name -> internal.v1.TakeoverNoParent
+	1,  // 26: internal.v1.TakeoverSummary.source_kind:type_name -> internal.v1.TakeoverSourceKind
+	22, // 27: internal.v1.TakeoverDraft.summary:type_name -> internal.v1.TakeoverSummary
+	23, // 28: internal.v1.TakeoverSending.draft:type_name -> internal.v1.TakeoverDraft
+	23, // 29: internal.v1.TakeoverAsked.draft:type_name -> internal.v1.TakeoverDraft
+	23, // 30: internal.v1.TakeoverWon.draft:type_name -> internal.v1.TakeoverDraft
+	24, // 31: internal.v1.TakeoverState.sending:type_name -> internal.v1.TakeoverSending
+	25, // 32: internal.v1.TakeoverState.asked:type_name -> internal.v1.TakeoverAsked
+	26, // 33: internal.v1.TakeoverState.won:type_name -> internal.v1.TakeoverWon
+	6,  // 34: internal.v1.KnownItem.item:type_name -> internal.v1.LogItem
+	28, // 35: internal.v1.LocalHistory.last_item:type_name -> internal.v1.KnownItem
+	29, // 36: internal.v1.LocalHistory.last_commit:type_name -> internal.v1.CommitRef
+	30, // 37: internal.v1.LocalHistory.open_start:type_name -> internal.v1.OpenStart
+	38, // [38:38] is the sub-list for method output_type
+	38, // [38:38] is the sub-list for method input_type
+	38, // [38:38] is the sub-list for extension type_name
+	38, // [38:38] is the sub-list for extension extendee
+	0,  // [0:38] is the sub-list for field type_name
 }
 
 func init() { file_internal_v1_backup_proto_init() }

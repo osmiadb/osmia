@@ -26,9 +26,10 @@ type RestoreRequest struct {
 
 // RestoreResult summarizes a completed offline restore for CLI output.
 type RestoreResult struct {
-	DatabaseID ids.DatabaseID
-	CutTime    time.Time
-	ShardCount int
+	DatabaseID    ids.DatabaseID
+	CutTime       time.Time
+	ShardCount    int
+	ClockWentBack bool
 }
 
 // NewUsageError marks err as a command-line or settings error so Run returns
@@ -86,6 +87,14 @@ func runRestore(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 	})
 	if err != nil {
 		return fail(sys, restoreName, err)
+	}
+	if res.ClockWentBack {
+		if target, ok := toTime.Get(); ok {
+			if _, err := fmt.Fprintf(sys.Stdout, "warning: the clock went back before %s; restored the later state\n",
+				target.UTC().Format(time.RFC3339Nano)); err != nil {
+				return fail(sys, restoreName, err)
+			}
+		}
 	}
 	if _, err := fmt.Fprintf(sys.Stdout, "restored database %s at %s (%d shards)\n",
 		res.DatabaseID.String(), res.CutTime.UTC().Format(time.RFC3339Nano), res.ShardCount); err != nil {

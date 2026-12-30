@@ -174,6 +174,14 @@ message LedgerCommit {
   // The version of the format. The current version is 1.
   // Skip: an old binary never reads a LedgerCommit written with version.
   uint32 version = 13;
+  // The wall-clock date of the cut, in nanoseconds since the Unix epoch, set
+  // only when it differs from cut_time_unix_nano.
+  // Skip: an old binary never reads a LedgerCommit written with cut_date_unix_nano.
+  optional int64 cut_date_unix_nano = 15;
+  // The last commit before this one that has cut_date_unix_nano set, when one
+  // exists.
+  // Skip: an old binary never reads a LedgerCommit written with last_dated.
+  LogPlace last_dated = 16;
 }
 
 // ShardEnd records the shipped tail of one shard at a commit.

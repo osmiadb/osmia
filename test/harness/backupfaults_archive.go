@@ -408,6 +408,7 @@ func runBackupKillInBaseUpload(ctx context.Context, dir string, s Seed, defects 
 	base2Latest := latestBaseManifestKeys(base2Dest, backupPrefix)
 
 	burstAt := tLife1.Add(time.Minute)
+	curClock := burstAt
 	if err := advanceOSClock(p1.control, time.Minute); err != nil {
 		_, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
 		return 0, errors.Join(err, serr)
@@ -426,10 +427,11 @@ func runBackupKillInBaseUpload(ctx context.Context, dir string, s Seed, defects 
 	// one marker on each burst-written shard so base 3 cannot cut inside the
 	// burst and let retention GC discard base 2 and its burst WAL frames.
 	tFence := tLife1.Add(backupFaultBaseFenceOffset)
-	if _, err := setOSClock(p1.control, tFence); err != nil {
+	if err := advanceOSClock(p1.control, tFence.Sub(curClock)); err != nil {
 		_, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
 		return 0, errors.Join(err, serr)
 	}
+	curClock = tFence
 	fenceOps := []workload.TxOp{
 		workload.ExecuteTxOp("", workload.MarkerStep(workload.BackupMarkerBase+1000)),
 		workload.ExecuteTxOp(plan.SrcTenant, workload.MarkerStepIn(plan.SrcTenant, workload.BackupMarkerBase+1001)),
@@ -472,11 +474,12 @@ func runBackupKillInBaseUpload(ctx context.Context, dir string, s Seed, defects 
 	}
 
 	tBase3 := tLife1.Add(backupFaultBasePeriodicGap + 2*time.Minute)
-	if _, err := setOSClock(p1.control, tBase3); err != nil {
+	if err := advanceOSClock(p1.control, tBase3.Sub(curClock)); err != nil {
 		rerr := releaseHold()
 		_, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
 		return 0, errors.Join(err, rerr, serr)
 	}
+	curClock = tBase3
 	if holdGlobalBase3 {
 		// Base queue order follows node.AllShardIDs(): "meta" first, "global"
 		// second. Pass meta's hold, then stall on global's hold so base 3's
@@ -578,10 +581,11 @@ func runBackupKillInBaseUpload(ctx context.Context, dir string, s Seed, defects 
 			return false
 		}
 		passDue = now.Add(backupFaultGCPassWait)
-		if _, err := setOSClock(p1.control, target); err != nil {
+		if err := advanceOSClock(p1.control, target.Sub(curClock)); err != nil {
 			clockErr = err
 			return true
 		}
+		curClock = target
 		return false
 	})
 	if clockErr != nil {

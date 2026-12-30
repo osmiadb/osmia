@@ -812,6 +812,10 @@ func TestLedgerDecodeRejectsMissingAndInvalidFields(t *testing.T) {
 			m.Wal = append(m.Wal, &internalv1.CommitWal{ShardId: "global", FirstLsn: 1, LastLsn: 1, Payload: &internalv1.CommitWal_Object{Object: otherDestWALKey.String()}})
 		},
 		"last_restorable >= self": func(m *internalv1.LedgerCommit) { m.LastRestorable = &internalv1.LogPlace{History: 1, Seq: 2} },
+		"cut_date == cut_time":    func(m *internalv1.LedgerCommit) { m.CutDateUnixNano = new(int64(10)) },
+		"cut_date > cut_time":     func(m *internalv1.LedgerCommit) { m.CutDateUnixNano = new(int64(11)) },
+		"last_dated >= self":      func(m *internalv1.LedgerCommit) { m.LastDated = &internalv1.LogPlace{History: 1, Seq: 2} },
+		"last_dated invalid":      func(m *internalv1.LedgerCommit) { m.LastDated = &internalv1.LogPlace{History: 0, Seq: 1} },
 		"end missing lsn":         func(m *internalv1.LedgerCommit) { m.Ends[0].Lsn = nil },
 		"end missing wal_bytes":   func(m *internalv1.LedgerCommit) { m.Ends[0].WalBytesSinceBase = nil },
 		"duplicate end shard":     func(m *internalv1.LedgerCommit) { m.Ends = append(m.Ends, m.Ends[0]) },

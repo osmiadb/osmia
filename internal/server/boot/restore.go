@@ -30,6 +30,7 @@ type RestoreResult struct {
 	DatabaseHistory ids.DatabaseHistory
 	CutTime         time.Time
 	ShardCount      int
+	ClockWentBack   bool
 }
 
 // Restore opens the destination object store and restores a consistent cut
@@ -70,5 +71,6 @@ func Restore(ctx context.Context, opts RestoreOptions) (res RestoreResult, retEr
 		DatabaseHistory: r.DatabaseHistory,
 		CutTime:         time.Unix(0, int64(r.CutTime)).UTC(),
 		ShardCount:      len(r.Shards),
+		ClockWentBack:   r.ClockWentBack,
 	}, nil
 }

@@ -158,9 +158,12 @@ func NewRecordStore(local Record) *RecordStore {
 type Host interface {
 	DatabaseHistory() opt.Val[ids.DatabaseHistory]
 	ShardIDs() []ids.ShardID
-	// CloseCut returns one time for all shards. Every entry up to it is
-	// committed, and no later entry has a time up to it.
-	CloseCut(ctx context.Context) (time.Time, error)
+	// CloseCut returns one cut stamp and the wall-clock date W read at the same
+	// moment for all shards. Every entry up to the cut is committed, and no
+	// later entry has a stamp up to it.
+	CloseCut(ctx context.Context) (cut ids.Stamp, date ids.EpochMicros, err error)
+	// DeletableUpTo returns the bounded deletion date min(W, D).
+	DeletableUpTo() ids.EpochMicros
 	ScanShardRange(ctx context.Context, shardID ids.ShardID, afterLSN, upToLSN logentry.LSN, fn func(logentry.LSN, []byte) error) error
 	AdvanceWatermarkFloor(t time.Time) error
 	// CommittedLSN returns the last committed LSN of the shard, which is
@@ -232,43 +235,24 @@ const (
 )
 
 // baseCut is the instant at which a base checkpoint was cut. The periodic
-// cadence is measured from it, and the manifest of a checkpoint without an
-// entry has it as the cut time. It is read once, before the checkpoint is held.
+// cadence is measured from it on either the wall or monotonic clock, and the
+// manifest of a checkpoint without an entry has its wall time as the cut time.
+// It is read once, before the checkpoint is held.
 type baseCut struct {
 	wall time.Time
-	mono time.Time
+	mono clock.Mono
 }
 
-// baseUploaded is the instant at which the upload of a base ended. The
-// cooldown is measured from it so retention GC gets its turn after a slow
-// upload.
-type baseUploaded struct {
-	wall time.Time
-	mono time.Time
-}
-
-// instant pairs a reading of the node wall clock (UTC) and the monotonic
+// instant pairs a reading of the node wall clock (UTC) and the node monotonic
 // clock. All clock reads in Shipper go through Shipper.now.
 type instant struct {
 	wall time.Time
-	mono time.Time
-}
-
-func (i instant) add(d time.Duration) instant {
-	return instant{wall: i.wall.Add(d), mono: i.mono.Add(d)}
-}
-
-func (i instant) reached(now instant) bool {
-	return !now.wall.Before(i.wall) || !now.mono.Before(i.mono)
-}
-
-func (i instant) until(now instant) time.Duration {
-	return min(max(0, i.wall.Sub(now.wall)), max(0, i.mono.Sub(now.mono)))
+	mono clock.Mono
 }
 
 type baseRecord struct {
 	cut       baseCut
-	uploaded  baseUploaded
+	uploaded  clock.Mono
 	liveBytes int64
 }
 
@@ -290,7 +274,7 @@ type testHook func(stage hookStage, shard ids.ShardID, key backupfmt.ObjectKey)
 
 type restorableCutCache struct {
 	place backupfmt.Place
-	cut   backupfmt.UnixNanos
+	date  backupfmt.UnixNanos
 }
 
 type localBehindError struct {
@@ -333,21 +317,21 @@ type Shipper struct {
 	holes map[ids.ShardID]logentry.LSN
 	// uploaded holds bases at the destination that no commit names yet.
 	uploaded      []*uploadedBase
-	startedMono   time.Time
-	written       instant
+	startedMono   clock.Mono
+	written       clock.Mono
 	pass          *walPass
 	base          *baseUploadState
 	baseQueue     []ids.ShardID
 	lastBase      map[ids.ShardID]baseRecord
 	gc            *gcPass
-	nextWAL       instant
-	nextGC        instant
-	nextLook      instant
+	nextWAL       clock.Mono
+	nextGC        clock.Mono
+	nextLook      clock.Mono
 	pendingCloses []backupfmt.CloseItem
 	// resolveRangePending triggers a one-time History.Oldest/OldestTime read
 	// at low priority after a restart before any Close item.
 	resolveRangePending bool
-	nextRange           instant
+	nextRange           clock.Mono
 	cachedOldestTime    opt.Val[backupfmt.UnixNanos]
 	cachedRestorableTo  opt.Val[restorableCutCache]
 
@@ -357,7 +341,7 @@ type Shipper struct {
 	haltReason     opt.Val[HaltReason]
 	failingSubsys  [subsysCount]bool
 	lagReported    bool
-	lastCompleted  opt.Val[time.Time]
+	lastCompleted  opt.Val[clock.Mono]
 	restorableFrom opt.Val[time.Time]
 	restorableTo   opt.Val[time.Time]
 	unrestorable   bool
@@ -414,16 +398,16 @@ func New(cfg Config) (*Shipper, error) {
 	})
 	now := s.now()
 	s.startedMono = now.mono
-	s.nextWAL, s.nextLook = now, now
+	s.nextWAL, s.nextLook = now.mono, now.mono
 	// The first retention round sweeps what an earlier process left.
-	s.nextGC = now
+	s.nextGC = now.mono
 	return s, nil
 }
 
 // now is the single place where Shipper reads the node wall clock and the
 // monotonic clock.
 func (s *Shipper) now() instant {
-	return instant{wall: s.clk.Now().UTC(), mono: clock.Monotonic()}
+	return instant{wall: s.clk.Now().UTC(), mono: s.clk.MonoNow()}
 }
 
 // Attach binds the background task registered by the node.
@@ -489,7 +473,7 @@ func (s *Shipper) releaseBase() error {
 }
 
 // CloseCutFunc closes a cut, as Host.CloseCut does.
-type CloseCutFunc func(ctx context.Context) (time.Time, error)
+type CloseCutFunc func(ctx context.Context) (cut ids.Stamp, date ids.EpochMicros, err error)
 
 // SendRest sends what a restore needs and the destination still lacks, after
 // Close, for a server that stops: the remaining WAL, and a base of each shard
@@ -561,11 +545,11 @@ func (s *Shipper) sendRest(ctx context.Context, closeCut CloseCutFunc) error {
 	// 2 runs only when an uploaded base (such as an empty shard's base cut
 	// after round 0) waited for round 1's cut time to enter state.
 	for round := range 3 {
-		cut, err := closeCut(ctx)
+		cut, date, err := closeCut(ctx)
 		if err != nil {
 			return err
 		}
-		s.startPass(cut, true)
+		s.startPass(cut, date, true)
 		for s.pass != nil {
 			if err := s.stepPass(ctx); err != nil {
 				return err
@@ -612,7 +596,7 @@ func (s *Shipper) Stats() Stats {
 	s.mu.Unlock()
 	var lag opt.Val[time.Duration]
 	if last, ok := lastOpt.Get(); ok {
-		lag = opt.Some(max(0, s.now().wall.Sub(last)))
+		lag = opt.Some(max(0, s.now().mono.Sub(last)))
 	}
 	return Stats{
 		PendingWALBytes: pendingWAL,
@@ -672,8 +656,9 @@ func (s *Shipper) noteSuccess(ctx context.Context, subsys failureSubsystem) {
 	}
 }
 
-// noteComplete records that the destination had every entry at time at.
-func (s *Shipper) noteComplete(at time.Time) {
+// noteComplete records the monotonic reading of the last pass that found
+// everything sent.
+func (s *Shipper) noteComplete(at clock.Mono) {
 	s.mu.Lock()
 	s.lastCompleted = opt.Some(at)
 	first := !s.lagReported
@@ -757,7 +742,7 @@ func (s *Shipper) baseDue(shard ids.ShardID, now instant) bool {
 	if now.wall.Sub(last.cut.wall) >= s.basePeriodic || now.mono.Sub(last.cut.mono) >= s.basePeriodic {
 		return true
 	}
-	cooled := now.wall.Sub(last.uploaded.wall) >= s.baseCooldown || now.mono.Sub(last.uploaded.mono) >= s.baseCooldown
+	cooled := now.mono.Sub(last.uploaded) >= s.baseCooldown
 	return s.bytes[shard] > max(last.liveBytes, s.baseMinBytes) && cooled
 }
 
@@ -783,7 +768,7 @@ func (s *Shipper) check(ctx context.Context) error {
 		return err
 	}
 	s.flushLedgerEvents(ctx)
-	s.nextLook = s.now().add(lookInterval)
+	s.nextLook = s.now().mono.Add(lookInterval)
 	return s.adopt(ctx, adoptBoot, opt.None[ids.ShardID]())
 }
 
@@ -862,7 +847,7 @@ func (s *Shipper) adopt(ctx context.Context, mode adoptMode, newHoleShard opt.Va
 		if old, ok := s.lastBase[b.ShardID]; !ok || taken.After(old.cut.wall) {
 			s.lastBase[b.ShardID] = baseRecord{
 				cut:       baseCut{wall: taken, mono: mono},
-				uploaded:  baseUploaded{wall: taken, mono: mono},
+				uploaded:  mono,
 				liveBytes: int64(b.LiveBytes),
 			}
 		}
@@ -873,7 +858,7 @@ func (s *Shipper) adopt(ctx context.Context, mode adoptMode, newHoleShard opt.Va
 		needResolve := !fromKnown || (!toKnown && last.Commit.LastRestorable.IsSome())
 		s.resolveRangePending = needResolve
 		if needResolve {
-			s.nextRange = instant{}
+			s.nextRange = clock.Mono{}
 		}
 	}
 	s.syncUnrestorable(ctx, mode != adoptBoot, newHoleShard, last)
@@ -893,18 +878,24 @@ func (s *Shipper) syncRestorableFromMemory(ctx context.Context, last ledger.Comm
 	}
 	var to opt.Val[time.Time]
 	if last.Commit.Restorable {
-		s.cachedRestorableTo = opt.Some(restorableCutCache{place: last.Commit.Place, cut: last.Commit.CutTime})
-		to = opt.Some(time.Unix(0, int64(last.Commit.CutTime)).UTC())
+		date := last.Commit.Date()
+		s.cachedRestorableTo = opt.Some(restorableCutCache{place: last.Commit.Place, date: date})
+		to = opt.Some(time.Unix(0, int64(date)).UTC())
 	} else if place, ok := last.Commit.LastRestorable.Get(); ok {
 		if c, ok := s.cachedRestorableTo.Get(); ok && c.place == place {
-			to = opt.Some(time.Unix(0, int64(c.cut)).UTC())
+			to = opt.Some(time.Unix(0, int64(c.date)).UTC())
 		}
 	}
 	s.mu.Lock()
-	s.restorableFrom = from
 	if to.IsSome() {
 		s.restorableTo = to
 	}
+	if f, hasF := from.Get(); hasF {
+		if t, hasT := s.restorableTo.Get(); hasT && t.Before(f) {
+			from = opt.Some(t)
+		}
+	}
+	s.restorableFrom = from
 	fromKnown = s.restorableFrom.IsSome()
 	toKnown = s.restorableTo.IsSome()
 	s.mu.Unlock()
@@ -922,11 +913,12 @@ func (s *Shipper) updateRestorableRange(ctx context.Context, last ledger.Commit)
 	}
 	var to opt.Val[time.Time]
 	if last.Commit.Restorable {
-		s.cachedRestorableTo = opt.Some(restorableCutCache{place: last.Commit.Place, cut: last.Commit.CutTime})
-		to = opt.Some(time.Unix(0, int64(last.Commit.CutTime)).UTC())
+		date := last.Commit.Date()
+		s.cachedRestorableTo = opt.Some(restorableCutCache{place: last.Commit.Place, date: date})
+		to = opt.Some(time.Unix(0, int64(date)).UTC())
 	} else if place, ok := last.Commit.LastRestorable.Get(); ok {
 		if c, ok := s.cachedRestorableTo.Get(); ok && c.place == place {
-			to = opt.Some(time.Unix(0, int64(c.cut)).UTC())
+			to = opt.Some(time.Unix(0, int64(c.date)).UTC())
 		} else {
 			h, err := s.led.History()
 			if err != nil {
@@ -936,8 +928,9 @@ func (s *Shipper) updateRestorableRange(ctx context.Context, last ledger.Commit)
 			if err != nil {
 				return err
 			}
-			s.cachedRestorableTo = opt.Some(restorableCutCache{place: place, cut: at.Commit.Commit.CutTime})
-			to = opt.Some(time.Unix(0, int64(at.Commit.Commit.CutTime)).UTC())
+			date := at.Commit.Commit.Date()
+			s.cachedRestorableTo = opt.Some(restorableCutCache{place: place, date: date})
+			to = opt.Some(time.Unix(0, int64(date)).UTC())
 		}
 	}
 	var from opt.Val[time.Time]
@@ -962,6 +955,11 @@ func (s *Shipper) updateRestorableRange(ctx context.Context, last ledger.Commit)
 			}
 			s.cachedOldestTime = opt.Some(t)
 			from = opt.Some(time.Unix(0, int64(t)).UTC())
+		}
+	}
+	if f, hasF := from.Get(); hasF {
+		if t, hasT := to.Get(); hasT && t.Before(f) {
+			from = opt.Some(t)
 		}
 	}
 	s.mu.Lock()
@@ -1172,8 +1170,8 @@ func (s *Shipper) logRefusal(ctx context.Context, reason HaltReason, err error) 
 // waitUntil returns the schedule for the next pass due at at: More when at
 // has been reached, or After with the remaining positive duration. It never
 // returns a zero Next, which the executor treats as idle until woken.
-func (s *Shipper) waitUntil(at instant) background.Next {
-	if rem := at.until(s.now()); rem > 0 {
+func (s *Shipper) waitUntil(at clock.Mono) background.Next {
+	if rem := at.Sub(s.now().mono); rem > 0 {
 		return background.Next{After: rem}
 	}
 	return background.Next{More: true}
@@ -1221,7 +1219,7 @@ func (s *Shipper) Step(ctx context.Context) (background.Next, error) {
 		return s.waitUntil(s.nextWAL), nil
 	}
 	s.pass, s.gc = nil, nil
-	s.nextWAL = s.now().add(s.walInterval)
+	s.nextWAL = s.now().mono.Add(s.walInterval)
 	return background.Next{After: s.walInterval}, nil
 }
 
@@ -1262,8 +1260,8 @@ func (s *Shipper) step(ctx context.Context) (failureSubsystem, bool, error) {
 			s.noteSuccess(ctx, subsysRecovery)
 		}
 		return subsysRecovery, true, err
-	case s.nextLook.reached(now) || s.pass == nil && s.gc.waitsForProof(made, proved):
-		s.nextLook = now.add(lookInterval)
+	case !now.mono.Before(s.nextLook) || s.pass == nil && s.gc.waitsForProof(made, proved):
+		s.nextLook = now.mono.Add(lookInterval)
 		err := s.look(ctx)
 		if err == nil {
 			s.noteSuccess(ctx, subsysLook)
@@ -1275,18 +1273,18 @@ func (s *Shipper) step(ctx context.Context) (failureSubsystem, bool, error) {
 			s.noteSuccess(ctx, subsysWAL)
 		}
 		return subsysWAL, true, err
-	case s.nextWAL.reached(now):
-		s.nextWAL = now.add(s.walInterval)
+	case !now.mono.Before(s.nextWAL):
+		s.nextWAL = now.mono.Add(s.walInterval)
 		for _, id := range s.host.ShardIDs() {
 			if s.baseDue(id, now) {
 				s.enqueueBase(id)
 			}
 		}
-		cut, err := s.host.CloseCut(ctx)
+		cut, date, err := s.host.CloseCut(ctx)
 		if err != nil {
 			return subsysWAL, false, err
 		}
-		s.startPass(cut, false)
+		s.startPass(cut, date, false)
 		return subsysWAL, true, nil
 	case s.base != nil || len(s.baseQueue) > 0 && !s.host.IsDiskFull():
 		more, err := s.stepBase(ctx)
@@ -1294,19 +1292,19 @@ func (s *Shipper) step(ctx context.Context) (failureSubsystem, bool, error) {
 			return subsysBase, false, nil
 		}
 		return subsysBase, more, err
-	case s.gc != nil && s.gcReady() || s.gc == nil && s.nextGC.reached(now):
+	case s.gc != nil && s.gcReady() || s.gc == nil && !now.mono.Before(s.nextGC):
 		err := s.stepGC(ctx, now)
 		if err == nil && s.gc == nil {
-			s.nextGC = now.add(s.gcInterval)
+			s.nextGC = now.mono.Add(s.gcInterval)
 			s.noteSuccess(ctx, subsysGC)
 		}
 		return subsysGC, err == nil, err
-	case s.resolveRangePending && s.nextRange.reached(now):
+	case s.resolveRangePending && !now.mono.Before(s.nextRange):
 		s.resolveRangePending = false
 		if last, ok := s.led.Last().Get(); ok {
 			if err := s.updateRestorableRange(ctx, last); err != nil {
 				s.resolveRangePending = true
-				s.nextRange = now.add(lookInterval)
+				s.nextRange = now.mono.Add(lookInterval)
 				return subsysRange, false, err
 			}
 		}

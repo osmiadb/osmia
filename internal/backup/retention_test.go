@@ -10,6 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/backup/internal/ledger"
 	"github.com/osmiadb/osmia/internal/backup/objstore"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -100,7 +101,7 @@ func TestEachTimeInTheRetentionRestores(t *testing.T) {
 		if i%5 == 2 {
 			s.base(t, h.shards[i%2])
 		}
-		s.nextGC = instant{}
+		s.nextGC = clock.Mono{}
 		s.pass(t)
 		s.host.clk.Advance(time.Minute)
 		s.pass(t)
@@ -137,7 +138,7 @@ func TestRetentionWaitsForReadersAndForAProof(t *testing.T) {
 		s.put(t)
 		s.base(t, h.shards[i%len(h.shards)])
 		s.pass(t)
-		s.nextGC = instant{}
+		s.nextGC = clock.Mono{}
 		s.pass(t)
 	}
 	known, _ := s.led.Item()
@@ -154,7 +155,7 @@ func TestRetentionWaitsForReadersAndForAProof(t *testing.T) {
 	if _, err := store.Get(t.Context(), first); err != nil {
 		t.Fatalf("commit before closed place missing early: %v", err)
 	}
-	s.nextGC = instant{}
+	s.nextGC = clock.Mono{}
 	s.pass(t)
 	if _, err := store.Get(t.Context(), first); err != nil {
 		t.Errorf("commit went 59 minutes after close: %v", err)
@@ -180,7 +181,7 @@ func TestRetentionWaitsForReadersAndForAProof(t *testing.T) {
 			t.Errorf("delete began while commit %d is proved, want > %d (made at end of GC listing)", proved, madeAtListEnd)
 		}
 	})
-	s.nextGC = instant{}
+	s.nextGC = clock.Mono{}
 	s.pass(t)
 	s.pass(t)
 	if _, err := store.Get(t.Context(), first); !errors.Is(err, objstore.ErrNotFound) || deleted == 0 {
@@ -195,7 +196,7 @@ func TestRetentionWaitsForReadersAndForAProof(t *testing.T) {
 func TestATimeBeforeTheOldestCommitIsOutside(t *testing.T) {
 	store, h := objstore.NewMem(), realHost(t)
 	s := &story{life: startLife(t, store, h), store: store}
-	s.nextGC = instant{wall: h.clk.Now().Add(10_000 * time.Hour), mono: s.now().mono.Add(10_000 * time.Hour)}
+	s.nextGC = s.now().mono.Add(10_000 * time.Hour)
 	round := func(shards ...ids.ShardID) (base, named time.Time) {
 		h.clk.Advance(20 * time.Minute)
 		s.put(t)
@@ -277,9 +278,10 @@ func TestATimeBeforeTheOldestCommitIsOutside(t *testing.T) {
 	h.clk.Advance(time.Minute)
 	s.put(t)
 	s.pass(t)
-	// Write an equal-cut commit directly via startPass(prevCut, true).
+	// Write an equal-cut commit directly via startPass(prevCut, prevCut, true).
 	prev, _ := s.led.Last().Get()
-	s.startPass(time.Unix(0, int64(prev.Commit.CutTime)).UTC(), true)
+	prevCut := time.Unix(0, int64(prev.Commit.CutTime)).UTC()
+	s.startPass(ids.StampOf(prevCut), ids.EpochMicrosOf(prevCut), true)
 	for s.Shipper.pass != nil {
 		if err := s.stepPass(t.Context()); err != nil {
 			t.Fatal(err)
@@ -380,7 +382,7 @@ func TestTheWorkOfRetentionFollowsWhatItCloses(t *testing.T) {
 		const closed, bases = 8, 4
 		store, h := newRecordingStore(objstore.NewMem()), realHost(t)
 		s := &story{life: startLife(t, store, h), store: store}
-		s.nextGC = instant{wall: h.clk.Now().Add(100_000 * time.Hour), mono: s.now().mono.Add(100_000 * time.Hour)}
+		s.nextGC = s.now().mono.Add(100_000 * time.Hour)
 		var ends []time.Time
 		for range closed + bases {
 			h.clk.Advance(10 * time.Minute)
@@ -421,7 +423,7 @@ func TestTheWorkOfACommitAndAStartIsConstant(t *testing.T) {
 	run := func(rounds int) (commit, start, firstStep int, commitOps, startOps []string) {
 		store, h := newRecordingStore(objstore.NewMem()), realHost(t)
 		s := &story{life: startLife(t, store, h), store: store}
-		s.nextGC = instant{wall: h.clk.Now().Add(100_000 * time.Hour), mono: s.now().mono.Add(100_000 * time.Hour)}
+		s.nextGC = s.now().mono.Add(100_000 * time.Hour)
 		for range rounds {
 			h.clk.Advance(time.Minute)
 			s.put(t)
@@ -435,14 +437,14 @@ func TestTheWorkOfACommitAndAStartIsConstant(t *testing.T) {
 		commitOps = slices.Clone(store.ops)
 		store.ops = nil
 		restarted := newLife(t, store, h)
-		restarted.nextGC = instant{wall: h.clk.Now().Add(100_000 * time.Hour), mono: restarted.now().mono.Add(100_000 * time.Hour)}
+		restarted.nextGC = restarted.now().mono.Add(100_000 * time.Hour)
 		if err := restarted.VerifyDestinationAtBoot(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		start = len(store.ops)
 		startOps = slices.Clone(store.ops)
-		restarted.nextWAL = restarted.now().add(time.Hour)
-		restarted.nextLook = restarted.now().add(time.Hour)
+		restarted.nextWAL = restarted.now().mono.Add(time.Hour)
+		restarted.nextLook = restarted.now().mono.Add(time.Hour)
 		if _, err := restarted.Step(t.Context()); err != nil {
 			t.Fatal(err)
 		}

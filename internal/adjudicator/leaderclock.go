@@ -99,11 +99,23 @@ func (l *LeaderClock) Next(cause opt.Val[ids.Stamp]) (ids.Stamp, ids.EpochMicros
 // mu, it reads closed from stampNow and sets last to closed + 1us so every
 // subsequent stamp is strictly after closed.
 func (l *LeaderClock) ReserveClosedTime() ids.Stamp {
+	closed, _ := l.ReserveClosedCut()
+	return closed
+}
+
+// ReserveClosedCut closes all stamps at or before the returned stamp and
+// returns the wall-clock date W read at the same instant.
+func (l *LeaderClock) ReserveClosedCut() (ids.Stamp, ids.EpochMicros) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	closed := l.stampNow()
+	w := l.base.Now()
+	date := ids.EpochMicrosOf(w)
+	closed := ids.StampOf(w)
+	if last, ok := l.last.Get(); ok && closed < last && !defectOn(defectLeaderTimeGoesBack) {
+		closed = last
+	}
 	l.last = opt.Some(closed.Next())
-	return closed
+	return closed, date
 }
 
 // stampNow is StampNow for a caller that holds mu.

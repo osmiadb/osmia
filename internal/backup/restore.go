@@ -32,8 +32,10 @@ type RestoreOptions struct {
 	FS      vfs.FS
 	Store   objstore.Reader
 	DataDir string
-	// ToTime selects an explicit point in time in [TMin, TSafe]. When None,
-	// Restore replays all entries up to TSafe.
+	// ToTime selects an explicit wall-clock date at or before TSafe (a date).
+	// A value below TMin is accepted when a dated commit at or before ToTime
+	// exists. When None, Restore replays up to the cut stamp of the last
+	// restorable commit.
 	ToTime  opt.Val[time.Time]
 	Quiesce bool
 	// Clock supplies the clock used by restored State Machine KV engines.
@@ -51,6 +53,7 @@ type RestoreResult struct {
 	CutTime          backupfmt.UnixNanos
 	TMin             backupfmt.UnixNanos
 	TSafe            backupfmt.UnixNanos
+	ClockWentBack    bool
 	Shards           []ids.ShardID
 	SeedLSNs         []commitlog.SeedShard
 }
@@ -308,6 +311,7 @@ func Restore(ctx context.Context, opts RestoreOptions) (res RestoreResult, retEr
 		CutTime:          cutTime,
 		TMin:             reader.Window().TMin,
 		TSafe:            reader.Window().TSafe,
+		ClockWentBack:    reader.ClockWentBack(),
 		Shards:           finalShards,
 		SeedLSNs:         seedLSNs,
 	}, nil

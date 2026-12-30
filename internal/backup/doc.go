@@ -25,11 +25,14 @@
 //
 // # Commits, cuts, and bases
 //
-//   - Each WAL pass obtains one closed cut time across all shards from
-//     Host.CloseCut and includes every entry up to that cut and none after it.
-//     Small WAL payloads (up to 256 KiB total per commit) are stored inline in
-//     the commit; larger payloads are written as external objects named with
-//     commit sequence, boot sequence, object counter, and hash prefix.
+//   - Each WAL pass obtains one closed cut stamp and wall-clock date W read at
+//     the same moment across all shards from Host.CloseCut and includes every
+//     entry up to that cut stamp and none after it. Each commit stores the cut
+//     date only when it differs from the cut stamp, along with the place of the
+//     preceding commit that carries its own cut date. Small WAL payloads (up to
+//     256 KiB total per commit) are stored inline in the commit; larger
+//     payloads are written as external objects named with commit sequence, boot
+//     sequence, object counter, and hash prefix.
 //   - A base checkpoint enters a commit's BaseState only after the preceding
 //     commit's cut time has reached the base's cut time and its end LSN has
 //     reached the base's checkpoint LSN.
@@ -38,20 +41,23 @@
 //     transitions Restorable back to true has a strictly later cut time than
 //     the commit before it. Entering and leaving a gap emit
 //     backup_unrestorable_started and backup_unrestorable_recovered once each.
-//   - Without new entries, a keepalive commit runs once a minute (advancing
-//     only the cut time) so backup_restorable_to stays current and a copy
-//     started after that commit is refused.
-//   - Lag counts from the last restorable commit made (and stays near zero
-//     while idle only when the latest restorable commit is also proved).
+//   - Without new entries, a keepalive commit runs once a minute on the
+//     monotonic clock (advancing only the cut time) so backup_restorable_to
+//     stays current and a copy started after that commit is refused.
+//   - Lag is elapsed monotonic time since the last pass that found everything
+//     sent (while idle, only when the latest restorable commit is also proved).
 //     Unshipped WAL bytes still count until Look proves the commit and releases
 //     local WAL.
+//   - backup_restorable_to reports the date of the last restorable commit.
+//     backup_restorable_from reports the earlier of OldestTime and that date.
 //
 // # Base uploads and file reuse
 //
 //   - A base is triggered when WAL bytes since the previous base exceed
-//     max(lastLiveBytes, 4 MiB) after the 5-minute upload-end cooldown, when
-//     156 hours have passed since the previous base's wall or monotonic cut
-//     time, when the shard has no base yet, or when the shard has a WAL gap.
+//     max(lastLiveBytes, 4 MiB) after the 5-minute monotonic upload-end
+//     cooldown, when 156 hours have passed since the previous base's wall or
+//     monotonic cut time, when the shard has no base yet, or when the shard has
+//     a WAL gap.
 //   - A base reuses file object keys only from the immediately preceding
 //     state's base of the same shard, so file lifetimes stay contiguous and
 //     one manifest per shard suffices for retention. Re-uploaded content gets
@@ -87,12 +93,39 @@
 //   - Deletions wait until a commit made after listing up to 10,000 names is
 //     proved. A round with more names continues immediately without waiting
 //     another hour, and a failed round retries immediately on the next wake.
-//   - After sweeping, the round maps now - retention via History.Search
-//     (choosing the earliest commit of equal cut when falling back to the last
-//     restorable commit before the edge), computes the earliest WAL commit
-//     needed by that commit's bases and its OldestTime, and calls ledger.Close
-//     even when no place moves. A Close item accepted from another writer with
-//     a different retention emits backup_closed_with_different_retention.
+//   - After sweeping, the round maps Host.DeletableUpTo() - retention via
+//     History.Search (choosing the earliest commit of equal cut when falling
+//     back to the last restorable commit before the edge), computes the
+//     earliest WAL commit needed by that commit's bases and its OldestTime, and
+//     calls ledger.Close even when no place moves. A Close item accepted from
+//     another writer with a different retention emits
+//     backup_closed_with_different_retention.
+//
+// # Clock error limits
+//
+//   - While the wall clock runs ahead, ranges close too early by at most 24
+//     times the length of the error plus 25 minutes.
+//   - A jump of the wall clock during the hour before a deletion can break a
+//     restore reading at that moment; start the restore again.
+//   - After a clock that ran ahead, ranges close and files are deleted late by
+//     at most the length of the error, so deleted data stays at the destination
+//     that much longer.
+//   - When a base was taken while the wall clock was ahead and the server
+//     restarts often, the next base runs late by the length of the error.
+//   - No date selects a state from the wrong time itself when later entries
+//     carry earlier dates.
+//   - Date search inspects commit dates. When the wall clock steps back over
+//     a target date and forward again between two commits (normally one minute
+//     apart, or longer while the destination does not answer), the restore does
+//     not observe that dip and selects the earlier state.
+//   - After a clock that ran behind, any target date between the wrong date
+//     and the start of the error selects the state right after the error (also
+//     when the target precedes OldestTime), and restore output notes that the
+//     clock went back.
+//   - When the first base was uploaded while the wall clock was ahead,
+//     backup_restorable_from shows the same date as backup_restorable_to for
+//     the length of the error. Restoring to an earlier date still works.
+//   - Takeover displays the stamp of the last local entry as its time.
 //
 // # Boot verification, permanent halts, and clock reads
 //
@@ -159,10 +192,13 @@
 //
 // OpenSnapshotReader opens the destination read-only without writing to it,
 // distinguishing empty destinations, old-format destinations, and histories
-// with no restorable commit yet. RestoreWindow is the closed interval
-// [TMin, TSafe], where TMin comes from Floor.OldestTime (or History.OldestTime
-// before any Close). Explicit targets are compared against [TMin, TSafe]
-// before calling History.Search.
+// with no restorable commit yet. RestoreWindow is the closed date interval
+// [TMin, TSafe], where TSafe is the date of the last restorable commit and
+// TMin is the earlier of OldestTime and TSafe. Explicit target dates are
+// rejected above TSafe and resolved through ledger.History.SearchDate
+// (rejecting targets before OldestTime only when no dated commit at or before
+// the target exists). A restore without a target date ends at the cut stamp of
+// the last restorable commit.
 //
 // # Takeover and BackupSource lifecycle
 //

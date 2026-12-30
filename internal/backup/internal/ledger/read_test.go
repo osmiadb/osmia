@@ -1340,3 +1340,207 @@ func TestReadRejectsMismatchedEnvelopeDatabaseID(t *testing.T) {
 		t.Fatalf("Head() err = %v, want mismatch naming %s and %s", err, dh2.DatabaseID(), dh1.DatabaseID())
 	}
 }
+
+func putCommitWithDate(
+	t *testing.T,
+	store objstore.Store,
+	ownDB byte,
+	destID backupfmt.DestinationID,
+	hist backupfmt.HistoryRef,
+	seq backupfmt.CommitSeq,
+	prev opt.Val[backupfmt.CommitID],
+	cut backupfmt.UnixNanos,
+	cutDate opt.Val[backupfmt.UnixNanos],
+	lastDated opt.Val[backupfmt.Place],
+	restorable bool,
+	lastRestorable opt.Val[backupfmt.Place],
+) Commit {
+	t.Helper()
+	pidRaw := make([]byte, backupfmt.ProcessIDSize)
+	pidRaw[0] = 1
+	pid, err := backupfmt.ProcessIDFromBytes(pidRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonceRaw := make([]byte, backupfmt.CommitNonceSize)
+	nonceRaw[0] = byte(hist.Index)
+	nonceRaw[1] = byte(seq)
+	nonce, err := backupfmt.CommitNonceFromBytes(nonceRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bases backupfmt.CommitBases = backupfmt.NoBases{}
+	if restorable {
+		bases = backupfmt.NewBases{State: backupfmt.BaseState{Bases: []backupfmt.ShardBase{{
+			ShardID:       "meta",
+			CheckpointLSN: 1,
+			CutTime:       cut,
+			Manifest:      fileKeyFor(t, destID, hist, seq, "meta"),
+			LiveBytes:     1,
+			WalFrom:       backupfmt.Place{History: hist.Index, Seq: 1},
+			TakenAt:       cut,
+		}}}}
+	}
+	c := backupfmt.Commit{
+		Version:          backupfmt.CommitVersion,
+		Place:            backupfmt.Place{History: hist.Index, Seq: seq},
+		PreviousCommitID: prev,
+		BootSeq:          1,
+		BootID:           pid,
+		CutTime:          cut,
+		CutDate:          cutDate,
+		LastDated:        lastDated,
+		Restorable:       restorable,
+		LastRestorable:   lastRestorable,
+		Bases:            bases,
+		Nonce:            nonce,
+	}
+	payload, err := backupfmt.EncodeCommit(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, err := backupfmt.EncodeEnvelope(dbID(t, ownDB), payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := backupfmt.CommitKey(destID, hist, seq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PutExclusive(t.Context(), key, env); err != nil {
+		t.Fatal(err)
+	}
+	return Commit{Commit: c, ID: backupfmt.CommitIDOf(payload)}
+}
+
+func fileKeyFor(t *testing.T, dest backupfmt.DestinationID, hist backupfmt.HistoryRef, seq backupfmt.CommitSeq, shard ids.ShardID) backupfmt.ObjectKey {
+	t.Helper()
+	sum := sha256.Sum256([]byte("manifest"))
+	k, err := backupfmt.FileKey(dest, hist, seq, shard, 1, sum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+func TestSearchDateRestorableAndOldestPlaceBounds(t *testing.T) {
+	noScan := func(At, backupfmt.UnixNanos, backupfmt.UnixNanos) (opt.Val[backupfmt.UnixNanos], error) {
+		return opt.None[backupfmt.UnixNanos](), nil
+	}
+	newHist := func(t *testing.T) (objstore.Store, backupfmt.DestinationID, backupfmt.HistoryRef) {
+		t.Helper()
+		store := objstore.NewMem()
+		dh := identity(t, 1, 1, 1)
+		h1 := backupfmt.HistoryRef{Index: 1, ID: dh.HistoryID()}
+		firstID := itemID(t, 1)
+		destID := backupfmt.DestinationIDOf(firstID)
+		writeItem(t, store, 1, backupfmt.StartItem{
+			Version: backupfmt.LogItemVersion, ID: firstID, WrittenAt: 1, Identity: dh, Current: h1,
+		})
+		return store, destID, h1
+	}
+
+	t.Run("next_commit_unrestorable", func(t *testing.T) {
+		store, destID, h1 := newHist(t)
+		c1 := putCommitWithDate(t, store, 1, destID, h1, 1, opt.None[backupfmt.CommitID](), 1000, opt.Some(backupfmt.UnixNanos(100)), opt.None[backupfmt.Place](), true, opt.None[backupfmt.Place]())
+		c2 := putCommitWithDate(t, store, 1, destID, h1, 2, opt.Some(c1.ID), 1001, opt.Some(backupfmt.UnixNanos(300)), opt.Some(c1.Commit.Place), false, opt.Some(c1.Commit.Place))
+		h, err := ReadHistory(t.Context(), store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		head, err := h.Head(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Strictly inside gap (target > dated.Date()): returns DateGap at c2.
+		match, err := h.SearchDate(t.Context(), head, opt.Some(c1.Commit.Place), 100, 200, noScan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dg, ok := match.(DateGap)
+		if !ok || dg.At.Commit.Commit.Place != c2.Commit.Place {
+			t.Fatalf("SearchDate(200) = %#v, want DateGap at %v", match, c2.Commit.Place)
+		}
+		// Exactly at dated.Date() when dated is restorable: returns DateFound at c1.
+		match, err = h.SearchDate(t.Context(), head, opt.Some(c1.Commit.Place), 100, 100, noScan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		df, ok := match.(DateFound)
+		if !ok || df.At.Commit.Commit.Place != c1.Commit.Place {
+			t.Fatalf("SearchDate(100) = %#v, want DateFound at %v", match, c1.Commit.Place)
+		}
+	})
+
+	t.Run("dated_commit_unrestorable_with_unrestorable_next", func(t *testing.T) {
+		store, destID, h1 := newHist(t)
+		c1 := putCommitWithDate(t, store, 1, destID, h1, 1, opt.None[backupfmt.CommitID](), 1000, opt.Some(backupfmt.UnixNanos(100)), opt.None[backupfmt.Place](), false, opt.None[backupfmt.Place]())
+		putCommitWithDate(t, store, 1, destID, h1, 2, opt.Some(c1.ID), 1001, opt.Some(backupfmt.UnixNanos(300)), opt.Some(c1.Commit.Place), false, opt.None[backupfmt.Place]())
+		h, err := ReadHistory(t.Context(), store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		head, err := h.Head(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		match, err := h.SearchDate(t.Context(), head, opt.Some(c1.Commit.Place), 100, 100, noScan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := match.(DateGap); !ok {
+			t.Fatalf("SearchDate(100) with unrestorable dated and next = %#v, want DateGap", match)
+		}
+	})
+
+	t.Run("dated_commit_unrestorable_at_end", func(t *testing.T) {
+		store, destID, h1 := newHist(t)
+		c1 := putCommitWithDate(t, store, 1, destID, h1, 1, opt.None[backupfmt.CommitID](), 1000, opt.Some(backupfmt.UnixNanos(100)), opt.None[backupfmt.Place](), false, opt.None[backupfmt.Place]())
+		h, err := ReadHistory(t.Context(), store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		head, err := h.Head(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		match, err := h.SearchDate(t.Context(), head, opt.Some(c1.Commit.Place), 100, 150, noScan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dg, ok := match.(DateGap)
+		if !ok || dg.At.Commit.Commit.Place != c1.Commit.Place {
+			t.Fatalf("SearchDate(150) at unrestorable head = %#v, want DateGap at %v", match, c1.Commit.Place)
+		}
+	})
+
+	t.Run("findDated_stops_at_oldestPlace", func(t *testing.T) {
+		store, destID, h1 := newHist(t)
+		c1 := putCommitWithDate(t, store, 1, destID, h1, 1, opt.None[backupfmt.CommitID](), 1000, opt.Some(backupfmt.UnixNanos(100)), opt.None[backupfmt.Place](), false, opt.None[backupfmt.Place]())
+		c2 := putCommitWithDate(t, store, 1, destID, h1, 2, opt.Some(c1.ID), 1001, opt.None[backupfmt.UnixNanos](), opt.Some(c1.Commit.Place), true, opt.None[backupfmt.Place]())
+		putCommitWithDate(t, store, 1, destID, h1, 3, opt.Some(c2.ID), 1002, opt.Some(backupfmt.UnixNanos(200)), opt.Some(c1.Commit.Place), true, opt.Some(c2.Commit.Place))
+		h, err := ReadHistory(t.Context(), store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		head, err := h.Head(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		match, err := h.SearchDate(t.Context(), head, opt.Some(c2.Commit.Place), 1001, 150, noScan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := match.(DateBeforeOldest); !ok {
+			t.Fatalf("SearchDate(150) with oldestPlace=c2 = %#v, want DateBeforeOldest", match)
+		}
+		// Direct check that findDated refuses cur itself when cur < oldestPlace.
+		c1At, err := h.Find(t.Context(), c1.Commit.Place)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, found, err := h.findDated(t.Context(), c1At, c1.Commit.Place, opt.Some(c2.Commit.Place), 150); err != nil || found {
+			t.Fatalf("findDated(cur=c1, oldestPlace=c2) = (%#v, %t, %v), want found=false", got, found, err)
+		}
+	})
+}

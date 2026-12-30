@@ -1053,7 +1053,13 @@ func uploadInitialBaseAndCommit1(
 	}
 
 	commit1Cut := latestCut
+	var lastDated opt.Val[backupfmt.Place]
 	if wc, hasCut := plan.CutState.(ledger.TakeoverWithCut); hasCut {
+		if wc.CutCommit.Commit.CutDate.IsSome() {
+			lastDated = opt.Some(wc.CutCommit.Commit.Place)
+		} else {
+			lastDated = wc.CutCommit.Commit.LastDated
+		}
 		if wc.Cut.ToTime > commit1Cut {
 			commit1Cut = wc.Cut.ToTime
 		}
@@ -1066,6 +1072,10 @@ func uploadInitialBaseAndCommit1(
 			}
 			commit1Cut = oldest.Time + 1
 		}
+	}
+	var cutDate opt.Val[backupfmt.UnixNanos]
+	if nowNanos := backupfmt.UnixNanos(now.UnixNano()); nowNanos < commit1Cut {
+		cutDate = opt.Some(nowNanos)
 	}
 	// Advance termclock lower limit strictly before commit 1 goes out so the
 	// first entry after takeover can never precede the cut time.
@@ -1086,6 +1096,8 @@ func uploadInitialBaseAndCommit1(
 		BootSeq:    1,
 		BootID:     bootID,
 		CutTime:    commit1Cut,
+		CutDate:    cutDate,
+		LastDated:  lastDated,
 		Restorable: true,
 		Ends:       ends,
 		Bases:      backupfmt.NewBases{State: backupfmt.BaseState{Bases: bases}},

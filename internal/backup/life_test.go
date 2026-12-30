@@ -13,6 +13,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/backup/internal/ledger"
 	"github.com/osmiadb/osmia/internal/backup/objstore"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -100,9 +101,9 @@ func startLife(t *testing.T, store objstore.Store, host *fakeHost) life {
 
 func (l life) pass(t *testing.T) {
 	t.Helper()
-	l.nextWAL = instant{}
+	l.nextWAL = clock.Mono{}
 	driveUntilIdle(t, l.Shipper, 512)
-	l.nextLook = instant{}
+	l.nextLook = clock.Mono{}
 	driveUntilIdle(t, l.Shipper, 512)
 }
 
@@ -202,13 +203,13 @@ func TestShipperDeadlinesWakeOnWallClockJump(t *testing.T) {
 	if next, err := s.Step(t.Context()); err != nil || next.More || next.After <= 0 {
 		t.Fatalf("after idle Step = (%+v, %v), want More=false After>0", next, err)
 	}
-	clk.Advance(defaultKeepaliveInterval + lookInterval)
+	clk.AdvanceWall(defaultKeepaliveInterval + lookInterval)
 	next, err := s.Step(t.Context())
 	if err != nil {
 		t.Fatalf("Step after wall jump: %v", err)
 	}
-	if !next.More {
-		t.Fatalf("after wall jump with unmoved monotonic clock, Step returned More=false After=%s; want More=true", next.After)
+	if next.More || next.After <= 0 {
+		t.Fatalf("after wall jump with unmoved monotonic clock, Step returned More=%t After=%s; want More=false After>0", next.More, next.After)
 	}
 }
 
@@ -217,13 +218,17 @@ func TestCommitPassRecordsCutTimeNotFinishTime(t *testing.T) {
 	l := startLife(t, store, h)
 	h.clk.Advance(time.Millisecond)
 	l.pass(t)
-	cut := h.clk.Now()
-	l.nextWAL = l.now().add(time.Hour)
-	l.startPass(cut, true)
+	cut, date, err := h.CloseCut(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	startMono := l.now().mono
+	l.nextWAL = startMono.Add(time.Hour)
+	l.startPass(cut, date, true)
 	h.clk.Advance(2 * time.Second)
 	driveUntilIdle(t, l.Shipper, 64)
-	if !l.written.wall.Equal(cut) {
-		t.Fatalf("written.wall = %s, want cut %s", l.written.wall, cut)
+	if l.written != startMono {
+		t.Fatalf("written = %v, want pass start %v", l.written, startMono)
 	}
 	lag, ok := l.Stats().Lag.Get()
 	if !ok || lag < 2*time.Second {

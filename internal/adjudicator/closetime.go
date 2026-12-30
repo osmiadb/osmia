@@ -33,20 +33,21 @@ func (a *Adjudicator) CloseTime(ctx context.Context) (ids.Stamp, error) {
 // CloseTimeAtStop is CloseTime on a node that stops and leads the shard until
 // its Journal closes. At the limit of the stop, StopWaiting ends the waits of
 // the commits, and the term goes on. So CloseTimeAtStop waits for the Journal
-// until ctx ends, also after StopWaiting.
-func (a *Adjudicator) CloseTimeAtStop(ctx context.Context) (ids.Stamp, error) {
-	closed := a.clock.ReserveClosedTime()
+// until ctx ends, also after StopWaiting. It returns the closed stamp and the
+// wall-clock date read at the same instant.
+func (a *Adjudicator) CloseTimeAtStop(ctx context.Context) (ids.Stamp, ids.EpochMicros, error) {
+	closed, date := a.clock.ReserveClosedCut()
 	if err := a.lockRead(ctx); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	ticket := a.appender.lastTicket
 	a.unlock()
 	if !ticket.IsZero() {
 		if err := a.appender.journal.WaitCommitted(ctx, ticket); err != nil {
-			return 0, fmt.Errorf("wait for closed timestamp ticket at LSN %d at the stop: %w", ticket.LSN(), err)
+			return 0, 0, fmt.Errorf("wait for closed timestamp ticket at LSN %d at the stop: %w", ticket.LSN(), err)
 		}
 	}
-	return closed, nil
+	return closed, date, nil
 }
 
 // WaitClosed acquires and releases serial to observe the last appended ticket

@@ -449,7 +449,7 @@ func copyStore(t *testing.T, from *objstore.Mem) *objstore.Mem {
 
 func runGC(t *testing.T, l life) {
 	t.Helper()
-	l.nextGC = instant{}
+	l.nextGC = clock.Mono{}
 	l.gc = &gcPass{}
 	for l.gc != nil {
 		if err := l.stepGC(t.Context(), l.now()); err != nil {
@@ -551,7 +551,7 @@ func TestOldServerStopsAtLookAfterConflictFirstContactAndGC(t *testing.T) {
 		newDH := makeDH(t, h.history.DatabaseID(), 2, 0x22)
 		plantHistory(t, store, dest, 2, newDH, opt.Some(cut), truncatedHost(t, h, newDH, h.clk.Now()), 1, h.clk.Now(), 0x22, true, opt.Some(st), fl)
 
-		old.nextLook = instant{}
+		old.nextLook = clock.Mono{}
 		_, err := old.Step(t.Context())
 		assertExit3ViaHalt(t, err, 1, 2)
 		assertSupersededMark(t, h, h.history, 2)
@@ -569,7 +569,7 @@ func TestOldServerStopsAtLookAfterConflictFirstContactAndGC(t *testing.T) {
 		plantHistory(t, store, dest, 2, dh2, opt.Some(cut), truncatedHost(t, h, dh2, h.clk.Now()), 1, h.clk.Now(), 0x22, true, opt.Some(st), fl)
 		plantHistory(t, store, dest, 3, dh3, opt.None[backupfmt.Cut](), truncatedHost(t, h, dh3, h.clk.Now()), 1, h.clk.Now(), 0x33, true, opt.None[backupfmt.BaseState](), fl)
 
-		old.nextLook = instant{}
+		old.nextLook = clock.Mono{}
 		_, err := old.Step(t.Context())
 		assertExit3ViaHalt(t, err, 1, 3)
 		assertSupersededMark(t, h, h.history, 3)
@@ -704,7 +704,7 @@ func TestUnreachableAfterSupersededRefusesRestart(t *testing.T) {
 
 			switch how {
 			case "look":
-				old.nextLook = instant{}
+				old.nextLook = clock.Mono{}
 				_, err := old.Step(t.Context())
 				assertExit3ViaHalt(t, err, 1, 2)
 			case "after_conflict":
@@ -1163,7 +1163,7 @@ func TestHaltedServerDetectsSuperseded(t *testing.T) {
 		h2.history = makeDH(t, h.history.DatabaseID(), 2, 0x22)
 		startLife(t, store, h2)
 
-		old.nextLook = instant{}
+		old.nextLook = clock.Mono{}
 		_, err = old.Step(t.Context())
 		assertExit3ViaHalt(t, err, 1, 2)
 		assertSupersededMark(t, h, h.history, 2)
@@ -1191,7 +1191,7 @@ func TestLostItemWithUnreadableFirstItemHalts(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	l.nextLook = instant{}
+	l.nextLook = clock.Mono{}
 	if _, err := l.Step(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -1231,7 +1231,7 @@ func TestFloorInParentWithCut(t *testing.T) {
 		s := &story{life: startLife(t, store, h), store: store}
 		// Keep automatic retention idle during setup so closed WAL and commits
 		// remain in history 1 for l2's ancestor sweep to delete.
-		s.nextGC = instant{wall: h.clk.Now().Add(1000 * time.Hour), mono: s.now().mono.Add(1000 * time.Hour)}
+		s.nextGC = s.now().mono.Add(1000 * time.Hour)
 		for i := range 7 {
 			if i > 0 {
 				h.clk.Advance(20 * time.Minute)
@@ -1415,7 +1415,7 @@ func TestMarkWriteFailureHaltsWithWriteFailed(t *testing.T) {
 	plantHistory(t, store, dest, 2, newDH, opt.Some(cut), truncatedHost(t, h, newDH, h.clk.Now()), 1, h.clk.Now(), 0x22, true, opt.Some(st), fl)
 
 	h.keepErr = diskerr.WriteFailed(errors.New("disk full"))
-	old.nextLook = instant{}
+	old.nextLook = clock.Mono{}
 	_, err := old.Step(t.Context())
 	if !errors.Is(err, diskerr.ErrWriteFailed) {
 		t.Fatalf("look with mark write error = %T (%v), want ErrWriteFailed", err, err)
@@ -1533,6 +1533,7 @@ func TestWhatATakeoverThrowsAwayGoes(t *testing.T) {
 			}
 		}
 		<-clock.NewTimer(clock.Real{}, 59*time.Minute).C()
+		rHost.clk.Advance(59 * time.Minute)
 		runGC(t, l)
 		after59 := allObjects(t, store)
 		for name := range afterCut {
@@ -1543,6 +1544,7 @@ func TestWhatATakeoverThrowsAwayGoes(t *testing.T) {
 
 		// After 1 full monotonic hour, everything after the cut in history 1 goes.
 		<-clock.NewTimer(clock.Real{}, time.Minute).C()
+		rHost.clk.Advance(time.Minute)
 		runGC(t, l)
 		finalObjs := allObjects(t, store)
 		removed := 0
@@ -1978,7 +1980,7 @@ func TestRetentionListCountIndependentOfCloseItems(t *testing.T) {
 		}
 		h.clk.Advance(2 * time.Hour)
 		l := newLifeWithRetention(t, rec, h, 1000*time.Hour)
-		l.nextGC = instant{wall: h.clk.Now().Add(1000 * time.Hour), mono: l.now().mono.Add(1000 * time.Hour)}
+		l.nextGC = l.now().mono.Add(1000 * time.Hour)
 		if err := l.VerifyDestinationAtBoot(t.Context()); err != nil {
 			t.Fatal(err)
 		}

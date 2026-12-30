@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/backup/objstore"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -18,9 +19,10 @@ import (
 )
 
 func advanceCloseCut(h *fakeHost) CloseCutFunc {
-	return func(context.Context) (time.Time, error) {
+	return func(context.Context) (cut ids.Stamp, date ids.EpochMicros, err error) {
 		h.clk.Advance(time.Millisecond)
-		return h.clk.Now().UTC(), nil
+		now := h.clk.Now().UTC()
+		return ids.StampOf(now), ids.EpochMicrosOf(now), nil
 	}
 }
 
@@ -60,7 +62,7 @@ func TestTheLastSendAfterClose(t *testing.T) {
 				l.host.clk.Advance(time.Millisecond)
 				l.host.put(t, tenant, "x", "last")
 				l.Shipper.pass = &walPass{
-					cut:             oldCut,
+					cut:             ids.StampOf(oldCut),
 					shards:          l.host.ShardIDs(),
 					ends:            maps.Clone(l.ends),
 					bytes:           maps.Clone(l.bytes),
@@ -296,7 +298,7 @@ func TestTheLastSendWhenAlreadyHalted(t *testing.T) {
 				startLife(t, mem, other)
 				host.clk.Advance(time.Millisecond)
 				host.put(t, tenant, "x", "orig")
-				l.nextWAL = instant{}
+				l.nextWAL = clock.Mono{}
 				driveUntilIdle(t, l.Shipper, 64)
 			},
 		},
@@ -308,7 +310,7 @@ func TestTheLastSendWhenAlreadyHalted(t *testing.T) {
 					t.Fatal(err)
 				}
 				host.clk.Advance(lookInterval + time.Second)
-				l.nextLook = instant{}
+				l.nextLook = clock.Mono{}
 				driveUntilIdle(t, l.Shipper, 64)
 			},
 		},
@@ -331,7 +333,7 @@ func TestTheLastSendWhenAlreadyHalted(t *testing.T) {
 				other := newFakeHost(otherDH, newFakeClock(historyT0), host.shards...)
 				startLife(t, mem, other)
 				// Replace record's destination unreachable boot state via Step.
-				l.nextLook = instant{}
+				l.nextLook = clock.Mono{}
 				driveUntilIdle(t, l.Shipper, 64)
 			},
 		},
@@ -364,9 +366,9 @@ func TestTheLastSendWhenAlreadyHalted(t *testing.T) {
 			}
 			rec.ops = nil
 			closeCutCalled := false
-			if err := l.SendRest(t.Context(), func(context.Context) (time.Time, error) {
+			if err := l.SendRest(t.Context(), func(context.Context) (ids.Stamp, ids.EpochMicros, error) {
 				closeCutCalled = true
-				return time.Time{}, errors.New("closeCut must not be called when halted")
+				return 0, 0, errors.New("closeCut must not be called when halted")
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -536,7 +538,7 @@ func TestHaltedDestinationMissingFromCloseWritesNothingAfterward(t *testing.T) {
 	rec := newRecordingStore(mem)
 	host := realHost(t)
 	l := newLife(t, rec, host)
-	l.nextGC = l.now().add(24 * time.Hour)
+	l.nextGC = l.now().mono.Add(24 * time.Hour)
 	if err := l.VerifyDestinationAtBoot(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -570,9 +572,9 @@ func TestHaltedDestinationMissingFromCloseWritesNothingAfterward(t *testing.T) {
 			}
 			l.base = &baseUploadState{
 				shard:            tenant,
-				cut:              baseCut{wall: host.clk.Now().UTC(), mono: host.clk.Now()},
+				cut:              baseCut{wall: host.clk.Now().UTC(), mono: host.clk.MonoNow()},
 				held:             held,
-				lastProgressMono: host.clk.Now(),
+				lastProgressMono: host.clk.MonoNow(),
 			}
 			l.baseQueue = []ids.ShardID{tenant}
 		}
@@ -581,8 +583,8 @@ func TestHaltedDestinationMissingFromCloseWritesNothingAfterward(t *testing.T) {
 
 	host.clk.Advance(time.Millisecond)
 	host.put(t, tenant, "x", "unsent")
-	l.nextGC = instant{}
-	later := l.now().add(time.Hour)
+	l.nextGC = clock.Mono{}
+	later := l.now().mono.Add(time.Hour)
 	l.nextWAL = later
 	l.nextLook = later
 
@@ -619,7 +621,7 @@ func TestHaltedDestinationMissingFromCloseWritesNothingAfterward(t *testing.T) {
 	// stepHalted), then advance past look, WAL, keepalive, and GC intervals and
 	// run Step, Close, and SendRest.
 	l.Shipper.pass = &walPass{
-		cut:             host.clk.Now().UTC(),
+		cut:             ids.StampOf(host.clk.Now().UTC()),
 		shards:          host.ShardIDs(),
 		ends:            maps.Clone(l.ends),
 		bytes:           maps.Clone(l.bytes),
@@ -632,7 +634,7 @@ func TestHaltedDestinationMissingFromCloseWritesNothingAfterward(t *testing.T) {
 		return nil
 	}
 	rec.ops = nil
-	l.nextLook = l.now().add(24 * time.Hour)
+	l.nextLook = l.now().mono.Add(24 * time.Hour)
 	for range 20 {
 		if _, err := l.Step(t.Context()); err != nil {
 			t.Fatalf("halted Step before lookInterval: %v", err)
@@ -657,8 +659,8 @@ func TestHaltedDestinationMissingFromCloseWritesNothingAfterward(t *testing.T) {
 	if err := l.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := l.SendRest(t.Context(), func(context.Context) (time.Time, error) {
-		return time.Time{}, errors.New("closeCut must not be called when halted")
+	if err := l.SendRest(t.Context(), func(context.Context) (ids.Stamp, ids.EpochMicros, error) {
+		return 0, 0, errors.New("closeCut must not be called when halted")
 	}); err != nil {
 		t.Fatal(err)
 	}

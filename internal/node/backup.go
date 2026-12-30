@@ -37,29 +37,32 @@ func (h nodeBackupHost) ShardIDs() []ids.ShardID {
 	return out
 }
 
-func (h nodeBackupHost) CloseCut(ctx context.Context) (time.Time, error) {
-	closed, err := h.n.ReserveClosedCut(ctx)
-	return closed.UTC(), err
+func (h nodeBackupHost) CloseCut(ctx context.Context) (cut ids.Stamp, date ids.EpochMicros, err error) {
+	return h.n.reserveClosedCutWithDate(ctx)
+}
+
+func (h nodeBackupHost) DeletableUpTo() ids.EpochMicros {
+	return h.n.uptime.DeletableUpTo()
 }
 
 // closeCutAtStop is CloseCut while the node closes. The shards share one clock,
 // so the first time that it closes is before every entry that comes later.
-func (h nodeBackupHost) closeCutAtStop(ctx context.Context) (time.Time, error) {
-	var cut time.Time
-	for _, sh := range h.n.shards {
+func (h nodeBackupHost) closeCutAtStop(ctx context.Context) (cut ids.Stamp, date ids.EpochMicros, err error) {
+	for i, sh := range h.n.shards {
 		adj, err := sh.leading()
 		if err != nil {
-			return time.Time{}, err
+			return 0, 0, err
 		}
-		closed, err := adj.CloseTimeAtStop(ctx)
+		closed, w, err := adj.CloseTimeAtStop(ctx)
 		if err != nil {
-			return time.Time{}, err
+			return 0, 0, err
 		}
-		if cut.IsZero() {
-			cut = closed.Time()
+		if i == 0 {
+			cut = closed
+			date = w
 		}
 	}
-	return cut.UTC(), nil
+	return cut, date, nil
 }
 
 func (h nodeBackupHost) CommittedLSN(shardID ids.ShardID) (logentry.LSN, error) {

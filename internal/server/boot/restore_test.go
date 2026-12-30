@@ -2,19 +2,24 @@ package boot
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/backup"
 	"github.com/osmiadb/osmia/internal/backup/objstore"
+	"github.com/osmiadb/osmia/internal/cli"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	clidefs "github.com/osmiadb/osmia/internal/gen/defs/cli"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/process/config"
@@ -196,4 +201,150 @@ func TestRestoreErrorClassificationAndSuccess(t *testing.T) {
 			t.Fatalf("Run err = %v, want *server.StartupError (exit code 3)", err)
 		}
 	})
+}
+
+type bootOffsetClock struct {
+	base   *clock.Virtual
+	mu     sync.Mutex
+	offset time.Duration
+}
+
+func (c *bootOffsetClock) Now() time.Time {
+	c.mu.Lock()
+	off := c.offset
+	c.mu.Unlock()
+	return c.base.Now().Add(off)
+}
+
+func (c *bootOffsetClock) MonoNow() clock.Mono { return c.base.MonoNow() }
+
+func (c *bootOffsetClock) setOffset(d time.Duration) {
+	c.mu.Lock()
+	c.offset = d
+	c.mu.Unlock()
+}
+
+func TestBootRestoreAndCLIClockWentBackNotice(t *testing.T) {
+	bdir := t.TempDir()
+	srcDir := filepath.Join(t.TempDir(), "src")
+	dstDir := filepath.Join(t.TempDir(), "restored")
+
+	var target time.Time
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		store, err := objstore.Open(ctx, "file://"+bdir, objstore.Options{FS: vfs.OS{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		v := clock.NewVirtual(clock.Real{})
+		sc := &bootOffsetClock{base: v}
+		// Start wall 1h ahead so the first commit's stamp exceeds the later dates.
+		sc.setOffset(time.Hour)
+		logger := logging.New(&bytes.Buffer{}, slog.LevelInfo)
+		h := halt.New(logger, func(int) {})
+		ex1 := backgroundtest.New(t, sc)
+		n1, err := openNode(ctx, server.Deps{
+			Config: config.Config{DataDir: srcDir},
+			Logger: logger,
+			Clock:  sc,
+			Halt:   h,
+		}, vfs.OS{}, nil, ex1, &backup.Options{Store: store, URL: "file://" + bdir, Retention: 24 * time.Hour})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := n1.Lead(ctx); err != nil {
+			_ = n1.Close(ctx, false)
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		_ = ex1.RunUntilQuiet()
+		synctest.Wait()
+		r0, err := backup.OpenSnapshotReader(ctx, store)
+		if err != nil {
+			_ = n1.Close(ctx, false)
+			t.Fatalf("no restorable commit while clock is ahead: %v", err)
+		}
+		if err := r0.Close(); err != nil {
+			_ = n1.Close(ctx, false)
+			t.Fatal(err)
+		}
+		if err := n1.Close(ctx, true); err != nil {
+			t.Fatal(err)
+		}
+
+		// Reopen after stepping wall back by 1h so the watermark floor keeps
+		// stamps 1h ahead while the new commits carry wall dates near t0.
+		sc.setOffset(0)
+		ex2 := backgroundtest.New(t, sc)
+		n2, err := openNode(ctx, server.Deps{
+			Config: config.Config{DataDir: srcDir},
+			Logger: logger,
+			Clock:  sc,
+			Halt:   h,
+		}, vfs.OS{}, nil, ex2, &backup.Options{Store: store, URL: "file://" + bdir, Retention: 24 * time.Hour})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := n2.Lead(ctx); err != nil {
+			_ = n2.Close(ctx, false)
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		_ = ex2.RunUntilQuiet()
+		synctest.Wait()
+		r1, err := backup.OpenSnapshotReader(ctx, store)
+		if err != nil {
+			_ = n2.Close(ctx, false)
+			t.Fatalf("no restorable commit after stepping clock back: %v", err)
+		}
+		afterBack := time.Unix(0, int64(r1.Window().TSafe)).UTC()
+		if err := r1.Close(); err != nil {
+			_ = n2.Close(ctx, false)
+			t.Fatal(err)
+		}
+		target = afterBack.Add(30 * time.Second)
+		backgroundtest.RunFor(t, ex2, v, 65*time.Second)
+		if err := n2.Close(ctx, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	var stdout, stderr bytes.Buffer
+	code := cli.Run(t.Context(), []string{
+		"restore",
+		"--from", "file://" + bdir,
+		"--data-dir", dstDir,
+		"--to-time", target.Format(time.RFC3339Nano),
+	}, cli.IO{
+		Stdout:    &stdout,
+		Stderr:    &stderr,
+		LookupEnv: func(string) (string, bool) { return "", false },
+		Restore: func(ctx context.Context, req cli.RestoreRequest) (cli.RestoreResult, error) {
+			res, err := Restore(ctx, RestoreOptions{
+				From:    req.From,
+				DataDir: req.DataDir,
+				ToTime:  req.ToTime,
+				Quiesce: req.Quiesce,
+			})
+			if err != nil {
+				return cli.RestoreResult{}, err
+			}
+			return cli.RestoreResult{
+				DatabaseID:    res.DatabaseHistory.DatabaseID(),
+				CutTime:       res.CutTime,
+				ShardCount:    res.ShardCount,
+				ClockWentBack: res.ClockWentBack,
+			}, nil
+		},
+	})
+	if code != clidefs.ExitCode0 {
+		t.Fatalf("cli restore exit code = %d, stderr = %q", code.Code(), stderr.String())
+	}
+	wantTarget := target.Format(time.RFC3339Nano)
+	if !strings.Contains(stdout.String(), "clock went back") || !strings.Contains(stdout.String(), wantTarget) {
+		t.Fatalf("stdout = %q, want clock-went-back notice naming %s", stdout.String(), wantTarget)
+	}
 }

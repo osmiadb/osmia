@@ -65,7 +65,7 @@ func TestWhatADeadProcessLeftGoes(t *testing.T) {
 	h.put(t, tenant, "x", "1")
 	h.checkpoint(t, h.shards...)
 	s2 := newLife(t, store, h)
-	s2.nextGC = instant{wall: h.clk.Now().Add(100_000 * time.Hour), mono: s2.now().mono.Add(100_000 * time.Hour)}
+	s2.nextGC = s2.now().mono.Add(100_000 * time.Hour)
 	if err := s2.VerifyDestinationAtBoot(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -76,10 +76,10 @@ func TestWhatADeadProcessLeftGoes(t *testing.T) {
 	h.clk.Advance(time.Second)
 	s2.pass(t)
 	h.clk.Advance(2 * time.Hour)
-	s2.nextGC = instant{}
+	s2.nextGC = clock.Mono{}
 	s2.pass(t)
 	h.clk.Advance(2 * time.Hour)
-	s2.nextGC = instant{}
+	s2.nextGC = clock.Mono{}
 	s2.pass(t)
 	s2.pass(t)
 	if _, err := store.Get(t.Context(), orphanKey); !errors.Is(err, objstore.ErrNotFound) {
@@ -133,7 +133,7 @@ func TestRetentionDuringLargeBaseUploadKeepsNewFiles(t *testing.T) {
 	h.checkpoint(t, h.shards...)
 	s.pass(t)
 	h.clk.Advance(2 * time.Hour)
-	s.nextGC = instant{}
+	s.nextGC = clock.Mono{}
 	s.pass(t) // close old
 
 	// Start a new base upload with two files; pause after uploading the first file
@@ -299,10 +299,10 @@ func TestUnreferencedWALDeletedWhenClosed(t *testing.T) {
 	h.clk.Advance(time.Second)
 	s.pass(t)
 	h.clk.Advance(2 * time.Hour)
-	s.nextGC = instant{}
+	s.nextGC = clock.Mono{}
 	s.pass(t) // close old past made
 	h.clk.Advance(2 * time.Hour)
-	s.nextGC = instant{}
+	s.nextGC = clock.Mono{}
 	s.pass(t) // sweep closed commits and unreferenced WAL
 	s.pass(t)
 	if _, err := store.Get(t.Context(), unreferencedWAL); !errors.Is(err, objstore.ErrNotFound) {
@@ -346,11 +346,11 @@ func TestFileDestinationEmptiedWhileRunningHalts(t *testing.T) {
 	// and then look runs: halt with DESTINATION_MISSING without releasing WAL.
 	before := h.markedShipped[tenant]
 	h.put(t, tenant, "x", "after-wipe-unproved")
-	cut, err := h.CloseCut(t.Context())
+	cut, date, err := h.CloseCut(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.startPass(cut, true)
+	s.startPass(cut, date, true)
 	for s.Shipper.pass != nil {
 		if err := s.stepPass(t.Context()); err != nil {
 			t.Fatal(err)
@@ -366,7 +366,7 @@ func TestFileDestinationEmptiedWhileRunningHalts(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	s.nextLook = instant{}
+	s.nextLook = clock.Mono{}
 	_, err = s.Step(t.Context())
 	if err != nil {
 		t.Fatalf("Step after wipe: %v", err)
@@ -411,7 +411,7 @@ func TestLogItem1DeletedDetectedByRetentionAndBoot(t *testing.T) {
 			h.put(t, tenant, "x", "1")
 			h.checkpoint(t, h.shards...)
 			s.pass(t)
-			s.nextGC = instant{}
+			s.nextGC = clock.Mono{}
 			s.pass(t) // writes log/2 (CloseItem)
 			if err := store.Delete(t.Context(), backupfmt.FirstItemKey()); err != nil {
 				t.Fatal(err)
@@ -427,9 +427,9 @@ func TestLogItem1DeletedDetectedByRetentionAndBoot(t *testing.T) {
 				t.Error("new start accepted destination missing log/1")
 			}
 			// Running retention detects missing log/1 BEFORE step 3 reads the manifest.
-			s.nextGC = instant{}
-			s.nextLook = s.now().add(time.Hour)
-			s.nextWAL = s.now().add(time.Hour)
+			s.nextGC = clock.Mono{}
+			s.nextLook = s.now().mono.Add(time.Hour)
+			s.nextWAL = s.now().mono.Add(time.Hour)
 			s.gc = nil
 			if _, err := s.Step(t.Context()); err != nil {
 				t.Fatalf("retention Step: %v", err)
@@ -447,7 +447,7 @@ func TestLogItem1DeletedDetectedByRetentionAndBoot(t *testing.T) {
 func TestCloseWithDifferentRetentionEmitsAllFourFields(t *testing.T) {
 	store, h := objstore.NewMem(), realHost(t)
 	s1 := newLife(t, store, h) // retention = 1h
-	s1.nextGC = instant{wall: h.clk.Now().Add(100_000 * time.Hour), mono: s1.now().mono.Add(100_000 * time.Hour)}
+	s1.nextGC = s1.now().mono.Add(100_000 * time.Hour)
 	if err := s1.VerifyDestinationAtBoot(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -463,13 +463,13 @@ func TestCloseWithDifferentRetentionEmitsAllFourFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	s2.pass(t)
-	s2.nextGC = instant{}
+	s2.nextGC = clock.Mono{}
 	s2.pass(t)
 	if known, ok := s2.led.Item(); !ok || !known.Item.ItemFloor().IsSome() {
 		t.Fatalf("s2 did not write Close item: ok=%t known=%+v", ok, known)
 	}
 	// Read the Close written by s2 with s1 (configured retention 1h).
-	s1.nextLook = instant{}
+	s1.nextLook = clock.Mono{}
 	if _, err := s1.Step(t.Context()); err != nil {
 		t.Fatalf("s1 look: %v", err)
 	}
@@ -501,7 +501,7 @@ func TestCloseWithDifferentRetentionEmitsAllFourFields(t *testing.T) {
 func TestCloseWithDifferentRetentionDeferredUntilBootSucceeds(t *testing.T) {
 	store, h := objstore.NewMem(), realHost(t)
 	s1 := newLife(t, store, h) // retention = 1h
-	s1.nextGC = instant{wall: h.clk.Now().Add(100_000 * time.Hour), mono: s1.now().mono.Add(100_000 * time.Hour)}
+	s1.nextGC = s1.now().mono.Add(100_000 * time.Hour)
 	if err := s1.VerifyDestinationAtBoot(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -646,7 +646,7 @@ func TestRetentionSweepsOverTenThousandNamesAndRetriesImmediately(t *testing.T) 
 	h.put(t, tenant, "x", "live")
 	h.checkpoint(t, h.shards...)
 	s2 := newLife(t, store, h)
-	s2.nextGC = instant{wall: h.clk.Now().Add(100_000 * time.Hour), mono: s2.now().mono.Add(100_000 * time.Hour)}
+	s2.nextGC = s2.now().mono.Add(100_000 * time.Hour)
 	if err := s2.VerifyDestinationAtBoot(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -657,10 +657,10 @@ func TestRetentionSweepsOverTenThousandNamesAndRetriesImmediately(t *testing.T) 
 	h.clk.Advance(time.Second)
 	s2.pass(t)
 	h.clk.Advance(2 * time.Hour)
-	s2.nextGC = instant{}
+	s2.nextGC = clock.Mono{}
 	s2.pass(t) // writes Close pointing at s2's base (bootSeq=2)
 	h.clk.Advance(2 * time.Hour)
-	s2.nextGC = instant{}
+	s2.nextGC = clock.Mono{}
 	// Inject one transient error during the first GC attempt and verify nextGC stays due.
 	var failOnce atomic.Bool
 	failOnce.Store(true)
@@ -677,8 +677,8 @@ func TestRetentionSweepsOverTenThousandNamesAndRetriesImmediately(t *testing.T) 
 		t.Fatal(err)
 	}
 	beforeNextGC := s2.nextGC
-	s2.nextWAL = s2.now().add(time.Hour)
-	s2.nextLook = s2.now().add(time.Hour)
+	s2.nextWAL = s2.now().mono.Add(time.Hour)
+	s2.nextLook = s2.now().mono.Add(time.Hour)
 	if _, err := s2.Step(t.Context()); err != nil {
 		t.Fatalf("expected transient GC error to be swallowed into retry, got %v", err)
 	}
@@ -692,13 +692,13 @@ func TestRetentionSweepsOverTenThousandNamesAndRetriesImmediately(t *testing.T) 
 		if _, err := s2.Step(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		if s2.gc == nil && s2.nextGC.wall.After(s2.now().wall) {
+		if s2.gc == nil && s2.nextGC.Sub(s2.now().mono) > 0 {
 			break
 		}
 	}
 	for _, idx := range []int{0, 5000, sweepBatch, total - 1} {
 		if _, err := store.Get(t.Context(), keys[idx]); !errors.Is(err, objstore.ErrNotFound) {
-			t.Errorf("planted object %d (%s) still present after %d steps (gc=%v nextGC=%v now=%v delKeys=%d): %v", idx, keys[idx], steps, s2.gc != nil, s2.nextGC.wall, s2.now().wall, len(rec.delKeys), err)
+			t.Errorf("planted object %d (%s) still present after %d steps (gc=%v nextGC=%v now=%v delKeys=%d): %v", idx, keys[idx], steps, s2.gc != nil, s2.nextGC, s2.now().mono, len(rec.delKeys), err)
 		}
 	}
 }
@@ -749,10 +749,14 @@ func TestBaseCadenceCooldownAndPostCutWALBytes(t *testing.T) {
 		if s.baseDue(tenant, s.now()) {
 			t.Error("base due immediately after slow upload; cooldown must count from upload end")
 		}
-		h.clk.Advance(5 * time.Minute)
+		h.clk.AdvanceWall(5 * time.Minute)
+		if s.baseDue(tenant, s.now()) {
+			t.Error("base due after wall-only 5m advance; cooldown must count on monotonic clock")
+		}
+		h.clk.AdvanceMono(5 * time.Minute)
 		<-clock.NewTimer(clock.Real{}, 5*time.Minute).C()
 		if !s.baseDue(tenant, s.now()) {
-			t.Error("base not due after 5m cooldown from upload end")
+			t.Error("base not due after 5m monotonic cooldown from upload end")
 		}
 
 		// Reset WAL bytes via a fresh base so we isolate the 156h periodic trigger
@@ -788,24 +792,30 @@ func TestBaseCadenceCooldownAndPostCutWALBytes(t *testing.T) {
 		if !s.lastBase[tenant].cut.wall.Equal(cut2) {
 			t.Fatalf("cut2 = %v, want %v", s.lastBase[tenant].cut.wall, cut2)
 		}
-		// At T+155h59m (145h59m post-upload), base is not due yet.
-		h.clk.Advance(145*time.Hour + 59*time.Minute)
-		<-clock.NewTimer(clock.Real{}, 145*time.Hour+59*time.Minute).C()
+		// At T+155h59m on wall clock alone (mono still at T+10h), base is not due yet.
+		h.clk.AdvanceWall(145*time.Hour + 59*time.Minute)
 		if s.baseDue(tenant, s.now()) {
-			t.Error("periodic base due before 156h from cut")
+			t.Error("periodic base due before 156h from cut on wall clock")
 		}
-		// At T+156h (146h post-upload), periodic base is due on wall clock.
-		h.clk.Advance(time.Minute)
+		// At T+156h on wall clock alone (mono still at T+10h), periodic base is due.
+		h.clk.AdvanceWall(time.Minute)
 		if !s.baseDue(tenant, s.now()) {
-			t.Error("periodic base not due at 156h from cut on wall clock (measured from upload end?)")
+			t.Error("periodic base not due at 156h from cut on wall clock alone")
 		}
-		// Roll wall clock back to cut2; monotonic clock alone must still fire at 156h from cut2.
-		h.clk.Advance(-156 * time.Hour)
-		<-clock.NewTimer(clock.Real{}, time.Minute).C()
+		// Roll wall clock back to cut2; monotonic clock alone must stay idle until 156h.
+		h.clk.AdvanceWall(-156 * time.Hour)
+		if s.baseDue(tenant, s.now()) {
+			t.Error("periodic base due with both wall and monotonic clocks before 156h")
+		}
+		h.clk.AdvanceMono(145*time.Hour + 59*time.Minute)
+		if s.baseDue(tenant, s.now()) {
+			t.Error("periodic base due before 156h from cut on monotonic clock")
+		}
+		h.clk.AdvanceMono(time.Minute)
 		if !s.baseDue(tenant, s.now()) {
-			t.Error("periodic base not due at 156h from cut on monotonic clock")
+			t.Error("periodic base not due at 156h from cut on monotonic clock alone")
 		}
-		h.clk.Advance(156 * time.Hour)
+		h.clk.AdvanceWall(156 * time.Hour)
 
 		// Post-cut WAL bytes preserved across base upload, commit entry, and restart.
 		s.enqueueBase(tenant)
@@ -1286,7 +1296,7 @@ func TestCorruptManifestStopsGCAndUnknownNamesStay(t *testing.T) {
 	h.put(t, tenant, "x", "1")
 	h.checkpoint(t, h.shards...)
 	s.pass(t)
-	s.nextGC = instant{}
+	s.nextGC = clock.Mono{}
 	s.pass(t)
 	h.clk.Advance(2 * time.Hour)
 	lh, err := s.led.History()
@@ -1417,9 +1427,9 @@ func TestCorruptManifestStopsGCAndUnknownNamesStay(t *testing.T) {
 		if err := gl.check(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		gl.nextWAL = gl.now().add(time.Hour)
-		gl.nextLook = gl.now().add(time.Hour)
-		gl.nextGC = instant{}
+		gl.nextWAL = gl.now().mono.Add(time.Hour)
+		gl.nextLook = gl.now().mono.Add(time.Hour)
+		gl.nextGC = clock.Mono{}
 		// First sweep fails once on AbortIncomplete; nextGC must remain due for immediate retry.
 		for range 10 {
 			if _, err := gl.Step(t.Context()); err != nil {
@@ -1433,7 +1443,7 @@ func TestCorruptManifestStopsGCAndUnknownNamesStay(t *testing.T) {
 			t.Fatal("AbortIncomplete fault never fired")
 		}
 		// Retry sweeps own abandoned upload while keeping foreign, future, and unknown entries.
-		gl.nextGC = instant{}
+		gl.nextGC = clock.Mono{}
 		for range 20 {
 			gl.pass(t)
 			if gl.gc == nil {
@@ -1481,7 +1491,7 @@ func TestFileStoreRemovesEmptyRetiredBaseDirs(t *testing.T) {
 	h.put(t, tenant, "x", "new-content")
 	h.checkpoint(t, h.shards...)
 	s2 := newLife(t, store, h)
-	s2.nextGC = instant{wall: h.clk.Now().Add(100_000 * time.Hour), mono: s2.now().mono.Add(100_000 * time.Hour)}
+	s2.nextGC = s2.now().mono.Add(100_000 * time.Hour)
 	if err := s2.VerifyDestinationAtBoot(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -1492,10 +1502,10 @@ func TestFileStoreRemovesEmptyRetiredBaseDirs(t *testing.T) {
 	h.clk.Advance(time.Second)
 	s2.pass(t)
 	h.clk.Advance(2 * time.Hour)
-	s2.nextGC = instant{}
+	s2.nextGC = clock.Mono{}
 	s2.pass(t)
 	h.clk.Advance(2 * time.Hour)
-	s2.nextGC = instant{}
+	s2.nextGC = clock.Mono{}
 	s2.pass(t)
 	s2.pass(t)
 	if _, err := os.Stat(oldFileDir); !errors.Is(err, fs.ErrNotExist) {
@@ -1694,7 +1704,7 @@ func TestMultiShardGapAndTransientCheckRetry(t *testing.T) {
 		// Second outage on WAL emits backup_failing once and recovers once.
 		down.Store(true)
 		fh.put(t, tenant, "z", "1")
-		l.nextWAL = instant{}
+		l.nextWAL = clock.Mono{}
 		for range 10 {
 			if _, err := l.Step(t.Context()); err != nil {
 				t.Fatal(err)

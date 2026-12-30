@@ -88,6 +88,29 @@ func TestRestoreCallbackDispatchAndExitCodes(t *testing.T) {
 		t.Fatalf("stdout = %q, want DB ID and shard count", stdout.String())
 	}
 
+	t.Run("clock_went_back_notice", func(t *testing.T) {
+		var out, errBuf bytes.Buffer
+		c := Run(t.Context(), []string{
+			"restore",
+			"--from", "file:///bk",
+			"--data-dir", "/dst",
+			"--to-time", "2026-03-04T08:30:00Z",
+		}, IO{
+			Stdout:    &out,
+			Stderr:    &errBuf,
+			LookupEnv: noEnv,
+			Restore: func(context.Context, RestoreRequest) (RestoreResult, error) {
+				return RestoreResult{DatabaseID: wantDBID, CutTime: wantTime, ShardCount: 10, ClockWentBack: true}, nil
+			},
+		})
+		if c != clidefs.ExitCode0 {
+			t.Fatalf("code = %d, want 0 (stderr=%q)", c.Code(), errBuf.String())
+		}
+		if !strings.Contains(out.String(), "clock went back") || !strings.Contains(out.String(), "2026-03-04T08:30:00Z") || !strings.Contains(out.String(), "later state") {
+			t.Fatalf("stdout = %q, want clock-went-back message naming 2026-03-04T08:30:00Z and later state", out.String())
+		}
+	})
+
 	t.Run("config_error_exit_3", func(t *testing.T) {
 		var out, errBuf bytes.Buffer
 		c := Run(t.Context(), []string{"restore", "--from", "s3://b/p"}, IO{

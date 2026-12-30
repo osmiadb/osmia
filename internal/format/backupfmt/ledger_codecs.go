@@ -488,6 +488,17 @@ func validateCommit(c Commit) error {
 	if c.Nonce == (CommitNonce{}) {
 		return errors.New("nonce is zero")
 	}
+	if d, ok := c.CutDate.Get(); ok && d >= c.CutTime {
+		return fmt.Errorf("cut_date %d is not before cut_time %d", d, c.CutTime)
+	}
+	if ld, ok := c.LastDated.Get(); ok {
+		if err := ld.Validate(); err != nil {
+			return fmt.Errorf("last_dated: %w", err)
+		}
+		if !ld.Before(c.Place) {
+			return fmt.Errorf("last_dated %v is not before commit place %v", ld, c.Place)
+		}
+	}
 	if lr, ok := c.LastRestorable.Get(); ok {
 		if err := lr.Validate(); err != nil {
 			return fmt.Errorf("last_restorable: %w", err)
@@ -592,6 +603,12 @@ func encodeCommitMsg(c Commit) (*internalv1.LedgerCommit, error) {
 		b := prev.Bytes()
 		msg.PreviousCommitId = b[:]
 	}
+	if d, ok := c.CutDate.Get(); ok {
+		msg.CutDateUnixNano = new(int64(d))
+	}
+	if ld, ok := c.LastDated.Get(); ok {
+		msg.LastDated = encodePlaceMsg(ld)
+	}
 	if lr, ok := c.LastRestorable.Get(); ok {
 		msg.LastRestorable = encodePlaceMsg(lr)
 	}
@@ -681,6 +698,18 @@ func decodeCommitMsg(msg *internalv1.LedgerCommit) (Commit, error) {
 	}
 	if msg.Restorable == nil {
 		return Commit{}, errors.New("restorable is missing")
+	}
+	var cutDate opt.Val[UnixNanos]
+	if msg.CutDateUnixNano != nil {
+		cutDate = opt.Some(UnixNanos(*msg.CutDateUnixNano))
+	}
+	var lastDated opt.Val[Place]
+	if msg.LastDated != nil {
+		ld, err := decodePlaceMsg(msg.LastDated)
+		if err != nil {
+			return Commit{}, fmt.Errorf("last_dated: %w", err)
+		}
+		lastDated = opt.Some(ld)
 	}
 	var lastRestorable opt.Val[Place]
 	if msg.LastRestorable != nil {
@@ -813,6 +842,8 @@ func decodeCommitMsg(msg *internalv1.LedgerCommit) (Commit, error) {
 		BootSeq:          CommitSeq(msg.BootSeq),
 		BootID:           bootID,
 		CutTime:          UnixNanos(*msg.CutTimeUnixNano),
+		CutDate:          cutDate,
+		LastDated:        lastDated,
 		Restorable:       *msg.Restorable,
 		LastRestorable:   lastRestorable,
 		Ends:             ends,

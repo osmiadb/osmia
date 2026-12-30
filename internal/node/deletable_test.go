@@ -35,11 +35,11 @@ type wallShiftClock struct {
 	offset time.Duration
 }
 
-func (c *wallShiftClock) Now() time.Time {
+func (c *wallShiftClock) WallNow() clock.Wall {
 	c.mu.Lock()
 	off := c.offset
 	c.mu.Unlock()
-	return c.base.Now().Add(off)
+	return c.base.WallNow().Add(off)
 }
 
 func (c *wallShiftClock) MonoNow() clock.Mono { return c.base.MonoNow() }
@@ -54,7 +54,7 @@ func TestNodeUptimeDeletablePersistsAndMissingStartsAtW(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		v := clock.NewVirtual(clock.Real{})
 		sc := &wallShiftClock{base: v}
-		t0 := ids.EpochMicrosOf(sc.Now()).Time()
+		t0 := ids.EpochMicrosOf(sc.WallNow().Time()).Time()
 		mem := vfs.NewMem()
 		h, _, _ := testHalter()
 
@@ -198,7 +198,7 @@ func TestNodeDeletableEndToEndClockAheadAndCorrection(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		v := clock.NewVirtual(clock.Real{})
 		sc := &wallShiftClock{base: v}
-		t0 := ids.EpochMicrosOf(sc.Now()).Time()
+		t0 := ids.EpochMicrosOf(sc.WallNow().Time()).Time()
 		mem := vfs.NewMem()
 		h, _, codes := testHalter()
 
@@ -371,7 +371,7 @@ func TestNodeDeletableEndToEndClockAheadAndCorrection(t *testing.T) {
 		}
 
 		// (b) Right after correction (D still ahead of W), write a 1h TTL row and 1h idempotency key.
-		correctedNow := sc.Now()
+		correctedNow := sc.WallNow().Time()
 		due1h := correctedNow.Add(time.Hour)
 		if _, err := globalProc.ExecuteTx(t.Context(), tenant.Key{}, []queryprocessor.Step{
 			{SQL: fmt.Sprintf("INSERT INTO ttl_items (id, exp) VALUES (3, TIMESTAMP '%s')", due1h.UTC().Format(time.RFC3339Nano))},
@@ -423,7 +423,7 @@ func TestNodeNewDatabaseAt1970AndClone(t *testing.T) {
 		v := clock.NewVirtual(clock.Real{})
 		sc := &wallShiftClock{base: v}
 		t1970 := time.Date(1970, 1, 1, 0, 0, 0, 0, time.UTC)
-		sc.setOffset(t1970.Sub(v.Now()))
+		sc.setOffset(t1970.Sub(v.WallNow().Time()))
 
 		mem := vfs.NewMem()
 		h, _, codes := testHalter()
@@ -456,7 +456,7 @@ func TestNodeNewDatabaseAt1970AndClone(t *testing.T) {
 		}
 		n.o.Executor.RunUntilQuiet()
 		sc.setOffset(0)
-		due1h := sc.Now().Add(time.Hour)
+		due1h := sc.WallNow().Time().Add(time.Hour)
 		if _, err := n.global.proc.ExecuteTx(t.Context(), tenant.Key{}, []queryprocessor.Step{
 			{SQL: fmt.Sprintf("INSERT INTO ttl_1970 (id, exp) VALUES (1, TIMESTAMP '%s')", due1h.UTC().Format(time.RFC3339Nano))},
 		}, nil, nil); err != nil {

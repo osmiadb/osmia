@@ -115,7 +115,7 @@ func TestCloneRPCLifecycleAndAuth(t *testing.T) {
 			"aud": boundAdminIss.Audience.String(),
 			"sub": "bound-admin",
 			"tid": "t1",
-			"exp": clk.Now().Add(time.Hour).Unix(),
+			"exp": clk.WallNow().Time().Add(time.Hour).Unix(),
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -260,7 +260,7 @@ func TestCloneRPCLifecycleAndAuth(t *testing.T) {
 		// Revoking the admin token ends the active Clone stream promptly.
 		revokedSnap := stubAuthSnap{enabled: true, tokens: map[ids.ObjectID]authz.TokenEntry{3: userEnt}}
 		backend.set(revokedSnap)
-		sessions.OnCatalogApplied(revokedSnap, 1, clk.Now())
+		sessions.OnCatalogApplied(revokedSnap, 1, clk.WallNow())
 		if err := <-firstDone; connect.CodeOf(err) != connect.CodeUnauthenticated {
 			t.Fatalf("revoked Clone err = %v, want Unauthenticated", err)
 		}

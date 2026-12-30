@@ -197,7 +197,7 @@ func TestExtendOfAShardThatIsNotAvailableFailsAlone(t *testing.T) {
 		live := sh.state.Swap(&termState{adj: adjudicator.Start(adjudicator.Config{
 			Journal: closedJournal{}, Closed: journal.ErrClosed, Clock: clk, Floor: sh.log.CommittedLSN(), CatalogVersion: sh.catalogVersion(),
 			ReadChunk: queryprocessor.ReadChunk(stateViews{views}), ReadState: stateReader(views), Consumers: consumersOnly(n.consumerUpkeep.Source(sh.id)),
-			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.WallNow().Time()) },
 		})})
 		t.Cleanup(func() { sh.state.Store(live) })
 		if err := n.Delivery().Extend(t.Context(), delivery.Extension{Kind: delivery.DeliveryExtension, Target: "tw", Tenant: deliveredTenant(t, a), Receipt: a.Receipt}, 0, internalcap.MintLoopbackExtend()); !hasReasonOf(err, reasons.LeaderUnavailable) {
@@ -254,7 +254,7 @@ func TestPauseHoldsTheDeliveriesAndResumeWakesTheWorker(t *testing.T) {
 		execSQLTenant(t, lead, "", "EMIT INTO s (type) VALUES ('second')", "EMIT INTO s (type) VALUES ('third')")
 		n.o.Executor.RunUntilQuiet()
 		sleepBubble(11 * time.Second)
-		if err := n.AdvanceTransitions(t.Context(), clock.Real{}.Now()); err != nil {
+		if err := n.AdvanceTransitions(t.Context(), clock.Real{}.WallNow().Time()); err != nil {
 			t.Fatal(err)
 		}
 		n.o.Executor.RunUntilQuiet()

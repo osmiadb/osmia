@@ -153,7 +153,7 @@ func (c *control) doWithTimeout(req controlRequest, timeout time.Duration) (cont
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if err := c.conn.SetDeadline(clock.Real{}.Now().Add(timeout)); err != nil {
+	if err := c.conn.SetDeadline(clock.Deadline(clock.Monotonic().Add(timeout))); err != nil {
 		return controlResponse{}, fmt.Errorf("set deadline for the %s request: %w", req.Op, err)
 	}
 	defer func() { _ = c.conn.SetDeadline(time.Time{}) }()

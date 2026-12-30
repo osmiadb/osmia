@@ -154,7 +154,7 @@ func TestCrossTenantDMLRegistrationAuthSlotsAndPayload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	boundLP, af := auth.VerifyLiveCredential(boundP, l.now(), authSnap.WithAuthEnabled(true))
+	boundLP, af := auth.VerifyLiveCredential(boundP, clock.WallOf(l.now()), authSnap.WithAuthEnabled(true))
 	if af != nil {
 		t.Fatal(af)
 	}

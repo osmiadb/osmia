@@ -230,7 +230,7 @@ func outboxFaultRun(steps []outboxStep) func(context.Context, string, Seed, []st
 // (sweeps).
 func outboxRun(s Seed, steps []outboxStep, defects []string) serverRun {
 	rng := s.Rand(streamOutboxDrive)
-	start := clock.Real{}.Now().Truncate(time.Hour).Add(20*time.Minute + time.Duration(rng.IntN(60))*time.Second)
+	start := clock.Real{}.WallNow().Time().Truncate(time.Hour).Add(20*time.Minute + time.Duration(rng.IntN(60))*time.Second)
 	stopped := start.Add(outboxMaxAdvance + outboxStopGap)
 	d := &outboxDrive{steps: steps, rng: rng, other: obOther(sqlmodel.DefaultTenantLayout()), now: start, stopped: stopped}
 	return serverRun{
@@ -518,15 +518,15 @@ func (d *outboxDrive) pipelinedSettle(ctx context.Context) error {
 	if err := cw.openWith(ctx, 1); err != nil {
 		return fmt.Errorf("open a stream of Consume of %s: %w", workload.OrgQueueName, err)
 	}
-	deadline := clock.Real{}.Now().Add(outboxTakeWait)
+	deadline := clock.Real{}.MonoNow().Add(outboxTakeWait)
 	took := 0
 	for took < outboxOrgEvents {
 		msg, ok, ended := cw.conn.take()
-		if late := (clock.Real{}).Now().After(deadline); ended || !ok && late {
+		if late := !(clock.Real{}).MonoNow().Before(deadline); ended || !ok && late {
 			break
 		}
 		if !ok {
-			<-clock.NewTimer(clock.Real{}, consumerPoll).C()
+			<-clock.NewElapsedTimer(consumerPoll).C()
 			continue
 		}
 		cw.record(msg)

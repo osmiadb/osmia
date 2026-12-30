@@ -167,7 +167,7 @@ func newManager(cfg Config, rootCAs *x509.CertPool, resolver *net.Resolver) *Man
 
 // OnCatalogApplied reconciles per-issuer tasks with snap when ver is strictly
 // greater than the highest catalog version already applied.
-func (m *Manager) OnCatalogApplied(snap authz.Snapshot, ver ids.CatalogVersion, _ time.Time) {
+func (m *Manager) OnCatalogApplied(snap authz.Snapshot, ver ids.CatalogVersion, _ clock.Wall) {
 	if snap == nil {
 		return
 	}
@@ -428,7 +428,7 @@ func (s *issuerState) step(stepCtx context.Context) (background.Next, error) {
 		}
 	} else {
 		s.keys = opt.Some(keySet)
-		s.fetchedAt = opt.Some(m.clk.Now())
+		s.fetchedAt = opt.Some(m.clk.WallNow().Time())
 		if s.failing {
 			s.failing = false
 			logRecover = true

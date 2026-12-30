@@ -208,7 +208,7 @@ func TestRunFaultsReportsIgnoredMinCatalogVersion(t *testing.T) {
 // start of the run, and reads every table, with the Query of uuidv7() and
 // NOW().
 func clockBack(ctx context.Context, root string, s Seed, defects []string) (*Result, int, error) {
-	at := clock.Real{}.Now().Add(-time.Hour)
+	at := clock.Real{}.WallNow().Time().Add(-time.Hour)
 	lives := []serverLife{{load: true, small: true}, {small: true, clockAt: at}}
 	return runServerFault(ctx, root, serverRun{seed: s, lives: lives, defects: defects, script: func(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
 		insert := p.IDInsert(rand.New(rand.NewPCG(0, 0)), 0)

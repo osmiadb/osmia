@@ -648,7 +648,7 @@ func TestAfterCutPutAndDeleteLeaveWALWithinOneHour(t *testing.T) {
 			return false
 		}
 
-		firstStamp := ids.StampOf(vc.Now())
+		firstStamp := ids.StampOf(vc.WallNow().Time())
 		firstEntry, err := logentry.EncodeEntry(logentry.Entry{
 			LeaderTime: firstStamp,
 			Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte("initial-key"), Value: []byte("initial-value")}},

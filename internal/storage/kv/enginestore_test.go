@@ -95,11 +95,11 @@ func openOwnedBroken(t *testing.T, fsys vfs.FS, f base.Fixed, onBroken func(erro
 func openOn(t *testing.T, fsys vfs.FS, f base.Fixed, onBroken func(error)) (*kv.EngineStore, *background.Executor, *clock.Virtual) {
 	t.Helper()
 	v := clock.NewVirtual(clock.Real{})
-	start := v.Freeze().Now
+	start := v.Freeze().Now.Time()
 	ex := backgroundtest.New(t, v)
 	tl := kv.LiveTimeline{
 		ID:  kv.TimelineID{1},
-		Now: func() time.Duration { return max(0, v.Now().Sub(start)) },
+		Now: func() time.Duration { return max(0, v.WallNow().Time().Sub(start)) },
 	}
 	s, err := kv.OpenWith(fsys, "kv", kv.Options{OnBroken: onBroken, Clock: v, Timeline: tl, Group: keyspace.Group, Executor: ex}, &f)
 	if err != nil {
@@ -148,7 +148,7 @@ func TestTheStoreWaitsBetweenBackgroundStepsAtTheBackgroundSpeed(t *testing.T) {
 		// The stage counts the bytes of the flush after Flush returned, and
 		// the task then waits.
 		ex.RunUntilQuiet()
-		start := v.Now()
+		start := v.WallNow().Time()
 		written := stats(t, s).StepBytes[0] - before
 		pace := time.Duration(written) * time.Second / time.Duration(f.BackgroundSpeed)
 		if st := stats(t, s); st.Level0Runs != 2 || pace <= 2*time.Millisecond {
@@ -157,13 +157,13 @@ func TestTheStoreWaitsBetweenBackgroundStepsAtTheBackgroundSpeed(t *testing.T) {
 		writeKeys(t, s, 1000, 1)
 		backgroundtest.RunFor(t, ex, v, pace-time.Millisecond)
 		if got := stats(t, s).Level0Runs; got != 2 {
-			t.Fatalf("%s after the flush, before the end of the wait of %s, level 0 has %d runs, want the two runs that wait for their merge", v.Now().Sub(start), pace, got)
+			t.Fatalf("%s after the flush, before the end of the wait of %s, level 0 has %d runs, want the two runs that wait for their merge", v.WallNow().Time().Sub(start), pace, got)
 		}
 		writeKeys(t, s, 2000, 1)
 		// A Flush that waited for a timer would take time of the bubble.
-		at := clock.Real{}.Now()
+		at := clock.Real{}.WallNow().Time()
 		flush(t, s)
-		if d := (clock.Real{}).Now().Sub(at); d != 0 {
+		if d := (clock.Real{}).WallNow().Time().Sub(at); d != 0 {
 			t.Fatalf("a Flush during the wait took %s, want no time", d)
 		}
 		backgroundtest.RunFor(t, ex, v, 2*time.Millisecond)
@@ -220,6 +220,64 @@ func TestTheStoreRunsTheRewriteAtItsTime(t *testing.T) {
 		backgroundtest.RunFor(t, ex, v, time.Minute)
 		if st := stats(t, s); st.DeletedDataFiles != 0 || st.StepBytes[3] == 0 {
 			t.Fatalf("at the time of the rewrite, Stats = %+v, want the file rewritten", st)
+		}
+	})
+}
+
+type wallJumpClock struct {
+	*clock.Virtual
+	wallOffset atomic.Int64
+}
+
+func (c *wallJumpClock) WallNow() clock.Wall {
+	return c.Virtual.WallNow().Add(time.Duration(c.wallOffset.Load()))
+}
+
+func TestEngineStoreStatsNonLiveIgnoresWallJump(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := ownerFixed()
+		f.Level0MergeRuns = 3
+		mem := vfs.NewMem()
+		v := clock.NewVirtual(clock.Real{})
+		start := v.Freeze().Now.Time()
+		ex := backgroundtest.New(t, v)
+		tl := kv.LiveTimeline{
+			ID:  kv.TimelineID{1},
+			Now: func() time.Duration { return max(0, v.WallNow().Time().Sub(start)) },
+		}
+		s, err := kv.OpenWith(mem, "kv", kv.Options{Clock: v, Timeline: tl, Group: keyspace.Group, Executor: ex}, &f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeKeys(t, s, 0, 100)
+		flush(t, s)
+		writeKeys(t, s, 200, 1)
+		var b kv.Batch
+		b.DeleteRange([]byte("key 00010"), []byte("key 00012"))
+		write(t, s, &b)
+		writeKeys(t, s, 201, 1)
+		flush(t, s)
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		clk := &wallJumpClock{Virtual: v}
+		is, err := kv.OpenWith(mem, "kv", kv.Options{Clock: clk, Timeline: kv.InspectMode{}, Group: keyspace.Group, Executor: ex}, &f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = is.Close() }()
+
+		clk.wallOffset.Store(-int64(time.Hour))
+		if _, err := v.Advance(15 * time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		if st := stats(t, is); st.DeletedDataFiles != 1 || st.DeletedDataOldestAge != 15*time.Minute {
+			t.Fatalf("after -1h wall jump and +15m mono, Stats = %+v, want DeletedDataFiles=1 DeletedDataOldestAge=15m", st)
+		}
+		clk.wallOffset.Store(int64(time.Hour))
+		if st := stats(t, is); st.DeletedDataFiles != 1 || st.DeletedDataOldestAge != 15*time.Minute {
+			t.Fatalf("after +1h wall jump, Stats = %+v, want DeletedDataFiles=1 DeletedDataOldestAge=15m", st)
 		}
 	})
 }
@@ -484,11 +542,11 @@ func TestTheBackgroundWorkKeepsNoBlockInTheCache(t *testing.T) {
 		f.Level0MergeRuns = 2
 		pool := kv.NewPoolWith(f)
 		v := clock.NewVirtual(clock.Real{})
-		start := v.Freeze().Now
+		start := v.Freeze().Now.Time()
 		ex := backgroundtest.New(t, v)
 		tl := kv.LiveTimeline{
 			ID:  kv.TimelineID{1},
-			Now: func() time.Duration { return max(0, v.Now().Sub(start)) },
+			Now: func() time.Duration { return max(0, v.WallNow().Time().Sub(start)) },
 		}
 		s, err := kv.OpenWith(vfs.NewMem(), "kv", kv.Options{Clock: v, Timeline: tl, Group: func([]byte) int { return 0 }, Executor: ex, Pool: pool}, &f)
 		if err != nil {
@@ -570,11 +628,11 @@ func TestNoRoomFlushFallbackRetryPacing(t *testing.T) {
 		f.Level0RunsMax = 4
 		f.Level0MergeRuns = 4
 		v := clock.NewVirtual(clock.Real{})
-		start := v.Freeze().Now
+		start := v.Freeze().Now.Time()
 		ex := backgroundtest.New(t, v)
 		tl := kv.LiveTimeline{
 			ID:  kv.TimelineID{1},
-			Now: func() time.Duration { return max(0, v.Now().Sub(start)) },
+			Now: func() time.Duration { return max(0, v.WallNow().Time().Sub(start)) },
 		}
 		o := kv.WithFlushPass(kv.Options{Clock: v, Timeline: tl, Group: keyspace.Group, Executor: ex}, func() {
 			attempts.Add(1)
@@ -667,11 +725,11 @@ func stageValueBacklog(t *testing.T, pool *kv.Pool, f base.Fixed, pass func(*kv.
 	t.Helper()
 	fsys := newSpaceFS(1 << 40)
 	v := clock.NewVirtual(clock.Real{})
-	start := v.Freeze().Now
+	start := v.Freeze().Now.Time()
 	ex := backgroundtest.New(t, v)
 	tl := kv.LiveTimeline{
 		ID:  kv.TimelineID{1},
-		Now: func() time.Duration { return max(0, v.Now().Sub(start)) },
+		Now: func() time.Duration { return max(0, v.WallNow().Time().Sub(start)) },
 	}
 	var s *kv.EngineStore
 	o := kv.WithFlushPass(kv.Options{Clock: v, Timeline: tl, Group: keyspace.Group, Executor: ex, Pool: pool}, func() { pass(s) })

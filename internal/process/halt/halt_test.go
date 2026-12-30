@@ -240,9 +240,9 @@ func TestStopExitsWith4WithoutTheLine(t *testing.T) {
 			r, w := io.Pipe()
 			e := &exits{}
 			h := halt.New(logging.New(w, slog.LevelDebug), e.exit)
-			start := clock.Real{}.Now()
+			start := clock.Real{}.MonoNow()
 			err := h.Stop(t.Context(), cause)
-			if waited := (clock.Real{}).Now().Sub(start); waited != halt.LineLimit {
+			if waited := (clock.Real{}).MonoNow().Sub(start); waited != halt.LineLimit {
 				t.Errorf("Stop waited %s for the line, want %s", waited, halt.LineLimit)
 			}
 			if got := e.got(); len(got) != 1 || got[0] != 4 {
@@ -261,9 +261,9 @@ func TestStopExitsWith4WithoutTheLine(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			e := &exits{}
 			h := halt.New(logging.New(failingWriter{}, slog.LevelDebug), e.exit)
-			start := clock.Real{}.Now()
+			start := clock.Real{}.MonoNow()
 			_ = h.Stop(t.Context(), cause)
-			if waited := (clock.Real{}).Now().Sub(start); waited != 0 {
+			if waited := (clock.Real{}).MonoNow().Sub(start); waited != 0 {
 				t.Errorf("Stop waited %s after the write of the line failed, want no wait", waited)
 			}
 			if got := e.got(); len(got) != 1 || got[0] != 4 {
@@ -480,9 +480,9 @@ func TestStopEndedExitsWith3EvenWithoutTheLine(t *testing.T) {
 			r, w := io.Pipe()
 			e := &exits{}
 			h := halt.New(logging.New(w, slog.LevelDebug), e.exit)
-			start := clock.Real{}.Now()
+			start := clock.Real{}.MonoNow()
 			err := h.Stop(t.Context(), ended)
-			if waited := (clock.Real{}).Now().Sub(start); waited != halt.LineLimit {
+			if waited := (clock.Real{}).MonoNow().Sub(start); waited != halt.LineLimit {
 				t.Errorf("Stop(ended) waited %s, want %s", waited, halt.LineLimit)
 			}
 			if got := e.got(); !slices.Equal(got, []int{3}) {

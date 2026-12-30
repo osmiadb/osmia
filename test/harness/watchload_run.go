@@ -449,11 +449,11 @@ func runWatchConcurrentLoop(ctx context.Context, root string, s Seed) (*Result, 
 				res := authWS.wait()
 				return nil, fmt.Errorf("auth target expected WATCHING, got ok=%t fr=%+v err=%w", ok, fr, res.err)
 			}
-			revokeAt := clock.Real{}.Now()
+			revokeAt := clock.Real{}.WallNow().Time()
 			if err := e.execCatalog(ctx, authSpec.DDLSteps...); err != nil {
 				return nil, err
 			}
-			revokeCompletedAt := clock.Real{}.Now()
+			revokeCompletedAt := clock.Real{}.WallNow().Time()
 			revokeWM, _, _, err := e.queryWatermarkAndRows(ctx, history.WatchProtocolGRPC, authTenant, "SELECT id FROM "+watchTenantTable+" ORDER BY id LIMIT 1", "", "", opt.None[int]())
 			if err != nil {
 				return nil, err
@@ -466,7 +466,7 @@ func runWatchConcurrentLoop(ctx context.Context, root string, s Seed) (*Result, 
 				return nil, err
 			}
 			_, finished := waitWatchResult(authWS, watchWaitLimit)
-			postRevokeAt := clock.Real{}.Now()
+			postRevokeAt := clock.Real{}.WallNow().Time()
 			if !finished {
 				authWS.cancel()
 				_ = authWS.wait()
@@ -508,14 +508,14 @@ func runWatchConcurrentLoop(ctx context.Context, root string, s Seed) (*Result, 
 			return nil, fmt.Errorf("system.watches rows for %s = %+v, want 1 UUID row", killSpec.Tag, swRows)
 		}
 		killUUID := *swRows[0][0].UUID
-		killAt := clock.Real{}.Now()
+		killAt := clock.Real{}.WallNow().Time()
 		_, killErr := e.grpcClient.db.Control(ctx, &osmiav1.ControlRequest{Sql: fmt.Sprintf("KILL WATCH '%s'", killUUID)})
 		if killErr != nil {
 			return nil, fmt.Errorf("KILL WATCH %s: %w", killUUID, killErr)
 		}
-		killCompletedAt := clock.Real{}.Now()
+		killCompletedAt := clock.Real{}.WallNow().Time()
 		_, finished := waitWatchResult(killWS, watchWaitLimit)
-		postKillAt := clock.Real{}.Now()
+		postKillAt := clock.Real{}.WallNow().Time()
 		if !finished {
 			killWS.cancel()
 			_ = killWS.wait()

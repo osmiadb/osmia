@@ -65,9 +65,9 @@ func TestLostWhenReadAfterOtherStartFailsMarksProd(t *testing.T) {
 				fl := backupfmt.Floor{
 					Closed:     backupfmt.Place{History: 1, Seq: 1},
 					Oldest:     backupfmt.Place{History: 1, Seq: 1},
-					OldestTime: backupfmt.UnixNanos(prod.clk.Now().UnixNano()),
+					OldestTime: backupfmt.UnixNanos(prod.clk.WallNow().Time().UnixNano()),
 				}
-				plantHistory(t, store, dest, lh.Index+1, dh, opt.None[backupfmt.Cut](), oh, 1, prod.clk.Now(), 0x83, true, opt.None[backupfmt.BaseState](), opt.Some(fl))
+				plantHistory(t, store, dest, lh.Index+1, dh, opt.None[backupfmt.Cut](), oh, 1, prod.clk.WallNow().Time(), 0x83, true, opt.None[backupfmt.BaseState](), opt.Some(fl))
 			}
 		}
 	})
@@ -82,7 +82,7 @@ func TestOfferedTakeoverAfterOpenStartArrived(t *testing.T) {
 	h.put(t, tenant, "x", "1")
 	h.checkpoint(t, h.shards...)
 	for _, sid := range h.shards {
-		h.heldTime[sid] = h.clk.Now()
+		h.heldTime[sid] = h.clk.WallNow().Time()
 	}
 	startLife(t, store, h)
 	first, err := ledger.ReadFirstItem(t.Context(), store)
@@ -157,9 +157,9 @@ func TestDryRunAskedOutcomesAndWonOutcomesAndPlanFields(t *testing.T) {
 	fl := backupfmt.Floor{
 		Closed:     backupfmt.Place{History: 1, Seq: 1},
 		Oldest:     backupfmt.Place{History: 1, Seq: 1},
-		OldestTime: backupfmt.UnixNanos(prod.clk.Now().Add(-time.Hour).UnixNano()),
+		OldestTime: backupfmt.UnixNanos(prod.clk.WallNow().Time().Add(-time.Hour).UnixNano()),
 	}
-	writeFakeClose(t, store, dest, lh.Index+1, prod.history, lh.Segments[0].History, fl, prod.clk.Now(), 0x71)
+	writeFakeClose(t, store, dest, lh.Index+1, prod.history, lh.Segments[0].History, fl, prod.clk.WallNow().Time(), 0x71)
 	resClosed, err := runTakeover(t, store, prod, urlOf(store), func(o *TakeoverOptions) { o.DryRun = true })
 	if err != nil || resClosed.Plan.RunState != (TakeoverRunAsked{Outcome: AskedClosed}) {
 		t.Fatalf("asked closed dry-run = (%+v, %v), want AskedClosed with nil err", resClosed.Plan.RunState, err)
@@ -169,7 +169,7 @@ func TestDryRunAskedOutcomesAndWonOutcomesAndPlanFields(t *testing.T) {
 	otherDH := makeDH(t, prod.history.DatabaseID(), 2, 0x88)
 	otherHost := prod.dataDirCopy()
 	otherHost.history = otherDH
-	plantHistory(t, store, dest, lh.Index+2, otherDH, opt.None[backupfmt.Cut](), otherHost, 1, prod.clk.Now(), 0x89, true, opt.None[backupfmt.BaseState](), opt.Some(fl))
+	plantHistory(t, store, dest, lh.Index+2, otherDH, opt.None[backupfmt.Cut](), otherHost, 1, prod.clk.WallNow().Time(), 0x89, true, opt.None[backupfmt.BaseState](), opt.Some(fl))
 	resLost, err := runTakeover(t, store, prod, urlOf(store), func(o *TakeoverOptions) { o.DryRun = true })
 	if err == nil || resLost.Plan.RunState != (TakeoverRunAsked{Outcome: AskedLost}) {
 		t.Fatalf("asked lost dry-run = (%+v, %v), want AskedLost with err", resLost.Plan.RunState, err)
@@ -194,7 +194,7 @@ func TestDryRunAskedOutcomesAndWonOutcomesAndPlanFields(t *testing.T) {
 	h3DH := makeDH(t, won.Identity.DatabaseID(), 3, 0x91)
 	h3Host := rHost.dataDirCopy()
 	h3Host.history = h3DH
-	plantHistory(t, store2, dest2, lh2.Index+1, h3DH, opt.None[backupfmt.Cut](), h3Host, 1, rHost.clk.Now(), 0x92, true, opt.None[backupfmt.BaseState](), opt.None[backupfmt.Floor]())
+	plantHistory(t, store2, dest2, lh2.Index+1, h3DH, opt.None[backupfmt.Cut](), h3Host, 1, rHost.clk.WallNow().Time(), 0x92, true, opt.None[backupfmt.BaseState](), opt.None[backupfmt.Floor]())
 	resWonLost, err := runTakeover(t, store2, rHost, urlOf(store2), func(o *TakeoverOptions) { o.DryRun = true })
 	if err == nil || resWonLost.Plan.RunState != (TakeoverRunWon{Outcome: WonLost}) {
 		t.Fatalf("won lost dry-run = (%+v, %v), want WonLost", resWonLost.Plan.RunState, err)
@@ -262,9 +262,9 @@ func TestSwitchCallbackPairing(t *testing.T) {
 					fl := backupfmt.Floor{
 						Closed:     backupfmt.Place{History: 1, Seq: 1},
 						Oldest:     backupfmt.Place{History: 1, Seq: 1},
-						OldestTime: backupfmt.UnixNanos(prod.clk.Now().UnixNano()),
+						OldestTime: backupfmt.UnixNanos(prod.clk.WallNow().Time().UnixNano()),
 					}
-					writeFakeClose(t, store, dest, lh.Index+1, prod.history, lh.Segments[0].History, fl, prod.clk.Now(), 0x77)
+					writeFakeClose(t, store, dest, lh.Index+1, prod.history, lh.Segments[0].History, fl, prod.clk.WallNow().Time(), 0x77)
 				}
 			}
 		}); err != nil {
@@ -415,7 +415,7 @@ func TestTakeoverUnrestorableCutFlagInPlan(t *testing.T) {
 func TestTakeoverCutTimeLowerLimitWhenLaterThanLocal(t *testing.T) {
 	store, prod, l, _ := seedProdWithOneWrite(t)
 	// Advance destination cut time strictly past every local entry time of prod.
-	later := prod.clk.Now().Add(2 * time.Hour)
+	later := prod.clk.WallNow().Time().Add(2 * time.Hour)
 	prod.clk.Advance(2 * time.Hour)
 	l.pass(t)
 	// Rewind prod's clock and reset watermarkFloor before running takeover so
@@ -446,7 +446,7 @@ func TestTakeoverSentCommitBeforeClosedPlaceIsIgnored(t *testing.T) {
 		copyHost.put(t, tenant, "x", "later")
 		copyHost.checkpoint(t, copyHost.shards...)
 		for _, sid := range copyHost.shards {
-			copyHost.heldTime[sid] = copyHost.clk.Now()
+			copyHost.heldTime[sid] = copyHost.clk.WallNow().Time()
 		}
 		lCopy.pass(t)
 		runGC(t, lCopy)
@@ -595,9 +595,9 @@ func TestTakeoverStopAfterClosedAndEmptiedAfterCreateAndCutBetweenClosedAndOldes
 					fl := backupfmt.Floor{
 						Closed:     backupfmt.Place{History: 1, Seq: 1},
 						Oldest:     backupfmt.Place{History: 1, Seq: 1},
-						OldestTime: backupfmt.UnixNanos(prod.clk.Now().UnixNano()),
+						OldestTime: backupfmt.UnixNanos(prod.clk.WallNow().Time().UnixNano()),
 					}
-					writeFakeClose(t, store, dest, lh.Index+1, prod.history, lh.Segments[0].History, fl, prod.clk.Now(), 0x73)
+					writeFakeClose(t, store, dest, lh.Index+1, prod.history, lh.Segments[0].History, fl, prod.clk.WallNow().Time(), 0x73)
 				}
 				if st == TakeoverHookAfterClosedSaved {
 					cancel2()
@@ -635,7 +635,7 @@ func TestTakeoverStopAfterClosedAndEmptiedAfterCreateAndCutBetweenClosedAndOldes
 		prod.put(t, tenant, "x", "after")
 		prod.checkpoint(t, prod.shards...)
 		for _, sid := range prod.shards {
-			prod.heldTime[sid] = prod.clk.Now()
+			prod.heldTime[sid] = prod.clk.WallNow().Time()
 		}
 		l.pass(t)
 		lh, dest := currentDest(t, store)
@@ -651,7 +651,7 @@ func TestTakeoverStopAfterClosedAndEmptiedAfterCreateAndCutBetweenClosedAndOldes
 			Oldest:     head.Commit.Commit.Place,
 			OldestTime: head.Commit.Commit.CutTime,
 		}
-		writeFakeClose(t, store, dest, lh.Index+1, prod.history, lh.Segments[0].History, fl, prod.clk.Now(), 0x74)
+		writeFakeClose(t, store, dest, lh.Index+1, prod.history, lh.Segments[0].History, fl, prod.clk.WallNow().Time(), 0x74)
 		res, err := runTakeover(t, store, rHost, urlOf(store), nil)
 		if err != nil {
 			t.Fatalf("takeover with cut between closed and oldest: %v", err)
@@ -693,7 +693,7 @@ func TestTakeoverAskedOwnStartFollowedByLaterStartAndDryRunNoMutate(t *testing.T
 	h3DH := makeDH(t, prod.history.DatabaseID(), 3, 0xa3)
 	h3Host := other.dataDirCopy()
 	h3Host.history = h3DH
-	plantHistory(t, store, asked.Draft.DestinationID, ownStart.Current.Index+1, h3DH, opt.None[backupfmt.Cut](), h3Host, 1, prod.clk.Now(), 0xa4, true, opt.None[backupfmt.BaseState](), opt.None[backupfmt.Floor]())
+	plantHistory(t, store, asked.Draft.DestinationID, ownStart.Current.Index+1, h3DH, opt.None[backupfmt.Cut](), h3Host, 1, prod.clk.WallNow().Time(), 0xa4, true, opt.None[backupfmt.BaseState](), opt.None[backupfmt.Floor]())
 
 	// --dry-run must NOT mutate backup-state (no superseded mark written).
 	before := append([]byte(nil), hBytes(prod)...)
@@ -719,7 +719,7 @@ func TestTakeoverAskedOwnStartFollowedByLaterStartAndDryRunNoMutate(t *testing.T
 	h2DH := makeDH(t, prod2.history.DatabaseID(), 2, 0xb2)
 	h2Host := prod2.dataDirCopy()
 	h2Host.history = h2DH
-	plantHistory(t, store2, dest2, lh2.Index+1, h2DH, opt.None[backupfmt.Cut](), h2Host, 1, prod2.clk.Now(), 0xb3, true, opt.None[backupfmt.BaseState](), opt.None[backupfmt.Floor]())
+	plantHistory(t, store2, dest2, lh2.Index+1, h2DH, opt.None[backupfmt.Cut](), h2Host, 1, prod2.clk.WallNow().Time(), 0xb3, true, opt.None[backupfmt.BaseState](), opt.None[backupfmt.Floor]())
 	before2 := append([]byte(nil), hBytes(prod2)...)
 	if _, err := runTakeover(t, store2, prod2, urlOf(store2), func(o *TakeoverOptions) { o.DryRun = true }); err == nil {
 		t.Fatal("expected superseded refusal in dry-run")
@@ -1007,7 +1007,7 @@ func TestTakeoverAtOldestTimeKeepsOldestSearchable(t *testing.T) {
 				prod.put(t, tenant, "x", "3")
 				prod.checkpoint(t, prod.shards...)
 				for _, sid := range prod.shards {
-					prod.heldTime[sid] = prod.clk.Now()
+					prod.heldTime[sid] = prod.clk.WallNow().Time()
 				}
 				l.pass(t)
 				runGC(t, l)

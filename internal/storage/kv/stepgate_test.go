@@ -22,7 +22,7 @@ func TestPoolStepGateEnforcesSingleSlotFlushPriorityAndReleasesBeforeAfterFlush(
 		pool := kv.NewPoolWith(f)
 		t.Cleanup(func() { _ = pool.Close() })
 		v := clock.NewVirtual(clock.Real{})
-		start := v.Freeze().Now
+		start := v.Freeze().Now.Time()
 		ex := background.New(background.Options{Clock: v, Stepped: true})
 		t.Cleanup(func() {
 			if err := ex.Close(); err != nil {
@@ -31,7 +31,7 @@ func TestPoolStepGateEnforcesSingleSlotFlushPriorityAndReleasesBeforeAfterFlush(
 		})
 		tl := kv.LiveTimeline{
 			ID:  kv.TimelineID{1},
-			Now: func() time.Duration { return max(0, v.Now().Sub(start)) },
+			Now: func() time.Duration { return max(0, v.WallNow().Time().Sub(start)) },
 		}
 
 		var mu sync.Mutex
@@ -149,11 +149,11 @@ func TestEngineStoreCloseAcquiresStepSlotPerFlush(t *testing.T) {
 		pool := kv.NewPoolWith(f)
 		t.Cleanup(func() { _ = pool.Close() })
 		v := clock.NewVirtual(clock.Real{})
-		start := v.Freeze().Now
+		start := v.Freeze().Now.Time()
 		ex := backgroundtest.New(t, v)
 		tl := kv.LiveTimeline{
 			ID:  kv.TimelineID{1},
-			Now: func() time.Duration { return max(0, v.Now().Sub(start)) },
+			Now: func() time.Duration { return max(0, v.WallNow().Time().Sub(start)) },
 		}
 
 		var mu sync.Mutex
@@ -266,11 +266,11 @@ func TestOwnStepSlotIsolatesGateWhileSharingResources(t *testing.T) {
 		pool := kv.NewPoolWith(f)
 		t.Cleanup(func() { _ = pool.Close() })
 		v := clock.NewVirtual(clock.Real{})
-		start := v.Freeze().Now
+		start := v.Freeze().Now.Time()
 		ex := backgroundtest.New(t, v)
 		tl := kv.LiveTimeline{
 			ID:  kv.TimelineID{1},
-			Now: func() time.Duration { return max(0, v.Now().Sub(start)) },
+			Now: func() time.Duration { return max(0, v.WallNow().Time().Sub(start)) },
 		}
 		entered, release := make(chan struct{}), make(chan struct{})
 		releaseOnce := sync.OnceFunc(func() { close(release) })
@@ -326,12 +326,12 @@ func TestLiveTimelineConvertsRewriteDeadlineInSynctest(t *testing.T) {
 		f := ownerFixed()
 		f.Level0MergeRuns = 3
 		v := clock.NewVirtual(clock.Real{})
-		start := v.Freeze().Now
+		start := v.Freeze().Now.Time()
 		ex := backgroundtest.New(t, v)
 
 		tl := kv.LiveTimeline{
 			ID:  kv.TimelineID{1},
-			Now: func() time.Duration { return max(0, v.Now().Sub(start)) },
+			Now: func() time.Duration { return max(0, v.WallNow().Time().Sub(start)) },
 		}
 		s, err := kv.OpenWith(vfs.NewMem(), "kv", kv.Options{
 			Clock: v, Timeline: tl, Group: keyspace.Group, Executor: ex,
@@ -361,11 +361,11 @@ func TestFrozenVirtualDoesNotSpinNearRewriteDeadline(t *testing.T) {
 		f := ownerFixed()
 		f.Level0MergeRuns = 3
 		v := clock.NewVirtual(clock.Real{})
-		start := v.Freeze().Now
+		start := v.Freeze().Now.Time()
 		ex := background.New(background.Options{Clock: v})
 		tl := kv.LiveTimeline{
 			ID:  kv.TimelineID{1},
-			Now: func() time.Duration { return max(0, v.Now().Sub(start)) },
+			Now: func() time.Duration { return max(0, v.WallNow().Time().Sub(start)) },
 		}
 		s, err := kv.OpenWith(vfs.NewMem(), "kv", kv.Options{
 			Clock: v, Timeline: tl, Group: keyspace.Group, Executor: ex,
@@ -416,11 +416,11 @@ func TestEngineStoreStatsReportsUnverifiedOldestAge(t *testing.T) {
 		f := ownerFixed()
 		mem := vfs.NewMem()
 		v := clock.NewVirtual(clock.Real{})
-		start := v.Freeze().Now
+		start := v.Freeze().Now.Time()
 		ex := backgroundtest.New(t, v)
 		tl := kv.LiveTimeline{
 			ID:  kv.TimelineID{1},
-			Now: func() time.Duration { return max(0, v.Now().Sub(start)) },
+			Now: func() time.Duration { return max(0, v.WallNow().Time().Sub(start)) },
 		}
 		s, err := kv.OpenWith(mem, "kv", kv.Options{Clock: v, Timeline: tl, Group: keyspace.Group, Executor: ex}, &f)
 		if err != nil {

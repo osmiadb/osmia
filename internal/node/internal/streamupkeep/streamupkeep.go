@@ -358,7 +358,7 @@ func (r *Runner) WakeIfDue(shardID ids.ShardID) {
 	if st == nil {
 		return
 	}
-	if st.transitionAt() <= r.clock.Now().UnixMicro() || st.deleteAt() <= r.deletableUpTo() || st.monoDue(r.clock.MonoNow()) {
+	if st.transitionAt() <= int64(r.clock.WallNow().EpochMicros()) || st.deleteAt() <= r.deletableUpTo() || st.monoDue(r.clock.MonoNow()) {
 		r.transitions.wake()
 	}
 }
@@ -609,14 +609,14 @@ type passTarget struct {
 }
 
 func waitUntilDate(at, now ids.EpochMicros, limit time.Duration) time.Duration {
-	if at <= now {
+	diff := at.DelaySince(now)
+	if diff == 0 {
 		return 0
 	}
-	diff := uint64(at) - uint64(now)
-	if maxMicros := uint64(limit.Microseconds()); diff >= maxMicros {
-		return limit
+	if d, ok := diff.Duration(); ok && d < limit {
+		return d
 	}
-	return time.Duration(diff) * time.Microsecond
+	return limit
 }
 
 func waitUntilMono(at, now clock.Mono, limit time.Duration) time.Duration {
@@ -632,7 +632,7 @@ func waitUntilMono(at, now clock.Mono, limit time.Duration) time.Duration {
 func (r *Runner) transitionStep(ctx context.Context) (background.Next, error) {
 	p := &r.transitions
 	if !p.running() && !p.woken() {
-		if target := r.nextPass(); target.date > ids.EpochMicrosOf(r.clock.Now()) &&
+		if target := r.nextPass(); target.date > r.clock.WallNow().EpochMicros() &&
 			target.deleteDate > r.deletableUpTo() &&
 			r.clock.MonoNow().Before(target.mono) {
 			return r.waitPass(target), nil
@@ -670,7 +670,7 @@ func (r *Runner) waitPass(target passTarget) background.Next {
 		r.transitions.waitUntil(target.date, target.deleteDate, target.mono)
 		next := r.nextPass()
 		if next.date >= target.date && next.deleteDate >= target.deleteDate && !next.mono.Before(target.mono) {
-			nowW := ids.EpochMicrosOf(r.clock.Now())
+			nowW := r.clock.WallNow().EpochMicros()
 			nowM := r.clock.MonoNow()
 			after := min(
 				waitUntilDate(target.date, nowW, sweepInterval),

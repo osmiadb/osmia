@@ -157,7 +157,7 @@ func TestDMLWorkerHalvesChunkOnTooLargeAndRoundRobinsWithDDL(t *testing.T) {
 		dmlRemaining := 2
 		cfg := Config{
 			WaitFor: func(d ids.EpochMicros) time.Duration {
-				return min(max(0, d.Time().Sub(v.Now())), time.Minute)
+				return min(max(0, d.Time().Sub(v.WallNow().Time())), time.Minute)
 			},
 			SyncAllTo:               func(context.Context, logentry.LSN) error { return nil },
 			MetaLeading:             func() bool { return false },

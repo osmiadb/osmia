@@ -99,7 +99,7 @@ func (l *LeaderClock) NewV7() uuid.UUID {
 // counter that starts a millisecond is seed. The caller holds mu.
 func (l *LeaderClock) nextV7(seed uint64) v7State {
 	if defectOn(defectUUIDv7GoesBack) {
-		return v7State{millis: v7Millis(ids.StampOf(l.base.Now())), counter: seed}
+		return v7State{millis: v7Millis(ids.StampOf(l.base.WallNow().Time())), counter: seed}
 	}
 	now := v7Millis(l.stampNow())
 	switch {

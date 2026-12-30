@@ -1050,7 +1050,7 @@ func openCowShardNode(tb testing.TB, ex *background.Executor, id, dir string, me
 		ObjectIDs:     uint64(highest),
 		ReadChunk:     ReadChunk(state),
 		ReadState:     stateReader(state),
-		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.WallNow().Time()) },
 	})
 	proc, err := Start(ctx, Config{
 		Storage:       state,
@@ -1059,7 +1059,7 @@ func openCowShardNode(tb testing.TB, ex *background.Executor, id, dir string, me
 		Clock:         clk,
 		Catalogs:      catalogs,
 		PendingAudits: NewPendingAudits(),
-		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.WallNow().Time()) },
 	})
 	if err != nil {
 		cancel()
@@ -1155,7 +1155,7 @@ func newCowMultiFuzzBase(tb testing.TB) *cowMultiFuzzBase {
 		ShardID:       shardmap.MetaID,
 		Ref:           testRef{global: func() *Processor { return byID[ids.ShardID(string(shardmap.GlobalID))].proc }},
 		PendingAudits: NewPendingAudits(),
-		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.WallNow().Time()) },
 	})
 	if err != nil {
 		tb.Fatalf("start cow multi query processor: %v", err)
@@ -1283,7 +1283,7 @@ func (b *cowMultiFuzzBase) clone(tb testing.TB) *cowMultiFuzzCluster {
 		ShardID:       shardmap.MetaID,
 		Ref:           testRef{global: func() *Processor { return byID[ids.ShardID(string(shardmap.GlobalID))].proc }},
 		PendingAudits: NewPendingAudits(),
-		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.WallNow().Time()) },
 	})
 	if err != nil {
 		tb.Fatalf("start cloned cow multi query processor: %v", err)

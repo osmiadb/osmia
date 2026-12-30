@@ -595,7 +595,7 @@ func TestRunWatchPreSendRevokeAndFenceBeatChangedWithoutMetric(t *testing.T) {
 			Cap: qc,
 			CheckLiveAuth: func() (opt.Val[auth.LivePrincipal], error) {
 				snap := *curSnap.Load()
-				lp, af := auth.VerifyLiveCredential(qc.Principal(), t0, snap)
+				lp, af := auth.VerifyLiveCredential(qc.Principal(), clock.WallOf(t0), snap)
 				if af != nil {
 					return opt.None[auth.LivePrincipal](), af
 				}
@@ -704,7 +704,7 @@ func TestRunWatchDropRecreateAndStage1AfterWatermarkAndRename(t *testing.T) {
 			SQL: "SELECT id FROM t1",
 			Cap: qc,
 			CheckLiveAuth: func() (opt.Val[auth.LivePrincipal], error) {
-				lp, af := auth.VerifyLiveCredential(qc.Principal(), t0, *curSnap.Load())
+				lp, af := auth.VerifyLiveCredential(qc.Principal(), clock.WallOf(t0), *curSnap.Load())
 				if af != nil {
 					return opt.None[auth.LivePrincipal](), af
 				}
@@ -848,7 +848,7 @@ func TestRunWatchDropRecreateAndStage1AfterWatermarkAndRename(t *testing.T) {
 		}
 		batch(t, p, step("ALTER TABLE old_name RENAME TO new_name"))
 		snapRenamed := readAuthSnapshot(t, p)
-		lpRenamed, af := auth.VerifyLiveCredential(lp.Principal(), t0, snapRenamed)
+		lpRenamed, af := auth.VerifyLiveCredential(lp.Principal(), clock.WallOf(t0), snapRenamed)
 		if af != nil {
 			t.Fatal(af)
 		}
@@ -857,7 +857,7 @@ func TestRunWatchDropRecreateAndStage1AfterWatermarkAndRename(t *testing.T) {
 		}
 		batch(t, p, step("REVOKE SELECT ON TABLE public.new_name FROM r"))
 		snapAfter := readAuthSnapshot(t, p)
-		lpAfter, af := auth.VerifyLiveCredential(lp.Principal(), t0, snapAfter)
+		lpAfter, af := auth.VerifyLiveCredential(lp.Principal(), clock.WallOf(t0), snapAfter)
 		if af != nil {
 			t.Fatal(af)
 		}

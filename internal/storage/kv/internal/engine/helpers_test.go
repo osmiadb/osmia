@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
@@ -71,10 +72,10 @@ func (b *breaks) count() int {
 }
 
 // testTimeline returns a LiveTimeline bound to clk starting at Start.
-func testTimeline(clk interface{ Now() time.Time }) LiveTimeline {
+func testTimeline(clk interface{ WallNow() clock.Wall }) LiveTimeline {
 	return LiveTimeline{
 		ID:  base.TimelineID{1},
-		Now: func() time.Duration { return max(0, clk.Now().Sub(Start)) },
+		Now: func() time.Duration { return max(0, clk.WallNow().Time().Sub(Start)) },
 	}
 }
 

@@ -185,7 +185,7 @@ func Open(fsys vfs.FS, dir string, clk clock.Clock, inMemory bool) (*Tracker, er
 		return nil, errors.New("open the uptime tracker: filesystem is nil")
 	}
 	now := clk.MonoNow()
-	nowW := ids.EpochMicrosOf(clk.Now()).Time()
+	nowW := clk.WallNow().EpochMicros().Time()
 	t := &Tracker{
 		fs:        fsys,
 		dir:       dir,
@@ -252,13 +252,13 @@ func newTimelineID() (TimelineID, error) {
 
 func (t *Tracker) advanceLocked() time.Duration {
 	nowM := t.clk.MonoNow()
-	nowW := t.clk.Now()
+	nowW := t.clk.WallNow().Time()
 	return t.advanceToLocked(nowM, nowW)
 }
 
 func (t *Tracker) advanceWithClocksLocked() (w, d ids.EpochMicros) {
 	nowM := t.clk.MonoNow()
-	nowW := t.clk.Now()
+	nowW := t.clk.WallNow().Time()
 	t.advanceToLocked(nowM, nowW)
 	return ids.EpochMicrosOf(nowW), ids.EpochMicrosOf(t.deletable)
 }

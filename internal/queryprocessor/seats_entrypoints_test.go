@@ -65,7 +65,7 @@ func startSeatedProcessor(t *testing.T, clk clock.Clock, pool *seats.Pool, maxHe
 		FlushCounters:   flushMax,
 		ShardID:         shardmap.GlobalID,
 		ShardMapEpoch:   func() ids.ShardMapEpoch { return 1 },
-		DeletableUpTo:   func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+		DeletableUpTo:   func() ids.EpochMicros { return ids.EpochMicrosOf(clk.WallNow().Time()) },
 	})
 	ta := &testAdjudicator{Adjudicator: adj}
 	p, err := Start(t.Context(), Config{
@@ -75,7 +75,7 @@ func startSeatedProcessor(t *testing.T, clk clock.Clock, pool *seats.Pool, maxHe
 		Clock:         clk,
 		Seats:         pool,
 		PendingAudits: NewPendingAudits(),
-		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.WallNow().Time()) },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -136,7 +136,7 @@ func startSeatedGatedProcessor(t *testing.T, clk clock.Clock, pool *seats.Pool) 
 		ReadState:     stateReader(state),
 		ShardID:       shardmap.GlobalID,
 		ShardMapEpoch: func() ids.ShardMapEpoch { return 1 },
-		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.WallNow().Time()) },
 	})
 	ta := &testAdjudicator{Adjudicator: adj}
 	p, err := Start(t.Context(), Config{
@@ -146,7 +146,7 @@ func startSeatedGatedProcessor(t *testing.T, clk clock.Clock, pool *seats.Pool) 
 		Clock:         clk,
 		Seats:         pool,
 		PendingAudits: NewPendingAudits(),
-		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.WallNow().Time()) },
 	})
 	if err != nil {
 		cleanup()

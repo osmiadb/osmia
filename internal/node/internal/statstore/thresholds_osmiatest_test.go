@@ -46,7 +46,7 @@ func TestSmallThresholdsShrinkOverflowCaps(t *testing.T) {
 		t.Fatalf("shard maxTenants = %d, want %d", got, smallMaxTenantsPerPeriod)
 	}
 
-	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.Now()))
+	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.WallNow().Time()))
 	rec := ts.coord.Recorder(ts.id)
 	stmtBefore := testport.SceneCount(testport.StatementStatsOverflowOther)
 	for i := range smallMaxPairsPerPeriod + 2 {

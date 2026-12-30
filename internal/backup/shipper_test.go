@@ -31,10 +31,10 @@ type fakeClock struct {
 
 func newFakeClock(t time.Time) *fakeClock { return &fakeClock{now: t.UTC()} }
 
-func (c *fakeClock) Now() time.Time {
+func (c *fakeClock) WallNow() clock.Wall {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.now
+	return clock.WallOf(c.now)
 }
 
 func (c *fakeClock) MonoNow() clock.Mono {
@@ -254,7 +254,7 @@ func (h *fakeHost) appendEntry(shard ids.ShardID, lt time.Time, payload []byte) 
 func (h *fakeHost) CloseCut(context.Context) (cut ids.Stamp, date ids.EpochMicros, err error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	w := h.clk.Now().UTC()
+	w := h.clk.WallNow().Time().UTC()
 	cutTime := w
 	if floor, ok := h.stampFloor.Get(); ok && cutTime.Before(floor.Time()) {
 		cutTime = floor.Time()
@@ -273,7 +273,7 @@ func (h *fakeHost) DeletableUpTo() ids.EpochMicros {
 	if v, ok := d.Get(); ok {
 		return v
 	}
-	return ids.EpochMicrosOf(h.clk.Now())
+	return ids.EpochMicrosOf(h.clk.WallNow().Time())
 }
 
 func (h *fakeHost) ScanShardRange(ctx context.Context, shardID ids.ShardID, afterLSN, upToLSN logentry.LSN, fn func(logentry.LSN, []byte) error) error {

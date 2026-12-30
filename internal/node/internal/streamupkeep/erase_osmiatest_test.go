@@ -61,15 +61,15 @@ func TestScheduleEraseMidStepSurvivesAndArmsDeadline(t *testing.T) {
 			Machine:      m,
 			CommittedLSN: func() logentry.LSN { return lsn },
 			Leading:      func() (shardcommit.Leader, error) { return &stubLeader{}, nil },
-			LeaderTime:   func() (time.Time, error) { return clk.Now(), nil },
+			LeaderTime:   func() (time.Time, error) { return clk.WallNow().Time(), nil },
 			HasLeader:    func() bool { return true },
 			WaitApplied:  func(context.Context) error { return nil },
 		}
 		r := New(Config{
 			Clock:         clk,
-			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.WallNow().Time()) },
 			WaitFor: func(d ids.EpochMicros) time.Duration {
-				return waitUntilDate(d, ids.EpochMicrosOf(clk.Now()), sweepInterval)
+				return waitUntilDate(d, ids.EpochMicrosOf(clk.WallNow().Time()), sweepInterval)
 			},
 			Executor:         ex,
 			DataShards:       []Shard{sh},
@@ -117,7 +117,7 @@ func TestScheduleEraseMidStepSurvivesAndArmsDeadline(t *testing.T) {
 			t.Fatal("erase-after-dirty-swap hook did not fire")
 		}
 		quiet, next := ex.Quiet()
-		want := clk.Now().Add(stream.TailRotateAge)
+		want := clk.WallNow().Time().Add(stream.TailRotateAge)
 		if !quiet || !next.Equal(want) {
 			t.Fatalf("Quiet() = (quiet=%t, next=%v), want (true, %v) after mid-step ScheduleErase", quiet, next, want)
 		}
@@ -150,15 +150,15 @@ func TestRetireStepSyncsControlStateEvenWithDropSyncHoldAndRetries(t *testing.T)
 			Machine:      m,
 			CommittedLSN: func() logentry.LSN { return 0 },
 			Leading:      func() (shardcommit.Leader, error) { return &stubLeader{}, nil },
-			LeaderTime:   func() (time.Time, error) { return clk.Now(), nil },
+			LeaderTime:   func() (time.Time, error) { return clk.WallNow().Time(), nil },
 			HasLeader:    func() bool { return true },
 			WaitApplied:  func(context.Context) error { return nil },
 		}
 		r := New(Config{
 			Clock:         clk,
-			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.WallNow().Time()) },
 			WaitFor: func(d ids.EpochMicros) time.Duration {
-				return waitUntilDate(d, ids.EpochMicrosOf(clk.Now()), sweepInterval)
+				return waitUntilDate(d, ids.EpochMicrosOf(clk.WallNow().Time()), sweepInterval)
 			},
 			Executor:      ex,
 			DataShards:    []Shard{sh},

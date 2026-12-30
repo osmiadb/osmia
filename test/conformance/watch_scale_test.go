@@ -216,7 +216,7 @@ func TestWatchScale10000AndStalledZeroWindowOLTPIsolation(t *testing.T) {
 	}
 	// Wait for the server to abort the stalled post-dequeue CHANGED send with DEADLINE_EXCEEDED.
 	if !procrunner.Until(15*time.Second, func() bool { return watchRPCCodeCount(t, s, "DEADLINE_EXCEEDED") >= 1 }) {
-		_ = stalledConn.SetReadDeadline((clock.Real{}).Now().Add(200 * time.Millisecond))
+		_ = stalledConn.SetReadDeadline(clock.Deadline(clock.Monotonic().Add(200 * time.Millisecond)))
 		buf := make([]byte, 256)
 		extra, _ := stalledConn.Read(buf)
 		t.Fatalf("stalled post-dequeue CHANGED Watch did not finish with DEADLINE_EXCEEDED; extra_bytes=%d hex=%x rpc=%v watch_events=%v active=%v",
@@ -343,7 +343,7 @@ func dialPostDequeueStalledWatch(addr, sql string) (net.Conn, error) {
 		_ = conn.Close()
 		return nil, err
 	}
-	if err := conn.SetReadDeadline((clock.Real{}).Now().Add(10 * time.Second)); err != nil {
+	if err := conn.SetReadDeadline(clock.Deadline(clock.Monotonic().Add(10 * time.Second))); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}

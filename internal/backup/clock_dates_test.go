@@ -93,13 +93,13 @@ func TestRetentionEdgeUsesDeletableNotWallOrStamp(t *testing.T) {
 		if day > 0 {
 			h.clk.Advance(24 * time.Hour)
 		}
-		h.deletable = opt.Some(ids.EpochMicrosOf(h.clk.Now()))
+		h.deletable = opt.Some(ids.EpochMicrosOf(h.clk.WallNow().Time()))
 		v := fmt.Sprintf("d%d", day)
 		h.put(t, tenant, "x", v)
 		writes = append(writes, struct {
 			at  time.Time
 			val string
-		}{at: h.clk.Now(), val: v})
+		}{at: h.clk.WallNow().Time(), val: v})
 		if day%2 == 0 {
 			for _, sh := range h.shards {
 				h.checkpoint(t, sh)
@@ -108,7 +108,7 @@ func TestRetentionEdgeUsesDeletableNotWallOrStamp(t *testing.T) {
 		}
 		l.pass(t)
 	}
-	day15 := h.clk.Now()
+	day15 := h.clk.WallNow().Time()
 	dAtStart := ids.EpochMicrosOf(day15)
 
 	// Jump W 20 days ahead (stamp moves with W) while D advances at most 25x
@@ -169,7 +169,7 @@ func TestLagUsesMonotonicClockAfterClockAheadCorrection(t *testing.T) {
 	l.pass(t)
 
 	// Jump W 20 days ahead, commit once so the cut stamp is 20 days ahead.
-	baseWall := h.clk.Now()
+	baseWall := h.clk.WallNow().Time()
 	h.clk.AdvanceWall(20 * 24 * time.Hour)
 	h.put(t, tenant, "x", "ahead")
 	l.pass(t)
@@ -178,7 +178,7 @@ func TestLagUsesMonotonicClockAfterClockAheadCorrection(t *testing.T) {
 	h.clk.SetWall(baseWall.Add(time.Minute))
 	for i := range 5 {
 		h.clk.Advance(time.Second)
-		h.appendEntryWithDate(tenant, baseWall.Add(20*24*time.Hour+time.Duration(i+1)*time.Microsecond), h.clk.Now(), "x", strconv.Itoa(i))
+		h.appendEntryWithDate(tenant, baseWall.Add(20*24*time.Hour+time.Duration(i+1)*time.Microsecond), h.clk.WallNow().Time(), "x", strconv.Itoa(i))
 		l.pass(t)
 	}
 
@@ -261,10 +261,10 @@ func TestRestoreAfterBackwardStepTakesLaterStateAndKeepaliveCut(t *testing.T) {
 		l.nextGC = l.now().mono.Add(100_000 * time.Hour)
 
 		h.clk.SetWall(t0800.Add(30 * time.Minute))
-		h.appendEntryWithDate(tenant, h.clk.Now(), h.clk.Now(), "x", "first-0830")
+		h.appendEntryWithDate(tenant, h.clk.WallNow().Time(), h.clk.WallNow().Time(), "x", "first-0830")
 		l.pass(t)
 		h.clk.SetWall(t0800.Add(59 * time.Minute))
-		h.appendEntryWithDate(tenant, h.clk.Now(), h.clk.Now(), "x", "0859")
+		h.appendEntryWithDate(tenant, h.clk.WallNow().Time(), h.clk.WallNow().Time(), "x", "0859")
 		l.pass(t)
 
 		// At 09:00, W jumps back to 08:00.
@@ -278,12 +278,12 @@ func TestRestoreAfterBackwardStepTakesLaterStateAndKeepaliveCut(t *testing.T) {
 		stampSeq = stampSeq.Add(time.Microsecond)
 		h.clk.SetWall(t0800.Add(30 * time.Minute))
 		h.stampFloor = opt.Some(ids.StampOf(stampSeq))
-		h.appendEntryWithDate(tenant, stampSeq, h.clk.Now(), "x", "later-0830")
+		h.appendEntryWithDate(tenant, stampSeq, h.clk.WallNow().Time(), "x", "later-0830")
 		l.pass(t)
 		stampSeq = stampSeq.Add(time.Microsecond)
 		h.clk.SetWall(t0800.Add(40 * time.Minute))
 		h.stampFloor = opt.Some(ids.StampOf(stampSeq))
-		h.appendEntryWithDate(tenant, stampSeq, h.clk.Now(), "x", "later-0840")
+		h.appendEntryWithDate(tenant, stampSeq, h.clk.WallNow().Time(), "x", "later-0840")
 		l.pass(t)
 
 		got, res, err := restoreWithResult(t, store, t0800.Add(30*time.Minute))
@@ -306,7 +306,7 @@ func TestRestoreAfterBackwardStepTakesLaterStateAndKeepaliveCut(t *testing.T) {
 		l.nextGC = l.now().mono.Add(100_000 * time.Hour)
 
 		h.clk.SetWall(t0800.Add(55 * time.Minute))
-		h.appendEntryWithDate(tenant, h.clk.Now(), h.clk.Now(), "x", "w-0855")
+		h.appendEntryWithDate(tenant, h.clk.WallNow().Time(), h.clk.WallNow().Time(), "x", "w-0855")
 		l.pass(t)
 
 		// W jumps back to 08:00; no new write, only a keepalive commit.
@@ -685,7 +685,7 @@ func TestBootCommitCopiesCutDate(t *testing.T) {
 	l := startLife(t, store, h)
 	l.nextGC = l.now().mono.Add(100_000 * time.Hour)
 
-	ahead := h.clk.Now().Add(20 * 24 * time.Hour)
+	ahead := h.clk.WallNow().Time().Add(20 * 24 * time.Hour)
 	h.clk.SetWall(ahead)
 	h.put(t, tenant, "x", "ahead")
 	l.pass(t)

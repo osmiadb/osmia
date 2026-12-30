@@ -817,7 +817,7 @@ func readScheduleState(v *statemachine.View, id ids.ObjectID) (streamkey.Schedul
 
 // ScheduleOverdue returns how long Schedule d has waited past its next
 // scheduled firing time at now.
-func ScheduleOverdue(d *catalog.Schedule, name dberr.Ident, v *statemachine.View, now time.Time) (time.Duration, error) {
+func ScheduleOverdue(d *catalog.Schedule, name dberr.Ident, v *statemachine.View, now ids.EpochMicros) (time.Duration, error) {
 	control, err := catalog.Get(v.Get).ControlState()
 	if err != nil {
 		return 0, err
@@ -836,9 +836,13 @@ func ScheduleOverdue(d *catalog.Schedule, name dberr.Ident, v *statemachine.View
 	if c.Firing.Paused {
 		return 0, nil
 	}
-	next, ok := c.Firing.Next(st, control.ScheduleResumeMicros, ids.EpochMicrosOf(now))
+	next, ok := c.Firing.Next(st, control.ScheduleResumeMicros, now)
 	if !ok {
 		return 0, nil
 	}
-	return max(0, now.Sub(time.UnixMicro(int64(next)))), nil
+	age, ok := now.DelaySince(next).Duration()
+	if !ok {
+		return time.Duration(math.MaxInt64), nil
+	}
+	return age, nil
 }

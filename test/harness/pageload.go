@@ -158,7 +158,7 @@ func (l *serverLives) runSQLCLIPagination(ctx context.Context, lifeIdx int, addr
 		if _, err := ctl.do(controlRequest{Op: "stalled", Kind: "clock", Name: testport.IdempotencyRemovalTurn}); err != nil {
 			return false, nil, fmt.Errorf("wait for idempotency removal turn stall: %w", err)
 		}
-		if _, err := l.setOsClock(lifeIdx, ctl, clock.Real{}.Now().Add(time.Minute)); err != nil {
+		if _, err := l.setOsClock(lifeIdx, ctl, clock.Real{}.WallNow().Time().Add(time.Minute)); err != nil {
 			return false, nil, fmt.Errorf("stop os_clock before osmia sql pagination: %w", err)
 		}
 		parsedURL, err := url.Parse("http://" + addr)

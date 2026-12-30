@@ -96,7 +96,7 @@ func TestAFailedStepOfTheTasksOfTheStreamsStopsTheProcess(t *testing.T) {
 		changeCatalog(t, n, []logentry.Mutation{
 			logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "broken"), Value: mustEncode(catalog.EncodeNameTarget(catalog.NewStream(catalog.ObjectID(id)).Object()))},
 		}, []commitrequest.Mark{{Key: catalog.IDCounterKey(), Prefix: catalog.IDCounterPrefix(), Value: commitrequest.HighestObjectID}})
-		if err := n.AdvanceTransitions(t.Context(), clock.Real{}.Now()); err != nil {
+		if err := n.AdvanceTransitions(t.Context(), clock.Real{}.WallNow().Time()); err != nil {
 			t.Fatal(err)
 		}
 		if err := w.AddCredits(1); err != nil {

@@ -22,7 +22,9 @@ type shiftClock struct {
 	offset atomic.Int64
 }
 
-func (c *shiftClock) Now() time.Time      { return c.base.Now().Add(time.Duration(c.offset.Load())) }
+func (c *shiftClock) WallNow() clock.Wall {
+	return c.base.WallNow().Add(time.Duration(c.offset.Load()))
+}
 func (c *shiftClock) MonoNow() clock.Mono { return c.base.MonoNow() }
 func (c *shiftClock) shift(d time.Duration) {
 	c.offset.Add(int64(d))
@@ -254,8 +256,8 @@ func TestDeletableUpToWaitForAndEdgeCases(t *testing.T) {
 
 	// Huge deltaM does not overflow int64 multiplication.
 	clk.setMono(math.MaxInt64 / 2)
-	if got := tr.DeletableUpTo(); got != ids.EpochMicrosOf(clk.Now()) {
-		t.Fatalf("after huge deltaM: DeletableUpTo = %v, want W=%v", got.Time(), clk.Now())
+	if got := tr.DeletableUpTo(); got != ids.EpochMicrosOf(clk.WallNow().Time()) {
+		t.Fatalf("after huge deltaM: DeletableUpTo = %v, want W=%v", got.Time(), clk.WallNow().Time())
 	}
 }
 
@@ -286,7 +288,7 @@ func TestInMemoryStartAdvancesDeletableEveryMinuteWithoutFile(t *testing.T) {
 		}
 		v := clock.NewVirtual(clock.Real{})
 		sc := &shiftClock{base: v}
-		t0 := ids.EpochMicrosOf(sc.Now()).Time()
+		t0 := ids.EpochMicrosOf(sc.WallNow().Time()).Time()
 		tr, err := uptime.Open(fsys, "data", sc, true)
 		if err != nil {
 			t.Fatal(err)

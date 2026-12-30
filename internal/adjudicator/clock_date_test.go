@@ -38,7 +38,7 @@ func TestEntryDateOnlyWhenDifferentFromStamp(t *testing.T) {
 		t.Fatalf("first entry carries Date %v when stamp == date", e1.Date)
 	}
 	// Step W back 3s: commit time follows W, entry stores Date, stamp grows.
-	back := e.clk.Now().Add(-3 * time.Second)
+	back := e.clk.WallNow().Time().Add(-3 * time.Second)
 	e.clk.set(back)
 	a2 := put("a2")
 	e2 := e.j.entry(t, a2.LSN)

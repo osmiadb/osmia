@@ -160,7 +160,7 @@ func ApplyPreStartFixup(
 		return m, nil
 	}
 
-	now := ids.EpochMicrosOf(clk.Now())
+	now := clk.WallNow().EpochMicros()
 	// Step 0: read 0x08 table descriptors and doomed cross-tenant 0x06 DML jobs.
 	metaSnap, err := readMetaSnapshot(openShard, now)
 	if err != nil {

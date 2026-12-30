@@ -117,14 +117,14 @@ func TestNodeJWKSRegisteredAndWiredToSysview(t *testing.T) {
 				t.Fatalf("Open: %v", err)
 			}
 			// Registered before Lead: notifying ver 1 triggers fetch on executor step.
-			n.notifyAuthObservers(nodeIssuerSnap{issuers: []authz.IssuerEntry{entry}}, 1, vclk.Now())
+			n.notifyAuthObservers(nodeIssuerSnap{issuers: []authz.IssuerEntry{entry}}, 1, vclk.WallNow())
 			ex.RunUntilQuiet()
 			stats := n.server().TokenIssuerStats()
 			if len(stats) != 1 || stats[0].Name != "idp_a" || stats[0].NodeID != tc.wantID || stats[0].JwksFetchFailing {
 				t.Fatalf("TokenIssuerStats = %+v, want idp_a/%s healthy", stats, tc.wantID)
 			}
-			if at, ok := stats[0].JwksFetchedAt.Get(); !ok || !at.Equal(vclk.Now()) {
-				t.Fatalf("JwksFetchedAt = (%v, %v), want %v", at, ok, vclk.Now())
+			if at, ok := stats[0].JwksFetchedAt.Get(); !ok || !at.Equal(vclk.WallNow().Time()) {
+				t.Fatalf("JwksFetchedAt = (%v, %v), want %v", at, ok, vclk.WallNow().Time())
 			}
 			// Close tears down manager cleanly.
 			if err := n.Close(t.Context(), false); err != nil {

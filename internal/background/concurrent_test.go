@@ -479,9 +479,9 @@ type settable struct {
 
 func (c *settable) set(at time.Time) { c.at.Store(at.UnixNano()) }
 
-func (c *settable) Now() time.Time {
+func (c *settable) WallNow() clock.Wall {
 	c.reads.Add(1)
-	return time.Unix(0, c.at.Load()).UTC()
+	return clock.WallOf(time.Unix(0, c.at.Load()).UTC())
 }
 
 func (c *settable) MonoNow() clock.Mono { return clock.Real{}.MonoNow() }
@@ -496,7 +496,7 @@ func (c *settable) MonoNow() clock.Mono { return clock.Real{}.MonoNow() }
 func TestAfterRunsOnElapsedTimeWhenTheClockGoesBackAndStops(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := &settable{}
-		start := clock.Real{}.Now()
+		start := clock.Real{}.WallNow().Time()
 		c.set(start)
 		ex := background.New(background.Options{Clock: c})
 		p := &probe{next: func(run int64) (background.Next, error) {
@@ -558,7 +558,7 @@ func TestRunUntilQuietRunsADurationAtOnceAfterVirtualAdvance(t *testing.T) {
 		task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
 		task.Wake()
 		wantSteps(t, ex.RunUntilQuiet(), map[string]int{"probe": 1})
-		at := v.Now().Add(time.Minute)
+		at := v.WallNow().Time().Add(time.Minute)
 		if quiet, next := ex.Quiet(); !quiet || !next.Equal(at) {
 			t.Fatalf("Quiet() = %t, %s, want true and %s", quiet, next, at)
 		}
@@ -655,7 +655,7 @@ func TestAfterKeepsRunningWhileVirtualIsFrozen(t *testing.T) {
 		if p.runs.Load() != 1 {
 			t.Fatalf("after wake, runs = %d, want 1", p.runs.Load())
 		}
-		w0, m0 := v.Now(), v.MonoNow()
+		w0, m0 := v.WallNow().Time(), v.MonoNow()
 		sleep(t, 10*time.Millisecond-time.Nanosecond)
 		if p.runs.Load() != 1 {
 			t.Fatalf("task ran before 10ms elapsed while frozen: runs = %d", p.runs.Load())
@@ -664,8 +664,8 @@ func TestAfterKeepsRunningWhileVirtualIsFrozen(t *testing.T) {
 		if p.runs.Load() != 2 {
 			t.Fatalf("task did not run after 10ms elapsed while frozen: runs = %d, want 2", p.runs.Load())
 		}
-		if !v.Now().Equal(w0) || v.MonoNow().Sub(m0) != 0 {
-			t.Fatalf("frozen Virtual moved while After ran: now=%s->%s monoDelta=%s", w0, v.Now(), v.MonoNow().Sub(m0))
+		if !v.WallNow().Time().Equal(w0) || v.MonoNow().Sub(m0) != 0 {
+			t.Fatalf("frozen Virtual moved while After ran: now=%s->%s monoDelta=%s", w0, v.WallNow().Time(), v.MonoNow().Sub(m0))
 		}
 		closeTask(t, task)
 		if err := ex.Close(); err != nil {

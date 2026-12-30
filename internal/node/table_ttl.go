@@ -30,7 +30,7 @@ func newTableTTLShell(n *Node) *tablettl.Runner {
 func tableTTLConfig(n *Node, metaProc *queryprocessor.Processor) tablettl.Config {
 	coord := queryprocessor.NewJobCoordinator(metaProc)
 	return tablettl.Config{
-		Now:     n.o.Clock.Now,
+		Now:     func() ids.EpochMicros { return n.o.Clock.WallNow().EpochMicros() },
 		WaitFor: n.uptime.WaitFor,
 		ShardLeading: func(shardID ids.ShardID) bool {
 			sh := n.byID[shardID]

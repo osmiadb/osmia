@@ -80,13 +80,13 @@ const progressEvery = time.Minute
 // line. A nil progress writes nothing.
 type progress struct {
 	logf  func(format string, args ...any)
-	now   func() time.Time
+	now   func() clock.Mono
 	what  string
 	total int
 
 	mu   sync.Mutex
 	done int
-	last time.Time
+	last clock.Mono
 }
 
 // newProgress returns the progress of total checks of what, or nil when ctx
@@ -96,12 +96,12 @@ func newProgress(ctx context.Context, total int, what string) *progress {
 	if logf == nil {
 		return nil
 	}
-	return startProgress(logf, clock.Real{}.Now, total, what)
+	return startProgress(logf, (clock.Real{}).MonoNow, total, what)
 }
 
 // startProgress returns the progress of total checks of what, which writes
 // to logf, and reads the time from now. It writes the line of the start.
-func startProgress(logf func(format string, args ...any), now func() time.Time, total int, what string) *progress {
+func startProgress(logf func(format string, args ...any), now func() clock.Mono, total int, what string) *progress {
 	p := &progress{logf: logf, now: now, what: what, total: total, last: now()}
 	logf("check %d %s", total, what)
 	return p

@@ -24,9 +24,9 @@ package auth
 import (
 	"errors"
 	"slices"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/authfailures"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -115,24 +115,31 @@ func invalidRequest(msg dberr.ConstMsg) error {
 	return dberr.NewMsg(reasons.InvalidRequest, dberr.Const(msg))
 }
 
+// VerifyLoopbackPrincipal checks that p is a valid loopback principal against
+// snap (with AuthEnabled false) and returns its LivePrincipal. Loopback
+// principals have no expiring credential, so no wall-clock time is required.
+func VerifyLoopbackPrincipal(p authz.Principal, snap authz.Snapshot) (LivePrincipal, *AuthFailureError) {
+	if !p.Valid() || !p.IsLoopback() || snap == nil || snap.AuthEnabled() {
+		return LivePrincipal{}, newAuthFailure(authfailures.TokenMissing)
+	}
+	direct := slices.Clone(p.Roles())
+	return LivePrincipal{
+		verified: liveVerified,
+		p:        p,
+		snap:     snap,
+		direct:   direct,
+		expanded: slices.Clone(snap.ExpandRoles(direct)),
+	}, nil
+}
+
 // VerifyLiveCredential checks that p remains valid against snap at now and
 // returns a LivePrincipal holding p, snap, and the live expanded role slice.
-func VerifyLiveCredential(p authz.Principal, now time.Time, snap authz.Snapshot) (LivePrincipal, *AuthFailureError) {
+func VerifyLiveCredential(p authz.Principal, now clock.Wall, snap authz.Snapshot) (LivePrincipal, *AuthFailureError) {
 	if !p.Valid() || snap == nil {
 		return LivePrincipal{}, newAuthFailure(authfailures.TokenMissing)
 	}
 	if p.IsLoopback() {
-		if snap.AuthEnabled() {
-			return LivePrincipal{}, newAuthFailure(authfailures.TokenMissing)
-		}
-		direct := slices.Clone(p.Roles())
-		return LivePrincipal{
-			verified: liveVerified,
-			p:        p,
-			snap:     snap,
-			direct:   direct,
-			expanded: slices.Clone(snap.ExpandRoles(direct)),
-		}, nil
+		return VerifyLoopbackPrincipal(p, snap)
 	}
 	cred, ok := p.Credential().Get()
 	if !ok {
@@ -145,7 +152,7 @@ func VerifyLiveCredential(p authz.Principal, now time.Time, snap authz.Snapshot)
 			if !found || entry.Generation != s.Generation {
 				return newAuthFailure(authfailures.TokenUnknown)
 			}
-			if exp, hasExp := entry.ExpiresAt.Get(); hasExp && !now.Before(exp) {
+			if exp, hasExp := entry.ExpiresAt.Get(); hasExp && !now.Before(clock.WallOf(exp)) {
 				return newAuthFailure(authfailures.TokenExpired)
 			}
 			directRoles = []authz.RoleName{entry.Role}

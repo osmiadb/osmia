@@ -110,7 +110,7 @@ func TestCloseSavesTheNodeBeforeTheLastSend(t *testing.T) {
 		n, vc := openLedBackupNode(t, fsys, store)
 
 		const token ids.ObjectID = 7
-		n.tokenUsage.RecordTokenUse(token, vc.Now())
+		n.tokenUsage.RecordTokenUse(token, vc.WallNow().Time())
 		meta := n.meta
 		if cp, err := meta.machine.CheckpointLSN(); err != nil || cp >= meta.log.CommittedLSN() {
 			t.Fatalf("checkpoint LSN = %d, %v before Close, want less than %d", cp, err, meta.log.CommittedLSN())

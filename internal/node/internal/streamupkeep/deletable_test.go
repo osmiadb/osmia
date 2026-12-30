@@ -26,7 +26,7 @@ func TestStreamUpkeepDeleteDeadlineStaysIdleWhileDBehind(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		v := clock.NewVirtual(clock.Real{})
 		sc := &virtualShiftClock{base: v}
-		base := ids.EpochMicrosOf(sc.Now()).Time()
+		base := ids.EpochMicrosOf(sc.WallNow().Time()).Time()
 		tr, err := uptime.Open(nil, "", sc, true)
 		if err != nil {
 			t.Fatal(err)
@@ -83,7 +83,7 @@ func TestStreamUpkeepDeleteDeadlineStaysIdleWhileDBehind(t *testing.T) {
 			Machine:      m,
 			CommittedLSN: func() logentry.LSN { return 1 },
 			Leading:      func() (shardcommit.Leader, error) { return leader, nil },
-			LeaderTime:   func() (time.Time, error) { return sc.Now(), nil },
+			LeaderTime:   func() (time.Time, error) { return sc.WallNow().Time(), nil },
 			HasLeader:    func() bool { return true },
 			WaitApplied:  func(context.Context) error { return nil },
 		}
@@ -141,7 +141,7 @@ func TestStreamUpkeepDeleteDeadlineStaysIdleWhileDBehind(t *testing.T) {
 		}
 		// A concurrent wall-clock Date deadline still wakes on time while DeleteDate lags on D.
 		st := r.byID[sh.ID]
-		savedDate := st.nextTransition.Swap(sc.Now().UnixMicro())
+		savedDate := st.nextTransition.Swap(sc.WallNow().Time().UnixMicro())
 		r.WakeIfDue(sh.ID)
 		if !r.transitions.woken() {
 			t.Fatal("WakeIfDue did not wake for due wall-clock Date while DeleteDate lagged on D")
@@ -209,7 +209,7 @@ func TestSetNextTransitionDueDeleteSemantics(t *testing.T) {
 	t.Run("readStreamTimes_due_backs_off_by_retryInterval", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			v := clock.NewVirtual(clock.Real{})
-			base := ids.EpochMicrosOf(v.Now())
+			base := ids.EpochMicrosOf(v.WallNow().Time())
 			tr, err := uptime.Open(nil, "", v, true)
 			if err != nil {
 				t.Fatal(err)
@@ -252,7 +252,7 @@ func TestSetNextTransitionDueDeleteSemantics(t *testing.T) {
 	t.Run("pendingDelete_due_preserved_without_retryMono", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			v := clock.NewVirtual(clock.Real{})
-			base := ids.EpochMicrosOf(v.Now())
+			base := ids.EpochMicrosOf(v.WallNow().Time())
 			tr, err := uptime.Open(nil, "", v, true)
 			if err != nil {
 				t.Fatal(err)
@@ -286,11 +286,11 @@ type virtualShiftClock struct {
 	offset time.Duration
 }
 
-func (c *virtualShiftClock) Now() time.Time {
+func (c *virtualShiftClock) WallNow() clock.Wall {
 	c.mu.Lock()
 	off := c.offset
 	c.mu.Unlock()
-	return c.base.Now().Add(off)
+	return c.base.WallNow().Add(off)
 }
 
 func (c *virtualShiftClock) MonoNow() clock.Mono { return c.base.MonoNow() }

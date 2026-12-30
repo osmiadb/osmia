@@ -49,7 +49,7 @@ func TestDropConsumerTriggersScatteredRetirementBothPaths(t *testing.T) {
 					t.Fatal(err)
 				}
 				emitCanaryEvent(t, sh, def.ID, *def, a, 2, []byte("pos1"))
-				if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
+				if err := n.AdvanceTransitions(t.Context(), clk.WallNow().Time()); err != nil {
 					t.Fatalf("AdvanceTransitions: %v", err)
 				}
 				before := readStream(t, sh, def.ID)

@@ -15,7 +15,7 @@ func TestTheSeedDecidesTheLoad(t *testing.T) {
 	}
 	c1, c2 := newSeedClock(5), newSeedClock(5)
 	for i := range 100 {
-		if t1, t2 := c1.Now(), c2.Now(); !t1.Equal(t2) {
+		if t1, t2 := c1.WallNow().Time(), c2.WallNow().Time(); !t1.Equal(t2) {
 			t.Fatalf("reading %d of two clocks of the same seed is %s and %s", i, t1, t2)
 		}
 	}

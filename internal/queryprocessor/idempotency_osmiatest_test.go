@@ -11,15 +11,19 @@ import (
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
-	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 // removalTask registers the removal of the expired records of l as a task of
-// a new executor on the clock c, and closes the task when the test ends. A
-// step that fails fails the test.
+// a new stepped executor on the clock c, and closes the task and executor when
+// the test ends. A step that fails fails the test.
 func removalTask(t *testing.T, l *Processor, c clock.Clock) (*background.Executor, *background.Task) {
 	t.Helper()
-	ex := backgroundtest.New(t, c)
+	ex := background.New(background.Options{Clock: c, Stepped: true})
+	t.Cleanup(func() {
+		if err := ex.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	var task *background.Task
 	r := l.Removal(func() { task.Wake() })
 	task = ex.Register("idempotency removal", background.Maintenance, r.Step, func(err error) { t.Errorf("a step of the removal failed: %v", err) })
@@ -36,8 +40,8 @@ type wallJumpClock struct {
 	wallOffset atomic.Int64
 }
 
-func (c *wallJumpClock) Now() time.Time {
-	return c.Virtual.Now().Add(time.Duration(c.wallOffset.Load()))
+func (c *wallJumpClock) WallNow() clock.Wall {
+	return c.Virtual.WallNow().Add(time.Duration(c.wallOffset.Load()))
 }
 
 // The removal runs at once, and then idempotency.RemovalInterval of the
@@ -49,7 +53,7 @@ func TestTheRemovalRunsEveryInterval(t *testing.T) {
 		v := clock.NewVirtual(clock.Real{})
 		v.Freeze()
 		clk := &wallJumpClock{Virtual: v}
-		base := v.Now()
+		base := v.WallNow().Time()
 		l, err := startOn(t.Context(), e.log, e.machine.Views(), clk, metrics)
 		if err != nil {
 			t.Fatal(err)

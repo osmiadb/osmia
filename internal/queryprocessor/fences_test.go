@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -579,11 +580,11 @@ func staticTokenDataTxCap(t *testing.T, l *Processor, tn tenant.Key, name string
 		t.Fatal(err)
 	}
 	snap = snap.WithAuthEnabled(true)
-	p, af := auth.AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(raw), t0, snap, nil)
+	p, af := auth.AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(raw), clock.WallOf(t0), snap, nil)
 	if af != nil {
 		t.Fatal(af)
 	}
-	lp, af := auth.VerifyLiveCredential(p, t0, snap)
+	lp, af := auth.VerifyLiveCredential(p, clock.WallOf(t0), snap)
 	if af != nil {
 		t.Fatal(af)
 	}
@@ -635,7 +636,7 @@ func jwtDataTxCap(t *testing.T, l *Processor, tn tenant.Key, issuer, subject str
 	if err != nil {
 		t.Fatal(err)
 	}
-	lp, af := auth.VerifyLiveCredential(p, t0, snap.WithAuthEnabled(true))
+	lp, af := auth.VerifyLiveCredential(p, clock.WallOf(t0), snap.WithAuthEnabled(true))
 	if af != nil {
 		t.Fatal(af)
 	}

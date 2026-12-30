@@ -128,7 +128,7 @@ func makeBoundJWTJobCap(t *testing.T, l *Processor, claim, issuer, subject strin
 	if err != nil {
 		t.Fatal(err)
 	}
-	lp, af := auth.VerifyLiveCredential(p, l.now(), snap.WithAuthEnabled(true))
+	lp, af := auth.VerifyLiveCredential(p, clock.WallOf(l.now()), snap.WithAuthEnabled(true))
 	if af != nil {
 		t.Fatalf("VerifyLiveCredential(%s): %v", issuer, af)
 	}

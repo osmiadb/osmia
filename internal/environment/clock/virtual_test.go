@@ -17,10 +17,10 @@ type setClock struct {
 	elapsed time.Duration
 }
 
-func (c *setClock) Now() time.Time {
+func (c *setClock) WallNow() clock.Wall {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.now
+	return clock.WallOf(c.now)
 }
 
 func (c *setClock) MonoNow() clock.Mono {
@@ -39,8 +39,8 @@ func (c *setClock) add(d time.Duration) {
 // read checks that the reading of v is at want, and frozen as frozen.
 func read(t *testing.T, v *clock.Virtual, want time.Time, frozen bool) {
 	t.Helper()
-	if r := v.Read(); !r.Now.Equal(want) || r.Frozen != frozen {
-		t.Errorf("the virtual clock reads %s, frozen %v, want %s, frozen %v", r.Now, r.Frozen, want, frozen)
+	if r := v.Read(); !r.Now.Equal(clock.WallOf(want)) || r.Frozen != frozen {
+		t.Errorf("the virtual clock reads %s, frozen %v, want %s, frozen %v", r.Now.Time(), r.Frozen, want, frozen)
 	}
 }
 
@@ -61,7 +61,7 @@ func TestAVirtualClockFollowsItsBaseUntilItFreezes(t *testing.T) {
 	v := clock.NewVirtual(base)
 	read(t, v, t0, false)
 	base.add(time.Minute)
-	if r := advance(t, v, time.Hour); !r.Now.Equal(t0.Add(time.Minute+time.Hour)) || r.Frozen {
+	if r := advance(t, v, time.Hour); !r.Now.Equal(clock.WallOf(t0.Add(time.Minute+time.Hour))) || r.Frozen {
 		t.Errorf("Advance(1h) = %+v, want %s and not frozen", r, t0.Add(time.Minute+time.Hour))
 	}
 	base.add(time.Second)
@@ -75,36 +75,36 @@ func TestAVirtualClockFollowsItsBaseUntilItFreezes(t *testing.T) {
 func TestAFrozenVirtualClockMovesOnlyByItsAdvances(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		v := clock.NewVirtual(clock.Real{})
-		start := v.Now()
+		start := v.WallNow().Time()
 		sleep(t, time.Second)
 		r := v.Freeze()
-		if at := start.Add(time.Second); !r.Now.Equal(at) || !r.Frozen {
+		if at := start.Add(time.Second); !r.Now.Equal(clock.WallOf(at)) || !r.Frozen {
 			t.Fatalf("Freeze() = %+v, want %s and frozen", r, at)
 		}
 		sleep(t, time.Hour)
-		read(t, v, r.Now, true)
+		read(t, v, r.Now.Time(), true)
 		if again := v.Freeze(); again != r {
 			t.Errorf("a second Freeze() = %+v, want %+v", again, r)
 		}
 		if a := advance(t, v, time.Minute); !a.Now.Equal(r.Now.Add(time.Minute)) || !a.Frozen {
-			t.Errorf("Advance(1m) of a frozen clock = %+v, want %s and frozen", a, r.Now.Add(time.Minute))
+			t.Errorf("Advance(1m) of a frozen clock = %+v, want %s and frozen", a, r.Now.Add(time.Minute).Time())
 		}
 		sleep(t, time.Hour)
-		at := r.Now.Add(time.Minute)
+		at := r.Now.Time().Add(time.Minute)
 		read(t, v, at, true)
-		if u := v.Unfreeze(); !u.Now.Equal(at) || u.Frozen {
+		if u := v.Unfreeze(); !u.Now.Equal(clock.WallOf(at)) || u.Frozen {
 			t.Fatalf("Unfreeze() = %+v, want %s and not frozen", u, at)
 		}
 		read(t, v, at, false)
 		sleep(t, time.Second)
 		read(t, v, at.Add(time.Second), false)
-		if u := v.Unfreeze(); !u.Now.Equal(at.Add(time.Second)) || u.Frozen {
+		if u := v.Unfreeze(); !u.Now.Equal(clock.WallOf(at.Add(time.Second))) || u.Frozen {
 			t.Errorf("Unfreeze() of a clock that runs = %+v, want %s and not frozen", u, at.Add(time.Second))
 		}
 		advance(t, v, time.Minute)
 		sleep(t, time.Second)
 		read(t, v, at.Add(2*time.Second+time.Minute), false)
-		if f := v.Freeze(); !f.Now.Equal(at.Add(2*time.Second + time.Minute)) {
+		if f := v.Freeze(); !f.Now.Equal(clock.WallOf(at.Add(2*time.Second + time.Minute))) {
 			t.Errorf("Freeze() after a resume = %+v, want %s", f, at.Add(2*time.Second+time.Minute))
 		}
 	})
@@ -139,11 +139,11 @@ func TestAVirtualClockRefusesAdvancesPastItsLimits(t *testing.T) {
 			if r, err := v.Advance(c.d); err == nil || !strings.Contains(err.Error(), c.want) {
 				t.Errorf("%s, frozen %v: Advance(%s) = %+v, %v, want an error with %q", c.name, freeze, c.d, r, err, c.want)
 			}
-			read(t, v, before.Now, freeze)
+			read(t, v, before.Now.Time(), freeze)
 		}
 	}
 	v := clock.NewVirtual(&setClock{now: last.Add(-time.Hour)})
-	if r := advance(t, v, time.Hour); !r.Now.Equal(last) {
+	if r := advance(t, v, time.Hour); !r.Now.Equal(clock.WallOf(last)) {
 		t.Errorf("Advance to the last time of a timestamp = %+v, want %s", r, last)
 	}
 }
@@ -230,7 +230,7 @@ func TestFreezeFiresTheTimersWhoseDeadlineCame(t *testing.T) {
 func TestATimerOfAVirtualClockOnRealFiresOnTheVirtualTime(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		v := clock.NewVirtual(clock.Real{})
-		start := v.Now()
+		start := v.WallNow().Time()
 		tm := clock.NewTimer(v, 10*time.Second)
 		advance(t, v, 4*time.Second)
 		sleep(t, 6*time.Second-time.Nanosecond)
@@ -266,6 +266,38 @@ func TestATimerOfAVirtualClockOnRealFiresOnTheVirtualTime(t *testing.T) {
 			t.Error("the advance of a frozen clock to the deadline did not fire the timer")
 		}
 	})
+}
+
+func TestWallValueStripsMonoAndUsesUTC(t *testing.T) {
+	var zero clock.Wall
+	if !zero.IsZero() {
+		t.Fatal("zero Wall reported IsZero() == false")
+	}
+	if got := clock.WallOf(time.Time{}); !got.IsZero() || got != zero {
+		t.Fatalf("WallOf(zero) = %+v, want zero Wall", got)
+	}
+	loc := time.FixedZone("UTC+9", 9*3600)
+	local := clock.Deadline(clock.Monotonic()).In(loc)
+	w := clock.WallOf(local)
+	if w.IsZero() {
+		t.Fatal("WallOf(now) reported IsZero() == true")
+	}
+	if s := w.Time().String(); strings.Contains(s, " m=") {
+		t.Fatalf("Wall.Time() kept monotonic reading: %s", s)
+	}
+	if w.Time().Location() != time.UTC {
+		t.Fatalf("Wall.Time() location = %v, want UTC", w.Time().Location())
+	}
+	w2 := w.Add(5 * time.Second)
+	if !w.Before(w2) || w2.Before(w) || !w2.After(w) || w.After(w2) || w.Equal(w2) || !w.Equal(clock.WallOf(local)) {
+		t.Fatalf("Wall ordering wrong for %v and %v", w.Time(), w2.Time())
+	}
+	if s := w2.Time().String(); strings.Contains(s, " m=") || w2.Time().Location() != time.UTC {
+		t.Fatalf("Wall.Add returned non-UTC or monotonic time: %s", s)
+	}
+	if diff := w2.EpochMicros() - w.EpochMicros(); diff != 5_000_000 {
+		t.Fatalf("EpochMicros diff = %d, want 5000000", diff)
+	}
 }
 
 func TestMonoValueAndFromElapsed(t *testing.T) {

@@ -54,7 +54,7 @@ func clearedColsOf(m map[string]uint64) []queryprocessor.TTLClearedColumn {
 func TestRunnerHoldsAndOldestOverdueGrowsWhileHeld(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
-		base := clk.Now()
+		base := clk.WallNow().Time()
 		ex := backgroundtest.New(t, clk)
 
 		var (
@@ -71,8 +71,10 @@ func TestRunnerHoldsAndOldestOverdueGrowsWhileHeld(t *testing.T) {
 		defer func() { _ = r.Close() }()
 
 		r.Start(Config{
-			WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
-			Now:                     clk.Now,
+			WaitFor: func(d ids.EpochMicros) time.Duration {
+				return min(max(0, d.Time().Sub(clk.WallNow().Time())), time.Minute)
+			},
+			Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
 			ShardLeading:            func(ids.ShardID) bool { return true },
 			IsBackgroundPaused:      func(context.Context) (bool, error) { return paused.Load(), nil },
 			IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
@@ -89,7 +91,7 @@ func TestRunnerHoldsAndOldestOverdueGrowsWhileHeld(t *testing.T) {
 			ExecuteTTLChunk: func(context.Context, ids.ShardID, queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
 				calls.Add(1)
 				return queryprocessor.TTLChunkCommitted{
-					DeletableUpTo: clk.Now(),
+					DeletableUpTo: clk.WallNow().Time(),
 					Skipped:       []queryprocessor.TTLSkippedRow{{PK: []byte("k1"), Reason: metrics.TableTTLSkipCheckViolation, Deadline: opt.Some(deadline)}},
 					OldestOverdue: opt.Some(deadline),
 					ReachedEnd:    true,
@@ -155,7 +157,7 @@ func TestRunnerHoldsAndOldestOverdueGrowsWhileHeld(t *testing.T) {
 func TestRunnerSharedDataSizeNonGrowingFirstAndHalving(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
-		base := clk.Now()
+		base := clk.WallNow().Time()
 		ex := backgroundtest.New(t, clk)
 
 		tbl := makeTestTable(20, "shared_t", false)
@@ -178,8 +180,10 @@ func TestRunnerSharedDataSizeNonGrowingFirstAndHalving(t *testing.T) {
 		defer func() { _ = r.Close() }()
 
 		r.Start(Config{
-			WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
-			Now:                     clk.Now,
+			WaitFor: func(d ids.EpochMicros) time.Duration {
+				return min(max(0, d.Time().Sub(clk.WallNow().Time())), time.Minute)
+			},
+			Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
 			ShardLeading:            func(ids.ShardID) bool { return true },
 			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
 			IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
@@ -226,7 +230,7 @@ func TestRunnerSharedDataSizeNonGrowingFirstAndHalving(t *testing.T) {
 					}
 				}
 				return queryprocessor.TTLChunkCommitted{
-					DeletableUpTo:  clk.Now(),
+					DeletableUpTo:  clk.WallNow().Time(),
 					DeletedRows:    del,
 					ClearedColumns: clearedColsOf(cleared),
 					Applied:        batch,
@@ -285,8 +289,10 @@ func TestRunnerBufferFullPassLocalAndSkipEpisodeDedup(t *testing.T) {
 		defer func() { _ = r.Close() }()
 
 		r.Start(Config{
-			WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
-			Now:                     clk.Now,
+			WaitFor: func(d ids.EpochMicros) time.Duration {
+				return min(max(0, d.Time().Sub(clk.WallNow().Time())), time.Minute)
+			},
+			Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
 			ShardLeading:            func(ids.ShardID) bool { return true },
 			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
 			IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
@@ -315,7 +321,7 @@ func TestRunnerBufferFullPassLocalAndSkipEpisodeDedup(t *testing.T) {
 				if step == 2 {
 					seenBF = slices.Contains(req.BlockedTargets, queryprocessor.TTLBlockedTarget{Target: "public.q"})
 					return queryprocessor.TTLChunkCommitted{
-						DeletableUpTo: clk.Now(),
+						DeletableUpTo: clk.WallNow().Time(),
 						Skipped:       []queryprocessor.TTLSkippedRow{{PK: []byte("k1"), Reason: metrics.TableTTLSkipBufferFull}},
 						ReachedEnd:    true,
 					}, nil
@@ -324,7 +330,7 @@ func TestRunnerBufferFullPassLocalAndSkipEpisodeDedup(t *testing.T) {
 				if skipCnt.Load() == 0 {
 					skipCnt.Store(1)
 					return queryprocessor.TTLChunkCommitted{
-						DeletableUpTo: clk.Now(),
+						DeletableUpTo: clk.WallNow().Time(),
 						Skipped:       []queryprocessor.TTLSkippedRow{{PK: []byte("k1"), Reason: metrics.TableTTLSkipBufferFull}},
 						ReachedEnd:    true,
 					}, nil
@@ -332,11 +338,11 @@ func TestRunnerBufferFullPassLocalAndSkipEpisodeDedup(t *testing.T) {
 				// Pass 3: clean pass clears episode.
 				if skipCnt.Load() == 1 {
 					skipCnt.Store(2)
-					return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.Now(), ReachedEnd: true}, nil
+					return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.WallNow().Time(), ReachedEnd: true}, nil
 				}
 				// Pass 4: new episode logs again.
 				return queryprocessor.TTLChunkCommitted{
-					DeletableUpTo: clk.Now(),
+					DeletableUpTo: clk.WallNow().Time(),
 					Skipped:       []queryprocessor.TTLSkippedRow{{PK: []byte("k2"), Reason: metrics.TableTTLSkipBufferFull}},
 					ReachedEnd:    true,
 				}, nil
@@ -367,7 +373,7 @@ func TestRunnerBufferFullPassLocalAndSkipEpisodeDedup(t *testing.T) {
 func TestRunnerBufferFullSplitsChunkDownToSingleRowAndRetries(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
-		base := clk.Now()
+		base := clk.WallNow().Time()
 		overdue := base.Add(-10 * time.Second)
 		ex := backgroundtest.New(t, clk)
 		tbl := makeTestTable(31, "split_bf", false)
@@ -385,8 +391,10 @@ func TestRunnerBufferFullSplitsChunkDownToSingleRowAndRetries(t *testing.T) {
 		r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 		defer func() { _ = r.Close() }()
 		r.Start(Config{
-			WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
-			Now:                     clk.Now,
+			WaitFor: func(d ids.EpochMicros) time.Duration {
+				return min(max(0, d.Time().Sub(clk.WallNow().Time())), time.Minute)
+			},
+			Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
 			ShardLeading:            func(ids.ShardID) bool { return true },
 			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
 			IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
@@ -420,7 +428,7 @@ func TestRunnerBufferFullSplitsChunkDownToSingleRowAndRetries(t *testing.T) {
 					for _, pk := range pks {
 						skipped = append(skipped, queryprocessor.TTLSkippedRow{PK: []byte(pk), Reason: metrics.TableTTLSkipBufferFull, Deadline: opt.Some(overdue)})
 					}
-					return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.Now(), Skipped: skipped, OldestOverdue: opt.Some(overdue), ReachedEnd: true}, nil
+					return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.WallNow().Time(), Skipped: skipped, OldestOverdue: opt.Some(overdue), ReachedEnd: true}, nil
 				}
 				if len(deleted)+len(pks) > capRows && len(pks) > 0 {
 					applied := make([][]byte, len(pks))
@@ -437,7 +445,7 @@ func TestRunnerBufferFullSplitsChunkDownToSingleRowAndRetries(t *testing.T) {
 				for _, pk := range pks {
 					deleted[pk] = true
 				}
-				return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.Now(), DeletedRows: uint64(len(pks)), ReachedEnd: true}, nil
+				return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.WallNow().Time(), DeletedRows: uint64(len(pks)), ReachedEnd: true}, nil
 			},
 			ReportRowSkipped: func(_ context.Context, sid ids.ShardID, schema, table dberr.Ident, reason metrics.TableTTLSkipReason) {
 				mu.Lock()
@@ -501,8 +509,10 @@ func TestRunnerBufferFullHandlesMoreThanSixteenTargets(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
-				Now:                     clk.Now,
+				WaitFor: func(d ids.EpochMicros) time.Duration {
+					return min(max(0, d.Time().Sub(clk.WallNow().Time())), time.Minute)
+				},
+				Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
 				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
@@ -521,7 +531,7 @@ func TestRunnerBufferFullHandlesMoreThanSixteenTargets(t *testing.T) {
 						}, nil
 					}
 					committed++
-					return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.Now(), DeletedRows: 1, ReachedEnd: true}, nil
+					return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.WallNow().Time(), DeletedRows: 1, ReachedEnd: true}, nil
 				},
 				ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
 				ReportError:      func(_ context.Context, _ ids.ShardID, _ ids.ObjectID, err error) { t.Errorf("err: %v", err) },
@@ -537,7 +547,7 @@ func TestRunnerBufferFullHandlesMoreThanSixteenTargets(t *testing.T) {
 func TestRunnerWakesAtFutureDeadlineAndHidesNonLeaderMetrics(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
-		base := clk.Now()
+		base := clk.WallNow().Time()
 		ex := backgroundtest.New(t, clk)
 
 		tbl := makeTestTable(40, "idle", false)
@@ -552,8 +562,10 @@ func TestRunnerWakesAtFutureDeadlineAndHidesNonLeaderMetrics(t *testing.T) {
 		defer func() { _ = r.Close() }()
 
 		r.Start(Config{
-			WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
-			Now:                     clk.Now,
+			WaitFor: func(d ids.EpochMicros) time.Duration {
+				return min(max(0, d.Time().Sub(clk.WallNow().Time())), time.Minute)
+			},
+			Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
 			ShardLeading:            func(ids.ShardID) bool { return leading.Load() },
 			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
 			IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
@@ -566,16 +578,16 @@ func TestRunnerWakesAtFutureDeadlineAndHidesNonLeaderMetrics(t *testing.T) {
 			},
 			IsTTLTenantFenced: func(context.Context, ids.ShardID, keyspace.Tenant) (bool, error) { return false, nil },
 			ExecuteTTLChunk: func(context.Context, ids.ShardID, queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
-				if clk.Now().Before(due) {
+				if clk.WallNow().Time().Before(due) {
 					return queryprocessor.TTLChunkCommitted{
-						DeletableUpTo:      clk.Now(),
+						DeletableUpTo:      clk.WallNow().Time(),
 						NextFutureDeadline: opt.Some(due),
 						ReachedEnd:         true,
 					}, nil
 				}
 				deleted.Store(true)
 				return queryprocessor.TTLChunkCommitted{
-					DeletableUpTo: clk.Now(),
+					DeletableUpTo: clk.WallNow().Time(),
 					DeletedRows:   1,
 					ReachedEnd:    true,
 				}, nil
@@ -617,8 +629,10 @@ func TestRunnerNoOverlapPerShard(t *testing.T) {
 		defer func() { _ = r.Close() }()
 
 		r.Start(Config{
-			WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
-			Now:                     clk.Now,
+			WaitFor: func(d ids.EpochMicros) time.Duration {
+				return min(max(0, d.Time().Sub(clk.WallNow().Time())), time.Minute)
+			},
+			Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
 			ShardLeading:            func(ids.ShardID) bool { return true },
 			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
 			IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
@@ -639,7 +653,7 @@ func TestRunnerNoOverlapPerShard(t *testing.T) {
 					}
 				}
 				inFlight.Add(-1)
-				return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.Now(), ReachedEnd: true}, nil
+				return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.WallNow().Time(), ReachedEnd: true}, nil
 			},
 			ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
 			ReportError:      func(_ context.Context, _ ids.ShardID, _ ids.ObjectID, err error) { t.Errorf("err: %v", err) },
@@ -666,8 +680,10 @@ func TestRunnerSkipsCatalogScanWithoutTTLTables(t *testing.T) {
 		defer func() { _ = r.Close() }()
 
 		r.Start(Config{
-			WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
-			Now:                     clk.Now,
+			WaitFor: func(d ids.EpochMicros) time.Duration {
+				return min(max(0, d.Time().Sub(clk.WallNow().Time())), time.Minute)
+			},
+			Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
 			ShardLeading:            func(ids.ShardID) bool { return true },
 			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
 			IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
@@ -684,7 +700,7 @@ func TestRunnerSkipsCatalogScanWithoutTTLTables(t *testing.T) {
 			},
 			IsTTLTenantFenced: func(context.Context, ids.ShardID, keyspace.Tenant) (bool, error) { return false, nil },
 			ExecuteTTLChunk: func(context.Context, ids.ShardID, queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
-				return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.Now(), ReachedEnd: true}, nil
+				return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.WallNow().Time(), ReachedEnd: true}, nil
 			},
 			ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
 			ReportError:      func(_ context.Context, _ ids.ShardID, _ ids.ObjectID, err error) { t.Errorf("err: %v", err) },
@@ -722,8 +738,10 @@ func TestRunnerRetriesAfterChunkError(t *testing.T) {
 		r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 		defer func() { _ = r.Close() }()
 		r.Start(Config{
-			WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
-			Now:                     clk.Now,
+			WaitFor: func(d ids.EpochMicros) time.Duration {
+				return min(max(0, d.Time().Sub(clk.WallNow().Time())), time.Minute)
+			},
+			Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
 			ShardLeading:            func(ids.ShardID) bool { return true },
 			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
 			IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
@@ -739,7 +757,7 @@ func TestRunnerRetriesAfterChunkError(t *testing.T) {
 				if calls.Add(1) == 1 {
 					return nil, context.Canceled
 				}
-				return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.Now(), ReachedEnd: true}, nil
+				return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.WallNow().Time(), ReachedEnd: true}, nil
 			},
 			ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
 			ReportError:      func(context.Context, ids.ShardID, ids.ObjectID, error) {},
@@ -762,7 +780,7 @@ func TestRunnerOverdueWhilePausedAndHeldAtCommit(t *testing.T) {
 	t.Run("starts_while_paused", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			clk := clock.NewVirtual(clock.Real{})
-			base := clk.Now()
+			base := clk.WallNow().Time()
 			ex := backgroundtest.New(t, clk)
 			var paused atomic.Bool
 			due := base.Add(15 * time.Second)
@@ -770,8 +788,10 @@ func TestRunnerOverdueWhilePausedAndHeldAtCommit(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
-				Now:                     clk.Now,
+				WaitFor: func(d ids.EpochMicros) time.Duration {
+					return min(max(0, d.Time().Sub(clk.WallNow().Time())), time.Minute)
+				},
+				Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return paused.Load(), nil },
 				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
@@ -784,7 +804,7 @@ func TestRunnerOverdueWhilePausedAndHeldAtCommit(t *testing.T) {
 				},
 				IsTTLTenantFenced: func(context.Context, ids.ShardID, keyspace.Tenant) (bool, error) { return false, nil },
 				ExecuteTTLChunk: func(context.Context, ids.ShardID, queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
-					return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.Now(), NextFutureDeadline: opt.Some(due), ReachedEnd: true}, nil
+					return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.WallNow().Time(), NextFutureDeadline: opt.Some(due), ReachedEnd: true}, nil
 				},
 				ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
 				ReportError:      func(context.Context, ids.ShardID, ids.ObjectID, error) {},
@@ -811,8 +831,10 @@ func TestRunnerOverdueWhilePausedAndHeldAtCommit(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
-				Now:                     clk.Now,
+				WaitFor: func(d ids.EpochMicros) time.Duration {
+					return min(max(0, d.Time().Sub(clk.WallNow().Time())), time.Minute)
+				},
+				Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
 				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
@@ -827,7 +849,7 @@ func TestRunnerOverdueWhilePausedAndHeldAtCommit(t *testing.T) {
 				ExecuteTTLChunk: func(context.Context, ids.ShardID, queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
 					calls++
 					if calls == 1 {
-						past := clk.Now().Add(-time.Hour)
+						past := clk.WallNow().Time().Add(-time.Hour)
 						return queryprocessor.TTLChunkCommitted{
 							Skipped:       []queryprocessor.TTLSkippedRow{{PK: []byte("k"), Reason: metrics.TableTTLSkipCheckViolation, Deadline: opt.Some(past)}},
 							OldestOverdue: opt.Some(past),
@@ -854,7 +876,7 @@ func TestRunnerOverdueWhilePausedAndHeldAtCommit(t *testing.T) {
 func TestRunnerSharedDataSizeKeepsSkipsOverdueAndResumes(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
-		base := clk.Now()
+		base := clk.WallNow().Time()
 		ex := backgroundtest.New(t, clk)
 		tbl := makeTestTable(73, "sd", false)
 		past := base.Add(-2 * time.Hour)
@@ -867,8 +889,10 @@ func TestRunnerSharedDataSizeKeepsSkipsOverdueAndResumes(t *testing.T) {
 		r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 		defer func() { _ = r.Close() }()
 		r.Start(Config{
-			WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
-			Now:                     clk.Now,
+			WaitFor: func(d ids.EpochMicros) time.Duration {
+				return min(max(0, d.Time().Sub(clk.WallNow().Time())), time.Minute)
+			},
+			Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
 			ShardLeading:            func(ids.ShardID) bool { return true },
 			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
 			IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
@@ -892,14 +916,14 @@ func TestRunnerSharedDataSizeKeepsSkipsOverdueAndResumes(t *testing.T) {
 						ReachedEnd:         false,
 					}, nil
 				}
-				if len(req.OnlyPKs) == 0 && !clk.Now().Before(future) {
+				if len(req.OnlyPKs) == 0 && !clk.WallNow().Time().Before(future) {
 					wokeLater = true
 				} else if len(req.OnlyPKs) == 0 {
 					if pk, ok := req.AfterPK.Get(); ok {
 						resumedAt = string(pk)
 					}
 				}
-				return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.Now(), ReachedEnd: true}, nil
+				return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.WallNow().Time(), ReachedEnd: true}, nil
 			},
 			ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
 			ReportError:      func(context.Context, ids.ShardID, ids.ObjectID, error) {},
@@ -931,8 +955,10 @@ func TestRunnerRetryTooLargeHalvesDownToSingleRow(t *testing.T) {
 		r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 		defer func() { _ = r.Close() }()
 		r.Start(Config{
-			WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
-			Now:                     clk.Now,
+			WaitFor: func(d ids.EpochMicros) time.Duration {
+				return min(max(0, d.Time().Sub(clk.WallNow().Time())), time.Minute)
+			},
+			Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
 			ShardLeading:            func(ids.ShardID) bool { return true },
 			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
 			IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
@@ -960,7 +986,7 @@ func TestRunnerRetryTooLargeHalvesDownToSingleRow(t *testing.T) {
 					return queryprocessor.TTLChunkTooLarge{ScannedRows: 0, FailedPK: opt.Some(req.OnlyPKs[0])}, nil
 				}
 				committed[pk] = true
-				return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.Now(), DeletedRows: 1, ReachedEnd: true}, nil
+				return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.WallNow().Time(), DeletedRows: 1, ReachedEnd: true}, nil
 			},
 			ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
 			ReportError:      func(context.Context, ids.ShardID, ids.ObjectID, error) { reportErrs++ },
@@ -991,8 +1017,10 @@ func TestRunnerConflictBacksOffWithoutStarvingOtherTables(t *testing.T) {
 		r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 		defer func() { _ = r.Close() }()
 		r.Start(Config{
-			WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
-			Now:                     clk.Now,
+			WaitFor: func(d ids.EpochMicros) time.Duration {
+				return min(max(0, d.Time().Sub(clk.WallNow().Time())), time.Minute)
+			},
+			Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
 			ShardLeading:            func(ids.ShardID) bool { return true },
 			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
 			IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
@@ -1012,7 +1040,7 @@ func TestRunnerConflictBacksOffWithoutStarvingOtherTables(t *testing.T) {
 				}
 				coldRuns++
 				order = append(order, "cold")
-				return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.Now(), ReachedEnd: true}, nil
+				return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.WallNow().Time(), ReachedEnd: true}, nil
 			},
 			ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
 			ReportError:      func(context.Context, ids.ShardID, ids.ObjectID, error) {},
@@ -1045,8 +1073,10 @@ func TestRunnerDataWakeCoalescedAndCatalogDirtyRestored(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
-				Now:                     clk.Now,
+				WaitFor: func(d ids.EpochMicros) time.Duration {
+					return min(max(0, d.Time().Sub(clk.WallNow().Time())), time.Minute)
+				},
+				Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
 				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
@@ -1060,7 +1090,7 @@ func TestRunnerDataWakeCoalescedAndCatalogDirtyRestored(t *testing.T) {
 				IsTTLTenantFenced: func(context.Context, ids.ShardID, keyspace.Tenant) (bool, error) { return false, nil },
 				ExecuteTTLChunk: func(context.Context, ids.ShardID, queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
 					runs.Add(1)
-					return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.Now(), ReachedEnd: true}, nil
+					return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.WallNow().Time(), ReachedEnd: true}, nil
 				},
 				ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
 				ReportError:      func(context.Context, ids.ShardID, ids.ObjectID, error) {},
@@ -1110,8 +1140,10 @@ func TestRunnerDataWakeCoalescedAndCatalogDirtyRestored(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
-				Now:                     clk.Now,
+				WaitFor: func(d ids.EpochMicros) time.Duration {
+					return min(max(0, d.Time().Sub(clk.WallNow().Time())), time.Minute)
+				},
+				Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
 				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
@@ -1127,7 +1159,7 @@ func TestRunnerDataWakeCoalescedAndCatalogDirtyRestored(t *testing.T) {
 				},
 				IsTTLTenantFenced: func(context.Context, ids.ShardID, keyspace.Tenant) (bool, error) { return false, nil },
 				ExecuteTTLChunk: func(context.Context, ids.ShardID, queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
-					return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.Now(), ReachedEnd: true}, nil
+					return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.WallNow().Time(), ReachedEnd: true}, nil
 				},
 				ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
 				ReportError:      func(context.Context, ids.ShardID, ids.ObjectID, error) {},
@@ -1153,8 +1185,10 @@ func TestRunnerConflictingTenantDoesNotStarveOtherTenants(t *testing.T) {
 		r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 		defer func() { _ = r.Close() }()
 		r.Start(Config{
-			WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
-			Now:                     clk.Now,
+			WaitFor: func(d ids.EpochMicros) time.Duration {
+				return min(max(0, d.Time().Sub(clk.WallNow().Time())), time.Minute)
+			},
+			Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
 			ShardLeading:            func(ids.ShardID) bool { return true },
 			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
 			IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
@@ -1200,8 +1234,10 @@ func TestRunnerScanTooLargeShrinksAndContinuesPastOversizedRow(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
-				Now:                     clk.Now,
+				WaitFor: func(d ids.EpochMicros) time.Duration {
+					return min(max(0, d.Time().Sub(clk.WallNow().Time())), time.Minute)
+				},
+				Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
 				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
@@ -1238,8 +1274,10 @@ func TestRunnerScanTooLargeShrinksAndContinuesPastOversizedRow(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
-				Now:                     clk.Now,
+				WaitFor: func(d ids.EpochMicros) time.Duration {
+					return min(max(0, d.Time().Sub(clk.WallNow().Time())), time.Minute)
+				},
+				Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
 				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
@@ -1280,7 +1318,7 @@ func TestRunnerScanTooLargeShrinksAndContinuesPastOversizedRow(t *testing.T) {
 	t.Run("phase2_failed_pk_advances_and_keeps_pass_incomplete", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			clk := clock.NewVirtual(clock.Real{})
-			base := clk.Now()
+			base := clk.WallNow().Time()
 			due := base.Add(time.Hour)
 			ex := backgroundtest.New(t, clk)
 			var errs int
@@ -1289,8 +1327,10 @@ func TestRunnerScanTooLargeShrinksAndContinuesPastOversizedRow(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
-				Now:                     clk.Now,
+				WaitFor: func(d ids.EpochMicros) time.Duration {
+					return min(max(0, d.Time().Sub(clk.WallNow().Time())), time.Minute)
+				},
+				Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
 				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
@@ -1344,8 +1384,10 @@ func TestRunnerScanTooLargeShrinksAndContinuesPastOversizedRow(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
-				Now:                     clk.Now,
+				WaitFor: func(d ids.EpochMicros) time.Duration {
+					return min(max(0, d.Time().Sub(clk.WallNow().Time())), time.Minute)
+				},
+				Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
 				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
@@ -1401,15 +1443,17 @@ func TestRunnerFoldsDeadlineMidPassBoundsRetryAndBypassesCoalesceWhenDue(t *test
 	t.Run("fold_known_next_deadline_mid_pass", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			clk := clock.NewVirtual(clock.Real{})
-			base := clk.Now()
+			base := clk.WallNow().Time()
 			ex := backgroundtest.New(t, clk)
 			due := base.Add(10 * time.Second)
 			calls := 0
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
-				Now:                     clk.Now,
+				WaitFor: func(d ids.EpochMicros) time.Duration {
+					return min(max(0, d.Time().Sub(clk.WallNow().Time())), time.Minute)
+				},
+				Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
 				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
@@ -1425,7 +1469,7 @@ func TestRunnerFoldsDeadlineMidPassBoundsRetryAndBypassesCoalesceWhenDue(t *test
 					calls++
 					if calls == 1 {
 						return queryprocessor.TTLChunkCommitted{
-							DeletableUpTo:      clk.Now(),
+							DeletableUpTo:      clk.WallNow().Time(),
 							NextFutureDeadline: opt.Some(due),
 							LastPK:             opt.Some([]byte("k1")),
 							ReachedEnd:         false,
@@ -1450,15 +1494,17 @@ func TestRunnerFoldsDeadlineMidPassBoundsRetryAndBypassesCoalesceWhenDue(t *test
 	t.Run("nearer_deadline_bounds_retry_interval", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			clk := clock.NewVirtual(clock.Real{})
-			base := clk.Now()
+			base := clk.WallNow().Time()
 			ex := backgroundtest.New(t, clk)
 			due := base.Add(20 * time.Millisecond)
 			calls := 0
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
-				Now:                     clk.Now,
+				WaitFor: func(d ids.EpochMicros) time.Duration {
+					return min(max(0, d.Time().Sub(clk.WallNow().Time())), time.Minute)
+				},
+				Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
 				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
@@ -1478,7 +1524,7 @@ func TestRunnerFoldsDeadlineMidPassBoundsRetryAndBypassesCoalesceWhenDue(t *test
 							ReachedEnd:         true,
 						}, nil
 					}
-					return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.Now(), ReachedEnd: true}, nil
+					return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.WallNow().Time(), ReachedEnd: true}, nil
 				},
 				ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
 				ReportError:      func(context.Context, ids.ShardID, ids.ObjectID, error) {},
@@ -1500,7 +1546,7 @@ func TestRunnerFoldsDeadlineMidPassBoundsRetryAndBypassesCoalesceWhenDue(t *test
 	t.Run("coalesce_bypasses_when_deadline_due", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			clk := clock.NewVirtual(clock.Real{})
-			base := clk.Now()
+			base := clk.WallNow().Time()
 			ex := backgroundtest.New(t, clk)
 			due := base.Add(20 * time.Millisecond)
 			// The leader time moves apart from the clock of the executor, so
@@ -1511,7 +1557,7 @@ func TestRunnerFoldsDeadlineMidPassBoundsRetryAndBypassesCoalesceWhenDue(t *test
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
 				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(leaderNow)), time.Minute) },
-				Now:                     func() time.Time { return leaderNow },
+				Now:                     func() ids.EpochMicros { return ids.EpochMicrosOf(leaderNow) },
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
 				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
@@ -1567,7 +1613,7 @@ func TestRunnerPostCommitPeekFailurePreservesCountersAndRetries(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				clk := clock.NewVirtual(clock.Real{})
-				base := clk.Now()
+				base := clk.WallNow().Time()
 				due := base.Add(time.Hour)
 				ex := background.New(background.Options{Clock: clk, Stepped: true})
 				defer func() { _ = ex.Close() }()
@@ -1576,8 +1622,10 @@ func TestRunnerPostCommitPeekFailurePreservesCountersAndRetries(t *testing.T) {
 				r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 				defer func() { _ = r.Close() }()
 				r.Start(Config{
-					WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
-					Now:                     clk.Now,
+					WaitFor: func(d ids.EpochMicros) time.Duration {
+						return min(max(0, d.Time().Sub(clk.WallNow().Time())), time.Minute)
+					},
+					Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
 					ShardLeading:            func(ids.ShardID) bool { return true },
 					IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
 					IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
@@ -1593,10 +1641,10 @@ func TestRunnerPostCommitPeekFailurePreservesCountersAndRetries(t *testing.T) {
 						calls++
 						switch calls {
 						case 1:
-							return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.Now(), NextFutureDeadline: opt.Some(due), ReachedEnd: true}, nil
+							return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.WallNow().Time(), NextFutureDeadline: opt.Some(due), ReachedEnd: true}, nil
 						case 2:
 							return queryprocessor.TTLChunkCommitted{
-								DeletableUpTo:  clk.Now(),
+								DeletableUpTo:  clk.WallNow().Time(),
 								DeletedRows:    1,
 								ReachedEnd:     true,
 								UsedIndex:      true,
@@ -1652,8 +1700,10 @@ func TestRunnerPassStateGuards(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
-				Now:                     clk.Now,
+				WaitFor: func(d ids.EpochMicros) time.Duration {
+					return min(max(0, d.Time().Sub(clk.WallNow().Time())), time.Minute)
+				},
+				Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
 				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
@@ -1720,8 +1770,10 @@ func TestRunnerPassStateGuards(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
-				Now:                     clk.Now,
+				WaitFor: func(d ids.EpochMicros) time.Duration {
+					return min(max(0, d.Time().Sub(clk.WallNow().Time())), time.Minute)
+				},
+				Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
 				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
@@ -1775,8 +1827,10 @@ func TestRunnerPassStateGuards(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
-				Now:                     clk.Now,
+				WaitFor: func(d ids.EpochMicros) time.Duration {
+					return min(max(0, d.Time().Sub(clk.WallNow().Time())), time.Minute)
+				},
+				Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
 				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
@@ -1822,8 +1876,10 @@ func TestRunnerPassStateGuards(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
-				Now:                     clk.Now,
+				WaitFor: func(d ids.EpochMicros) time.Duration {
+					return min(max(0, d.Time().Sub(clk.WallNow().Time())), time.Minute)
+				},
+				Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
 				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
@@ -1906,8 +1962,10 @@ func TestRunnerPassStateGuards(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
-				Now:                     clk.Now,
+				WaitFor: func(d ids.EpochMicros) time.Duration {
+					return min(max(0, d.Time().Sub(clk.WallNow().Time())), time.Minute)
+				},
+				Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
 				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
@@ -1949,7 +2007,7 @@ func TestRunnerPassStateGuards(t *testing.T) {
 	t.Run("record_next_future_on_shared_data_size_before_finish", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			clk := clock.NewVirtual(clock.Real{})
-			base := clk.Now()
+			base := clk.WallNow().Time()
 			due := base.Add(10 * time.Second)
 			ex := background.New(background.Options{Clock: clk, Stepped: true})
 			defer func() { _ = ex.Close() }()
@@ -1957,8 +2015,10 @@ func TestRunnerPassStateGuards(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
-				Now:                     clk.Now,
+				WaitFor: func(d ids.EpochMicros) time.Duration {
+					return min(max(0, d.Time().Sub(clk.WallNow().Time())), time.Minute)
+				},
+				Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
 				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
@@ -2003,8 +2063,10 @@ func TestRunnerPassStateGuards(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
-				Now:                     clk.Now,
+				WaitFor: func(d ids.EpochMicros) time.Duration {
+					return min(max(0, d.Time().Sub(clk.WallNow().Time())), time.Minute)
+				},
+				Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
 				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
@@ -2061,7 +2123,7 @@ func TestRunnerBufferFullSplitPreservesMetadataTailAndResume(t *testing.T) {
 	t.Run("folds_skipped_overdue_and_future_deadline_on_split", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			clk := clock.NewVirtual(clock.Real{})
-			base := clk.Now()
+			base := clk.WallNow().Time()
 			older := base.Add(-2 * time.Hour)
 			due := base.Add(10 * time.Second)
 			ex := background.New(background.Options{Clock: clk, Stepped: true})
@@ -2071,8 +2133,10 @@ func TestRunnerBufferFullSplitPreservesMetadataTailAndResume(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
-				Now:                     clk.Now,
+				WaitFor: func(d ids.EpochMicros) time.Duration {
+					return min(max(0, d.Time().Sub(clk.WallNow().Time())), time.Minute)
+				},
+				Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
 				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
@@ -2096,7 +2160,7 @@ func TestRunnerBufferFullSplitPreservesMetadataTailAndResume(t *testing.T) {
 							ReachedEnd:         true,
 						}, nil
 					}
-					return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.Now(), DeletedRows: uint64(len(q.OnlyPKs)), ReachedEnd: true}, nil
+					return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.WallNow().Time(), DeletedRows: uint64(len(q.OnlyPKs)), ReachedEnd: true}, nil
 				},
 				ReportRowSkipped: func(_ context.Context, _ ids.ShardID, _, _ dberr.Ident, reason metrics.TableTTLSkipReason) {
 					warnReasons = append(warnReasons, reason)
@@ -2137,8 +2201,10 @@ func TestRunnerBufferFullSplitPreservesMetadataTailAndResume(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
-				Now:                     clk.Now,
+				WaitFor: func(d ids.EpochMicros) time.Duration {
+					return min(max(0, d.Time().Sub(clk.WallNow().Time())), time.Minute)
+				},
+				Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
 				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
@@ -2172,12 +2238,12 @@ func TestRunnerBufferFullSplitPreservesMetadataTailAndResume(t *testing.T) {
 						for _, pk := range q.OnlyPKs {
 							committed[string(pk)] = true
 						}
-						return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.Now(), DeletedRows: uint64(len(q.OnlyPKs)), ReachedEnd: true}, nil
+						return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.WallNow().Time(), DeletedRows: uint64(len(q.OnlyPKs)), ReachedEnd: true}, nil
 					}
 					if after, has := q.AfterPK.Get(); has && string(after) == "k6" {
 						committed["k7"] = true
 					}
-					return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.Now(), ReachedEnd: true}, nil
+					return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.WallNow().Time(), ReachedEnd: true}, nil
 				},
 				ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
 				ReportError:      func(_ context.Context, _ ids.ShardID, _ ids.ObjectID, err error) { t.Errorf("err: %v", err) },
@@ -2204,7 +2270,7 @@ func TestRunnerBufferFullSplitPreservesMetadataTailAndResume(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					clk := clock.NewVirtual(clock.Real{})
-					base := clk.Now()
+					base := clk.WallNow().Time()
 					split := queryprocessor.TTLChunkBufferFull{
 						Blocked:    queryprocessor.TTLBlockedTarget{Target: "public.q"},
 						AppliedPKs: [][]byte{[]byte("k1"), []byte("k2")},
@@ -2221,8 +2287,10 @@ func TestRunnerBufferFullSplitPreservesMetadataTailAndResume(t *testing.T) {
 					r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 					defer func() { _ = r.Close() }()
 					r.Start(Config{
-						WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
-						Now:                     clk.Now,
+						WaitFor: func(d ids.EpochMicros) time.Duration {
+							return min(max(0, d.Time().Sub(clk.WallNow().Time())), time.Minute)
+						},
+						Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
 						ShardLeading:            func(ids.ShardID) bool { return true },
 						IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
 						IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
@@ -2263,7 +2331,7 @@ func TestRunnerBufferFullSplitPreservesMetadataTailAndResume(t *testing.T) {
 	t.Run("single_row_buffer_full_does_not_double_count_skips", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			clk := clock.NewVirtual(clock.Real{})
-			base := clk.Now()
+			base := clk.WallNow().Time()
 			older := base.Add(-time.Hour)
 			ex := backgroundtest.New(t, clk)
 			step := 0
@@ -2271,8 +2339,10 @@ func TestRunnerBufferFullSplitPreservesMetadataTailAndResume(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
-				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
-				Now:                     clk.Now,
+				WaitFor: func(d ids.EpochMicros) time.Duration {
+					return min(max(0, d.Time().Sub(clk.WallNow().Time())), time.Minute)
+				},
+				Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
 				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
@@ -2296,7 +2366,7 @@ func TestRunnerBufferFullSplitPreservesMetadataTailAndResume(t *testing.T) {
 						}, nil
 					}
 					return queryprocessor.TTLChunkCommitted{
-						DeletableUpTo: clk.Now(),
+						DeletableUpTo: clk.WallNow().Time(),
 						Skipped: []queryprocessor.TTLSkippedRow{
 							{PK: []byte("s1"), Reason: metrics.TableTTLSkipCheckViolation, Deadline: opt.Some(older)},
 							{PK: []byte("k1"), Reason: metrics.TableTTLSkipBufferFull, Deadline: opt.Some(older)},
@@ -2335,8 +2405,10 @@ func TestShardBackgroundPausedPreventsBusySpin(t *testing.T) {
 		r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 		defer func() { _ = r.Close() }()
 		r.Start(Config{
-			WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
-			Now:                     clk.Now,
+			WaitFor: func(d ids.EpochMicros) time.Duration {
+				return min(max(0, d.Time().Sub(clk.WallNow().Time())), time.Minute)
+			},
+			Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
 			ShardLeading:            func(ids.ShardID) bool { return true },
 			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
 			IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return shardPaused.Load(), nil },
@@ -2351,7 +2423,7 @@ func TestShardBackgroundPausedPreventsBusySpin(t *testing.T) {
 			IsTTLTenantFenced: func(context.Context, ids.ShardID, keyspace.Tenant) (bool, error) { return false, nil },
 			ExecuteTTLChunk: func(context.Context, ids.ShardID, queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
 				chunkCalls.Add(1)
-				return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.Now(), ReachedEnd: true}, nil
+				return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.WallNow().Time(), ReachedEnd: true}, nil
 			},
 			ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
 			ReportError:      func(context.Context, ids.ShardID, ids.ObjectID, error) {},

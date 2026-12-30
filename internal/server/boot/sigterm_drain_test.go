@@ -204,9 +204,9 @@ func TestSIGTERMUnblocksBackpressuredConsumeAtOnce(t *testing.T) {
 			t.Fatalf("client read only %d bytes, expected >= 64 KiB to saturate HTTP/2 window", br)
 		}
 
-		stopStart := clock.Real{}.Now()
+		stopStart := clock.Real{}.MonoNow()
 		err = env.stop()
-		elapsed := clock.Real{}.Now().Sub(stopStart)
+		elapsed := clock.Real{}.MonoNow().Sub(stopStart)
 		if err != nil {
 			t.Fatalf("SIGTERM stop returned %v, want nil", err)
 		}
@@ -383,9 +383,9 @@ func TestSIGTERMUnblocksSubscribeResultSendAtOnce(t *testing.T) {
 			t.Fatalf("target stream opened a separate HTTP/2 connection, want shared connection")
 		}
 
-		stopStart := clock.Real{}.Now()
+		stopStart := clock.Real{}.MonoNow()
 		err = env.stop()
-		elapsed := clock.Real{}.Now().Sub(stopStart)
+		elapsed := clock.Real{}.MonoNow().Sub(stopStart)
 		if err != nil {
 			t.Fatalf("SIGTERM stop returned %v, want nil", err)
 		}
@@ -739,11 +739,11 @@ func TestSIGTERMEndsPreInitAndIdleConsumeWithLeaderUnavailable(t *testing.T) {
 		synctest.Wait()
 
 		clk := clock.Real{}
-		stopStart := clk.Now()
+		stopStart := clk.MonoNow()
 		if err := env.stop(); err != nil {
 			t.Fatalf("SIGTERM stop: %v", err)
 		}
-		if elapsed := clk.Now().Sub(stopStart); elapsed >= 100*time.Millisecond {
+		if elapsed := clk.MonoNow().Sub(stopStart); elapsed >= 100*time.Millisecond {
 			t.Fatalf("SIGTERM drain took %v virtual time, want immediate unblock (<100ms)", elapsed)
 		}
 

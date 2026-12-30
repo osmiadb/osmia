@@ -417,7 +417,7 @@ func TestTransactionPreCommitResolveErrorKeepsRollbackEnd(t *testing.T) {
 			Clock:         clk,
 			SkipBootstrap: true,
 			PendingAudits: queryprocessor.NewPendingAudits(),
-			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.WallNow().Time()) },
 		})
 		if err != nil {
 			t.Fatalf("queryprocessor.Start: %v", err)
@@ -487,7 +487,7 @@ func TestTransactionPreCommitResolveErrorKeepsRollbackEnd(t *testing.T) {
 		journal.arm(func(rctx context.Context) (queryprocessor.LSN, error) {
 			hooked.Store(true)
 			backend.snap = revokedSnap
-			sessions.OnCatalogApplied(revokedSnap, 2, clk.Now())
+			sessions.OnCatalogApplied(revokedSnap, 2, clk.WallNow())
 			hookCtxErr.Store(rctx.Err())
 			return 0, context.Canceled
 		})
@@ -538,7 +538,7 @@ func TestBoundaryResolveErrorPropagatesThroughHandlers(t *testing.T) {
 			Clock:         clk,
 			SkipBootstrap: true,
 			PendingAudits: queryprocessor.NewPendingAudits(),
-			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.WallNow().Time()) },
 		})
 		if err != nil {
 			t.Fatalf("queryprocessor.Start: %v", err)

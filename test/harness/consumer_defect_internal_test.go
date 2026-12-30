@@ -69,7 +69,7 @@ func consumerRunIn(faults serverLife, drive func(ctx context.Context, d *consume
 	return func(ctx context.Context, root string, s Seed, defects []string) (*Result, int, error) {
 		d := &consumerDrive{}
 		first := faults
-		first.load, first.small, first.clockAt = true, true, clock.Real{}.Now()
+		first.load, first.small, first.clockAt = true, true, clock.Real{}.WallNow().Time()
 		lives := []serverLife{first, {small: true}}
 		return runServerFault(ctx, root, serverRun{seed: s, lives: lives, defects: defects,
 			script: func(l workload.TxLoad, p *workload.Planner) []workload.TxOp {
@@ -597,7 +597,7 @@ const pollWait = 300 * time.Millisecond
 func (d *consumerDrive) poll(n int) []*osmiav1.DeliveredMessage {
 	var got []*osmiav1.DeliveredMessage
 	wall := clock.Real{}
-	for deadline := wall.Now().Add(pollWait); len(got) < n && wall.Now().Before(deadline); {
+	for deadline := wall.MonoNow().Add(pollWait); len(got) < n && wall.MonoNow().Before(deadline); {
 		msg, ok, ended := d.cw.conn.take()
 		switch {
 		case ok:
@@ -1673,9 +1673,9 @@ func TestConsumeAwaitSubscribed(t *testing.T) {
 			if err := cw.openWith(t.Context(), 1); err != nil {
 				t.Fatalf("openWith: %v", err)
 			}
-			start := clock.Real{}.Now()
+			start := clock.Real{}.MonoNow()
 			err := cw.awaitSubscribed(t.Context(), subscribeHandshakeWait)
-			elapsed := clock.Real{}.Now().Sub(start)
+			elapsed := clock.Real{}.MonoNow().Sub(start)
 			_ = cw.closeConn()
 			if err == nil || !strings.Contains(err.Error(), "EOF before SubscribeResult") {
 				t.Fatalf("awaitSubscribed err = %v, want substring %q", err, "EOF before SubscribeResult")
@@ -1696,9 +1696,9 @@ func TestConsumeAwaitSubscribed(t *testing.T) {
 			if err := cw.openWith(t.Context(), 1); err != nil {
 				t.Fatalf("openWith: %v", err)
 			}
-			start := clock.Real{}.Now()
+			start := clock.Real{}.MonoNow()
 			err := cw.awaitSubscribed(t.Context(), subscribeHandshakeWait)
-			elapsed := clock.Real{}.Now().Sub(start)
+			elapsed := clock.Real{}.MonoNow().Sub(start)
 			if cerr := cw.closeConn(); cerr != nil {
 				t.Errorf("closeConn returned unexpected error: %v", cerr)
 			}
@@ -1722,9 +1722,9 @@ func TestConsumeAwaitSubscribed(t *testing.T) {
 				t.Fatalf("openWith: %v", err)
 			}
 			cancel()
-			start := clock.Real{}.Now()
+			start := clock.Real{}.MonoNow()
 			err := cw.awaitSubscribed(ctx, subscribeHandshakeWait)
-			elapsed := clock.Real{}.Now().Sub(start)
+			elapsed := clock.Real{}.MonoNow().Sub(start)
 			if cerr := cw.closeConn(); cerr != nil {
 				t.Errorf("closeConn returned unexpected error: %v", cerr)
 			}

@@ -147,7 +147,7 @@ func TestMoreRunsTheNextStepAtOnce(t *testing.T) {
 
 func TestAfterRunsTheTaskOnTheVirtualClock(t *testing.T) {
 	inBoth(t, func(t *testing.T, ex *background.Executor, v *clock.Virtual) {
-		at := v.Now().Add(10 * time.Second)
+		at := v.WallNow().Time().Add(10 * time.Second)
 		p := &probe{next: func(run int64) (background.Next, error) {
 			if run == 1 {
 				return background.Next{After: 10 * time.Second}, nil
@@ -177,7 +177,7 @@ func TestAfterRunsTheTaskOnTheVirtualClock(t *testing.T) {
 
 func TestEarlierAfterRunsFirst(t *testing.T) {
 	inBoth(t, func(t *testing.T, ex *background.Executor, v *clock.Virtual) {
-		start := v.Now()
+		start := v.WallNow().Time()
 		var order []string
 		register := func(name string, after time.Duration) *background.Task {
 			p := &probe{next: func(run int64) (background.Next, error) {
@@ -249,7 +249,7 @@ func TestAfterRunsTheTaskWhenTheClockPassesItInTheSteppedMode(t *testing.T) {
 	task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
 	task.Wake()
 	wantSteps(t, ex.RunUntilQuiet(), map[string]int{"probe": 1})
-	at := v.Now().Add(10 * time.Second)
+	at := v.WallNow().Time().Add(10 * time.Second)
 	if quiet, next := ex.Quiet(); !quiet || !next.Equal(at) {
 		t.Fatalf("Quiet() = %t, %s, want true and %s", quiet, next, at)
 	}
@@ -274,7 +274,7 @@ func TestAfterRunsTheTaskWhenTheClockPassesItInTheSteppedMode(t *testing.T) {
 // TestAStepTakesMoreOverAfter checks that More wins over After.
 func TestAStepTakesMoreOverAfter(t *testing.T) {
 	inBoth(t, func(t *testing.T, ex *background.Executor, v *clock.Virtual) {
-		at := v.Now().Add(time.Minute)
+		at := v.WallNow().Time().Add(time.Minute)
 		p := &probe{next: func(run int64) (background.Next, error) {
 			switch run {
 			case 1:
@@ -336,7 +336,7 @@ func TestPauseStopsOnlyItsClass(t *testing.T) {
 	for _, paused := range classes {
 		t.Run(paused.String(), func(t *testing.T) {
 			inBoth(t, func(t *testing.T, ex *background.Executor, v *clock.Virtual) {
-				start := v.Now()
+				start := v.WallNow().Time()
 				other := classes[1-int(paused)]
 				// The deadline of the paused class comes first, so that a
 				// deadline of a paused class in the earliest one shows.
@@ -659,7 +659,7 @@ func TestFrozenVirtualAfterBackoffPreservesAdvancePrecision(t *testing.T) {
 			v := frozen()
 			ex := background.New(background.Options{Clock: v})
 			due := v.MonoNow().Add(time.Millisecond)
-			wantAt := v.Now().Add(time.Millisecond)
+			wantAt := v.WallNow().Time().Add(time.Millisecond)
 			var steps atomic.Int64
 			var done atomic.Bool
 			task := ex.Register("probe", background.Maintenance, func(context.Context) (background.Next, error) {
@@ -729,7 +729,7 @@ func TestFrozenVirtualAfterBackoffPreservesAdvancePrecision(t *testing.T) {
 			if !quiet {
 				t.Fatal("Quiet() = false while backed off with no Advance, want true")
 			}
-			if want := v.Now().Add(time.Nanosecond); !next.Equal(want) {
+			if want := v.WallNow().Time().Add(time.Nanosecond); !next.Equal(want) {
 				t.Fatalf("Quiet() next = %s, want %s", next, want)
 			}
 			closeTask(t, task)
@@ -782,7 +782,7 @@ func TestFrozenVirtualAfterBackoffPreservesAdvancePrecision(t *testing.T) {
 			v := frozen()
 			ex := background.New(background.Options{Clock: v, Stepped: true})
 			due := v.MonoNow().Add(time.Millisecond)
-			wantAt := v.Now().Add(time.Millisecond)
+			wantAt := v.WallNow().Time().Add(time.Millisecond)
 			var steps atomic.Int64
 			var done atomic.Bool
 			task := ex.Register("probe", background.Maintenance, func(context.Context) (background.Next, error) {
@@ -958,7 +958,7 @@ func TestFrozenVirtualBackedOffTaskRunsByAdvancingToQuiet(t *testing.T) {
 				break
 			}
 			_, next := ex.Quiet()
-			if d := next.Sub(v.Now()); d > 0 {
+			if d := next.Sub(v.WallNow().Time()); d > 0 {
 				if _, err := v.Advance(d); err != nil {
 					t.Fatal(err)
 				}
@@ -985,7 +985,7 @@ func TestFrozenVirtualQuietDeadlineDoesNotDrift(t *testing.T) {
 		}, noFailure(t))
 		task.Wake()
 		synctest.Wait()
-		want := v.Now().Add(10 * time.Second)
+		want := v.WallNow().Time().Add(10 * time.Second)
 		if quiet, next := ex.Quiet(); !quiet || !next.Equal(want) {
 			t.Fatalf("Quiet() = (%t, %s), want (true, %s)", quiet, next, want)
 		}

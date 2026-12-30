@@ -43,7 +43,7 @@ func TestTenantStatsGlobalNeverProducesOther(t *testing.T) {
 	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
 	ts.ex.RunUntilQuiet()
 
-	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.Now()))
+	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.WallNow().Time()))
 	rec := ts.coord.Recorder(ts.id)
 	for i := range MaxTenantsPerPeriod + 10 {
 		tk := keyspace.ForTenant(1, fmt.Sprintf("t%d", i))
@@ -55,7 +55,7 @@ func TestTenantStatsGlobalNeverProducesOther(t *testing.T) {
 			ScanBytes:       10,
 		})
 	}
-	ts.coord.RecordScheduleFire(ts.id, queryprocessor.CommitOrigin{LSN: 1}, ts.clk.Now(), 3)
+	ts.coord.RecordScheduleFire(ts.id, queryprocessor.CommitOrigin{LSN: 1}, ts.clk.WallNow().Time(), 3)
 	rows := readAllTenantRows(t, ts.coord, nil)
 	if len(rows) != 1 {
 		t.Fatalf("global got %d rows, want 1: %+v", len(rows), rows)
@@ -72,7 +72,7 @@ func TestTenantStatsGlobalNeverProducesOther(t *testing.T) {
 func TestTenantStatsPurgeNonRevivalAndInFlightAbort(t *testing.T) {
 	// Seed A and B, confirm term start waits FlushInterval before first commit.
 	ts := newTestShardWithOptions(t, ids.ShardID("shard_1"), testBase, true, false)
-	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.Now()))
+	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.WallNow().Time()))
 	rec := ts.coord.Recorder(ts.id)
 	tnA := keyspace.ForTenant(1, "tenant-a")
 	tnB := keyspace.ForTenant(1, "tenant-b")
@@ -144,7 +144,7 @@ func TestTenantStatsPurgeNonRevivalAndInFlightAbort(t *testing.T) {
 	rec.RecordTenantQuery(queryprocessor.TenantQuerySample{Origin: queryprocessor.SnapshotOrigin{LSN: purgeLSN - 1}, Tenant: tnA, PeriodStart: p0, ExecutionTimeUs: 999})
 	rec.RecordTenantTx(queryprocessor.TenantTxSample{Origin: queryprocessor.SnapshotOrigin{LSN: purgeLSN - 1}, Tenant: tnA, PeriodStart: p0, Outcome: queryprocessor.TenantTxCommitted, ExecutionTimeUs: 888})
 	ts.coord.RecordWatchPhase1Tenant(ts.id, queryprocessor.SnapshotOrigin{LSN: purgeLSN - 1}, tnA, p0, 777, 666)
-	ts.coord.RecordDelivery(ts.id, queryprocessor.CommitOrigin{LSN: purgeLSN}, ts.clk.Now(), tnA, 5)
+	ts.coord.RecordDelivery(ts.id, queryprocessor.CommitOrigin{LSN: purgeLSN}, ts.clk.WallNow().Time(), tnA, 5)
 
 	rows := readAllTenantRows(t, ts.coord, nil)
 	for _, r := range rows {
@@ -156,7 +156,7 @@ func TestTenantStatsPurgeNonRevivalAndInFlightAbort(t *testing.T) {
 	// Fresh post-purge SnapshotOrigin (>= purgeLSN) and CommitOrigin (> purgeLSN) MUST record!
 	rec.RecordTenantTx(queryprocessor.TenantTxSample{Origin: queryprocessor.SnapshotOrigin{LSN: purgeLSN}, Tenant: tnA, PeriodStart: p0, Outcome: queryprocessor.TenantTxCommitted, ExecutionTimeUs: 12})
 	ts.coord.RecordWatchPhase1Tenant(ts.id, queryprocessor.SnapshotOrigin{LSN: purgeLSN}, tnA, p0, 3, 40)
-	ts.coord.RecordDelivery(ts.id, queryprocessor.CommitOrigin{LSN: purgeLSN + 1}, ts.clk.Now(), tnA, 2)
+	ts.coord.RecordDelivery(ts.id, queryprocessor.CommitOrigin{LSN: purgeLSN + 1}, ts.clk.WallNow().Time(), tnA, 2)
 	ts.coord.RecordTenantTx(ts.id, TenantTxEntry{Origin: queryprocessor.SnapshotOrigin{LSN: purgeLSN}, Tenant: tnA, PeriodStart: p0, Outcome: queryprocessor.TenantTxCommitted, ExecutionTimeUs: 5, IsJobChunk: true})
 
 	rows = readAllTenantRows(t, ts.coord, nil)
@@ -279,8 +279,8 @@ func TestTenantStatsSeekJumpingEvictionAndEpochFilter(t *testing.T) {
 	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
 	ts.ex.RunUntilQuiet()
 
-	pOld := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.Now().Add(-RetentionPeriod - time.Hour)))
-	pLiveBase := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.Now()))
+	pOld := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.WallNow().Time().Add(-RetentionPeriod - time.Hour)))
+	pLiveBase := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.WallNow().Time()))
 	rec := ts.coord.Recorder(ts.id)
 
 	const tenants = 30
@@ -346,7 +346,7 @@ func TestTenantStatsOverflow5000(t *testing.T) {
 	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
 	ts.ex.RunUntilQuiet()
 
-	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.Now()))
+	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.WallNow().Time()))
 	rec := ts.coord.Recorder(ts.id)
 
 	for i := range MaxTenantsPerPeriod + 5 {
@@ -379,7 +379,7 @@ func TestTenantStatsDiskFullAndUnknownOutcome(t *testing.T) {
 	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
 	ts.ex.RunUntilQuiet()
 
-	pOld := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.Now()))
+	pOld := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.WallNow().Time()))
 	tk := keyspace.ForTenant(1, "df-t")
 	rec := ts.coord.Recorder(ts.id)
 
@@ -399,7 +399,7 @@ func TestTenantStatsDiskFullAndUnknownOutcome(t *testing.T) {
 	}
 
 	// Unknown outcome retains chunkInFlight (zero double-count).
-	pCur := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.Now()))
+	pCur := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.WallNow().Time()))
 	rec.RecordTenantQuery(queryprocessor.TenantQuerySample{Origin: queryprocessor.SnapshotOrigin{LSN: 0}, Tenant: tk, PeriodStart: pCur, ExecutionTimeUs: 77})
 	ts.mu.Lock()
 	ts.commitWrap = func(base shardcommit.Leader) shardcommit.Leader {
@@ -463,7 +463,7 @@ func TestTenantStatsBytesExactAfterPurgeAndCapSurvives(t *testing.T) {
 	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
 	ts.ex.RunUntilQuiet()
 
-	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.Now()))
+	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.WallNow().Time()))
 	p1 := p0 + ids.StatsPeriodStart(ids.StatsPeriodMicros)
 	p2 := p1 + ids.StatsPeriodStart(ids.StatsPeriodMicros)
 	rec := ts.coord.Recorder(ts.id)
@@ -550,7 +550,7 @@ func TestTenantStatsLoadReloadsAfterConcurrentPurge(t *testing.T) {
 	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
 	ts.ex.RunUntilQuiet()
 
-	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.Now()))
+	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.WallNow().Time()))
 	tn := keyspace.ForTenant(1, "stale-load")
 	ts.coord.Recorder(ts.id).RecordTenantQuery(queryprocessor.TenantQuerySample{
 		Origin:          queryprocessor.SnapshotOrigin{LSN: 0},
@@ -601,7 +601,7 @@ func TestTenantStatsTermFloorAndCap(t *testing.T) {
 	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
 	ts.ex.RunUntilQuiet()
 
-	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.Now()))
+	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.WallNow().Time()))
 	rec := ts.coord.Recorder(ts.id)
 	a := keyspace.ForTenant(1, "a")
 
@@ -662,7 +662,7 @@ func TestTenantStatsPurgePendingBuildingAndPlanWait(t *testing.T) {
 	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
 	ts.ex.RunUntilQuiet()
 
-	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.Now()))
+	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.WallNow().Time()))
 	rec := ts.coord.Recorder(ts.id)
 	a := keyspace.ForTenant(1, "pend-a")
 	b := keyspace.ForTenant(1, "pend-b")
@@ -743,7 +743,7 @@ func TestTenantStatsPersistedCapRestartAndChunkLimit(t *testing.T) {
 	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
 	ts.ex.RunUntilQuiet()
 
-	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.Now()))
+	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.WallNow().Time()))
 	// m18: FlushMaxKeys chunk bound enforced across FlushMaxKeys+5 tenants.
 	var maxMuts atomic.Int64
 	var flushCount atomic.Int64
@@ -848,8 +848,8 @@ func TestTenantStatsMinVisibleKeyAndReaderCutoff(t *testing.T) {
 	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
 	ts.ex.RunUntilQuiet()
 
-	pOld := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.Now().Add(-RetentionPeriod - time.Hour)))
-	pCur := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.Now()))
+	pOld := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.WallNow().Time().Add(-RetentionPeriod - time.Hour)))
+	pCur := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.WallNow().Time()))
 	tn := keyspace.ForTenant(1, "mv-t")
 	rec := ts.coord.Recorder(ts.id)
 	rec.RecordTenantQuery(queryprocessor.TenantQuerySample{Origin: queryprocessor.SnapshotOrigin{LSN: 0}, Tenant: tn, PeriodStart: pOld, ExecutionTimeUs: 1})
@@ -918,7 +918,7 @@ func hasTenantRow(t *testing.T, ts *testShard, tn keyspace.Tenant) bool {
 func TestTenantStatsPurgePreAppliedWhileTermStarts(t *testing.T) {
 	ts := newTestShardWithOptions(t, ids.ShardID("shard_1"), testBase, true, false)
 	a := keyspace.ForTenant(1, "a")
-	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.Now()))
+	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.WallNow().Time()))
 	testPurgeSpanCommit(t, ts, ts.adj, keyspace.ForTenant(1, "z"))
 	ts.coord.OnSteppedDown(ts.id)
 
@@ -960,7 +960,7 @@ func TestTenantStatsPurgePreAppliedWhileTermStarts(t *testing.T) {
 func TestTenantStatsTermStartsBetweenPreApplyAndPublish(t *testing.T) {
 	ts := newTestShardWithOptions(t, ids.ShardID("shard_1"), testBase, true, false)
 	a := keyspace.ForTenant(1, "a")
-	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.Now()))
+	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.WallNow().Time()))
 	ts.coord.StartShard(ts.id)
 	ts.ex.RunUntilQuiet()
 	ts.coord.Recorder(ts.id).RecordTenantQuery(queryprocessor.TenantQuerySample{Tenant: a, PeriodStart: p0, ExecutionTimeUs: 1})
@@ -1091,7 +1091,7 @@ func TestTenantStatsAppliedFlushKeepsPersistedTenants(t *testing.T) {
 	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
 	ts.ex.RunUntilQuiet()
 	a := keyspace.ForTenant(1, "a")
-	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.Now()))
+	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.WallNow().Time()))
 	ts.coord.Recorder(ts.id).RecordTenantQuery(queryprocessor.TenantQuerySample{Tenant: a, PeriodStart: p0, ExecutionTimeUs: 1})
 	ts.passFlushInterval(t)
 	ts.ex.RunUntilQuiet()
@@ -1136,7 +1136,7 @@ func TestTenantStatsTxRetryCountsWithoutCommitOrAbort(t *testing.T) {
 	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
 	ts.ex.RunUntilQuiet()
 
-	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.Now()))
+	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.WallNow().Time()))
 	tn := keyspace.ForTenant(1, "retry-tenant")
 	ts.coord.Recorder(ts.id).RecordTenantTx(queryprocessor.TenantTxSample{
 		Origin:          queryprocessor.SnapshotOrigin{LSN: 0},

@@ -1034,12 +1034,12 @@ func TestSIGTERMUnblocksBackpressuredCloneAtOnce(t *testing.T) {
 			t.Fatalf("client read only %d bytes, expected >= 64 KiB to saturate HTTP/2 window", br)
 		}
 
-		stopStart := clock.Real{}.Now()
+		stopStart := clock.Real{}.MonoNow()
 		cancel()
 		if err := <-done; err != nil {
 			t.Fatalf("SIGTERM stop returned %v, want nil", err)
 		}
-		elapsed := clock.Real{}.Now().Sub(stopStart)
+		elapsed := clock.Real{}.MonoNow().Sub(stopStart)
 		if elapsed >= 100*time.Millisecond {
 			t.Fatalf("SIGTERM drain took %v virtual time with backpressured Clone, want immediate unblock (<100ms)", elapsed)
 		}

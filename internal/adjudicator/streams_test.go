@@ -45,13 +45,13 @@ type streamClock struct {
 	tick time.Duration
 }
 
-func (c *streamClock) Now() time.Time {
+func (c *streamClock) WallNow() clock.Wall {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.reads++
 	now := c.now
 	c.now = c.now.Add(c.tick)
-	return now
+	return clock.WallOf(now)
 }
 
 func (c *streamClock) MonoNow() clock.Mono {
@@ -152,7 +152,7 @@ type streamEnv struct {
 func newStreamEnv(cacheBytes int64) *streamEnv {
 	j := newJournal(0)
 	e := &streamEnv{j: j, cs: newChunkStore(j), clk: &streamClock{now: t0}}
-	e.a = Start(Config{Journal: j, Clock: e.clk, ReadChunk: e.cs.read, ReadState: e.cs.readState, MaxStreamCacheBytes: cacheBytes, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(e.clk.Now()) }})
+	e.a = Start(Config{Journal: j, Clock: e.clk, ReadChunk: e.cs.read, ReadState: e.cs.readState, MaxStreamCacheBytes: cacheBytes, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(e.clk.WallNow().Time()) }})
 	return e
 }
 
@@ -232,7 +232,7 @@ func (e *streamEnv) mustCommit(t *testing.T, ops ...commitrequest.StreamOp) Answ
 }
 
 func (e *streamEnv) nextNow() int64 {
-	return e.clk.Now().UnixMicro()
+	return e.clk.WallNow().Time().UnixMicro()
 }
 
 // streamKeys returns the keys of the kinds stream_event and stream_meta of
@@ -1313,7 +1313,7 @@ func TestCommitRefusesStreamOperationsThatItCannotDecide(t *testing.T) {
 			t.Errorf("%s: Commit error = %v, want one that says %q", c.name, err, c.want)
 		}
 	}
-	noReader := Start(Config{Journal: newJournal(0), Clock: fixedClock{}, ReadChunk: e.cs.read, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+	noReader := Start(Config{Journal: newJournal(0), Clock: fixedClock{}, ReadChunk: e.cs.read, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 	if _, err := noReader.Commit(t.Context(), Request{StreamOps: []commitrequest.StreamOp{ok}}); err == nil || !strings.Contains(err.Error(), "no ReadState") {
 		t.Errorf("Commit without a ReadState = %v, want an error", err)
 	}
@@ -1384,7 +1384,7 @@ func TestAPromotionOfManyEventsWritesBoundedEntries(t *testing.T) {
 	if ans := e.mustCommit(t, commitrequest.StreamPromote{Stream: 1}); ans.LSN != 0 || e.j.count()-before != 3 {
 		t.Fatalf("a StreamPromote with no due event = %+v, want no entry", ans)
 	}
-	m = m.applyActual(t, e, []commitrequest.StreamOp{commitrequest.StreamPromote{Stream: 1}}, beforeLSN, promAns, nil, e.clk.Now().UnixMicro()).next
+	m = m.applyActual(t, e, []commitrequest.StreamOp{commitrequest.StreamPromote{Stream: 1}}, beforeLSN, promAns, nil, e.clk.WallNow().Time().UnixMicro()).next
 	e.check(t, m)
 	var last int64 = math.MinInt64
 	for i, want := range []int{commitrequest.MaxPromotedEvents, commitrequest.MaxPromotedEvents, 500} {
@@ -1511,7 +1511,7 @@ func TestTheDueEventsBecomeVisibleBeforeACancelAndAName(t *testing.T) {
 	if e.j.count() != before+1 {
 		t.Fatalf("the rejected CANCEL left %d entries, want the 1 entry of the promotion", e.j.count()-before)
 	}
-	fx := m.applyActual(t, e, []commitrequest.StreamOp{cancelOf(first)}, logentry.LSN(before), Answer{}, errors.New("rejected"), e.clk.Now().UnixMicro())
+	fx := m.applyActual(t, e, []commitrequest.StreamOp{cancelOf(first)}, logentry.LSN(before), Answer{}, errors.New("rejected"), e.clk.WallNow().Time().UnixMicro())
 	if fx.ok || fx.promotions != 1 {
 		t.Fatalf("the model takes the CANCEL: %+v", fx)
 	}
@@ -1682,7 +1682,7 @@ func TestARunAloneMakesTheDueEventsVisibleBeforeItsEntry(t *testing.T) {
 	if e.j.count() != count+1 {
 		t.Fatalf("the rejected run alone left %d entries, want the 1 entry of the promotion", e.j.count()-count)
 	}
-	fx := m.applyActual(t, e, []commitrequest.StreamOp{cancelOf(later)}, logentry.LSN(count), Answer{}, errors.New("rejected"), e.clk.Now().UnixMicro())
+	fx := m.applyActual(t, e, []commitrequest.StreamOp{cancelOf(later)}, logentry.LSN(count), Answer{}, errors.New("rejected"), e.clk.WallNow().Time().UnixMicro())
 	if fx.ok || fx.promotions != 1 {
 		t.Fatalf("the model takes the CANCEL: %+v", fx)
 	}

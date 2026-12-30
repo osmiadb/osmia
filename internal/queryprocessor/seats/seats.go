@@ -248,7 +248,7 @@ func (p *Pool) acquire(ctx context.Context, stmt *Statement, check func() error)
 	if err := ctx.Err(); err != nil {
 		return false, 0, err
 	}
-	start := p.clk.Now()
+	start := p.clk.MonoNow()
 	p.mu.Lock()
 	if p.free > 0 && p.head == nil {
 		p.free--
@@ -286,7 +286,7 @@ func (p *Pool) rotate(ctx context.Context, stmt *Statement, check func() error) 
 		p.release(stmt)
 		return true, false, 0, err
 	}
-	start := p.clk.Now()
+	start := p.clk.MonoNow()
 	p.mu.Lock()
 	if p.head == nil {
 		p.mu.Unlock()
@@ -309,10 +309,10 @@ func (p *Pool) rotate(ctx context.Context, stmt *Statement, check func() error) 
 	return true, true, dur, err
 }
 
-func (p *Pool) waitForGrant(ctx context.Context, w *waiter, start time.Time, check func() error) (time.Duration, error) {
+func (p *Pool) waitForGrant(ctx context.Context, w *waiter, start clock.Mono, check func() error) (time.Duration, error) {
 	select {
 	case <-w.ch:
-		waited := max(0, p.clk.Now().Sub(start))
+		waited := max(0, p.clk.MonoNow().Sub(start))
 		if check != nil {
 			if err := check(); err != nil {
 				p.release(w.stmt)
@@ -329,8 +329,8 @@ func (p *Pool) waitForGrant(ctx context.Context, w *waiter, start time.Time, che
 	}
 }
 
-func (p *Pool) cancelWait(w *waiter, start time.Time) time.Duration {
-	waited := max(0, p.clk.Now().Sub(start))
+func (p *Pool) cancelWait(w *waiter, start clock.Mono) time.Duration {
+	waited := max(0, p.clk.MonoNow().Sub(start))
 	p.mu.Lock()
 	if w.granted {
 		p.releaseLocked(w.stmt)

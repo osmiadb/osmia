@@ -203,19 +203,20 @@ type steppingStatsClock struct {
 	elapsed time.Duration
 }
 
-func (c *steppingStatsClock) Now() time.Time {
+func (c *steppingStatsClock) WallNow() clock.Wall {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	t := c.cur
 	c.cur = c.cur.Add(c.step)
-	c.elapsed += c.step
-	return t
+	return clock.WallOf(t)
 }
 
 func (c *steppingStatsClock) MonoNow() clock.Mono {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return clock.MonoFromElapsed(c.elapsed)
+	d := c.elapsed
+	c.elapsed += c.step
+	return clock.MonoFromElapsed(d)
 }
 
 func (c *steppingStatsClock) advance(d time.Duration) {

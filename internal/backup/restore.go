@@ -281,7 +281,7 @@ func Restore(ctx context.Context, opts RestoreOptions) (res RestoreResult, retEr
 	var mode FixupMode = FixupRestore{}
 	if opts.Quiesce {
 		mode = FixupRestoreQuiesced{
-			PausedAt: ids.EpochMicrosOf(clk.Now()),
+			PausedAt: clk.WallNow().EpochMicros(),
 		}
 	}
 	seedLSNs, err := ApplyPreStartFixup(opts.FS, stagingDir, finalShards, newHistory, mode, clk)

@@ -35,12 +35,12 @@ func TestInMemoryStartsQuicklyWarnsAndWritesNoFiles(t *testing.T) {
 	// Reserve admission before starting the timer so queue wait time is not
 	// counted as server startup and shutdown latency.
 	admission.AdmitWeight(t, serverWeight(false))
-	start := osClock.Now()
+	start := osClock.MonoNow()
 	s := startServer(t)
 	if code := s.stop(t); code != 0 {
 		t.Fatalf("osmia exited with %d after SIGTERM, want 0", code)
 	}
-	if took := osClock.Now().Sub(start); took > quickLifetime {
+	if took := osClock.MonoNow().Sub(start); took > quickLifetime {
 		t.Errorf("osmia took %s to start and stop, want at most %s", took, quickLifetime)
 	}
 
@@ -119,9 +119,9 @@ func advance(t *testing.T, c *client, delta time.Duration) time.Time {
 // gives the time of the operating system plus total. total includes delta.
 func checkClock(t *testing.T, c *client, delta, total time.Duration) time.Time {
 	t.Helper()
-	before := osClock.Now()
+	before := osClock.WallNow().Time()
 	now := advance(t, c, delta)
-	after := osClock.Now()
+	after := osClock.WallNow().Time()
 	if now.Before(before.Add(total)) || now.After(after.Add(total)) {
 		t.Errorf("AdvanceClock(%s).now = %s, want between %s and %s", delta, now, before.Add(total), after.Add(total))
 	}
@@ -269,9 +269,9 @@ func TestFreezeClockStopsTheVirtualClock(t *testing.T) {
 		send:   NoTransactions("calls TestService only"),
 		run: func(t *testing.T, c combination) {
 			cl := newClient(t, startIn(t, c.configuration), c.entryPoint)
-			before := osClock.Now()
+			before := osClock.WallNow().Time()
 			at := freezeClock(t, cl)
-			if after := osClock.Now(); at.Before(before) || at.After(after) {
+			if after := osClock.WallNow().Time(); at.Before(before) || at.After(after) {
 				t.Errorf("FreezeClock stopped the clock at %s, want between %s and %s", at, before, after)
 			}
 			const wait = 100 * time.Millisecond
@@ -287,7 +287,7 @@ func TestFreezeClockStopsTheVirtualClock(t *testing.T) {
 			}
 			procrunner.WaitWallClockAdvance(t, wait)
 			readClock(t, cl, at, true)
-			start := osClock.Now()
+			start := osClock.MonoNow()
 			un, err := cl.test.UnfreezeClock(t.Context(), &osmiav1.UnfreezeClockRequest{})
 			if now, frozen := clockOf(t, "UnfreezeClock", un, err); !now.Equal(at) || frozen {
 				t.Errorf("UnfreezeClock = %s, frozen %v, want %s, not frozen", now, frozen, at)
@@ -295,7 +295,7 @@ func TestFreezeClockStopsTheVirtualClock(t *testing.T) {
 			procrunner.WaitWallClockAdvance(t, wait)
 			res2, err := cl.test.GetClock(t.Context(), &osmiav1.GetClockRequest{})
 			now, frozen := clockOf(t, "GetClock", res2, err)
-			if elapsed := osClock.Now().Sub(start); frozen || now.Before(at.Add(wait)) || now.After(at.Add(elapsed)) {
+			if elapsed := osClock.MonoNow().Sub(start); frozen || now.Before(at.Add(wait)) || now.After(at.Add(elapsed)) {
 				t.Errorf("GetClock %s after UnfreezeClock = %s, frozen %v, want between %s and %s, not frozen", wait, now, frozen, at.Add(wait), at.Add(elapsed))
 			}
 			un, err = cl.test.UnfreezeClock(t.Context(), &osmiav1.UnfreezeClockRequest{})

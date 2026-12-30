@@ -36,10 +36,10 @@ func TestThePassMakesTheDueScheduledEventsVisible(t *testing.T) {
 		n := leadNode(t, Options{InMemory: true, Clock: struct{ clock.Clock }{clk}})
 		def := catalog.Stream{OnFull: catalog.OnFullReject}
 		id := createStream(t, n, "s", def)
-		due := clk.Now().Add(5 * time.Second)
+		due := clk.WallNow().Time().Add(5 * time.Second)
 		emitScheduled(t, n, id, def, "", 3, due)
 		emitScheduled(t, n, id, def, "tenant-a", 2, due.Add(time.Second))
-		if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
+		if err := n.AdvanceTransitions(t.Context(), clk.WallNow().Time()); err != nil {
 			t.Fatal(err)
 		}
 		if got, want := n.streamUpkeep.NextTransition(n.global.id), opt.Some(ids.EpochMicros(due.UnixMicro())); got != want {
@@ -75,7 +75,7 @@ func TestThePassMakesTheDueScheduledEventsVisible(t *testing.T) {
 		if _, err := clk.Advance(time.Second); err != nil {
 			t.Fatal(err)
 		}
-		if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
+		if err := n.AdvanceTransitions(t.Context(), clk.WallNow().Time()); err != nil {
 			t.Fatal(err)
 		}
 		if !visibleOn(t, n, id, "tenant-a", 1) || !visibleOn(t, n, id, "tenant-a", 2) {
@@ -88,7 +88,7 @@ func TestThePassMakesTheDueScheduledEventsVisible(t *testing.T) {
 		if fmt.Sprint(after) == fmt.Sprint(before) {
 			t.Fatal("the promotions wrote no entry")
 		}
-		if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
+		if err := n.AdvanceTransitions(t.Context(), clk.WallNow().Time()); err != nil {
 			t.Fatal(err)
 		}
 		if got := committed(n); fmt.Sprint(got) != fmt.Sprint(after) {

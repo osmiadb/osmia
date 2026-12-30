@@ -22,7 +22,7 @@ import (
 func TestConsumerUpkeepAgeUsesDeletableWhileSizeEvictsImmediately(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
-		base := ids.EpochMicrosOf(clk.Now())
+		base := ids.EpochMicrosOf(clk.WallNow().Time())
 		ex := background.New(background.Options{Clock: clk, Stepped: true})
 		t.Cleanup(func() {
 			if err := ex.Close(); err != nil {

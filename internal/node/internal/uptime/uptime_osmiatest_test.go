@@ -25,7 +25,7 @@ func TestUptimeIgnoresOSClockSetAndTracksAdvance(t *testing.T) {
 		}
 
 		// Pinning wall clock +20 days forward does not advance uptime or trigger SaveIfDue.
-		restoreSet := testport.SetOSClock(clock.Real{}.Now().Add(20 * 24 * time.Hour))
+		restoreSet := testport.SetOSClock(clock.Real{}.WallNow().Time().Add(20 * 24 * time.Hour))
 		defer restoreSet()
 		if got := tr.Now(); got != 0 {
 			t.Fatalf("uptime after os_clock set +20d = %s, want 0", got)

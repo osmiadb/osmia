@@ -839,11 +839,11 @@ func watchCorruptionFaultRun(ctx context.Context, root string, s Seed, defects [
 			wo := wsAuth.wait()
 			return fmt.Errorf("watchCorruption auth watch expected WATCHING, got ok=%t fr=%+v err=%w", ok, fr, wo.err)
 		}
-		revokeAt := clock.Real{}.Now()
+		revokeAt := clock.Real{}.WallNow().Time()
 		if err := e0.execCatalog(ctx, "REVOKE SELECT ON TABLE public."+watchTenantTable+" FROM wcorrupt_role"); err != nil {
 			return err
 		}
-		revokeDone := clock.Real{}.Now()
+		revokeDone := clock.Real{}.WallNow().Time()
 		revokeWM, _, _, err := e0.queryWatermarkAndRows(ctx, history.WatchProtocolGRPC, tn, authSQL, "m34.corrupt.revokewm", "", opt.None[int]())
 		if err != nil {
 			return err
@@ -860,7 +860,7 @@ func watchCorruptionFaultRun(ctx context.Context, root string, s Seed, defects [
 			wsAuth.cancel()
 			wsAuth.wait()
 		}
-		postRevoke := clock.Real{}.Now()
+		postRevoke := clock.Real{}.WallNow().Time()
 		authEvents = append(authEvents, watchcheck.AuthEvent{
 			WatchID:                 wsAuth.id,
 			At:                      opt.Some(revokeAt),
@@ -887,7 +887,7 @@ func watchCorruptionFaultRun(ctx context.Context, root string, s Seed, defects [
 			deniedRes = wsDenied.wait()
 		}
 		if c, has := deniedRes.end.Code.Get(); !deniedDone || !has || c != "permission_denied" {
-			postDenied := clock.Real{}.Now()
+			postDenied := clock.Real{}.WallNow().Time()
 			authEvents = append(authEvents, watchcheck.AuthEvent{
 				WatchID:                 wsDenied.id,
 				At:                      opt.Some(revokeAt),

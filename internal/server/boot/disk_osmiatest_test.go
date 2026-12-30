@@ -198,7 +198,7 @@ func TestBootRunClearsOnSpaceWhenBootstrapAdminFails(t *testing.T) {
 		tr := &http.Transport{Protocols: &h2, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) { return ln.Dial(ctx) }}
 		hc := &http.Client{Transport: authHeaderTransport{base: tr, token: adminTok}}
 		admin := osmiav1connect.NewDatabaseServiceClient(connect.NewClient(connecthttp.NewTransport(hc, "http://pipe", connecthttp.WithGRPC())))
-		expAt := clk.Now().Add(time.Minute).UTC().Format(time.RFC3339)
+		expAt := clk.WallNow().Time().Add(time.Minute).UTC().Format(time.RFC3339)
 		mustCatalogTx(t, admin,
 			"CREATE TOKEN non_admin SET role = 'monitor', sha256 = '"+otherHex+"'",
 			"CREATE TOKEN exp_admin SET role = 'admin', sha256 = '"+backupHex+"', expires_at = '"+expAt+"'",
@@ -306,7 +306,7 @@ func TestDiskWatchIgnoresOSClockMoveDuringSync(t *testing.T) {
 		}()
 		<-fsys.entered
 
-		w0 := clock.Real{}.Now()
+		w0 := clock.Real{}.WallNow().Time()
 		defer testport.SetOSClock(w0.Add(24 * time.Hour))()
 		restoreAdv, err := testport.AdvanceOSClock(24 * time.Hour)
 		if err != nil {
@@ -342,7 +342,7 @@ func TestDiskFullTriggersAfterOSClockStepsBack(t *testing.T) {
 		logger := logging.New(&bytes.Buffer{}, slog.LevelInfo)
 		h := halt.New(logger, func(int) {})
 		clk := clock.Real{}
-		w0 := clk.Now().UTC()
+		w0 := clk.WallNow().Time().UTC()
 		defer testport.SetOSClock(w0)()
 
 		ctx, cancel := context.WithCancel(t.Context())

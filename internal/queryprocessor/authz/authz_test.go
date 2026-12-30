@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -173,7 +174,7 @@ func TestPrincipalFailsClosedAndClonesRoles(t *testing.T) {
 	if p.IssuerID().IsSome() || p.IssuerName().IsSome() || p.IssuerGeneration().IsSome() || p.Subject().IsSome() {
 		t.Fatal("static token principal reported JWT identity")
 	}
-	if p.Expired(exp.Add(-time.Nanosecond)) || !p.Expired(exp) {
+	if p.Expired(clock.WallOf(exp.Add(-time.Nanosecond))) || !p.Expired(clock.WallOf(exp)) {
 		t.Fatal("expiry boundary mismatch")
 	}
 

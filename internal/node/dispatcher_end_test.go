@@ -27,7 +27,7 @@ import (
 // applied.
 type catalogObserver func()
 
-func (o catalogObserver) OnCatalogApplied(authz.Snapshot, ids.CatalogVersion, time.Time) { o() }
+func (o catalogObserver) OnCatalogApplied(authz.Snapshot, ids.CatalogVersion, clock.Wall) { o() }
 
 // Meta applies its entries while a dispatcher that an entry of Meta ended
 // still runs a step, and that step waits for the token of serial of the

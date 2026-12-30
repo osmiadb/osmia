@@ -146,6 +146,20 @@ func (e EpochMicros) StampAfter(d DurationMicros) (Stamp, bool) {
 // wraps around past the range of an EpochMicros.
 func (e EpochMicros) Sub(d DurationMicros) EpochMicros { return e - EpochMicros(d) }
 
+// DelaySince returns the non-negative difference from at to e in
+// microseconds, returning 0 when e is not after at and saturating at
+// math.MaxInt64.
+func (e EpochMicros) DelaySince(at EpochMicros) DurationMicros {
+	if int64(e) <= int64(at) {
+		return 0
+	}
+	diff := uint64(e) - uint64(at)
+	if diff > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return DurationMicros(diff)
+}
+
 // Stamp is a logical timestamp in whole microseconds since the Unix epoch, in
 // UTC. It orders entries and events across shards and never goes back. It is
 // a distinct type from EpochMicros so a stamp cannot be compared with a date.

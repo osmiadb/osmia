@@ -21,14 +21,14 @@ import (
 // operating system does after a test stops it.
 type standingClock struct{ at time.Time }
 
-func (c standingClock) Now() time.Time      { return c.at }
+func (c standingClock) WallNow() clock.Wall { return clock.WallOf(c.at) }
 func (c standingClock) MonoNow() clock.Mono { return clock.MonoFromElapsed(0) }
 
 // backAndStopped returns a clock that stands two hours before the time of
 // the clock of the operating system, as after a step back of the clock and
 // a stop.
 func backAndStopped() standingClock {
-	return standingClock{at: clock.Real{}.Now().Add(-2 * time.Hour)}
+	return standingClock{at: clock.Real{}.WallNow().Time().Add(-2 * time.Hour)}
 }
 
 // pacedFixed returns the fixed values of the tests of the pace: those of
@@ -338,13 +338,13 @@ func TestAPlaceThatLeavesForAnUrgentStepWakesTheNext(t *testing.T) {
 		f.RewriteUrgentAge = 500 * time.Millisecond
 		pool := newPool(t, f)
 		v := clock.NewVirtual(clock.Real{})
-		start := v.Freeze().Now
+		start := v.Freeze().Now.Time()
 		ex := backgroundtest.New(t, v)
 		open := func(f base.Fixed) *kv.EngineStore {
 			t.Helper()
 			tl := kv.LiveTimeline{
 				ID:  kv.TimelineID{1},
-				Now: func() time.Duration { return max(0, v.Now().Sub(start)) },
+				Now: func() time.Duration { return max(0, v.WallNow().Time().Sub(start)) },
 			}
 			s, err := kv.OpenWith(vfs.NewMem(), "kv", kv.Options{Clock: v, Timeline: tl, Group: keyspace.Group, Pool: pool, Executor: ex}, &f)
 			if err != nil {
@@ -393,7 +393,7 @@ func TestAPlaceThatLeavesForAnUrgentStepWakesTheNext(t *testing.T) {
 
 		next := newTurnTaker(t, ex, pool, "next", 0)
 		var turned time.Time
-		next.taken = func() { turned = v.Now() }
+		next.taken = func() { turned = v.WallNow().Time() }
 		next.task.Wake()
 		ex.RunUntilQuiet()
 		backgroundtest.RunFor(t, ex, v, 10*time.Second)

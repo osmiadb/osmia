@@ -81,13 +81,13 @@ func NewNodeClock(s *Scheduler, cfg ClockConfig) *NodeClock {
 	return &NodeClock{s: s, drift: cfg.DriftPPM, actor: cfg.Actor, wall: cfg.Epoch.Round(0).Add(cfg.Offset)}
 }
 
-// Now returns the wall clock of the node. It holds no monotonic clock
+// WallNow returns the wall clock of the node in UTC without a monotonic
 // reading.
-func (c *NodeClock) Now() time.Time {
+func (c *NodeClock) WallNow() clock.Wall {
 	e := c.Elapsed()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.wall.Add(e)
+	return clock.WallOf(c.wall.Add(e))
 }
 
 // MonoNow returns the elapsed time of the node since virtual time 0 as a
@@ -112,7 +112,7 @@ func (c *NodeClock) Jump(d time.Duration) {
 func (c *NodeClock) NewTimer(d time.Duration) clock.Timer {
 	tm := &nodeTimer{c: make(chan time.Time, 1)}
 	if d <= 0 {
-		tm.c <- c.Now()
+		tm.c <- c.WallNow().Time()
 		return tm
 	}
 	e, carry := bits.Add64(c.elapsed(uint64(c.s.Now())), uint64(d), 0)
@@ -120,7 +120,7 @@ func (c *NodeClock) NewTimer(d time.Duration) clock.Timer {
 		tm.never = true
 		return tm
 	}
-	tm.e = c.s.At(time.Duration(c.virtualAt(e)), c.actor, func() { tm.c <- c.Now() })
+	tm.e = c.s.At(time.Duration(c.virtualAt(e)), c.actor, func() { tm.c <- c.WallNow().Time() })
 	return tm
 }
 

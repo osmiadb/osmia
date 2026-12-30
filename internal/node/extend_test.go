@@ -325,7 +325,7 @@ func TestTheDeadlinesOfAQueue(t *testing.T) {
 		emit(second, 1, commitrequest.Schedule{})
 		emit(first, 2, commitrequest.Schedule{})
 		after := emit(first, 3, commitrequest.Schedule{Kind: commitrequest.ScheduleAfter, AfterMicros: 60_000_000, LatestMicros: testLatestTimestampMicros, Token: 5})
-		at := emit(first, 4, commitrequest.Schedule{Kind: commitrequest.ScheduleAt, AtMicros: ids.EpochMicros(clock.Real{}.Now().Add(time.Hour).UnixMicro()), LatestMicros: testLatestTimestampMicros, Token: 6})
+		at := emit(first, 4, commitrequest.Schedule{Kind: commitrequest.ScheduleAt, AtMicros: ids.EpochMicros(clock.Real{}.WallNow().Time().Add(time.Hour).UnixMicro()), LatestMicros: testLatestTimestampMicros, Token: 6})
 		canceled := emit(first, 5, commitrequest.Schedule{Kind: commitrequest.ScheduleAfter, AfterMicros: 60_000_000, LatestMicros: testLatestTimestampMicros, Token: 7})
 		named := emitNamed(first, 6, commitrequest.Schedule{Kind: commitrequest.ScheduleAfter, AfterMicros: 60_000_000, LatestMicros: testLatestTimestampMicros, Token: 8}, "n")
 		tn := testTenant(t, first)
@@ -362,7 +362,7 @@ func TestTheDeadlinesOfAQueue(t *testing.T) {
 			t.Fatalf("DEFER ON the queue = %v", err)
 		}
 		sleepBubble(2 * time.Second)
-		if err := n.AdvanceTransitions(t.Context(), clock.Real{}.Now()); err != nil {
+		if err := n.AdvanceTransitions(t.Context(), clock.Real{}.WallNow().Time()); err != nil {
 			t.Fatal(err)
 		}
 		again := deliverAll(t, n, "jobs", tn, 1)[first]

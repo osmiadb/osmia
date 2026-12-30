@@ -207,7 +207,7 @@ func TestColumnTTLClearsExternalCell(t *testing.T) {
 
 	clk := clock.NewVirtual(clock.Real{})
 	l := newEnv(t, true).start(t, clk)
-	due := clk.Now().Truncate(time.Microsecond).Add(-time.Hour)
+	due := clk.WallNow().Time().Truncate(time.Microsecond).Add(-time.Hour)
 	batch(t, l, step("CREATE TABLE ttl_cell (id INT64, exp TIMESTAMP, body Nullable(BYTES) TTL (exp) SET NULL, PRIMARY KEY (id))"))
 	if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
 		step("INSERT INTO ttl_cell (id, exp, body) VALUES (1, "+ttlTS(due)+", $p1)", bval(bytes.Repeat([]byte("x"), 20<<10))),

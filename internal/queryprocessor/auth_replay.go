@@ -364,7 +364,7 @@ func (a authorizer) checkReplayAuth(ctx context.Context, principal authz.Princip
 		}
 	}()
 	liveSnap := snap.WithAuthEnabled(true)
-	lp, af := auth.VerifyLiveCredential(principal, a.clock.Now(), liveSnap)
+	lp, af := auth.VerifyLiveCredential(principal, a.clock.WallNow(), liveSnap)
 	if af != nil {
 		return admission.ReplayAuthUnauth(af), nil
 	}
@@ -419,7 +419,7 @@ func (a authorizer) verifyCommitAuth(ctx context.Context, principal authz.Princi
 		}
 	}()
 	liveSnap := snap.WithAuthEnabled(true)
-	lp, af := auth.VerifyLiveCredential(principal, a.clock.Now(), liveSnap)
+	lp, af := auth.VerifyLiveCredential(principal, a.clock.WallNow(), liveSnap)
 	if af != nil {
 		return nil, af
 	}

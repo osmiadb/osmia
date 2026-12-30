@@ -27,10 +27,10 @@ type setClock struct {
 	mono time.Duration
 }
 
-func (c *setClock) Now() time.Time {
+func (c *setClock) WallNow() clock.Wall {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.now
+	return clock.WallOf(c.now)
 }
 
 func (c *setClock) MonoNow() clock.Mono {
@@ -124,12 +124,12 @@ type tickClock struct {
 	elapsed time.Duration
 }
 
-func (c *tickClock) Now() time.Time {
+func (c *tickClock) WallNow() clock.Wall {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.now = c.now.Add(c.tick)
 	c.elapsed += c.tick
-	return c.now
+	return clock.WallOf(c.now)
 }
 
 func (c *tickClock) MonoNow() clock.Mono {

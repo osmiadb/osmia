@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -213,7 +214,7 @@ func TestCancelTogetherWithTheGrant(t *testing.T) {
 			w1.ch <- struct{}{}
 			p.mu.Unlock()
 
-			start := clk.Now()
+			start := clk.MonoNow()
 			if _, err := clk.Advance(7 * time.Millisecond); err != nil {
 				t.Fatal(err)
 			}
@@ -265,7 +266,7 @@ func TestCancelTogetherWithTheGrant(t *testing.T) {
 
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
-			_, err := p.waitForGrant(ctx, w1, clk.Now(), ctx.Err)
+			_, err := p.waitForGrant(ctx, w1, clk.MonoNow(), ctx.Err)
 			if !errors.Is(err, context.Canceled) {
 				t.Fatalf("waitForGrant err = %v, want context.Canceled", err)
 			}
@@ -657,6 +658,110 @@ func TestForkJoinWaitsObservedSeparately(t *testing.T) {
 			if !slices.Equal(got, want) {
 				t.Fatalf("observed = %v, want %v", got, want)
 			}
+		})
+	})
+}
+
+type wallJumpClock struct {
+	*clock.Virtual
+	wallOffset atomic.Int64
+}
+
+func (c *wallJumpClock) WallNow() clock.Wall {
+	return c.Virtual.WallNow().Add(time.Duration(c.wallOffset.Load()))
+}
+
+func TestAcquireAndRotateIgnoreBackwardWallJump(t *testing.T) {
+	t.Run("acquire", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			v := clock.NewVirtual(clock.Real{})
+			v.Freeze()
+			clk := &wallJumpClock{Virtual: v}
+			clk.wallOffset.Store(-int64(time.Hour))
+			p := NewPool(clk, 1)
+
+			holder := NewStatement()
+			if waited, dur, err := p.acquire(t.Context(), holder, nil); err != nil || waited || dur != 0 {
+				t.Fatalf("holder acquire = (%t, %v, %v), want (false, 0, nil)", waited, dur, err)
+			}
+
+			stmt := NewStatement()
+			type result struct {
+				waited bool
+				dur    time.Duration
+				err    error
+			}
+			done := make(chan result, 1)
+			go func() {
+				waited, dur, err := p.acquire(t.Context(), stmt, nil)
+				done <- result{waited: waited, dur: dur, err: err}
+			}()
+			waitFor(t, func() bool { return p.Snapshot().Waiting == 1 && stmt.IsWaiting() }, "acquire did not enqueue")
+
+			clk.wallOffset.Store(-2 * int64(time.Hour))
+			if _, err := v.Advance(25 * time.Millisecond); err != nil {
+				t.Fatal(err)
+			}
+			p.release(holder)
+			res := <-done
+			if res.err != nil || !res.waited || res.dur != 25*time.Millisecond {
+				t.Fatalf("acquire after -1h wall jump = %+v, want {waited:true dur:25ms err:nil}", res)
+			}
+			p.release(stmt)
+		})
+	})
+
+	t.Run("rotate", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			v := clock.NewVirtual(clock.Real{})
+			v.Freeze()
+			clk := &wallJumpClock{Virtual: v}
+			clk.wallOffset.Store(-int64(time.Hour))
+			p := NewPool(clk, 1)
+
+			stmtA := NewStatement()
+			if waited, _, err := p.acquire(t.Context(), stmtA, nil); err != nil || waited {
+				t.Fatalf("A acquire = (%t, %v), want (false, nil)", waited, err)
+			}
+			stmtB := NewStatement()
+			bGot := make(chan struct{})
+			bDone := make(chan error, 1)
+			go func() {
+				_, _, err := p.acquire(t.Context(), stmtB, nil)
+				if err == nil {
+					close(bGot)
+				}
+				bDone <- err
+			}()
+			waitFor(t, func() bool { return p.Snapshot().Waiting == 1 && stmtB.IsWaiting() }, "B did not enqueue")
+
+			type result struct {
+				rotated bool
+				waited  bool
+				dur     time.Duration
+				err     error
+			}
+			aDone := make(chan result, 1)
+			go func() {
+				rotated, waited, dur, err := p.rotate(t.Context(), stmtA, nil)
+				aDone <- result{rotated: rotated, waited: waited, dur: dur, err: err}
+			}()
+			<-bGot
+			waitFor(t, func() bool { return p.Snapshot().Waiting == 1 && stmtA.IsWaiting() }, "rotate did not re-enqueue A")
+
+			clk.wallOffset.Store(-2 * int64(time.Hour))
+			if _, err := v.Advance(30 * time.Millisecond); err != nil {
+				t.Fatal(err)
+			}
+			p.release(stmtB)
+			if err := <-bDone; err != nil {
+				t.Fatalf("B acquire err: %v", err)
+			}
+			res := <-aDone
+			if res.err != nil || !res.rotated || !res.waited || res.dur != 30*time.Millisecond {
+				t.Fatalf("rotate after -1h wall jump = %+v, want {rotated:true waited:true dur:30ms err:nil}", res)
+			}
+			p.release(stmtA)
 		})
 	})
 }

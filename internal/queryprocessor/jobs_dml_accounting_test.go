@@ -641,7 +641,7 @@ func TestDMLChunkPreExecFailuresAndStops(t *testing.T) {
 }
 
 // Each failure path records the execution time of the chunk exactly once. The
-// wall clock moves by one millisecond at each read, and the chunk reads it once
+// clock moves by one millisecond at each read, and the chunk reads it once
 // when it starts and once when it adds its step.
 func TestDMLChunkFailureExecutionTime(t *testing.T) {
 	for _, tc := range []struct {
@@ -698,24 +698,24 @@ func TestDMLChunkFailureExecutionTime(t *testing.T) {
 	}
 }
 
-// steppingClock is a wall clock that moves by one millisecond at each read.
+// steppingClock moves forward by one millisecond on each WallNow and MonoNow read.
 type steppingClock struct {
 	mu      sync.Mutex
 	now     time.Time
 	elapsed time.Duration
 }
 
-func (c *steppingClock) Now() time.Time {
+func (c *steppingClock) WallNow() clock.Wall {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.now = c.now.Add(time.Millisecond)
-	c.elapsed += time.Millisecond
-	return c.now
+	return clock.WallOf(c.now)
 }
 
 func (c *steppingClock) MonoNow() clock.Mono {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.elapsed += time.Millisecond
 	return clock.MonoFromElapsed(c.elapsed)
 }
 

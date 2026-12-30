@@ -119,3 +119,30 @@ func TestStampDelaySinceAndEpochMicrosStampAfter(t *testing.T) {
 		}
 	}
 }
+
+func TestEpochMicrosDelaySince(t *testing.T) {
+	cases := []struct {
+		e    ids.EpochMicros
+		at   ids.EpochMicros
+		want ids.DurationMicros
+	}{
+		{100, 100, 0},
+		{99, 100, 0},
+		{105, 100, 5},
+		{-10, -20, 10},
+		{-20, -10, 0},
+		{0, math.MaxInt64, 0},
+		{math.MinInt64, math.MaxInt64, 0},
+		{math.MinInt64, math.MinInt64, 0},
+		{math.MinInt64 + 1, math.MinInt64, 1},
+		{-1, math.MinInt64, math.MaxInt64},
+		{0, math.MinInt64, math.MaxInt64},
+		{1, math.MinInt64 + 1, math.MaxInt64},
+		{math.MaxInt64, math.MinInt64, math.MaxInt64},
+	}
+	for _, c := range cases {
+		if got := c.e.DelaySince(c.at); got != c.want {
+			t.Errorf("EpochMicros(%d).DelaySince(%d) = %d, want %d", c.e, c.at, got, c.want)
+		}
+	}
+}

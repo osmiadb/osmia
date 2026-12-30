@@ -512,7 +512,7 @@ func TestBackupCheckAgainstRealBackupRestore(t *testing.T) {
 		if err != nil {
 			t.Fatalf("backup.Restore --quiesce: %v", err)
 		}
-		pausedAt := ids.EpochMicrosOf(restoreAt)
+		pausedAt := ids.EpochMicrosOf(restoreAt.Time())
 		f := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
 			ArchiveObjects: objs, RestoredFS: mem, RestoredDir: rdir,
@@ -803,7 +803,7 @@ func TestDMLJobFixupMatchesBackupCheck(t *testing.T) {
 			f := checkcore.NewFindings(nil, nil)
 			if err := backupcheck.CheckRestore(backupcheck.Input{
 				ArchiveObjects: objs, RestoredFS: mem, RestoredDir: dir, NewHistory: newHist, Mode: tc.checkMode,
-				FixupFinishedAt: opt.Some(ids.EpochMicrosOf(fixupAt)), Findings: f,
+				FixupFinishedAt: opt.Some(ids.EpochMicrosOf(fixupAt.Time())), Findings: f,
 			}); err != nil {
 				t.Fatal(err)
 			}

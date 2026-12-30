@@ -64,15 +64,15 @@ func TestEraseStepCheckpointsWhenNeedsCheckpoint(t *testing.T) {
 			Machine:      m,
 			CommittedLSN: func() logentry.LSN { return lsn },
 			Leading:      func() (shardcommit.Leader, error) { return &stubLeader{}, nil },
-			LeaderTime:   func() (time.Time, error) { return clk.Now(), nil },
+			LeaderTime:   func() (time.Time, error) { return clk.WallNow().Time(), nil },
 			HasLeader:    func() bool { return true },
 			WaitApplied:  func(context.Context) error { return nil },
 		}
 		r := New(Config{
 			Clock:         clk,
-			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.WallNow().Time()) },
 			WaitFor: func(d ids.EpochMicros) time.Duration {
-				return waitUntilDate(d, ids.EpochMicrosOf(clk.Now()), sweepInterval)
+				return waitUntilDate(d, ids.EpochMicrosOf(clk.WallNow().Time()), sweepInterval)
 			},
 			Executor:         ex,
 			DataShards:       []Shard{sh},
@@ -125,15 +125,15 @@ func TestRetireStepSyncsDropsAndRetriesOnFailure(t *testing.T) {
 			Machine:      m,
 			CommittedLSN: func() logentry.LSN { return 0 },
 			Leading:      func() (shardcommit.Leader, error) { return &stubLeader{}, nil },
-			LeaderTime:   func() (time.Time, error) { return clk.Now(), nil },
+			LeaderTime:   func() (time.Time, error) { return clk.WallNow().Time(), nil },
 			HasLeader:    func() bool { return true },
 			WaitApplied:  func(context.Context) error { return nil },
 		}
 		r := New(Config{
 			Clock:         clk,
-			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.WallNow().Time()) },
 			WaitFor: func(d ids.EpochMicros) time.Duration {
-				return waitUntilDate(d, ids.EpochMicrosOf(clk.Now()), sweepInterval)
+				return waitUntilDate(d, ids.EpochMicrosOf(clk.WallNow().Time()), sweepInterval)
 			},
 			Executor:         ex,
 			DataShards:       []Shard{sh},
@@ -181,7 +181,7 @@ func TestFrozenVirtualDoesNotSpinNearEraseDeadline(t *testing.T) {
 	run := func(t *testing.T, twoShards bool) {
 		synctest.Test(t, func(t *testing.T) {
 			clk := clock.NewVirtual(clock.Real{})
-			start := clk.Freeze().Now
+			start := clk.Freeze().Now.Time()
 			ex := background.New(background.Options{Clock: clk})
 			t.Cleanup(func() { _ = ex.Close() })
 			pool := kv.NewPool(kv.PoolOptions{})
@@ -195,7 +195,7 @@ func TestFrozenVirtualDoesNotSpinNearEraseDeadline(t *testing.T) {
 						Files:       pool.Files(),
 						SegmentSize: 1024,
 						Timeline: stream.LiveTimeline{
-							Now: func() time.Duration { return max(0, clk.Now().Sub(start)) },
+							Now: func() time.Duration { return max(0, clk.WallNow().Time().Sub(start)) },
 						},
 					},
 					Columnar:    columnar.Options{Cache: columnar.NewChunkCache(0), OnCorrupt: func(error) {}, OnFatalIO: func(error) {}, Files: pool.Files()},
@@ -221,7 +221,7 @@ func TestFrozenVirtualDoesNotSpinNearEraseDeadline(t *testing.T) {
 				Machine:      m,
 				CommittedLSN: func() logentry.LSN { return lsn },
 				Leading:      func() (shardcommit.Leader, error) { return &stubLeader{}, nil },
-				LeaderTime:   func() (time.Time, error) { return clk.Now(), nil },
+				LeaderTime:   func() (time.Time, error) { return clk.WallNow().Time(), nil },
 				HasLeader:    func() bool { return true },
 				WaitApplied:  func(context.Context) error { return nil },
 			}
@@ -235,9 +235,9 @@ func TestFrozenVirtualDoesNotSpinNearEraseDeadline(t *testing.T) {
 			var checkpoints atomic.Int64
 			r := New(Config{
 				Clock:         clk,
-				DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+				DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.WallNow().Time()) },
 				WaitFor: func(d ids.EpochMicros) time.Duration {
-					return waitUntilDate(d, ids.EpochMicrosOf(clk.Now()), sweepInterval)
+					return waitUntilDate(d, ids.EpochMicrosOf(clk.WallNow().Time()), sweepInterval)
 				},
 				Executor:         ex,
 				DataShards:       shards,

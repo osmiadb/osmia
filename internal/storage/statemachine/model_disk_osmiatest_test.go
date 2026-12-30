@@ -643,11 +643,11 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 		csfs := newCrossSectionFS(mem, umDir)
 
 		v := clock.NewVirtual(clock.Real{})
-		start := v.Freeze().Now
+		start := v.Freeze().Now.Time()
 		ex := backgroundtest.New(t, v)
 		tl := kv.LiveTimeline{
 			ID:  kv.TimelineID{1},
-			Now: func() time.Duration { return max(0, v.Now().Sub(start)) },
+			Now: func() time.Duration { return max(0, v.WallNow().Time().Sub(start)) },
 		}
 		m, err := statemachine.Open(csfs, umDir, statemachine.Options{
 			Tables:            kv.Options{Clock: v, Timeline: tl, Executor: ex},

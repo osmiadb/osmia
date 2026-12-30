@@ -151,7 +151,7 @@ func TestATermThatEndsBeforeItsApplyDoesNotStart(t *testing.T) {
 func TestATermRaisesTheSharedLeaderClock(t *testing.T) {
 	n, _ := openLead(t)
 	shared := n.termClock.Raise(opt.None[ids.Stamp]())
-	floor := n.o.Clock.Now().Add(time.Hour)
+	floor := n.o.Clock.WallNow().Time().Add(time.Hour)
 	before := shared.NewV7()
 	if got := n.termClock.Raise(opt.Some(ids.StampOf(floor))); got != shared {
 		t.Fatal("a term with a later floor replaced the LeaderClock of the node")

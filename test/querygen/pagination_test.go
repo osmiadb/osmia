@@ -54,7 +54,7 @@ func mintTestAdminPrincipal(t *testing.T, n *node.Node, p *queryprocessor.Proces
 	if !ok {
 		t.Fatal("meta auth snapshot was not published after CREATE TOKEN")
 	}
-	now := clock.Real{}.Now()
+	now := clock.Real{}.WallNow()
 	pr, af := auth.AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(raw), now, snap, nil)
 	if af != nil {
 		t.Fatal(af)
@@ -2335,7 +2335,7 @@ func TestCompletedEventsPaginationProperty(t *testing.T) {
 					if _, err := clk.Advance(time.Millisecond); err != nil {
 						t.Fatal(err)
 					}
-					if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
+					if err := n.AdvanceTransitions(t.Context(), clk.WallNow().Time()); err != nil {
 						t.Fatal(err)
 					}
 					bg.RunUntilQuiet()

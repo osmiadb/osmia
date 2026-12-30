@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
@@ -89,11 +90,11 @@ func (e *Engine) upkeepStep(ctx context.Context) (background.Next, error) {
 	if up.retired || e.upkeepWakes.Load() != up.seen {
 		return background.Next{More: true}, nil
 	}
-	now := e.clock.Now()
+	now := e.clock.WallNow()
 	if up.retry {
 		wait := RetryMax
 		if !up.due.IsZero() {
-			if rem := up.due.Sub(now); rem > 0 && rem < wait {
+			if rem := dateWait(now, clock.WallOf(up.due), wait); rem > 0 && rem < wait {
 				wait = rem
 			}
 		}
@@ -103,12 +104,26 @@ func (e *Engine) upkeepStep(ctx context.Context) (background.Next, error) {
 		testport.Scene(sceneOutboxUpkeepQuiet)
 		return background.Next{}, nil
 	}
-	rem := up.due.Sub(now)
+	rem := dateWait(now, clock.WallOf(up.due), maxDateWait)
 	if rem <= 0 {
 		return background.Next{More: true}, nil
 	}
 	testport.Scene(sceneOutboxUpkeepQuiet)
-	return background.Next{After: min(rem, maxDateWait)}, nil
+	return background.Next{After: rem}, nil
+}
+
+func dateWait(now, due clock.Wall, limit time.Duration) time.Duration {
+	if !now.Before(due) {
+		return 0
+	}
+	diff := due.EpochMicros().DelaySince(now.EpochMicros())
+	if diff == 0 {
+		return time.Microsecond
+	}
+	if d, ok := diff.Duration(); ok && d < limit {
+		return d
+	}
+	return limit
 }
 
 // upkeepOn retires the records of the next key of events to retire of s after

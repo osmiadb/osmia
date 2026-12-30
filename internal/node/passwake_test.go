@@ -30,7 +30,7 @@ import (
 // never fire.
 type standingClock struct{ at time.Time }
 
-func (c standingClock) Now() time.Time      { return c.at }
+func (c standingClock) WallNow() clock.Wall { return clock.WallOf(c.at) }
 func (c standingClock) MonoNow() clock.Mono { return clock.MonoFromElapsed(0) }
 
 func (standingClock) NewTimer(time.Duration) clock.Timer { return standingTimer{} }

@@ -212,7 +212,7 @@ func TestJobRetention128MiBBulkEvictsOldestFirst(t *testing.T) {
 		// with monotonically increasing FinishedAt so oldest records evict first.
 		const numRecords = 140
 		bigStmt := strings.Repeat("a", 1<<20)
-		baseAt := v.Now().Add(-time.Hour)
+		baseAt := v.WallNow().Time().Add(-time.Hour)
 		jobIDs := make([]ids.JobID, numRecords)
 		marshal := proto.MarshalOptions{Deterministic: true}
 		for i := range numRecords {
@@ -325,7 +325,7 @@ func TestJobRetention128MiB0x28AndGlobal0x06WithStmtCleanup(t *testing.T) {
 		// with ~1 MiB 0x2b(0x03) statement payloads (> 128 MiB DefaultRetentionMaxBytes).
 		const numRecords = 140
 		bigStmt := strings.Repeat("s", 1<<20)
-		baseAt := v.Now().Add(-time.Hour)
+		baseAt := v.WallNow().Time().Add(-time.Hour)
 		kt := keyspace.ForTenant(9, "acme")
 		noTn := keyspace.NoTenant()
 		type seededJob struct {

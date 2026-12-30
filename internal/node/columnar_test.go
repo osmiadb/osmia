@@ -1232,7 +1232,9 @@ type wallOffsetClock struct {
 	wall atomic.Int64
 }
 
-func (c *wallOffsetClock) Now() time.Time      { return c.base.Now().Add(time.Duration(c.wall.Load())) }
+func (c *wallOffsetClock) WallNow() clock.Wall {
+	return c.base.WallNow().Add(time.Duration(c.wall.Load()))
+}
 func (c *wallOffsetClock) MonoNow() clock.Mono { return c.base.MonoNow() }
 
 func TestColumnarDeletedDataAgeIgnoresWallClockCorrection(t *testing.T) {

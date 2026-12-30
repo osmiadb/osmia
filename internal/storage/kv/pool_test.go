@@ -341,9 +341,9 @@ func TestPoolBackgroundPacingAcrossTenStoresInSynctest(t *testing.T) {
 		// An urgent Flush on a paced store must not wait for the shared background pacer.
 		// A Flush that waited for a timer would take time of the bubble.
 		writeKeys(t, urgentStore, 2000, 1)
-		at := clock.Real{}.Now()
+		at := clock.Real{}.WallNow().Time()
 		flush(t, urgentStore)
-		if d := (clock.Real{}).Now().Sub(at); d != 0 {
+		if d := (clock.Real{}).WallNow().Time().Sub(at); d != 0 {
 			t.Fatalf("urgent Flush during shared pool pace waited %s, want 0", d)
 		}
 

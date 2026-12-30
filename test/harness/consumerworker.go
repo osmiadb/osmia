@@ -435,7 +435,7 @@ func (c *consumeConn) close() ([]*osmiav1.DeliveredMessage, error) {
 type keptDelivery struct {
 	msg      *osmiav1.DeliveredMessage
 	conn     int
-	deadline time.Time
+	deadline clock.Mono
 	late     bool
 }
 
@@ -540,7 +540,7 @@ func runConsumerWorker(ctx context.Context, addr string, auth authIdentity, layo
 	reopens := 0
 	// jumped is when the worker moved the clock forward, and redelivered
 	// says that a delivery came again after it.
-	var jumped time.Time
+	var jumped clock.Mono
 	redelivered := false
 	for cw.taken < consumerMaxDeliveries {
 		msg, ok, ended := cw.conn.take()
@@ -575,7 +575,7 @@ func runConsumerWorker(ctx context.Context, addr string, auth authIdentity, layo
 		if err := cw.settleDue(ctx); err != nil {
 			return errors.Join(err, cw.closeConn())
 		}
-		now := clock.Real{}.Now()
+		now := clock.Real{}.MonoNow()
 		switch {
 		case !stop.Load():
 		case !jumped.IsZero():
@@ -593,11 +593,11 @@ func runConsumerWorker(ctx context.Context, addr string, auth authIdentity, layo
 			if err := cw.wake(ctx); err != nil {
 				return errors.Join(err, cw.closeConn())
 			}
-			jumped, quiet = clock.Real{}.Now(), 0
+			jumped, quiet = clock.Real{}.MonoNow(), 0
 			continue
 		}
 		quiet += consumerPoll
-		<-clock.NewTimer(clock.Real{}, consumerPoll).C()
+		<-clock.NewElapsedTimer(consumerPoll).C()
 	}
 	return cw.end(ctx)
 }
@@ -695,7 +695,7 @@ func (deliveryWaitPassed) isDeliveryWait()  {}
 
 // awaitDelivery waits up to wait for the next delivery of the stream of cw.
 func (cw *consumerWorker) awaitDelivery(wait time.Duration) deliveryWait {
-	deadline := clock.Real{}.Now().Add(wait)
+	deadline := clock.Real{}.MonoNow().Add(wait)
 	for {
 		msg, ok, ended := cw.conn.take()
 		switch {
@@ -703,17 +703,17 @@ func (cw *consumerWorker) awaitDelivery(wait time.Duration) deliveryWait {
 			return deliveryCame{msg: msg}
 		case ended:
 			return deliveryStreamEnded{}
-		case clock.Real{}.Now().After(deadline):
+		case !(clock.Real{}).MonoNow().Before(deadline):
 			return deliveryWaitPassed{}
 		}
-		<-clock.NewTimer(clock.Real{}, consumerPoll).C()
+		<-clock.NewElapsedTimer(consumerPoll).C()
 	}
 }
 
 // awaitSubscribed waits up to wait for SubscribeResult on the stream of cw.
 // It returns nil once onSub has returned and SubscribeResult is recorded.
 func (cw *consumerWorker) awaitSubscribed(ctx context.Context, wait time.Duration) error {
-	deadline := clock.Real{}.Now().Add(wait)
+	deadline := clock.Real{}.MonoNow().Add(wait)
 	for {
 		subscribed, ended := cw.conn.subscribeState()
 		switch {
@@ -726,17 +726,17 @@ func (cw *consumerWorker) awaitSubscribed(ctx context.Context, wait time.Duratio
 			return fmt.Errorf("consume on %s ended before SubscribeResult", cw.consumer)
 		case ctx.Err() != nil:
 			return ctx.Err()
-		case clock.Real{}.Now().After(deadline):
+		case !(clock.Real{}).MonoNow().Before(deadline):
 			return fmt.Errorf("consume on %s timed out waiting for SubscribeResult", cw.consumer)
 		}
-		<-clock.NewTimer(clock.Real{}, consumerPoll).C()
+		<-clock.NewElapsedTimer(consumerPoll).C()
 	}
 }
 
 // deadlineOf returns when the ack_wait of the delivery msg passes on the
 // clock of the worker.
-func deadlineOf(msg *osmiav1.DeliveredMessage) time.Time {
-	return clock.Real{}.Now().Add(msg.GetAckWait().AsDuration())
+func deadlineOf(msg *osmiav1.DeliveredMessage) clock.Mono {
+	return clock.Real{}.MonoNow().Add(msg.GetAckWait().AsDuration())
 }
 
 // deliveredValue returns the value of the column name of the delivery msg,
@@ -1113,7 +1113,7 @@ func (cw *consumerWorker) probeTake(ctx context.Context, tn, action string) (boo
 // the worker, and extends each with Extend: the first twice, which
 // succeeds, and the second once, which fails with RECEIPT_INVALID.
 func (cw *consumerWorker) probeExtend(ctx context.Context, tn string) (bool, error) {
-	at := clock.Real{}.Now().Add(24 * time.Hour)
+	at := clock.Real{}.WallNow().Time().Add(24 * time.Hour)
 	for _, vis := range []struct {
 		clause string
 		param  history.Value

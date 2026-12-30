@@ -210,7 +210,7 @@ func TestPlanGivesTheUrgentStepsAndTheTimeOfTheNextRewrite(t *testing.T) {
 	mustSteps(t, e)
 	oldDeadline := t0.Add(f.OldVersionRewriteStartAge)
 	mustWrite(t, e, "r2", delRange("b", "bb"))
-	deleted := t0.Add(c.Now().Sub(Start))
+	deleted := t0.Add(c.WallNow().Time().Sub(Start))
 	plan("with a range deletion in the active memtable", Plan{Rewrite: oldDeadline})
 	// The flush stamps the narrowed file with the time of the Write, not of
 	// the flush.

@@ -149,18 +149,18 @@ func statsPeriodOf(t time.Time) ids.StatsPeriodStart {
 	return ids.StatsPeriodStartOf(ids.EpochMicrosOf(t))
 }
 
-func (s stmtStats) startTime() time.Time {
+func (s stmtStats) startTime() clock.Mono {
 	if s.rec == nil || s.wall == nil {
-		return time.Time{}
+		return clock.Mono{}
 	}
-	return s.wall.Now()
+	return s.wall.MonoNow()
 }
 
-func (s stmtStats) elapsedSince(start time.Time) time.Duration {
+func (s stmtStats) elapsedSince(start clock.Mono) time.Duration {
 	if s.rec == nil || s.wall == nil || start.IsZero() {
 		return 0
 	}
-	return max(0, s.wall.Now().Sub(start))
+	return max(0, s.wall.MonoNow().Sub(start))
 }
 
 func (s stmtStats) recordTenantQuery(origin SnapshotOrigin, tn tenant.Key, snapTaken time.Time, elapsed time.Duration, st *account.Statement) {
@@ -473,7 +473,7 @@ func (s stmtStats) build(req *account.Request, parsed *syntax.Parsed, err error,
 	if s.now != nil {
 		now = s.now()
 	} else if s.wall != nil {
-		now = s.wall.Now()
+		now = s.wall.WallNow().Time()
 	}
 	return opt.Some(StatementSample{
 		PeriodStart:          statsPeriodOf(now),

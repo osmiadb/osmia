@@ -589,7 +589,7 @@ func TestAWalkingSchedulerWaitsForTheStateMachineToApplyWrites(t *testing.T) {
 		Journal: j, Clock: clk, ReadChunk: readPoint, ReadState: lazyState(applyTo, kv),
 		Consumers:             consumersOf(func(context.Context, logentry.LSN) (ConsumerSet, error) { return e.set, nil }),
 		MaxConsumerSchedBytes: 4096,
-		DeletableUpTo:         func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+		DeletableUpTo:         func() ids.EpochMicros { return ids.EpochMicrosOf(clk.WallNow().Time()) },
 	})
 	var ops []commitrequest.StreamOp
 	for i := range 150 {
@@ -659,7 +659,7 @@ func TestAWalkingSchedulerWaitsForTheStateMachineToApplyWrites(t *testing.T) {
 		},
 		ReadState:     lazyState(applyTo2, kv2),
 		Consumers:     consumersOf(func(context.Context, logentry.LSN) (ConsumerSet, error) { return e2.set, nil }),
-		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.WallNow().Time()) },
 	})
 	for i := range 5 {
 		e2.mustCommit(t, e2.event(1, fmt.Sprintf("early-%d", i), ""))

@@ -435,13 +435,16 @@ type stepClock struct {
 	elapsed time.Duration
 }
 
-func (c *stepClock) Now() time.Time {
+func (c *stepClock) WallNow() clock.Wall {
 	t := c.now
 	c.now = c.now.Add(c.step)
-	c.elapsed += c.step
-	return t
+	return clock.WallOf(t)
 }
 
-func (c *stepClock) MonoNow() clock.Mono { return clock.MonoFromElapsed(c.elapsed) }
+func (c *stepClock) MonoNow() clock.Mono {
+	d := c.elapsed
+	c.elapsed += c.step
+	return clock.MonoFromElapsed(d)
+}
 
-func (c *stepClock) Since(t time.Time) time.Duration { return c.Now().Sub(t) }
+func (c *stepClock) Since(t time.Time) time.Duration { return c.WallNow().Time().Sub(t) }

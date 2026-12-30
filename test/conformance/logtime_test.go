@@ -11,11 +11,11 @@ func TestLogTimeStaysTheOSClockAfterTheVirtualClockMoves(t *testing.T) {
 	parallel(t)
 	s := startServer(t)
 	advance(t, newClient(t, s, entryGRPC), 24*time.Hour)
-	before := osClock.Now()
+	before := osClock.WallNow().Time()
 	if code := s.stop(t); code != 0 {
 		t.Fatalf("osmia exited with %d after SIGTERM, want 0", code)
 	}
-	after := osClock.Now()
+	after := osClock.WallNow().Time()
 	var stopped []outputLine
 	for _, l := range s.p.logLines() {
 		if e := l.fields["event"]; e == "server_stopping" || e == "server_stopped" {

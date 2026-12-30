@@ -29,7 +29,7 @@ func TestTrackerPersistencePruningAndCadence(t *testing.T) {
 		t.Fatal(err)
 	}
 	clk := clock.NewVirtual(clock.Real{})
-	start := clk.Now().UTC().Truncate(time.Microsecond)
+	start := clk.WallNow().Time().UTC().Truncate(time.Microsecond)
 	ex := background.New(background.Options{Clock: clk, Stepped: true})
 
 	tr, err := Open(fsys, dir, false)
@@ -109,7 +109,7 @@ func TestTrackerPruneMonotonicCatalogVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	clk := clock.NewVirtual(clock.Real{})
-	usedAt := clk.Now().UTC().Truncate(time.Microsecond)
+	usedAt := clk.WallNow().Time().UTC().Truncate(time.Microsecond)
 
 	tr, err := Open(fsys, dir, false)
 	if err != nil {
@@ -231,7 +231,7 @@ func TestTrackerFlushWakePreventsLostSchedule(t *testing.T) {
 				t.Fatal(err)
 			}
 			clk := clock.NewVirtual(clock.Real{})
-			start := clk.Now().UTC().Truncate(time.Microsecond)
+			start := clk.WallNow().Time().UTC().Truncate(time.Microsecond)
 			ex := background.New(background.Options{Clock: clk, Stepped: true})
 
 			tr, err := Open(fsys, dir, false)
@@ -250,7 +250,7 @@ func TestTrackerFlushWakePreventsLostSchedule(t *testing.T) {
 			tr.afterFlushUnlock = func() {
 				fired = true
 				tr.afterFlushUnlock = nil
-				mutatedAt = clk.Now().UTC().Truncate(time.Microsecond)
+				mutatedAt = clk.WallNow().Time().UTC().Truncate(time.Microsecond)
 				tc.mutate(tr, mutatedAt)
 			}
 
@@ -335,7 +335,7 @@ func TestOpenReturnsDataCorruptedAndFlushReturnsWriteFailed(t *testing.T) {
 			return base.Create(name)
 		},
 	}
-	start := clk.Now().UTC().Truncate(time.Microsecond)
+	start := clk.WallNow().Time().UTC().Truncate(time.Microsecond)
 	ex := background.New(background.Options{Clock: clk, Stepped: true})
 	tr, err := Open(hooked, dir, false)
 	if err != nil {
@@ -446,8 +446,8 @@ type wallJumpClock struct {
 	wallOffset atomic.Int64
 }
 
-func (c *wallJumpClock) Now() time.Time {
-	return c.Virtual.Now().Add(time.Duration(c.wallOffset.Load()))
+func (c *wallJumpClock) WallNow() clock.Wall {
+	return c.Virtual.WallNow().Add(time.Duration(c.wallOffset.Load()))
 }
 
 func TestPeriodicFlushIgnoresBackwardWallJump(t *testing.T) {
@@ -476,7 +476,7 @@ func TestPeriodicFlushIgnoresBackwardWallJump(t *testing.T) {
 		}
 	})
 
-	start := v.Now().UTC().Truncate(time.Microsecond)
+	start := v.WallNow().Time().UTC().Truncate(time.Microsecond)
 	tr.RecordTokenUse(1, start)
 	ex.RunUntilQuiet()
 	clk.wallOffset.Store(-int64(time.Hour))
@@ -526,7 +526,7 @@ func TestPreStartFlushDoesNotSetStaleNextFlush(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t0 := clk.Now().UTC().Truncate(time.Microsecond)
+	t0 := clk.WallNow().Time().UTC().Truncate(time.Microsecond)
 	tr.RecordTokenUse(1, t0)
 	if err := tr.Flush(); err != nil {
 		t.Fatal(err)
@@ -621,7 +621,7 @@ func TestStartDuringPreStartFlushWaitsFlushInterval(t *testing.T) {
 		}
 	})
 
-	usedAt := clk.Now().UTC().Truncate(time.Microsecond)
+	usedAt := clk.WallNow().Time().UTC().Truncate(time.Microsecond)
 	tr.RecordTokenUse(1, usedAt)
 	if err := tr.Flush(); err != nil {
 		t.Fatal(err)

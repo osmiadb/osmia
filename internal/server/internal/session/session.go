@@ -73,7 +73,7 @@ type entry struct {
 	id        streamID
 	kind      StreamKind
 	principal authz.Principal
-	expiresAt opt.Val[time.Time]
+	expiresAt opt.Val[clock.Wall]
 	evict     func(error)
 	recheck   func(auth.LivePrincipal) error
 	heapIdx   int
@@ -135,19 +135,25 @@ func (r *Registry) SeedSnapshot(snap authz.Snapshot) {
 
 // expiryWait returns the next wait until nextAt relative to now on W, capped
 // at maxExpiryWait so a forward jump of W re-checks within a minute.
-func expiryWait(now, nextAt time.Time) background.Next {
-	rem := nextAt.Sub(now)
-	if rem <= 0 {
+func expiryWait(now, nextAt clock.Wall) background.Next {
+	if !now.Before(nextAt) {
 		return background.Next{More: true}
 	}
-	return background.Next{After: min(rem, maxExpiryWait)}
+	diff := nextAt.EpochMicros().DelaySince(now.EpochMicros())
+	if diff == 0 {
+		return background.Next{After: time.Microsecond}
+	}
+	if d, ok := diff.Duration(); ok && d < maxExpiryWait {
+		return background.Next{After: d}
+	}
+	return background.Next{After: maxExpiryWait}
 }
 
 // Start registers the expiry maintenance task on ex.
 func (r *Registry) Start(ex *background.Executor, stopOnFailure func(error)) {
 	r.mu.Lock()
 	task := ex.Register(expiryTaskName, background.Maintenance, func(context.Context) (background.Next, error) {
-		now := r.clk.Now()
+		now := r.clk.WallNow()
 		if nextAt, ok := r.ExpireAt(now).Get(); ok {
 			return expiryWait(now, nextAt), nil
 		}
@@ -176,7 +182,7 @@ func (r *Registry) Close() error {
 // RegisterStream re-verifies p against latestSnap at now under mu, executes
 // recheck (if non-nil) against the verified LivePrincipal, and registers the
 // stream before releasing mu. Call unregister when the stream exits.
-func (r *Registry) RegisterStream(kind StreamKind, p authz.Principal, now time.Time, evict func(error), recheck func(auth.LivePrincipal) error) (unregister func(), err error) {
+func (r *Registry) RegisterStream(kind StreamKind, p authz.Principal, now clock.Wall, evict func(error), recheck func(auth.LivePrincipal) error) (unregister func(), err error) {
 	if kind != StreamTransaction && kind != StreamConsume && kind != StreamClone && kind != StreamWatch {
 		return nil, dberr.Internal(errors.New("registered stream has an unknown stream kind"))
 	}
@@ -223,7 +229,7 @@ func (r *Registry) RegisterStream(kind StreamKind, p authz.Principal, now time.T
 	var wakeTask *background.Task
 	if t, ok := exp.Get(); ok {
 		prevTop, hadPrev := r.expiries.Peek()
-		e.expiresAt = opt.Some(t)
+		e.expiresAt = opt.Some(clock.WallOf(t))
 		r.expiries.Push(e)
 		if !hadPrev || entryBefore(e, prevTop) {
 			wakeTask = r.task
@@ -238,7 +244,7 @@ func (r *Registry) RegisterStream(kind StreamKind, p authz.Principal, now time.T
 
 // OnCatalogApplied updates latestSnap and evicts any registered stream whose
 // credential is no longer valid or fails its recheck callback at now.
-func (r *Registry) OnCatalogApplied(snap authz.Snapshot, ver ids.CatalogVersion, now time.Time) {
+func (r *Registry) OnCatalogApplied(snap authz.Snapshot, ver ids.CatalogVersion, now clock.Wall) {
 	if r.beforeApplyLock != nil {
 		r.beforeApplyLock(ver)
 	}
@@ -281,7 +287,7 @@ func (r *Registry) OnCatalogApplied(snap authz.Snapshot, ver ids.CatalogVersion,
 
 // ExpireAt evicts every registered stream whose expiration timestamp is at or
 // before now and returns the next upcoming expiration timestamp if any.
-func (r *Registry) ExpireAt(now time.Time) opt.Val[time.Time] {
+func (r *Registry) ExpireAt(now clock.Wall) opt.Val[clock.Wall] {
 	var toEvict []eviction
 	expErr := dberr.New(reasons.Unauthenticated, "authentication failed")
 	r.mu.Lock()
@@ -303,7 +309,7 @@ func (r *Registry) ExpireAt(now time.Time) opt.Val[time.Time] {
 		}
 		toEvict = append(toEvict, eviction{fn: top.evict, err: evictErr, scene: opt.Some(testport.AuthStreamEvictedOnExpiry)})
 	}
-	nextAt := opt.None[time.Time]()
+	nextAt := opt.None[clock.Wall]()
 	if top, ok := r.expiries.Peek(); ok {
 		nextAt = top.expiresAt
 	}

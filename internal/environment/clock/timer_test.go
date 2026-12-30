@@ -47,7 +47,7 @@ func firedAt(t *testing.T, tm clock.Timer) time.Time {
 // and fires with the time at which the duration passed.
 func TestATimerOfTheOperatingSystemFiresWhenItsDurationPassed(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		start := clock.Real{}.Now()
+		start := clock.Real{}.WallNow().Time()
 		tm := clock.NewTimer(clock.Real{}, time.Minute)
 		sleep(t, time.Minute-time.Nanosecond)
 		if fired(tm) {

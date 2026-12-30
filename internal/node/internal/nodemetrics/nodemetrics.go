@@ -320,7 +320,7 @@ type Config struct {
 	RouterEpoch     func() ids.ShardMapEpoch
 	LagVersions     func(localVer, metaVer logentry.LSN) uint64
 	ConsumerWorkers func(id catalog.ObjectID) uint64
-	ScheduleOverdue func(d *catalog.Schedule, name dberr.Ident, v *statemachine.View, now time.Time) (time.Duration, error)
+	ScheduleOverdue func(d *catalog.Schedule, name dberr.Ident, v *statemachine.View, now ids.EpochMicros) (time.Duration, error)
 	Backup          func() metrics.Backup
 }
 
@@ -338,7 +338,7 @@ type Collector struct {
 	routerEpoch     func() ids.ShardMapEpoch
 	lagVersions     func(localVer, metaVer logentry.LSN) uint64
 	consumerWorkers func(id catalog.ObjectID) uint64
-	scheduleOverdue func(d *catalog.Schedule, name dberr.Ident, v *statemachine.View, now time.Time) (time.Duration, error)
+	scheduleOverdue func(d *catalog.Schedule, name dberr.Ident, v *statemachine.View, now ids.EpochMicros) (time.Duration, error)
 	backup          func() metrics.Backup
 }
 
@@ -605,7 +605,7 @@ func (c *Collector) Outbox() (metrics.Outbox, error) {
 	if err != nil {
 		return metrics.Outbox{}, err
 	}
-	now := c.clock.Now()
+	now := c.clock.WallNow().EpochMicros()
 	out := metrics.Outbox{Paused: control.OutboxPaused, Shards: make([]metrics.OutboxShard, len(c.dataShards))}
 	for i, sh := range c.dataShards {
 		v, err := sh.Machine.Views().View()
@@ -624,7 +624,7 @@ func (c *Collector) Outbox() (metrics.Outbox, error) {
 	return out, nil
 }
 
-func outboxPending(v *statemachine.View, now time.Time) (metrics.OutboxShard, error) {
+func outboxPending(v *statemachine.View, now ids.EpochMicros) (metrics.OutboxShard, error) {
 	raw, found, err := v.Get(outboxkey.OutboxShardStatsKey())
 	if err != nil || !found {
 		return metrics.OutboxShard{}, err
@@ -656,10 +656,14 @@ func outboxPending(v *statemachine.View, now time.Time) (metrics.OutboxShard, er
 	if err != nil {
 		return metrics.OutboxShard{}, err
 	}
+	age, ok := now.DelaySince(oldestDate).Duration()
+	if !ok {
+		age = time.Duration(math.MaxInt64)
+	}
 	return metrics.OutboxShard{
 		PendingEvents: stats.Count,
 		PendingBytes:  stats.Bytes,
-		OldestAge:     max(0, now.Sub(oldestDate.Time())),
+		OldestAge:     age,
 	}, nil
 }
 
@@ -735,7 +739,7 @@ func (c *Collector) Schedules() ([]metrics.Schedule, error) {
 	if err != nil {
 		return nil, err
 	}
-	now := c.clock.Now()
+	now := c.clock.WallNow().EpochMicros()
 	out := make([]metrics.Schedule, 0, len(defs))
 	for _, d := range defs {
 		ov, err := c.scheduleOverdue(d.Def, d.NameIdent, v, now)
@@ -828,10 +832,14 @@ func (c *Collector) Deliveries() ([]metrics.Delivery, error) {
 			return nil, err
 		}
 	}
-	now := c.clock.Now()
+	now := c.clock.WallNow().EpochMicros()
 	for i := range out {
 		if oldest[i] != math.MaxInt64 {
-			out[i].OldestPendingAge = opt.Some(max(0, now.Sub(oldest[i].Time())))
+			age, ok := now.DelaySince(oldest[i]).Duration()
+			if !ok {
+				age = time.Duration(math.MaxInt64)
+			}
+			out[i].OldestPendingAge = opt.Some(age)
 		}
 	}
 	return out, nil

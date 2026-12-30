@@ -514,8 +514,8 @@ func mapsEqual(a, b map[string]float64) bool {
 func (d *fenceDrive) take(want func(got []*osmiav1.DeliveredMessage) bool) []*osmiav1.DeliveredMessage {
 	var got []*osmiav1.DeliveredMessage
 	rc := clock.Real{}
-	deadline := rc.Now().Add(fenceTakeWait)
-	for !want(got) && rc.Now().Before(deadline) {
+	deadline := rc.MonoNow().Add(fenceTakeWait)
+	for !want(got) && rc.MonoNow().Before(deadline) {
 		msg, ok, ended := d.cw.conn.take()
 		switch {
 		case ok:
@@ -525,7 +525,7 @@ func (d *fenceDrive) take(want func(got []*osmiav1.DeliveredMessage) bool) []*os
 		case ended:
 			return got
 		default:
-			<-clock.NewTimer(clock.Real{}, consumerPoll).C()
+			<-clock.NewElapsedTimer(consumerPoll).C()
 		}
 	}
 	return got

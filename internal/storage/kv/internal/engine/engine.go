@@ -112,6 +112,7 @@ type Engine struct {
 	fixed       base.Fixed
 	group       base.GroupFunc
 	clock       clock.Clock
+	monoOrigin  clock.Mono
 	timeline    TimelineMode
 	acquireStep func(wait bool, brokenCtx context.Context) func()
 	releaseStep func()
@@ -182,11 +183,17 @@ func Open(o Options) (*Engine, error) {
 		return nil, err
 	}
 	brokenCtx, cancelBroken := context.WithCancel(context.Background())
+	_, isLive := o.Timeline.(LiveTimeline)
+	var monoOrigin clock.Mono
+	if !isLive {
+		monoOrigin = o.Clock.MonoNow()
+	}
 	e := &Engine{
 		path:         o.Dir,
 		fixed:        o.Fixed,
 		group:        o.Group,
 		clock:        o.Clock,
+		monoOrigin:   monoOrigin,
 		timeline:     o.Timeline,
 		acquireStep:  o.AcquireStep,
 		releaseStep:  o.ReleaseStep,
@@ -699,12 +706,18 @@ func (e *Engine) flushAll() error {
 	}
 }
 
-// tick reads the clock (or LiveTimeline.Now on the uptime timeline) and
-// returns the time of the engine: the later of the current reading and the
-// newest time that the engine saw. The time of the engine never goes back.
-func (e *Engine) tick() time.Time {
+// Now returns the current timeline reading without advancing the engine's
+// recorded newest time: base.UptimeOrigin() plus elapsed LiveTimeline.Now in
+// LiveTimeline mode, or elapsed MonoNow since Open otherwise.
+func (e *Engine) Now() time.Time {
 	if live, ok := e.timeline.(LiveTimeline); ok {
-		return e.versions.tick(base.UptimeOrigin().Add(max(0, live.Now())))
+		return base.UptimeOrigin().Add(max(0, live.Now()))
 	}
-	return e.versions.tick(e.clock.Now().Round(0))
+	return base.UptimeOrigin().Add(max(0, e.clock.MonoNow().Sub(e.monoOrigin)))
+}
+
+// tick returns the time of the engine: the later of Now and the newest time
+// that the engine saw. The time of the engine never goes back.
+func (e *Engine) tick() time.Time {
+	return e.versions.tick(e.Now())
 }

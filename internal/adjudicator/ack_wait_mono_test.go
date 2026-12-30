@@ -26,13 +26,13 @@ type dualClock struct {
 	onWall func() time.Duration // optional per-Now wall adjustment
 }
 
-func (c *dualClock) Now() time.Time {
+func (c *dualClock) WallNow() clock.Wall {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.onWall != nil {
 		c.wall = c.wall.Add(c.onWall())
 	}
-	return c.wall
+	return clock.WallOf(c.wall)
 }
 
 func (c *dualClock) MonoNow() clock.Mono {
@@ -81,7 +81,7 @@ func newDualConsumerEnv(set *testSet, wall time.Time, mono time.Duration) *dualC
 			},
 			NextDue: func(commitrequest.NextDue) {},
 		}),
-		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(dclk.Now()) },
+		DeletableUpTo: func() ids.EpochMicros { return dclk.WallNow().EpochMicros() },
 	})
 	ce := &consumerEnv{
 		streamEnv: &streamEnv{a: a, j: j, cs: cs, clk: &streamClock{now: wall}},
@@ -110,7 +110,7 @@ func (e *dualConsumerEnv) restart(set *testSet, wall time.Time, mono time.Durati
 			},
 			NextDue: func(commitrequest.NextDue) {},
 		}),
-		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(dclk.Now()) },
+		DeletableUpTo: func() ids.EpochMicros { return dclk.WallNow().EpochMicros() },
 	})
 }
 

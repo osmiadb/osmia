@@ -957,7 +957,7 @@ func (c *serverClock) at(events int) {
 		c.jumps = c.jumps[1:]
 		base := c.now
 		if base.IsZero() {
-			base = clock.Real{}.Now()
+			base = clock.Real{}.WallNow().Time()
 		}
 		if base.After(c.high) {
 			c.high = base
@@ -991,7 +991,7 @@ func (c *serverClock) forward(d time.Duration) {
 	}
 	base := c.high
 	if c.now.IsZero() {
-		base = clock.Real{}.Now()
+		base = clock.Real{}.WallNow().Time()
 	}
 	res, err := c.setClock(base.Add(d))
 	if err != nil {

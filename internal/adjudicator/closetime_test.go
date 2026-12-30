@@ -23,10 +23,10 @@ type adjustableClock struct {
 	now time.Time
 }
 
-func (c *adjustableClock) Now() time.Time {
+func (c *adjustableClock) WallNow() clock.Wall {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.now
+	return clock.WallOf(c.now)
 }
 
 func (c *adjustableClock) MonoNow() clock.Mono {
@@ -136,7 +136,7 @@ func TestCloseTimeWaitsForInFlightDecideAndWALCommit(t *testing.T) {
 		j := newCloseTimeJournal()
 		j.holdWait = true
 		clk := &adjustableClock{now: t0}
-		a := Start(Config{Journal: j, Clock: clk, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) }})
+		a := Start(Config{Journal: j, Clock: clk, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.WallNow().Time()) }})
 		enteredFill := make(chan struct{})
 		releaseFill := make(chan struct{})
 		a.beforeFill = func() {
@@ -232,7 +232,7 @@ func TestCloseTimeAtStopWaitsForTheJournalAfterStopWaiting(t *testing.T) {
 		j := newCloseTimeJournal()
 		j.holdWait = true
 		clk := &adjustableClock{now: t0}
-		a := Start(Config{Journal: j, Clock: clk, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) }})
+		a := Start(Config{Journal: j, Clock: clk, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.WallNow().Time()) }})
 		a.StopWaiting()
 		ans, err := a.Commit(t.Context(), write(0, "a"))
 		if err != nil || ans.Kind != commitrequest.Unknown {
@@ -271,7 +271,7 @@ func TestMarkCommitPosAndFinalizedAfterPromoteDueAndDataShardStamping(t *testing
 		CatalogVersion:  11,
 		ExternalCatalog: true,
 		ShardMapEpoch:   func() ids.ShardMapEpoch { return 7 },
-		DeletableUpTo:   func() ids.EpochMicros { return ids.EpochMicrosOf(e.clk.Now()) },
+		DeletableUpTo:   func() ids.EpochMicros { return ids.EpochMicrosOf(e.clk.WallNow().Time()) },
 	})
 	lim := commitrequest.StreamLimits{}
 	const sid logentry.StreamID = 42

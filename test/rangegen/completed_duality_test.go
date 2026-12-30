@@ -106,7 +106,7 @@ func TestCompletedEventsRangeDualityAndZeroOCCReads(t *testing.T) {
 		if _, err := clk.Advance(10 * time.Second); err != nil {
 			t.Fatal(err)
 		}
-		info := seedInfo{base: clk.Now().UTC()}
+		info := seedInfo{base: clk.WallNow().Time().UTC()}
 		tk := resolveTen(tenID)
 		for i := range 4 {
 			if emitSQL == "" {

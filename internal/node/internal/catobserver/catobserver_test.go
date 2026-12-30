@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/testkit/leakcheck"
@@ -15,9 +16,9 @@ import (
 
 func TestMain(m *testing.M) { os.Exit(leakcheck.Run(m)) }
 
-type funcObserver func(authz.Snapshot, ids.CatalogVersion, time.Time)
+type funcObserver func(authz.Snapshot, ids.CatalogVersion, clock.Wall)
 
-func (f funcObserver) OnCatalogApplied(snap authz.Snapshot, ver ids.CatalogVersion, now time.Time) {
+func (f funcObserver) OnCatalogApplied(snap authz.Snapshot, ver ids.CatalogVersion, now clock.Wall) {
 	f(snap, ver, now)
 }
 
@@ -51,16 +52,16 @@ func TestRegistryDeduplicatesAndAllowsReentrantNotify(t *testing.T) {
 	type event struct {
 		snap authz.Snapshot
 		ver  ids.CatalogVersion
-		now  time.Time
+		now  clock.Wall
 	}
 	var seen []event
 	r.Register(nil)
-	r.Register(funcObserver(func(snap authz.Snapshot, ver ids.CatalogVersion, now time.Time) {
+	r.Register(funcObserver(func(snap authz.Snapshot, ver ids.CatalogVersion, now clock.Wall) {
 		seen = append(seen, event{snap: snap, ver: ver, now: now})
 		// Re-entrant call with the same version must not deadlock or duplicate.
 		r.Notify(snap, ver, now)
 	}))
-	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	t0 := clock.WallOf(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
 	t1 := t0.Add(time.Minute)
 	r.Notify(stubSnapshot{tag: 0}, 0, t0)
 	if len(seen) != 0 {
@@ -93,12 +94,12 @@ func TestRegistryConcurrentNotify(t *testing.T) {
 		mu   sync.Mutex
 		seen []ids.CatalogVersion
 	)
-	r.Register(funcObserver(func(_ authz.Snapshot, ver ids.CatalogVersion, _ time.Time) {
+	r.Register(funcObserver(func(_ authz.Snapshot, ver ids.CatalogVersion, _ clock.Wall) {
 		mu.Lock()
 		seen = append(seen, ver)
 		mu.Unlock()
 	}))
-	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	now := clock.WallOf(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
 	if err := testworkers.Start(8, func(i int) error {
 		version := ids.CatalogVersion(i + 1)
 		r.Notify(stubSnapshot{tag: version}, version, now)

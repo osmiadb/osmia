@@ -78,7 +78,7 @@ func TestTheBytesOfADeletedRowLeaveTheCommitLogWithinAnHour(t *testing.T) {
 				writes := 0
 				write := func(muts ...logentry.Mutation) {
 					writes++
-					stamp := ids.StampOf(vc.Now())
+					stamp := ids.StampOf(vc.WallNow().Time())
 					if last, ok := n.global.machine.LeaderTime().Get(); ok && stamp <= last {
 						stamp = last.Next()
 					}
@@ -119,12 +119,12 @@ func TestTheBytesOfADeletedRowLeaveTheCommitLogWithinAnHour(t *testing.T) {
 				row := []byte("THE-BYTES-OF-THE-DELETED-ROW")
 				write(logentry.TablePut{Key: []byte("row"), Value: row})
 				write(logentry.TableDelete{Key: []byte("row")})
-				deleted := vc.Now()
+				deleted := vc.WallNow().Time()
 				walDir := filepath.Join("data", WALDir)
 				if !walHolds(t, fsys, walDir, row) {
 					t.Fatal("the CommitLog does not hold the row after its delete")
 				}
-				age := func() time.Duration { return vc.Now().Sub(deleted) }
+				age := func() time.Duration { return vc.WallNow().Time().Sub(deleted) }
 				for age() <= time.Hour && walHolds(t, fsys, walDir, row) {
 					advance(10 * time.Second)
 					quiet()

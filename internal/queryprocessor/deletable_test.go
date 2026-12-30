@@ -14,7 +14,7 @@ import (
 
 func TestProcessorAgeDeletionAndIdempotencyUseDeletableUpTo(t *testing.T) {
 	clk := clock.NewVirtual(clock.Real{})
-	base := ids.EpochMicrosOf(clk.Now()).Time()
+	base := ids.EpochMicrosOf(clk.WallNow().Time()).Time()
 	cutoff := ids.EpochMicrosOf(base)
 
 	l := newEnv(t, true).start(t, clk)
@@ -125,7 +125,7 @@ func TestProcessorStartRequiresDeletableUpTo(t *testing.T) {
 // does, and not the time that bounds the deadlines.
 func TestTTLDeleteHookDefaultNowIsTheCurrentDate(t *testing.T) {
 	clk := clock.NewVirtual(clock.Real{})
-	base := ids.EpochMicrosOf(clk.Now()).Time()
+	base := ids.EpochMicrosOf(clk.WallNow().Time()).Time()
 	cutoff := ids.EpochMicrosOf(base)
 
 	l := newEnv(t, true).start(t, clk)

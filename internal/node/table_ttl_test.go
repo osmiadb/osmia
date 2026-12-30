@@ -47,7 +47,7 @@ func installSpyTableTTL(t *testing.T, n *Node) (listCalls, chunkCalls *atomic.In
 	n.tableTTL = r
 	tbl := queryprocessor.TTLTableTarget{TableID: 999, SchemaName: "public", TableName: "spy", HasRowTTL: true}
 	r.Start(tablettl.Config{
-		Now:                     n.o.Clock.Now,
+		Now:                     func() ids.EpochMicros { return n.o.Clock.WallNow().EpochMicros() },
 		WaitFor:                 n.uptime.WaitFor,
 		ShardLeading:            func(shardID ids.ShardID) bool { return true },
 		IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -63,7 +63,7 @@ func installSpyTableTTL(t *testing.T, n *Node) (listCalls, chunkCalls *atomic.In
 		IsTTLTenantFenced: func(context.Context, ids.ShardID, keyspace.Tenant) (bool, error) { return false, nil },
 		ExecuteTTLChunk: func(context.Context, ids.ShardID, queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
 			chunkCalls.Add(1)
-			return queryprocessor.TTLChunkCommitted{DeletableUpTo: n.o.Clock.Now(), ReachedEnd: true}, nil
+			return queryprocessor.TTLChunkCommitted{DeletableUpTo: n.o.Clock.WallNow().Time(), ReachedEnd: true}, nil
 		},
 		ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
 		ReportError:      func(context.Context, ids.ShardID, ids.ObjectID, error) {},
@@ -329,7 +329,7 @@ func TestSnapshotInstallWakesTableTTLAfterPublish(t *testing.T) {
 func TestTableTTLSharedDataSizeEndToEnd(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "data")
 	n, p := openRefNode(t, dir, 0)
-	base := clock.Real{}.Now().UTC().Truncate(time.Microsecond)
+	base := clock.Real{}.WallNow().Time().UTC().Truncate(time.Microsecond)
 	mustRun(t, p, tenant.Key{},
 		"CREATE TABLE shared_ttl (id INT64, exp TIMESTAMP, body STRING TTL (exp) SET '"+strings.Repeat("g", 2048)+"', PRIMARY KEY (id)) SHARED",
 		fmt.Sprintf("INSERT INTO shared_ttl (id, exp, body) VALUES (1, TIMESTAMP '%s', 'a')", base.Add(time.Hour).Format(time.RFC3339Nano)),
@@ -741,7 +741,7 @@ func TestTableTTLBufferFullSplitPreservesSkipAndOverdue(t *testing.T) {
 				}
 			}
 		}
-		wantOverdue := clk.Now().UTC().Truncate(time.Microsecond).Sub(older)
+		wantOverdue := clk.WallNow().Time().UTC().Truncate(time.Microsecond).Sub(older)
 		if gotCheckSkip != 1 || gotFullSkip < 1 {
 			t.Fatalf("skips: check_violation=%d buffer_full=%d (metrics=%+v logs=%q), want check_violation=1 buffer_full>=1", gotCheckSkip, gotFullSkip, n.tableTTL.Metrics(), logBuf.String())
 		}
@@ -777,7 +777,7 @@ func TestTableTTLBufferFullSplitPreservesFutureDeadlineOnACK(t *testing.T) {
 		}
 		pad700 := strings.Repeat("q", 700<<10)
 		pad400 := strings.Repeat("p", 400<<10)
-		due := clk.Now().UTC().Truncate(time.Microsecond).Add(10 * time.Second)
+		due := clk.WallNow().Time().UTC().Truncate(time.Microsecond).Add(10 * time.Second)
 		mustRun(t, p, tenant.Key{},
 			"CREATE QUEUE jobs (id INT64, pad STRING) SET max_bytes = 1MiB",
 			"CREATE TABLE a (id INT64, at TIMESTAMP, pad STRING, PRIMARY KEY (id), ON DELETE EMIT INTO jobs (id, pad) VALUES (id, pad)) SET ttl = at",

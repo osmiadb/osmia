@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -98,7 +99,7 @@ func TestSysviewIgnoresScopeDefect(t *testing.T) {
 		Roles:      []authz.RoleName{authz.RoleReadAll()},
 		Generation: 1,
 	}}}
-	lp, af := VerifyLiveCredential(p, time.Unix(10, 0), snap)
+	lp, af := VerifyLiveCredential(p, clock.WallOf(time.Unix(10, 0)), snap)
 	if af != nil {
 		t.Fatal(af)
 	}

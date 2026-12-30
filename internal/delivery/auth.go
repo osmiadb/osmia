@@ -131,7 +131,7 @@ func (s *Service) verifyLive(p authz.Principal) (auth.LivePrincipal, error) {
 	if err != nil {
 		return auth.LivePrincipal{}, err
 	}
-	lp, af := auth.VerifyLiveCredential(p, s.shards.Now(), snap)
+	lp, af := auth.VerifyLiveCredential(p, s.shards.WallNow(), snap)
 	if af != nil {
 		return auth.LivePrincipal{}, af
 	}

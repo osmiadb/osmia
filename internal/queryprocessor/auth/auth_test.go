@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/authfailures"
@@ -192,7 +193,7 @@ func TestAuthenticateBearerStages(t *testing.T) {
 		},
 	}
 
-	p, af := AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(validRaw), now, snap, nil)
+	p, af := AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(validRaw), clock.WallOf(now), snap, nil)
 	if af != nil {
 		t.Fatalf("AuthenticateBearer(valid): %v", af)
 	}
@@ -214,7 +215,7 @@ func TestAuthenticateBearerStages(t *testing.T) {
 		{"expired", expiredRaw, authfailures.TokenExpired},
 		{"jwt_unknown_issuer", "eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiJodHRwczovL2V4YW1wbGUuY29tIn0.c2ln", authfailures.IssuerUnknown},
 	} {
-		_, af := AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(tc.raw), now, snap, nil)
+		_, af := AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(tc.raw), clock.WallOf(now), snap, nil)
 		if af == nil || af.Cause != tc.want {
 			t.Errorf("%s: got %v, want *AuthFailureError{%s}", tc.name, af, tc.want.Name())
 			continue
@@ -253,7 +254,7 @@ func TestAuthenticateBearerRejectsDigestMismatch(t *testing.T) {
 				CreatedAt:  now.Add(-time.Hour),
 			},
 		}
-		_, af := AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(submittedRaw), now, snap, nil)
+		_, af := AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(submittedRaw), clock.WallOf(now), snap, nil)
 		if af == nil || af.Cause != authfailures.TokenUnknown {
 			t.Fatalf("%s: got %v, want *AuthFailureError{TokenUnknown}", tc.name, af)
 		}
@@ -262,7 +263,7 @@ func TestAuthenticateBearerRejectsDigestMismatch(t *testing.T) {
 
 func mustLive(t *testing.T, p authz.Principal, now time.Time, snap authz.Snapshot) LivePrincipal {
 	t.Helper()
-	lp, af := VerifyLiveCredential(p, now, snap)
+	lp, af := VerifyLiveCredential(p, clock.WallOf(now), snap)
 	if af != nil {
 		t.Fatalf("VerifyLiveCredential: %v", af)
 	}
@@ -313,9 +314,9 @@ func TestVerifyLiveCredentialAndZeroCapabilities(t *testing.T) {
 		t.Fatal(err)
 	}
 	var af *AuthFailureError
-	_, af = VerifyLiveCredential(authz.Principal{}, now, memSnapshot{enabled: false})
+	_, af = VerifyLiveCredential(authz.Principal{}, clock.WallOf(now), memSnapshot{enabled: false})
 	wantAuthCause(t, "zero Principal", af, authfailures.TokenMissing)
-	_, af = VerifyLiveCredential(loopback, now, nil)
+	_, af = VerifyLiveCredential(loopback, clock.WallOf(now), nil)
 	wantAuthCause(t, "nil Snapshot", af, authfailures.TokenMissing)
 
 	var zeroLP LivePrincipal
@@ -360,7 +361,7 @@ func TestVerifyLiveCredentialAndZeroCapabilities(t *testing.T) {
 	if !lpLoop.Valid() || !lpLoop.Principal().IsLoopback() {
 		t.Fatal("loopback LivePrincipal invalid when auth disabled")
 	}
-	_, af = VerifyLiveCredential(loopback, now, memSnapshot{enabled: true})
+	_, af = VerifyLiveCredential(loopback, clock.WallOf(now), memSnapshot{enabled: true})
 	wantAuthCause(t, "loopback with auth enabled", af, authfailures.TokenMissing)
 
 	tokName := mustName(t, authz.ParseTokenName, "svc")
@@ -376,19 +377,19 @@ func TestVerifyLiveCredentialAndZeroCapabilities(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, af = VerifyLiveCredential(sp, now, memSnapshot{enabled: true})
+	_, af = VerifyLiveCredential(sp, clock.WallOf(now), memSnapshot{enabled: true})
 	wantAuthCause(t, "absent static token", af, authfailures.TokenUnknown)
 	staleSnap := memSnapshot{enabled: true, tokens: []authz.TokenEntry{{ID: 301, Name: tokName, Role: authz.RoleMonitor(), Generation: 6}}}
-	_, af = VerifyLiveCredential(sp, now, staleSnap)
+	_, af = VerifyLiveCredential(sp, clock.WallOf(now), staleSnap)
 	wantAuthCause(t, "generation mismatch", af, authfailures.TokenUnknown)
 
 	expSnap := memSnapshot{enabled: true, tokens: []authz.TokenEntry{{ID: 301, Name: tokName, Role: authz.RoleMonitor(), Generation: 5, ExpiresAt: opt.Some(now)}}}
-	if _, af := VerifyLiveCredential(sp, now.Add(-time.Nanosecond), expSnap); af != nil {
+	if _, af := VerifyLiveCredential(sp, clock.WallOf(now.Add(-time.Nanosecond)), expSnap); af != nil {
 		t.Fatalf("unexpired static token rejected: %v", af)
 	}
-	_, af = VerifyLiveCredential(sp, now, expSnap)
+	_, af = VerifyLiveCredential(sp, clock.WallOf(now), expSnap)
 	wantAuthCause(t, "expired static token at boundary", af, authfailures.TokenExpired)
-	_, af = VerifyLiveCredential(sp, now.Add(time.Second), expSnap)
+	_, af = VerifyLiveCredential(sp, clock.WallOf(now.Add(time.Second)), expSnap)
 	wantAuthCause(t, "expired static token after boundary", af, authfailures.TokenExpired)
 
 	iss := mustName(t, authz.ParseIssuerName, "idp")
@@ -421,12 +422,12 @@ func TestVerifyLiveCredentialAndZeroCapabilities(t *testing.T) {
 			Generation: 1,
 		}},
 	}
-	if _, af := VerifyLiveCredential(jp, now.Add(-time.Nanosecond), jwtSnap); af != nil {
+	if _, af := VerifyLiveCredential(jp, clock.WallOf(now.Add(-time.Nanosecond)), jwtSnap); af != nil {
 		t.Fatalf("unexpired JWT rejected: %v", af)
 	}
-	_, af = VerifyLiveCredential(jp, now, jwtSnap)
+	_, af = VerifyLiveCredential(jp, clock.WallOf(now), jwtSnap)
 	wantAuthCause(t, "expired JWT at boundary", af, authfailures.JwtExpired)
-	_, af = VerifyLiveCredential(jp, now.Add(time.Second), jwtSnap)
+	_, af = VerifyLiveCredential(jp, clock.WallOf(now.Add(time.Second)), jwtSnap)
 	wantAuthCause(t, "expired JWT after boundary", af, authfailures.JwtExpired)
 
 	for _, check := range []struct {
@@ -466,11 +467,11 @@ func TestVerifyLiveCredentialRejectsRecreatedTokenSameNameGen1(t *testing.T) {
 			CreatedAt:  now.Add(-time.Hour),
 		}},
 	}
-	p, af := AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(oldRaw), now, oldSnap, nil)
+	p, af := AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(oldRaw), clock.WallOf(now), oldSnap, nil)
 	if af != nil {
 		t.Fatalf("AuthenticateBearer(old): %v", af)
 	}
-	if _, af := VerifyLiveCredential(p, now, oldSnap); af != nil {
+	if _, af := VerifyLiveCredential(p, clock.WallOf(now), oldSnap); af != nil {
 		t.Fatalf("VerifyLiveCredential(oldSnap): %v", af)
 	}
 
@@ -485,7 +486,7 @@ func TestVerifyLiveCredentialRejectsRecreatedTokenSameNameGen1(t *testing.T) {
 			CreatedAt:  now,
 		}},
 	}
-	_, af = VerifyLiveCredential(p, now, recreatedSnap)
+	_, af = VerifyLiveCredential(p, clock.WallOf(now), recreatedSnap)
 	wantAuthCause(t, "drop/recreate same name gen 1", af, authfailures.TokenUnknown)
 }
 
@@ -561,7 +562,7 @@ func TestRoleRevokeTakesEffectOnLivePrincipal(t *testing.T) {
 		tokens:  []authz.TokenEntry{entry},
 		inherit: map[authz.RoleName][]authz.RoleName{opsRole: {authz.RoleAdmin()}},
 	}
-	p, af := AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(raw), now, grantedSnap, nil)
+	p, af := AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(raw), clock.WallOf(now), grantedSnap, nil)
 	if af != nil {
 		t.Fatalf("AuthenticateBearer(ops): %v", af)
 	}
@@ -1324,7 +1325,7 @@ func FuzzAuthenticateBearer(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, raw string) {
-		p, af := AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(raw), now, snap, readyKeys)
+		p, af := AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(raw), clock.WallOf(now), snap, readyKeys)
 		if raw == validRaw {
 			if af != nil {
 				t.Fatalf("AuthenticateBearer(validRaw) failed: %v", af)
@@ -1381,7 +1382,7 @@ func FuzzAuthenticateBearer(f *testing.F) {
 			} else if _, isBound := p.Scope().Tenant(); isBound {
 				t.Fatalf("accepted unbound JWT unexpectedly bound to tenant")
 			}
-			if _, liveAF := VerifyLiveCredential(p, now, snap); liveAF != nil {
+			if _, liveAF := VerifyLiveCredential(p, clock.WallOf(now), snap); liveAF != nil {
 				t.Fatalf("accepted JWT failed VerifyLiveCredential: %v", liveAF)
 			}
 			return
@@ -1560,7 +1561,7 @@ func TestAuthenticateBearerJWTAllStagesAndEdgeCases(t *testing.T) {
 		"typ": "JWT",
 		"cty": "JWT",
 	}, goodClaims())
-	p, af := AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(goodTok), now, snap, readyKeys)
+	p, af := AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(goodTok), clock.WallOf(now), snap, readyKeys)
 	if af != nil {
 		t.Fatalf("AuthenticateBearer(goodTok): %v", af)
 	}
@@ -1585,15 +1586,15 @@ func TestAuthenticateBearerJWTAllStagesAndEdgeCases(t *testing.T) {
 	// Stage 2: duplicate JSON key rejected as token_malformed.
 	dupHdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"ES256","alg":"ES256"}`))
 	dupPay := base64.RawURLEncoding.EncodeToString([]byte(`{"iss":"https://idp.example"}`))
-	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(dupHdr+"."+dupPay+".c2ln"), now, snap, readyKeys)
+	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(dupHdr+"."+dupPay+".c2ln"), clock.WallOf(now), snap, readyKeys)
 	wantAuthCause(t, "duplicate header key", af, authfailures.TokenMalformed)
 
 	// Stage 2 with nil snap (pre-attach /metrics) must classify missing/malformed without touching snap/keys.
-	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(""), now, nil, nil)
+	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(""), clock.WallOf(now), nil, nil)
 	wantAuthCause(t, "nil snap missing", af, authfailures.TokenMissing)
-	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret("bad"), now, nil, nil)
+	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret("bad"), clock.WallOf(now), nil, nil)
 	wantAuthCause(t, "nil snap malformed", af, authfailures.TokenMalformed)
-	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(goodTok), now, nil, nil)
+	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(goodTok), clock.WallOf(now), nil, nil)
 	wantAuthCause(t, "nil snap valid JWT", af, authfailures.IssuerUnknown)
 
 	// Stages 5-8 evaluated before touching keys.
@@ -1617,7 +1618,7 @@ func TestAuthenticateBearerJWTAllStagesAndEdgeCases(t *testing.T) {
 		{"stage8_ambiguous_pin_and_unpinned", map[string]any{"iss": "https://idp.example", "aud": []string{"osmia-pin", "osmia-other"}, "sub": "svc-a"}, authfailures.AudienceAmbiguous},
 	} {
 		tok := rawCompactJWT(t, map[string]any{"alg": "none"}, tc.claims, nil)
-		_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(tok), now, snap, countingKeys)
+		_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(tok), clock.WallOf(now), snap, countingKeys)
 		wantAuthCause(t, tc.name, af, tc.want)
 	}
 	if keyCalls != 0 {
@@ -1641,7 +1642,7 @@ func TestAuthenticateBearerJWTAllStagesAndEdgeCases(t *testing.T) {
 			"sub": tc.sub,
 			"exp": now.Add(5 * time.Minute).Unix(),
 		})
-		gotP, gotAF := AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(tok), now, snap, readyKeys)
+		gotP, gotAF := AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(tok), clock.WallOf(now), snap, readyKeys)
 		if gotAF != nil {
 			t.Fatalf("%s: AuthenticateBearer failed: %v", tc.name, gotAF)
 		}
@@ -1651,13 +1652,13 @@ func TestAuthenticateBearerJWTAllStagesAndEdgeCases(t *testing.T) {
 	}
 
 	// Stage 9: KeysUnavailable and nil keys return ISSUER_KEYS_UNAVAILABLE.
-	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(goodTok), now, snap, countingKeys)
+	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(goodTok), clock.WallOf(now), snap, countingKeys)
 	wantAuthCause(t, "stage9_unavailable", af, authfailures.IssuerKeysUnavailable)
 	wantDBReason(t, "stage9_unavailable reason", af.Err, reasons.IssuerKeysUnavailable)
 	if keyCalls != 1 {
 		t.Fatalf("stage 9 keyCalls = %d, want 1", keyCalls)
 	}
-	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(goodTok), now, snap, nil)
+	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(goodTok), clock.WallOf(now), snap, nil)
 	wantAuthCause(t, "stage9_nil_keys", af, authfailures.IssuerKeysUnavailable)
 
 	// Stage 10: CheckHeader runs BEFORE unknown-kid refresh (alg:none, crit, empty/non-string kid).
@@ -1679,7 +1680,7 @@ func TestAuthenticateBearerJWTAllStagesAndEdgeCases(t *testing.T) {
 		{"non_string_kid", map[string]any{"alg": "ES256", "kid": 123}, []byte{1}},
 	} {
 		tok := rawCompactJWT(t, tc.hdr, goodClaims(), tc.sig)
-		_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(tok), now, snap, refreshKeys)
+		_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(tok), clock.WallOf(now), snap, refreshKeys)
 		wantAuthCause(t, tc.name, af, authfailures.KeyUnknown)
 	}
 	if len(kidRefreshes) != 0 {
@@ -1698,14 +1699,14 @@ func TestAuthenticateBearerJWTAllStagesAndEdgeCases(t *testing.T) {
 		}
 		return KeysReady(ks1)
 	}}
-	if _, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(rotTok), now, snap, rotKeys); af != nil {
+	if _, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(rotTok), clock.WallOf(now), snap, rotKeys); af != nil {
 		t.Fatalf("rotated kid refresh failed: %v", af)
 	}
 	if sawWantKid != "k_new" {
 		t.Fatalf("unknown kid refresh wantKid = %q, want k_new", sawWantKid)
 	}
 	// Stage 10: rotated kid still missing after refresh -> key_unknown.
-	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(rotTok), now, snap, stubKeySource{
+	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(rotTok), clock.WallOf(now), snap, stubKeySource{
 		fn: func(context.Context, authz.IssuerEntry, opt.Val[string]) KeyLookupResult { return KeysReady(ks1) },
 	})
 	wantAuthCause(t, "stage10_kid_missing_after_refresh", af, authfailures.KeyUnknown)
@@ -1718,33 +1719,33 @@ func TestAuthenticateBearerJWTAllStagesAndEdgeCases(t *testing.T) {
 		}
 		return KeysReady(ks1)
 	}}
-	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(rotTok), now, snap, unavailRefreshKeys)
+	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(rotTok), clock.WallOf(now), snap, unavailRefreshKeys)
 	wantAuthCause(t, "stage10_refresh_keys_unavailable", af, authfailures.IssuerKeysUnavailable)
 	wantDBReason(t, "stage10_refresh_keys_unavailable reason", af.Err, reasons.IssuerKeysUnavailable)
 	if unavailCalls != 2 {
 		t.Fatalf("stage10_refresh_keys_unavailable calls = %d, want 2", unavailCalls)
 	}
 	// Verify distinct key with same kid k_new fails signature_invalid.
-	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(signMain(t, k1, "ES256", opt.Some("k_new"), nil, goodClaims())), now, snap, stubKeySource{
+	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(signMain(t, k1, "ES256", opt.Some("k_new"), nil, goodClaims())), clock.WallOf(now), snap, stubKeySource{
 		fn: func(context.Context, authz.IssuerEntry, opt.Val[string]) KeyLookupResult { return KeysReady(ksRotated) },
 	})
 	wantAuthCause(t, "stage10_sig_mismatch_after_refresh", af, authfailures.SignatureInvalid)
 
 	// Stage 10: kid-less JWT matches iff KeySet has exactly 1 compatible key.
 	kidlessTok := signMain(t, k1NoKID, "ES256", opt.None[string](), nil, goodClaims())
-	if _, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(kidlessTok), now, snap, stubKeySource{
+	if _, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(kidlessTok), clock.WallOf(now), snap, stubKeySource{
 		fn: func(context.Context, authz.IssuerEntry, opt.Val[string]) KeyLookupResult {
 			return KeysReady(decodeTestKeySet(t, k1NoKID.PublicJWK()))
 		},
 	}); af != nil {
 		t.Fatalf("kid-less single key failed: %v", af)
 	}
-	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(kidlessTok), now, snap, stubKeySource{
+	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(kidlessTok), clock.WallOf(now), snap, stubKeySource{
 		fn: func(context.Context, authz.IssuerEntry, opt.Val[string]) KeyLookupResult { return KeysReady(ksTwoP256) },
 	})
 	wantAuthCause(t, "stage10_kidless_two_keys", af, authfailures.KeyUnknown)
 	// Multi-alg KeySet with exactly 1 ES256 key still matches kid-less ES256 JWT.
-	if _, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(signMain(t, k1NoKID, "ES256", opt.None[string](), nil, goodClaims())), now, snap, stubKeySource{
+	if _, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(signMain(t, k1NoKID, "ES256", opt.None[string](), nil, goodClaims())), clock.WallOf(now), snap, stubKeySource{
 		fn: func(context.Context, authz.IssuerEntry, opt.Val[string]) KeyLookupResult {
 			return KeysReady(decodeTestKeySet(t, k1NoKID.PublicJWK(), k2.PublicJWK()))
 		},
@@ -1752,15 +1753,15 @@ func TestAuthenticateBearerJWTAllStagesAndEdgeCases(t *testing.T) {
 		t.Fatalf("kid-less single compatible key in multi-alg JWKS failed: %v", af)
 	}
 	// Wrong alg for kid -> key_unknown.
-	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(rawCompactJWT(t, map[string]any{"alg": "ES384", "kid": "k1"}, goodClaims(), []byte{1})), now, snap, stubKeySource{
+	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(rawCompactJWT(t, map[string]any{"alg": "ES384", "kid": "k1"}, goodClaims(), []byte{1})), clock.WallOf(now), snap, stubKeySource{
 		fn: func(context.Context, authz.IssuerEntry, opt.Val[string]) KeyLookupResult { return KeysReady(ks1And2) },
 	})
 	wantAuthCause(t, "stage10_kid_wrong_alg", af, authfailures.KeyUnknown)
 
 	// Stage 11: signature_invalid (bad key and empty sig with allowed alg).
-	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(signMain(t, otherKey, "ES256", opt.Some("k1"), nil, goodClaims())), now, snap, readyKeys)
+	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(signMain(t, otherKey, "ES256", opt.Some("k1"), nil, goodClaims())), clock.WallOf(now), snap, readyKeys)
 	wantAuthCause(t, "stage11_wrong_key", af, authfailures.SignatureInvalid)
-	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(rawCompactJWT(t, map[string]any{"alg": "ES256", "kid": "k1"}, goodClaims(), nil)), now, snap, readyKeys)
+	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(rawCompactJWT(t, map[string]any{"alg": "ES256", "kid": "k1"}, goodClaims(), nil)), clock.WallOf(now), snap, readyKeys)
 	wantAuthCause(t, "stage11_empty_sig_allowed_alg", af, authfailures.SignatureInvalid)
 
 	// Stage 12: claim_invalid cases (sub > 1024B, missing exp, bad nbf, nested/missing/empty-array role_claim, non-string/non-canonical/missing tenant_claim).
@@ -1796,7 +1797,7 @@ func TestAuthenticateBearerJWTAllStagesAndEdgeCases(t *testing.T) {
 			"iss": "https://idp.example", "aud": "osmia-int", "sub": "u", "exp": now.Add(time.Minute).Unix(), "tid": "007",
 		})},
 	} {
-		_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(tc.tok), now, snap, readyKeys)
+		_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(tc.tok), clock.WallOf(now), snap, readyKeys)
 		wantAuthCause(t, "stage12_"+tc.name, af, authfailures.ClaimInvalid)
 	}
 
@@ -1805,7 +1806,7 @@ func TestAuthenticateBearerJWTAllStagesAndEdgeCases(t *testing.T) {
 		c["exp"] = now.Unix()
 		c["osmia.roles"] = []string{"not_allowed"}
 	})
-	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(expEmptyRoleTok), now, snap, readyKeys)
+	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(expEmptyRoleTok), clock.WallOf(now), snap, readyKeys)
 	wantAuthCause(t, "stage13_beats_stage15", af, authfailures.JwtExpired)
 
 	// Stage 14 (jwt_not_yet_valid, 60s skew) boundary and precedence over Stage 15.
@@ -1813,40 +1814,40 @@ func TestAuthenticateBearerJWTAllStagesAndEdgeCases(t *testing.T) {
 		c["nbf"] = now.Add(60*time.Second + time.Second).Unix()
 		c["osmia.roles"] = []string{"not_allowed"}
 	})
-	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(nbfBoundaryTok), now, snap, readyKeys)
+	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(nbfBoundaryTok), clock.WallOf(now), snap, readyKeys)
 	wantAuthCause(t, "stage14_beats_stage15", af, authfailures.JwtNotYetValid)
 	exactNbfTok := mutateClaims(func(c map[string]any) {
 		c["nbf"] = now.Add(60 * time.Second).Unix()
 	})
-	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(exactNbfTok), now.Add(-time.Nanosecond), snap, readyKeys)
+	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(exactNbfTok), clock.WallOf(now.Add(-time.Nanosecond)), snap, readyKeys)
 	wantAuthCause(t, "stage14_nbf_minus_60s_minus_1ns", af, authfailures.JwtNotYetValid)
-	if _, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(exactNbfTok), now, snap, readyKeys); af != nil {
+	if _, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(exactNbfTok), clock.WallOf(now), snap, readyKeys); af != nil {
 		t.Fatalf("stage14 exact nbf - 60s failed: %v", af)
 	}
 
 	// Stage 15: role_unknown on empty intersection and on missing catalog role.
 	emptyInterTok := mutateClaims(func(c map[string]any) { c["osmia.roles"] = []string{"admin"} })
-	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(emptyInterTok), now, snap, readyKeys)
+	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(emptyInterTok), clock.WallOf(now), snap, readyKeys)
 	wantAuthCause(t, "stage15_empty_intersection", af, authfailures.RoleUnknown)
 	missingRoleTok := signMain(t, k1, "ES256", opt.Some("k1"), nil, map[string]any{
 		"iss": "https://idp.example", "aud": "osmia-ghost", "sub": "u", "exp": now.Add(time.Minute).Unix(),
 	})
-	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(missingRoleTok), now, snap, readyKeys)
+	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(missingRoleTok), clock.WallOf(now), snap, readyKeys)
 	wantAuthCause(t, "stage15_missing_catalog_role", af, authfailures.RoleUnknown)
 
 	// VerifyLiveCredential JWT arm: generation bump, drop, expiry, empty expanded roles.
-	if _, af = VerifyLiveCredential(p, now, snap); af != nil {
+	if _, af = VerifyLiveCredential(p, clock.WallOf(now), snap); af != nil {
 		t.Fatalf("VerifyLiveCredential(live JWT): %v", af)
 	}
 	bumped := issMain
 	bumped.Generation = 2
-	_, af = VerifyLiveCredential(p, now, memSnapshot{enabled: true, issuers: []authz.IssuerEntry{bumped}, inherit: snap.inherit})
+	_, af = VerifyLiveCredential(p, clock.WallOf(now), memSnapshot{enabled: true, issuers: []authz.IssuerEntry{bumped}, inherit: snap.inherit})
 	wantAuthCause(t, "verify_live_jwt_gen_bump", af, authfailures.IssuerUnknown)
-	_, af = VerifyLiveCredential(p, now, memSnapshot{enabled: true})
+	_, af = VerifyLiveCredential(p, clock.WallOf(now), memSnapshot{enabled: true})
 	wantAuthCause(t, "verify_live_jwt_dropped", af, authfailures.IssuerUnknown)
-	_, af = VerifyLiveCredential(p, now.Add(5*time.Minute), snap)
+	_, af = VerifyLiveCredential(p, clock.WallOf(now.Add(5*time.Minute)), snap)
 	wantAuthCause(t, "verify_live_jwt_expired", af, authfailures.JwtExpired)
-	_, af = VerifyLiveCredential(p, now, memSnapshot{enabled: true, strictRoles: true, issuers: []authz.IssuerEntry{issMain}})
+	_, af = VerifyLiveCredential(p, clock.WallOf(now), memSnapshot{enabled: true, strictRoles: true, issuers: []authz.IssuerEntry{issMain}})
 	wantAuthCause(t, "verify_live_jwt_roles_gone", af, authfailures.RoleUnknown)
 }
 
@@ -1884,11 +1885,11 @@ func TestAuthorizeClone(t *testing.T) {
 				opsAdmin: {authz.RoleAdmin()},
 			},
 		}
-		p, af := AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(raw), now, snap, nil)
+		p, af := AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(raw), clock.WallOf(now), snap, nil)
 		if af != nil {
 			t.Fatalf("AuthenticateBearer(%s): %v", name, af)
 		}
-		lp, af := VerifyLiveCredential(p, now, snap)
+		lp, af := VerifyLiveCredential(p, clock.WallOf(now), snap)
 		if af != nil {
 			t.Fatalf("VerifyLiveCredential(%s): %v", name, af)
 		}
@@ -1930,7 +1931,7 @@ func TestAuthorizeClone(t *testing.T) {
 	}
 	issEnt := authz.IssuerEntry{ID: 3, Name: iss, Generation: 1}
 	boundSnap := memSnapshot{enabled: true, issuers: []authz.IssuerEntry{issEnt}}
-	boundLP, af := VerifyLiveCredential(boundP, now, boundSnap)
+	boundLP, af := VerifyLiveCredential(boundP, clock.WallOf(now), boundSnap)
 	if af != nil {
 		t.Fatalf("VerifyLiveCredential(bound admin): %v", af)
 	}

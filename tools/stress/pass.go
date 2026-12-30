@@ -46,7 +46,7 @@ type pass struct {
 	out      io.Writer
 	log      io.Writer
 	stall    time.Duration
-	deadline time.Time
+	deadline clock.Mono
 	res      *results
 	// flush persists res after a failure, stop, deadline, or package end.
 	flush func() error
@@ -66,8 +66,8 @@ type pass struct {
 // pkgRun is a run of the test binary of a package.
 type pkgRun struct {
 	name string
-	// last is the time of the last event of the package.
-	last  time.Time
+	// last is the monotonic reading of the last event of the package.
+	last  clock.Mono
 	tests map[string]*testRun
 	// runs counts the tests that started, to order them.
 	runs int
@@ -88,7 +88,7 @@ type pkgRun struct {
 type testRun struct {
 	seq     int
 	paused  bool
-	started time.Time
+	started clock.Mono
 	// start is the line of "=== RUN", and end the line of "--- FAIL".
 	start, end string
 	// lines are the output of the test, and the output of each of its
@@ -125,14 +125,14 @@ func (p *pass) run(e env, args []string) (string, error) {
 	var stall, deadline, kill clock.Timer
 	var stallC, deadlineC, killC <-chan time.Time
 	var signalErr error
-	now := c.Now()
+	now := c.MonoNow()
 	if left := p.deadline.Sub(now); left <= 0 {
 		p.stopDeadline(now)
 		signalErr = errors.Join(signalErr, proc.quit())
-		kill = clock.NewTimer(c, killDelay)
+		kill = clock.NewElapsedTimer(killDelay)
 		killC = kill.C()
 	} else {
-		deadline = clock.NewTimer(c, left)
+		deadline = clock.NewElapsedTimer(left)
 		deadlineC = deadline.C()
 	}
 	for open := true; open; {
@@ -142,19 +142,20 @@ func (p *pass) run(e env, args []string) (string, error) {
 				open = false
 				break
 			}
-			p.handle(b, c.Now())
+			p.handle(b, c.MonoNow())
 			if stall == nil && !p.stopped && len(p.pkgs) > 0 {
-				stall = clock.NewTimer(c, p.stall)
+				stall = clock.NewElapsedTimer(p.stall)
 				stallC = stall.C()
 			}
-		case now := <-stallC:
+		case <-stallC:
+			now := c.MonoNow()
 			stall, stallC = nil, nil
 			last, ok := p.oldest()
 			if !ok {
 				break
 			}
 			if wait := last.Add(p.stall).Sub(now); wait > 0 {
-				stall = clock.NewTimer(c, wait)
+				stall = clock.NewElapsedTimer(wait)
 				stallC = stall.C()
 				break
 			}
@@ -164,9 +165,10 @@ func (p *pass) run(e env, args []string) (string, error) {
 			}
 			p.stop(now)
 			signalErr = errors.Join(signalErr, proc.quit())
-			kill = clock.NewTimer(c, killDelay)
+			kill = clock.NewElapsedTimer(killDelay)
 			killC = kill.C()
-		case now := <-deadlineC:
+		case <-deadlineC:
+			now := c.MonoNow()
 			deadline, deadlineC = nil, nil
 			if stall != nil {
 				stall.Stop()
@@ -174,7 +176,7 @@ func (p *pass) run(e env, args []string) (string, error) {
 			}
 			p.stopDeadline(now)
 			signalErr = errors.Join(signalErr, proc.quit())
-			kill = clock.NewTimer(c, killDelay)
+			kill = clock.NewElapsedTimer(killDelay)
 			killC = kill.C()
 		case <-killC:
 			kill, killC = nil, nil
@@ -187,7 +189,7 @@ func (p *pass) run(e env, args []string) (string, error) {
 		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(p.pkgs)) {
-		p.endPackage(p.pkgs[name], "fail", c.Now())
+		p.endPackage(p.pkgs[name], "fail", c.MonoNow())
 	}
 	code, err := proc.wait()
 	if err = errors.Join(readErr, signalErr, err, p.err); err != nil {
@@ -205,7 +207,7 @@ func (p *pass) run(e env, args []string) (string, error) {
 }
 
 // handle reads one line of the output of go, which it got at now.
-func (p *pass) handle(line []byte, now time.Time) {
+func (p *pass) handle(line []byte, now clock.Mono) {
 	var ev event
 	if json.Unmarshal(line, &ev) != nil || ev.Action == "" {
 		p.write(string(line))
@@ -325,7 +327,7 @@ func (p *pass) endTest(pkg *pkgRun, t *testRun, ev event) {
 // binary hit its -timeout, every top-level test with a failing subtest in its
 // current run is recorded as failed, and every other running top-level test is
 // recorded as deadline (or "-" if neither exists).
-func (p *pass) endPackage(pkg *pkgRun, action string, now time.Time) {
+func (p *pass) endPackage(pkg *pkgRun, action string, now clock.Mono) {
 	delete(p.pkgs, pkg.name)
 	if action != "fail" {
 		p.write(pkg.summary)
@@ -364,7 +366,7 @@ func (p *pass) endPackage(pkg *pkgRun, action string, now time.Time) {
 // recordDeadline logs pkg's deadline summary when the pass is not stopped,
 // preserves top-level tests with failing subtests as failed, and records
 // other running top-level tests (or "-" if neither exists) as deadline.
-func (p *pass) recordDeadline(pkg *pkgRun, leaves []string, now time.Time) {
+func (p *pass) recordDeadline(pkg *pkgRun, leaves []string, now clock.Mono) {
 	if !p.stopped {
 		p.logDeadline(pkg, leaves, now)
 	}
@@ -384,7 +386,7 @@ func (p *pass) recordDeadline(pkg *pkgRun, leaves []string, now time.Time) {
 
 // logDeadline writes a summary of the running leaf tests and their elapsed
 // durations when pkg hits its -timeout.
-func (p *pass) logDeadline(pkg *pkgRun, leaves []string, now time.Time) {
+func (p *pass) logDeadline(pkg *pkgRun, leaves []string, now clock.Mono) {
 	if len(leaves) == 0 {
 		p.logf("stress: pass %d: %s hit its deadline with no running test\n", p.n, pkg.name)
 		return
@@ -426,8 +428,8 @@ func (pkg *pkgRun) hasPendingSubtest(name string) bool {
 
 // oldest returns the time of the last event of the package whose last
 // event is the oldest, or false when no package runs.
-func (p *pass) oldest() (time.Time, bool) {
-	var last time.Time
+func (p *pass) oldest() (clock.Mono, bool) {
+	var last clock.Mono
 	for _, pkg := range p.pkgs {
 		if last.IsZero() || pkg.last.Before(last) {
 			last = pkg.last
@@ -438,7 +440,7 @@ func (p *pass) oldest() (time.Time, bool) {
 
 // stop stops the pass at now, and names the tests that run in each package
 // with no event for the time of the stall.
-func (p *pass) stop(now time.Time) {
+func (p *pass) stop(now clock.Mono) {
 	for _, name := range slices.Sorted(maps.Keys(p.pkgs)) {
 		pkg := p.pkgs[name]
 		if now.Sub(pkg.last) < p.stall {
@@ -464,7 +466,7 @@ func (p *pass) stop(now time.Time) {
 // stopDeadline stops the pass at now when its wall-clock deadline expires,
 // records each running package as deadline (preserving failing subtests as
 // failed), and flushes results before signaling go.
-func (p *pass) stopDeadline(now time.Time) {
+func (p *pass) stopDeadline(now clock.Mono) {
 	names := slices.Sorted(maps.Keys(p.pkgs))
 	if len(names) == 0 {
 		p.logf("stress: pass %d: reached pass deadline with no running package; stopping the pass\n", p.n)

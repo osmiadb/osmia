@@ -219,7 +219,7 @@ const stopOutput = "=== RUN   TestA\n" +
 // event for the time of the stall, and names the test.
 func TestASilentPackageIsStoppedAndItsRunningTestNamed(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		start := clock.Real{}.Now()
+		start := clock.Real{}.MonoNow()
 		g := &fakeGo{code: 1, steps: silent(), quitLines: quitLines}
 		// The last event comes 4 minutes after the start, so the stop
 		// comes 14 minutes after it.
@@ -230,7 +230,7 @@ func TestASilentPackageIsStoppedAndItsRunningTestNamed(t *testing.T) {
 			t.Errorf("SIGQUIT %s after the start, want 14m0s", got)
 		}
 		if !g.killAt.IsZero() {
-			t.Errorf("SIGKILL at %s, want none for a go that ends at SIGQUIT", g.killAt)
+			t.Errorf("SIGKILL at %v, want none for a go that ends at SIGQUIT", g.killAt)
 		}
 		if stdout != stopOutput {
 			t.Errorf("stdout\n%s\nwant\n%s", stdout, stopOutput)
@@ -287,7 +287,7 @@ func TestATestThatWritesEventsWithinTheStallRunsToItsEnd(t *testing.T) {
 // test of q that ran at the stop did not fail.
 func TestAPackageIsStoppedWhileAnotherWritesEvents(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		start := clock.Real{}.Now()
+		start := clock.Real{}.MonoNow()
 		g := &fakeGo{code: 1, steps: silent()[:6]}
 		g.steps = append(g.steps,
 			step{line: ev("start", "q", "")},
@@ -679,7 +679,7 @@ func TestIncrementalFlushBoundaries(t *testing.T) {
 		},
 		pkgs: map[string]*pkgRun{},
 	}
-	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	now := clock.MonoFromElapsed(0)
 
 	// A top-level test failure flushes immediately before its package ends.
 	p.handle([]byte(ev("start", "p/a", "")), now)
@@ -766,7 +766,7 @@ func TestFlushErrorPropagatesFromPassRun(t *testing.T) {
 			out:      &outBuf,
 			log:      &logBuf,
 			stall:    time.Minute,
-			deadline: clock.Real{}.Now().Add(time.Minute),
+			deadline: clock.Real{}.MonoNow().Add(time.Minute),
 			res:      newResults(),
 			flush:    func() error { return sentinel },
 			pkgs:     map[string]*pkgRun{},

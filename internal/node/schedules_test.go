@@ -77,12 +77,12 @@ func mustSQL(t *testing.T, n *Node, sql ...string) {
 // transitions of n.
 func advanceTo(t *testing.T, n *Node, v *clock.Virtual, at time.Time) {
 	t.Helper()
-	if d := at.Sub(v.Now()); d > 0 {
+	if d := at.Sub(v.WallNow().Time()); d > 0 {
 		if _, err := v.Advance(d); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := n.AdvanceTransitions(t.Context(), v.Now()); err != nil {
+	if err := n.AdvanceTransitions(t.Context(), v.WallNow().Time()); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -96,7 +96,7 @@ func TestAScheduleFiresWhenTheFrozenClockReachesItsTime(t *testing.T) {
 		n := streamNode(t, v, nil)
 		v.Freeze()
 		mustSQL(t, n, "CREATE SCHEDULE tick SET cron = '* * * * *'")
-		next := v.Now().Truncate(time.Minute).Add(time.Minute)
+		next := v.WallNow().Time().Truncate(time.Minute).Add(time.Minute)
 		advanceTo(t, n, v, next.Add(-time.Microsecond))
 		if got := mustTicks(t, n.leader, "tick"); len(got) != 0 {
 			t.Fatalf("before the scheduled time %v, the schedule has the ticks %v, want none", next, got)
@@ -130,7 +130,7 @@ func TestTheSettlementOfATickWakesTheFiringThatWaitsForRoom(t *testing.T) {
 		n := streamNode(t, v, nil)
 		v.Freeze()
 		mustSQL(t, n, "CREATE SCHEDULE full SET cron = '* * * * *', max_bytes = 1MiB, max_delivering = 1")
-		first := v.Now().Truncate(time.Minute).Add(time.Minute)
+		first := v.WallNow().Time().Truncate(time.Minute).Add(time.Minute)
 		fillTicks(t, n, "full")
 		advanceTo(t, n, v, first.Add(2*time.Minute+time.Second))
 		if got := scheduleStat(t, n.leader, "full", "blocked_reason"); got.IsNull() || got.AsString() != "BUFFER_FULL" {
@@ -218,8 +218,8 @@ func TestANewLeaderFiresATimeThatTheOldLeaderLostOnce(t *testing.T) {
 		defer c.close()
 		p1 := c.lead(1)
 		c.mustDDL(p1, "CREATE SCHEDULE tick SET cron = '* * * * *'")
-		next := clock.Real{}.Now().Truncate(time.Minute).Add(time.Minute)
-		c.sim.Advance(next.Add(-time.Second).Sub(clock.Real{}.Now()))
+		next := clock.Real{}.WallNow().Time().Truncate(time.Minute).Add(time.Minute)
+		c.sim.Advance(next.Add(-time.Second).Sub(clock.Real{}.WallNow().Time()))
 		g := c.groupOf("global")
 		committed := g.Info(1).CommittedLSN
 		isolate := func() { c.sim.Isolate(1) }
@@ -264,7 +264,7 @@ func TestAlterScheduleCountsTheOldRuleAndMakesRoom(t *testing.T) {
 		n := streamNode(t, v, nil)
 		v.Freeze()
 		mustSQL(t, n, "CREATE SCHEDULE alt SET cron = '* * * * *', max_bytes = 1MiB")
-		first := v.Now().Truncate(time.Minute).Add(time.Minute)
+		first := v.WallNow().Time().Truncate(time.Minute).Add(time.Minute)
 		fillTicks(t, n, "alt")
 		advanceTo(t, n, v, first.Add(time.Minute+30*time.Second))
 		mustSQL(t, n, "ALTER SCHEDULE alt SET cron = '*/10 * * * *'")
@@ -274,7 +274,7 @@ func TestAlterScheduleCountsTheOldRuleAndMakesRoom(t *testing.T) {
 		if got := scheduleStat(t, n.leader, "alt", "blocked_reason"); !got.IsNull() {
 			t.Fatalf("after the change of the cron expression, blocked_reason is %v, want NULL", got)
 		}
-		alteredAt := v.Now()
+		alteredAt := v.WallNow().Time()
 		next := alteredAt.Truncate(10 * time.Minute).Add(10 * time.Minute)
 		if got := scheduleStat(t, n.leader, "alt", "next_at"); got.AsTimestamp().Micros() != next.UnixMicro() {
 			t.Fatalf("after the change of the cron expression at %v, next_at is %v, want %v", alteredAt, got, next)

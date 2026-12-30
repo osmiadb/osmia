@@ -33,7 +33,7 @@ func (s *story) put(t *testing.T) {
 	s.n++
 	v := strconv.Itoa(s.n)
 	s.host.put(t, tenant, "x", v)
-	s.writes = append(s.writes, write{s.host.clk.Now(), v})
+	s.writes = append(s.writes, write{s.host.clk.WallNow().Time(), v})
 }
 
 func (s *story) valueAt(at time.Time) string {
@@ -59,7 +59,7 @@ func (s *story) base(t *testing.T, shard ids.ShardID) {
 
 func (s *story) check(t *testing.T, begin time.Time) (inside int) {
 	t.Helper()
-	now := s.host.clk.Now()
+	now := s.host.clk.WallNow().Time()
 	var times []time.Time
 	for _, w := range s.writes {
 		times = append(times, w.at.Add(-time.Nanosecond), w.at, w.at.Add(time.Millisecond/2), w.at.Add(time.Minute))
@@ -88,7 +88,7 @@ func TestEachTimeInTheRetentionRestores(t *testing.T) {
 	s.pass(t)
 	s.put(t)
 	s.pass(t)
-	begin := h.clk.Now()
+	begin := h.clk.WallNow().Time()
 	checked := 0
 	for i := range 60 {
 		s.host.clk.Advance(7 * time.Minute)
@@ -147,7 +147,7 @@ func TestRetentionWaitsForReadersAndForAProof(t *testing.T) {
 		t.Fatal(err)
 	}
 	written := time.Unix(0, int64(known.Item.ItemWrittenAt())).UTC()
-	h.clk.Advance(written.Add(59 * time.Minute).Sub(h.clk.Now()))
+	h.clk.Advance(written.Add(59 * time.Minute).Sub(h.clk.WallNow().Time()))
 	first, err := backupfmt.CommitKey(lh.Destination, lh.Segments[0].History, closed()-1)
 	if err != nil {
 		t.Fatal(err)
@@ -201,19 +201,19 @@ func TestATimeBeforeTheOldestCommitIsOutside(t *testing.T) {
 		h.clk.Advance(20 * time.Minute)
 		s.put(t)
 		s.pass(t)
-		base = h.clk.Now()
+		base = h.clk.WallNow().Time()
 		for _, shard := range shards {
 			s.base(t, shard)
 		}
 		h.clk.Advance(10 * time.Minute)
 		s.pass(t)
-		return base, h.clk.Now()
+		return base, h.clk.WallNow().Time()
 	}
 	round(h.shards...)
 	base, named := round(tenant)
 	round(h.shards...)
 	round(h.shards...)
-	s.retention = h.clk.Now().Sub(named) + time.Minute
+	s.retention = h.clk.WallNow().Time().Sub(named) + time.Minute
 	collect := func() {
 		s.gc = &gcPass{}
 		for s.gc != nil {
@@ -393,14 +393,14 @@ func TestTheWorkOfRetentionFollowsWhatItCloses(t *testing.T) {
 			}
 			h.clk.Advance(time.Minute)
 			s.pass(t)
-			ends = append(ends, h.clk.Now())
+			ends = append(ends, h.clk.WallNow().Time())
 		}
 		for range kept {
 			h.clk.Advance(time.Second)
 			s.put(t)
 			s.pass(t)
 		}
-		s.retention = h.clk.Now().Sub(ends[closed])
+		s.retention = h.clk.WallNow().Time().Sub(ends[closed])
 		s.work(t, store)
 		h.clk.Advance(2 * time.Hour)
 		s.retention += 2 * time.Hour

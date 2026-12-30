@@ -32,7 +32,7 @@ func TestPoolWindowOverrideSetsTrimSpanToHalfWindow(t *testing.T) {
 			}
 		})
 		pool.Start(ex)
-		wantFirst := v.Now().Add(win / 2)
+		wantFirst := v.WallNow().Time().Add(win / 2)
 		if quiet, next := ex.Quiet(); !quiet || !next.Equal(wantFirst) {
 			t.Fatalf("Quiet() = (%t, %v), want (true, %v)", quiet, next, wantFirst)
 		}
@@ -42,7 +42,7 @@ func TestPoolWindowOverrideSetsTrimSpanToHalfWindow(t *testing.T) {
 		if ran := ex.RunUntilQuiet(); ran[trimTaskName] != 1 {
 			t.Fatalf("RunUntilQuiet() = %v, want one trim at half window", ran)
 		}
-		wantNext := v.Now().Add(win / 2)
+		wantNext := v.WallNow().Time().Add(win / 2)
 		if quiet, next := ex.Quiet(); !quiet || !next.Equal(wantNext) {
 			t.Fatalf("Quiet() after trim = (%t, %v), want (true, %v)", quiet, next, wantNext)
 		}

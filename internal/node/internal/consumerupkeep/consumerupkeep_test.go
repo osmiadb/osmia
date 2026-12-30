@@ -199,7 +199,7 @@ func TestUnknownShardReturnsErrorInsteadOfPanicking(t *testing.T) {
 			Machine:      m,
 			CommittedLSN: func() logentry.LSN { return 0 },
 			Leading:      func() (shardcommit.Leader, error) { return &stubLeader{}, nil },
-			LeaderTime:   func() (time.Time, error) { return clk.Now(), nil },
+			LeaderTime:   func() (time.Time, error) { return clk.WallNow().Time(), nil },
 			HasLeader:    func() bool { return true },
 			WaitApplied:  func(context.Context) error { return nil },
 		}
@@ -254,7 +254,7 @@ func TestConsumerBackfillDiskFullFinishesWorkAndExpirePropagatesDiskFull(t *test
 			t.Fatal(err)
 		}
 		entry, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime:     ids.StampOf(clk.Now()),
+			LeaderTime:     ids.StampOf(clk.WallNow().Time()),
 			CatalogVersion: 1,
 			Mutations: []logentry.Mutation{
 				logentry.TablePut{Key: keyspace.NameKey(catalog.NoNamespace, catalog.PublicName), Value: pubName},
@@ -361,7 +361,7 @@ func TestFireScheduleReportsStatsCallback(t *testing.T) {
 			}
 		})
 		m := openTestMachine(t, clk, ex)
-		commitTime := clk.Now().Round(time.Microsecond)
+		commitTime := clk.WallNow().Time().Round(time.Microsecond)
 		leader := &stubLeader{answers: []commitrequest.Answer{{
 			Kind:       commitrequest.Committed,
 			LSN:        7,
@@ -464,7 +464,7 @@ func TestCompletedDueTriggersAgeZeroAndSize(t *testing.T) {
 			t.Fatal(err)
 		}
 		entry, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime:     ids.StampOf(clk.Now()),
+			LeaderTime:     ids.StampOf(clk.WallNow().Time()),
 			CatalogVersion: 1,
 			Mutations:      []logentry.Mutation{logentry.TablePut{Key: consumerkey.CompletedShardCountsKey(id), Value: raw}},
 		})
@@ -569,7 +569,7 @@ func TestBuildConsumerSetSinglePassEquivalenceAndSharedCache(t *testing.T) {
 			t.Fatal(err)
 		}
 		entry, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime:     ids.StampOf(clk.Now()),
+			LeaderTime:     ids.StampOf(clk.WallNow().Time()),
 			CatalogVersion: 1,
 			Mutations: []logentry.Mutation{
 				putName(catalog.NoNamespace, catalog.PublicName, catalog.PublicID, catalog.KindNamespace),
@@ -724,7 +724,7 @@ func TestBuildConsumerSetRejectsInvalidTenantTypeName(t *testing.T) {
 		inner := protowire.AppendVarint(protowire.AppendTag(nil, 3, protowire.VarintType), 1)
 		badDesc := protowire.AppendBytes(protowire.AppendTag(nil, 5, protowire.BytesType), inner)
 		entry, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime:     ids.StampOf(clk.Now()),
+			LeaderTime:     ids.StampOf(clk.WallNow().Time()),
 			CatalogVersion: 1,
 			Mutations: []logentry.Mutation{
 				logentry.TablePut{Key: keyspace.NameKey(catalog.NoNamespace, catalog.PublicName), Value: pubName},
@@ -763,7 +763,7 @@ func TestVersionCacheBoundsToFourAndEvictsOldest(t *testing.T) {
 		m1 := openTestMachine(t, clk, ex)
 		m2 := openTestMachine(t, clk, ex)
 		applyVer := func(m *statemachine.Machine, ver logentry.LSN) {
-			stamp := ids.StampOf(clk.Now())
+			stamp := ids.StampOf(clk.WallNow().Time())
 			if last, ok := m.LeaderTime().Get(); ok && stamp <= last {
 				stamp = last.Next()
 			}

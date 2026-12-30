@@ -56,7 +56,7 @@ func TestTheOutboxMetricsReadEachDataShard(t *testing.T) {
 
 		sh := n.dataShards[1]
 		g := outboxkey.OutboxGroup{Src: keyspace.ForTenant(testTenantType, "a"), Target: 9}
-		older := clk.Now().Add(-30 * time.Second).UnixMicro()
+		older := clk.WallNow().Time().Add(-30 * time.Second).UnixMicro()
 		// Stamp sits 20s ahead of date to confirm the gauge uses EmittedDate.
 		olderStamp := ids.Stamp(older + 20*time.Second.Microseconds())
 		oldKey, err := outboxkey.OutboxGroupAgeKey(olderStamp, g)
@@ -88,7 +88,7 @@ func TestTheOutboxMetricsReadEachDataShard(t *testing.T) {
 			t.Fatal(err)
 		}
 		g.Target = 10
-		newKey, err := outboxkey.OutboxGroupAgeKey(ids.StampOf(clk.Now()), g)
+		newKey, err := outboxkey.OutboxGroupAgeKey(ids.StampOf(clk.WallNow().Time()), g)
 		if err != nil {
 			t.Fatal(err)
 		}

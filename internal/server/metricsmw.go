@@ -23,11 +23,11 @@ func metricsInterceptor(_ Deps, reg *metrics.Registry) connect.ServerInterceptor
 	var osClock clock.Real
 	return func(next connect.ServerFunc) connect.ServerFunc {
 		return func(ctx context.Context, spec connect.Spec, stream connect.ServerStream) error {
-			start := osClock.Now()
+			start := osClock.MonoNow()
 			err := next(ctx, spec, stream)
 			method := spec.Procedure[strings.LastIndex(spec.Procedure, "/")+1:]
 			if spec.StreamType != connect.StreamTypeBidi {
-				reg.RPCTook(method, osClock.Now().Sub(start))
+				reg.RPCTook(method, osClock.MonoNow().Sub(start))
 			}
 			reg.RPCEnded(method, grpcCodeName(err), errorReason(err))
 			return err

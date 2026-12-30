@@ -80,7 +80,7 @@ func TestWalFromNewShardAfterRetentionClose(t *testing.T) {
 	h.put(t, shard2, "b", "2")
 	h.put(t, shard2, "c", "3")
 	h.heldLSN[shard2] = cpLSN
-	now := h.clk.Now()
+	now := h.clk.WallNow().Time()
 	s.startPass(ids.StampOf(now), ids.EpochMicrosOf(now), true)
 	for s.Shipper.pass != nil {
 		if err := s.stepPass(t.Context()); err != nil {
@@ -398,7 +398,7 @@ func TestGapErrorReportsNearestRestorableBounds(t *testing.T) {
 	beforeCommit, _ := l.led.Last().Get()
 	h.clk.Advance(time.Second)
 	h.put(t, tenant, "x", "1")
-	inside := h.clk.Now()
+	inside := h.clk.WallNow().Time()
 	h.put(t, tenant, "x", "2")
 	h.reclaimedBelow[tenant] = logentry.LSN(len(h.entries[tenant]))
 	h.checkpoint(t, tenant)
@@ -734,7 +734,7 @@ func TestWALReleasedOnlyAfterLookProofAndLagStaysUnreset(t *testing.T) {
 	// While unproved, an idle startPass must not reset lastCompleted (guards W9).
 	prevComplete := l.lastCompleted
 	h.clk.Advance(5 * time.Second)
-	now := h.clk.Now()
+	now := h.clk.WallNow().Time()
 	l.startPass(ids.StampOf(now), ids.EpochMicrosOf(now), false)
 	if l.lastCompleted != prevComplete {
 		t.Fatalf("lastCompleted advanced before Look proof: %v -> %v (W9)", prevComplete, l.lastCompleted)
@@ -749,7 +749,7 @@ func TestWALReleasedOnlyAfterLookProofAndLagStaysUnreset(t *testing.T) {
 	}
 	// With no new entries and less than keepaliveInterval elapsed, startPass must stay idle (kills W7b).
 	h.clk.Advance(20 * time.Second)
-	now = h.clk.Now()
+	now = h.clk.WallNow().Time()
 	l.startPass(ids.StampOf(now), ids.EpochMicrosOf(now), false)
 	if l.Shipper.pass != nil {
 		t.Fatal("startPass started a commit 20s after last commit with no new entries (W7b)")
@@ -797,7 +797,7 @@ func TestRestartWithRolledBackClockAdvancesWatermarkFloor(t *testing.T) {
 	h.clk.Advance(time.Minute)
 	h.put(t, tenant, "x", "1")
 	l.pass(t)
-	cut := h.clk.Now()
+	cut := h.clk.WallNow().Time()
 	if h.watermarkFloor.Before(cut) {
 		t.Fatalf("AdvanceWatermarkFloor not called with cut %s (got %s) (W10)", cut, h.watermarkFloor)
 	}
@@ -817,7 +817,7 @@ func TestRetentionEqualCutRemapsToEarliestCommit(t *testing.T) {
 	l.pass(t)
 	h.clk.Advance(time.Second)
 	l.pass(t) // commit A (restorable)
-	eqCutTime := h.clk.Now().Add(time.Second)
+	eqCutTime := h.clk.WallNow().Time().Add(time.Second)
 	h.clk.Advance(time.Second)
 	h.put(t, tenant, "x", "1b")
 	l.pass(t)
@@ -837,7 +837,7 @@ func TestRetentionEqualCutRemapsToEarliestCommit(t *testing.T) {
 	// Set retention to 0s (via 1s and clock - 1s? Actually retention=1s, clock unchanged so edge = eqCut - 1s? No, edge = eqCut + 1s so Search returns false and closeOld falls back to last restorable commit!).
 	l.retention = time.Second
 	h.clk.Advance(2 * time.Second)
-	if err := l.closeOld(t.Context(), h.clk.Now()); err != nil {
+	if err := l.closeOld(t.Context(), h.clk.WallNow().Time()); err != nil {
 		t.Fatal(err)
 	}
 	known, ok := l.led.Item()
@@ -856,7 +856,7 @@ func TestRetentionEqualCutRemapsToEarliestCommit(t *testing.T) {
 func TestRestoreCrossShardFloors(t *testing.T) {
 	store, h := objstore.NewMem(), realHost(t)
 	l := startLife(t, store, h)
-	baseCut := h.clk.Now()
+	baseCut := h.clk.WallNow().Time()
 	cutTime := baseCut.Add(2 * time.Second)
 	lateTime := baseCut.Add(10 * time.Second)
 
@@ -960,7 +960,7 @@ func TestRestoreCrossShardFloors(t *testing.T) {
 	t.Run("missing_referenced_global_and_meta_floors", func(t *testing.T) {
 		sg, hg := objstore.NewMem(), realHost(t)
 		lg := startLife(t, sg, hg)
-		ct := hg.clk.Now().Add(2 * time.Second)
+		ct := hg.clk.WallNow().Time().Add(2 * time.Second)
 		raw, err := logentry.EncodeEntry(logentry.Entry{
 			LSN: 1, LeaderTime: ids.StampOf(ct), CatalogVersion: 1, ShardMapEpoch: 1,
 			RefLSN:    opt.Some(logentry.LSN(5)),
@@ -978,7 +978,7 @@ func TestRestoreCrossShardFloors(t *testing.T) {
 
 		sm, hm := objstore.NewMem(), realHost(t)
 		lm := startLife(t, sm, hm)
-		ct2 := hm.clk.Now().Add(2 * time.Second)
+		ct2 := hm.clk.WallNow().Time().Add(2 * time.Second)
 		raw2, err := logentry.EncodeEntry(logentry.Entry{
 			LSN: 1, LeaderTime: ids.StampOf(ct2), CatalogVersion: 5, ShardMapEpoch: 1,
 			Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte("x"), Value: []byte("cat")}},
@@ -1052,7 +1052,7 @@ func TestAdoptLocalBehindAndReaderLogMoveRetry(t *testing.T) {
 					return
 				}
 				fl := backupfmt.Floor{Closed: head.Commit.Commit.Place, Oldest: head.Commit.Commit.Place, OldestTime: head.Commit.Commit.CutTime}
-				_ = l.led.Close(context.Background(), h.clk.Now(), fl, backupfmt.DurationNanos(time.Hour))
+				_ = l.led.Close(context.Background(), h.clk.WallNow().Time(), fl, backupfmt.DurationNanos(time.Hour))
 				_ = store.Delete(context.Background(), oldCommitKey)
 			}
 		},
@@ -1299,11 +1299,11 @@ type advancingClock struct {
 	step atomic.Int64
 }
 
-func (c *advancingClock) Now() time.Time {
+func (c *advancingClock) WallNow() clock.Wall {
 	if d := time.Duration(c.step.Load()); d > 0 {
 		c.base.AdvanceWall(d)
 	}
-	return c.base.Now()
+	return c.base.WallNow()
 }
 
 func (c *advancingClock) MonoNow() clock.Mono {
@@ -1462,7 +1462,7 @@ func TestStepDoesNotStopOnSlowUnrestorableRestart(t *testing.T) {
 					if wakeAt.IsZero() {
 						t.Fatalf("backup task became idle forever (sawRangeStep=%t, appended=%t)", sawRangeStep, appended)
 					}
-					if d := wakeAt.Sub(h.clk.Now()); d > 0 {
+					if d := wakeAt.Sub(h.clk.WallNow().Time()); d > 0 {
 						h.clk.Advance(d)
 					}
 				}

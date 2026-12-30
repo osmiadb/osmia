@@ -93,7 +93,7 @@ func TestSettleDueErrorBranches(t *testing.T) {
 				},
 				kept: []keptDelivery{{
 					msg:      &osmiav1.DeliveredMessage{Seq: 7, DeliverCount: 1, Receipt: "rcpt"},
-					deadline: clock.Real{}.Now().Add(-time.Second),
+					deadline: clock.Real{}.MonoNow().Add(-time.Second),
 				}},
 			}
 			err := cw.settleDue(ctx)

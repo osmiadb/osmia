@@ -102,14 +102,14 @@ type backClock struct {
 	reads int
 }
 
-func (c *backClock) Now() time.Time {
+func (c *backClock) WallNow() clock.Wall {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.reads++
 	if c.reads > 10 {
-		return c.base.Now().Add(-time.Hour)
+		return c.base.WallNow().Add(-time.Hour)
 	}
-	return c.base.Now()
+	return c.base.WallNow()
 }
 
 func (c *backClock) MonoNow() clock.Mono { return c.base.MonoNow() }

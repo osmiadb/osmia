@@ -64,7 +64,7 @@ func resumeMetaOnly(t *testing.T, n *Node) {
 	t.Helper()
 	raw, err := catalog.EncodeControlState(catalog.ControlState{
 		BackgroundPaused:     false,
-		ScheduleResumeMicros: opt.Some(ids.EpochMicros(n.o.Clock.Now().UnixMicro())),
+		ScheduleResumeMicros: opt.Some(ids.EpochMicros(n.o.Clock.WallNow().Time().UnixMicro())),
 	})
 	if err != nil {
 		t.Fatal(err)

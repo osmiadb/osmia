@@ -378,7 +378,7 @@ func TestCloneOnlineConcurrencyCausalityChunkingAuthAndEviction(t *testing.T) {
 		"aud": "osmia",
 		"sub": "u1",
 		"tid": tnA,
-		"exp": (clock.Real{}).Now().Add(time.Hour).Unix(),
+		"exp": (clock.Real{}).WallNow().Time().Add(time.Hour).Unix(),
 	})
 	boundCl := newBearerClient(t, s, boundJWT)
 	if st, err := boundCl.db.Clone(t.Context(), &osmiav1.CloneRequest{}); err == nil {

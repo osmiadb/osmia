@@ -40,7 +40,7 @@ func testCertPair(t *testing.T) (caPEM []byte, serverCert tls.Certificate) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	now := (clock.Real{}).Now()
+	now := (clock.Real{}).WallNow().Time()
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(1),
 		Subject:      pkix.Name{CommonName: "osmia-cli-test"},
@@ -453,7 +453,7 @@ func TestReadyCLIStalledBodyAndTimeout(t *testing.T) {
 	t.Run("stalled_200_times_out_at_5s", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			clk := clock.Real{}
-			start := clk.Now()
+			start := clk.MonoNow()
 			var stdout, stderr bytes.Buffer
 			code := runReadyWithTransport(t.Context(), []string{"--addr", "127.0.0.1:7600"}, IO{
 				Stdout:    &stdout,
@@ -467,7 +467,7 @@ func TestReadyCLIStalledBodyAndTimeout(t *testing.T) {
 					Request:    req,
 				}, nil
 			}))
-			elapsed := clk.Now().Sub(start)
+			elapsed := clk.MonoNow().Sub(start)
 			if code != clidefs.ExitCode1 || stdout.Len() != 0 || stderr.Len() == 0 {
 				t.Fatalf("stalled 200 body = (code=%d, out=%q, err=%q), want (1, \"\", non-empty)", code.Code(), stdout.String(), stderr.String())
 			}

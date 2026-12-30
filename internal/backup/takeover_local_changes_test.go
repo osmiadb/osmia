@@ -224,10 +224,10 @@ func TestTakeoverLocalChangesRefusalAndFlagLifecycle(t *testing.T) {
 					writeLogItem(t, store, destID, 2, backupfmt.StartItem{
 						Version:   backupfmt.LogItemVersion,
 						ID:        makeItemID(t, 77),
-						WrittenAt: backupfmt.UnixNanos(host.clk.Now().UnixNano()),
+						WrittenAt: backupfmt.UnixNanos(host.clk.WallNow().Time().UnixNano()),
 						Identity:  otherID,
 						Current:   backupfmt.HistoryRef{Index: 2, ID: otherHist},
-						Floor:     opt.Some(backupfmt.Floor{Closed: p, Oldest: p, OldestTime: backupfmt.UnixNanos(host.clk.Now().UnixNano())}),
+						Floor:     opt.Some(backupfmt.Floor{Closed: p, Oldest: p, OldestTime: backupfmt.UnixNanos(host.clk.WallNow().Time().UnixNano())}),
 					})
 				}
 			},
@@ -257,7 +257,7 @@ func TestTakeoverLocalChangesRefusalAndFlagLifecycle(t *testing.T) {
 		first, _ := firstOpt.Get()
 		destID := backupfmt.DestinationIDOf(first.Item.ItemID())
 		p := backupfmt.Place{History: 1, Seq: 1}
-		fl := backupfmt.Floor{Closed: p, Oldest: p, OldestTime: backupfmt.UnixNanos(host.clk.Now().UnixNano())}
+		fl := backupfmt.Floor{Closed: p, Oldest: p, OldestTime: backupfmt.UnixNanos(host.clk.WallNow().Time().UnixNano())}
 		injected := false
 		confirms := 0
 		res, err := Takeover(t.Context(), TakeoverOptions{
@@ -282,7 +282,7 @@ func TestTakeoverLocalChangesRefusalAndFlagLifecycle(t *testing.T) {
 					writeLogItem(t, store, destID, 2, backupfmt.CloseItem{
 						Version:   backupfmt.LogItemVersion,
 						ID:        makeItemID(t, 88),
-						WrittenAt: backupfmt.UnixNanos(host.clk.Now().UnixNano()),
+						WrittenAt: backupfmt.UnixNanos(host.clk.WallNow().Time().UnixNano()),
 						Identity:  first.Item.ItemIdentity(),
 						Current:   first.Item.ItemCurrent(),
 						Floor:     fl,
@@ -327,7 +327,7 @@ func TestTakeoverLocalChangesRefusalAndFlagLifecycle(t *testing.T) {
 					writeLogItem(t, store2, destID2, 2, backupfmt.CloseItem{
 						Version:   backupfmt.LogItemVersion,
 						ID:        makeItemID(t, 89),
-						WrittenAt: backupfmt.UnixNanos(host2.clk.Now().UnixNano()),
+						WrittenAt: backupfmt.UnixNanos(host2.clk.WallNow().Time().UnixNano()),
 						Identity:  first2.Item.ItemIdentity(),
 						Current:   first2.Item.ItemCurrent(),
 						Floor:     fl,

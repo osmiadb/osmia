@@ -23,7 +23,7 @@ func TestRetentionWaitsForDAndSizeCapEvictsImmediately(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			v := clock.NewVirtual(clock.Real{})
 			sc := &wallShiftClock{base: v}
-			base := ids.EpochMicrosOf(sc.Now()).Time()
+			base := ids.EpochMicrosOf(sc.WallNow().Time()).Time()
 			tr, err := uptime.Open(nil, "", sc, true)
 			if err != nil {
 				t.Fatal(err)
@@ -76,7 +76,7 @@ func TestRetentionWaitsForDAndSizeCapEvictsImmediately(t *testing.T) {
 	t.Run("idle_far_deadline_zero_extra_scans", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			v := clock.NewVirtual(clock.Real{})
-			base := ids.EpochMicrosOf(v.Now()).Time()
+			base := ids.EpochMicrosOf(v.WallNow().Time()).Time()
 			tr, err := uptime.Open(nil, "", v, true)
 			if err != nil {
 				t.Fatal(err)
@@ -125,7 +125,7 @@ func TestRetentionWaitsForDAndSizeCapEvictsImmediately(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			v := clock.NewVirtual(clock.Real{})
 			sc := &wallShiftClock{base: v}
-			base := ids.EpochMicrosOf(sc.Now()).Time()
+			base := ids.EpochMicrosOf(sc.WallNow().Time()).Time()
 			tr, err := uptime.Open(nil, "", sc, true)
 			if err != nil {
 				t.Fatal(err)
@@ -191,11 +191,11 @@ type wallShiftClock struct {
 	offset time.Duration
 }
 
-func (c *wallShiftClock) Now() time.Time {
+func (c *wallShiftClock) WallNow() clock.Wall {
 	c.mu.Lock()
 	off := c.offset
 	c.mu.Unlock()
-	return c.base.Now().Add(off)
+	return c.base.WallNow().Add(off)
 }
 
 func (c *wallShiftClock) MonoNow() clock.Mono { return c.base.MonoNow() }

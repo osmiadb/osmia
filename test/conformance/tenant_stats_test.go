@@ -61,7 +61,7 @@ func TestTenantStatsAuthModesAndAll14Columns(t *testing.T) {
 		"aud":       "osmia",
 		"sub":       "tenant-admin",
 		"tenant_id": "org-1",
-		"exp":       (clock.Real{}).Now().Add(time.Hour).Unix(),
+		"exp":       (clock.Real{}).WallNow().Time().Add(time.Hour).Unix(),
 	})
 	boundAdmin := newBearerClient(t, e.s, boundJWT)
 

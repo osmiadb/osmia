@@ -5,9 +5,27 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/testkit/leakcheck"
 )
+
+type authEnabledSnapshot struct{ loopbackSnapshot }
+
+func (authEnabledSnapshot) AuthEnabled() bool { return true }
+
+func TestVerifyLoopbackPrincipalRejectsAuthEnabledAndNonLoopback(t *testing.T) {
+	p := LoopbackPrincipal()
+	if _, af := auth.VerifyLoopbackPrincipal(p, loopbackSnapshot{}); af != nil {
+		t.Fatalf("VerifyLoopbackPrincipal(loopback, disabled): %v", af)
+	}
+	if _, af := auth.VerifyLoopbackPrincipal(p, authEnabledSnapshot{}); af == nil {
+		t.Fatal("VerifyLoopbackPrincipal accepted snapshot with auth enabled")
+	}
+	if _, af := auth.VerifyLoopbackPrincipal(authz.Principal{}, loopbackSnapshot{}); af == nil {
+		t.Fatal("VerifyLoopbackPrincipal accepted zero principal")
+	}
+}
 
 func TestMain(m *testing.M) { os.Exit(leakcheck.Run(m)) }
 

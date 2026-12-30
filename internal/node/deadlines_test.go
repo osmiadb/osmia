@@ -25,11 +25,11 @@ type stateReadClock struct {
 	reads atomic.Int64
 }
 
-func (c *stateReadClock) Now() time.Time {
+func (c *stateReadClock) WallNow() clock.Wall {
 	if calledFrom("(*Adjudicator).ConsumerState") {
 		c.reads.Add(1)
 	}
-	return c.Clock.Now()
+	return c.Clock.WallNow()
 }
 
 // settleOn commits the settlement action of the delivery with the receipt,

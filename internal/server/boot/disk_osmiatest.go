@@ -68,7 +68,7 @@ func faultDisk(fsys vfs.FS, dataDir string, clk clock.Clock) (vfs.FS, func(func(
 		if err != nil {
 			return testport.DiskSpaceReply{}, err
 		}
-		return testport.DiskSpaceReply{AvailBytes: uint64(avail), UsedBytes: uint64(used), Now: clk.Now()}, nil
+		return testport.DiskSpaceReply{AvailBytes: uint64(avail), UsedBytes: uint64(used), Now: clk.WallNow().Time()}, nil
 	}
 	remove, err := testport.OnDiskSpace(apply)
 	if err != nil {

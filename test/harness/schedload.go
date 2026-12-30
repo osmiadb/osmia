@@ -29,7 +29,7 @@ func (k receiptKeeper) fill(p workload.TxOp) workload.TxOp {
 			params[at.Param] = v
 			out[at.Step].Params = params
 		}
-		now := clock.Real{}.Now()
+		now := clock.Real{}.WallNow().Time()
 		for _, s := range f.Soon {
 			at := now.Add(s.After)
 			set(s.Place, history.TimestampValue(at.Unix(), int32(at.Nanosecond())))

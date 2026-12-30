@@ -93,7 +93,6 @@ type EngineStore struct {
 	pool     *Pool
 	ownsPool bool
 	dir      string
-	clock    clock.Clock
 	fixed    base.Fixed
 	onBroken func(err error)
 
@@ -218,7 +217,7 @@ func Open(fsys vfs.FS, dir string, o Options) (*EngineStore, error) {
 	}()
 	s := &EngineStore{
 		pool: pool, ownsPool: ownsPool,
-		dir: dir, clock: o.Clock, fixed: fixed, onBroken: o.OnBroken,
+		dir: dir, fixed: fixed, onBroken: o.OnBroken,
 		stepSlot:     stepSlot,
 		brokenCtx:    brokenCtx,
 		cancelBroken: cancelBroken,
@@ -889,7 +888,7 @@ type EngineStats struct {
 }
 
 // Stats returns the numbers of the metrics of the Store. The age of the
-// oldest deletion is on the clock of the Store.
+// oldest deletion is on the timeline of the engine.
 func (s *EngineStore) Stats() (EngineStats, error) {
 	st, err := s.e.Stats()
 	if err != nil {
@@ -909,12 +908,7 @@ func (s *EngineStore) Stats() (EngineStats, error) {
 			out.StepBytes[i] = n
 		}
 	}
-	var now time.Time
-	if s.liveNow != nil {
-		now = base.UptimeOrigin().Add(max(0, s.liveNow()))
-	} else {
-		now = s.clock.Now()
-	}
+	now := s.e.Now()
 	if !st.DeletedOldest.IsZero() {
 		out.DeletedDataOldestAge = max(now.Sub(st.DeletedOldest), 0)
 	}

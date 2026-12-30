@@ -163,7 +163,7 @@ func Claim(ctx context.Context, cfg ClaimConfig) (id ids.DatabaseHistory, retErr
 		return ids.DatabaseHistory{}, err
 	}
 
-	id, err = led.Claim(ctx, clk.Now().UTC())
+	id, err = led.Claim(ctx, clk.WallNow().Time())
 	if err != nil {
 		return ids.DatabaseHistory{}, classify(err)
 	}

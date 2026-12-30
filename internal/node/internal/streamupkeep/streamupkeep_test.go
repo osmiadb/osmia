@@ -92,9 +92,9 @@ func newTestRunner(t *testing.T, clk clock.Clock, ex *background.Executor, m *st
 	}
 	r := New(Config{
 		Clock:         clk,
-		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.WallNow().Time()) },
 		WaitFor: func(d ids.EpochMicros) time.Duration {
-			return waitUntilDate(d, ids.EpochMicrosOf(clk.Now()), sweepInterval)
+			return waitUntilDate(d, ids.EpochMicrosOf(clk.WallNow().Time()), sweepInterval)
 		},
 		Executor:         ex,
 		DataShards:       []Shard{sh},
@@ -216,7 +216,7 @@ func TestStreamPromoteDiskFullFinishesWorkAndExpirePropagatesDiskFull(t *testing
 			expireID  ids.ObjectID = 78
 		)
 		entry, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime: ids.StampOf(clk.Now()),
+			LeaderTime: ids.StampOf(clk.WallNow().Time()),
 			Mutations: []logentry.Mutation{
 				logentry.TablePut{Key: streamkey.StreamShardSchedKey(promoteID, 100, 1), Value: []byte{1}},
 				logentry.TablePut{Key: streamkey.StreamShardAgeKey(expireID, 10, 1), Value: []byte{1}},
@@ -389,9 +389,9 @@ func TestWakeForCommitMoreWorkSurvivesMidPassWake(t *testing.T) {
 		entered, release := make(chan struct{}), make(chan struct{})
 		r := New(Config{
 			Clock:         clk,
-			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.WallNow().Time()) },
 			WaitFor: func(d ids.EpochMicros) time.Duration {
-				return waitUntilDate(d, ids.EpochMicrosOf(clk.Now()), sweepInterval)
+				return waitUntilDate(d, ids.EpochMicrosOf(clk.WallNow().Time()), sweepInterval)
 			},
 			Executor:         ex,
 			DataShards:       []Shard{sh},
@@ -463,9 +463,9 @@ func TestWakeForCommitConsumerSettleScopesRoomOnly(t *testing.T) {
 		}
 		r := New(Config{
 			Clock:         clk,
-			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.WallNow().Time()) },
 			WaitFor: func(d ids.EpochMicros) time.Duration {
-				return waitUntilDate(d, ids.EpochMicrosOf(clk.Now()), sweepInterval)
+				return waitUntilDate(d, ids.EpochMicrosOf(clk.WallNow().Time()), sweepInterval)
 			},
 			Executor:         ex,
 			DataShards:       []Shard{sh},

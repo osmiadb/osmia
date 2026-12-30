@@ -61,7 +61,9 @@ func anyOverlapAfter(recs []oracleRecord, pick func(oracleRecord) []Range, snap 
 
 type monoFuncClock func() clock.Mono
 
-func (f monoFuncClock) Now() time.Time      { return time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC) }
+func (f monoFuncClock) WallNow() clock.Wall {
+	return clock.WallOf(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
+}
 func (f monoFuncClock) MonoNow() clock.Mono { return f() }
 
 // TestCommitHistoryFullOracleModel compares conflict, watchOnly, and backfill

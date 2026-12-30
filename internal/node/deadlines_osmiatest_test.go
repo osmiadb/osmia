@@ -39,7 +39,7 @@ var deadlineCases = map[adjudicator.DeadlineKind]deadlineCase{
 	adjudicator.DeadlineScheduled: func(t *testing.T, n *Node, _ *background.Executor, clk *clock.Virtual) (time.Time, func() bool) {
 		def := testStream()
 		def.ID = createStream(t, n, "s", *def)
-		at := clk.Now().Add(deadlineDelay)
+		at := clk.WallNow().Time().Add(deadlineDelay)
 		emitScheduled(t, n, def.ID, *def, "", 1, at)
 		return at, func() bool { return visibleCount(t, n.global, def.ID) == 1 }
 	},
@@ -47,13 +47,13 @@ var deadlineCases = map[adjudicator.DeadlineKind]deadlineCase{
 		def := testStream()
 		def.MaxAge = opt.Some(ids.DurationMicrosOf(deadlineDelay))
 		def.ID = createStream(t, n, "s", *def)
-		at := clk.Now().Add(deadlineDelay)
+		at := clk.WallNow().Time().Add(deadlineDelay)
 		emitEvents(t, n, def.ID, *def, "", 1)
 		return at, func() bool { return visibleCount(t, n.global, def.ID) == 0 }
 	},
 	adjudicator.DeadlineAckWait: func(t *testing.T, n *Node, _ *background.Executor, clk *clock.Virtual) (time.Time, func() bool) {
 		stream, id := deliveryConsumer(t, n, ids.DurationMicrosOf(deadlineDelay), 1, 1)
-		at := clk.Now().Add(deadlineDelay)
+		at := clk.WallNow().Time().Add(deadlineDelay)
 		deliverOne(t, n, stream, id)
 		return at, func() bool { return deadLetters(t, n, id) == 1 }
 	},
@@ -72,7 +72,7 @@ var deadlineCases = map[adjudicator.DeadlineKind]deadlineCase{
 		if err != nil {
 			t.Fatal(err)
 		}
-		at := clk.Now().Add(deadlineDelay)
+		at := clk.WallNow().Time().Add(deadlineDelay)
 		settleOn(t, n, n.global, stream, id, d.Receipt, commitrequest.SettleNak, deadlineDelay)
 		if err := w.AddCredits(1); err != nil {
 			t.Fatal(err)
@@ -90,7 +90,7 @@ var deadlineCases = map[adjudicator.DeadlineKind]deadlineCase{
 		id := uint64(createConsumer(t, n, "w", def, "jobs", c))
 		emitEvents(t, n, def.ID, *def, "", 1)
 		d := deliverOn(t, n, n.global, def.ID, id, 1)
-		at := clk.Now().Add(deadlineDelay)
+		at := clk.WallNow().Time().Add(deadlineDelay)
 		settleOn(t, n, n.global, def.ID, id, d[0].Receipt, commitrequest.SettleTerm, 0)
 		if got := deadLetters(t, n, id); got != 1 {
 			t.Fatalf("after the TERM, the DLQ has %d events, want 1", got)
@@ -105,7 +105,7 @@ var deadlineCases = map[adjudicator.DeadlineKind]deadlineCase{
 		id := uint64(createConsumer(t, n, "w", def, "jobs", c))
 		emitEvents(t, n, def.ID, *def, "", 1)
 		d := deliverOn(t, n, n.global, def.ID, id, 1)
-		at := clk.Now().Add(deadlineDelay)
+		at := clk.WallNow().Time().Add(deadlineDelay)
 		settleOn(t, n, n.global, def.ID, id, d[0].Receipt, commitrequest.SettleAck, 0)
 		if got := keysOf(t, n, consumerkey.CompletedEventGroupSpan(ids.ObjectID(id))); got == 0 {
 			t.Fatalf("after the ACK, completed_event has no keys")
@@ -116,9 +116,9 @@ var deadlineCases = map[adjudicator.DeadlineKind]deadlineCase{
 	},
 	adjudicator.DeadlineScheduleFire: func(t *testing.T, n *Node, _ *background.Executor, clk *clock.Virtual) (time.Time, func() bool) {
 		s := pausedScheduleDef()
-		s.Cron, s.PausedAt, s.Anchor = "* * * * *", opt.None[ids.EpochMicros](), catalog.StampAt(ids.EpochMicrosOf(clk.Now()))
+		s.Cron, s.PausedAt, s.Anchor = "* * * * *", opt.None[ids.EpochMicros](), catalog.StampAt(ids.EpochMicrosOf(clk.WallNow().Time()))
 		id := createSchedule(t, n, "tick", s)
-		at := clk.Now().Truncate(time.Minute).Add(time.Minute)
+		at := clk.WallNow().Time().Truncate(time.Minute).Add(time.Minute)
 		return at, func() bool {
 			st := readState(t, n.global, func(v *statemachine.View) (streamkey.ScheduleState, error) {
 				return consumerupkeep.ReadScheduleState(v, id)
@@ -154,7 +154,7 @@ func TestThePassRunsAtEachKindOfDeadline(t *testing.T) {
 				boundedQuiet(t, ex)
 				at, ran := setup(t, n, ex, clk)
 				boundedQuiet(t, ex)
-				if d := at.Add(-time.Microsecond).Sub(clk.Now()); d > 0 {
+				if d := at.Add(-time.Microsecond).Sub(clk.WallNow().Time()); d > 0 {
 					advance(t, clk, d)
 				}
 				boundedQuiet(t, ex)

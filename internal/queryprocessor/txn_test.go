@@ -47,7 +47,7 @@ var t0 = time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 // fixedClock is a clock whose time the test sets.
 type fixedClock struct{ now time.Time }
 
-func (c *fixedClock) Now() time.Time      { return c.now }
+func (c *fixedClock) WallNow() clock.Wall { return clock.WallOf(c.now) }
 func (c *fixedClock) MonoNow() clock.Mono { return clock.MonoFromElapsed(c.now.Sub(t0)) }
 
 // recordingLog is a Journal in memory that keeps the bytes of each entry
@@ -226,9 +226,9 @@ func startOnWithStats(ctx context.Context, log journal.Log, views *statemachine.
 		// The shard sends the events of EMIT ASYNC INTO.
 		ShardID:       "shard_1",
 		ShardMapEpoch: func() ids.ShardMapEpoch { return 1 },
-		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(c.Now()) },
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(c.WallNow().Time()) },
 	})
-	return Start(ctx, Config{Storage: state, Journal: log, Adjudicator: &testAdjudicator{Adjudicator: adj}, Clock: c, Metrics: metrics, PendingAudits: NewPendingAudits(), Stats: stats, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(c.Now()) }})
+	return Start(ctx, Config{Storage: state, Journal: log, Adjudicator: &testAdjudicator{Adjudicator: adj}, Clock: c, Metrics: metrics, PendingAudits: NewPendingAudits(), Stats: stats, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(c.WallNow().Time()) }})
 }
 
 // stateViews is the State Machine as the Query Processor asks it for

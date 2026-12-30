@@ -112,5 +112,5 @@ func makeTestDDLJobRecord(t *testing.T, idHex string, tableID ids.ObjectID, stat
 
 type fixupFixedClock struct{ now time.Time }
 
-func (c fixupFixedClock) Now() time.Time      { return c.now }
+func (c fixupFixedClock) WallNow() clock.Wall { return clock.WallOf(c.now) }
 func (c fixupFixedClock) MonoNow() clock.Mono { return clock.MonoFromElapsed(0) }

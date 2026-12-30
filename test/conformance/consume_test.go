@@ -988,7 +988,7 @@ func TestSIGTERMEndsTheStreamsOfConsume(t *testing.T) {
 	cs := cl.consume(t, "w")
 	cs.credit(t, 1)
 	cs.quiet(t)
-	start := osClock.Now()
+	start := osClock.MonoNow()
 	if err := s.p.proc.Signal(syscall.SIGTERM); err != nil {
 		t.Fatalf("send SIGTERM to osmia: %v", err)
 	}
@@ -996,7 +996,7 @@ func TestSIGTERMEndsTheStreamsOfConsume(t *testing.T) {
 	if code := s.p.wait(t); code != 0 {
 		t.Errorf("osmia exited with %d after SIGTERM, want 0", code)
 	}
-	if took := osClock.Now().Sub(start); took > 10*time.Second {
+	if took := osClock.MonoNow().Sub(start); took > 10*time.Second {
 		t.Errorf("osmia took %s to stop with a stream of Consume, want less than the wait for the requests in progress", took)
 	}
 }
@@ -1107,7 +1107,7 @@ func TestSIGTERMEndsAStreamOfConsumeBeforeItsSubscribeInit(t *testing.T) {
 	// The server gets the headers of the stream on its own time, and shows
 	// no sign of them.
 	procrunner.WaitWallClockAdvance(t, consumeQuiet)
-	start := osClock.Now()
+	start := osClock.MonoNow()
 	if err := s.p.proc.Signal(syscall.SIGTERM); err != nil {
 		t.Fatalf("send SIGTERM to osmia: %v", err)
 	}
@@ -1115,7 +1115,7 @@ func TestSIGTERMEndsAStreamOfConsumeBeforeItsSubscribeInit(t *testing.T) {
 	if code := s.p.wait(t); code != 0 {
 		t.Errorf("osmia exited with %d after SIGTERM, want 0", code)
 	}
-	if took := osClock.Now().Sub(start); took > 10*time.Second {
+	if took := osClock.MonoNow().Sub(start); took > 10*time.Second {
 		t.Errorf("osmia took %s to stop with a stream of Consume before its SubscribeInit, want less than the wait for the requests in progress", took)
 	}
 }

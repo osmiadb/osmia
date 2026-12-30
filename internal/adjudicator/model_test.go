@@ -47,7 +47,7 @@ var t0 = time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 // fixedClock is a clock that stays at t0.
 type fixedClock struct{}
 
-func (fixedClock) Now() time.Time      { return t0 }
+func (fixedClock) WallNow() clock.Wall { return clock.WallOf(t0) }
 func (fixedClock) MonoNow() clock.Mono { return clock.MonoFromElapsed(0) }
 
 // journal is a Journal in memory. It gives the LSNs after the LSN that it
@@ -256,7 +256,7 @@ func TestTheFloorMakesTheEntriesOfAnEarlierTermUnnecessary(t *testing.T) {
 				for _, term := range sequences(writeSets, 2) {
 					floor := logentry.LSN(m)
 					j := newJournal(floor)
-					a := Start(Config{Journal: j, Clock: fixedClock{}, Floor: floor, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+					a := Start(Config{Journal: j, Clock: fixedClock{}, Floor: floor, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 					log := append([]modelEntry(nil), earlier...)
 					for _, w := range term {
 						ans := commit(t, a, write(j.last, w...))
@@ -400,7 +400,7 @@ func TestTheAdjudicatorDecidesAsTheModel(t *testing.T) {
 		floor := logentry.LSN(r.IntN(3))
 		j := newJournal(floor)
 		const budget = 6
-		a := Start(Config{Journal: j, Clock: fixedClock{}, Floor: floor, ObjectIDs: 10, MaxHistoryBytes: budget, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+		a := Start(Config{Journal: j, Clock: fixedClock{}, Floor: floor, ObjectIDs: 10, MaxHistoryBytes: budget, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 		m := &model{floor: floor, appended: floor, highest: 10}
 		for i := range 300 {
 			if r.IntN(5) == 0 {

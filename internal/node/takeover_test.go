@@ -76,7 +76,7 @@ func makeWonRecordFile(t *testing.T, destStore objstore.Store, oldDH ids.Databas
 		t.Fatal(err)
 	}
 	destID := backupfmt.DestinationIDOf(itemID)
-	now := backupfmt.UnixNanos(clock.Real{}.Now().UTC().UnixNano())
+	now := backupfmt.UnixNanos(clock.Real{}.WallNow().Time().UTC().UnixNano())
 	startItem := backupfmt.StartItem{
 		Version:   backupfmt.LogItemVersion,
 		ID:        itemID,

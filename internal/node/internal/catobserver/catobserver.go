@@ -14,8 +14,8 @@ package catobserver
 import (
 	"slices"
 	"sync"
-	"time"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 )
@@ -71,7 +71,7 @@ func (r *Registry) LastSnapshot() (authz.Snapshot, bool) {
 
 // Notify invokes every registered observer with snap, ver, and now if ver is
 // strictly greater than the highest version previously notified.
-func (r *Registry) Notify(snap authz.Snapshot, ver ids.CatalogVersion, now time.Time) {
+func (r *Registry) Notify(snap authz.Snapshot, ver ids.CatalogVersion, now clock.Wall) {
 	r.mu.Lock()
 	if ver <= r.last {
 		r.mu.Unlock()

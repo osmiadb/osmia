@@ -212,8 +212,8 @@ type wallJumpClock struct {
 	wallOffset atomic.Int64
 }
 
-func (c *wallJumpClock) Now() time.Time {
-	return c.Virtual.Now().Add(time.Duration(c.wallOffset.Load()))
+func (c *wallJumpClock) WallNow() clock.Wall {
+	return c.Virtual.WallNow().Add(time.Duration(c.wallOffset.Load()))
 }
 
 func TestPeriodicReloadRunsTwiceAfterBackwardWallJump(t *testing.T) {
@@ -222,7 +222,7 @@ func TestPeriodicReloadRunsTwiceAfterBackwardWallJump(t *testing.T) {
 		v := clock.NewVirtual(clock.Real{})
 		v.Freeze()
 		clk := &wallJumpClock{Virtual: v}
-		base := v.Now().UTC().Truncate(time.Second)
+		base := v.WallNow().Time().UTC().Truncate(time.Second)
 		certA, keyA := generateCertPair(t, "a", base.Add(24*time.Hour))
 		writeFile(t, fsys, "cert.pem", certA)
 		writeFile(t, fsys, "key.pem", keyA)

@@ -205,12 +205,12 @@ func TestStartupFetchStatsAndHTTPS(t *testing.T) {
 	defer func() { mustClose(t, "https manager", m.Close) }()
 
 	issuer := mustIssuer(t, 1, "alpha", srv.URL())
-	m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{issuer}}, 1, vclk.Now())
+	m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{issuer}}, 1, vclk.WallNow())
 	if got := m.Stats("local"); len(got) != 1 || got[0].NodeID != "local" || got[0].JwksFetchFailing || got[0].JwksFetchedAt.IsSome() {
 		t.Fatalf("initial stats = %+v", got)
 	}
 	// Version 0 ignored.
-	m.OnCatalogApplied(stubSnapshot{}, 0, vclk.Now())
+	m.OnCatalogApplied(stubSnapshot{}, 0, vclk.WallNow())
 	ex.RunUntilQuiet()
 
 	ks, ok := lookupReady(m.LookupKeys(t.Context(), issuer, opt.Some("k1")))
@@ -221,8 +221,8 @@ func TestStartupFetchStatsAndHTTPS(t *testing.T) {
 	if len(stats) != 1 || stats[0].Name.String() != "alpha" || stats[0].NodeID != "node-a" || stats[0].JwksFetchFailing {
 		t.Fatalf("stats after fetch = %+v", stats)
 	}
-	if at, ok := stats[0].JwksFetchedAt.Get(); !ok || !at.Equal(vclk.Now()) {
-		t.Fatalf("JwksFetchedAt = (%v, %v), want %v", at, ok, vclk.Now())
+	if at, ok := stats[0].JwksFetchedAt.Get(); !ok || !at.Equal(vclk.WallNow().Time()) {
+		t.Fatalf("JwksFetchedAt = (%v, %v), want %v", at, ok, vclk.WallNow().Time())
 	}
 	// Spurious wake with no due reason performs zero I/O.
 	before := srv.Requests()
@@ -260,7 +260,7 @@ func TestPeriodicRefresh64IssuersNotDelayedByHungIssuer(t *testing.T) {
 		}
 	}()
 
-	m.OnCatalogApplied(stubSnapshot{issuers: issuers}, 1, vclk.Now())
+	m.OnCatalogApplied(stubSnapshot{issuers: issuers}, 1, vclk.WallNow())
 	ex.RunUntilQuiet()
 	for i, iss := range issuers {
 		ks, ok := lookupReady(m.LookupKeys(t.Context(), iss, opt.Some("k1")))
@@ -308,7 +308,7 @@ func TestWaiterCoalescingFirstCallerCancelDoesNotAbortSiblings(t *testing.T) {
 	defer func() { mustClose(t, "server", srv.Close) }()
 
 	issuer := mustIssuer(t, 1, "shared", srv.URL())
-	m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{issuer}}, 1, vclk.Now())
+	m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{issuer}}, 1, vclk.WallNow())
 
 	// Caller 0 cancels before the background step runs; it must return immediately.
 	ctx0, cancel0 := context.WithCancel(t.Context())
@@ -354,7 +354,7 @@ func TestStage9CooldownFastFailUnknownKIDAndRetention(t *testing.T) {
 	// Initial fetch fails with 500 -> Stage 9 fast-fail during <10s cooldown.
 	srv.SetFault(jwkstest.Status(http.StatusInternalServerError))
 	issuer := mustIssuer(t, 1, "flaky", srv.URL())
-	m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{issuer}}, 1, vclk.Now())
+	m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{issuer}}, 1, vclk.WallNow())
 	ex.RunUntilQuiet()
 	if srv.Requests() != 1 {
 		t.Fatalf("initial requests = %d, want 1", srv.Requests())
@@ -396,7 +396,7 @@ func TestStage9CooldownFastFailUnknownKIDAndRetention(t *testing.T) {
 	if _, err := vclk.Advance(FailureCooldown); err != nil {
 		t.Fatalf("Advance: %v", err)
 	}
-	recoverAt := vclk.Now()
+	recoverAt := vclk.WallNow().Time()
 	recoverCall := testworkers.Start(1, func(int) error {
 		ks, ok := lookupReady(m.LookupKeys(t.Context(), issuer, opt.Some("k1")))
 		if !ok || !ks.HasKeyID("k1") {
@@ -490,7 +490,7 @@ func TestVirtualClockTimeoutAndImmediateCloseCancel(t *testing.T) {
 
 	srv.SetFault(jwkstest.HangUntilCancel())
 	issuer := mustIssuer(t, 1, "slow", srv.URL())
-	m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{issuer}}, 1, vclk.Now())
+	m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{issuer}}, 1, vclk.WallNow())
 	for srv.Requests() == 0 {
 		runtime.Gosched()
 	}
@@ -516,7 +516,7 @@ func TestVirtualClockTimeoutAndImmediateCloseCancel(t *testing.T) {
 	for srv.Requests() < 2 {
 		runtime.Gosched()
 	}
-	m.OnCatalogApplied(stubSnapshot{}, 2, vclk.Now())
+	m.OnCatalogApplied(stubSnapshot{}, 2, vclk.WallNow())
 	if got := m.Stats("local"); len(got) != 0 {
 		t.Fatalf("stats after drop = %+v, want empty", got)
 	}
@@ -526,7 +526,7 @@ func TestVirtualClockTimeoutAndImmediateCloseCancel(t *testing.T) {
 
 	// Manager.Close cancels an in-flight hung fetch immediately without
 	// advancing the virtual clock by 10s or logging a failure.
-	m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{issuer}}, 3, vclk.Now())
+	m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{issuer}}, 3, vclk.WallNow())
 	for srv.Requests() < 3 {
 		runtime.Gosched()
 	}
@@ -544,7 +544,7 @@ func TestBackwardWallClockStepKeepsNextRefreshAndCooldownOnElapsed(t *testing.T)
 	// Wrap Virtual so we can step time backward explicitly.
 	var offset atomic.Int64
 	steppedClk := funcClock{
-		now:  func() time.Time { return vclk.Now().Add(time.Duration(offset.Load())) },
+		now:  func() time.Time { return vclk.WallNow().Time().Add(time.Duration(offset.Load())) },
 		mono: vclk.MonoNow,
 	}
 	ex := background.New(background.Options{Clock: steppedClk, Stepped: true})
@@ -570,7 +570,7 @@ func TestBackwardWallClockStepKeepsNextRefreshAndCooldownOnElapsed(t *testing.T)
 		}),
 	}
 	issuer := mustIssuer(t, 1, "clockback", "http://127.0.0.1:1234/jwks.json")
-	m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{issuer}}, 1, steppedClk.Now())
+	m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{issuer}}, 1, steppedClk.WallNow())
 	ex.RunUntilQuiet()
 	if reqs.Load() != 1 {
 		t.Fatalf("initial reqs = %d, want 1", reqs.Load())
@@ -624,7 +624,7 @@ type funcClock struct {
 	mono func() clock.Mono
 }
 
-func (f funcClock) Now() time.Time      { return f.now() }
+func (f funcClock) WallNow() clock.Wall { return clock.WallOf(f.now()) }
 func (f funcClock) MonoNow() clock.Mono { return f.mono() }
 
 type countingReadCloser struct {
@@ -671,7 +671,7 @@ func TestBodyCapAndRedirectNoDrain(t *testing.T) {
 	}
 
 	issuer := mustIssuer(t, 1, "cap", "http://127.0.0.1:1234/jwks.json")
-	m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{issuer}}, 1, vclk.Now())
+	m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{issuer}}, 1, vclk.WallNow())
 	ex.RunUntilQuiet()
 	ks, ok := lookupReady(m.LookupKeys(t.Context(), issuer, opt.Some("k1")))
 	if !ok || !ks.HasKeyID("k1") {
@@ -724,7 +724,7 @@ func TestBodyCapAndRedirectNoDrain(t *testing.T) {
 	})
 	defer func() { mustClose(t, "m2", m2.Close) }()
 	ri := mustIssuer(t, 2, "redir", redir.URL())
-	m2.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{ri}}, 1, vclk.Now())
+	m2.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{ri}}, 1, vclk.WallNow())
 	ex.RunUntilQuiet()
 	if target.Requests() != 0 {
 		t.Fatalf("redirect target received %d requests, want 0", target.Requests())
@@ -758,11 +758,11 @@ func TestForcedOrderCatalogVersionsAndStaleFetchDrops(t *testing.T) {
 	issV1 := mustIssuer(t, 1, "v1_name", srv1.URL())
 	issV2 := mustIssuer(t, 1, "v2_name", srv2.URL())
 	w1 := testworkers.Start(1, func(int) error {
-		m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{issV1}}, 1, vclk.Now())
+		m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{issV1}}, 1, vclk.WallNow())
 		return nil
 	})
 	<-ver1Entered
-	m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{issV2}}, 2, vclk.Now())
+	m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{issV2}}, 2, vclk.WallNow())
 	close(releaseVer1)
 	if err := w1.Wait(); err != nil {
 		t.Fatal(err)
@@ -776,7 +776,7 @@ func TestForcedOrderCatalogVersionsAndStaleFetchDrops(t *testing.T) {
 	// 2. Same-URL ALTER updates name only and keeps cached keys without fetching.
 	beforeReqs := srv2.Requests()
 	issV3 := mustIssuer(t, 1, "v3_renamed", srv2.URL())
-	m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{issV3}}, 3, vclk.Now())
+	m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{issV3}}, 3, vclk.WallNow())
 	ex.RunUntilQuiet()
 	if srv2.Requests() != beforeReqs {
 		t.Fatalf("same-URL ALTER issued %d HTTP requests, want 0", srv2.Requests()-beforeReqs)
@@ -801,7 +801,7 @@ func TestForcedOrderCatalogVersionsAndStaleFetchDrops(t *testing.T) {
 	}
 	<-hookEntered
 	issV4 := mustIssuer(t, 1, "v4_newurl", srv1.URL())
-	m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{issV4}}, 4, vclk.Now())
+	m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{issV4}}, 4, vclk.WallNow())
 	close(releaseHook)
 	ex.RunUntilQuiet()
 	// Key must be "old" (from srv1 epoch 2), never overwritten by stale srv2 epoch 1.
@@ -825,7 +825,7 @@ func TestForcedOrderCatalogVersionsAndStaleFetchDrops(t *testing.T) {
 	}
 	<-dropEntered
 	dropCall := testworkers.Start(1, func(int) error {
-		m.OnCatalogApplied(stubSnapshot{}, 5, vclk.Now())
+		m.OnCatalogApplied(stubSnapshot{}, 5, vclk.WallNow())
 		return nil
 	})
 	// Wait until drop removed issuer 1 from byID before releasing stale fetch.
@@ -850,7 +850,7 @@ func TestForcedOrderCatalogVersionsAndStaleFetchDrops(t *testing.T) {
 	// 5. Recreate issuer with same ObjectID starts fresh.
 	m.hooks.beforeFetchCommit = nil
 	issV6 := mustIssuer(t, 1, "recreated", srv2.URL())
-	m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{issV6}}, 6, vclk.Now())
+	m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{issV6}}, 6, vclk.WallNow())
 	ex.RunUntilQuiet()
 	if ks, ok := lookupReady(m.LookupKeys(t.Context(), issV6, opt.Some("new"))); !ok || !ks.HasKeyID("new") {
 		t.Fatal("recreated issuer did not fetch fresh keys")
@@ -902,7 +902,7 @@ func TestSharedHostHungPathsDoNotStarveHealthyIssuers(t *testing.T) {
 
 	// Start all hung paths first and confirm all connect concurrently on the
 	// same HTTP/1.1 host:port.
-	m.OnCatalogApplied(stubSnapshot{issuers: hungIssuers}, 1, vclk.Now())
+	m.OnCatalogApplied(stubSnapshot{issuers: hungIssuers}, 1, vclk.WallNow())
 	for hungEntered.Load() < hungCount {
 		runtime.Gosched()
 	}
@@ -910,7 +910,7 @@ func TestSharedHostHungPathsDoNotStarveHealthyIssuers(t *testing.T) {
 	all := make([]authz.IssuerEntry, 0, hungCount+healthyCount)
 	all = append(all, hungIssuers...)
 	all = append(all, healthyIssuers...)
-	m.OnCatalogApplied(stubSnapshot{issuers: all}, 2, vclk.Now())
+	m.OnCatalogApplied(stubSnapshot{issuers: all}, 2, vclk.WallNow())
 
 	for {
 		readyCount := 0
@@ -963,7 +963,7 @@ func TestLookupKeysClockReadUnderMutex(t *testing.T) {
 	var pauseOnce atomic.Bool
 
 	clk := funcClock{
-		now: vclk.Now,
+		now: func() time.Time { return vclk.WallNow().Time() },
 		mono: func() clock.Mono {
 			if armed.Load() {
 				if m.mu.TryLock() {
@@ -1016,7 +1016,7 @@ func TestLookupKeysClockReadUnderMutex(t *testing.T) {
 	}
 
 	// Initial failure establishes lastAttemptAt so LookupKeys evaluates cooldown.
-	m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{issuer}}, 1, vclk.Now())
+	m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{issuer}}, 1, vclk.WallNow())
 	ex.RunUntilQuiet()
 	if reqs.Load() != 1 {
 		t.Fatalf("initial reqs = %d, want 1", reqs.Load())
@@ -1109,7 +1109,7 @@ func TestTheDropOfAnIssuerDoesNotWaitForItsFetchAndCloseDoes(t *testing.T) {
 			}),
 		}
 		issuer := mustIssuer(t, 1, "dropwait", "http://127.0.0.1:1234/jwks.json")
-		m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{issuer}}, 1, vclk.Now())
+		m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{issuer}}, 1, vclk.WallNow())
 		fetch := make(chan struct{})
 		go func() {
 			defer close(fetch)
@@ -1120,7 +1120,7 @@ func TestTheDropOfAnIssuerDoesNotWaitForItsFetchAndCloseDoes(t *testing.T) {
 		dropped := make(chan struct{})
 		go func() {
 			defer close(dropped)
-			m.OnCatalogApplied(stubSnapshot{}, 2, vclk.Now())
+			m.OnCatalogApplied(stubSnapshot{}, 2, vclk.WallNow())
 		}()
 		synctest.Wait()
 		if !isClosed(dropped) {
@@ -1165,7 +1165,7 @@ func TestBackwardClockStepOnNewIssuerAndURLChangeFetchesImmediately(t *testing.T
 	vclk.Freeze()
 	var offset atomic.Int64
 	steppedClk := funcClock{
-		now:  func() time.Time { return vclk.Now().Add(time.Duration(offset.Load())) },
+		now:  func() time.Time { return vclk.WallNow().Time().Add(time.Duration(offset.Load())) },
 		mono: vclk.MonoNow,
 	}
 	ex := background.New(background.Options{Clock: steppedClk, Stepped: true})
@@ -1198,7 +1198,7 @@ func TestBackwardClockStepOnNewIssuerAndURLChangeFetchesImmediately(t *testing.T
 	}
 
 	iss1 := mustIssuer(t, 1, "backnew", "http://127.0.0.1:1234/v1/jwks.json")
-	m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{iss1}}, 1, steppedClk.Now())
+	m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{iss1}}, 1, steppedClk.WallNow())
 	// Step clock backward before the first step runs.
 	offset.Store(-int64(time.Hour))
 	ex.RunUntilQuiet()
@@ -1210,7 +1210,7 @@ func TestBackwardClockStepOnNewIssuerAndURLChangeFetchesImmediately(t *testing.T
 	}
 
 	iss2 := mustIssuer(t, 1, "backnew", "http://127.0.0.1:1234/v2/jwks.json")
-	m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{iss2}}, 2, steppedClk.Now())
+	m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{iss2}}, 2, steppedClk.WallNow())
 	// Step clock backward again before the URL-change step runs.
 	offset.Store(-int64(2 * time.Hour))
 	ex.RunUntilQuiet()
@@ -1226,7 +1226,7 @@ func TestCloseInFlightUnblocksLookupWaiters(t *testing.T) {
 	t.Run("drop", func(t *testing.T) {
 		vclk, _, m, _ := newTestEnv(t, true)
 		iss := mustIssuer(t, 1, "waiter_drop", "http://127.0.0.1:1234/v1/jwks.json")
-		m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{iss}}, 1, vclk.Now())
+		m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{iss}}, 1, vclk.WallNow())
 		waiter := testworkers.Start(1, func(int) error {
 			if _, ok := lookupReady(m.LookupKeys(t.Context(), iss, opt.None[string]())); ok {
 				return errors.New("expected KeysUnavailable on drop")
@@ -1234,7 +1234,7 @@ func TestCloseInFlightUnblocksLookupWaiters(t *testing.T) {
 			return nil
 		})
 		waitForInFlight(m, iss.ID)
-		m.OnCatalogApplied(stubSnapshot{}, 2, vclk.Now())
+		m.OnCatalogApplied(stubSnapshot{}, 2, vclk.WallNow())
 		if err := waiter.Wait(); err != nil {
 			t.Fatal(err)
 		}
@@ -1244,7 +1244,7 @@ func TestCloseInFlightUnblocksLookupWaiters(t *testing.T) {
 		vclk, _, m, _ := newTestEnv(t, true)
 		iss1 := mustIssuer(t, 1, "waiter_url", "http://127.0.0.1:1234/v1/jwks.json")
 		iss2 := mustIssuer(t, 1, "waiter_url", "http://127.0.0.1:1234/v2/jwks.json")
-		m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{iss1}}, 1, vclk.Now())
+		m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{iss1}}, 1, vclk.WallNow())
 		waiter := testworkers.Start(1, func(int) error {
 			if _, ok := lookupReady(m.LookupKeys(t.Context(), iss1, opt.None[string]())); ok {
 				return errors.New("expected KeysUnavailable on jwks_url change")
@@ -1252,7 +1252,7 @@ func TestCloseInFlightUnblocksLookupWaiters(t *testing.T) {
 			return nil
 		})
 		waitForInFlight(m, iss1.ID)
-		m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{iss2}}, 2, vclk.Now())
+		m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{iss2}}, 2, vclk.WallNow())
 		if err := waiter.Wait(); err != nil {
 			t.Fatal(err)
 		}
@@ -1261,7 +1261,7 @@ func TestCloseInFlightUnblocksLookupWaiters(t *testing.T) {
 	t.Run("close", func(t *testing.T) {
 		vclk, _, m, _ := newTestEnv(t, true)
 		iss := mustIssuer(t, 1, "waiter_close", "http://127.0.0.1:1234/v1/jwks.json")
-		m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{iss}}, 1, vclk.Now())
+		m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{iss}}, 1, vclk.WallNow())
 		waiter := testworkers.Start(1, func(int) error {
 			if _, ok := lookupReady(m.LookupKeys(t.Context(), iss, opt.None[string]())); ok {
 				return errors.New("expected KeysUnavailable on Manager.Close")
@@ -1294,7 +1294,7 @@ func TestPeriodicRefreshIgnoresBackwardWallJump(t *testing.T) {
 	v.Freeze()
 	var offset atomic.Int64
 	clk := funcClock{
-		now:  func() time.Time { return v.Now().Add(time.Duration(offset.Load())) },
+		now:  func() time.Time { return v.WallNow().Time().Add(time.Duration(offset.Load())) },
 		mono: v.MonoNow,
 	}
 	ex := background.New(background.Options{Clock: clk, Stepped: true})
@@ -1320,7 +1320,7 @@ func TestPeriodicRefreshIgnoresBackwardWallJump(t *testing.T) {
 		}),
 	}
 	issuer := mustIssuer(t, 7, "periodic_back", "http://127.0.0.1:1234/jwks.json")
-	m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{issuer}}, 1, clk.Now())
+	m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{issuer}}, 1, clk.WallNow())
 	ex.RunUntilQuiet()
 	if got := reqs.Load(); got != 1 {
 		t.Fatalf("initial fetches = %d, want 1", got)

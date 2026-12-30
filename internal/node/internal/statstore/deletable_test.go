@@ -21,11 +21,11 @@ type wallShiftClock struct {
 	offset time.Duration
 }
 
-func (c *wallShiftClock) Now() time.Time {
+func (c *wallShiftClock) WallNow() clock.Wall {
 	c.mu.Lock()
 	off := c.offset
 	c.mu.Unlock()
-	return c.base.Now().Add(off)
+	return c.base.WallNow().Add(off)
 }
 
 func (c *wallShiftClock) MonoNow() clock.Mono { return c.base.MonoNow() }
@@ -99,7 +99,7 @@ func TestStatstoreFuturePeriodIgnoredForAgeAndSizeAndDiskFullCutMovesBack(t *tes
 		sc := &wallShiftClock{base: ts.clk}
 		st := ts.coord.shards[ts.id]
 		st.clk = sc
-		st.cfg.LeaderTime = sc.Now
+		st.cfg.LeaderTime = func() time.Time { return sc.WallNow().Time() }
 		ts.coord.clk = sc
 
 		rec := ts.coord.Recorder(ts.id)
@@ -165,7 +165,7 @@ func TestStatstoreFuturePeriodIgnoredForAgeAndSizeAndDiskFullCutMovesBack(t *tes
 		sc := &wallShiftClock{base: ts.clk}
 		st := ts.coord.shards[ts.id].tenant
 		st.clk = sc
-		st.cfg.LeaderTime = sc.Now
+		st.cfg.LeaderTime = func() time.Time { return sc.WallNow().Time() }
 		ts.coord.clk = sc
 
 		tn := keyspace.ForTenant(1, "tenant-a")
@@ -230,10 +230,10 @@ func TestStatstoreFuturePeriodIgnoredForAgeAndSizeAndDiskFullCutMovesBack(t *tes
 			sc := &wallShiftClock{base: ts.clk}
 			st := ts.coord.shards[ts.id]
 			st.clk = sc
-			st.cfg.LeaderTime = sc.Now
+			st.cfg.LeaderTime = func() time.Time { return sc.WallNow().Time() }
 			if st.tenant != nil {
 				st.tenant.clk = sc
-				st.tenant.cfg.LeaderTime = sc.Now
+				st.tenant.cfg.LeaderTime = func() time.Time { return sc.WallNow().Time() }
 			}
 			ts.coord.clk = sc
 			// Enter DISK_FULL at pFuture, then recover while STILL at pFuture so
@@ -426,7 +426,7 @@ func TestStatstoreNewRequiresExecutor(t *testing.T) {
 	}()
 	New(Config{
 		Clock:         clk,
-		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.WallNow().Time()) },
 		Executor:      nil,
 		DiskState:     nil,
 		StopOnFailure: nil,
@@ -443,7 +443,7 @@ func TestStatstoreUsesUptimeDeletableUpTo(t *testing.T) {
 	}
 	ts.coord.clk = sc
 	ts.coord.shards[ts.id].clk = sc
-	ts.coord.shards[ts.id].cfg.LeaderTime = sc.Now
+	ts.coord.shards[ts.id].cfg.LeaderTime = func() time.Time { return sc.WallNow().Time() }
 	ts.coord.shards[ts.id].deletableUpTo = tr.DeletableUpTo
 	pOld := ids.StatsPeriodStartOf(ids.EpochMicrosOf(testBase))
 	k, v := encodeRowKV(t, pOld, 1, "SELECT ?", 1)

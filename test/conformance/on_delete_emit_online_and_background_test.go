@@ -138,7 +138,7 @@ func TestOnDeleteEmitOnlineAndBackgroundAddHook(t *testing.T) {
 
 			// Resume background: g_t fails Column TTL validation on row 1 (leaving note='init')
 			// and finishes validating h_wo cleanly; g_fail transitions to FAILED.
-			setTTLClock(control, base.Add(20*time.Second))
+			advanceTTLClock(control, 20*time.Second)
 			if got := cl.control(t, &osmiav1.ControlRequest{Sql: "RESUME BACKGROUND"}); got.code != 0 {
 				t.Fatalf("RESUME BACKGROUND = %+v", got)
 			}

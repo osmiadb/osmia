@@ -2,6 +2,7 @@ package adjudicator
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"slices"
 	"time"
@@ -142,11 +143,12 @@ type consumerUnits struct {
 //   - sch decides automatic Schedule firing and liquidation state.
 //   - ob decides EMIT ASYNC INTO outbox and inbox/retired dedup state.
 type runCoord struct {
-	kv    *kvstage.Stage
-	now   ids.EpochMicros
-	mono  clock.Mono
-	at    time.Time
-	sched TransitionSchedule
+	kv        *kvstage.Stage
+	now       ids.EpochMicros
+	deletable ids.EpochMicros
+	mono      clock.Mono
+	at        time.Time
+	sched     TransitionSchedule
 
 	str *streamDecider
 	con *consumerUnits
@@ -157,9 +159,23 @@ type runCoord struct {
 // noStreamRun is the run of a request with no StreamOps. It writes nothing.
 var noStreamRun runCoord
 
-// leave records that the operation of the run left a wall-clock deadline of
-// kind at at.
-func (r *runCoord) leave(_ DeadlineKind, at ids.EpochMicros) {
+// leave records that the operation of the run left a deadline of kind at at.
+// Wall-clock transitions route to NextDue.Date; age-deletion deadlines route
+// to NextDue.DeleteDate so callers wait via WaitFor instead of spinning while
+// D lags W.
+func (r *runCoord) leave(kind DeadlineKind, at ids.EpochMicros) {
+	switch kind {
+	case DeadlineScheduled, DeadlineRedelivery, DeadlineScheduleFire:
+		r.sched.NextDue = r.sched.NextDue.Merge(commitrequest.NextDue{Date: opt.Some(at)})
+	case DeadlineMaxAge, DeadlineDLQAge, DeadlineCompletedAge:
+		r.sched.NextDue = r.sched.NextDue.Merge(commitrequest.NextDue{DeleteDate: opt.Some(at)})
+	case DeadlineAckWait, deadlineKinds:
+		panic(fmt.Sprintf("adjudicator: leave called with unexpected deadline kind %s", kind))
+	}
+}
+
+// leaveSizeDue records immediate wall-clock work left by a size-limit eviction.
+func (r *runCoord) leaveSizeDue(at ids.EpochMicros) {
 	r.sched.NextDue = r.sched.NextDue.Merge(commitrequest.NextDue{Date: opt.Some(at)})
 }
 
@@ -281,10 +297,10 @@ type outboxStep struct {
 }
 
 // newRun returns a runCoord on the state after the last entry at leader time
-// now and monotonic reading mono, with the ConsumerSet of the catalog version
-// that loads names. ok is false when the cache does not hold that set; loads
-// then asks preload for it.
-func (c *streamCache) newRun(loads *streamLoads, now time.Time, mono clock.Mono, nextLSN logentry.LSN) (*runCoord, bool) {
+// now, monotonic reading mono, and age-deletion cutoff deletable, with the
+// ConsumerSet of the catalog version that loads names. ok is false when the
+// cache does not hold that set; loads then asks preload for it.
+func (c *streamCache) newRun(loads *streamLoads, now time.Time, mono clock.Mono, deletable ids.EpochMicros, nextLSN logentry.LSN) (*runCoord, bool) {
 	set := c.cons.set
 	if loads != nil && (set == nil || set.Catalog() != loads.catalog) {
 		switch {
@@ -310,14 +326,16 @@ func (c *streamCache) newRun(loads *streamLoads, now time.Time, mono clock.Mono,
 	}
 	stage := c.cache.NewStage(kvLoads)
 	r := &runCoord{
-		kv:   stage,
-		now:  epochNow,
-		mono: mono,
-		at:   at,
+		kv:        stage,
+		now:       epochNow,
+		deletable: deletable,
+		mono:      mono,
+		at:        at,
 	}
 	str := &streamDecider{
 		kv:          stage,
 		now:         epochNow,
+		deletable:   deletable,
 		at:          at,
 		set:         set,
 		leave:       r.leave,
@@ -341,11 +359,12 @@ func (c *streamCache) newRun(loads *streamLoads, now time.Time, mono clock.Mono,
 	}
 	fenceState := &runFenceState{cons: &c.cons, change: opt.None[runFence]()}
 	con := &consumerDecider{
-		kv:   stage,
-		cons: &c.cons,
-		now:  epochNow,
-		mono: mono,
-		set:  set,
+		kv:        stage,
+		cons:      &c.cons,
+		now:       epochNow,
+		deletable: deletable,
+		mono:      mono,
+		set:       set,
 		str: streamHooks{
 			preloadAllocSeq: str.PreloadAllocSeq,
 			allocSeq:        str.AllocSeq,
@@ -359,13 +378,14 @@ func (c *streamCache) newRun(loads *streamLoads, now time.Time, mono clock.Mono,
 			blockingTick: sch.blockingTick,
 			tickLeft:     sch.tickLeft,
 		},
-		leave:     r.leave,
-		leaveMono: r.leaveMono,
-		setMore:   r.setMore,
-		fence:     fenceState,
-		consMap:   map[ids.ObjectID]*runConsumer{},
-		consList:  nil,
-		scanned:   0,
+		leave:        r.leave,
+		leaveSizeDue: r.leaveSizeDue,
+		leaveMono:    r.leaveMono,
+		setMore:      r.setMore,
+		fence:        fenceState,
+		consMap:      map[ids.ObjectID]*runConsumer{},
+		consList:     nil,
+		scanned:      0,
 	}
 	holds := &consumerHolds{core: con}
 	comp := &consumerCompleted{core: con, diskFull: c.diskFull}
@@ -423,7 +443,7 @@ func (c *streamCache) heldDelivery(ops []commitrequest.StreamOp, loads *streamLo
 	if _, ok := ops[0].(commitrequest.OutboxDeliver); !ok {
 		return nil, false, false, nil
 	}
-	r, ok := c.newRun(loads, now, mono, 0)
+	r, ok := c.newRun(loads, now, mono, ids.EpochMicrosOf(now.Truncate(time.Microsecond)), 0)
 	if !ok {
 		return nil, false, true, nil
 	}
@@ -437,16 +457,17 @@ func (c *streamCache) heldDelivery(ops []commitrequest.StreamOp, loads *streamLo
 	return outcomes, held, false, err
 }
 
-// prepare decides ops at leader time now and monotonic reading mono without
-// modifying the cache. It returns (nil, nil) when more state must be preloaded.
-func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, now time.Time, mono clock.Mono, fence fenceStep, ob outboxStep) (*runCoord, error) {
+// prepare decides ops at leader time now, monotonic reading mono, and
+// age-deletion cutoff deletable without modifying the cache. It returns
+// (nil, nil) when more state must be preloaded.
+func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, now time.Time, mono clock.Mono, deletable ids.EpochMicros, fence fenceStep, ob outboxStep) (*runCoord, error) {
 	if len(ops) == 0 && !fence.out.Writes() {
 		return &noStreamRun, nil
 	}
 	if loads == nil {
 		return nil, errors.New("a request that changes the fence of its tenant has no reads of the state of the Streams")
 	}
-	r, ok := c.newRun(loads, now, mono, ob.next)
+	r, ok := c.newRun(loads, now, mono, deletable, ob.next)
 	if !ok {
 		return nil, nil
 	}
@@ -529,7 +550,7 @@ func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, 
 // monotonic reading mono, holding a drop fence lease in drops across chunked
 // entries and preload retries until the caller releases drops.
 func (c *streamCache) prepareDetach(id ids.ObjectID, loads *streamLoads, now time.Time, mono clock.Mono, droppedStreams []ids.ObjectID, drops *[]dropLease) (run *runCoord, done bool, err error) {
-	r, ok := c.newRun(loads, now, mono, 0)
+	r, ok := c.newRun(loads, now, mono, ids.EpochMicrosOf(now.Truncate(time.Microsecond)), 0)
 	if !ok {
 		return nil, false, nil
 	}

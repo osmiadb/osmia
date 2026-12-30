@@ -81,6 +81,7 @@ func newDualConsumerEnv(set *testSet, wall time.Time, mono time.Duration) *dualC
 			},
 			NextDue: func(commitrequest.NextDue) {},
 		}),
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(dclk.Now()) },
 	})
 	ce := &consumerEnv{
 		streamEnv: &streamEnv{a: a, j: j, cs: cs, clk: &streamClock{now: wall}},
@@ -109,6 +110,7 @@ func (e *dualConsumerEnv) restart(set *testSet, wall time.Time, mono time.Durati
 			},
 			NextDue: func(commitrequest.NextDue) {},
 		}),
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(dclk.Now()) },
 	})
 }
 
@@ -476,7 +478,7 @@ func TestWalkConsumerFaultsOnMissingAckWait(t *testing.T) {
 	loads := newStreamLoads()
 	ops := []commitrequest.StreamOp{commitrequest.ConsumerExpire{Stream: sid, Consumer: cid}}
 	for range 20 {
-		run, err := cache.prepare(ops, loads, t0, clock.MonoFromElapsed(0), fenceStep{}, outboxStep{next: 1})
+		run, err := cache.prepare(ops, loads, t0, clock.MonoFromElapsed(0), ids.EpochMicrosOf(t0), fenceStep{}, outboxStep{next: 1})
 		if err != nil {
 			return
 		}

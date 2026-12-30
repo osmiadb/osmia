@@ -417,6 +417,7 @@ func TestTransactionPreCommitResolveErrorKeepsRollbackEnd(t *testing.T) {
 			Clock:         clk,
 			SkipBootstrap: true,
 			PendingAudits: queryprocessor.NewPendingAudits(),
+			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
 		})
 		if err != nil {
 			t.Fatalf("queryprocessor.Start: %v", err)
@@ -537,6 +538,7 @@ func TestBoundaryResolveErrorPropagatesThroughHandlers(t *testing.T) {
 			Clock:         clk,
 			SkipBootstrap: true,
 			PendingAudits: queryprocessor.NewPendingAudits(),
+			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
 		})
 		if err != nil {
 			t.Fatalf("queryprocessor.Start: %v", err)

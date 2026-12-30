@@ -71,6 +71,10 @@ func setTTLClock(control func(string), at time.Time) {
 	control(`{"op":"clock","name":"` + faultOSClock + `","set":"` + at.UTC().Format(time.RFC3339Nano) + `"}`)
 }
 
+func advanceTTLClock(control func(string), d time.Duration) {
+	control(`{"op":"clock","name":"` + faultOSClock + `","advance":"` + d.String() + `"}`)
+}
+
 func TestTableTTLRowColumnSameRowIdempotenceAndMetrics(t *testing.T) {
 	parallel(t)
 	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
@@ -124,7 +128,7 @@ func TestTableTTLRowColumnSameRowIdempotenceAndMetrics(t *testing.T) {
 	)
 
 	// Before any deadline passes, nothing expires.
-	setTTLClock(control, base.Add(4*time.Second))
+	advanceTTLClock(control, 4*time.Second)
 	if n := len(queryOK(t, cl, "SELECT id FROM sessions ORDER BY id").GetRows()); n != 3 {
 		t.Fatalf("before deadline sessions rows = %d, want 3", n)
 	}
@@ -142,7 +146,7 @@ func TestTableTTLRowColumnSameRowIdempotenceAndMetrics(t *testing.T) {
 	// - sessions row 3 stays intact.
 	// - masks row 1 replaces a and b in one update (passes CHECK a=b, recomputes sum_ab=0).
 	// - masks row 2 is idempotent no-rewrite (cleared(a)=1, cleared(b)=1 total, NOT 2).
-	setTTLClock(control, base.Add(15*time.Second))
+	advanceTTLClock(control, 11*time.Second)
 	if !procrunner.Until(consumePatience, func() bool {
 		sRows := queryOK(t, cl, "SELECT id, note FROM sessions ORDER BY id").GetRows()
 		mRows := queryOK(t, cl, "SELECT id, a, b, sum_ab FROM masks ORDER BY id").GetRows()
@@ -186,7 +190,7 @@ func TestTableTTLRowColumnSameRowIdempotenceAndMetrics(t *testing.T) {
 	}
 
 	// Idle-shard second expiry: advance clock to base+25s; sessions row 1 disappears with zero client writes.
-	setTTLClock(control, base.Add(25*time.Second))
+	advanceTTLClock(control, 10*time.Second)
 	if !procrunner.Until(consumePatience, func() bool {
 		return len(queryOK(t, cl, "SELECT id FROM sessions ORDER BY id").GetRows()) == 1
 	}) {
@@ -322,7 +326,7 @@ func TestTableTTLSkipReasonsAndWarnLog(t *testing.T) {
 
 	// Clearing the failing row drops oldest_overdue_seconds back to 0.
 	cl.batch(t, sqlStep("DELETE FROM skip_check WHERE id = 1"))
-	setTTLClock(control, base.Add(1*time.Second))
+	advanceTTLClock(control, time.Second)
 	if !procrunner.Until(consumePatience, func() bool {
 		return ttlOldestOverdue(t, s, "skip_check") == 0
 	}) {

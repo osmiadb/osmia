@@ -649,6 +649,7 @@ func (t *runTenant) live() bool { return t.stats.VisibleCount+t.stats.ScheduledC
 type streamDecider struct {
 	kv          *kvstage.Stage
 	now         ids.EpochMicros
+	deletable   ids.EpochMicros
 	at          time.Time
 	set         ConsumerSet
 	con         consumerHooks

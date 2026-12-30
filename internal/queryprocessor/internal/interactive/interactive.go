@@ -176,7 +176,7 @@ type Deps[S any] struct {
 	Kind              slotgate.Kind
 	CatchUpShard      opt.Val[ids.ShardID]
 	Wall              clock.Clock
-	Clock             idempotency.ClockSource
+	DeletableUpTo     func() ids.EpochMicros
 	Saver             NumberSaver
 	Fences            FenceReader
 	Slots             *slotgate.Gate
@@ -799,7 +799,7 @@ func (it *Session[S]) recorded() (bool, error) {
 	if err == nil && found {
 		var r idempotency.Record
 		if r, err = idempotency.DecodeRecord(value); err == nil {
-			if !r.Valid(it.deps.Clock.LeaderTime()) {
+			if !r.Valid(it.deps.DeletableUpTo().Time()) {
 				k.replaced = int64(len(k.record) + len(value))
 			} else if it.deps.PeekReplayAuth == nil {
 				err = dberr.Internal(errors.New("interactive PeekReplayAuth callback is missing"))
@@ -961,7 +961,7 @@ func (it *Session[S]) peekTakeOver(s *snapshots.Handle, dc auth.DataTxCap) (admi
 	if err != nil {
 		return nil, err
 	}
-	if !r.Valid(it.deps.Clock.LeaderTime()) {
+	if !r.Valid(it.deps.DeletableUpTo().Time()) {
 		return admitTakeOver{}, nil
 	}
 	out, err := it.peekReplay(r, dc)
@@ -993,7 +993,7 @@ func (it *Session[S]) recordFencedBy(s *snapshots.Handle, token fencetoken.Diges
 	if err != nil {
 		return nil, err
 	}
-	if !r.Valid(it.deps.Clock.LeaderTime()) {
+	if !r.Valid(it.deps.DeletableUpTo().Time()) {
 		return admitTakeOver{}, nil
 	}
 	out, err := it.peekReplay(r, dc)
@@ -1055,7 +1055,7 @@ func (it *Session[S]) recordedAfterTakeOver() error {
 	if err != nil {
 		return err
 	}
-	if !r.Valid(it.deps.Clock.LeaderTime()) {
+	if !r.Valid(it.deps.DeletableUpTo().Time()) {
 		k.replaced = int64(len(k.record) + len(value))
 		_, _, err = it.tx.Get(nil, k.record)
 		return err

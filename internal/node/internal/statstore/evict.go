@@ -55,6 +55,7 @@ func (s *shardState) ensureLoadedFromView(tid termID, view View, curPeriod ids.S
 		return false, err
 	}
 
+	deletablePeriod := s.deletablePeriod()
 	s.mu.Lock()
 	matched := s.withTermID(tid, func(t *leaderTerm) {
 		t.minVisible = minVis
@@ -70,7 +71,7 @@ func (s *shardState) ensureLoadedFromView(tid termID, view View, curPeriod ids.S
 		}
 		t.prunePairsLocked(curPeriod)
 		t.loaded = true
-		if needDelete || t.hasEvictableLocked(curPeriod) {
+		if needDelete || t.hasEvictableLocked(curPeriod, deletablePeriod) {
 			t.needEvict = true
 		}
 	})
@@ -80,6 +81,7 @@ func (s *shardState) ensureLoadedFromView(tid termID, view View, curPeriod ids.S
 
 func (s *shardState) evictStep(ctx context.Context, tid termID, nextTick background.Next) (background.Next, error) {
 	curPeriod := s.currentPeriod()
+	deletablePeriod := s.deletablePeriod()
 	view, err := s.cfg.OpenView()
 	if err != nil {
 		return nextTick, err
@@ -99,7 +101,7 @@ func (s *shardState) evictStep(ctx context.Context, tid termID, nextTick backgro
 	)
 	matched := s.withTermID(tid, func(t *leaderTerm) {
 		t.advanceMinVisibleLocked(viewMinVis, t.discardBeforeLocked)
-		targetMinVis = t.computeEvictionTargetLocked(curPeriod)
+		targetMinVis = t.computeEvictionTargetLocked(curPeriod, deletablePeriod)
 		curMinVis = t.minVisible
 	})
 	s.mu.Unlock()
@@ -185,10 +187,11 @@ func (s *shardState) evictStep(ctx context.Context, tid termID, nextTick backgro
 	}
 	if len(dels) == 0 {
 		afterPeriod := s.currentPeriod()
+		afterDeletable := s.deletablePeriod()
 		s.mu.Lock()
 		var more bool
 		s.withTermID(tid, func(t *leaderTerm) {
-			t.needEvict = t.hasEvictableLocked(afterPeriod)
+			t.needEvict = t.hasEvictableLocked(afterPeriod, afterDeletable)
 			more = t.needEvict
 		})
 		s.mu.Unlock()
@@ -215,13 +218,14 @@ func (s *shardState) evictStep(ctx context.Context, tid termID, nextTick backgro
 	}
 
 	afterPeriod := s.currentPeriod()
+	afterDeletable := s.deletablePeriod()
 	s.mu.Lock()
 	var more bool
 	s.withTermID(tid, func(t *leaderTerm) {
 		for _, d := range dels {
 			t.addPeriodBytesLocked(d.period, -d.bytes)
 		}
-		more = len(dels) == EvictMaxKeys || t.hasEvictableLocked(afterPeriod)
+		more = len(dels) == EvictMaxKeys || t.hasEvictableLocked(afterPeriod, afterDeletable)
 		t.needEvict = more
 	})
 	s.mu.Unlock()

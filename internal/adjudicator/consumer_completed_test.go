@@ -632,8 +632,9 @@ func TestCompletedRecordedUnderDiskFull(t *testing.T) {
 	e.cs = newChunkStore(e.j)
 	e.a = Start(Config{
 		Journal: e.j, Clock: e.clk, ReadChunk: e.cs.read, ReadState: e.cs.readState,
-		IsDiskFull: func() bool { return full },
-		Consumers:  consumersOf(func(context.Context, logentry.LSN) (ConsumerSet, error) { return e.set, nil }),
+		IsDiskFull:    func() bool { return full },
+		Consumers:     consumersOf(func(context.Context, logentry.LSN) (ConsumerSet, error) { return e.set, nil }),
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(e.clk.Now()) },
 	})
 	e.mustCommit(t, e.event(1, "acme", "a"))
 	e.run(t, commitrequest.ConsumerBackfill{Stream: 1, Consumer: c.ID})
@@ -998,6 +999,7 @@ func newSpiedConsumerEnv(set *testSet) (*consumerEnv, *readSpyStats) {
 			},
 			NextDue: func(commitrequest.NextDue) {},
 		}),
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(e.clk.Now()) },
 	})
 	return e, stats
 }
@@ -1384,11 +1386,12 @@ func TestCompletedEvictionsStressLayouts(t *testing.T) {
 
 func testCompletedHelper(st *kvstage.Stage) *consumerCompleted {
 	return &consumerCompleted{diskFull: nil, core: &consumerDecider{
-		kv:   st,
-		cons: nil,
-		now:  0,
-		mono: clock.Mono{},
-		set:  nil,
+		kv:        st,
+		cons:      nil,
+		now:       0,
+		deletable: 0,
+		mono:      clock.Mono{},
+		set:       nil,
 		str: streamHooks{
 			preloadAllocSeq: nil,
 			allocSeq:        nil,
@@ -1402,13 +1405,14 @@ func testCompletedHelper(st *kvstage.Stage) *consumerCompleted {
 			blockingTick: nil,
 			tickLeft:     nil,
 		},
-		leave:     nil,
-		leaveMono: nil,
-		setMore:   nil,
-		fence:     nil,
-		consMap:   nil,
-		consList:  nil,
-		scanned:   0,
+		leave:        nil,
+		leaveSizeDue: nil,
+		leaveMono:    nil,
+		setMore:      nil,
+		fence:        nil,
+		consMap:      nil,
+		consList:     nil,
+		scanned:      0,
 	}}
 }
 

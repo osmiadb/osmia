@@ -81,7 +81,7 @@ type TTLChunkOutcome interface {
 // TTLChunkCommitted reports that a chunk finished evaluating (and committed
 // when len(Applied) > 0).
 type TTLChunkCommitted struct {
-	LeaderNow          time.Time
+	DeletableUpTo      time.Time
 	DeletedRows        uint64
 	ClearedColumns     []TTLClearedColumn
 	Applied            []TTLAppliedRow
@@ -316,10 +316,9 @@ func (c *JobCoordinator) IsTTLTenantFenced(_ context.Context, shardID ids.ShardI
 	return fenced, nil
 }
 
-// ExecuteTTLChunk runs one bounded table TTL chunk for req on shardID. It opens
-// a fresh snapshot and uses snapshot.Taken() (never Machine.LeaderTime()) as
-// leaderNow so idle shards expire deadlines promptly while preserving
-// deadline <= leaderNow <= entry.LeaderTime.
+// ExecuteTTLChunk runs one bounded table TTL chunk for req on shardID. It
+// evaluates deadlines against p.deletableUpTo() (min(W, D)) so idle shards
+// expire overdue rows promptly while respecting the bounded deletion clock.
 func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardID, req TTLChunkRequest) (out TTLChunkOutcome, retErr error) {
 	p, ok := c.processorFor(shardID)
 	if !ok {
@@ -380,7 +379,7 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 	if ctrl.BackgroundPaused && (!testport.Enabled || !testport.Defect(testport.DefectTableTTLIgnoreBackgroundPaused)) {
 		return TTLChunkHeld{DiskFull: false}, s.Close()
 	}
-	leaderNow := s.Taken().Truncate(time.Microsecond)
+	cutoff := p.deletableUpTo().Time()
 	tx := p.newTxWithShared(s, shared, newRequest(ctx, tn))
 	txOpen := true
 	closeTx := func() error {
@@ -435,7 +434,7 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 		}
 	}
 
-	selPlan, updPlan, opts, err := buildTTLPlans(tx, s.Scan, tbl, schemaName, tableName, tn, leaderNow, req)
+	selPlan, updPlan, opts, err := buildTTLPlans(tx, s.Scan, tbl, schemaName, tableName, tn, s.Taken().Truncate(time.Microsecond), cutoff, req)
 	if err != nil {
 		return classifyTTLChunkErr(err)
 	}
@@ -457,7 +456,7 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 	nextFuture := chunkRes.NextFutureDeadline
 	mergeOptTime := mergeTTLOptTime
 	if len(chunkRes.Applied) == 0 && chunkRes.UsedIndex && chunkRes.ReachedEnd {
-		peek, perr := peekTTLFutureDeadline(tx, acct, tbl, schemaName, tableName, tn, leaderNow, p.lead)
+		peek, perr := peekTTLFutureDeadline(tx, acct, tbl, schemaName, tableName, tn, cutoff, p.lead)
 		if perr != nil {
 			return classifyTTLChunkErr(perr)
 		}
@@ -482,7 +481,7 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 		return cmp.Compare(a.Name, b.Name)
 	})
 	committedOut := TTLChunkCommitted{
-		LeaderNow:          leaderNow,
+		DeletableUpTo:      cutoff,
 		DeletedRows:        deletedRows,
 		ClearedColumns:     clearedCols,
 		Applied:            chunkRes.Applied,
@@ -506,7 +505,7 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 	}
 	if len(commitReq.Mutations) == 0 && len(commitReq.BitmapEdits) == 0 {
 		if chunkRes.UsedIndex && chunkRes.ReachedEnd {
-			peek, perr := peekTTLFutureDeadline(tx, acct, tbl, schemaName, tableName, tn, leaderNow, p.lead)
+			peek, perr := peekTTLFutureDeadline(tx, acct, tbl, schemaName, tableName, tn, cutoff, p.lead)
 			if perr != nil {
 				return classifyTTLChunkErr(perr)
 			}
@@ -520,7 +519,6 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 	commitReq.Tenant = ktn
 	commitReq.FencePrecondition = fencePre
 	commitReq.TTLOrigin = true
-	commitReq.MinCommitTime = leaderNow
 	commitReq.DiskFullPolicy = commitrequest.DiskFullRejectClient
 	if p.holdsShared() {
 		if err := ComputeSharedDataDelta(&commitReq, tx.PostStepSnapshot().Get, tx.SnapshotCatalog()); err != nil {
@@ -542,7 +540,7 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 				if !chunkRes.UsedIndex || !chunkRes.ReachedEnd {
 					return nextFuture, nil, nil
 				}
-				return c.mergeTTLPeekAfterCommit(ctx, p, req.TableID, tn, leaderNow, nextFuture)
+				return c.mergeTTLPeekAfterCommit(ctx, p, req.TableID, tn, cutoff, nextFuture)
 			}
 			switch errClass {
 			case ttlCommitErrDiskFull:
@@ -601,7 +599,7 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 			return nil, err
 		}
 		if chunkRes.ReachedEnd && chunkRes.UsedIndex {
-			nf, failOut, perr := c.mergeTTLPeekAfterCommit(ctx, p, req.TableID, tn, leaderNow, committedOut.NextFutureDeadline)
+			nf, failOut, perr := c.mergeTTLPeekAfterCommit(ctx, p, req.TableID, tn, cutoff, committedOut.NextFutureDeadline)
 			if perr != nil {
 				committedOut.PeekIncomplete = true
 				committedOut.PeekErr = perr
@@ -638,11 +636,11 @@ func buildTTLPlans(
 	tbl *catalog.Table,
 	schemaName, tableName string,
 	tn tenant.Key,
-	leaderNow time.Time,
+	now, cutoff time.Time,
 	req TTLChunkRequest,
 ) (*plan.Select, *plan.Update, exec.TTLChunkOptions, error) {
 	fullTable := quoteSQLIdent(schemaName) + "." + quoteSQLIdent(tableName)
-	nowLit := formatTTLTimestampLiteral(leaderNow)
+	cutoffLit := formatTTLTimestampLiteral(cutoff)
 	var (
 		selectExprs []string
 		whereTerms  []string
@@ -655,7 +653,7 @@ func buildTTLPlans(
 		hasRowTTL = true
 		rowExprIdx = len(selectExprs)
 		selectExprs = append(selectExprs, "("+spec.Expr.SQL+")")
-		whereTerms = append(whereTerms, "("+spec.Expr.SQL+") <= "+nowLit)
+		whereTerms = append(whereTerms, "("+spec.Expr.SQL+") <= "+cutoffLit)
 	}
 	for pos, col := range tbl.Columns {
 		if col.Stage != catalog.StagePublic {
@@ -668,7 +666,7 @@ func buildTTLPlans(
 		exprIdx := len(selectExprs)
 		setIdx := len(setClauses)
 		selectExprs = append(selectExprs, "("+spec.Expr.SQL+")")
-		whereTerms = append(whereTerms, "("+spec.Expr.SQL+") <= "+nowLit)
+		whereTerms = append(whereTerms, "("+spec.Expr.SQL+") <= "+cutoffLit)
 		setClauses = append(setClauses, quoteSQLIdent(col.Name)+" = "+spec.SetExpr.SQL)
 		colTargets = append(colTargets, exec.TTLColumnTarget{
 			Pos:     catalog.ColPos(pos),
@@ -738,7 +736,8 @@ func buildTTLPlans(
 		HasRowTTL:            hasRowTTL,
 		RowExprIdx:           rowExprIdx,
 		ColTTLs:              colTargets,
-		LeaderNow:            leaderNow,
+		Now:                  now,
+		Cutoff:               cutoff,
 		MaxReadBytes:         exec.TTLChunkDefaultReadBytes,
 		MaxWriteBytes:        exec.TTLChunkDefaultWriteBytes,
 		MaxScanRows:          req.MaxScanRows,
@@ -763,8 +762,8 @@ func mergeTTLOptTime(a, b opt.Val[time.Time]) opt.Val[time.Time] {
 	return a
 }
 
-func (c *JobCoordinator) mergeTTLPeekAfterCommit(ctx context.Context, p *Processor, tableID ids.ObjectID, tn tenant.Key, leaderNow time.Time, cur opt.Val[time.Time]) (opt.Val[time.Time], TTLChunkOutcome, error) {
-	peek, perr := c.peekTTLFutureAfterCommit(ctx, p, tableID, tn, leaderNow)
+func (c *JobCoordinator) mergeTTLPeekAfterCommit(ctx context.Context, p *Processor, tableID ids.ObjectID, tn tenant.Key, cutoff time.Time, cur opt.Val[time.Time]) (opt.Val[time.Time], TTLChunkOutcome, error) {
+	peek, perr := c.peekTTLFutureAfterCommit(ctx, p, tableID, tn, cutoff)
 	if perr != nil {
 		out, coutErr := classifyTTLChunkErr(perr)
 		if coutErr != nil {
@@ -775,7 +774,7 @@ func (c *JobCoordinator) mergeTTLPeekAfterCommit(ctx context.Context, p *Process
 	return mergeTTLOptTime(cur, peek), nil, nil
 }
 
-func (c *JobCoordinator) peekTTLFutureAfterCommit(ctx context.Context, p *Processor, tableID ids.ObjectID, tn tenant.Key, leaderNow time.Time) (res opt.Val[time.Time], retErr error) {
+func (c *JobCoordinator) peekTTLFutureAfterCommit(ctx context.Context, p *Processor, tableID ids.ObjectID, tn tenant.Key, cutoff time.Time) (res opt.Val[time.Time], retErr error) {
 	s, err := p.sharedRefs.TenantSnapshot(ctx, tn, 0)
 	if err != nil {
 		return opt.None[time.Time](), err
@@ -810,7 +809,7 @@ func (c *JobCoordinator) peekTTLFutureAfterCommit(ctx context.Context, p *Proces
 		return opt.None[time.Time](), err
 	}
 	schemaName, tableName := catalog.SplitName(fullName)
-	return peekTTLFutureDeadline(tx, tx.Account().Statement(), tbl, schemaName, tableName, tn, leaderNow, p.lead)
+	return peekTTLFutureDeadline(tx, tx.Account().Statement(), tbl, schemaName, tableName, tn, cutoff, p.lead)
 }
 
 func peekTTLFutureDeadline(
@@ -819,11 +818,11 @@ func peekTTLFutureDeadline(
 	tbl *catalog.Table,
 	schemaName, tableName string,
 	tn tenant.Key,
-	leaderNow time.Time,
+	cutoff time.Time,
 	lead exec.Leader,
 ) (opt.Val[time.Time], error) {
 	fullTable := quoteSQLIdent(schemaName) + "." + quoteSQLIdent(tableName)
-	nowLit := formatTTLTimestampLiteral(leaderNow)
+	cutoffLit := formatTTLTimestampLiteral(cutoff)
 	cat := bind.Catalog{Uses: tx.Catalog(), Reads: tx.Catalog(), Snapshot: tx.Catalog()}
 	bReq := bind.Request{Scope: bind.ScopeOf(tn)}
 	var exprs []string
@@ -839,7 +838,7 @@ func peekTTLFutureDeadline(
 	}
 	var best opt.Val[time.Time]
 	for _, e := range exprs {
-		sql := "SELECT (" + e + ") FROM " + fullTable + " WHERE (" + e + ") > " + nowLit + " ORDER BY (" + e + ") LIMIT 1"
+		sql := "SELECT (" + e + ") FROM " + fullTable + " WHERE (" + e + ") > " + cutoffLit + " ORDER BY (" + e + ") LIMIT 1"
 		parsed, perr := syntax.Parse(sql)
 		if perr != nil {
 			return opt.None[time.Time](), perr
@@ -852,7 +851,7 @@ func peekTTLFutureDeadline(
 		if !isSel {
 			return opt.None[time.Time](), dberr.Internal(errors.New("TTL deadline peek did not produce *plan.Select"))
 		}
-		dOpt, derr := exec.EvalTTLFutureDeadline(tx, acct, sp, nil, lead, leaderNow)
+		dOpt, derr := exec.EvalTTLFutureDeadline(tx, acct, sp, nil, lead, cutoff)
 		if derr != nil {
 			if _, ok := exec.TTLSkipReasonOf(derr); !ok {
 				return opt.None[time.Time](), derr
@@ -872,7 +871,7 @@ func peekTTLFutureDeadline(
 			if !isScanSel {
 				return opt.None[time.Time](), dberr.Internal(errors.New("TTL deadline scan did not produce *plan.Select"))
 			}
-			dOpt, derr = exec.EvalTTLFutureDeadlineScan(tx, acct, scanPlan, nil, lead, leaderNow)
+			dOpt, derr = exec.EvalTTLFutureDeadlineScan(tx, acct, scanPlan, nil, lead, cutoff)
 			if derr != nil {
 				return opt.None[time.Time](), derr
 			}

@@ -37,7 +37,7 @@ func wantReason(t *testing.T, what string, err error, want reasons.Error) {
 // answer, and leaves no entry in the history.
 func TestARequestThatTheJournalDoesNotTakeMakesNoEntry(t *testing.T) {
 	j := newJournal(0)
-	a := Start(Config{Journal: j, Closed: errClosed, Clock: fixedClock{}})
+	a := Start(Config{Journal: j, Closed: errClosed, Clock: fixedClock{}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 	j.appendErr = errClosed
 	_, err := a.Commit(t.Context(), write(0, "a"))
 	wantReason(t, "a commit on a closed journal", err, reasons.LeaderUnavailable)
@@ -71,7 +71,7 @@ func TestARequestThatTheJournalDoesNotTakeMakesNoEntry(t *testing.T) {
 // still commit.
 func TestARequestThatTheJournalDoesNotConfirmIsUnknown(t *testing.T) {
 	j := newJournal(0)
-	a := Start(Config{Journal: j, Clock: fixedClock{}})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 	j.waitErr = errors.New("the replicas did not answer")
 	ans := commit(t, a, write(0, "a"))
 	if ans.Kind != Unknown {
@@ -94,7 +94,7 @@ func TestARequestThatTheJournalDoesNotConfirmIsUnknown(t *testing.T) {
 // before it does not count.
 func TestTheAnswerToAConflictNamesTheFirstReadThatAnEntryWroteInto(t *testing.T) {
 	j := newJournal(0)
-	a := Start(Config{Journal: j, Clock: fixedClock{}})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 	for _, keys := range [][]string{{"c"}, {"b"}, {"a"}} {
 		if ans := commit(t, a, write(j.last, keys...)); ans.Kind != Committed {
 			t.Fatalf("the write of %v got %+v, want Committed", keys, ans)
@@ -134,7 +134,7 @@ type commitKey struct{}
 func TestStopWaitingEndsTheWaitsForTheJournal(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		j := newJournal(0)
-		a := Start(Config{Journal: j, Clock: fixedClock{}})
+		a := Start(Config{Journal: j, Clock: fixedClock{}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 		committedCtx := context.WithValue(t.Context(), commitKey{}, "committed")
 		done, err := a.Commit(committedCtx, write(0, "a"))
 		if err != nil || done.Kind != Committed {
@@ -183,7 +183,7 @@ func TestStopWaitingEndsTheWaitsForTheJournal(t *testing.T) {
 func TestStopWaitingDoesNotDropTermPending(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		j := newJournal(0)
-		a := Start(Config{Journal: j, Clock: fixedClock{}, Term: journalTerm})
+		a := Start(Config{Journal: j, Clock: fixedClock{}, Term: journalTerm, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 
 		// Commit 1 before StopWaiting keeps its pending write across StopWaiting.
 		first := commit(t, a, write(0, "pre"))
@@ -221,7 +221,7 @@ func TestStopWaitingDoesNotDropTermPending(t *testing.T) {
 // caller that StopWaiting woke before it took them calls Release first.
 func TestStopWaitingReturnsTheCommitsThatItWakes(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		a := Start(Config{Journal: newJournal(0), Clock: fixedClock{}})
+		a := Start(Config{Journal: newJournal(0), Clock: fixedClock{}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 		ctx := context.WithValue(t.Context(), commitKey{}, "committed")
 		ans, err := a.Commit(ctx, write(0, "a"))
 		if err != nil || ans.Kind != Committed {
@@ -249,7 +249,7 @@ func TestStopWaitingReturnsTheCommitsThatItWakes(t *testing.T) {
 func TestARunAloneDecidesNoOtherRequest(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		j := newJournal(4)
-		a := Start(Config{Journal: j, Clock: fixedClock{}, Floor: 4})
+		a := Start(Config{Journal: j, Clock: fixedClock{}, Floor: 4, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 		commit(t, a, write(4, "a"))
 		alone, err := a.Alone(t.Context())
 		if err != nil {
@@ -291,7 +291,7 @@ func TestARunAloneDecidesNoOtherRequest(t *testing.T) {
 func TestTheEndOfARunAloneAfterAPanicInItsWaitOutsideGivesBackNoToken(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		j := newJournal(4)
-		a := Start(Config{Journal: j, Clock: fixedClock{}, Floor: 4})
+		a := Start(Config{Journal: j, Clock: fixedClock{}, Floor: 4, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 		alone, err := a.Alone(t.Context())
 		if err != nil {
 			t.Fatalf("Alone: %v", err)
@@ -329,7 +329,7 @@ func TestTheEndOfARunAloneAfterAPanicInItsWaitOutsideGivesBackNoToken(t *testing
 // catalog of the answer commit.
 func TestARequestBuiltWithAnOlderCatalogIsBuiltAgain(t *testing.T) {
 	j := newJournal(0)
-	a := Start(Config{Journal: j, Clock: fixedClock{}})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 	ddl := write(0, "catalog")
 	ddl.CatalogChange = opt.Some(commitrequest.CatalogChange{})
 	if ans := commit(t, a, ddl); ans.Kind != Committed || ans.LSN != 1 {
@@ -357,7 +357,7 @@ func TestARequestBuiltWithAnOlderCatalogIsBuiltAgain(t *testing.T) {
 // transaction took after this one.
 func TestAMarkHoldsTheHighestObjectIDAtTheAppend(t *testing.T) {
 	j := newJournal(0)
-	a := Start(Config{Journal: j, Clock: fixedClock{}, ObjectIDs: 1})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, ObjectIDs: 1, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 	for want := uint64(2); want <= 3; want++ {
 		if id, err := a.NewObjectID(); err != nil || id != want {
 			t.Fatalf("NewObjectID: %d, %v, want %d", id, err, want)
@@ -384,7 +384,7 @@ func TestAMarkHoldsTheHighestObjectIDAtTheAppend(t *testing.T) {
 // the time.
 func TestAMarkHoldsTheLeaderTimeOfItsEntry(t *testing.T) {
 	j := newJournal(0)
-	a := Start(Config{Journal: j, Clock: &tickClock{now: t0}})
+	a := Start(Config{Journal: j, Clock: &tickClock{now: t0}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(t0) }})
 	const ttl = uint64(time.Hour)
 	req := Request{Marks: []Mark{{Key: []byte("record"), Prefix: []byte("p"), Value: commitrequest.LeaderTime, Plus: []uint64{ttl}, Suffix: []byte("response")}}}
 	ans := commit(t, a, req)
@@ -409,7 +409,7 @@ func TestAMarkHoldsTheLeaderTimeOfItsEntry(t *testing.T) {
 // entries after it do not go back before it.
 func TestAnEntryIsAtOrAfterTheMinCommitTimeOfItsRequest(t *testing.T) {
 	j := newJournal(0)
-	a := Start(Config{Journal: j, Clock: &tickClock{now: t0}})
+	a := Start(Config{Journal: j, Clock: &tickClock{now: t0}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(t0) }})
 	write := []Mark{{Key: []byte("k"), Value: commitrequest.LeaderTime}}
 	floor := t0.Add(time.Hour + time.Microsecond)
 	ans := commit(t, a, Request{Marks: write, MinCommitTime: floor})
@@ -455,7 +455,7 @@ func (c *tickClock) MonoNow() clock.Mono {
 // commit without BuildAgain.
 func TestACatalogSyncRequestSetsEntryCatalogVersionAndChecksAgainstIt(t *testing.T) {
 	j := newJournal(0)
-	a := Start(Config{Journal: j, Clock: fixedClock{}})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 	syncReq := write(0, "catalog")
 	syncReq.CatalogChange = opt.Some(commitrequest.CatalogChange{Target: opt.Some[ids.CatalogVersion](42)})
 	ans := commit(t, a, syncReq)
@@ -479,7 +479,7 @@ func TestACatalogSyncRequestSetsEntryCatalogVersionAndChecksAgainstIt(t *testing
 
 func TestACatalogSyncWithNoMutationsAdvancesCatalogVersion(t *testing.T) {
 	j := newJournal(0)
-	a := Start(Config{Journal: j, Clock: fixedClock{}})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 	syncReq := commitrequest.Request{
 		CatalogChange: opt.Some(commitrequest.CatalogChange{Target: opt.Some[ids.CatalogVersion](10)}),
 	}
@@ -499,7 +499,7 @@ func TestACatalogSyncWithNoMutationsAdvancesCatalogVersion(t *testing.T) {
 
 func TestACatalogChangeWithNoMutationsAndNoTargetMakesNoEntry(t *testing.T) {
 	j := newJournal(0)
-	a := Start(Config{Journal: j, Clock: fixedClock{}})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 	ans := commit(t, a, commitrequest.Request{CatalogChange: opt.Some(commitrequest.CatalogChange{})})
 	if ans.Kind != Committed || ans.CommitPos.IsSome() {
 		t.Fatalf("empty catalog change got %+v, want Committed with no entry", ans)
@@ -511,7 +511,7 @@ func TestACatalogChangeWithNoMutationsAndNoTargetMakesNoEntry(t *testing.T) {
 
 func TestACatalogSyncRequestRejectsNonIncreasingCatalogVersion(t *testing.T) {
 	j := newJournal(0)
-	a := Start(Config{Journal: j, Clock: fixedClock{}})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 	first := write(0, "catalog")
 	first.CatalogChange = opt.Some(commitrequest.CatalogChange{Target: opt.Some[ids.CatalogVersion](42)})
 	if got := commit(t, a, first); got.Kind != Committed || got.LSN != 1 {
@@ -540,7 +540,7 @@ func TestACatalogSyncRequestRejectsNonIncreasingCatalogVersion(t *testing.T) {
 
 	// Restarting with initial CatalogVersion preserves the guard across terms.
 	j2 := newJournal(5)
-	restarted := Start(Config{Journal: j2, Clock: fixedClock{}, Floor: 5, CatalogVersion: 42})
+	restarted := Start(Config{Journal: j2, Clock: fixedClock{}, Floor: 5, CatalogVersion: 42, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 	dupAfterRestart := write(5, "catalog")
 	dupAfterRestart.BaseCatalogVersion = 42
 	dupAfterRestart.CatalogChange = opt.Some(commitrequest.CatalogChange{Target: opt.Some[ids.CatalogVersion](42)})
@@ -562,7 +562,7 @@ func TestACatalogSyncRequestRejectsNonIncreasingCatalogVersion(t *testing.T) {
 func TestCatalogLSNTracksAppendedCatalogEntryBeforeCommit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		j := newJournal(0)
-		a := Start(Config{Journal: j, Clock: fixedClock{}})
+		a := Start(Config{Journal: j, Clock: fixedClock{}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 		if got := a.CatalogLSN(); got != 0 {
 			t.Fatalf("initial CatalogLSN = %d, want 0", got)
 		}
@@ -606,7 +606,7 @@ func TestCatalogLSNTracksAppendedCatalogEntryBeforeCommit(t *testing.T) {
 		}
 
 		// Restarting with CatalogVersion > 0 initializes CatalogLSN to Floor.
-		restarted := Start(Config{Journal: newJournal(7), Clock: fixedClock{}, Floor: 7, CatalogVersion: 7})
+		restarted := Start(Config{Journal: newJournal(7), Clock: fixedClock{}, Floor: 7, CatalogVersion: 7, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 		if got := restarted.CatalogLSN(); got != 7 {
 			t.Fatalf("restarted CatalogLSN = %d, want 7", got)
 		}

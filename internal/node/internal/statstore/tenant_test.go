@@ -505,7 +505,7 @@ func TestTenantStatsBytesExactAfterPurgeAndCapSurvives(t *testing.T) {
 	st.mu.Lock()
 	tm, _ := st.term.Get()
 	tm.addPeriodBytesLocked(p1, MaxBytesPerShard-gotKV)
-	target := tm.computeEvictionTargetLocked(p2)
+	target := tm.computeEvictionTargetLocked(p2, p2)
 	st.term = opt.Some(tm)
 	st.mu.Unlock()
 	if target.IsSome() {
@@ -515,7 +515,7 @@ func TestTenantStatsBytesExactAfterPurgeAndCapSurvives(t *testing.T) {
 	st.mu.Lock()
 	tm, _ = st.term.Get()
 	tm.addPeriodBytesLocked(p1, 1)
-	overTarget, overOK := tm.computeEvictionTargetLocked(p2).Get()
+	overTarget, overOK := tm.computeEvictionTargetLocked(p2, p2).Get()
 	tm.addPeriodBytesLocked(p1, -(MaxBytesPerShard - gotKV + 1))
 	st.term = opt.Some(tm)
 	st.mu.Unlock()

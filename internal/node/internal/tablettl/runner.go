@@ -5,8 +5,9 @@
 // Invariants:
 //   - Each Data Shard runs at most one chunk at a time on its own Autonomous
 //     background.Task.
-//   - Deadlines are evaluated exclusively against the snapshot Taken() time
-//     returned by ExecuteTTLChunk, never Machine.LeaderTime().
+//   - Deadlines are evaluated exclusively against the DeletableUpTo cutoff
+//     returned by ExecuteTTLChunk, never Machine.LeaderTime(). Wake waits
+//     delegate to Config.WaitFor while metrics overdue stays on Config.Now.
 //   - While BackgroundPaused or DISK_FULL holds, no chunk commits, no skip is
 //     counted or logged, and the last known oldest overdue deadline stays
 //     preserved so osmia_table_ttl_oldest_overdue_seconds keeps growing with
@@ -89,6 +90,7 @@ const (
 //exhaustruct:enforce
 type Config struct {
 	Now                     func() time.Time
+	WaitFor                 func(ids.EpochMicros) time.Duration
 	ShardLeading            func(shardID ids.ShardID) bool
 	IsBackgroundPaused      func(ctx context.Context) (bool, error)
 	IsShardBackgroundPaused func(ctx context.Context, shardID ids.ShardID) (bool, error)
@@ -126,6 +128,7 @@ type shardWorker struct {
 	lastDataElapsed          opt.Val[time.Duration]
 	dataWakePending          bool
 	dataDeferredUntilElapsed opt.Val[time.Duration]
+	idleWaitDeadline         opt.Val[time.Time]
 }
 
 // Runner owns one autonomous TTL expiration task per Data Shard and the
@@ -229,6 +232,7 @@ func (r *Runner) wakeWorkerUrgent(w *shardWorker) {
 	w.urgentWake.Store(true)
 	w.mu.Lock()
 	w.dataDeferredUntilElapsed = opt.None[time.Duration]()
+	w.idleWaitDeadline = opt.None[time.Time]()
 	w.mu.Unlock()
 	if t := w.task.Load(); t != nil {
 		t.Wake()
@@ -242,6 +246,7 @@ func (r *Runner) wakeWorkerData(w *shardWorker) {
 	if r.executor != nil {
 		el := r.executor.Elapsed()
 		w.mu.Lock()
+		w.idleWaitDeadline = opt.None[time.Time]()
 		if until, ok := w.dataDeferredUntilElapsed.Get(); ok && el < until && until-el <= dataWakeCoalesceInterval {
 			w.dataWakePending = true
 			w.mu.Unlock()
@@ -483,10 +488,21 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 		return background.Next{}, nil
 	}
 
-	now := cfg.Now()
 	el := r.executor.Elapsed()
 	urgent := w.urgentWake.Swap(false)
 	w.mu.Lock()
+	idleDeadline := opt.None[time.Time]()
+	if !urgent && !w.catalogDirty.Load() {
+		idleDeadline = w.idleWaitDeadline
+	}
+	w.mu.Unlock()
+	if at, ok := idleDeadline.Get(); ok {
+		if rem := cfg.WaitFor(ids.EpochMicrosOf(at)); rem > 0 {
+			return background.Next{After: rem}, nil
+		}
+	}
+	w.mu.Lock()
+	w.idleWaitDeadline = opt.None[time.Time]()
 	if lastData, ok := w.lastDataElapsed.Get(); !urgent && w.dataWakePending && ok {
 		since := el - lastData
 		if since >= 0 && since < dataWakeCoalesceInterval {
@@ -504,7 +520,7 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 					}
 				}
 				if d, ok := ts.knownNextDeadline.Get(); ok {
-					rem := d.Sub(now)
+					rem := cfg.WaitFor(ids.EpochMicrosOf(d))
 					if rem <= 0 {
 						hasDue = true
 						break
@@ -604,14 +620,28 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 	}
 	if wait, has := shardBackoff.Get(); has {
 		if at, hasAt := shardNextWake.Get(); hasAt {
-			if rem := at.Sub(cfg.Now()); rem < wait {
-				return background.Next{At: at}, nil
+			rem := cfg.WaitFor(ids.EpochMicrosOf(at))
+			if rem <= 0 {
+				rem = retryInterval
+			}
+			if rem < wait {
+				return background.Next{After: rem}, nil
 			}
 		}
 		return background.Next{After: wait}, nil
 	}
 	if at, has := shardNextWake.Get(); has {
-		return background.Next{At: at}, nil
+		rem := cfg.WaitFor(ids.EpochMicrosOf(at))
+		if rem <= 0 {
+			rem = retryInterval
+		} else {
+			w.mu.Lock()
+			if !w.catalogDirty.Load() && !w.urgentWake.Load() && !w.dataWakePending {
+				w.idleWaitDeadline = opt.Some(at)
+			}
+			w.mu.Unlock()
+		}
+		return background.Next{After: rem}, nil
 	}
 	return background.Next{}, nil
 }

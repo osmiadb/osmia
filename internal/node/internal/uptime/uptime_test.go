@@ -330,8 +330,8 @@ func TestDecodeRejectsMalformedPayloads(t *testing.T) {
 		name string
 		off  int
 	}{
-		{"cpartCount", 36},
-		{"segCount", 40},
+		{"cpartCount", 44},
+		{"segCount", 48},
 	} {
 		hugeCount := bytes.Clone(valid)
 		binary.BigEndian.PutUint32(hugeCount[tc.off:tc.off+4], 1<<17)
@@ -353,12 +353,14 @@ func TestDecodeRejectsMalformedPayloads(t *testing.T) {
 		t.Fatal("expected uptime_nanos > MaxInt64 to fail")
 	}
 
-	// Wrong version rejected.
-	badVer := bytes.Clone(valid)
-	binary.BigEndian.PutUint32(badVer[8:12], 2)
-	badVer = withCRC(badVer)
-	if _, err := uptime.Decode(badVer); err == nil {
-		t.Fatal("expected bad version to fail")
+	// Wrong version (including former version 1) rejected.
+	for _, ver := range []uint32{1, 3} {
+		badVer := bytes.Clone(valid)
+		binary.BigEndian.PutUint32(badVer[8:12], ver)
+		badVer = withCRC(badVer)
+		if _, err := uptime.Decode(badVer); err == nil {
+			t.Fatalf("expected bad version %d to fail", ver)
+		}
 	}
 
 	// Bad CRC rejected.
@@ -388,8 +390,9 @@ func FuzzDecodeUptime(f *testing.F) {
 	}
 	addValid(uptime.State{})
 	addValid(uptime.State{
-		TimelineID: uptime.TimelineID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
-		Uptime:     123 * time.Second,
+		TimelineID:    uptime.TimelineID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+		Uptime:        123 * time.Second,
+		DeletableUpTo: ids.EpochMicros(1_700_000_000_000_000),
 		Cparts: []uptime.CpartEntry{
 			{Key: uptime.CpartKey{Shard: "global", Digest: d}, Stamp: uptime.CpartStamp{MarkedAt: 10 * time.Second, DeletedAt: opt.Some(20 * time.Second)}},
 			{Key: uptime.CpartKey{Shard: "shard_1", Digest: d}, Stamp: uptime.CpartStamp{MarkedAt: 30 * time.Second}},
@@ -398,11 +401,15 @@ func FuzzDecodeUptime(f *testing.F) {
 			{Key: uptime.SegKey{Shard: "global", Stream: 7, Pos: 3}, DeletedAt: 40 * time.Second},
 		},
 	})
+	addValid(uptime.State{
+		TimelineID:    uptime.TimelineID{9},
+		DeletableUpTo: -1_000_000,
+	})
 	f.Add([]byte(nil))
 	f.Add([]byte("OSMIAUPT"))
 	if empty, err := uptime.Encode(uptime.State{}); err == nil {
 		huge := bytes.Clone(empty)
-		binary.BigEndian.PutUint32(huge[36:40], 1<<17)
+		binary.BigEndian.PutUint32(huge[44:48], 1<<17)
 		crc := crc32.Checksum(huge[:len(huge)-4], crc32.MakeTable(crc32.Castagnoli))
 		binary.BigEndian.PutUint32(huge[len(huge)-4:], crc)
 		f.Add(huge)

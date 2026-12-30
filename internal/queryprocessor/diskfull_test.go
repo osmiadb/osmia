@@ -75,6 +75,7 @@ func startWithDiskFull(t *testing.T, full *atomic.Bool, strict bool) (*Processor
 		ShardMapEpoch:              func() ids.ShardMapEpoch { return 1 },
 		IsDiskFull:                 full.Load,
 		StrictClientDiskFullPolicy: strict,
+		DeletableUpTo:              func() ids.EpochMicros { return ids.EpochMicrosOf(c.Now()) },
 	})
 	hookAdj := &commitHookAdjudicator{testAdjudicator: &testAdjudicator{Adjudicator: adj}}
 	p, err := Start(t.Context(), Config{
@@ -84,6 +85,7 @@ func startWithDiskFull(t *testing.T, full *atomic.Bool, strict bool) (*Processor
 		Clock:         c,
 		DiskFull:      full.Load,
 		PendingAudits: NewPendingAudits(),
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(c.Now()) },
 	})
 	if err != nil {
 		t.Fatal(err)

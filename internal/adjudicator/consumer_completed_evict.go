@@ -124,8 +124,8 @@ func (cc *consumerCompleted) evictBatch(c *runConsumer, sCounts *consumerkey.Com
 		var cutoff opt.Val[ids.EpochMicros]
 		if mode == evictModeExpire {
 			maxAge := c.def.CompletedMaxAgeMicros
-			if cc.core.now >= ids.EpochMicros(math.MinInt64).Add(maxAge) {
-				cutoff = opt.Some(cc.core.now.Sub(maxAge))
+			if cc.core.deletable >= ids.EpochMicros(math.MinInt64).Add(maxAge) {
+				cutoff = opt.Some(cc.core.deletable.Sub(maxAge))
 			}
 		}
 		policy = evictLimits{cutoff: cutoff, maxSize: c.def.CompletedMaxSizeBytes}
@@ -162,7 +162,7 @@ func (cc *consumerCompleted) evictBatch(c *runConsumer, sCounts *consumerkey.Com
 	if limit <= 0 {
 		cc.core.setMore(true)
 		if mode == evictModeSizeOnly {
-			cc.core.leave(DeadlineCompletedAge, cc.core.now)
+			cc.core.leaveSizeDue(cc.core.now)
 		}
 		return kvstage.Ready(0)
 	}
@@ -393,7 +393,7 @@ pickLoop:
 	if moreRemains {
 		cc.core.setMore(true)
 		if mode == evictModeSizeOnly {
-			cc.core.leave(DeadlineCompletedAge, cc.core.now)
+			cc.core.leaveSizeDue(cc.core.now)
 		}
 	} else if remCount > 0 && mode == evictModeExpire && c.def.CompletedMaxAgeMicros > 0 {
 		if oldest, ok := newShardOldest.Get(); ok && oldest <= ids.EpochMicros(math.MaxInt64).Sub(c.def.CompletedMaxAgeMicros) {

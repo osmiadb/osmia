@@ -3,6 +3,7 @@ package jobrunner
 import (
 	"cmp"
 	"context"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -56,13 +57,13 @@ type RetentionPlan struct {
 	OldestRemaining opt.Val[ids.EpochMicros]
 }
 
-// PlanRetention selects finished job records for eviction using leaderNow (wall
-// clock) against each record's FinishedAt: every record strictly older than
-// maxAge is evicted first, then remaining records are evicted in ascending
+// PlanRetention selects finished job records for eviction using deletableUpTo
+// (min(W, D)) against each record's FinishedAt: every record strictly older
+// than maxAge is evicted first, then remaining records are evicted in ascending
 // (FinishedAt, ID) order until total finished bytes are at or below maxBytes.
 // At most maxDelete refs are returned in Evict; More reports whether
 // additional evictions remain.
-func PlanRetention(finished []queryprocessor.FinishedJobInfo, leaderNow ids.EpochMicros, maxAge time.Duration, maxBytes int64, maxDelete int) RetentionPlan {
+func PlanRetention(finished []queryprocessor.FinishedJobInfo, deletableUpTo ids.EpochMicros, maxAge time.Duration, maxBytes int64, maxDelete int) RetentionPlan {
 	if len(finished) == 0 {
 		return RetentionPlan{}
 	}
@@ -73,7 +74,7 @@ func PlanRetention(finished []queryprocessor.FinishedJobInfo, leaderNow ids.Epoc
 		}
 		return a.ID.Compare(b.ID)
 	})
-	cutoff := ids.EpochMicrosOf(time.UnixMicro(int64(leaderNow)).Add(-maxAge))
+	cutoff := ids.EpochMicrosOf(time.UnixMicro(int64(deletableUpTo)).Add(-maxAge))
 	var totalBytes int64
 	for _, r := range sorted {
 		totalBytes += r.Bytes
@@ -107,12 +108,12 @@ func PlanRetention(finished []queryprocessor.FinishedJobInfo, leaderNow ids.Epoc
 }
 
 type retentionScan struct {
-	gen        uint64
-	metricsGen uint64
-	cursor     opt.Val[queryprocessor.JobScanCursor]
-	counts     queryprocessor.JobShardCounts
-	finished   []queryprocessor.FinishedJobInfo
-	leaderNow  ids.EpochMicros
+	gen           uint64
+	metricsGen    uint64
+	cursor        opt.Val[queryprocessor.JobScanCursor]
+	counts        queryprocessor.JobShardCounts
+	finished      []queryprocessor.FinishedJobInfo
+	deletableUpTo ids.EpochMicros
 }
 
 type retentionWorker struct {
@@ -127,6 +128,8 @@ type retentionWorker struct {
 	cachedMetricsGen uint64
 	metrics          queryprocessor.JobShardCounts
 	scan             opt.Val[retentionScan]
+	waitExpiresAt    opt.Val[ids.EpochMicros]
+	waitGen          uint64
 	errStreak        int
 }
 
@@ -151,7 +154,23 @@ func (rw *retentionWorker) clearMetrics() {
 	rw.metricsValid = false
 	rw.metrics = queryprocessor.JobShardCounts{}
 	rw.scan = opt.None[retentionScan]()
+	rw.waitExpiresAt = opt.None[ids.EpochMicros]()
 	rw.errStreak = 0
+	rw.mu.Unlock()
+}
+
+func (rw *retentionWorker) clearWait() {
+	rw.mu.Lock()
+	rw.waitExpiresAt = opt.None[ids.EpochMicros]()
+	rw.mu.Unlock()
+}
+
+func (rw *retentionWorker) storeWait(gen uint64, expiresAt ids.EpochMicros) {
+	rw.mu.Lock()
+	if rw.dirtyGen.Load() == gen {
+		rw.waitExpiresAt = opt.Some(expiresAt)
+		rw.waitGen = gen
+	}
 	rw.mu.Unlock()
 }
 
@@ -254,15 +273,27 @@ func (r *Runner) retentionStep(ctx context.Context, rw *retentionWorker) (backgr
 	}
 	if err != nil {
 		rw.clearScan()
+		rw.clearWait()
 		return r.retentionError(ctx, cfg, rw, err), nil
 	}
 	if paused {
 		rw.clearScan()
+		rw.clearWait()
 		rw.resetErrors()
 		return background.Next{}, nil
 	}
 	cur, hasScan := rw.takeScan()
 	if !hasScan {
+		rw.mu.Lock()
+		waitExp, hasWait := rw.waitExpiresAt.Get()
+		waitGen := rw.waitGen
+		rw.mu.Unlock()
+		if hasWait && rw.dirtyGen.Load() == waitGen {
+			if wait := cfg.WaitFor(waitExp); wait > 0 {
+				return background.Next{After: min(max(wait, retentionMinWait), retentionMaxWait)}, nil
+			}
+		}
+		rw.clearWait()
 		cur = retentionScan{
 			gen:        rw.dirtyGen.Load(),
 			metricsGen: rw.metricsDirtyGen.Load(),
@@ -280,7 +311,7 @@ func (r *Runner) retentionStep(ctx context.Context, rw *retentionWorker) (backgr
 	cur.counts.Killed += chunk.Counts.Killed
 	cur.counts.RecordBytes += chunk.Counts.RecordBytes
 	cur.finished = append(cur.finished, chunk.Finished...)
-	cur.leaderNow = chunk.LeaderNow
+	cur.deletableUpTo = chunk.DeletableUpTo
 	if nextID, more := chunk.Next.Get(); more {
 		cur.cursor = opt.Some(nextID)
 		rw.storeScan(cur)
@@ -288,7 +319,7 @@ func (r *Runner) retentionStep(ctx context.Context, rw *retentionWorker) (backgr
 	}
 	rw.storeMetrics(cur.gen, cur.metricsGen, cur.counts)
 
-	plan := PlanRetention(cur.finished, cur.leaderNow, r.policy.maxAge, r.policy.maxBytes, r.policy.maxDelete)
+	plan := PlanRetention(cur.finished, cur.deletableUpTo, r.policy.maxAge, r.policy.maxBytes, r.policy.maxDelete)
 	if len(plan.Evict) > 0 {
 		deleted, bgOff, derr := cfg.DeleteShardJobs(ctx, rw.shardID, plan.Evict)
 		if derr != nil {
@@ -312,17 +343,29 @@ func (r *Runner) retentionStep(ctx context.Context, rw *retentionWorker) (backgr
 	if rw.dirtyGen.Load() != cur.gen {
 		return background.Next{More: true}, nil
 	}
-	return nextRetentionWait(plan, cur.leaderNow, r.policy.maxAge), nil
+	next, waitExp := nextRetentionWait(plan, r.policy.maxAge, cfg.WaitFor)
+	if exp, ok := waitExp.Get(); ok {
+		rw.storeWait(cur.gen, exp)
+	}
+	return next, nil
 }
 
-func nextRetentionWait(plan RetentionPlan, leaderNow ids.EpochMicros, maxAge time.Duration) background.Next {
+func nextRetentionWait(plan RetentionPlan, maxAge time.Duration, waitFor func(ids.EpochMicros) time.Duration) (background.Next, opt.Val[ids.EpochMicros]) {
 	oldest, ok := plan.OldestRemaining.Get()
 	if !ok {
-		return background.Next{}
+		return background.Next{}, opt.None[ids.EpochMicros]()
 	}
-	expiresAt := time.UnixMicro(int64(oldest)).Add(maxAge).Add(time.Microsecond)
-	wait := expiresAt.Sub(time.UnixMicro(int64(leaderNow)))
-	return background.Next{After: min(max(wait, retentionMinWait), retentionMaxWait)}
+	age := ids.DurationMicrosOf(maxAge)
+	if oldest > ids.EpochMicros(math.MaxInt64).Sub(age)-1 {
+		return background.Next{After: retentionMaxWait}, opt.None[ids.EpochMicros]()
+	}
+	expiresAt := oldest.Add(age) + 1
+	wait := waitFor(expiresAt)
+	var waitExp opt.Val[ids.EpochMicros]
+	if wait > 0 {
+		waitExp = opt.Some(expiresAt)
+	}
+	return background.Next{After: min(max(wait, retentionMinWait), retentionMaxWait)}, waitExp
 }
 
 // JobMetrics returns osmia_jobs and osmia_job_records_bytes values for every

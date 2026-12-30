@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
@@ -231,17 +232,19 @@ type HistoryIndex struct {
 	// sharing an idempotency key share the same marker, so a non-empty entry
 	// does not prove that send i itself committed; use Admitted or MadeCommit
 	// to test send-level attribution.
-	Committed     map[int][]logentry.LSN
-	CommitOp      map[logentry.LSN]int
-	MultiAssigned map[logentry.LSN]bool
-	SkipSerial    map[logentry.LSN]bool
-	SendsOf       map[logentry.LSN][]int
-	LSNs          []logentry.LSN
-	LeaderTime    map[logentry.LSN]time.Time
-	MultiShard    bool
-	ShardOf       map[logentry.LSN]ids.ShardID
-	BoundSteps    map[logentry.LSN][]history.Step
-	AuthObs       map[int]AuthObservation
+	Committed              map[int][]logentry.LSN
+	CommitOp               map[logentry.LSN]int
+	MultiAssigned          map[logentry.LSN]bool
+	SkipSerial             map[logentry.LSN]bool
+	SendsOf                map[logentry.LSN][]int
+	LSNs                   []logentry.LSN
+	LeaderTime             map[logentry.LSN]time.Time
+	MultiShard             bool
+	ShardOf                map[logentry.LSN]ids.ShardID
+	BoundSteps             map[logentry.LSN][]history.Step
+	AuthObs                map[int]AuthObservation
+	WallClockMovedFromLife opt.Val[int]
+	WallClockBackLives     map[int]bool
 }
 
 // OnShard reports whether lsn belongs to shard (or all commits in single-shard

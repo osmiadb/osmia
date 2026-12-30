@@ -968,6 +968,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 		Stats:         n.stats.Recorder(shardmap.MetaID),
 		Budget:        n.memory,
 		OnClientWrite: n.markLocalChange,
+		DeletableUpTo: n.uptime.DeletableUpTo,
 	})
 	if err != nil {
 		return nil, err
@@ -1030,6 +1031,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 			Stats:         n.stats.Recorder(sh.id),
 			Budget:        n.memory,
 			OnClientWrite: n.markLocalChange,
+			DeletableUpTo: n.uptime.DeletableUpTo,
 		})
 		if err != nil {
 			return nil, err

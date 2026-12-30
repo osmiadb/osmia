@@ -459,6 +459,9 @@ type LifeEnds struct {
 	// WallClockMovedFromLife is the earliest life index in which a life
 	// moved the wall clock alone without advancing the monotonic clock.
 	WallClockMovedFromLife opt.Val[int]
+	// WallClockBackLives marks each life index in which the wall clock
+	// stepped backward.
+	WallClockBackLives map[int]bool
 }
 
 const (

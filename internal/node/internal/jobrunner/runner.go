@@ -92,6 +92,7 @@ const (
 //
 //exhaustruct:enforce
 type Config struct {
+	WaitFor                 func(ids.EpochMicros) time.Duration
 	SyncAllTo               func(ctx context.Context, version logentry.LSN) error
 	MetaLeading             func() bool
 	ShardLeading            func(shardID ids.ShardID) bool

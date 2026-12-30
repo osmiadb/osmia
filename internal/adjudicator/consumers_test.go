@@ -113,6 +113,7 @@ func newConsumerEnvWithBudget(set *testSet, schedBytes int64) *consumerEnv {
 			NextDue: func(commitrequest.NextDue) {},
 		}),
 		MaxConsumerSchedBytes: schedBytes,
+		DeletableUpTo:         func() ids.EpochMicros { return ids.EpochMicrosOf(e.clk.Now()) },
 	})
 	return e
 }
@@ -1151,8 +1152,8 @@ func TestTheLimitsOfTheDLQDeleteItsOldestEvents(t *testing.T) {
 	if err != nil || ans.Kind != Committed || ans.More {
 		t.Fatalf("the ConsumerExpire = %+v, %v, want committed with no more work", ans, err)
 	}
-	if next := termed[1].Add(time.Hour).UnixMicro(); !ans.NextDue.Date.IsSome() || ans.NextDue.Date != opt.Some(ids.EpochMicros(next)) {
-		t.Errorf("the ConsumerExpire left the deadline %v (%t), want %d: the age of the events that stay", ans.NextDue.Date, ans.NextDue.Date.IsSome(), next)
+	if next := termed[1].Add(time.Hour).UnixMicro(); !ans.NextDue.DeleteDate.IsSome() || ans.NextDue.DeleteDate != opt.Some(ids.EpochMicros(next)) {
+		t.Errorf("the ConsumerExpire left the deadline %v (%t), want %d: the age of the events that stay", ans.NextDue.DeleteDate, ans.NextDue.DeleteDate.IsSome(), next)
 	}
 	st = e.checkConsumer(t, c)
 	if st.meta.ShardDLQCount != 2 || st.meta.DLQDroppedCount != 2 {
@@ -1200,7 +1201,8 @@ func TestTheBackfillOfALimitsConsumerAddsEachEventOnce(t *testing.T) {
 	}
 	// A new leader on the same state runs the backfill from the start.
 	e.a = Start(Config{Journal: e.j, Clock: e.clk, ReadChunk: e.cs.read, ReadState: e.cs.readState, Floor: e.j.last, CatalogVersion: e.set.catalog, LeaderTime: e.clk.now,
-		Consumers: consumersOf(func(context.Context, logentry.LSN) (ConsumerSet, error) { return e.set, nil })})
+		Consumers:     consumersOf(func(context.Context, logentry.LSN) (ConsumerSet, error) { return e.set, nil }),
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(e.clk.Now()) }})
 	e.mustCommit(t, e.event(1, "t1", ""))
 	e.run(t, commitrequest.ConsumerBackfill{Stream: 1, Consumer: c.ID})
 	st := e.checkConsumer(t, c)
@@ -3408,7 +3410,8 @@ func TestANewLeaderGoesOnWithTheBackfillOfASeek(t *testing.T) {
 		t.Fatalf("the REDRIVE and the deletion ahead of the backfill left %d keys of the events that it skips, want 2", len(st.tenants[string(part)].skips))
 	}
 	e.a = Start(Config{Journal: e.j, Clock: e.clk, ReadChunk: e.cs.read, ReadState: e.cs.readState, Floor: e.j.last, CatalogVersion: e.set.catalog, LeaderTime: e.clk.now,
-		Consumers: consumersOf(func(context.Context, logentry.LSN) (ConsumerSet, error) { return e.set, nil })})
+		Consumers:     consumersOf(func(context.Context, logentry.LSN) (ConsumerSet, error) { return e.set, nil }),
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(e.clk.Now()) }})
 	e.backfillAll(t, c)
 	got := map[[16]byte]int{}
 	for _, d := range e.deliverAll(t, c, 4, commitrequest.MaxDeliveredEvents) {

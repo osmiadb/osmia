@@ -331,10 +331,6 @@ func TestDecodeRecordAllFlagBitCombinations(t *testing.T) {
 	}
 }
 
-type fakeRemovalClock struct{ now time.Time }
-
-func (c fakeRemovalClock) LeaderTime() time.Time { return c.now }
-
 type fakeRemovalCommitter struct {
 	calls int
 	ans   commitrequest.Answer
@@ -385,11 +381,11 @@ func TestRemoveRecordsKeepsValidOverwrittenRecord(t *testing.T) {
 	var changes int
 	var keys Keys
 	sp := RemovalShard{
-		Clock:     fakeRemovalClock{now: now},
-		Committer: committer,
-		Keys:      &keys,
-		Records:   NewCounter(func(int64, int64) { changes++ }),
-		ReadLSN:   func(context.Context) (logentry.LSN, error) { return 1, nil },
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(now) },
+		Committer:     committer,
+		Keys:          &keys,
+		Records:       NewCounter(func(int64, int64) { changes++ }),
+		ReadLSN:       func(context.Context) (logentry.LSN, error) { return 1, nil },
 		ViewAt: func(context.Context, logentry.LSN) (snapshots.View, error) {
 			return &fakeRemovalView{data: map[string][]byte{string(key): validVal}}, nil
 		},
@@ -426,11 +422,11 @@ func TestRemovalAbortedCommitLeavesCountUnchanged(t *testing.T) {
 	records.Change(1, int64(len(key)+len(expiredVal)))
 	applied := false
 	sp := RemovalShard{
-		Clock:     fakeRemovalClock{now: now},
-		Committer: committer,
-		Keys:      &keys,
-		Records:   records,
-		ReadLSN:   func(context.Context) (logentry.LSN, error) { return 1, nil },
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(now) },
+		Committer:     committer,
+		Keys:          &keys,
+		Records:       records,
+		ReadLSN:       func(context.Context) (logentry.LSN, error) { return 1, nil },
 		ViewAt: func(context.Context, logentry.LSN) (snapshots.View, error) {
 			return &fakeRemovalView{data: map[string][]byte{string(key): expiredVal}}, nil
 		},
@@ -457,5 +453,60 @@ func TestRemovalAbortedCommitLeavesCountUnchanged(t *testing.T) {
 	wantBytes := int64(len(key) + len(expiredVal))
 	if gotN != 1 || gotB != wantBytes {
 		t.Fatalf("counter after Aborted = (%d, %d), want (1, %d)", gotN, gotB, wantBytes)
+	}
+}
+
+func TestRemovalRespectsDeletableUpToBehindWallClock(t *testing.T) {
+	now := time.Unix(10_000, 0).UTC()
+	prefix, err := keyspace.IdempotencyKeyPrefix(keyspace.NoTenant())
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := append(prefix, "k-delayed"...)
+	expires := now.Add(-time.Hour)
+	recVal := encodeTestRecord(RecordOfExecuteTx, expires.Add(-time.Hour), expires, "resp")
+	committer := &fakeRemovalCommitter{
+		ans: commitrequest.Answer{Kind: commitrequest.Committed},
+	}
+	var gotN, gotB int64
+	var keys Keys
+	records := NewCounter(func(n, bytes int64) { gotN, gotB = n, bytes })
+	records.Change(1, int64(len(key)+len(recVal)))
+	// DeletableUpTo lags 2 hours behind wall clock now (1 hour before expires).
+	cutoff := expires.Add(-time.Hour)
+	applied := 0
+	sp := RemovalShard{
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(cutoff) },
+		Committer:     committer,
+		Keys:          &keys,
+		Records:       records,
+		ReadLSN:       func(context.Context) (logentry.LSN, error) { return 1, nil },
+		ViewAt: func(context.Context, logentry.LSN) (snapshots.View, error) {
+			return &fakeRemovalView{data: map[string][]byte{string(key): recVal}}, nil
+		},
+		Applied: func(context.Context, logentry.Ticket) error {
+			applied++
+			return nil
+		},
+	}
+	r := NewRemoval(RemovalDeps{
+		Shards: func() []RemovalShard { return []RemovalShard{sp} },
+		Now:    func() time.Time { return now },
+		Wake:   func() {},
+	})
+	if _, err := r.Step(t.Context()); err != nil {
+		t.Fatalf("Removal.Step with D < expires: %v", err)
+	}
+	if committer.calls != 0 || applied != 0 || gotN != 1 {
+		t.Fatalf("Removal deleted record while D < expires: calls=%d applied=%d count=%d", committer.calls, applied, gotN)
+	}
+
+	// Once DeletableUpTo reaches expires, Removal deletes the record.
+	cutoff = expires
+	if _, err := r.Step(t.Context()); err != nil {
+		t.Fatalf("Removal.Step with D == expires: %v", err)
+	}
+	if committer.calls != 1 || applied != 1 || gotN != 0 || gotB != 0 {
+		t.Fatalf("Removal did not delete record once D == expires: calls=%d applied=%d count=%d bytes=%d", committer.calls, applied, gotN, gotB)
 	}
 }

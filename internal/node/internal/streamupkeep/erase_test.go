@@ -69,7 +69,11 @@ func TestEraseStepCheckpointsWhenNeedsCheckpoint(t *testing.T) {
 			WaitApplied:  func(context.Context) error { return nil },
 		}
 		r := New(Config{
-			Clock:            clk,
+			Clock:         clk,
+			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+			WaitFor: func(d ids.EpochMicros) time.Duration {
+				return waitUntilDate(d, ids.EpochMicrosOf(clk.Now()), sweepInterval)
+			},
 			Executor:         ex,
 			DataShards:       []Shard{sh},
 			StopOnFailure:    func(err error) { t.Errorf("unexpected stop: %v", err) },
@@ -83,7 +87,7 @@ func TestEraseStepCheckpointsWhenNeedsCheckpoint(t *testing.T) {
 				cpCalls.Add(1)
 				return m.Checkpoint()
 			},
-			RunConsumers: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
+			RunConsumers: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, ids.EpochMicros, *Pass) (bool, error) {
 				return false, nil
 			},
 			RunSchedules: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
@@ -126,7 +130,11 @@ func TestRetireStepSyncsDropsAndRetriesOnFailure(t *testing.T) {
 			WaitApplied:  func(context.Context) error { return nil },
 		}
 		r := New(Config{
-			Clock:            clk,
+			Clock:         clk,
+			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+			WaitFor: func(d ids.EpochMicros) time.Duration {
+				return waitUntilDate(d, ids.EpochMicrosOf(clk.Now()), sweepInterval)
+			},
 			Executor:         ex,
 			DataShards:       []Shard{sh},
 			StopOnFailure:    func(err error) { t.Errorf("unexpected stop: %v", err) },
@@ -145,7 +153,7 @@ func TestRetireStepSyncsDropsAndRetriesOnFailure(t *testing.T) {
 				return nil
 			},
 			Checkpoint: func() error { return nil },
-			RunConsumers: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
+			RunConsumers: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, ids.EpochMicros, *Pass) (bool, error) {
 				return false, nil
 			},
 			RunSchedules: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
@@ -226,7 +234,11 @@ func TestFrozenVirtualDoesNotSpinNearEraseDeadline(t *testing.T) {
 			}
 			var checkpoints atomic.Int64
 			r := New(Config{
-				Clock:            clk,
+				Clock:         clk,
+				DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+				WaitFor: func(d ids.EpochMicros) time.Duration {
+					return waitUntilDate(d, ids.EpochMicrosOf(clk.Now()), sweepInterval)
+				},
 				Executor:         ex,
 				DataShards:       shards,
 				StopOnFailure:    func(err error) { t.Errorf("unexpected stop: %v", err) },
@@ -240,7 +252,7 @@ func TestFrozenVirtualDoesNotSpinNearEraseDeadline(t *testing.T) {
 					checkpoints.Add(1)
 					return m.Checkpoint()
 				},
-				RunConsumers: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
+				RunConsumers: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, ids.EpochMicros, *Pass) (bool, error) {
 					return false, nil
 				},
 				RunSchedules: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {

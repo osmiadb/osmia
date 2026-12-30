@@ -91,7 +91,11 @@ func newTestRunner(t *testing.T, clk clock.Clock, ex *background.Executor, m *st
 		WaitApplied:  func(context.Context) error { return nil },
 	}
 	r := New(Config{
-		Clock:            clk,
+		Clock:         clk,
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+		WaitFor: func(d ids.EpochMicros) time.Duration {
+			return waitUntilDate(d, ids.EpochMicrosOf(clk.Now()), sweepInterval)
+		},
 		Executor:         ex,
 		DataShards:       []Shard{sh},
 		StopOnFailure:    func(err error) { t.Errorf("unexpected stop: %v", err) },
@@ -102,7 +106,7 @@ func newTestRunner(t *testing.T, clk clock.Clock, ex *background.Executor, m *st
 		SyncControlState: func(context.Context, ids.ShardID) error { return nil },
 		SyncDrops:        func(context.Context, ids.ShardID) error { return nil },
 		Checkpoint:       func() error { return nil },
-		RunConsumers: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
+		RunConsumers: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, ids.EpochMicros, *Pass) (bool, error) {
 			return false, nil
 		},
 		RunSchedules: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
@@ -238,7 +242,7 @@ func TestStreamPromoteDiskFullFinishesWorkAndExpirePropagatesDiskFull(t *testing
 		r, sh := newTestRunner(t, clk, ex, m, leader)
 		r.transitions.Begin()
 		defsProm := []eventObject{{id: promoteID}}
-		ran, err := r.streamTransition(t.Context(), sh, v, defsProm, 200)
+		ran, err := r.streamTransition(t.Context(), sh, v, defsProm, 200, 200)
 		if err != nil || !ran {
 			t.Fatalf("streamTransition(promote DISK_FULL) = (%v, %v), want (true, nil)", ran, err)
 		}
@@ -249,7 +253,7 @@ func TestStreamPromoteDiskFullFinishesWorkAndExpirePropagatesDiskFull(t *testing
 			t.Fatalf("StreamPromote policies = %v, want [reject_client]", leader.policies)
 		}
 		// Calling again in the same pass must not hot-spin on the finished promote work item.
-		ran, err = r.streamTransition(t.Context(), sh, v, defsProm, 200)
+		ran, err = r.streamTransition(t.Context(), sh, v, defsProm, 200, 200)
 		if err != nil || ran || leader.commits != 1 {
 			t.Fatalf("second streamTransition(promote) = (%v, %v) commits=%d, want (false, nil) commits=1", ran, err, leader.commits)
 		}
@@ -259,7 +263,7 @@ func TestStreamPromoteDiskFullFinishesWorkAndExpirePropagatesDiskFull(t *testing
 		sh.Leading = func() (shardcommit.Leader, error) { return leaderExp, nil }
 		r.transitions.Begin()
 		defsExp := []eventObject{{id: expireID, maxAge: opt.Some[ids.DurationMicros](50)}}
-		_, err = r.streamTransition(t.Context(), sh, v, defsExp, 200)
+		_, err = r.streamTransition(t.Context(), sh, v, defsExp, 200, 200)
 		if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() != reasons.DiskFull {
 			t.Fatalf("streamTransition(expire DISK_FULL) = %v, want DISK_FULL error", err)
 		}
@@ -384,7 +388,11 @@ func TestWakeForCommitMoreWorkSurvivesMidPassWake(t *testing.T) {
 		var calls atomic.Int32
 		entered, release := make(chan struct{}), make(chan struct{})
 		r := New(Config{
-			Clock:            clk,
+			Clock:         clk,
+			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+			WaitFor: func(d ids.EpochMicros) time.Duration {
+				return waitUntilDate(d, ids.EpochMicrosOf(clk.Now()), sweepInterval)
+			},
 			Executor:         ex,
 			DataShards:       []Shard{sh},
 			StopOnFailure:    func(err error) { t.Errorf("unexpected stop: %v", err) },
@@ -395,7 +403,7 @@ func TestWakeForCommitMoreWorkSurvivesMidPassWake(t *testing.T) {
 			SyncControlState: func(context.Context, ids.ShardID) error { return nil },
 			SyncDrops:        func(context.Context, ids.ShardID) error { return nil },
 			Checkpoint:       func() error { return nil },
-			RunConsumers: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
+			RunConsumers: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, ids.EpochMicros, *Pass) (bool, error) {
 				if calls.Add(1) == 1 {
 					close(entered)
 					<-release
@@ -454,7 +462,11 @@ func TestWakeForCommitConsumerSettleScopesRoomOnly(t *testing.T) {
 			WaitApplied:  func(context.Context) error { return nil },
 		}
 		r := New(Config{
-			Clock:            clk,
+			Clock:         clk,
+			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+			WaitFor: func(d ids.EpochMicros) time.Duration {
+				return waitUntilDate(d, ids.EpochMicrosOf(clk.Now()), sweepInterval)
+			},
 			Executor:         ex,
 			DataShards:       []Shard{sh},
 			StopOnFailure:    func(error) {},
@@ -465,7 +477,7 @@ func TestWakeForCommitConsumerSettleScopesRoomOnly(t *testing.T) {
 			SyncControlState: func(context.Context, ids.ShardID) error { return nil },
 			SyncDrops:        func(context.Context, ids.ShardID) error { return nil },
 			Checkpoint:       func() error { return nil },
-			RunConsumers: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
+			RunConsumers: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, ids.EpochMicros, *Pass) (bool, error) {
 				return false, nil
 			},
 			RunSchedules: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {

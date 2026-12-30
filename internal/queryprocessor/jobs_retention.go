@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -53,11 +52,11 @@ type JobShardCounts struct {
 }
 
 // JobShardSnapshot bundles a shard's job counts, terminal records, and the
-// shard leader wall-clock timestamp observed alongside them.
+// shard's DeletableUpTo cutoff observed alongside them.
 type JobShardSnapshot struct {
-	Counts    JobShardCounts
-	Finished  []FinishedJobInfo
-	LeaderNow ids.EpochMicros
+	Counts        JobShardCounts
+	Finished      []FinishedJobInfo
+	DeletableUpTo ids.EpochMicros
 }
 
 // JobScanChunk is the maximum number of job keyspace entries scanned in one
@@ -82,27 +81,27 @@ type JobScanCursor struct {
 // entries scanned from a shard. Next is present when additional records remain
 // at or after Next.
 type JobShardSnapshotChunk struct {
-	Counts    JobShardCounts
-	Finished  []FinishedJobInfo
-	LeaderNow ids.EpochMicros
-	Next      opt.Val[JobScanCursor]
+	Counts        JobShardCounts
+	Finished      []FinishedJobInfo
+	DeletableUpTo ids.EpochMicros
+	Next          opt.Val[JobScanCursor]
 }
 
 var errJobChunkFull = errors.New("job snapshot chunk limit reached")
 
 // ReadShardJobSnapshot reads all persisted job records (0x06, 0x2a, 0x28) and
 // auxiliary job data (0x2b) on shardID from locally applied state without
-// opening a foreground snapshot, pairing them with the shard leader's current
-// wall-clock timestamp.
+// opening a foreground snapshot, pairing them with the shard's DeletableUpTo
+// cutoff.
 func (c *JobCoordinator) ReadShardJobSnapshot(_ context.Context, shardID ids.ShardID) (JobShardSnapshot, error) {
 	chunk, err := c.readShardJobSnapshot(shardID, opt.None[JobScanCursor](), opt.None[int]())
 	if err != nil {
 		return JobShardSnapshot{}, err
 	}
 	return JobShardSnapshot{
-		Counts:    chunk.Counts,
-		Finished:  chunk.Finished,
-		LeaderNow: chunk.LeaderNow,
+		Counts:        chunk.Counts,
+		Finished:      chunk.Finished,
+		DeletableUpTo: chunk.DeletableUpTo,
 	}, nil
 }
 
@@ -148,8 +147,8 @@ func (c *JobCoordinator) readShardJobSnapshot(shardID ids.ShardID, startFrom opt
 	}
 	maxRecords, bounded := limit.Get()
 	chunk := JobShardSnapshotChunk{
-		Counts:    JobShardCounts{ShardID: shardID},
-		LeaderNow: ids.EpochMicrosOf(p.adj.LeaderTime().Truncate(time.Microsecond)),
+		Counts:        JobShardCounts{ShardID: shardID},
+		DeletableUpTo: p.deletableUpTo(),
 	}
 	read := 0
 	stmtSize := func(kt keyspace.Tenant, id ids.JobID) (int64, error) {

@@ -66,7 +66,11 @@ func TestScheduleEraseMidStepSurvivesAndArmsDeadline(t *testing.T) {
 			WaitApplied:  func(context.Context) error { return nil },
 		}
 		r := New(Config{
-			Clock:            clk,
+			Clock:         clk,
+			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+			WaitFor: func(d ids.EpochMicros) time.Duration {
+				return waitUntilDate(d, ids.EpochMicrosOf(clk.Now()), sweepInterval)
+			},
 			Executor:         ex,
 			DataShards:       []Shard{sh},
 			StopOnFailure:    func(err error) { t.Errorf("unexpected stop: %v", err) },
@@ -77,7 +81,7 @@ func TestScheduleEraseMidStepSurvivesAndArmsDeadline(t *testing.T) {
 			SyncControlState: func(context.Context, ids.ShardID) error { return nil },
 			SyncDrops:        func(context.Context, ids.ShardID) error { return nil },
 			Checkpoint:       func() error { return nil },
-			RunConsumers: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
+			RunConsumers: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, ids.EpochMicros, *Pass) (bool, error) {
 				return false, nil
 			},
 			RunSchedules: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
@@ -152,6 +156,10 @@ func TestRetireStepSyncsControlStateEvenWithDropSyncHoldAndRetries(t *testing.T)
 		}
 		r := New(Config{
 			Clock:         clk,
+			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+			WaitFor: func(d ids.EpochMicros) time.Duration {
+				return waitUntilDate(d, ids.EpochMicrosOf(clk.Now()), sweepInterval)
+			},
 			Executor:      ex,
 			DataShards:    []Shard{sh},
 			StopOnFailure: func(err error) { t.Errorf("unexpected stop: %v", err) },
@@ -173,7 +181,7 @@ func TestRetireStepSyncsControlStateEvenWithDropSyncHoldAndRetries(t *testing.T)
 				return nil
 			},
 			Checkpoint: func() error { return nil },
-			RunConsumers: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
+			RunConsumers: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, ids.EpochMicros, *Pass) (bool, error) {
 				return false, nil
 			},
 			RunSchedules: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {

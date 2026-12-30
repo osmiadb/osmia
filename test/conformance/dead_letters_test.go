@@ -71,15 +71,15 @@ func dlqScenario(send SendAxis, run func(t *testing.T, c combination)) scenario 
 	}
 }
 
-// dlqServer starts the test-only server for c, stops its clock, and returns
-// a client on the entry point of c, a client on the gRPC entry point that
+// dlqServer starts the test-only server for c with its clock stopped, and
+// returns a client on the entry point of c, a client on the gRPC entry point that
 // consumes and settles, and the function that moves the clock.
 func dlqServer(t *testing.T, c combination) (cl, g *client, advance func(time.Duration)) {
 	t.Helper()
-	s, control := startControlledIn(t, c.configuration)
+	s, _, adv := startClockControlledIn(t, c.configuration)
 	cl = newClient(t, s, c.entryPoint)
 	g = newClient(t, s, entryGRPC)
-	return cl, g, stopClock(t, c.configuration, cl, control)
+	return cl, g, func(d time.Duration) { adv(d) }
 }
 
 // terminate takes n deliveries from cs, and settles each with TERM and the

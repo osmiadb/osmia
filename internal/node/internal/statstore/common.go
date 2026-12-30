@@ -111,23 +111,26 @@ func (b *termBase) addPeriodBytesLocked(p ids.StatsPeriodStart, delta int64) {
 	}
 }
 
-func (b *termBase) computeEvictionTargetLocked(curPeriod ids.StatsPeriodStart) opt.Val[ids.StatsPeriodStart] {
+func (b *termBase) computeEvictionTargetLocked(curPeriod, deletablePeriod ids.StatsPeriodStart) opt.Val[ids.StatsPeriodStart] {
 	if len(b.periodBytes) == 0 {
 		return opt.None[ids.StatsPeriodStart]()
 	}
 	periods := make([]ids.StatsPeriodStart, 0, len(b.periodBytes))
-	newest := curPeriod
 	for p := range b.periodBytes {
 		periods = append(periods, p)
-		if p > newest {
-			newest = p
-		}
 	}
 	slices.Sort(periods)
 
+	var remaining int64
+	for _, p := range periods {
+		if p > curPeriod {
+			break
+		}
+		remaining += b.periodBytes[p]
+	}
+
 	target := b.minVisible
-	remaining := b.persistedBytes
-	retMicros := RetentionPeriod.Microseconds()
+	retMicros := uint64(RetentionPeriod.Microseconds())
 
 	for _, p := range periods {
 		if p >= curPeriod {
@@ -137,7 +140,7 @@ func (b *termBase) computeEvictionTargetLocked(curPeriod ids.StatsPeriodStart) o
 			remaining -= b.periodBytes[p]
 			continue
 		}
-		ageExpired := int64(newest-p) > retMicros
+		ageExpired := deletablePeriod > p && uint64(deletablePeriod)-uint64(p) > retMicros
 		overCap := remaining > MaxBytesPerShard
 		if !ageExpired && !overCap {
 			continue
@@ -155,14 +158,15 @@ func (b *termBase) computeEvictionTargetLocked(curPeriod ids.StatsPeriodStart) o
 	return opt.Some(cand)
 }
 
-func (b *termBase) hasEvictableLocked(curPeriod ids.StatsPeriodStart) bool {
-	return b.computeEvictionTargetLocked(curPeriod).IsSome()
+func (b *termBase) hasEvictableLocked(curPeriod, deletablePeriod ids.StatsPeriodStart) bool {
+	return b.computeEvictionTargetLocked(curPeriod, deletablePeriod).IsSome()
 }
 
 type shardCore[T any, K comparable, V any] struct {
-	cfg       ShardConfig
-	clk       clock.Clock
-	diskState func() diskmon.TransitionGen
+	cfg           ShardConfig
+	clk           clock.Clock
+	deletableUpTo func() ids.EpochMicros
+	diskState     func() diskmon.TransitionGen
 	// errApplyStopped and errTermEnded build the errors of a commit of this
 	// state whose shard stopped or whose term ended.
 	errApplyStopped func() error
@@ -227,6 +231,10 @@ func (s *shardCore[T, K, V]) currentPeriod() ids.StatsPeriodStart {
 	return ids.StatsPeriodStartOf(ids.EpochMicrosOf(s.now()))
 }
 
+func (s *shardCore[T, K, V]) deletablePeriod() ids.StatsPeriodStart {
+	return ids.StatsPeriodStartOf(s.deletableUpTo())
+}
+
 func (s *shardCore[T, K, V]) onSteppedDown() {
 	s.mu.Lock()
 	s.term = opt.None[T]()
@@ -247,8 +255,10 @@ func (s *shardCore[T, K, V]) onDiskTransition(gen diskmon.TransitionGen, discard
 			discardFinished(t, curPeriod)
 			return
 		}
-		if dfp, ok := b.diskFullPeriod.Get(); ok && curPeriod > dfp {
+		if dfp, ok := b.diskFullPeriod.Get(); ok && curPeriod != dfp {
 			discardFinished(t, curPeriod)
+		} else if curPeriod < b.diskFullCut {
+			b.diskFullCut = curPeriod
 		}
 		b.diskFullPeriod = opt.None[ids.StatsPeriodStart]()
 	})
@@ -397,6 +407,7 @@ func (s *shardCore[T, K, V]) runFlushStep(ctx context.Context, hooks flushStepHo
 	s.mu.Unlock()
 
 	curPeriod := s.currentPeriod()
+	deletablePeriod := s.deletablePeriod()
 	if !loaded {
 		view, err := s.cfg.OpenView()
 		if err != nil {
@@ -423,11 +434,14 @@ func (s *shardCore[T, K, V]) runFlushStep(ctx context.Context, hooks flushStepHo
 	valid := s.withTermID(tid, func(t *T) {
 		b := s.baseOf(t)
 		if s.disk.Full() {
-			if curPeriod > b.diskFullCut {
+			if curPeriod != b.diskFullCut {
 				hooks.discardOld(t, curPeriod)
 			}
 			skipTick = true
 			return
+		}
+		if curPeriod < b.diskFullCut {
+			b.diskFullCut = curPeriod
 		}
 		doSwap := !now.Before(b.nextFlush)
 		var isIdle bool
@@ -440,7 +454,7 @@ func (s *shardCore[T, K, V]) runFlushStep(ctx context.Context, hooks flushStepHo
 			skipTick = true
 			return
 		}
-		if b.hasEvictableLocked(curPeriod) {
+		if b.hasEvictableLocked(curPeriod, deletablePeriod) {
 			b.needEvict = true
 		}
 		nextTick = nextIdleTick(now, b.nextFlush)

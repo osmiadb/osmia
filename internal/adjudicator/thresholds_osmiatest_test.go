@@ -23,7 +23,7 @@ func TestTheSmallThresholdsShrinkTheBoundedCachesOfTheAdjudicator(t *testing.T) 
 	testport.SetSmallThresholds(true)
 	t.Cleanup(func() { testport.SetSmallThresholds(false) })
 
-	a := Start(Config{Journal: newJournal(0), Clock: fixedClock{}})
+	a := Start(Config{Journal: newJournal(0), Clock: fixedClock{}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 	if a.bitmaps.maxBytes != smallBitmapCacheBytes {
 		t.Fatalf("bitmaps.maxBytes = %d, want %d", a.bitmaps.maxBytes, smallBitmapCacheBytes)
 	}
@@ -41,7 +41,7 @@ func TestTheSmallThresholdsShrinkTheBoundedCachesOfTheAdjudicator(t *testing.T) 
 	}
 
 	testport.SetSmallThresholds(false)
-	b := Start(Config{Journal: newJournal(0), Clock: fixedClock{}})
+	b := Start(Config{Journal: newJournal(0), Clock: fixedClock{}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 	if b.bitmaps.maxBytes != maxBitmapCacheBytes {
 		t.Fatalf("bitmaps.maxBytes = %d, want %d", b.bitmaps.maxBytes, maxBitmapCacheBytes)
 	}
@@ -95,7 +95,7 @@ func TestSmallThresholdsEvictAndReloadBitmapsAndCounters(t *testing.T) {
 		return valueAt(store, key), applied, nil
 	}
 
-	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: readChunk})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: readChunk, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 
 	// 1. Bitmap cache eviction & reload across 40 distinct chunk keys (> 4 KiB).
 	const bmKeys = 40

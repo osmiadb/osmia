@@ -154,9 +154,7 @@ func (t *tenantLeaderTerm) addPendingLocked(k tenantDeltaKey, delta keyspace.Ten
 }
 
 func (t *tenantLeaderTerm) discardFinishedLocked(curPeriod ids.StatsPeriodStart) {
-	if curPeriod > t.diskFullCut {
-		t.diskFullCut = curPeriod
-	}
+	t.diskFullCut = curPeriod
 	for k := range t.pending {
 		if k.period < curPeriod {
 			t.pendingBytes -= approxTenantKeyBytes(k) + tenantValueBytes
@@ -384,12 +382,13 @@ type tenantShardState struct {
 	lastPreAppliedLSN logentry.LSN
 }
 
-func newTenantShardState(cfg ShardConfig, clk clock.Clock, diskState func() diskmon.TransitionGen) *tenantShardState {
+func newTenantShardState(cfg ShardConfig, clk clock.Clock, deletableUpTo func() ids.EpochMicros, diskState func() diskmon.TransitionGen) *tenantShardState {
 	return &tenantShardState{
 		shardCore: shardCore[tenantLeaderTerm, tenantDeltaKey, keyspace.TenantStatsValue]{
-			cfg:       cfg,
-			clk:       clk,
-			diskState: diskState,
+			cfg:           cfg,
+			clk:           clk,
+			deletableUpTo: deletableUpTo,
+			diskState:     diskState,
 			errApplyStopped: func() error {
 				return dberr.New(reasons.CommitResultUnknown, "the shard stopped while waiting for a tenant_stats commit to apply")
 			},
@@ -450,12 +449,14 @@ func (s *tenantShardState) normalizeTenant(tn keyspace.Tenant) keyspace.Tenant {
 
 func (s *tenantShardState) recordLocked(t *tenantLeaderTerm, curPeriod, period ids.StatsPeriodStart, tn keyspace.Tenant, delta keyspace.TenantStatsValue) bool {
 	if s.disk.Full() {
-		if curPeriod > t.diskFullCut {
+		if curPeriod != t.diskFullCut {
 			t.discardFinishedLocked(curPeriod)
 		}
 		if period < curPeriod {
 			return false
 		}
+	} else if curPeriod < t.diskFullCut {
+		t.diskFullCut = curPeriod
 	}
 	if t.isHiddenLocked(period) {
 		return false
@@ -713,6 +714,7 @@ func (s *tenantShardState) preApplyEntry(lsn logentry.LSN, muts []logentry.Mutat
 
 	now := s.clk.Now()
 	curPeriod := s.currentPeriod()
+	deletablePeriod := s.deletablePeriod()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.lastPreAppliedLSN = max(s.lastPreAppliedLSN, lsn)
@@ -731,6 +733,9 @@ func (s *tenantShardState) preApplyEntry(lsn logentry.LSN, muts []logentry.Mutat
 				for p, d := range deltaBytes {
 					t.addPeriodBytesLocked(p, d)
 				}
+				if !s.disk.Full() && curPeriod < t.diskFullCut {
+					t.diskFullCut = curPeriod
+				}
 				for p, tns := range addedTenants {
 					if t.isHiddenLocked(p) {
 						continue
@@ -745,7 +750,7 @@ func (s *tenantShardState) preApplyEntry(lsn logentry.LSN, muts []logentry.Mutat
 				if lsn > t.loadLSN {
 					t.loadLSN = lsn
 				}
-				if t.hasEvictableLocked(curPeriod) {
+				if t.hasEvictableLocked(curPeriod, deletablePeriod) {
 					t.needEvict = true
 				}
 			} else if viewFailed || minVisBad || t.loadLSN < lsn {

@@ -276,10 +276,9 @@ func mapsEqual(a, b map[string]float64) bool {
 func TestTheConsumersCountTheEventsThatTheStreamDropped(t *testing.T) {
 	parallel(t)
 	runScenario(t, dlqScenario(BatchOnly("the test checks the counts of the Consumers, which do not depend on the send mode"), func(t *testing.T, c combination) {
-		s, control := startControlledIn(t, c.configuration)
+		s, _, advance := startClockControlledIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep("CREATE STREAM old (type Nullable(STRING), payload Nullable(BYTES)) SET max_age = 1m"), sqlStep("CREATE CONSUMER o ON old"))
-		advance := stopClock(t, c.configuration, cl, control)
 		cl.emitIn(t, "", sqlStep("EMIT INTO old (type, payload) VALUES ('e1', X'')"))
 		advance(2 * time.Minute)
 		cl.emitIn(t, "", sqlStep("EMIT INTO old (type, payload) VALUES ('e2', X'')"))

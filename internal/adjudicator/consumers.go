@@ -204,20 +204,22 @@ func (a *Adjudicator) ConsumerState(ctx context.Context, id ids.ObjectID) (Consu
 //
 //exhaustruct:enforce
 type consumerDecider struct {
-	kv        *kvstage.Stage
-	cons      *consumers
-	now       ids.EpochMicros
-	mono      clock.Mono
-	set       ConsumerSet
-	str       streamHooks
-	sch       scheduleHooks
-	leave     func(DeadlineKind, ids.EpochMicros)
-	leaveMono func(clock.Mono)
-	setMore   func(bool)
-	fence     *runFenceState
-	consMap   map[ids.ObjectID]*runConsumer
-	consList  []*runConsumer
-	scanned   int
+	kv           *kvstage.Stage
+	cons         *consumers
+	now          ids.EpochMicros
+	deletable    ids.EpochMicros
+	mono         clock.Mono
+	set          ConsumerSet
+	str          streamHooks
+	sch          scheduleHooks
+	leave        func(DeadlineKind, ids.EpochMicros)
+	leaveSizeDue func(ids.EpochMicros)
+	leaveMono    func(clock.Mono)
+	setMore      func(bool)
+	fence        *runFenceState
+	consMap      map[ids.ObjectID]*runConsumer
+	consList     []*runConsumer
+	scanned      int
 }
 
 // runTenantChanges holds the tenant lifecycle flags and delivery timer updates

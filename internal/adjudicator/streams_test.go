@@ -146,7 +146,7 @@ type streamEnv struct {
 func newStreamEnv(cacheBytes int64) *streamEnv {
 	j := newJournal(0)
 	e := &streamEnv{j: j, cs: newChunkStore(j), clk: &streamClock{now: t0}}
-	e.a = Start(Config{Journal: j, Clock: e.clk, ReadChunk: e.cs.read, ReadState: e.cs.readState, MaxStreamCacheBytes: cacheBytes})
+	e.a = Start(Config{Journal: j, Clock: e.clk, ReadChunk: e.cs.read, ReadState: e.cs.readState, MaxStreamCacheBytes: cacheBytes, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(e.clk.Now()) }})
 	return e
 }
 
@@ -1168,7 +1168,7 @@ func TestCommitRefusesStreamOperationsThatItCannotDecide(t *testing.T) {
 			t.Errorf("%s: Commit error = %v, want one that says %q", c.name, err, c.want)
 		}
 	}
-	noReader := Start(Config{Journal: newJournal(0), Clock: fixedClock{}, ReadChunk: e.cs.read})
+	noReader := Start(Config{Journal: newJournal(0), Clock: fixedClock{}, ReadChunk: e.cs.read, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 	if _, err := noReader.Commit(t.Context(), Request{StreamOps: []commitrequest.StreamOp{ok}}); err == nil || !strings.Contains(err.Error(), "no ReadState") {
 		t.Errorf("Commit without a ReadState = %v, want an error", err)
 	}
@@ -1731,18 +1731,24 @@ func TestAStreamTransitionGivesTheTimeOfTheNextOne(t *testing.T) {
 			t.Errorf("the answer of %s gives the next time %v (%t), want %d (%t)", what, ans.NextDue.Date, ans.NextDue.Date.IsSome(), want, has)
 		}
 	}
+	nextDelete := func(what string, ans Answer, has bool, want int64) {
+		t.Helper()
+		if ans.NextDue.DeleteDate.IsSome() != has || has && ans.NextDue.DeleteDate != opt.Some(ids.EpochMicros(want)) {
+			t.Errorf("the answer of %s gives the next delete time %v (%t), want %d (%t)", what, ans.NextDue.DeleteDate, ans.NextDue.DeleteDate.IsSome(), want, has)
+		}
+	}
 	next("a StreamPromote before the first visible_at", e.mustCommit(t, commitrequest.StreamPromote{Stream: 1}), true, micros(2*time.Second))
 	e.clk.add(2 * time.Second)
 	next("a StreamPromote of the first event", e.mustCommit(t, commitrequest.StreamPromote{Stream: 1}), true, micros(3*time.Second))
 	e.clk.add(time.Second)
 	next("a StreamPromote of the last event", e.mustCommit(t, commitrequest.StreamPromote{Stream: 1}), false, 0)
 	expire := commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: ids.DurationMicros((2 * time.Second).Microseconds())}
-	next("a StreamExpire before the max_age of the first event", e.mustCommit(t, expire), true, micros(4*time.Second))
+	nextDelete("a StreamExpire before the max_age of the first event", e.mustCommit(t, expire), true, micros(4*time.Second))
 	e.clk.add(time.Second)
-	next("a StreamExpire of the first event", e.mustCommit(t, expire), true, micros(5*time.Second))
+	nextDelete("a StreamExpire of the first event", e.mustCommit(t, expire), true, micros(5*time.Second))
 	e.clk.add(time.Second)
-	next("a StreamExpire of the last event", e.mustCommit(t, expire), false, 0)
-	next("an EMIT", e.mustCommit(t, e.emit(1, "c", 10, commitrequest.StreamLimits{MaxAge: opt.Some[ids.DurationMicros](ids.DurationMicros(time.Second.Microseconds()))})), true, micros(6*time.Second))
+	nextDelete("a StreamExpire of the last event", e.mustCommit(t, expire), false, 0)
+	nextDelete("an EMIT", e.mustCommit(t, e.emit(1, "c", 10, commitrequest.StreamLimits{MaxAge: opt.Some[ids.DurationMicros](ids.DurationMicros(time.Second.Microseconds()))})), true, micros(6*time.Second))
 }
 
 // testTenantType is the tenant type ID of the tenants of the tests.

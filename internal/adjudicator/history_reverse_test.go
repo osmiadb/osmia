@@ -44,7 +44,7 @@ func reverseRead(prefix []byte, ids ...uint64) Range {
 // SHARED tables checks a reverse read in the same way.
 func TestAReverseReadOfARequestConflictsWithTheKeysOfItsRows(t *testing.T) {
 	prefix := reversePrefixOf(t, 7, 2, keyspace.NoTenant())
-	a := Start(Config{Journal: newJournal(0), Clock: fixedClock{}})
+	a := Start(Config{Journal: newJournal(0), Clock: fixedClock{}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 	k5 := string(reverseKey(prefix, 5))
 	if ans := commit(t, a, write(0, k5)); ans.Kind != Committed || ans.LSN != 1 {
 		t.Fatalf("the write of the reverse key of row 5 got %+v", ans)

@@ -476,6 +476,7 @@ func TestMetaControlApplyWakesJobsAndRetention(t *testing.T) {
 		r := newJobRunnerShell(n)
 		n.jobs = r
 		r.Start(jobrunner.Config{
+			WaitFor:            n.uptime.WaitFor,
 			SyncAllTo:          func(context.Context, logentry.LSN) error { return nil },
 			MetaLeading:        func() bool { return true },
 			ShardLeading:       func(ids.ShardID) bool { return true },

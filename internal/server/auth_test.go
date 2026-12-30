@@ -713,6 +713,7 @@ func TestEvictionDuringRequestTenantReturnsAuthErrorNotInternal(t *testing.T) {
 			Clock:         clk,
 			SkipBootstrap: true,
 			PendingAudits: queryprocessor.NewPendingAudits(),
+			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
 		})
 		if err != nil {
 			t.Fatalf("queryprocessor.Start: %v", err)
@@ -1060,6 +1061,7 @@ func TestTenantScopedEntryCapReturnsPermissionDeniedBeforeObjectLookup(t *testin
 			Clock:         clk,
 			SkipBootstrap: true,
 			PendingAudits: queryprocessor.NewPendingAudits(),
+			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
 		})
 		if err != nil {
 			t.Fatal(err)

@@ -335,8 +335,12 @@ func (s *tenantShardState) restoreBuildingToSwapped(tid termID, fid flushID, bat
 		live := filterLiveFromBuilding(t, cb, batch)
 		t.chunk = tenantChunkIdle{}
 		isDiskFull := s.disk.Full()
-		if isDiskFull && curPeriod > t.diskFullCut {
-			t.discardFinishedLocked(curPeriod)
+		if isDiskFull {
+			if curPeriod != t.diskFullCut {
+				t.discardFinishedLocked(curPeriod)
+			}
+		} else if curPeriod < t.diskFullCut {
+			t.diskFullCut = curPeriod
 		}
 		kept := make([]tenantDeltaItem, 0, len(live))
 		for _, it := range live {
@@ -386,7 +390,7 @@ func (s *tenantShardState) transitionBuildingToInFlight(tid termID, fid flushID,
 		live := filterLiveFromBuilding(t, cb, batch)
 		t.advanceMinVisibleLocked(plan.minVis, t.discardBeforeLocked)
 		if s.disk.Full() {
-			if curPeriod > t.diskFullCut {
+			if curPeriod != t.diskFullCut {
 				t.discardFinishedLocked(curPeriod)
 			}
 			for _, it := range live {
@@ -399,6 +403,9 @@ func (s *tenantShardState) transitionBuildingToInFlight(tid termID, fid flushID,
 			t.pruneTenantsLocked(curPeriod)
 			outcome = buildTransitionDiskFullActive
 			return
+		}
+		if curPeriod < t.diskFullCut {
+			t.diskFullCut = curPeriod
 		}
 		for _, it := range live {
 			if it.key.period < t.diskFullCut {
@@ -439,8 +446,12 @@ func (s *tenantShardState) mergeInFlightBack(tid termID, fid flushID, curPeriod 
 			return
 		}
 		t.chunk = tenantChunkIdle{}
-		if isDiskFull && curPeriod > t.diskFullCut {
-			t.discardFinishedLocked(curPeriod)
+		if isDiskFull {
+			if curPeriod != t.diskFullCut {
+				t.discardFinishedLocked(curPeriod)
+			}
+		} else if curPeriod < t.diskFullCut {
+			t.diskFullCut = curPeriod
 		}
 		t.mergeDeltasBackLocked(f.snapLSN, f.deltas, curPeriod, isDiskFull)
 		t.pruneTenantsLocked(curPeriod)

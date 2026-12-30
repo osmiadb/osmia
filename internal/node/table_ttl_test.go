@@ -48,6 +48,7 @@ func installSpyTableTTL(t *testing.T, n *Node) (listCalls, chunkCalls *atomic.In
 	tbl := queryprocessor.TTLTableTarget{TableID: 999, SchemaName: "public", TableName: "spy", HasRowTTL: true}
 	r.Start(tablettl.Config{
 		Now:                     n.o.Clock.Now,
+		WaitFor:                 n.uptime.WaitFor,
 		ShardLeading:            func(shardID ids.ShardID) bool { return true },
 		IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
 		IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
@@ -62,7 +63,7 @@ func installSpyTableTTL(t *testing.T, n *Node) (listCalls, chunkCalls *atomic.In
 		IsTTLTenantFenced: func(context.Context, ids.ShardID, keyspace.Tenant) (bool, error) { return false, nil },
 		ExecuteTTLChunk: func(context.Context, ids.ShardID, queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
 			chunkCalls.Add(1)
-			return queryprocessor.TTLChunkCommitted{LeaderNow: n.o.Clock.Now(), ReachedEnd: true}, nil
+			return queryprocessor.TTLChunkCommitted{DeletableUpTo: n.o.Clock.Now(), ReachedEnd: true}, nil
 		},
 		ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
 		ReportError:      func(context.Context, ids.ShardID, ids.ObjectID, error) {},
@@ -357,6 +358,13 @@ func TestTableTTLSharedDataSizeEndToEnd(t *testing.T) {
 	}()
 	if _, err := n.Lead(t.Context()); err != nil {
 		t.Fatalf("Lead: %v", err)
+	}
+	// Let D catch up at 25x after the 2-hour downtime between close and reopen.
+	for range 3 {
+		if _, err := clk.Advance(time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		n.o.Executor.RunUntilQuiet()
 	}
 	n.tableTTL.WakeAll()
 	n.o.Executor.RunUntilQuiet()

@@ -1042,14 +1042,15 @@ func openCowShardNode(tb testing.TB, ex *background.Executor, id, dir string, me
 		tb.Fatalf("HighestObjectID %s: %v", id, err)
 	}
 	adj := adjudicator.Start(adjudicator.Config{
-		Journal:    log,
-		Closed:     journal.ErrClosed,
-		Clock:      clk,
-		LeaderTime: views.LeaderTime(),
-		Floor:      log.CommittedLSN(),
-		ObjectIDs:  uint64(highest),
-		ReadChunk:  ReadChunk(state),
-		ReadState:  stateReader(state),
+		Journal:       log,
+		Closed:        journal.ErrClosed,
+		Clock:         clk,
+		LeaderTime:    views.LeaderTime(),
+		Floor:         log.CommittedLSN(),
+		ObjectIDs:     uint64(highest),
+		ReadChunk:     ReadChunk(state),
+		ReadState:     stateReader(state),
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
 	})
 	proc, err := Start(ctx, Config{
 		Storage:       state,
@@ -1058,6 +1059,7 @@ func openCowShardNode(tb testing.TB, ex *background.Executor, id, dir string, me
 		Clock:         clk,
 		Catalogs:      catalogs,
 		PendingAudits: NewPendingAudits(),
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
 	})
 	if err != nil {
 		cancel()
@@ -1153,6 +1155,7 @@ func newCowMultiFuzzBase(tb testing.TB) *cowMultiFuzzBase {
 		ShardID:       shardmap.MetaID,
 		Ref:           testRef{global: func() *Processor { return byID[ids.ShardID(string(shardmap.GlobalID))].proc }},
 		PendingAudits: NewPendingAudits(),
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
 	})
 	if err != nil {
 		tb.Fatalf("start cow multi query processor: %v", err)
@@ -1280,6 +1283,7 @@ func (b *cowMultiFuzzBase) clone(tb testing.TB) *cowMultiFuzzCluster {
 		ShardID:       shardmap.MetaID,
 		Ref:           testRef{global: func() *Processor { return byID[ids.ShardID(string(shardmap.GlobalID))].proc }},
 		PendingAudits: NewPendingAudits(),
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
 	})
 	if err != nil {
 		tb.Fatalf("start cloned cow multi query processor: %v", err)

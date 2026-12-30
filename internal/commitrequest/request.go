@@ -1125,11 +1125,14 @@ const (
 )
 
 // NextDue holds the earliest deadlines left by a transition or held in
-// memory for a Consumer: Date is the earliest deadline on the wall clock, and
-// Mono is the earliest end of an ack_wait on clock.Mono.
+// memory for a Consumer: Date is the earliest wall-clock deadline (scheduled
+// promotion, redelivery, schedule fire, or immediate size eviction),
+// DeleteDate is the earliest age-deletion deadline gated by DeletableUpTo,
+// and Mono is the earliest end of an ack_wait on clock.Mono.
 type NextDue struct {
-	Date opt.Val[ids.EpochMicros]
-	Mono opt.Val[clock.Mono]
+	Date       opt.Val[ids.EpochMicros]
+	DeleteDate opt.Val[ids.EpochMicros]
+	Mono       opt.Val[clock.Mono]
 }
 
 // Merge returns the earlier deadline of each kind from n and other.
@@ -1137,6 +1140,11 @@ func (n NextDue) Merge(other NextDue) NextDue {
 	if d, ok := other.Date.Get(); ok {
 		if cur, has := n.Date.Get(); !has || d < cur {
 			n.Date = opt.Some(d)
+		}
+	}
+	if d, ok := other.DeleteDate.Get(); ok {
+		if cur, has := n.DeleteDate.Get(); !has || d < cur {
+			n.DeleteDate = opt.Some(d)
 		}
 	}
 	if m, ok := other.Mono.Get(); ok {
@@ -1147,8 +1155,10 @@ func (n NextDue) Merge(other NextDue) NextDue {
 	return n
 }
 
-// IsZero reports whether neither Date nor Mono holds a deadline.
-func (n NextDue) IsZero() bool { return !n.Date.IsSome() && !n.Mono.IsSome() }
+// IsZero reports whether none of Date, DeleteDate, or Mono holds a deadline.
+func (n NextDue) IsZero() bool {
+	return !n.Date.IsSome() && !n.DeleteDate.IsSome() && !n.Mono.IsSome()
+}
 
 // Answer is the answer to a commit request.
 type Answer struct {

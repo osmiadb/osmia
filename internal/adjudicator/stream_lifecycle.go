@@ -86,10 +86,10 @@ func (d *streamDecider) expire(s *runStream, maxAge ids.DurationMicros, limit in
 	if _, ab, ok := d.shardStats(s).Unwrap(); !ok {
 		return ab.Into[opt.Val[ids.EpochMicros]]()
 	}
-	if d.now < ids.EpochMicros(math.MinInt64).Add(maxAge) {
+	if d.deletable < ids.EpochMicros(math.MinInt64).Add(maxAge) {
 		return kvstage.Ready(opt.None[ids.EpochMicros]())
 	}
-	cutoff := d.now.Sub(maxAge)
+	cutoff := d.deletable.Sub(maxAge)
 	for removed := 0; removed != limit; removed++ {
 		t, visibleAt, step := d.oldestTenant(s)
 		found, ab, ok := step.Unwrap()

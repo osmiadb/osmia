@@ -789,10 +789,11 @@ func TestAuditRoleNamesDirectLiveForCommitAndDropOutbox(t *testing.T) {
 func TestStartRequiresPendingAudits(t *testing.T) {
 	f := newFenceTest(t)
 	_, err := Start(t.Context(), Config{
-		Storage:     f.l.storage,
-		Journal:     f.l.journal,
-		Adjudicator: f.l.adj,
-		Clock:       &fixedClock{now: t0},
+		Storage:       f.l.storage,
+		Journal:       f.l.journal,
+		Adjudicator:   f.l.adj,
+		Clock:         &fixedClock{now: t0},
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(t0) },
 	})
 	if err == nil || !strings.Contains(err.Error(), "PendingAudits") {
 		t.Fatalf("Start with nil PendingAudits err = %v, want error naming PendingAudits", err)

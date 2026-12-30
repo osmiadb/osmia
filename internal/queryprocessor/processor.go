@@ -341,6 +341,10 @@ type Config struct {
 	// precondition checks hold, directly before a client-initiated write is
 	// sent to the Adjudicator.
 	OnClientWrite func() error
+	// DeletableUpTo returns the cutoff up to which age-based deletions and
+	// idempotency-key expirations may proceed (min(W, D)). Required; Start
+	// returns an error when nil.
+	DeletableUpTo func() ids.EpochMicros
 }
 
 // Processor wires requests on the leader to the domain subsystems owning
@@ -351,6 +355,7 @@ type Processor struct {
 	*reader
 	adj           Adjudicator
 	wall          clock.Clock
+	deletableUpTo func() ids.EpochMicros
 	metrics       Metrics
 	router        ShardRouter
 	sharedRefs    *sharedrefs.Coordinator
@@ -437,9 +442,13 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 	if srv.Queries == nil {
 		srv.Queries = sysviewQueries(inFlight)
 	}
+	if c.DeletableUpTo == nil {
+		return nil, errors.New("start the leader: DeletableUpTo is required")
+	}
 	p := &Processor{
 		adj:           adj,
 		wall:          c.Clock,
+		deletableUpTo: c.DeletableUpTo,
 		metrics:       metrics,
 		router:        c.Router,
 		batchHold:     holdcounter.New(c.Holding),
@@ -600,13 +609,13 @@ func (p *Processor) Removal(wake func()) *idempotency.Removal {
 			out := make([]idempotency.RemovalShard, len(procs))
 			for i, sp := range procs {
 				out[i] = idempotency.RemovalShard{
-					Clock:     sp.adj,
-					Committer: sp.adj,
-					Keys:      &sp.inProgress,
-					Records:   sp.records,
-					ReadLSN:   sp.readLSN,
-					ViewAt:    sp.view,
-					Applied:   sp.applied,
+					DeletableUpTo: sp.deletableUpTo,
+					Committer:     sp.adj,
+					Keys:          &sp.inProgress,
+					Records:       sp.records,
+					ReadLSN:       sp.readLSN,
+					ViewAt:        sp.view,
+					Applied:       sp.applied,
 				}
 			}
 			return out

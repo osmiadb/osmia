@@ -591,6 +591,7 @@ func testRunAloneCatchesUp(t *testing.T, local bool) {
 	// does not hold yet, and then a commit of the shard commits.
 	global := n.global.state.Swap(&termState{adj: adjudicator.Start(adjudicator.Config{
 		Journal: closedJournal{}, Closed: journal.ErrClosed, Clock: clock.Real{}, Floor: sharedSnapshot + 1, CatalogVersion: n.global.catalogVersion(),
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clock.Real{}.Now()) },
 	})})
 	if ans, err := a.Commit(t.Context(), write("node test before")); err != nil || ans.Kind != commitrequest.Committed {
 		n.global.state.Store(global)
@@ -688,6 +689,7 @@ func TestACommitWithSharedReadsStaysInTheTermOfItsTicket(t *testing.T) {
 		ended := adjudicator.Start(adjudicator.Config{
 			Journal: closedJournal{}, Closed: journal.ErrClosed, Clock: clock.Real{}, Floor: sh.log.CommittedLSN(), CatalogVersion: sh.catalogVersion(),
 			ReadChunk: queryprocessor.ReadChunk(stateViews{views}), ReadState: stateReader(views), Consumers: consumersOnly(n.consumerUpkeep.Source(sh.id)),
+			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clock.Real{}.Now()) },
 		})
 		live := sh.state.Swap(&termState{adj: ended})
 		snapshot, sharedSnapshot := sh.log.CommittedLSN(), n.ref.PublishedLSN()
@@ -695,6 +697,7 @@ func TestACommitWithSharedReadsStaysInTheTermOfItsTicket(t *testing.T) {
 		// projection does not hold, so the commit waits for the projection.
 		global := n.global.state.Swap(&termState{adj: adjudicator.Start(adjudicator.Config{
 			Journal: closedJournal{}, Closed: journal.ErrClosed, Clock: clock.Real{}, Floor: sharedSnapshot + 1, CatalogVersion: n.global.catalogVersion(),
+			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clock.Real{}.Now()) },
 		})})
 
 		key := []byte("node test key")

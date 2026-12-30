@@ -24,6 +24,7 @@ func TestAdjudicatorCommitSupportsRowIDCounterRaise(t *testing.T) {
 			}
 			return opt.None[[]byte](), j.last, nil
 		},
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) },
 	})
 	ctrKey, err := tablekey.RowIdCounterKey(ids.ObjectID(99), keyspace.NoTenant())
 	if err != nil {

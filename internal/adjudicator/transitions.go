@@ -6,6 +6,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
 )
@@ -67,11 +68,11 @@ func (a *Adjudicator) detachDropped(ctx context.Context, req commitrequest.Reque
 // retry is true when promoteDue needs state that the cache does not hold,
 // and, when yield is true, after an entry that made the most events of one
 // entry visible: the caller decides again, and promoteDue goes on.
-func (a *Adjudicator) promoteDue(ctx context.Context, pre *preloaded, now time.Time, mono clock.Mono, yield bool, policy commitrequest.DiskFullPolicy) (retry bool, err error) {
+func (a *Adjudicator) promoteDue(ctx context.Context, pre *preloaded, now time.Time, mono clock.Mono, deletable ids.EpochMicros, yield bool, policy commitrequest.DiskFullPolicy) (retry bool, err error) {
 	if pre.streams == nil {
 		return false, nil
 	}
-	r, ok := a.streams.newRun(pre.streams, now, mono, 0)
+	r, ok := a.streams.newRun(pre.streams, now, mono, deletable, 0)
 	if !ok {
 		return true, nil
 	}
@@ -80,7 +81,7 @@ func (a *Adjudicator) promoteDue(ctx context.Context, pre *preloaded, now time.T
 	}
 	for _, id := range pre.streams.streams {
 		for {
-			run, err := a.streams.prepare([]commitrequest.StreamOp{commitrequest.StreamPromote{Stream: id}}, pre.streams, now, mono, fenceStep{}, outboxStep{})
+			run, err := a.streams.prepare([]commitrequest.StreamOp{commitrequest.StreamPromote{Stream: id}}, pre.streams, now, mono, deletable, fenceStep{}, outboxStep{})
 			if err != nil || run == nil {
 				return run == nil && err == nil, err
 			}

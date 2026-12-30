@@ -3,6 +3,7 @@ package harness
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"time"
@@ -245,6 +246,7 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 		for _, j := range life.clock[:min(made, len(life.clock))] {
 			if j.By < 0 {
 				ends.Back = append(ends.Back, j)
+				l.recordWallClockBack(i)
 			}
 		}
 		want := life.want
@@ -336,6 +338,7 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 	res.Violations = append(res.Violations, l.driveViolations...)
 	l.clockMu.Lock()
 	ends.WallClockMovedFromLife = l.wallClockMovedFromLife
+	ends.WallClockBackLives = maps.Clone(l.wallClockBackLives)
 	l.clockMu.Unlock()
 	if err := checkServerRunWithProbes(ctx, dir, l.dataDir, res, clean, run.serial, ends, l.logLines, run.authSeed, l.auth, l.layout, check.SecretWatch{}, l.drainProbes); err != nil {
 		return jumps, err

@@ -16,13 +16,14 @@
 //     TTLDeletions, Stream max_age, DLQ dead_letter_max_age, completed_event
 //     completed_max_age, and idempotency record deletion or second execution)
 //     occurs only after its deadline on both W and the largest D allowed by the
-//     model (D starts at W on boot of an empty database or after an unclean
-//     kill when no uptime file is guaranteed, persists across clean restarts,
-//     and grows by at most 25 * delta_M toward W).
+//     model (D starts at W when no uptime file exists on boot, persists across
+//     clean and killed restarts whenever <data-dir>/uptime exists, and grows by
+//     at most 25 * delta_M toward W).
 //   - Running time: every delivery ending without a settlement ran for at least
 //     its ack_wait on M since its start, last EXTEND, or restart; no
 //     non-replayed interactive transaction commits with a snapshot older than
-//     MaxSnapshotAge (5 minutes).
+//     MaxSnapshotAge (5 minutes), and no operation returns SNAPSHOT_EXPIRED
+//     unless at least MaxSnapshotAge of monotonic time can have elapsed.
 package clockcheck
 
 import (
@@ -33,11 +34,33 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
 )
+
+// Scene names recorded by clockcheck when each deletion check evaluates a
+// deadline against the bounded deletion clock.
+const (
+	SceneTTLChecked           = "clockcheck_ttl_checked"
+	SceneStreamMaxAgeChecked  = "clockcheck_stream_max_age_checked"
+	SceneDLQAgeChecked        = "clockcheck_dlq_age_checked"
+	SceneCompletedAgeChecked  = "clockcheck_completed_age_checked"
+	SceneIdemSecondRunChecked = "clockcheck_idem_second_run_checked"
+)
+
+// SceneNames returns a fresh slice of all scene names recorded by clockcheck.
+func SceneNames() []string {
+	return []string{
+		SceneTTLChecked,
+		SceneStreamMaxAgeChecked,
+		SceneDLQAgeChecked,
+		SceneCompletedAgeChecked,
+		SceneIdemSecondRunChecked,
+	}
+}
 
 // MaxSnapshotAge is the longest monotonic duration a committed transaction may
 // hold its snapshot.
@@ -47,6 +70,11 @@ const MaxSnapshotAge = 5 * time.Minute
 // per unit of elapsed monotonic time.
 const maxGainRate = 25
 
+// uptimeSaveInterval mirrors the node's periodic uptime save cadence so
+// unsampled monotonic time between saves cannot exceed SaveInterval (plus any
+// un-flushed ClockAdvance).
+const uptimeSaveInterval = time.Minute
+
 // TTLDeletion records one verified row or column TTL expiry deadline produced
 // by ttlcheck for a committed entry.
 type TTLDeletion struct {
@@ -55,30 +83,20 @@ type TTLDeletion struct {
 	Deadline ids.EpochMicros
 }
 
-// TxSnapshotBound supplies explicit monotonic snapshot and commit bounds for
-// one transaction check in unit tests or callers with direct timing bounds.
-type TxSnapshotBound struct {
-	OpID            int
-	Committed       bool
-	SnapshotMaxMono time.Duration
-	CommitMinMono   time.Duration
-}
-
 // Input holds all observations clockcheck needs to verify stamp/date, bounded
 // age deletion, and running-time rules.
 type Input struct {
-	ShardMap         shardmap.Map
-	Layout           sqlmodel.TenantLayout
-	CommitsByShard   map[ids.ShardID][]history.Commit
-	Ops              []history.Op
-	History          []history.Event
-	Consumes         []history.ConsumeRecord
-	CommitOp         map[checkcore.CommitRef]int
-	Lives            []workload.LifeClock
-	Events           []workload.EventTiming
-	TTLDeletions     []TTLDeletion
-	TxSnapshotBounds []TxSnapshotBound
-	Findings         *checkcore.Findings
+	ShardMap       shardmap.Map
+	Layout         sqlmodel.TenantLayout
+	CommitsByShard map[ids.ShardID][]history.Commit
+	Ops            []history.Op
+	History        []history.Event
+	Consumes       []history.ConsumeRecord
+	CommitOp       map[checkcore.CommitRef]int
+	Lives          []workload.LifeClock
+	Events         []workload.EventTiming
+	TTLDeletions   []TTLDeletion
+	Findings       *checkcore.Findings
 }
 
 // decodedShardEntry pairs a raw commit with its decoded entry and window.
@@ -87,7 +105,20 @@ type decodedShardEntry struct {
 	commit history.Commit
 	entry  logentry.Entry
 	win    entryWindow
-	opIdx  int // -1 when unattributed
+	opIdx  opt.Val[int]
+}
+
+// MaxOpElapsedMono returns the largest monotonic duration that can have elapsed
+// during op given the recorded life clocks and event timings.
+func MaxOpElapsedMono(lives []workload.LifeClock, events []workload.EventTiming, op history.Op) (time.Duration, bool) {
+	return newClockModel(lives, events).maxOpElapsedMono(op)
+}
+
+// CanSnapshotExpire reports whether recorded clock timelines allow at least
+// MaxSnapshotAge of monotonic time to elapse during op.
+func CanSnapshotExpire(lives []workload.LifeClock, events []workload.EventTiming, op history.Op) bool {
+	maxAge, ok := MaxOpElapsedMono(lives, events, op)
+	return ok && maxAge >= MaxSnapshotAge
 }
 
 // Check runs all three clock rule families over in and returns the collected
@@ -97,6 +128,7 @@ func Check(in Input) ([]history.Violation, error) {
 	if f == nil {
 		f = checkcore.NewFindings(nil, nil)
 	}
+	f.EnsureScenes(SceneNames()...)
 	sm := in.ShardMap
 	if len(sm.Ranges) == 0 {
 		sm = shardmap.Default()
@@ -114,18 +146,19 @@ func Check(in Input) ([]history.Violation, error) {
 	for _, sid := range shardIDs {
 		commits := in.CommitsByShard[sid]
 		entries := make([]decodedShardEntry, 0, len(commits))
-		opIdxs := make([]int, len(commits))
+		opIdxs := make([]opt.Val[int], len(commits))
+		lsns := make([]logentry.LSN, len(commits))
 		for i, cm := range commits {
+			lsns[i] = cm.LSN
 			e, err := logentry.DecodeEntry(cm.LSN, cm.Data)
 			if err != nil {
 				f.AddViolation("TX-7", "shard %q entry at LSN %d cannot be decoded: %v", sid, cm.LSN, err)
-				opIdxs[i] = -1
 				continue
 			}
-			opIdx := -1
+			var opIdx opt.Val[int]
 			if in.CommitOp != nil {
 				if idx, ok := in.CommitOp[checkcore.CommitRef{Shard: sid, LSN: cm.LSN}]; ok && idx >= 0 && idx < len(in.Ops) {
-					opIdx = idx
+					opIdx = opt.Some(idx)
 				}
 			}
 			opIdxs[i] = opIdx
@@ -136,7 +169,7 @@ func Check(in Input) ([]history.Violation, error) {
 				opIdx:  opIdx,
 			})
 		}
-		wins := m.assignWindows(in.Ops, opIdxs, len(commits))
+		wins := m.assignWindows(sid, in.Ops, opIdxs, lsns, len(commits))
 		wIdx := 0
 		for i, cm := range commits {
 			if wIdx < len(entries) && entries[wIdx].commit.LSN == cm.LSN {
@@ -172,7 +205,7 @@ func Check(in Input) ([]history.Violation, error) {
 	if err := del.checkTTLDeletions(in.TTLDeletions, entryWin); err != nil {
 		return nil, err
 	}
-	run.checkSnapshotAges(in.History, in.TxSnapshotBounds)
+	run.checkSnapshotAges(in.History)
 
 	return f.Violations(), nil
 }

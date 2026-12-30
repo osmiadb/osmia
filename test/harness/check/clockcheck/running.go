@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
@@ -188,15 +189,15 @@ func settleActionString(a statements.Kind) string {
 func (r *runningChecker) observe(de decodedShardEntry) {
 	sid := de.shard
 	lsn := de.commit.LSN
-	dlqPut := map[[16]byte]consumerkey.DeadLetterReason{}
+	dlqPut := map[consumerEventKey]consumerkey.DeadLetterReason{}
 	for _, mut := range de.entry.Mutations {
 		put, ok := mut.(logentry.TablePut)
 		if !ok || !bytes.HasPrefix(put.Key, keys.ConsumerState.Tag()) {
 			continue
 		}
-		if _, _, _, evID, err := consumerkey.DecodeConsumerDLQKey(put.Key); err == nil {
+		if cid, _, _, evID, err := consumerkey.DecodeConsumerDLQKey(put.Key); err == nil {
 			if d, derr := consumerkey.DecodeConsumerDeadLetter(put.Value); derr == nil {
-				dlqPut[evID] = d.Reason
+				dlqPut[consumerEventKey{consumer: cid, eventID: evID}] = d.Reason
 			}
 		}
 	}
@@ -216,7 +217,7 @@ func (r *runningChecker) observe(de decodedShardEntry) {
 				continue
 			}
 			delete(r.active, ks)
-			if reason, moved := dlqPut[prev.key.eventID]; moved && reason == consumerkey.DeadLetterMaxDeliver {
+			if reason, moved := dlqPut[consumerEventKey{consumer: prev.key.consumer, eventID: prev.key.eventID}]; moved && reason == consumerkey.DeadLetterMaxDeliver {
 				r.checkExpired(sid, lsn, prev, de.win)
 			}
 		case logentry.TablePut:
@@ -279,13 +280,18 @@ func (r *runningChecker) checkExpired(sid ids.ShardID, lsn logentry.LSN, prev ac
 	}
 }
 
-func (r *runningChecker) checkSnapshotAges(hist []history.Event, explicit []TxSnapshotBound) {
-	for _, b := range explicit {
-		if b.Committed && b.CommitMinMono > b.SnapshotMaxMono && b.CommitMinMono-b.SnapshotMaxMono > MaxSnapshotAge {
-			r.findings.AddViolation("TX-4", "transaction %d committed with snapshot age at least %s, exceeding limit %s", b.OpID, b.CommitMinMono-b.SnapshotMaxMono, MaxSnapshotAge)
+func (r *runningChecker) checkSnapshotAges(hist []history.Event) {
+	if !r.model.enabled {
+		return
+	}
+	for _, op := range r.ops {
+		if op.Outcome == history.Fail && op.Reason == reasons.SnapshotExpired.Reason() {
+			if maxAge, ok := r.model.maxOpElapsedMono(op); ok && maxAge < MaxSnapshotAge {
+				r.findings.AddViolation("TX-4", "operation %d returned SNAPSHOT_EXPIRED after at most %s of monotonic time, before limit %s", op.ID, maxAge, MaxSnapshotAge)
+			}
 		}
 	}
-	if !r.model.enabled || len(hist) == 0 {
+	if len(hist) == 0 {
 		return
 	}
 	type stepSpan struct {

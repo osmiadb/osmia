@@ -233,7 +233,7 @@ func checkServerRunWithProbes(ctx context.Context, dir, dataDir string, res *Res
 	res.Violations = append(res.Violations, tc.Violations()...)
 	res.Violations = append(res.Violations, tc.CheckAnalytics()...)
 	res.Violations = append(res.Violations, check.CheckCatalogSync(mr.frames, ops)...)
-	res.Violations = append(res.Violations, check.CheckOnlineChanges(mr.frames, ops, res.SpaceWindows, ends.ClockPatternLives)...)
+	res.Violations = append(res.Violations, check.CheckOnlineChanges(mr.frames, ops, res.SpaceWindows, ends.Lives, ends.Events)...)
 	rawJobFrames, err := check.ExtractJobFrames(mr.frames)
 	if err != nil {
 		return fmt.Errorf("extract job frames: %w", err)
@@ -318,6 +318,7 @@ func checkServerRunWithProbes(ctx context.Context, dir, dataDir string, res *Res
 	}
 	res.Violations = append(res.Violations, m33Vs...)
 	res.Scenes.Add(m33Scenes)
+	clockFindings := checkcore.NewFindings(nil, nil)
 	clockVs, err := check.CheckClock(clockcheck.Input{
 		ShardMap:       shardmap.Default(),
 		Layout:         layout,
@@ -329,11 +330,13 @@ func checkServerRunWithProbes(ctx context.Context, dir, dataDir string, res *Res
 		Lives:          ends.Lives,
 		Events:         ends.Events,
 		TTLDeletions:   tc.TTLDeletions(),
+		Findings:       clockFindings,
 	})
 	if err != nil {
 		return fmt.Errorf("check clock invariants: %w", err)
 	}
 	res.Violations = append(res.Violations, clockVs...)
+	res.Scenes.Add(clockFindings.Scenes())
 	res.Violations = append(res.Violations, check.CheckFenceTokenLeaks(ops, res.Commits, res.Layers)...)
 	res.Scenes.Add(check.CountScenes(res.History, res.Commits))
 	res.Scenes.Add(check.CountTxScenes(ops, len(res.History)))

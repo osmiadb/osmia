@@ -58,7 +58,7 @@ func TestRunFaultsTableTTLExpireBeforeDeadline(t *testing.T) {
 		return runServerFault(ctx, root, serverRun{
 			seed:       s,
 			defects:    defects,
-			lives:      []serverLife{{load: true, clockAt: t0, control: true}},
+			lives:      []serverLife{{load: true, bootClock: clockAt{at: t0}, control: true}},
 			includeTTL: true,
 			script: func(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
 				rowSpec := workload.PlanTTLOp(workload.TTLOpRowDelete, "", 101, future, "")
@@ -108,7 +108,7 @@ func TestRunFaultsTableTTLSkipFenceCheck(t *testing.T) {
 		return runServerFault(ctx, root, serverRun{
 			seed:       s,
 			defects:    defects,
-			lives:      []serverLife{{load: true, clockAt: t0, control: true}},
+			lives:      []serverLife{{load: true, bootClock: clockAt{at: t0}, control: true}},
 			includeTTL: true,
 			script: func(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
 				nextMark = p.Markers + 1
@@ -181,7 +181,7 @@ func TestRunFaultsTableTTLIgnoreBackgroundPaused(t *testing.T) {
 		return runServerFault(ctx, root, serverRun{
 			seed:       s,
 			defects:    defects,
-			lives:      []serverLife{{load: true, clockAt: t0, control: true}},
+			lives:      []serverLife{{load: true, bootClock: clockAt{at: t0}, control: true}},
 			includeTTL: true,
 			script: func(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
 				nextMark = p.Markers + 1

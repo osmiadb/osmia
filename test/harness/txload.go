@@ -534,7 +534,8 @@ var notRun = map[string]bool{
 	reasons.DiskFull.Reason(): true,
 	// SNAPSHOT_EXPIRED aborts a request whose snapshot stayed open past the
 	// 5-minute monotonic limit (for example across a clock advance); clockcheck
-	// checks that no committed transaction exceeds that limit.
+	// rejects SNAPSHOT_EXPIRED before 5 minutes of monotonic time and rejects
+	// committed transactions exceeding 5 minutes.
 	reasons.SnapshotExpired.Reason(): true,
 	// The errors of the expressions, whose reasons checkErrors checks.
 	reasons.ValueOutOfRange.Reason(): true,

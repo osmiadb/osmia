@@ -3434,7 +3434,7 @@ func TestAddSeeksChecksSavedFloorKind(t *testing.T) {
 		stmts := entryDLQStmts{
 			seeks: []dlqStmt{{group: g, seek: &syntax.SeekConsumer{To: syntax.SeekTimestamp}}},
 		}
-		h.cc.addSeeks(env, 1, s, stmts, nil, func(cgroup, [16]byte) bool { return false })
+		h.cc.addSeeks(env, 1, 0, s, stmts, nil, func(cgroup, [16]byte) bool { return false })
 		vs := env.Findings.Violations()
 		if wantViolation {
 			if len(vs) == 0 || !strings.Contains(vs[0].Message, "saved SeekFloor") {
@@ -3455,4 +3455,45 @@ func TestAddSeeksChecksSavedFloorKind(t *testing.T) {
 	run(-time.Second, consumerkey.SeekFloorTime, true)
 	run(0, consumerkey.SeekFloorTime, true)
 	run(time.Second, consumerkey.SeekFloorTimePast, true)
+
+	t.Run("future target allowed only in backward clock life", func(t *testing.T) {
+		mk := func(clockBack bool, floor consumerkey.ConsumerSeekFloor) []history.Violation {
+			h := newConsumerHistory(t)
+			leader := time.UnixMicro(h.now).UTC()
+			target := leader.Add(time.Second)
+			key, err := consumerkey.ConsumerTenantStatsKey(testConsumer, keyspace.NoTenant())
+			if err != nil {
+				t.Fatal(err)
+			}
+			g := cgroup{consumer: testConsumer, tenant: keyspace.NoTenant()}
+			s := &cshard{kv: map[string]*cval{
+				string(key): {stats: consumerkey.ConsumerTenantStats{
+					SeekFloor:   floor,
+					SeekFloorAt: ids.EpochMicrosOf(target),
+				}},
+			}}
+			env := Env{
+				History: &checkcore.HistoryIndex{
+					LeaderTime:         map[logentry.LSN]time.Time{1: leader},
+					WallClockBackLives: map[int]bool{0: clockBack},
+				},
+				Streams:  h.streams,
+				Findings: checkcore.NewFindings(nil, nil),
+			}
+			stmts := entryDLQStmts{
+				seeks: []dlqStmt{{group: g, seek: &syntax.SeekConsumer{To: syntax.SeekTimestamp}}},
+			}
+			h.cc.addSeeks(env, 1, 0, s, stmts, nil, func(cgroup, [16]byte) bool { return false })
+			return env.Findings.Violations()
+		}
+		if vs := mk(false, consumerkey.SeekFloorTime); len(vs) != 1 || !strings.Contains(vs[0].Message, "after its leader time") {
+			t.Fatalf("clockBack=false future target: violations = %v, want after its leader time", vs)
+		}
+		if vs := mk(true, consumerkey.SeekFloorTime); len(vs) != 0 {
+			t.Fatalf("clockBack=true future target: violations = %v, want none", vs)
+		}
+		if vs := mk(true, consumerkey.SeekFloorTimePast); len(vs) != 1 || !strings.Contains(vs[0].Message, "saved SeekFloor") {
+			t.Fatalf("clockBack=true mismatched floor: violations = %v, want saved SeekFloor", vs)
+		}
+	})
 }

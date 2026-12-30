@@ -241,7 +241,15 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 		}
 		l.logLines = append(l.logLines, stop.Lines...)
 		jumps += made
-		ends.Starts = append(ends.Starts, life.clockAt)
+		var pinnedStart time.Time
+		l.clockMu.Lock()
+		if i < len(l.lifeClocks) {
+			if pin, ok := l.lifeClocks[i].BootPinned(); ok {
+				pinnedStart = pin
+			}
+		}
+		l.clockMu.Unlock()
+		ends.Starts = append(ends.Starts, pinnedStart)
 		res.Scenes.Add(clockScenes(life.clock[:min(made, len(life.clock))], res.History))
 		for _, j := range life.clock[:min(made, len(life.clock))] {
 			if j.By < 0 {

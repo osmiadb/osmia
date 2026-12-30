@@ -212,9 +212,9 @@ func runQuiesceFault(ctx context.Context, root string, s Seed, defects []string,
 		defects:    defects,
 		includeTTL: true,
 		lives: []serverLife{
-			{load: true, clockAt: t0},
-			{quiesce: true, clockAt: tLife1, control: true},
-			{clockAt: tLife2, control: true},
+			{load: true, bootClock: clockAt{at: t0}},
+			{quiesce: true, bootClock: clockAt{at: tLife1}, control: true},
+			{bootClock: clockAt{at: tLife2}, control: true},
 		},
 		script: func(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
 			return append(workload.TTLPlan(p),

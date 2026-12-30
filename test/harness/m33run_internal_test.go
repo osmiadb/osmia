@@ -621,3 +621,43 @@ func TestCheckM33ServerRunPostDrainProbe(t *testing.T) {
 		}
 	})
 }
+
+func TestPostPurgeMinPeriodsSkipsWallStartWhenPinned(t *testing.T) {
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	ref := checkcore.CommitRef{Shard: shardmap.GlobalID, LSN: 5}
+	purges := []tenantPurgeCommit{{shard: shardmap.GlobalID, lsn: 5}}
+	commitOpIdx := map[checkcore.CommitRef]int{ref: 0}
+	ops := []history.Op{{ID: 0, Invoked: 0, Ended: 1, Request: &history.Request{Life: 0}}}
+
+	pinnedLives := []workload.LifeClock{
+		{Life: 0, WallStart: t0, WallEnd: t0.Add(time.Second)},
+		{
+			Life:      1,
+			WallStart: t0.Add(-2 * time.Hour),
+			WallEnd:   t0.Add(-2*time.Hour + time.Second),
+			Moves: []workload.ClockMove{{
+				Kind:         workload.ClockSet{Target: t0.Add(time.Hour)},
+				BeforeEvents: 0,
+				AfterEvents:  opt.Some(0),
+				BeforeMono:   0,
+				AfterMono:    0,
+				WallAfter:    opt.Some(t0.Add(time.Hour)),
+			}},
+		},
+	}
+	gotPinned := postPurgeMinPeriods(purges, commitOpIdx, ops, pinnedLives)
+	wantPinned := ids.StatsPeriodStartOf(ids.EpochMicrosOf(t0.Add(time.Hour)))
+	if gotPinned[ref] != wantPinned {
+		t.Fatalf("pinned life min period = %d, want %d (must skip WallStart)", gotPinned[ref], wantPinned)
+	}
+
+	unpinnedLives := []workload.LifeClock{
+		{Life: 0, WallStart: t0, WallEnd: t0.Add(time.Second)},
+		{Life: 1, WallStart: t0.Add(-2 * time.Hour), WallEnd: t0.Add(-2*time.Hour + time.Second)},
+	}
+	gotUnpinned := postPurgeMinPeriods(purges, commitOpIdx, ops, unpinnedLives)
+	wantUnpinned := ids.StatsPeriodStartOf(ids.EpochMicrosOf(t0.Add(-2 * time.Hour)))
+	if gotUnpinned[ref] != wantUnpinned {
+		t.Fatalf("unpinned life min period = %d, want %d", gotUnpinned[ref], wantUnpinned)
+	}
+}

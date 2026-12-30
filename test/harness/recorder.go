@@ -52,7 +52,6 @@ type recorder struct {
 	// elapsed harness monotonic time.
 	currentLife   atomic.Int64
 	lifeStartMono atomic.Pointer[clock.Mono]
-	hasLifeStart  atomic.Bool
 	eventTimings  []workload.EventTiming
 }
 
@@ -60,7 +59,6 @@ func (r *recorder) startLife(life int, monoStart clock.Mono) {
 	r.currentLife.Store(int64(life))
 	start := monoStart
 	r.lifeStartMono.Store(&start)
-	r.hasLifeStart.Store(true)
 }
 
 func (r *recorder) eventCountAtomic() int {
@@ -68,11 +66,11 @@ func (r *recorder) eventCountAtomic() int {
 }
 
 func (r *recorder) lifeElapsedMono() time.Duration {
-	if !r.hasLifeStart.Load() {
+	start := r.lifeStartMono.Load()
+	if start == nil {
 		return 0
 	}
-	start := *r.lifeStartMono.Load()
-	return max(0, clock.Monotonic().Sub(start))
+	return max(0, clock.Monotonic().Sub(*start))
 }
 
 func (r *recorder) timings() []workload.EventTiming {

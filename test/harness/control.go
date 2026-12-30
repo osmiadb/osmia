@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
@@ -126,7 +127,7 @@ type controlResponse struct {
 
 // controlClockHook observes os_clock moves sent over a control connection.
 type controlClockHook interface {
-	begin(req controlRequest) int
+	begin(req controlRequest) opt.Val[int]
 	finish(id int, res controlResponse, ok bool)
 }
 
@@ -176,38 +177,38 @@ func (c *control) doWithTimeout(req controlRequest, timeout time.Duration) (cont
 
 func (c *control) doLocked(req controlRequest, b []byte) (controlResponse, error) {
 	hook := c.clockHook
-	hookID := -1
+	var hookID opt.Val[int]
 	if hook != nil && req.Op == "clock" && req.Name == testport.OsClock {
 		hookID = hook.begin(req)
 	}
 	if _, err := c.conn.Write(append(b, '\n')); err != nil {
-		if hookID >= 0 {
-			hook.finish(hookID, controlResponse{}, false)
+		if id, ok := hookID.Get(); ok {
+			hook.finish(id, controlResponse{}, false)
 		}
 		return controlResponse{}, fmt.Errorf("send the %s request: %w", req.Op, err)
 	}
 	line, err := c.in.ReadBytes('\n')
 	if err != nil {
-		if hookID >= 0 {
-			hook.finish(hookID, controlResponse{}, false)
+		if id, ok := hookID.Get(); ok {
+			hook.finish(id, controlResponse{}, false)
 		}
 		return controlResponse{}, fmt.Errorf("read the response to the %s request: %w", req.Op, err)
 	}
 	var res controlResponse
 	if err := json.Unmarshal(line, &res); err != nil {
-		if hookID >= 0 {
-			hook.finish(hookID, controlResponse{}, false)
+		if id, ok := hookID.Get(); ok {
+			hook.finish(id, controlResponse{}, false)
 		}
 		return controlResponse{}, fmt.Errorf("decode the response to the %s request: %w", req.Op, err)
 	}
 	if res.Error != "" {
-		if hookID >= 0 {
-			hook.finish(hookID, res, false)
+		if id, ok := hookID.Get(); ok {
+			hook.finish(id, res, false)
 		}
 		return res, fmt.Errorf("the %s request failed: %s", req.Op, res.Error)
 	}
-	if hookID >= 0 {
-		hook.finish(hookID, res, true)
+	if id, ok := hookID.Get(); ok {
+		hook.finish(id, res, true)
 	}
 	return res, nil
 }

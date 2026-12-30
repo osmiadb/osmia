@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/workload"
 )
@@ -20,10 +22,42 @@ type clockState struct {
 	// startMonoLo is the earliest harness monotonic time at which the server
 	// could have entered this state (used to upper-bound real elapsed time).
 	startMonoLo time.Duration
-	// startDMax is the largest possible D at the moment this state begins.
+	// startDMax is the largest possible D at the moment this state begins
+	// assuming the uptime tracker sampled at or before startMonoLo.
 	startDMax ids.EpochMicros
+	// unseenBaseD, unseenM, and unseenAdv bound a delayed reading whose
+	// lastClock lagged behind startMonoLo by up to unseenM (including up to
+	// unseenAdv from un-flushed ClockAdvance steps).
+	unseenBaseD ids.EpochMicros
+	unseenM     time.Duration
+	unseenAdv   time.Duration
 	// endDMax is the largest possible D at the moment this state can end.
 	endDMax ids.EpochMicros
+}
+
+func (st clockState) dMaxAt(mono time.Duration, wallHi ids.EpochMicros) ids.EpochMicros {
+	dt := max(0, mono-st.startMonoLo)
+	p1 := advanceDMax(st.startDMax, dt, wallHi)
+	p2 := advanceDMax(st.unseenBaseD, addDurSat(st.unseenM, dt), wallHi)
+	return max(p1, p2)
+}
+
+func advanceUnseen(baseD ids.EpochMicros, unseenM, unseenAdv, realDelta, advDelta time.Duration, wallHi ids.EpochMicros) (ids.EpochMicros, time.Duration, time.Duration) {
+	rd := max(0, realDelta)
+	if rd >= uptimeSaveInterval {
+		unseenAdv = 0
+	}
+	total := addDurSat(unseenM, rd)
+	capDur := addDurSat(uptimeSaveInterval, unseenAdv)
+	if total > capDur {
+		baseD = advanceDMax(baseD, total-capDur, wallHi)
+		total = capDur
+	}
+	if advDelta > 0 {
+		total = addDurSat(total, advDelta)
+		unseenAdv = addDurSat(unseenAdv, advDelta)
+	}
+	return baseD, total, unseenAdv
 }
 
 type lifeModel struct {
@@ -55,6 +89,8 @@ type lifeSpan struct {
 	kHi    int
 	monoLo time.Duration
 	monoHi time.Duration
+	wallLo ids.EpochMicros
+	wallHi ids.EpochMicros
 }
 
 func newClockModel(lives []workload.LifeClock, events []workload.EventTiming) *clockModel {
@@ -70,30 +106,25 @@ func newClockModel(lives []workload.LifeClock, events []workload.EventTiming) *c
 		if ws > we {
 			ws, we = we, ws
 		}
-		initPinned := len(lc.Moves) > 0 && lc.Moves[0].BeforeEvents == 0 && lc.Moves[0].AfterEvents == 0 && lc.Moves[0].BeforeMono == 0 && lc.Moves[0].AfterMono == 0
-		if initPinned {
-			if _, isSet := lc.Moves[0].Kind.(workload.ClockSet); !isSet {
-				initPinned = false
-			}
-		}
+		initTarget, initPinned := lc.BootPinned()
 
 		// Determine boot upper bound on D and W.
 		wBootMax := we
 		if initPinned {
-			if set, ok := lc.Moves[0].Kind.(workload.ClockSet); ok {
-				wBootMax = ids.EpochMicrosOf(set.Target)
-			}
+			wBootMax = ids.EpochMicrosOf(initTarget)
 		}
 		var dBoot ids.EpochMicros
 		switch {
 		case !hasPrev:
 			dBoot = wBootMax
-		case lc.PrevKilled:
-			// An unclean kill may leave no persisted uptime file, causing the
-			// restarted process to initialize D = W at boot.
-			dBoot = max(prevDMax, wBootMax)
-		default:
+		case lc.UptimeFilePresent:
+			// An existing <data-dir>/uptime survives both clean stops and
+			// SIGKILL, so the restarted process preserves D from the prior life.
 			dBoot = prevDMax
+		default:
+			// Without <data-dir>/uptime (new, restored, cloned, or file lost),
+			// node.Open initializes D = W at boot.
+			dBoot = wBootMax
 		}
 
 		states := make([]clockState, len(lc.Moves)+1)
@@ -105,11 +136,11 @@ func newClockModel(lives []workload.LifeClock, events []workload.EventTiming) *c
 			monoAdvance: 0,
 			startMonoLo: 0,
 			startDMax:   dBoot,
+			unseenBaseD: dBoot,
 			endDMax:     dBoot,
 		}
 		if initPinned {
-			set := lc.Moves[0].Kind.(workload.ClockSet)
-			t := ids.EpochMicrosOf(set.Target)
+			t := ids.EpochMicrosOf(initTarget)
 			cur = clockState{
 				pinned:      true,
 				wallLo:      t,
@@ -118,6 +149,7 @@ func newClockModel(lives []workload.LifeClock, events []workload.EventTiming) *c
 				monoAdvance: 0,
 				startMonoLo: 0,
 				startDMax:   dBoot,
+				unseenBaseD: dBoot,
 				endDMax:     dBoot,
 			}
 		}
@@ -125,26 +157,30 @@ func newClockModel(lives []workload.LifeClock, events []workload.EventTiming) *c
 		for j, mv := range lc.Moves {
 			// Advance D across state j up to the moment move j completes.
 			realBefore := max(0, mv.BeforeMono-cur.startMonoLo)
-			dMid := advanceDMax(cur.startDMax, realBefore, cur.wallHi)
-			states[j].endDMax = max(states[j].endDMax, advanceDMax(cur.startDMax, max(0, mv.AfterMono-cur.startMonoLo), cur.wallHi))
+			rpcDur := max(0, mv.AfterMono-mv.BeforeMono)
+			dMid := cur.dMaxAt(mv.BeforeMono, cur.wallHi)
+			states[j].endDMax = max(states[j].endDMax, cur.dMaxAt(mv.AfterMono, cur.wallHi))
 
 			next := cur
-			next.startMonoLo = max(0, mv.BeforeMono)
+			next.startMonoLo = max(0, mv.AfterMono)
 			switch k := mv.Kind.(type) {
 			case workload.ClockSet:
 				t := ids.EpochMicrosOf(k.Target)
-				if !mv.WallAfter.IsZero() {
-					t = ids.EpochMicrosOf(mv.WallAfter)
+				if wa, ok := mv.WallAfter.Get(); ok {
+					t = ids.EpochMicrosOf(wa)
 				}
 				next.pinned = true
 				next.wallLo, next.wallHi = t, t
-				next.startDMax = dMid
-				// Allow real time overlapping the control RPC itself.
-				next.endDMax = advanceDMax(dMid, max(0, mv.AfterMono-mv.BeforeMono), max(cur.wallHi, t))
+				moveWMax := max(cur.wallHi, next.wallHi)
+				ub, um, ua := advanceUnseen(cur.unseenBaseD, cur.unseenM, cur.unseenAdv, realBefore, 0, cur.wallHi)
+				ub, um, ua = advanceUnseen(ub, um, ua, rpcDur, 0, moveWMax)
+				next.startDMax = max(dMid, states[j].endDMax)
+				next.unseenBaseD, next.unseenM, next.unseenAdv = ub, um, ua
+				next.endDMax = next.dMaxAt(mv.AfterMono, moveWMax)
 			case workload.ClockAdvance:
 				next.monoAdvance = addDurSat(cur.monoAdvance, k.By)
-				if !mv.WallAfter.IsZero() {
-					t := ids.EpochMicrosOf(mv.WallAfter)
+				if wa, ok := mv.WallAfter.Get(); ok {
+					t := ids.EpochMicrosOf(wa)
 					next.pinned = true
 					next.wallLo, next.wallHi = t, t
 				} else if cur.pinned {
@@ -154,25 +190,29 @@ func newClockModel(lives []workload.LifeClock, events []workload.EventTiming) *c
 					next.wallLo = addMicrosSat(cur.wallLo, microsFloor(k.By))
 					next.wallHi = addMicrosSat(cur.wallHi, microsCeil(k.By))
 				}
-				rpcDur := max(0, mv.AfterMono-mv.BeforeMono)
-				advWMax := max(cur.wallHi, next.wallHi)
-				next.startDMax = advanceDMax(dMid, addDurSat(k.By, rpcDur), advWMax)
-				next.startMonoLo = max(0, mv.AfterMono)
-				next.endDMax = next.startDMax
+				moveWMax := max(cur.wallHi, next.wallHi)
+				ub, um, ua := advanceUnseen(cur.unseenBaseD, cur.unseenM, cur.unseenAdv, realBefore, 0, cur.wallHi)
+				ub, um, ua = advanceUnseen(ub, um, ua, rpcDur, k.By, moveWMax)
+				next.startDMax = advanceDMax(max(dMid, states[j].endDMax), addDurSat(k.By, rpcDur), moveWMax)
+				next.unseenBaseD, next.unseenM, next.unseenAdv = ub, um, ua
+				next.endDMax = next.dMaxAt(mv.AfterMono, moveWMax)
 			case workload.ClockShift:
 				next.pinned = false
 				next.shift = addDurSat(cur.shift, k.By)
 				next.wallLo = addMicrosSat(ws, microsFloor(next.shift))
 				next.wallHi = addMicrosSat(we, microsCeil(next.shift))
-				next.startDMax = dMid
-				next.endDMax = advanceDMax(dMid, max(0, mv.AfterMono-mv.BeforeMono), max(cur.wallHi, next.wallHi))
+				moveWMax := max(cur.wallHi, next.wallHi)
+				ub, um, ua := advanceUnseen(cur.unseenBaseD, cur.unseenM, cur.unseenAdv, realBefore, 0, cur.wallHi)
+				ub, um, ua = advanceUnseen(ub, um, ua, rpcDur, 0, moveWMax)
+				next.startDMax = max(dMid, states[j].endDMax)
+				next.unseenBaseD, next.unseenM, next.unseenAdv = ub, um, ua
+				next.endDMax = next.dMaxAt(mv.AfterMono, moveWMax)
 			}
 			states[j+1] = next
 			cur = next
 		}
 		last := &states[len(states)-1]
-		tailDur := max(0, lc.MonoElapsed-last.startMonoLo)
-		last.endDMax = max(last.endDMax, advanceDMax(last.startDMax, tailDur, last.wallHi))
+		last.endDMax = max(last.endDMax, last.dMaxAt(lc.MonoElapsed, last.wallHi))
 
 		// Preserve monotonic non-decreasing endDMax across states for safety.
 		for j := 1; j < len(states); j++ {
@@ -194,7 +234,35 @@ func newClockModel(lives []workload.LifeClock, events []workload.EventTiming) *c
 	return &clockModel{enabled: true, lives: ms, events: events}
 }
 
-func (m *clockModel) assignWindows(ops []history.Op, opIdxs []int, n int) []entryWindow {
+func (m *clockModel) lifeWallBounds(lm lifeModel, monoLo, monoHi time.Duration) (ids.EpochMicros, ids.EpochMicros) {
+	ws := ids.EpochMicrosOf(lm.life.WallStart)
+	we := ids.EpochMicrosOf(lm.life.WallEnd)
+	if ws > we {
+		ws, we = we, ws
+	}
+	if lm.monoElapsed > 0 {
+		lo := min(we, addMicrosSat(ws, microsFloor(monoLo)))
+		hi := min(we, addMicrosSat(ws, microsCeil(monoHi)))
+		if hi < lo {
+			hi = lo
+		}
+		return lo, hi
+	}
+	return ws, we
+}
+
+func (m *clockModel) eventWall(evIdx, life int) opt.Val[ids.EpochMicros] {
+	if evIdx < 0 || evIdx >= len(m.events) {
+		return opt.None[ids.EpochMicros]()
+	}
+	et := m.events[evIdx]
+	if et.Life != life || et.Wall.IsZero() {
+		return opt.None[ids.EpochMicros]()
+	}
+	return opt.Some(ids.EpochMicrosOf(et.Wall))
+}
+
+func (m *clockModel) assignWindows(sid ids.ShardID, ops []history.Op, opIdxs []opt.Val[int], lsns []logentry.LSN, n int) []entryWindow {
 	wins := make([]entryWindow, n)
 	if !m.enabled || n == 0 {
 		return wins
@@ -205,11 +273,14 @@ func (m *clockModel) assignWindows(ops []history.Op, opIdxs []int, n int) []entr
 		kHi    int
 		monoLo time.Duration
 		monoHi time.Duration
+		wallLo ids.EpochMicros
+		wallHi ids.EpochMicros
 	}
 	anchors := make([]anchor, n)
 	hasAnchor := make([]bool, n)
-	for i, opIdx := range opIdxs {
-		if opIdx < 0 || opIdx >= len(ops) || ops[opIdx].Request == nil {
+	for i, opIdxOpt := range opIdxs {
+		opIdx, ok := opIdxOpt.Get()
+		if !ok || opIdx < 0 || opIdx >= len(ops) || ops[opIdx].Request == nil {
 			continue
 		}
 		op := ops[opIdx]
@@ -222,7 +293,10 @@ func (m *clockModel) assignWindows(ops []history.Op, opIdxs []int, n int) []entr
 		monoLo := m.eventMono(op.Invoked, life, 0)
 		var kHi int
 		var monoHi time.Duration
-		if op.Ended >= 0 {
+		// An Unknown operation (e.g., disconnect or SIGKILL) may still commit
+		// on the server after the harness records op.Ended, up to life end.
+		endedKnown := op.Ended >= 0 && op.Outcome != history.Unknown
+		if endedKnown {
 			kHi = m.moveCountAtOrBefore(lm, op.Ended, false)
 			monoHi = m.eventMono(op.Ended, life, lm.monoElapsed)
 		} else {
@@ -235,23 +309,38 @@ func (m *clockModel) assignWindows(ops []history.Op, opIdxs []int, n int) []entr
 		if monoHi < monoLo {
 			monoHi = monoLo
 		}
-		anchors[i] = anchor{life: life, kLo: kLo, kHi: kHi, monoLo: monoLo, monoHi: monoHi}
+		wallLo, wallHi := m.lifeWallBounds(lm, monoLo, monoHi)
+		if evW, ok := m.eventWall(op.Invoked, life).Get(); ok {
+			wallLo = evW
+		}
+		if endedKnown {
+			if evW, ok := m.eventWall(op.Ended, life).Get(); ok {
+				wallHi = evW
+			}
+		} else {
+			_, lifeEndW := m.lifeWallBounds(lm, 0, lm.monoElapsed)
+			wallHi = lifeEndW
+		}
+		if wallHi < wallLo {
+			wallLo, wallHi = wallHi, wallLo
+		}
+		anchors[i] = anchor{life: life, kLo: kLo, kHi: kHi, monoLo: monoLo, monoHi: monoHi, wallLo: wallLo, wallHi: wallHi}
 		hasAnchor[i] = true
 	}
 
-	prevIdx := make([]int, n)
-	last := -1
+	prevIdx := make([]opt.Val[int], n)
+	var last opt.Val[int]
 	for i := range n {
 		if hasAnchor[i] {
-			last = i
+			last = opt.Some(i)
 		}
 		prevIdx[i] = last
 	}
-	nextIdx := make([]int, n)
-	next := -1
+	nextIdx := make([]opt.Val[int], n)
+	var next opt.Val[int]
 	for i := n - 1; i >= 0; i-- {
 		if hasAnchor[i] {
-			next = i
+			next = opt.Some(i)
 		}
 		nextIdx[i] = next
 	}
@@ -263,17 +352,34 @@ func (m *clockModel) assignWindows(ops []history.Op, opIdxs []int, n int) []entr
 				known:  true,
 				lifeLo: a.life,
 				lifeHi: a.life,
-				bounds: []lifeSpan{{kLo: a.kLo, kHi: a.kHi, monoLo: a.monoLo, monoHi: a.monoHi}},
+				bounds: []lifeSpan{{kLo: a.kLo, kHi: a.kHi, monoLo: a.monoLo, monoHi: a.monoHi, wallLo: a.wallLo, wallHi: a.wallHi}},
 			}
 			continue
 		}
 		lifeLo := 0
-		if p := prevIdx[i]; p >= 0 {
+		if p, ok := prevIdx[i].Get(); ok {
 			lifeLo = anchors[p].life
 		}
 		lifeHi := len(m.lives) - 1
-		if nx := nextIdx[i]; nx >= 0 {
+		if nx, ok := nextIdx[i].Get(); ok {
 			lifeHi = anchors[nx].life
+		}
+		if i < len(lsns) {
+			lsn := lsns[i]
+			for l, lm := range m.lives {
+				if lm.life.EndLSN == nil {
+					continue
+				}
+				tail := lm.life.EndLSN[sid]
+				if lsn > tail {
+					lifeLo = max(lifeLo, l+1)
+				} else {
+					lifeHi = min(lifeHi, l)
+				}
+			}
+		}
+		if lifeLo >= len(m.lives) {
+			lifeLo = len(m.lives) - 1
 		}
 		if lifeHi < lifeLo {
 			lifeHi = lifeLo
@@ -287,11 +393,11 @@ func (m *clockModel) assignWindows(ops []history.Op, opIdxs []int, n int) []entr
 				monoLo: 0,
 				monoHi: lm.monoElapsed,
 			}
-			if p := prevIdx[i]; p >= 0 && anchors[p].life == l {
+			if p, ok := prevIdx[i].Get(); ok && anchors[p].life == l {
 				sp.kLo = max(sp.kLo, anchors[p].kLo)
 				sp.monoLo = max(sp.monoLo, anchors[p].monoLo)
 			}
-			if nx := nextIdx[i]; nx >= 0 && anchors[nx].life == l {
+			if nx, ok := nextIdx[i].Get(); ok && anchors[nx].life == l {
 				sp.kHi = min(sp.kHi, anchors[nx].kHi)
 				sp.monoHi = min(sp.monoHi, anchors[nx].monoHi)
 			}
@@ -300,6 +406,16 @@ func (m *clockModel) assignWindows(ops []history.Op, opIdxs []int, n int) []entr
 			}
 			if sp.monoHi < sp.monoLo {
 				sp.monoHi = sp.monoLo
+			}
+			sp.wallLo, sp.wallHi = m.lifeWallBounds(lm, sp.monoLo, sp.monoHi)
+			if p, ok := prevIdx[i].Get(); ok && anchors[p].life == l {
+				sp.wallLo = max(sp.wallLo, anchors[p].wallLo)
+			}
+			if nx, ok := nextIdx[i].Get(); ok && anchors[nx].life == l {
+				sp.wallHi = min(sp.wallHi, anchors[nx].wallHi)
+			}
+			if sp.wallHi < sp.wallLo {
+				sp.wallHi = sp.wallLo
 			}
 			bounds[l-lifeLo] = sp
 		}
@@ -322,7 +438,7 @@ func (m *clockModel) moveCountAtOrBefore(lm lifeModel, evIdx int, completed bool
 	count := 0
 	for _, mv := range lm.life.Moves {
 		if completed {
-			if mv.AfterEvents <= evIdx {
+			if afterEv, ok := mv.AfterEvents.Get(); ok && afterEv <= evIdx {
 				count++
 			}
 		} else {
@@ -360,7 +476,18 @@ func (m *clockModel) validDate(w entryWindow, date ids.EpochMicros) bool {
 		sp := w.bounds[l-w.lifeLo]
 		for k := sp.kLo; k <= sp.kHi; k++ {
 			st := lm.states[k]
-			if date >= st.wallLo && date <= st.wallHi {
+			if st.pinned {
+				if date >= st.wallLo && date <= st.wallHi {
+					return true
+				}
+				continue
+			}
+			lo := max(st.wallLo, addMicrosSat(sp.wallLo, microsFloor(st.shift)))
+			hi := min(st.wallHi, addMicrosSat(sp.wallHi, microsCeil(st.shift)))
+			if hi < lo {
+				lo, hi = hi, lo
+			}
+			if date >= lo && date <= hi {
 				return true
 			}
 		}
@@ -378,7 +505,7 @@ func (m *clockModel) maxDeletable(w entryWindow) (dlMax, wMax ids.EpochMicros, o
 		sp := w.bounds[l-w.lifeLo]
 		for k := sp.kLo; k <= sp.kHi; k++ {
 			st := lm.states[k]
-			dAtK := advanceDMax(st.startDMax, max(0, sp.monoHi-st.startMonoLo), st.wallHi)
+			dAtK := st.dMaxAt(sp.monoHi, st.wallHi)
 			if k < len(lm.life.Moves) {
 				// Cannot exceed the end of state k if move k completed earlier.
 				dAtK = min(dAtK, st.endDMax)
@@ -468,6 +595,34 @@ func (m *clockModel) minElapsedMono(life, firstEv, lastEv int) (time.Duration, b
 		return 0, true
 	}
 	return mLastLo - mFirstHi, true
+}
+
+// maxOpElapsedMono returns the largest monotonic duration that can have passed
+// during op within its life.
+func (m *clockModel) maxOpElapsedMono(op history.Op) (time.Duration, bool) {
+	if !m.enabled || op.Request == nil {
+		return 0, false
+	}
+	life := op.Request.Life
+	if life < 0 || life >= len(m.lives) || op.Invoked < 0 {
+		return 0, false
+	}
+	lm := m.lives[life]
+	kFirstLo := m.moveCountAtOrBefore(lm, op.Invoked, true)
+	mFirstLo := addDurSat(m.eventMono(op.Invoked, life, 0), lm.states[kFirstLo].monoAdvance)
+	var kLastHi int
+	var mLastHi time.Duration
+	if op.Ended >= 0 {
+		kLastHi = m.moveCountAtOrBefore(lm, op.Ended, false)
+		mLastHi = addDurSat(m.eventMono(op.Ended, life, lm.monoElapsed), lm.states[kLastHi].monoAdvance)
+	} else {
+		kLastHi = len(lm.life.Moves)
+		mLastHi = addDurSat(lm.monoElapsed, lm.states[kLastHi].monoAdvance)
+	}
+	if mLastHi <= mFirstLo {
+		return 0, true
+	}
+	return mLastHi - mFirstLo, true
 }
 
 func advanceDMax(d ids.EpochMicros, deltaM time.Duration, w ids.EpochMicros) ids.EpochMicros {

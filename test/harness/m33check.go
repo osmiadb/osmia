@@ -136,22 +136,30 @@ func postPurgeMinPeriods(purges []tenantPurgeCommit, commitOpIdx map[checkcore.C
 		for l := purgeLife; l < len(lives); l++ {
 			lc := lives[l]
 			if l > purgeLife {
-				consider(lc.WallStart)
+				if _, pinned := lc.BootPinned(); !pinned {
+					consider(lc.WallStart)
+				}
 			}
 			shift := time.Duration(0)
 			for _, mv := range lc.Moves {
 				if k, isShift := mv.Kind.(workload.ClockShift); isShift {
 					shift += k.By
 				}
-				if l == purgeLife && mv.AfterEvents <= purgeInvoked {
-					continue
+				if l == purgeLife {
+					if afterEv, ok := mv.AfterEvents.Get(); ok && afterEv <= purgeInvoked {
+						continue
+					}
 				}
 				switch k := mv.Kind.(type) {
 				case workload.ClockSet:
 					consider(k.Target)
-					consider(mv.WallAfter)
+					if wa, ok := mv.WallAfter.Get(); ok {
+						consider(wa)
+					}
 				case workload.ClockAdvance:
-					consider(mv.WallAfter)
+					if wa, ok := mv.WallAfter.Get(); ok {
+						consider(wa)
+					}
 				case workload.ClockShift:
 					if !lc.WallStart.IsZero() {
 						consider(lc.WallStart.Add(shift))

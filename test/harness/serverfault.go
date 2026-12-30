@@ -23,6 +23,8 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -177,9 +179,9 @@ type serverLife struct {
 	// clockPattern marks a life running one of the four clock fault patterns
 	// so idempotency delegates second-run expiry checks to clockcheck.
 	clockPattern bool
-	// clockAtOffset, when non-zero and clockAt is zero, pins the OS clock at
-	// boot to realNow + clockAtOffset.
-	clockAtOffset time.Duration
+	// bootClock optionally pins the OS clock before the server opens its
+	// storage (clockAt or clockAtOffset). Nil leaves the OS clock unpinned.
+	bootClock bootClock
 	// want is the event of the case where the server stops in this life,
 	// or "" when the life must end without a stop.
 	want string
@@ -220,7 +222,6 @@ type serverLife struct {
 	// clockAt, when it is not zero, stops the clock of the operating
 	// system, as the server reads it, at this time before the server opens
 	// its storage. It needs the test-only build.
-	clockAt time.Time
 	// holdSteps makes each step of the storage engine of the life wait
 	// until SIGTERM. It needs the test-only build, and a life without the
 	// small thresholds (serverSpec.HoldSteps).
@@ -388,12 +389,93 @@ func (l *serverLives) ensureLifeClockLocked(lifeIdx int) *workload.LifeClock {
 	return &l.lifeClocks[lifeIdx]
 }
 
-func (l *serverLives) startLifeClock(lifeIdx int, wallStart time.Time, prevKilled, clockPattern bool) {
+// bootClock is a sealed boot-time clock pin for a serverLife.
+type bootClock interface {
+	isBootClock()
+}
+
+// clockAt pins the OS clock at boot to the absolute time at.
+type clockAt struct{ at time.Time }
+
+// clockAtOffset pins the OS clock at boot to realNow + offset.
+type clockAtOffset struct{ offset time.Duration }
+
+func (clockAt) isBootClock()       {}
+func (clockAtOffset) isBootClock() {}
+
+func resolveBootClock(bc bootClock, now time.Time) opt.Val[time.Time] {
+	switch c := bc.(type) {
+	case nil:
+		return opt.None[time.Time]()
+	case clockAt:
+		if c.at.IsZero() {
+			return opt.None[time.Time]()
+		}
+		return opt.Some(c.at)
+	case clockAtOffset:
+		return opt.Some(now.Add(c.offset))
+	default:
+		panic(fmt.Sprintf("unknown bootClock %T", bc))
+	}
+}
+
+func uptimeFileExists(dataDir string) (bool, error) {
+	_, err := os.Stat(filepath.Join(dataDir, "uptime"))
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return false, fmt.Errorf("stat uptime file in %s: %w", dataDir, err)
+}
+
+func (l *serverLives) readLifeEndLSNs(ctx context.Context) map[ids.ShardID]logentry.LSN {
+	tmpDir, err := os.MkdirTemp(l.dir, "life-end-wal-*")
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+	for _, from := range []string{filepath.Join(l.dir, removedWALDir), filepath.Join(l.dataDir, serverWALDir)} {
+		if err := copySegments(from, tmpDir); err != nil {
+			return nil
+		}
+	}
+	entries, err := os.ReadDir(tmpDir)
+	if err != nil {
+		return nil
+	}
+	hasWAL := false
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), walSuffix) && e.Type().IsRegular() {
+			hasWAL = true
+			break
+		}
+	}
+	if !hasWAL {
+		return map[ids.ShardID]logentry.LSN{}
+	}
+	frames, err := scanCopiedCommitLogFrames(ctx, tmpDir)
+	if err != nil {
+		return nil
+	}
+	endLSN := map[ids.ShardID]logentry.LSN{}
+	for _, fe := range frames {
+		sid := ids.ShardID(fe.ShardID)
+		if fe.LSN > endLSN[sid] {
+			endLSN[sid] = fe.LSN
+		}
+	}
+	return endLSN
+}
+
+func (l *serverLives) startLifeClock(lifeIdx int, wallStart time.Time, prevKilled, uptimePresent, clockPattern bool) {
 	l.clockMu.Lock()
 	lc := l.ensureLifeClockLocked(lifeIdx)
 	lc.Life = lifeIdx
 	lc.WallStart = wallStart
 	lc.PrevKilled = prevKilled
+	lc.UptimeFilePresent = uptimePresent
 	lc.ClockPattern = clockPattern
 	if clockPattern {
 		if l.clockPatternLives == nil {
@@ -410,22 +492,23 @@ func (l *serverLives) recordInitClockSet(lifeIdx int, target time.Time) {
 	lc.Moves = append(lc.Moves, workload.ClockMove{
 		Kind:         workload.ClockSet{Target: target},
 		BeforeEvents: 0,
-		AfterEvents:  0,
+		AfterEvents:  opt.Some(0),
 		BeforeMono:   0,
 		AfterMono:    0,
-		WallAfter:    target,
+		WallAfter:    opt.Some(target),
 	})
 	l.clockMu.Unlock()
 }
 
-func (l *serverLives) finishLifeClock(lifeIdx int, wallEnd time.Time, monoElapsed time.Duration, afterEv int) {
+func (l *serverLives) finishLifeClock(lifeIdx int, wallEnd time.Time, monoElapsed time.Duration, afterEv int, endLSN map[ids.ShardID]logentry.LSN) {
 	l.clockMu.Lock()
 	lc := l.ensureLifeClockLocked(lifeIdx)
 	lc.WallEnd = wallEnd
 	lc.MonoElapsed = monoElapsed
+	lc.EndLSN = endLSN
 	for j := range lc.Moves {
-		if lc.Moves[j].AfterEvents < lc.Moves[j].BeforeEvents {
-			lc.Moves[j].AfterEvents = afterEv
+		if !lc.Moves[j].AfterEvents.IsSome() {
+			lc.Moves[j].AfterEvents = opt.Some(afterEv)
 			lc.Moves[j].AfterMono = monoElapsed
 		}
 	}
@@ -437,24 +520,24 @@ type lifeClockHook struct {
 	lifeIdx int
 }
 
-func (h lifeClockHook) begin(req controlRequest) int {
+func (h lifeClockHook) begin(req controlRequest) opt.Val[int] {
 	var kind workload.ClockMoveKind
 	switch {
 	case req.Set != "":
 		t, err := time.Parse(time.RFC3339Nano, req.Set)
 		if err != nil {
-			return -1
+			return opt.None[int]()
 		}
 		kind = workload.ClockSet{Target: t}
 		h.lives.recordWallClockMoved(h.lifeIdx)
 	case req.Advance != "":
 		d, err := time.ParseDuration(req.Advance)
 		if err != nil || d <= 0 {
-			return -1
+			return opt.None[int]()
 		}
 		kind = workload.ClockAdvance{By: d}
 	default:
-		return -1
+		return opt.None[int]()
 	}
 	beforeEv := h.lives.rec.eventCountAtomic()
 	beforeMono := h.lives.rec.lifeElapsedMono()
@@ -464,12 +547,11 @@ func (h lifeClockHook) begin(req controlRequest) int {
 	lc.Moves = append(lc.Moves, workload.ClockMove{
 		Kind:         kind,
 		BeforeEvents: beforeEv,
-		AfterEvents:  -1,
 		BeforeMono:   beforeMono,
 		AfterMono:    beforeMono,
 	})
 	h.lives.clockMu.Unlock()
-	return id
+	return opt.Some(id)
 }
 
 func (h lifeClockHook) finish(id int, res controlResponse, ok bool) {
@@ -478,11 +560,11 @@ func (h lifeClockHook) finish(id int, res controlResponse, ok bool) {
 	h.lives.clockMu.Lock()
 	lc := h.lives.ensureLifeClockLocked(h.lifeIdx)
 	if id >= 0 && id < len(lc.Moves) {
-		lc.Moves[id].AfterEvents = afterEv
+		lc.Moves[id].AfterEvents = opt.Some(afterEv)
 		lc.Moves[id].AfterMono = afterMono
 		if ok && res.Now != "" {
 			if t, err := time.Parse(time.RFC3339Nano, res.Now); err == nil {
-				lc.Moves[id].WallAfter = t
+				lc.Moves[id].WallAfter = opt.Some(t)
 			}
 		}
 	}
@@ -555,25 +637,26 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 	holdPromotions := l.killed && !life.load && testport.Enabled
 	var ctl *controlSocket
 	var initReqs []controlRequest
-	clockAt := life.clockAt
-	if clockAt.IsZero() && life.clockAtOffset != 0 {
-		clockAt = clock.Real{}.WallNow().Time().Add(life.clockAtOffset)
-	}
+	wallStart := clock.Real{}.WallNow().Time()
+	pinTime, hasPin := resolveBootClock(life.bootClock, wallStart).Get()
 	hasClock := len(life.clock) > 0 || len(life.clockSteps) > 0
-	if hasClock || long || cliAdvance || !clockAt.IsZero() || stopInTerm || holdPromotions || life.control {
+	if hasClock || long || cliAdvance || hasPin || stopInTerm || holdPromotions || life.control {
 		if ctl, err = listenControl(); err != nil {
 			return check.Stop{}, nil, 0, err
 		}
 		defer func() { err = errors.Join(err, ctl.close()) }()
 	}
-	wallStart := clock.Real{}.WallNow().Time()
+	uptimePresent, err := uptimeFileExists(l.dataDir)
+	if err != nil {
+		return check.Stop{}, nil, 0, err
+	}
 	monoStart := clock.Monotonic()
 	l.rec.startLife(i, monoStart)
-	l.startLifeClock(i, wallStart, l.killed, life.clockPattern)
-	if !clockAt.IsZero() {
+	l.startLifeClock(i, wallStart, l.killed, uptimePresent, life.clockPattern)
+	if hasPin {
 		l.recordWallClockMoved(i)
-		l.recordInitClockSet(i, clockAt)
-		initReqs = append(initReqs, controlRequest{Op: "clock", Name: testport.OsClock, Set: clockAt.UTC().Format(time.RFC3339Nano)})
+		l.recordInitClockSet(i, pinTime)
+		initReqs = append(initReqs, controlRequest{Op: "clock", Name: testport.OsClock, Set: pinTime.UTC().Format(time.RFC3339Nano)})
 	}
 	if cliAdvance || stopInTerm {
 		initReqs = append(initReqs, controlRequest{Op: "fault", Kind: "clock", Name: testport.IdempotencyRemovalTurn, On: true})
@@ -583,7 +666,7 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 	}
 	p, err := startServer(ctx, l.dir, fmt.Sprintf("life-%d.spec.json", i), spec, ctl, initReqs...)
 	if err != nil {
-		l.finishLifeClock(i, clock.Real{}.WallNow().Time(), max(0, clock.Monotonic().Sub(monoStart)), l.rec.eventCountAtomic())
+		l.finishLifeClock(i, clock.Real{}.WallNow().Time(), max(0, clock.Monotonic().Sub(monoStart)), l.rec.eventCountAtomic(), nil)
 		return check.Stop{}, nil, 0, err
 	}
 	if p.control != nil {
@@ -594,8 +677,8 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 		terminated bool
 	)
 	l.lifeKilled.Store(false)
-	if !clockAt.IsZero() && p.addr != "" {
-		// The server served with its clock stopped at clockAt: a jump of
+	if hasPin && p.addr != "" {
+		// The server served with its clock stopped at pinTime: a jump of
 		// its clock.
 		jumps = 1
 	}
@@ -722,7 +805,11 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 		endSig = 0
 	}
 	stop, ran, err := endServer(p, l.dir, i, endSig)
-	l.finishLifeClock(i, clock.Real{}.WallNow().Time(), max(0, clock.Monotonic().Sub(monoStart)), l.rec.eventCountAtomic())
+	var endLSN map[ids.ShardID]logentry.LSN
+	if life.flip == nil && life.want == "" {
+		endLSN = l.readLifeEndLSNs(ctx)
+	}
+	l.finishLifeClock(i, clock.Real{}.WallNow().Time(), max(0, clock.Monotonic().Sub(monoStart)), l.rec.eventCountAtomic(), endLSN)
 	if err = errors.Join(loadErr, err); err != nil {
 		return check.Stop{}, nil, 0, err
 	}
@@ -1362,8 +1449,8 @@ func planServerCut(kind int) []serverLife {
 	return []serverLife{{load: true, small: true, cut: kind}, {small: true}}
 }
 
-// planServerClock returns the two lives of a run of one of the four clock
-// fault patterns on a server:
+// planServerClockPattern returns the two lives of a run of one of the four
+// clock fault patterns on a server:
 //  0. ahead by days for some minutes, and back;
 //  1. back by an hour for an hour, and forward;
 //  2. a sleep: ahead by hours while M stands;
@@ -1373,11 +1460,6 @@ func planServerCut(kind int) []serverLife {
 // --page-size across clock advances exceeding the 5-minute SNAPSHOT_EXPIRED
 // limit between pages, runs osmia dlq redrive with an interrupt, and runs
 // osmia sql with ON ROW ERROR SKIP.
-func planServerClock(s Seed) []serverLife {
-	pattern := int(s.Rand(StreamFaults).IntN(clockPatternCount))
-	return planServerClockPattern(s, pattern)
-}
-
 func planServerClockPattern(s Seed, pattern int) []serverLife {
 	plan := workload.NewTxLoad(uint64(s), sqlmodel.DefaultTenantLayout())
 	steps, offset := serverClockPattern(s, plan, pattern)
@@ -1388,7 +1470,7 @@ func planServerClockPattern(s Seed, pattern int) []serverLife {
 		events := max(steps[0].At+2, txLoadEvents(plan))
 		killAt := steps[0].At + 1 + r.IntN(max(1, events-steps[0].At-1))
 		first.kill = &serverKill{Events: killAt}
-		second.clockAtOffset = offset
+		second.bootClock = clockAtOffset{offset: offset}
 	}
 	return []serverLife{first, second}
 }

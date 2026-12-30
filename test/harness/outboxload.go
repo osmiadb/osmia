@@ -235,7 +235,7 @@ func outboxRun(s Seed, steps []outboxStep, defects []string) serverRun {
 	d := &outboxDrive{steps: steps, rng: rng, other: obOther(sqlmodel.DefaultTenantLayout()), now: start, stopped: stopped}
 	return serverRun{
 		seed: s, defects: defects,
-		lives:   []serverLife{{load: true, clockAt: start}, {small: true, clockAt: stopped}},
+		lives:   []serverLife{{load: true, bootClock: clockAt{at: start}}, {small: true, bootClock: clockAt{at: stopped}}},
 		script:  d.script,
 		drive:   d.run,
 		restart: d.restart,

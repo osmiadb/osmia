@@ -185,7 +185,7 @@ func (sc *serverScenario) evalHist(b int, lsns crashLSNs) ([]history.Violation, 
 		var vs []history.Violation
 		vs = append(vs, tc.Violations()...)
 		vs = append(vs, check.CheckCatalogSync(survivingFrames, ops)...)
-		vs = append(vs, check.CheckOnlineChanges(survivingFrames, ops, windows, nil)...)
+		vs = append(vs, check.CheckOnlineChanges(survivingFrames, ops, windows, nil, nil)...)
 		rawJobFrames, jerr := check.ExtractJobFrames(survivingFrames)
 		if jerr != nil {
 			entry.err = fmt.Errorf("extract job frames: %w", jerr)

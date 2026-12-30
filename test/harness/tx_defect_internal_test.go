@@ -209,7 +209,7 @@ func TestRunFaultsReportsIgnoredMinCatalogVersion(t *testing.T) {
 // NOW().
 func clockBack(ctx context.Context, root string, s Seed, defects []string) (*Result, int, error) {
 	at := clock.Real{}.WallNow().Time().Add(-time.Hour)
-	lives := []serverLife{{load: true, small: true}, {small: true, clockAt: at}}
+	lives := []serverLife{{load: true, small: true}, {small: true, bootClock: clockAt{at: at}}}
 	return runServerFault(ctx, root, serverRun{seed: s, lives: lives, defects: defects, script: func(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
 		insert := p.IDInsert(rand.New(rand.NewPCG(0, 0)), 0)
 		return []workload.TxOp{workload.ExecuteTxOp("", p.Marked([]history.Step{insert})...)}

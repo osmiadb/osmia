@@ -11,6 +11,7 @@ import (
 	"connectrpc.com/connect/v2"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
@@ -205,21 +206,41 @@ func (ClockShift) isClockMoveKind()   {}
 type ClockMove struct {
 	Kind         ClockMoveKind
 	BeforeEvents int
-	AfterEvents  int
+	AfterEvents  opt.Val[int]
 	BeforeMono   time.Duration
 	AfterMono    time.Duration
-	WallAfter    time.Time
+	WallAfter    opt.Val[time.Time]
 }
 
 // LifeClock holds the harness-observed clock timeline of one life.
 type LifeClock struct {
-	Life         int
-	WallStart    time.Time
-	WallEnd      time.Time
-	MonoElapsed  time.Duration
-	PrevKilled   bool
-	ClockPattern bool
-	Moves        []ClockMove
+	Life              int
+	WallStart         time.Time
+	WallEnd           time.Time
+	MonoElapsed       time.Duration
+	PrevKilled        bool
+	UptimeFilePresent bool
+	ClockPattern      bool
+	EndLSN            map[ids.ShardID]logentry.LSN
+	Moves             []ClockMove
+}
+
+// BootPinned reports whether lc booted directly on a pinned ClockSet move
+// before any history event or monotonic time elapsed.
+func (lc LifeClock) BootPinned() (time.Time, bool) {
+	if len(lc.Moves) == 0 {
+		return time.Time{}, false
+	}
+	m0 := lc.Moves[0]
+	afterEv, hasAfter := m0.AfterEvents.Get()
+	if m0.BeforeEvents != 0 || !hasAfter || afterEv != 0 || m0.BeforeMono != 0 || m0.AfterMono != 0 {
+		return time.Time{}, false
+	}
+	set, isSet := m0.Kind.(ClockSet)
+	if !isSet {
+		return time.Time{}, false
+	}
+	return set.Target, true
 }
 
 // EventTiming holds the harness-observed life, elapsed monotonic time since

@@ -81,6 +81,27 @@ func TestElapsedSnapshotNowHoldsVirtualLock(t *testing.T) {
 					t.Fatalf("after Advance(%s): elapsed+%s mono+%s, want both +%s",
 						delta, after.Elapsed.Sub(snap.Elapsed), after.Mono.Sub(snap.Mono), delta)
 				}
+
+				// The call counts above do not see a snapshot that takes the
+				// lock once for each value. Move the clock during the base
+				// reading, while v.mu is held: one instant moves both values by
+				// the same amount.
+				var moved atomic.Bool
+				base.monoHook = func() {
+					if !moved.CompareAndSwap(false, true) {
+						return
+					}
+					v.advance += delta
+					v.monoAt = v.monoAt.Add(delta)
+				}
+				during := ElapsedSnapshotNow(v)
+				if !moved.Load() {
+					t.Fatal("base.MonoNow hook did not move the clock")
+				}
+				if during.Elapsed.Sub(after.Elapsed) != delta || during.Mono.Sub(after.Mono) != delta {
+					t.Fatalf("clock moved by %s during the snapshot: elapsed+%s mono+%s, want both +%s",
+						delta, during.Elapsed.Sub(after.Elapsed), during.Mono.Sub(after.Mono), delta)
+				}
 			})
 		})
 	}

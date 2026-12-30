@@ -984,6 +984,13 @@ func TestNextUntilUsesSingleElapsedSnapshotForQuiet(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := newAdvancingMonoClock(time.Unix(1_700_000_000, 0).UTC())
 		ex := background.New(background.Options{Clock: c})
+		// Close on the failure paths too: a task that stays open ends the
+		// bubble with a deadlock panic, which stops the whole test binary.
+		defer func() {
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+		}()
 		const (
 			waitFor = 25 * time.Minute
 			jump    = 10 * time.Minute
@@ -1002,6 +1009,7 @@ func TestNextUntilUsesSingleElapsedSnapshotForQuiet(t *testing.T) {
 			}
 			return background.Idle(), nil
 		}, noFailure(t))
+		defer closeTask(t, task)
 		task.Wake()
 		<-hookDone
 		synctest.Wait()
@@ -1024,10 +1032,6 @@ func TestNextUntilUsesSingleElapsedSnapshotForQuiet(t *testing.T) {
 		ex.RunUntilQuiet()
 		if got := steps.Load(); got != 2 {
 			t.Fatalf("task ran %d steps at Until deadline, want 2", got)
-		}
-		closeTask(t, task)
-		if err := ex.Close(); err != nil {
-			t.Fatal(err)
 		}
 	})
 }

@@ -795,10 +795,10 @@ func TestFrozenVirtualAfterBackoffPreservesAdvancePrecision(t *testing.T) {
 	})
 }
 
-// TestFrozenVirtualAfterBackoffAcrossMore verifies that Now steps
+// TestFrozenVirtualAfterBackoffAcrossNow verifies that Now steps
 // between After waits at the same frozen monotonic instant preserve the
 // backoff state and do not spin, while still firing immediately on Advance.
-func TestFrozenVirtualAfterBackoffAcrossMore(t *testing.T) {
+func TestFrozenVirtualAfterBackoffAcrossNow(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		v := frozen()
 		ex := background.New(background.Options{Clock: v})

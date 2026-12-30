@@ -27,7 +27,7 @@ func ConsumerMeta(v *statemachine.View, id ids.ObjectID) (opt.Val[consumerkey.Co
 
 // WaitDue returns the earliest redelivery or defer deadline for Consumer id.
 func WaitDue(v *statemachine.View, id ids.ObjectID) (opt.Val[ids.EpochMicros], error) {
-	return waitDue(v, id)
+	return firstWaitDue(v, consumerkey.ConsumerWaitDueSpan(id))
 }
 
 // ReadScheduleState reads the firing state of Schedule id in v, or the zero

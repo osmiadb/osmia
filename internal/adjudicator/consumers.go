@@ -1030,6 +1030,9 @@ func (r *consumerDecider) moveWait(c *runConsumer, t *runCTenant, had, has bool,
 	if r.fence.fenced(t.tenant) {
 		return nil
 	}
+	if at > r.now {
+		r.leave(DeadlineRedelivery, at)
+	}
 	return r.putWait(c, t)
 }
 

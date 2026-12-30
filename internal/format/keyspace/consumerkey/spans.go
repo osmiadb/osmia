@@ -1,6 +1,8 @@
 package consumerkey
 
 import (
+	"math"
+
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/internal/keyenc"
@@ -133,6 +135,21 @@ func ConsumerSeekSpan(consumerID ids.ObjectID) keyspace.Span {
 // events of the tenants of the Consumer.
 func ConsumerWaitDueSpan(consumerID ids.ObjectID) keyspace.Span {
 	return keyenc.PrefixSpan(consumerShardKey(consumerID, consumerWaitDueMark))
+}
+
+// ConsumerWaitDueAfterSpan returns the part of ConsumerWaitDueSpan(consumerID)
+// whose due times are strictly after at. For at == math.MaxInt64 it returns an
+// empty span because at + 1 would wrap to math.MinInt64 and cover the whole
+// index. Otherwise Start omits the tenant suffix instead of encoding
+// keyspace.NoTenant(), because the no-tenant marker sorts after every real
+// tenant type ID and would skip real-tenant keys at at + 1.
+func ConsumerWaitDueAfterSpan(consumerID ids.ObjectID, at ids.EpochMicros) keyspace.Span {
+	span := ConsumerWaitDueSpan(consumerID)
+	if at == math.MaxInt64 {
+		return keyspace.Span{Start: span.End, End: span.End}
+	}
+	start := keyenc.AppendInt64Of(consumerShardKey(consumerID, consumerWaitDueMark), at+1)
+	return keyspace.Span{Start: start, End: span.End}
 }
 
 // ConsumerPendingSpan returns the range of the keys of the events of the

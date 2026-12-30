@@ -46,10 +46,10 @@ func TestWalFromNewShardAfterRetentionClose(t *testing.T) {
 	h.clk.Advance(time.Second)
 	s.pass(t)
 	h.clk.Advance(2 * time.Hour)
-	s.nextGC = instant{}
+	s.nextGC = clock.Mono{}
 	s.pass(t) // close old past abandoned bootSeq
 	h.clk.Advance(2 * time.Hour)
-	s.nextGC = instant{}
+	s.nextGC = clock.Mono{}
 	s.pass(t) // sweep abandoned manifest
 	s.pass(t)
 	known, ok := s.led.Item()
@@ -80,7 +80,8 @@ func TestWalFromNewShardAfterRetentionClose(t *testing.T) {
 	h.put(t, shard2, "b", "2")
 	h.put(t, shard2, "c", "3")
 	h.heldLSN[shard2] = cpLSN
-	s.startPass(h.clk.Now(), true)
+	now := h.clk.Now()
+	s.startPass(now, now, true)
 	for s.Shipper.pass != nil {
 		if err := s.stepPass(t.Context()); err != nil {
 			t.Fatal(err)
@@ -108,16 +109,16 @@ func TestLookFailureRecoversAndNextOutageFails(t *testing.T) {
 		}
 		return nil
 	}
-	l.nextLook = instant{}
-	l.nextWAL = l.now().add(time.Hour)
+	l.nextLook = clock.Mono{}
+	l.nextWAL = l.now().mono.Add(time.Hour)
 	if _, err := l.Step(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if got := countEvent(l.logs.String(), "backup_failing"); got != 1 {
 		t.Fatalf("backup_failing after transient look failure = %d, want 1", got)
 	}
-	l.nextLook = instant{}
-	l.nextWAL = l.now().add(time.Hour)
+	l.nextLook = clock.Mono{}
+	l.nextWAL = l.now().mono.Add(time.Hour)
 	if _, err := l.Step(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +127,7 @@ func TestLookFailureRecoversAndNextOutageFails(t *testing.T) {
 	}
 	store.onAction = func(objstore.Op, opt.Val[backupfmt.ObjectKey]) error { return objstore.ErrUnreachable }
 	h.put(t, tenant, "x", "w")
-	l.nextWAL = instant{}
+	l.nextWAL = clock.Mono{}
 	for range 10 {
 		if _, err := l.Step(t.Context()); err != nil {
 			t.Fatal(err)
@@ -141,7 +142,7 @@ func TestGapEventsWithLostAnswers(t *testing.T) {
 	run := func(t *testing.T, loseStart, loseEnd bool) (started, recovered int) {
 		store, h := newRecordingStore(objstore.NewMem()), realHost(t)
 		l := startLife(t, store, h)
-		l.nextGC = l.now().add(1000 * time.Hour)
+		l.nextGC = l.now().mono.Add(1000 * time.Hour)
 		h.put(t, tenant, "x", "0")
 		l.pass(t)
 		h.clk.Advance(time.Second)
@@ -209,8 +210,8 @@ func TestUnrestorablePersistsAcrossRestartAfterEqualCut(t *testing.T) {
 	h.put(t, tenant, "x", "2")
 	h.reclaimedBelow[tenant] = logentry.LSN(len(h.entries[tenant]))
 	h.checkpoint(t, tenant)
-	cut, _ := h.CloseCut(t.Context())
-	l.startPass(cut, true)
+	cut, date, _ := h.CloseCut(t.Context())
+	l.startPass(cut, date, true)
 	for l.Shipper.pass != nil {
 		if err := l.stepPass(t.Context()); err != nil {
 			t.Fatal(err)
@@ -224,7 +225,7 @@ func TestUnrestorablePersistsAcrossRestartAfterEqualCut(t *testing.T) {
 	}
 	prevLast, _ := l.led.Last().Get()
 	eqCut := time.Unix(0, int64(prevLast.Commit.CutTime)).UTC()
-	l.startPass(eqCut, true)
+	l.startPass(eqCut, eqCut, true)
 	for l.Shipper.pass != nil {
 		if err := l.stepPass(t.Context()); err != nil {
 			t.Fatal(err)
@@ -258,7 +259,7 @@ func TestRangeReadDoesNotBlockWALAndResolvesAfterBoot(t *testing.T) {
 	// Corrupt commit 2 before restart: WAL shipping must keep advancing.
 	store, h := objstore.NewMem(), realHost(t)
 	l := startLife(t, store, h)
-	l.nextGC = l.now().add(1000 * time.Hour)
+	l.nextGC = l.now().mono.Add(1000 * time.Hour)
 	for range 3 {
 		h.clk.Advance(time.Minute)
 		h.put(t, tenant, "x", "v")
@@ -275,7 +276,7 @@ func TestRangeReadDoesNotBlockWALAndResolvesAfterBoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	n := newLife(t, store, h)
-	n.nextGC = n.now().add(1000 * time.Hour)
+	n.nextGC = n.now().mono.Add(1000 * time.Hour)
 	if err := n.VerifyDestinationAtBoot(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -283,7 +284,7 @@ func TestRangeReadDoesNotBlockWALAndResolvesAfterBoot(t *testing.T) {
 	h.put(t, tenant, "x", "new")
 	for range 30 {
 		h.clk.Advance(2 * time.Second)
-		n.nextWAL = instant{}
+		n.nextWAL = clock.Mono{}
 		if _, err := n.Step(t.Context()); err != nil {
 			t.Fatal(err)
 		}
@@ -296,17 +297,17 @@ func TestRangeReadDoesNotBlockWALAndResolvesAfterBoot(t *testing.T) {
 	// Healthy restart populates RestorableFrom after boot via resolveRangePending (guards S17).
 	store2, h2 := objstore.NewMem(), realHost(t)
 	l2 := startLife(t, store2, h2)
-	l2.nextGC = l2.now().add(1000 * time.Hour)
+	l2.nextGC = l2.now().mono.Add(1000 * time.Hour)
 	h2.clk.Advance(time.Minute)
 	h2.put(t, tenant, "x", "ok")
 	l2.pass(t)
 	n2 := newLife(t, store2, h2)
-	n2.nextGC = n2.now().add(1000 * time.Hour)
+	n2.nextGC = n2.now().mono.Add(1000 * time.Hour)
 	if err := n2.VerifyDestinationAtBoot(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	n2.nextWAL = n2.now().add(time.Hour)
-	n2.nextLook = n2.now().add(time.Hour)
+	n2.nextWAL = n2.now().mono.Add(time.Hour)
+	n2.nextLook = n2.now().mono.Add(time.Hour)
 	if _, err := n2.Step(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -343,11 +344,11 @@ func TestFailedCommitDoesNotMutateCachedOldestTime(t *testing.T) {
 	l.cachedOldestTime = opt.None[backupfmt.UnixNanos]()
 	var candidate []byte
 	store.fail = func(data []byte) { candidate = bytes.Clone(data) }
-	cut, err := h.CloseCut(t.Context())
+	cut, date, err := h.CloseCut(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	l.startPass(cut, true)
+	l.startPass(cut, date, true)
 	var commitErr error
 	for l.Shipper.pass != nil {
 		if err := l.stepPass(t.Context()); err != nil {
@@ -629,7 +630,7 @@ func TestRetentionRoundBoundNeverExceedsSweepBatch(t *testing.T) {
 	h.put(t, tenant, "x", "live")
 	h.checkpoint(t, h.shards...)
 	l = newLife(t, store, h)
-	l.nextGC = l.now().add(1000 * time.Hour)
+	l.nextGC = l.now().mono.Add(1000 * time.Hour)
 	if err := l.VerifyDestinationAtBoot(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -640,10 +641,10 @@ func TestRetentionRoundBoundNeverExceedsSweepBatch(t *testing.T) {
 	h.clk.Advance(time.Second)
 	l.pass(t)
 	h.clk.Advance(2 * time.Hour)
-	l.nextGC = instant{}
+	l.nextGC = clock.Mono{}
 	l.pass(t)
 	h.clk.Advance(2 * time.Hour)
-	l.nextGC = instant{}
+	l.nextGC = clock.Mono{}
 	most := 0
 	for range 40000 {
 		if _, err := l.Step(t.Context()); err != nil {
@@ -651,7 +652,7 @@ func TestRetentionRoundBoundNeverExceedsSweepBatch(t *testing.T) {
 		}
 		if l.gc != nil {
 			most = max(most, len(l.gc.objects)+len(l.gc.aborts))
-		} else if l.nextGC.wall.After(l.now().wall) {
+		} else if l.nextGC.Sub(l.now().mono) > 0 {
 			break
 		}
 	}
@@ -691,7 +692,7 @@ func TestDamagedOrMissingManifestDoesNotBlockNewBases(t *testing.T) {
 			h.checkpoint(t, h.shards...)
 			for range 30 {
 				h.clk.Advance(time.Hour)
-				l.nextWAL = instant{}
+				l.nextWAL = clock.Mono{}
 				for range 60 {
 					n, err := l.Step(t.Context())
 					if err != nil {
@@ -717,11 +718,11 @@ func TestWALReleasedOnlyAfterLookProofAndLagStaysUnreset(t *testing.T) {
 	// Write a new entry and advance only the WAL pass without calling Look.
 	h.clk.Advance(10 * time.Second)
 	h.put(t, tenant, "x", "unproved")
-	cut, err := h.CloseCut(t.Context())
+	cut, date, err := h.CloseCut(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	l.startPass(cut, true)
+	l.startPass(cut, date, true)
 	for l.Shipper.pass != nil {
 		if err := l.stepPass(t.Context()); err != nil {
 			t.Fatal(err)
@@ -733,12 +734,13 @@ func TestWALReleasedOnlyAfterLookProofAndLagStaysUnreset(t *testing.T) {
 	// While unproved, an idle startPass must not reset lastCompleted (guards W9).
 	prevComplete := l.lastCompleted
 	h.clk.Advance(5 * time.Second)
-	l.startPass(h.clk.Now(), false)
+	now := h.clk.Now()
+	l.startPass(now, now, false)
 	if l.lastCompleted != prevComplete {
 		t.Fatalf("lastCompleted advanced before Look proof: %v -> %v (W9)", prevComplete, l.lastCompleted)
 	}
 	// Once Look runs, WAL is released.
-	l.nextLook = instant{}
+	l.nextLook = clock.Mono{}
 	if _, err := l.Step(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -747,7 +749,8 @@ func TestWALReleasedOnlyAfterLookProofAndLagStaysUnreset(t *testing.T) {
 	}
 	// With no new entries and less than keepaliveInterval elapsed, startPass must stay idle (kills W7b).
 	h.clk.Advance(20 * time.Second)
-	l.startPass(h.clk.Now(), false)
+	now = h.clk.Now()
+	l.startPass(now, now, false)
 	if l.Shipper.pass != nil {
 		t.Fatal("startPass started a commit 20s after last commit with no new entries (W7b)")
 	}
@@ -803,7 +806,7 @@ func TestRestartWithRolledBackClockAdvancesWatermarkFloor(t *testing.T) {
 func TestRetentionEqualCutRemapsToEarliestCommit(t *testing.T) {
 	store, h := objstore.NewMem(), realHost(t)
 	l := startLife(t, store, h)
-	l.nextGC = l.now().add(1000 * time.Hour)
+	l.nextGC = l.now().mono.Add(1000 * time.Hour)
 	h.clk.Advance(time.Minute)
 	h.put(t, tenant, "x", "1")
 	l.pass(t)
@@ -821,7 +824,7 @@ func TestRetentionEqualCutRemapsToEarliestCommit(t *testing.T) {
 	firstEq, _ := l.led.Last().Get()
 	// Create a second restorable commit with the exact same cut time.
 	h.put(t, tenant, "x", "2")
-	l.startPass(eqCutTime, true)
+	l.startPass(eqCutTime, eqCutTime, true)
 	for l.Shipper.pass != nil {
 		if err := l.stepPass(t.Context()); err != nil {
 			t.Fatal(err)
@@ -1139,10 +1142,10 @@ func TestAbandonedBaseAfterLostManifestPutIsSwept(t *testing.T) {
 	h.clk.Advance(time.Second)
 	s.pass(t)
 	h.clk.Advance(2 * time.Hour)
-	s.nextGC = instant{}
+	s.nextGC = clock.Mono{}
 	s.pass(t) // close old past abandoned bootSeq
 	h.clk.Advance(2 * time.Hour)
-	s.nextGC = instant{}
+	s.nextGC = clock.Mono{}
 	s.pass(t) // sweep abandoned manifest
 	s.pass(t)
 	if _, err := store.Get(t.Context(), manKey); !errors.Is(err, objstore.ErrNotFound) {
@@ -1189,8 +1192,8 @@ func TestPaginatedGCAdvancesOnePagePerStepAndRunsHourly(t *testing.T) {
 	// Advance without forcing s2.nextGC: one Step lists at most one page, and
 	// WAL commits keep advancing while pagination is in progress.
 	listsBefore := len(store.listPageMax)
-	s2.nextWAL = s2.now().add(time.Hour)
-	s2.nextLook = s2.now().add(time.Hour)
+	s2.nextWAL = s2.now().mono.Add(time.Hour)
+	s2.nextLook = s2.now().mono.Add(time.Hour)
 	if _, err := s2.Step(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -1200,7 +1203,7 @@ func TestPaginatedGCAdvancesOnePagePerStepAndRunsHourly(t *testing.T) {
 	// Interleave a WAL commit while GC pagination is mid-run.
 	madeBefore, _ := s2.led.Made()
 	h.put(t, tenant, "interleaved", "1")
-	s2.nextWAL = instant{}
+	s2.nextWAL = clock.Mono{}
 	if _, err := s2.Step(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -1216,7 +1219,7 @@ func TestPaginatedGCAdvancesOnePagePerStepAndRunsHourly(t *testing.T) {
 		if _, err := s2.Step(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		if s2.gc == nil && s2.nextGC.wall.After(s2.now().wall) {
+		if s2.gc == nil && s2.nextGC.Sub(s2.now().mono) > 0 {
 			break
 		}
 	}
@@ -1298,12 +1301,17 @@ type advancingClock struct {
 
 func (c *advancingClock) Now() time.Time {
 	if d := time.Duration(c.step.Load()); d > 0 {
-		c.base.Advance(d)
+		c.base.AdvanceWall(d)
 	}
 	return c.base.Now()
 }
 
-func (c *advancingClock) MonoNow() clock.Mono { return c.base.MonoNow() }
+func (c *advancingClock) MonoNow() clock.Mono {
+	if d := time.Duration(c.step.Load()); d > 0 {
+		c.base.AdvanceMono(d)
+	}
+	return c.base.MonoNow()
+}
 
 // setupUnrestorableTip creates a destination whose last commit is unrestorable
 // and follows an earlier restorable commit, with no new base uploaded yet.
@@ -1311,7 +1319,7 @@ func setupUnrestorableTip(t *testing.T) (*objstore.Mem, *fakeHost, logentry.LSN)
 	t.Helper()
 	store, h := objstore.NewMem(), realHost(t)
 	l := startLife(t, store, h)
-	l.nextGC = l.now().add(1000 * time.Hour)
+	l.nextGC = l.now().mono.Add(1000 * time.Hour)
 	h.clk.Advance(time.Second)
 	h.put(t, tenant, "x", "restorable")
 	l.pass(t)
@@ -1382,17 +1390,17 @@ func TestStepDoesNotStopOnSlowUnrestorableRestart(t *testing.T) {
 					proved, _ := restarted.led.Proved()
 					preNow := restarted.now()
 					preNextWAL := restarted.nextWAL
-					preRange := restarted.resolveRangePending && restarted.nextRange.reached(preNow)
+					preRange := restarted.resolveRangePending && !preNow.mono.Before(restarted.nextRange)
 					willRunRange := preRange &&
 						restarted.led.Ready() &&
-						!restarted.nextLook.reached(preNow) &&
+						preNow.mono.Before(restarted.nextLook) &&
 						restarted.Shipper.pass == nil &&
 						!restarted.gc.waitsForProof(made, proved) &&
-						!preNextWAL.reached(preNow) &&
+						preNow.mono.Before(preNextWAL) &&
 						restarted.base == nil &&
 						(len(restarted.baseQueue) == 0 || restarted.host.IsDiskFull()) &&
 						(restarted.gc == nil || !restarted.gcReady()) &&
-						(restarted.gc != nil || !restarted.nextGC.reached(preNow))
+						(restarted.gc != nil || preNow.mono.Before(restarted.nextGC))
 					inRangeStep.Store(willRunRange)
 					next, err := restarted.Step(ctx)
 					wasRange := inRangeStep.Swap(false)
@@ -1403,7 +1411,7 @@ func TestStepDoesNotStopOnSlowUnrestorableRestart(t *testing.T) {
 						t.Errorf("Step returned Next=%+v while shipper is open", next)
 					}
 					if wasRange && rangeOpSeen.Load() && !sawRangeStep {
-						if !preNextWAL.reached(restarted.now()) {
+						if restarted.now().mono.Before(preNextWAL) {
 							t.Errorf("expected slow range read to cross nextWAL")
 						}
 						sawRangeStep = true
@@ -1512,12 +1520,12 @@ func TestStepReturnsMoreWhenClockCrossesNextWAL(t *testing.T) {
 					t.Fatal(err)
 				}
 				now := s.now()
-				s.nextLook = now.add(time.Hour)
-				s.nextGC = now.add(time.Hour)
-				s.nextWAL = now.add(s.walInterval)
+				s.nextLook = now.mono.Add(time.Hour)
+				s.nextGC = now.mono.Add(time.Hour)
+				s.nextWAL = now.mono.Add(s.walInterval)
 				if tc.failRange {
 					s.resolveRangePending = true
-					s.nextRange = instant{}
+					s.nextRange = clock.Mono{}
 					failGet.Store(true)
 				} else {
 					s.resolveRangePending = false

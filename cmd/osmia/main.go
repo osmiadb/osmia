@@ -66,9 +66,10 @@ func main() {
 					return cli.RestoreResult{}, err
 				}
 				return cli.RestoreResult{
-					DatabaseID: res.DatabaseHistory.DatabaseID(),
-					CutTime:    res.CutTime,
-					ShardCount: res.ShardCount,
+					DatabaseID:    res.DatabaseHistory.DatabaseID(),
+					CutTime:       res.CutTime,
+					ShardCount:    res.ShardCount,
+					ClockWentBack: res.ClockWentBack,
 				}, nil
 			},
 			Takeover: func(ctx context.Context, req cli.TakeoverRequest) (cli.TakeoverResult, error) {

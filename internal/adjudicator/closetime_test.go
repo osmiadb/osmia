@@ -241,9 +241,12 @@ func TestCloseTimeAtStopWaitsForTheJournalAfterStopWaiting(t *testing.T) {
 		clk.set(t0.Add(time.Second))
 		closed := make(chan ids.Stamp, 1)
 		go func() {
-			at, err := a.CloseTimeAtStop(t.Context())
+			at, date, err := a.CloseTimeAtStop(t.Context())
 			if err != nil {
 				t.Error(err)
+			}
+			if date != ids.EpochMicrosOf(t0.Add(time.Second)) {
+				t.Errorf("CloseTimeAtStop date = %v, want %v", date, ids.EpochMicrosOf(t0.Add(time.Second)))
 			}
 			closed <- at
 		}()

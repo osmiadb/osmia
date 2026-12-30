@@ -121,7 +121,7 @@ func (s *Shipper) stepGC(ctx context.Context, now instant) error {
 	case waiting >= sweepBatch:
 		made, _ := s.led.Made()
 		g.need = opt.Some(made + 1)
-		s.nextWAL = now
+		s.nextWAL = now.mono
 	case !g.uploads:
 		return s.listUploads(ctx, g, sweepBatch-waiting)
 	case !g.planned && aged:
@@ -132,7 +132,7 @@ func (s *Shipper) stepGC(ctx context.Context, now instant) error {
 	case waiting > 0:
 		made, _ := s.led.Made()
 		g.need = opt.Some(made + 1)
-		s.nextWAL = now
+		s.nextWAL = now.mono
 	default:
 		s.gc = nil
 		if !hasFloor || aged {
@@ -451,15 +451,15 @@ func (s *Shipper) listTarget(ctx context.Context, g *gcPass, maxKeys int) error 
 	return nil
 }
 
-// closeOld maps the retention edge with History.Search and writes a Close item
-// advancing the destination log floor (or checking the log when no place
+// closeOld maps the retention edge on D with History.Search and writes a Close
+// item advancing the destination log floor (or checking the log when no place
 // moves).
 func (s *Shipper) closeOld(ctx context.Context, now time.Time) error {
 	h, err := s.led.History()
 	if err != nil {
 		return err
 	}
-	edge := backupfmt.UnixNanos(now.Add(-s.retention).UnixNano())
+	edge := backupfmt.UnixNanos(s.host.DeletableUpTo().Time().Add(-s.retention).UnixNano())
 	at, ok, err := h.Search(ctx, edge)
 	if err != nil {
 		return err

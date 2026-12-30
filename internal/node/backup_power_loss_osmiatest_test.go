@@ -109,6 +109,33 @@ func (d *backupDisk) idle(t *testing.T) {
 	})
 }
 
+func (d *backupDisk) idleUntilRetentionDeletes(t *testing.T) {
+	t.Helper()
+	before := len(d.rec.Ops())
+	d.run(t, noFault, func(_ *queryprocessor.Processor, ex *background.Executor) {
+		backgroundtest.RunFor(t, ex, d.clk, 5*time.Second)
+		for range 16 {
+			if backupObjectRemoved(d.rec, before) {
+				return
+			}
+			d.advance(t, time.Hour)
+			backgroundtest.RunFor(t, ex, d.clk, 10*time.Second)
+		}
+		if !backupObjectRemoved(d.rec, before) {
+			t.Fatal("retention deleted no backup object after advancing the last process")
+		}
+	})
+}
+
+func backupObjectRemoved(rec *vfs.Recording, since int) bool {
+	for _, op := range rec.Ops()[since:] {
+		if op.Kind == vfs.OpRemove && strings.HasPrefix(op.Path, "/backup/h/") {
+			return true
+		}
+	}
+	return false
+}
+
 func (d *backupDisk) advance(t *testing.T, by time.Duration) {
 	t.Helper()
 	if _, err := d.clk.Advance(by); err != nil {
@@ -257,7 +284,7 @@ func TestBackupHoldsAfterAStopBeforeASyncAndALossOfPower(t *testing.T) {
 					d.idle(t)
 					d.checkRestoreAfterPowerLoss(t)
 					d.advance(t, basePeriod)
-					d.idle(t)
+					d.idleUntilRetentionDeletes(t)
 					d.checkRestoreAfterPowerLoss(t)
 				})
 			})

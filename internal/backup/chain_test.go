@@ -209,11 +209,11 @@ func TestTwoServersMakeOneChain(t *testing.T) {
 	h.put(t, tenant, "x", "A")
 	other.put(t, shardmap.GlobalID, "g", "B")
 	for _, l := range []life{a, b} {
-		cut, err := l.host.CloseCut(t.Context())
+		cut, date, err := l.host.CloseCut(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
-		l.startPass(cut, false)
+		l.startPass(cut, date, false)
 	}
 	driveUntilIdle(t, a.Shipper, 128)
 	driveUntilIdle(t, b.Shipper, 128)
@@ -252,7 +252,7 @@ func TestAnUncertainCommitSettles(t *testing.T) {
 			}
 			h.put(t, tenant, "x", "1")
 			u.armed = true
-			l.nextWAL = instant{}
+			l.nextWAL = clock.Mono{}
 			for u.armed {
 				if _, err := l.Step(t.Context()); err != nil {
 					t.Fatal(err)
@@ -304,14 +304,14 @@ func (u *uncertainStore) PutExclusive(ctx context.Context, key backupfmt.ObjectK
 func TestAnEntryAfterTheCutIsStillDue(t *testing.T) {
 	store, h := objstore.NewMem(), realHost(t)
 	l := startLife(t, store, h)
-	cut, err := h.CloseCut(t.Context())
+	cut, date, err := h.CloseCut(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	h.put(t, tenant, "x", "last")
-	l.startPass(cut, false)
+	l.startPass(cut, date, false)
 	driveUntilIdle(t, l.Shipper, 128)
-	l.nextLook = instant{}
+	l.nextLook = clock.Mono{}
 	if _, err := l.Step(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -504,7 +504,7 @@ func TestACommitWithABaseSettlesAfterARestart(t *testing.T) {
 	}
 	u.armed = true
 	for range 200 {
-		l.nextWAL = instant{}
+		l.nextWAL = clock.Mono{}
 		if _, err := l.Step(t.Context()); err != nil {
 			t.Fatal(err)
 		}
@@ -576,11 +576,11 @@ func TestAHoleEndsWithTheNextBase(t *testing.T) {
 	h.reclaimedBelow[tenant] = logentry.LSN(len(h.entries[tenant]))
 	h.checkpoint(t, tenant)
 	h.put(t, shardmap.GlobalID, "g", "1")
-	cut, err := h.CloseCut(t.Context())
+	cut, date, err := h.CloseCut(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	l.startPass(cut, true)
+	l.startPass(cut, date, true)
 	for l.Shipper.pass != nil {
 		if err := l.stepPass(t.Context()); err != nil {
 			t.Fatal(err)
@@ -614,7 +614,7 @@ func TestAHoleEndsWithTheNextBase(t *testing.T) {
 	// First commit brings s.ends[tenant] >= ref.CheckpointLSN while ref.CutTime > prevLast.CutTime
 	// only if the checkpoint had a newer leader time; here make sure eqCut keeps Restorable=false.
 	eqCut := time.Unix(0, int64(prevLast.Commit.CutTime)).UTC()
-	l.startPass(eqCut, true)
+	l.startPass(eqCut, eqCut, true)
 	for l.Shipper.pass != nil {
 		if err := l.stepPass(t.Context()); err != nil {
 			t.Fatal(err)

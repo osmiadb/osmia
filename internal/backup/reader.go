@@ -169,18 +169,19 @@ type shardMapSnapshot struct {
 // SnapshotReader is a server-free, read-only inspector of one backup archive
 // commit. It never writes to store.
 type SnapshotReader struct {
-	store     objstore.Reader
-	destID    backupfmt.DestinationID
-	current   backupfmt.HistoryRef
-	cutHist   backupfmt.HistoryRef
-	cutSeq    backupfmt.CommitSeq
-	cutID     backupfmt.CommitID
-	time      backupfmt.UnixNanos
-	db        *archiveDB
-	window    RestoreWindow
-	shards    []ids.ShardID
-	smHistory []shardMapSnapshot
-	closed    bool
+	store         objstore.Reader
+	destID        backupfmt.DestinationID
+	current       backupfmt.HistoryRef
+	cutHist       backupfmt.HistoryRef
+	cutSeq        backupfmt.CommitSeq
+	cutID         backupfmt.CommitID
+	time          backupfmt.UnixNanos
+	clockWentBack bool
+	db            *archiveDB
+	window        RestoreWindow
+	shards        []ids.ShardID
+	smHistory     []shardMapSnapshot
+	closed        bool
 }
 
 // maxArchiveScanRetries bounds re-scans when the log moves during an open.
@@ -239,10 +240,11 @@ func openHistoryAt(ctx context.Context, store objstore.Reader, h *ledger.History
 	if seg.End < seg.First {
 		return nil, &ArchiveError{Msg: "backup destination has no restorable commit yet"}
 	}
-	last, err := h.Head(ctx)
+	head, err := h.Head(ctx)
 	if err != nil {
 		return nil, toArchiveError(err)
 	}
+	last := head
 	if !last.Commit.Commit.Restorable {
 		place, ok := last.Commit.Commit.LastRestorable.Get()
 		if !ok {
@@ -255,9 +257,11 @@ func openHistoryAt(ctx context.Context, store objstore.Reader, h *ledger.History
 			return nil, toArchiveError(err)
 		}
 	}
-	window := RestoreWindow{TSafe: last.Commit.Commit.CutTime}
+	var oldestPlace opt.Val[backupfmt.Place]
+	var oldestTime backupfmt.UnixNanos
 	if fl, hasFloor := h.Item.ItemFloor().Get(); hasFloor {
-		window.TMin = fl.OldestTime
+		oldestPlace = opt.Some(fl.Oldest)
+		oldestTime = fl.OldestTime
 	} else {
 		oldest, ok, err := h.Oldest(ctx)
 		if err != nil {
@@ -276,20 +280,19 @@ func openHistoryAt(ctx context.Context, store objstore.Reader, h *ledger.History
 			}
 			return nil, toArchiveError(err)
 		}
-		window.TMin = tMin
+		oldestTime = tMin
 	}
+	tSafe := last.Commit.Commit.Date()
+	window := RestoreWindow{TMin: min(oldestTime, tSafe), TSafe: tSafe}
 	at := last
+	cutTime := last.Commit.Commit.CutTime
+	clockWentBack := false
 	if t, hasTarget := target.Get(); hasTarget {
-		// Compare against [TMin, TSafe] before calling Search because Search
-		// returns commit 1 for every time earlier than the first commit.
-		if t < window.TMin || t > window.TSafe {
+		if t > window.TSafe {
 			return nil, &RangeError{Requested: t, Window: window}
 		}
-		var oldestPlace opt.Val[backupfmt.Place]
-		if fl, hasFloor := h.Item.ItemFloor().Get(); hasFloor {
-			oldestPlace = opt.Some(fl.Oldest)
-		}
-		if at, err = findCommit(ctx, h, oldestPlace, t); err != nil {
+		at, cutTime, clockWentBack, err = findCommit(ctx, store, h, head, oldestPlace, oldestTime, t, window)
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -302,36 +305,57 @@ func openHistoryAt(ctx context.Context, store objstore.Reader, h *ledger.History
 		return nil, err
 	}
 	return &SnapshotReader{
-		store:     store,
-		destID:    h.Destination,
-		current:   h.Segments[0].History,
-		cutHist:   h.Segments[at.Segment].History,
-		cutSeq:    at.Commit.Commit.Place.Seq,
-		cutID:     at.Commit.ID,
-		db:        db,
-		window:    window,
-		time:      at.Time,
-		shards:    shards,
-		smHistory: history,
+		store:         store,
+		destID:        h.Destination,
+		current:       h.Segments[0].History,
+		cutHist:       h.Segments[at.Segment].History,
+		cutSeq:        at.Commit.Commit.Place.Seq,
+		cutID:         at.Commit.ID,
+		db:            db,
+		window:        window,
+		time:          cutTime,
+		clockWentBack: clockWentBack,
+		shards:        shards,
+		smHistory:     history,
 	}, nil
 }
 
-// findCommit maps target t inside [TMin, TSafe] via History.Search and reports
-// a GapError when the mapped commit is unrestorable.
-func findCommit(ctx context.Context, h *ledger.History, oldestPlace opt.Val[backupfmt.Place], t backupfmt.UnixNanos) (ledger.At, error) {
-	at, ok, err := h.Search(ctx, t)
+// findCommit maps target date t via ledger.History.SearchDate, refusing dates
+// before oldestTime when no dated commit is found and reporting a GapError when
+// the last commit read is unrestorable.
+func findCommit(
+	ctx context.Context,
+	store objstore.Reader,
+	h *ledger.History,
+	head ledger.At,
+	oldestPlace opt.Val[backupfmt.Place],
+	oldestTime backupfmt.UnixNanos,
+	t backupfmt.UnixNanos,
+	window RestoreWindow,
+) (ledger.At, backupfmt.UnixNanos, bool, error) {
+	scan := func(at ledger.At, maxStamp, maxDate backupfmt.UnixNanos) (opt.Val[backupfmt.UnixNanos], error) {
+		return maxEntryStampAtOrBefore(ctx, store, h.Destination, h.Item.ItemIdentity().DatabaseID(), h.Segments[at.Segment].History, at.Commit, maxStamp, maxDate)
+	}
+	match, err := h.SearchDate(ctx, head, oldestPlace, oldestTime, t, scan)
 	if err != nil {
 		if errors.Is(err, objstore.ErrNotFound) {
-			return ledger.At{}, err
+			return ledger.At{}, 0, false, err
 		}
-		return ledger.At{}, toArchiveError(err)
+		return ledger.At{}, 0, false, toArchiveError(err)
 	}
-	if !ok {
-		return ledger.At{}, &ArchiveError{Msg: fmt.Sprintf("backup has no commit at or after %s", formatUnixNanos(t))}
+	switch m := match.(type) {
+	case ledger.DateBeforeOldest:
+		return ledger.At{}, 0, false, &RangeError{Requested: t, Window: window}
+	case ledger.DateFound:
+		return m.At, m.CutTime, m.ClockWentBack, nil
+	case ledger.DateGap:
+		return ledger.At{}, 0, false, gapErrorAt(ctx, h, oldestPlace, t, m.At)
+	default:
+		return ledger.At{}, 0, false, fmt.Errorf("unexpected date search result %T", match)
 	}
-	if at.Commit.Commit.Restorable {
-		return at, nil
-	}
+}
+
+func gapErrorAt(ctx context.Context, h *ledger.History, oldestPlace opt.Val[backupfmt.Place], t backupfmt.UnixNanos, at ledger.At) error {
 	e := &GapError{Requested: t}
 	if place, hasPlace := at.Commit.Commit.LastRestorable.Get(); hasPlace {
 		oldest, hasOldest := oldestPlace.Get()
@@ -339,9 +363,9 @@ func findCommit(ctx context.Context, h *ledger.History, oldestPlace opt.Val[back
 			before, err := h.Find(ctx, place)
 			if err != nil {
 				if errors.Is(err, objstore.ErrNotFound) {
-					return ledger.At{}, err
+					return err
 				}
-				return ledger.At{}, toArchiveError(err)
+				return toArchiveError(err)
 			}
 			e.After = opt.Some(before.Commit.Commit.CutTime)
 		}
@@ -349,21 +373,72 @@ func findCommit(ctx context.Context, h *ledger.History, oldestPlace opt.Val[back
 	after, ok, err := h.Restorable(ctx, at)
 	if err != nil {
 		if errors.Is(err, objstore.ErrNotFound) {
-			return ledger.At{}, err
+			return err
 		}
-		return ledger.At{}, toArchiveError(err)
+		return toArchiveError(err)
 	}
 	if ok {
 		until, err := h.OldestTime(ctx, opt.None[backupfmt.Place](), after)
 		if err != nil {
 			if errors.Is(err, objstore.ErrNotFound) {
-				return ledger.At{}, err
+				return err
 			}
-			return ledger.At{}, toArchiveError(err)
+			return toArchiveError(err)
 		}
 		e.Until = opt.Some(until)
 	}
-	return ledger.At{}, e
+	return e
+}
+
+func maxEntryStampAtOrBefore(
+	ctx context.Context,
+	store objstore.Reader,
+	destID backupfmt.DestinationID,
+	dbID ids.DatabaseID,
+	hist backupfmt.HistoryRef,
+	c ledger.Commit,
+	maxStamp, maxDate backupfmt.UnixNanos,
+) (opt.Val[backupfmt.UnixNanos], error) {
+	var best opt.Val[backupfmt.UnixNanos]
+	if len(c.Commit.WAL) == 0 {
+		return best, nil
+	}
+	commitKey, err := backupfmt.CommitKey(destID, hist, c.Commit.Place.Seq)
+	if err != nil {
+		return best, err
+	}
+	for _, w := range c.Commit.WAL {
+		sp := archiveWALSpan{key: commitKey, first: w.FirstLSN, last: w.LastLSN}
+		baseOff := int64(0)
+		switch p := w.Payload.(type) {
+		case backupfmt.InlineWAL:
+			sp.frames = p.Frames
+		case backupfmt.ObjectWAL:
+			sp.key = p.Key
+			sp.object = true
+			baseOff = backupfmt.EnvelopeHeaderSize
+		}
+		frames, err := readSpan(ctx, store, dbID, sp)
+		if err != nil {
+			return best, err
+		}
+		for _, fr := range frames {
+			if fr.Meta.Time > maxStamp {
+				continue
+			}
+			entry, derr := logentry.DecodeEntry(fr.Meta.LSN, fr.Entry)
+			if derr != nil {
+				return best, archiveErr(sp.key, opt.Some(baseOff+int64(fr.Offset)),
+					fmt.Sprintf("decode WAL entry at LSN %d: %v", fr.Meta.LSN, derr), derr)
+			}
+			if backupfmt.UnixNanos(entry.EntryDate().Time().UnixNano()) <= maxDate {
+				if cur, ok := best.Get(); !ok || fr.Meta.Time > cur {
+					best = opt.Some(fr.Meta.Time)
+				}
+			}
+		}
+	}
+	return best, nil
 }
 
 // readCommitsOf reads the bases of at and the commits from the earliest WAL
@@ -444,8 +519,12 @@ func readManifest(ctx context.Context, store objstore.Reader, destID backupfmt.D
 // DatabaseID returns the single DatabaseID of the archive.
 func (r *SnapshotReader) DatabaseID() ids.DatabaseID { return r.db.id }
 
-// Window returns the archive's closed restorable [TMin, TSafe] range.
+// Window returns the archive's closed restorable [TMin, TSafe] date range.
 func (r *SnapshotReader) Window() RestoreWindow { return r.window }
+
+// ClockWentBack reports whether resolving the requested restore date found a
+// commit with its own cut date after a backward clock step.
+func (r *SnapshotReader) ClockWentBack() bool { return r.clockWentBack }
 
 // Shards returns the active shard set reconstructed from Meta's shard_map in
 // canonical order ("meta", "global", "shard_<n>"...).
@@ -517,13 +596,13 @@ func (r *SnapshotReader) selectBase(shardID ids.ShardID, target backupfmt.UnixNa
 func (r *SnapshotReader) validateWindow(toTime opt.Val[time.Time]) (backupfmt.UnixNanos, error) {
 	t, ok := toTime.Get()
 	if !ok {
-		return r.window.TSafe, nil
+		return r.time, nil
 	}
 	ns, inRange := unixNanosBounded(t)
 	if !inRange {
 		return 0, fmt.Errorf("requested restore time %s is outside restorable range %s", t.UTC().Format(time.RFC3339Nano), r.window)
 	}
-	if ns < r.window.TMin || ns > r.window.TSafe {
+	if ns > r.window.TSafe {
 		return 0, &RangeError{Requested: ns, Window: r.window}
 	}
 	return r.time, nil

@@ -232,9 +232,11 @@ type Commit struct {
 }
 
 // CommitInput carries the caller-supplied fields of a new commit. Ledger assigns
-// Place, PreviousCommitID, BootSeq, BootID, LastRestorable, Bases, and Nonce.
+// Place, PreviousCommitID, BootSeq, BootID, LastDated, LastRestorable, Bases,
+// and Nonce.
 type CommitInput struct {
 	CutTime    backupfmt.UnixNanos
+	CutDate    opt.Val[backupfmt.UnixNanos]
 	Restorable bool
 	Ends       []backupfmt.ShardEnd
 	WAL        []backupfmt.CommitWAL
@@ -578,6 +580,7 @@ func (l *Ledger) bootCommitInput() CommitInput {
 	}
 	return CommitInput{
 		CutTime:    last.Commit.CutTime,
+		CutDate:    last.Commit.CutDate,
 		Restorable: last.Commit.Restorable,
 		Ends:       slices.Clone(last.Commit.Ends),
 	}
@@ -1185,6 +1188,15 @@ func (l *Ledger) commit(ctx context.Context, in CommitInput) (backupfmt.CommitSe
 	if err != nil {
 		return 0, err
 	}
+	var cutDate opt.Val[backupfmt.UnixNanos]
+	if d, hasDate := in.CutDate.Get(); hasDate {
+		if d > in.CutTime {
+			return 0, fmt.Errorf("commit %d to backup destination: cut date %d exceeds cut time %d", seq, d, in.CutTime)
+		}
+		if d < in.CutTime {
+			cutDate = opt.Some(d)
+		}
+	}
 	c := backupfmt.Commit{
 		Version:          backupfmt.CommitVersion,
 		Place:            backupfmt.Place{History: hist.Index, Seq: seq},
@@ -1192,6 +1204,8 @@ func (l *Ledger) commit(ctx context.Context, in CommitInput) (backupfmt.CommitSe
 		BootSeq:          bootSeq,
 		BootID:           bootID,
 		CutTime:          in.CutTime,
+		CutDate:          cutDate,
+		LastDated:        l.nextLastDated(),
 		Restorable:       in.Restorable,
 		LastRestorable:   l.nextLastRestorable(),
 		Ends:             in.Ends,
@@ -1222,6 +1236,17 @@ func (l *Ledger) commit(ctx context.Context, in CommitInput) (backupfmt.CommitSe
 		return 0, err
 	}
 	return seq, l.Settle(ctx)
+}
+
+func (l *Ledger) nextLastDated() opt.Val[backupfmt.Place] {
+	prev, ok := l.last.Get()
+	if !ok {
+		return opt.None[backupfmt.Place]()
+	}
+	if prev.Commit.CutDate.IsSome() {
+		return opt.Some(prev.Commit.Place)
+	}
+	return prev.Commit.LastDated
 }
 
 func (l *Ledger) nextLastRestorable() opt.Val[backupfmt.Place] {

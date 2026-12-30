@@ -261,7 +261,7 @@ func TestATakeoverOfARestoredDataDirectory(t *testing.T) {
 		t.Fatalf("restore at cut = %v, %v; want x=1", got, err)
 	}
 	// Old production server stops with exit 3 when it looks at the destination.
-	l.nextLook = instant{}
+	l.nextLook = clock.Mono{}
 	_, lerr := l.Step(t.Context())
 	assertExit3ViaHalt(t, lerr, 1, 2)
 }
@@ -315,7 +315,7 @@ func TestATakeoverOfTheRefusedServer(t *testing.T) {
 	if err := lProd2.VerifyDestinationAtBoot(t.Context()); err != nil {
 		t.Fatalf("prod boot after takeover: %v", err)
 	}
-	lCopy.nextLook = instant{}
+	lCopy.nextLook = clock.Mono{}
 	_, lerr := lCopy.Step(t.Context())
 	assertExit3ViaHalt(t, lerr, 1, 2)
 }
@@ -995,11 +995,13 @@ func TestRetentionOverRealTakeover(t *testing.T) {
 		}
 		l2.pass(t)
 		<-clock.NewTimer(clock.Real{}, 59*time.Minute).C()
+		rHost.clk.Advance(59 * time.Minute)
 		runGC(t, l2)
 		if got, err := restoredAt(t, store, tCut); err != nil || got["x"] != "1" {
 			t.Fatalf("restore at cut before 1h = %v, %v", got, err)
 		}
 		<-clock.NewTimer(clock.Real{}, time.Minute).C()
+		rHost.clk.Advance(time.Minute)
 		runGC(t, l2)
 		// Post-cut commit of history 1 must be removed; restore at cut still succeeds.
 		finalObjs := allObjects(t, store)

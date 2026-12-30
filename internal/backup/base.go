@@ -13,6 +13,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/backup/internal/ledger"
 	"github.com/osmiadb/osmia/internal/backup/objstore"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -103,7 +104,7 @@ type baseUploadState struct {
 	manifestFiles    []backupfmt.BaseFile
 	fileIdx          int
 	curFile          *activeBaseFile
-	lastProgressMono time.Time
+	lastProgressMono clock.Mono
 	heldFaultFired   bool
 	// manifest keeps the encoded payload and walFrom with its allocated key
 	// so retries after shard map epoch changes send identical bytes.
@@ -416,10 +417,10 @@ func (s *Shipper) completeBase(ctx context.Context, b *baseUploadState) error {
 	})
 	s.lastBase[b.shard] = baseRecord{
 		cut:       b.cut,
-		uploaded:  baseUploaded(now),
+		uploaded:  now.mono,
 		liveBytes: live,
 	}
-	s.nextWAL = now
+	s.nextWAL = now.mono
 	s.noteSuccess(ctx, subsysBase)
 	return s.releaseBase()
 }

@@ -455,12 +455,26 @@ type Commit struct {
 	BootSeq          CommitSeq
 	BootID           ProcessID
 	CutTime          UnixNanos
-	Restorable       bool
-	LastRestorable   opt.Val[Place]
-	Ends             []ShardEnd
-	WAL              []CommitWAL
-	Bases            CommitBases
-	Nonce            CommitNonce
+	// CutDate is the wall-clock date of CutTime when it differs from CutTime.
+	// When None, the date is CutTime.
+	CutDate opt.Val[UnixNanos]
+	// LastDated is the last commit before this one that has CutDate set.
+	LastDated      opt.Val[Place]
+	Restorable     bool
+	LastRestorable opt.Val[Place]
+	Ends           []ShardEnd
+	WAL            []CommitWAL
+	Bases          CommitBases
+	Nonce          CommitNonce
+}
+
+// Date returns the wall-clock date of c's cut: CutDate when set, and
+// otherwise CutTime.
+func (c Commit) Date() UnixNanos {
+	if d, ok := c.CutDate.Get(); ok {
+		return d
+	}
+	return c.CutTime
 }
 
 // KnownItem pairs a log item with its 1-based log index.

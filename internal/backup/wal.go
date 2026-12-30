@@ -15,6 +15,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/backup/internal/ledger"
 	"github.com/osmiadb/osmia/internal/backup/objstore"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -107,7 +108,8 @@ const inlineWALBytes = 256 << 10
 // and it takes only entries up to the cut.
 type walPass struct {
 	cut             time.Time
-	startedMono     time.Time
+	date            time.Time
+	startedMono     clock.Mono
 	shards          []ids.ShardID
 	ends            map[ids.ShardID]logentry.LSN
 	bytes           map[ids.ShardID]int64
@@ -123,11 +125,12 @@ type walPass struct {
 // startPass starts a pass up to cut when a commit is due. Without force, a
 // commit is due for a new entry, a waiting base, a retention proof commit, or
 // keepaliveInterval.
-func (s *Shipper) startPass(cut time.Time, force bool) {
+func (s *Shipper) startPass(cut, date time.Time, force bool) {
 	now := s.now()
 	made, _ := s.led.Made()
 	p := &walPass{
 		cut:             cut,
+		date:            date,
 		startedMono:     now.mono,
 		shards:          s.host.ShardIDs(),
 		ends:            maps.Clone(s.ends),
@@ -137,8 +140,7 @@ func (s *Shipper) startPass(cut time.Time, force bool) {
 		uploadedPostCut: map[ids.ShardID]int64{},
 	}
 	due := force || len(s.uploaded) > 0 || s.gc.waitsForCommit(made) ||
-		now.wall.Sub(s.written.wall) >= s.keepaliveInterval ||
-		now.mono.Sub(s.written.mono) >= s.keepaliveInterval
+		now.mono.Sub(s.written) >= s.keepaliveInterval
 	if !due && len(s.holes) == 0 {
 		if last, ok := s.led.Last().Get(); ok && !last.Commit.Restorable && cut.UTC().UnixNano() > int64(last.Commit.CutTime) {
 			st := s.led.State()
@@ -165,7 +167,7 @@ func (s *Shipper) startPass(cut time.Time, force bool) {
 	}
 	proved, hasProved := s.led.Proved()
 	if last, ok := s.led.Last().Get(); ok && last.Commit.Restorable && hasProved && proved == made {
-		s.noteComplete(now.wall)
+		s.noteComplete(now.mono)
 	}
 }
 
@@ -336,9 +338,14 @@ func (s *Shipper) commitPass(ctx context.Context, p *walPass) error {
 		}
 	}
 
-	writtenAt := instant{wall: time.Unix(0, int64(cutNanos)).UTC(), mono: p.startedMono}
+	dateNanos := backupfmt.UnixNanos(p.date.UTC().UnixNano())
+	var cutDate opt.Val[backupfmt.UnixNanos]
+	if dateNanos != cutNanos {
+		cutDate = opt.Some(dateNanos)
+	}
 	err := s.led.Commit(ctx, ledger.CommitInput{
 		CutTime:    cutNanos,
+		CutDate:    cutDate,
 		Restorable: restorable,
 		Ends:       ends,
 		WAL:        p.wal,
@@ -353,12 +360,12 @@ func (s *Shipper) commitPass(ctx context.Context, p *walPass) error {
 			s.cachedOldestTime = opt.Some(t)
 		}
 	}
-	s.written = writtenAt
+	s.written = p.startedMono
 	if err := s.adopt(ctx, adoptCommit, p.newHoleShard); err != nil {
 		return err
 	}
 	if restorable {
-		s.noteComplete(writtenAt.wall)
+		s.noteComplete(p.startedMono)
 	}
 	if defectOn(defectBackupReleasesWithoutProof) {
 		if rerr := s.releaseEnds(); rerr != nil {

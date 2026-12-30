@@ -136,6 +136,15 @@ func FuzzDecodeCommit(f *testing.F) {
 			Bases: backupfmt.BasesAt{Seq: 2},
 			Nonce: testNonce(f, 3),
 		},
+		{
+			Version: backupfmt.CommitVersion,
+			Place:   backupfmt.Place{History: 1, Seq: 4}, PreviousCommitID: opt.Some(testCommitID(f, "c3")),
+			BootSeq: 1, BootID: testProcessID(f, 1), CutTime: 10,
+			CutDate: opt.Some(backupfmt.UnixNanos(4)), LastDated: opt.Some(backupfmt.Place{History: 1, Seq: 2}),
+			Restorable: true,
+			Bases:      backupfmt.BasesAt{Seq: 2},
+			Nonce:      testNonce(f, 4),
+		},
 	} {
 		b, err := backupfmt.EncodeCommit(c)
 		if err != nil {

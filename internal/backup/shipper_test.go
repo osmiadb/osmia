@@ -50,6 +50,24 @@ func (c *fakeClock) Advance(d time.Duration) {
 	c.mu.Unlock()
 }
 
+func (c *fakeClock) SetWall(t time.Time) {
+	c.mu.Lock()
+	c.now = t.UTC()
+	c.mu.Unlock()
+}
+
+func (c *fakeClock) AdvanceWall(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+}
+
+func (c *fakeClock) AdvanceMono(d time.Duration) {
+	c.mu.Lock()
+	c.elapsed += d
+	c.mu.Unlock()
+}
+
 type fakeHeldCheckpoint struct {
 	lsn        logentry.LSN
 	leaderTime time.Time
@@ -146,6 +164,9 @@ type fakeHost struct {
 	epoch          ids.ShardMapEpoch
 	diskFull       bool
 	unshipped      int64
+	deletable      opt.Val[ids.EpochMicros]
+	stampFloor     opt.Val[ids.Stamp]
+	lastCut        time.Time
 	reclaimedBelow map[ids.ShardID]logentry.LSN
 	entries        map[ids.ShardID][]walEntry
 	heldFiles      map[ids.ShardID]map[string][]byte
@@ -230,10 +251,29 @@ func (h *fakeHost) appendEntry(shard ids.ShardID, lt time.Time, payload []byte) 
 	return lsn
 }
 
-func (h *fakeHost) CloseCut(context.Context) (time.Time, error) {
+func (h *fakeHost) CloseCut(context.Context) (cut, date time.Time, err error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.clk.Now().UTC(), nil
+	w := h.clk.Now().UTC()
+	cut = w
+	if floor, ok := h.stampFloor.Get(); ok && cut.Before(floor.Time()) {
+		cut = floor.Time()
+	}
+	if !h.lastCut.IsZero() && cut.Before(h.lastCut) {
+		cut = h.lastCut
+	}
+	h.lastCut = cut
+	return cut, w, nil
+}
+
+func (h *fakeHost) DeletableUpTo() ids.EpochMicros {
+	h.mu.Lock()
+	d := h.deletable
+	h.mu.Unlock()
+	if v, ok := d.Get(); ok {
+		return v
+	}
+	return ids.EpochMicrosOf(h.clk.Now())
 }
 
 func (h *fakeHost) ScanShardRange(ctx context.Context, shardID ids.ShardID, afterLSN, upToLSN logentry.LSN, fn func(logentry.LSN, []byte) error) error {

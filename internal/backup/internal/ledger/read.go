@@ -621,6 +621,140 @@ func (h *History) Search(ctx context.Context, t backupfmt.UnixNanos) (At, bool, 
 	}
 }
 
+// DateMatch is the sealed result of History.SearchDate.
+type DateMatch interface {
+	isDateMatch()
+}
+
+// DateBeforeOldest reports that no commit with its own cut date at or before
+// target was found and target precedes the oldest stamp of the log.
+type DateBeforeOldest struct{}
+
+// DateGap reports that the last commit read for target is not restorable.
+type DateGap struct {
+	At At
+}
+
+// DateFound reports the resolved commit, the ending stamp CutTime, and whether
+// the backward walk found a commit with its own cut date at or before target.
+type DateFound struct {
+	At            At
+	CutTime       backupfmt.UnixNanos
+	ClockWentBack bool
+}
+
+func (DateBeforeOldest) isDateMatch() {}
+func (DateGap) isDateMatch()          {}
+func (DateFound) isDateMatch()        {}
+
+func (h *History) cutLimit(at At) backupfmt.UnixNanos {
+	limit := at.Commit.Commit.CutTime
+	s := h.Segments[at.Segment]
+	if to, ok := s.ToTime.Get(); ok && at.Commit.Commit.Place.Seq == s.End && to < limit {
+		limit = to
+	}
+	return limit
+}
+
+// SearchDate maps wall-clock date target to the last moment (an entry or a
+// commit cut, in stamp order) whose date is not after target. It first locates
+// the search commit via Search, then walks backward from head along LastDated
+// to the last commit whose own CutDate is at or before target, stopping before
+// the search commit and oldestPlace. scan inspects one commit's WAL entries
+// with stamp <= maxStamp and returns the largest stamp whose entry date is
+// <= maxDate.
+func (h *History) SearchDate(
+	ctx context.Context,
+	head At,
+	oldestPlace opt.Val[backupfmt.Place],
+	oldestTime backupfmt.UnixNanos,
+	target backupfmt.UnixNanos,
+	scan func(at At, maxStamp, maxDate backupfmt.UnixNanos) (opt.Val[backupfmt.UnixNanos], error),
+) (DateMatch, error) {
+	searchAt, ok, err := h.Search(ctx, target)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("backup has no commit at or after %d", target)
+	}
+	dated, foundDated, err := h.findDated(ctx, head, searchAt.Commit.Commit.Place, oldestPlace, target)
+	if err != nil {
+		return nil, err
+	}
+	if foundDated {
+		s := h.Segments[dated.Segment]
+		if dated.Commit.Commit.Place.Seq < s.End {
+			nextCommit, err := h.read(ctx, s, dated.Commit.Commit.Place.Seq+1)
+			if err != nil {
+				return nil, err
+			}
+			nextAt := At{Segment: dated.Segment, Commit: nextCommit, Time: nextCommit.Commit.CutTime}
+			if !nextCommit.Commit.Restorable {
+				return DateGap{At: nextAt}, nil
+			}
+			matched, err := scan(nextAt, h.cutLimit(nextAt), target)
+			if err != nil {
+				return nil, err
+			}
+			if stamp, has := matched.Get(); has {
+				return DateFound{At: nextAt, CutTime: stamp, ClockWentBack: true}, nil
+			}
+		}
+		if !dated.Commit.Commit.Restorable {
+			return DateGap{At: dated}, nil
+		}
+		return DateFound{At: dated, CutTime: h.cutLimit(dated), ClockWentBack: true}, nil
+	}
+	if target < oldestTime {
+		return DateBeforeOldest{}, nil
+	}
+	if !searchAt.Commit.Commit.Restorable {
+		return DateGap{At: searchAt}, nil
+	}
+	matched, err := scan(searchAt, h.cutLimit(searchAt), target)
+	if err != nil {
+		return nil, err
+	}
+	if stamp, has := matched.Get(); has {
+		return DateFound{At: searchAt, CutTime: stamp, ClockWentBack: false}, nil
+	}
+	cutTime, err := h.OldestTime(ctx, opt.None[backupfmt.Place](), searchAt)
+	if err != nil {
+		return nil, err
+	}
+	return DateFound{At: searchAt, CutTime: cutTime, ClockWentBack: false}, nil
+}
+
+func (h *History) findDated(
+	ctx context.Context,
+	head At,
+	searchPlace backupfmt.Place,
+	oldestPlace opt.Val[backupfmt.Place],
+	target backupfmt.UnixNanos,
+) (At, bool, error) {
+	oldest, hasOldest := oldestPlace.Get()
+	cur := head
+	for {
+		place := cur.Commit.Commit.Place
+		if place.Before(searchPlace) || (hasOldest && place.Before(oldest)) {
+			return At{}, false, nil
+		}
+		if d, hasDate := cur.Commit.Commit.CutDate.Get(); hasDate && d <= target {
+			return cur, true, nil
+		}
+		prev, hasPrev := cur.Commit.Commit.LastDated.Get()
+		if !hasPrev || prev.Before(searchPlace) || (hasOldest && prev.Before(oldest)) {
+			return At{}, false, nil
+		}
+		var err error
+		cur, err = h.Find(ctx, prev)
+		if err != nil {
+			return At{}, false, err
+		}
+	}
+}
+
 // Restorable returns at, or the first restorable commit after it.
 func (h *History) Restorable(ctx context.Context, at At) (At, bool, error) {
 	for !at.Commit.Commit.Restorable {

@@ -51,6 +51,7 @@ type RestoreResult struct {
 	CutTime          backupfmt.UnixNanos
 	TMin             backupfmt.UnixNanos
 	TSafe            backupfmt.UnixNanos
+	ClockWentBack    bool
 	Shards           []ids.ShardID
 	SeedLSNs         []commitlog.SeedShard
 }
@@ -308,6 +309,7 @@ func Restore(ctx context.Context, opts RestoreOptions) (res RestoreResult, retEr
 		CutTime:          cutTime,
 		TMin:             reader.Window().TMin,
 		TSafe:            reader.Window().TSafe,
+		ClockWentBack:    reader.ClockWentBack(),
 		Shards:           finalShards,
 		SeedLSNs:         seedLSNs,
 	}, nil

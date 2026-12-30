@@ -534,7 +534,7 @@ func TestTTLChunkTxTooLargeBreaksAndAfterPKAndPeekRealError(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				sel, upd, opts, err := buildTTLPlans(tx, s.Scan, d.(*catalog.Table), "public", "d", tenant.Key{}, base, TTLChunkRequest{TableID: tid})
+				sel, upd, opts, err := buildTTLPlans(tx, s.Scan, d.(*catalog.Table), "public", "d", tenant.Key{}, base, base, TTLChunkRequest{TableID: tid})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -598,7 +598,7 @@ func TestTTLChunkTxTooLargeBreaksAndAfterPKAndPeekRealError(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		sel, upd, opts, err := buildTTLPlans(tx, s.Scan, tbl, "public", "ap", tenant.Key{}, base, TTLChunkRequest{TableID: tid, AfterPK: opt.Some(pkBytes)})
+		sel, upd, opts, err := buildTTLPlans(tx, s.Scan, tbl, "public", "ap", tenant.Key{}, base, base, TTLChunkRequest{TableID: tid, AfterPK: opt.Some(pkBytes)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1136,7 +1136,7 @@ func TestTTLChunkScanSplitMetadataAndMaxScanRows(t *testing.T) {
 		tbl := d.(*catalog.Table)
 
 		// MaxScanRows=2 stops after 2 rows with ReachedEnd=false.
-		sel, upd, opts, err := buildTTLPlans(tx, s.Scan, tbl, "public", "sc", tenant.Key{}, base, TTLChunkRequest{TableID: tid, MaxScanRows: opt.Some(2)})
+		sel, upd, opts, err := buildTTLPlans(tx, s.Scan, tbl, "public", "sc", tenant.Key{}, base, base, TTLChunkRequest{TableID: tid, MaxScanRows: opt.Some(2)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1160,7 +1160,7 @@ func TestTTLChunkScanSplitMetadataAndMaxScanRows(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		estSel, estUpd, estOpts, err := buildTTLPlans(txEst2, sEst2.Scan, estDesc.(*catalog.Table), "public", "est", tenant.Key{}, base, TTLChunkRequest{TableID: estID})
+		estSel, estUpd, estOpts, err := buildTTLPlans(txEst2, sEst2.Scan, estDesc.(*catalog.Table), "public", "est", tenant.Key{}, base, base, TTLChunkRequest{TableID: estID})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1185,7 +1185,7 @@ func TestTTLChunkScanSplitMetadataAndMaxScanRows(t *testing.T) {
 				t.Fatal(err)
 			}
 			tx2 := l.newTxWithShared(s2, nil, newRequest(t.Context(), tenant.Key{}))
-			sel2, upd2, opts2, err := buildTTLPlans(tx2, s2.Scan, tbl, "public", "sc", tenant.Key{}, base, TTLChunkRequest{TableID: tid})
+			sel2, upd2, opts2, err := buildTTLPlans(tx2, s2.Scan, tbl, "public", "sc", tenant.Key{}, base, base, TTLChunkRequest{TableID: tid})
 			if err != nil {
 				_ = tx2.Close()
 				t.Fatal(err)
@@ -1342,7 +1342,7 @@ func TestTTLChunkFirstRowPhase2SplitErrReportsFailedPK(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		sel, upd, opts, err := buildTTLPlans(tx, s.Scan, d.(*catalog.Table), "public", "p2d", tenant.Key{}, base, TTLChunkRequest{TableID: tid})
+		sel, upd, opts, err := buildTTLPlans(tx, s.Scan, d.(*catalog.Table), "public", "p2d", tenant.Key{}, base, base, TTLChunkRequest{TableID: tid})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1375,7 +1375,7 @@ func TestTTLChunkFirstRowPhase2SplitErrReportsFailedPK(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		sel, upd, opts, err := buildTTLPlans(tx, s.Scan, d.(*catalog.Table), "public", "p2u", tenant.Key{}, base, TTLChunkRequest{TableID: tid})
+		sel, upd, opts, err := buildTTLPlans(tx, s.Scan, d.(*catalog.Table), "public", "p2u", tenant.Key{}, base, base, TTLChunkRequest{TableID: tid})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1408,7 +1408,7 @@ func TestTTLChunkFirstRowPhase2SplitErrReportsFailedPK(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		sel, upd, opts, err := buildTTLPlans(tx, s.Scan, d.(*catalog.Table), "public", "p2c", tenant.Key{}, base, TTLChunkRequest{TableID: tid, MaxScanRows: opt.Some(1)})
+		sel, upd, opts, err := buildTTLPlans(tx, s.Scan, d.(*catalog.Table), "public", "p2c", tenant.Key{}, base, base, TTLChunkRequest{TableID: tid, MaxScanRows: opt.Some(1)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1618,7 +1618,7 @@ func TestTTLChunkPhase1BudgetsAndScanErrors(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		sel, upd, opts, err := buildTTLPlans(tx, s.Scan, d.(*catalog.Table), "public", "ma", tenant.Key{}, base, TTLChunkRequest{TableID: tid})
+		sel, upd, opts, err := buildTTLPlans(tx, s.Scan, d.(*catalog.Table), "public", "ma", tenant.Key{}, base, base, TTLChunkRequest{TableID: tid})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1655,7 +1655,7 @@ func TestTTLChunkPhase1BudgetsAndScanErrors(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		sel, upd, opts, err := buildTTLPlans(tx, s.Scan, d.(*catalog.Table), "public", "rs", tenant.Key{}, base, TTLChunkRequest{TableID: tid})
+		sel, upd, opts, err := buildTTLPlans(tx, s.Scan, d.(*catalog.Table), "public", "rs", tenant.Key{}, base, base, TTLChunkRequest{TableID: tid})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1709,7 +1709,7 @@ func TestTTLChunkPhase1BudgetsAndScanErrors(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		sel, upd, opts, err := buildTTLPlans(tx, s.Scan, d.(*catalog.Table), "public", "rb2", tenant.Key{}, base, TTLChunkRequest{TableID: tid})
+		sel, upd, opts, err := buildTTLPlans(tx, s.Scan, d.(*catalog.Table), "public", "rb2", tenant.Key{}, base, base, TTLChunkRequest{TableID: tid})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1761,7 +1761,7 @@ func TestTTLChunkPhase1BudgetsAndScanErrors(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		sel, upd, opts, err := buildTTLPlans(tx, s.Scan, tbl, "public", "opb", tenant.Key{}, base, TTLChunkRequest{TableID: tid, OnlyPKs: pks, MaxScanRows: opt.Some(1)})
+		sel, upd, opts, err := buildTTLPlans(tx, s.Scan, tbl, "public", "opb", tenant.Key{}, base, base, TTLChunkRequest{TableID: tid, OnlyPKs: pks, MaxScanRows: opt.Some(1)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1796,7 +1796,7 @@ func TestTTLChunkPhase1BudgetsAndScanErrors(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		sel, upd, opts, err := buildTTLPlans(tx, s.Scan, d.(*catalog.Table), "public", "p2r", tenant.Key{}, base, TTLChunkRequest{TableID: tid})
+		sel, upd, opts, err := buildTTLPlans(tx, s.Scan, d.(*catalog.Table), "public", "p2r", tenant.Key{}, base, base, TTLChunkRequest{TableID: tid})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1853,7 +1853,7 @@ func TestTTLChunkPhase1BudgetsAndScanErrors(t *testing.T) {
 		}); err == nil || pk1 == nil {
 			t.Fatalf("expected pk1, err=%v", err)
 		}
-		sel, upd, opts, err := buildTTLPlans(tx, s.Scan, tbl, "public", "ixs", tenant.Key{}, base, TTLChunkRequest{TableID: tid})
+		sel, upd, opts, err := buildTTLPlans(tx, s.Scan, tbl, "public", "ixs", tenant.Key{}, base, base, TTLChunkRequest{TableID: tid})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1938,7 +1938,7 @@ func TestTTLChunkPhase1BudgetsAndScanErrors(t *testing.T) {
 		}); err == nil || pk2 == nil {
 			t.Fatalf("expected pk2, err=%v", err)
 		}
-		sel, upd, opts, err := buildTTLPlans(tx, s.Scan, tbl, "public", "dlp", tenant.Key{}, base, TTLChunkRequest{TableID: tid})
+		sel, upd, opts, err := buildTTLPlans(tx, s.Scan, tbl, "public", "dlp", tenant.Key{}, base, base, TTLChunkRequest{TableID: tid})
 		if err != nil {
 			t.Fatal(err)
 		}

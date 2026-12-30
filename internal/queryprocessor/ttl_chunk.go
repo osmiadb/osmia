@@ -434,7 +434,7 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 		}
 	}
 
-	selPlan, updPlan, opts, err := buildTTLPlans(tx, s.Scan, tbl, schemaName, tableName, tn, cutoff, req)
+	selPlan, updPlan, opts, err := buildTTLPlans(tx, s.Scan, tbl, schemaName, tableName, tn, s.Taken().Truncate(time.Microsecond), cutoff, req)
 	if err != nil {
 		return classifyTTLChunkErr(err)
 	}
@@ -636,11 +636,11 @@ func buildTTLPlans(
 	tbl *catalog.Table,
 	schemaName, tableName string,
 	tn tenant.Key,
-	leaderNow time.Time,
+	now, cutoff time.Time,
 	req TTLChunkRequest,
 ) (*plan.Select, *plan.Update, exec.TTLChunkOptions, error) {
 	fullTable := quoteSQLIdent(schemaName) + "." + quoteSQLIdent(tableName)
-	nowLit := formatTTLTimestampLiteral(leaderNow)
+	cutoffLit := formatTTLTimestampLiteral(cutoff)
 	var (
 		selectExprs []string
 		whereTerms  []string
@@ -653,7 +653,7 @@ func buildTTLPlans(
 		hasRowTTL = true
 		rowExprIdx = len(selectExprs)
 		selectExprs = append(selectExprs, "("+spec.Expr.SQL+")")
-		whereTerms = append(whereTerms, "("+spec.Expr.SQL+") <= "+nowLit)
+		whereTerms = append(whereTerms, "("+spec.Expr.SQL+") <= "+cutoffLit)
 	}
 	for pos, col := range tbl.Columns {
 		if col.Stage != catalog.StagePublic {
@@ -666,7 +666,7 @@ func buildTTLPlans(
 		exprIdx := len(selectExprs)
 		setIdx := len(setClauses)
 		selectExprs = append(selectExprs, "("+spec.Expr.SQL+")")
-		whereTerms = append(whereTerms, "("+spec.Expr.SQL+") <= "+nowLit)
+		whereTerms = append(whereTerms, "("+spec.Expr.SQL+") <= "+cutoffLit)
 		setClauses = append(setClauses, quoteSQLIdent(col.Name)+" = "+spec.SetExpr.SQL)
 		colTargets = append(colTargets, exec.TTLColumnTarget{
 			Pos:     catalog.ColPos(pos),
@@ -736,7 +736,8 @@ func buildTTLPlans(
 		HasRowTTL:            hasRowTTL,
 		RowExprIdx:           rowExprIdx,
 		ColTTLs:              colTargets,
-		LeaderNow:            leaderNow,
+		Now:                  now,
+		Cutoff:               cutoff,
 		MaxReadBytes:         exec.TTLChunkDefaultReadBytes,
 		MaxWriteBytes:        exec.TTLChunkDefaultWriteBytes,
 		MaxScanRows:          req.MaxScanRows,
@@ -761,8 +762,8 @@ func mergeTTLOptTime(a, b opt.Val[time.Time]) opt.Val[time.Time] {
 	return a
 }
 
-func (c *JobCoordinator) mergeTTLPeekAfterCommit(ctx context.Context, p *Processor, tableID ids.ObjectID, tn tenant.Key, leaderNow time.Time, cur opt.Val[time.Time]) (opt.Val[time.Time], TTLChunkOutcome, error) {
-	peek, perr := c.peekTTLFutureAfterCommit(ctx, p, tableID, tn, leaderNow)
+func (c *JobCoordinator) mergeTTLPeekAfterCommit(ctx context.Context, p *Processor, tableID ids.ObjectID, tn tenant.Key, cutoff time.Time, cur opt.Val[time.Time]) (opt.Val[time.Time], TTLChunkOutcome, error) {
+	peek, perr := c.peekTTLFutureAfterCommit(ctx, p, tableID, tn, cutoff)
 	if perr != nil {
 		out, coutErr := classifyTTLChunkErr(perr)
 		if coutErr != nil {
@@ -773,7 +774,7 @@ func (c *JobCoordinator) mergeTTLPeekAfterCommit(ctx context.Context, p *Process
 	return mergeTTLOptTime(cur, peek), nil, nil
 }
 
-func (c *JobCoordinator) peekTTLFutureAfterCommit(ctx context.Context, p *Processor, tableID ids.ObjectID, tn tenant.Key, leaderNow time.Time) (res opt.Val[time.Time], retErr error) {
+func (c *JobCoordinator) peekTTLFutureAfterCommit(ctx context.Context, p *Processor, tableID ids.ObjectID, tn tenant.Key, cutoff time.Time) (res opt.Val[time.Time], retErr error) {
 	s, err := p.sharedRefs.TenantSnapshot(ctx, tn, 0)
 	if err != nil {
 		return opt.None[time.Time](), err
@@ -808,7 +809,7 @@ func (c *JobCoordinator) peekTTLFutureAfterCommit(ctx context.Context, p *Proces
 		return opt.None[time.Time](), err
 	}
 	schemaName, tableName := catalog.SplitName(fullName)
-	return peekTTLFutureDeadline(tx, tx.Account().Statement(), tbl, schemaName, tableName, tn, leaderNow, p.lead)
+	return peekTTLFutureDeadline(tx, tx.Account().Statement(), tbl, schemaName, tableName, tn, cutoff, p.lead)
 }
 
 func peekTTLFutureDeadline(
@@ -817,11 +818,11 @@ func peekTTLFutureDeadline(
 	tbl *catalog.Table,
 	schemaName, tableName string,
 	tn tenant.Key,
-	leaderNow time.Time,
+	cutoff time.Time,
 	lead exec.Leader,
 ) (opt.Val[time.Time], error) {
 	fullTable := quoteSQLIdent(schemaName) + "." + quoteSQLIdent(tableName)
-	nowLit := formatTTLTimestampLiteral(leaderNow)
+	cutoffLit := formatTTLTimestampLiteral(cutoff)
 	cat := bind.Catalog{Uses: tx.Catalog(), Reads: tx.Catalog(), Snapshot: tx.Catalog()}
 	bReq := bind.Request{Scope: bind.ScopeOf(tn)}
 	var exprs []string
@@ -837,7 +838,7 @@ func peekTTLFutureDeadline(
 	}
 	var best opt.Val[time.Time]
 	for _, e := range exprs {
-		sql := "SELECT (" + e + ") FROM " + fullTable + " WHERE (" + e + ") > " + nowLit + " ORDER BY (" + e + ") LIMIT 1"
+		sql := "SELECT (" + e + ") FROM " + fullTable + " WHERE (" + e + ") > " + cutoffLit + " ORDER BY (" + e + ") LIMIT 1"
 		parsed, perr := syntax.Parse(sql)
 		if perr != nil {
 			return opt.None[time.Time](), perr
@@ -850,7 +851,7 @@ func peekTTLFutureDeadline(
 		if !isSel {
 			return opt.None[time.Time](), dberr.Internal(errors.New("TTL deadline peek did not produce *plan.Select"))
 		}
-		dOpt, derr := exec.EvalTTLFutureDeadline(tx, acct, sp, nil, lead, leaderNow)
+		dOpt, derr := exec.EvalTTLFutureDeadline(tx, acct, sp, nil, lead, cutoff)
 		if derr != nil {
 			if _, ok := exec.TTLSkipReasonOf(derr); !ok {
 				return opt.None[time.Time](), derr
@@ -870,7 +871,7 @@ func peekTTLFutureDeadline(
 			if !isScanSel {
 				return opt.None[time.Time](), dberr.Internal(errors.New("TTL deadline scan did not produce *plan.Select"))
 			}
-			dOpt, derr = exec.EvalTTLFutureDeadlineScan(tx, acct, scanPlan, nil, lead, leaderNow)
+			dOpt, derr = exec.EvalTTLFutureDeadlineScan(tx, acct, scanPlan, nil, lead, cutoff)
 			if derr != nil {
 				return opt.None[time.Time](), derr
 			}

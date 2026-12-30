@@ -92,6 +92,66 @@ func TestRunnerWaitsOnWaitForWhenDBehindWWithoutSpin(t *testing.T) {
 	})
 }
 
+// A write that commits a sooner deadline while a chunk runs wakes the Shard,
+// and the pass that the chunk ends does not hide that wake behind the later
+// deadline that the chunk saw.
+func TestRunnerDataWakeDuringAChunkIsNotHiddenByTheDeadlineOfThePass(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		base := ids.EpochMicrosOf(v.Now()).Time()
+		soon, late := base.Add(time.Minute), base.Add(time.Hour)
+		ex := backgroundtest.New(t, v)
+		r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("unexpected stop: %v", err) })
+		defer func() { _ = r.Close() }()
+		written, deleted := false, false
+		r.Start(Config{
+			Now:                     v.Now,
+			WaitFor:                 func(d ids.EpochMicros) time.Duration { return max(0, d.Time().Sub(v.Now())) },
+			ShardLeading:            func(ids.ShardID) bool { return true },
+			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+			IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+			IsDiskFull:              func() bool { return false },
+			ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
+				return []queryprocessor.TTLTableTarget{makeTestTable(79, "written_mid_pass", false)}, nil
+			},
+			ListTTLTableTenants: func(context.Context, ids.ShardID, ids.ObjectID, ids.TenantTypeID) ([]keyspace.Tenant, error) {
+				return nil, nil
+			},
+			IsTTLTenantFenced: func(context.Context, ids.ShardID, keyspace.Tenant) (bool, error) { return false, nil },
+			ExecuteTTLChunk: func(context.Context, ids.ShardID, queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
+				next := late
+				switch {
+				case !written:
+					// The chunk does not see the row that commits now.
+					written = true
+					r.WakeShard(shardmap.GlobalID, false)
+				case v.Now().Before(soon):
+					next = soon
+				default:
+					deleted = true
+				}
+				return queryprocessor.TTLChunkCommitted{
+					DeletableUpTo:      v.Now(),
+					NextFutureDeadline: opt.Some(next),
+					ReachedEnd:         true,
+				}, nil
+			},
+			ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
+			ReportError:      func(_ context.Context, _ ids.ShardID, _ ids.ObjectID, err error) { t.Errorf("err: %v", err) },
+		})
+		ex.RunUntilQuiet()
+		for _, d := range []time.Duration{dataWakeCoalesceInterval, soon.Sub(base)} {
+			if _, err := v.Advance(d); err != nil {
+				t.Fatal(err)
+			}
+			ex.RunUntilQuiet()
+		}
+		if !deleted {
+			t.Fatal("the row of the sooner deadline is not deleted after that deadline")
+		}
+	})
+}
+
 func TestRunnerIdleFarDeadlineZeroChunks(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		v := clock.NewVirtual(clock.Real{})

@@ -48,10 +48,14 @@ type TTLColumnTarget struct {
 
 // TTLChunkOptions configures one table TTL chunk execution inside a transaction.
 type TTLChunkOptions struct {
-	HasRowTTL            bool
-	RowExprIdx           int
-	ColTTLs              []TTLColumnTarget
-	LeaderNow            time.Time
+	HasRowTTL  bool
+	RowExprIdx int
+	ColTTLs    []TTLColumnTarget
+	// Now is NOW() of the transaction of the chunk, which the writes of the
+	// chunk read, such as the defaults of the events of ON DELETE.
+	Now time.Time
+	// Cutoff is the latest TTL deadline that the chunk acts on.
+	Cutoff               time.Time
 	MaxReadBytes         int64
 	MaxWriteBytes        int64
 	MaxScanRows          opt.Val[int]
@@ -296,7 +300,7 @@ func ExecuteTTLChunk(
 	if opts.MaxWriteBytes <= 0 {
 		opts.MaxWriteBytes = TTLChunkDefaultWriteBytes
 	}
-	leaderNow := opts.LeaderNow.Truncate(time.Microsecond)
+	cutoff := opts.Cutoff.Truncate(time.Microsecond)
 	scanNode, ttlExprs, err := extractTTLSelectParts(sel)
 	if err != nil {
 		return TTLChunkResult{}, err
@@ -307,7 +311,7 @@ func ExecuteTTLChunk(
 			retErr = errors.Join(retErr, cerr)
 		}
 	}()
-	env.Now = leaderNow
+	env.Now = opts.Now.Truncate(time.Microsecond)
 	writeRef := scanNode.Table.TableRef
 	if upd != nil {
 		useTables(tx, upd)
@@ -414,7 +418,7 @@ func ExecuteTTLChunk(
 				return nil
 			}
 			d := time.UnixMicro(v.AsTimestamp().Micros()).UTC()
-			if d.After(leaderNow) {
+			if d.After(cutoff) {
 				cand.nextFuture = minTimeOpt(cand.nextFuture, d)
 				if !opts.ExpireBeforeDeadline {
 					return nil
@@ -584,7 +588,7 @@ func ExecuteTTLChunk(
 						return nil
 					}
 					d := time.UnixMicro(v.AsTimestamp().Micros()).UTC()
-					if d.After(leaderNow) {
+					if d.After(cutoff) {
 						nextFuture = minTimeOpt(nextFuture, d)
 					}
 					return nil
@@ -942,15 +946,15 @@ func ExecuteTTLChunk(
 }
 
 // EvalTTLFutureDeadline evaluates the earliest non-NULL TTL deadline strictly
-// after leaderNow returned by sel (planned with ORDER BY ... LIMIT 1) on tx.
-func EvalTTLFutureDeadline(tx Txn, acct *account.Statement, sel *plan.Select, selParams *bind.ParamValues, lead Leader, leaderNow time.Time) (res opt.Val[time.Time], retErr error) {
+// after cutoff returned by sel (planned with ORDER BY ... LIMIT 1) on tx.
+func EvalTTLFutureDeadline(tx Txn, acct *account.Statement, sel *plan.Select, selParams *bind.ParamValues, lead Leader, cutoff time.Time) (res opt.Val[time.Time], retErr error) {
 	r, env := newRun(Transactional(tx), tx, acct, sel, selParams, lead)
 	defer func() {
 		if cerr := r.cursors.close(); cerr != nil {
 			retErr = errors.Join(retErr, cerr)
 		}
 	}()
-	env.Now = leaderNow.Truncate(time.Microsecond)
+	cutoff = cutoff.Truncate(time.Microsecond)
 	out := collected{acct: acct, rows: [][]types.Value{}}
 	if _, err := r.selectRows(sel, env, &out); err != nil {
 		return opt.None[time.Time](), err
@@ -962,7 +966,7 @@ func EvalTTLFutureDeadline(tx Txn, acct *account.Statement, sel *plan.Select, se
 				continue
 			}
 			d := time.UnixMicro(v.AsTimestamp().Micros()).UTC()
-			if d.After(env.Now) {
+			if d.After(cutoff) {
 				best = minTimeOpt(best, d)
 			}
 		}
@@ -972,8 +976,8 @@ func EvalTTLFutureDeadline(tx Txn, acct *account.Statement, sel *plan.Select, se
 
 // EvalTTLFutureDeadlineScan scans sel row by row, skips rows whose TTL
 // expression fails with a skippable TTL reason, returns non-skippable errors,
-// and reports the earliest non-NULL deadline strictly after leaderNow.
-func EvalTTLFutureDeadlineScan(tx Txn, acct *account.Statement, sel *plan.Select, selParams *bind.ParamValues, lead Leader, leaderNow time.Time) (res opt.Val[time.Time], retErr error) {
+// and reports the earliest non-NULL deadline strictly after cutoff.
+func EvalTTLFutureDeadlineScan(tx Txn, acct *account.Statement, sel *plan.Select, selParams *bind.ParamValues, lead Leader, cutoff time.Time) (res opt.Val[time.Time], retErr error) {
 	scanNode, ttlExprs, err := extractTTLSelectParts(sel)
 	if err != nil {
 		return opt.None[time.Time](), err
@@ -984,7 +988,7 @@ func EvalTTLFutureDeadlineScan(tx Txn, acct *account.Statement, sel *plan.Select
 			retErr = errors.Join(retErr, cerr)
 		}
 	}()
-	env.Now = leaderNow.Truncate(time.Microsecond)
+	cutoff = cutoff.Truncate(time.Microsecond)
 	var best opt.Val[time.Time]
 	err = r.scanner.scan(scanNode, env, nil, func(row codec.Row, _ int) (bool, error) {
 		for _, expr := range ttlExprs {
@@ -999,7 +1003,7 @@ func EvalTTLFutureDeadlineScan(tx Txn, acct *account.Statement, sel *plan.Select
 				continue
 			}
 			d := time.UnixMicro(v.AsTimestamp().Micros()).UTC()
-			if d.After(env.Now) {
+			if d.After(cutoff) {
 				best = minTimeOpt(best, d)
 			}
 		}

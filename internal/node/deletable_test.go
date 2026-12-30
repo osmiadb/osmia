@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -266,7 +267,8 @@ func TestNodeDeletableEndToEndClockAheadAndCorrection(t *testing.T) {
 		if deadLetters(t, n, uint64(consumerID)) != 1 {
 			t.Fatal("setup: expected 1 dead letter")
 		}
-		if keysOf(t, n, consumerkey.CompletedEventGroupSpan(consumerID)) == 0 {
+		completed := keyNamesOf(t, n, consumerkey.CompletedEventGroupSpan(consumerID))
+		if len(completed) == 0 {
 			t.Fatal("setup: expected completed event")
 		}
 
@@ -307,11 +309,19 @@ func TestNodeDeletableEndToEndClockAheadAndCorrection(t *testing.T) {
 
 		// (a) W jumps +20 days for 30 minutes (set, advance), then back.
 		sc.setOffset(20 * 24 * time.Hour)
-		for range 30 {
+		for minute := range 30 {
 			if _, err := v.Advance(time.Minute); err != nil {
 				t.Fatal(err)
 			}
 			ex.RunUntilQuiet()
+			if minute == 10 {
+				// Writes and wakes make each age decision run while W is ahead:
+				// the delivery of the second event, which ends in the DLQ when
+				// its ack_wait ends, and the retention of the finished jobs.
+				n.jobs.WakeRetention(shardmap.MetaID)
+				emitCanaryEvent(t, n.global, streamID, *sDef, "", 1, []byte("ahead"))
+				deliverOn(t, n, n.global, streamID, uint64(consumerID), 1)
+			}
 		}
 		sc.setOffset(0)
 		n.tableTTL.WakeAll()
@@ -326,14 +336,20 @@ func TestNodeDeletableEndToEndClockAheadAndCorrection(t *testing.T) {
 		if !slices.Equal(rows, []int64{1, 2}) {
 			t.Fatalf("after +20d/30m and correction: ttl_items = %v, want [1 2]", rows)
 		}
-		if got := streamVisibleCount(t, n.global, streamID); got != 1 {
-			t.Fatalf("after +20d/30m and correction: stream visible count = %d, want 1", got)
+		if got := streamVisibleCount(t, n.global, streamID); got != 2 {
+			t.Fatalf("after +20d/30m and correction: stream visible count = %d, want 2", got)
 		}
-		if got := deadLetters(t, n, uint64(consumerID)); got != 1 {
-			t.Fatalf("after +20d/30m and correction: DLQ count = %d, want 1", got)
+		if got := deadLetters(t, n, uint64(consumerID)); got != 2 {
+			t.Fatalf("after +20d/30m and correction: DLQ count = %d, want 2", got)
 		}
-		if got := keysOf(t, n, consumerkey.CompletedEventGroupSpan(consumerID)); got == 0 {
-			t.Fatal("after +20d/30m and correction: completed event disappeared")
+		kept := keyNamesOf(t, n, consumerkey.CompletedEventGroupSpan(consumerID))
+		for _, key := range completed {
+			if !slices.Contains(kept, key) {
+				t.Fatalf("after +20d/30m and correction: completed event key %q disappeared", key)
+			}
+		}
+		if len(kept) <= len(completed) {
+			t.Fatalf("after +20d/30m and correction: completed event keys = %d, want those of the second event beside the %d of the first", len(kept), len(completed))
 		}
 		snap1, err := jc.ReadShardJobSnapshot(t.Context(), shardmap.MetaID)
 		if err != nil {
@@ -509,5 +525,19 @@ func lookupObjectID(t *testing.T, sh *shardUnit, kind catalog.ObjectKind, name s
 			return 0, fmt.Errorf("object %s (kind %v) not found", name, kind)
 		}
 		return target.ID, nil
+	})
+}
+
+// keyNamesOf returns the keys of the Global Shard in span.
+func keyNamesOf(t *testing.T, n *Node, span keyspace.Span) []string {
+	t.Helper()
+	waitTestShardApplied(t, n.global, n.global.log.CommittedLSN())
+	return readState(t, n.global, func(v *statemachine.View) ([]string, error) {
+		var keys []string
+		err := v.Scan(span.Start, span.End, func(key, _ []byte) error {
+			keys = append(keys, string(key))
+			return nil
+		})
+		return keys, err
 	})
 }

@@ -445,7 +445,7 @@ func TestTTLBlockedTargetsAndDMLChunkHookEmitBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	twDef := twDesc.(*catalog.Table)
-	selPlan, updPlan, ttlOpts, err := buildTTLPlans(txTTL, sTTL.Scan, twDef, "public", "tw_ttl", tenant.Key{}, txTTL.Time(), TTLChunkRequest{TableID: twDef.ID})
+	selPlan, updPlan, ttlOpts, err := buildTTLPlans(txTTL, sTTL.Scan, twDef, "public", "tw_ttl", tenant.Key{}, txTTL.Time(), txTTL.Time(), TTLChunkRequest{TableID: twDef.ID})
 	if err != nil {
 		t.Fatalf("buildTTLPlans: %v", err)
 	}

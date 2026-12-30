@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"errors"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/check"
@@ -388,5 +390,39 @@ func TestTheServerAnsweredEveryRequestOfALifeOnlyWhenNoOutcomeIsUnknown(t *testi
 	}
 	if !answered(h, 1) {
 		t.Error("a request of another life without an end counts for the life")
+	}
+}
+
+// A jump of the clock of a server back records its life in
+// WallClockBackLives before the server moves its clock, so that a life that
+// ends before the reply of the server is recorded too. A jump forward records
+// no life.
+func TestAJumpOfTheClockBackRecordsItsLifeBeforeTheClockMoves(t *testing.T) {
+	for _, tc := range []struct {
+		by   time.Duration
+		want map[int]bool
+	}{
+		{by: -time.Hour, want: map[int]bool{3: true}},
+		{by: time.Hour, want: nil},
+	} {
+		lives := &serverLives{}
+		var atSet map[int]bool
+		sets := 0
+		c := &serverClock{
+			jumps: []workload.ClockJump{{At: 0, By: tc.by}},
+			setClock: func(at time.Time) (controlResponse, error) {
+				sets++
+				atSet = maps.Clone(lives.wallClockBackLives)
+				return controlResponse{Now: at.UTC().Format(time.RFC3339Nano)}, nil
+			},
+			onBack: func() { lives.recordWallClockBack(3) },
+		}
+		c.at(1)
+		if c.err != nil || sets != 1 {
+			t.Fatalf("jump by %s: %d sets of the clock, %v, want 1", tc.by, sets, c.err)
+		}
+		if !maps.Equal(atSet, tc.want) || !maps.Equal(lives.wallClockBackLives, tc.want) {
+			t.Errorf("jump by %s: the lives with a step back = %v when the clock moved and %v after, want %v", tc.by, atSet, lives.wallClockBackLives, tc.want)
+		}
 	}
 }

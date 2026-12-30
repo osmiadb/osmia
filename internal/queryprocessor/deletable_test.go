@@ -2,6 +2,7 @@ package queryprocessor
 
 import (
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -117,5 +118,42 @@ func TestProcessorStartRequiresDeletableUpTo(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("queryprocessor.Start with nil DeletableUpTo returned nil error")
+	}
+}
+
+// The writes of a TTL chunk read the current date, as a DELETE of a user
+// does, and not the time that bounds the deadlines.
+func TestTTLDeleteHookDefaultNowIsTheCurrentDate(t *testing.T) {
+	clk := clock.NewVirtual(clock.Real{})
+	base := ids.EpochMicrosOf(clk.Now()).Time()
+	cutoff := ids.EpochMicrosOf(base)
+
+	l := newEnv(t, true).start(t, clk)
+	l.deletableUpTo = func() ids.EpochMicros { return cutoff }
+
+	batch(t, l, step("CREATE STREAM hook_s (id INT64, at TIMESTAMP DEFAULT NOW())"),
+		step("CREATE TABLE hook_src (id INT64, exp TIMESTAMP, PRIMARY KEY (id), ON DELETE EMIT INTO hook_s (id) VALUES (id)) SET ttl = exp"))
+	batch(t, l, step(fmt.Sprintf("INSERT INTO hook_src (id, exp) VALUES (1, %s), (2, %s)",
+		ttlTS(base.Add(24*time.Hour)), ttlTS(base.Add(100*24*time.Hour)))))
+
+	w := base.Add(40 * 24 * time.Hour)
+	if _, err := clk.Advance(w.Sub(base)); err != nil {
+		t.Fatal(err)
+	}
+	cutoff = ids.EpochMicrosOf(base.Add(10 * 24 * time.Hour))
+
+	batch(t, l, step("DELETE FROM hook_src WHERE id = 2"))
+	out, err := NewJobCoordinator(l).ExecuteTTLChunk(t.Context(), shardmap.GlobalID, TTLChunkRequest{TableID: tableIDOf(t, l, "hook_src")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, ok := out.(TTLChunkCommitted); !ok || c.DeletedRows != 1 {
+		t.Fatalf("ExecuteTTLChunk outcome = %#v, want one deleted row", out)
+	}
+
+	atW := querySingleInt64s(t, l, "SELECT id FROM hook_s WHERE at >= "+ttlTS(w)+" AND at < "+ttlTS(w.Add(24*time.Hour))+" ORDER BY id")
+	all := querySingleInt64s(t, l, "SELECT id FROM hook_s ORDER BY id")
+	if !slices.Equal(all, []int64{1, 2}) || !slices.Equal(atW, all) {
+		t.Fatalf("hook events = %v, of which %v have DEFAULT NOW() at the current date %v; want both of [1 2]", all, atW, w)
 	}
 }

@@ -54,6 +54,10 @@ func TestSettleDueErrorBranches(t *testing.T) {
 			queryErr: remoteReasonErr(t, connect.CodeResourceExhausted, reasons.ServerBusy.Reason()),
 		},
 		{
+			name:     "SNAPSHOT_EXPIRED keeps delivery and returns nil",
+			queryErr: remoteReasonErr(t, connect.CodeAborted, reasons.SnapshotExpired.Reason()),
+		},
+		{
 			name:     "other remote reason returns error",
 			queryErr: otherErr,
 			wantErr:  true,

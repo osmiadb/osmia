@@ -39,7 +39,7 @@ func (cw *consumerWorker) settleDue(ctx context.Context) error {
 				if rerr != nil {
 					return fmt.Errorf("worker %d: check delivery expiry: %w", cw.w, rerr)
 				}
-				if reason == reasons.LeaderUnavailable.Reason() || reason == reasons.ServerBusy.Reason() {
+				if reason == reasons.LeaderUnavailable.Reason() || reason == reasons.ServerBusy.Reason() || reason == reasons.SnapshotExpired.Reason() {
 					i++
 					continue
 				}

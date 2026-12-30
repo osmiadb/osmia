@@ -212,17 +212,25 @@ type ClockMove struct {
 	WallAfter    opt.Val[time.Time]
 }
 
+// LifeEndLSNs records the highest committed LSN per shard observed at the end
+// of a life.
+type LifeEndLSNs struct {
+	ByShard map[ids.ShardID]logentry.LSN
+}
+
 // LifeClock holds the harness-observed clock timeline of one life.
 type LifeClock struct {
 	Life              int
 	WallStart         time.Time
 	WallEnd           time.Time
 	MonoElapsed       time.Duration
-	PrevKilled        bool
 	UptimeFilePresent bool
 	ClockPattern      bool
-	EndLSN            map[ids.ShardID]logentry.LSN
-	Moves             []ClockMove
+	// EndLSN is set when the life's WAL was scanned at shutdown and None when
+	// scanning was skipped (for example, flip or want-stop lives, or a server
+	// that exited before serving).
+	EndLSN opt.Val[LifeEndLSNs]
+	Moves  []ClockMove
 }
 
 // BootPinned reports whether lc booted directly on a pinned ClockSet move
@@ -295,6 +303,20 @@ const CommittedReturning = "_seq, _emitted_at, _visible_at, _receipt"
 // VisibleLimit is the longest time from NOW() at which VISIBLE AT and
 // VISIBLE AFTER make an event visible.
 const VisibleLimit = 365 * 24 * time.Hour
+
+// Clock fault pattern jump bounds shared by serverClockPattern, limitProbes,
+// and probeExtend so client-clock probes keep clear margins across every
+// injected wall-clock step.
+const (
+	ClockPatternMinForwardDays = 2
+	ClockPatternMaxForwardDays = 7
+	ClockPatternMaxForward     = ClockPatternMaxForwardDays * 24 * time.Hour
+	ClockPatternMaxBackward    = time.Hour
+	// ClockPatternMargin exceeds ClockPatternMaxForward and
+	// ClockPatternMaxBackward with headroom for clock advances, consumerJump,
+	// and real elapsed test time.
+	ClockPatternMargin = 30 * 24 * time.Hour
+)
 
 // KindSchedule is the kind of the target of Control of a Schedule.
 const KindSchedule = "SCHEDULE"

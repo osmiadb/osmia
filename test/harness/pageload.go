@@ -45,7 +45,9 @@ type sqlCLIPageTarget struct {
 
 // pickSQLCLIPageTarget chooses a populated table from the finalReads of life
 // in h: preferring a tenant table or shared data table with >= 3 rows, and
-// falling back to markerTable (which is never truncated or dropped).
+// falling back to markerTable (which is never truncated or dropped). It
+// ignores any read invalidated by a later non-failed, non-rollback write to
+// the same table in life.
 func pickSQLCLIPageTarget(seed Seed, plan workload.TxLoad, h []history.Event, life int) (sqlCLIPageTarget, bool) {
 	ops, err := history.Ops(h)
 	if err != nil {
@@ -53,7 +55,13 @@ func pickSQLCLIPageTarget(seed Seed, plan workload.TxLoad, h []history.Event, li
 	}
 	byTable := map[string]history.StepResult{}
 	for _, op := range ops {
-		if op.Request == nil || op.Request.Life != life || op.Outcome != history.OK || op.Response == nil || len(op.Response.Results) != 1 {
+		if op.Request == nil || op.Request.Life != life {
+			continue
+		}
+		if op.Outcome != history.Fail && (op.Request.Method() != history.MethodTransaction || op.Finish != history.FinishRollback) {
+			invalidateWrittenTables(byTable, op.Request.Steps())
+		}
+		if op.Outcome != history.OK || op.Response == nil || len(op.Response.Results) != 1 {
 			continue
 		}
 		q, ok := op.Request.Query()
@@ -332,6 +340,43 @@ func jsonValueMatches(want history.Value, raw jsontext.Value) bool {
 		return got == *want.Bool
 	default:
 		return false
+	}
+}
+
+func invalidateWrittenTables(byTable map[string]history.StepResult, steps []history.Step) {
+	for _, st := range steps {
+		p, err := syntax.Parse(st.SQL)
+		if err != nil {
+			continue
+		}
+		switch s := p.Statement.(type) {
+		case *syntax.Insert:
+			if s.Table != nil {
+				delete(byTable, s.Table.Name.Name)
+			}
+		case *syntax.Update:
+			if s.Table != nil {
+				delete(byTable, s.Table.Name.Name)
+			}
+		case *syntax.Delete:
+			if s.Table != nil {
+				delete(byTable, s.Table.Name.Name)
+			}
+		case *syntax.TruncateTable:
+			if s.Table != nil {
+				delete(byTable, s.Table.Name.Name)
+			}
+		case *syntax.DropTable:
+			if s.Name != nil {
+				delete(byTable, s.Name.Name.Name)
+			}
+		case *syntax.AlterTable:
+			if s.Name != nil {
+				delete(byTable, s.Name.Name.Name)
+			}
+		case *syntax.PurgeTenant:
+			clear(byTable)
+		}
 	}
 }
 

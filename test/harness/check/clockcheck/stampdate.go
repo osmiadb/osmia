@@ -1,12 +1,15 @@
 package clockcheck
 
 import (
+	"time"
+
 	"google.golang.org/protobuf/proto"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/history"
 )
 
 // checkStampAndDate enforces Rule 1 on every committed entry of one shard:
@@ -15,7 +18,7 @@ import (
 //   - entry date is never after its stamp;
 //   - when harness clock lives are provided, entry date matches a reachable
 //     harness-set (or real) clock time plus elapsed time.
-func checkStampAndDate(m *clockModel, shard ids.ShardID, entries []decodedShardEntry, f *checkcore.Findings) {
+func checkStampAndDate(m *clockModel, shard ids.ShardID, entries []decodedShardEntry, ops []history.Op, f *checkcore.Findings) {
 	var prevStamp ids.Stamp
 	var prevLSN logentry.LSN
 	for _, de := range entries {
@@ -37,7 +40,7 @@ func checkStampAndDate(m *clockModel, shard ids.ShardID, entries []decodedShardE
 			f.AddViolation("TX-7", "shard %q entry at LSN %d has date %d after its stamp %d", shard, de.commit.LSN, date, stampMicros)
 		}
 		if !m.validDate(de.win, date) {
-			f.AddViolation("TX-7", "shard %q entry at LSN %d has date %d outside every reachable harness clock interval", shard, de.commit.LSN, date)
+			f.AddViolation("TX-7", "shard %q entry at LSN %d has date %d (%s) outside every reachable harness clock interval (%s)", shard, de.commit.LSN, date, date.Time().UTC().Format(time.RFC3339Nano), m.formatWindow(shard, de.win, ops, de.opIdx))
 		}
 	}
 }

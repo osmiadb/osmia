@@ -631,12 +631,13 @@ func (p *Planner) SchedSetupOps(rng *rand.Rand) []TxOp {
 
 // limitProbes returns the batches of the tenant tn that emit at the limits
 // of the values of an EMIT, with the random numbers of rng: VISIBLE AFTER
-// visibleLimit, which commits, VISIBLE AT a time an hour before the limit
-// of the clock of the client, which commits on a server whose clock is
-// within an hour of it, VISIBLE AFTER a microsecond past the limit and
-// VISIBLE AT a day past it, which fail with INVALID_VALUE, and an event whose
-// n breaks the CHECK constraint of its Stream, which fails with
-// CHECK_VIOLATION. Each that fails has the reason in its failsWith.
+// VisibleLimit, which commits, VISIBLE AT well inside the limit even under
+// the largest backward step of the clock fault patterns, which commits,
+// VISIBLE AFTER a microsecond past the limit and VISIBLE AT
+// ClockPatternMargin past it (past even the largest forward jump of the clock
+// fault patterns), which fail with INVALID_VALUE, and an event whose n breaks
+// the CHECK constraint of its Stream, which fails with CHECK_VIOLATION. Each
+// that fails has the reason in its failsWith.
 func (p *Planner) limitProbes(rng *rand.Rand, tn string) []TxOp {
 	probe := func(vis Visibility, n int64, failsWith string) TxOp {
 		events := p.Events(rng, tn, 1, false)
@@ -664,9 +665,9 @@ func (p *Planner) limitProbes(rng *rand.Rand, tn string) []TxOp {
 	invalid := reasons.InvalidValue.Reason()
 	return []TxOp{
 		probe(Visibility{Kind: VisAfter, After: VisibleLimit}, 0, ""),
-		probe(Visibility{Kind: VisSoon, Soon: VisibleLimit - time.Hour}, 0, ""),
+		probe(Visibility{Kind: VisSoon, Soon: VisibleLimit - 48*ClockPatternMaxBackward}, 0, ""),
 		probe(Visibility{Kind: VisAfter, After: VisibleLimit + time.Microsecond}, 0, invalid),
-		probe(Visibility{Kind: VisSoon, Soon: VisibleLimit + 24*time.Hour}, 0, invalid),
+		probe(Visibility{Kind: VisSoon, Soon: VisibleLimit + ClockPatternMargin}, 0, invalid),
 		probe(Visibility{}, -1, reasons.CheckViolation.Reason()),
 	}
 }

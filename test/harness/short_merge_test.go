@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness"
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/check/authcheck"
+	"github.com/osmiadb/osmia/test/harness/check/clockcheck"
 	"github.com/osmiadb/osmia/test/harness/check/diskfullcheck"
 )
 
@@ -465,6 +466,7 @@ func TestCompletionOutcomeRejectsZeroDiskFullOrScenes(t *testing.T) {
 			check.DMLJobSceneNames(),
 			check.CellSceneNames(),
 			check.TTLSceneNames(),
+			clockcheck.CompletionSceneNames(),
 		)
 		return rep
 	}
@@ -600,6 +602,14 @@ func TestCompletionOutcomeRejectsZeroDiskFullOrScenes(t *testing.T) {
 			joined := strings.Join(completionOutcomeProblems(harness.CompletionSize, r), "\n")
 			if !strings.Contains(joined, sc) || !strings.Contains(joined, "the table TTL checks") {
 				t.Errorf("completion outcome zero TTL scene %s: probs=%q", sc, joined)
+			}
+		}
+		for _, sc := range clockcheck.CompletionSceneNames() {
+			r := baseReport()
+			r.Scenes[sc] = 0
+			joined := strings.Join(completionOutcomeProblems(harness.CompletionSize, r), "\n")
+			if !strings.Contains(joined, sc) || !strings.Contains(joined, "the clock rules") {
+				t.Errorf("completion outcome zero clockcheck scene %s: probs=%q", sc, joined)
 			}
 		}
 	}

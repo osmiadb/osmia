@@ -1109,13 +1109,13 @@ func (cw *consumerWorker) probeTake(ctx context.Context, tn, action string) (boo
 }
 
 // probeExtend emits two scheduled events of the tenant tn to ev_scap, one
-// VISIBLE AFTER 30 days and one VISIBLE AT 30 days after the real clock of
-// the worker, and extends each with Extend: the first twice, which succeeds,
-// and the second once, which fails with RECEIPT_INVALID. The 30-day horizon
-// stays past the maximum +7d forward wall jump in clock fault patterns while
-// remaining well below VisibleLimit (365d).
+// VISIBLE AFTER ClockPatternMargin and one VISIBLE AT ClockPatternMargin after
+// the real clock of the worker, and extends each with Extend: the first twice,
+// which succeeds, and the second once, which fails with RECEIPT_INVALID.
+// ClockPatternMargin stays past the maximum forward wall jump in clock fault
+// patterns while remaining well below VisibleLimit (365d).
 func (cw *consumerWorker) probeExtend(ctx context.Context, tn string) (bool, error) {
-	const horizon = 30 * 24 * time.Hour
+	const horizon = workload.ClockPatternMargin
 	at := clock.Real{}.WallNow().Time().Add(horizon)
 	for _, vis := range []struct {
 		clause string

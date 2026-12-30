@@ -2,6 +2,8 @@ package clockcheck_test
 
 import (
 	"encoding/binary"
+	"math"
+	"math/rand/v2"
 	"strings"
 	"testing"
 	"time"
@@ -425,7 +427,6 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 				},
 				{
 					Life:              1,
-					PrevKilled:        prevKilled,
 					UptimeFilePresent: uptimePresent,
 					WallStart:         baseTime.Add(48 * time.Hour),
 					WallEnd:           baseTime.Add(48*time.Hour + 10*time.Second),
@@ -1619,7 +1620,7 @@ func TestRunningTimeRules(t *testing.T) {
 				WallStart:   baseTime,
 				WallEnd:     baseTime.Add(time.Second),
 				MonoElapsed: time.Second,
-				EndLSN:      map[ids.ShardID]logentry.LSN{shard0: 2},
+				EndLSN:      opt.Some(workload.LifeEndLSNs{ByShard: map[ids.ShardID]logentry.LSN{shard0: 2}}),
 			},
 			{
 				Life:              1,
@@ -1627,7 +1628,7 @@ func TestRunningTimeRules(t *testing.T) {
 				WallStart:         baseTime.Add(time.Second),
 				WallEnd:           baseTime.Add(2 * time.Second),
 				MonoElapsed:       time.Second,
-				EndLSN:            map[ids.ShardID]logentry.LSN{shard0: 3},
+				EndLSN:            opt.Some(workload.LifeEndLSNs{ByShard: map[ids.ShardID]logentry.LSN{shard0: 3}}),
 				Moves: []workload.ClockMove{
 					{Kind: workload.ClockAdvance{By: 6 * time.Minute}, BeforeEvents: 2, AfterEvents: opt.Some(2), BeforeMono: 100 * time.Millisecond, AfterMono: 100 * time.Millisecond},
 				},
@@ -1741,5 +1742,716 @@ func TestRunningTimeRules(t *testing.T) {
 		}
 		requireViolation(t, runExpired(5*time.Minute-time.Second), "TX-4", "SNAPSHOT_EXPIRED")
 		requireNoViolations(t, runExpired(5*time.Minute))
+	})
+}
+
+func TestDLQHeldBytesIncludesRedrivenAndOutOfStream(t *testing.T) {
+	const streamID = ids.ObjectID(40)
+	const consumerID = ids.ObjectID(41)
+	tenant := keyspace.ForTenant(1, "t1")
+	evOld := [16]byte{0x41}
+	evNew := [16]byte{0x42}
+	at := ids.EpochMicrosOf(baseTime)
+	mkDLQ := func(evID [16]byte, pos ids.StreamPos, sz uint32) ([]byte, []byte) {
+		k, err := consumerkey.ConsumerDLQKey(consumerID, tenant, at, evID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v := consumerkey.EncodeConsumerDeadLetter(consumerkey.ConsumerDeadLetter{
+			Event:  consumerkey.ConsumerEvent{StreamEventRef: streamkey.StreamEventRef{Pos: pos, Size: sz}, Seq: ids.StreamSeq(pos), Stamp: ids.StampOf(baseTime), EmittedAt: at, VisibleAt: at},
+			Reason: consumerkey.DeadLetterMaxDeliver,
+		})
+		return k, v
+	}
+	oldKey, oldVal := mkDLQ(evOld, 1, 100<<10)
+	newKey, newVal := mkDLQ(evNew, 2, 400<<10)
+	metaKey := consumerkey.ConsumerShardMetaKey(consumerID)
+	statsKey, err := consumerkey.ConsumerTenantStatsKey(consumerID, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lives := []workload.LifeClock{{
+		Life:        0,
+		WallStart:   baseTime,
+		WallEnd:     baseTime.Add(time.Minute),
+		MonoElapsed: time.Minute,
+		Moves: []workload.ClockMove{
+			{Kind: workload.ClockSet{Target: baseTime}, BeforeEvents: 0, AfterEvents: opt.Some(0), BeforeMono: 0, AfterMono: 0, WallAfter: opt.Some(baseTime)},
+			{Kind: workload.ClockSet{Target: baseTime.Add(48 * time.Hour)}, BeforeEvents: 2, AfterEvents: opt.Some(2), BeforeMono: 10 * time.Second, AfterMono: 10 * time.Second, WallAfter: opt.Some(baseTime.Add(48 * time.Hour))},
+		},
+	}}
+	ops := []history.Op{
+		{ID: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Life: 0, Body: history.ExecuteTxRequest{}}},
+		{ID: 1, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Life: 0, Body: history.ExecuteTxRequest{}}},
+	}
+
+	run := func(shardLimit, tenantLimit opt.Val[uint64], shardRedriven, shardOut, tenRedriven, tenOut uint64) []history.Violation {
+		cs := mustNewConsumer(streamID, consumerID)
+		cs.DeadLetterMaxAge = opt.Some(ids.DurationMicros((2 * time.Hour).Microseconds()))
+		cs.DeadLetterMaxSize = shardLimit
+		if tenantLimit.IsSome() {
+			cs.MaxInflight = opt.None[uint64]()
+			cs.MaxInflightPerTenant = opt.Some[uint64](16)
+		}
+		cs.DeadLetterMaxSizePerTenant = tenantLimit
+		initMuts := []logentry.Mutation{
+			mustDescPut(t, cs),
+			logentry.StreamAppend{Stream: streamID, Position: 1, Events: [][]byte{
+				mustStreamEventSized(t, evOld, 1, at, 100<<10),
+				mustStreamEventSized(t, evNew, 2, at, 400<<10),
+			}},
+			logentry.TablePut{Key: oldKey, Value: oldVal},
+			logentry.TablePut{Key: metaKey, Value: consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{
+				ShardDLQCount:              1,
+				ShardDLQBytes:              100 << 10,
+				ShardInStreamRedrivenBytes: shardRedriven,
+				ShardOutOfStreamBytes:      shardOut,
+			})},
+			logentry.TablePut{Key: statsKey, Value: consumerkey.EncodeConsumerTenantStats(consumerkey.ConsumerTenantStats{
+				DLQCount:              1,
+				DLQBytes:              100 << 10,
+				InStreamRedrivenBytes: tenRedriven,
+				OutOfStreamBytes:      tenOut,
+			})},
+		}
+		vs, err := clockcheck.Check(clockcheck.Input{
+			CommitsByShard: map[ids.ShardID][]history.Commit{
+				shard0: {
+					{LSN: 1, Data: mustEncodeEntry(t, baseTime, baseTime, initMuts...)},
+					{LSN: 2, Data: mustEncodeEntry(t, baseTime.Add(48*time.Hour), baseTime.Add(48*time.Hour),
+						logentry.TablePut{Key: newKey, Value: newVal},
+						logentry.TableDelete{Key: oldKey},
+					)},
+				},
+			},
+			Ops:      ops,
+			CommitOp: map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1},
+			Lives:    lives,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return vs
+	}
+
+	const oneMiB = uint64(1 << 20)
+	// 100 KiB DLQ + 600 KiB redriven + 400 KiB new = 1100 KiB > 1 MiB: legal size eviction.
+	requireNoViolations(t, run(opt.Some(oneMiB), opt.None[uint64](), 600<<10, 0, 0, 0))
+	// 100 KiB DLQ + 600 KiB out-of-stream + 400 KiB new = 1100 KiB > 1 MiB: legal size eviction.
+	requireNoViolations(t, run(opt.Some(oneMiB), opt.None[uint64](), 0, 600<<10, 0, 0))
+	// Without redriven/out-of-stream bytes, 100 KiB + 400 KiB <= 1 MiB: early EV-2.
+	requireViolation(t, run(opt.Some(oneMiB), opt.None[uint64](), 0, 0, 0, 0), "EV-2", "consumer 41")
+	// Per-tenant: 100 KiB DLQ + 600 KiB tenant redriven + 400 KiB new > 1 MiB: legal.
+	requireNoViolations(t, run(opt.None[uint64](), opt.Some(oneMiB), 0, 0, 600<<10, 0))
+	// Per-tenant: 100 KiB DLQ + 600 KiB tenant out-of-stream + 400 KiB new > 1 MiB: legal.
+	requireNoViolations(t, run(opt.None[uint64](), opt.Some(oneMiB), 0, 0, 0, 600<<10))
+	// Per-tenant under limit and converged (ConvergedPerTenantBytes=0 <= 1 MiB): early EV-2.
+	requireViolation(t, run(opt.None[uint64](), opt.Some(oneMiB), 0, 0, 0, 0), "EV-2", "consumer 41")
+}
+
+func TestAdvanceUnseenRandomizedAgainstTracker(t *testing.T) {
+	// Exact uptime.Tracker step function matching internal/node/internal/uptime
+	// (nanosecond time.Time accumulation, rounded to EpochMicros on read).
+	stepTracker := func(d time.Time, w time.Time, deltaM time.Duration) time.Time {
+		w = w.UTC().Round(0)
+		if deltaM <= 0 || !d.Before(w) {
+			return d
+		}
+		cand := d
+		if deltaM <= math.MaxInt64/25 {
+			cand = cand.Add(deltaM * 25)
+		} else {
+			for range 25 {
+				cand = cand.Add(deltaM)
+				if !cand.Before(w) {
+					break
+				}
+			}
+		}
+		if cand.After(w) {
+			cand = w
+		}
+		return cand
+	}
+
+	rng := rand.New(rand.NewPCG(2440, 6))
+	const cases = 5000
+	for c := range cases {
+		type simMove struct {
+			atMono time.Duration
+			kind   workload.ClockMoveKind
+		}
+		var plan []simMove
+		switch c % 4 {
+		case 0:
+			// ahead -> +3m -> back -> ahead (with random waits spanning > SaveInterval)
+			days := time.Duration(2+rng.IntN(6)) * 24 * time.Hour
+			adv := time.Duration(1+rng.IntN(3)) * time.Minute
+			t1 := time.Duration(rng.IntN(90)) * time.Second
+			t2 := t1 + time.Duration(rng.IntN(90))*time.Second
+			t3 := t2 + time.Duration(rng.IntN(90))*time.Second
+			t4 := t3 + time.Duration(rng.IntN(90))*time.Second
+			plan = []simMove{
+				{0, workload.ClockSet{Target: baseTime}},
+				{t1, workload.ClockSet{Target: baseTime.Add(days)}},
+				{t2, workload.ClockAdvance{By: adv}},
+				{t3, workload.ClockSet{Target: baseTime.Add(adv)}},
+				{t4, workload.ClockSet{Target: baseTime.Add(days + adv)}},
+			}
+		case 1:
+			// back_and_forward
+			t1 := time.Duration(rng.IntN(90)) * time.Second
+			t2 := t1 + time.Duration(rng.IntN(90))*time.Second
+			t3 := t2 + time.Duration(rng.IntN(90))*time.Second
+			plan = []simMove{
+				{0, workload.ClockSet{Target: baseTime}},
+				{t1, workload.ClockSet{Target: baseTime.Add(-time.Hour)}},
+				{t2, workload.ClockAdvance{By: time.Hour}},
+				{t3, workload.ClockSet{Target: baseTime.Add(time.Hour)}},
+			}
+		case 2:
+			// sleep + jump back + jump ahead
+			hrs := time.Duration(2+rng.IntN(22)) * time.Hour
+			t1 := time.Duration(rng.IntN(90)) * time.Second
+			t2 := t1 + time.Duration(rng.IntN(120))*time.Second
+			plan = []simMove{
+				{0, workload.ClockSet{Target: baseTime}},
+				{t1, workload.ClockSet{Target: baseTime.Add(hrs)}},
+				{t2, workload.ClockSet{Target: baseTime}},
+			}
+		default:
+			// General random sequence of sets and advances.
+			cur := time.Duration(0)
+			plan = append(plan, simMove{0, workload.ClockSet{Target: baseTime}})
+			nMoves := 2 + rng.IntN(6)
+			for range nMoves {
+				cur += time.Duration(rng.IntN(100)) * time.Second
+				if rng.IntN(3) == 0 {
+					plan = append(plan, simMove{cur, workload.ClockAdvance{By: time.Duration(1+rng.IntN(5)) * time.Minute}})
+				} else {
+					off := time.Duration(rng.IntN(10)-2) * time.Hour
+					if rng.IntN(2) == 0 {
+						off *= 24
+					}
+					plan = append(plan, simMove{cur, workload.ClockSet{Target: baseTime.Add(off)}})
+				}
+			}
+		}
+
+		tailDur := time.Duration(rng.IntN(120)) * time.Second
+		endMono := plan[len(plan)-1].atMono + tailDur
+
+		realW := baseTime
+		realM := time.Duration(0)
+		lastM := time.Duration(0)
+		lastReal := time.Duration(0)
+		lastReadReal := time.Duration(0)
+		realD := baseTime
+
+		moves := make([]workload.ClockMove, 0, len(plan))
+		readNow := func() {
+			realD = stepTracker(realD, realW, realM-lastM)
+			lastM = realM
+			lastReadReal = lastReal
+		}
+		advanceRealTo := func(target time.Duration) {
+			for lastReadReal+time.Minute <= target {
+				next := lastReadReal + time.Duration(1+rng.IntN(60))*time.Second
+				if next > target {
+					next = lastReadReal + time.Minute
+				}
+				realM += next - lastReal
+				lastReal = next
+				readNow()
+			}
+			// Optional random read before reaching target.
+			if lastReal < target && rng.IntN(2) == 0 {
+				mid := lastReal + time.Duration(rng.Int64N(int64(target-lastReal)))
+				realM += mid - lastReal
+				lastReal = mid
+				readNow()
+			}
+			realM += target - lastReal
+			lastReal = target
+		}
+		for idx, sm := range plan {
+			advanceRealTo(sm.atMono)
+			if idx == 0 || rng.IntN(2) == 0 {
+				readNow()
+			}
+			switch k := sm.kind.(type) {
+			case workload.ClockSet:
+				realW = k.Target
+			case workload.ClockAdvance:
+				realW = realW.Add(k.By)
+				realM += k.By
+			}
+			if rng.IntN(2) == 0 {
+				readNow()
+			}
+			moves = append(moves, workload.ClockMove{
+				Kind:         sm.kind,
+				BeforeEvents: 0,
+				AfterEvents:  opt.Some(0),
+				BeforeMono:   sm.atMono,
+				AfterMono:    sm.atMono,
+				WallAfter:    opt.Some(realW),
+			})
+		}
+		advanceRealTo(endMono)
+		readNow()
+		deletable := min(ids.EpochMicrosOf(realW), ids.EpochMicrosOf(realD))
+
+		lc := workload.LifeClock{
+			Life:        0,
+			WallStart:   baseTime,
+			WallEnd:     baseTime.Add(endMono),
+			MonoElapsed: endMono,
+			Moves:       moves,
+		}
+		op := history.Op{ID: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Life: 0, Body: history.ExecuteTxRequest{}}}
+		vs, err := clockcheck.Check(clockcheck.Input{
+			CommitsByShard: map[ids.ShardID][]history.Commit{
+				shard0: {{LSN: 1, Data: mustEncodeEntry(t, realW, realW)}},
+			},
+			Ops:          []history.Op{op},
+			CommitOp:     map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0},
+			Lives:        []workload.LifeClock{lc},
+			Events:       []workload.EventTiming{{Life: 0, Mono: 0}, {Life: 0, Mono: endMono}},
+			TTLDeletions: []clockcheck.TTLDeletion{{Shard: shard0, LSN: 1, Deadline: deletable}},
+		})
+		if err != nil {
+			t.Fatalf("case %d: Check error: %v", c, err)
+		}
+		if len(vs) != 0 {
+			t.Fatalf("case %d (pattern %d): false violation against exact tracker (deletable=%d): %v", c, c%4, deletable, vs)
+		}
+	}
+}
+
+func TestClockcheckMutantGuards(t *testing.T) {
+	makeLives := func(advance time.Duration) ([]workload.LifeClock, []history.Op) {
+		moves := []workload.ClockMove{
+			{Kind: workload.ClockSet{Target: baseTime}, BeforeEvents: 0, AfterEvents: opt.Some(0), BeforeMono: 0, AfterMono: 0, WallAfter: opt.Some(baseTime)},
+			{Kind: workload.ClockSet{Target: baseTime.Add(48 * time.Hour)}, BeforeEvents: 2, AfterEvents: opt.Some(2), BeforeMono: 10 * time.Second, AfterMono: 10 * time.Second, WallAfter: opt.Some(baseTime.Add(48 * time.Hour))},
+		}
+		if advance > 0 {
+			moves = append(moves, workload.ClockMove{Kind: workload.ClockAdvance{By: advance}, BeforeEvents: 2, AfterEvents: opt.Some(2), BeforeMono: 20 * time.Second, AfterMono: 20 * time.Second, WallAfter: opt.Some(baseTime.Add(48*time.Hour + advance))})
+		}
+		lc := workload.LifeClock{
+			Life:        0,
+			WallStart:   baseTime,
+			WallEnd:     baseTime.Add(time.Minute),
+			MonoElapsed: time.Minute,
+			Moves:       moves,
+		}
+		ops := []history.Op{
+			{ID: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Life: 0, Body: history.ExecuteTxRequest{}}},
+			{ID: 1, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Life: 0, Body: history.ExecuteTxRequest{}}},
+		}
+		return []workload.LifeClock{lc}, ops
+	}
+
+	t.Run("epochLiveDuringOp excludes op strictly after epoch purge", func(t *testing.T) {
+		k := mustIdemKey(t, "k-purged")
+		upper := append(append([]byte(nil), k...), 0xff)
+		lives, _ := makeLives(0)
+		ops := []history.Op{
+			{ID: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Life: 0, Body: history.ExecuteTxRequest{Key: opt.Some("k-purged")}}},
+			{ID: 1, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Life: 0, Body: history.ExecuteTxRequest{}}},
+			{ID: 2, Invoked: 4, Ended: 5, Outcome: history.Fail, Reason: "CONSTRAINT_VIOLATION", Request: &history.Request{Life: 0, Body: history.ExecuteTxRequest{Key: opt.Some("k-purged")}}},
+		}
+		vs, err := clockcheck.Check(clockcheck.Input{
+			CommitsByShard: map[ids.ShardID][]history.Commit{
+				shardmap.GlobalID: {
+					{LSN: 1, Data: mustEncodeEntry(t, baseTime, baseTime, logentry.TablePut{Key: k, Value: mustEncodeIdemVal(baseTime, baseTime.Add(2*time.Hour))})},
+					{LSN: 2, Data: mustEncodeEntry(t, baseTime.Add(48*time.Hour), baseTime.Add(48*time.Hour), logentry.TableDeleteRange{Lower: k, Upper: upper})},
+				},
+			},
+			Ops:      ops,
+			CommitOp: map[checkcore.CommitRef]int{{Shard: shardmap.GlobalID, LSN: 1}: 0, {Shard: shardmap.GlobalID, LSN: 2}: 1},
+			Lives:    lives,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireNoViolations(t, vs)
+	})
+
+	t.Run("droppedNow and st.dropped exempt deletions at and after shard drop", func(t *testing.T) {
+		const streamID = ids.ObjectID(50)
+		const consumerID = ids.ObjectID(51)
+		evID := [16]byte{0x51}
+		at := ids.EpochMicrosOf(baseTime)
+		visKey, err := streamkey.StreamByVisibleAtKey(streamID, keyspace.NoTenant(), ids.StampOf(baseTime), at, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		visVal := streamkey.EncodeStreamByVisibleAtValue(streamkey.StreamByVisibleAtValue{
+			StreamEventRef: streamkey.StreamEventRef{Pos: 1, Size: 64}, EmittedAt: at, EventID: evID,
+		})
+		dlqKey, err := consumerkey.ConsumerDLQKey(consumerID, keyspace.NoTenant(), at, evID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dlqVal := consumerkey.EncodeConsumerDeadLetter(consumerkey.ConsumerDeadLetter{
+			Event: consumerkey.ConsumerEvent{StreamEventRef: streamkey.StreamEventRef{Pos: 1, Size: 64}, Seq: 1, Stamp: ids.StampOf(baseTime), EmittedAt: at, VisibleAt: at}, Reason: consumerkey.DeadLetterMaxDeliver,
+		})
+		compKey, err := consumerkey.CompletedRecordKey(consumerID, keyspace.NoTenant(), evID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		compVal, err := consumerkey.EncodeCompletedRecord(consumerkey.CompletedRecord{Seq: 1, CompletedAt: at, Outcome: consumerkey.CompletedOutcomeAck, DeliverCount: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		st := catalog.NewStream(streamID)
+		st.MaxAge = opt.Some(ids.DurationMicros((2 * time.Hour).Microseconds()))
+		cs := mustNewConsumer(streamID, consumerID)
+		cs.DeadLetterMaxAge = opt.Some(ids.DurationMicros((2 * time.Hour).Microseconds()))
+		cs.CompletedMaxAge = opt.Some(ids.DurationMicros((2 * time.Hour).Microseconds()))
+		lives, ops := makeLives(0)
+		// Same-entry drop (droppedNow).
+		vsNow, err := clockcheck.Check(clockcheck.Input{
+			CommitsByShard: map[ids.ShardID][]history.Commit{
+				shard0: {
+					{LSN: 1, Data: mustEncodeEntry(t, baseTime, baseTime,
+						mustDescPut(t, st), mustDescPut(t, cs),
+						logentry.StreamAppend{Stream: streamID, Position: 1, Events: [][]byte{mustStreamEvent(t, evID, 1, at)}},
+						logentry.TablePut{Key: visKey, Value: visVal},
+						logentry.TablePut{Key: dlqKey, Value: dlqVal},
+						logentry.TablePut{Key: compKey, Value: compVal},
+					)},
+					{LSN: 2, Data: mustEncodeEntry(t, baseTime.Add(48*time.Hour), baseTime.Add(48*time.Hour),
+						logentry.TableDelete{Key: catalog.DescriptorKey(streamID)},
+						logentry.TableDelete{Key: catalog.DescriptorKey(consumerID)},
+						logentry.TableDelete{Key: visKey},
+						logentry.TableDelete{Key: dlqKey},
+						logentry.TableDelete{Key: compKey},
+					)},
+				},
+			},
+			Ops:      ops,
+			CommitOp: map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1},
+			Lives:    lives,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireNoViolations(t, vsNow)
+
+		// Later-entry delete after shard drop (st.dropped).
+		ops3 := append(ops, history.Op{ID: 2, Invoked: 4, Ended: 5, Outcome: history.OK, Request: &history.Request{Life: 0, Body: history.ExecuteTxRequest{}}})
+		vsAfter, err := clockcheck.Check(clockcheck.Input{
+			CommitsByShard: map[ids.ShardID][]history.Commit{
+				shard0: {
+					{LSN: 1, Data: mustEncodeEntry(t, baseTime, baseTime,
+						mustDescPut(t, st), mustDescPut(t, cs),
+						logentry.StreamAppend{Stream: streamID, Position: 1, Events: [][]byte{mustStreamEvent(t, evID, 1, at)}},
+						logentry.TablePut{Key: visKey, Value: visVal},
+						logentry.TablePut{Key: dlqKey, Value: dlqVal},
+						logentry.TablePut{Key: compKey, Value: compVal},
+					)},
+					{LSN: 2, Data: mustEncodeEntry(t, baseTime.Add(48*time.Hour), baseTime.Add(48*time.Hour),
+						logentry.TableDelete{Key: catalog.DescriptorKey(streamID)},
+						logentry.TableDelete{Key: catalog.DescriptorKey(consumerID)},
+					)},
+					{LSN: 3, Data: mustEncodeEntry(t, baseTime.Add(48*time.Hour+time.Microsecond), baseTime.Add(48*time.Hour),
+						logentry.TableDelete{Key: visKey},
+						logentry.TableDelete{Key: dlqKey},
+						logentry.TableDelete{Key: compKey},
+					)},
+				},
+			},
+			Ops:      ops3,
+			CommitOp: map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1, {Shard: shard0, LSN: 3}: 2},
+			Lives:    lives,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireNoViolations(t, vsAfter)
+	})
+
+	t.Run("EndLSN lifeLo prevents Life 1 entry from stretching backward into Life 0", func(t *testing.T) {
+		const consumerID = ids.ObjectID(52)
+		evID := [16]byte{0x52}
+		infKey, err := consumerkey.ConsumerInflightKey(consumerID, keyspace.NoTenant(), evID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mkInf := func(state consumerkey.ConsumerDeliveryState) logentry.TablePut {
+			return logentry.TablePut{
+				Key: infKey,
+				Value: consumerkey.EncodeConsumerInflight(consumerkey.ConsumerInflight{
+					Event:         consumerkey.ConsumerEvent{StreamEventRef: streamkey.StreamEventRef{Pos: 1, Size: 64}, Seq: 1, Stamp: ids.StampOf(baseTime), EmittedAt: ids.EpochMicrosOf(baseTime), VisibleAt: ids.EpochMicrosOf(baseTime)},
+					State:         state,
+					DueAt:         ids.EpochMicrosOf(baseTime.Add(30 * time.Second)),
+					DeliveredAt:   ids.EpochMicrosOf(baseTime),
+					AckWaitMicros: ids.DurationMicros((30 * time.Second).Microseconds()),
+					Token:         1,
+					DeliverCount:  1,
+				}),
+			}
+		}
+		lives := []workload.LifeClock{
+			{
+				Life:        0,
+				WallStart:   baseTime,
+				WallEnd:     baseTime.Add(time.Second),
+				MonoElapsed: time.Second,
+				EndLSN:      opt.Some(workload.LifeEndLSNs{ByShard: map[ids.ShardID]logentry.LSN{shard0: 1}}),
+				Moves: []workload.ClockMove{
+					{Kind: workload.ClockAdvance{By: 6 * time.Minute}, BeforeEvents: 2, AfterEvents: opt.Some(2), BeforeMono: 100 * time.Millisecond, AfterMono: 100 * time.Millisecond},
+				},
+			},
+			{
+				Life:              1,
+				UptimeFilePresent: true,
+				WallStart:         baseTime.Add(6 * time.Minute),
+				WallEnd:           baseTime.Add(6*time.Minute + time.Second),
+				MonoElapsed:       time.Second,
+				EndLSN:            opt.Some(workload.LifeEndLSNs{ByShard: map[ids.ShardID]logentry.LSN{shard0: 3}}),
+			},
+		}
+		ev := []workload.EventTiming{
+			{Life: 0, Mono: 0}, {Life: 0, Mono: 0},
+			{Life: 1, Mono: time.Second}, {Life: 1, Mono: time.Second},
+		}
+		ops := []history.Op{
+			{ID: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Life: 0, Body: history.ExecuteTxRequest{}}},
+			{ID: 1, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Life: 1, Body: history.ExecuteTxRequest{}}},
+		}
+		// LSN 2 > Life 0 EndLSN (1), so it belongs to Life 1 (MonoElapsed 1s < 30s).
+		vs, err := clockcheck.Check(clockcheck.Input{
+			CommitsByShard: map[ids.ShardID][]history.Commit{
+				shard0: {
+					{LSN: 1, Data: mustEncodeEntry(t, baseTime, baseTime, mkInf(consumerkey.StateDelivering))},
+					{LSN: 2, Data: mustEncodeEntry(t, baseTime.Add(6*time.Minute), baseTime.Add(6*time.Minute), mkInf(consumerkey.StateRetryWaiting))},
+					{LSN: 3, Data: mustEncodeEntry(t, baseTime.Add(6*time.Minute+time.Second), baseTime.Add(6*time.Minute+time.Second))},
+				},
+			},
+			Ops:      ops,
+			CommitOp: map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 3}: 1},
+			Lives:    lives,
+			Events:   ev,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireViolation(t, vs, "EV-4", "before ack_wait")
+	})
+
+	t.Run("per-tenant stream and DLQ size limits and converged bound", func(t *testing.T) {
+		const streamID = ids.ObjectID(53)
+		const consumerID = ids.ObjectID(54)
+		const oneMiB = uint64(1 << 20)
+		tA := keyspace.ForTenant(1, "ta")
+		tB := keyspace.ForTenant(1, "tb")
+		at := ids.EpochMicrosOf(baseTime)
+
+		st := catalog.NewStream(streamID)
+		st.MaxAge = opt.Some(ids.DurationMicros((2 * time.Hour).Microseconds()))
+		st.MaxSizePerTenant = opt.Some(oneMiB)
+		evA1, evA2, evB1 := [16]byte{0x61}, [16]byte{0x62}, [16]byte{0x63}
+		visKey := func(tn keyspace.Tenant, seq uint64) []byte {
+			k, err := streamkey.StreamByVisibleAtKey(streamID, tn, ids.StampOf(baseTime), at, ids.StreamSeq(seq))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return k
+		}
+		visVal := func(pos ids.StreamPos, sz uint32, id [16]byte) []byte {
+			return streamkey.EncodeStreamByVisibleAtValue(streamkey.StreamByVisibleAtValue{
+				StreamEventRef: streamkey.StreamEventRef{Pos: pos, Size: sz}, EmittedAt: at, EventID: id,
+			})
+		}
+		mkStreamEv := func(id [16]byte, seq ids.StreamSeq, sz int, tn string) []byte {
+			data, err := logentry.EncodeStreamEvent(logentry.StreamEvent{
+				EventID: id, Seq: seq, EmittedAt: at, VisibleAt: at,
+				HasTenant: true, TenantTypeID: 1, Tenant: tn,
+				Payload: logentry.NewEventBytes(make([]byte, sz)),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return data
+		}
+		vkA1, vkA2, vkB1 := visKey(tA, 1), visKey(tA, 2), visKey(tB, 3)
+		lives, ops := makeLives(0)
+		// Tenant A (1200 KiB > 1 MiB) is exempt; Tenant B (100 KiB <= 1 MiB) triggers EV-9.
+		runStreamTen := func(delKey []byte) []history.Violation {
+			vs, err := clockcheck.Check(clockcheck.Input{
+				CommitsByShard: map[ids.ShardID][]history.Commit{
+					shard0: {
+						{LSN: 1, Data: mustEncodeEntry(t, baseTime, baseTime,
+							mustDescPut(t, st),
+							logentry.StreamAppend{Stream: streamID, Position: 1, Events: [][]byte{
+								mkStreamEv(evA1, 1, 600<<10, "ta"),
+								mkStreamEv(evA2, 2, 600<<10, "ta"),
+								mkStreamEv(evB1, 3, 100<<10, "tb"),
+							}},
+							logentry.TablePut{Key: vkA1, Value: visVal(1, 600<<10, evA1)},
+							logentry.TablePut{Key: vkA2, Value: visVal(2, 600<<10, evA2)},
+							logentry.TablePut{Key: vkB1, Value: visVal(3, 100<<10, evB1)},
+						)},
+						{LSN: 2, Data: mustEncodeEntry(t, baseTime.Add(48*time.Hour), baseTime.Add(48*time.Hour), logentry.TableDelete{Key: delKey})},
+					},
+				},
+				Ops:      ops,
+				CommitOp: map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1},
+				Lives:    lives,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return vs
+		}
+		requireNoViolations(t, runStreamTen(vkA1))
+		requireViolation(t, runStreamTen(vkB1), "EV-9", "stream 53")
+
+		// DLQ per-tenant limit and ConvergedPerTenantBytes checks.
+		dlqKeyA1, err := consumerkey.ConsumerDLQKey(consumerID, tA, at, evA1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dlqKeyA2, err := consumerkey.ConsumerDLQKey(consumerID, tA, at, evA2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dlqValOf := func(pos ids.StreamPos, sz uint32) []byte {
+			return consumerkey.EncodeConsumerDeadLetter(consumerkey.ConsumerDeadLetter{
+				Event: consumerkey.ConsumerEvent{StreamEventRef: streamkey.StreamEventRef{Pos: pos, Size: sz}, Seq: ids.StreamSeq(pos), Stamp: ids.StampOf(baseTime), EmittedAt: at, VisibleAt: at}, Reason: consumerkey.DeadLetterMaxDeliver,
+			})
+		}
+		metaKey := consumerkey.ConsumerShardMetaKey(consumerID)
+		runDLQConv := func(overTenant bool, converged uint64) []history.Violation {
+			cs := mustNewConsumer(streamID, consumerID)
+			cs.MaxInflight = opt.None[uint64]()
+			cs.MaxInflightPerTenant = opt.Some[uint64](16)
+			cs.DeadLetterMaxAge = opt.Some(ids.DurationMicros((2 * time.Hour).Microseconds()))
+			cs.DeadLetterMaxSizePerTenant = opt.Some(oneMiB)
+			evs := [][]byte{mkStreamEv(evA1, 1, 100<<10, "ta")}
+			muts := []logentry.Mutation{
+				mustDescPut(t, cs),
+				logentry.TablePut{Key: dlqKeyA1, Value: dlqValOf(1, 100<<10)},
+				logentry.TablePut{Key: metaKey, Value: consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{ConvergedPerTenantBytes: converged})},
+			}
+			if overTenant {
+				evs = append(evs, mkStreamEv(evA2, 2, 1100<<10, "ta"))
+				muts = append(muts, logentry.TablePut{Key: dlqKeyA2, Value: dlqValOf(2, 1100<<10)})
+			}
+			muts = append(muts, logentry.StreamAppend{Stream: streamID, Position: 1, Events: evs})
+			vs, err := clockcheck.Check(clockcheck.Input{
+				CommitsByShard: map[ids.ShardID][]history.Commit{
+					shard0: {
+						{LSN: 1, Data: mustEncodeEntry(t, baseTime, baseTime, muts...)},
+						{LSN: 2, Data: mustEncodeEntry(t, baseTime.Add(48*time.Hour), baseTime.Add(48*time.Hour), logentry.TableDelete{Key: dlqKeyA1})},
+					},
+				},
+				Ops:      ops,
+				CommitOp: map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1},
+				Lives:    lives,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return vs
+		}
+		// Over per-tenant limit with converged=0: exempt.
+		requireNoViolations(t, runDLQConv(true, 0))
+		// Under per-tenant limit with converged > limit (including MaxUint64): exempt.
+		requireNoViolations(t, runDLQConv(false, 2<<20))
+		requireNoViolations(t, runDLQConv(false, math.MaxUint64))
+		// Under per-tenant limit and converged <= limit: EV-2 violation.
+		requireViolation(t, runDLQConv(false, 500<<10), "EV-2", "consumer 54")
+	})
+
+	t.Run("unseen ClockAdvance flushes after SaveInterval of real time at old wall", func(t *testing.T) {
+		lives := []workload.LifeClock{{
+			Life:        0,
+			WallStart:   baseTime,
+			WallEnd:     baseTime.Add(62 * time.Second),
+			MonoElapsed: 62 * time.Second,
+			Moves: []workload.ClockMove{
+				{Kind: workload.ClockSet{Target: baseTime}, BeforeEvents: 0, AfterEvents: opt.Some(0), BeforeMono: 0, AfterMono: 0, WallAfter: opt.Some(baseTime)},
+				{Kind: workload.ClockAdvance{By: 3 * time.Minute}, BeforeEvents: 0, AfterEvents: opt.Some(0), BeforeMono: 0, AfterMono: 0, WallAfter: opt.Some(baseTime.Add(3 * time.Minute))},
+				{Kind: workload.ClockSet{Target: baseTime.Add(72 * time.Hour)}, BeforeEvents: 2, AfterEvents: opt.Some(2), BeforeMono: 61 * time.Second, AfterMono: 61 * time.Second, WallAfter: opt.Some(baseTime.Add(72 * time.Hour))},
+			},
+		}}
+		ev := []workload.EventTiming{
+			{Life: 0, Mono: 0}, {Life: 0, Mono: 0},
+			{Life: 0, Mono: 61 * time.Second}, {Life: 0, Mono: 61 * time.Second},
+		}
+		ops := []history.Op{
+			{ID: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Life: 0, Body: history.ExecuteTxRequest{}}},
+			{ID: 1, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Life: 0, Body: history.ExecuteTxRequest{}}},
+		}
+		mk := func(deadline time.Time) []history.Violation {
+			vs, err := clockcheck.Check(clockcheck.Input{
+				CommitsByShard: map[ids.ShardID][]history.Commit{
+					shard0: {
+						{LSN: 1, Data: mustEncodeEntry(t, baseTime.Add(3*time.Minute), baseTime.Add(3*time.Minute))},
+						{LSN: 2, Data: mustEncodeEntry(t, baseTime.Add(72*time.Hour), baseTime.Add(72*time.Hour))},
+					},
+				},
+				Ops:          ops,
+				CommitOp:     map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1},
+				Lives:        lives,
+				Events:       ev,
+				TTLDeletions: []clockcheck.TTLDeletion{{Shard: shard0, LSN: 2, Deadline: ids.EpochMicrosOf(deadline)}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return vs
+		}
+		// 61s real time elapsed after ClockAdvance(+3m) at W=baseTime+3m, so
+		// the 3m advance flushed at W=baseTime+3m; only 60s real unseen remains
+		// (+3m + 25*60s = +28m). Keeping the 3m advance unseen gives +103m.
+		requireNoViolations(t, mk(baseTime.Add(28*time.Minute)))
+		requireViolation(t, mk(baseTime.Add(50*time.Minute)), "JB-5", "table TTL")
+	})
+
+	t.Run("slow backward ClockSet RPC gain survives 61s quiet under lower wall", func(t *testing.T) {
+		lives := []workload.LifeClock{{
+			Life:        0,
+			WallStart:   baseTime,
+			WallEnd:     baseTime.Add(62 * time.Second),
+			MonoElapsed: 62 * time.Second,
+			Moves: []workload.ClockMove{
+				{Kind: workload.ClockSet{Target: baseTime}, BeforeEvents: 0, AfterEvents: opt.Some(0), BeforeMono: 0, AfterMono: 0, WallAfter: opt.Some(baseTime)},
+				{Kind: workload.ClockSet{Target: baseTime.Add(72 * time.Hour)}, BeforeEvents: 2, AfterEvents: opt.Some(2), BeforeMono: 10 * time.Millisecond, AfterMono: 10 * time.Millisecond, WallAfter: opt.Some(baseTime.Add(72 * time.Hour))},
+				{Kind: workload.ClockSet{Target: baseTime}, BeforeEvents: 2, AfterEvents: opt.Some(2), BeforeMono: 10 * time.Millisecond, AfterMono: 110 * time.Millisecond, WallAfter: opt.Some(baseTime)},
+				{Kind: workload.ClockSet{Target: baseTime.Add(72 * time.Hour)}, BeforeEvents: 2, AfterEvents: opt.Some(2), BeforeMono: 61*time.Second + 110*time.Millisecond, AfterMono: 61*time.Second + 110*time.Millisecond, WallAfter: opt.Some(baseTime.Add(72 * time.Hour))},
+			},
+		}}
+		ev := []workload.EventTiming{
+			{Life: 0, Mono: 0}, {Life: 0, Mono: 5 * time.Millisecond},
+			{Life: 0, Mono: 61*time.Second + 110*time.Millisecond}, {Life: 0, Mono: 61*time.Second + 110*time.Millisecond},
+		}
+		ops := []history.Op{
+			{ID: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Life: 0, Body: history.ExecuteTxRequest{}}},
+			{ID: 1, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Life: 0, Body: history.ExecuteTxRequest{}}},
+		}
+		// 10ms before + 100ms RPC at +72h earns 2.75s, plus 60s unseen at final +72h earns 25m -> 25m2.75s.
+		// Using next.wallHi instead of moveWMax on the 100ms RPC drops the 2.5s gain (leaving 25m0.25s).
+		vs, err := clockcheck.Check(clockcheck.Input{
+			CommitsByShard: map[ids.ShardID][]history.Commit{
+				shard0: {
+					{LSN: 1, Data: mustEncodeEntry(t, baseTime, baseTime)},
+					{LSN: 2, Data: mustEncodeEntry(t, baseTime.Add(72*time.Hour), baseTime.Add(72*time.Hour))},
+				},
+			},
+			Ops:          ops,
+			CommitOp:     map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1},
+			Lives:        lives,
+			Events:       ev,
+			TTLDeletions: []clockcheck.TTLDeletion{{Shard: shard0, LSN: 2, Deadline: ids.EpochMicrosOf(baseTime.Add(25*time.Minute + 2*time.Second))}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireNoViolations(t, vs)
 	})
 }

@@ -1,7 +1,10 @@
 package clockcheck
 
 import (
+	"fmt"
 	"math"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -10,6 +13,15 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/workload"
 )
+
+// unseenSpan records a contiguous slice of monotonic time earned under wallHi
+// that may not yet have been observed by uptime.Tracker. isAdv marks time from
+// ClockAdvance rather than real elapsed monotonic time.
+type unseenSpan struct {
+	dur    time.Duration
+	isAdv  bool
+	wallHi ids.EpochMicros
+}
 
 // clockState represents the server clock bounds during state k of a life,
 // where state 0 is before any move and state k+1 is immediately after moves[k].
@@ -22,42 +34,111 @@ type clockState struct {
 	// startMonoLo is the earliest harness monotonic time at which the server
 	// could have entered this state (used to upper-bound real elapsed time).
 	startMonoLo time.Duration
-	// startDMax is the largest possible D at the moment this state begins
-	// assuming the uptime tracker sampled at or before startMonoLo.
-	startDMax ids.EpochMicros
-	// unseenBaseD, unseenM, and unseenAdv bound a delayed reading whose
-	// lastClock lagged behind startMonoLo by up to unseenM (including up to
-	// unseenAdv from un-flushed ClockAdvance steps).
+	// unseenBaseD and unseen bound D for any reading schedule whose lastClock
+	// lagged behind startMonoLo by up to uptimeSaveInterval of real time plus
+	// any un-flushed ClockAdvance spans, tagging each span with the wall
+	// ceiling under which it was earned.
 	unseenBaseD ids.EpochMicros
-	unseenM     time.Duration
-	unseenAdv   time.Duration
+	unseen      []unseenSpan
 	// endDMax is the largest possible D at the moment this state can end.
 	endDMax ids.EpochMicros
 }
 
 func (st clockState) dMaxAt(mono time.Duration, wallHi ids.EpochMicros) ids.EpochMicros {
 	dt := max(0, mono-st.startMonoLo)
-	p1 := advanceDMax(st.startDMax, dt, wallHi)
-	p2 := advanceDMax(st.unseenBaseD, addDurSat(st.unseenM, dt), wallHi)
-	return max(p1, p2)
+	ub, us := advanceUnseen(st.unseenBaseD, st.unseen, dt, 0, wallHi)
+	return evalUnseen(ub, us, wallHi)
 }
 
-func advanceUnseen(baseD ids.EpochMicros, unseenM, unseenAdv, realDelta, advDelta time.Duration, wallHi ids.EpochMicros) (ids.EpochMicros, time.Duration, time.Duration) {
-	rd := max(0, realDelta)
-	if rd >= uptimeSaveInterval {
-		unseenAdv = 0
+func appendUnseenSpan(spans []unseenSpan, dur time.Duration, isAdv bool, wallHi ids.EpochMicros) []unseenSpan {
+	if dur <= 0 {
+		return spans
 	}
-	total := addDurSat(unseenM, rd)
-	capDur := addDurSat(uptimeSaveInterval, unseenAdv)
-	if total > capDur {
-		baseD = advanceDMax(baseD, total-capDur, wallHi)
-		total = capDur
+	if n := len(spans); n > 0 && spans[n-1].isAdv == isAdv && spans[n-1].wallHi == wallHi {
+		spans[n-1].dur = addDurSat(spans[n-1].dur, dur)
+		return spans
+	}
+	return append(spans, unseenSpan{dur: dur, isAdv: isAdv, wallHi: wallHi})
+}
+
+// flushWallHi returns the highest wallHi among spans overlapping real offset
+// [0, limit] measured across non-advance spans from spans[0].
+func flushWallHi(spans []unseenSpan, limit time.Duration) ids.EpochMicros {
+	hi := spans[0].wallHi
+	var realOff time.Duration
+	for _, s := range spans {
+		if realOff > limit {
+			break
+		}
+		if s.wallHi > hi {
+			hi = s.wallHi
+		}
+		if !s.isAdv {
+			realOff = addDurSat(realOff, s.dur)
+		}
+	}
+	return hi
+}
+
+func advanceUnseen(baseD ids.EpochMicros, spans []unseenSpan, realDelta, advDelta time.Duration, wallHi ids.EpochMicros) (ids.EpochMicros, []unseenSpan) {
+	out := slices.Clone(spans)
+	if realDelta > 0 {
+		out = appendUnseenSpan(out, realDelta, false, wallHi)
+	}
+	var totalReal time.Duration
+	for _, s := range out {
+		if !s.isAdv {
+			totalReal = addDurSat(totalReal, s.dur)
+		}
+	}
+	for len(out) > 0 {
+		if out[0].isAdv {
+			if totalReal < uptimeSaveInterval {
+				break
+			}
+			// An advance at real offset 0 must have been sampled by a reading
+			// in [0, uptimeSaveInterval].
+			baseD = advanceDMax(baseD, out[0].dur, flushWallHi(out, uptimeSaveInterval))
+			out = out[1:]
+			continue
+		}
+		if totalReal <= uptimeSaveInterval {
+			break
+		}
+		excess := totalReal - uptimeSaveInterval
+		take := min(excess, out[0].dur)
+		// Any reading observing the trimmed slice [0, take] occurred at or
+		// before take + uptimeSaveInterval.
+		baseD = advanceDMax(baseD, take, flushWallHi(out, addDurSat(take, uptimeSaveInterval)))
+		out[0].dur -= take
+		totalReal -= take
+		if out[0].dur == 0 {
+			out = out[1:]
+		}
 	}
 	if advDelta > 0 {
-		total = addDurSat(total, advDelta)
-		unseenAdv = addDurSat(unseenAdv, advDelta)
+		out = appendUnseenSpan(out, advDelta, true, wallHi)
 	}
-	return baseD, total, unseenAdv
+	return baseD, out
+}
+
+func evalUnseen(baseD ids.EpochMicros, spans []unseenSpan, wallHi ids.EpochMicros) ids.EpochMicros {
+	if len(spans) == 0 {
+		return baseD
+	}
+	suffixHi := make([]ids.EpochMicros, len(spans))
+	hi := wallHi
+	for i := len(spans) - 1; i >= 0; i-- {
+		if spans[i].wallHi > hi {
+			hi = spans[i].wallHi
+		}
+		suffixHi[i] = hi
+	}
+	d := baseD
+	for i, s := range spans {
+		d = advanceDMax(d, s.dur, suffixHi[i])
+	}
+	return d
 }
 
 type lifeModel struct {
@@ -135,7 +216,6 @@ func newClockModel(lives []workload.LifeClock, events []workload.EventTiming) *c
 			shift:       0,
 			monoAdvance: 0,
 			startMonoLo: 0,
-			startDMax:   dBoot,
 			unseenBaseD: dBoot,
 			endDMax:     dBoot,
 		}
@@ -148,7 +228,6 @@ func newClockModel(lives []workload.LifeClock, events []workload.EventTiming) *c
 				shift:       0,
 				monoAdvance: 0,
 				startMonoLo: 0,
-				startDMax:   dBoot,
 				unseenBaseD: dBoot,
 				endDMax:     dBoot,
 			}
@@ -158,11 +237,11 @@ func newClockModel(lives []workload.LifeClock, events []workload.EventTiming) *c
 			// Advance D across state j up to the moment move j completes.
 			realBefore := max(0, mv.BeforeMono-cur.startMonoLo)
 			rpcDur := max(0, mv.AfterMono-mv.BeforeMono)
-			dMid := cur.dMaxAt(mv.BeforeMono, cur.wallHi)
 			states[j].endDMax = max(states[j].endDMax, cur.dMaxAt(mv.AfterMono, cur.wallHi))
 
 			next := cur
 			next.startMonoLo = max(0, mv.AfterMono)
+			var advDelta time.Duration
 			switch k := mv.Kind.(type) {
 			case workload.ClockSet:
 				t := ids.EpochMicrosOf(k.Target)
@@ -171,13 +250,8 @@ func newClockModel(lives []workload.LifeClock, events []workload.EventTiming) *c
 				}
 				next.pinned = true
 				next.wallLo, next.wallHi = t, t
-				moveWMax := max(cur.wallHi, next.wallHi)
-				ub, um, ua := advanceUnseen(cur.unseenBaseD, cur.unseenM, cur.unseenAdv, realBefore, 0, cur.wallHi)
-				ub, um, ua = advanceUnseen(ub, um, ua, rpcDur, 0, moveWMax)
-				next.startDMax = max(dMid, states[j].endDMax)
-				next.unseenBaseD, next.unseenM, next.unseenAdv = ub, um, ua
-				next.endDMax = next.dMaxAt(mv.AfterMono, moveWMax)
 			case workload.ClockAdvance:
+				advDelta = k.By
 				next.monoAdvance = addDurSat(cur.monoAdvance, k.By)
 				if wa, ok := mv.WallAfter.Get(); ok {
 					t := ids.EpochMicrosOf(wa)
@@ -190,24 +264,17 @@ func newClockModel(lives []workload.LifeClock, events []workload.EventTiming) *c
 					next.wallLo = addMicrosSat(cur.wallLo, microsFloor(k.By))
 					next.wallHi = addMicrosSat(cur.wallHi, microsCeil(k.By))
 				}
-				moveWMax := max(cur.wallHi, next.wallHi)
-				ub, um, ua := advanceUnseen(cur.unseenBaseD, cur.unseenM, cur.unseenAdv, realBefore, 0, cur.wallHi)
-				ub, um, ua = advanceUnseen(ub, um, ua, rpcDur, k.By, moveWMax)
-				next.startDMax = advanceDMax(max(dMid, states[j].endDMax), addDurSat(k.By, rpcDur), moveWMax)
-				next.unseenBaseD, next.unseenM, next.unseenAdv = ub, um, ua
-				next.endDMax = next.dMaxAt(mv.AfterMono, moveWMax)
 			case workload.ClockShift:
 				next.pinned = false
 				next.shift = addDurSat(cur.shift, k.By)
 				next.wallLo = addMicrosSat(ws, microsFloor(next.shift))
 				next.wallHi = addMicrosSat(we, microsCeil(next.shift))
-				moveWMax := max(cur.wallHi, next.wallHi)
-				ub, um, ua := advanceUnseen(cur.unseenBaseD, cur.unseenM, cur.unseenAdv, realBefore, 0, cur.wallHi)
-				ub, um, ua = advanceUnseen(ub, um, ua, rpcDur, 0, moveWMax)
-				next.startDMax = max(dMid, states[j].endDMax)
-				next.unseenBaseD, next.unseenM, next.unseenAdv = ub, um, ua
-				next.endDMax = next.dMaxAt(mv.AfterMono, moveWMax)
 			}
+			moveWMax := max(cur.wallHi, next.wallHi)
+			ub, us := advanceUnseen(cur.unseenBaseD, cur.unseen, realBefore, 0, cur.wallHi)
+			ub, us = advanceUnseen(ub, us, rpcDur, advDelta, moveWMax)
+			next.unseenBaseD, next.unseen = ub, us
+			next.endDMax = next.dMaxAt(mv.AfterMono, moveWMax)
 			states[j+1] = next
 			cur = next
 		}
@@ -367,10 +434,11 @@ func (m *clockModel) assignWindows(sid ids.ShardID, ops []history.Op, opIdxs []o
 		if i < len(lsns) {
 			lsn := lsns[i]
 			for l, lm := range m.lives {
-				if lm.life.EndLSN == nil {
+				endLSNs, hasEnd := lm.life.EndLSN.Get()
+				if !hasEnd {
 					continue
 				}
-				tail := lm.life.EndLSN[sid]
+				tail := endLSNs.ByShard[sid]
 				if lsn > tail {
 					lifeLo = max(lifeLo, l+1)
 				} else {
@@ -495,9 +563,62 @@ func (m *clockModel) validDate(w entryWindow, date ids.EpochMicros) bool {
 	return false
 }
 
-func (m *clockModel) maxDeletable(w entryWindow) (dlMax, wMax ids.EpochMicros, ok bool) {
+func (m *clockModel) formatWindow(sid ids.ShardID, w entryWindow, ops []history.Op, opIdx opt.Val[int]) string {
+	var b strings.Builder
+	if idx, ok := opIdx.Get(); ok && idx >= 0 && idx < len(ops) {
+		op := ops[idx]
+		life := -1
+		if op.Request != nil {
+			life = op.Request.Life
+		}
+		fmt.Fprintf(&b, "anchor=op[%d](id=%d life=%d ev=%d..%d outcome=%s) ", idx, op.ID, life, op.Invoked, op.Ended, op.Outcome)
+	} else {
+		b.WriteString("anchor=none ")
+	}
+	fmt.Fprintf(&b, "lives=%d..%d", w.lifeLo, w.lifeHi)
+	for l := w.lifeLo; l <= w.lifeHi; l++ {
+		lm := m.lives[l]
+		sp := w.bounds[l-w.lifeLo]
+		endStr := "unscanned"
+		if endLSNs, ok := lm.life.EndLSN.Get(); ok {
+			endStr = fmt.Sprintf("%d", endLSNs.ByShard[sid])
+		}
+		fmt.Fprintf(&b, " life[%d]{k=%d..%d mono=%s..%s wall=%d..%d wallLife=%s..%s monoElapsed=%s initPinned=%t endLSN=%s moves=[",
+			l, sp.kLo, sp.kHi, sp.monoLo, sp.monoHi, sp.wallLo, sp.wallHi,
+			lm.life.WallStart.UTC().Format(time.RFC3339Nano),
+			lm.life.WallEnd.UTC().Format(time.RFC3339Nano),
+			lm.monoElapsed, lm.initPinned, endStr)
+		for j, mv := range lm.life.Moves {
+			if j > 0 {
+				b.WriteString(",")
+			}
+			var kindStr string
+			switch k := mv.Kind.(type) {
+			case workload.ClockSet:
+				kindStr = "set:" + k.Target.UTC().Format(time.RFC3339Nano)
+			case workload.ClockAdvance:
+				kindStr = "adv:" + k.By.String()
+			case workload.ClockShift:
+				kindStr = "shift:" + k.By.String()
+			}
+			afterEv := "none"
+			if ae, ok := mv.AfterEvents.Get(); ok {
+				afterEv = fmt.Sprintf("%d", ae)
+			}
+			wallAfter := "none"
+			if wa, ok := mv.WallAfter.Get(); ok {
+				wallAfter = wa.UTC().Format(time.RFC3339Nano)
+			}
+			fmt.Fprintf(&b, "%d:%s(ev=%d..%s mono=%s..%s wallAfter=%s)", j, kindStr, mv.BeforeEvents, afterEv, mv.BeforeMono, mv.AfterMono, wallAfter)
+		}
+		b.WriteString("]}")
+	}
+	return b.String()
+}
+
+func (m *clockModel) maxDeletable(w entryWindow) (dlMax ids.EpochMicros, ok bool) {
 	if !m.enabled || !w.known {
-		return 0, 0, false
+		return 0, false
 	}
 	first := true
 	for l := w.lifeLo; l <= w.lifeHi; l++ {
@@ -514,22 +635,19 @@ func (m *clockModel) maxDeletable(w entryWindow) (dlMax, wMax ids.EpochMicros, o
 			if first || dl > dlMax {
 				dlMax = dl
 			}
-			if first || st.wallHi > wMax {
-				wMax = st.wallHi
-			}
 			first = false
 		}
 	}
-	return dlMax, wMax, !first
+	return dlMax, !first
 }
 
-func (m *clockModel) maxDeletableAtOpEnd(op history.Op) (dlMax, wMax ids.EpochMicros, ok bool) {
+func (m *clockModel) maxDeletableAtOpEnd(op history.Op) (dlMax ids.EpochMicros, ok bool) {
 	if !m.enabled || op.Request == nil {
-		return 0, 0, false
+		return 0, false
 	}
 	life := op.Request.Life
 	if life < 0 || life >= len(m.lives) {
-		return 0, 0, false
+		return 0, false
 	}
 	lm := m.lives[life]
 	kLo := m.bootKLo(lm)

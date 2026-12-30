@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness"
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/check/authcheck"
+	"github.com/osmiadb/osmia/test/harness/check/clockcheck"
 	"github.com/osmiadb/osmia/test/harness/check/diskfullcheck"
 )
 
@@ -222,6 +223,7 @@ func completionOutcomeProblems(size harness.Size, rep *harness.FaultReport) []st
 		{check.DMLJobSceneNames(), "the DML job oracle checks"},
 		{check.CellSceneNames(), "the external cells"},
 		{check.TTLSceneNames(), "the table TTL checks"},
+		{clockcheck.CompletionSceneNames(), "the clock rules"},
 	}
 	for _, c := range checks {
 		if missing := scenes.Missing(c.names); len(missing) > 0 {

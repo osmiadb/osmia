@@ -6,6 +6,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"maps"
+	"math"
+	"math/bits"
 	"slices"
 	"time"
 
@@ -96,6 +98,8 @@ type shardDeletionState struct {
 	dlq             map[string]dlqEntry
 	dlqBytes        map[ids.ObjectID]uint64
 	dlqTenBytes     map[consumerTenantKey]uint64
+	dlqShardMeta    map[ids.ObjectID]consumerkey.ConsumerShardMeta
+	dlqTenantStats  map[consumerTenantKey]consumerkey.ConsumerTenantStats
 	dlqConvergedTen map[ids.ObjectID]uint64
 	inflight        map[string]uint64
 	completed       map[string]completedEntry
@@ -172,6 +176,8 @@ func (d *deletionChecker) shardState(sid ids.ShardID) *shardDeletionState {
 			dlq:             map[string]dlqEntry{},
 			dlqBytes:        map[ids.ObjectID]uint64{},
 			dlqTenBytes:     map[consumerTenantKey]uint64{},
+			dlqShardMeta:    map[ids.ObjectID]consumerkey.ConsumerShardMeta{},
+			dlqTenantStats:  map[consumerTenantKey]consumerkey.ConsumerTenantStats{},
 			dlqConvergedTen: map[ids.ObjectID]uint64{},
 			inflight:        map[string]uint64{},
 			completed:       map[string]completedEntry{},
@@ -189,7 +195,7 @@ func (d *deletionChecker) observe(de decodedShardEntry) {
 	lsn := de.commit.LSN
 	e := de.entry
 	st := d.shardState(sid)
-	dlMax, _, hasDL := d.model.maxDeletable(de.win)
+	dlMax, hasDL := d.model.maxDeletable(de.win)
 
 	var ranges []logentry.TableDeleteRange
 	appendedStreamBytes := map[ids.ObjectID]uint64{}
@@ -263,13 +269,25 @@ func (d *deletionChecker) observe(de decodedShardEntry) {
 		streamPreTenBytes[tk] += add
 	}
 
-	dlqPreBytes := maps.Clone(st.dlqBytes)
-	for cid, add := range newDLQPutBytes {
-		dlqPreBytes[cid] += add
+	dlqPreBytes := make(map[ids.ObjectID]uint64, len(st.dlqBytes)+len(st.dlqShardMeta)+len(newDLQPutBytes))
+	for cid, b := range st.dlqBytes {
+		dlqPreBytes[cid] = b
 	}
-	dlqPreTenBytes := maps.Clone(st.dlqTenBytes)
+	for cid, meta := range st.dlqShardMeta {
+		dlqPreBytes[cid] = satAddUint64(dlqPreBytes[cid], satAddUint64(meta.ShardInStreamRedrivenBytes, meta.ShardOutOfStreamBytes))
+	}
+	for cid, add := range newDLQPutBytes {
+		dlqPreBytes[cid] = satAddUint64(dlqPreBytes[cid], add)
+	}
+	dlqPreTenBytes := make(map[consumerTenantKey]uint64, len(st.dlqTenBytes)+len(st.dlqTenantStats)+len(newDLQPutTenBytes))
+	for tk, b := range st.dlqTenBytes {
+		dlqPreTenBytes[tk] = b
+	}
+	for tk, ts := range st.dlqTenantStats {
+		dlqPreTenBytes[tk] = satAddUint64(dlqPreTenBytes[tk], satAddUint64(ts.InStreamRedrivenBytes, ts.OutOfStreamBytes))
+	}
 	for tk, add := range newDLQPutTenBytes {
-		dlqPreTenBytes[tk] += add
+		dlqPreTenBytes[tk] = satAddUint64(dlqPreTenBytes[tk], add)
 	}
 	dlqConvergedTen := maps.Clone(st.dlqConvergedTen)
 
@@ -419,7 +437,7 @@ func (d *deletionChecker) checkPointDelete(
 			if ms, ok := cfg.deadLetterMaxSize.Get(); ok {
 				pre := dlqPreBytes[ev.consumer]
 				om := inflightOmittedBytes[ev.consumer]
-				if pre+om > ms {
+				if satAddUint64(pre, om) > ms {
 					consumeBudget(&pre, &om, ev.size)
 					dlqPreBytes[ev.consumer] = pre
 					inflightOmittedBytes[ev.consumer] = om
@@ -429,14 +447,14 @@ func (d *deletionChecker) checkPointDelete(
 			if mpt, ok := cfg.deadLetterMaxSizePerTenant.Get(); ok {
 				preTen := dlqPreTenBytes[tk]
 				omTen := inflightOmittedTenBytes[tk]
-				if preTen+omTen > mpt {
+				if satAddUint64(preTen, omTen) > mpt {
 					consumeBudget(&preTen, &omTen, ev.size)
 					dlqPreTenBytes[tk] = preTen
 					inflightOmittedTenBytes[tk] = omTen
 					return
 				}
 				convTen := dlqConvergedTen[ev.consumer]
-				if convTen+omTen > mpt {
+				if satAddUint64(convTen, omTen) > mpt {
 					consumeBudget(&convTen, &omTen, ev.size)
 					dlqConvergedTen[ev.consumer] = convTen
 					inflightOmittedTenBytes[tk] = omTen
@@ -561,7 +579,14 @@ func (d *deletionChecker) applyPut(
 		}
 		if cid, err := consumerkey.DecodeConsumerShardMetaKey(key); err == nil {
 			if meta, merr := consumerkey.DecodeConsumerShardMeta(val); merr == nil {
+				st.dlqShardMeta[cid] = meta
 				st.dlqConvergedTen[cid] = meta.ConvergedPerTenantBytes
+			}
+			return
+		}
+		if cid, tn, err := consumerkey.DecodeConsumerTenantStatsKey(key); err == nil {
+			if ts, terr := consumerkey.DecodeConsumerTenantStats(val); terr == nil {
+				st.dlqTenantStats[consumerTenantKey{consumer: cid, tenant: tn}] = ts
 			}
 			return
 		}
@@ -693,6 +718,17 @@ func (d *deletionChecker) applyRangeDelete(sid ids.ShardID, lsn logentry.LSN, op
 			delete(st.completed, ks)
 		}
 	}
+	for cid := range st.dlqShardMeta {
+		if inRange(r, consumerkey.ConsumerShardMetaKey(cid)) {
+			delete(st.dlqShardMeta, cid)
+			delete(st.dlqConvergedTen, cid)
+		}
+	}
+	for tk := range st.dlqTenantStats {
+		if tkBytes, err := consumerkey.ConsumerTenantStatsKey(tk.consumer, tk.tenant); err == nil && inRange(r, tkBytes) {
+			delete(st.dlqTenantStats, tk)
+		}
+	}
 	for ks, active := range st.activeIdem {
 		if inRange(r, []byte(ks)) {
 			d.closeIdemEpoch(sid, ks, active, lsn, opIdx, win)
@@ -722,87 +758,17 @@ func (d *deletionChecker) removeDeletedState(sid ids.ShardID, lsn logentry.LSN, 
 		delete(st.completed, ks)
 	}
 	delete(st.inflight, ks)
+	if cid, err := consumerkey.DecodeConsumerShardMetaKey([]byte(ks)); err == nil {
+		delete(st.dlqShardMeta, cid)
+		delete(st.dlqConvergedTen, cid)
+	} else if cid, tn, err := consumerkey.DecodeConsumerTenantStatsKey([]byte(ks)); err == nil {
+		delete(st.dlqTenantStats, consumerTenantKey{consumer: cid, tenant: tn})
+	}
 	if active, ok := st.activeIdem[ks]; ok {
 		d.closeIdemEpoch(sid, ks, active, lsn, opIdx, win)
 		delete(st.activeIdem, ks)
 	}
 }
-
-var isMetaStatement = statements.NewTable(statements.Cases[bool]{
-	Select:                 false,
-	Explain:                false,
-	Insert:                 false,
-	Update:                 false,
-	Delete:                 false,
-	TruncateTable:          false,
-	SetAutoIncrement:       false,
-	Emit:                   false,
-	Cancel:                 false,
-	Ack:                    false,
-	Nak:                    false,
-	Defer:                  false,
-	Term:                   false,
-	InsertIntoDeadLetters:  false,
-	RedriveFromDeadLetters: false,
-	DeleteFromDeadLetters:  false,
-	SeekConsumer:           false,
-	TruncateStream:         false,
-	TruncateQueue:          false,
-	TriggerSchedule:        false,
-	PurgeTenant:            false,
-	FenceTenant:            false,
-	UnfenceTenant:          false,
-	CreateSchema:           true,
-	DropSchema:             true,
-	CreateType:             true,
-	DropType:               true,
-	CreateTable:            true,
-	AlterTable:             true,
-	DropTable:              true,
-	CreateStream:           true,
-	AlterStream:            true,
-	DropStream:             true,
-	CreateQueue:            true,
-	AlterQueue:             true,
-	DropQueue:              true,
-	CreateConsumer:         true,
-	AlterConsumer:          true,
-	DropConsumer:           true,
-	CreateSchedule:         true,
-	AlterSchedule:          true,
-	DropSchedule:           true,
-	CreateRole:             true,
-	DropRole:               true,
-	Grant:                  true,
-	Revoke:                 true,
-	CreateToken:            true,
-	AlterToken:             true,
-	DropToken:              true,
-	CreateTokenIssuer:      true,
-	AlterTokenIssuer:       true,
-	DropTokenIssuer:        true,
-	StartJob:               false,
-	PauseJob:               true,
-	ResumeJob:              true,
-	KillJob:                true,
-	PauseConsumer:          false,
-	ResumeConsumer:         false,
-	PauseQueue:             false,
-	ResumeQueue:            false,
-	PauseSchedule:          false,
-	ResumeSchedule:         false,
-	PauseOutbox:            false,
-	ResumeOutbox:           false,
-	PauseBackground:        false,
-	ResumeBackground:       false,
-	DropOutbox:             false,
-	KillQuery:              false,
-	KillWatch:              false,
-	AlterCluster:           true,
-	Begin:                  false,
-	Commit:                 false,
-	Rollback:               false,
-})
 
 func (d *deletionChecker) targetShard(op history.Op, key string, kt keyspace.Tenant) ids.ShardID {
 	if tnID, hasTn := kt.ID(); hasTn {
@@ -816,7 +782,7 @@ func (d *deletionChecker) targetShard(op history.Op, key string, kt keyspace.Ten
 		if err != nil {
 			continue
 		}
-		if isMetaStatement.Get(p.Statement.Kind()) {
+		if p.Statement.Kind().Class().Sends(statements.RpcExecuteCatalogTx) {
 			return shardmap.MetaID
 		}
 	}
@@ -917,7 +883,7 @@ func (d *deletionChecker) checkNonCommittingSecondRuns() {
 				if err != nil || string(append(prefix, key...)) != sk.key {
 					continue
 				}
-				dlMax, _, hasDL := d.model.maxDeletableAtOpEnd(op)
+				dlMax, hasDL := d.model.maxDeletableAtOpEnd(op)
 				if !hasDL {
 					continue
 				}
@@ -936,7 +902,7 @@ func (d *deletionChecker) checkTTLDeletions(ttls []TTLDeletion, entryWin map[che
 		if !ok {
 			return fmt.Errorf("clockcheck: TTL deletion references missing commit shard %q LSN %d", td.Shard, td.LSN)
 		}
-		dlMax, _, hasDL := d.model.maxDeletable(w)
+		dlMax, hasDL := d.model.maxDeletable(w)
 		if !hasDL {
 			continue
 		}
@@ -989,6 +955,14 @@ func isPreKeyOrReuseReason(reason string) bool {
 		return true
 	}
 	return false
+}
+
+func satAddUint64(a, b uint64) uint64 {
+	sum, carry := bits.Add64(a, b, 0)
+	if carry != 0 {
+		return math.MaxUint64
+	}
+	return sum
 }
 
 func deadlineReached(now, start ids.EpochMicros, dur ids.DurationMicros) bool {

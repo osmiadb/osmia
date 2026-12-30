@@ -219,9 +219,6 @@ type serverLife struct {
 	compactLoad   bool
 	compactStream bool
 	streamSeed    bool
-	// clockAt, when it is not zero, stops the clock of the operating
-	// system, as the server reads it, at this time before the server opens
-	// its storage. It needs the test-only build.
 	// holdSteps makes each step of the storage engine of the life wait
 	// until SIGTERM. It needs the test-only build, and a life without the
 	// small thresholds (serverSpec.HoldSteps).
@@ -408,9 +405,6 @@ func resolveBootClock(bc bootClock, now time.Time) opt.Val[time.Time] {
 	case nil:
 		return opt.None[time.Time]()
 	case clockAt:
-		if c.at.IsZero() {
-			return opt.None[time.Time]()
-		}
 		return opt.Some(c.at)
 	case clockAtOffset:
 		return opt.Some(now.Add(c.offset))
@@ -430,20 +424,26 @@ func uptimeFileExists(dataDir string) (bool, error) {
 	return false, fmt.Errorf("stat uptime file in %s: %w", dataDir, err)
 }
 
-func (l *serverLives) readLifeEndLSNs(ctx context.Context) map[ids.ShardID]logentry.LSN {
+func (l *serverLives) readLifeEndLSNs(ctx context.Context) (_ opt.Val[workload.LifeEndLSNs], err error) {
 	tmpDir, err := os.MkdirTemp(l.dir, "life-end-wal-*")
 	if err != nil {
-		return nil
+		return opt.None[workload.LifeEndLSNs](), fmt.Errorf("create temp directory for life end LSNs: %w", err)
 	}
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-	for _, from := range []string{filepath.Join(l.dir, removedWALDir), filepath.Join(l.dataDir, serverWALDir)} {
+	defer func() {
+		if rerr := os.RemoveAll(tmpDir); rerr != nil {
+			err = errors.Join(err, fmt.Errorf("remove temp directory %s for life end LSNs: %w", tmpDir, rerr))
+		}
+	}()
+	// Copy active walDir before removedWALDir so sealed immutable segments win
+	// if a segment name appears in both directories.
+	for _, from := range []string{filepath.Join(l.dataDir, serverWALDir), filepath.Join(l.dir, removedWALDir)} {
 		if err := copySegments(from, tmpDir); err != nil {
-			return nil
+			return opt.None[workload.LifeEndLSNs](), fmt.Errorf("copy WAL segments from %s for life end LSNs: %w", from, err)
 		}
 	}
 	entries, err := os.ReadDir(tmpDir)
 	if err != nil {
-		return nil
+		return opt.None[workload.LifeEndLSNs](), fmt.Errorf("list copied WAL segments for life end LSNs: %w", err)
 	}
 	hasWAL := false
 	for _, e := range entries {
@@ -453,11 +453,11 @@ func (l *serverLives) readLifeEndLSNs(ctx context.Context) map[ids.ShardID]logen
 		}
 	}
 	if !hasWAL {
-		return map[ids.ShardID]logentry.LSN{}
+		return opt.Some(workload.LifeEndLSNs{ByShard: map[ids.ShardID]logentry.LSN{}}), nil
 	}
 	frames, err := scanCopiedCommitLogFrames(ctx, tmpDir)
 	if err != nil {
-		return nil
+		return opt.None[workload.LifeEndLSNs](), fmt.Errorf("scan WAL frames for life end LSNs: %w", err)
 	}
 	endLSN := map[ids.ShardID]logentry.LSN{}
 	for _, fe := range frames {
@@ -466,15 +466,14 @@ func (l *serverLives) readLifeEndLSNs(ctx context.Context) map[ids.ShardID]logen
 			endLSN[sid] = fe.LSN
 		}
 	}
-	return endLSN
+	return opt.Some(workload.LifeEndLSNs{ByShard: endLSN}), nil
 }
 
-func (l *serverLives) startLifeClock(lifeIdx int, wallStart time.Time, prevKilled, uptimePresent, clockPattern bool) {
+func (l *serverLives) startLifeClock(lifeIdx int, wallStart time.Time, uptimePresent, clockPattern bool) {
 	l.clockMu.Lock()
 	lc := l.ensureLifeClockLocked(lifeIdx)
 	lc.Life = lifeIdx
 	lc.WallStart = wallStart
-	lc.PrevKilled = prevKilled
 	lc.UptimeFilePresent = uptimePresent
 	lc.ClockPattern = clockPattern
 	if clockPattern {
@@ -500,7 +499,7 @@ func (l *serverLives) recordInitClockSet(lifeIdx int, target time.Time) {
 	l.clockMu.Unlock()
 }
 
-func (l *serverLives) finishLifeClock(lifeIdx int, wallEnd time.Time, monoElapsed time.Duration, afterEv int, endLSN map[ids.ShardID]logentry.LSN) {
+func (l *serverLives) finishLifeClock(lifeIdx int, wallEnd time.Time, monoElapsed time.Duration, afterEv int, endLSN opt.Val[workload.LifeEndLSNs]) {
 	l.clockMu.Lock()
 	lc := l.ensureLifeClockLocked(lifeIdx)
 	lc.WallEnd = wallEnd
@@ -652,7 +651,7 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 	}
 	monoStart := clock.Monotonic()
 	l.rec.startLife(i, monoStart)
-	l.startLifeClock(i, wallStart, l.killed, uptimePresent, life.clockPattern)
+	l.startLifeClock(i, wallStart, uptimePresent, life.clockPattern)
 	if hasPin {
 		l.recordWallClockMoved(i)
 		l.recordInitClockSet(i, pinTime)
@@ -666,7 +665,7 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 	}
 	p, err := startServer(ctx, l.dir, fmt.Sprintf("life-%d.spec.json", i), spec, ctl, initReqs...)
 	if err != nil {
-		l.finishLifeClock(i, clock.Real{}.WallNow().Time(), max(0, clock.Monotonic().Sub(monoStart)), l.rec.eventCountAtomic(), nil)
+		l.finishLifeClock(i, clock.Real{}.WallNow().Time(), max(0, clock.Monotonic().Sub(monoStart)), l.rec.eventCountAtomic(), opt.None[workload.LifeEndLSNs]())
 		return check.Stop{}, nil, 0, err
 	}
 	if p.control != nil {
@@ -736,18 +735,25 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 			loadErr = readySelfStop(p, life.selfStop)
 		}
 		if loadErr == nil && life.sqlCLIPagination {
-			if target, ok := pickSQLCLIPageTarget(l.run.seed, l.plan, l.rec.history(), i); ok {
-				var c *control
-				if cliAdvance {
-					c = p.control
-				}
-				pastLimit, cliVs, cliErr := l.runSQLCLIPagination(ctx, i, p.addr, c, target)
-				if cliErr != nil {
-					loadErr = cliErr
-				} else {
-					l.cliViolations = append(l.cliViolations, cliVs...)
-					if pastLimit {
-						l.scenes[check.SceneSQLCLIPaginationPastSnapshotLimit]++
+			if l.killed {
+				// PromoteOps runs after FinalReads and inserts marker rows, so
+				// re-read marker before selecting a pagination target.
+				loadErr = sendAll(ctx, p.addr, history.EntryHTTPJSON, l.auth, i, l.driver(), []workload.TxOp{workload.QueryStepOp("", workload.SelectAll(workload.MarkerTable))}, l.rec)
+			}
+			if loadErr == nil {
+				if target, ok := pickSQLCLIPageTarget(l.run.seed, l.plan, l.rec.history(), i); ok {
+					var c *control
+					if cliAdvance {
+						c = p.control
+					}
+					pastLimit, cliVs, cliErr := l.runSQLCLIPagination(ctx, i, p.addr, c, target)
+					if cliErr != nil {
+						loadErr = cliErr
+					} else {
+						l.cliViolations = append(l.cliViolations, cliVs...)
+						if pastLimit {
+							l.scenes[check.SceneSQLCLIPaginationPastSnapshotLimit]++
+						}
 					}
 				}
 			}
@@ -805,12 +811,13 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 		endSig = 0
 	}
 	stop, ran, err := endServer(p, l.dir, i, endSig)
-	var endLSN map[ids.ShardID]logentry.LSN
+	var endLSN opt.Val[workload.LifeEndLSNs]
+	var endLSNErr error
 	if life.flip == nil && life.want == "" {
-		endLSN = l.readLifeEndLSNs(ctx)
+		endLSN, endLSNErr = l.readLifeEndLSNs(ctx)
 	}
 	l.finishLifeClock(i, clock.Real{}.WallNow().Time(), max(0, clock.Monotonic().Sub(monoStart)), l.rec.eventCountAtomic(), endLSN)
-	if err = errors.Join(loadErr, err); err != nil {
+	if err = errors.Join(loadErr, err, endLSNErr); err != nil {
 		return check.Stop{}, nil, 0, err
 	}
 	stop.Terminated = terminated && ran && stop.Stopped
@@ -1154,7 +1161,7 @@ func serverClockPattern(s Seed, plan workload.TxLoad, pattern int) (steps []work
 	third := max(1, events/3)
 	switch pattern {
 	case clockPatternAheadAndBack:
-		days := time.Duration(2+r.IntN(6)) * 24 * time.Hour
+		days := time.Duration(workload.ClockPatternMinForwardDays+r.IntN(workload.ClockPatternMaxForwardDays-workload.ClockPatternMinForwardDays+1)) * 24 * time.Hour
 		mins := time.Duration(1+r.IntN(3)) * time.Minute
 		at0 := 1 + r.IntN(third)
 		at1 := at0 + 1 + r.IntN(third)
@@ -1175,9 +1182,9 @@ func serverClockPattern(s Seed, plan workload.TxLoad, pattern int) (steps []work
 			at2 = at1 + 1
 		}
 		return []workload.ClockStep{
-			{At: at0, Kind: workload.StepWall{By: -time.Hour}},
-			{At: at1, Kind: workload.StepAdvance{By: time.Hour}},
-			{At: at2, Kind: workload.StepWall{By: time.Hour}},
+			{At: at0, Kind: workload.StepWall{By: -workload.ClockPatternMaxBackward}},
+			{At: at1, Kind: workload.StepAdvance{By: workload.ClockPatternMaxBackward}},
+			{At: at2, Kind: workload.StepWall{By: workload.ClockPatternMaxBackward}},
 		}, 0
 	case clockPatternSleep:
 		hours := time.Duration(2+r.IntN(22)) * time.Hour
@@ -1186,9 +1193,9 @@ func serverClockPattern(s Seed, plan workload.TxLoad, pattern int) (steps []work
 			{At: at0, Kind: workload.StepWall{By: hours}},
 		}, 0
 	default:
-		offset := time.Duration(2+r.IntN(6)) * 24 * time.Hour
+		offset := time.Duration(workload.ClockPatternMinForwardDays+r.IntN(workload.ClockPatternMaxForwardDays-workload.ClockPatternMinForwardDays+1)) * 24 * time.Hour
 		if r.IntN(2) == 0 {
-			offset = -time.Hour
+			offset = -workload.ClockPatternMaxBackward
 		}
 		at0 := 1 + r.IntN(max(1, events/2))
 		return []workload.ClockStep{

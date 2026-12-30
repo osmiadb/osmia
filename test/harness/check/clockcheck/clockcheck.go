@@ -62,6 +62,19 @@ func SceneNames() []string {
 	}
 }
 
+// CompletionSceneNames returns the clockcheck scenes required in every
+// completion run. SceneIdemSecondRunChecked fires only when a non-committing
+// second run overlaps an active idempotency epoch, which does not occur in a
+// healthy load.
+func CompletionSceneNames() []string {
+	return []string{
+		SceneTTLChecked,
+		SceneStreamMaxAgeChecked,
+		SceneDLQAgeChecked,
+		SceneCompletedAgeChecked,
+	}
+}
+
 // MaxSnapshotAge is the longest monotonic duration a committed transaction may
 // hold its snapshot.
 const MaxSnapshotAge = 5 * time.Minute
@@ -179,7 +192,7 @@ func Check(in Input) ([]history.Violation, error) {
 			}
 		}
 		decoded[sid] = entries
-		checkStampAndDate(m, sid, entries, f)
+		checkStampAndDate(m, sid, entries, in.Ops, f)
 	}
 
 	del := newDeletionChecker(sm, layout, m, in.Ops, f)

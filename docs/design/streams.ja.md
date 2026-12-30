@@ -193,7 +193,7 @@ EMIT ASYNC INTO shop.card_refresh (shop, customer, name, phone, version)
 * **配送の保証：**
   * **送信元との原子性：** 送信元トランザクションがコミットしたときにだけ Outbox に入り、アボートしたときは一切配送されない。
   * **ちょうど 1 回の格納：** コミットした各イベントは、宛先テナントが [`PURGE TENANT`](tenants.ja.md#truncate-と-purge) で消去されない限り（[冪等キー](transactions.ja.md#冪等キーidempotency_key)の `TX-6` と同じく、`PURGE TENANT` は 24 時間以内の物理消去 `SE-8` のため宛先テナントの受信重複排除記録も消去する）、リーダー交代、通信断、シャードの分割・移動、`PIN TENANT` / `UNPIN TENANT` を挟んでも、送信元が採番した `_event_id` および `_caused_by` のまま宛先 Stream または Queue へ重複なくちょうど 1 回格納される（`EV-11`。[不変条件](architecture.ja.md#不変条件)）。
-  * **因果時刻（厳密単調 HLC）：** イベントの `_emitted_at` には送信元トランザクションのコミット時刻 $T_1$ がそのまま保存され、宛先シャードは $T_1$ より後の Hybrid Logical Clock 時刻 $T_3$（$T_3 \ge T_1 + 1\,\mu\text{s}$）で格納を確定して `_visible_at = T_3` と宛先の `_seq` を付与し、格納確認応答で $T_3$ を送信元へ返す。送信元シャードは自シャードの HLC を $T_3$ より後に進めた時刻 $T_4$（$T_1 < T_3 < T_4$）で送信 Outbox からの削除を確定し、それ以降の宛先重複排除記録の退役も $T_4$ 以降で確定する（[トランザクションの時刻](transactions.ja.md#トランザクションの時刻)、[バックアップと復元](operations.ja.md#バックアップと復元)）。
+  * **因果順序（厳密単調 HLC）：** イベントの `_emitted_at` には送信元トランザクションのコミット時刻が、`_visible_at` には宛先シャードで格納を確定したコミット時刻が入る。宛先シャードは、送信元トランザクションの論理時刻 $T_1$ より後の論理時刻 $T_3$（$T_3 \ge T_1 + 1\,\mu\text{s}$）で格納を確定して宛先の `_seq` を付与し、格納確認応答で $T_3$ を送信元へ返す。送信元シャードは $T_3$ より後の論理時刻 $T_4$（$T_1 < T_3 < T_4$）で送信 Outbox からの削除を確定し、それ以降の宛先重複排除記録の退役も $T_4$ 以降で確定する（[時刻](transactions.ja.md#時刻)、[バックアップと復元](operations.ja.md#バックアップと復元)）。
   * **順序保証と非閉塞：** 同じ送信元パーティション（同一の送信元テナント、または Global Shard）から同じ宛先パーティション（同一の宛先テナント、またはグローバル対象の Global Shard）の同じ対象（Stream または Queue）へ発行されたイベントは、送信元のコミット順（同じトランザクション内では文の実行順、`FROM` では `ORDER BY` の順）どおりに宛先へ格納される。異なる宛先パーティションへの配送は独立して進み、特定の宛先テナントの [`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) や一部シャードの一時障害が他の宛先への配送を塞ぐ（Head-of-Line ブロッキングを起こす）ことはない。
 * **送信元 Outbox の容量上限と待機：**
   * 未配送の送信 Outbox バイト量は 2 段で上限を持つ（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。1 段目は送信元・宛先パーティション・対象（Stream または Queue）の組ごとの上限、2 段目は送信元ごとの上限である。上限を超える `EMIT ASYNC INTO` は、組ごとの上限と送信元テナントごとの上限では `TENANT_QUOTA_EXCEEDED`、Global Shard 全体の上限では `BUFFER_FULL`（いずれも `metadata` に `limit = "outbox"` を付け、`objectType` と `objectName` は付けない。[エラー](api.ja.md#エラー)）で送信元トランザクションをアボートする。組ごとの上限があるため、配送が止まった 1 つの宛先が送信元の上限を使い切って、他の宛先や対象への発行を止めることはない。
@@ -244,7 +244,7 @@ EMIT INTO orders.payment_timers (order_id)
 * `VISIBLE AT` と `VISIBLE AFTER` に指定できる値の範囲（トランザクション時刻 `NOW()` から `365 日` 以内、超過は `INVALID_VALUE`）は、[設定値の範囲](limits.ja.md#設定値の範囲)にある。`VISIBLE AFTER` を指定した場合、指定時刻はコミット時刻にその期間を足した時刻となる。計算した結果が `TIMESTAMP` の値域を超える場合は、エラー（`VALUE_OUT_OF_RANGE`）とする。
 * `VISIBLE AT` に過去の時刻や `NOW()` を指定した場合、および `VISIBLE AFTER` に 0 以下の期間を指定した場合は、コミットと同時に見える。
 * `NAMED` の名前は、`TENANT KEY` Stream・Queue では対象オブジェクトとテナントの組ごとに、グローバル Stream・Queue では対象オブジェクトごとに一意とする。衝突を判定する対象は、まだ見えていないイベントだけである。
-* 「見えるようになった順」は、`_visible_at` の早い順であり、`_visible_at` が同じ場合は `_seq` の小さい順である。同じパーティションのイベントは、この順で待ち行列に並ぶ。時刻指定のイベントは、`EMIT` した順ではなく、この順で並ぶ。
+* 「見えるようになった順」は、イベントを見えるようにしたコミットの順である。同じコミットで見えるようになったイベントは、`_visible_at` の早い順に、`_visible_at` も同じ場合は `_seq` の小さい順に並ぶ。同じパーティションのイベントは、この順で待ち行列に並ぶ。時刻指定のイベントは、`EMIT` した順ではなく、この順で並ぶ。
 
 #### 未可視イベントの `receipt` と `EXTEND`
 
@@ -308,8 +308,8 @@ Schedule のティックも、`unsettled_events(<schedule>)`、`dead_letters(<sc
 | --- | --- | --- |
 | `_event_id` | `UUID` | イベントの ID（[識別子](#識別子)） |
 | `_seq` | `UINT64` | Stream または Queue（およびテナント）の中の番号（[識別子](#識別子)） |
-| `_emitted_at` | `TIMESTAMP` | `EMIT`（`EMIT ASYNC INTO` と削除フックによる発行を含む）した送信元トランザクションのコミット時刻（[トランザクションの時刻](transactions.ja.md#トランザクションの時刻)） |
-| `_visible_at` | `TIMESTAMP` | 見えるようになる時刻。同期 `EMIT INTO` では `VISIBLE AT` の時刻（`VISIBLE AFTER` ではコミット時刻にその期間を足した時刻）とコミット時刻の遅いほう（どちらもなければコミット時刻）。`EMIT ASYNC INTO` では宛先シャードで格納が確定した時刻（常に `_emitted_at` 以上） |
+| `_emitted_at` | `TIMESTAMP` | `EMIT`（`EMIT ASYNC INTO` と削除フックによる発行を含む）した送信元トランザクションのコミット時刻（[時刻](transactions.ja.md#時刻)） |
+| `_visible_at` | `TIMESTAMP` | 見えるようになる時刻。同期 `EMIT INTO` では `VISIBLE AT` の時刻（`VISIBLE AFTER` ではコミット時刻にその期間を足した時刻）とコミット時刻の遅いほう（どちらもなければコミット時刻）。`EMIT ASYNC INTO` では宛先シャードで格納を確定したコミット時刻（OS の時計が後ろへ動いた場合と、ノードの時計が違う場合は、`_emitted_at` より前になることがある） |
 | `_ordering_key` | `Nullable(STRING)` | 順序キー。付けていなければ `NULL` |
 | `_name` | `Nullable(STRING)` | `NAMED` で付けた名前（`EMIT ASYNC INTO` では常に `NULL`） |
 | `_headers` | `Map(STRING, STRING)` | 利用者が付与した[ヘッダ](#ヘッダ) |
@@ -332,7 +332,7 @@ ORDER BY _visible_at;
 * `TENANT KEY` Stream・Queue（および `TENANT KEY` Stream を購読する Consumer）に対して同じテナント型を `tenant` に指定したリクエストでは、そのテナントのイベントだけが見える。`tenant` を指定せずに全テナントを横断して読む場合は、`Query` RPC で `CROSS TENANT SELECT ...` を送る（通常 SQL で `tenant` を省いた場合は `INVALID_REQUEST`）。要る権限とパーティション軸の規則は、[読み書きできる範囲](tenants.ja.md#読み書きできる範囲)と[テナント ID を指定していないトランザクションの文](tenants.ja.md#テナント-id-を指定していないトランザクションの文)にある。
 * 並び順は、[行の順序](sql.ja.md#行の順序)に従う。順番に読むときは `FROM <stream>` では `ORDER BY _seq`、`scheduled_events()` では `ORDER BY _visible_at` を書く。[ページング](api.ja.md#ページング)で補う一意なキーは、`FROM <stream>` と `scheduled_events()` のどちらでも `_seq` である。キーの順に読める `ORDER BY` は、`FROM <stream>` では `_seq` だけのもの、`scheduled_events()` では `_visible_at` だけのものである。
 * 読んだところを覚えて `WHERE _seq > $last_seq` で続きを読むアプリは、`_seq` と一緒に、その読み取りの応答の `watermark` を保存し、次の読み取りの `min_watermark` に渡す。バックアップの時点へ戻した後は、失われたイベントの `_seq` を、別のイベントがもう一度使うことがあるためである。`WATERMARK_INVALID` を受けたときは、先頭から読み直し、`_event_id` で処理済みのイベントを除く（[`Watch` とウォーターマーク](api.ja.md#watch-とウォーターマーク)）。
-* `FROM <stream>` では `_seq` と `_emitted_at`、`scheduled_events()` では `_visible_at`・`_seq`・`_name`・`_event_id`（および `CROSS TENANT` クエリでの `TENANT KEY` 対象における `TENANT KEY` の列）への条件を書くと、読む範囲が、その範囲に狭まる。それ以外の条件（他の定義列への条件を含む）だけでは、対象パーティションの全体が読む範囲になる。トランザクション内の読み取りでは、読む範囲を競合の判定にも使う（[競合の条件](transactions.ja.md#競合の条件)）。
+* `FROM <stream>` では `_seq` と `_emitted_at`、`scheduled_events()` では `_visible_at`・`_seq`・`_name`・`_event_id`（および `CROSS TENANT` クエリでの `TENANT KEY` 対象における `TENANT KEY` の列）への条件を書くと、読む範囲が、その範囲に狭まる。ただし、`FROM <stream>` を `_seq` の順に[ページング](api.ja.md#ページング)する読み取りでは、`_emitted_at` への条件で狭まる範囲が、条件より広いことがある。`EMIT ASYNC INTO` で遅れて届いたイベントと、OS の時計が後ろへ動いた後のイベントは、`_seq` の順と `_emitted_at` の順が違うためである。広がる幅は、そのテナントでこれまでに最も大きかったずれである。それ以外の条件（他の定義列への条件を含む）だけでは、対象パーティションの全体が読む範囲になる。トランザクション内の読み取りでは、読む範囲を競合の判定にも使う（[競合の条件](transactions.ja.md#競合の条件)）。
 
 ## Stream のデータを消す
 

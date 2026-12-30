@@ -1000,7 +1000,7 @@ type OsmiaSnapshotOldestAgeSecondsMetric struct {
 // RegisterOsmiaSnapshotOldestAgeSeconds registers the gauge osmia_snapshot_oldest_age_seconds in r.
 // It fails when r has the metric already.
 func (r *Registry) RegisterOsmiaSnapshotOldestAgeSeconds() (*OsmiaSnapshotOldestAgeSecondsMetric, error) {
-	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_snapshot_oldest_age_seconds", Help: "The age of the oldest live snapshot of a transaction or a `Query`, in the time of the leader. 0 when no snapshot is live"}, nil)
+	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_snapshot_oldest_age_seconds", Help: "The age of the oldest live snapshot of a transaction or a `Query`, counted as running time, like its limit. 0 when no snapshot is live"}, nil)
 	if err := r.reg.Register(v); err != nil {
 		return nil, err
 	}
@@ -1015,7 +1015,7 @@ func (m *OsmiaSnapshotOldestAgeSecondsMetric) Set(n float64) { m.v.WithLabelValu
 // When f fails, r cannot collect the metric.
 // It fails when r has the metric already.
 func (r *Registry) RegisterOsmiaSnapshotOldestAgeSecondsFunc(f func() (float64, error)) error {
-	return r.reg.Register(funcCollector{desc: prometheus.NewDesc("osmia_snapshot_oldest_age_seconds", "The age of the oldest live snapshot of a transaction or a `Query`, in the time of the leader. 0 when no snapshot is live", nil, nil), typ: prometheus.GaugeValue, f: f})
+	return r.reg.Register(funcCollector{desc: prometheus.NewDesc("osmia_snapshot_oldest_age_seconds", "The age of the oldest live snapshot of a transaction or a `Query`, counted as running time, like its limit. 0 when no snapshot is live", nil, nil), typ: prometheus.GaugeValue, f: f})
 }
 
 // OsmiaCatalogVersionsMetric is the gauge osmia_catalog_versions in a Registry.

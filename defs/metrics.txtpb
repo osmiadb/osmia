@@ -223,7 +223,7 @@ metrics {
 metrics {
   name: "osmia_snapshot_oldest_age_seconds"
   type: METRIC_TYPE_GAUGE
-  description: "The age of the oldest live snapshot of a transaction or a `Query`, in the time of the leader. 0 when no snapshot is live"
+  description: "The age of the oldest live snapshot of a transaction or a `Query`, counted as running time, like its limit. 0 when no snapshot is live"
   nodes: METRIC_NODES_LEADER
 }
 metrics {

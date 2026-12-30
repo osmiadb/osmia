@@ -532,7 +532,7 @@ M12 以降で「どの Milestone が終われば、次にどれを並行して�
 * Journal。単一ノード構成のものと、`--in-memory` で使うものを作る。
 * State Machine。確定エントリを `LSN` の順に適用し、KV Store と Stream Store の 2 系統へ反映する。
 * 単一の `LSN` の時点のチェックポイント（[バックアップ・復旧・チェックポイント統一](design/architecture.ja.md#バックアップ復旧チェックポイント統一)）。復旧は、チェックポイントと WAL から行う。
-* 戻らないリーダーの時刻（[トランザクションの時刻](design/transactions.ja.md#トランザクションの時刻)）。
+* 戻らない論理時刻（[時刻](design/transactions.ja.md#時刻)）。
 * プロセスを止める場合（[プロセスを止める場合](design/errors-and-logs.ja.md#プロセスを止める場合)、[ディスクの空きと書き込みの失敗](design/operations.ja.md#ディスクの空きと書き込みの失敗)）。
 * 前方互換な符号化と、フォーマットの版（[アップグレード](design/operations.ja.md#アップグレード)）。
 * [境界のテスト](#境界のテスト)。
@@ -549,7 +549,7 @@ M12 以降で「どの Milestone が終われば、次にどれを並行して�
 * 止める点の総当たりで、TX-1 と TX-2 を、エントリの単位で照合する。1 つのエントリが持つテーブルの差分とイベントは、どの点で止めても、両方あるか、両方ないかである。
 * 書き込みの失敗と、破損の注入で、停止の照合が通る（EL-3）。破損として扱わない場合（[止まり続けるときの復旧](design/errors-and-logs.ja.md#止まり続けるときの復旧)）も、確かめる。
 * 再生の照合が通る。
-* OS の時計を戻しても、再起動しても、リーダーの時刻が戻らない（TX-7）。
+* OS の時計を戻しても、再起動しても、論理時刻が戻らない（TX-7）。
 * 符号化に、テスト専用の項目を足す。足す前のバイナリが、その項目を読み飛ばして、同じ状態を作る。
 * 場面：グループコミットの途中（書いた後、`fsync` の前）での、プロセスの強制終了。書きかけの WAL の末尾を切り詰める復旧。`fsync` の失敗と、書き込みの I/O エラーでの停止。チェックサムの不一致と、読み取りの I/O エラーでの停止。OS の時計が戻ること。テーブルの差分とイベントの両方を持つエントリ。結果が分からないまま終わった操作。
 
@@ -719,7 +719,7 @@ SQL の全体と、テーブルの機能を作る。この段階は、規則の�
 * 演算子と、優先順位（[演算子](design/expressions.ja.md#演算子)）。各型の算術の規則を含む（[各型の詳細仕様](design/types.ja.md#各型の詳細仕様)）（不在の親や欠損キーにおける空コレクション暗黙変換の廃止は [Milestone 23](#milestone-23名前付きパラメータと動的-sql) で行う）。
 * 条件式と、評価の順（[条件式](design/expressions.ja.md#条件式)、[評価の順](design/expressions.ja.md#評価の順)）。
 * スカラー関数（[スカラー関数](design/expressions.ja.md#スカラー関数)）。
-* `NOW()` で見える、トランザクションの時刻の規則（[トランザクションの時刻](design/transactions.ja.md#トランザクションの時刻)）。
+* `NOW()` で見える、トランザクションの時刻の規則（[時刻](design/transactions.ja.md#時刻)）。
 * バイナリに含める Unicode のデータ（[組み込みのデータ](design/operations.ja.md#組み込みのデータ)）。
 
 **後に回すもの**
@@ -1409,7 +1409,7 @@ Row-Indexed な `INSERT INTO <テーブル>`、`INSERT INTO dead_letters(<consum
 **作るもの**
 
 * `EMIT ASYNC INTO`：任意のトランザクションから任意の Stream・Queue（`TENANT KEY` 対象では宛先 `TENANT KEY` 列の明示指定を必須とし、グローバル対象も指定できる）へ非同期発行する構文と検証（`VALUES` 単発・複数行・`FROM <SELECT>` による宛先ファンアウト・`ORDERING KEY`・`HEADERS`・Row-Indexed 時の `ON ROW ERROR SKIP`、`VISIBLE AT` / `VISIBLE AFTER` / `NAMED` / `ON CONFLICT` 併用の `INVALID_REQUEST` 拒否、`RETURNING` での非コミット依存列・定義列（および一括 `ExecuteTx` と `CommitTx.steps` での `_emitted_at`・`_caused_by`）の返却と `_seq, _visible_at, _receipt` / `RETURNING *`（および対話型途中 `TransactionRequest.execute` での `_emitted_at`・`_caused_by`）拒否、送信元テナントあたり `64 MiB`・Global Shard 宛先パーティションあたり `64 MiB`・Global Shard 合計 `1 GiB`（`BUFFER_FULL`）の未排出上限検査）（[パーティションをまたぐ非同期発行（`EMIT ASYNC INTO`）](design/streams.ja.md#パーティションをまたぐ非同期発行emit-async-into)、[行単位エラーの捕捉とスキップ（`ON ROW ERROR SKIP`）](design/sql.ja.md#行単位エラーの捕捉とスキップon-row-error-skip)、[一括トランザクションの結果](design/transactions.ja.md#一括トランザクションの結果)、[gRPC サービス定義](design/api.ja.md#grpc-サービス定義)、[大きさと時間の上限](design/limits.ja.md#大きさと時間の上限)）。
-* 単一シャード Outbox・宛先 `inbox_dedup` / `retired_dedup`・厳密単調 HLC 伝播と時間バケット一括回収：送信元トランザクションの確定エントリ内での宛先 `target_object_id`・宛先別 `outbox_meta`（順序キー `(origin_shard_map_epoch, source_lsn, emit_ordinal)`）・発行時 `catalog_version` 付き不変列 ID TLV の UTC 1 時間バケット先頭キー `outbox_payload` の原子的書き込み、宛先シャード内部バッチ確定での `origin_default` 補完・送信元テナント ID を持たない `inbox_dedup` によるちょうど 1 回の格納・送信元→宛先→送信元 ACK 削除の厳密単調因果コミット時刻（$T_1 < T_3 < T_4$）、送信元 `T_4` 削除確認後の `retired_dedup` 移管と 2 時間経過後の `TableDeleteRange` 一括回収、および `outbox_meta` 消去後の `outbox_payload` 時間バケット（一部のみ完了した古い時間バケットや一部削除されたバケットに対するコピー退避ワーカーなしの直接 `TableDeleteRange` を含む）の一括回収、ならびに単一チェックポイント・状態の要約への統合（[パーティション横断の非同期 Outbox（`EMIT ASYNC INTO`）](design/architecture.ja.md#パーティション横断の非同期-outboxemit-async-into)、[トランザクションの時刻](design/transactions.ja.md#トランザクションの時刻)、[バックアップ・復旧・チェックポイント統一](design/architecture.ja.md#バックアップ復旧チェックポイント統一)）。
+* 単一シャード Outbox・宛先 `inbox_dedup` / `retired_dedup`・厳密単調 HLC 伝播と時間バケット一括回収：送信元トランザクションの確定エントリ内での宛先 `target_object_id`・宛先別 `outbox_meta`（順序キー `(origin_shard_map_epoch, source_lsn, emit_ordinal)`）・発行時 `catalog_version` 付き不変列 ID TLV の UTC 1 時間バケット先頭キー `outbox_payload` の原子的書き込み、宛先シャード内部バッチ確定での `origin_default` 補完・送信元テナント ID を持たない `inbox_dedup` によるちょうど 1 回の格納・送信元→宛先→送信元 ACK 削除の厳密単調な論理時刻（$T_1 < T_3 < T_4$）、送信元 `T_4` 削除確認後の `retired_dedup` 移管と 2 時間経過後の `TableDeleteRange` 一括回収、および `outbox_meta` 消去後の `outbox_payload` 時間バケット（一部のみ完了した古い時間バケットや一部削除されたバケットに対するコピー退避ワーカーなしの直接 `TableDeleteRange` を含む）の一括回収、ならびに単一チェックポイント・状態の要約への統合（[パーティション横断の非同期 Outbox（`EMIT ASYNC INTO`）](design/architecture.ja.md#パーティション横断の非同期-outboxemit-async-into)、[時刻](design/transactions.ja.md#時刻)、[バックアップ・復旧・チェックポイント統一](design/architecture.ja.md#バックアップ復旧チェックポイント統一)）。
 * テナントライフサイクル・Outbox の一時停止と手動破棄：`FENCE TENANT` 中の送信元排出および宛先受け入れの一時停止と解除後の再開、単一シャード上の未完了イベント（固定検査順 1. Consumer・Queue 未処理 `'pending'` → 2. DLQ `'dlq'` → 3. 未可視時刻指定 `'scheduled'` → 4. 送信 Outbox `'outbox'`）が残るテナントに対する既定の `PURGE TENANT` 拒否（`TENANT_NOT_DRAINED`、`pendingCategory`・`pendingCount`）、`PURGE TENANT [FORCE]` による `inbox_dedup` と `retired_dedup` を含む完全範囲消去（`SE-8`、`EV-11`）、宛先 Stream・Queue 削除時（`cause = 'target_dropped'`）の自動破棄、`Control` RPC による非破壊の一時停止 `PAUSE OUTBOX` / `RESUME OUTBOX`（宛先 Adjudicator での停止中着信拒否とバリア再確認付きの収束 `ControlResponse.changed`、`system.server.outbox_paused`、`osmia_outbox_paused`）および緊急破棄 `DROP OUTBOX { FROM | TO } { TENANT <型名> <式> | GLOBAL } [ON <stream|queue>]`（Fence 中も `fence_token` なしで実行でき、`TO` では削除開始前の全データシャード到達性確認・宛先カットオフ記録・`ShardMap.epoch` 再確認と部分削除後通信異常時の `COMMIT_RESULT_UNKNOWN` 返却を行い、破棄件数を `ControlResponse.count`、`count >= 1` を `changed` で返却）と警告ログ `outbox_event_discarded`、`CROSS TENANT` 専用の `system.outbox` と `osmia_outbox_*`（`cause`：`target_dropped`・`manual_drop`）指標（[`TRUNCATE` と `PURGE`](design/tenants.ja.md#truncate-と-purge)、[`FENCE TENANT` と `UNFENCE TENANT`](design/tenants.ja.md#fence-tenant-と-unfence-tenant)、[Outbox の一時停止と手動破棄](design/streams.ja.md#outbox-の一時停止と手動破棄)、[文の結果](design/sql.ja.md#文の結果)、[`system.outbox`](design/system-views.ja.md#systemoutbox)、[監視指標](design/operations.ja.md#監視指標)）。
 * 定義ファイルと Protobuf の更新：`defs/statements.txtpb`（`PAUSE OUTBOX`、`RESUME OUTBOX`、`DROP OUTBOX`）、`defs/reasons.txtpb`（`TENANT_NOT_DRAINED`、`pendingCategory`、`pendingCount`、および送信元 Outbox 容量上限 `BUFFER_FULL` / `TENANT_QUOTA_EXCEEDED` の `limit = "outbox"`）、`defs/keys.txtpb`（`outbox_meta`、`outbox_payload`、`inbox_dedup`、`retired_dedup`）、`defs/systemviews.txtpb`（`target_type`・`target_schema`・`target_name`・`target_tenant_type`・`target_tenant` を持つ `system.outbox`、`system.server.outbox_paused`）、`defs/metrics.txtpb`（`osmia_outbox_paused`、`osmia_outbox_pending_events`、`osmia_outbox_pending_bytes`、`osmia_outbox_oldest_age_seconds`、`osmia_outbox_delivered_events_total`、`osmia_outbox_discarded_events_total`）、`defs/events.txtpb`（`target_type`・`target_schema`・`target_name` を持つ `outbox_event_discarded`）、`proto/osmia/v1/database_service.proto`（`ControlResponse.count`）、`proto/internal/v1/`。
 

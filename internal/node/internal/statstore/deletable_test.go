@@ -7,9 +7,11 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/node/internal/uptime"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor"
 )
 
 type wallShiftClock struct {
@@ -155,6 +157,255 @@ func TestStatstoreFuturePeriodIgnoredForAgeAndSizeAndDiskFullCutMovesBack(t *tes
 		if gotCut > pNow {
 			t.Fatalf("after recovery following backward step: diskFullCut = %d, want <= %d", gotCut, pNow)
 		}
+	})
+
+	t.Run("diskFullCut_moves_back_tenant", func(t *testing.T) {
+		ts := newTestShardWithOptions(t, ids.ShardID("shard_1"), testBase, true, false)
+		sc := &wallShiftClock{base: ts.clk}
+		st := ts.coord.shards[ts.id].tenant
+		st.clk = sc
+		st.cfg.LeaderTime = sc.Now
+		ts.coord.clk = sc
+
+		tn := keyspace.ForTenant(1, "tenant-a")
+		pNow := ids.StatsPeriodStartOf(ids.EpochMicrosOf(testBase))
+		pFuture := ids.StatsPeriodStartOf(ids.EpochMicrosOf(testBase.Add(2 * time.Hour)))
+
+		sc.setOffset(2 * time.Hour)
+		ts.storeDisk(true)
+		ts.coord.OnDiskTransition(ts.diskState())
+		ts.coord.Recorder(ts.id).RecordTenantQuery(queryprocessor.TenantQuerySample{
+			Origin:          queryprocessor.SnapshotOrigin{LSN: 0},
+			Tenant:          tn,
+			PeriodStart:     pFuture,
+			ExecutionTimeUs: 10,
+			ScanBytes:       20,
+		})
+		st.mu.Lock()
+		tm, _ := st.term.Get()
+		gotCut := tm.diskFullCut
+		st.mu.Unlock()
+		if gotCut != pFuture {
+			t.Fatalf("setup tenant diskFullCut = %d, want %d", gotCut, pFuture)
+		}
+
+		sc.setOffset(0)
+		ts.coord.Recorder(ts.id).RecordTenantQuery(queryprocessor.TenantQuerySample{
+			Origin:          queryprocessor.SnapshotOrigin{LSN: 0},
+			Tenant:          tn,
+			PeriodStart:     pNow,
+			ExecutionTimeUs: 15,
+			ScanBytes:       30,
+		})
+		st.mu.Lock()
+		tm, _ = st.term.Get()
+		gotCut = tm.diskFullCut
+		st.mu.Unlock()
+		if gotCut != pNow {
+			t.Fatalf("after backward clock step while disk full: tenant diskFullCut = %d, want %d", gotCut, pNow)
+		}
+		rows := readAllTenantRows(t, ts.coord, nil)
+		found := false
+		for _, r := range rows {
+			if tr, ok := r.Key.(keyspace.TenantStatsTenantRow); ok && tr.PeriodStart == pNow && tr.Tenant == tn {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("tenant pNow row hidden after backward step while disk full: rows=%+v", rows)
+		}
+	})
+
+	t.Run("diskFullCut_clamps_after_recovery_and_backward_step", func(t *testing.T) {
+		pNow := ids.StatsPeriodStartOf(ids.EpochMicrosOf(testBase))
+		pFuture := ids.StatsPeriodStartOf(ids.EpochMicrosOf(testBase.Add(2 * time.Hour)))
+		setupRecoveredStaleCut := func(t *testing.T, enableTenant bool) (*testShard, *wallShiftClock) {
+			t.Helper()
+			sid := ids.ShardID("global")
+			if enableTenant {
+				sid = ids.ShardID("shard_1")
+			}
+			ts := newTestShardWithOptions(t, sid, testBase, enableTenant, false)
+			sc := &wallShiftClock{base: ts.clk}
+			st := ts.coord.shards[ts.id]
+			st.clk = sc
+			st.cfg.LeaderTime = sc.Now
+			if st.tenant != nil {
+				st.tenant.clk = sc
+				st.tenant.cfg.LeaderTime = sc.Now
+			}
+			ts.coord.clk = sc
+			// Enter DISK_FULL at pFuture, then recover while STILL at pFuture so
+			// diskFullCut remains pFuture on a healthy disk.
+			sc.setOffset(2 * time.Hour)
+			ts.setDiskFull(true)
+			ts.setDiskFull(false)
+			// Step clock backward to pNow on healthy disk.
+			sc.setOffset(0)
+			return ts, sc
+		}
+
+		// Statement paths: transitionBuildingToInFlight, restoreBuildingToSwapped, mergeInFlightBack.
+		for _, mode := range []string{"transition", "restore", "merge"} {
+			t.Run("statement_"+mode, func(t *testing.T) {
+				ts, _ := setupRecoveredStaleCut(t, false)
+				st := ts.coord.shards[ts.id]
+				st.mu.Lock()
+				tm, _ := st.term.Get()
+				tid := tm.id
+				if tm.diskFullCut != pFuture {
+					st.mu.Unlock()
+					t.Fatalf("setup diskFullCut = %d, want %d", tm.diskFullCut, pFuture)
+				}
+				bk := keyspace.StatementStatsKey{
+					PeriodStart: pNow,
+					Row:         keyspace.StatementStatsShape{Fingerprint: ids.StatementFingerprint{42}},
+				}
+				rawKey, err := keyspace.EncodeStatementStatsKey(bk)
+				if err != nil {
+					st.mu.Unlock()
+					t.Fatal(err)
+				}
+				val := keyspace.StatementStatsValue{ExecutionCount: 1, Statement: opt.Some("SELECT 42")}
+				item := deltaItem{key: bk, rawKey: rawKey, val: val}
+				fid := flushID(9)
+				switch mode {
+				case "transition", "restore":
+					tm.chunk = chunkBuilding{id: fid, items: []deltaItem{item}}
+				case "merge":
+					tm.chunk = chunkInFlight{
+						id:     fid,
+						deltas: map[keyspace.StatementStatsKey]keyspace.StatementStatsValue{bk: val},
+					}
+				}
+				st.term = opt.Some(tm)
+				st.mu.Unlock()
+
+				switch mode {
+				case "transition":
+					out := st.transitionBuildingToInFlight(tid, fid, []deltaItem{item}, flushPlan{
+						mergedDeltas: map[keyspace.StatementStatsKey]keyspace.StatementStatsValue{bk: val},
+						putByKey:     map[string][]byte{string(rawKey): {1}},
+					})
+					if out != buildTransitionProceed {
+						t.Fatalf("transitionBuildingToInFlight = %v, want buildTransitionProceed", out)
+					}
+				case "restore":
+					st.restoreBuildingToSwapped(tid, fid, []deltaItem{item})
+				case "merge":
+					st.mergeInFlightBack(tid, fid, pNow, false)
+				}
+
+				st.mu.Lock()
+				tm, _ = st.term.Get()
+				gotCut := tm.diskFullCut
+				kept := len(tm.pending) + len(tm.swapped)
+				if f, ok := tm.chunk.(chunkInFlight); ok {
+					kept += len(f.deltas)
+				}
+				st.mu.Unlock()
+				if gotCut != pNow {
+					t.Fatalf("statement %s diskFullCut = %d, want %d", mode, gotCut, pNow)
+				}
+				if kept == 0 {
+					t.Fatalf("statement %s dropped pNow item due to stale diskFullCut", mode)
+				}
+			})
+		}
+
+		// Tenant paths: transitionBuildingToInFlight, restoreBuildingToSwapped, mergeInFlightBack, preApplyEntry.
+		for _, mode := range []string{"transition", "restore", "merge", "preApply"} {
+			t.Run("tenant_"+mode, func(t *testing.T) {
+				ts, _ := setupRecoveredStaleCut(t, true)
+				st := ts.coord.shards[ts.id].tenant
+				tn := keyspace.ForTenant(1, "tenant-b")
+				dk := tenantDeltaKey{tenant: tn, period: pNow}
+				rawKey, err := keyspace.EncodeTenantStatsRowKey(dk.toRow())
+				if err != nil {
+					t.Fatal(err)
+				}
+				val := keyspace.TenantStatsValue{QueryCount: 1}
+				item := tenantDeltaItem{key: dk, rawKey: rawKey, val: val}
+				fid := flushID(11)
+
+				st.mu.Lock()
+				tm, _ := st.term.Get()
+				tid := tm.id
+				if tm.diskFullCut != pFuture {
+					st.mu.Unlock()
+					t.Fatalf("setup tenant diskFullCut = %d, want %d", tm.diskFullCut, pFuture)
+				}
+				switch mode {
+				case "transition", "restore":
+					tm.chunk = tenantChunkBuilding{id: fid, items: []tenantDeltaItem{item}}
+				case "merge":
+					tm.chunk = tenantChunkInFlight{
+						id:     fid,
+						deltas: map[tenantDeltaKey]keyspace.TenantStatsValue{dk: val},
+					}
+				case "preApply":
+					tm.loaded = true
+				}
+				st.term = opt.Some(tm)
+				st.mu.Unlock()
+
+				switch mode {
+				case "transition":
+					out := st.transitionBuildingToInFlight(tid, fid, []tenantDeltaItem{item}, tenantFlushPlan{
+						mergedDeltas: map[tenantDeltaKey]keyspace.TenantStatsValue{dk: val},
+						putByKey:     map[string][]byte{string(rawKey): {1}},
+					})
+					if out != buildTransitionProceed {
+						t.Fatalf("tenant transitionBuildingToInFlight = %v, want buildTransitionProceed", out)
+					}
+				case "restore":
+					st.restoreBuildingToSwapped(tid, fid, []tenantDeltaItem{item})
+				case "merge":
+					st.mergeInFlightBack(tid, fid, pNow, false)
+				case "preApply":
+					encVal := keyspace.EncodeTenantStatsValue(val)
+					st.preApplyEntry(1, []logentry.Mutation{logentry.TablePut{Key: rawKey, Value: encVal}})
+				}
+
+				st.mu.Lock()
+				tm, _ = st.term.Get()
+				gotCut := tm.diskFullCut
+				kept := len(tm.pending) + len(tm.swapped)
+				if f, ok := tm.chunk.(tenantChunkInFlight); ok {
+					kept += len(f.deltas)
+				}
+				if mode == "preApply" {
+					if ps := tm.tenants[pNow]; ps != nil {
+						if _, ok := ps.persisted[tn]; ok {
+							kept++
+						}
+					}
+				}
+				st.mu.Unlock()
+				if gotCut != pNow {
+					t.Fatalf("tenant %s diskFullCut = %d, want %d", mode, gotCut, pNow)
+				}
+				if kept == 0 {
+					t.Fatalf("tenant %s dropped pNow item due to stale diskFullCut", mode)
+				}
+			})
+		}
+	})
+}
+
+func TestStatstoreNewRequiresDeletableUpTo(t *testing.T) {
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatal("statstore.New with nil DeletableUpTo did not panic")
+		}
+	}()
+	New(Config{
+		Clock:         clock.NewVirtual(clock.Real{}),
+		DeletableUpTo: nil,
+		Executor:      nil,
+		DiskState:     nil,
+		StopOnFailure: nil,
+		Shards:        nil,
 	})
 }
 

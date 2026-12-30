@@ -81,7 +81,7 @@ type TTLChunkOutcome interface {
 // TTLChunkCommitted reports that a chunk finished evaluating (and committed
 // when len(Applied) > 0).
 type TTLChunkCommitted struct {
-	LeaderNow          time.Time
+	DeletableUpTo      time.Time
 	DeletedRows        uint64
 	ClearedColumns     []TTLClearedColumn
 	Applied            []TTLAppliedRow
@@ -379,7 +379,7 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 	if ctrl.BackgroundPaused && (!testport.Enabled || !testport.Defect(testport.DefectTableTTLIgnoreBackgroundPaused)) {
 		return TTLChunkHeld{DiskFull: false}, s.Close()
 	}
-	leaderNow := p.deletableUpTo().Time()
+	cutoff := p.deletableUpTo().Time()
 	tx := p.newTxWithShared(s, shared, newRequest(ctx, tn))
 	txOpen := true
 	closeTx := func() error {
@@ -434,7 +434,7 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 		}
 	}
 
-	selPlan, updPlan, opts, err := buildTTLPlans(tx, s.Scan, tbl, schemaName, tableName, tn, leaderNow, req)
+	selPlan, updPlan, opts, err := buildTTLPlans(tx, s.Scan, tbl, schemaName, tableName, tn, cutoff, req)
 	if err != nil {
 		return classifyTTLChunkErr(err)
 	}
@@ -456,7 +456,7 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 	nextFuture := chunkRes.NextFutureDeadline
 	mergeOptTime := mergeTTLOptTime
 	if len(chunkRes.Applied) == 0 && chunkRes.UsedIndex && chunkRes.ReachedEnd {
-		peek, perr := peekTTLFutureDeadline(tx, acct, tbl, schemaName, tableName, tn, leaderNow, p.lead)
+		peek, perr := peekTTLFutureDeadline(tx, acct, tbl, schemaName, tableName, tn, cutoff, p.lead)
 		if perr != nil {
 			return classifyTTLChunkErr(perr)
 		}
@@ -481,7 +481,7 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 		return cmp.Compare(a.Name, b.Name)
 	})
 	committedOut := TTLChunkCommitted{
-		LeaderNow:          leaderNow,
+		DeletableUpTo:      cutoff,
 		DeletedRows:        deletedRows,
 		ClearedColumns:     clearedCols,
 		Applied:            chunkRes.Applied,
@@ -505,7 +505,7 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 	}
 	if len(commitReq.Mutations) == 0 && len(commitReq.BitmapEdits) == 0 {
 		if chunkRes.UsedIndex && chunkRes.ReachedEnd {
-			peek, perr := peekTTLFutureDeadline(tx, acct, tbl, schemaName, tableName, tn, leaderNow, p.lead)
+			peek, perr := peekTTLFutureDeadline(tx, acct, tbl, schemaName, tableName, tn, cutoff, p.lead)
 			if perr != nil {
 				return classifyTTLChunkErr(perr)
 			}
@@ -540,7 +540,7 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 				if !chunkRes.UsedIndex || !chunkRes.ReachedEnd {
 					return nextFuture, nil, nil
 				}
-				return c.mergeTTLPeekAfterCommit(ctx, p, req.TableID, tn, leaderNow, nextFuture)
+				return c.mergeTTLPeekAfterCommit(ctx, p, req.TableID, tn, cutoff, nextFuture)
 			}
 			switch errClass {
 			case ttlCommitErrDiskFull:
@@ -599,7 +599,7 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 			return nil, err
 		}
 		if chunkRes.ReachedEnd && chunkRes.UsedIndex {
-			nf, failOut, perr := c.mergeTTLPeekAfterCommit(ctx, p, req.TableID, tn, leaderNow, committedOut.NextFutureDeadline)
+			nf, failOut, perr := c.mergeTTLPeekAfterCommit(ctx, p, req.TableID, tn, cutoff, committedOut.NextFutureDeadline)
 			if perr != nil {
 				committedOut.PeekIncomplete = true
 				committedOut.PeekErr = perr

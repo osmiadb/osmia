@@ -39,6 +39,7 @@ func newOutboxEnv(shard string, cacheBytes int64) *outboxEnv {
 	e.a = Start(Config{
 		Journal: j, Clock: e.clk, ReadChunk: e.cs.read, ReadState: e.cs.readState, MaxStreamCacheBytes: cacheBytes,
 		ShardID: ids.ShardID(shard), ShardMapEpoch: func() ids.ShardMapEpoch { return ids.ShardMapEpoch(e.epoch) },
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(e.clk.Now()) },
 	})
 	return e
 }
@@ -61,6 +62,7 @@ func (e *outboxEnv) restart(t *testing.T, cacheBytes int64) {
 	e.a = Start(Config{
 		Journal: e.j, Clock: e.clk, ReadChunk: e.cs.read, ReadState: e.cs.readState, MaxStreamCacheBytes: cacheBytes,
 		Floor: e.j.last, LeaderTime: at, ShardID: ids.ShardID(e.shard), ShardMapEpoch: func() ids.ShardMapEpoch { return ids.ShardMapEpoch(e.epoch) },
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(e.clk.Now()) },
 	})
 }
 

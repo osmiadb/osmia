@@ -63,7 +63,7 @@ func installSpyTableTTL(t *testing.T, n *Node) (listCalls, chunkCalls *atomic.In
 		IsTTLTenantFenced: func(context.Context, ids.ShardID, keyspace.Tenant) (bool, error) { return false, nil },
 		ExecuteTTLChunk: func(context.Context, ids.ShardID, queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
 			chunkCalls.Add(1)
-			return queryprocessor.TTLChunkCommitted{LeaderNow: n.o.Clock.Now(), ReachedEnd: true}, nil
+			return queryprocessor.TTLChunkCommitted{DeletableUpTo: n.o.Clock.Now(), ReachedEnd: true}, nil
 		},
 		ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
 		ReportError:      func(context.Context, ids.ShardID, ids.ObjectID, error) {},

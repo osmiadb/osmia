@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
@@ -85,7 +86,7 @@ func (j *gatedJournal) WaitCommitted(context.Context, logentry.Ticket) error {
 func TestEndUnlockedWithPromotedTicketDoesNotWaitForGatedWriter(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		j := newGatedJournal()
-		a := Start(Config{Journal: j, Clock: fixedClock{}})
+		a := Start(Config{Journal: j, Clock: fixedClock{}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 
 		// First commit takes serial and blocks waiting at the full gate.
 		j.setFull(true)
@@ -155,6 +156,7 @@ func TestCounterOverflowBatchReleasesMutexDuringGateWait(t *testing.T) {
 				Clock:           fixedClock{},
 				MaxHeldCounters: 4,
 				FlushCounters:   2,
+				DeletableUpTo:   func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) },
 			})
 			readOf := func(key []byte) commitrequest.ReadCounter {
 				k := string(key)
@@ -257,6 +259,7 @@ func TestCounterOverflowBatchReleasesMutexDuringGateWait(t *testing.T) {
 				Clock:           fixedClock{},
 				MaxHeldCounters: 4,
 				FlushCounters:   2,
+				DeletableUpTo:   func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) },
 			})
 			readOf := func([]byte) commitrequest.ReadCounter {
 				return func(logentry.LSN) (uint64, logentry.LSN, error) {
@@ -328,6 +331,7 @@ func TestCounterOverflowBatchReleasesMutexDuringGateWait(t *testing.T) {
 				Clock:           fixedClock{},
 				MaxHeldCounters: 4,
 				FlushCounters:   2,
+				DeletableUpTo:   func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) },
 			})
 			readOf := func([]byte) commitrequest.ReadCounter {
 				return func(logentry.LSN) (uint64, logentry.LSN, error) {
@@ -427,11 +431,12 @@ func TestWriteStalledRecordsWaitDuration(t *testing.T) {
 					j := newGatedJournal()
 					metrics := &recordingMetrics{}
 					a := Start(Config{
-						Journal:     j,
-						Clock:       clk,
-						Metrics:     metrics,
-						IsDiskFull:  diskFull.Load,
-						DiskChanged: diskChanged,
+						Journal:       j,
+						Clock:         clk,
+						Metrics:       metrics,
+						IsDiskFull:    diskFull.Load,
+						DiskChanged:   diskChanged,
+						DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
 					})
 					ctx, cancel := context.WithCancel(t.Context())
 					defer cancel()

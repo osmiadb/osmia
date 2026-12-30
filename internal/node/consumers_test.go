@@ -197,6 +197,7 @@ func TestExtendOfAShardThatIsNotAvailableFailsAlone(t *testing.T) {
 		live := sh.state.Swap(&termState{adj: adjudicator.Start(adjudicator.Config{
 			Journal: closedJournal{}, Closed: journal.ErrClosed, Clock: clk, Floor: sh.log.CommittedLSN(), CatalogVersion: sh.catalogVersion(),
 			ReadChunk: queryprocessor.ReadChunk(stateViews{views}), ReadState: stateReader(views), Consumers: consumersOnly(n.consumerUpkeep.Source(sh.id)),
+			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
 		})})
 		t.Cleanup(func() { sh.state.Store(live) })
 		if err := n.Delivery().Extend(t.Context(), delivery.Extension{Kind: delivery.DeliveryExtension, Target: "tw", Tenant: deliveredTenant(t, a), Receipt: a.Receipt}, 0, internalcap.MintLoopbackExtend()); !hasReasonOf(err, reasons.LeaderUnavailable) {

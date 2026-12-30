@@ -49,11 +49,12 @@ func TestAdjudicatorCommitForcesApplyBeforeRecordPendingAndSharedHistory(t *test
 		desc := Point([]byte("\x08d"))
 		j := &applyBeforeRecordJournal{journal: base}
 		a := Start(Config{
-			Journal: j,
-			Clock:   fixedClock{},
-			Memory:  b,
-			Term:    1,
-			History: shared,
+			Journal:       j,
+			Clock:         fixedClock{},
+			Memory:        b,
+			Term:          1,
+			History:       shared,
+			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) },
 		})
 		j.onAppend = func(ticket logentry.Ticket) {
 			shared.AddApplied(ticket, []Range{row, desc})
@@ -97,6 +98,7 @@ func TestAnswerCommitPosPopulatedOnlyOnEntryCommit(t *testing.T) {
 		Journal:       j,
 		Clock:         fixedClock{},
 		ShardMapEpoch: func() ids.ShardMapEpoch { return 7 },
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) },
 	})
 
 	// 1. NoWrite Committed -> CommitPos None.
@@ -159,7 +161,7 @@ func TestAdjudicatorSharedHistorySizeObserverTracksEveryMutation(t *testing.T) {
 	m := &historyMetrics{}
 	shared := commithistory.NewCommitHistory(0)
 	j := newJournal(0)
-	a := Start(Config{Journal: j, Clock: fixedClock{}, Term: 2, History: shared, Metrics: m})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, Term: 2, History: shared, Metrics: m, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 	if m.size != 0 {
 		t.Fatalf("initial metric = %d, want 0", m.size)
 	}
@@ -190,7 +192,7 @@ func TestAdjudicatorSharedHistorySizeObserverTracksEveryMutation(t *testing.T) {
 
 	// Starting an Adjudicator with shared History and nil Metrics preserves the
 	// observer already registered on shared.
-	Start(Config{Journal: newJournal(0), Clock: fixedClock{}, Term: 3, History: shared})
+	Start(Config{Journal: newJournal(0), Clock: fixedClock{}, Term: 3, History: shared, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 	shared.Add(11, []Range{row})
 	if m.size != 4 {
 		t.Fatalf("shared observer clobbered by nil Metrics: got %d, want 4", m.size)

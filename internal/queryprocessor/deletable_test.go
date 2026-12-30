@@ -60,8 +60,8 @@ func TestProcessorAgeDeletionAndIdempotencyUseDeletableUpTo(t *testing.T) {
 	if comm.DeletedRows != 0 {
 		t.Fatalf("row with 7d TTL deleted while D at +12h30m: deleted=%d", comm.DeletedRows)
 	}
-	if got := comm.LeaderNow; !got.Equal(cutoff.Time()) {
-		t.Fatalf("TTLChunkCommitted.LeaderNow = %v, want D=%v", got, cutoff.Time())
+	if got := comm.DeletableUpTo; !got.Equal(cutoff.Time()) {
+		t.Fatalf("TTLChunkCommitted.DeletableUpTo = %v, want D=%v", got, cutoff.Time())
 	}
 
 	// Idempotency key "k7" must still replay (not re-run) while D is at +12h30m even though W is +20d.
@@ -81,8 +81,8 @@ func TestProcessorAgeDeletionAndIdempotencyUseDeletableUpTo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if snap.LeaderNow != cutoff {
-		t.Fatalf("ReadShardJobSnapshot.LeaderNow = %v, want D=%v", snap.LeaderNow.Time(), cutoff.Time())
+	if snap.DeletableUpTo != cutoff {
+		t.Fatalf("ReadShardJobSnapshot.DeletableUpTo = %v, want D=%v", snap.DeletableUpTo.Time(), cutoff.Time())
 	}
 
 	// Now simulate W correction back to base + 30m while D stands at base + 12h30m:
@@ -102,5 +102,20 @@ func TestProcessorAgeDeletionAndIdempotencyUseDeletableUpTo(t *testing.T) {
 	}
 	if comm2, ok := out2.(TTLChunkCommitted); !ok || comm2.DeletedRows != 0 {
 		t.Fatalf("newly written 1h-TTL row deleted after correction: %#v", out2)
+	}
+}
+
+func TestProcessorStartRequiresDeletableUpTo(t *testing.T) {
+	clk := clock.NewVirtual(clock.Real{})
+	env := newEnv(t, true)
+	state := stateViews{env.machine.Views()}
+	_, err := Start(t.Context(), Config{
+		Storage:       state,
+		Journal:       env.log,
+		Clock:         clk,
+		PendingAudits: NewPendingAudits(),
+	})
+	if err == nil {
+		t.Fatal("queryprocessor.Start with nil DeletableUpTo returned nil error")
 	}
 }

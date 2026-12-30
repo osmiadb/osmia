@@ -93,7 +93,8 @@ func TestTheAdjudicatorDecidesTheFenceOfATenantAtTheCommit(t *testing.T) {
 	var changes []change
 	a := Start(Config{Journal: j, Clock: fixedClock{}, FenceChanged: func(tn keyspace.Tenant, fenced bool) {
 		changes = append(changes, change{tn, fenced})
-	}})
+	},
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 	tn, other := keyspace.ForTenant(7, "t1"), keyspace.ForTenant(7, "t2")
 	ta, tb := fenceToken(t, 1), fenceToken(t, 2)
 	var none fencetoken.Digest
@@ -198,7 +199,7 @@ func TestTheAdjudicatorStartsWithTheFencesOfTheState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := Start(Config{Journal: newJournal(0), Clock: fixedClock{}, Fences: loaded})
+	a := Start(Config{Journal: newJournal(0), Clock: fixedClock{}, Fences: loaded, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 	if f, ok := a.TenantFence(tn); !ok || f != fence {
 		t.Fatalf("TenantFence = %+v, %t, want the fence of the state", f, ok)
 	}
@@ -210,7 +211,7 @@ func TestTheAdjudicatorStartsWithTheFencesOfTheState(t *testing.T) {
 
 func TestTheAdjudicatorPreservesAndReplacesFenceCaller(t *testing.T) {
 	j := newJournal(0)
-	a := Start(Config{Journal: j, Clock: fixedClock{}})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 	tn := keyspace.ForTenant(7, "t1")
 	ta, tb, tc := fenceToken(t, 1), fenceToken(t, 2), fenceToken(t, 3)
 	c1 := mustFenceCaller(t, opt.Some("ops_one"), opt.None[string](), opt.None[string]())

@@ -320,15 +320,16 @@ func openShardNode(t testing.TB, id string, clk clock.Clock, m testMetrics, cata
 		t.Fatalf("HighestObjectID %s: %v", id, err)
 	}
 	adj := adjudicator.Start(adjudicator.Config{
-		Journal:    log,
-		Closed:     journal.ErrClosed,
-		Clock:      clk,
-		LeaderTime: views.LeaderTime(),
-		Floor:      log.CommittedLSN(),
-		ObjectIDs:  uint64(highest),
-		Metrics:    m,
-		ReadChunk:  ReadChunk(state),
-		ReadState:  stateReader(state),
+		Journal:       log,
+		Closed:        journal.ErrClosed,
+		Clock:         clk,
+		LeaderTime:    views.LeaderTime(),
+		Floor:         log.CommittedLSN(),
+		ObjectIDs:     uint64(highest),
+		Metrics:       m,
+		ReadChunk:     ReadChunk(state),
+		ReadState:     stateReader(state),
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
 	})
 	proc, err := Start(t.Context(), Config{
 		Storage:       state,
@@ -338,6 +339,7 @@ func openShardNode(t testing.TB, id string, clk clock.Clock, m testMetrics, cata
 		Metrics:       m,
 		Catalogs:      catalogs,
 		PendingAudits: NewPendingAudits(),
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
 	})
 	if err != nil {
 		t.Fatalf("Start %s: %v", id, err)
@@ -430,6 +432,7 @@ func newMultiEnvClocks(t testing.TB, clocks map[string]clock.Clock) *multiEnv {
 		ShardID:       shardmap.MetaID,
 		Ref:           testRef{global: func() *Processor { return global.proc }},
 		PendingAudits: NewPendingAudits(),
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
 	})
 	if err != nil {
 		t.Fatalf("start multi query processor: %v", err)

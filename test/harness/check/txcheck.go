@@ -91,13 +91,13 @@ func CheckTransactions(ops []history.Op, commits []history.Commit) ([]history.Vi
 // Transactions runs the checks of CheckTransactions, and returns the
 // checker with what it read.
 func Transactions(ops []history.Op, commits []history.Commit) (*TxChecker, error) {
-	return CheckRunTransactions(ops, commits, nil, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int]())
+	return CheckRunTransactions(ops, commits, nil, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int](), nil)
 }
 
 // TransactionsOnShards runs the checks of CheckTransactions on the commits
 // of the shards of shardOf, and returns the checker with what it read.
 func TransactionsOnShards(ops []history.Op, commits []history.Commit, shardOf map[logentry.LSN]ids.ShardID) (*TxChecker, error) {
-	return CheckRunTransactions(ops, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int]())
+	return CheckRunTransactions(ops, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int](), nil)
 }
 
 // Violations returns the violations that the checks of c found.
@@ -142,6 +142,7 @@ type TxChecker struct {
 	consumes               []history.ConsumeRecord
 	windows                []history.DiskSpaceWindow
 	wallClockMovedFromLife opt.Val[int]
+	wallClockBackLives     map[int]bool
 	ttlLife                int
 	authBootstrapped       bool
 
@@ -167,8 +168,9 @@ type TxChecker struct {
 // lookups resolve against shard-local Global LSNs), with the record of the
 // Consumers consumes and life-scoped DiskSpaceWindow marks windows under
 // layout. wallClockMovedFromLife holds the earliest life index in which the
-// wall clock moved alone without moving clock.Mono.
-func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf map[logentry.LSN]ids.ShardID, localOf map[logentry.LSN]logentry.LSN, consumes []history.ConsumeRecord, windows []history.DiskSpaceWindow, layout sqlmodel.TenantLayout, wallClockMovedFromLife opt.Val[int]) (*TxChecker, error) {
+// wall clock moved alone without moving clock.Mono; wallClockBackLives marks
+// each life in which the wall clock stepped backward.
+func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf map[logentry.LSN]ids.ShardID, localOf map[logentry.LSN]logentry.LSN, consumes []history.ConsumeRecord, windows []history.DiskSpaceWindow, layout sqlmodel.TenantLayout, wallClockMovedFromLife opt.Val[int], wallClockBackLives map[int]bool) (*TxChecker, error) {
 	c := &TxChecker{
 		layout:                 layout,
 		ops:                    ops,
@@ -177,6 +179,7 @@ func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf ma
 		consumes:               consumes,
 		windows:                windows,
 		wallClockMovedFromLife: wallClockMovedFromLife,
+		wallClockBackLives:     wallClockBackLives,
 		model:                  txmodel.NewModel(layout),
 		ddl:                    ddlcheck.NewChecker(),
 		probes:                 probecheck.NewChecker(len(ops)),

@@ -956,7 +956,6 @@ func setNextTransition(st *shardState, v *statemachine.View, defs []eventObject,
 			}
 		}
 	}
-	nextDelete = min(nextDelete, pendingDelete)
 	if next <= now {
 		next = now.Add(ids.DurationMicrosOf(retryInterval))
 	}
@@ -966,6 +965,9 @@ func setNextTransition(st *shardState, v *statemachine.View, defs []eventObject,
 		nextDelete = noTransition
 		retryMono = true
 	}
+	// Do not fold pendingDelete before the clamp: a deadline returned by
+	// ConsumerExpire that passed during the pass stays due immediately on the
+	// next pass, matching pendingDate and pendingMono.
 	st.nextDelete.Store(int64(min(nextDelete, pendingDelete)))
 	// Do not clamp pendingMono up to nowM + retryInterval: a monotonic
 	// deadline that passed after ConsumerState read it must stay at its

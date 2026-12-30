@@ -133,7 +133,7 @@ func TestCloseTimeWaitsForInFlightDecideAndWALCommit(t *testing.T) {
 		j := newCloseTimeJournal()
 		j.holdWait = true
 		clk := &adjustableClock{now: t0}
-		a := Start(Config{Journal: j, Clock: clk})
+		a := Start(Config{Journal: j, Clock: clk, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) }})
 		enteredFill := make(chan struct{})
 		releaseFill := make(chan struct{})
 		a.beforeFill = func() {
@@ -205,7 +205,7 @@ func TestCloseTimeWaitsForInFlightDecideAndWALCommit(t *testing.T) {
 func TestCloseTimeOnEndedTermReturnsLeaderUnavailable(t *testing.T) {
 	t.Run("zero_appends", func(t *testing.T) {
 		j := newCloseTimeJournal()
-		a := Start(Config{Journal: j, Clock: &adjustableClock{now: t0}})
+		a := Start(Config{Journal: j, Clock: &adjustableClock{now: t0}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(t0) }})
 		a.StopWaiting()
 		_, err := a.CloseTime(t.Context())
 		wantReason(t, "CloseTime after StopWaiting with zero appends", err, reasons.LeaderUnavailable)
@@ -213,7 +213,7 @@ func TestCloseTimeOnEndedTermReturnsLeaderUnavailable(t *testing.T) {
 
 	t.Run("one_append", func(t *testing.T) {
 		j := newCloseTimeJournal()
-		a := Start(Config{Journal: j, Clock: &adjustableClock{now: t0}})
+		a := Start(Config{Journal: j, Clock: &adjustableClock{now: t0}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(t0) }})
 		ans := commit(t, a, write(0, "a"))
 		a.Release(ans.Ticket)
 		a.StopWaiting()
@@ -229,7 +229,7 @@ func TestCloseTimeAtStopWaitsForTheJournalAfterStopWaiting(t *testing.T) {
 		j := newCloseTimeJournal()
 		j.holdWait = true
 		clk := &adjustableClock{now: t0}
-		a := Start(Config{Journal: j, Clock: clk})
+		a := Start(Config{Journal: j, Clock: clk, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) }})
 		a.StopWaiting()
 		ans, err := a.Commit(t.Context(), write(0, "a"))
 		if err != nil || ans.Kind != commitrequest.Unknown {
@@ -265,6 +265,7 @@ func TestMarkCommitPosAndFinalizedAfterPromoteDueAndDataShardStamping(t *testing
 		CatalogVersion:  11,
 		ExternalCatalog: true,
 		ShardMapEpoch:   func() ids.ShardMapEpoch { return 7 },
+		DeletableUpTo:   func() ids.EpochMicros { return ids.EpochMicrosOf(e.clk.Now()) },
 	})
 	lim := commitrequest.StreamLimits{}
 	const sid logentry.StreamID = 42
@@ -392,7 +393,7 @@ func TestAppendFullWaitsAndCancelDoesNotAdvanceAppended(t *testing.T) {
 			opened:           make(chan struct{}),
 			entered:          make(chan struct{}),
 		}
-		a := Start(Config{Journal: j, Clock: &adjustableClock{now: t0}})
+		a := Start(Config{Journal: j, Clock: &adjustableClock{now: t0}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(t0) }})
 
 		ans1 := commit(t, a, write(0, "first"))
 		if ans1.Kind != Committed || ans1.LSN != 1 {

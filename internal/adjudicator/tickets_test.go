@@ -11,6 +11,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -109,7 +110,7 @@ func (j *termJournal) decide(ticket logentry.Ticket, err error) {
 // startTermAdjudicator starts an Adjudicator on j after the entries up to
 // floor, with the errors of termJournal.
 func startTermAdjudicator(j *termJournal, floor logentry.LSN) *Adjudicator {
-	return Start(Config{Journal: j, NotLeader: errNotLeader, EntryLost: errEntryLost, Clock: fixedClock{}, Floor: floor})
+	return Start(Config{Journal: j, NotLeader: errNotLeader, EntryLost: errEntryLost, Clock: fixedClock{}, Floor: floor, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 }
 
 // result is the answer and the error of a commit.
@@ -329,7 +330,7 @@ func TestSaveNumbersWaitsForTheEntryOfTheTermByItsTicket(t *testing.T) {
 // ticket that is not held changes nothing.
 func TestWaitRefTicketsWaitsForTheEarlierTicketsOfItsTenantOnly(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		a := Start(Config{Journal: newJournal(0), Clock: fixedClock{}})
+		a := Start(Config{Journal: newJournal(0), Clock: fixedClock{}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 		tn1 := keyspace.ForTenant(1, "t1")
 		tn2 := keyspace.ForTenant(1, "t2")
 		if err := a.WaitRefTickets(t.Context(), tn1); err != nil {
@@ -383,7 +384,7 @@ func TestWaitRefTicketsWaitsForTheEarlierTicketsOfItsTenantOnly(t *testing.T) {
 // queue behind.
 func TestWaitRefTicketsEndsWithItsContext(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		a := Start(Config{Journal: newJournal(0), Clock: fixedClock{}})
+		a := Start(Config{Journal: newJournal(0), Clock: fixedClock{}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 		tn := keyspace.ForTenant(1, "t1")
 		gen := a.AcquireRefTicket(tn)
 		ctx, cancel := context.WithCancel(t.Context())
@@ -449,7 +450,7 @@ func TestARefTicketLastsUntilItsEntryIsApplied(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			j := newTermJournal(1, 0)
 			var sm appliedLSNs
-			a := Start(Config{Journal: j, NotLeader: errNotLeader, EntryLost: errEntryLost, Clock: fixedClock{}, WaitApplied: sm.wait})
+			a := Start(Config{Journal: j, NotLeader: errNotLeader, EntryLost: errEntryLost, Clock: fixedClock{}, WaitApplied: sm.wait, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 			tn := keyspace.ForTenant(1, "t1")
 			gen := a.AcquireRefTicket(tn)
 			req := write(0, "\x01a")
@@ -503,7 +504,7 @@ func TestSharedDataLimitCountsTheAppliedAndTheAppendedEntries(t *testing.T) {
 	j := newJournal(0)
 	var appliedLSN logentry.LSN
 	appliedBytes := int64(90)
-	a := Start(Config{Journal: j, Clock: fixedClock{}, SharedData: opt.Some(SharedDataConfig{MaxBytes: 100, Applied: func() (logentry.LSN, int64) { return appliedLSN, appliedBytes }})})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, SharedData: opt.Some(SharedDataConfig{MaxBytes: 100, Applied: func() (logentry.LSN, int64) { return appliedLSN, appliedBytes }}), DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 	grow := func(snapshot logentry.LSN, key string, delta int64) Request {
 		req := write(snapshot, key)
 		req.SharedDataDelta = delta
@@ -554,7 +555,7 @@ func TestSharedDataLimitCountsTheAppliedAndTheAppendedEntries(t *testing.T) {
 // ticket given after the wait began.
 func TestWaitAllRefTicketsWaitsForTheEarlierTicketsOfEveryTenant(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		a := Start(Config{Journal: newJournal(0), Clock: fixedClock{}})
+		a := Start(Config{Journal: newJournal(0), Clock: fixedClock{}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 		if err := a.WaitAllRefTickets(t.Context()); err != nil {
 			t.Fatalf("WaitAllRefTickets with no ticket: %v", err)
 		}

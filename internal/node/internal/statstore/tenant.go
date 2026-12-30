@@ -733,6 +733,9 @@ func (s *tenantShardState) preApplyEntry(lsn logentry.LSN, muts []logentry.Mutat
 				for p, d := range deltaBytes {
 					t.addPeriodBytesLocked(p, d)
 				}
+				if !s.disk.Full() && curPeriod < t.diskFullCut {
+					t.diskFullCut = curPeriod
+				}
 				for p, tns := range addedTenants {
 					if t.isHiddenLocked(p) {
 						continue

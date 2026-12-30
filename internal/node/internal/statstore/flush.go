@@ -299,8 +299,12 @@ func (s *shardState) restoreBuildingToSwapped(tid termID, fid flushID, batch []d
 		}
 		t.chunk = chunkIdle{}
 		isDiskFull := s.disk.Full()
-		if isDiskFull && curPeriod != t.diskFullCut {
-			t.discardFinishedLocked(curPeriod)
+		if isDiskFull {
+			if curPeriod != t.diskFullCut {
+				t.discardFinishedLocked(curPeriod)
+			}
+		} else if curPeriod < t.diskFullCut {
+			t.diskFullCut = curPeriod
 		}
 		kept := make([]deltaItem, 0, len(batch))
 		for _, it := range batch {
@@ -362,6 +366,9 @@ func (s *shardState) transitionBuildingToInFlight(tid termID, fid flushID, batch
 			t.prunePairsLocked(curPeriod)
 			outcome = buildTransitionDiskFullActive
 			return
+		}
+		if curPeriod < t.diskFullCut {
+			t.diskFullCut = curPeriod
 		}
 		hasCutItem := false
 		for _, it := range batch {
@@ -428,8 +435,12 @@ func (s *shardState) mergeInFlightBack(tid termID, fid flushID, curPeriod ids.St
 			return
 		}
 		t.chunk = chunkIdle{}
-		if isDiskFull && curPeriod != t.diskFullCut {
-			t.discardFinishedLocked(curPeriod)
+		if isDiskFull {
+			if curPeriod != t.diskFullCut {
+				t.discardFinishedLocked(curPeriod)
+			}
+		} else if curPeriod < t.diskFullCut {
+			t.diskFullCut = curPeriod
 		}
 		t.mergeDeltasBackLocked(f.deltas, curPeriod, isDiskFull)
 		t.prunePairsLocked(curPeriod)

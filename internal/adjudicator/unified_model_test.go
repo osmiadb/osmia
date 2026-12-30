@@ -167,6 +167,7 @@ func newUnifiedAdjModel(t *testing.T, cfg Config) *unifiedAdjModel {
 	}
 	cfg.Journal = j
 	cfg.Clock = clk
+	cfg.DeletableUpTo = func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) }
 	cfg.ReadChunk = cs.read
 	cfg.ReadState = cs.readState
 	cfg.Consumers = consumersOf(func(context.Context, logentry.LSN) (ConsumerSet, error) { return m.set, nil })
@@ -1317,6 +1318,7 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 		Consumers:             consumersOf(func(context.Context, logentry.LSN) (ConsumerSet, error) { return m.set, nil }),
 		MaxStreamCacheBytes:   4096,
 		MaxConsumerSchedBytes: 4096,
+		DeletableUpTo:         func() ids.EpochMicros { return ids.EpochMicrosOf(m.clk.Now()) },
 	})
 
 	st, err := m.a.ConsumerState(t.Context(), c.ID)

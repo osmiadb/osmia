@@ -356,10 +356,12 @@ type serverLives struct {
 	// restart of the run found.
 	driveJumps      int
 	driveViolations []history.Violation
-	// clockMu guards wallClockMovedFromLife, the earliest life index in
-	// which the harness called OsClock Set on the server process.
+	// clockMu guards wallClockMovedFromLife (earliest life index in which the
+	// harness called OsClock Set on the server process) and wallClockBackLives
+	// (every life index in which the wall clock stepped backward).
 	clockMu                sync.Mutex
 	wallClockMovedFromLife opt.Val[int]
+	wallClockBackLives     map[int]bool
 }
 
 // recordWallClockMoved records lifeIdx as a life in which OsClock Set stopped
@@ -369,6 +371,17 @@ func (l *serverLives) recordWallClockMoved(lifeIdx int) {
 	if cur, ok := l.wallClockMovedFromLife.Get(); !ok || lifeIdx < cur {
 		l.wallClockMovedFromLife = opt.Some(lifeIdx)
 	}
+	l.clockMu.Unlock()
+}
+
+// recordWallClockBack records lifeIdx as a life in which the wall clock
+// stepped backward.
+func (l *serverLives) recordWallClockBack(lifeIdx int) {
+	l.clockMu.Lock()
+	if l.wallClockBackLives == nil {
+		l.wallClockBackLives = map[int]bool{}
+	}
+	l.wallClockBackLives[lifeIdx] = true
 	l.clockMu.Unlock()
 }
 
@@ -688,6 +701,7 @@ func (l *serverLives) load(ctx context.Context, lifeIdx int, p *serverProcess, l
 		c := &serverClock{
 			jumps:    life.clock,
 			setClock: func(at time.Time) (controlResponse, error) { return l.setOsClock(lifeIdx, p.control, at) },
+			onBack:   func() { l.recordWallClockBack(lifeIdx) },
 		}
 		l.rec.mu.Lock()
 		l.rec.at = c.at
@@ -922,6 +936,7 @@ func serverClockPlan(s Seed, plan workload.TxLoad) []workload.ClockJump {
 // whose hook at runs it.
 type serverClock struct {
 	setClock func(time.Time) (controlResponse, error)
+	onBack   func()
 	// jumps are the jumps that are not made yet, in order.
 	jumps []workload.ClockJump
 	// now is the time of the clock after the last jump, or zero before the
@@ -946,6 +961,9 @@ func (c *serverClock) at(events int) {
 		}
 		if base.After(c.high) {
 			c.high = base
+		}
+		if j.By < 0 && c.onBack != nil {
+			c.onBack()
 		}
 		res, err := c.setClock(base.Add(j.By))
 		if err != nil {

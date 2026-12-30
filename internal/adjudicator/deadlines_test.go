@@ -85,7 +85,8 @@ func TestARunAloneWaitsForTheApplyWithoutTheTokenOfSerial(t *testing.T) {
 				return closedChan()
 			}
 			return applied
-		}})
+		},
+			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 		commit(t, a, write(4, "a"))
 		alones := make(chan *Alone, 1)
 		go func() {
@@ -141,7 +142,8 @@ func TestARunAloneFailsWhenTheTermEndsDuringItsWaitForTheApply(t *testing.T) {
 				return closedChan()
 			}
 			return make(chan struct{})
-		}})
+		},
+			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 		commit(t, a, write(4, "a"))
 		errs := make(chan error, 1)
 		go func() {

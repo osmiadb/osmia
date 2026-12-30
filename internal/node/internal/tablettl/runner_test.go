@@ -89,7 +89,7 @@ func TestRunnerHoldsAndOldestOverdueGrowsWhileHeld(t *testing.T) {
 			ExecuteTTLChunk: func(context.Context, ids.ShardID, queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
 				calls.Add(1)
 				return queryprocessor.TTLChunkCommitted{
-					LeaderNow:     clk.Now(),
+					DeletableUpTo: clk.Now(),
 					Skipped:       []queryprocessor.TTLSkippedRow{{PK: []byte("k1"), Reason: metrics.TableTTLSkipCheckViolation, Deadline: opt.Some(deadline)}},
 					OldestOverdue: opt.Some(deadline),
 					ReachedEnd:    true,
@@ -226,7 +226,7 @@ func TestRunnerSharedDataSizeNonGrowingFirstAndHalving(t *testing.T) {
 					}
 				}
 				return queryprocessor.TTLChunkCommitted{
-					LeaderNow:      clk.Now(),
+					DeletableUpTo:  clk.Now(),
 					DeletedRows:    del,
 					ClearedColumns: clearedColsOf(cleared),
 					Applied:        batch,
@@ -315,30 +315,30 @@ func TestRunnerBufferFullPassLocalAndSkipEpisodeDedup(t *testing.T) {
 				if step == 2 {
 					seenBF = slices.Contains(req.BlockedTargets, queryprocessor.TTLBlockedTarget{Target: "public.q"})
 					return queryprocessor.TTLChunkCommitted{
-						LeaderNow:  clk.Now(),
-						Skipped:    []queryprocessor.TTLSkippedRow{{PK: []byte("k1"), Reason: metrics.TableTTLSkipBufferFull}},
-						ReachedEnd: true,
+						DeletableUpTo: clk.Now(),
+						Skipped:       []queryprocessor.TTLSkippedRow{{PK: []byte("k1"), Reason: metrics.TableTTLSkipBufferFull}},
+						ReachedEnd:    true,
 					}, nil
 				}
 				// Pass 2: same reason -> no duplicate warn log.
 				if skipCnt.Load() == 0 {
 					skipCnt.Store(1)
 					return queryprocessor.TTLChunkCommitted{
-						LeaderNow:  clk.Now(),
-						Skipped:    []queryprocessor.TTLSkippedRow{{PK: []byte("k1"), Reason: metrics.TableTTLSkipBufferFull}},
-						ReachedEnd: true,
+						DeletableUpTo: clk.Now(),
+						Skipped:       []queryprocessor.TTLSkippedRow{{PK: []byte("k1"), Reason: metrics.TableTTLSkipBufferFull}},
+						ReachedEnd:    true,
 					}, nil
 				}
 				// Pass 3: clean pass clears episode.
 				if skipCnt.Load() == 1 {
 					skipCnt.Store(2)
-					return queryprocessor.TTLChunkCommitted{LeaderNow: clk.Now(), ReachedEnd: true}, nil
+					return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.Now(), ReachedEnd: true}, nil
 				}
 				// Pass 4: new episode logs again.
 				return queryprocessor.TTLChunkCommitted{
-					LeaderNow:  clk.Now(),
-					Skipped:    []queryprocessor.TTLSkippedRow{{PK: []byte("k2"), Reason: metrics.TableTTLSkipBufferFull}},
-					ReachedEnd: true,
+					DeletableUpTo: clk.Now(),
+					Skipped:       []queryprocessor.TTLSkippedRow{{PK: []byte("k2"), Reason: metrics.TableTTLSkipBufferFull}},
+					ReachedEnd:    true,
 				}, nil
 			},
 			ReportRowSkipped: func(_ context.Context, sid ids.ShardID, schema, table dberr.Ident, reason metrics.TableTTLSkipReason) {
@@ -420,7 +420,7 @@ func TestRunnerBufferFullSplitsChunkDownToSingleRowAndRetries(t *testing.T) {
 					for _, pk := range pks {
 						skipped = append(skipped, queryprocessor.TTLSkippedRow{PK: []byte(pk), Reason: metrics.TableTTLSkipBufferFull, Deadline: opt.Some(overdue)})
 					}
-					return queryprocessor.TTLChunkCommitted{LeaderNow: clk.Now(), Skipped: skipped, OldestOverdue: opt.Some(overdue), ReachedEnd: true}, nil
+					return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.Now(), Skipped: skipped, OldestOverdue: opt.Some(overdue), ReachedEnd: true}, nil
 				}
 				if len(deleted)+len(pks) > capRows && len(pks) > 0 {
 					applied := make([][]byte, len(pks))
@@ -437,7 +437,7 @@ func TestRunnerBufferFullSplitsChunkDownToSingleRowAndRetries(t *testing.T) {
 				for _, pk := range pks {
 					deleted[pk] = true
 				}
-				return queryprocessor.TTLChunkCommitted{LeaderNow: clk.Now(), DeletedRows: uint64(len(pks)), ReachedEnd: true}, nil
+				return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.Now(), DeletedRows: uint64(len(pks)), ReachedEnd: true}, nil
 			},
 			ReportRowSkipped: func(_ context.Context, sid ids.ShardID, schema, table dberr.Ident, reason metrics.TableTTLSkipReason) {
 				mu.Lock()
@@ -521,7 +521,7 @@ func TestRunnerBufferFullHandlesMoreThanSixteenTargets(t *testing.T) {
 						}, nil
 					}
 					committed++
-					return queryprocessor.TTLChunkCommitted{LeaderNow: clk.Now(), DeletedRows: 1, ReachedEnd: true}, nil
+					return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.Now(), DeletedRows: 1, ReachedEnd: true}, nil
 				},
 				ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
 				ReportError:      func(_ context.Context, _ ids.ShardID, _ ids.ObjectID, err error) { t.Errorf("err: %v", err) },
@@ -568,16 +568,16 @@ func TestRunnerWakesAtFutureDeadlineAndHidesNonLeaderMetrics(t *testing.T) {
 			ExecuteTTLChunk: func(context.Context, ids.ShardID, queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
 				if clk.Now().Before(due) {
 					return queryprocessor.TTLChunkCommitted{
-						LeaderNow:          clk.Now(),
+						DeletableUpTo:      clk.Now(),
 						NextFutureDeadline: opt.Some(due),
 						ReachedEnd:         true,
 					}, nil
 				}
 				deleted.Store(true)
 				return queryprocessor.TTLChunkCommitted{
-					LeaderNow:   clk.Now(),
-					DeletedRows: 1,
-					ReachedEnd:  true,
+					DeletableUpTo: clk.Now(),
+					DeletedRows:   1,
+					ReachedEnd:    true,
 				}, nil
 			},
 			ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
@@ -639,7 +639,7 @@ func TestRunnerNoOverlapPerShard(t *testing.T) {
 					}
 				}
 				inFlight.Add(-1)
-				return queryprocessor.TTLChunkCommitted{LeaderNow: clk.Now(), ReachedEnd: true}, nil
+				return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.Now(), ReachedEnd: true}, nil
 			},
 			ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
 			ReportError:      func(_ context.Context, _ ids.ShardID, _ ids.ObjectID, err error) { t.Errorf("err: %v", err) },
@@ -684,7 +684,7 @@ func TestRunnerSkipsCatalogScanWithoutTTLTables(t *testing.T) {
 			},
 			IsTTLTenantFenced: func(context.Context, ids.ShardID, keyspace.Tenant) (bool, error) { return false, nil },
 			ExecuteTTLChunk: func(context.Context, ids.ShardID, queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
-				return queryprocessor.TTLChunkCommitted{LeaderNow: clk.Now(), ReachedEnd: true}, nil
+				return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.Now(), ReachedEnd: true}, nil
 			},
 			ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
 			ReportError:      func(_ context.Context, _ ids.ShardID, _ ids.ObjectID, err error) { t.Errorf("err: %v", err) },
@@ -739,7 +739,7 @@ func TestRunnerRetriesAfterChunkError(t *testing.T) {
 				if calls.Add(1) == 1 {
 					return nil, context.Canceled
 				}
-				return queryprocessor.TTLChunkCommitted{LeaderNow: clk.Now(), ReachedEnd: true}, nil
+				return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.Now(), ReachedEnd: true}, nil
 			},
 			ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
 			ReportError:      func(context.Context, ids.ShardID, ids.ObjectID, error) {},
@@ -784,7 +784,7 @@ func TestRunnerOverdueWhilePausedAndHeldAtCommit(t *testing.T) {
 				},
 				IsTTLTenantFenced: func(context.Context, ids.ShardID, keyspace.Tenant) (bool, error) { return false, nil },
 				ExecuteTTLChunk: func(context.Context, ids.ShardID, queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
-					return queryprocessor.TTLChunkCommitted{LeaderNow: clk.Now(), NextFutureDeadline: opt.Some(due), ReachedEnd: true}, nil
+					return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.Now(), NextFutureDeadline: opt.Some(due), ReachedEnd: true}, nil
 				},
 				ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
 				ReportError:      func(context.Context, ids.ShardID, ids.ObjectID, error) {},
@@ -899,7 +899,7 @@ func TestRunnerSharedDataSizeKeepsSkipsOverdueAndResumes(t *testing.T) {
 						resumedAt = string(pk)
 					}
 				}
-				return queryprocessor.TTLChunkCommitted{LeaderNow: clk.Now(), ReachedEnd: true}, nil
+				return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.Now(), ReachedEnd: true}, nil
 			},
 			ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
 			ReportError:      func(context.Context, ids.ShardID, ids.ObjectID, error) {},
@@ -960,7 +960,7 @@ func TestRunnerRetryTooLargeHalvesDownToSingleRow(t *testing.T) {
 					return queryprocessor.TTLChunkTooLarge{ScannedRows: 0, FailedPK: opt.Some(req.OnlyPKs[0])}, nil
 				}
 				committed[pk] = true
-				return queryprocessor.TTLChunkCommitted{LeaderNow: clk.Now(), DeletedRows: 1, ReachedEnd: true}, nil
+				return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.Now(), DeletedRows: 1, ReachedEnd: true}, nil
 			},
 			ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
 			ReportError:      func(context.Context, ids.ShardID, ids.ObjectID, error) { reportErrs++ },
@@ -1012,7 +1012,7 @@ func TestRunnerConflictBacksOffWithoutStarvingOtherTables(t *testing.T) {
 				}
 				coldRuns++
 				order = append(order, "cold")
-				return queryprocessor.TTLChunkCommitted{LeaderNow: clk.Now(), ReachedEnd: true}, nil
+				return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.Now(), ReachedEnd: true}, nil
 			},
 			ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
 			ReportError:      func(context.Context, ids.ShardID, ids.ObjectID, error) {},
@@ -1060,7 +1060,7 @@ func TestRunnerDataWakeCoalescedAndCatalogDirtyRestored(t *testing.T) {
 				IsTTLTenantFenced: func(context.Context, ids.ShardID, keyspace.Tenant) (bool, error) { return false, nil },
 				ExecuteTTLChunk: func(context.Context, ids.ShardID, queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
 					runs.Add(1)
-					return queryprocessor.TTLChunkCommitted{LeaderNow: clk.Now(), ReachedEnd: true}, nil
+					return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.Now(), ReachedEnd: true}, nil
 				},
 				ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
 				ReportError:      func(context.Context, ids.ShardID, ids.ObjectID, error) {},
@@ -1127,7 +1127,7 @@ func TestRunnerDataWakeCoalescedAndCatalogDirtyRestored(t *testing.T) {
 				},
 				IsTTLTenantFenced: func(context.Context, ids.ShardID, keyspace.Tenant) (bool, error) { return false, nil },
 				ExecuteTTLChunk: func(context.Context, ids.ShardID, queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
-					return queryprocessor.TTLChunkCommitted{LeaderNow: clk.Now(), ReachedEnd: true}, nil
+					return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.Now(), ReachedEnd: true}, nil
 				},
 				ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
 				ReportError:      func(context.Context, ids.ShardID, ids.ObjectID, error) {},
@@ -1425,7 +1425,7 @@ func TestRunnerFoldsDeadlineMidPassBoundsRetryAndBypassesCoalesceWhenDue(t *test
 					calls++
 					if calls == 1 {
 						return queryprocessor.TTLChunkCommitted{
-							LeaderNow:          clk.Now(),
+							DeletableUpTo:      clk.Now(),
 							NextFutureDeadline: opt.Some(due),
 							LastPK:             opt.Some([]byte("k1")),
 							ReachedEnd:         false,
@@ -1478,7 +1478,7 @@ func TestRunnerFoldsDeadlineMidPassBoundsRetryAndBypassesCoalesceWhenDue(t *test
 							ReachedEnd:         true,
 						}, nil
 					}
-					return queryprocessor.TTLChunkCommitted{LeaderNow: clk.Now(), ReachedEnd: true}, nil
+					return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.Now(), ReachedEnd: true}, nil
 				},
 				ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
 				ReportError:      func(context.Context, ids.ShardID, ids.ObjectID, error) {},
@@ -1527,12 +1527,12 @@ func TestRunnerFoldsDeadlineMidPassBoundsRetryAndBypassesCoalesceWhenDue(t *test
 					calls++
 					if calls <= 2 {
 						return queryprocessor.TTLChunkCommitted{
-							LeaderNow:          leaderNow,
+							DeletableUpTo:      leaderNow,
 							NextFutureDeadline: opt.Some(due),
 							ReachedEnd:         true,
 						}, nil
 					}
-					return queryprocessor.TTLChunkCommitted{LeaderNow: leaderNow, ReachedEnd: true}, nil
+					return queryprocessor.TTLChunkCommitted{DeletableUpTo: leaderNow, ReachedEnd: true}, nil
 				},
 				ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
 				ReportError:      func(context.Context, ids.ShardID, ids.ObjectID, error) {},
@@ -1593,10 +1593,10 @@ func TestRunnerPostCommitPeekFailurePreservesCountersAndRetries(t *testing.T) {
 						calls++
 						switch calls {
 						case 1:
-							return queryprocessor.TTLChunkCommitted{LeaderNow: clk.Now(), NextFutureDeadline: opt.Some(due), ReachedEnd: true}, nil
+							return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.Now(), NextFutureDeadline: opt.Some(due), ReachedEnd: true}, nil
 						case 2:
 							return queryprocessor.TTLChunkCommitted{
-								LeaderNow:      clk.Now(),
+								DeletableUpTo:  clk.Now(),
 								DeletedRows:    1,
 								ReachedEnd:     true,
 								UsedIndex:      true,
@@ -2096,7 +2096,7 @@ func TestRunnerBufferFullSplitPreservesMetadataTailAndResume(t *testing.T) {
 							ReachedEnd:         true,
 						}, nil
 					}
-					return queryprocessor.TTLChunkCommitted{LeaderNow: clk.Now(), DeletedRows: uint64(len(q.OnlyPKs)), ReachedEnd: true}, nil
+					return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.Now(), DeletedRows: uint64(len(q.OnlyPKs)), ReachedEnd: true}, nil
 				},
 				ReportRowSkipped: func(_ context.Context, _ ids.ShardID, _, _ dberr.Ident, reason metrics.TableTTLSkipReason) {
 					warnReasons = append(warnReasons, reason)
@@ -2172,12 +2172,12 @@ func TestRunnerBufferFullSplitPreservesMetadataTailAndResume(t *testing.T) {
 						for _, pk := range q.OnlyPKs {
 							committed[string(pk)] = true
 						}
-						return queryprocessor.TTLChunkCommitted{LeaderNow: clk.Now(), DeletedRows: uint64(len(q.OnlyPKs)), ReachedEnd: true}, nil
+						return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.Now(), DeletedRows: uint64(len(q.OnlyPKs)), ReachedEnd: true}, nil
 					}
 					if after, has := q.AfterPK.Get(); has && string(after) == "k6" {
 						committed["k7"] = true
 					}
-					return queryprocessor.TTLChunkCommitted{LeaderNow: clk.Now(), ReachedEnd: true}, nil
+					return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.Now(), ReachedEnd: true}, nil
 				},
 				ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
 				ReportError:      func(_ context.Context, _ ids.ShardID, _ ids.ObjectID, err error) { t.Errorf("err: %v", err) },
@@ -2296,7 +2296,7 @@ func TestRunnerBufferFullSplitPreservesMetadataTailAndResume(t *testing.T) {
 						}, nil
 					}
 					return queryprocessor.TTLChunkCommitted{
-						LeaderNow: clk.Now(),
+						DeletableUpTo: clk.Now(),
 						Skipped: []queryprocessor.TTLSkippedRow{
 							{PK: []byte("s1"), Reason: metrics.TableTTLSkipCheckViolation, Deadline: opt.Some(older)},
 							{PK: []byte("k1"), Reason: metrics.TableTTLSkipBufferFull, Deadline: opt.Some(older)},
@@ -2351,7 +2351,7 @@ func TestShardBackgroundPausedPreventsBusySpin(t *testing.T) {
 			IsTTLTenantFenced: func(context.Context, ids.ShardID, keyspace.Tenant) (bool, error) { return false, nil },
 			ExecuteTTLChunk: func(context.Context, ids.ShardID, queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
 				chunkCalls.Add(1)
-				return queryprocessor.TTLChunkCommitted{LeaderNow: clk.Now(), ReachedEnd: true}, nil
+				return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.Now(), ReachedEnd: true}, nil
 			},
 			ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
 			ReportError:      func(context.Context, ids.ShardID, ids.ObjectID, error) {},

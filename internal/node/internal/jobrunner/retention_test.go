@@ -128,8 +128,8 @@ func TestRetentionWorkerWallClockDiskFullPauseAndLeaderMetrics(t *testing.T) {
 			mu.Lock()
 			defer mu.Unlock()
 			snap := queryprocessor.JobShardSnapshot{
-				Counts:    queryprocessor.JobShardCounts{ShardID: sid},
-				LeaderNow: ids.EpochMicrosOf(wallNow),
+				Counts:        queryprocessor.JobShardCounts{ShardID: sid},
+				DeletableUpTo: ids.EpochMicrosOf(wallNow),
 			}
 			for _, rec := range recs[sid] {
 				snap.Counts.RecordBytes += uint64(rec.bytes)
@@ -161,9 +161,9 @@ func TestRetentionWorkerWallClockDiskFullPauseAndLeaderMetrics(t *testing.T) {
 		cfg.ReadShardJobSnapshotChunk = func(_ context.Context, sid ids.ShardID, _ opt.Val[queryprocessor.JobScanCursor], _ int) (queryprocessor.JobShardSnapshotChunk, error) {
 			snap := readSnap(sid)
 			return queryprocessor.JobShardSnapshotChunk{
-				Counts:    snap.Counts,
-				Finished:  snap.Finished,
-				LeaderNow: snap.LeaderNow,
+				Counts:        snap.Counts,
+				Finished:      snap.Finished,
+				DeletableUpTo: snap.DeletableUpTo,
 			}, nil
 		}
 		cfg.DeleteShardJobs = func(_ context.Context, sid ids.ShardID, jobs []queryprocessor.FinishedJobRef) (int, bool, error) {
@@ -498,8 +498,8 @@ func TestWakeMetaDoesNotScanRetentionAndChunkedScanBoundsWork(t *testing.T) {
 				Succeeded:   uint64(len(batch)),
 				RecordBytes: uint64(len(batch) * 10),
 			},
-			Finished:  slices.Clone(batch),
-			LeaderNow: now,
+			Finished:      slices.Clone(batch),
+			DeletableUpTo: now,
 		}
 		if endIdx < len(items) {
 			nextIdx = endIdx

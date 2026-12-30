@@ -123,7 +123,7 @@ func TestTxCheckDoesNotSwallowRejectedDDLChunkWithForeignCursor(t *testing.T) {
 		)},
 	}
 	shardOf := map[logentry.LSN]ids.ShardID{1: shardmap.MetaID, 2: shardmap.MetaID, 3: shardmap.GlobalID}
-	tc, err := check.CheckRunTransactions(nil, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int]())
+	tc, err := check.CheckRunTransactions(nil, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int](), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +196,7 @@ func TestTxCheckMetaDMLProgressAutonomousTriggersOP4(t *testing.T) {
 		{LSN: 3, Data: encode(3, 2, recPut(jobfmt.StatusRunning{}, 5))},
 	}
 	shardOf := map[logentry.LSN]ids.ShardID{1: shardmap.MetaID, 2: shardmap.MetaID, 3: shardmap.MetaID}
-	tc, err := check.CheckRunTransactions(nil, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int]())
+	tc, err := check.CheckRunTransactions(nil, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int](), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -270,7 +270,7 @@ func TestTxCheckDMLDispatchAndOP4Guards(t *testing.T) {
 			{LSN: 1, Data: encode(1, 0, logentry.TablePut{Key: []byte{0x2b, 0xff}, Value: []byte{1}})},
 		}
 		shardOf := map[logentry.LSN]ids.ShardID{1: shardmap.GlobalID}
-		if _, err := check.CheckRunTransactions(nil, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int]()); err == nil {
+		if _, err := check.CheckRunTransactions(nil, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int](), nil); err == nil {
 			t.Fatal("expected error from corrupt 0x2b put key")
 		}
 	})
@@ -281,7 +281,7 @@ func TestTxCheckDMLDispatchAndOP4Guards(t *testing.T) {
 		commits := []history.Commit{
 			{LSN: 1, Data: encode(1, 0, recPut(keyspace.JobKey(jid), jid, specGlobal, jobfmt.StatusSucceeded{FinishedAt: 20}, 0, 0))},
 		}
-		tc, err := check.CheckRunTransactions(nil, commits, nil, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int]())
+		tc, err := check.CheckRunTransactions(nil, commits, nil, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int](), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -299,7 +299,7 @@ func TestTxCheckDMLDispatchAndOP4Guards(t *testing.T) {
 			{LSN: 3, Data: encode(3, 2, recPut(keyspace.JobKey(jid), jid, specCross, jobfmt.StatusFailed{FinishedAt: opt.None[ids.EpochMicros](), Failure: jobfmt.JobFailure{Reason: reasons.CheckViolation, Message: "boom"}, FailedTenant: opt.None[jobfmt.JobTenantRef]()}, 1, 0))},
 		}
 		shardOf := map[logentry.LSN]ids.ShardID{1: shardmap.MetaID, 2: shardmap.MetaID, 3: shardmap.MetaID}
-		tc, err := check.CheckRunTransactions(nil, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int]())
+		tc, err := check.CheckRunTransactions(nil, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int](), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -324,7 +324,7 @@ func TestTxCheckDMLDispatchAndOP4Guards(t *testing.T) {
 			)},
 		}
 		shardOf := map[logentry.LSN]ids.ShardID{1: shardmap.MetaID, 2: shardmap.GlobalID, 3: shardmap.GlobalID}
-		tc, err := check.CheckRunTransactions(nil, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int]())
+		tc, err := check.CheckRunTransactions(nil, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int](), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -345,7 +345,7 @@ func TestTxCheckDMLDispatchAndOP4Guards(t *testing.T) {
 			{LSN: 2, Data: encode(2, 0, logentry.TableDelete{Key: keyspace.JobKey(jid)})},
 		}
 		shardOf := map[logentry.LSN]ids.ShardID{1: shardmap.GlobalID, 2: shardmap.GlobalID}
-		tc, err := check.CheckRunTransactions(nil, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int]())
+		tc, err := check.CheckRunTransactions(nil, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int](), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -367,7 +367,7 @@ func TestTxCheckDMLDispatchAndOP4Guards(t *testing.T) {
 			{LSN: 2, Data: encode(2, 1, logentry.TableDelete{Key: keyspace.JobProgressKey(0, 0, jid)}, logentry.TableDelete{Key: payKey})},
 		}
 		shardOf := map[logentry.LSN]ids.ShardID{1: shardmap.MetaID, 2: shardmap.GlobalID}
-		tc, err := check.CheckRunTransactions(nil, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int]())
+		tc, err := check.CheckRunTransactions(nil, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int](), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -388,7 +388,7 @@ func TestTxCheckDMLDispatchAndOP4Guards(t *testing.T) {
 			{LSN: 1, Data: encode(1, 0, logentry.TableDelete{Key: tjKey}, logentry.TableDelete{Key: keyspace.JobKey(jid)})},
 		}
 		shardOf := map[logentry.LSN]ids.ShardID{1: shardmap.GlobalID}
-		tc, err := check.CheckRunTransactions(nil, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int]())
+		tc, err := check.CheckRunTransactions(nil, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int](), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -418,7 +418,7 @@ func TestTxCheckDMLDispatchAndOP4Guards(t *testing.T) {
 				{LSN: 3, Data: encode(3, 2, recPut(keyspace.JobKey(jid), jid, specCross, tc.next, tc.nSeq, tc.nRows))},
 			}
 			shardOf := map[logentry.LSN]ids.ShardID{1: shardmap.MetaID, 2: shardmap.MetaID, 3: shardmap.MetaID}
-			res, err := check.CheckRunTransactions(nil, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int]())
+			res, err := check.CheckRunTransactions(nil, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int](), nil)
 			if err != nil {
 				t.Fatal(err)
 			}

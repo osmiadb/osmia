@@ -128,6 +128,7 @@ type shardWorker struct {
 	lastDataElapsed          opt.Val[time.Duration]
 	dataWakePending          bool
 	dataDeferredUntilElapsed opt.Val[time.Duration]
+	idleWaitDeadline         opt.Val[time.Time]
 }
 
 // Runner owns one autonomous TTL expiration task per Data Shard and the
@@ -231,6 +232,7 @@ func (r *Runner) wakeWorkerUrgent(w *shardWorker) {
 	w.urgentWake.Store(true)
 	w.mu.Lock()
 	w.dataDeferredUntilElapsed = opt.None[time.Duration]()
+	w.idleWaitDeadline = opt.None[time.Time]()
 	w.mu.Unlock()
 	if t := w.task.Load(); t != nil {
 		t.Wake()
@@ -244,6 +246,7 @@ func (r *Runner) wakeWorkerData(w *shardWorker) {
 	if r.executor != nil {
 		el := r.executor.Elapsed()
 		w.mu.Lock()
+		w.idleWaitDeadline = opt.None[time.Time]()
 		if until, ok := w.dataDeferredUntilElapsed.Get(); ok && el < until && until-el <= dataWakeCoalesceInterval {
 			w.dataWakePending = true
 			w.mu.Unlock()
@@ -488,6 +491,18 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 	el := r.executor.Elapsed()
 	urgent := w.urgentWake.Swap(false)
 	w.mu.Lock()
+	idleDeadline := opt.None[time.Time]()
+	if !urgent && !w.catalogDirty.Load() && !w.dataWakePending {
+		idleDeadline = w.idleWaitDeadline
+	}
+	w.mu.Unlock()
+	if at, ok := idleDeadline.Get(); ok {
+		if rem := cfg.WaitFor(ids.EpochMicrosOf(at)); rem > 0 {
+			return background.Next{After: rem}, nil
+		}
+	}
+	w.mu.Lock()
+	w.idleWaitDeadline = opt.None[time.Time]()
 	if lastData, ok := w.lastDataElapsed.Get(); !urgent && w.dataWakePending && ok {
 		since := el - lastData
 		if since >= 0 && since < dataWakeCoalesceInterval {
@@ -605,10 +620,11 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 	}
 	if wait, has := shardBackoff.Get(); has {
 		if at, hasAt := shardNextWake.Get(); hasAt {
-			if rem := cfg.WaitFor(ids.EpochMicrosOf(at)); rem < wait {
-				if rem <= 0 {
-					rem = retryInterval
-				}
+			rem := cfg.WaitFor(ids.EpochMicrosOf(at))
+			if rem <= 0 {
+				rem = retryInterval
+			}
+			if rem < wait {
 				return background.Next{After: rem}, nil
 			}
 		}
@@ -618,6 +634,12 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 		rem := cfg.WaitFor(ids.EpochMicrosOf(at))
 		if rem <= 0 {
 			rem = retryInterval
+		} else {
+			w.mu.Lock()
+			if !w.catalogDirty.Load() && !w.urgentWake.Load() && !w.dataWakePending {
+				w.idleWaitDeadline = opt.Some(at)
+			}
+			w.mu.Unlock()
 		}
 		return background.Next{After: rem}, nil
 	}

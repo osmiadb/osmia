@@ -359,14 +359,15 @@ func TestSystemViewCallbackYieldsSeat(t *testing.T) {
 	runningInCallback.Store(-1)
 	var callbackCalls atomic.Int64
 	adj := adjudicator.Start(adjudicator.Config{
-		Journal:    ev.log,
-		Closed:     journal.ErrClosed,
-		Clock:      clk,
-		LeaderTime: ev.machine.Views().LeaderTime(),
-		Floor:      ev.log.CommittedLSN(),
-		ObjectIDs:  uint64(highest),
-		ReadChunk:  ReadChunk(state),
-		ReadState:  stateReader(state),
+		Journal:       ev.log,
+		Closed:        journal.ErrClosed,
+		Clock:         clk,
+		LeaderTime:    ev.machine.Views().LeaderTime(),
+		Floor:         ev.log.CommittedLSN(),
+		ObjectIDs:     uint64(highest),
+		ReadChunk:     ReadChunk(state),
+		ReadState:     stateReader(state),
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
 	})
 	p, err := Start(t.Context(), Config{
 		Storage:     state,
@@ -382,6 +383,7 @@ func TestSystemViewCallbackYieldsSeat(t *testing.T) {
 			},
 		},
 		PendingAudits: NewPendingAudits(),
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -410,14 +412,15 @@ func startProcessorWithServer(t *testing.T, clk clock.Clock, pool *seats.Pool, s
 		t.Fatal(err)
 	}
 	adj := adjudicator.Start(adjudicator.Config{
-		Journal:    ev.log,
-		Closed:     journal.ErrClosed,
-		Clock:      clk,
-		LeaderTime: ev.machine.Views().LeaderTime(),
-		Floor:      ev.log.CommittedLSN(),
-		ObjectIDs:  uint64(highest),
-		ReadChunk:  ReadChunk(state),
-		ReadState:  stateReader(state),
+		Journal:       ev.log,
+		Closed:        journal.ErrClosed,
+		Clock:         clk,
+		LeaderTime:    ev.machine.Views().LeaderTime(),
+		Floor:         ev.log.CommittedLSN(),
+		ObjectIDs:     uint64(highest),
+		ReadChunk:     ReadChunk(state),
+		ReadState:     stateReader(state),
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
 	})
 	p, err := Start(t.Context(), Config{
 		Storage:       state,
@@ -427,6 +430,7 @@ func startProcessorWithServer(t *testing.T, clk clock.Clock, pool *seats.Pool, s
 		Seats:         pool,
 		Server:        srv,
 		PendingAudits: NewPendingAudits(),
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
 	})
 	if err != nil {
 		t.Fatal(err)

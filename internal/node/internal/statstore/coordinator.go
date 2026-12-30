@@ -162,7 +162,9 @@ type ShardConfig struct {
 //
 //exhaustruct:enforce
 type Config struct {
-	Clock         clock.Clock
+	Clock clock.Clock
+	// DeletableUpTo returns the cutoff up to which age-based evictions may
+	// remove periods (min(W, D)). Required; New panics when nil.
 	DeletableUpTo func() ids.EpochMicros
 	Executor      *background.Executor
 	DiskState     func() diskmon.TransitionGen
@@ -188,6 +190,9 @@ type Coordinator struct {
 // New constructs a Coordinator for cfg.Shards without registering background
 // tasks yet; call StartShard once a shard is ready to run maintenance.
 func New(cfg Config) *Coordinator {
+	if cfg.DeletableUpTo == nil {
+		panic("statstore.New: DeletableUpTo is required")
+	}
 	diskState := cfg.DiskState
 	if diskState == nil {
 		diskState = func() diskmon.TransitionGen { return 0 }

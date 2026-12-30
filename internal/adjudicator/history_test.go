@@ -48,7 +48,7 @@ func checkConflictLimited(t *testing.T, h *commithistory.CommitHistory, floor, w
 func TestTheHistoryKeepsItsSizeWithinItsBudget(t *testing.T) {
 	m := &historyMetrics{}
 	j := newJournal(0)
-	a := Start(Config{Journal: j, Clock: fixedClock{}, Metrics: m, MaxHistoryBytes: 10})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, Metrics: m, MaxHistoryBytes: 10, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 	reads := points("\x01z")
 	check := func(what string, wantSize int64, wantLimited logentry.LSN) {
 		t.Helper()
@@ -86,7 +86,7 @@ func TestTheHistoryKeepsItsSizeWithinItsBudget(t *testing.T) {
 func TestARequestThatReadsNothingCommitsBeforeTheFloorAndTheLimit(t *testing.T) {
 	const floor = 5
 	j := newJournal(floor)
-	a := Start(Config{Journal: j, Clock: fixedClock{}, Floor: floor, MaxHistoryBytes: 4})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, Floor: floor, MaxHistoryBytes: 4, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 	commit(t, a, write(floor, "\x01abc"))
 	commit(t, a, write(floor+1, "\x01d"))
 	checkConflictLimited(t, a.hist, floor, floor+1)
@@ -117,7 +117,7 @@ func TestUpdatesOfOneKeyKeepTheHistoryAtTheBytesOfTheKey(t *testing.T) {
 	budget := memlimit.NewBudget(64 << 20)
 	pressure := budget.Account(memlimit.CommitHistory)
 	pressure.Add(1 << 40)
-	a := Start(Config{Journal: j, Clock: fixedClock{}, Metrics: m, Memory: budget})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, Metrics: m, Memory: budget, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 	key := Point([]byte("the-hot-key"))
 	const n = 100_000
 	var memory int64
@@ -158,7 +158,7 @@ func TestUpdatesOfOneKeyKeepTheHistoryAtTheBytesOfTheKey(t *testing.T) {
 func TestHistoryBudget128MiBEvictionCycle(t *testing.T) {
 	m := &historyMetrics{}
 	j := newJournal(0)
-	a := Start(Config{Journal: j, Clock: fixedClock{}, Metrics: m})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, Metrics: m, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 	if a.hist.MaxBytes() != commithistory.MaxHistoryBytes {
 		t.Fatalf("default history max=%d, want %d", a.hist.MaxBytes(), commithistory.MaxHistoryBytes)
 	}
@@ -233,7 +233,7 @@ func TestHistoryBudget128MiBEvictionCycle(t *testing.T) {
 // conflict aborts.
 func TestAdjudicatorValidationZeroAllocs(t *testing.T) {
 	j := newJournal(0)
-	a := Start(Config{Journal: j, Clock: fixedClock{}})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 	for i := 1; i <= 200; i++ {
 		k := fmt.Appendf(nil, "p/%06d", i)
 		commit(t, a, Request{Snapshot: j.last, Writes: []Range{Point(k)}, Mutations: puts("w"), BaseCatalogVersion: ids.CatalogVersion(j.last)})

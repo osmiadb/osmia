@@ -226,8 +226,9 @@ func startOnWithStats(ctx context.Context, log journal.Log, views *statemachine.
 		// The shard sends the events of EMIT ASYNC INTO.
 		ShardID:       "shard_1",
 		ShardMapEpoch: func() ids.ShardMapEpoch { return 1 },
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(c.Now()) },
 	})
-	return Start(ctx, Config{Storage: state, Journal: log, Adjudicator: &testAdjudicator{Adjudicator: adj}, Clock: c, Metrics: metrics, PendingAudits: NewPendingAudits(), Stats: stats})
+	return Start(ctx, Config{Storage: state, Journal: log, Adjudicator: &testAdjudicator{Adjudicator: adj}, Clock: c, Metrics: metrics, PendingAudits: NewPendingAudits(), Stats: stats, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(c.Now()) }})
 }
 
 // stateViews is the State Machine as the Query Processor asks it for

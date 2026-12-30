@@ -81,6 +81,7 @@ func newDualConsumerEnv(set *testSet, wall time.Time, mono time.Duration) *dualC
 			},
 			NextDue: func(commitrequest.NextDue) {},
 		}),
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(dclk.Now()) },
 	})
 	ce := &consumerEnv{
 		streamEnv: &streamEnv{a: a, j: j, cs: cs, clk: &streamClock{now: wall}},
@@ -109,6 +110,7 @@ func (e *dualConsumerEnv) restart(set *testSet, wall time.Time, mono time.Durati
 			},
 			NextDue: func(commitrequest.NextDue) {},
 		}),
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(dclk.Now()) },
 	})
 }
 

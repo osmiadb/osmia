@@ -203,12 +203,12 @@ func (r Record) FencedBy(token fencetoken.Digest) bool {
 	return r.Fenced && token.Has() && r.Fence == token.Sum()
 }
 
-// Valid reports whether r is valid at leader time now.
-func (r Record) Valid(now time.Time) bool {
+// Valid reports whether r is valid at cutoff (min(W, D)).
+func (r Record) Valid(cutoff time.Time) bool {
 	if testport.Enabled && testport.Defect(defectRecordIgnored) {
 		return false
 	}
-	return now.Before(r.Expires)
+	return cutoff.Before(r.Expires)
 }
 
 // RecordKey returns the KV key storing the idempotency record name for tenant

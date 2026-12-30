@@ -134,10 +134,28 @@ func TestStreamUpkeepDeleteDeadlineStaysIdleWhileDBehind(t *testing.T) {
 		if got := consumerCalls.Load() - startCalls; got > 10 {
 			t.Fatalf("consumerCalls in 10m = %d, want <= 10 (no 1s retry spin)", got)
 		}
-		// WakeIfDue must NOT wake while nextDelete > D.
+		// WakeIfDue must NOT wake while nextDelete > D (even though nextDelete <= W).
+		r.WakeIfDue(sh.ID)
 		if woke := r.transitions.woken(); woke {
-			t.Fatal("transition pass stayed woken while D < nextDelete")
+			t.Fatal("transition pass woke while D < nextDelete")
 		}
+		// A concurrent wall-clock Date deadline still wakes on time while DeleteDate lags on D.
+		st := r.byID[sh.ID]
+		savedDate := st.nextTransition.Swap(sc.Now().UnixMicro())
+		r.WakeIfDue(sh.ID)
+		if !r.transitions.woken() {
+			t.Fatal("WakeIfDue did not wake for due wall-clock Date while DeleteDate lagged on D")
+		}
+		st.nextTransition.Store(savedDate)
+		r.transitions.seen = r.transitions.wakes.Load()
+		// A concurrent Mono deadline also wakes on time while DeleteDate lags on D.
+		st.setNextMono(opt.Some(v.MonoNow()))
+		r.WakeIfDue(sh.ID)
+		if !r.transitions.woken() {
+			t.Fatal("WakeIfDue did not wake for due Mono deadline while DeleteDate lagged on D")
+		}
+		st.setNextMono(opt.None[clock.Mono]())
+		r.transitions.seen = r.transitions.wakes.Load()
 
 		// Once D reaches base + 12h (after another 20 minutes -> 30m * 25 = 12h30m),
 		// StreamExpire runs and commits.
@@ -150,6 +168,115 @@ func TestStreamUpkeepDeleteDeadlineStaysIdleWhileDBehind(t *testing.T) {
 		if got := leader.commits; got == 0 {
 			t.Fatal("expected StreamExpire commit once D passed max_age")
 		}
+	})
+}
+
+func TestSetNextTransitionDueDeleteSemantics(t *testing.T) {
+	newRunner := func(t *testing.T, v *clock.Virtual, tr *uptime.Tracker) (*Runner, *shardState, *statemachine.Machine) {
+		t.Helper()
+		ex := background.New(background.Options{Clock: v, Stepped: true})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		m := openTestMachine(t, v, ex)
+		st := &shardState{shard: Shard{
+			ID:           ids.ShardID("global"),
+			IsGlobal:     false,
+			Machine:      m,
+			CommittedLSN: nil,
+			Leading:      nil,
+			LeaderTime:   nil,
+			HasLeader:    nil,
+			WaitApplied:  nil,
+		}}
+		st.nextTransition.Store(noTransition)
+		st.noted.Store(noTransition)
+		st.nextDelete.Store(noTransition)
+		st.notedDelete.Store(noTransition)
+		r := &Runner{
+			clock:         v,
+			deletableUpTo: tr.DeletableUpTo,
+			waitFor:       tr.WaitFor,
+			shards:        []*shardState{st},
+			byID:          map[ids.ShardID]*shardState{st.shard.ID: st},
+		}
+		r.transitions.started = v.MonoNow()
+		return r, st, m
+	}
+
+	t.Run("readStreamTimes_due_backs_off_by_retryInterval", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			v := clock.NewVirtual(clock.Real{})
+			base := ids.EpochMicrosOf(v.Now())
+			tr, err := uptime.Open(nil, "", v, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, st, m := newRunner(t, v, tr)
+
+			const streamID = ids.ObjectID(20)
+			createdAt := base.Sub(ids.DurationMicrosOf(2 * time.Hour)).Time()
+			ageKey := streamkey.StreamShardAgeKey(streamID, ids.EpochMicrosOf(createdAt), 1)
+			entry, err := logentry.EncodeEntry(logentry.Entry{
+				LeaderTime: createdAt,
+				Mutations:  []logentry.Mutation{logentry.TablePut{Key: ageKey, Value: nil}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Apply(1, entry); err != nil {
+				t.Fatal(err)
+			}
+			view, err := m.Views().View()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = view.Close() }()
+
+			defs := []eventObject{{id: streamID, maxAge: opt.Some(ids.DurationMicrosOf(time.Hour))}}
+			if err := setNextTransition(st, view, defs, base, base, v.MonoNow(), noTransition, noTransition, opt.None[clock.Mono](), false); err != nil {
+				t.Fatal(err)
+			}
+			if got := st.nextDelete.Load(); got != noTransition {
+				t.Fatalf("st.nextDelete = %d, want noTransition (%d)", got, noTransition)
+			}
+			next := r.waitPass(r.nextPass())
+			if next.More || next.After != retryInterval {
+				t.Fatalf("waitPass = %+v, want (More: false, After: %s)", next, retryInterval)
+			}
+		})
+	})
+
+	t.Run("pendingDelete_due_preserved_without_retryMono", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			v := clock.NewVirtual(clock.Real{})
+			base := ids.EpochMicrosOf(v.Now())
+			tr, err := uptime.Open(nil, "", v, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, st, _ := newRunner(t, v, tr)
+
+			// pendingDelete returned by a commit during the pass stays in
+			// st.nextDelete without setting retryMono so the next pass runs
+			// immediately without waiting retryInterval.
+			pendingDelete := base.Sub(ids.DurationMicrosOf(time.Second))
+			if err := setNextTransition(st, nil, nil, base, base, v.MonoNow(), noTransition, pendingDelete, opt.None[clock.Mono](), false); err != nil {
+				t.Fatal(err)
+			}
+			if got := ids.EpochMicros(st.nextDelete.Load()); got != pendingDelete {
+				t.Fatalf("st.nextDelete = %d, want pendingDelete (%d)", got, pendingDelete)
+			}
+			if mono := st.monoTransitionAt(); mono.IsSome() {
+				t.Fatalf("st.monoTransitionAt = %v, want None (must not set retryMono)", mono)
+			}
+			next := r.waitPass(r.nextPass())
+			if !next.More {
+				t.Fatalf("waitPass = %+v, want More: true for pendingDelete <= deletable", next)
+			}
+		})
 	})
 }
 

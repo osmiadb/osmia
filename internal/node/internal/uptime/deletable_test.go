@@ -203,6 +203,35 @@ func TestDeletableUpToWaitForAndEdgeCases(t *testing.T) {
 	if got := tr.WaitFor(ids.EpochMicrosOf(t0.Add(50 * time.Second))); got != 2*time.Second {
 		t.Fatalf("WaitFor(D+50s) = %s, want 2s", got)
 	}
+	// Non-multiple-of-25 remainders round up so sleeping WaitFor reaches deadline on the first wake.
+	dlRem24 := ids.EpochMicrosOf(t0.Add(50*time.Second + 24*time.Microsecond))
+	wantRem24 := 2*time.Second + time.Microsecond
+	if got := tr.WaitFor(dlRem24); got != wantRem24 {
+		t.Fatalf("WaitFor(D+50s+24us) = %s, want %s", got, wantRem24)
+	}
+	dlRem1 := ids.EpochMicrosOf(t0.Add(50*time.Second + time.Microsecond))
+	if got := tr.WaitFor(dlRem1); got != wantRem24 {
+		t.Fatalf("WaitFor(D+50s+1us) = %s, want %s", got, wantRem24)
+	}
+	// Overflow-safe cap on extreme deadline differences.
+	if got := tr.WaitFor(ids.EpochMicros(math.MaxInt64)); got != uptime.SaveInterval {
+		t.Fatalf("WaitFor(MaxInt64) = %s, want %s", got, uptime.SaveInterval)
+	}
+	// Sleeping the WaitFor duration for D+50s+24us reaches deadline on the first wake.
+	clk.advance(wantRem24)
+	if got := tr.DeletableUpTo(); got < dlRem24 {
+		t.Fatalf("after sleeping WaitFor(%s): DeletableUpTo = %d, want >= %d", wantRem24, got, dlRem24)
+	}
+	if got := tr.WaitFor(dlRem24); got != 0 {
+		t.Fatalf("after sleeping WaitFor(%s): WaitFor = %s, want 0", wantRem24, got)
+	}
+	// Reset baseline for remaining checks using a fresh tracker.
+	clk = &manualClock{now: t0}
+	tr, err = uptime.Open(nil, "", clk, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clk.set(t0.Add(10 * time.Hour))
 	// Deadline 10s ahead of D -> 10s/25 = 400ms, clamped to minimum 1s.
 	if got := tr.WaitFor(ids.EpochMicrosOf(t0.Add(10 * time.Second))); got != time.Second {
 		t.Fatalf("WaitFor(D+10s) = %s, want 1s", got)

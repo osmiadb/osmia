@@ -455,3 +455,58 @@ func TestRemovalAbortedCommitLeavesCountUnchanged(t *testing.T) {
 		t.Fatalf("counter after Aborted = (%d, %d), want (1, %d)", gotN, gotB, wantBytes)
 	}
 }
+
+func TestRemovalRespectsDeletableUpToBehindWallClock(t *testing.T) {
+	now := time.Unix(10_000, 0).UTC()
+	prefix, err := keyspace.IdempotencyKeyPrefix(keyspace.NoTenant())
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := append(prefix, "k-delayed"...)
+	expires := now.Add(-time.Hour)
+	recVal := encodeTestRecord(RecordOfExecuteTx, expires.Add(-time.Hour), expires, "resp")
+	committer := &fakeRemovalCommitter{
+		ans: commitrequest.Answer{Kind: commitrequest.Committed},
+	}
+	var gotN, gotB int64
+	var keys Keys
+	records := NewCounter(func(n, bytes int64) { gotN, gotB = n, bytes })
+	records.Change(1, int64(len(key)+len(recVal)))
+	// DeletableUpTo lags 2 hours behind wall clock now (1 hour before expires).
+	cutoff := expires.Add(-time.Hour)
+	applied := 0
+	sp := RemovalShard{
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(cutoff) },
+		Committer:     committer,
+		Keys:          &keys,
+		Records:       records,
+		ReadLSN:       func(context.Context) (logentry.LSN, error) { return 1, nil },
+		ViewAt: func(context.Context, logentry.LSN) (snapshots.View, error) {
+			return &fakeRemovalView{data: map[string][]byte{string(key): recVal}}, nil
+		},
+		Applied: func(context.Context, logentry.Ticket) error {
+			applied++
+			return nil
+		},
+	}
+	r := NewRemoval(RemovalDeps{
+		Shards: func() []RemovalShard { return []RemovalShard{sp} },
+		Now:    func() time.Time { return now },
+		Wake:   func() {},
+	})
+	if _, err := r.Step(t.Context()); err != nil {
+		t.Fatalf("Removal.Step with D < expires: %v", err)
+	}
+	if committer.calls != 0 || applied != 0 || gotN != 1 {
+		t.Fatalf("Removal deleted record while D < expires: calls=%d applied=%d count=%d", committer.calls, applied, gotN)
+	}
+
+	// Once DeletableUpTo reaches expires, Removal deletes the record.
+	cutoff = expires
+	if _, err := r.Step(t.Context()); err != nil {
+		t.Fatalf("Removal.Step with D == expires: %v", err)
+	}
+	if committer.calls != 1 || applied != 1 || gotN != 0 || gotB != 0 {
+		t.Fatalf("Removal did not delete record once D == expires: calls=%d applied=%d count=%d bytes=%d", committer.calls, applied, gotN, gotB)
+	}
+}

@@ -256,7 +256,7 @@ func TestTheFloorMakesTheEntriesOfAnEarlierTermUnnecessary(t *testing.T) {
 				for _, term := range sequences(writeSets, 2) {
 					floor := logentry.LSN(m)
 					j := newJournal(floor)
-					a := Start(Config{Journal: j, Clock: fixedClock{}, Floor: floor})
+					a := Start(Config{Journal: j, Clock: fixedClock{}, Floor: floor, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 					log := append([]modelEntry(nil), earlier...)
 					for _, w := range term {
 						ans := commit(t, a, write(j.last, w...))
@@ -393,7 +393,7 @@ func TestTheAdjudicatorDecidesAsTheModel(t *testing.T) {
 		floor := logentry.LSN(r.IntN(3))
 		j := newJournal(floor)
 		const budget = 6
-		a := Start(Config{Journal: j, Clock: fixedClock{}, Floor: floor, ObjectIDs: 10, MaxHistoryBytes: budget})
+		a := Start(Config{Journal: j, Clock: fixedClock{}, Floor: floor, ObjectIDs: 10, MaxHistoryBytes: budget, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 		m := &model{floor: floor, appended: floor, highest: 10}
 		for i := range 300 {
 			if r.IntN(5) == 0 {

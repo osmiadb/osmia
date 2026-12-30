@@ -367,11 +367,96 @@ func TestSessionMapsErrorsViaCallbackNotContextCause(t *testing.T) {
 			}
 			return err
 		}, func() error { return nil }, nil)
-		err := it.fail(context.Canceled)
-		if !errors.Is(err, sentinel) {
+		if err := it.fail(context.Canceled); !errors.Is(err, sentinel) {
 			t.Fatalf("fail = %v, want sentinel", err)
 		}
 	})
+}
+
+func TestInteractiveRecordedUsesDeletableUpToBehindWallClock(t *testing.T) {
+	tn, err := tenant.Parse(ids.TenantTypeID(1), "acme", "tenant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	recKey, err := idempotency.RecordKey(tn, "k-d")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Unix(10_000, 0).UTC()
+	// Record committed at t0-2h with TTL 1h -> expired on W (t0), valid on D (t0-2h).
+	hash := sha256.Sum256([]byte("orig"))
+	pos := commitrequest.CommitPos{LSN: 5, CatalogVersion: 2, ShardMapEpoch: 1}
+	recVal := idempotency.RecordMark(recKey, idempotency.RecordOfTransaction, fencetoken.Digest{}, hash, time.Hour, []byte{0}, []byte("cached")).FillCommitPos(t0.Add(-2*time.Hour), pos, opt.None[[]byte]())
+	snap := &mapView{lsn: 5, catVer: 2, kv: map[string][]byte{string(recKey): recVal}}
+
+	var replayed []byte
+	cutoff := t0.Add(-2 * time.Hour)
+	deps := testInteractiveDeps(t, []*mapView{snap},
+		func() error { return nil },
+		func(opt.Val[commitrequest.CommitPos], logentry.LSN, logentry.LSN, opt.Val[logentry.LSN], logentry.LSN) error {
+			return nil
+		},
+		func(opt.Val[commitrequest.CommitPos]) error { return nil },
+	)
+	deps.DeletableUpTo = func() ids.EpochMicros { return ids.EpochMicrosOf(cutoff) }
+	bodyRan := false
+	err = Run(t.Context(), deps, Begin{
+		Tenant:       tn,
+		ReadOnly:     false,
+		Fence:        fencetoken.Digest{},
+		MinWatermark: "",
+		Tag:          opt.None[ids.Tag](),
+		TraceID:      "",
+		TargetShard:  "",
+		Cap:          testDataTxCap(t, tn),
+		Key: &Key{
+			Key:      "k-d",
+			TTL:      time.Hour,
+			Hash:     hash,
+			Response: func() ([]byte, error) { return nil, nil },
+			Replay:   func(resp []byte, _ logentry.LSN) error { replayed = resp; return nil },
+		},
+	}, func(*Session[struct{}]) (End, error) {
+		bodyRan = true
+		return Rollback, nil
+	})
+	if err != nil {
+		t.Fatalf("Run with D < expires: %v", err)
+	}
+	if bodyRan || string(replayed) != "cached" {
+		t.Fatalf("with D < expires: bodyRan=%v replayed=%q, want (false, \"cached\")", bodyRan, replayed)
+	}
+
+	// Once DeletableUpTo reaches W (past expires), the session executes anew.
+	cutoff = t0
+	replayed = nil
+	bodyRan = false
+	err = Run(t.Context(), deps, Begin{
+		Tenant:       tn,
+		ReadOnly:     false,
+		Fence:        fencetoken.Digest{},
+		MinWatermark: "",
+		Tag:          opt.None[ids.Tag](),
+		TraceID:      "",
+		TargetShard:  "",
+		Cap:          testDataTxCap(t, tn),
+		Key: &Key{
+			Key:      "k-d",
+			TTL:      time.Hour,
+			Hash:     hash,
+			Response: func() ([]byte, error) { return nil, nil },
+			Replay:   func(resp []byte, _ logentry.LSN) error { replayed = resp; return nil },
+		},
+	}, func(*Session[struct{}]) (End, error) {
+		bodyRan = true
+		return Rollback, nil
+	})
+	if err != nil {
+		t.Fatalf("Run with D == W: %v", err)
+	}
+	if !bodyRan || len(replayed) != 0 {
+		t.Fatalf("with D == W: bodyRan=%v replayed=%q, want (true, \"\")", bodyRan, replayed)
+	}
 }
 
 type mapView struct {

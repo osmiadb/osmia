@@ -39,15 +39,15 @@ func TestRetentionWaitsForDAndSizeCapEvictsImmediately(t *testing.T) {
 			cfg.ReadShardJobSnapshotChunk = func(_ context.Context, sid ids.ShardID, _ opt.Val[queryprocessor.JobScanCursor], _ int) (queryprocessor.JobShardSnapshotChunk, error) {
 				if sid != shardmap.MetaID {
 					return queryprocessor.JobShardSnapshotChunk{
-						Counts:    queryprocessor.JobShardCounts{ShardID: sid},
-						LeaderNow: tr.DeletableUpTo(),
+						Counts:        queryprocessor.JobShardCounts{ShardID: sid},
+						DeletableUpTo: tr.DeletableUpTo(),
 					}, nil
 				}
 				scans.Add(1)
 				return queryprocessor.JobShardSnapshotChunk{
-					Counts:    queryprocessor.JobShardCounts{ShardID: sid, Succeeded: 1, RecordBytes: 40},
-					Finished:  []queryprocessor.FinishedJobInfo{{ID: testJobID(1), FinishedAt: ids.EpochMicrosOf(finAt), Bytes: 40}},
-					LeaderNow: tr.DeletableUpTo(),
+					Counts:        queryprocessor.JobShardCounts{ShardID: sid, Succeeded: 1, RecordBytes: 40},
+					Finished:      []queryprocessor.FinishedJobInfo{{ID: testJobID(1), FinishedAt: ids.EpochMicrosOf(finAt), Bytes: 40}},
+					DeletableUpTo: tr.DeletableUpTo(),
 				}, nil
 			}
 			cfg.DeleteShardJobs = func(context.Context, ids.ShardID, []queryprocessor.FinishedJobRef) (int, bool, error) {
@@ -67,8 +67,56 @@ func TestRetentionWaitsForDAndSizeCapEvictsImmediately(t *testing.T) {
 			if got := deletes.Load(); got != 0 {
 				t.Fatalf("deletes while D behind W = %d, want 0", got)
 			}
-			if got := scans.Load() - beforeScans; got > 10 {
-				t.Fatalf("scans in 10m = %d, want <= 10 (at most once per minute)", got)
+			if got := scans.Load() - beforeScans; got != 0 {
+				t.Fatalf("scans in 10m = %d, want 0 (sleep on WaitFor without rescanning)", got)
+			}
+		})
+	})
+
+	t.Run("idle_far_deadline_zero_extra_scans", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			v := clock.NewVirtual(clock.Real{})
+			base := ids.EpochMicrosOf(v.Now()).Time()
+			tr, err := uptime.Open(nil, "", v, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f := newFakeHarness()
+			r, cfg := f.runner(t, v)
+			cfg.WaitFor = tr.WaitFor
+			var scans atomic.Int32
+			cfg.ReadShardJobSnapshotChunk = func(_ context.Context, sid ids.ShardID, _ opt.Val[queryprocessor.JobScanCursor], _ int) (queryprocessor.JobShardSnapshotChunk, error) {
+				if sid != shardmap.MetaID {
+					return queryprocessor.JobShardSnapshotChunk{
+						Counts:        queryprocessor.JobShardCounts{ShardID: sid},
+						DeletableUpTo: tr.DeletableUpTo(),
+					}, nil
+				}
+				scans.Add(1)
+				return queryprocessor.JobShardSnapshotChunk{
+					Counts:        queryprocessor.JobShardCounts{ShardID: sid, Succeeded: 1, RecordBytes: 40},
+					Finished:      []queryprocessor.FinishedJobInfo{{ID: testJobID(1), FinishedAt: ids.EpochMicrosOf(base), Bytes: 40}},
+					DeletableUpTo: tr.DeletableUpTo(),
+				}, nil
+			}
+			cfg.DeleteShardJobs = func(context.Context, ids.ShardID, []queryprocessor.FinishedJobRef) (int, bool, error) {
+				return 0, false, nil
+			}
+			r.Start(cfg)
+			r.executor.RunUntilQuiet()
+
+			beforeScans := scans.Load()
+			if beforeScans != 1 {
+				t.Fatalf("initial scans = %d, want 1", beforeScans)
+			}
+			for range 120 {
+				if _, err := v.Advance(time.Minute); err != nil {
+					t.Fatal(err)
+				}
+				r.executor.RunUntilQuiet()
+			}
+			if got := scans.Load() - beforeScans; got != 0 {
+				t.Fatalf("idle scans in 2h = %d, want 0", got)
 			}
 		})
 	})
@@ -98,12 +146,12 @@ func TestRetentionWaitsForDAndSizeCapEvictsImmediately(t *testing.T) {
 				mu.Lock()
 				defer mu.Unlock()
 				if sid != shardmap.MetaID {
-					return queryprocessor.JobShardSnapshotChunk{Counts: queryprocessor.JobShardCounts{ShardID: sid}, LeaderNow: tr.DeletableUpTo()}, nil
+					return queryprocessor.JobShardSnapshotChunk{Counts: queryprocessor.JobShardCounts{ShardID: sid}, DeletableUpTo: tr.DeletableUpTo()}, nil
 				}
 				return queryprocessor.JobShardSnapshotChunk{
-					Counts:    queryprocessor.JobShardCounts{ShardID: sid, Succeeded: uint64(len(recs))},
-					Finished:  slices.Clone(recs),
-					LeaderNow: tr.DeletableUpTo(),
+					Counts:        queryprocessor.JobShardCounts{ShardID: sid, Succeeded: uint64(len(recs))},
+					Finished:      slices.Clone(recs),
+					DeletableUpTo: tr.DeletableUpTo(),
 				}, nil
 			}
 			cfg.DeleteShardJobs = func(_ context.Context, _ ids.ShardID, refs []queryprocessor.FinishedJobRef) (int, bool, error) {

@@ -506,8 +506,11 @@ func ranAnewEndsByLife(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyInde
 	return out
 }
 
-func seenExpiredAfterRanAnew(ends map[int]int, op history.Op) bool {
+func seenExpiredAfterRanAnew(h *checkcore.HistoryIndex, ends map[int]int, op history.Op) bool {
 	if len(ends) == 0 || op.Request == nil {
+		return false
+	}
+	if h.WallClockBackLives[op.Request.Life] {
 		return false
 	}
 	end, ok := ends[op.Request.Life]
@@ -644,7 +647,7 @@ func CheckKeysWithAuth(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyInde
 			if op.Reason == reasons.IdempotencyKeyReused.Reason() {
 				otherValid := false
 				for k, e := range epochs {
-					if e.groupIdx != g && canReadRecord(h, i, e, lower, upper) && !seenExpiredAfterRanAnew(ranAnew[k], op) {
+					if e.groupIdx != g && canReadRecord(h, i, e, lower, upper) && !seenExpiredAfterRanAnew(h, ranAnew[k], op) {
 						otherValid = true
 						break
 					}
@@ -667,7 +670,7 @@ func CheckKeysWithAuth(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyInde
 			}
 			var cands []int
 			for k, e := range epochs {
-				if canReadRecord(h, i, e, lower, upper) && !seenExpiredAfterRanAnew(ranAnew[k], op) {
+				if canReadRecord(h, i, e, lower, upper) && !seenExpiredAfterRanAnew(h, ranAnew[k], op) {
 					cands = append(cands, k)
 				}
 			}
@@ -758,7 +761,7 @@ func reportDeadZoneReplay(h *checkcore.HistoryIndex, f *checkcore.Findings, op h
 			f.AddViolation("TX-6", "operation %d got the first response of the key %q of the tenant %q replayed, and it started after PURGE TENANT of the tenant at LSN %d removed the record of the key", op.ID, key, tenant, e.purgeLSN)
 			return
 		}
-		if seenExpiredAfterRanAnew(ranAnew[k], op) {
+		if seenExpiredAfterRanAnew(h, ranAnew[k], op) {
 			f.AddViolation("TX-6", "operation %d got the first response of the key %q of the tenant %q replayed from LSN %d after an earlier request with the key ran anew", op.ID, key, tenant, e.commitLSN)
 			return
 		}
@@ -794,7 +797,7 @@ func checkReuseProbe(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyIndex,
 		if e.groupIdx < 0 && e.commitOp == p {
 			continue
 		}
-		if canReadRecord(h, p, *e, lower, upper) && !seenExpiredAfterRanAnew(ranAnew[k], op) {
+		if canReadRecord(h, p, *e, lower, upper) && !seenExpiredAfterRanAnew(h, ranAnew[k], op) {
 			canReadOther = true
 		}
 		if mustOther == nil && mustReadRecord(h, idx, p, *e, shard, lower, upper) {

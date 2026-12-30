@@ -55,7 +55,7 @@ func TestRunnerWaitsOnWaitForWhenDBehindWWithoutSpin(t *testing.T) {
 			ExecuteTTLChunk: func(context.Context, ids.ShardID, queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
 				execCalls.Add(1)
 				return queryprocessor.TTLChunkCommitted{
-					LeaderNow:          tr.DeletableUpTo().Time(),
+					DeletableUpTo:      tr.DeletableUpTo().Time(),
 					NextFutureDeadline: opt.Some(due),
 					ReachedEnd:         true,
 				}, nil
@@ -73,8 +73,8 @@ func TestRunnerWaitsOnWaitForWhenDBehindWWithoutSpin(t *testing.T) {
 			t.Fatalf("OldestOverdue = %+v, want >= 12h on W", ms)
 		}
 
-		// For 10 minutes with D behind W, wake cadence is at most once per minute
-		// (no 100ms retry spin).
+		// For 10 minutes with D behind W, the idle runner must perform 0 extra
+		// table lists and 0 extra chunk executions (only sleeping on WaitFor).
 		startLists := listCalls.Load()
 		startExecs := execCalls.Load()
 		for range 10 {
@@ -83,11 +83,121 @@ func TestRunnerWaitsOnWaitForWhenDBehindWWithoutSpin(t *testing.T) {
 			}
 			ex.RunUntilQuiet()
 		}
-		if got := listCalls.Load() - startLists; got > 10 {
-			t.Fatalf("listCalls in 10m = %d, want <= 10 (at most once per minute)", got)
+		if got := listCalls.Load() - startLists; got != 0 {
+			t.Fatalf("listCalls in 10m = %d, want 0", got)
 		}
-		if got := execCalls.Load() - startExecs; got > 10 {
-			t.Fatalf("execCalls in 10m = %d, want <= 10", got)
+		if got := execCalls.Load() - startExecs; got != 0 {
+			t.Fatalf("execCalls in 10m = %d, want 0", got)
+		}
+	})
+}
+
+func TestRunnerIdleFarDeadlineZeroChunks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		sc := &wallShiftClock{base: v}
+		base := ids.EpochMicrosOf(sc.Now()).Time()
+		tr, err := uptime.Open(nil, "", sc, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		due := base.Add(14 * 24 * time.Hour)
+		ex := backgroundtest.New(t, v)
+		var listCalls, execCalls atomic.Int32
+		r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("unexpected stop: %v", err) })
+		defer func() { _ = r.Close() }()
+		r.Start(Config{
+			Now:                     sc.Now,
+			WaitFor:                 tr.WaitFor,
+			ShardLeading:            func(ids.ShardID) bool { return true },
+			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+			IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+			IsDiskFull:              func() bool { return false },
+			ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
+				listCalls.Add(1)
+				return []queryprocessor.TTLTableTarget{makeTestTable(78, "far_future", false)}, nil
+			},
+			ListTTLTableTenants: func(context.Context, ids.ShardID, ids.ObjectID, ids.TenantTypeID) ([]keyspace.Tenant, error) {
+				return nil, nil
+			},
+			IsTTLTenantFenced: func(context.Context, ids.ShardID, keyspace.Tenant) (bool, error) { return false, nil },
+			ExecuteTTLChunk: func(context.Context, ids.ShardID, queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
+				execCalls.Add(1)
+				return queryprocessor.TTLChunkCommitted{
+					DeletableUpTo:      tr.DeletableUpTo().Time(),
+					NextFutureDeadline: opt.Some(due),
+					ReachedEnd:         true,
+				}, nil
+			},
+			ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
+			ReportError:      func(_ context.Context, _ ids.ShardID, _ ids.ObjectID, err error) { t.Errorf("err: %v", err) },
+		})
+		ex.RunUntilQuiet()
+		if got := execCalls.Load(); got != 1 {
+			t.Fatalf("initial execCalls = %d, want 1", got)
+		}
+		startLists := listCalls.Load()
+		startExecs := execCalls.Load()
+		for range 60 {
+			if _, err := v.Advance(time.Minute); err != nil {
+				t.Fatal(err)
+			}
+			ex.RunUntilQuiet()
+		}
+		if got := listCalls.Load() - startLists; got != 0 {
+			t.Fatalf("idle listCalls in 60m = %d, want 0", got)
+		}
+		if got := execCalls.Load() - startExecs; got != 0 {
+			t.Fatalf("idle execCalls in 60m = %d, want 0", got)
+		}
+	})
+}
+
+func TestRunnerConflictBackoffNotLengthenedWhenWaitForZero(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		base := ids.EpochMicrosOf(v.Now()).Time()
+		ex := backgroundtest.New(t, v)
+		var call atomic.Int32
+		r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("unexpected stop: %v", err) })
+		cfg := Config{
+			Now:                     v.Now,
+			WaitFor:                 func(ids.EpochMicros) time.Duration { return 0 },
+			ShardLeading:            func(ids.ShardID) bool { return true },
+			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+			IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+			IsDiskFull:              func() bool { return false },
+			ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
+				return []queryprocessor.TTLTableTarget{
+					makeTestTable(1, "ok_due", false),
+					makeTestTable(2, "conflicting", false),
+				}, nil
+			},
+			ListTTLTableTenants: func(context.Context, ids.ShardID, ids.ObjectID, ids.TenantTypeID) ([]keyspace.Tenant, error) {
+				return nil, nil
+			},
+			IsTTLTenantFenced: func(context.Context, ids.ShardID, keyspace.Tenant) (bool, error) { return false, nil },
+			ExecuteTTLChunk: func(_ context.Context, _ ids.ShardID, req queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
+				call.Add(1)
+				if req.TableID == 1 {
+					return queryprocessor.TTLChunkCommitted{
+						DeletableUpTo:      base,
+						NextFutureDeadline: opt.Some(base),
+						ReachedEnd:         true,
+					}, nil
+				}
+				return queryprocessor.TTLChunkConflict{}, nil
+			},
+			ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
+			ReportError:      func(_ context.Context, _ ids.ShardID, _ ids.ObjectID, err error) { t.Errorf("err: %v", err) },
+		}
+		r.cfg.Store(&cfg)
+		next, err := r.shardStep(t.Context(), r.workers[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if next.After != conflictBackoffInterval {
+			t.Fatalf("conflict backoff After = %s, want %s (must not lengthen to retryInterval=%s)", next.After, conflictBackoffInterval, retryInterval)
 		}
 	})
 }

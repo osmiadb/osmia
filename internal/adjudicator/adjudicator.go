@@ -571,6 +571,9 @@ type Adjudicator struct {
 
 // Start starts the Adjudicator of a term on c.
 func Start(c Config) *Adjudicator {
+	if c.DeletableUpTo == nil {
+		panic("adjudicator.Start: DeletableUpTo is required")
+	}
 	lc := c.LeaderClock
 	if lc == nil {
 		lc = NewLeaderClock(c.Clock, c.LeaderTime)
@@ -1004,12 +1007,12 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if err != nil {
 		return commitrequest.Answer{}, false, err
 	}
+	// Read DeletableUpTo before sampling leader time and clamp so age-based
+	// deletions never pass entry.LeaderTime even if the wall clock steps ahead.
+	deletable := a.deletableUpTo()
 	now := a.clock.NowAtLeast(req.MinCommitTime)
 	mono := a.clock.MonoNow()
-	deletable := ids.EpochMicrosOf(now.Truncate(time.Microsecond))
-	if a.deletableUpTo != nil {
-		deletable = a.deletableUpTo()
-	}
+	deletable = min(deletable, ids.EpochMicrosOf(now.Truncate(time.Microsecond)))
 	if pre.streams != nil {
 		pre.streams.catalog = a.catalog
 	}

@@ -232,13 +232,7 @@ func (s *shardCore[T, K, V]) currentPeriod() ids.StatsPeriodStart {
 }
 
 func (s *shardCore[T, K, V]) deletablePeriod() ids.StatsPeriodStart {
-	var up ids.EpochMicros
-	if s.deletableUpTo != nil {
-		up = s.deletableUpTo()
-	} else {
-		up = ids.EpochMicrosOf(s.now())
-	}
-	return ids.StatsPeriodStartOf(up)
+	return ids.StatsPeriodStartOf(s.deletableUpTo())
 }
 
 func (s *shardCore[T, K, V]) onSteppedDown() {

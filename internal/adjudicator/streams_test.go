@@ -146,7 +146,7 @@ type streamEnv struct {
 func newStreamEnv(cacheBytes int64) *streamEnv {
 	j := newJournal(0)
 	e := &streamEnv{j: j, cs: newChunkStore(j), clk: &streamClock{now: t0}}
-	e.a = Start(Config{Journal: j, Clock: e.clk, ReadChunk: e.cs.read, ReadState: e.cs.readState, MaxStreamCacheBytes: cacheBytes})
+	e.a = Start(Config{Journal: j, Clock: e.clk, ReadChunk: e.cs.read, ReadState: e.cs.readState, MaxStreamCacheBytes: cacheBytes, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(e.clk.Now()) }})
 	return e
 }
 
@@ -1168,7 +1168,7 @@ func TestCommitRefusesStreamOperationsThatItCannotDecide(t *testing.T) {
 			t.Errorf("%s: Commit error = %v, want one that says %q", c.name, err, c.want)
 		}
 	}
-	noReader := Start(Config{Journal: newJournal(0), Clock: fixedClock{}, ReadChunk: e.cs.read})
+	noReader := Start(Config{Journal: newJournal(0), Clock: fixedClock{}, ReadChunk: e.cs.read, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
 	if _, err := noReader.Commit(t.Context(), Request{StreamOps: []commitrequest.StreamOp{ok}}); err == nil || !strings.Contains(err.Error(), "no ReadState") {
 		t.Errorf("Commit without a ReadState = %v, want an error", err)
 	}

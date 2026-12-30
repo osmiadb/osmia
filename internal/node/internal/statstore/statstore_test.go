@@ -255,14 +255,15 @@ func newTestShardWithOptions(t *testing.T, id ids.ShardID, base time.Time, enabl
 	t.Cleanup(func() { _ = stage.Stop() })
 
 	ts.adj = adjudicator.Start(adjudicator.Config{
-		Journal:     l,
-		Closed:      journal.ErrClosed,
-		NotLeader:   journal.ErrNotLeader,
-		EntryLost:   journal.ErrEntryLost,
-		Clock:       clk,
-		LeaderTime:  base,
-		WaitApplied: m.Views().Wait,
-		IsDiskFull:  ts.isDiskFull,
+		Journal:       l,
+		Closed:        journal.ErrClosed,
+		NotLeader:     journal.ErrNotLeader,
+		EntryLost:     journal.ErrEntryLost,
+		Clock:         clk,
+		LeaderTime:    base,
+		WaitApplied:   m.Views().Wait,
+		IsDiskFull:    ts.isDiskFull,
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
 	})
 	t.Cleanup(func() { ts.adj.StopWaiting() })
 

@@ -342,8 +342,8 @@ type Config struct {
 	// sent to the Adjudicator.
 	OnClientWrite func() error
 	// DeletableUpTo returns the cutoff up to which age-based deletions and
-	// idempotency-key expirations may proceed (min(W, D)). When nil, Processor
-	// falls back to ids.EpochMicrosOf(Adjudicator.LeaderTime()).
+	// idempotency-key expirations may proceed (min(W, D)). Required; Start
+	// returns an error when nil.
 	DeletableUpTo func() ids.EpochMicros
 }
 
@@ -442,16 +442,13 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 	if srv.Queries == nil {
 		srv.Queries = sysviewQueries(inFlight)
 	}
-	deletableUpTo := c.DeletableUpTo
-	if deletableUpTo == nil {
-		deletableUpTo = func() ids.EpochMicros {
-			return ids.EpochMicrosOf(adj.LeaderTime())
-		}
+	if c.DeletableUpTo == nil {
+		return nil, errors.New("start the leader: DeletableUpTo is required")
 	}
 	p := &Processor{
 		adj:           adj,
 		wall:          c.Clock,
-		deletableUpTo: deletableUpTo,
+		deletableUpTo: c.DeletableUpTo,
 		metrics:       metrics,
 		router:        c.Router,
 		batchHold:     holdcounter.New(c.Holding),

@@ -331,10 +331,10 @@ func (t *Tracker) WaitFor(deadline ids.EpochMicros) time.Duration {
 	}
 	if d < deadline {
 		diff := uint64(deadline) - uint64(d)
-		waitMicros := diff / maxGainRate
-		if waitMicros >= uint64(SaveInterval.Microseconds()) {
+		if diff >= uint64(SaveInterval.Microseconds())*maxGainRate {
 			return SaveInterval
 		}
+		waitMicros := (diff + maxGainRate - 1) / maxGainRate
 		return max(time.Duration(waitMicros)*time.Microsecond, time.Second)
 	}
 	return 0

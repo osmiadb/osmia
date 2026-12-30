@@ -327,13 +327,13 @@ func TestApplyEventSettings(t *testing.T) {
 			errSubstr: "not an interval literal",
 		},
 		{
-			name:      "stream rejects removed max_size alias",
+			name:      "stream rejects unknown max_size setting",
 			base:      newSeededStream,
 			setting:   eventSetting("max_size", syntax.LiteralSize, "8MiB"),
 			errSubstr: "max_size",
 		},
 		{
-			name:      "queue rejects removed max_inflight alias",
+			name:      "queue rejects unknown max_inflight setting",
 			base:      newSeededQueue,
 			setting:   eventSetting("max_inflight", syntax.LiteralInt, "4"),
 			errSubstr: "max_inflight",

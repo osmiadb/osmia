@@ -3,6 +3,7 @@ package syntax
 import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // Setting is <name> = <value> in the settings of a DDL statement, such as
@@ -396,14 +397,14 @@ func matchesSettingName(id *Ident, wantLower string) bool {
 }
 
 func lowerCreateTableTTL(p *parser, c *CreateTable) {
-	for _, s := range c.Settings {
-		if matchesSettingName(s.Name, "ttl") {
-			c.InTupleTTLs = append(c.InTupleTTLs, TTLClause{
-				Expr: s.Value,
-				Text: p.lex.src[s.valueStart:s.valueEnd],
-			})
-		}
+	if len(c.Settings) != 1 || !matchesSettingName(c.Settings[0].Name, "ttl") {
+		return
 	}
+	s := c.Settings[0]
+	c.RowTTL = opt.Some(TTLClause{
+		Expr: s.Value,
+		Text: p.lex.src[s.valueStart:s.valueEnd],
+	})
 }
 
 func lowerAlterTableTTL(p *parser, a *AlterTable) {

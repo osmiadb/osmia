@@ -242,11 +242,7 @@ func bindCreateTableTTL(b ddlBinder, t *catalog.Table, s *syntax.CreateTable, fu
 			return err
 		}
 	}
-	if len(s.InTupleTTLs) > 1 {
-		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the table %s declares %d row TTL clauses; a table declares at most one", qualifiedIdent(full), len(s.InTupleTTLs)))
-	}
-	if len(s.InTupleTTLs) == 1 {
-		ttl := s.InTupleTTLs[0]
+	if ttl, ok := s.RowTTL.Get(); ok {
 		if lit, ok := ttl.Expr.(*syntax.Literal); ok && lit.Kind == syntax.LiteralNull {
 			// Setting ttl = NULL leaves the table without a row TTL.
 		} else {

@@ -36,7 +36,7 @@ func mustArray(t *testing.T, elem types.Type) types.Type {
 
 func mustInterval(t *testing.T, s string) Value {
 	t.Helper()
-	iv, err := timeval.ParseUnitInterval(s)
+	iv, err := timeval.ParseInterval(s)
 	if err != nil {
 		t.Fatal(err)
 	}

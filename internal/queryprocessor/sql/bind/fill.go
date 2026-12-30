@@ -204,7 +204,7 @@ func (b binder) fillTimeBucket(f *syntax.Fill, key *syntax.Call, sc *scope, out 
 	if f.TimeZone != nil {
 		return fillError(f.TimeZone.Pos(), dberr.Sprintf("FILL of a key of time_bucket takes no TIME ZONE"))
 	}
-	iv, err := timeval.ParseUnitInterval(raw)
+	iv, err := timeval.ParseInterval(raw)
 	if err != nil {
 		if e, ok := errors.AsType[*dberr.Error](err); ok {
 			return e.Within(fmt.Sprintf("STEP of FILL at the offset %d", f.Step.Pos()))

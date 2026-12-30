@@ -141,8 +141,9 @@ func TestTableSetTTLLowering(t *testing.T) {
 	}
 	ctNew := pNew.Statement.(*CreateTable)
 	const wantCreate = "(create-table t (column id INT64) (column at TIMESTAMP) (primary-key (id)) (ttl (+ at 1d)))"
-	if len(ctNew.Settings) != 1 || len(ctNew.InTupleTTLs) != 1 || ctNew.InTupleTTLs[0].Text != "at + 1d" || dump(ctNew) != wantCreate {
-		t.Fatalf("CREATE TABLE lowering mismatch:\n got=%s (settings=%d text=%q)\nwant=%s", dump(ctNew), len(ctNew.Settings), ctNew.InTupleTTLs[0].Text, wantCreate)
+	ttlNew, ok := ctNew.RowTTL.Get()
+	if len(ctNew.Settings) != 1 || !ok || ttlNew.Text != "at + 1d" || dump(ctNew) != wantCreate {
+		t.Fatalf("CREATE TABLE lowering mismatch:\n got=%s (settings=%d ok=%v text=%q)\nwant=%s", dump(ctNew), len(ctNew.Settings), ok, ttlNew.Text, wantCreate)
 	}
 
 	pAltNew, err := Parse("ALTER TABLE t SET ttl = at + 1d")
@@ -172,8 +173,9 @@ func TestTableSetTTLLowering(t *testing.T) {
 			t.Fatalf("CREATE SET %s: %v", kw, err)
 		}
 		ct := pCreate.Statement.(*CreateTable)
-		if len(ct.Settings) != 1 || len(ct.InTupleTTLs) != 1 || ct.InTupleTTLs[0].Text != "at + 1d" || dump(ct) != wantCreate {
-			t.Fatalf("CREATE SET %s lowering mismatch: dump=%s ttls=%+v", kw, dump(ct), ct.InTupleTTLs)
+		ttl, ok := ct.RowTTL.Get()
+		if len(ct.Settings) != 1 || !ok || ttl.Text != "at + 1d" || dump(ct) != wantCreate {
+			t.Fatalf("CREATE SET %s lowering mismatch: dump=%s ok=%v ttl=%+v", kw, dump(ct), ok, ttl)
 		}
 
 		pAlter, err := Parse("ALTER TABLE t SET " + kw + " = at + 1d")
@@ -197,7 +199,7 @@ func TestTableSetTTLLowering(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(pQuoted.Statement.(*CreateTable).InTupleTTLs) != 0 {
-		t.Fatalf(`CREATE SET "TTL" unexpectedly lowered to InTupleTTLs: %+v`, pQuoted.Statement.(*CreateTable).InTupleTTLs)
+	if ttl, ok := pQuoted.Statement.(*CreateTable).RowTTL.Get(); ok {
+		t.Fatalf(`CREATE SET "TTL" unexpectedly lowered to RowTTL: %+v`, ttl)
 	}
 }

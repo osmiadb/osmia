@@ -425,7 +425,7 @@ ORDER BY _completed_at DESC;
 消費と同時にイベント本体を破棄する [Queue](queues.ja.md) や複数段の非同期パイプラインにおいて、アプリケーション側に別途監査テーブルを作らなくても「特定の `_event_id` をどの Consumer または Queue がいつ完了・隔離し、そこからどの下流イベントが派生したか」を SQL でそのまま追跡できるよう、**ペイロードを持たない有界の完了記録 `completed_events(<consumer|queue>)`** と **トランザクション内の自動因果リンク `_caused_by`** を提供する（`EV-12`）。
 
 * **記録のタイミングと `completed_events(<consumer|queue>)` の列：**
-  * 対象 Consumer または Queue の設定 `completed_max_age` が `'0 seconds'` より大きい間、イベントの配信が **`ACK` で完了**したとき、または **`TERM`・`max_deliver` 到達・`max_defer` 到達で DLQ へ移行**したときに、そのコミット（期限切れによる DLQ 移行では期限切れ遷移の確定エントリ）と同じ `LSN` で **`_event_id` ごとに高々 1 件の最新の終結記録**を書く（Consumer の `SEEK CONSUMER` による位置移動や `REDRIVE` 前の途中 `NAK` / `DEFER` では完了記録を書かない。`REDRIVE` 後に再び `ACK` または DLQ 移行したときは、同じ `_event_id` の既存の終結記録があれば最新の `_completed_at`・`_outcome`・各種回数で上書き更新し、すべてのイベント読み取り面で「1 つの `_event_id` は高々 1 行」を保つ）。
+  * 対象 Consumer または Queue の設定 `completed_max_age` が `0s` より大きい間、イベントの配信が **`ACK` で完了**したとき、または **`TERM`・`max_deliver` 到達・`max_defer` 到達で DLQ へ移行**したときに、そのコミット（期限切れによる DLQ 移行では期限切れ遷移の確定エントリ）と同じ `LSN` で **`_event_id` ごとに高々 1 件の最新の終結記録**を書く（Consumer の `SEEK CONSUMER` による位置移動や `REDRIVE` 前の途中 `NAK` / `DEFER` では完了記録を書かない。`REDRIVE` 後に再び `ACK` または DLQ 移行したときは、同じ `_event_id` の既存の終結記録があれば最新の `_completed_at`・`_outcome`・各種回数で上書き更新し、すべてのイベント読み取り面で「1 つの `_event_id` は高々 1 行」を保つ）。
   * Queue の即時破棄とディスク効率を損なわないよう、イベントの通常定義列や `_headers` は複製しない。列順は他のすべてのイベント読み取り面（[Stream を読む](streams.ja.md#stream-を読む)）と同じく、先頭に固定の `_` システム列 8 列を並べ、対象が `TENANT KEY` を宣言している場合にのみその保持定義列（`<TENANT KEY の列>`）を末尾（9 列目）に続ける（そのため、`1..8` 列目のシステム列の位置はグローバル対象と `TENANT KEY` 対象で変わらない）。
 
 | 列 | 型 | 内容 |

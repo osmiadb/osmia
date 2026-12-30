@@ -97,7 +97,7 @@ func isASCIILetter(c byte) bool {
 // segments with units strictly descending in {d, h, m, s, ms, us} and '.' at
 // most on the final segment. It returns the byte length of the matched prefix
 // and true, or (0, false) when s does not start with a valid unit interval.
-// Range and sub-microsecond checks are performed by ParseUnitInterval.
+// Range and sub-microsecond checks are performed by ParseInterval.
 func ScanUnitInterval(s string) (end int, ok bool) {
 	i := 0
 	prev := -1
@@ -136,25 +136,14 @@ func ScanUnitInterval(s string) (end int, ok bool) {
 	}
 }
 
-// ParseUnitInterval parses a unit-interval text: an optional single leading
+// ParseInterval parses a unit-interval text: an optional single leading
 // '-' followed by one or more <digits>[.<digits>]<unit> segments with units
 // strictly descending in {d, h, m, s, ms, us}, '.' at most on the final
 // segment, and no spaces. It fails with INVALID_VALUE when s does not match
 // the form or has a fraction of a microsecond, and with VALUE_OUT_OF_RANGE
 // when the total is outside the range of INTERVAL.
-func ParseUnitInterval(s string) (Interval, error) {
-	iv, matched, err := scanAndParseUnitInterval(s)
-	if !matched {
-		return Interval{}, dberr.New(reasons.InvalidValue, "the INTERVAL text does not match the unit form such as 1h30m, 500ms, or 0s")
-	}
-	return iv, err
-}
-
-func scanAndParseUnitInterval(s string) (iv Interval, matched bool, err error) {
-	if s == "" {
-		return Interval{}, false, nil
-	}
-	negative := s[0] == '-'
+func ParseInterval(s string) (Interval, error) {
+	negative := s != "" && s[0] == '-'
 	body := s
 	offset := 0
 	if negative {
@@ -163,7 +152,7 @@ func scanAndParseUnitInterval(s string) (iv Interval, matched bool, err error) {
 	}
 	end, ok := ScanUnitInterval(body)
 	if !ok || end != len(body) {
-		return Interval{}, false, nil
+		return Interval{}, dberr.New(reasons.InvalidValue, "the INTERVAL text does not match the unit form such as 1h30m, 500ms, or 0s")
 	}
 	var total uint64
 	overflow := false
@@ -190,7 +179,7 @@ func scanAndParseUnitInterval(s string) (iv Interval, matched bool, err error) {
 		idx := unitIntervalIndex(body[unitStart:i])
 		m, exact, fits := termMicros(intDigits, fracDigits, unitIntervalUnits[idx].micros)
 		if !exact {
-			return Interval{}, true, subMicroFault(offset + segStart)
+			return Interval{}, subMicroFault(offset + segStart)
 		}
 		if !fits {
 			overflow = true
@@ -203,21 +192,16 @@ func scanAndParseUnitInterval(s string) (iv Interval, matched bool, err error) {
 		}
 	}
 	if overflow {
-		return Interval{}, true, dberr.New(reasons.ValueOutOfRange, "the INTERVAL text is outside "+intervalRange)
+		return Interval{}, dberr.New(reasons.ValueOutOfRange, "the INTERVAL text is outside "+intervalRange)
 	}
 	if negative {
-		return Interval{micros: -int64(total)}, true, nil
+		return Interval{micros: -int64(total)}, nil
 	}
-	return Interval{micros: int64(total)}, true, nil
+	return Interval{micros: int64(total)}, nil
 }
 
 // Format returns the text of the interval, as AppendFormat writes it.
 func (i Interval) Format() string { return string(i.AppendFormat(nil)) }
-
-// ParseInterval reads a unit-interval text, as ParseUnitInterval does.
-func ParseInterval(s string) (Interval, error) {
-	return ParseUnitInterval(s)
-}
 
 // termMicros returns the magnitude in microseconds of the number with the
 // integer digits intDigits and the fraction digits fracDigits, of the unit
@@ -267,7 +251,7 @@ func pow10(n int) uint64 {
 	return p
 }
 
-// intervalFault returns the INVALID_VALUE error for a unit-interval term that
+// subMicroFault returns the INVALID_VALUE error for a unit-interval term that
 // has a fraction of a microsecond.
 func subMicroFault(at int) error {
 	return dberr.New(reasons.InvalidValue, fmt.Sprintf("the term of the INTERVAL text at the position %d has a fraction of a microsecond", at))

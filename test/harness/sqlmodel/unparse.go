@@ -10,7 +10,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
 // Unparse returns the canonical text of the bound statement b as its text
@@ -399,19 +398,6 @@ func (u *unparser) expr(e syntax.Expr, sc *uscope) {
 			u.w(e.Text.Raw())
 		}
 	case *syntax.TypedLiteral:
-		if e.Type == syntax.TypeInterval {
-			iv, err := timeval.ParseInterval(e.Text.Raw())
-			if err != nil {
-				u.err = err
-				return
-			}
-			if iv.Micros() < 0 {
-				u.w("(", iv.Format(), ")")
-			} else {
-				u.w(iv.Format())
-			}
-			return
-		}
 		u.w(typedNames[e.Type], " ", quoteString(e.Text.Raw()))
 	case *syntax.Param:
 		u.w("$", e.Name)

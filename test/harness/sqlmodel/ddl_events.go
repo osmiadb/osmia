@@ -477,7 +477,7 @@ func ApplyEventSettings(d EventDef, settings []*syntax.Setting) error {
 			if lit.Kind != syntax.LiteralInterval {
 				return 0, fmt.Errorf("the period %q is not an interval literal", raw)
 			}
-			iv, err := timeval.ParseUnitInterval(raw)
+			iv, err := timeval.ParseInterval(raw)
 			if err != nil {
 				return 0, err
 			}

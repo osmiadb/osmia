@@ -1,6 +1,9 @@
 package syntax
 
-import "github.com/osmiadb/osmia/internal/gen/defs/statements"
+import (
+	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/opt"
+)
 
 // Node is a node of the syntax tree.
 type Node interface {
@@ -826,9 +829,12 @@ type CreateTable struct {
 	ScopeAt   int
 	TenantKey *Ident
 	// Settings holds the written settings of a trailing SET clause. A written
-	// ttl setting is also lowered into InTupleTTLs; Walk skips Settings so
+	// ttl setting is also lowered into RowTTL; Walk skips Settings so
 	// expressions are visited once.
 	Settings []*Setting
+	// RowTTL holds the row TTL clause lowered from a single trailing
+	// SET ttl = <expr> clause.
+	RowTTL opt.Val[TTLClause]
 }
 
 // TTLClause holds a table row TTL expression and its raw SQL text.
@@ -844,9 +850,6 @@ type SchemaElements struct {
 	Constraints []*Constraint
 	Indexes     []*IndexDef
 	Links       []*LinkDef
-	// InTupleTTLs holds row TTL clauses lowered from a trailing SET ttl =
-	// <expr> clause, in declaration order.
-	InTupleTTLs []TTLClause
 	// OnDeleteEmits holds the ON DELETE EMIT INTO elements, in declaration order.
 	OnDeleteEmits []*OnDeleteEmitDef
 }

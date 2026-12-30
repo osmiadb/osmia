@@ -15,14 +15,14 @@ CREATE CONSUMER <consumer> ON <stream> [START AT ...] [SET <項目> = <値>, ...
 ALTER CONSUMER <consumer> SET <項目> = <値>, ...;
 CREATE SCHEDULE <schedule> SET <項目> = <値>, ...;
 ALTER SCHEDULE <schedule> SET <項目> = <値>, ...;
-CREATE TOKEN <トークン> [SET <項目> = <値>, ...];
+CREATE TOKEN <トークン> SET <項目> = <値>, ...;
 ALTER TOKEN <トークン> SET <項目> = <値>, ...;
 CREATE TOKEN ISSUER <発行元> FOR <issuer文字列リテラル> SET <項目> = <値>, ...;
 ALTER TOKEN ISSUER <発行元> SET <項目> = <値>, ...;
 ```
 
 * DDL は 3 層構造に従う。(1) `(...)` 内の構造要素（列、`ADD` / `DROP` / `RENAME` / `ALTER COLUMN`、列の `TTL (<式>) SET <値>`、制約、リンク、索引、`ON DELETE EMIT INTO`）、(2) 閉じ括弧の後のスコープ・対象句（`ON <stream>`、`START AT ...`、`FOR '<issuer>'`、`TENANT KEY (<列>)`、`SHARED`）、(3) 括弧なしの `SET <列> = <式>, ...`（`CREATE` と `ALTER` の両方で使い、`system.*` の設定列と 1 対 1 に対応する。`WITH` は CTE の `WITH name AS (...)` 専用とする）。
-* 作成する文でも変更する文でも、括弧なしの `SET <項目> = <値>, ...` を書く（空の `SET` と `SET <項目> = DEFAULT` は `SQL_SYNTAX` とする）。`WITH (...)` や括弧付きの `SET (...)` も `SQL_SYNTAX` とする。作成時に書かなかった項目は、既定値になる。項目を 1 つも書かない場合は、`SET` ごと省く（必須項目を持たないテーブル、Stream、Queue、Consumer、トークンに限る。必須項目を持つ Schedule、トークン発行元では `SET` を必須とする）。
+* 作成する文でも変更する文でも、括弧なしの `SET <項目> = <値>, ...` を書く（空の `SET` と `SET <項目> = DEFAULT` は `SQL_SYNTAX` とする）。`WITH (...)` や括弧付きの `SET (...)` も `SQL_SYNTAX` とする。作成時に書かなかった項目は、既定値になる。項目を 1 つも書かない場合は、`SET` ごと省く（必須項目を持たないテーブル、Stream、Queue、Consumer に限る。必須項目を持つ Schedule、トークン、トークン発行元では `SET` を必須とする）。
 * 変更する文では、Meta Shard の `ExecuteCatalogTx` で即座に完了し、`START JOB` は付けられない（`ALTER ... SET` に `START JOB` を付けた場合は `INVALID_REQUEST`）。書かなかった項目は、変わらない。引用符なしの設定名は小文字に畳み込んで照合し、二重引用符付き `"..."` は大文字・小文字を区別して照合する。
 * 知らない項目、適用できない項目、または同じ項目の重複を書いた場合は、エラー（`INVALID_REQUEST`）とする。
 * 整数は、`5` のように、整数のリテラルで書く。

@@ -15,7 +15,7 @@
 ### 静的トークン
 
 ```sql
-CREATE TOKEN [IF NOT EXISTS] <トークン> [SET <項目> = <値>, ...];
+CREATE TOKEN [IF NOT EXISTS] <トークン> SET <項目> = <値>, ...;
 ALTER TOKEN <トークン> SET <項目> = <値>, ...;
 DROP TOKEN [IF EXISTS] <トークン>;
 ```

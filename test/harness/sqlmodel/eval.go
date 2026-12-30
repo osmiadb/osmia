@@ -586,14 +586,14 @@ func literal(e *syntax.Literal, want types.Type, neg bool) (outcome, error) {
 				return give(timestampOfMicros(t.Micros()), types.Of(types.Timestamp)), nil
 			},
 			Date:     typed,
-			Interval: typed,
+			Interval: str,
 			Json:     typed,
 			Array:    str,
 			Struct:   str,
 			Map:      str,
 		})()
 	case syntax.LiteralInterval:
-		iv, err := timeval.ParseUnitInterval(e.Text.Raw())
+		iv, err := timeval.ParseInterval(e.Text.Raw())
 		if err != nil {
 			return outcome{}, NotRunForm("the INTERVAL literal %q: %v", e.Text.Raw(), err)
 		}
@@ -694,13 +694,7 @@ func typedLiteral(typ sqltypes.Type, text string) (outcome, error) {
 			}
 			return give(DateValue(d), types.Of(types.Date)), nil
 		},
-		Interval: func() (outcome, error) {
-			iv, err := timeval.ParseInterval(text)
-			if err != nil {
-				return outcome{}, NotRunForm("the INTERVAL literal %q: %v", text, err)
-			}
-			return give(IntervalValue(iv), types.Of(types.Interval)), nil
-		},
+		Interval: none,
 		Json: func() (outcome, error) {
 			doc, err := jsonvalue.Parse(text)
 			if err != nil {

@@ -34,7 +34,7 @@ func TestParamValueRoundTripAllKindsAndErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	iv, err := timeval.ParseUnitInterval("1d")
+	iv, err := timeval.ParseInterval("1d")
 	if err != nil {
 		t.Fatal(err)
 	}

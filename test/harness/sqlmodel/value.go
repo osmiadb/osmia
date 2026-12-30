@@ -134,7 +134,7 @@ func ProtoValue(v Value) (*osmiav1.Value, error) {
 			return &osmiav1.Value{Kind: &osmiav1.Value_DateValue{DateValue: &date.Date{Year: int32(y), Month: int32(m), Day: int32(day)}}}, nil
 		},
 		Interval: func() (*osmiav1.Value, error) {
-			iv, err := timeval.ParseUnitInterval(*v.Interval)
+			iv, err := timeval.ParseInterval(*v.Interval)
 			if err != nil {
 				return nil, fmt.Errorf("an INTERVAL is not in its text form: %w", err)
 			}

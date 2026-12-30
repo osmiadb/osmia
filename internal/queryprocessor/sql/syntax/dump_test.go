@@ -364,7 +364,7 @@ func dumpTo(b *strings.Builder, n any) {
 			items = append(items, "(tenant-key "+dump(n.TenantKey)+")")
 		case ScopeDefault:
 		}
-		for _, ttl := range n.InTupleTTLs {
+		if ttl, ok := n.RowTTL.Get(); ok {
 			items = append(items, "(ttl "+dump(ttl.Expr)+")")
 		}
 		for _, h := range n.OnDeleteEmits {
@@ -1060,9 +1060,6 @@ func eventItems(ifNotExists bool, name *ObjectName, n *EventDef) []any {
 	}
 	if n.TenantKey != nil {
 		items = append(items, "(tenant-key "+dump(n.TenantKey)+")")
-	}
-	for _, ttl := range n.InTupleTTLs {
-		items = append(items, "(ttl "+dump(ttl.Expr)+")")
 	}
 	for _, h := range n.OnDeleteEmits {
 		items = append(items, dumpOnDeleteEmit(h))

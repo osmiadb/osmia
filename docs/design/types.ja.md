@@ -129,7 +129,7 @@
 | `UUID` | 小文字の標準形式（[`UUID`](#uuid)） | 標準形式だけを受け付ける。16 進数の大文字と小文字のどちらも読み、小文字にそろえる |
 | `TIMESTAMP` | UTC の RFC 3339 の形（`YYYY-MM-DDTHH:MM:SS.ffffffZ`）。小数点以下は常に 6 桁書き、オフセットは `Z` と書く | RFC 3339 の形。オフセット（`Z` か `±hh:mm`）を必須とする。小数点以下は 9 桁まで書ける |
 | `DATE` | `YYYY-MM-DD` | `YYYY-MM-DD` だけを受け付ける |
-| `INTERVAL` | `day`、`hour`、`minute`、`second` の項を並べた形（[`INTERVAL`](#interval)） | 「数 単位」の項を並べた形（[`INTERVAL`](#interval)） |
+| `INTERVAL` | `d`、`h`、`m`、`s`、`ms`、`us` の項を空白なしで並べた正規形（[`INTERVAL`](#interval)） | 単位の降順（`d`、`h`、`m`、`s`、`ms`、`us`）に `<数字>[.<数字>]<単位>` を空白なしで並べた形（[`INTERVAL`](#interval)） |
 
 * 文字列から読むとき、前後の空白と桁区切りは受け付けない。数値の先頭の 0 は受け付ける（`007` は 7 になる）。
 * `FLOAT64` を文字列にする規則は、ECMAScript が数値を文字列にする規則と同じである。JSON の正規化を定める RFC 8785 が使う方式である。たとえば `150.0` は `150` に、`1e21` は `1e+21` になる。

@@ -33,7 +33,7 @@ func scheduleSettings(d *catalog.Schedule, settings []*syntax.Setting) error {
 			if lit.Kind != syntax.LiteralInterval {
 				return timeval.Interval{}, fmt.Errorf("the value %q is not an interval literal", text)
 			}
-			return timeval.ParseUnitInterval(text)
+			return timeval.ParseInterval(text)
 		}
 		var err error
 		switch name := st.Name.Name; name {

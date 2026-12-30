@@ -527,7 +527,7 @@ func (st *Setting) intervalLiteral(raw string, negative bool) (Value, error) {
 	if negative {
 		raw = "-" + raw
 	}
-	i, err := timeval.ParseUnitInterval(raw)
+	i, err := timeval.ParseInterval(raw)
 	if err != nil {
 		return Value{}, st.within(err)
 	}

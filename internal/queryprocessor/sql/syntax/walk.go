@@ -150,6 +150,9 @@ func (w *walker) stmt(s Statement) {
 			return
 		}
 		w.schemaElements(n.SchemaElements)
+		if ttl, ok := n.RowTTL.Get(); ok {
+			w.expr(ttl.Expr)
+		}
 	case *AlterTable:
 		if n == nil || !w.visit(n) {
 			return
@@ -530,9 +533,6 @@ func (w *walker) schemaElements(se SchemaElements) {
 	}
 	for _, c := range se.Constraints {
 		w.expr(c.Check)
-	}
-	for _, ttl := range se.InTupleTTLs {
-		w.expr(ttl.Expr)
 	}
 	for _, h := range se.OnDeleteEmits {
 		w.onDeleteEmit(h)

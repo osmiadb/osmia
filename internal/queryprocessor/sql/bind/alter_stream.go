@@ -103,7 +103,7 @@ func refuseEventElements(d *syntax.EventDef, full string, kind catalog.ObjectKin
 		what = dberr.Sprintf("an AUTO_INCREMENT column")
 	case slices.ContainsFunc(d.Links, func(l *syntax.LinkDef) bool { return l.Enforced }):
 		what = dberr.Sprintf("an ENFORCED link")
-	case len(d.InTupleTTLs) > 0 || slices.ContainsFunc(d.Columns, func(c *syntax.ColumnDef) bool { return c.TTL != nil }):
+	case slices.ContainsFunc(d.Columns, func(c *syntax.ColumnDef) bool { return c.TTL != nil }):
 		what = dberr.Sprintf("a TTL")
 	case len(d.OnDeleteEmits) > 0:
 		what = dberr.Sprintf("an ON DELETE EMIT INTO delete hook")

@@ -179,9 +179,6 @@ func TestFormatThenParseInterval(t *testing.T) {
 		if got, err := ParseInterval(text); err != nil || got.Micros() != v {
 			t.Errorf("ParseInterval(%q) = %d, %v, want %d", text, got.Micros(), err, v)
 		}
-		if got, err := ParseUnitInterval(text); err != nil || got.Micros() != v {
-			t.Errorf("ParseUnitInterval(%q) = %d, %v, want %d", text, got.Micros(), err, v)
-		}
 	}
 }
 
@@ -225,7 +222,7 @@ func TestScanUnitInterval(t *testing.T) {
 	}
 }
 
-func TestParseUnitIntervalAndFallback(t *testing.T) {
+func TestParseIntervalGrammar(t *testing.T) {
 	tests := []struct {
 		text       string
 		want       int64
@@ -266,29 +263,13 @@ func TestParseUnitIntervalAndFallback(t *testing.T) {
 		{"--30s", 0, "INVALID_VALUE"},
 		{"+30s", 0, "INVALID_VALUE"},
 		{"30 minutes", 0, "INVALID_VALUE"},
+		{"00:00:30", 0, "INVALID_VALUE"},
 		{"", 0, "INVALID_VALUE"},
 	}
 	for _, tt := range tests {
-		got, err := ParseUnitInterval(tt.text)
+		got, err := ParseInterval(tt.text)
 		if reason(err) != tt.wantReason || tt.wantReason == "" && got.Micros() != tt.want {
-			t.Errorf("ParseUnitInterval(%q) = (%d, %v), want (%d, %q)", tt.text, got.Micros(), err, tt.want, tt.wantReason)
-		}
-	}
-
-	// ParseInterval rejects legacy word forms and returns unit-grammar errors directly.
-	for _, tc := range []struct {
-		text       string
-		wantReason string
-	}{
-		{"315576000001s", "VALUE_OUT_OF_RANGE"},
-		{"-315576000001s", "VALUE_OUT_OF_RANGE"},
-		{"0.1us", "INVALID_VALUE"},
-		{"0.0000001s", "INVALID_VALUE"},
-		{"30 minutes", "INVALID_VALUE"},
-		{"00:00:30", "INVALID_VALUE"},
-	} {
-		if _, err := ParseInterval(tc.text); reason(err) != tc.wantReason {
-			t.Errorf("ParseInterval(%q) reason = %q, want %q (err=%v)", tc.text, reason(err), tc.wantReason, err)
+			t.Errorf("ParseInterval(%q) = (%d, %v), want (%d, %q)", tt.text, got.Micros(), err, tt.want, tt.wantReason)
 		}
 	}
 }

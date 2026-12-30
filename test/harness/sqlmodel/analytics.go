@@ -114,7 +114,7 @@ func fillStep(f *syntax.Fill, name string, args []syntax.Expr) (unit string, wid
 		if f.TimeZone != nil {
 			return "", 0, FailRequest, nil
 		}
-		iv, perr := timeval.ParseUnitInterval(text)
+		iv, perr := timeval.ParseInterval(text)
 		if perr != nil {
 			if de, ok := errors.AsType[*dberr.Error](perr); ok {
 				if f := FailureOf(de.Reason().Reason()); f != 0 {

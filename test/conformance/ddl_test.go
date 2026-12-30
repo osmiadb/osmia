@@ -358,8 +358,8 @@ func TestAPrimaryKeyOverItsLimitFails(t *testing.T) {
 	})
 }
 
-// The canonical DDL syntax, unit interval literals, and binary byte sizes
-// work with no legacy bridge forms left.
+// DDL settings use parenthesless SET clauses, intervals use unit literals,
+// and byte sizes use binary-unit literals.
 func TestCanonicalDDLAndIntervalCutover(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -439,7 +439,7 @@ func TestCanonicalDDLAndIntervalCutover(t *testing.T) {
 				"CREATE STREAM bad_s (k INT64) SET max_size = 64MiB",
 				"CREATE QUEUE bad_q (k INT64) SET max_inflight = 10",
 				"CREATE TABLE bad_t (id INT64, ts TIMESTAMP, PRIMARY KEY (id)) SET ttl_expr = ts + 1d",
-				"CREATE TOKEN bad_tok SET role_name = 'r'",
+				"CREATE TOKEN bad_tok SET role_name = 'r', sha256 = '" + strings.Repeat("a", 64) + "'",
 			} {
 				cl.execDDLFails(t, invalid, sqlStep(sql))
 			}

@@ -108,6 +108,11 @@ func TestCheckTokenValidAndSecretSafeErrors(t *testing.T) {
 			t.Fatalf("%s = %v, want INVALID_REQUEST", sql, err)
 		}
 	}
+	// Unknown role_name setting fails with INVALID_REQUEST even when sha256 is present.
+	op, settings = parseTokenSettings(t, "CREATE TOKEN t SET role_name = 'r', sha256 = '"+strings.Repeat("a", 64)+"'")
+	if _, err := CheckToken(op, settings); reasonOfErr(err) != reasons.InvalidRequest {
+		t.Fatalf("CREATE TOKEN role_name = %v, want INVALID_REQUEST", err)
+	}
 	op, settings = parseTokenSettings(t, "ALTER TOKEN app SET expires_at = NULL")
 	if vals, err := CheckToken(op, settings); err != nil || !vals["expires_at"].Null {
 		t.Fatalf("expected expires_at = NULL to succeed, got (%+v, %v)", vals, err)

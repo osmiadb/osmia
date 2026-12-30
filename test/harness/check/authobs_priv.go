@@ -460,7 +460,7 @@ func eventTargetIn(events []eventTargetEntry, obj *syntax.ObjectName) (authz.Pri
 }
 
 func createTableHasTTL(s *syntax.CreateTable) bool {
-	if len(s.InTupleTTLs) > 0 {
+	if s.RowTTL.IsSome() {
 		return true
 	}
 	for _, c := range s.Columns {

@@ -723,7 +723,7 @@ func EmitOf(s *syntax.Emit, params []history.Value) (wantEvent, error) {
 	}
 	switch {
 	case v.After && t.Interval != nil:
-		iv, err := timeval.ParseUnitInterval(*t.Interval)
+		iv, err := timeval.ParseInterval(*t.Interval)
 		if err != nil {
 			return wantEvent{}, fmt.Errorf("the period of VISIBLE AFTER: %w", err)
 		}

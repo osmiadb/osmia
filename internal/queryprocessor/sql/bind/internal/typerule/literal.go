@@ -160,7 +160,7 @@ func parseIntervalLiteral(l *syntax.Literal, want Expect) LiteralResult {
 			resType = w
 		}
 	}
-	iv, err := timeval.ParseUnitInterval(l.Text.Raw())
+	iv, err := timeval.ParseInterval(l.Text.Raw())
 	if err != nil {
 		return LiteralValueErr{Type: resType, Err: literalError(err, l.At)}
 	}

@@ -809,7 +809,7 @@ func TestTypeOfSkipsRuntimeValidationForRefusalProbes(t *testing.T) {
 	st := analyticsProbeState(t)
 	from := history.TimestampValue(1774483200, 0)
 	to := history.TimestampValue(1774483200+86400, 0)
-	iv30m := sqlmodel.IntervalValue(must(timeval.ParseUnitInterval("30m")))
+	iv30m := sqlmodel.IntervalValue(must(timeval.ParseInterval("30m")))
 	sel := "SELECT date_trunc('hour', e.at, 'UTC') AS b, count(*) AS c FROM an_probe AS e GROUP BY b FILL FROM $p1 TO $p2 "
 	tb := "SELECT time_bucket(1h, e.at) AS b, count(*) AS c FROM an_probe AS e GROUP BY b FILL FROM $p1 TO $p2 "
 

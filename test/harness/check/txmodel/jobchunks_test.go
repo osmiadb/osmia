@@ -91,7 +91,7 @@ func newChunkScene(t *testing.T, base *catalog.Table, start catalog.OnlineDDLSta
 func (s *chunkScene) apply(shard ids.ShardID, muts ...logentry.Mutation) {
 	s.t.Helper()
 	s.lsn++
-	ch, err := s.m.Decode(logentry.Entry{LSN: s.lsn, CatalogVersion: 2, LeaderTime: chunkLeaderTime, Mutations: muts})
+	ch, err := s.m.Decode(logentry.Entry{LSN: s.lsn, CatalogVersion: 2, LeaderTime: ids.StampOf(chunkLeaderTime), Mutations: muts})
 	if err != nil {
 		s.t.Fatal(err)
 	}
@@ -147,7 +147,7 @@ func (s *chunkScene) row(values ...types.Value) logentry.TablePut {
 // arguments applied.
 func (s *chunkScene) check(shard ids.ShardID, muts ...logentry.Mutation) []string {
 	s.t.Helper()
-	ch, err := s.m.Decode(logentry.Entry{LSN: s.lsn + 1, CatalogVersion: 2, LeaderTime: chunkLeaderTime, Mutations: muts})
+	ch, err := s.m.Decode(logentry.Entry{LSN: s.lsn + 1, CatalogVersion: 2, LeaderTime: ids.StampOf(chunkLeaderTime), Mutations: muts})
 	if err != nil {
 		s.t.Fatal(err)
 	}
@@ -591,7 +591,7 @@ func TestColumnBackfillDefaultOverSmallThresholdCells(t *testing.T) {
 	row0, cell0 := buildRowAndCell(0, 5)
 	row1, cell1 := buildRowAndCell(1, 6)
 	checkAll := func(muts ...logentry.Mutation) (cellVs, jobVs []string) {
-		ch, err := s.m.Decode(logentry.Entry{LSN: s.lsn + 1, CatalogVersion: 2, LeaderTime: chunkLeaderTime, Mutations: muts})
+		ch, err := s.m.Decode(logentry.Entry{LSN: s.lsn + 1, CatalogVersion: 2, LeaderTime: ids.StampOf(chunkLeaderTime), Mutations: muts})
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -400,7 +400,7 @@ func TestThePassDeletesTheExpiredEventsAtTheirTime(t *testing.T) {
 		def := catalog.Stream{OnFull: catalog.OnFullReject, MaxAge: opt.Some[ids.DurationMicros](1_000_000)}
 		id := createStream(t, n, "s", def)
 		emitEvents(t, n, id, def, "", 3)
-		backgroundtest.RunFor(t, n.o.Executor, clk, time.Second)
+		backgroundtest.RunFor(t, n.o.Executor, clk, time.Second+time.Millisecond)
 		if got := readStream(t, n.global, id); got.stats.VisibleCount != 0 || len(got.live) != 0 {
 			t.Errorf("after max_age, the Global Shard has %d events at %v, want none", got.stats.VisibleCount, got.live)
 		}
@@ -609,7 +609,7 @@ func TestReadStateReadsOneState(t *testing.T) {
 	})
 	apply := func(lsn logentry.LSN, mutations ...logentry.Mutation) {
 		t.Helper()
-		data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: time.Unix(int64(lsn), 0), Mutations: mutations})
+		data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: ids.StampOf(time.Unix(int64(lsn), 0)), Mutations: mutations})
 		if err != nil {
 			t.Fatal(err)
 		}

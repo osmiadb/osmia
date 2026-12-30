@@ -116,7 +116,7 @@ type Decider struct {
 	cfg    *Config
 	stage  *kvstage.Stage
 	target DeliverTarget
-	now    ids.EpochMicros
+	now    ids.Stamp
 	at     time.Time
 
 	// next is the LSN that the entry of the run gets, and usedLSN is true
@@ -144,7 +144,7 @@ type Decider struct {
 }
 
 // NewDecider returns a Decider for one run at leader time (now, at).
-func NewDecider(cfg *Config, stage *kvstage.Stage, target DeliverTarget, next logentry.LSN, now ids.EpochMicros, at time.Time) *Decider {
+func NewDecider(cfg *Config, stage *kvstage.Stage, target DeliverTarget, next logentry.LSN, now ids.Stamp, at time.Time) *Decider {
 	return &Decider{cfg: cfg, stage: stage, target: target, next: next, now: now, at: at}
 }
 
@@ -391,7 +391,7 @@ type obGroupState struct {
 	// before the run. oldest is the commit time of the oldest event before
 	// the run, and removed is true when the run removed an event.
 	has, had bool
-	oldest   ids.EpochMicros
+	oldest   ids.Stamp
 	removed  bool
 }
 

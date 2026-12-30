@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -72,8 +73,11 @@ type StartEarliest struct{}
 type StartLatest struct{}
 
 // StartTime starts at the first event whose visible_at is at At or after it.
+// TakesLater records the decision made at CREATE CONSUMER commit time: true
+// when At was at or before the commit time, so later events are always taken.
 type StartTime struct {
-	At ids.EpochMicros
+	At         ids.EpochMicros
+	TakesLater opt.Val[bool]
 }
 
 func (StartEarliest) consumerStart() {}
@@ -186,6 +190,55 @@ func (c *Consumer) Clone() *Consumer {
 	return &d
 }
 
+// StampsAtCommit reports whether c's START AT TIMESTAMP decision must be
+// stamped at transaction commit.
+func (c *Consumer) StampsAtCommit() bool {
+	s, ok := c.Start.(StartTime)
+	return ok && !s.TakesLater.IsSome()
+}
+
+// Placeholder returns a copy of c with a fixed-size placeholder for its
+// commit-time START AT TIMESTAMP decision so PutOnCommit preserves the encoded
+// descriptor size.
+func (c *Consumer) Placeholder() *Consumer {
+	if !c.StampsAtCommit() {
+		return c
+	}
+	d := c.Clone()
+	s := d.Start.(StartTime)
+	s.TakesLater = opt.Some(false)
+	d.Start = s
+	return d
+}
+
+// AtCommit returns a copy of c with its START AT TIMESTAMP decision fixed at
+// commitTime when StampsAtCommit is true, and c itself otherwise.
+func (c *Consumer) AtCommit(commitTime time.Time) *Consumer {
+	if !c.StampsAtCommit() {
+		return c
+	}
+	d := c.Clone()
+	s := d.Start.(StartTime)
+	s.TakesLater = opt.Some(s.At <= ids.EpochMicrosOf(commitTime))
+	d.Start = s
+	return d
+}
+
+// CommittedStartTime returns the committed START AT TIMESTAMP value and
+// whether later events are always taken. It fails when c does not use
+// StartTime or its commit-time decision is missing.
+func (c *Consumer) CommittedStartTime() (at ids.EpochMicros, takesLater bool, err error) {
+	s, ok := c.Start.(StartTime)
+	if !ok {
+		return 0, false, fmt.Errorf("the consumer %d does not start at a timestamp", c.ID)
+	}
+	tl, has := s.TakesLater.Get()
+	if !has {
+		return 0, false, fmt.Errorf("the consumer %d has no committed start_at_takes_later decision", c.ID)
+	}
+	return s.At, tl, nil
+}
+
 // StreamFull returns the name of the Stream of c with its namespace.
 func (c *Consumer) StreamFull() string { return c.StreamSchema + "." + c.StreamName }
 
@@ -265,6 +318,9 @@ func consumerMessage(c *Consumer) *internalv1.ConsumerDescriptor {
 		Time: func(s StartTime) struct{} {
 			msg.StartAtKind = internalv1.ConsumerStartAt_CONSUMER_START_AT_TIME
 			msg.StartAtMicros = int64(s.At)
+			if tl, ok := s.TakesLater.Get(); ok {
+				msg.StartAtTakesLater = new(tl)
+			}
 			return struct{}{}
 		},
 	})
@@ -302,14 +358,24 @@ func consumer(id ObjectID, msg *internalv1.ConsumerDescriptor) (*Consumer, error
 		if msg.GetStartAtMicros() != 0 {
 			return nil, fmt.Errorf("%s starts at no time and has the time %d", owner, msg.GetStartAtMicros())
 		}
+		if msg.StartAtTakesLater != nil {
+			return nil, fmt.Errorf("%s starts at no time and has start_at_takes_later set", owner)
+		}
 		if msg.GetStartAtKind() == internalv1.ConsumerStartAt_CONSUMER_START_AT_EARLIEST {
 			c.Start = StartEarliest{}
 		} else {
 			c.Start = StartLatest{}
 		}
 	case internalv1.ConsumerStartAt_CONSUMER_START_AT_TIME:
-		c.Start = StartTime{At: ids.EpochMicros(msg.GetStartAtMicros())}
+		var tl opt.Val[bool]
+		if msg.StartAtTakesLater != nil {
+			tl = opt.Some(msg.GetStartAtTakesLater())
+		}
+		c.Start = StartTime{At: ids.EpochMicros(msg.GetStartAtMicros()), TakesLater: tl}
 	case internalv1.ConsumerStartAt_CONSUMER_START_AT_UNSPECIFIED:
+		if msg.StartAtTakesLater != nil {
+			return nil, fmt.Errorf("%s has an unspecified start kind with start_at_takes_later set", owner)
+		}
 	}
 	return c, nil
 }

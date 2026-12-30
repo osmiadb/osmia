@@ -56,12 +56,12 @@ func TestTheOutboxMetricsReadEachDataShard(t *testing.T) {
 		sh := n.dataShards[1]
 		g := outboxkey.OutboxGroup{Src: keyspace.ForTenant(testTenantType, "a"), Target: 9}
 		older := clk.Now().Add(-30 * time.Second).UnixMicro()
-		oldKey, err := outboxkey.OutboxGroupAgeKey(ids.EpochMicros(older), g)
+		oldKey, err := outboxkey.OutboxGroupAgeKey(ids.Stamp(older), g)
 		if err != nil {
 			t.Fatal(err)
 		}
 		g.Target = 10
-		newKey, err := outboxkey.OutboxGroupAgeKey(ids.EpochMicros(clk.Now().UnixMicro()), g)
+		newKey, err := outboxkey.OutboxGroupAgeKey(ids.StampOf(clk.Now()), g)
 		if err != nil {
 			t.Fatal(err)
 		}

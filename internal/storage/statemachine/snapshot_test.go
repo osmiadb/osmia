@@ -47,7 +47,7 @@ func sourceHistory() []entry {
 // stream, and write a range deletion.
 var afterSnapshot = []entry{
 	{at: t0.Add(9 * time.Second), mutations: []logentry.Mutation{emit(1, 9, "e9", "e10"), emit(2, 9, "f9")}},
-	{at: t0.Add(9 * time.Second), mutations: []logentry.Mutation{deleteEvents(1, 7, 10), deleteEvents(2, 5, 8), put("big", "small")}},
+	{at: t0.Add(9*time.Second + time.Microsecond), mutations: []logentry.Mutation{deleteEvents(1, 7, 10), deleteEvents(2, 5, 8), put("big", "small")}},
 	{at: t0.Add(10 * time.Second), mutations: []logentry.Mutation{dropStream(2), delRange("a", "e"), emit(4, 0, "h0")}},
 }
 
@@ -55,7 +55,7 @@ var afterSnapshot = []entry{
 // state of the history: its keys, its streams, and its catalog version.
 var divergent = []entry{
 	{at: t0, mutations: []logentry.Mutation{put("zz", "old"), put("a", "other"), emit(7, 0, "x0", "x1", "x2")}},
-	{at: t0, mutations: []logentry.Mutation{emit(1, 0, "y0"), deleteEvents(7, 0, 1)}},
+	{at: t0.Add(time.Microsecond), mutations: []logentry.Mutation{emit(1, 0, "y0"), deleteEvents(7, 0, 1)}},
 }
 
 // applyEntry applies e at the next LSN of m, with the catalog version
@@ -63,7 +63,7 @@ var divergent = []entry{
 func applyEntry(t *testing.T, m *statemachine.Machine, e entry, catalog logentry.LSN) {
 	t.Helper()
 	lsn := m.AppliedLSN() + 1
-	if err := m.Apply(lsn, mustEncode(t, logentry.Entry{LeaderTime: e.at, CatalogVersion: catalog, Mutations: e.mutations})); err != nil {
+	if err := m.Apply(lsn, mustEncode(t, logentry.Entry{LeaderTime: ids.StampOf(e.at), CatalogVersion: catalog, Mutations: e.mutations})); err != nil {
 		t.Fatalf("Apply the entry at LSN %d: %v", lsn, err)
 	}
 }
@@ -154,8 +154,8 @@ func TestInstallSnapshotGivesTheStateOfTheSource(t *testing.T) {
 	if got := digest(t, dst); got != want {
 		t.Errorf("after the install, the digest is %s, want the digest %s of the source at the snapshot", got, want)
 	}
-	if dst.AppliedLSN() != snap.LSN() || dst.CatalogVersion() != 5 || !dst.LeaderTime().Equal(t0.Add(8*time.Second)) {
-		t.Errorf("after the install, the Machine is at LSN %d, catalog version %d, leader time %s; want %d, 5, %s", dst.AppliedLSN(), dst.CatalogVersion(), dst.LeaderTime(), snap.LSN(), t0.Add(8*time.Second))
+	if dst.AppliedLSN() != snap.LSN() || dst.CatalogVersion() != 5 || dst.LeaderTime() != opt.Some(ids.StampOf(t0.Add(8*time.Second))) {
+		t.Errorf("after the install, the Machine is at LSN %d, catalog version %d, leader time %v; want %d, 5, %s", dst.AppliedLSN(), dst.CatalogVersion(), dst.LeaderTime(), snap.LSN(), t0.Add(8*time.Second))
 	}
 	if !isClosed(wait) {
 		t.Error("the channel of Wait for the LSN of the snapshot is open after the install")
@@ -167,7 +167,7 @@ func TestInstallSnapshotGivesTheStateOfTheSource(t *testing.T) {
 	closeView(t, v)
 	checkOnlyLayers(t, fsys)
 
-	if err := dst.Apply(dst.AppliedLSN()+1, mustEncode(t, logentry.Entry{LeaderTime: t0})); err == nil {
+	if err := dst.Apply(dst.AppliedLSN()+1, mustEncode(t, logentry.Entry{LeaderTime: ids.StampOf(t0)})); err == nil {
 		t.Error("Apply of an entry whose leader time is before the leader time of the snapshot succeeded")
 	}
 	for _, e := range afterSnapshot {
@@ -317,7 +317,7 @@ func TestInstallSnapshotRefusesASnapshotThatIsNotWhole(t *testing.T) {
 				t.Errorf("after the failed install, the digest is %s, want %s", got, before)
 			}
 			checkOnlyLayers(t, fsys)
-			applyAll(t, dst, entry{at: t0, mutations: []logentry.Mutation{put("after", "1"), emit(7, 3, "x3")}})
+			applyAll(t, dst, entry{at: t0.Add(2 * time.Microsecond), mutations: []logentry.Mutation{put("after", "1"), emit(7, 3, "x3")}})
 			v := view(t, dst)
 			closeView(t, v)
 		})
@@ -365,15 +365,15 @@ func TestASnapshotKeepsASegmentThatWaitsForItsCompaction(t *testing.T) {
 	checkpointAndWait(t, ex, src)
 	v := view(t, src)
 	applyAll(t, src,
-		entry{at: t0, mutations: []logentry.Mutation{deleteEvents(9, 3, 5)}},
-		entry{at: t0, mutations: []logentry.Mutation{put("a", "1")}},
+		entry{at: t0.Add(time.Microsecond), mutations: []logentry.Mutation{deleteEvents(9, 3, 5)}},
+		entry{at: t0.Add(2 * time.Microsecond), mutations: []logentry.Mutation{put("a", "1")}},
 	)
 	checkpointAndWait(t, ex, src)
 	want := digest(t, src)
 	snap := takeSnapshot(t, src)
 	closeView(t, v)
-	for range 3 {
-		applyAll(t, src, entry{at: t0, mutations: []logentry.Mutation{put("b", "1")}})
+	for i := range 3 {
+		applyAll(t, src, entry{at: t0.Add(time.Duration(3+i) * time.Microsecond), mutations: []logentry.Mutation{put("b", "1")}})
 		checkpointAndWait(t, ex, src)
 	}
 	dst, _ := openMachine(t, vfs.NewMem(), smallSegments)
@@ -391,8 +391,8 @@ func TestASnapshotKeepsASegmentThatWaitsForItsCompaction(t *testing.T) {
 	if err := snap.Close(); err != nil {
 		t.Fatalf("Close of the snapshot: %v", err)
 	}
-	for range 2 {
-		applyAll(t, src, entry{at: t0, mutations: []logentry.Mutation{put("b", "2")}})
+	for i := range 2 {
+		applyAll(t, src, entry{at: t0.Add(time.Duration(6+i) * time.Microsecond), mutations: []logentry.Mutation{put("b", "2")}})
 		checkpointAndWait(t, ex, src)
 	}
 	if slices.Contains(segmentFiles(t, fsys)[stream9], file) {
@@ -444,8 +444,8 @@ func TestASnapshotReadsAHeldSegmentAfterItsStreamIDIsUsedAgain(t *testing.T) {
 	want := digest(t, src)
 	snap := takeSnapshot(t, src)
 	applyAll(t, src,
-		entry{at: t0, mutations: []logentry.Mutation{dropStream(5)}},
-		entry{at: t0, mutations: []logentry.Mutation{emit(5, 0, "b0", "b1")}},
+		entry{at: t0.Add(time.Microsecond), mutations: []logentry.Mutation{dropStream(5)}},
+		entry{at: t0.Add(2 * time.Microsecond), mutations: []logentry.Mutation{emit(5, 0, "b0", "b1")}},
 	)
 	checkpointAndWait(t, ex, src)
 	dst, _ := openMachine(t, vfs.NewMem(), smallSegments)

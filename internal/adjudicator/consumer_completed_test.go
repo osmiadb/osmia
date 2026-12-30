@@ -503,7 +503,7 @@ func TestCompletedSizeInlineCapAndExpireDrain(t *testing.T) {
 	if !ans.More {
 		t.Fatalf("inline eviction left excess bytes without More=true")
 	}
-	if wantDue := opt.Some(ids.EpochMicrosOf(e.clk.now)); ans.NextDue.Date != wantDue {
+	if wantDue := opt.Some(ans.CommitStamp.EpochMicros()); ans.NextDue.Date != wantDue {
 		t.Fatalf("inline eviction NextDue = %v, want %v", ans.NextDue.Date, wantDue)
 	}
 	if deleted := countCompleted0x02Deletes(t, e, ans.LSN); deleted != commitrequest.MaxCompletedEvictPerSettle {
@@ -565,11 +565,11 @@ func TestCompletedAgeExpireAndSE8BucketIsolation(t *testing.T) {
 		id, _ := d.Tenant.ID()
 		byTn[id] = d
 	}
-	tA := ids.EpochMicrosOf(e.clk.now)
-	e.mustCommit(t, settleOf(t, c, byTn[tnA], commitrequest.SettleAck, ""))
+	ansA := e.mustCommit(t, settleOf(t, c, byTn[tnA], commitrequest.SettleAck, ""))
+	tA := ansA.CommitStamp.EpochMicros()
 	e.clk.add(2 * time.Second)
-	tB := ids.EpochMicrosOf(e.clk.now)
-	e.mustCommit(t, settleOf(t, c, byTn[tnB], commitrequest.SettleAck, ""))
+	ansB := e.mustCommit(t, settleOf(t, c, byTn[tnB], commitrequest.SettleAck, ""))
+	tB := ansB.CommitStamp.EpochMicros()
 	e.clk.add(2 * time.Second)
 	e.mustCommit(t, settleOf(t, c, byTn[tnC], commitrequest.SettleAck, ""))
 
@@ -929,7 +929,7 @@ func TestCompletedEvictionsDecideInConstantRounds(t *testing.T) {
 				t.Errorf("inline-settle deleted %d records, want %d", gotDel, commitrequest.MaxCompletedEvictPerSettle)
 			}
 			if tenantCount > commitrequest.MaxCompletedEvictPerSettle {
-				if wantDue := opt.Some(ids.EpochMicrosOf(e.clk.now)); ans.NextDue.Date != wantDue || !ans.More {
+				if wantDue := opt.Some(ans.CommitStamp.EpochMicros()); ans.NextDue.Date != wantDue || !ans.More {
 					t.Errorf("inline-settle excess left More=%t NextDue=%v, want More=true NextDue=%v", ans.More, ans.NextDue.Date, wantDue)
 				}
 			}
@@ -1386,12 +1386,13 @@ func TestCompletedEvictionsStressLayouts(t *testing.T) {
 
 func testCompletedHelper(st *kvstage.Stage) *consumerCompleted {
 	return &consumerCompleted{diskFull: nil, core: &consumerDecider{
-		kv:        st,
-		cons:      nil,
-		now:       0,
-		deletable: 0,
-		mono:      clock.Mono{},
-		set:       nil,
+		kv:           st,
+		cons:         nil,
+		stamp:        0,
+		now:          0,
+		deletable:    0,
+		mono:         clock.Mono{},
+		set:          nil,
 		str: streamHooks{
 			preloadAllocSeq: nil,
 			allocSeq:        nil,

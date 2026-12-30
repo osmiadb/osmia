@@ -70,7 +70,7 @@ type KVView interface {
 // DROP OUTBOX observe it.
 type Leader interface {
 	TenantFence(t keyspace.Tenant) bool
-	LeaderTime() time.Time
+	LeaderTime() ids.Stamp
 	AppendedLSN() logentry.LSN
 }
 
@@ -97,9 +97,9 @@ type Transport interface {
 	// says why the events wait.
 	Deliver(ctx context.Context, s Send) (Receipt, error)
 	// Retire moves the records of the stored events ids of the receiver dst
-	// to the records of their hour of retirement, at a commit time at or
-	// after after.
-	Retire(ctx context.Context, dst keyspace.Tenant, ids [][16]byte, after time.Time) error
+	// to the records of their hour of retirement, at a stamp strictly after
+	// after when set.
+	Retire(ctx context.Context, dst keyspace.Tenant, ids [][16]byte, after opt.Val[ids.Stamp]) error
 	// ReceiverShard returns the ID of the shard that holds the receiver dst.
 	ReceiverShard(dst keyspace.Tenant) (ids.ShardID, error)
 }
@@ -113,24 +113,24 @@ type Send struct {
 	Kind    outboxkey.OutboxTargetKind
 	Name    opt.Val[dberr.Ident]
 	Catalog logentry.LSN
-	After   time.Time
+	After   opt.Val[ids.Stamp]
 	Events  []commitrequest.OutboxDeliverEvent
 }
 
 // Receipt is what the receiver did with the events of a Send: what it did
-// with each event, and the commit time of the events that it stored, or
-// Dropped when the target was dropped.
+// with each event, and the stamp of the events that it stored, or Dropped
+// when the target was dropped.
 type Receipt struct {
 	Dropped    bool
 	Outcomes   []commitrequest.OutboxDeliverOutcome
-	CommitTime time.Time
+	CommitTime ids.Stamp
 }
 
 // ShardCommitter commits single-operation outbox requests on a shard.
 type ShardCommitter interface {
-	// CommitOutbox commits op on shardID at a commit time at or after after,
-	// rebuilding on catalog changes up to the committer's retry limit.
-	CommitOutbox(ctx context.Context, shardID ids.ShardID, op commitrequest.StreamOp, after time.Time) (commitrequest.Answer, error)
+	// CommitOutbox commits op on shardID at a stamp strictly after after when
+	// set, rebuilding on catalog changes up to the committer's retry limit.
+	CommitOutbox(ctx context.Context, shardID ids.ShardID, op commitrequest.StreamOp, after opt.Val[ids.Stamp]) (commitrequest.Answer, error)
 	// CommitDrop commits op for DROP OUTBOX on shardID with policy, invoking
 	// any configured drop request hook before each attempt.
 	CommitDrop(ctx context.Context, shardID ids.ShardID, op commitrequest.StreamOp, policy CommitPolicy) (commitrequest.Answer, error)
@@ -1116,7 +1116,7 @@ type batch struct {
 	entries []outboxkey.OutboxEntry
 	events  []commitrequest.OutboxDeliverEvent
 	catalog logentry.LSN
-	after   time.Time
+	after   opt.Val[ids.Stamp]
 }
 
 // readBatch reads the first events of the group g in the state v, at most
@@ -1166,7 +1166,7 @@ func readBatch(v KVView, g outboxkey.OutboxGroup) (b batch, found bool, err erro
 	if len(b.entries) == 0 {
 		return b, false, fmt.Errorf("a group of the outbox with %d events has no key of an event", b.meta.PendingCount)
 	}
-	var latest ids.EpochMicros
+	var latest opt.Val[ids.Stamp]
 	for i, ent := range b.entries {
 		pkey, err := outboxkey.OutboxPayloadKey(ent.EmitHour, g, positions[i])
 		if err != nil {
@@ -1187,7 +1187,7 @@ func readBatch(v KVView, g outboxkey.OutboxGroup) (b batch, found bool, err erro
 			return b, false, fmt.Errorf("the payload of an event of EMIT ASYNC INTO has another event ID or commit time than its key in the order of its group")
 		}
 		ev := logentry.StreamEvent{
-			EventID: p.EventID, EmittedAt: p.EmittedAtMicros,
+			EventID: p.EventID, EmittedAt: p.EmittedAtMicros.EpochMicros(),
 			Payload: logentry.NewEventBytes(p.Columns), CausedBy: p.CausedBy,
 		}
 		if key, ok := p.OrderingKey.Get(); ok {
@@ -1199,11 +1199,11 @@ func readBatch(v KVView, g outboxkey.OutboxGroup) (b batch, found bool, err erro
 		for _, h := range p.Headers {
 			ev.Headers = append(ev.Headers, logentry.StreamHeader{Name: h.Name, Value: logentry.NewEventText(h.Value)})
 		}
-		b.events = append(b.events, commitrequest.OutboxDeliverEvent{Pos: positions[i], OriginShardID: p.OriginShardID, Event: ev})
+		b.events = append(b.events, commitrequest.OutboxDeliverEvent{Pos: positions[i], OriginShardID: p.OriginShardID, EmittedAtStamp: p.EmittedAtMicros, Event: ev})
 		b.catalog = max(b.catalog, logentry.LSN(p.CatalogVersion))
-		latest = max(latest, p.EmittedAtMicros)
+		latest = laterStamp(latest, p.EmittedAtMicros)
 	}
-	b.after = (latest + 1).Time()
+	b.after = latest
 	return b, true, nil
 }
 
@@ -1237,7 +1237,7 @@ func (e *Engine) send(ctx context.Context, s *sender, g outboxkey.OutboxGroup) e
 		reverseBatch(&b)
 	}
 	if defectOn(defectSkipsHLCAdvance) {
-		b.after = time.Time{}
+		b.after = opt.None[ids.Stamp]()
 	}
 	rcpt, err := e.transport.Deliver(ctx, Send{Group: g, Kind: b.meta.TargetKind, Name: targetQualifiedIdent(b.meta.TargetSchema, b.meta.TargetName), Catalog: b.catalog, After: b.after, Events: b.events})
 	if err != nil {
@@ -1247,15 +1247,15 @@ func (e *Engine) send(ctx context.Context, s *sender, g outboxkey.OutboxGroup) e
 		return e.discard(ctx, s, g, gs, b.meta)
 	}
 	acks := make([]commitrequest.OutboxAckEvent, 0, len(rcpt.Outcomes))
-	var t3 time.Time
+	var t3 opt.Val[ids.Stamp]
 outcomes:
 	for i, o := range rcpt.Outcomes {
 		stored := true
 		switch o.Kind {
 		case commitrequest.OutboxStored:
-			t3 = laterOf(t3, rcpt.CommitTime)
+			t3 = laterStamp(t3, rcpt.CommitTime)
 		case commitrequest.OutboxDuplicate:
-			t3 = laterOf(t3, o.CommittedAt)
+			t3 = laterStamp(t3, o.CommittedAt)
 		case commitrequest.OutboxCutoffDropped:
 			stored = false
 		case commitrequest.OutboxDeferredAfterPrefix:
@@ -1269,12 +1269,8 @@ outcomes:
 		e.waited(s, g, gs, waitPaused, "")
 		return nil
 	}
-	after := time.Time{}
-	if !t3.IsZero() {
-		after = t3.Add(time.Microsecond)
-	}
 	testport.Stall(testport.Disk, faultOutboxAckHold)
-	_, err = e.committer.CommitOutbox(ctx, sh.ID(), commitrequest.OutboxAck{Group: g, Events: acks}, after)
+	_, err = e.committer.CommitOutbox(ctx, sh.ID(), commitrequest.OutboxAck{Group: g, Events: acks}, t3)
 	if err != nil {
 		return e.failed(ctx, s, g, gs, err)
 	}
@@ -1284,12 +1280,12 @@ outcomes:
 	return nil
 }
 
-// laterOf returns the later of a and b.
-func laterOf(a, b time.Time) time.Time {
-	if b.After(a) {
-		return b
+// laterStamp returns the later of a and b.
+func laterStamp(a opt.Val[ids.Stamp], b ids.Stamp) opt.Val[ids.Stamp] {
+	if prev, ok := a.Get(); ok && prev >= b {
+		return a
 	}
-	return a
+	return opt.Some(b)
 }
 
 // failed records that the send of the group g of s, which started at the
@@ -1319,7 +1315,7 @@ func (e *Engine) failed(ctx context.Context, s *sender, g outboxkey.OutboxGroup,
 // generations gs.
 func (e *Engine) discard(ctx context.Context, s *sender, g outboxkey.OutboxGroup, gs gens, meta outboxkey.OutboxGroupMeta) error {
 	sh := s.shard
-	ans, err := e.committer.CommitOutbox(ctx, sh.ID(), commitrequest.OutboxDiscard{Group: g, Cause: targetDroppedCause, Max: commitrequest.MaxOutboxDiscardEvents}, time.Time{})
+	ans, err := e.committer.CommitOutbox(ctx, sh.ID(), commitrequest.OutboxDiscard{Group: g, Cause: targetDroppedCause, Max: commitrequest.MaxOutboxDiscardEvents}, opt.None[ids.Stamp]())
 	if err != nil {
 		return e.failed(ctx, s, g, gs, err)
 	}

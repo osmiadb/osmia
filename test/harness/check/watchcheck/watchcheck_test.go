@@ -31,7 +31,7 @@ import (
 func mustEncodeEntry(t *testing.T, shard ids.ShardID, lsn logentry.LSN, catVer logentry.LSN, lt time.Time, muts ...logentry.Mutation) commitlog.FrameEntry {
 	t.Helper()
 	b, err := logentry.EncodeEntry(logentry.Entry{
-		LeaderTime:     lt,
+		LeaderTime:     ids.StampOf(lt),
 		CatalogVersion: catVer,
 		Mutations:      muts,
 	})
@@ -218,11 +218,11 @@ func TestEventPageStreamDLQUnnestPaginationAndNotRunForm(t *testing.T) {
 	vis1 := ids.EpochMicrosOf(t0)
 	vis2 := ids.EpochMicrosOf(t0.Add(5 * time.Second))
 
-	k1, err := streamkey.StreamByVisibleAtKey(streamID, tn, vis1, 1)
+	k1, err := streamkey.StreamByVisibleAtKey(streamID, tn, ids.Stamp(vis1), vis1, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	k2, err := streamkey.StreamByVisibleAtKey(streamID, tn, vis2, 2)
+	k2, err := streamkey.StreamByVisibleAtKey(streamID, tn, ids.Stamp(vis2), vis2, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1286,7 +1286,7 @@ func TestCheckWT1EventsModeAndProbeP1(t *testing.T) {
 		}
 		return raw
 	}
-	visKey, err := streamkey.StreamByVisibleAtKey(st.ID, tn, visMicros, 1)
+	visKey, err := streamkey.StreamByVisibleAtKey(st.ID, tn, ids.Stamp(visMicros), visMicros, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1381,7 +1381,7 @@ func TestCheckWT1EventsModeAndProbeP1(t *testing.T) {
 
 	t.Run("event_query_order_by_desc", func(t *testing.T) {
 		evVis2ID := [16]byte{0x07, 0x08}
-		visKey2, err := streamkey.StreamByVisibleAtKey(st.ID, tn, visMicros+1, 4)
+		visKey2, err := streamkey.StreamByVisibleAtKey(st.ID, tn, ids.Stamp(visMicros+1), visMicros+1, 4)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1624,7 +1624,7 @@ func TestCheckWT2SurvivingMutationsAndProbeP8(t *testing.T) {
 	})
 
 	t.Run("dlq_and_visible_key_touch_tracking", func(t *testing.T) {
-		visKey, err := streamkey.StreamByVisibleAtKey(st.ID, keyspace.NoTenant(), ids.EpochMicrosOf(t0), 1)
+		visKey, err := streamkey.StreamByVisibleAtKey(st.ID, keyspace.NoTenant(), ids.StampOf(t0), ids.EpochMicrosOf(t0), 1)
 		if err != nil {
 			t.Fatal(err)
 		}

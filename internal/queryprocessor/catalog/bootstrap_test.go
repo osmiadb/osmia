@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
@@ -96,13 +97,13 @@ func TestTheCatalogStartsWithTheNamespacePublicAndIsInTheCheckpoint(t *testing.T
 	if err != nil {
 		t.Fatalf("EncodeIDCounter: %v", err)
 	}
-	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	at := ids.StampOf(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
 	for i, mutations := range [][]logentry.Mutation{bootstrap, {
 		logentry.TablePut{Key: DescriptorKey(tbl.ID), Value: descriptor},
 		logentry.TablePut{Key: NameKey(PublicID, "accounts"), Value: name},
 		logentry.TablePut{Key: IDCounterKey(), Value: counter},
 	}} {
-		data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: at, Mutations: mutations})
+		data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: at.Add(ids.DurationMicros(i)), Mutations: mutations})
 		if err != nil {
 			t.Fatalf("EncodeEntry: %v", err)
 		}

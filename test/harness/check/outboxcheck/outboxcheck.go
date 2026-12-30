@@ -586,7 +586,7 @@ func (o *Checker) put(e outboxEntry, sh *outboxShard, w *entryWork, key, value [
 			if err != nil {
 				return err
 			}
-			if r.AckTimeMicros != e.at {
+			if r.AckTimeMicros.EpochMicros() != e.at {
 				o.add("EV-11", "the committed entry at LSN %d on %s acknowledges stores at the time %d, and its commit time is %d", e.lsn, e.shard, r.AckTimeMicros, e.at)
 			}
 			for _, id := range r.EventIDs {
@@ -704,7 +704,7 @@ func (o *Checker) emitted(e outboxEntry, w *entryWork) {
 		switch {
 		case pk.Group != k.Group || pk.Pos != k.Pos || w.payloadHour[id] != uint64(v.EmitHour):
 			o.add("EV-11", "the committed entry at LSN %d on %s writes the payload of the event %x at the hour %d, the group %+v, and the position %+v, and its key in the order of its group at the hour %d, the group %+v, and the position %+v", e.lsn, e.shard, id, w.payloadHour[id], pk.Group, pk.Pos, v.EmitHour, k.Group, k.Pos)
-		case p.EmittedAtMicros != e.at || v.EmittedAtMicros != e.at:
+		case p.EmittedAtMicros.EpochMicros() != e.at || v.EmittedAtMicros.EpochMicros() != e.at:
 			o.add("EV-11", "the committed entry at LSN %d on %s emits the event %x with the emitted_at %d and %d, and its commit time is %d", e.lsn, e.shard, id, p.EmittedAtMicros, v.EmittedAtMicros, e.at)
 		case p.OriginShardID != e.shard:
 			o.add("EV-11", "the committed entry at LSN %d on %s emits the event %x with the shard %q", e.lsn, e.shard, id, p.OriginShardID)
@@ -776,7 +776,7 @@ func (o *Checker) storedIn(e outboxEntry, w *entryWork) {
 		switch {
 		case err != nil:
 			o.add("EV-11", "the committed entry at LSN %d on %s records the store of the event %x with a value that does not decode: %v", e.lsn, e.shard, id, err)
-		case at != e.at:
+		case at.EpochMicros() != e.at:
 			o.add("EV-11", "the committed entry at LSN %d on %s records the store of the event %x at the time %d, and its commit time is %d", e.lsn, e.shard, id, at, e.at)
 		}
 		ev, ok := appended[id]

@@ -440,8 +440,11 @@ func TestNodeWatchFenceEvictionAndMetrics(t *testing.T) {
 	// TableDeleteRange over tenant_fence triggers OnShardFencesReplaced and evicts a matching-token watch.
 	whRangeDel := register(5, tok1, nil)
 	delEntry, err := logentry.EncodeEntry(logentry.Entry{
-		LeaderTime: sh.machine.Views().LeaderTime().Add(time.Millisecond),
-		Mutations:  []logentry.Mutation{logentry.TableDeleteRange{Lower: keys.TenantFence.Tag(), Upper: keys.TenantFence.End()}},
+		LeaderTime: func() ids.Stamp {
+			lt, _ := sh.machine.Views().LeaderTime().Get()
+			return lt.Add(ids.DurationMicrosOf(time.Millisecond))
+		}(),
+		Mutations: []logentry.Mutation{logentry.TableDeleteRange{Lower: keys.TenantFence.Tag(), Upper: keys.TenantFence.End()}},
 	})
 	if err != nil {
 		t.Fatal(err)

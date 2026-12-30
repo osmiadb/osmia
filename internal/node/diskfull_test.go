@@ -261,7 +261,7 @@ func TestStopBytesIncludesKVColumnarAndStreamWorkspaces(t *testing.T) {
 			logentry.TablePut{Key: rk, Value: val},
 		)
 	}
-	data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: vc.Now(), Mutations: muts})
+	data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: ids.StampOf(vc.Now()), Mutations: muts})
 	if err != nil {
 		t.Fatal(err)
 	}

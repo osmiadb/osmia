@@ -51,8 +51,10 @@ type Consumer struct {
 	TenantType ids.TenantTypeID
 	Start      ConsumerStart
 	// StartAtMicros is the time of ConsumerStartTime, in microseconds since
-	// the Unix epoch.
-	StartAtMicros ids.EpochMicros
+	// the Unix epoch, and StartTakesLater records whether it was at or before
+	// the commit time of CREATE CONSUMER.
+	StartAtMicros   ids.EpochMicros
+	StartTakesLater bool
 	// IsQueue says that the Consumer is a Queue: the events of its Stream
 	// wait for its deliveries when they become visible, and leave the Queue
 	// when they are settled or move to its DLQ. Name is the name of the
@@ -206,6 +208,7 @@ func (a *Adjudicator) ConsumerState(ctx context.Context, id ids.ObjectID) (Consu
 type consumerDecider struct {
 	kv           *kvstage.Stage
 	cons         *consumers
+	stamp        ids.Stamp
 	now          ids.EpochMicros
 	deletable    ids.EpochMicros
 	mono         clock.Mono
@@ -584,7 +587,7 @@ func (r *consumerDecider) ensureMeta(c *runConsumer) {
 	case c.def.Start == ConsumerStartLatest:
 		m.StartVisibleAt, m.LatestMode, m.BackfillDone = r.now, true, true
 	case c.def.Start == ConsumerStartTime:
-		m.StartVisibleAt = c.def.StartAtMicros
+		m.StartVisibleAt, m.LatestMode = c.def.StartAtMicros, c.def.StartTakesLater
 	default:
 		m.StartVisibleAt = math.MinInt64
 	}
@@ -592,20 +595,15 @@ func (r *consumerDecider) ensureMeta(c *runConsumer) {
 	r.putMeta(c)
 }
 
-// takes reports whether c takes an event that becomes visible at visibleAt.
-func (c *runConsumer) takes(visibleAt ids.EpochMicros) bool {
-	return c.def.IsQueue || c.meta.Takes(visibleAt)
-}
-
 // consumerEvent returns what the state of a Consumer keeps of the visible
-// event of the key by visible_at key with the value v.
+// event of the key by place key with the value v.
 func consumerEvent(key []byte, v streamkey.StreamByVisibleAtValue) (consumerkey.ConsumerEvent, error) {
-	_, _, visibleAt, seq, err := streamkey.DecodeStreamByVisibleAtKey(key)
+	_, _, stamp, visibleAt, seq, err := streamkey.DecodeStreamByVisibleAtKey(key)
 	if err != nil {
 		return consumerkey.ConsumerEvent{}, err
 	}
 	return consumerkey.ConsumerEvent{
-		StreamEventRef: v.StreamEventRef, Seq: seq, EmittedAt: v.EmittedAt, VisibleAt: visibleAt,
+		StreamEventRef: v.StreamEventRef, Seq: seq, Stamp: stamp, EmittedAt: v.EmittedAt, VisibleAt: visibleAt,
 		OrderingKey: v.OrderingKey,
 	}, nil
 }
@@ -614,9 +612,9 @@ func consumerEvent(key []byte, v streamkey.StreamByVisibleAtValue) (consumerkey.
 // place pos.
 func notePlace(st *consumerkey.ConsumerTenantStats, pos consumerkey.ConsumerQueuePos) {
 	switch {
-	case pos.QueuedAt > st.LastQueuedAt:
-		st.LastQueuedAt, st.NextEnqueueSeq = pos.QueuedAt, pos.EnqueueSeq+1
-	case pos.QueuedAt == st.LastQueuedAt && pos.EnqueueSeq >= st.NextEnqueueSeq:
+	case pos.Stamp > st.LastQueuedStamp:
+		st.LastQueuedStamp, st.NextEnqueueSeq = pos.Stamp, pos.EnqueueSeq+1
+	case pos.Stamp == st.LastQueuedStamp && pos.EnqueueSeq >= st.NextEnqueueSeq:
 		st.NextEnqueueSeq = pos.EnqueueSeq + 1
 	}
 }
@@ -646,8 +644,8 @@ func (r *consumerDecider) queue(c *runConsumer, t *runCTenant, b consumerkey.Con
 	r.noteInserted(c, t, key)
 	c.unparkInPlan(string(t.part))
 	n := t.stats.Band(b)
-	if n.PendingCount == 0 || pos.QueuedAt < n.OldestPendingAt {
-		n.OldestPendingAt = pos.QueuedAt
+	if n.PendingCount == 0 || pos.Stamp < n.OldestPendingStamp || (pos.Stamp == n.OldestPendingStamp && pos.QueuedAt < n.OldestPendingAt) {
+		n.OldestPendingStamp, n.OldestPendingAt = pos.Stamp, pos.QueuedAt
 	}
 	n.PendingCount++
 	r.putCStats(c, t)
@@ -710,9 +708,9 @@ func (r *consumerDecider) dropUnsettled(c *runConsumer, t *runCTenant, b consume
 }
 
 // removePending deletes the key key of an event ev of t, a tenant of c,
-// that waits for a delivery in the band b and joined the queue at queuedAt.
-// The event stays among the events that are not settled when keep is true.
-func (r *consumerDecider) removePending(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, key []byte, queuedAt ids.EpochMicros, ev consumerkey.ConsumerEvent, keep bool) kvstage.Step[struct{}] {
+// that waits for a delivery in the band b at (stamp, queuedAt). The event
+// stays among the events that are not settled when keep is true.
+func (r *consumerDecider) removePending(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, key []byte, stamp ids.Stamp, queuedAt ids.EpochMicros, ev consumerkey.ConsumerEvent, keep bool) kvstage.Step[struct{}] {
 	n := t.stats.Band(b)
 	if n.PendingCount == 0 {
 		return kvstage.Fault[struct{}](fmt.Errorf("consumer %d deletes an event that waits for a delivery of a tenant with none", c.id))
@@ -726,8 +724,8 @@ func (r *consumerDecider) removePending(c *runConsumer, t *runCTenant, b consume
 	}
 	n.PendingCount--
 	if n.PendingCount == 0 {
-		n.OldestPendingAt = 0
-	} else if queuedAt == n.OldestPendingAt {
+		n.OldestPendingStamp, n.OldestPendingAt = 0, 0
+	} else if stamp == n.OldestPendingStamp && queuedAt == n.OldestPendingAt {
 		fkv, ab, ok := r.kv.First(t.pending(b)).Unwrap()
 		if !ok {
 			return ab.Into[struct{}]()
@@ -740,7 +738,7 @@ func (r *consumerDecider) removePending(c *runConsumer, t *runCTenant, b consume
 		if err != nil {
 			return kvstage.Fault[struct{}](err)
 		}
-		n.OldestPendingAt = pos.QueuedAt
+		n.OldestPendingStamp, n.OldestPendingAt = pos.Stamp, pos.QueuedAt
 	}
 	r.putCStats(c, t)
 	return kvstage.Ready(struct{}{})

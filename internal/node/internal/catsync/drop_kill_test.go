@@ -8,7 +8,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -17,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -39,7 +39,8 @@ func seedTableDescriptor(t *testing.T, m *statemachine.Machine, tableID catalog.
 		t.Fatal(err)
 	}
 	entry, err := logentry.EncodeEntry(logentry.Entry{
-		LSN: 1,
+		LSN:        1,
+		LeaderTime: ids.Stamp(1),
 		Mutations: []logentry.Mutation{
 			logentry.TablePut{Key: catalog.DescriptorKey(tableID), Value: raw},
 		},
@@ -100,7 +101,7 @@ func TestDropSyncInvokesOnDroppedTablesOnBuildAbortedAndBuildAgain(t *testing.T)
 			switch attempt {
 			case 1:
 				// Simulate a racing StartJob committing at LSN 2 before this sync commits.
-				raw, err := logentry.EncodeEntry(logentry.Entry{LSN: 2})
+				raw, err := logentry.EncodeEntry(logentry.Entry{LSN: 2, LeaderTime: ids.Stamp(2)})
 				if err != nil {
 					return commitrequest.Answer{}, err
 				}
@@ -110,7 +111,7 @@ func TestDropSyncInvokesOnDroppedTablesOnBuildAbortedAndBuildAgain(t *testing.T)
 				return commitrequest.Answer{Kind: commitrequest.Aborted, LSN: 2}, nil
 			case 2:
 				// Simulate an unrelated catalog bump before target version 5.
-				raw, err := logentry.EncodeEntry(logentry.Entry{LSN: 3, CatalogVersion: 3})
+				raw, err := logentry.EncodeEntry(logentry.Entry{LSN: 3, LeaderTime: ids.Stamp(3), CatalogVersion: 3})
 				if err != nil {
 					return commitrequest.Answer{}, err
 				}
@@ -227,7 +228,7 @@ func TestDropSyncAntiStarvationEscalatesToAlone(t *testing.T) {
 			}
 			// Advance LSN with a racing 0x2a registration.
 			next := logentry.LSN(latestLSN.Add(1))
-			raw, err := logentry.EncodeEntry(logentry.Entry{LSN: next})
+			raw, err := logentry.EncodeEntry(logentry.Entry{LSN: next, LeaderTime: ids.Stamp(next)})
 			if err != nil {
 				return commitrequest.Answer{}, err
 			}
@@ -313,7 +314,7 @@ func TestDropPlanRebuildsDiffPendingFromSameView(t *testing.T) {
 	m := openCatsyncMachine(t, vfs.NewMem(), "shard")
 	seedTableDescriptor(t, m, 10)
 	dpKey := streamkey.StreamDiffPendingKey(20)
-	raw, err := logentry.EncodeEntry(logentry.Entry{LSN: 2, Mutations: []logentry.Mutation{
+	raw, err := logentry.EncodeEntry(logentry.Entry{LSN: 2, LeaderTime: ids.Stamp(2), Mutations: []logentry.Mutation{
 		logentry.TablePut{Key: dpKey, Value: streamkey.EncodeDiffPending(streamkey.DiffPending{Cursor: 42})},
 	}})
 	if err != nil {
@@ -350,7 +351,7 @@ func TestDropPlanRebuildsDiffPendingFromSameView(t *testing.T) {
 			return DropJobKillPlan{Reads: nil, Writes: nil, Mutations: nil, Finalize: nil, Committed: nil}, nil
 		},
 	})
-	post, err := s.applyDiff(t.Context(), s.byID["shard_1"], 1, 5, time.Time{}, []logentry.Mutation{
+	post, err := s.applyDiff(t.Context(), s.byID["shard_1"], 1, 5, opt.None[ids.Stamp](), []logentry.Mutation{
 		logentry.TablePut{Key: dpKey, Value: streamkey.EncodeDiffPending(streamkey.DiffPending{})},
 		logentry.TableDelete{Key: catalog.DescriptorKey(10)},
 	})
@@ -425,7 +426,7 @@ func TestDropSyncReleasesTicketAndGateBeforePartnerRelease(t *testing.T) {
 				}, nil
 			},
 		})
-		if _, err := s.RecordDelta(5, time.Time{}, []logentry.Mutation{logentry.TableDelete{Key: catalog.DescriptorKey(10)}}); err != nil {
+		if _, err := s.RecordDelta(5, opt.None[ids.Stamp](), []logentry.Mutation{logentry.TableDelete{Key: catalog.DescriptorKey(10)}}); err != nil {
 			t.Fatal(err)
 		}
 		w := testworkers.Start(1, func(int) error {
@@ -563,8 +564,8 @@ func TestAlreadySyncedReturnsViewCloseErr(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, e := range []logentry.Entry{
-			{LSN: 1, Mutations: []logentry.Mutation{logentry.StreamAppend{Stream: 1, Position: 0, Events: [][]byte{ev}}}},
-			{LSN: 2, CatalogVersion: 5, Mutations: []logentry.Mutation{logentry.StreamDelete{Stream: 1, Drop: true}}},
+			{LSN: 1, LeaderTime: ids.Stamp(1), Mutations: []logentry.Mutation{logentry.StreamAppend{Stream: 1, Position: 0, Events: [][]byte{ev}}}},
+			{LSN: 2, LeaderTime: ids.Stamp(2), CatalogVersion: 5, Mutations: []logentry.Mutation{logentry.StreamDelete{Stream: 1, Drop: true}}},
 		} {
 			raw, err := logentry.EncodeEntry(e)
 			if err != nil {
@@ -611,7 +612,7 @@ func TestAlreadySyncedReturnsViewCloseErr(t *testing.T) {
 			ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
 			OnDroppedTables: nil,
 		})
-		post, err := s.applyDiff(t.Context(), s.byID["shard_1"], 0, 5, time.Time{}, []logentry.Mutation{
+		post, err := s.applyDiff(t.Context(), s.byID["shard_1"], 0, 5, opt.None[ids.Stamp](), []logentry.Mutation{
 			logentry.TablePut{Key: dpKey, Value: streamkey.EncodeDiffPending(streamkey.DiffPending{})},
 		})
 		if post != nil {

@@ -28,7 +28,11 @@ import (
 
 func applyEntry(t *testing.T, m *statemachine.Machine, lsn logentry.LSN, muts []logentry.Mutation) {
 	t.Helper()
-	raw, err := logentry.EncodeEntry(logentry.Entry{LSN: lsn, Mutations: muts})
+	stamp := ids.Stamp(0)
+	if last, ok := m.LeaderTime().Get(); ok {
+		stamp = last.Next()
+	}
+	raw, err := logentry.EncodeEntry(logentry.Entry{LSN: lsn, LeaderTime: stamp, Mutations: muts})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -499,7 +503,11 @@ func (l *applyingLeader) Commit(_ context.Context, req commitrequest.Request) (c
 	}
 	*l.requests = append(*l.requests, req)
 	*l.lsn++
-	raw, err := logentry.EncodeEntry(logentry.Entry{LSN: *l.lsn, Mutations: req.Mutations})
+	stamp := ids.Stamp(0)
+	if last, ok := l.m.LeaderTime().Get(); ok {
+		stamp = last.Next()
+	}
+	raw, err := logentry.EncodeEntry(logentry.Entry{LSN: *l.lsn, LeaderTime: stamp, Mutations: req.Mutations})
 	if err != nil {
 		return commitrequest.Answer{}, err
 	}

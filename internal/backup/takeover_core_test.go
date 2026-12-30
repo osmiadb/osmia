@@ -44,8 +44,8 @@ func (f fakeTakeoverHost) LocalStateUpTo() time.Time {
 			maxT = lt
 		}
 		for _, e := range f.h.entries[sh] {
-			if decoded, derr := logentry.DecodeEntry(e.lsn, e.data); derr == nil && decoded.LeaderTime.After(maxT) {
-				maxT = decoded.LeaderTime
+			if decoded, derr := logentry.DecodeEntry(e.lsn, e.data); derr == nil && decoded.LeaderTime.Time().After(maxT) {
+				maxT = decoded.LeaderTime.Time()
 			}
 		}
 	}
@@ -62,8 +62,8 @@ func (f fakeTakeoverHost) PrepareCheckpoint(_ context.Context, shardID ids.Shard
 	if len(f.h.entries[shardID]) > 0 {
 		f.h.checkpoint(f.t, shardID)
 		last := f.h.entries[shardID][len(f.h.entries[shardID])-1]
-		if decoded, derr := logentry.DecodeEntry(last.lsn, last.data); derr == nil && !decoded.LeaderTime.IsZero() {
-			f.h.heldTime[shardID] = decoded.LeaderTime
+		if decoded, derr := logentry.DecodeEntry(last.lsn, last.data); derr == nil {
+			f.h.heldTime[shardID] = decoded.LeaderTime.Time()
 		}
 	}
 	return nil
@@ -148,7 +148,11 @@ func restoreIntoFakeHost(t *testing.T, store objstore.Reader, at opt.Val[time.Ti
 		}
 		h.heldFiles[sid] = files
 		h.heldLSN[sid] = m.AppliedLSN()
-		h.heldTime[sid] = m.LeaderTime()
+		if lt, ok := m.LeaderTime().Get(); ok {
+			h.heldTime[sid] = lt.Time()
+		} else {
+			h.heldTime[sid] = time.Time{}
+		}
 		// Capture KV entries for commit-based mutations on restored host if needed.
 		if err := errors.Join(snap.Close(), m.Close()); err != nil {
 			t.Fatal(err)

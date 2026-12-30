@@ -29,7 +29,7 @@ type consumerSeeker struct {
 // takesVisible reports whether c takes for t, one of its tenants, the event
 // ev that becomes visible (keyspace.ConsumerTenantStats.TakesVisible).
 func (c *runConsumer) takesVisible(t *runCTenant, ev consumerkey.ConsumerEvent) bool {
-	return c.def.IsQueue || t.stats.TakesVisible(c.meta, ev.VisibleAt, ev.Seq)
+	return c.def.IsQueue || t.stats.TakesVisible(c.meta, ev.Stamp, ev.VisibleAt, ev.Seq)
 }
 
 // seek moves the Consumer of op for its tenant to the place of op, as one
@@ -65,15 +65,20 @@ func (s *consumerSeeker) seek(op commitrequest.ConsumerSeek) kvstage.Step[struct
 		st.SeekEpoch++
 	}
 	st.SeekFloor, st.SeekFloorAt, st.SeekFloorSeq = consumerkey.SeekFloorNone, 0, 0
-	backfill := consumerkey.ConsumerSeekBackfill{At: math.MinInt64, Until: s.core.now}
+	backfill := consumerkey.ConsumerSeekBackfill{Stamp: math.MinInt64, At: math.MinInt64, Until: s.core.stamp}
 	st.SeekBackfill = opt.Some(backfill)
 	switch op.To {
 	case commitrequest.SeekEarliest:
 	case commitrequest.SeekLatest:
 		st.SeekBackfill = opt.None[consumerkey.ConsumerSeekBackfill]()
 	case commitrequest.SeekTime:
-		st.SeekFloor, st.SeekFloorAt = consumerkey.SeekFloorTime, op.TimeMicros
-		backfill.At = op.TimeMicros
+		st.SeekFloorAt = op.TimeMicros
+		if op.TimeMicros <= s.core.now {
+			st.SeekFloor = consumerkey.SeekFloorTimePast
+		} else {
+			st.SeekFloor = consumerkey.SeekFloorTime
+		}
+		backfill.Stamp = ids.Stamp(op.TimeMicros)
 		st.SeekBackfill = opt.Some(backfill)
 	case commitrequest.SeekSeq:
 		st.SeekFloor, st.SeekFloorSeq = consumerkey.SeekFloorSeq, op.Seq
@@ -110,10 +115,10 @@ func endSeekBackfill(st *consumerkey.ConsumerTenantStats) {
 }
 
 // moveSeekCursor moves the cursor of the backfill of the SEEK of st to the
-// visible_at at and the sequence number seq.
-func moveSeekCursor(st *consumerkey.ConsumerTenantStats, at ids.EpochMicros, seq ids.StreamSeq) {
+// place (stamp, at, seq).
+func moveSeekCursor(st *consumerkey.ConsumerTenantStats, stamp ids.Stamp, at ids.EpochMicros, seq ids.StreamSeq) {
 	b, _ := st.SeekBackfill.Get()
-	b.At, b.Seq = at, seq
+	b.Stamp, b.At, b.Seq = stamp, at, seq
 	st.SeekBackfill = opt.Some(b)
 }
 
@@ -202,7 +207,7 @@ func (s *consumerSeeker) seekFill(c *runConsumer, t *runCTenant, limit int) kvst
 	added := 0
 	for {
 		backfill, _ := t.stats.SeekBackfill.Get()
-		cursor, err := streamkey.StreamByVisibleAtKey(sid, t.tenant, backfill.At, backfill.Seq)
+		cursor, err := streamkey.StreamByVisibleAtKey(sid, t.tenant, backfill.Stamp, backfill.At, backfill.Seq)
 		if err != nil {
 			return kvstage.Fault[bool](err)
 		}
@@ -211,11 +216,12 @@ func (s *consumerSeeker) seekFill(c *runConsumer, t *runCTenant, limit int) kvst
 			return ab.Into[bool]()
 		}
 		type candidate struct {
-			at   ids.EpochMicros
-			seq  ids.StreamSeq
-			take bool
-			ev   consumerkey.ConsumerEvent
-			id   [16]byte
+			stamp ids.Stamp
+			at    ids.EpochMicros
+			seq   ids.StreamSeq
+			take  bool
+			ev    consumerkey.ConsumerEvent
+			id    [16]byte
 		}
 		var cands []candidate
 		end := next == nil
@@ -224,20 +230,20 @@ func (s *consumerSeeker) seekFill(c *runConsumer, t *runCTenant, limit int) kvst
 			if next != nil && bytes.Compare(e.Key, next) >= 0 {
 				break
 			}
-			_, _, at, seq, err := streamkey.DecodeStreamByVisibleAtKey(e.Key)
+			_, _, stamp, at, seq, err := streamkey.DecodeStreamByVisibleAtKey(e.Key)
 			if err != nil {
 				return kvstage.Fault[bool](err)
 			}
-			if at > backfill.Until {
+			if stamp > backfill.Until {
 				end = true
 				break
 			}
-			x := candidate{at: at, seq: seq}
+			x := candidate{stamp: stamp, at: at, seq: seq}
 			v, err := streamkey.DecodeStreamByVisibleAtValue(e.Value)
 			if err != nil {
 				return kvstage.Fault[bool](fmt.Errorf("stream %d: %w", sid, err))
 			}
-			if t.stats.SeekTakes(at, seq) {
+			if t.stats.SeekBackfillTakes(at, seq) {
 				if x.ev, err = consumerEvent(e.Key, v); err != nil {
 					return kvstage.Fault[bool](err)
 				}
@@ -246,7 +252,7 @@ func (s *consumerSeeker) seekFill(c *runConsumer, t *runCTenant, limit int) kvst
 				if err != nil {
 					return kvstage.Fault[bool](err)
 				}
-				skip, err := consumerkey.ConsumerSeekSkipKey(c.id, t.tenant, at, seq)
+				skip, err := consumerkey.ConsumerSeekSkipKey(c.id, t.tenant, stamp, at, seq)
 				if err != nil {
 					return kvstage.Fault[bool](err)
 				}
@@ -287,18 +293,18 @@ func (s *consumerSeeker) seekFill(c *runConsumer, t *runCTenant, limit int) kvst
 				}
 				added++
 			}
-			moveSeekCursor(&t.stats, x.at, x.seq)
+			moveSeekCursor(&t.stats, x.stamp, x.at, x.seq)
 		}
 		if end {
 			return kvstage.Ready(true)
 		}
 		// The keys up to the last key that the window read are done, also
 		// when the run deleted them.
-		_, _, at, seq, err := streamkey.DecodeStreamByVisibleAtKey(next[:len(next)-1])
+		_, _, stamp, at, seq, err := streamkey.DecodeStreamByVisibleAtKey(next[:len(next)-1])
 		if err != nil {
 			return kvstage.Fault[bool](err)
 		}
-		moveSeekCursor(&t.stats, at, seq)
+		moveSeekCursor(&t.stats, stamp, at, seq)
 	}
 }
 
@@ -463,6 +469,15 @@ func (s *consumerSeeker) backfill(op commitrequest.ConsumerBackfill) kvstage.Ste
 		if bytes.Compare(from, index.Start) < 0 {
 			from = index.Start
 		}
+		if c.def.Start == ConsumerStartTime {
+			startKey, err := streamkey.StreamByVisibleAtKey(c.def.Stream, tenant, ids.Stamp(c.def.StartAtMicros), math.MinInt64, 0)
+			if err != nil {
+				return kvstage.Fault[struct{}](err)
+			}
+			if bytes.Compare(from, startKey) < 0 {
+				from = startKey
+			}
+		}
 		iw := kvcache.NewWindow(keyspace.Span{Start: from, End: index.End})
 		s.core.kv.WantLoose(iw.Span(), streamWindow)
 		if _, ab, ok := s.core.kv.Load(iw).Unwrap(); !ok {
@@ -517,7 +532,7 @@ func (s *consumerSeeker) backfillEntries(c *runConsumer, sid logentry.StreamID, 
 	}
 	for _, e := range entries {
 		s.core.scanned++
-		_, _, visibleAt, _, err := streamkey.DecodeStreamByVisibleAtKey(e.Key)
+		_, _, _, visibleAt, _, err := streamkey.DecodeStreamByVisibleAtKey(e.Key)
 		if err != nil {
 			return 0, nil, kvstage.Fault[struct{}](err)
 		}
@@ -526,7 +541,7 @@ func (s *consumerSeeker) backfillEntries(c *runConsumer, sid logentry.StreamID, 
 		if err != nil {
 			return 0, nil, kvstage.Fault[struct{}](err)
 		}
-		if !c.takes(visibleAt) {
+		if !c.def.IsQueue && visibleAt < c.meta.StartVisibleAt {
 			continue
 		}
 		ev, err := consumerEvent(key, v)
@@ -553,7 +568,7 @@ func (s *consumerSeeker) backfillEntries(c *runConsumer, sid logentry.StreamID, 
 	}
 	for i, x := range cands {
 		if i == limit {
-			key, err := streamkey.StreamByVisibleAtKey(sid, tenant, x.ev.VisibleAt, x.ev.Seq)
+			key, err := streamkey.StreamByVisibleAtKey(sid, tenant, x.ev.Stamp, x.ev.VisibleAt, x.ev.Seq)
 			if err != nil {
 				return 0, nil, kvstage.Fault[struct{}](err)
 			}

@@ -84,7 +84,7 @@ func TestPauseAndResumeChangeTheStateOnce(t *testing.T) {
 		if res := control(t, l, pause); res != (ControlResult{Changed: true}) {
 			t.Errorf("%s = %+v, want a change", pause, res)
 		}
-		at := timestampAt(t, base)
+		at := timestampAt(t, lastEntry(t, e).LeaderTime.Time())
 		if state, pausedAt := pauseStateOf(t, l, o.view, o.name); state != "PAUSED" || !types.Equal(pausedAt, at) {
 			t.Errorf("after %s the state is %s at %v, want PAUSED at %v", pause, state, pausedAt, at)
 		}
@@ -107,7 +107,7 @@ func TestPauseAndResumeChangeTheStateOnce(t *testing.T) {
 		}
 		c.now = base.Add(2 * time.Hour)
 		control(t, l, pause)
-		later := timestampAt(t, c.now)
+		later := timestampAt(t, lastEntry(t, e).LeaderTime.Time())
 		if state, pausedAt := pauseStateOf(t, l, o.view, o.name); state != "PAUSED" || !types.Equal(pausedAt, later) {
 			t.Errorf("after a PAUSE that follows RESUME the state is %s at %v, want PAUSED at %v", state, pausedAt, later)
 		}

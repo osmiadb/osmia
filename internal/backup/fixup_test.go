@@ -205,7 +205,7 @@ func stageFourShardDB(t *testing.T, oldID ids.DatabaseID, tBase time.Time, bySha
 		}
 		muts = append(muts, byShard[sid]...)
 		if len(muts) > 0 {
-			enc, err := logentry.EncodeEntry(logentry.Entry{LSN: 1, LeaderTime: tBase, CatalogVersion: catVer, Mutations: muts})
+			enc, err := logentry.EncodeEntry(logentry.Entry{LSN: 1, LeaderTime: ids.StampOf(tBase), CatalogVersion: catVer, Mutations: muts})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -890,9 +890,13 @@ func TestApplyPreStartFixupBatchSizeAt1000ActiveJobs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	stamp := ids.Stamp(0)
+	if last, ok := m1.LeaderTime().Get(); ok {
+		stamp = last.Next()
+	}
 	encodedEntry, err := logentry.EncodeEntry(logentry.Entry{
 		LSN:            m1.AppliedLSN() + 1,
-		LeaderTime:     m1.LeaderTime(),
+		LeaderTime:     stamp,
 		CatalogVersion: m1.CatalogVersion(),
 		Mutations:      muts,
 	})
@@ -982,5 +986,64 @@ func TestApplyPreStartFixupRejectsZeroDatabaseHistory(t *testing.T) {
 	allShards := []ids.ShardID{shardmap.MetaID, shardmap.GlobalID}
 	if _, err := ApplyPreStartFixup(mem, "/stage", allShards, ids.DatabaseHistory{}, FixupRestore{}, clock.Real{}); err == nil || !strings.Contains(err.Error(), "invalid database history") {
 		t.Fatalf("err = %v, want invalid database history", err)
+	}
+}
+
+// Each fixup entry written during restore and clone takes a stamp strictly
+// after the shard's previous entry stamp, even when the clock stands still.
+func TestApplyPreStartFixupAdvancesStampStrictly(t *testing.T) {
+	oldID, _ := ids.ParseDatabaseID("019512ef-0000-7000-8000-000000000511")
+	newID, _ := ids.ParseDatabaseID("019512ef-0000-7000-8000-000000000512")
+	tBase := time.Date(2026, 3, 2, 12, 0, 0, 0, time.UTC)
+	fixed := fixupFixedClock{now: tBase}
+	pausedAt := ids.EpochMicrosOf(tBase)
+	const tblLive = ids.ObjectID(10)
+	gRun, rawGRun := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000002101", jobfmt.DMLGlobal{LeaseEpoch: 2}, jobfmt.DMLUpdate{}, tblLive, jobfmt.StatusRunning{}, 1, 100, 0)
+	baseByShard := map[ids.ShardID][]logentry.Mutation{
+		shardmap.MetaID: {
+			logentry.TablePut{Key: keyspace.DescriptorKey(tblLive), Value: encodeTestTableWithReservation(t, tblLive, nil, opt.None[catalog.DMLSlotReservation]())},
+		},
+		shardmap.GlobalID: {
+			logentry.TablePut{Key: mustKey(t, func() ([]byte, error) { return keyspace.ActiveDmlJobKey(keyspace.NoTenant(), gRun.ID) }), Value: rawGRun},
+		},
+	}
+	modes := []struct {
+		name string
+		mode FixupMode
+	}{
+		{"restore", FixupRestore{}},
+		{"clone", FixupClone{PausedAt: pausedAt}},
+		{"restore_quiesced", FixupRestoreQuiesced{PausedAt: pausedAt}},
+	}
+	for _, tc := range modes {
+		t.Run(tc.name, func(t *testing.T) {
+			mem, allShards := stageFourShardDB(t, oldID, tBase, baseByShard)
+			seeds, err := ApplyPreStartFixup(mem, "/stage", allShards, testHistoryFromDBID(t, newID, 1), tc.mode, fixed)
+			if err != nil {
+				t.Fatalf("ApplyPreStartFixup: %v", err)
+			}
+			ex := background.New(background.Options{Clock: fixed, Stepped: true})
+			defer func() { _ = ex.Close() }()
+			baseStamp := ids.StampOf(tBase)
+			for _, seed := range seeds {
+				if seed.ShardID != shardmap.MetaID && seed.ShardID != shardmap.GlobalID {
+					continue
+				}
+				m, err := statemachine.Open(mem, filepath.Join("/stage/shards", string(seed.ShardID)), statemachine.Options{
+					CatalogOnly: seed.ShardID == shardmap.MetaID,
+					Tables:      kv.Options{Clock: fixed, Executor: ex},
+				})
+				if err != nil {
+					t.Fatalf("open shard %s: %v", seed.ShardID, err)
+				}
+				got, ok := m.LeaderTime().Get()
+				if err := m.Close(); err != nil {
+					t.Fatalf("close shard %s: %v", seed.ShardID, err)
+				}
+				if !ok || got <= baseStamp {
+					t.Fatalf("shard %s post-fixup LeaderTime = (%d, %v), want > %d", seed.ShardID, got, ok, baseStamp)
+				}
+			}
+		})
 	}
 }

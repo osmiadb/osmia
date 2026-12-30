@@ -11,6 +11,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 )
@@ -77,7 +78,11 @@ func TestTheBytesOfADeletedRowLeaveTheCommitLogWithinAnHour(t *testing.T) {
 				writes := 0
 				write := func(muts ...logentry.Mutation) {
 					writes++
-					data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: vc.Now(), Mutations: muts})
+					stamp := ids.StampOf(vc.Now())
+					if last, ok := n.global.machine.LeaderTime().Get(); ok && stamp <= last {
+						stamp = last.Next()
+					}
+					data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: stamp, Mutations: muts})
 					if err != nil {
 						t.Fatal(err)
 					}

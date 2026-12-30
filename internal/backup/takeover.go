@@ -1159,8 +1159,10 @@ func uploadTakeoverShardBase(
 		})
 	}
 	lsn := held.LSN()
-	cutTime := held.LeaderTime().UTC()
-	if lsn == 0 || cutTime.IsZero() {
+	var cutTime time.Time
+	if s, ok := held.LeaderTime().Get(); ok && lsn != 0 {
+		cutTime = s.Time()
+	} else {
 		cutTime = now
 	}
 	manifestPayload, err := backupfmt.EncodeBaseManifest(backupfmt.BaseManifest{

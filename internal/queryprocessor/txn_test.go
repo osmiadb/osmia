@@ -487,7 +487,7 @@ func checkRows(t *testing.T, what string, res exec.Result, want [][]types.Value)
 // only Get and Scan record a read.
 func TestAScanReadsTheWritesOfTheTransactionInTheOrderOfTheKeys(t *testing.T) {
 	e := newEnv(t, true)
-	data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: t0, Mutations: []logentry.Mutation{
+	data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: ids.StampOf(t0), Mutations: []logentry.Mutation{
 		logentry.TablePut{Key: []byte("b"), Value: []byte("b0")},
 		logentry.TablePut{Key: []byte("d"), Value: []byte("d0")},
 		logentry.TablePut{Key: []byte("f"), Value: []byte("f0")},
@@ -622,7 +622,7 @@ func sortedMutations(mutations []logentry.Mutation) []logentry.Mutation {
 // Machine that has not applied the committed entry.
 func TestStartRefusesAStateBehindTheCommittedEntries(t *testing.T) {
 	e := newEnv(t, false)
-	data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: t0})
+	data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: ids.StampOf(t0)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -638,7 +638,8 @@ func TestStartRefusesAStateBehindTheCommittedEntries(t *testing.T) {
 func TestTheLeaderTimeDoesNotGoBackFromTheLastEntry(t *testing.T) {
 	e := newEnv(t, true)
 	last := t0.Add(time.Hour)
-	data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: last})
+	lastStamp := ids.StampOf(last)
+	data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: lastStamp})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -648,14 +649,16 @@ func TestTheLeaderTimeDoesNotGoBackFromTheLastEntry(t *testing.T) {
 	}
 	l := e.start(t, &fixedClock{t0})
 	batch(t, l, step(createT))
+	prev := lastStamp
 	for i, data := range e.log.entries[1:] {
 		got, err := logentry.DecodeEntry(ticket.LSN()+logentry.LSN(i)+1, data)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !got.LeaderTime.Equal(last) {
-			t.Errorf("the entry at LSN %d has the leader time %v, want %v", got.LSN, got.LeaderTime, last)
+		if got.LeaderTime != prev.Next() {
+			t.Errorf("the entry at LSN %d has the stamp %v, want %v", got.LSN, got.LeaderTime, prev.Next())
 		}
+		prev = got.LeaderTime
 	}
 	if err := e.run.WaitApplied(t.Context(), e.log.CommittedLSN()); err != nil {
 		t.Errorf("the state machine did not apply the entries of the leader: %v", err)

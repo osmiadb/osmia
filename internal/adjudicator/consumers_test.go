@@ -314,7 +314,7 @@ type tenantState struct {
 	held       map[uint64]uint64
 	outHeld    map[uint64]uint64
 	redrivePos map[uint64]bool
-	skips      map[[2]int64]bool
+	skips      map[[3]int64]bool
 }
 
 func (s *consumerState) tenant(part []byte) *tenantState {
@@ -327,7 +327,7 @@ func (s *consumerState) tenant(part []byte) *tenantState {
 			unsettled: [2]map[uint64]consumerkey.ConsumerUnsettled{{}, {}},
 			byOrd:     [2]map[string][16]byte{{}, {}},
 			dlq:       map[[16]byte]consumerkey.ConsumerDeadLetter{}, dlqByID: map[[16]byte]int64{}, dlqAt: map[[16]byte]int64{}, dlqByOrd: map[string]bool{},
-			held: map[uint64]uint64{}, outHeld: map[uint64]uint64{}, redrivePos: map[uint64]bool{}, skips: map[[2]int64]bool{},
+			held: map[uint64]uint64{}, outHeld: map[uint64]uint64{}, redrivePos: map[uint64]bool{}, skips: map[[3]int64]bool{},
 		}
 		s.tenants[string(part)] = t
 	}
@@ -430,9 +430,9 @@ func (e *consumerEnv) readConsumer(t *testing.T, c Consumer) *consumerState {
 			must(derr)
 			st.tenant(part).redrivePos[uint64(pos)] = true
 		case 0x29:
-			_, _, at, seq, derr := consumerkey.DecodeConsumerSeekSkipKey(key)
+			_, _, stamp, at, seq, derr := consumerkey.DecodeConsumerSeekSkipKey(key)
 			must(derr)
-			st.tenant(part).skips[[2]int64{int64(at), int64(seq)}] = true
+			st.tenant(part).skips[[3]int64{int64(stamp), int64(at), int64(seq)}] = true
 		case 0x2A:
 			_, _, at, id, derr := consumerkey.DecodeConsumerDLQKey(key)
 			must(derr)
@@ -539,14 +539,15 @@ func (e *consumerEnv) checkConsumer(t *testing.T, c Consumer) *consumerState {
 				redriveWant[uint64(ev.Pos)] = true
 				bytesRedriven += uint64(ev.Size)
 			}
-			if place.QueuedAt > stats.LastQueuedAt || (place.QueuedAt == stats.LastQueuedAt && place.EnqueueSeq >= stats.NextEnqueueSeq) {
-				t.Fatalf("consumer %d: an event has the place %+v, at or after the next place %d, %d: %+v %v", c.ID, place, stats.LastQueuedAt, stats.NextEnqueueSeq, ts.stats, ts.hasStats)
+			if place.Stamp > stats.LastQueuedStamp || (place.Stamp == stats.LastQueuedStamp && place.EnqueueSeq >= stats.NextEnqueueSeq) {
+				t.Fatalf("consumer %d: an event has the place %+v, at or after the next place %d, %d: %+v %v", c.ID, place, stats.LastQueuedStamp, stats.NextEnqueueSeq, ts.stats, ts.hasStats)
 			}
 		}
 		for id, p := range ts.pending {
 			b, pos := ts.bandOf[id], ts.places[id]
 			n := &counts[b]
-			if n.PendingCount == 0 || pos.QueuedAt < n.OldestPendingAt {
+			if n.PendingCount == 0 || pos.Stamp < n.OldestPendingStamp || (pos.Stamp == n.OldestPendingStamp && pos.QueuedAt < n.OldestPendingAt) {
+				n.OldestPendingStamp = pos.Stamp
 				n.OldestPendingAt = pos.QueuedAt
 			}
 			n.PendingCount++
@@ -826,7 +827,7 @@ func TestTheDeliveriesKeepTheRulesOfTheStateOfAConsumer(t *testing.T) {
 							m.stale = append(m.stale, old)
 						}
 						m.state[id], m.count[id], m.receipt[id] = "delivering", d.DeliverCount, d
-						m.due[id] = int64(ids.DurationMicros(e.clk.now.UnixMicro()) + d.AckWaitMicros)
+						m.due[id] = int64(ids.DurationMicros(e.a.Stamp().Time().UnixMicro()) + d.AckWaitMicros)
 					}
 				case r < 8:
 					var idList [][16]byte
@@ -858,7 +859,7 @@ func TestTheDeliveriesKeepTheRulesOfTheStateOfAConsumer(t *testing.T) {
 						m.stale = append(m.stale, d)
 						delete(m.receipt, id)
 					} else {
-						m.due[id] = int64(ids.DurationMicros(e.clk.now.UnixMicro()) + c.AckWaitMicros)
+						m.due[id] = int64(ids.DurationMicros(e.a.Stamp().Time().UnixMicro()) + c.AckWaitMicros)
 					}
 				default:
 					e.clk.add(time.Duration(rnd.IntN(8)) * time.Second)
@@ -1130,14 +1131,16 @@ func TestTheLimitsOfTheDLQDeleteItsOldestEvents(t *testing.T) {
 	var ds []commitrequest.Delivery
 	var termed []time.Time
 	for range 2 {
-		termed = append(termed, e.clk.Now())
 		got := e.deliver(t, c, 2)
 		if len(got) != 2 {
 			t.Fatalf("got %d deliveries, want 2", len(got))
 		}
-		for _, d := range got {
+		for i, d := range got {
 			if err := e.settle(t, c, d, commitrequest.SettleTerm, 0, false); err != nil {
 				t.Fatal(err)
+			}
+			if i == 0 {
+				termed = append(termed, e.a.Stamp().Time())
 			}
 		}
 		ds = append(ds, got...)
@@ -1200,7 +1203,7 @@ func TestTheBackfillOfALimitsConsumerAddsEachEventOnce(t *testing.T) {
 		t.Fatalf("the first step of the backfill = %+v, %v, want more", ans, err)
 	}
 	// A new leader on the same state runs the backfill from the start.
-	e.a = Start(Config{Journal: e.j, Clock: e.clk, ReadChunk: e.cs.read, ReadState: e.cs.readState, Floor: e.j.last, CatalogVersion: e.set.catalog, LeaderTime: e.clk.now,
+	e.a = Start(Config{Journal: e.j, Clock: e.clk, ReadChunk: e.cs.read, ReadState: e.cs.readState, Floor: e.j.last, CatalogVersion: e.set.catalog, LeaderTime: opt.Some(ids.StampOf(e.clk.now)),
 		Consumers:     consumersOf(func(context.Context, logentry.LSN) (ConsumerSet, error) { return e.set, nil }),
 		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(e.clk.Now()) }})
 	e.mustCommit(t, e.event(1, "t1", ""))
@@ -1577,6 +1580,7 @@ type refEvent struct {
 	hasTenant   bool
 	orderingKey string
 	hasKey      bool
+	stamp       ids.Stamp
 	visibleAt   int64
 	seq         ids.StreamSeq
 	status      refEventStatus
@@ -1630,7 +1634,7 @@ func (m *schedRefModel) addEmit(t *testing.T, consumerID uint64, now int64, op c
 		tn = keyspace.ForTenant(testTenantType, op.Event.Tenant)
 	}
 	visAt := em.VisibleAt.UnixMicro()
-	pkey, err := consumerkey.ConsumerPendingKey(ids.ObjectID(consumerID), tn, consumerkey.BandInStream, consumerkey.ConsumerQueuePos{QueuedAt: ids.EpochMicros(visAt), EnqueueSeq: consumerkey.EnqueueSeq(em.Seq)}, op.Event.EventID)
+	pkey, err := consumerkey.ConsumerPendingKey(ids.ObjectID(consumerID), tn, consumerkey.BandInStream, consumerkey.ConsumerQueuePos{Stamp: ids.Stamp(visAt), QueuedAt: ids.EpochMicros(visAt), EnqueueSeq: consumerkey.EnqueueSeq(em.Seq)}, op.Event.EventID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1645,6 +1649,7 @@ func (m *schedRefModel) addEmit(t *testing.T, consumerID uint64, now int64, op c
 		hasTenant:   op.Event.HasTenant,
 		orderingKey: op.Event.OrderingKey.Raw(),
 		hasKey:      op.Event.HasOrderingKey,
+		stamp:       ids.Stamp(visAt),
 		visibleAt:   visAt,
 		seq:         em.Seq,
 		status:      status,
@@ -1659,6 +1664,37 @@ func (m *schedRefModel) promoteAt(now int64) {
 		if ev.status == refScheduled && ev.visibleAt <= now {
 			ev.status = refPending
 			m.reached["promotion"]++
+		}
+	}
+}
+
+// syncPromoted updates ev.pendingKey for events whose StreamByVisibleAtKey was
+// written by entries after fromLSN so promoted events carry their promotion
+// entry's stamp rather than their visible_at.
+func (m *schedRefModel) syncPromoted(t *testing.T, e *consumerEnv, c Consumer, fromLSN logentry.LSN) {
+	t.Helper()
+	for lsn := fromLSN + 1; lsn <= e.j.last; lsn++ {
+		entry := e.j.entry(t, lsn)
+		for _, mu := range entry.Mutations {
+			p, ok := mu.(logentry.TablePut)
+			if !ok {
+				continue
+			}
+			_, tn, stamp, visAt, seq, err := streamkey.DecodeStreamByVisibleAtKey(p.Key)
+			if err != nil {
+				continue
+			}
+			for _, ev := range m.events {
+				if ev.seq == seq {
+					pkey, perr := consumerkey.ConsumerPendingKey(c.ID, tn, consumerkey.BandInStream, consumerkey.ConsumerQueuePos{Stamp: stamp, QueuedAt: visAt, EnqueueSeq: consumerkey.EnqueueSeq(seq)}, ev.id)
+					if perr != nil {
+						t.Fatal(perr)
+					}
+					ev.stamp = stamp
+					ev.pendingKey = pkey
+					break
+				}
+			}
 		}
 	}
 }
@@ -1728,14 +1764,14 @@ func (m *schedRefModel) hasExpiredDelivering(now int64) bool {
 // those that passed their deadline and are not in stillExpired. Each moves
 // to the DLQ at max_deliver, and else waits for a redelivery after the
 // backoff of its deliveries, which the state gives with its jitter.
-func (m *schedRefModel) expireAt(t *testing.T, e *consumerEnv, c Consumer, now int64, stillExpired []*timer) {
+func (m *schedRefModel) expireAt(t *testing.T, e *consumerEnv, c Consumer, monoNow, stampNow int64, stillExpired []*timer) {
 	t.Helper()
 	rem := map[[16]byte]bool{}
 	for _, x := range stillExpired {
 		rem[x.id] = true
 	}
 	for _, ev := range m.events {
-		if ev.status != refDelivering || ev.dueAt > now || rem[ev.id] {
+		if ev.status != refDelivering || ev.dueAt > monoNow || rem[ev.id] {
 			continue
 		}
 		if ev.deliveries >= c.MaxDeliver {
@@ -1745,7 +1781,7 @@ func (m *schedRefModel) expireAt(t *testing.T, e *consumerEnv, c Consumer, now i
 		}
 		ev.status = refRetry
 		m.reached["expiry to a redelivery"]++
-		ev.dueAt = m.readDue(t, e, c, ev, now)
+		ev.dueAt = m.readDue(t, e, c, ev, stampNow)
 	}
 }
 
@@ -1848,6 +1884,9 @@ func (m *schedRefModel) snapshot(t *testing.T, step int, c Consumer, now int64) 
 }
 
 func refVisibleBefore(a, b *refEvent) bool {
+	if a.stamp != b.stamp {
+		return a.stamp < b.stamp
+	}
 	if a.visibleAt != b.visibleAt {
 		return a.visibleAt < b.visibleAt
 	}
@@ -1859,21 +1898,21 @@ func refVisibleBefore(a, b *refEvent) bool {
 
 // verifyAndApplyDeliveries checks the deliveries ds of one decision at now
 // against the model, in their order, and applies each to the model.
-func (m *schedRefModel) verifyAndApplyDeliveries(t *testing.T, step int, c Consumer, now int64, ds []commitrequest.Delivery) {
+func (m *schedRefModel) verifyAndApplyDeliveries(t *testing.T, step int, c Consumer, monoNow, stampNow int64, ds []commitrequest.Delivery) {
 	t.Helper()
 	if len(ds) == 0 {
 		return
 	}
-	picks := m.pruneWaiting(t, step, c, now)
+	picks := m.pruneWaiting(t, step, c, stampNow)
 	for _, d := range ds {
-		picks = m.verifyAndApplyDelivery(t, step, c, now, d, picks)
+		picks = m.verifyAndApplyDelivery(t, step, c, monoNow, stampNow, d, picks)
 	}
 }
 
-// verifyAndApplyDelivery checks the delivery d at now against picks, the
-// snapshot of the model after pruneWaiting at now, applies d to the model,
-// and returns the snapshot after it.
-func (m *schedRefModel) verifyAndApplyDelivery(t *testing.T, step int, c Consumer, now int64, d commitrequest.Delivery, picks map[string]*refEvent) map[string]*refEvent {
+// verifyAndApplyDelivery checks the delivery d at stampNow against picks, the
+// snapshot of the model after pruneWaiting at stampNow, applies d to the
+// model, and returns the snapshot after it.
+func (m *schedRefModel) verifyAndApplyDelivery(t *testing.T, step int, c Consumer, monoNow, stampNow int64, d commitrequest.Delivery, picks map[string]*refEvent) map[string]*refEvent {
 	t.Helper()
 	u := tenantID(d.Tenant)
 	want := picks[u]
@@ -1908,19 +1947,19 @@ func (m *schedRefModel) verifyAndApplyDelivery(t *testing.T, step int, c Consume
 	m.lastDelivery[u] = refDelivery{check: m.checks, n: m.deliveries}
 	want.status = refDelivering
 	want.deliveries = d.DeliverCount
-	want.dueAt = int64(ids.DurationMicros(now) + d.AckWaitMicros)
+	want.dueAt = int64(ids.DurationMicros(monoNow) + d.AckWaitMicros)
 	want.receipt = d
-	return m.pruneWaiting(t, step, c, now)
+	return m.pruneWaiting(t, step, c, stampNow)
 }
 
 // verifyNoDeliverableNow checks invariant (I1) when a decision answers More=false.
-func (m *schedRefModel) verifyNoDeliverableNow(t *testing.T, step int, c Consumer, now int64) {
+func (m *schedRefModel) verifyNoDeliverableNow(t *testing.T, step int, c Consumer, monoNow, stampNow int64) {
 	t.Helper()
-	if m.hasExpiredDelivering(now) {
-		t.Fatalf("step %d: decision answered More=false while an in-flight delivery had expired at %d", step, now)
+	if m.hasExpiredDelivering(monoNow) {
+		t.Fatalf("step %d: decision answered More=false while an in-flight delivery had expired at %d", step, monoNow)
 	}
 	m.reached["decision with no more to deliver"]++
-	picks, _ := m.snapshot(t, step, c, now)
+	picks, _ := m.snapshot(t, step, c, stampNow)
 	if len(picks) > 0 {
 		tn := slices.Sorted(maps.Keys(picks))[0]
 		ev := picks[tn]
@@ -1936,7 +1975,7 @@ func (m *schedRefModel) verifyScanCursors(t *testing.T, step int, e *consumerEnv
 	if s == nil {
 		return
 	}
-	now := e.clk.now.UnixMicro()
+	now := e.a.clock.peekNow().Time().UnixMicro()
 	_, locks := m.snapshot(t, step, c, now)
 	checkCursor := func(tn keyspace.Tenant, skip []byte) {
 		if len(skip) == 0 {
@@ -2004,9 +2043,9 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]i
 	m := newSchedRefModel(shardCap, c.MaxInflight)
 
 	commitEmits := func(emits []commitrequest.StreamEmit) {
-		now := e.clk.now.UnixMicro()
-		m.promoteAt(now)
+		m.promoteAt(e.a.clock.PeekNext(opt.None[ids.Stamp]()).Time().UnixMicro())
 		for len(emits) > 0 {
+			before := e.j.last
 			n := min(len(emits), 500)
 			ops := make([]commitrequest.StreamOp, n)
 			for i := range n {
@@ -2014,8 +2053,9 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]i
 			}
 			ans := e.mustCommit(t, ops...)
 			for i := range n {
-				m.addEmit(t, uint64(c.ID), now, emits[i], ans.Emits[i])
+				m.addEmit(t, uint64(c.ID), ans.CommitStamp.Time().UnixMicro(), emits[i], ans.Emits[i])
 			}
+			m.syncPromoted(t, e, c, before)
 			emits = emits[n:]
 		}
 	}
@@ -2049,15 +2089,22 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]i
 
 	stepDeliver := func(step, limit, maxDecisions int) {
 		for range maxDecisions {
-			now := e.clk.now.UnixMicro()
-			m.promoteAt(now)
 			cur := e.a.streams.cons.scheds[c.ID]
 			wasLoaded := cur != nil && cur.loaded
-			hadExpired := wasLoaded && m.hasExpiredDelivering(now)
+			before := e.j.last
+			peek := e.a.clock.PeekNext(opt.None[ids.Stamp]()).Time().UnixMicro()
 			ans, err := e.commitOps(t, commitrequest.ConsumerDeliver{Stream: c.Stream, Consumer: c.ID, Max: limit})
 			if err != nil || ans.Kind != Committed {
 				t.Fatalf("step %d: ConsumerDeliver = %+v, %v", step, ans, err)
 			}
+			commitNow := peek
+			if ans.LSN != 0 {
+				commitNow = ans.CommitStamp.Time().UnixMicro()
+			}
+			m.promoteAt(commitNow)
+			m.syncPromoted(t, e, c, before)
+			monoNow := e.clk.now.UnixMicro()
+			hadExpired := wasLoaded && m.hasExpiredDelivering(monoNow)
 			switch {
 			case !wasLoaded:
 				m.reached["loader step"]++
@@ -2069,11 +2116,11 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]i
 				if len(ans.Deliveries) != 0 || !ans.More {
 					t.Fatalf("step %d: expiry step = %+v, want 0 deliveries and More=true", step, ans)
 				}
-				m.expireAt(t, e, c, now, e.a.streams.cons.scheds[c.ID].expired)
+				m.expireAt(t, e, c, monoNow, commitNow, e.a.streams.cons.scheds[c.ID].expired)
 			default:
-				m.verifyAndApplyDeliveries(t, step, c, now, ans.Deliveries)
+				m.verifyAndApplyDeliveries(t, step, c, monoNow, commitNow, ans.Deliveries)
 				if !ans.More {
-					m.verifyNoDeliverableNow(t, step, c, now)
+					m.verifyNoDeliverableNow(t, step, c, monoNow, commitNow)
 					return
 				}
 			}
@@ -2083,15 +2130,22 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]i
 
 	oneDeliverSteps := func(step, limit, count int) {
 		for range count {
-			now := e.clk.now.UnixMicro()
-			m.promoteAt(now)
 			cur := e.a.streams.cons.scheds[c.ID]
 			wasLoaded := cur != nil && cur.loaded
-			hadExpired := wasLoaded && m.hasExpiredDelivering(now)
+			before := e.j.last
+			peek := e.a.clock.PeekNext(opt.None[ids.Stamp]()).Time().UnixMicro()
 			ans, err := e.commitOps(t, commitrequest.ConsumerDeliver{Stream: c.Stream, Consumer: c.ID, Max: limit})
 			if err != nil || ans.Kind != Committed {
 				t.Fatalf("step %d: ConsumerDeliver = %+v, %v", step, ans, err)
 			}
+			commitNow := peek
+			if ans.LSN != 0 {
+				commitNow = ans.CommitStamp.Time().UnixMicro()
+			}
+			m.promoteAt(commitNow)
+			m.syncPromoted(t, e, c, before)
+			monoNow := e.clk.now.UnixMicro()
+			hadExpired := wasLoaded && m.hasExpiredDelivering(monoNow)
 			switch {
 			case !wasLoaded:
 				m.reached["loader step"]++
@@ -2103,11 +2157,11 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]i
 				if len(ans.Deliveries) != 0 || !ans.More {
 					t.Fatalf("step %d: expiry step = %+v", step, ans)
 				}
-				m.expireAt(t, e, c, now, e.a.streams.cons.scheds[c.ID].expired)
+				m.expireAt(t, e, c, monoNow, commitNow, e.a.streams.cons.scheds[c.ID].expired)
 			default:
-				m.verifyAndApplyDeliveries(t, step, c, now, ans.Deliveries)
+				m.verifyAndApplyDeliveries(t, step, c, monoNow, commitNow, ans.Deliveries)
 				if !ans.More {
-					m.verifyNoDeliverableNow(t, step, c, now)
+					m.verifyNoDeliverableNow(t, step, c, monoNow, commitNow)
 					return
 				}
 			}
@@ -2171,10 +2225,12 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]i
 					action = commitrequest.SettleNak
 				}
 			}
+			before := e.j.last
 			err := e.settle(t, c, ev.receipt, action, delay, hasDelay)
 			if err != nil {
 				t.Fatalf("step %d: settle of INFLIGHT delivery %x = %v", step, ev.id, err)
 			}
+			m.syncPromoted(t, e, c, before)
 			if ev.dueAt <= now {
 				m.reached["settlement of an expired delivery"]++
 			}
@@ -2190,28 +2246,32 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]i
 				m.reached["NAK at max_deliver"]++
 			case action == commitrequest.SettleNak && hasDelay:
 				ev.status = refRetry
-				ev.dueAt = now + delay.Microseconds()
+				ev.dueAt = e.a.Stamp().Time().UnixMicro() + delay.Microseconds()
 				m.reached[map[bool]string{true: "NAK with no delay", false: "NAK with a delay"}[delay == 0]]++
 			case action == commitrequest.SettleNak:
 				ev.status = refRetry
 				m.reached["NAK with backoff"]++
-				ev.dueAt = m.readDue(t, e, c, ev, now)
+				ev.dueAt = m.readDue(t, e, c, ev, e.a.Stamp().Time().UnixMicro())
 			}
 		case r == 11 || r == 12:
 			e.clk.add(time.Duration(500*(1+rnd.IntN(7))) * time.Millisecond)
 			if rnd.IntN(2) == 0 {
-				now := e.clk.now.UnixMicro()
-				m.promoteAt(now)
+				before := e.j.last
 				e.run(t, commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: c.ID})
-				m.expireAt(t, e, c, now, nil)
+				commitNow := e.a.clock.peekNow().Time().UnixMicro()
+				m.promoteAt(commitNow)
+				m.syncPromoted(t, e, c, before)
+				m.expireAt(t, e, c, e.clk.now.UnixMicro(), commitNow, nil)
 				m.reached["ConsumerExpire"]++
 			}
 			m.reached["clock advance"]++
 		case r == 13:
 			tn := hot[rnd.IntN(len(hot))]
-			now := e.clk.now.UnixMicro()
+			now := e.a.clock.PeekNext(opt.None[ids.Stamp]()).Time().UnixMicro()
 			m.promoteAt(now)
+			before := e.j.last
 			e.mustCommit(t, commitrequest.StreamTruncate{Stream: 1, Tenant: tenantOfParts(tn != "", testTenantType, tn)})
+			m.syncPromoted(t, e, c, before)
 			m.truncateTenant(tn)
 			m.reached["TRUNCATE"]++
 			ten := tenantOf(tn != "", testTenantType, tn)
@@ -2229,16 +2289,18 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]i
 			e.alter(t, c)
 			m.reached["ALTER of max_delivering_per_tenant"]++
 		}
-		m.pruneWaiting(t, step, c, e.clk.now.UnixMicro())
+		m.pruneWaiting(t, step, c, e.a.clock.peekNow().Time().UnixMicro())
 		checkSchedulerBudget(t, &e.a.streams.cons)
 		m.verifyScanCursors(t, step, e, c)
 		if step == cfg.steps/2 {
 			for _, ev := range m.events {
-				if ev.status == refDelivering && ev.dueAt <= e.clk.now.UnixMicro() {
-					now := e.clk.now.UnixMicro()
-					m.promoteAt(now)
+				if ev.status == refDelivering && ev.dueAt <= e.a.clock.peekNow().Time().UnixMicro() {
+					before := e.j.last
 					e.run(t, commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: c.ID})
-					m.expireAt(t, e, c, now, nil)
+					commitNow := e.a.clock.peekNow().Time().UnixMicro()
+					m.promoteAt(commitNow)
+					m.syncPromoted(t, e, c, before)
+					m.expireAt(t, e, c, e.clk.now.UnixMicro(), commitNow, nil)
 					break
 				}
 			}
@@ -2252,7 +2314,7 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]i
 	now := e.clk.now.UnixMicro()
 	m.promoteAt(now)
 	e.run(t, commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: c.ID})
-	m.expireAt(t, e, c, now, nil)
+	m.expireAt(t, e, c, now, e.a.clock.peekNow().Time().UnixMicro(), nil)
 	stepDeliver(cfg.steps, commitrequest.MaxDeliveredEvents, 400)
 	cCheck := c
 	cCheck.MaxInflightPerTenant, cCheck.MaxInflight = m.maxTenantCapSeen, m.maxTenantCapSeen
@@ -2725,7 +2787,7 @@ func TestAnExtensionPastTheEndOfTimestampFails(t *testing.T) {
 		return e.checkConsumer(t, c).tenants[string(part)].inflight[r.EventID]
 	}
 	before := inflight()
-	edge := ids.DurationMicros(t0.UnixMicro()) + c.AckWaitMicros
+	edge := ids.DurationMicros(e.a.Stamp().Next().Time().UnixMicro()) + c.AckWaitMicros
 	if err := extend(int64(edge - 1)); !hasReason(err, reasons.ValueOutOfRange) {
 		t.Fatalf("an extension past the end of TIMESTAMP = %v, want VALUE_OUT_OF_RANGE", err)
 	}
@@ -3056,7 +3118,7 @@ func (e *consumerEnv) neededPositions(t *testing.T, stream logentry.StreamID, cs
 		if !group.Contains([]byte(k)) {
 			continue
 		}
-		if _, _, _, _, err := streamkey.DecodeStreamByVisibleAtKey([]byte(k)); err != nil {
+		if _, _, _, _, _, err := streamkey.DecodeStreamByVisibleAtKey([]byte(k)); err != nil {
 			continue
 		}
 		ev, err := streamkey.DecodeStreamByVisibleAtValue(v)
@@ -3409,7 +3471,7 @@ func TestANewLeaderGoesOnWithTheBackfillOfASeek(t *testing.T) {
 	if st := e.checkConsumer(t, c); len(st.tenants[string(part)].skips) != 2 {
 		t.Fatalf("the REDRIVE and the deletion ahead of the backfill left %d keys of the events that it skips, want 2", len(st.tenants[string(part)].skips))
 	}
-	e.a = Start(Config{Journal: e.j, Clock: e.clk, ReadChunk: e.cs.read, ReadState: e.cs.readState, Floor: e.j.last, CatalogVersion: e.set.catalog, LeaderTime: e.clk.now,
+	e.a = Start(Config{Journal: e.j, Clock: e.clk, ReadChunk: e.cs.read, ReadState: e.cs.readState, Floor: e.j.last, CatalogVersion: e.set.catalog, LeaderTime: opt.Some(ids.StampOf(e.clk.now)),
 		Consumers:     consumersOf(func(context.Context, logentry.LSN) (ConsumerSet, error) { return e.set, nil }),
 		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(e.clk.Now()) }})
 	e.backfillAll(t, c)

@@ -3180,8 +3180,14 @@ type ConsumerDescriptor struct {
 	//
 	// Skip: as max_inflight.
 	CompletedMaxSizeBytes *uint64 `protobuf:"varint,23,opt,name=completed_max_size_bytes,json=completedMaxSizeBytes,proto3,oneof" json:"completed_max_size_bytes,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	// For CONSUMER_START_AT_TIME, whether start_at_micros was at or before the
+	// commit time of CREATE CONSUMER, so every event that becomes visible later
+	// is taken regardless of later clock steps. Absent for other start kinds.
+	//
+	// Skip: as max_inflight.
+	StartAtTakesLater *bool `protobuf:"varint,24,opt,name=start_at_takes_later,json=startAtTakesLater,proto3,oneof" json:"start_at_takes_later,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *ConsumerDescriptor) Reset() {
@@ -3366,6 +3372,13 @@ func (x *ConsumerDescriptor) GetCompletedMaxSizeBytes() uint64 {
 		return *x.CompletedMaxSizeBytes
 	}
 	return 0
+}
+
+func (x *ConsumerDescriptor) GetStartAtTakesLater() bool {
+	if x != nil && x.StartAtTakesLater != nil {
+		return *x.StartAtTakesLater
+	}
+	return false
 }
 
 // ScheduleDescriptor is the definition of a Schedule. A limit that the
@@ -4725,7 +4738,7 @@ const file_internal_v1_catalog_proto_rawDesc = "" +
 	"\fnamespace_id\x18\x02 \x01(\x04R\vnamespaceId\x12\x1f\n" +
 	"\vschema_name\x18\x03 \x01(\tR\n" +
 	"schemaName\x12#\n" +
-	"\rconsumer_name\x18\x04 \x01(\tR\fconsumerNameJ\x04\b\x05\x10\x06R\x06filter\"\x93\t\n" +
+	"\rconsumer_name\x18\x04 \x01(\tR\fconsumerNameJ\x04\b\x05\x10\x06R\x06filter\"\xe2\t\n" +
 	"\x12ConsumerDescriptor\x12\x1b\n" +
 	"\tstream_id\x18\x01 \x01(\x04R\bstreamId\x12#\n" +
 	"\rstream_schema\x18\x02 \x01(\tR\fstreamSchema\x12\x1f\n" +
@@ -4751,9 +4764,11 @@ const file_internal_v1_catalog_proto_rawDesc = "" +
 	"#has_dead_letter_max_size_per_tenant\x18\x14 \x01(\bR\x1dhasDeadLetterMaxSizePerTenant\x12N\n" +
 	"%dead_letter_max_size_per_tenant_bytes\x18\x15 \x01(\x04R\x1fdeadLetterMaxSizePerTenantBytes\x12<\n" +
 	"\x18completed_max_age_micros\x18\x16 \x01(\x03H\x00R\x15completedMaxAgeMicros\x88\x01\x01\x12<\n" +
-	"\x18completed_max_size_bytes\x18\x17 \x01(\x04H\x01R\x15completedMaxSizeBytes\x88\x01\x01B\x1b\n" +
+	"\x18completed_max_size_bytes\x18\x17 \x01(\x04H\x01R\x15completedMaxSizeBytes\x88\x01\x01\x124\n" +
+	"\x14start_at_takes_later\x18\x18 \x01(\bH\x02R\x11startAtTakesLater\x88\x01\x01B\x1b\n" +
 	"\x19_completed_max_age_microsB\x1b\n" +
-	"\x19_completed_max_size_bytesJ\x04\b\x04\x10\x05R\x06filter\"\xe1\x06\n" +
+	"\x19_completed_max_size_bytesB\x17\n" +
+	"\x15_start_at_takes_laterJ\x04\b\x04\x10\x05R\x06filter\"\xe1\x06\n" +
 	"\x12ScheduleDescriptor\x12\x12\n" +
 	"\x04cron\x18\x01 \x01(\tR\x04cron\x12\x1b\n" +
 	"\ttime_zone\x18\x02 \x01(\tR\btimeZone\x12$\n" +

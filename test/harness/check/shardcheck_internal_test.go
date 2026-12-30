@@ -172,11 +172,11 @@ func TestCheckCatalogSyncHandlesReplayedKeyedCreateTable(t *testing.T) {
 // without dropping it, which no sync does.
 func TestCheckCatalogSyncAllowsTheDropOfAStream(t *testing.T) {
 	frames := func(d logentry.StreamDelete) []commitlog.FrameEntry {
-		meta, err := logentry.EncodeEntry(logentry.Entry{LSN: 1, LeaderTime: time.Unix(1, 0), Mutations: []logentry.Mutation{logentry.TableDelete{Key: catalog.DescriptorKey(9)}}})
+		meta, err := logentry.EncodeEntry(logentry.Entry{LSN: 1, LeaderTime: ids.StampOf(time.Unix(1, 0)), Mutations: []logentry.Mutation{logentry.TableDelete{Key: catalog.DescriptorKey(9)}}})
 		if err != nil {
 			t.Fatal(err)
 		}
-		data, err := logentry.EncodeEntry(logentry.Entry{LSN: 1, LeaderTime: time.Unix(1, 0), CatalogVersion: 1, Mutations: []logentry.Mutation{d}})
+		data, err := logentry.EncodeEntry(logentry.Entry{LSN: 1, LeaderTime: ids.StampOf(time.Unix(1, 0)), CatalogVersion: 1, Mutations: []logentry.Mutation{d}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -316,7 +316,7 @@ func TestCheckShardPlacementReportsMisplacedTenantFence(t *testing.T) {
 			t.Errorf("CheckShardPlacement of the key %x on %q reported %v, want one SH-1 of a tenant_fence key that %s", tc.key, tc.shard, vs, tc.word)
 		}
 	}
-	entry, err := logentry.EncodeEntry(logentry.Entry{LSN: 1, LeaderTime: time.Unix(1, 0), Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte(fence), Value: []byte("x")}}})
+	entry, err := logentry.EncodeEntry(logentry.Entry{LSN: 1, LeaderTime: ids.StampOf(time.Unix(1, 0)), Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte(fence), Value: []byte("x")}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -433,7 +433,7 @@ func TestCheckShardPlacementReportsMisplacedOutboxAndInboxKeys(t *testing.T) {
 			t.Errorf("CheckShardPlacement of the key %x on %q reported %v, want one SH-1 of a key of EMIT ASYNC INTO that %s", tc.key, tc.shard, vs, tc.word)
 		}
 	}
-	entry, err := logentry.EncodeEntry(logentry.Entry{LSN: 1, LeaderTime: time.Unix(1, 0), Mutations: []logentry.Mutation{
+	entry, err := logentry.EncodeEntry(logentry.Entry{LSN: 1, LeaderTime: ids.StampOf(time.Unix(1, 0)), Mutations: []logentry.Mutation{
 		logentry.TablePut{Key: []byte(tenantKeys[4]), Value: []byte("x")},
 		logentry.TableDelete{Key: []byte(tenantKeys[2])},
 	}})
@@ -450,7 +450,7 @@ func TestExternalCatalogStampingInHarnessChecks(t *testing.T) {
 		t.Helper()
 		b, err := logentry.EncodeEntry(logentry.Entry{
 			LSN:            lsn,
-			LeaderTime:     time.Unix(1, 0),
+			LeaderTime:     ids.StampOf(time.Unix(1, 0)),
 			CatalogVersion: catVer,
 			Mutations:      muts,
 		})
@@ -759,7 +759,7 @@ func TestShardPlacementMergeDecodeAndTxModelForJobProgressKeys(t *testing.T) {
 	crossRange := logentry.TableDeleteRange{Lower: keys.JobProgress.Tag(), Upper: []byte{keys.JobProgress.Tag()[0] + 1, 0x01}}
 	entry := logentry.Entry{
 		LSN:        1,
-		LeaderTime: time.Unix(1, 0),
+		LeaderTime: ids.StampOf(time.Unix(1, 0)),
 		Mutations: []logentry.Mutation{
 			logentry.TablePut{Key: tenantKey, Value: []byte("v")},
 			logentry.TableDelete{Key: globalKey},
@@ -792,7 +792,7 @@ func TestShardPlacementMergeDecodeAndTxModelForJobProgressKeys(t *testing.T) {
 		{"range", pureRange},
 	} {
 		t.Run("job_progress_only/"+tc.name, func(t *testing.T) {
-			ch, err := m.Decode(logentry.Entry{LSN: 1, LeaderTime: time.Unix(1, 0), Mutations: []logentry.Mutation{tc.mut}})
+			ch, err := m.Decode(logentry.Entry{LSN: 1, LeaderTime: ids.StampOf(time.Unix(1, 0)), Mutations: []logentry.Mutation{tc.mut}})
 			if err != nil {
 				t.Fatalf("Decode: %v", err)
 			}
@@ -825,7 +825,7 @@ func TestCheckCatalogSyncDMLDropKills(t *testing.T) {
 	commitAt := time.Unix(100, 0).UTC()
 	metaEntry, err := logentry.EncodeEntry(logentry.Entry{
 		LSN:        1,
-		LeaderTime: commitAt,
+		LeaderTime: ids.StampOf(commitAt),
 		Mutations:  []logentry.Mutation{logentry.TableDelete{Key: catalog.DescriptorKey(10)}},
 	})
 	if err != nil {
@@ -855,7 +855,7 @@ func TestCheckCatalogSyncDMLDropKills(t *testing.T) {
 	check := func(shard ids.ShardID, muts ...logentry.Mutation) []history.Violation {
 		dataEntry, err := logentry.EncodeEntry(logentry.Entry{
 			LSN:            1,
-			LeaderTime:     commitAt,
+			LeaderTime:     ids.StampOf(commitAt),
 			CatalogVersion: 1,
 			Mutations:      muts,
 		})

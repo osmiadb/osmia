@@ -172,7 +172,7 @@ func FuzzDecodeOutboxValues(f *testing.F) {
 			}
 		}
 		{
-			var m ids.EpochMicros
+			var m ids.Stamp
 			var err error
 			fuzzcheck.Alloc(t, n, func() { m, err = outboxkey.DecodeDedupCommittedAt(data) })
 			if err == nil {

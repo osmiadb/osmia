@@ -1,6 +1,7 @@
 package consumerkey
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"math/bits"
@@ -45,41 +46,36 @@ func bandOf(mark, offset byte) (ConsumerBand, bool) {
 }
 
 // ConsumerQueuePos is the place of an event in the order of the delivery of
-// the events of a tenant: by QueuedAt, then by EnqueueSeq, and then by the
-// event ID. The place of an event does not change while it is not settled:
-// a NAK, the end of its ack_wait, and a DEFER keep it.
+// the events of a tenant: by Stamp, then by QueuedAt, then by EnqueueSeq, and
+// then by the event ID. The place of an event does not change while it is not
+// settled: a NAK, the end of its ack_wait, and a DEFER keep it.
 type ConsumerQueuePos struct {
+	// Stamp is the stamp of the entry that made the event visible, or of the
+	// REDRIVE entry that moved it back from the DLQ.
+	Stamp ids.Stamp
 	// QueuedAt is the effective visible time of the event, in microseconds
 	// since the Unix epoch: its visible_at, or the commit time of the
 	// REDRIVE that moved it back from the DLQ.
 	QueuedAt ids.EpochMicros
-	// EnqueueSeq orders the events with one QueuedAt: the sequence number of
-	// an event that became visible, and for a REDRIVE, a number after the
-	// place of each event that waited before it
+	// EnqueueSeq orders the events with one (Stamp, QueuedAt): the sequence
+	// number of an event that became visible, and for a REDRIVE, a number
+	// after the place of each event that waited before it
 	// (ConsumerTenantStats.NextEnqueueSeq).
 	EnqueueSeq EnqueueSeq
 }
 
 // VisibleQueuePos returns the place of the event ev that became visible.
 func VisibleQueuePos(ev ConsumerEvent) ConsumerQueuePos {
-	return ConsumerQueuePos{QueuedAt: ev.VisibleAt, EnqueueSeq: EnqueueSeq(ev.Seq)}
+	return ConsumerQueuePos{Stamp: ev.Stamp, QueuedAt: ev.VisibleAt, EnqueueSeq: EnqueueSeq(ev.Seq)}
 }
 
 // Compare returns -1, 0, or +1 when p is before, at, or after q.
 func (p ConsumerQueuePos) Compare(q ConsumerQueuePos) int {
-	switch {
-	case p.QueuedAt != q.QueuedAt:
-		if p.QueuedAt < q.QueuedAt {
-			return -1
-		}
-		return 1
-	case p.EnqueueSeq != q.EnqueueSeq:
-		if p.EnqueueSeq < q.EnqueueSeq {
-			return -1
-		}
-		return 1
-	}
-	return 0
+	return cmp.Or(
+		cmp.Compare(p.Stamp, q.Stamp),
+		cmp.Compare(p.QueuedAt, q.QueuedAt),
+		cmp.Compare(p.EnqueueSeq, q.EnqueueSeq),
+	)
 }
 
 // ConsumerDeliveryState is the state of an event in process.
@@ -131,6 +127,10 @@ const (
 	SeekFloorNone ConsumerSeekFloor = iota
 	SeekFloorTime
 	SeekFloorSeq
+	// SeekFloorTimePast records a SEEK TO TIMESTAMP whose target time was at
+	// or before the SEEK commit time: later events are always taken, while
+	// backfill still filters by SeekFloorAt.
+	SeekFloorTimePast
 )
 
 // DeadLetterReason is why an event moved to the DLQ.
@@ -248,8 +248,8 @@ func (s ConsumerTenantStats) BlockedKeyCount() uint64 {
 	return s.InStream.BlockedKeyCount + s.OutOfStream.BlockedKeyCount
 }
 
-// OldestPendingAt returns the earliest QueuedAt of the events of s that wait
-// for a delivery, or 0 when none waits.
+// OldestPendingAt returns the QueuedAt of the first event of s that waits
+// for a delivery in place order, or 0 when none waits.
 func (s ConsumerTenantStats) OldestPendingAt() ids.EpochMicros {
 	switch {
 	case s.InStream.PendingCount == 0:
@@ -257,46 +257,65 @@ func (s ConsumerTenantStats) OldestPendingAt() ids.EpochMicros {
 	case s.OutOfStream.PendingCount == 0:
 		return s.InStream.OldestPendingAt
 	}
-	return min(s.InStream.OldestPendingAt, s.OutOfStream.OldestPendingAt)
+	if s.InStream.OldestPendingStamp < s.OutOfStream.OldestPendingStamp ||
+		(s.InStream.OldestPendingStamp == s.OutOfStream.OldestPendingStamp && s.InStream.OldestPendingAt <= s.OutOfStream.OldestPendingAt) {
+		return s.InStream.OldestPendingAt
+	}
+	return s.OutOfStream.OldestPendingAt
 }
 
 // SeekAhead reports whether the last SEEK of a tenant with the counts s
-// gives in a later entry the visible event with the visible_at at and the
-// sequence number seq: an event after the cursor of its backfill, and with
-// a visible_at at or before the commit time of the SEEK.
-func (s ConsumerTenantStats) SeekAhead(at ids.EpochMicros, seq ids.StreamSeq) bool {
+// gives in a later entry the visible event at the place (stamp, at, seq): an
+// event after the cursor of its backfill, and with a stamp at or before the
+// stamp of the SEEK.
+func (s ConsumerTenantStats) SeekAhead(stamp ids.Stamp, at ids.EpochMicros, seq ids.StreamSeq) bool {
 	b, ok := s.SeekBackfill.Get()
-	if !ok || at > b.Until {
+	if !ok || stamp > b.Until {
 		return false
 	}
-	return at > b.At || (at == b.At && seq > b.Seq)
+	switch {
+	case stamp != b.Stamp:
+		return stamp > b.Stamp
+	case at != b.At:
+		return at > b.At
+	default:
+		return seq > b.Seq
+	}
 }
 
 // SeekTakes reports whether the last SEEK of a tenant with the counts s
-// takes the event with the visible_at at and the sequence number seq: an
-// event at the place of the SEEK or after it.
+// takes an event that becomes visible later with visible_at at and sequence
+// number seq.
 func (s ConsumerTenantStats) SeekTakes(at ids.EpochMicros, seq ids.StreamSeq) bool {
 	switch s.SeekFloor {
 	case SeekFloorTime:
 		return at >= s.SeekFloorAt
 	case SeekFloorSeq:
 		return seq >= s.SeekFloorSeq
-	case SeekFloorNone:
+	case SeekFloorNone, SeekFloorTimePast:
 	}
 	return true
 }
 
+// SeekBackfillTakes reports whether the backfill of the last SEEK of a tenant
+// with the counts s takes an event with visible_at at and sequence number seq.
+func (s ConsumerTenantStats) SeekBackfillTakes(at ids.EpochMicros, seq ids.StreamSeq) bool {
+	if s.SeekFloor == SeekFloorTimePast {
+		return at >= s.SeekFloorAt
+	}
+	return s.SeekTakes(at, seq)
+}
+
 // TakesVisible reports whether a Consumer of a Stream with the state m on
-// the shard takes for a tenant with the counts s the event with the
-// visible_at at and the sequence number seq that becomes visible: from the
-// place of the last SEEK of the tenant when it had one, and else from the
-// start of the Consumer. An event that the SEEK gives in a later entry
-// waits for that entry instead.
-func (s ConsumerTenantStats) TakesVisible(m ConsumerShardMeta, at ids.EpochMicros, seq ids.StreamSeq) bool {
+// the shard takes for a tenant with the counts s the event at the place
+// (stamp, at, seq) that becomes visible: from the place of the last SEEK of
+// the tenant when it had one, and else from the start of the Consumer. An
+// event that the SEEK gives in a later entry waits for that entry instead.
+func (s ConsumerTenantStats) TakesVisible(m ConsumerShardMeta, stamp ids.Stamp, at ids.EpochMicros, seq ids.StreamSeq) bool {
 	if s.SeekEpoch == 0 {
 		return m.Takes(at)
 	}
-	return s.SeekTakes(at, seq) && !s.SeekAhead(at, seq)
+	return s.SeekTakes(at, seq) && !s.SeekAhead(stamp, at, seq)
 }
 
 // Delivering reports whether the event of f is in delivery.

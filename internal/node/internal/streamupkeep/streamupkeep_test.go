@@ -216,7 +216,7 @@ func TestStreamPromoteDiskFullFinishesWorkAndExpirePropagatesDiskFull(t *testing
 			expireID  ids.ObjectID = 78
 		)
 		entry, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime: clk.Now(),
+			LeaderTime: ids.StampOf(clk.Now()),
 			Mutations: []logentry.Mutation{
 				logentry.TablePut{Key: streamkey.StreamShardSchedKey(promoteID, 100, 1), Value: []byte{1}},
 				logentry.TablePut{Key: streamkey.StreamShardAgeKey(expireID, 10, 1), Value: []byte{1}},

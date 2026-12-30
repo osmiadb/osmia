@@ -585,7 +585,7 @@ func checkTenantStatsPurgeAndErasure(
 			if err != nil {
 				continue
 			}
-			entryPeriod := opt.Some(ids.StatsPeriodStartOf(ids.EpochMicros(e.LeaderTime.UnixMicro())))
+			entryPeriod := opt.Some(ids.StatsPeriodStartOf(e.LeaderTime.EpochMicros()))
 			for _, m := range e.Mutations {
 				switch mut := m.(type) {
 				case logentry.TableDeleteRange:

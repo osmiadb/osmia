@@ -91,7 +91,7 @@ func TestDeriveSubkeyFiltersAndStreamNoOps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	byVisKey, err := streamkey.StreamByVisibleAtKey(sid, tn, 100, 1)
+	byVisKey, err := streamkey.StreamByVisibleAtKey(sid, tn, 100, 100, 1)
 	if err != nil {
 		t.Fatal(err)
 	}

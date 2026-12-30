@@ -317,7 +317,7 @@ func TestOutboxFixedValuesRoundTrip(t *testing.T) {
 		}
 	}
 	for _, m := range []int64{0, -1, math.MaxInt64, math.MinInt64} {
-		if got, err := outboxkey.DecodeDedupCommittedAt(outboxkey.EncodeDedupCommittedAt(ids.EpochMicros(m))); err != nil || got != ids.EpochMicros(m) {
+		if got, err := outboxkey.DecodeDedupCommittedAt(outboxkey.EncodeDedupCommittedAt(ids.Stamp(m))); err != nil || got != ids.Stamp(m) {
 			t.Errorf("the time %d decodes to %d, %v", m, got, err)
 		}
 	}
@@ -327,12 +327,12 @@ func TestOutboxFixedValuesRoundTrip(t *testing.T) {
 		}
 	}
 	at := int64(1_700_000_000_123_456)
-	hour, _ := outboxkey.OutboxHour(ids.EpochMicros(at))
-	e := outboxkey.OutboxEntry{EmitHour: hour, EmittedAtMicros: ids.EpochMicros(at), EventID: [16]byte{7}, RetainedSize: 64}
+	hour, _ := outboxkey.OutboxHour(ids.Stamp(at))
+	e := outboxkey.OutboxEntry{EmitHour: hour, EmittedAtMicros: ids.Stamp(at), EventID: [16]byte{7}, RetainedSize: 64}
 	if got, err := outboxkey.DecodeOutboxEntry(outboxkey.EncodeOutboxEntry(e)); err != nil || got != e {
 		t.Errorf("the event %+v decodes to %+v, %v", e, got, err)
 	}
-	for _, bad := range []outboxkey.OutboxEntry{{EmitHour: hour + 1, EmittedAtMicros: ids.EpochMicros(at)}, {EmitHour: 0, EmittedAtMicros: -1}} {
+	for _, bad := range []outboxkey.OutboxEntry{{EmitHour: hour + 1, EmittedAtMicros: ids.Stamp(at)}, {EmitHour: 0, EmittedAtMicros: -1}} {
 		if _, err := outboxkey.DecodeOutboxEntry(outboxkey.EncodeOutboxEntry(bad)); err == nil {
 			t.Errorf("DecodeOutboxEntry accepted the hour %d for the time %d", bad.EmitHour, bad.EmittedAtMicros)
 		}
@@ -507,7 +507,7 @@ func TestTheSizesOfTheValuesOfEmitAsyncIntoAreTheLengthsOfTheirEncodings(t *test
 	for _, kind := range []outboxkey.OutboxTargetKind{outboxkey.OutboxTargetStream, outboxkey.OutboxTargetQueue} {
 		for _, schema := range []int{0, 1, 127, 128, 1 << 14} {
 			for _, name := range []int{0, 5, 200} {
-				for _, oldest := range []ids.EpochMicros{-1, 1, math.MinInt64, math.MaxInt64} {
+				for _, oldest := range []ids.Stamp{-1, 1, math.MinInt64, math.MaxInt64} {
 					value, err := outboxkey.EncodeOutboxGroupMeta(outboxkey.OutboxGroupMeta{
 						PendingCount: math.MaxUint64, PendingBytes: math.MaxUint64, OldestEmittedAtMicros: oldest,
 						TargetKind: kind, TargetSchema: strings.Repeat("s", schema), TargetName: strings.Repeat("n", name),

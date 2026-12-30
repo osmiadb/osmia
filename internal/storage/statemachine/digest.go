@@ -7,10 +7,11 @@ import (
 	"encoding/hex"
 	"fmt"
 	"hash"
-	"time"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/stream"
 )
 
@@ -150,7 +151,7 @@ func (v *View) scanLiveStreamEvents(id logentry.StreamID, root *stream.StreamRoo
 
 func computeDigest(
 	lsn logentry.LSN,
-	leaderTime time.Time,
+	leaderTime opt.Val[ids.Stamp],
 	catalog logentry.LSN,
 	scanKV func(func(key, value []byte) error) error,
 	scanStreams func(func(id logentry.StreamID, scanEvents func(func(pos logentry.StreamPos, event []byte) error) error) error) error,
@@ -159,8 +160,13 @@ func computeDigest(
 
 	w.uint(domainHeader)
 	w.uint(uint64(lsn))
-	w.uint(uint64(leaderTime.Unix()))
-	w.uint(uint64(leaderTime.Nanosecond()))
+	if s, ok := leaderTime.Get(); ok {
+		w.uint(1)
+		w.uint(uint64(s))
+	} else {
+		w.uint(0)
+		w.uint(0)
+	}
 	w.uint(uint64(catalog))
 
 	w.uint(domainKV)

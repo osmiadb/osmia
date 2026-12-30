@@ -66,7 +66,7 @@ func TestCheckM33ServerRunRunsCompletedCheckAndStripsChildScenes(t *testing.T) {
 		t.Helper()
 		b, eerr := logentry.EncodeEntry(logentry.Entry{
 			LSN:        lsn,
-			LeaderTime: time.Unix(1_700_000_000, 0).UTC(),
+			LeaderTime: ids.StampOf(time.Unix(1_700_000_000, 0).UTC()),
 			Mutations:  muts,
 		})
 		if eerr != nil {
@@ -286,7 +286,7 @@ func TestCheckM33ServerRunWiresReadsAndPurgedTenants(t *testing.T) {
 	}
 	enc := func(lsn logentry.LSN, muts ...logentry.Mutation) history.Commit {
 		t.Helper()
-		b, eerr := logentry.EncodeEntry(logentry.Entry{LSN: lsn, LeaderTime: time.Unix(1_700_000_000, 0).UTC(), Mutations: muts})
+		b, eerr := logentry.EncodeEntry(logentry.Entry{LSN: lsn, LeaderTime: ids.StampOf(time.Unix(1_700_000_000, 0).UTC()), Mutations: muts})
 		if eerr != nil {
 			t.Fatal(eerr)
 		}
@@ -421,7 +421,7 @@ func TestCheckServerRunWithProbesPropagatesM33Violations(t *testing.T) {
 	} {
 		data, eerr := logentry.EncodeEntry(logentry.Entry{
 			LSN:        logentry.LSN(i + 1),
-			LeaderTime: time.Unix(1_700_000_000+int64(i), 0).UTC(),
+			LeaderTime: ids.StampOf(time.Unix(1_700_000_000+int64(i), 0).UTC()),
 			Mutations:  muts,
 		})
 		if eerr != nil {
@@ -481,7 +481,7 @@ func TestBuildPostPurgeActivity(t *testing.T) {
 		t.Fatal(err)
 	}
 	enc := func(l logentry.LSN, m logentry.Mutation) history.Commit {
-		b, e := logentry.EncodeEntry(logentry.Entry{LSN: l, LeaderTime: at, Mutations: []logentry.Mutation{m}})
+		b, e := logentry.EncodeEntry(logentry.Entry{LSN: l, LeaderTime: ids.StampOf(at), Mutations: []logentry.Mutation{m}})
 		if e != nil {
 			t.Fatal(e)
 		}

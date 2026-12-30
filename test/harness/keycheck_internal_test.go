@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -149,7 +150,7 @@ func shiftLeaderTime(t *testing.T, c history.Commit, d time.Duration) history.Co
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.LeaderTime = e.LeaderTime.Add(d)
+	e.LeaderTime = e.LeaderTime.Add(ids.DurationMicrosOf(d))
 	data, err := logentry.EncodeEntry(e)
 	if err != nil {
 		t.Fatal(err)

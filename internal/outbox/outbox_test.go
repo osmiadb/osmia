@@ -98,10 +98,10 @@ func (l *fakeLeader) TenantFence(t keyspace.Tenant) bool {
 	return l.fenced[t]
 }
 
-func (l *fakeLeader) LeaderTime() time.Time {
+func (l *fakeLeader) LeaderTime() ids.Stamp {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.time
+	return ids.StampOf(l.time)
 }
 
 func (l *fakeLeader) AppendedLSN() logentry.LSN {
@@ -148,11 +148,11 @@ func (p *fakePlacement) ShardForTenant(m shardmap.Map, t keyspace.Tenant) (ids.S
 }
 
 type fakeCommitter struct {
-	outboxFn func(ctx context.Context, shardID ids.ShardID, op commitrequest.StreamOp, after time.Time) (commitrequest.Answer, error)
+	outboxFn func(ctx context.Context, shardID ids.ShardID, op commitrequest.StreamOp, after opt.Val[ids.Stamp]) (commitrequest.Answer, error)
 	dropFn   func(ctx context.Context, shardID ids.ShardID, op commitrequest.StreamOp, policy CommitPolicy) (commitrequest.Answer, error)
 }
 
-func (c *fakeCommitter) CommitOutbox(ctx context.Context, shardID ids.ShardID, op commitrequest.StreamOp, after time.Time) (commitrequest.Answer, error) {
+func (c *fakeCommitter) CommitOutbox(ctx context.Context, shardID ids.ShardID, op commitrequest.StreamOp, after opt.Val[ids.Stamp]) (commitrequest.Answer, error) {
 	return c.outboxFn(ctx, shardID, op, after)
 }
 
@@ -162,7 +162,7 @@ func (c *fakeCommitter) CommitDrop(ctx context.Context, shardID ids.ShardID, op 
 
 type fakeTransport struct {
 	deliverFn func(ctx context.Context, s Send) (Receipt, error)
-	retireFn  func(ctx context.Context, dst keyspace.Tenant, ids [][16]byte, after time.Time) error
+	retireFn  func(ctx context.Context, dst keyspace.Tenant, ids [][16]byte, after opt.Val[ids.Stamp]) error
 	shardFn   func(dst keyspace.Tenant) (ids.ShardID, error)
 }
 
@@ -170,7 +170,7 @@ func (t *fakeTransport) Deliver(ctx context.Context, s Send) (Receipt, error) {
 	return t.deliverFn(ctx, s)
 }
 
-func (t *fakeTransport) Retire(ctx context.Context, dst keyspace.Tenant, ids [][16]byte, after time.Time) error {
+func (t *fakeTransport) Retire(ctx context.Context, dst keyspace.Tenant, ids [][16]byte, after opt.Val[ids.Stamp]) error {
 	return t.retireFn(ctx, dst, ids, after)
 }
 
@@ -199,7 +199,7 @@ func putFakeEvent(t *testing.T, kv *fakeKV, g outboxkey.OutboxGroup, pos outboxk
 		t.Fatal(err)
 	}
 	kv.put(gKey, gVal)
-	micros := ids.EpochMicrosOf(emitTime)
+	micros := ids.StampOf(emitTime)
 	hour, ok := outboxkey.OutboxHour(micros)
 	if !ok {
 		t.Fatalf("emitTime %v has no outbox hour", emitTime)
@@ -235,7 +235,7 @@ func deleteFakeGroup(t *testing.T, kv *fakeKV, g outboxkey.OutboxGroup, pos outb
 	idxKey, _ := outboxkey.OutboxDestIndexKey(g)
 	gKey, _ := outboxkey.OutboxGroupKey(g)
 	entKey, _ := outboxkey.OutboxEntryKey(g, pos)
-	hour, _ := outboxkey.OutboxHour(ids.EpochMicrosOf(emitTime))
+	hour, _ := outboxkey.OutboxHour(ids.StampOf(emitTime))
 	pKey, _ := outboxkey.OutboxPayloadKey(hour, g, pos)
 	kv.del(idxKey)
 	kv.del(gKey)
@@ -248,13 +248,13 @@ func newFakeEngine(t *testing.T, v *clock.Virtual, log *logging.Logger, tr Trans
 	if tr == nil {
 		tr = &fakeTransport{
 			deliverFn: func(context.Context, Send) (Receipt, error) { return Receipt{}, nil },
-			retireFn:  func(context.Context, keyspace.Tenant, [][16]byte, time.Time) error { return nil },
+			retireFn:  func(context.Context, keyspace.Tenant, [][16]byte, opt.Val[ids.Stamp]) error { return nil },
 			shardFn:   func(keyspace.Tenant) (ids.ShardID, error) { return shards[0].id, nil },
 		}
 	}
 	if cm == nil {
 		cm = &fakeCommitter{
-			outboxFn: func(context.Context, ids.ShardID, commitrequest.StreamOp, time.Time) (commitrequest.Answer, error) {
+			outboxFn: func(context.Context, ids.ShardID, commitrequest.StreamOp, opt.Val[ids.Stamp]) (commitrequest.Answer, error) {
 				return commitrequest.Answer{Kind: commitrequest.Committed}, nil
 			},
 			dropFn: func(_ context.Context, _ ids.ShardID, _ commitrequest.StreamOp, policy CommitPolicy) (commitrequest.Answer, error) {
@@ -388,11 +388,11 @@ func TestAGroupThatWaitsKeepsDroppedTargetLogged(t *testing.T) {
 				}
 				return Receipt{Dropped: true}, nil
 			},
-			retireFn: func(context.Context, keyspace.Tenant, [][16]byte, time.Time) error { return nil },
+			retireFn: func(context.Context, keyspace.Tenant, [][16]byte, opt.Val[ids.Stamp]) error { return nil },
 			shardFn:  func(keyspace.Tenant) (ids.ShardID, error) { return sh.id, nil },
 		}
 		cm := &fakeCommitter{
-			outboxFn: func(_ context.Context, _ ids.ShardID, op commitrequest.StreamOp, _ time.Time) (commitrequest.Answer, error) {
+			outboxFn: func(_ context.Context, _ ids.ShardID, op commitrequest.StreamOp, _ opt.Val[ids.Stamp]) (commitrequest.Answer, error) {
 				if d, ok := op.(commitrequest.OutboxDiscard); ok {
 					deleteFakeGroup(t, sh.kv, d.Group, pos, now)
 					return commitrequest.Answer{Kind: commitrequest.Committed, OutboxDiscarded: 1}, nil
@@ -436,7 +436,7 @@ func TestUpkeepRetiresAndSweepsWithFakeDependencies(t *testing.T) {
 			evIDs[i] = [16]byte{byte(i >> 8), byte(i)}
 		}
 		retVal, err := outboxkey.EncodeOutboxRetire(outboxkey.OutboxRetire{
-			AckTimeMicros: ids.EpochMicrosOf(now),
+			AckTimeMicros: ids.StampOf(now),
 			EventIDs:      evIDs,
 		})
 		if err != nil {
@@ -450,7 +450,7 @@ func TestUpkeepRetiresAndSweepsWithFakeDependencies(t *testing.T) {
 		swept := 0
 		tr := &fakeTransport{
 			deliverFn: func(context.Context, Send) (Receipt, error) { return Receipt{}, nil },
-			retireFn: func(_ context.Context, _ keyspace.Tenant, ids [][16]byte, _ time.Time) error {
+			retireFn: func(_ context.Context, _ keyspace.Tenant, ids [][16]byte, _ opt.Val[ids.Stamp]) error {
 				mu.Lock()
 				retiredChunks = append(retiredChunks, len(ids))
 				mu.Unlock()
@@ -459,7 +459,7 @@ func TestUpkeepRetiresAndSweepsWithFakeDependencies(t *testing.T) {
 			shardFn: func(keyspace.Tenant) (ids.ShardID, error) { return sh.id, nil },
 		}
 		cm := &fakeCommitter{
-			outboxFn: func(_ context.Context, _ ids.ShardID, op commitrequest.StreamOp, _ time.Time) (commitrequest.Answer, error) {
+			outboxFn: func(_ context.Context, _ ids.ShardID, op commitrequest.StreamOp, _ opt.Val[ids.Stamp]) (commitrequest.Answer, error) {
 				switch op.(type) {
 				case commitrequest.OutboxClearPendingRetire:
 					sh.kv.del(retKey)
@@ -505,7 +505,7 @@ func TestDropRetriesEpochChangeAndMarksStartedOnCommit(t *testing.T) {
 		moved := false
 		failAfter := false
 		cm := &fakeCommitter{
-			outboxFn: func(context.Context, ids.ShardID, commitrequest.StreamOp, time.Time) (commitrequest.Answer, error) {
+			outboxFn: func(context.Context, ids.ShardID, commitrequest.StreamOp, opt.Val[ids.Stamp]) (commitrequest.Answer, error) {
 				return commitrequest.Answer{Kind: commitrequest.Committed}, nil
 			},
 			dropFn: func(ctx context.Context, shardID ids.ShardID, op commitrequest.StreamOp, policy CommitPolicy) (commitrequest.Answer, error) {
@@ -659,7 +659,7 @@ func TestUpkeepThreadsSweepCursorAndClearsOnCompletion(t *testing.T) {
 		cur1 := []byte("cursor-1")
 		cur2 := []byte("cursor-2")
 		cm := &fakeCommitter{
-			outboxFn: func(_ context.Context, _ ids.ShardID, op commitrequest.StreamOp, _ time.Time) (commitrequest.Answer, error) {
+			outboxFn: func(_ context.Context, _ ids.ShardID, op commitrequest.StreamOp, _ opt.Val[ids.Stamp]) (commitrequest.Answer, error) {
 				sw, ok := op.(commitrequest.OutboxSweep)
 				if !ok {
 					return commitrequest.Answer{Kind: commitrequest.Committed}, nil
@@ -717,7 +717,7 @@ func TestDropPreservesCommittedCountsOnPartialFailureAndConfirmedUnknown(t *test
 		sh := &fakeShard{id: "shard_1", kv: newFakeKV(), leader: &fakeLeader{time: v.Now()}}
 		calls := 0
 		cm := &fakeCommitter{
-			outboxFn: func(context.Context, ids.ShardID, commitrequest.StreamOp, time.Time) (commitrequest.Answer, error) {
+			outboxFn: func(context.Context, ids.ShardID, commitrequest.StreamOp, opt.Val[ids.Stamp]) (commitrequest.Answer, error) {
 				return commitrequest.Answer{Kind: commitrequest.Committed}, nil
 			},
 			dropFn: func(_ context.Context, _ ids.ShardID, _ commitrequest.StreamOp, policy CommitPolicy) (commitrequest.Answer, error) {

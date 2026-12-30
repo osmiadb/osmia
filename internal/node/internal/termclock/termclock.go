@@ -4,11 +4,11 @@
 // Invariants:
 //   - All fields of Clock are unexported; mu guards both clock and
 //     watermarkFloor on every read and write.
-//   - Whenever watermarkFloor is non-zero, any LeaderClock created or returned
+//   - Whenever watermarkFloor is present, any LeaderClock created or returned
 //     by Clock, Raise, or RaiseToFloor starts strictly after watermarkFloor
-//     (at least watermarkFloor + 1ns).
-//   - AdvanceWatermarkFloor ignores zero and non-increasing timestamps; for a
-//     strictly greater timestamp in durable mode it atomically writes and syncs
+//     (at least watermarkFloor + 1us).
+//   - AdvanceWatermarkFloor ignores non-increasing stamps; for a strictly
+//     greater stamp in durable mode it atomically writes and syncs
 //     <data-dir>/watermark-floor before updating watermarkFloor or advancing
 //     clock.
 //   - EncodeWatermarkFloor produces a 16-byte big-endian record:
@@ -33,6 +33,8 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // FileName is the node-local durable high-watermark file name in the data
@@ -47,8 +49,8 @@ const (
 var crcTable = crc32.MakeTable(crc32.Castagnoli)
 
 // Clock owns the shared LeaderClock for a node's shard terms and the durable
-// watermark floor that keeps timestamps monotonic across backward OS clock
-// steps and restarts. Every field is unexported.
+// watermark floor that keeps stamps monotonic across backward OS clock steps
+// and restarts. Every field is unexported.
 type Clock struct {
 	fs       vfs.FS
 	dir      string
@@ -57,7 +59,7 @@ type Clock struct {
 
 	mu             sync.Mutex
 	clock          *adjudicator.LeaderClock
-	watermarkFloor time.Time
+	watermarkFloor opt.Val[ids.Stamp]
 }
 
 // Open creates a Clock backed by base. When inMemory is false, it loads
@@ -70,7 +72,7 @@ func Open(fsys vfs.FS, dir string, base clock.Clock, inMemory bool) (*Clock, err
 	if !inMemory && fsys == nil {
 		return nil, errors.New("open term clock: filesystem is nil")
 	}
-	var floor time.Time
+	var floor opt.Val[ids.Stamp]
 	if !inMemory {
 		var err error
 		floor, err = loadFloor(fsys, dir)
@@ -87,20 +89,20 @@ func Open(fsys vfs.FS, dir string, base clock.Clock, inMemory bool) (*Clock, err
 	}, nil
 }
 
-// EncodeWatermarkFloor encodes t as a 16-byte big-endian record:
+// EncodeWatermarkFloor encodes s as a 16-byte big-endian record:
 // "OSMW" + unix nanoseconds (1..math.MaxInt64) + CRC-32C.
-func EncodeWatermarkFloor(t time.Time) ([]byte, error) {
-	t = t.Round(0).UTC()
+func EncodeWatermarkFloor(s ids.Stamp) ([]byte, error) {
+	t := s.Time()
 	sec := t.Unix()
 	nsec := int64(t.Nanosecond())
 	const maxSec = math.MaxInt64 / int64(time.Second)
 	const maxRem = math.MaxInt64 % int64(time.Second)
 	if sec < 0 || sec > maxSec || (sec == maxSec && nsec > maxRem) {
-		return nil, fmt.Errorf("encode watermark floor: timestamp %s is outside unix nanosecond bounds", t.Format(time.RFC3339Nano))
+		return nil, fmt.Errorf("encode watermark floor: stamp %d is outside unix nanosecond bounds", s)
 	}
 	nanos := sec*int64(time.Second) + nsec
 	if nanos <= 0 {
-		return nil, fmt.Errorf("encode watermark floor: timestamp %s must be after the unix epoch", t.Format(time.RFC3339Nano))
+		return nil, fmt.Errorf("encode watermark floor: stamp %d must be after the unix epoch", s)
 	}
 	buf := make([]byte, 0, recordBytes)
 	buf = append(buf, magic...)
@@ -110,102 +112,103 @@ func EncodeWatermarkFloor(t time.Time) ([]byte, error) {
 }
 
 // DecodeWatermarkFloor validates and decodes a 16-byte watermark-floor record.
-func DecodeWatermarkFloor(data []byte) (time.Time, error) {
+func DecodeWatermarkFloor(data []byte) (ids.Stamp, error) {
 	if len(data) != recordBytes {
-		return time.Time{}, fmt.Errorf("decode watermark floor: got %d bytes, want %d", len(data), recordBytes)
+		return 0, fmt.Errorf("decode watermark floor: got %d bytes, want %d", len(data), recordBytes)
 	}
 	if string(data[:4]) != magic {
-		return time.Time{}, errors.New("decode watermark floor: invalid magic")
+		return 0, errors.New("decode watermark floor: invalid magic")
 	}
 	wantCRC := binary.BigEndian.Uint32(data[12:16])
 	if gotCRC := crc32.Checksum(data[:12], crcTable); gotCRC != wantCRC {
-		return time.Time{}, fmt.Errorf("decode watermark floor: checksum %08x does not match %08x", gotCRC, wantCRC)
+		return 0, fmt.Errorf("decode watermark floor: checksum %08x does not match %08x", gotCRC, wantCRC)
 	}
 	nanos := binary.BigEndian.Uint64(data[4:12])
 	if nanos == 0 || nanos > math.MaxInt64 {
-		return time.Time{}, fmt.Errorf("decode watermark floor: unix nanoseconds %d outside 1..%d", nanos, int64(math.MaxInt64))
+		return 0, fmt.Errorf("decode watermark floor: unix nanoseconds %d outside 1..%d", nanos, int64(math.MaxInt64))
 	}
-	return time.Unix(0, int64(nanos)).UTC(), nil
+	return ids.StampOf(time.Unix(0, int64(nanos)).UTC()), nil
 }
 
-func loadFloor(fsys vfs.FS, dir string) (time.Time, error) {
+func loadFloor(fsys vfs.FS, dir string) (opt.Val[ids.Stamp], error) {
 	path := filepath.Join(dir, FileName)
 	info, err := fsys.Stat(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return time.Time{}, nil
+		return opt.None[ids.Stamp](), nil
 	}
 	if err != nil {
-		return time.Time{}, diskerr.Corrupted(fmt.Errorf("stat watermark floor file %s: %w", path, err))
+		return opt.None[ids.Stamp](), diskerr.Corrupted(fmt.Errorf("stat watermark floor file %s: %w", path, err))
 	}
 	if info.Size() != recordBytes {
-		return time.Time{}, diskerr.Corrupted(fmt.Errorf("watermark floor file %s has %d bytes, want %d", path, info.Size(), recordBytes))
+		return opt.None[ids.Stamp](), diskerr.Corrupted(fmt.Errorf("watermark floor file %s has %d bytes, want %d", path, info.Size(), recordBytes))
 	}
 	data, err := vfs.ReadFile(fsys, path)
 	if err != nil {
-		return time.Time{}, diskerr.Corrupted(fmt.Errorf("read watermark floor file %s: %w", path, err))
+		return opt.None[ids.Stamp](), diskerr.Corrupted(fmt.Errorf("read watermark floor file %s: %w", path, err))
 	}
-	t, err := DecodeWatermarkFloor(data)
+	s, err := DecodeWatermarkFloor(data)
 	if err != nil {
-		return time.Time{}, diskerr.Corrupted(fmt.Errorf("decode watermark floor file %s: %w", path, err))
+		return opt.None[ids.Stamp](), diskerr.Corrupted(fmt.Errorf("decode watermark floor file %s: %w", path, err))
 	}
-	return t, nil
+	return opt.Some(s), nil
 }
 
 // RaiseToFloor creates or advances the shared LeaderClock to
-// max(maxAppliedEntryTime, watermarkFloor) + 1ns (or zero when both are zero)
+// max(maxAppliedEntryStamp, watermarkFloor) + 1us (or None when both are None)
 // and returns it.
-func (c *Clock) RaiseToFloor(maxAppliedEntryTime time.Time) *adjudicator.LeaderClock {
+func (c *Clock) RaiseToFloor(maxAppliedEntryStamp opt.Val[ids.Stamp]) *adjudicator.LeaderClock {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	floor := maxAppliedEntryTime.Round(0)
-	if !floor.IsZero() {
-		floor = floor.Add(time.Nanosecond)
+	var floor opt.Val[ids.Stamp]
+	if s, ok := maxAppliedEntryStamp.Get(); ok {
+		floor = opt.Some(s.Next())
 	}
 	return c.raiseLocked(floor)
 }
 
 // Raise creates or advances the shared LeaderClock to at least floor (and
-// strictly past watermarkFloor when watermarkFloor is non-zero) and returns it.
-func (c *Clock) Raise(floor time.Time) *adjudicator.LeaderClock {
+// strictly past watermarkFloor when watermarkFloor is set) and returns it.
+func (c *Clock) Raise(floor opt.Val[ids.Stamp]) *adjudicator.LeaderClock {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.raiseLocked(floor.Round(0))
+	return c.raiseLocked(floor)
 }
 
 // Clock returns the shared LeaderClock, initializing it strictly past
 // watermarkFloor if it has not been created yet.
 func (c *Clock) Clock() *adjudicator.LeaderClock {
-	return c.Raise(time.Time{})
+	return c.Raise(opt.None[ids.Stamp]())
 }
 
-func (c *Clock) raiseLocked(floor time.Time) *adjudicator.LeaderClock {
-	if !c.watermarkFloor.IsZero() && !floor.After(c.watermarkFloor) {
-		floor = c.watermarkFloor.Add(time.Nanosecond)
+func (c *Clock) raiseLocked(floor opt.Val[ids.Stamp]) *adjudicator.LeaderClock {
+	if wf, ok := c.watermarkFloor.Get(); ok {
+		if f, has := floor.Get(); !has || f <= wf {
+			floor = opt.Some(wf.Next())
+		}
 	}
 	if c.clock == nil {
 		c.clock = adjudicator.NewLeaderClock(c.base, floor)
-	} else {
-		c.clock.Advance(floor)
+	} else if f, ok := floor.Get(); ok {
+		c.clock.Advance(f)
 	}
 	return c.clock
 }
 
-// AdvanceWatermarkFloor durably persists t to <data-dir>/watermark-floor
-// whenever t is strictly greater than the recorded floor, and advances the
-// active LeaderClock past t so no subsequent timestamp on this node (including
-// after a restart with a backward OS clock step) is at or before t.
-func (c *Clock) AdvanceWatermarkFloor(t time.Time) error {
-	t = t.Round(0).UTC()
-	if t.IsZero() {
+// AdvanceWatermarkFloor durably persists s to <data-dir>/watermark-floor
+// whenever s is strictly greater than the recorded floor, and advances the
+// active LeaderClock past s so no subsequent stamp on this node (including
+// after a restart with a backward OS clock step) is at or before s.
+func (c *Clock) AdvanceWatermarkFloor(s ids.Stamp) error {
+	if s <= 0 {
 		return nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !t.After(c.watermarkFloor) {
+	if wf, ok := c.watermarkFloor.Get(); ok && s <= wf {
 		return nil
 	}
 	if !c.inMemory {
-		encoded, err := EncodeWatermarkFloor(t)
+		encoded, err := EncodeWatermarkFloor(s)
 		if err != nil {
 			return err
 		}
@@ -214,9 +217,9 @@ func (c *Clock) AdvanceWatermarkFloor(t time.Time) error {
 			return diskerr.WriteFailed(fmt.Errorf("write watermark floor file %s: %w", path, err))
 		}
 	}
-	c.watermarkFloor = t
+	c.watermarkFloor = opt.Some(s)
 	if c.clock != nil {
-		c.clock.Advance(t.Add(time.Nanosecond))
+		c.clock.Advance(s.Next())
 	}
 	return nil
 }

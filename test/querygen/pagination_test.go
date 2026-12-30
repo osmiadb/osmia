@@ -964,9 +964,12 @@ func TestRoaringMultiChunkIndexEquivalence(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		lt := n.Machine().Views().LeaderTime()
+		var stamp ids.Stamp
+		if last, ok := n.Machine().Views().LeaderTime().Get(); ok {
+			stamp = last.Next()
+		}
 		entry, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime:     lt,
+			LeaderTime:     stamp,
 			CatalogVersion: catVer,
 			Mutations:      []logentry.Mutation{logentry.TablePut{Key: ctrKey, Value: ctrVal}},
 		})

@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
@@ -82,7 +83,7 @@ func TestLockWindowStreamMutate(t *testing.T) {
 		defer statemachine.SetCommitHook(nil)
 
 		rawL2 := mustEncode(t, logentry.Entry{
-			LeaderTime: t0.Add(time.Second),
+			LeaderTime: ids.StampOf(t0.Add(time.Second)),
 			Mutations: []logentry.Mutation{
 				emit(1, 2, "a2", "a3"),
 				dropStream(2),
@@ -190,7 +191,7 @@ func TestLockWindowW2TablesWrite(t *testing.T) {
 		// Prepare LSN 2: retire stream 1 seg 0 (pos 0..2), and include 4
 		// TableDeleteRanges.
 		entryL2 := logentry.Entry{
-			LeaderTime: t0.Add(time.Second),
+			LeaderTime: ids.StampOf(t0.Add(time.Second)),
 			Mutations: []logentry.Mutation{
 				deleteEvents(1, 0, 2),
 				delRange("r/a", "r/b"),
@@ -522,10 +523,10 @@ func TestFaultMatrixF1BeforeFlushSync(t *testing.T) {
 				if err != nil {
 					t.Fatalf("Open: %v", err)
 				}
-				e1 := mustEncode(t, logentry.Entry{LeaderTime: t0, Mutations: []logentry.Mutation{
+				e1 := mustEncode(t, logentry.Entry{LeaderTime: ids.StampOf(t0), Mutations: []logentry.Mutation{
 					emit(1, 0, "e0"),
 				}})
-				e2 := mustEncode(t, logentry.Entry{LeaderTime: t0.Add(time.Second), Mutations: []logentry.Mutation{tc.mut}})
+				e2 := mustEncode(t, logentry.Entry{LeaderTime: ids.StampOf(t0.Add(time.Second)), Mutations: []logentry.Mutation{tc.mut}})
 				if err := m.Apply(1, e1); err != nil {
 					t.Fatalf("Apply(1): %v", err)
 				}
@@ -609,8 +610,8 @@ func TestFaultMatrixF3AfterFlushStreamReclaim(t *testing.T) {
 				if err != nil {
 					t.Fatalf("Open: %v", err)
 				}
-				e1 := mustEncode(t, logentry.Entry{LeaderTime: t0, Mutations: []logentry.Mutation{emit(1, 0, tc.emitEvs...)}})
-				e2 := mustEncode(t, logentry.Entry{LeaderTime: t0.Add(time.Second), Mutations: []logentry.Mutation{tc.del}})
+				e1 := mustEncode(t, logentry.Entry{LeaderTime: ids.StampOf(t0), Mutations: []logentry.Mutation{emit(1, 0, tc.emitEvs...)}})
+				e2 := mustEncode(t, logentry.Entry{LeaderTime: ids.StampOf(t0.Add(time.Second)), Mutations: []logentry.Mutation{tc.del}})
 				if err := m.Apply(1, e1); err != nil {
 					t.Fatalf("Apply(1): %v", err)
 				}
@@ -650,8 +651,8 @@ func TestFaultMatrixF4ViewCloseDelayedReclaim(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Open: %v", err)
 			}
-			e1 := mustEncode(t, logentry.Entry{LeaderTime: t0, Mutations: []logentry.Mutation{emit(1, 0, "e0", "e1", "e2", "e3")}})
-			e2 := mustEncode(t, logentry.Entry{LeaderTime: t0.Add(time.Second), Mutations: []logentry.Mutation{deleteEvents(1, 0, 2)}})
+			e1 := mustEncode(t, logentry.Entry{LeaderTime: ids.StampOf(t0), Mutations: []logentry.Mutation{emit(1, 0, "e0", "e1", "e2", "e3")}})
+			e2 := mustEncode(t, logentry.Entry{LeaderTime: ids.StampOf(t0.Add(time.Second)), Mutations: []logentry.Mutation{deleteEvents(1, 0, 2)}})
 			if err := m.Apply(1, e1); err != nil {
 				t.Fatalf("Apply(1): %v", err)
 			}
@@ -687,8 +688,8 @@ func TestFaultMatrixF4ViewCloseDelayedReclaim(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Open: %v", err)
 			}
-			e1 := mustEncode(t, logentry.Entry{LeaderTime: t0, Mutations: []logentry.Mutation{emit(1, 0, "e0", "e1", "e2", "e3", "e4", "e5")}})
-			e2 := mustEncode(t, logentry.Entry{LeaderTime: t0.Add(time.Second), Mutations: []logentry.Mutation{deleteEvents(1, 0, 3)}})
+			e1 := mustEncode(t, logentry.Entry{LeaderTime: ids.StampOf(t0), Mutations: []logentry.Mutation{emit(1, 0, "e0", "e1", "e2", "e3", "e4", "e5")}})
+			e2 := mustEncode(t, logentry.Entry{LeaderTime: ids.StampOf(t0.Add(time.Second)), Mutations: []logentry.Mutation{deleteEvents(1, 0, 3)}})
 			if err := m.Apply(1, e1); err != nil {
 				t.Fatalf("Apply(1): %v", err)
 			}
@@ -726,7 +727,7 @@ func TestFaultMatrixF5StreamCorruption(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Open: %v", err)
 			}
-			e1 := mustEncode(t, logentry.Entry{LeaderTime: t0, Mutations: []logentry.Mutation{emit(1, 0, "ev0", "ev1")}})
+			e1 := mustEncode(t, logentry.Entry{LeaderTime: ids.StampOf(t0), Mutations: []logentry.Mutation{emit(1, 0, "ev0", "ev1")}})
 			if err := m.Apply(1, e1); err != nil {
 				t.Fatalf("Apply(1): %v", err)
 			}

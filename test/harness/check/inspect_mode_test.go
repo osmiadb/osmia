@@ -10,6 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/storage/kv"
@@ -70,7 +71,7 @@ func TestInspectModeOpensLeaveBytesUnchanged(t *testing.T) {
 	}
 	e := logentry.Entry{
 		LSN:        1,
-		LeaderTime: time.Unix(1, 0),
+		LeaderTime: ids.StampOf(time.Unix(1, 0)),
 		Mutations: []logentry.Mutation{
 			logentry.TablePut{Key: []byte{0x01, 'a'}, Value: []byte("one")},
 			logentry.TablePut{Key: []byte{0x01, 'b'}, Value: []byte("two")},

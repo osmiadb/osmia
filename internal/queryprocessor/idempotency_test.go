@@ -192,7 +192,7 @@ func TestTheRecordHoldsTheLeaderTimeOfItsEntry(t *testing.T) {
 	if !ok {
 		t.Fatal("the state has no record of the key")
 	}
-	at := lastEntry(t, e).LeaderTime
+	at := lastEntry(t, e).LeaderTime.Time()
 	if r.Kind != idempotency.RecordOfExecuteTx || r.Hash != [sha256.Size]byte{7} || !r.Committed.Equal(at) || !r.Expires.Equal(at.Add(90*time.Minute)) || string(r.Response) != "response" {
 		t.Fatalf("the record is %+v, want a batch with the hash 7, the commit time %v, the expiry %v, and the response \"response\"", r, at, at.Add(90*time.Minute))
 	}
@@ -218,13 +218,15 @@ func TestAKeyedBatchThatFailsRecordsNothing(t *testing.T) {
 // runs as a new transaction, and records a new first response.
 func TestARequestAtTheExpiryTimeRunsAgain(t *testing.T) {
 	c := &setClock{now: t0}
-	l := newEnv(t, true).start(t, c)
+	e := newEnv(t, true)
+	l := e.start(t, c)
 	batch(t, l, step(createIDs))
 	first := &keyedRun{key: "k", ttl: time.Hour, hash: 1, response: "first"}
 	first.ran(t, l, step(insert1))
-	c.set(t0.Add(time.Hour - time.Nanosecond))
+	exp := lastEntry(t, e).LeaderTime.Time().Add(time.Hour)
+	c.set(exp.Add(-time.Nanosecond))
 	(&keyedRun{key: "k", ttl: time.Hour, hash: 1, response: "x"}).replayed(t, l, "first", step(insert2))
-	c.set(t0.Add(time.Hour))
+	c.set(exp)
 	(&keyedRun{key: "k", ttl: time.Hour, hash: 1, response: "second"}).ran(t, l, step(insert2))
 	(&keyedRun{key: "k", ttl: time.Hour, hash: 1, response: "y"}).replayed(t, l, "second", step(insert2))
 	if n := count(t, l); n != 2 {
@@ -480,13 +482,14 @@ func TestARemovalRemovesTheExpiredRecords(t *testing.T) {
 	}
 	batch(t, l, step(createIDs))
 	(&keyedRun{key: "short", ttl: time.Second, hash: 1, response: "s"}).ran(t, l, step(deleteNoMatch))
+	shortExp := lastEntry(t, e).LeaderTime.Time().Add(time.Second)
 	(&keyedRun{key: "long", ttl: time.Hour, hash: 1, response: "long"}).ran(t, l, step(deleteNoMatch))
 	longKey, err := idempotency.RecordKey(tenant.Key{}, "long")
 	if err != nil {
 		t.Fatal(err)
 	}
 	wantRecords(t, metrics, 2, -1)
-	c.set(t0.Add(time.Second))
+	c.set(shortExp)
 	if err := removeAll(t.Context(), l); err != nil {
 		t.Fatal(err)
 	}

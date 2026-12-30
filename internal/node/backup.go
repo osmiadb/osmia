@@ -56,7 +56,7 @@ func (h nodeBackupHost) closeCutAtStop(ctx context.Context) (time.Time, error) {
 			return time.Time{}, err
 		}
 		if cut.IsZero() {
-			cut = closed
+			cut = closed.Time()
 		}
 	}
 	return cut.UTC(), nil
@@ -148,9 +148,9 @@ type heldCheckpointAdapter struct {
 	held *statemachine.HeldSnapshot
 }
 
-func (a heldCheckpointAdapter) LSN() logentry.LSN            { return a.held.LSN() }
-func (a heldCheckpointAdapter) LeaderTime() time.Time        { return a.held.LeaderTime() }
-func (a heldCheckpointAdapter) CatalogVersion() logentry.LSN { return a.held.CatalogVersion() }
+func (a heldCheckpointAdapter) LSN() logentry.LSN              { return a.held.LSN() }
+func (a heldCheckpointAdapter) LeaderTime() opt.Val[ids.Stamp] { return a.held.LeaderTime() }
+func (a heldCheckpointAdapter) CatalogVersion() logentry.LSN   { return a.held.CatalogVersion() }
 
 func (a heldCheckpointAdapter) Files() []backup.CheckpointFile {
 	files := a.held.Files()

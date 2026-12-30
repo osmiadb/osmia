@@ -24,6 +24,7 @@ import (
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/journal/mem"
 	"github.com/osmiadb/osmia/internal/logging"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // setLog is a Journal whose state of the leadership the test sets.
@@ -149,14 +150,14 @@ func TestATermThatEndsBeforeItsApplyDoesNotStart(t *testing.T) {
 // time and UUIDs that do not go back across the shards.
 func TestATermRaisesTheSharedLeaderClock(t *testing.T) {
 	n, _ := openLead(t)
-	shared := n.termClock.Raise(time.Time{})
+	shared := n.termClock.Raise(opt.None[ids.Stamp]())
 	floor := n.o.Clock.Now().Add(time.Hour)
 	before := shared.NewV7()
-	if got := n.termClock.Raise(floor); got != shared {
+	if got := n.termClock.Raise(opt.Some(ids.StampOf(floor))); got != shared {
 		t.Fatal("a term with a later floor replaced the LeaderClock of the node")
 	}
-	if got := shared.Now(); got.Before(floor) {
-		t.Errorf("after a term with the floor %s, the shared leader time is %s", floor, got)
+	if got := shared.Now(); got < ids.StampOf(floor) {
+		t.Errorf("after a term with the floor %s, the shared leader time is %d", floor, got)
 	}
 	if u := shared.NewV7(); bytes.Compare(u[:], before[:]) <= 0 || int64(binary.BigEndian.Uint64(u[:8])>>16) <= floor.UnixMilli() {
 		t.Errorf("after a term with the floor %s, the UUID %s is not after the floor", floor, u)

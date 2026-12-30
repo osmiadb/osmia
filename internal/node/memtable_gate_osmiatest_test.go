@@ -20,6 +20,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
@@ -116,7 +117,7 @@ func TestLiveApplyNeverBlocksOnFlushOrHoldWaiter(t *testing.T) {
 		encodePut := func(lsn logentry.LSN, key string, val []byte) []byte {
 			t.Helper()
 			data, err := logentry.EncodeEntry(logentry.Entry{
-				LeaderTime: time.Unix(1_700_000_000+int64(lsn), 0),
+				LeaderTime: ids.StampOf(time.Unix(1_700_000_000+int64(lsn), 0)),
 				Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte(key), Value: val}},
 			})
 			if err != nil {
@@ -208,7 +209,7 @@ func TestLiveApplyNeverBlocksOnFlushOrHoldWaiter(t *testing.T) {
 				muts = append(muts, logentry.TableDeleteRange{Lower: lo, Upper: hi})
 			}
 			data, err := logentry.EncodeEntry(logentry.Entry{
-				LeaderTime: time.Unix(1_700_000_000+int64(lsn), 0),
+				LeaderTime: ids.StampOf(time.Unix(1_700_000_000+int64(lsn), 0)),
 				Mutations:  muts,
 			})
 			if err != nil {
@@ -283,7 +284,7 @@ func TestLiveApplyNeverBlocksOnFlushOrHoldWaiter(t *testing.T) {
 				ans, err := sh.currentAdj().Commit(t.Context(), commitrequest.Request{
 					Snapshot:           sh.log.CommittedLSN(),
 					BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
-					MinCommitTime:      time.Unix(1_700_000_500, 0),
+					MinCommitTime:      opt.Some(ids.StampOf(time.Unix(1_700_000_500, 0))),
 					Mutations:          []logentry.Mutation{logentry.TablePut{Key: []byte("live/k"), Value: []byte("v")}},
 					DiskFullPolicy:     commitrequest.DiskFullRejectClient,
 				})
@@ -325,7 +326,7 @@ func TestLiveApplyNeverBlocksOnFlushOrHoldWaiter(t *testing.T) {
 			var sawFull bool
 			for i := range 200 {
 				data, err := logentry.EncodeEntry(logentry.Entry{
-					LeaderTime: time.Unix(1_700_000_500+int64(i), 0),
+					LeaderTime: ids.StampOf(time.Unix(1_700_000_500+int64(i), 0)),
 					Mutations:  []logentry.Mutation{logentry.TablePut{Key: fmt.Appendf(nil, "g%06d", i), Value: payload}},
 				})
 				if err != nil {

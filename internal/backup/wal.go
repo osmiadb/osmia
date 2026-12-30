@@ -433,12 +433,12 @@ func (s *Shipper) readWALBatch(
 		if derr != nil {
 			return fmt.Errorf("decode WAL entry of shard %q at LSN %d: %w", shardID, lsn, derr)
 		}
-		if entry.LeaderTime.After(cut) || len(b.payload) > 0 && len(b.payload)+len(data)+walFrameOverhead+64 > maxWALObjectBytes {
+		if entry.LeaderTime.Time().After(cut) || len(b.payload) > 0 && len(b.payload)+len(data)+walFrameOverhead+64 > maxWALObjectBytes {
 			return errWALBatchFull
 		}
 		meta := backupfmt.WalEntryMeta{
 			LSN:            lsn,
-			Time:           backupfmt.UnixNanos(entry.LeaderTime.UTC().UnixNano()),
+			Time:           backupfmt.UnixNanos(entry.LeaderTime.Time().UTC().UnixNano()),
 			CatalogVersion: ids.CatalogVersion(entry.CatalogVersion),
 			ShardMapEpoch:  entry.ShardMapEpoch,
 			RefLSN:         entry.RefLSN,

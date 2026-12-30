@@ -60,7 +60,7 @@ func TestTheEncodingRefusesAStreamDeleteThatNoBuildCanApply(t *testing.T) {
 		for _, r := range c.d.Ranges {
 			msg.Ranges = append(msg.Ranges, &internalv1.StreamPositionRange{Start: uint64(r.Start), End: uint64(r.End)})
 		}
-		data := marshal(t, &internalv1.Entry{LeaderTime: timestamppb.New(t0), Effects: []*internalv1.Effect{{Kind: &internalv1.Effect_StreamDelete{StreamDelete: msg}}}})
+		data := marshal(t, &internalv1.Entry{LeaderTime: timestamppb.New(t0.Time()), Effects: []*internalv1.Effect{{Kind: &internalv1.Effect_StreamDelete{StreamDelete: msg}}}})
 		if _, err := logentry.DecodeEntry(5, data); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: DecodeEntry error = %v, want one that says %q", c.name, err, c.want)
 		}

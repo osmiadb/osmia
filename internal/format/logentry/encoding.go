@@ -23,9 +23,9 @@ import (
 // refuses to apply such an entry, so the leader must not pass it to the
 // Journal.
 func EncodeEntry(e Entry) ([]byte, error) {
-	ts := timestamppb.New(e.LeaderTime)
+	ts := timestamppb.New(e.LeaderTime.Time())
 	if err := ts.CheckValid(); err != nil {
-		return nil, fmt.Errorf("encode the entry: the leader time %s is outside the years 1 to 9999: %w", e.LeaderTime.UTC().Format(time.RFC3339Nano), err)
+		return nil, fmt.Errorf("encode the entry: the leader time %s is outside the years 1 to 9999: %w", e.LeaderTime.Time().UTC().Format(time.RFC3339Nano), err)
 	}
 	msg := &internalv1.Entry{
 		LeaderTime:     ts,
@@ -121,7 +121,7 @@ func DecodeEntry(lsn LSN, data []byte) (Entry, error) {
 	}
 	e := Entry{
 		LSN:            lsn,
-		LeaderTime:     msg.LeaderTime.AsTime(),
+		LeaderTime:     ids.StampOf(msg.LeaderTime.AsTime()),
 		CatalogVersion: LSN(msg.GetCatalogVersion()),
 		ShardMapEpoch:  ids.ShardMapEpoch(msg.GetShardMapEpoch()),
 		TTLOrigin:      msg.GetTtlOrigin(),

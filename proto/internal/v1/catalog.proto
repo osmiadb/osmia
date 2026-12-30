@@ -628,6 +628,12 @@ message ConsumerDescriptor {
   //
   // Skip: as max_inflight.
   optional uint64 completed_max_size_bytes = 23;
+  // For CONSUMER_START_AT_TIME, whether start_at_micros was at or before the
+  // commit time of CREATE CONSUMER, so every event that becomes visible later
+  // is taken regardless of later clock steps. Absent for other start kinds.
+  //
+  // Skip: as max_inflight.
+  optional bool start_at_takes_later = 24;
 }
 
 // ScheduleDescriptor is the definition of a Schedule. A limit that the

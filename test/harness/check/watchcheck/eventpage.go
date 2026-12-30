@@ -54,7 +54,7 @@ func (pt TimelinePoint) VisibleStreamEvents(streamID ids.ObjectID, tn keyspace.T
 	for _, k := range slices.Sorted(maps.Keys(pt.kvAfter)) {
 		v := pt.kvAfter[k]
 		kb := []byte(k)
-		sid, kt, visAt, seq, err := streamkey.DecodeStreamByVisibleAtKey(kb)
+		sid, kt, _, visAt, seq, err := streamkey.DecodeStreamByVisibleAtKey(kb)
 		if err != nil || sid != streamID || kt != tn || visAt > nowMicros {
 			continue
 		}

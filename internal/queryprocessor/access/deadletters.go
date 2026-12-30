@@ -2,6 +2,7 @@ package access
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
@@ -88,7 +89,7 @@ func scanTenantDeadLetters(tx source.EventScanSource, src catalog.ReadSource, ac
 	}
 	dr := newDeadLetterReader(tx, acct, d, kt, rng.Index)
 	return tx.Scan(src, lower, upper, func(key, value []byte) error {
-		size, err := dr.size(key, value)
+		size, _, err := dr.size(key, value)
 		if err != nil {
 			return err
 		}
@@ -207,7 +208,7 @@ func MatchDeadLetters(tx source.EventScanSource, src catalog.ReadSource, acct *a
 	dr := newDeadLetterReader(tx, acct, d, kt, rng.Index)
 	cs := NewClippedScan(tx, src, keyspace.Span{Start: lower, End: upper}, false)
 	_, err = cs.Run(func(key, value []byte) error {
-		size, err := dr.size(key, value)
+		size, _, err := dr.size(key, value)
 		if err != nil {
 			return err
 		}
@@ -278,7 +279,8 @@ func ScanDeadLetterPage(tx source.EventScanSource, src catalog.ReadSource, acct 
 		}
 	}
 	po := StreamPageOptions{Reverse: opts.Reverse, ScanLimit: opts.ScanLimit}
-	return scanEventPage(tx, acct, src, lower, upper, po, newDeadLetterReader(tx, acct, d, kt, rng.Index), fn)
+	res, _, err := scanEventPage(tx, acct, src, lower, upper, po, newDeadLetterReader(tx, acct, d, kt, rng.Index), fn)
+	return res, err
 }
 
 // pageBoundary narrows the keys from lower up to upper of the index of rng,
@@ -382,44 +384,48 @@ func newDeadLetterReader(tx source.EventScanSource, acct *account.Statement, d c
 // value, and returns its size. A key of the index by event ID or by
 // ordering key names the key of the event in the DLQ, whose value the
 // reader looks up, which is no read of the transaction.
-func (r *deadLetterReader) size(key, value []byte) (int64, error) {
+func (r *deadLetterReader) size(key, value []byte) (int64, bool, error) {
 	n := len(key) + len(value)
 	switch r.index {
 	case DeadLettersByEventID:
 		_, _, id, err := consumerkey.DecodeConsumerDLQByIDKey(key)
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
 		at, err := consumerkey.DecodeConsumerTimeValue(value)
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
 		if key, value, err = r.lookup(at, id); err != nil {
-			return 0, err
+			return 0, false, err
 		}
 	case DeadLettersByOrderingKey:
 		_, _, _, at, id, err := consumerkey.DecodeConsumerDLQByOrdKey(key)
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
 		if key, value, err = r.lookup(at, id); err != nil {
-			return 0, err
+			return 0, false, err
 		}
 	case DeadLettersByTime:
 	}
 	_, _, at, id, err := consumerkey.DecodeConsumerDLQKey(key)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	d, err := consumerkey.DecodeConsumerDeadLetter(value)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if err := r.acct.Pass(n); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	r.key, r.at, r.id, r.d = key, at, id, d
-	return int64(d.Event.Size), nil
+	return int64(d.Event.Size), false, nil
+}
+
+func (r *deadLetterReader) skippedRow() ([]types.Value, error) {
+	return nil, errors.New("dead-letter reader skipped no key")
 }
 
 // lookup returns the key in the DLQ of the event id, which moved there at

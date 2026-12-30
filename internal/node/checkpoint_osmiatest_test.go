@@ -649,7 +649,7 @@ func TestAfterCutPutAndDeleteLeaveWALWithinOneHour(t *testing.T) {
 		}
 
 		firstEntry, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime: vc.Now(),
+			LeaderTime: ids.StampOf(vc.Now()),
 			Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte("initial-key"), Value: []byte("initial-value")}},
 		})
 		if err != nil {
@@ -663,14 +663,14 @@ func TestAfterCutPutAndDeleteLeaveWALWithinOneHour(t *testing.T) {
 		marker := []byte("deleted-after-cut-sentinel-0123456789")
 		key := []byte("ephemeral-after-cut-key")
 		putEntry, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime: vc.Now(),
+			LeaderTime: ids.StampOf(vc.Now()),
 			Mutations:  []logentry.Mutation{logentry.TablePut{Key: key, Value: marker}},
 		})
 		if err != nil {
 			t.Fatalf("encode put entry: %v", err)
 		}
 		delEntry, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime: vc.Now(),
+			LeaderTime: ids.StampOf(vc.Now()),
 			Mutations:  []logentry.Mutation{logentry.TableDeleteRange{Lower: key, Upper: append(bytes.Clone(key), 0)}},
 		})
 		if err != nil {

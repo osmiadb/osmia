@@ -136,11 +136,11 @@ func TestABatchRunsAgainFromANewSnapshotAtTheTimeOfItsStart(t *testing.T) {
 	if len(c.runs) != 2 || c.alone() != 0 {
 		t.Fatalf("A ran %+v, want two runs at the same time as the others", c.runs)
 	}
-	first, second := c.runs[0].snapshot, c.runs[1].snapshot
+	second := c.runs[1].snapshot
 	if second.LSN() < c.committed[0] {
 		t.Errorf("the second run of A read the state at LSN %d, before the entry of the batch that it conflicted with at LSN %d", second.LSN(), c.committed[0])
 	}
-	if want := first.Taken().Add(c.took); !second.Taken().Equal(want) {
+	if want := t0.Add(c.took); !second.Taken().Equal(want) {
 		t.Errorf("the snapshot of the second run of A has the leader time %s, want %s, the time of the start of that run", second.Taken(), want)
 	}
 	if res[0].MatchedCount != opt.Some[uint64](1) || res[0].ChangedCount != opt.Some[uint64](1) {

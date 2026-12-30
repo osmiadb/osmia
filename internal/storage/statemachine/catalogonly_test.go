@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
@@ -51,7 +52,7 @@ func TestACatalogMachineHasTheTablesAlone(t *testing.T) {
 	}
 	applyAll(t, m, entry{at: t0, mutations: []logentry.Mutation{put("a", "1"), put("b", "2")}}, entry{at: t0.Add(time.Second), mutations: []logentry.Mutation{del("a")}})
 	for _, mut := range []logentry.Mutation{emit(1, 0, "e0"), deleteEvents(1, 0, 1)} {
-		data := mustEncode(t, logentry.Entry{LeaderTime: t0.Add(time.Second), Mutations: []logentry.Mutation{put("c", "3"), mut}})
+		data := mustEncode(t, logentry.Entry{LeaderTime: ids.StampOf(t0.Add(time.Second)), Mutations: []logentry.Mutation{put("c", "3"), mut}})
 		if err := m.Apply(3, data); err == nil {
 			t.Fatalf("Apply of an entry with %T = nil, want an error", mut)
 		}

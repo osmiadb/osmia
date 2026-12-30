@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
@@ -66,7 +67,7 @@ func entries(t testing.TB, n int) [][]byte {
 		case 17:
 			mutations = append(mutations, logentry.StreamDelete{Stream: 1, Ranges: []logentry.StreamPosRange{{Start: 1, End: 3}}})
 		}
-		data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: t0.Add(time.Duration(i/2) * time.Millisecond), Mutations: mutations})
+		data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: ids.StampOf(t0.Add(time.Duration(i) * time.Millisecond)), Mutations: mutations})
 		if err != nil {
 			t.Fatalf("EncodeEntry: %v", err)
 		}

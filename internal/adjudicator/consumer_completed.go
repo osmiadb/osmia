@@ -236,7 +236,8 @@ func (cc *consumerCompleted) prefetch(c *runConsumer, items []completedPrefetch)
 	// Round 2: preload 0x03 windows for tenants whose oldest completed record
 	// is replaced, plus 0x10 and bucket spans when a bucket/shard oldest time
 	// may advance.
-	tenantNeed := map[string]int{}
+	tenantOldHit := map[string]bool{}
+	tenantOlderCount := map[string]int{}
 	tenantObj := map[string]keyspace.Tenant{}
 	bucketNeed := map[uint16]bool{}
 	shardNeed := false
@@ -252,9 +253,12 @@ func (cc *consumerCompleted) prefetch(c *runConsumer, items []completedPrefetch)
 		}
 		part := string(it.t.part)
 		tc := tCountsMap[part]
-		if oldTOld, ok := tc.OldestCompletedAt.Get(); ok && oldRec.CompletedAt == oldTOld && cc.core.now > oldRec.CompletedAt {
-			tenantNeed[part]++
+		if oldTOld, ok := tc.OldestCompletedAt.Get(); ok && cc.core.now > oldRec.CompletedAt {
+			tenantOlderCount[part]++
 			tenantObj[part] = it.t.tenant
+			if oldRec.CompletedAt == oldTOld {
+				tenantOldHit[part] = true
+			}
 		}
 		bucketID := it.t.tenant.Bucket()
 		if oldBOld, ok := bOldestMap[bucketID].Get(); ok && oldRec.CompletedAt == oldBOld {
@@ -263,6 +267,10 @@ func (cc *consumerCompleted) prefetch(c *runConsumer, items []completedPrefetch)
 		if hadSOldest && oldRec.CompletedAt == oldSOldest {
 			shardNeed = true
 		}
+	}
+	tenantNeed := make(map[string]int, len(tenantOldHit))
+	for part := range tenantOldHit {
+		tenantNeed[part] = tenantOlderCount[part]
 	}
 	for _, part := range slices.Sorted(maps.Keys(tenantNeed)) {
 		n := tenantNeed[part]

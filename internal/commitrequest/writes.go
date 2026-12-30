@@ -341,7 +341,7 @@ func dlqBound(c ids.ObjectID, tenant keyspace.Tenant, items []DeadLetter) (b wri
 		b.add(consumerkey.ConsumerDLQAgeKey(c, it.DeadLetteredAt, tenant))
 		b.add(consumerkey.ConsumerHeldPosKey(c, tenant, consumerkey.HeldByDLQ, 0))
 		b.n += consumerHeldBytes
-		b.add(consumerkey.ConsumerSeekSkipKey(c, tenant, 0, 0))
+		b.add(consumerkey.ConsumerSeekSkipKey(c, tenant, 0, 0, 0))
 	}
 	b.add(consumerkey.ConsumerDLQAgeKey(c, 0, tenant))
 	b.add(consumerkey.ConsumerTenantStatsKey(c, tenant))

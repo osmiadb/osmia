@@ -18,7 +18,7 @@ import (
 func TestCheckRemovedKeysStreamFalsification(t *testing.T) {
 	encode := func(t *testing.T, lsn logentry.LSN, muts ...logentry.Mutation) history.Commit {
 		t.Helper()
-		b, err := logentry.EncodeEntry(logentry.Entry{LSN: lsn, LeaderTime: time.Unix(int64(lsn), 0), Mutations: muts})
+		b, err := logentry.EncodeEntry(logentry.Entry{LSN: lsn, LeaderTime: ids.StampOf(time.Unix(int64(lsn), 0)), Mutations: muts})
 		if err != nil {
 			t.Fatal(err)
 		}

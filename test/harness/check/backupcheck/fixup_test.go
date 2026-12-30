@@ -398,7 +398,8 @@ func TestCheckRestoreDMLJobsAndFalsifiability(t *testing.T) {
 			}
 			if len(muts) > 0 {
 				next := m.AppliedLSN() + 1
-				enc, err := logentry.EncodeEntry(logentry.Entry{LSN: next, LeaderTime: m.LeaderTime(), CatalogVersion: catVer, Mutations: muts})
+				last, _ := m.LeaderTime().Get()
+				enc, err := logentry.EncodeEntry(logentry.Entry{LSN: next, LeaderTime: last.Next(), CatalogVersion: catVer, Mutations: muts})
 				if err != nil {
 					t.Fatal(err)
 				}

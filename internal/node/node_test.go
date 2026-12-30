@@ -57,7 +57,7 @@ func TestCloseWritesOutTheEntriesThatWait(t *testing.T) {
 	const n = 50
 	for i := range n {
 		data, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime: time.Unix(int64(i), 0),
+			LeaderTime: ids.StampOf(time.Unix(int64(i), 0)),
 			Mutations:  []logentry.Mutation{logentry.TablePut{Key: fmt.Appendf(nil, "k%d", i), Value: []byte("v")}},
 		})
 		if err != nil {
@@ -377,7 +377,7 @@ func sizedEntries(t *testing.T, n int) ([][]byte, int64) {
 	out := make([][]byte, n)
 	for i := range n {
 		data, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime: time.Unix(int64(1_700_000_000+i), 0),
+			LeaderTime: ids.StampOf(time.Unix(int64(1_700_000_000+i), 0)),
 			Mutations:  []logentry.Mutation{logentry.TablePut{Key: fmt.Appendf(nil, "k%03d", i), Value: bytes.Repeat([]byte("v"), 100)}},
 		})
 		if err != nil {
@@ -565,7 +565,7 @@ func TestTheNodeStopsWhenTheRemovalOfTheRecordsFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: time.Unix(1, 0), Mutations: []logentry.Mutation{logentry.TablePut{Key: append(prefix, 'k'), Value: []byte{1}}}})
+	data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: ids.StampOf(time.Unix(1, 0)), Mutations: []logentry.Mutation{logentry.TablePut{Key: append(prefix, 'k'), Value: []byte{1}}}})
 	if err != nil {
 		t.Fatal(err)
 	}

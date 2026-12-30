@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/test/harness/history"
 
@@ -313,7 +314,7 @@ func TestTheKeptCommitsHoldTheRangeDeletesOfADrop(t *testing.T) {
 }
 
 func TestTheHistoryKeepsARangeDelete(t *testing.T) {
-	e := logentry.Entry{LeaderTime: time.Date(2026, time.March, 1, 0, 0, 0, 0, time.UTC), Mutations: []logentry.Mutation{
+	e := logentry.Entry{LeaderTime: ids.StampOf(time.Date(2026, time.March, 1, 0, 0, 0, 0, time.UTC)), Mutations: []logentry.Mutation{
 		logentry.TablePut{Key: []byte("k1"), Value: []byte("a")},
 		logentry.TableDeleteRange{Lower: []byte("k2"), Upper: []byte("k5")},
 	}}

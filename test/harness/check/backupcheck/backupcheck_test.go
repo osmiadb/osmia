@@ -177,7 +177,7 @@ func buildSynthArchiveBuilder(
 		if len(muts) > 0 {
 			enc, err := logentry.EncodeEntry(logentry.Entry{
 				LSN:        1,
-				LeaderTime: time.Unix(0, int64(tBase)).UTC(),
+				LeaderTime: ids.StampOf(time.Unix(0, int64(tBase)).UTC()),
 				Mutations:  muts,
 			})
 			if err != nil {
@@ -355,7 +355,11 @@ func materializeRestored(t *testing.T, objs map[string][]byte, sm shardmap.Map, 
 		}
 		if len(muts) > 0 {
 			next := m.AppliedLSN() + 1
-			enc, err := logentry.EncodeEntry(logentry.Entry{LSN: next, LeaderTime: m.LeaderTime(), CatalogVersion: catVer, Mutations: muts})
+			stamp := ids.Stamp(0)
+			if last, ok := m.LeaderTime().Get(); ok {
+				stamp = last.Next()
+			}
+			enc, err := logentry.EncodeEntry(logentry.Entry{LSN: next, LeaderTime: stamp, CatalogVersion: catVer, Mutations: muts})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -411,7 +415,7 @@ func TestCheckRestoreAndFalsifiability(t *testing.T) {
 				return
 			}
 			enc, err := logentry.EncodeEntry(logentry.Entry{
-				LSN: 1, LeaderTime: time.Unix(0, int64(tBase)).UTC(),
+				LSN: 1, LeaderTime: ids.StampOf(time.Unix(0, int64(tBase)).UTC()),
 				Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte{0x01, 'x'}, Value: []byte("extra")}},
 			})
 			if err != nil {
@@ -485,13 +489,13 @@ func TestCheckRestoreOutboxCausalAndOver64Shards(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	emitHour, ok := outboxkey.OutboxHour(ids.EpochMicros(t1 / 1000))
+	emitHour, ok := outboxkey.OutboxHour(ids.Stamp(t1 / 1000))
 	if !ok {
 		t.Fatal("OutboxHour failed")
 	}
 	metaVal := outboxkey.EncodeOutboxEntry(outboxkey.OutboxEntry{
 		EventID:         evID,
-		EmittedAtMicros: ids.EpochMicros(t1 / 1000),
+		EmittedAtMicros: ids.Stamp(t1 / 1000),
 		EmitHour:        emitHour,
 	})
 	payloadKey, err := outboxkey.OutboxPayloadKey(emitHour, grp, pos)
@@ -500,7 +504,7 @@ func TestCheckRestoreOutboxCausalAndOver64Shards(t *testing.T) {
 	}
 	payloadVal, err := outboxkey.EncodeOutboxPayload(outboxkey.OutboxPayload{
 		EventID:         evID,
-		EmittedAtMicros: ids.EpochMicros(t1 / 1000),
+		EmittedAtMicros: ids.Stamp(t1 / 1000),
 		OriginShardID:   shardmap.DataShardID(1),
 		Columns:         []byte("body"),
 	})
@@ -519,7 +523,7 @@ func TestCheckRestoreOutboxCausalAndOver64Shards(t *testing.T) {
 		shardmap.DataShardID(1): {{
 			meta: backupfmt.WalEntryMeta{LSN: 1, Time: t1, ShardMapEpoch: 1},
 			entry: logentry.Entry{
-				LSN: 1, LeaderTime: time.Unix(0, int64(t1)).UTC(), ShardMapEpoch: 1,
+				LSN: 1, LeaderTime: ids.StampOf(time.Unix(0, int64(t1)).UTC()), ShardMapEpoch: 1,
 				Mutations: []logentry.Mutation{
 					logentry.TablePut{Key: metaKey, Value: metaVal},
 					logentry.TablePut{Key: payloadKey, Value: payloadVal},
@@ -529,7 +533,7 @@ func TestCheckRestoreOutboxCausalAndOver64Shards(t *testing.T) {
 		shardmap.DataShardID(2): {{
 			meta: backupfmt.WalEntryMeta{LSN: 1, Time: t3, ShardMapEpoch: 1},
 			entry: logentry.Entry{
-				LSN: 1, LeaderTime: time.Unix(0, int64(t3)).UTC(), ShardMapEpoch: 1,
+				LSN: 1, LeaderTime: ids.StampOf(time.Unix(0, int64(t3)).UTC()), ShardMapEpoch: 1,
 				Mutations: []logentry.Mutation{logentry.TablePut{Key: inboxKey, Value: []byte{1}}},
 			},
 		}},
@@ -571,14 +575,14 @@ func TestCheckRestoreOutboxCausalAndOver64Shards(t *testing.T) {
 			shardmap.GlobalID: {{
 				meta: backupfmt.WalEntryMeta{LSN: 1, Time: t1, ShardMapEpoch: 1},
 				entry: logentry.Entry{
-					LSN: 1, LeaderTime: time.Unix(0, int64(t1)).UTC(), ShardMapEpoch: 1,
+					LSN: 1, LeaderTime: ids.StampOf(time.Unix(0, int64(t1)).UTC()), ShardMapEpoch: 1,
 					Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte("g"), Value: []byte("v")}},
 				},
 			}},
 			shardmap.DataShardID(1): {{
 				meta: backupfmt.WalEntryMeta{LSN: 1, Time: t1, ShardMapEpoch: 1, RefLSN: opt.Some(logentry.LSN(1))},
 				entry: logentry.Entry{
-					LSN: 1, LeaderTime: time.Unix(0, int64(t1)).UTC(), ShardMapEpoch: 1, RefLSN: opt.Some(logentry.LSN(1)),
+					LSN: 1, LeaderTime: ids.StampOf(time.Unix(0, int64(t1)).UTC()), ShardMapEpoch: 1, RefLSN: opt.Some(logentry.LSN(1)),
 					Mutations: []logentry.Mutation{
 						logentry.TablePut{Key: metaKey, Value: metaVal},
 						logentry.TablePut{Key: payloadKey, Value: payloadVal},
@@ -588,7 +592,7 @@ func TestCheckRestoreOutboxCausalAndOver64Shards(t *testing.T) {
 			shardmap.DataShardID(2): {{
 				meta: backupfmt.WalEntryMeta{LSN: 1, Time: t3, ShardMapEpoch: 1},
 				entry: logentry.Entry{
-					LSN: 1, LeaderTime: time.Unix(0, int64(t3)).UTC(), ShardMapEpoch: 1,
+					LSN: 1, LeaderTime: ids.StampOf(time.Unix(0, int64(t3)).UTC()), ShardMapEpoch: 1,
 					Mutations: []logentry.Mutation{logentry.TablePut{Key: inboxKey, Value: []byte{1}}},
 				},
 			}},
@@ -647,14 +651,14 @@ func TestCheckRestoreOutboxCausalAndOver64Shards(t *testing.T) {
 			shardmap.DataShardID(1): {{
 				meta: backupfmt.WalEntryMeta{LSN: 1, Time: t3, ShardMapEpoch: 1},
 				entry: logentry.Entry{
-					LSN: 1, LeaderTime: time.Unix(0, int64(t3)).UTC(), ShardMapEpoch: 1,
+					LSN: 1, LeaderTime: ids.StampOf(time.Unix(0, int64(t3)).UTC()), ShardMapEpoch: 1,
 					Mutations: []logentry.Mutation{logentry.TablePut{Key: metaKey, Value: metaVal}},
 				},
 			}},
 			shardmap.DataShardID(2): {{
 				meta: backupfmt.WalEntryMeta{LSN: 1, Time: t1, ShardMapEpoch: 1},
 				entry: logentry.Entry{
-					LSN: 1, LeaderTime: time.Unix(0, int64(t1)).UTC(), ShardMapEpoch: 1,
+					LSN: 1, LeaderTime: ids.StampOf(time.Unix(0, int64(t1)).UTC()), ShardMapEpoch: 1,
 					Mutations: []logentry.Mutation{logentry.TablePut{Key: inboxKey, Value: []byte{1}}},
 				},
 			}},
@@ -773,8 +777,9 @@ func TestCheckRestoreModesAndMediaDigests(t *testing.T) {
 				return
 			}
 			next := m.AppliedLSN() + 1
+			last, _ := m.LeaderTime().Get()
 			enc, err := logentry.EncodeEntry(logentry.Entry{
-				LSN: next, LeaderTime: m.LeaderTime(), CatalogVersion: m.CatalogVersion(),
+				LSN: next, LeaderTime: last.Next(), CatalogVersion: m.CatalogVersion(),
 				Mutations: []logentry.Mutation{logentry.TablePut{Key: tokKey, Value: []byte("leaked")}},
 			})
 			if err != nil {
@@ -801,8 +806,9 @@ func TestCheckRestoreModesAndMediaDigests(t *testing.T) {
 				return
 			}
 			next := m.AppliedLSN() + 1
+			last, _ := m.LeaderTime().Get()
 			enc, err := logentry.EncodeEntry(logentry.Entry{
-				LSN: next, LeaderTime: m.LeaderTime(), CatalogVersion: m.CatalogVersion(),
+				LSN: next, LeaderTime: last.Next(), CatalogVersion: m.CatalogVersion(),
 				Mutations: []logentry.Mutation{logentry.StreamAppend{Stream: 7, Position: 0, Events: [][]byte{[]byte("extra-ev")}}},
 			})
 			if err != nil {
@@ -846,7 +852,7 @@ func TestCheckRestoreModesAndMediaDigests(t *testing.T) {
 				return
 			}
 			enc, err := logentry.EncodeEntry(logentry.Entry{
-				LSN: 1, LeaderTime: time.Unix(0, int64(tBase)).UTC(),
+				LSN: 1, LeaderTime: ids.StampOf(time.Unix(0, int64(tBase)).UTC()),
 				Mutations: []logentry.Mutation{
 					logentry.TablePut{Key: keyspace.DescriptorKey(tblID), Value: desc},
 					logentry.TablePut{Key: mapKey, Value: []byte("k1")},
@@ -920,8 +926,9 @@ func TestCheckRestoreModesAndMediaDigests(t *testing.T) {
 				return
 			}
 			next := m.AppliedLSN() + 1
+			last, _ := m.LeaderTime().Get()
 			enc, err := logentry.EncodeEntry(logentry.Entry{
-				LSN: next, LeaderTime: m.LeaderTime(), CatalogVersion: m.CatalogVersion(),
+				LSN: next, LeaderTime: last.Next(), CatalogVersion: m.CatalogVersion(),
 				Mutations: []logentry.Mutation{logentry.TableDelete{Key: tablekey.ColumnarPartKey(tblID, partHash)}},
 			})
 			if err != nil {
@@ -963,19 +970,19 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 		t.Fatal(err)
 	}
 	makeEntry := func(ts backupfmt.UnixNanos) (outboxkey.HourBucket, []byte, []byte, []byte) {
-		h, ok := outboxkey.OutboxHour(ids.EpochMicros(ts / 1000))
+		h, ok := outboxkey.OutboxHour(ids.Stamp(ts / 1000))
 		if !ok {
 			t.Fatal("OutboxHour failed")
 		}
 		mv := outboxkey.EncodeOutboxEntry(outboxkey.OutboxEntry{
-			EventID: evID, EmittedAtMicros: ids.EpochMicros(ts / 1000), EmitHour: h,
+			EventID: evID, EmittedAtMicros: ids.Stamp(ts / 1000), EmitHour: h,
 		})
 		pk, err := outboxkey.OutboxPayloadKey(h, grp, pos)
 		if err != nil {
 			t.Fatal(err)
 		}
 		pv, err := outboxkey.EncodeOutboxPayload(outboxkey.OutboxPayload{
-			EventID: evID, EmittedAtMicros: ids.EpochMicros(ts / 1000), OriginShardID: shardmap.DataShardID(1), Columns: []byte("p"),
+			EventID: evID, EmittedAtMicros: ids.Stamp(ts / 1000), OriginShardID: shardmap.DataShardID(1), Columns: []byte("p"),
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -998,7 +1005,7 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 				{
 					meta: backupfmt.WalEntryMeta{LSN: 1, Time: t1, ShardMapEpoch: 1},
 					entry: logentry.Entry{
-						LSN: 1, LeaderTime: time.Unix(0, int64(t1)).UTC(), ShardMapEpoch: 1,
+						LSN: 1, LeaderTime: ids.StampOf(time.Unix(0, int64(t1)).UTC()), ShardMapEpoch: 1,
 						Mutations: []logentry.Mutation{
 							logentry.TablePut{Key: metaKey, Value: mv},
 							logentry.TablePut{Key: pk, Value: pv},
@@ -1008,7 +1015,7 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 				{
 					meta: backupfmt.WalEntryMeta{LSN: 2, Time: tAfter1, ShardMapEpoch: 1},
 					entry: logentry.Entry{
-						LSN: 2, LeaderTime: time.Unix(0, int64(tAfter1)).UTC(), ShardMapEpoch: 1,
+						LSN: 2, LeaderTime: ids.StampOf(time.Unix(0, int64(tAfter1)).UTC()), ShardMapEpoch: 1,
 						Mutations: []logentry.Mutation{logentry.TableDelete{Key: metaKey}},
 					},
 				},
@@ -1016,7 +1023,7 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 			shardmap.DataShardID(2): {{
 				meta: backupfmt.WalEntryMeta{LSN: 1, Time: tAfter1, ShardMapEpoch: 1},
 				entry: logentry.Entry{
-					LSN: 1, LeaderTime: time.Unix(0, int64(tAfter1)).UTC(), ShardMapEpoch: 1,
+					LSN: 1, LeaderTime: ids.StampOf(time.Unix(0, int64(tAfter1)).UTC()), ShardMapEpoch: 1,
 					Mutations: []logentry.Mutation{logentry.TablePut{Key: inboxKey, Value: []byte{1}}},
 				},
 			}},
@@ -1043,7 +1050,7 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 			shardmap.DataShardID(1): {{
 				meta: backupfmt.WalEntryMeta{LSN: 1, Time: tCut, ShardMapEpoch: 1},
 				entry: logentry.Entry{
-					LSN: 1, LeaderTime: time.Unix(0, int64(tCut)).UTC(), ShardMapEpoch: 1,
+					LSN: 1, LeaderTime: ids.StampOf(time.Unix(0, int64(tCut)).UTC()), ShardMapEpoch: 1,
 					Mutations: []logentry.Mutation{
 						logentry.TablePut{Key: metaKey, Value: mv},
 						logentry.TablePut{Key: pk, Value: pv},
@@ -1079,8 +1086,9 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 				return
 			}
 			next := m.AppliedLSN() + 1
+			last, _ := m.LeaderTime().Get()
 			enc, err := logentry.EncodeEntry(logentry.Entry{
-				LSN: next, LeaderTime: m.LeaderTime(), CatalogVersion: m.CatalogVersion(),
+				LSN: next, LeaderTime: last.Next(), CatalogVersion: m.CatalogVersion(),
 				Mutations: []logentry.Mutation{logentry.TableDelete{Key: metaKey}},
 			})
 			if err != nil {
@@ -1110,7 +1118,7 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 			shardmap.DataShardID(1): {{
 				meta: backupfmt.WalEntryMeta{LSN: 1, Time: tAfter1, ShardMapEpoch: 1},
 				entry: logentry.Entry{
-					LSN: 1, LeaderTime: time.Unix(0, int64(tAfter1)).UTC(), ShardMapEpoch: 1,
+					LSN: 1, LeaderTime: ids.StampOf(time.Unix(0, int64(tAfter1)).UTC()), ShardMapEpoch: 1,
 					Mutations: []logentry.Mutation{
 						logentry.TablePut{Key: metaKey, Value: mv},
 						logentry.TablePut{Key: pk, Value: pv},
@@ -1120,7 +1128,7 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 			shardmap.DataShardID(2): {{
 				meta: backupfmt.WalEntryMeta{LSN: 1, Time: tAfter2, ShardMapEpoch: 1},
 				entry: logentry.Entry{
-					LSN: 1, LeaderTime: time.Unix(0, int64(tAfter2)).UTC(), ShardMapEpoch: 1,
+					LSN: 1, LeaderTime: ids.StampOf(time.Unix(0, int64(tAfter2)).UTC()), ShardMapEpoch: 1,
 					Mutations: []logentry.Mutation{logentry.TablePut{Key: inboxKey, Value: []byte{1}}},
 				},
 			}},
@@ -1162,7 +1170,7 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 			shardmap.DataShardID(1): {{
 				meta: backupfmt.WalEntryMeta{LSN: 1, Time: tCut, ShardMapEpoch: 1},
 				entry: logentry.Entry{
-					LSN: 1, LeaderTime: time.Unix(0, int64(tCut)).UTC(), ShardMapEpoch: 1,
+					LSN: 1, LeaderTime: ids.StampOf(time.Unix(0, int64(tCut)).UTC()), ShardMapEpoch: 1,
 					Mutations: []logentry.Mutation{
 						logentry.TablePut{Key: metaKey, Value: mv},
 						logentry.TablePut{Key: pk, Value: pv},
@@ -1177,7 +1185,7 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 				return
 			}
 			enc, err := logentry.EncodeEntry(logentry.Entry{
-				LSN: 1, LeaderTime: time.Unix(0, int64(tCut)).UTC(), ShardMapEpoch: 1,
+				LSN: 1, LeaderTime: ids.StampOf(time.Unix(0, int64(tCut)).UTC()), ShardMapEpoch: 1,
 				Mutations: []logentry.Mutation{logentry.TablePut{Key: metaKey, Value: mv}},
 			})
 			if err != nil {
@@ -1211,7 +1219,7 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 			shardmap.DataShardID(1): {{
 				meta: backupfmt.WalEntryMeta{LSN: 1, Time: tAfter1, ShardMapEpoch: 1},
 				entry: logentry.Entry{
-					LSN: 1, LeaderTime: time.Unix(0, int64(tAfter1)).UTC(), ShardMapEpoch: 1,
+					LSN: 1, LeaderTime: ids.StampOf(time.Unix(0, int64(tAfter1)).UTC()), ShardMapEpoch: 1,
 					Mutations: []logentry.Mutation{
 						logentry.TablePut{Key: metaKey, Value: mv},
 						logentry.TablePut{Key: pk, Value: pv},
@@ -1221,7 +1229,7 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 			shardmap.DataShardID(2): {{
 				meta: backupfmt.WalEntryMeta{LSN: 1, Time: tAfter2, ShardMapEpoch: 1},
 				entry: logentry.Entry{
-					LSN: 1, LeaderTime: time.Unix(0, int64(tAfter2)).UTC(), ShardMapEpoch: 1,
+					LSN: 1, LeaderTime: ids.StampOf(time.Unix(0, int64(tAfter2)).UTC()), ShardMapEpoch: 1,
 					Mutations: []logentry.Mutation{logentry.TablePut{Key: inboxKey, Value: []byte{1}}},
 				},
 			}},
@@ -1232,7 +1240,7 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 				return
 			}
 			enc, err := logentry.EncodeEntry(logentry.Entry{
-				LSN: 1, LeaderTime: time.Unix(0, int64(tAfter2)).UTC(), ShardMapEpoch: 1,
+				LSN: 1, LeaderTime: ids.StampOf(time.Unix(0, int64(tAfter2)).UTC()), ShardMapEpoch: 1,
 				Mutations: []logentry.Mutation{logentry.TablePut{Key: retiredKey, Value: []byte{1}}},
 			})
 			if err != nil {
@@ -1262,7 +1270,7 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 			t.Fatal(err)
 		}
 		retVal, err := outboxkey.EncodeOutboxRetire(outboxkey.OutboxRetire{
-			AckTimeMicros: ids.EpochMicros(tAck6 / 1000),
+			AckTimeMicros: ids.Stamp(tAck6 / 1000),
 			EventIDs:      [][16]byte{evID},
 		})
 		if err != nil {
@@ -1292,7 +1300,7 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 		tBase1 := tSafe + backupfmt.UnixNanos(10*time.Second)
 		_, mv, pk, pv := makeEntry(tEmit)
 		emitEntry := logentry.Entry{
-			LSN: 1, LeaderTime: time.Unix(0, int64(tEmit)).UTC(), ShardMapEpoch: 1,
+			LSN: 1, LeaderTime: ids.StampOf(time.Unix(0, int64(tEmit)).UTC()), ShardMapEpoch: 1,
 			Mutations: []logentry.Mutation{
 				logentry.TablePut{Key: metaKey, Value: mv},
 				logentry.TablePut{Key: pk, Value: pv},
@@ -1413,13 +1421,13 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 			{
 				name: "event_id",
 				payload: outboxkey.OutboxPayload{
-					EventID: otherEvID, EmittedAtMicros: ids.EpochMicros(tCut / 1000), OriginShardID: shardmap.DataShardID(1), Columns: []byte("p"),
+					EventID: otherEvID, EmittedAtMicros: ids.Stamp(tCut / 1000), OriginShardID: shardmap.DataShardID(1), Columns: []byte("p"),
 				},
 			},
 			{
 				name: "emitted_at_micros",
 				payload: outboxkey.OutboxPayload{
-					EventID: evID, EmittedAtMicros: ids.EpochMicros(tAfter1 / 1000), OriginShardID: shardmap.DataShardID(1), Columns: []byte("p"),
+					EventID: evID, EmittedAtMicros: ids.Stamp(tAfter1 / 1000), OriginShardID: shardmap.DataShardID(1), Columns: []byte("p"),
 				},
 			},
 		}
@@ -1430,7 +1438,7 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 			shardmap.DataShardID(1): {{
 				meta: backupfmt.WalEntryMeta{LSN: 1, Time: tCut, ShardMapEpoch: 1},
 				entry: logentry.Entry{
-					LSN: 1, LeaderTime: time.Unix(0, int64(tCut)).UTC(), ShardMapEpoch: 1,
+					LSN: 1, LeaderTime: ids.StampOf(time.Unix(0, int64(tCut)).UTC()), ShardMapEpoch: 1,
 					Mutations: []logentry.Mutation{
 						logentry.TablePut{Key: metaKey, Value: mv},
 						logentry.TablePut{Key: pk, Value: pv},
@@ -1450,7 +1458,7 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 						return
 					}
 					enc, err := logentry.EncodeEntry(logentry.Entry{
-						LSN: 1, LeaderTime: time.Unix(0, int64(tCut)).UTC(), ShardMapEpoch: 1,
+						LSN: 1, LeaderTime: ids.StampOf(time.Unix(0, int64(tCut)).UTC()), ShardMapEpoch: 1,
 						Mutations: []logentry.Mutation{
 							logentry.TablePut{Key: metaKey, Value: mv},
 							logentry.TablePut{Key: pk, Value: badPV},
@@ -1485,7 +1493,7 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 			shardmap.DataShardID(1): {{
 				meta: backupfmt.WalEntryMeta{LSN: 1, Time: tAfter1, ShardMapEpoch: 1},
 				entry: logentry.Entry{
-					LSN: 1, LeaderTime: time.Unix(0, int64(tAfter1)).UTC(), ShardMapEpoch: 1,
+					LSN: 1, LeaderTime: ids.StampOf(time.Unix(0, int64(tAfter1)).UTC()), ShardMapEpoch: 1,
 					Mutations: []logentry.Mutation{
 						logentry.TablePut{Key: metaKey, Value: mv},
 						logentry.TablePut{Key: pk, Value: pv},
@@ -1500,7 +1508,7 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 				return
 			}
 			enc, err := logentry.EncodeEntry(logentry.Entry{
-				LSN: 1, LeaderTime: time.Unix(0, int64(tAfter1)).UTC(), ShardMapEpoch: 1,
+				LSN: 1, LeaderTime: ids.StampOf(time.Unix(0, int64(tAfter1)).UTC()), ShardMapEpoch: 1,
 				Mutations: []logentry.Mutation{logentry.TablePut{Key: pk, Value: pv}},
 			})
 			if err != nil {
@@ -1791,7 +1799,11 @@ func TestCheckRestoreJobsAndFalsifiability(t *testing.T) {
 			}
 			apply := func(ms []logentry.Mutation) {
 				next := m.AppliedLSN() + 1
-				enc, err := logentry.EncodeEntry(logentry.Entry{LSN: next, LeaderTime: m.LeaderTime(), CatalogVersion: catVer, Mutations: ms})
+				stamp := ids.Stamp(0)
+				if last, ok := m.LeaderTime().Get(); ok {
+					stamp = last.Next()
+				}
+				enc, err := logentry.EncodeEntry(logentry.Entry{LSN: next, LeaderTime: stamp, CatalogVersion: catVer, Mutations: ms})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -2075,7 +2087,7 @@ func TestCheckRestoreDatabaseHistoryChecks(t *testing.T) {
 		}{
 			shardmap.MetaID: {{
 				meta:  backupfmt.WalEntryMeta{LSN: 2, Time: at},
-				entry: logentry.Entry{LSN: 2, LeaderTime: time.Unix(0, int64(at)).UTC(), Mutations: []logentry.Mutation{mut}},
+				entry: logentry.Entry{LSN: 2, LeaderTime: ids.StampOf(time.Unix(0, int64(at)).UTC()), Mutations: []logentry.Mutation{mut}},
 			}},
 		}, tBase, tSafe)
 	}
@@ -2088,9 +2100,10 @@ func TestCheckRestoreDatabaseHistoryChecks(t *testing.T) {
 				return
 			}
 			next := m.AppliedLSN() + 1
+			last, _ := m.LeaderTime().Get()
 			enc, eerr := logentry.EncodeEntry(logentry.Entry{
 				LSN:        next,
-				LeaderTime: m.LeaderTime().Add(time.Second),
+				LeaderTime: last.Add(ids.DurationMicrosOf(time.Second)),
 				Mutations:  []logentry.Mutation{logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: val}},
 			})
 			if eerr != nil {
@@ -2262,8 +2275,8 @@ func TestCheckRestoreR1Guards(t *testing.T) {
 	// later commit that is not restorable. Only the replay of the checker can
 	// see that the floor crosses the hole.
 	t.Run("wal_lsn_gap_detected_C1", func(t *testing.T) {
-		g1 := logentry.Entry{LSN: 1, LeaderTime: time.Unix(0, int64(t1)).UTC(), Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte{0x01, 'a'}, Value: []byte("1")}}}
-		te1 := logentry.Entry{LSN: 1, LeaderTime: time.Unix(0, int64(t1)).UTC(), RefLSN: opt.Some(logentry.LSN(3)), Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte{0x01, 't'}, Value: []byte("x")}}}
+		g1 := logentry.Entry{LSN: 1, LeaderTime: ids.StampOf(time.Unix(0, int64(t1)).UTC()), Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte{0x01, 'a'}, Value: []byte("1")}}}
+		te1 := logentry.Entry{LSN: 1, LeaderTime: ids.StampOf(time.Unix(0, int64(t1)).UTC()), RefLSN: opt.Some(logentry.LSN(3)), Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte{0x01, 't'}, Value: []byte("x")}}}
 		b, hist, cid, state := buildSynthArchiveBuilder(t, oldID, sm, nil, nil, map[ids.ShardID][]struct {
 			meta  backupfmt.WalEntryMeta
 			entry logentry.Entry
@@ -2272,7 +2285,7 @@ func TestCheckRestoreR1Guards(t *testing.T) {
 			tenant:            {{meta: backupfmt.WalEntryMeta{LSN: 1, Time: t1, RefLSN: opt.Some(logentry.LSN(3))}, entry: te1}},
 		}, tBase, tSafe)
 		late := tSafe + 1
-		g3 := logentry.Entry{LSN: 3, LeaderTime: time.Unix(0, int64(late)).UTC(), Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte{0x01, 'c'}, Value: []byte("3")}}}
+		g3 := logentry.Entry{LSN: 3, LeaderTime: ids.StampOf(time.Unix(0, int64(late)).UTC()), Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte{0x01, 'c'}, Value: []byte("3")}}}
 		enc, err := logentry.EncodeEntry(g3)
 		if err != nil {
 			t.Fatal(err)
@@ -2317,9 +2330,9 @@ func TestCheckRestoreR1Guards(t *testing.T) {
 	})
 
 	t.Run("ref_lsn_floor_enforced_C2", func(t *testing.T) {
-		g1 := logentry.Entry{LSN: 1, LeaderTime: time.Unix(0, int64(t1)).UTC(), Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte{0x01, 'a'}, Value: []byte("1")}}}
-		g2 := logentry.Entry{LSN: 2, LeaderTime: time.Unix(0, int64(tSafe)).UTC(), Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte{0x01, 'b'}, Value: []byte("2")}}}
-		te1 := logentry.Entry{LSN: 1, LeaderTime: time.Unix(0, int64(t1)).UTC(), RefLSN: opt.Some(logentry.LSN(2)), Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte{0x01, 't'}, Value: []byte("x")}}}
+		g1 := logentry.Entry{LSN: 1, LeaderTime: ids.StampOf(time.Unix(0, int64(t1)).UTC()), Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte{0x01, 'a'}, Value: []byte("1")}}}
+		g2 := logentry.Entry{LSN: 2, LeaderTime: ids.StampOf(time.Unix(0, int64(tSafe)).UTC()), Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte{0x01, 'b'}, Value: []byte("2")}}}
+		te1 := logentry.Entry{LSN: 1, LeaderTime: ids.StampOf(time.Unix(0, int64(t1)).UTC()), RefLSN: opt.Some(logentry.LSN(2)), Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte{0x01, 't'}, Value: []byte("x")}}}
 		objs := buildSynthArchiveWith(t, oldID, sm, nil, nil, map[ids.ShardID][]struct {
 			meta  backupfmt.WalEntryMeta
 			entry logentry.Entry
@@ -2366,8 +2379,8 @@ func TestCheckRestoreR1Guards(t *testing.T) {
 	// first commit of the successor restores only what was written by t1,
 	// although the parent commit holds an entry at tSafe.
 	t.Run("target_clamped_to_takeover_cut_C8", func(t *testing.T) {
-		g1 := logentry.Entry{LSN: 1, LeaderTime: time.Unix(0, int64(t1)).UTC(), Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte{0x01, 'a'}, Value: []byte("early")}}}
-		g2 := logentry.Entry{LSN: 2, LeaderTime: time.Unix(0, int64(tSafe)).UTC(), Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte{0x01, 'b'}, Value: []byte("late")}}}
+		g1 := logentry.Entry{LSN: 1, LeaderTime: ids.StampOf(time.Unix(0, int64(t1)).UTC()), Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte{0x01, 'a'}, Value: []byte("early")}}}
+		g2 := logentry.Entry{LSN: 2, LeaderTime: ids.StampOf(time.Unix(0, int64(tSafe)).UTC()), Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte{0x01, 'b'}, Value: []byte("late")}}}
 		b, hist, cid, state := buildSynthArchiveBuilder(t, oldID, sm, nil, nil, map[ids.ShardID][]struct {
 			meta  backupfmt.WalEntryMeta
 			entry logentry.Entry

@@ -60,7 +60,7 @@ func TestCheckRunTransactionsChecksScheduleEnds(t *testing.T) {
 		t.Fatal(err)
 	}
 	entryBytes, err := logentry.EncodeEntry(logentry.Entry{
-		LeaderTime: base,
+		LeaderTime: ids.StampOf(base),
 		Mutations: []logentry.Mutation{
 			logentry.TablePut{Key: catalog.DescriptorKey(schedID), Value: descBytes},
 			logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "s"), Value: targetBytes},
@@ -228,18 +228,18 @@ func TestBuildEpochCommitsAndCheckRunTransactionsQuiescePipeline(t *testing.T) {
 
 	t.Run("paused Global reports OP-4 for ConsumerDeliver and ScheduleFire", func(t *testing.T) {
 		frames := []commitlog.FrameEntry{
-			mustFrame(shardmap.MetaID, 1, logentry.Entry{LeaderTime: base, Mutations: metaCatalogMuts(true)}),
+			mustFrame(shardmap.MetaID, 1, logentry.Entry{LeaderTime: ids.StampOf(base), Mutations: metaCatalogMuts(true)}),
 			mustFrame(shardmap.GlobalID, 1, logentry.Entry{
-				LeaderTime:     base,
+				LeaderTime:     ids.StampOf(base),
 				CatalogVersion: 1,
 				Mutations:      []logentry.Mutation{logentry.TablePut{Key: keyspace.ControlStateKey(), Value: mustControlBytes(true)}},
 			}),
 			mustFrame(shardmap.GlobalID, 2, logentry.Entry{
-				LeaderTime: base,
+				LeaderTime: ids.StampOf(base),
 				Mutations:  []logentry.Mutation{mustDeliverPut(ids.ObjectID(consID), 1, 11)},
 			}),
 			mustFrame(shardmap.GlobalID, 3, logentry.Entry{
-				LeaderTime: base,
+				LeaderTime: ids.StampOf(base),
 				Mutations:  []logentry.Mutation{schedFirePut},
 			}),
 		}
@@ -280,27 +280,27 @@ func TestBuildEpochCommitsAndCheckRunTransactionsQuiescePipeline(t *testing.T) {
 
 	t.Run("resumed Global reports no OP-4", func(t *testing.T) {
 		frames := []commitlog.FrameEntry{
-			mustFrame(shardmap.MetaID, 1, logentry.Entry{LeaderTime: base, Mutations: metaCatalogMuts(true)}),
+			mustFrame(shardmap.MetaID, 1, logentry.Entry{LeaderTime: ids.StampOf(base), Mutations: metaCatalogMuts(true)}),
 			mustFrame(shardmap.GlobalID, 1, logentry.Entry{
-				LeaderTime:     base,
+				LeaderTime:     ids.StampOf(base),
 				CatalogVersion: 1,
 				Mutations:      []logentry.Mutation{logentry.TablePut{Key: keyspace.ControlStateKey(), Value: mustControlBytes(true)}},
 			}),
 			mustFrame(shardmap.MetaID, 2, logentry.Entry{
-				LeaderTime: base.Add(time.Minute),
+				LeaderTime: ids.StampOf(base.Add(time.Minute)),
 				Mutations:  []logentry.Mutation{logentry.TablePut{Key: keyspace.ControlStateKey(), Value: mustControlBytes(false)}},
 			}),
 			mustFrame(shardmap.GlobalID, 2, logentry.Entry{
-				LeaderTime:     base.Add(time.Minute),
+				LeaderTime:     ids.StampOf(base.Add(time.Minute)),
 				CatalogVersion: 2,
 				Mutations:      []logentry.Mutation{logentry.TablePut{Key: keyspace.ControlStateKey(), Value: mustControlBytes(false)}},
 			}),
 			mustFrame(shardmap.GlobalID, 3, logentry.Entry{
-				LeaderTime: base.Add(time.Minute),
+				LeaderTime: ids.StampOf(base.Add(time.Minute)),
 				Mutations:  []logentry.Mutation{mustDeliverPut(ids.ObjectID(consID), 2, 12)},
 			}),
 			mustFrame(shardmap.GlobalID, 4, logentry.Entry{
-				LeaderTime: base.Add(time.Minute),
+				LeaderTime: ids.StampOf(base.Add(time.Minute)),
 				Mutations:  []logentry.Mutation{schedFirePut},
 			}),
 		}
@@ -323,15 +323,15 @@ func TestBuildEpochCommitsAndCheckRunTransactionsQuiescePipeline(t *testing.T) {
 
 	t.Run("paused Global sync entry that liquidates a Schedule reports no OP-4", func(t *testing.T) {
 		frames := []commitlog.FrameEntry{
-			mustFrame(shardmap.MetaID, 1, logentry.Entry{LeaderTime: base, Mutations: metaCatalogMuts(true)}),
+			mustFrame(shardmap.MetaID, 1, logentry.Entry{LeaderTime: ids.StampOf(base), Mutations: metaCatalogMuts(true)}),
 			mustFrame(shardmap.GlobalID, 1, logentry.Entry{
-				LeaderTime:     base,
+				LeaderTime:     ids.StampOf(base),
 				CatalogVersion: 1,
 				Mutations:      []logentry.Mutation{logentry.TablePut{Key: keyspace.ControlStateKey(), Value: mustControlBytes(true)}},
 			}),
-			mustFrame(shardmap.MetaID, 2, logentry.Entry{LeaderTime: base, Mutations: metaCatalogMuts(true)}),
+			mustFrame(shardmap.MetaID, 2, logentry.Entry{LeaderTime: ids.StampOf(base), Mutations: metaCatalogMuts(true)}),
 			mustFrame(shardmap.GlobalID, 2, logentry.Entry{
-				LeaderTime:     base,
+				LeaderTime:     ids.StampOf(base),
 				CatalogVersion: 2,
 				Mutations: []logentry.Mutation{
 					logentry.TablePut{Key: keyspace.ControlStateKey(), Value: mustControlBytes(true)},
@@ -355,14 +355,14 @@ func TestBuildEpochCommitsAndCheckRunTransactionsQuiescePipeline(t *testing.T) {
 	t.Run("paused non-Global data shard reports OP-4", func(t *testing.T) {
 		dataShard := shardmap.DefaultDataShardIDs()[0]
 		frames := []commitlog.FrameEntry{
-			mustFrame(shardmap.MetaID, 1, logentry.Entry{LeaderTime: base, Mutations: metaCatalogMuts(true)}),
+			mustFrame(shardmap.MetaID, 1, logentry.Entry{LeaderTime: ids.StampOf(base), Mutations: metaCatalogMuts(true)}),
 			mustFrame(dataShard, 1, logentry.Entry{
-				LeaderTime:     base,
+				LeaderTime:     ids.StampOf(base),
 				CatalogVersion: 1,
 				Mutations:      []logentry.Mutation{logentry.TablePut{Key: keyspace.ControlStateKey(), Value: mustControlBytes(true)}},
 			}),
 			mustFrame(dataShard, 2, logentry.Entry{
-				LeaderTime: base,
+				LeaderTime: ids.StampOf(base),
 				Mutations:  []logentry.Mutation{mustDeliverPut(ids.ObjectID(consID), 3, 13)},
 			}),
 		}
@@ -384,14 +384,14 @@ func TestBuildEpochCommitsAndCheckRunTransactionsQuiescePipeline(t *testing.T) {
 	t.Run("paused non-Global data shard with stamped CatalogVersion equal to prev reports OP-4", func(t *testing.T) {
 		dataShard := shardmap.DefaultDataShardIDs()[0]
 		frames := []commitlog.FrameEntry{
-			mustFrame(shardmap.MetaID, 1, logentry.Entry{LeaderTime: base, Mutations: metaCatalogMuts(true)}),
+			mustFrame(shardmap.MetaID, 1, logentry.Entry{LeaderTime: ids.StampOf(base), Mutations: metaCatalogMuts(true)}),
 			mustFrame(dataShard, 1, logentry.Entry{
-				LeaderTime:     base,
+				LeaderTime:     ids.StampOf(base),
 				CatalogVersion: 1,
 				Mutations:      []logentry.Mutation{logentry.TablePut{Key: keyspace.ControlStateKey(), Value: mustControlBytes(true)}},
 			}),
 			mustFrame(dataShard, 2, logentry.Entry{
-				LeaderTime:     base,
+				LeaderTime:     ids.StampOf(base),
 				CatalogVersion: 1,
 				Mutations:      []logentry.Mutation{mustDeliverPut(ids.ObjectID(consID), 4, 14)},
 			}),
@@ -515,7 +515,7 @@ func TestCheckRunTransactionsWiresAuthObs(t *testing.T) {
 	}
 	entryBytes, err := logentry.EncodeEntry(logentry.Entry{
 		LSN:        1,
-		LeaderTime: t0,
+		LeaderTime: ids.StampOf(t0),
 		Mutations: []logentry.Mutation{
 			logentry.TablePut{Key: catalog.TokenKey(tokID), Value: tokVal},
 			logentry.TablePut{Key: catalog.TokenHashKey(d), Value: hashVal},
@@ -594,15 +594,15 @@ func TestCheckRunTransactionsTableTTLRejectsMarkerAndUsesLocalGlobalLSN(t *testi
 		}
 		recKey := append(prefix, workload.ReclaimMarkerKey(1)...)
 		frames := []commitlog.FrameEntry{
-			mustFrame(shardmap.MetaID, 1, logentry.Entry{LeaderTime: base, Mutations: []logentry.Mutation{
+			mustFrame(shardmap.MetaID, 1, logentry.Entry{LeaderTime: ids.StampOf(base), Mutations: []logentry.Mutation{
 				mustDescPut(tbl),
 			}}),
 			mustFrame(shardmap.GlobalID, 1, logentry.Entry{
-				LeaderTime:     base,
+				LeaderTime:     ids.StampOf(base),
 				CatalogVersion: 1,
 			}),
 			mustFrame(shardmap.GlobalID, 2, logentry.Entry{
-				LeaderTime:     base,
+				LeaderTime:     ids.StampOf(base),
 				CatalogVersion: 1,
 				TTLOrigin:      true,
 				Mutations:      []logentry.Mutation{logentry.TablePut{Key: recKey, Value: []byte("m")}},
@@ -693,25 +693,25 @@ func TestCheckRunTransactionsTableTTLRejectsMarkerAndUsesLocalGlobalLSN(t *testi
 		}
 		shard1 := shardmap.DefaultDataShardIDs()[0]
 		frames := []commitlog.FrameEntry{
-			mustFrame(shardmap.MetaID, 1, logentry.Entry{LeaderTime: base, Mutations: []logentry.Mutation{
+			mustFrame(shardmap.MetaID, 1, logentry.Entry{LeaderTime: ids.StampOf(base), Mutations: []logentry.Mutation{
 				mustDescPut(nt),
 				mustNamePut(sqlmodel.TenantTypeName, catalog.KindType, nt.ID),
 				mustDescPut(plans),
 				mustNamePut("plans", catalog.KindTable, plans.ID),
 			}}),
-			mustFrame(shardmap.MetaID, 2, logentry.Entry{LeaderTime: base, Mutations: []logentry.Mutation{
+			mustFrame(shardmap.MetaID, 2, logentry.Entry{LeaderTime: ids.StampOf(base), Mutations: []logentry.Mutation{
 				mustDescPut(items),
 				mustNamePut("items", catalog.KindTable, items.ID),
 			}}),
 			// Global CatalogSync at local LSN 1 is skipped by BuildEpochCommits,
 			// and two Meta commits precede Global data so Global local LSN 2
 			// (plan expired) maps to merged LSN 3 rather than 2.
-			mustFrame(shardmap.GlobalID, 1, logentry.Entry{LeaderTime: base, CatalogVersion: 2}),
-			mustFrame(shardmap.GlobalID, 2, logentry.Entry{LeaderTime: base, CatalogVersion: 2, Mutations: []logentry.Mutation{logentry.TablePut{Key: pPastRK, Value: pPastRV}}}),
-			mustFrame(shardmap.GlobalID, 3, logentry.Entry{LeaderTime: base, CatalogVersion: 2, Mutations: []logentry.Mutation{logentry.TablePut{Key: pFutRK, Value: pFutRV}}}),
-			mustFrame(shard1, 1, logentry.Entry{LeaderTime: base, CatalogVersion: 2}),
-			mustFrame(shard1, 2, logentry.Entry{LeaderTime: base, CatalogVersion: 2, Mutations: []logentry.Mutation{logentry.TablePut{Key: itemRK, Value: itemRV}}}),
-			mustFrame(shard1, 3, logentry.Entry{LeaderTime: base, CatalogVersion: 2, RefLSN: opt.Some[logentry.LSN](2), TTLOrigin: true, Mutations: []logentry.Mutation{logentry.TableDelete{Key: itemRK}}}),
+			mustFrame(shardmap.GlobalID, 1, logentry.Entry{LeaderTime: ids.StampOf(base), CatalogVersion: 2}),
+			mustFrame(shardmap.GlobalID, 2, logentry.Entry{LeaderTime: ids.StampOf(base), CatalogVersion: 2, Mutations: []logentry.Mutation{logentry.TablePut{Key: pPastRK, Value: pPastRV}}}),
+			mustFrame(shardmap.GlobalID, 3, logentry.Entry{LeaderTime: ids.StampOf(base), CatalogVersion: 2, Mutations: []logentry.Mutation{logentry.TablePut{Key: pFutRK, Value: pFutRV}}}),
+			mustFrame(shard1, 1, logentry.Entry{LeaderTime: ids.StampOf(base), CatalogVersion: 2}),
+			mustFrame(shard1, 2, logentry.Entry{LeaderTime: ids.StampOf(base), CatalogVersion: 2, Mutations: []logentry.Mutation{logentry.TablePut{Key: itemRK, Value: itemRV}}}),
+			mustFrame(shard1, 3, logentry.Entry{LeaderTime: ids.StampOf(base), CatalogVersion: 2, RefLSN: opt.Some[logentry.LSN](2), TTLOrigin: true, Mutations: []logentry.Mutation{logentry.TableDelete{Key: itemRK}}}),
 		}
 		commits, shardOf, localOf, _, err := BuildEpochCommits(frames)
 		if err != nil {

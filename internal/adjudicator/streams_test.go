@@ -2,6 +2,7 @@ package adjudicator
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -225,6 +226,14 @@ func (e *streamEnv) mustCommit(t *testing.T, ops ...commitrequest.StreamOp) Answ
 	return ans
 }
 
+func (e *streamEnv) nextNow() int64 {
+	w := e.clk.Now().UnixMicro()
+	if last, ok := e.a.clock.last.Get(); ok {
+		return max(w, last.Next().Time().UnixMicro())
+	}
+	return w
+}
+
 // streamKeys returns the keys of the kinds stream_event and stream_meta of
 // the state, and their values.
 func (e *streamEnv) streamKeys() map[string][]byte {
@@ -242,24 +251,26 @@ func (e *streamEnv) streamKeys() map[string][]byte {
 
 // modelEvent is an event of the model of the state of the Streams.
 type modelEvent struct {
-	tenant    string
-	seq       uint64
-	emitted   int64
-	visible   int64
-	scheduled bool
-	pos       uint64
-	size      uint64
-	id        [16]byte
-	token     uint64
-	after     int64
-	hasName   bool
-	name      string
+	tenant     string
+	seq        uint64
+	emitted    int64
+	visible    int64
+	stamp      int64
+	placeStamp int64
+	scheduled  bool
+	pos        uint64
+	size       uint64
+	id         [16]byte
+	token      uint64
+	after      int64
+	hasName    bool
+	name       string
 }
 
 // visibleEvent returns the visible event of the model of the nth EMIT of
 // emit, which was emitted and became visible at at.
 func visibleEvent(n uint64, tenant string, seq uint64, at int64, pos, size uint64) modelEvent {
-	return modelEvent{tenant: tenant, seq: seq, emitted: at, visible: at, pos: pos, size: size, id: emitID(n)}
+	return modelEvent{tenant: tenant, seq: seq, emitted: at, visible: at, stamp: at, placeStamp: at, pos: pos, size: size, id: emitID(n)}
 }
 
 // modelStream is a stream of the model: its events in the order of their
@@ -327,16 +338,38 @@ func (s *modelStream) size(keep func(modelEvent) bool) uint64 {
 }
 
 // promote makes the scheduled events of s whose visible_at is at or before
-// now visible, and reports whether there was one.
-func (s *modelStream) promote(now int64) bool {
-	any := false
+// now visible in batches of commitrequest.MaxPromotedEvents, assigning each
+// batch a strictly increasing stamp starting at now, and returns the number
+// of promotion entries written.
+func (s *modelStream) promote(now int64) int {
+	var due []int
 	for i, ev := range s.events {
 		if ev.scheduled && ev.visible <= now {
-			s.events[i].scheduled = false
-			any = true
+			due = append(due, i)
 		}
 	}
-	return any
+	if len(due) == 0 {
+		return 0
+	}
+	slices.SortFunc(due, func(a, b int) int {
+		ea, eb := s.events[a], s.events[b]
+		if ea.visible != eb.visible {
+			return cmp.Compare(ea.visible, eb.visible)
+		}
+		return cmp.Compare(ea.seq, eb.seq)
+	})
+	entries := 0
+	for len(due) > 0 {
+		batch := due[:min(len(due), commitrequest.MaxPromotedEvents)]
+		stamp := now + int64(entries)
+		for _, idx := range batch {
+			s.events[idx].scheduled = false
+			s.events[idx].placeStamp = stamp
+		}
+		due = due[len(batch):]
+		entries++
+	}
+	return entries
 }
 
 // modelEffect is what the model says a request does: the state after it,
@@ -359,14 +392,18 @@ func (m streamModel) apply(ops []commitrequest.StreamOp, now int64) modelEffect 
 	var seen []logentry.StreamID
 	for _, op := range ops {
 		id, _ := op.StreamID()
-		if slices.Contains(seen, id) {
-			continue
-		}
-		seen = append(seen, id)
-		if s, ok := promoted[id]; ok && s.promote(now) {
-			fx.promotions++
+		if !slices.Contains(seen, id) {
+			seen = append(seen, id)
 		}
 	}
+	slices.Sort(seen)
+	for _, id := range seen {
+		if s, ok := promoted[id]; ok {
+			n := s.promote(now + int64(fx.promotions))
+			fx.promotions += n
+		}
+	}
+	now += int64(fx.promotions)
 	fx.promoted = promoted
 	out := promoted.clone()
 	expired := map[logentry.StreamID]bool{}
@@ -430,7 +467,7 @@ func (m streamModel) apply(ops []commitrequest.StreamOp, now int64) modelEffect 
 				}
 			}
 			ev := modelEvent{
-				tenant: tenant, seq: s.nextSeq, emitted: now, visible: visible, scheduled: visible > now, pos: s.end, size: size,
+				tenant: tenant, seq: s.nextSeq, emitted: now, visible: visible, stamp: now, placeStamp: now, scheduled: visible > now, pos: s.end, size: size,
 				id: op.Event.EventID, token: sch.Token, hasName: op.Event.HasName, name: op.Event.Name.Raw(),
 			}
 			if sch.Kind == commitrequest.ScheduleAfter {
@@ -460,7 +497,7 @@ func (m streamModel) apply(ops []commitrequest.StreamOp, now int64) modelEffect 
 			}); n++ {
 			}
 		case commitrequest.StreamPromote:
-			out.stream(op.Stream).promote(now)
+			// Due events were promoted before the request ran.
 		case commitrequest.StreamCancel:
 			s := out.stream(op.Stream)
 			i := slices.IndexFunc(s.events, func(ev modelEvent) bool {
@@ -496,6 +533,11 @@ func (m streamModel) keysOf(t *testing.T) map[string][]byte {
 		sid := id
 		var shard streamkey.StreamShardStats
 		stats := map[string]*streamkey.StreamTenantStats{}
+		firstPlace := map[string]struct {
+			stamp   int64
+			visible int64
+			seq     uint64
+		}{}
 		for _, ev := range s.events {
 			tn := tenantKey(ev.tenant)
 			ref := streamkey.StreamEventRef{Pos: ids.StreamPos(ev.pos), Size: uint32(ev.size)}
@@ -508,7 +550,7 @@ func (m streamModel) keysOf(t *testing.T) map[string][]byte {
 			idValue := streamkey.EncodeStreamEventIDValue(ev.id)
 			if ev.scheduled {
 				out[must(streamkey.StreamSchedByIDKey(sid, tn, ev.id))] = streamkey.EncodeStreamScheduled(streamkey.StreamScheduled{
-					StreamEventRef: ref, Seq: ids.StreamSeq(ev.seq), EmittedAt: ids.EpochMicros(ev.emitted), VisibleAt: ids.EpochMicros(ev.visible), AfterMicros: ids.DurationMicros(ev.after), Token: ev.token,
+					StreamEventRef: ref, Seq: ids.StreamSeq(ev.seq), Stamp: ids.Stamp(ev.stamp), EmittedAt: ids.EpochMicros(ev.emitted), VisibleAt: ids.EpochMicros(ev.visible), AfterMicros: ids.DurationMicros(ev.after), Token: ev.token,
 					Name: optionalOf(ev.hasName, ev.name),
 				})
 				out[must(streamkey.StreamSchedByTimeKey(sid, tn, ids.EpochMicros(ev.visible), ids.StreamSeq(ev.seq)))] = idValue
@@ -526,10 +568,15 @@ func (m streamModel) keysOf(t *testing.T) map[string][]byte {
 				shard.ScheduledBytes += ev.size
 				continue
 			}
-			out[must(streamkey.StreamBySeqKey(sid, tn, ids.StreamSeq(ev.seq)))] = streamkey.EncodeStreamBySeqValue(streamkey.StreamBySeqValue{StreamEventRef: ref, EmittedAt: ids.EpochMicros(ev.emitted), VisibleAt: ids.EpochMicros(ev.visible)})
+			out[must(streamkey.StreamBySeqKey(sid, tn, ids.StreamSeq(ev.seq)))] = streamkey.EncodeStreamBySeqValue(streamkey.StreamBySeqValue{StreamEventRef: ref, Stamp: ids.Stamp(ev.stamp), EmittedAt: ids.EpochMicros(ev.emitted), VisibleAt: ids.EpochMicros(ev.visible)})
 			out[must(streamkey.StreamByEmittedAtKey(sid, tn, ids.EpochMicros(ev.emitted), ids.StreamSeq(ev.seq)))] = streamkey.EncodeStreamByEmittedAtValue(streamkey.StreamByEmittedAtValue{StreamEventRef: ref, VisibleAt: ids.EpochMicros(ev.visible)})
-			out[must(streamkey.StreamByVisibleAtKey(sid, tn, ids.EpochMicros(ev.visible), ids.StreamSeq(ev.seq)))] = streamkey.EncodeStreamByVisibleAtValue(streamkey.StreamByVisibleAtValue{StreamEventRef: ref, EmittedAt: ids.EpochMicros(ev.emitted), EventID: ev.id})
-			if st.VisibleCount == 0 || ids.EpochMicros(ev.visible) < st.OldestVisibleAt || (ids.EpochMicros(ev.visible) == st.OldestVisibleAt && ids.StreamSeq(ev.seq) < st.OldestVisibleSeq) {
+			out[must(streamkey.StreamByVisibleAtKey(sid, tn, ids.Stamp(ev.placeStamp), ids.EpochMicros(ev.visible), ids.StreamSeq(ev.seq)))] = streamkey.EncodeStreamByVisibleAtValue(streamkey.StreamByVisibleAtValue{StreamEventRef: ref, EmittedAt: ids.EpochMicros(ev.emitted), EventID: ev.id})
+			if st.VisibleCount == 0 || ev.placeStamp < firstPlace[ev.tenant].stamp || (ev.placeStamp == firstPlace[ev.tenant].stamp && (ev.visible < firstPlace[ev.tenant].visible || (ev.visible == firstPlace[ev.tenant].visible && ev.seq < firstPlace[ev.tenant].seq))) {
+				firstPlace[ev.tenant] = struct {
+					stamp   int64
+					visible int64
+					seq     uint64
+				}{ev.placeStamp, ev.visible, ev.seq}
 				st.OldestVisibleAt, st.OldestVisibleSeq = ids.EpochMicros(ev.visible), ids.StreamSeq(ev.seq)
 			}
 			st.VisibleCount++
@@ -683,7 +730,7 @@ func TestStreamOperationsKeepTheModelOfTheStreams(t *testing.T) {
 			seen := map[string]int{}
 			for step := range 600 {
 				e.clk.add(time.Duration(rng.IntN(1500)) * time.Millisecond)
-				now := e.clk.Now().UnixMicro()
+				now := e.nextNow()
 				var ops []commitrequest.StreamOp
 				for range 1 + rng.IntN(3) {
 					stream := logentry.StreamID(1 + rng.IntN(2))
@@ -935,7 +982,7 @@ func TestStreamExpireDeletesABoundedNumberOfEvents(t *testing.T) {
 	const n = 2*commitrequest.MaxExpiredEvents + 500
 	for i := range n {
 		ops := []commitrequest.StreamOp{e.emit(1, []string{"a", "b", ""}[i%3], 10, none)}
-		next := m.apply(ops, e.clk.Now().UnixMicro()).next
+		next := m.apply(ops, e.nextNow()).next
 		e.mustCommit(t, ops...)
 		m = next
 		e.clk.add(time.Microsecond)
@@ -950,7 +997,7 @@ func TestStreamExpireDeletesABoundedNumberOfEvents(t *testing.T) {
 	}
 	e.clk.add(2 * time.Second)
 	for _, left := range []int{n - commitrequest.MaxExpiredEvents, n - 2*commitrequest.MaxExpiredEvents, 0} {
-		next := m.apply([]commitrequest.StreamOp{expire}, e.clk.Now().UnixMicro()).next
+		next := m.apply([]commitrequest.StreamOp{expire}, e.nextNow()).next
 		if ans := e.mustCommit(t, expire); ans.LSN == 0 {
 			t.Fatal("a StreamExpire with events past its max_age wrote no entry")
 		}
@@ -1008,7 +1055,7 @@ func TestTruncateAndPurgeKeepTheOrderOfTheRequest(t *testing.T) {
 	if ans.Emits[0].Seq != 4 {
 		t.Fatalf("the event after the TRUNCATE got the sequence number %d, want 4", ans.Emits[0].Seq)
 	}
-	at := t0.UnixMicro()
+	at := ans.CommitStamp.Time().UnixMicro()
 	e.check(t, streamModel{1: {nextSeq: 5, end: 4, emitted: true, diffPending: opt.Some(streamkey.DiffPending{}), events: []modelEvent{visibleEvent(4, "b", 4, at, 3, 120)}}})
 
 	e.mustCommit(t, e.emit(1, "a", 100, none), e.emit(2, "a", 100, none))
@@ -1051,7 +1098,7 @@ func TestFinalizeSeesTheEventsBeforeTheEntry(t *testing.T) {
 		{EventID: ops[0].(commitrequest.StreamEmit).Event.EventID, Seq: 1, EmittedAt: at, VisibleAt: at},
 		{EventID: ops[1].(commitrequest.StreamEmit).Event.EventID, Seq: 2, EmittedAt: at, VisibleAt: at},
 	}
-	if !slices.Equal(got.Emits, want) || !slices.Equal(ans.Emits, want) || !got.CommitTime.Equal(t0.Add(1500*time.Nanosecond)) {
+	if !slices.Equal(got.Emits, want) || !slices.Equal(ans.Emits, want) || !got.CommitTime.Equal(at) {
 		t.Fatalf("Finalize got %+v and the answer has %+v, want %+v", got, ans.Emits, want)
 	}
 	ms := e.j.entry(t, ans.LSN).Mutations
@@ -1081,7 +1128,7 @@ func TestAnExpiryReadsMoreThanOneWindowOfTheOldestEvents(t *testing.T) {
 	m := streamModel{}
 	for i := range 3 * streamWindow {
 		ops := []commitrequest.StreamOp{e.emit(1, []string{"a", "a", "b", ""}[i%4], 10, lim)}
-		next := m.apply(ops, e.clk.Now().UnixMicro()).next
+		next := m.apply(ops, e.nextNow()).next
 		e.mustCommit(t, ops...)
 		m = next
 		e.clk.add(time.Microsecond)
@@ -1089,7 +1136,7 @@ func TestAnExpiryReadsMoreThanOneWindowOfTheOldestEvents(t *testing.T) {
 	e.a.streams.cache.Reset(e.j.last)
 	e.clk.add(2 * time.Second)
 	ops := []commitrequest.StreamOp{e.emit(1, "a", 10, lim)}
-	next := m.apply(ops, e.clk.Now().UnixMicro()).next
+	next := m.apply(ops, e.nextNow()).next
 	reads := e.cs.readCount()
 	e.mustCommit(t, ops...)
 	e.check(t, next)
@@ -1120,7 +1167,7 @@ func TestTheCacheOfTheStreamsKeepsItsBudget(t *testing.T) {
 			op = named(after(op, 25*time.Millisecond, uint64(i)), fmt.Sprintf("n%d", i%7), true)
 		}
 		ops := []commitrequest.StreamOp{op}
-		next := m.apply(ops, e.clk.Now().UnixMicro()).next
+		next := m.apply(ops, e.nextNow()).next
 		e.mustCommit(t, ops...)
 		m = next
 		e.clk.add(10 * time.Millisecond)
@@ -1234,7 +1281,7 @@ func TestAPromotionOfManyEventsWritesBoundedEntries(t *testing.T) {
 			i := batch*100 + j
 			ops = append(ops, at(e.emit(1, []string{"a", "b", "", "c"}[i%4], 10, none), micros(time.Second)+int64(n-i), uint64(i)))
 		}
-		m = replayModel(t, m, e.clk.Now().UnixMicro(), ops)
+		m = replayModel(t, m, e.nextNow(), ops)
 		e.mustCommit(t, ops...)
 	}
 	e.check(t, m)
@@ -1260,7 +1307,7 @@ func TestAPromotionOfManyEventsWritesBoundedEntries(t *testing.T) {
 			case logentry.StreamAppend, logentry.StreamDelete:
 				t.Fatalf("the promotion entry %d has %T, want no change of the Stream layer", i, mu)
 			case logentry.TablePut:
-				if _, _, vat, _, err := streamkey.DecodeStreamByVisibleAtKey(mu.Key); err == nil {
+				if _, _, _, vat, _, err := streamkey.DecodeStreamByVisibleAtKey(mu.Key); err == nil {
 					first, end = min(first, int64(vat)), max(end, int64(vat))
 					got++
 				}
@@ -1303,7 +1350,7 @@ func TestAPromotionKeepsTheOrderOfTheSequenceNumbersAtOneVisibleAt(t *testing.T)
 		var seqs []uint64
 		for _, mu := range e.j.entry(t, logentry.LSN(before+i+1)).Mutations {
 			if p, ok := mu.(logentry.TablePut); ok {
-				if _, _, _, seq, err := streamkey.DecodeStreamByVisibleAtKey(p.Key); err == nil {
+				if _, _, _, _, seq, err := streamkey.DecodeStreamByVisibleAtKey(p.Key); err == nil {
 					seqs = append(seqs, uint64(seq))
 				}
 			}
@@ -1352,18 +1399,18 @@ func TestTheDueEventsBecomeVisibleBeforeACancelAndAName(t *testing.T) {
 	due := micros(5 * time.Second)
 	first := named(at(e.emit(1, "a", 10, none), due, 11), "order:1", false)
 	second := named(after(e.emit(1, "a", 10, none), 5*time.Second, 22), "order:2", false)
+	m := replayModel(t, streamModel{}, e.nextNow(), []commitrequest.StreamOp{first, second})
 	e.mustCommit(t, first, second)
-	m := replayModel(t, streamModel{}, e.clk.Now().UnixMicro(), []commitrequest.StreamOp{first, second})
 
 	e.clk.add(5*time.Second - time.Microsecond)
 	if _, err := e.commitOps(t, named(at(e.emit(1, "a", 10, none), due, 1), "order:1", false)); !hasReason(err, reasons.NamedEventExists) {
 		t.Fatalf("an EMIT with the name of a scheduled event = %v, want NAMED_EVENT_EXISTS", err)
 	}
 	ignore := named(at(e.emit(1, "a", 10, none), due, 1), "order:1", true)
+	m = replayModel(t, m, e.nextNow(), []commitrequest.StreamOp{ignore})
 	if ans := e.mustCommit(t, ignore); ans.LSN == 0 || len(ans.Emits) != 1 || !ans.Emits[0].Ignored || ans.Emits[0].Receipt != "" {
 		t.Fatalf("an EMIT that ignores the conflict of its name = %+v, want an ignored event", ans)
 	}
-	m = replayModel(t, m, e.clk.Now().UnixMicro(), []commitrequest.StreamOp{ignore})
 	e.check(t, m)
 
 	e.clk.add(time.Microsecond)
@@ -1381,7 +1428,7 @@ func TestTheDueEventsBecomeVisibleBeforeACancelAndAName(t *testing.T) {
 	m = fx.promoted
 	e.check(t, m)
 	again := named(at(e.emit(1, "a", 10, none), micros(time.Hour), 3), "order:1", false)
-	m = replayModel(t, m, e.clk.Now().UnixMicro(), []commitrequest.StreamOp{again})
+	m = replayModel(t, m, e.nextNow(), []commitrequest.StreamOp{again})
 	if ans := e.mustCommit(t, again); ans.Emits[0].Ignored || ans.Emits[0].Receipt == "" {
 		t.Fatalf("an EMIT with the name of a visible event = %+v, want a scheduled event", ans)
 	}
@@ -1392,7 +1439,7 @@ func TestTheDueEventsBecomeVisibleBeforeACancelAndAName(t *testing.T) {
 	if _, err := e.commitOps(t, wrong); !hasReason(err, reasons.ReceiptInvalid) {
 		t.Fatalf("a CANCEL with another token = %v, want RECEIPT_INVALID", err)
 	}
-	m = replayModel(t, m, e.clk.Now().UnixMicro(), []commitrequest.StreamOp{cancelOf(again)})
+	m = replayModel(t, m, e.nextNow(), []commitrequest.StreamOp{cancelOf(again)})
 	e.mustCommit(t, cancelOf(again))
 	e.check(t, m)
 	if _, err := e.commitOps(t, cancelOf(again)); !hasReason(err, reasons.ReceiptInvalid) {
@@ -1418,7 +1465,7 @@ func TestTheOperationsOfARequestSeeTheScheduledEventsBeforeThem(t *testing.T) {
 		t.Fatalf("two EMITs with one name in a request = %v, want NAMED_EVENT_EXISTS", err)
 	}
 	ops := []commitrequest.StreamOp{first, cancelOf(first), conflict, named(at(e.emit(1, "", 10, none), later, 7), "n", true)}
-	m := replayModel(t, streamModel{}, e.clk.Now().UnixMicro(), ops)
+	m := replayModel(t, streamModel{}, e.nextNow(), ops)
 	ans := e.mustCommit(t, ops...)
 	if !ans.Emits[2].Ignored || ans.Emits[1].Ignored || ans.Emits[0].Ignored {
 		t.Fatalf("the emits of the request = %+v, want the last one ignored", ans.Emits)
@@ -1432,7 +1479,7 @@ func TestTheOperationsOfARequestSeeTheScheduledEventsBeforeThem(t *testing.T) {
 	// when the request then emits and cancels an event with the same name.
 	reuse := named(at(e.emit(1, "", 10, none), later, 8), "n", false)
 	ops = []commitrequest.StreamOp{cancelOf(conflict), reuse, cancelOf(reuse)}
-	m = replayModel(t, m, e.clk.Now().UnixMicro(), ops)
+	m = replayModel(t, m, e.nextNow(), ops)
 	e.mustCommit(t, ops...)
 	e.check(t, m)
 }
@@ -1493,8 +1540,8 @@ func TestARunAloneMakesTheDueEventsVisibleBeforeItsEntry(t *testing.T) {
 	e := newStreamEnv(0)
 	none := commitrequest.StreamLimits{}
 	first, second := at(e.emit(3, "a", 10, none), micros(time.Second), 1), at(e.emit(3, "a", 10, none), micros(time.Second), 2)
+	m := replayModel(t, streamModel{}, e.nextNow(), []commitrequest.StreamOp{first, second})
 	e.mustCommit(t, first, second)
-	m := replayModel(t, streamModel{}, e.clk.Now().UnixMicro(), []commitrequest.StreamOp{first, second})
 	bySeq, err := streamkey.StreamBySeqSpan(3, keyspace.ForTenant(testTenantType, "a"))
 	if err != nil {
 		t.Fatal(err)
@@ -1507,6 +1554,7 @@ func TestARunAloneMakesTheDueEventsVisibleBeforeItsEntry(t *testing.T) {
 	e.clk.add(2 * time.Second)
 	emit := e.emit(3, "a", 10, none)
 	before := e.j.last
+	m = replayModel(t, m, e.nextNow(), []commitrequest.StreamOp{emit})
 	ans, err := alone.Commit(t.Context(), Request{Snapshot: alone.LSN(), Reads: []Range{{Lower: bySeq.Start, Upper: bySeq.End}}, StreamOps: []commitrequest.StreamOp{emit}})
 	if err != nil || ans.Kind != Committed {
 		t.Fatalf("a run alone that read and EMITs into the stream after the visible_at of its events = %+v, %v, want Committed", ans, err)
@@ -1520,12 +1568,11 @@ func TestARunAloneMakesTheDueEventsVisibleBeforeItsEntry(t *testing.T) {
 			t.Fatalf("the entry at LSN %d before the entry of the run alone appends an event, want the promotion alone", before+1)
 		}
 	}
-	m = replayModel(t, m, e.clk.Now().UnixMicro(), []commitrequest.StreamOp{emit})
 	e.check(t, m)
 
 	later := at(e.emit(3, "a", 10, none), micros(3*time.Second), 3)
+	m = replayModel(t, m, e.nextNow(), []commitrequest.StreamOp{later})
 	e.mustCommit(t, later)
-	m = replayModel(t, m, e.clk.Now().UnixMicro(), []commitrequest.StreamOp{later})
 	alone, err = e.a.Alone(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -1558,7 +1605,7 @@ func TestTheLimitsKeepTheScheduledEvents(t *testing.T) {
 	m := streamModel{}
 	step := func(ops ...commitrequest.StreamOp) {
 		t.Helper()
-		m = replayModel(t, m, e.clk.Now().UnixMicro(), ops)
+		m = replayModel(t, m, e.nextNow(), ops)
 		e.mustCommit(t, ops...)
 		e.check(t, m)
 	}
@@ -1601,8 +1648,8 @@ func TestThePromotionFollowsTheLeaderTimeWhenTheClockGoesBack(t *testing.T) {
 	e := newStreamEnv(0)
 	none := commitrequest.StreamLimits{}
 	soon, later := at(e.emit(1, "a", 10, none), micros(10*time.Second), 1), at(e.emit(1, "a", 10, none), micros(20*time.Second), 2)
+	m := replayModel(t, streamModel{}, e.nextNow(), []commitrequest.StreamOp{soon, later})
 	e.mustCommit(t, soon, later)
-	m := replayModel(t, streamModel{}, e.clk.Now().UnixMicro(), []commitrequest.StreamOp{soon, later})
 
 	e.clk.set(t0.Add(-time.Hour))
 	before := e.j.count()
@@ -1612,20 +1659,21 @@ func TestThePromotionFollowsTheLeaderTimeWhenTheClockGoesBack(t *testing.T) {
 	e.check(t, m)
 
 	e.clk.set(t0.Add(15 * time.Second))
+	m = replayModel(t, m, e.nextNow(), []commitrequest.StreamOp{commitrequest.StreamPromote{Stream: 1}})
 	e.mustCommit(t, commitrequest.StreamPromote{Stream: 1})
-	m = replayModel(t, m, micros(15*time.Second), []commitrequest.StreamOp{commitrequest.StreamPromote{Stream: 1}})
 	e.check(t, m)
 
 	e.clk.set(t0)
-	// The leader time stays at 15 seconds, so an event VISIBLE AT 12
+	// The leader time stays past 15 seconds, so an event VISIBLE AT 12
 	// seconds is visible at the commit, and its emitted_at is the leader
 	// time.
 	now := at(e.emit(1, "a", 10, none), micros(12*time.Second), 3)
+	nextStamp := e.nextNow()
 	ans := e.mustCommit(t, now)
-	if got := ans.Emits[0]; !got.EmittedAt.Equal(t0.Add(15*time.Second)) || !got.VisibleAt.Equal(got.EmittedAt) || got.Receipt == "" {
+	if got := ans.Emits[0]; !got.EmittedAt.Equal(time.UnixMicro(nextStamp)) || !got.VisibleAt.Equal(got.EmittedAt) || got.Receipt == "" {
 		t.Fatalf("an EMIT VISIBLE AT a time that the leader time passed = %+v, want visible at the leader time with a receipt", got)
 	}
-	m = replayModel(t, m, micros(15*time.Second), []commitrequest.StreamOp{now})
+	m = replayModel(t, m, nextStamp, []commitrequest.StreamOp{now})
 	e.check(t, m)
 	if _, err := e.commitOps(t, cancelOf(now)); !hasReason(err, reasons.ReceiptInvalid) {
 		t.Fatalf("a CANCEL of an event that was visible at its commit = %v, want RECEIPT_INVALID", err)
@@ -1639,7 +1687,7 @@ func TestThePromotionFollowsTheLeaderTimeWhenTheClockGoesBack(t *testing.T) {
 func TestTheVisibleAtOfAnEventFollowsItsSchedule(t *testing.T) {
 	e := newStreamEnv(0)
 	none := commitrequest.StreamLimits{}
-	now := t0.UnixMicro()
+	now := e.nextNow()
 	ops := []commitrequest.StreamOp{
 		at(e.emit(1, "", 10, none), now, 1),
 		at(e.emit(1, "", 10, none), now-1, 2),
@@ -1664,12 +1712,14 @@ func TestTheVisibleAtOfAnEventFollowsItsSchedule(t *testing.T) {
 		op.Schedule.AfterMicros, op.Schedule.LatestMicros = ids.DurationMicros(micros), ids.EpochMicros(latest)
 		return op
 	}
-	tooLate, edge, overflow := period(latestMicros-now+1, latestMicros), period(latestMicros-now, latestMicros), period(math.MaxInt64, math.MaxInt64)
+	edgeBase := e.nextNow()
+	tooLate, overflow := period(latestMicros-edgeBase+1, latestMicros), period(math.MaxInt64, math.MaxInt64)
 	for name, op := range map[string]commitrequest.StreamEmit{"past the end of TIMESTAMP": tooLate, "an overflow": overflow} {
 		if _, err := e.commitOps(t, op); !hasReason(err, reasons.ValueOutOfRange) {
 			t.Errorf("VISIBLE AFTER %s = %v, want VALUE_OUT_OF_RANGE", name, err)
 		}
 	}
+	edge := period(latestMicros-e.nextNow(), latestMicros)
 	if ans := e.mustCommit(t, edge); ans.Emits[0].VisibleAt.UnixMicro() != latestMicros {
 		t.Errorf("VISIBLE AFTER up to the end of TIMESTAMP = %+v, want the visible_at %d", ans.Emits[0], int64(latestMicros))
 	}
@@ -1690,7 +1740,9 @@ func TestTruncateAndPurgeDeleteEveryKeyOfTheTenant(t *testing.T) {
 			e.emit(1, "a", 10, none), named(at(e.emit(1, "a", 10, none), micros(time.Hour), 1), "n", false),
 			e.emit(1, "b", 10, none), at(e.emit(1, "b", 10, none), micros(time.Hour), 2),
 		}
+		m := replayModel(t, streamModel{}, e.nextNow(), ops)
 		e.mustCommit(t, ops...)
+		m = replayModel(t, m, e.nextNow(), []commitrequest.StreamOp{op})
 		ans := e.mustCommit(t, op)
 		var ranges int
 		for _, mu := range e.j.entry(t, ans.LSN).Mutations {
@@ -1701,7 +1753,7 @@ func TestTruncateAndPurgeDeleteEveryKeyOfTheTenant(t *testing.T) {
 		if ranges != 1 {
 			t.Errorf("%T deletes %d ranges, want the 1 range of the tenant", op, ranges)
 		}
-		e.check(t, replayModel(t, streamModel{}, e.clk.Now().UnixMicro(), ops, []commitrequest.StreamOp{op}))
+		e.check(t, m)
 		for k, v := range e.streamKeys() {
 			if kind, _ := keys.KindOf([]byte(k)); kind == keys.StreamMeta {
 				if tenant, err := streamkey.DecodeStreamTenantPart(v); err == nil && tenant == keyspace.ForTenant(testTenantType, "a") {
@@ -1748,7 +1800,8 @@ func TestAStreamTransitionGivesTheTimeOfTheNextOne(t *testing.T) {
 	nextDelete("a StreamExpire of the first event", e.mustCommit(t, expire), true, micros(5*time.Second))
 	e.clk.add(time.Second)
 	nextDelete("a StreamExpire of the last event", e.mustCommit(t, expire), false, 0)
-	nextDelete("an EMIT", e.mustCommit(t, e.emit(1, "c", 10, commitrequest.StreamLimits{MaxAge: opt.Some[ids.DurationMicros](ids.DurationMicros(time.Second.Microseconds()))})), true, micros(6*time.Second))
+	ans := e.mustCommit(t, e.emit(1, "c", 10, commitrequest.StreamLimits{MaxAge: opt.Some[ids.DurationMicros](ids.DurationMicros(time.Second.Microseconds()))}))
+	nextDelete("an EMIT", ans, true, ans.CommitStamp.Time().Add(time.Second).UnixMicro())
 }
 
 // testTenantType is the tenant type ID of the tenants of the tests.

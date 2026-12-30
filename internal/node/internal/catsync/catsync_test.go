@@ -168,7 +168,7 @@ func TestRecordDeltaRejectsCorruptAndInvalidTableDescriptors(t *testing.T) {
 		{"corrupt inner table payload", []byte{0x12, 0x01, 0xff}},
 		{"key version zero", []byte{0x12, 0x00}},
 	} {
-		if _, err := s.RecordDelta(1, time.Time{}, []logentry.Mutation{
+		if _, err := s.RecordDelta(1, opt.None[ids.Stamp](), []logentry.Mutation{
 			logentry.TablePut{Key: catalog.DescriptorKey(77), Value: tc.value},
 		}); err == nil || !strings.Contains(err.Error(), "object 77") {
 			t.Errorf("RecordDelta(%s) = %v, want error naming object 77", tc.name, err)
@@ -236,11 +236,11 @@ func TestRecordDeltaResetAndLag(t *testing.T) {
 	}
 	nameMut := logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "t"), Value: []byte{1}}
 	schedMut := logentry.TablePut{Key: catalog.DescriptorKey(7), Value: schedRaw}
-	eff, err := s.RecordDelta(3, time.Time{}, []logentry.Mutation{nameMut})
+	eff, err := s.RecordDelta(3, opt.None[ids.Stamp](), []logentry.Mutation{nameMut})
 	if err != nil || eff.Schedules || eff.Drops {
 		t.Fatalf("RecordDelta(3) = (%+v, %v), want zero effects", eff, err)
 	}
-	eff, err = s.RecordDelta(5, time.Time{}, []logentry.Mutation{schedMut})
+	eff, err = s.RecordDelta(5, opt.None[ids.Stamp](), []logentry.Mutation{schedMut})
 	if err != nil || !eff.Schedules || eff.Drops || s.ScheduleVersion() != 5 || s.DropVersion() != 0 {
 		t.Fatalf("RecordDelta(5) = (%+v, %v) schedVer=%d dropVer=%d, want schedules=true 5 0", eff, err, s.ScheduleVersion(), s.DropVersion())
 	}
@@ -587,7 +587,7 @@ func TestRecordDeltaTracksDropVersion(t *testing.T) {
 		})
 		for i, id := range []catalog.ObjectID{10, 11, 12} {
 			ver := logentry.LSN(2 + i)
-			eff, err := s.RecordDelta(ver, time.Time{}, []logentry.Mutation{logentry.TableDelete{Key: catalog.DescriptorKey(id)}})
+			eff, err := s.RecordDelta(ver, opt.None[ids.Stamp](), []logentry.Mutation{logentry.TableDelete{Key: catalog.DescriptorKey(id)}})
 			if err != nil {
 				t.Fatalf("RecordDelta(drop %d): %v", id, err)
 			}
@@ -599,7 +599,7 @@ func TestRecordDeltaTracksDropVersion(t *testing.T) {
 		// ALTER TABLE dropping a span) must also advance DropVersion so Data
 		// Shards receive the range deletion without waiting for a later request.
 		rowSpan := catalog.TableSpans(10)[0]
-		eff, err := s.RecordDelta(5, time.Time{}, []logentry.Mutation{
+		eff, err := s.RecordDelta(5, opt.None[ids.Stamp](), []logentry.Mutation{
 			logentry.TableDelete{Key: catalog.NameKey(catalog.PublicID, "t")},
 			logentry.TableDeleteRange{Lower: rowSpan.Start, Upper: rowSpan.End},
 		})
@@ -658,7 +658,7 @@ func TestApplyDiffRefreshPreservesDiffPendingAndPropagatesCloseErr(t *testing.T)
 				ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
 				OnDroppedTables: nil,
 			})
-			post, err := s.applyDiff(t.Context(), s.byID["shard_1"], 0, 5, time.Time{}, []logentry.Mutation{
+			post, err := s.applyDiff(t.Context(), s.byID["shard_1"], 0, 5, opt.None[ids.Stamp](), []logentry.Mutation{
 				logentry.TablePut{Key: dpKey, Value: streamkey.EncodeDiffPending(streamkey.DiffPending{})},
 			})
 			if post != nil {
@@ -695,8 +695,8 @@ func TestApplyDiffRefreshPreservesDiffPendingAndPropagatesCloseErr(t *testing.T)
 				t.Fatal(err)
 			}
 			for _, e := range []logentry.Entry{
-				{LSN: 1, Mutations: []logentry.Mutation{logentry.StreamAppend{Stream: 1, Position: 0, Events: [][]byte{ev}}}},
-				{LSN: 2, Mutations: []logentry.Mutation{logentry.StreamDelete{Stream: 1, Drop: true}}},
+				{LSN: 1, LeaderTime: ids.Stamp(1), Mutations: []logentry.Mutation{logentry.StreamAppend{Stream: 1, Position: 0, Events: [][]byte{ev}}}},
+				{LSN: 2, LeaderTime: ids.Stamp(2), Mutations: []logentry.Mutation{logentry.StreamDelete{Stream: 1, Drop: true}}},
 			} {
 				raw, err := logentry.EncodeEntry(e)
 				if err != nil {
@@ -743,7 +743,7 @@ func TestApplyDiffRefreshPreservesDiffPendingAndPropagatesCloseErr(t *testing.T)
 				ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
 				OnDroppedTables: nil,
 			})
-			post, err := s.applyDiff(t.Context(), s.byID["shard_1"], 0, 5, time.Time{}, []logentry.Mutation{
+			post, err := s.applyDiff(t.Context(), s.byID["shard_1"], 0, 5, opt.None[ids.Stamp](), []logentry.Mutation{
 				logentry.TablePut{Key: dpKey, Value: streamkey.EncodeDiffPending(streamkey.DiffPending{})},
 			})
 			if post != nil {
@@ -792,7 +792,7 @@ func TestSyncPropagatesMetaLeaderTimeInMinCommitTime(t *testing.T) {
 			ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
 			OnDroppedTables: nil,
 		})
-		if _, err := s.RecordDelta(5, metaTime, []logentry.Mutation{
+		if _, err := s.RecordDelta(5, opt.Some(ids.StampOf(metaTime)), []logentry.Mutation{
 			logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "t"), Value: []byte{1}},
 		}); err != nil {
 			t.Fatalf("RecordDelta: %v", err)
@@ -800,8 +800,8 @@ func TestSyncPropagatesMetaLeaderTimeInMinCommitTime(t *testing.T) {
 		if err := s.SyncShardsTo(t.Context(), 5, "shard_1"); err != nil {
 			t.Fatalf("SyncShardsTo: %v", err)
 		}
-		if len(fl.reqs) != 1 || !fl.reqs[0].MinCommitTime.Equal(metaTime) {
-			t.Fatalf("delta commit requests = %+v, want single request with MinCommitTime %v", fl.reqs, metaTime)
+		if len(fl.reqs) != 1 || fl.reqs[0].MinCommitTime != opt.Some(ids.StampOf(metaTime)) {
+			t.Fatalf("delta commit requests = %+v, want single request with MinCommitTime %v", fl.reqs, ids.StampOf(metaTime))
 		}
 	})
 
@@ -811,7 +811,7 @@ func TestSyncPropagatesMetaLeaderTimeInMinCommitTime(t *testing.T) {
 			sh := openCatsyncMachine(t, vfs.NewMem(), "shard_1")
 			raw, err := logentry.EncodeEntry(logentry.Entry{
 				LSN:        1,
-				LeaderTime: metaTime,
+				LeaderTime: ids.StampOf(metaTime),
 				Mutations: []logentry.Mutation{
 					logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "t"), Value: []byte{1}},
 				},
@@ -853,8 +853,8 @@ func TestSyncPropagatesMetaLeaderTimeInMinCommitTime(t *testing.T) {
 			if err := s.SyncFromDiff(t.Context(), "shard_1"); err != nil {
 				t.Fatalf("SyncFromDiff: %v", err)
 			}
-			if len(fl.reqs) != 1 || !fl.reqs[0].MinCommitTime.Equal(metaTime) {
-				t.Fatalf("syncFromDiff commit requests = %+v, want single request with MinCommitTime %v", fl.reqs, metaTime)
+			if len(fl.reqs) != 1 || fl.reqs[0].MinCommitTime != opt.Some(ids.StampOf(metaTime)) {
+				t.Fatalf("syncFromDiff commit requests = %+v, want single request with MinCommitTime %v", fl.reqs, ids.StampOf(metaTime))
 			}
 		})
 	})
@@ -956,7 +956,7 @@ func TestRecordDeltaAndWakeUnpausedForBackgroundControl(t *testing.T) {
 			BackgroundPaused:         true,
 			BackgroundPausedAtMicros: opt.Some(ids.EpochMicros(100)),
 		})
-		eff, err := s.RecordDelta(2, time.Time{}, []logentry.Mutation{pauseMut})
+		eff, err := s.RecordDelta(2, opt.None[ids.Stamp](), []logentry.Mutation{pauseMut})
 		if err != nil || !eff.Schedules || !eff.ControlState || s.ScheduleVersion() != 2 || s.ControlStateVersion() != 2 {
 			t.Fatalf("RecordDelta(pause) = (%+v, %v), schedVer=%d ctrlVer=%d, want Schedules=true ControlState=true ver=2", eff, err, s.ScheduleVersion(), s.ControlStateVersion())
 		}
@@ -968,7 +968,7 @@ func TestRecordDeltaAndWakeUnpausedForBackgroundControl(t *testing.T) {
 		}
 
 		delCtrl := logentry.TableDelete{Key: append([]byte(nil), keys.ControlState.Tag()...)}
-		delEff, err := s.RecordDelta(3, time.Time{}, []logentry.Mutation{delCtrl})
+		delEff, err := s.RecordDelta(3, opt.None[ids.Stamp](), []logentry.Mutation{delCtrl})
 		if err != nil || !delEff.Schedules || !delEff.ControlState || s.ControlStateVersion() != 3 {
 			t.Fatalf("RecordDelta(delete control_state) = (%+v, %v), ctrlVer=%d, want Schedules=true ControlState=true ver=3", delEff, err, s.ControlStateVersion())
 		}

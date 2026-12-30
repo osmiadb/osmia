@@ -25,7 +25,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal"
-	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/journal/mem"
 	"github.com/osmiadb/osmia/internal/node/internal/diskmon"
 	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
@@ -260,7 +259,7 @@ func newTestShardWithOptions(t *testing.T, id ids.ShardID, base time.Time, enabl
 		NotLeader:     journal.ErrNotLeader,
 		EntryLost:     journal.ErrEntryLost,
 		Clock:         clk,
-		LeaderTime:    base,
+		LeaderTime:    opt.Some(ids.StampOf(base)),
 		WaitApplied:   m.Views().Wait,
 		IsDiskFull:    ts.isDiskFull,
 		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
@@ -364,16 +363,18 @@ func (ts *testShard) newCoordinator(ex *background.Executor) *Coordinator {
 	})
 }
 
-func (ts *testShard) appendRawMutations(t *testing.T, leaderTime time.Time, muts []logentry.Mutation) logentry.LSN {
+func (ts *testShard) appendRawMutations(t *testing.T, _ time.Time, muts []logentry.Mutation) logentry.LSN {
 	t.Helper()
-	data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: leaderTime, Mutations: muts})
-	if err != nil {
-		t.Fatal(err)
+	ans, err := ts.adj.Commit(t.Context(), commitrequest.Request{
+		Snapshot:  ts.log.CommittedLSN(),
+		Mutations: muts,
+	})
+	if err != nil || ans.Kind != commitrequest.Committed {
+		t.Fatalf("append raw mutations: ans=%+v err=%v", ans, err)
 	}
-	ticket := journaltest.MustAppend(t, t.Context(), ts.log, data)
-	lsn := ticket.LSN()
-	<-ts.machine.Views().Wait(lsn)
-	return lsn
+	<-ts.machine.Views().Wait(ans.LSN)
+	ts.adj.Release(ans.Ticket)
+	return ans.LSN
 }
 
 func (ts *testShard) countPersistedInPeriod(t *testing.T, period ids.StatsPeriodStart) int {
@@ -1489,7 +1490,7 @@ func TestUnknownCommitOutcomeDoesNotDoubleCount(t *testing.T) {
 			if returnedUnknown.CompareAndSwap(false, true) {
 				// Append the entry directly to the log so it applies after the
 				// flush call receives COMMIT_RESULT_UNKNOWN.
-				data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: testBase, Mutations: req.Mutations})
+				data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: ids.StampOf(testBase), Mutations: req.Mutations})
 				if err != nil {
 					return commitrequest.Answer{}, err
 				}

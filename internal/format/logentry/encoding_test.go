@@ -19,7 +19,7 @@ import (
 )
 
 // t0 is the leader time of the first entry of the tests.
-var t0 = time.Date(2026, 11, 30, 9, 0, 0, 123456789, time.UTC)
+var t0 = ids.StampOf(time.Date(2026, 11, 30, 9, 0, 0, 123456000, time.UTC))
 
 func mustEncode(t *testing.T, e logentry.Entry) []byte {
 	t.Helper()
@@ -78,8 +78,8 @@ func TestEncodeEntryAndDecodeEntryKeepTheEntry(t *testing.T) {
 		{"a range deletion from the empty key", logentry.Entry{LeaderTime: t0, Mutations: []logentry.Mutation{
 			logentry.TableDeleteRange{Upper: []byte{0}},
 		}}},
-		{"the earliest leader time", logentry.Entry{LeaderTime: time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC)}},
-		{"the latest leader time", logentry.Entry{LeaderTime: time.Date(9999, 12, 31, 23, 59, 59, 999999999, time.UTC)}},
+		{"the earliest leader time", logentry.Entry{LeaderTime: ids.StampOf(time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC))}},
+		{"the latest leader time", logentry.Entry{LeaderTime: ids.StampOf(time.Date(9999, 12, 31, 23, 59, 59, 999999000, time.UTC))}},
 	}
 	for _, c := range cases {
 		e := c.e
@@ -89,7 +89,7 @@ func TestEncodeEntryAndDecodeEntryKeepTheEntry(t *testing.T) {
 				t.Fatalf("DecodeEntry: %v", err)
 			}
 			e.LSN = 42
-			if !got.LeaderTime.Equal(e.LeaderTime) || got.LSN != e.LSN || got.CatalogVersion != e.CatalogVersion || got.ShardMapEpoch != e.ShardMapEpoch || got.RefLSN != e.RefLSN || got.TTLOrigin != e.TTLOrigin || !reflect.DeepEqual(got.Mutations, e.Mutations) {
+			if got.LeaderTime != e.LeaderTime || got.LSN != e.LSN || got.CatalogVersion != e.CatalogVersion || got.ShardMapEpoch != e.ShardMapEpoch || got.RefLSN != e.RefLSN || got.TTLOrigin != e.TTLOrigin || !reflect.DeepEqual(got.Mutations, e.Mutations) {
 				t.Errorf("DecodeEntry(EncodeEntry(e)) = %+v, want %+v", got, e)
 			}
 		})
@@ -107,7 +107,7 @@ func TestEncodeEntryDoesNotEncodeTheLSN(t *testing.T) {
 func TestTTLOriginForwardCompatAndDistinctFromRefLSN(t *testing.T) {
 	// Entry encoded without field 6 decodes with TTLOrigin false.
 	oldBytes := marshal(t, &internalv1.Entry{
-		LeaderTime: timestamppb.New(t0),
+		LeaderTime: timestamppb.New(t0.Time()),
 		RefLsn:     new(uint64(11)),
 	})
 	oldGot, err := logentry.DecodeEntry(1, oldBytes)
@@ -153,8 +153,8 @@ func TestEncodeEntryRefusesAnEntryThatItCannotEncode(t *testing.T) {
 		{"a range deletion whose lower key is after its upper key", logentry.Entry{LeaderTime: t0, Mutations: []logentry.Mutation{logentry.TableDeleteRange{Lower: []byte("l"), Upper: []byte("k")}}}},
 		{"a range deletion with no upper key", logentry.Entry{LeaderTime: t0, Mutations: []logentry.Mutation{logentry.TableDeleteRange{Lower: []byte("k")}}}},
 		{"a range deletion with negative elapsed duration", logentry.Entry{LeaderTime: t0, Mutations: []logentry.Mutation{logentry.TableDeleteRange{Lower: []byte("a"), Upper: []byte("b"), Elapsed: -time.Nanosecond}}}},
-		{"a leader time before the year 1", logentry.Entry{LeaderTime: time.Date(0, 12, 31, 23, 59, 59, 0, time.UTC)}},
-		{"a leader time after the year 9999", logentry.Entry{LeaderTime: time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)}},
+		{"a leader time before the year 1", logentry.Entry{LeaderTime: ids.StampOf(time.Date(0, 12, 31, 23, 59, 59, 0, time.UTC))}},
+		{"a leader time after the year 9999", logentry.Entry{LeaderTime: ids.StampOf(time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC))}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -183,7 +183,7 @@ func reserved(n protowire.Number) *internalv1.Effect {
 }
 
 func TestDecodeEntryRefusesDataThatIsNotAnEntryOfThisBuild(t *testing.T) {
-	ts := timestamppb.New(t0)
+	ts := timestamppb.New(t0.Time())
 	// unknownKind is a mutation with only a field that this build does not
 	// know: a kind of mutation that a later build added.
 	unknownKind := &internalv1.Effect{}

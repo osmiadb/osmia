@@ -116,7 +116,7 @@ func (d *consumerDeliverer) deliverPending(c *runConsumer, t *runCTenant, b cons
 	if _, ab, ok := d.core.putActive(c, t, b, id, f, nil, activeTimerStart).Unwrap(); !ok {
 		return ab.Into[struct{}]()
 	}
-	if _, ab, ok := d.core.removePending(c, t, b, kv.Key, pos.QueuedAt, p.Event, true).Unwrap(); !ok {
+	if _, ab, ok := d.core.removePending(c, t, b, kv.Key, pos.Stamp, pos.QueuedAt, p.Event, true).Unwrap(); !ok {
 		return ab.Into[struct{}]()
 	}
 	if err := d.delivered(c, t, id, f); err != nil {
@@ -338,7 +338,7 @@ func seekGate(c *runConsumer, t *runCTenant) ([]byte, error) {
 	if !ok {
 		return nil, nil
 	}
-	pos := consumerkey.ConsumerQueuePos{QueuedAt: backfill.At, EnqueueSeq: consumerkey.EnqueueSeq(backfill.Seq)}
+	pos := consumerkey.ConsumerQueuePos{Stamp: backfill.Stamp, QueuedAt: backfill.At, EnqueueSeq: consumerkey.EnqueueSeq(backfill.Seq)}
 	return consumerkey.ConsumerPendingKey(c.id, t.tenant, consumerkey.BandInStream, pos, [16]byte(bytes.Repeat([]byte{0xff}, 16)))
 }
 

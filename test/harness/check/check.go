@@ -3,13 +3,13 @@ package check
 import (
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/check/fencecheck"
 	"github.com/osmiadb/osmia/test/harness/check/watchcheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
 )
@@ -198,20 +198,19 @@ func CheckReplay(ref State, replays []Replay) []history.Violation {
 }
 
 // CheckLeaderTime checks TX-7 on the committed entries, in LSN order: the
-// leader time of an entry is not before the leader time of the entry before
-// it. The leader time is the commit time of the entry.
+// stamp of an entry is strictly after the stamp of the entry before it.
 func CheckLeaderTime(commits []history.Commit) []history.Violation {
 	var vs []history.Violation
-	var prev time.Time
+	var prev ids.Stamp
 	var prevLSN logentry.LSN
 	for _, c := range commits {
 		e, err := logentry.DecodeEntry(c.LSN, c.Data)
 		if err != nil {
-			vs = append(vs, history.Violation{Check: history.CheckNameState, Invariant: "TX-7", Message: fmt.Sprintf("the leader time of the committed entry at LSN %d cannot be read: %v", c.LSN, err)})
+			vs = append(vs, history.Violation{Check: history.CheckNameState, Invariant: "TX-7", Message: fmt.Sprintf("the stamp of the committed entry at LSN %d cannot be read: %v", c.LSN, err)})
 			continue
 		}
-		if prevLSN != 0 && e.LeaderTime.Before(prev) {
-			vs = append(vs, history.Violation{Check: history.CheckNameState, Invariant: "TX-7", Message: fmt.Sprintf("the committed entry at LSN %d has the leader time %s, which is before the leader time %s of the entry at LSN %d", c.LSN, e.LeaderTime.Format(time.RFC3339Nano), prev.Format(time.RFC3339Nano), prevLSN)})
+		if prevLSN != 0 && e.LeaderTime <= prev {
+			vs = append(vs, history.Violation{Check: history.CheckNameState, Invariant: "TX-7", Message: fmt.Sprintf("the committed entry at LSN %d has the stamp %d, which is not after the stamp %d of the entry at LSN %d", c.LSN, e.LeaderTime, prev, prevLSN)})
 		}
 		prev, prevLSN = e.LeaderTime, c.LSN
 	}

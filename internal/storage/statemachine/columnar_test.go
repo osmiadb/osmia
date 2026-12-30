@@ -99,7 +99,7 @@ func (c *colModel) apply(mutations ...logentry.Mutation) {
 	c.t.Helper()
 	c.at = c.at.Add(time.Second)
 	lsn := c.m.AppliedLSN() + 1
-	if err := c.m.Apply(lsn, mustEncode(c.t, logentry.Entry{LeaderTime: c.at, Mutations: mutations})); err != nil {
+	if err := c.m.Apply(lsn, mustEncode(c.t, logentry.Entry{LeaderTime: ids.StampOf(c.at), Mutations: mutations})); err != nil {
 		c.t.Fatalf("Apply the entry at LSN %d: %v", lsn, err)
 	}
 }

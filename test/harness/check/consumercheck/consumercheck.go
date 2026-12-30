@@ -416,21 +416,23 @@ type deliveryStart struct {
 // the counts of the tenant that the entry writes, as the statement computes
 // it from NOW().
 type seekAt struct {
-	lsn logentry.LSN
-	to  syntax.SeekTo
-	at  ids.EpochMicros
-	seq uint64
+	lsn  logentry.LSN
+	to   syntax.SeekTo
+	at   ids.EpochMicros
+	seq  uint64
+	past bool
 }
 
 // takes reports whether the SEEK k takes the event e, whose Stream held it
 // as visible from the LSN heldAt: TO LATEST takes only the events that
-// became visible after its entry.
+// became visible after its entry. A SeekTimestamp committed at or before the
+// commit time (past == true) takes every event that becomes visible after it.
 func (k seekAt) takes(e consumerkey.ConsumerEvent, heldAt logentry.LSN) bool {
 	switch k.to {
 	case syntax.SeekLatest:
 		return heldAt > k.lsn
 	case syntax.SeekTimestamp:
-		return e.VisibleAt >= k.at
+		return (k.past && heldAt > k.lsn) || e.VisibleAt >= k.at
 	case syntax.SeekSeq:
 		return e.Seq >= ids.StreamSeq(k.seq)
 	case syntax.SeekEarliest:
@@ -1870,10 +1872,11 @@ func (cc *Checker) addSeeks(env Env, lsn logentry.LSN, s *cshard, stmts entryDLQ
 		case syntax.SeekTimestamp:
 			key, err := consumerkey.ConsumerTenantStatsKey(d.group.consumer, d.group.tenant)
 			v := s.kv[string(key)]
-			if err != nil || v == nil || v.stats.SeekFloor != consumerkey.SeekFloorTime {
+			if err != nil || v == nil || (v.stats.SeekFloor != consumerkey.SeekFloorTime && v.stats.SeekFloor != consumerkey.SeekFloorTimePast) {
 				break
 			}
 			k.at = v.stats.SeekFloorAt
+			k.past = v.stats.SeekFloor == consumerkey.SeekFloorTimePast
 			if now := env.History.LeaderTime[lsn].UnixMicro(); k.at > ids.EpochMicros(now) {
 				env.Findings.AddViolation("TX-3", "the committed entry at LSN %d of a SEEK TO TIMESTAMP of the Consumer %s %s takes the events from %d microseconds, after its leader time %d, and the place of the load is before NOW()", lsn, cc.consumerName(d.group.consumer), describeGroupTenant(d.group), k.at, now)
 			}

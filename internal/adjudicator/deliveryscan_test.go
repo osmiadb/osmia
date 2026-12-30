@@ -373,7 +373,7 @@ func TestManyTenantsWithTwoDueWaitingEventsTakeTurns(t *testing.T) {
 		naks = append(naks, op)
 	}
 	e.commitMany(t, naks)
-	e.clk.add(time.Second)
+	e.clk.set(e.a.Stamp().Time().Add(time.Second))
 	counts := map[string]int{}
 	total := 0
 	for range 200 {

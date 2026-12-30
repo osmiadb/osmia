@@ -132,9 +132,13 @@ func applyModelEntry(m *statemachine.Machine, catVer logentry.LSN, muts []logent
 		return nil
 	}
 	nextLSN := m.AppliedLSN() + 1
+	stamp := ids.Stamp(0)
+	if last, ok := m.LeaderTime().Get(); ok {
+		stamp = last.Next()
+	}
 	rawEntry, err := logentry.EncodeEntry(logentry.Entry{
 		LSN:            nextLSN,
-		LeaderTime:     m.LeaderTime(),
+		LeaderTime:     stamp,
 		CatalogVersion: catVer,
 		Mutations:      muts,
 	})
@@ -259,8 +263,12 @@ func readModelMetaSnapshot(meta *statemachine.Machine) (snap modelMetaSnapshot, 
 		}
 	}
 
+	var cutTime ids.EpochMicros
+	if s, ok := meta.LeaderTime().Get(); ok {
+		cutTime = s.EpochMicros()
+	}
 	return modelMetaSnapshot{
-		cutTime:     ids.EpochMicrosOf(meta.LeaderTime()),
+		cutTime:     cutTime,
 		liveTables:  liveTables,
 		dmlReserved: dmlReserved,
 	}, nil

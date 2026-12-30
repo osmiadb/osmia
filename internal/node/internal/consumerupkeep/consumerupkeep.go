@@ -314,6 +314,7 @@ func adjudicatorConsumer(c *catalog.Consumer) adjudicator.Consumer {
 		Time: func(s catalog.StartTime) struct{} {
 			out.Start = adjudicator.ConsumerStartTime
 			out.StartAtMicros = s.At
+			out.StartTakesLater, _ = s.TakesLater.Get()
 			return struct{}{}
 		},
 	})

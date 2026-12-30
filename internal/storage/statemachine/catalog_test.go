@@ -11,10 +11,12 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
@@ -38,14 +40,14 @@ var catalogHistory = []struct {
 	want logentry.LSN
 }{
 	{entry{t0, []logentry.Mutation{put(rowKey, "1")}}, 0},
-	{entry{t0, []logentry.Mutation{put(descriptorKey, "2"), put(rowKey, "2")}}, 2},
-	{entry{t0, []logentry.Mutation{put(rowKey, "3"), emit(1, 0, "e")}}, 2},
-	{entry{t0, []logentry.Mutation{del(nameKey)}}, 4},
-	{entry{t0, []logentry.Mutation{delRange(string(rows.Start), string(rows.End))}}, 4},
-	{entry{t0, []logentry.Mutation{put(nameKey, "6"), put(descriptorKey, "6")}}, 6},
-	{entry{t0, []logentry.Mutation{put(rowKey, "7")}}, 6},
-	{entry{t0, []logentry.Mutation{delRange(descriptorKey, string(keyspace.DescriptorKey(2)))}}, 8},
-	{entry{t0, []logentry.Mutation{put(rowKey, "9")}}, 8},
+	{entry{t0.Add(time.Microsecond), []logentry.Mutation{put(descriptorKey, "2"), put(rowKey, "2")}}, 2},
+	{entry{t0.Add(2 * time.Microsecond), []logentry.Mutation{put(rowKey, "3"), emit(1, 0, "e")}}, 2},
+	{entry{t0.Add(3 * time.Microsecond), []logentry.Mutation{del(nameKey)}}, 4},
+	{entry{t0.Add(4 * time.Microsecond), []logentry.Mutation{delRange(string(rows.Start), string(rows.End))}}, 4},
+	{entry{t0.Add(5 * time.Microsecond), []logentry.Mutation{put(nameKey, "6"), put(descriptorKey, "6")}}, 6},
+	{entry{t0.Add(6 * time.Microsecond), []logentry.Mutation{put(rowKey, "7")}}, 6},
+	{entry{t0.Add(7 * time.Microsecond), []logentry.Mutation{delRange(descriptorKey, string(keyspace.DescriptorKey(2)))}}, 8},
+	{entry{t0.Add(8 * time.Microsecond), []logentry.Mutation{put(rowKey, "9")}}, 8},
 }
 
 // catalogIn returns the keys of the kinds of the catalog in v, and their
@@ -138,7 +140,7 @@ func TestAViewGivesTheDataAndTheCatalogVersionOfOneEntry(t *testing.T) {
 		if n%3 == 0 {
 			mutations = append(mutations, put(string(catKey), strconv.Itoa(n)))
 		}
-		data = append(data, mustEncode(t, logentry.Entry{LeaderTime: t0, Mutations: mutations}))
+		data = append(data, mustEncode(t, logentry.Entry{LeaderTime: ids.StampOf(t0.Add(time.Duration(n) * time.Microsecond)), Mutations: mutations}))
 	}
 	m := newMachine(t)
 	check := func(v *statemachine.View) error {
@@ -213,7 +215,7 @@ func TestARecordOfAnOlderBuildStartsAtTheCatalogVersion0(t *testing.T) {
 	if m.CatalogVersion() != 0 {
 		t.Errorf("after an entry of data, the catalog version is %d, want 0", m.CatalogVersion())
 	}
-	applyAll(t, m, entry{t0.Add(time.Second), []logentry.Mutation{put(descriptorKey, "new")}})
+	applyAll(t, m, entry{t0.Add(time.Second + time.Microsecond), []logentry.Mutation{put(descriptorKey, "new")}})
 	if m.CatalogVersion() != 7 {
 		t.Errorf("after an entry that writes the catalog at LSN 7, the catalog version is %d, want 7", m.CatalogVersion())
 	}
@@ -237,7 +239,7 @@ func TestDataShardEntryCatalogVersionPropagationAndRecovery(t *testing.T) {
 		// with catalog mutations: entry.CatalogVersion wins over local LSN 1.
 		{
 			e: logentry.Entry{
-				LeaderTime:     t0,
+				LeaderTime:     ids.StampOf(t0),
 				CatalogVersion: 50,
 				ShardMapEpoch:  1,
 				Mutations:      []logentry.Mutation{put(descriptorKey, "v50")},
@@ -247,7 +249,7 @@ func TestDataShardEntryCatalogVersionPropagationAndRecovery(t *testing.T) {
 		// Normal Data Shard write with CatalogVersion == 0 preserves 50.
 		{
 			e: logentry.Entry{
-				LeaderTime:    t0.Add(time.Second),
+				LeaderTime:    ids.StampOf(t0.Add(time.Second)),
 				ShardMapEpoch: 1,
 				Mutations:     []logentry.Mutation{put(rowKey, "r1")},
 			},
@@ -256,7 +258,7 @@ func TestDataShardEntryCatalogVersionPropagationAndRecovery(t *testing.T) {
 		// Explicit CatalogVersion > 0 on a data entry updates CatalogVersion to 75.
 		{
 			e: logentry.Entry{
-				LeaderTime:     t0.Add(2 * time.Second),
+				LeaderTime:     ids.StampOf(t0.Add(2 * time.Second)),
 				CatalogVersion: 75,
 				ShardMapEpoch:  2,
 				Mutations:      []logentry.Mutation{put(rowKey, "r2")},
@@ -296,7 +298,7 @@ func TestDataShardEntryCatalogVersionPropagationAndRecovery(t *testing.T) {
 
 	// Replay an entry after checkpoint recovery with a new CatalogVersion.
 	lsn4 := mustEncode(t, logentry.Entry{
-		LeaderTime:     t0.Add(3 * time.Second),
+		LeaderTime:     ids.StampOf(t0.Add(3 * time.Second)),
 		CatalogVersion: 120,
 		ShardMapEpoch:  2,
 		Mutations:      []logentry.Mutation{put(descriptorKey, "v120")},
@@ -340,11 +342,11 @@ func TestViewsCatalogVersionIsPublishedBeforeWaitCloses(t *testing.T) {
 		e    logentry.Entry
 		want logentry.LSN
 	}{
-		{logentry.Entry{LeaderTime: t0, Mutations: []logentry.Mutation{put(rowKey, "1")}}, 0},
-		{logentry.Entry{LeaderTime: t0.Add(time.Second), Mutations: []logentry.Mutation{put(descriptorKey, "2")}}, 2},
-		{logentry.Entry{LeaderTime: t0.Add(2 * time.Second), Mutations: []logentry.Mutation{put(rowKey, "3")}}, 2},
-		{logentry.Entry{LeaderTime: t0.Add(3 * time.Second), CatalogVersion: 9, Mutations: []logentry.Mutation{put(nameKey, "9")}}, 9},
-		{logentry.Entry{LeaderTime: t0.Add(4 * time.Second), Mutations: []logentry.Mutation{put(rowKey, "5")}}, 9},
+		{logentry.Entry{LeaderTime: ids.StampOf(t0), Mutations: []logentry.Mutation{put(rowKey, "1")}}, 0},
+		{logentry.Entry{LeaderTime: ids.StampOf(t0.Add(time.Second)), Mutations: []logentry.Mutation{put(descriptorKey, "2")}}, 2},
+		{logentry.Entry{LeaderTime: ids.StampOf(t0.Add(2 * time.Second)), Mutations: []logentry.Mutation{put(rowKey, "3")}}, 2},
+		{logentry.Entry{LeaderTime: ids.StampOf(t0.Add(3 * time.Second)), CatalogVersion: 9, Mutations: []logentry.Mutation{put(nameKey, "9")}}, 9},
+		{logentry.Entry{LeaderTime: ids.StampOf(t0.Add(4 * time.Second)), Mutations: []logentry.Mutation{put(rowKey, "5")}}, 9},
 	}
 	encoded := make([][]byte, len(steps))
 	for i, s := range steps {
@@ -395,8 +397,8 @@ func TestCatalogVersionOnlyEntryChangesDigest(t *testing.T) {
 	m1, _ := openMachine(t, vfs.NewMem(), smallSegments)
 	m2, _ := openMachine(t, vfs.NewMem(), smallSegments)
 
-	e1 := mustEncode(t, logentry.Entry{LeaderTime: t0})
-	e2 := mustEncode(t, logentry.Entry{LeaderTime: t0, CatalogVersion: 42})
+	e1 := mustEncode(t, logentry.Entry{LeaderTime: ids.StampOf(t0)})
+	e2 := mustEncode(t, logentry.Entry{LeaderTime: ids.StampOf(t0), CatalogVersion: 42})
 	if err := m1.Apply(1, e1); err != nil {
 		t.Fatalf("m1.Apply: %v", err)
 	}
@@ -416,7 +418,7 @@ func TestCatalogVersionOnlyEntryChangesDigest(t *testing.T) {
 	if vd2 != d2 {
 		t.Errorf("v2.Digest = %s, want %s", vd2, d2)
 	}
-	if !v2.LeaderTime().Equal(t0) {
+	if v2.LeaderTime() != opt.Some(ids.StampOf(t0)) {
 		t.Errorf("v2.LeaderTime = %v, want %v", v2.LeaderTime(), t0)
 	}
 }

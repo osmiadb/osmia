@@ -392,7 +392,7 @@ func (f *failingTransport) Deliver(ctx context.Context, s outbox.Send) (outbox.R
 	return r, err
 }
 
-func (f *failingTransport) Retire(ctx context.Context, dst keyspace.Tenant, ids [][16]byte, after time.Time) error {
+func (f *failingTransport) Retire(ctx context.Context, dst keyspace.Tenant, ids [][16]byte, after opt.Val[ids.Stamp]) error {
 	if f.failRetire {
 		return dberr.New(reasons.LeaderUnavailable, "the test fails the retirement")
 	}

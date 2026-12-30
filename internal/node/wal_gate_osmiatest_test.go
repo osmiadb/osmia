@@ -22,6 +22,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -558,7 +559,7 @@ func TestWALGateCheckpointBetweenCutAndTurnStartsNextWithoutTimer(t *testing.T) 
 				}
 				if rem := capBytes - (n.checkpointer.Pending() - beforeCut1); rem > 0 {
 					fill, err := logentry.EncodeEntry(logentry.Entry{
-						LeaderTime: time.Unix(1_700_000_050, 0),
+						LeaderTime: ids.StampOf(time.Unix(1_700_000_050, 0)),
 						Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte("cap-fill"), Value: []byte(strings.Repeat("x", int(rem)))}},
 					})
 					if err != nil {
@@ -606,7 +607,7 @@ func TestWALGateCheckpointBetweenCutAndTurnStartsNextWithoutTimer(t *testing.T) 
 			ans, err := n.global.currentAdj().Commit(t.Context(), commitrequest.Request{
 				Snapshot:           n.global.log.CommittedLSN(),
 				BaseCatalogVersion: ids.CatalogVersion(n.global.catalogVersion()),
-				MinCommitTime:      time.Unix(1_700_000_100, 0),
+				MinCommitTime:      opt.Some(ids.StampOf(time.Unix(1_700_000_100, 0))),
 				Mutations:          dec.Mutations,
 				DiskFullPolicy:     commitrequest.DiskFullRejectClient,
 			})
@@ -730,7 +731,7 @@ func TestWALGatePressStartsCheckpointWhileApplyIsHeld(t *testing.T) {
 			ans, err := n.global.currentAdj().Commit(t.Context(), commitrequest.Request{
 				Snapshot:           n.global.log.CommittedLSN(),
 				BaseCatalogVersion: ids.CatalogVersion(n.global.catalogVersion()),
-				MinCommitTime:      time.Unix(1_700_000_100, 0),
+				MinCommitTime:      opt.Some(ids.StampOf(time.Unix(1_700_000_100, 0))),
 				Mutations:          dec.Mutations,
 				DiskFullPolicy:     commitrequest.DiskFullRejectClient,
 			})

@@ -120,7 +120,7 @@ func newStepCache(set ConsumerSet) *streamCache {
 }
 
 func newStepTestRun(c *streamCache, loads *streamLoads, now time.Time) *runCoord {
-	r, ok := c.newRun(loads, now, clock.MonoFromElapsed(now.Sub(t0)), ids.EpochMicrosOf(now.Truncate(time.Microsecond)), 1)
+	r, ok := c.newRun(loads, ids.StampOf(now), clock.MonoFromElapsed(now.Sub(t0)), ids.EpochMicrosOf(now.Truncate(time.Microsecond)), 1)
 	if !ok {
 		panic("unexpected missing ConsumerSet in step test")
 	}
@@ -163,7 +163,7 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 		}
 		c := newStepCache(newTestSet())
 		loads := newStreamLoads()
-		if run, err := c.prepare(ops, loads, t0, clock.MonoFromElapsed(0), ids.EpochMicrosOf(t0), fenceStep{}, outboxStep{next: 1}); err != nil || run != nil {
+		if run, err := c.prepare(ops, loads, ids.StampOf(t0), clock.MonoFromElapsed(0), ids.EpochMicrosOf(t0), fenceStep{}, outboxStep{next: 1}); err != nil || run != nil {
 			t.Fatalf("first prepare = (%v, %v), want (nil, nil)", run, err)
 		}
 		if err := c.preload(t.Context(), loads, store.read); err != nil {
@@ -172,7 +172,7 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 		if store.rounds != 1 {
 			t.Fatalf("prepare preload opened %d rounds, want 1", store.rounds)
 		}
-		if run, err := c.prepare(ops, loads, t0, clock.MonoFromElapsed(0), ids.EpochMicrosOf(t0), fenceStep{}, outboxStep{next: 1}); err != nil || run == nil {
+		if run, err := c.prepare(ops, loads, ids.StampOf(t0), clock.MonoFromElapsed(0), ids.EpochMicrosOf(t0), fenceStep{}, outboxStep{next: 1}); err != nil || run == nil {
 			t.Fatalf("second prepare = (%v, %v), want (run, nil)", run, err)
 		}
 	})
@@ -441,12 +441,12 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 		at := ids.EpochMicrosOf(t0)
 		store.data[string(consumerkey.ConsumerShardMetaKey(cid))] = consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{BackfillDone: true})
 		store.data[string(stepMust(consumerkey.ConsumerTenantStatsKey(cid, tn)))] = consumerkey.EncodeConsumerTenantStats(consumerkey.ConsumerTenantStats{
-			SeekEpoch: 1, SeekBackfill: opt.Some(consumerkey.ConsumerSeekBackfill{At: at - 1, Until: at + 100}),
+			SeekEpoch: 1, SeekBackfill: opt.Some(consumerkey.ConsumerSeekBackfill{Stamp: ids.Stamp(at), At: at - 1, Until: ids.Stamp(at + 100)}),
 		})
 		store.data[string(stepMust(streamkey.StreamTenantStatsKey(sid, tn)))] = streamkey.EncodeStreamTenantStats(streamkey.StreamTenantStats{VisibleCount: batchN})
 		for i := range batchN {
 			seq := uint64(i + 1)
-			vk := stepMust(streamkey.StreamByVisibleAtKey(sid, tn, at, ids.StreamSeq(seq)))
+			vk := stepMust(streamkey.StreamByVisibleAtKey(sid, tn, ids.Stamp(at), at, ids.StreamSeq(seq)))
 			vv := streamkey.EncodeStreamByVisibleAtValue(streamkey.StreamByVisibleAtValue{
 				StreamEventRef: streamkey.StreamEventRef{Pos: ids.StreamPos(i), Size: 4}, EmittedAt: at, EventID: stepEventID(byte(seq)),
 			})
@@ -554,9 +554,9 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 		store := newStepMapStore()
 		src, dst := testStepTenant(1), testStepTenant(2)
 		grp := outboxkey.OutboxGroup{Src: src, Dst: dst, Target: 61}
-		hour, _ := outboxkey.OutboxHour(ids.EpochMicrosOf(t0))
+		hour, _ := outboxkey.OutboxHour(ids.StampOf(t0))
 		store.data[string(stepMust(outboxkey.OutboxGroupKey(grp)))] = stepMust(outboxkey.EncodeOutboxGroupMeta(outboxkey.OutboxGroupMeta{
-			PendingCount: batchN, PendingBytes: batchN * 10, OldestEmittedAtMicros: ids.EpochMicrosOf(t0), TargetKind: outboxkey.OutboxTargetStream,
+			PendingCount: batchN, PendingBytes: batchN * 10, OldestEmittedAtMicros: ids.StampOf(t0), TargetKind: outboxkey.OutboxTargetStream,
 		}))
 		store.data[string(stepMust(outboxkey.OutboxSenderStatsKey(src)))] = outboxkey.EncodeOutboxStats(outboxkey.OutboxStats{Count: batchN, Bytes: batchN * 10})
 		store.data[string(outboxkey.OutboxShardStatsKey())] = outboxkey.EncodeOutboxStats(outboxkey.OutboxStats{Count: batchN, Bytes: batchN * 10})
@@ -567,7 +567,7 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 			pos := outboxkey.OutboxPos{OriginShardMapEpoch: 1, SourceLSN: logentry.LSN(i + 1)}
 			id := stepEventID(byte(i + 1))
 			store.data[string(stepMust(outboxkey.OutboxEntryKey(grp, pos)))] = outboxkey.EncodeOutboxEntry(outboxkey.OutboxEntry{
-				EmitHour: hour, EmittedAtMicros: ids.EpochMicrosOf(t0), EventID: id, RetainedSize: 10,
+				EmitHour: hour, EmittedAtMicros: ids.StampOf(t0), EventID: id, RetainedSize: 10,
 			})
 			evs[i] = commitrequest.OutboxAckEvent{Pos: pos, EventID: id, Stored: true}
 		}
@@ -593,7 +593,7 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 		for i := range batchN {
 			id := stepEventID(byte(i + 1))
 			eventIDs[i] = id
-			store.data[string(stepMust(outboxkey.InboxDedupEventKey(dst, id)))] = outboxkey.EncodeDedupCommittedAt(ids.EpochMicrosOf(t0))
+			store.data[string(stepMust(outboxkey.InboxDedupEventKey(dst, id)))] = outboxkey.EncodeDedupCommittedAt(ids.StampOf(t0))
 		}
 		c := newStepCache(newTestSet())
 		loads := newStreamLoads()
@@ -611,7 +611,7 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 		entries := make([]commitrequest.KeyValue, batchN)
 		for i := range batchN {
 			seq := uint64(i + 1)
-			vk := stepMust(streamkey.StreamByVisibleAtKey(sid, tn, at, ids.StreamSeq(seq)))
+			vk := stepMust(streamkey.StreamByVisibleAtKey(sid, tn, ids.Stamp(at), at, ids.StreamSeq(seq)))
 			vv := streamkey.EncodeStreamByVisibleAtValue(streamkey.StreamByVisibleAtValue{
 				StreamEventRef: streamkey.StreamEventRef{Pos: ids.StreamPos(i), Size: 4}, EmittedAt: at, EventID: stepEventID(byte(seq)),
 			})
@@ -639,7 +639,7 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 	t.Run("sweepPartial", func(t *testing.T) {
 		store := newStepMapStore()
 		hour := uint64(10)
-		oldest := ids.EpochMicros(int64(hour) * outboxkey.MicrosPerHour)
+		oldest := ids.Stamp(int64(hour) * outboxkey.MicrosPerHour)
 		nowHour := hour + commitrequest.OutboxPartialSweepHours
 		nowTime := time.UnixMicro(int64(nowHour) * outboxkey.MicrosPerHour).UTC()
 		store.data[string(outboxkey.OutboxHourRefKey(outboxkey.HourBucket(hour)))] = outboxkey.EncodeOutboxCount(batchN)
@@ -656,7 +656,7 @@ func TestStepGatherOneRoundBatchPreload(t *testing.T) {
 		retEnd := outboxkey.RetiredDedupGroupSpan(nowHour - commitrequest.OutboxRetiredHours + 1).Start
 		loads.kv.WantLoose(keyspace.Span{Start: keys.RetiredDedup.Tag(), End: retEnd}, 1)
 		loads.kv.WantLoose(outboxkey.OutboxHourRefSpan(), streamWindow)
-		end := ids.EpochMicros(int64(hour+1) * outboxkey.MicrosPerHour)
+		end := ids.Stamp(int64(hour+1) * outboxkey.MicrosPerHour)
 		loads.kv.WantLoose(keyspace.Span{Start: outboxkey.OutboxGroupAgeSpan().Start, End: outboxkey.OutboxGroupAgeFrom(end)}, streamWindow)
 		if err := c.preload(t.Context(), loads, store.read); err != nil {
 			t.Fatal(err)
@@ -851,7 +851,7 @@ func TestDecodeFaultNeverMasksAsPreloadMiss(t *testing.T) {
 			commitrequest.StreamEmit{Stream: s1, Name: testTargetIdent("s1"), Event: logentry.StreamEvent{EventID: stepEventID(1)}},
 			commitrequest.StreamEmit{Stream: s2, Name: testTargetIdent("s2"), Event: logentry.StreamEvent{EventID: stepEventID(2)}},
 		}
-		if run, err := c.prepare(ops, loads, t0, clock.MonoFromElapsed(0), ids.EpochMicrosOf(t0), fenceStep{}, outboxStep{next: 1}); run != nil || err == nil {
+		if run, err := c.prepare(ops, loads, ids.StampOf(t0), clock.MonoFromElapsed(0), ids.EpochMicrosOf(t0), fenceStep{}, outboxStep{next: 1}); run != nil || err == nil {
 			t.Fatalf("prepare = (%v, %v), want (nil, decode error)", run, err)
 		}
 	})
@@ -901,7 +901,7 @@ func TestDecodeFaultNeverMasksAsPreloadMiss(t *testing.T) {
 		if found, ab, ok := step.Unwrap(); !ok || !found {
 			t.Fatalf("consumerOf = (%v, %v, %v)", found, ab.Err(), ok)
 		}
-		vk := stepMust(streamkey.StreamByVisibleAtKey(sid, tn, ids.EpochMicrosOf(t0), 1))
+		vk := stepMust(streamkey.StreamByVisibleAtKey(sid, tn, ids.StampOf(t0), ids.EpochMicrosOf(t0), 1))
 		entries := []commitrequest.KeyValue{{Key: vk, Value: corrupt}}
 		if _, _, st := r.con.seek.backfillEntries(rc, sid, tn, entries, 1); !isFaultForTest(st) {
 			_, ab, ok := st.Unwrap()
@@ -994,14 +994,14 @@ func TestPrepareDefersUserErrorBehindEarlierMiss(t *testing.T) {
 		},
 	}
 	// First pass: s1 misses, so s2's BUFFER_FULL must be deferred behind s1.
-	if run, err := c.prepare(ops, loads, t0, clock.MonoFromElapsed(0), ids.EpochMicrosOf(t0), fenceStep{}, outboxStep{next: 1}); err != nil || run != nil {
+	if run, err := c.prepare(ops, loads, ids.StampOf(t0), clock.MonoFromElapsed(0), ids.EpochMicrosOf(t0), fenceStep{}, outboxStep{next: 1}); err != nil || run != nil {
 		t.Fatalf("first prepare = (%v, %v), want (nil, nil)", run, err)
 	}
 	if err := c.preload(t.Context(), loads, store.read); err != nil {
 		t.Fatal(err)
 	}
 	// Second pass: s1 is now loaded and reports RECEIPT_INVALID before s2.
-	_, err := c.prepare(ops, loads, t0, clock.MonoFromElapsed(0), ids.EpochMicrosOf(t0), fenceStep{}, outboxStep{next: 1})
+	_, err := c.prepare(ops, loads, ids.StampOf(t0), clock.MonoFromElapsed(0), ids.EpochMicrosOf(t0), fenceStep{}, outboxStep{next: 1})
 	de, ok := errors.AsType[*dberr.Error](err)
 	if !ok || de.Reason() != reasons.ReceiptInvalid {
 		t.Fatalf("second prepare err = %v, want RECEIPT_INVALID", err)
@@ -1140,7 +1140,7 @@ func TestApplyConsumersBackfillCursor(t *testing.T) {
 		for i, tn := range []keyspace.Tenant{tn1, tn2} {
 			seq := ids.StreamSeq(i + 1)
 			store.data[string(stepMust(streamkey.StreamTenantStatsKey(sid, tn)))] = streamkey.EncodeStreamTenantStats(streamkey.StreamTenantStats{VisibleCount: 1})
-			vk := stepMust(streamkey.StreamByVisibleAtKey(sid, tn, at, seq))
+			vk := stepMust(streamkey.StreamByVisibleAtKey(sid, tn, ids.Stamp(at), at, seq))
 			store.data[string(vk)] = streamkey.EncodeStreamByVisibleAtValue(streamkey.StreamByVisibleAtValue{
 				StreamEventRef: streamkey.StreamEventRef{Pos: ids.StreamPos(i + 1), Size: 4},
 				EmittedAt:      at,
@@ -1151,8 +1151,8 @@ func TestApplyConsumersBackfillCursor(t *testing.T) {
 		s := c.cons.sched(cid)
 		c.cons.scheds[cid] = s
 		scope1 := stepMust(streamkey.StreamEventSpan(sid, tn1.Scope()))
-		pk1 := stepMust(consumerkey.ConsumerPendingKey(cid, tn1, consumerkey.BandInStream, consumerkey.VisibleQueuePos(consumerkey.ConsumerEvent{VisibleAt: at, Seq: 1}), stepEventID(1)))
-		pk2 := stepMust(consumerkey.ConsumerPendingKey(cid, tn2, consumerkey.BandInStream, consumerkey.VisibleQueuePos(consumerkey.ConsumerEvent{VisibleAt: at, Seq: 2}), stepEventID(2)))
+		pk1 := stepMust(consumerkey.ConsumerPendingKey(cid, tn1, consumerkey.BandInStream, consumerkey.VisibleQueuePos(consumerkey.ConsumerEvent{Stamp: ids.Stamp(at), VisibleAt: at, Seq: 1}), stepEventID(1)))
+		pk2 := stepMust(consumerkey.ConsumerPendingKey(cid, tn2, consumerkey.BandInStream, consumerkey.VisibleQueuePos(consumerkey.ConsumerEvent{Stamp: ids.Stamp(at), VisibleAt: at, Seq: 2}), stepEventID(2)))
 		return store, c, s, scope1.End, pk1, pk2
 	}
 	op := commitrequest.ConsumerBackfill{Consumer: cid, Stream: sid}

@@ -353,7 +353,7 @@ func TestTheEntryOfADeferAndOfASettlementOfAQueueWritesAtMostItsBound(t *testing
 	}
 	ds := e.deliver(t, c, 2)
 	settle("a DEFER that writes the record again", c, ds[0], commitrequest.SettleDefer, longReason)
-	e.clk.add(time.Second)
+	e.clk.set(e.a.Stamp().Time().Add(time.Second))
 	again := e.deliver(t, c, 1)
 	if len(again) != 1 || again[0].DeferCount != 1 {
 		t.Fatalf("got %+v, want the delivery after the DEFER", again)

@@ -15,6 +15,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -384,7 +385,7 @@ func TestADeleteOfARangeWaitsForTheNextCheckpoint(t *testing.T) {
 		del, err := logentry.EncodeEntry(logentry.Entry{
 			// The leader time of the entries of sizedEntries goes up by a
 			// second from 1_700_000_000.
-			LeaderTime: time.Unix(1_700_000_020, 0),
+			LeaderTime: ids.StampOf(time.Unix(1_700_000_019, int64(time.Microsecond))),
 			Mutations:  []logentry.Mutation{logentry.TableDeleteRange{Lower: []byte("k005"), Upper: []byte("k010")}},
 		})
 		if err != nil {
@@ -437,7 +438,7 @@ func TestRefKVUsesOwnStepSlotWhileGlobalHoldsPoolSlot(t *testing.T) {
 		// Queue a catalog delete mutation on RefKV so RefKV.Flush performs a real flush.
 		lsn := s.n.ref.PublishedLSN() + 1
 		data, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime: time.Unix(1_700_000_050, 0),
+			LeaderTime: ids.StampOf(time.Unix(1_700_000_050, 0)),
 			Mutations:  []logentry.Mutation{logentry.TableDelete{Key: append(catTag, "missing"...)}},
 		})
 		if err != nil {

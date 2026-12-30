@@ -22,7 +22,7 @@ func countStreamKeys(e *consumerEnv, stream logentry.StreamID) (sched, visible i
 		if sid, _, _, err := streamkey.DecodeStreamSchedByIDKey([]byte(k)); err == nil && sid == stream {
 			sched++
 		}
-		if sid, _, _, _, err := streamkey.DecodeStreamByVisibleAtKey([]byte(k)); err == nil && sid == stream {
+		if sid, _, _, _, _, err := streamkey.DecodeStreamByVisibleAtKey([]byte(k)); err == nil && sid == stream {
 			visible++
 		}
 	}

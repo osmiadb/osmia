@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
@@ -333,7 +334,7 @@ type shardState struct {
 	lsn        logentry.LSN
 	digest     statemachine.Digest
 	catalog    logentry.LSN
-	leaderTime time.Time
+	leaderTime opt.Val[ids.Stamp]
 	// stable is true when the shard applied no entry while the state was
 	// read.
 	stable bool

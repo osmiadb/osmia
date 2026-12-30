@@ -4,14 +4,15 @@ import (
 	"bytes"
 	"slices"
 	"testing"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/node/internal/refkv"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/storage/kv"
@@ -35,9 +36,9 @@ func (s sortedState) Scan(lower, upper []byte, fn func(key, value []byte) error)
 	return nil
 }
 
-func (sortedState) LSN() logentry.LSN            { return 5 }
-func (sortedState) CatalogVersion() logentry.LSN { return 2 }
-func (sortedState) LeaderTime() time.Time        { return time.Time{} }
+func (sortedState) LSN() logentry.LSN              { return 5 }
+func (sortedState) CatalogVersion() logentry.LSN   { return 2 }
+func (sortedState) LeaderTime() opt.Val[ids.Stamp] { return opt.None[ids.Stamp]() }
 
 func TestRebuildCopiesEveryRowDataSpanOfASharedTable(t *testing.T) {
 	const tblID = catalog.ObjectID(42)

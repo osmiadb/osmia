@@ -141,7 +141,7 @@ func TestDeliverWritesInboxDedupAndDefersAfterPrefix(t *testing.T) {
 	src := keyspace.ForTenant(1, "src")
 	dst := keyspace.ForTenant(1, "dst")
 	at := time.Unix(10000, 0).UTC()
-	now := ids.EpochMicrosOf(at)
+	now := ids.StampOf(at)
 	emitAt := ids.EpochMicrosOf(at.Add(-time.Second))
 	ev1 := logentry.StreamEvent{EventID: [16]byte{15: 1}, EmittedAt: emitAt, HasTenant: true, TenantTypeID: 1, Tenant: "dst", Payload: logentry.NewEventBytes([]byte("a"))}
 	ev2 := logentry.StreamEvent{EventID: [16]byte{15: 2}, EmittedAt: emitAt, HasTenant: true, TenantTypeID: 1, Tenant: "dst", Payload: logentry.NewEventBytes([]byte("b"))}
@@ -238,7 +238,7 @@ func TestSweepPhase2ExhaustedBudgetPreservesPartialFrom(t *testing.T) {
 
 	nowHour := uint64(MaxSweepRanges + 10)
 	at := time.UnixMicro(int64(nowHour) * outboxkey.MicrosPerHour).UTC()
-	now := ids.EpochMicrosOf(at)
+	now := ids.StampOf(at)
 	resumeKey := []byte("partial-resume-cursor")
 	op := commitrequest.OutboxSweep{PartialFrom: opt.Some(resumeKey)}
 
@@ -306,7 +306,7 @@ func (s *sweepState) halfAcked(t *testing.T, hour outboxkey.HourBucket, target i
 		t.Fatal(err)
 	}
 	s.data[string(entry)] = []byte("entry")
-	age, err := outboxkey.OutboxGroupAgeKey(ids.EpochMicros(int64(hour)*outboxkey.MicrosPerHour), g)
+	age, err := outboxkey.OutboxGroupAgeKey(ids.Stamp(int64(hour)*outboxkey.MicrosPerHour), g)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -346,7 +346,7 @@ func (s *sweepState) sweep(t *testing.T, now outboxkey.HourBucket, op commitrequ
 			t.Fatal(err)
 		}
 		stage := cache.NewStage(loads)
-		dec := NewDecider(&cfg, stage, &fakeTarget{}, 1, ids.EpochMicrosOf(at), at)
+		dec := NewDecider(&cfg, stage, &fakeTarget{}, 1, ids.StampOf(at), at)
 		if _, ab, ok := dec.Sweep(op).Unwrap(); ok {
 			return s.apply(stage.Mutations()), dec.More(), dec.SweepNext()
 		} else if ab.IsFault() {
@@ -417,7 +417,7 @@ func TestRetiredElapsedClampsAndSaturates(t *testing.T) {
 	if got := retiredElapsed(100, math.MaxInt64/outboxkey.MicrosPerHour); got != 0 {
 		t.Fatalf("overflow hour elapsed = %s, want 0", got)
 	}
-	origin := ids.EpochMicros(5 * outboxkey.MicrosPerHour)
+	origin := ids.Stamp(5 * outboxkey.MicrosPerHour)
 	if got := retiredElapsed(origin-1, 5); got != 0 {
 		t.Fatalf("before-origin elapsed = %s, want 0", got)
 	}

@@ -32,6 +32,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/storagefixed"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
@@ -65,7 +66,7 @@ func (s *umStream) clone() *umStream {
 
 type UnifiedModel struct {
 	lsn        logentry.LSN
-	leaderTime time.Time
+	leaderTime opt.Val[ids.Stamp]
 	catalog    logentry.LSN
 	kv         map[string][]byte
 	streams    map[uint64]*umStream
@@ -80,7 +81,7 @@ func NewUnifiedModel() *UnifiedModel {
 
 func (m *UnifiedModel) Apply(lsn logentry.LSN, e logentry.Entry) error {
 	m.lsn = lsn
-	m.leaderTime = e.LeaderTime
+	m.leaderTime = opt.Some(e.LeaderTime)
 	switch {
 	case e.CatalogVersion > 0:
 		m.catalog = e.CatalogVersion
@@ -142,7 +143,7 @@ func (m *UnifiedModel) Apply(lsn logentry.LSN, e logentry.Entry) error {
 
 type UnifiedSnap struct {
 	lsn        logentry.LSN
-	leaderTime time.Time
+	leaderTime opt.Val[ids.Stamp]
 	catalog    logentry.LSN
 	kv         map[string][]byte
 	streams    map[uint64]*umStream
@@ -192,8 +193,13 @@ func (s UnifiedSnap) Digest() statemachine.Digest {
 
 	wUint(domHeader)
 	wUint(uint64(s.lsn))
-	wUint(uint64(s.leaderTime.Unix()))
-	wUint(uint64(s.leaderTime.Nanosecond()))
+	if st, ok := s.leaderTime.Get(); ok {
+		wUint(1)
+		wUint(uint64(st))
+	} else {
+		wUint(0)
+		wUint(0)
+	}
 	wUint(uint64(s.catalog))
 
 	wUint(domKV)
@@ -232,7 +238,7 @@ func verifyUnifiedView(v *statemachine.View, snap UnifiedSnap, wantDigest statem
 	if v.LSN() != snap.lsn {
 		return fmt.Errorf("View.LSN() = %d, want %d", v.LSN(), snap.lsn)
 	}
-	if !v.LeaderTime().Equal(snap.leaderTime) {
+	if v.LeaderTime() != snap.leaderTime {
 		return fmt.Errorf("View.LeaderTime() = %v, want %v", v.LeaderTime(), snap.leaderTime)
 	}
 	if v.CatalogVersion() != snap.catalog {
@@ -731,11 +737,11 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 
 		applyEntry := func(e logentry.Entry) {
 			t.Helper()
-			if e.LeaderTime.IsZero() {
+			if e.LeaderTime == 0 {
 				curTime = curTime.Add(time.Millisecond)
-				e.LeaderTime = curTime
+				e.LeaderTime = ids.StampOf(curTime)
 			} else {
-				curTime = e.LeaderTime
+				curTime = e.LeaderTime.Time()
 			}
 			lsn++
 			raw := mustEncode(t, e)
@@ -878,15 +884,15 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 				raw []byte
 			}{
 				{lsn + 1, []byte{0xff, 0x01}},
-				{lsn + 2, mustEncode(t, logentry.Entry{LeaderTime: curTime})},
-				{lsn + 1, mustEncode(t, logentry.Entry{LeaderTime: curTime.Add(-time.Second)})},
-				{lsn + 1, mustEncode(t, logentry.Entry{LeaderTime: curTime, Mutations: []logentry.Mutation{
+				{lsn + 2, mustEncode(t, logentry.Entry{LeaderTime: ids.StampOf(curTime)})},
+				{lsn + 1, mustEncode(t, logentry.Entry{LeaderTime: ids.StampOf(curTime.Add(-time.Second))})},
+				{lsn + 1, mustEncode(t, logentry.Entry{LeaderTime: ids.StampOf(curTime), Mutations: []logentry.Mutation{
 					logentry.TablePut{Key: streamkey.StreamEndKey(1), Value: binary.BigEndian.AppendUint64(nil, 1)},
 				}})},
-				{lsn + 1, mustEncode(t, logentry.Entry{LeaderTime: curTime, Mutations: []logentry.Mutation{
+				{lsn + 1, mustEncode(t, logentry.Entry{LeaderTime: ids.StampOf(curTime), Mutations: []logentry.Mutation{
 					logentry.StreamAppend{Stream: 1, Position: logentry.StreamPos(streamEnd(1) + 5), Events: [][]byte{[]byte("bad")}},
 				}})},
-				{lsn + 1, mustEncode(t, logentry.Entry{LeaderTime: curTime, Mutations: []logentry.Mutation{
+				{lsn + 1, mustEncode(t, logentry.Entry{LeaderTime: ids.StampOf(curTime), Mutations: []logentry.Mutation{
 					logentry.StreamDelete{Stream: 1, Ranges: []logentry.StreamPosRange{{Start: 0, End: logentry.StreamPos(streamEnd(1) + 1)}}},
 				}})},
 				{lsn + 1, reservedKindEntry(t)},
@@ -1138,7 +1144,7 @@ func TestUnifiedModelOpsAndQuiescenceErasure(t *testing.T) {
 type refState struct {
 	digest     statemachine.Digest
 	catalog    logentry.LSN
-	leaderTime time.Time
+	leaderTime opt.Val[ids.Stamp]
 	snap       UnifiedSnap
 }
 
@@ -1305,7 +1311,7 @@ func TestVerifyAllCrossSections(t *testing.T) {
 		if m.CatalogVersion() != ref[K].catalog {
 			return fmt.Errorf("cross-section %d (%s): CatalogVersion at K=%d = %d, want %d", i, cs.label, K, m.CatalogVersion(), ref[K].catalog)
 		}
-		if !m.LeaderTime().Equal(ref[K].leaderTime) {
+		if m.LeaderTime() != ref[K].leaderTime {
 			return fmt.Errorf("cross-section %d (%s): LeaderTime at K=%d = %v, want %v", i, cs.label, K, m.LeaderTime(), ref[K].leaderTime)
 		}
 		vK, err := m.Views().View()

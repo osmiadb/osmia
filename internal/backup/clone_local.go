@@ -315,8 +315,10 @@ func replayLocalWAL(ctx context.Context, fsys vfs.FS, walDir, stagingDir string,
 			return time.Time{}, fmt.Errorf("clone local: open staged shard %q: %w", sid, err)
 		}
 		machines[sid] = m
-		if lt := m.LeaderTime(); lt.After(maxTime) {
-			maxTime = lt
+		if lt, ok := m.LeaderTime().Get(); ok {
+			if t := lt.Time(); t.After(maxTime) {
+				maxTime = t
+			}
 		}
 	}
 
@@ -351,8 +353,8 @@ func replayLocalWAL(ctx context.Context, fsys vfs.FS, walDir, stagingDir string,
 			if err := m.Apply(fe.LSN, fe.Data); err != nil {
 				return fmt.Errorf("clone local: apply shard %q LSN %d: %w", fe.ShardID, fe.LSN, err)
 			}
-			if entry.LeaderTime.After(maxTime) {
-				maxTime = entry.LeaderTime
+			if t := entry.LeaderTime.Time(); t.After(maxTime) {
+				maxTime = t
 			}
 		}
 		return nil

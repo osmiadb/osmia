@@ -5,14 +5,15 @@ import (
 	"errors"
 	"testing"
 	"testing/synctest"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 type stubCommitLeader struct {
@@ -60,7 +61,7 @@ func TestCommitOutboxRetriesOnAbortedAndBuildAgain(t *testing.T) {
 					n,
 					sh,
 					func() (shardcommit.Leader, error) { return leader, nil },
-					time.Time{},
+					opt.None[ids.Stamp](),
 					commitrequest.DiskFullAllowInternal,
 					func(*catalogView) (commitrequest.StreamOp, bool, error) {
 						builds++
@@ -108,7 +109,7 @@ func TestCommitOutboxReturnsLeaderUnavailableAtBuildCap(t *testing.T) {
 					n,
 					sh,
 					func() (shardcommit.Leader, error) { return leader, nil },
-					time.Time{},
+					opt.None[ids.Stamp](),
 					commitrequest.DiskFullAllowInternal,
 					func(*catalogView) (commitrequest.StreamOp, bool, error) {
 						builds++
@@ -141,7 +142,7 @@ func TestCommitOutboxStampsDiskFullPolicy(t *testing.T) {
 					n,
 					n.global,
 					func() (shardcommit.Leader, error) { return leader, nil },
-					time.Time{},
+					opt.None[ids.Stamp](),
 					policy,
 					func(*catalogView) (commitrequest.StreamOp, bool, error) {
 						return commitrequest.OutboxRetireDedup{}, true, nil

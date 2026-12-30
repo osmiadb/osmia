@@ -863,7 +863,7 @@ func TestRestoreCrossShardFloors(t *testing.T) {
 	h.appendEntry(shardmap.GlobalID, lateTime, []byte("at-2"))
 	gRaw, err := logentry.EncodeEntry(logentry.Entry{
 		LSN:            logentry.LSN(len(h.entries[shardmap.GlobalID])),
-		LeaderTime:     lateTime,
+		LeaderTime:     ids.StampOf(lateTime),
 		CatalogVersion: 2,
 		ShardMapEpoch:  1,
 		Mutations:      []logentry.Mutation{logentry.TablePut{Key: []byte("g"), Value: []byte("at-2")}},
@@ -878,7 +878,7 @@ func TestRestoreCrossShardFloors(t *testing.T) {
 	// CatalogVersion to 2, the second only the ShardMap epoch to 2.
 	catRaw, err := logentry.EncodeEntry(logentry.Entry{
 		LSN:            logentry.LSN(len(h.entries[shardmap.MetaID]) + 1),
-		LeaderTime:     lateTime,
+		LeaderTime:     ids.StampOf(lateTime),
 		CatalogVersion: 2,
 		ShardMapEpoch:  1,
 		Mutations:      []logentry.Mutation{logentry.TablePut{Key: []byte("cat"), Value: []byte("2")}},
@@ -895,7 +895,7 @@ func TestRestoreCrossShardFloors(t *testing.T) {
 	mLSN := logentry.LSN(len(h.entries[shardmap.MetaID]) + 1)
 	mRaw, err := logentry.EncodeEntry(logentry.Entry{
 		LSN:            mLSN,
-		LeaderTime:     lateTime,
+		LeaderTime:     ids.StampOf(lateTime).Next(),
 		CatalogVersion: 2,
 		ShardMapEpoch:  2,
 		Mutations:      []logentry.Mutation{logentry.TablePut{Key: keyspace.ShardMapKey(), Value: sm2}},
@@ -908,7 +908,7 @@ func TestRestoreCrossShardFloors(t *testing.T) {
 	// Append Tenant LSN 1 at cutTime referencing Global LSN 2, CatalogVersion 2, and ShardMapEpoch 2.
 	tRaw, err := logentry.EncodeEntry(logentry.Entry{
 		LSN:            1,
-		LeaderTime:     cutTime,
+		LeaderTime:     ids.StampOf(cutTime),
 		CatalogVersion: 2,
 		ShardMapEpoch:  2,
 		RefLSN:         opt.Some(gLSN),
@@ -959,7 +959,7 @@ func TestRestoreCrossShardFloors(t *testing.T) {
 		lg := startLife(t, sg, hg)
 		ct := hg.clk.Now().Add(2 * time.Second)
 		raw, err := logentry.EncodeEntry(logentry.Entry{
-			LSN: 1, LeaderTime: ct, CatalogVersion: 1, ShardMapEpoch: 1,
+			LSN: 1, LeaderTime: ids.StampOf(ct), CatalogVersion: 1, ShardMapEpoch: 1,
 			RefLSN:    opt.Some(logentry.LSN(5)),
 			Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte("x"), Value: []byte("ref")}},
 		})
@@ -977,7 +977,7 @@ func TestRestoreCrossShardFloors(t *testing.T) {
 		lm := startLife(t, sm, hm)
 		ct2 := hm.clk.Now().Add(2 * time.Second)
 		raw2, err := logentry.EncodeEntry(logentry.Entry{
-			LSN: 1, LeaderTime: ct2, CatalogVersion: 5, ShardMapEpoch: 1,
+			LSN: 1, LeaderTime: ids.StampOf(ct2), CatalogVersion: 5, ShardMapEpoch: 1,
 			Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte("x"), Value: []byte("cat")}},
 		})
 		if err != nil {

@@ -5,6 +5,9 @@ import (
 	"encoding/binary"
 	"time"
 	"uuid"
+
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // The UUIDs of version 7 come from the LeaderClock, which keeps them in the
@@ -55,15 +58,15 @@ type v7State struct {
 // v7Start returns the state before the first UUID of a LeaderClock whose
 // floor is floor: the millisecond of the floor with the largest counter, so
 // that the first UUID takes a later millisecond.
-func v7Start(floor time.Time) v7State {
+func v7Start(floor ids.Stamp) v7State {
 	return v7State{millis: v7Millis(floor), counter: v7MaxCounter}
 }
 
 // v7Millis returns the milliseconds since 1970 of t, which a UUID holds. A
 // time before 1970 counts as 1970, and a time after the last millisecond
 // counts as that millisecond.
-func v7Millis(t time.Time) uint64 {
-	ms := t.UnixMilli()
+func v7Millis(t ids.Stamp) uint64 {
+	ms := t.Time().UnixMilli()
 	switch {
 	case ms < 0:
 		return 0
@@ -97,7 +100,7 @@ func (l *LeaderClock) NewV7() uuid.UUID {
 // counter that starts a millisecond is seed. The caller holds mu.
 func (l *LeaderClock) nextV7(seed uint64) v7State {
 	if defectOn(defectUUIDv7GoesBack) {
-		return v7State{millis: v7Millis(l.base.Now()), counter: seed}
+		return v7State{millis: v7Millis(ids.StampOf(l.base.Now())), counter: seed}
 	}
 	now := v7Millis(l.now())
 	switch {
@@ -108,23 +111,22 @@ func (l *LeaderClock) nextV7(seed uint64) v7State {
 	default:
 		l.ids = v7State{millis: l.ids.millis + 1, counter: seed}
 	}
-	if start := time.UnixMilli(int64(l.ids.millis)).UTC(); l.last.Before(start) {
-		l.last = start
+	start := ids.StampOf(time.UnixMilli(int64(l.ids.millis)).UTC())
+	if last, ok := l.last.Get(); !ok || start > last {
+		l.last = opt.Some(start)
 	}
 	return l.ids
 }
 
-// Advance raises the LeaderClock to floor, the leader time of the last
-// entry in a state that a new term starts on: the leader time does not go
-// back from floor, and the next UUID takes a millisecond after the one of
-// floor, as for a LeaderClock that NewLeaderClock started at floor. Another
-// leader can have given UUIDs in the millisecond of floor, so the next UUID
-// takes a later millisecond also when the LeaderClock gave UUIDs in it.
-func (l *LeaderClock) Advance(floor time.Time) {
+// Advance raises the LeaderClock to floor, the stamp of the last entry in a
+// state that a new term starts on: no later stamp is before floor, and the
+// next UUID takes a millisecond after the one of floor, as for a LeaderClock
+// that NewLeaderClock started at floor.
+func (l *LeaderClock) Advance(floor ids.Stamp) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if f := wall(floor); l.last.Before(f) {
-		l.last = f
+	if last, ok := l.last.Get(); !ok || floor > last {
+		l.last = opt.Some(floor)
 	}
 	if start := v7Start(floor); start.millis >= l.ids.millis {
 		l.ids = start

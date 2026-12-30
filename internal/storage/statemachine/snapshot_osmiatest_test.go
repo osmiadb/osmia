@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
@@ -285,7 +286,7 @@ func TestAnInstallWritesNothingAfterAViewBrokeALayer(t *testing.T) {
 	if err := m.InstallSnapshot(snap); !errors.Is(err, errDisk) {
 		t.Errorf("InstallSnapshot after the broken layer returned %v, want %v", err, errDisk)
 	}
-	if err := m.Apply(2, mustEncode(t, logentry.Entry{LeaderTime: t0})); !errors.Is(err, errDisk) {
+	if err := m.Apply(2, mustEncode(t, logentry.Entry{LeaderTime: ids.StampOf(t0)})); !errors.Is(err, errDisk) {
 		t.Errorf("Apply after the broken layer returned %v, want %v", err, errDisk)
 	}
 	if err := m.Checkpoint(); !errors.Is(err, errDisk) {
@@ -314,7 +315,7 @@ func TestASnapshotThatCannotReadItsFilesStopsTheMachine(t *testing.T) {
 	}
 	disk.failing.Store(false)
 	disk.counting.Store(true)
-	if err := m.Apply(2, mustEncode(t, logentry.Entry{LeaderTime: t0, Mutations: []logentry.Mutation{put("b", "1")}})); !errors.Is(err, errDisk) {
+	if err := m.Apply(2, mustEncode(t, logentry.Entry{LeaderTime: ids.StampOf(t0), Mutations: []logentry.Mutation{put("b", "1")}})); !errors.Is(err, errDisk) {
 		t.Errorf("Apply after the failed snapshot returned %v, want %v", err, errDisk)
 	}
 	if err := m.Checkpoint(); !errors.Is(err, errDisk) {
@@ -407,7 +408,7 @@ func TestInstallSnapshotWhileTheSourceGoesOn(t *testing.T) {
 	}
 	after := slices.Clone(afterSnapshot)
 	for i := range 6 {
-		after = append(after, entry{at: t0.Add(11 * time.Second), mutations: []logentry.Mutation{
+		after = append(after, entry{at: t0.Add(11*time.Second + time.Duration(i)*time.Microsecond), mutations: []logentry.Mutation{
 			emit(4, uint64(1+2*i), "h", "h"), deleteEvents(4, uint64(2*i), uint64(2*i+1)), put("big", bigValue), delRange("big", "big\x00"),
 		}})
 	}
@@ -465,7 +466,7 @@ func TestAMachineWritesNothingAfterAViewBrokeTheTables(t *testing.T) {
 	if err := m.InstallSnapshot(snap); !errors.Is(err, errDisk) {
 		t.Errorf("InstallSnapshot after the broken layer returned %v, want %v", err, errDisk)
 	}
-	if err := m.Apply(2, mustEncode(t, logentry.Entry{LeaderTime: t0, Mutations: []logentry.Mutation{emit(1, 0, "e0")}})); !errors.Is(err, errDisk) {
+	if err := m.Apply(2, mustEncode(t, logentry.Entry{LeaderTime: ids.StampOf(t0), Mutations: []logentry.Mutation{emit(1, 0, "e0")}})); !errors.Is(err, errDisk) {
 		t.Errorf("Apply after the broken layer returned %v, want %v", err, errDisk)
 	}
 	if n := disk.writes.Load(); n != 0 {
@@ -509,7 +510,7 @@ func TestAFailedSnapshotRemovesNoFileAfterOnBroken(t *testing.T) {
 	}
 	defer func() { _ = m.Close() }()
 	for i := range 12 {
-		applyAll(t, m, entry{at: t0, mutations: []logentry.Mutation{put(fmt.Sprintf("k%02d", i), "v"), put("k", fmt.Sprint(i))}})
+		applyAll(t, m, entry{at: t0.Add(time.Duration(i) * time.Microsecond), mutations: []logentry.Mutation{put(fmt.Sprintf("k%02d", i), "v"), put("k", fmt.Sprint(i))}})
 		if err := m.Checkpoint(); err != nil {
 			t.Fatalf("Checkpoint: %v", err)
 		}

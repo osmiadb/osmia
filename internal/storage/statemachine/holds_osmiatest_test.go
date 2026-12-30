@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -41,7 +42,7 @@ func TestInstallSnapshotDuringMaterialize(t *testing.T) {
 		t.Cleanup(func() { _ = m.Close() })
 		for i := logentry.LSN(1); i <= maxLSN; i++ {
 			data, err := logentry.EncodeEntry(logentry.Entry{
-				LeaderTime: time.Unix(1_700_000_000+int64(i), 0),
+				LeaderTime: ids.StampOf(time.Unix(1_700_000_000+int64(i), 0)),
 				Mutations: []logentry.Mutation{
 					logentry.TablePut{Key: []byte("k"), Value: []byte("v")},
 					logentry.StreamAppend{Stream: 1, Position: logentry.StreamPos(i - 1), Events: [][]byte{[]byte("ev")}},
@@ -129,7 +130,7 @@ func TestMachineCloseDuringMaterialize(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = dst.Close() })
 	data, err := logentry.EncodeEntry(logentry.Entry{
-		LeaderTime: time.Unix(1_700_000_001, 0),
+		LeaderTime: ids.StampOf(time.Unix(1_700_000_001, 0)),
 		Mutations: []logentry.Mutation{
 			logentry.TablePut{Key: []byte("k"), Value: []byte("v")},
 			logentry.StreamAppend{Stream: 1, Position: 0, Events: [][]byte{[]byte("ev")}},
@@ -251,7 +252,7 @@ func TestFlushBusyNoStarvationUnderFastWrites(t *testing.T) {
 				var writesAfterFlush int
 				for lsn := logentry.LSN(1); !stop.Load() && flushes.Load() < 30; lsn++ {
 					data, err := logentry.EncodeEntry(logentry.Entry{
-						LeaderTime: time.Unix(1_700_000_000, int64(lsn)*int64(time.Millisecond)),
+						LeaderTime: ids.StampOf(time.Unix(1_700_000_000, int64(lsn)*int64(time.Millisecond))),
 						Mutations:  []logentry.Mutation{logentry.TablePut{Key: fmt.Appendf(nil, "k%06d", lsn), Value: payload}},
 					})
 					if err != nil {
@@ -428,7 +429,7 @@ func TestFlushBusyNoStarvationUnderRecurringFreeze(t *testing.T) {
 				)
 				for lsn := logentry.LSN(1); !stop.Load() && flushes.Load() < 30; lsn++ {
 					data, err := logentry.EncodeEntry(logentry.Entry{
-						LeaderTime: time.Unix(1_700_000_000, int64(lsn)*int64(time.Millisecond)),
+						LeaderTime: ids.StampOf(time.Unix(1_700_000_000, int64(lsn)*int64(time.Millisecond))),
 						Mutations:  []logentry.Mutation{logentry.TablePut{Key: fmt.Appendf(nil, "k%06d", lsn), Value: payload}},
 					})
 					if err != nil {
@@ -593,7 +594,7 @@ func TestApplyDoesNotWaitWithAndWithoutFlushBusyWaiter(t *testing.T) {
 					muts[i] = logentry.TablePut{Key: fmt.Appendf(nil, "k%06d_%03d", lsn, i), Value: val}
 				}
 				data, err := logentry.EncodeEntry(logentry.Entry{
-					LeaderTime: time.Unix(1_700_000_000+int64(lsn), 0),
+					LeaderTime: ids.StampOf(time.Unix(1_700_000_000+int64(lsn), 0)),
 					Mutations:  muts,
 				})
 				if err != nil {
@@ -762,7 +763,7 @@ func TestDeliverHoldWaiterCanceledBetweenClaimAndDeliver(t *testing.T) {
 						muts[i] = logentry.TablePut{Key: fmt.Appendf(nil, "k%06d_%03d", lsn, i), Value: val}
 					}
 					data, err := logentry.EncodeEntry(logentry.Entry{
-						LeaderTime: time.Unix(1_700_000_000+int64(lsn), 0),
+						LeaderTime: ids.StampOf(time.Unix(1_700_000_000+int64(lsn), 0)),
 						Mutations:  muts,
 					})
 					if err != nil {
@@ -953,7 +954,7 @@ func TestFlushBusyHoldRetryKeepsSlotAndTakeSnapshotReleasesIt(t *testing.T) {
 	encodeKV := func(t *testing.T, lsn logentry.LSN, val []byte) []byte {
 		t.Helper()
 		data, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime: time.Unix(1_700_000_000+int64(lsn), 0),
+			LeaderTime: ids.StampOf(time.Unix(1_700_000_000+int64(lsn), 0)),
 			Mutations:  []logentry.Mutation{logentry.TablePut{Key: fmt.Appendf(nil, "k%06d", lsn), Value: val}},
 		})
 		if err != nil {

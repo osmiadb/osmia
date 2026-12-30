@@ -1,8 +1,6 @@
 package adjudicator
 
 import (
-	"time"
-
 	"github.com/osmiadb/osmia/internal/commithistory"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -32,9 +30,9 @@ type Config struct {
 	// LeaderClock, when non-nil, is shared across Adjudicators on the node so
 	// LeaderTime and uuidv7() remain monotonic across shards.
 	LeaderClock *LeaderClock
-	// LeaderTime is the leader time of the last entry before the term, or
-	// the zero Time before the first entry, when LeaderClock is nil.
-	LeaderTime time.Time
+	// LeaderTime is the stamp of the last entry before the term, or None
+	// before the first entry, when LeaderClock is nil.
+	LeaderTime opt.Val[ids.Stamp]
 	// Floor is the LSN of the last entry before the term. Every snapshot of
 	// a request of the term is at Floor or after it.
 	Floor logentry.LSN

@@ -31,7 +31,7 @@ func mustEncodeEntry(t *testing.T, lsn logentry.LSN, muts ...logentry.Mutation) 
 	t.Helper()
 	raw, err := logentry.EncodeEntry(logentry.Entry{
 		LSN:        lsn,
-		LeaderTime: time.Unix(1, 0),
+		LeaderTime: ids.StampOf(time.Unix(1, 0)),
 		Mutations:  muts,
 	})
 	if err != nil {
@@ -62,7 +62,7 @@ func TestTxModelClassifiesStatsCompletedAndCrossKindRanges(t *testing.T) {
 
 	entry := logentry.Entry{
 		LSN:        1,
-		LeaderTime: time.Unix(1, 0),
+		LeaderTime: ids.StampOf(time.Unix(1, 0)),
 		Mutations: []logentry.Mutation{
 			logentry.TablePut{Key: stmtKey, Value: []byte("v1")},
 			logentry.TableDelete{Key: tenantKey},

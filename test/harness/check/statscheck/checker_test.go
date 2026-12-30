@@ -23,7 +23,7 @@ const testTenantType ids.TenantTypeID = 1
 func mustEncodeEntry(t *testing.T, lsn, catVer logentry.LSN, muts ...logentry.Mutation) history.Commit {
 	t.Helper()
 	b, err := logentry.EncodeEntry(logentry.Entry{
-		LeaderTime:     time.Unix(1_700_000_000, 0).UTC(),
+		LeaderTime:     ids.StampOf(time.Unix(1_700_000_000, 0).UTC()),
 		CatalogVersion: catVer,
 		Mutations:      muts,
 	})
@@ -507,7 +507,7 @@ func TestR2StatsProbesAndMutationKills(t *testing.T) {
 	del := logentry.TableDeleteRange{Lower: sp.Start, Upper: sp.End}
 	at := func(t *testing.T, lsn logentry.LSN, h int, muts ...logentry.Mutation) history.Commit {
 		t.Helper()
-		b, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: time.Unix(1_700_000_000+int64(h)*3600, 0).UTC(), CatalogVersion: 1, Mutations: muts})
+		b, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: ids.StampOf(time.Unix(1_700_000_000+int64(h)*3600, 0).UTC()), CatalogVersion: 1, Mutations: muts})
 		if err != nil {
 			t.Fatal(err)
 		}

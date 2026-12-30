@@ -19,9 +19,9 @@ type LSN uint64
 type Entry struct {
 	// LSN is the position of the entry in the log. The Journal gives it.
 	LSN LSN
-	// LeaderTime is the time of the leader for the entry. The leader times of
-	// the entries in LSN order do not go back.
-	LeaderTime time.Time
+	// LeaderTime is the stamp of the entry. The stamps of the entries in LSN
+	// order strictly increase.
+	LeaderTime ids.Stamp
 	// CatalogVersion is the Meta catalog version carried by a Data Shard
 	// entry, or 0 on Meta entries where catalog mutations advance the catalog
 	// version to the entry LSN.

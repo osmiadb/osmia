@@ -5,6 +5,7 @@ import (
 	"math"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -160,6 +161,12 @@ func TestTheCatalogRefusesAConsumerThatABuildCannotUse(t *testing.T) {
 		{"an unknown start", func(m *internalv1.ConsumerDescriptor) { m.StartAtKind = 9 }},
 		{"a time with earliest start", func(m *internalv1.ConsumerDescriptor) {
 			m.StartAtKind, m.StartAtMicros = internalv1.ConsumerStartAt_CONSUMER_START_AT_EARLIEST, 1
+		}},
+		{"a takes_later with earliest start", func(m *internalv1.ConsumerDescriptor) {
+			m.StartAtKind, m.StartAtTakesLater = internalv1.ConsumerStartAt_CONSUMER_START_AT_EARLIEST, new(true)
+		}},
+		{"a takes_later with latest start", func(m *internalv1.ConsumerDescriptor) {
+			m.StartAtKind, m.StartAtTakesLater = internalv1.ConsumerStartAt_CONSUMER_START_AT_LATEST, new(false)
 		}},
 		{"a time with no time to start", func(m *internalv1.ConsumerDescriptor) { m.StartAtMicros = 1 }},
 		{"a paused time with no pause", func(m *internalv1.ConsumerDescriptor) { m.PausedAtMicros = 1 }},
@@ -387,5 +394,47 @@ func TestCompletedSettingsDefaultWhenAbsentAndPreserveZero(t *testing.T) {
 	}
 	if s0 := gotS0.(*Schedule); s0.CompletedMaxAge != opt.Some[ids.DurationMicros](0) || s0.EffectiveCompletedMaxAge() != 0 {
 		t.Errorf("schedule explicit zero completed_max_age = (%v, %v), want 0", s0.CompletedMaxAge, s0.EffectiveCompletedMaxAge())
+	}
+}
+
+func TestConsumerStartTimeStampsAtCommitWithFixedSize(t *testing.T) {
+	c := newConsumer(7)
+	c.Start = StartTime{At: 1_000_000}
+	if !c.StampsAtCommit() {
+		t.Fatal("StartTime without TakesLater should StampsAtCommit")
+	}
+	if _, _, err := c.CommittedStartTime(); err == nil {
+		t.Fatal("CommittedStartTime should fail before commit")
+	}
+	ph, err := EncodeDescriptor(c.Placeholder())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pastEnc, err := EncodeDescriptor(c.AtCommit(time.UnixMicro(1_000_000)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	futureEnc, err := EncodeDescriptor(c.AtCommit(time.UnixMicro(999_999)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ph) != len(pastEnc) || len(ph) != len(futureEnc) {
+		t.Fatalf("encoded sizes differ: placeholder=%d past=%d future=%d", len(ph), len(pastEnc), len(futureEnc))
+	}
+	past, err := DecodeDescriptor(7, pastEnc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at, tl, err := past.(*Consumer).CommittedStartTime()
+	if err != nil || at != 1_000_000 || !tl {
+		t.Fatalf("past CommittedStartTime = (%d, %v, %v), want (1000000, true, nil)", at, tl, err)
+	}
+	future, err := DecodeDescriptor(7, futureEnc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at, tl, err = future.(*Consumer).CommittedStartTime()
+	if err != nil || at != 1_000_000 || tl {
+		t.Fatalf("future CommittedStartTime = (%d, %v, %v), want (1000000, false, nil)", at, tl, err)
 	}
 }

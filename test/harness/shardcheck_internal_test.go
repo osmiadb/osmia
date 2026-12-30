@@ -373,7 +373,7 @@ func TestCheckShardPlacementReportsMisplacedStreamAndScheduleState(t *testing.T)
 
 	t.Run("misplaced stream commit mutations", func(t *testing.T) {
 		makeEntry := func(mut logentry.Mutation) []byte {
-			b, err := logentry.EncodeEntry(logentry.Entry{LSN: 1, LeaderTime: time.Unix(1, 0), Mutations: []logentry.Mutation{mut}})
+			b, err := logentry.EncodeEntry(logentry.Entry{LSN: 1, LeaderTime: ids.StampOf(time.Unix(1, 0)), Mutations: []logentry.Mutation{mut}})
 			if err != nil {
 				t.Fatal(err)
 			}

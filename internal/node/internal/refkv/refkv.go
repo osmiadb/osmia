@@ -33,7 +33,6 @@ import (
 	"fmt"
 	"slices"
 	"sync"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/commithistory"
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -47,6 +46,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/storagefixed"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/storage/kv"
@@ -83,7 +83,7 @@ type Store struct {
 	// observe keys matching the published LSN.
 	mu         sync.Mutex
 	root       Root
-	leaderTime time.Time
+	leaderTime opt.Val[ids.Stamp]
 	waits      []waiter
 	closed     bool
 }
@@ -128,7 +128,7 @@ type GlobalState interface {
 	Scan(lower, upper []byte, fn func(key, value []byte) error) error
 	LSN() logentry.LSN
 	CatalogVersion() logentry.LSN
-	LeaderTime() time.Time
+	LeaderTime() opt.Val[ids.Stamp]
 }
 
 // Open opens the projection in dir on fsys and aligns it with global,
@@ -275,8 +275,10 @@ func (s *Store) Rebuild(v GlobalState, resetHistory bool) error {
 		return err
 	}
 	s.shared = shared
-	if lt := v.LeaderTime(); lt.After(s.leaderTime) {
-		s.leaderTime = lt
+	if lt, ok := v.LeaderTime().Get(); ok {
+		if cur, has := s.leaderTime.Get(); !has || lt > cur {
+			s.leaderTime = opt.Some(lt)
+		}
 	}
 	if resetHistory {
 		s.history.ResetFloor(v.LSN())
@@ -455,8 +457,8 @@ func (s *Store) apply(lsn logentry.LSN, e logentry.Entry, c change) (Root, error
 	root := s.root
 	root.Published = lsn
 	root.Catalog = catalogAfter(lsn, e, s.root.Catalog)
-	if e.LeaderTime.After(s.leaderTime) {
-		s.leaderTime = e.LeaderTime
+	if cur, has := s.leaderTime.Get(); !has || e.LeaderTime > cur {
+		s.leaderTime = opt.Some(e.LeaderTime)
 	}
 	if len(c.mutations) == 0 {
 		s.publish(root, nil)
@@ -595,9 +597,9 @@ func (s *Store) PublishedLSN() logentry.LSN {
 	return s.root.Published
 }
 
-// LeaderTime returns the latest Global Shard leader time observed by the
+// LeaderTime returns the latest Global Shard stamp observed by the
 // projection.
-func (s *Store) LeaderTime() time.Time {
+func (s *Store) LeaderTime() opt.Val[ids.Stamp] {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.leaderTime
@@ -794,8 +796,10 @@ func (s Source) CommitShared(
 		defer adj.ReleaseRefTicket(req.Tenant, gen, false)
 		return sharedConflict(ctx, adj, req, reason, read, commit)
 	}
-	if gt := s.store.LeaderTime(); gt.After(req.MinCommitTime) {
-		req.MinCommitTime = gt
+	if gt, ok := s.store.LeaderTime().Get(); ok {
+		if cur, has := req.MinCommitTime.Get(); !has || gt > cur {
+			req.MinCommitTime = opt.Some(gt)
+		}
 	}
 	req.RefTicket = gen
 	ans, err := commit(ctx, req)

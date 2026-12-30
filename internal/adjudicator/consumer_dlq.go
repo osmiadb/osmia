@@ -241,8 +241,8 @@ func (d *consumerDLQ) leaveDLQ(c *runConsumer, t *runCTenant, kv commitrequest.K
 		}
 		d.core.kv.DelConflict(byOrd)
 	}
-	if t.stats.SeekAhead(rec.Event.VisibleAt, rec.Event.Seq) {
-		skip, err := consumerkey.ConsumerSeekSkipKey(c.id, t.tenant, rec.Event.VisibleAt, rec.Event.Seq)
+	if t.stats.SeekAhead(rec.Event.Stamp, rec.Event.VisibleAt, rec.Event.Seq) {
+		skip, err := consumerkey.ConsumerSeekSkipKey(c.id, t.tenant, rec.Event.Stamp, rec.Event.VisibleAt, rec.Event.Seq)
 		if err != nil {
 			return kvstage.Fault[consumerkey.ConsumerDeadLetter](err)
 		}
@@ -482,12 +482,12 @@ func (d *consumerDLQ) redrive(op commitrequest.ConsumerRedrive) kvstage.Step[str
 			return ab.Into[struct{}]()
 		}
 	}
-	at, next := d.core.now, consumerkey.EnqueueSeq(0)
-	if at <= t.stats.LastQueuedAt {
-		at, next = t.stats.LastQueuedAt, t.stats.NextEnqueueSeq
+	stamp, at, next := d.core.stamp, d.core.now, consumerkey.EnqueueSeq(0)
+	if stamp <= t.stats.LastQueuedStamp {
+		stamp, next = t.stats.LastQueuedStamp, t.stats.NextEnqueueSeq
 	}
 	if uint64(len(items)) > math.MaxUint64-uint64(next) {
-		return kvstage.Fault[struct{}](fmt.Errorf("consumer %d has given every enqueue_seq at the time %d", c.id, at))
+		return kvstage.Fault[struct{}](fmt.Errorf("consumer %d has given every enqueue_seq at the stamp %d", c.id, stamp))
 	}
 	for _, it := range items {
 		rec, ab, ok := d.leaveDLQ(c, t, it.kv).Unwrap()
@@ -536,7 +536,7 @@ func (d *consumerDLQ) redrive(op commitrequest.ConsumerRedrive) kvstage.Step[str
 		if defectOn(defectRedriveKeepsCount) {
 			p.RedriveCount = rec.RedriveCount
 		}
-		pos := consumerkey.ConsumerQueuePos{QueuedAt: at, EnqueueSeq: next}
+		pos := consumerkey.ConsumerQueuePos{Stamp: stamp, QueuedAt: at, EnqueueSeq: next}
 		next++
 		notePlace(&t.stats, pos)
 		if _, ab, ok := d.core.queue(c, t, band, it.id, pos, p).Unwrap(); !ok {
@@ -612,7 +612,7 @@ func (d *consumerDLQ) insertDLQ(op commitrequest.ConsumerInsertDLQ) kvstage.Step
 	d.core.ensureMeta(c)
 	rec := consumerkey.ConsumerDeadLetter{
 		Event: consumerkey.ConsumerEvent{
-			StreamEventRef: alloc.ref, Seq: alloc.seq, EmittedAt: d.core.now, VisibleAt: d.core.now,
+			StreamEventRef: alloc.ref, Seq: alloc.seq, Stamp: d.core.stamp, EmittedAt: d.core.now, VisibleAt: d.core.now,
 			OrderingKey: optionalOf(ev.HasOrderingKey, ev.OrderingKey.Raw()),
 		},
 		Reason: op.Reason, LastError: op.LastError,

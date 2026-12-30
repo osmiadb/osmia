@@ -118,13 +118,18 @@ func (h nodeTakeoverHost) LocalIdentity(context.Context) (ids.DatabaseHistory, e
 }
 
 func (h nodeTakeoverHost) LocalStateUpTo() time.Time {
-	var maxT time.Time
+	var maxT opt.Val[ids.Stamp]
 	for _, sh := range h.n.shards {
-		if lt := sh.machine.Views().LeaderTime(); lt.After(maxT) {
-			maxT = lt
+		if lt, ok := sh.machine.Views().LeaderTime().Get(); ok {
+			if cur, has := maxT.Get(); !has || lt > cur {
+				maxT = opt.Some(lt)
+			}
 		}
 	}
-	return maxT
+	if s, ok := maxT.Get(); ok {
+		return s.Time()
+	}
+	return time.Time{}
 }
 
 func (h nodeTakeoverHost) ShardIDs() []ids.ShardID {
@@ -340,7 +345,11 @@ func applyRestoredTakeoverJobs(ctx context.Context, n *Node, identity ids.Databa
 	if err != nil {
 		return err
 	}
-	metaSnap, serr := backup.ReadMetaJobSnapshot(mv, ids.EpochMicrosOf(n.meta.machine.Views().LeaderTime()))
+	var metaAt ids.EpochMicros
+	if s, ok := n.meta.machine.Views().LeaderTime().Get(); ok {
+		metaAt = s.EpochMicros()
+	}
+	metaSnap, serr := backup.ReadMetaJobSnapshot(mv, metaAt)
 	if err := errors.Join(serr, mv.Close()); err != nil {
 		return err
 	}

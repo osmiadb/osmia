@@ -122,7 +122,7 @@ func BuildRawTimeline(frames []commitlog.FrameEntry) (*RawTimeline, error) {
 			pt := TimelinePoint{
 				LSN:            fe.LSN,
 				CatalogVersion: catVer,
-				LeaderTime:     entry.LeaderTime,
+				LeaderTime:     entry.LeaderTime.Time(),
 				NonResultOnly:  len(entry.Mutations) > 0,
 				TouchedObjects: map[ids.ObjectID]bool{},
 				TouchedNames:   map[QualifiedName]bool{},

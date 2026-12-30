@@ -99,7 +99,7 @@ func (e *dualConsumerEnv) restart(set *testSet, wall time.Time, mono time.Durati
 	e.set = set
 	e.clk.now = wall
 	e.a = Start(Config{
-		Journal: e.j, Clock: dclk, Floor: e.j.last, LeaderTime: wall, CatalogVersion: e.a.catalog,
+		Journal: e.j, Clock: dclk, Floor: e.j.last, LeaderTime: opt.Some(ids.StampOf(wall)), CatalogVersion: e.a.catalog,
 		ReadChunk: e.cs.read, ReadState: e.cs.readState,
 		Consumers: opt.Some(ConsumersConfig{
 			Source: func(context.Context, logentry.LSN) (ConsumerSet, error) { return e.set, nil },
@@ -478,7 +478,7 @@ func TestWalkConsumerFaultsOnMissingAckWait(t *testing.T) {
 	loads := newStreamLoads()
 	ops := []commitrequest.StreamOp{commitrequest.ConsumerExpire{Stream: sid, Consumer: cid}}
 	for range 20 {
-		run, err := cache.prepare(ops, loads, t0, clock.MonoFromElapsed(0), ids.EpochMicrosOf(t0), fenceStep{}, outboxStep{next: 1})
+		run, err := cache.prepare(ops, loads, ids.StampOf(t0), clock.MonoFromElapsed(0), ids.EpochMicrosOf(t0), fenceStep{}, outboxStep{next: 1})
 		if err != nil {
 			return
 		}

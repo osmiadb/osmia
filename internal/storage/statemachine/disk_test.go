@@ -10,11 +10,14 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/storage/stream"
@@ -61,7 +64,7 @@ func TestApplyStopsAfterAFailedWrite(t *testing.T) {
 			if err := c.meet(m); err != nil && !errors.Is(err, errDisk) {
 				t.Fatalf("the layer failed with %v, want %v", err, errDisk)
 			}
-			if err := m.Apply(2, mustEncode(t, logentry.Entry{LeaderTime: history[1].at, Mutations: history[1].mutations})); !errors.Is(err, errDisk) || !errors.Is(err, diskerr.ErrWriteFailed) {
+			if err := m.Apply(2, mustEncode(t, logentry.Entry{LeaderTime: ids.StampOf(history[1].at), Mutations: history[1].mutations})); !errors.Is(err, errDisk) || !errors.Is(err, diskerr.ErrWriteFailed) {
 				t.Fatalf("Apply returned %v, want an error with %v and %v", err, errDisk, diskerr.ErrWriteFailed)
 			}
 			if m.AppliedLSN() != 1 {
@@ -77,7 +80,7 @@ func TestApplyStopsAfterAFailedWrite(t *testing.T) {
 				t.Errorf("View after the failed Apply returned %v, want %v", err, errDisk)
 			}
 			failing.Store(false)
-			if err := m.Apply(2, mustEncode(t, logentry.Entry{LeaderTime: history[1].at})); !errors.Is(err, errDisk) {
+			if err := m.Apply(2, mustEncode(t, logentry.Entry{LeaderTime: ids.StampOf(history[1].at)})); !errors.Is(err, errDisk) {
 				t.Errorf("Apply after the failed Apply returned %v, want %v", err, errDisk)
 			}
 			if _, err := m.Digest(); !errors.Is(err, errDisk) {
@@ -121,7 +124,7 @@ func TestApplyThatSeesABrokenLayerFindsWaitClosed(t *testing.T) {
 		if stage != statemachine.StageBrokenReport || !armed.CompareAndSwap(true, false) {
 			return
 		}
-		err := m.Apply(2, mustEncode(t, logentry.Entry{LeaderTime: history[1].at, Mutations: history[1].mutations}))
+		err := m.Apply(2, mustEncode(t, logentry.Entry{LeaderTime: ids.StampOf(history[1].at), Mutations: history[1].mutations}))
 		report <- seen{apply: err, closed: isClosed(waits)}
 	})
 	defer statemachine.SetCommitHook(nil)
@@ -204,7 +207,7 @@ func TestCheckpointStopsAfterAFailedWrite(t *testing.T) {
 				t.Fatalf("Checkpoint returned %v, want an error with %v and %v", err, errDisk, diskerr.ErrWriteFailed)
 			}
 			failing.Store(false)
-			if err := m.Apply(5, mustEncode(t, logentry.Entry{LeaderTime: history[4].at, Mutations: history[4].mutations})); !errors.Is(err, errDisk) {
+			if err := m.Apply(5, mustEncode(t, logentry.Entry{LeaderTime: ids.StampOf(history[4].at), Mutations: history[4].mutations})); !errors.Is(err, errDisk) {
 				t.Errorf("Apply after the failed Checkpoint returned %v, want %v", err, errDisk)
 			}
 			if err := m.Checkpoint(); !errors.Is(err, errDisk) {
@@ -300,8 +303,8 @@ func checkStart(t *testing.T, disk vfs.FS, checkpointed bool, digests []statemac
 	if got := digest(t, m); got != digests[n] {
 		return fmt.Errorf("the Machine starts at LSN %d with the digest %s, and the state at LSN %d has %s", n, got, n, digests[n])
 	}
-	if n > 0 && !m.LeaderTime().Equal(history[n-1].at) {
-		return fmt.Errorf("the Machine starts at LSN %d with the leader time %s, want %s", n, m.LeaderTime(), history[n-1].at)
+	if n > 0 && m.LeaderTime() != opt.Some(ids.StampOf(history[n-1].at)) {
+		return fmt.Errorf("the Machine starts at LSN %d with the leader time %v, want %s", n, m.LeaderTime(), history[n-1].at)
 	}
 	applyAll(t, m, history[n:]...)
 	if got := digest(t, m); got != want {
@@ -374,7 +377,7 @@ func TestViewCloseStreamReclaimFailureCallsOnBroken(t *testing.T) {
 
 				// Pin a View before the delete so Checkpoint 2 cannot reclaim seg 0.
 				v := view(t, m)
-				applyAll(t, m, entry{at: t0, mutations: []logentry.Mutation{tc.delete}})
+				applyAll(t, m, entry{at: t0.Add(time.Microsecond), mutations: []logentry.Mutation{tc.delete}})
 				checkpointAndWait(t, ex, m)
 
 				// Arm the disk fault, then close the View to trigger Views.reclaim().

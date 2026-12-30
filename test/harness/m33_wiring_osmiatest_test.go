@@ -111,7 +111,7 @@ func TestEvalHistAndEvalShardStatePropagateM33Violations(t *testing.T) {
 	})
 	enc := func(lsn logentry.LSN, muts ...logentry.Mutation) history.Commit {
 		t.Helper()
-		b, eerr := logentry.EncodeEntry(logentry.Entry{LSN: lsn, LeaderTime: time.Unix(1_700_000_000+int64(lsn), 0).UTC(), Mutations: muts})
+		b, eerr := logentry.EncodeEntry(logentry.Entry{LSN: lsn, LeaderTime: ids.StampOf(time.Unix(1_700_000_000+int64(lsn), 0).UTC()), Mutations: muts})
 		if eerr != nil {
 			t.Fatal(eerr)
 		}

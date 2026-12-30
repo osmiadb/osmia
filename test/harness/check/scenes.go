@@ -30,9 +30,6 @@ const (
 	SceneUnknown = "outcome_unknown"
 	// SceneFail is an operation that Append refused.
 	SceneFail = "append_refused"
-	// SceneSameLeaderTime is a committed entry with the leader time of the
-	// entry before it.
-	SceneSameLeaderTime = "same_leader_time"
 )
 
 // The scenes of the faults. The harness counts them from what it injects,
@@ -519,7 +516,7 @@ const (
 var UnsettledSceneNames = consumercheck.UnsettledSceneNames
 
 // SceneNames are the names of the scenes that CountScenes counts.
-var SceneNames = []string{SceneTableAndStream, SceneOverlap, SceneUnknown, SceneFail, SceneSameLeaderTime}
+var SceneNames = []string{SceneTableAndStream, SceneOverlap, SceneUnknown, SceneFail}
 
 // FaultSceneNames are the names of the scenes of the faults.
 var FaultSceneNames = []string{
@@ -570,12 +567,9 @@ func CountScenes(h []history.Event, commits []history.Commit) Scenes {
 	// An operation that has no end in the history has an unknown outcome.
 	s[SceneUnknown] += uint64(len(running))
 
-	// prev is the entry of the commit before, when it is an entry.
-	var prev *logentry.Entry
 	for _, c := range commits {
 		e, err := logentry.DecodeEntry(c.LSN, c.Data)
 		if err != nil {
-			prev = nil
 			continue
 		}
 		var table, stream bool
@@ -590,10 +584,6 @@ func CountScenes(h []history.Event, commits []history.Commit) Scenes {
 		if table && stream {
 			s[SceneTableAndStream]++
 		}
-		if prev != nil && e.LeaderTime.Equal(prev.LeaderTime) {
-			s[SceneSameLeaderTime]++
-		}
-		prev = &e
 	}
 	return s
 }

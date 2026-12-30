@@ -393,12 +393,16 @@ func (st *cloneStreamState) streamShardBase(sid ids.ShardID, prior []ids.ShardID
 		st.maxCatalogVer = max(st.maxCatalogVer, held.CatalogVersion())
 		st.maxShardMapEpoch = max(st.maxShardMapEpoch, epoch)
 	}
+	var heldTime time.Time
+	if s, ok := held.LeaderTime().Get(); ok {
+		heldTime = s.Time()
+	}
 	if err := st.sendResp(&osmiav1.CloneResponse{
 		Part: &osmiav1.CloneResponse_ShardBegin{
 			ShardBegin: &osmiav1.CloneShardBegin{
 				ShardId:         string(sid),
 				CheckpointLsn:   uint64(heldLSN),
-				CutTimeUnixNano: held.LeaderTime().UTC().UnixNano(),
+				CutTimeUnixNano: heldTime.UTC().UnixNano(),
 				CatalogVersion:  uint64(held.CatalogVersion()),
 				ShardMapEpoch:   uint64(epoch),
 				Files:           metas,
@@ -535,7 +539,7 @@ func (st *cloneStreamState) drainFinalCut(shards []ids.ShardID, cutWall time.Tim
 				if derr != nil {
 					return fmt.Errorf("decode WAL entry of shard %q at LSN %d: %w", sid, lsn, derr)
 				}
-				if entry.LeaderTime.After(cutWall) {
+				if entry.LeaderTime.Time().After(cutWall) {
 					return errStopAfterCut
 				}
 				if err := st.streamWALEntry(sid, lsn, data); err != nil {

@@ -30,7 +30,7 @@ func compactionHistory() (before, after []entry) {
 	before = []entry{
 		{at: t0, mutations: []logentry.Mutation{put("a", "1"), emit(1, 0, evs...)}},
 		{at: t0.Add(time.Second), mutations: []logentry.Mutation{deleteEvents(1, 0, 6, 10, 20)}},
-		{at: t0.Add(time.Second), mutations: []logentry.Mutation{put("b", "2")}},
+		{at: t0.Add(time.Second + time.Microsecond), mutations: []logentry.Mutation{put("b", "2")}},
 	}
 	after = []entry{
 		{at: t0.Add(2 * time.Second), mutations: []logentry.Mutation{deleteEvents(1, 6, 7)}},

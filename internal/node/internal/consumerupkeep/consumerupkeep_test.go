@@ -254,7 +254,7 @@ func TestConsumerBackfillDiskFullFinishesWorkAndExpirePropagatesDiskFull(t *test
 			t.Fatal(err)
 		}
 		entry, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime:     clk.Now(),
+			LeaderTime:     ids.StampOf(clk.Now()),
 			CatalogVersion: 1,
 			Mutations: []logentry.Mutation{
 				logentry.TablePut{Key: keyspace.NameKey(catalog.NoNamespace, catalog.PublicName), Value: pubName},
@@ -455,7 +455,7 @@ func TestCompletedDueTriggersAgeZeroAndSize(t *testing.T) {
 			t.Fatal(err)
 		}
 		entry, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime:     clk.Now(),
+			LeaderTime:     ids.StampOf(clk.Now()),
 			CatalogVersion: 1,
 			Mutations:      []logentry.Mutation{logentry.TablePut{Key: consumerkey.CompletedShardCountsKey(id), Value: raw}},
 		})
@@ -557,7 +557,7 @@ func TestBuildConsumerSetSinglePassEquivalenceAndSharedCache(t *testing.T) {
 			t.Fatal(err)
 		}
 		entry, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime:     clk.Now(),
+			LeaderTime:     ids.StampOf(clk.Now()),
 			CatalogVersion: 1,
 			Mutations: []logentry.Mutation{
 				putName(catalog.NoNamespace, catalog.PublicName, catalog.PublicID, catalog.KindNamespace),
@@ -712,7 +712,7 @@ func TestBuildConsumerSetRejectsInvalidTenantTypeName(t *testing.T) {
 		inner := protowire.AppendVarint(protowire.AppendTag(nil, 3, protowire.VarintType), 1)
 		badDesc := protowire.AppendBytes(protowire.AppendTag(nil, 5, protowire.BytesType), inner)
 		entry, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime:     clk.Now(),
+			LeaderTime:     ids.StampOf(clk.Now()),
 			CatalogVersion: 1,
 			Mutations: []logentry.Mutation{
 				logentry.TablePut{Key: keyspace.NameKey(catalog.NoNamespace, catalog.PublicName), Value: pubName},
@@ -751,8 +751,12 @@ func TestVersionCacheBoundsToFourAndEvictsOldest(t *testing.T) {
 		m1 := openTestMachine(t, clk, ex)
 		m2 := openTestMachine(t, clk, ex)
 		applyVer := func(m *statemachine.Machine, ver logentry.LSN) {
+			stamp := ids.StampOf(clk.Now())
+			if last, ok := m.LeaderTime().Get(); ok && stamp <= last {
+				stamp = last.Next()
+			}
 			entry, err := logentry.EncodeEntry(logentry.Entry{
-				LeaderTime:     clk.Now(),
+				LeaderTime:     stamp,
 				CatalogVersion: ver,
 			})
 			if err != nil {

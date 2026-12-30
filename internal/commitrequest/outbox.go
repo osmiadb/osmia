@@ -3,7 +3,6 @@ package commitrequest
 import (
 	"math"
 	"strings"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -175,9 +174,10 @@ type OutboxEmit struct {
 // as the target stores it. The commit gives the event its sequence number
 // and its visible_at.
 type OutboxDeliverEvent struct {
-	Pos           outboxkey.OutboxPos
-	OriginShardID ids.ShardID
-	Event         logentry.StreamEvent
+	Pos            outboxkey.OutboxPos
+	OriginShardID  ids.ShardID
+	EmittedAtStamp ids.Stamp
+	Event          logentry.StreamEvent
 }
 
 // OutboxDeliver stores the events of one group in the target Stream or Queue
@@ -217,7 +217,7 @@ const (
 // of the event.
 type OutboxDeliverOutcome struct {
 	Kind        OutboxDeliverKind
-	CommittedAt time.Time
+	CommittedAt ids.Stamp
 }
 
 // OutboxAckEvent is one event of an OutboxAck: its position in its group,

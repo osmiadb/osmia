@@ -84,7 +84,7 @@ func openMarkedStringColumnarMachine(t *testing.T, payload []byte) (*statemachin
 	})
 	encEntry, err := logentry.EncodeEntry(logentry.Entry{
 		LSN:        1,
-		LeaderTime: time.Unix(1, 0).UTC(),
+		LeaderTime: ids.StampOf(time.Unix(1, 0).UTC()),
 		Mutations: []logentry.Mutation{
 			logentry.TablePut{Key: rk, Value: rv},
 			logentry.TablePut{Key: ck, Value: payload},

@@ -17,15 +17,15 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
-// CloseTime reserves a closed timestamp on the Adjudicator's LeaderClock and
+// CloseTime reserves a closed stamp on the Adjudicator's LeaderClock and
 // blocks until every entry already appended to this shard (and therefore every
 // entry with Entry.LeaderTime <= closed) is durably committed in the Journal.
 // After CloseTime returns closed with a nil error, no entry on this shard can
 // carry a LeaderTime at or before closed.
-func (a *Adjudicator) CloseTime(ctx context.Context) (time.Time, error) {
+func (a *Adjudicator) CloseTime(ctx context.Context) (ids.Stamp, error) {
 	closed := a.clock.ReserveClosedTime()
 	if err := a.WaitClosed(ctx); err != nil {
-		return time.Time{}, err
+		return 0, err
 	}
 	return closed, nil
 }
@@ -34,16 +34,16 @@ func (a *Adjudicator) CloseTime(ctx context.Context) (time.Time, error) {
 // its Journal closes. At the limit of the stop, StopWaiting ends the waits of
 // the commits, and the term goes on. So CloseTimeAtStop waits for the Journal
 // until ctx ends, also after StopWaiting.
-func (a *Adjudicator) CloseTimeAtStop(ctx context.Context) (time.Time, error) {
+func (a *Adjudicator) CloseTimeAtStop(ctx context.Context) (ids.Stamp, error) {
 	closed := a.clock.ReserveClosedTime()
 	if err := a.lockRead(ctx); err != nil {
-		return time.Time{}, err
+		return 0, err
 	}
 	ticket := a.appender.lastTicket
 	a.unlock()
 	if !ticket.IsZero() {
 		if err := a.appender.journal.WaitCommitted(ctx, ticket); err != nil {
-			return time.Time{}, fmt.Errorf("wait for closed timestamp ticket at LSN %d at the stop: %w", ticket.LSN(), err)
+			return 0, fmt.Errorf("wait for closed timestamp ticket at LSN %d at the stop: %w", ticket.LSN(), err)
 		}
 	}
 	return closed, nil
@@ -195,9 +195,9 @@ func (e *entryAppender) mapErr(ctx context.Context, n int, err error) error {
 	return fmt.Errorf("append the entry of %d mutations: %w", n, err)
 }
 
-func encodeEntry(now time.Time, catalogVersion logentry.LSN, epoch ids.ShardMapEpoch, refLSN opt.Val[logentry.LSN], ttlOrigin bool, mutations []logentry.Mutation) ([]byte, error) {
+func encodeEntry(stamp ids.Stamp, catalogVersion logentry.LSN, epoch ids.ShardMapEpoch, refLSN opt.Val[logentry.LSN], ttlOrigin bool, mutations []logentry.Mutation) ([]byte, error) {
 	data, err := logentry.EncodeEntry(logentry.Entry{
-		LeaderTime:     now,
+		LeaderTime:     stamp,
 		CatalogVersion: catalogVersion,
 		ShardMapEpoch:  epoch,
 		RefLSN:         refLSN,
@@ -239,8 +239,8 @@ func (e *entryAppender) run(ctx context.Context, n int, fn func(context.Context)
 // over and appended, lastTicket, and appendedAtomic are updated. When try
 // returns logentry.Full or an error, the Journal did not take the entry and
 // waits has cleared the hand-over.
-func (e *entryAppender) try(ctx context.Context, now time.Time, catalogVersion logentry.LSN, epoch ids.ShardMapEpoch, refLSN opt.Val[logentry.LSN], mutations []logentry.Mutation) (logentry.Appended, error) {
-	data, err := encodeEntry(now, catalogVersion, epoch, refLSN, false, mutations)
+func (e *entryAppender) try(ctx context.Context, stamp ids.Stamp, catalogVersion logentry.LSN, epoch ids.ShardMapEpoch, refLSN opt.Val[logentry.LSN], mutations []logentry.Mutation) (logentry.Appended, error) {
+	data, err := encodeEntry(stamp, catalogVersion, epoch, refLSN, false, mutations)
 	if err != nil {
 		return nil, err
 	}
@@ -249,20 +249,20 @@ func (e *entryAppender) try(ctx context.Context, now time.Time, catalogVersion l
 	})
 }
 
-// append appends the entry of mutations with the leader time now and causal
-// metadata, waiting in journalroom when the gate is full, and returns its
-// Ticket. The caller holds the token of serial, so the leader times of the
-// entries do not go back in the order of their LSNs.
+// append appends the entry of mutations with the stamp and causal metadata,
+// waiting in journalroom when the gate is full, and returns its Ticket. The
+// caller holds the token of serial, so the stamps of the entries strictly
+// increase in the order of their LSNs.
 //
 // When append fails, the Journal did not take the entry, and never commits
 // it. It fails with LEADER_UNAVAILABLE when the Journal is closed, when the
 // node is not the leader, or when the leader term ends while waiting.
-func (e *entryAppender) append(ctx context.Context, now time.Time, catalogVersion logentry.LSN, epoch ids.ShardMapEpoch, refLSN opt.Val[logentry.LSN], policy commitrequest.DiskFullPolicy, mutations []logentry.Mutation) (logentry.Ticket, error) {
-	return e.appendEntry(ctx, now, catalogVersion, epoch, refLSN, false, policy, mutations)
+func (e *entryAppender) append(ctx context.Context, stamp ids.Stamp, catalogVersion logentry.LSN, epoch ids.ShardMapEpoch, refLSN opt.Val[logentry.LSN], policy commitrequest.DiskFullPolicy, mutations []logentry.Mutation) (logentry.Ticket, error) {
+	return e.appendEntry(ctx, stamp, catalogVersion, epoch, refLSN, false, policy, mutations)
 }
 
-func (e *entryAppender) appendEntry(ctx context.Context, now time.Time, catalogVersion logentry.LSN, epoch ids.ShardMapEpoch, refLSN opt.Val[logentry.LSN], ttlOrigin bool, policy commitrequest.DiskFullPolicy, mutations []logentry.Mutation) (logentry.Ticket, error) {
-	data, err := encodeEntry(now, catalogVersion, epoch, refLSN, ttlOrigin, mutations)
+func (e *entryAppender) appendEntry(ctx context.Context, stamp ids.Stamp, catalogVersion logentry.LSN, epoch ids.ShardMapEpoch, refLSN opt.Val[logentry.LSN], ttlOrigin bool, policy commitrequest.DiskFullPolicy, mutations []logentry.Mutation) (logentry.Ticket, error) {
+	data, err := encodeEntry(stamp, catalogVersion, epoch, refLSN, ttlOrigin, mutations)
 	if err != nil {
 		return logentry.Ticket{}, err
 	}

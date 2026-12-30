@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -27,7 +28,7 @@ func TestDuplicateReclaimMarkerCommitFlagsTX2(t *testing.T) {
 		for _, m := range markers {
 			muts = append(muts, logentry.TablePut{Key: recKey(tn, m), Value: []byte("v")})
 		}
-		data, err := logentry.EncodeEntry(logentry.Entry{LSN: lsn, LeaderTime: base.Add(time.Duration(lsn) * time.Second), Mutations: muts})
+		data, err := logentry.EncodeEntry(logentry.Entry{LSN: lsn, LeaderTime: ids.StampOf(base.Add(time.Duration(lsn) * time.Second)), Mutations: muts})
 		if err != nil {
 			t.Fatal(err)
 		}

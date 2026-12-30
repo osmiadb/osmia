@@ -8,6 +8,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
 )
@@ -474,7 +475,7 @@ type AppendRecord struct {
 // RecordOf returns the record of e. It fails when a mutation is not a
 // TablePut, a TableDelete, a TableDeleteRange, or a StreamAppend.
 func RecordOf(e logentry.Entry) (*EntryRecord, error) {
-	r := &EntryRecord{LeaderTime: e.LeaderTime, Effects: make([]EffectRecord, len(e.Mutations))}
+	r := &EntryRecord{LeaderTime: e.LeaderTime.Time(), Effects: make([]EffectRecord, len(e.Mutations))}
 	for i, eff := range e.Mutations {
 		switch eff := eff.(type) {
 		case logentry.TablePut:
@@ -499,7 +500,7 @@ func RecordOf(e logentry.Entry) (*EntryRecord, error) {
 // Entry returns the entry of r. It fails when a mutation does not have
 // exactly one member.
 func (r *EntryRecord) Entry() (logentry.Entry, error) {
-	e := logentry.Entry{LeaderTime: r.LeaderTime, Mutations: make([]logentry.Mutation, len(r.Effects))}
+	e := logentry.Entry{LeaderTime: ids.StampOf(r.LeaderTime), Mutations: make([]logentry.Mutation, len(r.Effects))}
 	for i, eff := range r.Effects {
 		set := 0
 		if eff.Put != nil {

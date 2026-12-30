@@ -245,9 +245,13 @@ func applyAndCheckpointFixup(m *statemachine.Machine, sid ids.ShardID, catVer lo
 		return nil
 	}
 	nextLSN := m.AppliedLSN() + 1
+	stamp := ids.Stamp(0)
+	if last, ok := m.LeaderTime().Get(); ok {
+		stamp = last.Next()
+	}
 	entry := logentry.Entry{
 		LSN:            nextLSN,
-		LeaderTime:     m.LeaderTime(),
+		LeaderTime:     stamp,
 		CatalogVersion: catVer,
 		Mutations:      muts,
 	}
@@ -337,7 +341,11 @@ func readMetaSnapshot(openShard func(ids.ShardID) (*statemachine.Machine, error)
 		retErr = errors.Join(retErr, v.Close())
 	}()
 
-	return ReadMetaJobSnapshot(v, ids.EpochMicrosOf(mm.LeaderTime()))
+	var at ids.EpochMicros
+	if s, ok := mm.LeaderTime().Get(); ok {
+		at = s.EpochMicros()
+	}
+	return ReadMetaJobSnapshot(v, at)
 }
 
 // ReadMetaJobSnapshot reads live table descriptors and DML reservations from v,

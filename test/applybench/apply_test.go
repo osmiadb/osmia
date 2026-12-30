@@ -24,6 +24,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
@@ -43,8 +44,9 @@ func entries(b *testing.B, puts int) [][]byte {
 	b.Helper()
 	value := make([]byte, 100)
 	encoded := make([][]byte, keys)
+	base := ids.StampOf(leaderTime)
 	for i := range encoded {
-		e := logentry.Entry{LeaderTime: leaderTime}
+		e := logentry.Entry{LeaderTime: base.Add(ids.DurationMicros(i))}
 		for p := range puts {
 			e.Mutations = append(e.Mutations, logentry.TablePut{Key: fmt.Appendf(nil, "key %06d %02d", i, p), Value: value})
 		}

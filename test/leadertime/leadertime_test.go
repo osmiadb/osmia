@@ -18,11 +18,13 @@ import (
 	"github.com/osmiadb/osmia/internal/adjudicator"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
@@ -67,14 +69,14 @@ func TestLeaderTimeDoesNotGoBackAcrossClockJumpsAndRestarts(t *testing.T) {
 	disk := vfs.NewMem()
 	sys := &osClock{now: t0}
 	// used holds the leader times that the leader used, in LSN order.
-	var used []time.Time
+	var used []ids.Stamp
 	appendAt := func(n *node, clockAt time.Time) {
 		t.Helper()
 		sys.set(clockAt)
 		at := n.appendEntry(t, len(used)+1)
 		for i, earlier := range used {
-			if at.Before(earlier) {
-				t.Fatalf("the clock of the operating system is at %s, and the leader time of the entry at LSN %d is %s, which is before the leader time %s of the entry at LSN %d", clockAt, len(used)+1, at, earlier, i+1)
+			if at <= earlier {
+				t.Fatalf("the clock of the operating system is at %s, and the stamp of the entry at LSN %d is %v, which is not after the stamp %v of the entry at LSN %d", clockAt, len(used)+1, at, earlier, i+1)
 			}
 		}
 		used = append(used, at)
@@ -83,8 +85,8 @@ func TestLeaderTimeDoesNotGoBackAcrossClockJumpsAndRestarts(t *testing.T) {
 		t.Helper()
 		n.close(t)
 		last := used[len(used)-1]
-		if !clockAt.Before(last) {
-			t.Fatalf("the test sets the clock to %s for the restart, which must be before the last leader time %s", clockAt, last)
+		if ids.StampOf(clockAt) >= last {
+			t.Fatalf("the test sets the clock to %s for the restart, which must be before the last stamp %v", clockAt, last)
 		}
 		sys.set(clockAt)
 		next := startNode(t, disk, sys, gen)
@@ -115,11 +117,11 @@ func TestLeaderTimeDoesNotGoBackAcrossClockJumpsAndRestarts(t *testing.T) {
 	n = restart(n, 4, t0.Add(-72*time.Hour))
 	got := n.sm.leaderTimes()
 	for i := range used {
-		if !got[i].Equal(used[i]) {
-			t.Fatalf("the WAL keeps the leader time %s for the entry at LSN %d, want %s", got[i], i+1, used[i])
+		if got[i] != used[i] {
+			t.Fatalf("the WAL keeps the stamp %v for the entry at LSN %d, want %v", got[i], i+1, used[i])
 		}
-		if i > 0 && got[i].Before(got[i-1]) {
-			t.Fatalf("the leader time %s of the entry at LSN %d is before the leader time %s of the entry at LSN %d", got[i], i+1, got[i-1], i)
+		if i > 0 && got[i] <= got[i-1] {
+			t.Fatalf("the stamp %v of the entry at LSN %d is not after the stamp %v of the entry at LSN %d", got[i], i+1, got[i-1], i)
 		}
 	}
 	n.close(t)
@@ -177,9 +179,9 @@ func startNode(t *testing.T, disk vfs.FS, base clock.Clock, gen int) *node {
 // leader, appends it, and waits until the State Machine applied it. The
 // State Machine refuses an entry whose leader time goes back. appendEntry
 // returns the leader time of the entry.
-func (n *node) appendEntry(t *testing.T, i int) time.Time {
+func (n *node) appendEntry(t *testing.T, i int) ids.Stamp {
 	t.Helper()
-	at := n.leader.Now()
+	at := n.leader.Next(opt.None[ids.Stamp]())
 	data, err := logentry.EncodeEntry(logentry.Entry{
 		LeaderTime: at,
 		Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte("k"), Value: fmt.Appendf(nil, "op %d", i)}},
@@ -243,7 +245,7 @@ type machine struct {
 
 	mu sync.Mutex
 	// times are the leader times of the applied entries, in LSN order.
-	times []time.Time
+	times []ids.Stamp
 }
 
 func (s *machine) AppliedLSN() logentry.LSN {
@@ -258,20 +260,22 @@ func (s *machine) Apply(ticket logentry.Ticket, data []byte) error {
 	if err := s.m.Apply(ticket.LSN(), data); err != nil {
 		return err
 	}
-	s.times = append(s.times, s.m.LeaderTime())
+	if st, ok := s.m.LeaderTime().Get(); ok {
+		s.times = append(s.times, st)
+	}
 	return nil
 }
 
 // leaderTime returns the leader time of the state of the Machine.
-func (s *machine) leaderTime() time.Time {
+func (s *machine) leaderTime() opt.Val[ids.Stamp] {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.m.LeaderTime()
 }
 
 // leaderTimes returns the leader times of the applied entries, in LSN order.
-func (s *machine) leaderTimes() []time.Time {
+func (s *machine) leaderTimes() []ids.Stamp {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return append([]time.Time(nil), s.times...)
+	return append([]ids.Stamp(nil), s.times...)
 }

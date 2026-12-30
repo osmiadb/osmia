@@ -57,7 +57,7 @@ func FuzzDecodeConsumerKeys(f *testing.F) {
 		return consumerkey.ConsumerHeldPosKey(4, tenant, consumerkey.HeldByOutOfStream, 7)
 	})
 	addErr(func() ([]byte, error) { return consumerkey.ConsumerRedrivePosKey(4, tenant, 7) })
-	addErr(func() ([]byte, error) { return consumerkey.ConsumerSeekSkipKey(4, tenant, 10, 2) })
+	addErr(func() ([]byte, error) { return consumerkey.ConsumerSeekSkipKey(4, tenant, 10, 10, 2) })
 	addErr(func() ([]byte, error) { return consumerkey.ConsumerWaitDueKey(4, 10, tenant) })
 	addErr(func() ([]byte, error) { return consumerkey.ConsumerSeekKey(4, tenant) })
 	f.Add([]byte{})
@@ -239,13 +239,14 @@ func fuzzConsumerKeyDecoders(t *testing.T, data []byte) {
 	{
 		var seq ids.StreamSeq
 		var cid ids.ObjectID
+		var stamp ids.Stamp
 		var at ids.EpochMicros
 		var tn keyspace.Tenant
 		var err error
-		fuzzcheck.Alloc(t, n, func() { cid, tn, at, seq, err = consumerkey.DecodeConsumerSeekSkipKey(data) })
+		fuzzcheck.Alloc(t, n, func() { cid, tn, stamp, at, seq, err = consumerkey.DecodeConsumerSeekSkipKey(data) })
 		if err == nil {
 			checkCanonicalKey(t, "consumer seek skip key", data, func() ([]byte, error) {
-				return consumerkey.ConsumerSeekSkipKey(cid, tn, at, seq)
+				return consumerkey.ConsumerSeekSkipKey(cid, tn, stamp, at, seq)
 			})
 		}
 	}
@@ -292,7 +293,7 @@ func FuzzDecodeConsumerValues(f *testing.F) {
 	f.Add(consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{EventID: id, Pos: 7, Place: consumerkey.ConsumerQueuePos{QueuedAt: -1, EnqueueSeq: 2}}))
 	f.Add(consumerkey.EncodeConsumerUnsettled(consumerkey.ConsumerUnsettled{EventID: id, Pos: 7, Place: consumerkey.ConsumerQueuePos{QueuedAt: -1, EnqueueSeq: 2}, AckWaitMicros: opt.Some[ids.DurationMicros](30_000_000)}))
 	f.Add([]byte{})
-	f.Add(append(make([]byte, 36), 0x80, 0x00, 0x00))
+	f.Add(append(make([]byte, 44), 0x80, 0x00, 0x00))
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		n := len(data)

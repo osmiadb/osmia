@@ -36,7 +36,7 @@ func readWatermarkFloorFile(t *testing.T, dir string) time.Time {
 	if err != nil {
 		t.Fatalf("decode watermark-floor: %v", err)
 	}
-	return got
+	return got.Time()
 }
 
 type fixedNodeClock struct{ now time.Time }
@@ -67,8 +67,8 @@ func TestWatermarkFloorSurvivesBackwardClockAcrossRestart(t *testing.T) {
 	if err := n1.AdvanceWatermarkFloor(tHi.Add(-time.Minute)); err != nil {
 		t.Fatalf("AdvanceWatermarkFloor backward: %v", err)
 	}
-	if got := readWatermarkFloorFile(t, dir); !got.Equal(tHi) {
-		t.Fatalf("watermark-floor = %v, want %v", got, tHi)
+	if got := readWatermarkFloorFile(t, dir); !got.Equal(ids.StampOf(tHi).Time()) {
+		t.Fatalf("watermark-floor = %v, want %v", got, ids.StampOf(tHi).Time())
 	}
 	if got := n1.byID[shardmap.MetaID].currentAdj().LeaderTime(); !got.After(tHi) {
 		t.Fatalf("in-process LeaderTime after AdvanceWatermarkFloor = %v, want > %v", got, tHi)
@@ -93,9 +93,9 @@ func TestWatermarkFloorSurvivesBackwardClockAcrossRestart(t *testing.T) {
 		_ = n2.Close(context.Background(), false)
 		t.Fatalf("DDL after restart: %v", err)
 	}
-	if got := n2.byID[shardmap.MetaID].machine.Views().LeaderTime(); !got.After(tHi) {
+	if got, ok := n2.byID[shardmap.MetaID].machine.Views().LeaderTime().Get(); !ok || got <= ids.StampOf(tHi) {
 		_ = n2.Close(context.Background(), false)
-		t.Fatalf("committed LeaderTime after backward clock restart = %v, want > %v", got, tHi)
+		t.Fatalf("committed LeaderTime after backward clock restart = (%v, %t), want > %v", got, ok, ids.StampOf(tHi))
 	}
 	if got := n2.byID[shardmap.GlobalID].currentAdj().LeaderTime(); !got.After(tHi) {
 		_ = n2.Close(context.Background(), false)
@@ -201,8 +201,8 @@ func TestWatermarkFloorSurvivesLockHandoff(t *testing.T) {
 	if err := n2.AdvanceWatermarkFloor(tOld.Add(time.Minute)); err != nil {
 		t.Fatalf("AdvanceWatermarkFloor backward after handoff: %v", err)
 	}
-	if got := readWatermarkFloorFile(t, dir); !got.Equal(tHi) {
-		t.Fatalf("watermark-floor after handoff = %v, want %v", got, tHi)
+	if got := readWatermarkFloorFile(t, dir); !got.Equal(ids.StampOf(tHi).Time()) {
+		t.Fatalf("watermark-floor after handoff = %v, want %v", got, ids.StampOf(tHi).Time())
 	}
 	if len(*codes) != 0 {
 		t.Errorf("unexpected exit codes: %v", *codes)
@@ -249,8 +249,8 @@ func TestReserveClosedCutAndCloseShardTime(t *testing.T) {
 	}, nil, nil); err != nil {
 		t.Fatalf("INSERT after ReserveClosedCut: %v", err)
 	}
-	if got := n.byID[shardmap.GlobalID].machine.Views().LeaderTime(); !got.After(closedCut) {
-		t.Fatalf("entry LeaderTime after ReserveClosedCut = %v, want > %v", got, closedCut)
+	if got, ok := n.byID[shardmap.GlobalID].machine.Views().LeaderTime().Get(); !ok || got <= ids.StampOf(closedCut) {
+		t.Fatalf("entry LeaderTime after ReserveClosedCut = (%v, %t), want > %v", got, ok, ids.StampOf(closedCut))
 	}
 }
 
@@ -315,8 +315,9 @@ func TestDatabaseIDPersistsAcrossRestartAndRejectsCorruption(t *testing.T) {
 	// Corrupt 0x24 database_id with legacy 16 bytes, then with 40 zero bytes,
 	// and verify Lead rejects both with ErrDataCorrupted.
 	legacyBytes := id1.Bytes()
+	metaLT, _ := n2.meta.machine.Views().LeaderTime().Get()
 	data16, err := logentry.EncodeEntry(logentry.Entry{
-		LeaderTime: n2.meta.machine.Views().LeaderTime().Add(time.Second),
+		LeaderTime: metaLT.Add(ids.DurationMicrosOf(time.Second)),
 		Mutations:  []logentry.Mutation{logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: legacyBytes[:]}},
 	})
 	if err != nil {
@@ -338,8 +339,9 @@ func TestDatabaseIDPersistsAcrossRestartAndRejectsCorruption(t *testing.T) {
 		t.Fatalf("Lead with 16-byte database_id = %v, want ErrDataCorrupted", err)
 	}
 	var zeroID [ids.DatabaseHistorySize]byte
+	n3LT, _ := n3.meta.machine.Views().LeaderTime().Get()
 	data, err := logentry.EncodeEntry(logentry.Entry{
-		LeaderTime: n3.meta.machine.Views().LeaderTime().Add(2 * time.Second),
+		LeaderTime: n3LT.Add(ids.DurationMicrosOf(2 * time.Second)),
 		Mutations:  []logentry.Mutation{logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: zeroID[:]}},
 	})
 	if err != nil {
@@ -405,7 +407,7 @@ func TestCatsyncAndRefKVPropagateMinCommitTime(t *testing.T) {
 		Writes:             []commitrequest.Range{commitrequest.Point(keyspace.ShardMapKey())},
 		Mutations:          []logentry.Mutation{logentry.TablePut{Key: keyspace.ShardMapKey(), Value: mustMarshalDefaultMap(t)}},
 		BaseCatalogVersion: ids.CatalogVersion(n.meta.catalogVersion()),
-		MinCommitTime:      metaFuture,
+		MinCommitTime:      opt.Some(ids.StampOf(metaFuture)),
 		DiskFullPolicy:     commitrequest.DiskFullAllowInternal,
 	})
 	if err != nil || ans.Kind != commitrequest.Committed {
@@ -420,14 +422,14 @@ func TestCatsyncAndRefKVPropagateMinCommitTime(t *testing.T) {
 	if err := n.syncer.SyncShardsTo(t.Context(), metaVer, shardmap.GlobalID); err != nil {
 		t.Fatalf("SyncShardsTo global: %v", err)
 	}
-	if got := n.byID[shardmap.GlobalID].machine.Views().LeaderTime(); got.Before(metaFuture) {
-		t.Fatalf("global LeaderTime after catalog sync = %v, want >= %v", got, metaFuture)
+	if got, ok := n.byID[shardmap.GlobalID].machine.Views().LeaderTime().Get(); !ok || got < ids.StampOf(metaFuture) {
+		t.Fatalf("global LeaderTime after catalog sync = (%v, %t), want >= %v", got, ok, ids.StampOf(metaFuture))
 	}
 
 	// Verify refkv.Source.CommitShared carries Global's LeaderTime into Tenant Shard MinCommitTime.
 	globalFuture := metaFuture.Add(time.Hour)
 	data, err := logentry.EncodeEntry(logentry.Entry{
-		LeaderTime: globalFuture,
+		LeaderTime: ids.StampOf(globalFuture),
 		Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte("noncat-global-hlc"), Value: []byte("v")}},
 	})
 	if err != nil {
@@ -459,7 +461,7 @@ func TestCatsyncAndRefKVPropagateMinCommitTime(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CommitShared: %v", err)
 	}
-	if gotReq.MinCommitTime.Before(globalFuture) {
-		t.Fatalf("CommitShared MinCommitTime = %v, want >= %v", gotReq.MinCommitTime, globalFuture)
+	if got, ok := gotReq.MinCommitTime.Get(); !ok || got < ids.StampOf(globalFuture) {
+		t.Fatalf("CommitShared MinCommitTime = (%v, %t), want >= %v", got, ok, ids.StampOf(globalFuture))
 	}
 }

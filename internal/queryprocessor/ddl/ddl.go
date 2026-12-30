@@ -231,6 +231,23 @@ func putWithLazyName(tx Txn, d catalog.Descriptor, resolveName func() (dberr.Ide
 	if err != nil {
 		return err
 	}
+	if c, ok := d.(*catalog.Consumer); ok && c.StampsAtCommit() {
+		c = c.Clone()
+		placeholder, err := catalog.EncodeDescriptor(c.Placeholder())
+		if err != nil {
+			return err
+		}
+		after := before + int64(len(placeholder))
+		if found {
+			after -= int64(len(old))
+		}
+		if err := catalog.CheckGrowth(before, after); err != nil {
+			return err
+		}
+		return tx.PutOnCommit(key, placeholder, func(commitTime time.Time) ([]byte, error) {
+			return catalog.EncodeDescriptor(c.AtCommit(commitTime))
+		})
+	}
 	after := before + int64(len(descriptor))
 	if found {
 		after -= int64(len(old))

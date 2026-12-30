@@ -20,6 +20,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/storage/stream"
@@ -37,14 +38,14 @@ import (
 var history = []entry{
 	{at: t0, mutations: []logentry.Mutation{put("a", "1"), put("b", "1"), emit(1, 0, "e0", "e1")}},
 	{at: t0.Add(time.Second), mutations: []logentry.Mutation{put("a", "2"), del("b"), emit(1, 2, "e2"), emit(2, 0, "f0")}},
-	{at: t0.Add(time.Second), mutations: []logentry.Mutation{del("a"), put("b", "3"), put("c", "1"), emit(2, 1, "f1", "f2"), emit(1, 3, "e3")}},
+	{at: t0.Add(time.Second + time.Microsecond), mutations: []logentry.Mutation{del("a"), put("b", "3"), put("c", "1"), emit(2, 1, "f1", "f2"), emit(1, 3, "e3")}},
 	{at: t0.Add(2 * time.Second), mutations: []logentry.Mutation{put("a", "4"), put("a", "5"), emit(1, 4), emit(1, 4, "e4", "e5", "e6")}},
 	{at: t0.Add(3 * time.Second), mutations: []logentry.Mutation{del("c"), del("never"), put("", "empty key"), emit(3, 0, "")}},
-	{at: t0.Add(3 * time.Second), mutations: []logentry.Mutation{put("b", ""), emit(2, 3, "f3"), emit(3, 1, "g1")}},
+	{at: t0.Add(3*time.Second + time.Microsecond), mutations: []logentry.Mutation{put("b", ""), emit(2, 3, "f3"), emit(3, 1, "g1")}},
 	{at: t0.Add(4 * time.Second), mutations: []logentry.Mutation{put("c", "7"), delRange("a", "c"), put("a\x00", "7"), delRange("x", "y"), emit(1, 7, "e7")}},
-	{at: t0.Add(4 * time.Second), mutations: []logentry.Mutation{put("b", "8"), delRange("", "\x14"), delRange("\x17", "\x1d"), delRange("\x1e", "a\x00"), put("a", "8")}},
+	{at: t0.Add(4*time.Second + time.Microsecond), mutations: []logentry.Mutation{put("b", "8"), delRange("", "\x14"), delRange("\x17", "\x1d"), delRange("\x1e", "a\x00"), put("a", "8")}},
 	{at: t0.Add(5 * time.Second), mutations: []logentry.Mutation{deleteEvents(1, 2, 4, 6, 7), emit(1, 8, "e8"), put("d", "9")}},
-	{at: t0.Add(5 * time.Second), mutations: []logentry.Mutation{dropStream(3), emit(2, 4, "f4"), deleteEvents(2, 0, 2)}},
+	{at: t0.Add(5*time.Second + time.Microsecond), mutations: []logentry.Mutation{dropStream(3), emit(2, 4, "f4"), deleteEvents(2, 0, 2)}},
 	{at: t0.Add(6 * time.Second), mutations: []logentry.Mutation{deleteEvents(1, 0, 2, 4, 6), dropStream(9), deleteEvents(2, 2, 3)}},
 }
 
@@ -235,8 +236,8 @@ func TestOpenStartsAgainAtTheCheckpointOfAClosedMachine(t *testing.T) {
 	}
 
 	second, _ := openMachine(t, fsys, smallSegments)
-	if second.AppliedLSN() != 3 || !second.LeaderTime().Equal(history[2].at) {
-		t.Errorf("after Open, the state is at LSN %d with the leader time %s, want LSN 3 and %s", second.AppliedLSN(), second.LeaderTime(), history[2].at)
+	if second.AppliedLSN() != 3 || second.LeaderTime() != opt.Some(ids.StampOf(history[2].at)) {
+		t.Errorf("after Open, the state is at LSN %d with the leader time %v, want LSN 3 and %s", second.AppliedLSN(), second.LeaderTime(), history[2].at)
 	}
 	if got := digest(t, second); got != want {
 		t.Errorf("the state digest after Open is %s, want %s", got, want)

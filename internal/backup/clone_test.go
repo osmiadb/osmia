@@ -51,8 +51,13 @@ type fakeCloneHeld struct {
 	onClosed func()
 }
 
-func (h *fakeCloneHeld) LSN() logentry.LSN            { return h.lsn }
-func (h *fakeCloneHeld) LeaderTime() time.Time        { return h.lt }
+func (h *fakeCloneHeld) LSN() logentry.LSN { return h.lsn }
+func (h *fakeCloneHeld) LeaderTime() opt.Val[ids.Stamp] {
+	if h.lt.IsZero() {
+		return opt.None[ids.Stamp]()
+	}
+	return opt.Some(ids.StampOf(h.lt))
+}
 func (h *fakeCloneHeld) CatalogVersion() logentry.LSN { return h.catVer }
 func (h *fakeCloneHeld) Files() []CheckpointFile {
 	names := make([]string, 0, len(h.files))
@@ -367,7 +372,7 @@ func TestClonerBoundsAndSingleFlight(t *testing.T) {
 		bigPayload := bytes.Repeat([]byte("W"), 3000)
 		bigEntry := encodeTestEntry(t, logentry.Entry{
 			LSN:            2,
-			LeaderTime:     h.cutTime.Add(-100 * time.Millisecond),
+			LeaderTime:     ids.StampOf(h.cutTime.Add(-100 * time.Millisecond)),
 			CatalogVersion: 1,
 			ShardMapEpoch:  1,
 			Mutations:      []logentry.Mutation{logentry.TablePut{Key: []byte("k"), Value: bigPayload}},
@@ -422,7 +427,7 @@ func TestClonerBoundsAndSingleFlight(t *testing.T) {
 				name: "ref_lsn",
 				entry: logentry.Entry{
 					LSN:           2,
-					LeaderTime:    h.cutTime.Add(-100 * time.Millisecond),
+					LeaderTime:    ids.StampOf(h.cutTime.Add(-100 * time.Millisecond)),
 					ShardMapEpoch: 1,
 					RefLSN:        opt.Some(logentry.LSN(5)),
 				},
@@ -432,7 +437,7 @@ func TestClonerBoundsAndSingleFlight(t *testing.T) {
 				name: "catalog_version",
 				entry: logentry.Entry{
 					LSN:            2,
-					LeaderTime:     h.cutTime.Add(-100 * time.Millisecond),
+					LeaderTime:     ids.StampOf(h.cutTime.Add(-100 * time.Millisecond)),
 					CatalogVersion: 5,
 					ShardMapEpoch:  1,
 				},
@@ -442,7 +447,7 @@ func TestClonerBoundsAndSingleFlight(t *testing.T) {
 				name: "shard_map_epoch",
 				entry: logentry.Entry{
 					LSN:           2,
-					LeaderTime:    h.cutTime.Add(-100 * time.Millisecond),
+					LeaderTime:    ids.StampOf(h.cutTime.Add(-100 * time.Millisecond)),
 					ShardMapEpoch: 5,
 				},
 				wantSubstr: "below referenced shard_map_epoch 5",
@@ -501,8 +506,13 @@ type slowCloneHeld struct {
 	closed bool
 }
 
-func (h *slowCloneHeld) LSN() logentry.LSN            { return h.lsn }
-func (h *slowCloneHeld) LeaderTime() time.Time        { return h.lt }
+func (h *slowCloneHeld) LSN() logentry.LSN { return h.lsn }
+func (h *slowCloneHeld) LeaderTime() opt.Val[ids.Stamp] {
+	if h.lt.IsZero() {
+		return opt.None[ids.Stamp]()
+	}
+	return opt.Some(ids.StampOf(h.lt))
+}
 func (h *slowCloneHeld) CatalogVersion() logentry.LSN { return h.catVer }
 func (h *slowCloneHeld) Files() []CheckpointFile {
 	return []CheckpointFile{{Path: "kv/huge", Size: h.size}}
@@ -829,7 +839,7 @@ func TestClonerPreHoldPinRollingDrainAndFloorAdvancement(t *testing.T) {
 		record("reserve_cut")
 		e6 := encodeTestEntry(t, logentry.Entry{
 			LSN:            6,
-			LeaderTime:     h.cutTime.Add(-50 * time.Millisecond),
+			LeaderTime:     ids.StampOf(h.cutTime.Add(-50 * time.Millisecond)),
 			CatalogVersion: 1,
 			ShardMapEpoch:  1,
 		})
@@ -848,7 +858,7 @@ func TestClonerPreHoldPinRollingDrainAndFloorAdvancement(t *testing.T) {
 				appendedLSN4 = true
 				e4 := encodeTestEntry(t, logentry.Entry{
 					LSN:            4,
-					LeaderTime:     h.cutTime.Add(-300 * time.Millisecond),
+					LeaderTime:     ids.StampOf(h.cutTime.Add(-300 * time.Millisecond)),
 					CatalogVersion: 1,
 					ShardMapEpoch:  1,
 				})
@@ -865,7 +875,7 @@ func TestClonerPreHoldPinRollingDrainAndFloorAdvancement(t *testing.T) {
 				appendedLSN5 = true
 				e5 := encodeTestEntry(t, logentry.Entry{
 					LSN:            5,
-					LeaderTime:     h.cutTime.Add(-200 * time.Millisecond),
+					LeaderTime:     ids.StampOf(h.cutTime.Add(-200 * time.Millisecond)),
 					CatalogVersion: 1,
 					ShardMapEpoch:  1,
 				})
@@ -988,7 +998,7 @@ func makeOfflineSourceDir(t *testing.T, fsys vfs.FS, dir string, dbID ids.Databa
 				logentry.TablePut{Key: []byte("user_key"), Value: []byte("val_" + string(sid))},
 			}
 		}
-		enc := encodeTestEntry(t, logentry.Entry{LSN: 1, LeaderTime: clk.Now(), Mutations: muts})
+		enc := encodeTestEntry(t, logentry.Entry{LSN: 1, LeaderTime: ids.StampOf(clk.Now()), Mutations: muts})
 		if err := m.Apply(1, enc); err != nil {
 			t.Fatal(err)
 		}
@@ -1101,7 +1111,7 @@ func makeOfflineSourceDirWithShards(t *testing.T, fsys vfs.FS, dir string, dbID 
 				logentry.TablePut{Key: []byte("k_" + string(sid)), Value: []byte("v_" + string(sid))},
 			}
 		}
-		enc := encodeTestEntry(t, logentry.Entry{LSN: 1, LeaderTime: clk.Now(), Mutations: muts})
+		enc := encodeTestEntry(t, logentry.Entry{LSN: 1, LeaderTime: ids.StampOf(clk.Now()), Mutations: muts})
 		if err := m.Apply(1, enc); err != nil {
 			t.Fatal(err)
 		}
@@ -1293,7 +1303,7 @@ func TestCloneLocalConsistencyChecksWALReplayTornTailAnd65Shards(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		enc := encodeTestEntry(t, logentry.Entry{LSN: 1, LeaderTime: clk.Now(), Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte("k"), Value: []byte("v")}}})
+		enc := encodeTestEntry(t, logentry.Entry{LSN: 1, LeaderTime: ids.StampOf(clk.Now()), Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte("k"), Value: []byte("v")}}})
 		if err := errors.Join(m.Apply(1, enc), m.Checkpoint(), m.Close(), ex.Close()); err != nil {
 			t.Fatal(err)
 		}
@@ -1332,7 +1342,7 @@ func TestCloneLocalConsistencyChecksWALReplayTornTailAnd65Shards(t *testing.T) {
 		}
 		enc := encodeTestEntry(t, logentry.Entry{
 			LSN:        2,
-			LeaderTime: clk.Now().Add(time.Second),
+			LeaderTime: ids.StampOf(clk.Now().Add(time.Second)),
 			Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte("ahead"), Value: []byte("v")}},
 		})
 		if err := m.Apply(2, enc); err != nil {
@@ -1408,7 +1418,7 @@ func TestCloneLocalConsistencyChecksWALReplayTornTailAnd65Shards(t *testing.T) {
 			} {
 				enc := encodeTestEntry(t, logentry.Entry{
 					LSN:        tc.lsn,
-					LeaderTime: tc.lt,
+					LeaderTime: ids.StampOf(tc.lt),
 					Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte(tc.k), Value: []byte(tc.v)}},
 				})
 				res, aerr := sh1.Append(t.Context(), enc)
@@ -1738,13 +1748,13 @@ func captureValidCloneStream(t *testing.T, clk clock.Clock, metaTail ...logentry
 	host.held = held
 	walEntry := encodeTestEntry(t, logentry.Entry{
 		LSN:        2,
-		LeaderTime: clk.Now().Add(time.Second),
+		LeaderTime: ids.StampOf(clk.Now().Add(time.Second)),
 		Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte("tail_k"), Value: []byte("tail_v")}},
 	})
 	host.wal["shard_1"] = []fakeWALEntry{{lsn: 2, data: walEntry}}
 	host.committed["shard_1"] = 2
 	if len(metaTail) > 0 {
-		enc := encodeTestEntry(t, logentry.Entry{LSN: 2, LeaderTime: clk.Now().Add(time.Second), Mutations: metaTail})
+		enc := encodeTestEntry(t, logentry.Entry{LSN: 2, LeaderTime: ids.StampOf(clk.Now().Add(time.Second)), Mutations: metaTail})
 		host.wal[shardmap.MetaID] = []fakeWALEntry{{lsn: 2, data: enc}}
 		host.committed[shardmap.MetaID] = 2
 	}
@@ -1794,7 +1804,7 @@ func TestCloneRemoteIntegrityMutationsAndDurabilityFaults(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			enc := encodeTestEntry(t, logentry.Entry{LSN: 2, LeaderTime: clk.Now().Add(time.Second), Mutations: []logentry.Mutation{tc.mut}})
+			enc := encodeTestEntry(t, logentry.Entry{LSN: 2, LeaderTime: ids.StampOf(clk.Now().Add(time.Second)), Mutations: []logentry.Mutation{tc.mut}})
 			if err := m.Apply(2, enc); err != nil {
 				t.Fatal(err)
 			}

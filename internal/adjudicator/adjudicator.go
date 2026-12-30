@@ -451,8 +451,8 @@
 // expiry check compares that timer against monoCheck_e. When the timer expires
 // (monoCheck_e >= monoStart_d + ack_wait), the bounds M(W_d) <= monoStart_d
 // and monoCheck_e <= M(W_e) ensure M(W_e) - M(W_d) >= ack_wait. This holds
-// even if execution pauses between readings. Absent a backward jump of W, W_e
-// does not reach DueAt before the timer expires. Both readings always stay
+// even if execution pauses between readings. Absent a backward jump of W, the
+// timer does not expire before W reaches DueAt. Both readings always stay
 // paired with the same entry's W. A retry or promotion step that reads a new W
 // takes a new pair.
 //

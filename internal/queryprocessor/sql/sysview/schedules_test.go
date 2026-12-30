@@ -188,3 +188,32 @@ func TestScheduleViewsShowLiveCompletedSettingsAndCounts(t *testing.T) {
 		t.Errorf("system.schedule_stats = %q, want completed 6 | 900", got)
 	}
 }
+
+func TestSystemScheduleStatsNextAtReflectsClockJumpReset(t *testing.T) {
+	s := newState()
+	eventCatalog(t, s)
+	day0 := time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC)
+	day20 := day0.Add(20 * 24 * time.Hour)
+	s.object(t, catalog.PublicID, "daily", &catalog.Schedule{
+		ID:             81,
+		Cron:           "0 9 * * *",
+		TimeZone:       "UTC",
+		MaxSizeBytes:   1 << 20,
+		Anchor:         catalog.StampAt(ids.EpochMicrosOf(day20.Add(8*time.Hour + 10*time.Minute))),
+		DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](1), AckWait: 1_000_000, MaxDeliver: 1, MaxDefer: 1, RetryDelayMin: 1_000, RetryDelayMax: 1_000},
+	})
+	st := streamkey.ScheduleState{
+		HasLastScheduled:    true,
+		LastScheduledMicros: ids.EpochMicrosOf(day20.Add(9 * time.Hour)),
+	}
+	if err := s.Put(streamkey.ScheduleStateKey(81), streamkey.EncodeScheduleState(st)); err != nil {
+		t.Fatal(err)
+	}
+	c := s.context(t, "")
+	c.Now = day0.Add(8*time.Hour + 40*time.Minute)
+	want := fmt.Sprintf("TIMESTAMP %d µs", day0.Add(9*time.Hour).UnixMicro())
+	rows := read(t, systemviews.ScheduleStats, c)
+	if len(rows) != 1 || !strings.Contains(rows[0], " | "+want+" | ") {
+		t.Fatalf("system.schedule_stats = %v, want next_at %s", rows, want)
+	}
+}

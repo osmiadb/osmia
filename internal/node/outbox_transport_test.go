@@ -5,11 +5,13 @@ import (
 	"errors"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
@@ -156,4 +158,38 @@ func TestCommitOutboxStampsDiskFullPolicy(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestOutboxLeaderTimeUsesStampForUpkeepSweepWhenWallClockSteppedBack(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		sc := &wallShiftClock{base: v}
+		n := streamNode(t, sc, nil)
+		events, _ := outboxTargets(t, n)
+		ts := distinctTenants(t, 2)
+		a, b := ts[0], ts[1]
+		sender := shardOf(n, a)
+		emitAsync(t, n, a, events, b, 's', 1)
+		n.o.Executor.RunUntilQuiet()
+		if got := countKeys(t, sender, outboxkey.OutboxHourRefSpan()); got != 1 {
+			t.Fatalf("sender outbox hour refs before jump = %d, want 1", got)
+		}
+		// Advance wall clock 2 hours, raise sender stamp to that hour, then
+		// step wall clock back to the emit hour.
+		sc.setOffset(2 * time.Hour)
+		wantHour, ok := outboxkey.OutboxHour(sender.currentAdj().Stamp())
+		if !ok {
+			t.Fatal("invalid stamp hour")
+		}
+		sc.setOffset(0)
+		gotHour, ok := outboxkey.OutboxHour(outboxLeader{adj: sender.currentAdj()}.LeaderTime())
+		if !ok || gotHour != wantHour {
+			t.Fatalf("outboxLeader.LeaderTime hour = %d (ok=%t), want stamp hour %d", gotHour, ok, wantHour)
+		}
+		n.outbox.WakeUpkeep()
+		n.o.Executor.RunUntilQuiet()
+		if got := countKeys(t, sender, outboxkey.OutboxHourRefSpan()); got != 0 {
+			t.Fatalf("sender outbox hour refs after upkeep sweep = %d, want 0", got)
+		}
+	})
 }

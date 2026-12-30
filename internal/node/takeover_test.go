@@ -1109,3 +1109,92 @@ func TestProdUnsentWALSurvivesDryRunCancelAndSendingSignal(t *testing.T) {
 		}
 	})
 }
+
+func TestRestoredTakeoverKilledJobFinishedAtUsesWallClock(t *testing.T) {
+	day0 := time.Date(2026, time.December, 1, 8, 40, 0, 0, time.UTC)
+	day20 := day0.Add(20 * 24 * time.Hour)
+	dir := filepath.Join(t.TempDir(), "data")
+	clk := &mutableNodeClock{now: day20}
+	h, _, codes := testHalter()
+	n1, err := Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: clk, Stop: h.Stop}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n1.Lead(t.Context()); err != nil {
+		_ = n1.Close(context.Background(), false)
+		t.Fatal(err)
+	}
+	dh, ok := n1.DatabaseHistory().Get()
+	if !ok {
+		t.Fatal("missing DatabaseHistory")
+	}
+	jobID := seedJobID(t, seedMetaJobID)
+	rec := jobfmt.JobRecord{
+		ID:            jobID,
+		Statement:     "",
+		Status:        jobfmt.StatusRunning{},
+		ProcessedRows: 0,
+		StartedAt:     100,
+		StopSeq:       2,
+		Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
+		Spec: jobfmt.DMLJobSpec{
+			Scope:             jobfmt.DMLCrossTenant{},
+			Statement:         jobfmt.DMLUpdate{},
+			TargetNamespaceID: opt.None[ids.ObjectID](),
+			TargetTableID:     ids.ObjectID(999),
+			FrozenNow:         100,
+		},
+	}
+	rawJob, err := jobfmt.EncodeJobRecord(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := commitMutationsOnShard(t.Context(), n1, n1.meta, []logentry.Mutation{
+		logentry.TablePut{Key: keyspace.JobKey(jobID), Value: rawJob},
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := n1.Close(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	_, recEnv := makeWonRecordFile(t, nil, dh, `file dir="/tmp/b"`, true)
+	if err := os.WriteFile(filepath.Join(dir, backup.RecordFile), recEnv, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Step wall clock back 20 days behind the Meta entry stamp before takeover.
+	clk.set(day0)
+	h2, _, codes2 := testHalter()
+	n2, err := Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: clk, Stop: h2.Stop}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = n2.Close(context.Background(), true) }()
+	if _, err := n2.Lead(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(*codes) != 0 || len(*codes2) != 0 {
+		t.Fatalf("unexpected halt codes: %v %v", *codes, *codes2)
+	}
+	if stamp := n2.meta.currentAdj().Stamp().Time(); stamp.Before(day20) {
+		t.Fatalf("termClock stamp = %s, want >= %s", stamp, day20)
+	}
+	mv, err := n2.meta.machine.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawOut, found, gerr := mv.Get(keyspace.JobKey(jobID))
+	if err := errors.Join(gerr, mv.Close()); err != nil || !found {
+		t.Fatalf("read killed meta job: found=%t err=%v", found, err)
+	}
+	outRec, err := jobfmt.DecodeJobRecord(rawOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	killed, ok := outRec.Status.(jobfmt.StatusKilled)
+	if !ok {
+		t.Fatalf("meta job status = %T, want StatusKilled", outRec.Status)
+	}
+	if killed.FinishedAt != ids.EpochMicrosOf(day0) {
+		t.Fatalf("killed job FinishedAt = %d (%s), want wall clock %d (%s)", killed.FinishedAt, killed.FinishedAt.Time(), ids.EpochMicrosOf(day0), day0)
+	}
+}

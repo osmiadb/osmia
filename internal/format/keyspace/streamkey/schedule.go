@@ -94,12 +94,12 @@ type ScheduleState struct {
 	LastAutoTickID  [16]byte
 	LastAutoTickSeq ids.StreamSeq
 	// HasResetBase tells whether the firing reset its baseline after the wall
-	// clock stepped back over a planned time. While the catalog anchor and
-	// instance resume time match ReplacedAnchorMicros and (HasReplacedResume,
-	// ReplacedResumeMicros), ResetBaseMicros replaces them and
-	// LastScheduledMicros as the baseline. All reset fields are zero when
-	// HasResetBase is false; ReplacedResumeMicros is zero when
-	// HasReplacedResume is false.
+	// clock stepped back over a planned time. While HasResetBase is true,
+	// ResetBaseMicros replaces LastScheduledMicros, and also replaces the
+	// catalog anchor while it equals ReplacedAnchorMicros and the instance
+	// resume time while it equals (HasReplacedResume, ReplacedResumeMicros).
+	// All reset fields are zero when HasResetBase is false;
+	// ReplacedResumeMicros is zero when HasReplacedResume is false.
 	HasResetBase         bool
 	ResetBaseMicros      ids.EpochMicros
 	ReplacedAnchorMicros ids.EpochMicros
@@ -107,14 +107,17 @@ type ScheduleState struct {
 	ReplacedResumeMicros ids.EpochMicros
 }
 
-// MatchesReset reports whether s holds a reset baseline whose replaced anchor
-// and instance resume time match anchor and resume.
-func (s ScheduleState) MatchesReset(anchor ids.EpochMicros, resume opt.Val[ids.EpochMicros]) bool {
-	if !s.HasResetBase || s.ReplacedAnchorMicros != anchor {
-		return false
+// RawScheduleBase returns the maximum of anchor, resume, and
+// st.LastScheduledMicros without applying any stored reset baseline.
+func RawScheduleBase(anchor ids.EpochMicros, resume opt.Val[ids.EpochMicros], st ScheduleState) ids.EpochMicros {
+	base := anchor
+	if r, ok := resume.Get(); ok {
+		base = max(base, r)
 	}
-	r, hasR := resume.Get()
-	return s.HasReplacedResume == hasR && (!hasR || s.ReplacedResumeMicros == r)
+	if st.HasLastScheduled {
+		base = max(base, st.LastScheduledMicros)
+	}
+	return base
 }
 
 // SetReset stores resetBase as the baseline replacing anchor and resume.
@@ -131,6 +134,33 @@ func (s *ScheduleState) SetReset(resetBase, anchor ids.EpochMicros, resume opt.V
 	}
 }
 
+// ReconcileReset updates or clears stored reset fields after the effective
+// baseline advances to base. It clears the reset when all raw components are
+// at or below base and at least one equals base so ResetBaseMicros is never
+// dropped as a floor; otherwise it records any changed component at or below
+// base as replaced so it cannot later suppress a newer timestamp.
+func (s *ScheduleState) ReconcileReset(anchor ids.EpochMicros, resume opt.Val[ids.EpochMicros], base ids.EpochMicros) {
+	if !s.HasResetBase {
+		return
+	}
+	if RawScheduleBase(anchor, resume, *s) == base {
+		s.ClearReset()
+		return
+	}
+	if anchor != s.ReplacedAnchorMicros && anchor <= base {
+		s.ReplacedAnchorMicros = anchor
+	}
+	if r, ok := resume.Get(); ok {
+		if (!s.HasReplacedResume || r != s.ReplacedResumeMicros) && r <= base {
+			s.HasReplacedResume = true
+			s.ReplacedResumeMicros = r
+		}
+	} else if s.HasReplacedResume {
+		s.HasReplacedResume = false
+		s.ReplacedResumeMicros = 0
+	}
+}
+
 // ClearReset clears any stored baseline reset fields.
 func (s *ScheduleState) ClearReset() {
 	s.HasResetBase = false
@@ -141,17 +171,20 @@ func (s *ScheduleState) ClearReset() {
 }
 
 // StoredScheduleBase returns the effective baseline from anchor, resume, and
-// st before checking whether now stepped back over a planned time.
+// st before checking whether now stepped back over a planned time. While
+// st.HasResetBase is true, st.LastScheduledMicros is ignored, anchor is
+// included only when it differs from st.ReplacedAnchorMicros, and resume is
+// included only when it differs from the replaced resume time.
 func StoredScheduleBase(anchor ids.EpochMicros, resume opt.Val[ids.EpochMicros], st ScheduleState) ids.EpochMicros {
-	if st.MatchesReset(anchor, resume) {
-		return st.ResetBaseMicros
+	if !st.HasResetBase {
+		return RawScheduleBase(anchor, resume, st)
 	}
-	base := anchor
-	if r, ok := resume.Get(); ok {
+	base := st.ResetBaseMicros
+	if anchor != st.ReplacedAnchorMicros {
+		base = max(base, anchor)
+	}
+	if r, ok := resume.Get(); ok && (!st.HasReplacedResume || r != st.ReplacedResumeMicros) {
 		base = max(base, r)
-	}
-	if st.HasLastScheduled {
-		base = max(base, st.LastScheduledMicros)
 	}
 	return base
 }

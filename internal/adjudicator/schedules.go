@@ -24,11 +24,15 @@ import (
 // the firing added. The entry that adds a tick writes that state too, so a
 // new leader never adds a second tick for a scheduled time.
 //
-// The firing counts the scheduled times after its baseline: the anchor of
-// the Schedule (the commit of its CREATE, of the last ALTER that changed its
-// rule, or of its last RESUME), or the last counted time when that is
-// later. A ScheduleFire at the leader time now finds the scheduled times in
-// (baseline, now]:
+// The firing counts the scheduled times after its baseline: the latest of
+// the anchor of the Schedule (the commit of its CREATE, of the last ALTER
+// that changed its rule, or of its last RESUME), the last RESUME BACKGROUND
+// commit time, and the last counted time. When the wall clock steps
+// strictly behind a planned time before the stored baseline, the firing
+// resets the baseline to the current date and records which anchor, resume
+// time, and counted time that reset replaced; changing the anchor or resume
+// time later leaves any still-unchanged replaced component suppressed. A
+// ScheduleFire at the date now finds the scheduled times in (baseline, now]:
 //
 //   - With none, or while the Schedule is paused, it writes nothing.
 //   - While disk space is full (DISK_FULL), it adds no tick and counts
@@ -233,11 +237,12 @@ func (d *scheduleDecider) fire(op commitrequest.ScheduleFire) kvstage.Step[struc
 	}
 	resume := d.set.ScheduleResumeMicros()
 	base, reset := streamkey.ScheduleBase(fd.Cron, fd.AnchorMicros, resume, f.state, d.now)
-	staleReset := f.state.HasResetBase && !f.state.MatchesReset(fd.AnchorMicros, resume)
+	clearedReset := false
 	if reset {
 		f.state.SetReset(d.now, fd.AnchorMicros, resume)
-	} else if staleReset {
+	} else if f.state.HasResetBase && streamkey.RawScheduleBase(fd.AnchorMicros, resume, f.state) == base {
 		f.state.ClearReset()
+		clearedReset = true
 	}
 	count, latest := cronAdvance(fd.Cron, base, d.now)
 	if count == 0 && defectOn(defectFiresBeforeScheduledAt) {
@@ -246,7 +251,7 @@ func (d *scheduleDecider) fire(op commitrequest.ScheduleFire) kvstage.Step[struc
 		}
 	}
 	if count == 0 {
-		if reset || staleReset {
+		if reset || clearedReset {
 			d.putFiring(f)
 		}
 		if next, ok := cronNext(fd.Cron, base); ok {
@@ -272,6 +277,7 @@ func (d *scheduleDecider) fire(op commitrequest.ScheduleFire) kvstage.Step[struc
 	}
 	if running && !defectOn(defectFiresWhileStillRunning) {
 		d.skip(op.Schedule, f, latest, count-1, 1)
+		f.state.ReconcileReset(fd.AnchorMicros, resume, latest)
 		f.state.BlockedReason = streamkey.BlockedNone
 		d.putFiring(f)
 		d.leaveAfter(fd, latest)
@@ -308,6 +314,7 @@ func (d *scheduleDecider) fire(op commitrequest.ScheduleFire) kvstage.Step[struc
 	emitted := d.str.lastEmit()
 	prevState := f.state
 	d.skip(op.Schedule, f, latest, count-uint64(len(times)), 0)
+	f.state.ReconcileReset(fd.AnchorMicros, resume, latest)
 	if defectOn(defectReplaysLastScheduled) {
 		f.state.HasLastScheduled, f.state.LastScheduledMicros = prevState.HasLastScheduled, prevState.LastScheduledMicros
 		f.state.HasResetBase, f.state.ResetBaseMicros = prevState.HasResetBase, prevState.ResetBaseMicros

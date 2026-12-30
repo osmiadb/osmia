@@ -480,8 +480,14 @@ func TestScheduleLiquidationsForBackgroundPauseDeltaAndDiff(t *testing.T) {
 		t.Fatalf("diff liquidations = %+v, want %+v", gotDiff, want)
 	}
 
-	// ScheduleResumeMicros raises the effective old anchor on the next pause.
+	// Raw catalog anchors are preserved even when ScheduleResumeMicros is
+	// later, so the Adjudicator matches stored reset baselines and applies
+	// ScheduleResumeMicros itself.
 	resumeAt := a1 + 500
+	aDropped, err := sDropped.CommittedAnchor()
+	if err != nil {
+		t.Fatal(err)
+	}
 	oldResumed := memState(maps.Clone(old))
 	oldResumed[string(keyspace.ControlStateKey())] = encodeControl(ControlState{ScheduleResumeMicros: opt.Some(resumeAt)})
 	gotResumed, err := ScheduleLiquidations(oldResumed.get, oldResumed.scan, []logentry.Mutation{stamped})
@@ -489,8 +495,8 @@ func TestScheduleLiquidationsForBackgroundPauseDeltaAndDiff(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantResumed := []ScheduleLiquidation{
-		{Schedule: 4, OldCron: s1.Cron, OldTimeZone: s1.TimeZone, OldAnchorMicros: resumeAt, UpToMicros: pauseAt},
-		{Schedule: 7, OldCron: sDropped.Cron, OldTimeZone: sDropped.TimeZone, OldAnchorMicros: resumeAt, UpToMicros: pauseAt},
+		{Schedule: 4, OldCron: s1.Cron, OldTimeZone: s1.TimeZone, OldAnchorMicros: a1, UpToMicros: pauseAt},
+		{Schedule: 7, OldCron: sDropped.Cron, OldTimeZone: sDropped.TimeZone, OldAnchorMicros: aDropped, UpToMicros: pauseAt},
 	}
 	if !reflect.DeepEqual(gotResumed, wantResumed) {
 		t.Fatalf("resumed liquidations = %+v, want %+v", gotResumed, wantResumed)
@@ -628,5 +634,102 @@ func TestScheduleLiquidationsCapDiffAtBackgroundPausedAt(t *testing.T) {
 				t.Fatalf("diff liquidations = %+v, want delta %+v", gotDiff, gotDelta)
 			}
 		})
+	}
+}
+
+func TestScheduleLiquidationsEmitRawAnchorAcrossClockCorrection(t *testing.T) {
+	const hour = ids.EpochMicros(3600 * 1_000_000)
+	s := newSchedule(4)
+	baseAnchor, err := s.CommittedAnchor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	futureAnchor := baseAnchor + 20*24*hour
+	correctedAt := baseAnchor + 2*hour
+	s.Anchor = StampAt(futureAnchor)
+
+	encodeControl := func(st ControlState) []byte {
+		t.Helper()
+		b, err := EncodeControlState(st)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	encodeDesc := func(d Descriptor) []byte {
+		t.Helper()
+		b, err := EncodeDescriptor(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	old := memState{}
+	old.put(t, s, "s")
+
+	paused := s.Clone()
+	paused.PausedAt = opt.Some(correctedAt)
+	altered := s.Clone()
+	altered.Cron = "*/5 * * * *"
+	altered.Anchor = StampAt(correctedAt)
+	bgPaused := logentry.TablePut{
+		Key:   keyspace.ControlStateKey(),
+		Value: encodeControl(ControlState{BackgroundPaused: true, BackgroundPausedAtMicros: opt.Some(correctedAt)}),
+	}
+
+	cases := []struct {
+		name string
+		muts []logentry.Mutation
+		want []ScheduleLiquidation
+	}{
+		{
+			name: "pause schedule after backward correction",
+			muts: []logentry.Mutation{logentry.TablePut{Key: DescriptorKey(4), Value: encodeDesc(paused)}},
+			want: []ScheduleLiquidation{{Schedule: 4, OldCron: s.Cron, OldTimeZone: s.TimeZone, OldAnchorMicros: futureAnchor, UpToMicros: correctedAt}},
+		},
+		{
+			name: "alter schedule after backward correction",
+			muts: []logentry.Mutation{logentry.TablePut{Key: DescriptorKey(4), Value: encodeDesc(altered)}},
+			want: []ScheduleLiquidation{{Schedule: 4, OldCron: s.Cron, OldTimeZone: s.TimeZone, OldAnchorMicros: futureAnchor, UpToMicros: correctedAt}},
+		},
+		{
+			name: "pause background after backward correction",
+			muts: []logentry.Mutation{bgPaused},
+			want: []ScheduleLiquidation{{Schedule: 4, OldCron: s.Cron, OldTimeZone: s.TimeZone, OldAnchorMicros: futureAnchor, UpToMicros: correctedAt}},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ScheduleLiquidations(old.get, old.scan, tc.muts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("liquidations = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+
+	// An older right-clock RESUME BACKGROUND later than anchor must not be
+	// folded into OldAnchorMicros.
+	sEarly := s.Clone()
+	sEarly.Anchor = StampAt(baseAnchor)
+	oldResume := memState{}
+	oldResume.put(t, sEarly, "s")
+	oldResume[string(keyspace.ControlStateKey())] = encodeControl(ControlState{
+		ScheduleResumeMicros: opt.Some(baseAnchor + hour),
+	})
+	pausedEarly := sEarly.Clone()
+	pausedEarly.PausedAt = opt.Some(correctedAt)
+	gotResume, err := ScheduleLiquidations(oldResume.get, oldResume.scan, []logentry.Mutation{
+		logentry.TablePut{Key: DescriptorKey(4), Value: encodeDesc(pausedEarly)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantResume := []ScheduleLiquidation{{Schedule: 4, OldCron: sEarly.Cron, OldTimeZone: sEarly.TimeZone, OldAnchorMicros: baseAnchor, UpToMicros: correctedAt}}
+	if !reflect.DeepEqual(gotResume, wantResume) {
+		t.Fatalf("resume > anchor liquidations = %+v, want %+v", gotResume, wantResume)
 	}
 }

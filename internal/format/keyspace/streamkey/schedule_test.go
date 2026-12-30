@@ -120,16 +120,44 @@ func TestScheduleBaseStrictAndResetMatching(t *testing.T) {
 	if base, reset := streamkey.ScheduleBase(rule, at0840, opt.None[ids.EpochMicros](), stFuture, at0840); !reset || base != at0840 {
 		t.Fatalf("ScheduleBase(future) = (%d, %t), want (%d, true)", base, reset, at0840)
 	}
-	// Stored reset matches only while anchor and resume are unchanged.
+	// Stored reset suppresses anchor, resume, and LastScheduledMicros
+	// independently: changing anchor or resume incorporates only the changed
+	// component and never resurrects LastScheduledMicros or the other
+	// unchanged component.
 	stFuture.SetReset(at0840, day20, opt.Some(day20+1))
 	if base, reset := streamkey.ScheduleBase(rule, day20, opt.Some(day20+1), stFuture, at0840); reset || base != at0840 {
 		t.Fatalf("matching reset = (%d, %t), want (%d, false)", base, reset, at0840)
 	}
-	if base, reset := streamkey.ScheduleBase(rule, at085950, opt.Some(day20+1), stFuture, at085950); !reset || base != at085950 {
-		t.Fatalf("new anchor with old resume = (%d, %t), want (%d, true)", base, reset, at085950)
+	if base, reset := streamkey.ScheduleBase(rule, at085950, opt.Some(day20+1), stFuture, at085950); reset || base != at085950 {
+		t.Fatalf("new anchor with old resume = (%d, %t), want (%d, false)", base, reset, at085950)
 	}
-	if base, reset := streamkey.ScheduleBase(rule, day20, opt.Some(at085950), stFuture, at085950); !reset || base != at085950 {
-		t.Fatalf("new resume with old anchor = (%d, %t), want (%d, true)", base, reset, at085950)
+	if base, reset := streamkey.ScheduleBase(rule, day20, opt.Some(at085950), stFuture, at085950); reset || base != at085950 {
+		t.Fatalf("new resume with old anchor = (%d, %t), want (%d, false)", base, reset, at085950)
+	}
+	if base := streamkey.StoredScheduleBase(at085950, opt.Some(at085950+1), stFuture); base != at085950+1 {
+		t.Fatalf("both changed with future LastScheduled = %d, want %d", base, at085950+1)
+	}
+	// ReconcileReset keeps reset active while any raw component exceeds base
+	// and updates replaced fields for changed components at or below base.
+	stKeep := stFuture
+	stKeep.ReconcileReset(at085950, opt.Some(day20+1), at0900)
+	if !stKeep.HasResetBase || stKeep.ReplacedAnchorMicros != at085950 || !stKeep.HasReplacedResume || stKeep.ReplacedResumeMicros != day20+1 {
+		t.Fatalf("ReconcileReset(keep) = %+v, want reset kept with updated anchor %d and old resume %d", stKeep, at085950, day20+1)
+	}
+	// ReconcileReset does not drop ResetBaseMicros when raw base is below it.
+	stFloor := streamkey.ScheduleState{}
+	stFloor.SetReset(at085950, day20, opt.Some(day20+1))
+	stFloor.ReconcileReset(at0840, opt.Some(at0840), at085950)
+	if !stFloor.HasResetBase {
+		t.Fatalf("ReconcileReset dropped ResetBaseMicros floor: %+v", stFloor)
+	}
+	// ReconcileReset clears reset once all raw components are at or below base
+	// and at least one reaches base.
+	stClear := streamkey.ScheduleState{HasLastScheduled: true, LastScheduledMicros: at0900}
+	stClear.SetReset(at0840, day20, opt.Some(day20+1))
+	stClear.ReconcileReset(at085950, opt.Some(at085950), at0900)
+	if stClear.HasResetBase {
+		t.Fatalf("ReconcileReset did not clear superseded reset: %+v", stClear)
 	}
 }
 

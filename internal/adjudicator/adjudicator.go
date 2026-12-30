@@ -435,6 +435,34 @@
 // records or empty hours exhaust the budget first, PartialFrom is preserved
 // there so partial-hour progress survives interleaving empty hours, and the
 // sweep clears OutboxSweepNext once no partial-hour work remains.
+//
+// # Clock errors
+//
+// The LeaderClock returns the machine clock W as the date and a monotonic
+// stamp that grows across commits, restarts, and backward jumps of W. The
+// stamp orders entries, events, UUIDv7 values, and outbox hours; the date W
+// supplies NOW(), event times, TTL and schedule deadlines, and ages. When W
+// is wrong or steps back, the following limits apply:
+//
+//   - While W is ahead, waiting events become due early, and each schedule
+//     ticks at once for its latest planned time and then at each planned time
+//     of the wrong clock. Nothing takes those ticks back.
+//   - Values written while W is wrong keep their date. A delay written while
+//     W is ahead ends late, and a delay written while W is behind ends early.
+//   - While W is behind, an event that waited since before the step comes
+//     later by the length of the step.
+//   - After a step back, commit dates go back by its length. Dates of
+//     neighbouring commits can swap, also after a small step, and planned
+//     times in between come again. Event order is in _seq.
+//   - After a step back, a token whose expiry had passed can work again.
+//   - Records of EMIT ASYNC INTO stay longer by the length of the error,
+//     because their hours follow the stamp. They cost only space.
+//   - An event written while W was ahead holds back max_age expiry of later
+//     events of the same tenant (space only).
+//   - A full Stream with DROP_OLDEST picks the oldest event of the shard by
+//     the dates of the first events of the tenants. After a clock error, it
+//     can remove right events of one tenant before events of another tenant
+//     from the wrong time.
 package adjudicator
 
 import (
@@ -1217,7 +1245,7 @@ func (a *Adjudicator) fill(mutations []logentry.Mutation, marks []commitrequest.
 		case commitrequest.HighestObjectID:
 			v = a.ids.last()
 		case commitrequest.LeaderTime:
-			// The leader time does not go back, and starts after the epoch.
+			// The commit date follows the machine clock and starts after the epoch.
 			out = append(out, logentry.TablePut{Key: m.Key, Value: m.FillLeaderTime(now, opt.None[[]byte]())})
 			continue
 		case commitrequest.MarkCommitPos:

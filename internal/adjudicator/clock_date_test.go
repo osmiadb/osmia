@@ -177,16 +177,133 @@ func TestScheduleResetAfterClockJumpAndStrictNoDoubleFire(t *testing.T) {
 		e.setNow(atDay(0, 9, 0, 0))
 		e.fire(t, s)
 		ackAll(t, e, s)
-		// Step back 200ms then advance 30s, then step back 10s.
-		e.setNow(atDay(0, 9, 0, 0).Add(-200 * time.Millisecond))
+		// Step back 10s to 08:59:50, fire, then advance 30s to 09:00:20.
+		e.setNow(atDay(0, 9, 0, 0).Add(-10 * time.Second))
 		e.fire(t, s)
-		e.setNow(atDay(0, 9, 0, 0).Add(29800 * time.Millisecond))
-		e.fire(t, s)
-		e.setNow(atDay(0, 9, 0, 0).Add(19800 * time.Millisecond))
+		e.setNow(atDay(0, 9, 0, 0).Add(20 * time.Second))
 		e.fire(t, s)
 		if ticks := e.ticksOf(t, s); len(ticks) != 1 || ids.EpochMicros(ticks[0].ScheduledAt) != ids.EpochMicrosOf(atDay(0, 9, 0, 0)) {
-			t.Fatalf("ticks after small backward steps = %+v, want single tick at 09:00:00", ticks)
+			t.Fatalf("ticks after small backward step = %+v, want single tick at 09:00:00", ticks)
 		}
+	})
+
+	t.Run("ticked_ahead_reset_then_resume_background", func(t *testing.T) {
+		s := daily(t, 15, "0 9 * * *", atDay(20, 8, 10, 0))
+		e, _ := scheduleEnv(t, s)
+		e.setNow(atDay(20, 9, 0, 0))
+		e.fire(t, s)
+		ackAll(t, e, s)
+		e.setNow(atDay(0, 8, 40, 0))
+		e.fire(t, s)
+		e.set.scheduleResumeMicros = opt.Some(ids.EpochMicrosOf(atDay(0, 8, 50, 0)))
+		e.setNow(atDay(0, 9, 0, 0))
+		e.fire(t, s)
+		ticks := e.ticksOf(t, s)
+		if len(ticks) != 2 || ids.EpochMicros(ticks[1].ScheduledAt) != ids.EpochMicrosOf(atDay(0, 9, 0, 0)) {
+			t.Fatalf("ticks = %+v, want day+20 09:00 and day0 09:00", ticks)
+		}
+	})
+
+	t.Run("created_ahead_reset_then_resume_background", func(t *testing.T) {
+		s := daily(t, 16, "0 9 * * *", atDay(20, 8, 20, 0))
+		e, _ := scheduleEnv(t, s)
+		e.setNow(atDay(0, 8, 40, 0))
+		e.fire(t, s)
+		e.set.scheduleResumeMicros = opt.Some(ids.EpochMicrosOf(atDay(0, 8, 50, 0)))
+		e.setNow(atDay(0, 9, 0, 0))
+		e.fire(t, s)
+		ticks := e.ticksOf(t, s)
+		if len(ticks) != 1 || ids.EpochMicros(ticks[0].ScheduledAt) != ids.EpochMicrosOf(atDay(0, 9, 0, 0)) {
+			t.Fatalf("ticks = %+v, want single tick at day0 09:00", ticks)
+		}
+	})
+
+	t.Run("resume_background_ahead_reset_then_alter_schedule", func(t *testing.T) {
+		s := daily(t, 17, "0 9 * * *", atDay(0, 8, 10, 0))
+		e, _ := scheduleEnv(t, s)
+		e.set.scheduleResumeMicros = opt.Some(ids.EpochMicrosOf(atDay(20, 8, 25, 0)))
+		e.setNow(atDay(0, 8, 40, 0))
+		e.fire(t, s)
+		altRule, err := cron.Parse("0 9 * * *", "UTC")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.Firing = ScheduleFiring{Cron: altRule, AnchorMicros: ids.EpochMicrosOf(atDay(0, 8, 50, 0))}
+		nextSet := newTestSet().add(s)
+		nextSet.scheduleResumeMicros = e.set.scheduleResumeMicros
+		e.changeCatalog(t, nextSet)
+		e.setNow(atDay(0, 9, 0, 0))
+		e.fire(t, s)
+		ticks := e.ticksOf(t, s)
+		if len(ticks) != 1 || ids.EpochMicros(ticks[0].ScheduledAt) != ids.EpochMicrosOf(atDay(0, 9, 0, 0)) {
+			t.Fatalf("ticks = %+v, want single tick at day0 09:00", ticks)
+		}
+		if st := e.firingOf(t, s); !st.HasResetBase || !st.HasReplacedResume || st.ReplacedResumeMicros != ids.EpochMicrosOf(atDay(20, 8, 25, 0)) {
+			t.Fatalf("reset state = %+v, want future resume kept suppressed", st)
+		}
+	})
+
+	t.Run("ticked_ahead_reset_then_alter_schedule", func(t *testing.T) {
+		s := daily(t, 18, "0 9 * * *", atDay(20, 8, 10, 0))
+		e, _ := scheduleEnv(t, s)
+		e.setNow(atDay(20, 9, 0, 0))
+		e.fire(t, s)
+		ackAll(t, e, s)
+		e.setNow(atDay(0, 8, 40, 0))
+		e.fire(t, s)
+		altRule, err := cron.Parse("0 9 * * *", "UTC")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.Firing = ScheduleFiring{Cron: altRule, AnchorMicros: ids.EpochMicrosOf(atDay(0, 8, 50, 0))}
+		nextSet := newTestSet().add(s)
+		nextSet.scheduleResumeMicros = e.set.scheduleResumeMicros
+		e.changeCatalog(t, nextSet)
+		e.setNow(atDay(0, 9, 0, 0))
+		e.fire(t, s)
+		ticks := e.ticksOf(t, s)
+		if len(ticks) != 2 || ids.EpochMicros(ticks[1].ScheduledAt) != ids.EpochMicrosOf(atDay(0, 9, 0, 0)) {
+			t.Fatalf("ticks = %+v, want day+20 09:00 and day0 09:00", ticks)
+		}
+		if st := e.firingOf(t, s); st.HasResetBase {
+			t.Fatalf("reset state = %+v, want reset cleared once all raw components <= day0 09:00", st)
+		}
+	})
+
+	t.Run("liquidate_after_reset_clears_blocked_and_counts_missed", func(t *testing.T) {
+		s := daily(t, 19, "0 9 * * *", atDay(20, 8, 10, 0))
+		s.Limits.MaxSize = opt.Some[uint64](0)
+		e, _ := scheduleEnv(t, s)
+		e.setNow(atDay(0, 8, 40, 0))
+		e.fire(t, s)
+		e.setNow(atDay(0, 9, 0, 0))
+		e.fire(t, s)
+		if st := e.firingOf(t, s); st.BlockedReason != streamkey.BlockedBufferFull {
+			t.Fatalf("state before liquidate = %+v, want BLOCKED_BUFFER_FULL", st)
+		}
+		e.setNow(atDay(0, 9, 30, 0))
+		e.liquidate(t, s, "0 9 * * *", atDay(0, 9, 30, 0).UnixMicro())
+		st := e.firingOf(t, s)
+		wantFiring(t, st, atDay(0, 9, 0, 0).UnixMicro(), 1, 0, streamkey.SkipMissed, streamkey.BlockedNone)
+	})
+
+	t.Run("liquidate_after_reset_with_old_resume_above_anchor", func(t *testing.T) {
+		s := daily(t, 20, "0 9 * * *", atDay(0, 8, 10, 0))
+		e, _ := scheduleEnv(t, s)
+		// Old right-clock RESUME BACKGROUND later than anchor, then +20d jump,
+		// correction, and reset.
+		e.set.scheduleResumeMicros = opt.Some(ids.EpochMicrosOf(atDay(0, 8, 30, 0)))
+		e.setNow(atDay(20, 9, 0, 0))
+		e.fire(t, s)
+		ackAll(t, e, s)
+		e.setNow(atDay(0, 8, 40, 0))
+		e.fire(t, s)
+		e.setNow(atDay(0, 9, 30, 0))
+		e.liquidate(t, s, "0 9 * * *", atDay(0, 9, 30, 0).UnixMicro())
+		st := e.firingOf(t, s)
+		// The wrong-time firing at day+20 09:00 skipped 20 daily ticks (days
+		// 0..19); liquidation after the reset counts day0 09:00 as 1 more.
+		wantFiring(t, st, atDay(0, 9, 0, 0).UnixMicro(), 21, 0, streamkey.SkipMissed, streamkey.BlockedNone)
 	})
 }
 

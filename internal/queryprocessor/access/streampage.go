@@ -20,11 +20,13 @@ import (
 
 // A paginated read of the events of one tenant in the order of seq reads
 // the index by sequence number from the boundary of its page token. Within
-// one tenant, the commit gives a later event a later sequence number and an
-// emitted_at that is not earlier: the leader time does not go back. So the
-// events whose emitted_at is in a range are the events whose seq is in a
-// range, and the read finds the ends of that range of seq with one key of
-// the index by emitted_at for each bound.
+// one tenant, the commit gives a later event a later sequence number and a
+// stamp that is not earlier: the stamp does not go back, while the date
+// _emitted_at may go back when the machine clock steps back. So the read
+// narrows the range of seq with the monotonic stamps and the tenant's
+// maximum async emit delay, skips events whose _emitted_at falls outside
+// the time bounds, and records the corresponding read ranges on the index by
+// emitted_at.
 //
 // A paginated read of the scheduled events of one tenant in the order of
 // visible_at reads the index of the scheduled events by visible_at, whose

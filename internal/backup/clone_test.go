@@ -2406,3 +2406,59 @@ func (r *syncFaultRoot) SyncDir(name string) error {
 	}
 	return r.Root.SyncDir(name)
 }
+
+func TestCloneRemoteBackgroundPausedAtUsesWallClock(t *testing.T) {
+	day0 := time.Date(2026, time.December, 1, 8, 50, 0, 0, time.UTC)
+	day20 := day0.Add(20 * 24 * time.Hour)
+	streamClk := clock.NewVirtual(fixupFixedClock{now: day20})
+	stream := captureValidCloneStream(t, streamClk)
+
+	cloneClk := clock.NewVirtual(fixupFixedClock{now: day0})
+	mem := vfs.NewMem()
+	res, err := CloneRemote(t.Context(), CloneRemoteOptions{
+		FS:      mem,
+		DataDir: "/cloned",
+		Clock:   cloneClk,
+		Stream: func(_ context.Context, onResp func(*osmiav1.CloneResponse) error) error {
+			for _, r := range stream {
+				if err := onResp(r); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("CloneRemote: %v", err)
+	}
+	if !res.CutTime.Equal(day20.Add(2 * time.Second)) {
+		t.Fatalf("res.CutTime = %s, want %s", res.CutTime, day20.Add(2*time.Second))
+	}
+	ex := background.New(background.Options{Clock: cloneClk, Stepped: true})
+	defer func() { _ = ex.Close() }()
+	m, err := statemachine.Open(mem, "/cloned/shards/meta", statemachine.Options{
+		CatalogOnly: true,
+		Tables:      kv.Options{Clock: cloneClk, Executor: ex},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = m.Close() }()
+	v, err := m.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = v.Close() }()
+	raw, ok, gerr := v.Get(keyspace.ControlStateKey())
+	if gerr != nil || !ok {
+		t.Fatalf("read control_state: ok=%t err=%v", ok, gerr)
+	}
+	ctrl, err := catalog.DecodeControlState(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := opt.Some(ids.EpochMicrosOf(day0))
+	if !ctrl.BackgroundPaused || ctrl.BackgroundPausedAtMicros != want {
+		t.Fatalf("control_state = %+v, want BackgroundPaused=true BackgroundPausedAtMicros=%v", ctrl, want)
+	}
+}

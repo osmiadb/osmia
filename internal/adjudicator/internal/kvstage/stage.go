@@ -52,10 +52,18 @@ func (c *Cache) Bytes() int64 {
 // MaxBytes returns the memory budget of the cache.
 func (c *Cache) MaxBytes() int64 { return c.maxBytes }
 
-// Floor returns the cache floor for regular or loose windows.
-func (c *Cache) Floor(loose bool) logentry.LSN {
+// Floor returns the strict cache floor.
+func (c *Cache) Floor() logentry.LSN {
 	c.mu.Lock()
-	floor := c.cache.Floor(loose)
+	floor := c.cache.Floor()
+	c.mu.Unlock()
+	return floor
+}
+
+// LooseFloor returns the cache floor for a loose window over span.
+func (c *Cache) LooseFloor(span keyspace.Span) logentry.LSN {
+	c.mu.Lock()
+	floor := c.cache.LooseFloor(span)
 	c.mu.Unlock()
 	return floor
 }
@@ -135,6 +143,24 @@ type want struct {
 	// next computes the exclusive start key after the group containing key.
 	// It must be a pure function whose result depends only on key.
 	next func(key []byte) ([]byte, bool)
+}
+
+func (w want) span() keyspace.Span {
+	return keyspace.Span{Start: w.key, End: w.end}
+}
+
+func wantFloor(c *kvcache.Cache, w want) logentry.LSN {
+	if w.loose {
+		return c.LooseFloor(w.span())
+	}
+	return c.Floor()
+}
+
+func wantFresh(c *kvcache.Cache, w want, at logentry.LSN) bool {
+	if w.loose {
+		return c.FreshLoose(w.id, w.span(), at)
+	}
+	return c.Fresh(w.id, at)
 }
 
 // loaded is a key or a range that Preload read from the state at the LSN at:
@@ -249,10 +275,10 @@ func (c *Cache) Preload(ctx context.Context, loads *Loads, read commitrequest.Re
 				c.cache.Touch(it)
 				continue
 			}
-			if l, ok := loads.loaded[w.id]; ok && l.holds(w) && c.cache.Fresh(w.id, l.at, w.loose) {
+			if l, ok := loads.loaded[w.id]; ok && l.holds(w) && wantFresh(c.cache, w, l.at) {
 				continue
 			}
-			from = max(from, c.cache.Floor(w.loose))
+			from = max(from, wantFloor(c.cache, w))
 			if it != nil {
 				from = max(from, it.LSN())
 			}
@@ -269,7 +295,7 @@ func (c *Cache) Preload(ctx context.Context, loads *Loads, read commitrequest.Re
 		pending = pending[:0]
 		c.mu.Lock()
 		for i, w := range need {
-			if !c.cache.Fresh(w.id, at, w.loose) {
+			if !wantFresh(c.cache, w, at) {
 				// An entry changed the key or the range after the state
 				// that the read saw.
 				pending = append(pending, w)
@@ -410,7 +436,7 @@ func (k *Stage) Point(key []byte) Step[opt.Val[[]byte]] {
 		return Ready(v)
 	}
 	l, found := k.loads.loaded[id]
-	fresh := found && k.cache.cache.Fresh(id, l.at, false)
+	fresh := found && k.cache.cache.Fresh(id, l.at)
 	k.cache.mu.Unlock()
 	if fresh {
 		return Ready(l.value)
@@ -450,7 +476,11 @@ func (k *Stage) Load(w *kvcache.Window) Step[struct{}] {
 		return Ready(struct{}{})
 	}
 	l, found := k.loads.loaded[w.ID()]
-	usable := found && (l.complete || len(l.entries) >= n) && k.cache.cache.Fresh(w.ID(), l.at, k.loads.IsLoose(w.ID()))
+	usable := false
+	if found && (l.complete || len(l.entries) >= n) {
+		sp := w.Span()
+		usable = wantFresh(k.cache.cache, want{id: w.ID(), key: sp.Start, end: sp.End, loose: k.loads.IsLoose(w.ID())}, l.at)
+	}
 	k.cache.mu.Unlock()
 	if usable {
 		w.Load(l.entries, l.complete)
@@ -677,7 +707,7 @@ func (v OverlayView) SkipOverlay(span keyspace.Span, limit int, rule SkipRule) S
 	)
 	if it := k.cache.cache.Get(id); it != nil && it.Holds(limit) {
 		raw, complete, usable = it.Entries(), it.Complete(), true
-	} else if l, found := k.loads.loaded[id]; found && (l.complete || len(l.entries) >= limit) && k.cache.cache.Fresh(id, l.at, true) {
+	} else if l, found := k.loads.loaded[id]; found && (l.complete || len(l.entries) >= limit) && k.cache.cache.FreshLoose(id, span, l.at) {
 		raw, complete, usable = l.entries, l.complete, true
 	}
 	k.cache.mu.Unlock()

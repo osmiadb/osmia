@@ -435,6 +435,39 @@
 // records or empty hours exhaust the budget first, PartialFrom is preserved
 // there so partial-hour progress survives interleaving empty hours, and the
 // sweep clears OutboxSweepNext once no partial-hour work remains.
+//
+// # Clock errors
+//
+// The LeaderClock returns the machine clock W as the date and a monotonic
+// stamp that grows across commits, restarts, and backward jumps of W. The
+// stamp orders entries, events, UUIDv7 values, and outbox hours; the date W
+// supplies NOW(), event times, TTL and schedule deadlines, and ages. When W
+// is wrong or steps back, the following limits apply:
+//
+//   - While W is ahead, waiting events become due early, and each schedule
+//     ticks at once for its latest planned time and then at each planned time
+//     of the wrong clock. Nothing takes those ticks back.
+//   - Values written while W is wrong keep their date. A delay written while
+//     W is ahead ends late, and a delay written while W is behind ends early.
+//   - While W is behind, an event that waited since before the step comes
+//     later by the length of the step.
+//   - The time inside a UUIDv7 follows the stamp, so after a clock that ran
+//     ahead it stays ahead until W passes it.
+//   - A node with a wrong clock gives wrong dates while it leads, while the
+//     order stays right.
+//   - A clock before 1970 or after 2262 can stop the server.
+//   - After a step back, commit dates go back by its length. Dates of
+//     neighbouring commits can swap, also after a small step, and planned
+//     times in between come again. Event order is in _seq.
+//   - After a step back, a token whose expiry had passed can work again.
+//   - Records of EMIT ASYNC INTO stay longer by the length of the error,
+//     because their hours follow the stamp. They cost only space.
+//   - An event written while W was ahead holds back max_age expiry of later
+//     events of the same tenant (space only).
+//   - A full Stream with DROP_OLDEST picks the oldest event of the shard by
+//     the dates of the first events of the tenants. After a clock error, it
+//     can remove right events of one tenant before events of another tenant
+//     from the wrong time.
 package adjudicator
 
 import (
@@ -598,6 +631,7 @@ func Start(c Config) *Adjudicator {
 			closed:    c.Closed,
 			notLeader: c.NotLeader,
 			appended:  c.Floor,
+			receiver:  newReceiverStamps(c.LeaderTime),
 		},
 		entryLost:       c.EntryLost,
 		clock:           lc,
@@ -650,12 +684,16 @@ func Start(c Config) *Adjudicator {
 	return a
 }
 
-// LeaderTime returns the leader time now. It does not go back: the leader
-// time of an entry that the Adjudicator appends later is at it or after it.
-func (a *Adjudicator) LeaderTime() time.Time { return a.clock.Now() }
+// Stamp returns the current stamp without taking one for an entry, moving last
+// up to W.
+func (a *Adjudicator) Stamp() ids.Stamp { return a.clock.StampNow() }
 
-// NewV7 returns a UUID of version 7 on the leader time. It is greater than
-// every UUID that NewV7 returned before, and every UUID that a committed
+// LeaderTime returns the current date W in whole microseconds, moving last
+// stamp up to W without taking a stamp.
+func (a *Adjudicator) LeaderTime() time.Time { return a.clock.Now().Time() }
+
+// NewV7 returns a UUID of version 7 on the stamp. It is greater than every
+// UUID that NewV7 returned before, and every UUID that a committed
 // transaction of an earlier term wrote.
 func (a *Adjudicator) NewV7() uuid.UUID { return a.clock.NewV7() }
 
@@ -1008,15 +1046,20 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		return commitrequest.Answer{}, false, err
 	}
 	// Read DeletableUpTo before sampling leader time and clamp so age-based
-	// deletions never pass entry.LeaderTime even if the wall clock steps ahead.
+	// deletions never pass the entry date even if the wall clock steps ahead.
 	deletable := a.deletableUpTo()
-	now := a.clock.NowAtLeast(req.MinCommitTime)
 	mono := a.clock.MonoNow()
-	deletable = min(deletable, ids.EpochMicrosOf(now.Truncate(time.Microsecond)))
 	if pre.streams != nil {
 		pre.streams.catalog = a.catalog
 	}
-	if outcomes, held, retry, err := a.streams.heldDelivery(req.StreamOps, pre.streams, now, mono); err != nil || retry {
+	var heldDate ids.EpochMicros
+	if slices.ContainsFunc(req.StreamOps, func(op commitrequest.StreamOp) bool {
+		_, ok := op.(commitrequest.OutboxDeliver)
+		return ok
+	}) {
+		heldDate = a.clock.peekDate()
+	}
+	if outcomes, held, retry, err := a.streams.heldDelivery(req.StreamOps, pre.streams, heldDate, mono); err != nil || retry {
 		return commitrequest.Answer{}, retry, err
 	} else if held {
 		return commitrequest.Answer{Kind: commitrequest.Committed, OutboxDeliver: outcomes, CommitPos: opt.None[commitrequest.CommitPos]()}, false, nil
@@ -1025,8 +1068,20 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if err != nil {
 		return commitrequest.Answer{}, false, err
 	}
-	if retry, err = a.promoteDue(ctx, pre, now, mono, deletable, !alone, policy); err != nil || retry {
-		return commitrequest.Answer{}, retry, err
+	var (
+		stamp        ids.Stamp
+		date         ids.EpochMicros
+		hasStamp     bool
+		promotedUpTo opt.Val[ids.EpochMicros]
+	)
+	if pre.streams != nil && len(pre.streams.streams) > 0 {
+		stamp, date = a.clock.Next(req.MinCommitTime)
+		hasStamp = true
+		deletable = min(deletable, date)
+		stamp, date, promotedUpTo, retry, err = a.promoteDue(ctx, pre, stamp, date, mono, deletable, !alone, policy)
+		if err != nil || retry {
+			return commitrequest.Answer{}, retry, err
+		}
 	}
 	if !alone {
 		if ans, ok := a.conflict(req); ok {
@@ -1041,7 +1096,11 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if logentry.LSN(req.BaseCatalogVersion) < a.catalog || (changesCatalog && hasTarget && logentry.LSN(target) <= a.catalog) {
 		return commitrequest.Answer{Kind: commitrequest.BuildAgain, Catalog: a.CatalogLSN()}, false, nil
 	}
-	if retry, err := a.detachDropped(ctx, req, pre, now, mono, !alone, policy); err != nil || retry {
+	if !hasStamp {
+		stamp, date = a.clock.Next(req.MinCommitTime)
+	}
+	stamp, date, retry, err = a.detachDropped(ctx, req, pre, stamp, date, mono, !alone, policy)
+	if err != nil || retry {
 		return commitrequest.Answer{}, retry, err
 	}
 	updates, sharedChunks, missing, err := a.bitmaps.prepare(req.BitmapEdits, req.Mutations, pre.chunks)
@@ -1052,7 +1111,21 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if err := a.shared.check(sharedDelta); err != nil {
 		return commitrequest.Answer{}, false, err
 	}
-	run, err := a.streams.prepare(req.StreamOps, pre.streams, now, mono, deletable, fenceStep{tenant: req.Tenant, out: fence}, outboxStep{next: a.appender.appended + 1, sender: req.Tenant})
+	if ceiling, hasCeiling := promotedUpTo.Get(); hasCeiling && date > ceiling {
+		due, ok, err := a.streams.hasDueScheduled(pre.streams, stamp, date, mono)
+		if err != nil {
+			return commitrequest.Answer{}, false, err
+		}
+		if !ok || due {
+			return commitrequest.Answer{}, true, nil
+		}
+	}
+	if defectOn(defectSkipsHLCAdvance) {
+		stamp = unadvancedReceiverStamp(req.StreamOps, a.appender.receiver.last(), stamp)
+	}
+	now := date.Time()
+	deletable = min(deletable, date)
+	run, err := a.streams.prepare(req.StreamOps, pre.streams, stamp, date, mono, deletable, fenceStep{tenant: req.Tenant, out: fence}, outboxStep{next: a.appender.appended + 1, sender: req.Tenant})
 	if errors.Is(err, errConsumerDropping) {
 		return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: commitrequest.Conflict, LSN: a.appender.appended, Read: -1}, false, nil
 	}
@@ -1062,6 +1135,11 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	deleted, retryCounters := a.counters.prepareDeleted(req.Marks, req.Mutations, pre.counters, a.readChunk != nil)
 	if retryCounters {
 		return commitrequest.Answer{}, true, nil
+	}
+	if len(run.mutations()) == 0 && !fence.Writes() && transitionOnly(req) {
+		a.streams.applyConsumers(run)
+		return commitrequest.Answer{Kind: commitrequest.Committed, LSN: pre.promoted.LSN(), Ticket: pre.promoted, CommitPos: opt.None[commitrequest.CommitPos](), More: run.more(), NextDue: run.nextDue(), TickLeft: run.tickGone(),
+			OutboxDeliver: run.outboxDeliver(), OutboxDiscarded: run.outboxDiscarded(), OutboxSweepNext: run.outboxSweepNext()}, false, nil
 	}
 	var token [32]byte
 	if req.FencePrecondition != nil {
@@ -1084,11 +1162,6 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		mutations = append(slices.Clip(mutations), fenceMutation)
 	}
 	streams := run.mutations()
-	if len(streams) == 0 && !fenceWrites && transitionOnly(req) {
-		a.streams.applyConsumers(run)
-		return commitrequest.Answer{Kind: commitrequest.Committed, LSN: pre.promoted.LSN(), Ticket: pre.promoted, CommitPos: opt.None[commitrequest.CommitPos](), More: run.more(), NextDue: run.nextDue(), TickLeft: run.tickGone(),
-			OutboxDeliver: run.outboxDeliver(), OutboxDiscarded: run.outboxDiscarded(), OutboxSweepNext: run.outboxSweepNext()}, false, nil
-	}
 	if len(updates) > 0 || len(streams) > 0 {
 		out := make([]logentry.Mutation, 0, len(mutations)+len(updates)+len(streams))
 		out = append(out, mutations...)
@@ -1109,7 +1182,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		}
 		mutations = append(mutations, more...)
 	}
-	ticket, err := a.appender.appendEntry(ctx, now, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, req.TTLOrigin, policy, mutations)
+	ticket, err := a.appender.appendEntry(ctx, stamp, date, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, req.TTLOrigin, policy, mutations)
 	if err != nil {
 		return commitrequest.Answer{}, false, err
 	}
@@ -1147,7 +1220,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 			a.catalog = logentry.LSN(target)
 		}
 	}
-	return commitrequest.Answer{Kind: commitrequest.Committed, LSN: lsn, Ticket: ticket, CommitTime: now, CommitPos: opt.Some(pos), Emits: run.emits(), Deliveries: run.deliveries(), More: run.more(), NextDue: run.nextDue(), TickLeft: run.tickGone(),
+	return commitrequest.Answer{Kind: commitrequest.Committed, LSN: lsn, Ticket: ticket, CommitTime: now, CommitStamp: stamp, CommitPos: opt.Some(pos), Emits: run.emits(), Deliveries: run.deliveries(), More: run.more(), NextDue: run.nextDue(), TickLeft: run.tickGone(),
 		OutboxDeliver: run.outboxDeliver(), OutboxDiscarded: run.outboxDiscarded(), OutboxSweepNext: run.outboxSweepNext()}, false, nil
 }
 
@@ -1181,7 +1254,7 @@ func (a *Adjudicator) fill(mutations []logentry.Mutation, marks []commitrequest.
 		case commitrequest.HighestObjectID:
 			v = a.ids.last()
 		case commitrequest.LeaderTime:
-			// The leader time does not go back, and starts after the epoch.
+			// The commit date follows the machine clock and starts after the epoch.
 			out = append(out, logentry.TablePut{Key: m.Key, Value: m.FillLeaderTime(now, opt.None[[]byte]())})
 			continue
 		case commitrequest.MarkCommitPos:

@@ -24,7 +24,9 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/colpart"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 	"github.com/osmiadb/osmia/internal/testkit/vfstest"
@@ -344,7 +346,7 @@ func TestBeginHoldReturnsFlushBusyBehindInFlightFreeze(t *testing.T) {
 		applyPut := func(lsn logentry.LSN, sec int, k, v string) {
 			t.Helper()
 			data, err := logentry.EncodeEntry(logentry.Entry{
-				LeaderTime: time.Unix(1_700_000_000+int64(sec), 0),
+				LeaderTime: ids.StampOf(time.Unix(1_700_000_000+int64(sec), 0)),
 				Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte(k), Value: []byte(v)}},
 			})
 			if err != nil {
@@ -454,8 +456,8 @@ func TestBeginHoldReturnsFlushBusyBehindInFlightFreeze(t *testing.T) {
 		if err != nil {
 			t.Fatalf("PendingHold.Wait: %v", err)
 		}
-		if held.LSN() != 6 || !held.LeaderTime().Equal(time.Unix(1_700_000_006, 0)) {
-			t.Fatalf("held = (LSN:%d, time:%s), want (6, +6s)", held.LSN(), held.LeaderTime())
+		if held.LSN() != 6 || held.LeaderTime() != opt.Some(ids.StampOf(time.Unix(1_700_000_006, 0))) {
+			t.Fatalf("held = (LSN:%d, stamp:%v), want (6, +6s)", held.LSN(), held.LeaderTime())
 		}
 		snap, err := held.Materialize()
 		if err != nil {
@@ -518,7 +520,7 @@ func TestBeginHoldAndApplyDoNotBlockOnStreamCompaction(t *testing.T) {
 		applyEntry := func(lsn logentry.LSN, sec int, mut logentry.Mutation) {
 			t.Helper()
 			data, err := logentry.EncodeEntry(logentry.Entry{
-				LeaderTime: time.Unix(1_700_000_000+int64(sec), 0),
+				LeaderTime: ids.StampOf(time.Unix(1_700_000_000+int64(sec), 0)),
 				Mutations:  []logentry.Mutation{mut},
 			})
 			if err != nil {
@@ -596,7 +598,7 @@ func TestPendingHoldAndMaterializeEndCleanlyOnInstall(t *testing.T) {
 		t.Cleanup(func() { _ = m.Close() })
 		for i := logentry.LSN(1); i <= 4; i++ {
 			data, err := logentry.EncodeEntry(logentry.Entry{
-				LeaderTime: time.Unix(1_700_000_000+int64(i), 0),
+				LeaderTime: ids.StampOf(time.Unix(1_700_000_000+int64(i), 0)),
 				Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte("k"), Value: []byte("v")}},
 			})
 			if err != nil {
@@ -662,7 +664,7 @@ func TestPendingHoldAndMaterializeEndCleanlyOnInstall(t *testing.T) {
 		}
 
 		data, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime: time.Unix(1_700_000_001, 0),
+			LeaderTime: ids.StampOf(time.Unix(1_700_000_001, 0)),
 			Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte("a"), Value: []byte("1")}},
 		})
 		if err != nil {
@@ -718,7 +720,7 @@ func TestPendingHoldAndMaterializeEndCleanlyOnInstall(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = dst.Close() })
 		data, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime: time.Unix(1_700_000_001, 0),
+			LeaderTime: ids.StampOf(time.Unix(1_700_000_001, 0)),
 			Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte("a"), Value: []byte("1")}},
 		})
 		if err != nil {
@@ -756,7 +758,7 @@ func TestHeldSnapshotCloseAndMaterializeAfterMachineClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	data, err := logentry.EncodeEntry(logentry.Entry{
-		LeaderTime: time.Unix(1_700_000_001, 0),
+		LeaderTime: ids.StampOf(time.Unix(1_700_000_001, 0)),
 		Mutations: []logentry.Mutation{
 			logentry.TablePut{Key: []byte("a"), Value: []byte("1")},
 			logentry.StreamAppend{Stream: 1, Position: 0, Events: [][]byte{[]byte("ev0")}},
@@ -835,7 +837,7 @@ func TestMachineCloseDuringPendingHoldWait(t *testing.T) {
 			t.Fatal(err)
 		}
 		data, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime: time.Unix(1_700_000_001, 0),
+			LeaderTime: ids.StampOf(time.Unix(1_700_000_001, 0)),
 			Mutations: []logentry.Mutation{
 				logentry.TablePut{Key: []byte("a"), Value: []byte("1")},
 				logentry.StreamAppend{Stream: 1, Position: 0, Events: [][]byte{[]byte("ev0")}},
@@ -946,7 +948,7 @@ func TestHeldSnapshotOpenBoundsAndPathValidation(t *testing.T) {
 			pos = 2
 		}
 		data, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime: time.Unix(1_700_000_000+int64(lsn), 0),
+			LeaderTime: ids.StampOf(time.Unix(1_700_000_000+int64(lsn), 0)),
 			Mutations:  []logentry.Mutation{logentry.StreamAppend{Stream: 1, Position: pos, Events: raw}},
 		})
 		if err != nil {
@@ -1084,7 +1086,7 @@ func TestPendingHoldWaitKVFlushFailure(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = m.Close() })
 		data, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime: time.Unix(1_700_000_001, 0),
+			LeaderTime: ids.StampOf(time.Unix(1_700_000_001, 0)),
 			Mutations: []logentry.Mutation{
 				logentry.TablePut{Key: []byte("a"), Value: []byte("1")},
 				logentry.StreamAppend{Stream: 1, Position: 0, Events: [][]byte{[]byte("ev0")}},

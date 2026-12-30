@@ -302,8 +302,8 @@ func (f *consumerFencer) undeliver(c *runConsumer, t *runCTenant, b consumerkey.
 	f.core.kv.PutConflict(pkey, value, false)
 	t.pending(b).Insert(pkey, value)
 	f.core.noteInserted(c, t, pkey)
-	if n.PendingCount == 0 || rec.Place.QueuedAt < n.OldestPendingAt {
-		n.OldestPendingAt = rec.Place.QueuedAt
+	if n.PendingCount == 0 || rec.Place.Stamp < n.OldestPendingStamp || (rec.Place.Stamp == n.OldestPendingStamp && rec.Place.QueuedAt < n.OldestPendingAt) {
+		n.OldestPendingStamp, n.OldestPendingAt = rec.Place.Stamp, rec.Place.QueuedAt
 	}
 	n.PendingCount++
 	return kvstage.Ready(struct{}{})

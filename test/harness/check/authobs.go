@@ -160,7 +160,7 @@ func buildAuthObsState(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIn
 		}
 		snaps = append(snaps, authObsSnapshot{
 			lsn:            cm.LSN,
-			at:             e.LeaderTime,
+			at:             e.EntryDate().Time(),
 			snap:           snap,
 			tokens:         tokens,
 			issuers:        snap.Issuers(),

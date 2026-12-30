@@ -55,7 +55,7 @@ func TestTheStateOfAStopHasTheCommitsAfterItsCheckpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tail, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: e.LeaderTime, Mutations: []logentry.Mutation{logentry.TableDelete{Key: []byte("\x05\x00k")}}})
+	tail, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: e.LeaderTime.Next(), Mutations: []logentry.Mutation{logentry.TableDelete{Key: []byte("\x05\x00k")}}})
 	if err != nil {
 		t.Fatal(err)
 	}

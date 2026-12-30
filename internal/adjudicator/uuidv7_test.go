@@ -9,6 +9,8 @@ import (
 	"uuid"
 
 	"github.com/osmiadb/osmia/internal/adjudicator"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
@@ -32,17 +34,17 @@ func checkV7(t *testing.T, u uuid.UUID) {
 func TestUUIDv7GrowsInTheOrderOfTheCallsWhileTheClockGoesBack(t *testing.T) {
 	const callers, each = 8, 200
 	base := &jumpClock{}
-	l := adjudicator.NewLeaderClock(base, time.Time{})
+	l := adjudicator.NewLeaderClock(base, opt.None[ids.Stamp]())
 	var (
-		mu  sync.Mutex
-		ids []uuid.UUID
+		mu    sync.Mutex
+		uuids []uuid.UUID
 	)
 	calls := testworkers.Start(callers, func(int) error {
 		for range each {
 			// The lock makes the order of the slice the order of the
 			// calls.
 			mu.Lock()
-			ids = append(ids, l.NewV7())
+			uuids = append(uuids, l.NewV7())
 			mu.Unlock()
 		}
 		return nil
@@ -50,10 +52,10 @@ func TestUUIDv7GrowsInTheOrderOfTheCallsWhileTheClockGoesBack(t *testing.T) {
 	if err := calls.Wait(); err != nil {
 		t.Fatal(err)
 	}
-	for i, u := range ids {
+	for i, u := range uuids {
 		checkV7(t, u)
-		if i > 0 && bytes.Compare(u[:], ids[i-1][:]) <= 0 {
-			t.Fatalf("call %d of NewV7 returned %s, which is not greater than %s of call %d", i, u, ids[i-1], i-1)
+		if i > 0 && bytes.Compare(u[:], uuids[i-1][:]) <= 0 {
+			t.Fatalf("call %d of NewV7 returned %s, which is not greater than %s of call %d", i, u, uuids[i-1], i-1)
 		}
 	}
 	if !base.wentBack() {
@@ -61,22 +63,22 @@ func TestUUIDv7GrowsInTheOrderOfTheCallsWhileTheClockGoesBack(t *testing.T) {
 	}
 }
 
-// A UUID holds the millisecond of the leader time. While the clock stays
-// behind the leader time, the UUIDs keep its millisecond, and still grow.
-func TestUUIDv7HoldsTheMillisecondOfTheLeaderTime(t *testing.T) {
+// A UUID holds the millisecond of the stamp. While the clock stays
+// behind the stamp, the UUIDs keep its millisecond, and still grow.
+func TestUUIDv7HoldsTheMillisecondOfTheStamp(t *testing.T) {
 	base := &setClock{now: t0.Add(1500 * time.Microsecond)}
-	l := adjudicator.NewLeaderClock(base, time.Time{})
+	l := adjudicator.NewLeaderClock(base, opt.None[ids.Stamp]())
 	first := l.NewV7()
 	if got, want := millisOf(first), t0.Add(time.Millisecond).UnixMilli(); got != want {
-		t.Fatalf("the leader time is %s, and the UUID holds the millisecond %d, want %d", l.Now(), got, want)
+		t.Fatalf("the stamp is %v, and the UUID holds the millisecond %d, want %d", l.StampNow(), got, want)
 	}
 	base.set(t0.Add(-time.Hour))
 	second := l.NewV7()
 	if millisOf(second) != millisOf(first) || bytes.Compare(second[:], first[:]) <= 0 {
 		t.Fatalf("with the clock an hour back, NewV7 returned %s after %s, want the same millisecond and a greater UUID", second, first)
 	}
-	if got := l.Now(); !got.Equal(t0.Add(1500 * time.Microsecond)) {
-		t.Fatalf("the UUIDs moved the leader time to %s, want it to stay at %s", got, t0.Add(1500*time.Microsecond))
+	if got := l.StampNow(); got != ids.StampOf(t0.Add(1500*time.Microsecond)) {
+		t.Fatalf("the UUIDs moved the stamp to %v, want it to stay at %v", got, ids.StampOf(t0.Add(1500*time.Microsecond)))
 	}
 }
 
@@ -87,30 +89,30 @@ func TestUUIDv7HoldsTheMillisecondOfTheLeaderTime(t *testing.T) {
 // start of that millisecond, so a later floor is not before it.
 func TestUUIDv7OfANewTermIsGreaterThanTheUUIDsBeforeItsFloor(t *testing.T) {
 	base := &setClock{now: t0.Add(1500 * time.Microsecond)}
-	old := adjudicator.NewLeaderClock(base, time.Time{})
+	old := adjudicator.NewLeaderClock(base, opt.None[ids.Stamp]())
 	var last uuid.UUID
 	for range 100 {
 		last = old.NewV7()
 	}
-	floor := old.Now()
+	floor := old.StampNow()
 
 	base.set(t0.Add(-24 * time.Hour))
-	next := adjudicator.NewLeaderClock(base, floor)
+	next := adjudicator.NewLeaderClock(base, opt.Some(floor))
 	first := next.NewV7()
 	if bytes.Compare(first[:], last[:]) <= 0 {
-		t.Fatalf("the first UUID %s of the new term is not greater than the last UUID %s before its floor %s", first, last, floor)
+		t.Fatalf("the first UUID %s of the new term is not greater than the last UUID %s before its floor %v", first, last, floor)
 	}
 	start := t0.Add(2 * time.Millisecond)
 	if got := millisOf(first); got != start.UnixMilli() {
-		t.Fatalf("the first UUID of the new term holds the millisecond %d, want %d, the one after the floor %s", got, start.UnixMilli(), floor)
+		t.Fatalf("the first UUID of the new term holds the millisecond %d, want %d, the one after the floor %v", got, start.UnixMilli(), floor)
 	}
-	if got := next.Now(); !got.Equal(start) {
-		t.Fatalf("after the first UUID of the new term, the leader time is %s, want %s, the start of its millisecond", got, start)
+	if got := next.StampNow(); got != ids.StampOf(start) {
+		t.Fatalf("after the first UUID of the new term, the stamp is %v, want %v, the start of its millisecond", got, ids.StampOf(start))
 	}
 
 	// A third term, whose floor is the leader time of an entry after the
 	// first UUID, starts after that UUID too.
-	third := adjudicator.NewLeaderClock(base, next.Now())
+	third := adjudicator.NewLeaderClock(base, opt.Some(next.StampNow()))
 	if u := third.NewV7(); bytes.Compare(u[:], first[:]) <= 0 {
 		t.Fatalf("the first UUID %s of the third term is not greater than %s of the second term", u, first)
 	}
@@ -124,14 +126,14 @@ func TestUUIDv7OfANewTermIsGreaterThanTheUUIDsBeforeItsFloor(t *testing.T) {
 // leader time to the floor.
 func TestAdvanceRaisesTheUUIDsAndTheTimeOfAClockToTheFloorOfATerm(t *testing.T) {
 	base := &setClock{now: t0.Add(1500 * time.Microsecond)}
-	mine := adjudicator.NewLeaderClock(base, time.Time{})
+	mine := adjudicator.NewLeaderClock(base, opt.None[ids.Stamp]())
 	mine.NewV7()
-	other := adjudicator.NewLeaderClock(base, time.Time{})
+	other := adjudicator.NewLeaderClock(base, opt.None[ids.Stamp]())
 	var last uuid.UUID
 	for range 100 {
 		last = other.NewV7()
 	}
-	floor := other.Now()
+	floor := other.StampNow()
 	if millisOf(last) != t0.Add(1500*time.Microsecond).UnixMilli() {
 		t.Fatalf("the other leader took the millisecond %d, want the one of the clock", millisOf(last))
 	}
@@ -140,15 +142,15 @@ func TestAdvanceRaisesTheUUIDsAndTheTimeOfAClockToTheFloorOfATerm(t *testing.T) 
 	for range 100 {
 		u := mine.NewV7()
 		if millisOf(u) <= millisOf(last) {
-			t.Fatalf("a UUID after Advance to the floor %s holds the millisecond %d, want one after the millisecond %d of the floor", floor, millisOf(u), millisOf(last))
+			t.Fatalf("a UUID after Advance to the floor %v holds the millisecond %d, want one after the millisecond %d of the floor", floor, millisOf(u), millisOf(last))
 		}
 		if bytes.Compare(u[:], last[:]) <= 0 {
-			t.Fatalf("a UUID %s after Advance to the floor %s is not greater than the UUID %s of the other leader", u, floor, last)
+			t.Fatalf("a UUID %s after Advance to the floor %v is not greater than the UUID %s of the other leader", u, floor, last)
 		}
 	}
-	later := t0.Add(time.Hour)
+	later := ids.StampOf(t0.Add(time.Hour))
 	mine.Advance(later)
-	if got := mine.Now(); got.Before(later) {
-		t.Errorf("after Advance to %s, the leader time is %s", later, got)
+	if got := mine.StampNow(); got < later {
+		t.Errorf("after Advance to %v, the stamp is %v", later, got)
 	}
 }

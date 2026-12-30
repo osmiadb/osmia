@@ -134,9 +134,7 @@ func TestDataShardDDLSyncPreservesBuildAgainAndNotifiesWatch(t *testing.T) {
 			if err != nil {
 				t.Fatalf("interactive DML across %s failed: %v, want BuildAgain commit", tc.name, err)
 			}
-			if err := n.waitShardCatalogApplied(t.Context(), sh); err != nil {
-				t.Fatalf("waitShardCatalogApplied: %v", err)
-			}
+			waitTestShardCatalogApplied(t, sh)
 			descSpan := []commitrequest.Range{{Lower: keys.Descriptor.Tag(), Upper: keys.Descriptor.End()}}
 			if got := sh.history.CheckWatch(snapBefore, descSpan); got != commithistory.WatchHistoryChanged {
 				t.Fatalf("CheckWatch(0x08) after %s = %v, want WatchHistoryChanged", tc.name, got)
@@ -459,9 +457,7 @@ func TestMetaShardHistoryDrainsPendingAndStaysBounded(t *testing.T) {
 		if err != nil {
 			t.Fatalf("rename %s -> %s: %v", from, to, err)
 		}
-		if err := n.waitShardAppliedLSN(t.Context(), n.meta, meta.CatalogVersion); err != nil {
-			t.Fatalf("waitShardAppliedLSN(%d): %v", meta.CatalogVersion, err)
-		}
+		waitTestShardApplied(t, n.meta, meta.CatalogVersion)
 		return meta.CatalogVersion
 	}
 

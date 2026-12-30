@@ -619,7 +619,7 @@ type cloneOutboxSnapshot struct {
 	metaByPayload  map[clonePayloadKey]outboxkey.OutboxEntry
 	payloads       map[clonePayloadKey]outboxkey.OutboxPayload
 	payloadStrings map[string]bool
-	dedupMicros    map[[16]byte]ids.EpochMicros
+	dedupMicros    map[[16]byte]ids.Stamp
 	streamPayloads map[string]bool
 }
 
@@ -629,7 +629,7 @@ func scanCloneOutbox(srcM, dstM *statemachine.Machine, obStream *catalog.Stream)
 		metaByPayload:  map[clonePayloadKey]outboxkey.OutboxEntry{},
 		payloads:       map[clonePayloadKey]outboxkey.OutboxPayload{},
 		payloadStrings: map[string]bool{},
-		dedupMicros:    map[[16]byte]ids.EpochMicros{},
+		dedupMicros:    map[[16]byte]ids.Stamp{},
 		streamPayloads: map[string]bool{},
 	}
 	decodePayloadCol := func(data []byte) (string, bool) {
@@ -983,7 +983,7 @@ func verifyCloneAgainstSourceAtCut(clonedDir, srcData string, plan workload.Back
 	if err != nil {
 		return nil, fmt.Errorf("scan source outbox state: %w", err)
 	}
-	cutMicros := ids.EpochMicrosOf(cutTime.UTC())
+	cutMicros := ids.StampOf(cutTime.UTC())
 	for pk, ent := range cloneOutbox.metaByPayload {
 		pl, ok := cloneOutbox.payloads[pk]
 		if !ok {

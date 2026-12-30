@@ -26,6 +26,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/storagefixed"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/journal/gate"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -705,7 +706,7 @@ func commitHotChunk(ctx context.Context, hot *shardUnit, val []byte, baseTime ti
 		ans, err := adj.Commit(ctx, commitrequest.Request{
 			Snapshot:           hot.log.CommittedLSN(),
 			BaseCatalogVersion: ids.CatalogVersion(hot.catalogVersion()),
-			MinCommitTime:      baseTime.Add(time.Duration(j)),
+			MinCommitTime:      opt.Some(ids.StampOf(baseTime.Add(time.Duration(j)))),
 			Mutations: []logentry.Mutation{
 				logentry.TablePut{
 					Key:   mixKey("hot", uint64(j)),
@@ -879,7 +880,7 @@ func seedMemWAL(t *testing.T, base vfs.FS, dir string, targetBytes int64) (lastL
 	var lastTicket logentry.Ticket
 	for i := 0; written < targetBytes; i++ {
 		data, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime: time.Unix(1_700_000_000+int64(i), 0),
+			LeaderTime: ids.StampOf(time.Unix(1_700_000_000+int64(i), 0)),
 			Mutations:  []logentry.Mutation{logentry.TablePut{Key: fmt.Appendf(nil, "k%08d", i), Value: val4K}},
 		})
 		if err != nil {

@@ -436,7 +436,7 @@ func (c *Checker) Apply(findings *checkcore.Findings, shard ids.ShardID, lsn log
 					schedDel = true
 				} else if _, _, _, err := streamkey.DecodeStreamBySeqKey(m.Key); err == nil {
 					visDel = true
-				} else if _, _, _, _, err := streamkey.DecodeStreamByVisibleAtKey(m.Key); err == nil {
+				} else if _, _, _, _, _, err := streamkey.DecodeStreamByVisibleAtKey(m.Key); err == nil {
 					visDel = true
 				}
 			case bytes.HasPrefix(m.Key, keys.ConsumerState.Tag()):

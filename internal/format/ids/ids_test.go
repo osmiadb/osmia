@@ -79,3 +79,43 @@ func TestEpochMicrosAddAndSubMoveByADuration(t *testing.T) {
 		}
 	}
 }
+
+func TestStampDelaySinceAndEpochMicrosStampAfter(t *testing.T) {
+	delayCases := []struct {
+		s    ids.Stamp
+		at   ids.EpochMicros
+		want ids.DurationMicros
+	}{
+		{100, 100, 0},
+		{99, 100, 0},
+		{105, 100, 5},
+		{math.MaxInt64, math.MinInt64, math.MaxInt64},
+		{0, math.MinInt64, math.MaxInt64},
+		{1, math.MinInt64 + 1, math.MaxInt64},
+	}
+	for _, c := range delayCases {
+		if got := c.s.DelaySince(c.at); got != c.want {
+			t.Errorf("Stamp(%d).DelaySince(%d) = %d, want %d", c.s, c.at, got, c.want)
+		}
+	}
+
+	addCases := []struct {
+		e      ids.EpochMicros
+		d      ids.DurationMicros
+		want   ids.Stamp
+		wantOK bool
+	}{
+		{100, 50, 150, true},
+		{100, 0, 100, true},
+		{100, -1, math.MaxInt64, false},
+		{math.MinInt64, math.MaxInt64, -1, true},
+		{math.MaxInt64 - 5, 5, math.MaxInt64, true},
+		{math.MaxInt64 - 5, 6, math.MaxInt64, false},
+	}
+	for _, c := range addCases {
+		got, ok := c.e.StampAfter(c.d)
+		if got != c.want || ok != c.wantOK {
+			t.Errorf("EpochMicros(%d).StampAfter(%d) = (%d, %v), want (%d, %v)", c.e, c.d, got, ok, c.want, c.wantOK)
+		}
+	}
+}

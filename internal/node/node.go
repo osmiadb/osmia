@@ -899,10 +899,12 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 		return nil, err
 	}
 
-	var maxLeaderTime time.Time
+	var maxLeaderTime opt.Val[ids.Stamp]
 	for _, sh := range n.shards {
-		if lt := sh.machine.Views().LeaderTime(); lt.After(maxLeaderTime) {
-			maxLeaderTime = lt
+		if lt, ok := sh.machine.Views().LeaderTime().Get(); ok {
+			if cur, has := maxLeaderTime.Get(); !has || lt > cur {
+				maxLeaderTime = opt.Some(lt)
+			}
 		}
 	}
 	n.termClock.RaiseToFloor(maxLeaderTime)

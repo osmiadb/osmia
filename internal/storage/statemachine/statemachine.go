@@ -62,13 +62,13 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/storagefixed"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/filepool"
 	"github.com/osmiadb/osmia/internal/storage/kv"
@@ -98,7 +98,7 @@ type Machine struct {
 	// layer reads it to sync it before each flush.
 	streams    atomic.Pointer[stream.Store]
 	applied    logentry.LSN
-	leaderTime time.Time
+	leaderTime opt.Val[ids.Stamp]
 	// catalog is the catalog version of the state that the Machine applied.
 	catalog logentry.LSN
 	// views gives the state to other goroutines.
@@ -382,10 +382,9 @@ func (m *Machine) Views() *Views { return m.views }
 // state.
 func (m *Machine) AppliedLSN() logentry.LSN { return m.applied }
 
-// LeaderTime returns the leader time of the last entry that the Machine
-// applied to the Table / State layer, or the zero time before the first
-// entry.
-func (m *Machine) LeaderTime() time.Time { return m.leaderTime }
+// LeaderTime returns the stamp of the last entry that the Machine applied to
+// the Table / State layer, or None before the first entry.
+func (m *Machine) LeaderTime() opt.Val[ids.Stamp] { return m.leaderTime }
 
 // CatalogVersion returns the catalog version of the state that the Machine
 // applied.
@@ -439,7 +438,7 @@ func (m *Machine) Apply(lsn logentry.LSN, data []byte) error {
 	if err := m.check(e); err != nil {
 		return fmt.Errorf("apply the entry at LSN %d: %w", lsn, err)
 	}
-	r := record{lsn: lsn, leaderTime: e.LeaderTime, catalog: m.catalog}
+	r := record{lsn: lsn, leaderTime: opt.Some(e.LeaderTime), catalog: m.catalog}
 	switch {
 	case e.CatalogVersion > 0:
 		r.catalog = e.CatalogVersion
@@ -500,7 +499,7 @@ func (m *Machine) write(e logentry.Entry, r record) error {
 	streams := m.streams.Load()
 	// changed holds each stream that e appends to or deletes from.
 	changed := map[logentry.StreamID]bool{}
-	x := m.col.beginTx(m.tables, r.lsn, ids.EpochMicrosOf(e.LeaderTime))
+	x := m.col.beginTx(m.tables, r.lsn, e.LeaderTime.EpochMicros())
 	var b kv.Batch
 	var sawRangeDelete bool
 	for _, eff := range e.Mutations {
@@ -642,8 +641,8 @@ func hasEvent(e logentry.Entry) bool {
 // check reports why e cannot follow the state, before Apply changes the
 // state.
 func (m *Machine) check(e logentry.Entry) error {
-	if e.LeaderTime.Before(m.leaderTime) {
-		return fmt.Errorf("the leader time %s is before the leader time %s of the entry at LSN %d", e.LeaderTime.Format(time.RFC3339Nano), m.leaderTime.Format(time.RFC3339Nano), m.applied)
+	if last, ok := m.leaderTime.Get(); ok && e.LeaderTime <= last {
+		return fmt.Errorf("the stamp %d is not after the stamp %d of the entry at LSN %d", e.LeaderTime, last, m.applied)
 	}
 	// ends holds the end of each stream that an earlier mutation of e
 	// appends to, deletes from, or drops. A dropped stream ends at 0, as a

@@ -55,7 +55,7 @@ func mustEncodeJobCommit(t *testing.T, lsn logentry.LSN, jid ids.JobID, stmt str
 	data, err := logentry.EncodeEntry(logentry.Entry{
 		LSN:            lsn,
 		CatalogVersion: lsn,
-		LeaderTime:     time.Unix(100, int64(lsn)).UTC(),
+		LeaderTime:     ids.StampOf(time.Unix(100, int64(lsn)).UTC()),
 		Mutations:      muts,
 	})
 	if err != nil {
@@ -454,7 +454,7 @@ func TestJobHistoryDMLSpecStopEventsAndCrashRecovery(t *testing.T) {
 	// Build committed WAL frames for single-tenant 0x2a+0x2b+0x05, terminal 0x28,
 	// global 0x06+0x2b(0x03), and a same-SQL decoy with a different fence digest.
 	mustDMLCommit := func(lsn logentry.LSN, muts ...logentry.Mutation) Commit {
-		data, err := logentry.EncodeEntry(logentry.Entry{LSN: lsn, LeaderTime: now.Add(time.Duration(lsn)), Mutations: muts})
+		data, err := logentry.EncodeEntry(logentry.Entry{LSN: lsn, LeaderTime: ids.StampOf(now.Add(time.Duration(lsn))), Mutations: muts})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -575,7 +575,7 @@ func TestRecoverJobHistoryCorruptRecordsOrderAndAmbiguity(t *testing.T) {
 		return k
 	}
 	encodeCommit := func(lsn logentry.LSN, muts ...logentry.Mutation) Commit {
-		data, err := logentry.EncodeEntry(logentry.Entry{LSN: lsn, LeaderTime: time.Unix(100, 0).UTC(), Mutations: muts})
+		data, err := logentry.EncodeEntry(logentry.Entry{LSN: lsn, LeaderTime: ids.StampOf(time.Unix(100, 0).UTC()), Mutations: muts})
 		if err != nil {
 			t.Fatal(err)
 		}

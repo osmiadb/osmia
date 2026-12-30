@@ -702,19 +702,26 @@ func (r *unsettledReader) orderValues(e *unsettledEntry) ([]types.Value, error) 
 // The position is -1 when the events have no TENANT KEY, or kt is no
 // tenant.
 func (o UnsettledOwner) tenantColumn(kt keyspace.Tenant) (int, types.Value, error) {
-	id, ok := kt.ID()
-	if !ok || !o.Events.HasTenant() {
+	return eventTenantColumn(o.Events, "consumer", o.ID, kt)
+}
+
+// eventTenantColumn returns the position in events.Columns of the TENANT KEY
+// column and its value for kt. The position is -1 when events have no TENANT
+// KEY or kt has no tenant ID.
+func eventTenantColumn(events *catalog.EventSchema, kind string, id ids.ObjectID, kt keyspace.Tenant) (int, types.Value, error) {
+	tid, ok := kt.ID()
+	if !ok || !events.HasTenant() {
 		return -1, types.Value{}, nil
 	}
-	pos, found := o.Events.ColumnIndex(o.Events.TenantColumn)
+	pos, found := events.ColumnIndex(events.TenantColumn)
 	if !found {
-		return 0, types.Value{}, fmt.Errorf("the events of the consumer %d have the tenant column ID %d, which is no column of the events", o.ID, o.Events.TenantColumn)
+		return 0, types.Value{}, fmt.Errorf("the events of the %s %d have the tenant column ID %d, which is no column of the events", kind, id, events.TenantColumn)
 	}
-	c := o.Events.Columns[pos]
-	k, err := tenant.Parse(kt.TypeID(), id, "the tenant of a key of the unsettled events")
+	c := events.Columns[pos]
+	k, err := tenant.Parse(kt.TypeID(), tid, "the tenant of a key of the events")
 	v, ok := k.Value(c.Type.ValueType().Kind())
 	if err != nil || !ok {
-		return 0, types.Value{}, fmt.Errorf("the tenant of a key of the unsettled events of the consumer %d is no value of the tenant column %q of the type %s", o.ID, c.Name, c.Type)
+		return 0, types.Value{}, fmt.Errorf("the tenant of a key of the events of the %s %d is no value of the tenant column %q of the type %s", kind, id, c.Name, c.Type)
 	}
 	return int(pos), v, nil
 }

@@ -218,8 +218,9 @@ func TestShardMapPersistsAcrossRestartAndRejectsCorruption(t *testing.T) {
 	if _, err := n2.Lead(t.Context()); err != nil {
 		t.Fatalf("reopen lead: %v", err)
 	}
+	n2LT, _ := n2.meta.machine.Views().LeaderTime().Get()
 	data, err := logentry.EncodeEntry(logentry.Entry{
-		LeaderTime: n2.meta.machine.Views().LeaderTime().Add(time.Second),
+		LeaderTime: n2LT.Add(ids.DurationMicrosOf(time.Second)),
 		Mutations: []logentry.Mutation{
 			logentry.TablePut{Key: keyspace.ShardMapKey(), Value: []byte("corrupt-shard-map")},
 		},

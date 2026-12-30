@@ -31,8 +31,9 @@ type Tracker struct {
 	sendsOf map[logentry.LSN][]int
 	// lsns are the LSNs of the commits, in order, and leaderTime holds the
 	// leader time of each.
-	lsns       []logentry.LSN
-	leaderTime map[logentry.LSN]time.Time
+	lsns        []logentry.LSN
+	leaderTime  map[logentry.LSN]time.Time
+	leaderStamp map[logentry.LSN]ids.Stamp
 	// boundSteps holds the statements, with the names before the renames
 	// after its start put in place, of each commit of a transaction that
 	// ran across RENAME TO or RENAME COLUMN.
@@ -55,6 +56,7 @@ func NewTracker(numOps int) Tracker {
 		sendsOf:       map[logentry.LSN][]int{},
 		lsns:          nil,
 		leaderTime:    map[logentry.LSN]time.Time{},
+		leaderStamp:   map[logentry.LSN]ids.Stamp{},
 		boundSteps:    map[logentry.LSN][]history.Step{},
 		purges:        nil,
 		hist:          checkcore.HistoryIndex{},
@@ -79,6 +81,7 @@ func (t *Tracker) HistoryIndex(ops []history.Op, stmts [][]syntax.Statement, ref
 		SendsOf:       t.sendsOf,
 		LSNs:          t.lsns,
 		LeaderTime:    t.leaderTime,
+		LeaderStamp:   t.leaderStamp,
 		MultiShard:    multiShard,
 		ShardOf:       shardOf,
 		BoundSteps:    t.boundSteps,
@@ -100,11 +103,27 @@ func (t *Tracker) PurgeIndex(ops []history.Op, stmts [][]syntax.Statement, refus
 	return t.purges
 }
 
-// RecordCommit appends lsn to the commit ledger and stores leaderTime when present.
-func (t *Tracker) RecordCommit(lsn logentry.LSN, leaderTime opt.Val[time.Time]) {
+// CommitClock holds the times of one commit: the date of its entry and its
+// monotonic commit stamp. NewCommitClock takes both, so a commit has both or
+// neither.
+type CommitClock struct {
+	date  time.Time
+	stamp ids.Stamp
+}
+
+// NewCommitClock returns the times of a commit whose entry has the date date
+// and the commit stamp stamp.
+func NewCommitClock(date time.Time, stamp ids.Stamp) CommitClock {
+	return CommitClock{date: date, stamp: stamp}
+}
+
+// RecordCommit appends lsn to the commit ledger and stores its times when
+// present.
+func (t *Tracker) RecordCommit(lsn logentry.LSN, clock opt.Val[CommitClock]) {
 	t.lsns = append(t.lsns, lsn)
-	if at, ok := leaderTime.Get(); ok {
-		t.leaderTime[lsn] = at
+	if at, ok := clock.Get(); ok {
+		t.leaderTime[lsn] = at.date
+		t.leaderStamp[lsn] = at.stamp
 	}
 }
 
@@ -155,6 +174,12 @@ func (t *Tracker) LSNs() []logentry.LSN { return t.lsns }
 
 // LeaderTime returns the recorded leader time of commit lsn.
 func (t *Tracker) LeaderTime(lsn logentry.LSN) time.Time { return t.leaderTime[lsn] }
+
+// LeaderStamp returns the recorded monotonic commit stamp of commit lsn.
+func (t *Tracker) LeaderStamp(lsn logentry.LSN) (ids.Stamp, bool) {
+	s, ok := t.leaderStamp[lsn]
+	return s, ok
+}
 
 // CheckOutcomes checks the commits of the marker of each batch against its
 // outcome. The commit of a marker belongs to one of its sends

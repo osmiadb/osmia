@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/workload"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -41,11 +42,11 @@ func alterFrames(t *testing.T, more, sync []logentry.Mutation) []commitlog.Frame
 	}
 	record := logentry.TablePut{Key: append(prefix, alterKey...), Value: []byte("r")}
 	def := logentry.TablePut{Key: catalog.DescriptorKey(41), Value: []byte("d")}
-	meta, err := logentry.EncodeEntry(logentry.Entry{LSN: 5, LeaderTime: time.Unix(1, 0), Mutations: append([]logentry.Mutation{def, record}, more...)})
+	meta, err := logentry.EncodeEntry(logentry.Entry{LSN: 5, LeaderTime: ids.StampOf(time.Unix(1, 0)), Mutations: append([]logentry.Mutation{def, record}, more...)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, err := logentry.EncodeEntry(logentry.Entry{LSN: 3, LeaderTime: time.Unix(1, 0), CatalogVersion: 5, Mutations: append([]logentry.Mutation{def}, sync...)})
+	data, err := logentry.EncodeEntry(logentry.Entry{LSN: 3, LeaderTime: ids.StampOf(time.Unix(1, 0)), CatalogVersion: 5, Mutations: append([]logentry.Mutation{def}, sync...)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -424,7 +425,7 @@ func TestCheckOnlineChangesSkipsStampedNonSyncDataEntry(t *testing.T) {
 		lsn := logentry.LSN(4 + i)
 		nonSync, err := logentry.EncodeEntry(logentry.Entry{
 			LSN:            lsn,
-			LeaderTime:     time.Unix(2, 0),
+			LeaderTime:     ids.StampOf(time.Unix(2, 0)),
 			CatalogVersion: version,
 			Mutations:      []logentry.Mutation{logentry.TablePut{Key: append(row, 1), Value: []byte("v")}},
 		})

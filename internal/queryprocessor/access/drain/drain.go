@@ -80,7 +80,7 @@ type drainConsumer struct {
 // takes reports whether c takes the event of the tenant with the
 // visible_at at and the sequence number seq that becomes visible.
 func (c *drainConsumer) takes(at ids.EpochMicros, seq uint64) bool {
-	return c.queue || c.stats.TakesVisible(c.meta, at, ids.StreamSeq(seq))
+	return c.queue || c.stats.TakesVisible(c.meta, math.MaxInt64, at, ids.StreamSeq(seq))
 }
 
 // drainState is the events of a tenant that are not finished, as the
@@ -348,7 +348,7 @@ func snapshotDrain(r Reader, c catalog.Reader, tn tenant.Key, now ids.EpochMicro
 		if !ofType[cons.Stream] {
 			continue
 		}
-		meta, err := consumerMeta(r, cons, now)
+		meta, err := consumerMeta(r, cons)
 		if err != nil {
 			return nil, err
 		}
@@ -427,8 +427,8 @@ func snapshotDrain(r Reader, c catalog.Reader, tn tenant.Key, now ids.EpochMicro
 
 // consumerMeta returns the state on the shard of the Consumer c of a
 // Stream at the snapshot of r: the state that the shard holds, or else the
-// state that the commit at the time now gives it.
-func consumerMeta(r Reader, c *catalog.Consumer, now ids.EpochMicros) (consumerkey.ConsumerShardMeta, error) {
+// initial state from c's committed definition.
+func consumerMeta(r Reader, c *catalog.Consumer) (consumerkey.ConsumerShardMeta, error) {
 	v, found, err := r.Lookup(consumerkey.ConsumerShardMetaKey(c.ID))
 	if err != nil {
 		return consumerkey.ConsumerShardMeta{}, err
@@ -436,17 +436,28 @@ func consumerMeta(r Reader, c *catalog.Consumer, now ids.EpochMicros) (consumerk
 	if found {
 		return consumerkey.DecodeConsumerShardMeta(v)
 	}
-	return catalog.MatchConsumerStart(c.Start, catalog.ConsumerStartCases[consumerkey.ConsumerShardMeta]{
-		Latest: func(catalog.StartLatest) consumerkey.ConsumerShardMeta {
-			return consumerkey.ConsumerShardMeta{StartVisibleAt: now, LatestMode: true}
+	var meta consumerkey.ConsumerShardMeta
+	var metaErr error
+	catalog.MatchConsumerStart(c.Start, catalog.ConsumerStartCases[struct{}]{
+		Latest: func(catalog.StartLatest) struct{} {
+			meta = consumerkey.ConsumerShardMeta{StartVisibleAt: math.MaxInt64, LatestMode: true}
+			return struct{}{}
 		},
-		Time: func(s catalog.StartTime) consumerkey.ConsumerShardMeta {
-			return consumerkey.ConsumerShardMeta{StartVisibleAt: s.At}
+		Time: func(catalog.StartTime) struct{} {
+			at, takesLater, err := c.CommittedStartTime()
+			if err != nil {
+				metaErr = err
+				return struct{}{}
+			}
+			meta = consumerkey.ConsumerShardMeta{StartVisibleAt: at, LatestMode: takesLater}
+			return struct{}{}
 		},
-		Earliest: func(catalog.StartEarliest) consumerkey.ConsumerShardMeta {
-			return consumerkey.ConsumerShardMeta{StartVisibleAt: math.MinInt64}
+		Earliest: func(catalog.StartEarliest) struct{} {
+			meta = consumerkey.ConsumerShardMeta{StartVisibleAt: math.MinInt64}
+			return struct{}{}
 		},
-	}), nil
+	})
+	return meta, metaErr
 }
 
 // promoteDue makes the scheduled events of the tenant kt in the Stream or

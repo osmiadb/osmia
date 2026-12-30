@@ -66,7 +66,14 @@ type Entry struct {
 	// Skip: an old binary that skips this field applies the same mutations to
 	// the KV and Stream layers, because the State Machine never alters state
 	// from ttl_origin.
-	TtlOrigin     bool `protobuf:"varint,6,opt,name=ttl_origin,json=ttlOrigin,proto3" json:"ttl_origin,omitempty"`
+	TtlOrigin bool `protobuf:"varint,6,opt,name=ttl_origin,json=ttlOrigin,proto3" json:"ttl_origin,omitempty"`
+	// The wall-clock date of the entry, in microseconds since the Unix epoch,
+	// set only when it differs from leader_time (the monotonic stamp).
+	//
+	// Skip: an old binary that skips this field applies the same mutations to
+	// the KV and Stream layers, because the State Machine never alters state
+	// from date_micros.
+	DateMicros    *int64 `protobuf:"fixed64,7,opt,name=date_micros,json=dateMicros,proto3,oneof" json:"date_micros,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -141,6 +148,13 @@ func (x *Entry) GetTtlOrigin() bool {
 		return x.TtlOrigin
 	}
 	return false
+}
+
+func (x *Entry) GetDateMicros() int64 {
+	if x != nil && x.DateMicros != nil {
+		return *x.DateMicros
+	}
+	return 0
 }
 
 // Effect is one absolute write. A build that finds a kind that it does not
@@ -652,7 +666,7 @@ var File_internal_v1_entry_proto protoreflect.FileDescriptor
 
 const file_internal_v1_entry_proto_rawDesc = "" +
 	"\n" +
-	"\x17internal/v1/entry.proto\x12\vinternal.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\x8d\x02\n" +
+	"\x17internal/v1/entry.proto\x12\vinternal.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xc3\x02\n" +
 	"\x05Entry\x12;\n" +
 	"\vleader_time\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
 	"leaderTime\x12-\n" +
@@ -661,9 +675,12 @@ const file_internal_v1_entry_proto_rawDesc = "" +
 	"\x0fshard_map_epoch\x18\x04 \x01(\x04R\rshardMapEpoch\x12\x1c\n" +
 	"\aref_lsn\x18\x05 \x01(\x04H\x00R\x06refLsn\x88\x01\x01\x12\x1d\n" +
 	"\n" +
-	"ttl_origin\x18\x06 \x01(\bR\tttlOriginB\n" +
+	"ttl_origin\x18\x06 \x01(\bR\tttlOrigin\x12$\n" +
+	"\vdate_micros\x18\a \x01(\x10H\x01R\n" +
+	"dateMicros\x88\x01\x01B\n" +
 	"\n" +
-	"\b_ref_lsn\"\xbf\x03\n" +
+	"\b_ref_lsnB\x0e\n" +
+	"\f_date_micros\"\xbf\x03\n" +
 	"\x06Effect\x124\n" +
 	"\ttable_put\x18\x01 \x01(\v2\x15.internal.v1.TablePutH\x00R\btablePut\x12=\n" +
 	"\ftable_delete\x18\x02 \x01(\v2\x18.internal.v1.TableDeleteH\x00R\vtableDelete\x12@\n" +

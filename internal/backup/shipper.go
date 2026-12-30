@@ -133,7 +133,7 @@ type CheckpointFile struct {
 // with its error.
 type HeldCheckpoint interface {
 	LSN() logentry.LSN
-	LeaderTime() time.Time
+	LeaderTime() opt.Val[ids.Stamp]
 	CatalogVersion() logentry.LSN
 	Files() []CheckpointFile
 	Check(path string, mayRead func() error) (statemachine.FileSums, error)

@@ -29,7 +29,7 @@ func FuzzDecodeStreamKeys(f *testing.F) {
 	addErr(func() ([]byte, error) { return streamkey.StreamTenantStatsKey(3, tenant) })
 	addErr(func() ([]byte, error) { return streamkey.StreamBySeqKey(3, tenant, 1) })
 	addErr(func() ([]byte, error) { return streamkey.StreamByEmittedAtKey(3, tenant, -1, 1) })
-	addErr(func() ([]byte, error) { return streamkey.StreamByVisibleAtKey(3, tenant, 10, 2) })
+	addErr(func() ([]byte, error) { return streamkey.StreamByVisibleAtKey(3, tenant, 10, 10, 2) })
 	addErr(func() ([]byte, error) { return streamkey.StreamSchedByIDKey(3, tenant, id) })
 	addErr(func() ([]byte, error) { return streamkey.StreamSchedByTimeKey(3, tenant, 10, 2) })
 	addErr(func() ([]byte, error) { return streamkey.StreamSchedByNameKey(3, tenant, "n") })
@@ -86,13 +86,14 @@ func fuzzStreamKeyDecoders(t *testing.T, data []byte) {
 	{
 		var seq ids.StreamSeq
 		var sid ids.ObjectID
+		var stamp ids.Stamp
 		var at ids.EpochMicros
 		var tn keyspace.Tenant
 		var err error
-		fuzzcheck.Alloc(t, n, func() { sid, tn, at, seq, err = streamkey.DecodeStreamByVisibleAtKey(data) })
+		fuzzcheck.Alloc(t, n, func() { sid, tn, stamp, at, seq, err = streamkey.DecodeStreamByVisibleAtKey(data) })
 		if err == nil {
 			checkCanonicalKey(t, "stream by visible_at key", data, func() ([]byte, error) {
-				return streamkey.StreamByVisibleAtKey(sid, tn, at, seq)
+				return streamkey.StreamByVisibleAtKey(sid, tn, stamp, at, seq)
 			})
 		}
 	}
@@ -333,8 +334,8 @@ func FuzzDecodeScheduleState(f *testing.F) {
 		f.Add(streamkey.EncodeScheduleState(s))
 	}
 	f.Add([]byte{})
-	f.Add(make([]byte, 51))
-	f.Add(make([]byte, 53))
+	f.Add(make([]byte, 77))
+	f.Add(make([]byte, 79))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		var s streamkey.ScheduleState
 		var err error

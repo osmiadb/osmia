@@ -156,15 +156,16 @@ func (h LtHash) Sum() [sha256.Size]byte {
 
 // Input configures one independent OP-2 / EV-11 verification pass.
 type Input struct {
-	ArchiveObjects map[string][]byte
-	RestoredFS     vfs.FS
-	RestoredDir    string
-	Target         opt.Val[backupfmt.UnixNanos]
-	NewHistory     ids.DatabaseHistory
-	Mode           FixupMode
-	Prefix         opt.Val[history.BackupPrefix]
-	Layout         sqlmodel.TenantLayout
-	Findings       *checkcore.Findings
+	ArchiveObjects  map[string][]byte
+	RestoredFS      vfs.FS
+	RestoredDir     string
+	Target          opt.Val[backupfmt.UnixNanos]
+	NewHistory      ids.DatabaseHistory
+	Mode            FixupMode
+	FixupFinishedAt opt.Val[ids.EpochMicros]
+	Prefix          opt.Val[history.BackupPrefix]
+	Layout          sqlmodel.TenantLayout
+	Findings        *checkcore.Findings
 }
 
 func openInspectMachine(fsys vfs.FS, dir string, catalogOnly bool) (*statemachine.Machine, error) {
@@ -395,7 +396,7 @@ func CheckRestore(in Input) (retErr error) {
 		in.Findings.AddViolation("OP-2", "restored history number = %d, want 1", in.NewHistory.Number())
 	}
 
-	if err := applyModelFixup(refMachines, finalShards, in.NewHistory, in.Mode); err != nil {
+	if err := applyModelFixup(refMachines, finalShards, in.NewHistory, in.Mode, in.FixupFinishedAt); err != nil {
 		in.Findings.AddViolation("OP-2", "apply independent fixup model: %v", err)
 		return nil
 	}

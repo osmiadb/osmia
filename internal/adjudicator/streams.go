@@ -648,6 +648,7 @@ func (t *runTenant) live() bool { return t.stats.VisibleCount+t.stats.ScheduledC
 // streamDecider holds per-run Stream and Queue state.
 type streamDecider struct {
 	kv          *kvstage.Stage
+	stamp       ids.Stamp
 	now         ids.EpochMicros
 	deletable   ids.EpochMicros
 	at          time.Time
@@ -758,11 +759,11 @@ func (d *streamDecider) AppendDelivered(id logentry.StreamID, _ bool, tn keyspac
 		StreamEventRef: ref, EmittedAt: emittedAt, EventID: ev.EventID,
 		OrderingKey: optionalOf(ev.HasOrderingKey, ev.OrderingKey.Raw()),
 	}
-	if _, ab, ok := d.becomeVisible(s, t, ev.Seq, d.now, visible).Unwrap(); !ok {
+	if _, ab, ok := d.becomeVisible(s, t, ev.Seq, d.stamp, d.stamp, d.now, visible).Unwrap(); !ok {
 		return ab.Into[struct{}]()
 	}
 	d.leaveExpiry(lim, d.now)
-	d.added(s, t, wasLive, uint64(ref.Pos))
+	d.added(s, t, wasLive, uint64(ref.Pos), emittedAt)
 	return kvstage.Ready(struct{}{})
 }
 
@@ -1251,7 +1252,7 @@ func (d *streamDecider) removeVisible(s *runStream, t *runTenant, ev consumerkey
 	if t.stats.VisibleCount == 0 || t.stats.VisibleBytes < size || s.shard.VisibleCount == 0 || s.shard.VisibleBytes < size {
 		return kvstage.Fault[struct{}](fmt.Errorf("stream %d deletes a visible event of %d bytes, and its counts do not hold it", s.id, size))
 	}
-	byVisible, err := streamkey.StreamByVisibleAtKey(s.id, t.tenant, ev.VisibleAt, ev.Seq)
+	byVisible, err := streamkey.StreamByVisibleAtKey(s.id, t.tenant, ev.Stamp, ev.VisibleAt, ev.Seq)
 	if err != nil {
 		return kvstage.Fault[struct{}](err)
 	}
@@ -1292,7 +1293,7 @@ func (d *streamDecider) removeVisible(s *runStream, t *runTenant, ev consumerkey
 			if !found {
 				return kvstage.Fault[struct{}](fmt.Errorf("stream %d has a tenant with %d visible events and no event in its index by visible_at", s.id, t.stats.VisibleCount))
 			}
-			_, _, at, nextSeq, err := streamkey.DecodeStreamByVisibleAtKey(next.Key)
+			_, _, _, at, nextSeq, err := streamkey.DecodeStreamByVisibleAtKey(next.Key)
 			if err != nil {
 				return kvstage.Fault[struct{}](err)
 			}
@@ -1396,8 +1397,10 @@ func (d *streamDecider) unschedule(s *runStream, t *runTenant, id [16]byte, ev s
 }
 
 // addVisible writes the keys of a visible event of t, a tenant of s, with
-// the sequence number seq and the visible_at visibleAt, and counts it.
-func (d *streamDecider) addVisible(s *runStream, t *runTenant, seq ids.StreamSeq, visibleAt ids.EpochMicros, ev streamkey.StreamByVisibleAtValue) kvstage.Step[struct{}] {
+// the sequence number seq, the stamp visibleStamp of the entry that made the
+// event visible, the stamp seqStamp of the entry that assigned seq, and the
+// visible_at visibleAt, and counts it.
+func (d *streamDecider) addVisible(s *runStream, t *runTenant, seq ids.StreamSeq, visibleStamp, seqStamp ids.Stamp, visibleAt ids.EpochMicros, ev streamkey.StreamByVisibleAtValue) kvstage.Step[struct{}] {
 	st, tenant := s.id, t.tenant
 	bySeq, err := streamkey.StreamBySeqKey(st, tenant, seq)
 	if err != nil {
@@ -1407,11 +1410,11 @@ func (d *streamDecider) addVisible(s *runStream, t *runTenant, seq ids.StreamSeq
 	if err != nil {
 		return kvstage.Fault[struct{}](err)
 	}
-	byVisible, err := streamkey.StreamByVisibleAtKey(st, tenant, visibleAt, seq)
+	byVisible, err := streamkey.StreamByVisibleAtKey(st, tenant, visibleStamp, visibleAt, seq)
 	if err != nil {
 		return kvstage.Fault[struct{}](err)
 	}
-	seqValue := streamkey.EncodeStreamBySeqValue(streamkey.StreamBySeqValue{StreamEventRef: ev.StreamEventRef, EmittedAt: ev.EmittedAt, VisibleAt: visibleAt})
+	seqValue := streamkey.EncodeStreamBySeqValue(streamkey.StreamBySeqValue{StreamEventRef: ev.StreamEventRef, Stamp: seqStamp, EmittedAt: ev.EmittedAt, VisibleAt: visibleAt})
 	visibleValue := streamkey.EncodeStreamByVisibleAtValue(ev)
 	d.putEvent(t, bySeq, seqValue)
 	d.putEvent(t, byEmitted, streamkey.EncodeStreamByEmittedAtValue(streamkey.StreamByEmittedAtValue{StreamEventRef: ev.StreamEventRef, VisibleAt: visibleAt}))
@@ -1422,11 +1425,7 @@ func (d *streamDecider) addVisible(s *runStream, t *runTenant, seq ids.StreamSeq
 	s.shard.VisibleCount++
 	s.shard.VisibleBytes += size
 	s.shardDirty = true
-	older := t.stats.VisibleCount == 0 || visibleAt < t.stats.OldestVisibleAt || (visibleAt == t.stats.OldestVisibleAt && seq < t.stats.OldestVisibleSeq)
-	if older {
-		if t.stats.VisibleCount > 0 {
-			d.dropAge(s, t)
-		}
+	if t.stats.VisibleCount == 0 {
 		t.stats.OldestVisibleAt, t.stats.OldestVisibleSeq = visibleAt, seq
 		d.putAge(s, t)
 	}
@@ -1436,12 +1435,13 @@ func (d *streamDecider) addVisible(s *runStream, t *runTenant, seq ids.StreamSeq
 }
 
 // becomeVisible makes the event ev of t, a tenant of s, with the sequence
-// number seq, visible at visibleAt: in the indexes of the visible events of
-// a Stream, which give it to its Consumers, or straight in the events that
-// wait for a delivery by a Queue.
-func (d *streamDecider) becomeVisible(s *runStream, t *runTenant, seq ids.StreamSeq, visibleAt ids.EpochMicros, ev streamkey.StreamByVisibleAtValue) kvstage.Step[struct{}] {
+// number seq, visible at the place (visibleStamp, visibleAt, seq), recording
+// seqStamp in the index by sequence number: in the indexes of the visible
+// events of a Stream, which give it to its Consumers, or straight in the
+// events that wait for a delivery by a Queue.
+func (d *streamDecider) becomeVisible(s *runStream, t *runTenant, seq ids.StreamSeq, visibleStamp, seqStamp ids.Stamp, visibleAt ids.EpochMicros, ev streamkey.StreamByVisibleAtValue) kvstage.Step[struct{}] {
 	if _, ok := queueOf(d.set, s.id); !ok {
-		return d.addVisible(s, t, seq, visibleAt, ev)
+		return d.addVisible(s, t, seq, visibleStamp, seqStamp, visibleAt, ev)
 	}
 	size := uint64(ev.Size)
 	s.shard.VisibleCount++
@@ -1450,7 +1450,7 @@ func (d *streamDecider) becomeVisible(s *runStream, t *runTenant, seq ids.Stream
 	t.stats.VisibleCount++
 	t.stats.VisibleBytes += size
 	return d.con.enqueueQueueEvent(s.id, t.tenant, ev.EventID, consumerkey.ConsumerEvent{
-		StreamEventRef: ev.StreamEventRef, Seq: seq, EmittedAt: ev.EmittedAt, VisibleAt: visibleAt,
+		StreamEventRef: ev.StreamEventRef, Seq: seq, Stamp: visibleStamp, EmittedAt: ev.EmittedAt, VisibleAt: visibleAt,
 		OrderingKey: ev.OrderingKey,
 	})
 }

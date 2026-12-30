@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/storagefixed"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
@@ -127,7 +128,7 @@ func TestTheNodeStopsWhenTheTablesFailWhileNoEntryIsApplied(t *testing.T) {
 	value := make([]byte, 1<<20)
 	for i := range storagefixed.MemtableSize/int64(len(value)) + 1 {
 		data, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime: time.Unix(int64(i), 0),
+			LeaderTime: ids.StampOf(time.Unix(int64(i), 0)),
 			Mutations:  []logentry.Mutation{logentry.TablePut{Key: fmt.Appendf(nil, "k%d", i), Value: value}},
 		})
 		if err != nil {
@@ -242,7 +243,7 @@ func appendCommitted(t *testing.T, s *Node, from, to int) {
 	var last logentry.Ticket
 	for i := from; i < to; i++ {
 		data, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime: time.Unix(int64(i), 0),
+			LeaderTime: ids.StampOf(time.Unix(int64(i), 0)),
 			Mutations:  []logentry.Mutation{logentry.TablePut{Key: fmt.Appendf(nil, "k%d", i), Value: []byte("v")}},
 		})
 		if err != nil {

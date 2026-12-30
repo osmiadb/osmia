@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv"
@@ -104,11 +105,11 @@ func (r *record) state(t *testing.T) check.State {
 
 // The entries of a history that keeps the invariants.
 var (
-	entryA = logentry.Entry{LeaderTime: at(0), Mutations: []logentry.Mutation{put("k1", "a"), emit(1, 0, "a.e0", "a.e1")}}
-	entryB = logentry.Entry{LeaderTime: at(1), Mutations: []logentry.Mutation{put("k2", "b")}}
-	entryC = logentry.Entry{LeaderTime: at(1), Mutations: []logentry.Mutation{emit(1, 2, "c.e0"), del("k1")}}
-	entryD = logentry.Entry{LeaderTime: at(2), Mutations: []logentry.Mutation{put("k3", "d")}}
-	entryE = logentry.Entry{LeaderTime: at(3), Mutations: []logentry.Mutation{put("k1", "e"), emit(2, 0, "e.e0")}}
+	entryA = logentry.Entry{LeaderTime: ids.StampOf(at(0)), Mutations: []logentry.Mutation{put("k1", "a"), emit(1, 0, "a.e0", "a.e1")}}
+	entryB = logentry.Entry{LeaderTime: ids.StampOf(at(1)), Mutations: []logentry.Mutation{put("k2", "b")}}
+	entryC = logentry.Entry{LeaderTime: ids.StampOf(at(2)), Mutations: []logentry.Mutation{emit(1, 2, "c.e0"), del("k1")}}
+	entryD = logentry.Entry{LeaderTime: ids.StampOf(at(3)), Mutations: []logentry.Mutation{put("k3", "d")}}
+	entryE = logentry.Entry{LeaderTime: ids.StampOf(at(4)), Mutations: []logentry.Mutation{put("k1", "e"), emit(2, 0, "e.e0")}}
 )
 
 // goodRecord returns a record that keeps the invariants. It has an operation
@@ -207,7 +208,7 @@ func TestCheckHistoryReportsAnEntryThatIsCommittedTwice(t *testing.T) {
 	r := newRecord(t)
 	r.op(history.OK, 1, entryB)
 	r.commit(t, entryB)
-	r.commit(t, entryB)
+	r.commitOnly(t, entryB)
 	wantViolations(t, checkHistory(t, r, r.state(t)), "committed twice", "TX-2")
 }
 
@@ -281,20 +282,20 @@ func TestCheckLeaderTime(t *testing.T) {
 	commits := func(t *testing.T, times ...time.Time) []history.Commit {
 		var cs []history.Commit
 		for i, lt := range times {
-			cs = append(cs, history.Commit{LSN: logentry.LSN(i + 1), Data: encode(t, logentry.Entry{LeaderTime: lt, Mutations: []logentry.Mutation{put("k", "v")}})})
+			cs = append(cs, history.Commit{LSN: logentry.LSN(i + 1), Data: encode(t, logentry.Entry{LeaderTime: ids.StampOf(lt), Mutations: []logentry.Mutation{put("k", "v")}})})
 		}
 		return cs
 	}
-	t.Run("times that go forward or stay", func(t *testing.T) {
-		wantViolations(t, check.CheckLeaderTime(commits(t, at(0), at(0), at(5), at(5), at(6))), "")
+	t.Run("stamps that strictly grow", func(t *testing.T) {
+		wantViolations(t, check.CheckLeaderTime(commits(t, at(0), at(1), at(5), at(6))), "")
 	})
-	t.Run("a time that goes back", func(t *testing.T) {
+	t.Run("a stamp equal to the one before", func(t *testing.T) {
+		wantViolations(t, check.CheckLeaderTime(commits(t, at(0), at(0))), "the committed entry at LSN 2", "TX-7")
+	})
+	t.Run("a stamp that goes back", func(t *testing.T) {
 		wantViolations(t, check.CheckLeaderTime(commits(t, at(0), at(5), at(4), at(6))), "the committed entry at LSN 3", "TX-7")
 	})
-	t.Run("a time that goes back by a nanosecond", func(t *testing.T) {
-		wantViolations(t, check.CheckLeaderTime(commits(t, at(1), at(1).Add(-time.Nanosecond))), "the committed entry at LSN 2", "TX-7")
-	})
-	t.Run("an entry without a leader time that can be read", func(t *testing.T) {
+	t.Run("an entry without a stamp that can be read", func(t *testing.T) {
 		cs := commits(t, at(0))
 		cs = append(cs, history.Commit{LSN: 2, Data: []byte{0xff}})
 		wantViolations(t, check.CheckLeaderTime(cs), "the committed entry at LSN 2", "TX-7")

@@ -398,7 +398,7 @@ func TestCheckpointSavesUptimeBeforeFlushAndAbortsOnError(t *testing.T) {
 		})
 		m := openTestMachine(t, clk, ex, "global")
 		data, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime: clk.Now(),
+			LeaderTime: ids.StampOf(clk.Now()),
 			Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte("k"), Value: []byte("v")}},
 		})
 		if err != nil {
@@ -499,7 +499,7 @@ func TestWALRecoveryAfterFlushBeforeCheckpointed(t *testing.T) {
 		})
 		m := openTestMachine(t, clk, ex, "global")
 		data, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime: clk.Now(),
+			LeaderTime: ids.StampOf(clk.Now()),
 			Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte("k"), Value: []byte("v")}},
 		})
 		if err != nil {
@@ -644,9 +644,12 @@ func TestTriggerAfterReplayWaitsUntilAllShardsReplay(t *testing.T) {
 			t.Fatalf("due after premature checkpoint = %v, want %v", got, want)
 		}
 
+		nextStamp := ids.StampOf(clk.Now())
 		encode := func(k string) []byte {
+			stamp := nextStamp
+			nextStamp = nextStamp.Next()
 			data, err := logentry.EncodeEntry(logentry.Entry{
-				LeaderTime: clk.Now(),
+				LeaderTime: stamp,
 				Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte(k), Value: []byte("v")}},
 			})
 			if err != nil {
@@ -848,7 +851,7 @@ func TestCheckpointedFailureRollsBackSavedAndRetries(t *testing.T) {
 		})
 		m := openTestMachine(t, clk, ex, "global")
 		data, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime: clk.Now(),
+			LeaderTime: ids.StampOf(clk.Now()),
 			Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte("k"), Value: []byte("v")}},
 		})
 		if err != nil {
@@ -1037,9 +1040,12 @@ func TestCheckpointedCapsAtCutTarget(t *testing.T) {
 					}
 				})
 				m := openTestMachine(t, clk, ex, "global")
+				nextStamp := ids.StampOf(clk.Now())
 				encode := func(k string) []byte {
+					stamp := nextStamp
+					nextStamp = nextStamp.Next()
 					data, err := logentry.EncodeEntry(logentry.Entry{
-						LeaderTime: clk.Now(),
+						LeaderTime: stamp,
 						Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte(k), Value: []byte("v")}},
 					})
 					if err != nil {

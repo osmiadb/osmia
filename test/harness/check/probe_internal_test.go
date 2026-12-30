@@ -326,7 +326,7 @@ func TestCheckEntryDiscardsFailedPrimaryProbeAndKeepsWinner(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.idem.Index().Group = []int{-1}
-	c.idem.RecordCommit(lsn, opt.Some(at))
+	c.idem.RecordCommit(lsn, opt.Some(idempotency.NewCommitClock(at, ids.StampOf(at))))
 	c.idem.RecordMarkerCommit(c.ops, lsn, 0)
 	c.tables.RecordNumbers(lsn, map[string][]history.Value{counterKey: {history.Int64Value(11)}})
 	var seedFindings checkcore.Findings

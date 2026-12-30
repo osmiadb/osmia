@@ -101,7 +101,7 @@ func TestApplyPreStartFixupPausesRunningJobs(t *testing.T) {
 				catVer = 1
 				muts = append(muts, logentry.TablePut{Key: []byte{0x01, 'd'}, Value: []byte("v")})
 			}
-			enc, err := logentry.EncodeEntry(logentry.Entry{LSN: 1, LeaderTime: tBase, CatalogVersion: catVer, Mutations: muts})
+			enc, err := logentry.EncodeEntry(logentry.Entry{LSN: 1, LeaderTime: ids.StampOf(tBase), CatalogVersion: catVer, Mutations: muts})
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -320,7 +320,7 @@ func TestCheckPreSendCrashBeforeReplyCatchesCorruptedWAL(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		obHour, ok := outboxkey.OutboxHour(ids.EpochMicrosOf(fx.t0))
+		obHour, ok := outboxkey.OutboxHour(ids.StampOf(fx.t0))
 		if !ok {
 			t.Fatal("OutboxHour returned false")
 		}
@@ -334,7 +334,7 @@ func TestCheckPreSendCrashBeforeReplyCatchesCorruptedWAL(t *testing.T) {
 		}
 		obVal, err := outboxkey.EncodeOutboxPayload(outboxkey.OutboxPayload{
 			EventID:         [16]byte{2},
-			EmittedAtMicros: ids.EpochMicrosOf(fx.t0),
+			EmittedAtMicros: ids.StampOf(fx.t0),
 			CatalogVersion:  1,
 			OriginShardID:   fx.srcShard,
 			Columns:         obCols,
@@ -365,9 +365,9 @@ func TestCheckPreSendCrashBeforeReplyCatchesCorruptedWAL(t *testing.T) {
 		}
 		globalMuts = append(globalMuts, mustRowPut(t, fx.markerTbl, []types.Value{types.Int64Value(5004)}))
 		return []backupcheck.PreSendEntry{
-			{Shard: shardmap.MetaID, Time: backupfmt.UnixNanos(fx.t0.UnixNano()), Entry: logentry.Entry{LSN: 1, LeaderTime: fx.t0, Mutations: fx.catalogMuts}},
-			{Shard: shardmap.GlobalID, Time: backupfmt.UnixNanos(fx.t0.UnixNano()), Entry: logentry.Entry{LSN: 1, LeaderTime: fx.t0, Mutations: globalMuts}},
-			{Shard: fx.srcShard, Time: backupfmt.UnixNanos(fx.t0.UnixNano()), Entry: logentry.Entry{LSN: 1, LeaderTime: fx.t0, Mutations: []logentry.Mutation{
+			{Shard: shardmap.MetaID, Time: backupfmt.UnixNanos(fx.t0.UnixNano()), Entry: logentry.Entry{LSN: 1, LeaderTime: ids.StampOf(fx.t0), Mutations: fx.catalogMuts}},
+			{Shard: shardmap.GlobalID, Time: backupfmt.UnixNanos(fx.t0.UnixNano()), Entry: logentry.Entry{LSN: 1, LeaderTime: ids.StampOf(fx.t0), Mutations: globalMuts}},
+			{Shard: fx.srcShard, Time: backupfmt.UnixNanos(fx.t0.UnixNano()), Entry: logentry.Entry{LSN: 1, LeaderTime: ids.StampOf(fx.t0), Mutations: []logentry.Mutation{
 				mustRowPut(t, fx.outTbl, []types.Value{types.StringValue(fx.src), types.Int64Value(0), types.Int64Value(0), types.Int64Value(99), types.StringValue(faults.outLabel)}),
 				mustRowPut(t, fx.tnMarkerTbl, []types.Value{types.StringValue(fx.src), types.Int64Value(0)}),
 				logentry.StreamAppend{Stream: fx.evStream.ID, Events: [][]byte{evBytes}},
@@ -475,8 +475,8 @@ func TestCheckPreSendUnendedOpOutcomes(t *testing.T) {
 				muts = append(muts, mustRowPut(t, fx.outTbl, []types.Value{types.StringValue(fx.src), types.Int64Value(0), types.Int64Value(1), types.Int64Value(99), types.StringValue(lbl)}))
 			}
 			entries := []backupcheck.PreSendEntry{
-				{Shard: shardmap.MetaID, Time: backupfmt.UnixNanos(fx.t0.UnixNano()), Entry: logentry.Entry{LSN: 1, LeaderTime: fx.t0, Mutations: fx.catalogMuts}},
-				{Shard: fx.srcShard, Time: backupfmt.UnixNanos(fx.t0.UnixNano()), Entry: logentry.Entry{LSN: 1, LeaderTime: fx.t0, Mutations: muts}},
+				{Shard: shardmap.MetaID, Time: backupfmt.UnixNanos(fx.t0.UnixNano()), Entry: logentry.Entry{LSN: 1, LeaderTime: ids.StampOf(fx.t0), Mutations: fx.catalogMuts}},
+				{Shard: fx.srcShard, Time: backupfmt.UnixNanos(fx.t0.UnixNano()), Entry: logentry.Entry{LSN: 1, LeaderTime: ids.StampOf(fx.t0), Mutations: muts}},
 			}
 			var f checkcore.Findings
 			if err := backupcheck.CheckPreSend(backupcheck.PreSendInput{
@@ -525,13 +525,13 @@ func TestCheckPreSendManualTriggerPerEntryPairing(t *testing.T) {
 	checkCase := func(t *testing.T, prefix history.BackupPrefix, globalEntries [][]logentry.Mutation) []history.Violation {
 		t.Helper()
 		entries := []backupcheck.PreSendEntry{
-			{Shard: shardmap.MetaID, Time: backupfmt.UnixNanos(fx.t0.UnixNano()), Entry: logentry.Entry{LSN: 1, LeaderTime: fx.t0, Mutations: fx.catalogMuts}},
+			{Shard: shardmap.MetaID, Time: backupfmt.UnixNanos(fx.t0.UnixNano()), Entry: logentry.Entry{LSN: 1, LeaderTime: ids.StampOf(fx.t0), Mutations: fx.catalogMuts}},
 		}
 		for i, muts := range globalEntries {
 			entries = append(entries, backupcheck.PreSendEntry{
 				Shard: shardmap.GlobalID,
 				Time:  backupfmt.UnixNanos(fx.t0.UnixNano()),
-				Entry: logentry.Entry{LSN: logentry.LSN(i + 1), LeaderTime: fx.t0, Mutations: muts},
+				Entry: logentry.Entry{LSN: logentry.LSN(i + 1), LeaderTime: ids.StampOf(fx.t0), Mutations: muts},
 			})
 		}
 		var f checkcore.Findings
@@ -798,9 +798,13 @@ func TestCheckRestoreWithPrefix(t *testing.T) {
 				return
 			}
 			next := m.AppliedLSN() + 1
+			stamp := ids.StampOf(fx.t0)
+			if last, ok := m.LeaderTime().Get(); ok && last.Next() > stamp {
+				stamp = last.Next()
+			}
 			enc, err := logentry.EncodeEntry(logentry.Entry{
 				LSN:            next,
-				LeaderTime:     fx.t0,
+				LeaderTime:     stamp,
 				CatalogVersion: m.CatalogVersion(),
 				Mutations: []logentry.Mutation{
 					mustRowPut(t, fx.outTbl, []types.Value{types.StringValue(fx.src), types.Int64Value(0), types.Int64Value(1), types.Int64Value(99), types.StringValue("restored-corrupted")}),
@@ -912,7 +916,7 @@ func TestCheckPreSendReportsRestoredRowCellDefects(t *testing.T) {
 			}, tc.muts...)
 			enc, err := logentry.EncodeEntry(logentry.Entry{
 				LSN:        1,
-				LeaderTime: fx.t0,
+				LeaderTime: ids.StampOf(fx.t0),
 				Mutations:  muts,
 			})
 			if err != nil {

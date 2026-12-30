@@ -361,7 +361,7 @@ func precomputeMaxLeaderTimes(commits []history.Commit) []time.Time {
 	var cur time.Time
 	for i, c := range commits {
 		if e, err := logentry.DecodeEntry(c.LSN, c.Data); err == nil {
-			t := e.LeaderTime.UTC()
+			t := e.LeaderTime.Time().UTC()
 			if t.After(cur) {
 				cur = t
 			}

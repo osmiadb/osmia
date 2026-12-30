@@ -116,7 +116,7 @@ type Decider struct {
 	cfg    *Config
 	stage  *kvstage.Stage
 	target DeliverTarget
-	now    ids.EpochMicros
+	now    ids.Stamp
 	at     time.Time
 
 	// next is the LSN that the entry of the run gets, and usedLSN is true
@@ -144,7 +144,7 @@ type Decider struct {
 }
 
 // NewDecider returns a Decider for one run at leader time (now, at).
-func NewDecider(cfg *Config, stage *kvstage.Stage, target DeliverTarget, next logentry.LSN, now ids.EpochMicros, at time.Time) *Decider {
+func NewDecider(cfg *Config, stage *kvstage.Stage, target DeliverTarget, next logentry.LSN, now ids.Stamp, at time.Time) *Decider {
 	return &Decider{cfg: cfg, stage: stage, target: target, next: next, now: now, at: at}
 }
 
@@ -217,7 +217,7 @@ func CheckEmit(op commitrequest.OutboxEmit) error {
 		return errors.New("names the target 0, which is no Stream or Queue")
 	case op.TargetKind != outboxkey.OutboxTargetStream && op.TargetKind != outboxkey.OutboxTargetQueue:
 		return fmt.Errorf("has the kind of target %d, which has no meaning", op.TargetKind)
-	case p.EmittedAtMicros != 0 || p.OriginShardID != "":
+	case p.EmittedAtMicros != 0 || p.EmittedDate.IsSome() || p.OriginShardID != "":
 		return errors.New("has an event with a commit time or a shard, which the commit gives")
 	case outboxEventSize(p) > commitrequest.MaxOutboxGroupBytes:
 		return fmt.Errorf("has an event of %d bytes, more than the limit of the outbox", outboxEventSize(p))
@@ -391,7 +391,7 @@ type obGroupState struct {
 	// before the run. oldest is the commit time of the oldest event before
 	// the run, and removed is true when the run removed an event.
 	has, had bool
-	oldest   ids.EpochMicros
+	oldest   ids.Stamp
 	removed  bool
 }
 
@@ -513,6 +513,11 @@ func (d *Decider) Emit(e commitrequest.OutboxEmit, src keyspace.Tenant) kvstage.
 	d.usedLSN = true
 	p := e.Payload
 	p.EmittedAtMicros, p.OriginShardID = d.now, d.cfg.shardID
+	if date := ids.EpochMicrosOf(d.at); date != d.now.EpochMicros() {
+		p.EmittedDate = opt.Some(date)
+	} else {
+		p.EmittedDate = opt.None[ids.EpochMicros]()
+	}
 	payload, err := outboxkey.EncodeOutboxPayload(p)
 	if err != nil {
 		return kvstage.Fault[commitrequest.AssignedEmit](err)

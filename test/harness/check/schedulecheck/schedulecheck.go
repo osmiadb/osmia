@@ -167,8 +167,9 @@ type scheduleTrack struct {
 	// their order, and autoFires the entries of the firing that added cron
 	// ticks or counted times while the catalog of the Global Shard held the
 	// Schedule active.
-	fires     []scheduleFiring
-	autoFires []autoFire
+	fires      []scheduleFiring
+	autoFires  []autoFire
+	resetFloor opt.Val[ids.EpochMicros]
 }
 
 // autoFire is an entry of the firing at lsn that added cron cron ticks.
@@ -194,18 +195,44 @@ func (sc *Checker) track(id catalog.ObjectID) *scheduleTrack {
 	return t
 }
 
+// oracleBaseline computes the effective baseline independently from anchor,
+// bgResume, and st so the oracle does not share product reset matching.
+func oracleBaseline(anchor int64, bgResume opt.Val[ids.EpochMicros], st streamkey.ScheduleState) int64 {
+	if !st.HasResetBase {
+		base := anchor
+		if r, ok := bgResume.Get(); ok {
+			base = max(base, int64(r))
+		}
+		if st.HasLastScheduled {
+			base = max(base, int64(st.LastScheduledMicros))
+		}
+		return base
+	}
+	base := int64(st.ResetBaseMicros)
+	if anchor != int64(st.ReplacedAnchorMicros) {
+		base = max(base, anchor)
+	}
+	if r, ok := bgResume.Get(); ok && (!st.HasReplacedResume || r != st.ReplacedResumeMicros) {
+		base = max(base, int64(r))
+	}
+	return base
+}
+
+// oracleMatchesReset reports whether st records a reset baseline whose
+// replaced anchor and instance resume time equal anchor and bgResume.
+func oracleMatchesReset(st streamkey.ScheduleState, anchor int64, bgResume opt.Val[ids.EpochMicros]) bool {
+	if !st.HasResetBase || int64(st.ReplacedAnchorMicros) != anchor {
+		return false
+	}
+	r, hasR := bgResume.Get()
+	return st.HasReplacedResume == hasR && (!hasR || st.ReplacedResumeMicros == r)
+}
+
 // baseline returns the time after which the firing of the version v, whose
 // state is st, counts the scheduled times, floored by the latest RESUME
 // BACKGROUND commit time when present.
 func baseline(v *scheduleVersion, bgResume opt.Val[ids.EpochMicros], st streamkey.ScheduleState) int64 {
-	base := v.anchor
-	if r, ok := bgResume.Get(); ok {
-		base = max(base, int64(r))
-	}
-	if st.HasLastScheduled {
-		base = max(base, int64(st.LastScheduledMicros))
-	}
-	return base
+	return oracleBaseline(v.anchor, bgResume, st)
 }
 
 // skipped returns the number of the skipped times of st.
@@ -408,17 +435,26 @@ func (sc *Checker) checkFiring(env Env, lsn logentry.LSN, i int, at ids.EpochMic
 		}
 	}
 	counts := st.HasLastScheduled != old.HasLastScheduled || st.LastScheduledMicros != old.LastScheduledMicros || skipped(st) != skipped(old)
+	resetWritten := put != nil && put.HasResetBase && (!old.HasResetBase || put.ResetBaseMicros != old.ResetBaseMicros || put.ReplacedAnchorMicros != old.ReplacedAnchorMicros || put.HasReplacedResume != old.HasReplacedResume || put.ReplacedResumeMicros != old.ReplacedResumeMicros)
 	if counts && st.HasLastScheduled && old.HasLastScheduled && st.LastScheduledMicros < old.LastScheduledMicros {
-		add("CR-2", "moves the last counted time back from %s to %s", checkcore.MicrosText(int64(old.LastScheduledMicros)), checkcore.MicrosText(int64(st.LastScheduledMicros)))
+		if !old.HasResetBase || view == nil || int64(st.LastScheduledMicros) <= oracleBaseline(view.anchor, oldControl.ScheduleResumeMicros, old) {
+			add("CR-2", "moves the last counted time back from %s to %s", checkcore.MicrosText(int64(old.LastScheduledMicros)), checkcore.MicrosText(int64(st.LastScheduledMicros)))
+		}
 	}
 	if skipped(st) < skipped(old) || st.SkippedStillRunningCount < old.SkippedStillRunningCount {
 		add("CR-3", "lowers the counts of the skipped times from %d missed and %d still running to %d and %d", old.SkippedMissedCount, old.SkippedStillRunningCount, st.SkippedMissedCount, st.SkippedStillRunningCount)
 	}
 	isBGPauseTransition := !oldControl.BackgroundPaused && nextControl.BackgroundPaused && nextControl.BackgroundPausedAtMicros.IsSome()
+	if put != nil {
+		checkKeptReset(add, view, old, st, counts, oldControl.ScheduleResumeMicros)
+	}
 	switch {
 	case i < 0 && ((next != nil && view != next) || (isBGPauseTransition && view != nil)):
 		sc.checkLiquidation(add, view, next, old, st, cron, oldControl, nextControl)
 	case !counts && len(cron) == 0:
+		if resetWritten {
+			sc.checkReset(add, at, t, view, old, st, oldControl.ScheduleResumeMicros)
+		}
 	case i >= 0:
 		add("CR-3", "is of the transaction of operation %d, and counts scheduled times or adds cron ticks, which only the firing does", env.History.Ops[i].ID)
 	case view == nil:
@@ -455,7 +491,14 @@ func (sc *Checker) checkFiring(env Env, lsn logentry.LSN, i int, at ids.EpochMic
 				add("CR-5", "adds the cron tick %s of %s while the cron tick %s of %s before it is not settled and was never in the DLQ", eventTagOf(env.Streams, ce.ID), checkcore.MicrosText(ce.ScheduledAt), eventTagOf(env.Streams, lastCron.ID), checkcore.MicrosText(lastCron.ScheduledAt))
 			}
 			if ce.ScheduledAt <= lastCron.ScheduledAt {
-				add("CR-2", "adds the cron tick %s of %s, and the cron tick %s before it has the scheduled time %s", eventTagOf(env.Streams, ce.ID), checkcore.MicrosText(ce.ScheduledAt), eventTagOf(env.Streams, lastCron.ID), checkcore.MicrosText(lastCron.ScheduledAt))
+				floor, hasFloor := t.resetFloor.Get()
+				if !hasFloor || ids.EpochMicros(ce.ScheduledAt) <= floor || floor >= ids.EpochMicros(lastCron.ScheduledAt) {
+					add("CR-2", "adds the cron tick %s of %s, and the cron tick %s before it has the scheduled time %s", eventTagOf(env.Streams, ce.ID), checkcore.MicrosText(ce.ScheduledAt), eventTagOf(env.Streams, lastCron.ID), checkcore.MicrosText(lastCron.ScheduledAt))
+				} else {
+					t.resetFloor = opt.None[ids.EpochMicros]()
+				}
+			} else if t.resetFloor.IsSome() {
+				t.resetFloor = opt.None[ids.EpochMicros]()
 			}
 			if t.lastCronLeft && sc.unsettledTicks(env, t.id) > 0 {
 				sc.scenes[SceneScheduleFiresPastUnsettled]++
@@ -470,6 +513,71 @@ func (sc *Checker) checkFiring(env Env, lsn logentry.LSN, i int, at ids.EpochMic
 	if next != nil {
 		t.global = next
 	}
+}
+
+// checkKeptReset checks the reset baseline that an entry leaves in the state
+// of the firing, which the checks of the later entries count from: an entry
+// that counts moves a kept reset to its last counted time and keeps what it
+// replaced, and an entry drops a reset only when the anchor and the instance
+// resume time are not after the time from which the firing goes on.
+func checkKeptReset(add func(invariant, format string, args ...any), view *scheduleVersion, old, st streamkey.ScheduleState, counts bool, bgResume opt.Val[ids.EpochMicros]) {
+	switch {
+	case counts && st.HasResetBase:
+		if st.ResetBaseMicros != st.LastScheduledMicros {
+			add("CR-3", "counts up to %s and leaves its reset baseline at %s", checkcore.MicrosText(int64(st.LastScheduledMicros)), checkcore.MicrosText(int64(st.ResetBaseMicros)))
+		}
+		if old.HasResetBase && (st.ReplacedAnchorMicros != old.ReplacedAnchorMicros || st.HasReplacedResume != old.HasReplacedResume || st.ReplacedResumeMicros != old.ReplacedResumeMicros) {
+			add("CR-3", "counts scheduled times and changes the anchor or resume time that its reset replaced")
+		}
+	case old.HasResetBase && !st.HasResetBase:
+		if view == nil {
+			add("CR-3", "drops its reset baseline, and the catalog of the Global Shard has no Schedule")
+			return
+		}
+		from := int64(st.LastScheduledMicros)
+		if !counts {
+			from = oracleBaseline(view.anchor, bgResume, old)
+		}
+		if raw := oracleBaseline(view.anchor, bgResume, st); raw != from {
+			add("CR-3", "drops its reset baseline and goes on from %s, not from %s", checkcore.MicrosText(raw), checkcore.MicrosText(from))
+		}
+	}
+}
+
+// checkReset checks a reset-only state write committed after the clock
+// stepped strictly behind a planned time before the stored baseline.
+func (sc *Checker) checkReset(add func(invariant, format string, args ...any), at ids.EpochMicros, t *scheduleTrack, view *scheduleVersion, old, st streamkey.ScheduleState, bgResume opt.Val[ids.EpochMicros]) {
+	if view == nil {
+		add("CR-3", "resets its baseline, and the catalog of the Global Shard has no Schedule")
+		return
+	}
+	if view.def.PausedAt.IsSome() {
+		add("CR-4", "resets its baseline, and the catalog of the Global Shard holds the Schedule paused since %s", checkcore.MicrosText(view.paused))
+		return
+	}
+	if !oracleMatchesReset(st, view.anchor, bgResume) {
+		add("CR-3", "resets its baseline with replaced anchor or resume time that does not match the catalog")
+		return
+	}
+	if st.ResetBaseMicros != at {
+		add("CR-3", "resets its baseline to %s, which is not the entry date %s", checkcore.MicrosText(int64(st.ResetBaseMicros)), checkcore.MicrosText(int64(at)))
+		return
+	}
+	storedBase := baseline(view, bgResume, old)
+	if int64(at) >= storedBase {
+		add("CR-3", "resets its baseline to %s, which is not before the stored baseline %s", checkcore.MicrosText(int64(at)), checkcore.MicrosText(storedBase))
+		return
+	}
+	crossed, err := scheduleOracle(view.def.Cron, view.def.TimeZone, int64(at), storedBase-1)
+	if err != nil {
+		add("CR-1", "has a rule that the checks cannot read: %v", err)
+		return
+	}
+	if len(crossed) == 0 {
+		add("CR-3", "resets its baseline to %s with no planned time strictly between %s and %s", checkcore.MicrosText(int64(at)), checkcore.MicrosText(int64(at)), checkcore.MicrosText(storedBase))
+		return
+	}
+	t.resetFloor = opt.Some(at)
 }
 
 // checkFire checks an entry of the firing of the version view of t, at the
@@ -548,8 +656,9 @@ type liquidationInterval struct {
 // catalog-sync entry must count when control state moves from oldControl to
 // nextControl and a Schedule descriptor moves from view to next. It mirrors
 // catalog.ScheduleLiquidations: no interval is emitted when oldControl
-// already pauses background work, and coalesced create/alter/resume +
-// background-pause deltas emit the exact capped intervals.
+// already pauses background work, raw anchors are preserved so stored reset
+// baselines match, and intervals for rules already active in view are emitted
+// even when upTo <= anchor.
 func expectedLiquidations(oldControl, nextControl catalog.ControlState, view, next *scheduleVersion) []liquidationInterval {
 	if oldControl.BackgroundPaused {
 		return nil
@@ -557,12 +666,6 @@ func expectedLiquidations(oldControl, nextControl catalog.ControlState, view, ne
 	var bgPausedAt opt.Val[ids.EpochMicros]
 	if nextControl.BackgroundPaused {
 		bgPausedAt = nextControl.BackgroundPausedAtMicros
-	}
-	activeAnchor := func(anchor int64) int64 {
-		if r, ok := oldControl.ScheduleResumeMicros.Get(); ok {
-			return max(anchor, int64(r))
-		}
-		return anchor
 	}
 	capAt := func(upTo int64) int64 {
 		if at, ok := bgPausedAt.Get(); ok {
@@ -573,33 +676,27 @@ func expectedLiquidations(oldControl, nextControl catalog.ControlState, view, ne
 	var out []liquidationInterval
 	if next == nil {
 		if at, ok := bgPausedAt.Get(); ok && view != nil && !view.def.PausedAt.IsSome() {
-			if a := activeAnchor(view.anchor); a < int64(at) {
-				out = append(out, liquidationInterval{rule: view, anchor: a, upTo: int64(at)})
-			}
+			out = append(out, liquidationInterval{rule: view, anchor: view.anchor, upTo: int64(at)})
 		}
 		return out
 	}
-	nextAnchor := activeAnchor(next.anchor)
 	if view == nil || view.def.PausedAt.IsSome() {
-		if at, ok := bgPausedAt.Get(); ok && !next.def.PausedAt.IsSome() && nextAnchor < int64(at) {
-			out = append(out, liquidationInterval{rule: next, anchor: nextAnchor, upTo: int64(at)})
+		if at, ok := bgPausedAt.Get(); ok && !next.def.PausedAt.IsSome() && next.anchor < int64(at) {
+			out = append(out, liquidationInterval{rule: next, anchor: next.anchor, upTo: int64(at)})
 		}
 		return out
 	}
-	prevAnchor := activeAnchor(view.anchor)
-	if nextAnchor != prevAnchor {
-		if upTo := capAt(nextAnchor); upTo > prevAnchor {
-			out = append(out, liquidationInterval{rule: view, anchor: prevAnchor, upTo: upTo})
-		}
+	if next.anchor != view.anchor {
+		out = append(out, liquidationInterval{rule: view, anchor: view.anchor, upTo: capAt(next.anchor)})
 	}
 	switch {
 	case next.def.PausedAt.IsSome():
-		if upTo := capAt(next.paused); upTo > nextAnchor {
-			out = append(out, liquidationInterval{rule: next, anchor: nextAnchor, upTo: upTo})
+		if upTo := capAt(next.paused); next.anchor == view.anchor || upTo > next.anchor {
+			out = append(out, liquidationInterval{rule: next, anchor: next.anchor, upTo: upTo})
 		}
 	case bgPausedAt.IsSome():
-		if at, _ := bgPausedAt.Get(); int64(at) > nextAnchor {
-			out = append(out, liquidationInterval{rule: next, anchor: nextAnchor, upTo: int64(at)})
+		if at, _ := bgPausedAt.Get(); next.anchor == view.anchor || int64(at) > next.anchor {
+			out = append(out, liquidationInterval{rule: next, anchor: next.anchor, upTo: int64(at)})
 		}
 	}
 	return out
@@ -626,10 +723,7 @@ func (sc *Checker) checkLiquidation(add func(invariant, format string, args ...a
 	var times []int64
 	last := old
 	for _, iv := range intervals {
-		base := iv.anchor
-		if last.HasLastScheduled {
-			base = max(base, int64(last.LastScheduledMicros))
-		}
+		base := oracleBaseline(iv.anchor, oldControl.ScheduleResumeMicros, last)
 		ts, err := scheduleOracle(iv.rule.def.Cron, iv.rule.def.TimeZone, base, iv.upTo)
 		if err != nil {
 			add("CR-1", "has a rule that the checks cannot read: %v", err)
@@ -638,6 +732,9 @@ func (sc *Checker) checkLiquidation(add func(invariant, format string, args ...a
 		if n := len(ts); n > 0 {
 			times = append(times, ts...)
 			last.HasLastScheduled, last.LastScheduledMicros = true, ids.EpochMicros(ts[n-1])
+			if last.HasResetBase {
+				last.ResetBaseMicros = ids.EpochMicros(ts[n-1])
+			}
 		}
 	}
 	missed := st.SkippedMissedCount - old.SkippedMissedCount

@@ -4,7 +4,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
@@ -161,7 +160,7 @@ func TestSingleSnapshotPaginationAcrossARenameReadsTheStatementOfItsSnapshot(t *
 					idem := idempotency.NewTracker(1)
 					idem.Index().Group = []int{-1}
 					for _, lsn := range []logentry.LSN{1, 2, 3} {
-						idem.RecordCommit(lsn, opt.None[time.Time]())
+						idem.RecordCommit(lsn, opt.None[idempotency.CommitClock]())
 					}
 					idem.SetBoundSteps(3, []history.Step{{SQL: r.bound}, {SQL: r.bound}})
 					probes := probecheck.NewChecker(1)
@@ -480,8 +479,8 @@ func TestAWalkWithAPageThatStoppedWithNoRowReadsAStateOfItsWindow(t *testing.T) 
 			applyVersionsFixture(t, m, map[string][]*txmodel.TableVersion{"t": {{LSN: 1, Table: tbl, Rows: kRows(1, 2, 3)}, {LSN: 2, Table: tbl, Rows: excluded}}})
 			idem := idempotency.NewTracker(3)
 			idem.Index().Group = []int{-1, -1, -1}
-			idem.RecordCommit(1, opt.None[time.Time]())
-			idem.RecordCommit(2, opt.None[time.Time]())
+			idem.RecordCommit(1, opt.None[idempotency.CommitClock]())
+			idem.RecordCommit(2, opt.None[idempotency.CommitClock]())
 			idem.RecordMarkerCommit(ops, 1, 0)
 			idem.RecordMarkerCommit(ops, 2, 1)
 			probes := probecheck.NewChecker(3)
@@ -611,7 +610,7 @@ func TestAWalkOfATransactionThatCommittedReadsTheStateBeforeItsCommit(t *testing
 			idem := idempotency.NewTracker(4)
 			idem.Index().Group = []int{-1, -1, -1, -1}
 			for opIdx, lsn := range []logentry.LSN{1, 2, 3, 4} {
-				idem.RecordCommit(lsn, opt.None[time.Time]())
+				idem.RecordCommit(lsn, opt.None[idempotency.CommitClock]())
 				idem.RecordMarkerCommit(ops, lsn, opIdx)
 			}
 			probes := probecheck.NewChecker(4)
@@ -744,7 +743,7 @@ func TestAWalkOfASendOfAKeyThatFailedReadsAStateOfItsWindow(t *testing.T) {
 			idem.Index().Groups = []keyGroup{{Key: "key", Ops: []int{2, 3}, Marker: 7, RecordCommits: 1}}
 			idem.Index().Marker = []int64{0, 0, 7, 7}
 			for opIdx, lsn := range []logentry.LSN{1, 2, 3} {
-				idem.RecordCommit(lsn, opt.None[time.Time]())
+				idem.RecordCommit(lsn, opt.None[idempotency.CommitClock]())
 				idem.RecordMarkerCommit(ops, lsn, opIdx)
 			}
 			probes := probecheck.NewChecker(4)
@@ -846,7 +845,7 @@ func TestAWalkAcrossARenameOfASharedTableReadsItsRowsByItsID(t *testing.T) {
 			idem := idempotency.NewTracker(1)
 			idem.Index().Group = []int{-1}
 			for _, lsn := range []logentry.LSN{1, 2, 3} {
-				idem.RecordCommit(lsn, opt.None[time.Time]())
+				idem.RecordCommit(lsn, opt.None[idempotency.CommitClock]())
 			}
 			idem.RecordMarkerCommit([]history.Op{op}, 3, 0)
 			idem.SetBoundSteps(3, []history.Step{{SQL: bound}, {SQL: bound}})

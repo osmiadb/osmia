@@ -146,7 +146,7 @@ func buildIntegArchive(
 		muts = append(muts, baseMut[sid]...)
 		if len(muts) > 0 {
 			enc, err := logentry.EncodeEntry(logentry.Entry{
-				LSN: 1, LeaderTime: time.Unix(0, int64(tBase)).UTC(), Mutations: muts,
+				LSN: 1, LeaderTime: ids.StampOf(time.Unix(0, int64(tBase)).UTC()), Mutations: muts,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -410,7 +410,7 @@ func TestBackupCheckAgainstRealBackupRestore(t *testing.T) {
 	evID := [16]byte{1, 3, 5, 7, 9, 11, 13, 15, 2, 4, 6, 8, 10, 12, 14, 16}
 	grp := outboxkey.OutboxGroup{Src: srcTenant, Dst: dstTenant, Target: 1}
 	pos := outboxkey.OutboxPos{OriginShardMapEpoch: 1, SourceLSN: 1, EmitOrdinal: 0}
-	emitHour, ok := outboxkey.OutboxHour(ids.EpochMicros(tCut / 1000))
+	emitHour, ok := outboxkey.OutboxHour(ids.Stamp(tCut / 1000))
 	if !ok {
 		t.Fatal("OutboxHour failed")
 	}
@@ -419,14 +419,14 @@ func TestBackupCheckAgainstRealBackupRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	metaVal := outboxkey.EncodeOutboxEntry(outboxkey.OutboxEntry{
-		EventID: evID, EmittedAtMicros: ids.EpochMicros(tCut / 1000), EmitHour: emitHour,
+		EventID: evID, EmittedAtMicros: ids.Stamp(tCut / 1000), EmitHour: emitHour,
 	})
 	payloadKey, err := outboxkey.OutboxPayloadKey(emitHour, grp, pos)
 	if err != nil {
 		t.Fatal(err)
 	}
 	payloadVal, err := outboxkey.EncodeOutboxPayload(outboxkey.OutboxPayload{
-		EventID: evID, EmittedAtMicros: ids.EpochMicros(tCut / 1000), OriginShardID: shardmap.DataShardID(1), Columns: []byte("msg"),
+		EventID: evID, EmittedAtMicros: ids.Stamp(tCut / 1000), OriginShardID: shardmap.DataShardID(1), Columns: []byte("msg"),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -446,7 +446,7 @@ func TestBackupCheckAgainstRealBackupRestore(t *testing.T) {
 		shardmap.DataShardID(1): {{
 			meta: backupfmt.WalEntryMeta{LSN: 1, Time: tCut, ShardMapEpoch: 1},
 			entry: logentry.Entry{
-				LSN: 1, LeaderTime: time.Unix(0, int64(tCut)).UTC(), ShardMapEpoch: 1,
+				LSN: 1, LeaderTime: ids.StampOf(time.Unix(0, int64(tCut)).UTC()), ShardMapEpoch: 1,
 				Mutations: []logentry.Mutation{
 					logentry.TablePut{Key: metaKey, Value: metaVal},
 					logentry.TablePut{Key: payloadKey, Value: payloadVal},
@@ -457,7 +457,7 @@ func TestBackupCheckAgainstRealBackupRestore(t *testing.T) {
 		shardmap.DataShardID(2): {{
 			meta: backupfmt.WalEntryMeta{LSN: 1, Time: tDeliver, ShardMapEpoch: 1},
 			entry: logentry.Entry{
-				LSN: 1, LeaderTime: time.Unix(0, int64(tDeliver)).UTC(), ShardMapEpoch: 1,
+				LSN: 1, LeaderTime: ids.StampOf(time.Unix(0, int64(tDeliver)).UTC()), ShardMapEpoch: 1,
 				Mutations: []logentry.Mutation{logentry.TablePut{Key: inboxKey, Value: []byte{1}}},
 			},
 		}},
@@ -500,16 +500,19 @@ func TestBackupCheckAgainstRealBackupRestore(t *testing.T) {
 	t.Run("quiesced", func(t *testing.T) {
 		mem := vfs.NewMem()
 		rdir := "/restored/quiesced"
+		restoreClk := clock.NewVirtual(clock.Real{})
+		restoreAt := restoreClk.Freeze().Now
 		res, err := backup.Restore(ctx, backup.RestoreOptions{
 			FS: mem, Store: store, DataDir: rdir,
 			ToTime:  opt.Some(time.Unix(0, int64(tCut)).UTC()),
 			Quiesce: true,
+			Clock:   restoreClk,
 			NewDBID: opt.Some(newID),
 		})
 		if err != nil {
 			t.Fatalf("backup.Restore --quiesce: %v", err)
 		}
-		pausedAt := ids.EpochMicrosOf(time.Unix(0, int64(tCut)).UTC())
+		pausedAt := ids.EpochMicrosOf(restoreAt)
 		f := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
 			ArchiveObjects: objs, RestoredFS: mem, RestoredDir: rdir,
@@ -792,12 +795,15 @@ func TestDMLJobFixupMatchesBackupCheck(t *testing.T) {
 			dir := "/stage/" + tc.name
 			shards, _ := stageArchiveForClone(t, store, mem, dir)
 			newHist := testHistoryFromDBID(t, newID, 1)
-			if _, err := backup.ApplyPreStartFixup(mem, dir, shards, newHist, tc.fixupMode, clock.Real{}); err != nil {
+			fixupClk := clock.NewVirtual(clock.Real{})
+			fixupAt := fixupClk.Freeze().Now
+			if _, err := backup.ApplyPreStartFixup(mem, dir, shards, newHist, tc.fixupMode, fixupClk); err != nil {
 				t.Fatalf("ApplyPreStartFixup: %v", err)
 			}
 			f := checkcore.NewFindings(nil, nil)
 			if err := backupcheck.CheckRestore(backupcheck.Input{
-				ArchiveObjects: objs, RestoredFS: mem, RestoredDir: dir, NewHistory: newHist, Mode: tc.checkMode, Findings: f,
+				ArchiveObjects: objs, RestoredFS: mem, RestoredDir: dir, NewHistory: newHist, Mode: tc.checkMode,
+				FixupFinishedAt: opt.Some(ids.EpochMicrosOf(fixupAt)), Findings: f,
 			}); err != nil {
 				t.Fatal(err)
 			}

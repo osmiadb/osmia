@@ -257,8 +257,8 @@ func checkWALAndEV12(
 									activePuts[recordKey{objID: objID, tenant: tn, eventID: [16]byte(rest[1:])}] = true
 								}
 							case consumerMarkInStreamPending, consumerMarkOutOfStreamPend:
-								if len(rest) == 1+16+16 {
-									pendingPuts[recordKey{objID: objID, tenant: tn, eventID: [16]byte(rest[17:])}] = true
+								if _, _, _, _, evID, derr := consumerkey.DecodeConsumerPendingKey(mut.Key); derr == nil {
+									pendingPuts[recordKey{objID: objID, tenant: tn, eventID: evID}] = true
 								}
 							case consumerMarkDLQ:
 								if len(rest) == 1+8+16 {
@@ -292,7 +292,7 @@ func checkWALAndEV12(
 							}
 						}
 					case bytes.HasPrefix(mut.Key, keys.StreamEvent.Tag()):
-						if streamID, tn, _, _, derr := streamkey.DecodeStreamByVisibleAtKey(mut.Key); derr == nil {
+						if streamID, tn, _, _, _, derr := streamkey.DecodeStreamByVisibleAtKey(mut.Key); derr == nil {
 							k := streamTenantKey{stream: streamID, tenant: tn}
 							c := streamVisDels[k]
 							c.byVisible++
@@ -322,7 +322,7 @@ func checkWALAndEV12(
 			}
 
 			explicitActions := explicitSettlementActions(in, e, sid, cm.LSN)
-			leaderMicros := ids.EpochMicros(e.LeaderTime.UnixMicro())
+			leaderMicros := e.EntryDate()
 			retentionDroppedBudget := map[ids.ObjectID]uint64{}
 			for _, cid := range slices.Sorted(maps.Keys(curDropped)) {
 				cur := curDropped[cid]

@@ -196,7 +196,7 @@ func (rt *consumerRouter) dropEventState(c *runConsumer, t *runCTenant, id [16]b
 		return false, ab.Into[bool]()
 	}
 	if pv.IsSome() {
-		if _, ab, ok := rt.core.removePending(c, t, in, pkey, ev.VisibleAt, ev, false).Unwrap(); !ok {
+		if _, ab, ok := rt.core.removePending(c, t, in, pkey, ev.Stamp, ev.VisibleAt, ev, false).Unwrap(); !ok {
 			return false, ab.Into[bool]()
 		}
 		dropped = true
@@ -265,7 +265,7 @@ func (rt *consumerRouter) migrate(c *runConsumer, t *runCTenant, id [16]byte, ev
 		if _, ab, ok := rt.core.queue(c, t, out, id, u.Place, p).Unwrap(); !ok {
 			return ab.Into[struct{}]()
 		}
-		if _, ab, ok := rt.core.removePending(c, t, in, pkey, u.Place.QueuedAt, ev, false).Unwrap(); !ok {
+		if _, ab, ok := rt.core.removePending(c, t, in, pkey, u.Place.Stamp, u.Place.QueuedAt, ev, false).Unwrap(); !ok {
 			return ab.Into[struct{}]()
 		}
 	} else {

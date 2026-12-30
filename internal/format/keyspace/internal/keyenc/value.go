@@ -18,6 +18,40 @@ func AppendTime(v []byte, at ids.EpochMicros) []byte {
 // at least 8 bytes.
 func DecodeTime(v []byte) ids.EpochMicros { return ids.EpochMicros(binary.BigEndian.Uint64(v)) }
 
+// AppendStamp appends the stamp s to the value v: 8 bytes of two's
+// complement in big-endian order.
+func AppendStamp(v []byte, s ids.Stamp) []byte {
+	return binary.BigEndian.AppendUint64(v, uint64(s))
+}
+
+// DecodeStamp reads a stamp that AppendStamp wrote at the start of v, which
+// has at least 8 bytes.
+func DecodeStamp(v []byte) ids.Stamp { return ids.Stamp(binary.BigEndian.Uint64(v)) }
+
+// DecodeStampKey decodes a stamp that AppendInt64Of wrote at the start of src.
+func DecodeStampKey(src []byte) (v ids.Stamp, rest []byte, err error) {
+	i, rest, err := DecodeInt64(src)
+	return ids.Stamp(i), rest, err
+}
+
+// AppendPlaceSeq appends a stamp, a visible_at time, and a sequence number to
+// key: the stamp and time as AppendInt64Of writes them, and 8 bytes of the
+// sequence number in big-endian order.
+func AppendPlaceSeq(key []byte, stamp ids.Stamp, at ids.EpochMicros, seq ids.StreamSeq) []byte {
+	return binary.BigEndian.AppendUint64(AppendInt64Of(AppendInt64Of(key, stamp), at), uint64(seq))
+}
+
+// DecodePlaceSeq reads the 24 bytes that AppendPlaceSeq appended, which are
+// all of rest. what names the mark of the key in the error.
+func DecodePlaceSeq(rest []byte, what string) (stamp ids.Stamp, at ids.EpochMicros, seq ids.StreamSeq, err error) {
+	if len(rest) != 24 {
+		return 0, 0, 0, fmt.Errorf("decode a key: the key has %d bytes after the mark %s, want 24", len(rest), what)
+	}
+	stamp, rest, _ = DecodeStampKey(rest)
+	at, rest, _ = DecodeEpochMicros(rest)
+	return stamp, at, ids.StreamSeq(binary.BigEndian.Uint64(rest)), nil
+}
+
 // AppendDuration appends the duration d to the value v as AppendTime appends
 // a time.
 func AppendDuration(v []byte, d ids.DurationMicros) []byte {

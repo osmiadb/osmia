@@ -22,7 +22,7 @@ import (
 
 func encodeCommit(t *testing.T, lsn logentry.LSN, at time.Time, muts ...logentry.Mutation) history.Commit {
 	t.Helper()
-	b, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: at, Mutations: muts})
+	b, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: ids.StampOf(at), Mutations: muts})
 	if err != nil {
 		t.Fatalf("EncodeEntry: %v", err)
 	}

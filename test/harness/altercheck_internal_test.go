@@ -490,7 +490,7 @@ func TestCheckTransactionsReportsATypeMismatchThatOnlyALaterChangeGives(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	late, err := logentry.EncodeEntry(logentry.Entry{LSN: last.LSN + 1, LeaderTime: e.LeaderTime})
+	late, err := logentry.EncodeEntry(logentry.Entry{LSN: last.LSN + 1, LeaderTime: e.LeaderTime.Next()})
 	if err != nil {
 		t.Fatal(err)
 	}

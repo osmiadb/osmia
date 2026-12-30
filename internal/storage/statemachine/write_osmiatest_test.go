@@ -14,6 +14,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/colpart"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/storagefixed"
@@ -65,7 +66,7 @@ func TestAViewDoesNotWaitWhileFlushIsBlocked(t *testing.T) {
 		before := it.m.AppliedLSN()
 		it.at = it.at.Add(time.Second)
 		rows := tablekey.TableRowGroupSpan(itTable)
-		data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: it.at, Mutations: []logentry.Mutation{logentry.TableDeleteRange{Lower: rows.Start, Upper: rows.End}}})
+		data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: ids.StampOf(it.at), Mutations: []logentry.Mutation{logentry.TableDeleteRange{Lower: rows.Start, Upper: rows.End}}})
 		if err != nil {
 			t.Fatal(err)
 		}

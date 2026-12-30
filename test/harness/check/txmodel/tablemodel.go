@@ -664,8 +664,10 @@ func (b *BatchRun) defaultVolatile(t *catalog.Table, pos int, row []history.Valu
 		if err != nil {
 			return history.Value{}, false
 		}
-		if !b.leaderTime.IsZero() && ts.After(b.leaderTime.Truncate(time.Microsecond).Add(time.Microsecond-1)) {
-			return history.Value{}, false
+		if stamp, ok := b.commitStamp.Get(); ok {
+			if commit := stamp.Time(); ts.After(commit.Truncate(time.Microsecond).Add(time.Microsecond - 1)) {
+				return history.Value{}, false
+			}
 		}
 		return v, true
 	}

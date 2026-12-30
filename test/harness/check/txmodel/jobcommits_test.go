@@ -88,7 +88,7 @@ func runJobCheck(t *testing.T, m *Model, shard ids.ShardID, lsn logentry.LSN, e 
 	if err != nil {
 		t.Fatalf("Decode: %v", err)
 	}
-	jc, ok := ClassifyJobCommit(m, opt.Some(shard), e.LeaderTime, ch)
+	jc, ok := ClassifyJobCommit(m, opt.Some(shard), opt.Some(e.LeaderTime), ch)
 	if !ok {
 		t.Fatalf("ClassifyJobCommit returned ok=false on shard %q for entry %+v", shard, e)
 	}
@@ -126,7 +126,7 @@ func seedBaseModel(t *testing.T, tbl *catalog.Table, rows ...[]types.Value) (*Mo
 		rvs = append(rvs, rv)
 		muts = append(muts, logentry.TablePut{Key: rk, Value: rv})
 	}
-	e := logentry.Entry{LSN: 1, CatalogVersion: 1, LeaderTime: time.Unix(1, 0).UTC(), Mutations: muts}
+	e := logentry.Entry{LSN: 1, CatalogVersion: 1, LeaderTime: ids.StampOf(time.Unix(1, 0).UTC()), Mutations: muts}
 	ch, err := m.Decode(e)
 	if err != nil {
 		t.Fatal(err)
@@ -181,7 +181,7 @@ func TestJobCommitsAllShapesAndNegativeMutations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := ClassifyJobCommit(m, opt.Some(shardmap.GlobalID), time.Time{}, regCh); ok {
+	if _, ok := ClassifyJobCommit(m, opt.Some(shardmap.GlobalID), opt.None[ids.Stamp](), regCh); ok {
 		t.Fatal("ClassifyJobCommit accepted Register on Data Shard")
 	}
 	var wrongShardVs []string
@@ -235,7 +235,7 @@ func TestJobCommitsAllShapesAndNegativeMutations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := ClassifyJobCommit(m, opt.Some(shardmap.GlobalID), time.Time{}, promCh); ok {
+	if _, ok := ClassifyJobCommit(m, opt.Some(shardmap.GlobalID), opt.None[ids.Stamp](), promCh); ok {
 		t.Fatal("ClassifyJobCommit accepted Promote on Data Shard")
 	}
 	renamedWO := woTbl.Clone()
@@ -291,7 +291,7 @@ func TestJobCommitsAllShapesAndNegativeMutations(t *testing.T) {
 		t.Fatal(err)
 	}
 	// F5: chunk on Meta Shard must be rejected by ClassifyJobCommit AND checkBackfillChunk.
-	if _, ok := ClassifyJobCommit(m, opt.Some(shardmap.MetaID), time.Time{}, chunkCh); ok {
+	if _, ok := ClassifyJobCommit(m, opt.Some(shardmap.MetaID), opt.None[ids.Stamp](), chunkCh); ok {
 		t.Fatal("ClassifyJobCommit accepted BackfillChunk on Meta Shard")
 	}
 	var chunkMetaVs []string
@@ -473,7 +473,7 @@ func TestJobCommitsAllShapesAndNegativeMutations(t *testing.T) {
 		Mutations: []logentry.Mutation{logentry.TableDelete{Key: keyspace.JobProgressKey(0, 0, jid)}},
 	}
 	cleanCh, _ := m.Decode(cleanEntry)
-	if _, ok := ClassifyJobCommit(m, opt.Some(shardmap.MetaID), time.Time{}, cleanCh); ok {
+	if _, ok := ClassifyJobCommit(m, opt.Some(shardmap.MetaID), opt.None[ids.Stamp](), cleanCh); ok {
 		t.Fatal("ClassifyJobCommit accepted ProgressCleanup on Meta Shard")
 	}
 	jc, vs = runJobCheck(t, m, shardmap.GlobalID, 9, cleanEntry)
@@ -487,7 +487,7 @@ func TestJobCommitsAllShapesAndNegativeMutations(t *testing.T) {
 		Mutations: []logentry.Mutation{logentry.TableDelete{Key: keyspace.JobKey(jid)}},
 	}
 	gcCh, _ := m.Decode(gcEntry)
-	if _, ok := ClassifyJobCommit(m, opt.Some(shardmap.GlobalID), time.Time{}, gcCh); ok {
+	if _, ok := ClassifyJobCommit(m, opt.Some(shardmap.GlobalID), opt.None[ids.Stamp](), gcCh); ok {
 		t.Fatal("ClassifyJobCommit accepted RetentionGC on Data Shard")
 	}
 	jc, vs = runJobCheck(t, m, shardmap.MetaID, 10, gcEntry)
@@ -1307,7 +1307,7 @@ func TestPurgeDropsModelRowCursor(t *testing.T) {
 	const sh2 = ids.ShardID("shard_2")
 	apply := func(lsn logentry.LSN, sh ids.ShardID, mut logentry.Mutation) {
 		t.Helper()
-		ch, derr := m.Decode(logentry.Entry{LSN: lsn, CatalogVersion: 2, LeaderTime: chunkLeaderTime, Mutations: []logentry.Mutation{mut}})
+		ch, derr := m.Decode(logentry.Entry{LSN: lsn, CatalogVersion: 2, LeaderTime: ids.StampOf(chunkLeaderTime), Mutations: []logentry.Mutation{mut}})
 		if derr != nil {
 			t.Fatal(derr)
 		}
@@ -1395,7 +1395,7 @@ func TestPendingAddOnDeleteLifecycleCommits(t *testing.T) {
 					t.Fatal(err)
 				}
 				e := logentry.Entry{
-					LSN: 1, CatalogVersion: 1, LeaderTime: time.Unix(1, 0).UTC(),
+					LSN: 1, CatalogVersion: 1, LeaderTime: ids.StampOf(time.Unix(1, 0).UTC()),
 					Mutations: []logentry.Mutation{
 						logentry.TablePut{Key: catalog.DescriptorKey(tableID), Value: mustEncodeDesc(t, tbl)},
 						logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "t"), Value: mustEncodeName(t, catalog.KindTable, tableID)},
@@ -1437,7 +1437,7 @@ func TestPendingAddOnDeleteLifecycleCommits(t *testing.T) {
 			}
 			recRun := makeJobRec(jid, tableID, jobfmt.StatusRunning{}, 0, 0)
 			regEntry := logentry.Entry{
-				LSN: 2, CatalogVersion: 2, LeaderTime: time.Unix(2, 0).UTC(),
+				LSN: 2, CatalogVersion: 2, LeaderTime: ids.StampOf(time.Unix(2, 0).UTC()),
 				Mutations: []logentry.Mutation{
 					logentry.TablePut{Key: catalog.DescriptorKey(tableID), Value: mustEncodeDesc(t, woTbl)},
 					logentry.TablePut{Key: catalog.DescriptorKey(tc.targetID), Value: mustEncodeDesc(t, woPeer)},
@@ -1514,7 +1514,7 @@ func TestPendingAddOnDeleteLifecycleCommits(t *testing.T) {
 				Cursor:        jobfmt.CursorAfterRow{TenantID: opt.None[string](), PrimaryKey: pk1},
 			})
 			chunkEntry := logentry.Entry{
-				LSN: 3, CatalogVersion: 2, LeaderTime: time.Unix(3, 0).UTC(),
+				LSN: 3, CatalogVersion: 2, LeaderTime: ids.StampOf(time.Unix(3, 0).UTC()),
 				Mutations: []logentry.Mutation{
 					logentry.TablePut{Key: keyspace.JobProgressKey(0, 0, jid), Value: prog},
 				},
@@ -1531,7 +1531,7 @@ func TestPendingAddOnDeleteLifecycleCommits(t *testing.T) {
 			}
 			recSucc := makeJobRec(jid, tableID, jobfmt.StatusSucceeded{FinishedAt: 4}, 0, 1)
 			finEntry := logentry.Entry{
-				LSN: 4, CatalogVersion: 3, LeaderTime: time.Unix(4, 0).UTC(),
+				LSN: 4, CatalogVersion: 3, LeaderTime: ids.StampOf(time.Unix(4, 0).UTC()),
 				Mutations: []logentry.Mutation{
 					logentry.TablePut{Key: catalog.DescriptorKey(tableID), Value: mustEncodeDesc(t, finTbl)},
 					logentry.TablePut{Key: catalog.DescriptorKey(tc.targetID), Value: mustEncodeDesc(t, finPeers[0])},
@@ -1550,7 +1550,7 @@ func TestPendingAddOnDeleteLifecycleCommits(t *testing.T) {
 			}
 			recKill := makeJobRec(jid, tableID, jobfmt.StatusKilled{FinishedAt: 4}, 1, 0)
 			abortEntry := logentry.Entry{
-				LSN: 4, CatalogVersion: 3, LeaderTime: time.Unix(4, 0).UTC(),
+				LSN: 4, CatalogVersion: 3, LeaderTime: ids.StampOf(time.Unix(4, 0).UTC()),
 				Mutations: []logentry.Mutation{
 					logentry.TablePut{Key: catalog.DescriptorKey(tableID), Value: mustEncodeDesc(t, abortTbl)},
 					logentry.TablePut{Key: catalog.DescriptorKey(tc.targetID), Value: mustEncodeDesc(t, abortPeers[0])},

@@ -16,6 +16,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -96,7 +97,7 @@ func TestLiveMachineReportsSE2WhenCheckpointMatchesView(t *testing.T) {
 		lsn := logentry.LSN(i)
 		data, err := logentry.EncodeEntry(logentry.Entry{
 			LSN:        lsn,
-			LeaderTime: time.Unix(int64(i), 0),
+			LeaderTime: ids.StampOf(time.Unix(int64(i), 0)),
 			Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte("k00"), Value: fmt.Appendf(nil, "v%d", i)}},
 		})
 		if err != nil {

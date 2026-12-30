@@ -16,6 +16,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
@@ -48,7 +49,7 @@ func seedWAL(t *testing.T, dir string, targetBytes int64) (lastLSN logentry.LSN,
 			val = val64
 		}
 		data, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime: time.Unix(1_700_000_000+int64(i), 0),
+			LeaderTime: ids.StampOf(time.Unix(1_700_000_000+int64(i), 0)),
 			Mutations:  []logentry.Mutation{logentry.TablePut{Key: fmt.Appendf(nil, "k%08d", i), Value: val}},
 		})
 		if err != nil {
@@ -206,7 +207,7 @@ func TestStartupReplayBoundsAndPostReplayGate(t *testing.T) {
 		var sawFull bool
 		for i := range 2000 {
 			data, err := logentry.EncodeEntry(logentry.Entry{
-				LeaderTime: time.Unix(1_700_000_500+int64(i), 0),
+				LeaderTime: ids.StampOf(time.Unix(1_700_000_500+int64(i), 0)),
 				Mutations:  []logentry.Mutation{logentry.TablePut{Key: fmt.Appendf(nil, "p%06d", i), Value: payload}},
 			})
 			if err != nil {

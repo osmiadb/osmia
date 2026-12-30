@@ -95,12 +95,12 @@ func (d *Decider) Deliver(op commitrequest.OutboxDeliver) kvstage.Step[struct{}]
 		shard  ids.ShardID
 	}
 	cutoffs := map[cutoffKey]opt.Val[outboxkey.OutboxCutoff]{}
-	committed := make([]ids.EpochMicros, len(op.Events))
+	committed := make([]ids.Stamp, len(op.Events))
 	dup := make([]bool, len(op.Events))
 	var g kvstage.PreloadGather
 	for i, e := range op.Events {
-		if e.Event.EmittedAt >= d.now && !defectOn(defectSkipsHLCAdvance) {
-			return kvstage.Fault[struct{}](fmt.Errorf("an event of EMIT ASYNC INTO committed at %d is delivered at %d, which is not after it", e.Event.EmittedAt, d.now))
+		if e.EmittedAtStamp >= d.now && !defectOn(defectSkipsHLCAdvance) {
+			return kvstage.Fault[struct{}](fmt.Errorf("an event of EMIT ASYNC INTO committed at %d is delivered at %d, which is not after it", e.EmittedAtStamp, d.now))
 		}
 		key, err := outboxkey.InboxDedupEventKey(dst, e.Event.EventID)
 		val, ab, ok := kvstage.Gather(&g, d.obLookup(key, err))
@@ -205,7 +205,7 @@ func (d *Decider) Deliver(op commitrequest.OutboxDeliver) kvstage.Step[struct{}]
 	for i := range kinds {
 		d.deliver[i].Kind = kinds[i]
 		if kinds[i] == commitrequest.OutboxDuplicate {
-			d.deliver[i].CommittedAt = committed[i].Time().In(d.at.Location())
+			d.deliver[i].CommittedAt = committed[i]
 		}
 	}
 	for _, i := range store {
@@ -224,7 +224,7 @@ func (d *Decider) Deliver(op commitrequest.OutboxDeliver) kvstage.Step[struct{}]
 
 // oldRetired scans un-swept retired_dedup hours older than the direct lookup
 // window and marks matching events as duplicates.
-func (d *Decider) oldRetired(dst keyspace.Tenant, hour uint64, events []commitrequest.OutboxDeliverEvent, dup []bool, committed []ids.EpochMicros) kvstage.Step[struct{}] {
+func (d *Decider) oldRetired(dst keyspace.Tenant, hour uint64, events []commitrequest.OutboxDeliverEvent, dup []bool, committed []ids.Stamp) kvstage.Step[struct{}] {
 	if hour < commitrequest.OutboxRetiredHours {
 		return kvstage.Ready(struct{}{})
 	}

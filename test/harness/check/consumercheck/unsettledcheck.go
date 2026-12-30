@@ -9,7 +9,10 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/workload"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
@@ -89,9 +92,21 @@ func (cc *Checker) checkWalk(env Env, rc history.ConsumeRecord) {
 	t, _ := workload.UnsettledTargetOf(w.Target)
 	what := fmt.Sprintf("record %d of the Consumers, a read of unsettled_events(%s) with %s", rc.Index, w.Target, w.Method)
 	var all *history.WalkPath
+	var visibleBefore map[uint64]bool
+	visibleLoaded := false
+	allowHidden := func(seq uint64) bool {
+		if !env.WallClockMovedFromLife.IsSome() {
+			return false
+		}
+		if !visibleLoaded {
+			visibleBefore = cc.visibleBeforeJumpSet(env, t, w.Tenant)
+			visibleLoaded = true
+		}
+		return visibleBefore[seq]
+	}
 	for i := range w.Paths {
 		p := &w.Paths[i]
-		cc.checkWalkPath(env, what, t, p, w.Links, w.Method != history.MethodQuery || p.Pages <= 1)
+		cc.checkWalkPath(env, what, t, p, w.Links, w.Method != history.MethodQuery || p.Pages <= 1, allowHidden)
 		if len(p.Rows) > 0 {
 			cc.scenes[pathScenes[p.Path]]++
 		}
@@ -130,11 +145,48 @@ var pathScenes = map[string]string{
 	workload.PathOrderingKey: SceneUnsettledOrderingKey, workload.PathDeliveryState: SceneUnsettledDeliveryState, workload.PathEventSeq: SceneUnsettledEventSeq,
 }
 
+// visibleBeforeJumpSet returns the sequence numbers of events of target t and
+// tenant that a committed entry made visible at a date at or after their
+// visible_at, so a later read of `_visible_at <= NOW()` can legitimately
+// return false after the wall clock jumps backward.
+func (cc *Checker) visibleBeforeJumpSet(env Env, t workload.UnsettledTarget, tenant string) map[uint64]bool {
+	target := canonicalTargetName(t.Name)
+	streams := map[logentry.StreamID]bool{}
+	for id, name := range cc.names {
+		if canonicalTargetName(name) != target {
+			continue
+		}
+		if d := cc.defs[id]; d != nil {
+			streams[logentry.StreamID(d.Stream)] = true
+		}
+	}
+	if t.Queue {
+		for sid := range env.EventSchema.StreamIDsOf(t.Name) {
+			streams[sid] = true
+		}
+	}
+	out := map[uint64]bool{}
+	for ce := range env.Streams.Events() {
+		if !streams[ce.Stream] {
+			continue
+		}
+		tn, hasTn := ce.Tenant.Get()
+		if (tenant == "") == hasTn || (hasTn && tn != tenant) {
+			continue
+		}
+		if alreadyVisibleBefore(env, opt.None[logentry.LSN](), ce, true, ids.EpochMicros(ce.VisibleAt)) {
+			out[ce.Seq] = true
+		}
+	}
+	return out
+}
+
 // checkWalkPath checks the rows of the path p of the read what of the target
 // t, with the rows of the table of its link that links holds, which its
 // snapshot read, or nil. oneSnapshot is whether all the pages of p read one
-// snapshot.
-func (cc *Checker) checkWalkPath(env Env, what string, t workload.UnsettledTarget, p *history.WalkPath, links map[int64]*string, oneSnapshot bool) {
+// snapshot. allowHidden reports whether a row with Visible == false was
+// already made visible before a wall-clock jump backward.
+func (cc *Checker) checkWalkPath(env Env, what string, t workload.UnsettledTarget, p *history.WalkPath, links map[int64]*string, oneSnapshot bool, allowHidden func(uint64) bool) {
 	seen := map[uint64]bool{}
 	for k, r := range p.Rows {
 		if seen[r.Seq] && p.Path == workload.PathDeliveryState && oneSnapshot {
@@ -147,9 +199,9 @@ func (cc *Checker) checkWalkPath(env Env, what string, t workload.UnsettledTarge
 			env.Findings.AddViolation("TX-3", "%s returned on the path %s the event %d twice", what, p.Path, r.Seq)
 		}
 		seen[r.Seq] = true
-		if msg := unsettledRowFault(r, t); msg != "" {
+		if msg := unsettledRowFault(r, t, r.Visible || !allowHidden(r.Seq)); msg != "" {
 			inv := "EV-2"
-			if !r.Visible {
+			if !r.Visible && !allowHidden(r.Seq) {
 				inv = "EV-5"
 			}
 			env.Findings.AddViolation(inv, "%s returned on the path %s the event %d, which %s", what, p.Path, r.Seq, msg)
@@ -186,10 +238,10 @@ func (cc *Checker) checkWalkPath(env Env, what string, t workload.UnsettledTarge
 }
 
 // unsettledRowFault returns what is wrong with the row r of the target t, or
-// "".
-func unsettledRowFault(r history.UnsettledRow, t workload.UnsettledTarget) string {
+// "". checkVisible controls whether !r.Visible is reported.
+func unsettledRowFault(r history.UnsettledRow, t workload.UnsettledTarget, checkVisible bool) string {
 	switch {
-	case !r.Visible:
+	case checkVisible && !r.Visible:
 		return "is not visible yet"
 	case r.State == workload.StatePending && (r.Delivered || r.Due != nil || r.DeliverCount != 0 || r.DeferCount != 0):
 		return fmt.Sprintf("waits for a delivery, with a delivery (%v), a deadline (%v), %d deliveries, and %d DEFERs", r.Delivered, r.Due != nil, r.DeliverCount, r.DeferCount)

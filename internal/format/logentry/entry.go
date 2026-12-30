@@ -19,9 +19,12 @@ type LSN uint64
 type Entry struct {
 	// LSN is the position of the entry in the log. The Journal gives it.
 	LSN LSN
-	// LeaderTime is the time of the leader for the entry. The leader times of
-	// the entries in LSN order do not go back.
-	LeaderTime time.Time
+	// LeaderTime is the stamp of the entry. The stamps of the entries in LSN
+	// order strictly increase.
+	LeaderTime ids.Stamp
+	// Date is the wall-clock date of the entry when it differs from
+	// LeaderTime. When None, the date is LeaderTime.EpochMicros().
+	Date opt.Val[ids.EpochMicros]
 	// CatalogVersion is the Meta catalog version carried by a Data Shard
 	// entry, or 0 on Meta entries where catalog mutations advance the catalog
 	// version to the entry LSN.
@@ -38,6 +41,15 @@ type Entry struct {
 	// Mutations are the absolute writes of the entry, in the order in which the
 	// State Machine applies them.
 	Mutations []Mutation
+}
+
+// EntryDate returns the wall-clock date of e: Date when set, and otherwise
+// LeaderTime.EpochMicros().
+func (e Entry) EntryDate() ids.EpochMicros {
+	if d, ok := e.Date.Get(); ok {
+		return d
+	}
+	return e.LeaderTime.EpochMicros()
 }
 
 // Mutation is one absolute write of an entry. A mutation gives the value that

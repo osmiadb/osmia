@@ -14,10 +14,12 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/stream"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
@@ -28,7 +30,7 @@ import (
 // decode stays within a bounded allocation, rejects invalid records with
 // ErrDataCorrupted, and produces a record that re-encodes deterministically.
 func FuzzDecodeRootRecord(f *testing.F) {
-	t0 := time.Date(2026, 11, 30, 9, 0, 0, 123456789, time.UTC)
+	t0 := ids.StampOf(time.Date(2026, 11, 30, 9, 0, 0, 123456000, time.UTC))
 	addRec := func(r record) {
 		b, err := r.encode()
 		if err != nil {
@@ -36,14 +38,14 @@ func FuzzDecodeRootRecord(f *testing.F) {
 		}
 		f.Add(b)
 	}
-	addRec(record{lsn: 1, leaderTime: t0, catalog: 1})
-	addRec(record{lsn: 10, leaderTime: t0, catalog: 3})
-	addRec(record{lsn: 5, leaderTime: t0, catalog: 0})
+	addRec(record{lsn: 1, leaderTime: opt.Some(t0), catalog: 1})
+	addRec(record{lsn: 10, leaderTime: opt.Some(t0), catalog: 3})
+	addRec(record{lsn: 5, leaderTime: opt.Some(t0), catalog: 0})
 
 	// Forward-compatible record carrying unknown fields.
 	withUnknown := &internalv1.AppliedRecord{
 		Lsn:            4,
-		LeaderTime:     timestamppb.New(t0),
+		LeaderTime:     timestamppb.New(t0.Time()),
 		CatalogVersion: 2,
 	}
 	var extra []byte
@@ -86,7 +88,7 @@ func FuzzDecodeRootRecord(f *testing.F) {
 		if err != nil {
 			t.Fatalf("round-trip decodeRecord: %v", err)
 		}
-		if rt.lsn != r.lsn || !rt.leaderTime.Equal(r.leaderTime) || rt.catalog != r.catalog {
+		if rt.lsn != r.lsn || rt.leaderTime != r.leaderTime || rt.catalog != r.catalog {
 			t.Fatalf("round-trip record mismatch: got %+v, want %+v", rt, r)
 		}
 	})
@@ -183,7 +185,7 @@ func FuzzApplyAndDigest(f *testing.F) {
 			lsn++
 			curTime = curTime.Add(time.Microsecond)
 			raw, err := logentry.EncodeEntry(logentry.Entry{
-				LeaderTime: curTime,
+				LeaderTime: ids.StampOf(curTime),
 				Mutations:  muts,
 			})
 			if err != nil {
@@ -336,15 +338,15 @@ func FuzzApplyAndDigest(f *testing.F) {
 				case 1:
 					if lsn == 0 {
 						badLSN = 2
-						bad, _ = logentry.EncodeEntry(logentry.Entry{LeaderTime: curTime})
+						bad, _ = logentry.EncodeEntry(logentry.Entry{LeaderTime: ids.StampOf(curTime)})
 					} else {
 						bad, _ = logentry.EncodeEntry(logentry.Entry{
-							LeaderTime: curTime.Add(-time.Second),
+							LeaderTime: ids.StampOf(curTime.Add(-time.Second)),
 						})
 					}
 				case 2:
 					bad, _ = logentry.EncodeEntry(logentry.Entry{
-						LeaderTime: curTime,
+						LeaderTime: ids.StampOf(curTime).Next(),
 						Mutations:  []logentry.Mutation{logentry.TablePut{Key: streamkey.StreamEndKey(1), Value: binary.BigEndian.AppendUint64(nil, 1)}},
 					})
 				case 3:

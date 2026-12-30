@@ -361,8 +361,10 @@ func (s *Shipper) completeBase(ctx context.Context, b *baseUploadState) error {
 		return errors.New("complete backup base manifest: database ID is unset")
 	}
 	lsn := b.held.LSN()
-	cutTime := b.held.LeaderTime().UTC()
-	if lsn == 0 || cutTime.IsZero() {
+	var cutTime time.Time
+	if s, ok := b.held.LeaderTime().Get(); ok && lsn != 0 {
+		cutTime = s.Time()
+	} else {
 		cutTime = b.cut.wall
 	}
 	prep, ready := b.manifest.Get()

@@ -166,7 +166,7 @@ func (d *streamDecider) emit(e commitrequest.StreamEmit) kvstage.Step[struct{}] 
 			after = e.Schedule.AfterMicros
 		}
 		sched := streamkey.StreamScheduled{
-			StreamEventRef: ref, Seq: seq, EmittedAt: d.now, VisibleAt: visibleAt, AfterMicros: after, Token: e.Schedule.Token,
+			StreamEventRef: ref, Seq: seq, Stamp: d.stamp, EmittedAt: d.now, VisibleAt: visibleAt, AfterMicros: after, Token: e.Schedule.Token,
 			Name: optionalOf(ev.HasName, ev.Name.Raw()), OrderingKey: optionalOf(ev.HasOrderingKey, ev.OrderingKey.Raw()),
 		}
 		if err := d.addScheduled(s, t, ev.EventID, sched); err != nil {
@@ -177,12 +177,12 @@ func (d *streamDecider) emit(e commitrequest.StreamEmit) kvstage.Step[struct{}] 
 			StreamEventRef: ref, EmittedAt: d.now, EventID: ev.EventID,
 			OrderingKey: optionalOf(ev.HasOrderingKey, ev.OrderingKey.Raw()),
 		}
-		if _, ab, ok := d.becomeVisible(s, t, seq, visibleAt, visible).Unwrap(); !ok {
+		if _, ab, ok := d.becomeVisible(s, t, seq, d.stamp, d.stamp, visibleAt, visible).Unwrap(); !ok {
 			return ab.Into[struct{}]()
 		}
 		d.leaveExpiry(lim, visibleAt)
 	}
-	d.added(s, t, wasLive, uint64(ref.Pos))
+	d.added(s, t, wasLive, uint64(ref.Pos), d.now)
 	assigned := commitrequest.AssignedEmit{EventID: ev.EventID, Seq: seq, EmittedAt: d.at, VisibleAt: d.at}
 	if scheduled {
 		assigned.VisibleAt = visibleAt.Time().In(d.at.Location())
@@ -233,13 +233,17 @@ func (d *streamDecider) place(s *runStream, ev *logentry.StreamEvent, emittedAt,
 	return streamkey.StreamEventRef{Pos: ids.StreamPos(pos), Size: uint32(ev.Size())}, nil
 }
 
-// added records that t, a tenant of s, got an event at the position pos:
-// the lowest position of t when t had no live event before, as wasLive
-// says, and the counts of t.
-func (d *streamDecider) added(s *runStream, t *runTenant, wasLive bool, pos uint64) {
+// added records that t, a tenant of s, got an event at the position pos with
+// emitted_at emittedAt: the lowest position of t when t had no live event
+// before, the maximum delay between the entry stamp and emittedAt, and the
+// counts of t.
+func (d *streamDecider) added(s *runStream, t *runTenant, wasLive bool, pos uint64, emittedAt ids.EpochMicros) {
 	if !wasLive {
 		t.has, t.stats.MinLivePos = true, ids.StreamPos(pos)
 		d.kv.Put(minPosKey(s, t), t.part, false)
+	}
+	if delay := d.stamp.DelaySince(emittedAt); delay > t.stats.MaxEmitDelay {
+		t.stats.MaxEmitDelay = delay
 	}
 	d.putStats(t)
 }
@@ -279,7 +283,7 @@ func (d *streamDecider) cancel(c commitrequest.StreamCancel) kvstage.Step[struct
 			StreamEventRef: ev.StreamEventRef, EmittedAt: ev.EmittedAt, EventID: c.EventID,
 			OrderingKey: ev.OrderingKey,
 		}
-		if _, ab, ok := d.addVisible(s, t, ev.Seq, ev.VisibleAt, byVisible).Unwrap(); !ok {
+		if _, ab, ok := d.addVisible(s, t, ev.Seq, d.stamp, ev.Stamp, ev.VisibleAt, byVisible).Unwrap(); !ok {
 			return ab.Into[struct{}]()
 		}
 		d.putStats(t)

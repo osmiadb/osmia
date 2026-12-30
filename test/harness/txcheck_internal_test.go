@@ -649,7 +649,7 @@ func TestCheckTransactionsAllowsExpiredShortTTLResend(t *testing.T) {
 		t.Fatal(err)
 	}
 	second := e
-	second.LeaderTime = lastE.LeaderTime.Add(2 * time.Second)
+	second.LeaderTime = lastE.LeaderTime.Add(ids.DurationMicrosOf(2 * time.Second))
 	secondData, err := logentry.EncodeEntry(second)
 	if err != nil {
 		t.Fatal(err)
@@ -681,7 +681,7 @@ func TestCheckTransactionsAllowsExpiredShortTTLResend(t *testing.T) {
 	// If the second commit happens before the short TTL expires without an
 	// intervening purge, TX-6 must still be reported.
 	early := second
-	early.LeaderTime = e.LeaderTime.Add(200 * time.Millisecond)
+	early.LeaderTime = e.LeaderTime.Add(ids.DurationMicrosOf(200 * time.Millisecond))
 	earlyData, err := logentry.EncodeEntry(early)
 	if err != nil {
 		t.Fatal(err)

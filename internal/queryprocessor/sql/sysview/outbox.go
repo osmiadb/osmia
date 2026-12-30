@@ -56,9 +56,13 @@ func readOutbox(c *Context, yield func(row systemviews.OutboxRow[types.Value]) e
 		if err != nil {
 			return err
 		}
-		oldest, ok := timeval.TimestampFromMicros(int64(meta.OldestEmittedAtMicros))
+		oldestMicros, err := outboxGroupOldestDate(c, shardID, g)
+		if err != nil {
+			return err
+		}
+		oldest, ok := timeval.TimestampFromMicros(int64(oldestMicros))
 		if !ok {
-			return fmt.Errorf("a group of EMIT ASYNC INTO has the commit time %d microseconds, outside the range of TIMESTAMP", meta.OldestEmittedAtMicros)
+			return fmt.Errorf("a group of EMIT ASYNC INTO has the commit time %d microseconds, outside the range of TIMESTAMP", oldestMicros)
 		}
 		srcType, src, err := c.outboxParty(g.Src)
 		if err != nil {
@@ -93,6 +97,63 @@ func readOutbox(c *Context, yield func(row systemviews.OutboxRow[types.Value]) e
 			LastErrorReason:  reason,
 		})
 	})
+}
+
+var errOutboxStop = errors.New("stop outbox scan")
+
+func outboxGroupOldestDate(c *Context, shardID ids.ShardID, g outboxkey.OutboxGroup) (ids.EpochMicros, error) {
+	span, err := outboxkey.OutboxEntrySpan(g)
+	if err != nil {
+		return 0, err
+	}
+	var (
+		pos   outboxkey.OutboxPos
+		ent   outboxkey.OutboxEntry
+		found bool
+	)
+	err = c.names()(span.Start, span.End, func(key, value []byte) error {
+		if err := c.Acct.Pass(len(key) + len(value)); err != nil {
+			return err
+		}
+		k, err := outboxkey.DecodeOutboxMetaKey(key)
+		if err != nil {
+			return err
+		}
+		e, err := outboxkey.DecodeOutboxEntry(value)
+		if err != nil {
+			return err
+		}
+		pos, ent, found = k.Pos, e, true
+		return errOutboxStop
+	})
+	if err != nil && !errors.Is(err, errOutboxStop) {
+		return 0, err
+	}
+	if !found {
+		return 0, fmt.Errorf("the shard %q has a group of EMIT ASYNC INTO with no event entry", shardID)
+	}
+	pkey, err := outboxkey.OutboxPayloadKey(ent.EmitHour, g, pos)
+	if err != nil {
+		return 0, err
+	}
+	var raw []byte
+	if err := c.names()(pkey, append(bytes.Clone(pkey), 0), func(key, value []byte) error {
+		if err := c.Acct.Pass(len(key) + len(value)); err != nil {
+			return err
+		}
+		raw = bytes.Clone(value)
+		return nil
+	}); err != nil {
+		return 0, err
+	}
+	if raw == nil {
+		return 0, fmt.Errorf("the shard %q has an event of EMIT ASYNC INTO without its payload", shardID)
+	}
+	p, err := outboxkey.DecodeOutboxPayload(raw)
+	if err != nil {
+		return 0, err
+	}
+	return p.Date(), nil
 }
 
 // outboxParty returns the tenant type and the tenant ID of the sender or

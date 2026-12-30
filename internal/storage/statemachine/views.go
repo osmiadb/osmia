@@ -9,7 +9,6 @@ import (
 	"math"
 	"slices"
 	"sync"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/closeonce"
 	"github.com/osmiadb/osmia/internal/cursor"
@@ -17,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/stream"
@@ -74,9 +74,9 @@ type View struct {
 // state before the first entry.
 func (v *View) LSN() logentry.LSN { return v.record.lsn }
 
-// LeaderTime returns the leader time of the entry whose state v reads, or the
-// zero time for the empty state before the first entry.
-func (v *View) LeaderTime() time.Time { return v.record.leaderTime }
+// LeaderTime returns the stamp of the entry whose state v reads, or None
+// for the empty state before the first entry.
+func (v *View) LeaderTime() opt.Val[ids.Stamp] { return v.record.leaderTime }
 
 // CatalogVersion returns the catalog version of the state that v reads: the
 // LSN of the last entry up to LSN that wrote or deleted a key of a kind of
@@ -208,7 +208,7 @@ type Views struct {
 	// the leader time of the entry at that LSN, and catalog is the catalog
 	// version at that LSN.
 	published  logentry.LSN
-	leaderTime time.Time
+	leaderTime opt.Val[ids.Stamp]
 	catalog    logentry.LSN
 	// stopped holds the error of a Machine that stopped after a failed write,
 	// or that closed. Then View fails.
@@ -286,7 +286,7 @@ var closedChan = func() chan struct{} {
 // time at and the catalog version catalog of that state. It closes the
 // channels of Wait up to lsn, and wakes the calls of View that wait for an
 // install.
-func (v *Views) start(tables *kv.EngineStore, streams *stream.Store, cols *columnar.Store, lsn logentry.LSN, at time.Time, catalog logentry.LSN) {
+func (v *Views) start(tables *kv.EngineStore, streams *stream.Store, cols *columnar.Store, lsn logentry.LSN, at opt.Val[ids.Stamp], catalog logentry.LSN) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.tables, v.streams, v.cols = tables, streams, cols
@@ -782,10 +782,10 @@ func (v *Views) Applied() (logentry.LSN, error) {
 	return v.published, v.stopped
 }
 
-// LeaderTime returns the leader time of the entry at the LSN that Applied
-// returns: the time that the next entry must not go back from. It returns
-// the zero time for the empty state.
-func (v *Views) LeaderTime() time.Time {
+// LeaderTime returns the stamp of the entry at the LSN that Applied returns:
+// the stamp that the next entry must be strictly after. It returns None for
+// the empty state.
+func (v *Views) LeaderTime() opt.Val[ids.Stamp] {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return v.leaderTime
@@ -802,7 +802,7 @@ func (v *Views) CatalogVersion() logentry.LSN {
 // holds, with at, the leader time of the entry at lsn, and catalog, the
 // catalog version after the entry at lsn. It closes the channels of Wait up
 // to lsn.
-func (v *Views) publish(lsn logentry.LSN, at time.Time, catalog logentry.LSN) {
+func (v *Views) publish(lsn logentry.LSN, at opt.Val[ids.Stamp], catalog logentry.LSN) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.published, v.leaderTime, v.catalog = lsn, at, catalog

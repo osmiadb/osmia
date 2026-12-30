@@ -73,7 +73,7 @@ func openItMachine(t *testing.T, fsys vfs.FS) *itMachine {
 func (it *itMachine) apply(muts ...logentry.Mutation) {
 	it.t.Helper()
 	it.at = it.at.Add(time.Second)
-	data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: it.at, Mutations: muts})
+	data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: ids.StampOf(it.at), Mutations: muts})
 	if err != nil {
 		it.t.Fatal(err)
 	}

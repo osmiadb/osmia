@@ -300,11 +300,12 @@ func TestTheFloorMakesTheEntriesOfAnEarlierTermUnnecessary(t *testing.T) {
 // fast: it keeps every entry, and checks the reads of a request against
 // each write range of each later entry.
 type model struct {
-	log      []modelEntry
-	floor    logentry.LSN
-	appended logentry.LSN
-	catalog  logentry.LSN
-	highest  uint64
+	log       []modelEntry
+	floor     logentry.LSN
+	appended  logentry.LSN
+	catalog   logentry.LSN
+	highest   uint64
+	lastStamp opt.Val[ids.Stamp]
 }
 
 // decide returns the expected decision of the model for req against the
@@ -338,12 +339,18 @@ func (m *model) decide(req Request) (Answer, []logentry.Mutation) {
 	if req.CatalogChange.IsSome() {
 		m.catalog = lsn
 	}
+	stamp := ids.StampOf(t0)
+	if prev, ok := m.lastStamp.Get(); ok && prev.Next() > stamp {
+		stamp = prev.Next()
+	}
+	m.lastStamp = opt.Some(stamp)
 	return Answer{
-		Kind:       Committed,
-		LSN:        lsn,
-		Ticket:     logentry.NewTicket(journalTerm, lsn),
-		CommitTime: t0,
-		CommitPos:  opt.Some(commitrequest.CommitPos{LSN: lsn, RefLSN: req.SharedSnapshot, CatalogVersion: ids.CatalogVersion(m.catalog)}),
+		Kind:        Committed,
+		LSN:         lsn,
+		Ticket:      logentry.NewTicket(journalTerm, lsn),
+		CommitTime:  t0,
+		CommitStamp: stamp,
+		CommitPos:   opt.Some(commitrequest.CommitPos{LSN: lsn, RefLSN: req.SharedSnapshot, CatalogVersion: ids.CatalogVersion(m.catalog)}),
 	}, mutations
 }
 
@@ -439,8 +446,16 @@ func TestTheAdjudicatorDecidesAsTheModel(t *testing.T) {
 				if !reflect.DeepEqual(e.Mutations, mutations) {
 					t.Fatalf("seed %d, step %d: the entry has the mutations %v, want %v", seed, i, e.Mutations, mutations)
 				}
-				if !e.LeaderTime.Equal(t0) {
-					t.Fatalf("seed %d, step %d: the entry has the leader time %s, want %s", seed, i, e.LeaderTime, t0)
+				var prevStamp opt.Val[ids.Stamp]
+				if got.LSN > floor+1 {
+					prevStamp = opt.Some(j.entry(t, got.LSN-1).LeaderTime)
+				}
+				wantStamp := ids.StampOf(t0)
+				if prev, ok := prevStamp.Get(); ok && prev.Next() > wantStamp {
+					wantStamp = prev.Next()
+				}
+				if e.LeaderTime != wantStamp {
+					t.Fatalf("seed %d, step %d: the entry has the stamp %v, want %v", seed, i, e.LeaderTime, wantStamp)
 				}
 				a.hist.AddApplied(got.Ticket, req.Writes)
 			}

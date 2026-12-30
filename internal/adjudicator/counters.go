@@ -15,6 +15,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -262,13 +263,13 @@ func (r *Alone) held(ctx context.Context) flusher {
 // values that it wrote. The caller holds the token of serial. The entry
 // writes no key that a request reads, so it does not join the history.
 func (a *Adjudicator) flush(ctx context.Context, marks []commitrequest.Mark) error {
-	now := a.clock.Now()
+	stamp, date := a.clock.Next(opt.None[ids.Stamp]())
 	entryCatalog, pos := a.entryMeta(false, false, 0, opt.None[logentry.LSN]())
-	mutations, filled, _ := a.fill(nil, marks, now, pos, nil, nil)
+	mutations, filled, _ := a.fill(nil, marks, date.Time(), pos, nil, nil)
 	if len(mutations) == 0 {
 		return nil
 	}
-	ticket, err := a.appender.append(ctx, now, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, commitrequest.DiskFullAllowInternal, mutations)
+	ticket, err := a.appender.append(ctx, stamp, date, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, commitrequest.DiskFullAllowInternal, mutations)
 	if err != nil {
 		return err
 	}
@@ -509,15 +510,15 @@ func (a *Adjudicator) SaveNumbers(ctx context.Context, saves []commitrequest.Sav
 		if err := a.lock(ctx); err != nil {
 			return err
 		}
-		now := a.clock.Now()
+		stamp, date := a.clock.Next(opt.None[ids.Stamp]())
 		entryCatalog, pos := a.entryMeta(false, false, 0, opt.None[logentry.LSN]())
-		mutations, filled, _ := a.fill(nil, marks, now, pos, nil, nil)
+		mutations, filled, _ := a.fill(nil, marks, date.Time(), pos, nil, nil)
 		if len(mutations) == 0 {
 			own = false
 			wait = laterTicket(wait, a.counters.floorTicketOf())
 			a.unlock()
 		} else {
-			ticket, err := a.appender.append(ctx, now, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, commitrequest.DiskFullAllowInternal, mutations)
+			ticket, err := a.appender.append(ctx, stamp, date, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, commitrequest.DiskFullAllowInternal, mutations)
 			if err == nil {
 				a.counters.appended(ticket, filled, nil)
 			}

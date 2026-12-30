@@ -13,6 +13,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
@@ -175,7 +176,7 @@ func walNames(t *testing.T, fsys vfs.FS) []string {
 func appendWaiting(t *testing.T, n *Node, key string) logentry.LSN {
 	t.Helper()
 	data, err := logentry.EncodeEntry(logentry.Entry{
-		LeaderTime: n.o.Clock.Now(),
+		LeaderTime: ids.StampOf(n.o.Clock.Now()),
 		Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte(key), Value: []byte("v")}},
 	})
 	if err != nil {

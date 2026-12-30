@@ -416,21 +416,23 @@ type deliveryStart struct {
 // the counts of the tenant that the entry writes, as the statement computes
 // it from NOW().
 type seekAt struct {
-	lsn logentry.LSN
-	to  syntax.SeekTo
-	at  ids.EpochMicros
-	seq uint64
+	lsn  logentry.LSN
+	to   syntax.SeekTo
+	at   ids.EpochMicros
+	seq  uint64
+	past bool
 }
 
 // takes reports whether the SEEK k takes the event e, whose Stream held it
 // as visible from the LSN heldAt: TO LATEST takes only the events that
-// became visible after its entry.
+// became visible after its entry. A SeekTimestamp committed at or before the
+// commit time (past == true) takes every event that becomes visible after it.
 func (k seekAt) takes(e consumerkey.ConsumerEvent, heldAt logentry.LSN) bool {
 	switch k.to {
 	case syntax.SeekLatest:
 		return heldAt > k.lsn
 	case syntax.SeekTimestamp:
-		return e.VisibleAt >= k.at
+		return (k.past && heldAt > k.lsn) || e.VisibleAt >= k.at
 	case syntax.SeekSeq:
 		return e.Seq >= ids.StreamSeq(k.seq)
 	case syntax.SeekEarliest:
@@ -1870,11 +1872,16 @@ func (cc *Checker) addSeeks(env Env, lsn logentry.LSN, s *cshard, stmts entryDLQ
 		case syntax.SeekTimestamp:
 			key, err := consumerkey.ConsumerTenantStatsKey(d.group.consumer, d.group.tenant)
 			v := s.kv[string(key)]
-			if err != nil || v == nil || v.stats.SeekFloor != consumerkey.SeekFloorTime {
+			if err != nil || v == nil || (v.stats.SeekFloor != consumerkey.SeekFloorTime && v.stats.SeekFloor != consumerkey.SeekFloorTimePast) {
 				break
 			}
 			k.at = v.stats.SeekFloorAt
-			if now := env.History.LeaderTime[lsn].UnixMicro(); k.at > ids.EpochMicros(now) {
+			k.past = v.stats.SeekFloor == consumerkey.SeekFloorTimePast
+			now := env.History.LeaderTime[lsn].UnixMicro()
+			if wantPast := k.at <= ids.EpochMicros(now); k.past != wantPast {
+				env.Findings.AddViolation("TX-3", "the committed entry at LSN %d of a SEEK TO TIMESTAMP of the Consumer %s %s saved SeekFloor %d for target %d microseconds at leader time %d, want past=%t", lsn, cc.consumerName(d.group.consumer), describeGroupTenant(d.group), v.stats.SeekFloor, k.at, now, wantPast)
+			}
+			if k.at > ids.EpochMicros(now) {
 				env.Findings.AddViolation("TX-3", "the committed entry at LSN %d of a SEEK TO TIMESTAMP of the Consumer %s %s takes the events from %d microseconds, after its leader time %d, and the place of the load is before NOW()", lsn, cc.consumerName(d.group.consumer), describeGroupTenant(d.group), k.at, now)
 			}
 		case syntax.SeekSeq:
@@ -2233,10 +2240,10 @@ func (cc *Checker) checkEntering(env Env, lsn logentry.LSN, g cgroup, ev cevent,
 		return
 	}
 	name, tag := cc.consumerName(ev.consumer), eventTagOf(env.Streams, ev.id)
-	if vis := a.val.event.VisibleAt; vis > now {
+	ce, hasEv := env.Streams.EventByID(ev.id)
+	if vis := a.val.event.VisibleAt; vis > now && !alreadyVisibleBefore(env, opt.Some(lsn), ce, hasEv, vis) {
 		env.Findings.AddViolation("EV-5", "the committed entry at LSN %d makes the event %s %s for the Consumer %s at %d microseconds, before its visible_at at %d", lsn, tag, describeCState(a), name, now, vis)
 	}
-	ce, hasEv := env.Streams.EventByID(ev.id)
 	if b.kind == ckOther {
 		canceledAt, hasCancel := ce.CanceledAt.Get()
 		dlqOf, hasDLQ := ce.DLQOf.Get()
@@ -2269,6 +2276,32 @@ func (cc *Checker) checkEntering(env Env, lsn logentry.LSN, g cgroup, ev cevent,
 			return
 		}
 	}
+}
+
+// alreadyVisibleBefore reports whether ce was already made visible by a
+// committed entry (strictly before beforeLSN when set) whose date was at or
+// after vis: either an unscheduled emission or a promotion from the scheduled
+// index. After a backward wall-clock jump, such an event remains visible even
+// when a later entry or query reads a date before vis.
+func alreadyVisibleBefore(env Env, beforeLSN opt.Val[logentry.LSN], ce checkcore.StreamEventView, hasEv bool, vis ids.EpochMicros) bool {
+	if !hasEv {
+		return false
+	}
+	limit, hasLimit := beforeLSN.Get()
+	entryOK := func(atLSN logentry.LSN) bool {
+		if hasLimit && atLSN >= limit {
+			return false
+		}
+		at, ok := env.History.LeaderTime[atLSN]
+		return ok && !at.IsZero() && vis <= ids.EpochMicros(at.UnixMicro())
+	}
+	if !ce.SchedAt.IsSome() && entryOK(ce.LSN) {
+		return true
+	}
+	if unschedAt, ok := ce.UnschedAt.Get(); ok && entryOK(unschedAt) {
+		return true
+	}
+	return false
 }
 
 // describeCState describes the state st of an event of a Consumer.

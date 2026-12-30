@@ -550,9 +550,10 @@ func TestScheduleAutofireFollowsDaylightSavingTime(t *testing.T) {
 	})
 }
 
-// When the clock of the operating system goes back, the leader time does
-// not: no scheduled time fires twice, and the next one waits until the
-// clock passes the leader time again.
+// When the clock of the operating system steps back over a planned time, the
+// firing resets its baseline to the new date and continues at each planned
+// time after it. A small step back that crosses no planned time neither resets
+// the baseline nor fires the same planned time twice.
 func TestScheduleAutofireWaitsWhenTheClockGoesBack(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -570,19 +571,33 @@ func TestScheduleAutofireWaitsWhenTheClockGoesBack(t *testing.T) {
 			if got := cl.tickTimes(t, "s", "cron"); !slices.Equal(got, []time.Time{start.Add(time.Minute)}) {
 				t.Fatalf("at %v, the cron ticks are %v, want the one of %v", start.Add(90*time.Second), got, start.Add(time.Minute))
 			}
-			control(`{"op":"clock","name":"` + faultOSClock + `","set":"` + start.Add(-2*time.Minute).Format(time.RFC3339) + `"}`)
+			// On --in-memory, AdvanceClock adds to a virtual offset on top of
+			// the OS clock; subtract that offset when setting the OS clock.
+			// Step back 10s (to start+80s) without crossing a planned time.
+			setClock(control, start.Add(80*time.Second-90*time.Second))
+			advance(t, cl, 15*time.Second)
+			if got := cl.scheduleStat(t, "s", "last_scheduled_at", "skipped_count"); !atOf(got[0]).Equal(start.Add(time.Minute)) || got[1].GetUint64Value() != 0 {
+				t.Fatalf("after a 10s step back, last_scheduled_at and skipped_count are %v, want %v and 0", got, start.Add(time.Minute))
+			}
+			// Step back over the planned time at start (to start-2m): baseline
+			// resets on the next firing check, and start is counted.
+			setClock(control, start.Add(-2*time.Minute-105*time.Second))
 			advance(t, cl, time.Minute)
 			if got := cl.tickTimes(t, "s", "cron"); len(got) != 1 {
-				t.Fatalf("after the clock went back and moved 1 minute, the cron ticks are %v, want the one of %v", got, start.Add(time.Minute))
+				t.Fatalf("after stepping back to %v, the cron ticks are %v, want the one of %v", start.Add(-time.Minute), got, start.Add(time.Minute))
 			}
 			if got := cl.scheduleStat(t, "s", "last_scheduled_at", "skipped_count"); !atOf(got[0]).Equal(start.Add(time.Minute)) || got[1].GetUint64Value() != 0 {
-				t.Fatalf("after the clock went back, last_scheduled_at and skipped_count are %v, want %v and 0", got, start.Add(time.Minute))
+				t.Fatalf("after stepping back to %v, last_scheduled_at and skipped_count are %v, want %v and 0", start.Add(-time.Minute), got, start.Add(time.Minute))
 			}
 			advance(t, cl, time.Minute)
-			advance(t, cl, 31*time.Second)
-			if got := cl.scheduleStat(t, "s", "last_scheduled_at", "skipped_count", "last_skip_reason"); !atOf(got[0]).Equal(start.Add(2*time.Minute)) ||
+			if got := cl.scheduleStat(t, "s", "last_scheduled_at", "skipped_count", "last_skip_reason"); !atOf(got[0]).Equal(start) ||
 				got[1].GetUint64Value() != 1 || got[2].GetStringValue() != "STILL_RUNNING" {
-				t.Fatalf("after the clock passed the leader time again, the state is %v, want %v counted as STILL_RUNNING", got, start.Add(2*time.Minute))
+				t.Fatalf("at %v after clock step back, the state is %v, want %v counted as STILL_RUNNING", start, got, start)
+			}
+			advance(t, cl, time.Minute)
+			if got := cl.scheduleStat(t, "s", "last_scheduled_at", "skipped_count", "last_skip_reason"); !atOf(got[0]).Equal(start.Add(time.Minute)) ||
+				got[1].GetUint64Value() != 2 || got[2].GetStringValue() != "STILL_RUNNING" {
+				t.Fatalf("at %v after clock step back, the state is %v, want %v counted as STILL_RUNNING", start.Add(time.Minute), got, start.Add(time.Minute))
 			}
 			if got := cl.tickTimes(t, "s", "cron"); len(got) != 1 {
 				t.Fatalf("the cron ticks are %v, want the one of %v alone", got, start.Add(time.Minute))

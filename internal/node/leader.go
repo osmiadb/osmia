@@ -173,7 +173,7 @@ func (n *Node) DatabaseHistory() opt.Val[ids.DatabaseHistory] {
 // active LeaderClock past t so no subsequent timestamp on this node (including
 // after a restart with a backward OS clock step) is at or before t.
 func (n *Node) AdvanceWatermarkFloor(t time.Time) error {
-	return n.termClock.AdvanceWatermarkFloor(t)
+	return n.termClock.AdvanceWatermarkFloor(ids.StampOf(t))
 }
 
 // CloseShardTime closes the leader timestamp on shardID and waits until every
@@ -187,7 +187,11 @@ func (n *Node) CloseShardTime(ctx context.Context, shardID ids.ShardID) (time.Ti
 	if err != nil {
 		return time.Time{}, err
 	}
-	return adj.CloseTime(ctx)
+	closed, err := adj.CloseTime(ctx)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return closed.Time(), nil
 }
 
 // ReserveClosedCut reserves a single closed timestamp across the node's shared
@@ -209,7 +213,7 @@ func (n *Node) ReserveClosedCut(ctx context.Context) (time.Time, error) {
 			return time.Time{}, err
 		}
 	}
-	return closed, nil
+	return closed.Time(), nil
 }
 
 // startTerm starts the Adjudicator of the term st of sh, on the state of sh,
@@ -469,7 +473,7 @@ func (a termAdjudicator) LeaderTime() time.Time {
 	if adj := a.sh.currentAdj(); adj != nil {
 		return adj.LeaderTime()
 	}
-	return a.n.termClock.Clock().Now()
+	return a.n.termClock.Clock().Now().Time()
 }
 
 // NewV7 returns a UUID of the term, or of the clock of the terms of the node

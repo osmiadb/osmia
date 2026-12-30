@@ -254,7 +254,7 @@ func TestConsumerBackfillDiskFullFinishesWorkAndExpirePropagatesDiskFull(t *test
 			t.Fatal(err)
 		}
 		entry, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime:     clk.Now(),
+			LeaderTime:     ids.StampOf(clk.Now()),
 			CatalogVersion: 1,
 			Mutations: []logentry.Mutation{
 				logentry.TablePut{Key: keyspace.NameKey(catalog.NoNamespace, catalog.PublicName), Value: pubName},
@@ -405,12 +405,21 @@ func TestFireScheduleReportsStatsCallback(t *testing.T) {
 }
 
 func TestWithDeliveryCompletedDefaultsAndZero(t *testing.T) {
-	c := adjudicatorConsumer(&catalog.Consumer{
+	c, err := adjudicatorConsumer(&catalog.Consumer{
 		ID: 1, Stream: 2, Start: catalog.StartLatest{},
 		DeliveryPolicy: catalog.DeliveryPolicy{AckWait: 1_000_000, MaxDeliver: 1, MaxDefer: 1},
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if c.CompletedMaxAgeMicros != catalog.ConsumerCompletedMaxAgeDefaultMicros || c.CompletedMaxSizeBytes != catalog.CompletedMaxSizeDefaultBytes {
 		t.Errorf("default consumer completed = (%d, %d), want (%d, %d)", c.CompletedMaxAgeMicros, c.CompletedMaxSizeBytes, catalog.ConsumerCompletedMaxAgeDefaultMicros, catalog.CompletedMaxSizeDefaultBytes)
+	}
+	if _, err := adjudicatorConsumer(&catalog.Consumer{
+		ID: 2, Stream: 2, Start: catalog.StartTime{At: 100},
+		DeliveryPolicy: catalog.DeliveryPolicy{AckWait: 1_000_000, MaxDeliver: 1, MaxDefer: 1},
+	}); err == nil {
+		t.Fatal("adjudicatorConsumer should fail when StartTime decision is pending")
 	}
 	s, err := adjudicatorSchedule(&catalog.Schedule{
 		ID: 3, Cron: "* * * * *", TimeZone: "UTC", MaxSizeBytes: 1 << 20, Anchor: catalog.StampAt(1),
@@ -455,7 +464,7 @@ func TestCompletedDueTriggersAgeZeroAndSize(t *testing.T) {
 			t.Fatal(err)
 		}
 		entry, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime:     clk.Now(),
+			LeaderTime:     ids.StampOf(clk.Now()),
 			CatalogVersion: 1,
 			Mutations:      []logentry.Mutation{logentry.TablePut{Key: consumerkey.CompletedShardCountsKey(id), Value: raw}},
 		})
@@ -476,9 +485,12 @@ func TestCompletedDueTriggersAgeZeroAndSize(t *testing.T) {
 		}()
 
 		// Future age, within size: not due, returns oldest + maxAge.
-		c := adjudicatorConsumer(&catalog.Consumer{ID: id, Stream: 8, Start: catalog.StartLatest{}, DeliveryPolicy: catalog.DeliveryPolicy{
+		c, err := adjudicatorConsumer(&catalog.Consumer{ID: id, Stream: 8, Start: catalog.StartLatest{}, DeliveryPolicy: catalog.DeliveryPolicy{
 			CompletedMaxAge: opt.Some[ids.DurationMicros](500), CompletedMaxSize: opt.Some[uint64](4 << 20),
 		}})
+		if err != nil {
+			t.Fatal(err)
+		}
 		at, due, err := completedDue(v, c, 200)
 		if err != nil || due || at != opt.Some[ids.EpochMicros](600) {
 			t.Fatalf("future age: (%v, %v, %v), want (Some(600), false, nil)", at, due, err)
@@ -557,7 +569,7 @@ func TestBuildConsumerSetSinglePassEquivalenceAndSharedCache(t *testing.T) {
 			t.Fatal(err)
 		}
 		entry, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime:     clk.Now(),
+			LeaderTime:     ids.StampOf(clk.Now()),
 			CatalogVersion: 1,
 			Mutations: []logentry.Mutation{
 				putName(catalog.NoNamespace, catalog.PublicName, catalog.PublicID, catalog.KindNamespace),
@@ -712,7 +724,7 @@ func TestBuildConsumerSetRejectsInvalidTenantTypeName(t *testing.T) {
 		inner := protowire.AppendVarint(protowire.AppendTag(nil, 3, protowire.VarintType), 1)
 		badDesc := protowire.AppendBytes(protowire.AppendTag(nil, 5, protowire.BytesType), inner)
 		entry, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime:     clk.Now(),
+			LeaderTime:     ids.StampOf(clk.Now()),
 			CatalogVersion: 1,
 			Mutations: []logentry.Mutation{
 				logentry.TablePut{Key: keyspace.NameKey(catalog.NoNamespace, catalog.PublicName), Value: pubName},
@@ -751,8 +763,12 @@ func TestVersionCacheBoundsToFourAndEvictsOldest(t *testing.T) {
 		m1 := openTestMachine(t, clk, ex)
 		m2 := openTestMachine(t, clk, ex)
 		applyVer := func(m *statemachine.Machine, ver logentry.LSN) {
+			stamp := ids.StampOf(clk.Now())
+			if last, ok := m.LeaderTime().Get(); ok && stamp <= last {
+				stamp = last.Next()
+			}
 			entry, err := logentry.EncodeEntry(logentry.Entry{
-				LeaderTime:     clk.Now(),
+				LeaderTime:     stamp,
 				CatalogVersion: ver,
 			})
 			if err != nil {

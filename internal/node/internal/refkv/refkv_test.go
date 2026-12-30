@@ -45,9 +45,9 @@ func (f fakeGlobal) Scan(lower, upper []byte, fn func(key, value []byte) error) 
 	return nil
 }
 
-func (f fakeGlobal) LSN() logentry.LSN            { return f.lsn }
-func (f fakeGlobal) CatalogVersion() logentry.LSN { return f.catalog }
-func (f fakeGlobal) LeaderTime() time.Time        { return time.Time{} }
+func (f fakeGlobal) LSN() logentry.LSN              { return f.lsn }
+func (f fakeGlobal) CatalogVersion() logentry.LSN   { return f.catalog }
+func (f fakeGlobal) LeaderTime() opt.Val[ids.Stamp] { return opt.None[ids.Stamp]() }
 
 func TestRootEncodeDecodeRoundTrip(t *testing.T) {
 	want := Root{LastRef: 11, Published: 19, Catalog: 7, Bytes: 4096}
@@ -328,9 +328,9 @@ func (g bulkGlobal) Scan(lower, _ []byte, fn func(k, v []byte) error) error {
 	return nil
 }
 
-func (bulkGlobal) LSN() logentry.LSN            { return 5 }
-func (bulkGlobal) CatalogVersion() logentry.LSN { return 2 }
-func (bulkGlobal) LeaderTime() time.Time        { return time.Time{} }
+func (bulkGlobal) LSN() logentry.LSN              { return 5 }
+func (bulkGlobal) CatalogVersion() logentry.LSN   { return 2 }
+func (bulkGlobal) LeaderTime() opt.Val[ids.Stamp] { return opt.None[ids.Stamp]() }
 
 func TestOpenRebuildBoundsMemtableMemory(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

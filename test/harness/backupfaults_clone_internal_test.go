@@ -62,7 +62,7 @@ func TestSnapshotTableRowsByNameRowCell(t *testing.T) {
 		})
 		enc, err := logentry.EncodeEntry(logentry.Entry{
 			LSN:        1,
-			LeaderTime: time.Unix(1, 0).UTC(),
+			LeaderTime: ids.StampOf(time.Unix(1, 0).UTC()),
 			Mutations:  muts,
 		})
 		if err != nil {

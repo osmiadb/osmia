@@ -120,7 +120,7 @@ func pageStream(t *testing.T, kt keyspace.Tenant, n int, payloadBytes int) (*str
 		if err != nil {
 			t.Fatal(err)
 		}
-		tx.keys[string(bySeq)] = streamkey.EncodeStreamBySeqValue(streamkey.StreamBySeqValue{StreamEventRef: ref, EmittedAt: ids.EpochMicros(at), VisibleAt: ids.EpochMicros(at)})
+		tx.keys[string(bySeq)] = streamkey.EncodeStreamBySeqValue(streamkey.StreamBySeqValue{StreamEventRef: ref, Stamp: ids.Stamp(at), EmittedAt: ids.EpochMicros(at), VisibleAt: ids.EpochMicros(at)})
 		byTime, err := streamkey.StreamByEmittedAtKey(pageStreamID, kt, ids.EpochMicros(at), ids.StreamSeq(seq))
 		if err != nil {
 			t.Fatal(err)

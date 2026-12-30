@@ -357,7 +357,7 @@ func (r *smRun) define(t *smTable) error {
 // replica.
 func (r *smRun) apply(muts ...logentry.Mutation) error {
 	r.at = r.at.Add(time.Second)
-	data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: r.at, Mutations: muts})
+	data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: ids.StampOf(r.at), Mutations: muts})
 	if err != nil {
 		return err
 	}

@@ -148,7 +148,7 @@ func (e *Engine) upkeepOn(ctx context.Context, s *sender) (done bool, err error)
 	if !sweep {
 		return true, nil
 	}
-	hour, _ := outboxkey.OutboxHour(ids.EpochMicrosOf(leader.LeaderTime()))
+	hour, _ := outboxkey.OutboxHour(leader.LeaderTime())
 	if hour < math.MaxInt64/outboxkey.MicrosPerHour {
 		if next := time.UnixMicro(int64(hour+1) * outboxkey.MicrosPerHour); e.upkeep.due.IsZero() || next.Before(e.upkeep.due) {
 			e.upkeep.due = next
@@ -161,7 +161,7 @@ func (e *Engine) upkeepOn(ctx context.Context, s *sender) (done bool, err error)
 	if swept {
 		return true, nil
 	}
-	ans, err := e.committer.CommitOutbox(ctx, sh.ID(), commitrequest.OutboxSweep{PartialFrom: partialFrom}, time.Time{})
+	ans, err := e.committer.CommitOutbox(ctx, sh.ID(), commitrequest.OutboxSweep{PartialFrom: partialFrom}, opt.None[ids.Stamp]())
 	if err != nil {
 		return false, err
 	}
@@ -218,12 +218,12 @@ func (e *Engine) retire(ctx context.Context, sh Shard, key, value []byte) error 
 	if err != nil {
 		return err
 	}
-	after := r.AckTimeMicros.Time()
+	after := opt.Some(r.AckTimeMicros)
 	for ids := range slices.Chunk(r.EventIDs, commitrequest.MaxOutboxEvents) {
 		if err := e.transport.Retire(ctx, k.Group.Dst, ids, after); err != nil {
 			return err
 		}
 	}
-	_, err = e.committer.CommitOutbox(ctx, sh.ID(), commitrequest.OutboxClearPendingRetire{Dst: k.Group.Dst, AckLSN: uint64(k.AckLSN)}, time.Time{})
+	_, err = e.committer.CommitOutbox(ctx, sh.ID(), commitrequest.OutboxClearPendingRetire{Dst: k.Group.Dst, AckLSN: uint64(k.AckLSN)}, opt.None[ids.Stamp]())
 	return err
 }

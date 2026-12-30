@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
@@ -68,7 +69,7 @@ func TestWriteCostSmallRowEightShardsBounded(t *testing.T) {
 				ans, err := adj.Commit(t.Context(), commitrequest.Request{
 					Snapshot:           sh.log.CommittedLSN(),
 					BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
-					MinCommitTime:      baseTime.Add(time.Duration(j)),
+					MinCommitTime:      opt.Some(ids.StampOf(baseTime.Add(time.Duration(j)))),
 					Mutations: []logentry.Mutation{
 						logentry.TablePut{
 							Key:   mixKey(fmt.Sprintf("s%d", id), uint64(id)<<32|uint64(j)),

@@ -126,14 +126,14 @@ func TestDMLJobKeyPlacementAndSyncRules(t *testing.T) {
 	} {
 		t.Run("SH-3/"+tc.name, func(t *testing.T) {
 			metaEntry, err := logentry.EncodeEntry(logentry.Entry{
-				LeaderTime: time.Unix(100, 0).UTC(),
+				LeaderTime: ids.StampOf(time.Unix(100, 0).UTC()),
 				Mutations:  []logentry.Mutation{logentry.TablePut{Key: keyspace.IdCounterKey(), Value: []byte{1}}},
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
 			syncEntry, err := logentry.EncodeEntry(logentry.Entry{
-				LeaderTime:     time.Unix(101, 0).UTC(),
+				LeaderTime:     ids.StampOf(time.Unix(101, 0).UTC()),
 				CatalogVersion: 1,
 				Mutations:      []logentry.Mutation{logentry.TablePut{Key: tc.key, Value: []byte("bad")}},
 			})

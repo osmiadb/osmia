@@ -71,6 +71,7 @@ func FuzzDecodeTenant(f *testing.F) {
 	f.Add(uint64(1), keyenc.NoTenantMarker[:])
 	f.Add(uint64(keyenc.MaxTenantTypeID), bucketed)
 	f.Add(uint64(1), keyenc.AppendTimeSeq(nil, -1, 2))
+	f.Add(uint64(1), keyenc.AppendPlaceSeq(nil, 10, -1, 2))
 	f.Add(uint64(1), []byte{})
 	f.Fuzz(func(t *testing.T, typeID uint64, data []byte) {
 		n := len(data)
@@ -103,9 +104,23 @@ func FuzzDecodeTenant(f *testing.F) {
 		if n >= 8 {
 			var at ids.EpochMicros
 			var d ids.DurationMicros
-			fuzzcheck.Alloc(t, n, func() { at, d = keyenc.DecodeTime(data), keyenc.DecodeDuration(data) })
+			var st ids.Stamp
+			fuzzcheck.Alloc(t, n, func() {
+				at, d = keyenc.DecodeTime(data), keyenc.DecodeDuration(data)
+				st = keyenc.DecodeStamp(data)
+			})
 			fuzzcheck.SameBytes(t, "time", data[:8], keyenc.AppendTime(nil, at))
 			fuzzcheck.SameBytes(t, "duration", data[:8], keyenc.AppendDuration(nil, d))
+			fuzzcheck.SameBytes(t, "stamp", data[:8], keyenc.AppendStamp(nil, st))
+		}
+		{
+			var st ids.Stamp
+			var rest []byte
+			var err error
+			fuzzcheck.Alloc(t, n, func() { st, rest, err = keyenc.DecodeStampKey(data) })
+			if err == nil {
+				fuzzcheck.SameBytes(t, "stamp key", data[:n-len(rest)], keyenc.AppendInt64Of(nil, st))
+			}
 		}
 		{
 			var at ids.EpochMicros
@@ -114,6 +129,16 @@ func FuzzDecodeTenant(f *testing.F) {
 			fuzzcheck.Alloc(t, n, func() { at, seq, err = keyenc.DecodeTimeSeq(data, "of the test") })
 			if err == nil {
 				fuzzcheck.SameBytes(t, "time and sequence number", data, keyenc.AppendTimeSeq(nil, at, seq))
+			}
+		}
+		{
+			var st ids.Stamp
+			var at ids.EpochMicros
+			var seq ids.StreamSeq
+			var err error
+			fuzzcheck.Alloc(t, n, func() { st, at, seq, err = keyenc.DecodePlaceSeq(data, "of the test") })
+			if err == nil {
+				fuzzcheck.SameBytes(t, "place and sequence number", data, keyenc.AppendPlaceSeq(nil, st, at, seq))
 			}
 		}
 	})

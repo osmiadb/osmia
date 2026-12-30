@@ -41,24 +41,27 @@ func (c *adjustableClock) set(t time.Time) {
 
 func TestLeaderClockReserveClosedTimeStrictlyAdvances(t *testing.T) {
 	base := &adjustableClock{now: t0}
-	lc := NewLeaderClock(base, time.Time{})
+	lc := NewLeaderClock(base, opt.None[ids.Stamp]())
 	closed := lc.ReserveClosedTime()
-	if !closed.Equal(t0) {
-		t.Fatalf("ReserveClosedTime() = %v, want %v", closed, t0)
+	if closed != ids.StampOf(t0) {
+		t.Fatalf("ReserveClosedTime() = %d, want %d", closed, ids.StampOf(t0))
 	}
 	base.set(t0.Add(-time.Hour))
-	if got := lc.Now(); !got.After(closed) {
-		t.Fatalf("Now() after ReserveClosedTime and backward clock = %v, want > %v", got, closed)
+	if got := lc.StampNow(); got != closed.Next() {
+		t.Fatalf("StampNow() after ReserveClosedTime and backward clock = %d, want %d", got, closed.Next())
 	}
-	if got := lc.NowAtLeast(closed); !got.After(closed) {
-		t.Fatalf("NowAtLeast(closed) = %v, want > %v", got, closed)
+	if got := lc.Now(); got != ids.EpochMicrosOf(t0.Add(-time.Hour)) {
+		t.Fatalf("Now() after backward clock = %d, want %d", got, ids.EpochMicrosOf(t0.Add(-time.Hour)))
+	}
+	if got, _ := lc.Next(opt.Some(closed)); got <= closed {
+		t.Fatalf("Next(closed) = %d, want > %d", got, closed)
 	}
 	closed2 := lc.ReserveClosedTime()
-	if !closed2.After(closed) {
-		t.Fatalf("second ReserveClosedTime() = %v, want > %v", closed2, closed)
+	if closed2 <= closed {
+		t.Fatalf("second ReserveClosedTime() = %d, want > %d", closed2, closed)
 	}
-	if got := lc.Now(); !got.After(closed2) {
-		t.Fatalf("Now() after second ReserveClosedTime = %v, want > %v", got, closed2)
+	if got := lc.StampNow(); got != closed2.Next() {
+		t.Fatalf("StampNow() after second ReserveClosedTime = %d, want %d", got, closed2.Next())
 	}
 }
 
@@ -153,7 +156,7 @@ func TestCloseTimeWaitsForInFlightDecideAndWALCommit(t *testing.T) {
 		// Commit 1 already sampled T_0 = t0 inside decide and holds a.serial.
 		// Start CloseTime now: it reserves closed >= T_0 and must block until
 		// Commit 1 appends AND its entry is durably committed in WAL.
-		closeDone := make(chan time.Time, 1)
+		closeDone := make(chan ids.Stamp, 1)
 		closeErr := make(chan error, 1)
 		go func() {
 			closed, err := a.CloseTime(t.Context())
@@ -188,16 +191,16 @@ func TestCloseTimeWaitsForInFlightDecideAndWALCommit(t *testing.T) {
 		if !j.isCommitted(1) {
 			t.Fatal("entry 1 is not committed after CloseTime returned")
 		}
-		if e1.LeaderTime.After(closed) {
-			t.Fatalf("in-flight entry 1 time %v > closed %v", e1.LeaderTime, closed)
+		if e1.LeaderTime > closed {
+			t.Fatalf("in-flight entry 1 stamp %v > closed %v", e1.LeaderTime, closed)
 		}
 
 		// Subsequent commit must receive Entry.LeaderTime strictly after closed.
 		a.beforeFill = nil
 		ans2 := commit(t, a, write(1, "b"))
 		e2 := j.entryAt(ans2.LSN)
-		if !e2.LeaderTime.After(closed) {
-			t.Fatalf("subsequent entry time %v <= closed %v", e2.LeaderTime, closed)
+		if e2.LeaderTime <= closed {
+			t.Fatalf("subsequent entry stamp %v <= closed %v", e2.LeaderTime, closed)
 		}
 	})
 }
@@ -236,7 +239,7 @@ func TestCloseTimeAtStopWaitsForTheJournalAfterStopWaiting(t *testing.T) {
 			t.Fatalf("the commit after the limit of the stop = %+v, %v, want Unknown", ans, err)
 		}
 		clk.set(t0.Add(time.Second))
-		closed := make(chan time.Time, 1)
+		closed := make(chan ids.Stamp, 1)
 		go func() {
 			at, err := a.CloseTimeAtStop(t.Context())
 			if err != nil {
@@ -249,8 +252,8 @@ func TestCloseTimeAtStopWaitsForTheJournalAfterStopWaiting(t *testing.T) {
 			t.Error("CloseTimeAtStop returned before the Journal committed the entry")
 		}
 		j.releaseAll()
-		if at := <-closed; !at.Equal(t0.Add(time.Second)) {
-			t.Errorf("CloseTimeAtStop = %s, want %s", at, t0.Add(time.Second))
+		if at := <-closed; at != ids.StampOf(t0.Add(time.Second)) {
+			t.Errorf("CloseTimeAtStop = %v, want %v", at, ids.StampOf(t0.Add(time.Second)))
 		}
 	})
 }

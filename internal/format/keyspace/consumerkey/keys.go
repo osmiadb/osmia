@@ -40,9 +40,9 @@ import (
 // the same offsets from the first mark of the band:
 //
 //   - +0, the events that wait for a delivery, in the order of their
-//     delivery: prefix || mark || queued_at || enqueue_seq || event_id. The
-//     value is a ConsumerPending. ConsumerQueuePos says what the place of an
-//     event in this order is.
+//     delivery: prefix || mark || stamp || queued_at || enqueue_seq ||
+//     event_id. The value is a ConsumerPending. ConsumerQueuePos says what
+//     the place of an event in this order is.
 //   - +1, the events in process (in delivery, waiting for a redelivery, or
 //     deferred): prefix || mark || event_id. The value is a
 //     ConsumerInflight.
@@ -64,7 +64,7 @@ import (
 //     the Stream still has them: prefix || 0x08 || pos. The value is empty.
 //   - 0x09, the events that left the DLQ while the last SEEK still gives
 //     events in later entries, which it does not give: prefix || 0x09 ||
-//     visible_at || seq. The value is empty.
+//     stamp || visible_at || seq. The value is empty.
 //
 // The keys 0x02 to 0x09 are the state that a SEEK replaces
 // (ConsumerTransientSpan). The DLQ has the keys 0x0A to 0x0D, which a SEEK
@@ -353,15 +353,16 @@ func ConsumerPendingKey(consumerID ids.ObjectID, tenant keyspace.Tenant, b Consu
 
 // appendQueuePos appends the place pos as the keys have it.
 func appendQueuePos(key []byte, pos ConsumerQueuePos) []byte {
-	return binary.BigEndian.AppendUint64(keyenc.AppendInt64Of(key, pos.QueuedAt), uint64(pos.EnqueueSeq))
+	return binary.BigEndian.AppendUint64(keyenc.AppendInt64Of(keyenc.AppendInt64Of(key, pos.Stamp), pos.QueuedAt), uint64(pos.EnqueueSeq))
 }
 
 // DecodeConsumerPendingKey reads a key that ConsumerPendingKey made.
 func DecodeConsumerPendingKey(key []byte) (consumerID ids.ObjectID, tenant keyspace.Tenant, b ConsumerBand, pos ConsumerQueuePos, eventID [16]byte, err error) {
-	consumerID, tenant, b, rest, err := cutBandKey(key, bandPending, 8+8+16, "of an event that waits for a delivery")
+	consumerID, tenant, b, rest, err := cutBandKey(key, bandPending, 8+8+8+16, "of an event that waits for a delivery")
 	if err != nil {
 		return 0, keyspace.Tenant{}, 0, ConsumerQueuePos{}, eventID, err
 	}
+	pos.Stamp, rest, _ = keyenc.DecodeStampKey(rest)
 	pos.QueuedAt, rest, _ = keyenc.DecodeEpochMicros(rest)
 	pos.EnqueueSeq = EnqueueSeq(binary.BigEndian.Uint64(rest))
 	return consumerID, tenant, b, pos, [16]byte(rest[8:]), nil
@@ -617,24 +618,23 @@ func DecodeConsumerRedrivePosKey(key []byte) (consumerID ids.ObjectID, tenant ke
 	return consumerID, tenant, ids.StreamPos(binary.BigEndian.Uint64(rest)), nil
 }
 
-// ConsumerSeekSkipKey returns the key of the event of the tenant with the
-// visible_at visibleAt, in microseconds since the Unix epoch, and the
-// sequence number seq, which left the DLQ of the Consumer while its last
+// ConsumerSeekSkipKey returns the key of the event of the tenant at the place
+// (stamp, visibleAt, seq), which left the DLQ of the Consumer while its last
 // SEEK gives events in later entries, so that the SEEK does not give it.
-func ConsumerSeekSkipKey(consumerID ids.ObjectID, tenant keyspace.Tenant, visibleAt ids.EpochMicros, seq ids.StreamSeq) ([]byte, error) {
+func ConsumerSeekSkipKey(consumerID ids.ObjectID, tenant keyspace.Tenant, stamp ids.Stamp, visibleAt ids.EpochMicros, seq ids.StreamSeq) ([]byte, error) {
 	key, err := consumerKey(consumerID, tenant, consumerSeekSkipMark)
 	if err != nil {
 		return nil, err
 	}
-	return keyenc.AppendTimeSeq(key, visibleAt, seq), nil
+	return keyenc.AppendPlaceSeq(key, stamp, visibleAt, seq), nil
 }
 
 // DecodeConsumerSeekSkipKey reads a key that ConsumerSeekSkipKey made.
-func DecodeConsumerSeekSkipKey(key []byte) (consumerID ids.ObjectID, tenant keyspace.Tenant, visibleAt ids.EpochMicros, seq ids.StreamSeq, err error) {
-	consumerID, tenant, rest, err := cutConsumerKeySize(key, consumerSeekSkipMark, 8+8, "of an event that a SEEK does not give")
+func DecodeConsumerSeekSkipKey(key []byte) (consumerID ids.ObjectID, tenant keyspace.Tenant, stamp ids.Stamp, visibleAt ids.EpochMicros, seq ids.StreamSeq, err error) {
+	consumerID, tenant, rest, err := cutConsumerKeySize(key, consumerSeekSkipMark, 8+8+8, "of an event that a SEEK does not give")
 	if err != nil {
-		return 0, keyspace.Tenant{}, 0, 0, err
+		return 0, keyspace.Tenant{}, 0, 0, 0, err
 	}
-	visibleAt, seq, _ = keyenc.DecodeTimeSeq(rest, "of the events that a SEEK does not give")
-	return consumerID, tenant, visibleAt, seq, nil
+	stamp, visibleAt, seq, _ = keyenc.DecodePlaceSeq(rest, "of the events that a SEEK does not give")
+	return consumerID, tenant, stamp, visibleAt, seq, nil
 }

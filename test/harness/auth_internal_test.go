@@ -371,7 +371,7 @@ func TestCheckServerRunDetectsTokenLeaksInAllSurfaces(t *testing.T) {
 	}
 	data, err := logentry.EncodeEntry(logentry.Entry{
 		LSN:        1,
-		LeaderTime: time.Unix(1000, 0).UTC(),
+		LeaderTime: ids.StampOf(time.Unix(1000, 0).UTC()),
 		Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte("k"), Value: []byte("osmia_tok_COMMITLEAK")}},
 	})
 	if err != nil {

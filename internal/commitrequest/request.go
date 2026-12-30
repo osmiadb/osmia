@@ -147,12 +147,10 @@ type Request struct {
 	// TTLOrigin reports whether the entry holds row or column deletions
 	// produced by table TTL.
 	TTLOrigin bool
-	// MinCommitTime is the earliest leader time that the entry of the
-	// request can have. The Adjudicator moves its leader time forward to it
-	// when the leader time is before it, so that the entry comes after a
-	// time of another shard that the request carries. The zero Time puts
-	// no bound on the leader time.
-	MinCommitTime time.Time
+	// MinCommitTime is the earliest stamp of another shard that the entry of
+	// the request must follow. When Some, the Adjudicator chooses a stamp
+	// strictly after MinCommitTime.
+	MinCommitTime opt.Val[ids.Stamp]
 	// DiskFullPolicy declares how the request behaves when free disk space is
 	// below disk_write_stop_bytes. The zero value (DiskFullPolicyUnset) is
 	// fail-closed.
@@ -1189,9 +1187,11 @@ type Answer struct {
 	// Err is the error of Unknown.
 	Err error
 	// CommitTime is, for Committed with an entry, the leader time of the
-	// entry: the commit time of the request. It is at or after the
-	// MinCommitTime of the request.
+	// entry: the commit time of the request. It is strictly after the
+	// MinCommitTime of the request when set.
 	CommitTime time.Time
+	// CommitStamp is, for Committed with an entry, the stamp of the entry.
+	CommitStamp ids.Stamp
 	// CommitPos is, for Committed with an entry, the causal commit position
 	// of the entry. It holds no value on a Committed answer that wrote no
 	// entry.

@@ -254,6 +254,9 @@ func (h *schedHist) fire(at time.Time, last int, missed, still uint64, ticks ...
 	st := h.state
 	if last >= 0 {
 		st.HasLastScheduled, st.LastScheduledMicros = true, ids.EpochMicros(h.at(last, 0).UnixMicro())
+		if st.HasResetBase {
+			st.ResetBaseMicros = st.LastScheduledMicros
+		}
 	}
 	st.SkippedMissedCount += missed
 	st.SkippedStillRunningCount += still
@@ -280,6 +283,9 @@ func (h *schedHist) pause(at time.Time, last int, missed uint64) {
 	st := h.state
 	if last >= 0 {
 		st.HasLastScheduled, st.LastScheduledMicros = true, ids.EpochMicros(h.at(last, 0).UnixMicro())
+		if st.HasResetBase {
+			st.ResetBaseMicros = st.LastScheduledMicros
+		}
 	}
 	st.SkippedMissedCount += missed
 	if missed > 0 {
@@ -1070,6 +1076,168 @@ func TestScheduleCheckBackgroundPauseLiquidationAndResumeBaseline(t *testing.T) 
 		})
 		if vs := h.violations(""); len(vs) != 0 {
 			t.Fatalf("unexpected violations on pause->resume->pause: %v", vs)
+		}
+	})
+}
+
+func TestScheduleCheckResetValidationAndPostResetLifecycle(t *testing.T) {
+	putState := func(st streamkey.ScheduleState) []logentry.Mutation {
+		return []logentry.Mutation{logentry.TablePut{
+			Key:   streamkey.ScheduleStateKey(ids.ObjectID(uint64(cronSchedID))),
+			Value: streamkey.EncodeScheduleState(st),
+		}}
+	}
+	resumedCtrl := func(at time.Time) opt.Val[catalog.ControlState] {
+		return opt.Some(catalog.ControlState{
+			ScheduleResumeMicros: opt.Some(ids.EpochMicrosOf(at)),
+		})
+	}
+	resetEntry := func(h *schedHist, at, replacedAnchor time.Time, replacedResume opt.Val[ids.EpochMicros]) {
+		t.Helper()
+		st := h.state
+		st.SetReset(ids.EpochMicrosOf(at), ids.EpochMicrosOf(replacedAnchor), replacedResume)
+		h.state = st
+		h.entry(string(shardmap.GlobalID), at, -1, ApplyChanges{
+			SchedState: putState(st),
+		})
+	}
+
+	t.Run("valid reset and second tick accepted", func(t *testing.T) {
+		h := newSchedHist(t)
+		h.create(h.at(20, 10))
+		first := h.fire(h.at(21, 5), 21, 0, 0, h.at(21, 0))
+		h.settle(first[0], false)
+		resetEntry(h, h.at(0, 40), h.at(20, 10), opt.None[ids.EpochMicros]())
+		if vs := h.violations(""); len(vs) != 0 {
+			t.Fatalf("valid reset reported violations: %v", vs)
+		}
+		h.fire(h.at(1, 5), 1, 0, 0, h.at(1, 0))
+		if vs := h.violations(""); len(vs) != 0 {
+			t.Fatalf("second tick after reset reported violations: %v", vs)
+		}
+	})
+
+	// badFiring resets the baseline of a Schedule whose anchor is ahead, and
+	// then commits a firing of minute 1 whose state break changes.
+	badFiring := func(h *schedHist, breakState func(st *streamkey.ScheduleState)) {
+		h.create(h.at(20, 10))
+		resetEntry(h, h.at(0, 40), h.at(20, 10), opt.None[ids.EpochMicros]())
+		st := h.state
+		st.HasLastScheduled, st.LastScheduledMicros = true, ids.EpochMicros(h.at(1, 0).UnixMicro())
+		st.ResetBaseMicros = st.LastScheduledMicros
+		breakState(&st)
+		h.state = st
+		tick := h.tick(logentry.TickCron, h.at(1, 0), h.at(1, 5))
+		h.entry(string(shardmap.GlobalID), h.at(1, 5), -1, ApplyChanges{SchedState: putState(st)}, tick)
+		h.settle(tick, false)
+	}
+	wantCR3 := func(h *schedHist, says string) {
+		if !slices.ContainsFunc(h.violations("CR-3"), func(v history.Violation) bool { return strings.Contains(v.Message, says) }) {
+			h.t.Fatalf("the checks reported %v, want CR-3 that says %q", h.violations(""), says)
+		}
+	}
+
+	t.Run("firing that leaves the reset baseline and counts a time twice reported", func(t *testing.T) {
+		h := newSchedHist(t)
+		stale := ids.EpochMicrosOf(h.at(0, 40))
+		badFiring(h, func(st *streamkey.ScheduleState) { st.ResetBaseMicros = stale })
+		h.fire(h.at(1, 10), -1, 0, 0, h.at(1, 0))
+		wantCR3(h, "leaves its reset baseline at")
+	})
+
+	t.Run("firing that drops the reset while the anchor is ahead reported", func(t *testing.T) {
+		h := newSchedHist(t)
+		badFiring(h, func(st *streamkey.ScheduleState) {
+			st.HasResetBase, st.ResetBaseMicros, st.ReplacedAnchorMicros = false, 0, 0
+		})
+		wantCR3(h, "drops its reset baseline")
+	})
+
+	t.Run("second tick without reset reported", func(t *testing.T) {
+		h := newSchedHist(t)
+		h.create(h.at(0, 10))
+		first := h.fire(h.at(21, 5), 21, 20, 0, h.at(21, 0))
+		h.settle(first[0], false)
+		h.fire(h.at(1, 5), 1, 0, 0, h.at(1, 0))
+		vs := h.violations("CR-2")
+		if len(vs) == 0 {
+			t.Fatalf("second tick without reset reported %v, want CR-2", h.violations(""))
+		}
+	})
+
+	t.Run("reset with no planned time between reported", func(t *testing.T) {
+		h := newSchedHist(t)
+		h.create(h.at(0, 10))
+		first := h.fire(h.at(1, 5), 1, 0, 0, h.at(1, 0))
+		h.settle(first[0], false)
+		resetEntry(h, h.at(0, 40), h.at(0, 10), opt.None[ids.EpochMicros]())
+		vs := h.violations("CR-3")
+		if !slices.ContainsFunc(vs, func(v history.Violation) bool { return strings.Contains(v.Message, "no planned time strictly between") }) {
+			t.Fatalf("reset with no planned time between reported %v, want CR-3", h.violations(""))
+		}
+	})
+
+	t.Run("reset with wrong date reported", func(t *testing.T) {
+		h := newSchedHist(t)
+		h.create(h.at(20, 10))
+		st := h.state
+		st.SetReset(ids.EpochMicrosOf(h.at(0, 39)), ids.EpochMicrosOf(h.at(20, 10)), opt.None[ids.EpochMicros]())
+		h.state = st
+		h.entry(string(shardmap.GlobalID), h.at(0, 40), -1, ApplyChanges{SchedState: putState(st)})
+		vs := h.violations("CR-3")
+		if !slices.ContainsFunc(vs, func(v history.Violation) bool { return strings.Contains(v.Message, "not the entry date") }) {
+			t.Fatalf("reset with wrong date reported %v, want CR-3", h.violations(""))
+		}
+	})
+
+	t.Run("reset with wrong anchor reported", func(t *testing.T) {
+		h := newSchedHist(t)
+		h.create(h.at(20, 10))
+		resetEntry(h, h.at(0, 40), h.at(19, 10), opt.None[ids.EpochMicros]())
+		vs := h.violations("CR-3")
+		if !slices.ContainsFunc(vs, func(v history.Violation) bool { return strings.Contains(v.Message, "does not match the catalog") }) {
+			t.Fatalf("reset with wrong anchor reported %v, want CR-3", h.violations(""))
+		}
+	})
+
+	t.Run("post-reset resume background fire accepted", func(t *testing.T) {
+		h := newSchedHist(t)
+		h.create(h.at(20, 10))
+		first := h.fire(h.at(21, 5), 21, 0, 0, h.at(21, 0))
+		h.settle(first[0], false)
+		resetEntry(h, h.at(0, 40), h.at(20, 10), opt.None[ids.EpochMicros]())
+		h.entry(string(shardmap.GlobalID), h.at(0, 50), -1, ApplyChanges{
+			ControlState: resumedCtrl(h.at(0, 50)),
+		})
+		h.fire(h.at(1, 5), 1, 0, 0, h.at(1, 0))
+		if vs := h.violations(""); len(vs) != 0 {
+			t.Fatalf("post-reset resume background fire reported violations: %v", vs)
+		}
+	})
+
+	t.Run("post-reset pause liquidation with raw anchor and older resume accepted", func(t *testing.T) {
+		h := newSchedHist(t)
+		h.create(h.at(0, 10))
+		h.entry(string(shardmap.GlobalID), h.at(0, 30), -1, ApplyChanges{
+			ControlState: resumedCtrl(h.at(0, 30)),
+		})
+		first := h.fire(h.at(21, 5), 21, 20, 0, h.at(21, 0))
+		h.settle(first[0], false)
+		resetEntry(h, h.at(0, 40), h.at(0, 10), opt.Some(ids.EpochMicrosOf(h.at(0, 30))))
+		h.pause(h.at(2, 30), 2, 2)
+		if vs := h.violations(""); len(vs) != 0 {
+			t.Fatalf("post-reset pause liquidation reported violations: %v", vs)
+		}
+	})
+
+	t.Run("post-reset pause missing liquidation reported", func(t *testing.T) {
+		h := newSchedHist(t)
+		h.create(h.at(20, 10))
+		resetEntry(h, h.at(0, 40), h.at(20, 10), opt.None[ids.EpochMicros]())
+		h.pause(h.at(2, 30), -1, 0)
+		vs := h.violations("CR-3")
+		if len(vs) == 0 {
+			t.Fatalf("post-reset pause missing liquidation reported %v, want CR-3", h.violations(""))
 		}
 	})
 }

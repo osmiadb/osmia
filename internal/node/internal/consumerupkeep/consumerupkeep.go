@@ -160,7 +160,10 @@ func buildConsumerSet(v *statemachine.View, global bool) (*ConsumerSet, error) {
 					if !found || !ok {
 						return fmt.Errorf("the stream %d has the consumer %d, which has no definition of a consumer", st.ID, a.ID)
 					}
-					ac := adjudicatorConsumer(c)
+					ac, err := adjudicatorConsumer(c)
+					if err != nil {
+						return err
+					}
 					ac.TenantType = st.Schema.TenantType
 					set.consumers[a.ID] = ac
 					sst.consumers = append(sst.consumers, a.ID)
@@ -296,12 +299,13 @@ func adjudicatorQueue(q *catalog.Queue, name dberr.Ident) adjudicator.Consumer {
 	}, q.DeliveryPolicy, q.TenantDeliveryLimits, catalog.ConsumerCompletedMaxAgeDefaultMicros)
 }
 
-func adjudicatorConsumer(c *catalog.Consumer) adjudicator.Consumer {
+func adjudicatorConsumer(c *catalog.Consumer) (adjudicator.Consumer, error) {
 	out := withDelivery(adjudicator.Consumer{
 		ID:     c.ID,
 		Stream: c.Stream,
 		Paused: c.PausedAt.IsSome(),
 	}, c.DeliveryPolicy, c.TenantDeliveryLimits, catalog.ConsumerCompletedMaxAgeDefaultMicros)
+	var convErr error
 	catalog.MatchConsumerStart(c.Start, catalog.ConsumerStartCases[struct{}]{
 		Earliest: func(catalog.StartEarliest) struct{} {
 			out.Start = adjudicator.ConsumerStartEarliest
@@ -311,13 +315,22 @@ func adjudicatorConsumer(c *catalog.Consumer) adjudicator.Consumer {
 			out.Start = adjudicator.ConsumerStartLatest
 			return struct{}{}
 		},
-		Time: func(s catalog.StartTime) struct{} {
+		Time: func(catalog.StartTime) struct{} {
+			at, takesLater, err := c.CommittedStartTime()
+			if err != nil {
+				convErr = err
+				return struct{}{}
+			}
 			out.Start = adjudicator.ConsumerStartTime
-			out.StartAtMicros = s.At
+			out.StartAtMicros = at
+			out.StartTakesLater = takesLater
 			return struct{}{}
 		},
 	})
-	return out
+	if convErr != nil {
+		return adjudicator.Consumer{}, convErr
+	}
+	return out, nil
 }
 
 const maxCachedConsumerSets = 4
@@ -674,13 +687,13 @@ func (r *Runner) RunSchedules(ctx context.Context, sh streamupkeep.Shard, v *sta
 		if err != nil {
 			return false, err
 		}
-		next, ok := c.Firing.Next(st, set.ScheduleResumeMicros())
+		next, reset, ok := c.Firing.NextAt(st, set.ScheduleResumeMicros(), now)
 		switch {
 		case !ok:
-		case next > now && !defectOn(defectScheduleFiresBeforeScheduledAt):
+		case next > now && !reset && !defectOn(defectScheduleFiresBeforeScheduledAt):
 			p.Pend(next)
 		default:
-			if r.isDiskFull() && st.BlockedReason == streamkey.BlockedDiskFull && !defectOn(defectScheduleSkipsWhenDiskFull) {
+			if r.isDiskFull() && !reset && st.BlockedReason == streamkey.BlockedDiskFull && !defectOn(defectScheduleSkipsWhenDiskFull) {
 				continue
 			}
 			if w := (streamupkeep.Work{Kind: streamupkeep.ScheduleFireWork, ID: id}); !p.Finished(w) {
@@ -823,7 +836,7 @@ func ScheduleOverdue(d *catalog.Schedule, name dberr.Ident, v *statemachine.View
 	if c.Firing.Paused {
 		return 0, nil
 	}
-	next, ok := c.Firing.Next(st, control.ScheduleResumeMicros)
+	next, ok := c.Firing.Next(st, control.ScheduleResumeMicros, ids.EpochMicrosOf(now))
 	if !ok {
 		return 0, nil
 	}

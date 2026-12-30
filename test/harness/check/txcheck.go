@@ -380,7 +380,7 @@ func (c *TxChecker) attribute(commits []history.Commit) ([]txmodel.DecodedCommit
 		if err != nil {
 			return nil, fmt.Errorf("decode the committed entry at LSN %d: %w", cm.LSN, err)
 		}
-		c.idem.RecordCommit(cm.LSN, opt.Some(e.LeaderTime))
+		c.idem.RecordCommit(cm.LSN, opt.Some(idempotency.NewCommitClock(e.EntryDate().Time(), e.LeaderTime)))
 		ch, err := m.Decode(e)
 		if err != nil {
 			return nil, fmt.Errorf("the committed entry at LSN %d: %w", cm.LSN, err)
@@ -492,7 +492,7 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit, localOf map[logentry.LSN]loge
 		isDMLClientCtrl bool
 	)
 	if len(markers) == 0 && !isTableTTL {
-		if jc, ok := txmodel.ClassifyJobCommit(c.model, c.shardAt(cm.LSN), e.LeaderTime, ch); ok {
+		if jc, ok := txmodel.ClassifyJobCommit(c.model, c.shardAt(cm.LSN), opt.Some(e.LeaderTime), ch); ok {
 			jobCommit = jc
 			isJobEntry = true
 			_, isJobChunk = jc.(txmodel.JobBackfillChunkCommit)

@@ -247,15 +247,25 @@ func TestCheckPromotesDueScheduledEvents(t *testing.T) {
 		txn.DrainSettle{Consumer: 20, Tenant: kt, Action: commitrequest.SettleAck},
 	}, tn), "scheduled", 1)
 
-	// Consumer with StartTime after the due event does not take it.
+	// Consumer with StartTime saved as not taking later events before At does
+	// not take the due event, even when the current clock is before At.
 	rStart := newMemReader(now)
 	cStart := memCatalog{descs: map[catalog.ObjectID]catalog.Descriptor{}}
-	streamWithConsumer(rStart, cStart, 10, 21, catalog.StartTime{At: nowMicros + 10})
+	streamWithConsumer(rStart, cStart, 10, 21, catalog.StartTime{At: nowMicros + 10, Decision: catalog.StartDecisionCompares})
 	rStart.kv[string(dueKey)] = nil
 	putStreamStats(t, rStart, 10, kt, streamkey.StreamTenantStats{ScheduledCount: 1, NextScheduledAt: nowMicros})
 	if err := Check(rStart, cStart, nil, tn); err != nil {
 		t.Fatalf("due event before StartTime left tenant undrained: %v", err)
 	}
+
+	// Consumer whose saved StartTime decision is TakesLater=true takes a due
+	// event even when the current clock is before At.
+	rPast := newMemReader(now)
+	cPast := memCatalog{descs: map[catalog.ObjectID]catalog.Descriptor{}}
+	streamWithConsumer(rPast, cPast, 10, 22, catalog.StartTime{At: nowMicros + 10, Decision: catalog.StartDecisionTakesLater})
+	rPast.kv[string(dueKey)] = nil
+	putStreamStats(t, rPast, 10, kt, streamkey.StreamTenantStats{ScheduledCount: 1, NextScheduledAt: nowMicros})
+	wantNotDrained(t, "saved TakesLater=true ignores current clock", Check(rPast, cPast, nil, tn), "pending", 1)
 }
 
 func TestCheckAppliesUncommittedOpsInOrder(t *testing.T) {

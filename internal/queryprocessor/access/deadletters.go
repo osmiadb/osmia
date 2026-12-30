@@ -278,7 +278,8 @@ func ScanDeadLetterPage(tx source.EventScanSource, src catalog.ReadSource, acct 
 		}
 	}
 	po := StreamPageOptions{Reverse: opts.Reverse, ScanLimit: opts.ScanLimit}
-	return scanEventPage(tx, acct, src, lower, upper, po, newDeadLetterReader(tx, acct, d, kt, rng.Index), fn)
+	res, _, err := scanEventPage(tx, acct, src, lower, upper, po, newDeadLetterReader(tx, acct, d, kt, rng.Index), fn)
+	return res, err
 }
 
 // pageBoundary narrows the keys from lower up to upper of the index of rng,
@@ -376,6 +377,10 @@ type deadLetterReader struct {
 // the DLQ of d for the tenant kt.
 func newDeadLetterReader(tx source.EventScanSource, acct *account.Statement, d catalog.DeadLetters, kt keyspace.Tenant, index DeadLetterIndex) *deadLetterReader {
 	return &deadLetterReader{tx: tx, acct: acct, stream: logentry.StreamID(d.EventsObjectID), consumer: d.ID, tenant: kt, index: index, cols: d.Events.Columns, ticks: d.Kind == catalog.KindSchedule}
+}
+
+func (*deadLetterReader) checkSkip(_, _ []byte) (int64, func() ([]types.Value, error), bool, error) {
+	return 0, nil, false, nil
 }
 
 // size reads the event of the key key of the index of r, whose value is

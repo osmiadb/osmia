@@ -14,7 +14,9 @@ import (
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
@@ -234,7 +236,7 @@ func TestViewsStartAtTheLSNOfTheRoot(t *testing.T) {
 	if lsn, err := views.Applied(); lsn != 4 || err != nil {
 		t.Errorf("Applied = %d, %v after Open, want 4 and no error", lsn, err)
 	}
-	if at := views.LeaderTime(); !at.Equal(history[3].at) {
+	if at := views.LeaderTime(); at != opt.Some(ids.StampOf(history[3].at)) {
 		t.Errorf("LeaderTime after Open = %v, want %v", at, history[3].at)
 	}
 	v := view(t, m)
@@ -255,7 +257,7 @@ func TestViewsGiveWholeEntriesWhileTheMachineApplies(t *testing.T) {
 		for k := range keys {
 			mutations = append(mutations, put(fmt.Sprintf("k%d", k), strconv.Itoa(n)))
 		}
-		data = append(data, mustEncode(t, logentry.Entry{LeaderTime: t0, Mutations: mutations}))
+		data = append(data, mustEncode(t, logentry.Entry{LeaderTime: ids.StampOf(t0.Add(time.Duration(n) * time.Microsecond)), Mutations: mutations}))
 	}
 	m := newMachine(t)
 	err := testworkers.Start(1+readers, func(i int) error {
@@ -321,11 +323,11 @@ func checkWholeEntry(views *statemachine.Views, lsn, last logentry.LSN, keys int
 // of the Views follows the LSN that it publishes.
 func TestViewsGiveTheLeaderTimeOfThePublishedEntry(t *testing.T) {
 	m := newMachine(t)
-	if at := m.Views().LeaderTime(); !at.IsZero() {
+	if at := m.Views().LeaderTime(); at.IsSome() {
 		t.Errorf("LeaderTime of the empty state = %v, want the zero time", at)
 	}
 	applyAll(t, m, history[:4]...)
-	if at := m.Views().LeaderTime(); !at.Equal(history[3].at) {
+	if at := m.Views().LeaderTime(); at != opt.Some(ids.StampOf(history[3].at)) {
 		t.Errorf("LeaderTime after LSN 4 = %v, want %v", at, history[3].at)
 	}
 }
@@ -343,7 +345,7 @@ func TestViewScanReverseCoversRangesAndCursor(t *testing.T) {
 			put("c", "3"),
 			put("d", "4"),
 		}},
-		entry{at: t0, mutations: []logentry.Mutation{
+		entry{at: t0.Add(time.Microsecond), mutations: []logentry.Mutation{
 			put("b", "2b"),
 			delRange("c", "d"),
 			put("e", "5"),
@@ -561,7 +563,7 @@ func TestTheEndOfAStreamStaysShortAfterTheGapsAreDeleted(t *testing.T) {
 		return len(value)
 	}
 	for i := uint64(0); i < n; i += 2 {
-		applyAll(t, m, entry{at: t0, mutations: []logentry.Mutation{deleteEvents(1, i, i+1)}})
+		applyAll(t, m, entry{at: t0.Add(time.Duration(i+1) * time.Microsecond), mutations: []logentry.Mutation{deleteEvents(1, i, i+1)}})
 	}
 	if size := endSize(); size < n {
 		t.Fatalf("with %d runs of deleted positions, the end has %d bytes, want one or more for each run", n/2, size)
@@ -570,7 +572,7 @@ func TestTheEndOfAStreamStaysShortAfterTheGapsAreDeleted(t *testing.T) {
 	for i := uint64(1); i < n-1; i += 2 {
 		bounds = append(bounds, i, i+1)
 	}
-	applyAll(t, m, entry{at: t0, mutations: []logentry.Mutation{deleteEvents(1, bounds...)}})
+	applyAll(t, m, entry{at: t0.Add((n + 1) * time.Microsecond), mutations: []logentry.Mutation{deleteEvents(1, bounds...)}})
 	if size := endSize(); size > 8+8 {
 		t.Errorf("after the gaps were deleted, the end has %d bytes, want at most %d", size, 8+8)
 	}
@@ -592,7 +594,7 @@ func TestApplyOfAnEntryDoesNotDependOnTheRemovalOfADroppedStream(t *testing.T) {
 		for _, when := range []string{"held", "removed", "restarted"} {
 			fsys := vfs.NewMem()
 			m, ex := openMachine(t, fsys, smallSegments)
-			applyAll(t, m, entry{at: t0, mutations: []logentry.Mutation{emit(1, 0, "x")}}, entry{at: t0, mutations: []logentry.Mutation{dropStream(1)}})
+			applyAll(t, m, entry{at: t0, mutations: []logentry.Mutation{emit(1, 0, "x")}}, entry{at: t0.Add(time.Microsecond), mutations: []logentry.Mutation{dropStream(1)}})
 			switch when {
 			case "removed":
 				checkpointAndWait(t, ex, m)
@@ -602,7 +604,7 @@ func TestApplyOfAnEntryDoesNotDependOnTheRemovalOfADroppedStream(t *testing.T) {
 				}
 				m, _ = openMachine(t, fsys, smallSegments)
 			}
-			err := m.Apply(m.AppliedLSN()+1, mustEncode(t, logentry.Entry{LeaderTime: t0, Mutations: []logentry.Mutation{emit(1, 0, "y")}}))
+			err := m.Apply(m.AppliedLSN()+1, mustEncode(t, logentry.Entry{LeaderTime: ids.StampOf(t0.Add(2 * time.Microsecond)), Mutations: []logentry.Mutation{emit(1, 0, "y")}}))
 			errs = append(errs, err)
 			if err == nil {
 				digests = append(digests, digest(t, m))
@@ -651,7 +653,7 @@ func TestViewDigestMatchesMachineDigestAcrossMutationsAndCompactions(t *testing.
 		want1 := digest(t, m)
 		v1 := view(t, m)
 
-		if !v1.LeaderTime().Equal(t1) {
+		if v1.LeaderTime() != opt.Some(ids.StampOf(t1)) {
 			t.Fatalf("v1.LeaderTime() = %v, want %v", v1.LeaderTime(), t1)
 		}
 		got1, err := v1.Digest()
@@ -699,7 +701,7 @@ func TestViewDigestMatchesMachineDigestAcrossMutationsAndCompactions(t *testing.
 				for n := range 10 {
 					lsn := m.AppliedLSN() + 1
 					data, err := logentry.EncodeEntry(logentry.Entry{
-						LeaderTime: t3.Add(time.Duration(n+1) * time.Millisecond),
+						LeaderTime: ids.StampOf(t3.Add(time.Duration(n+1) * time.Millisecond)),
 						Mutations:  []logentry.Mutation{put("later/"+strconv.Itoa(n), "x")},
 					})
 					if err != nil {

@@ -160,8 +160,9 @@ func ApplyPreStartFixup(
 		return m, nil
 	}
 
-	// Step 0: read Meta's LeaderTime, 0x08 table descriptors, and doomed cross-tenant 0x06 DML jobs.
-	metaSnap, err := readMetaSnapshot(openShard)
+	now := ids.EpochMicrosOf(clk.Now())
+	// Step 0: read 0x08 table descriptors and doomed cross-tenant 0x06 DML jobs.
+	metaSnap, err := readMetaSnapshot(openShard, now)
 	if err != nil {
 		return nil, err
 	}
@@ -182,7 +183,7 @@ func ApplyPreStartFixup(
 			return nil, errors.Join(err, m.Close())
 		}
 		muts = append(muts, dmlMuts...)
-		if err := applyAndCheckpointFixup(m, sid, m.CatalogVersion(), muts); err != nil {
+		if err := applyAndCheckpointFixup(m, sid, m.CatalogVersion(), now, muts); err != nil {
 			return nil, errors.Join(err, m.Close())
 		}
 		seedLSNs[1+i] = commitlog.SeedShard{
@@ -221,7 +222,7 @@ func ApplyPreStartFixup(
 		return nil, errors.Join(err, mm.Close())
 	}
 	metaMuts = append(metaMuts, jobMuts...)
-	if err := applyAndCheckpointFixup(mm, shardmap.MetaID, 0, metaMuts); err != nil {
+	if err := applyAndCheckpointFixup(mm, shardmap.MetaID, 0, now, metaMuts); err != nil {
 		return nil, errors.Join(err, mm.Close())
 	}
 	// Seed with post-fixup AppliedLSNs so boot's checkWALEnd matches.
@@ -240,14 +241,23 @@ func ApplyPreStartFixup(
 	return seedLSNs, nil
 }
 
-func applyAndCheckpointFixup(m *statemachine.Machine, sid ids.ShardID, catVer logentry.LSN, muts []logentry.Mutation) error {
+func applyAndCheckpointFixup(m *statemachine.Machine, sid ids.ShardID, catVer logentry.LSN, date ids.EpochMicros, muts []logentry.Mutation) error {
 	if len(muts) == 0 {
 		return nil
 	}
 	nextLSN := m.AppliedLSN() + 1
+	stamp := ids.Stamp(0)
+	if last, ok := m.LeaderTime().Get(); ok {
+		stamp = last.Next()
+	}
+	var optDate opt.Val[ids.EpochMicros]
+	if date != stamp.EpochMicros() {
+		optDate = opt.Some(date)
+	}
 	entry := logentry.Entry{
 		LSN:            nextLSN,
-		LeaderTime:     m.LeaderTime(),
+		LeaderTime:     stamp,
+		Date:           optDate,
 		CatalogVersion: catVer,
 		Mutations:      muts,
 	}
@@ -320,7 +330,7 @@ func classifyMetaDMLJob(rec jobfmt.JobRecord, spec jobfmt.DMLJobSpec, liveTables
 	return tables, metaDMLPause, nil
 }
 
-func readMetaSnapshot(openShard func(ids.ShardID) (*statemachine.Machine, error)) (snap MetaJobSnapshot, retErr error) {
+func readMetaSnapshot(openShard func(ids.ShardID) (*statemachine.Machine, error), finishedAt ids.EpochMicros) (snap MetaJobSnapshot, retErr error) {
 	mm, err := openShard(shardmap.MetaID)
 	if err != nil {
 		return MetaJobSnapshot{}, err
@@ -337,7 +347,7 @@ func readMetaSnapshot(openShard func(ids.ShardID) (*statemachine.Machine, error)
 		retErr = errors.Join(retErr, v.Close())
 	}()
 
-	return ReadMetaJobSnapshot(v, ids.EpochMicrosOf(mm.LeaderTime()))
+	return ReadMetaJobSnapshot(v, finishedAt)
 }
 
 // ReadMetaJobSnapshot reads live table descriptors and DML reservations from v,

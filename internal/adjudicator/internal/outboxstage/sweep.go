@@ -350,17 +350,17 @@ func cloneOptBytes(v opt.Val[[]byte]) opt.Val[[]byte] {
 
 // retiredElapsed returns the elapsed duration from the start of oldestHour to
 // now, clamped to [0, math.MaxInt64].
-func retiredElapsed(now ids.EpochMicros, oldestHour outboxkey.HourBucket) time.Duration {
+func retiredElapsed(now ids.Stamp, oldestHour outboxkey.HourBucket) time.Duration {
 	if oldestHour >= math.MaxInt64/outboxkey.MicrosPerHour {
 		return 0
 	}
-	origin := ids.EpochMicros(int64(oldestHour) * outboxkey.MicrosPerHour)
+	origin := ids.Stamp(int64(oldestHour) * outboxkey.MicrosPerHour)
 	if now <= origin {
 		return 0
 	}
 	diff := now - origin
 	const maxMicros = math.MaxInt64 / int64(time.Microsecond)
-	if diff >= ids.EpochMicros(maxMicros) {
+	if diff >= ids.Stamp(maxMicros) {
 		return time.Duration(math.MaxInt64)
 	}
 	return time.Duration(diff) * time.Microsecond
@@ -462,7 +462,7 @@ func (d *Decider) sweepPartial(hour outboxkey.HourBucket, left int, start []byte
 	if hour >= math.MaxInt64/outboxkey.MicrosPerHour {
 		return kvstage.Ready(partialSweepResult{left: left})
 	}
-	end := ids.EpochMicros(int64(hour+1) * outboxkey.MicrosPerHour)
+	end := ids.Stamp(int64(hour+1) * outboxkey.MicrosPerHour)
 	ages, ab, ok := d.obScanAll(keyspace.Span{Start: outboxkey.OutboxGroupAgeSpan().Start, End: outboxkey.OutboxGroupAgeFrom(end)}).Unwrap()
 	if !ok {
 		return ab.Into[partialSweepResult]()

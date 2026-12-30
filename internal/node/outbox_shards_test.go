@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/outbox"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
@@ -650,7 +651,7 @@ func TestReceiverDiskFullHoldsDeliverAndRecoveryResumes(t *testing.T) {
 		checkStored(t, n, events, b, firstIDs)
 
 		// Cleanup ops (e.g. RetireDedup) remain allowed while DISK_FULL is active.
-		if err := n.outbox.Transport().Retire(t.Context(), tenantOf(b), firstIDs, vc.Now().Add(time.Microsecond)); err != nil {
+		if err := n.outbox.Transport().Retire(t.Context(), tenantOf(b), firstIDs, opt.Some(ids.StampOf(vc.Now().Add(time.Microsecond)))); err != nil {
 			t.Fatalf("Retire during DISK_FULL failed: %v", err)
 		}
 

@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 )
 
@@ -32,7 +33,7 @@ func invoke(t *testing.T, index, op, worker int, e logentry.Entry) history.Event
 			t.Fatalf("mutation of the type %T", eff)
 		}
 	}
-	return history.Event{Index: index, Op: op, Worker: worker, Kind: history.InvokeEntryEvent{Entry: history.EntryRecord{LeaderTime: e.LeaderTime, Effects: mutations}}}
+	return history.Event{Index: index, Op: op, Worker: worker, Kind: history.InvokeEntryEvent{Entry: history.EntryRecord{LeaderTime: e.LeaderTime.Time(), Effects: mutations}}}
 }
 
 func end(index, op, worker int, o history.Outcome, lsn logentry.LSN, err string) history.Event {
@@ -239,20 +240,12 @@ func TestCountScenes(t *testing.T) {
 		check.SceneFail:    1,
 		// The entries A, C, and E have a table change and an event.
 		check.SceneTableAndStream: 3,
-		// A, C, and E have the leader times 0, 1, and 3 ms.
-		check.SceneSameLeaderTime: 0,
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("CountScenes returned %v, want %v", got, want)
 	}
-	r2 := newRecord(t)
-	r2.commit(t, entryB)
-	r2.commit(t, logentry.Entry{LeaderTime: entryB.LeaderTime, Mutations: []logentry.Mutation{put("k9", "x")}})
-	if n := check.CountScenes(nil, r2.commits)[check.SceneSameLeaderTime]; n != 1 {
-		t.Errorf("CountScenes counted %d entries with the leader time of the entry before, want 1", n)
-	}
-	if missing := got.Missing(check.SceneNames); !reflect.DeepEqual(missing, []string{check.SceneSameLeaderTime}) {
-		t.Errorf("Missing returned %v, want [%s]", missing, check.SceneSameLeaderTime)
+	if missing := got.Missing(check.SceneNames); len(missing) != 0 {
+		t.Errorf("Missing returned %v, want empty", missing)
 	}
 }
 
@@ -267,7 +260,7 @@ func TestCountScenesSkipsTheStatementsOfATransaction(t *testing.T) {
 
 func TestCountScenesCountsARangeDeleteAsATableChange(t *testing.T) {
 	r := newRecord(t)
-	r.commit(t, logentry.Entry{LeaderTime: at(0), Mutations: []logentry.Mutation{
+	r.commit(t, logentry.Entry{LeaderTime: ids.StampOf(at(0)), Mutations: []logentry.Mutation{
 		emit(1, 0, "a.e0"),
 		logentry.TableDeleteRange{Lower: []byte("k1"), Upper: []byte("k2")},
 	}})

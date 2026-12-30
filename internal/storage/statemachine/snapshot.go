@@ -15,12 +15,13 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/colpart"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/filepool"
 	"github.com/osmiadb/osmia/internal/storage/kv"
@@ -444,7 +445,7 @@ func (*PendingHold) isHoldAttempt() {}
 // to a *Snapshot.
 type HeldSnapshot struct {
 	m          *Machine
-	leaderTime time.Time
+	leaderTime opt.Val[ids.Stamp]
 	catalog    logentry.LSN
 	snap       *Snapshot
 
@@ -455,8 +456,8 @@ type HeldSnapshot struct {
 // LSN returns the LSN of the last entry in h.
 func (h *HeldSnapshot) LSN() logentry.LSN { return h.snap.LSN() }
 
-// LeaderTime returns the leader time of the entry at h.LSN().
-func (h *HeldSnapshot) LeaderTime() time.Time { return h.leaderTime }
+// LeaderTime returns the stamp of the entry at h.LSN().
+func (h *HeldSnapshot) LeaderTime() opt.Val[ids.Stamp] { return h.leaderTime }
 
 // CatalogVersion returns the catalog version of the state at h.LSN().
 func (h *HeldSnapshot) CatalogVersion() logentry.LSN { return h.catalog }

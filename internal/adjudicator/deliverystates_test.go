@@ -171,13 +171,13 @@ func TestADeferKeepsTheDeliveriesAndMaxDeferMovesToTheDLQ(t *testing.T) {
 		t.Fatalf("while a deferred event holds the place of its tenant the deliveries are %+v, want the event of b alone", got)
 	}
 	e.settleAll(t, c, commitrequest.SettleAck, got...)
-	e.clk.add(time.Second)
+	e.clk.set(e.a.Stamp().Time().Add(time.Second))
 	again := e.deliver(t, c, 10)
 	if len(again) != 1 || again[0].EventID != first.Event.EventID || again[0].DeliverCount != 1 || again[0].DeferCount != 1 {
 		t.Fatalf("after the delay of the DEFER the deliveries are %+v, want the deferred event with 1 delivery and 1 DEFER", again)
 	}
 	defer1(again[0], "")
-	e.clk.add(time.Second)
+	e.clk.set(e.a.Stamp().Time().Add(time.Second))
 	again = e.deliver(t, c, 10)
 	if len(again) != 1 || again[0].DeferCount != 2 || again[0].DeliverCount != 1 {
 		t.Fatalf("after the second DEFER the deliveries are %+v, want the event with 2 DEFERs and 1 delivery", again)
@@ -364,23 +364,24 @@ func TestTheKeyOfTheEarliestWaitingEventFollowsTheWaitingEvents(t *testing.T) {
 	}
 	e.mustCommit(t, e.event(1, "a", ""), e.event(1, "a", ""), e.event(1, "b", ""))
 	ds := append(e.deliverTo(t, c, "a", 2), e.deliverTo(t, c, "b", 1)...)
-	now := e.clk.now.UnixMicro()
+	var waits [3]int64
 	for i, delay := range []time.Duration{3 * time.Second, time.Second, 2 * time.Second} {
-		if err := e.settle(t, c, ds[i], commitrequest.SettleNak, delay, true); err != nil {
-			t.Fatal(err)
-		}
+		op := settleOf(t, c, ds[i], commitrequest.SettleNak, "")
+		op.Delay = opt.Some(ids.DurationMicrosOf(delay))
+		ans := e.mustCommit(t, op)
+		waits[i] = ans.CommitTime.Add(delay).UnixMicro()
 	}
 	st := e.checkConsumer(t, c)
-	if st.waits[part("a")] != now+time.Second.Microseconds() || st.waits[part("b")] != now+2*time.Second.Microseconds() || len(st.waits) != 2 {
+	if st.waits[part("a")] != waits[1] || st.waits[part("b")] != waits[2] || len(st.waits) != 2 {
 		t.Fatalf("the keys of the earliest waiting events are %v, want each tenant at its earliest", st.waits)
 	}
 	e.a.streams.cons.forget(c.ID)
-	e.clk.add(time.Second)
+	e.clk.set(time.UnixMicro(waits[1]))
 	got := e.run(t, commitrequest.ConsumerDeliver{Stream: 1, Consumer: c.ID, Max: 10})
 	if len(got) != 1 || got[0].EventID != ds[1].EventID {
 		t.Fatalf("a new scheduler delivered %+v, want the due redelivery", got)
 	}
-	if st := e.checkConsumer(t, c); st.waits[part("a")] != now+3*time.Second.Microseconds() {
+	if st := e.checkConsumer(t, c); st.waits[part("a")] != waits[0] {
 		t.Fatalf("after the redelivery the key of a is at %d, want the next waiting event", st.waits[part("a")])
 	}
 	e.mustCommit(t, commitrequest.StreamTruncate{Stream: 1, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "b")})
@@ -407,13 +408,13 @@ func TestTheKeyOfTheEarliestWaitingEventFollowsTheWaitingEvents(t *testing.T) {
 	if err := e.settle(t, c, redelivered[0], commitrequest.SettleNak, 5*time.Second, true); err != nil {
 		t.Fatal(err)
 	}
-	outAt := e.clk.now.UnixMicro() + 5*time.Second.Microseconds()
+	outAt := e.clk.Now().Add(5 * time.Second).UnixMicro()
 	e.mustCommit(t, seekOf(c, "c", commitrequest.SeekLatest, 0, 0))
 	st = e.checkConsumer(t, c)
 	if ts := st.tenants[part("c")]; st.waits[part("c")] != outAt || ts.stats.OutOfStream.RetryWaitingCount != 1 || ts.stats.InStream.InProcess() != 0 {
 		t.Fatalf("after the SEEK the key of c is at %d and the counts %+v, want the event out of the Stream at %d", st.waits[part("c")], ts.stats, outAt)
 	}
-	e.clk.add(5 * time.Second)
+	e.clk.set(e.clk.Now().Add(5 * time.Second))
 	if got := e.deliver(t, c, 10); len(got) != 1 || got[0].EventID != out[0].EventID {
 		t.Fatalf("after the SEEK the deliveries are %+v, want the event out of the Stream", got)
 	}
@@ -469,7 +470,7 @@ func TestManyTenantsWithDueRedeliveriesAllComeInTurn(t *testing.T) {
 		naks = append(naks, op)
 	}
 	e.commitMany(t, naks)
-	e.clk.add(time.Second)
+	e.clk.set(e.a.Stamp().Time().Add(time.Second))
 	var again []commitrequest.Delivery
 	for range 100 {
 		ans := e.mustCommit(t, commitrequest.ConsumerDeliver{Stream: 1, Consumer: c.ID, Max: commitrequest.MaxDeliveredEvents})

@@ -343,7 +343,7 @@ func checkBackfillChunk(m *Model, shard opt.Val[ids.ShardID], c JobBackfillChunk
 			return struct{}{}
 		},
 		BackfillColumn: func(op catalog.PendingBackfillColumn) struct{} {
-			checkColumnBackfillChunk(m, tbl, op.ColumnID, eligible, hasRange, c.LeaderTime, ch, add)
+			checkColumnBackfillChunk(m, tbl, op.ColumnID, eligible, hasRange, c.CommitStamp, ch, add)
 			return struct{}{}
 		},
 		RebuildKey: func(op catalog.PendingRebuildKey) struct{} {
@@ -778,7 +778,7 @@ func checkIndexBackfillChunk(m *Model, tbl *catalog.Table, indexID ids.IndexID, 
 	}
 }
 
-func checkColumnBackfillChunk(m *Model, tbl *catalog.Table, colID catalog.ColumnID, eligible []string, hasRange bool, leaderTime time.Time, ch *EntryChanges, add func(invariant, format string, args ...any)) {
+func checkColumnBackfillChunk(m *Model, tbl *catalog.Table, colID catalog.ColumnID, eligible []string, hasRange bool, commitStamp opt.Val[ids.Stamp], ch *EntryChanges, add func(invariant, format string, args ...any)) {
 	if len(ch.Entries) > 0 || len(ch.RowIDCounters) > 0 {
 		add("TX-2", "column backfill chunk on table %d mutates index or row_id_counter keys", tbl.ID)
 	}
@@ -843,8 +843,10 @@ func checkColumnBackfillChunk(m *Model, tbl *catalog.Table, colID catalog.Column
 				ts, terr := history.ParseTimestamp(*got.Timestamp)
 				if terr != nil {
 					add("TX-2", "column backfill chunk on table %d wrote invalid timestamp %s for column %s of row %x", tbl.ID, *got.Timestamp, targetCol.Name, []byte(rk))
-				} else if !leaderTime.IsZero() && ts.After(leaderTime.Truncate(time.Microsecond).Add(time.Microsecond-1)) {
-					add("TX-2", "column backfill chunk on table %d wrote future timestamp %s after commit time %s for column %s of row %x", tbl.ID, *got.Timestamp, leaderTime.Format(time.RFC3339Nano), targetCol.Name, []byte(rk))
+				} else if stamp, ok := commitStamp.Get(); ok {
+					if commit := stamp.Time(); ts.After(commit.Truncate(time.Microsecond).Add(time.Microsecond - 1)) {
+						add("TX-7", "column backfill chunk on table %d wrote future timestamp %s after commit stamp %s for column %s of row %x", tbl.ID, *got.Timestamp, commit.Format(time.RFC3339Nano), targetCol.Name, []byte(rk))
+					}
 				}
 			default:
 				expr, perr := syntax.ParseExpression(targetCol.Default.SQL)

@@ -7,7 +7,6 @@ import (
 	"maps"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
@@ -164,7 +163,7 @@ type JobBackfillChunkCommit struct {
 	RowCursorKey     opt.Val[string]
 	RowCursor        opt.Val[jobfmt.JobRowCursor]
 	RowCursorDeleted bool
-	LeaderTime       time.Time
+	CommitStamp      opt.Val[ids.Stamp]
 }
 
 func (c JobBackfillChunkCommit) acceptJobCommit(v jobCommitVisitor) { v.backfillChunk(c) }
@@ -361,7 +360,7 @@ func (m *Model) JobRecord(jid ids.JobID) (jobfmt.JobRecord, bool) {
 // ClassifyJobCommit classifies a markerless entry into one of the nine sealed
 // JobCommit variants, rejecting commits on the wrong owner shard, or returns
 // (nil, false) when the entry is not a valid job commit for shard.
-func ClassifyJobCommit(m *Model, shard opt.Val[ids.ShardID], leaderTime time.Time, ch *EntryChanges) (JobCommit, bool) {
+func ClassifyJobCommit(m *Model, shard opt.Val[ids.ShardID], commitStamp opt.Val[ids.Stamp], ch *EntryChanges) (JobCommit, bool) {
 	if len(ch.JobProgress) > 0 {
 		if sid, known := shard.Get(); known && sid == shardmap.MetaID {
 			return nil, false
@@ -444,7 +443,7 @@ func ClassifyJobCommit(m *Model, shard opt.Val[ids.ShardID], leaderTime time.Tim
 				RowCursorKey:     rowCurKey,
 				RowCursor:        rowCur,
 				RowCursorDeleted: rowCurDel,
-				LeaderTime:       leaderTime,
+				CommitStamp:      commitStamp,
 			}, true
 		}
 		if hasDel {

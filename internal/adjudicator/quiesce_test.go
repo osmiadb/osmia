@@ -22,7 +22,7 @@ func countStreamKeys(e *consumerEnv, stream logentry.StreamID) (sched, visible i
 		if sid, _, _, err := streamkey.DecodeStreamSchedByIDKey([]byte(k)); err == nil && sid == stream {
 			sched++
 		}
-		if sid, _, _, _, err := streamkey.DecodeStreamByVisibleAtKey([]byte(k)); err == nil && sid == stream {
+		if sid, _, _, _, _, err := streamkey.DecodeStreamByVisibleAtKey([]byte(k)); err == nil && sid == stream {
 			visible++
 		}
 	}
@@ -98,7 +98,7 @@ func TestBackgroundPausedBlocksAllAutonomousGatesAndResumesFromResumeMicros(t *t
 	e.set.backgroundPaused = false
 	e.set.scheduleResumeMicros = opt.Some(resumeAt)
 	wantNext := ids.EpochMicros(e.clk.Now().Add(time.Minute).UnixMicro())
-	if next, ok := sched.Firing.Next(e.firingOf(t, sched), e.set.ScheduleResumeMicros()); !ok || next != wantNext {
+	if next, ok := sched.Firing.Next(e.firingOf(t, sched), e.set.ScheduleResumeMicros(), ids.EpochMicrosOf(e.clk.Now())); !ok || next != wantNext {
 		t.Fatalf("ScheduleFiring.Next after resume = (%v, %t), want (%v, true)", next, ok, wantNext)
 	}
 	e.run(t, commitrequest.ScheduleFire{Schedule: sched.ID})

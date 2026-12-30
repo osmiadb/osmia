@@ -15,7 +15,9 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
@@ -42,10 +44,13 @@ var stateItems = []stateItem{
 		change: func(_ *testing.T, m *Machine, _ vfs.FS) { m.applied++ },
 	},
 	{
-		name:   "the leader time",
-		field:  "leaderTime",
-		read:   func(_ *testing.T, m *Machine) any { return m.leaderTime.UnixNano() },
-		change: func(_ *testing.T, m *Machine, _ vfs.FS) { m.leaderTime = m.leaderTime.Add(time.Nanosecond) },
+		name:  "the leader time",
+		field: "leaderTime",
+		read:  func(_ *testing.T, m *Machine) any { return m.leaderTime },
+		change: func(_ *testing.T, m *Machine, _ vfs.FS) {
+			v, _ := m.leaderTime.Get()
+			m.leaderTime = opt.Some(v.Next())
+		},
 	},
 	{
 		name:   "the catalog version",
@@ -166,7 +171,7 @@ func fullState(t *testing.T) (*Machine, vfs.FS) {
 	fsys := vfs.NewMem()
 	m := openState(t, fsys)
 	data, err := logentry.EncodeEntry(logentry.Entry{
-		LeaderTime:     time.Date(2026, 12, 1, 9, 0, 0, 5, time.UTC),
+		LeaderTime:     ids.StampOf(time.Date(2026, 12, 1, 9, 0, 0, 5, time.UTC)),
 		CatalogVersion: 1,
 		Mutations: []logentry.Mutation{
 			logentry.TablePut{Key: []byte("a"), Value: []byte("1")},
@@ -306,7 +311,7 @@ func TestMachineFailedAndBrokenRemainDistinct(t *testing.T) {
 		}
 	})
 	data, err := logentry.EncodeEntry(logentry.Entry{
-		LeaderTime:     time.Date(2026, 12, 1, 9, 0, 0, 5, time.UTC),
+		LeaderTime:     ids.StampOf(time.Date(2026, 12, 1, 9, 0, 0, 5, time.UTC)),
 		CatalogVersion: 1,
 		Mutations: []logentry.Mutation{
 			logentry.TablePut{Key: []byte("a"), Value: []byte("1")},
@@ -329,7 +334,7 @@ func TestMachineFailedAndBrokenRemainDistinct(t *testing.T) {
 		t.Fatalf("Digest() with broken only = %s, want %s", got, base)
 	}
 	entryData, err := logentry.EncodeEntry(logentry.Entry{
-		LeaderTime: time.Date(2026, 12, 1, 9, 0, 1, 0, time.UTC),
+		LeaderTime: ids.StampOf(time.Date(2026, 12, 1, 9, 0, 1, 0, time.UTC)),
 	})
 	if err != nil {
 		t.Fatalf("EncodeEntry: %v", err)

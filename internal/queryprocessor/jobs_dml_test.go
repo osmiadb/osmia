@@ -375,7 +375,8 @@ func TestDMLJobChunkFrozenNowProgressCursorAndTerminalCleanup(t *testing.T) {
 	t0 := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
 	clk := &fixedClock{t0}
 	var logBuf bytes.Buffer
-	l := newEnv(t, true).start(t, clk)
+	e := newEnv(t, true)
+	l := e.start(t, clk)
 	l.logger = logging.New(&logBuf, slog.LevelInfo)
 	batch(t, l, step("CREATE TABLE g (id INT64, updated TIMESTAMP, note STRING, PRIMARY KEY (id))"))
 	if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
@@ -390,6 +391,7 @@ func TestDMLJobChunkFrozenNowProgressCursorAndTerminalCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartJob: %v", err)
 	}
+	frozenAt := lastEntry(t, e).EntryDate().Time()
 	jobID := parseJobIDTest(t, res.JobID)
 	activeKey, _ := keyspace.ActiveDmlJobKey(keyspace.NoTenant(), jobID)
 	payloadKey, _ := keyspace.JobPayloadKey(keyspace.NoTenant(), jobID)
@@ -459,8 +461,8 @@ func TestDMLJobChunkFrozenNowProgressCursorAndTerminalCleanup(t *testing.T) {
 		t.Fatalf("got %d rows, want 3", len(rows.Rows))
 	}
 	for i, r := range rows.Rows {
-		if got := r[0].AsTimestamp(); got.Micros() != t0.UnixMicro() {
-			t.Fatalf("row %d updated = %v, want FrozenNow %v", i, got, t0)
+		if got := r[0].AsTimestamp(); got.Micros() != frozenAt.UnixMicro() {
+			t.Fatalf("row %d updated = %v, want FrozenNow %v", i, got, frozenAt)
 		}
 	}
 

@@ -35,7 +35,7 @@ func (h *fakeHost) put(t *testing.T, shard ids.ShardID, k, v string) {
 func (h *fakeHost) commit(t *testing.T, shard ids.ShardID, muts ...logentry.Mutation) {
 	t.Helper()
 	lsn := h.appendEntry(shard, h.clk.Now(), nil)
-	data, err := logentry.EncodeEntry(logentry.Entry{LSN: lsn, LeaderTime: h.clk.Now(), ShardMapEpoch: 1, Mutations: muts})
+	data, err := logentry.EncodeEntry(logentry.Entry{LSN: lsn, LeaderTime: ids.StampOf(h.clk.Now()), ShardMapEpoch: 1, Mutations: muts})
 	if err != nil {
 		t.Fatal(err)
 	}

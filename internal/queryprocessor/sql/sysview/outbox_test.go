@@ -8,13 +8,15 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 // putGroup writes the keys of the group g with meta to s: its counts under
-// its sender, and its key by its receiver.
-func (s *state) putGroup(t *testing.T, g outboxkey.OutboxGroup, meta outboxkey.OutboxGroupMeta) {
+// its sender, its key by its receiver, and an oldest event entry and payload
+// whose emitted date is date.
+func (s *state) putGroup(t *testing.T, g outboxkey.OutboxGroup, meta outboxkey.OutboxGroupMeta, date ids.EpochMicros) {
 	t.Helper()
 	key, err := outboxkey.OutboxGroupKey(g)
 	if err != nil {
@@ -31,6 +33,44 @@ func (s *state) putGroup(t *testing.T, g outboxkey.OutboxGroup, meta outboxkey.O
 		t.Fatal(err)
 	}
 	if err := s.Put(key, []byte{}); err != nil {
+		t.Fatal(err)
+	}
+	var eventID [16]byte
+	eventID[15] = 1
+	hour, ok := outboxkey.OutboxHour(meta.OldestEmittedAtMicros)
+	if !ok {
+		t.Fatalf("OutboxHour(%d): invalid stamp", meta.OldestEmittedAtMicros)
+	}
+	pos := outboxkey.OutboxPos{OriginShardMapEpoch: 1, SourceLSN: 1, EmitOrdinal: 0}
+	ekey, err := outboxkey.OutboxEntryKey(g, pos)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Put(ekey, outboxkey.EncodeOutboxEntry(outboxkey.OutboxEntry{
+		EmitHour:        hour,
+		EmittedAtMicros: meta.OldestEmittedAtMicros,
+		EventID:         eventID,
+	})); err != nil {
+		t.Fatal(err)
+	}
+	pkey, err := outboxkey.OutboxPayloadKey(hour, g, pos)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var emittedDate opt.Val[ids.EpochMicros]
+	if date != meta.OldestEmittedAtMicros.EpochMicros() {
+		emittedDate = opt.Some(date)
+	}
+	pval, err := outboxkey.EncodeOutboxPayload(outboxkey.OutboxPayload{
+		OriginShardID:   "shard_1",
+		EventID:         eventID,
+		EmittedAtMicros: meta.OldestEmittedAtMicros,
+		EmittedDate:     emittedDate,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Put(pkey, pval); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -52,9 +92,9 @@ func TestSystemOutboxShowsTheGroupsOfEachShard(t *testing.T) {
 	toGlobal := outboxkey.OutboxGroup{Src: a, Dst: keyspace.NoTenant(), Target: 5}
 	fromGone := outboxkey.OutboxGroup{Src: gone, Dst: a, Target: 6}
 	fromGlobal := outboxkey.OutboxGroup{Src: keyspace.NoTenant(), Dst: a, Target: 6}
-	shard1.putGroup(t, toGlobal, outboxkey.OutboxGroupMeta{PendingCount: 2, PendingBytes: 200, OldestEmittedAtMicros: 1_000_000, TargetKind: outboxkey.OutboxTargetQueue, TargetSchema: "public", TargetName: "jobs"})
-	shard1.putGroup(t, fromGone, outboxkey.OutboxGroupMeta{PendingCount: 1, PendingBytes: 64, OldestEmittedAtMicros: 3_000_000, TargetKind: outboxkey.OutboxTargetStream, TargetSchema: "public", TargetName: "events"})
-	global.putGroup(t, fromGlobal, outboxkey.OutboxGroupMeta{PendingCount: 1, PendingBytes: 70, OldestEmittedAtMicros: 2_000_000, TargetKind: outboxkey.OutboxTargetStream, TargetSchema: "public", TargetName: "events"})
+	shard1.putGroup(t, toGlobal, outboxkey.OutboxGroupMeta{PendingCount: 2, PendingBytes: 200, OldestEmittedAtMicros: 1_000_000, TargetKind: outboxkey.OutboxTargetQueue, TargetSchema: "public", TargetName: "jobs"}, 1_000_000)
+	shard1.putGroup(t, fromGone, outboxkey.OutboxGroupMeta{PendingCount: 1, PendingBytes: 64, OldestEmittedAtMicros: 9_000_000, TargetKind: outboxkey.OutboxTargetStream, TargetSchema: "public", TargetName: "events"}, 3_000_000)
+	global.putGroup(t, fromGlobal, outboxkey.OutboxGroupMeta{PendingCount: 1, PendingBytes: 70, OldestEmittedAtMicros: 2_000_000, TargetKind: outboxkey.OutboxTargetStream, TargetSchema: "public", TargetName: "events"}, 2_000_000)
 	shards := []struct {
 		id string
 		s  *state

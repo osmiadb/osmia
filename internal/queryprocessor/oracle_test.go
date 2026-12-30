@@ -7,7 +7,9 @@ import (
 	"math/rand/v2"
 	"reflect"
 	"testing"
+	"time"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -16,7 +18,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
-	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
@@ -414,7 +415,7 @@ func TestWorldRepresentationTLPAndBoundaryOracle(t *testing.T) {
 		step("CREATE TABLE roar_i (id INT64, grp INT64, tag STRING, PRIMARY KEY (id), INDEX (grp), INDEX (tag))"),
 		step("CREATE TABLE roar_p (id INT64, grp INT64, tag STRING, PRIMARY KEY (id))"),
 	)
-	setRowIDCounter := func(log *recordingLog, m *statemachine.Machine, tableName string, val uint64) {
+	setRowIDCounter := func(proc *Processor, log *recordingLog, m *statemachine.Machine, tableName string, val uint64) {
 		t.Helper()
 		<-m.Views().Wait(log.CommittedLSN())
 		v, err := m.Views().View()
@@ -423,6 +424,7 @@ func TestWorldRepresentationTLPAndBoundaryOracle(t *testing.T) {
 		}
 		cat := catalog.NewVersions().Take(v.CatalogVersion())
 		target, found, err := cat.Reader(v.Get).Name(catalog.PublicID, tableName)
+		catVer := v.CatalogVersion()
 		_ = v.Close()
 		if err != nil || !found {
 			t.Fatalf("lookup %s: found=%v err=%v", tableName, found, err)
@@ -432,15 +434,17 @@ func TestWorldRepresentationTLPAndBoundaryOracle(t *testing.T) {
 			t.Fatal(err)
 		}
 		rawVal := binary.BigEndian.AppendUint64(nil, val)
-		encoded, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime: t0,
-			Mutations:  []logentry.Mutation{logentry.TablePut{Key: ctrKey, Value: rawVal}},
+		ans, err := proc.adj.Commit(t.Context(), commitrequest.Request{
+			Snapshot:           log.CommittedLSN(),
+			Writes:             []commitrequest.Range{commitrequest.Point(ctrKey)},
+			Mutations:          []logentry.Mutation{logentry.TablePut{Key: ctrKey, Value: rawVal}},
+			BaseCatalogVersion: ids.CatalogVersion(catVer),
 		})
-		if err != nil {
-			t.Fatal(err)
+		if err != nil || ans.Kind != commitrequest.Committed {
+			t.Fatalf("commit row ID counter for %s: ans=%+v err=%v", tableName, ans, err)
 		}
-		ticket := journaltest.MustAppend(t, t.Context(), log, encoded)
-		<-m.Views().Wait(ticket.LSN())
+		<-m.Views().Wait(ans.LSN)
+		proc.adj.Release(ans.Ticket)
 	}
 
 	// Insert rows crossing 0, 65535->65536 (chunk 0 -> chunk 1), and 131071->131072 (chunk 1 -> chunk 2).
@@ -455,8 +459,8 @@ func TestWorldRepresentationTLPAndBoundaryOracle(t *testing.T) {
 		{65534, 100},
 		{131070, 200},
 	} {
-		setRowIDCounter(e.router.global.log, e.router.global.machine, "roar_i", boundary.ctr)
-		setRowIDCounter(e.refEnv.log, e.refEnv.machine, "roar_i", boundary.ctr)
+		setRowIDCounter(e.router.global.proc, e.router.global.log, e.router.global.machine, "roar_i", boundary.ctr)
+		setRowIDCounter(e.ref, e.refEnv.log, e.refEnv.machine, "roar_i", boundary.ctr)
 		e.execShared(
 			step(fmt.Sprintf("INSERT INTO roar_i (id, grp, tag) VALUES (%d, 1, 'a'), (%d, 2, 'a'), (%d, 1, 'b')", boundary.id0, boundary.id0+1, boundary.id0+2)),
 			step(fmt.Sprintf("INSERT INTO roar_p (id, grp, tag) VALUES (%d, 1, 'a'), (%d, 2, 'a'), (%d, 1, 'b')", boundary.id0, boundary.id0+1, boundary.id0+2)),
@@ -846,6 +850,7 @@ func TestWorld3StoreTxOverlayAndRecountOracle(t *testing.T) {
 				multiTarget = sh.(*instrumentedShard).proc
 			}
 			for _, sc := range w.TxOverlayScripts(tn) {
+				e.clock.now = e.clock.now.Add(time.Millisecond)
 				runScriptOn(multiTarget, sc)
 				runScriptOn(e.ref, sc)
 			}

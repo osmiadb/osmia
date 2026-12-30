@@ -120,8 +120,11 @@ func TestTTLChunkOriginFenceIdleClockAndNoRewrite(t *testing.T) {
 	if req.FencePrecondition == nil || req.FencePrecondition.Token.Has() {
 		t.Fatalf("req.FencePrecondition = %+v, want non-nil unbound precondition", req.FencePrecondition)
 	}
-	if !req.MinCommitTime.IsZero() {
-		t.Fatalf("req.MinCommitTime = %v, want zero", req.MinCommitTime)
+	if req.MinCommitTime.IsSome() {
+		t.Fatalf("req.MinCommitTime = %v, want None", req.MinCommitTime)
+	}
+	if c.DeletableUpTo.Before(due) {
+		t.Fatalf("c.DeletableUpTo = %v, due = %v; want DeletableUpTo >= due", c.DeletableUpTo, due)
 	}
 	spy.mu.Lock()
 	txAfter := len(spy.tenantTxs)

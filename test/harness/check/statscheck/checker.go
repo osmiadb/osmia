@@ -530,8 +530,9 @@ func checkStatsLayers(sm shardmap.Map, layers map[ids.ShardID]history.Model, fin
 }
 
 type purgeEntry struct {
-	lsn    logentry.LSN
-	period opt.Val[ids.StatsPeriodStart]
+	lsn       logentry.LSN
+	period    opt.Val[ids.StatsPeriodStart]
+	minPeriod opt.Val[ids.StatsPeriodStart]
 }
 
 func recordPurgeEntry(dst map[ids.ShardID]map[keyspace.Tenant][]purgeEntry, sid ids.ShardID, tn keyspace.Tenant, lsn logentry.LSN, period opt.Val[ids.StatsPeriodStart]) {
@@ -543,11 +544,12 @@ func recordPurgeEntry(dst map[ids.ShardID]map[keyspace.Tenant][]purgeEntry, sid 
 		if list[i].lsn == lsn {
 			if !list[i].period.IsSome() && period.IsSome() {
 				list[i].period = period
+				list[i].minPeriod = period
 			}
 			return
 		}
 	}
-	list = append(list, purgeEntry{lsn: lsn, period: period})
+	list = append(list, purgeEntry{lsn: lsn, period: period, minPeriod: period})
 	slices.SortFunc(list, func(a, b purgeEntry) int {
 		if a.lsn < b.lsn {
 			return -1
@@ -558,6 +560,35 @@ func recordPurgeEntry(dst map[ids.ShardID]map[keyspace.Tenant][]purgeEntry, sid 
 		return 0
 	})
 	dst[sid][tn] = list
+}
+
+func shrinkPurgeMinPeriods(purges map[ids.ShardID]map[keyspace.Tenant][]purgeEntry, commitsByShard map[ids.ShardID][]history.Commit) {
+	for sid, byTenant := range purges {
+		if len(byTenant) == 0 {
+			continue
+		}
+		for _, cm := range commitsByShard[sid] {
+			e, err := logentry.DecodeEntry(cm.LSN, cm.Data)
+			if err != nil {
+				continue
+			}
+			ep := ids.StatsPeriodStartOf(e.EntryDate())
+			for tn, list := range byTenant {
+				changed := false
+				for i := range list {
+					if cm.LSN > list[i].lsn && list[i].period.IsSome() {
+						if cur, has := list[i].minPeriod.Get(); !has || ep < cur {
+							list[i].minPeriod = opt.Some(ep)
+							changed = true
+						}
+					}
+				}
+				if changed {
+					byTenant[tn] = list
+				}
+			}
+		}
+	}
 }
 
 func checkTenantStatsPurgeAndErasure(
@@ -585,44 +616,60 @@ func checkTenantStatsPurgeAndErasure(
 			if err != nil {
 				continue
 			}
-			entryPeriod := opt.Some(ids.StatsPeriodStartOf(ids.EpochMicros(e.LeaderTime.UnixMicro())))
+			entryPeriod := opt.Some(ids.StatsPeriodStartOf(e.EntryDate()))
 			for _, m := range e.Mutations {
-				switch mut := m.(type) {
-				case logentry.TableDeleteRange:
+				if mut, ok := m.(logentry.TableDeleteRange); ok {
 					if tn, ok := purgedTenantStatsOfRange(mut); ok {
 						recordPurgeEntry(purges, sid, tn, cm.LSN, entryPeriod)
 					}
-				case logentry.TablePut:
-					if !bytes.HasPrefix(mut.Key, keys.TenantStats.Tag()) {
-						continue
-					}
-					row, derr := keyspace.DecodeTenantStatsRowKey(mut.Key)
-					if derr != nil {
-						continue
-					}
-					tr, isTenant := row.(keyspace.TenantStatsTenantRow)
-					if !isTenant {
-						continue
-					}
-					pe, hasPurge := latestPurgeBefore(purges[sid][tr.Tenant], cm.LSN)
-					if !hasPurge {
-						continue
-					}
-					tid, _ := tr.Tenant.ID()
-					if rwLSN, rw := checkcore.FirstLSNInInterval(rewritten[tr.Tenant], pe.lsn, cm.LSN); rw {
-						if pPeriod, hasP := pe.period.Get(); hasP && tr.PeriodStart < pPeriod {
-							findings.AddViolation("TN-2", "tenant_stats key for purged tenant %q wrote pre-purge period %d at LSN %d on shard %q after rewrite LSN %d (purge period %d)", tid, tr.PeriodStart, cm.LSN, sid, rwLSN, pPeriod)
-						}
-						continue
-					}
-					if slices.Contains(postPurge[tr.Tenant], pe.lsn) {
-						if pPeriod, hasP := pe.period.Get(); hasP && tr.PeriodStart < pPeriod {
-							findings.AddViolation("TN-2", "tenant_stats key for purged tenant %q wrote pre-purge period %d at LSN %d on shard %q after post-purge activity (purge period %d)", tid, tr.PeriodStart, cm.LSN, sid, pPeriod)
-						}
-						continue
-					}
-					findings.AddViolation("TN-2", "tenant_stats key for purged tenant %q revived at LSN %d on shard %q after purge LSN %d", tid, cm.LSN, sid, pe.lsn)
 				}
+			}
+		}
+	}
+	// A backward clock jump after a purge lets legitimate post-purge entries
+	// write and read stats in the earlier period that the clock stepped back to.
+	shrinkPurgeMinPeriods(purges, commitsByShard)
+
+	for _, sid := range slices.Sorted(maps.Keys(commitsByShard)) {
+		if sid == shardmap.MetaID {
+			continue
+		}
+		for _, cm := range commitsByShard[sid] {
+			e, err := logentry.DecodeEntry(cm.LSN, cm.Data)
+			if err != nil {
+				continue
+			}
+			for _, m := range e.Mutations {
+				mut, ok := m.(logentry.TablePut)
+				if !ok || !bytes.HasPrefix(mut.Key, keys.TenantStats.Tag()) {
+					continue
+				}
+				row, derr := keyspace.DecodeTenantStatsRowKey(mut.Key)
+				if derr != nil {
+					continue
+				}
+				tr, isTenant := row.(keyspace.TenantStatsTenantRow)
+				if !isTenant {
+					continue
+				}
+				pe, hasPurge := latestPurgeBefore(purges[sid][tr.Tenant], cm.LSN)
+				if !hasPurge {
+					continue
+				}
+				tid, _ := tr.Tenant.ID()
+				if rwLSN, rw := checkcore.FirstLSNInInterval(rewritten[tr.Tenant], pe.lsn, cm.LSN); rw {
+					if pPeriod, hasP := pe.minPeriod.Get(); hasP && tr.PeriodStart < pPeriod {
+						findings.AddViolation("TN-2", "tenant_stats key for purged tenant %q wrote pre-purge period %d at LSN %d on shard %q after rewrite LSN %d (purge period %d)", tid, tr.PeriodStart, cm.LSN, sid, rwLSN, pPeriod)
+					}
+					continue
+				}
+				if slices.Contains(postPurge[tr.Tenant], pe.lsn) {
+					if pPeriod, hasP := pe.minPeriod.Get(); hasP && tr.PeriodStart < pPeriod {
+						findings.AddViolation("TN-2", "tenant_stats key for purged tenant %q wrote pre-purge period %d at LSN %d on shard %q after post-purge activity (purge period %d)", tid, tr.PeriodStart, cm.LSN, sid, pPeriod)
+					}
+					continue
+				}
+				findings.AddViolation("TN-2", "tenant_stats key for purged tenant %q revived at LSN %d on shard %q after purge LSN %d", tid, cm.LSN, sid, pe.lsn)
 			}
 		}
 	}
@@ -652,13 +699,13 @@ func checkTenantStatsPurgeAndErasure(
 			last := list[len(list)-1]
 			tid, _ := tr.Tenant.ID()
 			if rwLSN, rw := checkcore.FirstLSNAfter(rewritten[tr.Tenant], last.lsn); rw {
-				if pPeriod, hasP := last.period.Get(); hasP && tr.PeriodStart < pPeriod {
+				if pPeriod, hasP := last.minPeriod.Get(); hasP && tr.PeriodStart < pPeriod {
 					findings.AddViolation("TN-2", "purged tenant %q still has pre-purge period %d tenant_stats key %x on shard %q after rewrite LSN %d (purge period %d)", tid, tr.PeriodStart, k, sid, rwLSN, pPeriod)
 				}
 				continue
 			}
 			if slices.Contains(postPurge[tr.Tenant], last.lsn) {
-				if pPeriod, hasP := last.period.Get(); hasP && tr.PeriodStart < pPeriod {
+				if pPeriod, hasP := last.minPeriod.Get(); hasP && tr.PeriodStart < pPeriod {
 					findings.AddViolation("TN-2", "purged tenant %q still has pre-purge period %d tenant_stats key %x on shard %q after post-purge activity (purge period %d)", tid, tr.PeriodStart, k, sid, pPeriod)
 				}
 				continue
@@ -929,7 +976,7 @@ func tenantRowAfterPurge(
 				for _, sid := range slices.Sorted(maps.Keys(walPurges)) {
 					for _, pe := range walPurges[sid][tn] {
 						if pe.lsn == lsn {
-							if pPeriod, hasP := pe.period.Get(); hasP && rowPeriod < pPeriod {
+							if pPeriod, hasP := pe.minPeriod.Get(); hasP && rowPeriod < pPeriod {
 								return false
 							}
 						}

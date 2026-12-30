@@ -677,7 +677,11 @@ func (in *projInstall) setMark(bt *buildTenant, rowID ids.RowID, set bool) error
 	}
 	pm := in.marks[string(key)]
 	if pm == nil {
-		pm = &pendingMark{table: in.b.table, enc: bt.enc, at: ids.EpochMicrosOf(in.m.leaderTime)}
+		var at ids.EpochMicros
+		if s, ok := in.m.leaderTime.Get(); ok {
+			at = s.EpochMicros()
+		}
+		pm = &pendingMark{table: in.b.table, enc: bt.enc, at: at}
 		value, found, err := in.m.tables.Get(key)
 		if err != nil {
 			return err

@@ -21,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/node/internal/checkpointer"
 	"github.com/osmiadb/osmia/internal/node/internal/refkv"
 	"github.com/osmiadb/osmia/internal/node/internal/watchreg"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -329,7 +330,7 @@ func (a *shardApplier) apply(ctx context.Context, ticket logentry.Ticket, data [
 	var effects catsync.DeltaEffects
 	if sh.id == shardmap.MetaID && decErr == nil && slices.ContainsFunc(e.Mutations, logentry.ChangesCatalog) {
 		var rerr error
-		effects, rerr = n.syncer.RecordDelta(lsn, e.LeaderTime, e.Mutations)
+		effects, rerr = n.syncer.RecordDelta(lsn, opt.Some(e.LeaderTime), e.Mutations)
 		if rerr != nil {
 			return fmt.Errorf("record the catalog changes of the entry at LSN %d on shard %q: %w", lsn, sh.id, rerr)
 		}

@@ -163,19 +163,19 @@ func (h *obHistory) emitMuts(shard string, at int64, g outboxkey.OutboxGroup, n 
 		if h.defect == "emittedAt" {
 			emittedAt--
 		}
-		payload, err := outboxkey.EncodeOutboxPayload(outboxkey.OutboxPayload{EventID: ev.id, EmittedAtMicros: ids.EpochMicros(emittedAt), CatalogVersion: 1, OriginShardID: ids.ShardID(shard), Columns: []byte{1}, CausedBy: ev.causedBy})
+		payload, err := outboxkey.EncodeOutboxPayload(outboxkey.OutboxPayload{EventID: ev.id, EmittedAtMicros: ids.Stamp(emittedAt), CatalogVersion: 1, OriginShardID: ids.ShardID(shard), Columns: []byte{1}, CausedBy: ev.causedBy})
 		if err != nil {
 			h.t.Fatal(err)
 		}
 		muts = append(muts,
-			logentry.TablePut{Key: h.must(outboxkey.OutboxEntryKey(g, ev.pos)), Value: outboxkey.EncodeOutboxEntry(outboxkey.OutboxEntry{EmitHour: outboxkey.HourBucket(hour), EmittedAtMicros: ids.EpochMicros(at), EventID: ev.id, RetainedSize: 10})},
+			logentry.TablePut{Key: h.must(outboxkey.OutboxEntryKey(g, ev.pos)), Value: outboxkey.EncodeOutboxEntry(outboxkey.OutboxEntry{EmitHour: outboxkey.HourBucket(hour), EmittedAtMicros: ids.Stamp(at), EventID: ev.id, RetainedSize: 10})},
 			logentry.TablePut{Key: h.must(outboxkey.OutboxPayloadKey(outboxkey.HourBucket(hour), g, ev.pos)), Value: payload},
 		)
 		evs = append(evs, ev)
 	}
 	if _, ok := h.groups[g]; !ok {
 		h.groups[g] = at
-		muts = append(muts, logentry.TablePut{Key: h.must(outboxkey.OutboxGroupAgeKey(ids.EpochMicros(at), g))})
+		muts = append(muts, logentry.TablePut{Key: h.must(outboxkey.OutboxGroupAgeKey(ids.Stamp(at), g))})
 	}
 	h.emitted[g.Src] = append(h.emitted[g.Src], hour)
 	return evs, muts
@@ -191,7 +191,7 @@ func (h *obHistory) deliverAt(shard string, at int64, evs ...*obEvent) {
 	for _, ev := range evs {
 		muts = append(muts,
 			h.appendMut(at, ev),
-			logentry.TablePut{Key: h.must(outboxkey.InboxDedupEventKey(ev.g.Dst, ev.id)), Value: outboxkey.EncodeDedupCommittedAt(ids.EpochMicros(at))},
+			logentry.TablePut{Key: h.must(outboxkey.InboxDedupEventKey(ev.g.Dst, ev.id)), Value: outboxkey.EncodeDedupCommittedAt(ids.Stamp(at))},
 		)
 		ev.storedAt = at
 	}
@@ -236,7 +236,7 @@ func (h *obHistory) ackAt(shard string, at int64, dst keyspace.Tenant, stored []
 		idList = append(idList, ev.id)
 	}
 	if len(idList) > 0 {
-		v, err := outboxkey.EncodeOutboxRetire(outboxkey.OutboxRetire{AckTimeMicros: ids.EpochMicros(at), EventIDs: idList})
+		v, err := outboxkey.EncodeOutboxRetire(outboxkey.OutboxRetire{AckTimeMicros: ids.Stamp(at), EventIDs: idList})
 		if err != nil {
 			h.t.Fatal(err)
 		}
@@ -257,7 +257,7 @@ func (h *obHistory) retire(shard string, dst keyspace.Tenant, evs ...*obEvent) {
 	for _, ev := range evs {
 		muts = append(muts,
 			logentry.TableDelete{Key: h.must(outboxkey.InboxDedupEventKey(dst, ev.id))},
-			logentry.TablePut{Key: h.must(outboxkey.RetiredDedupKey(outboxkey.HourBucket(hour), dst, ev.id)), Value: outboxkey.EncodeDedupCommittedAt(ids.EpochMicros(ev.storedAt))},
+			logentry.TablePut{Key: h.must(outboxkey.RetiredDedupKey(outboxkey.HourBucket(hour), dst, ev.id)), Value: outboxkey.EncodeDedupCommittedAt(ids.Stamp(ev.storedAt))},
 		)
 	}
 	h.retired[shard] = append(h.retired[shard], hour)
@@ -318,7 +318,7 @@ func (h *obHistory) purgeMuts(shard string, tenant keyspace.Tenant, omit string)
 		}
 		for g, at := range h.groups {
 			if g.Src == tenant {
-				muts = append(muts, logentry.TableDelete{Key: h.must(outboxkey.OutboxGroupAgeKey(ids.EpochMicros(at), g))})
+				muts = append(muts, logentry.TableDelete{Key: h.must(outboxkey.OutboxGroupAgeKey(ids.Stamp(at), g))})
 				delete(h.groups, g)
 			}
 		}
@@ -692,7 +692,7 @@ func TestTheChecksOfTheOutboxReportAnAppendOfAnEventWithoutItsRecord(t *testing.
 		at := h.at + 1
 		h.commitAt(obShardB, at, []logentry.Mutation{
 			h.appendMut(at, ev), h.appendMut(at, ev),
-			logentry.TablePut{Key: h.must(outboxkey.InboxDedupEventKey(g.Dst, ev.id)), Value: outboxkey.EncodeDedupCommittedAt(ids.EpochMicros(at))},
+			logentry.TablePut{Key: h.must(outboxkey.InboxDedupEventKey(g.Dst, ev.id)), Value: outboxkey.EncodeDedupCommittedAt(ids.Stamp(at))},
 		})
 		obWant(t, h.c.finish(), "EV-11", "of EMIT ASYNC INTO twice")
 	})

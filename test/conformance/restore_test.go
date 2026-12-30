@@ -336,24 +336,55 @@ func TestRestorePointInTimeValidationAndQuiesce(t *testing.T) {
 	})
 
 	t.Run("reject_after_t_safe", func(t *testing.T) {
+		rangeRe := regexp.MustCompile(`\[[0-9T:.+-]+Z, ([0-9T:.+-]+Z)\]`)
+
+		// Clean SIGTERM shutdown ships a final closed cut whose ReserveClosedTime
+		// can advance past tSafe. Probe the archived upper bound first.
+		probeParent := t.TempDir()
+		probeReq := tSafe.Add(time.Hour).UTC().Format(time.RFC3339Nano)
+		probe := runCLI(t, []string{"restore", "--from", "file://" + bdir, "--to-time", probeReq, "--data-dir", filepath.Join(probeParent, "restored")}, nil, "")
+		if probe.code != 1 {
+			t.Fatalf("probe exit = %d, want 1 (stderr=%q)", probe.code, probe.stderr)
+		}
+		pm := rangeRe.FindStringSubmatch(probe.stderr)
+		if !strings.Contains(probe.stderr, probeReq) || pm == nil {
+			t.Fatalf("probe stderr = %q, want requested time %s and [T_min, T_safe] range", probe.stderr, probeReq)
+		}
+		finalSafe, perr := time.Parse(time.RFC3339Nano, pm[1])
+		if perr != nil || finalSafe.Before(tSafe) {
+			t.Fatalf("archived upper bound %q (err=%v), want >= %s", pm[1], perr, tSafe.UTC().Format(time.RFC3339Nano))
+		}
+		if entries, err := os.ReadDir(probeParent); err != nil || len(entries) != 0 {
+			t.Fatalf("probe parent leftover = %v, err = %v", entries, err)
+		}
+
+		// finalSafe itself is inclusive and restores cleanly.
+		exactDir := filepath.Join(t.TempDir(), "restored")
+		okRun := runCLI(t, []string{"restore", "--from", "file://" + bdir, "--to-time", finalSafe.UTC().Format(time.RFC3339Nano), "--data-dir", exactDir}, nil, "")
+		if okRun.code != 0 {
+			t.Fatalf("restore at finalSafe %s exit = %d, stderr = %q", finalSafe.UTC().Format(time.RFC3339Nano), okRun.code, okRun.stderr)
+		}
+		rs, _ := startBackupServer(t, exactDir, "file://"+t.TempDir(), nil, nil, false)
+		rcl := newClient(t, rs, entryGRPC)
+		if got := queryCount(t, rcl, "SELECT count(*) FROM items"); got != 3 {
+			t.Fatalf("count = %d, want 3", got)
+		}
+		if code := rs.stop(t); code != 0 {
+			t.Fatalf("restored server exit = %d, want 0", code)
+		}
+
+		// finalSafe + 1us is rejected with exit 1, [T_min, finalSafe], and no leftover files.
 		parent := t.TempDir()
 		rdir := filepath.Join(parent, "restored")
-		req := tSafe.Add(time.Microsecond).UTC()
+		req := finalSafe.Add(time.Microsecond).UTC()
 		reqStr := req.Format(time.RFC3339Nano)
 		r := runCLI(t, []string{"restore", "--from", "file://" + bdir, "--to-time", reqStr, "--data-dir", rdir}, nil, "")
 		if r.code != 1 {
 			t.Fatalf("exit = %d, want 1 (stderr=%q)", r.code, r.stderr)
 		}
-		// Clean SIGTERM shutdown ships a final closed cut, so the archived
-		// T_safe may be at or slightly after the pre-stop observation.
-		rangeRe := regexp.MustCompile(`\[[0-9T:.+-]+Z, ([0-9T:.+-]+Z)\]`)
 		m := rangeRe.FindStringSubmatch(r.stderr)
-		if !strings.Contains(r.stderr, reqStr) || m == nil {
-			t.Fatalf("stderr = %q, want requested time %s and [T_min, T_safe] range", r.stderr, reqStr)
-		}
-		finalSafe, perr := time.Parse(time.RFC3339Nano, m[1])
-		if perr != nil || finalSafe.Before(tSafe) || !finalSafe.Before(req) {
-			t.Fatalf("stderr range upper bound %q (err=%v), want in [%s, %s)", m[1], perr, tSafe.UTC().Format(time.RFC3339Nano), reqStr)
+		if !strings.Contains(r.stderr, reqStr) || m == nil || m[1] != pm[1] {
+			t.Fatalf("stderr = %q, want requested time %s and [T_min, %s]", r.stderr, reqStr, pm[1])
 		}
 		if entries, err := os.ReadDir(parent); err != nil || len(entries) != 0 {
 			t.Fatalf("parent leftover = %v, err = %v", entries, err)

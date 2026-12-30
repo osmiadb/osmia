@@ -25,7 +25,7 @@ func encodeEntryCommit(t *testing.T, lsn logentry.LSN, at time.Time, muts ...log
 	t.Helper()
 	data, err := logentry.EncodeEntry(logentry.Entry{
 		LSN:        lsn,
-		LeaderTime: at,
+		LeaderTime: ids.StampOf(at),
 		Mutations:  muts,
 	})
 	if err != nil {

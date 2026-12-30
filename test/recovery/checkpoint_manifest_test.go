@@ -30,14 +30,14 @@ func checkpointEntries(t *testing.T, n int) [][]byte {
 	if err != nil {
 		t.Fatalf("the mutations of the catalog: %v", err)
 	}
-	first, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: time.Unix(1_700_000_000, 0), Mutations: mutations})
+	first, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: ids.StampOf(time.Unix(1_700_000_000, 0)), Mutations: mutations})
 	if err != nil {
 		t.Fatalf("encode the entry of the catalog: %v", err)
 	}
 	out := [][]byte{first}
 	for i := range n - 1 {
 		data, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime: time.Unix(int64(1_700_000_001+i), 0),
+			LeaderTime: ids.StampOf(time.Unix(int64(1_700_000_001+i), 0)),
 			Mutations: []logentry.Mutation{
 				logentry.TablePut{Key: fmt.Appendf(nil, "k%03d", i), Value: fmt.Appendf(nil, "v%d", i)},
 				logentry.StreamAppend{Stream: 1, Position: logentry.StreamPos(i), Events: [][]byte{fmt.Appendf(nil, "e%d", i)}},

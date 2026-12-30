@@ -34,13 +34,19 @@
 //   - StatementFingerprint: SHA-256 digest of a full normalized SQL shape.
 //   - StatsPeriodStart: UTC Unix microseconds aligned to a 10-minute period.
 //   - EpochMicros: a time, in microseconds since the Unix epoch.
+//     Stamp: a logical timestamp (HLC) in whole microseconds since the Unix
+//     epoch that orders entries and events across shards.
 //     DurationMicros: a length of time, in microseconds.
 //
 // The types hold no state, and convert to and from their raw form with a
 // Go conversion. The package imports only internal/opt.
 package ids
 
-import "time"
+import (
+	"math"
+	"math/bits"
+	"time"
+)
 
 // ObjectID is the ID of a namespace, nominal type, table, Stream, Queue,
 // Consumer, Schedule, or token. The instance gives the IDs from 1 up, and
@@ -123,9 +129,69 @@ func (e EpochMicros) Time() time.Time {
 // around past the range of an EpochMicros.
 func (e EpochMicros) Add(d DurationMicros) EpochMicros { return e + EpochMicros(d) }
 
+// StampAfter returns the stamp d microseconds after e. When d is negative or
+// the sum exceeds math.MaxInt64, it returns math.MaxInt64 and false.
+func (e EpochMicros) StampAfter(d DurationMicros) (Stamp, bool) {
+	if d < 0 {
+		return Stamp(math.MaxInt64), false
+	}
+	sum, carry := bits.Add64(uint64(e)^1<<63, uint64(d), 0)
+	if carry != 0 {
+		return Stamp(math.MaxInt64), false
+	}
+	return Stamp(sum ^ 1<<63), true
+}
+
 // Sub returns the time d before e. Like the difference of two int64, it
 // wraps around past the range of an EpochMicros.
 func (e EpochMicros) Sub(d DurationMicros) EpochMicros { return e - EpochMicros(d) }
+
+// Stamp is a logical timestamp in whole microseconds since the Unix epoch, in
+// UTC. It orders entries and events across shards and never goes back. It is
+// a distinct type from EpochMicros so a stamp cannot be compared with a date.
+type Stamp int64
+
+// StampOf returns t in whole microseconds since the Unix epoch. It cuts the
+// part of a microsecond of t toward the past.
+func StampOf(t time.Time) Stamp {
+	return Stamp(t.UnixMicro())
+}
+
+// Time returns s as a time in UTC.
+func (s Stamp) Time() time.Time {
+	return time.UnixMicro(int64(s)).UTC()
+}
+
+// EpochMicros converts s to the EpochMicros with the same microsecond count.
+func (s Stamp) EpochMicros() EpochMicros {
+	return EpochMicros(s)
+}
+
+// Next returns the stamp 1 microsecond after s. Like the sum of two int64, it
+// wraps around past the range of a Stamp.
+func (s Stamp) Next() Stamp { return s + 1 }
+
+// Add returns the stamp d after s. Like the sum of two int64, it wraps around
+// past the range of a Stamp.
+func (s Stamp) Add(d DurationMicros) Stamp { return s + Stamp(d) }
+
+// Sub returns the stamp d before s. Like the difference of two int64, it
+// wraps around past the range of a Stamp.
+func (s Stamp) Sub(d DurationMicros) Stamp { return s - Stamp(d) }
+
+// DelaySince returns the non-negative difference from at to s in
+// microseconds, returning 0 when s is not after at and saturating at
+// math.MaxInt64.
+func (s Stamp) DelaySince(at EpochMicros) DurationMicros {
+	if int64(s) <= int64(at) {
+		return 0
+	}
+	diff := uint64(s) - uint64(at)
+	if diff > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return DurationMicros(diff)
+}
 
 // DurationMicros is a length of time, in microseconds.
 type DurationMicros int64

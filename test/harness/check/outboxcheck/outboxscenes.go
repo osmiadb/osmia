@@ -106,8 +106,8 @@ const (
 	// as stored in a later life: the sender sent it again after the
 	// restart, and the receiver did not store it twice.
 	SceneOutboxRedeliveredAfterKill = "outbox_redelivered_after_kill"
-	// SceneOutboxClockBack is a committed EMIT ASYNC INTO whose commit time
-	// is after the clock of the server, which a jump moved back before the
+	// SceneOutboxClockBack is a committed EMIT ASYNC INTO whose _emitted_at
+	// follows the clock of the server after a jump moved it back before the
 	// leader time. The drive counts it.
 	SceneOutboxClockBack = "outbox_emitted_while_clock_back"
 )
@@ -173,7 +173,14 @@ func (o *Checker) Apply(h *checkcore.HistoryIndex, lsn logentry.LSN, batch int, 
 			}
 		}
 	}
-	return o.apply(outboxEntryOf(lsn, h.ShardOf[lsn], ids.EpochMicros(h.LeaderTime[lsn].UnixMicro()), ch, purges))
+	date := ids.EpochMicros(h.LeaderTime[lsn].UnixMicro())
+	at := date
+	if stamp, ok := h.LeaderStamp[lsn]; ok {
+		at = stamp.EpochMicros()
+	}
+	e := outboxEntryOf(lsn, h.ShardOf[lsn], at, ch, purges)
+	e.date = date
+	return o.apply(e)
 }
 
 // finishOutbox runs the checks of the outbox that need every entry, with the
@@ -198,6 +205,9 @@ func commitTimes(h *checkcore.HistoryIndex, at, from int) (before, after int64) 
 	for i, op := range h.Ops {
 		for _, lsn := range h.Committed[i] {
 			t := h.LeaderTime[lsn].UnixMicro()
+			if stamp, ok := h.LeaderStamp[lsn]; ok {
+				t = stamp.Time().UnixMicro()
+			}
 			if op.Ended >= 0 && op.Ended < at {
 				before = max(before, t)
 			}

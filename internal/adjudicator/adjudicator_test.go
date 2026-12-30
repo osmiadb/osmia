@@ -393,7 +393,7 @@ func TestAMarkHoldsTheLeaderTimeOfItsEntry(t *testing.T) {
 		t.Fatalf("the entry has %d mutations, want the write of the mark alone", len(entry.Mutations))
 	}
 	put := entry.Mutations[0].(logentry.TablePut)
-	at := uint64(entry.LeaderTime.UnixNano())
+	at := uint64(entry.LeaderTime.Time().UnixNano())
 	want := binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64([]byte("p"), at), at+ttl)
 	want = append(want, "response"...)
 	if string(put.Key) != "record" || !bytes.Equal(put.Value, want) {
@@ -404,25 +404,27 @@ func TestAMarkHoldsTheLeaderTimeOfItsEntry(t *testing.T) {
 	}
 }
 
-// An entry has a leader time at or after the MinCommitTime of its request,
-// also when the clock is behind it, and the answer gives that time. The
-// entries after it do not go back before it.
+// An entry has a stamp strictly after the MinCommitTime of its request,
+// also when the clock is behind it, and the answer gives that stamp. The
+// entries after it strictly increase.
 func TestAnEntryIsAtOrAfterTheMinCommitTimeOfItsRequest(t *testing.T) {
 	j := newJournal(0)
 	a := Start(Config{Journal: j, Clock: &tickClock{now: t0}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(t0) }})
 	write := []Mark{{Key: []byte("k"), Value: commitrequest.LeaderTime}}
-	floor := t0.Add(time.Hour + time.Microsecond)
-	ans := commit(t, a, Request{Marks: write, MinCommitTime: floor})
-	if at := j.entry(t, ans.LSN).LeaderTime; !at.Equal(floor) || !ans.CommitTime.Equal(at) {
-		t.Fatalf("the entry of a request with the MinCommitTime %s has the leader time %s, and the answer the commit time %s, want both at the MinCommitTime", floor, at, ans.CommitTime)
+	floor := ids.StampOf(t0.Add(time.Hour + time.Microsecond))
+	ans := commit(t, a, Request{Marks: write, MinCommitTime: opt.Some(floor)})
+	if at := j.entry(t, ans.LSN).LeaderTime; at != floor.Next() || ans.CommitStamp != at {
+		t.Fatalf("the entry of a request with the MinCommitTime %d has the stamp %d, and the answer %d, want %d", floor, at, ans.CommitStamp, floor.Next())
 	}
+	prev := ans.CommitStamp
 	ans = commit(t, a, Request{Marks: write})
-	if at := j.entry(t, ans.LSN).LeaderTime; at.Before(floor) || !ans.CommitTime.Equal(at) {
-		t.Fatalf("the next entry has the leader time %s, and the answer the commit time %s, want both at or after %s", at, ans.CommitTime, floor)
+	if at := j.entry(t, ans.LSN).LeaderTime; at <= prev || ans.CommitStamp != at {
+		t.Fatalf("the next entry has the stamp %d, and the answer %d, want both > %d", at, ans.CommitStamp, prev)
 	}
-	ans = commit(t, a, Request{Marks: write, MinCommitTime: t0})
-	if at := j.entry(t, ans.LSN).LeaderTime; at.Before(floor) {
-		t.Fatalf("an entry with a MinCommitTime before the leader time has the leader time %s, want at or after %s", at, floor)
+	prev = ans.CommitStamp
+	ans = commit(t, a, Request{Marks: write, MinCommitTime: opt.Some(ids.StampOf(t0))})
+	if at := j.entry(t, ans.LSN).LeaderTime; at <= prev {
+		t.Fatalf("an entry with a MinCommitTime before the stamp has the stamp %d, want > %d", at, prev)
 	}
 }
 

@@ -136,14 +136,14 @@ const (
 // hours of the keys of the kinds outbox_payload and retired_dedup.
 const MicrosPerHour = 3_600_000_000
 
-// OutboxHour returns the hour of a time in microseconds since the Unix
-// epoch: the hours since the epoch. A time before the epoch has no hour, and
+// OutboxHour returns the hour of a stamp in microseconds since the Unix
+// epoch: the hours since the epoch. A stamp before the epoch has no hour, and
 // ok is false.
-func OutboxHour(micros ids.EpochMicros) (hour HourBucket, ok bool) {
-	if micros < 0 {
+func OutboxHour(stamp ids.Stamp) (hour HourBucket, ok bool) {
+	if stamp < 0 {
 		return 0, false
 	}
-	return HourBucket(uint64(micros) / MicrosPerHour), true
+	return HourBucket(uint64(stamp) / MicrosPerHour), true
 }
 
 // OutboxPos is the position of an event in the order of delivery of its
@@ -201,7 +201,7 @@ type OutboxMetaKey struct {
 	Group        OutboxGroup
 	Pos          OutboxPos
 	Hour         HourBucket
-	OldestMicros ids.EpochMicros
+	OldestMicros ids.Stamp
 	AckLSN       logentry.LSN
 }
 
@@ -357,8 +357,8 @@ func OutboxSenderHourSpan(src keyspace.Tenant) (keyspace.Span, error) {
 func OutboxShardStatsKey() []byte { return outboxShardKey(outboxShardStatsMark) }
 
 // OutboxGroupAgeKey returns the key of the group g, whose oldest event was
-// committed at oldestMicros, in the order of that time.
-func OutboxGroupAgeKey(oldestMicros ids.EpochMicros, g OutboxGroup) ([]byte, error) {
+// committed at oldestMicros, in the order of that stamp.
+func OutboxGroupAgeKey(oldestMicros ids.Stamp, g OutboxGroup) ([]byte, error) {
 	key, err := appendOutboxTenants(keyenc.AppendInt64Of(outboxShardKey(outboxGroupAgeMark), oldestMicros), g.Src, g.Dst)
 	if err != nil {
 		return nil, err
@@ -367,10 +367,10 @@ func OutboxGroupAgeKey(oldestMicros ids.EpochMicros, g OutboxGroup) ([]byte, err
 }
 
 // OutboxGroupAgeFrom returns the first key of the groups of the shard whose
-// oldest event was committed at micros or later, in the order of
+// oldest event was committed at stamp or later, in the order of
 // OutboxGroupAgeSpan.
-func OutboxGroupAgeFrom(micros ids.EpochMicros) []byte {
-	return keyenc.AppendInt64Of(outboxShardKey(outboxGroupAgeMark), micros)
+func OutboxGroupAgeFrom(stamp ids.Stamp) []byte {
+	return keyenc.AppendInt64Of(outboxShardKey(outboxGroupAgeMark), stamp)
 }
 
 // OutboxGroupAgeSpan returns the range of the keys of the groups of the
@@ -513,7 +513,7 @@ func DecodeOutboxMetaKey(key []byte) (OutboxMetaKey, error) {
 		hour, rest, err = decodeUint64(rest, "hour")
 		k.Hour = HourBucket(hour)
 	case OutboxGroupAge:
-		if k.OldestMicros, rest, err = keyenc.DecodeEpochMicros(rest); err != nil {
+		if k.OldestMicros, rest, err = keyenc.DecodeStampKey(rest); err != nil {
 			break
 		}
 		if k.Group.Src, rest, err = decodeOutboxTenant(rest, "sender"); err != nil {
@@ -810,27 +810,27 @@ func DecodeOutboxCount(value []byte) (uint64, error) {
 }
 
 // EncodeDedupCommittedAt returns the value of an inbox_dedup key of an event
-// or of a retired_dedup key: the commit time of the store of the event, in
+// or of a retired_dedup key: the stamp of the store of the event, in
 // microseconds since the Unix epoch.
-func EncodeDedupCommittedAt(micros ids.EpochMicros) []byte {
-	return binary.BigEndian.AppendUint64(nil, uint64(micros))
+func EncodeDedupCommittedAt(stamp ids.Stamp) []byte {
+	return binary.BigEndian.AppendUint64(nil, uint64(stamp))
 }
 
 // DecodeDedupCommittedAt reads a value that EncodeDedupCommittedAt made.
-func DecodeDedupCommittedAt(value []byte) (ids.EpochMicros, error) {
+func DecodeDedupCommittedAt(value []byte) (ids.Stamp, error) {
 	if len(value) != 8 {
 		return 0, fmt.Errorf("decode the commit time of a stored event: the value has %d bytes, want 8", len(value))
 	}
-	return ids.EpochMicros(binary.BigEndian.Uint64(value)), nil
+	return ids.Stamp(binary.BigEndian.Uint64(value)), nil
 }
 
 // OutboxEntry is the value of the key of one event of a group: the hour of
-// the emit, the commit time of the emit in microseconds since the Unix
-// epoch, the event ID, and the retained size of the event in bytes, which
-// the limits of the group and of the sender count.
+// the emit, the stamp of the emit in microseconds since the Unix epoch, the
+// event ID, and the retained size of the event in bytes, which the limits of
+// the group and of the sender count.
 type OutboxEntry struct {
 	EmitHour        HourBucket
-	EmittedAtMicros ids.EpochMicros
+	EmittedAtMicros ids.Stamp
 	EventID         [16]byte
 	RetainedSize    uint32
 }
@@ -845,14 +845,14 @@ func EncodeOutboxEntry(e OutboxEntry) []byte {
 }
 
 // DecodeOutboxEntry reads a value that EncodeOutboxEntry made. It fails
-// when the hour is not the hour of the commit time.
+// when the hour is not the hour of the stamp.
 func DecodeOutboxEntry(value []byte) (OutboxEntry, error) {
 	if len(value) != OutboxEntrySize {
 		return OutboxEntry{}, fmt.Errorf("decode an event of EMIT ASYNC INTO: the value has %d bytes, want %d", len(value), OutboxEntrySize)
 	}
 	e := OutboxEntry{
 		EmitHour:        HourBucket(binary.BigEndian.Uint64(value[:8])),
-		EmittedAtMicros: ids.EpochMicros(binary.BigEndian.Uint64(value[8:16])),
+		EmittedAtMicros: ids.Stamp(binary.BigEndian.Uint64(value[8:16])),
 		EventID:         [16]byte(value[16:32]),
 		RetainedSize:    binary.BigEndian.Uint32(value[32:]),
 	}
@@ -903,7 +903,7 @@ func DecodeOutboxCutoff(value []byte) (OutboxCutoff, error) {
 // entry that removed them from the sender, in microseconds since the Unix
 // epoch, and their event IDs.
 type OutboxRetire struct {
-	AckTimeMicros ids.EpochMicros
+	AckTimeMicros ids.Stamp
 	EventIDs      [][16]byte
 }
 
@@ -926,7 +926,7 @@ func DecodeOutboxRetire(value []byte) (OutboxRetire, error) {
 	if len(value) < outboxRetireIDsFrom+16 || (len(value)-outboxRetireIDsFrom)%16 != 0 {
 		return OutboxRetire{}, fmt.Errorf("decode the events to retire: the value has %d bytes, want 8 and then one or more event IDs of 16 bytes", len(value))
 	}
-	r := OutboxRetire{AckTimeMicros: ids.EpochMicros(binary.BigEndian.Uint64(value[:8]))}
+	r := OutboxRetire{AckTimeMicros: ids.Stamp(binary.BigEndian.Uint64(value[:8]))}
 	ids := value[outboxRetireIDsFrom:]
 	r.EventIDs = make([][16]byte, len(ids)/16)
 	for i := range r.EventIDs {
@@ -950,7 +950,7 @@ const (
 // and the name of its target when its first event was emitted.
 type OutboxGroupMeta struct {
 	PendingCount, PendingBytes uint64
-	OldestEmittedAtMicros      ids.EpochMicros
+	OldestEmittedAtMicros      ids.Stamp
 	TargetKind                 OutboxTargetKind
 	TargetSchema, TargetName   string
 }
@@ -1063,7 +1063,7 @@ func DecodeOutboxGroupMeta(value []byte) (OutboxGroupMeta, error) {
 	m := OutboxGroupMeta{
 		PendingCount:          msg.GetPendingCount(),
 		PendingBytes:          msg.GetPendingBytes(),
-		OldestEmittedAtMicros: ids.EpochMicros(msg.GetOldestEmittedAtMicros()),
+		OldestEmittedAtMicros: ids.Stamp(msg.GetOldestEmittedAtMicros()),
 		TargetSchema:          msg.GetTargetSchema(),
 		TargetName:            msg.GetTargetName(),
 	}
@@ -1089,8 +1089,9 @@ type OutboxHeader struct {
 }
 
 // OutboxPayload is the value of an outbox_payload key: one event that a
-// sender holds for delivery. EmittedAtMicros is the commit time of its
-// emit, in microseconds since the Unix epoch, and CatalogVersion the
+// sender holds for delivery. EmittedAtMicros is the stamp of its emit in
+// microseconds since the Unix epoch, EmittedDate is the wall-clock date for
+// _emitted_at when it differs from EmittedAtMicros, and CatalogVersion is the
 // catalog version with which its transaction encoded Columns, the typed
 // columns in the encoding of the value of a row of a table. OriginShardID
 // is the ID of the shard that committed it. Headers are in increasing order
@@ -1098,13 +1099,23 @@ type OutboxHeader struct {
 // transaction settled, each once.
 type OutboxPayload struct {
 	EventID         [16]byte
-	EmittedAtMicros ids.EpochMicros
+	EmittedAtMicros ids.Stamp
+	EmittedDate     opt.Val[ids.EpochMicros]
 	CatalogVersion  ids.CatalogVersion
 	OriginShardID   ids.ShardID
 	OrderingKey     opt.Val[string]
 	Headers         []OutboxHeader
 	Columns         []byte
 	CausedBy        [][16]byte
+}
+
+// Date returns the wall-clock date of p for _emitted_at: EmittedDate when set,
+// and otherwise EmittedAtMicros.EpochMicros().
+func (p OutboxPayload) Date() ids.EpochMicros {
+	if d, ok := p.EmittedDate.Get(); ok {
+		return d
+	}
+	return p.EmittedAtMicros.EpochMicros()
 }
 
 // EncodeOutboxPayload returns the value of an outbox_payload key. It fails
@@ -1123,6 +1134,9 @@ func EncodeOutboxPayload(p OutboxPayload) ([]byte, error) {
 	}
 	if key, ok := p.OrderingKey.Get(); ok {
 		msg.OrderingKey = &key
+	}
+	if date, ok := p.EmittedDate.Get(); ok && date != p.EmittedAtMicros.EpochMicros() {
+		msg.EmittedDateMicros = new(int64(date))
 	}
 	for i, h := range p.Headers {
 		if i > 0 && p.Headers[i-1].Name >= h.Name {
@@ -1155,12 +1169,17 @@ func DecodeOutboxPayload(value []byte) (OutboxPayload, error) {
 	}
 	p := OutboxPayload{
 		EventID:         [16]byte(msg.GetEventId()),
-		EmittedAtMicros: ids.EpochMicros(msg.GetEmittedAtMicros()),
+		EmittedAtMicros: ids.Stamp(msg.GetEmittedAtMicros()),
 		CatalogVersion:  ids.CatalogVersion(msg.GetCatalogVersion()),
 		OriginShardID:   ids.ShardID(msg.GetOriginShardId()),
 	}
 	if msg.OrderingKey != nil {
 		p.OrderingKey = opt.Some(msg.GetOrderingKey())
+	}
+	if msg.EmittedDateMicros != nil {
+		if date := ids.EpochMicros(*msg.EmittedDateMicros); date != p.EmittedAtMicros.EpochMicros() {
+			p.EmittedDate = opt.Some(date)
+		}
 	}
 	if cols := msg.GetPayload(); len(cols) > 0 {
 		p.Columns = cols

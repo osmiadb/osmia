@@ -58,7 +58,7 @@ func TestStreamUpkeepDeleteDeadlineStaysIdleWhileDBehind(t *testing.T) {
 		}
 		ageKey := streamkey.StreamShardAgeKey(streamID, ids.EpochMicrosOf(base), 1)
 		entry, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime:     base,
+			LeaderTime:     ids.StampOf(base),
 			CatalogVersion: 1,
 			Mutations: []logentry.Mutation{
 				logentry.TablePut{Key: keyspace.NameKey(catalog.NoNamespace, catalog.PublicName), Value: pubName},
@@ -220,7 +220,7 @@ func TestSetNextTransitionDueDeleteSemantics(t *testing.T) {
 			createdAt := base.Sub(ids.DurationMicrosOf(2 * time.Hour)).Time()
 			ageKey := streamkey.StreamShardAgeKey(streamID, ids.EpochMicrosOf(createdAt), 1)
 			entry, err := logentry.EncodeEntry(logentry.Entry{
-				LeaderTime: createdAt,
+				LeaderTime: ids.StampOf(createdAt),
 				Mutations:  []logentry.Mutation{logentry.TablePut{Key: ageKey, Value: nil}},
 			})
 			if err != nil {

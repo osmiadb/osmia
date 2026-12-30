@@ -46,7 +46,7 @@ func FuzzDecodeEntry(f *testing.F) {
 	})
 	// Forward-compatible entry carrying unknown fields.
 	withUnknown := &internalv1.Entry{
-		LeaderTime: timestamppb.New(t0),
+		LeaderTime: timestamppb.New(t0.Time()),
 		Effects: []*internalv1.Effect{
 			{Kind: &internalv1.Effect_TablePut{TablePut: &internalv1.TablePut{Key: []byte("k"), Value: []byte("v")}}},
 		},
@@ -61,13 +61,13 @@ func FuzzDecodeEntry(f *testing.F) {
 	f.Add([]byte(nil))
 	f.Add([]byte{0xff, 0xff, 0xff})
 	f.Add(marshalF(f, &internalv1.Entry{
-		LeaderTime: timestamppb.New(t0),
+		LeaderTime: timestamppb.New(t0.Time()),
 		Effects: []*internalv1.Effect{
 			{Kind: &internalv1.Effect_TableDeleteRange{TableDeleteRange: &internalv1.TableDeleteRange{Lower: []byte("z"), Upper: []byte("a")}}},
 		},
 	}))
 	f.Add(marshalF(f, &internalv1.Entry{
-		LeaderTime: timestamppb.New(t0),
+		LeaderTime: timestamppb.New(t0.Time()),
 		Effects: []*internalv1.Effect{
 			{Kind: &internalv1.Effect_TableDeleteRange{TableDeleteRange: &internalv1.TableDeleteRange{Lower: []byte("a"), Upper: []byte("z"), ElapsedNanos: math.MaxInt64 + 1}}},
 		},
@@ -98,7 +98,7 @@ func FuzzDecodeEntry(f *testing.F) {
 		if err != nil {
 			t.Fatalf("round-trip DecodeEntry failed: %v", err)
 		}
-		if !rt.LeaderTime.Equal(e.LeaderTime) || rt.LSN != e.LSN || rt.CatalogVersion != e.CatalogVersion || rt.ShardMapEpoch != e.ShardMapEpoch || rt.RefLSN != e.RefLSN || rt.TTLOrigin != e.TTLOrigin || !reflect.DeepEqual(rt.Mutations, e.Mutations) {
+		if rt.LeaderTime != e.LeaderTime || rt.LSN != e.LSN || rt.CatalogVersion != e.CatalogVersion || rt.ShardMapEpoch != e.ShardMapEpoch || rt.RefLSN != e.RefLSN || rt.TTLOrigin != e.TTLOrigin || !reflect.DeepEqual(rt.Mutations, e.Mutations) {
 			t.Fatalf("round-trip entry mismatch:\ngot:  %+v\nwant: %+v", rt, e)
 		}
 		enc3, err := logentry.EncodeEntry(rt)

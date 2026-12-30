@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/adjudicator"
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -17,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/node/internal/consumerupkeep"
 	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/outbox"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -30,7 +30,7 @@ func (l outboxLeader) TenantFence(t keyspace.Tenant) bool {
 	_, fenced := l.adj.TenantFence(t)
 	return fenced
 }
-func (l outboxLeader) LeaderTime() time.Time     { return l.adj.LeaderTime() }
+func (l outboxLeader) LeaderTime() ids.Stamp     { return l.adj.Stamp() }
 func (l outboxLeader) AppendedLSN() logentry.LSN { return l.adj.AppendedLSN() }
 
 type outboxShard struct {
@@ -82,7 +82,7 @@ func (c outboxCommitter) shard(id ids.ShardID) (*shardUnit, error) {
 	return ns.unit, nil
 }
 
-func (c outboxCommitter) CommitOutbox(ctx context.Context, shardID ids.ShardID, op commitrequest.StreamOp, after time.Time) (commitrequest.Answer, error) {
+func (c outboxCommitter) CommitOutbox(ctx context.Context, shardID ids.ShardID, op commitrequest.StreamOp, after opt.Val[ids.Stamp]) (commitrequest.Answer, error) {
 	sh, err := c.shard(shardID)
 	if err != nil {
 		return commitrequest.Answer{}, err
@@ -190,10 +190,10 @@ func (t localOutboxTransport) Deliver(ctx context.Context, s outbox.Send) (outbo
 	if err != nil || ans.Kind != commitrequest.Committed {
 		return outbox.Receipt{Dropped: err == nil}, err
 	}
-	return outbox.Receipt{Outcomes: ans.OutboxDeliver, CommitTime: ans.CommitTime}, nil
+	return outbox.Receipt{Outcomes: ans.OutboxDeliver, CommitTime: ans.CommitStamp}, nil
 }
 
-func (t localOutboxTransport) Retire(ctx context.Context, dst keyspace.Tenant, ids [][16]byte, after time.Time) error {
+func (t localOutboxTransport) Retire(ctx context.Context, dst keyspace.Tenant, ids [][16]byte, after opt.Val[ids.Stamp]) error {
 	sh, err := t.receiver(dst)
 	if err != nil {
 		return err
@@ -243,7 +243,7 @@ const maxOutboxBuilds = 8
 // ok false from build commits nothing: the answer is the zero Answer, with no
 // error. A request that the Adjudicator does not commit fails with
 // LEADER_UNAVAILABLE, or with the error of its unknown result.
-func commitOutbox(ctx context.Context, n *Node, sh *shardUnit, leading func() (shardcommit.Leader, error), after time.Time, policy commitrequest.DiskFullPolicy, build func(*catalogView) (commitrequest.StreamOp, bool, error)) (commitrequest.Answer, error) {
+func commitOutbox(ctx context.Context, n *Node, sh *shardUnit, leading func() (shardcommit.Leader, error), after opt.Val[ids.Stamp], policy commitrequest.DiskFullPolicy, build func(*catalogView) (commitrequest.StreamOp, bool, error)) (commitrequest.Answer, error) {
 	for range maxOutboxBuilds {
 		if err := n.waitShardCatalogApplied(ctx, sh); err != nil {
 			return commitrequest.Answer{}, err

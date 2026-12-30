@@ -3,7 +3,9 @@ package tablecheck_test
 import (
 	"bytes"
 	"testing"
+	"time"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -94,5 +96,39 @@ func TestRowStatementRunsTheStatementsWithoutRows(t *testing.T) {
 		if names, ok := tablecheck.RowStatement(p.Statement); !ok || len(names) > 0 {
 			t.Errorf("RowStatement(%q) = %v, %v; want nil, true", sql, names, ok)
 		}
+	}
+}
+
+// TestNowIsBoundedByTheCommitStampWhenThereIsOne checks that a value of NOW()
+// after the commit stamp of its transaction is a violation of TX-7, and that
+// a commit with no recorded stamp has no upper bound.
+func TestNowIsBoundedByTheCommitStampWhenThereIsOne(t *testing.T) {
+	now := workload.ClockStart.Add(time.Hour).Truncate(time.Microsecond)
+	written := history.TimestampValue(now.Unix(), int32(now.Nanosecond()))
+	for _, tc := range []struct {
+		name   string
+		stamps map[logentry.LSN]ids.Stamp
+		want   int
+	}{
+		{name: "no stamp", stamps: map[logentry.LSN]ids.Stamp{}},
+		{name: "stamp at the value", stamps: map[logentry.LSN]ids.Stamp{2: ids.StampOf(now)}},
+		{name: "stamp before the value", stamps: map[logentry.LSN]ids.Stamp{2: ids.StampOf(now.Add(-time.Microsecond))}, want: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &checkcore.HistoryIndex{
+				Ops:         []history.Op{{ID: 1, Request: &history.Request{Body: history.ExecuteTxRequest{}}}},
+				LSNs:        []logentry.LSN{2},
+				CommitOp:    map[logentry.LSN]int{2: 0},
+				LeaderStamp: tc.stamps,
+			}
+			idx := &checkcore.IdempotencyIndex{Marker: []int64{0}, Group: []int{-1}}
+			rows := map[logentry.LSN][]tablecheck.GenRow{2: {{U: history.UUIDValue("01890000-0000-7000-8000-000000000001"), T: written}}}
+			f := checkcore.NewFindings(nil, nil)
+			tablecheck.CheckIDs(h, idx, rows, f)
+			got := f.Violations()
+			if len(got) != tc.want || tc.want > 0 && got[0].Invariant != "TX-7" {
+				t.Fatalf("CheckIDs reported %v, want %d violations of TX-7", got, tc.want)
+			}
+		})
 	}
 }

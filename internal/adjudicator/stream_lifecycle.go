@@ -56,7 +56,7 @@ func (d *streamDecider) removeOldest(s *runStream, t *runTenant) kvstage.Step[st
 	if !found {
 		return kvstage.Fault[struct{}](fmt.Errorf("stream %d has a tenant with %d visible events and no event in its index by visible_at", s.id, t.stats.VisibleCount))
 	}
-	_, _, visibleAt, seq, err := streamkey.DecodeStreamByVisibleAtKey(kv.Key)
+	_, _, _, visibleAt, seq, err := streamkey.DecodeStreamByVisibleAtKey(kv.Key)
 	if err != nil {
 		return kvstage.Fault[struct{}](err)
 	}
@@ -204,7 +204,7 @@ func (d *streamDecider) promoteNext(s *runStream) kvstage.Step[bool] {
 		StreamEventRef: ev.StreamEventRef, EmittedAt: ev.EmittedAt, EventID: id,
 		OrderingKey: ev.OrderingKey,
 	}
-	if _, ab, ok := d.becomeVisible(s, t, ev.Seq, ev.VisibleAt, byVisible).Unwrap(); !ok {
+	if _, ab, ok := d.becomeVisible(s, t, ev.Seq, d.stamp, ev.Stamp, ev.VisibleAt, byVisible).Unwrap(); !ok {
 		return ab.Into[bool]()
 	}
 	d.putStats(t)

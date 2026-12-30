@@ -53,7 +53,7 @@ func truncatedHost(t *testing.T, src *fakeHost, newDH ids.DatabaseHistory, cutTi
 			if err != nil {
 				t.Fatal(err)
 			}
-			return entry.LeaderTime.After(cutTime)
+			return entry.LeaderTime.Time().After(cutTime)
 		})
 		cp.heldTime[shard] = time.Time{}
 		if rem := cp.entries[shard]; len(rem) > 0 {
@@ -61,7 +61,7 @@ func truncatedHost(t *testing.T, src *fakeHost, newDH ids.DatabaseHistory, cutTi
 			if err != nil {
 				t.Fatal(err)
 			}
-			cp.heldTime[shard] = entry.LeaderTime
+			cp.heldTime[shard] = entry.LeaderTime.Time()
 		}
 	}
 	cp.checkpoint(t, cp.shards...)

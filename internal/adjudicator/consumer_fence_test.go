@@ -102,7 +102,7 @@ func TestAFenceGivesBackTheDeliveriesOfItsTenant(t *testing.T) {
 	if err := e.settle(t, c, byID[z.Event.EventID], commitrequest.SettleDefer, time.Hour, true); err != nil {
 		t.Fatal(err)
 	}
-	zDue := e.clk.now.Add(time.Hour).UnixMicro()
+	zDue := e.clk.Now().Add(time.Hour).UnixMicro()
 
 	token := fenceToken(t, 1)
 	e.dropStreamCache()
@@ -322,10 +322,10 @@ func TestAnUnfenceGivesTheTimeOfTheWaitingEventsOfItsTenant(t *testing.T) {
 		t.Fatalf("the deliveries are %d, want 1", len(ds))
 	}
 	const delay = 10 * time.Second
-	want := e.clk.now.Add(delay).UnixMicro()
 	if err := e.settle(t, c, ds[0], commitrequest.SettleDefer, delay, true); err != nil {
 		t.Fatal(err)
 	}
+	want := e.clk.Now().Add(delay).UnixMicro()
 	token := fenceToken(t, 1)
 	e.clk.add(time.Second)
 	e.fenceTx(t, "a", token, fenceStepPlain)
@@ -532,10 +532,10 @@ func TestASeekInTheTransactionOfAFenceWritesNoKeyOfTheWaitingEvents(t *testing.T
 	if err := e.settle(t, c, ds[0], commitrequest.SettleDefer, 2*time.Hour, true); err != nil {
 		t.Fatal(err)
 	}
+	xDue := e.clk.Now().Add(2 * time.Hour).UnixMicro()
 	if err := e.settle(t, c, ds[1], commitrequest.SettleDefer, time.Hour, true); err != nil {
 		t.Fatal(err)
 	}
-	xDue := e.clk.now.Add(2 * time.Hour).UnixMicro()
 	token := fenceToken(t, 1)
 	e.fenceTx(t, "a", token, fenceStepPlain, seekOf(c, "a", commitrequest.SeekLatest, 0, 0))
 	st := e.checkConsumer(t, c)

@@ -7,18 +7,19 @@ import (
 	"fmt"
 	"io/fs"
 	"path/filepath"
-	"time"
 
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/stream"
 )
@@ -71,9 +72,9 @@ type root struct {
 // record is what an applied record names: the last entry in a state of the
 // Table / State layer, and the catalog version of that state.
 type record struct {
-	// lsn is the LSN of the entry, and leaderTime is its leader time.
+	// lsn is the LSN of the entry, and leaderTime is its stamp.
 	lsn        logentry.LSN
-	leaderTime time.Time
+	leaderTime opt.Val[ids.Stamp]
 	// catalog is the catalog version of the state: the Meta LSN of the last
 	// catalog change reflected in this state, or 0 when none was recorded.
 	catalog logentry.LSN
@@ -107,9 +108,13 @@ func readRoot(tables kv.Store) (root, error) {
 
 // encode returns the applied record that names r.
 func (r record) encode() ([]byte, error) {
+	var ts *timestamppb.Timestamp
+	if s, ok := r.leaderTime.Get(); ok {
+		ts = timestamppb.New(s.Time())
+	}
 	data, err := proto.MarshalOptions{Deterministic: true}.Marshal(&internalv1.AppliedRecord{
 		Lsn:            uint64(r.lsn),
-		LeaderTime:     timestamppb.New(r.leaderTime),
+		LeaderTime:     ts,
 		CatalogVersion: uint64(r.catalog),
 	})
 	if err != nil {
@@ -132,7 +137,12 @@ func decodeRecord(data []byte) (record, error) {
 	if err := msg.GetLeaderTime().CheckValid(); err != nil {
 		return record{}, diskerr.Corrupted(fmt.Errorf("the applied record of the table / state layer at LSN %d has no valid leader time: %w", msg.GetLsn(), err))
 	}
-	return record{lsn: logentry.LSN(msg.GetLsn()), leaderTime: msg.GetLeaderTime().AsTime(), catalog: logentry.LSN(msg.GetCatalogVersion())}, nil
+	lsn := logentry.LSN(msg.GetLsn())
+	var lt opt.Val[ids.Stamp]
+	if lsn != 0 || msg.LeaderTime != nil {
+		lt = opt.Some(ids.StampOf(msg.GetLeaderTime().AsTime()))
+	}
+	return record{lsn: lsn, leaderTime: lt, catalog: logentry.LSN(msg.GetCatalogVersion())}, nil
 }
 
 // streamEndKey returns the key of the end of the stream id.

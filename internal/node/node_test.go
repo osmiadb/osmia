@@ -57,7 +57,7 @@ func TestCloseWritesOutTheEntriesThatWait(t *testing.T) {
 	const n = 50
 	for i := range n {
 		data, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime: time.Unix(int64(i), 0),
+			LeaderTime: ids.StampOf(time.Unix(int64(i), 0)),
 			Mutations:  []logentry.Mutation{logentry.TablePut{Key: fmt.Appendf(nil, "k%d", i), Value: []byte("v")}},
 		})
 		if err != nil {
@@ -203,22 +203,30 @@ func withExecutor(t testing.TB, o Options) Options {
 }
 
 // pauseBackgroundTasks pauses Maintenance and Autonomous tasks on ex and
-// returns a function that resumes them in reverse order. It does not pause
-// background Stages (such as kv flush, commitlog writer, journal run, or
-// leadership watch).
+// returns a function that resumes them. The function first waits until the
+// shards applied what they committed, so each wake of an apply reaches its
+// task while the task is paused, and the tasks run one pass for all of them.
+// Without the wait, an apply that is late can wake a task during that pass
+// and make it run a second one.
+// It does not pause background Stages (such as kv flush, commitlog writer,
+// journal run, or leadership watch).
 func pauseBackgroundTasks(ex *background.Executor) func() {
 	ex.Pause(background.Maintenance)
 	ex.Pause(background.Autonomous)
 	return func() {
+		ex.RunUntilQuiet()
 		ex.Resume(background.Autonomous)
 		ex.Resume(background.Maintenance)
 	}
 }
 
-// waitTestShardApplied waits until sh has applied at least target.
+// waitTestShardApplied waits until the apply of the entry at target on sh
+// returned. The State Machine publishes an entry before its Apply ends: the
+// commit history, the WAL gate and the wakes of the tasks follow it.
 func waitTestShardApplied(t *testing.T, sh *shardUnit, target logentry.LSN) {
 	t.Helper()
 	<-sh.machine.Views().Wait(target)
+	<-sh.run.waitPassed(target)
 	applied, err := sh.machine.Views().Applied()
 	if err != nil || applied < target {
 		t.Fatalf("shard %q applied %d, want >= %d", sh.id, applied, target)
@@ -377,7 +385,7 @@ func sizedEntries(t *testing.T, n int) ([][]byte, int64) {
 	out := make([][]byte, n)
 	for i := range n {
 		data, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime: time.Unix(int64(1_700_000_000+i), 0),
+			LeaderTime: ids.StampOf(time.Unix(int64(1_700_000_000+i), 0)),
 			Mutations:  []logentry.Mutation{logentry.TablePut{Key: fmt.Appendf(nil, "k%03d", i), Value: bytes.Repeat([]byte("v"), 100)}},
 		})
 		if err != nil {
@@ -565,7 +573,7 @@ func TestTheNodeStopsWhenTheRemovalOfTheRecordsFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: time.Unix(1, 0), Mutations: []logentry.Mutation{logentry.TablePut{Key: append(prefix, 'k'), Value: []byte{1}}}})
+	data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: ids.StampOf(time.Unix(1, 0)), Mutations: []logentry.Mutation{logentry.TablePut{Key: append(prefix, 'k'), Value: []byte{1}}}})
 	if err != nil {
 		t.Fatal(err)
 	}

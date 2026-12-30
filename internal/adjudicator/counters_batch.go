@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
 )
@@ -38,7 +39,8 @@ func (a *Adjudicator) runBatch(ctx context.Context, fn func(ops batchOps) error)
 	err := fn(batchOps{
 		appendTry: func(mutations []logentry.Mutation) (logentry.Appended, error) {
 			entryCatalog, pos := a.entryMeta(false, false, 0, opt.None[logentry.LSN]())
-			res, err := a.appender.try(ctx, a.clock.Now(), entryCatalog, pos.ShardMapEpoch, pos.RefLSN, mutations)
+			stamp, date := a.clock.Next(opt.None[ids.Stamp]())
+			res, err := a.appender.try(ctx, stamp, date, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, mutations)
 			if acc, ok := res.(logentry.Accepted); ok && err == nil {
 				appended = acc.Ticket
 			}

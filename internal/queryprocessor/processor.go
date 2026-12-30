@@ -228,9 +228,10 @@ type CommitWaiter interface {
 	StoppedFor(term logentry.Term) <-chan struct{}
 }
 
-// ClockSource supplies monotonic leader time.
+// ClockSource supplies the commit date of the leader.
 type ClockSource interface {
-	// LeaderTime returns the leader time now. It does not go back.
+	// LeaderTime returns the current leader date. It may go back when the
+	// machine clock steps back.
 	LeaderTime() time.Time
 }
 
@@ -262,7 +263,7 @@ type Adjudicator interface {
 	ClockSource
 	SharedRefBarrier
 	FenceReader
-	// NewV7 returns a UUID of version 7 on the leader time.
+	// NewV7 returns a UUID of version 7 on the stamp.
 	NewV7() uuid.UUID
 }
 

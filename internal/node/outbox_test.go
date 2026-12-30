@@ -169,8 +169,8 @@ func checkStored(t *testing.T, n *Node, to asyncTarget, dst string, eventIDs [][
 			continue
 		}
 		got = append(got, ev.EventID)
-		if ev.VisibleAt <= ev.EmittedAt || !ev.HasOrderingKey || ev.OrderingKey.Raw() != "o" || len(ev.Headers) != 1 {
-			t.Errorf("the event %x of %s has the times %d and %d, the ordering key %q, and the headers %v, want a later visible_at, \"o\", and one header", ev.EventID, to.name, ev.EmittedAt, ev.VisibleAt, ev.OrderingKey, ev.Headers)
+		if ev.VisibleAt < ev.EmittedAt || !ev.HasOrderingKey || ev.OrderingKey.Raw() != "o" || len(ev.Headers) != 1 {
+			t.Errorf("the event %x of %s has the times %d and %d, the ordering key %q, and the headers %v, want visible_at >= emitted_at, \"o\", and one header", ev.EventID, to.name, ev.EmittedAt, ev.VisibleAt, ev.OrderingKey, ev.Headers)
 		}
 	}
 	if fmt.Sprint(got) != fmt.Sprint(eventIDs) {
@@ -392,7 +392,7 @@ func (f *failingTransport) Deliver(ctx context.Context, s outbox.Send) (outbox.R
 	return r, err
 }
 
-func (f *failingTransport) Retire(ctx context.Context, dst keyspace.Tenant, ids [][16]byte, after time.Time) error {
+func (f *failingTransport) Retire(ctx context.Context, dst keyspace.Tenant, ids [][16]byte, after opt.Val[ids.Stamp]) error {
 	if f.failRetire {
 		return dberr.New(reasons.LeaderUnavailable, "the test fails the retirement")
 	}

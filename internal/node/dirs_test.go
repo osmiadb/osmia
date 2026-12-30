@@ -213,7 +213,7 @@ func TestCommitLogHeaderUnknownShardRejected(t *testing.T) {
 		t.Fatalf("open phantom shard log: %v", err)
 	}
 	data, err := logentry.EncodeEntry(logentry.Entry{
-		LeaderTime: time.Date(2026, 12, 23, 21, 0, 0, 0, time.UTC),
+		LeaderTime: ids.StampOf(time.Date(2026, 12, 23, 21, 0, 0, 0, time.UTC)),
 		Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte("phantom"), Value: []byte("v")}},
 	})
 	if err != nil {

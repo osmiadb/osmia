@@ -27,7 +27,7 @@ const testTenantType ids.TenantTypeID = 1
 func mustEncodeEntry(t *testing.T, lsn logentry.LSN, muts ...logentry.Mutation) history.Commit {
 	t.Helper()
 	b, err := logentry.EncodeEntry(logentry.Entry{
-		LeaderTime: time.Unix(1_700_000_000, 0).UTC(),
+		LeaderTime: ids.StampOf(time.Unix(1_700_000_000, 0).UTC()),
 		Mutations:  muts,
 	})
 	if err != nil {
@@ -192,7 +192,7 @@ func pendingKey(t *testing.T, objID ids.ObjectID, tn keyspace.Tenant, band consu
 
 func streamRetentionMuts(t *testing.T, streamID, objID ids.ObjectID, tn keyspace.Tenant, dropped uint64) []logentry.Mutation {
 	t.Helper()
-	visK, err := streamkey.StreamByVisibleAtKey(streamID, tn, 1_000_000, 1)
+	visK, err := streamkey.StreamByVisibleAtKey(streamID, tn, 1_000_000, 1_000_000, 1)
 	if err != nil {
 		t.Fatal(err)
 	}

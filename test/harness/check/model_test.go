@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 )
 
@@ -56,8 +57,8 @@ func TestModelOfAppliesTheCommittedEntriesWithoutAStateMachine(t *testing.T) {
 func rangeRecord(t *testing.T) *record {
 	t.Helper()
 	r := newRecord(t)
-	r.commit(t, logentry.Entry{LeaderTime: at(0), Mutations: []logentry.Mutation{put("k1", "a"), put("k2", "a"), put("k3", "a"), put("k5", "a")}})
-	r.commit(t, logentry.Entry{LeaderTime: at(1), Mutations: []logentry.Mutation{logentry.TableDeleteRange{Lower: []byte("k2"), Upper: []byte("k5")}, put("k3", "b")}})
+	r.commit(t, logentry.Entry{LeaderTime: ids.StampOf(at(0)), Mutations: []logentry.Mutation{put("k1", "a"), put("k2", "a"), put("k3", "a"), put("k5", "a")}})
+	r.commit(t, logentry.Entry{LeaderTime: ids.StampOf(at(1)), Mutations: []logentry.Mutation{logentry.TableDeleteRange{Lower: []byte("k2"), Upper: []byte("k5")}, put("k3", "b")}})
 	return r
 }
 
@@ -129,14 +130,14 @@ func TestCheckModelReportsCommitsThatBuildNoModel(t *testing.T) {
 		{"a deletion after the end of its stream", func(t *testing.T) []history.Commit {
 			return []history.Commit{
 				{LSN: 1, Data: encode(t, entryA)},
-				{LSN: 2, Data: encode(t, logentry.Entry{LeaderTime: at(1), Mutations: []logentry.Mutation{logentry.StreamDelete{Stream: 1, Ranges: []logentry.StreamPosRange{{Start: 1, End: 3}}}}})},
+				{LSN: 2, Data: encode(t, logentry.Entry{LeaderTime: ids.StampOf(at(1)), Mutations: []logentry.Mutation{logentry.StreamDelete{Stream: 1, Ranges: []logentry.StreamPosRange{{Start: 1, End: 3}}}}})},
 				{LSN: 3, Data: encode(t, entryE)},
 			}
 		}, "deletes the positions of stream 1 up to 3, after the end of the stream"},
 		{"an append that does not start at the end of its stream", func(t *testing.T) []history.Commit {
 			return []history.Commit{
 				{LSN: 1, Data: encode(t, entryA)},
-				{LSN: 2, Data: encode(t, logentry.Entry{LeaderTime: at(1), Mutations: []logentry.Mutation{emit(1, 1, "x")}})},
+				{LSN: 2, Data: encode(t, logentry.Entry{LeaderTime: ids.StampOf(at(1)), Mutations: []logentry.Mutation{emit(1, 1, "x")}})},
 				{LSN: 3, Data: encode(t, entryE)},
 			}
 		}, "appends to stream 1 at position 1, and the stream has 2 events"},
@@ -153,8 +154,8 @@ func TestCheckModelReportsCommitsThatBuildNoModel(t *testing.T) {
 func deleteRecord(t *testing.T) *record {
 	t.Helper()
 	r := newRecord(t)
-	r.commit(t, logentry.Entry{LeaderTime: at(0), Mutations: []logentry.Mutation{emit(1, 0, "a", "b", "c", "d"), emit(2, 0, "x")}})
-	r.commit(t, logentry.Entry{LeaderTime: at(1), Mutations: []logentry.Mutation{
+	r.commit(t, logentry.Entry{LeaderTime: ids.StampOf(at(0)), Mutations: []logentry.Mutation{emit(1, 0, "a", "b", "c", "d"), emit(2, 0, "x")}})
+	r.commit(t, logentry.Entry{LeaderTime: ids.StampOf(at(1)), Mutations: []logentry.Mutation{
 		logentry.StreamDelete{Stream: 1, Ranges: []logentry.StreamPosRange{{Start: 0, End: 1}, {Start: 2, End: 3}}},
 		logentry.StreamDelete{Stream: 2, Drop: true},
 		emit(1, 4, "e"),
@@ -201,7 +202,7 @@ func TestModelOfDeletesEventsAndDropsStreams(t *testing.T) {
 // is no violation, and a key that no entry writes is.
 func TestCheckOpenedReportsAKeyThatNoEntryWrites(t *testing.T) {
 	r := newRecord(t)
-	r.commit(t, logentry.Entry{LeaderTime: at(0), Mutations: []logentry.Mutation{put("k1", "a")}})
+	r.commit(t, logentry.Entry{LeaderTime: ids.StampOf(at(0)), Mutations: []logentry.Mutation{put("k1", "a")}})
 	tables, _ := r.m.Layers()
 	opened := check.TableState{LSN: 1, Tables: map[string]string{}}
 	if err := tables.Scan(nil, nil, func(key, value []byte) error {

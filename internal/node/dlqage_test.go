@@ -54,7 +54,7 @@ func TestTheSecondDeadLetterDeadlineThatPassesDuringThePassRuns(t *testing.T) {
 				}
 				term(t, n, ds, second, skip)
 				ex.RunUntilQuiet()
-				advance(t, clk, 1100*time.Millisecond)
+				advance(t, clk, 1100*time.Millisecond+time.Millisecond)
 				stepUntil(t, ex, func() bool { return deadLettersOn(t, sh, ids.ObjectID(id)) < 2 })
 				if got := deadLettersOn(t, sh, ids.ObjectID(id)); got != 1 {
 					t.Fatalf("at T0+1.5s, the DLQ has %d events, want 1: the pass did not remove the first", got)

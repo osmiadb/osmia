@@ -91,7 +91,7 @@ func newChunkScene(t *testing.T, base *catalog.Table, start catalog.OnlineDDLSta
 func (s *chunkScene) apply(shard ids.ShardID, muts ...logentry.Mutation) {
 	s.t.Helper()
 	s.lsn++
-	ch, err := s.m.Decode(logentry.Entry{LSN: s.lsn, CatalogVersion: 2, LeaderTime: chunkLeaderTime, Mutations: muts})
+	ch, err := s.m.Decode(logentry.Entry{LSN: s.lsn, CatalogVersion: 2, LeaderTime: ids.StampOf(chunkLeaderTime), Mutations: muts})
 	if err != nil {
 		s.t.Fatal(err)
 	}
@@ -147,11 +147,11 @@ func (s *chunkScene) row(values ...types.Value) logentry.TablePut {
 // arguments applied.
 func (s *chunkScene) check(shard ids.ShardID, muts ...logentry.Mutation) []string {
 	s.t.Helper()
-	ch, err := s.m.Decode(logentry.Entry{LSN: s.lsn + 1, CatalogVersion: 2, LeaderTime: chunkLeaderTime, Mutations: muts})
+	ch, err := s.m.Decode(logentry.Entry{LSN: s.lsn + 1, CatalogVersion: 2, LeaderTime: ids.StampOf(chunkLeaderTime), Mutations: muts})
 	if err != nil {
 		s.t.Fatal(err)
 	}
-	jc, ok := ClassifyJobCommit(s.m, opt.Some(shard), chunkLeaderTime, ch)
+	jc, ok := ClassifyJobCommit(s.m, opt.Some(shard), opt.Some(ids.StampOf(chunkLeaderTime)), ch)
 	if !ok {
 		s.t.Fatalf("ClassifyJobCommit refused the chunk on shard %q", shard)
 	}
@@ -458,7 +458,7 @@ func TestChunkColumnValueGuards(t *testing.T) {
 		{
 			name: "now",
 			col:  catalog.Column{Name: "n", Type: types.Of(types.Timestamp), Default: &catalog.Expression{SQL: "now()"}},
-			good: ts(chunkLeaderTime), bad: ts(chunkLeaderTime.Add(time.Second)),
+			good: ts(chunkLeaderTime), bad: ts(chunkLeaderTime.Add(time.Microsecond)),
 			want: "future timestamp",
 		},
 		{
@@ -591,14 +591,14 @@ func TestColumnBackfillDefaultOverSmallThresholdCells(t *testing.T) {
 	row0, cell0 := buildRowAndCell(0, 5)
 	row1, cell1 := buildRowAndCell(1, 6)
 	checkAll := func(muts ...logentry.Mutation) (cellVs, jobVs []string) {
-		ch, err := s.m.Decode(logentry.Entry{LSN: s.lsn + 1, CatalogVersion: 2, LeaderTime: chunkLeaderTime, Mutations: muts})
+		ch, err := s.m.Decode(logentry.Entry{LSN: s.lsn + 1, CatalogVersion: 2, LeaderTime: ids.StampOf(chunkLeaderTime), Mutations: muts})
 		if err != nil {
 			t.Fatal(err)
 		}
 		CheckCells(s.m, ch, func(inv, format string, args ...any) {
 			cellVs = append(cellVs, inv+": "+fmt.Sprintf(format, args...))
 		})
-		jc, ok := ClassifyJobCommit(s.m, opt.Some(shardmap.GlobalID), chunkLeaderTime, ch)
+		jc, ok := ClassifyJobCommit(s.m, opt.Some(shardmap.GlobalID), opt.Some(ids.StampOf(chunkLeaderTime)), ch)
 		if !ok {
 			t.Fatal("ClassifyJobCommit refused column backfill chunk with row_cell puts")
 		}

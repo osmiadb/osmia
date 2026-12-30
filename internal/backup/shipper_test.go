@@ -60,8 +60,13 @@ type fakeHeldCheckpoint struct {
 	onOpen     func(path string) ([]byte, error)
 }
 
-func (h *fakeHeldCheckpoint) LSN() logentry.LSN            { return h.lsn }
-func (h *fakeHeldCheckpoint) LeaderTime() time.Time        { return h.leaderTime }
+func (h *fakeHeldCheckpoint) LSN() logentry.LSN { return h.lsn }
+func (h *fakeHeldCheckpoint) LeaderTime() opt.Val[ids.Stamp] {
+	if h.leaderTime.IsZero() {
+		return opt.None[ids.Stamp]()
+	}
+	return opt.Some(ids.StampOf(h.leaderTime))
+}
 func (h *fakeHeldCheckpoint) CatalogVersion() logentry.LSN { return h.catVer }
 
 func (h *fakeHeldCheckpoint) Files() []CheckpointFile {
@@ -210,7 +215,7 @@ func (h *fakeHost) appendEntry(shard ids.ShardID, lt time.Time, payload []byte) 
 	}
 	raw, err := logentry.EncodeEntry(logentry.Entry{
 		LSN:            lsn,
-		LeaderTime:     lt.UTC(),
+		LeaderTime:     ids.StampOf(lt.UTC()),
 		CatalogVersion: lsn,
 		ShardMapEpoch:  h.epoch,
 		Mutations:      []logentry.Mutation{logentry.TablePut{Key: []byte("k"), Value: payload}},

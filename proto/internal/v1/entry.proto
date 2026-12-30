@@ -48,6 +48,13 @@ message Entry {
   // the KV and Stream layers, because the State Machine never alters state
   // from ttl_origin.
   bool ttl_origin = 6;
+  // The wall-clock date of the entry, in microseconds since the Unix epoch,
+  // set only when it differs from leader_time (the monotonic stamp).
+  //
+  // Skip: an old binary that skips this field applies the same mutations to
+  // the KV and Stream layers, because the State Machine never alters state
+  // from date_micros.
+  optional sfixed64 date_micros = 7;
 }
 
 // Effect is one absolute write. A build that finds a kind that it does not

@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
@@ -56,12 +57,38 @@ func TestTheOutboxMetricsReadEachDataShard(t *testing.T) {
 		sh := n.dataShards[1]
 		g := outboxkey.OutboxGroup{Src: keyspace.ForTenant(testTenantType, "a"), Target: 9}
 		older := clk.Now().Add(-30 * time.Second).UnixMicro()
-		oldKey, err := outboxkey.OutboxGroupAgeKey(ids.EpochMicros(older), g)
+		// Stamp sits 20s ahead of date to confirm the gauge uses EmittedDate.
+		olderStamp := ids.Stamp(older + 20*time.Second.Microseconds())
+		oldKey, err := outboxkey.OutboxGroupAgeKey(olderStamp, g)
+		if err != nil {
+			t.Fatal(err)
+		}
+		olderHour, ok := outboxkey.OutboxHour(olderStamp)
+		if !ok {
+			t.Fatal("invalid olderHour")
+		}
+		oldPos := outboxkey.OutboxPos{OriginShardMapEpoch: 1, SourceLSN: 1, EmitOrdinal: 0}
+		var oldEventID [16]byte
+		oldEventID[15] = 1
+		oldEntryKey, err := outboxkey.OutboxEntryKey(g, oldPos)
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldPayloadKey, err := outboxkey.OutboxPayloadKey(olderHour, g, oldPos)
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldPayloadVal, err := outboxkey.EncodeOutboxPayload(outboxkey.OutboxPayload{
+			OriginShardID:   sh.id,
+			EventID:         oldEventID,
+			EmittedAtMicros: olderStamp,
+			EmittedDate:     opt.Some(ids.EpochMicros(older)),
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		g.Target = 10
-		newKey, err := outboxkey.OutboxGroupAgeKey(ids.EpochMicros(clk.Now().UnixMicro()), g)
+		newKey, err := outboxkey.OutboxGroupAgeKey(ids.StampOf(clk.Now()), g)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -69,6 +96,8 @@ func TestTheOutboxMetricsReadEachDataShard(t *testing.T) {
 			logentry.TablePut{Key: outboxkey.OutboxShardStatsKey(), Value: outboxkey.EncodeOutboxStats(outboxkey.OutboxStats{Count: 3, Bytes: 120})},
 			logentry.TablePut{Key: newKey},
 			logentry.TablePut{Key: oldKey},
+			logentry.TablePut{Key: oldEntryKey, Value: outboxkey.EncodeOutboxEntry(outboxkey.OutboxEntry{EmitHour: olderHour, EmittedAtMicros: olderStamp, EventID: oldEventID})},
+			logentry.TablePut{Key: oldPayloadKey, Value: oldPayloadVal},
 		}})
 		if _, err := clk.Advance(60 * time.Second); err != nil {
 			t.Fatal(err)

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/leakcheck"
@@ -19,7 +20,7 @@ import (
 
 func TestMain(m *testing.M) { os.Exit(leakcheck.Run(m)) }
 
-func at(s int) time.Time { return time.Unix(int64(s), 0).UTC() }
+func at(s int) ids.Stamp { return ids.StampOf(time.Unix(int64(s), 0).UTC()) }
 
 func put(k, v string) logentry.Mutation {
 	return logentry.TablePut{Key: []byte(k), Value: []byte(v)}
@@ -398,7 +399,7 @@ func TestEventJSONRejectsInvalidPayloads(t *testing.T) {
 }
 
 func TestEntryRecordKeepsEachMutation(t *testing.T) {
-	e := logentry.Entry{LeaderTime: at(3), Mutations: []logentry.Mutation{
+	e := logentry.Entry{LeaderTime: at(3), Date: opt.Some(ids.EpochMicrosOf(at(2).Time())), Mutations: []logentry.Mutation{
 		put("a", "1"),
 		logentry.TableDelete{Key: []byte("b")},
 		logentry.TableDeleteRange{Lower: []byte("c"), Upper: []byte("d")},

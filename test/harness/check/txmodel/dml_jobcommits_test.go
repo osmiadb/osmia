@@ -2,7 +2,6 @@ package txmodel
 
 import (
 	"testing"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
@@ -51,7 +50,7 @@ func TestClassifyJobCommitRejectsDMLProgressChunk(t *testing.T) {
 	ch.JobProgress = []logentry.Mutation{
 		logentry.TablePut{Key: keyspace.JobProgressKey(0, 0, jid), Value: progVal},
 	}
-	if jc, ok := ClassifyJobCommit(m, opt.Some(ids.ShardID(shardmap.GlobalID)), time.Time{}, ch); ok {
+	if jc, ok := ClassifyJobCommit(m, opt.Some(ids.ShardID(shardmap.GlobalID)), opt.None[ids.Stamp](), ch); ok {
 		t.Fatalf("ClassifyJobCommit classified DML job progress as %T, want (nil, false)", jc)
 	}
 }

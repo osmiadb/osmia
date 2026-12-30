@@ -64,9 +64,9 @@ func eventKeys(t *testing.T, stream uint64, tenant keyspace.Tenant, seq ids.Stre
 			s, tn, a, q, err := streamkey.DecodeStreamByEmittedAtKey(b)
 			return same(uint64(s), tn, err) && a == ids.EpochMicros(at) && q == seq
 		}},
-		{"by visible_at", k(streamkey.StreamByVisibleAtKey(ids.ObjectID(stream), tenant, ids.EpochMicros(at), seq)), sp(streamkey.StreamByVisibleAtSpan(ids.ObjectID(stream), tenant)), func(b []byte) bool {
-			s, tn, a, q, err := streamkey.DecodeStreamByVisibleAtKey(b)
-			return same(uint64(s), tn, err) && a == ids.EpochMicros(at) && q == seq
+		{"by visible_at", k(streamkey.StreamByVisibleAtKey(ids.ObjectID(stream), tenant, ids.Stamp(at), ids.EpochMicros(at), seq)), sp(streamkey.StreamByVisibleAtSpan(ids.ObjectID(stream), tenant)), func(b []byte) bool {
+			s, tn, st, a, q, err := streamkey.DecodeStreamByVisibleAtKey(b)
+			return same(uint64(s), tn, err) && st == ids.Stamp(at) && a == ids.EpochMicros(at) && q == seq
 		}},
 		{"scheduled by id", k(streamkey.StreamSchedByIDKey(ids.ObjectID(stream), tenant, id)), keyspace.Span{}, func(b []byte) bool {
 			s, tn, e, err := streamkey.DecodeStreamSchedByIDKey(b)
@@ -258,7 +258,7 @@ func TestTheStreamKeysAreInTheOrderOfTheirParts(t *testing.T) {
 			return k(streamkey.StreamByEmittedAtKey(9, tenant, ids.EpochMicros(a.time), ids.StreamSeq(a.n)))
 		},
 		"by visible_at": func(a at) []byte {
-			return k(streamkey.StreamByVisibleAtKey(9, tenant, ids.EpochMicros(a.time), ids.StreamSeq(a.n)))
+			return k(streamkey.StreamByVisibleAtKey(9, tenant, ids.Stamp(a.time), ids.EpochMicros(a.time), ids.StreamSeq(a.n)))
 		},
 		"scheduled by emitted_at": func(a at) []byte {
 			return k(streamkey.StreamSchedByEmittedAtKey(9, tenant, ids.EpochMicros(a.time), ids.StreamSeq(a.n)))
@@ -311,7 +311,7 @@ func TestTheStreamKeysAreInTheOrderOfTheirParts(t *testing.T) {
 func TestTheStreamValuesKeepTheirFields(t *testing.T) {
 	ref := streamkey.StreamEventRef{Pos: math.MaxUint64 - 3, Size: math.MaxUint32}
 	id := [16]byte{0xff, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 0}
-	bySeq := streamkey.StreamBySeqValue{StreamEventRef: ref, EmittedAt: math.MinInt64, VisibleAt: math.MaxInt64}
+	bySeq := streamkey.StreamBySeqValue{StreamEventRef: ref, Stamp: math.MaxInt64 - 5, EmittedAt: math.MinInt64, VisibleAt: math.MaxInt64}
 	if got, err := streamkey.DecodeStreamBySeqValue(streamkey.EncodeStreamBySeqValue(bySeq)); err != nil || got != bySeq {
 		t.Errorf("by seq: %+v, %v, want %+v", got, err, bySeq)
 	}
@@ -332,7 +332,7 @@ func TestTheStreamValuesKeepTheirFields(t *testing.T) {
 			name string
 		}{{false, ""}, {true, "n"}, {true, strings.Repeat("\x00", 255)}} {
 			sched := streamkey.StreamScheduled{
-				StreamEventRef: ref, Seq: math.MaxUint64, EmittedAt: math.MinInt64, VisibleAt: math.MaxInt64, AfterMicros: 1, Token: math.MaxUint64,
+				StreamEventRef: ref, Seq: math.MaxUint64, Stamp: math.MinInt64 + 7, EmittedAt: math.MinInt64, VisibleAt: math.MaxInt64, AfterMicros: 1, Token: math.MaxUint64,
 				Name: optWhen(name.has, name.name), OrderingKey: optWhen(ok.has, ok.key),
 			}
 			if got, err := streamkey.DecodeStreamScheduled(streamkey.EncodeStreamScheduled(sched)); err != nil || got != sched {
@@ -346,6 +346,7 @@ func TestTheStreamValuesKeepTheirFields(t *testing.T) {
 	ts := streamkey.StreamTenantStats{
 		VisibleCount: 3, VisibleBytes: 1 << 40, OldestVisibleAt: math.MinInt64, OldestVisibleSeq: 7,
 		ScheduledCount: math.MaxUint64, ScheduledBytes: 5, NextScheduledAt: math.MaxInt64, NextScheduledSeq: math.MaxUint64 - 2, MinLivePos: math.MaxUint64 - 1,
+		MaxEmitDelay: math.MaxInt64 - 3,
 	}
 	if got, err := streamkey.DecodeStreamTenantStats(streamkey.EncodeStreamTenantStats(ts)); err != nil || got != ts {
 		t.Errorf("counts of a tenant: %+v, %v, want %+v", got, err, ts)
@@ -356,6 +357,10 @@ func TestTheStreamValuesKeepTheirFields(t *testing.T) {
 	}
 	if n, b := ts.Events(); n != 2 || b != 1<<40+5 {
 		t.Errorf("the events of a tenant are %d of %d bytes, want the sums of the visible and the scheduled ones", n, b)
+	}
+	negStats := streamkey.EncodeStreamTenantStats(streamkey.StreamTenantStats{MaxEmitDelay: -1})
+	if _, err := streamkey.DecodeStreamTenantStats(negStats); err == nil {
+		t.Error("DecodeStreamTenantStats accepted a negative MaxEmitDelay")
 	}
 }
 
@@ -413,7 +418,7 @@ func TestTheStreamValuesRefuseBrokenBytes(t *testing.T) {
 		decode func([]byte) error
 	}{
 		"by visible_at": {overlong(36, 0), func(b []byte) error { _, err := streamkey.DecodeStreamByVisibleAtValue(b); return err }},
-		"scheduled":     {append(make([]byte, 52), 0, 0x80, 0x00, 0), func(b []byte) error { _, err := streamkey.DecodeStreamScheduled(b); return err }},
+		"scheduled":     {append(make([]byte, 60), 0, 0x80, 0x00, 0), func(b []byte) error { _, err := streamkey.DecodeStreamScheduled(b); return err }},
 	}
 	for name, c := range overlongCases {
 		if c.decode(c.raw) == nil {
@@ -429,7 +434,7 @@ func TestTheStreamKeysRefuseATenantIDWithTheEndByte(t *testing.T) {
 		"counts":                  func() ([]byte, error) { return streamkey.StreamTenantStatsKey(1, bad) },
 		"by seq":                  func() ([]byte, error) { return streamkey.StreamBySeqKey(1, bad, 1) },
 		"by emitted_at":           func() ([]byte, error) { return streamkey.StreamByEmittedAtKey(1, bad, 0, 1) },
-		"by visible_at":           func() ([]byte, error) { return streamkey.StreamByVisibleAtKey(1, bad, 0, 1) },
+		"by visible_at":           func() ([]byte, error) { return streamkey.StreamByVisibleAtKey(1, bad, 0, 0, 1) },
 		"scheduled by id":         func() ([]byte, error) { return streamkey.StreamSchedByIDKey(1, bad, id) },
 		"scheduled by time":       func() ([]byte, error) { return streamkey.StreamSchedByTimeKey(1, bad, 0, 1) },
 		"scheduled by name":       func() ([]byte, error) { return streamkey.StreamSchedByNameKey(1, bad, "n") },

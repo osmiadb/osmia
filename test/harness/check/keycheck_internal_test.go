@@ -69,9 +69,9 @@ func makeSyntheticChecker(ops []history.Op, commits map[int][]logentry.LSN, comm
 	idem := idempotency.NewTracker(len(ops))
 	for _, lsn := range lsns {
 		if at, ok := times[lsn]; ok {
-			idem.RecordCommit(lsn, opt.Some(at))
+			idem.RecordCommit(lsn, opt.Some(idempotency.NewCommitClock(at, ids.StampOf(at))))
 		} else {
-			idem.RecordCommit(lsn, opt.None[time.Time]())
+			idem.RecordCommit(lsn, opt.None[idempotency.CommitClock]())
 		}
 	}
 	idem.Index().Group = make([]int, len(ops))

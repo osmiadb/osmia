@@ -324,7 +324,7 @@ func TestTTLCheckRowDeleteHooksAndBigCell(t *testing.T) {
 		}
 		var f checkcore.Findings
 		if err := c.CheckAndApply(&f, shardmap.GlobalID, 2, logentry.Entry{
-			LeaderTime: base,
+			LeaderTime: ids.StampOf(base),
 			TTLOrigin:  true,
 			Mutations: []logentry.Mutation{
 				logentry.TableDelete{Key: rk},
@@ -351,7 +351,7 @@ func TestTTLCheckRowDeleteHooksAndBigCell(t *testing.T) {
 		c, rk, idxFwd, idxRev, mapKey := setup(t, future, "emit")
 		var f checkcore.Findings
 		if err := c.CheckAndApply(&f, shardmap.GlobalID, 2, logentry.Entry{
-			LeaderTime: base,
+			LeaderTime: ids.StampOf(base),
 			TTLOrigin:  true,
 			Mutations: []logentry.Mutation{
 				logentry.TableDelete{Key: rk},
@@ -371,7 +371,7 @@ func TestTTLCheckRowDeleteHooksAndBigCell(t *testing.T) {
 		c, rk, idxFwd, idxRev, mapKey := setup(t, past, "emit")
 		var f checkcore.Findings
 		if err := c.CheckAndApply(&f, shardmap.GlobalID, 2, logentry.Entry{
-			LeaderTime: base,
+			LeaderTime: ids.StampOf(base),
 			TTLOrigin:  true,
 			Mutations: []logentry.Mutation{
 				logentry.TableDelete{Key: rk},
@@ -391,7 +391,7 @@ func TestTTLCheckRowDeleteHooksAndBigCell(t *testing.T) {
 		c, rk, idxFwd, idxRev, mapKey := setup(t, past, "skip")
 		var f checkcore.Findings
 		if err := c.CheckAndApply(&f, shardmap.GlobalID, 2, logentry.Entry{
-			LeaderTime: base,
+			LeaderTime: ids.StampOf(base),
 			TTLOrigin:  true,
 			Mutations: []logentry.Mutation{
 				logentry.TableDelete{Key: rk},
@@ -411,7 +411,7 @@ func TestTTLCheckRowDeleteHooksAndBigCell(t *testing.T) {
 		c, rk, idxFwd, idxRev, mapKey := setup(t, past, "skip")
 		var f checkcore.Findings
 		if err := c.CheckAndApply(&f, shardmap.GlobalID, 2, logentry.Entry{
-			LeaderTime: base,
+			LeaderTime: ids.StampOf(base),
 			TTLOrigin:  true,
 			Mutations: []logentry.Mutation{
 				logentry.TableDelete{Key: rk},
@@ -432,7 +432,7 @@ func TestTTLCheckRowDeleteHooksAndBigCell(t *testing.T) {
 		c, rk, _, idxRev, mapKey := setup(t, past, "skip")
 		var f checkcore.Findings
 		if err := c.CheckAndApply(&f, shardmap.GlobalID, 2, logentry.Entry{
-			LeaderTime: base,
+			LeaderTime: ids.StampOf(base),
 			TTLOrigin:  true,
 			Mutations: []logentry.Mutation{
 				logentry.TableDelete{Key: rk},
@@ -535,7 +535,7 @@ func TestTTLCheckColumnUpdateGeneratedNoOpAndExternalCellPreservation(t *testing
 		c, _, oldFwd, oldRev := setup(t, types.Null(), past, "active", "active_g", keepBig)
 		muts := buildUpd(t, "expired", "expired_g", keepBig, oldFwd, oldRev)
 		var f checkcore.Findings
-		if err := c.CheckAndApply(&f, shardmap.GlobalID, 2, logentry.Entry{LeaderTime: base, TTLOrigin: true, Mutations: muts}); err != nil {
+		if err := c.CheckAndApply(&f, shardmap.GlobalID, 2, logentry.Entry{LeaderTime: ids.StampOf(base), TTLOrigin: true, Mutations: muts}); err != nil {
 			t.Fatal(err)
 		}
 		if len(f.Violations()) != 0 {
@@ -552,7 +552,7 @@ func TestTTLCheckColumnUpdateGeneratedNoOpAndExternalCellPreservation(t *testing
 		c, _, oldFwd, oldRev := setup(t, makeTS(t, past), past, "active", "active_g", keepBig)
 		muts := buildUpd(t, "expired", "expired_g", keepBig, oldFwd, oldRev)
 		var f checkcore.Findings
-		if err := c.CheckAndApply(&f, shardmap.GlobalID, 2, logentry.Entry{LeaderTime: base, TTLOrigin: true, Mutations: muts}); err != nil {
+		if err := c.CheckAndApply(&f, shardmap.GlobalID, 2, logentry.Entry{LeaderTime: ids.StampOf(base), TTLOrigin: true, Mutations: muts}); err != nil {
 			t.Fatal(err)
 		}
 		if !checkInv(&f, "JB-5", "TTLDelete") {
@@ -564,7 +564,7 @@ func TestTTLCheckColumnUpdateGeneratedNoOpAndExternalCellPreservation(t *testing
 		c, _, oldFwd, oldRev := setup(t, types.Null(), past, "expired", "expired_g", keepBig)
 		muts := buildUpd(t, "expired", "expired_g", keepBig, oldFwd, oldRev)
 		var f checkcore.Findings
-		if err := c.CheckAndApply(&f, shardmap.GlobalID, 2, logentry.Entry{LeaderTime: base, TTLOrigin: true, Mutations: muts}); err != nil {
+		if err := c.CheckAndApply(&f, shardmap.GlobalID, 2, logentry.Entry{LeaderTime: ids.StampOf(base), TTLOrigin: true, Mutations: muts}); err != nil {
 			t.Fatal(err)
 		}
 		if !checkInv(&f, "JB-5", "TTLNoChange") {
@@ -581,7 +581,7 @@ func TestTTLCheckColumnUpdateGeneratedNoOpAndExternalCellPreservation(t *testing
 		}
 		muts = append(muts, logentry.TablePut{Key: ck, Value: []byte(keepBigCorrupt)})
 		var f checkcore.Findings
-		if err := c.CheckAndApply(&f, shardmap.GlobalID, 2, logentry.Entry{LeaderTime: base, TTLOrigin: true, Mutations: muts}); err != nil {
+		if err := c.CheckAndApply(&f, shardmap.GlobalID, 2, logentry.Entry{LeaderTime: ids.StampOf(base), TTLOrigin: true, Mutations: muts}); err != nil {
 			t.Fatal(err)
 		}
 		if !checkInv(&f, "JB-5", "updated non-expired column \"keep\"") {
@@ -593,7 +593,7 @@ func TestTTLCheckColumnUpdateGeneratedNoOpAndExternalCellPreservation(t *testing
 		c, _, oldFwd, oldRev := setup(t, types.Null(), past, "active", "active_g", keepBig)
 		muts := buildUpd(t, "expired", "wrong_g", keepBig, oldFwd, oldRev)
 		var f checkcore.Findings
-		if err := c.CheckAndApply(&f, shardmap.GlobalID, 2, logentry.Entry{LeaderTime: base, TTLOrigin: true, Mutations: muts}); err != nil {
+		if err := c.CheckAndApply(&f, shardmap.GlobalID, 2, logentry.Entry{LeaderTime: ids.StampOf(base), TTLOrigin: true, Mutations: muts}); err != nil {
 			t.Fatal(err)
 		}
 		if !checkInv(&f, "JB-5", "column \"gen\"") {
@@ -605,7 +605,7 @@ func TestTTLCheckColumnUpdateGeneratedNoOpAndExternalCellPreservation(t *testing
 		c, _, oldFwd, oldRev := setup(t, types.Null(), future, "active", "active_g", keepBig)
 		muts := buildUpd(t, "expired", "expired_g", keepBig, oldFwd, oldRev)
 		var f checkcore.Findings
-		if err := c.CheckAndApply(&f, shardmap.GlobalID, 2, logentry.Entry{LeaderTime: base, TTLOrigin: true, Mutations: muts}); err != nil {
+		if err := c.CheckAndApply(&f, shardmap.GlobalID, 2, logentry.Entry{LeaderTime: ids.StampOf(base), TTLOrigin: true, Mutations: muts}); err != nil {
 			t.Fatal(err)
 		}
 		if !checkInv(&f, "JB-5", "TTLNoChange") {
@@ -671,7 +671,7 @@ func TestTTLCheckFencedTenantMultiTenantAndDisallowedMutations(t *testing.T) {
 
 	// Fenced tenant on shard1 -> TN-4.
 	var f1 checkcore.Findings
-	if err := c.CheckAndApply(&f1, shard1, 2, logentry.Entry{LeaderTime: base, TTLOrigin: true, Mutations: []logentry.Mutation{logentry.TableDelete{Key: rk1}}}); err != nil {
+	if err := c.CheckAndApply(&f1, shard1, 2, logentry.Entry{LeaderTime: ids.StampOf(base), TTLOrigin: true, Mutations: []logentry.Mutation{logentry.TableDelete{Key: rk1}}}); err != nil {
 		t.Fatal(err)
 	}
 	if !checkInv(&f1, "TN-4", "fenced tenant") {
@@ -680,7 +680,7 @@ func TestTTLCheckFencedTenantMultiTenantAndDisallowedMutations(t *testing.T) {
 
 	// Unfenced tenant on shard2 (independent of shard1 fence and Meta LSN 100) -> clean.
 	var f2 checkcore.Findings
-	if err := c.CheckAndApply(&f2, shard2, 2, logentry.Entry{LeaderTime: base, TTLOrigin: true, Mutations: []logentry.Mutation{logentry.TableDelete{Key: rk2}}}); err != nil {
+	if err := c.CheckAndApply(&f2, shard2, 2, logentry.Entry{LeaderTime: ids.StampOf(base), TTLOrigin: true, Mutations: []logentry.Mutation{logentry.TableDelete{Key: rk2}}}); err != nil {
 		t.Fatal(err)
 	}
 	if len(f2.Violations()) != 0 {
@@ -692,7 +692,7 @@ func TestTTLCheckFencedTenantMultiTenantAndDisallowedMutations(t *testing.T) {
 		t.Fatal(err)
 	}
 	var fMulti checkcore.Findings
-	if err := c.CheckAndApply(&fMulti, shard2, 4, logentry.Entry{LeaderTime: base, TTLOrigin: true, Mutations: []logentry.Mutation{logentry.TableDelete{Key: rk1}, logentry.TableDelete{Key: rk2}}}); err != nil {
+	if err := c.CheckAndApply(&fMulti, shard2, 4, logentry.Entry{LeaderTime: ids.StampOf(base), TTLOrigin: true, Mutations: []logentry.Mutation{logentry.TableDelete{Key: rk1}, logentry.TableDelete{Key: rk2}}}); err != nil {
 		t.Fatal(err)
 	}
 	if !checkInv(&fMulti, "TN-1", "multiple tenants") {
@@ -702,7 +702,7 @@ func TestTTLCheckFencedTenantMultiTenantAndDisallowedMutations(t *testing.T) {
 	// Disallowed fence mutation and range delete -> TN-4 and TX-2.
 	var fBad checkcore.Findings
 	if err := c.CheckAndApply(&fBad, shard2, 5, logentry.Entry{
-		LeaderTime: base,
+		LeaderTime: ids.StampOf(base),
 		TTLOrigin:  true,
 		Mutations: []logentry.Mutation{
 			logentry.TablePut{Key: fk1, Value: fenceVal},
@@ -759,7 +759,7 @@ func TestTTLCheckUniqueConstraintWithPrimaryAndTenantKey(t *testing.T) {
 
 		var f checkcore.Findings
 		if err := c.CheckAndApply(&f, shardmap.GlobalID, 3, logentry.Entry{
-			LeaderTime: base,
+			LeaderTime: ids.StampOf(base),
 			TTLOrigin:  true,
 			Mutations: []logentry.Mutation{
 				logentry.TablePut{Key: oldRK, Value: newRV},
@@ -821,7 +821,7 @@ func TestTTLCheckUniqueConstraintWithPrimaryAndTenantKey(t *testing.T) {
 
 		var f checkcore.Findings
 		if err := c.CheckAndApply(&f, shardmap.GlobalID, 3, logentry.Entry{
-			LeaderTime: base,
+			LeaderTime: ids.StampOf(base),
 			TTLOrigin:  true,
 			Mutations: []logentry.Mutation{
 				logentry.TablePut{Key: oldRK, Value: newRV},
@@ -901,7 +901,7 @@ func TestTTLCheckPostChunkUniqueCollisionsAndHandoff(t *testing.T) {
 
 		var f checkcore.Findings
 		if err := c.CheckAndApply(&f, shardmap.GlobalID, 3, logentry.Entry{
-			LeaderTime: base,
+			LeaderTime: ids.StampOf(base),
 			TTLOrigin:  true,
 			Mutations: []logentry.Mutation{
 				logentry.TablePut{Key: rk1, Value: newRV1},
@@ -938,7 +938,7 @@ func TestTTLCheckPostChunkUniqueCollisionsAndHandoff(t *testing.T) {
 
 		var f checkcore.Findings
 		if err := c.CheckAndApply(&f, shardmap.GlobalID, 3, logentry.Entry{
-			LeaderTime: base,
+			LeaderTime: ids.StampOf(base),
 			TTLOrigin:  true,
 			Mutations: []logentry.Mutation{
 				logentry.TablePut{Key: rk1, Value: newRV1},
@@ -978,7 +978,7 @@ func TestTTLCheckPostChunkUniqueCollisionsAndHandoff(t *testing.T) {
 
 		var f checkcore.Findings
 		if err := c.CheckAndApply(&f, shardmap.GlobalID, 3, logentry.Entry{
-			LeaderTime: base,
+			LeaderTime: ids.StampOf(base),
 			TTLOrigin:  true,
 			Mutations: []logentry.Mutation{
 				logentry.TableDelete{Key: rk1},
@@ -1047,7 +1047,7 @@ func TestTTLCheckPostChunkUniqueCollisionsAndHandoff(t *testing.T) {
 
 		var f checkcore.Findings
 		if err := c.CheckAndApply(&f, shardmap.GlobalID, 3, logentry.Entry{
-			LeaderTime: base,
+			LeaderTime: ids.StampOf(base),
 			TTLOrigin:  true,
 			Mutations: []logentry.Mutation{
 				logentry.TablePut{Key: rk1, Value: newRV1},
@@ -1150,7 +1150,7 @@ func TestTTLCheckPendingUniqueStages(t *testing.T) {
 
 		var f checkcore.Findings
 		if err := c.CheckAndApply(&f, shardmap.GlobalID, 3, logentry.Entry{
-			LeaderTime: base,
+			LeaderTime: ids.StampOf(base),
 			TTLOrigin:  true,
 			Mutations:  []logentry.Mutation{logentry.TablePut{Key: rk1, Value: newRV1}},
 		}); err != nil {
@@ -1169,7 +1169,7 @@ func TestTTLCheckPendingUniqueStages(t *testing.T) {
 		cKeep := initChecker(t, tbl, "t_uq_do_keep", m1)
 		var fKeep checkcore.Findings
 		if err := cKeep.CheckAndApply(&fKeep, shardmap.GlobalID, 3, logentry.Entry{
-			LeaderTime: base,
+			LeaderTime: ids.StampOf(base),
 			TTLOrigin:  true,
 			Mutations:  []logentry.Mutation{logentry.TablePut{Key: rk1, Value: newRV1}},
 		}); err != nil {
@@ -1182,7 +1182,7 @@ func TestTTLCheckPendingUniqueStages(t *testing.T) {
 		cDel := initChecker(t, tbl, "t_uq_do_del", m1)
 		var fDel checkcore.Findings
 		if err := cDel.CheckAndApply(&fDel, shardmap.GlobalID, 3, logentry.Entry{
-			LeaderTime: base,
+			LeaderTime: ids.StampOf(base),
 			TTLOrigin:  true,
 			Mutations: []logentry.Mutation{
 				logentry.TablePut{Key: rk1, Value: newRV1},
@@ -1203,7 +1203,7 @@ func TestTTLCheckPendingUniqueStages(t *testing.T) {
 		cValid := initChecker(t, tbl, "t_uq_do_rdel_ok", m1)
 		var fValid checkcore.Findings
 		if err := cValid.CheckAndApply(&fValid, shardmap.GlobalID, 3, logentry.Entry{
-			LeaderTime: base,
+			LeaderTime: ids.StampOf(base),
 			TTLOrigin:  true,
 			Mutations: []logentry.Mutation{
 				logentry.TableDelete{Key: rk1},
@@ -1219,7 +1219,7 @@ func TestTTLCheckPendingUniqueStages(t *testing.T) {
 		cMiss := initChecker(t, tbl, "t_uq_do_rdel_miss", m1)
 		var fMiss checkcore.Findings
 		if err := cMiss.CheckAndApply(&fMiss, shardmap.GlobalID, 3, logentry.Entry{
-			LeaderTime: base,
+			LeaderTime: ids.StampOf(base),
 			TTLOrigin:  true,
 			Mutations:  []logentry.Mutation{logentry.TableDelete{Key: rk1}},
 		}); err != nil {
@@ -1238,7 +1238,7 @@ func TestTTLCheckPendingUniqueStages(t *testing.T) {
 		cValid := initChecker(t, tbl, "t_uq_do_upd_ok", m1)
 		var fValid checkcore.Findings
 		if err := cValid.CheckAndApply(&fValid, shardmap.GlobalID, 3, logentry.Entry{
-			LeaderTime: base,
+			LeaderTime: ids.StampOf(base),
 			TTLOrigin:  true,
 			Mutations: []logentry.Mutation{
 				logentry.TablePut{Key: rk1, Value: newRV1},
@@ -1254,7 +1254,7 @@ func TestTTLCheckPendingUniqueStages(t *testing.T) {
 		cMiss := initChecker(t, tbl, "t_uq_do_upd_miss", m1)
 		var fMiss checkcore.Findings
 		if err := cMiss.CheckAndApply(&fMiss, shardmap.GlobalID, 3, logentry.Entry{
-			LeaderTime: base,
+			LeaderTime: ids.StampOf(base),
 			TTLOrigin:  true,
 			Mutations:  []logentry.Mutation{logentry.TablePut{Key: rk1, Value: newRV1}},
 		}); err != nil {
@@ -1267,7 +1267,7 @@ func TestTTLCheckPendingUniqueStages(t *testing.T) {
 		cPut := initChecker(t, tbl, "t_uq_do_upd_put", m1)
 		var fPut checkcore.Findings
 		if err := cPut.CheckAndApply(&fPut, shardmap.GlobalID, 3, logentry.Entry{
-			LeaderTime: base,
+			LeaderTime: ids.StampOf(base),
 			TTLOrigin:  true,
 			Mutations: []logentry.Mutation{
 				logentry.TablePut{Key: rk1, Value: newRV1},
@@ -1290,7 +1290,7 @@ func TestTTLCheckPendingUniqueStages(t *testing.T) {
 
 		var f checkcore.Findings
 		if err := c.CheckAndApply(&f, shardmap.GlobalID, 3, logentry.Entry{
-			LeaderTime: base,
+			LeaderTime: ids.StampOf(base),
 			TTLOrigin:  true,
 			Mutations: []logentry.Mutation{
 				logentry.TablePut{Key: rk1, Value: newRV1},
@@ -1368,7 +1368,7 @@ func TestTTLCheckEvalTimeGapWindow(t *testing.T) {
 		}})
 		var f checkcore.Findings
 		if err := c.CheckAndApply(&f, shardmap.GlobalID, 3, logentry.Entry{
-			LeaderTime: base,
+			LeaderTime: ids.StampOf(base),
 			TTLOrigin:  true,
 			Mutations: []logentry.Mutation{logentry.TablePut{
 				Key: rks[0],
@@ -1392,7 +1392,7 @@ func TestTTLCheckEvalTimeGapWindow(t *testing.T) {
 		}})
 		var f checkcore.Findings
 		if err := c.CheckAndApply(&f, shardmap.GlobalID, 3, logentry.Entry{
-			LeaderTime: base,
+			LeaderTime: ids.StampOf(base),
 			TTLOrigin:  true,
 			Mutations: []logentry.Mutation{logentry.TablePut{
 				Key: rks[0],
@@ -1417,7 +1417,7 @@ func TestTTLCheckEvalTimeGapWindow(t *testing.T) {
 			}})
 			var f checkcore.Findings
 			if err := c.CheckAndApply(&f, shardmap.GlobalID, 3, logentry.Entry{
-				LeaderTime: base,
+				LeaderTime: ids.StampOf(base),
 				TTLOrigin:  true,
 				Mutations: []logentry.Mutation{logentry.TablePut{
 					Key: rks[0],
@@ -1441,7 +1441,7 @@ func TestTTLCheckEvalTimeGapWindow(t *testing.T) {
 		}})
 		var f checkcore.Findings
 		if err := c.CheckAndApply(&f, shardmap.GlobalID, 3, logentry.Entry{
-			LeaderTime: base,
+			LeaderTime: ids.StampOf(base),
 			TTLOrigin:  true,
 			Mutations:  []logentry.Mutation{logentry.TableDelete{Key: rks[0]}},
 		}); err != nil {
@@ -1460,7 +1460,7 @@ func TestTTLCheckEvalTimeGapWindow(t *testing.T) {
 		}})
 		var f checkcore.Findings
 		if err := c.CheckAndApply(&f, shardmap.GlobalID, 3, logentry.Entry{
-			LeaderTime: base,
+			LeaderTime: ids.StampOf(base),
 			TTLOrigin:  true,
 			Mutations: []logentry.Mutation{logentry.TablePut{
 				Key: rks[0],
@@ -1486,7 +1486,7 @@ func TestTTLCheckEvalTimeGapWindow(t *testing.T) {
 		})
 		var f checkcore.Findings
 		if err := c.CheckAndApply(&f, shardmap.GlobalID, 3, logentry.Entry{
-			LeaderTime: base,
+			LeaderTime: ids.StampOf(base),
 			TTLOrigin:  true,
 			Mutations: []logentry.Mutation{
 				logentry.TablePut{
@@ -1590,7 +1590,7 @@ func TestTTLCheckLinkFoldSharedRefLSNNullAndDangling(t *testing.T) {
 		c, itemRK := setup(t, types.Int64Value(10))
 		var f checkcore.Findings
 		if err := c.CheckAndApply(&f, shard1, 2, logentry.Entry{
-			LeaderTime: base,
+			LeaderTime: ids.StampOf(base),
 			RefLSN:     opt.Some[logentry.LSN](1),
 			TTLOrigin:  true,
 			Mutations:  []logentry.Mutation{logentry.TableDelete{Key: itemRK}},
@@ -1606,7 +1606,7 @@ func TestTTLCheckLinkFoldSharedRefLSNNullAndDangling(t *testing.T) {
 		c, itemRK := setup(t, types.Int64Value(10))
 		var f checkcore.Findings
 		if err := c.CheckAndApply(&f, shard1, 2, logentry.Entry{
-			LeaderTime: base,
+			LeaderTime: ids.StampOf(base),
 			RefLSN:     opt.Some[logentry.LSN](2),
 			TTLOrigin:  true,
 			Mutations:  []logentry.Mutation{logentry.TableDelete{Key: itemRK}},
@@ -1656,7 +1656,7 @@ func TestTTLCheckLinkFoldSharedRefLSNNullAndDangling(t *testing.T) {
 		c, itemRK := newWithDeleteRange(t)
 		var fAt1 checkcore.Findings
 		if err := c.CheckAndApply(&fAt1, shard1, 2, logentry.Entry{
-			LeaderTime: base,
+			LeaderTime: ids.StampOf(base),
 			RefLSN:     opt.Some[logentry.LSN](1),
 			TTLOrigin:  true,
 			Mutations:  []logentry.Mutation{logentry.TableDelete{Key: itemRK}},
@@ -1670,7 +1670,7 @@ func TestTTLCheckLinkFoldSharedRefLSNNullAndDangling(t *testing.T) {
 		c2, itemRK2 := newWithDeleteRange(t)
 		var fAt2 checkcore.Findings
 		if err := c2.CheckAndApply(&fAt2, shard1, 2, logentry.Entry{
-			LeaderTime: base,
+			LeaderTime: ids.StampOf(base),
 			RefLSN:     opt.Some[logentry.LSN](2),
 			TTLOrigin:  true,
 			Mutations:  []logentry.Mutation{logentry.TableDelete{Key: itemRK2}},
@@ -1767,7 +1767,7 @@ func TestTTLCheckLinkFoldSharedRefLSNNullAndDangling(t *testing.T) {
 		cGap, itemRKGap := newBig(t)
 		var fGap checkcore.Findings
 		if err := cGap.CheckAndApply(&fGap, shard1, 2, logentry.Entry{
-			LeaderTime: base,
+			LeaderTime: ids.StampOf(base),
 			RefLSN:     opt.Some[logentry.LSN](2),
 			TTLOrigin:  true,
 			Mutations:  []logentry.Mutation{logentry.TableDelete{Key: itemRKGap}},
@@ -1782,7 +1782,7 @@ func TestTTLCheckLinkFoldSharedRefLSNNullAndDangling(t *testing.T) {
 		cDel, itemRKDel := newBig(t)
 		var fDel checkcore.Findings
 		if err := cDel.CheckAndApply(&fDel, shard1, 2, logentry.Entry{
-			LeaderTime: base,
+			LeaderTime: ids.StampOf(base),
 			RefLSN:     opt.Some[logentry.LSN](7),
 			TTLOrigin:  true,
 			Mutations:  []logentry.Mutation{logentry.TableDelete{Key: itemRKDel}},
@@ -1798,7 +1798,7 @@ func TestTTLCheckLinkFoldSharedRefLSNNullAndDangling(t *testing.T) {
 		c, itemRK := setup(t, types.Null())
 		var f checkcore.Findings
 		if err := c.CheckAndApply(&f, shard1, 2, logentry.Entry{
-			LeaderTime: base,
+			LeaderTime: ids.StampOf(base),
 			RefLSN:     opt.Some[logentry.LSN](1),
 			TTLOrigin:  true,
 			Mutations:  []logentry.Mutation{logentry.TableDelete{Key: itemRK}},
@@ -1814,7 +1814,7 @@ func TestTTLCheckLinkFoldSharedRefLSNNullAndDangling(t *testing.T) {
 		c, itemRK := setup(t, types.Int64Value(999))
 		var f checkcore.Findings
 		if err := c.CheckAndApply(&f, shard1, 2, logentry.Entry{
-			LeaderTime: base,
+			LeaderTime: ids.StampOf(base),
 			RefLSN:     opt.Some[logentry.LSN](1),
 			TTLOrigin:  true,
 			Mutations:  []logentry.Mutation{logentry.TableDelete{Key: itemRK}},
@@ -1905,7 +1905,7 @@ func TestTTLCheckStructuralAndEntryDeltaGuards(t *testing.T) {
 		t.Helper()
 		c, _, _, _, _, _, _, _, _, _ := setup(t)
 		var f checkcore.Findings
-		if err := c.CheckAndApply(&f, shardmap.GlobalID, 3, logentry.Entry{LeaderTime: base, TTLOrigin: true, Mutations: muts}); err != nil {
+		if err := c.CheckAndApply(&f, shardmap.GlobalID, 3, logentry.Entry{LeaderTime: ids.StampOf(base), TTLOrigin: true, Mutations: muts}); err != nil {
 			t.Fatal(err)
 		}
 		return &f
@@ -1978,7 +1978,7 @@ func TestTTLCheckStructuralAndEntryDeltaGuards(t *testing.T) {
 		}
 		var f checkcore.Findings
 		if err := c.CheckAndApply(&f, shardmap.GlobalID, 3, logentry.Entry{
-			LeaderTime: base,
+			LeaderTime: ids.StampOf(base),
 			TTLOrigin:  true,
 			Mutations: []logentry.Mutation{
 				logentry.TablePut{Key: rk1, Value: rvWrongID},

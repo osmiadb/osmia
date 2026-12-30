@@ -24,6 +24,8 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -201,7 +203,7 @@ func TestUpperStopsAtACommitThatAnOperationCannotRead(t *testing.T) {
 	idem := idempotency.NewTracker(3)
 	idem.Index().Group = []int{-1, -1, -1}
 	for _, lsn := range []logentry.LSN{10, 11, 12, 13, 14, 15} {
-		idem.RecordCommit(lsn, opt.None[time.Time]())
+		idem.RecordCommit(lsn, opt.None[idempotency.CommitClock]())
 	}
 	idem.RecordMarkerCommit(nil, 12, 1)
 	idem.RecordMarkerCommit(nil, 14, 2)
@@ -346,6 +348,11 @@ func runEvents(b *txmodel.BatchRun, sqls ...string) error {
 // leader time is at, which writes the definition got with the names names,
 // after the statements of the batch b, and returns the violations.
 func checkEventsEntry(b *txmodel.BatchRun, got sqlmodel.EventDef, names map[string]catalog.ObjectID, at time.Time) []string {
+	return checkEventsEntryAt(b, got, names, opt.Some(ids.StampOf(at)))
+}
+
+// checkEventsEntryAt is checkEventsEntry with the commit stamp stamp.
+func checkEventsEntryAt(b *txmodel.BatchRun, got sqlmodel.EventDef, names map[string]catalog.ObjectID, stamp opt.Val[ids.Stamp]) []string {
 	ch := ddlcheck.AlterChanges{Streams: map[catalog.ObjectID]*catalog.Stream{}, Queues: map[catalog.ObjectID]*catalog.Queue{}, StreamNames: names}
 	if got.Stream != nil {
 		ch.Streams[got.ID()] = got.Stream
@@ -355,7 +362,7 @@ func checkEventsEntry(b *txmodel.BatchRun, got sqlmodel.EventDef, names map[stri
 	ddl := ddlcheck.NewChecker()
 	var vs []string
 	var origins []history.Value
-	ddl.CheckEventAlters(at, b.DDL(), ch, func(invariant, format string, args ...any) {
+	ddl.CheckEventAlters(stamp, b.DDL(), ch, func(invariant, format string, args ...any) {
 		vs = append(vs, invariant+": "+fmt.Sprintf(format, args...))
 	}, func(v history.Value) {
 		origins = append(origins, v)
@@ -520,7 +527,7 @@ func eventsCases() []eventsCase {
 			edit: func(t *testing.T, d sqlmodel.EventDef) {
 				addColumn(t, d, "ct", "Nullable(TIMESTAMP)", "", timestampAt(workload.ClockStart))
 			},
-			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"after the leader time": setOrigin("ct", timestampAt(workload.ClockStart.Add(time.Hour)))}},
+			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"after the commit stamp": setOrigin("ct", timestampAt(workload.ClockStart.Add(time.Hour)))}},
 		{name: "DROP COLUMN", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s DROP COLUMN v"},
 			edit: func(t *testing.T, d sqlmodel.EventDef) {
 				e := schemaOf(d)
@@ -868,6 +875,208 @@ func TestEventLimitsHoldAtTheAppends(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestDefaultNowUsesCommitStampNotEntryDate checks that ALTER TABLE ADD COLUMN
+// DEFAULT NOW(), ALTER STREAM ADD COLUMN DEFAULT NOW(), and INSERT DEFAULT NOW()
+// validate NOW() against the entry's monotonic commit stamp rather than its
+// wall-clock date when W jumped backward before commit.
+func TestDefaultNowUsesCommitStampNotEntryDate(t *testing.T) {
+	nowVal := workload.ClockStart.Add(time.Hour).Truncate(time.Microsecond)
+	entryDate := nowVal.Add(-40 * time.Hour)
+	commitStamp := ids.StampOf(nowVal)
+
+	recorded := opt.Some(idempotency.NewCommitClock(entryDate, commitStamp))
+
+	newChecker := func(t *testing.T, sql string, clock opt.Val[idempotency.CommitClock]) (*TxChecker, *txmodel.Model, []syntax.Statement, []history.Step) {
+		t.Helper()
+		m := txmodel.NewModel(sqlmodel.DefaultTenantLayout())
+		p, err := syntax.Parse(sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		steps := []history.Step{{SQL: sql}}
+		ops := []history.Op{{ID: 1, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: steps}}}}
+		idem := idempotency.NewTracker(1)
+		idem.RecordCommit(2, clock)
+		c := &TxChecker{
+			ops:       ops,
+			model:     m,
+			ddl:       ddlcheck.NewChecker(),
+			idem:      idem,
+			probes:    probecheck.NewChecker(1),
+			tables:    tablecheck.NewTracker(),
+			streams:   streamcheck.NewChecker(),
+			consumers: consumercheck.NewChecker(),
+			fences:    fencecheck.NewChecker(sqlmodel.DefaultTenantLayout()),
+			schedules: schedulecheck.NewChecker(),
+		}
+		if err := c.probes.ReadRequests(c.ops, c.idem.Index(), &c.findings, staticRefusalAll(c.probes.Statements)); err != nil {
+			t.Fatalf("ReadRequests: %v", err)
+		}
+		return c, m, []syntax.Statement{p.Statement}, steps
+	}
+
+	tableOrigin := func(t *testing.T, c catalog.Column, v types.Value) catalog.Column {
+		t.Helper()
+		nsID, err := types.ParseName("schema", "public")
+		if err != nil {
+			t.Fatal(err)
+		}
+		objID, err := types.ParseName("object", "t")
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := codec.OriginDefaultIdent(catalog.KindTable, "public.t", dberr.Qualified(dberr.IdentOf(nsID), dberr.IdentOf(objID)), c, v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.OriginDefault = b
+		return c
+	}
+
+	t.Run("ALTER TABLE ADD COLUMN DEFAULT NOW()", func(t *testing.T) {
+		tbl := catalog.NewTable(10)
+		k, err := tbl.AddColumn("k", types.Of(types.Int64))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tbl.SetPrimaryKey("t_pk", []catalog.ColumnID{k}); err != nil {
+			t.Fatal(err)
+		}
+		nullableTS, err := types.NullableOf(types.Of(types.Timestamp))
+		if err != nil {
+			t.Fatal(err)
+		}
+		runCase := func(t *testing.T, clock opt.Val[idempotency.CommitClock], origin time.Time) ProbeOutcome {
+			t.Helper()
+			c, m, stmts, steps := newChecker(t, "ALTER TABLE t ADD COLUMN bt Nullable(TIMESTAMP) DEFAULT NOW()", clock)
+			applyTableFixture(t, m, 1, "t", tbl)
+			got := tbl.Clone()
+			btID, err := got.AddColumn("bt", nullableTS)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pos, ok := got.ColumnIndex(btID)
+			if !ok {
+				t.Fatalf("missing added column %d", btID)
+			}
+			col := got.Columns[pos]
+			col.Default = &catalog.Expression{SQL: "NOW()"}
+			col.HasOriginDefault = true
+			got.Columns[pos] = tableOrigin(t, col, timestampAt(origin))
+			ch := txmodel.NewEntryChanges()
+			ch.Tables[tbl.ID] = got
+			out, err := c.checkEntryAs(2, 0, ch, stmts, steps, 0)
+			if err != nil {
+				t.Fatalf("checkEntryAs: %v", err)
+			}
+			return out
+		}
+		if out := runCase(t, recorded, nowVal); !out.Clean() {
+			t.Fatalf("valid origin at commit stamp with earlier entry date reported %v, want none", out.Violations())
+		}
+		out := runCase(t, recorded, nowVal.Add(time.Microsecond))
+		if len(out.Violations()) != 1 || out.Violations()[0].Invariant != "TX-7" || !strings.Contains(out.Violations()[0].Message, "after the commit stamp") {
+			t.Fatalf("origin after commit stamp reported %v, want single TX-7 after the commit stamp", out.Violations())
+		}
+		if out := runCase(t, opt.None[idempotency.CommitClock](), nowVal.Add(time.Microsecond)); !out.Clean() {
+			t.Fatalf("origin of a commit with no recorded stamp reported %v, want no upper bound", out.Violations())
+		}
+	})
+
+	t.Run("ALTER STREAM ADD COLUMN DEFAULT NOW()", func(t *testing.T) {
+		base := eventsDefOf(t, evTestID, evTestStream)
+		runCase := func(t *testing.T, clock opt.Val[idempotency.CommitClock], origin time.Time) ProbeOutcome {
+			t.Helper()
+			c, _, stmts, steps := newChecker(t, "ALTER STREAM alt_ev_s ADD COLUMN ct Nullable(TIMESTAMP) DEFAULT NOW()", clock)
+			c.ddl.History().Seed("alt_ev_s", 1, base)
+			got := base.Clone()
+			addColumn(t, got, "ct", "Nullable(TIMESTAMP)", "NOW()", timestampAt(origin))
+			ch := txmodel.NewEntryChanges()
+			ch.Streams[evTestID] = got.Stream
+			out, err := c.checkEntryAs(2, 0, ch, stmts, steps, 0)
+			if err != nil {
+				t.Fatalf("checkEntryAs: %v", err)
+			}
+			return out
+		}
+		if out := runCase(t, recorded, nowVal); !out.Clean() {
+			t.Fatalf("valid stream origin at commit stamp with earlier entry date reported %v, want none", out.Violations())
+		}
+		out := runCase(t, recorded, nowVal.Add(time.Microsecond))
+		if len(out.Violations()) != 1 || out.Violations()[0].Invariant != "TX-7" || !strings.Contains(out.Violations()[0].Message, "after the commit stamp") {
+			t.Fatalf("stream origin after commit stamp reported %v, want single TX-7 after the commit stamp", out.Violations())
+		}
+		if out := runCase(t, opt.None[idempotency.CommitClock](), nowVal.Add(time.Microsecond)); !out.Clean() {
+			t.Fatalf("origin of a commit with no recorded stamp reported %v, want no upper bound", out.Violations())
+		}
+	})
+
+	t.Run("INSERT DEFAULT NOW()", func(t *testing.T) {
+		tbl := catalog.NewTable(11)
+		k, err := tbl.AddColumn("k", types.Of(types.Int64))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ct, err := tbl.AddColumn("ct", types.Of(types.Timestamp))
+		if err != nil {
+			t.Fatal(err)
+		}
+		pos, _ := tbl.ColumnIndex(ct)
+		tbl.Columns[pos].Default = &catalog.Expression{SQL: "NOW()"}
+		if err := tbl.SetPrimaryKey("t_pk", []catalog.ColumnID{k}); err != nil {
+			t.Fatal(err)
+		}
+		runCase := func(t *testing.T, clock opt.Val[idempotency.CommitClock], written time.Time) ProbeOutcome {
+			t.Helper()
+			c, m, stmts, steps := newChecker(t, "INSERT INTO t (k) VALUES (1)", clock)
+			applyTableFixture(t, m, 1, "t", tbl)
+			rowVals := []history.Value{history.Int64Value(1), history.TimestampValue(written.Unix(), int32(written.Nanosecond()))}
+			rawKey, err := txmodel.RowRawKey(tbl, rowVals)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rk, err := sqlmodel.RowKey(tbl, rowVals)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctrKey, err := tablekey.RowIdCounterKey(tbl.ID, keyspace.NoTenant())
+			if err != nil {
+				t.Fatal(err)
+			}
+			mapKey, err := tablekey.RowIdMapKey(tbl.ID, keyspace.NoTenant(), 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _, pkBytes, err := tablekey.DecodeTableRowPrefix(rawKey, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ch := txmodel.NewEntryChanges()
+			ch.Puts[string(rawKey)] = nil
+			ch.RowTables[string(rawKey)] = tbl
+			ch.Stored[string(rawKey)] = txmodel.StoredRow{Key: rk, Values: rowVals, RowID: 1}
+			ch.RowIDCounters[string(ctrKey)] = encodeRowIDCounterFixture(t, 1)
+			ch.Entries[string(mapKey)] = true
+			ch.EntryValues[string(mapKey)] = pkBytes
+			out, err := c.checkEntryAs(2, 0, ch, stmts, steps, 0)
+			if err != nil {
+				t.Fatalf("checkEntryAs: %v", err)
+			}
+			return out
+		}
+		if out := runCase(t, recorded, nowVal); !out.Clean() {
+			t.Fatalf("valid INSERT DEFAULT NOW() at commit stamp with earlier entry date reported %v, want none", out.Violations())
+		}
+		out := runCase(t, recorded, nowVal.Add(time.Microsecond))
+		if len(out.Violations()) != 1 || !strings.Contains(out.Violations()[0].Message, "ct") {
+			t.Fatalf("INSERT DEFAULT NOW() after commit stamp reported %v, want single violation on ct", out.Violations())
+		}
+		if out := runCase(t, opt.None[idempotency.CommitClock](), nowVal.Add(time.Microsecond)); !out.Clean() {
+			t.Fatalf("INSERT DEFAULT NOW() of a commit with no recorded stamp reported %v, want no upper bound", out.Violations())
+		}
+	})
 }
 
 // TestAnEmitThatNamesAMissingNameDoesNotRunOnTheState runs EMIT statements

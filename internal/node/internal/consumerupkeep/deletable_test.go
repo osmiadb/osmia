@@ -71,7 +71,7 @@ func TestConsumerUpkeepAgeUsesDeletableWhileSizeEvictsImmediately(t *testing.T) 
 			t.Fatal(err)
 		}
 		entry, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime:     base.Time(),
+			LeaderTime:     ids.StampOf(base.Time()),
 			CatalogVersion: 1,
 			Mutations: []logentry.Mutation{
 				logentry.TablePut{Key: catalog.DescriptorKey(streamID), Value: streamRaw},

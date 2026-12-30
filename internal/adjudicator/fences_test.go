@@ -72,8 +72,8 @@ func wantFenceMutation(t *testing.T, j *journal, lsn logentry.LSN, tn keyspace.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f.TokenDigest != token.Sum() || f.FencedAtMicros != ids.EpochMicros(t0.UnixMicro()) {
-		t.Fatalf("the entry puts the fence %+v, want the digest of the token and the leader time %d", f, t0.UnixMicro())
+	if f.TokenDigest != token.Sum() || f.FencedAtMicros != e.EntryDate() {
+		t.Fatalf("the entry puts the fence %+v, want the digest of the token and the entry date %d", f, e.EntryDate())
 	}
 	return f
 }

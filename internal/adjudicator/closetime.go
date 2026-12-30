@@ -137,8 +137,12 @@ func (a *Adjudicator) entryMeta(changesCatalog, hasTarget bool, target logentry.
 // gate room via journalroom, tracks appended tickets and LSNs, and maps
 // Journal errors.
 //
-// Only the holder of serial reads or writes appended and lastTicket and calls
-// try, append, or waitRoom. appendedAtomic mirrors appended for concurrent
+// lastStamp is the stamp of the last entry of the shard: the one of the last
+// entry that the Journal took, or before the first, the one of the last entry
+// before the term.
+//
+// Only the holder of serial reads or writes appended, lastTicket, and
+// lastStamp and calls try, append, or waitRoom. appendedAtomic mirrors appended for concurrent
 // readers.
 type entryAppender struct {
 	journal        Journal
@@ -150,6 +154,7 @@ type entryAppender struct {
 	notLeader      error
 	appended       logentry.LSN
 	lastTicket     logentry.Ticket
+	lastStamp      opt.Val[ids.Stamp]
 	appendedAtomic atomic.Uint64
 }
 
@@ -249,9 +254,13 @@ func (e *entryAppender) try(ctx context.Context, stamp ids.Stamp, date ids.Epoch
 	if err != nil {
 		return nil, err
 	}
-	return e.run(ctx, len(mutations), func(ctx context.Context) (logentry.Appended, error) {
+	res, err := e.run(ctx, len(mutations), func(ctx context.Context) (logentry.Appended, error) {
 		return e.journal.Append(ctx, data)
 	})
+	if _, ok := res.(logentry.Accepted); ok {
+		e.lastStamp = opt.Some(stamp)
+	}
+	return res, err
 }
 
 // append appends the entry of mutations with the stamp, date, and causal
@@ -287,6 +296,7 @@ func (e *entryAppender) appendEntry(ctx context.Context, stamp ids.Stamp, date i
 	if err != nil {
 		return logentry.Ticket{}, err
 	}
+	e.lastStamp = opt.Some(stamp)
 	return accepted.Ticket, nil
 }
 

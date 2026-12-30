@@ -118,6 +118,9 @@ const (
 	// defectPurgeKeepsDedup makes PURGE TENANT keep the records of the
 	// events that the tenant stored as a receiver (TN-2).
 	defectPurgeKeepsDedup = "purge_keeps_outbox_or_dedup"
+	// defectSkipsHLCAdvance makes the receiver of a delivery not advance
+	// its clock past the stamps of the events of the sender (EV-11).
+	defectSkipsHLCAdvance = testport.OutboxSkipsHlcAdvance
 )
 
 // The defects of the leader clock:

@@ -257,5 +257,5 @@ func TestCheckTransactionsReportsAnotherNowInOneTransaction(t *testing.T) {
 		return mutations
 	})
 	checkReports(t, ops, commits, "TX-7", "the transaction of operation 5", "which is the same in one transaction")
-	checkReports(t, ops, commits, "TX-7", "the transaction of operation 5 wrote the value", "which is after its commit time")
+	checkReports(t, ops, commits, "TX-7", "the transaction of operation 5 wrote the value", "which is after its commit stamp")
 }

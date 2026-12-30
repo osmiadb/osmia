@@ -631,6 +631,7 @@ func Start(c Config) *Adjudicator {
 			closed:    c.Closed,
 			notLeader: c.NotLeader,
 			appended:  c.Floor,
+			lastStamp: c.LeaderTime,
 		},
 		entryLost:       c.EntryLost,
 		clock:           lc,
@@ -1118,6 +1119,9 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		if !ok || due {
 			return commitrequest.Answer{}, true, nil
 		}
+	}
+	if defectOn(defectSkipsHLCAdvance) {
+		stamp = unadvancedReceiverStamp(req.StreamOps, a.appender.lastStamp, stamp)
 	}
 	now := date.Time()
 	deletable = min(deletable, date)

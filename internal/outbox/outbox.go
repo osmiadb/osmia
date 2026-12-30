@@ -1236,9 +1236,6 @@ func (e *Engine) send(ctx context.Context, s *sender, g outboxkey.OutboxGroup) e
 	if defectOn(defectReordersGroupEvents) {
 		reverseBatch(&b)
 	}
-	if defectOn(defectSkipsHLCAdvance) {
-		b.after = opt.None[ids.Stamp]()
-	}
 	rcpt, err := e.transport.Deliver(ctx, Send{Group: g, Kind: b.meta.TargetKind, Name: targetQualifiedIdent(b.meta.TargetSchema, b.meta.TargetName), Catalog: b.catalog, After: b.after, Events: b.events})
 	if err != nil {
 		return e.failed(ctx, s, g, gs, err)

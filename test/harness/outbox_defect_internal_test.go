@@ -30,9 +30,9 @@ func TestRunFaultsReportsOutboxReordersGroupEvents(t *testing.T) {
 	checkDefect(t, "outbox_reorders_group_events", ofViolation("EV-11", "of its group"), outboxDefectRun((*outboxDrive).paused))
 }
 
-// A delivery that does not ask for a commit time after the commit times of
-// its events stores them at the commit time of their emit while the clock
-// of the server stands still, which breaks EV-11.
+// A receiver that does not advance its clock past the commit times of the
+// events of a delivery stores them at the commit time of their emit, which
+// breaks EV-11.
 func TestRunFaultsReportsOutboxSkipsHLCAdvance(t *testing.T) {
 	checkDefect(t, "outbox_skips_hlc_advance", ofViolation("EV-11", "which is not after its emitted_at"), outboxDefectRun((*outboxDrive).basic))
 }

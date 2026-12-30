@@ -8,12 +8,13 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -176,9 +177,10 @@ type BatchRun struct {
 	wrong []string
 	// ids gives the values of NOW() and uuidv7() of the batch.
 	ids sqlmodel.Volatile
-	// leaderTime holds the entry leader commit time when known (for validating
-	// DEFAULT NOW() upper bounds).
-	leaderTime time.Time
+	// commitStamp holds the entry's monotonic commit stamp when known (for
+	// validating DEFAULT NOW() upper bounds even when the wall clock jumped
+	// backward before commit).
+	commitStamp opt.Val[ids.Stamp]
 	// fails holds the reasons of the errors that the statements that ran
 	// can end with, and that the batch did not end with.
 	fails sqlmodel.Failures
@@ -239,9 +241,9 @@ type BatchRun struct {
 
 // NewBatchRun returns a BatchRun initialized from cfg.
 func NewBatchRun(cfg BatchRunConfig) *BatchRun {
-	ids := cfg.IDs
-	if ids == nil {
-		ids = sqlmodel.AnyVolatile{}
+	vol := cfg.IDs
+	if vol == nil {
+		vol = sqlmodel.AnyVolatile{}
 	}
 	numbers := maps.Clone(cfg.Numbers)
 	if numbers == nil {
@@ -265,8 +267,8 @@ func NewBatchRun(cfg BatchRunConfig) *BatchRun {
 		completed:        newCompletedExpect(),
 		jobs:             newJobExpect(),
 		wrong:            nil,
-		ids:              ids,
-		leaderTime:       time.Time{},
+		ids:              vol,
+		commitStamp:      opt.None[ids.Stamp](),
 		fails:            0,
 		numbers:          numbers,
 		counters:         map[string]bool{},
@@ -496,9 +498,9 @@ func (b *BatchRun) eventNames(name string, s syntax.Statement, params []history.
 	return b.missingName(b.Catalog(), s, params)
 }
 
-// SetLeaderTime records the entry's leader commit time for DEFAULT NOW()
+// SetLeaderStamp records the entry's monotonic commit stamp for DEFAULT NOW()
 // validation.
-func (b *BatchRun) SetLeaderTime(t time.Time) { b.leaderTime = t }
+func (b *BatchRun) SetLeaderStamp(stamp opt.Val[ids.Stamp]) { b.commitStamp = stamp }
 
 // txn returns the transaction of the model of the batch.
 func (b *BatchRun) txn() *sqlmodel.Tx {

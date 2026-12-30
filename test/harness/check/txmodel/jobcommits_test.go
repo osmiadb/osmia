@@ -88,7 +88,7 @@ func runJobCheck(t *testing.T, m *Model, shard ids.ShardID, lsn logentry.LSN, e 
 	if err != nil {
 		t.Fatalf("Decode: %v", err)
 	}
-	jc, ok := ClassifyJobCommit(m, opt.Some(shard), e.LeaderTime.Time(), ch)
+	jc, ok := ClassifyJobCommit(m, opt.Some(shard), opt.Some(e.LeaderTime), ch)
 	if !ok {
 		t.Fatalf("ClassifyJobCommit returned ok=false on shard %q for entry %+v", shard, e)
 	}
@@ -181,7 +181,7 @@ func TestJobCommitsAllShapesAndNegativeMutations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := ClassifyJobCommit(m, opt.Some(shardmap.GlobalID), time.Time{}, regCh); ok {
+	if _, ok := ClassifyJobCommit(m, opt.Some(shardmap.GlobalID), opt.None[ids.Stamp](), regCh); ok {
 		t.Fatal("ClassifyJobCommit accepted Register on Data Shard")
 	}
 	var wrongShardVs []string
@@ -235,7 +235,7 @@ func TestJobCommitsAllShapesAndNegativeMutations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := ClassifyJobCommit(m, opt.Some(shardmap.GlobalID), time.Time{}, promCh); ok {
+	if _, ok := ClassifyJobCommit(m, opt.Some(shardmap.GlobalID), opt.None[ids.Stamp](), promCh); ok {
 		t.Fatal("ClassifyJobCommit accepted Promote on Data Shard")
 	}
 	renamedWO := woTbl.Clone()
@@ -291,7 +291,7 @@ func TestJobCommitsAllShapesAndNegativeMutations(t *testing.T) {
 		t.Fatal(err)
 	}
 	// F5: chunk on Meta Shard must be rejected by ClassifyJobCommit AND checkBackfillChunk.
-	if _, ok := ClassifyJobCommit(m, opt.Some(shardmap.MetaID), time.Time{}, chunkCh); ok {
+	if _, ok := ClassifyJobCommit(m, opt.Some(shardmap.MetaID), opt.None[ids.Stamp](), chunkCh); ok {
 		t.Fatal("ClassifyJobCommit accepted BackfillChunk on Meta Shard")
 	}
 	var chunkMetaVs []string
@@ -473,7 +473,7 @@ func TestJobCommitsAllShapesAndNegativeMutations(t *testing.T) {
 		Mutations: []logentry.Mutation{logentry.TableDelete{Key: keyspace.JobProgressKey(0, 0, jid)}},
 	}
 	cleanCh, _ := m.Decode(cleanEntry)
-	if _, ok := ClassifyJobCommit(m, opt.Some(shardmap.MetaID), time.Time{}, cleanCh); ok {
+	if _, ok := ClassifyJobCommit(m, opt.Some(shardmap.MetaID), opt.None[ids.Stamp](), cleanCh); ok {
 		t.Fatal("ClassifyJobCommit accepted ProgressCleanup on Meta Shard")
 	}
 	jc, vs = runJobCheck(t, m, shardmap.GlobalID, 9, cleanEntry)
@@ -487,7 +487,7 @@ func TestJobCommitsAllShapesAndNegativeMutations(t *testing.T) {
 		Mutations: []logentry.Mutation{logentry.TableDelete{Key: keyspace.JobKey(jid)}},
 	}
 	gcCh, _ := m.Decode(gcEntry)
-	if _, ok := ClassifyJobCommit(m, opt.Some(shardmap.GlobalID), time.Time{}, gcCh); ok {
+	if _, ok := ClassifyJobCommit(m, opt.Some(shardmap.GlobalID), opt.None[ids.Stamp](), gcCh); ok {
 		t.Fatal("ClassifyJobCommit accepted RetentionGC on Data Shard")
 	}
 	jc, vs = runJobCheck(t, m, shardmap.MetaID, 10, gcEntry)

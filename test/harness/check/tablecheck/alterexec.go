@@ -6,6 +6,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -47,7 +48,9 @@ import (
 
 // CheckAlters checks the table definitions written for ALTER TABLE statements
 // of ddl against their expected shapes, returning the dropped-key delete ranges.
-func CheckAlters(ddl *sqlmodel.DDLBatch, tables map[catalog.ObjectID]*catalog.Table, names map[string]catalog.ObjectID, leaderTime time.Time, add func(invariant, format string, args ...any), addOrigin func(history.Value)) []logentry.TableDeleteRange {
+// commitStamp is the entry's monotonic commit stamp, which upper-bounds
+// DEFAULT NOW() even when the wall clock stepped backward before commit.
+func CheckAlters(ddl *sqlmodel.DDLBatch, tables map[catalog.ObjectID]*catalog.Table, names map[string]catalog.ObjectID, commitStamp ids.Stamp, add func(invariant, format string, args ...any), addOrigin func(history.Value)) []logentry.TableDeleteRange {
 	var ranges []logentry.TableDeleteRange
 	altered := ddl.Altered()
 	for _, id := range slices.Sorted(maps.Keys(altered)) {
@@ -77,8 +80,9 @@ func CheckAlters(ddl *sqlmodel.DDLBatch, tables map[catalog.ObjectID]*catalog.Ta
 				continue
 			}
 			at, err := history.ParseTimestamp(*v.Timestamp)
-			if err != nil || at.After(leaderTime.Truncate(time.Microsecond).Add(time.Microsecond)) {
-				add("TX-7", "gives the column %s, which ADD COLUMN added with the DEFAULT NOW(), the time %s in the rows from before it, after the leader time %s of the entry", w.Name, *v.Timestamp, leaderTime)
+			commitTime := commitStamp.Time()
+			if err != nil || at.After(commitTime.Truncate(time.Microsecond).Add(time.Microsecond-1)) {
+				add("TX-7", "gives the column %s, which ADD COLUMN added with the DEFAULT NOW(), the time %s in the rows from before it, after the commit stamp %s of the entry", w.Name, *v.Timestamp, commitTime)
 			}
 			want.SetOrigin(w.ID, origin)
 			addOrigin(v)

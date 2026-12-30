@@ -292,8 +292,8 @@ func TestScheduledScenesAreCounted(t *testing.T) {
 
 // extended returns goodScheduledHistory with a lone extension of the named
 // event that succeeded, and, with entry, the entry without a batch that
-// extends it at the leader time 100000, to the visible_at at.
-func extended(t *testing.T, entry bool, at int64) *streamHistory {
+// extends it at the entry date entryDate, to the visible_at at.
+func extended(t *testing.T, entry bool, entryDate, at int64) *streamHistory {
 	h := goodScheduledHistory(t)
 	h.consumes = []history.ConsumeRecord{{Kind: history.ConsumeSettle, Settle: &history.SettleRecord{
 		Actions: []history.Settlement{{Receipt: receiptOf(t, evNamed), Action: history.SettleExtendScheduled, Target: workload.SchedStream}}, Outcome: history.OK, Reasons: []string{""},
@@ -301,23 +301,35 @@ func extended(t *testing.T, entry bool, at int64) *streamHistory {
 	if entry {
 		e := evNamed
 		e.VisibleAt = ids.EpochMicros(at)
-		h.commits = append(h.commits, streamCommit{op: -1, shard: shardA, more: []logentry.Mutation{scheduledPut(t, streamEventOf{schedID, e}, 0)}, leader: 100000})
+		h.commits = append(h.commits, streamCommit{op: -1, shard: shardA, more: []logentry.Mutation{scheduledPut(t, streamEventOf{schedID, e}, 0)}, leader: entryDate})
 	}
 	return h
 }
 
 // An extension of a scheduled event with VISIBLE AFTER moves its
-// visible_at to the leader time of its entry plus its period, and a lone
-// Extend that succeeded extends its event in a committed entry.
+// visible_at to the entry date of its entry plus its period (including after a
+// backward wall-clock jump), and a lone Extend that succeeded extends its
+// event in a committed entry.
 func TestScheduledChecksFollowAnExtension(t *testing.T) {
-	c := extended(t, true, 100000+time.Hour.Microseconds()).checker()
+	c := extended(t, true, 100000, 100000+time.Hour.Microseconds()).checker()
 	c.streams.CheckExtends(c.streamEnv())
 	if len(c.Violations()) > 0 {
 		t.Fatalf("the checks reported %v for an extension that keeps their rules", c.Violations())
 	}
-	c = extended(t, true, 100001+time.Hour.Microseconds()).checker()
+	c = extended(t, true, 100000, 100001+time.Hour.Microseconds()).checker()
 	wantStreamViolation(t, c.Violations(), "EV-5", "extends the scheduled event e11.0 to the visible_at")
-	c = extended(t, false, 0).checker()
+	// Backward wall-clock jump: evNamed was emitted at 1000 (old visible_at = 1000 + 1h),
+	// and Extend commits at entry date 500 -> new visible_at = 500 + 1h (< old visible_at).
+	c = extended(t, true, 500, 500+time.Hour.Microseconds()).checker()
+	c.streams.CheckExtends(c.streamEnv())
+	if len(c.Violations()) > 0 {
+		t.Fatalf("the checks reported %v for an extension after a backward clock jump", c.Violations())
+	}
+	c = extended(t, true, 500, 500+time.Hour.Microseconds()-1).checker()
+	wantStreamViolation(t, c.Violations(), "EV-5", "extends the scheduled event e11.0 to the visible_at")
+	c = extended(t, true, 500, 1000+time.Hour.Microseconds()).checker()
+	wantStreamViolation(t, c.Violations(), "EV-5", "extends the scheduled event e11.0 to the visible_at")
+	c = extended(t, false, 100000, 0).checker()
 	c.streams.CheckExtends(c.streamEnv())
 	wantStreamViolation(t, c.Violations(), "EV-5", "lone extensions with Extend of the scheduled event e11.0 succeeded, and 0 committed entries extended it")
 }

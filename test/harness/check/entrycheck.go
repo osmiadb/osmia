@@ -165,6 +165,14 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *txmodel.EntryChang
 		}
 	}
 	leaderTime := c.idem.LeaderTime(lsn)
+	commitStamp, hasStamp := c.idem.LeaderStamp(lsn)
+	if !hasStamp {
+		commitStamp = ids.StampOf(leaderTime)
+	}
+	var optStamp opt.Val[ids.Stamp]
+	if hasStamp || !leaderTime.IsZero() {
+		optStamp = opt.Some(commitStamp)
+	}
 	b := txmodel.NewBatchRun(c.batchConfig(txmodel.BatchRunConfig{
 		Model:        c.model,
 		Changes:      ch,
@@ -179,7 +187,7 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *txmodel.EntryChang
 		EmitResult:   nil,
 		DLQFails:     nil,
 	}, leaderTime, lsn))
-	b.SetLeaderTime(leaderTime)
+	b.SetLeaderStamp(optStamp)
 	if ex, ok := op.Request.ExecuteTx(); ok {
 		txmodel.RecordSettlements(b, ex.Settlements)
 	}
@@ -252,9 +260,9 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *txmodel.EntryChang
 		add("TX-2", "%s", w)
 	}
 	ddl := b.DDL()
-	b.AddRanges(tablecheck.CheckAlters(ddl, ch.Tables, ch.Names, leaderTime, add, out.AddNowOrigin)...)
+	b.AddRanges(tablecheck.CheckAlters(ddl, ch.Tables, ch.Names, commitStamp, add, out.AddNowOrigin)...)
 	evAlterCh := ddlcheck.AlterChanges{StreamNames: ch.StreamNames, Streams: ch.Streams, Queues: ch.Queues}
-	c.ddl.CheckEventAlters(leaderTime, ddl, evAlterCh, add, out.AddNowOrigin)
+	c.ddl.CheckEventAlters(commitStamp, ddl, evAlterCh, add, out.AddNowOrigin)
 	created := ddl.CreatedTables()
 	createdTypes := ddl.CreatedTypes()
 	altered := ddl.Altered()

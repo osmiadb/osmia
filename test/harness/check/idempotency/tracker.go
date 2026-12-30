@@ -164,6 +164,12 @@ func (t *Tracker) LSNs() []logentry.LSN { return t.lsns }
 // LeaderTime returns the recorded leader time of commit lsn.
 func (t *Tracker) LeaderTime(lsn logentry.LSN) time.Time { return t.leaderTime[lsn] }
 
+// LeaderStamp returns the recorded monotonic commit stamp of commit lsn.
+func (t *Tracker) LeaderStamp(lsn logentry.LSN) (ids.Stamp, bool) {
+	s, ok := t.leaderStamp[lsn]
+	return s, ok
+}
+
 // CheckOutcomes checks the commits of the marker of each batch against its
 // outcome. The commit of a marker belongs to one of its sends
 // (IdempotencyIndex.Sends), so a send that failed can have its marker

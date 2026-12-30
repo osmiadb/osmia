@@ -46,9 +46,9 @@ import (
 //     name that a scheduled event holds emits no event. A receipt that a
 //     commit or a read gives names its event. An entry without a batch
 //     writes the key of a scheduled event again only for a lone Extend of
-//     its receipt, which moves its visible_at to the leader time of the entry
-//     plus the period of its VISIBLE AFTER, and each lone Extend that
-//     succeeded extended its event in a committed entry.
+//     its receipt, which moves its visible_at to the entry date plus the
+//     period of its VISIBLE AFTER, and each lone Extend that succeeded
+//     extended its event in a committed entry.
 //   - TX-2: an event whose visible_at is after its commit time is scheduled
 //     by its entry, and the others are visible at it; an entry without a
 //     batch deletes a scheduled event only to make it visible. A read of
@@ -147,8 +147,9 @@ func (sc *Checker) ReadExtends(consumes []history.ConsumeRecord) {
 // checkExtended checks EV-5 on the entry at lsn, without a batch, that
 // writes the key of the scheduled event ce again with the value v, which
 // a lone Extend explains: the event stays as it was, with its receipt, and
-// its visible_at moves to the leader time of the entry plus the period of
-// its VISIBLE AFTER, which is not before the visible_at that it had.
+// its visible_at moves to the entry date plus the period of its VISIBLE
+// AFTER. When the wall clock stepped backward before the Extend, that new
+// visible_at can be earlier than the previous visible_at.
 func (sc *Checker) checkExtended(env Env, lsn logentry.LSN, ce *committedEvent, v streamkey.StreamScheduled) {
 	sc.extended[ce.event.EventID]++
 	old := ce.sched
@@ -157,10 +158,8 @@ func (sc *Checker) checkExtended(env Env, lsn logentry.LSN, ce *committedEvent, 
 	switch {
 	case v.Pos != old.Pos || v.Seq != old.Seq || v.EmittedAt != old.EmittedAt || v.Name != old.Name || v.Token != old.Token:
 		env.Findings.AddViolation("EV-5", "the committed entry at LSN %d extends the scheduled event %s with another position, sequence number, time, name, or receipt than the event has", lsn, ce.tag())
-	case v.VisibleAt < old.VisibleAt:
-		env.Findings.AddViolation("EV-5", "the committed entry at LSN %d extends the scheduled event %s to the visible_at %d, before its visible_at %d", lsn, ce.tag(), v.VisibleAt, old.VisibleAt)
 	case v.VisibleAt != ids.EpochMicros(want):
-		env.Findings.AddViolation("EV-5", "the committed entry at LSN %d extends the scheduled event %s to the visible_at %d, and its leader time plus the period %d of its VISIBLE AFTER is %d", lsn, ce.tag(), v.VisibleAt, period, want)
+		env.Findings.AddViolation("EV-5", "the committed entry at LSN %d extends the scheduled event %s to the visible_at %d, and its entry date plus the period %d of its VISIBLE AFTER is %d", lsn, ce.tag(), v.VisibleAt, period, want)
 	}
 	ce.sched, ce.extensions = v, append(ce.extensions, int64(v.VisibleAt))
 }

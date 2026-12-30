@@ -151,7 +151,7 @@ func (s *chunkScene) check(shard ids.ShardID, muts ...logentry.Mutation) []strin
 	if err != nil {
 		s.t.Fatal(err)
 	}
-	jc, ok := ClassifyJobCommit(s.m, opt.Some(shard), chunkLeaderTime, ch)
+	jc, ok := ClassifyJobCommit(s.m, opt.Some(shard), opt.Some(ids.StampOf(chunkLeaderTime)), ch)
 	if !ok {
 		s.t.Fatalf("ClassifyJobCommit refused the chunk on shard %q", shard)
 	}
@@ -458,7 +458,7 @@ func TestChunkColumnValueGuards(t *testing.T) {
 		{
 			name: "now",
 			col:  catalog.Column{Name: "n", Type: types.Of(types.Timestamp), Default: &catalog.Expression{SQL: "now()"}},
-			good: ts(chunkLeaderTime), bad: ts(chunkLeaderTime.Add(time.Second)),
+			good: ts(chunkLeaderTime), bad: ts(chunkLeaderTime.Add(time.Microsecond)),
 			want: "future timestamp",
 		},
 		{
@@ -598,7 +598,7 @@ func TestColumnBackfillDefaultOverSmallThresholdCells(t *testing.T) {
 		CheckCells(s.m, ch, func(inv, format string, args ...any) {
 			cellVs = append(cellVs, inv+": "+fmt.Sprintf(format, args...))
 		})
-		jc, ok := ClassifyJobCommit(s.m, opt.Some(shardmap.GlobalID), chunkLeaderTime, ch)
+		jc, ok := ClassifyJobCommit(s.m, opt.Some(shardmap.GlobalID), opt.Some(ids.StampOf(chunkLeaderTime)), ch)
 		if !ok {
 			t.Fatal("ClassifyJobCommit refused column backfill chunk with row_cell puts")
 		}

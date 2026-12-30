@@ -2186,3 +2186,36 @@ func TestPeriodicFlushAndPurgeGuardIgnoreBackwardWallJump(t *testing.T) {
 		}
 	})
 }
+
+func TestStatstoreDeadlineDoesNotDrift(t *testing.T) {
+	ts := newTestShard(t, time.Date(2100, 1, 1, 10, 9, 0, 0, time.UTC))
+	var fired atomic.Bool
+	ts.mu.Lock()
+	ts.onOpenView = func() (View, bool, error) {
+		if fired.CompareAndSwap(false, true) {
+			if _, err := ts.clk.Advance(FlushInterval); err != nil {
+				t.Error(err)
+			}
+		}
+		return nil, false, nil
+	}
+	ts.mu.Unlock()
+	ts.coord.StartShard(ts.id)
+	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
+	ts.ex.RunUntilQuiet()
+	if !fired.Load() {
+		t.Fatal("onOpenView hook did not fire")
+	}
+	sh := ts.coord.shards[ts.id]
+	sh.mu.Lock()
+	term, ok := sh.term.Get()
+	due := term.nextFlush
+	sh.mu.Unlock()
+	if !ok {
+		t.Fatal("shard term missing")
+	}
+	if elapsed := ts.ex.Elapsed(); elapsed >= due {
+		_, next := ts.ex.Quiet()
+		t.Fatalf("elapsed=%s >= nextFlush=%s after RunUntilQuiet; next wake in %s", elapsed, due, next.Sub(ts.clk.WallNow().Time()))
+	}
+}

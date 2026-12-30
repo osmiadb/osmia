@@ -733,7 +733,7 @@ func TestEveryEndOfAJobRequestsTheSweepOfEveryOwningShardBeforeTheSync(t *testin
 			if got := sweepRequests(r); !slices.Equal(got, tc.want) {
 				t.Fatalf("sweeps requested after the failed sync = %v, want %v", got, tc.want)
 			}
-			if next != (background.Next{After: retryInterval}) {
+			if next != (background.After(retryInterval)) {
 				t.Fatalf("next = %+v, want the retry interval", next)
 			}
 		})
@@ -817,7 +817,7 @@ func TestShardWorkerKeepsTheSweepRequestOfASweepThatDidNotRun(t *testing.T) {
 			w.sweepNeeded.Store(true)
 			f.sweepFn = func(ids.ShardID) (opt.Val[int], error) { return opt.None[int](), tc.result }
 			next, err := r.shardStep(t.Context(), w)
-			if err != nil || next != (background.Next{After: retryInterval}) {
+			if err != nil || next != (background.After(retryInterval)) {
 				t.Fatalf("step = (%+v, %v), want the retry interval", next, err)
 			}
 			f.sweepFn = nil
@@ -855,7 +855,7 @@ func TestShardWorkerWaitsAfterAJobThatCannotAdvance(t *testing.T) {
 			r, cfg := f.runner(t, clock.NewVirtual(clock.Real{}))
 			bind(r, cfg)
 			next, err := r.shardStep(t.Context(), r.byID[shardmap.GlobalID])
-			if err != nil || next != (background.Next{After: retryInterval}) {
+			if err != nil || next != (background.After(retryInterval)) {
 				t.Fatalf("step = (%+v, %v), want only the retry interval", next, err)
 			}
 		})
@@ -872,7 +872,7 @@ func TestMetaDriverRetriesAFailedProgressUpdate(t *testing.T) {
 	f.progressErr = errors.New("broken update")
 	r, cfg := f.runner(t, clock.NewVirtual(clock.Real{}))
 	bind(r, cfg)
-	if next := stepMeta(t, r); next != (background.Next{After: retryInterval}) {
+	if next := stepMeta(t, r); next != (background.After(retryInterval)) {
 		t.Fatalf("next = %+v, want the retry interval", next)
 	}
 }
@@ -903,8 +903,8 @@ func TestChunkFailedSkipsSyncAndSweepWhenBackgroundOffOrPaused(t *testing.T) {
 			if err != nil {
 				t.Fatalf("shardStep error = %v", err)
 			}
-			if next != (background.Next{}) {
-				t.Fatalf("next = %+v, want zero Next{}", next)
+			if next != (background.Idle()) {
+				t.Fatalf("next = %+v, want Idle()", next)
 			}
 			if got := sweepRequests(r); len(got) != 0 {
 				t.Fatalf("sweepRequests = %v, want empty", got)

@@ -11,29 +11,51 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
-// frozenWaitBackoff floors repeated Next.After elapsed waits in free mode
+// frozenWaitBackoff floors repeated After and Until elapsed waits in free mode
 // while a frozen clock.Virtual makes no monotonic progress, preventing tight
 // spin loops near monotonic deadlines.
 const frozenWaitBackoff = 10 * time.Millisecond
 
-// Next says when a task has work again. A step returns it. When More is
-// false, After is not positive, and Until is absent, the task has work only
-// when something wakes or schedules it. When More is true, the task has work
-// now and After and Until are ignored.
+// nextKind identifies the variant held by Next.
+type nextKind uint8
+
+const (
+	nextIdle nextKind = iota
+	nextNow
+	nextAfter
+	nextUntil
+)
+
+// Next says when a task has work again. A step returns it. The zero value
+// equals Idle(). Construct values with Idle, Now, After, or Until.
 type Next struct {
-	// More is true when the task has work now: its next step runs without a
-	// wake or a wait.
-	More bool
-	// After, when it is positive, is the duration that passes after the end of
-	// the step before the task has work. The executor measures it as Elapsed
-	// does.
-	After time.Duration
-	// Until, when present, is the reading of Executor.Elapsed at which the
-	// task has work again. If Elapsed has already reached Until when the step
-	// ends, the task runs again at once. It avoids shifting a deadline when
-	// time advances between reading Elapsed and returning from the step.
-	// Setting both a positive After and a present Until panics.
-	Until opt.Val[time.Duration]
+	kind nextKind
+	d    time.Duration
+}
+
+// Idle reports that the task has work only when something wakes or schedules
+// it.
+func Idle() Next { return Next{} }
+
+// Now reports that the task has work now: its next step runs without a wake or
+// a wait.
+func Now() Next { return Next{kind: nextNow} }
+
+// After reports that the task has work once d passes after the end of the
+// step, measured as Executor.Elapsed does. A non-positive d equals Idle().
+func After(d time.Duration) Next {
+	if d <= 0 {
+		return Next{}
+	}
+	return Next{kind: nextAfter, d: d}
+}
+
+// Until reports that the task has work once Executor.Elapsed reaches at. If
+// Elapsed has already reached at when the step ends, the task runs again at
+// once. It avoids shifting a deadline when time advances between reading
+// Elapsed and returning from the step.
+func Until(at time.Duration) Next {
+	return Next{kind: nextUntil, d: at}
 }
 
 // Step is one step of a task. It does a bounded amount of work, and returns
@@ -92,10 +114,10 @@ type task struct {
 	// frozenWaitBackoff in free mode), and exactEnd is the unfloored end.
 	// clockEnd is the reading of the MonoNow of the clock at which the
 	// duration has passed, from which Quiet reports the deadline. waitMono
-	// records the clock.Virtual monotonic reading at the previous Next.After
-	// wait in free mode, preserved across Next.More steps, so repeated
-	// zero-progress waits back off without delaying clock advances. index is
-	// its place in the heap that holds it, or -1.
+	// records the clock.Virtual monotonic reading at the previous After or
+	// Until wait in free mode, preserved across Now and already-elapsed Until
+	// steps, so repeated zero-progress waits back off without delaying clock
+	// advances. index is its place in the heap that holds it, or -1.
 	end      clock.Mono
 	exactEnd clock.Mono
 	clockEnd clock.Mono
@@ -189,7 +211,7 @@ func (t *task) wake() {
 	}
 }
 
-// ScheduleAfter arms an idle task to run after d, measured as Next.After is.
+// ScheduleAfter arms an idle task to run after d, measured as After is.
 // Unlike Wake, it does nothing when the task is not idle. If d is not
 // positive, the task becomes able to run now.
 func (t *Task) ScheduleAfter(d time.Duration) { t.t.scheduleAfter(d) }
@@ -207,7 +229,7 @@ func (t *task) scheduleAfter(d time.Duration) {
 		e.readyLocked(t)
 		return
 	}
-	e.waitLocked(t, Next{After: d})
+	e.waitLocked(t, After(d))
 }
 
 // Close starts no more steps of the task, cancels the context of its steps,
@@ -256,16 +278,19 @@ func (e *Executor) removeLocked(t *task) {
 }
 
 // waitLocked makes t wait for the duration or elapsed deadline that next says,
-// or makes t idle. It returns false when next.Until already passed so the
-// caller runs the task again at once. The caller holds the lock of e.
+// or makes t idle. It returns false when next is Now or an Until reading that
+// has already passed so the caller runs the task again at once. The caller
+// holds the lock of e.
 func (e *Executor) waitLocked(t *task, next Next) bool {
-	var rem time.Duration
-	var curMono, exactEnd clock.Mono
-	if until, ok := next.Until.Get(); ok {
-		if next.After > 0 {
-			// Precondition: callers do not combine a positive After with Until.
-			panic(fmt.Sprintf("wait for the background task %q: Next sets both After (%s) and Until (%s)", t.name, next.After, until))
-		}
+	switch next.kind {
+	case nextIdle:
+		t.waitMono = opt.None[clock.Mono]()
+		t.state = idle
+		return true
+	case nextNow:
+		return false
+	case nextUntil:
+		until := next.d
 		if e.stepped {
 			if until <= e.clock.MonoNow().Sub(e.startedMono) {
 				return false
@@ -276,45 +301,48 @@ func (e *Executor) waitLocked(t *task, next Next) bool {
 			e.holdElapsingLocked(t, end)
 			return true
 		}
-		curMono = clock.ElapsedNow(e.clock)
-		elapsed := curMono.Sub(e.startedEnd)
+		snap := clock.ElapsedSnapshotNow(e.clock)
+		elapsed := snap.Elapsed.Sub(e.startedEnd)
 		if until <= elapsed {
 			return false
 		}
-		rem = until - elapsed
-		exactEnd = e.startedEnd.Add(until)
-	} else {
-		switch {
-		case next.After <= 0:
+		e.finishFreeWaitLocked(t, snap, until-elapsed, e.startedEnd.Add(until))
+		return true
+	case nextAfter:
+		if next.d <= 0 {
 			t.waitMono = opt.None[clock.Mono]()
 			t.state = idle
 			return true
-		case e.stepped:
+		}
+		if e.stepped {
 			t.waitMono = opt.None[clock.Mono]()
-			end := e.clock.MonoNow().Add(next.After)
+			end := e.clock.MonoNow().Add(next.d)
 			t.exactEnd, t.clockEnd = end, end
 			e.holdElapsingLocked(t, end)
 			return true
-		default:
-			curMono = clock.ElapsedNow(e.clock)
-			rem = next.After
-			exactEnd = curMono.Add(next.After)
 		}
+		snap := clock.ElapsedSnapshotNow(e.clock)
+		e.finishFreeWaitLocked(t, snap, next.d, snap.Elapsed.Add(next.d))
+		return true
 	}
+	return true
+}
+
+// finishFreeWaitLocked parks t in free mode using a single clock snapshot so
+// exactEnd, clockEnd, and frozen-Virtual backoff observe the same instant.
+func (e *Executor) finishFreeWaitLocked(t *task, snap clock.ElapsedSnapshot, rem time.Duration, exactEnd clock.Mono) {
 	t.exactEnd = exactEnd
-	mono := e.clock.MonoNow()
-	t.clockEnd = mono.Add(rem)
+	t.clockEnd = snap.Mono.Add(rem)
 	end := exactEnd
-	if v, ok := e.clock.(*clock.Virtual); ok && v.Read().Frozen {
-		if prev, has := t.waitMono.Get(); has && mono == prev {
-			end = curMono.Add(max(rem, frozenWaitBackoff))
+	if snap.Frozen {
+		if prev, has := t.waitMono.Get(); has && snap.Mono == prev {
+			end = snap.Elapsed.Add(max(rem, frozenWaitBackoff))
 		}
-		t.waitMono = opt.Some(mono)
+		t.waitMono = opt.Some(snap.Mono)
 	} else {
 		t.waitMono = opt.None[clock.Mono]()
 	}
 	e.holdElapsingLocked(t, end)
-	return true
 }
 
 // holdElapsingLocked puts t into e.elapsing until end. The caller holds the
@@ -403,14 +431,14 @@ func (e *Executor) endStepLocked(t *task, next Next, err error) (again, report b
 		t.state = failed
 		e.beginReportLocked(t)
 		return false, true
-	case !next.More && !t.awake.Load():
+	case next.kind != nextNow && !t.awake.Load():
 		if e.waitLocked(t, next) {
 			return false, false
 		}
 	}
-	// Preserve waitMono across Next.More and already-elapsed Next.Until so
-	// multi-step passes (such as scanning shards before waiting) still back
-	// off on a frozen Virtual.
+	// Preserve waitMono across Now and already-elapsed Until so multi-step
+	// passes (such as scanning shards before waiting) still back off on a
+	// frozen Virtual.
 	if t.awake.Load() {
 		t.waitMono = opt.None[clock.Mono]()
 	}

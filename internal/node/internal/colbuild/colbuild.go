@@ -314,66 +314,70 @@ func (r *Runner) ensurePartStamp(shardID ids.ShardID, digest uptime.PartDigest, 
 func (r *Runner) step(ctx context.Context) (background.Next, error) {
 	if !r.inPass {
 		if until, ok := r.retryUntil.Get(); ok {
-			if rest := until - r.executor.Elapsed(); rest > 0 {
-				return background.Next{After: rest}, nil
+			if r.executor.Elapsed() < until {
+				return background.Until(until), nil
 			}
 			r.retryUntil = opt.None[time.Duration]()
 		} else if !r.lastPass.IsZero() {
 			now := r.clock.MonoNow()
 			if due := r.lastPass.Add(r.passInterval); now.Before(due) {
-				return background.Next{After: due.Sub(now)}, nil
+				return background.After(due.Sub(now)), nil
 			}
 		}
 		r.inPass, r.due, r.retryRoom = true, clock.Mono{}, false
 		r.armed.Store(false)
 	}
-	ok, rest := r.turn.Claim(r.executor.Elapsed())
+	ok, waitUntil := r.turn.Claim(r.executor.Elapsed())
 	if !ok {
-		return background.Next{After: rest}, nil
+		if until, has := waitUntil.Get(); has {
+			return background.Until(until), nil
+		}
+		return background.Idle(), nil
 	}
 	sh := r.dataShards[r.shard]
 	written, did, retryAfter, err := r.work(ctx, sh)
 	r.turn.Done(r.executor.Elapsed(), written)
 	if err != nil {
-		return background.Next{}, err
+		return background.Idle(), err
 	}
 	if retryAfter > 0 {
 		r.retryRoom = true
 	}
 	if did {
 		r.busy = true
-		return background.Next{More: true}, nil
+		return background.Now(), nil
 	}
 	r.shard++
 	if r.shard < len(r.dataShards) {
-		return background.Next{More: true}, nil
+		return background.Now(), nil
 	}
 	r.shard, r.inPass = 0, false
 	if r.busy {
 		r.busy, r.retryRoom = false, false
-		return background.Next{More: true}, nil
+		return background.Now(), nil
 	}
 	if r.retryRoom {
 		r.retryRoom = false
-		r.retryUntil = opt.Some(r.executor.Elapsed() + storagefixed.RoomRetryInterval)
+		until := r.executor.Elapsed() + storagefixed.RoomRetryInterval
+		r.retryUntil = opt.Some(until)
 		r.lastPass = clock.Mono{}
-		return background.Next{After: storagefixed.RoomRetryInterval}, nil
+		return background.Until(until), nil
 	}
 	now := r.clock.MonoNow()
 	r.lastPass = now
 	if r.armed.Swap(false) {
 		// An apply during the pass found the task awake and did not re-wake it.
 		r.armed.Store(true)
-		return background.Next{After: r.passInterval}, nil
+		return background.After(r.passInterval), nil
 	}
 	switch {
 	case r.due.IsZero():
-		return background.Next{}, nil
+		return background.Idle(), nil
 	case now.Before(r.due):
-		return background.Next{After: r.due.Sub(now)}, nil
+		return background.After(r.due.Sub(now)), nil
 	}
 	// A mark became due during the pass, after the step that inspected it.
-	return background.Next{More: true}, nil
+	return background.Now(), nil
 }
 
 func (r *Runner) work(ctx context.Context, sh Shard) (written uint64, did bool, retryAfter time.Duration, err error) {

@@ -16,6 +16,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/backup"
 	"github.com/osmiadb/osmia/internal/backup/objstore"
 	"github.com/osmiadb/osmia/internal/environment/atomicfile"
@@ -202,7 +203,7 @@ func (s *sourceNode) shipWith(t *testing.T, store objstore.Store, host backup.Ho
 				}
 				t.Fatal(err)
 			}
-			if len(*s.codes) != 0 || !next.More {
+			if len(*s.codes) != 0 || next != background.Now() {
 				break
 			}
 		}

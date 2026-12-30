@@ -264,7 +264,7 @@ func TestFrozenVirtualDoesNotSpinNearEraseDeadline(t *testing.T) {
 			task := ex.Register(eraseTaskName, background.Maintenance, func(ctx context.Context) (background.Next, error) {
 				steps.Add(1)
 				next, err := r.eraseStep(ctx)
-				if err == nil && !next.More {
+				if err == nil && next != background.Now() {
 					passes.Add(1)
 				}
 				return next, err

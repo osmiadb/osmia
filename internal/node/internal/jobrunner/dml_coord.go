@@ -141,14 +141,14 @@ func (r *Runner) runCrossTenantDMLTask(ctx context.Context, cfg *Config, w *shar
 		if errors.Is(err, context.Canceled) && ctx.Err() == nil {
 			w.advanceCrossDML(task)
 			w.clearCrossDMLJob(task.JobID)
-			return background.Next{More: true}, nil
+			return background.Now(), nil
 		}
 		if isLeaderLost(err) {
-			return background.Next{}, nil
+			return background.Idle(), nil
 		}
 		w.advanceCrossDML(task)
 		cfg.ReportChunkError(ctx, w.shardID, task.JobID, err)
-		return background.Next{After: retryInterval}, nil
+		return background.After(retryInterval), nil
 	}
 	switch out := outcome.(type) {
 	case queryprocessor.DMLChunkAdvanced:
@@ -162,38 +162,38 @@ func (r *Runner) runCrossTenantDMLTask(ctx context.Context, cfg *Config, w *shar
 		w.mu.Unlock()
 		r.WakeMeta()
 		if out.Done && !hasMore {
-			return background.Next{}, nil
+			return background.Idle(), nil
 		}
-		return background.Next{More: true}, nil
+		return background.Now(), nil
 	case queryprocessor.DMLChunkConflict:
 		w.mu.Lock()
 		w.lastCrossDML = taskCursor{tableID: task.TableID, jobID: task.JobID}
 		w.crossDMLChunkSizes[task.JobID] = max(1, maxRows/2)
 		w.mu.Unlock()
-		return background.Next{After: conflictBackoffInterval}, nil
+		return background.After(conflictBackoffInterval), nil
 	case queryprocessor.DMLChunkTooLarge:
 		w.mu.Lock()
 		w.lastCrossDML = taskCursor{tableID: task.TableID, jobID: task.JobID}
 		w.crossDMLChunkSizes[task.JobID] = max(1, maxRows/2)
 		w.mu.Unlock()
-		return background.Next{More: true}, nil
+		return background.Now(), nil
 	case queryprocessor.DMLChunkStopped, queryprocessor.DMLChunkFailed:
 		w.advanceCrossDML(task)
 		w.clearCrossDMLJob(task.JobID)
 		r.WakeMeta()
 		if !hasMore {
-			return background.Next{}, nil
+			return background.Idle(), nil
 		}
-		return background.Next{More: true}, nil
+		return background.Now(), nil
 	case queryprocessor.DMLChunkBackgroundPaused:
-		return background.Next{}, nil
+		return background.Idle(), nil
 	case queryprocessor.DMLChunkNotLeader:
 		if cfg.ShardLeading(w.shardID) {
-			return background.Next{After: retryInterval}, nil
+			return background.After(retryInterval), nil
 		}
-		return background.Next{}, nil
+		return background.Idle(), nil
 	default:
-		return background.Next{After: retryInterval}, nil
+		return background.After(retryInterval), nil
 	}
 }
 

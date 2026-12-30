@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/backup/objstore"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
@@ -559,7 +560,7 @@ func driveUntilIdle(t *testing.T, s *Shipper, maxSteps int) {
 		if err != nil {
 			t.Fatalf("Shipper.Step: %v", err)
 		}
-		if !next.More {
+		if next != background.Now() {
 			return
 		}
 	}

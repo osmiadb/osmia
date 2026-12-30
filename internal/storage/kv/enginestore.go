@@ -332,13 +332,13 @@ func (s *EngineStore) releaseActiveStep() {
 
 func (s *EngineStore) rewriteNext(at time.Time) background.Next {
 	if at.IsZero() || s.liveNow == nil {
-		return background.Next{}
+		return background.Idle()
 	}
 	rem := at.Sub(base.UptimeOrigin()) - max(0, s.liveNow())
 	if rem <= 0 {
-		return background.Next{More: true}
+		return background.Now()
 	}
-	return background.Next{After: rem}
+	return background.After(rem)
 }
 
 // step is the step of the task. It runs one step of the storage engine
@@ -350,7 +350,7 @@ func (s *EngineStore) step(context.Context) (background.Next, error) {
 	if err != nil {
 		s.stepSlot.leaveTask(s.taskWaiter)
 		s.turn.Leave()
-		return background.Next{}, err
+		return background.Idle(), err
 	}
 	switch {
 	case p.Frozen:
@@ -373,24 +373,27 @@ func (s *EngineStore) step(context.Context) (background.Next, error) {
 		var ok bool
 		lease, ok = s.stepSlot.claimTask(s.taskWaiter, stepPrioUrgent)
 		if !ok {
-			return background.Next{}, nil
+			return background.Idle(), nil
 		}
 	} else {
 		now := s.executor.Elapsed()
-		if rest := s.pace.remaining(now); rest > 0 {
+		if until, ok := s.pace.until(now).Get(); ok {
 			s.stepSlot.leaveTask(s.taskWaiter)
 			s.turn.Leave()
-			return background.Next{After: rest}, nil
+			return background.Until(until), nil
 		}
 		var ok bool
 		lease, ok = s.stepSlot.claimTask(s.taskWaiter, stepPrioNormal)
 		if !ok {
 			s.turn.Leave()
-			return background.Next{}, nil
+			return background.Idle(), nil
 		}
-		if ok, rest := s.turn.Claim(now); !ok {
+		if ok, waitUntil := s.turn.Claim(now); !ok {
 			lease.release()
-			return background.Next{After: rest}, nil
+			if until, has := waitUntil.Get(); has {
+				return background.Until(until), nil
+			}
+			return background.Idle(), nil
 		}
 		heldTurn = true
 	}
@@ -408,16 +411,16 @@ func (s *EngineStore) step(context.Context) (background.Next, error) {
 	}
 	switch {
 	case err != nil:
-		return background.Next{}, err
+		return background.Idle(), err
 	case r.NoRoom:
 		if s.flush.roomFreed(seen) {
-			return background.Next{More: true}, nil
+			return background.Now(), nil
 		}
-		return background.Next{After: s.fixed.RoomRetryInterval}, nil
+		return background.After(s.fixed.RoomRetryInterval), nil
 	case r.Ran():
 		s.ran(r, heldTurn)
 	}
-	return background.Next{More: true}, nil
+	return background.Now(), nil
 }
 
 // stepWasUrgent reports whether the step r runs with no pace: a flush, or a

@@ -217,14 +217,14 @@ func (p *Pass) end() { p.shard, p.done = 0, nil }
 
 func (p *Pass) failed(ctx context.Context, retry time.Duration, err error) (background.Next, error) {
 	if ctx.Err() != nil {
-		return background.Next{}, ctx.Err()
+		return background.Idle(), ctx.Err()
 	}
 	if _, ok := errors.AsType[*dberr.Error](err); !ok {
-		return background.Next{}, err
+		return background.Idle(), err
 	}
 	p.end()
 	p.again = true
-	return background.Next{After: retry}, nil
+	return background.After(retry), nil
 }
 
 func (p *Pass) close() error {

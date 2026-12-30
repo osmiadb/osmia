@@ -27,7 +27,7 @@
 //     due reasons (pending inFlight call {0,1} plus periodic time due {0,1});
 //     each step executes at most one fetch, consumes the reasons it saw,
 //     closes any pending inFlight.done at most once under m.mu, and returns
-//     Next.After set to RefreshInterval.
+//     Until set to nextRefreshAt.
 //   - HTTP responses are never redirected, must return 2xx, and are capped at
 //     MaxBodyBytes+1 bytes read without draining excess bytes or non-2xx
 //     bodies. Fetch failures never discard a previously cached KeySet and log
@@ -369,24 +369,24 @@ func (s *issuerState) step(stepCtx context.Context) (background.Next, error) {
 	cur, live := m.byID[s.id]
 	if m.closed || !live || cur != s {
 		m.mu.Unlock()
-		return background.Next{}, nil
+		return background.Idle(), nil
 	}
 	pendingDue := s.inFlight != nil
 	periodicDue := false
-	var wait time.Duration
-	if due, ok := s.nextRefreshAt.Get(); ok {
+	var due time.Duration
+	if d, ok := s.nextRefreshAt.Get(); ok {
 		now := m.ex.Elapsed()
-		if now >= due {
+		if now >= d {
 			periodicDue = true
 		} else {
-			wait = due - now
+			due = d
 		}
 	} else {
 		periodicDue = true
 	}
 	if !pendingDue && !periodicDue {
 		m.mu.Unlock()
-		return background.Next{After: wait}, nil
+		return background.Until(due), nil
 	}
 	epoch := s.urlEpoch
 	rawURL := s.url.String()
@@ -400,7 +400,7 @@ func (s *issuerState) step(stepCtx context.Context) (background.Next, error) {
 			closeInFlightLocked(s)
 		}
 		m.mu.Unlock()
-		return background.Next{}, nil
+		return background.Idle(), nil
 	}
 	if m.hooks.beforeFetchCommit != nil {
 		m.hooks.beforeFetchCommit(s.id, epoch)
@@ -410,11 +410,12 @@ func (s *issuerState) step(stepCtx context.Context) (background.Next, error) {
 	cur, live = m.byID[s.id]
 	if m.closed || !live || cur != s || s.urlEpoch != epoch {
 		m.mu.Unlock()
-		return background.Next{}, nil
+		return background.Idle(), nil
 	}
 	finishElapsed := m.ex.Elapsed()
+	nextRefresh := finishElapsed + RefreshInterval
 	s.lastAttemptAt = opt.Some(finishElapsed)
-	s.nextRefreshAt = opt.Some(finishElapsed + RefreshInterval)
+	s.nextRefreshAt = opt.Some(nextRefresh)
 
 	var logFail, logRecover bool
 	issuerName := s.name
@@ -445,7 +446,7 @@ func (s *issuerState) step(stepCtx context.Context) (background.Next, error) {
 			m.logger.Log(context.Background(), events.JwksFetchRecovered(name))
 		}
 	}
-	return background.Next{After: RefreshInterval}, nil
+	return background.Until(nextRefresh), nil
 }
 
 func (m *Manager) doFetch(stepCtx context.Context, rawURL string) (jose.KeySet, error) {

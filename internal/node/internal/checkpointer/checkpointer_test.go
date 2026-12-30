@@ -1200,9 +1200,8 @@ func TestTimerStepReturnsUntilDeadline(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, hasUntil := next.Until.Get()
-		if !hasUntil || got != due || next.After != 0 || next.More {
-			t.Fatalf("timerStep() = %+v, want Until=%s with After=0 and More=false", next, due)
+		if got := next; got != background.Until(due) {
+			t.Fatalf("timerStep() = %+v, want Until(%s)", got, due)
 		}
 		if _, err := v.Advance(period); err != nil {
 			t.Fatal(err)
@@ -1211,8 +1210,8 @@ func TestTimerStepReturnsUntilDeadline(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if next.More || next.After != 0 || next.Until.IsSome() {
-			t.Fatalf("timerStep() at due = %+v, want idle Next", next)
+		if next != background.Idle() {
+			t.Fatalf("timerStep() at due = %+v, want Idle()", next)
 		}
 		ex.RunUntilQuiet()
 		if got := made.Load(); got != 1 {

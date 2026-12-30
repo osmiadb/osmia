@@ -303,8 +303,8 @@ func TestAMarkThatComesDueDuringAPassKeepsTheTaskAwake(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.inPass || !next.More {
-		t.Fatalf("after a pass with a due mark Step returned %+v (inPass=%v), want More=true and inPass=false", next, r.inPass)
+	if r.inPass || next != background.Now() {
+		t.Fatalf("after a pass with a due mark Step returned %+v (inPass=%v), want Now() and inPass=false", next, r.inPass)
 	}
 }
 
@@ -724,8 +724,8 @@ func TestPassIntervalAndDueUseMonoClock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if next.After != PassInterval {
-		t.Fatalf("step after +100h wall jump returned %+v, want After=%s", next, PassInterval)
+	if next != background.After(PassInterval) {
+		t.Fatalf("step after +100h wall jump returned %+v, want After(%s)", next, PassInterval)
 	}
 	if r.due != wantDue {
 		t.Fatalf("r.due changed after wall jump: got %v, want %v", r.due, wantDue)

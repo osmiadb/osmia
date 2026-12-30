@@ -110,7 +110,7 @@ func (s *shardState) flushOneChunk(ctx context.Context, tid termID, fid flushID,
 	case buildTransitionDiskFullActive, buildTransitionSkipped:
 		return nextTick, nil
 	case buildTransitionDiskFullCleared:
-		return background.Next{More: true}, nil
+		return background.Now(), nil
 	}
 
 	reads, writes, muts := buildFlushCommitOps(plan)

@@ -321,7 +321,7 @@ func (p *Pool) CheckInvariants() error {
 
 func (p *Pool) step(context.Context) (background.Next, error) {
 	p.Trim()
-	return background.Next{After: p.trimSpan}, nil
+	return background.After(p.trimSpan), nil
 }
 
 func (p *Pool) addUsed(delta int64) {

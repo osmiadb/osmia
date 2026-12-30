@@ -102,7 +102,7 @@ func (s *tenantShardState) flushOneChunk(ctx context.Context, tid termID, fid fl
 		if werr := s.waitApplied(ctx, plan.waitPurgeLSN); werr != nil {
 			return nextTick, werr
 		}
-		return background.Next{More: true}, nil
+		return background.Now(), nil
 	}
 	if plan.overflowed && testport.Enabled {
 		testport.Scene(testport.TenantStatsOverflowOther)
@@ -117,7 +117,7 @@ func (s *tenantShardState) flushOneChunk(ctx context.Context, tid termID, fid fl
 	case buildTransitionDiskFullActive, buildTransitionSkipped:
 		return nextTick, nil
 	case buildTransitionDiskFullCleared:
-		return background.Next{More: true}, nil
+		return background.Now(), nil
 	}
 
 	reads, writes, muts := buildTenantFlushCommitOps(plan)

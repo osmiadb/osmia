@@ -33,7 +33,7 @@
 // which also orders the writes of the waker before the next step.
 //
 // Task.ScheduleAfter does not wait. It arms an idle task to run after a
-// duration, measured as Next.After is. When the duration is not positive, the
+// duration, measured as After is. When the duration is not positive, the
 // task becomes able to run now, as Wake does. Unlike Wake, ScheduleAfter does
 // nothing when the task is not idle.
 //
@@ -56,17 +56,17 @@
 //
 // # Durations
 //
-// A task can only wait for a duration (Next.After) that passes after the
-// step, or until Elapsed reaches a reading (Next.Until). The executor
-// measures both as Elapsed does: on Clock.MonoNow in the stepped mode, so that
-// a test moves through them with the monotonic reading of the clock; and in
-// the free mode on OS monotonic time plus advances of test clocks (testport
-// os_clock advances and clock.Virtual advances), never on the wall clock or a
-// frozen Virtual, so that a clock that goes back, stops, or freezes neither
-// delays them nor holds them. Next.Until avoids shifting a deadline when time
-// advances between a step reading Elapsed and the step returning. While a
-// clock.Virtual is frozen, the executor applies the 10ms floor described below
-// to repeated waits at the same monotonic reading.
+// A task can only wait for a duration (After) that passes after the step, or
+// until Elapsed reaches a reading (Until). The executor measures both as
+// Elapsed does: on Clock.MonoNow in the stepped mode, so that a test moves
+// through them with the monotonic reading of the clock; and in the free mode
+// on OS monotonic time plus advances of test clocks (testport os_clock
+// advances and clock.Virtual advances), never on the wall clock or a frozen
+// Virtual, so that a clock that goes back, stops, or freezes neither delays
+// them nor holds them. Until avoids shifting a deadline when time advances
+// between a step reading Elapsed and the step returning. While a clock.Virtual
+// is frozen, the executor applies the 10ms floor described below to repeated
+// waits at the same monotonic reading.
 //
 // In the free mode, the goroutine of the timer waits on one timer from
 // clock.NewElapsedTimer, for the earliest end of the durations of the tasks
@@ -74,13 +74,13 @@
 // elapsed reading again, and runs each task whose duration passed. A move of
 // the operating system clock by a test of the test-only build, or an advance
 // of a clock.Virtual, wakes the goroutine of the timer so it reads again at
-// once. On a running clock, Next.After has no backoff floor. While a
-// clock.Virtual is frozen, a repeated Next.After wait at the same monotonic
-// reading as the task's previous Next.After wait floors only the elapsed
-// timer wait at 10ms. This floor keeps the unfloored elapsed end exact and
-// prevents a spin near a monotonic deadline. The remembered reading survives
-// Next.More steps and clears when the reading changes, the task wakes, or the
-// task becomes idle. When Advance changes the clock's monotonic reading, the
+// once. On a running clock, After and Until waits have no backoff floor. While
+// a clock.Virtual is frozen, a repeated After or Until wait at the same
+// monotonic reading as the task's previous After or Until wait floors only the
+// elapsed timer wait at 10ms. This floor keeps the unfloored elapsed end exact
+// and prevents a spin near a monotonic deadline. The remembered reading
+// survives Now and already-elapsed Until steps and clears when the reading
+// changes, the task wakes, or the task becomes idle. When Advance changes the clock's monotonic reading, the
 // executor releases the floor at once on all elapsing tasks, including those
 // of a paused class, restores the unfloored elapsed end, and fires any
 // unpaused task whose end already passed. In the stepped mode, the executor
@@ -272,10 +272,10 @@ func New(o Options) *Executor {
 }
 
 // Elapsed returns the time that passed since New, as the executor measures
-// Next.After and Next.Until: on Clock.MonoNow in the stepped mode, and in the
-// free mode on OS monotonic time plus advances of test clocks. A step that
-// waits for a deadline computed from Elapsed returns that reading as
-// Next.Until so advances before the step returns do not push the wait later.
+// After and Until: on Clock.MonoNow in the stepped mode, and in the free mode
+// on OS monotonic time plus advances of test clocks. A step that waits for a
+// deadline computed from Elapsed returns that reading with Until so advances
+// before the step returns do not push the wait later.
 func (e *Executor) Elapsed() time.Duration {
 	if e.stepped {
 		return e.clock.MonoNow().Sub(e.startedMono)
@@ -459,8 +459,8 @@ func (e *Executor) fireDueLocked() {
 }
 
 // releaseBackoffLocked restores exactEnd on any backed-off task in e.elapsing
-// whose clock.Virtual monotonic reading has changed since its previous
-// Next.After wait. It reports whether any task was restored. The caller holds
+// whose clock.Virtual monotonic reading has changed since its previous After
+// or Until wait. It reports whether any task was restored. The caller holds
 // mu.
 func (e *Executor) releaseBackoffLocked() bool {
 	v, ok := e.clock.(*clock.Virtual)

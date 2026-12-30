@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/engine"
 )
 
@@ -46,12 +47,12 @@ func TestFlushSchedulerNoRoomAndCatchUp(t *testing.T) {
 		t.Fatal("markNoRoom reported retryNow without any View.Close")
 	}
 	next, wakeStage := f.retryAction(12 * time.Second)
-	if wakeStage || next.After != 3*time.Second {
-		t.Fatalf("retryAction at 12s = (%+v, %t), want (After:3s, false)", next, wakeStage)
+	if wakeStage || next != background.Until(15*time.Second) {
+		t.Fatalf("retryAction at 12s = (%+v, %t), want (Until(15s), false)", next, wakeStage)
 	}
 	next, wakeStage = f.retryAction(15 * time.Second)
-	if !wakeStage || next.After != 0 {
-		t.Fatalf("retryAction at 15s = (%+v, %t), want (zero, true)", next, wakeStage)
+	if !wakeStage || next != background.Idle() {
+		t.Fatalf("retryAction at 15s = (%+v, %t), want (Idle, true)", next, wakeStage)
 	}
 	wt, ws := f.viewClosed()
 	if !wt || !ws {
@@ -68,8 +69,8 @@ func TestFlushSchedulerNoRoomAndCatchUp(t *testing.T) {
 	}
 	f.clearNoRoom()
 	next, wakeStage = f.retryAction(20 * time.Second)
-	if wakeStage || next.After != 0 {
-		t.Fatalf("retryAction after clearNoRoom = (%+v, %t), want (zero, false)", next, wakeStage)
+	if wakeStage || next != background.Idle() {
+		t.Fatalf("retryAction after clearNoRoom = (%+v, %t), want (Idle, false)", next, wakeStage)
 	}
 }
 
@@ -79,11 +80,11 @@ func TestUrgentPaceAndStoreMetrics(t *testing.T) {
 
 	// Urgent step sets store-local pace deadline without charging poolPacer.
 	up.record(time.Second, engine.Result{Kind: engine.StepFlush, Written: 2000}, false)
-	if got := up.remaining(time.Second + 500*time.Millisecond); got != 1500*time.Millisecond {
-		t.Fatalf("remaining after urgent flush = %s, want 1.5s", got)
+	if got, ok := up.until(time.Second + 500*time.Millisecond).Get(); !ok || got != 3*time.Second {
+		t.Fatalf("until after urgent flush = (%s, %t), want (3s, true)", got, ok)
 	}
-	if got := up.remaining(time.Second + 3*time.Second); got != 0 {
-		t.Fatalf("remaining after deadline = %s, want 0", got)
+	if got := up.until(time.Second + 3*time.Second); got.IsSome() {
+		t.Fatalf("until after deadline = %+v, want None", got)
 	}
 	poolPacer.mu.Lock()
 	paced := poolPacer.paced

@@ -420,16 +420,16 @@ func (c *Checkpointer) timerStep(context.Context) (background.Next, error) {
 	alreadyDue := c.timeDue
 	c.dueMu.Unlock()
 	if alreadyDue || !hasDue {
-		return background.Next{}, nil
+		return background.Idle(), nil
 	}
 	if now := c.executor.Elapsed(); now < due {
-		return background.Next{Until: opt.Some(due)}, nil
+		return background.Until(due), nil
 	}
 	c.dueMu.Lock()
 	due, hasDue = c.dueAt.Get()
 	if !hasDue || c.timeDue {
 		c.dueMu.Unlock()
-		return background.Next{}, nil
+		return background.Idle(), nil
 	}
 	now := c.executor.Elapsed()
 	if now >= due {
@@ -437,10 +437,10 @@ func (c *Checkpointer) timerStep(context.Context) (background.Next, error) {
 		c.ensureActiveLocked()
 		c.dueMu.Unlock()
 		c.wakeStage()
-		return background.Next{}, nil
+		return background.Idle(), nil
 	}
 	c.dueMu.Unlock()
-	return background.Next{Until: opt.Some(due)}, nil
+	return background.Until(due), nil
 }
 
 func (c *Checkpointer) loop(ctx context.Context) error {

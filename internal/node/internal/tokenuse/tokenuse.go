@@ -256,20 +256,17 @@ func (t *Tracker) Close() error {
 }
 
 func (t *Tracker) flushStep(context.Context) (background.Next, error) {
-	nextWait, err := t.flush(true)
+	nextDue, err := t.flush(true)
 	if t.afterFlushUnlock != nil {
 		t.afterFlushUnlock()
 	}
 	if err != nil {
-		return background.Next{}, err
+		return background.Idle(), err
 	}
-	if wait, ok := nextWait.Get(); ok {
-		if wait <= 0 {
-			return background.Next{More: true}, nil
-		}
-		return background.Next{After: wait}, nil
+	if due, ok := nextDue.Get(); ok {
+		return background.Until(due), nil
 	}
-	return background.Next{}, nil
+	return background.Idle(), nil
 }
 
 // Flush atomically writes dirty entries to <dir>/token-usage immediately.
@@ -307,7 +304,7 @@ func (t *Tracker) flush(respectInterval bool) (opt.Val[time.Duration], error) {
 		}
 		if now < due {
 			t.mu.Unlock()
-			return opt.Some(due - now), nil
+			return opt.Some(due), nil
 		}
 	}
 	catVer := t.catalogVersion
@@ -322,7 +319,7 @@ func (t *Tracker) flush(respectInterval bool) (opt.Val[time.Duration], error) {
 	}
 	t.mu.Lock()
 	ex := t.ex
-	var nextWait opt.Val[time.Duration]
+	var nextDue opt.Val[time.Duration]
 	if ex != nil {
 		now, ok := nowOpt.Get()
 		if !ok {
@@ -331,13 +328,13 @@ func (t *Tracker) flush(respectInterval bool) (opt.Val[time.Duration], error) {
 		due := now + FlushInterval
 		t.nextFlush = opt.Some(due)
 		if t.dirty {
-			nextWait = opt.Some(due - ex.Elapsed())
+			nextDue = opt.Some(due)
 		}
 	} else {
 		t.nextFlush = opt.None[time.Duration]()
 	}
 	t.mu.Unlock()
-	return nextWait, nil
+	return nextDue, nil
 }
 
 func sortedEntriesLocked(m map[ids.ObjectID]ids.EpochMicros) []Entry {

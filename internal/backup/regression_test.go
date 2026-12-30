@@ -698,7 +698,7 @@ func TestDamagedOrMissingManifestDoesNotBlockNewBases(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if !n.More {
+					if n != background.Now() {
 						break
 					}
 				}
@@ -1407,7 +1407,7 @@ func TestStepDoesNotStopOnSlowUnrestorableRestart(t *testing.T) {
 					if err != nil {
 						return next, err
 					}
-					if !next.More && next.After <= 0 {
+					if next == background.Idle() {
 						t.Errorf("Step returned Next=%+v while shipper is open", next)
 					}
 					if wasRange && rangeOpSeen.Load() && !sawRangeStep {
@@ -1415,8 +1415,8 @@ func TestStepDoesNotStopOnSlowUnrestorableRestart(t *testing.T) {
 							t.Errorf("expected slow range read to cross nextWAL")
 						}
 						sawRangeStep = true
-						if !next.More {
-							t.Errorf("range read step crossed nextWAL yet returned Next=%+v, want More=true", next)
+						if next != background.Now() {
+							t.Errorf("range read step crossed nextWAL yet returned Next=%+v, want Now()", next)
 						}
 						if !appended {
 							appended = true
@@ -1538,8 +1538,8 @@ func TestStepReturnsMoreWhenClockCrossesNextWAL(t *testing.T) {
 				if err != nil {
 					t.Fatalf("Step: %v", err)
 				}
-				if !next.More {
-					t.Fatalf("Step returned Next=%+v when nextWAL became due between clock reads, want More=true", next)
+				if next != background.Now() {
+					t.Fatalf("Step returned Next=%+v when nextWAL became due between clock reads, want Now()", next)
 				}
 				if tc.failRange && !s.failingSubsys[subsysRange] {
 					t.Fatal("range_failure_return did not hit subsysRange failure branch")

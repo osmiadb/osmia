@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
@@ -88,16 +89,22 @@ func newTurnTaker(t *testing.T, ex *background.Executor, pool *kv.Pool, name str
 }
 
 func (tt *turnTaker) step(context.Context) (background.Next, error) {
-	ok, rest := tt.turn.Claim(tt.ex.Elapsed())
+	ok, waitUntil := tt.turn.Claim(tt.ex.Elapsed())
 	if !ok {
-		return background.Next{After: rest}, nil
+		if until, has := waitUntil.Get(); has {
+			return background.Until(until), nil
+		}
+		return background.Idle(), nil
 	}
 	tt.turns.Add(1)
 	if tt.taken != nil {
 		tt.taken()
 	}
 	tt.turn.Done(tt.ex.Elapsed(), tt.bytes)
-	return background.Next{More: tt.again}, nil
+	if tt.again {
+		return background.Now(), nil
+	}
+	return background.Idle(), nil
 }
 
 // owe takes a turn of the Pool at once, and ends it with a step of bytes, on
@@ -105,8 +112,8 @@ func (tt *turnTaker) step(context.Context) (background.Next, error) {
 func owe(t *testing.T, pool *kv.Pool, ex *background.Executor, bytes uint64) {
 	t.Helper()
 	turn := pool.Turn(func() {})
-	if ok, rest := turn.Claim(ex.Elapsed()); !ok {
-		t.Fatalf("Claim on an idle Pool = false, %s, want the turn", rest)
+	if ok, waitUntil := turn.Claim(ex.Elapsed()); !ok {
+		t.Fatalf("Claim on an idle Pool = false, %+v, want the turn", waitUntil)
 	}
 	turn.Done(ex.Elapsed(), bytes)
 }
@@ -180,18 +187,18 @@ func TestTheNextPlaceWaitsForThePaceAfterTheFirstLeaves(t *testing.T) {
 	hold.Done(0, 1<<20)
 	var woken atomic.Int64
 	first, second := pool.Turn(func() {}), pool.Turn(func() { woken.Add(1) })
-	if ok, rest := first.Claim(0); ok || rest != time.Second {
-		t.Fatalf("the first place got %t, %s, want the rest of the pace of a second", ok, rest)
+	if ok, waitUntil := first.Claim(0); ok || waitUntil != opt.Some(time.Second) {
+		t.Fatalf("the first place got %t, %+v, want the pace deadline at 1s", ok, waitUntil)
 	}
-	if ok, rest := second.Claim(0); ok || rest != 0 {
-		t.Fatalf("the second place got %t, %s, want a wait for a wake", ok, rest)
+	if ok, waitUntil := second.Claim(0); ok || waitUntil.IsSome() {
+		t.Fatalf("the second place got %t, %+v, want a wait for a wake", ok, waitUntil)
 	}
 	first.Leave()
 	if woken.Load() != 1 {
 		t.Fatalf("the second place woke %d times when the first left, want once", woken.Load())
 	}
-	if ok, rest := second.Claim(400 * time.Millisecond); ok || rest != 600*time.Millisecond {
-		t.Fatalf("the second place got %t, %s at 400 ms, want the rest of the pace, 600 ms", ok, rest)
+	if ok, waitUntil := second.Claim(400 * time.Millisecond); ok || waitUntil != opt.Some(time.Second) {
+		t.Fatalf("the second place got %t, %+v at 400 ms, want the pace deadline at 1s", ok, waitUntil)
 	}
 	if ok, _ := second.Claim(time.Second); !ok {
 		t.Fatal("the second place got no turn when the pace ended")
@@ -211,15 +218,15 @@ func TestAPaceThatAStepAddsDuringAnotherStartsAfterIt(t *testing.T) {
 	}
 	turn.Done(0, 1<<20)
 	kv.ChargePool(pool, 500*time.Millisecond, 1<<20)
-	if ok, rest := turn.Claim(500 * time.Millisecond); ok || rest != 1500*time.Millisecond {
-		t.Fatalf("Claim at 500 ms = %t, %s, want the rest of two paces of a second, 1.5 s", ok, rest)
+	if ok, waitUntil := turn.Claim(500 * time.Millisecond); ok || waitUntil != opt.Some(2*time.Second) {
+		t.Fatalf("Claim at 500 ms = %t, %+v, want the end of two paces of a second at 2s", ok, waitUntil)
 	}
 	if ok, _ := turn.Claim(2 * time.Second); !ok {
 		t.Fatal("Claim at the end of the two paces gave no turn")
 	}
 	turn.Done(5*time.Second, 1<<20)
-	if ok, rest := turn.Claim(5 * time.Second); ok || rest != time.Second {
-		t.Fatalf("Claim after a step at 5 s = %t, %s, want the pace of that step, a second", ok, rest)
+	if ok, waitUntil := turn.Claim(5 * time.Second); ok || waitUntil != opt.Some(6*time.Second) {
+		t.Fatalf("Claim after a step at 5 s = %t, %+v, want the pace deadline at 6s", ok, waitUntil)
 	}
 	turn.Leave()
 }
@@ -420,8 +427,8 @@ func TestAWakeAfterWhichTheStepStaysKeepsItsPlace(t *testing.T) {
 	first, second := pool.Turn(func() {}), pool.Turn(func() {})
 	first.Claim(0)
 	second.Claim(0)
-	if ok, rest := first.Claim(500 * time.Millisecond); ok || rest != 500*time.Millisecond {
-		t.Fatalf("the first place claimed again during the pace, and got %t, %s, want the rest of the pace", ok, rest)
+	if ok, waitUntil := first.Claim(500 * time.Millisecond); ok || waitUntil != opt.Some(time.Second) {
+		t.Fatalf("the first place claimed again during the pace, and got %t, %+v, want the pace deadline at 1s", ok, waitUntil)
 	}
 	if ok, _ := second.Claim(time.Second); ok {
 		t.Fatal("when the pace ended, the second place got the turn before the first")

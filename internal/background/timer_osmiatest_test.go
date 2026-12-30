@@ -20,9 +20,9 @@ func TestAfterRunsAtOnceOnOSClockAdvance(t *testing.T) {
 		ex := background.New(background.Options{Clock: clock.Real{}})
 		p := &probe{next: func(run int64) (background.Next, error) {
 			if run == 1 {
-				return background.Next{After: time.Hour}, nil
+				return background.After(time.Hour), nil
 			}
-			return background.Next{}, nil
+			return background.Idle(), nil
 		}}
 		task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
 		task.Wake()
@@ -71,9 +71,9 @@ func TestRunUntilQuietIgnoresOSClockSetForAfter(t *testing.T) {
 				ex := background.New(background.Options{Clock: tc.clock()})
 				p := &probe{next: func(run int64) (background.Next, error) {
 					if run == 1 {
-						return background.Next{After: time.Hour}, nil
+						return background.After(time.Hour), nil
 					}
-					return background.Next{}, nil
+					return background.Idle(), nil
 				}}
 				task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
 				task.Wake()

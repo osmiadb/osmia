@@ -19,24 +19,24 @@ import (
 func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 	cfg := r.cfg.Load()
 	if cfg == nil || !cfg.MetaLeading() {
-		return background.Next{}, nil
+		return background.Idle(), nil
 	}
 	paused, err := cfg.IsBackgroundPaused(ctx)
 	if err != nil {
 		if isLeaderLost(err) {
-			return background.Next{}, nil
+			return background.Idle(), nil
 		}
-		return background.Next{After: retryInterval}, nil
+		return background.After(retryInterval), nil
 	}
 	if paused && (!testport.Enabled || !testport.Defect(testport.DefectJobRunsWhileBackgroundPaused)) {
-		return background.Next{}, nil
+		return background.Idle(), nil
 	}
 	jobs, err := cfg.ListActiveMetaDDLJobs(ctx)
 	if err != nil {
 		if isLeaderLost(err) {
-			return background.Next{}, nil
+			return background.Idle(), nil
 		}
-		return background.Next{After: retryInterval}, nil
+		return background.After(retryInterval), nil
 	}
 	var anyDiskFull, anyActive, anyRetry bool
 	for _, job := range jobs {
@@ -49,7 +49,7 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 			res, ferr := cfg.FailDDLJob(ctx, rec.ID, job.Spec.TableID, reasons.ObjectNotFound, "target table no longer exists")
 			if ferr != nil {
 				if isLeaderLost(ferr) {
-					return background.Next{}, nil
+					return background.Idle(), nil
 				}
 				anyRetry = true
 				continue
@@ -58,7 +58,7 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 			if res.CatalogVersion > 0 {
 				if serr := cfg.SyncAllTo(ctx, res.CatalogVersion); serr != nil {
 					if isLeaderLost(serr) {
-						return background.Next{}, nil
+						return background.Idle(), nil
 					}
 					anyRetry = true
 					continue
@@ -79,7 +79,7 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 			}
 			if err := cfg.SyncAllTo(ctx, job.MetaCatalogVersion); err != nil {
 				if isLeaderLost(err) {
-					return background.Next{}, nil
+					return background.Idle(), nil
 				}
 				anyRetry = true
 				continue
@@ -87,7 +87,7 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 			res, err := cfg.PromoteDDLJob(ctx, rec.ID, job.Spec.TableID, catalog.StageDeleteOnly)
 			if err != nil {
 				if isLeaderLost(err) {
-					return background.Next{}, nil
+					return background.Idle(), nil
 				}
 				anyRetry = true
 				continue
@@ -98,7 +98,7 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 			if res.CatalogVersion > 0 {
 				if err := cfg.SyncAllTo(ctx, res.CatalogVersion); err != nil {
 					if isLeaderLost(err) {
-						return background.Next{}, nil
+						return background.Idle(), nil
 					}
 					anyRetry = true
 					continue
@@ -111,7 +111,7 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 		case catalog.StageWriteOnly:
 			if err := cfg.SyncAllTo(ctx, job.MetaCatalogVersion); err != nil {
 				if isLeaderLost(err) {
-					return background.Next{}, nil
+					return background.Idle(), nil
 				}
 				anyRetry = true
 				continue
@@ -123,7 +123,7 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 				prog, found, perr := cfg.ReadShardProgress(ctx, sid, job.TenantTypeID, rec.ID)
 				if perr != nil {
 					if isLeaderLost(perr) {
-						return background.Next{}, nil
+						return background.Idle(), nil
 					}
 					allDone = false
 					anyRetry = true
@@ -148,7 +148,7 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 				if totalProcessed > rec.ProcessedRows && !cfg.IsDiskFull() {
 					if uerr := cfg.UpdateJobProgress(ctx, rec.ID, totalProcessed); uerr != nil {
 						if isLeaderLost(uerr) {
-							return background.Next{}, nil
+							return background.Idle(), nil
 						}
 						anyRetry = true
 					}
@@ -166,7 +166,7 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 			res, err := cfg.FinalizeDDLJob(ctx, rec.ID, job.Spec.TableID, totalProcessed)
 			if err != nil {
 				if isLeaderLost(err) {
-					return background.Next{}, nil
+					return background.Idle(), nil
 				}
 				anyRetry = true
 				continue
@@ -178,7 +178,7 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 			if res.CatalogVersion > 0 {
 				if err := cfg.SyncAllTo(ctx, logentry.LSN(res.CatalogVersion)); err != nil {
 					if isLeaderLost(err) {
-						return background.Next{}, nil
+						return background.Idle(), nil
 					}
 					anyRetry = true
 					continue
@@ -196,13 +196,13 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 	}
 	switch {
 	case anyRetry:
-		return background.Next{After: retryInterval}, nil
+		return background.After(retryInterval), nil
 	case anyActive:
-		return background.Next{After: metaPollInterval}, nil
+		return background.After(metaPollInterval), nil
 	case anyDiskFull:
-		return background.Next{After: diskFullWaitInterval}, nil
+		return background.After(diskFullWaitInterval), nil
 	default:
-		return background.Next{}, nil
+		return background.Idle(), nil
 	}
 }
 

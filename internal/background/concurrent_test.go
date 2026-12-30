@@ -11,7 +11,6 @@ import (
 
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
-	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // closed reports whether c is closed, without waiting.
@@ -45,11 +44,11 @@ func newBlocker() *blocker {
 
 func (b *blocker) step(context.Context) (background.Next, error) {
 	if closed(b.began) {
-		return background.Next{}, nil
+		return background.Idle(), nil
 	}
 	close(b.began)
 	<-b.release
-	return background.Next{}, b.err
+	return background.Idle(), b.err
 }
 
 func TestFreeModeRunsAWokenTaskOnItsOwn(t *testing.T) {
@@ -123,7 +122,7 @@ func TestCloseWaitsForTheStepAndReturnsItsError(t *testing.T) {
 				step := func(ctx context.Context) (background.Next, error) {
 					close(began)
 					<-ctx.Done()
-					return background.Next{More: true}, canceled
+					return background.Now(), canceled
 				}
 				task := ex.Register("blocker", background.Maintenance, step, noFailure(t))
 				task.Wake()
@@ -203,7 +202,7 @@ func TestFailureFunctionEndsBeforeQuiet(t *testing.T) {
 					}
 				}
 				task = ex.Register("probe", background.Maintenance, func(context.Context) (background.Next, error) {
-					return background.Next{}, broken
+					return background.Idle(), broken
 				}, failed)
 				task.Wake()
 				quiet := make(chan struct{})
@@ -502,9 +501,9 @@ func TestAfterRunsOnElapsedTimeWhenTheClockGoesBackAndStops(t *testing.T) {
 		ex := background.New(background.Options{Clock: c})
 		p := &probe{next: func(run int64) (background.Next, error) {
 			if run == 1 {
-				return background.Next{After: time.Second}, nil
+				return background.After(time.Second), nil
 			}
-			return background.Next{}, nil
+			return background.Idle(), nil
 		}}
 		task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
 		task.Wake()
@@ -550,11 +549,11 @@ func TestRunUntilQuietRunsADurationAtOnceAfterVirtualAdvance(t *testing.T) {
 		defer releaseOnce()
 		p := &probe{next: func(run int64) (background.Next, error) {
 			if run == 1 {
-				return background.Next{After: time.Minute}, nil
+				return background.After(time.Minute), nil
 			}
 			close(began)
 			<-release
-			return background.Next{}, nil
+			return background.Idle(), nil
 		}}
 		task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
 		task.Wake()
@@ -608,9 +607,9 @@ func TestAfterRunsAtOnceOnVirtualAdvance(t *testing.T) {
 				ex := background.New(background.Options{Clock: v})
 				p := &probe{next: func(run int64) (background.Next, error) {
 					if run == 1 {
-						return background.Next{After: time.Hour}, nil
+						return background.After(time.Hour), nil
 					}
-					return background.Next{}, nil
+					return background.Idle(), nil
 				}}
 				task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
 				task.Wake()
@@ -646,9 +645,9 @@ func TestAfterKeepsRunningWhileVirtualIsFrozen(t *testing.T) {
 		ex := background.New(background.Options{Clock: v})
 		p := &probe{next: func(run int64) (background.Next, error) {
 			if run == 1 {
-				return background.Next{After: 10 * time.Millisecond}, nil
+				return background.After(10 * time.Millisecond), nil
 			}
-			return background.Next{}, nil
+			return background.Idle(), nil
 		}}
 		task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
 		task.Wake()
@@ -683,9 +682,9 @@ func TestADurationThatPassedDuringAPauseRunsAtResume(t *testing.T) {
 		ex := background.New(background.Options{Clock: frozen()})
 		p := &probe{next: func(run int64) (background.Next, error) {
 			if run == 1 {
-				return background.Next{After: time.Second}, nil
+				return background.After(time.Second), nil
 			}
-			return background.Next{}, nil
+			return background.Idle(), nil
 		}}
 		task := ex.Register("probe", background.Autonomous, p.step, noFailure(t))
 		task.Wake()
@@ -724,9 +723,9 @@ func TestTheTimerEndsWhenNoTaskWaitsForATime(t *testing.T) {
 				ex := background.New(background.Options{Clock: v})
 				p := &probe{next: func(run int64) (background.Next, error) {
 					if run == 1 {
-						return background.Next{After: time.Hour}, nil
+						return background.After(time.Hour), nil
 					}
-					return background.Next{}, nil
+					return background.Idle(), nil
 				}}
 				task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
 				task.Wake()
@@ -767,10 +766,10 @@ func TestNextUntilDoesNotDriftAcrossConcurrentAdvance(t *testing.T) {
 							close(entered)
 							<-release
 						})
-						return background.Next{Until: opt.Some(due)}, nil
+						return background.Until(due), nil
 					}
 					done.Store(true)
-					return background.Next{}, nil
+					return background.Idle(), nil
 				}, noFailure(t))
 				task.Wake()
 				<-entered
@@ -786,6 +785,9 @@ func TestNextUntilDoesNotDriftAcrossConcurrentAdvance(t *testing.T) {
 				} else {
 					if done.Load() || steps.Load() != 1 {
 						t.Fatalf("after partial advance: done=%t steps=%d, want false and 1", done.Load(), steps.Load())
+					}
+					if _, next := ex.Quiet(); next.Sub(v.WallNow().Time()) != tc.wantRem {
+						t.Fatalf("Quiet() deadline in %s, want %s", next.Sub(v.WallNow().Time()), tc.wantRem)
 					}
 					if _, err := v.Advance(tc.wantRem - time.Nanosecond); err != nil {
 						t.Fatal(err)
@@ -811,8 +813,8 @@ func TestNextUntilDoesNotDriftAcrossConcurrentAdvance(t *testing.T) {
 	}
 }
 
-// TestNextUntilInBothModes checks waiting until a future reading, running
-// immediately on opt.Some(0) at elapsed 0, and ignoring Until when More is true.
+// TestNextUntilInBothModes checks waiting until a future reading and running
+// immediately on Until(0) and negative Until at elapsed 0.
 func TestNextUntilInBothModes(t *testing.T) {
 	inBoth(t, func(t *testing.T, ex *background.Executor, v *clock.Virtual) {
 		const d = 10 * time.Second
@@ -821,13 +823,13 @@ func TestNextUntilInBothModes(t *testing.T) {
 		task := ex.Register("probe", background.Maintenance, func(context.Context) (background.Next, error) {
 			switch runs.Add(1) {
 			case 1:
-				return background.Next{More: true, Until: opt.Some(due + time.Hour)}, nil
+				return background.Until(-time.Second), nil
 			case 2:
-				return background.Next{Until: opt.Some(time.Duration(0))}, nil
+				return background.Until(0), nil
 			case 3:
-				return background.Next{Until: opt.Some(due)}, nil
+				return background.Until(due), nil
 			default:
-				return background.Next{}, nil
+				return background.Idle(), nil
 			}
 		}, noFailure(t))
 		task.Wake()
@@ -844,29 +846,55 @@ func TestNextUntilInBothModes(t *testing.T) {
 	})
 }
 
-// TestNextUntilRejectsPositiveAfter checks that returning both a positive After
-// and a present Until panics when More is false.
-func TestNextUntilRejectsPositiveAfter(t *testing.T) {
+// TestPastUntilPreservesFrozenVirtualBackoff verifies that an already-elapsed
+// Until step preserves waitMono so subsequent short waits still apply the
+// frozen-Virtual backoff floor instead of spinning.
+func TestPastUntilPreservesFrozenVirtualBackoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		ex := background.New(background.Options{Clock: frozen(), Stepped: true})
+		v := frozen()
+		ex := background.New(background.Options{Clock: v})
+		var steps atomic.Int64
+		var done atomic.Bool
+		due := v.MonoNow().Add(time.Microsecond)
 		task := ex.Register("probe", background.Maintenance, func(context.Context) (background.Next, error) {
-			return background.Next{After: time.Second, Until: opt.Some(time.Minute)}, nil
+			n := steps.Add(1)
+			if v.MonoNow().Before(due) {
+				if n%2 == 0 {
+					return background.Until(ex.Elapsed() - time.Nanosecond), nil
+				}
+				return background.Until(ex.Elapsed() + time.Microsecond), nil
+			}
+			done.Store(true)
+			return background.Idle(), nil
 		}, noFailure(t))
 		task.Wake()
-		var recovered any
-		func() {
-			defer func() { recovered = recover() }()
-			ex.Step()
-		}()
-		if recovered == nil {
-			t.Fatal("Step with both After and Until did not panic")
+		synctest.Wait()
+		sleep(t, 100*time.Millisecond)
+		if done.Load() {
+			t.Fatal("task ran past due while frozen 1us before deadline")
 		}
-		// Do not close task or executor after the precondition panic left the
-		// stepped call unwound while running.
+		if got := steps.Load(); got > 40 {
+			t.Fatalf("frozen alternating past-Until and 1us Until ran %d steps in 100ms, want <= 40", got)
+		}
+		begun := clock.Monotonic()
+		if _, err := v.Advance(time.Microsecond); err != nil {
+			t.Fatal(err)
+		}
+		ex.RunUntilQuiet()
+		if !done.Load() {
+			t.Fatal("task did not run after Advance(1us)")
+		}
+		if got := clock.Monotonic().Sub(begun); got != 0 {
+			t.Errorf("after Advance(1us), task ran after %s, want immediately", got)
+		}
+		closeTask(t, task)
+		if err := ex.Close(); err != nil {
+			t.Fatal(err)
+		}
 	})
 }
 
-// TestNextUntilFrozenVirtualBackoff verifies that repeated Next.Until waits
+// TestNextUntilFrozenVirtualBackoff verifies that repeated Until waits
 // at the same frozen monotonic reading apply the backoff floor and still wake
 // immediately once Advance reaches the deadline.
 func TestNextUntilFrozenVirtualBackoff(t *testing.T) {
@@ -879,10 +907,10 @@ func TestNextUntilFrozenVirtualBackoff(t *testing.T) {
 		task := ex.Register("probe", background.Maintenance, func(context.Context) (background.Next, error) {
 			steps.Add(1)
 			if rem := due.Sub(v.MonoNow()); rem > 0 {
-				return background.Next{Until: opt.Some(ex.Elapsed() + rem)}, nil
+				return background.Until(ex.Elapsed() + rem), nil
 			}
 			done.Store(true)
-			return background.Next{}, nil
+			return background.Idle(), nil
 		}, noFailure(t))
 		task.Wake()
 		synctest.Wait()

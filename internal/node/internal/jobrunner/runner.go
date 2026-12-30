@@ -3,7 +3,7 @@
 // and single-partition DML job chunks.
 //
 // Invariants:
-//   - Every pacing, backoff, and yield delay uses background.Next.After
+//   - Every pacing, backoff, and yield delay uses background.After
 //     (monotonic clock in free mode, executor clock in stepped mode), never
 //     wall-clock deadlines.
 //   - Each Data Shard runs at most one worker task at a time, alternating
@@ -46,7 +46,7 @@
 //     total encoded bytes across 0x06, 0x2a, 0x28, and 0x2b. Retention
 //     respects ControlState.BackgroundPaused silent quiescence and shard
 //     leadership, and continues deleting under DISK_FULL to reclaim space.
-//   - Retention uses monotonic time (background.Next.After) solely for loop
+//   - Retention uses monotonic time (background.After) solely for loop
 //     pacing and uses leader wall clock against FinishedAt for the 14-day age
 //     check.
 //   - AwaitStopBarrier coordinates with chunkTracker in three steps: cancel

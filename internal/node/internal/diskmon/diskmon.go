@@ -297,15 +297,17 @@ func (m *Monitor) Wake() {
 
 func (m *Monitor) step(context.Context) (background.Next, error) {
 	now := m.ex.Load().Elapsed()
-	if last, ok := m.lastRefresh.Get(); ok && now-last < WakeDebounce {
-		return background.Next{After: WakeDebounce - (now - last)}, nil
+	if last, ok := m.lastRefresh.Get(); ok {
+		if until := last + WakeDebounce; now < until {
+			return background.Until(until), nil
+		}
 	}
 	m.lastRefresh = opt.Some(now)
 	m.wakePending.Store(false)
 	if err := m.refresh(); err != nil {
-		return background.Next{}, err
+		return background.Idle(), err
 	}
-	return background.Next{After: RefreshInterval}, nil
+	return background.After(RefreshInterval), nil
 }
 
 // Refresh queries Statfs, recomputes disk_write_stop_bytes from lock-free

@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
@@ -244,7 +245,7 @@ func TestTrackerFlushWakePreventsLostSchedule(t *testing.T) {
 			ex.RunUntilQuiet()
 
 			// Force the mutation to run after flush unlocks mu (having observed
-			// stillDirty == false) and before flushStep returns background.Next{}.
+			// stillDirty == false) and before flushStep returns background.Idle().
 			fired := false
 			var mutatedAt time.Time
 			tr.afterFlushUnlock = func() {
@@ -646,4 +647,41 @@ func TestStartDuringPreStartFlushWaitsFlushInterval(t *testing.T) {
 	if flushes != 2 {
 		t.Fatalf("flushes at FlushInterval = %d, want 2", flushes)
 	}
+}
+
+func TestTrackerFlushDeadlineDoesNotDrift(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fsys := vfs.NewMem()
+		if err := fsys.Mkdir("/data"); err != nil {
+			t.Fatal(err)
+		}
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk})
+		tr, err := Open(fsys, "/data", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr.Start(ex, func(err error) { t.Error(err) })
+		tr.afterFlushUnlock = func() {
+			tr.afterFlushUnlock = nil
+			if _, err := clk.Advance(FlushInterval); err != nil {
+				t.Error(err)
+			}
+		}
+		tr.RecordTokenUse(10, clk.WallNow().Time().UTC().Truncate(time.Microsecond))
+		ex.RunUntilQuiet()
+		tr.mu.Lock()
+		dirty := tr.dirty
+		tr.mu.Unlock()
+		if dirty {
+			_, next := ex.Quiet()
+			t.Fatalf("flush did not run although its deadline passed; next wake in %s", next.Sub(clk.WallNow().Time()))
+		}
+		if err := tr.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := ex.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
 }

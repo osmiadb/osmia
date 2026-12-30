@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/storagefixed"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/storage/filepool"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
@@ -180,15 +181,15 @@ func (p *Pool) Turn(wake func()) *Turn { return &Turn{p: p.pacer, wake: wake} }
 // of the time that passes. It gives the turn, takes the place out of the
 // queue, and returns true, when the place is the first of the queue, no
 // step holds the turn, and no pace runs. Otherwise it puts the place at the
-// end of the queue, unless it is in it, and returns the time to wait: the
-// rest of the pace when the place is the first and no step holds the turn,
-// and 0 when the place waits for a call of wake. A place that waits keeps
-// its place when it claims again. With no background speed, Claim always
-// gives the turn. The step that gets the turn ends it with Done.
-func (t *Turn) Claim(now time.Duration) (bool, time.Duration) {
+// end of the queue, unless it is in it, and returns the Executor.Elapsed
+// deadline at which the pace ends when the place is the first and no step
+// holds the turn, or None when the place waits for a call of wake. A place
+// that waits keeps its place when it claims again. With no background speed,
+// Claim always gives the turn. The step that gets the turn ends it with Done.
+func (t *Turn) Claim(now time.Duration) (bool, opt.Val[time.Duration]) {
 	p := t.p
 	if p.speed <= 0 {
-		return true, 0
+		return true, opt.None[time.Duration]()
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -197,15 +198,15 @@ func (t *Turn) Claim(now time.Duration) (bool, time.Duration) {
 		t.queued = true
 	}
 	if p.queue[0] != t || p.busy {
-		return false, 0
+		return false, opt.None[time.Duration]()
 	}
 	if p.paced && now < p.until {
-		return false, p.until - now
+		return false, opt.Some(p.until)
 	}
 	p.busy = true
 	p.queue = slices.Delete(p.queue, 0, 1)
 	t.queued = false
-	return true, 0
+	return true, opt.None[time.Duration]()
 }
 
 // Done ends the turn that Claim gave, at the reading now of the time that

@@ -98,7 +98,7 @@ func TestCloseJoinsTheErrorOfItsOwnExecutor(t *testing.T) {
 	}
 	ex := s.Executor()
 	left := ex.Register("left", background.Maintenance, func(context.Context) (background.Next, error) {
-		return background.Next{}, nil
+		return background.Idle(), nil
 	}, func(err error) { t.Errorf("the step of the left task failed: %v", err) })
 	writeKeys(t, s, 0, 10)
 	fsys.create.Store(true)

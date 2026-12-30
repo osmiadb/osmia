@@ -731,10 +731,10 @@ func (e *Engine) deliverStep(ctx context.Context, s *sender) (background.Next, e
 	dropped := false
 	if err != nil {
 		if ctx.Err() != nil {
-			return background.Next{}, ctx.Err()
+			return background.Idle(), ctx.Err()
 		}
 		if _, ok := errors.AsType[*dberr.Error](err); !ok {
-			return background.Next{}, fmt.Errorf("send the events of EMIT ASYNC INTO of shard %q: %w", s.shard.ID(), err)
+			return background.Idle(), fmt.Errorf("send the events of EMIT ASYNC INTO of shard %q: %w", s.shard.ID(), err)
 		}
 		cur.retryAll = true
 		s.mu.Lock()
@@ -745,11 +745,11 @@ func (e *Engine) deliverStep(ctx context.Context, s *sender) (background.Next, e
 		dropped = e.finishPass(s)
 	}
 	if !done {
-		return background.Next{More: true}, nil
+		return background.Now(), nil
 	}
 	cur.inPass = false
 	if cur.progress || dropped || s.wakes.Load() != cur.seen {
-		return background.Next{More: true}, nil
+		return background.Now(), nil
 	}
 	return e.nextTry(s), nil
 }
@@ -887,9 +887,9 @@ func (e *Engine) nextTry(s *sender) background.Next {
 		}
 	}
 	if at, ok := next.Get(); ok {
-		return background.Next{After: at - now}
+		return background.Until(at)
 	}
-	return background.Next{}
+	return background.Idle()
 }
 
 // deliverOn reads the next keys of the groups of s after the key at which the

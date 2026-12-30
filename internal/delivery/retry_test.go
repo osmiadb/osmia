@@ -2091,7 +2091,7 @@ func TestReadyDuringFailingTransientCommitRetriesOnceImmediately(t *testing.T) {
 		if got := calls.Load(); got != 2 {
 			t.Fatalf("commits immediately after Ready during failing commit = %d, want 2", got)
 		}
-		// In free mode, Next{After} uses the monotonic clock (virtualized by synctest).
+		// In free mode, After uses the monotonic clock (virtualized by synctest).
 		<-clock.NewTimer(clock.Real{}, deliveryRetryInterval-time.Millisecond).C()
 		synctest.Wait()
 		if got := calls.Load(); got != 2 {

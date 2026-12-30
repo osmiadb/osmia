@@ -69,26 +69,26 @@ func (e *Engine) upkeepStep(ctx context.Context) (background.Next, error) {
 	done, err := e.upkeepOn(ctx, s)
 	if err != nil {
 		if ctx.Err() != nil {
-			return background.Next{}, ctx.Err()
+			return background.Idle(), ctx.Err()
 		}
 		if _, ok := errors.AsType[*dberr.Error](err); !ok {
-			return background.Next{}, fmt.Errorf("retire the records of the events of EMIT ASYNC INTO of shard %q: %w", s.shard.ID(), err)
+			return background.Idle(), fmt.Errorf("retire the records of the events of EMIT ASYNC INTO of shard %q: %w", s.shard.ID(), err)
 		}
 		up.retry = true
 		done = true
 	}
 	if !done {
-		return background.Next{More: true}, nil
+		return background.Now(), nil
 	}
 	s.mu.Lock()
 	s.shared.retireCursor = nil
 	s.mu.Unlock()
 	if up.shard++; up.shard < len(e.order) {
-		return background.Next{More: true}, nil
+		return background.Now(), nil
 	}
 	up.inPass = false
 	if up.retired || e.upkeepWakes.Load() != up.seen {
-		return background.Next{More: true}, nil
+		return background.Now(), nil
 	}
 	now := e.clock.WallNow()
 	if up.retry {
@@ -98,18 +98,18 @@ func (e *Engine) upkeepStep(ctx context.Context) (background.Next, error) {
 				wait = rem
 			}
 		}
-		return background.Next{After: wait}, nil
+		return background.After(wait), nil
 	}
 	if up.due.IsZero() {
 		testport.Scene(sceneOutboxUpkeepQuiet)
-		return background.Next{}, nil
+		return background.Idle(), nil
 	}
 	rem := dateWait(now, clock.WallOf(up.due), maxDateWait)
 	if rem <= 0 {
-		return background.Next{More: true}, nil
+		return background.Now(), nil
 	}
 	testport.Scene(sceneOutboxUpkeepQuiet)
-	return background.Next{After: rem}, nil
+	return background.After(rem), nil
 }
 
 func dateWait(now, due clock.Wall, limit time.Duration) time.Duration {

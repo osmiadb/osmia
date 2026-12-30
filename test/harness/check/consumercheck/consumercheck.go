@@ -2848,11 +2848,15 @@ func (cc *Checker) CheckEnds(env Env) {
 // limits (limitProbe) that the server answered: each step that succeeds
 // succeeded, and each step that fails failed with its reason and with the
 // objectType and the objectName of its object in its metadata. A step that
-// the server answered as it says is a scene.
+// the server answered as it says is a scene. A SNAPSHOT_EXPIRED of a step
+// during which a snapshot can have expired says nothing of the limits.
 func (cc *Checker) checkProbes(env Env) {
 	for _, rc := range env.Consumes {
 		p := rc.Probe
 		if rc.Kind != history.ConsumeProbe || p == nil || p.Outcome == history.Unknown {
+			continue
+		}
+		if p.Reason == reasons.SnapshotExpired.Reason() && canProbeExpire(env, rc) {
 			continue
 		}
 		invariant := "EV-9"
@@ -2868,6 +2872,13 @@ func (cc *Checker) checkProbes(env Env) {
 			cc.scenes[p.Step]++
 		}
 	}
+}
+
+// canProbeExpire reports whether a snapshot can have expired during the step
+// of the probes of the record rc.
+func canProbeExpire(env Env, rc history.ConsumeRecord) bool {
+	sent, ok := rc.Probe.Invoked.Get()
+	return ok && env.CanSnapshotExpire != nil && env.CanSnapshotExpire(rc.Life, sent, rc.At)
 }
 
 func canonicalTargetName(name string) string {

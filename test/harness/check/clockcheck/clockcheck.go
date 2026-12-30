@@ -134,6 +134,16 @@ func CanSnapshotExpire(lives []workload.LifeClock, events []workload.EventTiming
 	return ok && maxAge >= MaxSnapshotAge
 }
 
+// CanSnapshotExpireRecorded is CanSnapshotExpire for a request of the life
+// life that the history does not hold: the history had sent events when the
+// request was sent, and recorded events when its answer was recorded.
+func CanSnapshotExpireRecorded(lives []workload.LifeClock, events []workload.EventTiming, life, sent, recorded int) bool {
+	// The last event before the send bounds its start, and the first event
+	// after the record bounds its end.
+	maxAge, ok := newClockModel(lives, events).maxElapsedBetween(life, sent-1, opt.Some(recorded))
+	return ok && maxAge >= MaxSnapshotAge
+}
+
 // Check runs all three clock rule families over in and returns the collected
 // violations (or appends them to in.Findings when non-nil).
 func Check(in Input) ([]history.Violation, error) {

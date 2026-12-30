@@ -718,21 +718,31 @@ func (m *clockModel) minElapsedMono(life, firstEv, lastEv int) (time.Duration, b
 // maxOpElapsedMono returns the largest monotonic duration that can have passed
 // during op within its life.
 func (m *clockModel) maxOpElapsedMono(op history.Op) (time.Duration, bool) {
-	if !m.enabled || op.Request == nil {
+	if op.Request == nil || op.Invoked < 0 {
 		return 0, false
 	}
-	life := op.Request.Life
-	if life < 0 || life >= len(m.lives) || op.Invoked < 0 {
+	last := opt.None[int]()
+	if op.Ended >= 0 {
+		last = opt.Some(op.Ended)
+	}
+	return m.maxElapsedBetween(op.Request.Life, op.Invoked, last)
+}
+
+// maxElapsedBetween returns the largest monotonic duration that can have passed
+// in life between the event first and the event last, or the end of the life
+// when last holds no value. A first of -1 is the start of the life.
+func (m *clockModel) maxElapsedBetween(life, first int, last opt.Val[int]) (time.Duration, bool) {
+	if !m.enabled || life < 0 || life >= len(m.lives) {
 		return 0, false
 	}
 	lm := m.lives[life]
-	kFirstLo := m.moveCountAtOrBefore(lm, op.Invoked, true)
-	mFirstLo := addDurSat(m.eventMono(op.Invoked, life, 0), lm.states[kFirstLo].monoAdvance)
+	kFirstLo := m.moveCountAtOrBefore(lm, first, true)
+	mFirstLo := addDurSat(m.eventMono(first, life, 0), lm.states[kFirstLo].monoAdvance)
 	var kLastHi int
 	var mLastHi time.Duration
-	if op.Ended >= 0 {
-		kLastHi = m.moveCountAtOrBefore(lm, op.Ended, false)
-		mLastHi = addDurSat(m.eventMono(op.Ended, life, lm.monoElapsed), lm.states[kLastHi].monoAdvance)
+	if ev, ok := last.Get(); ok {
+		kLastHi = m.moveCountAtOrBefore(lm, ev, false)
+		mLastHi = addDurSat(m.eventMono(ev, life, lm.monoElapsed), lm.states[kLastHi].monoAdvance)
 	} else {
 		kLastHi = len(lm.life.Moves)
 		mLastHi = addDurSat(lm.monoElapsed, lm.states[kLastHi].monoAdvance)

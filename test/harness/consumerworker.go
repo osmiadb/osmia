@@ -23,6 +23,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
@@ -1036,11 +1037,13 @@ func (cw *consumerWorker) limitProbe(ctx context.Context) error {
 func (cw *consumerWorker) probeStep(ctx context.Context, step, tn string, st history.Step) (bool, error) {
 	cw.markers++
 	op := workload.ExecuteTxOp(tn, st, workload.MarkerStepIn(tn, cw.markers))
+	sent := cw.rec.position()
 	end, _, err := cw.client.sendOpEnd(ctx, cw.life, cw.w, op, "", cw.rec)
 	if err != nil {
 		return false, err
 	}
 	pr := workload.StepProbeRecord(step, end)
+	pr.Invoked = opt.Some(sent)
 	if step != "" {
 		cw.rec.consume(history.ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: history.ConsumeProbe, Consumer: cw.consumer, Probe: pr})
 	}
@@ -1064,7 +1067,7 @@ func (cw *consumerWorker) probeFail(ctx context.Context, step, tn string, st his
 		}
 		steps = append(steps, p)
 	}
-	rec := &history.ProbeRecord{Step: step, Want: want, WantType: typ, WantName: name, Outcome: history.OK}
+	rec := &history.ProbeRecord{Step: step, Invoked: opt.Some(cw.rec.position()), Want: want, WantType: typ, WantName: name, Outcome: history.OK}
 	_, err := cw.client.db.ExecuteTx(ctx, &osmiav1.ExecuteTxRequest{Tenant: check.RequestTenant(tn), Steps: steps})
 	if ce, ok := errors.AsType[*connect.Error](err); ok && ce.IsRemote() {
 		rec.Outcome = history.Fail
@@ -1139,6 +1142,7 @@ func (cw *consumerWorker) probeExtend(ctx context.Context, tn string) (bool, err
 		}
 		for range vis.times {
 			s := history.Settlement{Receipt: receipt, Action: history.SettleExtendScheduled, Target: workload.CapStream, Tenant: tn}
+			sent := cw.rec.position()
 			sendErr := sendSettlement(ctx, cw.client.db, s)
 			o, reason, err := settlementOutcome(sendErr)
 			if err != nil {
@@ -1156,6 +1160,7 @@ func (cw *consumerWorker) probeExtend(ctx context.Context, tn string) (bool, err
 			rec := &history.SettleRecord{Invoked: cw.rec.position(), Actions: []history.Settlement{s}, Outcome: o, Reasons: []string{reason}}
 			cw.rec.consume(history.ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: history.ConsumeSettle, Consumer: workload.CapStream, Settle: rec})
 			pr := workload.ExtendProbeRecord(vis.step, o, reason, objType, objName)
+			pr.Invoked = opt.Some(sent)
 			cw.rec.consume(history.ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: history.ConsumeProbe, Consumer: workload.CapStream, Probe: pr})
 			if pr.Outcome == history.Unknown {
 				return false, nil

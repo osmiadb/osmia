@@ -96,6 +96,7 @@ func (h *consumerHistory) env() Env {
 		Consumes:               h.consumes,
 		Hooks:                  h,
 		WallClockMovedFromLife: h.wallClockMovedFromLife,
+		CanSnapshotExpire:      nil,
 	}
 }
 
@@ -3496,4 +3497,43 @@ func TestAddSeeksChecksSavedFloorKind(t *testing.T) {
 			t.Fatalf("clockBack=true mismatched floor: violations = %v, want saved SeekFloor", vs)
 		}
 	})
+}
+
+// A SNAPSHOT_EXPIRED of a step of the probes of the limits is a violation
+// only when no snapshot can have expired during the step.
+func TestTheChecksOfTheConsumersAllowAProbeWhoseSnapshotCanExpire(t *testing.T) {
+	const life, sent = 0, 3
+	for _, tc := range []struct {
+		name    string
+		invoked opt.Val[int]
+		can     bool
+		want    bool
+	}{
+		{"can expire", opt.Some(sent), true, false},
+		{"cannot expire", opt.Some(sent), false, true},
+		{"no window", opt.None[int](), true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newConsumerHistory(t)
+			p := workload.StepProbeRecord(workload.ProbeQueueReclaimAck, history.EndRequestEvent{Outcome: history.Fail, Reason: opt.Some(reasons.SnapshotExpired.Reason())})
+			p.Invoked = tc.invoked
+			h.consumes = append(h.consumes, history.ConsumeRecord{Life: life, At: sent + 2, Kind: history.ConsumeProbe, Probe: p})
+			env := h.env()
+			env.CanSnapshotExpire = func(gotLife, gotSent, recorded int) bool {
+				if gotLife != life || gotSent != sent || recorded != sent+2 {
+					t.Errorf("the window is (%d, %d, %d), want (%d, %d, %d)", gotLife, gotSent, recorded, life, sent, sent+2)
+				}
+				return tc.can
+			}
+			h.cc.checkProbes(env)
+			vs := h.f.Violations()
+			if !tc.want {
+				if len(vs) != 0 {
+					t.Errorf("got %v, want none", vs)
+				}
+				return
+			}
+			expectOnly(t, vs, "EV-9", "SNAPSHOT_EXPIRED")
+		})
+	}
 }

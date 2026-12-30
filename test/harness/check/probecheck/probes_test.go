@@ -48,6 +48,7 @@ func TestChecksTolerateCrashTruncatedOps(t *testing.T) {
 		CompositeSource:   nil,
 		CommitResults:     nil,
 		TableChanges:      nil,
+		CanSnapshotExpire: nil,
 	}
 	c.CheckForced(env)
 	if !c.sharedConflictCause(env, 2) {
@@ -59,5 +60,45 @@ func TestChecksTolerateCrashTruncatedOps(t *testing.T) {
 	c.CheckOrders(ops, &findings)
 	if len(findings.Violations()) != 0 {
 		t.Fatalf("truncated ops produced false violations: %v", findings.Violations())
+	}
+}
+
+// A TX_CONFLICT of a Transaction whose term records no read is a violation
+// only when its snapshot cannot have expired.
+func TestCheckForcedAllowsAConflictOfAnExpiredSnapshot(t *testing.T) {
+	for _, forced := range []string{workload.ForcedOptionalOmitted, workload.ForcedGlobalBeforeRead, workload.ForcedGlobalBetweenRead} {
+		for _, expired := range []bool{false, true} {
+			ops := []history.Op{
+				{ID: 0, Worker: 0, Invoked: 0, Ended: 5, Outcome: history.Fail, Reason: reasons.TxConflict.Reason(), Request: &history.Request{Tenant: opt.Some("ta"), Body: history.TransactionRequest{Forced: opt.Some(forced)}}, Response: &history.Response{Results: []history.StepResult{{Rows: [][]history.Value{{history.StringValue("v")}}}}}},
+				{ID: 1, Worker: 0, Invoked: 1, Ended: 2, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}, Response: &history.Response{Results: []history.StepResult{{MatchedCount: 1}}}},
+			}
+			c := NewChecker(len(ops))
+			var findings checkcore.Findings
+			c.CheckForced(Env{
+				History:           &checkcore.HistoryIndex{Ops: ops},
+				Idempotency:       nil,
+				Model:             nil,
+				Findings:          &findings,
+				Consumes:          nil,
+				StaticRefusal:     nil,
+				WrittenTable:      func(syntax.Statement) (string, bool) { return "", false },
+				RowStatement:      nil,
+				DryRunAt:          nil,
+				MatchPageResult:   nil,
+				ObsReadsShared:    nil,
+				MatchTenantShared: nil,
+				CompositeSource:   nil,
+				CommitResults:     nil,
+				TableChanges:      nil,
+				CanSnapshotExpire: func(history.Op) bool { return expired },
+			})
+			vs := findings.Violations()
+			switch {
+			case expired && len(vs) != 0:
+				t.Errorf("%s with an expired snapshot: got %v, want none", forced, vs)
+			case !expired && (len(vs) != 1 || vs[0].Invariant != "TX-3"):
+				t.Errorf("%s without an expired snapshot: got %v, want one TX-3", forced, vs)
+			}
+		}
 	}
 }

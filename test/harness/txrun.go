@@ -226,7 +226,7 @@ func checkServerRunWithProbes(ctx context.Context, dir, dataDir string, res *Res
 	if err != nil {
 		return fmt.Errorf("read the history: %w", err)
 	}
-	tc, err = check.CheckRunTransactions(ops, res.Commits, shardOf, localOf, res.Consumes, res.SpaceWindows, layout, ends.WallClockMovedFromLife, ends.WallClockBackLives, ends.ClockPatternLives)
+	tc, err = check.CheckRunTransactions(ops, res.Commits, shardOf, localOf, res.Consumes, res.SpaceWindows, layout, ends.WallClockMovedFromLife, ends.WallClockBackLives, ends.ClockPatternLives, ends.Lives, ends.Events)
 	if err != nil {
 		return fmt.Errorf("check the history: %w", err)
 	}

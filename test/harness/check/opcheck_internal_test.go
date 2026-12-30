@@ -484,6 +484,12 @@ func TestCheckOnlineChangesSnapshotExpiredRequiresElapsedMono(t *testing.T) {
 		t.Fatalf("straddle SNAPSHOT_EXPIRED across 5m advance got %v, want none", vs)
 	}
 
+	conflict := reasons.TxConflict.Reason()
+	onlineReports(t, CheckOnlineChanges(nil, straddleOps(workload.StraddleDisjointWrite, history.Fail, conflict, history.OK), nil, shortLives, shortEv), "OP-1", "TX_CONFLICT")
+	if vs := CheckOnlineChanges(nil, straddleOps(workload.StraddleDisjointWrite, history.Fail, conflict, history.OK), nil, longLives, longEv); len(vs) > 0 {
+		t.Fatalf("straddle TX_CONFLICT across 5m advance got %v, want none", vs)
+	}
+
 	planned := history.Op{
 		ID:      0,
 		Request: &history.Request{Life: 0, Planned: true, Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "INSERT INTO t (k) VALUES (1)"}}}},

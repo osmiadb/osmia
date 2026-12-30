@@ -1175,28 +1175,28 @@ func TestAuthMutationsDecodedAndChecked(t *testing.T) {
 		logentry.TablePut{Key: keyspace.TokenKey(2), Value: []byte(authTokenVal(t, "admin", "admin", adminSum, 10, false, 0, 1))},
 		logentry.TablePut{Key: []byte(authTokenHashKey(adminSum)), Value: []byte(authTokenHashVal(t, 2))},
 	}
-	c, err := CheckRunTransactions(nil, []history.Commit{enc(1, bootMuts...)}, nil, nil, nil, nil, sqlmodel.AuthTenantLayout(), opt.None[int](), nil, nil)
+	c, err := CheckRunTransactions(nil, []history.Commit{enc(1, bootMuts...)}, nil, nil, nil, nil, sqlmodel.AuthTenantLayout(), opt.None[int](), nil, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if vs := c.Violations(); len(vs) != 0 {
 		t.Fatalf("single bootstrap entry on AuthTenantLayout reported %v, want none", vs)
 	}
-	cDef, err := CheckRunTransactions(nil, []history.Commit{enc(1, bootMuts...)}, nil, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int](), nil, nil)
+	cDef, err := CheckRunTransactions(nil, []history.Commit{enc(1, bootMuts...)}, nil, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int](), nil, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if vs := cDef.Violations(); len(vs) != 1 || vs[0].Invariant != "TX-2" {
 		t.Fatalf("bootstrap entry on DefaultTenantLayout reported %v, want 1 TX-2", vs)
 	}
-	cDup, err := CheckRunTransactions(nil, []history.Commit{enc(1, bootMuts...), enc(2, bootMuts...)}, nil, nil, nil, nil, sqlmodel.AuthTenantLayout(), opt.None[int](), nil, nil)
+	cDup, err := CheckRunTransactions(nil, []history.Commit{enc(1, bootMuts...), enc(2, bootMuts...)}, nil, nil, nil, nil, sqlmodel.AuthTenantLayout(), opt.None[int](), nil, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if vs := cDup.Violations(); len(vs) != 1 || vs[0].Invariant != "TX-2" {
 		t.Fatalf("duplicate bootstrap entry reported %v, want 1 TX-2", vs)
 	}
-	cUnexp, err := CheckRunTransactions(nil, []history.Commit{enc(1, logentry.TablePut{Key: tokKey, Value: tokVal})}, nil, nil, nil, nil, sqlmodel.AuthTenantLayout(), opt.None[int](), nil, nil)
+	cUnexp, err := CheckRunTransactions(nil, []history.Commit{enc(1, logentry.TablePut{Key: tokKey, Value: tokVal})}, nil, nil, nil, nil, sqlmodel.AuthTenantLayout(), opt.None[int](), nil, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

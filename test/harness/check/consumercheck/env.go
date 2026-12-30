@@ -34,6 +34,11 @@ type Env struct {
 	Consumes               []history.ConsumeRecord
 	Hooks                  Hooks
 	WallClockMovedFromLife opt.Val[int]
+	// CanSnapshotExpire reports whether a snapshot can have expired during
+	// a request of the life life that was sent when the history had sent
+	// events and whose answer was recorded when it had recorded events. A
+	// nil func reports false.
+	CanSnapshotExpire func(life, sent, recorded int) bool
 }
 
 // wallClockMovedAt reports whether life is at or after WallClockMovedFromLife.

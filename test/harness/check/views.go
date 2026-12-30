@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/check/clockcheck"
 	"github.com/osmiadb/osmia/test/harness/check/consumercheck"
 	"github.com/osmiadb/osmia/test/harness/check/ddlcheck"
 	"github.com/osmiadb/osmia/test/harness/check/fencecheck"
@@ -119,6 +120,9 @@ func (c *TxChecker) consumerEnv() consumercheck.Env {
 		Consumes:               c.consumes,
 		Hooks:                  consumerHooks{c: c},
 		WallClockMovedFromLife: c.wallClockMovedFromLife,
+		CanSnapshotExpire: func(life, sent, recorded int) bool {
+			return clockcheck.CanSnapshotExpireRecorded(c.lives, c.events, life, sent, recorded)
+		},
 	}
 }
 
@@ -165,6 +169,9 @@ func (c *TxChecker) probeEnv() probecheck.Env {
 		RowStatement:    rowStatement,
 		DryRunAt:        c.dryRunAt,
 		MatchPageResult: tablecheck.MatchPageResult,
+		CanSnapshotExpire: func(op history.Op) bool {
+			return clockcheck.CanSnapshotExpire(c.lives, c.events, op)
+		},
 		ObsReadsShared: func(obs []observation) bool {
 			return sharedcheck.ObsReadsShared(c.modelView(), obs)
 		},

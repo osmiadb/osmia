@@ -492,7 +492,7 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 	urgent := w.urgentWake.Swap(false)
 	w.mu.Lock()
 	idleDeadline := opt.None[time.Time]()
-	if !urgent && !w.catalogDirty.Load() && !w.dataWakePending {
+	if !urgent && !w.catalogDirty.Load() {
 		idleDeadline = w.idleWaitDeadline
 	}
 	w.mu.Unlock()

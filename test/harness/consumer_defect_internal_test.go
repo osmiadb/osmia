@@ -597,7 +597,7 @@ const pollWait = 300 * time.Millisecond
 func (d *consumerDrive) poll(n int) []*osmiav1.DeliveredMessage {
 	var got []*osmiav1.DeliveredMessage
 	wall := clock.Real{}
-	for deadline := wall.WallNow().Time().Add(pollWait); len(got) < n && wall.WallNow().Time().Before(deadline); {
+	for deadline := wall.MonoNow().Add(pollWait); len(got) < n && wall.MonoNow().Before(deadline); {
 		msg, ok, ended := d.cw.conn.take()
 		switch {
 		case ok:

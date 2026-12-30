@@ -501,6 +501,16 @@ func isNumber(k syntax.LiteralKind) bool {
 
 var errFractionalByte = errors.New("fractional byte remainder")
 
+// ParseSizeBytes parses a binary size literal such as "8MiB", "1.5KiB", or
+// "1048576B" into its exact byte count.
+func ParseSizeBytes(raw string) (uint64, error) {
+	text, err := sizeBytes(raw)
+	if err != nil {
+		return 0, err
+	}
+	return strconv.ParseUint(text, 10, 64)
+}
+
 func sizeBytes(raw string) (string, error) {
 	whole, frac, shift, ok := syntax.SplitSizeLiteral(raw)
 	if !ok {

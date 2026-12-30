@@ -1149,9 +1149,9 @@ func TestEventsPlanCoversEachChange(t *testing.T) {
 			t.Errorf("the plan sends no ALTER STREAM or ALTER QUEUE ... %s", a)
 		}
 	}
-	for _, s := range []string{"max_size", "max_size_per_tenant", "on_full", "max_age", "max_inflight", "max_inflight_per_tenant", "ack_wait", "max_deliver"} {
+	for _, s := range []string{"max_bytes", "max_bytes_per_tenant", "on_full", "max_age", "max_delivering", "max_delivering_per_tenant", "ack_wait", "max_deliver"} {
 		if !actions["SET "+s] {
-			t.Errorf("the plan sends no SET (%s = ...)", s)
+			t.Errorf("the plan sends no SET %s = ...", s)
 		}
 	}
 	for kind := range check.EventStraddleScenes {

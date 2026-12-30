@@ -532,7 +532,7 @@ func timestampOutcome(micros int64, t types.Type) outcome {
 
 // intervalMicros returns the microseconds of the INTERVAL v.
 func intervalMicros(v Value) int64 {
-	iv, err := timeval.ParseInterval(*v.Interval)
+	iv, err := timeval.ParseUnitInterval(*v.Interval)
 	if err != nil {
 		panic("harness: " + err.Error())
 	}

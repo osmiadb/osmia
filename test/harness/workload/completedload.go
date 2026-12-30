@@ -56,7 +56,7 @@ type CompletedLoadConfig struct {
 }
 
 // NewCompletedLoad generates a deterministic sequence of ALTER
-// completed_max_age/completed_max_size statements, multi-step reordered
+// completed_max_age/completed_max_bytes statements, multi-step reordered
 // ACK/NAK/DEFER/TERM settlements paired with EMIT / EMIT ASYNC INTO
 // statements (carrying matching pre-send CausalSettlements and CausalEmits),
 // and completed_events() reads.
@@ -87,8 +87,8 @@ func NewCompletedLoad(cfg CompletedLoadConfig) []CompletedLoadStep {
 	}
 	rng := rand.New(rand.NewPCG(cfg.Seed, 0x26_c0_4d))
 	settleActions := []string{history.SettleAck, history.SettleNak, history.SettleDefer, history.SettleTerm}
-	ageChoices := []string{"0 seconds", "10 seconds", "60 seconds"}
-	sizeChoices := []string{"1 MiB", "2 MiB"}
+	ageChoices := []string{"0s", "10s", "60s"}
+	sizeChoices := []string{"1MiB", "2MiB"}
 	targets := []string{consumer, queue, schedule}
 
 	pool := slices.Clone(cfg.Deliveries)
@@ -131,7 +131,7 @@ func NewCompletedLoad(cfg CompletedLoadConfig) []CompletedLoadStep {
 			out = append(out, CompletedLoadStep{
 				Kind:  CompletedOpAlter,
 				Tag:   fmt.Sprintf("m33.completed.alter.%d", i),
-				Steps: []history.Step{{SQL: fmt.Sprintf("ALTER %s %s SET (completed_max_age = '%s', completed_max_size = '%s')", stmtKind, target, age, sz)}},
+				Steps: []history.Step{{SQL: fmt.Sprintf("ALTER %s %s SET completed_max_age = %s, completed_max_bytes = %s", stmtKind, target, age, sz)}},
 			})
 		case 1:
 			// Schedules are global and carry no tenant.
@@ -158,7 +158,7 @@ func NewCompletedLoad(cfg CompletedLoadConfig) []CompletedLoadStep {
 			for _, p := range pairs {
 				sql := fmt.Sprintf("%s ON %s '%s'", strings.ToUpper(p.action), target, p.d.Receipt)
 				if p.action == history.SettleDefer {
-					sql += " DELAY INTERVAL '1 second'"
+					sql += " DELAY 1s"
 				}
 				steps = append(steps, history.Step{SQL: sql})
 				causal = append(causal, history.CausalSettlement{

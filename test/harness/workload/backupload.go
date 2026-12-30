@@ -33,7 +33,7 @@ const (
 )
 
 func formatSecondsDuration(d time.Duration) string {
-	return strconv.FormatInt(int64(d/time.Second), 10) + " seconds"
+	return strconv.FormatInt(int64(d/time.Second), 10) + "s"
 }
 
 // BackupPreSendPlan describes one pre-send expectation paired with a TxOp in
@@ -83,10 +83,10 @@ func BackupObjectSetupOps() []TxOp {
 		ExecuteTxOp("", history.Step{SQL: "CREATE TABLE IF NOT EXISTS " + BackupSharedTable + " (k INT64, v INT64, label STRING, PRIMARY KEY (k)) SHARED"}),
 		ExecuteTxOp("", history.Step{SQL: "CREATE TABLE IF NOT EXISTS " + BackupTenantOutTable + " (g h_tenant, k INT64, cfg_k INT64, seen_v INT64, label STRING, PRIMARY KEY (k)) TENANT KEY (g)"}),
 		ExecuteTxOp("", history.Step{SQL: "CREATE TABLE IF NOT EXISTS " + BackupColumnarTable + " (g h_tenant, id INT64, val INT64, label STRING, PRIMARY KEY (id)) TENANT KEY (g)"}),
-		ExecuteTxOp("", history.Step{SQL: "CREATE STREAM IF NOT EXISTS " + BackupStream + " (g h_tenant, type STRING, payload BYTES) TENANT KEY (g) WITH (max_age = '" + maxAge + "', max_size = '4 MiB')"}),
-		ExecuteTxOp("", history.Step{SQL: "CREATE CONSUMER IF NOT EXISTS " + BackupConsumer + " ON " + BackupStream + " WITH (max_inflight_per_tenant = 8, ack_wait = '" + ackWait + "', max_deliver = 3, retry_delay_min = '1 second', retry_delay_max = '2 seconds')"}),
-		ExecuteTxOp("", history.Step{SQL: "CREATE STREAM IF NOT EXISTS " + BackupOutboxStream + " (g h_tenant, type STRING, payload BYTES) TENANT KEY (g) WITH (max_size = '4 MiB')"}),
-		ExecuteTxOp("", history.Step{SQL: "CREATE SCHEDULE IF NOT EXISTS " + BackupSchedule + " WITH (cron = '* * * * *', ack_wait = '" + ackWait + "', max_deliver = 2, retry_delay_min = '1 second', retry_delay_max = '2 seconds')"}),
+		ExecuteTxOp("", history.Step{SQL: "CREATE STREAM IF NOT EXISTS " + BackupStream + " (g h_tenant, type STRING, payload BYTES) TENANT KEY (g) SET max_age = " + maxAge + ", max_bytes = 4MiB"}),
+		ExecuteTxOp("", history.Step{SQL: "CREATE CONSUMER IF NOT EXISTS " + BackupConsumer + " ON " + BackupStream + " SET max_delivering_per_tenant = 8, ack_wait = " + ackWait + ", max_deliver = 3, retry_delay_min = 1s, retry_delay_max = 2s"}),
+		ExecuteTxOp("", history.Step{SQL: "CREATE STREAM IF NOT EXISTS " + BackupOutboxStream + " (g h_tenant, type STRING, payload BYTES) TENANT KEY (g) SET max_bytes = 4MiB"}),
+		ExecuteTxOp("", history.Step{SQL: "CREATE SCHEDULE IF NOT EXISTS " + BackupSchedule + " SET cron = '* * * * *', ack_wait = " + ackWait + ", max_deliver = 2, retry_delay_min = 1s, retry_delay_max = 2s"}),
 	}
 }
 

@@ -311,8 +311,8 @@ func (w *World) SeedShared() []Twin {
 	out = append(out,
 		Twin{Indexed: fmt.Sprintf("EMIT INTO %s (type, payload) VALUES ('shared_now_1', X'01')", w.streamName)},
 		Twin{Indexed: fmt.Sprintf("EMIT INTO %s (type, payload) VALUES ('shared_now_2', X'02')", w.streamName)},
-		Twin{Indexed: fmt.Sprintf("EMIT INTO %s (type, payload) VALUES ('shared_sched_1', X'03') VISIBLE AFTER INTERVAL '1 hour' NAMED 'sh_n1'", w.streamName)},
-		Twin{Indexed: fmt.Sprintf("EMIT INTO %s (type, payload) VALUES ('shared_sched_2', X'04') VISIBLE AFTER INTERVAL '2 hours' NAMED 'sh_n2'", w.streamName)},
+		Twin{Indexed: fmt.Sprintf("EMIT INTO %s (type, payload) VALUES ('shared_sched_1', X'03') VISIBLE AFTER 1h NAMED 'sh_n1'", w.streamName)},
+		Twin{Indexed: fmt.Sprintf("EMIT INTO %s (type, payload) VALUES ('shared_sched_2', X'04') VISIBLE AFTER 2h NAMED 'sh_n2'", w.streamName)},
 	)
 	return out
 }
@@ -324,7 +324,7 @@ func (w *World) SeedTenant(tn string) []Twin {
 	out = append(out, w.insertItems(w.kvTenantItems, tn, 5, 3)...)
 	out = append(out,
 		Twin{Indexed: fmt.Sprintf("EMIT INTO %s (type, payload) VALUES ('tn_now_%s_1', X'11')", w.tnStreamName, tn)},
-		Twin{Indexed: fmt.Sprintf("EMIT INTO %s (type, payload) VALUES ('tn_sched_%s_1', X'12') VISIBLE AFTER INTERVAL '1 hour' NAMED 'tn_n_%s'", w.tnStreamName, tn, tn)},
+		Twin{Indexed: fmt.Sprintf("EMIT INTO %s (type, payload) VALUES ('tn_sched_%s_1', X'12') VISIBLE AFTER 1h NAMED 'tn_n_%s'", w.tnStreamName, tn, tn)},
 	)
 	return out
 }
@@ -810,12 +810,12 @@ func (w *World) TxOverlayScripts(tn string) []TxOverlayScript {
 		Steps: []OverlayStep{
 			{
 				Twin: Twin{
-					Indexed: fmt.Sprintf("EMIT INTO %s (type, payload) VALUES ('ov_a', X'aa') VISIBLE AFTER INTERVAL '1 hour' NAMED '%s' RETURNING _receipt", w.StreamName(tn), nm),
+					Indexed: fmt.Sprintf("EMIT INTO %s (type, payload) VALUES ('ov_a', X'aa') VISIBLE AFTER 1h NAMED '%s' RETURNING _receipt", w.StreamName(tn), nm),
 				},
 			},
 			{
 				Twin: Twin{
-					Indexed: fmt.Sprintf("EMIT INTO %s (type, payload) VALUES ('ov_b', X'bb') VISIBLE AFTER INTERVAL '1 hour' NAMED '%s' ON CONFLICT IGNORE RETURNING _receipt", w.StreamName(tn), nm),
+					Indexed: fmt.Sprintf("EMIT INTO %s (type, payload) VALUES ('ov_b', X'bb') VISIBLE AFTER 1h NAMED '%s' ON CONFLICT IGNORE RETURNING _receipt", w.StreamName(tn), nm),
 				},
 			},
 			{
@@ -825,7 +825,7 @@ func (w *World) TxOverlayScripts(tn string) []TxOverlayScript {
 			},
 			{
 				Twin: Twin{
-					Indexed: fmt.Sprintf("EMIT INTO %s (type, payload) VALUES ('ov_c', X'cc') VISIBLE AFTER INTERVAL '1 hour' NAMED '%s' RETURNING _receipt", w.StreamName(tn), nm),
+					Indexed: fmt.Sprintf("EMIT INTO %s (type, payload) VALUES ('ov_c', X'cc') VISIBLE AFTER 1h NAMED '%s' RETURNING _receipt", w.StreamName(tn), nm),
 				},
 			},
 		},

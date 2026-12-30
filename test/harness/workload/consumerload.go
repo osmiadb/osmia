@@ -45,7 +45,7 @@ import (
 //     for their deliveries at the same time,
 //   - two events of almost 1 MiB of a tenant to the Stream of c_fan, which
 //     the workers of c_fan TERM, so that its DLQ passes its
-//     dead_letter_max_size_per_tenant,
+//     dead_letter_max_bytes_per_tenant,
 //   - an ALTER CONSUMER in the middle of the requests of a worker, while
 //     the Consumers deliver,
 //   - a batch of a tenant of the load that emits termBurst events of
@@ -127,7 +127,7 @@ var consumerTypes = []string{CwJobType, CwJobType, cwPaidType, CwNakType, CwTerm
 // the number of the events of the flood, keyedEvents the number of the
 // events of one ordering key of each tenant, and bigEvents the number of the
 // events of almost 1 MiB, of bigPayload bytes each, which pass the
-// dead_letter_max_size_per_tenant of c_fan together. termBurst is the
+// dead_letter_max_bytes_per_tenant of c_fan together. termBurst is the
 // number of the events of cw.term of the burst, and seekOps, redriveOps,
 // and dlqDeleteOps the numbers of the SEEKs to a random place, the
 // REDRIVEs, and the deletes from a DLQ of a load.
@@ -506,7 +506,7 @@ func (p *Planner) seekOp(rng *rand.Rand) TxOp {
 	case k < 4:
 		target = "LATEST"
 	case k < 6:
-		target = fmt.Sprintf("TIMESTAMP NOW() - INTERVAL '%d milliseconds'", 5+rng.IntN(60))
+		target = fmt.Sprintf("TIMESTAMP NOW() - %dms", 5+rng.IntN(60))
 	default:
 		target = fmt.Sprintf("SEQ %d", 1+rng.IntN(3))
 	}

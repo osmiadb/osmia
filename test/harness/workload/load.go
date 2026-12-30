@@ -558,18 +558,18 @@ const (
 // alone: the load of the compaction of the Stream Store fills its segments
 // with events of a size (newCrashTxLoad).
 var ConsumerStreams = []StreamSpec{
-	{Name: "ev_cw", Shape: baseShape, Settings: "max_size = '16 MiB'", MaxSize: 16 << 20},
-	{Name: "ev_cl", Shape: TypedShape, Settings: "max_size = '16 MiB'", MaxSize: 16 << 20},
-	{Name: "ev_out", Shape: TypedShape, Settings: "max_size = '16 MiB'", MaxSize: 16 << 20},
+	{Name: "ev_cw", Shape: baseShape, Settings: "max_bytes = 16MiB", MaxSize: 16 << 20},
+	{Name: "ev_cl", Shape: TypedShape, Settings: "max_bytes = 16MiB", MaxSize: 16 << 20},
+	{Name: "ev_out", Shape: TypedShape, Settings: "max_bytes = 16MiB", MaxSize: 16 << 20},
 }
 
 // LoadQueues are the Queues of the load, and the Stream of the probes.
 var LoadQueues = []StreamSpec{
-	{Name: QueueName, Shape: TypedShape, Queue: true, Settings: "max_size = '16 MiB', max_inflight_per_tenant = 3, " + queueSettings, MaxSize: 16 << 20, QDef: queueDef(3, 0, 16<<20)},
-	{Name: GqueueName, Shape: globalShape, Queue: true, Settings: "max_size = '16 MiB', max_inflight = 4, " + queueSettings, MaxSize: 16 << 20, QDef: queueDef(0, 4, 16<<20)},
-	{Name: OrgQueueName, Shape: orgShape, Queue: true, Settings: "max_inflight_per_tenant = 2, " + queueSettings, QDef: queueDef(2, 0, 0)},
+	{Name: QueueName, Shape: TypedShape, Queue: true, Settings: "max_bytes = 16MiB, max_delivering_per_tenant = 3, " + queueSettings, MaxSize: 16 << 20, QDef: queueDef(3, 0, 16<<20)},
+	{Name: GqueueName, Shape: globalShape, Queue: true, Settings: "max_bytes = 16MiB, max_delivering = 4, " + queueSettings, MaxSize: 16 << 20, QDef: queueDef(0, 4, 16<<20)},
+	{Name: OrgQueueName, Shape: orgShape, Queue: true, Settings: "max_delivering_per_tenant = 2, " + queueSettings, QDef: queueDef(2, 0, 0)},
 	{
-		Name: CapQueue, Shape: TypedShape, Queue: true, Settings: "max_size = '1536 KiB', max_size_per_tenant = '1 MiB', max_inflight_per_tenant = 2, " + strings.Replace(queueSettings, "ack_wait = '1 second'", "ack_wait = '30 seconds'", 1),
+		Name: CapQueue, Shape: TypedShape, Queue: true, Settings: "max_bytes = 1536KiB, max_bytes_per_tenant = 1MiB, max_delivering_per_tenant = 2, " + strings.Replace(queueSettings, "ack_wait = 1s", "ack_wait = 30s", 1),
 		MaxSize: 1536 << 10, MaxSizePerTenant: 1 << 20,
 		QDef: func() catalog.Queue {
 			q := queueDef(2, 0, 1536<<10)
@@ -577,7 +577,7 @@ var LoadQueues = []StreamSpec{
 			return q
 		}(),
 	},
-	{Name: CapStream, Shape: TypedShape, Settings: "max_size = '1536 KiB', max_size_per_tenant = '1 MiB'", MaxSize: 1536 << 10, MaxSizePerTenant: 1 << 20},
+	{Name: CapStream, Shape: TypedShape, Settings: "max_bytes = 1536KiB, max_bytes_per_tenant = 1MiB", MaxSize: 1536 << 10, MaxSizePerTenant: 1 << 20},
 }
 
 // ConsumerSpec is a Consumer of the load: its name, its Stream, the START AT
@@ -600,7 +600,7 @@ type ConsumerSpec struct {
 var ConsumerSpecs = []ConsumerSpec{
 	{
 		Name: CwWorkName, Stream: CwWorkStream, Start: " START AT EARLIEST",
-		Settings: "max_inflight_per_tenant = 2, ack_wait = '1 second', max_deliver = 3, retry_delay_min = '5 milliseconds', retry_delay_max = '20 milliseconds', dead_letter_max_age = '1 second', dead_letter_max_size = '1 MiB'",
+		Settings: "max_delivering_per_tenant = 2, ack_wait = 1s, max_deliver = 3, retry_delay_min = 5ms, retry_delay_max = 20ms, dead_letter_max_age = 1s, dead_letter_max_bytes = 1MiB",
 		Def: catalog.Consumer{
 			Start: catalog.StartEarliest{},
 			DeliveryPolicy: catalog.DeliveryPolicy{
@@ -613,7 +613,7 @@ var ConsumerSpecs = []ConsumerSpec{
 	},
 	{
 		Name: CwFanName, Stream: CwFanStream,
-		Settings: "max_inflight_per_tenant = 6, ack_wait = '1 second', max_deliver = 2, retry_delay_min = '5 milliseconds', retry_delay_max = '20 milliseconds', dead_letter_max_size = '2 MiB', dead_letter_max_size_per_tenant = '1 MiB'",
+		Settings: "max_delivering_per_tenant = 6, ack_wait = 1s, max_deliver = 2, retry_delay_min = 5ms, retry_delay_max = 20ms, dead_letter_max_bytes = 2MiB, dead_letter_max_bytes_per_tenant = 1MiB",
 		Def: catalog.Consumer{
 			Start: catalog.StartLatest{},
 			DeliveryPolicy: catalog.DeliveryPolicy{
@@ -650,10 +650,10 @@ type ConsumerAlter struct {
 // ConsumerAlters are the ALTER CONSUMER statements of the load. A load has
 // one of them.
 var ConsumerAlters = []ConsumerAlter{
-	{Consumer: CwFanName, SQL: "ALTER CONSUMER " + CwFanName + " SET (max_inflight_per_tenant = 7, ack_wait = '2 seconds')", Apply: func(c *catalog.Consumer) {
+	{Consumer: CwFanName, SQL: "ALTER CONSUMER " + CwFanName + " SET max_delivering_per_tenant = 7, ack_wait = 2s", Apply: func(c *catalog.Consumer) {
 		c.MaxInflightPerTenant, c.AckWait = opt.Some[uint64](7), Micros(2*time.Second)
 	}},
-	{Consumer: CwWorkName, SQL: "ALTER CONSUMER " + CwWorkName + " SET (max_deliver = 4, max_inflight_per_tenant = 3)", Apply: func(c *catalog.Consumer) {
+	{Consumer: CwWorkName, SQL: "ALTER CONSUMER " + CwWorkName + " SET max_deliver = 4, max_delivering_per_tenant = 3", Apply: func(c *catalog.Consumer) {
 		c.MaxDeliver, c.MaxInflightPerTenant = 4, opt.Some[uint64](3)
 	}},
 }
@@ -698,18 +698,18 @@ var EventDecodeColumns = []catalog.Column{
 var LoadStreams = []StreamSpec{
 	{
 		Name: "ev_reject", Shape: TypedShape,
-		Settings: "max_size = '1 MiB', on_full = 'REJECT'",
+		Settings: "max_bytes = 1MiB, on_full = 'REJECT'",
 		MaxSize:  1 << 20,
 	},
 	{
 		Name: "ev_quota", Shape: TypedShape,
-		Settings:         "max_size = '4 MiB', max_size_per_tenant = '1 MiB'",
+		Settings:         "max_bytes = 4MiB, max_bytes_per_tenant = 1MiB",
 		MaxSize:          4 << 20,
 		MaxSizePerTenant: 1 << 20,
 	},
 	{
 		Name: "ev_drop", Shape: TypedShape,
-		Settings:         "max_age = '1 second', max_size = '1 MiB', max_size_per_tenant = '1 MiB', on_full = 'DROP_OLDEST'",
+		Settings:         "max_age = 1s, max_bytes = 1MiB, max_bytes_per_tenant = 1MiB, on_full = 'DROP_OLDEST'",
 		MaxSize:          1 << 20,
 		MaxSizePerTenant: 1 << 20,
 		MaxAge:           time.Second,
@@ -717,13 +717,13 @@ var LoadStreams = []StreamSpec{
 	},
 	{
 		Name: "ev_keep", Shape: TypedShape,
-		Settings:   "max_size = '64 MiB', on_full = 'DROP_OLDEST'",
+		Settings:   "max_bytes = 64MiB, on_full = 'DROP_OLDEST'",
 		MaxSize:    64 << 20,
 		DropOldest: true,
 	},
 	{
 		Name: SchedStream, Shape: schedShape,
-		Settings:         "max_size = '16 MiB', max_size_per_tenant = '4 MiB'",
+		Settings:         "max_bytes = 16MiB, max_bytes_per_tenant = 4MiB",
 		MaxSize:          16 << 20,
 		MaxSizePerTenant: 4 << 20,
 	},
@@ -732,8 +732,8 @@ var LoadStreams = []StreamSpec{
 // OtherStreams are the Streams of the load of other shapes than loadStreams.
 var OtherStreams = []StreamSpec{
 	GlobalKeepSpec,
-	{Name: OrgStream, Shape: orgShape, Settings: "max_size = '16 MiB'", MaxSize: 16 << 20},
-	{Name: EmptyStream, Shape: noneShape, Settings: "max_size = '16 MiB'", MaxSize: 16 << 20},
+	{Name: OrgStream, Shape: orgShape, Settings: "max_bytes = 16MiB", MaxSize: 16 << 20},
+	{Name: EmptyStream, Shape: noneShape, Settings: "max_bytes = 16MiB", MaxSize: 16 << 20},
 }
 
 // CrashStream is a Stream created, emitted to, and dropped in crashTxLoad.
@@ -741,7 +741,7 @@ const CrashStream = "ev_crash"
 
 var CrashStreamSpec = StreamSpec{
 	Name: CrashStream, Shape: plainShape,
-	Settings: "max_size = '1 MiB'",
+	Settings: "max_bytes = 1MiB",
 	MaxSize:  1 << 20,
 }
 
@@ -803,7 +803,7 @@ const (
 // TYPE, which no request emits to.
 var TypeProbeObjects = []StreamSpec{
 	{Name: TpsStream, Shape: EventShape{Cols: "(g " + TpsType + ", n INT64) TENANT KEY (g)", Names: []string{"g", "n"}, TenantType: TpsType}},
-	{Name: TpqQueue, Shape: EventShape{Cols: "(t " + TpqType + ", type STRING, payload BYTES, lk Nullable(INT64), LINK el (lk) TO " + ShCfgTable + ")", Names: []string{"t", "type", "payload", "lk"}}, Queue: true, Settings: "max_inflight = 2, " + queueSettings, QDef: queueDef(0, 2, 0)},
+	{Name: TpqQueue, Shape: EventShape{Cols: "(t " + TpqType + ", type STRING, payload BYTES, lk Nullable(INT64), LINK el (lk) TO " + ShCfgTable + ")", Names: []string{"t", "type", "payload", "lk"}}, Queue: true, Settings: "max_delivering = 2, " + queueSettings, QDef: queueDef(0, 2, 0)},
 }
 
 // The Queues of the load. Two workers of the Consumers share ev_q, which
@@ -823,11 +823,11 @@ const (
 
 // queueSettings are the settings of the deliveries of the Queues of the
 // workers, after their limit of the events in process.
-const queueSettings = "ack_wait = '1 second', max_deliver = 3, max_defer = 2, retry_delay_min = '5 milliseconds', retry_delay_max = '20 milliseconds', dead_letter_max_size = '1 MiB'"
+const queueSettings = "ack_wait = 1s, max_deliver = 3, max_defer = 2, retry_delay_min = 5ms, retry_delay_max = 20ms, dead_letter_max_bytes = 1MiB"
 
 // queueDef returns the definition of a Queue of the load with
 // queueSettings, the limit of the events in process of a Queue with TENANT
-// KEY perTenant or of one without global, and the max_size size. A limit of
+// KEY perTenant or of one without global, and the max_bytes size. A limit of
 // 0 is one that the Queue does not have.
 func queueDef(perTenant, global, size uint64) catalog.Queue {
 	return catalog.Queue{
@@ -913,7 +913,7 @@ const (
 
 var GlobalKeepSpec = StreamSpec{
 	Name: GlobalKeepStream, Shape: globalShape,
-	Settings:   "max_size = '64 MiB', on_full = 'DROP_OLDEST'",
+	Settings:   "max_bytes = 64MiB, on_full = 'DROP_OLDEST'",
 	MaxSize:    64 << 20,
 	DropOldest: true,
 }
@@ -1021,7 +1021,7 @@ func (s StreamSpec) Create() string {
 		sql += " " + s.Shape.Cols
 	}
 	if s.Settings != "" {
-		sql += " WITH (" + s.Settings + ")"
+		sql += " SET " + s.Settings
 	}
 	return sql
 }
@@ -1030,7 +1030,7 @@ func (s StreamSpec) Create() string {
 func (c ConsumerSpec) Create() string {
 	sql := "CREATE CONSUMER " + c.Name + " ON " + c.Stream + c.Start
 	if c.Settings != "" {
-		sql += " WITH (" + c.Settings + ")"
+		sql += " SET " + c.Settings
 	}
 	return sql
 }

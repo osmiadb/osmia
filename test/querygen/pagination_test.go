@@ -43,7 +43,7 @@ func mintTestAdminPrincipal(t *testing.T, n *node.Node, p *queryprocessor.Proces
 	rawBytes[0] = 0x51
 	raw := "osmia_tok_" + base64.RawURLEncoding.EncodeToString(rawBytes[:])
 	sum := sha256.Sum256([]byte(raw))
-	sql := "CREATE TOKEN test_admin WITH (role = 'admin', sha256 = '" + hex.EncodeToString(sum[:]) + "')"
+	sql := "CREATE TOKEN test_admin SET role = 'admin', sha256 = '" + hex.EncodeToString(sum[:]) + "'"
 	if _, _, err := p.ExecuteCatalogTx(t.Context(), []queryprocessor.Step{{SQL: sql}}, nil, nil); err != nil {
 		t.Fatalf("create test admin token: %v", err)
 	}
@@ -1870,12 +1870,12 @@ func TestAllNominalBaseTypesIndexEquivalence(t *testing.T) {
 	)
 
 	rows := []string{
-		fmt.Sprintf("(1, %s, CAST(FALSE AS nt_bool), CAST(-10 AS nt_i64), CAST(CAST(0 AS UINT64) AS nt_u64), CAST(-1.50 AS nt_dec), CAST(-1.5e0 AS nt_f64), CAST('' AS nt_str), CAST(X'' AS nt_bytes), %s, CAST(TIMESTAMP '2025-12-31T23:59:59.500000Z' AS nt_ts), CAST(DATE '1999-12-31' AS nt_date), CAST(INTERVAL '-2 hours' AS nt_iv), CAST(ARRAY[] AS Array(nt_i64)), CAST(ARRAY[] AS Array(nt_str)), NULL, CAST(MAP[] AS Map(nt_str, nt_i64)))", u0, u0),
-		fmt.Sprintf(`(2, %s, CAST(TRUE AS nt_bool), CAST(1 AS nt_i64), CAST(CAST(1 AS UINT64) AS nt_u64), CAST(1.0 AS nt_dec), CAST(-0.0e0 AS nt_f64), CAST('a' AS nt_str), CAST(X'00' AS nt_bytes), %s, CAST(TIMESTAMP '2026-01-15T00:00:00Z' AS nt_ts), CAST(DATE '2026-01-15' AS nt_date), CAST(INTERVAL '1 day' AS nt_iv), ARRAY[CAST(1 AS nt_i64), CAST(2 AS nt_i64)], ARRAY[CAST('a' AS nt_str)], CAST(JSON '{"a":1,"b":"x"}' AS Struct(a nt_i64, b Nullable(nt_str))), MAP[CAST('k1' AS nt_str) => CAST(10 AS nt_i64)])`, u1, u1),
-		fmt.Sprintf(`(3, %s, CAST(TRUE AS nt_bool), CAST(1 AS nt_i64), CAST(CAST('9223372036854775808' AS UINT64) AS nt_u64), CAST(1.00 AS nt_dec), CAST(0e0 AS nt_f64), CAST('b' AS nt_str), CAST(X'00ff' AS nt_bytes), %s, CAST(TIMESTAMP '2026-01-15T09:00:00+09:00' AS nt_ts), CAST(DATE '2026-01-16' AS nt_date), CAST(INTERVAL '24 hours' AS nt_iv), ARRAY[CAST(2 AS nt_i64), CAST(3 AS nt_i64)], ARRAY[CAST('b' AS nt_str), CAST('c' AS nt_str)], CAST(JSON '{"a":2,"b":null}' AS Struct(a nt_i64, b Nullable(nt_str))), MAP[CAST('k1' AS nt_str) => CAST(20 AS nt_i64), CAST('k2' AS nt_str) => CAST(30 AS nt_i64)])`, u1, u2),
+		fmt.Sprintf("(1, %s, CAST(FALSE AS nt_bool), CAST(-10 AS nt_i64), CAST(CAST(0 AS UINT64) AS nt_u64), CAST(-1.50 AS nt_dec), CAST(-1.5e0 AS nt_f64), CAST('' AS nt_str), CAST(X'' AS nt_bytes), %s, CAST(TIMESTAMP '2025-12-31T23:59:59.500000Z' AS nt_ts), CAST(DATE '1999-12-31' AS nt_date), CAST((-2h) AS nt_iv), CAST(ARRAY[] AS Array(nt_i64)), CAST(ARRAY[] AS Array(nt_str)), NULL, CAST(MAP[] AS Map(nt_str, nt_i64)))", u0, u0),
+		fmt.Sprintf(`(2, %s, CAST(TRUE AS nt_bool), CAST(1 AS nt_i64), CAST(CAST(1 AS UINT64) AS nt_u64), CAST(1.0 AS nt_dec), CAST(-0.0e0 AS nt_f64), CAST('a' AS nt_str), CAST(X'00' AS nt_bytes), %s, CAST(TIMESTAMP '2026-01-15T00:00:00Z' AS nt_ts), CAST(DATE '2026-01-15' AS nt_date), CAST(1d AS nt_iv), ARRAY[CAST(1 AS nt_i64), CAST(2 AS nt_i64)], ARRAY[CAST('a' AS nt_str)], CAST(JSON '{"a":1,"b":"x"}' AS Struct(a nt_i64, b Nullable(nt_str))), MAP[CAST('k1' AS nt_str) => CAST(10 AS nt_i64)])`, u1, u1),
+		fmt.Sprintf(`(3, %s, CAST(TRUE AS nt_bool), CAST(1 AS nt_i64), CAST(CAST('9223372036854775808' AS UINT64) AS nt_u64), CAST(1.00 AS nt_dec), CAST(0e0 AS nt_f64), CAST('b' AS nt_str), CAST(X'00ff' AS nt_bytes), %s, CAST(TIMESTAMP '2026-01-15T09:00:00+09:00' AS nt_ts), CAST(DATE '2026-01-16' AS nt_date), CAST(24h AS nt_iv), ARRAY[CAST(2 AS nt_i64), CAST(3 AS nt_i64)], ARRAY[CAST('b' AS nt_str), CAST('c' AS nt_str)], CAST(JSON '{"a":2,"b":null}' AS Struct(a nt_i64, b Nullable(nt_str))), MAP[CAST('k1' AS nt_str) => CAST(20 AS nt_i64), CAST('k2' AS nt_str) => CAST(30 AS nt_i64)])`, u1, u2),
 		fmt.Sprintf("(4, %s, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, CAST(ARRAY[] AS Array(nt_i64)), CAST(ARRAY[] AS Array(nt_str)), NULL, CAST(MAP[] AS Map(nt_str, nt_i64)))", u2),
-		fmt.Sprintf(`(5, NULL, CAST(FALSE AS nt_bool), CAST(5 AS nt_i64), CAST(CAST('18446744073709551615' AS UINT64) AS nt_u64), CAST(2.25 AS nt_dec), CAST(2.5e0 AS nt_f64), CAST('ab' AS nt_str), CAST(X'ff' AS nt_bytes), %s, CAST(TIMESTAMP '2026-06-15T12:30:00.123456Z' AS nt_ts), CAST(DATE '2026-12-31' AS nt_date), CAST(INTERVAL '90 minutes' AS nt_iv), ARRAY[CAST(1 AS nt_i64)], ARRAY[CAST('a' AS nt_str), CAST('b' AS nt_str)], CAST(JSON '{"a":5,"b":"y"}' AS Struct(a nt_i64, b Nullable(nt_str))), MAP[CAST('k2' AS nt_str) => CAST(50 AS nt_i64)])`, u3),
-		fmt.Sprintf(`(6, %s, CAST(TRUE AS nt_bool), CAST(5 AS nt_i64), CAST(CAST(1 AS UINT64) AS nt_u64), CAST(0.00 AS nt_dec), CAST(0.25e0 AS nt_f64), CAST('B' AS nt_str), CAST(X'01' AS nt_bytes), %s, CAST(TIMESTAMP '2026-01-14T19:00:00-05:00' AS nt_ts), CAST(DATE '2026-01-15' AS nt_date), CAST(INTERVAL '0 seconds' AS nt_iv), ARRAY[CAST(3 AS nt_i64)], ARRAY[CAST('c' AS nt_str)], CAST(JSON '{"a":6,"b":"z"}' AS Struct(a nt_i64, b Nullable(nt_str))), MAP[CAST('k1' AS nt_str) => CAST(10 AS nt_i64)])`, u3, u1),
+		fmt.Sprintf(`(5, NULL, CAST(FALSE AS nt_bool), CAST(5 AS nt_i64), CAST(CAST('18446744073709551615' AS UINT64) AS nt_u64), CAST(2.25 AS nt_dec), CAST(2.5e0 AS nt_f64), CAST('ab' AS nt_str), CAST(X'ff' AS nt_bytes), %s, CAST(TIMESTAMP '2026-06-15T12:30:00.123456Z' AS nt_ts), CAST(DATE '2026-12-31' AS nt_date), CAST(90m AS nt_iv), ARRAY[CAST(1 AS nt_i64)], ARRAY[CAST('a' AS nt_str), CAST('b' AS nt_str)], CAST(JSON '{"a":5,"b":"y"}' AS Struct(a nt_i64, b Nullable(nt_str))), MAP[CAST('k2' AS nt_str) => CAST(50 AS nt_i64)])`, u3),
+		fmt.Sprintf(`(6, %s, CAST(TRUE AS nt_bool), CAST(5 AS nt_i64), CAST(CAST(1 AS UINT64) AS nt_u64), CAST(0.00 AS nt_dec), CAST(0.25e0 AS nt_f64), CAST('B' AS nt_str), CAST(X'01' AS nt_bytes), %s, CAST(TIMESTAMP '2026-01-14T19:00:00-05:00' AS nt_ts), CAST(DATE '2026-01-15' AS nt_date), CAST(0s AS nt_iv), ARRAY[CAST(3 AS nt_i64)], ARRAY[CAST('c' AS nt_str)], CAST(JSON '{"a":6,"b":"z"}' AS Struct(a nt_i64, b Nullable(nt_str))), MAP[CAST('k1' AS nt_str) => CAST(10 AS nt_i64)])`, u3, u1),
 	}
 	const nomCols = "(id, pid, c_bool, c_i64, c_u64, c_dec, c_f64, c_str, c_bytes, c_uuid, c_ts, c_date, c_iv, c_arr_i64, c_arr_str, c_struct, c_map)"
 	mustExec(
@@ -1914,8 +1914,8 @@ func TestAllNominalBaseTypesIndexEquivalence(t *testing.T) {
 		// Canonical TIMESTAMP: UTC, +09:00, and -05:00 representations of the same instant all match.
 		scalarPred("c_ts", "c_ts = CAST(TIMESTAMP '2026-01-15T00:00:00Z' AS nt_ts)", "c_ts ASC NULLS LAST"),
 		scalarPred("c_date", "c_date >= CAST(DATE '2026-01-15' AS nt_date) OR c_date IS NULL", "c_date DESC NULLS FIRST"),
-		// Canonical INTERVAL: '1 day' and '24 hours' both match.
-		scalarPred("c_iv", "c_iv = CAST(INTERVAL '24 hours' AS nt_iv)", "c_iv ASC NULLS FIRST"),
+		// Canonical INTERVAL: 1d and 24h both match.
+		scalarPred("c_iv", "c_iv = CAST(24h AS nt_iv)", "c_iv ASC NULLS FIRST"),
 		// Nominal Arrays: has, has_any, has_all (including empty ARRAY[]).
 		{
 			tag:      "c_arr_i64",
@@ -1999,7 +1999,7 @@ func TestAllNominalBaseTypesIndexEquivalence(t *testing.T) {
 	for _, end := range []queryprocessor.End{queryprocessor.Rollback, queryprocessor.Commit} {
 		err := p.Transaction(t.Context(), queryprocessor.Begin{Cap: authorizeDataTx(t, adminLP, tenant.Key{})}, func(itx *queryprocessor.Interactive) (queryprocessor.End, error) {
 			dmls := []string{
-				fmt.Sprintf("UPDATE %%s SET pid = %s, c_bool = CAST(TRUE AS nt_bool), c_dec = CAST(1.0 AS nt_dec), c_f64 = CAST(-0.0e0 AS nt_f64), c_ts = CAST(TIMESTAMP '2026-01-15T09:00:00+09:00' AS nt_ts), c_iv = CAST(INTERVAL '1 day' AS nt_iv), c_arr_i64 = ARRAY[CAST(1 AS nt_i64)], c_map = MAP[CAST('k1' AS nt_str) => CAST(10 AS nt_i64)] WHERE id = 4", u1),
+				fmt.Sprintf("UPDATE %%s SET pid = %s, c_bool = CAST(TRUE AS nt_bool), c_dec = CAST(1.0 AS nt_dec), c_f64 = CAST(-0.0e0 AS nt_f64), c_ts = CAST(TIMESTAMP '2026-01-15T09:00:00+09:00' AS nt_ts), c_iv = CAST(1d AS nt_iv), c_arr_i64 = ARRAY[CAST(1 AS nt_i64)], c_map = MAP[CAST('k1' AS nt_str) => CAST(10 AS nt_i64)] WHERE id = 4", u1),
 				"DELETE FROM %s WHERE id = 1",
 			}
 			for _, tmpl := range dmls {
@@ -2264,12 +2264,12 @@ func TestCompletedEventsPaginationProperty(t *testing.T) {
 	mustExec(tenant.Key{},
 		"CREATE TENANT TYPE tk_s AS STRING",
 		"CREATE STREAM gs (k INT64)",
-		"CREATE CONSUMER gc ON gs WITH (retry_delay_min = '0.001 seconds', retry_delay_max = '0.001 seconds')",
-		"CREATE QUEUE gq (k INT64) WITH (retry_delay_min = '0.001 seconds', retry_delay_max = '0.001 seconds')",
-		"CREATE SCHEDULE gsc WITH (cron = '0 0 * * *', retry_delay_min = '0.001 seconds', retry_delay_max = '0.001 seconds')",
+		"CREATE CONSUMER gc ON gs SET retry_delay_min = 1ms, retry_delay_max = 1ms",
+		"CREATE QUEUE gq (k INT64) SET retry_delay_min = 1ms, retry_delay_max = 1ms",
+		"CREATE SCHEDULE gsc SET cron = '0 0 * * *', retry_delay_min = 1ms, retry_delay_max = 1ms",
 		"CREATE STREAM ts (ws tk_s, k INT64) TENANT KEY (ws)",
-		"CREATE CONSUMER tc ON ts WITH (retry_delay_min = '0.001 seconds', retry_delay_max = '0.001 seconds')",
-		"CREATE QUEUE tq (ws tk_s, k INT64) TENANT KEY (ws) WITH (retry_delay_min = '0.001 seconds', retry_delay_max = '0.001 seconds')",
+		"CREATE CONSUMER tc ON ts SET retry_delay_min = 1ms, retry_delay_max = 1ms",
+		"CREATE QUEUE tq (ws tk_s, k INT64) TENANT KEY (ws) SET retry_delay_min = 1ms, retry_delay_max = 1ms",
 	)
 	tnAcme, err := p.ResolveTenant(t.Context(), "public.tk_s", "acme", dberr.Sprintf("the tenant of the test"))
 	if err != nil {
@@ -2328,7 +2328,7 @@ func TestCompletedEventsPaginationProperty(t *testing.T) {
 				case 1:
 					mustExec(tc.tn, fmt.Sprintf("TERM ON %s '%s' REASON 'r%d'", tc.obj, msg.Receipt, i))
 				case 2:
-					mustExec(tc.tn, fmt.Sprintf("NAK ON %s '%s' DELAY INTERVAL '0.001 seconds' REASON 'n%d'", tc.obj, msg.Receipt, i))
+					mustExec(tc.tn, fmt.Sprintf("NAK ON %s '%s' DELAY 1ms REASON 'n%d'", tc.obj, msg.Receipt, i))
 					if _, err := clk.Advance(time.Millisecond); err != nil {
 						t.Fatal(err)
 					}

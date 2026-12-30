@@ -35,7 +35,7 @@ func mintTestAdminPrincipal(t *testing.T, e *testNodeEnv) auth.LivePrincipal {
 	rawBytes[0] = 0x52
 	raw := "osmia_tok_" + base64.RawURLEncoding.EncodeToString(rawBytes[:])
 	sum := sha256.Sum256([]byte(raw))
-	sql := "CREATE TOKEN test_admin WITH (role = 'admin', sha256 = '" + hex.EncodeToString(sum[:]) + "')"
+	sql := "CREATE TOKEN test_admin SET role = 'admin', sha256 = '" + hex.EncodeToString(sum[:]) + "'"
 	if _, _, err := e.p.ExecuteCatalogTx(t.Context(), []queryprocessor.Step{{SQL: sql}}, nil, nil); err != nil {
 		t.Fatalf("create test admin token: %v", err)
 	}

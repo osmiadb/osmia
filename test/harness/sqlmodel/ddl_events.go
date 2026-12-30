@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 	"github.com/osmiadb/osmia/test/harness/history"
 )
 
@@ -71,8 +72,8 @@ func (d EventDef) Settings() string {
 	return fmt.Sprintf("%+v", q)
 }
 
-// Limits returns the max_size and max_size_per_tenant of d in bytes, or 0 for
-// no limit.
+// Limits returns the max_bytes and max_bytes_per_tenant of d in bytes, or 0
+// for no limit.
 func (d EventDef) Limits() (size, perTenant uint64) {
 	if d.Stream != nil {
 		s, _ := d.Stream.MaxSize.Get()
@@ -450,7 +451,7 @@ func (e *EventBatch) Alter(
 	return "", "", false, nil
 }
 
-// ApplyEventSettings applies the settings of SET (...) to d. An unsupported
+// ApplyEventSettings applies the settings of SET to d. An unsupported
 // setting fails with an error that NotRun reports.
 func ApplyEventSettings(d EventDef, settings []*syntax.Setting) error {
 	for _, st := range settings {
@@ -460,68 +461,106 @@ func ApplyEventSettings(d EventDef, settings []*syntax.Setting) error {
 		}
 		isNull := lit.Kind == syntax.LiteralNull
 		raw := lit.Text.Raw()
-		size := func() (opt.Val[uint64], error) {
+		size := func(allowLegacyString bool) (opt.Val[uint64], error) {
 			if isNull {
 				return opt.None[uint64](), nil
 			}
-			n, err := settingBytes(raw)
-			if err != nil {
-				return opt.None[uint64](), err
+			switch lit.Kind {
+			case syntax.LiteralSize:
+				n, err := ParseSizeBytes(raw)
+				if err != nil {
+					return opt.None[uint64](), err
+				}
+				return opt.Some(n), nil
+			case syntax.LiteralString:
+				if !allowLegacyString {
+					return opt.None[uint64](), fmt.Errorf("the size %q is not a size literal", raw)
+				}
+				n, err := settingBytes(raw)
+				if err != nil {
+					return opt.None[uint64](), err
+				}
+				return opt.Some(n), nil
+			case syntax.LiteralInt, syntax.LiteralDecimal, syntax.LiteralFloat,
+				syntax.LiteralBytes, syntax.LiteralBool, syntax.LiteralNull, syntax.LiteralInterval:
+				return opt.None[uint64](), fmt.Errorf("the size %q is not a size literal", raw)
 			}
-			return opt.Some(n), nil
+			return opt.None[uint64](), fmt.Errorf("the size %q is not a size literal", raw)
+		}
+		micros := func() (int64, error) {
+			switch lit.Kind {
+			case syntax.LiteralInterval:
+				iv, err := timeval.ParseUnitInterval(raw)
+				if err != nil {
+					return 0, err
+				}
+				return iv.Micros(), nil
+			case syntax.LiteralString:
+				return settingMicros(raw)
+			case syntax.LiteralInt, syntax.LiteralDecimal, syntax.LiteralFloat,
+				syntax.LiteralBytes, syntax.LiteralBool, syntax.LiteralNull, syntax.LiteralSize:
+				return 0, fmt.Errorf("the period %q is not an interval literal", raw)
+			}
+			return 0, fmt.Errorf("the period %q is not an interval literal", raw)
+		}
+		count := func() (opt.Val[uint64], error) {
+			if lit.Kind != syntax.LiteralInt {
+				return opt.None[uint64](), fmt.Errorf("the count %q is not an integer literal", raw)
+			}
+			return settingCount(raw)
 		}
 		var err error
 		switch q, name := d.Queue, st.Name.Name; {
-		case name == "max_size" && q != nil:
-			q.MaxSize, err = size()
-		case name == "max_size" && q == nil:
-			d.Stream.MaxSize, err = size()
-		case name == "max_size_per_tenant" && q != nil:
-			q.MaxSizePerTenant, err = size()
-		case name == "max_size_per_tenant" && q == nil:
-			d.Stream.MaxSizePerTenant, err = size()
+		case (name == "max_bytes" || name == "max_size") && q != nil:
+			q.MaxSize, err = size(name == "max_size")
+		case (name == "max_bytes" || name == "max_size") && q == nil:
+			d.Stream.MaxSize, err = size(name == "max_size")
+		case (name == "max_bytes_per_tenant" || name == "max_size_per_tenant") && q != nil:
+			q.MaxSizePerTenant, err = size(name == "max_size_per_tenant")
+		case (name == "max_bytes_per_tenant" || name == "max_size_per_tenant") && q == nil:
+			d.Stream.MaxSizePerTenant, err = size(name == "max_size_per_tenant")
 		case name == "max_age" && q == nil && isNull:
 			d.Stream.MaxAge = opt.None[ids.DurationMicros]()
 		case name == "max_age" && q == nil:
 			var age int64
-			age, err = settingMicros(raw)
+			age, err = micros()
 			if err == nil {
 				d.Stream.MaxAge = opt.Some(ids.DurationMicros(age))
 			}
-		case name == "on_full" && q == nil && raw == "REJECT":
+		case name == "on_full" && q == nil && lit.Kind == syntax.LiteralString && raw == "REJECT":
 			d.Stream.OnFull = catalog.OnFullReject
-		case name == "on_full" && q == nil && raw == "DROP_OLDEST":
+		case name == "on_full" && q == nil && lit.Kind == syntax.LiteralString && raw == "DROP_OLDEST":
 			d.Stream.OnFull = catalog.OnFullDropOldest
-		case name == "max_inflight" && q != nil:
-			q.MaxInflight, err = settingCount(raw)
-		case name == "max_inflight_per_tenant" && q != nil:
-			q.MaxInflightPerTenant, err = settingCount(raw)
-		case name == "max_deliver" && q != nil:
+		case (name == "max_delivering" || name == "max_inflight") && q != nil:
+			q.MaxInflight, err = count()
+		case (name == "max_delivering_per_tenant" || name == "max_inflight_per_tenant") && q != nil:
+			q.MaxInflightPerTenant, err = count()
+		case name == "max_deliver" && q != nil && lit.Kind == syntax.LiteralInt:
 			q.MaxDeliver, err = strconv.ParseUint(raw, 10, 64)
 		case name == "ack_wait" && q != nil:
 			var wait int64
-			wait, err = settingMicros(raw)
+			wait, err = micros()
 			q.AckWait = ids.DurationMicros(wait)
 		case name == "retry_delay_min" && q != nil:
 			var delay int64
-			delay, err = settingMicros(raw)
+			delay, err = micros()
 			q.RetryDelayMin = ids.DurationMicros(delay)
 		case name == "retry_delay_max" && q != nil:
 			var delay int64
-			delay, err = settingMicros(raw)
+			delay, err = micros()
 			q.RetryDelayMax = ids.DurationMicros(delay)
-		case name == "dead_letter_max_size" && q != nil:
-			q.DeadLetterMaxSize, err = size()
+		case (name == "dead_letter_max_bytes" || name == "dead_letter_max_size") && q != nil:
+			q.DeadLetterMaxSize, err = size(name == "dead_letter_max_size")
 		case name == "completed_max_age" && q != nil && isNull:
 			q.CompletedMaxAge = opt.None[ids.DurationMicros]()
 		case name == "completed_max_age" && q != nil:
 			var age int64
-			age, err = settingMicros(raw)
+			age, err = micros()
 			if err == nil {
 				q.CompletedMaxAge = opt.Some(ids.DurationMicros(age))
 			}
-		case name == "completed_max_size" && q != nil:
-			q.CompletedMaxSize, err = size()
+		case (name == "completed_max_bytes" || name == "completed_max_size") && q != nil:
+			q.CompletedMaxSize, err = size(name == "completed_max_size")
 		default:
 			return NotRunForm("the setting %s = %s of a %s", name, raw, d.Kind())
 		}

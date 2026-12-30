@@ -316,11 +316,11 @@ var (
 		"DATE '2026-12-31'",
 	}
 	iintervalValues = []string{
-		"INTERVAL '-2 hours'",
-		"INTERVAL '0 seconds'",
-		"INTERVAL '90 minutes'",
-		"INTERVAL '1 day'",
-		"INTERVAL '24 hours'",
+		"(-2h)",
+		"0s",
+		"90m",
+		"1d",
+		"24h",
 	}
 	iuuidValues = []string{
 		"UUID '00000000-0000-4000-8000-000000000000'",
@@ -1347,7 +1347,7 @@ func (g *IndexGen) UpdateSameRowChain() []Twin {
 	row.u = g.newU(tb, row)
 	row.a, row.s = g.newAS(tb, row)
 	step1 := " SET a = " + row.a + ", b = 2, s = " + row.s + ", u = " + row.u +
-		", d = 1.0, f = -0.0e0, ts = TIMESTAMP '2026-01-15T09:00:00+09:00', dt = DATE '2026-01-15', iv = INTERVAL '1 day'" +
+		", d = 1.0, f = -0.0e0, ts = TIMESTAMP '2026-01-15T09:00:00+09:00', dt = DATE '2026-01-15', iv = 1d" +
 		", uu = UUID '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091', by = X'00ff', ok = TRUE, u64 = CAST('18446744073709551615' AS UINT64)" +
 		", ni = CAST(1 AS ig_i64), ns = CAST('a' AS ig_str)" +
 		", tags = ARRAY[1, 2], names = ARRAY['a', 'b'], ntags = ARRAY[CAST(1 AS ig_i64), CAST(2 AS ig_i64)]" +
@@ -1363,7 +1363,7 @@ func (g *IndexGen) UpdateSameRowChain() []Twin {
 	row.a, row.s = g.newAS(tb, row)
 	step3 := " SET a = " + row.a + ", b = " + g.bValue() + ", s = " + row.s + ", u = " + row.u +
 		", d = 1.00, f = 0e0, ts = TIMESTAMP '2026-01-15T00:00:00Z', dt = " + g.typedValue(dateKind) +
-		", iv = INTERVAL '24 hours', uu = " + g.typedValue(uuidKind) + ", by = " + g.typedValue(bytesKind) +
+		", iv = 24h, uu = " + g.typedValue(uuidKind) + ", by = " + g.typedValue(bytesKind) +
 		", ok = " + g.typedValue(boolKind) + ", u64 = " + g.typedValue(uint64Kind) +
 		", ni = " + g.nomIntValue() + ", ns = " + g.typedValue(nomStringKind) +
 		", tags = ARRAY[2], names = ARRAY['b'], ntags = ARRAY[CAST(2 AS ig_i64)]" +

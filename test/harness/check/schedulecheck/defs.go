@@ -24,23 +24,55 @@ func scheduleSettings(d *catalog.Schedule, settings []*syntax.Setting) error {
 			return sqlmodel.NotRunForm("the value of the setting %s that is not a literal", st.Name.Name)
 		}
 		text := lit.Text.Raw()
+		size := func(allowLegacyString bool) (uint64, error) {
+			switch lit.Kind {
+			case syntax.LiteralSize:
+				return sqlmodel.ParseSizeBytes(text)
+			case syntax.LiteralString:
+				if allowLegacyString {
+					return sizeOfText(text)
+				}
+			case syntax.LiteralInt, syntax.LiteralDecimal, syntax.LiteralFloat,
+				syntax.LiteralBytes, syntax.LiteralBool, syntax.LiteralNull, syntax.LiteralInterval:
+			}
+			return 0, fmt.Errorf("the value %q is not a size literal", text)
+		}
+		interval := func() (timeval.Interval, error) {
+			switch lit.Kind {
+			case syntax.LiteralInterval:
+				return timeval.ParseUnitInterval(text)
+			case syntax.LiteralString:
+				return timeval.ParseInterval(text)
+			case syntax.LiteralInt, syntax.LiteralDecimal, syntax.LiteralFloat,
+				syntax.LiteralBytes, syntax.LiteralBool, syntax.LiteralNull, syntax.LiteralSize:
+			}
+			return timeval.Interval{}, fmt.Errorf("the value %q is not an interval literal", text)
+		}
 		var err error
 		switch name := st.Name.Name; name {
 		case "cron":
-			d.Cron = text
+			if lit.Kind != syntax.LiteralString {
+				err = fmt.Errorf("the value %q is not a string literal", text)
+			} else {
+				d.Cron = text
+			}
 		case "time_zone":
-			d.TimeZone = text
-		case "max_size":
-			d.MaxSizeBytes, err = sizeOfText(text)
-		case "completed_max_size":
+			if lit.Kind != syntax.LiteralString {
+				err = fmt.Errorf("the value %q is not a string literal", text)
+			} else {
+				d.TimeZone = text
+			}
+		case "max_bytes", "max_size":
+			d.MaxSizeBytes, err = size(name == "max_size")
+		case "completed_max_bytes", "completed_max_size":
 			var sz uint64
-			sz, err = sizeOfText(text)
+			sz, err = size(name == "completed_max_size")
 			if err == nil {
 				d.CompletedMaxSize = opt.Some(sz)
 			}
 		case "ack_wait", "retry_delay_min", "retry_delay_max", "completed_max_age":
 			var iv timeval.Interval
-			iv, err = timeval.ParseInterval(text)
+			iv, err = interval()
 			if err == nil {
 				switch name {
 				case "ack_wait":
@@ -53,11 +85,15 @@ func scheduleSettings(d *catalog.Schedule, settings []*syntax.Setting) error {
 					d.CompletedMaxAge = opt.Some(ids.DurationMicros(iv.Micros()))
 				}
 			}
-		case "max_inflight", "max_deliver", "max_defer":
+		case "max_delivering", "max_inflight", "max_deliver", "max_defer":
+			if lit.Kind != syntax.LiteralInt {
+				err = fmt.Errorf("the value %q is not an integer literal", text)
+				break
+			}
 			var n uint64
 			n, err = strconv.ParseUint(text, 10, 64)
 			switch name {
-			case "max_inflight":
+			case "max_delivering", "max_inflight":
 				d.MaxInflight = opt.Some(n)
 			case "max_deliver":
 				d.MaxDeliver = n

@@ -809,9 +809,9 @@ func TestTypeOfSkipsRuntimeValidationForRefusalProbes(t *testing.T) {
 	st := analyticsProbeState(t)
 	from := history.TimestampValue(1774483200, 0)
 	to := history.TimestampValue(1774483200+86400, 0)
-	iv30m := sqlmodel.IntervalValue(must(timeval.ParseInterval("30 minutes")))
+	iv30m := sqlmodel.IntervalValue(must(timeval.ParseUnitInterval("30m")))
 	sel := "SELECT date_trunc('hour', e.at, 'UTC') AS b, count(*) AS c FROM an_probe AS e GROUP BY b FILL FROM $p1 TO $p2 "
-	tb := "SELECT time_bucket(INTERVAL '1 hour', e.at) AS b, count(*) AS c FROM an_probe AS e GROUP BY b FILL FROM $p1 TO $p2 "
+	tb := "SELECT time_bucket(1h, e.at) AS b, count(*) AS c FROM an_probe AS e GROUP BY b FILL FROM $p1 TO $p2 "
 
 	// Every request(...) refusal shape from analytics_load.go binds cleanly and
 	// is refused by sqlmodel.Fill with INVALID_REQUEST.
@@ -823,9 +823,8 @@ func TestTypeOfSkipsRuntimeValidationForRefusalProbes(t *testing.T) {
 		{"mismatched step unit", sel + "STEP '1 day' TIME ZONE 'UTC'", []sqlmodel.Value{from, to}},
 		{"missing fill time zone", sel + "STEP '1 hour'", []sqlmodel.Value{from, to}},
 		{"mismatched fill time zone", sel + "STEP '1 hour' TIME ZONE 'Europe/London'", []sqlmodel.Value{from, to}},
-		{"time_bucket with time zone", tb + "STEP '1 hour' TIME ZONE 'UTC'", []sqlmodel.Value{from, to}},
 		{"time_bucket unit step with time zone", tb + "STEP 1h TIME ZONE 'UTC'", []sqlmodel.Value{from, to}},
-		{"time_bucket mismatched width", "SELECT time_bucket($p3, e.at) AS b, count(*) AS c FROM an_probe AS e GROUP BY b FILL FROM $p1 TO $p2 STEP '1 hour'", []sqlmodel.Value{from, to, iv30m}},
+		{"time_bucket mismatched width", "SELECT time_bucket($p3, e.at) AS b, count(*) AS c FROM an_probe AS e GROUP BY b FILL FROM $p1 TO $p2 STEP 1h", []sqlmodel.Value{from, to, iv30m}},
 		{"fill without trunc or bucket", "SELECT e.at AS b, count(*) AS c FROM an_probe AS e GROUP BY b FILL FROM $p1 TO $p2 STEP '1 hour'", []sqlmodel.Value{from, to}},
 	} {
 		t.Run("request/"+tc.name, func(t *testing.T) {
@@ -853,13 +852,11 @@ func TestTypeOfSkipsRuntimeValidationForRefusalProbes(t *testing.T) {
 		{"null from", sel + "STEP '1 hour' TIME ZONE 'UTC'", []sqlmodel.Value{history.NullValue(), to}, sqlmodel.FailInvalid},
 		{"invalid zone param", "SELECT date_trunc('hour', e.at, $p3) AS b, count(*) AS c FROM an_probe AS e GROUP BY b FILL FROM $p1 TO $p2 STEP '1 hour' TIME ZONE $p3", []sqlmodel.Value{from, to, history.StringValue("Mars/Olympus_Mons")}, sqlmodel.FailInvalid},
 		{"null zone param", "SELECT date_trunc('hour', e.at, $p3) AS b, count(*) AS c FROM an_probe AS e GROUP BY b FILL FROM $p1 TO $p2 STEP '1 hour' TIME ZONE $p3", []sqlmodel.Value{from, to, history.NullValue()}, sqlmodel.FailInvalid},
-		{"negative step", tb + "STEP '-1 hour'", []sqlmodel.Value{from, to}, sqlmodel.FailInvalid},
 		{"negative unit step", tb + "STEP -1h", []sqlmodel.Value{from, to}, sqlmodel.FailInvalid},
 		{"zero unit step", tb + "STEP 0s", []sqlmodel.Value{from, to}, sqlmodel.FailInvalid},
 		{"sub-microsecond unit step", tb + "STEP 0.1us", []sqlmodel.Value{from, to}, sqlmodel.FailInvalid},
 		{"overflow unit step", tb + "STEP 315576000001s", []sqlmodel.Value{from, to}, sqlmodel.FailRange},
 		{"underflow unit step", tb + "STEP -315576000001s", []sqlmodel.Value{from, to}, sqlmodel.FailRange},
-		{"overflow string step", tb + "STEP '315576000001 seconds'", []sqlmodel.Value{from, to}, sqlmodel.FailRange},
 		{"approx_percentile above 1", "SELECT approx_percentile(e.f, 1.5) AS q FROM an_probe AS e", nil, sqlmodel.FailRange},
 		{"approx_percentile below 0", "SELECT approx_percentile(e.f, -0.1) AS q FROM an_probe AS e", nil, sqlmodel.FailRange},
 		{"approx_percentile size fractional byte", "SELECT approx_percentile(e.f, 0.5B) AS q FROM an_probe AS e", nil, sqlmodel.FailInvalid},
@@ -912,7 +909,7 @@ func TestTypeOfSkipsRuntimeValidationForRefusalProbes(t *testing.T) {
 		})
 	}
 	// time_bucket with a negative literal interval binds to TIMESTAMP and fails Run with FailInvalid.
-	tbBind, err := sqlmodel.Bind(st.Catalog(), parse(t, "SELECT time_bucket(INTERVAL '-1 hour', TIMESTAMP '2026-01-01T00:00:00Z') FROM an_probe AS e"), nil)
+	tbBind, err := sqlmodel.Bind(st.Catalog(), parse(t, "SELECT time_bucket(-1h, TIMESTAMP '2026-01-01T00:00:00Z') FROM an_probe AS e"), nil)
 	if err != nil {
 		t.Fatalf("Bind negative time_bucket failed: %v", err)
 	}
@@ -978,7 +975,7 @@ func TestTypeOfDoesNotShortCircuitLaterArms(t *testing.T) {
 		{"case to_timestamp", "SELECT CASE WHEN to_timestamp(DATE '2026-01-01', 'UTC') = TIMESTAMP '2026-01-01T00:00:00Z' THEN 1 WHEN date_part('millennium', e.at, 'UTC') = 1 THEN 2 ELSE 3 END FROM an_probe AS e"},
 		{"case parse_timestamp", "SELECT CASE WHEN parse_timestamp('2026-01-01', 'UTC') = TIMESTAMP '2026-01-01T00:00:00Z' THEN 1 WHEN date_part('millennium', e.at, 'UTC') = 1 THEN 2 ELSE 3 END FROM an_probe AS e"},
 		{"case add_months", "SELECT CASE WHEN add_months(DATE '2026-01-01', 1) = DATE '2026-02-01' THEN 1 WHEN date_part('millennium', e.at, 'UTC') = 1 THEN 2 ELSE 3 END FROM an_probe AS e"},
-		{"case time_bucket", "SELECT CASE WHEN time_bucket(INTERVAL '1 hour', e.at) = TIMESTAMP '2026-01-01T00:00:00Z' THEN 1 WHEN date_part('millennium', e.at, 'UTC') = 1 THEN 2 ELSE 3 END FROM an_probe AS e"},
+		{"case time_bucket", "SELECT CASE WHEN time_bucket(1h, e.at) = TIMESTAMP '2026-01-01T00:00:00Z' THEN 1 WHEN date_part('millennium', e.at, 'UTC') = 1 THEN 2 ELSE 3 END FROM an_probe AS e"},
 		{"case coalesce percentile", "SELECT CASE WHEN COALESCE(percentile(e.n, 0.5), 1.5) = 0.0 THEN 1 WHEN date_part('millennium', e.at, 'UTC') = 1 THEN 2 ELSE 3 END FROM an_probe AS e"},
 		{"case in approx_percentile", "SELECT CASE WHEN approx_percentile(e.f, 0.5) IN (0.0, 1.0) THEN 1 WHEN date_part('millennium', e.at, 'UTC') = 1 THEN 2 ELSE 3 END FROM an_probe AS e"},
 	} {

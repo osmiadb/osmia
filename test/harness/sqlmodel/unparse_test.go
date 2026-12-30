@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
@@ -200,4 +201,41 @@ func TestUnparsePrintsTheAliasOrderAndLimitOfAWrite(t *testing.T) {
 		`UPDATE "u" AS "a" SET "w" = "a"."w" + 1 WHERE "a"."k" < 3 ORDER BY "a"."k" DESC NULLS FIRST RETURNING "a"."k" AS "k", "a"."w" AS "v", "a"."s" AS "s", "a"."o" AS "o"`)
 	checkUnparse(t, snap, cur, st, "DELETE FROM t AS a ORDER BY a.v LIMIT 2 RETURNING a.*", nil,
 		`DELETE FROM "u" AS "a" ORDER BY "a"."w" NULLS LAST LIMIT 2 RETURNING "a"."k" AS "k", "a"."w" AS "v", "a"."s" AS "s", "a"."o" AS "o"`)
+}
+
+func TestUnparseFormatsIntervalLiteralsAsUnitForm(t *testing.T) {
+	snap := snapshot(t)
+	cur := renamed(t, snap)
+	st := state(t, cur)
+	checkUnparse(t, snap, cur, st, "SELECT 1d2h AS a, 0s AS b, -1h30m AS c, 1d - -1h30m AS d FROM t ORDER BY k LIMIT 1", nil,
+		`SELECT 1d2h AS "a", 0s AS "b", -1h30m AS "c", 1d - (-1h30m) AS "d" FROM "u" AS "t" ORDER BY "t"."k" NULLS LAST LIMIT 1`)
+
+	q := parse(t, "SELECT 1 AS a, 2 AS b, 3 AS c, 4 AS d FROM t ORDER BY k LIMIT 1").(*syntax.Query)
+	items := q.Selects[0].Items
+	items[0].Expr = &syntax.TypedLiteral{Type: syntax.TypeInterval, Text: syntax.NewLiteralText("1d2h")}
+	items[1].Expr = &syntax.TypedLiteral{Type: syntax.TypeInterval, Text: syntax.NewLiteralText("0s")}
+	items[2].Expr = &syntax.TypedLiteral{Type: syntax.TypeInterval, Text: syntax.NewLiteralText("-1h30m")}
+	items[3].Expr = &syntax.Fold{
+		First: &syntax.TypedLiteral{Type: syntax.TypeInterval, Text: syntax.NewLiteralText("1d")},
+		Steps: []syntax.Step{{
+			Op: syntax.OpSub,
+			Y:  &syntax.TypedLiteral{Type: syntax.TypeInterval, Text: syntax.NewLiteralText("-1h30m")},
+		}},
+	}
+	b := must(sqlmodel.Bind(snap, q, nil))
+	want := `SELECT 1d2h AS "a", 0s AS "b", (-1h30m) AS "c", 1d - (-1h30m) AS "d" FROM "u" AS "t" ORDER BY "t"."k" NULLS LAST LIMIT 1`
+	got, err := sqlmodel.Unparse(b, cur)
+	if err != nil {
+		t.Fatalf("Unparse(TypedLiteral interval): %v", err)
+	}
+	if got != want {
+		t.Errorf("Unparse(TypedLiteral interval)\n got %s\nwant %s", got, want)
+	}
+	again, err := sqlmodel.Bind(cur, parse(t, got), nil)
+	if err != nil {
+		t.Fatalf("Bind %q: %v", got, err)
+	}
+	if snapRun, textRun := run(t, b, st), run(t, again, st); !reflect.DeepEqual(snapRun, textRun) {
+		t.Errorf("TypedLiteral interval\nthe statement of the snapshot gives %+v\nits text for the catalog gives %+v", snapRun, textRun)
+	}
 }

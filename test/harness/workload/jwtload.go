@@ -249,8 +249,8 @@ func (p JWTLoadPlan) SetupOps(jwksURL, anySHA, noAnySHA string) []TxOp {
 		"GRANT FENCE ON TENANT TYPE h_tenant TO " + JWTRoleFence,
 		"GRANT CONSUME ON CONSUMER " + JWTConsumerStr + " TO " + JWTRoleConsume,
 		"GRANT EMIT ON STREAM " + JWTStreamStr + " TO " + JWTRoleConsume,
-		"CREATE TOKEN " + JWTStaticAny + " WITH (role = '" + JWTRoleStaticA + "', sha256 = '" + anySHA + "')",
-		"CREATE TOKEN " + JWTStaticNoAny + " WITH (role = '" + JWTRoleStaticN + "', sha256 = '" + noAnySHA + "')",
+		"CREATE TOKEN " + JWTStaticAny + " SET role = '" + JWTRoleStaticA + "', sha256 = '" + anySHA + "'",
+		"CREATE TOKEN " + JWTStaticNoAny + " SET role = '" + JWTRoleStaticN + "', sha256 = '" + noAnySHA + "'",
 	}
 	issSQL := make([]string, 0, len(p.Issuers))
 	for _, spec := range p.Issuers {
@@ -268,7 +268,7 @@ func (p JWTLoadPlan) SetupOps(jwksURL, anySHA, noAnySHA string) []TxOp {
 		if spec.TenantType != "" {
 			opts = append(opts, "tenant_type = '"+spec.TenantType+"'", "tenant_claim = '"+spec.TenantClaim+"'")
 		}
-		issSQL = append(issSQL, fmt.Sprintf("CREATE TOKEN ISSUER %s FOR '%s' WITH (%s)", spec.Name, spec.Issuer, strings.Join(opts, ", ")))
+		issSQL = append(issSQL, fmt.Sprintf("CREATE TOKEN ISSUER %s FOR '%s' SET %s", spec.Name, spec.Issuer, strings.Join(opts, ", ")))
 	}
 	return []TxOp{
 		ddl(JWTMarkerBase+1, schemaSQL...),
@@ -347,7 +347,7 @@ func AlterStrIssuerOp() TxOp {
 	return TxOp{
 		Body: ExecuteTxBody{
 			Mode:        BatchReadWrite(),
-			Steps:       []history.Step{{SQL: "ALTER TOKEN ISSUER " + JWTIssStr + " SET (audience = '" + JWTAudienceV2 + "')"}},
+			Steps:       []history.Step{{SQL: "ALTER TOKEN ISSUER " + JWTIssStr + " SET audience = '" + JWTAudienceV2 + "'"}},
 			Emits:       nil,
 			Settlements: nil,
 			Idempotency: opt.Some(BatchIdempotency{Key: DDLMarkerKey(JWTMarkerBase + 10), TTLSeconds: 0}),
@@ -386,7 +386,7 @@ func (p JWTLoadPlan) RecreateDropIssuerOp(jwksURL, aud string) TxOp {
 	for i, r := range spec.Roles {
 		quoted[i] = "'" + r + "'"
 	}
-	sql := fmt.Sprintf("CREATE TOKEN ISSUER %s FOR '%s' WITH (jwks_url = '%s', audience = '%s', roles = ARRAY[%s], tenant_type = '%s', tenant_claim = '%s')",
+	sql := fmt.Sprintf("CREATE TOKEN ISSUER %s FOR '%s' SET jwks_url = '%s', audience = '%s', roles = ARRAY[%s], tenant_type = '%s', tenant_claim = '%s'",
 		spec.Name, spec.Issuer, jwksURL, aud, strings.Join(quoted, ", "), spec.TenantType, spec.TenantClaim)
 	return TxOp{
 		Body: ExecuteTxBody{

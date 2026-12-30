@@ -66,10 +66,10 @@ const anDangling = "h_acct/-9"
 // so that an event with a value past a small one overflows, and plan 5 has
 // no offset.
 var anPlans = [][]string{
-	{"1", "TRUE", "10", "10", "0.50", "0.25", "INTERVAL '100 seconds'"},
-	{"2", "FALSE", "-1000", "0", "-3.25", "-2.5", "INTERVAL '1 day'"},
-	{"3", "TRUE", "9223372036854775802", "18446744073709551610", "999999999999999999999999999999999999.00", "1.7e308", "INTERVAL '3652000 days'"},
-	{"4", "TRUE", "-9223372036854775803", "0", "-999999999999999999999999999999999999.00", "-1.7e308", "INTERVAL '-3652000 days'"},
+	{"1", "TRUE", "10", "10", "0.50", "0.25", "100s"},
+	{"2", "FALSE", "-1000", "0", "-3.25", "-2.5", "1d"},
+	{"3", "TRUE", "9223372036854775802", "18446744073709551610", "999999999999999999999999999999999999.00", "1.7e308", "3652000d"},
+	{"4", "TRUE", "-9223372036854775803", "0", "-999999999999999999999999999999999999.00", "-1.7e308", "-3652000d"},
 	{"5", "FALSE", "NULL", "NULL", "NULL", "NULL", "NULL"},
 }
 
@@ -294,9 +294,9 @@ func (p *Planner) anFill(rng *rand.Rand, name, cross string) history.Step {
 		widths := []struct {
 			text   string
 			micros int64
-		}{{"15 minutes", 15 * 60e6}, {"1 hour", 3600e6}, {"90 seconds", 90e6}, {"1 day 2 hours", 26 * 3600e6}}
+		}{{"15m", 15 * 60e6}, {"1h", 3600e6}, {"90s", 90e6}, {"1d2h", 26 * 3600e6}}
 		wd := widths[rng.IntN(len(widths))]
-		key = "time_bucket(INTERVAL '" + wd.text + "', e.at"
+		key = "time_bucket(" + wd.text + ", e.at"
 		if rng.IntN(2) == 0 {
 			key += ", " + Mark(len(g.params))
 			g.params = append(g.params, history.TimestampValue(win[0]+rng.Int64N(3600), int32(rng.IntN(1000))*1000))
@@ -337,7 +337,7 @@ func (p *Planner) anFill(rng *rand.Rand, name, cross string) history.Step {
 	}
 	g.w(" GROUP BY b FILL FROM ", Mark(at), " TO ", Mark(at+1))
 	if timeBucket {
-		g.w(" STEP '", unit, "'")
+		g.w(" STEP ", unit)
 	} else {
 		step := unit
 		if rng.IntN(2) == 0 {
@@ -494,7 +494,7 @@ func AnRefusals(tn string, from int64) []TxOp {
 	ev := AnEv(RefTypeName(tn))
 	f, to := history.TimestampValue(from, 0), history.TimestampValue(from+86400, 0)
 	sel := "SELECT date_trunc('hour', e.at, 'UTC') AS b, count(*) AS c FROM " + ev + " AS e GROUP BY b FILL FROM $p1 TO $p2 "
-	tb := "SELECT time_bucket(INTERVAL '1 hour', e.at) AS b, count(*) AS c FROM " + ev + " AS e GROUP BY b FILL FROM $p1 TO $p2 "
+	tb := "SELECT time_bucket(1h, e.at) AS b, count(*) AS c FROM " + ev + " AS e GROUP BY b FILL FROM $p1 TO $p2 "
 	query := func(sql string, params ...history.Value) TxOp {
 		return QueryStepOp(tn, history.Step{SQL: sql, Params: params})
 	}
@@ -505,14 +505,14 @@ func AnRefusals(tn string, from int64) []TxOp {
 		request(sel+"STEP '1 day' TIME ZONE 'UTC'", f, to),
 		request(sel+"STEP '1 hour'", f, to),
 		request(sel+"STEP '1 hour' TIME ZONE 'Europe/London'", f, to),
-		request(tb+"STEP '1 hour' TIME ZONE 'UTC'", f, to),
-		request("SELECT time_bucket($p3, e.at) AS b, count(*) AS c FROM "+ev+" AS e GROUP BY b FILL FROM $p1 TO $p2 STEP '1 hour'", f, to, intervalValue(1800e6)),
+		request(tb+"STEP 1h TIME ZONE 'UTC'", f, to),
+		request("SELECT time_bucket($p3, e.at) AS b, count(*) AS c FROM "+ev+" AS e GROUP BY b FILL FROM $p1 TO $p2 STEP 1h", f, to, intervalValue(1800e6)),
 		request("SELECT e.at AS b, count(*) AS c FROM "+ev+" AS e GROUP BY b FILL FROM $p1 TO $p2 STEP '1 hour'", f, to),
 		query(sel+"STEP '2 hours' TIME ZONE 'UTC'", f, to),
 		query(sel+"STEP '1 hour' TIME ZONE 'UTC'", to, f),
 		query(sel+"STEP '1 hour' TIME ZONE 'UTC'", history.NullValue(), to),
 		query("SELECT date_trunc('hour', e.at, $p3) AS b, count(*) AS c FROM "+ev+" AS e GROUP BY b FILL FROM $p1 TO $p2 STEP '1 hour' TIME ZONE $p3", f, to, history.StringValue("Mars/Olympus_Mons")),
-		query(tb+"STEP '-1 hour'", f, to),
+		query(tb+"STEP -1h", f, to),
 		query("SELECT approx_percentile(e.f, 1.5) AS q FROM " + ev + " AS e"),
 		query("SELECT approx_percentile(e.f, -0.1) AS q FROM " + ev + " AS e"),
 	}

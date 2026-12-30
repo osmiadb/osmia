@@ -3,6 +3,7 @@ package harness
 import (
 	"errors"
 	"fmt"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/opt"
 	"path/filepath"
 	"slices"
@@ -96,12 +97,11 @@ func TestEachLifeWritesALineToTheLogOfTheTest(t *testing.T) {
 func TestAProgressWritesALineAtLeastOnceInProgressEvery(t *testing.T) {
 	var lines []string
 	logf := func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
-	start := time.Date(2026, time.December, 11, 0, 0, 0, 0, time.UTC)
-	now := start
-	p := startProgress(logf, func() time.Time { return now }, 5, "crash points of a recording")
+	var elapsed time.Duration
+	p := startProgress(logf, func() clock.Mono { return clock.MonoFromElapsed(elapsed) }, 5, "crash points of a recording")
 	// The checks end 30s, 61s, 110s, 121s, and 122s after the start.
 	for _, after := range []time.Duration{30 * time.Second, progressEvery + time.Second, progressEvery + 50*time.Second, 2*progressEvery + time.Second, 2*progressEvery + 2*time.Second} {
-		now = start.Add(after)
+		elapsed = after
 		p.step()
 	}
 	want := []string{

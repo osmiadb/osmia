@@ -224,6 +224,64 @@ func TestTheStoreRunsTheRewriteAtItsTime(t *testing.T) {
 	})
 }
 
+type wallJumpClock struct {
+	*clock.Virtual
+	wallOffset atomic.Int64
+}
+
+func (c *wallJumpClock) WallNow() clock.Wall {
+	return c.Virtual.WallNow().Add(time.Duration(c.wallOffset.Load()))
+}
+
+func TestEngineStoreStatsNonLiveIgnoresWallJump(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := ownerFixed()
+		f.Level0MergeRuns = 3
+		mem := vfs.NewMem()
+		v := clock.NewVirtual(clock.Real{})
+		start := v.Freeze().Now.Time()
+		ex := backgroundtest.New(t, v)
+		tl := kv.LiveTimeline{
+			ID:  kv.TimelineID{1},
+			Now: func() time.Duration { return max(0, v.WallNow().Time().Sub(start)) },
+		}
+		s, err := kv.OpenWith(mem, "kv", kv.Options{Clock: v, Timeline: tl, Group: keyspace.Group, Executor: ex}, &f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeKeys(t, s, 0, 100)
+		flush(t, s)
+		writeKeys(t, s, 200, 1)
+		var b kv.Batch
+		b.DeleteRange([]byte("key 00010"), []byte("key 00012"))
+		write(t, s, &b)
+		writeKeys(t, s, 201, 1)
+		flush(t, s)
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		clk := &wallJumpClock{Virtual: v}
+		is, err := kv.OpenWith(mem, "kv", kv.Options{Clock: clk, Timeline: kv.InspectMode{}, Group: keyspace.Group, Executor: ex}, &f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = is.Close() }()
+
+		clk.wallOffset.Store(-int64(time.Hour))
+		if _, err := v.Advance(15 * time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		if st := stats(t, is); st.DeletedDataFiles != 1 || st.DeletedDataOldestAge != 15*time.Minute {
+			t.Fatalf("after -1h wall jump and +15m mono, Stats = %+v, want DeletedDataFiles=1 DeletedDataOldestAge=15m", st)
+		}
+		clk.wallOffset.Store(int64(time.Hour))
+		if st := stats(t, is); st.DeletedDataFiles != 1 || st.DeletedDataOldestAge != 15*time.Minute {
+			t.Fatalf("after +1h wall jump, Stats = %+v, want DeletedDataFiles=1 DeletedDataOldestAge=15m", st)
+		}
+	})
+}
+
 // TestTheStoreStartsAStepWhenTheSpaceComesBack freezes a memtable on a disk
 // with no free space. The stage does not start the flush, and the store
 // does not break. When the space comes back, the stage starts the flush

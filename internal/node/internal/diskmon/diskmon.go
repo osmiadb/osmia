@@ -28,9 +28,9 @@
 //     returns errors.ErrUnsupported.
 //   - The forecast ring keeps up to ForecastSlots (64) (at, margin) samples
 //     over ForecastWindow (1h), spaced at least ForecastWindow/ForecastSlots
-//     apart. Backward clock jumps prune samples after the new clock reading.
-//     Entry uses a 72h horizon and exit uses a 76h horizon with exact 128-bit
-//     integer arithmetic via math/bits.Mul64.
+//     apart, measured on the monotonic clock. Entry uses a 72h horizon and
+//     exit uses a 76h horizon with exact 128-bit integer arithmetic via
+//     math/bits.Mul64.
 //   - While the margin is positive and the ring spans less than
 //     SampleInterval, an active disk_space_low is kept unless the margin is
 //     strictly greater than that of the oldest sample. Leaving DISK_FULL does
@@ -128,7 +128,7 @@ type signedBytes struct {
 }
 
 type sample struct {
-	at     clock.Wall
+	at     clock.Mono
 	margin signedBytes
 }
 
@@ -350,7 +350,7 @@ func (m *Monitor) refresh() error {
 	case err != nil:
 		statErr = fmt.Errorf("read the free space of the data directory %s: %w", m.dir, err)
 	default:
-		now := m.clk.WallNow()
+		now := m.clk.MonoNow()
 		avail = space.Avail
 		stop = m.computeStopBytes()
 		curMargin := marginBytes(avail, stop)
@@ -446,23 +446,12 @@ func (m *Monitor) computeStopBytes() uint64 {
 	return addSat(total, ReservedMarginBytes)
 }
 
-func wallElapsed(older, newer clock.Wall) time.Duration {
-	diffMicros := int64(newer.EpochMicros()) - int64(older.EpochMicros())
-	if diffMicros <= 0 {
-		return 0
-	}
-	if diffMicros >= math.MaxInt64/int64(time.Microsecond) {
-		return time.Duration(math.MaxInt64)
-	}
-	return time.Duration(diffMicros) * time.Microsecond
-}
-
-func (m *Monitor) nextLow(avail, stop uint64, curMargin signedBytes, now clock.Wall) bool {
+func (m *Monitor) nextLow(avail, stop uint64, curMargin signedBytes, now clock.Mono) bool {
 	if avail <= stop {
 		return true
 	}
 	oldest := m.ring.at(0)
-	dt := wallElapsed(oldest.at, now)
+	dt := max(0, now.Sub(oldest.at))
 	if dt < SampleInterval {
 		if !m.wasLow {
 			return false
@@ -495,18 +484,14 @@ func (r *sampleRing) at(i int) sample {
 	return r.buf[(r.head+i)%ForecastSlots]
 }
 
-func (r *sampleRing) update(now clock.Wall, margin signedBytes) {
-	// Drop any samples strictly after now after a backward clock jump.
-	for r.len > 0 && r.at(r.len-1).at.After(now) {
-		r.len--
-	}
+func (r *sampleRing) update(now clock.Mono, margin signedBytes) {
 	// Drop samples outside the 1h window.
 	cutoff := now.Add(-ForecastWindow)
 	for r.len > 0 && r.at(0).at.Before(cutoff) {
 		r.head = (r.head + 1) % ForecastSlots
 		r.len--
 	}
-	if r.len > 0 && wallElapsed(r.at(r.len-1).at, now) < SampleInterval {
+	if r.len > 0 && now.Sub(r.at(r.len-1).at) < SampleInterval {
 		return
 	}
 	s := sample{at: now, margin: margin}

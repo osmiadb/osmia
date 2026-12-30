@@ -25,7 +25,7 @@ import (
 // of the worker and whose expiry or redelivery already committed, with an ACK:
 // a probe of a stale receipt.
 func (cw *consumerWorker) settleDue(ctx context.Context) error {
-	now := clock.Real{}.WallNow().Time()
+	now := clock.Real{}.MonoNow()
 	for i := 0; i < len(cw.kept); {
 		kd := cw.kept[i]
 		if now.Before(kd.deadline) {

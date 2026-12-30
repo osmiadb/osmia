@@ -225,7 +225,10 @@
 // In LiveTimeline mode, the time of the engine is the later of
 // base.UptimeOrigin().Add(max(0, LiveTimeline.Now())) and the newest time
 // that the engine saw (State.newest). So the time of the engine never goes
-// back within a timeline. Each step writes the time of the engine and the
+// back within a timeline. Without LiveTimeline (InspectMode or nil), Now
+// returns base.UptimeOrigin().Add(max(0, clock.MonoNow().Sub(monoOrigin))),
+// where monoOrigin is captured once at Open, so age calculations ignore wall
+// clock jumps. Each step writes the time of the engine and the
 // LiveTimeline.ID into its manifest. On Open in LiveTimeline mode, when the
 // recorded TimelineID is absent or differs from LiveTimeline.ID, every
 // non-zero RangeDeleted, every Verified, and State.newest are unconditionally

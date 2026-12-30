@@ -11,15 +11,19 @@ import (
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
-	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 // removalTask registers the removal of the expired records of l as a task of
-// a new executor on the clock c, and closes the task when the test ends. A
-// step that fails fails the test.
+// a new stepped executor on the clock c, and closes the task and executor when
+// the test ends. A step that fails fails the test.
 func removalTask(t *testing.T, l *Processor, c clock.Clock) (*background.Executor, *background.Task) {
 	t.Helper()
-	ex := backgroundtest.New(t, c)
+	ex := background.New(background.Options{Clock: c, Stepped: true})
+	t.Cleanup(func() {
+		if err := ex.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	var task *background.Task
 	r := l.Removal(func() { task.Wake() })
 	task = ex.Register("idempotency removal", background.Maintenance, r.Step, func(err error) { t.Errorf("a step of the removal failed: %v", err) })
@@ -56,7 +60,7 @@ func TestTheRemovalRunsEveryInterval(t *testing.T) {
 		}
 		batch(t, l, step(createIDs))
 		(&keyedRun{key: "k", ttl: time.Second, hash: 1, response: "r"}).ran(t, l, step(deleteNoMatch))
-		ex, task := removalTask(t, l, v)
+		ex, task := removalTask(t, l, clk)
 		task.Wake()
 		if ran := ex.RunUntilQuiet(); ran["idempotency removal"] == 0 {
 			t.Fatalf("RunUntilQuiet ran %v after the wake, want the steps of the removal", ran)

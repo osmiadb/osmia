@@ -435,7 +435,7 @@ func (c *consumeConn) close() ([]*osmiav1.DeliveredMessage, error) {
 type keptDelivery struct {
 	msg      *osmiav1.DeliveredMessage
 	conn     int
-	deadline time.Time
+	deadline clock.Mono
 	late     bool
 }
 
@@ -735,8 +735,8 @@ func (cw *consumerWorker) awaitSubscribed(ctx context.Context, wait time.Duratio
 
 // deadlineOf returns when the ack_wait of the delivery msg passes on the
 // clock of the worker.
-func deadlineOf(msg *osmiav1.DeliveredMessage) time.Time {
-	return clock.Real{}.WallNow().Time().Add(msg.GetAckWait().AsDuration())
+func deadlineOf(msg *osmiav1.DeliveredMessage) clock.Mono {
+	return clock.Real{}.MonoNow().Add(msg.GetAckWait().AsDuration())
 }
 
 // deliveredValue returns the value of the column name of the delivery msg,

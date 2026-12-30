@@ -139,15 +139,14 @@ func expiryWait(now, nextAt clock.Wall) background.Next {
 	if !now.Before(nextAt) {
 		return background.Next{More: true}
 	}
-	diffMicros := int64(nextAt.EpochMicros()) - int64(now.EpochMicros())
-	if diffMicros <= 0 {
+	diff := nextAt.EpochMicros().DelaySince(now.EpochMicros())
+	if diff == 0 {
 		return background.Next{After: time.Microsecond}
 	}
-	const maxWaitMicros = int64(maxExpiryWait / time.Microsecond)
-	if diffMicros >= maxWaitMicros {
-		return background.Next{After: maxExpiryWait}
+	if d, ok := diff.Duration(); ok && d < maxExpiryWait {
+		return background.Next{After: d}
 	}
-	return background.Next{After: time.Duration(diffMicros) * time.Microsecond}
+	return background.Next{After: maxExpiryWait}
 }
 
 // Start registers the expiry maintenance task on ex.

@@ -609,14 +609,14 @@ type passTarget struct {
 }
 
 func waitUntilDate(at, now ids.EpochMicros, limit time.Duration) time.Duration {
-	if at <= now {
+	diff := at.DelaySince(now)
+	if diff == 0 {
 		return 0
 	}
-	diff := uint64(at) - uint64(now)
-	if maxMicros := uint64(limit.Microseconds()); diff >= maxMicros {
-		return limit
+	if d, ok := diff.Duration(); ok && d < limit {
+		return d
 	}
-	return time.Duration(diff) * time.Microsecond
+	return limit
 }
 
 func waitUntilMono(at, now clock.Mono, limit time.Duration) time.Duration {

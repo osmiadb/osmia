@@ -116,15 +116,14 @@ func dateWait(now, due clock.Wall, limit time.Duration) time.Duration {
 	if !now.Before(due) {
 		return 0
 	}
-	diffMicros := int64(due.EpochMicros()) - int64(now.EpochMicros())
-	if diffMicros <= 0 {
+	diff := due.EpochMicros().DelaySince(now.EpochMicros())
+	if diff == 0 {
 		return time.Microsecond
 	}
-	limitMicros := int64(limit / time.Microsecond)
-	if diffMicros >= limitMicros {
-		return limit
+	if d, ok := diff.Duration(); ok && d < limit {
+		return d
 	}
-	return time.Duration(diffMicros) * time.Microsecond
+	return limit
 }
 
 // upkeepOn retires the records of the next key of events to retire of s after

@@ -124,9 +124,9 @@ func (Real) MonoNow() Mono {
 // testing/synctest, it runs on the virtual time of the bubble.
 func Monotonic() Mono { return Mono{t: time.Now()} }
 
-// Deadline returns the time value of m for setting net/http connection
-// deadlines in internal/server/internal/conns. Do not use it to compare a
-// monotonic reading with a wall-clock date.
+// Deadline returns the time value of m for setting I/O connection deadlines
+// (such as net.Conn and net/http response deadlines). Do not use it to compare
+// a monotonic reading with a wall-clock date.
 func Deadline(m Mono) time.Time { return m.t }
 
 // Virtual is a clock that a test can advance, freeze, and unfreeze. It

@@ -155,11 +155,20 @@ func (c *stepClock) After(d time.Duration) <-chan time.Time {
 }
 
 func (c *stepClock) Advance(d time.Duration) (time.Time, error) {
+	if d < 0 {
+		return time.Time{}, errors.New("stepClock.Advance requires non-negative duration")
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.now = c.now.Add(d)
 	c.elapsed += d
 	return c.now, nil
+}
+
+func (c *stepClock) JumpWall(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
 }
 
 func TestDiskFullTransitionsForecastHysteresisAndBackwardClock(t *testing.T) {
@@ -310,20 +319,28 @@ func TestDiskFullTransitionsForecastHysteresisAndBackwardClock(t *testing.T) {
 	}
 }
 
-func TestSampleRingBackwardClockAndHysteresisExactMath(t *testing.T) {
+func TestSampleRingWindowCapacityAndHysteresisExactMath(t *testing.T) {
 	var r sampleRing
-	base := time.Unix(1_000_000, 0).UTC()
 	for i := range ForecastSlots + 5 {
-		r.update(clock.WallOf(base.Add(time.Duration(i)*SampleInterval)), signedBytes{mag: uint64(1000 - i)})
+		r.update(clock.MonoFromElapsed(time.Duration(i)*SampleInterval), signedBytes{mag: uint64(1000 - i)})
 	}
-	if r.len > ForecastSlots {
-		t.Fatalf("ring len = %d, exceeds %d", r.len, ForecastSlots)
+	if r.len != ForecastSlots {
+		t.Fatalf("ring len = %d, want %d", r.len, ForecastSlots)
 	}
-	// Backward jump prunes all entries after new time.
-	mid := clock.WallOf(base.Add(10 * SampleInterval))
-	r.update(mid, signedBytes{mag: 500})
-	if r.at(r.len - 1).at.After(mid) {
-		t.Fatalf("ring kept entry %v after backward jump to %v", r.at(r.len-1).at, mid)
+	if got, want := r.at(0).at, clock.MonoFromElapsed(5*SampleInterval); got != want {
+		t.Fatalf("oldest ring sample = %v, want %v", got, want)
+	}
+	// A sample closer than SampleInterval to the newest sample is ignored.
+	newest := r.at(r.len - 1)
+	r.update(newest.at.Add(SampleInterval-time.Nanosecond), signedBytes{mag: 1})
+	if r.len != ForecastSlots || r.at(r.len-1) != newest {
+		t.Fatalf("ring accepted sample before SampleInterval elapsed: len=%d newest=%+v", r.len, r.at(r.len-1))
+	}
+	// Advancing past ForecastWindow drops samples outside the 1h window.
+	later := newest.at.Add(ForecastWindow + SampleInterval)
+	r.update(later, signedBytes{mag: 500})
+	if r.len != 1 || r.at(0).at != later {
+		t.Fatalf("ring after >ForecastWindow jump = (len=%d oldest=%v), want (1, %v)", r.len, r.at(0).at, later)
 	}
 	// Exact 72h boundary and 76h boundary with 128-bit arithmetic.
 	if !withinHorizon(72, 1, time.Hour, ForecastEntryHorizon) {
@@ -343,6 +360,68 @@ func TestSampleRingBackwardClockAndHysteresisExactMath(t *testing.T) {
 	if !withinHorizon(big, big/72+1, time.Hour, ForecastEntryHorizon) {
 		t.Fatal("128-bit withinHorizon failed on large margin")
 	}
+}
+
+func TestForecastIgnoresWallJumps(t *testing.T) {
+	const giB = uint64(1 << 30)
+	stop := uint64(columnar.DefaultTargetFileBytes) + uint64(stream.DefaultSegmentSize) + TxLimitBytes + ReservedMarginBytes
+
+	newMon := func(t *testing.T) (*Monitor, *stepClock, *atomic.Uint64) {
+		t.Helper()
+		vc := newStepClock(time.Unix(1_700_000_000, 0).UTC())
+		var avail atomic.Uint64
+		var statErr atomic.Pointer[error]
+		m := New(Config{
+			FS:            newTestFS(&avail, &statErr),
+			Dir:           "data",
+			InMemory:      false,
+			Clock:         vc,
+			Logger:        nil,
+			StopOnFailure: func(error) {},
+			KVStores:      nil,
+			RefStepMax:    func() int64 { return 0 },
+			DataShards:    nil,
+		})
+		avail.Store(stop + 100*giB)
+		if err := m.Refresh(); err != nil {
+			t.Fatal(err)
+		}
+		return m, vc, &avail
+	}
+
+	t.Run("forward_50m_wall_jump_does_not_delay_low", func(t *testing.T) {
+		m, vc, avail := newMon(t)
+		vc.JumpWall(50 * time.Minute)
+		if _, err := vc.Advance(30 * time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		// On M, dt=30m and drop=720 MiB -> rate=1440 MiB/h, ETA=70.61h <= 72h.
+		// On W, dt=80m > 1h would evict t0 and delay disk_space_low.
+		avail.Store(stop + 100*giB - (720 << 20))
+		if err := m.Refresh(); err != nil {
+			t.Fatal(err)
+		}
+		if !m.DiskSpaceLow() {
+			t.Fatalf("forward +50m wall jump delayed DiskSpaceLow: %+v", m.Snapshot())
+		}
+	})
+
+	t.Run("backward_35m_wall_jump_does_not_trigger_false_low", func(t *testing.T) {
+		m, vc, avail := newMon(t)
+		if _, err := vc.Advance(40 * time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		vc.JumpWall(-35 * time.Minute)
+		// On M, dt=40m and drop=200 MiB -> rate=300 MiB/h, ETA=340.7h > 72h.
+		// On W, dt=5m would report rate=2400 MiB/h, ETA=42.6h <= 72h.
+		avail.Store(stop + 100*giB - (200 << 20))
+		if err := m.Refresh(); err != nil {
+			t.Fatal(err)
+		}
+		if m.DiskSpaceLow() {
+			t.Fatalf("backward -35m wall jump triggered false DiskSpaceLow: %+v", m.Snapshot())
+		}
+	})
 }
 
 func TestNextLowHoldsAcrossBackwardClockAndLongGap(t *testing.T) {
@@ -383,23 +462,29 @@ func TestNextLowHoldsAcrossBackwardClockAndLongGap(t *testing.T) {
 		return m, vc, &avail, &buf
 	}
 
-	t.Run("backward_clock_before_oldest", func(t *testing.T) {
+	t.Run("backward_wall_clock_keeps_low", func(t *testing.T) {
 		m, vc, avail, buf := enterLow(t)
-		// Jump before t0 so the ring is pruned to a single sample (dt=0).
-		if _, err := vc.Advance(-40 * time.Minute); err != nil {
-			t.Fatal(err)
-		}
+		vc.JumpWall(-40 * time.Minute)
 		avail.Store(stop + 100*giB - (800 << 20))
 		if err := m.Refresh(); err != nil {
 			t.Fatal(err)
 		}
 		if !m.DiskSpaceLow() {
-			t.Fatal("backward clock jump while low prematurely cleared DiskSpaceLow")
+			t.Fatal("backward wall clock jump while low prematurely cleared DiskSpaceLow")
 		}
 		if evs := buf.events(t); len(evs) != 1 || evs[0] != "disk_space_low" {
-			t.Fatalf("events after backward jump = %v, want [disk_space_low]", evs)
+			t.Fatalf("events after backward wall jump = %v, want [disk_space_low]", evs)
 		}
-		// Once SampleInterval of fresh flat samples passes, recovery clears low.
+		// Once a fresh window of flat free space passes, recovery clears low.
+		if _, err := vc.Advance(ForecastWindow + SampleInterval); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Refresh(); err != nil {
+			t.Fatal(err)
+		}
+		if !m.DiskSpaceLow() {
+			t.Fatal(">1h gap with unchanged margin prematurely cleared DiskSpaceLow")
+		}
 		if _, err := vc.Advance(SampleInterval); err != nil {
 			t.Fatal(err)
 		}
@@ -466,12 +551,21 @@ func TestNextLowHoldsAcrossBackwardClockAndLongGap(t *testing.T) {
 
 	t.Run("short_dt_requires_strictly_increased_margin", func(t *testing.T) {
 		m, vc, avail, _ := enterLow(t)
-		// Jump to t0 + 10s so t0 remains in the ring (0 < dt < SampleInterval).
-		if _, err := vc.Advance(-30*time.Minute + 10*time.Second); err != nil {
+		// Evict t0 via a >1h gap so the ring resets to a single sample (dt=0).
+		if _, err := vc.Advance(2 * time.Hour); err != nil {
 			t.Fatal(err)
 		}
-		// Equal margin to t0 must keep DiskSpaceLow active.
-		avail.Store(stop + 100*giB)
+		baseAvail := stop + 100*giB - (720 << 20)
+		avail.Store(baseAvail)
+		if err := m.Refresh(); err != nil {
+			t.Fatal(err)
+		}
+		// Advance 10s so 0 < dt < SampleInterval relative to that single sample.
+		if _, err := vc.Advance(10 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+		// Equal margin must keep DiskSpaceLow active.
+		avail.Store(baseAvail)
 		if err := m.Refresh(); err != nil {
 			t.Fatal(err)
 		}
@@ -482,7 +576,7 @@ func TestNextLowHoldsAcrossBackwardClockAndLongGap(t *testing.T) {
 		if _, err := vc.Advance(10 * time.Second); err != nil {
 			t.Fatal(err)
 		}
-		avail.Store(stop + 100*giB + 1)
+		avail.Store(baseAvail + 1)
 		if err := m.Refresh(); err != nil {
 			t.Fatal(err)
 		}

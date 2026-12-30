@@ -38,7 +38,7 @@ func TestRunnerWaitsOnWaitForWhenDBehindWWithoutSpin(t *testing.T) {
 		r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("unexpected stop: %v", err) })
 		defer func() { _ = r.Close() }()
 		r.Start(Config{
-			Now:                     func() time.Time { return sc.WallNow().Time() },
+			Now:                     func() ids.EpochMicros { return sc.WallNow().EpochMicros() },
 			WaitFor:                 tr.WaitFor,
 			ShardLeading:            func(ids.ShardID) bool { return true },
 			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -105,7 +105,7 @@ func TestRunnerDataWakeDuringAChunkIsNotHiddenByTheDeadlineOfThePass(t *testing.
 		defer func() { _ = r.Close() }()
 		written, deleted := false, false
 		r.Start(Config{
-			Now:                     func() time.Time { return v.WallNow().Time() },
+			Now:                     func() ids.EpochMicros { return v.WallNow().EpochMicros() },
 			WaitFor:                 func(d ids.EpochMicros) time.Duration { return max(0, d.Time().Sub(v.WallNow().Time())) },
 			ShardLeading:            func(ids.ShardID) bool { return true },
 			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -167,7 +167,7 @@ func TestRunnerIdleFarDeadlineZeroChunks(t *testing.T) {
 		r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("unexpected stop: %v", err) })
 		defer func() { _ = r.Close() }()
 		r.Start(Config{
-			Now:                     func() time.Time { return sc.WallNow().Time() },
+			Now:                     func() ids.EpochMicros { return sc.WallNow().EpochMicros() },
 			WaitFor:                 tr.WaitFor,
 			ShardLeading:            func(ids.ShardID) bool { return true },
 			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -221,7 +221,7 @@ func TestRunnerConflictBackoffNotLengthenedWhenWaitForZero(t *testing.T) {
 		var call atomic.Int32
 		r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("unexpected stop: %v", err) })
 		cfg := Config{
-			Now:                     func() time.Time { return v.WallNow().Time() },
+			Now:                     func() ids.EpochMicros { return v.WallNow().EpochMicros() },
 			WaitFor:                 func(ids.EpochMicros) time.Duration { return 0 },
 			ShardLeading:            func(ids.ShardID) bool { return true },
 			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },

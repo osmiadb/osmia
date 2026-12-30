@@ -706,13 +706,18 @@ func (e *Engine) flushAll() error {
 	}
 }
 
-// tick reads LiveTimeline.Now on the uptime timeline (or MonoNow elapsed from
-// monoOrigin when no LiveTimeline is set) and returns the time of the engine:
-// the later of the current reading and the newest time that the engine saw.
-// The time of the engine never goes back.
-func (e *Engine) tick() time.Time {
+// Now returns the current timeline reading without advancing the engine's
+// recorded newest time: base.UptimeOrigin() plus elapsed LiveTimeline.Now in
+// LiveTimeline mode, or elapsed MonoNow since Open otherwise.
+func (e *Engine) Now() time.Time {
 	if live, ok := e.timeline.(LiveTimeline); ok {
-		return e.versions.tick(base.UptimeOrigin().Add(max(0, live.Now())))
+		return base.UptimeOrigin().Add(max(0, live.Now()))
 	}
-	return e.versions.tick(base.UptimeOrigin().Add(max(0, e.clock.MonoNow().Sub(e.monoOrigin))))
+	return base.UptimeOrigin().Add(max(0, e.clock.MonoNow().Sub(e.monoOrigin)))
+}
+
+// tick returns the time of the engine: the later of Now and the newest time
+// that the engine saw. The time of the engine never goes back.
+func (e *Engine) tick() time.Time {
+	return e.versions.tick(e.Now())
 }

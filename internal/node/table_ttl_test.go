@@ -47,7 +47,7 @@ func installSpyTableTTL(t *testing.T, n *Node) (listCalls, chunkCalls *atomic.In
 	n.tableTTL = r
 	tbl := queryprocessor.TTLTableTarget{TableID: 999, SchemaName: "public", TableName: "spy", HasRowTTL: true}
 	r.Start(tablettl.Config{
-		Now:                     func() time.Time { return n.o.Clock.WallNow().Time() },
+		Now:                     func() ids.EpochMicros { return n.o.Clock.WallNow().EpochMicros() },
 		WaitFor:                 n.uptime.WaitFor,
 		ShardLeading:            func(shardID ids.ShardID) bool { return true },
 		IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },

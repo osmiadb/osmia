@@ -62,6 +62,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -89,7 +90,7 @@ const (
 //
 //exhaustruct:enforce
 type Config struct {
-	Now                     func() time.Time
+	Now                     func() ids.EpochMicros
 	WaitFor                 func(ids.EpochMicros) time.Duration
 	ShardLeading            func(shardID ids.ShardID) bool
 	IsBackgroundPaused      func(ctx context.Context) (bool, error)
@@ -299,8 +300,11 @@ func (r *Runner) Metrics() []metrics.TableTTLStats {
 			var overdue time.Duration
 			effective := mergeMinTime(ts.oldestDeadline, ts.knownNextDeadline)
 			if d, ok := effective.Get(); ok {
-				if diff := now.Sub(d); diff > 0 {
-					overdue = diff
+				if diff := now.DelaySince(ids.EpochMicrosOf(d)); diff > 0 {
+					var ok bool
+					if overdue, ok = diff.Duration(); !ok {
+						overdue = time.Duration(math.MaxInt64)
+					}
 				}
 			}
 			out = append(out, metrics.TableTTLStats{

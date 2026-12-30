@@ -89,14 +89,12 @@ type Options struct {
 // EngineStore is the Store on the storage engine of this module, as the
 // package documentation describes it.
 type EngineStore struct {
-	e          *engine.Engine
-	pool       *Pool
-	ownsPool   bool
-	dir        string
-	clock      clock.Clock
-	monoOrigin clock.Mono
-	fixed      base.Fixed
-	onBroken   func(err error)
+	e        *engine.Engine
+	pool     *Pool
+	ownsPool bool
+	dir      string
+	fixed    base.Fixed
+	onBroken func(err error)
 
 	// task runs the steps while no frozen memtable waits, and stage the steps
 	// while one waits. turn is the place of the task in the queue of the turns
@@ -219,20 +217,16 @@ func Open(fsys vfs.FS, dir string, o Options) (*EngineStore, error) {
 	}()
 	s := &EngineStore{
 		pool: pool, ownsPool: ownsPool,
-		dir: dir, clock: o.Clock, fixed: fixed, onBroken: o.OnBroken,
+		dir: dir, fixed: fixed, onBroken: o.OnBroken,
 		stepSlot:     stepSlot,
 		brokenCtx:    brokenCtx,
 		cancelBroken: cancelBroken,
 		flush:        newFlushScheduler(fixed.RoomRetryInterval, o.flushPass, o.flushPassEnd),
 		pace:         newUrgentPace(fixed.BackgroundSpeed, pool.pacer),
 	}
-	var monoOrigin clock.Mono
 	if live, ok := engineTimeline.(engine.LiveTimeline); ok {
 		s.liveNow = live.Now
-	} else {
-		monoOrigin = o.Clock.MonoNow()
 	}
-	s.monoOrigin = monoOrigin
 	e, err := engine.Open(engine.Options{
 		FS: fsys, Dir: dir, Fixed: fixed, Group: o.Group, Clock: o.Clock,
 		Timeline:    engineTimeline,
@@ -894,7 +888,7 @@ type EngineStats struct {
 }
 
 // Stats returns the numbers of the metrics of the Store. The age of the
-// oldest deletion is on the clock of the Store.
+// oldest deletion is on the timeline of the engine.
 func (s *EngineStore) Stats() (EngineStats, error) {
 	st, err := s.e.Stats()
 	if err != nil {
@@ -914,12 +908,7 @@ func (s *EngineStore) Stats() (EngineStats, error) {
 			out.StepBytes[i] = n
 		}
 	}
-	var now time.Time
-	if s.liveNow != nil {
-		now = base.UptimeOrigin().Add(max(0, s.liveNow()))
-	} else {
-		now = base.UptimeOrigin().Add(max(0, s.clock.MonoNow().Sub(s.monoOrigin)))
-	}
+	now := s.e.Now()
 	if !st.DeletedOldest.IsZero() {
 		out.DeletedDataOldestAge = max(now.Sub(st.DeletedOldest), 0)
 	}

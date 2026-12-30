@@ -841,6 +841,35 @@ func TestRecentLogLimitsAndAccounting(t *testing.T) {
 		}
 	})
 
+	t.Run("maxBytesEvictsItemsBeforeLog", func(t *testing.T) {
+		val := opt.Some([]byte("1"))
+		one := (&Item{id: PointID([]byte("a")), key: []byte("a"), value: val}).sizeOf()
+		maxBytes := 8 * one
+		c := New(1, maxBytes)
+		for i := range 8 {
+			c.PutPoint([]byte{byte('a' + i)}, []byte("1"), logentry.LSN(i+2))
+		}
+		if c.Bytes() != maxBytes || c.Floor() != 1 {
+			t.Fatalf("setup invalid: Bytes=%d maxBytes=%d floor=%d", c.Bytes(), maxBytes, c.Floor())
+		}
+		c.ApplyCommit(Commit{LSN: 20, Points: []Point{{Key: []byte("z"), Value: val}}})
+		disjoint := span("m", "n")
+		if c.Bytes() > maxBytes || c.Get(PointID([]byte("a"))) != nil {
+			t.Fatalf("full cache did not evict LRU item within budget: Bytes=%d maxBytes=%d aHeld=%v",
+				c.Bytes(), maxBytes, c.Get(PointID([]byte("a"))) != nil)
+		}
+		if len(c.recent) != 1 || c.recent[0].lsn != 20 {
+			t.Fatalf("full cache dropped recent write log before LRU items: recent=%+v floor=%d", c.recent, c.Floor())
+		}
+		if got := c.LooseFloor(disjoint); got >= 20 {
+			t.Fatalf("LooseFloor(disjoint) = %d, want < 20 (strict floor %d)", got, c.Floor())
+		}
+		if !c.FreshLoose(WindowID(disjoint), disjoint, 19) || c.LooseFloor(span("z", "z~")) != 20 {
+			t.Fatalf("recent write log entry lost: FreshLoose(disjoint, 19)=%v LooseFloor(z..z~)=%d",
+				c.FreshLoose(WindowID(disjoint), disjoint, 19), c.LooseFloor(span("z", "z~")))
+		}
+	})
+
 	t.Run("clearedSlotAndZeroAllocs", func(t *testing.T) {
 		c := New(1, 1<<20)
 		c.ApplyCommit(Commit{LSN: 2, Points: []Point{{Key: []byte("a")}}})
@@ -862,6 +891,53 @@ func TestRecentLogLimitsAndAccounting(t *testing.T) {
 		}
 		if allocs := testing.AllocsPerRun(100, func() { _ = c.FreshLoose(id, sp, 3) }); allocs != 0 {
 			t.Fatalf("FreshLoose allocated %v times, want 0", allocs)
+		}
+
+		// Exceed Go's 32-byte stack buffer for string/[]byte conversions across
+		// a full recent write log, with keys ordered after end so every entry
+		// exercises both the Start search and the End comparison.
+		full := New(1, 1<<30)
+		prefix := bytes.Repeat([]byte("k"), 48)
+		for i := range defaultMaxRecent {
+			key := fmt.Appendf(slices.Clone(prefix), "z%04d", i)
+			full.dropLoose(logentry.LSN(i+2), []string{string(key)})
+		}
+		if len(full.recent) != defaultMaxRecent {
+			t.Fatalf("setup invalid: len(recent)=%d, want %d", len(full.recent), defaultMaxRecent)
+		}
+		missSpan := keyspace.Span{
+			Start: append(slices.Clone(prefix), "a0"...),
+			End:   append(slices.Clone(prefix), "a9"...),
+		}
+		missID := WindowID(missSpan)
+		if got := full.LooseFloor(missSpan); got != 1 {
+			t.Fatalf("LooseFloor(missSpan) = %d, want 1", got)
+		}
+		if !full.FreshLoose(missID, missSpan, 1) {
+			t.Fatal("FreshLoose(missSpan, 1) = false, want true")
+		}
+		if allocs := testing.AllocsPerRun(20, func() { _ = full.LooseFloor(missSpan) }); allocs != 0 {
+			t.Fatalf("LooseFloor(>32B missSpan, %d entries) allocated %v times, want 0", defaultMaxRecent, allocs)
+		}
+		if allocs := testing.AllocsPerRun(20, func() { _ = full.FreshLoose(missID, missSpan, 1) }); allocs != 0 {
+			t.Fatalf("FreshLoose(>32B missSpan, %d entries) allocated %v times, want 0", defaultMaxRecent, allocs)
+		}
+		hitSpan := keyspace.Span{
+			Start: append(slices.Clone(prefix), "z0000"...),
+			End:   append(slices.Clone(prefix), "z0001"...),
+		}
+		hitID := WindowID(hitSpan)
+		if got := full.LooseFloor(hitSpan); got != 2 {
+			t.Fatalf("LooseFloor(hitSpan) = %d, want 2", got)
+		}
+		if full.FreshLoose(hitID, hitSpan, 1) {
+			t.Fatal("FreshLoose(hitSpan, 1) = true, want false")
+		}
+		if allocs := testing.AllocsPerRun(20, func() { _ = full.LooseFloor(hitSpan) }); allocs != 0 {
+			t.Fatalf("LooseFloor(>32B hitSpan, %d entries) allocated %v times, want 0", defaultMaxRecent, allocs)
+		}
+		if allocs := testing.AllocsPerRun(20, func() { _ = full.FreshLoose(hitID, hitSpan, 1) }); allocs != 0 {
+			t.Fatalf("FreshLoose(>32B hitSpan, %d entries) allocated %v times, want 0", defaultMaxRecent, allocs)
 		}
 	})
 }

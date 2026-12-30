@@ -22,8 +22,9 @@
 // or after it holds the same value or keys. For a loose window, a range that
 // no run replays, the cache keeps a bounded log of recent point writes. The
 // loose floor covers only writes that left that log (because a log limit was
-// exceeded, or space or pool pressure dropped an entry) and writes of ranges,
-// which raise the strict floor. For a loose window over a span with no item,
+// exceeded, or space or pool pressure dropped an entry). Range writes raise
+// the strict floor instead. LooseFloor starts from the later of the strict
+// floor and the loose floor. For a loose window over a span with no item,
 // every state at LooseFloor(span) or after it holds the same keys.
 //
 // Fresh tells whether a read of a key or a strict window from the state at an
@@ -92,7 +93,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"maps"
-	"math"
 	"slices"
 	"unsafe"
 
@@ -131,9 +131,25 @@ func recentWriteSize(keys []string) int64 {
 	return n
 }
 
+// hasKeyInRange reports whether the sorted slice keys contains a key in
+// [start, end). It compares strings directly with string(b) in relational
+// operators so Go keeps the comparison on the stack with zero allocations even
+// when keys or bounds exceed 32 bytes.
+func hasKeyInRange(keys []string, start, end []byte) bool {
+	lo, hi := 0, len(keys)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if keys[mid] < string(start) {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo < len(keys) && keys[lo] < string(end)
+}
+
 func (r recentWrite) touches(span keyspace.Span) bool {
-	i, _ := slices.BinarySearch(r.keys, string(span.Start))
-	return i < len(r.keys) && r.keys[i] < string(span.End)
+	return hasKeyInRange(r.keys, span.Start, span.End)
 }
 
 // PointID returns the ID of the item of key.
@@ -504,7 +520,9 @@ func (c *Cache) put(it *Item) {
 		c.dropOldestRecent()
 	}
 	if s, ok := c.shared.Get(); ok {
-		for len(c.recent) > 0 && s.pool.OverPart(c.bytes) && (c.recentBytes > math.MaxInt64/4 || s.pool.OverPart(4*c.recentBytes)) && s.applied(c.recent[0].lsn) {
+		// recordRecent keeps c.recentBytes <= c.maxBytes/4 <= math.MaxInt64/4,
+		// so 4*c.recentBytes cannot overflow int64.
+		for len(c.recent) > 0 && s.pool.OverPart(c.bytes) && s.pool.OverPart(4*c.recentBytes) && s.applied(c.recent[0].lsn) {
 			c.dropOldestRecent()
 		}
 		for c.tail != nil && c.tail != it && c.yields() {
@@ -605,8 +623,7 @@ func (c *Cache) dropLoose(lsn logentry.LSN, written []string) {
 	}
 	for _, id := range slices.Sorted(maps.Keys(c.loose)) {
 		it := c.loose[id]
-		i, _ := slices.BinarySearch(written, string(it.key))
-		if i < len(written) && written[i] < string(it.end) {
+		if hasKeyInRange(written, it.key, it.end) {
 			c.removeItem(it)
 		}
 	}

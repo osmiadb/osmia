@@ -240,9 +240,8 @@ func (d *scheduleDecider) fire(op commitrequest.ScheduleFire) kvstage.Step[struc
 	clearedReset := false
 	if reset {
 		f.state.SetReset(d.now, fd.AnchorMicros, resume)
-	} else if f.state.HasResetBase && streamkey.RawScheduleBase(fd.AnchorMicros, resume, f.state) == base {
-		f.state.ClearReset()
-		clearedReset = true
+	} else {
+		clearedReset = f.state.ReconcileReset(fd.AnchorMicros, resume, base)
 	}
 	count, latest := cronAdvance(fd.Cron, base, d.now)
 	if count == 0 && defectOn(defectFiresBeforeScheduledAt) {

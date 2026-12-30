@@ -263,7 +263,7 @@ type Adjudicator interface {
 	ClockSource
 	SharedRefBarrier
 	FenceReader
-	// NewV7 returns a UUID of version 7 on the leader time.
+	// NewV7 returns a UUID of version 7 on the stamp.
 	NewV7() uuid.UUID
 }
 

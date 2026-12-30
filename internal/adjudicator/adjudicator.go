@@ -451,6 +451,16 @@
 //     W is ahead ends late, and a delay written while W is behind ends early.
 //   - While W is behind, an event that waited since before the step comes
 //     later by the length of the step.
+//   - The time inside a UUIDv7 follows the stamp, so after a clock that ran
+//     ahead it stays ahead until W passes it.
+//   - A node with a wrong clock gives wrong dates while it leads, while the
+//     order stays right.
+//   - A clock before 1970 or after 2262 can stop the server.
+//   - The time inside a UUIDv7 follows the stamp, so after a clock that ran
+//     ahead it stays ahead until W passes it.
+//   - A node with a wrong clock gives wrong dates while it leads, while the
+//     order stays right.
+//   - A clock before 1970 or after 2262 can stop the server.
 //   - After a step back, commit dates go back by its length. Dates of
 //     neighbouring commits can swap, also after a small step, and planned
 //     times in between come again. Event order is in _seq.
@@ -686,8 +696,8 @@ func (a *Adjudicator) Stamp() ids.Stamp { return a.clock.StampNow() }
 // stamp up to W without taking a stamp.
 func (a *Adjudicator) LeaderTime() time.Time { return a.clock.Now().Time() }
 
-// NewV7 returns a UUID of version 7 on the leader time. It is greater than
-// every UUID that NewV7 returned before, and every UUID that a committed
+// NewV7 returns a UUID of version 7 on the stamp. It is greater than every
+// UUID that NewV7 returned before, and every UUID that a committed
 // transaction of an earlier term wrote.
 func (a *Adjudicator) NewV7() uuid.UUID { return a.clock.NewV7() }
 

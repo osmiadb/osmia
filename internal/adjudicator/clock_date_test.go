@@ -100,6 +100,25 @@ func TestScheduleResetAfterClockJumpAndStrictNoDoubleFire(t *testing.T) {
 		}
 	}
 
+	// fireAfterTick fires at 09:01 and 09:02 of day 0, while the anchor is
+	// still ahead, and wants no tick past the want ticks so far.
+	fireAfterTick := func(t *testing.T, e *consumerEnv, s Consumer, want int) {
+		t.Helper()
+		for _, minute := range []int{1, 2} {
+			e.setNow(atDay(0, 9, minute, 0))
+			e.fire(t, s)
+		}
+		if ticks := e.ticksOf(t, s); len(ticks) != want {
+			t.Fatalf("ticks after firing again = %+v, want %d", ticks, want)
+		}
+	}
+	wantNoSkips := func(t *testing.T, st streamkey.ScheduleState) {
+		t.Helper()
+		if st.SkippedMissedCount != 0 || st.SkippedStillRunningCount != 0 {
+			t.Fatalf("skipped = %d missed and %d still running, want none", st.SkippedMissedCount, st.SkippedStillRunningCount)
+		}
+	}
+
 	t.Run("ticked_in_wrong_time", func(t *testing.T) {
 		s := daily(t, 11, "0 9 * * *", atDay(20, 8, 10, 0))
 		e, _ := scheduleEnv(t, s)
@@ -123,8 +142,10 @@ func TestScheduleResetAfterClockJumpAndStrictNoDoubleFire(t *testing.T) {
 		e.setNow(atDay(0, 9, 0, 0))
 		e.fire(t, s)
 		ackAll(t, e, s)
+		fireAfterTick(t, e, s, 2)
 		e.setNow(atDay(1, 9, 0, 0))
 		e.fire(t, s)
+		wantNoSkips(t, e.firingOf(t, s))
 		ticks := e.ticksOf(t, s)
 		if len(ticks) != 3 || ids.EpochMicros(ticks[1].ScheduledAt) != ids.EpochMicrosOf(atDay(0, 9, 0, 0)) || ids.EpochMicros(ticks[2].ScheduledAt) != ids.EpochMicrosOf(atDay(1, 9, 0, 0)) {
 			t.Fatalf("ticks = %+v, want day+20 09:00, day0 09:00, day1 09:00", ticks)
@@ -147,6 +168,11 @@ func TestScheduleResetAfterClockJumpAndStrictNoDoubleFire(t *testing.T) {
 		if ticks := e.ticksOf(t, s); len(ticks) != 1 || ids.EpochMicros(ticks[0].ScheduledAt) != ids.EpochMicrosOf(atDay(0, 9, 0, 0)) {
 			t.Fatalf("ticks after heal = %+v, want single tick at day0 09:00", ticks)
 		}
+		ackAll(t, e, s)
+		fireAfterTick(t, e, s, 1)
+		e.setNow(atDay(1, 9, 0, 0))
+		e.fire(t, s)
+		wantNoSkips(t, e.firingOf(t, s))
 	})
 
 	t.Run("alter_replaces_reset_with_new_anchor", func(t *testing.T) {

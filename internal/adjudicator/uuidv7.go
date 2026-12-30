@@ -14,7 +14,7 @@ import (
 // order of their generation (RFC 9562, section 6.2, method 1). From its
 // first bit, a UUID holds:
 //
-//   - the milliseconds since 1970 of the leader time, 48 bits;
+//   - the milliseconds since 1970 of the stamp, 48 bits;
 //   - the version 7, 4 bits;
 //   - the first 12 bits of a counter of 42 bits;
 //   - the variant, 2 bits;
@@ -24,21 +24,21 @@ import (
 // In each new millisecond, the counter starts at a random value whose first
 // bit is 0, and each later UUID of that millisecond adds 1 to it. So a
 // millisecond has 2^41 UUIDs or more. When the counter passes its largest
-// value, the next UUID takes the next millisecond. The leader time does not
-// go back, so the pair of the millisecond and the counter grows at each
-// UUID, and the UUIDs, compared as bytes, grow in the order of the calls.
+// value, the next UUID takes the next millisecond. The stamp only grows, so
+// the pair of the millisecond and the counter grows at each UUID, and the
+// UUIDs, compared as bytes, grow in the order of the calls.
 //
-// The millisecond of a UUID is never after the leader time that the
-// LeaderClock gives after it: when a UUID takes a millisecond after the
-// leader time, the leader time moves to the start of that millisecond. So
-// the leader time of each entry is at or after the millisecond of each UUID
-// that its transaction took. A LeaderClock starts its UUIDs in the
-// millisecond after its floor, the leader time of the last entry in the
-// state. So the UUIDs of a term are greater than each UUID that a committed
-// transaction of an earlier term wrote, across a restart and a change of
-// the leader, also when the clock under the leader went back. A UUID that
-// went only to a client, and is in no entry, has no such bound: after a
-// restart with the clock moved back, a new UUID can be smaller than it.
+// The millisecond of a UUID is never after the stamp that the LeaderClock
+// gives after it: when a UUID takes a millisecond after the stamp, the stamp
+// moves to the start of that millisecond. So the stamp of each entry is at
+// or after the millisecond of each UUID that its transaction took. A
+// LeaderClock starts its UUIDs in the millisecond after its floor, the stamp
+// of the last entry in the state. So the UUIDs of a term are greater than
+// each UUID that a committed transaction of an earlier term wrote, across a
+// restart and a change of the leader, also when the clock under the leader
+// went back. A UUID that went only to a client, and is in no entry, has no
+// such bound: after a restart with the clock moved back, a new UUID can be
+// smaller than it.
 
 const (
 	// v7CounterBits is the number of the bits of the counter.
@@ -46,7 +46,7 @@ const (
 	// v7MaxCounter is the largest value of the counter.
 	v7MaxCounter = 1<<v7CounterBits - 1
 	// v7MaxMillis is the largest millisecond that a UUID holds, in the year
-	// 10889. An entry holds a leader time up to the year 9999.
+	// 10889. An entry holds a stamp up to the year 9999.
 	v7MaxMillis = 1<<48 - 1
 )
 
@@ -77,9 +77,8 @@ func v7Millis(t ids.Stamp) uint64 {
 }
 
 // NewV7 returns a UUID of version 7. It is greater than every UUID that the
-// LeaderClock returned before. Its millisecond is the one of the leader
-// time, or a later one when the leader time has not passed the millisecond
-// of the last UUID.
+// LeaderClock returned before. Its millisecond is the one of the stamp, or a
+// later one when the stamp has not passed the millisecond of the last UUID.
 func (l *LeaderClock) NewV7() uuid.UUID {
 	// rand.Read never fails: it stops the process when the operating
 	// system gives no random bytes.

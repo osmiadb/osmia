@@ -445,6 +445,9 @@ func (sc *Checker) checkFiring(env Env, lsn logentry.LSN, i int, at ids.EpochMic
 		add("CR-3", "lowers the counts of the skipped times from %d missed and %d still running to %d and %d", old.SkippedMissedCount, old.SkippedStillRunningCount, st.SkippedMissedCount, st.SkippedStillRunningCount)
 	}
 	isBGPauseTransition := !oldControl.BackgroundPaused && nextControl.BackgroundPaused && nextControl.BackgroundPausedAtMicros.IsSome()
+	if put != nil {
+		checkKeptReset(add, view, old, st, counts, oldControl.ScheduleResumeMicros)
+	}
 	switch {
 	case i < 0 && ((next != nil && view != next) || (isBGPauseTransition && view != nil)):
 		sc.checkLiquidation(add, view, next, old, st, cron, oldControl, nextControl)
@@ -509,6 +512,35 @@ func (sc *Checker) checkFiring(env Env, lsn logentry.LSN, i int, at ids.EpochMic
 	}
 	if next != nil {
 		t.global = next
+	}
+}
+
+// checkKeptReset checks the reset baseline that an entry leaves in the state
+// of the firing, which the checks of the later entries count from: an entry
+// that counts moves a kept reset to its last counted time and keeps what it
+// replaced, and an entry drops a reset only when the anchor and the instance
+// resume time are not after the time from which the firing goes on.
+func checkKeptReset(add func(invariant, format string, args ...any), view *scheduleVersion, old, st streamkey.ScheduleState, counts bool, bgResume opt.Val[ids.EpochMicros]) {
+	switch {
+	case counts && st.HasResetBase:
+		if st.ResetBaseMicros != st.LastScheduledMicros {
+			add("CR-3", "counts up to %s and leaves its reset baseline at %s", checkcore.MicrosText(int64(st.LastScheduledMicros)), checkcore.MicrosText(int64(st.ResetBaseMicros)))
+		}
+		if old.HasResetBase && (st.ReplacedAnchorMicros != old.ReplacedAnchorMicros || st.HasReplacedResume != old.HasReplacedResume || st.ReplacedResumeMicros != old.ReplacedResumeMicros) {
+			add("CR-3", "counts scheduled times and changes the anchor or resume time that its reset replaced")
+		}
+	case old.HasResetBase && !st.HasResetBase:
+		if view == nil {
+			add("CR-3", "drops its reset baseline, and the catalog of the Global Shard has no Schedule")
+			return
+		}
+		from := int64(st.LastScheduledMicros)
+		if !counts {
+			from = oracleBaseline(view.anchor, bgResume, old)
+		}
+		if raw := oracleBaseline(view.anchor, bgResume, st); raw != from {
+			add("CR-3", "drops its reset baseline and goes on from %s, not from %s", checkcore.MicrosText(raw), checkcore.MicrosText(from))
+		}
 	}
 }
 

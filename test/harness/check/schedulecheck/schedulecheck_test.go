@@ -254,6 +254,9 @@ func (h *schedHist) fire(at time.Time, last int, missed, still uint64, ticks ...
 	st := h.state
 	if last >= 0 {
 		st.HasLastScheduled, st.LastScheduledMicros = true, ids.EpochMicros(h.at(last, 0).UnixMicro())
+		if st.HasResetBase {
+			st.ResetBaseMicros = st.LastScheduledMicros
+		}
 	}
 	st.SkippedMissedCount += missed
 	st.SkippedStillRunningCount += still
@@ -280,6 +283,9 @@ func (h *schedHist) pause(at time.Time, last int, missed uint64) {
 	st := h.state
 	if last >= 0 {
 		st.HasLastScheduled, st.LastScheduledMicros = true, ids.EpochMicros(h.at(last, 0).UnixMicro())
+		if st.HasResetBase {
+			st.ResetBaseMicros = st.LastScheduledMicros
+		}
 	}
 	st.SkippedMissedCount += missed
 	if missed > 0 {
@@ -1109,6 +1115,42 @@ func TestScheduleCheckResetValidationAndPostResetLifecycle(t *testing.T) {
 		if vs := h.violations(""); len(vs) != 0 {
 			t.Fatalf("second tick after reset reported violations: %v", vs)
 		}
+	})
+
+	// badFiring resets the baseline of a Schedule whose anchor is ahead, and
+	// then commits a firing of minute 1 whose state break changes.
+	badFiring := func(h *schedHist, breakState func(st *streamkey.ScheduleState)) {
+		h.create(h.at(20, 10))
+		resetEntry(h, h.at(0, 40), h.at(20, 10), opt.None[ids.EpochMicros]())
+		st := h.state
+		st.HasLastScheduled, st.LastScheduledMicros = true, ids.EpochMicros(h.at(1, 0).UnixMicro())
+		st.ResetBaseMicros = st.LastScheduledMicros
+		breakState(&st)
+		h.state = st
+		tick := h.tick(logentry.TickCron, h.at(1, 0), h.at(1, 5))
+		h.entry(string(shardmap.GlobalID), h.at(1, 5), -1, ApplyChanges{SchedState: putState(st)}, tick)
+		h.settle(tick, false)
+	}
+	wantCR3 := func(h *schedHist, says string) {
+		if !slices.ContainsFunc(h.violations("CR-3"), func(v history.Violation) bool { return strings.Contains(v.Message, says) }) {
+			h.t.Fatalf("the checks reported %v, want CR-3 that says %q", h.violations(""), says)
+		}
+	}
+
+	t.Run("firing that leaves the reset baseline and counts a time twice reported", func(t *testing.T) {
+		h := newSchedHist(t)
+		stale := ids.EpochMicrosOf(h.at(0, 40))
+		badFiring(h, func(st *streamkey.ScheduleState) { st.ResetBaseMicros = stale })
+		h.fire(h.at(1, 10), -1, 0, 0, h.at(1, 0))
+		wantCR3(h, "leaves its reset baseline at")
+	})
+
+	t.Run("firing that drops the reset while the anchor is ahead reported", func(t *testing.T) {
+		h := newSchedHist(t)
+		badFiring(h, func(st *streamkey.ScheduleState) {
+			st.HasResetBase, st.ResetBaseMicros, st.ReplacedAnchorMicros = false, 0, 0
+		})
+		wantCR3(h, "drops its reset baseline")
 	})
 
 	t.Run("second tick without reset reported", func(t *testing.T) {

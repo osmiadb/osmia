@@ -134,40 +134,20 @@ func (s *ScheduleState) SetReset(resetBase, anchor ids.EpochMicros, resume opt.V
 	}
 }
 
-// ReconcileReset updates or clears stored reset fields after the effective
-// baseline advances to base. It clears the reset when all raw components are
-// at or below base and at least one equals base so ResetBaseMicros is never
-// dropped as a floor; otherwise it records any changed component at or below
-// base as replaced so it cannot later suppress a newer timestamp.
-func (s *ScheduleState) ReconcileReset(anchor ids.EpochMicros, resume opt.Val[ids.EpochMicros], base ids.EpochMicros) {
-	if !s.HasResetBase {
-		return
+// ReconcileReset clears the stored reset, and reports that it did, when
+// RawScheduleBase of anchor, resume, and s equals base, the effective
+// baseline. It keeps a reset that still suppresses a component above base,
+// and one that is the only floor at base.
+func (s *ScheduleState) ReconcileReset(anchor ids.EpochMicros, resume opt.Val[ids.EpochMicros], base ids.EpochMicros) (cleared bool) {
+	if !s.HasResetBase || RawScheduleBase(anchor, resume, *s) != base {
+		return false
 	}
-	if RawScheduleBase(anchor, resume, *s) == base {
-		s.ClearReset()
-		return
-	}
-	if anchor != s.ReplacedAnchorMicros && anchor <= base {
-		s.ReplacedAnchorMicros = anchor
-	}
-	if r, ok := resume.Get(); ok {
-		if (!s.HasReplacedResume || r != s.ReplacedResumeMicros) && r <= base {
-			s.HasReplacedResume = true
-			s.ReplacedResumeMicros = r
-		}
-	} else if s.HasReplacedResume {
-		s.HasReplacedResume = false
-		s.ReplacedResumeMicros = 0
-	}
-}
-
-// ClearReset clears any stored baseline reset fields.
-func (s *ScheduleState) ClearReset() {
 	s.HasResetBase = false
 	s.ResetBaseMicros = 0
 	s.ReplacedAnchorMicros = 0
 	s.HasReplacedResume = false
 	s.ReplacedResumeMicros = 0
+	return true
 }
 
 // StoredScheduleBase returns the effective baseline from anchor, resume, and

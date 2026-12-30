@@ -137,12 +137,10 @@ func TestScheduleBaseStrictAndResetMatching(t *testing.T) {
 	if base := streamkey.StoredScheduleBase(at085950, opt.Some(at085950+1), stFuture); base != at085950+1 {
 		t.Fatalf("both changed with future LastScheduled = %d, want %d", base, at085950+1)
 	}
-	// ReconcileReset keeps reset active while any raw component exceeds base
-	// and updates replaced fields for changed components at or below base.
+	// ReconcileReset keeps reset active while any raw component exceeds base.
 	stKeep := stFuture
-	stKeep.ReconcileReset(at085950, opt.Some(day20+1), at0900)
-	if !stKeep.HasResetBase || stKeep.ReplacedAnchorMicros != at085950 || !stKeep.HasReplacedResume || stKeep.ReplacedResumeMicros != day20+1 {
-		t.Fatalf("ReconcileReset(keep) = %+v, want reset kept with updated anchor %d and old resume %d", stKeep, at085950, day20+1)
+	if stKeep.ReconcileReset(at085950, opt.Some(day20+1), at0900) || stKeep != stFuture {
+		t.Fatalf("ReconcileReset(keep) = %+v, want %+v unchanged", stKeep, stFuture)
 	}
 	// ReconcileReset does not drop ResetBaseMicros when raw base is below it.
 	stFloor := streamkey.ScheduleState{}

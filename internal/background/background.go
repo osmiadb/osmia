@@ -323,7 +323,7 @@ func (e *Executor) Resume(c Class) {
 // the zero time when they have none.
 func (e *Executor) Quiet() (bool, time.Time) {
 	e.mu.Lock()
-	now := e.clock.Now()
+	now := e.clock.WallNow().Time()
 	mono := e.waitNow()
 	quiet := e.tasksQuietLocked(mono)
 	next := e.earliestLocked(now)

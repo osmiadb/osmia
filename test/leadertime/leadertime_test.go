@@ -43,10 +43,10 @@ type osClock struct {
 	now time.Time
 }
 
-func (c *osClock) Now() time.Time {
+func (c *osClock) WallNow() clock.Wall {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.now
+	return clock.WallOf(c.now)
 }
 
 func (c *osClock) MonoNow() clock.Mono {

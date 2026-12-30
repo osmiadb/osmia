@@ -118,7 +118,7 @@ func (a authorizer) verify(p authz.Principal, load authSnapshotSource) (auth.Liv
 	if err != nil {
 		return auth.LivePrincipal{}, catalog.AuthSnapshot{}, err
 	}
-	now := a.clock.Now()
+	now := a.clock.WallNow()
 	liveSnap := snap.WithAuthEnabled(true)
 	lp, af := auth.VerifyLiveCredential(p, now, liveSnap)
 	if af != nil {

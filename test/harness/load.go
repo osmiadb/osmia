@@ -112,15 +112,15 @@ func newSeedClock(seed Seed) *seedClock {
 	return &seedClock{now: workload.ClockStart, rng: seed.Rand(workload.StreamClock)}
 }
 
-// Now returns the time, and then moves the clock.
-func (c *seedClock) Now() time.Time {
+// WallNow returns the time, and then moves the clock.
+func (c *seedClock) WallNow() clock.Wall {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	t := c.now
 	d := time.Duration(c.rng.IntN(3)) * time.Millisecond
 	c.now = c.now.Add(d)
 	c.elapsed += d
-	return t
+	return clock.WallOf(t)
 }
 
 func (c *seedClock) MonoNow() clock.Mono {

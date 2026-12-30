@@ -70,7 +70,7 @@ func TestThePassEndsAndRunsTheWorkOfAConsumerOnce(t *testing.T) {
 			waitAt, err := consumerupkeep.WaitDue(v, ids.ObjectID(id))
 			_ = v.Close()
 			at, waiting := waitAt.Get()
-			if err != nil || !waiting || at > ids.EpochMicros(clk.Now().UnixMicro()) {
+			if err != nil || !waiting || at > ids.EpochMicros(clk.WallNow().Time().UnixMicro()) {
 				t.Fatalf("the earliest waiting event of the Consumer is due at %d, %v, %v, want a redelivery that is due", at, waiting, err)
 			}
 			n.streamUpkeep.WakeTransitions()

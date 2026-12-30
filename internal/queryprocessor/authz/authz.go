@@ -45,6 +45,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -489,9 +490,9 @@ func (p Principal) Roles() []RoleName { return slices.Clone(p.roles) }
 func (p Principal) ExpiresAt() opt.Val[time.Time] { return p.expiresAt }
 
 // Expired reports whether p is past its expiration time at now.
-func (p Principal) Expired(now time.Time) bool {
+func (p Principal) Expired(now clock.Wall) bool {
 	exp, ok := p.expiresAt.Get()
-	return ok && !now.Before(exp)
+	return ok && !now.Before(clock.WallOf(exp))
 }
 
 // TokenEntry is the catalog record of a registered static token.
@@ -1003,7 +1004,7 @@ type Snapshot interface {
 
 // CatalogObserver receives notifications when auth-relevant catalog state commits.
 type CatalogObserver interface {
-	OnCatalogApplied(snap Snapshot, ver ids.CatalogVersion, now time.Time)
+	OnCatalogApplied(snap Snapshot, ver ids.CatalogVersion, now clock.Wall)
 }
 
 // UsageRecorder records static token usage timestamps.

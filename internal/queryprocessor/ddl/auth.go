@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -421,7 +422,7 @@ func DropToken(tx Txn, name authz.TokenName, ifExists bool) error {
 
 // CountUnboundAdminCredentials counts unexpired static tokens plus unscoped
 // TOKEN ISSUERs whose effective role closure includes admin in tx at now.
-func CountUnboundAdminCredentials(tx Txn, now time.Time) (int, error) {
+func CountUnboundAdminCredentials(tx Txn, now clock.Wall) (int, error) {
 	return catalog.CountUnboundAdminCredentials(txScan(tx), now)
 }
 

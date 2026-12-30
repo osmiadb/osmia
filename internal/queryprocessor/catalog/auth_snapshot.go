@@ -8,6 +8,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -726,9 +727,9 @@ func (s AuthSnapshot) CanSelectSystemJobs(roles []authz.RoleName) bool {
 // HasActiveUnscopedAdmin reports whether s contains at least one unexpired
 // static token or unscoped TOKEN ISSUER whose effective role closure includes
 // admin at now.
-func (s AuthSnapshot) HasActiveUnscopedAdmin(now time.Time) bool {
+func (s AuthSnapshot) HasActiveUnscopedAdmin(now clock.Wall) bool {
 	for _, entry := range s.tokensByID {
-		if exp, ok := entry.ExpiresAt.Get(); ok && !now.Before(exp) {
+		if exp, ok := entry.ExpiresAt.Get(); ok && !now.Before(clock.WallOf(exp)) {
 			continue
 		}
 		if slices.Contains(s.ExpandRoles([]authz.RoleName{entry.Role}), authz.RoleAdmin()) {
@@ -748,7 +749,7 @@ func (s AuthSnapshot) HasActiveUnscopedAdmin(now time.Time) bool {
 
 // CountUnboundAdminCredentials returns the number of unexpired static tokens
 // plus unscoped TOKEN ISSUERs whose effective role closure includes admin.
-func CountUnboundAdminCredentials(scan Scan, now time.Time) (int, error) {
+func CountUnboundAdminCredentials(scan Scan, now clock.Wall) (int, error) {
 	roles, err := LoadRoles(scan)
 	if err != nil {
 		return 0, err
@@ -763,7 +764,7 @@ func CountUnboundAdminCredentials(scan Scan, now time.Time) (int, error) {
 		if err != nil {
 			return err
 		}
-		if exp, ok := rec.ExpiresAt.Get(); ok && !now.Before(exp) {
+		if exp, ok := rec.ExpiresAt.Get(); ok && !now.Before(clock.WallOf(exp)) {
 			return nil
 		}
 		if slices.Contains(ExpandRoleClosure(roles, []authz.RoleName{rec.Role}), authz.RoleAdmin()) {

@@ -56,7 +56,7 @@ func TestNodeStartWithClockAheadRespectsPersistedDeletable(t *testing.T) {
 			"CREATE TABLE t (id INT64, PRIMARY KEY (id))",
 			"INSERT INTO t (id) VALUES (1)",
 		)
-		tWrite := v.Now().UTC()
+		tWrite := v.WallNow().Time().UTC()
 		backgroundtest.RunFor(t, ex1, v, 5*time.Second)
 		if err := n1.Close(context.Background(), true); err != nil {
 			t.Fatal(err)
@@ -128,11 +128,11 @@ type shiftRealClock struct {
 	offset time.Duration
 }
 
-func (c *shiftRealClock) Now() time.Time {
+func (c *shiftRealClock) WallNow() clock.Wall {
 	c.mu.Lock()
 	off := c.offset
 	c.mu.Unlock()
-	return (clock.Real{}).Now().Add(off)
+	return (clock.Real{}).WallNow().Add(off)
 }
 
 func (c *shiftRealClock) MonoNow() clock.Mono { return (clock.Real{}).MonoNow() }
@@ -150,7 +150,7 @@ func (c *shiftRealClock) setOffset(d time.Duration) {
 func TestCrossShardEmitAsyncRestoreConsistentWhenClockStepsBack(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		sc := &shiftRealClock{}
-		t0 := ids.EpochMicrosOf(sc.Now()).Time().Truncate(time.Second)
+		t0 := ids.EpochMicrosOf(sc.WallNow().Time()).Time().Truncate(time.Second)
 		mem := vfs.NewMem()
 		store := objstore.NewMem()
 		h, _, codes := testHalter()
@@ -408,7 +408,7 @@ func TestPlannedStopCloseCutRecordsWallDateWhenClockSteppedBack(t *testing.T) {
 		// Step W back to real virtual time immediately before planned stop so
 		// only closeCutAtStop observes W < cut.
 		sc.setOffset(0)
-		tBack := v.Now().UTC()
+		tBack := v.WallNow().Time().UTC()
 		if err := n.Close(t.Context(), true); err != nil {
 			t.Fatal(err)
 		}

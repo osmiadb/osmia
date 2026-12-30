@@ -67,10 +67,10 @@ func (s *testService) AdvanceClock(ctx context.Context, req *osmiav1.AdvanceCloc
 		return nil, dberr.Internal(err)
 	}
 	s.sessions.ExpireAt(r.Now)
-	if err := s.transition(ctx, r.Now); err != nil {
+	if err := s.transition(ctx, r.Now.Time()); err != nil {
 		return nil, err
 	}
-	return &osmiav1.AdvanceClockResponse{Now: timestamppb.New(r.Now), Frozen: r.Frozen}, nil
+	return &osmiav1.AdvanceClockResponse{Now: timestamppb.New(r.Now.Time()), Frozen: r.Frozen}, nil
 }
 
 // FreezeClock stops the virtual clock at its time. Then it runs the changes
@@ -82,10 +82,10 @@ func (s *testService) FreezeClock(ctx context.Context, _ *osmiav1.FreezeClockReq
 	}
 	r := s.clock.Freeze()
 	s.sessions.ExpireAt(r.Now)
-	if err := s.transition(ctx, r.Now); err != nil {
+	if err := s.transition(ctx, r.Now.Time()); err != nil {
 		return nil, err
 	}
-	return &osmiav1.FreezeClockResponse{Now: timestamppb.New(r.Now), Frozen: r.Frozen}, nil
+	return &osmiav1.FreezeClockResponse{Now: timestamppb.New(r.Now.Time()), Frozen: r.Frozen}, nil
 }
 
 // UnfreezeClock makes the virtual clock run again from the time at which it
@@ -95,7 +95,7 @@ func (s *testService) UnfreezeClock(_ context.Context, _ *osmiav1.UnfreezeClockR
 		return nil, notInMemory("unfreeze")
 	}
 	r := s.clock.Unfreeze()
-	return &osmiav1.UnfreezeClockResponse{Now: timestamppb.New(r.Now), Frozen: r.Frozen}, nil
+	return &osmiav1.UnfreezeClockResponse{Now: timestamppb.New(r.Now.Time()), Frozen: r.Frozen}, nil
 }
 
 // GetClock reads the virtual clock. It runs no change of the state.
@@ -104,7 +104,7 @@ func (s *testService) GetClock(_ context.Context, _ *osmiav1.GetClockRequest) (*
 		return nil, notInMemory("be read")
 	}
 	r := s.clock.Read()
-	return &osmiav1.GetClockResponse{Now: timestamppb.New(r.Now), Frozen: r.Frozen}, nil
+	return &osmiav1.GetClockResponse{Now: timestamppb.New(r.Now.Time()), Frozen: r.Frozen}, nil
 }
 
 // notInMemory is the error of a request of the virtual clock to a server

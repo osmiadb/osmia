@@ -24,8 +24,8 @@ type wallJumpClock struct {
 	offset atomic.Int64
 }
 
-func (c *wallJumpClock) Now() time.Time {
-	return c.Virtual.Now().Add(time.Duration(c.offset.Load()))
+func (c *wallJumpClock) WallNow() clock.Wall {
+	return c.Virtual.WallNow().Add(time.Duration(c.offset.Load()))
 }
 
 func TestUpkeepRechecksWithinOneMinuteOnWallClockJump(t *testing.T) {
@@ -35,14 +35,14 @@ func TestUpkeepRechecksWithinOneMinuteOnWallClockJump(t *testing.T) {
 		clk := &wallJumpClock{Virtual: v}
 		// Start 30 minutes before the next hour boundary so the un-capped wait is 30m.
 		base := time.Date(2030, 5, 1, 10, 30, 0, 0, time.UTC)
-		clk.offset.Store(int64(base.Sub(v.Now())))
-		hour, ok := outboxkey.OutboxHour(ids.StampOf(clk.Now()))
+		clk.offset.Store(int64(base.Sub(v.WallNow().Time())))
+		hour, ok := outboxkey.OutboxHour(ids.StampOf(clk.WallNow().Time()))
 		if !ok {
 			t.Fatal("failed to compute outbox hour")
 		}
 		kv := newFakeKV()
 		kv.put(outboxkey.OutboxHourRefKey(hour), outboxkey.EncodeOutboxCount(1))
-		leader := &fakeLeader{time: clk.Now()}
+		leader := &fakeLeader{time: clk.WallNow().Time()}
 		sh := &fakeShard{id: "shard_1", kv: kv, leader: leader}
 
 		var sweeps atomic.Int64
@@ -94,7 +94,7 @@ func TestUpkeepRechecksWithinOneMinuteOnWallClockJump(t *testing.T) {
 
 		// Jump W forward 3h (past the next hour boundary). Upkeep must re-check within 1m.
 		newNow := base.Add(3 * time.Hour)
-		clk.offset.Store(int64(newNow.Sub(v.Now())))
+		clk.offset.Store(int64(newNow.Sub(v.WallNow().Time())))
 		leader.mu.Lock()
 		leader.time = newNow
 		leader.mu.Unlock()
@@ -114,7 +114,7 @@ func TestRetryBackoffIgnoresBackwardWallJump(t *testing.T) {
 		v := clock.NewVirtual(clock.Real{})
 		v.Freeze()
 		clk := &wallJumpClock{Virtual: v}
-		now := clk.Now()
+		now := clk.WallNow().Time()
 		kv := newFakeKV()
 		g := outboxkey.OutboxGroup{Src: keyspace.NoTenant(), Dst: keyspace.NoTenant(), Target: 1}
 		pos := outboxkey.OutboxPos{OriginShardMapEpoch: 1, SourceLSN: 1}
@@ -189,14 +189,14 @@ func newHourRefEngine(t *testing.T, base time.Time, onSweep func() error) (*Engi
 	v := clock.NewVirtual(clock.Real{})
 	v.Freeze()
 	clk := &wallJumpClock{Virtual: v}
-	clk.offset.Store(int64(base.Sub(v.Now())))
-	hour, ok := outboxkey.OutboxHour(ids.StampOf(clk.Now()))
+	clk.offset.Store(int64(base.Sub(v.WallNow().Time())))
+	hour, ok := outboxkey.OutboxHour(ids.StampOf(clk.WallNow().Time()))
 	if !ok {
 		t.Fatal("failed to compute outbox hour")
 	}
 	kv := newFakeKV()
 	kv.put(outboxkey.OutboxHourRefKey(hour), outboxkey.EncodeOutboxCount(1))
-	leader := &fakeLeader{time: clk.Now()}
+	leader := &fakeLeader{time: clk.WallNow().Time()}
 	sh := &fakeShard{id: "shard_1", kv: kv, leader: leader}
 
 	ex := background.New(background.Options{Clock: clk, Stepped: true})

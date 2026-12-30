@@ -546,10 +546,10 @@ func TestOldServerStopsAtLookAfterConflictFirstContactAndGC(t *testing.T) {
 		old := startLife(t, store, h)
 		h.put(t, tenant, "x", "1")
 		old.pass(t)
-		cut, st, fl := cutAtHead(t, store, h.clk.Now())
+		cut, st, fl := cutAtHead(t, store, h.clk.WallNow().Time())
 		_, dest := currentDest(t, store)
 		newDH := makeDH(t, h.history.DatabaseID(), 2, 0x22)
-		plantHistory(t, store, dest, 2, newDH, opt.Some(cut), truncatedHost(t, h, newDH, h.clk.Now()), 1, h.clk.Now(), 0x22, true, opt.Some(st), fl)
+		plantHistory(t, store, dest, 2, newDH, opt.Some(cut), truncatedHost(t, h, newDH, h.clk.WallNow().Time()), 1, h.clk.WallNow().Time(), 0x22, true, opt.Some(st), fl)
 
 		old.nextLook = clock.Mono{}
 		_, err := old.Step(t.Context())
@@ -562,12 +562,12 @@ func TestOldServerStopsAtLookAfterConflictFirstContactAndGC(t *testing.T) {
 		old := startLife(t, store, h)
 		h.put(t, tenant, "x", "1")
 		old.pass(t)
-		cut, st, fl := cutAtHead(t, store, h.clk.Now())
+		cut, st, fl := cutAtHead(t, store, h.clk.WallNow().Time())
 		_, dest := currentDest(t, store)
 		dh2 := makeDH(t, h.history.DatabaseID(), 2, 0x22)
 		dh3 := makeDH(t, h.history.DatabaseID(), 3, 0x33)
-		plantHistory(t, store, dest, 2, dh2, opt.Some(cut), truncatedHost(t, h, dh2, h.clk.Now()), 1, h.clk.Now(), 0x22, true, opt.Some(st), fl)
-		plantHistory(t, store, dest, 3, dh3, opt.None[backupfmt.Cut](), truncatedHost(t, h, dh3, h.clk.Now()), 1, h.clk.Now(), 0x33, true, opt.None[backupfmt.BaseState](), fl)
+		plantHistory(t, store, dest, 2, dh2, opt.Some(cut), truncatedHost(t, h, dh2, h.clk.WallNow().Time()), 1, h.clk.WallNow().Time(), 0x22, true, opt.Some(st), fl)
+		plantHistory(t, store, dest, 3, dh3, opt.None[backupfmt.Cut](), truncatedHost(t, h, dh3, h.clk.WallNow().Time()), 1, h.clk.WallNow().Time(), 0x33, true, opt.None[backupfmt.BaseState](), fl)
 
 		old.nextLook = clock.Mono{}
 		_, err := old.Step(t.Context())
@@ -585,10 +585,10 @@ func TestOldServerStopsAtLookAfterConflictFirstContactAndGC(t *testing.T) {
 		if orig.haltedWith() != opt.Some(HaltHistoryConflict) {
 			t.Fatalf("expected orig HaltHistoryConflict, got %v (other=%v)", orig.haltedWith(), otherLife.haltedWith())
 		}
-		cut, st, fl := cutAtHead(t, s2, other.clk.Now())
+		cut, st, fl := cutAtHead(t, s2, other.clk.WallNow().Time())
 		_, dest := currentDest(t, s2)
 		newDH := makeDH(t, h2.history.DatabaseID(), 2, 0x44)
-		plantHistory(t, s2, dest, 2, newDH, opt.Some(cut), truncatedHost(t, other, newDH, other.clk.Now()), 1, other.clk.Now(), 0x44, true, opt.Some(st), fl)
+		plantHistory(t, s2, dest, 2, newDH, opt.Some(cut), truncatedHost(t, other, newDH, other.clk.WallNow().Time()), 1, other.clk.WallNow().Time(), 0x44, true, opt.Some(st), fl)
 
 		_, err := orig.Step(t.Context())
 		assertExit3ViaHalt(t, err, 1, 2)
@@ -598,10 +598,10 @@ func TestOldServerStopsAtLookAfterConflictFirstContactAndGC(t *testing.T) {
 	t.Run("at first contact", func(t *testing.T) {
 		store, h := objstore.NewMem(), realHost(t)
 		startLife(t, store, h)
-		cut, st, fl := cutAtHead(t, store, h.clk.Now())
+		cut, st, fl := cutAtHead(t, store, h.clk.WallNow().Time())
 		_, dest := currentDest(t, store)
 		newDH := makeDH(t, h.history.DatabaseID(), 2, 0x55)
-		plantHistory(t, store, dest, 2, newDH, opt.Some(cut), truncatedHost(t, h, newDH, h.clk.Now()), 1, h.clk.Now(), 0x55, true, opt.Some(st), fl)
+		plantHistory(t, store, dest, 2, newDH, opt.Some(cut), truncatedHost(t, h, newDH, h.clk.WallNow().Time()), 1, h.clk.WallNow().Time(), 0x55, true, opt.Some(st), fl)
 
 		var down atomic.Bool
 		down.Store(true)
@@ -638,7 +638,7 @@ func TestOldServerStopsAtLookAfterConflictFirstContactAndGC(t *testing.T) {
 			t.Fatal(err)
 		}
 		newDH := makeDH(t, h.history.DatabaseID(), 2, 0x66)
-		plantHistory(t, store, dest, 2, newDH, opt.None[backupfmt.Cut](), truncatedHost(t, h, newDH, h.clk.Now()), 1, h.clk.Now(), 0x66, true, opt.None[backupfmt.BaseState](), opt.None[backupfmt.Floor]())
+		plantHistory(t, store, dest, 2, newDH, opt.None[backupfmt.Cut](), truncatedHost(t, h, newDH, h.clk.WallNow().Time()), 1, h.clk.WallNow().Time(), 0x66, true, opt.None[backupfmt.BaseState](), opt.None[backupfmt.Floor]())
 
 		err = old.stepGC(t.Context(), old.now())
 		var sup *ledger.SupersededError
@@ -652,10 +652,10 @@ func TestOldServerStopsAtLookAfterConflictFirstContactAndGC(t *testing.T) {
 func TestRefusedStartExits3AndWritesNothing(t *testing.T) {
 	store, h := objstore.NewMem(), realHost(t)
 	startLife(t, store, h)
-	cut, st, fl := cutAtHead(t, store, h.clk.Now())
+	cut, st, fl := cutAtHead(t, store, h.clk.WallNow().Time())
 	_, dest := currentDest(t, store)
 	newDH := makeDH(t, h.history.DatabaseID(), 2, 0x22)
-	plantHistory(t, store, dest, 2, newDH, opt.Some(cut), truncatedHost(t, h, newDH, h.clk.Now()), 1, h.clk.Now(), 0x22, true, opt.Some(st), fl)
+	plantHistory(t, store, dest, 2, newDH, opt.Some(cut), truncatedHost(t, h, newDH, h.clk.WallNow().Time()), 1, h.clk.WallNow().Time(), 0x22, true, opt.Some(st), fl)
 	if err := store.Delete(t.Context(), backupfmt.CreateCheckKey()); err != nil {
 		t.Fatal(err)
 	}
@@ -697,10 +697,10 @@ func TestUnreachableAfterSupersededRefusesRestart(t *testing.T) {
 				haltedLife = old
 				writer = other
 			}
-			cut, st, fl := cutAtHead(t, store, writer.clk.Now())
+			cut, st, fl := cutAtHead(t, store, writer.clk.WallNow().Time())
 			_, dest := currentDest(t, store)
 			newDH := makeDH(t, h.history.DatabaseID(), 2, 0x22)
-			plantHistory(t, store, dest, 2, newDH, opt.Some(cut), truncatedHost(t, writer, newDH, writer.clk.Now()), 1, writer.clk.Now(), 0x22, true, opt.Some(st), fl)
+			plantHistory(t, store, dest, 2, newDH, opt.Some(cut), truncatedHost(t, writer, newDH, writer.clk.WallNow().Time()), 1, writer.clk.WallNow().Time(), 0x22, true, opt.Some(st), fl)
 
 			switch how {
 			case "look":
@@ -744,10 +744,10 @@ func TestUnreachableAfterSupersededRefusesRestart(t *testing.T) {
 func TestSupersededMarkClearsOnlyAfterFullBootAtNewDestination(t *testing.T) {
 	store, h := objstore.NewMem(), realHost(t)
 	startLife(t, store, h)
-	cut, st, fl := cutAtHead(t, store, h.clk.Now())
+	cut, st, fl := cutAtHead(t, store, h.clk.WallNow().Time())
 	_, dest := currentDest(t, store)
 	newDH := makeDH(t, h.history.DatabaseID(), 2, 0x22)
-	plantHistory(t, store, dest, 2, newDH, opt.Some(cut), truncatedHost(t, h, newDH, h.clk.Now()), 1, h.clk.Now(), 0x22, true, opt.Some(st), fl)
+	plantHistory(t, store, dest, 2, newDH, opt.Some(cut), truncatedHost(t, h, newDH, h.clk.WallNow().Time()), 1, h.clk.WallNow().Time(), 0x22, true, opt.Some(st), fl)
 	if err := newLife(t, store, h).VerifyDestinationAtBoot(t.Context()); err == nil {
 		t.Fatal("expected start refused")
 	}
@@ -826,10 +826,10 @@ func TestHealthyServerRefusedAtCopyReturnsToOwnDestination(t *testing.T) {
 		yh := h.dataDirCopy()
 		yh.kept = opt.None[[]byte]()
 		startLife(t, y, yh)
-		cut, st, fl := cutAtHead(t, y, yh.clk.Now())
+		cut, st, fl := cutAtHead(t, y, yh.clk.WallNow().Time())
 		_, yDest := currentDest(t, y)
 		newDH := makeDH(t, h.history.DatabaseID(), 2, 0x22)
-		plantHistory(t, y, yDest, 2, newDH, opt.Some(cut), truncatedHost(t, yh, newDH, yh.clk.Now()), 1, yh.clk.Now(), 0x22, true, opt.Some(st), fl)
+		plantHistory(t, y, yDest, 2, newDH, opt.Some(cut), truncatedHost(t, yh, newDH, yh.clk.WallNow().Time()), 1, yh.clk.WallNow().Time(), 0x22, true, opt.Some(st), fl)
 
 		if err := newLife(t, y, h).VerifyDestinationAtBoot(t.Context()); err == nil {
 			t.Fatal("expected refusal at Y")
@@ -862,10 +862,10 @@ func TestHealthyServerRefusedAtCopyReturnsToOwnDestination(t *testing.T) {
 		_, dest := currentDest(t, copyX)
 		p := backupfmt.Place{History: 1, Seq: 1}
 		writeFakeClose(t, copyX, dest, 2, h.history, backupfmt.HistoryRef{Index: 1, ID: h.history.HistoryID()},
-			backupfmt.Floor{Closed: p, Oldest: p, OldestTime: backupfmt.UnixNanos(h.clk.Now().UnixNano())}, h.clk.Now(), 0x33)
-		cut, st, fl := cutAtHead(t, copyX, h.clk.Now())
+			backupfmt.Floor{Closed: p, Oldest: p, OldestTime: backupfmt.UnixNanos(h.clk.WallNow().Time().UnixNano())}, h.clk.WallNow().Time(), 0x33)
+		cut, st, fl := cutAtHead(t, copyX, h.clk.WallNow().Time())
 		newDH := makeDH(t, h.history.DatabaseID(), 2, 0x22)
-		plantHistory(t, copyX, dest, 3, newDH, opt.Some(cut), truncatedHost(t, h, newDH, h.clk.Now()), 1, h.clk.Now(), 0x22, true, opt.Some(st), fl)
+		plantHistory(t, copyX, dest, 3, newDH, opt.Some(cut), truncatedHost(t, h, newDH, h.clk.WallNow().Time()), 1, h.clk.WallNow().Time(), 0x22, true, opt.Some(st), fl)
 
 		if err := newLife(t, copyX, h).VerifyDestinationAtBoot(t.Context()); err == nil {
 			t.Fatal("expected refusal at copyX")
@@ -892,10 +892,10 @@ func TestHealthyServerRefusedAtCopyReturnsToOwnDestination(t *testing.T) {
 		_, dest := currentDest(t, copyX)
 		p := backupfmt.Place{History: 1, Seq: 1}
 		writeFakeClose(t, copyX, dest, 2, h.history, backupfmt.HistoryRef{Index: 1, ID: h.history.HistoryID()},
-			backupfmt.Floor{Closed: p, Oldest: p, OldestTime: backupfmt.UnixNanos(h.clk.Now().UnixNano())}, h.clk.Now(), 0x33)
-		cut, st, fl := cutAtHead(t, copyX, h.clk.Now())
+			backupfmt.Floor{Closed: p, Oldest: p, OldestTime: backupfmt.UnixNanos(h.clk.WallNow().Time().UnixNano())}, h.clk.WallNow().Time(), 0x33)
+		cut, st, fl := cutAtHead(t, copyX, h.clk.WallNow().Time())
 		newDH := makeDH(t, h.history.DatabaseID(), 2, 0x22)
-		plantHistory(t, copyX, dest, 3, newDH, opt.Some(cut), truncatedHost(t, h, newDH, h.clk.Now()), 1, h.clk.Now(), 0x22, true, opt.Some(st), fl)
+		plantHistory(t, copyX, dest, 3, newDH, opt.Some(cut), truncatedHost(t, h, newDH, h.clk.WallNow().Time()), 1, h.clk.WallNow().Time(), 0x22, true, opt.Some(st), fl)
 
 		key3, err := backupfmt.ItemKey(3, dest)
 		if err != nil {
@@ -929,12 +929,12 @@ func TestNewerStartFollowedByReadErrorStillMarksAndExits3(t *testing.T) {
 	setup := func(t *testing.T) (*objstore.Mem, *fakeHost, life, backupfmt.ObjectKey) {
 		store, h := objstore.NewMem(), realHost(t)
 		old := startLife(t, store, h)
-		cut, st, fl := cutAtHead(t, store, h.clk.Now())
+		cut, st, fl := cutAtHead(t, store, h.clk.WallNow().Time())
 		_, dest := currentDest(t, store)
 		dh2 := makeDH(t, h.history.DatabaseID(), 2, 0x22)
 		dh3 := makeDH(t, h.history.DatabaseID(), 3, 0x33)
-		plantHistory(t, store, dest, 2, dh2, opt.Some(cut), truncatedHost(t, h, dh2, h.clk.Now()), 1, h.clk.Now(), 0x22, true, opt.Some(st), fl)
-		plantHistory(t, store, dest, 3, dh3, opt.None[backupfmt.Cut](), truncatedHost(t, h, dh3, h.clk.Now()), 1, h.clk.Now(), 0x33, true, opt.None[backupfmt.BaseState](), fl)
+		plantHistory(t, store, dest, 2, dh2, opt.Some(cut), truncatedHost(t, h, dh2, h.clk.WallNow().Time()), 1, h.clk.WallNow().Time(), 0x22, true, opt.Some(st), fl)
+		plantHistory(t, store, dest, 3, dh3, opt.None[backupfmt.Cut](), truncatedHost(t, h, dh3, h.clk.WallNow().Time()), 1, h.clk.WallNow().Time(), 0x33, true, opt.None[backupfmt.BaseState](), fl)
 		key4, err := backupfmt.ItemKey(4, dest)
 		if err != nil {
 			t.Fatal(err)
@@ -965,12 +965,12 @@ func TestNewerStartFollowedByReadErrorStillMarksAndExits3(t *testing.T) {
 		store, h := objstore.NewMem(), realHost(t)
 		rec := newRecordingStore(store)
 		old := startLife(t, rec, h)
-		cut, st, fl := cutAtHead(t, store, h.clk.Now())
+		cut, st, fl := cutAtHead(t, store, h.clk.WallNow().Time())
 		_, dest := currentDest(t, store)
 		dh2 := makeDH(t, h.history.DatabaseID(), 2, 0x22)
 		dh3 := makeDH(t, h.history.DatabaseID(), 3, 0x33)
-		plantHistory(t, store, dest, 2, dh2, opt.Some(cut), truncatedHost(t, h, dh2, h.clk.Now()), 1, h.clk.Now(), 0x22, true, opt.Some(st), fl)
-		plantHistory(t, store, dest, 3, dh3, opt.None[backupfmt.Cut](), truncatedHost(t, h, dh3, h.clk.Now()), 1, h.clk.Now(), 0x33, true, opt.None[backupfmt.BaseState](), fl)
+		plantHistory(t, store, dest, 2, dh2, opt.Some(cut), truncatedHost(t, h, dh2, h.clk.WallNow().Time()), 1, h.clk.WallNow().Time(), 0x22, true, opt.Some(st), fl)
+		plantHistory(t, store, dest, 3, dh3, opt.None[backupfmt.Cut](), truncatedHost(t, h, dh3, h.clk.WallNow().Time()), 1, h.clk.WallNow().Time(), 0x33, true, opt.None[backupfmt.BaseState](), fl)
 		key4, err := backupfmt.ItemKey(4, dest)
 		if err != nil {
 			t.Fatal(err)
@@ -1019,10 +1019,10 @@ func TestNewerStartFollowedByReadErrorStillMarksAndExits3(t *testing.T) {
 	t.Run("unknown directory with log/2 newer start then read error on log/4", func(t *testing.T) {
 		store, h := objstore.NewMem(), realHost(t)
 		startLife(t, store, h)
-		cut, st, fl := cutAtHead(t, store, h.clk.Now())
+		cut, st, fl := cutAtHead(t, store, h.clk.WallNow().Time())
 		_, dest := currentDest(t, store)
 		dh2 := makeDH(t, h.history.DatabaseID(), 2, 0x22)
-		plantHistory(t, store, dest, 2, dh2, opt.Some(cut), truncatedHost(t, h, dh2, h.clk.Now()), 1, h.clk.Now(), 0x22, true, opt.Some(st), fl)
+		plantHistory(t, store, dest, 2, dh2, opt.Some(cut), truncatedHost(t, h, dh2, h.clk.WallNow().Time()), 1, h.clk.WallNow().Time(), 0x22, true, opt.Some(st), fl)
 		h.kept = opt.None[[]byte]()
 		key4, err := backupfmt.ItemKey(4, dest)
 		if err != nil {
@@ -1076,10 +1076,10 @@ func TestHaltedServerDetectsSuperseded(t *testing.T) {
 		if _, err := s.Step(t.Context()); err != nil || s.Stats().HaltReason != opt.Some(HaltDestinationInUse) {
 			t.Fatalf("first contact: %v %v", err, s.Stats().HaltReason)
 		}
-		cut, st, fl := cutAtHead(t, store, h1.clk.Now())
+		cut, st, fl := cutAtHead(t, store, h1.clk.WallNow().Time())
 		_, dest := currentDest(t, store)
 		dh3 := makeDH(t, h1.history.DatabaseID(), 3, 0x33)
-		plantHistory(t, store, dest, 2, dh3, opt.Some(cut), truncatedHost(t, h1, dh3, h1.clk.Now()), 1, h1.clk.Now(), 0x33, true, opt.Some(st), fl)
+		plantHistory(t, store, dest, 2, dh3, opt.Some(cut), truncatedHost(t, h1, dh3, h1.clk.WallNow().Time()), 1, h1.clk.WallNow().Time(), 0x33, true, opt.Some(st), fl)
 
 		_, err = s.Step(t.Context())
 		assertExit3ViaHalt(t, err, 2, 3)
@@ -1131,10 +1131,10 @@ func TestHaltedServerDetectsSuperseded(t *testing.T) {
 			}
 			putObject(t, storeB, o.Key, data)
 		}
-		cut, st, fl := cutAtHead(t, storeB, h.clk.Now())
+		cut, st, fl := cutAtHead(t, storeB, h.clk.WallNow().Time())
 		_, destB := currentDest(t, storeB)
 		dh2 := makeDH(t, h.history.DatabaseID(), 2, 0x22)
-		plantHistory(t, storeB, destB, 2, dh2, opt.Some(cut), truncatedHost(t, h, dh2, h.clk.Now()), 1, h.clk.Now(), 0x22, true, opt.Some(st), fl)
+		plantHistory(t, storeB, destB, 2, dh2, opt.Some(cut), truncatedHost(t, h, dh2, h.clk.WallNow().Time()), 1, h.clk.WallNow().Time(), 0x22, true, opt.Some(st), fl)
 
 		beforeRec := loadTestRecord(t, h)
 		_, err = s.Step(t.Context())
@@ -1177,7 +1177,7 @@ func TestLostItemWithUnreadableFirstItemHalts(t *testing.T) {
 	l := startLife(t, store, h)
 	_, dest := currentDest(t, store)
 	p := backupfmt.Place{History: 1, Seq: 1}
-	if err := l.led.Close(t.Context(), h.clk.Now(), backupfmt.Floor{Closed: p, Oldest: p, OldestTime: 1}, 10); err != nil {
+	if err := l.led.Close(t.Context(), h.clk.WallNow().Time(), backupfmt.Floor{Closed: p, Oldest: p, OldestTime: 1}, 10); err != nil {
 		t.Fatal(err)
 	}
 	key, err := backupfmt.ItemKey(2, dest)
@@ -1211,10 +1211,10 @@ func TestHaltedMarkWriteFailureStopsWithWriteFailed(t *testing.T) {
 	if orig.haltedWith() != opt.Some(HaltHistoryConflict) {
 		t.Fatalf("halt reason = %v, want HaltHistoryConflict", orig.haltedWith())
 	}
-	cut, st, fl := cutAtHead(t, store, other.clk.Now())
+	cut, st, fl := cutAtHead(t, store, other.clk.WallNow().Time())
 	_, dest := currentDest(t, store)
 	dh := makeDH(t, h.history.DatabaseID(), 2, 0x44)
-	plantHistory(t, store, dest, 2, dh, opt.Some(cut), truncatedHost(t, other, dh, other.clk.Now()), 1, other.clk.Now(), 0x44, true, opt.Some(st), fl)
+	plantHistory(t, store, dest, 2, dh, opt.Some(cut), truncatedHost(t, other, dh, other.clk.WallNow().Time()), 1, other.clk.WallNow().Time(), 0x44, true, opt.Some(st), fl)
 	h.keepErr = diskerr.WriteFailed(errors.New("disk"))
 	_, err := orig.Step(t.Context())
 	if !errors.Is(err, diskerr.ErrWriteFailed) {
@@ -1244,7 +1244,7 @@ func TestFloorInParentWithCut(t *testing.T) {
 			s.pass(t)
 		}
 		runGC(t, s.life)
-		at := h.clk.Now()
+		at := h.clk.WallNow().Time()
 		cut, st, fl := cutAtHead(t, store, at)
 		f, ok := fl.Get()
 		if !ok || f.Closed.Seq <= 1 {
@@ -1361,10 +1361,10 @@ func TestFloorInParentWithCut(t *testing.T) {
 func TestNeverBackedUpDirectoryRefusedAtSupersededDestination(t *testing.T) {
 	store, h := objstore.NewMem(), realHost(t)
 	startLife(t, store, h)
-	cut, st, fl := cutAtHead(t, store, h.clk.Now())
+	cut, st, fl := cutAtHead(t, store, h.clk.WallNow().Time())
 	_, dest := currentDest(t, store)
 	newDH := makeDH(t, h.history.DatabaseID(), 2, 0x22)
-	plantHistory(t, store, dest, 2, newDH, opt.Some(cut), truncatedHost(t, h, newDH, h.clk.Now()), 1, h.clk.Now(), 0x22, true, opt.Some(st), fl)
+	plantHistory(t, store, dest, 2, newDH, opt.Some(cut), truncatedHost(t, h, newDH, h.clk.WallNow().Time()), 1, h.clk.WallNow().Time(), 0x22, true, opt.Some(st), fl)
 
 	fresh := h.dataDirCopy()
 	fresh.kept = opt.None[[]byte]()
@@ -1385,10 +1385,10 @@ func TestNeverBackedUpDirectoryRefusedAtSupersededDestination(t *testing.T) {
 func TestChangedMetaIdentityIgnoresSupersededMark(t *testing.T) {
 	store, h := objstore.NewMem(), realHost(t)
 	startLife(t, store, h)
-	cut, st, fl := cutAtHead(t, store, h.clk.Now())
+	cut, st, fl := cutAtHead(t, store, h.clk.WallNow().Time())
 	_, dest := currentDest(t, store)
 	newDH := makeDH(t, h.history.DatabaseID(), 2, 0x22)
-	plantHistory(t, store, dest, 2, newDH, opt.Some(cut), truncatedHost(t, h, newDH, h.clk.Now()), 1, h.clk.Now(), 0x22, true, opt.Some(st), fl)
+	plantHistory(t, store, dest, 2, newDH, opt.Some(cut), truncatedHost(t, h, newDH, h.clk.WallNow().Time()), 1, h.clk.WallNow().Time(), 0x22, true, opt.Some(st), fl)
 	if err := newLife(t, store, h).VerifyDestinationAtBoot(t.Context()); err == nil {
 		t.Fatal("expected refusal")
 	}
@@ -1409,10 +1409,10 @@ func TestChangedMetaIdentityIgnoresSupersededMark(t *testing.T) {
 func TestMarkWriteFailureHaltsWithWriteFailed(t *testing.T) {
 	store, h := objstore.NewMem(), realHost(t)
 	old := startLife(t, store, h)
-	cut, st, fl := cutAtHead(t, store, h.clk.Now())
+	cut, st, fl := cutAtHead(t, store, h.clk.WallNow().Time())
 	_, dest := currentDest(t, store)
 	newDH := makeDH(t, h.history.DatabaseID(), 2, 0x22)
-	plantHistory(t, store, dest, 2, newDH, opt.Some(cut), truncatedHost(t, h, newDH, h.clk.Now()), 1, h.clk.Now(), 0x22, true, opt.Some(st), fl)
+	plantHistory(t, store, dest, 2, newDH, opt.Some(cut), truncatedHost(t, h, newDH, h.clk.WallNow().Time()), 1, h.clk.WallNow().Time(), 0x22, true, opt.Some(st), fl)
 
 	h.keepErr = diskerr.WriteFailed(errors.New("disk full"))
 	old.nextLook = clock.Mono{}
@@ -1495,7 +1495,7 @@ func TestWhatATakeoverThrowsAwayGoes(t *testing.T) {
 		}
 		s.pass(t)
 		s.pass(t)
-		at := h.clk.Now()
+		at := h.clk.WallNow().Time()
 		h1Ref := func() backupfmt.HistoryRef {
 			lh, _ := currentDest(t, store)
 			return lh.Segments[0].History
@@ -1590,7 +1590,7 @@ func TestDraftNextToWinnerWithSameNumberGoes(t *testing.T) {
 			s.base(t, shard)
 		}
 		s.pass(t)
-		at := h.clk.Now()
+		at := h.clk.WallNow().Time()
 		cut, st, fl := cutAtHead(t, store, at)
 		_, dest := currentDest(t, store)
 
@@ -1658,7 +1658,7 @@ func TestSecondTakeoverGoesBackBehindAbandonedHistory(t *testing.T) {
 			s.base(t, shard)
 		}
 		s.pass(t)
-		early := h.clk.Now()
+		early := h.clk.WallNow().Time()
 		earlyCut, earlySt, earlyFl := cutAtHead(t, store, early)
 
 		h.clk.Advance(time.Minute)
@@ -1667,7 +1667,7 @@ func TestSecondTakeoverGoesBackBehindAbandonedHistory(t *testing.T) {
 			s.base(t, shard)
 		}
 		s.pass(t)
-		late := h.clk.Now()
+		late := h.clk.WallNow().Time()
 		lateCut, lateSt, lateFl := cutAtHead(t, store, late)
 		_, dest := currentDest(t, store)
 
@@ -1721,7 +1721,7 @@ func TestRetentionAdvancesClosedPlaceIntoNewHistory(t *testing.T) {
 					lh, _ := currentDest(t, store)
 					return lh.Segments[0].History
 				}()
-				at := h.clk.Now()
+				at := h.clk.WallNow().Time()
 				cut, st, fl := cutAtHead(t, store, at)
 				_, dest := currentDest(t, store)
 
@@ -1836,7 +1836,7 @@ func TestRetentionLeavesADraftThatCanStillWin(t *testing.T) {
 		if lh.Index != 2 {
 			t.Fatalf("log index after initial Close = %d, want 2", lh.Index)
 		}
-		at := h.clk.Now()
+		at := h.clk.WallNow().Time()
 		cut, st, fl := cutAtHead(t, store, at)
 
 		// Restart so bootSeq exceeds 1; an incomplete upload of boot 1 proves
@@ -1919,7 +1919,7 @@ func TestOldServerHigherBootIncompleteUploadSwept(t *testing.T) {
 			s.base(t, shard)
 		}
 		s.pass(t)
-		at := h.clk.Now()
+		at := h.clk.WallNow().Time()
 		lh, dest := currentDest(t, store)
 		h1Hist := lh.Segments[0].History
 		cut, st, fl := cutAtHead(t, store, at)
@@ -1973,10 +1973,10 @@ func TestRetentionListCountIndependentOfCloseItems(t *testing.T) {
 		fl := backupfmt.Floor{
 			Closed:     backupfmt.Place{History: 1, Seq: 1},
 			Oldest:     backupfmt.Place{History: 1, Seq: 1},
-			OldestTime: backupfmt.UnixNanos(h.clk.Now().UnixNano()),
+			OldestTime: backupfmt.UnixNanos(h.clk.WallNow().Time().UnixNano()),
 		}
 		for i := range closes {
-			writeFakeClose(t, mem, dest, backupfmt.LogIndex(i+2), h.history, lh.Segments[0].History, fl, h.clk.Now(), byte((i%200)+1))
+			writeFakeClose(t, mem, dest, backupfmt.LogIndex(i+2), h.history, lh.Segments[0].History, fl, h.clk.WallNow().Time(), byte((i%200)+1))
 		}
 		h.clk.Advance(2 * time.Hour)
 		l := newLifeWithRetention(t, rec, h, 1000*time.Hour)

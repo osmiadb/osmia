@@ -177,7 +177,7 @@ func TestClaimOnARecordWithAKnownLogSaysToUseAnEmptyDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := ledger.New(mem, newClaimRecords(vfs.OS{}, dir), "mem://dest").Boot(t.Context(), id, clock.Real{}.Now().UTC()); err != nil {
+	if err := ledger.New(mem, newClaimRecords(vfs.OS{}, dir), "mem://dest").Boot(t.Context(), id, clock.Real{}.WallNow().Time().UTC()); err != nil {
 		t.Fatal(err)
 	}
 	var log bytes.Buffer

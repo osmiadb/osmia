@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 )
@@ -35,9 +36,9 @@ type Signals struct {
 	// CheckDiskFull reports whether the write must fail immediately with
 	// DISK_FULL. Nil disables disk-full rejection.
 	CheckDiskFull func() error
-	// Now returns the current clock reading used to measure wait duration.
-	// Nil disables wait timing (returned duration is 0).
-	Now func() time.Time
+	// MonoNow returns the current monotonic clock reading used to measure wait
+	// duration. Nil disables wait timing (returned duration is 0).
+	MonoNow func() clock.Mono
 }
 
 func captureDiskChanged(sig Signals) <-chan struct{} {
@@ -80,15 +81,15 @@ func Append(ctx context.Context, sig Signals, try func(context.Context) (logentr
 
 // Wait blocks until opened closes, ctx ends, sig.TermDone closes, or
 // sig.CheckDiskFull returns a non-nil error, returning the elapsed wait
-// duration when sig.Now is non-nil.
+// duration when sig.MonoNow is non-nil.
 func Wait(ctx context.Context, sig Signals, opened <-chan struct{}) (waited time.Duration, err error) {
 	if opened == nil {
 		return 0, fmt.Errorf("wait for room in the journal: full gate returned a nil channel")
 	}
-	if sig.Now != nil {
-		start := sig.Now()
+	if sig.MonoNow != nil {
+		start := sig.MonoNow()
 		defer func() {
-			if d := sig.Now().Sub(start); d > 0 {
+			if d := sig.MonoNow().Sub(start); d > 0 {
 				waited = d
 			}
 		}()

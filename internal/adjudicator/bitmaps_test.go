@@ -202,7 +202,7 @@ func fwdKey(t *testing.T, tableID, indexID uint64, tenant keyspace.Tenant, val i
 func TestConcurrentBitmapEditsMergeWithoutLostUpdatesOrFalseConflicts(t *testing.T) {
 	j := newJournal(0)
 	cs := newChunkStore(j)
-	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: cs.read, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: cs.read, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 
 	k := fwdKey(t, 1, 1, keyspace.ForTenant(testTenantType, "t1"), 42, 0)
 
@@ -284,7 +284,7 @@ func TestConcurrentPreloadRaceDoesNotLoseUpdate(t *testing.T) {
 			bothPreloading <- struct{}{}
 			<-releasePreload
 		}
-		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: cs.read, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: cs.read, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 		k := fwdKey(t, 1, 1, keyspace.NoTenant(), 7, 0)
 
 		results := make(chan Answer, 2)
@@ -321,7 +321,7 @@ func TestConcurrentPreloadRaceDoesNotLoseUpdate(t *testing.T) {
 func TestBitmapEditEmitsTableDeleteWhenEmptyAndRecordsConflictPoint(t *testing.T) {
 	j := newJournal(0)
 	cs := newChunkStore(j)
-	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: cs.read, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: cs.read, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 
 	k := fwdKey(t, 5, 2, keyspace.ForTenant(testTenantType, "t1"), 100, 0)
 	fwdSpan, err := tablekey.BitmapForwardValueSpan(5, 2, keyspace.ForTenant(testTenantType, "t1"), tablekey.BitmapOf(tablekey.Int64(100)))
@@ -398,7 +398,7 @@ func TestBitmapEditEmitsTableDeleteWhenEmptyAndRecordsConflictPoint(t *testing.T
 func TestBitmapCacheInvalidationOnTableDeleteRange(t *testing.T) {
 	j := newJournal(0)
 	cs := newChunkStore(j)
-	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: cs.read, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: cs.read, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 
 	t1 := keyspace.ForTenant(testTenantType, "t1")
 	t2 := keyspace.ForTenant(testTenantType, "t2")
@@ -491,7 +491,7 @@ func TestBitmapCacheInvalidationOnTableDeleteRange(t *testing.T) {
 func TestFailedAppendDoesNotCorruptBitmapCache(t *testing.T) {
 	j := newJournal(0)
 	cs := newChunkStore(j)
-	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: cs.read, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: cs.read, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 	k := fwdKey(t, 1, 1, keyspace.NoTenant(), 1, 0)
 
 	commit(t, a, Request{
@@ -521,7 +521,7 @@ func TestFailedAppendDoesNotCorruptBitmapCache(t *testing.T) {
 func TestBitmapCacheLRUBoundAndEvictionReload(t *testing.T) {
 	j := newJournal(0)
 	cs := newChunkStore(j)
-	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: cs.read, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: cs.read, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 	if a.bitmaps.maxBytes != 32<<20 {
 		t.Fatalf("default bitmap cache budget = %d, want %d (32 MiB)", a.bitmaps.maxBytes, 32<<20)
 	}
@@ -580,7 +580,7 @@ func TestBitmapCacheLRUBoundAndEvictionReload(t *testing.T) {
 func TestAloneBitmapEditsAndValidation(t *testing.T) {
 	j := newJournal(0)
 	cs := newChunkStore(j)
-	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: cs.read, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: cs.read, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 	k := fwdKey(t, 2, 1, keyspace.NoTenant(), 9, 0)
 
 	// Validation rejections leave journal untouched.
@@ -593,7 +593,7 @@ func TestAloneBitmapEditsAndValidation(t *testing.T) {
 	if _, err := a.Commit(t.Context(), Request{BitmapEdits: []commitrequest.BitmapEdit{{Key: k, Clear: []uint16{bitmap.ChunkBits}}}}); err == nil {
 		t.Fatal("accepted out-of-range Clear offset")
 	}
-	noReader := Start(Config{Journal: j, Clock: fixedClock{}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+	noReader := Start(Config{Journal: j, Clock: fixedClock{}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 	if _, err := noReader.Commit(t.Context(), Request{BitmapEdits: []commitrequest.BitmapEdit{{Key: k, Set: []uint16{1}}}}); err == nil {
 		t.Fatal("accepted BitmapEdits when ReadChunk is nil")
 	}
@@ -636,7 +636,7 @@ func TestAloneBitmapEditsAndValidation(t *testing.T) {
 // TableDeleteRange, and returns 0 without wrapping at math.MaxUint64.
 func TestRowIDCounterMonotonicAndMaxUint64Boundary(t *testing.T) {
 	j := newJournal(0)
-	a := Start(Config{Journal: j, Clock: fixedClock{}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 	s := &state{values: map[string]uint64{}}
 
 	ctrKey, err := tablekey.RowIdCounterKey(42, keyspace.ForTenant(testTenantType, "t1"))
@@ -788,9 +788,9 @@ func rangeDeleteTime(t *testing.T, n int) time.Duration {
 		}
 		c.mu.Unlock()
 		lsn++
-		start := clock.Real{}.Now()
+		start := clock.Real{}.MonoNow()
 		c.commit(lsn, del, nil)
-		best = min(best, clock.Real{}.Now().Sub(start))
+		best = min(best, clock.Real{}.MonoNow().Sub(start))
 	}
 	if _, _, missing, err := c.prepare(inside, nil, nil); err != nil || len(missing) != n {
 		t.Fatalf("after the range delete, %d of the %d chunks in the range need a read (err %v), want all", len(missing), n, err)

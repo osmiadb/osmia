@@ -2211,7 +2211,7 @@ func dialRawH2CStream(t *testing.T, addr, path string, reqMsg proto.Message, end
 	if err != nil {
 		t.Fatalf("Dial: %v", err)
 	}
-	if err := c.SetReadDeadline(clock.Real{}.Now().Add(2 * time.Second)); err != nil {
+	if err := c.SetReadDeadline(clock.Real{}.WallNow().Time().Add(2 * time.Second)); err != nil {
 		_ = c.Close()
 		t.Fatalf("SetReadDeadline: %v", err)
 	}
@@ -3360,7 +3360,7 @@ func TestExecuteDisconnectHTTP2Branches(t *testing.T) {
 		if tc.tcpCloseArmed.Load() || !tc.writeShut.Load() {
 			t.Fatalf("armed=%v writeShut=%v, want (false, true)", tc.tcpCloseArmed.Load(), tc.writeShut.Load())
 		}
-		if err := c.SetReadDeadline(clock.Real{}.Now().Add(time.Second)); err != nil {
+		if err := c.SetReadDeadline(clock.Real{}.WallNow().Time().Add(time.Second)); err != nil {
 			t.Fatalf("SetReadDeadline: %v", err)
 		}
 		if got, err := io.ReadAll(c); err != nil || len(got) != 0 {
@@ -3385,7 +3385,7 @@ func TestExecuteDisconnectHTTP2Branches(t *testing.T) {
 		if tc.tcpCloseArmed.Load() || !tc.writeShut.Load() {
 			t.Fatalf("armed=%v writeShut=%v, want (false, true)", tc.tcpCloseArmed.Load(), tc.writeShut.Load())
 		}
-		if err := c.SetReadDeadline(clock.Real{}.Now().Add(time.Second)); err != nil {
+		if err := c.SetReadDeadline(clock.Real{}.WallNow().Time().Add(time.Second)); err != nil {
 			t.Fatalf("SetReadDeadline: %v", err)
 		}
 		if got, err := io.ReadAll(c); err != nil || len(got) != 0 {
@@ -3458,7 +3458,7 @@ func TestRawClientCanceledUnaryTCPCloseDoesNotPoisonNextStream(t *testing.T) {
 			_ = c.Close()
 			t.Fatalf("iter %d write stream 1 + CANCEL: %v", i, err)
 		}
-		if err := c.SetReadDeadline(clock.Real{}.Now().Add(500 * time.Millisecond)); err != nil {
+		if err := c.SetReadDeadline(clock.Real{}.WallNow().Time().Add(500 * time.Millisecond)); err != nil {
 			_ = c.Close()
 			t.Fatalf("iter %d SetReadDeadline: %v", i, err)
 		}
@@ -3466,7 +3466,7 @@ func TestRawClientCanceledUnaryTCPCloseDoesNotPoisonNextStream(t *testing.T) {
 		if netErr, ok := errors.AsType[net.Error](err); ok && netErr.Timeout() {
 			// Probe stream 3 to report whether the stale arm hijacks HTTP2_RST_STREAM into FIN.
 			_, _ = c.Write(makeRawH2Request(t, 3, infoPath, &osmiav1.GetServerInfoRequest{}, true))
-			_ = c.SetReadDeadline(clock.Real{}.Now().Add(time.Second))
+			_ = c.SetReadDeadline(clock.Real{}.WallNow().Time().Add(time.Second))
 			wire, werr := io.ReadAll(c)
 			_ = c.Close()
 			sawRST3 := false
@@ -3528,7 +3528,7 @@ func TestHTTP1ServerStreamFramesThenTCPClose(t *testing.T) {
 	if _, err := io.WriteString(c, req); err != nil {
 		t.Fatalf("write HTTP/1.1 request: %v", err)
 	}
-	if err := c.SetReadDeadline(clock.Real{}.Now().Add(2 * time.Second)); err != nil {
+	if err := c.SetReadDeadline(clock.Real{}.WallNow().Time().Add(2 * time.Second)); err != nil {
 		t.Fatalf("SetReadDeadline: %v", err)
 	}
 	wire, err := io.ReadAll(c)
@@ -3601,7 +3601,7 @@ func TestOrderForcedTCPCloseBarrier(t *testing.T) {
 		})
 		release()
 
-		if err := c.SetReadDeadline(clock.Real{}.Now().Add(2 * time.Second)); err != nil {
+		if err := c.SetReadDeadline(clock.Real{}.WallNow().Time().Add(2 * time.Second)); err != nil {
 			t.Fatalf("SetReadDeadline: %v", err)
 		}
 		wire, err := io.ReadAll(c)
@@ -3687,7 +3687,7 @@ func TestOrderForcedTCPCloseBarrier(t *testing.T) {
 		})
 		release()
 
-		if err := c.SetReadDeadline(clock.Real{}.Now().Add(2 * time.Second)); err != nil {
+		if err := c.SetReadDeadline(clock.Real{}.WallNow().Time().Add(2 * time.Second)); err != nil {
 			t.Fatalf("SetReadDeadline: %v", err)
 		}
 		wire, err := io.ReadAll(c)
@@ -3816,7 +3816,7 @@ func TestOrderForcedTCPCloseBarrier(t *testing.T) {
 		})
 		release()
 
-		if err := c.SetReadDeadline(clock.Real{}.Now().Add(2 * time.Second)); err != nil {
+		if err := c.SetReadDeadline(clock.Real{}.WallNow().Time().Add(2 * time.Second)); err != nil {
 			t.Fatalf("SetReadDeadline: %v", err)
 		}
 		wire, err := io.ReadAll(c)
@@ -3937,7 +3937,7 @@ func TestSiblingInternalRSTPreservesPromisedDataE2E(t *testing.T) {
 
 	c := dialRawH2CConn(t, addr)
 	defer func() { _ = c.Close() }()
-	if err := c.SetReadDeadline(clock.Real{}.Now().Add(3 * time.Second)); err != nil {
+	if err := c.SetReadDeadline(clock.Real{}.WallNow().Time().Add(3 * time.Second)); err != nil {
 		t.Fatalf("SetReadDeadline: %v", err)
 	}
 	if _, err := c.Write(makeRawH2Request(t, 1, "/osmia.v1.DatabaseService/Consume", initReq, false)); err != nil {

@@ -284,7 +284,7 @@ func TestAuthJWTAlgorithmsTransportsAndAudit(t *testing.T) {
 	awaitIssuerStat(t, s.p, admin, "https_idp", false, true)
 	awaitIssuerStat(t, s.p, admin, "http_idp", false, true)
 
-	now := (clock.Real{}).Now()
+	now := (clock.Real{}).WallNow().Time()
 	for _, ak := range algKeys {
 		tok := mustSignJWTWithHeader(t, ak.key, ak.alg, map[string]any{
 			"alg": ak.alg,
@@ -471,9 +471,9 @@ func TestAuthJWTAll15FailureCausesAndStage9AndCooldown(t *testing.T) {
 		}
 	}
 	checkCause("stage9_grpc", authfailures.IssuerKeysUnavailable, func() {
-		t0 := (clock.Real{}).Now()
+		t0 := (clock.Real{}).MonoNow()
 		_, err := newBearerClient(t, s, unavailTok).db.GetServerInfo(t.Context(), &osmiav1.GetServerInfoRequest{})
-		if elapsed := (clock.Real{}).Now().Sub(t0); elapsed >= 10*time.Second {
+		if elapsed := (clock.Real{}).MonoNow().Sub(t0); elapsed >= 10*time.Second {
 			t.Errorf("stage9 fast-fail took %v, want < 10s", elapsed)
 		}
 		assertCode(t, "stage9 gRPC", err, connect.CodeUnavailable)
@@ -610,7 +610,7 @@ func TestAuthJWTLastAdminIssuerActivation(t *testing.T) {
 		t.Fatalf("DROP TOKEN admin with unscoped admin issuer failed: %v", err)
 	}
 
-	now := (clock.Real{}).Now()
+	now := (clock.Real{}).WallNow().Time()
 	admJWT := mustSignJWT(t, admKey, "ES256", "adm1", map[string]any{
 		"iss": "https://adm.example",
 		"aud": "osmia",

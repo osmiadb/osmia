@@ -96,7 +96,7 @@ func newProgress(ctx context.Context, total int, what string) *progress {
 	if logf == nil {
 		return nil
 	}
-	return startProgress(logf, clock.Real{}.Now, total, what)
+	return startProgress(logf, func() time.Time { return (clock.Real{}).WallNow().Time() }, total, what)
 }
 
 // startProgress returns the progress of total checks of what, which writes

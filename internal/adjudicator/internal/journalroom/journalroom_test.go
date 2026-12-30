@@ -527,7 +527,7 @@ func TestAppendAndWaitMeasureElapsedDuration(t *testing.T) {
 		var waited time.Duration
 		var appendErr error
 		w := testworkers.Start(1, func(int) error {
-			_, waited, appendErr = Append(t.Context(), Signals{Now: clk.Now}, func(context.Context) (logentry.Appended, error) {
+			_, waited, appendErr = Append(t.Context(), Signals{MonoNow: clk.MonoNow}, func(context.Context) (logentry.Appended, error) {
 				attempts++
 				if attempts == 1 {
 					return logentry.Full{Opened: opened}, nil

@@ -101,7 +101,7 @@ func (w *segmentWriter) writeFrame(seg logstate.SegmentMeta, frame []byte, count
 	if testport.Enabled && testport.Defect(defectCommitWithoutFsync) {
 		return nil
 	}
-	start := w.clock.Now()
+	start := w.clock.MonoNow()
 	if err := w.file.Sync(); err != nil {
 		if testport.Enabled && testport.Defect(defectIgnoreFailedFsync) {
 			return nil
@@ -109,7 +109,7 @@ func (w *segmentWriter) writeFrame(seg logstate.SegmentMeta, frame []byte, count
 		return writeFailed(fmt.Errorf("sync the CommitLog segment %s: %w", seg.Path, err))
 	}
 	if w.metrics != nil {
-		w.metrics.CommitLogSynced(w.clock.Now().Sub(start), count)
+		w.metrics.CommitLogSynced(w.clock.MonoNow().Sub(start), count)
 	}
 	return nil
 }

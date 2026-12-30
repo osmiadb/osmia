@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -220,7 +221,7 @@ func TestTokenIssuerLifecycleLimitSymmetryAndExclusivity(t *testing.T) {
 	if err := CreateTokenIssuer(m, 213, adminIss, false); err != nil {
 		t.Fatal(err)
 	}
-	count, err := CountUnboundAdminCredentials(m, time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
+	count, err := CountUnboundAdminCredentials(m, clock.WallOf(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)))
 	if err != nil || count != 1 {
 		t.Errorf("CountUnboundAdminCredentials = (%d, %v), want (1, nil)", count, err)
 	}

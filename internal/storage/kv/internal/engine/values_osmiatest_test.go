@@ -169,7 +169,7 @@ func deletedValuesLeave(t *testing.T) error {
 
 	// The delete waits in its memtable until the freeze. The flush stamps
 	// the value file with the time of the Write.
-	start := c.Now()
+	start := c.WallNow().Time()
 	mustWrite(t, e, "", delRange("m"+marker, "m"+marker+"\xff"))
 	c.Advance(30 * time.Minute)
 	if err := e.Freeze(); err != nil {

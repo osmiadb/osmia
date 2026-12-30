@@ -48,7 +48,7 @@ import (
 
 type staticTestClock time.Time
 
-func (c staticTestClock) Now() time.Time      { return time.Time(c) }
+func (c staticTestClock) WallNow() clock.Wall { return clock.WallOf(time.Time(c)) }
 func (c staticTestClock) MonoNow() clock.Mono { return clock.MonoFromElapsed(0) }
 
 func newVirtualAt(t0 time.Time) *clock.Virtual {
@@ -330,7 +330,7 @@ func runUpkeep(t *testing.T, n *Node, clk *clock.Virtual) {
 		if _, err := clk.Advance(2 * statstore.FlushInterval); err != nil {
 			t.Fatalf("advance clock: %v", err)
 		}
-		if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
+		if err := n.AdvanceTransitions(t.Context(), clk.WallNow().Time()); err != nil {
 			t.Fatalf("AdvanceTransitions: %v", err)
 		}
 	}
@@ -931,11 +931,11 @@ func TestLocalChangeNotMarkedOnNoopPreconditionFailureOrAuthDenied(t *testing.T)
 		snap := readState(t, n.meta, func(v *statemachine.View) (catalog.AuthSnapshot, error) {
 			return n.loadMetaAuthSnapshot(v.CatalogVersion(), v.Scan)
 		}).WithAuthEnabled(true)
-		principal, af := auth.AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(raw), t0, snap, nil)
+		principal, af := auth.AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(raw), clock.WallOf(t0), snap, nil)
 		if af != nil {
 			t.Fatal(af)
 		}
-		live, af := auth.VerifyLiveCredential(principal, t0, snap)
+		live, af := auth.VerifyLiveCredential(principal, clock.WallOf(t0), snap)
 		if af != nil {
 			t.Fatal(af)
 		}

@@ -92,7 +92,7 @@ func (n *Node) markLocalChange() error {
 	if n.records == nil {
 		return nil
 	}
-	if err := n.records.MarkLocalChange(n.o.Clock.Now()); err != nil {
+	if err := n.records.MarkLocalChange(n.o.Clock.WallNow().Time()); err != nil {
 		n.stopOnFailure(err)
 		return err
 	}

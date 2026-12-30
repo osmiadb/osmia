@@ -265,11 +265,11 @@ func TestConsumerLifecycleDropRecreateAndMultiShardRoundRobin(t *testing.T) {
 		// DROP CONSUMER must wake both idle workers immediately with OBJECT_NOT_FOUND
 		// and remove the subscription cleanly.
 		clk := clock.Real{}
-		beforeDrop := clk.Now()
+		beforeDrop := clk.WallNow().Time()
 		execSQLTenant(t, lead, "", "DROP CONSUMER c")
 		wantObjectNotFound(t, "w1 after DROP CONSUMER", <-err1Ch, "CONSUMER", "public.c")
 		wantObjectNotFound(t, "w2 after DROP CONSUMER", <-err2Ch, "CONSUMER", "public.c")
-		if elapsed := clk.Now().Sub(beforeDrop); elapsed != 0 {
+		if elapsed := clk.WallNow().Time().Sub(beforeDrop); elapsed != 0 {
 			t.Fatalf("DROP CONSUMER took %v virtual time to wake workers, want 0", elapsed)
 		}
 		n.o.Executor.RunUntilQuiet()
@@ -384,7 +384,7 @@ func TestConsumerLifecycleCorruptionHaltsOnceAndDetachesWorkers(t *testing.T) {
 		n.o.Executor.RunUntilQuiet()
 
 		// Also trigger transitions pass to verify Halter.Stop still fires exit code 1 exactly once.
-		_ = n.AdvanceTransitions(t.Context(), clock.Real{}.Now())
+		_ = n.AdvanceTransitions(t.Context(), clock.Real{}.WallNow().Time())
 
 		if got := reasonOf(<-err1Ch); got != reasons.LeaderUnavailable {
 			t.Fatalf("w1 after corruption = %v, want LEADER_UNAVAILABLE", got)

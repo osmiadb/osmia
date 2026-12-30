@@ -192,7 +192,7 @@ func TestStreamPromoteMaxAgeDLQMaxAgeTruncateAndPurgeNotifyWatch(t *testing.T) {
 		dlqSpan := []commitrequest.Range{{Lower: keys.ConsumerState.Tag(), Upper: keys.ConsumerState.End()}}
 
 		// 1. VISIBLE AT promotion triggers CheckWatch.
-		nowMicros := ids.EpochMicros(clk.Now().UnixMicro())
+		nowMicros := ids.EpochMicros(clk.WallNow().Time().UnixMicro())
 		var eid [16]byte
 		eid[0] = 0x11
 		commitOn(t, sh, commitrequest.Request{

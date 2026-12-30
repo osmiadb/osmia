@@ -26,7 +26,7 @@ type aheadClock struct {
 	ahead time.Duration
 }
 
-func (c aheadClock) Now() time.Time { return c.Real.Now().Add(c.ahead) }
+func (c aheadClock) WallNow() clock.Wall { return c.Real.WallNow().Add(c.ahead) }
 
 // stopOnStart is a log output that stops the server when it has started.
 type stopOnStart struct {
@@ -76,7 +76,7 @@ func TestRestoreSaysThatTheClockWentBack(t *testing.T) {
 	// corrected clock, and their stamps stay above those of the first run.
 	runServerOnce(t, srcDir, url, time.Hour)
 	runServerOnce(t, srcDir, url, 0)
-	target := clock.Real{}.Now().UTC()
+	target := clock.Real{}.WallNow().Time()
 	// A later commit, so that the target is inside the restorable range.
 	runServerOnce(t, srcDir, url, 0)
 

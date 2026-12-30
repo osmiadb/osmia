@@ -36,8 +36,8 @@ type wallJumpClock struct {
 	wallOffset atomic.Int64
 }
 
-func (c *wallJumpClock) Now() time.Time {
-	return c.Virtual.Now().Add(time.Duration(c.wallOffset.Load()))
+func (c *wallJumpClock) WallNow() clock.Wall {
+	return c.Virtual.WallNow().Add(time.Duration(c.wallOffset.Load()))
 }
 
 // The removal runs at once, and then idempotency.RemovalInterval of the
@@ -49,14 +49,14 @@ func TestTheRemovalRunsEveryInterval(t *testing.T) {
 		v := clock.NewVirtual(clock.Real{})
 		v.Freeze()
 		clk := &wallJumpClock{Virtual: v}
-		base := v.Now()
+		base := v.WallNow().Time()
 		l, err := startOn(t.Context(), e.log, e.machine.Views(), clk, metrics)
 		if err != nil {
 			t.Fatal(err)
 		}
 		batch(t, l, step(createIDs))
 		(&keyedRun{key: "k", ttl: time.Second, hash: 1, response: "r"}).ran(t, l, step(deleteNoMatch))
-		ex, task := removalTask(t, l, clk)
+		ex, task := removalTask(t, l, v)
 		task.Wake()
 		if ran := ex.RunUntilQuiet(); ran["idempotency removal"] == 0 {
 			t.Fatalf("RunUntilQuiet ran %v after the wake, want the steps of the removal", ran)

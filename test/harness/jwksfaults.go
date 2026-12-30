@@ -663,9 +663,9 @@ func jwksInitialUnavailableRun(ctx context.Context, dir string, s Seed, defects 
 		}
 		beforeUnavail := mBefore.sum("osmia_auth_failures_total", map[string]string{"cause": "issuer_keys_unavailable"})
 
-		startWall := (clock.Real{}).Now()
+		startMono := (clock.Real{}).MonoNow()
 		end, _, err := jwtClient.sendOpEnd(ctx, 0, 1, jwksSelectOp(jwksFaultTenant0, 1), "", env.rec)
-		elapsed := (clock.Real{}).Now().Sub(startWall)
+		elapsed := (clock.Real{}).MonoNow().Sub(startMono)
 		if err != nil {
 			return err
 		}

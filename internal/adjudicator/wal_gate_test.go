@@ -86,7 +86,7 @@ func (j *gatedJournal) WaitCommitted(context.Context, logentry.Ticket) error {
 func TestEndUnlockedWithPromotedTicketDoesNotWaitForGatedWriter(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		j := newGatedJournal()
-		a := Start(Config{Journal: j, Clock: fixedClock{}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+		a := Start(Config{Journal: j, Clock: fixedClock{}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 
 		// First commit takes serial and blocks waiting at the full gate.
 		j.setFull(true)
@@ -156,7 +156,7 @@ func TestCounterOverflowBatchReleasesMutexDuringGateWait(t *testing.T) {
 				Clock:           fixedClock{},
 				MaxHeldCounters: 4,
 				FlushCounters:   2,
-				DeletableUpTo:   func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) },
+				DeletableUpTo:   func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) },
 			})
 			readOf := func(key []byte) commitrequest.ReadCounter {
 				k := string(key)
@@ -259,7 +259,7 @@ func TestCounterOverflowBatchReleasesMutexDuringGateWait(t *testing.T) {
 				Clock:           fixedClock{},
 				MaxHeldCounters: 4,
 				FlushCounters:   2,
-				DeletableUpTo:   func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) },
+				DeletableUpTo:   func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) },
 			})
 			readOf := func([]byte) commitrequest.ReadCounter {
 				return func(logentry.LSN) (uint64, logentry.LSN, error) {
@@ -331,7 +331,7 @@ func TestCounterOverflowBatchReleasesMutexDuringGateWait(t *testing.T) {
 				Clock:           fixedClock{},
 				MaxHeldCounters: 4,
 				FlushCounters:   2,
-				DeletableUpTo:   func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) },
+				DeletableUpTo:   func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) },
 			})
 			readOf := func([]byte) commitrequest.ReadCounter {
 				return func(logentry.LSN) (uint64, logentry.LSN, error) {
@@ -436,7 +436,7 @@ func TestWriteStalledRecordsWaitDuration(t *testing.T) {
 						Metrics:       metrics,
 						IsDiskFull:    diskFull.Load,
 						DiskChanged:   diskChanged,
-						DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+						DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.WallNow().Time()) },
 					})
 					ctx, cancel := context.WithCancel(t.Context())
 					defer cancel()

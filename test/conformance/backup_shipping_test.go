@@ -270,7 +270,7 @@ func TestBackupDestinationOwnership(t *testing.T) {
 	t.Run("s3_old_format_marker_exits_3", func(t *testing.T) {
 		srv := s3fake.New(s3fake.Options{Bucket: "m30-bkt", ConditionalMode: s3fake.Conditional412})
 		defer srv.Close()
-		seedS3Object(t, srv, "pref/marker", encodeTestMarkerEnvelope(foreignID(), clock.Real{}.Now().UnixNano()))
+		seedS3Object(t, srv, "pref/marker", encodeTestMarkerEnvelope(foreignID(), clock.Real{}.WallNow().Time().UnixNano()))
 		dir := t.TempDir()
 		p := startOsmia(t, []string{"--listen", listenAnyPort, "--data-dir", dir, "--backup-url", "s3://m30-bkt/pref"}, s3Env(srv, false))
 		code := p.wait(t)
@@ -308,7 +308,7 @@ func TestBackupDestinationOwnership(t *testing.T) {
 			return hasEvent(s.p.logLines(), "backup_failing")
 		})
 		// Seed the old-format marker while the server still receives 503.
-		seedS3Object(t, srv, "c04/marker", encodeTestMarkerEnvelope(foreignID(), clock.Real{}.Now().UnixNano()))
+		seedS3Object(t, srv, "c04/marker", encodeTestMarkerEnvelope(foreignID(), clock.Real{}.WallNow().Time().UnixNano()))
 		srv.ClearRequests()
 		srv.SetFault(nil)
 		eventually(t, "backup_destination_in_use logged when old-format marker appears", func() bool {

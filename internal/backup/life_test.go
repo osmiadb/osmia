@@ -142,7 +142,7 @@ func commits(t *testing.T, store objstore.Reader) []ledger.Commit {
 func (h *fakeHost) dataDirCopy() *fakeHost {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	c := newFakeHost(h.history, newFakeClock(h.clk.Now()), h.shards...)
+	c := newFakeHost(h.history, newFakeClock(h.clk.WallNow().Time()), h.shards...)
 	for shard, list := range h.entries {
 		c.entries[shard] = slices.Clone(list)
 	}

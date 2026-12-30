@@ -209,11 +209,11 @@ type bootOffsetClock struct {
 	offset time.Duration
 }
 
-func (c *bootOffsetClock) Now() time.Time {
+func (c *bootOffsetClock) WallNow() clock.Wall {
 	c.mu.Lock()
 	off := c.offset
 	c.mu.Unlock()
-	return c.base.Now().Add(off)
+	return c.base.WallNow().Add(off)
 }
 
 func (c *bootOffsetClock) MonoNow() clock.Mono { return c.base.MonoNow() }

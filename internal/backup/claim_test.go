@@ -836,7 +836,7 @@ func TestClaimMissingDirConcurrentCreateAndBootRefusesWithoutMutatingLiveState(t
 					return true, err
 				}
 				ledA = ledger.New(mem, recA, url)
-				if berr := ledA.Boot(ctx, idA, clock.Real{}.Now().UTC()); berr != nil {
+				if berr := ledA.Boot(ctx, idA, clock.Real{}.WallNow().Time().UTC()); berr != nil {
 					t.Errorf("Server A Boot: %v", berr)
 					return true, err
 				}
@@ -868,7 +868,7 @@ func TestClaimMissingDirConcurrentCreateAndBootRefusesWithoutMutatingLiveState(t
 		t.Fatalf("Server A Commit after Server B refusal: %v", cerr)
 	}
 	restarted := ledger.New(mem, newClaimRecords(fsys, dir), url)
-	if berr := restarted.Boot(t.Context(), idA, clock.Real{}.Now().UTC()); berr != nil {
+	if berr := restarted.Boot(t.Context(), idA, clock.Real{}.WallNow().Time().UTC()); berr != nil {
 		t.Fatalf("Server A restart Boot after Server B refusal: %v", berr)
 	}
 }
@@ -891,7 +891,7 @@ func TestClaimOnDirectoryWithKnownLogAndDifferentURLRefused(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := ledger.New(store1, rec1, "mem://url1").Boot(t.Context(), id1, clock.Real{}.Now().UTC()); err != nil {
+			if err := ledger.New(store1, rec1, "mem://url1").Boot(t.Context(), id1, clock.Real{}.WallNow().Time().UTC()); err != nil {
 				t.Fatal(err)
 			}
 			beforeBytes, err := os.ReadFile(filepath.Join(dir, RecordFile))
@@ -1179,7 +1179,7 @@ func TestClaimCorruptLog1IdentityMismatchWithOpenStart(t *testing.T) {
 		payload, err := backupfmt.EncodeLogItem(backupfmt.StartItem{
 			Version:   backupfmt.LogItemVersion,
 			ID:        itemID,
-			WrittenAt: backupfmt.UnixNanos(clock.Real{}.Now().UnixNano()),
+			WrittenAt: backupfmt.UnixNanos(clock.Real{}.WallNow().Time().UnixNano()),
 			Identity:  otherID,
 			Current:   backupfmt.HistoryRef{Index: 1, ID: otherID.HistoryID()},
 		})

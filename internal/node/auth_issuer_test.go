@@ -124,7 +124,7 @@ func TestCommitAdminTokenReadsIssuerSpanForOCC(t *testing.T) {
 		}
 
 		injected := false
-		_, err = n.commitAdminToken(t.Context(), authz.NewTokenDigest(sha256.Sum256([]byte("test-admin"))), n.o.Clock.Now(), adminBootstrap, func(req *commitrequest.Request) {
+		_, err = n.commitAdminToken(t.Context(), authz.NewTokenDigest(sha256.Sum256([]byte("test-admin"))), n.o.Clock.WallNow(), adminBootstrap, func(req *commitrequest.Request) {
 			if injected {
 				return
 			}

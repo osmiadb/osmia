@@ -15,7 +15,7 @@ import (
 func TestScheduleAfterArmsIdleTaskForDuration(t *testing.T) {
 	inBoth(t, func(t *testing.T, ex *background.Executor, v *clock.Virtual) {
 		const d = 10 * time.Second
-		start := v.Now()
+		start := v.WallNow().Time()
 		p := &probe{}
 		task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
 		task.ScheduleAfter(d)
@@ -131,7 +131,7 @@ func TestScheduleAfterWhilePausedWaitsForResume(t *testing.T) {
 	t.Run("remaining_wait_after_resume", func(t *testing.T) {
 		inBoth(t, func(t *testing.T, ex *background.Executor, v *clock.Virtual) {
 			ex.Pause(background.Autonomous)
-			at := v.Now().Add(10 * time.Minute)
+			at := v.WallNow().Time().Add(10 * time.Minute)
 			p := &probe{}
 			task := ex.Register("probe", background.Autonomous, p.step, noFailure(t))
 			task.ScheduleAfter(10 * time.Minute)

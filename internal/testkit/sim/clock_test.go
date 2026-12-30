@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/testkit/sim"
 )
 
@@ -46,8 +47,8 @@ func TestNodeClockDriftIsExact(t *testing.T) {
 				t.Fatalf("drift %d at %d: elapsed %d; want %d", drift, at, got, want)
 			}
 			if at < 100*365*24*time.Hour {
-				if got := c.Now(); !got.Equal(epoch.Add(want)) {
-					t.Fatalf("drift %d at %d: now %s; want %s", drift, at, got, epoch.Add(want))
+				if got := c.WallNow(); !got.Equal(clock.WallOf(epoch.Add(want))) {
+					t.Fatalf("drift %d at %d: now %s; want %s", drift, at, got.Time(), epoch.Add(want))
 				}
 			}
 		}
@@ -188,14 +189,14 @@ func TestNodeClockJumpDoesNotWrap(t *testing.T) {
 	s := sim.NewScheduler(sim.SchedulerConfig{Seed: 1, Budget: 10})
 	c := sim.NewNodeClock(s, sim.ClockConfig{Epoch: epoch, Offset: sim.MaxOffset})
 	runTo(s, time.Hour)
-	before := c.Now()
+	before := c.WallNow()
 	c.Jump(math.MaxInt64)
-	if after := c.Now(); !after.After(before) || after.Sub(before) != math.MaxInt64 {
-		t.Fatalf("a jump of the largest duration moved the clock from %s to %s", before, after)
+	if after := c.WallNow(); !after.After(before) || after.Time().Sub(before.Time()) != math.MaxInt64 {
+		t.Fatalf("a jump of the largest duration moved the clock from %s to %s", before.Time(), after.Time())
 	}
 	c.Jump(math.MinInt64)
-	if after := c.Now(); !after.Before(before) {
-		t.Fatalf("a jump back of the largest duration moved the clock from %s to %s", before, after)
+	if after := c.WallNow(); !after.Before(before) {
+		t.Fatalf("a jump back of the largest duration moved the clock from %s to %s", before.Time(), after.Time())
 	}
 }
 

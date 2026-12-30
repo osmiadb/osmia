@@ -214,9 +214,9 @@ func newTestShard(t *testing.T, base time.Time) *testShard {
 func newTestShardWithOptions(t *testing.T, id ids.ShardID, base time.Time, enableTenantStats, isGlobal bool) *testShard {
 	t.Helper()
 	clk := clock.NewVirtual(clock.Real{})
-	delta := base.Sub(clk.Now())
+	delta := base.Sub(clk.WallNow().Time())
 	if delta <= 0 {
-		t.Fatalf("test clock base %v is not strictly after wall clock %v (delta=%v)", base, clk.Now(), delta)
+		t.Fatalf("test clock base %v is not strictly after wall clock %v (delta=%v)", base, clk.WallNow().Time(), delta)
 	}
 	if _, err := clk.Advance(delta); err != nil {
 		t.Fatal(err)
@@ -262,7 +262,7 @@ func newTestShardWithOptions(t *testing.T, id ids.ShardID, base time.Time, enabl
 		LeaderTime:    opt.Some(ids.StampOf(base)),
 		WaitApplied:   m.Views().Wait,
 		IsDiskFull:    ts.isDiskFull,
-		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.WallNow().Time()) },
 	})
 	t.Cleanup(func() { ts.adj.StopWaiting() })
 
@@ -304,7 +304,7 @@ func (ts *testShard) passFlushInterval(t *testing.T) {
 func (ts *testShard) newCoordinator(ex *background.Executor) *Coordinator {
 	return New(Config{
 		Clock:         ts.clk,
-		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(ts.clk.Now()) },
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(ts.clk.WallNow().Time()) },
 		Executor:      ex,
 		DiskState:     ts.diskState,
 		StopOnFailure: func(err error) {
@@ -952,7 +952,7 @@ func TestRecordStatementDuringRecoveryKeepsHealthySamples(t *testing.T) {
 	)
 	coord = New(Config{
 		Clock:         ts.clk,
-		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(ts.clk.Now()) },
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(ts.clk.WallNow().Time()) },
 		Executor:      ts.ex,
 		DiskState: func() diskmon.TransitionGen {
 			if simulateRace.CompareAndSwap(true, false) {
@@ -2086,8 +2086,8 @@ type wallJumpClock struct {
 	offset atomic.Int64
 }
 
-func (c *wallJumpClock) Now() time.Time {
-	return c.Virtual.Now().Add(time.Duration(c.offset.Load()))
+func (c *wallJumpClock) WallNow() clock.Wall {
+	return c.Virtual.WallNow().Add(time.Duration(c.offset.Load()))
 }
 
 func TestPeriodicFlushAndPurgeGuardIgnoreBackwardWallJump(t *testing.T) {

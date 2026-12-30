@@ -139,7 +139,7 @@ func wantErrReason(t *testing.T, what string, err error, want reasons.Error) {
 
 func mintConsumeCap(t *testing.T, p authz.Principal, now time.Time, snap authz.Snapshot, tn tenant.Key) auth.ConsumeCap {
 	t.Helper()
-	lp, af := auth.VerifyLiveCredential(p, now, snap)
+	lp, af := auth.VerifyLiveCredential(p, clock.WallOf(now), snap)
 	if af != nil {
 		t.Fatal(af)
 	}
@@ -152,7 +152,7 @@ func mintConsumeCap(t *testing.T, p authz.Principal, now time.Time, snap authz.S
 
 func mintExtendCap(t *testing.T, p authz.Principal, now time.Time, snap authz.Snapshot, tn tenant.Key) auth.ExtendCap {
 	t.Helper()
-	lp, af := auth.VerifyLiveCredential(p, now, snap)
+	lp, af := auth.VerifyLiveCredential(p, clock.WallOf(now), snap)
 	if af != nil {
 		t.Fatal(af)
 	}

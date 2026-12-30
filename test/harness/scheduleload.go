@@ -167,7 +167,7 @@ func ScheduleBufferRun(ctx context.Context, root string, s Seed, defects []strin
 // the small thresholds make that life take minutes with the race detector.
 func scheduleRun(s Seed, kind scheduleFault, fill bool, steps int, defects []string) serverRun {
 	rng := s.Rand(streamScheduleDrive)
-	start := clock.Real{}.Now().Truncate(time.Minute).Add(10 * time.Second)
+	start := clock.Real{}.WallNow().Time().Truncate(time.Minute).Add(10 * time.Second)
 	stopped := start.Add(scheduleMaxAdvance + scheduleStopGap + time.Duration(rng.Int64N(int64(scheduleStopGap))))
 	d := &scheduleDrive{kind: kind, fill: fill, steps: steps, m33Suite: kind == scheduleDiskFull && len(defects) == 0, now: start, start: start, rng: rng, paused: map[string]bool{}}
 	return serverRun{

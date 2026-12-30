@@ -35,8 +35,8 @@ func writeSelfSignedPair(t *testing.T, dir string) (certPath, keyPath string, ce
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(1),
 		Subject:      pkix.Name{CommonName: "osmia-conformance"},
-		NotBefore:    (clock.Real{}).Now().Add(-time.Hour),
-		NotAfter:     (clock.Real{}).Now().Add(24 * time.Hour),
+		NotBefore:    (clock.Real{}).WallNow().Time().Add(-time.Hour),
+		NotAfter:     (clock.Real{}).WallNow().Time().Add(24 * time.Hour),
 		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},

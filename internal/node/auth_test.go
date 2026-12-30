@@ -46,9 +46,9 @@ type recordingObserver struct {
 	events []observedCatalog
 }
 
-func (o *recordingObserver) OnCatalogApplied(snap authz.Snapshot, ver ids.CatalogVersion, now time.Time) {
+func (o *recordingObserver) OnCatalogApplied(snap authz.Snapshot, ver ids.CatalogVersion, now clock.Wall) {
 	o.mu.Lock()
-	o.events = append(o.events, observedCatalog{snap: snap, ver: ver, now: now})
+	o.events = append(o.events, observedCatalog{snap: snap, ver: ver, now: now.Time()})
 	o.mu.Unlock()
 }
 
@@ -128,7 +128,7 @@ func TestAuthDDLEndToEndLastAdminObserverAndTokenUsage(t *testing.T) {
 	// Altering the last admin token to a non-admin role fails with INVALID_STATE.
 	assertNodeReason(t, "ALTER last admin token role", runSQL(t, lead, "ALTER TOKEN t1 SET role = 'read_all'"), reasons.InvalidState)
 	// Expiring the last active unscoped admin token via expires_at <= now fails with INVALID_STATE.
-	past := n.o.Clock.Now().UTC().Add(-time.Minute).Format(time.RFC3339)
+	past := n.o.Clock.WallNow().Time().UTC().Add(-time.Minute).Format(time.RFC3339)
 	assertNodeReason(t, "ALTER last admin token expires_at <= now", runSQL(t, lead, "ALTER TOKEN t1 SET expires_at = '"+past+"'"), reasons.InvalidState)
 	// Replacing the last admin token with an already-expired admin token in the same tx fails with INVALID_STATE.
 	assertNodeReason(t, "replace last admin with expired token", runSQL(t, lead,
@@ -275,13 +275,13 @@ func TestAlterLastAdminExpiresAtBoundaryAndCrashReplayPreservesLastUsedAt(t *tes
 		)
 
 		// Exact boundary expires_at == now fails with INVALID_STATE.
-		nowText := n.o.Clock.Now().UTC().Format(time.RFC3339)
+		nowText := n.o.Clock.WallNow().Time().UTC().Format(time.RFC3339)
 		assertNodeReason(t, "ALTER last admin expires_at == now", runSQL(t, lead, "ALTER TOKEN t1 SET expires_at = '"+nowText+"'"), reasons.InvalidState)
 
 		<-n.meta.run.caughtUp()
 		t0ID := findTokenIDByName(t, n, "t0")
 		t1ID := findTokenIDByName(t, n, "t1")
-		usedAt := n.o.Clock.Now().UTC().Truncate(time.Microsecond)
+		usedAt := n.o.Clock.WallNow().Time().UTC().Truncate(time.Microsecond)
 		n.RecordTokenUse(t0ID, usedAt)
 		n.RecordTokenUse(t1ID, usedAt)
 		if err := n.tokenUsage.Flush(); err != nil {
@@ -379,7 +379,7 @@ func TestStepByStepCommittedLSNReplayPreservesLastUsedAt(t *testing.T) {
 		}
 		t0ID := findTokenIDByName(t, n, "t0")
 		t1ID := findTokenIDByName(t, n, "t1")
-		usedAt := n.o.Clock.Now().UTC().Truncate(time.Microsecond)
+		usedAt := n.o.Clock.WallNow().Time().UTC().Truncate(time.Microsecond)
 		n.RecordTokenUse(t0ID, usedAt)
 		n.RecordTokenUse(t1ID, usedAt)
 		if err := n.tokenUsage.Flush(); err != nil {
@@ -508,7 +508,7 @@ func TestMetaSnapshotInstallNotifiesObserverAndPrunesDroppedTokens(t *testing.T)
 		}()
 		obs := &recordingObserver{}
 		dst.RegisterCatalogObserver(obs)
-		usedAt := dst.o.Clock.Now().UTC().Truncate(time.Microsecond)
+		usedAt := dst.o.Clock.WallNow().Time().UTC().Truncate(time.Microsecond)
 		const staleID = ids.ObjectID(999999)
 		dst.RecordTokenUse(t1ID, usedAt)
 		dst.RecordTokenUse(staleID, usedAt)
@@ -521,8 +521,8 @@ func TestMetaSnapshotInstallNotifiesObserverAndPrunesDroppedTokens(t *testing.T)
 			t.Fatalf("observer events = %d, want 1", len(events))
 		}
 		ev := events[0]
-		if ev.ver != srcVer || !ev.now.Equal(dst.o.Clock.Now()) {
-			t.Fatalf("observer event = (%v, %v), want (%v, %v)", ev.ver, ev.now, srcVer, dst.o.Clock.Now())
+		if ev.ver != srcVer || !ev.now.Equal(dst.o.Clock.WallNow().Time()) {
+			t.Fatalf("observer event = (%v, %v), want (%v, %v)", ev.ver, ev.now, srcVer, dst.o.Clock.WallNow().Time())
 		}
 		if tok, ok := ev.snap.TokenByID(t1ID); !ok || tok.Name.String() != "t1" {
 			t.Fatalf("snapshot observer missing t1 (%d): (%+v, %v)", t1ID, tok, ok)
@@ -536,7 +536,7 @@ func TestMetaSnapshotInstallNotifiesObserverAndPrunesDroppedTokens(t *testing.T)
 		if _, ok := dst.tokenUsage.LastUsed(staleID); ok {
 			t.Fatalf("stale token %d survived snapshot install", staleID)
 		}
-		dst.catObservers.Notify(ev.snap, srcVer, dst.o.Clock.Now())
+		dst.catObservers.Notify(ev.snap, srcVer, dst.o.Clock.WallNow())
 		if got := obs.snapshot(); len(got) != 1 {
 			t.Fatalf("duplicate version after snapshot install notified observers: got %d events, want 1", len(got))
 		}

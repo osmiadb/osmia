@@ -407,7 +407,7 @@ func New(cfg Config) (*Shipper, error) {
 // now is the single place where Shipper reads the node wall clock and the
 // monotonic clock.
 func (s *Shipper) now() instant {
-	return instant{wall: s.clk.Now().UTC(), mono: s.clk.MonoNow()}
+	return instant{wall: s.clk.WallNow().Time(), mono: s.clk.MonoNow()}
 }
 
 // Attach binds the background task registered by the node.

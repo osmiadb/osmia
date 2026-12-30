@@ -72,7 +72,7 @@ var errEnded = errors.New("the logger began its last line")
 func New(w io.Writer, min slog.Level) *Logger {
 	signal.Ignore(syscall.SIGPIPE)
 	h := slog.NewJSONHandler(w, &slog.HandlerOptions{Level: min, ReplaceAttr: replace})
-	return &Logger{h: h, now: clock.Real{}.Now, exit: os.Exit}
+	return &Logger{h: h, now: func() time.Time { return (clock.Real{}).WallNow().Time() }, exit: os.Exit}
 }
 
 // replace gives the keys time, level, and message the form of a log line.

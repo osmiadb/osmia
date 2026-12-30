@@ -55,7 +55,7 @@ func (s *databaseService) registerStream(ctx context.Context, kind session.Strea
 	if !ok {
 		return func() {}, nil
 	}
-	unreg, err := s.sessions.RegisterStream(kind, p, s.d.Clock.Now(), s.evictStream(st, fail), recheck)
+	unreg, err := s.sessions.RegisterStream(kind, p, s.d.Clock.WallNow(), s.evictStream(st, fail), recheck)
 	if err != nil {
 		if af, isAF := errors.AsType[*auth.AuthFailureError](err); isAF {
 			s.reg.AuthFailed(af.Cause)

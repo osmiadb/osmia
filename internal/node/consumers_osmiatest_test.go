@@ -32,7 +32,7 @@ func TestThePassBackfillsAndExpiresTheDeliveries(t *testing.T) {
 		c.Start = catalog.StartEarliest{}
 		id := createConsumer(t, n, "w", def, "jobs", c)
 		sh := shardOf(n, "tenant-a")
-		if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
+		if err := n.AdvanceTransitions(t.Context(), clk.WallNow().Time()); err != nil {
 			t.Fatal(err)
 		}
 		v, err := sh.machine.Views().View()
@@ -67,7 +67,7 @@ func TestThePassBackfillsAndExpiresTheDeliveries(t *testing.T) {
 		if _, err := clk.Advance(time.Duration(c.AckWait) * time.Microsecond); err != nil {
 			t.Fatal(err)
 		}
-		if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
+		if err := n.AdvanceTransitions(t.Context(), clk.WallNow().Time()); err != nil {
 			t.Fatal(err)
 		}
 		// The deliveries ended at their ack_wait and wait for the backoff of
@@ -75,7 +75,7 @@ func TestThePassBackfillsAndExpiresTheDeliveries(t *testing.T) {
 		if _, err := clk.Advance(time.Duration(c.RetryDelayMin+c.RetryDelayMin/4) * time.Microsecond); err != nil {
 			t.Fatal(err)
 		}
-		if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
+		if err := n.AdvanceTransitions(t.Context(), clk.WallNow().Time()); err != nil {
 			t.Fatal(err)
 		}
 		again, err := w.Next(t.Context())

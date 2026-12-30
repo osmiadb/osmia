@@ -90,7 +90,7 @@ func TestTakeNumbersIfMatchWaitHookBeforeLock(t *testing.T) {
 			MaxHeldCounters: 1,
 			FlushCounters:   1,
 			ReadChunk:       as.readChunk(t),
-			DeletableUpTo:   func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) },
+			DeletableUpTo:   func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) },
 		})
 		s := &state{values: map[string]uint64{}}
 		alone, err := a.Alone(t.Context())
@@ -130,7 +130,7 @@ func TestTakeNumbersIfMatchWaitHookBeforeLock(t *testing.T) {
 func TestACounterGivesEachNumberOnceInIncreasingOrder(t *testing.T) {
 	j := newJournal(0)
 	as := &appliedState{j: j, kv: map[string][]byte{}}
-	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t), DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t), DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 	key := autoIncrementKey(t, 1)
 	mark := Mark{Key: key, Prefix: []byte{8}, Value: commitrequest.Counter}
 	s := &state{values: map[string]uint64{string(key): 5}}
@@ -174,7 +174,7 @@ func TestACounterGivesEachNumberOnceInIncreasingOrder(t *testing.T) {
 func TestTheMarkOfACounterHoldsItsHighestNumberAtTheAppend(t *testing.T) {
 	j := newJournal(0)
 	as := &appliedState{j: j, kv: map[string][]byte{}}
-	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t), DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t), DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 	key := autoIncrementKey(t, 1)
 	mark := Mark{Key: key, Prefix: []byte{8}, Value: commitrequest.Counter}
 	s := &state{values: map[string]uint64{}}
@@ -205,7 +205,7 @@ func TestTheMarkOfACounterHoldsItsHighestNumberAtTheAppend(t *testing.T) {
 // it. A read of an older state is read again.
 func TestAnEntryThatDeletesACounterMakesTheAdjudicatorReadItAgain(t *testing.T) {
 	j := newJournal(0)
-	a := Start(Config{Journal: j, Clock: fixedClock{}, Floor: 0, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, Floor: 0, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 	s := &state{values: map[string]uint64{"c": 3, "d": 7}}
 	take(t, a, s, "c", 100)
 	take(t, a, s, "d", 100)
@@ -246,7 +246,7 @@ func TestAnEntryThatDeletesACounterMakesTheAdjudicatorReadItAgain(t *testing.T) 
 // wrote.
 func TestTheAdjudicatorLetsGoOfTheCountersThatAnEntryWrote(t *testing.T) {
 	j := newJournal(0)
-	a := Start(Config{Journal: j, Clock: fixedClock{}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 	a.counters.max = 2
 	s := &state{values: map[string]uint64{}}
 	take(t, a, s, "a", 100)
@@ -302,7 +302,7 @@ func (l logState) read(key string) commitrequest.ReadCounter {
 // the numbers after those that it gave before.
 func TestTheAdjudicatorHoldsNoMoreCountersThanItsLimit(t *testing.T) {
 	j := newJournal(0)
-	a := Start(Config{Journal: j, Clock: fixedClock{}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 	a.counters.max, a.counters.flush = 3, 2
 	s := logState{j: j, t: t}
 	last := map[string]uint64{}
@@ -334,7 +334,7 @@ func TestTheAdjudicatorHoldsNoMoreCountersThanItsLimit(t *testing.T) {
 func TestARunAloneMakesRoomForItsCounters(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		j := newJournal(0)
-		a := Start(Config{Journal: j, Clock: fixedClock{}, Closed: errClosed, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+		a := Start(Config{Journal: j, Clock: fixedClock{}, Closed: errClosed, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 		a.counters.max = 1
 		s := logState{j: j, t: t}
 		if _, err := a.TakeNumber(t.Context(), counterMark("a"), 100, 0, fresh, s.read("a")); err != nil {
@@ -386,7 +386,7 @@ func TestARunAloneMakesRoomForItsCounters(t *testing.T) {
 // ends first.
 func TestSaveNumbersWritesTheNumbersBeforeTheCallerShowsThem(t *testing.T) {
 	j := newJournal(0)
-	a := Start(Config{Journal: j, Clock: fixedClock{}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 	s := &state{values: map[string]uint64{}}
 	n := take(t, a, s, "c", 100)
 	if err := a.SaveNumbers(t.Context(), []commitrequest.Save{{Mark: counterMark("c"), Number: n}}); err != nil {
@@ -436,7 +436,7 @@ func TestSaveNumbersWritesTheNumbersBeforeTheCallerShowsThem(t *testing.T) {
 func TestSaveNumbersOfACounterBeforeTheTermWaitsForNoEntry(t *testing.T) {
 	j := newJournal(5)
 	j.waitErr = errors.New("the save waited for an entry")
-	a := Start(Config{Journal: j, Clock: fixedClock{}, Floor: 5, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, Floor: 5, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 	if err := a.SaveNumbers(t.Context(), []commitrequest.Save{{Mark: counterMark("c"), Number: 3}}); err != nil {
 		t.Fatalf("SaveNumbers of a counter that the Adjudicator does not hold = %v, want nil", err)
 	}
@@ -459,7 +459,7 @@ func takeAt(t *testing.T, a *Adjudicator, s *state, key string, snapshot logentr
 // entry or after it, and a take of another counter, gets a number.
 func TestATakeOfASnapshotBeforeTheDeleteOfTheCounterFails(t *testing.T) {
 	j := newJournal(0)
-	a := Start(Config{Journal: j, Clock: fixedClock{}, Floor: 0, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, Floor: 0, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 	s := &state{values: map[string]uint64{"c": 3, "d": 7}}
 	before := commit(t, a, Request{Mutations: puts("row")})
 	take(t, a, s, "c", 100)
@@ -487,7 +487,7 @@ func TestATakeOfASnapshotBeforeTheDeleteOfTheCounterFails(t *testing.T) {
 // tell whether an entry deleted the counter.
 func TestATakeOfASnapshotBeforeTheDeletesThatTheAdjudicatorKeepsFails(t *testing.T) {
 	j := newJournal(5)
-	a := Start(Config{Journal: j, Clock: fixedClock{}, Floor: 5, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, Floor: 5, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 	s := &state{values: map[string]uint64{"c": 3}}
 	if _, err := takeAt(t, a, s, "c", 4); !errors.Is(err, commitrequest.CounterDeleted{Deleted: 5}) {
 		t.Fatalf("a take of a snapshot before the term = %v, want CounterDeleted at the last entry before the term", err)
@@ -507,7 +507,7 @@ func TestATakeOfASnapshotBeforeTheDeletesThatTheAdjudicatorKeepsFails(t *testing
 // takes the serial token appends no empty entry to the journal.
 func TestFlushDoesNotAppendAnEmptyEntryWhenAllMarksWereAlreadyEvicted(t *testing.T) {
 	j := newJournal(0)
-	a := Start(Config{Journal: j, Clock: fixedClock{}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 	s := &state{values: map[string]uint64{}}
 	take(t, a, s, "c", 100)
 	if err := a.lock(t.Context()); err != nil {
@@ -585,7 +585,7 @@ func TestCommitRestoresAnEvictedCounterDeletedByTheSameBatch(t *testing.T) {
 			return v, max(applied, from), nil
 		}
 	}
-	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: readChunk, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: readChunk, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 	a.counters.max = 2
 	a.counters.flush = 1
 
@@ -647,7 +647,7 @@ func TestCommitRestoresAnEvictedCounterDeletedByTheSameBatch(t *testing.T) {
 func TestCommitWritesADeletedCounterThatATakeLetGoBeforeTheFill(t *testing.T) {
 	j := newJournal(0)
 	s := &appliedState{j: j, kv: map[string][]byte{}}
-	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: s.readChunk(t), MaxHeldCounters: 1, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: s.readChunk(t), MaxHeldCounters: 1, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 	mark := counterMark("c")
 	for want := uint64(1); want <= 2; want++ {
 		if n, err := a.TakeNumber(t.Context(), mark, 100, 0, fresh, s.readCounter(t, mark.Key)); err != nil || n != want {
@@ -740,7 +740,7 @@ func TestUnwrittenSortsDirtyCountersDeterministically(t *testing.T) {
 	// End-to-end flush when max held counters is reached appends the exact
 	// lowest (at, key) dirty counters in sorted order.
 	j := newJournal(0)
-	a := Start(Config{Journal: j, Clock: fixedClock{}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 	a.counters.max = 4
 	a.counters.flush = 2
 	lsns := map[string]logentry.LSN{"d": 40, "c": 20, "b": 20, "a": 30, "e": 50}
@@ -772,7 +772,7 @@ func TestUnwrittenSortsDirtyCountersDeterministically(t *testing.T) {
 // at the highest number of the counter gives 0, and leaves the counter as it
 // was: a later TakeNumber without the floor gives the next number.
 func TestTakeNumberGivesANumberAboveTheFloorWithinTheLimit(t *testing.T) {
-	a := Start(Config{Journal: newJournal(0), Clock: fixedClock{}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+	a := Start(Config{Journal: newJournal(0), Clock: fixedClock{}, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 	s := &state{values: map[string]uint64{"c": 5}}
 	for _, tc := range []struct{ floor, want uint64 }{{100, 0}, {0, 6}, {50, 51}, {10, 52}} {
 		n, err := a.TakeNumber(t.Context(), counterMark("c"), 100, tc.floor, fresh, s.read("c"))
@@ -859,7 +859,7 @@ func autoIncrementKey(t *testing.T, column uint64) []byte {
 func TestACommitRaisesItsCounters(t *testing.T) {
 	j := newJournal(0)
 	s := &appliedState{j: j, kv: map[string][]byte{}}
-	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: s.readChunk(t), DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: s.readChunk(t), DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 	key := autoIncrementKey(t, 1)
 	mark := Mark{Key: key, Prefix: []byte{8}, Value: commitrequest.Counter}
 	first := commit(t, a, Request{Marks: []Mark{mark}, CounterRaises: []commitrequest.CounterRaise{{Key: key, Limit: 100, Floor: 40}}})
@@ -905,7 +905,7 @@ func TestACommitRaisesItsCounters(t *testing.T) {
 func TestARaiseOfACounterThatTheAdjudicatorLetGoDecidesAgain(t *testing.T) {
 	j := newJournal(0)
 	s := &appliedState{j: j, kv: map[string][]byte{}}
-	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: s.readChunk(t), MaxHeldCounters: 1, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: s.readChunk(t), MaxHeldCounters: 1, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 	key, other := autoIncrementKey(t, 1), autoIncrementKey(t, 2)
 	mark := Mark{Key: key, Prefix: []byte{8}, Value: commitrequest.Counter}
 	otherMark := Mark{Key: other, Prefix: []byte{8}, Value: commitrequest.Counter}
@@ -953,7 +953,7 @@ func TestACommitRaisesMoreCountersThanTheAdjudicatorHolds(t *testing.T) {
 				}
 				return read(ctx, key, from)
 			},
-				DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+				DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 			var marks []Mark
 			var raises []commitrequest.CounterRaise
 			for col := range uint64(3) {
@@ -1012,7 +1012,7 @@ func TestARaiseThatFailsBeforeTheAppendRaisesNothing(t *testing.T) {
 				t.Run(name, func(t *testing.T) {
 					j := newJournal(0)
 					s := &appliedState{j: j, kv: map[string][]byte{}}
-					a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: s.readChunk(t), DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+					a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: s.readChunk(t), DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 					key := autoIncrementKey(t, 1)
 					mark := Mark{Key: key, Prefix: []byte{8}, Value: commitrequest.Counter}
 					var want uint64 = 1
@@ -1070,7 +1070,7 @@ func TestARaiseThatFailsBeforeTheAppendRaisesNothing(t *testing.T) {
 func TestATakeBeforeTheEntryOfARaiseGivesTheNumberBeforeTheRaise(t *testing.T) {
 	j := newJournal(0)
 	s := &appliedState{j: j, kv: map[string][]byte{}}
-	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: s.readChunk(t), DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: s.readChunk(t), DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 	key := autoIncrementKey(t, 1)
 	mark := Mark{Key: key, Prefix: []byte{8}, Value: commitrequest.Counter}
 	if n, err := a.TakeNumber(t.Context(), mark, 100, 0, fresh, s.readCounter(t, key)); err != nil || n != 1 {
@@ -1107,7 +1107,7 @@ func TestARaiseHoldsACounterThatTheAdjudicatorLetGoAfterTheFill(t *testing.T) {
 	t.Run("evicts clean non-raised counter to keep raised counter held", func(t *testing.T) {
 		j := newJournal(0)
 		s := &appliedState{j: j, kv: map[string][]byte{}}
-		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: s.readChunk(t), MaxHeldCounters: 1, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: s.readChunk(t), MaxHeldCounters: 1, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 		key, other := autoIncrementKey(t, 1), autoIncrementKey(t, 2)
 		mark := Mark{Key: key, Prefix: []byte{8}, Value: commitrequest.Counter}
 		otherMark := Mark{Key: other, Prefix: []byte{8}, Value: commitrequest.Counter}
@@ -1158,7 +1158,7 @@ func TestARaiseHoldsACounterThatTheAdjudicatorLetGoAfterTheFill(t *testing.T) {
 		j := newJournal(0)
 		s := &appliedState{j: j, kv: map[string][]byte{}}
 		const maxHeld = 2
-		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: s.readChunk(t), MaxHeldCounters: maxHeld, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: s.readChunk(t), MaxHeldCounters: maxHeld, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 		key, d1, d2 := autoIncrementKey(t, 1), autoIncrementKey(t, 2), autoIncrementKey(t, 3)
 		mark := Mark{Key: key, Prefix: []byte{8}, Value: commitrequest.Counter}
 		d1Mark := Mark{Key: d1, Prefix: []byte{8}, Value: commitrequest.Counter}
@@ -1215,7 +1215,7 @@ func TestTakeNumbersIfMatchPartialMismatchMutatesNothing(t *testing.T) {
 	t.Run("partial mismatch mutates nothing", func(t *testing.T) {
 		j := newJournal(0)
 		as := &appliedState{j: j, kv: map[string][]byte{}}
-		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t), DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t), DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 		k0, k1 := autoIncrementKey(t, 1), autoIncrementKey(t, 2)
 		m0, m1 := Mark{Key: k0, Prefix: []byte{8}, Value: commitrequest.Counter}, Mark{Key: k1, Prefix: []byte{8}, Value: commitrequest.Counter}
 		s := &state{values: map[string]uint64{string(k0): 0, string(k1): 5}}
@@ -1242,7 +1242,7 @@ func TestTakeNumbersIfMatchPartialMismatchMutatesNothing(t *testing.T) {
 	t.Run("overflow mutates nothing", func(t *testing.T) {
 		j := newJournal(0)
 		as := &appliedState{j: j, kv: map[string][]byte{}}
-		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t), DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t), DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 		k0, k1 := autoIncrementKey(t, 1), autoIncrementKey(t, 2)
 		m0, m1 := Mark{Key: k0, Prefix: []byte{8}, Value: commitrequest.Counter}, Mark{Key: k1, Prefix: []byte{8}, Value: commitrequest.Counter}
 		s := &state{values: map[string]uint64{string(k0): 0, string(k1): 0}}
@@ -1265,7 +1265,7 @@ func TestTakeNumbersIfMatchPartialMismatchMutatesNothing(t *testing.T) {
 	t.Run("all match commits atomically across duplicate and distinct keys", func(t *testing.T) {
 		j := newJournal(0)
 		as := &appliedState{j: j, kv: map[string][]byte{}}
-		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t), DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t), DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 		k0, k1 := autoIncrementKey(t, 1), autoIncrementKey(t, 2)
 		m0, m1 := Mark{Key: k0, Prefix: []byte{8}, Value: commitrequest.Counter}, Mark{Key: k1, Prefix: []byte{8}, Value: commitrequest.Counter}
 		s := &state{values: map[string]uint64{string(k0): 1, string(k1): 3}}
@@ -1292,7 +1292,7 @@ func TestTakeNumbersIfMatchPartialMismatchMutatesNothing(t *testing.T) {
 	t.Run("observed reports taken not SaveNumbers reservation", func(t *testing.T) {
 		j := newJournal(0)
 		as := &appliedState{j: j, kv: map[string][]byte{}}
-		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t), DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t), DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 		k0 := autoIncrementKey(t, 1)
 		m0 := Mark{Key: k0, Prefix: []byte{8}, Value: commitrequest.Counter}
 		s := &state{values: map[string]uint64{}}
@@ -1324,7 +1324,7 @@ func TestTakeNumbersIfMatchPartialMismatchMutatesNothing(t *testing.T) {
 		j := newJournal(0)
 		as := &appliedState{j: j, kv: map[string][]byte{}}
 		const maxHeld = 2
-		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t), MaxHeldCounters: maxHeld, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t), MaxHeldCounters: maxHeld, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 		k0, k1, k2 := autoIncrementKey(t, 1), autoIncrementKey(t, 2), autoIncrementKey(t, 3)
 		m0 := Mark{Key: k0, Prefix: []byte{8}, Value: commitrequest.Counter}
 		m1 := Mark{Key: k1, Prefix: []byte{8}, Value: commitrequest.Counter}
@@ -1382,7 +1382,7 @@ func TestTakeNumbersIfMatchPartialMismatchMutatesNothing(t *testing.T) {
 	t.Run("deleted counter fails with CounterDeleted without mutating", func(t *testing.T) {
 		j := newJournal(0)
 		as := &appliedState{j: j, kv: map[string][]byte{}}
-		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t), DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t), DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 		k0, k1 := autoIncrementKey(t, 1), autoIncrementKey(t, 2)
 		m0, m1 := Mark{Key: k0, Prefix: []byte{8}, Value: commitrequest.Counter}, Mark{Key: k1, Prefix: []byte{8}, Value: commitrequest.Counter}
 		s := &state{values: map[string]uint64{}}
@@ -1405,7 +1405,7 @@ func TestTakeNumbersIfMatchPartialMismatchMutatesNothing(t *testing.T) {
 	t.Run("overflow deleted counter fails with CounterDeleted without mutating", func(t *testing.T) {
 		j := newJournal(0)
 		as := &appliedState{j: j, kv: map[string][]byte{}}
-		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t), MaxHeldCounters: 2, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t), MaxHeldCounters: 2, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 		k0, k1, k2 := autoIncrementKey(t, 1), autoIncrementKey(t, 2), autoIncrementKey(t, 3)
 		m0 := Mark{Key: k0, Prefix: []byte{8}, Value: commitrequest.Counter}
 		m1 := Mark{Key: k1, Prefix: []byte{8}, Value: commitrequest.Counter}
@@ -1435,7 +1435,7 @@ func TestTakeNumbersIfMatchPartialMismatchMutatesNothing(t *testing.T) {
 	t.Run("overflow full slot fails with CounterTakesFull without mutating", func(t *testing.T) {
 		j := newJournal(0)
 		as := &appliedState{j: j, kv: map[string][]byte{}}
-		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t), MaxHeldCounters: 2, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t), MaxHeldCounters: 2, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 		k0, k1, k2 := autoIncrementKey(t, 1), autoIncrementKey(t, 2), autoIncrementKey(t, 3)
 		m0 := Mark{Key: k0, Prefix: []byte{8}, Value: commitrequest.Counter}
 		m1 := Mark{Key: k1, Prefix: []byte{8}, Value: commitrequest.Counter}
@@ -1467,7 +1467,7 @@ func TestTakeNumbersIfMatchPartialMismatchMutatesNothing(t *testing.T) {
 	t.Run("overflow match raises floor to prevent stale duplicate", func(t *testing.T) {
 		j := newJournal(0)
 		as := &appliedState{j: j, kv: map[string][]byte{}}
-		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t), MaxHeldCounters: 2, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t), MaxHeldCounters: 2, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 		k0, k1, k2 := autoIncrementKey(t, 1), autoIncrementKey(t, 2), autoIncrementKey(t, 3)
 		m0 := Mark{Key: k0, Prefix: []byte{8}, Value: commitrequest.Counter}
 		m1 := Mark{Key: k1, Prefix: []byte{8}, Value: commitrequest.Counter}
@@ -1501,7 +1501,7 @@ func TestTakeNumbersIfMatchPartialMismatchMutatesNothing(t *testing.T) {
 	t.Run("overflow stale preloaded counter is reread when floor advances", func(t *testing.T) {
 		j := newJournal(0)
 		as := &appliedState{j: j, kv: map[string][]byte{}}
-		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t), MaxHeldCounters: 2, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t), MaxHeldCounters: 2, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 		k0, k1, k2 := autoIncrementKey(t, 1), autoIncrementKey(t, 2), autoIncrementKey(t, 3)
 		k3, k4, k5 := autoIncrementKey(t, 4), autoIncrementKey(t, 5), autoIncrementKey(t, 6)
 		m0 := Mark{Key: k0, Prefix: []byte{8}, Value: commitrequest.Counter}
@@ -1565,7 +1565,7 @@ func TestTakeNumbersIfMatchPartialMismatchMutatesNothing(t *testing.T) {
 	t.Run("held path discards stale read when floor advances during read", func(t *testing.T) {
 		j := newJournal(0)
 		as := &appliedState{j: j, kv: map[string][]byte{}}
-		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t), MaxHeldCounters: 3, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: as.readChunk(t), MaxHeldCounters: 3, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 		k0 := autoIncrementKey(t, 1)
 		k2, k3, k4, k5 := autoIncrementKey(t, 2), autoIncrementKey(t, 3), autoIncrementKey(t, 4), autoIncrementKey(t, 5)
 		m0 := Mark{Key: k0, Prefix: []byte{8}, Value: commitrequest.Counter}
@@ -1631,7 +1631,7 @@ func TestCounterRaisesDoNotGrowHeldCountersPastLimit(t *testing.T) {
 	j := newJournal(0)
 	s := &appliedState{j: j, kv: map[string][]byte{}}
 	const maxHeld = 4
-	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: s.readChunk(t), MaxHeldCounters: maxHeld, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: s.readChunk(t), MaxHeldCounters: maxHeld, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 	for i := range uint64(200) {
 		key := autoIncrementKey(t, i+1)
 		mark := Mark{Key: key, Prefix: []byte{8}, Value: commitrequest.Counter}

@@ -287,7 +287,7 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 	if tx.WroteNothing() {
 		return commitResult{}, tx.Close()
 	}
-	start := p.wall.Now()
+	start := p.wall.MonoNow()
 	req, failure, err := tx.Request()
 	if err != nil {
 		return commitResult{}, abort(tx, err)
@@ -433,7 +433,7 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 		if appliedErr != nil {
 			return commitResult{}, appliedErr
 		}
-		p.metrics.TxCommitTook(p.wall.Now().Sub(start))
+		p.metrics.TxCommitTook(p.wall.MonoNow().Sub(start))
 		if err := afterTenantCommit(appliedWaitCtx, p, req, purged); err != nil {
 			return commitResult{}, err
 		}

@@ -45,7 +45,7 @@ func NewLeaderClock(base clock.Clock, floor opt.Val[ids.Stamp]) *LeaderClock {
 
 // peekDate returns W in whole microseconds without moving last.
 func (l *LeaderClock) peekDate() ids.EpochMicros {
-	return ids.EpochMicrosOf(l.base.Now())
+	return l.base.WallNow().EpochMicros()
 }
 
 // StampNow returns the later of W and the last stamp, moving last up to W
@@ -61,9 +61,9 @@ func (l *LeaderClock) StampNow() ids.Stamp {
 func (l *LeaderClock) Now() ids.EpochMicros {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	w := l.base.Now()
-	date := ids.EpochMicrosOf(w)
-	t := ids.StampOf(w)
+	w := l.base.WallNow()
+	date := w.EpochMicros()
+	t := ids.StampOf(w.Time())
 	if last, ok := l.last.Get(); !ok || t > last || defectOn(defectLeaderTimeGoesBack) {
 		l.last = opt.Some(t)
 	}
@@ -78,9 +78,9 @@ func (l *LeaderClock) MonoNow() clock.Mono { return l.base.MonoNow() }
 func (l *LeaderClock) Next(cause opt.Val[ids.Stamp]) (ids.Stamp, ids.EpochMicros) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	w := l.base.Now()
-	date := ids.EpochMicrosOf(w)
-	t := ids.StampOf(w)
+	w := l.base.WallNow()
+	date := w.EpochMicros()
+	t := ids.StampOf(w.Time())
 	if last, ok := l.last.Get(); ok && !defectOn(defectLeaderTimeGoesBack) {
 		if next := last.Next(); next > t {
 			t = next
@@ -108,9 +108,9 @@ func (l *LeaderClock) ReserveClosedTime() ids.Stamp {
 func (l *LeaderClock) ReserveClosedCut() (ids.Stamp, ids.EpochMicros) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	w := l.base.Now()
-	date := ids.EpochMicrosOf(w)
-	closed := ids.StampOf(w)
+	w := l.base.WallNow()
+	date := w.EpochMicros()
+	closed := ids.StampOf(w.Time())
 	if last, ok := l.last.Get(); ok && closed < last && !defectOn(defectLeaderTimeGoesBack) {
 		closed = last
 	}
@@ -120,7 +120,7 @@ func (l *LeaderClock) ReserveClosedCut() (ids.Stamp, ids.EpochMicros) {
 
 // stampNow is StampNow for a caller that holds mu.
 func (l *LeaderClock) stampNow() ids.Stamp {
-	t := ids.StampOf(l.base.Now())
+	t := ids.StampOf(l.base.WallNow().Time())
 	if last, ok := l.last.Get(); ok && t < last && !defectOn(defectLeaderTimeGoesBack) {
 		return last
 	}

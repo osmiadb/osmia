@@ -156,9 +156,9 @@ type entryAppender struct {
 }
 
 func (e *entryAppender) signals(policy commitrequest.DiskFullPolicy) journalroom.Signals {
-	var now func() time.Time
+	var monoNow func() clock.Mono
 	if e.clock != nil {
-		now = e.clock.Now
+		monoNow = e.clock.MonoNow
 	}
 	return journalroom.Signals{
 		TermDone:    e.waits.stopped(),
@@ -166,7 +166,7 @@ func (e *entryAppender) signals(policy commitrequest.DiskFullPolicy) journalroom
 		CheckDiskFull: func() error {
 			return e.disk.checkPolicy(policy)
 		},
-		Now: now,
+		MonoNow: monoNow,
 	}
 }
 

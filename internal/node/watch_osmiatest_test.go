@@ -1016,7 +1016,7 @@ func TestNodeRunWatchAuthRecheckAtLeastPosCatalogVersion(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		lpBefore, af := auth.VerifyLiveCredential(principal, vc.Now(), snapBefore)
+		lpBefore, af := auth.VerifyLiveCredential(principal, vc.WallNow(), snapBefore)
 		if af != nil {
 			t.Fatal(af)
 		}
@@ -1044,7 +1044,7 @@ func TestNodeRunWatchAuthRecheckAtLeastPosCatalogVersion(t *testing.T) {
 					if !has {
 						return opt.None[auth.LivePrincipal](), dberr.New(reasons.LeaderUnavailable, "auth snapshot missing")
 					}
-					lp, af := auth.VerifyLiveCredential(principal, vc.Now(), snap)
+					lp, af := auth.VerifyLiveCredential(principal, vc.WallNow(), snap)
 					if af != nil {
 						return opt.None[auth.LivePrincipal](), af
 					}

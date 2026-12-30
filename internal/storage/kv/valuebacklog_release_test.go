@@ -59,11 +59,11 @@ func TestValueBacklogSustainedOverwrites(t *testing.T) {
 
 		fsys := vfs.NewMem()
 		clk := clock.NewVirtual(clock.Real{})
-		start := clk.Freeze().Now
+		start := clk.Freeze().Now.Time()
 		ex := backgroundtest.New(t, clk)
 		tl := kv.LiveTimeline{
 			ID:  kv.TimelineID{1},
-			Now: func() time.Duration { return max(0, clk.Now().Sub(start)) },
+			Now: func() time.Duration { return max(0, clk.WallNow().Time().Sub(start)) },
 		}
 		s, err := kv.Open(fsys, "kv", kv.Options{
 			Clock:        clk,

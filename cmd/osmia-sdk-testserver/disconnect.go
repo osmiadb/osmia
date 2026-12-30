@@ -280,7 +280,7 @@ func (tc *trackedConn) Write(p []byte) (int, error) {
 
 func (tc *trackedConn) setReadDeadlineGrace() error {
 	grace := cmp.Or(tc.peerGrace, tcpClosePeerGrace)
-	if err := tc.conn.SetReadDeadline(clock.Real{}.Now().Add(grace)); err != nil && !errors.Is(err, net.ErrClosed) {
+	if err := tc.conn.SetReadDeadline(clock.Real{}.WallNow().Time().Add(grace)); err != nil && !errors.Is(err, net.ErrClosed) {
 		return err
 	}
 	return nil

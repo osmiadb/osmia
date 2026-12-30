@@ -5,6 +5,7 @@ import (
 	"context"
 	"log/slog"
 	"slices"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -30,7 +31,7 @@ func newTableTTLShell(n *Node) *tablettl.Runner {
 func tableTTLConfig(n *Node, metaProc *queryprocessor.Processor) tablettl.Config {
 	coord := queryprocessor.NewJobCoordinator(metaProc)
 	return tablettl.Config{
-		Now:     n.o.Clock.Now,
+		Now:     func() time.Time { return n.o.Clock.WallNow().Time() },
 		WaitFor: n.uptime.WaitFor,
 		ShardLeading: func(shardID ids.ShardID) bool {
 			sh := n.byID[shardID]

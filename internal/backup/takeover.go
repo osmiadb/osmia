@@ -660,7 +660,7 @@ func finishAskedOutcome(
 		opts.fireHook(TakeoverHookAfterClosedSaved)
 		nextTry := tryNum + 1
 		if opts.OnRetry != nil {
-			opts.OnRetry(nextTry, opts.Clock.Now().UTC())
+			opts.OnRetry(nextTry, opts.Clock.WallNow().Time())
 		}
 		_, hadCut := asked.Draft.Summary.Parent.(backupfmt.TakeoverParentCut)
 		return runTakeoverLoop(ctx, opts, firstChange, TakeoverRunNone{}, nextTry, true, prevHadCut || hadCut)
@@ -811,7 +811,7 @@ func runTakeoverLoop(ctx context.Context, opts TakeoverOptions, firstChange opt.
 			tryNum++
 			_, prevHadCut = plan.CutState.(ledger.TakeoverWithCut)
 			if opts.OnRetry != nil {
-				opts.OnRetry(tryNum, opts.Clock.Now().UTC())
+				opts.OnRetry(tryNum, opts.Clock.WallNow().Time())
 			}
 			continue
 		}
@@ -866,7 +866,7 @@ func executeSendingToAsked(
 	startItem := backupfmt.StartItem{
 		Version:   backupfmt.LogItemVersion,
 		ID:        startItemID,
-		WrittenAt: backupfmt.UnixNanos(opts.Clock.Now().UTC().UnixNano()),
+		WrittenAt: backupfmt.UnixNanos(opts.Clock.WallNow().Time().UnixNano()),
 		Identity:  newIdentity,
 		Current:   newHist,
 	}
@@ -1011,7 +1011,7 @@ func uploadInitialBaseAndCommit1(
 		latestCut     backupfmt.UnixNanos
 		hasLatestCut  bool
 	)
-	now := opts.Clock.Now().UTC()
+	now := opts.Clock.WallNow().Time()
 	if len(shards) == 0 {
 		return backupfmt.Commit{}, backupfmt.CommitID{}, 0, 0, errors.New("takeover: data directory has no shards")
 	}

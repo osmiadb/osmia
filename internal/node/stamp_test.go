@@ -22,10 +22,10 @@ type mutableNodeClock struct {
 	now time.Time
 }
 
-func (c *mutableNodeClock) Now() time.Time {
+func (c *mutableNodeClock) WallNow() clock.Wall {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.now
+	return clock.WallOf(c.now)
 }
 
 func (c *mutableNodeClock) set(t time.Time) {

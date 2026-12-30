@@ -264,7 +264,7 @@ func (e *watchEnv) queryWatermarkAndRowsOpts(ctx context.Context, opts watchRead
 				Outcome: history.OK,
 				Columns: cols,
 				Rows:    gotRows,
-				EndedAt: opt.Some(clock.Real{}.Now()),
+				EndedAt: opt.Some(clock.Real{}.WallNow().Time()),
 			})
 			return aerr
 		}
@@ -280,7 +280,7 @@ func (e *watchEnv) queryWatermarkAndRowsOpts(ctx context.Context, opts watchRead
 			Reason:   optString(reason),
 			Metadata: watchErrorMeta(endErr),
 			Error:    opt.Some(endErr.Error()),
-			EndedAt:  opt.Some(clock.Real{}.Now()),
+			EndedAt:  opt.Some(clock.Real{}.WallNow().Time()),
 		})
 		return aerr
 	}
@@ -301,7 +301,7 @@ func (e *watchEnv) queryWatermarkAndRowsOpts(ctx context.Context, opts watchRead
 			PageToken:       opts.PageToken,
 			MinWatermarkRaw: opts.MinWM,
 			MinWatermark:    decMin,
-			SentAt:          opt.Some(clock.Real{}.Now()),
+			SentAt:          opt.Some(clock.Real{}.WallNow().Time()),
 		}); aerr != nil {
 			return "", nil, readID, aerr
 		}
@@ -425,15 +425,15 @@ func waitWatchResult(ws *watchStream, limit time.Duration) (watchCallResult, boo
 	if ws.isDone() {
 		return ws.wait(), true
 	}
-	deadline := clock.Real{}.Now().Add(limit)
+	deadline := clock.Real{}.MonoNow().Add(limit)
 	for {
-		t := clock.NewTimer(clock.Real{}, 2*time.Millisecond)
+		t := clock.NewElapsedTimer(2 * time.Millisecond)
 		<-t.C()
 		t.Stop()
 		if ws.isDone() {
 			return ws.wait(), true
 		}
-		now := (clock.Real{}).Now()
+		now := (clock.Real{}).MonoNow()
 		if !now.Before(deadline) {
 			return watchCallResult{}, false
 		}
@@ -485,7 +485,7 @@ func (e *watchEnv) openWatchStream(ctx context.Context, req watchOpenReq) (*watc
 		PageToken:         req.PageToken,
 		AfterWatermarkRaw: optString(req.AfterWM),
 		AfterWatermark:    afterDec,
-		SentAt:            opt.Some(clock.Real{}.Now()),
+		SentAt:            opt.Some(clock.Real{}.WallNow().Time()),
 	}); aerr != nil {
 		return nil, aerr
 	}
@@ -557,7 +557,7 @@ func (e *watchEnv) openWatchStream(ctx context.Context, req watchOpenReq) (*watc
 				State:        st,
 				WatermarkRaw: wmOpt,
 				Watermark:    wmDec,
-				ObservedAt:   opt.Some(clock.Real{}.Now()),
+				ObservedAt:   opt.Some(clock.Real{}.WallNow().Time()),
 			}
 			seq++
 			_, mark, aerr := e.rec.append(fr)
@@ -629,7 +629,7 @@ func watchEndOf(watchID, worker int, err error, clientCancelled bool) history.Wa
 			WatchID: watchID,
 			Worker:  worker,
 			Outcome: history.OK,
-			EndedAt: opt.Some(clock.Real{}.Now()),
+			EndedAt: opt.Some(clock.Real{}.WallNow().Time()),
 		}
 	}
 	o, code, reason, _ := outcomeOf(err)
@@ -655,7 +655,7 @@ func watchEndOf(watchID, worker int, err error, clientCancelled bool) history.Wa
 		Metadata:        watchErrorMeta(err),
 		Error:           opt.Some(err.Error()),
 		ClientCancelled: clientCancelled && reason == "",
-		EndedAt:         opt.Some(clock.Real{}.Now()),
+		EndedAt:         opt.Some(clock.Real{}.WallNow().Time()),
 	}
 }
 

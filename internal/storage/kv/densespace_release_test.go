@@ -172,11 +172,11 @@ func TestDenseSpaceAmplificationPointAndTenantDeletes(t *testing.T) {
 func TestDenseFastDeleteFlushBytesStayBounded(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
-		start := clk.Freeze().Now
+		start := clk.Freeze().Now.Time()
 		f := base.LoadFixed(0)
 		tl := engine.LiveTimeline{
 			ID:  base.TimelineID{1},
-			Now: func() time.Duration { return max(0, clk.Now().Sub(start)) },
+			Now: func() time.Duration { return max(0, clk.WallNow().Time().Sub(start)) },
 		}
 		e, err := engine.Open(engine.Options{
 			FS:       vfs.NewMem(),

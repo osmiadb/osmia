@@ -320,10 +320,10 @@ func TestEndpointsMetricsHaveTheProcessMetrics(t *testing.T) {
 	// Reserve admission before capturing before so queue wait time does not
 	// widen the bracket around process_start_time_seconds.
 	admission.AdmitWeight(t, serverWeight(false))
-	before := osClock.Now()
+	before := osClock.WallNow().Time()
 	s := startServer(t)
 	families := endpointsScrape(t, s)
-	after := osClock.Now()
+	after := osClock.WallNow().Time()
 
 	value := func(name string) float64 {
 		t.Helper()

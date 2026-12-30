@@ -393,7 +393,7 @@ func TestCheckpointSavesUptimeBeforeFlushAndAbortsOnError(t *testing.T) {
 		})
 		m := openTestMachine(t, clk, ex, "global")
 		data, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime: ids.StampOf(clk.Now()),
+			LeaderTime: ids.StampOf(clk.WallNow().Time()),
 			Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte("k"), Value: []byte("v")}},
 		})
 		if err != nil {
@@ -493,7 +493,7 @@ func TestWALRecoveryAfterFlushBeforeCheckpointed(t *testing.T) {
 		})
 		m := openTestMachine(t, clk, ex, "global")
 		data, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime: ids.StampOf(clk.Now()),
+			LeaderTime: ids.StampOf(clk.WallNow().Time()),
 			Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte("k"), Value: []byte("v")}},
 		})
 		if err != nil {
@@ -636,7 +636,7 @@ func TestTriggerAfterReplayWaitsUntilAllShardsReplay(t *testing.T) {
 			t.Fatalf("due after premature checkpoint = (%v, %t), want %v", got, ok, ex.Elapsed()+30*time.Minute)
 		}
 
-		nextStamp := ids.StampOf(clk.Now())
+		nextStamp := ids.StampOf(clk.WallNow().Time())
 		encode := func(k string) []byte {
 			stamp := nextStamp
 			nextStamp = nextStamp.Next()
@@ -841,7 +841,7 @@ func TestCheckpointedFailureRollsBackSavedAndRetries(t *testing.T) {
 		})
 		m := openTestMachine(t, clk, ex, "global")
 		data, err := logentry.EncodeEntry(logentry.Entry{
-			LeaderTime: ids.StampOf(clk.Now()),
+			LeaderTime: ids.StampOf(clk.WallNow().Time()),
 			Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte("k"), Value: []byte("v")}},
 		})
 		if err != nil {
@@ -1028,7 +1028,7 @@ func TestCheckpointedCapsAtCutTarget(t *testing.T) {
 					}
 				})
 				m := openTestMachine(t, clk, ex, "global")
-				nextStamp := ids.StampOf(clk.Now())
+				nextStamp := ids.StampOf(clk.WallNow().Time())
 				encode := func(k string) []byte {
 					stamp := nextStamp
 					nextStamp = nextStamp.Next()
@@ -1131,8 +1131,8 @@ type wallJumpClock struct {
 	wallOffset atomic.Int64
 }
 
-func (c *wallJumpClock) Now() time.Time {
-	return c.Virtual.Now().Add(time.Duration(c.wallOffset.Load()))
+func (c *wallJumpClock) WallNow() clock.Wall {
+	return c.Virtual.WallNow().Add(time.Duration(c.wallOffset.Load()))
 }
 
 func TestPeriodicCheckpointIgnoresBackwardWallJump(t *testing.T) {

@@ -368,7 +368,7 @@ func TestAGroupThatWaitsKeepsDroppedTargetLogged(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var buf bytes.Buffer
 		v := clock.NewVirtual(clock.Real{})
-		now := v.Now()
+		now := v.WallNow().Time()
 		sh := &fakeShard{id: "shard_1", kv: newFakeKV(), leader: &fakeLeader{time: now}}
 		g1 := outboxkey.OutboxGroup{Src: keyspace.ForTenant(5, "a"), Dst: keyspace.ForTenant(5, "b"), Target: 42}
 		g2 := outboxkey.OutboxGroup{Src: keyspace.ForTenant(5, "a"), Dst: keyspace.ForTenant(5, "c"), Target: 42}
@@ -424,7 +424,7 @@ func TestAGroupThatWaitsKeepsDroppedTargetLogged(t *testing.T) {
 func TestUpkeepRetiresAndSweepsWithFakeDependencies(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		v := clock.NewVirtual(clock.Real{})
-		now := v.Now()
+		now := v.WallNow().Time()
 		sh := &fakeShard{id: "shard_1", kv: newFakeKV(), leader: &fakeLeader{time: now}}
 		g := outboxkey.OutboxGroup{Src: keyspace.ForTenant(5, "a"), Dst: keyspace.ForTenant(5, "b"), Target: 7}
 		retKey, err := outboxkey.OutboxPendingRetireKey(g.Dst, 9)
@@ -494,8 +494,8 @@ func TestUpkeepRetiresAndSweepsWithFakeDependencies(t *testing.T) {
 func TestDropRetriesEpochChangeAndMarksStartedOnCommit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		v := clock.NewVirtual(clock.Real{})
-		sh1 := &fakeShard{id: "shard_1", kv: newFakeKV(), leader: &fakeLeader{time: v.Now(), appended: 5}}
-		sh2 := &fakeShard{id: "shard_2", kv: newFakeKV(), leader: &fakeLeader{time: v.Now(), appended: 9}}
+		sh1 := &fakeShard{id: "shard_1", kv: newFakeKV(), leader: &fakeLeader{time: v.WallNow().Time(), appended: 5}}
+		sh2 := &fakeShard{id: "shard_2", kv: newFakeKV(), leader: &fakeLeader{time: v.WallNow().Time(), appended: 9}}
 		pl := &fakePlacement{
 			m:     shardmap.Map{Epoch: 1},
 			mapFn: func(shardmap.Map, keyspace.Tenant) (ids.ShardID, error) { return sh2.id, nil },
@@ -671,7 +671,7 @@ func TestLeadingErrorsOnDeliveryAndUpkeep(t *testing.T) {
 func TestUpkeepThreadsSweepCursorAndClearsOnCompletion(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		v := clock.NewVirtual(clock.Real{})
-		sh := &fakeShard{id: "shard_1", kv: newFakeKV(), leader: &fakeLeader{time: v.Now()}}
+		sh := &fakeShard{id: "shard_1", kv: newFakeKV(), leader: &fakeLeader{time: v.WallNow().Time()}}
 		sh.kv.put(outboxkey.OutboxHourRefKey(1), outboxkey.EncodeOutboxCount(1))
 
 		var mu sync.Mutex
@@ -734,7 +734,7 @@ func TestUpkeepThreadsSweepCursorAndClearsOnCompletion(t *testing.T) {
 func TestDropPreservesCommittedCountsOnPartialFailureAndConfirmedUnknown(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		v := clock.NewVirtual(clock.Real{})
-		sh := &fakeShard{id: "shard_1", kv: newFakeKV(), leader: &fakeLeader{time: v.Now()}}
+		sh := &fakeShard{id: "shard_1", kv: newFakeKV(), leader: &fakeLeader{time: v.WallNow().Time()}}
 		calls := 0
 		cm := &fakeCommitter{
 			outboxFn: func(context.Context, ids.ShardID, commitrequest.StreamOp, opt.Val[ids.Stamp]) (commitrequest.Answer, error) {

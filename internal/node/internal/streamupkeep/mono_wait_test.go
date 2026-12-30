@@ -26,11 +26,11 @@ type wallShiftClock struct {
 	offset time.Duration
 }
 
-func (c *wallShiftClock) Now() time.Time {
+func (c *wallShiftClock) WallNow() clock.Wall {
 	c.mu.Lock()
 	off := c.offset
 	c.mu.Unlock()
-	return (clock.Real{}).Now().Add(off)
+	return (clock.Real{}).WallNow().Add(off)
 }
 
 func (c *wallShiftClock) MonoNow() clock.Mono { return (clock.Real{}).MonoNow() }
@@ -51,15 +51,15 @@ func newFreeTransitionRunner(t *testing.T, clk clock.Clock, ex *background.Execu
 		Machine:      m,
 		CommittedLSN: func() logentry.LSN { return 0 },
 		Leading:      func() (shardcommit.Leader, error) { return leader, nil },
-		LeaderTime:   func() (time.Time, error) { return clk.Now(), nil },
+		LeaderTime:   func() (time.Time, error) { return clk.WallNow().Time(), nil },
 		HasLeader:    func() bool { return true },
 		WaitApplied:  func(context.Context) error { return nil },
 	}
 	r := New(Config{
 		Clock:         clk,
-		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.WallNow().Time()) },
 		WaitFor: func(d ids.EpochMicros) time.Duration {
-			return waitUntilDate(d, ids.EpochMicrosOf(clk.Now()), sweepInterval)
+			return waitUntilDate(d, ids.EpochMicrosOf(clk.WallNow().Time()), sweepInterval)
 		},
 		Executor:         ex,
 		DataShards:       []Shard{sh},
@@ -135,7 +135,7 @@ func TestTransitionPassIgnoresWallStepBack(t *testing.T) {
 			var calls atomic.Int32
 			r, sh := newFreeTransitionRunner(t, clk, ex, func(_ context.Context, _ Shard, _ *statemachine.View, _, _ ids.EpochMicros, p *Pass) (bool, error) {
 				if calls.Add(1) == 1 {
-					p.Pend(ids.EpochMicrosOf(clk.Now().Add(10 * time.Second)))
+					p.Pend(ids.EpochMicrosOf(clk.WallNow().Time().Add(10 * time.Second)))
 				}
 				return false, nil
 			})

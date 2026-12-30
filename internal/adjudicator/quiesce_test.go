@@ -94,11 +94,11 @@ func TestBackgroundPausedBlocksAllAutonomousGatesAndResumesFromResumeMicros(t *t
 	// Resume at scheduleStart+3m: Schedule baseline advances to ScheduleResumeMicros so
 	// paused minutes do not fire or skip; a minute later fires exactly 1 tick.
 	// Both ScheduleFiring.Next and ScheduleFire read the same single source.
-	resumeAt := ids.EpochMicros(e.clk.Now().UnixMicro())
+	resumeAt := ids.EpochMicros(e.clk.WallNow().Time().UnixMicro())
 	e.set.backgroundPaused = false
 	e.set.scheduleResumeMicros = opt.Some(resumeAt)
-	wantNext := ids.EpochMicros(e.clk.Now().Add(time.Minute).UnixMicro())
-	if next, ok := sched.Firing.Next(e.firingOf(t, sched), e.set.ScheduleResumeMicros(), ids.EpochMicrosOf(e.clk.Now())); !ok || next != wantNext {
+	wantNext := ids.EpochMicros(e.clk.WallNow().Time().Add(time.Minute).UnixMicro())
+	if next, ok := sched.Firing.Next(e.firingOf(t, sched), e.set.ScheduleResumeMicros(), ids.EpochMicrosOf(e.clk.WallNow().Time())); !ok || next != wantNext {
 		t.Fatalf("ScheduleFiring.Next after resume = (%v, %t), want (%v, true)", next, ok, wantNext)
 	}
 	e.run(t, commitrequest.ScheduleFire{Schedule: sched.ID})

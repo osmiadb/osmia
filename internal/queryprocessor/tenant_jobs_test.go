@@ -1200,13 +1200,13 @@ func TestPurgeTenantBoundsMetaLeaseSyncAndExcludesItFromCommitMetric(t *testing.
 
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
-		start := f.l.wall.Now()
+		start := f.l.wall.MonoNow()
 		_, _, err := f.l.ExecuteBatch(ctx, Batch{
 			Tenant: f.tn,
 			Steps:  []Step{step("PURGE TENANT FORCE")},
 			Auth:   DataBatch(internalcap.MintLoopbackDataTx()),
 		})
-		elapsed := f.l.wall.Now().Sub(start)
+		elapsed := f.l.wall.MonoNow().Sub(start)
 		if err != nil {
 			t.Fatalf("PURGE TENANT FORCE with stalled Meta returned %v, want nil", err)
 		}

@@ -178,7 +178,7 @@ func newAuthTestServer(t *testing.T, authEnabled bool, now time.Time) (*Server, 
 	var logBuf bytes.Buffer
 	h, _, _ := testHalter()
 	clk := clock.NewVirtual(clock.Real{})
-	if delta := now.Sub(clk.Now()); delta > 0 {
+	if delta := now.Sub(clk.WallNow().Time()); delta > 0 {
 		if _, err := clk.Advance(delta); err != nil {
 			t.Fatal(err)
 		}
@@ -342,14 +342,14 @@ func TestMetricsGateOwnerDecision4(t *testing.T) {
 		if len(backend.uses) != 0 {
 			t.Fatalf("unauthorized /metrics recorded token use: %v", backend.uses)
 		}
-		wantNow := clk.Now()
+		wantNow := clk.WallNow().Time()
 		if rec := getMetrics("Bearer " + monTok); rec.Code != http.StatusOK {
 			t.Fatalf("monitor /metrics = %d, want 200", rec.Code)
 		}
 		if _, err := clk.Advance(5 * time.Minute); err != nil {
 			t.Fatal(err)
 		}
-		wantLater := clk.Now()
+		wantLater := clk.WallNow().Time()
 		if rec := getMetrics("Bearer " + adminTok); rec.Code != http.StatusOK {
 			t.Fatalf("admin /metrics = %d, want 200", rec.Code)
 		}
@@ -450,7 +450,7 @@ func TestAuthInterceptorFailClosedAndSecretFree(t *testing.T) {
 		if len(backend.uses) != 0 {
 			t.Fatalf("unknown token RPC called RecordTokenUse: %v", backend.uses)
 		}
-		wantNow := clk.Now()
+		wantNow := clk.WallNow().Time()
 
 		// Non-admin tokens: GetServerInfo OK; TestService PERMISSION_DENIED.
 		for _, tok := range []string{readTok, monTok} {
@@ -548,7 +548,7 @@ func TestAuthInterceptorFailClosedAndSecretFree(t *testing.T) {
 		if _, err := clk.Advance(2 * time.Minute); err != nil {
 			t.Fatal(err)
 		}
-		rpcNow := clk.Now()
+		rpcNow := clk.WallNow().Time()
 		adminStart := len(backend.uses)
 		for _, tok := range []string{adminTok, inhTok} {
 			if cerr := callRPC(t, srv.Handler(), osmiav1connect.DatabaseServiceGetServerInfoProcedure, "Bearer "+tok); cerr != nil {
@@ -594,7 +594,7 @@ func TestAuthInterceptorFailClosedAndSecretFree(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		lp, af := auth.VerifyLiveCredential(scoped, now, backend.snap)
+		lp, af := auth.VerifyLiveCredential(scoped, clock.WallOf(now), backend.snap)
 		if af != nil {
 			t.Fatal(af)
 		}
@@ -663,7 +663,7 @@ type stubLeaderAdj struct {
 	clk clock.Clock
 }
 
-func (a stubLeaderAdj) LeaderTime() time.Time { return a.clk.Now() }
+func (a stubLeaderAdj) LeaderTime() time.Time { return a.clk.WallNow().Time() }
 
 type bearerRoundTripper struct {
 	base  http.RoundTripper
@@ -713,7 +713,7 @@ func TestEvictionDuringRequestTenantReturnsAuthErrorNotInternal(t *testing.T) {
 			Clock:         clk,
 			SkipBootstrap: true,
 			PendingAudits: queryprocessor.NewPendingAudits(),
-			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.WallNow().Time()) },
 		})
 		if err != nil {
 			t.Fatalf("queryprocessor.Start: %v", err)
@@ -769,7 +769,7 @@ func TestEvictionDuringRequestTenantReturnsAuthErrorNotInternal(t *testing.T) {
 			}
 			<-entered
 			backend.snap = afterTxSnap
-			sessions.OnCatalogApplied(afterTxSnap, 2, clk.Now())
+			sessions.OnCatalogApplied(afterTxSnap, 2, clk.WallNow())
 			_, rerr := st.Receive()
 			_ = st.Close()
 			if connect.CodeOf(rerr) != connect.CodeUnauthenticated {
@@ -795,7 +795,7 @@ func TestEvictionDuringRequestTenantReturnsAuthErrorNotInternal(t *testing.T) {
 				t.Fatal(err)
 			}
 			<-entered
-			sessions.OnCatalogApplied(stubAuthSnap{enabled: true}, 3, clk.Now())
+			sessions.OnCatalogApplied(stubAuthSnap{enabled: true}, 3, clk.WallNow())
 			_, rerr := st.Receive()
 			_ = st.Close()
 			if connect.CodeOf(rerr) != connect.CodeUnauthenticated {
@@ -969,7 +969,7 @@ func TestRegisterStreamCountsAuthFailuresAndMissingSnapshotReturnsUnavailable(t 
 		}
 
 		// Stale backend snapshot still holds both tokens while session.Registry revoked them.
-		sessions.OnCatalogApplied(stubAuthSnap{enabled: true}, 2, clk.Now())
+		sessions.OnCatalogApplied(stubAuthSnap{enabled: true}, 2, clk.WallNow())
 		if err := callTx(txTok); connect.CodeOf(err) != connect.CodeUnauthenticated {
 			t.Fatalf("Transaction with token revoked in session.Registry = %v, want UNAUTHENTICATED", err)
 		}
@@ -1039,7 +1039,7 @@ func TestTenantScopedEntryCapReturnsPermissionDeniedBeforeObjectLookup(t *testin
 	synctest.Test(t, func(t *testing.T) {
 		now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
 		clk := clock.NewVirtual(clock.Real{})
-		if delta := now.Sub(clk.Now()); delta > 0 {
+		if delta := now.Sub(clk.WallNow().Time()); delta > 0 {
 			if _, err := clk.Advance(delta); err != nil {
 				t.Fatal(err)
 			}
@@ -1061,7 +1061,7 @@ func TestTenantScopedEntryCapReturnsPermissionDeniedBeforeObjectLookup(t *testin
 			Clock:         clk,
 			SkipBootstrap: true,
 			PendingAudits: queryprocessor.NewPendingAudits(),
-			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.WallNow().Time()) },
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -1179,7 +1179,7 @@ func TestAuthInterceptorDescriptorCoverageAndDefaultDeny(t *testing.T) {
 		Config: config.Config{Auth: true},
 		Clock:  clock.NewVirtual(clock.Real{}),
 	}
-	if delta := now.Sub(d.Clock.Now()); delta > 0 {
+	if delta := now.Sub(d.Clock.WallNow().Time()); delta > 0 {
 		if _, err := d.Clock.(*clock.Virtual).Advance(delta); err != nil {
 			t.Fatal(err)
 		}
@@ -1345,7 +1345,7 @@ func TestPostLookupKeysStaleClockAndSnapshotRejected(t *testing.T) {
 	issBase := testIssuerEntry(t, 77, "idp")
 
 	clk := clock.NewVirtual(clock.Real{})
-	if delta := now.Sub(clk.Now()); delta > 0 {
+	if delta := now.Sub(clk.WallNow().Time()); delta > 0 {
 		if _, err := clk.Advance(delta); err != nil {
 			t.Fatal(err)
 		}
@@ -1382,7 +1382,7 @@ func TestPostLookupKeysStaleClockAndSnapshotRejected(t *testing.T) {
 			"iss": "https://idp.example",
 			"aud": "osmia",
 			"sub": "u-1",
-			"exp": clk.Now().Add(time.Hour).Unix(),
+			"exp": clk.WallNow().Time().Add(time.Hour).Unix(),
 		})
 		if merr != nil {
 			t.Fatal(merr)

@@ -124,7 +124,7 @@ func (s *realServer) clearAndVerifyBoundaryRules(t *testing.T, ctx context.Conte
 }
 
 func startRealServer(baseDir string, cfg startupKey) (*realServer, time.Duration, error) {
-	startedAt := clock.Real{}.Now()
+	startedAt := clock.Real{}.MonoNow()
 	args := []string{"--in-memory", "--listen", listenAnyPort}
 	var dataDir string
 	if cfg.authEnabled {
@@ -165,7 +165,7 @@ func startRealServer(baseDir string, cfg startupKey) (*realServer, time.Duration
 		addr:       addr,
 		adminToken: tok,
 		clients:    newGRPCClients(addr),
-	}, clock.Real{}.Now().Sub(startedAt), nil
+	}, clock.Real{}.MonoNow().Sub(startedAt), nil
 }
 
 type surrogateServer struct {
@@ -188,7 +188,7 @@ func (s *surrogateServer) stop(t *testing.T) {
 }
 
 func startSurrogateServer() (*surrogateServer, time.Duration, error) {
-	startedAt := clock.Real{}.Now()
+	startedAt := clock.Real{}.MonoNow()
 	p, err := procrunner.Start(context.Background(), procrunner.Command{
 		Path: testserverBinPath,
 		Args: []string{"--listen", listenAnyPort},
@@ -211,7 +211,7 @@ func startSurrogateServer() (*surrogateServer, time.Duration, error) {
 		proc:    p,
 		addr:    addr,
 		clients: newGRPCClients(addr),
-	}, clock.Real{}.Now().Sub(startedAt), nil
+	}, clock.Real{}.MonoNow().Sub(startedAt), nil
 }
 
 func awaitEventAddr(p *procrunner.Process[outputLine], event, addrKey string) (string, error) {

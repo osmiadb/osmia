@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net/http"
 	"strings"
-	"time"
 
 	"connectrpc.com/connect/v2"
 
@@ -65,19 +64,19 @@ func parseBearerHeader(vals []string) (fencetoken.BearerSecret, authfailures.Ite
 // authenticateAndVerify runs AuthenticateBearer and then re-reads snapshot
 // and clock before VerifyLiveCredential because LookupKeys can wait for an
 // in-flight JWKS fetch during which credentials expire or change.
-func authenticateAndVerify(ctx context.Context, secret fencetoken.BearerSecret, clk clock.Clock, ab lifecycle.AuthBackend, now time.Time, snap authz.Snapshot, keys auth.IssuerKeySource) (authz.Principal, auth.LivePrincipal, time.Time, error) {
+func authenticateAndVerify(ctx context.Context, secret fencetoken.BearerSecret, clk clock.Clock, ab lifecycle.AuthBackend, now clock.Wall, snap authz.Snapshot, keys auth.IssuerKeySource) (authz.Principal, auth.LivePrincipal, clock.Wall, error) {
 	p, af := auth.AuthenticateBearer(ctx, secret, now, snap, keys)
 	if af != nil {
-		return authz.Principal{}, auth.LivePrincipal{}, time.Time{}, af
+		return authz.Principal{}, auth.LivePrincipal{}, clock.Wall{}, af
 	}
 	freshSnap, hasSnap := ab.AuthSnapshot()
 	if !hasSnap {
-		return authz.Principal{}, auth.LivePrincipal{}, time.Time{}, dberr.New(reasons.LeaderUnavailable, "the server is starting, and serves no request until it opened its data")
+		return authz.Principal{}, auth.LivePrincipal{}, clock.Wall{}, dberr.New(reasons.LeaderUnavailable, "the server is starting, and serves no request until it opened its data")
 	}
-	freshNow := clk.Now()
+	freshNow := clk.WallNow()
 	lp, af := auth.VerifyLiveCredential(p, freshNow, freshSnap)
 	if af != nil {
-		return authz.Principal{}, auth.LivePrincipal{}, time.Time{}, af
+		return authz.Principal{}, auth.LivePrincipal{}, clock.Wall{}, af
 	}
 	return p, lp, freshNow, nil
 }
@@ -118,7 +117,7 @@ func authInterceptor(d Deps, reg *metrics.Registry, gate *lifecycle.PhaseGate) c
 			if !hasSnap {
 				return dberr.New(reasons.LeaderUnavailable, "the server is starting, and serves no request until it opened its data")
 			}
-			now := d.Clock.Now()
+			now := d.Clock.WallNow()
 			p, lp, usedAt, err := authenticateAndVerify(ctx, secret, d.Clock, ab, now, snap, ab.IssuerKeys())
 			if err != nil {
 				if af, ok := errors.AsType[*auth.AuthFailureError](err); ok {
@@ -127,7 +126,7 @@ func authInterceptor(d Deps, reg *metrics.Registry, gate *lifecycle.PhaseGate) c
 				return err
 			}
 			if tokID, hasID := p.TokenID().Get(); hasID {
-				ab.RecordTokenUse(tokID, usedAt)
+				ab.RecordTokenUse(tokID, usedAt.Time())
 			}
 			switch {
 			case strings.HasPrefix(spec.Procedure, "/osmia.v1.TestService/"):
@@ -181,7 +180,7 @@ func (s *databaseService) livePrincipalNoCount(ctx context.Context) (opt.Val[aut
 	if !hasSnap {
 		return opt.None[auth.LivePrincipal](), dberr.New(reasons.LeaderUnavailable, "the server is starting and has not opened its data")
 	}
-	lp, af := auth.VerifyLiveCredential(p, s.d.Clock.Now(), snap)
+	lp, af := auth.VerifyLiveCredential(p, s.d.Clock.WallNow(), snap)
 	if af != nil {
 		return opt.None[auth.LivePrincipal](), af
 	}
@@ -330,7 +329,7 @@ func metricsHandler(d Deps, reg *metrics.Registry, gate *lifecycle.PhaseGate) ht
 			writeMetricsUnauthorized(w, reg, cause)
 			return
 		}
-		now := d.Clock.Now()
+		now := d.Clock.WallNow()
 		ab, attached := gate.Auth()
 		var (
 			snap    authz.Snapshot
@@ -369,7 +368,7 @@ func metricsHandler(d Deps, reg *metrics.Registry, gate *lifecycle.PhaseGate) ht
 			return
 		}
 		if tokID, hasID := p.TokenID().Get(); hasID {
-			ab.RecordTokenUse(tokID, usedAt)
+			ab.RecordTokenUse(tokID, usedAt.Time())
 		}
 		inner.ServeHTTP(w, r)
 	})

@@ -279,7 +279,7 @@ func TestVerifyViewDetectsRowCellMismatches(t *testing.T) {
 		lsn := c.n.global.machine.AppliedLSN() + 1
 		body, err := logentry.EncodeEntry(logentry.Entry{
 			LSN:        lsn,
-			LeaderTime: ids.StampOf(c.vc.Now().UTC().Add(time.Duration(lsn) * time.Second)),
+			LeaderTime: ids.StampOf(c.vc.WallNow().Time().UTC().Add(time.Duration(lsn) * time.Second)),
 			Mutations:  []logentry.Mutation{mut},
 		})
 		if err != nil {

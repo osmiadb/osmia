@@ -95,7 +95,7 @@ func TestPostInterceptorAuthFailureIncrementsMetric(t *testing.T) {
 			defer env.stop()
 
 			admin := env.dbClient(adminTok)
-			expAt := env.clk.Now().Add(10 * time.Minute).UTC().Format(time.RFC3339)
+			expAt := env.clk.WallNow().Time().Add(10 * time.Minute).UTC().Format(time.RFC3339)
 			mustCatalogTx(t, admin,
 				"CREATE TABLE t (id INT64, PRIMARY KEY (id))",
 				"CREATE TOKEN exp_tok SET role = 'admin', sha256 = '"+expHex+"', expires_at = '"+expAt+"'",
@@ -369,7 +369,7 @@ func TestPostInterceptorAuthFailureIncrementsMetric(t *testing.T) {
 				t.Fatal("missing AuthSnapshot after DROP TOKEN cons_tok")
 			}
 			beforeConsume := scrapeAuthFailureCount(t, reg, "token_unknown")
-			sessions.OnCatalogApplied(freshSnap, 99999, clk.Now())
+			sessions.OnCatalogApplied(freshSnap, 99999, clk.WallNow())
 			if got := n.Delivery().SubscriptionCount(); got != 0 {
 				t.Fatalf("SubscriptionCount immediately after session eviction = %d, want 0 (eviction must call w.Fail)", got)
 			}
@@ -393,7 +393,7 @@ func TestPostInterceptorAuthFailureIncrementsMetric(t *testing.T) {
 			defer env.stop()
 
 			admin := env.dbClient(adminTok)
-			expAt := env.clk.Now().Add(10 * time.Minute).UTC().Format(time.RFC3339)
+			expAt := env.clk.WallNow().Time().Add(10 * time.Minute).UTC().Format(time.RFC3339)
 			mustCatalogTx(t, admin,
 				"CREATE TABLE t (id INT64, PRIMARY KEY (id))",
 				"CREATE TOKEN del_evict_tok SET role = 'admin', sha256 = '"+delEvictHex+"'",
@@ -501,7 +501,7 @@ func TestPostInterceptorAuthFailureIncrementsMetric(t *testing.T) {
 			}
 			// Delivering the catalog update to session.Registry afterwards must not double-count.
 			if freshSnap3, ok := env3.node.AuthSnapshot(); ok {
-				env3.sessions.OnCatalogApplied(freshSnap3, 99999, env3.clk.Now())
+				env3.sessions.OnCatalogApplied(freshSnap3, 99999, env3.clk.WallNow())
 			}
 			if got := scrapeAuthFailureCount(t, env3.reg, "token_unknown"); got != beforeDelCheck+1 {
 				t.Fatalf("Watch pre-send recheck after late session eviction: token_unknown = %d, want %d", got, beforeDelCheck+1)

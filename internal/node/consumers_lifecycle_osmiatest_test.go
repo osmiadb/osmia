@@ -120,7 +120,7 @@ func TestConsumerLifecycleOrphanDeliveryAckWaitBoundary(t *testing.T) {
 
 		// Advance to ack_wait - 1ns: zero redeliveries.
 		sleepBubble(ackWait - time.Nanosecond)
-		if err := n.AdvanceTransitions(t.Context(), clock.Real{}.Now()); err != nil {
+		if err := n.AdvanceTransitions(t.Context(), clock.Real{}.WallNow().Time()); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
@@ -131,7 +131,7 @@ func TestConsumerLifecycleOrphanDeliveryAckWaitBoundary(t *testing.T) {
 		// Advance the final 1ns to exact ack_wait: both deliveries end, and
 		// wait for the backoff of their first delivery.
 		sleepBubble(time.Nanosecond)
-		if err := n.AdvanceTransitions(t.Context(), clock.Real{}.Now()); err != nil {
+		if err := n.AdvanceTransitions(t.Context(), clock.Real{}.WallNow().Time()); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
@@ -141,7 +141,7 @@ func TestConsumerLifecycleOrphanDeliveryAckWaitBoundary(t *testing.T) {
 		// After the backoff (retry_delay_min of 1 second with a jitter of a
 		// quarter of it), both events redeliver with DeliverCount == 2.
 		sleepBubble(1250 * time.Millisecond)
-		if err := n.AdvanceTransitions(t.Context(), clock.Real{}.Now()); err != nil {
+		if err := n.AdvanceTransitions(t.Context(), clock.Real{}.WallNow().Time()); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
@@ -296,7 +296,7 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 
 		// Run transitions once: this must load inflight deadlines (Loaded, and a NextDue)
 		// and enforce c2's dead_letter_max_bytes immediately.
-		if err := n2.AdvanceTransitions(t.Context(), clock.Real{}.Now()); err != nil {
+		if err := n2.AdvanceTransitions(t.Context(), clock.Real{}.WallNow().Time()); err != nil {
 			t.Fatal(err)
 		}
 		stAfter, err := n2.global.currentAdj().ConsumerState(t.Context(), cid1)
@@ -350,7 +350,7 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 		}()
 
 		sleepBubble(ackWait - time.Nanosecond)
-		if err := n2.AdvanceTransitions(t.Context(), clock.Real{}.Now()); err != nil {
+		if err := n2.AdvanceTransitions(t.Context(), clock.Real{}.WallNow().Time()); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
@@ -358,7 +358,7 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 			t.Fatal("c1 redelivered inflight event before ack_wait after cold restart")
 		}
 		sleepBubble(time.Nanosecond)
-		if err := n2.AdvanceTransitions(t.Context(), clock.Real{}.Now()); err != nil {
+		if err := n2.AdvanceTransitions(t.Context(), clock.Real{}.WallNow().Time()); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
@@ -366,7 +366,7 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 			t.Fatalf("c1 at ack_wait after cold restart: %d deliveries and the meta %+v, want the delivery ended and waiting for its backoff", len(delCh), m1)
 		}
 		sleepBubble(1250 * time.Millisecond)
-		if err := n2.AdvanceTransitions(t.Context(), clock.Real{}.Now()); err != nil {
+		if err := n2.AdvanceTransitions(t.Context(), clock.Real{}.WallNow().Time()); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
@@ -380,7 +380,7 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 
 		// Advance past dead_letter_max_age (30s total since TERM) and verify c1's DLQ item is evicted.
 		sleepBubble(dlqMaxAge - ackWait)
-		if err := n2.AdvanceTransitions(t.Context(), clock.Real{}.Now()); err != nil {
+		if err := n2.AdvanceTransitions(t.Context(), clock.Real{}.WallNow().Time()); err != nil {
 			t.Fatal(err)
 		}
 		if m1 := readMeta(cid1); m1.ShardDLQCount != 0 || m1.ShardDLQBytes != 0 {

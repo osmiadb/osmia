@@ -311,7 +311,7 @@ func startTwoShards(t *testing.T, c twoShards) (*Processor, *Processor, *twoShar
 			ReadChunk:     ReadChunk(state),
 			ReadState:     stateReader(state),
 			ShardMapEpoch: router.ShardMapEpoch,
-			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.WallNow().Time()) },
 		})
 		var adj Adjudicator = &testAdjudicator{Adjudicator: rawAdj}
 		if c.wrapTenantAdj != nil {
@@ -334,7 +334,7 @@ func startTwoShards(t *testing.T, c twoShards) (*Processor, *Processor, *twoShar
 			ShardID:       ids.ShardID(id),
 			Ref:           ref,
 			PendingAudits: NewPendingAudits(),
-			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+			DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.WallNow().Time()) },
 		})
 		if err != nil {
 			t.Fatalf("Start(%s): %v", id, err)

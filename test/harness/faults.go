@@ -951,7 +951,7 @@ type jumpClock struct {
 
 var _ clock.Clock = (*jumpClock)(nil)
 
-func (c *jumpClock) Now() time.Time {
+func (c *jumpClock) WallNow() clock.Wall {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for len(c.jumps) > 0 && c.jumps[0].At <= c.reads {
@@ -959,12 +959,12 @@ func (c *jumpClock) Now() time.Time {
 		c.jumps = c.jumps[1:]
 		c.jumped++
 	}
-	t := c.base.Now().Add(c.offset)
-	if c.reads > 0 && t.Before(c.last) {
+	t := c.base.WallNow().Add(c.offset)
+	if c.reads > 0 && t.Before(clock.WallOf(c.last)) {
 		c.back++
 	}
 	c.reads++
-	c.last = t
+	c.last = t.Time()
 	return t
 }
 

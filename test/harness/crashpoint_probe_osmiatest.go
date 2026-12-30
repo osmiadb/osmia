@@ -61,10 +61,10 @@ func newProbeClock(start time.Time) *probeClock {
 	return &probeClock{now: start.UTC()}
 }
 
-func (c *probeClock) Now() time.Time {
+func (c *probeClock) WallNow() clock.Wall {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.now
+	return clock.WallOf(c.now)
 }
 
 func (c *probeClock) MonoNow() clock.Mono {
@@ -733,11 +733,11 @@ func probeScheduledAndConsumer(
 		return nil, false, false
 	}
 
-	targetNow := clk.Now().Add(15 * time.Second)
+	targetNow := clk.WallNow().Time().Add(15 * time.Second)
 	if !maxLT.IsZero() && targetNow.Before(maxLT.Add(10*time.Second)) {
 		targetNow = maxLT.Add(10 * time.Second)
 	}
-	advanceBy := targetNow.Sub(clk.Now())
+	advanceBy := targetNow.Sub(clk.WallNow().Time())
 
 	var hasDueSched bool
 	var activeInflightBefore int
@@ -777,12 +777,12 @@ func probeScheduledAndConsumer(
 	// Load cold-start in-flight delivery timers before advancing MonoNow so
 	// each recovered delivery gets its full ack_wait from the load.
 	if activeInflightBefore > 0 {
-		if err := n.AdvanceTransitions(ctx, clk.Now()); err != nil {
+		if err := n.AdvanceTransitions(ctx, clk.WallNow().Time()); err != nil {
 			return append(vs, history.Violation{Check: history.CheckNameHistory, Invariant: "EV-2", Message: fmt.Sprintf("cold-start AdvanceTransitions failed: %v", err)}), false, false
 		}
 	}
 	clk.Advance(advanceBy)
-	if err := n.AdvanceTransitions(ctx, clk.Now()); err != nil {
+	if err := n.AdvanceTransitions(ctx, clk.WallNow().Time()); err != nil {
 		return append(vs, history.Violation{Check: history.CheckNameHistory, Invariant: "EV-5", Message: fmt.Sprintf("AdvanceTransitions after clock advance failed: %v", err)}), false, false
 	}
 
@@ -798,7 +798,7 @@ func probeScheduledAndConsumer(
 			if derr != nil {
 				return derr
 			}
-			if visAt <= ids.EpochMicros(clk.Now().UnixMicro()) {
+			if visAt <= clk.WallNow().EpochMicros() {
 				remainingDue = true
 				return errProbeStopScan
 			}
@@ -840,7 +840,7 @@ func probeScheduledAndConsumer(
 
 		// Advance past retry_delay_max (20ms) and verify redelivery with DeliverCount >= 2.
 		clk.Advance(100 * time.Millisecond)
-		if err := n.AdvanceTransitions(ctx, clk.Now()); err != nil {
+		if err := n.AdvanceTransitions(ctx, clk.WallNow().Time()); err != nil {
 			vs = append(vs, history.Violation{Check: history.CheckNameHistory, Invariant: "EV-2", Message: fmt.Sprintf("second AdvanceTransitions for consumer redelivery failed: %v", err)})
 			return vs, promoted, false
 		}

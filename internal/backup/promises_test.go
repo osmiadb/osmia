@@ -531,10 +531,10 @@ func TestCloseWithDifferentRetentionDeferredUntilBootSucceeds(t *testing.T) {
 	closePayload, err := backupfmt.EncodeLogItem(backupfmt.CloseItem{
 		Version:   backupfmt.LogItemVersion,
 		ID:        closeID,
-		WrittenAt: backupfmt.UnixNanos(h.clk.Now().UnixNano()),
+		WrittenAt: backupfmt.UnixNanos(h.clk.WallNow().Time().UnixNano()),
 		Identity:  known.Item.ItemIdentity(),
 		Current:   known.Item.ItemCurrent(),
-		Floor:     backupfmt.Floor{Closed: p, Oldest: p, OldestTime: backupfmt.UnixNanos(h.clk.Now().UnixNano())},
+		Floor:     backupfmt.Floor{Closed: p, Oldest: p, OldestTime: backupfmt.UnixNanos(h.clk.WallNow().Time().UnixNano())},
 		Retention: backupfmt.DurationNanos(2 * time.Hour),
 	})
 	if err != nil {
@@ -726,7 +726,7 @@ func TestBaseCadenceCooldownAndPostCutWALBytes(t *testing.T) {
 		h.clk.Advance(156 * time.Hour)
 		<-clock.NewTimer(clock.Real{}, 156*time.Hour).C()
 		s.pass(t)
-		cutStart := h.clk.Now()
+		cutStart := h.clk.WallNow().Time()
 		s.enqueueBase(tenant)
 		if _, err := s.stepBase(t.Context()); err != nil {
 			t.Fatal(err)
@@ -772,7 +772,7 @@ func TestBaseCadenceCooldownAndPostCutWALBytes(t *testing.T) {
 		// Slow upload where time advances during HoldShardCheckpoint itself:
 		// cut must be read BEFORE the hold (kills B3).
 		s.enqueueBase(tenant)
-		cut2 := h.clk.Now()
+		cut2 := h.clk.WallNow().Time()
 		h.onHold = func(shard ids.ShardID) (HeldCheckpoint, error) {
 			h.onHold = nil
 			h.clk.Advance(10 * time.Hour)
@@ -887,7 +887,7 @@ func TestWALBeforeFirstBaseDiskFullBatchCapAndWatchdog(t *testing.T) {
 	var openCalls atomic.Int32
 	bigData := bytes.Repeat([]byte("M"), int(objstore.MinMultipartPartSize)+1024)
 	cp := &fakeHeldCheckpoint{
-		lsn: 1, leaderTime: h.clk.Now(), files: map[string][]byte{"kv/big": bigData},
+		lsn: 1, leaderTime: h.clk.WallNow().Time(), files: map[string][]byte{"kv/big": bigData},
 		onOpen: func(string) ([]byte, error) {
 			openCalls.Add(1)
 			return bigData, nil
@@ -935,7 +935,7 @@ func TestWALBeforeFirstBaseDiskFullBatchCapAndWatchdog(t *testing.T) {
 	// does not reuse the previous upload).
 	bigData2 := bytes.Repeat([]byte("N"), int(objstore.MinMultipartPartSize)+1024)
 	cp = &fakeHeldCheckpoint{
-		lsn: 2, leaderTime: h.clk.Now(), files: map[string][]byte{"kv/big2": bigData2},
+		lsn: 2, leaderTime: h.clk.WallNow().Time(), files: map[string][]byte{"kv/big2": bigData2},
 	}
 	s.enqueueBase(tenant)
 	for range 10 {

@@ -85,11 +85,11 @@ type TestClock struct {
 // NewTestClock returns a TestClock at t.
 func NewTestClock(t time.Time) *TestClock { return &TestClock{t: t} }
 
-// Now returns the time of the clock.
-func (c *TestClock) Now() time.Time {
+// WallNow returns the wall-clock time of the clock.
+func (c *TestClock) WallNow() clock.Wall {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.t
+	return clock.WallOf(c.t)
 }
 
 // MonoNow returns the monotonic reading of the clock.

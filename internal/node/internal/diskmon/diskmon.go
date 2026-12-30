@@ -128,7 +128,7 @@ type signedBytes struct {
 }
 
 type sample struct {
-	at     time.Time
+	at     clock.Wall
 	margin signedBytes
 }
 
@@ -350,7 +350,7 @@ func (m *Monitor) refresh() error {
 	case err != nil:
 		statErr = fmt.Errorf("read the free space of the data directory %s: %w", m.dir, err)
 	default:
-		now := m.clk.Now()
+		now := m.clk.WallNow()
 		avail = space.Avail
 		stop = m.computeStopBytes()
 		curMargin := marginBytes(avail, stop)
@@ -446,12 +446,23 @@ func (m *Monitor) computeStopBytes() uint64 {
 	return addSat(total, ReservedMarginBytes)
 }
 
-func (m *Monitor) nextLow(avail, stop uint64, curMargin signedBytes, now time.Time) bool {
+func wallElapsed(older, newer clock.Wall) time.Duration {
+	diffMicros := int64(newer.EpochMicros()) - int64(older.EpochMicros())
+	if diffMicros <= 0 {
+		return 0
+	}
+	if diffMicros >= math.MaxInt64/int64(time.Microsecond) {
+		return time.Duration(math.MaxInt64)
+	}
+	return time.Duration(diffMicros) * time.Microsecond
+}
+
+func (m *Monitor) nextLow(avail, stop uint64, curMargin signedBytes, now clock.Wall) bool {
 	if avail <= stop {
 		return true
 	}
 	oldest := m.ring.at(0)
-	dt := now.Sub(oldest.at)
+	dt := wallElapsed(oldest.at, now)
 	if dt < SampleInterval {
 		if !m.wasLow {
 			return false
@@ -484,7 +495,7 @@ func (r *sampleRing) at(i int) sample {
 	return r.buf[(r.head+i)%ForecastSlots]
 }
 
-func (r *sampleRing) update(now time.Time, margin signedBytes) {
+func (r *sampleRing) update(now clock.Wall, margin signedBytes) {
 	// Drop any samples strictly after now after a backward clock jump.
 	for r.len > 0 && r.at(r.len-1).at.After(now) {
 		r.len--
@@ -495,7 +506,7 @@ func (r *sampleRing) update(now time.Time, margin signedBytes) {
 		r.head = (r.head + 1) % ForecastSlots
 		r.len--
 	}
-	if r.len > 0 && now.Sub(r.at(r.len-1).at) < SampleInterval {
+	if r.len > 0 && wallElapsed(r.at(r.len-1).at, now) < SampleInterval {
 		return
 	}
 	s := sample{at: now, margin: margin}

@@ -288,7 +288,7 @@ func TestCreateAdminTokenRotatesIDPrunesUsageAndPreservesOtherTokens(t *testing.
 	}
 	oldAdminID := findTokenIDByName(t, n, "admin")
 	otherID := findTokenIDByName(t, n, "other")
-	usedAt := clk.Now().UTC().Truncate(time.Microsecond)
+	usedAt := clk.WallNow().Time().UTC().Truncate(time.Microsecond)
 	if err := n.notifyMetaCatalog(n.meta); err != nil {
 		t.Fatal(err)
 	}
@@ -935,7 +935,7 @@ func TestFinishAdminTokenRotationWrapsPostCommitErrors(t *testing.T) {
 			}
 			digest := authz.NewTokenDigest(sha256.Sum256([]byte(raw)))
 			pause.armed.Store(true)
-			lsn, err := n.commitAdminToken(t.Context(), digest, clk.Now(), adminForceRotate, nil)
+			lsn, err := n.commitAdminToken(t.Context(), digest, clk.WallNow(), adminForceRotate, nil)
 			if err != nil {
 				_ = closeAll(false)
 				t.Fatalf("commitAdminToken: %v", err)

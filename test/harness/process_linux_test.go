@@ -98,7 +98,7 @@ func TestChildProcessEndsWithTheTestBinary(t *testing.T) {
 
 	// The child process runs outside the test, so the limit of the read is
 	// real time.
-	if err := stdout.SetReadDeadline(clock.Real{}.Now().Add(leftoverLimit)); err != nil {
+	if err := stdout.SetReadDeadline(clock.Real{}.WallNow().Time().Add(leftoverLimit)); err != nil {
 		t.Fatal(err)
 	}
 	_, err = io.Copy(io.Discard, stdout)

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/gen/defs/authfailures"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -35,7 +36,7 @@ func newIssuerKeysUnavailable() *AuthFailureError {
 // misses share the same comparison path. On failure it returns
 // *AuthFailureError with a non-zero authfailures.Item and never echoes
 // credential bytes.
-func AuthenticateBearer(ctx context.Context, secret fencetoken.BearerSecret, now time.Time, snap authz.Snapshot, keys IssuerKeySource) (authz.Principal, *AuthFailureError) {
+func AuthenticateBearer(ctx context.Context, secret fencetoken.BearerSecret, now clock.Wall, snap authz.Snapshot, keys IssuerKeySource) (authz.Principal, *AuthFailureError) {
 	// Stage 1: token_missing.
 	raw := secret.Raw()
 	if raw == "" {
@@ -53,7 +54,7 @@ func AuthenticateBearer(ctx context.Context, secret fencetoken.BearerSecret, now
 	return authenticateJWT(ctx, jwt, now, snap, keys)
 }
 
-func authenticateStaticToken(digest fencetoken.StaticDigest, now time.Time, snap authz.Snapshot) (authz.Principal, *AuthFailureError) {
+func authenticateStaticToken(digest fencetoken.StaticDigest, now clock.Wall, snap authz.Snapshot) (authz.Principal, *AuthFailureError) {
 	sum := digest.Sum()
 	var (
 		entry authz.TokenEntry
@@ -72,7 +73,7 @@ func authenticateStaticToken(digest fencetoken.StaticDigest, now time.Time, snap
 		return authz.Principal{}, newAuthFailure(authfailures.TokenUnknown)
 	}
 	// Stage 4: token_expired.
-	if exp, hasExp := entry.ExpiresAt.Get(); hasExp && !now.Before(exp) {
+	if exp, hasExp := entry.ExpiresAt.Get(); hasExp && !now.Before(clock.WallOf(exp)) {
 		return authz.Principal{}, newAuthFailure(authfailures.TokenExpired)
 	}
 	// Stage 15 (static token): role_unknown.
@@ -95,7 +96,7 @@ func authenticateStaticToken(digest fencetoken.StaticDigest, now time.Time, snap
 	return p, nil
 }
 
-func authenticateJWT(ctx context.Context, jwt jose.UnverifiedJWT, now time.Time, snap authz.Snapshot, keys IssuerKeySource) (authz.Principal, *AuthFailureError) {
+func authenticateJWT(ctx context.Context, jwt jose.UnverifiedJWT, now clock.Wall, snap authz.Snapshot, keys IssuerKeySource) (authz.Principal, *AuthFailureError) {
 	// Stage 5: issuer_unknown.
 	if snap == nil {
 		return authz.Principal{}, newAuthFailure(authfailures.IssuerUnknown)
@@ -223,12 +224,12 @@ func authenticateJWT(ctx context.Context, jwt jose.UnverifiedJWT, now time.Time,
 	}
 
 	// Stage 13: jwt_expired (0s skew).
-	if !now.Before(exp) {
+	if !now.Before(clock.WallOf(exp)) {
 		return authz.Principal{}, newAuthFailure(authfailures.JwtExpired)
 	}
 
 	// Stage 14: jwt_not_yet_valid (60s skew; exact nbf - 60s passes).
-	if nbf, hasNbf := nbfOpt.Get(); hasNbf && now.Before(nbf.Add(-jwtNotYetValidSkew)) {
+	if nbf, hasNbf := nbfOpt.Get(); hasNbf && now.Before(clock.WallOf(nbf.Add(-jwtNotYetValidSkew))) {
 		return authz.Principal{}, newAuthFailure(authfailures.JwtNotYetValid)
 	}
 

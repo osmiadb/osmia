@@ -48,7 +48,7 @@ func stagePausedBacklog(t *testing.T) *pausedBacklogEnv {
 	t.Helper()
 	useSmallThresholds(t)
 	clk := clock.NewVirtual(clock.Real{})
-	start := clk.Freeze().Now
+	start := clk.Freeze().Now.Time()
 	ex := backgroundtest.New(t, clk)
 	pool := kv.NewPool(kv.PoolOptions{
 		MemoryBudget: 128 << 20,
@@ -88,7 +88,7 @@ func stagePausedBacklog(t *testing.T) *pausedBacklogEnv {
 	brokenCh := make(chan error, 1)
 	tl := kv.LiveTimeline{
 		ID:  kv.TimelineID{1},
-		Now: func() time.Duration { return max(0, clk.Now().Sub(start)) },
+		Now: func() time.Duration { return max(0, clk.WallNow().Time().Sub(start)) },
 	}
 	s, err := kv.Open(fsys, "s", kv.Options{
 		Clock:        clk,

@@ -186,7 +186,7 @@ func (c *writeCostFS) paceDisk(n int) {
 	if d <= 0 {
 		return
 	}
-	now := c.clk.Now()
+	now := c.clk.WallNow().Time()
 	c.diskMu.Lock()
 	start := now
 	if c.nextFree.After(start) {

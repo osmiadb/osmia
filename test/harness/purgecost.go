@@ -144,7 +144,7 @@ var measuredTenant = purgeKept(measuredKept)
 // mode, such a step waits on the monotonic clock, which moves.
 type stoppedClock struct{ now time.Time }
 
-func (c stoppedClock) Now() time.Time                     { return c.now }
+func (c stoppedClock) WallNow() clock.Wall                { return clock.WallOf(c.now) }
 func (c stoppedClock) MonoNow() clock.Mono                { return clock.MonoFromElapsed(0) }
 func (c stoppedClock) NewTimer(time.Duration) clock.Timer { return stoppedTimer{} }
 
@@ -437,7 +437,7 @@ func (m *purgeCostRun) time(n int, query func(i int) (string, []types.Value, int
 	if err != nil {
 		return 0, err
 	}
-	start := clock.Real{}.Now()
+	start := clock.Real{}.MonoNow()
 	for i := range n {
 		sql, params, want := query(i)
 		var rows countRows
@@ -448,5 +448,5 @@ func (m *purgeCostRun) time(n int, query func(i int) (string, []types.Value, int
 			return 0, fmt.Errorf("%s in the tenant %s returned %d rows, want %d", sql, measuredTenant, rows.n, want)
 		}
 	}
-	return clock.Real{}.Now().Sub(start) / time.Duration(n), nil
+	return clock.Real{}.MonoNow().Sub(start) / time.Duration(n), nil
 }

@@ -286,7 +286,7 @@ func TestSystemJobsDMLPrivilegesAndControlFallback(t *testing.T) {
 		"aud":       "osmia",
 		"sub":       "u1",
 		"tenant_id": "org-1",
-		"exp":       (clock.Real{}).Now().Add(time.Hour).Unix(),
+		"exp":       (clock.Real{}).WallNow().Time().Add(time.Hour).Unix(),
 	})
 	boundSel := newBearerClient(t, e.s, boundJWT)
 

@@ -66,11 +66,11 @@ func TestFrozenVirtualRunsCompactionAndCheckpoint(t *testing.T) {
 		}
 
 		// Keep vc frozen while real/synctest monotonic time passes checkpointTime.
-		frozenAt := vc.Now()
+		frozenAt := vc.WallNow().Time()
 		<-clock.NewElapsedTimer(checkpointTime + time.Minute).C()
 		ex.RunUntilQuiet()
-		if !vc.Now().Equal(frozenAt) {
-			t.Fatalf("virtual clock moved while frozen: got %v, want %v", vc.Now(), frozenAt)
+		if !vc.WallNow().Time().Equal(frozenAt) {
+			t.Fatalf("virtual clock moved while frozen: got %v, want %v", vc.WallNow().Time(), frozenAt)
 		}
 		cp, err := n.global.machine.CheckpointLSN()
 		if err != nil {

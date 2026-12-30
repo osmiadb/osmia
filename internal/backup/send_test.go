@@ -21,7 +21,7 @@ import (
 func advanceCloseCut(h *fakeHost) CloseCutFunc {
 	return func(context.Context) (cut ids.Stamp, date ids.EpochMicros, err error) {
 		h.clk.Advance(time.Millisecond)
-		now := h.clk.Now().UTC()
+		now := h.clk.WallNow().Time().UTC()
 		return ids.StampOf(now), ids.EpochMicrosOf(now), nil
 	}
 }
@@ -58,7 +58,7 @@ func TestTheLastSendAfterClose(t *testing.T) {
 				if !ok || !last.Commit.Restorable {
 					t.Fatalf("expected restorable commit before injecting old pass, got ok=%t restorable=%t", ok, last.Commit.Restorable)
 				}
-				oldCut := l.host.clk.Now()
+				oldCut := l.host.clk.WallNow().Time()
 				l.host.clk.Advance(time.Millisecond)
 				l.host.put(t, tenant, "x", "last")
 				l.Shipper.pass = &walPass{
@@ -222,7 +222,7 @@ func TestTheLastSendAfterClose(t *testing.T) {
 				}
 			}
 			if tc.wantSent {
-				got, err := restoredAt(t, mem, host.clk.Now())
+				got, err := restoredAt(t, mem, host.clk.WallNow().Time())
 				if err != nil {
 					t.Fatalf("restoredAt: %v", err)
 				}
@@ -232,7 +232,7 @@ func TestTheLastSendAfterClose(t *testing.T) {
 				if host.markedShipped[tenant] != host.heldLSN[tenant] {
 					t.Errorf("markedShipped[tenant] = %d, want %d", host.markedShipped[tenant], host.heldLSN[tenant])
 				}
-			} else if got, err := restoredAt(t, mem, host.clk.Now()); err == nil && got["x"] == tc.wantVal {
+			} else if got, err := restoredAt(t, mem, host.clk.WallNow().Time()); err == nil && got["x"] == tc.wantVal {
 				t.Errorf("restored x = %q even though send was expected to fail", got["x"])
 			}
 		})
@@ -272,7 +272,7 @@ func TestTheLastSendClosesAGap(t *testing.T) {
 			if got := countEvent(l.logs.String(), "backup_behind_at_stop"); got != 0 {
 				t.Fatalf("backup_behind_at_stop logged %d times, want 0:\n%s", got, l.logs)
 			}
-			got, err := restoredAt(t, mem, host.clk.Now())
+			got, err := restoredAt(t, mem, host.clk.WallNow().Time())
 			if err != nil {
 				t.Fatalf("restoredAt: %v", err)
 			}
@@ -480,7 +480,7 @@ func TestTheLastSendUploadsABaseAboveAGapAfterAWaitingBase(t *testing.T) {
 	if got := countEvent(l.logs.String(), "backup_behind_at_stop"); got != 0 {
 		t.Errorf("backup_behind_at_stop was logged %d times, want 0:\n%s", got, l.logs)
 	}
-	got, err := restoredAt(t, mem, host.clk.Now())
+	got, err := restoredAt(t, mem, host.clk.WallNow().Time())
 	if err != nil || got["x"] != "last" {
 		t.Errorf("restored %v, %v, want x = last", got, err)
 	}
@@ -502,10 +502,10 @@ func TestTheLastSendFindsANewerHistory(t *testing.T) {
 			l := startLife(t, mem, host)
 			host.put(t, tenant, "x", "1")
 			l.pass(t)
-			cut, st, fl := cutAtHead(t, mem, host.clk.Now())
+			cut, st, fl := cutAtHead(t, mem, host.clk.WallNow().Time())
 			_, dest := currentDest(t, mem)
 			newDH := makeDH(t, host.history.DatabaseID(), 2, 0x22)
-			plantHistory(t, mem, dest, 2, newDH, opt.Some(cut), truncatedHost(t, host, newDH, host.clk.Now()), 1, host.clk.Now(), 0x22, true, opt.Some(st), fl)
+			plantHistory(t, mem, dest, 2, newDH, opt.Some(cut), truncatedHost(t, host, newDH, host.clk.WallNow().Time()), 1, host.clk.WallNow().Time(), 0x22, true, opt.Some(st), fl)
 			if tc.unbooted {
 				l = newLife(t, mem, host)
 			}
@@ -572,7 +572,7 @@ func TestHaltedDestinationMissingFromCloseWritesNothingAfterward(t *testing.T) {
 			}
 			l.base = &baseUploadState{
 				shard:            tenant,
-				cut:              baseCut{wall: host.clk.Now().UTC(), mono: host.clk.MonoNow()},
+				cut:              baseCut{wall: host.clk.WallNow().Time().UTC(), mono: host.clk.MonoNow()},
 				held:             held,
 				lastProgressMono: host.clk.MonoNow(),
 			}
@@ -621,7 +621,7 @@ func TestHaltedDestinationMissingFromCloseWritesNothingAfterward(t *testing.T) {
 	// stepHalted), then advance past look, WAL, keepalive, and GC intervals and
 	// run Step, Close, and SendRest.
 	l.Shipper.pass = &walPass{
-		cut:             ids.StampOf(host.clk.Now().UTC()),
+		cut:             ids.StampOf(host.clk.WallNow().Time().UTC()),
 		shards:          host.ShardIDs(),
 		ends:            maps.Clone(l.ends),
 		bytes:           maps.Clone(l.bytes),

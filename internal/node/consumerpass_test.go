@@ -137,8 +137,8 @@ func (c *hookClock) afterRead(f func()) { c.after.Store(&f) }
 // armed reports whether the hook of afterRead did not run yet.
 func (c *hookClock) armed() bool { return c.after.Load() != nil }
 
-func (c *hookClock) Now() time.Time {
-	now := c.Clock.Now()
+func (c *hookClock) WallNow() clock.Wall {
+	now := c.Clock.WallNow()
 	if f := c.after.Load(); f != nil && calledFrom("(*Adjudicator).ConsumerState") && c.after.CompareAndSwap(f, nil) {
 		(*f)()
 	}

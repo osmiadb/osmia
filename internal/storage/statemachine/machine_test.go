@@ -345,11 +345,11 @@ func TestApplyRefusesAStampEqualToTheLastOne(t *testing.T) {
 
 func TestApplyForwardsTableDeleteRangeElapsed(t *testing.T) {
 	vc := clock.NewVirtual(clock.Real{})
-	start := vc.Freeze().Now
+	start := vc.Freeze().Now.Time()
 	ex := backgroundtest.New(t, vc)
 	tl := kv.LiveTimeline{
 		ID:  kv.TimelineID{1},
-		Now: func() time.Duration { return 15*time.Hour + max(0, vc.Now().Sub(start)) },
+		Now: func() time.Duration { return 15*time.Hour + max(0, vc.WallNow().Time().Sub(start)) },
 	}
 	m, err := statemachine.Open(vfs.NewMem(), "state", statemachine.Options{
 		Tables: kv.Options{Clock: vc, Timeline: tl, Executor: ex},

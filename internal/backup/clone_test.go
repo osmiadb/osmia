@@ -998,7 +998,7 @@ func makeOfflineSourceDir(t *testing.T, fsys vfs.FS, dir string, dbID ids.Databa
 				logentry.TablePut{Key: []byte("user_key"), Value: []byte("val_" + string(sid))},
 			}
 		}
-		enc := encodeTestEntry(t, logentry.Entry{LSN: 1, LeaderTime: ids.StampOf(clk.Now()), Mutations: muts})
+		enc := encodeTestEntry(t, logentry.Entry{LSN: 1, LeaderTime: ids.StampOf(clk.WallNow().Time()), Mutations: muts})
 		if err := m.Apply(1, enc); err != nil {
 			t.Fatal(err)
 		}
@@ -1111,7 +1111,7 @@ func makeOfflineSourceDirWithShards(t *testing.T, fsys vfs.FS, dir string, dbID 
 				logentry.TablePut{Key: []byte("k_" + string(sid)), Value: []byte("v_" + string(sid))},
 			}
 		}
-		enc := encodeTestEntry(t, logentry.Entry{LSN: 1, LeaderTime: ids.StampOf(clk.Now()), Mutations: muts})
+		enc := encodeTestEntry(t, logentry.Entry{LSN: 1, LeaderTime: ids.StampOf(clk.WallNow().Time()), Mutations: muts})
 		if err := m.Apply(1, enc); err != nil {
 			t.Fatal(err)
 		}
@@ -1303,7 +1303,7 @@ func TestCloneLocalConsistencyChecksWALReplayTornTailAnd65Shards(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		enc := encodeTestEntry(t, logentry.Entry{LSN: 1, LeaderTime: ids.StampOf(clk.Now()), Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte("k"), Value: []byte("v")}}})
+		enc := encodeTestEntry(t, logentry.Entry{LSN: 1, LeaderTime: ids.StampOf(clk.WallNow().Time()), Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte("k"), Value: []byte("v")}}})
 		if err := errors.Join(m.Apply(1, enc), m.Checkpoint(), m.Close(), ex.Close()); err != nil {
 			t.Fatal(err)
 		}
@@ -1342,7 +1342,7 @@ func TestCloneLocalConsistencyChecksWALReplayTornTailAnd65Shards(t *testing.T) {
 		}
 		enc := encodeTestEntry(t, logentry.Entry{
 			LSN:        2,
-			LeaderTime: ids.StampOf(clk.Now().Add(time.Second)),
+			LeaderTime: ids.StampOf(clk.WallNow().Time().Add(time.Second)),
 			Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte("ahead"), Value: []byte("v")}},
 		})
 		if err := m.Apply(2, enc); err != nil {
@@ -1396,7 +1396,7 @@ func TestCloneLocalConsistencyChecksWALReplayTornTailAnd65Shards(t *testing.T) {
 			}
 			makeOfflineSourceDir(t, mem, "/src", srcDB, clk)
 			// Append post-checkpoint WAL entries LSN 2 and LSN 3 for shard_1.
-			t2 := clk.Now().UTC().Truncate(time.Microsecond).Add(5 * time.Second)
+			t2 := clk.WallNow().Time().UTC().Truncate(time.Microsecond).Add(5 * time.Second)
 			t3 := t2.Add(7 * time.Second)
 			ex := background.New(background.Options{Clock: clk, Stepped: true})
 			cl, err := commitlog.Open(mem, "/src/wal", commitlog.Options{Clock: clk, Executor: ex, Gate: gate.New(gate.Config{})})
@@ -1512,8 +1512,8 @@ func TestCloneLocalConsistencyChecksWALReplayTornTailAnd65Shards(t *testing.T) {
 			if err != nil || !ctrl.BackgroundPaused {
 				t.Fatalf("control_state = (%+v, %v), want BackgroundPaused=true", ctrl, err)
 			}
-			if pausedAt, ok := ctrl.BackgroundPausedAtMicros.Get(); !ok || pausedAt != ids.EpochMicrosOf(clk.Now()) {
-				t.Fatalf("control_state.BackgroundPausedAtMicros = %v, want Some(%v)", ctrl.BackgroundPausedAtMicros, ids.EpochMicrosOf(clk.Now()))
+			if pausedAt, ok := ctrl.BackgroundPausedAtMicros.Get(); !ok || pausedAt != ids.EpochMicrosOf(clk.WallNow().Time()) {
+				t.Fatalf("control_state.BackgroundPausedAtMicros = %v, want Some(%v)", ctrl.BackgroundPausedAtMicros, ids.EpochMicrosOf(clk.WallNow().Time()))
 			}
 
 			sm1, err := statemachine.Open(mem, "/dst/shards/shard_1", statemachine.Options{
@@ -1744,24 +1744,24 @@ func captureValidCloneStream(t *testing.T, clk clock.Clock, metaTail ...logentry
 			}
 		}
 		walk(sdir)
-		held[sid] = &fakeCloneHeld{lsn: 1, lt: clk.Now(), catVer: 0, files: files}
+		held[sid] = &fakeCloneHeld{lsn: 1, lt: clk.WallNow().Time(), catVer: 0, files: files}
 	}
 	host := newFakeCloneHost()
 	host.shards = shards
 	host.held = held
 	walEntry := encodeTestEntry(t, logentry.Entry{
 		LSN:        2,
-		LeaderTime: ids.StampOf(clk.Now().Add(time.Second)),
+		LeaderTime: ids.StampOf(clk.WallNow().Time().Add(time.Second)),
 		Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte("tail_k"), Value: []byte("tail_v")}},
 	})
 	host.wal["shard_1"] = []fakeWALEntry{{lsn: 2, data: walEntry}}
 	host.committed["shard_1"] = 2
 	if len(metaTail) > 0 {
-		enc := encodeTestEntry(t, logentry.Entry{LSN: 2, LeaderTime: ids.StampOf(clk.Now().Add(time.Second)), Mutations: metaTail})
+		enc := encodeTestEntry(t, logentry.Entry{LSN: 2, LeaderTime: ids.StampOf(clk.WallNow().Time().Add(time.Second)), Mutations: metaTail})
 		host.wal[shardmap.MetaID] = []fakeWALEntry{{lsn: 2, data: enc}}
 		host.committed[shardmap.MetaID] = 2
 	}
-	host.cutTime = clk.Now().Add(2 * time.Second)
+	host.cutTime = clk.WallNow().Time().Add(2 * time.Second)
 	var out []*osmiav1.CloneResponse
 	if err := NewCloner(host).StreamClone(t.Context(), func(resp *osmiav1.CloneResponse) error {
 		out = append(out, resp)
@@ -1807,7 +1807,7 @@ func TestCloneRemoteIntegrityMutationsAndDurabilityFaults(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			enc := encodeTestEntry(t, logentry.Entry{LSN: 2, LeaderTime: ids.StampOf(clk.Now().Add(time.Second)), Mutations: []logentry.Mutation{tc.mut}})
+			enc := encodeTestEntry(t, logentry.Entry{LSN: 2, LeaderTime: ids.StampOf(clk.WallNow().Time().Add(time.Second)), Mutations: []logentry.Mutation{tc.mut}})
 			if err := m.Apply(2, enc); err != nil {
 				t.Fatal(err)
 			}

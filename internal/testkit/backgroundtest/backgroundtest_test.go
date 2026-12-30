@@ -85,7 +85,7 @@ func TestNewFailsTheTestThatLeavesATask(t *testing.T) {
 // and keeps the times at which it ran.
 func ticker(v *clock.Virtual, start time.Time, period time.Duration, at *[]time.Duration) background.Step {
 	return func(context.Context) (background.Next, error) {
-		now := v.Now()
+		now := v.WallNow().Time()
 		*at = append(*at, now.Sub(start))
 		return background.Next{After: period}, nil
 	}
@@ -97,7 +97,7 @@ func TestRunForMovesTheClockThroughTheDeadlines(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				withFree(t, on, func() {
 					v := clock.NewVirtual(clock.Real{})
-					start := v.Freeze().Now
+					start := v.Freeze().Now.Time()
 					ex := New(t, v)
 					var at []time.Duration
 					task := ex.Register("ticker", background.Maintenance, ticker(v, start, 10*time.Second, &at), func(err error) {
@@ -112,7 +112,7 @@ func TestRunForMovesTheClockThroughTheDeadlines(t *testing.T) {
 					if !slices.Equal(at, want) {
 						t.Errorf("the task ran at %v, want %v", at, want)
 					}
-					if got := v.Now().Sub(start); got != 35*time.Second {
+					if got := v.WallNow().Time().Sub(start); got != 35*time.Second {
 						t.Errorf("the clock moved by %s, want 35s", got)
 					}
 					ran = RunFor(t, ex, v, 5*time.Second)
@@ -126,7 +126,7 @@ func TestRunForMovesTheClockThroughTheDeadlines(t *testing.T) {
 					if len(ran) != 0 {
 						t.Errorf("RunFor with no task = %v, want no step", ran)
 					}
-					if got := v.Now().Sub(start); got != time.Hour+40*time.Second {
+					if got := v.WallNow().Time().Sub(start); got != time.Hour+40*time.Second {
 						t.Errorf("the clock moved by %s, want 1h0m40s", got)
 					}
 				})
@@ -146,11 +146,11 @@ func TestRunForMovesTheClockThroughTheDurations(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				withFree(t, on, func() {
 					v := clock.NewVirtual(clock.Real{})
-					start := v.Freeze().Now
+					start := v.Freeze().Now.Time()
 					ex := New(t, v)
 					var at []time.Duration
 					task := ex.Register("paced", background.Maintenance, func(context.Context) (background.Next, error) {
-						at = append(at, v.Now().Sub(start))
+						at = append(at, v.WallNow().Time().Sub(start))
 						return background.Next{After: 10 * time.Second}, nil
 					}, func(err error) {
 						t.Errorf("the step failed: %v", err)

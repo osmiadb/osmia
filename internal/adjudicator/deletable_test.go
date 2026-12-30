@@ -67,7 +67,7 @@ func TestAdjudicatorAgeUsesDeletableUpToOnceAndSizeIgnoresIt(t *testing.T) {
 
 		// Advance both W and D to event "b"'s max_age without deletable exceeding clk.
 		expB := emitB.CommitTime.Add(time.Hour)
-		clk.add(expB.Sub(clk.Now()))
+		clk.add(expB.Sub(clk.WallNow().Time()))
 		deletable = ids.EpochMicrosOf(expB)
 		ans = e.mustCommit(t, commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: maxAge})
 		if ans.LSN == 0 {
@@ -247,9 +247,9 @@ type recordingStreamClock struct {
 	events *[]string
 }
 
-func (c *recordingStreamClock) Now() time.Time {
+func (c *recordingStreamClock) WallNow() clock.Wall {
 	*c.events = append(*c.events, "clock")
-	return c.inner.Now()
+	return c.inner.WallNow()
 }
 
 func (c *recordingStreamClock) MonoNow() clock.Mono { return c.inner.MonoNow() }

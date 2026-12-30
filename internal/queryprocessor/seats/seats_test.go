@@ -213,7 +213,7 @@ func TestCancelTogetherWithTheGrant(t *testing.T) {
 			w1.ch <- struct{}{}
 			p.mu.Unlock()
 
-			start := clk.Now()
+			start := clk.MonoNow()
 			if _, err := clk.Advance(7 * time.Millisecond); err != nil {
 				t.Fatal(err)
 			}
@@ -265,7 +265,7 @@ func TestCancelTogetherWithTheGrant(t *testing.T) {
 
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
-			_, err := p.waitForGrant(ctx, w1, clk.Now(), ctx.Err)
+			_, err := p.waitForGrant(ctx, w1, clk.MonoNow(), ctx.Err)
 			if !errors.Is(err, context.Canceled) {
 				t.Fatalf("waitForGrant err = %v, want context.Canceled", err)
 			}

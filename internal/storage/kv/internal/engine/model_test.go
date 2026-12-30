@@ -63,7 +63,7 @@ func openStore(f base.Fixed) kvtest.Factory {
 	c := engine.NewTestClock()
 	tl := engine.LiveTimeline{
 		ID:  base.TimelineID{1},
-		Now: func() time.Duration { return max(0, c.Now().Sub(engine.Start)) },
+		Now: func() time.Duration { return max(0, c.WallNow().Time().Sub(engine.Start)) },
 	}
 	return func(fsys vfs.FS, dir string, o kv.Options) (kv.Store, error) {
 		e, err := engine.Open(engine.Options{

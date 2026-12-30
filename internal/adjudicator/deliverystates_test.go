@@ -408,13 +408,13 @@ func TestTheKeyOfTheEarliestWaitingEventFollowsTheWaitingEvents(t *testing.T) {
 	if err := e.settle(t, c, redelivered[0], commitrequest.SettleNak, 5*time.Second, true); err != nil {
 		t.Fatal(err)
 	}
-	outAt := e.clk.Now().Add(5 * time.Second).UnixMicro()
+	outAt := e.clk.WallNow().Time().Add(5 * time.Second).UnixMicro()
 	e.mustCommit(t, seekOf(c, "c", commitrequest.SeekLatest, 0, 0))
 	st = e.checkConsumer(t, c)
 	if ts := st.tenants[part("c")]; st.waits[part("c")] != outAt || ts.stats.OutOfStream.RetryWaitingCount != 1 || ts.stats.InStream.InProcess() != 0 {
 		t.Fatalf("after the SEEK the key of c is at %d and the counts %+v, want the event out of the Stream at %d", st.waits[part("c")], ts.stats, outAt)
 	}
-	e.clk.set(e.clk.Now().Add(5 * time.Second))
+	e.clk.set(e.clk.WallNow().Time().Add(5 * time.Second))
 	if got := e.deliver(t, c, 10); len(got) != 1 || got[0].EventID != out[0].EventID {
 		t.Fatalf("after the SEEK the deliveries are %+v, want the event out of the Stream", got)
 	}

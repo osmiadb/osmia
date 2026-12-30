@@ -9,8 +9,8 @@ import (
 	"encoding/hex"
 	"testing"
 	"testing/synctest"
-	"time"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -25,7 +25,7 @@ type recordingCatalogObserver struct {
 	onApplied func(snap authz.Snapshot, ver ids.CatalogVersion)
 }
 
-func (o recordingCatalogObserver) OnCatalogApplied(snap authz.Snapshot, ver ids.CatalogVersion, _ time.Time) {
+func (o recordingCatalogObserver) OnCatalogApplied(snap authz.Snapshot, ver ids.CatalogVersion, _ clock.Wall) {
 	if o.onApplied != nil {
 		o.onApplied(snap, ver)
 	}

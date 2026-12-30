@@ -524,7 +524,7 @@ func TestApplyPreStartFixupTwoPassDMLAndLeases(t *testing.T) {
 				r := rec
 				r.ProcessedRows = rows
 				r.StopSeq++
-				r.Status = jobfmt.StatusKilled{FinishedAt: ids.EpochMicrosOf(farFuture.Now())}
+				r.Status = jobfmt.StatusKilled{FinishedAt: ids.EpochMicrosOf(farFuture.WallNow().Time())}
 				b, eerr := jobfmt.EncodeJobRecord(r)
 				if eerr != nil {
 					t.Fatal(eerr)

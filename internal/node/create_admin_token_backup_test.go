@@ -259,7 +259,7 @@ func TestCreateAdminTokenPreservesUnsentBackupWAL(t *testing.T) {
 		if _, err := clk.Advance(time.Second); err != nil {
 			t.Fatal(err)
 		}
-		unsentTime := clk.Now().UTC()
+		unsentTime := clk.WallNow().Time().UTC()
 		if _, err := clk.Advance(time.Second); err != nil {
 			t.Fatal(err)
 		}
@@ -279,7 +279,7 @@ func TestCreateAdminTokenPreservesUnsentBackupWAL(t *testing.T) {
 		if bytes.Equal(newToken, oldToken) {
 			t.Fatal("CreateAdminToken kept the old admin token")
 		}
-		afterCreate := clk.Now().UTC()
+		afterCreate := clk.WallNow().Time().UTC()
 		if _, err := clk.Advance(time.Second); err != nil {
 			t.Fatal(err)
 		}
@@ -365,7 +365,7 @@ func TestCreateAdminTokenAfterCleanBackupStopShipsRotationEntries(t *testing.T) 
 		if err != nil {
 			t.Fatal(err)
 		}
-		afterCreate := clk.Now().UTC()
+		afterCreate := clk.WallNow().Time().UTC()
 		if _, err := clk.Advance(time.Second); err != nil {
 			t.Fatal(err)
 		}
@@ -507,7 +507,7 @@ func TestCreateAdminTokenWithoutBackupReclaimsClosedSegments(t *testing.T) {
 							History:  backupfmt.HistoryRef{Index: 1, ID: histID},
 							Seq:      1,
 							CommitID: cid,
-							ToTime:   backupfmt.UnixNanos(clk.Now().UTC().UnixNano()),
+							ToTime:   backupfmt.UnixNanos(clk.WallNow().Time().UTC().UnixNano()),
 						},
 					})
 					return nil

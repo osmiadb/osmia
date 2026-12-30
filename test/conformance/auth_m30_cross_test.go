@@ -97,7 +97,7 @@ func TestAuthM30CrossOfflineAndOnlineCloneWipesIssuers(t *testing.T) {
 		"iss": "https://src-prod.example",
 		"aud": "osmia",
 		"sub": "src-user",
-		"exp": (clock.Real{}).Now().Add(time.Hour).Unix(),
+		"exp": (clock.Real{}).WallNow().Time().Add(time.Hour).Unix(),
 	})
 	if rows := newBearerClient(t, src, srcJWT).queryNotRecorded(t, "", "SELECT body FROM items WHERE id = 1"); len(rows) != 1 {
 		t.Fatalf("source JWT query returned %d rows, want 1", len(rows))
@@ -181,7 +181,7 @@ roles = ["r_keep"]
 				"iss": "https://clone-env.example",
 				"aud": "osmia-clone",
 				"sub": "clone-user",
-				"exp": (clock.Real{}).Now().Add(time.Hour).Unix(),
+				"exp": (clock.Real{}).WallNow().Time().Add(time.Hour).Unix(),
 			})
 			rows := newBearerClient(t, clSrv, cloneJWT).queryNotRecorded(t, "", "SELECT body FROM items WHERE id = 1")
 			if len(rows) != 1 || rows[0].GetValues()[0].GetStringValue() != "kept" {
@@ -427,7 +427,7 @@ func TestAuthM30CrossPauseResumeBackgroundScopeAndAudit(t *testing.T) {
 	awaitIssuerStat(t, s.p, admin, "iss_bound", false, true)
 	awaitIssuerStat(t, s.p, admin, "iss_unscoped", false, true)
 
-	now := (clock.Real{}).Now()
+	now := (clock.Real{}).WallNow().Time()
 	boundJWT := mustSignJWT(t, key, "ES256", "m30bg-1", map[string]any{
 		"iss": "https://bound-bg.example",
 		"aud": "osmia",
@@ -537,7 +537,7 @@ func TestAuthM30CrossCloneRPCTenantBoundAndUnscoped(t *testing.T) {
 	awaitIssuerStat(t, s.p, admin, "iss_bound", false, true)
 	awaitIssuerStat(t, s.p, admin, "iss_unscoped", false, true)
 
-	now := (clock.Real{}).Now()
+	now := (clock.Real{}).WallNow().Time()
 	boundJWT := mustSignJWT(t, key, "ES256", "m30cr-1", map[string]any{
 		"iss": "https://bound-clone.example",
 		"aud": "osmia",

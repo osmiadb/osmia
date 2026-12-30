@@ -73,7 +73,7 @@ func TestAllTaggedRPCsPropagateTagAndTraceID(t *testing.T) {
 		Clock:         clk,
 		SkipBootstrap: true,
 		PendingAudits: queryprocessor.NewPendingAudits(),
-		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.WallNow().Time()) },
 	})
 	if err != nil {
 		t.Fatalf("queryprocessor.Start: %v", err)

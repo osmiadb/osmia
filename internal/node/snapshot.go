@@ -272,7 +272,7 @@ func (a shardApplier) install(snap journal.Snapshot, passed func(logentry.LSN)) 
 		a.n.tableTTL.WakeShard(sh.id, true)
 	}
 	if sh.id == shardmap.MetaID && metaVer > 0 {
-		a.n.notifyAuthObservers(metaSnap, metaVer, a.n.o.Clock.Now())
+		a.n.notifyAuthObservers(metaSnap, metaVer, a.n.o.Clock.WallNow())
 	}
 	return nil
 }

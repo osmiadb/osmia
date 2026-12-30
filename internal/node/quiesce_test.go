@@ -62,7 +62,7 @@ func TestQuiesceFlagPersistsBeforeWorkersAndMetricTracksPauseState(t *testing.T)
 		}
 
 		mustSQL(t, n, "CREATE SCHEDULE tick SET cron = '* * * * *'", "CREATE STREAM s (n INT64)")
-		next := v.Now().Truncate(time.Minute).Add(time.Minute)
+		next := v.WallNow().Time().Truncate(time.Minute).Add(time.Minute)
 		advanceTo(t, n, v, next.Add(2*time.Minute))
 		if ticks := mustTicks(t, n.leader, "tick"); len(ticks) != 0 {
 			t.Fatalf("schedule fired while quiesced: %+v", ticks)
@@ -73,7 +73,7 @@ func TestQuiesceFlagPersistsBeforeWorkersAndMetricTracksPauseState(t *testing.T)
 
 		// Drop still syncs and retires while background_paused is true.
 		mustSQL(t, n, "DROP STREAM s")
-		if err := n.AdvanceTransitions(t.Context(), v.Now()); err != nil {
+		if err := n.AdvanceTransitions(t.Context(), v.WallNow().Time()); err != nil {
 			t.Fatal(err)
 		}
 		gv2, err := n.global.machine.Views().View()
@@ -93,13 +93,13 @@ func TestQuiesceFlagPersistsBeforeWorkersAndMetricTracksPauseState(t *testing.T)
 		if got := scrapeMetricLine(t, reg, "osmia_background_paused"); got != "osmia_background_paused 0" {
 			t.Fatalf("metric after RESUME = %q, want osmia_background_paused 0", got)
 		}
-		if err := n.AdvanceTransitions(t.Context(), v.Now()); err != nil {
+		if err := n.AdvanceTransitions(t.Context(), v.WallNow().Time()); err != nil {
 			t.Fatal(err)
 		}
 		if ticks := mustTicks(t, n.leader, "tick"); len(ticks) != 0 {
 			t.Fatalf("schedule fired paused ticks immediately on RESUME: %+v", ticks)
 		}
-		advanceTo(t, n, v, v.Now().Truncate(time.Minute).Add(time.Minute))
+		advanceTo(t, n, v, v.WallNow().Time().Truncate(time.Minute).Add(time.Minute))
 		if ticks := mustTicks(t, n.leader, "tick"); len(ticks) != 1 {
 			t.Fatalf("schedule ticks one minute after RESUME = %+v, want 1", ticks)
 		}
@@ -118,7 +118,7 @@ func TestBackgroundPausedIgnoredDefectLetsTransitionPassRun(t *testing.T) {
 		v.Freeze()
 		n := leadNode(t, withExecutor(t, Options{InMemory: true, Clock: v, Quiesce: true}))
 		mustSQL(t, n, "CREATE SCHEDULE tick SET cron = '* * * * *'")
-		advanceTo(t, n, v, v.Now().Truncate(time.Minute).Add(time.Minute))
+		advanceTo(t, n, v, v.WallNow().Time().Truncate(time.Minute).Add(time.Minute))
 		var rows collectRows
 		if err := n.leader.Query(t.Context(), tenant.Key{}, "SELECT count(*) FROM unsettled_events(tick)", nil, &rows); err != nil {
 			t.Fatal(err)

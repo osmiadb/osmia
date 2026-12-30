@@ -18,8 +18,8 @@ import (
 )
 
 func TestOnCatalogAppliedExpiredTokenReportsExpiryScene(t *testing.T) {
-	now := time.Date(2027, 1, 1, 0, 5, 0, 0, time.UTC)
-	p, te := makePrincipal(t, 42, "exp_on_cat", 1, authz.RoleAdmin(), opt.Some(now))
+	now := clock.WallOf(time.Date(2027, 1, 1, 0, 5, 0, 0, time.UTC))
+	p, te := makePrincipal(t, 42, "exp_on_cat", 1, authz.RoleAdmin(), opt.Some(now.Time()))
 	r := New(clock.Real{})
 	snap := stubSnap{enabled: true, tokens: map[ids.ObjectID]authz.TokenEntry{42: te}}
 	r.SeedSnapshot(snap)
@@ -54,8 +54,8 @@ func TestOnCatalogAppliedExpiredTokenReportsExpiryScene(t *testing.T) {
 }
 
 func TestOnCatalogAppliedIssuerChangeReportsJWTIssuerScene(t *testing.T) {
-	now := time.Date(2027, 1, 1, 0, 5, 0, 0, time.UTC)
-	p, iss := makeJWTPrincipal(t, 77, "iss_evict", 1, authz.RoleAdmin(), now.Add(time.Hour))
+	now := clock.WallOf(time.Date(2027, 1, 1, 0, 5, 0, 0, time.UTC))
+	p, iss := makeJWTPrincipal(t, 77, "iss_evict", 1, authz.RoleAdmin(), now.Add(time.Hour).Time())
 	r := New(clock.Real{})
 	r.SeedSnapshot(stubSnap{enabled: true, issuers: map[ids.ObjectID]authz.IssuerEntry{77: iss}})
 

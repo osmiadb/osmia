@@ -40,8 +40,8 @@ type fakeGo struct {
 	pending []byte
 	quitC   chan struct{}
 	killC   chan struct{}
-	// quitAt and killAt are the times of SIGQUIT and of SIGKILL.
-	quitAt, killAt time.Time
+	// quitAt and killAt are the monotonic readings of SIGQUIT and of SIGKILL.
+	quitAt, killAt clock.Mono
 }
 
 func (g *fakeGo) Read(b []byte) (int, error) {
@@ -87,13 +87,13 @@ func closed(c chan struct{}) bool {
 }
 
 func (g *fakeGo) quit() error {
-	g.quitAt = clock.Real{}.Now()
+	g.quitAt = clock.Real{}.MonoNow()
 	close(g.quitC)
 	return nil
 }
 
 func (g *fakeGo) kill() error {
-	g.killAt = clock.Real{}.Now()
+	g.killAt = clock.Real{}.MonoNow()
 	close(g.killC)
 	return nil
 }
@@ -502,7 +502,7 @@ func TestSystemKillEndsGoThatIgnoresQuit(t *testing.T) {
 
 func TestPassLevelDeadlineStopsMultiPackagePass(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		start := clock.Real{}.Now()
+		start := clock.Real{}.MonoNow()
 		g := &fakeGo{code: 1, steps: []step{
 			{line: ev("start", "p", "")},
 			{line: ev("run", "p", "TestP")},
@@ -525,7 +525,7 @@ func TestPassLevelDeadlineStopsMultiPackagePass(t *testing.T) {
 			t.Errorf("SIGQUIT %s after the start, want 10s", got)
 		}
 		if !g.killAt.IsZero() {
-			t.Errorf("SIGKILL at %s, want none when go exits on SIGQUIT", g.killAt)
+			t.Errorf("SIGKILL at %v, want none when go exits on SIGQUIT", g.killAt)
 		}
 		wantOut := "ok  \tp\t6.000s\n=== RUN   TestQ\nSIGQUIT: quit\nFAIL\tq\t4.000s\n"
 		if stdout != wantOut {
@@ -547,7 +547,7 @@ func TestPassLevelDeadlineStopsMultiPackagePass(t *testing.T) {
 
 func TestPassLevelDeadlineWithNoRunningPackage(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		start := clock.Real{}.Now()
+		start := clock.Real{}.MonoNow()
 		g := &fakeGo{code: 1, steps: []step{{hang: true}}}
 		dir := t.TempDir()
 		failures := filepath.Join(dir, "failures.tsv")
@@ -611,7 +611,7 @@ func TestPassLevelDeadlineAlreadyExpired(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				start := clock.Real{}.Now()
+				start := clock.Real{}.MonoNow()
 				g := &fakeGo{code: 1, steps: []step{{hang: true}}}
 				dir := t.TempDir()
 				failures := filepath.Join(dir, "failures.tsv")

@@ -41,10 +41,10 @@ type stepClock struct {
 
 func newStepClock(t time.Time) *stepClock { return &stepClock{now: t} }
 
-func (c *stepClock) Now() time.Time {
+func (c *stepClock) WallNow() clock.Wall {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.now
+	return clock.WallOf(c.now)
 }
 
 func (c *stepClock) MonoNow() clock.Mono {
@@ -55,7 +55,7 @@ func (c *stepClock) MonoNow() clock.Mono {
 
 func (c *stepClock) After(d time.Duration) <-chan time.Time {
 	ch := make(chan time.Time, 1)
-	ch <- c.Now().Add(d)
+	ch <- c.WallNow().Time().Add(d)
 	return ch
 }
 
@@ -78,22 +78,22 @@ func TestSyncAndCandidateOrderingAndUptimeAge(t *testing.T) {
 	markedLow := statemachine.ColumnarPart{
 		Hash:             hLow,
 		Meta:             &internalv1.ColumnarPartMeta{RowCount: 100, MarkedRows: 19},
-		OldestMarkMicros: ids.EpochMicrosOf(vc.Now()),
+		OldestMarkMicros: ids.EpochMicrosOf(vc.WallNow().Time()),
 	}
 	markedHigh := statemachine.ColumnarPart{
 		Hash:             hHigh,
 		Meta:             &internalv1.ColumnarPartMeta{RowCount: 100, MarkedRows: 20},
-		OldestMarkMicros: ids.EpochMicrosOf(vc.Now()),
+		OldestMarkMicros: ids.EpochMicrosOf(vc.WallNow().Time()),
 	}
 	markedOld := statemachine.ColumnarPart{
 		Hash:             hOld,
 		Meta:             &internalv1.ColumnarPartMeta{RowCount: 100, MarkedRows: 1},
-		OldestMarkMicros: ids.EpochMicrosOf(vc.Now()),
+		OldestMarkMicros: ids.EpochMicrosOf(vc.WallNow().Time()),
 	}
 	deleted := statemachine.ColumnarPart{
 		Hash:             hDel,
 		Meta:             &internalv1.ColumnarPartMeta{RowCount: 100, OldestDeletedAtMicros: 1},
-		OldestMarkMicros: ids.EpochMicrosOf(vc.Now()),
+		OldestMarkMicros: ids.EpochMicrosOf(vc.WallNow().Time()),
 	}
 
 	// First observation stamps hOld at uptime 0, then hLow at uptime 1s; neither is due yet.
@@ -313,7 +313,7 @@ type countingClock struct {
 	onNow func()
 }
 
-func (c *countingClock) Now() time.Time { return c.base.Now() }
+func (c *countingClock) WallNow() clock.Wall { return c.base.WallNow() }
 
 func (c *countingClock) MonoNow() clock.Mono {
 	if c.onNow != nil {
@@ -574,7 +574,7 @@ func TestEarlyWakeDoesNotBypassRoomRetryInterval(t *testing.T) {
 		}
 	}()
 
-	start := vc.Now()
+	start := vc.WallNow().Time()
 	r.inPass, r.busy, r.retryRoom, r.shard = true, false, true, 0
 	r.Wake()
 	exec.RunUntilQuiet()

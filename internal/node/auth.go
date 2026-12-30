@@ -108,7 +108,7 @@ func (n *Node) BootstrapAdmin(ctx context.Context, configured opt.Val[fencetoken
 	if err := errors.Join(rerr, cerr); err != nil {
 		return err
 	}
-	now := n.o.Clock.Now()
+	now := n.o.Clock.WallNow()
 	if snap.HasActiveUnscopedAdmin(now) {
 		n.notifyAuthObservers(snap, ids.CatalogVersion(rawVer), now)
 		return nil
@@ -261,7 +261,7 @@ func CreateAdminToken(ctx context.Context, fsys vfs.FS, dir string, clk clock.Cl
 		}
 		return cause
 	}
-	lsn, err := n.commitAdminToken(ctx, digest, clk.Now(), adminForceRotate, nil)
+	lsn, err := n.commitAdminToken(ctx, digest, clk.WallNow(), adminForceRotate, nil)
 	if err != nil {
 		return "", removeTemp(errors.Join(err, closeAll(false)))
 	}
@@ -315,7 +315,7 @@ func checkExistingDir(fsys vfs.FS, path, label string) error {
 	return nil
 }
 
-func (n *Node) commitAdminToken(ctx context.Context, digest authz.TokenDigest, now time.Time, policy adminCommitPolicy, beforeCommit func(*commitrequest.Request)) (logentry.LSN, error) {
+func (n *Node) commitAdminToken(ctx context.Context, digest authz.TokenDigest, now clock.Wall, policy adminCommitPolicy, beforeCommit func(*commitrequest.Request)) (logentry.LSN, error) {
 	adminName, err := authz.ParseTokenName("admin")
 	if err != nil {
 		return 0, err
@@ -408,7 +408,7 @@ func (n *Node) commitAdminToken(ctx context.Context, digest authz.TokenDigest, n
 					Name:       adminName,
 					Role:       authz.RoleAdmin(),
 					Digest:     digest,
-					CreatedAt:  now,
+					CreatedAt:  now.Time(),
 					ExpiresAt:  opt.None[time.Time](),
 					Generation: existingRec.Generation + 1,
 				}
@@ -459,7 +459,7 @@ func (n *Node) commitAdminToken(ctx context.Context, digest authz.TokenDigest, n
 					Name:       adminName,
 					Role:       authz.RoleAdmin(),
 					Digest:     digest,
-					CreatedAt:  now,
+					CreatedAt:  now.Time(),
 					ExpiresAt:  opt.None[time.Time](),
 					Generation: authz.TokenGeneration(1),
 				}
@@ -554,11 +554,11 @@ func (n *Node) notifyMetaCatalog(sh *shardUnit) error {
 	if err := errors.Join(rerr, cerr); err != nil {
 		return err
 	}
-	n.notifyAuthObservers(snap, ids.CatalogVersion(rawVer), n.o.Clock.Now())
+	n.notifyAuthObservers(snap, ids.CatalogVersion(rawVer), n.o.Clock.WallNow())
 	return nil
 }
 
-func (n *Node) notifyAuthObservers(snap authz.Snapshot, ver ids.CatalogVersion, now time.Time) {
+func (n *Node) notifyAuthObservers(snap authz.Snapshot, ver ids.CatalogVersion, now clock.Wall) {
 	// Advance token usage's monotonic catalog-version watermark before
 	// observers can see ver and record usage for tokens introduced at ver.
 	n.tokenUsage.Prune(ver, func(id ids.ObjectID) bool {

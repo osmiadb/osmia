@@ -123,7 +123,7 @@ func TestDueScheduleDuringDiskFullDoesNotStarveTenantStreamReclaim(t *testing.T)
 		if !n.diskMon.IsDiskFull() {
 			t.Fatal("expected node to enter DISK_FULL")
 		}
-		if err := n.AdvanceTransitions(t.Context(), vc.Now()); err != nil {
+		if err := n.AdvanceTransitions(t.Context(), vc.WallNow().Time()); err != nil {
 			t.Fatal(err)
 		}
 		if got := readStream(t, sh, streamID).stats.VisibleCount; got != 0 {
@@ -261,7 +261,7 @@ func TestStopBytesIncludesKVColumnarAndStreamWorkspaces(t *testing.T) {
 			logentry.TablePut{Key: rk, Value: val},
 		)
 	}
-	data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: ids.StampOf(vc.Now()), Mutations: muts})
+	data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: ids.StampOf(vc.WallNow().Time()), Mutations: muts})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -374,7 +374,7 @@ func TestConsumerBackfillAndStreamPromoteHoldAndRecoverOnDiskFull(t *testing.T) 
 		}
 		resume()
 		n.o.Executor.RunUntilQuiet()
-		if err := n.AdvanceTransitions(t.Context(), vc.Now()); err != nil {
+		if err := n.AdvanceTransitions(t.Context(), vc.WallNow().Time()); err != nil {
 			t.Fatal(err)
 		}
 

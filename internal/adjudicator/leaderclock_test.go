@@ -23,10 +23,10 @@ type setClock struct {
 	mono time.Duration
 }
 
-func (c *setClock) Now() time.Time {
+func (c *setClock) WallNow() clock.Wall {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.now
+	return clock.WallOf(c.now)
 }
 
 func (c *setClock) MonoNow() clock.Mono {
@@ -100,7 +100,7 @@ func TestLeaderClockStartsAtTheFloor(t *testing.T) {
 // TestLeaderClockGivesWallClockTimes checks that the times derived from the
 // LeaderClock have no monotonic clock reading and stay at or after the floor.
 func TestLeaderClockGivesWallClockTimes(t *testing.T) {
-	floor := ids.StampOf(clock.Real{}.Now())
+	floor := ids.StampOf(clock.Real{}.WallNow().Time())
 	l := adjudicator.NewLeaderClock(clock.Real{}, opt.Some(floor))
 	got := l.StampNow()
 	if s := got.Time().String(); strings.Contains(s, " m=") {
@@ -155,7 +155,7 @@ type jumpClock struct {
 	back    bool
 }
 
-func (c *jumpClock) Now() time.Time {
+func (c *jumpClock) WallNow() clock.Wall {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.reads++
@@ -166,7 +166,7 @@ func (c *jumpClock) Now() time.Time {
 		c.offset += 3 * time.Second
 		c.elapsed += 3 * time.Second
 	}
-	return t0.Add(c.offset)
+	return clock.WallOf(t0.Add(c.offset))
 }
 
 func (c *jumpClock) MonoNow() clock.Mono {

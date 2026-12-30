@@ -367,7 +367,7 @@ func TestSystemViewCallbackYieldsSeat(t *testing.T) {
 		ObjectIDs:     uint64(highest),
 		ReadChunk:     ReadChunk(state),
 		ReadState:     stateReader(state),
-		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.WallNow().Time()) },
 	})
 	p, err := Start(t.Context(), Config{
 		Storage:     state,
@@ -383,7 +383,7 @@ func TestSystemViewCallbackYieldsSeat(t *testing.T) {
 			},
 		},
 		PendingAudits: NewPendingAudits(),
-		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.WallNow().Time()) },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -420,7 +420,7 @@ func startProcessorWithServer(t *testing.T, clk clock.Clock, pool *seats.Pool, s
 		ObjectIDs:     uint64(highest),
 		ReadChunk:     ReadChunk(state),
 		ReadState:     stateReader(state),
-		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.WallNow().Time()) },
 	})
 	p, err := Start(t.Context(), Config{
 		Storage:       state,
@@ -430,7 +430,7 @@ func startProcessorWithServer(t *testing.T, clk clock.Clock, pool *seats.Pool, s
 		Seats:         pool,
 		Server:        srv,
 		PendingAudits: NewPendingAudits(),
-		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.WallNow().Time()) },
 	})
 	if err != nil {
 		t.Fatal(err)

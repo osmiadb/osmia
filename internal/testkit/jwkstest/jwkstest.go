@@ -366,7 +366,7 @@ func (s *Server) Close() error {
 }
 
 func generateEphemeralTLS() (*x509.CertPool, []byte, tls.Certificate, error) {
-	now := (clock.Real{}).Now()
+	now := (clock.Real{}).WallNow().Time()
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, nil, tls.Certificate{}, err

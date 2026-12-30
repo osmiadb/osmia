@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -108,8 +109,8 @@ type ShardAccess interface {
 	AuthEnabled() bool
 	// LoadMetaAuthSnapshot loads the current Meta auth catalog snapshot.
 	LoadMetaAuthSnapshot() (authz.Snapshot, error)
-	// Now returns the node clock time used for credential expiry checks.
-	Now() time.Time
+	// WallNow returns the node wall-clock time used for credential expiry checks.
+	WallNow() clock.Wall
 }
 
 // Config configures a Service.

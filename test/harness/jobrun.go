@@ -168,7 +168,7 @@ func (e *jobEnv) startJob(ctx context.Context, spec workload.JobStepSpec) (ids.J
 		IdempotencyTTLSeconds: spec.IdempotencyTTL,
 		Tag:                   opt.Some(spec.Tag),
 		DryRun:                spec.DryRun,
-		SentAt:                opt.Some(clock.Real{}.Now().UTC()),
+		SentAt:                opt.Some(clock.Real{}.WallNow().Time()),
 	}
 	if err := e.jobRec.append(inv); err != nil {
 		return ids.JobID{}, err
@@ -200,7 +200,7 @@ func (e *jobEnv) startJob(ctx context.Context, spec workload.JobStepSpec) (ids.J
 			Code:    optStr(code),
 			Reason:  optStr(reason),
 			Error:   opt.Some(err.Error()),
-			EndedAt: opt.Some(clock.Real{}.Now().UTC()),
+			EndedAt: opt.Some(clock.Real{}.WallNow().Time()),
 		})
 		return ids.JobID{}, errors.Join(err, recErr)
 	}
@@ -220,7 +220,7 @@ func (e *jobEnv) startJob(ctx context.Context, spec workload.JobStepSpec) (ids.J
 		Outcome:  history.OK,
 		JobID:    jobIDOpt,
 		Replayed: resp.GetReplayed(),
-		EndedAt:  opt.Some(clock.Real{}.Now().UTC()),
+		EndedAt:  opt.Some(clock.Real{}.WallNow().Time()),
 	}); err != nil {
 		return ids.JobID{}, err
 	}
@@ -239,7 +239,7 @@ func (e *jobEnv) controlJob(ctx context.Context, action history.JobControlAction
 		TargetJobID: target.String(),
 		SQL:         sqlText,
 		Tag:         opt.Some("m35.job.control"),
-		SentAt:      opt.Some(clock.Real{}.Now().UTC()),
+		SentAt:      opt.Some(clock.Real{}.WallNow().Time()),
 	}
 	if err := e.jobRec.append(inv); err != nil {
 		return nil, err
@@ -257,7 +257,7 @@ func (e *jobEnv) controlJob(ctx context.Context, action history.JobControlAction
 			Code:    optStr(code),
 			Reason:  optStr(reason),
 			Error:   opt.Some(err.Error()),
-			EndedAt: opt.Some(clock.Real{}.Now().UTC()),
+			EndedAt: opt.Some(clock.Real{}.WallNow().Time()),
 		})
 		return nil, errors.Join(err, recErr)
 	}
@@ -267,7 +267,7 @@ func (e *jobEnv) controlJob(ctx context.Context, action history.JobControlAction
 		Outcome: history.OK,
 		State:   optStr(resp.GetState()),
 		Changed: resp.GetChanged(),
-		EndedAt: opt.Some(clock.Real{}.Now().UTC()),
+		EndedAt: opt.Some(clock.Real{}.WallNow().Time()),
 	}); err != nil {
 		return nil, err
 	}

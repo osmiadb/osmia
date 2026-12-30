@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
@@ -294,10 +295,10 @@ func TestLoadAuthSnapshotLoadsIssuersWithoutTenantGrantsAndCountsUnscopedAdminIs
 
 	// Unscoped admin-inheriting issuer counts as an active unbound admin credential.
 	now := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
-	if !snap.HasActiveUnscopedAdmin(now) {
+	if !snap.HasActiveUnscopedAdmin(clock.WallOf(now)) {
 		t.Error("HasActiveUnscopedAdmin returned false with an unscoped admin-inheriting TOKEN ISSUER")
 	}
-	count, err := CountUnboundAdminCredentials(scan, now)
+	count, err := CountUnboundAdminCredentials(scan, clock.WallOf(now))
 	if err != nil || count != 1 {
 		t.Errorf("CountUnboundAdminCredentials = (%d, %v), want (1, nil)", count, err)
 	}
@@ -308,10 +309,10 @@ func TestLoadAuthSnapshotLoadsIssuersWithoutTenantGrantsAndCountsUnscopedAdminIs
 	if err != nil {
 		t.Fatalf("LoadAuthSnapshot(scoped only): %v", err)
 	}
-	if scopedSnap.HasActiveUnscopedAdmin(now) {
+	if scopedSnap.HasActiveUnscopedAdmin(clock.WallOf(now)) {
 		t.Error("HasActiveUnscopedAdmin returned true with only a tenant-scoped admin TOKEN ISSUER")
 	}
-	scopedCount, err := CountUnboundAdminCredentials(scan, now)
+	scopedCount, err := CountUnboundAdminCredentials(scan, clock.WallOf(now))
 	if err != nil || scopedCount != 0 {
 		t.Errorf("CountUnboundAdminCredentials(scoped only) = (%d, %v), want (0, nil)", scopedCount, err)
 	}

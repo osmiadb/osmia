@@ -30,7 +30,7 @@ func scenario(seed uint64, mode sim.Mode) []byte {
 	for _, id := range nodes {
 		clocks[id] = sim.NewNodeClock(s, sim.DrawClock(seed, id, epoch))
 		n.Attach(id, func(p sim.Packet) bool {
-			fmt.Fprintf(&trace, "%d recv %d->%d %v conn %d wall %d\n", s.Now(), p.From, p.To, p.Payload, p.Conn, clocks[id].Now().UnixNano())
+			fmt.Fprintf(&trace, "%d recv %d->%d %v conn %d wall %d\n", s.Now(), p.From, p.To, p.Payload, p.Conn, clocks[id].WallNow().Time().UnixNano())
 			return true
 		})
 	}

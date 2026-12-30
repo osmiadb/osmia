@@ -605,7 +605,7 @@ func (c *Collector) Outbox() (metrics.Outbox, error) {
 	if err != nil {
 		return metrics.Outbox{}, err
 	}
-	now := c.clock.Now()
+	now := c.clock.WallNow().Time()
 	out := metrics.Outbox{Paused: control.OutboxPaused, Shards: make([]metrics.OutboxShard, len(c.dataShards))}
 	for i, sh := range c.dataShards {
 		v, err := sh.Machine.Views().View()
@@ -735,7 +735,7 @@ func (c *Collector) Schedules() ([]metrics.Schedule, error) {
 	if err != nil {
 		return nil, err
 	}
-	now := c.clock.Now()
+	now := c.clock.WallNow().Time()
 	out := make([]metrics.Schedule, 0, len(defs))
 	for _, d := range defs {
 		ov, err := c.scheduleOverdue(d.Def, d.NameIdent, v, now)
@@ -828,10 +828,17 @@ func (c *Collector) Deliveries() ([]metrics.Delivery, error) {
 			return nil, err
 		}
 	}
-	now := c.clock.Now()
+	now := c.clock.WallNow().EpochMicros()
 	for i := range out {
 		if oldest[i] != math.MaxInt64 {
-			out[i].OldestPendingAge = opt.Some(max(0, now.Sub(oldest[i].Time())))
+			diffMicros := max(int64(0), int64(now)-int64(oldest[i]))
+			var age time.Duration
+			if diffMicros >= math.MaxInt64/int64(time.Microsecond) {
+				age = time.Duration(math.MaxInt64)
+			} else {
+				age = time.Duration(diffMicros) * time.Microsecond
+			}
+			out[i].OldestPendingAge = opt.Some(age)
 		}
 	}
 	return out, nil

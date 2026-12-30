@@ -593,11 +593,11 @@ func testDataTxCap(t *testing.T, tn tenant.Key) auth.DataTxCap {
 		Generation: 1,
 		CreatedAt:  now,
 	}}
-	p, af := auth.AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(raw), now, snap, nil)
+	p, af := auth.AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(raw), clock.WallOf(now), snap, nil)
 	if af != nil {
 		t.Fatalf("AuthenticateBearer: %v", af)
 	}
-	lp, af := auth.VerifyLiveCredential(p, now, snap)
+	lp, af := auth.VerifyLiveCredential(p, clock.WallOf(now), snap)
 	if af != nil {
 		t.Fatalf("VerifyLiveCredential: %v", af)
 	}

@@ -12,9 +12,48 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/heapx"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
+
+// Wall is a reading of the operating system wall clock in UTC with no
+// monotonic clock reading. It has no Sub method, so measuring an elapsed
+// duration by subtracting two Wall readings does not compile; use Mono for
+// durations and EpochMicros for the difference between two calendar dates.
+type Wall struct {
+	t time.Time
+}
+
+// WallOf converts t to a UTC Wall reading without its monotonic clock reading.
+func WallOf(t time.Time) Wall {
+	if t.IsZero() {
+		return Wall{}
+	}
+	return Wall{t: t.UTC().Round(0)}
+}
+
+// Before reports whether w is before u.
+func (w Wall) Before(u Wall) bool { return w.t.Before(u.t) }
+
+// After reports whether w is after u.
+func (w Wall) After(u Wall) bool { return w.t.After(u.t) }
+
+// Equal reports whether w and u represent the same instant.
+func (w Wall) Equal(u Wall) bool { return w.t.Equal(u.t) }
+
+// Add returns w moved forward or backward by d.
+func (w Wall) Add(d time.Duration) Wall { return Wall{t: w.t.Add(d).UTC().Round(0)} }
+
+// IsZero reports whether w is the zero value.
+func (w Wall) IsZero() bool { return w.t.IsZero() }
+
+// EpochMicros returns w in whole microseconds since the Unix epoch.
+func (w Wall) EpochMicros() ids.EpochMicros { return ids.EpochMicrosOf(w.t) }
+
+// Time returns w as a UTC time.Time with no monotonic clock reading, for
+// formatting, text output, or standard library boundaries.
+func (w Wall) Time() time.Time { return w.t }
 
 // Mono is a reading of a monotonic clock, which measures the time that
 // passes. Compare and subtract a Mono only with other readings from the same
@@ -45,9 +84,9 @@ func (m Mono) Before(u Mono) bool { return m.t.Before(u.t) }
 // IsZero reports whether m is the zero value.
 func (m Mono) IsZero() bool { return m.t.IsZero() }
 
-// Clock gives the current wall time and monotonic reading.
+// Clock gives the current wall-clock date and monotonic reading.
 type Clock interface {
-	Now() time.Time
+	WallNow() Wall
 	MonoNow() Mono
 }
 
@@ -57,12 +96,13 @@ type Real struct{}
 
 func init() {
 	if testport.Enabled {
-		testport.SetClock(Real{}.Now)
+		testport.SetClock(func() time.Time { return (Real{}).WallNow().Time() })
 	}
 }
 
-// Now returns the current time of the operating system.
-func (Real) Now() time.Time { return testport.OSClock(time.Now()) }
+// WallNow returns the current wall-clock time of the operating system in UTC
+// without a monotonic clock reading.
+func (Real) WallNow() Wall { return WallOf(testport.OSClock(time.Now())) }
 
 // MonoNow returns the monotonic reading of the operating system plus the
 // total of the advance requests of the test port in the test-only build. A
@@ -125,8 +165,8 @@ type Virtual struct {
 	run     runMode
 	// at is the time at which the Virtual stands while it is frozen. Once
 	// it resumed, it is the time at which it ran again, when the base clock
-	// read since.
-	at, since time.Time
+	// read monoSince.
+	at Wall
 	// monoAt is the monotonic reading at which the Virtual stands while it
 	// is frozen. Once it resumed, it is the monotonic reading at which it
 	// ran again, when the base clock read monoSince.
@@ -156,7 +196,7 @@ const (
 	following runMode = iota
 	// frozen reads at.
 	frozen
-	// resumed reads at plus the time that the base clock moved since since.
+	// resumed reads at plus the time that the base clock moved since monoSince.
 	resumed
 )
 
@@ -172,12 +212,12 @@ func NewVirtual(base Clock) *Virtual {
 // Reading is the time of a Virtual, and whether it was frozen, at one
 // instant.
 type Reading struct {
-	Now    time.Time
+	Now    Wall
 	Frozen bool
 }
 
-// Now returns the time of the Virtual.
-func (v *Virtual) Now() time.Time { return v.Read().Now }
+// WallNow returns the wall-clock time of the Virtual.
+func (v *Virtual) WallNow() Wall { return v.Read().Now }
 
 // MonoNow returns the monotonic reading of the Virtual. While running, it
 // moves with its base clock plus the total of its advances. While frozen, it
@@ -298,7 +338,7 @@ func (v *Virtual) Advance(d time.Duration) (Reading, error) {
 		v.mu.Unlock()
 		return Reading{}, &AdvanceOverLimitError{Delta: d, Limit: maxAdvance, Total: v.advance}
 	}
-	if v.now().Add(d).After(maxTime) {
+	if v.now().Add(d).After(WallOf(maxTime)) {
 		v.mu.Unlock()
 		return Reading{}, &AdvancePastMaxTimeError{Delta: d, MaxTime: maxTime}
 	}
@@ -340,7 +380,7 @@ func (v *Virtual) Unfreeze() Reading {
 	if v.run != frozen {
 		return v.readingLocked()
 	}
-	v.since, v.monoSince, v.run = v.base.Now(), v.base.MonoNow(), resumed
+	v.monoSince, v.run = v.base.MonoNow(), resumed
 	v.armLocked(v.at)
 	return Reading{Now: v.at}
 }
@@ -351,18 +391,18 @@ func (v *Virtual) readingLocked() Reading {
 }
 
 // now returns the time of v. The caller holds mu. The time that the base
-// clock moved since the Virtual resumed is measured on the monotonic clock
-// reading of the base clock when it has one, so a jump of the wall clock of
-// the operating system does not move a resumed Virtual.
-func (v *Virtual) now() time.Time {
+// clock moved since the Virtual resumed is measured on the monotonic reading
+// of the base clock, so a jump of the wall clock of the operating system does
+// not move a resumed Virtual.
+func (v *Virtual) now() Wall {
 	switch v.run {
 	case frozen:
 		return v.at
 	case resumed:
-		return wall(v.at.Add(v.base.Now().Sub(v.since)))
+		return v.at.Add(v.base.MonoNow().Sub(v.monoSince))
 	case following:
 	}
-	return wall(v.base.Now().Add(v.advance))
+	return v.base.WallNow().Add(v.advance)
 }
 
 // monoNow returns the monotonic reading of v. The caller holds mu.
@@ -377,9 +417,6 @@ func (v *Virtual) monoNow() Mono {
 	return v.base.MonoNow().Add(v.advance)
 }
 
-// wall returns t without its monotonic clock reading.
-func wall(t time.Time) time.Time { return t.Round(0) }
-
 // NewTimer returns a timer that fires once the time of v passed d. A timer
 // whose d is not positive has fired.
 func (v *Virtual) NewTimer(d time.Duration) Timer {
@@ -391,13 +428,13 @@ func (v *Virtual) NewTimer(d time.Duration) Timer {
 
 // timerLocked returns a timer of v with the deadline at, now being the time
 // of v. The caller holds mu.
-func (v *Virtual) timerLocked(now, at time.Time) Timer {
+func (v *Virtual) timerLocked(now, at Wall) Timer {
 	tm := &virtualTimer{v: v, c: make(chan time.Time, 1), index: -1}
 	if !at.After(now) {
-		tm.c <- now
+		tm.c <- now.t
 		return tm
 	}
-	tm.deadline = at
+	tm.deadline = at.t
 	v.timers.Push(tm)
 	v.armLocked(now)
 	return tm
@@ -405,21 +442,21 @@ func (v *Virtual) timerLocked(now, at time.Time) Timer {
 
 // fireLocked fires each timer whose deadline is at now or before it. The
 // caller holds mu.
-func (v *Virtual) fireLocked(now time.Time) {
+func (v *Virtual) fireLocked(now Wall) {
 	for {
 		tm, ok := v.timers.Peek()
-		if !ok || tm.deadline.After(now) {
+		if !ok || tm.deadline.After(now.t) {
 			return
 		}
 		v.timers.Pop()
-		tm.c <- now
+		tm.c <- now.t
 	}
 }
 
 // armLocked sets the timer of the operating system to the first deadline of
 // the timers of v, now being the time of v, or stops it when no timer of v
 // waits for the time of the operating system. The caller holds mu.
-func (v *Virtual) armLocked(now time.Time) {
+func (v *Virtual) armLocked(now Wall) {
 	first, ok := v.timers.Peek()
 	if !v.osTimers || v.run == frozen || !ok {
 		if v.host != nil {
@@ -427,7 +464,7 @@ func (v *Virtual) armLocked(now time.Time) {
 		}
 		return
 	}
-	d := first.deadline.Sub(now)
+	d := first.deadline.Sub(now.t)
 	if v.host == nil {
 		v.host = afterOS(d, v.wake)
 		return

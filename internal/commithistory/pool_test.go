@@ -77,7 +77,7 @@ func TestPoolNextTrimFollowsTheClockOfTheExecutor(t *testing.T) {
 			if ran := ex.RunUntilQuiet(); ran[trimTaskName] != 1 {
 				t.Fatalf("RunUntilQuiet() = %v, want one trim", ran)
 			}
-			want := v.Now().Add(SegmentSpan)
+			want := v.WallNow().Time().Add(SegmentSpan)
 			if quiet, next := ex.Quiet(); !quiet || !next.Equal(want) {
 				t.Fatalf("Quiet() = (%t, %v), want (true, %v)", quiet, next, want)
 			}
@@ -891,7 +891,7 @@ type hookedMonoClock struct {
 	onMono func()
 }
 
-func (c *hookedMonoClock) Now() time.Time { return clock.Real{}.Now() }
+func (c *hookedMonoClock) WallNow() clock.Wall { return clock.Real{}.WallNow() }
 func (c *hookedMonoClock) MonoNow() clock.Mono {
 	if c.onMono != nil {
 		c.onMono()
@@ -1091,7 +1091,9 @@ type wallOnlyClock struct {
 	wall atomic.Int64
 }
 
-func (c *wallOnlyClock) Now() time.Time      { return c.base.Now().Add(time.Duration(c.wall.Load())) }
+func (c *wallOnlyClock) WallNow() clock.Wall {
+	return c.base.WallNow().Add(time.Duration(c.wall.Load()))
+}
 func (c *wallOnlyClock) MonoNow() clock.Mono { return c.base.MonoNow() }
 
 func TestPoolTrimIgnoresWallClockJump(t *testing.T) {
@@ -1131,7 +1133,7 @@ type syntheticMonoClock struct {
 	mono atomic.Int64
 }
 
-func (c *syntheticMonoClock) Now() time.Time { return c.now }
+func (c *syntheticMonoClock) WallNow() clock.Wall { return clock.WallOf(c.now) }
 func (c *syntheticMonoClock) MonoNow() clock.Mono {
 	return clock.MonoFromElapsed(time.Duration(c.mono.Load()))
 }

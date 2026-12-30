@@ -136,10 +136,10 @@ type stepClock struct {
 
 func newStepClock(t time.Time) *stepClock { return &stepClock{now: t} }
 
-func (c *stepClock) Now() time.Time {
+func (c *stepClock) WallNow() clock.Wall {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.now
+	return clock.WallOf(c.now)
 }
 
 func (c *stepClock) MonoNow() clock.Mono {
@@ -150,7 +150,7 @@ func (c *stepClock) MonoNow() clock.Mono {
 
 func (c *stepClock) After(d time.Duration) <-chan time.Time {
 	ch := make(chan time.Time, 1)
-	ch <- c.Now().Add(d)
+	ch <- c.WallNow().Time().Add(d)
 	return ch
 }
 
@@ -314,13 +314,13 @@ func TestSampleRingBackwardClockAndHysteresisExactMath(t *testing.T) {
 	var r sampleRing
 	base := time.Unix(1_000_000, 0).UTC()
 	for i := range ForecastSlots + 5 {
-		r.update(base.Add(time.Duration(i)*SampleInterval), signedBytes{mag: uint64(1000 - i)})
+		r.update(clock.WallOf(base.Add(time.Duration(i)*SampleInterval)), signedBytes{mag: uint64(1000 - i)})
 	}
 	if r.len > ForecastSlots {
 		t.Fatalf("ring len = %d, exceeds %d", r.len, ForecastSlots)
 	}
 	// Backward jump prunes all entries after new time.
-	mid := base.Add(10 * SampleInterval)
+	mid := clock.WallOf(base.Add(10 * SampleInterval))
 	r.update(mid, signedBytes{mag: 500})
 	if r.at(r.len - 1).at.After(mid) {
 		t.Fatalf("ring kept entry %v after backward jump to %v", r.at(r.len-1).at, mid)
@@ -634,8 +634,8 @@ type wallJumpClock struct {
 	wallOffset atomic.Int64
 }
 
-func (c *wallJumpClock) Now() time.Time {
-	return c.Virtual.Now().Add(time.Duration(c.wallOffset.Load()))
+func (c *wallJumpClock) WallNow() clock.Wall {
+	return c.Virtual.WallNow().Add(time.Duration(c.wallOffset.Load()))
 }
 
 func TestStartWaitsForFirstPeriodAndIgnoresBackwardWallJump(t *testing.T) {

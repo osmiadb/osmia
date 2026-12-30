@@ -485,11 +485,11 @@ func TestRunFaultsWatchSkipsPreSendAuthRecheck(t *testing.T) {
 				res := ws.wait()
 				return nil, fmt.Errorf("expected initial WATCHING frame, got ok=%t fr=%+v err=%w", ok, fr, res.err)
 			}
-			revokeAt := clock.Real{}.Now()
+			revokeAt := clock.Real{}.WallNow().Time()
 			if err := e.execCatalog(ctx, "REVOKE SELECT ON TABLE public."+watchTenantTable+" FROM watcher_role"); err != nil {
 				return nil, err
 			}
-			revokeCompletedAt := clock.Real{}.Now()
+			revokeCompletedAt := clock.Real{}.WallNow().Time()
 			revokeWM, _, _, err := e.queryWatermarkAndRows(ctx, history.EntryGRPC, tn, "SELECT id FROM "+watchTenantTable+" ORDER BY id LIMIT 1", "", "", opt.None[int]())
 			if err != nil {
 				return nil, err
@@ -507,7 +507,7 @@ func TestRunFaultsWatchSkipsPreSendAuthRecheck(t *testing.T) {
 				_ = ws.wait()
 				return nil, errors.New("watch did not terminate after REVOKE")
 			}
-			postAt := clock.Real{}.Now()
+			postAt := clock.Real{}.WallNow().Time()
 			return func(rawFrames []commitlog.FrameEntry, recs []history.WatchRecord, f *checkcore.Findings) error {
 				return watchcheck.Check(watchcheck.Input{
 					ShardMap:     e.sm,

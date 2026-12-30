@@ -24,7 +24,7 @@ func TestTheDefectFiresAScheduleBeforeItsTime(t *testing.T) {
 		n := streamNode(t, v, nil)
 		v.Freeze()
 		mustSQL(t, n, "CREATE SCHEDULE tick SET cron = '* * * * *'")
-		next := v.Now().Truncate(time.Minute).Add(time.Minute)
+		next := v.WallNow().Time().Truncate(time.Minute).Add(time.Minute)
 		advanceTo(t, n, v, next.Add(-time.Second))
 		var rows collectRows
 		if err := n.leader.Query(t.Context(), tenant.Key{}, "SELECT _scheduled_at, _emitted_at FROM unsettled_events(tick) ORDER BY _seq", nil, &rows); err != nil {
@@ -54,7 +54,7 @@ func TestTheDefectFiresAPausedSchedule(t *testing.T) {
 		if _, err := n.leader.Control(t.Context(), "PAUSE SCHEDULE tick", nil, internalcap.MintLoopbackControl()); err != nil {
 			t.Fatal(err)
 		}
-		next := v.Now().Truncate(time.Minute).Add(time.Minute)
+		next := v.WallNow().Time().Truncate(time.Minute).Add(time.Minute)
 		advanceTo(t, n, v, next)
 		if got := mustTicks(t, n.leader, "tick"); len(got) != 1 || !got[0].scheduledAt.Equal(next) || got[0].trigger != "cron" {
 			t.Fatalf("with the defect, the paused schedule has the ticks %v at %v, want one cron tick of that time", got, next)

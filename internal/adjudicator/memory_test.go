@@ -297,7 +297,7 @@ func (s *lateShard) waitApplied(lsn logentry.LSN) <-chan struct{} {
 func fillThePool(t *testing.T, b *memlimit.Budget) {
 	t.Helper()
 	j := newJournal(0)
-	a := Start(Config{Journal: j, Clock: fixedClock{}, Memory: b, ReadChunk: newChunkStore(j).read, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, Memory: b, ReadChunk: newChunkStore(j).read, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 	bits := make([]uint16, 600)
 	for i := range bits {
 		bits[i] = uint16(i * 6)
@@ -361,7 +361,7 @@ func TestAnIdleShardMakesNoCommitOfAnotherShardWaitForASync(t *testing.T) {
 					s := newLateShard()
 					var syncer, wg sync.WaitGroup
 					syncer.Go(func() { syncLate(s) })
-					a := Start(Config{Journal: s, Clock: fixedClock{}, Memory: b, ReadChunk: s.readChunk, ReadState: s.readState, WaitApplied: s.waitApplied, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+					a := Start(Config{Journal: s, Clock: fixedClock{}, Memory: b, ReadChunk: s.readChunk, ReadState: s.readState, WaitApplied: s.waitApplied, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 					for c, reqs := range tc.reqs(t) {
 						wg.Go(func() {
 							for i, req := range reqs {
@@ -400,7 +400,7 @@ func TestNilWaitAppliedCountsEveryEntryAsApplied(t *testing.T) {
 		Memory:              b,
 		MaxBitmapCacheBytes: 1 << 30,
 		MaxStreamCacheBytes: 1 << 30,
-		DeletableUpTo:       func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) },
+		DeletableUpTo:       func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) },
 	})
 	defer a.StopWaiting()
 	other := b.Account(memlimit.AdjudicatorCaches)
@@ -435,7 +435,7 @@ func TestNilWaitAppliedCountsEveryEntryAsApplied(t *testing.T) {
 // StopWaiting gives back the reservation and the bytes of the caches.
 func TestStopWaitingGivesBackTheMemoryOfTheAdjudicator(t *testing.T) {
 	b := memlimit.NewBudget(64 << 20)
-	a := Start(Config{Journal: newJournal(0), Clock: fixedClock{}, Memory: b, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) }})
+	a := Start(Config{Journal: newJournal(0), Clock: fixedClock{}, Memory: b, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 	for i := range 10 {
 		req := Request{Snapshot: logentry.LSN(i), Writes: []Range{Point(fmt.Appendf(nil, "k%d", i))}, Mutations: puts("v")}
 		if ans := commit(t, a, req); ans.Kind != Committed {

@@ -392,7 +392,7 @@ func TestCounterEntriesTakeStrictlyGrowingStamps(t *testing.T) {
 		MaxHeldCounters: 1,
 		FlushCounters:   1,
 		ReadChunk:       as.readChunk(t),
-		DeletableUpTo:   func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+		DeletableUpTo:   func() ids.EpochMicros { return ids.EpochMicrosOf(clk.WallNow().Time()) },
 	})
 	s := &state{values: map[string]uint64{}}
 	put := func(k string) ids.Stamp {

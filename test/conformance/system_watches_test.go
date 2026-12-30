@@ -216,14 +216,14 @@ func TestSystemWatchesAndKillWatch(t *testing.T) {
 				"aud":   "osmia",
 				"sub":   "watch-jwt-user",
 				"roles": []string{"sw_role", "unconfigured_ext_role"},
-				"exp":   (clock.Real{}).Now().Add(time.Hour).Unix(),
+				"exp":   (clock.Real{}).WallNow().Time().Add(time.Hour).Unix(),
 			})
 			boundJWT := mustSignJWT(t, key, "ES256", "sw-kid", map[string]any{
 				"iss":       "https://sw-bound.example.invalid",
 				"aud":       "osmia",
 				"sub":       "tenant-admin",
 				"tenant_id": "t1",
-				"exp":       (clock.Real{}).Now().Add(time.Hour).Unix(),
+				"exp":       (clock.Real{}).WallNow().Time().Add(time.Hour).Unix(),
 			})
 			jwtClient := bearerClient(unboundJWT)
 			boundAdmin := bearerClient(boundJWT)
@@ -320,13 +320,13 @@ func TestSystemWatchesAndKillWatch(t *testing.T) {
 			}
 			longSQL := "SELECT " + strings.Join(aliasParts, ", ") + " FROM s1.sw_tbl WHERE id = 42"
 
-			beforeStatic := (clock.Real{}).Now().Truncate(time.Microsecond)
+			beforeStatic := (clock.Real{}).WallNow().Time().Truncate(time.Microsecond)
 			wStatic, stStatic := openWatch(t, t.Context(), staticClient, &osmiav1.WatchRequest{
 				Sql:            "SELECT id FROM s1.sw_tbl WHERE id = 42 AND note = $p1",
 				Params:         map[string]*osmiav1.Value{"p1": stringValue("super-secret-param")},
 				AfterWatermark: lastSeed.GetWatermark(),
 			})
-			afterStatic := (clock.Real{}).Now().Truncate(time.Microsecond)
+			afterStatic := (clock.Real{}).WallNow().Time().Truncate(time.Microsecond)
 			defer func() { _ = stStatic.Close() }()
 			if wStatic.GetState() != osmiav1.WatchState_WATCH_STATE_WATCHING {
 				t.Fatalf("static Watch initial = %+v, want WATCHING", wStatic)
@@ -338,31 +338,31 @@ func TestSystemWatchesAndKillWatch(t *testing.T) {
 			})
 			staticID := staticRow["id"].GetUuidValue()
 
-			beforeStatic2 := (clock.Real{}).Now().Truncate(time.Microsecond)
+			beforeStatic2 := (clock.Real{}).WallNow().Time().Truncate(time.Microsecond)
 			wStatic2, stStatic2 := openWatch(t, t.Context(), staticClient, &osmiav1.WatchRequest{
 				Sql:    "SELECT id FROM s1.sw_tbl WHERE id = 99 AND note = $p1",
 				Params: map[string]*osmiav1.Value{"p1": stringValue("super-secret-param")},
 			})
-			afterStatic2 := (clock.Real{}).Now().Truncate(time.Microsecond)
+			afterStatic2 := (clock.Real{}).WallNow().Time().Truncate(time.Microsecond)
 			defer func() { _ = stStatic2.Close() }()
 			if wStatic2.GetState() != osmiav1.WatchState_WATCH_STATE_WATCHING {
 				t.Fatalf("static2 Watch initial = %+v, want WATCHING", wStatic2)
 			}
 
-			beforeJWT := (clock.Real{}).Now().Truncate(time.Microsecond)
+			beforeJWT := (clock.Real{}).WallNow().Time().Truncate(time.Microsecond)
 			wJWT, stJWT := openWatch(t, t.Context(), jwtClient, &osmiav1.WatchRequest{
 				Tenant: tenantKey("t1"),
 				Sql:    "SELECT id FROM s1.sw_ten WHERE EXISTS (SELECT 1 FROM s1.sw_shared WHERE id = 1)",
 			})
-			afterJWT := (clock.Real{}).Now().Truncate(time.Microsecond)
+			afterJWT := (clock.Real{}).WallNow().Time().Truncate(time.Microsecond)
 			defer func() { _ = stJWT.Close() }()
 			if wJWT.GetState() != osmiav1.WatchState_WATCH_STATE_WATCHING {
 				t.Fatalf("jwt Watch initial = %+v, want WATCHING", wJWT)
 			}
 
-			beforeLong := (clock.Real{}).Now().Truncate(time.Microsecond)
+			beforeLong := (clock.Real{}).WallNow().Time().Truncate(time.Microsecond)
 			wLong, stLong := openWatch(t, t.Context(), staticClient, &osmiav1.WatchRequest{Sql: longSQL})
-			afterLong := (clock.Real{}).Now().Truncate(time.Microsecond)
+			afterLong := (clock.Real{}).WallNow().Time().Truncate(time.Microsecond)
 			defer func() { _ = stLong.Close() }()
 			if wLong.GetState() != osmiav1.WatchState_WATCH_STATE_WATCHING {
 				t.Fatalf("long Watch initial = %+v, want WATCHING", wLong)

@@ -24,7 +24,7 @@ func TestRunnerWaitsOnWaitForWhenDBehindWWithoutSpin(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		v := clock.NewVirtual(clock.Real{})
 		sc := &wallShiftClock{base: v}
-		base := ids.EpochMicrosOf(sc.Now()).Time()
+		base := ids.EpochMicrosOf(sc.WallNow().Time()).Time()
 		tr, err := uptime.Open(nil, "", sc, true)
 		if err != nil {
 			t.Fatal(err)
@@ -38,7 +38,7 @@ func TestRunnerWaitsOnWaitForWhenDBehindWWithoutSpin(t *testing.T) {
 		r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("unexpected stop: %v", err) })
 		defer func() { _ = r.Close() }()
 		r.Start(Config{
-			Now:                     sc.Now,
+			Now:                     func() time.Time { return sc.WallNow().Time() },
 			WaitFor:                 tr.WaitFor,
 			ShardLeading:            func(ids.ShardID) bool { return true },
 			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -98,15 +98,15 @@ func TestRunnerWaitsOnWaitForWhenDBehindWWithoutSpin(t *testing.T) {
 func TestRunnerDataWakeDuringAChunkIsNotHiddenByTheDeadlineOfThePass(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		v := clock.NewVirtual(clock.Real{})
-		base := ids.EpochMicrosOf(v.Now()).Time()
+		base := ids.EpochMicrosOf(v.WallNow().Time()).Time()
 		soon, late := base.Add(time.Minute), base.Add(time.Hour)
 		ex := backgroundtest.New(t, v)
 		r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("unexpected stop: %v", err) })
 		defer func() { _ = r.Close() }()
 		written, deleted := false, false
 		r.Start(Config{
-			Now:                     v.Now,
-			WaitFor:                 func(d ids.EpochMicros) time.Duration { return max(0, d.Time().Sub(v.Now())) },
+			Now:                     func() time.Time { return v.WallNow().Time() },
+			WaitFor:                 func(d ids.EpochMicros) time.Duration { return max(0, d.Time().Sub(v.WallNow().Time())) },
 			ShardLeading:            func(ids.ShardID) bool { return true },
 			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
 			IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
@@ -125,13 +125,13 @@ func TestRunnerDataWakeDuringAChunkIsNotHiddenByTheDeadlineOfThePass(t *testing.
 					// The chunk does not see the row that commits now.
 					written = true
 					r.WakeShard(shardmap.GlobalID, false)
-				case v.Now().Before(soon):
+				case v.WallNow().Time().Before(soon):
 					next = soon
 				default:
 					deleted = true
 				}
 				return queryprocessor.TTLChunkCommitted{
-					DeletableUpTo:      v.Now(),
+					DeletableUpTo:      v.WallNow().Time(),
 					NextFutureDeadline: opt.Some(next),
 					ReachedEnd:         true,
 				}, nil
@@ -156,7 +156,7 @@ func TestRunnerIdleFarDeadlineZeroChunks(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		v := clock.NewVirtual(clock.Real{})
 		sc := &wallShiftClock{base: v}
-		base := ids.EpochMicrosOf(sc.Now()).Time()
+		base := ids.EpochMicrosOf(sc.WallNow().Time()).Time()
 		tr, err := uptime.Open(nil, "", sc, true)
 		if err != nil {
 			t.Fatal(err)
@@ -167,7 +167,7 @@ func TestRunnerIdleFarDeadlineZeroChunks(t *testing.T) {
 		r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("unexpected stop: %v", err) })
 		defer func() { _ = r.Close() }()
 		r.Start(Config{
-			Now:                     sc.Now,
+			Now:                     func() time.Time { return sc.WallNow().Time() },
 			WaitFor:                 tr.WaitFor,
 			ShardLeading:            func(ids.ShardID) bool { return true },
 			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -216,12 +216,12 @@ func TestRunnerIdleFarDeadlineZeroChunks(t *testing.T) {
 func TestRunnerConflictBackoffNotLengthenedWhenWaitForZero(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		v := clock.NewVirtual(clock.Real{})
-		base := ids.EpochMicrosOf(v.Now()).Time()
+		base := ids.EpochMicrosOf(v.WallNow().Time()).Time()
 		ex := backgroundtest.New(t, v)
 		var call atomic.Int32
 		r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("unexpected stop: %v", err) })
 		cfg := Config{
-			Now:                     v.Now,
+			Now:                     func() time.Time { return v.WallNow().Time() },
 			WaitFor:                 func(ids.EpochMicros) time.Duration { return 0 },
 			ShardLeading:            func(ids.ShardID) bool { return true },
 			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -268,11 +268,11 @@ type wallShiftClock struct {
 	offset time.Duration
 }
 
-func (c *wallShiftClock) Now() time.Time {
+func (c *wallShiftClock) WallNow() clock.Wall {
 	c.mu.Lock()
 	off := c.offset
 	c.mu.Unlock()
-	return c.base.Now().Add(off)
+	return c.base.WallNow().Add(off)
 }
 
 func (c *wallShiftClock) MonoNow() clock.Mono { return c.base.MonoNow() }

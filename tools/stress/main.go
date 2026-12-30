@@ -145,7 +145,7 @@ func run(args []string, stdout, stderr io.Writer, e env) int {
 	}
 	c := clock.Real{}
 	res := newResults()
-	start := c.Now()
+	start := c.MonoNow()
 	deadline := start.Add(cfg.deadline)
 	// parse accepts a deadline of 0 only when the deadline of the caller
 	// has passed. The loop then starts no pass.
@@ -177,7 +177,7 @@ func run(args []string, stdout, stderr io.Writer, e env) int {
 		if err != nil {
 			return fail(stderr, err)
 		}
-		end := c.Now()
+		end := c.MonoNow()
 		took := end.Sub(begin)
 		longest = max(longest, took)
 		if _, err := fmt.Fprintf(stderr, "stress: pass %d %s in %s\n", n, result, took.Round(time.Second)); err != nil {

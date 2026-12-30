@@ -46,22 +46,23 @@ func New(t testing.TB, c clock.Clock) *background.Executor {
 func RunFor(t testing.TB, ex *background.Executor, v *clock.Virtual, d time.Duration) map[string]int {
 	t.Helper()
 	ran := make(map[string]int)
-	end := v.Now().Add(d)
+	end := v.WallNow().Add(d)
 	for {
 		quiet := ex.RunUntilQuiet()
 		for _, name := range slices.Sorted(maps.Keys(quiet)) {
 			ran[name] += quiet[name]
 		}
-		now := v.Now()
+		now := v.WallNow()
 		if !now.Before(end) {
 			return ran
 		}
 		_, next := ex.Quiet()
-		if next.IsZero() || next.After(end) {
-			next = end
+		nextWall := clock.WallOf(next)
+		if nextWall.IsZero() || nextWall.After(end) {
+			nextWall = end
 		}
-		if next.After(now) {
-			if _, err := v.Advance(next.Sub(now)); err != nil {
+		if nextWall.After(now) {
+			if _, err := v.Advance(nextWall.Time().Sub(now.Time())); err != nil {
 				t.Fatalf("move the virtual clock to the next deadline of the background tasks: %v", err)
 			}
 		}

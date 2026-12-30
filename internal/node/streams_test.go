@@ -354,7 +354,7 @@ func TestAdvanceTransitionsDeletesTheExpiredEvents(t *testing.T) {
 		}
 		emitEvents(t, n, id, def, "", 1)
 		before := committed(n)
-		if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
+		if err := n.AdvanceTransitions(t.Context(), clk.WallNow().Time()); err != nil {
 			t.Fatalf("AdvanceTransitions: %v", err)
 		}
 		if got := committed(n); fmt.Sprint(got) != fmt.Sprint(before) {
@@ -363,7 +363,7 @@ func TestAdvanceTransitionsDeletesTheExpiredEvents(t *testing.T) {
 		if _, err := clk.Advance(6 * time.Second); err != nil {
 			t.Fatal(err)
 		}
-		if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
+		if err := n.AdvanceTransitions(t.Context(), clk.WallNow().Time()); err != nil {
 			t.Fatalf("AdvanceTransitions: %v", err)
 		}
 		global := readStream(t, n.global, id)
@@ -381,7 +381,7 @@ func TestAdvanceTransitionsDeletesTheExpiredEvents(t *testing.T) {
 			t.Errorf("the shard of tenant-a has %d events at %v, want none", tenant.stats.VisibleCount, tenant.live)
 		}
 		before = committed(n)
-		if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
+		if err := n.AdvanceTransitions(t.Context(), clk.WallNow().Time()); err != nil {
 			t.Fatalf("AdvanceTransitions: %v", err)
 		}
 		if got := committed(n); fmt.Sprint(got) != fmt.Sprint(before) {
@@ -421,7 +421,7 @@ func TestASnapshotAfterTheNextExpiryWakesThePass(t *testing.T) {
 		def := catalog.Stream{OnFull: catalog.OnFullReject, MaxAge: opt.Some[ids.DurationMicros](1_000_000)}
 		id := createStream(t, n, "s", def)
 		emitEvents(t, n, id, def, "", 3)
-		if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
+		if err := n.AdvanceTransitions(t.Context(), clk.WallNow().Time()); err != nil {
 			t.Fatal(err)
 		}
 		// The goroutine of the timers of the executor reads the clock again
@@ -471,7 +471,7 @@ func TestThePassRetiresThePositionsThatTruncateLeft(t *testing.T) {
 		}
 		pass := func() {
 			t.Helper()
-			if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
+			if err := n.AdvanceTransitions(t.Context(), clk.WallNow().Time()); err != nil {
 				t.Fatalf("AdvanceTransitions: %v", err)
 			}
 		}
@@ -695,7 +695,7 @@ func TestTheMetricsOfTheStreams(t *testing.T) {
 		}
 		emitEvents(t, n, plainID, plain, "", 3)
 		// The scheduled events count in the events and their size.
-		emitScheduled(t, n, plainID, plain, "", 2, clk.Now().Add(time.Hour))
+		emitScheduled(t, n, plainID, plain, "", 2, clk.WallNow().Time().Add(time.Hour))
 		if err := emitQueue(t, n, q, 1, 10); err != nil {
 			t.Fatal(err)
 		}
@@ -832,7 +832,7 @@ func TestTheRetirementKeepsAScheduledEventAtALowPosition(t *testing.T) {
 		sh := shardOf(n, a)
 		pass := func() {
 			t.Helper()
-			if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
+			if err := n.AdvanceTransitions(t.Context(), clk.WallNow().Time()); err != nil {
 				t.Fatalf("AdvanceTransitions: %v", err)
 			}
 		}
@@ -843,7 +843,7 @@ func TestTheRetirementKeepsAScheduledEventAtALowPosition(t *testing.T) {
 			}})
 		}
 		// The scheduled event of a is at the position 0.
-		emitScheduled(t, n, id, def, a, 1, clk.Now().Add(time.Hour))
+		emitScheduled(t, n, id, def, a, 1, clk.WallNow().Time().Add(time.Hour))
 		emitEvents(t, n, id, def, a, 3)
 		emitEvents(t, n, id, def, b, 2)
 		truncate(b)
@@ -901,7 +901,7 @@ func TestAScheduledEventBecomesVisibleAfterARestart(t *testing.T) {
 		n := open()
 		def := catalog.Stream{OnFull: catalog.OnFullReject}
 		id := createStream(t, n, "s", def)
-		emitScheduled(t, n, id, def, "tenant-a", 2, clk.Now().Add(time.Minute))
+		emitScheduled(t, n, id, def, "tenant-a", 2, clk.WallNow().Time().Add(time.Minute))
 		if err := n.Close(t.Context(), false); err != nil {
 			t.Fatalf("close the node: %v", err)
 		}
@@ -914,7 +914,7 @@ func TestAScheduledEventBecomesVisibleAfterARestart(t *testing.T) {
 				t.Errorf("the node stopped the process with the codes %v", *codes)
 			}
 		}()
-		if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
+		if err := n.AdvanceTransitions(t.Context(), clk.WallNow().Time()); err != nil {
 			t.Fatal(err)
 		}
 		if got := readStream(t, shardOf(n, "tenant-a"), id).stats; got.ScheduledCount != 2 || visibleOn(t, n, id, "tenant-a", 1) {
@@ -923,7 +923,7 @@ func TestAScheduledEventBecomesVisibleAfterARestart(t *testing.T) {
 		if _, err := clk.Advance(time.Minute); err != nil {
 			t.Fatal(err)
 		}
-		if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
+		if err := n.AdvanceTransitions(t.Context(), clk.WallNow().Time()); err != nil {
 			t.Fatal(err)
 		}
 		if !visibleOn(t, n, id, "tenant-a", 1) || !visibleOn(t, n, id, "tenant-a", 2) {

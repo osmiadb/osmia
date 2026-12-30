@@ -280,13 +280,13 @@ func (f *fakeShards) LoadMetaAuthSnapshot() (authz.Snapshot, error) {
 	}
 	return f.authSnap, nil
 }
-func (f *fakeShards) Now() time.Time {
+func (f *fakeShards) WallNow() clock.Wall {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.now.IsZero() {
-		return clock.Real{}.Now()
+		return clock.Real{}.WallNow()
 	}
-	return f.now
+	return clock.WallOf(f.now)
 }
 
 func reasonOf(err error) reasons.Error {

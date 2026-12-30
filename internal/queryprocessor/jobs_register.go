@@ -336,7 +336,7 @@ func buildJobOwner(p *Processor, tx *txn.Tx, s *snapshots.Handle, principal auth
 		if err != nil {
 			return jobfmt.JobOwner{}, err
 		}
-		lp, af := auth.VerifyLiveCredential(principal, p.now(), authSnap.WithAuthEnabled(true))
+		lp, af := auth.VerifyLiveCredential(principal, p.wall.WallNow(), authSnap.WithAuthEnabled(true))
 		if af != nil {
 			return jobfmt.JobOwner{}, af
 		}

@@ -4,11 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/delivery"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -152,8 +152,8 @@ func (a deliveryAccess) LoadMetaAuthSnapshot() (authz.Snapshot, error) {
 	return snap, nil
 }
 
-func (a deliveryAccess) Now() time.Time {
-	return a.n.o.Clock.Now()
+func (a deliveryAccess) WallNow() clock.Wall {
+	return a.n.o.Clock.WallNow()
 }
 
 type deliveryShardView struct {

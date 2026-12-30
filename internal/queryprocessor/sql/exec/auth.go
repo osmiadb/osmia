@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/ddl"
@@ -95,7 +96,8 @@ func (d ddlExecutor) execAuth(p plan.Plan, now time.Time) (Result, error) {
 }
 
 func (d ddlExecutor) withLastAdminGuard(now time.Time, run func() error) error {
-	pre, err := ddl.CountUnboundAdminCredentials(d.tx, now)
+	nowWall := clock.WallOf(now)
+	pre, err := ddl.CountUnboundAdminCredentials(d.tx, nowWall)
 	if err != nil {
 		return err
 	}
@@ -103,12 +105,12 @@ func (d ddlExecutor) withLastAdminGuard(now time.Time, run func() error) error {
 		return err
 	}
 	if pre >= 1 {
-		d.registerLastAdminCheck(now)
+		d.registerLastAdminCheck(nowWall)
 	}
 	return nil
 }
 
-func (d ddlExecutor) registerLastAdminCheck(now time.Time) {
+func (d ddlExecutor) registerLastAdminCheck(now clock.Wall) {
 	d.tx.DeferDDLCheck(func(catalog.Reader) error {
 		post, err := ddl.CountUnboundAdminCredentials(d.tx, now)
 		if err != nil {

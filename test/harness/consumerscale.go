@@ -193,10 +193,10 @@ type scaleClock struct {
 	elapsed time.Duration
 }
 
-func (c *scaleClock) Now() time.Time {
+func (c *scaleClock) WallNow() clock.Wall {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.now
+	return clock.WallOf(c.now)
 }
 
 func (c *scaleClock) MonoNow() clock.Mono {
@@ -311,7 +311,7 @@ func (s *scaleNode) emit(tn, stream string, n, payload int, key string) error {
 // pass runs a pass of the node over the times of its Streams and Consumers:
 // the backfill of a new Consumer, among others. Then the node is quiet.
 func (s *scaleNode) pass() error {
-	return s.n.AdvanceTransitions(s.ctx, s.clock.Now())
+	return s.n.AdvanceTransitions(s.ctx, s.clock.WallNow().Time())
 }
 
 // quiet runs the background work of the node until it is quiet: no step
@@ -322,18 +322,19 @@ func (s *scaleNode) quiet() { s.ex.RunUntilQuiet() }
 // deadline of the background work, and runs the work there until it is
 // quiet, so that each step runs at its time, as on a node whose clock runs.
 func (s *scaleNode) runFor(d time.Duration) {
-	end := s.clock.Now().Add(d)
+	end := s.clock.WallNow().Add(d)
 	for {
 		s.quiet()
-		now := s.clock.Now()
+		now := s.clock.WallNow()
 		if !now.Before(end) {
 			return
 		}
 		_, next := s.ex.Quiet()
-		if next.IsZero() || next.After(end) {
-			next = end
+		nextWall := clock.WallOf(next)
+		if nextWall.IsZero() || nextWall.After(end) {
+			nextWall = end
 		}
-		s.clock.advance(next.Sub(now))
+		s.clock.advance(nextWall.Time().Sub(now.Time()))
 	}
 }
 

@@ -30,7 +30,7 @@ func TestAfterRunsAtOnceOnOSClockAdvance(t *testing.T) {
 		if p.runs.Load() != 1 {
 			t.Fatalf("after wake, runs = %d, want 1", p.runs.Load())
 		}
-		jump := (clock.Real{}).Now().UTC().Add(2 * time.Hour)
+		jump := (clock.Real{}).WallNow().Time().UTC().Add(2 * time.Hour)
 		defer testport.SetOSClock(jump)()
 		synctest.Wait()
 		if p.runs.Load() != 1 {
@@ -78,7 +78,7 @@ func TestRunUntilQuietIgnoresOSClockSetForAfter(t *testing.T) {
 				task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
 				task.Wake()
 				wantSteps(t, ex.RunUntilQuiet(), map[string]int{"probe": 1})
-				jump := (clock.Real{}).Now().UTC().Add(74 * 365 * 24 * time.Hour)
+				jump := (clock.Real{}).WallNow().Time().UTC().Add(74 * 365 * 24 * time.Hour)
 				defer testport.SetOSClock(jump)()
 				begun := clock.Monotonic()
 				wantSteps(t, ex.RunUntilQuiet(), map[string]int{})

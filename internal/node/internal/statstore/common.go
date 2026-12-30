@@ -225,7 +225,7 @@ func (s *shardCore[T, K, V]) now() time.Time {
 			return t
 		}
 	}
-	return s.clk.Now()
+	return s.clk.WallNow().Time()
 }
 
 func (s *shardCore[T, K, V]) currentPeriod() ids.StatsPeriodStart {

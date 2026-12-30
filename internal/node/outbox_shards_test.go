@@ -651,7 +651,7 @@ func TestReceiverDiskFullHoldsDeliverAndRecoveryResumes(t *testing.T) {
 		checkStored(t, n, events, b, firstIDs)
 
 		// Cleanup ops (e.g. RetireDedup) remain allowed while DISK_FULL is active.
-		if err := n.outbox.Transport().Retire(t.Context(), tenantOf(b), firstIDs, opt.Some(ids.StampOf(vc.Now().Add(time.Microsecond)))); err != nil {
+		if err := n.outbox.Transport().Retire(t.Context(), tenantOf(b), firstIDs, opt.Some(ids.StampOf(vc.WallNow().Time().Add(time.Microsecond)))); err != nil {
 			t.Fatalf("Retire during DISK_FULL failed: %v", err)
 		}
 

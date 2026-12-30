@@ -58,7 +58,7 @@ func newJWTMatrixEnv(t *testing.T) *jwtMatrixEnv {
 		authMatrixEnv: e,
 		key:           key,
 		srv:           srv,
-		exp:           (clock.Real{}).Now().Add(time.Hour).Unix(),
+		exp:           (clock.Real{}).WallNow().Time().Add(time.Hour).Unix(),
 	}
 }
 

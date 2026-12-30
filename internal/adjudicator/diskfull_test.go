@@ -22,7 +22,7 @@ func TestDiskFullGatePoliciesStrictModeAndDefects(t *testing.T) {
 		Journal:       j,
 		Clock:         fixedClock{},
 		IsDiskFull:    func() bool { return full },
-		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) },
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) },
 	})
 
 	// RejectClient fails with DISK_FULL and records the scene.
@@ -66,7 +66,7 @@ func TestDiskFullGatePoliciesStrictModeAndDefects(t *testing.T) {
 		Clock:                      fixedClock{},
 		IsDiskFull:                 func() bool { return false },
 		StrictClientDiskFullPolicy: true,
-		DeletableUpTo:              func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) },
+		DeletableUpTo:              func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) },
 	})
 	if _, err := strict.Commit(t.Context(), write(0, "x")); err == nil {
 		t.Fatal("unset policy write in strict mode succeeded, want error")
@@ -192,7 +192,7 @@ func TestMutationlessFenceWritePassesThroughDiskFullGate(t *testing.T) {
 		Clock:                      fixedClock{},
 		IsDiskFull:                 func() bool { return true },
 		StrictClientDiskFullPolicy: true,
-		DeletableUpTo:              func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.Now()) },
+		DeletableUpTo:              func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) },
 	})
 	tn := keyspace.ForTenant(testTenantType, "t1")
 	tok := fenceToken(t, 1)

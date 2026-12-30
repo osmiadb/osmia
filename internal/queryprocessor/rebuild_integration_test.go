@@ -116,7 +116,7 @@ func qpOpenTx(t *testing.T, p *Processor) (*txn.Tx, func()) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := snapshots.OpenHandle(view, p.snapshots, p.wall.Now(), p.wall.MonoNow(), p.catalogs)
+	h := snapshots.OpenHandle(view, p.snapshots, p.wall.WallNow().Time(), p.wall.MonoNow(), p.catalogs)
 	req := account.NewRequest(t.Context(), tenant.Key{}, account.User)
 	tx := txn.New(h, p.txLeader(nil), req)
 	return tx, func() { _ = tx.Close() }

@@ -634,7 +634,7 @@ func TestCompletedRecordedUnderDiskFull(t *testing.T) {
 		Journal: e.j, Clock: e.clk, ReadChunk: e.cs.read, ReadState: e.cs.readState,
 		IsDiskFull:    func() bool { return full },
 		Consumers:     consumersOf(func(context.Context, logentry.LSN) (ConsumerSet, error) { return e.set, nil }),
-		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(e.clk.Now()) },
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(e.clk.WallNow().Time()) },
 	})
 	e.mustCommit(t, e.event(1, "acme", "a"))
 	e.run(t, commitrequest.ConsumerBackfill{Stream: 1, Consumer: c.ID})
@@ -999,7 +999,7 @@ func newSpiedConsumerEnv(set *testSet) (*consumerEnv, *readSpyStats) {
 			},
 			NextDue: func(commitrequest.NextDue) {},
 		}),
-		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(e.clk.Now()) },
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(e.clk.WallNow().Time()) },
 	})
 	return e, stats
 }

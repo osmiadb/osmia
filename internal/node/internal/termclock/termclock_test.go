@@ -21,7 +21,7 @@ import (
 
 type fixedClock struct{ now time.Time }
 
-func (c fixedClock) Now() time.Time      { return c.now }
+func (c fixedClock) WallNow() clock.Wall { return clock.WallOf(c.now) }
 func (c fixedClock) MonoNow() clock.Mono { return clock.MonoFromElapsed(0) }
 
 func FuzzDecodeWatermarkFloor(f *testing.F) {

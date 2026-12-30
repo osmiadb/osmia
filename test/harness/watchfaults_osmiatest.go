@@ -122,7 +122,7 @@ func watchDiskFullFaultRun(ctx context.Context, root string, s Seed, defects []s
 			return nil, fmt.Errorf("system.watches rows for m34.df.kill = %+v, want 1 UUID", swRows)
 		}
 		killUUID := *swRows[0][0].UUID
-		killAt := clock.Real{}.Now()
+		killAt := clock.Real{}.WallNow().Time()
 		killResp, err := e.grpcClient.db.Control(ctx, &osmiav1.ControlRequest{Sql: fmt.Sprintf("KILL WATCH '%s'", killUUID)})
 		if err != nil {
 			return nil, fmt.Errorf("KILL WATCH under DISK_FULL: %w", err)
@@ -130,11 +130,11 @@ func watchDiskFullFaultRun(ctx context.Context, root string, s Seed, defects []s
 		if !killResp.GetChanged() {
 			return nil, fmt.Errorf("KILL WATCH %s under DISK_FULL returned Changed=false", killUUID)
 		}
-		killDone := clock.Real{}.Now()
+		killDone := clock.Real{}.WallNow().Time()
 		if _, ok := waitWatchResult(ws, watchWaitLimit); !ok {
 			return nil, errors.New("watchDiskFull Watch did not terminate after KILL WATCH")
 		}
-		postKill := clock.Real{}.Now()
+		postKill := clock.Real{}.WallNow().Time()
 
 		// Restore free space and run a post-recovery write + causal min_watermark read.
 		if _, err := e.ctl.do(controlRequest{Op: "space", Name: testport.DiskSpace, Mode: "avail", AvailBytes: new(uint64(harnessDefaultAvailBytes))}); err != nil {

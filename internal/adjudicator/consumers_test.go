@@ -119,7 +119,7 @@ func newConsumerEnvWithBudget(set *testSet, schedBytes int64) *consumerEnv {
 			NextDue: func(commitrequest.NextDue) {},
 		}),
 		MaxConsumerSchedBytes: schedBytes,
-		DeletableUpTo:         func() ids.EpochMicros { return ids.EpochMicrosOf(e.clk.Now()) },
+		DeletableUpTo:         func() ids.EpochMicros { return ids.EpochMicrosOf(e.clk.WallNow().Time()) },
 	})
 	return e
 }
@@ -833,7 +833,7 @@ func TestTheDeliveriesKeepTheRulesOfTheStateOfAConsumer(t *testing.T) {
 							m.stale = append(m.stale, old)
 						}
 						m.state[id], m.count[id], m.receipt[id] = "delivering", d.DeliverCount, d
-						m.due[id] = int64(ids.DurationMicros(e.clk.Now().UnixMicro()) + d.AckWaitMicros)
+						m.due[id] = int64(ids.DurationMicros(e.clk.WallNow().Time().UnixMicro()) + d.AckWaitMicros)
 					}
 				case r < 8:
 					var idList [][16]byte
@@ -865,7 +865,7 @@ func TestTheDeliveriesKeepTheRulesOfTheStateOfAConsumer(t *testing.T) {
 						m.stale = append(m.stale, d)
 						delete(m.receipt, id)
 					} else {
-						m.due[id] = int64(ids.DurationMicros(e.clk.Now().UnixMicro()) + c.AckWaitMicros)
+						m.due[id] = int64(ids.DurationMicros(e.clk.WallNow().Time().UnixMicro()) + c.AckWaitMicros)
 					}
 				default:
 					e.clk.add(time.Duration(rnd.IntN(8)) * time.Second)
@@ -1146,7 +1146,7 @@ func TestTheLimitsOfTheDLQDeleteItsOldestEvents(t *testing.T) {
 				t.Fatal(err)
 			}
 			if i == 0 {
-				termed = append(termed, e.clk.Now())
+				termed = append(termed, e.clk.WallNow().Time())
 			}
 		}
 		ds = append(ds, got...)
@@ -1211,7 +1211,7 @@ func TestTheBackfillOfALimitsConsumerAddsEachEventOnce(t *testing.T) {
 	// A new leader on the same state runs the backfill from the start.
 	e.a = Start(Config{Journal: e.j, Clock: e.clk, ReadChunk: e.cs.read, ReadState: e.cs.readState, Floor: e.j.last, CatalogVersion: e.set.catalog, LeaderTime: opt.Some(ids.StampOf(e.clk.now)),
 		Consumers:     consumersOf(func(context.Context, logentry.LSN) (ConsumerSet, error) { return e.set, nil }),
-		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(e.clk.Now()) }})
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(e.clk.WallNow().Time()) }})
 	e.mustCommit(t, e.event(1, "t1", ""))
 	e.run(t, commitrequest.ConsumerBackfill{Stream: 1, Consumer: c.ID})
 	st := e.checkConsumer(t, c)
@@ -2252,12 +2252,12 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]i
 				m.reached["NAK at max_deliver"]++
 			case action == commitrequest.SettleNak && hasDelay:
 				ev.status = refRetry
-				ev.dueAt = e.clk.Now().UnixMicro() + delay.Microseconds()
+				ev.dueAt = e.clk.WallNow().Time().UnixMicro() + delay.Microseconds()
 				m.reached[map[bool]string{true: "NAK with no delay", false: "NAK with a delay"}[delay == 0]]++
 			case action == commitrequest.SettleNak:
 				ev.status = refRetry
 				m.reached["NAK with backoff"]++
-				ev.dueAt = m.readDue(t, e, c, ev, e.clk.Now().UnixMicro())
+				ev.dueAt = m.readDue(t, e, c, ev, e.clk.WallNow().Time().UnixMicro())
 			}
 		case r == 11 || r == 12:
 			e.clk.add(time.Duration(500*(1+rnd.IntN(7))) * time.Millisecond)
@@ -2793,14 +2793,14 @@ func TestAnExtensionPastTheEndOfTimestampFails(t *testing.T) {
 		return e.checkConsumer(t, c).tenants[string(part)].inflight[r.EventID]
 	}
 	before := inflight()
-	edge := ids.DurationMicros(e.clk.Now().UnixMicro()) + c.AckWaitMicros
+	edge := ids.DurationMicros(e.clk.WallNow().Time().UnixMicro()) + c.AckWaitMicros
 	if err := extend(int64(edge - 1)); !hasReason(err, reasons.ValueOutOfRange) {
 		t.Fatalf("an extension past the end of TIMESTAMP = %v, want VALUE_OUT_OF_RANGE", err)
 	}
 	if after := inflight(); !reflect.DeepEqual(after, before) {
 		t.Fatalf("after the extension that failed, the delivery is %+v, want %+v", after, before)
 	}
-	edge = ids.DurationMicros(e.clk.Now().UnixMicro()) + c.AckWaitMicros
+	edge = ids.DurationMicros(e.clk.WallNow().Time().UnixMicro()) + c.AckWaitMicros
 	if err := extend(int64(edge)); err != nil {
 		t.Fatalf("an extension up to the end of TIMESTAMP = %v", err)
 	}
@@ -3480,7 +3480,7 @@ func TestANewLeaderGoesOnWithTheBackfillOfASeek(t *testing.T) {
 	}
 	e.a = Start(Config{Journal: e.j, Clock: e.clk, ReadChunk: e.cs.read, ReadState: e.cs.readState, Floor: e.j.last, CatalogVersion: e.set.catalog, LeaderTime: opt.Some(ids.StampOf(e.clk.now)),
 		Consumers:     consumersOf(func(context.Context, logentry.LSN) (ConsumerSet, error) { return e.set, nil }),
-		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(e.clk.Now()) }})
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(e.clk.WallNow().Time()) }})
 	e.backfillAll(t, c)
 	got := map[[16]byte]int{}
 	for _, d := range e.deliverAll(t, c, 4, commitrequest.MaxDeliveredEvents) {

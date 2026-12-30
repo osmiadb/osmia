@@ -139,10 +139,10 @@ func assertDBReason(t *testing.T, err error, want reasons.Error) {
 }
 
 func TestRegisterStreamReverifiesUnderMutexAndSeedDoesNotOverwrite(t *testing.T) {
-	now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	now := clock.WallOf(time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC))
 	r := New(clock.Real{})
 	p1, te1 := makePrincipal(t, 1, "t1", 1, authz.RoleAdmin(), opt.None[time.Time]())
-	p2, te2 := makePrincipal(t, 2, "t2", 1, authz.RoleReadAll(), opt.Some(now.Add(time.Minute)))
+	p2, te2 := makePrincipal(t, 2, "t2", 1, authz.RoleReadAll(), opt.Some(now.Add(time.Minute).Time()))
 
 	// Nil snapshot fails with LEADER_UNAVAILABLE.
 	if _, err := r.RegisterStream(StreamTransaction, p1, now, nil, nil); err == nil {
@@ -186,7 +186,7 @@ func TestRegisterStreamReverifiesUnderMutexAndSeedDoesNotOverwrite(t *testing.T)
 }
 
 func TestOnCatalogAppliedEvictsInvalidatedAndRevokedStreams(t *testing.T) {
-	now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	now := clock.WallOf(time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC))
 	customRole, err := authz.ParseRoleName("ops_admin")
 	if err != nil {
 		t.Fatal(err)
@@ -251,9 +251,9 @@ func TestExpiryTaskEvictsAtExactTimestamp(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		ex := backgroundtest.New(t, clk)
-		now := clk.Now()
+		now := clk.WallNow()
 		exp := now.Add(5 * time.Minute)
-		p, te := makePrincipal(t, 10, "expiring", 1, authz.RoleAdmin(), opt.Some(exp))
+		p, te := makePrincipal(t, 10, "expiring", 1, authz.RoleAdmin(), opt.Some(exp.Time()))
 
 		r := New(clk)
 		r.SeedSnapshot(stubSnap{enabled: true, tokens: map[ids.ObjectID]authz.TokenEntry{10: te}})
@@ -291,10 +291,10 @@ func TestRegisterStreamDuringExpireAtSchedulesNewExpiry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		ex := backgroundtest.New(t, clk)
-		now := clk.Now()
-		p1, te1 := makePrincipal(t, 1, "p1", 1, authz.RoleAdmin(), opt.Some(now.Add(time.Minute)))
-		p2, te2 := makePrincipal(t, 2, "p2", 1, authz.RoleAdmin(), opt.Some(now.Add(2*time.Minute)))
-		_, te3 := makePrincipal(t, 3, "p3", 1, authz.RoleAdmin(), opt.Some(now.Add(10*time.Minute)))
+		now := clk.WallNow()
+		p1, te1 := makePrincipal(t, 1, "p1", 1, authz.RoleAdmin(), opt.Some(now.Add(time.Minute).Time()))
+		p2, te2 := makePrincipal(t, 2, "p2", 1, authz.RoleAdmin(), opt.Some(now.Add(2*time.Minute).Time()))
+		_, te3 := makePrincipal(t, 3, "p3", 1, authz.RoleAdmin(), opt.Some(now.Add(10*time.Minute).Time()))
 
 		r := New(clk)
 		r.SeedSnapshot(stubSnap{enabled: true, tokens: map[ids.ObjectID]authz.TokenEntry{1: te1, 2: te2, 3: te3}})
@@ -313,7 +313,7 @@ func TestRegisterStreamDuringExpireAtSchedulesNewExpiry(t *testing.T) {
 		unreg1, err := r.RegisterStream(StreamTransaction, p1, now, func(e error) {
 			evicted1 = e
 			var rerr error
-			unreg2, rerr = r.RegisterStream(StreamTransaction, p2, clk.Now(), func(e2 error) { evicted2 = e2 }, nil)
+			unreg2, rerr = r.RegisterStream(StreamTransaction, p2, clk.WallNow(), func(e2 error) { evicted2 = e2 }, nil)
 			if rerr != nil {
 				t.Errorf("RegisterStream(p2 during ExpireAt): %v", rerr)
 			}
@@ -341,10 +341,10 @@ func TestRegisterStreamDuringExpireAtSchedulesNewExpiry(t *testing.T) {
 		assertDBReason(t, evicted2, reasons.Unauthenticated)
 
 		// Subcase B: later entry p3 remains in heap when earlier p2 is registered during p1's eviction.
-		base := clk.Now()
-		p1b, te1b := makePrincipal(t, 1, "p1", 1, authz.RoleAdmin(), opt.Some(base.Add(time.Minute)))
-		p2b, te2b := makePrincipal(t, 2, "p2", 1, authz.RoleAdmin(), opt.Some(base.Add(2*time.Minute)))
-		p3b, te3b := makePrincipal(t, 3, "p3", 1, authz.RoleAdmin(), opt.Some(base.Add(10*time.Minute)))
+		base := clk.WallNow()
+		p1b, te1b := makePrincipal(t, 1, "p1", 1, authz.RoleAdmin(), opt.Some(base.Add(time.Minute).Time()))
+		p2b, te2b := makePrincipal(t, 2, "p2", 1, authz.RoleAdmin(), opt.Some(base.Add(2*time.Minute).Time()))
+		p3b, te3b := makePrincipal(t, 3, "p3", 1, authz.RoleAdmin(), opt.Some(base.Add(10*time.Minute).Time()))
 		r.OnCatalogApplied(stubSnap{enabled: true, tokens: map[ids.ObjectID]authz.TokenEntry{1: te1b, 2: te2b, 3: te3b}}, 2, base)
 
 		var (
@@ -359,7 +359,7 @@ func TestRegisterStreamDuringExpireAtSchedulesNewExpiry(t *testing.T) {
 		unreg1b, err := r.RegisterStream(StreamTransaction, p1b, base, func(e error) {
 			ev1b = e
 			var rerr error
-			unreg2b, rerr = r.RegisterStream(StreamTransaction, p2b, clk.Now(), func(e2 error) { ev2b = e2 }, nil)
+			unreg2b, rerr = r.RegisterStream(StreamTransaction, p2b, clk.WallNow(), func(e2 error) { ev2b = e2 }, nil)
 			if rerr != nil {
 				t.Errorf("RegisterStream(p2b during ExpireAt): %v", rerr)
 			}
@@ -439,13 +439,13 @@ func TestJWTEvictionOnAlterDropRolesAndExpiry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		ex := backgroundtest.New(t, clk)
-		now := clk.Now()
+		now := clk.WallNow()
 		exp := now.Add(5 * time.Minute)
 
-		pAlt, eAlt := makeJWTPrincipal(t, 1, "iss_alt", 1, authz.RoleAdmin(), now.Add(time.Hour))
-		pDrop, eDrop := makeJWTPrincipal(t, 2, "iss_drop", 1, authz.RoleAdmin(), now.Add(time.Hour))
-		pExp, eExp := makeJWTPrincipal(t, 3, "iss_exp", 1, authz.RoleAdmin(), exp)
-		pRoles, eRoles := makeJWTPrincipal(t, 4, "iss_roles", 1, authz.RoleAdmin(), now.Add(time.Hour))
+		pAlt, eAlt := makeJWTPrincipal(t, 1, "iss_alt", 1, authz.RoleAdmin(), now.Add(time.Hour).Time())
+		pDrop, eDrop := makeJWTPrincipal(t, 2, "iss_drop", 1, authz.RoleAdmin(), now.Add(time.Hour).Time())
+		pExp, eExp := makeJWTPrincipal(t, 3, "iss_exp", 1, authz.RoleAdmin(), exp.Time())
+		pRoles, eRoles := makeJWTPrincipal(t, 4, "iss_roles", 1, authz.RoleAdmin(), now.Add(time.Hour).Time())
 
 		r := New(clk)
 		r.SeedSnapshot(stubSnap{
@@ -526,8 +526,8 @@ func TestJWTEvictionOnAlterDropRolesAndExpiry(t *testing.T) {
 func TestForcedOrderRegisterStreamVsOnCatalogAppliedJWT(t *testing.T) {
 	t.Run("apply_before_register_rejects", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
-			p, e := makeJWTPrincipal(t, 10, "iss_race", 1, authz.RoleAdmin(), now.Add(time.Hour))
+			now := clock.WallOf(time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC))
+			p, e := makeJWTPrincipal(t, 10, "iss_race", 1, authz.RoleAdmin(), now.Add(time.Hour).Time())
 			r := New(clock.Real{})
 			r.SeedSnapshot(stubSnap{enabled: true, issuers: map[ids.ObjectID]authz.IssuerEntry{10: e}})
 
@@ -561,8 +561,8 @@ func TestForcedOrderRegisterStreamVsOnCatalogAppliedJWT(t *testing.T) {
 
 	t.Run("register_before_apply_evicts", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
-			p, e := makeJWTPrincipal(t, 11, "iss_race2", 1, authz.RoleAdmin(), now.Add(time.Hour))
+			now := clock.WallOf(time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC))
+			p, e := makeJWTPrincipal(t, 11, "iss_race2", 1, authz.RoleAdmin(), now.Add(time.Hour).Time())
 			r := New(clock.Real{})
 			r.SeedSnapshot(stubSnap{enabled: true, issuers: map[ids.ObjectID]authz.IssuerEntry{11: e}})
 
@@ -603,7 +603,7 @@ func TestForcedOrderRegisterStreamVsOnCatalogAppliedJWT(t *testing.T) {
 
 func TestStreamCloneEvictionOnRevokeAndRoleLoss(t *testing.T) {
 	clk := clock.NewVirtual(clock.Real{})
-	now := clk.Now()
+	now := clk.WallNow()
 	r := New(clk)
 	p, te := makePrincipal(t, 42, "clone_adm", 1, authz.RoleAdmin(), opt.None[time.Time]())
 	r.SeedSnapshot(stubSnap{enabled: true, tokens: map[ids.ObjectID]authz.TokenEntry{42: te}})
@@ -631,9 +631,9 @@ func TestStreamWatchExpiryUnderBackgroundExecutor(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		ex := backgroundtest.New(t, clk)
-		now := clk.Now()
+		now := clk.WallNow()
 		exp := now.Add(3 * time.Minute)
-		p, te := makePrincipal(t, 99, "watch_exp", 1, authz.RoleReadAll(), opt.Some(exp))
+		p, te := makePrincipal(t, 99, "watch_exp", 1, authz.RoleReadAll(), opt.Some(exp.Time()))
 
 		r := New(clk)
 		r.SeedSnapshot(stubSnap{enabled: true, tokens: map[ids.ObjectID]authz.TokenEntry{99: te}})
@@ -742,7 +742,7 @@ func TestStreamWatchOnCatalogApplied10000RechecksInMemory(t *testing.T) {
 		selReq(identTenant): true,
 	}
 
-	now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	now := clock.WallOf(time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC))
 	p, te := makePrincipal(t, 1, "watch_tok", 1, authz.RoleReadAll(), opt.None[time.Time]())
 
 	var lookupsV1, lookupsV2 int
@@ -857,8 +857,8 @@ type wallJumpClock struct {
 	offset atomic.Int64
 }
 
-func (c *wallJumpClock) Now() time.Time {
-	return c.Virtual.Now().Add(time.Duration(c.offset.Load()))
+func (c *wallJumpClock) WallNow() clock.Wall {
+	return c.Virtual.WallNow().Add(time.Duration(c.offset.Load()))
 }
 
 func TestExpiryTaskEvictsWithinOneMinuteOnWallClockJump(t *testing.T) {
@@ -872,9 +872,9 @@ func TestExpiryTaskEvictsWithinOneMinuteOnWallClockJump(t *testing.T) {
 				t.Error(err)
 			}
 		})
-		now := clk.Now()
+		now := clk.WallNow()
 		exp := now.Add(2 * time.Hour)
-		p, te := makePrincipal(t, 42, "jump", 1, authz.RoleAdmin(), opt.Some(exp))
+		p, te := makePrincipal(t, 42, "jump", 1, authz.RoleAdmin(), opt.Some(exp.Time()))
 
 		r := New(clk)
 		r.SeedSnapshot(stubSnap{enabled: true, tokens: map[ids.ObjectID]authz.TokenEntry{42: te}})
@@ -920,9 +920,9 @@ func TestExpiryTaskEvictsTenSecondTokenAfterTenSeconds(t *testing.T) {
 				v := clock.NewVirtual(clock.Real{})
 				v.Freeze()
 				ex := backgroundtest.New(t, v)
-				now := v.Now()
+				now := v.WallNow()
 				exp := now.Add(10 * time.Second)
-				p, te := makePrincipal(t, 43, "short", 1, authz.RoleAdmin(), opt.Some(exp))
+				p, te := makePrincipal(t, 43, "short", 1, authz.RoleAdmin(), opt.Some(exp.Time()))
 
 				r := New(v)
 				r.SeedSnapshot(stubSnap{enabled: true, tokens: map[ids.ObjectID]authz.TokenEntry{43: te}})

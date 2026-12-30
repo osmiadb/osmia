@@ -46,7 +46,7 @@ func TestWriteCostSmallRowEightShards(t *testing.T) {
 		}
 
 		val := bytes.Repeat([]byte("v"), valueBytes)
-		start := clk.Now()
+		start := clk.WallNow().Time()
 		lastLSN := make([]logentry.LSN, numShards)
 		err := testworkers.Start(numShards, func(id int) error {
 			sh := shards[id]
@@ -54,7 +54,7 @@ func TestWriteCostSmallRowEightShards(t *testing.T) {
 			baseTime := time.Unix(1_700_000_000, 0)
 			for j := range perShard {
 				target := start.Add(time.Duration(j) * numShards * time.Second / commitsPerSec)
-				if wait := target.Sub(clk.Now()); wait > 0 {
+				if wait := target.Sub(clk.WallNow().Time()); wait > 0 {
 					sleep(wait)
 				}
 				ans, err := adj.Commit(t.Context(), commitrequest.Request{
@@ -99,7 +99,7 @@ func TestWriteCostSmallRowEightShards(t *testing.T) {
 		t.Logf("reserved=%d (%d MiB) memLimit=%d (%.1f MiB) flushed=%d (%.1f MiB) l0Merge=%d (%.1f MiB) steps=%v maxL0=%d closings=%d applyFlushes=%d wal=%+v elapsed=%s",
 			reserved, reserved>>20, memLimit, float64(memLimit)/(1<<20),
 			flushed, float64(flushed)/(1<<20), l0Merge, float64(l0Merge)/(1<<20),
-			allSteps, maxL0, closings, applyFlushes, snap, clk.Now().Sub(start))
+			allSteps, maxL0, closings, applyFlushes, snap, clk.WallNow().Time().Sub(start))
 
 		if reserved > maxReserved {
 			t.Errorf("Budget.Reserved() = %d, want <= %d", reserved, maxReserved)

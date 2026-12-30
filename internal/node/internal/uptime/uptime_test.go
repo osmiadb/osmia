@@ -29,7 +29,7 @@ type manualClock struct {
 	mono time.Duration
 }
 
-func (c *manualClock) Now() time.Time      { return c.now }
+func (c *manualClock) WallNow() clock.Wall { return clock.WallOf(c.now) }
 func (c *manualClock) MonoNow() clock.Mono { return clock.MonoFromElapsed(c.mono) }
 
 func (c *manualClock) set(t time.Time) { c.now = t }

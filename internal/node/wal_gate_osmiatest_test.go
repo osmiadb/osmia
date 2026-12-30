@@ -526,7 +526,7 @@ func TestWALGateCheckpointBetweenCutAndTurnStartsNextWithoutTimer(t *testing.T) 
 		if n.checkpointer.Pending() >= amount {
 			t.Fatalf("initial pending = %d, want < %d", n.checkpointer.Pending(), amount)
 		}
-		startTime := clk.Now()
+		startTime := clk.WallNow().Time()
 
 		var cuts atomic.Int32
 		afterCutEntered := make(chan struct{})
@@ -652,8 +652,8 @@ func TestWALGateCheckpointBetweenCutAndTurnStartsNextWithoutTimer(t *testing.T) 
 		}
 		synctest.Wait()
 		n.o.Executor.RunUntilQuiet()
-		if !clk.Now().Equal(startTime) {
-			t.Fatalf("clock moved from %v to %v", startTime, clk.Now())
+		if !clk.WallNow().Time().Equal(startTime) {
+			t.Fatalf("clock moved from %v to %v", startTime, clk.WallNow().Time())
 		}
 		if got := n.checkpointer.Pending(); got == 0 || got >= amount {
 			t.Fatalf("final Pending = %d (amount=%d), want only the small waiting entry in (0, %d)", got, amount, amount)

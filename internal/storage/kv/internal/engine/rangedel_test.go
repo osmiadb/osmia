@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
@@ -85,9 +86,9 @@ type countingClock struct {
 	reads int
 }
 
-func (c *countingClock) Now() time.Time {
+func (c *countingClock) WallNow() clock.Wall {
 	c.reads++
-	return c.TestClock.Now()
+	return c.TestClock.WallNow()
 }
 
 // TestTheEngineReadsTheClockOnlyAtTheOpenADeleteOfARangeAndAStep counts the
@@ -196,7 +197,7 @@ func TestTheFlushAppliesTheDeletedRangeToEachSlice(t *testing.T) {
 	o := options(mem, mergeFixed(), nil)
 	o.Timeline = LiveTimeline{
 		ID:  base.TimelineID{1},
-		Now: func() time.Duration { return max(0, o.Clock.Now().Sub(Start)) },
+		Now: func() time.Duration { return max(0, o.Clock.WallNow().Time().Sub(Start)) },
 	}
 	e := mustOpen(t, o)
 	f1, f2, f3, f5, f4 := layoutTimes(t, e)
@@ -364,7 +365,7 @@ func TestAfterTheOpenAnOldTimeCountsFromTheOpen(t *testing.T) {
 	c.Advance(72 * time.Hour)
 	o.Timeline = LiveTimeline{
 		ID:  base.TimelineID{2},
-		Now: func() time.Duration { return max(0, c.Now().Sub(Start)) },
+		Now: func() time.Duration { return max(0, c.WallNow().Time().Sub(Start)) },
 	}
 	e = mustOpen(t, o)
 	next := func() step { return nextStep(e.current(), false, e.tick(), false, &e.fixed) }
@@ -643,7 +644,7 @@ func deletedBytesLeave(t *testing.T) error {
 	// The delete waits in its memtable until the freeze. The flush stamps
 	// the narrowed file with the time of the Write, so the rewrite comes
 	// RewriteStartAge after the Write.
-	start := c.Now()
+	start := c.WallNow().Time()
 	mustWrite(t, e, "", delRange("m", "n"))
 	c.Advance(30 * time.Minute)
 	if err := e.Freeze(); err != nil {

@@ -127,7 +127,7 @@ func TestStreamErasePersistsUptimeBeforeCheckpointAndFallsBackWhenMissing(t *tes
 				commitrequest.StreamTruncate{Stream: logentry.StreamID(sid), Tenant: keyspace.ForTenant(testTenantType, a)},
 			},
 		})
-		if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
+		if err := n.AdvanceTransitions(t.Context(), clk.WallNow().Time()); err != nil {
 			t.Fatalf("AdvanceTransitions: %v", err)
 		}
 
@@ -215,7 +215,7 @@ func TestInstallSnapshotReplacesShardUptimeStamps(t *testing.T) {
 				commitrequest.StreamTruncate{Stream: logentry.StreamID(sid), Tenant: keyspace.ForTenant(testTenantType, a)},
 			},
 		})
-		if err := src.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
+		if err := src.AdvanceTransitions(t.Context(), clk.WallNow().Time()); err != nil {
 			t.Fatalf("AdvanceTransitions: %v", err)
 		}
 
@@ -415,7 +415,7 @@ func TestZeroWriteDropSyncsAndErasesWithoutPostDropRequest(t *testing.T) {
 					t.Fatal(err)
 				}
 				emitCanaryEvent(t, sh, def.ID, *def, "dlq_zero_t", 4, []byte("keep"))
-				if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
+				if err := n.AdvanceTransitions(t.Context(), clk.WallNow().Time()); err != nil {
 					t.Fatal(err)
 				}
 				updated := def.Clone()

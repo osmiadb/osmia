@@ -192,7 +192,53 @@ func FuzzConsumerKeys(f *testing.F) {
 				t.Fatalf("the key %s is in the range of another tenant", ck.name)
 			}
 		}
+		cuts := []ids.EpochMicros{ids.EpochMicros(at), math.MaxInt64}
+		if at > math.MinInt64 {
+			cuts = append(cuts, ids.EpochMicros(at-1))
+		}
+		for _, ck := range all {
+			for _, cut := range cuts {
+				after := consumerkey.ConsumerWaitDueAfterSpan(ids.ObjectID(consumer), cut)
+				want := ck.name == "wait due" && ids.EpochMicros(at) > cut
+				if got := after.Contains(ck.key); got != want {
+					t.Fatalf("ConsumerWaitDueAfterSpan(%d, %d).Contains(%s at %d) = %v, want %v", consumer, cut, ck.name, at, got, want)
+				}
+			}
+		}
 	})
+}
+
+func TestConsumerWaitDueAfterSpanBounds(t *testing.T) {
+	k := keyOf(t)
+	const targetID = ids.ObjectID(4)
+	cuts := []ids.EpochMicros{math.MinInt64, -1, 0, 1, math.MaxInt64 - 1, math.MaxInt64}
+	tenants := []keyspace.Tenant{keyspace.ForTenant(testTenantType, "a"), keyspace.NoTenant()}
+	for _, cut := range cuts {
+		span := consumerkey.ConsumerWaitDueAfterSpan(targetID, cut)
+		if cut == math.MaxInt64 {
+			if !bytes.Equal(span.Start, span.End) {
+				t.Fatalf("ConsumerWaitDueAfterSpan(%d, MaxInt64) = [%x, %x), want empty span", targetID, span.Start, span.End)
+			}
+		}
+		times := []ids.EpochMicros{math.MinInt64, cut, math.MaxInt64}
+		if cut > math.MinInt64 {
+			times = append(times, cut-1)
+		}
+		if cut < math.MaxInt64 {
+			times = append(times, cut+1)
+		}
+		for _, at := range times {
+			for _, tn := range tenants {
+				for _, cid := range []ids.ObjectID{targetID - 1, targetID, targetID + 1} {
+					key := k(consumerkey.ConsumerWaitDueKey(cid, at, tn))
+					want := cid == targetID && at > cut
+					if got := span.Contains(key); got != want {
+						t.Errorf("ConsumerWaitDueAfterSpan(%d, %d).Contains(cid=%d, at=%d, hasTenant=%v) = %v, want %v", targetID, cut, cid, at, tn.HasTenant(), got, want)
+					}
+				}
+			}
+		}
+	}
 }
 
 // The keys of each index are in the order of their parts: the times, also

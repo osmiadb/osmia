@@ -422,12 +422,16 @@ func (r *Runner) WakeForCommit(shardID ids.ShardID, req commitrequest.Request, a
 	}
 }
 
+type keyScanner interface {
+	Scan(lower, upper []byte, fn func(key, value []byte) error) error
+}
+
 // FirstKey returns a cloned copy of the first key in span, or None when span
 // is empty.
-func FirstKey(v *statemachine.View, span keyspace.Span) (opt.Val[[]byte], error) {
+func FirstKey(s keyScanner, span keyspace.Span) (opt.Val[[]byte], error) {
 	var key []byte
 	found := false
-	err := v.Scan(span.Start, span.End, func(k, _ []byte) error {
+	err := s.Scan(span.Start, span.End, func(k, _ []byte) error {
 		key, found = bytes.Clone(k), true
 		return errEnough
 	})

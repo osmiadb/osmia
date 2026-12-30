@@ -16,6 +16,9 @@
 //   - Runner.RunConsumers finishes a consumer work item only when the commit
 //     answer has More=false; after ConsumerExpire finishes it notifies
 //     ConsumersReady so delivery resumes.
+//   - For each Consumer that it reaches, Runner.RunConsumers pends the earliest
+//     indexed wait-due time after now, also when an overdue key is ahead of
+//     it, and pends no wait-due time at or before now.
 //   - Runner.RunSchedules fires each due schedule at most once per pass on the
 //     global shard, recording NextDue on the pass cursor so subsequent firings
 //     are not lost behind concurrent triggers or settlements.
@@ -563,7 +566,7 @@ func (r *Runner) CommitOf(ctx context.Context, shardID ids.ShardID, op commitreq
 }
 
 // RunConsumers runs the first due consumer backfill or expiry step on sh.
-// now is leader wall clock time (used for waitDue); deletable is
+// now is leader wall clock time (used for waitWork); deletable is
 // DeletableUpTo() (used for dead_letter_max_age and completed_max_age).
 func (r *Runner) RunConsumers(ctx context.Context, sh streamupkeep.Shard, v *statemachine.View, now, deletable ids.EpochMicros, p *streamupkeep.Pass) (bool, error) {
 	cs, shOK := r.shards[sh.ID]
@@ -617,16 +620,15 @@ func (r *Runner) RunConsumers(ctx context.Context, sh streamupkeep.Shard, v *sta
 		if at, ok := compAt.Get(); ok && at > deletable {
 			p.PendDelete(at)
 		}
-		waitDueOpt, err := waitDue(v, id)
+		ready, nextWait, err := waitWork(v, id, now)
 		if err != nil {
 			return false, err
 		}
-		if waitAt, ok := waitDueOpt.Get(); ok {
-			if waitAt <= now {
-				r.consumersReady(sh.ID, []ids.ObjectID{id})
-			} else {
-				p.Pend(waitAt)
-			}
+		if ready {
+			r.consumersReady(sh.ID, []ids.ObjectID{id})
+		}
+		if at, ok := nextWait.Get(); ok {
+			p.Pend(at)
 		}
 		coldInflight := !st.Loaded && meta.ShardDeliveringCount > 0 && !defectOn(defectConsumerColdStartIgnoresInflight)
 		w := streamupkeep.Work{Kind: streamupkeep.ConsumerExpireWork, ID: id}
@@ -729,8 +731,13 @@ func consumerMeta(v *statemachine.View, id ids.ObjectID) (opt.Val[consumerkey.Co
 	return opt.Some(m), nil
 }
 
-func waitDue(v *statemachine.View, id ids.ObjectID) (opt.Val[ids.EpochMicros], error) {
-	first, err := streamupkeep.FirstKey(v, consumerkey.ConsumerWaitDueSpan(id))
+type keyScanner interface {
+	Scan(lower, upper []byte, fn func(key, value []byte) error) error
+}
+
+// firstWaitDue returns the time of the first wait-due key in span.
+func firstWaitDue(s keyScanner, span keyspace.Span) (opt.Val[ids.EpochMicros], error) {
+	first, err := streamupkeep.FirstKey(s, span)
 	if err != nil {
 		return opt.None[ids.EpochMicros](), err
 	}
@@ -743,6 +750,27 @@ func waitDue(v *statemachine.View, id ids.ObjectID) (opt.Val[ids.EpochMicros], e
 		return opt.None[ids.EpochMicros](), err
 	}
 	return opt.Some(at), nil
+}
+
+// waitWork reports whether a waiting event of the Consumer id is due at now,
+// and returns the earliest indexed time after now at which one is due.
+func waitWork(s keyScanner, id ids.ObjectID, now ids.EpochMicros) (ready bool, next opt.Val[ids.EpochMicros], err error) {
+	first, err := firstWaitDue(s, consumerkey.ConsumerWaitDueSpan(id))
+	if err != nil {
+		return false, opt.None[ids.EpochMicros](), err
+	}
+	at, ok := first.Get()
+	if !ok {
+		return false, opt.None[ids.EpochMicros](), nil
+	}
+	if at > now {
+		return false, opt.Some(at), nil
+	}
+	next, err = firstWaitDue(s, consumerkey.ConsumerWaitDueAfterSpan(id, now))
+	if err != nil {
+		return false, opt.None[ids.EpochMicros](), err
+	}
+	return true, next, nil
 }
 
 // dlqDue returns when the oldest DLQ event of c passes dead_letter_max_age (if

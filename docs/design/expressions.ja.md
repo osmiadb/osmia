@@ -227,7 +227,7 @@ WHERE created_at >= to_timestamp($target_date, $tz)
   AND created_at <  to_timestamp($target_date + INTERVAL '1 day', $tz);
 ```
 
-* トランザクション開始時刻の決まり方、リーダー時計の単調性、テスト時の仮想時計の振る舞いは、[トランザクションの時刻](transactions.ja.md#トランザクションの時刻)にある。
+* `NOW()` が返す時刻の決まり方、OS の時計が狂ったときの振る舞い、テスト時の仮想時計の振る舞いは、[時刻](transactions.ja.md#時刻)にある。
 * DML のジョブの中の `NOW()` は、[処理のしかた](jobs.ja.md#処理のしかた)にある。
 * 評価した瞬間の時刻を返す関数と、コミットした時刻を行に書き込む機能は持たない。変更をコミット順に追いかける場合は Stream を使う。
 * 名目型の引数と結果の型は、[名目型](types.ja.md#名目型)にある。

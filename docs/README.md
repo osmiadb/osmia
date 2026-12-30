@@ -45,7 +45,7 @@ The specification is what a user or an operator can depend on. It exists because
 | [Types](design/types.ja.md) | The type system, `NULL`, literals, `CAST`, rules for each type, and nominal types (`CREATE TYPE`) and tenant types (`CREATE TENANT TYPE`) |
 | [Expressions and functions](design/expressions.ja.md) | Operators, following links and multi-field projections, conditional expressions, nested results, parameter type inference, evaluation order, and built-in scalar, aggregate, and table-valued functions |
 | [SQL](design/sql.ja.md) | Syntax notation, lexical rules, list of SQL statements (including extensions) and how to send them, SQL scope, execution rules including named parameters, `OPTIONAL`, and `ORDER BY SWITCH`, `EXPLAIN`, statement results and `assert`, and upsert |
-| [Transactions](design/transactions.ja.md) | Serializable isolation, batch and interactive transactions (including read-only snapshots), conflicts, results, transaction time, and idempotency keys |
+| [Transactions](design/transactions.ja.md) | Serializable isolation, batch and interactive transactions (including read-only snapshots), conflicts, results, time, and idempotency keys |
 | [Tenants](design/tenants.ja.md) | Tenant types, `TENANT KEY`, and tenant IDs, design patterns for multiple tenant axes, data with no tenant, rules for transactions and credentials, and `TRUNCATE`, `PURGE`, and `FENCE` |
 | [Schema changes](design/schema-changes.ja.md) | DDL and transactions, online changes, converting column values, and drops |
 | [Jobs](design/jobs.ja.md) | Kinds of jobs, registration, background `UPDATE`, `DELETE`, and `INSERT ... SELECT`, states, and operations |

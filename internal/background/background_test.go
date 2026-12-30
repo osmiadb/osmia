@@ -145,12 +145,12 @@ func TestMoreRunsTheNextStepAtOnce(t *testing.T) {
 	})
 }
 
-func TestDeadlineRunsTheTaskOnTheVirtualClock(t *testing.T) {
+func TestAfterRunsTheTaskOnTheVirtualClock(t *testing.T) {
 	inBoth(t, func(t *testing.T, ex *background.Executor, v *clock.Virtual) {
 		at := v.Now().Add(10 * time.Second)
 		p := &probe{next: func(run int64) (background.Next, error) {
 			if run == 1 {
-				return background.Next{At: at}, nil
+				return background.Next{After: 10 * time.Second}, nil
 			}
 			return background.Next{}, nil
 		}}
@@ -175,14 +175,14 @@ func TestDeadlineRunsTheTaskOnTheVirtualClock(t *testing.T) {
 	})
 }
 
-func TestEarlierDeadlineRunsFirst(t *testing.T) {
+func TestEarlierAfterRunsFirst(t *testing.T) {
 	inBoth(t, func(t *testing.T, ex *background.Executor, v *clock.Virtual) {
 		start := v.Now()
 		var order []string
 		register := func(name string, after time.Duration) *background.Task {
 			p := &probe{next: func(run int64) (background.Next, error) {
 				if run == 1 {
-					return background.Next{At: start.Add(after)}, nil
+					return background.Next{After: after}, nil
 				}
 				order = append(order, name)
 				return background.Next{}, nil
@@ -214,35 +214,24 @@ func TestEarlierDeadlineRunsFirst(t *testing.T) {
 	})
 }
 
-func TestDeadlineThatCameIsNow(t *testing.T) {
-	inBoth(t, func(t *testing.T, ex *background.Executor, v *clock.Virtual) {
-		p := &probe{next: func(run int64) (background.Next, error) {
-			if run == 1 {
-				return background.Next{At: v.Now().Add(-time.Second)}, nil
+func TestNonPositiveAfterIsIdle(t *testing.T) {
+	for _, after := range []time.Duration{0, -time.Second} {
+		inBoth(t, func(t *testing.T, ex *background.Executor, _ *clock.Virtual) {
+			p := &probe{next: func(run int64) (background.Next, error) {
+				if run == 1 {
+					return background.Next{After: after}, nil
+				}
+				return background.Next{}, nil
+			}}
+			task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
+			task.Wake()
+			wantSteps(t, ex.RunUntilQuiet(), map[string]int{"probe": 1})
+			if quiet, next := ex.Quiet(); !quiet || !next.IsZero() {
+				t.Fatalf("Quiet() for After=%s = %t, %s, want true and no deadline", after, quiet, next)
 			}
-			return background.Next{}, nil
-		}}
-		task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
-		task.Wake()
-		wantSteps(t, ex.RunUntilQuiet(), map[string]int{"probe": 2})
-		closeTask(t, task)
-	})
-}
-
-func TestWakeBeforeTheDeadlineRunsTheTaskNow(t *testing.T) {
-	inBoth(t, func(t *testing.T, ex *background.Executor, v *clock.Virtual) {
-		at := v.Now().Add(time.Hour)
-		p := &probe{next: func(int64) (background.Next, error) { return background.Next{At: at}, nil }}
-		task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
-		task.Wake()
-		ex.RunUntilQuiet()
-		task.Wake()
-		wantSteps(t, ex.RunUntilQuiet(), map[string]int{"probe": 1})
-		if _, next := ex.Quiet(); !next.Equal(at) {
-			t.Fatalf("the earliest deadline is %s, want %s", next, at)
-		}
-		closeTask(t, task)
-	})
+			closeTask(t, task)
+		})
+	}
 }
 
 // TestAfterRunsTheTaskWhenTheClockPassesItInTheSteppedMode waits for a
@@ -282,17 +271,16 @@ func TestAfterRunsTheTaskWhenTheClockPassesItInTheSteppedMode(t *testing.T) {
 	}
 }
 
-// TestAStepTakesMoreThenAtThenAfter returns two kinds of time at once from
-// a step. More wins over At, and At over After.
-func TestAStepTakesMoreThenAtThenAfter(t *testing.T) {
+// TestAStepTakesMoreOverAfter checks that More wins over After.
+func TestAStepTakesMoreOverAfter(t *testing.T) {
 	inBoth(t, func(t *testing.T, ex *background.Executor, v *clock.Virtual) {
-		at := v.Now().Add(time.Hour)
+		at := v.Now().Add(time.Minute)
 		p := &probe{next: func(run int64) (background.Next, error) {
 			switch run {
 			case 1:
-				return background.Next{More: true, At: at, After: time.Hour}, nil
+				return background.Next{More: true, After: time.Hour}, nil
 			case 2:
-				return background.Next{At: at, After: time.Minute}, nil
+				return background.Next{After: time.Minute}, nil
 			}
 			return background.Next{}, nil
 		}}
@@ -300,7 +288,7 @@ func TestAStepTakesMoreThenAtThenAfter(t *testing.T) {
 		task.Wake()
 		wantSteps(t, ex.RunUntilQuiet(), map[string]int{"probe": 2})
 		if quiet, next := ex.Quiet(); !quiet || !next.Equal(at) {
-			t.Fatalf("Quiet() = %t, %s, want true and the deadline %s of At", quiet, next, at)
+			t.Fatalf("Quiet() = %t, %s, want true and %s", quiet, next, at)
 		}
 		closeTask(t, task)
 	})
@@ -352,12 +340,12 @@ func TestPauseStopsOnlyItsClass(t *testing.T) {
 				other := classes[1-int(paused)]
 				// The deadline of the paused class comes first, so that a
 				// deadline of a paused class in the earliest one shows.
-				deadline := map[background.Class]time.Time{paused: start.Add(time.Minute), other: start.Add(2 * time.Minute)}
+				wait := map[background.Class]time.Duration{paused: time.Minute, other: 2 * time.Minute}
 				var tasks []*background.Task
 				for _, c := range classes {
 					p := &probe{next: func(run int64) (background.Next, error) {
 						if run == 1 {
-							return background.Next{At: deadline[c]}, nil
+							return background.Next{After: wait[c]}, nil
 						}
 						return background.Next{}, nil
 					}}
@@ -368,8 +356,8 @@ func TestPauseStopsOnlyItsClass(t *testing.T) {
 				}
 				wantSteps(t, ex.RunUntilQuiet(), map[string]int{"autonomous": 1, "maintenance": 1})
 				ex.Pause(paused)
-				if quiet, next := ex.Quiet(); !quiet || !next.Equal(deadline[other]) {
-					t.Fatalf("Quiet() during the pause = %t, %s, want true and %s, the deadline of the class that runs", quiet, next, deadline[other])
+				if quiet, next := ex.Quiet(); !quiet || !next.Equal(start.Add(wait[other])) {
+					t.Fatalf("Quiet() during the pause = %t, %s, want true and %s, the deadline of the class that runs", quiet, next, start.Add(wait[other]))
 				}
 				if _, err := v.Advance(time.Minute); err != nil {
 					t.Fatal(err)
@@ -426,7 +414,7 @@ func TestFailedStepStopsTheTask(t *testing.T) {
 
 func TestWakeOfAClosedTaskDoesNothing(t *testing.T) {
 	inBoth(t, func(t *testing.T, ex *background.Executor, v *clock.Virtual) {
-		p := &probe{next: func(int64) (background.Next, error) { return background.Next{At: v.Now().Add(time.Second)}, nil }}
+		p := &probe{next: func(int64) (background.Next, error) { return background.Next{After: time.Second}, nil }}
 		task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
 		task.Wake()
 		ex.RunUntilQuiet()
@@ -502,13 +490,12 @@ func TestMisuseOfTheExecutorPanics(t *testing.T) {
 func TestStepPicksInTheOrderOfTheWakes(t *testing.T) {
 	v := frozen()
 	ex := background.New(background.Options{Clock: v, Stepped: true})
-	start := v.Now()
 	tasks := map[string]*background.Task{}
 	for _, name := range []string{"a", "b", "c", "d", "e"} {
 		after := map[string]time.Duration{"d": 2 * time.Second, "e": time.Second}[name]
 		p := &probe{next: func(run int64) (background.Next, error) {
 			if run == 1 && after > 0 {
-				return background.Next{At: start.Add(after)}, nil
+				return background.Next{After: after}, nil
 			}
 			return background.Next{}, nil
 		}}

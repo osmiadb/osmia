@@ -87,7 +87,7 @@ func ticker(v *clock.Virtual, start time.Time, period time.Duration, at *[]time.
 	return func(context.Context) (background.Next, error) {
 		now := v.Now()
 		*at = append(*at, now.Sub(start))
-		return background.Next{At: now.Add(period)}, nil
+		return background.Next{After: period}, nil
 	}
 }
 

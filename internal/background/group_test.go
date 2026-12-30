@@ -98,7 +98,6 @@ func TestRetireRemovesATaskWithNoStepInFlight(t *testing.T) {
 	}{
 		{name: "idle", steps: 1},
 		{name: "ready", paused: true},
-		{name: "waiting", next: background.Next{At: time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)}, steps: 1},
 		{name: "elapsing", next: background.Next{After: time.Hour}, steps: 1},
 		{name: "failed", err: errors.New("broken"), steps: 1},
 	} {
@@ -360,11 +359,10 @@ func TestGroupCloseRetiresInDeterministicOrder(t *testing.T) {
 		v := frozen()
 		ex := background.New(background.Options{Clock: v, Stepped: true})
 		g := ex.NewGroup()
-		at := v.Now().Add(10 * time.Second)
 		armOnce := func() background.Step {
 			p := &probe{next: func(run int64) (background.Next, error) {
 				if run == 1 {
-					return background.Next{At: at}, nil
+					return background.Next{After: 10 * time.Second}, nil
 				}
 				return background.Next{}, nil
 			}}

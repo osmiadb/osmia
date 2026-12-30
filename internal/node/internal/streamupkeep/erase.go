@@ -35,7 +35,7 @@ func (n *EraseNotifier) Notify() {
 
 // ScheduleErase records that a segment received a range-delete erasure stamp
 // and wakes the stream rewrite task so stamps arriving while a step runs are
-// never dropped by Task.Schedule.
+// never dropped.
 func (r *Runner) ScheduleErase() {
 	r.WakeErase()
 }

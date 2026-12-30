@@ -559,14 +559,14 @@ func TestAuthJWTAll15FailureCausesAndStage9AndCooldown(t *testing.T) {
 		_, err := newBearerClient(t, s, k2Tok).db.GetServerInfo(t.Context(), &osmiav1.GetServerInfoRequest{})
 		assertCode(t, "kid rotation inside 10s cooldown", err, connect.CodeUnauthenticated)
 	})
-	control(`{"op":"clock","name":"` + faultOSClock + `","set":"` + startTime.Add(10*time.Second).UTC().Format(time.RFC3339) + `"}`)
+	control(`{"op":"clock","name":"` + faultOSClock + `","advance":"10s"}`)
 	if _, err := newBearerClient(t, s, k2Tok).db.GetServerInfo(t.Context(), &osmiav1.GetServerInfoRequest{}); err != nil {
 		t.Fatalf("kid rotation after +10s failed: %v", err)
 	}
 
 	// Periodic +10m refresh hits 500 -> jwks_fetch_failing=true while cached k2 still verifies!
 	mainSrv.SetFault(jwkstest.Status(http.StatusInternalServerError))
-	control(`{"op":"clock","name":"` + faultOSClock + `","set":"` + startTime.Add(11*time.Minute).UTC().Format(time.RFC3339) + `"}`)
+	control(`{"op":"clock","name":"` + faultOSClock + `","advance":"10m50s"}`)
 	awaitIssuerStat(t, s.p, admin, "idp_main", true, true)
 	if _, err := newBearerClient(t, s, k2Tok).db.GetServerInfo(t.Context(), &osmiav1.GetServerInfoRequest{}); err != nil {
 		t.Fatalf("cached key rejected during JWKS 500: %v", err)

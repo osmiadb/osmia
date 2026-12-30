@@ -303,7 +303,7 @@ func TestCloneWriteDeadlineTimeoutMapsToDeadlineExceededAndHaltOrdering(t *testi
 				Clock:  clk,
 				Halt:   h,
 			}
-			cs := conns.New(clk.Now)
+			cs := conns.New(clk.MonoNow)
 			gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{
 				Config: deps.Config,
 				Logger: deps.Logger,
@@ -386,7 +386,7 @@ func TestCloneWriteDeadlineTimeoutMapsToDeadlineExceededAndHaltOrdering(t *testi
 				Clock:  clk,
 				Halt:   h,
 			}
-			cs := conns.New(clk.Now)
+			cs := conns.New(clk.MonoNow)
 			gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{
 				Config: deps.Config,
 				Logger: deps.Logger,
@@ -519,7 +519,7 @@ func TestCloneWriteDeadlineTimeoutMapsToDeadlineExceededAndHaltOrdering(t *testi
 				Clock:  clk,
 				Halt:   h,
 			}
-			cs := conns.New(clk.Now)
+			cs := conns.New(clk.MonoNow)
 			gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{
 				Config: deps.Config,
 				Logger: deps.Logger,

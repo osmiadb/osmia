@@ -65,9 +65,9 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
-	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 )
 
@@ -117,7 +117,6 @@ type Shard struct {
 //
 //exhaustruct:enforce
 type Config struct {
-	Clock         clock.Clock
 	Executor      *background.Executor
 	Amount        int64
 	Interval      time.Duration
@@ -133,7 +132,6 @@ type Config struct {
 // Checkpointer serializes checkpoints with snapshot installs and schedules
 // both amount-driven and time-driven checkpoints on a background stage.
 type Checkpointer struct {
-	clock         clock.Clock
 	executor      *background.Executor
 	amount        int64
 	interval      time.Duration
@@ -152,7 +150,7 @@ type Checkpointer struct {
 	turn  chan struct{}
 
 	dueMu          sync.Mutex
-	dueAt          time.Time
+	dueAt          opt.Val[time.Duration]
 	amountDue      bool
 	timeDue        bool
 	running        bool
@@ -169,7 +167,6 @@ func New(cfg Config) *Checkpointer {
 	shards := make([]Shard, len(cfg.Shards))
 	copy(shards, cfg.Shards)
 	c := &Checkpointer{
-		clock:         cfg.Clock,
 		executor:      cfg.Executor,
 		amount:        cfg.Amount,
 		interval:      cfg.Interval,
@@ -305,7 +302,7 @@ func (c *Checkpointer) requestAmount() {
 
 func (c *Checkpointer) consumeTriggers() {
 	c.dueMu.Lock()
-	c.dueAt = time.Time{}
+	c.dueAt = opt.None[time.Duration]()
 	c.amountDue = false
 	c.timeDue = false
 	if !c.running && c.stageDone != nil {
@@ -315,7 +312,7 @@ func (c *Checkpointer) consumeTriggers() {
 	c.dueMu.Unlock()
 }
 
-func (c *Checkpointer) due() time.Time {
+func (c *Checkpointer) due() opt.Val[time.Duration] {
 	c.dueMu.Lock()
 	defer c.dueMu.Unlock()
 	return c.dueAt
@@ -324,10 +321,10 @@ func (c *Checkpointer) due() time.Time {
 func (c *Checkpointer) armDue() bool {
 	c.dueMu.Lock()
 	defer c.dueMu.Unlock()
-	if !c.dueAt.IsZero() {
+	if c.dueAt.IsSome() {
 		return false
 	}
-	c.dueAt = c.clock.Now().Add(c.interval)
+	c.dueAt = opt.Some(c.executor.Elapsed() + c.interval)
 	return true
 }
 
@@ -404,13 +401,13 @@ func (c *Checkpointer) startupReplayDoneLocked() bool {
 // TriggerNow schedules an immediate checkpoint on the background stage unless
 // an immediate checkpoint is already due and queued.
 func (c *Checkpointer) TriggerNow() {
-	now := c.clock.Now()
+	now := c.executor.Elapsed()
 	c.dueMu.Lock()
-	if !c.dueAt.IsZero() && !now.Before(c.dueAt) && c.timeDue {
+	if due, ok := c.dueAt.Get(); ok && now >= due && c.timeDue {
 		c.dueMu.Unlock()
 		return
 	}
-	c.dueAt = now
+	c.dueAt = opt.Some(now)
 	c.timeDue = true
 	c.ensureActiveLocked()
 	c.dueMu.Unlock()
@@ -419,26 +416,31 @@ func (c *Checkpointer) TriggerNow() {
 
 func (c *Checkpointer) timerStep(context.Context) (background.Next, error) {
 	c.dueMu.Lock()
-	due := c.dueAt
+	due, hasDue := c.dueAt.Get()
 	alreadyDue := c.timeDue
 	c.dueMu.Unlock()
-	if alreadyDue || due.IsZero() {
+	if alreadyDue || !hasDue {
 		return background.Next{}, nil
 	}
-	if c.clock.Now().Before(due) {
-		return background.Next{At: due}, nil
+	if now := c.executor.Elapsed(); now < due {
+		return background.Next{After: due - now}, nil
 	}
 	c.dueMu.Lock()
-	if !c.dueAt.IsZero() && !c.clock.Now().Before(c.dueAt) {
+	due, hasDue = c.dueAt.Get()
+	if !hasDue || c.timeDue {
+		c.dueMu.Unlock()
+		return background.Next{}, nil
+	}
+	now := c.executor.Elapsed()
+	if now >= due {
 		c.timeDue = true
 		c.ensureActiveLocked()
 		c.dueMu.Unlock()
 		c.wakeStage()
 		return background.Next{}, nil
 	}
-	next := c.dueAt
 	c.dueMu.Unlock()
-	return background.Next{At: next}, nil
+	return background.Next{After: due - now}, nil
 }
 
 func (c *Checkpointer) loop(ctx context.Context) error {
@@ -452,10 +454,11 @@ func (c *Checkpointer) loop(ctx context.Context) error {
 		c.dueMu.Lock()
 		amountDue := c.amountDue
 		timeDue := c.timeDue
-		due := c.dueAt
+		due, hasDue := c.dueAt.Get()
 		c.amountDue = false
 		c.timeDue = false
-		if !amountDue && !timeDue && (due.IsZero() || c.clock.Now().Before(due)) {
+		now := c.executor.Elapsed()
+		if !amountDue && !timeDue && (!hasDue || now < due) {
 			c.setIdleLocked()
 			c.dueMu.Unlock()
 			select {
@@ -469,7 +472,7 @@ func (c *Checkpointer) loop(ctx context.Context) error {
 		c.ensureActiveLocked()
 		c.dueMu.Unlock()
 
-		if !timeDue && (due.IsZero() || c.clock.Now().Before(due)) {
+		if !timeDue && (!hasDue || now < due) {
 			if c.pendingBytes() < c.amount {
 				c.dueMu.Lock()
 				c.setIdleLocked()
@@ -486,7 +489,7 @@ func (c *Checkpointer) loop(ctx context.Context) error {
 		}
 
 		c.dueMu.Lock()
-		c.dueAt = time.Time{}
+		c.dueAt = opt.None[time.Duration]()
 		c.amountDue = false
 		c.timeDue = false
 		c.dueMu.Unlock()

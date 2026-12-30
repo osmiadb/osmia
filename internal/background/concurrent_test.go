@@ -469,62 +469,6 @@ func TestForkJoinWaitsForThePartsWhenTheFirstPanics(t *testing.T) {
 	})
 }
 
-// movingClock is a Virtual that a test advances once, at the start of the
-// next timer: as a test does that advances the clock while the goroutine of
-// the timer arms the timer, after it read the time.
-type movingClock struct {
-	*clock.Virtual
-	move atomic.Int64
-}
-
-func (c *movingClock) moveFirst() {
-	if d := c.move.Swap(0); d > 0 {
-		if _, err := c.Advance(time.Duration(d)); err != nil {
-			panic(err)
-		}
-	}
-}
-
-func (c *movingClock) NewTimer(d time.Duration) clock.Timer {
-	c.moveFirst()
-	return c.Virtual.NewTimer(d)
-}
-
-func (c *movingClock) NewTimerAt(at time.Time) clock.Timer {
-	c.moveFirst()
-	return c.Virtual.NewTimerAt(at)
-}
-
-// TestDeadlineHoldsWhenTheClockMovesWhileTheTimerArms moves the clock to the
-// deadline of a task after the goroutine of the timer read the time and
-// before its timer starts. The task runs: the timer is for the deadline,
-// and not for the duration from the read, which would end after the
-// deadline.
-func TestDeadlineHoldsWhenTheClockMovesWhileTheTimerArms(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		c := &movingClock{Virtual: frozen()}
-		ex := background.New(background.Options{Clock: c})
-		at := c.Now().Add(time.Minute)
-		p := &probe{next: func(run int64) (background.Next, error) {
-			if run == 1 {
-				return background.Next{At: at}, nil
-			}
-			return background.Next{}, nil
-		}}
-		task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
-		c.move.Store(int64(time.Minute))
-		task.Wake()
-		synctest.Wait()
-		if p.runs.Load() != 2 {
-			t.Fatalf("the task ran %d steps, want 2: the deadline at the time of the clock did not run it", p.runs.Load())
-		}
-		closeTask(t, task)
-		if err := ex.Close(); err != nil {
-			t.Fatal(err)
-		}
-	})
-}
-
 // settable is a clock that shows the time that the test sets, as the clock
 // of the operating system shows after a test of the test-only build stops
 // it or sets it back. It counts its reads.
@@ -762,40 +706,33 @@ func TestADurationThatPassedDuringAPauseRunsAtResume(t *testing.T) {
 	})
 }
 
-// TestTheTimerEndsWhenNoTaskWaitsForATime makes a task wait for a deadline
-// an hour away, and for a duration of an hour, in the free mode, and then
-// wakes it, closes it, or pauses its class. The goroutine of the timers ends
-// then, and not when its timer fires: the bubble ends with no goroutine left
-// while the executor is still open.
+// TestTheTimerEndsWhenNoTaskWaitsForATime makes a task wait for a duration of
+// an hour in the free mode, and then wakes it, closes it, or pauses its class.
+// The goroutine of the timer ends then, and not when its timer fires: the
+// bubble ends with no goroutine left while the executor is still open.
 func TestTheTimerEndsWhenNoTaskWaitsForATime(t *testing.T) {
-	waits := map[string]func(v *clock.Virtual) background.Next{
-		"deadline": func(v *clock.Virtual) background.Next { return background.Next{At: v.Now().Add(time.Hour)} },
-		"duration": func(*clock.Virtual) background.Next { return background.Next{After: time.Hour} },
-	}
 	ends := map[string]func(ex *background.Executor, task *background.Task){
 		"wake":  func(_ *background.Executor, task *background.Task) { task.Wake() },
 		"close": func(_ *background.Executor, task *background.Task) { closeTask(t, task) },
 		"pause": func(ex *background.Executor, _ *background.Task) { ex.Pause(background.Maintenance) },
 	}
-	for wait, next := range waits {
-		for end, f := range ends {
-			t.Run(wait+" "+end, func(t *testing.T) {
-				synctest.Test(t, func(t *testing.T) {
-					v := frozen()
-					ex := background.New(background.Options{Clock: v})
-					p := &probe{next: func(run int64) (background.Next, error) {
-						if run == 1 {
-							return next(v), nil
-						}
-						return background.Next{}, nil
-					}}
-					task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
-					task.Wake()
-					synctest.Wait()
-					f(ex, task)
-					synctest.Wait()
-				})
+	for end, f := range ends {
+		t.Run(end, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				v := frozen()
+				ex := background.New(background.Options{Clock: v})
+				p := &probe{next: func(run int64) (background.Next, error) {
+					if run == 1 {
+						return background.Next{After: time.Hour}, nil
+					}
+					return background.Next{}, nil
+				}}
+				task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
+				task.Wake()
+				synctest.Wait()
+				f(ex, task)
+				synctest.Wait()
 			})
-		}
+		})
 	}
 }

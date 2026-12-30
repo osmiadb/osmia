@@ -858,7 +858,7 @@ func runAuthLoadRun(ctx context.Context, root string, seed Seed, runIndex int, d
 			if err != nil {
 				return fmt.Errorf("open consume for expiry: %w", err)
 			}
-			if _, err := p0.control.do(controlRequest{Op: "clock", Name: testport.OsClock, Set: workload.AuthTokenExpiry}); err != nil {
+			if _, err := p0.control.do(controlRequest{Op: "clock", Name: testport.OsClock, Advance: (10 * time.Minute).String()}); err != nil {
 				_ = subExp.stream.Close()
 				return err
 			}

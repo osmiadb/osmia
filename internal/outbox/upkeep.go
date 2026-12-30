@@ -26,6 +26,11 @@ import (
 // the clock.
 const sceneOutboxUpkeepQuiet = testport.OutboxUpkeepQuiet
 
+// maxDateWait bounds how long upkeep waits before re-checking wall time
+// against the next sweep hour, so a forward jump of W wakes upkeep within a
+// minute.
+const maxDateWait = time.Minute
+
 // upkeepPassCursor holds pass-local state for the single upkeep task.
 type upkeepPassCursor struct {
 	inPass  bool
@@ -49,7 +54,8 @@ func cloneOptBytes(v opt.Val[[]byte]) opt.Val[[]byte] {
 // OutboxSweep. After the last shard, the task has work at once when a wake
 // came during the pass or the pass retired records, RetryMax later when a
 // request of the pass failed, and at the next hour on the clock of the node
-// when a shard holds what a later sweep removes. The pass after a retirement
+// (re-checked against wall time at least every minute) when a shard holds what
+// a later sweep removes. The pass after a retirement
 // sees the records that it moved onto a shard that the pass had left, and
 // gives that shard its next hour.
 func (e *Engine) upkeepStep(ctx context.Context) (background.Next, error) {
@@ -84,15 +90,25 @@ func (e *Engine) upkeepStep(ctx context.Context) (background.Next, error) {
 		return background.Next{More: true}, nil
 	}
 	now := e.clock.Now()
-	next := up.due
 	if up.retry {
-		if retry := now.Add(RetryMax); next.IsZero() || retry.Before(next) {
-			next = retry
+		wait := RetryMax
+		if !up.due.IsZero() {
+			if rem := up.due.Sub(now); rem > 0 && rem < wait {
+				wait = rem
+			}
 		}
-	} else if next.IsZero() || next.After(now) {
-		testport.Scene(sceneOutboxUpkeepQuiet)
+		return background.Next{After: wait}, nil
 	}
-	return background.Next{At: next}, nil
+	if up.due.IsZero() {
+		testport.Scene(sceneOutboxUpkeepQuiet)
+		return background.Next{}, nil
+	}
+	rem := up.due.Sub(now)
+	if rem <= 0 {
+		return background.Next{More: true}, nil
+	}
+	testport.Scene(sceneOutboxUpkeepQuiet)
+	return background.Next{After: min(rem, maxDateWait)}, nil
 }
 
 // upkeepOn retires the records of the next key of events to retire of s after

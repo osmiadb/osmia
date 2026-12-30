@@ -621,7 +621,6 @@ func (p *Processor) Removal(wake func()) *idempotency.Removal {
 			}
 			return out
 		},
-		Now:  p.wall.Now,
 		Wake: wake,
 	})
 }

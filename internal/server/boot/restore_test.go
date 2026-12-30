@@ -204,7 +204,7 @@ func TestRestoreErrorClassificationAndSuccess(t *testing.T) {
 }
 
 type bootOffsetClock struct {
-	base   *clock.Virtual
+	base   clock.Clock
 	mu     sync.Mutex
 	offset time.Duration
 }
@@ -236,17 +236,17 @@ func TestBootRestoreAndCLIClockWentBackNotice(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		v := clock.NewVirtual(clock.Real{})
-		sc := &bootOffsetClock{base: v}
+		sc := &bootOffsetClock{base: clock.Real{}}
 		// Start wall 1h ahead so the first commit's stamp exceeds the later dates.
 		sc.setOffset(time.Hour)
+		v := clock.NewVirtual(sc)
 		logger := logging.New(&bytes.Buffer{}, slog.LevelInfo)
 		h := halt.New(logger, func(int) {})
-		ex1 := backgroundtest.New(t, sc)
+		ex1 := backgroundtest.New(t, v)
 		n1, err := openNode(ctx, server.Deps{
 			Config: config.Config{DataDir: srcDir},
 			Logger: logger,
-			Clock:  sc,
+			Clock:  v,
 			Halt:   h,
 		}, vfs.OS{}, nil, ex1, &backup.Options{Store: store, URL: "file://" + bdir, Retention: 24 * time.Hour})
 		if err != nil {
@@ -275,11 +275,11 @@ func TestBootRestoreAndCLIClockWentBackNotice(t *testing.T) {
 		// Reopen after stepping wall back by 1h so the watermark floor keeps
 		// stamps 1h ahead while the new commits carry wall dates near t0.
 		sc.setOffset(0)
-		ex2 := backgroundtest.New(t, sc)
+		ex2 := backgroundtest.New(t, v)
 		n2, err := openNode(ctx, server.Deps{
 			Config: config.Config{DataDir: srcDir},
 			Logger: logger,
-			Clock:  sc,
+			Clock:  v,
 			Halt:   h,
 		}, vfs.OS{}, nil, ex2, &backup.Options{Store: store, URL: "file://" + bdir, Retention: 24 * time.Hour})
 		if err != nil {

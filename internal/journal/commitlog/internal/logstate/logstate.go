@@ -49,6 +49,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
@@ -106,7 +107,7 @@ type Config struct {
 	NextSeq            SegmentSeq
 	NextShardNum       ShardNum
 	RetainUntilShipped bool
-	Now                time.Time
+	Now                clock.Mono
 	Gate               *gate.Gate
 	Shards             []ShardRecord
 	Segments           []SegmentInit
@@ -168,7 +169,7 @@ type commitWait struct {
 type segmentEntry struct {
 	meta              SegmentMeta
 	shards            map[ShardNum]ShardSpan
-	firstFrameAt      opt.Val[time.Time]
+	firstFrameAt      opt.Val[clock.Mono]
 	pendingEntryBytes int64
 }
 
@@ -416,7 +417,7 @@ func New(cfg Config) *State {
 		s.persistedShards[r.Num] = true
 	}
 	for i, seg := range cfg.Segments {
-		var firstFrameAt opt.Val[time.Time]
+		var firstFrameAt opt.Val[clock.Mono]
 		if seg.Meta.HasFrames() {
 			firstFrameAt = opt.Some(cfg.Now)
 		}
@@ -618,7 +619,7 @@ func (s *State) PinnedCloneBytes() int64 {
 // OldestSegmentAge returns the age on the monotonic clock passed as now of the
 // oldest surviving segment containing at least one frame, or opt.None when no
 // segment contains frames.
-func (s *State) OldestSegmentAge(now time.Time) opt.Val[time.Duration] {
+func (s *State) OldestSegmentAge(now clock.Mono) opt.Val[time.Duration] {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, seg := range s.segments {
@@ -636,7 +637,7 @@ func (s *State) OldestSegmentAge(now time.Time) opt.Val[time.Duration] {
 // now of the oldest closed segment containing at least one frame whose
 // reclamation is blocked by a shard's clone floor, or opt.None if no closed
 // segment with frames is blocked by one.
-func (s *State) OldestPinnedCloneSegmentAge(now time.Time) opt.Val[time.Duration] {
+func (s *State) OldestPinnedCloneSegmentAge(now clock.Mono) opt.Val[time.Duration] {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.segments) < 2 {
@@ -1128,7 +1129,7 @@ func (s *State) TakeReclaimable() opt.Val[SegmentMeta] {
 // moves entryBytes from unwritten pending bytes to the tail segment, records
 // now as the segment's first-frame timestamp when empty, and commits and
 // notifies every shard with entries in the flushed frame.
-func (s *State) RecordCommitted(frameLen int64, entries []GroupEntry, entryBytes int64, now time.Time) error {
+func (s *State) RecordCommitted(frameLen int64, entries []GroupEntry, entryBytes int64, now clock.Mono) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.segments) == 0 {

@@ -538,7 +538,7 @@ func TestVirtualClockTimeoutAndImmediateCloseCancel(t *testing.T) {
 	}
 }
 
-func TestBackwardClockStepClampsNextRefreshAndCooldown(t *testing.T) {
+func TestBackwardWallClockStepKeepsNextRefreshAndCooldownOnElapsed(t *testing.T) {
 	vclk := clock.NewVirtual(clock.Real{})
 	vclk.Freeze()
 	// Wrap Virtual so we can step time backward explicitly.
@@ -576,8 +576,8 @@ func TestBackwardClockStepClampsNextRefreshAndCooldown(t *testing.T) {
 		t.Fatalf("initial reqs = %d, want 1", reqs.Load())
 	}
 
-	// Step clock back by 1 hour: nextRefreshAt must clamp to now+10m and
-	// cooldown must not stall LookupKeys.
+	// Step clock back by 1 hour: nextRefreshAt is on executor elapsed time and
+	// stays within ex.Elapsed()+RefreshInterval, and cooldown must not stall LookupKeys.
 	offset.Store(-int64(time.Hour))
 	m.mu.Lock()
 	task := m.byID[issuer.ID].task
@@ -587,14 +587,24 @@ func TestBackwardClockStepClampsNextRefreshAndCooldown(t *testing.T) {
 	m.mu.Lock()
 	due, hasDue := m.byID[issuer.ID].nextRefreshAt.Get()
 	m.mu.Unlock()
-	maxWant := steppedClk.Now().Add(RefreshInterval)
-	if !hasDue || due.After(maxWant) {
+	maxWant := ex.Elapsed() + RefreshInterval
+	if !hasDue || due > maxWant {
 		t.Fatalf("nextRefreshAt after backward jump = (%v, %v), want <= %v", due, hasDue, maxWant)
 	}
 	if reqs.Load() != 1 {
-		t.Fatalf("clamping wake unexpectedly issued HTTP request: %d", reqs.Load())
+		t.Fatalf("wake after backward wall-clock jump unexpectedly issued HTTP request: %d", reqs.Load())
 	}
-	// Cooldown must not wedge across backward clock jump.
+	// Cooldown uses executor elapsed time, so a backward wall-clock jump neither
+	// wedges nor bypasses FailureCooldown: LookupKeys fast-fails until FailureCooldown passes.
+	if _, ok := lookupReady(m.LookupKeys(t.Context(), issuer, opt.None[string]())); ok {
+		t.Fatal("LookupKeys bypassed FailureCooldown after backward wall-clock jump")
+	}
+	if reqs.Load() != 1 {
+		t.Fatalf("LookupKeys during cooldown issued request: %d", reqs.Load())
+	}
+	if _, err := vclk.Advance(FailureCooldown); err != nil {
+		t.Fatal(err)
+	}
 	retryCall := testworkers.Start(1, func(int) error {
 		_, _ = lookupReady(m.LookupKeys(t.Context(), issuer, opt.None[string]()))
 		return nil
@@ -605,7 +615,7 @@ func TestBackwardClockStepClampsNextRefreshAndCooldown(t *testing.T) {
 		t.Fatal(err)
 	}
 	if reqs.Load() != 2 {
-		t.Fatalf("reqs after backward-jump retry = %d, want 2", reqs.Load())
+		t.Fatalf("reqs after FailureCooldown retry = %d, want 2", reqs.Load())
 	}
 }
 
@@ -938,15 +948,13 @@ func TestSharedHostHungPathsDoNotStarveHealthyIssuers(t *testing.T) {
 func TestLookupKeysClockReadUnderMutex(t *testing.T) {
 	vclk := clock.NewVirtual(clock.Real{})
 	vclk.Freeze()
-	ex := background.New(background.Options{Clock: vclk, Stepped: false})
-	defer func() { mustClose(t, "executor", ex.Close) }()
 
 	var (
 		armed                atomic.Bool
 		hookFiredOutsideLock atomic.Bool
 		hookSawLocked        atomic.Bool
 		reqs                 atomic.Int64
-		initialAttemptAt     time.Time
+		initialAttemptAt     time.Duration
 		m                    *Manager
 	)
 	issuer := mustIssuer(t, 1, "race_cooldown", "http://127.0.0.1:1234/jwks.json")
@@ -955,14 +963,15 @@ func TestLookupKeysClockReadUnderMutex(t *testing.T) {
 	var pauseOnce atomic.Bool
 
 	clk := funcClock{
-		now: func() time.Time {
+		now: vclk.Now,
+		mono: func() clock.Mono {
 			if armed.Load() {
 				if m.mu.TryLock() {
 					// Caller read clock before acquiring m.mu.
 					m.mu.Unlock()
 					if armed.CompareAndSwap(true, false) {
 						hookFiredOutsideLock.Store(true)
-						staleNow := vclk.Now()
+						staleNow := vclk.MonoNow()
 						if _, err := vclk.Advance(time.Microsecond); err != nil {
 							t.Errorf("Advance in clock hook: %v", err)
 						}
@@ -971,7 +980,7 @@ func TestLookupKeysClockReadUnderMutex(t *testing.T) {
 							m.mu.Lock()
 							last, ok := m.byID[issuer.ID].lastAttemptAt.Get()
 							m.mu.Unlock()
-							if ok && !last.Equal(initialAttemptAt) {
+							if ok && last != initialAttemptAt {
 								break
 							}
 							runtime.Gosched()
@@ -982,10 +991,11 @@ func TestLookupKeysClockReadUnderMutex(t *testing.T) {
 					hookSawLocked.Store(true)
 				}
 			}
-			return vclk.Now()
+			return vclk.MonoNow()
 		},
-		mono: vclk.MonoNow,
 	}
+	ex := background.New(background.Options{Clock: clk, Stepped: true})
+	defer func() { mustClose(t, "executor", ex.Close) }()
 	m = New(Config{
 		Executor:      ex,
 		Clock:         clk,
@@ -1030,6 +1040,10 @@ func TestLookupKeysClockReadUnderMutex(t *testing.T) {
 	if _, err := vclk.Advance(RefreshInterval); err != nil {
 		t.Fatalf("Advance: %v", err)
 	}
+	stepCall := testworkers.Start(1, func(int) error {
+		ex.RunUntilQuiet()
+		return nil
+	})
 	<-commitEntered
 
 	armed.Store(true)
@@ -1050,6 +1064,9 @@ func TestLookupKeysClockReadUnderMutex(t *testing.T) {
 		close(releaseCommit)
 	}
 	if err := lookupCall.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if err := stepCall.Wait(); err != nil {
 		t.Fatal(err)
 	}
 	ex.RunUntilQuiet()
@@ -1269,5 +1286,53 @@ func waitForInFlight(m *Manager, id ids.ObjectID) {
 			return
 		}
 		runtime.Gosched()
+	}
+}
+
+func TestPeriodicRefreshIgnoresBackwardWallJump(t *testing.T) {
+	v := clock.NewVirtual(clock.Real{})
+	v.Freeze()
+	var offset atomic.Int64
+	clk := funcClock{
+		now:  func() time.Time { return v.Now().Add(time.Duration(offset.Load())) },
+		mono: v.MonoNow,
+	}
+	ex := background.New(background.Options{Clock: clk, Stepped: true})
+	defer func() { mustClose(t, "executor", ex.Close) }()
+	m := New(Config{
+		Executor:      ex,
+		Clock:         clk,
+		Logger:        nil,
+		StopOnFailure: func(err error) { t.Errorf("unexpected StopOnFailure: %v", err) },
+	})
+	defer func() { mustClose(t, "manager", m.Close) }()
+
+	var reqs atomic.Int64
+	m.client = &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			reqs.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusInternalServerError,
+				Header:     make(http.Header),
+				Body:       &countingReadCloser{},
+			}, nil
+		}),
+	}
+	issuer := mustIssuer(t, 7, "periodic_back", "http://127.0.0.1:1234/jwks.json")
+	m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{issuer}}, 1, clk.Now())
+	ex.RunUntilQuiet()
+	if got := reqs.Load(); got != 1 {
+		t.Fatalf("initial fetches = %d, want 1", got)
+	}
+	offset.Store(-int64(time.Hour))
+	for i := range 2 {
+		if _, err := v.Advance(RefreshInterval); err != nil {
+			t.Fatal(err)
+		}
+		ex.RunUntilQuiet()
+		if got := reqs.Load(); got != int64(2+i) {
+			t.Fatalf("fetches after %d periods with -1h wall jump = %d, want %d", i+1, got, 2+i)
+		}
 	}
 }

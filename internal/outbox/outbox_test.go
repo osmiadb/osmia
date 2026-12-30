@@ -12,6 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -322,25 +323,24 @@ func TestTheRoomOfAnOperation(t *testing.T) {
 	}
 }
 
-func newUnregisteredFakeEngine(v *clock.Virtual, shards ...*fakeShard) *Engine {
-	ss := make([]Shard, len(shards))
-	for i, sh := range shards {
-		ss[i] = sh
-	}
-	return New(Config{
-		Shards: ss,
-		Clock:  v,
-	})
-}
-
 // The time of the next pass of the delivery is after now, also when the
 // backoff of a group ended and the pass did not try the group: after a shard
 // failed, the pass comes RetryMax later.
 func TestTheNextPassOfTheDeliveryIsAfterNow(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		v := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: v, Stepped: true})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+		})
 		sh := &fakeShard{id: "shard_1", kv: newFakeKV()}
-		e := newUnregisteredFakeEngine(v, sh)
+		e := New(Config{
+			Shards:   []Shard{sh},
+			Executor: ex,
+			Clock:    v,
+		})
 		s := e.senders[sh.id]
 		g := outboxkey.OutboxGroup{Src: keyspace.NoTenant(), Dst: keyspace.NoTenant(), Target: 1}
 		e.waited(s, g, e.gens(s, g, -1), waitBackoff, reasons.LeaderUnavailable.Reason())
@@ -353,7 +353,7 @@ func TestTheNextPassOfTheDeliveryIsAfterNow(t *testing.T) {
 			want     time.Duration
 		}{{false, RetryMin}, {true, RetryMax}} {
 			s.pass.retryAll = tc.retryAll
-			if got := e.nextTry(s).Sub(v.Now()); got != tc.want {
+			if got := e.nextTry(s).After; got != tc.want {
 				t.Errorf("after a pass with a failed shard %t, the next pass comes in %v, want %v", tc.retryAll, got, tc.want)
 			}
 		}
@@ -569,8 +569,18 @@ func errorsAsDB(err error) (reasons.Error, bool) {
 func TestResetClearsSharedStateOnly(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		v := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: v, Stepped: true})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+		})
 		sh := &fakeShard{id: "shard_1", kv: newFakeKV()}
-		e := newUnregisteredFakeEngine(v, sh)
+		e := New(Config{
+			Shards:   []Shard{sh},
+			Executor: ex,
+			Clock:    v,
+		})
 		s := e.senders[sh.id]
 		g := outboxkey.OutboxGroup{Src: keyspace.ForTenant(5, "a"), Dst: keyspace.ForTenant(5, "b"), Target: 9}
 		s.pass.pass = 7
@@ -617,8 +627,18 @@ func (s *failingLeadingShard) Leading() (Leader, error) {
 func TestLeadingErrorsOnDeliveryAndUpkeep(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		v := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: v, Stepped: true})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+		})
 		sh := &fakeShard{id: "shard_1", kv: newFakeKV()}
-		e := newUnregisteredFakeEngine(v, sh)
+		e := New(Config{
+			Shards:   []Shard{sh},
+			Executor: ex,
+			Clock:    v,
+		})
 		s := e.senders[sh.id]
 
 		done, err := e.deliverOn(t.Context(), s)

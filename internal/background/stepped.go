@@ -3,7 +3,8 @@ package background
 import (
 	"fmt"
 	"slices"
-	"time"
+
+	"github.com/osmiadb/osmia/internal/environment/clock"
 )
 
 // Step runs one step of a task that can run now, on the goroutine of the
@@ -36,13 +37,13 @@ func (e *Executor) Step() (string, bool) {
 func (e *Executor) take() *task {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.takeLocked(e.clock.Now())
+	return e.takeLocked()
 }
 
-// takeLocked picks a task that can run at now, and marks it running. It
-// returns nil when no task can run. The caller holds mu.
-func (e *Executor) takeLocked(now time.Time) *task {
-	e.fireDueLocked(now)
+// takeLocked picks a task that can run now, and marks it running. It returns
+// nil when no task can run. The caller holds mu.
+func (e *Executor) takeLocked() *task {
+	e.fireDueLocked()
 	var can []int
 	for i, t := range e.ready {
 		if !e.paused[t.class] {
@@ -107,7 +108,7 @@ func (e *Executor) RunUntilQuiet() map[string]int {
 		}
 		e.mu.Lock()
 		if e.gen == gen {
-			if now, mono := e.nowAndMono(); e.tasksQuietLocked(now, mono) {
+			if e.tasksQuietLocked(e.waitNow()) {
 				ran := e.steps
 				e.steps = make(map[string]int)
 				e.mu.Unlock()
@@ -123,22 +124,22 @@ func (e *Executor) RunUntilQuiet() map[string]int {
 // for the caller to run it. The caller holds mu.
 func (e *Executor) waitTasksLocked() bool {
 	for {
-		now, mono := e.nowAndMono()
-		if e.tasksQuietLocked(now, mono) {
+		mono := e.waitNow()
+		if e.tasksQuietLocked(mono) {
 			return true
 		}
-		if e.stepped && e.canTakeLocked(now) {
+		if e.stepped && e.canTakeLocked(mono) {
 			return false
 		}
 		e.cond.Wait()
 	}
 }
 
-// canTakeLocked reports whether a task can run at now, in the stepped mode.
+// canTakeLocked reports whether a task can run at mono, in the stepped mode.
 // The caller holds mu.
-func (e *Executor) canTakeLocked(now time.Time) bool {
+func (e *Executor) canTakeLocked(mono clock.Mono) bool {
 	for c := range classCount {
-		if !e.paused[c] && e.waiting[c].dueAt(now) {
+		if !e.paused[c] && e.elapsing[c].dueAt(mono) {
 			return true
 		}
 	}

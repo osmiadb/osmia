@@ -166,6 +166,7 @@ type Config struct {
 	// DeletableUpTo returns the cutoff up to which age-based evictions may
 	// remove periods (min(W, D)). Required; New panics when nil.
 	DeletableUpTo func() ids.EpochMicros
+	// Executor is required; New panics when nil.
 	Executor      *background.Executor
 	DiskState     func() diskmon.TransitionGen
 	StopOnFailure func(error)
@@ -193,6 +194,9 @@ func New(cfg Config) *Coordinator {
 	if cfg.DeletableUpTo == nil {
 		panic("statstore.New: DeletableUpTo is required")
 	}
+	if cfg.Executor == nil {
+		panic("statstore.New: Executor is required")
+	}
 	diskState := cfg.DiskState
 	if diskState == nil {
 		diskState = func() diskmon.TransitionGen { return 0 }
@@ -205,7 +209,7 @@ func New(cfg Config) *Coordinator {
 	shards := make(map[ids.ShardID]*shardState, len(cfg.Shards))
 	for i, sc := range cfg.Shards {
 		order[i] = sc.ID
-		shards[sc.ID] = newShardState(sc, cfg.Clock, cfg.DeletableUpTo, diskState)
+		shards[sc.ID] = newShardState(sc, cfg.Clock, cfg.Executor, cfg.DeletableUpTo, diskState)
 	}
 	return &Coordinator{
 		clk:           cfg.Clock,
@@ -263,7 +267,7 @@ func (c *Coordinator) RecordTenantTx(shardID ids.ShardID, entry TenantTxEntry) {
 // StartShard twice for the same shard is a no-op.
 func (c *Coordinator) StartShard(shardID ids.ShardID) {
 	s, ok := c.shards[shardID]
-	if !ok || c.executor == nil {
+	if !ok {
 		return
 	}
 	var wakeStmt, wakeTenant *background.Task

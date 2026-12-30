@@ -543,7 +543,7 @@ func runBackupKillInBaseUpload(ctx context.Context, dir string, s Seed, defects 
 		allBase3     bool
 		gcDone       bool
 		steps        = newRetentionClock(tBase3)
-		passDue      time.Time
+		passDue      clock.Mono
 		clockErr     error
 		postGCDest   archive.Destination
 	)

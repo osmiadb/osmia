@@ -176,7 +176,7 @@ func Run(ctx context.Context, d server.Deps) (runErr error) {
 		return cerr
 	}
 	if reloader != nil {
-		reloader.Start(ex, d.Clock, stopBg)
+		reloader.Start(ex, stopBg)
 	}
 	sessions.Start(ex, stopBg)
 	n, err := openNode(ctx, d, fsys, reg, ex, backupOpts)

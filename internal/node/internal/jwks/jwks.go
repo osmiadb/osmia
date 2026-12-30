@@ -20,15 +20,14 @@
 //     OnCatalogApplied, so it does not wait for a fetch in flight.
 //     Manager.Close waits for the last step of every task, also of the
 //     retired ones.
-//   - m.clk.Now() is read under m.mu whenever compared against
-//     mutex-protected timestamps.
+//   - m.ex.Elapsed() is read under m.mu whenever compared against
+//     mutex-protected monotonic scheduling readings.
 //   - A step records (id, urlEpoch) before fetching and drops its result if
 //     either changed or Manager closed. Termination potential is the count of
 //     due reasons (pending inFlight call {0,1} plus periodic time due {0,1});
 //     each step executes at most one fetch, consumes the reasons it saw,
-//     closes any pending inFlight.done at most once under m.mu, and schedules
-//     Next.At strictly after the step's clock reading (clamped to
-//     RefreshInterval on backward clock jumps).
+//     closes any pending inFlight.done at most once under m.mu, and returns
+//     Next.After set to RefreshInterval.
 //   - HTTP responses are never redirected, must return 2xx, and are capped at
 //     MaxBodyBytes+1 bytes read without draining excess bytes or non-2xx
 //     bodies. Fetch failures never discard a previously cached KeySet and log
@@ -118,13 +117,14 @@ type issuerState struct {
 	keys          opt.Val[jose.KeySet]
 	fetchedAt     opt.Val[time.Time]
 	failing       bool
-	lastAttemptAt opt.Val[time.Time]
-	nextRefreshAt opt.Val[time.Time]
+	lastAttemptAt opt.Val[time.Duration]
+	nextRefreshAt opt.Val[time.Duration]
 	inFlight      *fetchCall
 }
 
 // Manager owns per-issuer JWKS caches and background.Maintenance fetch tasks.
 type Manager struct {
+	ex            *background.Executor
 	tasks         *background.Group
 	clk           clock.Clock
 	logger        *logging.Logger
@@ -155,6 +155,7 @@ func newManager(cfg Config, rootCAs *x509.CertPool, resolver *net.Resolver) *Man
 		panic("jwks.New requires non-nil Executor, Clock, and StopOnFailure")
 	}
 	return &Manager{
+		ex:            cfg.Executor,
 		tasks:         cfg.Executor.NewGroup(),
 		clk:           cfg.Clock,
 		logger:        cfg.Logger,
@@ -206,7 +207,7 @@ func (m *Manager) OnCatalogApplied(snap authz.Snapshot, ver ids.CatalogVersion, 
 				name:          entry.Name,
 				url:           entry.JWKSURL,
 				urlEpoch:      1,
-				nextRefreshAt: opt.None[time.Time](),
+				nextRefreshAt: opt.None[time.Duration](),
 			}
 			s.task = m.tasks.Register(
 				fmt.Sprintf("jwks-issuer-%d", uint64(id)),
@@ -227,8 +228,8 @@ func (m *Manager) OnCatalogApplied(snap authz.Snapshot, ver ids.CatalogVersion, 
 		s.keys = opt.None[jose.KeySet]()
 		s.fetchedAt = opt.None[time.Time]()
 		s.failing = false
-		s.lastAttemptAt = opt.None[time.Time]()
-		s.nextRefreshAt = opt.None[time.Time]()
+		s.lastAttemptAt = opt.None[time.Duration]()
+		s.nextRefreshAt = opt.None[time.Duration]()
 		closeInFlightLocked(s)
 		s.task.Wake()
 	}
@@ -261,7 +262,7 @@ func (m *Manager) LookupKeys(ctx context.Context, issuer authz.IssuerEntry, want
 		missedKid = opt.Some(kid)
 	}
 	if s.inFlight == nil {
-		if last, hasLast := s.lastAttemptAt.Get(); hasLast && inCooldown(m.clk.Now(), last) {
+		if last, hasLast := s.lastAttemptAt.Get(); hasLast && inCooldown(m.ex.Elapsed(), last) {
 			failing := s.failing
 			m.mu.Unlock()
 			if hasKeys {
@@ -372,24 +373,20 @@ func (s *issuerState) step(stepCtx context.Context) (background.Next, error) {
 	}
 	pendingDue := s.inFlight != nil
 	periodicDue := false
-	var nextAt time.Time
+	var wait time.Duration
 	if due, ok := s.nextRefreshAt.Get(); ok {
-		now := m.clk.Now()
-		if !now.Before(due) {
+		now := m.ex.Elapsed()
+		if now >= due {
 			periodicDue = true
 		} else {
-			if maxDue := now.Add(RefreshInterval); due.After(maxDue) {
-				due = maxDue
-				s.nextRefreshAt = opt.Some(due)
-			}
-			nextAt = due
+			wait = due - now
 		}
 	} else {
 		periodicDue = true
 	}
 	if !pendingDue && !periodicDue {
 		m.mu.Unlock()
-		return background.Next{At: nextAt}, nil
+		return background.Next{After: wait}, nil
 	}
 	epoch := s.urlEpoch
 	rawURL := s.url.String()
@@ -415,10 +412,9 @@ func (s *issuerState) step(stepCtx context.Context) (background.Next, error) {
 		m.mu.Unlock()
 		return background.Next{}, nil
 	}
-	finishNow := m.clk.Now()
-	s.lastAttemptAt = opt.Some(finishNow)
-	nextAt = finishNow.Add(RefreshInterval)
-	s.nextRefreshAt = opt.Some(nextAt)
+	finishElapsed := m.ex.Elapsed()
+	s.lastAttemptAt = opt.Some(finishElapsed)
+	s.nextRefreshAt = opt.Some(finishElapsed + RefreshInterval)
 
 	var logFail, logRecover bool
 	issuerName := s.name
@@ -432,7 +428,7 @@ func (s *issuerState) step(stepCtx context.Context) (background.Next, error) {
 		}
 	} else {
 		s.keys = opt.Some(keySet)
-		s.fetchedAt = opt.Some(finishNow)
+		s.fetchedAt = opt.Some(m.clk.Now())
 		if s.failing {
 			s.failing = false
 			logRecover = true
@@ -449,7 +445,7 @@ func (s *issuerState) step(stepCtx context.Context) (background.Next, error) {
 			m.logger.Log(context.Background(), events.JwksFetchRecovered(name))
 		}
 	}
-	return background.Next{At: nextAt}, nil
+	return background.Next{After: RefreshInterval}, nil
 }
 
 func (m *Manager) doFetch(stepCtx context.Context, rawURL string) (jose.KeySet, error) {
@@ -540,6 +536,6 @@ func closeInFlightLocked(s *issuerState) {
 	}
 }
 
-func inCooldown(now, last time.Time) bool {
-	return !now.Before(last) && now.Before(last.Add(FailureCooldown))
+func inCooldown(now, last time.Duration) bool {
+	return now >= last && now < last+FailureCooldown
 }

@@ -68,7 +68,7 @@ type CloneHost interface {
 type Cloner struct {
 	host               CloneHost
 	active             atomic.Bool
-	now                func() time.Time
+	now                func() clock.Mono
 	newTimer           func(time.Duration) clock.Timer
 	boundsPollInterval time.Duration
 	chunkBytes         int

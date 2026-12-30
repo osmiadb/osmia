@@ -3,6 +3,7 @@ package statstore
 import (
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -229,15 +230,16 @@ type shardState struct {
 	tenant   *tenantShardState
 }
 
-func newShardState(cfg ShardConfig, clk clock.Clock, deletableUpTo func() ids.EpochMicros, diskState func() diskmon.TransitionGen) *shardState {
+func newShardState(cfg ShardConfig, clk clock.Clock, executor *background.Executor, deletableUpTo func() ids.EpochMicros, diskState func() diskmon.TransitionGen) *shardState {
 	var ts *tenantShardState
 	if cfg.EnableTenantStats {
-		ts = newTenantShardState(cfg, clk, deletableUpTo, diskState)
+		ts = newTenantShardState(cfg, clk, executor, deletableUpTo, diskState)
 	}
 	return &shardState{
 		shardCore: shardCore[leaderTerm, keyspace.StatementStatsKey, keyspace.StatementStatsValue]{
 			cfg:           cfg,
 			clk:           clk,
+			executor:      executor,
 			deletableUpTo: deletableUpTo,
 			diskState:     diskState,
 			errApplyStopped: func() error {
@@ -262,7 +264,7 @@ func (s *shardState) onBecameLeader() {
 	// The first flush waits a full interval, so that becoming leader adds no
 	// commit to the Journal by itself.
 	t := leaderTerm{
-		termBase: newTermBase(s.nextTermID, s.clk.Now().Add(FlushInterval), s.disk.Full(), curPeriod),
+		termBase: newTermBase(s.nextTermID, s.executor.Elapsed()+FlushInterval, s.disk.Full(), curPeriod),
 		pending:  make(map[keyspace.StatementStatsKey]keyspace.StatementStatsValue),
 		chunk:    chunkIdle{},
 		pairs:    make(map[ids.StatsPeriodStart]*periodPairs),

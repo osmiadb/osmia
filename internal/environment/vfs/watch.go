@@ -1,12 +1,13 @@
 package vfs
 
 import (
-	"context"
 	"errors"
 	"io"
 	"io/fs"
 	"sync"
 	"time"
+
+	"github.com/osmiadb/osmia/internal/environment/clock"
 )
 
 // StallLimit is the longest time that a write or a sync on a Watch may take.
@@ -46,7 +47,7 @@ func (e *StallError) Unwrap() error { return ErrStalled }
 type Watch struct {
 	fs      FS
 	limit   time.Duration
-	now     func() time.Time
+	now     func() clock.Mono
 	stalled func(err error)
 
 	mu sync.Mutex
@@ -68,8 +69,8 @@ type Watch struct {
 // flight is a write or a sync in flight.
 type flight struct {
 	op, path string
-	// deadline is the time at which the call passes its limit.
-	deadline time.Time
+	// deadline is the monotonic reading at which the call passes its limit.
+	deadline clock.Mono
 	// reported is true when the watchdog has reported the call.
 	reported bool
 }
@@ -79,7 +80,7 @@ type flight struct {
 // within limit. The server passes StallLimit. now reads the time that
 // passes, as the timers of the operating system on which the watchdog
 // sleeps measure it.
-func NewWatch(fsys FS, limit time.Duration, now func() time.Time, stalled func(err error)) *Watch {
+func NewWatch(fsys FS, limit time.Duration, now func() clock.Mono, stalled func(err error)) *Watch {
 	return &Watch{fs: fsys, limit: limit, now: now, stalled: stalled, calls: map[uint64]flight{}, done: make(chan struct{})}
 }
 
@@ -158,8 +159,8 @@ func (w *Watch) watchdog() {
 
 // earliest returns the earliest deadline of the calls in flight that are not
 // reported. It reports false when there is no such call. w.mu must be held.
-func (w *Watch) earliest() (time.Time, bool) {
-	var deadline time.Time
+func (w *Watch) earliest() (clock.Mono, bool) {
+	var deadline clock.Mono
 	found := false
 	for _, f := range w.calls {
 		if !f.reported && (!found || f.deadline.Before(deadline)) {
@@ -169,13 +170,17 @@ func (w *Watch) earliest() (time.Time, bool) {
 	return deadline, found
 }
 
-// sleepUntil returns true at the time t, or false when Close ends the sleep
-// before t.
-func (w *Watch) sleepUntil(t time.Time) bool {
-	ctx, cancel := context.WithDeadline(context.Background(), t)
-	defer cancel()
+// sleepUntil returns true at the monotonic reading t, or false when Close ends
+// the sleep before t.
+func (w *Watch) sleepUntil(t clock.Mono) bool {
+	d := t.Sub(w.now())
+	if d <= 0 {
+		return true
+	}
+	tm := clock.NewElapsedTimer(d)
+	defer tm.Stop()
 	select {
-	case <-ctx.Done():
+	case <-tm.C():
 		return true
 	case <-w.done:
 		return false

@@ -437,7 +437,6 @@ func TestRemovalAbortedCommitLeavesCountUnchanged(t *testing.T) {
 	}
 	r := NewRemoval(RemovalDeps{
 		Shards: func() []RemovalShard { return []RemovalShard{sp} },
-		Now:    func() time.Time { return now },
 		Wake:   func() {},
 	})
 	next, err := r.Step(t.Context())
@@ -491,7 +490,6 @@ func TestRemovalRespectsDeletableUpToBehindWallClock(t *testing.T) {
 	}
 	r := NewRemoval(RemovalDeps{
 		Shards: func() []RemovalShard { return []RemovalShard{sp} },
-		Now:    func() time.Time { return now },
 		Wake:   func() {},
 	})
 	if _, err := r.Step(t.Context()); err != nil {
@@ -508,5 +506,16 @@ func TestRemovalRespectsDeletableUpToBehindWallClock(t *testing.T) {
 	}
 	if committer.calls != 1 || applied != 1 || gotN != 0 || gotB != 0 {
 		t.Fatalf("Removal did not delete record once D == expires: calls=%d applied=%d count=%d bytes=%d", committer.calls, applied, gotN, gotB)
+	}
+}
+
+func TestRemovalAfterIgnoresWallClock(t *testing.T) {
+	r := NewRemoval(RemovalDeps{
+		Shards: func() []RemovalShard { return nil },
+		Wake:   func() {},
+	})
+	next := r.after()
+	if next.After != removalInterval {
+		t.Fatalf("Removal.after() = %+v, want After:%s", next, removalInterval)
 	}
 }

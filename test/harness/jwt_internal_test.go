@@ -595,8 +595,7 @@ func TestJWTRun(t *testing.T) {
 		// reports the JWKS-CACHE-1 oracle violation.
 		if p0.control != nil {
 			jwksSrv.SetFault(jwkstest.Status(http.StatusInternalServerError))
-			nextTime := plan.StartTime.Add(11 * time.Minute).UTC().Format(time.RFC3339)
-			if _, err := p0.control.do(controlRequest{Op: "clock", Name: testport.OsClock, Set: nextTime}); err != nil {
+			if _, err := p0.control.do(controlRequest{Op: "clock", Name: testport.OsClock, Advance: (11 * time.Minute).String()}); err != nil {
 				return err
 			}
 			if err := awaitJWTIssuerStat(ctx, adminClient, workload.JWTIssStr, true, true); err != nil {

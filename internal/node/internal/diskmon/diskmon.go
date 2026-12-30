@@ -35,6 +35,9 @@
 //     SampleInterval, an active disk_space_low is kept unless the margin is
 //     strictly greater than that of the oldest sample. Leaving DISK_FULL does
 //     not clear it by itself.
+//   - The background step alone reads and writes lastRefresh. It clears
+//     wakePending before it reads the disk, so a Wake that arrives during a
+//     refresh causes one more refresh.
 package diskmon
 
 import (
@@ -148,8 +151,11 @@ type Monitor struct {
 	refStepMax    func() int64
 	dataShards    []*statemachine.Machine
 
-	task     atomic.Pointer[background.Task]
-	lastWake atomic.Int64
+	ex          atomic.Pointer[background.Executor]
+	task        atomic.Pointer[background.Task]
+	wakePending atomic.Bool
+	// lastRefresh is owned solely by step.
+	lastRefresh opt.Val[time.Duration]
 
 	hasFree      atomic.Bool
 	freeBytes    atomic.Uint64
@@ -182,7 +188,6 @@ func New(cfg Config) *Monitor {
 		dataShards:    slices.Clone(cfg.DataShards),
 		changed:       make(chan struct{}),
 	}
-	m.lastWake.Store(math.MinInt64)
 	return m
 }
 
@@ -191,9 +196,10 @@ func (m *Monitor) Start(ex *background.Executor) {
 	if m.inMemory || ex == nil {
 		return
 	}
+	m.ex.Store(ex)
 	t := ex.Register(taskName, background.Maintenance, m.step, m.stopOnFailure)
 	m.task.Store(t)
-	t.Schedule(m.clk.Now().Add(RefreshInterval))
+	t.ScheduleAfter(RefreshInterval)
 }
 
 // Close stops the background refresh task if started.
@@ -284,27 +290,22 @@ func (m *Monitor) Wake() {
 	if t == nil {
 		return
 	}
-	now := m.clk.Now()
-	nowNano := now.UnixNano()
-	for {
-		last := m.lastWake.Load()
-		if last != math.MinInt64 && nowNano >= last && nowNano-last < int64(WakeDebounce) {
-			remaining := WakeDebounce - time.Duration(nowNano-last)
-			t.Schedule(now.Add(remaining))
-			return
-		}
-		if m.lastWake.CompareAndSwap(last, nowNano) {
-			t.Wake()
-			return
-		}
+	if !m.wakePending.Swap(true) {
+		t.Wake()
 	}
 }
 
 func (m *Monitor) step(context.Context) (background.Next, error) {
+	now := m.ex.Load().Elapsed()
+	if last, ok := m.lastRefresh.Get(); ok && now-last < WakeDebounce {
+		return background.Next{After: WakeDebounce - (now - last)}, nil
+	}
+	m.lastRefresh = opt.Some(now)
+	m.wakePending.Store(false)
 	if err := m.refresh(); err != nil {
 		return background.Next{}, err
 	}
-	return background.Next{At: m.clk.Now().Add(RefreshInterval)}, nil
+	return background.Next{After: RefreshInterval}, nil
 }
 
 // Refresh queries Statfs, recomputes disk_write_stop_bytes from lock-free

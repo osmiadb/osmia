@@ -38,7 +38,7 @@ type retiredFlush[K comparable, V any] struct {
 type termBase struct {
 	id             termID
 	loaded         bool
-	nextFlush      time.Time
+	nextFlush      time.Duration
 	pendingBytes   int64
 	periodBytes    map[ids.StatsPeriodStart]int64
 	persistedBytes int64
@@ -48,7 +48,7 @@ type termBase struct {
 	diskFullCut    ids.StatsPeriodStart
 }
 
-func newTermBase(id termID, nextFlush time.Time, diskFull bool, curPeriod ids.StatsPeriodStart) termBase {
+func newTermBase(id termID, nextFlush time.Duration, diskFull bool, curPeriod ids.StatsPeriodStart) termBase {
 	tb := termBase{
 		id:          id,
 		nextFlush:   nextFlush,
@@ -165,6 +165,7 @@ func (b *termBase) hasEvictableLocked(curPeriod, deletablePeriod ids.StatsPeriod
 type shardCore[T any, K comparable, V any] struct {
 	cfg           ShardConfig
 	clk           clock.Clock
+	executor      *background.Executor
 	deletableUpTo func() ids.EpochMicros
 	diskState     func() diskmon.TransitionGen
 	// errApplyStopped and errTermEnded build the errors of a commit of this
@@ -387,14 +388,14 @@ func (s *shardCore[T, K, V]) handleEvictErr(ctx context.Context, aborted bool, e
 type flushStepHooks[T any] struct {
 	load           func(tid termID, view View, curPeriod ids.StatsPeriodStart) (bool, error)
 	discardOld     func(t *T, curPeriod ids.StatsPeriodStart)
-	trySwapAndTake func(t *T, now time.Time, doSwap bool) (fid opt.Val[flushID], isIdle bool, err error)
+	trySwapAndTake func(t *T, now time.Duration, doSwap bool) (fid opt.Val[flushID], isIdle bool, err error)
 	flushChunk     func(ctx context.Context, tid termID, fid flushID, nextTick background.Next) (background.Next, error)
 	evict          func(ctx context.Context, tid termID, nextTick background.Next) (background.Next, error)
 }
 
 func (s *shardCore[T, K, V]) runFlushStep(ctx context.Context, hooks flushStepHooks[T]) (background.Next, error) {
-	now := s.clk.Now()
-	defaultTick := background.Next{At: now.Add(FlushInterval)}
+	elapsed := s.executor.Elapsed()
+	defaultTick := background.Next{After: FlushInterval}
 	s.mu.Lock()
 	t, ok := s.term.Get()
 	if !ok {
@@ -443,21 +444,21 @@ func (s *shardCore[T, K, V]) runFlushStep(ctx context.Context, hooks flushStepHo
 		if curPeriod < b.diskFullCut {
 			b.diskFullCut = curPeriod
 		}
-		doSwap := !now.Before(b.nextFlush)
+		doSwap := elapsed >= b.nextFlush
 		var isIdle bool
-		fid, isIdle, encErr = hooks.trySwapAndTake(t, now, doSwap)
+		fid, isIdle, encErr = hooks.trySwapAndTake(t, elapsed, doSwap)
 		if encErr != nil {
 			return
 		}
 		if !isIdle {
-			nextTick = nextIdleTick(now, b.nextFlush)
+			nextTick = nextIdleTick(elapsed, b.nextFlush)
 			skipTick = true
 			return
 		}
 		if b.hasEvictableLocked(curPeriod, deletablePeriod) {
 			b.needEvict = true
 		}
-		nextTick = nextIdleTick(now, b.nextFlush)
+		nextTick = nextIdleTick(elapsed, b.nextFlush)
 		if !fid.IsSome() && b.needEvict {
 			doEvict = true
 		}
@@ -494,11 +495,11 @@ func loadMinVisible(view View, minVisKey []byte) (opt.Val[ids.StatsPeriodStart],
 	return opt.Some(mv), nil
 }
 
-func nextIdleTick(now, nextFlush time.Time) background.Next {
-	if nextFlush.After(now) {
-		return background.Next{At: nextFlush}
+func nextIdleTick(now, nextFlush time.Duration) background.Next {
+	if nextFlush > now {
+		return background.Next{After: nextFlush - now}
 	}
-	return background.Next{At: now.Add(FlushInterval)}
+	return background.Next{After: FlushInterval}
 }
 
 type buildTransition uint8

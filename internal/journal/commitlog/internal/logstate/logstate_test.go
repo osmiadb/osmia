@@ -3,8 +3,8 @@ package logstate
 import (
 	"errors"
 	"testing"
-	"time"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/walformat"
 	"github.com/osmiadb/osmia/internal/journal/gate"
@@ -44,7 +44,7 @@ func TestFailRepliesToPendingRotationAndUnblocksWaiters(t *testing.T) {
 	}
 	seq, recs := s.PrepareNewSegment()
 	_ = s.InstallSegment(SegmentMeta{Path: "/wal/2", Seq: seq, Start: 32, End: 32}, recs)
-	if err := s.RecordCommitted(int64(len(rw.Group.Buf)), rw.Group.Entries, rw.Group.EntryBytes, time.Time{}); err != nil {
+	if err := s.RecordCommitted(int64(len(rw.Group.Buf)), rw.Group.Entries, rw.Group.EntryBytes, clock.Mono{}); err != nil {
 		t.Fatalf("RecordCommitted: %v", err)
 	}
 
@@ -139,17 +139,17 @@ func TestNewPanicsOnNilGate(t *testing.T) {
 
 func TestRecordCommittedReturnsErrorWithoutSegments(t *testing.T) {
 	s := New(Config{NextSeq: 1, NextShardNum: 1, Gate: gate.New(gate.Config{})})
-	if err := s.RecordCommitted(walformat.FrameHeaderSize, nil, 0, time.Time{}); err == nil {
+	if err := s.RecordCommitted(walformat.FrameHeaderSize, nil, 0, clock.Mono{}); err == nil {
 		t.Fatal("RecordCommitted on empty segments returned nil error, want non-nil")
 	}
 }
 
 func TestRecordCommittedRejectsInvalidEntryBytes(t *testing.T) {
 	s, sh := newTestState(t)
-	if err := s.RecordCommitted(walformat.FrameHeaderSize, nil, -1, time.Time{}); err == nil {
+	if err := s.RecordCommitted(walformat.FrameHeaderSize, nil, -1, clock.Mono{}); err == nil {
 		t.Fatal("RecordCommitted with negative entryBytes returned nil, want error")
 	}
-	if err := s.RecordCommitted(walformat.FrameHeaderSize, nil, 1, time.Time{}); err == nil {
+	if err := s.RecordCommitted(walformat.FrameHeaderSize, nil, 1, clock.Mono{}); err == nil {
 		t.Fatal("RecordCommitted with entryBytes > unwrittenEntryBytes (0) returned nil, want error")
 	}
 
@@ -162,10 +162,10 @@ func TestRecordCommittedRejectsInvalidEntryBytes(t *testing.T) {
 	if !ok {
 		t.Fatalf("NextWrite = %T, want RotateAndWriteGroup", rw)
 	}
-	if err := s.RecordCommitted(int64(len(rw.Group.Buf)), rw.Group.Entries, rw.Group.EntryBytes+1, time.Time{}); err == nil {
+	if err := s.RecordCommitted(int64(len(rw.Group.Buf)), rw.Group.Entries, rw.Group.EntryBytes+1, clock.Mono{}); err == nil {
 		t.Fatal("RecordCommitted with entryBytes exceeding unwrittenEntryBytes returned nil, want error")
 	}
-	if err := s.RecordCommitted(int64(len(rw.Group.Buf)), rw.Group.Entries, rw.Group.EntryBytes, time.Time{}); err != nil {
+	if err := s.RecordCommitted(int64(len(rw.Group.Buf)), rw.Group.Entries, rw.Group.EntryBytes, clock.Mono{}); err != nil {
 		t.Fatalf("valid RecordCommitted after rejected calls failed: %v", err)
 	}
 }
@@ -202,7 +202,7 @@ func TestNextWriteSealedVariants(t *testing.T) {
 	}
 	seq, recs := s.PrepareNewSegment()
 	_ = s.InstallSegment(SegmentMeta{Path: "/wal/2", Seq: seq, Start: 32, End: 32}, recs)
-	if err := s.RecordCommitted(int64(len(rw.Group.Buf)), rw.Group.Entries, rw.Group.EntryBytes, time.Time{}); err != nil {
+	if err := s.RecordCommitted(int64(len(rw.Group.Buf)), rw.Group.Entries, rw.Group.EntryBytes, clock.Mono{}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -214,7 +214,7 @@ func TestNextWriteSealedVariants(t *testing.T) {
 	if !ok || ws.Seg.Seq != seq {
 		t.Fatalf("in-segment NextWrite = %#v, want WriteToSegment for seq %d", ws, seq)
 	}
-	if err := s.RecordCommitted(int64(len(ws.Group.Buf)), ws.Group.Entries, ws.Group.EntryBytes, time.Time{}); err != nil {
+	if err := s.RecordCommitted(int64(len(ws.Group.Buf)), ws.Group.Entries, ws.Group.EntryBytes, clock.Mono{}); err != nil {
 		t.Fatal(err)
 	}
 

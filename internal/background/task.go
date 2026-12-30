@@ -17,20 +17,16 @@ import (
 const frozenWaitBackoff = 10 * time.Millisecond
 
 // Next says when a task has work again. A step returns it. When More is
-// false, At is zero, and After is not positive, the task has work only when
-// something wakes it. A step sets one field at most: the executor takes
-// More first, then At, then After.
+// false and After is not positive, the task has work only when something wakes
+// or schedules it. When More is true, the task has work now and After is
+// ignored.
 type Next struct {
 	// More is true when the task has work now: its next step runs without a
-	// wake or a deadline.
+	// wake or a wait.
 	More bool
-	// At, when it is not zero, is the time on the clock of the executor at
-	// which the task has work: work that the time of the data makes due,
-	// such as an expiry. A time that came already is now.
-	At time.Time
-	// After, when it is positive, is the time that passes after the end of
-	// the step before the task has work, such as a pace. The executor
-	// measures it as Elapsed does.
+	// After, when it is positive, is the duration that passes after the end of
+	// the step before the task has work. The executor measures it as Elapsed
+	// does.
 	After time.Duration
 }
 
@@ -47,12 +43,8 @@ const (
 	// ready: the task can run, and waits for a step, in the ready list of
 	// the executor.
 	ready
-	// waiting: the task has work at its deadline, in the heap of the
-	// deadlines of its class.
-	waiting
-	// elapsing: the task has work once a time passed on the unfreezable
-	// elapsed reading, in the free mode, in the heap of the durations of
-	// its class.
+	// elapsing: the task has work once a duration passed, in the heap of the
+	// durations of its class.
 	elapsing
 	// running: a step of the task runs.
 	running
@@ -89,17 +81,15 @@ type task struct {
 	state taskState
 	// closing is true once Close or Member.Retire began: no more steps start.
 	closing bool
-	// at is the deadline of the task while it is waiting. end is the
-	// reading of clock.ElapsedNow at which the elapsed timer wakes the task
-	// while it is elapsing (possibly floored by frozenWaitBackoff), and
-	// exactEnd is the unfloored elapsed end. clockEnd is the reading of the
-	// MonoNow of the clock at which the duration has passed, from which
-	// Quiet reports the deadline. waitMono records the
-	// clock.Virtual monotonic reading at the previous Next.After wait in
-	// free mode, preserved across Next.More steps, so repeated zero-progress
-	// waits back off without delaying clock advances. index is its place in
-	// the heap that holds it, or -1.
-	at       time.Time
+	// end is the reading at which the task wakes while it is elapsing
+	// (Clock.MonoNow in stepped mode, or clock.ElapsedNow possibly floored by
+	// frozenWaitBackoff in free mode), and exactEnd is the unfloored end.
+	// clockEnd is the reading of the MonoNow of the clock at which the
+	// duration has passed, from which Quiet reports the deadline. waitMono
+	// records the clock.Virtual monotonic reading at the previous Next.After
+	// wait in free mode, preserved across Next.More steps, so repeated
+	// zero-progress waits back off without delaying clock advances. index is
+	// its place in the heap that holds it, or -1.
 	end      clock.Mono
 	exactEnd clock.Mono
 	clockEnd clock.Mono
@@ -185,54 +175,11 @@ func (t *task) wake() {
 	switch t.state {
 	case idle:
 		e.readyLocked(t)
-	case waiting:
-		e.waiting[t.class].Remove(t.index)
-		e.readyLocked(t)
-		e.disarmLocked()
 	case elapsing:
 		e.elapsing[t.class].Remove(t.index)
 		e.readyLocked(t)
 		e.disarmLocked()
 	case ready, running, failed, closed:
-	}
-}
-
-// Schedule arms an idle task for at, or moves the deadline of a waiting task
-// earlier to at. If at is at or before the current clock time, the task
-// becomes able to run now. Unlike Wake, Schedule does nothing when the task
-// is ready, running, waiting at or before at, elapsing, failed, or closed.
-func (t *Task) Schedule(at time.Time) { t.t.schedule(at) }
-
-func (t *task) schedule(at time.Time) {
-	e := t.e
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if t.closing {
-		return
-	}
-	switch t.state {
-	case idle:
-		e.gen++
-		if !at.After(e.clock.Now()) {
-			t.awake.Store(true)
-			e.readyLocked(t)
-			return
-		}
-		e.holdLocked(t, waiting, &e.waiting[t.class], at)
-	case waiting:
-		if !at.Before(t.at) {
-			return
-		}
-		e.gen++
-		e.waiting[t.class].Remove(t.index)
-		if !at.After(e.clock.Now()) {
-			t.awake.Store(true)
-			e.readyLocked(t)
-			e.disarmLocked()
-			return
-		}
-		e.holdLocked(t, waiting, &e.waiting[t.class], at)
-	case ready, running, elapsing, failed, closed:
 	}
 }
 
@@ -249,10 +196,12 @@ func (t *task) scheduleAfter(d time.Duration) {
 		return
 	}
 	e.gen++
-	if d <= 0 || !e.waitLocked(t, Next{After: d}) {
+	if d <= 0 {
 		t.awake.Store(true)
 		e.readyLocked(t)
+		return
 	}
+	e.waitLocked(t, Next{After: d})
 }
 
 // Close starts no more steps of the task, cancels the context of its steps,
@@ -287,9 +236,6 @@ func (e *Executor) removeLocked(t *task) {
 	switch t.state {
 	case ready:
 		e.ready = slices.DeleteFunc(e.ready, func(r *task) bool { return r == t })
-	case waiting:
-		e.waiting[t.class].Remove(t.index)
-		e.disarmLocked()
 	case elapsing:
 		e.elapsing[t.class].Remove(t.index)
 		e.disarmLocked()
@@ -303,19 +249,15 @@ func (e *Executor) removeLocked(t *task) {
 	e.cond.Broadcast()
 }
 
-// waitLocked makes t wait for the work that next says, and reports true, or
-// reports false when t has work now. The caller holds the lock of e.
-func (e *Executor) waitLocked(t *task, next Next) bool {
+// waitLocked makes t wait for the duration that next says, or makes t idle.
+// The caller holds the lock of e.
+func (e *Executor) waitLocked(t *task, next Next) {
 	switch {
-	case !next.At.IsZero():
-		t.waitMono = opt.None[clock.Mono]()
-		if !next.At.After(e.clock.Now()) {
-			return false
-		}
-		e.holdLocked(t, waiting, &e.waiting[t.class], next.At)
 	case next.After > 0 && e.stepped:
 		t.waitMono = opt.None[clock.Mono]()
-		e.holdLocked(t, waiting, &e.waiting[t.class], e.clock.Now().Add(next.After))
+		end := e.clock.MonoNow().Add(next.After)
+		t.exactEnd, t.clockEnd = end, end
+		e.holdElapsingLocked(t, end)
 	case next.After > 0:
 		elapsed := clock.ElapsedNow(e.clock)
 		t.exactEnd = elapsed.Add(next.After)
@@ -335,15 +277,6 @@ func (e *Executor) waitLocked(t *task, next Next) bool {
 		t.waitMono = opt.None[clock.Mono]()
 		t.state = idle
 	}
-	return true
-}
-
-// holdLocked puts t into the heap h in the state st, until at. The caller
-// holds the lock of e.
-func (e *Executor) holdLocked(t *task, st taskState, h *deadlines, at time.Time) {
-	t.state, t.at = st, at
-	h.Push(t)
-	e.armLocked()
 }
 
 // holdElapsingLocked puts t into e.elapsing until end. The caller holds the
@@ -432,7 +365,8 @@ func (e *Executor) endStepLocked(t *task, next Next, err error) (again, report b
 		t.state = failed
 		e.beginReportLocked(t)
 		return false, true
-	case !next.More && !t.awake.Load() && e.waitLocked(t, next):
+	case !next.More && !t.awake.Load():
+		e.waitLocked(t, next)
 		return false, false
 	}
 	// Preserve waitMono across Next.More so multi-step passes (such as

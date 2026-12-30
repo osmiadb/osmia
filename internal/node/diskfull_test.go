@@ -547,9 +547,14 @@ func TestStreamReclaimWakesDiskMonitor(t *testing.T) {
 			t.Fatal("expected node to enter DISK_FULL")
 		}
 
-		// Advance past WakeDebounce (10ms) while staying far below RefreshInterval (1s)
-		// and drain any residual task wake before raising free space and closing pin.
-		if _, err := vc.Advance(20 * time.Millisecond); err != nil {
+		// Advance by WakeDebounce (10ms) to drain any residual task wake, then
+		// advance another WakeDebounce while staying far below RefreshInterval (1s)
+		// so Stream.Reclaim's wake refreshes immediately when pin closes.
+		if _, err := vc.Advance(diskmon.WakeDebounce); err != nil {
+			t.Fatal(err)
+		}
+		n.o.Executor.RunUntilQuiet()
+		if _, err := vc.Advance(diskmon.WakeDebounce); err != nil {
 			t.Fatal(err)
 		}
 		n.o.Executor.RunUntilQuiet()

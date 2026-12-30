@@ -55,6 +55,7 @@ func (s *tenantShardState) ensureLoadedFromView(tid termID, view View, curPeriod
 	}
 
 	viewLSN := view.LSN()
+	deletablePeriod := s.deletablePeriod()
 	s.mu.Lock()
 	reloaded := false
 	matched := s.withTermID(tid, func(t *tenantLeaderTerm) {
@@ -76,7 +77,7 @@ func (s *tenantShardState) ensureLoadedFromView(tid termID, view View, curPeriod
 		}
 		t.pruneTenantsLocked(curPeriod)
 		t.loaded = true
-		if needDelete || t.hasEvictableLocked(curPeriod) {
+		if needDelete || t.hasEvictableLocked(curPeriod, deletablePeriod) {
 			t.needEvict = true
 		}
 	})
@@ -91,6 +92,7 @@ var (
 
 func (s *tenantShardState) evictStep(ctx context.Context, tid termID, nextTick background.Next) (background.Next, error) {
 	curPeriod := s.currentPeriod()
+	deletablePeriod := s.deletablePeriod()
 	view, err := s.cfg.OpenView()
 	if err != nil {
 		return nextTick, err
@@ -110,7 +112,7 @@ func (s *tenantShardState) evictStep(ctx context.Context, tid termID, nextTick b
 	)
 	matched := s.withTermID(tid, func(t *tenantLeaderTerm) {
 		t.advanceMinVisibleLocked(viewMinVis, t.discardBeforeLocked)
-		targetMinVis = t.computeEvictionTargetLocked(curPeriod)
+		targetMinVis = t.computeEvictionTargetLocked(curPeriod, deletablePeriod)
 		curMinVis = t.minVisible
 	})
 	s.mu.Unlock()
@@ -213,10 +215,11 @@ func (s *tenantShardState) evictStep(ctx context.Context, tid termID, nextTick b
 	}
 	if len(dels) == 0 {
 		afterPeriod := s.currentPeriod()
+		afterDeletable := s.deletablePeriod()
 		s.mu.Lock()
 		var more bool
 		s.withTermID(tid, func(t *tenantLeaderTerm) {
-			t.needEvict = t.hasEvictableLocked(afterPeriod)
+			t.needEvict = t.hasEvictableLocked(afterPeriod, afterDeletable)
 			more = t.needEvict
 		})
 		s.mu.Unlock()
@@ -243,10 +246,11 @@ func (s *tenantShardState) evictStep(ctx context.Context, tid termID, nextTick b
 	}
 
 	afterPeriod := s.currentPeriod()
+	afterDeletable := s.deletablePeriod()
 	s.mu.Lock()
 	var more bool
 	s.withTermID(tid, func(t *tenantLeaderTerm) {
-		more = len(dels) == EvictMaxKeys || t.hasEvictableLocked(afterPeriod)
+		more = len(dels) == EvictMaxKeys || t.hasEvictableLocked(afterPeriod, afterDeletable)
 		t.needEvict = more
 	})
 	s.mu.Unlock()

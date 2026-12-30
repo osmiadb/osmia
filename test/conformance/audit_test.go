@@ -131,8 +131,20 @@ func isMutatingRPC(procedure string) bool {
 // returns the new server time.
 func startClockControlledIn(t *testing.T, cf configuration) (*osmiaServer, time.Time, func(time.Duration) time.Time) {
 	t.Helper()
-	s, control := startControlledIn(t, cf)
+	recordServerConfig(t, cf)
+	args := []string{"--listen", listenAnyPort}
+	switch cf {
+	case configInMemory:
+		args = append(args, "--in-memory")
+	case configSingleNode:
+		args = append(args, "--data-dir", t.TempDir())
+	case configHighAvailability:
+		t.Fatalf("startClockControlledIn has no server for the configuration %q", cf)
+	}
+	p, control := startControlled(t, args)
 	control(`{"op":"clock","name":"` + faultOSClock + `","set":"` + clockStart + `"}`)
+	control(`{"op":"resume"}`)
+	s := awaitServer(t, p)
 	now, err := time.Parse(time.RFC3339Nano, clockStart)
 	if err != nil {
 		t.Fatalf("parse clockStart %q: %v", clockStart, err)

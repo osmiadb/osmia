@@ -255,6 +255,7 @@ func (n *Node) startTerm(sh *shardUnit, st journal.LeaderState) error {
 		ReadState:                  stateReader(views),
 		IsDiskFull:                 n.diskMon.IsDiskFull,
 		DiskChanged:                n.diskMon.Changed,
+		DeletableUpTo:              n.uptime.DeletableUpTo,
 		StrictClientDiskFullPolicy: true,
 	}
 	if sh != n.meta {

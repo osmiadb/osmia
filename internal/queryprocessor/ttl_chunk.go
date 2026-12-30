@@ -316,10 +316,9 @@ func (c *JobCoordinator) IsTTLTenantFenced(_ context.Context, shardID ids.ShardI
 	return fenced, nil
 }
 
-// ExecuteTTLChunk runs one bounded table TTL chunk for req on shardID. It opens
-// a fresh snapshot and uses snapshot.Taken() (never Machine.LeaderTime()) as
-// leaderNow so idle shards expire deadlines promptly while preserving
-// deadline <= leaderNow <= entry.LeaderTime.
+// ExecuteTTLChunk runs one bounded table TTL chunk for req on shardID. It
+// evaluates deadlines against p.deletableUpTo() (min(W, D)) so idle shards
+// expire overdue rows promptly while respecting the bounded deletion clock.
 func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardID, req TTLChunkRequest) (out TTLChunkOutcome, retErr error) {
 	p, ok := c.processorFor(shardID)
 	if !ok {
@@ -380,7 +379,7 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 	if ctrl.BackgroundPaused && (!testport.Enabled || !testport.Defect(testport.DefectTableTTLIgnoreBackgroundPaused)) {
 		return TTLChunkHeld{DiskFull: false}, s.Close()
 	}
-	leaderNow := s.Taken().Truncate(time.Microsecond)
+	leaderNow := p.deletableUpTo().Time()
 	tx := p.newTxWithShared(s, shared, newRequest(ctx, tn))
 	txOpen := true
 	closeTx := func() error {
@@ -520,7 +519,6 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 	commitReq.Tenant = ktn
 	commitReq.FencePrecondition = fencePre
 	commitReq.TTLOrigin = true
-	commitReq.MinCommitTime = leaderNow
 	commitReq.DiskFullPolicy = commitrequest.DiskFullRejectClient
 	if p.holdsShared() {
 		if err := ComputeSharedDataDelta(&commitReq, tx.PostStepSnapshot().Get, tx.SnapshotCatalog()); err != nil {

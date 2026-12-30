@@ -47,11 +47,12 @@
 //     restoreBuildingToSwapped, and transitionBuildingToInFlight read that
 //     state under s.mu without polling cfg.DiskState. While the state is
 //     DISK_FULL, finished periods (< currentPeriod) are discarded from memory
-//     once per period (O(1) once curPeriod <= diskFullCut) and nothing is
-//     flushed; the ongoing currentPeriod remains visible in memory until it
-//     ends or DiskFull clears. A failed flush with DISK_FULL discards finished
-//     periods (< currentPeriod) without modifying the TransitionGen or
-//     diskFullPeriod.
+//     once per period (O(1) once curPeriod == diskFullCut) and nothing is
+//     flushed; when curPeriod moves before diskFullCut, diskFullCut moves back
+//     to curPeriod so present records stay visible. The ongoing currentPeriod
+//     remains visible in memory until it ends or DiskFull clears. A failed
+//     flush with DISK_FULL discards finished periods (< currentPeriod) without
+//     modifying the TransitionGen or diskFullPeriod.
 //   - Eviction always commits an updated minVisiblePeriod key alone and waits
 //     until applied before deleting any row keys below that period in chunks
 //     of at most EvictMaxKeys keys.
@@ -162,6 +163,7 @@ type ShardConfig struct {
 //exhaustruct:enforce
 type Config struct {
 	Clock         clock.Clock
+	DeletableUpTo func() ids.EpochMicros
 	Executor      *background.Executor
 	DiskState     func() diskmon.TransitionGen
 	StopOnFailure func(error)
@@ -198,7 +200,7 @@ func New(cfg Config) *Coordinator {
 	shards := make(map[ids.ShardID]*shardState, len(cfg.Shards))
 	for i, sc := range cfg.Shards {
 		order[i] = sc.ID
-		shards[sc.ID] = newShardState(sc, cfg.Clock, diskState)
+		shards[sc.ID] = newShardState(sc, cfg.Clock, cfg.DeletableUpTo, diskState)
 	}
 	return &Coordinator{
 		clk:           cfg.Clock,

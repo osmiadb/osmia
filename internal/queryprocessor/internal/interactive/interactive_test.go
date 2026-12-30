@@ -292,7 +292,7 @@ func TestSessionMapsErrorsViaCallbackNotContextCause(t *testing.T) {
 				Kind:              slotgate.KindInteractive,
 				CatchUpShard:      opt.None[ids.ShardID](),
 				Wall:              nil,
-				Clock:             nil,
+				DeletableUpTo:     nil,
 				Saver:             nil,
 				Fences:            nil,
 				Slots:             gates,
@@ -392,10 +392,6 @@ func (v *mapView) Scan(lower, upper []byte, fn func(key, value []byte) error) er
 	return nil
 }
 
-type fixedClockSource struct{ now time.Time }
-
-func (c fixedClockSource) LeaderTime() time.Time { return c.now }
-
 func testInteractiveDeps(t *testing.T, views []*mapView, checkDB func() error, onCommit func(opt.Val[commitrequest.CommitPos], logentry.LSN, logentry.LSN, opt.Val[logentry.LSN], logentry.LSN) error, onReplay func(opt.Val[commitrequest.CommitPos]) error) Deps[struct{}] {
 	t.Helper()
 	t0 := time.Unix(100, 0)
@@ -429,7 +425,7 @@ func testInteractiveDeps(t *testing.T, views []*mapView, checkDB func() error, o
 		Kind:              slotgate.KindInteractive,
 		CatchUpShard:      opt.None[ids.ShardID](),
 		Wall:              nil,
-		Clock:             fixedClockSource{now: t0},
+		DeletableUpTo:     func() ids.EpochMicros { return ids.EpochMicrosOf(t0) },
 		Saver:             nil,
 		Fences:            nil,
 		Slots:             gates,

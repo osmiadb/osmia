@@ -427,6 +427,29 @@ func buildKeyEpochs(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyIndex, 
 	return epochs
 }
 
+func wallClockMovedAt(h *checkcore.HistoryIndex, i int) bool {
+	from, ok := h.WallClockMovedFromLife.Get()
+	return ok && i >= 0 && i < len(h.Ops) && h.Ops[i].Request != nil && h.Ops[i].Request.Life >= from
+}
+
+func isPreKeyReason(reason string) bool {
+	switch reason {
+	case reasons.TxConflict.Reason(),
+		reasons.LeaderUnavailable.Reason(),
+		reasons.IdempotencyKeyReused.Reason(),
+		reasons.InvalidRequest.Reason(),
+		reasons.ServerBusy.Reason(),
+		reasons.DiskFull.Reason(),
+		reasons.IssuerKeysUnavailable.Reason(),
+		reasons.CommitResultUnknown.Reason(),
+		reasons.SnapshotExpired.Reason(),
+		"CANCELLED",
+		"DEADLINE_EXCEEDED":
+		return true
+	}
+	return false
+}
+
 func canReadRecord(h *checkcore.HistoryIndex, i int, e keyEpoch, lower, upper logentry.LSN) bool {
 	if e.commitLSN > upper {
 		return false
@@ -440,10 +463,55 @@ func canReadRecord(h *checkcore.HistoryIndex, i int, e keyEpoch, lower, upper lo
 	if e.purgeLSN > 0 && lower >= e.purgeLSN {
 		return false
 	}
-	if lower > 0 && !h.LeaderTime[lower].Before(e.expiry) {
+	if !wallClockMovedAt(h, i) && lower > 0 && !h.LeaderTime[lower].Before(e.expiry) {
 		return false
 	}
 	return true
+}
+
+func ranAnewEndsByLife(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyIndex, e keyEpoch, ops []int, shard ids.ShardID, done []int, verifiedDenials map[int]checkcore.AuthDenial) map[int]int {
+	var out map[int]int
+	for _, j := range ops {
+		opJ := h.Ops[j]
+		if opJ.Request == nil || opJ.Ended < 0 {
+			continue
+		}
+		if e.assigned && e.commitOp == j {
+			continue
+		}
+		if !ranAgain(opJ) || isPreKeyReason(opJ.Reason) {
+			continue
+		}
+		if d, ok := verifiedDenials[j]; ok && (d.IsVerified() || d.Basis == checkcore.DenialBasisNotModelled) {
+			continue
+		}
+		lowerJ, _ := keyShardWindow(h, idx, j, shard, done)
+		if e.commitLSN > lowerJ {
+			continue
+		}
+		if e.nextLSN > 0 && lowerJ >= e.nextLSN {
+			continue
+		}
+		if e.purgeLSN > 0 && lowerJ >= e.purgeLSN {
+			continue
+		}
+		life := opJ.Request.Life
+		if out == nil {
+			out = map[int]int{}
+		}
+		if prev, ok := out[life]; !ok || opJ.Ended < prev {
+			out[life] = opJ.Ended
+		}
+	}
+	return out
+}
+
+func seenExpiredAfterRanAnew(ends map[int]int, op history.Op) bool {
+	if len(ends) == 0 || op.Request == nil {
+		return false
+	}
+	end, ok := ends[op.Request.Life]
+	return ok && op.Invoked > end
 }
 
 func mustReadRecord(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyIndex, i int, e keyEpoch, shard ids.ShardID, lower, upper logentry.LSN) bool {
@@ -551,7 +619,12 @@ func CheckKeysWithAuth(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyInde
 			tenants[b.key]++
 		}
 		epochs := buildKeyEpochs(h, idx, purges, b.tenant, b.groups, b.probes)
-		shard := targetShardOfKey(h, b.tenant, b.key, slices.Concat(normalOps, b.probes), epochs)
+		allKeyOps := slices.Concat(normalOps, b.probes)
+		shard := targetShardOfKey(h, b.tenant, b.key, allKeyOps, epochs)
+		ranAnew := make([]map[int]int, len(epochs))
+		for k, e := range epochs {
+			ranAnew[k] = ranAnewEndsByLife(h, idx, e, allKeyOps, shard, done, verifiedDenials)
+		}
 
 		for k := range len(epochs) - 1 {
 			if epochs[k].groupIdx == epochs[k+1].groupIdx && epochs[k].groupIdx >= 0 {
@@ -570,8 +643,8 @@ func CheckKeysWithAuth(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyInde
 			lower, upper := keyShardWindow(h, idx, i, shard, done)
 			if op.Reason == reasons.IdempotencyKeyReused.Reason() {
 				otherValid := false
-				for _, e := range epochs {
-					if e.groupIdx != g && canReadRecord(h, i, e, lower, upper) {
+				for k, e := range epochs {
+					if e.groupIdx != g && canReadRecord(h, i, e, lower, upper) && !seenExpiredAfterRanAnew(ranAnew[k], op) {
 						otherValid = true
 						break
 					}
@@ -594,14 +667,14 @@ func CheckKeysWithAuth(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyInde
 			}
 			var cands []int
 			for k, e := range epochs {
-				if canReadRecord(h, i, e, lower, upper) {
+				if canReadRecord(h, i, e, lower, upper) && !seenExpiredAfterRanAnew(ranAnew[k], op) {
 					cands = append(cands, k)
 				}
 			}
 			switch {
 			case checkcore.Replayed(op):
 				if len(cands) == 0 {
-					reportDeadZoneReplay(h, f, op, b.tenant, b.key, epochs, lower, upper)
+					reportDeadZoneReplay(h, f, op, b.tenant, b.key, epochs, ranAnew, lower, upper)
 					continue
 				}
 				if op.Request.Method() == history.MethodTransaction && len(op.Request.Steps()) > 0 {
@@ -665,7 +738,7 @@ func CheckKeysWithAuth(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyInde
 		}
 
 		for _, p := range b.probes {
-			checkReuseProbe(h, idx, f, p, b.tenant, b.key, shard, epochs, done, verifiedDenials)
+			checkReuseProbe(h, idx, f, p, b.tenant, b.key, shard, epochs, ranAnew, done, verifiedDenials)
 		}
 	}
 	for _, k := range slices.Sorted(maps.Keys(tenants)) {
@@ -675,7 +748,7 @@ func CheckKeysWithAuth(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyInde
 	}
 }
 
-func reportDeadZoneReplay(h *checkcore.HistoryIndex, f *checkcore.Findings, op history.Op, tenant, key string, epochs []keyEpoch, lower, upper logentry.LSN) {
+func reportDeadZoneReplay(h *checkcore.HistoryIndex, f *checkcore.Findings, op history.Op, tenant, key string, epochs []keyEpoch, ranAnew []map[int]int, lower, upper logentry.LSN) {
 	for k := len(epochs) - 1; k >= 0; k-- {
 		e := epochs[k]
 		if e.commitLSN > lower {
@@ -683,6 +756,10 @@ func reportDeadZoneReplay(h *checkcore.HistoryIndex, f *checkcore.Findings, op h
 		}
 		if e.purgeLSN > 0 && e.purgeLSN <= lower {
 			f.AddViolation("TX-6", "operation %d got the first response of the key %q of the tenant %q replayed, and it started after PURGE TENANT of the tenant at LSN %d removed the record of the key", op.ID, key, tenant, e.purgeLSN)
+			return
+		}
+		if seenExpiredAfterRanAnew(ranAnew[k], op) {
+			f.AddViolation("TX-6", "operation %d got the first response of the key %q of the tenant %q replayed from LSN %d after an earlier request with the key ran anew", op.ID, key, tenant, e.commitLSN)
 			return
 		}
 		if lower > 0 && !h.LeaderTime[lower].Before(e.expiry) {
@@ -705,7 +782,7 @@ func probeOwnCommitted(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyInde
 	return false
 }
 
-func checkReuseProbe(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyIndex, f *checkcore.Findings, p int, tenant, key string, shard ids.ShardID, epochs []keyEpoch, done []int, verifiedDenials map[int]checkcore.AuthDenial) {
+func checkReuseProbe(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyIndex, f *checkcore.Findings, p int, tenant, key string, shard ids.ShardID, epochs []keyEpoch, ranAnew []map[int]int, done []int, verifiedDenials map[int]checkcore.AuthDenial) {
 	op := h.Ops[p]
 	lower, upper := keyShardWindow(h, idx, p, shard, done)
 	ownCommitted := probeOwnCommitted(h, idx, p)
@@ -717,7 +794,7 @@ func checkReuseProbe(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyIndex,
 		if e.groupIdx < 0 && e.commitOp == p {
 			continue
 		}
-		if canReadRecord(h, p, *e, lower, upper) {
+		if canReadRecord(h, p, *e, lower, upper) && !seenExpiredAfterRanAnew(ranAnew[k], op) {
 			canReadOther = true
 		}
 		if mustOther == nil && mustReadRecord(h, idx, p, *e, shard, lower, upper) {

@@ -12,8 +12,34 @@
 //     has one canonical byte representation with a trailing CRC-32C.
 //   - Decode validates magic, version, CRC-32C, count limits, minimum byte
 //     size, and duration upper bounds before allocating entry tables.
-//   - Start registers a periodic Maintenance task that calls SaveIfDue on
-//     SaveInterval cadence in durable mode; Close stops it before shutdown.
+//   - DeletableUpTo returns min(W, D), where W is the OS wall clock and D is
+//     the bounded deletion date. D starts at W when no uptime file exists
+//     (new database, restore, or clone), persists with every save, and on each
+//     reading advances by D = max(D, min(W, D + 25*delta_M)) using the positive
+//     monotonic interval delta_M since the prior reading. Unused gain budget
+//     is never saved up across normal running.
+//   - Start registers a periodic Maintenance task on SaveInterval cadence in
+//     both durable and in-memory modes (skipping file writes in memory) so D
+//     advances each minute even when no caller reads it. Close stops it before
+//     shutdown.
+//
+// Limits of bounded age deletion:
+//   - A wall clock that runs ahead deletes data early by at most 24 times the
+//     duration of the error plus 25 minutes (from the once-per-minute save
+//     task), and never by more than the error itself.
+//   - A new, restored, or cloned database has no uptime file and starts D at W,
+//     so starting with a clock ahead deletes early by the whole error.
+//   - A database created while W is far behind advances D at 25 days per day
+//     of running time afterwards; a clone starts with a fresh D at W.
+//   - Data written while W was ahead is deleted late by the length of the
+//     error; a stream event from that time also holds back max_age of later
+//     events of its tenant.
+//   - Data written while W was behind is deleted early by the length of the
+//     error.
+//   - After a stop or sleep, age deletion is late by about 1/24 of the pause,
+//     and idempotency keys remain valid that much longer.
+//   - A server that runs less than about one hour per day falls behind on age
+//     deletion; size limits still enforce immediately without reading D.
 package uptime
 
 import (
@@ -55,9 +81,10 @@ const saveTaskName = "save uptime"
 
 const (
 	magic         = "OSMIAUPT"
-	formatVersion = uint32(1)
-	headerBytes   = 8 + 4 + 16 + 8 + 4 + 4 // magic + version + timelineID + uptime + cpartCount + segCount
-	trailerBytes  = 4                      // CRC-32C
+	formatVersion = uint32(2)
+	maxGainRate   = 25
+	headerBytes   = 8 + 4 + 16 + 8 + 8 + 4 + 4 // magic + version + timelineID + uptime + deletableUpTo + cpartCount + segCount
+	trailerBytes  = 4                          // CRC-32C
 
 	minCpartEntryBytes = 2 + 1 + 32 + 8 + 1 + 8
 	minSegEntryBytes   = 2 + 1 + 8 + 8 + 8
@@ -118,14 +145,15 @@ type SegEntry struct {
 
 // State is the decoded persisted payload of <data-dir>/uptime.
 type State struct {
-	TimelineID TimelineID
-	Uptime     time.Duration
-	Cparts     []CpartEntry
-	Segs       []SegEntry
+	TimelineID    TimelineID
+	Uptime        time.Duration
+	DeletableUpTo ids.EpochMicros
+	Cparts        []CpartEntry
+	Segs          []SegEntry
 }
 
-// Tracker owns node-local cumulative uptime and typed .cpart/.seg timestamps.
-// Every field is unexported.
+// Tracker owns node-local cumulative uptime, the bounded deletion clock D, and
+// typed .cpart/.seg timestamps. Every field is unexported.
 type Tracker struct {
 	fs       vfs.FS
 	dir      string
@@ -141,13 +169,14 @@ type Tracker struct {
 	lastClock       clock.Mono
 	uptime          time.Duration
 	lastSavedUptime time.Duration
+	deletable       time.Time
 	cparts          map[CpartKey]CpartStamp
 	segs            map[SegKey]time.Duration
 }
 
 // Open loads <dir>/uptime when present (returning diskerr.ErrDataCorrupted on
-// corrupt contents), or mints a fresh TimelineID at uptime 0 when absent or
-// when inMemory is true. It does not count downtime between runs.
+// corrupt contents), or mints a fresh TimelineID at uptime 0 and D = W when
+// absent or when inMemory is true. It does not count downtime between runs.
 func Open(fsys vfs.FS, dir string, clk clock.Clock, inMemory bool) (*Tracker, error) {
 	if clk == nil {
 		return nil, errors.New("open the uptime tracker: clock is nil")
@@ -156,12 +185,14 @@ func Open(fsys vfs.FS, dir string, clk clock.Clock, inMemory bool) (*Tracker, er
 		return nil, errors.New("open the uptime tracker: filesystem is nil")
 	}
 	now := clk.MonoNow()
+	nowW := ids.EpochMicrosOf(clk.Now()).Time()
 	t := &Tracker{
 		fs:        fsys,
 		dir:       dir,
 		clk:       clk,
 		inMemory:  inMemory,
 		lastClock: now,
+		deletable: nowW,
 		cparts:    map[CpartKey]CpartStamp{},
 		segs:      map[SegKey]time.Duration{},
 	}
@@ -201,6 +232,7 @@ func Open(fsys vfs.FS, dir string, clk clock.Clock, inMemory bool) (*Tracker, er
 	t.timelineID = st.TimelineID
 	t.uptime = st.Uptime
 	t.lastSavedUptime = st.Uptime
+	t.deletable = st.DeletableUpTo.Time()
 	for _, e := range st.Cparts {
 		t.cparts[e.Key] = e.Stamp
 	}
@@ -219,28 +251,93 @@ func newTimelineID() (TimelineID, error) {
 }
 
 func (t *Tracker) advanceLocked() time.Duration {
-	return t.advanceToLocked(t.clk.MonoNow())
+	nowM := t.clk.MonoNow()
+	nowW := t.clk.Now()
+	return t.advanceToLocked(nowM, nowW)
 }
 
-func (t *Tracker) advanceToLocked(now clock.Mono) time.Duration {
-	if t.lastClock.Before(now) {
-		d := now.Sub(t.lastClock)
-		if d > math.MaxInt64-t.uptime {
+func (t *Tracker) advanceWithClocksLocked() (w, d ids.EpochMicros) {
+	nowM := t.clk.MonoNow()
+	nowW := t.clk.Now()
+	t.advanceToLocked(nowM, nowW)
+	return ids.EpochMicrosOf(nowW), ids.EpochMicrosOf(t.deletable)
+}
+
+func (t *Tracker) advanceToLocked(nowM clock.Mono, nowW time.Time) time.Duration {
+	var deltaM time.Duration
+	if t.lastClock.Before(nowM) {
+		deltaM = nowM.Sub(t.lastClock)
+		if deltaM > math.MaxInt64-t.uptime {
 			t.uptime = math.MaxInt64
 		} else {
-			t.uptime += d
+			t.uptime += deltaM
 		}
 	}
-	t.lastClock = now
+	t.lastClock = nowM
+	w := nowW.UTC().Round(0)
+	if deltaM > 0 && t.deletable.Before(w) {
+		cand := t.deletable
+		if deltaM <= math.MaxInt64/maxGainRate {
+			cand = cand.Add(deltaM * maxGainRate)
+		} else {
+			for range maxGainRate {
+				cand = cand.Add(deltaM)
+				if !cand.Before(w) {
+					break
+				}
+			}
+		}
+		if cand.After(w) {
+			cand = w
+		}
+		t.deletable = cand
+	}
 	return t.uptime
 }
 
-// Now advances cumulative uptime by max(0, clk.MonoNow()-lastClock), re-anchors
-// lastClock to the current monotonic reading, and returns the cumulative uptime.
+// Now advances cumulative uptime and D using the current monotonic and wall
+// clock readings, and returns the cumulative uptime.
 func (t *Tracker) Now() time.Duration {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.advanceLocked()
+}
+
+// DeletableUpTo advances cumulative uptime and D and returns min(W, D), the
+// latest timestamp up to which age-based deletions may remove data.
+func (t *Tracker) DeletableUpTo() ids.EpochMicros {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	w, d := t.advanceWithClocksLocked()
+	return min(w, d)
+}
+
+// WaitFor returns how long a caller should wait before DeletableUpTo can reach
+// deadline. While W is before deadline it returns the remaining time on W.
+// Otherwise, while D is before deadline, it returns the remaining time on D
+// divided by maxGainRate and at least one second. The returned duration is
+// never more than SaveInterval, and is 0 once both W and D have reached
+// deadline.
+func (t *Tracker) WaitFor(deadline ids.EpochMicros) time.Duration {
+	t.mu.Lock()
+	w, d := t.advanceWithClocksLocked()
+	t.mu.Unlock()
+	if w < deadline {
+		diff := uint64(deadline) - uint64(w)
+		if diff >= uint64(SaveInterval.Microseconds()) {
+			return SaveInterval
+		}
+		return time.Duration(diff) * time.Microsecond
+	}
+	if d < deadline {
+		diff := uint64(deadline) - uint64(d)
+		waitMicros := diff / maxGainRate
+		if waitMicros >= uint64(SaveInterval.Microseconds()) {
+			return SaveInterval
+		}
+		return max(time.Duration(waitMicros)*time.Microsecond, time.Second)
+	}
+	return 0
 }
 
 // TimelineID returns the immutable TimelineID of t.
@@ -333,10 +430,11 @@ func (t *Tracker) Save() error {
 	defer t.saveMu.Unlock()
 	t.mu.Lock()
 	st := State{
-		TimelineID: t.timelineID,
-		Uptime:     t.advanceLocked(),
-		Cparts:     cpartEntriesLocked(t.cparts),
-		Segs:       segEntriesLocked(t.segs),
+		TimelineID:    t.timelineID,
+		Uptime:        t.advanceLocked(),
+		DeletableUpTo: ids.EpochMicrosOf(t.deletable),
+		Cparts:        cpartEntriesLocked(t.cparts),
+		Segs:          segEntriesLocked(t.segs),
 	}
 	t.mu.Unlock()
 	if err := t.writeState(st); err != nil {
@@ -348,11 +446,10 @@ func (t *Tracker) Save() error {
 	return nil
 }
 
-// Start registers the periodic save task on ex when t is not in memory mode.
+// Start registers the periodic save task on ex in both durable and in-memory
+// modes. In memory mode the task advances D each SaveInterval without writing
+// the file.
 func (t *Tracker) Start(ex *background.Executor, stopOnFailure func(error)) {
-	if t.inMemory {
-		return
-	}
 	t.task = ex.Register(saveTaskName, background.Maintenance, t.saveStep, stopOnFailure)
 	t.task.ScheduleAfter(SaveInterval)
 }
@@ -369,6 +466,21 @@ func (t *Tracker) Close() error {
 }
 
 func (t *Tracker) saveStep(context.Context) (background.Next, error) {
+	if t.inMemory {
+		t.mu.Lock()
+		nowUptime := t.advanceLocked()
+		if nowUptime > t.lastSavedUptime && nowUptime-t.lastSavedUptime >= SaveInterval {
+			t.lastSavedUptime = nowUptime
+			t.mu.Unlock()
+			return background.Next{After: SaveInterval}, nil
+		}
+		remaining := SaveInterval
+		if nowUptime > t.lastSavedUptime {
+			remaining = SaveInterval - (nowUptime - t.lastSavedUptime)
+		}
+		t.mu.Unlock()
+		return background.Next{After: remaining}, nil
+	}
 	_, remaining, err := t.saveIfDue()
 	if err != nil {
 		return background.Next{}, err
@@ -403,10 +515,11 @@ func (t *Tracker) saveIfDue() (bool, opt.Val[time.Duration], error) {
 		return false, opt.Some(remaining), nil
 	}
 	st := State{
-		TimelineID: t.timelineID,
-		Uptime:     nowUptime,
-		Cparts:     cpartEntriesLocked(t.cparts),
-		Segs:       segEntriesLocked(t.segs),
+		TimelineID:    t.timelineID,
+		Uptime:        nowUptime,
+		DeletableUpTo: ids.EpochMicrosOf(t.deletable),
+		Cparts:        cpartEntriesLocked(t.cparts),
+		Segs:          segEntriesLocked(t.segs),
 	}
 	t.mu.Unlock()
 	if err := t.writeState(st); err != nil {
@@ -532,6 +645,7 @@ func Encode(st State) ([]byte, error) {
 	buf = binary.BigEndian.AppendUint32(buf, formatVersion)
 	buf = append(buf, st.TimelineID[:]...)
 	buf = binary.BigEndian.AppendUint64(buf, uint64(st.Uptime))
+	buf = binary.BigEndian.AppendUint64(buf, uint64(st.DeletableUpTo))
 	buf = binary.BigEndian.AppendUint32(buf, uint32(len(cparts)))
 	buf = binary.BigEndian.AppendUint32(buf, uint32(len(segs)))
 
@@ -589,9 +703,10 @@ func Decode(b []byte) (State, error) {
 		return State{}, fmt.Errorf("uptime payload has uptime_nanos %d above %d", uptimeNanos, int64(math.MaxInt64))
 	}
 	st.Uptime = time.Duration(uptimeNanos)
+	st.DeletableUpTo = ids.EpochMicros(binary.BigEndian.Uint64(b[36:44]))
 
-	cpartCount := binary.BigEndian.Uint32(b[36:40])
-	segCount := binary.BigEndian.Uint32(b[40:44])
+	cpartCount := binary.BigEndian.Uint32(b[44:48])
+	segCount := binary.BigEndian.Uint32(b[48:52])
 	if cpartCount > maxCpartEntries {
 		return State{}, fmt.Errorf("uptime payload has %d cpart entries, more than limit %d", cpartCount, maxCpartEntries)
 	}

@@ -3,6 +3,7 @@ package jobrunner
 import (
 	"cmp"
 	"context"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -312,16 +313,20 @@ func (r *Runner) retentionStep(ctx context.Context, rw *retentionWorker) (backgr
 	if rw.dirtyGen.Load() != cur.gen {
 		return background.Next{More: true}, nil
 	}
-	return nextRetentionWait(plan, cur.leaderNow, r.policy.maxAge), nil
+	return nextRetentionWait(plan, r.policy.maxAge, cfg.WaitFor), nil
 }
 
-func nextRetentionWait(plan RetentionPlan, leaderNow ids.EpochMicros, maxAge time.Duration) background.Next {
+func nextRetentionWait(plan RetentionPlan, maxAge time.Duration, waitFor func(ids.EpochMicros) time.Duration) background.Next {
 	oldest, ok := plan.OldestRemaining.Get()
 	if !ok {
 		return background.Next{}
 	}
-	expiresAt := time.UnixMicro(int64(oldest)).Add(maxAge).Add(time.Microsecond)
-	wait := expiresAt.Sub(time.UnixMicro(int64(leaderNow)))
+	age := ids.DurationMicrosOf(maxAge)
+	if oldest > ids.EpochMicros(math.MaxInt64).Sub(age)-1 {
+		return background.Next{After: retentionMaxWait}
+	}
+	expiresAt := oldest.Add(age) + 1
+	wait := waitFor(expiresAt)
 	return background.Next{After: min(max(wait, retentionMinWait), retentionMaxWait)}
 }
 

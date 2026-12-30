@@ -99,6 +99,9 @@ func (f *fakeHarness) runner(t *testing.T, v *clock.Virtual) (*Runner, Config) {
 	ex := backgroundtest.New(t, v)
 	r := New(ex, f.dataShards, func(err error) { t.Errorf("unexpected fatal stop: %v", err) })
 	cfg := Config{
+		WaitFor: func(d ids.EpochMicros) time.Duration {
+			return min(max(0, d.Time().Sub(v.Now())), time.Minute)
+		},
 		SyncAllTo: func(_ context.Context, ver logentry.LSN) error {
 			f.mu.Lock()
 			defer f.mu.Unlock()

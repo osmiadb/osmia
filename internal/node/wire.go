@@ -353,6 +353,8 @@ func startNode(cl clusterLog, walGate *gate.Gate, pool *kv.Pool, memory *memlimi
 	})
 	n.streamUpkeep = streamupkeep.New(streamupkeep.Config{
 		Clock:         o.Clock,
+		DeletableUpTo: n.uptime.DeletableUpTo,
+		WaitFor:       n.uptime.WaitFor,
 		Executor:      o.Executor,
 		DataShards:    streamShards,
 		StopOnFailure: n.stopOnFailure,

@@ -41,7 +41,7 @@ func (c *wallShiftClock) shiftWall(d time.Duration) {
 	c.mu.Unlock()
 }
 
-func newFreeTransitionRunner(t *testing.T, clk clock.Clock, ex *background.Executor, runConsumers func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error)) (*Runner, Shard) {
+func newFreeTransitionRunner(t *testing.T, clk clock.Clock, ex *background.Executor, runConsumers func(context.Context, Shard, *statemachine.View, ids.EpochMicros, ids.EpochMicros, *Pass) (bool, error)) (*Runner, Shard) {
 	t.Helper()
 	m := openTestMachine(t, clk, ex)
 	leader := &stubLeader{}
@@ -56,7 +56,11 @@ func newFreeTransitionRunner(t *testing.T, clk clock.Clock, ex *background.Execu
 		WaitApplied:  func(context.Context) error { return nil },
 	}
 	r := New(Config{
-		Clock:            clk,
+		Clock:         clk,
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.Now()) },
+		WaitFor: func(d ids.EpochMicros) time.Duration {
+			return waitUntilDate(d, ids.EpochMicrosOf(clk.Now()), sweepInterval)
+		},
 		Executor:         ex,
 		DataShards:       []Shard{sh},
 		StopOnFailure:    func(err error) { t.Errorf("unexpected stop: %v", err) },
@@ -93,7 +97,7 @@ func TestTransitionPassIgnoresWallStepBack(t *testing.T) {
 				}
 			})
 			var calls atomic.Int32
-			r, sh := newFreeTransitionRunner(t, clk, ex, func(_ context.Context, _ Shard, _ *statemachine.View, _ ids.EpochMicros, p *Pass) (bool, error) {
+			r, sh := newFreeTransitionRunner(t, clk, ex, func(_ context.Context, _ Shard, _ *statemachine.View, _, _ ids.EpochMicros, p *Pass) (bool, error) {
 				if calls.Add(1) == 1 {
 					p.PendMono(clk.MonoNow().Add(10 * time.Second))
 				}
@@ -129,7 +133,7 @@ func TestTransitionPassIgnoresWallStepBack(t *testing.T) {
 				}
 			})
 			var calls atomic.Int32
-			r, sh := newFreeTransitionRunner(t, clk, ex, func(_ context.Context, _ Shard, _ *statemachine.View, _ ids.EpochMicros, p *Pass) (bool, error) {
+			r, sh := newFreeTransitionRunner(t, clk, ex, func(_ context.Context, _ Shard, _ *statemachine.View, _, _ ids.EpochMicros, p *Pass) (bool, error) {
 				if calls.Add(1) == 1 {
 					p.Pend(ids.EpochMicrosOf(clk.Now().Add(10 * time.Second)))
 				}
@@ -166,7 +170,7 @@ func TestTransitionPassIgnoresWallStepBack(t *testing.T) {
 				}
 			})
 			var calls atomic.Int32
-			r, sh := newFreeTransitionRunner(t, clk, ex, func(_ context.Context, _ Shard, _ *statemachine.View, _ ids.EpochMicros, _ *Pass) (bool, error) {
+			r, sh := newFreeTransitionRunner(t, clk, ex, func(_ context.Context, _ Shard, _ *statemachine.View, _, _ ids.EpochMicros, _ *Pass) (bool, error) {
 				calls.Add(1)
 				return false, nil
 			})
@@ -213,7 +217,7 @@ func TestTransitionPassRunsAtExactNotedMonoDeadline(t *testing.T) {
 						}
 					})
 					var calls atomic.Int32
-					r, sh := newFreeTransitionRunner(t, vclk, ex, func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
+					r, sh := newFreeTransitionRunner(t, vclk, ex, func(context.Context, Shard, *statemachine.View, ids.EpochMicros, ids.EpochMicros, *Pass) (bool, error) {
 						calls.Add(1)
 						return false, nil
 					})
@@ -273,7 +277,7 @@ func TestTransitionPassFreeFrozenAdvancePrecisionAfterElapsed(t *testing.T) {
 		})
 		var calls atomic.Int32
 		due := vclk.MonoNow().Add(5 * time.Millisecond)
-		r, _ := newFreeTransitionRunner(t, vclk, ex, func(_ context.Context, _ Shard, _ *statemachine.View, _ ids.EpochMicros, p *Pass) (bool, error) {
+		r, _ := newFreeTransitionRunner(t, vclk, ex, func(_ context.Context, _ Shard, _ *statemachine.View, _, _ ids.EpochMicros, p *Pass) (bool, error) {
 			calls.Add(1)
 			if vclk.MonoNow().Before(due) {
 				p.PendMono(due)

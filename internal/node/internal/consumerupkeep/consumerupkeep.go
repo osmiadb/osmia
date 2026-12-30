@@ -550,7 +550,9 @@ func (r *Runner) CommitOf(ctx context.Context, shardID ids.ShardID, op commitreq
 }
 
 // RunConsumers runs the first due consumer backfill or expiry step on sh.
-func (r *Runner) RunConsumers(ctx context.Context, sh streamupkeep.Shard, v *statemachine.View, now ids.EpochMicros, p *streamupkeep.Pass) (bool, error) {
+// now is leader wall clock time (used for waitDue); deletable is
+// DeletableUpTo() (used for dead_letter_max_age and completed_max_age).
+func (r *Runner) RunConsumers(ctx context.Context, sh streamupkeep.Shard, v *statemachine.View, now, deletable ids.EpochMicros, p *streamupkeep.Pass) (bool, error) {
 	cs, shOK := r.shards[sh.ID]
 	cat, catOK := r.catalogs[sh.ID]
 	if !shOK || !catOK {
@@ -587,20 +589,20 @@ func (r *Runner) RunConsumers(ctx context.Context, sh streamupkeep.Shard, v *sta
 				return false, err
 			}
 		}
-		dlqAt, due, err := dlqDue(v, c, meta, now)
+		dlqAt, due, err := dlqDue(v, c, meta, deletable)
 		if err != nil {
 			return false, err
 		}
 		p.PendDue(st.NextDue)
-		if at, ok := dlqAt.Get(); ok && at > now {
-			p.Pend(at)
+		if at, ok := dlqAt.Get(); ok && at > deletable {
+			p.PendDelete(at)
 		}
-		compAt, compDue, err := completedDue(v, c, now)
+		compAt, compDue, err := completedDue(v, c, deletable)
 		if err != nil {
 			return false, err
 		}
-		if at, ok := compAt.Get(); ok && at > now {
-			p.Pend(at)
+		if at, ok := compAt.Get(); ok && at > deletable {
+			p.PendDelete(at)
 		}
 		waitDueOpt, err := waitDue(v, id)
 		if err != nil {

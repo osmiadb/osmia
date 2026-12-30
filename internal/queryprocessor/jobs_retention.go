@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -149,7 +148,7 @@ func (c *JobCoordinator) readShardJobSnapshot(shardID ids.ShardID, startFrom opt
 	maxRecords, bounded := limit.Get()
 	chunk := JobShardSnapshotChunk{
 		Counts:    JobShardCounts{ShardID: shardID},
-		LeaderNow: ids.EpochMicrosOf(p.adj.LeaderTime().Truncate(time.Microsecond)),
+		LeaderNow: p.deletableUpTo(),
 	}
 	read := 0
 	stmtSize := func(kt keyspace.Tenant, id ids.JobID) (int64, error) {

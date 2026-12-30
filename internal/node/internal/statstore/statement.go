@@ -100,9 +100,7 @@ func (t *leaderTerm) addPendingLocked(bk keyspace.StatementStatsKey, delta keysp
 }
 
 func (t *leaderTerm) discardFinishedLocked(curPeriod ids.StatsPeriodStart) {
-	if curPeriod > t.diskFullCut {
-		t.diskFullCut = curPeriod
-	}
+	t.diskFullCut = curPeriod
 	for bk, v := range t.pending {
 		if bk.PeriodStart < curPeriod {
 			t.pendingBytes -= approxKeyBytes(bk) + approxValBytes(v)
@@ -231,16 +229,17 @@ type shardState struct {
 	tenant   *tenantShardState
 }
 
-func newShardState(cfg ShardConfig, clk clock.Clock, diskState func() diskmon.TransitionGen) *shardState {
+func newShardState(cfg ShardConfig, clk clock.Clock, deletableUpTo func() ids.EpochMicros, diskState func() diskmon.TransitionGen) *shardState {
 	var ts *tenantShardState
 	if cfg.EnableTenantStats {
-		ts = newTenantShardState(cfg, clk, diskState)
+		ts = newTenantShardState(cfg, clk, deletableUpTo, diskState)
 	}
 	return &shardState{
 		shardCore: shardCore[leaderTerm, keyspace.StatementStatsKey, keyspace.StatementStatsValue]{
-			cfg:       cfg,
-			clk:       clk,
-			diskState: diskState,
+			cfg:           cfg,
+			clk:           clk,
+			deletableUpTo: deletableUpTo,
+			diskState:     diskState,
 			errApplyStopped: func() error {
 				return dberr.New(reasons.CommitResultUnknown, "the shard stopped while waiting for a statement_stats commit to apply")
 			},
@@ -324,12 +323,14 @@ func (s *shardState) RecordStatement(sample queryprocessor.StatementSample) {
 	s.mu.Lock()
 	s.withTerm(func(t *leaderTerm) {
 		if s.disk.Full() {
-			if curPeriod > t.diskFullCut {
+			if curPeriod != t.diskFullCut {
 				t.discardFinishedLocked(curPeriod)
 			}
 			if period < curPeriod {
 				return
 			}
+		} else if curPeriod < t.diskFullCut {
+			t.diskFullCut = curPeriod
 		}
 		if t.isHiddenLocked(period) {
 			return

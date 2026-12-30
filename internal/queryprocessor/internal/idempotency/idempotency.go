@@ -95,11 +95,6 @@ var ErrWaitLimit = errors.New("the wait for the key passed its limit")
 
 var errChunkFull = errors.New("the chunk of the scan is full")
 
-// ClockSource provides monotonic leader time.
-type ClockSource interface {
-	LeaderTime() time.Time
-}
-
 // Committer decides one commit request.
 type Committer interface {
 	Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error)
@@ -441,13 +436,13 @@ func (c *Counter) Discard() {
 //
 //exhaustruct:enforce
 type RemovalShard struct {
-	Clock     ClockSource
-	Committer Committer
-	Keys      *Keys
-	Records   *Counter
-	ReadLSN   func(ctx context.Context) (logentry.LSN, error)
-	ViewAt    func(ctx context.Context, lsn logentry.LSN) (snapshots.View, error)
-	Applied   func(ctx context.Context, ticket logentry.Ticket) error
+	DeletableUpTo func() ids.EpochMicros
+	Committer     Committer
+	Keys          *Keys
+	Records       *Counter
+	ReadLSN       func(ctx context.Context) (logentry.LSN, error)
+	ViewAt        func(ctx context.Context, lsn logentry.LSN) (snapshots.View, error)
+	Applied       func(ctx context.Context, ticket logentry.Ticket) error
 }
 
 // RemovalDeps supplies the shard list, wall clock, and wakeup callback for a
@@ -530,7 +525,7 @@ func (r *Removal) begin(i int) error {
 	}
 	sp := r.shards[i]
 	r.shard, r.lower, r.upper = i, span.Start, span.End
-	r.now = sp.Clock.LeaderTime()
+	r.now = sp.DeletableUpTo().Time()
 	r.n, r.bytes = 0, 0
 	sp.Records.Begin()
 	return nil

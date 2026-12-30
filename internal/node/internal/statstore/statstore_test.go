@@ -303,9 +303,10 @@ func (ts *testShard) passFlushInterval(t *testing.T) {
 
 func (ts *testShard) newCoordinator(ex *background.Executor) *Coordinator {
 	return New(Config{
-		Clock:     ts.clk,
-		Executor:  ex,
-		DiskState: ts.diskState,
+		Clock:         ts.clk,
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(ts.clk.Now()) },
+		Executor:      ex,
+		DiskState:     ts.diskState,
 		StopOnFailure: func(err error) {
 			ts.mu.Lock()
 			fn := ts.onFatal
@@ -948,8 +949,9 @@ func TestRecordStatementDuringRecoveryKeepsHealthySamples(t *testing.T) {
 		coord         *Coordinator
 	)
 	coord = New(Config{
-		Clock:    ts.clk,
-		Executor: ts.ex,
+		Clock:         ts.clk,
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(ts.clk.Now()) },
+		Executor:      ts.ex,
 		DiskState: func() diskmon.TransitionGen {
 			if simulateRace.CompareAndSwap(true, false) {
 				diskFullPolls.Add(1)
@@ -1601,7 +1603,7 @@ func TestCapacityEvictionTarget128MiB(t *testing.T) {
 		},
 		persistedBytes: 141 << 20,
 	}
-	target, ok := term.computeEvictionTargetLocked(p2).Get()
+	target, ok := term.computeEvictionTargetLocked(p2, p2).Get()
 	if !ok || target != p1 {
 		t.Fatalf("computeEvictionTargetLocked = (%d, %v), want (%d, true)", target, ok, p1)
 	}

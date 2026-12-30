@@ -549,9 +549,10 @@ type Adjudicator struct {
 	// bitmap chunks.
 	bitmaps bitmapCache
 	// streams holds the bounded LRU cache of the state of the Streams.
-	streams   streamCache
-	readChunk commitrequest.ReadChunk
-	readState commitrequest.ReadState
+	streams       streamCache
+	readChunk     commitrequest.ReadChunk
+	readState     commitrequest.ReadState
+	deletableUpTo func() ids.EpochMicros
 	// beforeStop, when it is not nil, runs in StopWaiting before it ends the
 	// waits and takes the contexts of the commits. Only tests set it.
 	beforeStop func()
@@ -613,6 +614,7 @@ func Start(c Config) *Adjudicator {
 		streams:         newStreamCache(c.Floor, streamMax, lc.NewV7, c.IsDiskFull),
 		readChunk:       c.ReadChunk,
 		readState:       c.ReadState,
+		deletableUpTo:   c.DeletableUpTo,
 		fences:          newFences(c.Fences),
 		fenceChanged:    c.FenceChanged,
 		waitApplied:     c.WaitApplied,
@@ -1004,6 +1006,10 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	}
 	now := a.clock.NowAtLeast(req.MinCommitTime)
 	mono := a.clock.MonoNow()
+	deletable := ids.EpochMicrosOf(now.Truncate(time.Microsecond))
+	if a.deletableUpTo != nil {
+		deletable = a.deletableUpTo()
+	}
 	if pre.streams != nil {
 		pre.streams.catalog = a.catalog
 	}
@@ -1016,7 +1022,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if err != nil {
 		return commitrequest.Answer{}, false, err
 	}
-	if retry, err = a.promoteDue(ctx, pre, now, mono, !alone, policy); err != nil || retry {
+	if retry, err = a.promoteDue(ctx, pre, now, mono, deletable, !alone, policy); err != nil || retry {
 		return commitrequest.Answer{}, retry, err
 	}
 	if !alone {
@@ -1043,7 +1049,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if err := a.shared.check(sharedDelta); err != nil {
 		return commitrequest.Answer{}, false, err
 	}
-	run, err := a.streams.prepare(req.StreamOps, pre.streams, now, mono, fenceStep{tenant: req.Tenant, out: fence}, outboxStep{next: a.appender.appended + 1, sender: req.Tenant})
+	run, err := a.streams.prepare(req.StreamOps, pre.streams, now, mono, deletable, fenceStep{tenant: req.Tenant, out: fence}, outboxStep{next: a.appender.appended + 1, sender: req.Tenant})
 	if errors.Is(err, errConsumerDropping) {
 		return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: commitrequest.Conflict, LSN: a.appender.appended, Read: -1}, false, nil
 	}

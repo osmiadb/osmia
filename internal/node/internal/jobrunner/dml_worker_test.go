@@ -5,6 +5,7 @@ import (
 	"slices"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -155,6 +156,9 @@ func TestDMLWorkerHalvesChunkOnTooLargeAndRoundRobinsWithDDL(t *testing.T) {
 		ddlRemaining := 2
 		dmlRemaining := 2
 		cfg := Config{
+			WaitFor: func(d ids.EpochMicros) time.Duration {
+				return min(max(0, d.Time().Sub(v.Now())), time.Minute)
+			},
 			SyncAllTo:               func(context.Context, logentry.LSN) error { return nil },
 			MetaLeading:             func() bool { return false },
 			ShardLeading:            func(ids.ShardID) bool { return true },

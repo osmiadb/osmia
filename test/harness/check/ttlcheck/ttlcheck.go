@@ -16,9 +16,11 @@
 //     snapshot taken time <= Entry.LeaderTime, an entry is accepted if one
 //     common evaluation time T in [Entry.LeaderTime - 10s, Entry.LeaderTime]
 //     explains every row's outcome (trying Entry.LeaderTime first, then
-//     deadlines inside that bounded window minus 1us). Deadlines older than
-//     that window keep strict Row-TTL precedence, and every actual expiry must
-//     satisfy deadline <= Entry.LeaderTime.
+//     deadlines inside that bounded window minus 1us). When the harness moved
+//     the wall clock ahead of clock.Mono for that life, the 10s lower bound is
+//     omitted while one common T <= Entry.LeaderTime is still required.
+//     Deadlines older than that window keep strict Row-TTL precedence in normal
+//     lives, and every actual expiry must satisfy deadline <= Entry.LeaderTime.
 //   - Deleted rows have a non-NULL expired row TTL deadline and emit every
 //     matching StagePublic ON DELETE hook event; updated rows have no expired
 //     row TTL deadline, change only expired column TTL columns (holding the
@@ -90,20 +92,27 @@ const maxEvalTimeLag = 10 * time.Second
 // every TableTTLChunk commit is verified strictly against its owning shard's
 // LSN - 1 state and Entry.LeaderTime.
 type Checker struct {
-	layout      sqlmodel.TenantLayout
-	multiShard  bool
-	tables      map[ids.ObjectID]*catalog.Table
-	names       map[string]ids.ObjectID
-	tableName   map[ids.ObjectID]string
-	types       map[ids.ObjectID]*catalog.NominalType
-	typeNames   map[string]ids.ObjectID
-	streams     map[ids.ObjectID]*catalog.Stream
-	queues      map[ids.ObjectID]*catalog.Queue
-	streamNames map[string]ids.ObjectID
-	eventName   map[ids.ObjectID]string
-	shards      map[ids.ShardID]*shardKV
-	globalRows  map[ids.ObjectID]map[string][]kvVersion
-	globalCells map[string][]kvVersion
+	layout         sqlmodel.TenantLayout
+	multiShard     bool
+	tables         map[ids.ObjectID]*catalog.Table
+	names          map[string]ids.ObjectID
+	tableName      map[ids.ObjectID]string
+	types          map[ids.ObjectID]*catalog.NominalType
+	typeNames      map[string]ids.ObjectID
+	streams        map[ids.ObjectID]*catalog.Stream
+	queues         map[ids.ObjectID]*catalog.Queue
+	streamNames    map[string]ids.ObjectID
+	eventName      map[ids.ObjectID]string
+	shards         map[ids.ShardID]*shardKV
+	globalRows     map[ids.ObjectID]map[string][]kvVersion
+	globalCells    map[string][]kvVersion
+	wallClockMoved bool
+}
+
+// SetWallClockMoved records whether the harness moved the OS wall clock ahead
+// of clock.Mono for the current life.
+func (c *Checker) SetWallClockMoved(moved bool) {
+	c.wallClockMoved = moved
 }
 
 // NewChecker creates an empty Checker under layout. When multiShard is true,
@@ -890,10 +899,12 @@ func (c *Checker) CheckAndApply(f *checkcore.Findings, shard ids.ShardID, lsn lo
 		return nil
 	}
 
-	// Retry with candidate evaluation times in [LeaderTime - maxEvalTimeLag, LeaderTime)
-	// derived from row and column deadlines in the entry; one common T must
-	// explain every row.
+	// Retry with candidate evaluation times strictly before LeaderTime derived
+	// from row and column deadlines in the entry; one common T must explain
+	// every row. In lives where the wall clock did not jump ahead of
+	// clock.Mono, T is bounded below by LeaderTime - maxEvalTimeLag.
 	minTime := e.LeaderTime.Add(-maxEvalTimeLag)
+	hasLo := !c.wallClockMoved
 	lo, hi := minTime, e.LeaderTime
 	var rawCands []time.Time
 	for _, r := range decodedRows {
@@ -903,8 +914,9 @@ func (c *Checker) CheckAndApply(f *checkcore.Findings, shard ids.ShardID, lsn lo
 		}
 		if d, has := rowDL.Get(); has {
 			if !r.isPut {
-				if d.After(lo) {
+				if !hasLo || d.After(lo) {
 					lo = d
+					hasLo = true
 				}
 			} else if !d.After(e.LeaderTime) {
 				before := d.Add(-time.Microsecond)
@@ -914,18 +926,18 @@ func (c *Checker) CheckAndApply(f *checkcore.Findings, shard ids.ShardID, lsn lo
 			}
 		}
 		for _, cd := range colDLs {
-			if !cd.Before(minTime) && !cd.After(e.LeaderTime) {
+			if (c.wallClockMoved || !cd.Before(minTime)) && !cd.After(e.LeaderTime) {
 				rawCands = append(rawCands, cd.Add(-time.Microsecond))
 			}
 		}
 	}
-	if !lo.After(hi) {
+	if !hasLo || !lo.After(hi) {
 		if hi.Before(e.LeaderTime) {
 			rawCands = append(rawCands, hi)
 		}
 		var cands []time.Time
 		for _, cand := range rawCands {
-			if cand.Before(e.LeaderTime) && !cand.Before(lo) && !cand.After(hi) {
+			if cand.Before(e.LeaderTime) && (!hasLo || !cand.Before(lo)) && !cand.After(hi) {
 				cands = append(cands, cand)
 			}
 		}

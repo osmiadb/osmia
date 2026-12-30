@@ -98,7 +98,7 @@ func (p *Processor) peekAdmissionKey(ctx context.Context, tx keyGetter, k *keyOf
 		return admission.NoRecord{}, err
 	}
 	rawLen := len(k.record) + len(value)
-	if !r.Valid(p.adj.LeaderTime()) {
+	if !r.Valid(p.deletableUpTo().Time()) {
 		return admission.Expired{RawLen: rawLen}, nil
 	}
 	sameReq := r.Kind == k.kind && r.Hash == k.Hash

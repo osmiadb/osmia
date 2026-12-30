@@ -299,7 +299,7 @@ func (s *shardState) restoreBuildingToSwapped(tid termID, fid flushID, batch []d
 		}
 		t.chunk = chunkIdle{}
 		isDiskFull := s.disk.Full()
-		if isDiskFull && curPeriod > t.diskFullCut {
+		if isDiskFull && curPeriod != t.diskFullCut {
 			t.discardFinishedLocked(curPeriod)
 		}
 		kept := make([]deltaItem, 0, len(batch))
@@ -349,7 +349,7 @@ func (s *shardState) transitionBuildingToInFlight(tid termID, fid flushID, batch
 		}
 		t.advanceMinVisibleLocked(plan.minVis, t.discardBeforeLocked)
 		if s.disk.Full() {
-			if curPeriod > t.diskFullCut {
+			if curPeriod != t.diskFullCut {
 				t.discardFinishedLocked(curPeriod)
 			}
 			for _, it := range batch {
@@ -398,6 +398,7 @@ func (s *shardState) transitionBuildingToInFlight(tid termID, fid flushID, batch
 
 func (s *shardState) applyFlushSuccess(tid termID, plan flushPlan) {
 	curPeriod := s.currentPeriod()
+	deletablePeriod := s.deletablePeriod()
 	s.mu.Lock()
 	s.withTermID(tid, func(t *leaderTerm) {
 		for p, d := range plan.deltaBytes {
@@ -410,7 +411,7 @@ func (s *shardState) applyFlushSuccess(tid termID, plan flushPlan) {
 			}
 		}
 		t.prunePairsLocked(curPeriod)
-		if t.hasEvictableLocked(curPeriod) {
+		if t.hasEvictableLocked(curPeriod, deletablePeriod) {
 			t.needEvict = true
 		}
 	})
@@ -427,7 +428,7 @@ func (s *shardState) mergeInFlightBack(tid termID, fid flushID, curPeriod ids.St
 			return
 		}
 		t.chunk = chunkIdle{}
-		if isDiskFull && curPeriod > t.diskFullCut {
+		if isDiskFull && curPeriod != t.diskFullCut {
 			t.discardFinishedLocked(curPeriod)
 		}
 		t.mergeDeltasBackLocked(f.deltas, curPeriod, isDiskFull)

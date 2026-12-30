@@ -476,7 +476,7 @@ func TestWalkConsumerFaultsOnMissingAckWait(t *testing.T) {
 	loads := newStreamLoads()
 	ops := []commitrequest.StreamOp{commitrequest.ConsumerExpire{Stream: sid, Consumer: cid}}
 	for range 20 {
-		run, err := cache.prepare(ops, loads, t0, clock.MonoFromElapsed(0), fenceStep{}, outboxStep{next: 1})
+		run, err := cache.prepare(ops, loads, t0, clock.MonoFromElapsed(0), ids.EpochMicrosOf(t0), fenceStep{}, outboxStep{next: 1})
 		if err != nil {
 			return
 		}

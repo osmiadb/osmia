@@ -27,6 +27,7 @@ func newJobRunnerShell(n *Node) *jobrunner.Runner {
 func jobRunnerConfig(n *Node, metaProc *queryprocessor.Processor) jobrunner.Config {
 	coord := queryprocessor.NewJobCoordinator(metaProc)
 	return jobrunner.Config{
+		WaitFor: n.uptime.WaitFor,
 		SyncAllTo: func(ctx context.Context, version logentry.LSN) error {
 			return n.syncer.SyncAllTo(ctx, version)
 		},

@@ -44,6 +44,7 @@ func newStatsCoordinator(n *Node) *statstore.Coordinator {
 	}
 	return statstore.New(statstore.Config{
 		Clock:         n.o.Clock,
+		DeletableUpTo: n.uptime.DeletableUpTo,
 		Executor:      n.o.Executor,
 		DiskState:     n.diskMon.State,
 		StopOnFailure: n.stopOnFailure,

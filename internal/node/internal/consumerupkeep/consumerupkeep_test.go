@@ -203,7 +203,7 @@ func TestUnknownShardReturnsErrorInsteadOfPanicking(t *testing.T) {
 			HasLeader:    func() bool { return true },
 			WaitApplied:  func(context.Context) error { return nil },
 		}
-		if _, err := r.RunConsumers(t.Context(), sh, v, 0, &streamupkeep.Pass{}); err == nil {
+		if _, err := r.RunConsumers(t.Context(), sh, v, 0, 0, &streamupkeep.Pass{}); err == nil {
 			t.Error("RunConsumers(meta) returned nil error, want error for unknown shard")
 		}
 		if _, err := r.RunSchedules(t.Context(), sh, v, 0, &streamupkeep.Pass{}); err == nil {
@@ -309,7 +309,7 @@ func TestConsumerBackfillDiskFullFinishesWorkAndExpirePropagatesDiskFull(t *test
 		}
 		var pass streamupkeep.Pass
 		pass.Begin()
-		ran, err := r.RunConsumers(t.Context(), sh, v, 0, &pass)
+		ran, err := r.RunConsumers(t.Context(), sh, v, 0, 0, &pass)
 		if err != nil || !ran {
 			t.Fatalf("RunConsumers(backfill DISK_FULL) = (%v, %v), want (true, nil)", ran, err)
 		}
@@ -317,7 +317,7 @@ func TestConsumerBackfillDiskFullFinishesWorkAndExpirePropagatesDiskFull(t *test
 			t.Fatalf("ConsumerBackfill policies = %v, want [reject_client]", leader.policies)
 		}
 		// Calling again in the same pass must not hot-spin on the finished backfill work item.
-		ran, err = r.RunConsumers(t.Context(), sh, v, 0, &pass)
+		ran, err = r.RunConsumers(t.Context(), sh, v, 0, 0, &pass)
 		if err != nil || ran || leader.commits != 1 {
 			t.Fatalf("second RunConsumers in same pass = (%v, %v) commits=%d, want (false, nil) commits=1", ran, err, leader.commits)
 		}

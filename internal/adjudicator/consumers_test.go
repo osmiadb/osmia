@@ -1151,8 +1151,8 @@ func TestTheLimitsOfTheDLQDeleteItsOldestEvents(t *testing.T) {
 	if err != nil || ans.Kind != Committed || ans.More {
 		t.Fatalf("the ConsumerExpire = %+v, %v, want committed with no more work", ans, err)
 	}
-	if next := termed[1].Add(time.Hour).UnixMicro(); !ans.NextDue.Date.IsSome() || ans.NextDue.Date != opt.Some(ids.EpochMicros(next)) {
-		t.Errorf("the ConsumerExpire left the deadline %v (%t), want %d: the age of the events that stay", ans.NextDue.Date, ans.NextDue.Date.IsSome(), next)
+	if next := termed[1].Add(time.Hour).UnixMicro(); !ans.NextDue.DeleteDate.IsSome() || ans.NextDue.DeleteDate != opt.Some(ids.EpochMicros(next)) {
+		t.Errorf("the ConsumerExpire left the deadline %v (%t), want %d: the age of the events that stay", ans.NextDue.DeleteDate, ans.NextDue.DeleteDate.IsSome(), next)
 	}
 	st = e.checkConsumer(t, c)
 	if st.meta.ShardDLQCount != 2 || st.meta.DLQDroppedCount != 2 {

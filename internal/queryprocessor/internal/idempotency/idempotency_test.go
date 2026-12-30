@@ -331,10 +331,6 @@ func TestDecodeRecordAllFlagBitCombinations(t *testing.T) {
 	}
 }
 
-type fakeRemovalClock struct{ now time.Time }
-
-func (c fakeRemovalClock) LeaderTime() time.Time { return c.now }
-
 type fakeRemovalCommitter struct {
 	calls int
 	ans   commitrequest.Answer
@@ -385,11 +381,11 @@ func TestRemoveRecordsKeepsValidOverwrittenRecord(t *testing.T) {
 	var changes int
 	var keys Keys
 	sp := RemovalShard{
-		Clock:     fakeRemovalClock{now: now},
-		Committer: committer,
-		Keys:      &keys,
-		Records:   NewCounter(func(int64, int64) { changes++ }),
-		ReadLSN:   func(context.Context) (logentry.LSN, error) { return 1, nil },
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(now) },
+		Committer:     committer,
+		Keys:          &keys,
+		Records:       NewCounter(func(int64, int64) { changes++ }),
+		ReadLSN:       func(context.Context) (logentry.LSN, error) { return 1, nil },
 		ViewAt: func(context.Context, logentry.LSN) (snapshots.View, error) {
 			return &fakeRemovalView{data: map[string][]byte{string(key): validVal}}, nil
 		},
@@ -426,11 +422,11 @@ func TestRemovalAbortedCommitLeavesCountUnchanged(t *testing.T) {
 	records.Change(1, int64(len(key)+len(expiredVal)))
 	applied := false
 	sp := RemovalShard{
-		Clock:     fakeRemovalClock{now: now},
-		Committer: committer,
-		Keys:      &keys,
-		Records:   records,
-		ReadLSN:   func(context.Context) (logentry.LSN, error) { return 1, nil },
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(now) },
+		Committer:     committer,
+		Keys:          &keys,
+		Records:       records,
+		ReadLSN:       func(context.Context) (logentry.LSN, error) { return 1, nil },
 		ViewAt: func(context.Context, logentry.LSN) (snapshots.View, error) {
 			return &fakeRemovalView{data: map[string][]byte{string(key): expiredVal}}, nil
 		},

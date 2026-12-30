@@ -1731,18 +1731,24 @@ func TestAStreamTransitionGivesTheTimeOfTheNextOne(t *testing.T) {
 			t.Errorf("the answer of %s gives the next time %v (%t), want %d (%t)", what, ans.NextDue.Date, ans.NextDue.Date.IsSome(), want, has)
 		}
 	}
+	nextDelete := func(what string, ans Answer, has bool, want int64) {
+		t.Helper()
+		if ans.NextDue.DeleteDate.IsSome() != has || has && ans.NextDue.DeleteDate != opt.Some(ids.EpochMicros(want)) {
+			t.Errorf("the answer of %s gives the next delete time %v (%t), want %d (%t)", what, ans.NextDue.DeleteDate, ans.NextDue.DeleteDate.IsSome(), want, has)
+		}
+	}
 	next("a StreamPromote before the first visible_at", e.mustCommit(t, commitrequest.StreamPromote{Stream: 1}), true, micros(2*time.Second))
 	e.clk.add(2 * time.Second)
 	next("a StreamPromote of the first event", e.mustCommit(t, commitrequest.StreamPromote{Stream: 1}), true, micros(3*time.Second))
 	e.clk.add(time.Second)
 	next("a StreamPromote of the last event", e.mustCommit(t, commitrequest.StreamPromote{Stream: 1}), false, 0)
 	expire := commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: ids.DurationMicros((2 * time.Second).Microseconds())}
-	next("a StreamExpire before the max_age of the first event", e.mustCommit(t, expire), true, micros(4*time.Second))
+	nextDelete("a StreamExpire before the max_age of the first event", e.mustCommit(t, expire), true, micros(4*time.Second))
 	e.clk.add(time.Second)
-	next("a StreamExpire of the first event", e.mustCommit(t, expire), true, micros(5*time.Second))
+	nextDelete("a StreamExpire of the first event", e.mustCommit(t, expire), true, micros(5*time.Second))
 	e.clk.add(time.Second)
-	next("a StreamExpire of the last event", e.mustCommit(t, expire), false, 0)
-	next("an EMIT", e.mustCommit(t, e.emit(1, "c", 10, commitrequest.StreamLimits{MaxAge: opt.Some[ids.DurationMicros](ids.DurationMicros(time.Second.Microseconds()))})), true, micros(6*time.Second))
+	nextDelete("a StreamExpire of the last event", e.mustCommit(t, expire), false, 0)
+	nextDelete("an EMIT", e.mustCommit(t, e.emit(1, "c", 10, commitrequest.StreamLimits{MaxAge: opt.Some[ids.DurationMicros](ids.DurationMicros(time.Second.Microseconds()))})), true, micros(6*time.Second))
 }
 
 // testTenantType is the tenant type ID of the tenants of the tests.

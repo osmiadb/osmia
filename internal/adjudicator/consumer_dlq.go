@@ -355,10 +355,10 @@ func (d *consumerDLQ) enforceDLQSize(c *runConsumer, limit int, prefetch dlqEvic
 // the state only with the run.
 func (d *consumerDLQ) enforceDLQAge(c *runConsumer, limit int) kvstage.Step[struct{}] {
 	maxAge, ok := c.def.DeadLetterMaxAge.Get()
-	if !ok || d.core.now < ids.EpochMicros(math.MinInt64).Add(maxAge) {
+	if !ok || d.core.deletable < ids.EpochMicros(math.MinInt64).Add(maxAge) {
 		return kvstage.Ready(struct{}{})
 	}
-	cutoff := d.core.now.Sub(maxAge)
+	cutoff := d.core.deletable.Sub(maxAge)
 	if limit > 0 {
 		if _, ab, ok := d.prefetchShardEvictions(c, limit, opt.Some(cutoff), opt.None[uint64]()).Unwrap(); !ok {
 			return ab.Into[struct{}]()

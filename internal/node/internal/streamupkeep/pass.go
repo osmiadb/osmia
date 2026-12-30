@@ -41,31 +41,35 @@ type Work struct {
 //   - A wake arriving during a pass increments wakes past seen so another pass
 //     starts immediately after the last shard completes.
 //   - Only the task's step function accesses the non-atomic cursor fields
-//     (seen, shard, done, retry, started, pending, pendingMono, retryMono,
-//     again); background.Executor guarantees steps of one task never overlap.
+//     (seen, shard, done, retry, started, pending, pendingDelete, pendingMono,
+//     retryMono, again); background.Executor guarantees steps of one task
+//     never overlap.
 //   - A pass counts its idle interval from started on clock.Mono rather than
 //     completion or wall clock so a deadline missed while walking earlier
 //     shards or during a wall-clock step back runs without extra delay.
-//   - waitMu guards waiting, waitDate, and waitMono so wakeBeforeDate and
-//     wakeBeforeMono wake a sleeping task without tearing or incrementing wakes.
+//   - waitMu guards waiting, waitDate, waitDeleteDate, and waitMono so
+//     wakeBeforeDate, wakeBeforeDeleteDate, and wakeBeforeMono wake a sleeping
+//     task without tearing or incrementing wakes.
 type Pass struct {
-	name        string
-	task        atomic.Pointer[background.Task]
-	wakes       atomic.Uint64
-	seen        uint64
-	shard       int
-	done        map[Work]bool
-	retry       bool
-	started     clock.Mono
-	pending     ids.EpochMicros
-	pendingMono opt.Val[clock.Mono]
-	retryMono   bool
-	again       bool
+	name          string
+	task          atomic.Pointer[background.Task]
+	wakes         atomic.Uint64
+	seen          uint64
+	shard         int
+	done          map[Work]bool
+	retry         bool
+	started       clock.Mono
+	pending       ids.EpochMicros
+	pendingDelete ids.EpochMicros
+	pendingMono   opt.Val[clock.Mono]
+	retryMono     bool
+	again         bool
 
-	waitMu   sync.Mutex
-	waiting  bool
-	waitDate ids.EpochMicros
-	waitMono clock.Mono
+	waitMu         sync.Mutex
+	waiting        bool
+	waitDate       ids.EpochMicros
+	waitDeleteDate ids.EpochMicros
+	waitMono       clock.Mono
 }
 
 func (p *Pass) register(ex *background.Executor, class background.Class, step background.Step, stop func(error)) {
@@ -87,6 +91,7 @@ func (p *Pass) at(clk clock.Clock, shards []*shardState) *shardState {
 		p.waitMu.Lock()
 		p.waiting = false
 		p.waitDate = noTransition
+		p.waitDeleteDate = noTransition
 		p.waitMono = clock.Mono{}
 		p.waitMu.Unlock()
 		p.seen = p.wakes.Load()
@@ -94,6 +99,7 @@ func (p *Pass) at(clk clock.Clock, shards []*shardState) *shardState {
 		p.Begin()
 		p.started = clk.MonoNow()
 		p.pending = noTransition
+		p.pendingDelete = noTransition
 		p.pendingMono = opt.None[clock.Mono]()
 		p.retryMono = false
 	}
@@ -104,10 +110,11 @@ func (p *Pass) running() bool { return p.shard != 0 || p.done != nil }
 
 func (p *Pass) woken() bool { return p.again || p.wakes.Load() != p.seen }
 
-func (p *Pass) waitUntil(date ids.EpochMicros, mono clock.Mono) {
+func (p *Pass) waitUntil(date, deleteDate ids.EpochMicros, mono clock.Mono) {
 	p.waitMu.Lock()
 	p.waiting = true
 	p.waitDate = date
+	p.waitDeleteDate = deleteDate
 	p.waitMono = mono
 	p.waitMu.Unlock()
 }
@@ -115,6 +122,17 @@ func (p *Pass) waitUntil(date ids.EpochMicros, mono clock.Mono) {
 func (p *Pass) wakeBeforeDate(at ids.EpochMicros) {
 	p.waitMu.Lock()
 	wake := p.waiting && at < p.waitDate
+	p.waitMu.Unlock()
+	if wake {
+		if t := p.task.Load(); t != nil {
+			t.Wake()
+		}
+	}
+}
+
+func (p *Pass) wakeBeforeDeleteDate(at ids.EpochMicros) {
+	p.waitMu.Lock()
+	wake := p.waiting && at < p.waitDeleteDate
 	p.waitMu.Unlock()
 	if wake {
 		if t := p.task.Load(); t != nil {
@@ -148,6 +166,11 @@ func (p *Pass) Finish(w Work) { p.done[w] = true }
 // Pend records an upcoming wall-clock deadline found on the current shard during this pass.
 func (p *Pass) Pend(at ids.EpochMicros) { p.pending = min(p.pending, at) }
 
+// PendDelete records an upcoming age-deletion deadline found on the current
+// shard during this pass. Callers wait on it via WaitFor instead of the wall
+// clock alone.
+func (p *Pass) PendDelete(at ids.EpochMicros) { p.pendingDelete = min(p.pendingDelete, at) }
+
 // PendMono records an upcoming ack_wait end on clock.Mono found on the current shard during this pass.
 func (p *Pass) PendMono(at clock.Mono) {
 	if cur, ok := p.pendingMono.Get(); !ok || at.Before(cur) {
@@ -155,10 +178,13 @@ func (p *Pass) PendMono(at clock.Mono) {
 	}
 }
 
-// PendDue records both wall-clock and monotonic deadlines from due.
+// PendDue records wall-clock, age-deletion, and monotonic deadlines from due.
 func (p *Pass) PendDue(due commitrequest.NextDue) {
 	if at, ok := due.Date.Get(); ok {
 		p.Pend(at)
+	}
+	if at, ok := due.DeleteDate.Get(); ok {
+		p.PendDelete(at)
 	}
 	if at, ok := due.Mono.Get(); ok {
 		p.PendMono(at)
@@ -172,6 +198,7 @@ func (p *Pass) RetryMono() { p.retryMono = true }
 func (p *Pass) advance(total int) bool {
 	p.Begin()
 	p.pending = noTransition
+	p.pendingDelete = noTransition
 	p.pendingMono = opt.None[clock.Mono]()
 	p.retryMono = false
 	p.shard++

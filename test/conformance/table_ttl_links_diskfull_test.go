@@ -246,7 +246,7 @@ func TestTableTTLFencePauseAndDiskFullHolds(t *testing.T) {
 	// PAUSE BACKGROUND hold: advance clock past soon (base+30s).
 	// hold_live must NOT expire; skip count must NOT grow; oldest_overdue MUST keep growing.
 	controlled(t, cl, "PAUSE BACKGROUND", true)
-	setTTLClock(control, base.Add(30*time.Second))
+	advanceTTLClock(control, 30*time.Second)
 	if n := len(queryOK(t, cl, "SELECT id FROM hold_live").GetRows()); n != 1 {
 		t.Fatalf("hold_live rows while paused = %d, want 1", n)
 	}
@@ -280,7 +280,7 @@ func TestTableTTLFencePauseAndDiskFullHolds(t *testing.T) {
 	}
 	skipsBeforeDF := ttlSkipMetric(t, s, "hold_skip", "check_violation")
 	overdueBeforeDF := ttlOldestOverdue(t, s, "hold_skip")
-	setTTLClock(control, base.Add(60*time.Second))
+	advanceTTLClock(control, 30*time.Second)
 	if n := len(queryOK(t, cl, "SELECT id FROM hold_live").GetRows()); n != 1 {
 		t.Fatalf("hold_live rows during DISK_FULL = %d, want 1", n)
 	}
@@ -343,14 +343,14 @@ func TestTableTTLSameRowReplacedBase(t *testing.T) {
 	_, _, control, cl := startTTLControlled(t, base)
 	cl.execDDL(t, sqlStep("CREATE TABLE rb (id INT64, at TIMESTAMP, trial_end TIMESTAMP, keep Nullable(INTERVAL) TTL (trial_end) SET 1m, PRIMARY KEY (id)) SET ttl = at + keep"))
 	cl.batch(t, sqlStep(fmt.Sprintf("INSERT INTO rb (id, at, trial_end, keep) VALUES (1, TIMESTAMP '%s', TIMESTAMP '%s', NULL)", base.Format(time.RFC3339), base.Add(15*time.Second).Format(time.RFC3339))))
-	setTTLClock(control, base.Add(15*time.Second))
+	advanceTTLClock(control, 15*time.Second)
 	if !procrunner.Until(consumePatience, func() bool {
 		rows := queryOK(t, cl, "SELECT keep IS NULL FROM rb").GetRows()
 		return len(rows) == 1 && !rows[0].GetValues()[0].GetBoolValue()
 	}) {
 		t.Fatal("setup: keep was not replaced")
 	}
-	setTTLClock(control, base.Add(10*time.Minute))
+	advanceTTLClock(control, 10*time.Minute-15*time.Second)
 	if !procrunner.Until(consumePatience, func() bool { return len(queryOK(t, cl, "SELECT id FROM rb").GetRows()) == 0 }) {
 		t.Fatal("row did not expire at at+1m on the idle shard")
 	}
@@ -368,7 +368,7 @@ func TestTableTTLSharedTargetReplacedByColumnTTL(t *testing.T) {
 	cl.batch(t, sqlStep(fmt.Sprintf("INSERT INTO plans (plan_code, promo_end, history_for) VALUES ('pro', TIMESTAMP '%s', 30d)", base.Add(15*time.Second).Format(time.RFC3339))))
 	tn := ofType("ws_id", "a")
 	cl.batchIn(t, tn, sqlStep(fmt.Sprintf("INSERT INTO usage_d (ws, id, plan_code, at) VALUES ('a', 1, 'pro', TIMESTAMP '%s')", base.Add(-48*time.Hour).Format(time.RFC3339))))
-	setTTLClock(control, base.Add(15*time.Second))
+	advanceTTLClock(control, 15*time.Second)
 	if !procrunner.Until(consumePatience, func() bool {
 		rows := queryOK(t, cl, "SELECT history_for = 1d FROM plans").GetRows()
 		return len(rows) == 1 && rows[0].GetValues()[0].GetBoolValue()
@@ -393,7 +393,7 @@ func TestTableTTLOverdueStartsWhilePaused(t *testing.T) {
 		t.Fatal("row missing")
 	}
 	controlled(t, cl, "PAUSE BACKGROUND", true)
-	setTTLClock(control, base.Add(24*time.Hour))
+	advanceTTLClock(control, 24*time.Hour)
 	if !procrunner.Until(consumePatience, func() bool { return ttlOldestOverdue(t, s, "pz") > 0 }) {
 		t.Fatal("oldest_overdue_seconds = 0 although row is 24h overdue while paused")
 	}
@@ -405,12 +405,12 @@ func TestTableTTLGaugeOfDeletedRowWhilePaused(t *testing.T) {
 	s, _, control, cl := startTTLControlled(t, base)
 	cl.execDDL(t, sqlStep("CREATE TABLE ses (id INT64, at TIMESTAMP, expires TIMESTAMP, raw Nullable(STRING) TTL (at + 1h) SET NULL, PRIMARY KEY (id)) SET ttl = expires"))
 	cl.batch(t, sqlStep(fmt.Sprintf("INSERT INTO ses (id, at, expires, raw) VALUES (1, TIMESTAMP '%s', TIMESTAMP '%s', 'a')", base.Format(time.RFC3339), base.Add(15*time.Second).Format(time.RFC3339))))
-	setTTLClock(control, base.Add(15*time.Second))
+	advanceTTLClock(control, 15*time.Second)
 	if !procrunner.Until(consumePatience, func() bool { return ttlMetricSum(t, s, "osmia_table_ttl_deleted_rows_total", "ses") >= 1 }) {
 		t.Fatal("setup: the row was not deleted")
 	}
 	controlled(t, cl, "PAUSE BACKGROUND", true)
-	setTTLClock(control, base.Add(24*time.Hour))
+	advanceTTLClock(control, 24*time.Hour-15*time.Second)
 	if n := len(queryOK(t, cl, "SELECT id FROM ses").GetRows()); n != 0 {
 		t.Fatalf("setup: %d rows", n)
 	}
@@ -439,7 +439,7 @@ func TestTableTTLLinkedRowsExpire(t *testing.T) {
 				cl.batch(t, sqlStep("INSERT INTO tgt (id, exp) VALUES "+strings.Join(a, ", ")))
 				cl.batch(t, sqlStep("INSERT INTO src (id, tid) VALUES "+strings.Join(b, ", ")))
 			}
-			setTTLClock(control, base.Add(48*time.Hour))
+			advanceTTLClock(control, 48*time.Hour)
 			if !procrunner.Until(consumePatience, func() bool { return len(queryOK(t, cl, "SELECT id FROM src LIMIT 1").GetRows()) == 0 }) {
 				t.Fatalf("n=%d: src still has rows 24 h after every deadline", n)
 			}

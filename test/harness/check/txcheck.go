@@ -142,6 +142,7 @@ type TxChecker struct {
 	consumes               []history.ConsumeRecord
 	windows                []history.DiskSpaceWindow
 	wallClockMovedFromLife opt.Val[int]
+	ttlLife                int
 	authBootstrapped       bool
 
 	model     *txmodel.Model
@@ -578,6 +579,9 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit, localOf map[logentry.LSN]loge
 			break
 		}
 		batch = i
+		if c.ops[i].Request != nil {
+			c.ttlLife = max(c.ttlLife, c.ops[i].Request.Life)
+		}
 		if c.multiShard {
 			switch sid := c.shardOf[cm.LSN]; sid {
 			case shardmap.MetaID:
@@ -728,6 +732,8 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit, localOf map[logentry.LSN]loge
 		return err
 	}
 	if isTableTTL {
+		from, ok := c.wallClockMovedFromLife.Get()
+		c.ttl.SetWallClockMoved(ok && c.ttlLife >= from)
 		if err := c.ttl.CheckAndApply(&c.findings, dataShard, cm.LSN, ttlEntry); err != nil {
 			return err
 		}

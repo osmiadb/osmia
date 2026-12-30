@@ -100,7 +100,7 @@ func TestFenceTenantMaintenanceDMLAndTTL(t *testing.T) {
 	firstFenceID := fRows[0]["fence_id"].GetUuidValue()
 
 	// Advance clock past TTL deadline while ft1 is fenced.
-	setTTLClock(control, base.Add(30*time.Second))
+	advanceTTLClock(control, 30*time.Second)
 
 	// Control: unfenced neighbor ft2 expires immediately while ft1 stays untouched.
 	if !procrunner.Until(consumePatience, func() bool {

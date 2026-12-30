@@ -73,6 +73,7 @@ func (e eventSchemaView) EventDefAt(id catalog.ObjectID, at logentry.LSN) (sqlmo
 func (c *TxChecker) historyIndex() *checkcore.HistoryIndex {
 	h := c.idem.HistoryIndex(c.ops, c.probes.Statements(), c.probes.RefusedMap(), c.multiShard, c.shardOf)
 	h.TenantLayout = c.layout
+	h.WallClockMovedFromLife = c.wallClockMovedFromLife
 	return h
 }
 

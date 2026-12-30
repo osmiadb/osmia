@@ -71,6 +71,7 @@ func TestRunnerHoldsAndOldestOverdueGrowsWhileHeld(t *testing.T) {
 		defer func() { _ = r.Close() }()
 
 		r.Start(Config{
+			WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
 			Now:                     clk.Now,
 			ShardLeading:            func(ids.ShardID) bool { return true },
 			IsBackgroundPaused:      func(context.Context) (bool, error) { return paused.Load(), nil },
@@ -177,6 +178,7 @@ func TestRunnerSharedDataSizeNonGrowingFirstAndHalving(t *testing.T) {
 		defer func() { _ = r.Close() }()
 
 		r.Start(Config{
+			WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
 			Now:                     clk.Now,
 			ShardLeading:            func(ids.ShardID) bool { return true },
 			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -283,6 +285,7 @@ func TestRunnerBufferFullPassLocalAndSkipEpisodeDedup(t *testing.T) {
 		defer func() { _ = r.Close() }()
 
 		r.Start(Config{
+			WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
 			Now:                     clk.Now,
 			ShardLeading:            func(ids.ShardID) bool { return true },
 			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -382,6 +385,7 @@ func TestRunnerBufferFullSplitsChunkDownToSingleRowAndRetries(t *testing.T) {
 		r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 		defer func() { _ = r.Close() }()
 		r.Start(Config{
+			WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
 			Now:                     clk.Now,
 			ShardLeading:            func(ids.ShardID) bool { return true },
 			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -497,6 +501,7 @@ func TestRunnerBufferFullHandlesMoreThanSixteenTargets(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
+				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
 				Now:                     clk.Now,
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -547,6 +552,7 @@ func TestRunnerWakesAtFutureDeadlineAndHidesNonLeaderMetrics(t *testing.T) {
 		defer func() { _ = r.Close() }()
 
 		r.Start(Config{
+			WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
 			Now:                     clk.Now,
 			ShardLeading:            func(ids.ShardID) bool { return leading.Load() },
 			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -611,6 +617,7 @@ func TestRunnerNoOverlapPerShard(t *testing.T) {
 		defer func() { _ = r.Close() }()
 
 		r.Start(Config{
+			WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
 			Now:                     clk.Now,
 			ShardLeading:            func(ids.ShardID) bool { return true },
 			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -659,6 +666,7 @@ func TestRunnerSkipsCatalogScanWithoutTTLTables(t *testing.T) {
 		defer func() { _ = r.Close() }()
 
 		r.Start(Config{
+			WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
 			Now:                     clk.Now,
 			ShardLeading:            func(ids.ShardID) bool { return true },
 			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -714,6 +722,7 @@ func TestRunnerRetriesAfterChunkError(t *testing.T) {
 		r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 		defer func() { _ = r.Close() }()
 		r.Start(Config{
+			WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
 			Now:                     clk.Now,
 			ShardLeading:            func(ids.ShardID) bool { return true },
 			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -761,6 +770,7 @@ func TestRunnerOverdueWhilePausedAndHeldAtCommit(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
+				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
 				Now:                     clk.Now,
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return paused.Load(), nil },
@@ -801,6 +811,7 @@ func TestRunnerOverdueWhilePausedAndHeldAtCommit(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
+				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
 				Now:                     clk.Now,
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -856,6 +867,7 @@ func TestRunnerSharedDataSizeKeepsSkipsOverdueAndResumes(t *testing.T) {
 		r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 		defer func() { _ = r.Close() }()
 		r.Start(Config{
+			WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
 			Now:                     clk.Now,
 			ShardLeading:            func(ids.ShardID) bool { return true },
 			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -919,6 +931,7 @@ func TestRunnerRetryTooLargeHalvesDownToSingleRow(t *testing.T) {
 		r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 		defer func() { _ = r.Close() }()
 		r.Start(Config{
+			WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
 			Now:                     clk.Now,
 			ShardLeading:            func(ids.ShardID) bool { return true },
 			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -978,6 +991,7 @@ func TestRunnerConflictBacksOffWithoutStarvingOtherTables(t *testing.T) {
 		r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 		defer func() { _ = r.Close() }()
 		r.Start(Config{
+			WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
 			Now:                     clk.Now,
 			ShardLeading:            func(ids.ShardID) bool { return true },
 			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -1031,6 +1045,7 @@ func TestRunnerDataWakeCoalescedAndCatalogDirtyRestored(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
+				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
 				Now:                     clk.Now,
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -1095,6 +1110,7 @@ func TestRunnerDataWakeCoalescedAndCatalogDirtyRestored(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
+				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
 				Now:                     clk.Now,
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -1137,6 +1153,7 @@ func TestRunnerConflictingTenantDoesNotStarveOtherTenants(t *testing.T) {
 		r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 		defer func() { _ = r.Close() }()
 		r.Start(Config{
+			WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
 			Now:                     clk.Now,
 			ShardLeading:            func(ids.ShardID) bool { return true },
 			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -1183,6 +1200,7 @@ func TestRunnerScanTooLargeShrinksAndContinuesPastOversizedRow(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
+				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
 				Now:                     clk.Now,
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -1220,6 +1238,7 @@ func TestRunnerScanTooLargeShrinksAndContinuesPastOversizedRow(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
+				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
 				Now:                     clk.Now,
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -1270,6 +1289,7 @@ func TestRunnerScanTooLargeShrinksAndContinuesPastOversizedRow(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
+				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
 				Now:                     clk.Now,
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -1324,6 +1344,7 @@ func TestRunnerScanTooLargeShrinksAndContinuesPastOversizedRow(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
+				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
 				Now:                     clk.Now,
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -1387,6 +1408,7 @@ func TestRunnerFoldsDeadlineMidPassBoundsRetryAndBypassesCoalesceWhenDue(t *test
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
+				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
 				Now:                     clk.Now,
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -1435,6 +1457,7 @@ func TestRunnerFoldsDeadlineMidPassBoundsRetryAndBypassesCoalesceWhenDue(t *test
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
+				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
 				Now:                     clk.Now,
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -1487,6 +1510,7 @@ func TestRunnerFoldsDeadlineMidPassBoundsRetryAndBypassesCoalesceWhenDue(t *test
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
+				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(leaderNow)), time.Minute) },
 				Now:                     func() time.Time { return leaderNow },
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -1552,6 +1576,7 @@ func TestRunnerPostCommitPeekFailurePreservesCountersAndRetries(t *testing.T) {
 				r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 				defer func() { _ = r.Close() }()
 				r.Start(Config{
+					WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
 					Now:                     clk.Now,
 					ShardLeading:            func(ids.ShardID) bool { return true },
 					IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -1627,6 +1652,7 @@ func TestRunnerPassStateGuards(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
+				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
 				Now:                     clk.Now,
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -1694,6 +1720,7 @@ func TestRunnerPassStateGuards(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
+				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
 				Now:                     clk.Now,
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -1748,6 +1775,7 @@ func TestRunnerPassStateGuards(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
+				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
 				Now:                     clk.Now,
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -1794,6 +1822,7 @@ func TestRunnerPassStateGuards(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
+				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
 				Now:                     clk.Now,
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -1877,6 +1906,7 @@ func TestRunnerPassStateGuards(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
+				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
 				Now:                     clk.Now,
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -1927,6 +1957,7 @@ func TestRunnerPassStateGuards(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
+				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
 				Now:                     clk.Now,
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -1972,6 +2003,7 @@ func TestRunnerPassStateGuards(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
+				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
 				Now:                     clk.Now,
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -2039,6 +2071,7 @@ func TestRunnerBufferFullSplitPreservesMetadataTailAndResume(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
+				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
 				Now:                     clk.Now,
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -2104,6 +2137,7 @@ func TestRunnerBufferFullSplitPreservesMetadataTailAndResume(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
+				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
 				Now:                     clk.Now,
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -2187,6 +2221,7 @@ func TestRunnerBufferFullSplitPreservesMetadataTailAndResume(t *testing.T) {
 					r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 					defer func() { _ = r.Close() }()
 					r.Start(Config{
+						WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
 						Now:                     clk.Now,
 						ShardLeading:            func(ids.ShardID) bool { return true },
 						IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -2236,6 +2271,7 @@ func TestRunnerBufferFullSplitPreservesMetadataTailAndResume(t *testing.T) {
 			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 			defer func() { _ = r.Close() }()
 			r.Start(Config{
+				WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
 				Now:                     clk.Now,
 				ShardLeading:            func(ids.ShardID) bool { return true },
 				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -2299,6 +2335,7 @@ func TestShardBackgroundPausedPreventsBusySpin(t *testing.T) {
 		r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
 		defer func() { _ = r.Close() }()
 		r.Start(Config{
+			WaitFor:                 func(d ids.EpochMicros) time.Duration { return min(max(0, d.Time().Sub(clk.Now())), time.Minute) },
 			Now:                     clk.Now,
 			ShardLeading:            func(ids.ShardID) bool { return true },
 			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },

@@ -99,6 +99,9 @@ type Config struct {
 	// IsDiskFull reports whether free disk space is below the write-stop
 	// threshold. Nil means the disk is never treated as full.
 	IsDiskFull func() bool
+	// DeletableUpTo returns the cutoff up to which age-based deletions may
+	// remove data (min(W, D)). When nil, decisions use the entry's leader time.
+	DeletableUpTo func() ids.EpochMicros
 	// DiskChanged returns a channel that closes on the next transition into or
 	// out of DISK_FULL. Nil disables disk-change wake-ups while waiting for
 	// room in the Journal.

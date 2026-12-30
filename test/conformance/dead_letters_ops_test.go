@@ -22,10 +22,10 @@ import (
 // returns the server.
 func dlqOpsServer(t *testing.T, c combination) (s *osmiaServer, cl, g *client, advance func(time.Duration)) {
 	t.Helper()
-	s, control := startControlledIn(t, c.configuration)
+	s, _, adv := startClockControlledIn(t, c.configuration)
 	cl = newClient(t, s, c.entryPoint)
 	g = newClient(t, s, entryGRPC)
-	return s, cl, g, stopClock(t, c.configuration, cl, control)
+	return s, cl, g, func(d time.Duration) { adv(d) }
 }
 
 // deliverByType takes n deliveries from cs after n credits, and returns them

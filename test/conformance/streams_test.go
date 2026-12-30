@@ -672,11 +672,10 @@ func TestMaxAgeDeletesTheEventsThatAreTooOld(t *testing.T) {
 		config: AllConfigs(),
 		send:   BatchOnly("the test moves the clock between its transactions, and reads the events with Query"),
 		run: func(t *testing.T, c combination) {
-			s, control := startControlledIn(t, c.configuration)
+			s, _, advance := startClockControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev "+globalEvents+" SET max_age = 10s"),
 				sqlStep("CREATE STREAM tev "+tenantEvents+" SET max_age = 10s"), sqlStep("CREATE STREAM kept "+globalEvents))
-			advance := stopClock(t, c.configuration, cl, control)
 			cl.emitIn(t, "", sqlStep("EMIT INTO ev (type, payload) VALUES ('old', X'')"), sqlStep("EMIT INTO kept (type, payload) VALUES ('old', X'')"))
 			cl.emitIn(t, "acme", sqlStep("EMIT INTO tev (type, payload) VALUES ('old', X'')"))
 			typed := []*osmiav1.Column{{Name: "type", Type: "Nullable(STRING)"}}

@@ -1,6 +1,7 @@
 package adjudicator
 
 import (
+	"context"
 	"fmt"
 	"testing"
 
@@ -26,19 +27,40 @@ func setupDeliverBaseline(t *testing.T, n int, keyed bool) (*consumerEnv, Consum
 	return e, c
 }
 
+func deliverWithDecisions(t *testing.T, e *consumerEnv, c Consumer, want int) ([]commitrequest.Delivery, uint64) {
+	t.Helper()
+	var retries uint64
+	e.a.afterRetry = func(context.Context) { retries++ }
+	defer func() { e.a.afterRetry = nil }()
+
+	var out []commitrequest.Delivery
+	var requests uint64
+	for range want + 1 {
+		requests++
+		ans, err := e.commitOps(t, commitrequest.ConsumerDeliver{Stream: c.Stream, Consumer: c.ID, Max: want - len(out)})
+		if err != nil || ans.Kind != Committed {
+			t.Fatalf("commit of ConsumerDeliver = %+v, %v, want Committed", ans, err)
+		}
+		out = append(out, ans.Deliveries...)
+		if len(out) >= want || !ans.More {
+			return out, requests + retries
+		}
+	}
+	t.Fatalf("ConsumerDeliver still had more work after %d requests (%d of %d delivered)", want+1, len(out), want)
+	return nil, 0
+}
+
 func TestWorkBaselineConsumerDeliver(t *testing.T) {
 	sizes := workmeter.Sizes{Small: 10, Large: 100}
 
 	t.Run("unkeyed", func(t *testing.T) {
 		workmeter.Check(t, "unkeyed decision rounds", sizes, workmeter.Flat{Slack: 2}, func(n int) uint64 {
 			e, c := setupDeliverBaseline(t, n, false)
-			decisions := e.clk.readCount()
 			views := e.cs.viewCount()
-			ds := e.deliver(t, c, n)
+			ds, gotDecisions := deliverWithDecisions(t, e, c, n)
 			if len(ds) != n {
 				t.Fatalf("unkeyed deliver(%d) returned %d deliveries, want %d", n, len(ds), n)
 			}
-			gotDecisions := uint64(e.clk.readCount() - decisions)
 			gotViews := uint64(e.cs.viewCount() - views)
 			t.Logf("unkeyed n=%d: decisions=%d views=%d", n, gotDecisions, gotViews)
 			return gotDecisions
@@ -46,15 +68,13 @@ func TestWorkBaselineConsumerDeliver(t *testing.T) {
 	})
 
 	t.Run("distinctOrderingKey", func(t *testing.T) {
-		workmeter.Check(t, "distinct-key state views", sizes, workmeter.Proportional{Factor: 12}, func(n int) uint64 {
+		workmeter.Check(t, "distinct-key state views", sizes, workmeter.Flat{Slack: 4}, func(n int) uint64 {
 			e, c := setupDeliverBaseline(t, n, true)
-			decisions := e.clk.readCount()
 			views := e.cs.viewCount()
-			ds := e.deliver(t, c, n)
+			ds, gotDecisions := deliverWithDecisions(t, e, c, n)
 			if len(ds) != n {
 				t.Fatalf("keyed deliver(%d) returned %d deliveries, want %d", n, len(ds), n)
 			}
-			gotDecisions := uint64(e.clk.readCount() - decisions)
 			gotViews := uint64(e.cs.viewCount() - views)
 			t.Logf("distinct-key n=%d: decisions=%d views=%d", n, gotDecisions, gotViews)
 			return gotViews

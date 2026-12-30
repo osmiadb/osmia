@@ -34,8 +34,7 @@ func hasReason(err error, r reasons.Error) bool {
 	return ok && e.Reason() == r
 }
 
-// streamClock is a clock that a test moves. It counts the times that it is
-// read: once for each decision of a request.
+// streamClock is a clock that a test moves. It counts reads of its wall time.
 type streamClock struct {
 	mu      sync.Mutex
 	now     time.Time

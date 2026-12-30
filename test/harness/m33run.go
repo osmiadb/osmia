@@ -211,7 +211,7 @@ func runM33LightOpsMarked(ctx context.Context, addr string, auth authIdentity, l
 	queueName := fmt.Sprintf("%s_%d", m33LightQueue, life)
 	setupKey := workload.DDLMarkerKey(marker)
 	setup := []history.Step{
-		{SQL: "CREATE QUEUE " + queueName + " (g h_tenant, type STRING, payload BYTES) TENANT KEY (g) WITH (max_size = '4 MiB', max_inflight_per_tenant = 8, ack_wait = '30 seconds', max_deliver = 2, retry_delay_min = '1 second', retry_delay_max = '2 seconds', completed_max_age = '60 seconds', completed_max_size = '1 MiB')"},
+		{SQL: "CREATE QUEUE " + queueName + " (g h_tenant, type STRING, payload BYTES) TENANT KEY (g) SET max_bytes = 4MiB, max_delivering_per_tenant = 8, ack_wait = 30s, max_deliver = 2, retry_delay_min = 1s, retry_delay_max = 2s, completed_max_age = 60s, completed_max_bytes = 1MiB"},
 	}
 	setupTx := history.ExecuteTxRequest{Key: opt.Some(setupKey), Steps: setup}
 	if err := sendM33TxRequest(ctx, cl, worker, history.Request{
@@ -653,8 +653,8 @@ func runM33SceneSuite(ctx context.Context, d *scheduleDrive) error {
 	setupSteps := []history.Step{
 		// Lead with g Nullable(STRING) so type and payload take column IDs 2 and 3,
 		// matching workload.EventDecodeColumns used by consumercheck.
-		{SQL: "CREATE QUEUE " + m33AgeQueue + " (g Nullable(STRING), type STRING, payload BYTES) WITH (max_size = '4 MiB', max_inflight = 8, ack_wait = '30 seconds', max_deliver = 2, retry_delay_min = '1 second', retry_delay_max = '2 seconds', completed_max_age = '1 second', completed_max_size = '1 MiB')"},
-		{SQL: "CREATE QUEUE " + m33SizeQueue + " (g Nullable(STRING), type STRING, payload BYTES) WITH (max_size = '4 MiB', max_inflight = 128, ack_wait = '60 seconds', max_deliver = 2, retry_delay_min = '1 second', retry_delay_max = '2 seconds', dead_letter_max_size = '4 MiB', completed_max_age = '60 seconds', completed_max_size = '1 MiB')"},
+		{SQL: "CREATE QUEUE " + m33AgeQueue + " (g Nullable(STRING), type STRING, payload BYTES) SET max_bytes = 4MiB, max_delivering = 8, ack_wait = 30s, max_deliver = 2, retry_delay_min = 1s, retry_delay_max = 2s, completed_max_age = 1s, completed_max_bytes = 1MiB"},
+		{SQL: "CREATE QUEUE " + m33SizeQueue + " (g Nullable(STRING), type STRING, payload BYTES) SET max_bytes = 4MiB, max_delivering = 128, ack_wait = 60s, max_deliver = 2, retry_delay_min = 1s, retry_delay_max = 2s, dead_letter_max_bytes = 4MiB, completed_max_age = 60s, completed_max_bytes = 1MiB"},
 		{SQL: "CREATE TABLE " + m33KillTable + " (id INT64, PRIMARY KEY (id))"},
 		{SQL: "CREATE TABLE " + m33TenantTable + " (g h_tenant, id INT64, PRIMARY KEY (g, id)) TENANT KEY (g)"},
 	}

@@ -899,7 +899,7 @@ func assertDLQMaxDeliver(ctx context.Context, t *testing.T, c *serverClient, tar
 }
 
 // TestConsumeOnlineAlterMaxDeliverAndDLQBoundaries exercises online
-// ALTER { CONSUMER | QUEUE | SCHEDULE } SET (max_deliver = ...) raising and
+// ALTER { CONSUMER | QUEUE | SCHEDULE } SET max_deliver = ... raising and
 // lowering max_deliver while deliveries are in flight against a real server,
 // checking SubscribeResult, DeliveredMessage.max_deliver, and DLQ transitions.
 func TestConsumeOnlineAlterMaxDeliverAndDLQBoundaries(t *testing.T) {
@@ -909,9 +909,9 @@ func TestConsumeOnlineAlterMaxDeliverAndDLQBoundaries(t *testing.T) {
 	const eventCols = "(type STRING, payload BYTES)"
 	mustExec(ctx, t, c, "",
 		history.Step{SQL: "CREATE STREAM s_md " + eventCols},
-		history.Step{SQL: "CREATE CONSUMER c_md ON s_md START AT EARLIEST WITH (ack_wait = '1 minute', max_deliver = 2, retry_delay_min = '1 millisecond', retry_delay_max = '2 milliseconds')"},
-		history.Step{SQL: "CREATE QUEUE q_md " + eventCols + " WITH (ack_wait = '1 minute', max_deliver = 2, retry_delay_min = '1 millisecond', retry_delay_max = '2 milliseconds')"},
-		history.Step{SQL: "CREATE SCHEDULE sc_md WITH (cron = '0 0 1 1 *', ack_wait = '1 minute', max_deliver = 2, retry_delay_min = '1 millisecond', retry_delay_max = '2 milliseconds')"},
+		history.Step{SQL: "CREATE CONSUMER c_md ON s_md START AT EARLIEST SET ack_wait = 1m, max_deliver = 2, retry_delay_min = 1ms, retry_delay_max = 2ms"},
+		history.Step{SQL: "CREATE QUEUE q_md " + eventCols + " SET ack_wait = 1m, max_deliver = 2, retry_delay_min = 1ms, retry_delay_max = 2ms"},
+		history.Step{SQL: "CREATE SCHEDULE sc_md SET cron = '0 0 1 1 *', ack_wait = 1m, max_deliver = 2, retry_delay_min = 1ms, retry_delay_max = 2ms"},
 	)
 
 	cases := []struct {
@@ -975,7 +975,7 @@ func TestConsumeOnlineAlterMaxDeliverAndDLQBoundaries(t *testing.T) {
 			}
 
 			// Raise max_deliver from 2 to 4 while delivery 2 is in flight.
-			mustExec(ctx, t, c, "", history.Step{SQL: "ALTER " + tc.kind + " " + tc.target + " SET (max_deliver = 4)"})
+			mustExec(ctx, t, c, "", history.Step{SQL: "ALTER " + tc.kind + " " + tc.target + " SET max_deliver = 4"})
 			conn2, sub2, err := openConsumeTracked(ctx, c.db, tc.target, 1, 0)
 			if err != nil {
 				t.Fatal(err)
@@ -998,7 +998,7 @@ func TestConsumeOnlineAlterMaxDeliverAndDLQBoundaries(t *testing.T) {
 			}
 
 			// Lower max_deliver from 4 to 3 while delivery 3 is in flight.
-			mustExec(ctx, t, c, "", history.Step{SQL: "ALTER " + tc.kind + " " + tc.target + " SET (max_deliver = 3)"})
+			mustExec(ctx, t, c, "", history.Step{SQL: "ALTER " + tc.kind + " " + tc.target + " SET max_deliver = 3"})
 			conn3, sub3, err := openConsumeTracked(ctx, c.db, tc.target, 2, 0)
 			if err != nil {
 				t.Fatal(err)
@@ -1062,7 +1062,7 @@ func TestConsumeOnlineQueueRenameDetachment(t *testing.T) {
 	}
 
 	t.Run("rename only", func(t *testing.T) {
-		mustExec(ctx, t, c, "", history.Step{SQL: "CREATE QUEUE q_det (type STRING, payload BYTES) WITH (max_deliver = 3)"})
+		mustExec(ctx, t, c, "", history.Step{SQL: "CREATE QUEUE q_det (type STRING, payload BYTES) SET max_deliver = 3"})
 		wBare, subBare, err := openConsumeTracked(ctx, c.db, "q_det", 0, workload.ConsumerWindow)
 		if err != nil {
 			t.Fatal(err)
@@ -1105,7 +1105,7 @@ func TestConsumeOnlineQueueRenameDetachment(t *testing.T) {
 	})
 
 	t.Run("rename and recreate same name in one catalog tx", func(t *testing.T) {
-		mustExec(ctx, t, c, "", history.Step{SQL: "CREATE QUEUE qr_det (type STRING, payload BYTES) WITH (max_deliver = 3)"})
+		mustExec(ctx, t, c, "", history.Step{SQL: "CREATE QUEUE qr_det (type STRING, payload BYTES) SET max_deliver = 3"})
 		wBare, subBare, err := openConsumeTracked(ctx, c.db, "qr_det", 0, workload.ConsumerWindow)
 		if err != nil {
 			t.Fatal(err)
@@ -1123,7 +1123,7 @@ func TestConsumeOnlineQueueRenameDetachment(t *testing.T) {
 
 		mustExec(ctx, t, c, "",
 			history.Step{SQL: "ALTER QUEUE qr_det RENAME TO qr_det2"},
-			history.Step{SQL: "CREATE QUEUE qr_det (type STRING, payload BYTES) WITH (max_deliver = 7)"},
+			history.Step{SQL: "CREATE QUEUE qr_det (type STRING, payload BYTES) SET max_deliver = 7"},
 		)
 		assertDetached(t, wBare, "public.qr_det")
 		assertDetached(t, wQual, "public.qr_det")

@@ -34,7 +34,7 @@ func TestAnalyticsCheckReportsTheWrongAnswersOfRefusedAndPairedReads(t *testing.
 	}
 	size := refusedOp(history.OK, "")
 	steps := size.Request.Steps()
-	steps[0].SQL = "SELECT time_bucket(INTERVAL '1 second', e.at) AS b, count(*) AS c FROM an_g AS e GROUP BY b FILL FROM $p1 TO $p2 STEP '1 second'"
+	steps[0].SQL = "SELECT time_bucket(1s, e.at) AS b, count(*) AS c FROM an_g AS e GROUP BY b FILL FROM $p1 TO $p2 STEP 1s"
 	steps[0].Params[1] = history.TimestampValue(1.7e9+sqlmodel.MaxFillBuckets+1, 0)
 	*size.Request = replaceSteps(*size.Request, steps)
 	if vs := CheckAnalytics([]history.Op{size}); len(vs) != 1 || !strings.Contains(vs[0].Message, "SIZE_LIMIT_EXCEEDED") {

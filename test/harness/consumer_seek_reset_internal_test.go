@@ -77,7 +77,7 @@ func TestARebuildWithASeekMatchesTheProcessingFromScratch(t *testing.T) {
 	for _, sql := range []string{
 		workload.CreateTenantType,
 		"CREATE STREAM " + resetStream + " " + workload.LoadEventColumns,
-		"CREATE CONSUMER " + resetConsumer + " ON " + resetStream + " START AT EARLIEST WITH (ack_wait = '1 minute', max_inflight_per_tenant = 100)",
+		"CREATE CONSUMER " + resetConsumer + " ON " + resetStream + " START AT EARLIEST SET ack_wait = 1m, max_delivering_per_tenant = 100",
 		"CREATE TABLE " + resetTable + " (g h_tenant, k STRING, PRIMARY KEY (k)) TENANT KEY (g)",
 	} {
 		mustExec(ctx, t, c, "", history.Step{SQL: sql})

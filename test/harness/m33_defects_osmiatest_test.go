@@ -305,8 +305,8 @@ func (e *m33Env) openConsumerAndTake(ctx context.Context, consumer, tenant strin
 func m33SetupConsumer(ctx context.Context, e *m33Env) error {
 	return e.execCatalog(ctx,
 		"CREATE TENANT TYPE "+m33TenantType+" AS STRING",
-		"CREATE STREAM "+m33Stream+" (g "+m33TenantType+", type STRING, payload BYTES) TENANT KEY (g) WITH (max_size = '4 MiB')",
-		"CREATE CONSUMER "+m33Consumer+" ON "+m33Stream+" WITH (max_inflight_per_tenant = 8, ack_wait = '30 seconds', max_deliver = 3, retry_delay_min = '1 second', retry_delay_max = '2 seconds', completed_max_age = '60 seconds', completed_max_size = '1 MiB')",
+		"CREATE STREAM "+m33Stream+" (g "+m33TenantType+", type STRING, payload BYTES) TENANT KEY (g) SET max_bytes = 4MiB",
+		"CREATE CONSUMER "+m33Consumer+" ON "+m33Stream+" SET max_delivering_per_tenant = 8, ack_wait = 30s, max_deliver = 3, retry_delay_min = 1s, retry_delay_max = 2s, completed_max_age = 60s, completed_max_bytes = 1MiB",
 	)
 }
 
@@ -391,7 +391,7 @@ func TestRunFaultsCompletedSkipsUnderDiskFull(t *testing.T) {
 func m33SetupQueue(ctx context.Context, e *m33Env) error {
 	return e.execCatalog(ctx,
 		"CREATE TENANT TYPE "+m33TenantType+" AS STRING",
-		"CREATE QUEUE "+m33Consumer+" (g "+m33TenantType+", type STRING, payload BYTES) TENANT KEY (g) WITH (max_size = '4 MiB', max_inflight_per_tenant = 8, ack_wait = '30 seconds', max_deliver = 3, retry_delay_min = '1 second', retry_delay_max = '2 seconds', completed_max_age = '60 seconds', completed_max_size = '1 MiB')",
+		"CREATE QUEUE "+m33Consumer+" (g "+m33TenantType+", type STRING, payload BYTES) TENANT KEY (g) SET max_bytes = 4MiB, max_delivering_per_tenant = 8, ack_wait = 30s, max_deliver = 3, retry_delay_min = 1s, retry_delay_max = 2s, completed_max_age = 60s, completed_max_bytes = 1MiB",
 	)
 }
 
@@ -462,10 +462,10 @@ func TestCompletedCheckRetention(t *testing.T) {
 				consumers := []string{m33Consumer, m33Consumer + "2"}
 				sqls := []string{
 					"CREATE TENANT TYPE " + m33TenantType + " AS STRING",
-					"CREATE STREAM " + m33Stream + " (g " + m33TenantType + ", type STRING, payload BYTES) TENANT KEY (g) WITH (max_size = '4 MiB', max_age = '1 minute')",
+					"CREATE STREAM " + m33Stream + " (g " + m33TenantType + ", type STRING, payload BYTES) TENANT KEY (g) SET max_bytes = 4MiB, max_age = 1m",
 				}
 				for _, c := range consumers {
-					sqls = append(sqls, "CREATE CONSUMER "+c+" ON "+m33Stream+" WITH (max_inflight_per_tenant = 8, ack_wait = '1 hour', max_deliver = 3)")
+					sqls = append(sqls, "CREATE CONSUMER "+c+" ON "+m33Stream+" SET max_delivering_per_tenant = 8, ack_wait = 1h, max_deliver = 3")
 				}
 				if err := e.execCatalog(ctx, sqls...); err != nil {
 					return nil, err

@@ -390,7 +390,7 @@ func runWatchConcurrentLoop(ctx context.Context, root string, s Seed) (*Result, 
 			return nil, err
 		}
 		if err := runSpec(specByKind[workload.WatchSpecScheduledEvents], false, true, func() (string, error) {
-			resp, err := e.execTx(ctx, tn, "", "EMIT INTO "+watchStreamName+" (type, payload) VALUES ('sched', X'02') VISIBLE AFTER INTERVAL '1 hour'")
+			resp, err := e.execTx(ctx, tn, "", "EMIT INTO "+watchStreamName+" (type, payload) VALUES ('sched', X'02') VISIBLE AFTER 1h")
 			return resp.GetWatermark(), err
 		}); err != nil {
 			return nil, err
@@ -420,7 +420,7 @@ func runWatchConcurrentLoop(ctx context.Context, root string, s Seed) (*Result, 
 				"CREATE ROLE watcher_role",
 				"GRANT ANY TENANT ON TENANT TYPE "+watchTenantType+" TO watcher_role",
 				"GRANT SELECT ON TABLE public."+watchTenantTable+" TO watcher_role",
-				"CREATE TOKEN watcher_tok WITH (role = 'watcher_role', sha256 = '"+tokHex+"')",
+				"CREATE TOKEN watcher_tok SET role = 'watcher_role', sha256 = '"+tokHex+"'",
 			); err != nil {
 				return nil, err
 			}

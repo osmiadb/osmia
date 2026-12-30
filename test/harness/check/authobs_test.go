@@ -418,13 +418,13 @@ func TestBuildAuthObsSchemaTargetsMidWindowExpiryAndThreeWayPrivs(t *testing.T) 
 	}{
 		{"alter_table", "ALTER TABLE public.t ADD COLUMN c INT64"},
 		{"drop_table", "DROP TABLE public.t"},
-		{"alter_stream", "ALTER STREAM public.s SET (max_age = '1h')"},
+		{"alter_stream", "ALTER STREAM public.s SET max_age = 1h"},
 		{"drop_stream", "DROP STREAM public.s"},
-		{"alter_queue", "ALTER QUEUE public.q SET (max_deliver = 3)"},
+		{"alter_queue", "ALTER QUEUE public.q SET max_deliver = 3"},
 		{"drop_queue", "DROP QUEUE public.q"},
-		{"alter_consumer", "ALTER CONSUMER public.c SET (ack_wait = '10s')"},
+		{"alter_consumer", "ALTER CONSUMER public.c SET ack_wait = 10s"},
 		{"drop_consumer", "DROP CONSUMER public.c"},
-		{"alter_schedule", "ALTER SCHEDULE public.sc SET (cron = '* * * * *')"},
+		{"alter_schedule", "ALTER SCHEDULE public.sc SET cron = '* * * * *'"},
 		{"drop_schedule", "DROP SCHEDULE public.sc"},
 	} {
 		if obs[3].TokenLive != true {
@@ -636,13 +636,13 @@ func TestBuildAuthObsNotModelledSuppressesTX6(t *testing.T) {
 		{name: "emit_ordering_key_subquery", sql: "EMIT INTO public.ev (payload) VALUES ('x') ORDERING KEY (SELECT max(note) FROM public.c)"},
 		{name: "emit_returning_subquery", sql: "EMIT INTO public.ev (payload) VALUES ('x') RETURNING (SELECT max(note) FROM public.c)"},
 		{name: "emit_from", sql: "EMIT INTO public.ev (payload) VALUES (note) FROM public.c"},
-		{name: "create_table_ttl", sql: "CREATE TABLE public.t2 (id INT64, expires_at TIMESTAMP, PRIMARY KEY (id), TTL (expires_at))"},
+		{name: "create_table_ttl", sql: "CREATE TABLE public.t2 (id INT64, expires_at TIMESTAMP, PRIMARY KEY (id)) SET ttl = expires_at"},
 		{name: "create_stream_link", sql: "CREATE STREAM public.s2 (id INT64, pid INT64, LINK p (pid) TO public.parent)"},
 		{name: "create_queue_link", sql: "CREATE QUEUE public.q2 (id INT64, pid INT64, LINK p (pid) TO public.parent)"},
 		{name: "alter_stream_add_link", sql: "ALTER STREAM public.s ADD LINK p (pid) TO public.parent"},
 		{name: "alter_queue_add_link", sql: "ALTER QUEUE public.q ADD LINK p (pid) TO public.parent"},
-		{name: "alter_table_set_ttl", sql: "ALTER TABLE public.t SET TTL (p.ttl)"},
-		{name: "alter_table_add_column_ttl", sql: "ALTER TABLE public.t ADD COLUMN memo STRING TTL (at + INTERVAL '1 day') SET ''"},
+		{name: "alter_table_set_ttl", sql: "ALTER TABLE public.t SET ttl = p.ttl"},
+		{name: "alter_table_add_column_ttl", sql: "ALTER TABLE public.t ADD COLUMN memo STRING TTL (at + 1d) SET ''"},
 		{name: "reuse_probe_not_modelled", sql: "PURGE TENANT", probe: opt.Some(history.KeyReuseExecuteTxProbe())},
 	}
 

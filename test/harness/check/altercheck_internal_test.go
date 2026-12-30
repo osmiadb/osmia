@@ -294,8 +294,8 @@ func eventsDefOf(t *testing.T, id catalog.ObjectID, sql string) sqlmodel.EventDe
 // The definitions of the unit tests of the changes of the events: a Stream
 // with the parts that the changes change, and a Queue.
 const (
-	evTestStream = "CREATE STREAM alt_ev_s (k INT64, w STRING, s Nullable(Struct(a INT64, b Nullable(STRING))), p Nullable(DECIMAL(10, 2)), gx Nullable(INT64) AS (k * 10) STORED, v Nullable(STRING) DEFAULT 'x', lk Nullable(INT64), CONSTRAINT ck CHECK (k >= 0), LINK el (lk) TO alt_lnk) WITH (max_size = '64 MiB', max_size_per_tenant = '8 MiB')"
-	evTestQueue  = "CREATE QUEUE alt_ev_q (k INT64, w STRING) WITH (max_size = '4 MiB', max_inflight = 4)"
+	evTestStream = "CREATE STREAM alt_ev_s (k INT64, w STRING, s Nullable(Struct(a INT64, b Nullable(STRING))), p Nullable(DECIMAL(10, 2)), gx Nullable(INT64) AS (k * 10) STORED, v Nullable(STRING) DEFAULT 'x', lk Nullable(INT64), CONSTRAINT ck CHECK (k >= 0), LINK el (lk) TO alt_lnk) SET max_bytes = 64MiB, max_bytes_per_tenant = 8MiB"
+	evTestQueue  = "CREATE QUEUE alt_ev_q (k INT64, w STRING) SET max_bytes = 4MiB, max_delivering = 4"
 )
 
 // evTestID is the object ID of the definitions of the unit tests.
@@ -485,21 +485,21 @@ func eventsCases() []eventsCase {
 		}
 	}
 	return []eventsCase{
-		{name: "lower max_size", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s SET (max_size = '1 MiB')"},
+		{name: "lower max_bytes", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s SET max_bytes = 1MiB"},
 			edit:   func(_ *testing.T, d sqlmodel.EventDef) { d.Stream.MaxSize = opt.Some[uint64](1 << 20) },
 			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"settings": otherSize}},
-		{name: "lower max_size_per_tenant and DROP_OLDEST", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s SET (max_size_per_tenant = '1 MiB', on_full = 'DROP_OLDEST')"},
+		{name: "lower max_bytes_per_tenant and DROP_OLDEST", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s SET max_bytes_per_tenant = 1MiB, on_full = 'DROP_OLDEST'"},
 			edit: func(_ *testing.T, d sqlmodel.EventDef) {
 				d.Stream.MaxSizePerTenant, d.Stream.OnFull = opt.Some[uint64](1<<20), catalog.OnFullDropOldest
 			},
 			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"settings": func(_ *testing.T, d sqlmodel.EventDef) { d.Stream.OnFull = catalog.OnFullReject }}},
-		{name: "max_age and no max_size", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s SET (max_age = '720 hours', max_size = NULL)"},
+		{name: "max_age and no max_bytes", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s SET max_age = 720h, max_bytes = NULL"},
 			edit: func(_ *testing.T, d sqlmodel.EventDef) {
 				d.Stream.MaxAge = opt.Some(ids.DurationMicrosOf(720 * time.Hour))
 				d.Stream.MaxSize = opt.None[uint64]()
 			},
 			breaks: map[string]func(*testing.T, sqlmodel.EventDef){"settings": func(_ *testing.T, d sqlmodel.EventDef) { d.Stream.MaxAge = opt.None[ids.DurationMicros]() }}},
-		{name: "queue settings", base: evTestQueue, stmts: []string{"ALTER QUEUE alt_ev_q SET (max_inflight = 8, ack_wait = '10 seconds', max_deliver = 5, max_size = '1 MiB')"},
+		{name: "queue settings", base: evTestQueue, stmts: []string{"ALTER QUEUE alt_ev_q SET max_delivering = 8, ack_wait = 10s, max_deliver = 5, max_bytes = 1MiB"},
 			edit: func(_ *testing.T, d sqlmodel.EventDef) {
 				d.Queue.MaxInflight, d.Queue.AckWait, d.Queue.MaxDeliver, d.Queue.MaxSize = opt.Some[uint64](8), workload.Micros(10*time.Second), 5, opt.Some[uint64](1<<20)
 			},
@@ -845,7 +845,7 @@ func (v heldBytesView) HeldBytes(_ logentry.StreamID, _ ids.ShardID, scope check
 // object and of the tenant of the event are at most the limits of the
 // definition before the entry.
 func TestEventLimitsHoldAtTheAppends(t *testing.T) {
-	d := eventsDefOf(t, evTestID, "CREATE STREAM alt_ev_cap (k INT64) WITH (max_size = '1 MiB', max_size_per_tenant = '1 MiB')")
+	d := eventsDefOf(t, evTestID, "CREATE STREAM alt_ev_cap (k INT64) SET max_bytes = 1MiB, max_bytes_per_tenant = 1MiB")
 	ce := checkcore.StreamEventView{Tenant: opt.Some("a"), Stream: logentry.StreamID(evTestID), Shard: "s"}
 	for _, tc := range []struct {
 		name          string

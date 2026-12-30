@@ -455,7 +455,7 @@ func TestRunFaultsWatchSkipsPreSendAuthRecheck(t *testing.T) {
 				"CREATE ROLE watcher_role",
 				"GRANT ANY TENANT ON TENANT TYPE "+watchTenantType+" TO watcher_role",
 				"GRANT SELECT ON TABLE public."+watchTenantTable+" TO watcher_role",
-				"CREATE TOKEN watcher_tok WITH (role = 'watcher_role', sha256 = '"+tokHex+"')",
+				"CREATE TOKEN watcher_tok SET role = 'watcher_role', sha256 = '"+tokHex+"'",
 			); err != nil {
 				return nil, err
 			}

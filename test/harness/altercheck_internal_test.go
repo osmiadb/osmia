@@ -751,8 +751,8 @@ func eventsScriptRequests() []workload.TxOp {
 	}
 	return []workload.TxOp{
 		ddlOf(1, workload.CreateTenantType, workload.CreateMarkerTable, workload.CreateAltEvLink,
-			"CREATE STREAM alt_ev_s (k INT64, w STRING, v Nullable(STRING) DEFAULT 'x', s Nullable(Struct(a INT64, b Nullable(STRING))), LINK el (k) TO alt_lnk) WITH (max_size = '4 MiB')",
-			"CREATE QUEUE alt_ev_q (k INT64, w STRING) WITH (max_size = '4 MiB')"),
+			"CREATE STREAM alt_ev_s (k INT64, w STRING, v Nullable(STRING) DEFAULT 'x', s Nullable(Struct(a INT64, b Nullable(STRING))), LINK el (k) TO alt_lnk) SET max_bytes = 4MiB",
+			"CREATE QUEUE alt_ev_q (k INT64, w STRING) SET max_bytes = 4MiB"),
 		emit(2, "EMIT INTO alt_ev_s (k, w, s) VALUES (1, 'a', $p1)", history.StructValue(history.Int64Value(1), history.StringValue("b"))),
 		emit(3, "EMIT INTO alt_ev_s (k, w) VALUES (2, 'b') VISIBLE AFTER $p1", later),
 		emit(4, "EMIT INTO alt_ev_q (k, w) VALUES (1, 'q') VISIBLE AFTER $p1", later),

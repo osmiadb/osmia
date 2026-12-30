@@ -443,7 +443,7 @@ func measureNodeMemory(ctx context.Context, dir string, idle, active int) (heap 
 	setup := []string{
 		workload.CreateTenantType,
 		"CREATE STREAM idle_s " + workload.LoadEventColumns,
-		"CREATE CONSUMER idle_c ON idle_s WITH (max_inflight_per_tenant = 1000)",
+		"CREATE CONSUMER idle_c ON idle_s SET max_delivering_per_tenant = 1000",
 		"CREATE STREAM active_s " + workload.LoadEventColumns,
 		"CREATE CONSUMER active_c ON active_s",
 	}
@@ -518,10 +518,10 @@ func MeasureConsumerDisk(ctx context.Context, dir string) (ConsumerDisk, error) 
 func MeasureConsumerDiskWithFlushes(ctx context.Context, dir string, flushAt func(round int) bool) (_ ConsumerDisk, err error) {
 	s, closeNode, err := openScaleNode(ctx, dir, 1,
 		workload.CreateTenantType,
-		"CREATE STREAM disk_w "+workload.LoadEventColumns+" WITH (max_age = '1 second')",
-		"CREATE CONSUMER disk_wc ON disk_w WITH (max_inflight_per_tenant = 1000, dead_letter_max_age = '1 second', completed_max_age = '1 second')",
-		"CREATE STREAM disk_l "+workload.LoadEventColumns+" WITH (max_age = '1 second')",
-		"CREATE CONSUMER disk_lc ON disk_l START AT EARLIEST WITH (max_inflight_per_tenant = 1000, dead_letter_max_age = '1 second', completed_max_age = '1 second')",
+		"CREATE STREAM disk_w "+workload.LoadEventColumns+" SET max_age = 1s",
+		"CREATE CONSUMER disk_wc ON disk_w SET max_delivering_per_tenant = 1000, dead_letter_max_age = 1s, completed_max_age = 1s",
+		"CREATE STREAM disk_l "+workload.LoadEventColumns+" SET max_age = 1s",
+		"CREATE CONSUMER disk_lc ON disk_l START AT EARLIEST SET max_delivering_per_tenant = 1000, dead_letter_max_age = 1s, completed_max_age = 1s",
 	)
 	if err != nil {
 		return ConsumerDisk{}, err

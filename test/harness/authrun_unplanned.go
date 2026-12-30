@@ -111,7 +111,7 @@ func (e *authUnplannedEnv) runOp(w int, op workload.AuthUnplannedOp) error {
 				if derr != nil {
 					return derr
 				}
-				ddl := workload.AuthDDLOp(op.Marker, fmt.Sprintf("ALTER TOKEN %s SET (sha256 = '%s')", tokName, newSHA))
+				ddl := workload.AuthDDLOp(op.Marker, fmt.Sprintf("ALTER TOKEN %s SET sha256 = '%s'", tokName, newSHA))
 				out, _, _, err := e.admW.sendOp(e.ctx, 0, 50+w, ddl, "", e.rec)
 				if err != nil {
 					if e.killedMidRun.Load() {
@@ -141,7 +141,7 @@ func (e *authUnplannedEnv) runOp(w int, op workload.AuthUnplannedOp) error {
 				}
 				ddl := workload.AuthDDLOp(op.Marker,
 					"DROP TOKEN "+oldName,
-					fmt.Sprintf("CREATE TOKEN %s WITH (role = '%s', sha256 = '%s')", freshName, e.dynRoles[a.Slot], newSHA),
+					fmt.Sprintf("CREATE TOKEN %s SET role = '%s', sha256 = '%s'", freshName, e.dynRoles[a.Slot], newSHA),
 				)
 				out, _, _, err := e.admW.sendOp(e.ctx, 0, 50+w, ddl, "", e.rec)
 				if err != nil {

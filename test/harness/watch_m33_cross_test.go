@@ -1086,7 +1086,7 @@ func TestWatchM33JWTIssuerRotationAndStreamInvalidation(t *testing.T) {
 		"GRANT SELECT ON TABLE public."+watchTenantTable+" TO "+jwksFaultRole,
 		"CREATE ROLE wm33_no_ce_role",
 		"GRANT ANY TENANT ON TENANT TYPE "+watchTenantType+" TO wm33_no_ce_role",
-		fmt.Sprintf("CREATE TOKEN ISSUER %s FOR '%s' WITH (jwks_url = '%s', audience = '%s', roles = ARRAY['%s'], role_claim = '%s', tenant_type = '%s', tenant_claim = '%s')",
+		fmt.Sprintf("CREATE TOKEN ISSUER %s FOR '%s' SET jwks_url = '%s', audience = '%s', roles = ARRAY['%s'], role_claim = '%s', tenant_type = '%s', tenant_claim = '%s'",
 			issName, issClaim, srv.URL(), jwksFaultAudV1, jwksFaultRole, jwksFaultRoleClaim, watchTenantType, jwksFaultTenantClm),
 	); err != nil {
 		watchM33StopClean(t, proc, cl, sock)
@@ -1190,7 +1190,7 @@ func TestWatchM33JWTIssuerRotationAndStreamInvalidation(t *testing.T) {
 	wsJWT2.close()
 
 	// Rotate audience via ALTER TOKEN ISSUER; active Watch must terminate UNAUTHENTICATED with zero CHANGED frames.
-	if err := e.execCatalog(ctx, "ALTER TOKEN ISSUER "+issName+" SET (audience = '"+jwksFaultAudV2+"')"); err != nil {
+	if err := e.execCatalog(ctx, "ALTER TOKEN ISSUER "+issName+" SET audience = '"+jwksFaultAudV2+"'"); err != nil {
 		wsJWT.close()
 		watchM33StopClean(t, proc, cl, sock)
 		t.Fatal(err)
@@ -1366,7 +1366,7 @@ func TestWatchM33JWTIssuerRotationAndStreamInvalidation(t *testing.T) {
 		watchM33StopClean(t, proc, cl, sock)
 		t.Fatal(err)
 	}
-	if err := e.execCatalog(ctx, "CREATE TOKEN wm33_no_ce_tok WITH (role = 'wm33_no_ce_role', sha256 = '"+noPrivHex+"')"); err != nil {
+	if err := e.execCatalog(ctx, "CREATE TOKEN wm33_no_ce_tok SET role = 'wm33_no_ce_role', sha256 = '"+noPrivHex+"'"); err != nil {
 		watchM33StopClean(t, proc, cl, sock)
 		t.Fatal(err)
 	}

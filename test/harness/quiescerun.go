@@ -206,7 +206,7 @@ func runQuiesceFault(ctx context.Context, root string, s Seed, defects []string,
 		sidecars: map[int]*history.BackupSidecar{},
 		hold:     hold,
 	}
-	ackWait := strconv.FormatInt(int64(workload.BackupConsumerAckWait/time.Second), 10) + " seconds"
+	ackWait := strconv.FormatInt(int64(workload.BackupConsumerAckWait/time.Second), 10) + "s"
 	run := serverRun{
 		seed:       s,
 		defects:    defects,
@@ -218,7 +218,7 @@ func runQuiesceFault(ctx context.Context, root string, s Seed, defects []string,
 		},
 		script: func(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
 			return append(workload.TTLPlan(p),
-				p.DDLOp([]history.Step{{SQL: "CREATE SCHEDULE IF NOT EXISTS " + workload.BackupSchedule + " WITH (cron = '* * * * *', ack_wait = '" + ackWait + "', max_deliver = 2, retry_delay_min = '1 second', retry_delay_max = '2 seconds')"}}),
+				p.DDLOp([]history.Step{{SQL: "CREATE SCHEDULE IF NOT EXISTS " + workload.BackupSchedule + " SET cron = '* * * * *', ack_wait = " + ackWait + ", max_deliver = 2, retry_delay_min = 1s, retry_delay_max = 2s"}}),
 			)
 		},
 		drive: func(ctx context.Context, srv scriptServer) error {

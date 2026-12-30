@@ -1042,8 +1042,7 @@ func (cw *consumerWorker) probeStep(ctx context.Context, step, tn string, st his
 	if err != nil {
 		return false, err
 	}
-	pr := workload.StepProbeRecord(step, end)
-	pr.Invoked = opt.Some(sent)
+	pr := workload.StepProbeRecord(step, sent, end)
 	if step != "" {
 		cw.rec.consume(history.ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: history.ConsumeProbe, Consumer: cw.consumer, Probe: pr})
 	}
@@ -1159,8 +1158,7 @@ func (cw *consumerWorker) probeExtend(ctx context.Context, tn string) (bool, err
 			}
 			rec := &history.SettleRecord{Invoked: cw.rec.position(), Actions: []history.Settlement{s}, Outcome: o, Reasons: []string{reason}}
 			cw.rec.consume(history.ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: history.ConsumeSettle, Consumer: workload.CapStream, Settle: rec})
-			pr := workload.ExtendProbeRecord(vis.step, o, reason, objType, objName)
-			pr.Invoked = opt.Some(sent)
+			pr := workload.ExtendProbeRecord(vis.step, sent, o, reason, objType, objName)
 			cw.rec.consume(history.ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: history.ConsumeProbe, Consumer: workload.CapStream, Probe: pr})
 			if pr.Outcome == history.Unknown {
 				return false, nil

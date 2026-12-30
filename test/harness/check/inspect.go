@@ -25,6 +25,13 @@ func (c *TxChecker) CommitOp(lsn logentry.LSN) (int, bool) {
 	return c.idem.CommitOp(lsn)
 }
 
+// CommitOps returns the candidate operation indices that may have produced
+// the commit at lsn (never a Fail or replayed send), and false when no
+// committing operation is attributed to lsn.
+func (c *TxChecker) CommitOps(lsn logentry.LSN) ([]int, bool) {
+	return c.idem.CommitOps(c.ops, c.probes.Statements(), lsn)
+}
+
 // Committed returns the LSNs of the commits of operation i.
 func (c *TxChecker) Committed(i int) []logentry.LSN { return c.idem.Committed(i) }
 

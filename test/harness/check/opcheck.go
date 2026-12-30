@@ -339,8 +339,9 @@ func checkStraddles(ops []history.Op, windows []history.DiskSpaceWindow, lives [
 		case workload.NoAnswer(got):
 		case got == reasons.DiskFull.Reason() && history.PossiblyFull(windows, st.Tx.Request.Life, st.Tx.Invoked, st.Tx.Ended):
 		case (got == reasons.SnapshotExpired.Reason() || got == reasons.TxConflict.Reason()) && clockcheck.CanSnapshotExpire(lives, events, st.Tx):
-			// The server trims its commit history at the same age as it expires
-			// a snapshot, so an old Transaction can fail with either.
+			// The commit history goes back a little further than the longest
+			// snapshot hold, so a snapshot past the hold limit can also fail
+			// with TX_CONFLICT.
 		default:
 			vs = append(vs, onlineViolation("OP-1", "operation %d, a Transaction of the kind %s across the change of operation %d, failed with %s, and the change gives it %s: %s", st.Tx.ID, straddle, st.Change.ID, got, want, strings.TrimSpace(st.Tx.Error)))
 		}

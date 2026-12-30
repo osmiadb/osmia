@@ -29,8 +29,9 @@ import (
 // a GLOBAL table for a write of the SHARED tables that the Transaction
 // reads. Only another request in the time of the Transaction can make it
 // conflict (sharedConflictCause). A TX_CONFLICT of a Transaction that
-// CanSnapshotExpire reports is none of these: the server trims its commit
-// history at the age at which a snapshot expires.
+// CanSnapshotExpire reports is none of these: the commit history goes back a
+// little further than the longest snapshot hold, so a snapshot past the hold
+// limit can also fail with TX_CONFLICT.
 func (c *Checker) CheckForced(env Env) {
 	ops := env.History.Ops
 	for i, op := range ops {

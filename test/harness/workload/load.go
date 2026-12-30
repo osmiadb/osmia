@@ -318,6 +318,9 @@ const (
 	ClockPatternMargin = 30 * 24 * time.Hour
 )
 
+// Compile-time guard: ClockPatternMargin must exceed ClockPatternMaxForward.
+const _ = uint(ClockPatternMargin - ClockPatternMaxForward - 1)
+
 // KindSchedule is the kind of the target of Control of a Schedule.
 const KindSchedule = "SCHEDULE"
 
@@ -1213,9 +1216,10 @@ const (
 )
 
 // StepProbeRecord returns the record of the step step of the probes of the
-// limits, which succeeds, whose batch ended with end.
-func StepProbeRecord(step string, end history.EndRequestEvent) *history.ProbeRecord {
-	return &history.ProbeRecord{Step: step, Outcome: ProbeOutcome(end.Outcome, reasonOrEmpty(end.Reason), true), Reason: reasonOrEmpty(end.Reason)}
+// limits, sent at event position invoked, which succeeds, whose batch ended
+// with end.
+func StepProbeRecord(step string, invoked int, end history.EndRequestEvent) *history.ProbeRecord {
+	return &history.ProbeRecord{Step: step, Invoked: opt.Some(invoked), Outcome: ProbeOutcome(end.Outcome, reasonOrEmpty(end.Reason), true), Reason: reasonOrEmpty(end.Reason)}
 }
 
 func reasonOrEmpty(v opt.Val[string]) string {
@@ -1244,13 +1248,14 @@ func RefTypeName(ref string) string {
 const AutoIncrementsSQL = "SELECT table_name, column_name, tenant_type, tenant, last_value FROM system.auto_increments WHERE table_name = '" + ApTable + "'"
 
 // ExtendProbeRecord returns the record of the step step of the probes of
-// the limits, an Extend of a scheduled event, which settlementOutcome gives
-// the outcome o and the reason reason, with the error metadata objectType and
-// objectName. An Extend that the server answers with a reason, such as
-// RECEIPT_INVALID, fails: the step of an event with VISIBLE AT fails so on
-// STREAM public.ev_scap, and the step of an event with VISIBLE AFTER succeeds.
-func ExtendProbeRecord(step string, o history.Outcome, reason, objectType, objectName string) *history.ProbeRecord {
-	pr := &history.ProbeRecord{Step: step, Outcome: ProbeOutcome(o, reason, false), Reason: reason, ObjectType: objectType, ObjectName: objectName}
+// the limits, an Extend of a scheduled event sent at event position invoked,
+// which settlementOutcome gives the outcome o and the reason reason, with the
+// error metadata objectType and objectName. An Extend that the server answers
+// with a reason, such as RECEIPT_INVALID, fails: the step of an event with
+// VISIBLE AT fails so on STREAM public.ev_scap, and the step of an event with
+// VISIBLE AFTER succeeds.
+func ExtendProbeRecord(step string, invoked int, o history.Outcome, reason, objectType, objectName string) *history.ProbeRecord {
+	pr := &history.ProbeRecord{Step: step, Invoked: opt.Some(invoked), Outcome: ProbeOutcome(o, reason, false), Reason: reason, ObjectType: objectType, ObjectName: objectName}
 	if step == ProbeExtendVisibleAt {
 		pr.Want = reasons.ReceiptInvalid.Reason()
 		pr.WantType = "STREAM"

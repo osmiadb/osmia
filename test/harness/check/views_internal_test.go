@@ -2,6 +2,7 @@ package check
 
 import (
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
@@ -22,6 +24,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/check/txmodel"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
 )
 
 func TestStreamViewAdaptersAndHeldScopes(t *testing.T) {
@@ -364,4 +367,122 @@ func TestConsumerAndModelViewAdapters(t *testing.T) {
 	if _, ok := ev.ConsumerDef(999); ok {
 		t.Fatal("ConsumerDef(999) returned ok=true")
 	}
+}
+
+func TestCheckRunTransactionsCanSnapshotExpireHooks(t *testing.T) {
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	makeClock := func(advance time.Duration) ([]workload.LifeClock, []workload.EventTiming) {
+		lives := []workload.LifeClock{{
+			Life:        0,
+			WallStart:   t0,
+			WallEnd:     t0.Add(time.Second),
+			MonoElapsed: time.Second,
+			Moves: []workload.ClockMove{{
+				Kind:         workload.ClockAdvance{By: advance},
+				BeforeEvents: 1,
+				AfterEvents:  opt.Some(1),
+				BeforeMono:   10 * time.Millisecond,
+				AfterMono:    10 * time.Millisecond,
+			}},
+		}}
+		events := []workload.EventTiming{
+			{Life: 0, Mono: 0, Wall: t0},
+			{Life: 0, Mono: 10 * time.Millisecond, Wall: t0},
+			{Life: 0, Mono: 20 * time.Millisecond, Wall: t0},
+			{Life: 0, Mono: 30 * time.Millisecond, Wall: t0},
+			{Life: 0, Mono: 40 * time.Millisecond, Wall: t0},
+			{Life: 0, Mono: 50 * time.Millisecond, Wall: t0},
+		}
+		return lives, events
+	}
+	hasViolation := func(vs []history.Violation, inv, substr string) bool {
+		return slices.ContainsFunc(vs, func(v history.Violation) bool {
+			return v.Invariant == inv && strings.Contains(v.Message, substr)
+		})
+	}
+
+	t.Run("consumercheck hook", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			advance time.Duration
+			wantErr bool
+		}{
+			{"short life reports EV-9", 4 * time.Minute, true},
+			{"5m advance accepts SNAPSHOT_EXPIRED", 5 * time.Minute, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				lives, events := makeClock(tc.advance)
+				consumes := []history.ConsumeRecord{{
+					Life:  0,
+					At:    2,
+					Kind:  history.ConsumeProbe,
+					Probe: workload.StepProbeRecord(workload.ProbeQueueReclaimAck, 1, history.EndRequestEvent{Outcome: history.Fail, Reason: opt.Some(reasons.SnapshotExpired.Reason())}),
+				}}
+				c, err := CheckRunTransactions(nil, nil, nil, nil, consumes, nil, sqlmodel.DefaultTenantLayout(), opt.None[int](), nil, nil, lives, events)
+				if err != nil {
+					t.Fatal(err)
+				}
+				vs := c.Violations()
+				if tc.wantErr {
+					if !hasViolation(vs, "EV-9", "SNAPSHOT_EXPIRED") {
+						t.Fatalf("violations = %v, want EV-9 containing SNAPSHOT_EXPIRED", vs)
+					}
+					return
+				}
+				if len(vs) != 0 {
+					t.Fatalf("violations = %v, want none", vs)
+				}
+			})
+		}
+	})
+
+	t.Run("probecheck hook", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			advance time.Duration
+			wantErr bool
+		}{
+			{"short life reports TX-3", 4 * time.Minute, true},
+			{"5m advance accepts TX_CONFLICT", 5 * time.Minute, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				lives, events := makeClock(tc.advance)
+				ops := []history.Op{
+					{
+						ID:       0,
+						Worker:   0,
+						Invoked:  0,
+						Ended:    5,
+						Outcome:  history.Fail,
+						Reason:   reasons.TxConflict.Reason(),
+						Request:  &history.Request{Life: 0, Tenant: opt.Some("ta"), Body: history.TransactionRequest{Forced: opt.Some(workload.ForcedOptionalOmitted)}},
+						Response: &history.Response{Results: []history.StepResult{{Rows: [][]history.Value{{history.StringValue("v")}}}}},
+					},
+					{
+						ID:       1,
+						Worker:   0,
+						Invoked:  1,
+						Ended:    2,
+						Outcome:  history.OK,
+						Request:  &history.Request{Life: 0, Body: history.ExecuteTxRequest{}},
+						Response: &history.Response{Results: []history.StepResult{{MatchedCount: 1}}},
+					},
+				}
+				c, err := CheckRunTransactions(ops, nil, nil, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int](), nil, nil, lives, events)
+				if err != nil {
+					t.Fatal(err)
+				}
+				vs := c.Violations()
+				if tc.wantErr {
+					if !hasViolation(vs, "TX-3", "TX_CONFLICT") {
+						t.Fatalf("violations = %v, want TX-3 containing TX_CONFLICT", vs)
+					}
+					return
+				}
+				if len(vs) != 0 {
+					t.Fatalf("violations = %v, want none", vs)
+				}
+			})
+		}
+	})
 }

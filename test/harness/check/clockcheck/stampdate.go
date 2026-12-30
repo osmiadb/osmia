@@ -40,7 +40,7 @@ func checkStampAndDate(m *clockModel, shard ids.ShardID, entries []decodedShardE
 			f.AddViolation("TX-7", "shard %q entry at LSN %d has date %d after its stamp %d", shard, de.commit.LSN, date, stampMicros)
 		}
 		if !m.validDate(de.win, date) {
-			f.AddViolation("TX-7", "shard %q entry at LSN %d has date %d (%s) outside every reachable harness clock interval (%s)", shard, de.commit.LSN, date, date.Time().UTC().Format(time.RFC3339Nano), m.formatWindow(shard, de.win, ops, de.opIdx))
+			f.AddViolation("TX-7", "shard %q entry at LSN %d has date %d (%s) outside every reachable harness clock interval (%s)", shard, de.commit.LSN, date, date.Time().UTC().Format(time.RFC3339Nano), m.formatWindow(shard, de.win, ops, de.opCands))
 		}
 	}
 }

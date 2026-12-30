@@ -106,19 +106,25 @@ type Input struct {
 	History        []history.Event
 	Consumes       []history.ConsumeRecord
 	CommitOp       map[checkcore.CommitRef]int
-	Lives          []workload.LifeClock
-	Events         []workload.EventTiming
-	TTLDeletions   []TTLDeletion
-	Findings       *checkcore.Findings
+	// CommitOps holds the candidate committing operation indices for each
+	// commit (non-replayed OK or Unknown sends, never Fail). When present for
+	// a commit ref, assignWindows anchors on the union of those candidates
+	// instead of CommitOp.
+	CommitOps    map[checkcore.CommitRef][]int
+	Lives        []workload.LifeClock
+	Events       []workload.EventTiming
+	TTLDeletions []TTLDeletion
+	Findings     *checkcore.Findings
 }
 
 // decodedShardEntry pairs a raw commit with its decoded entry and window.
 type decodedShardEntry struct {
-	shard  ids.ShardID
-	commit history.Commit
-	entry  logentry.Entry
-	win    entryWindow
-	opIdx  opt.Val[int]
+	shard   ids.ShardID
+	commit  history.Commit
+	entry   logentry.Entry
+	win     entryWindow
+	opIdx   opt.Val[int]
+	opCands []int
 }
 
 // MaxOpElapsedMono returns the largest monotonic duration that can have elapsed
@@ -169,7 +175,7 @@ func Check(in Input) ([]history.Violation, error) {
 	for _, sid := range shardIDs {
 		commits := in.CommitsByShard[sid]
 		entries := make([]decodedShardEntry, 0, len(commits))
-		opIdxs := make([]opt.Val[int], len(commits))
+		opCands := make([][]int, len(commits))
 		lsns := make([]logentry.LSN, len(commits))
 		for i, cm := range commits {
 			lsns[i] = cm.LSN
@@ -178,21 +184,29 @@ func Check(in Input) ([]history.Violation, error) {
 				f.AddViolation("TX-7", "shard %q entry at LSN %d cannot be decoded: %v", sid, cm.LSN, err)
 				continue
 			}
+			ref := checkcore.CommitRef{Shard: sid, LSN: cm.LSN}
 			var opIdx opt.Val[int]
 			if in.CommitOp != nil {
-				if idx, ok := in.CommitOp[checkcore.CommitRef{Shard: sid, LSN: cm.LSN}]; ok && idx >= 0 && idx < len(in.Ops) {
+				if idx, ok := in.CommitOp[ref]; ok && idx >= 0 && idx < len(in.Ops) {
 					opIdx = opt.Some(idx)
 				}
 			}
-			opIdxs[i] = opIdx
+			var cands []int
+			if cs, ok := in.CommitOps[ref]; ok {
+				cands = cs
+			} else if idx, ok := opIdx.Get(); ok {
+				cands = []int{idx}
+			}
+			opCands[i] = cands
 			entries = append(entries, decodedShardEntry{
-				shard:  sid,
-				commit: cm,
-				entry:  e,
-				opIdx:  opIdx,
+				shard:   sid,
+				commit:  cm,
+				entry:   e,
+				opIdx:   opIdx,
+				opCands: cands,
 			})
 		}
-		wins := m.assignWindows(sid, in.Ops, opIdxs, lsns, len(commits))
+		wins := m.assignWindows(sid, in.Ops, opCands, lsns, len(commits))
 		wIdx := 0
 		for i, cm := range commits {
 			if wIdx < len(entries) && entries[wIdx].commit.LSN == cm.LSN {

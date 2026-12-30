@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/workload"
 )
@@ -161,8 +162,9 @@ type entryWindow struct {
 	known  bool
 	lifeLo int
 	lifeHi int
-	// bounds is indexed by life - lifeLo when known is true.
-	bounds []lifeSpan
+	// bounds is indexed by life - lifeLo when known is true. An anchored
+	// commit whose candidate sends skip a life holds opt.None for that life.
+	bounds []opt.Val[lifeSpan]
 }
 
 type lifeSpan struct {
@@ -329,70 +331,104 @@ func (m *clockModel) eventWall(evIdx, life int) opt.Val[ids.EpochMicros] {
 	return opt.Some(ids.EpochMicrosOf(et.Wall))
 }
 
-func (m *clockModel) assignWindows(sid ids.ShardID, ops []history.Op, opIdxs []opt.Val[int], lsns []logentry.LSN, n int) []entryWindow {
+func (m *clockModel) opLifeSpan(op history.Op, life int) lifeSpan {
+	lm := m.lives[life]
+	kLo := m.moveCountAtOrBefore(lm, op.Invoked, true)
+	monoLo := m.eventMono(op.Invoked, life, 0)
+	var kHi int
+	var monoHi time.Duration
+	// An Unknown operation (e.g., disconnect or SIGKILL) may still commit
+	// on the server after the harness records op.Ended, up to life end.
+	endedKnown := op.Ended >= 0 && op.Outcome != history.Unknown
+	if endedKnown {
+		kHi = m.moveCountAtOrBefore(lm, op.Ended, false)
+		monoHi = m.eventMono(op.Ended, life, lm.monoElapsed)
+	} else {
+		kHi = len(lm.life.Moves)
+		monoHi = lm.monoElapsed
+	}
+	if kHi < kLo {
+		kHi = kLo
+	}
+	if monoHi < monoLo {
+		monoHi = monoLo
+	}
+	wallLo, wallHi := m.lifeWallBounds(lm, monoLo, monoHi)
+	if evW, ok := m.eventWall(op.Invoked, life).Get(); ok {
+		wallLo = evW
+	}
+	if endedKnown {
+		if evW, ok := m.eventWall(op.Ended, life).Get(); ok {
+			wallHi = evW
+		}
+	} else {
+		_, lifeEndW := m.lifeWallBounds(lm, 0, lm.monoElapsed)
+		wallHi = lifeEndW
+	}
+	if wallHi < wallLo {
+		wallLo, wallHi = wallHi, wallLo
+	}
+	return lifeSpan{kLo: kLo, kHi: kHi, monoLo: monoLo, monoHi: monoHi, wallLo: wallLo, wallHi: wallHi}
+}
+
+func (m *clockModel) assignWindows(sid ids.ShardID, ops []history.Op, opCands [][]int, lsns []logentry.LSN, n int) []entryWindow {
 	wins := make([]entryWindow, n)
 	if !m.enabled || n == 0 {
 		return wins
 	}
 	type anchor struct {
-		life   int
-		kLo    int
-		kHi    int
-		monoLo time.Duration
-		monoHi time.Duration
-		wallLo ids.EpochMicros
-		wallHi ids.EpochMicros
+		lifeLo int
+		lifeHi int
+		byLife map[int]lifeSpan
 	}
 	anchors := make([]anchor, n)
 	hasAnchor := make([]bool, n)
-	for i, opIdxOpt := range opIdxs {
-		opIdx, ok := opIdxOpt.Get()
-		if !ok || opIdx < 0 || opIdx >= len(ops) || ops[opIdx].Request == nil {
-			continue
-		}
-		op := ops[opIdx]
-		life := op.Request.Life
-		if life < 0 || life >= len(m.lives) {
-			continue
-		}
-		lm := m.lives[life]
-		kLo := m.moveCountAtOrBefore(lm, op.Invoked, true)
-		monoLo := m.eventMono(op.Invoked, life, 0)
-		var kHi int
-		var monoHi time.Duration
-		// An Unknown operation (e.g., disconnect or SIGKILL) may still commit
-		// on the server after the harness records op.Ended, up to life end.
-		endedKnown := op.Ended >= 0 && op.Outcome != history.Unknown
-		if endedKnown {
-			kHi = m.moveCountAtOrBefore(lm, op.Ended, false)
-			monoHi = m.eventMono(op.Ended, life, lm.monoElapsed)
-		} else {
-			kHi = len(lm.life.Moves)
-			monoHi = lm.monoElapsed
-		}
-		if kHi < kLo {
-			kHi = kLo
-		}
-		if monoHi < monoLo {
-			monoHi = monoLo
-		}
-		wallLo, wallHi := m.lifeWallBounds(lm, monoLo, monoHi)
-		if evW, ok := m.eventWall(op.Invoked, life).Get(); ok {
-			wallLo = evW
-		}
-		if endedKnown {
-			if evW, ok := m.eventWall(op.Ended, life).Get(); ok {
-				wallHi = evW
+	for i, cands := range opCands {
+		var a anchor
+		found := false
+		for _, opIdx := range cands {
+			if opIdx < 0 || opIdx >= len(ops) || ops[opIdx].Request == nil {
+				continue
 			}
-		} else {
-			_, lifeEndW := m.lifeWallBounds(lm, 0, lm.monoElapsed)
-			wallHi = lifeEndW
+			op := ops[opIdx]
+			// Never anchor on a Fail send or a replayed send: only a
+			// non-replayed OK or Unknown send can have committed the entry.
+			if op.Outcome == history.Fail || checkcore.Replayed(op) {
+				continue
+			}
+			life := op.Request.Life
+			if life < 0 || life >= len(m.lives) {
+				continue
+			}
+			sp := m.opLifeSpan(op, life)
+			if !found {
+				a = anchor{
+					lifeLo: life,
+					lifeHi: life,
+					byLife: map[int]lifeSpan{life: sp},
+				}
+				found = true
+				continue
+			}
+			a.lifeLo = min(a.lifeLo, life)
+			a.lifeHi = max(a.lifeHi, life)
+			if prev, exists := a.byLife[life]; exists {
+				a.byLife[life] = lifeSpan{
+					kLo:    min(prev.kLo, sp.kLo),
+					kHi:    max(prev.kHi, sp.kHi),
+					monoLo: min(prev.monoLo, sp.monoLo),
+					monoHi: max(prev.monoHi, sp.monoHi),
+					wallLo: min(prev.wallLo, sp.wallLo),
+					wallHi: max(prev.wallHi, sp.wallHi),
+				}
+			} else {
+				a.byLife[life] = sp
+			}
 		}
-		if wallHi < wallLo {
-			wallLo, wallHi = wallHi, wallLo
+		if found {
+			anchors[i] = a
+			hasAnchor[i] = true
 		}
-		anchors[i] = anchor{life: life, kLo: kLo, kHi: kHi, monoLo: monoLo, monoHi: monoHi, wallLo: wallLo, wallHi: wallHi}
-		hasAnchor[i] = true
 	}
 
 	prevIdx := make([]opt.Val[int], n)
@@ -415,21 +451,27 @@ func (m *clockModel) assignWindows(sid ids.ShardID, ops []history.Op, opIdxs []o
 	for i := range n {
 		if hasAnchor[i] {
 			a := anchors[i]
+			bounds := make([]opt.Val[lifeSpan], a.lifeHi-a.lifeLo+1)
+			for l := a.lifeLo; l <= a.lifeHi; l++ {
+				if sp, ok := a.byLife[l]; ok {
+					bounds[l-a.lifeLo] = opt.Some(sp)
+				}
+			}
 			wins[i] = entryWindow{
 				known:  true,
-				lifeLo: a.life,
-				lifeHi: a.life,
-				bounds: []lifeSpan{{kLo: a.kLo, kHi: a.kHi, monoLo: a.monoLo, monoHi: a.monoHi, wallLo: a.wallLo, wallHi: a.wallHi}},
+				lifeLo: a.lifeLo,
+				lifeHi: a.lifeHi,
+				bounds: bounds,
 			}
 			continue
 		}
 		lifeLo := 0
 		if p, ok := prevIdx[i].Get(); ok {
-			lifeLo = anchors[p].life
+			lifeLo = anchors[p].lifeLo
 		}
 		lifeHi := len(m.lives) - 1
 		if nx, ok := nextIdx[i].Get(); ok {
-			lifeHi = anchors[nx].life
+			lifeHi = anchors[nx].lifeHi
 		}
 		if i < len(lsns) {
 			lsn := lsns[i]
@@ -452,7 +494,7 @@ func (m *clockModel) assignWindows(sid ids.ShardID, ops []history.Op, opIdxs []o
 		if lifeHi < lifeLo {
 			lifeHi = lifeLo
 		}
-		bounds := make([]lifeSpan, lifeHi-lifeLo+1)
+		bounds := make([]opt.Val[lifeSpan], lifeHi-lifeLo+1)
 		for l := lifeLo; l <= lifeHi; l++ {
 			lm := m.lives[l]
 			sp := lifeSpan{
@@ -461,13 +503,15 @@ func (m *clockModel) assignWindows(sid ids.ShardID, ops []history.Op, opIdxs []o
 				monoLo: 0,
 				monoHi: lm.monoElapsed,
 			}
-			if p, ok := prevIdx[i].Get(); ok && anchors[p].life == l {
-				sp.kLo = max(sp.kLo, anchors[p].kLo)
-				sp.monoLo = max(sp.monoLo, anchors[p].monoLo)
+			if p, ok := prevIdx[i].Get(); ok && anchors[p].lifeLo == l {
+				psp := anchors[p].byLife[l]
+				sp.kLo = max(sp.kLo, psp.kLo)
+				sp.monoLo = max(sp.monoLo, psp.monoLo)
 			}
-			if nx, ok := nextIdx[i].Get(); ok && anchors[nx].life == l {
-				sp.kHi = min(sp.kHi, anchors[nx].kHi)
-				sp.monoHi = min(sp.monoHi, anchors[nx].monoHi)
+			if nx, ok := nextIdx[i].Get(); ok && anchors[nx].lifeHi == l {
+				nsp := anchors[nx].byLife[l]
+				sp.kHi = min(sp.kHi, nsp.kHi)
+				sp.monoHi = min(sp.monoHi, nsp.monoHi)
 			}
 			if sp.kHi < sp.kLo {
 				sp.kHi = sp.kLo
@@ -476,16 +520,16 @@ func (m *clockModel) assignWindows(sid ids.ShardID, ops []history.Op, opIdxs []o
 				sp.monoHi = sp.monoLo
 			}
 			sp.wallLo, sp.wallHi = m.lifeWallBounds(lm, sp.monoLo, sp.monoHi)
-			if p, ok := prevIdx[i].Get(); ok && anchors[p].life == l {
-				sp.wallLo = max(sp.wallLo, anchors[p].wallLo)
+			if p, ok := prevIdx[i].Get(); ok && anchors[p].lifeLo == l {
+				sp.wallLo = max(sp.wallLo, anchors[p].byLife[l].wallLo)
 			}
-			if nx, ok := nextIdx[i].Get(); ok && anchors[nx].life == l {
-				sp.wallHi = min(sp.wallHi, anchors[nx].wallHi)
+			if nx, ok := nextIdx[i].Get(); ok && anchors[nx].lifeHi == l {
+				sp.wallHi = min(sp.wallHi, anchors[nx].byLife[l].wallHi)
 			}
 			if sp.wallHi < sp.wallLo {
 				sp.wallHi = sp.wallLo
 			}
-			bounds[l-lifeLo] = sp
+			bounds[l-lifeLo] = opt.Some(sp)
 		}
 		wins[i] = entryWindow{known: true, lifeLo: lifeLo, lifeHi: lifeHi, bounds: bounds}
 	}
@@ -540,8 +584,11 @@ func (m *clockModel) validDate(w entryWindow, date ids.EpochMicros) bool {
 		return true
 	}
 	for l := w.lifeLo; l <= w.lifeHi; l++ {
+		sp, ok := w.bounds[l-w.lifeLo].Get()
+		if !ok {
+			continue
+		}
 		lm := m.lives[l]
-		sp := w.bounds[l-w.lifeLo]
 		for k := sp.kLo; k <= sp.kHi; k++ {
 			st := lm.states[k]
 			if st.pinned {
@@ -563,22 +610,37 @@ func (m *clockModel) validDate(w entryWindow, date ids.EpochMicros) bool {
 	return false
 }
 
-func (m *clockModel) formatWindow(sid ids.ShardID, w entryWindow, ops []history.Op, opIdx opt.Val[int]) string {
+func (m *clockModel) formatWindow(sid ids.ShardID, w entryWindow, ops []history.Op, opCands []int) string {
 	var b strings.Builder
-	if idx, ok := opIdx.Get(); ok && idx >= 0 && idx < len(ops) {
-		op := ops[idx]
-		life := -1
-		if op.Request != nil {
-			life = op.Request.Life
+	if len(opCands) > 0 {
+		b.WriteString("anchor=ops[")
+		for j, idx := range opCands {
+			if j > 0 {
+				b.WriteByte(' ')
+			}
+			if idx >= 0 && idx < len(ops) {
+				op := ops[idx]
+				life := -1
+				if op.Request != nil {
+					life = op.Request.Life
+				}
+				fmt.Fprintf(&b, "op[%d](id=%d life=%d ev=%d..%d outcome=%s)", idx, op.ID, life, op.Invoked, op.Ended, op.Outcome)
+			} else {
+				fmt.Fprintf(&b, "op[%d](invalid)", idx)
+			}
 		}
-		fmt.Fprintf(&b, "anchor=op[%d](id=%d life=%d ev=%d..%d outcome=%s) ", idx, op.ID, life, op.Invoked, op.Ended, op.Outcome)
+		b.WriteString("] ")
 	} else {
 		b.WriteString("anchor=none ")
 	}
 	fmt.Fprintf(&b, "lives=%d..%d", w.lifeLo, w.lifeHi)
 	for l := w.lifeLo; l <= w.lifeHi; l++ {
+		sp, ok := w.bounds[l-w.lifeLo].Get()
+		if !ok {
+			fmt.Fprintf(&b, " life[%d]{absent}", l)
+			continue
+		}
 		lm := m.lives[l]
-		sp := w.bounds[l-w.lifeLo]
 		endStr := "unscanned"
 		if endLSNs, ok := lm.life.EndLSN.Get(); ok {
 			endStr = fmt.Sprintf("%d", endLSNs.ByShard[sid])
@@ -622,8 +684,11 @@ func (m *clockModel) maxDeletable(w entryWindow) (dlMax ids.EpochMicros, ok bool
 	}
 	first := true
 	for l := w.lifeLo; l <= w.lifeHi; l++ {
+		sp, ok := w.bounds[l-w.lifeLo].Get()
+		if !ok {
+			continue
+		}
 		lm := m.lives[l]
-		sp := w.bounds[l-w.lifeLo]
 		for k := sp.kLo; k <= sp.kHi; k++ {
 			st := lm.states[k]
 			dAtK := st.dMaxAt(sp.monoHi, st.wallHi)
@@ -667,7 +732,7 @@ func (m *clockModel) maxDeletableAtOpEnd(op history.Op) (dlMax ids.EpochMicros, 
 		known:  true,
 		lifeLo: life,
 		lifeHi: life,
-		bounds: []lifeSpan{{kLo: kLo, kHi: kHi, monoLo: 0, monoHi: monoHi}},
+		bounds: []opt.Val[lifeSpan]{opt.Some(lifeSpan{kLo: kLo, kHi: kHi, monoLo: 0, monoHi: monoHi})},
 	}
 	return m.maxDeletable(w)
 }
@@ -680,18 +745,22 @@ func (m *clockModel) maxElapsedMono(startW, endW entryWindow) (time.Duration, bo
 	}
 	var best time.Duration
 	for el := endW.lifeLo; el <= endW.lifeHi; el++ {
+		esp, ok := endW.bounds[el-endW.lifeLo].Get()
+		if !ok {
+			continue
+		}
 		elm := m.lives[el]
-		esp := endW.bounds[el-endW.lifeLo]
 		endM := addDurSat(esp.monoHi, elm.states[esp.kHi].monoAdvance)
 		// Restarting into a later life resets ack_wait from the new life's start.
 		if startW.lifeLo < el {
 			best = max(best, endM)
 		}
 		if el >= startW.lifeLo && el <= startW.lifeHi {
-			ssp := startW.bounds[el-startW.lifeLo]
-			startM := addDurSat(ssp.monoLo, elm.states[ssp.kLo].monoAdvance)
-			if endM > startM {
-				best = max(best, endM-startM)
+			if ssp, ok := startW.bounds[el-startW.lifeLo].Get(); ok {
+				startM := addDurSat(ssp.monoLo, elm.states[ssp.kLo].monoAdvance)
+				if endM > startM {
+					best = max(best, endM-startM)
+				}
 			}
 		}
 	}

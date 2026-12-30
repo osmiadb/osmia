@@ -920,8 +920,9 @@ func (d *outboxDrive) refusePurge(ctx context.Context, step, tn, category string
 		}
 		steps = append(steps, p)
 	}
+	invoked := cw.rec.position()
 	_, err := cw.client.db.ExecuteTx(ctx, &osmiav1.ExecuteTxRequest{Tenant: check.RequestTenant(tn), Steps: steps})
-	_, err = cw.recordAnswer(&history.ProbeRecord{Step: step, Want: reasons.TenantNotDrained.Reason(), WantCategory: category}, err, true)
+	_, err = cw.recordAnswer(&history.ProbeRecord{Step: step, Want: reasons.TenantNotDrained.Reason(), WantCategory: category}, invoked, err, true)
 	return err
 }
 

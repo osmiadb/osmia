@@ -305,11 +305,15 @@ func checkServerRunWithProbes(ctx context.Context, dir, dataDir string, res *Res
 	}
 	commitOpIdx := make(map[checkcore.CommitRef]int, len(globalCommits))
 	commitOpID := make(map[checkcore.CommitRef]int, len(globalCommits))
+	commitOps := make(map[checkcore.CommitRef][]int, len(globalCommits))
 	for _, cm := range globalCommits {
+		ref := checkcore.CommitRef{Shard: shardOf[cm.LSN], LSN: localOf[cm.LSN]}
 		if opIdx, ok := tc.CommitOp(cm.LSN); ok && opIdx >= 0 && opIdx < len(ops) {
-			ref := checkcore.CommitRef{Shard: shardOf[cm.LSN], LSN: localOf[cm.LSN]}
 			commitOpIdx[ref] = opIdx
 			commitOpID[ref] = ops[opIdx].ID
+		}
+		if cands, ok := tc.CommitOps(cm.LSN); ok {
+			commitOps[ref] = cands
 		}
 	}
 	m33Vs, m33Scenes, err := checkM33ServerRun(ops, m33Layers, commitsByShard, commitOpIdx, commitOpID, res.SpaceWindows, drainProbes, layout, ends.Lives)
@@ -327,6 +331,7 @@ func checkServerRunWithProbes(ctx context.Context, dir, dataDir string, res *Res
 		History:        res.History,
 		Consumes:       res.Consumes,
 		CommitOp:       commitOpIdx,
+		CommitOps:      commitOps,
 		Lives:          ends.Lives,
 		Events:         ends.Events,
 		TTLDeletions:   tc.TTLDeletions(),

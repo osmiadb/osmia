@@ -835,7 +835,11 @@ func (d *deletionChecker) epochLiveDuringOp(ep idemEpoch, op history.Op) bool {
 		return false
 	}
 	opEndMono := d.model.eventMono(op.Ended, op.Request.Life, d.model.lives[op.Request.Life].monoElapsed)
-	return ep.endWin.bounds[0].monoLo > opEndMono
+	sp, ok := ep.endWin.bounds[0].Get()
+	if !ok {
+		return false
+	}
+	return sp.monoLo > opEndMono
 }
 
 func (d *deletionChecker) checkNonCommittingSecondRuns() {

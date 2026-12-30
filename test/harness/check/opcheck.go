@@ -83,9 +83,11 @@ func onlineViolation(invariant, format string, args ...any) history.Violation {
 // (keptConflicting).
 //
 // frames are the committed CommitLog frames of every shard in their order,
-// ops the history of the run, and windows the life-scoped DiskSpaceWindow
-// marks recorded during the run.
-func CheckOnlineChanges(frames []commitlog.FrameEntry, ops []history.Op, windows []history.DiskSpaceWindow) []history.Violation {
+// ops the history of the run, windows the life-scoped DiskSpaceWindow marks
+// recorded during the run, and clockPatternLives the lives running a clock
+// fault pattern (where a clock advance past the 5-minute snapshot limit may
+// legitimately fail a request with SNAPSHOT_EXPIRED).
+func CheckOnlineChanges(frames []commitlog.FrameEntry, ops []history.Op, windows []history.DiskSpaceWindow, clockPatternLives map[int]bool) []history.Violation {
 	alters := map[string]alterKind{}
 	for _, op := range ops {
 		if op.Request == nil {
@@ -97,7 +99,7 @@ func CheckOnlineChanges(frames []commitlog.FrameEntry, ops []history.Op, windows
 			}
 		}
 	}
-	vs := append(checkStraddles(ops, windows), checkPlanned(ops, windows)...)
+	vs := append(checkStraddles(ops, windows, clockPatternLives), checkPlanned(ops, windows, clockPatternLives)...)
 	prefix, err := keyspace.IdempotencyKeyPrefix(keyspace.NoTenant())
 	if err != nil {
 		return append(vs, onlineViolation("OP-1", "the prefix of the records of the idempotency keys does not encode: %v", err))
@@ -319,7 +321,7 @@ func straddleOf(ops []history.Op, i int) (st straddleRun, ok bool) {
 
 const committed = checkcore.StraddleCommitted
 
-func checkStraddles(ops []history.Op, windows []history.DiskSpaceWindow) []history.Violation {
+func checkStraddles(ops []history.Op, windows []history.DiskSpaceWindow, clockPatternLives map[int]bool) []history.Violation {
 	var vs []history.Violation
 	for i := range ops {
 		st, ok := straddleOf(ops, i)
@@ -335,6 +337,7 @@ func checkStraddles(ops []history.Op, windows []history.DiskSpaceWindow) []histo
 			vs = append(vs, onlineViolation("TX-3", "operation %d, a Transaction of the kind %s across the change of operation %d, committed, and the change gives it %s, as its run after the change in the commit order fails or gives another result", st.Tx.ID, straddle, st.Change.ID, want))
 		case workload.NoAnswer(got):
 		case got == reasons.DiskFull.Reason() && history.PossiblyFull(windows, st.Tx.Request.Life, st.Tx.Invoked, st.Tx.Ended):
+		case got == reasons.SnapshotExpired.Reason() && clockPatternLives[st.Tx.Request.Life]:
 		default:
 			vs = append(vs, onlineViolation("OP-1", "operation %d, a Transaction of the kind %s across the change of operation %d, failed with %s, and the change gives it %s: %s", st.Tx.ID, straddle, st.Change.ID, got, want, strings.TrimSpace(st.Tx.Error)))
 		}
@@ -379,7 +382,7 @@ func keptConflicting(op history.Op) bool {
 // (noAnswer), and a batch that kept conflicting (keptConflicting), are no
 // violation. A request that does not succeed by its plan ends the check of
 // the life, as the requests after it need it.
-func checkPlanned(ops []history.Op, windows []history.DiskSpaceWindow) []history.Violation {
+func checkPlanned(ops []history.Op, windows []history.DiskSpaceWindow, clockPatternLives map[int]bool) []history.Violation {
 	var vs []history.Violation
 	broken := map[int]bool{}
 	for _, op := range ops {
@@ -395,6 +398,8 @@ func checkPlanned(ops []history.Op, windows []history.DiskSpaceWindow) []history
 		case op.Outcome == history.Fail && (workload.NoAnswer(op.Reason) || keptConflicting(op)):
 			broken[life] = true
 		case op.Outcome == history.Fail && op.Reason == reasons.DiskFull.Reason() && history.PossiblyFull(windows, life, op.Invoked, op.Ended):
+			broken[life] = true
+		case op.Outcome == history.Fail && op.Reason == reasons.SnapshotExpired.Reason() && clockPatternLives[life]:
 			broken[life] = true
 		case op.Outcome == history.Fail && oldDefinition[op.Reason]:
 			vs = append(vs, onlineViolation("SH-3", "operation %d of the worker of the changes, with the catalog version %q of the changes before it, which succeeded, failed with %s, an error of a definition before them: %s", op.ID, minCat, op.Reason, strings.TrimSpace(op.Error)))

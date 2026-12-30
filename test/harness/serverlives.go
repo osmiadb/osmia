@@ -249,6 +249,13 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 				l.recordWallClockBack(i)
 			}
 		}
+		for _, st := range life.clockSteps[:min(made, len(life.clockSteps))] {
+			if w, ok := st.Kind.(workload.StepWall); ok && w.By < 0 {
+				ends.Back = append(ends.Back, workload.ClockJump{At: st.At, By: w.By})
+				l.recordWallClockBack(i)
+				res.Scenes.Add(clockScenes([]workload.ClockJump{{At: st.At, By: w.By}}, res.History))
+			}
+		}
 		want := life.want
 		if changed != nil && stop.Stopped {
 			want = events.DataCorrupted(dberr.Msg{}).Event()
@@ -339,7 +346,10 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 	l.clockMu.Lock()
 	ends.WallClockMovedFromLife = l.wallClockMovedFromLife
 	ends.WallClockBackLives = maps.Clone(l.wallClockBackLives)
+	ends.ClockPatternLives = maps.Clone(l.clockPatternLives)
+	ends.Lives = append([]workload.LifeClock(nil), l.lifeClocks...)
 	l.clockMu.Unlock()
+	ends.Events = l.rec.timings()
 	if err := checkServerRunWithProbes(ctx, dir, l.dataDir, res, clean, run.serial, ends, l.logLines, run.authSeed, l.auth, l.layout, check.SecretWatch{}, l.drainProbes); err != nil {
 		return jumps, err
 	}

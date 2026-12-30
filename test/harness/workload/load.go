@@ -162,10 +162,78 @@ type ClockJump struct {
 	By time.Duration
 }
 
-// LongTTL is the shortest TTL that outlasts every run: a run lasts seconds
-// of leader time, and a jump of the clock of a server goes forward by at
-// most maxForwardJump. The checks take the record of such a key for valid
-// in the whole run.
+// ClockStepKind is a sealed planned step of a server clock fault.
+type ClockStepKind interface {
+	isClockStepKind()
+}
+
+// StepWall shifts the pinned wall clock W by By without moving M.
+type StepWall struct{ By time.Duration }
+
+// StepAdvance advances both W and M by By.
+type StepAdvance struct{ By time.Duration }
+
+func (StepWall) isClockStepKind()    {}
+func (StepAdvance) isClockStepKind() {}
+
+// ClockStep applies Kind once the history has at least At events.
+type ClockStep struct {
+	At   int
+	Kind ClockStepKind
+}
+
+// ClockMoveKind is a sealed harness-recorded move of W and/or M.
+type ClockMoveKind interface {
+	isClockMoveKind()
+}
+
+// ClockSet pins the server wall clock W to Target without advancing M.
+type ClockSet struct{ Target time.Time }
+
+// ClockAdvance advances both W and M by By.
+type ClockAdvance struct{ By time.Duration }
+
+// ClockShift shifts a ticking real wall clock W by By without moving M.
+type ClockShift struct{ By time.Duration }
+
+func (ClockSet) isClockMoveKind()     {}
+func (ClockAdvance) isClockMoveKind() {}
+func (ClockShift) isClockMoveKind()   {}
+
+// ClockMove records one harness move of a run's clock, bracketed by history
+// event indices and elapsed harness monotonic time from the start of its life.
+type ClockMove struct {
+	Kind         ClockMoveKind
+	BeforeEvents int
+	AfterEvents  int
+	BeforeMono   time.Duration
+	AfterMono    time.Duration
+	WallAfter    time.Time
+}
+
+// LifeClock holds the harness-observed clock timeline of one life.
+type LifeClock struct {
+	Life         int
+	WallStart    time.Time
+	WallEnd      time.Time
+	MonoElapsed  time.Duration
+	PrevKilled   bool
+	ClockPattern bool
+	Moves        []ClockMove
+}
+
+// EventTiming holds the harness-observed life, elapsed monotonic time since
+// life start, and wall clock time of one history event.
+type EventTiming struct {
+	Life int
+	Mono time.Duration
+	Wall time.Time
+}
+
+// LongTTL is the shortest TTL that outlasts a normal run: a normal run lasts
+// seconds of wall time. In a life with one of the clock fault patterns,
+// beforeExpiryOnShard treats every key as possibly expired and clockcheck
+// judges second runs instead.
 const LongTTL = time.Hour
 
 // FingerprintMarker begins each idempotency_fingerprint of the load, which
@@ -462,6 +530,13 @@ type LifeEnds struct {
 	// WallClockBackLives marks each life index in which the wall clock
 	// stepped backward.
 	WallClockBackLives map[int]bool
+	// ClockPatternLives marks each life index running one of the four clock
+	// fault patterns.
+	ClockPatternLives map[int]bool
+	// Lives holds the harness-observed clock timeline of each life.
+	Lives []LifeClock
+	// Events holds per-history-event timing indexed by history.Event.Index.
+	Events []EventTiming
 }
 
 const (

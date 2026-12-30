@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -20,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/check/statscheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
 )
 
 // checkM33ServerRun runs completedcheck and statscheck over a server run.
@@ -34,6 +36,7 @@ func checkM33ServerRun(
 	spaceWindows []history.DiskSpaceWindow,
 	drainProbes []drainedProbeRef,
 	layout sqlmodel.TenantLayout,
+	lives []workload.LifeClock,
 ) ([]history.Violation, check.Scenes, error) {
 	f := checkcore.NewFindings(nil, nil)
 	sm := shardmap.Default()
@@ -75,17 +78,18 @@ func checkM33ServerRun(
 		})
 	}
 	if err := statscheck.Check(statscheck.Input{
-		ShardMap:          sm,
-		LayersByShard:     layers,
-		CommitsByShard:    commitsByShard,
-		Ops:               ops,
-		CommitOps:         commitOpID,
-		DrainedQueries:    drained,
-		PurgedTenants:     statsPurged,
-		PostPurgeActivity: buildPostPurgeActivity(ops, purges, commitOpID, layout),
-		TenantTypes:       tenantTypes,
-		Reads:             statsReads,
-		Findings:          f,
+		ShardMap:            sm,
+		LayersByShard:       layers,
+		CommitsByShard:      commitsByShard,
+		Ops:                 ops,
+		CommitOps:           commitOpID,
+		DrainedQueries:      drained,
+		PurgedTenants:       statsPurged,
+		PostPurgeActivity:   buildPostPurgeActivity(ops, purges, commitOpID, layout),
+		TenantTypes:         tenantTypes,
+		Reads:               statsReads,
+		PostPurgeMinPeriods: postPurgeMinPeriods(purges, commitOpIdx, ops, lives),
+		Findings:            f,
 	}); err != nil {
 		return nil, nil, fmt.Errorf("statscheck: %w", err)
 	}
@@ -96,6 +100,70 @@ func checkM33ServerRun(
 		delete(scenes, name)
 	}
 	return f.Violations(), scenes, nil
+}
+
+// postPurgeMinPeriods computes the earliest stats period reachable by wall
+// clock readings in lives or clock moves occurring after each purge commit.
+// Read-only queries buffered during a backward-stepped life may flush under a
+// later entry date, so commit entry dates alone cannot capture those periods.
+func postPurgeMinPeriods(purges []tenantPurgeCommit, commitOpIdx map[checkcore.CommitRef]int, ops []history.Op, lives []workload.LifeClock) map[checkcore.CommitRef]ids.StatsPeriodStart {
+	if len(purges) == 0 || len(lives) == 0 {
+		return nil
+	}
+	out := make(map[checkcore.CommitRef]ids.StatsPeriodStart, len(purges))
+	for _, p := range purges {
+		ref := checkcore.CommitRef{Shard: p.shard, LSN: p.lsn}
+		purgeLife := 0
+		purgeInvoked := 0
+		if opIdx, ok := commitOpIdx[ref]; ok && opIdx >= 0 && opIdx < len(ops) && ops[opIdx].Request != nil {
+			purgeLife = ops[opIdx].Request.Life
+			purgeInvoked = ops[opIdx].Invoked
+		}
+		var (
+			has  bool
+			minP ids.StatsPeriodStart
+		)
+		consider := func(t time.Time) {
+			if t.IsZero() {
+				return
+			}
+			sp := ids.StatsPeriodStartOf(ids.EpochMicrosOf(t))
+			if !has || sp < minP {
+				minP = sp
+				has = true
+			}
+		}
+		for l := purgeLife; l < len(lives); l++ {
+			lc := lives[l]
+			if l > purgeLife {
+				consider(lc.WallStart)
+			}
+			shift := time.Duration(0)
+			for _, mv := range lc.Moves {
+				if k, isShift := mv.Kind.(workload.ClockShift); isShift {
+					shift += k.By
+				}
+				if l == purgeLife && mv.AfterEvents <= purgeInvoked {
+					continue
+				}
+				switch k := mv.Kind.(type) {
+				case workload.ClockSet:
+					consider(k.Target)
+					consider(mv.WallAfter)
+				case workload.ClockAdvance:
+					consider(mv.WallAfter)
+				case workload.ClockShift:
+					if !lc.WallStart.IsZero() {
+						consider(lc.WallStart.Add(shift))
+					}
+				}
+			}
+		}
+		if has {
+			out[ref] = minP
+		}
+	}
+	return out
 }
 
 type tenantPurgeCommit struct {

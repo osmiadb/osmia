@@ -6,10 +6,14 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
+	"time"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/workload"
 )
 
 // recorder records the history of a run. Its methods are safe for
@@ -41,6 +45,40 @@ type recorder struct {
 	// spaceWindows couples each life-scoped DiskSpaceWindow with its matching
 	// VFS recording boundaries so marks and boundaries stay paired atomically.
 	spaceWindows []recordedSpaceWindow
+	// eventCountLen mirrors len(events) for lock-free reads inside clock hooks
+	// that may execute while mu is already held by the caller.
+	eventCountLen atomic.Int64
+	// currentLife and lifeStartMono tag each recorded event with its life and
+	// elapsed harness monotonic time.
+	currentLife   atomic.Int64
+	lifeStartMono atomic.Pointer[clock.Mono]
+	hasLifeStart  atomic.Bool
+	eventTimings  []workload.EventTiming
+}
+
+func (r *recorder) startLife(life int, monoStart clock.Mono) {
+	r.currentLife.Store(int64(life))
+	start := monoStart
+	r.lifeStartMono.Store(&start)
+	r.hasLifeStart.Store(true)
+}
+
+func (r *recorder) eventCountAtomic() int {
+	return int(r.eventCountLen.Load())
+}
+
+func (r *recorder) lifeElapsedMono() time.Duration {
+	if !r.hasLifeStart.Load() {
+		return 0
+	}
+	start := *r.lifeStartMono.Load()
+	return max(0, clock.Monotonic().Sub(start))
+}
+
+func (r *recorder) timings() []workload.EventTiming {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]workload.EventTiming(nil), r.eventTimings...)
 }
 
 type recordedSpaceWindow struct {
@@ -61,6 +99,12 @@ type diskSpaceBoundary struct {
 func (r *recorder) add(ev history.Event) func() {
 	ev.Index = len(r.events)
 	r.events = append(r.events, ev)
+	r.eventCountLen.Store(int64(len(r.events)))
+	r.eventTimings = append(r.eventTimings, workload.EventTiming{
+		Life: int(r.currentLife.Load()),
+		Mono: r.lifeElapsedMono(),
+		Wall: clock.Real{}.WallNow().Time(),
+	})
 	if r.mark != nil {
 		r.marks = append(r.marks, r.mark())
 	}

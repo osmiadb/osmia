@@ -679,6 +679,34 @@ func (b *BoundTTL) Deadlines(src Tables, row []Value) (rowDL opt.Val[time.Time],
 	return rowDL, colDLs, nil
 }
 
+// ColumnDeadlines evaluates every non-NULL column TTL deadline on row keyed by
+// column ID without comparing against a leader time.
+func (b *BoundTTL) ColumnDeadlines(src Tables, row []Value) (map[catalog.ColumnID]time.Time, error) {
+	if src == nil {
+		return nil, errors.New("BoundTTL.ColumnDeadlines: snapshot state is nil")
+	}
+	if len(row) != len(b.table.Columns) {
+		return nil, fmt.Errorf("BoundTTL.ColumnDeadlines: row has %d values, table %d has %d columns", len(row), b.table.ID, len(b.table.Columns))
+	}
+	tn, _ := b.cat.Layout().RowTenant(b.table, row)
+	qr := newQueryRun(b.b, src, tn, evaluator{b: b.b, ids: AnyVolatile{}})
+	ev := qr.evaluator((*frame)(nil).one(b.table, row))
+	out := make(map[catalog.ColumnID]time.Time, len(b.colTTLs))
+	for _, ct := range b.colTTLs {
+		dlOpt, _, fails, mf, derr := evalTTLDeadline(ev, ct.expr, time.Time{})
+		if derr != nil {
+			return nil, fmt.Errorf("evaluate column %q TTL on table %d: %w", ct.col.Name, b.table.ID, derr)
+		}
+		if fails == 0 && (mf&FailReference == 0) {
+			if dl, has := dlOpt.Get(); has {
+				sec, nsec := dl.Unix()
+				out[ct.col.ID] = time.Unix(sec, int64(nsec)).UTC()
+			}
+		}
+	}
+	return out, nil
+}
+
 func evalTTLDeadline(ev evaluator, expr syntax.Expr, leaderTime time.Time) (dl opt.Val[timeval.Timestamp], expired bool, fails, mayFail Failures, err error) {
 	o, err := ev.eval(expr, types.Of(types.Timestamp))
 	if err != nil {

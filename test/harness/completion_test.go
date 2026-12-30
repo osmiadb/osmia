@@ -194,6 +194,7 @@ func completionOutcomeProblems(size harness.Size, rep *harness.FaultReport) []st
 		names []string
 		label string
 	}{
+		{check.SceneNames, "the base history scenes"},
 		{check.TxSceneNames, "the load of batches and interactive transactions on a server"},
 		{check.RuleSceneNames, "the load of the rules of the tables"},
 		{check.EngineSceneNames, "the storage engine"},

@@ -83,7 +83,7 @@ func TestCheckM33ServerRunRunsCompletedCheckAndStripsChildScenes(t *testing.T) {
 			enc(3, logentry.TableDelete{Key: actKey}),
 		},
 	}
-	vs, _, err := checkM33ServerRun(nil, map[ids.ShardID]history.Model{}, commitsMissing, nil, nil, nil, nil, sqlmodel.DefaultTenantLayout())
+	vs, _, err := checkM33ServerRun(nil, map[ids.ShardID]history.Model{}, commitsMissing, nil, nil, nil, nil, sqlmodel.DefaultTenantLayout(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +119,7 @@ func TestCheckM33ServerRunRunsCompletedCheckAndStripsChildScenes(t *testing.T) {
 			),
 		},
 	}
-	_, scenes, err := checkM33ServerRun(nil, map[ids.ShardID]history.Model{}, commitsValid, nil, nil, nil, nil, sqlmodel.DefaultTenantLayout())
+	_, scenes, err := checkM33ServerRun(nil, map[ids.ShardID]history.Model{}, commitsValid, nil, nil, nil, nil, sqlmodel.DefaultTenantLayout(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,7 +171,7 @@ func TestCheckM33ServerRunRunsStatsCheck(t *testing.T) {
 	commitOpID := map[checkcore.CommitRef]int{
 		{Shard: shardmap.GlobalID, LSN: 1}: ops[0].ID,
 	}
-	vs, _, err := checkM33ServerRun(ops, map[ids.ShardID]history.Model{}, map[ids.ShardID][]history.Commit{}, commitOpIdx, commitOpID, nil, nil, sqlmodel.DefaultTenantLayout())
+	vs, _, err := checkM33ServerRun(ops, map[ids.ShardID]history.Model{}, map[ids.ShardID][]history.Commit{}, commitOpIdx, commitOpID, nil, nil, sqlmodel.DefaultTenantLayout(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,7 +222,7 @@ func TestCheckM33ServerRunRunsStatsCheck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cleanVs, cleanScenes, err := checkM33ServerRun(realKillOps, map[ids.ShardID]history.Model{}, map[ids.ShardID][]history.Commit{}, nil, nil, nil, nil, sqlmodel.DefaultTenantLayout())
+	cleanVs, cleanScenes, err := checkM33ServerRun(realKillOps, map[ids.ShardID]history.Model{}, map[ids.ShardID][]history.Commit{}, nil, nil, nil, nil, sqlmodel.DefaultTenantLayout(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,7 +240,7 @@ func TestCheckM33ServerRunRunsStatsCheck(t *testing.T) {
 		map[ids.ShardID][]history.Commit{},
 		map[checkcore.CommitRef]int{{Shard: shardmap.GlobalID, LSN: 1}: 0},
 		map[checkcore.CommitRef]int{{Shard: shardmap.GlobalID, LSN: 1}: realKillOps[0].ID},
-		nil, nil, sqlmodel.DefaultTenantLayout(),
+		nil, nil, sqlmodel.DefaultTenantLayout(), nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -318,7 +318,7 @@ func TestCheckM33ServerRunWiresReadsAndPurgedTenants(t *testing.T) {
 		return ops
 	}
 	purgeRef := checkcore.CommitRef{Shard: sid, LSN: 2}
-	validVs, validScenes, err := checkM33ServerRun(mkOps(nil, nil), map[ids.ShardID]history.Model{}, commits, map[checkcore.CommitRef]int{purgeRef: 0}, map[checkcore.CommitRef]int{purgeRef: 0}, nil, nil, layout)
+	validVs, validScenes, err := checkM33ServerRun(mkOps(nil, nil), map[ids.ShardID]history.Model{}, commits, map[checkcore.CommitRef]int{purgeRef: 0}, map[checkcore.CommitRef]int{purgeRef: 0}, nil, nil, layout, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -340,7 +340,7 @@ func TestCheckM33ServerRunWiresReadsAndPurgedTenants(t *testing.T) {
 		map[ids.ShardID]history.Model{}, commits,
 		map[checkcore.CommitRef]int{purgeRef: 0},
 		map[checkcore.CommitRef]int{purgeRef: 0},
-		nil, nil, layout,
+		nil, nil, layout, nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -358,7 +358,7 @@ func TestCheckM33ServerRunWiresReadsAndPurgedTenants(t *testing.T) {
 
 	// The purge of commits leaves the completed event record in the layer.
 	liveLayers := map[ids.ShardID]history.Model{sid: {Tables: map[string]string{string(recKey): string(recVal)}}}
-	liveVs, _, err := checkM33ServerRun(mkOps(nil, nil), liveLayers, commits, map[checkcore.CommitRef]int{purgeRef: 0}, map[checkcore.CommitRef]int{purgeRef: 0}, nil, nil, layout)
+	liveVs, _, err := checkM33ServerRun(mkOps(nil, nil), liveLayers, commits, map[checkcore.CommitRef]int{purgeRef: 0}, map[checkcore.CommitRef]int{purgeRef: 0}, nil, nil, layout, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -520,7 +520,7 @@ func TestBuildPostPurgeActivity(t *testing.T) {
 			t.Fatal(oerr)
 		}
 		idx := map[checkcore.CommitRef]int{{Shard: sid, LSN: 5}: tc.purgeOp}
-		vs, _, cerr := checkM33ServerRun(ops, nil, commits, idx, idx, nil, nil, layout)
+		vs, _, cerr := checkM33ServerRun(ops, nil, commits, idx, idx, nil, nil, layout, nil)
 		if cerr != nil {
 			t.Fatal(cerr)
 		}
@@ -574,7 +574,7 @@ func TestCheckM33ServerRunPostDrainProbe(t *testing.T) {
 			Outcome:  history.OK,
 			Response: opt.Some(history.Response{Results: []history.StepResult{{Columns: probeCols, Rows: [][]history.Value{selfRow}}}}),
 		})
-		vs, _, err := checkM33ServerRun(ops, map[ids.ShardID]history.Model{}, map[ids.ShardID][]history.Commit{}, nil, nil, nil, []drainedProbeRef{{opID: 0, selfTag: postDrainProbeTag}}, sqlmodel.DefaultTenantLayout())
+		vs, _, err := checkM33ServerRun(ops, map[ids.ShardID]history.Model{}, map[ids.ShardID][]history.Commit{}, nil, nil, nil, []drainedProbeRef{{opID: 0, selfTag: postDrainProbeTag}}, sqlmodel.DefaultTenantLayout(), nil)
 		if err != nil || len(vs) != 0 {
 			t.Fatalf("self-row-only probe got vs=%+v err=%v, want none", vs, err)
 		}
@@ -585,7 +585,7 @@ func TestCheckM33ServerRunPostDrainProbe(t *testing.T) {
 			Outcome:  history.OK,
 			Response: opt.Some(history.Response{Results: []history.StepResult{{Columns: probeCols, Rows: [][]history.Value{selfRow, leakRow}}}}),
 		})
-		vs, _, err := checkM33ServerRun(ops, map[ids.ShardID]history.Model{}, map[ids.ShardID][]history.Commit{}, nil, nil, nil, []drainedProbeRef{{opID: 0, selfTag: postDrainProbeTag}}, sqlmodel.DefaultTenantLayout())
+		vs, _, err := checkM33ServerRun(ops, map[ids.ShardID]history.Model{}, map[ids.ShardID][]history.Commit{}, nil, nil, nil, []drainedProbeRef{{opID: 0, selfTag: postDrainProbeTag}}, sqlmodel.DefaultTenantLayout(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -602,7 +602,7 @@ func TestCheckM33ServerRunPostDrainProbe(t *testing.T) {
 			Reason:  opt.Some("UNAVAILABLE"),
 			Error:   opt.Some("probe failed"),
 		})
-		vs, _, err := checkM33ServerRun(ops, map[ids.ShardID]history.Model{}, map[ids.ShardID][]history.Commit{}, nil, nil, nil, []drainedProbeRef{{opID: 0, selfTag: postDrainProbeTag}}, sqlmodel.DefaultTenantLayout())
+		vs, _, err := checkM33ServerRun(ops, map[ids.ShardID]history.Model{}, map[ids.ShardID][]history.Commit{}, nil, nil, nil, []drainedProbeRef{{opID: 0, selfTag: postDrainProbeTag}}, sqlmodel.DefaultTenantLayout(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -612,7 +612,7 @@ func TestCheckM33ServerRunPostDrainProbe(t *testing.T) {
 	})
 
 	t.Run("missing_probe_op_fails_op3", func(t *testing.T) {
-		vs, _, err := checkM33ServerRun(nil, map[ids.ShardID]history.Model{}, map[ids.ShardID][]history.Commit{}, nil, nil, nil, []drainedProbeRef{{opID: 99, selfTag: postDrainProbeTag}}, sqlmodel.DefaultTenantLayout())
+		vs, _, err := checkM33ServerRun(nil, map[ids.ShardID]history.Model{}, map[ids.ShardID][]history.Commit{}, nil, nil, nil, []drainedProbeRef{{opID: 99, selfTag: postDrainProbeTag}}, sqlmodel.DefaultTenantLayout(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}

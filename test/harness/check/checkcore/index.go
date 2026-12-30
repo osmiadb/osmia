@@ -246,6 +246,7 @@ type HistoryIndex struct {
 	AuthObs                map[int]AuthObservation
 	WallClockMovedFromLife opt.Val[int]
 	WallClockBackLives     map[int]bool
+	ClockPatternLives      map[int]bool
 }
 
 // OnShard reports whether lsn belongs to shard (or all commits in single-shard

@@ -75,6 +75,7 @@ func (c *TxChecker) historyIndex() *checkcore.HistoryIndex {
 	h.TenantLayout = c.layout
 	h.WallClockMovedFromLife = c.wallClockMovedFromLife
 	h.WallClockBackLives = c.wallClockBackLives
+	h.ClockPatternLives = c.clockPatternLives
 	return h
 }
 

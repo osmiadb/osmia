@@ -137,14 +137,15 @@ func TestStopCheckReportsAServerThatDoesNotStopAfterAFailedSync(t *testing.T) {
 // entries do not go back (TX-7), and the checks pass.
 func TestClockJumpsOfAServer(t *testing.T) {
 	const seed = 11
-	plan := serverClockPlan(seed, workload.NewTxLoad(seed, sqlmodel.DefaultTenantLayout()))
-	if !slices.ContainsFunc(plan, func(j workload.ClockJump) bool { return j.By > 0 && j.By <= vfs.StallLimit/2 }) || !slices.ContainsFunc(plan, func(j workload.ClockJump) bool { return j.By <= -time.Second }) {
-		t.Fatalf("the plan %+v has no jump forward within half the limit of a stall, or no jump back by a second", plan)
+	steps, _ := serverClockPattern(seed, workload.NewTxLoad(seed, sqlmodel.DefaultTenantLayout()), int(Seed(seed).Rand(StreamFaults).IntN(clockPatternCount)))
+	hasForward := slices.ContainsFunc(steps, func(st workload.ClockStep) bool {
+		w, ok := st.Kind.(workload.StepWall)
+		return ok && w.By > 0
+	})
+	if !hasForward {
+		t.Fatalf("the plan %+v has no forward wall step", steps)
 	}
-	res := runServerFaultLives(t, serverRun{seed: seed, lives: []serverLife{{load: true, small: true, clock: plan}, {small: true}}})
-	if res.Scenes[check.SceneClockBack] == 0 {
-		t.Errorf("the run counted no scene %s", check.SceneClockBack)
-	}
+	res := runServerFaultLives(t, serverRun{seed: seed, lives: []serverLife{{load: true, small: true, clockSteps: steps, clockPattern: true}, {small: true, clockPattern: true}}})
 	wantServerRecovered(t, res)
 }
 

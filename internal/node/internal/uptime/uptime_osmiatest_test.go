@@ -9,6 +9,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/node/internal/uptime"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
@@ -45,6 +46,44 @@ func TestUptimeIgnoresOSClockSetAndTracksAdvance(t *testing.T) {
 		}
 		if wrote, err := tr.SaveIfDue(); err != nil || !wrote {
 			t.Fatalf("SaveIfDue after os_clock advance 30m = (%v, %v), want (true, nil)", wrote, err)
+		}
+	})
+}
+
+func TestDeletionIgnoresDDefect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fsys := vfs.NewMem()
+		if err := fsys.Mkdir("data"); err != nil {
+			t.Fatal(err)
+		}
+		tr, err := uptime.Open(fsys, "data", clock.Real{}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		base := clock.Real{}.WallNow().Time()
+		future := base.Add(48 * time.Hour)
+		restoreSet := testport.SetOSClock(future)
+		defer restoreSet()
+
+		wantW := future.UTC().Round(0)
+		wantD := base.UTC().Round(0)
+		dl := ids.EpochMicrosOf(wantW)
+
+		testport.SetDefect(testport.DeletionIgnoresD, false)
+		if got := tr.DeletableUpTo().Time(); !got.Equal(wantD) {
+			t.Fatalf("DeletableUpTo with defect off = %s, want D %s", got, wantD)
+		}
+		if wait := tr.WaitFor(dl); wait <= 0 {
+			t.Fatalf("WaitFor with defect off = %s, want > 0", wait)
+		}
+
+		testport.SetDefect(testport.DeletionIgnoresD, true)
+		defer testport.SetDefect(testport.DeletionIgnoresD, false)
+		if got := tr.DeletableUpTo().Time(); !got.Equal(wantW) {
+			t.Fatalf("DeletableUpTo with defect on = %s, want W %s", got, wantW)
+		}
+		if wait := tr.WaitFor(dl); wait != 0 {
+			t.Fatalf("WaitFor with defect on = %s, want 0", wait)
 		}
 	})
 }

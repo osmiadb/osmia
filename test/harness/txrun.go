@@ -15,6 +15,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/check/clockcheck"
 	"github.com/osmiadb/osmia/test/harness/check/diskfullcheck"
 	"github.com/osmiadb/osmia/test/harness/check/jobcheck"
 	"github.com/osmiadb/osmia/test/harness/history"
@@ -225,14 +226,14 @@ func checkServerRunWithProbes(ctx context.Context, dir, dataDir string, res *Res
 	if err != nil {
 		return fmt.Errorf("read the history: %w", err)
 	}
-	tc, err = check.CheckRunTransactions(ops, res.Commits, shardOf, localOf, res.Consumes, res.SpaceWindows, layout, ends.WallClockMovedFromLife, ends.WallClockBackLives)
+	tc, err = check.CheckRunTransactions(ops, res.Commits, shardOf, localOf, res.Consumes, res.SpaceWindows, layout, ends.WallClockMovedFromLife, ends.WallClockBackLives, ends.ClockPatternLives)
 	if err != nil {
 		return fmt.Errorf("check the history: %w", err)
 	}
 	res.Violations = append(res.Violations, tc.Violations()...)
 	res.Violations = append(res.Violations, tc.CheckAnalytics()...)
 	res.Violations = append(res.Violations, check.CheckCatalogSync(mr.frames, ops)...)
-	res.Violations = append(res.Violations, check.CheckOnlineChanges(mr.frames, ops, res.SpaceWindows)...)
+	res.Violations = append(res.Violations, check.CheckOnlineChanges(mr.frames, ops, res.SpaceWindows, ends.ClockPatternLives)...)
 	rawJobFrames, err := check.ExtractJobFrames(mr.frames)
 	if err != nil {
 		return fmt.Errorf("extract job frames: %w", err)
@@ -311,15 +312,28 @@ func checkServerRunWithProbes(ctx context.Context, dir, dataDir string, res *Res
 			commitOpID[ref] = ops[opIdx].ID
 		}
 	}
-	m33Vs, m33Scenes, err := checkM33ServerRun(ops, m33Layers, commitsByShard, commitOpIdx, commitOpID, res.SpaceWindows, drainProbes, layout)
+	m33Vs, m33Scenes, err := checkM33ServerRun(ops, m33Layers, commitsByShard, commitOpIdx, commitOpID, res.SpaceWindows, drainProbes, layout, ends.Lives)
 	if err != nil {
 		return fmt.Errorf("check M33 invariants: %w", err)
 	}
 	res.Violations = append(res.Violations, m33Vs...)
 	res.Scenes.Add(m33Scenes)
-	for _, sid := range node.AllShardIDs() {
-		res.Violations = append(res.Violations, check.CheckLeaderTime(mr.byShard[sid].commits)...)
+	clockVs, err := check.CheckClock(clockcheck.Input{
+		ShardMap:       shardmap.Default(),
+		Layout:         layout,
+		CommitsByShard: commitsByShard,
+		Ops:            ops,
+		History:        res.History,
+		Consumes:       res.Consumes,
+		CommitOp:       commitOpIdx,
+		Lives:          ends.Lives,
+		Events:         ends.Events,
+		TTLDeletions:   tc.TTLDeletions(),
+	})
+	if err != nil {
+		return fmt.Errorf("check clock invariants: %w", err)
 	}
+	res.Violations = append(res.Violations, clockVs...)
 	res.Violations = append(res.Violations, check.CheckFenceTokenLeaks(ops, res.Commits, res.Layers)...)
 	res.Scenes.Add(check.CountScenes(res.History, res.Commits))
 	res.Scenes.Add(check.CountTxScenes(ops, len(res.History)))

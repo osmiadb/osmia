@@ -434,6 +434,7 @@ func TestCompletionOutcomeRejectsZeroDiskFullOrScenes(t *testing.T) {
 		}
 		addAll(
 			size.Scenes(""),
+			check.SceneNames,
 			check.TxSceneNames,
 			check.RuleSceneNames,
 			check.EngineSceneNames,
@@ -475,6 +476,13 @@ func TestCompletionOutcomeRejectsZeroDiskFullOrScenes(t *testing.T) {
 	zeroDisk.Injected[harness.FaultDiskFull] = 0
 	if probs := completionOutcomeProblems(harness.CompletionSize, zeroDisk); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), harness.FaultDiskFull) {
 		t.Errorf("zero FaultDiskFull: probs=%v", probs)
+	}
+	for _, sc := range check.SceneNames {
+		r := baseReport()
+		r.Scenes[sc] = 0
+		if probs := completionOutcomeProblems(harness.CompletionSize, r); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), sc) {
+			t.Errorf("completion outcome zero base scene %s: probs=%v", sc, probs)
+		}
 	}
 	for _, sc := range diskfullcheck.SceneNames {
 		r := baseReport()

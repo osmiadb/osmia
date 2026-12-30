@@ -254,6 +254,7 @@ type outboxDrive struct {
 	stopped   time.Time
 	p         *workload.Planner
 	s         scriptServer
+	life      int
 	client    *serverClient
 	cw        *consumerWorker
 }
@@ -296,8 +297,8 @@ func (d *outboxDrive) run(ctx context.Context, srv scriptServer) (err error) {
 // outboxes hold no event: the sender sends again the events that it did not
 // remove before a kill. It then reaches the limits of the outbox, which the
 // small thresholds of the life make small.
-func (d *outboxDrive) restart(ctx context.Context, srv scriptServer, _ int) (err error) {
-	d.s, d.now = srv, d.stopped
+func (d *outboxDrive) restart(ctx context.Context, srv scriptServer, life int) (err error) {
+	d.s, d.now, d.life = srv, d.stopped, life
 	if d.client, err = newServerClient(srv.addr, history.EntryGRPC, srv.auth); err != nil {
 		return err
 	}
@@ -311,7 +312,7 @@ func (d *outboxDrive) restart(ctx context.Context, srv scriptServer, _ int) (err
 // send sends op as the worker of the drive, and returns its outcome and its
 // answer.
 func (d *outboxDrive) send(ctx context.Context, op workload.TxOp) (history.Outcome, *history.Response, error) {
-	o, _, res, err := d.client.sendOp(ctx, 0, d.s.worker, op, "", d.s.rec)
+	o, _, res, err := d.client.sendOp(ctx, d.life, d.s.worker, op, "", d.s.rec)
 	return o, res, err
 }
 
@@ -366,7 +367,7 @@ func (d *outboxDrive) batch(tn string, steps ...history.Step) workload.TxOp {
 // control sends the statement sql of the outbox with Control, and records
 // it, with the action action.
 func (d *outboxDrive) control(ctx context.Context, action, sql string) (*history.ControlRecord, error) {
-	return sendControlSQL(ctx, d.client.db, d.s.rec, d.s.worker, 0, action, workload.KindOutbox, "", sql)
+	return sendControlSQL(ctx, d.client.db, d.s.rec, d.s.worker, d.life, action, workload.KindOutbox, "", sql)
 }
 
 // pause sends PAUSE OUTBOX or RESUME OUTBOX twice: the second finds the
@@ -785,7 +786,7 @@ func (d *outboxDrive) fill(ctx context.Context, tn, dst string) (int, string, er
 			SQL:    "EMIT ASYNC INTO " + workload.KeepStream + " (g, type, payload) VALUES (" + workload.Mark(0) + ", 'ob.job', " + workload.Mark(1) + ")",
 			Params: []history.Value{history.StringValue(dst), history.BytesValue(payload)},
 		}
-		end, _, err := d.client.sendOpEnd(ctx, 0, d.s.worker, d.batch(tn, st), "", d.s.rec)
+		end, _, err := d.client.sendOpEnd(ctx, d.life, d.s.worker, d.batch(tn, st), "", d.s.rec)
 		if err != nil {
 			return 0, "", err
 		}

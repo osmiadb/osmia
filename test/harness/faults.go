@@ -7,7 +7,6 @@ import (
 	"math/rand/v2"
 	"runtime"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,11 +15,15 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/check/authcheck"
+	"github.com/osmiadb/osmia/test/harness/check/clockcheck"
+	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
@@ -139,14 +142,24 @@ func serverFaultRunWithTTL(plan func(s Seed) []serverLife) func(context.Context,
 	}
 }
 
-// clockRun runs the jumps of the clock under the leader clock of a run of
-// the load in the process, on the Journal in memory.
+// clockRun runs one of the four clock fault patterns under the leader clock of
+// a run of the load in the process, on the Journal in memory, and checks the
+// committed entries with clockcheck.
 func clockRun(ctx context.Context, root string, s Seed, _ []string) (*Result, int, error) {
 	faults := newClockFaults(s)
 	res, err := Run(ctx, Config{Seed: s, LogLayer: Mem, Root: root, Faults: faults})
 	if err != nil {
 		return nil, 0, err
 	}
+	lc := faults.lifeClock(len(res.History))
+	vs, err := check.CheckClock(clockcheck.Input{
+		CommitsByShard: map[ids.ShardID][]history.Commit{shardmap.GlobalID: res.Commits},
+		Lives:          []workload.LifeClock{lc},
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	res.Violations = append(res.Violations, vs...)
 	return res, min(1, faults.jumped()), nil
 }
 
@@ -908,27 +921,46 @@ func (l load) operations() int {
 	return n
 }
 
-// clockPlan returns the jumps of the clock of a run of the load plan with
-// the seed s: 2 to 6 jumps, at least one forward and one back. A jump back
-// is at least one second, so that the reading after it is before the
-// reading before it.
+// clockPlan returns the jumps of one of the four clock fault patterns for a
+// run of load plan with seed s:
+//  0. ahead by days, then back;
+//  1. back by an hour, then forward;
+//  2. a sleep: ahead by hours while M stands;
+//  3. wrong clock held through the run (ahead by days or back by an hour).
 func clockPlan(s Seed, plan load) []workload.ClockJump {
+	return clockPlanFor(s, plan, int(s.Rand(StreamFaults).IntN(4)))
+}
+
+func clockPlanFor(s Seed, plan load, pattern int) []workload.ClockJump {
 	r := s.Rand(StreamFaults)
-	n := 2 + r.IntN(5)
-	readings := max(2, plan.operations())
-	jumps := make([]workload.ClockJump, n)
-	back := r.IntN(2)
-	for i := range jumps {
-		jumps[i].At = 1 + r.IntN(readings-1)
-		forward := i != back && (i < 2 || r.IntN(2) == 0)
-		if forward {
-			jumps[i].By = time.Duration(1 + r.Int64N(int64(2*time.Hour)))
-		} else {
-			jumps[i].By = -(time.Second + time.Duration(r.Int64N(int64(48*time.Hour))))
+	readings := max(3, plan.operations())
+	half := max(1, readings/2)
+	switch pattern {
+	case 0:
+		days := time.Duration(2+r.IntN(6)) * 24 * time.Hour
+		at0 := 1 + r.IntN(half)
+		at1 := min(readings-1, at0+1+r.IntN(half))
+		return []workload.ClockJump{
+			{At: at0, By: days},
+			{At: at1, By: -days},
 		}
+	case 1:
+		at0 := 1 + r.IntN(half)
+		at1 := min(readings-1, at0+1+r.IntN(half))
+		return []workload.ClockJump{
+			{At: at0, By: -time.Hour},
+			{At: at1, By: time.Hour},
+		}
+	case 2:
+		hours := time.Duration(2+r.IntN(22)) * time.Hour
+		return []workload.ClockJump{{At: 1 + r.IntN(readings-1), By: hours}}
+	default:
+		offset := time.Duration(2+r.IntN(6)) * 24 * time.Hour
+		if r.IntN(2) == 0 {
+			offset = -time.Hour
+		}
+		return []workload.ClockJump{{At: 1 + r.IntN(readings-1), By: offset}}
 	}
-	sort.SliceStable(jumps, func(i, j int) bool { return jumps[i].At < jumps[j].At })
-	return jumps
 }
 
 // jumpClock is the clock of the operating system, as the server sees it, when
@@ -943,6 +975,12 @@ type jumpClock struct {
 	reads  int
 	offset time.Duration
 	last   time.Time
+	// wallStart, wallEnd, monoStart, and moves record the clock timeline for
+	// clockcheck.
+	wallStart time.Time
+	wallEnd   time.Time
+	monoStart clock.Mono
+	moves     []workload.ClockMove
 	// jumped is the number of jumps that the clock made, and back is the
 	// number of readings that are before the reading before them.
 	jumped int
@@ -954,12 +992,28 @@ var _ clock.Clock = (*jumpClock)(nil)
 func (c *jumpClock) WallNow() clock.Wall {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	nowBase := c.base.WallNow()
+	nowMono := max(0, c.base.MonoNow().Sub(c.monoStart))
+	if c.wallStart.IsZero() || nowBase.Time().Before(c.wallStart) {
+		c.wallStart = nowBase.Time()
+	}
+	if nowBase.Time().After(c.wallEnd) {
+		c.wallEnd = nowBase.Time()
+	}
 	for len(c.jumps) > 0 && c.jumps[0].At <= c.reads {
-		c.offset += c.jumps[0].By
+		by := c.jumps[0].By
+		c.offset += by
+		c.moves = append(c.moves, workload.ClockMove{
+			Kind:         workload.ClockShift{By: by},
+			BeforeEvents: 0,
+			AfterEvents:  0,
+			BeforeMono:   nowMono,
+			AfterMono:    nowMono,
+		})
 		c.jumps = c.jumps[1:]
 		c.jumped++
 	}
-	t := c.base.WallNow().Add(c.offset)
+	t := nowBase.Add(c.offset)
 	if c.reads > 0 && t.Before(clock.WallOf(c.last)) {
 		c.back++
 	}
@@ -983,8 +1037,40 @@ func newClockFaults(s Seed) *clockFaults {
 }
 
 func (f *clockFaults) Clock(c clock.Clock) clock.Clock {
-	f.clock = &jumpClock{base: c, jumps: append([]workload.ClockJump(nil), f.jumps...)}
+	now := c.WallNow().Time()
+	f.clock = &jumpClock{
+		base:      c,
+		jumps:     append([]workload.ClockJump(nil), f.jumps...),
+		wallStart: now,
+		wallEnd:   now,
+		monoStart: c.MonoNow(),
+	}
 	return f.clock
+}
+
+func (f *clockFaults) lifeClock(eventCount int) workload.LifeClock {
+	if f.clock == nil {
+		return workload.LifeClock{ClockPattern: true}
+	}
+	f.clock.mu.Lock()
+	defer f.clock.mu.Unlock()
+	now := f.clock.base.WallNow().Time()
+	end := f.clock.wallEnd
+	if now.After(end) {
+		end = now
+	}
+	moves := slices.Clone(f.clock.moves)
+	for i := range moves {
+		moves[i].AfterEvents = max(1, eventCount)
+	}
+	return workload.LifeClock{
+		Life:         0,
+		WallStart:    f.clock.wallStart,
+		WallEnd:      end,
+		MonoElapsed:  max(0, f.clock.base.MonoNow().Sub(f.clock.monoStart)),
+		ClockPattern: true,
+		Moves:        moves,
+	}
 }
 
 // jumped returns the number of jumps that the clock of the run made.

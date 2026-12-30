@@ -532,6 +532,10 @@ var notRun = map[string]bool{
 	// disk_write_stop_bytes; diskfullcheck validates outcomes against
 	// life-scoped DiskSpaceWindow marks.
 	reasons.DiskFull.Reason(): true,
+	// SNAPSHOT_EXPIRED aborts a request whose snapshot stayed open past the
+	// 5-minute monotonic limit (for example across a clock advance); clockcheck
+	// checks that no committed transaction exceeds that limit.
+	reasons.SnapshotExpired.Reason(): true,
 	// The errors of the expressions, whose reasons checkErrors checks.
 	reasons.ValueOutOfRange.Reason(): true,
 	reasons.DivisionByZero.Reason():  true,

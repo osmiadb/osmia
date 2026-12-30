@@ -500,7 +500,7 @@ var overflowCases = []struct {
 }
 
 // retryAt returns the end of the one backoff of the summary.
-func (o *overflowEnv) retryAt(t *testing.T) time.Time {
+func (o *overflowEnv) retryAt(t *testing.T) time.Duration {
 	t.Helper()
 	at := o.n.outbox.ShardSummary(o.sh.id).Backoffs
 	if len(at) != 1 {
@@ -540,10 +540,10 @@ func TestTheBackoffsOfTheSummaryEndOnceAndNeverStall(t *testing.T) {
 				delete(o.st.stall, o.x.Dst)
 				at := o.retryAt(t)
 				o.passBeyondX(t)
-				if tries := o.st.takeTries(); tries[o.x] != 0 || !o.v.Now().Before(at) {
+				if tries := o.st.takeTries(); tries[o.x] != 0 || o.ex.Elapsed() >= at {
 					t.Fatal("the pass tried the group x, or its backoff ended before the pass; the test needs a pass that does not")
 				}
-				if _, err := o.v.Advance(at.Sub(o.v.Now()) + outbox.RetryMin); err != nil {
+				if _, err := o.v.Advance(at - o.ex.Elapsed() + outbox.RetryMin); err != nil {
 					t.Fatal(err)
 				}
 				backgroundtest.RunFor(t, o.ex, o.v, outbox.RetryMax)
@@ -583,11 +583,11 @@ func TestAPassThatForgetsTheSummaryTriesTheGroupsThatItHeldBack(t *testing.T) {
 				o.ex.RunUntilQuiet()
 				sum := o.n.outbox.ShardSummary(sh.id)
 				kept, used := sum.Groups, sum.OverflowUsed
-				if kept != testOutboxActiveMax-1 || used || !o.v.Now().Before(at) {
-					t.Fatalf("after the drop the shard keeps the state of %d groups and a summary %v at %v, want %d groups and no summary before %v", kept, used, o.v.Now(), testOutboxActiveMax-1, at)
+				if kept != testOutboxActiveMax-1 || used || o.ex.Elapsed() >= at {
+					t.Fatalf("after the drop the shard keeps the state of %d groups and a summary %v at %v, want %d groups and no summary before %v", kept, used, o.ex.Elapsed(), testOutboxActiveMax-1, at)
 				}
 
-				if _, err := o.v.Advance(at.Sub(o.v.Now()) + outbox.RetryMin); err != nil {
+				if _, err := o.v.Advance(at - o.ex.Elapsed() + outbox.RetryMin); err != nil {
 					t.Fatal(err)
 				}
 				backgroundtest.RunFor(t, o.ex, o.v, outbox.RetryMax)

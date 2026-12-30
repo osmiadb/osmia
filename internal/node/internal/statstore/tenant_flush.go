@@ -25,7 +25,7 @@ func (s *tenantShardState) flushStep(ctx context.Context) (background.Next, erro
 		discardOld: func(t *tenantLeaderTerm, curPeriod ids.StatsPeriodStart) {
 			t.discardFinishedLocked(curPeriod)
 		},
-		trySwapAndTake: func(t *tenantLeaderTerm, now time.Time, doSwap bool) (opt.Val[flushID], bool, error) {
+		trySwapAndTake: func(t *tenantLeaderTerm, now time.Duration, doSwap bool) (opt.Val[flushID], bool, error) {
 			if _, idle := t.chunk.(tenantChunkIdle); !idle {
 				return opt.None[flushID](), false, nil
 			}
@@ -46,7 +46,7 @@ func (s *tenantShardState) flushStep(ctx context.Context) (background.Next, erro
 					})
 					t.swapped = items
 				}
-				t.nextFlush = now.Add(FlushInterval)
+				t.nextFlush = now + FlushInterval
 				t.prunePurgedLocked(now)
 			}
 			if len(t.swapped) == 0 {

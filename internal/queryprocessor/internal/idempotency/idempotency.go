@@ -445,13 +445,12 @@ type RemovalShard struct {
 	Applied       func(ctx context.Context, ticket logentry.Ticket) error
 }
 
-// RemovalDeps supplies the shard list, wall clock, and wakeup callback for a
-// Removal background task.
+// RemovalDeps supplies the shard list and wakeup callback for a Removal
+// background task.
 //
 //exhaustruct:enforce
 type RemovalDeps struct {
 	Shards func() []RemovalShard
-	Now    func() time.Time
 	Wake   func()
 }
 
@@ -539,7 +538,7 @@ func (r *Removal) after() background.Next {
 		}
 		r.held.Store(false)
 	}
-	return background.Next{At: r.deps.Now().Add(removalInterval)}
+	return background.Next{After: removalInterval}
 }
 
 func (r *Removal) goOn() {

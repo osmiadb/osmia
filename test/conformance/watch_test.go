@@ -308,7 +308,7 @@ func TestWatchAuthRevokeFenceAndDropAndSigtermDrain(t *testing.T) {
 			var (
 				mu         sync.Mutex
 				sigOut     outcome
-				streamDone time.Time
+				streamDone clock.Mono
 			)
 			w := testworkers.Start(1, func(int) error {
 				_, o := awaitWatchEnd(t, stSig)

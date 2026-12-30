@@ -30,7 +30,7 @@ import (
 )
 
 type wallShiftClock struct {
-	base   *clock.Virtual
+	base   clock.Clock
 	mu     sync.Mutex
 	offset time.Duration
 }

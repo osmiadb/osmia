@@ -205,7 +205,7 @@ func New(cfg Config) *Coordinator {
 	shards := make(map[ids.ShardID]*shardState, len(cfg.Shards))
 	for i, sc := range cfg.Shards {
 		order[i] = sc.ID
-		shards[sc.ID] = newShardState(sc, cfg.Clock, cfg.DeletableUpTo, diskState)
+		shards[sc.ID] = newShardState(sc, cfg.Clock, cfg.Executor, cfg.DeletableUpTo, diskState)
 	}
 	return &Coordinator{
 		clk:           cfg.Clock,

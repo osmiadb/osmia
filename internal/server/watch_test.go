@@ -172,7 +172,7 @@ func TestWatchEndWatchesReturnsLeaderUnavailableImmediately(t *testing.T) {
 			Clock:  clk,
 			Halt:   h,
 		}
-		cs := conns.New(clk.Now)
+		cs := conns.New(clk.MonoNow)
 		gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{
 			Config: deps.Config,
 			Logger: deps.Logger,
@@ -252,7 +252,7 @@ func runWithAttachedWatchStream(t *testing.T, clk *clock.Virtual, h *halt.Halter
 		Clock:  clk,
 		Halt:   h,
 	}
-	cs := conns.New(clk.Now)
+	cs := conns.New(clk.MonoNow)
 	svc := newDatabaseService(deps, reg, nil, cs, nil, session.New(clk))
 	mux := http.NewServeMux()
 	mux.HandleFunc("/test", func(_ http.ResponseWriter, r *http.Request) {
@@ -475,7 +475,7 @@ func TestSendWatchFrameTimeoutAndHaltAndEvictPrecedence(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			cs := conns.New(clk.Now)
+			cs := conns.New(clk.MonoNow)
 			svc := newDatabaseService(deps, reg, nil, cs, nil, session.New(clk))
 			flushErr := errors.New("client disconnected")
 			evictCause := dberr.New(reasons.PermissionDenied, "revoked")
@@ -590,7 +590,7 @@ func runWatchFlushErrCase(
 	if err != nil {
 		t.Fatal(err)
 	}
-	cs := conns.New(clk.Now)
+	cs := conns.New(clk.MonoNow)
 	svc := newDatabaseService(deps, reg, nil, cs, nil, session.New(clk))
 	interceptor := errorsInterceptor(deps)
 	spec := connect.Spec{

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
@@ -782,66 +783,68 @@ func TestUnchangedUpdateDoesNotMarkSealedPart(t *testing.T) {
 // space is below SizeBytes + FrameOverheadBytes, colbuild holds the rewrite
 // and retries after storagefixed.RoomRetryInterval.
 func TestColbuildHoldsRewriteAndRetriesOnLowRoom(t *testing.T) {
-	c := openColNode(t)
-	c.vc.Freeze()
-	tns, shards := c.tenants(2, true)
-	sh := shards[0]
-	c.insert(tns[0], 0, 40)
-	c.insert(tns[1], 100, 140)
-	c.run()
-	ps := parts(sh)
-	if len(ps) != 1 {
-		t.Fatalf("expected 1 sealed part, got %d", len(ps))
-	}
-	origHash := ps[0].Hash
-	need := ps[0].Meta.GetSizeBytes() + uint64(columnar.FrameOverheadBytes)
+	synctest.Test(t, func(t *testing.T) {
+		c := openColNode(t)
+		c.vc.Freeze()
+		tns, shards := c.tenants(2, true)
+		sh := shards[0]
+		c.insert(tns[0], 0, 40)
+		c.insert(tns[1], 100, 140)
+		c.run()
+		ps := parts(sh)
+		if len(ps) != 1 {
+			t.Fatalf("expected 1 sealed part, got %d", len(ps))
+		}
+		origHash := ps[0].Hash
+		need := ps[0].Meta.GetSizeBytes() + uint64(columnar.FrameOverheadBytes)
 
-	c.n.o.Executor.Pause(background.Maintenance)
-	c.exec(tns[0], "PURGE TENANT")
-	c.n.checkpointNow(c.t)
-	stop := uint64(c.n.diskMon.StopBytes())
-	c.disk.avail.Store(need - 1)
-	if err := c.n.RefreshDiskSpace(); err != nil {
-		t.Fatal(err)
-	}
-	c.n.o.Executor.Resume(background.Maintenance)
+		c.n.o.Executor.Pause(background.Maintenance)
+		c.exec(tns[0], "PURGE TENANT")
+		c.n.checkpointNow(c.t)
+		stop := uint64(c.n.diskMon.StopBytes())
+		c.disk.avail.Store(need - 1)
+		if err := c.n.RefreshDiskSpace(); err != nil {
+			t.Fatal(err)
+		}
+		c.n.o.Executor.Resume(background.Maintenance)
 
-	if _, err := c.vc.Advance(colbuild.PassInterval); err != nil {
-		t.Fatal(err)
-	}
-	c.n.columnar.Wake()
-	counts := c.n.o.Executor.RunUntilQuiet()
-	if counts["columnar steps"] == 0 {
-		t.Fatal("columnar steps did not run")
-	}
-	if cur := parts(sh); len(cur) != 1 || cur[0].Hash != origHash {
-		t.Fatalf("rewrite ran with free space %d < %d", need-1, need)
-	}
+		if _, err := c.vc.Advance(colbuild.PassInterval); err != nil {
+			t.Fatal(err)
+		}
+		c.n.columnar.Wake()
+		counts := c.n.o.Executor.RunUntilQuiet()
+		if counts["columnar steps"] == 0 {
+			t.Fatal("columnar steps did not run")
+		}
+		if cur := parts(sh); len(cur) != 1 || cur[0].Hash != origHash {
+			t.Fatalf("rewrite ran with free space %d < %d", need-1, need)
+		}
 
-	// Just before RoomRetryInterval, colbuild stays asleep.
-	if _, err := c.vc.Advance(storagefixed.RoomRetryInterval - time.Millisecond); err != nil {
-		t.Fatal(err)
-	}
-	counts = c.n.o.Executor.RunUntilQuiet()
-	if counts["columnar steps"] != 0 {
-		t.Fatalf("columnar steps ran before RoomRetryInterval: %v", counts)
-	}
+		// Just before RoomRetryInterval, colbuild stays asleep.
+		if _, err := c.vc.Advance(storagefixed.RoomRetryInterval - time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+		counts = c.n.o.Executor.RunUntilQuiet()
+		if counts["columnar steps"] != 0 {
+			t.Fatalf("columnar steps ran before RoomRetryInterval: %v", counts)
+		}
 
-	// Provide room (still DISK_FULL) and reach RoomRetryInterval: rewrite now succeeds.
-	c.disk.avail.Store(max(need, stop/2))
-	if err := c.n.RefreshDiskSpace(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := c.vc.Advance(time.Millisecond); err != nil {
-		t.Fatal(err)
-	}
-	counts = c.n.o.Executor.RunUntilQuiet()
-	if counts["columnar steps"] == 0 {
-		t.Fatal("columnar steps did not wake at RoomRetryInterval")
-	}
-	if cur := parts(sh); len(cur) != 1 || cur[0].Hash == origHash {
-		t.Fatalf("rewrite did not proceed once free space reached %d", max(need, stop/2))
-	}
+		// Provide room (still DISK_FULL) and reach RoomRetryInterval: rewrite now succeeds.
+		c.disk.avail.Store(max(need, stop/2))
+		if err := c.n.RefreshDiskSpace(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.vc.Advance(time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+		counts = c.n.o.Executor.RunUntilQuiet()
+		if counts["columnar steps"] == 0 {
+			t.Fatal("columnar steps did not wake at RoomRetryInterval")
+		}
+		if cur := parts(sh); len(cur) != 1 || cur[0].Hash == origHash {
+			t.Fatalf("rewrite did not proceed once free space reached %d", max(need, stop/2))
+		}
+	})
 }
 
 // TestInstallSnapshotStampsUptimeAndWakesColbuild proves that InstallSnapshot

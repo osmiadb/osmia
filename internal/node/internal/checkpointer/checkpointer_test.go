@@ -106,14 +106,14 @@ func TestSetDueAndCheckpointReArmsWhenCommittedAheadOfSaved(t *testing.T) {
 			}
 		})
 
-		if !cp.due().IsZero() {
-			t.Fatalf("initial due = %v, want zero", cp.due())
+		if cp.due().IsSome() {
+			t.Fatalf("initial due = %v, want None", cp.due())
 		}
 		if err := cp.Checkpoint(); err != nil {
 			t.Fatal(err)
 		}
-		if got, want := cp.due(), clk.Now().Add(30*time.Minute); !got.Equal(want) {
-			t.Fatalf("due after checkpoint with committed>saved = %v, want %v", got, want)
+		if got, ok := cp.due().Get(); !ok || got != ex.Elapsed()+30*time.Minute {
+			t.Fatalf("due after checkpoint with committed>saved = (%v, %t), want %v", got, ok, ex.Elapsed()+30*time.Minute)
 		}
 		// Second SetDue does not push deadline forward.
 		if _, err := clk.Advance(time.Minute); err != nil {
@@ -121,19 +121,19 @@ func TestSetDueAndCheckpointReArmsWhenCommittedAheadOfSaved(t *testing.T) {
 		}
 		want := cp.due()
 		cp.SetDue()
-		if !cp.due().Equal(want) {
+		if cp.due() != want {
 			t.Fatalf("SetDue overwrote armed deadline: got %v, want %v", cp.due(), want)
 		}
 		if refFlushed != 0 || len(cpCalls) != 0 {
 			t.Fatalf("empty machine flushed ref %d times and checkpointed %v, want 0 and []", refFlushed, cpCalls)
 		}
-		// Clearing committed <= saved leaves due zero after the next checkpoint.
+		// Clearing committed <= saved leaves due None after the next checkpoint.
 		committed = 0
 		if err := cp.Checkpoint(); err != nil {
 			t.Fatal(err)
 		}
-		if !cp.due().IsZero() {
-			t.Fatalf("due after checkpoint with committed==saved = %v, want zero", cp.due())
+		if cp.due().IsSome() {
+			t.Fatalf("due after checkpoint with committed==saved = %v, want None", cp.due())
 		}
 	})
 }
@@ -200,7 +200,7 @@ func TestAfterApplyWakesTheTaskAtTheAmount(t *testing.T) {
 			if made.Load() != before {
 				t.Fatalf("%s: AfterApply made a checkpoint", c.name)
 			}
-			if cp.due().IsZero() {
+			if !cp.due().IsSome() {
 				t.Fatalf("%s: AfterApply did not arm the deadline", c.name)
 			}
 			release()
@@ -209,8 +209,8 @@ func TestAfterApplyWakesTheTaskAtTheAmount(t *testing.T) {
 				t.Fatalf("%s: %d checkpoints are made, want %d", c.name, got, c.want)
 			}
 		}
-		if !cp.due().IsZero() {
-			t.Fatalf("due = %v after the last checkpoint, want zero", cp.due())
+		if cp.due().IsSome() {
+			t.Fatalf("due = %v after the last checkpoint, want None", cp.due())
 		}
 	})
 }
@@ -293,8 +293,8 @@ func TestTheTaskDoesNotSpinWhenCommittedEntryKeepsPendingAtAmount(t *testing.T) 
 		if got := made.Load(); got != 1 {
 			t.Fatalf("after stage checkpoint with committed>saved and pending>=amount, made = %d, want 1", got)
 		}
-		if got, want := cp.due(), clk.Now().Add(30*time.Minute); !got.Equal(want) {
-			t.Fatalf("due = %v, want %v", got, want)
+		if got, ok := cp.due().Get(); !ok || got != ex.Elapsed()+30*time.Minute {
+			t.Fatalf("due = (%v, %t), want %v", got, ok, ex.Elapsed()+30*time.Minute)
 		}
 	})
 }
@@ -329,8 +329,8 @@ func TestSetDueImmediatelyAfterNewWakesTask(t *testing.T) {
 		})
 
 		cp.SetDue()
-		if got, want := cp.due(), clk.Now().Add(time.Minute); !got.Equal(want) {
-			t.Fatalf("due = %v, want %v", got, want)
+		if got, ok := cp.due().Get(); !ok || got != ex.Elapsed()+time.Minute {
+			t.Fatalf("due = (%v, %t), want %v", got, ok, ex.Elapsed()+time.Minute)
 		}
 		ex.RunUntilQuiet()
 		if _, err := clk.Advance(time.Minute); err != nil {
@@ -339,8 +339,8 @@ func TestSetDueImmediatelyAfterNewWakesTask(t *testing.T) {
 		if steps := ex.RunUntilQuiet()[taskName]; steps == 0 {
 			t.Fatalf("SetDue immediately after New did not wake %q task", taskName)
 		}
-		if !cp.due().IsZero() {
-			t.Fatalf("due after scheduled checkpoint = %v, want zero", cp.due())
+		if cp.due().IsSome() {
+			t.Fatalf("due after scheduled checkpoint = %v, want None", cp.due())
 		}
 	})
 }
@@ -466,8 +466,8 @@ func TestCheckpointSavesUptimeBeforeFlushAndAbortsOnError(t *testing.T) {
 		if len(order) != 1 || order[0] != "saveUptime" || len(cpCalls) != 0 {
 			t.Fatalf("order = %v cpCalls = %v after SaveUptime error, want [saveUptime] and []", order, cpCalls)
 		}
-		if !cp.due().IsZero() {
-			t.Fatalf("due = %v after aborted Checkpoint, want zero", cp.due())
+		if cp.due().IsSome() {
+			t.Fatalf("due = %v after aborted Checkpoint, want None", cp.due())
 		}
 
 		order = nil
@@ -631,7 +631,7 @@ func TestTriggerAfterReplayWaitsUntilAllShardsReplay(t *testing.T) {
 
 		cp.TriggerAfterReplay()
 		ex.RunUntilQuiet()
-		if !cp.due().IsZero() || len(cpCalls1) != 0 || len(cpCalls2) != 0 {
+		if cp.due().IsSome() || len(cpCalls1) != 0 || len(cpCalls2) != 0 {
 			t.Fatalf("startup checkpoint ran before replay: due=%v cp1=%v cp2=%v", cp.due(), cpCalls1, cpCalls2)
 		}
 
@@ -640,8 +640,8 @@ func TestTriggerAfterReplayWaitsUntilAllShardsReplay(t *testing.T) {
 		if err := cp.Checkpoint(); err != nil {
 			t.Fatal(err)
 		}
-		if got, want := cp.due(), clk.Now().Add(30*time.Minute); !got.Equal(want) {
-			t.Fatalf("due after premature checkpoint = %v, want %v", got, want)
+		if got, ok := cp.due().Get(); !ok || got != ex.Elapsed()+30*time.Minute {
+			t.Fatalf("due after premature checkpoint = (%v, %t), want %v", got, ok, ex.Elapsed()+30*time.Minute)
 		}
 
 		nextStamp := ids.StampOf(clk.Now())
@@ -662,23 +662,23 @@ func TestTriggerAfterReplayWaitsUntilAllShardsReplay(t *testing.T) {
 			t.Fatal(err)
 		}
 		cp.AfterApply(ids.ShardID("global"), 1)
-		if got, want := cp.due(), clk.Now().Add(30*time.Minute); !got.Equal(want) {
-			t.Fatalf("due after partial replay = %v, want %v", got, want)
+		if got, ok := cp.due().Get(); !ok || got != ex.Elapsed()+30*time.Minute {
+			t.Fatalf("due after partial replay = (%v, %t), want %v", got, ok, ex.Elapsed()+30*time.Minute)
 		}
 		// Global finishes LSN 2, but shard_1 is still at 0 of 1.
 		if err := m1.Apply(2, encode("b")); err != nil {
 			t.Fatal(err)
 		}
 		cp.AfterApply(ids.ShardID("global"), 2)
-		if got, want := cp.due(), clk.Now().Add(30*time.Minute); !got.Equal(want) {
-			t.Fatalf("due while shard_1 still lags = %v, want %v", got, want)
+		if got, ok := cp.due().Get(); !ok || got != ex.Elapsed()+30*time.Minute {
+			t.Fatalf("due while shard_1 still lags = (%v, %t), want %v", got, ok, ex.Elapsed()+30*time.Minute)
 		}
 		// shard_1 satisfies its target via MarkSnapshotInstalled -> TriggerNow fires immediately.
 		rel := cp.Acquire()
 		cp.MarkSnapshotInstalled(ids.ShardID("shard_1"))
 		rel()
-		if got := cp.due(); !got.Equal(clk.Now()) {
-			t.Fatalf("due after all shards caught up = %v, want %v", got, clk.Now())
+		if got, ok := cp.due().Get(); !ok || got != ex.Elapsed() {
+			t.Fatalf("due after all shards caught up = (%v, %t), want %v", got, ok, ex.Elapsed())
 		}
 		ex.RunUntilQuiet()
 		if !slices.Equal(cpCalls1, []logentry.LSN{2}) {
@@ -1137,4 +1137,54 @@ func TestCheckpointedCapsAtCutTarget(t *testing.T) {
 			})
 		})
 	}
+}
+
+type wallJumpClock struct {
+	*clock.Virtual
+	wallOffset atomic.Int64
+}
+
+func (c *wallJumpClock) Now() time.Time {
+	return c.Virtual.Now().Add(time.Duration(c.wallOffset.Load()))
+}
+
+func TestPeriodicCheckpointIgnoresBackwardWallJump(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		v.Freeze()
+		clk := &wallJumpClock{Virtual: v}
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		var pending atomic.Int64
+		var made atomic.Int64
+		cp := amountCheckpointer(t, ex, clk, &pending, 0, &made)
+		cp.Start()
+		const period = 30 * time.Minute
+
+		cp.SetDue()
+		ex.RunUntilQuiet()
+		clk.wallOffset.Store(-int64(time.Hour))
+
+		// First period runs checkpoint 1; arm again and run second period.
+		if _, err := v.Advance(period); err != nil {
+			t.Fatal(err)
+		}
+		ex.RunUntilQuiet()
+		if got := made.Load(); got != 1 {
+			t.Fatalf("checkpoints after 1 period with -1h wall jump = %d, want 1", got)
+		}
+		cp.SetDue()
+		ex.RunUntilQuiet()
+		if _, err := v.Advance(period); err != nil {
+			t.Fatal(err)
+		}
+		ex.RunUntilQuiet()
+		if got := made.Load(); got != 2 {
+			t.Fatalf("checkpoints after 2 periods with -1h wall jump = %d, want 2", got)
+		}
+	})
 }

@@ -306,9 +306,9 @@ func TestClonerBoundsAndSingleFlight(t *testing.T) {
 
 	t.Run("stall_timeout_releases_floors_and_holds", func(t *testing.T) {
 		h := newFakeCloneHost()
-		now := time.Unix(1000, 0)
+		now := clock.MonoFromElapsed(1000 * time.Second)
 		c := NewCloner(h)
-		c.now = func() time.Time { return now }
+		c.now = func() clock.Mono { return now }
 		h.held[shardmap.MetaID] = &fakeCloneHeld{lsn: 1, lt: h.cutTime, catVer: 1, files: map[string][]byte{"kv/f1": []byte("abc")}}
 		err := c.StreamClone(t.Context(), func(resp *osmiav1.CloneResponse) error {
 			if resp.GetShardBegin() != nil {

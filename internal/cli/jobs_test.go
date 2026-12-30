@@ -421,7 +421,7 @@ func TestJobsWaitSynctestBackoffAndProgress(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var stdout, stderr bytes.Buffer
 				var gaps []time.Duration
-				var prev time.Time
+				var prev clock.Mono
 				idx := 0
 				start := clock.Monotonic()
 
@@ -605,7 +605,7 @@ func TestJobsWaitTerminalErrorsAndCancellation(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			var stdout, stderr bytes.Buffer
 			var gaps []time.Duration
-			var prev time.Time
+			var prev clock.Mono
 			polls := 0
 			err := waitForJob(t.Context(), jobID, jobScopeNoTenant{}, "", formatTable, &stdout, &stderr,
 				func(context.Context, *osmiav1.QueryRequest) (opt.Val[jobSnapshot], error) {

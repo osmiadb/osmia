@@ -47,7 +47,12 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
-const expiryTaskName = "session expiry"
+const (
+	expiryTaskName = "session expiry"
+	// maxExpiryWait bounds how long the expiry task waits before re-checking
+	// wall time, so a forward jump of W ends streams within a minute.
+	maxExpiryWait = time.Minute
+)
 
 var _ authz.CatalogObserver = (*Registry)(nil)
 
@@ -128,12 +133,23 @@ func (r *Registry) SeedSnapshot(snap authz.Snapshot) {
 	r.mu.Unlock()
 }
 
+// expiryWait returns the next wait until nextAt relative to now on W, capped
+// at maxExpiryWait so a forward jump of W re-checks within a minute.
+func expiryWait(now, nextAt time.Time) background.Next {
+	rem := nextAt.Sub(now)
+	if rem <= 0 {
+		return background.Next{More: true}
+	}
+	return background.Next{After: min(rem, maxExpiryWait)}
+}
+
 // Start registers the expiry maintenance task on ex.
 func (r *Registry) Start(ex *background.Executor, stopOnFailure func(error)) {
 	r.mu.Lock()
 	task := ex.Register(expiryTaskName, background.Maintenance, func(context.Context) (background.Next, error) {
-		if nextAt, ok := r.ExpireAt(r.clk.Now()).Get(); ok {
-			return background.Next{At: nextAt}, nil
+		now := r.clk.Now()
+		if nextAt, ok := r.ExpireAt(now).Get(); ok {
+			return expiryWait(now, nextAt), nil
 		}
 		return background.Next{}, nil
 	}, stopOnFailure)
@@ -147,7 +163,7 @@ func (r *Registry) Start(ex *background.Executor, stopOnFailure func(error)) {
 	}
 	r.mu.Unlock()
 	if hasNext {
-		task.Schedule(nextAt)
+		task.ScheduleAfter(min(nextAt.Sub(r.clk.Now()), maxExpiryWait))
 	}
 }
 

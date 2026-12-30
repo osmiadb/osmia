@@ -166,7 +166,7 @@ type PhaseGate struct {
 	attachments atomic.Pointer[attachments]
 	// stoppedAt is the time on clock.Monotonic at which the stop began, or nil
 	// before that.
-	stoppedAt atomic.Pointer[time.Time]
+	stoppedAt atomic.Pointer[clock.Mono]
 }
 
 // NewPhaseGate returns a PhaseGate in phaseStarting.

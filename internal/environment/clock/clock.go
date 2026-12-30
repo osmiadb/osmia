@@ -1,7 +1,7 @@
 // Package clock is the only way that the server reads the time. Code reads
 // the time through a Clock, so that a test can give it another time. A
 // goroutine that waits for a time waits on a Timer of the Clock, from
-// NewTimer or NewTimerAt.
+// NewTimer.
 package clock
 
 import (
@@ -82,7 +82,12 @@ func (Real) MonoNow() Mono {
 // sets, and a Virtual that a test advances, do not change it. Compare and
 // subtract a reading only with other readings of Monotonic. In a bubble of
 // testing/synctest, it runs on the virtual time of the bubble.
-func Monotonic() time.Time { return time.Now() }
+func Monotonic() Mono { return Mono{t: time.Now()} }
+
+// Deadline returns the time value of m for setting net/http connection
+// deadlines in internal/server/internal/conns. Do not use it to compare a
+// monotonic reading with a wall-clock date.
+func Deadline(m Mono) time.Time { return m.t }
 
 // Virtual is a clock that a test can advance, freeze, and unfreeze. It
 // starts at the time of a base clock, and runs with it: its time is the time
@@ -382,14 +387,6 @@ func (v *Virtual) NewTimer(d time.Duration) Timer {
 	defer v.mu.Unlock()
 	now := v.now()
 	return v.timerLocked(now, now.Add(d))
-}
-
-// NewTimerAt returns a timer that fires once the time of v reached at. A
-// timer whose at came has fired.
-func (v *Virtual) NewTimerAt(at time.Time) Timer {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	return v.timerLocked(v.now(), wall(at))
 }
 
 // timerLocked returns a timer of v with the deadline at, now being the time

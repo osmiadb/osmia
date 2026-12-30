@@ -95,6 +95,7 @@ type Tracker struct {
 	clk      clock.Clock
 	inMemory bool
 
+	ex     *background.Executor
 	task   *background.Task
 	saveMu sync.Mutex
 
@@ -106,7 +107,7 @@ type Tracker struct {
 	catalogVersion ids.CatalogVersion
 	entries        map[ids.ObjectID]ids.EpochMicros
 	dirty          bool
-	nextFlush      opt.Val[time.Time]
+	nextFlush      opt.Val[time.Duration]
 }
 
 var _ authz.UsageRecorder = (*Tracker)(nil)
@@ -224,8 +225,8 @@ func (t *Tracker) markDirtyLocked() *background.Task {
 		return nil
 	}
 	t.dirty = true
-	if !t.nextFlush.IsSome() {
-		t.nextFlush = opt.Some(t.clk.Now().Add(FlushInterval))
+	if t.ex != nil && !t.nextFlush.IsSome() {
+		t.nextFlush = opt.Some(t.ex.Elapsed() + FlushInterval)
 	}
 	return t.task
 }
@@ -236,6 +237,7 @@ func (t *Tracker) Start(ex *background.Executor, stopOnFailure func(error)) {
 		return
 	}
 	t.mu.Lock()
+	t.ex = ex
 	t.task = ex.Register(flushTaskName, background.Maintenance, t.flushStep, stopOnFailure)
 	dirty := t.dirty
 	task := t.task
@@ -260,15 +262,18 @@ func (t *Tracker) Close() error {
 }
 
 func (t *Tracker) flushStep(context.Context) (background.Next, error) {
-	nextAt, err := t.flush(true)
+	nextWait, err := t.flush(true)
 	if t.afterFlushUnlock != nil {
 		t.afterFlushUnlock()
 	}
 	if err != nil {
 		return background.Next{}, err
 	}
-	if at, ok := nextAt.Get(); ok {
-		return background.Next{At: at}, nil
+	if wait, ok := nextWait.Get(); ok {
+		if wait <= 0 {
+			return background.Next{More: true}, nil
+		}
+		return background.Next{After: wait}, nil
 	}
 	return background.Next{}, nil
 }
@@ -280,27 +285,30 @@ func (t *Tracker) Flush() error {
 	return err
 }
 
-func (t *Tracker) flush(respectInterval bool) (opt.Val[time.Time], error) {
+func (t *Tracker) flush(respectInterval bool) (opt.Val[time.Duration], error) {
 	if t.inMemory {
-		return opt.None[time.Time](), nil
+		return opt.None[time.Duration](), nil
 	}
 	t.saveMu.Lock()
 	defer t.saveMu.Unlock()
 	t.mu.Lock()
 	if !t.dirty {
 		t.mu.Unlock()
-		return opt.None[time.Time](), nil
+		return opt.None[time.Duration](), nil
 	}
-	now := t.clk.Now()
+	var now time.Duration
+	if t.ex != nil {
+		now = t.ex.Elapsed()
+	}
 	if respectInterval {
 		due, ok := t.nextFlush.Get()
 		if !ok {
-			due = now.Add(FlushInterval)
+			due = now + FlushInterval
 			t.nextFlush = opt.Some(due)
 		}
-		if now.Before(due) {
+		if now < due {
 			t.mu.Unlock()
-			return opt.Some(due), nil
+			return opt.Some(due - now), nil
 		}
 	}
 	catVer := t.catalogVersion
@@ -311,17 +319,18 @@ func (t *Tracker) flush(respectInterval bool) (opt.Val[time.Time], error) {
 		t.mu.Lock()
 		t.dirty = true
 		t.mu.Unlock()
-		return opt.None[time.Time](), err
+		return opt.None[time.Duration](), err
 	}
 	t.mu.Lock()
-	due := now.Add(FlushInterval)
+	due := now + FlushInterval
 	t.nextFlush = opt.Some(due)
 	stillDirty := t.dirty
+	ex := t.ex
 	t.mu.Unlock()
-	if stillDirty {
-		return opt.Some(due), nil
+	if stillDirty && ex != nil {
+		return opt.Some(due - ex.Elapsed()), nil
 	}
-	return opt.None[time.Time](), nil
+	return opt.None[time.Duration](), nil
 }
 
 func sortedEntriesLocked(m map[ids.ObjectID]ids.EpochMicros) []Entry {

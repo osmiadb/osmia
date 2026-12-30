@@ -110,7 +110,7 @@ import (
 // streams. Its methods are safe for concurrent use.
 type Conns struct {
 	mu   sync.Mutex
-	now  func() time.Time
+	now  func() clock.Mono
 	open map[net.Conn]*connection
 	// accepted counts the requests in progress that came before Stop,
 	// except Consume, Clone, and Watch streams.
@@ -245,7 +245,7 @@ type Stream struct {
 	cancel        context.CancelCauseFunc
 	kind          streamKind
 	sending       bool
-	writeDeadline opt.Val[time.Time]
+	writeDeadline opt.Val[clock.Mono]
 	evictErr      error
 }
 
@@ -274,7 +274,7 @@ func (s *Stream) armWriteDeadlineLocked(label string, grace time.Duration) error
 	if cur, ok := s.writeDeadline.Get(); ok && !target.Before(cur) {
 		return nil
 	}
-	if werr := s.req.rc.SetWriteDeadline(target); werr != nil {
+	if werr := s.req.rc.SetWriteDeadline(clock.Deadline(target)); werr != nil {
 		return fmt.Errorf("%s: %w", label, werr)
 	}
 	s.writeDeadline = opt.Some(target)
@@ -369,7 +369,7 @@ func (s *Stream) EndSend(sendErr error) error {
 	if sendErr != nil || !s.writeDeadline.IsSome() || s.req.done {
 		return nil
 	}
-	s.writeDeadline = opt.None[time.Time]()
+	s.writeDeadline = opt.None[clock.Mono]()
 	if werr := s.req.rc.SetWriteDeadline(time.Time{}); werr != nil {
 		return fmt.Errorf("clear the write deadline of a stream: %w", werr)
 	}
@@ -458,7 +458,7 @@ type (
 // New returns an empty Conns tracker that reads monotonic time via now when
 // scheduling EvictWriteGrace write deadlines. If now is nil, New uses
 // clock.Monotonic.
-func New(now func() time.Time) *Conns {
+func New(now func() clock.Mono) *Conns {
 	if now == nil {
 		now = clock.Monotonic
 	}

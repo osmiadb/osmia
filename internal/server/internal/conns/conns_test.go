@@ -44,7 +44,7 @@ func connsGet(tr *http.Transport, p string, results chan<- connsResult) {
 	results <- connsResult{body: string(b), err: errors.Join(err, res.Body.Close())}
 }
 
-func testNow() time.Time { return time.Unix(1000, 0) }
+func testNow() clock.Mono { return clock.MonoFromElapsed(1000 * time.Second) }
 
 // TestCloseAfterClosesAConnectionOfAnAnswerAfterTheAnswer runs three
 // requests at the limit of the wait after SIGTERM. An HTTP/2 connection
@@ -660,8 +660,8 @@ func TestEndSendClearsWriteDeadlineOnlyOnNilSendErr(t *testing.T) {
 		if derr != nil {
 			t.Fatalf("EndSend(nil) = %v, want nil", derr)
 		}
-		if len(fw.writeDeadlines) != 2 || fw.writeDeadlines[0].Before(before.Add(EvictWriteGrace)) || !fw.writeDeadlines[1].IsZero() {
-			t.Fatalf("write deadlines = %v, want [>= %v, zero]", fw.writeDeadlines, before.Add(EvictWriteGrace))
+		if len(fw.writeDeadlines) != 2 || fw.writeDeadlines[0].Before(clock.Deadline(before.Add(EvictWriteGrace))) || !fw.writeDeadlines[1].IsZero() {
+			t.Fatalf("write deadlines = %v, want [>= %v, zero]", fw.writeDeadlines, clock.Deadline(before.Add(EvictWriteGrace)))
 		}
 	}
 
@@ -688,8 +688,8 @@ func TestEndSendClearsWriteDeadlineOnlyOnNilSendErr(t *testing.T) {
 		if derr != nil {
 			t.Fatalf("EndSend(sendErr) = %v, want nil", derr)
 		}
-		if len(fw.writeDeadlines) != 1 || fw.writeDeadlines[0].Before(before.Add(EvictWriteGrace)) {
-			t.Fatalf("write deadlines = %v, want [>= %v] only", fw.writeDeadlines, before.Add(EvictWriteGrace))
+		if len(fw.writeDeadlines) != 1 || fw.writeDeadlines[0].Before(clock.Deadline(before.Add(EvictWriteGrace))) {
+			t.Fatalf("write deadlines = %v, want [>= %v] only", fw.writeDeadlines, clock.Deadline(before.Add(EvictWriteGrace)))
 		}
 	}
 
@@ -736,8 +736,8 @@ func TestEndSendClearsWriteDeadlineOnlyOnNilSendErr(t *testing.T) {
 		if derr := st.EndSend(nil); derr != nil {
 			t.Fatalf("post-done EndSend(nil) = %v, want nil", derr)
 		}
-		if len(fw.writeDeadlines) != 1 || fw.writeDeadlines[0].Before(before.Add(EvictWriteGrace)) {
-			t.Fatalf("post-done write deadlines = %v, want [>= %v] only", fw.writeDeadlines, before.Add(EvictWriteGrace))
+		if len(fw.writeDeadlines) != 1 || fw.writeDeadlines[0].Before(clock.Deadline(before.Add(EvictWriteGrace))) {
+			t.Fatalf("post-done write deadlines = %v, want [>= %v] only", fw.writeDeadlines, clock.Deadline(before.Add(EvictWriteGrace)))
 		}
 	}
 }
@@ -816,8 +816,8 @@ func TestNewNilUsesMonotonicClock(t *testing.T) {
 	fw := &failingDeadlineWriter{header: http.Header{}}
 	evictCause := errors.New("token expired")
 	var (
-		before time.Time
-		after  time.Time
+		before clock.Mono
+		after  clock.Mono
 		evErr  error
 	)
 	cs.Handler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
@@ -838,8 +838,9 @@ func TestNewNilUsesMonotonicClock(t *testing.T) {
 		t.Fatalf("write deadlines = %v, want 1 entry", fw.writeDeadlines)
 	}
 	got := fw.writeDeadlines[0]
-	if got.Before(before.Add(EvictWriteGrace)) || got.After(after.Add(EvictWriteGrace)) {
-		t.Fatalf("write deadline = %v, want within [%v, %v]", got, before.Add(EvictWriteGrace), after.Add(EvictWriteGrace))
+	wantMin, wantMax := clock.Deadline(before.Add(EvictWriteGrace)), clock.Deadline(after.Add(EvictWriteGrace))
+	if got.Before(wantMin) || got.After(wantMax) {
+		t.Fatalf("write deadline = %v, want within [%v, %v]", got, wantMin, wantMax)
 	}
 }
 
@@ -874,8 +875,8 @@ func TestEndConsumesWriteDeadlinePreservesArmedAndClearsOnNilSendErr(t *testing.
 		if endErr != nil {
 			t.Fatalf("EndConsumes = %v, want nil", endErr)
 		}
-		if len(fw.writeDeadlines) != 1 || fw.writeDeadlines[0].Before(before.Add(EvictWriteGrace)) {
-			t.Fatalf("write deadlines after Evict then EndConsumes = %v, want 1 entry >= %v", fw.writeDeadlines, before.Add(EvictWriteGrace))
+		if len(fw.writeDeadlines) != 1 || fw.writeDeadlines[0].Before(clock.Deadline(before.Add(EvictWriteGrace))) {
+			t.Fatalf("write deadlines after Evict then EndConsumes = %v, want 1 entry >= %v", fw.writeDeadlines, clock.Deadline(before.Add(EvictWriteGrace)))
 		}
 	}
 
@@ -905,8 +906,8 @@ func TestEndConsumesWriteDeadlinePreservesArmedAndClearsOnNilSendErr(t *testing.
 		if clearErr != nil {
 			t.Fatalf("EndSend(nil) = %v, want nil", clearErr)
 		}
-		if len(fw.writeDeadlines) != 2 || fw.writeDeadlines[0].Before(before.Add(EvictWriteGrace)) || !fw.writeDeadlines[1].IsZero() {
-			t.Fatalf("write deadlines after EndConsumes then EndSend(nil) = %v, want [>= %v, zero]", fw.writeDeadlines, before.Add(EvictWriteGrace))
+		if len(fw.writeDeadlines) != 2 || fw.writeDeadlines[0].Before(clock.Deadline(before.Add(EvictWriteGrace))) || !fw.writeDeadlines[1].IsZero() {
+			t.Fatalf("write deadlines after EndConsumes then EndSend(nil) = %v, want [>= %v, zero]", fw.writeDeadlines, clock.Deadline(before.Add(EvictWriteGrace)))
 		}
 	}
 
@@ -936,15 +937,15 @@ func TestEndConsumesWriteDeadlinePreservesArmedAndClearsOnNilSendErr(t *testing.
 		if clearErr != nil {
 			t.Fatalf("EndSend(sendErr) = %v, want nil", clearErr)
 		}
-		if len(fw.writeDeadlines) != 1 || fw.writeDeadlines[0].Before(before.Add(EvictWriteGrace)) {
-			t.Fatalf("write deadlines after EndConsumes then EndSend(sendErr) = %v, want [>= %v] only", fw.writeDeadlines, before.Add(EvictWriteGrace))
+		if len(fw.writeDeadlines) != 1 || fw.writeDeadlines[0].Before(clock.Deadline(before.Add(EvictWriteGrace))) {
+			t.Fatalf("write deadlines after EndConsumes then EndSend(sendErr) = %v, want [>= %v] only", fw.writeDeadlines, clock.Deadline(before.Add(EvictWriteGrace)))
 		}
 	}
 }
 
 func TestAttachCloneAndEndClones(t *testing.T) {
-	now := time.Unix(2000, 0)
-	clockNow := func() time.Time { return now }
+	now := clock.MonoFromElapsed(2000 * time.Second)
+	clockNow := func() clock.Mono { return now }
 	stopClone := errors.New("stop clone")
 	stopConsume := errors.New("stop consume")
 	evictErr := errors.New("evict clone")
@@ -1005,8 +1006,8 @@ func TestAttachCloneAndEndClones(t *testing.T) {
 	if len(fw.writeDeadlines) != 3 {
 		t.Fatalf("write deadlines = %v, want [now+60s, now+EvictWriteGrace, zero]", fw.writeDeadlines)
 	}
-	if !fw.writeDeadlines[0].Equal(now.Add(60*time.Second)) || !fw.writeDeadlines[1].Equal(now.Add(EvictWriteGrace)) || !fw.writeDeadlines[2].IsZero() {
-		t.Fatalf("write deadlines = %v, want [%v, %v, zero]", fw.writeDeadlines, now.Add(60*time.Second), now.Add(EvictWriteGrace))
+	if !fw.writeDeadlines[0].Equal(clock.Deadline(now.Add(60*time.Second))) || !fw.writeDeadlines[1].Equal(clock.Deadline(now.Add(EvictWriteGrace))) || !fw.writeDeadlines[2].IsZero() {
+		t.Fatalf("write deadlines = %v, want [%v, %v, zero]", fw.writeDeadlines, clock.Deadline(now.Add(60*time.Second)), clock.Deadline(now.Add(EvictWriteGrace)))
 	}
 
 	// Evict also tightens a long send deadline down to EvictWriteGrace.
@@ -1034,7 +1035,7 @@ func TestAttachCloneAndEndClones(t *testing.T) {
 			t.Errorf("EndSend(nil): %v", err)
 		}
 	})).ServeHTTP(fw2, httptestRequest(t))
-	if len(fw2.writeDeadlines) != 3 || !fw2.writeDeadlines[1].Equal(now.Add(EvictWriteGrace)) || !fw2.writeDeadlines[2].IsZero() {
+	if len(fw2.writeDeadlines) != 3 || !fw2.writeDeadlines[1].Equal(clock.Deadline(now.Add(EvictWriteGrace))) || !fw2.writeDeadlines[2].IsZero() {
 		t.Fatalf("Evict tighten deadlines = %v, want [now+60s, now+EvictWriteGrace, zero]", fw2.writeDeadlines)
 	}
 
@@ -1072,8 +1073,8 @@ func httptestRequest(t *testing.T) *http.Request {
 }
 
 func TestAttachWatchAndEndWatches(t *testing.T) {
-	now := time.Unix(3000, 0)
-	clockNow := func() time.Time { return now }
+	now := clock.MonoFromElapsed(3000 * time.Second)
+	clockNow := func() clock.Mono { return now }
 	stopWatch := errors.New("stop watch")
 	stopConsume := errors.New("stop consume")
 	stopClone := errors.New("stop clone")
@@ -1166,8 +1167,8 @@ func TestAttachWatchAndEndWatches(t *testing.T) {
 	if len(fw.writeDeadlines) != 3 {
 		t.Fatalf("write deadlines = %v, want [now+60s, now+EvictWriteGrace, zero]", fw.writeDeadlines)
 	}
-	if !fw.writeDeadlines[0].Equal(now.Add(60*time.Second)) || !fw.writeDeadlines[1].Equal(now.Add(EvictWriteGrace)) || !fw.writeDeadlines[2].IsZero() {
-		t.Fatalf("write deadlines = %v, want [%v, %v, zero]", fw.writeDeadlines, now.Add(60*time.Second), now.Add(EvictWriteGrace))
+	if !fw.writeDeadlines[0].Equal(clock.Deadline(now.Add(60*time.Second))) || !fw.writeDeadlines[1].Equal(clock.Deadline(now.Add(EvictWriteGrace))) || !fw.writeDeadlines[2].IsZero() {
+		t.Fatalf("write deadlines = %v, want [%v, %v, zero]", fw.writeDeadlines, clock.Deadline(now.Add(60*time.Second)), clock.Deadline(now.Add(EvictWriteGrace)))
 	}
 	cs.mu.Lock()
 	remainingWatches := len(cs.watchReqs)
@@ -1348,13 +1349,13 @@ func TestWatchBeginSendWithTimeoutUnblocksBlockedWriter(t *testing.T) {
 		t.Helper()
 		synctest.Test(t, func(t *testing.T) {
 			clk := clock.NewVirtual(clock.Real{})
-			cs := New(clk.Now)
+			cs := New(clk.MonoNow)
 			bw := newBlockedDeadlineWriter()
 			advance := func(d time.Duration) {
 				if _, err := clk.Advance(d); err != nil {
 					t.Fatalf("Advance(%v): %v", d, err)
 				}
-				bw.expire(clk.Now())
+				bw.expire(clock.Deadline(clk.MonoNow()))
 			}
 			writeDone := make(chan error, 1)
 			started := make(chan struct{})
@@ -1762,7 +1763,7 @@ func TestTakeFlushErrArmedWriteDeadlineAttribution(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			now := testNow()
-			cs := New(func() time.Time { return now })
+			cs := New(func() clock.Mono { return now })
 			base := &failingFlushWriter{
 				ResponseWriter: &failingDeadlineWriter{header: http.Header{}},
 				errs:           []error{tc.flushErr},
@@ -2247,8 +2248,8 @@ func (w *blockedFlushWriter) FlushError() error {
 func TestEvictDuringBlockedFlush(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
-		start := clk.Now()
-		cs := New(clk.Now)
+		start := clk.MonoNow()
+		cs := New(clk.MonoNow)
 		streamClosed := errors.New("http2: stream closed")
 		evictCause := errors.New("token revoked")
 		bw := &blockedFlushWriter{
@@ -2312,7 +2313,7 @@ func TestEvictDuringBlockedFlush(t *testing.T) {
 		bw.mu.Lock()
 		gotDeadlines := append([]time.Time(nil), bw.writeDeadlines...)
 		bw.mu.Unlock()
-		want := start.Add(EvictWriteGrace)
+		want := clock.Deadline(start.Add(EvictWriteGrace))
 		if len(gotDeadlines) != 1 || !gotDeadlines[0].Equal(want) {
 			t.Fatalf("write deadlines = %v, want [%v]", gotDeadlines, want)
 		}
@@ -2374,7 +2375,7 @@ func TestEvictVsEndSendNilBothOrders(t *testing.T) {
 				t.Fatal("deadline call ran while Conns.mu was held")
 			}
 			got := w.deadlines()
-			if len(got) != 3 || !got[0].Equal(testNow().Add(60*time.Second)) || !got[1].Equal(testNow().Add(EvictWriteGrace)) || !got[2].IsZero() {
+			if len(got) != 3 || !got[0].Equal(clock.Deadline(testNow().Add(60*time.Second))) || !got[1].Equal(clock.Deadline(testNow().Add(EvictWriteGrace))) || !got[2].IsZero() {
 				t.Fatalf("write deadlines = %v, want [now+60s, now+EvictWriteGrace, zero]", got)
 			}
 		})
@@ -2413,7 +2414,7 @@ func TestEvictVsEndSendNilBothOrders(t *testing.T) {
 				t.Fatalf("EvictErr = %v, want %v", recorded, evictCause)
 			}
 			got := w.deadlines()
-			if len(got) != 2 || !got[0].Equal(testNow().Add(EvictWriteGrace)) || !got[1].IsZero() {
+			if len(got) != 2 || !got[0].Equal(clock.Deadline(testNow().Add(EvictWriteGrace))) || !got[1].IsZero() {
 				t.Fatalf("write deadlines = %v, want [now+EvictWriteGrace, zero]", got)
 			}
 		})
@@ -2469,7 +2470,7 @@ func TestEvictVsEndSendNilBothOrders(t *testing.T) {
 				t.Fatal("deadline call ran while Conns.mu was held")
 			}
 			got := w.deadlines()
-			if len(got) != 2 || !got[0].Equal(testNow().Add(60*time.Second)) || !got[1].IsZero() {
+			if len(got) != 2 || !got[0].Equal(clock.Deadline(testNow().Add(60*time.Second))) || !got[1].IsZero() {
 				t.Fatalf("write deadlines = %v, want [now+60s, zero]", got)
 			}
 		})
@@ -2627,8 +2628,8 @@ func TestEndWatchesScalingNoConnsMuAcrossDeadlines(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				clk := clock.NewVirtual(clock.Real{})
-				start := clk.Now()
-				cs := New(clk.Now)
+				start := clk.MonoNow()
+				cs := New(clk.MonoNow)
 				var (
 					readCalls  atomic.Int64
 					writeCalls atomic.Int64
@@ -2646,8 +2647,8 @@ func TestEndWatchesScalingNoConnsMuAcrossDeadlines(t *testing.T) {
 							onRead:     func() { readCalls.Add(1) },
 							onWrite: func(deadline time.Time) {
 								writeCalls.Add(1)
-								if !deadline.Equal(start.Add(EvictWriteGrace)) {
-									t.Errorf("write deadline = %v, want %v", deadline, start.Add(EvictWriteGrace))
+								if !deadline.Equal(clock.Deadline(start.Add(EvictWriteGrace))) {
+									t.Errorf("write deadline = %v, want %v", deadline, clock.Deadline(start.Add(EvictWriteGrace)))
 								}
 							},
 						}

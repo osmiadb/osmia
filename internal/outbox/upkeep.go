@@ -26,6 +26,11 @@ import (
 // the clock.
 const sceneOutboxUpkeepQuiet = testport.OutboxUpkeepQuiet
 
+// maxDateWait bounds how long upkeep waits before re-checking wall time
+// against the next sweep hour, so a forward jump of W wakes upkeep within a
+// minute.
+const maxDateWait = time.Minute
+
 // upkeepPassCursor holds pass-local state for the single upkeep task.
 type upkeepPassCursor struct {
 	inPass  bool
@@ -84,15 +89,25 @@ func (e *Engine) upkeepStep(ctx context.Context) (background.Next, error) {
 		return background.Next{More: true}, nil
 	}
 	now := e.clock.Now()
-	next := up.due
 	if up.retry {
-		if retry := now.Add(RetryMax); next.IsZero() || retry.Before(next) {
-			next = retry
+		wait := RetryMax
+		if !up.due.IsZero() {
+			if rem := up.due.Sub(now); rem > 0 && rem < wait {
+				wait = rem
+			}
 		}
-	} else if next.IsZero() || next.After(now) {
-		testport.Scene(sceneOutboxUpkeepQuiet)
+		return background.Next{After: wait}, nil
 	}
-	return background.Next{At: next}, nil
+	if up.due.IsZero() {
+		testport.Scene(sceneOutboxUpkeepQuiet)
+		return background.Next{}, nil
+	}
+	rem := up.due.Sub(now)
+	if rem <= 0 {
+		return background.Next{More: true}, nil
+	}
+	testport.Scene(sceneOutboxUpkeepQuiet)
+	return background.Next{After: min(rem, maxDateWait)}, nil
 }
 
 // upkeepOn retires the records of the next key of events to retire of s after

@@ -441,3 +441,70 @@ func FuzzDecodeTokenUsage(f *testing.F) {
 		}
 	})
 }
+
+type wallJumpClock struct {
+	*clock.Virtual
+	wallOffset atomic.Int64
+}
+
+func (c *wallJumpClock) Now() time.Time {
+	return c.Virtual.Now().Add(time.Duration(c.wallOffset.Load()))
+}
+
+func TestPeriodicFlushIgnoresBackwardWallJump(t *testing.T) {
+	fsys := vfs.NewMem()
+	dir := "/data"
+	if err := fsys.Mkdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	v := clock.NewVirtual(clock.Real{})
+	v.Freeze()
+	clk := &wallJumpClock{Virtual: v}
+	ex := background.New(background.Options{Clock: clk, Stepped: true})
+	t.Cleanup(func() {
+		if err := ex.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	tr, err := Open(fsys, dir, clk, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr.Start(ex, func(err error) { t.Errorf("unexpected flush error: %v", err) })
+	t.Cleanup(func() {
+		if cerr := tr.Close(); cerr != nil {
+			t.Error(cerr)
+		}
+	})
+
+	start := v.Now().UTC().Truncate(time.Microsecond)
+	tr.RecordTokenUse(1, start)
+	ex.RunUntilQuiet()
+	clk.wallOffset.Store(-int64(time.Hour))
+
+	if _, err := v.Advance(FlushInterval); err != nil {
+		t.Fatal(err)
+	}
+	ex.RunUntilQuiet()
+	loaded, err := Open(fsys, dir, clk, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := loaded.LastUsed(1); !ok {
+		t.Fatal("first flush did not persist token 1 after -1h wall jump")
+	}
+
+	tr.RecordTokenUse(2, start.Add(time.Second))
+	ex.RunUntilQuiet()
+	if _, err := v.Advance(FlushInterval); err != nil {
+		t.Fatal(err)
+	}
+	ex.RunUntilQuiet()
+	loaded, err = Open(fsys, dir, clk, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := loaded.LastUsed(2); !ok {
+		t.Fatal("second flush did not persist token 2 after -1h wall jump")
+	}
+}

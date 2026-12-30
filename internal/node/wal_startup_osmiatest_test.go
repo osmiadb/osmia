@@ -157,7 +157,7 @@ func TestWALCrashCopyStartupCheckpointAfterReplay(t *testing.T) {
 			}
 			// If startup triggered the checkpoint ahead of replay, fire it now
 			// to reproduce the reset of the timer.
-			if due := n.checkpointer.Due(); !due.IsZero() && !vc.Now().Before(due) {
+			if due, ok := n.checkpointer.Due().Get(); ok && n.o.Executor.Elapsed() >= due {
 				if err := n.checkpointer.Checkpoint(); err != nil {
 					gate.open()
 					t.Fatalf("forced premature checkpoint: %v", err)

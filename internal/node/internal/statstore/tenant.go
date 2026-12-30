@@ -2,9 +2,11 @@ package statstore
 
 import (
 	"bytes"
+	"cmp"
 	"slices"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -112,7 +114,7 @@ type tenantPeriodSet struct {
 
 type purgeRecord struct {
 	lsn logentry.LSN
-	at  time.Time
+	at  time.Duration
 }
 
 type tenantLeaderTerm struct {
@@ -239,12 +241,12 @@ func (t *tenantLeaderTerm) pruneTenantsLocked(curPeriod ids.StatsPeriodStart) {
 	}
 }
 
-func (t *tenantLeaderTerm) prunePurgedLocked(now time.Time) {
+func (t *tenantLeaderTerm) prunePurgedLocked(now time.Duration) {
 	if len(t.purgedAt) == 0 {
 		return
 	}
 	for tn, rec := range t.purgedAt {
-		if now.Sub(rec.at) > purgeGuardTTL {
+		if now-rec.at > purgeGuardTTL {
 			delete(t.purgedAt, tn)
 		}
 	}
@@ -260,7 +262,7 @@ func (t *tenantLeaderTerm) prunePurgedLocked(now time.Time) {
 		all = append(all, purgeEntry{tn: tn, rec: rec})
 	}
 	slices.SortFunc(all, func(a, b purgeEntry) int {
-		if c := a.rec.at.Compare(b.rec.at); c != 0 {
+		if c := cmp.Compare(a.rec.at, b.rec.at); c != 0 {
 			return c
 		}
 		if a.rec.lsn < b.rec.lsn {
@@ -302,7 +304,7 @@ func (t *tenantLeaderTerm) isPurgedCommitLocked(tn keyspace.Tenant, origin query
 	return ok && origin.LSN <= rec.lsn
 }
 
-func (t *tenantLeaderTerm) recordPurgeLocked(tn keyspace.Tenant, purgeLSN logentry.LSN, now time.Time) {
+func (t *tenantLeaderTerm) recordPurgeLocked(tn keyspace.Tenant, purgeLSN logentry.LSN, now time.Duration) {
 	if testport.Enabled && testport.Defect(testport.TenantStatsRevivesAfterPurge) {
 		return
 	}
@@ -382,11 +384,12 @@ type tenantShardState struct {
 	lastPreAppliedLSN logentry.LSN
 }
 
-func newTenantShardState(cfg ShardConfig, clk clock.Clock, deletableUpTo func() ids.EpochMicros, diskState func() diskmon.TransitionGen) *tenantShardState {
+func newTenantShardState(cfg ShardConfig, clk clock.Clock, executor *background.Executor, deletableUpTo func() ids.EpochMicros, diskState func() diskmon.TransitionGen) *tenantShardState {
 	return &tenantShardState{
 		shardCore: shardCore[tenantLeaderTerm, tenantDeltaKey, keyspace.TenantStatsValue]{
 			cfg:           cfg,
 			clk:           clk,
+			executor:      executor,
 			deletableUpTo: deletableUpTo,
 			diskState:     diskState,
 			errApplyStopped: func() error {
@@ -422,7 +425,7 @@ func (s *tenantShardState) onBecameLeader() {
 	// The first flush waits a full interval, so becoming leader adds no commit
 	// to the Journal by itself.
 	t := tenantLeaderTerm{
-		termBase:          newTermBase(s.nextTermID, s.clk.Now().Add(FlushInterval), s.disk.Full(), curPeriod),
+		termBase:          newTermBase(s.nextTermID, s.executor.Elapsed()+FlushInterval, s.disk.Full(), curPeriod),
 		pending:           make(map[tenantDeltaKey]keyspace.TenantStatsValue),
 		chunk:             tenantChunkIdle{},
 		tenants:           make(map[ids.StatsPeriodStart]*tenantPeriodSet),
@@ -712,7 +715,7 @@ func (s *tenantShardState) preApplyEntry(lsn logentry.LSN, muts []logentry.Mutat
 		deltaBytes, addedTenants, viewFailed = s.computePreApplyDeltas(purged, puts, dels)
 	}
 
-	now := s.clk.Now()
+	elapsed := s.executor.Elapsed()
 	curPeriod := s.currentPeriod()
 	deletablePeriod := s.deletablePeriod()
 	s.mu.Lock()
@@ -723,7 +726,7 @@ func (s *tenantShardState) preApplyEntry(lsn logentry.LSN, muts []logentry.Mutat
 			t.lastStatsEntryLSN = lsn
 		}
 		for _, tn := range purged {
-			t.recordPurgeLocked(tn, lsn, now)
+			t.recordPurgeLocked(tn, lsn, elapsed)
 		}
 		if minVisPut.IsSome() {
 			t.advanceMinVisibleLocked(minVisPut, t.discardBeforeLocked)

@@ -40,7 +40,7 @@ func newTestHalter() (*halt.Halter, *[]int) {
 }
 
 func TestAttachmentsLifecycle(t *testing.T) {
-	cs := conns.New(func() time.Time { return time.Unix(1000, 0) })
+	cs := conns.New(func() clock.Mono { return clock.MonoFromElapsed(1000 * time.Second) })
 	h, _ := newTestHalter()
 	gate := NewPhaseGate(PhaseDeps{
 		Config: config.Config{Listen: "127.0.0.1:0", InMemory: false},
@@ -125,7 +125,7 @@ func (stubCloneSource) StreamClone(context.Context, func(*osmiav1.CloneResponse)
 
 func TestDoubleServingHaltsAndReportsBug(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		cs := conns.New(func() time.Time { return time.Unix(1000, 0) })
+		cs := conns.New(func() clock.Mono { return clock.MonoFromElapsed(1000 * time.Second) })
 		h, codes := newTestHalter()
 		gate := NewPhaseGate(PhaseDeps{
 			Config: config.Config{Listen: "127.0.0.1:0", InMemory: false},
@@ -151,7 +151,7 @@ func TestDoubleServingHaltsAndReportsBug(t *testing.T) {
 
 func TestServeDrainsNormalRequestsBeforeEndingConsumes(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		cs := conns.New(func() time.Time { return time.Unix(1000, 0) })
+		cs := conns.New(func() clock.Mono { return clock.MonoFromElapsed(1000 * time.Second) })
 		h, codes := newTestHalter()
 		gate := NewPhaseGate(PhaseDeps{
 			Config: config.Config{Listen: "127.0.0.1:0", InMemory: false},
@@ -257,7 +257,7 @@ func TestServeDrainsNormalRequestsBeforeEndingConsumes(t *testing.T) {
 
 func TestServeEndsWatchesImmediatelyBeforeWaitingOnNormalTxAndConsume(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		cs := conns.New(func() time.Time { return time.Unix(1000, 0) })
+		cs := conns.New(func() clock.Mono { return clock.MonoFromElapsed(1000 * time.Second) })
 		h, codes := newTestHalter()
 		gate := NewPhaseGate(PhaseDeps{
 			Config: config.Config{Listen: "127.0.0.1:0", InMemory: false},
@@ -415,7 +415,7 @@ func (w *failingReadDeadlineWriter) SetReadDeadline(time.Time) error { return w.
 
 func TestServeReportsEndWatchesErrorAsBug(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		cs := conns.New(func() time.Time { return time.Unix(1000, 0) })
+		cs := conns.New(func() clock.Mono { return clock.MonoFromElapsed(1000 * time.Second) })
 		h, codes := newTestHalter()
 		gate := NewPhaseGate(PhaseDeps{
 			Config: config.Config{Listen: "127.0.0.1:0", InMemory: false},

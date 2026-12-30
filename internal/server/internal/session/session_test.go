@@ -4,10 +4,12 @@ import (
 	"crypto/sha256"
 	"errors"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -847,5 +849,116 @@ func TestStreamWatchOnCatalogApplied10000RechecksInMemory(t *testing.T) {
 	wantLookupsV2 := 1 + 3*2 + 4 + 3*(totalStreams-4)
 	if lookupsV2 != wantLookupsV2 {
 		t.Fatalf("lookupsV2 = %d, want %d", lookupsV2, wantLookupsV2)
+	}
+}
+
+type wallJumpClock struct {
+	*clock.Virtual
+	offset atomic.Int64
+}
+
+func (c *wallJumpClock) Now() time.Time {
+	return c.Virtual.Now().Add(time.Duration(c.offset.Load()))
+}
+
+func TestExpiryTaskEvictsWithinOneMinuteOnWallClockJump(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		v.Freeze()
+		clk := &wallJumpClock{Virtual: v}
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		now := clk.Now()
+		exp := now.Add(2 * time.Hour)
+		p, te := makePrincipal(t, 42, "jump", 1, authz.RoleAdmin(), opt.Some(exp))
+
+		r := New(clk)
+		r.SeedSnapshot(stubSnap{enabled: true, tokens: map[ids.ObjectID]authz.TokenEntry{42: te}})
+		r.Start(ex, func(err error) { t.Errorf("unexpected task failure: %v", err) })
+		defer func() {
+			if err := r.Close(); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+		}()
+
+		var evicted error
+		unreg, err := r.RegisterStream(StreamTransaction, p, now, func(e error) { evicted = e }, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unreg()
+
+		ex.RunUntilQuiet()
+		if evicted != nil {
+			t.Fatalf("stream evicted before clock jump: %v", evicted)
+		}
+		clk.offset.Store(int64(3 * time.Hour))
+		if _, err := v.Advance(time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		ex.RunUntilQuiet()
+		assertDBReason(t, evicted, reasons.Unauthenticated)
+		af, ok := errors.AsType[*auth.AuthFailureError](evicted)
+		if !ok || af.Cause != authfailures.TokenExpired {
+			t.Fatalf("evicted error = %v, want *auth.AuthFailureError{Cause: %v}", evicted, authfailures.TokenExpired)
+		}
+	})
+}
+
+func TestExpiryTaskEvictsTenSecondTokenAfterTenSeconds(t *testing.T) {
+	for _, preRegister := range []bool{false, true} {
+		name := "after_start"
+		if preRegister {
+			name = "before_start"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				v := clock.NewVirtual(clock.Real{})
+				v.Freeze()
+				ex := backgroundtest.New(t, v)
+				now := v.Now()
+				exp := now.Add(10 * time.Second)
+				p, te := makePrincipal(t, 43, "short", 1, authz.RoleAdmin(), opt.Some(exp))
+
+				r := New(v)
+				r.SeedSnapshot(stubSnap{enabled: true, tokens: map[ids.ObjectID]authz.TokenEntry{43: te}})
+				var evicted error
+				if preRegister {
+					unreg, err := r.RegisterStream(StreamTransaction, p, now, func(e error) { evicted = e }, nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer unreg()
+				}
+				r.Start(ex, func(err error) { t.Errorf("unexpected task failure: %v", err) })
+				defer func() {
+					if err := r.Close(); err != nil {
+						t.Errorf("Close: %v", err)
+					}
+				}()
+				if !preRegister {
+					unreg, err := r.RegisterStream(StreamTransaction, p, now, func(e error) { evicted = e }, nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer unreg()
+				}
+
+				backgroundtest.RunFor(t, ex, v, 10*time.Second-time.Nanosecond)
+				if evicted != nil {
+					t.Fatalf("stream evicted before 10s expiry: %v", evicted)
+				}
+				backgroundtest.RunFor(t, ex, v, time.Nanosecond)
+				assertDBReason(t, evicted, reasons.Unauthenticated)
+				af, ok := errors.AsType[*auth.AuthFailureError](evicted)
+				if !ok || af.Cause != authfailures.TokenExpired {
+					t.Fatalf("evicted error = %v, want *auth.AuthFailureError{Cause: %v}", evicted, authfailures.TokenExpired)
+				}
+			})
+		})
 	}
 }

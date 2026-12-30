@@ -291,7 +291,7 @@ func (e *jwksFaultEnv) advanceClock(ctl *control, d time.Duration) (time.Time, e
 	e.clockMu.Lock()
 	defer e.clockMu.Unlock()
 	next := e.curClock.Add(d)
-	if _, err := ctl.do(controlRequest{Op: "clock", Name: testport.OsClock, Set: next.UTC().Format(time.RFC3339)}); err != nil {
+	if _, err := ctl.do(controlRequest{Op: "clock", Name: testport.OsClock, Advance: d.String()}); err != nil {
 		return time.Time{}, err
 	}
 	e.curClock = next

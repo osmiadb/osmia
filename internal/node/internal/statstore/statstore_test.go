@@ -2080,3 +2080,92 @@ func TestNewTermDoesNotFlushBeforeFlushInterval(t *testing.T) {
 		t.Fatalf("persisted rows after the flush interval = %d, want 1", got)
 	}
 }
+
+type wallJumpClock struct {
+	*clock.Virtual
+	offset atomic.Int64
+}
+
+func (c *wallJumpClock) Now() time.Time {
+	return c.Virtual.Now().Add(time.Duration(c.offset.Load()))
+}
+
+func TestPeriodicFlushAndPurgeGuardIgnoreBackwardWallJump(t *testing.T) {
+	for _, tenantMode := range []bool{false, true} {
+		name := "statement"
+		if tenantMode {
+			name = "tenant"
+		}
+		t.Run(name, func(t *testing.T) {
+			ts := newTestShardWithOptions(t, ids.ShardID("shard_1"), testBase, tenantMode, false)
+			wclk := &wallJumpClock{Virtual: ts.clk}
+			ts.coord.clk = wclk
+			ts.coord.shards[ts.id].clk = wclk
+			if tenantMode {
+				ts.coord.shards[ts.id].tenant.clk = wclk
+			}
+			ts.coord.OnBecameLeader(ts.id)
+			ts.coord.StartShard(ts.id)
+			t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
+
+			pCur := ids.StatsPeriodStartOf(ids.EpochMicrosOf(testBase))
+			rec := ts.coord.Recorder(ts.id)
+			recordOne := func(fp uint64) {
+				if tenantMode {
+					rec.RecordTenantQuery(queryprocessor.TenantQuerySample{
+						Origin:          queryprocessor.SnapshotOrigin{LSN: 0},
+						Tenant:          keyspace.ForTenant(1, fmt.Sprintf("tn-%d", fp)),
+						PeriodStart:     pCur,
+						ExecutionTimeUs: 10,
+					})
+					return
+				}
+				rec.RecordStatement(makeSample(pCur, "bw.test", byte(fp), "SELECT 1", 10, fmt.Sprintf("f%d", fp), 0, opt.None[string]()))
+			}
+			recordOne(1)
+			ts.ex.RunUntilQuiet()
+			// Step wall clock back 1h; both flushes must still run on M.
+			wclk.offset.Store(-int64(time.Hour))
+			if _, err := ts.clk.Advance(FlushInterval); err != nil {
+				t.Fatal(err)
+			}
+			ts.ex.RunUntilQuiet()
+			if got := ts.commits.Load(); got != 1 {
+				t.Fatalf("commits after 1 FlushInterval with -1h wall jump = %d, want 1", got)
+			}
+			recordOne(2)
+			ts.ex.RunUntilQuiet()
+			if _, err := ts.clk.Advance(FlushInterval); err != nil {
+				t.Fatal(err)
+			}
+			ts.ex.RunUntilQuiet()
+			if got := ts.commits.Load(); got != 2 {
+				t.Fatalf("commits after 2 FlushIntervals with -1h wall jump = %d, want 2", got)
+			}
+		})
+	}
+
+	t.Run("purge_guard_ttl_uses_mono", func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		v.Freeze()
+		wclk := &wallJumpClock{Virtual: v}
+		ex := background.New(background.Options{Clock: wclk, Stepped: true})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		tn := keyspace.ForTenant(1, "purged")
+		term := tenantLeaderTerm{purgedAt: map[keyspace.Tenant]purgeRecord{}}
+		term.recordPurgeLocked(tn, 10, ex.Elapsed())
+		// Step wall clock back 1h; advancing M past purgeGuardTTL must still prune.
+		wclk.offset.Store(-int64(time.Hour))
+		if _, err := v.Advance(purgeGuardTTL + time.Second); err != nil {
+			t.Fatal(err)
+		}
+		term.prunePurgedLocked(ex.Elapsed())
+		if _, ok := term.purgedAt[tn]; ok {
+			t.Fatal("purge guard stayed after purgeGuardTTL on M following -1h wall jump")
+		}
+	})
+}

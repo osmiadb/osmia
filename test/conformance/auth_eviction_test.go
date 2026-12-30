@@ -195,7 +195,7 @@ func TestAuthEvictionAlterDropRevokeExpiryAndHeldStreams(t *testing.T) {
 	if err := csDisk.end(t); connect.CodeOf(err) != connect.CodeNotFound {
 		t.Fatalf("DROP CONSUMER under DISK_FULL = %v, want NotFound", err)
 	}
-	control(fmt.Sprintf(`{"op":"clock","name":"%s","set":"%s"}`, faultOSClock, expAt))
+	control(`{"op":"clock","name":"` + faultOSClock + `","advance":"10m"}`)
 	if err := csExp.end(t); connect.CodeOf(err) != connect.CodeUnauthenticated {
 		t.Fatalf("expired Consume under DISK_FULL = %v, want Unauthenticated", err)
 	}

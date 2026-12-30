@@ -32,7 +32,6 @@ import (
 
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/dberr"
-	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/logging"
@@ -152,8 +151,8 @@ func Open(fsys vfs.FS, certPath, keyPath string, logger *logging.Logger) (*Reloa
 }
 
 // Start registers the periodic ReloadInterval maintenance task on ex and
-// schedules its first run at clk.Now().Add(ReloadInterval).
-func (r *Reloader) Start(ex *background.Executor, clk clock.Clock, stopOnFailure func(error)) {
+// arms its first run after ReloadInterval.
+func (r *Reloader) Start(ex *background.Executor, stopOnFailure func(error)) {
 	r.mu.Lock()
 	task := ex.Register(taskName, background.Maintenance, func(ctx context.Context) (background.Next, error) {
 		r.Reload(ctx)
@@ -161,7 +160,7 @@ func (r *Reloader) Start(ex *background.Executor, clk clock.Clock, stopOnFailure
 	}, stopOnFailure)
 	r.task = task
 	r.mu.Unlock()
-	task.Schedule(clk.Now().Add(ReloadInterval))
+	task.ScheduleAfter(ReloadInterval)
 }
 
 // Close stops the periodic reload task if it was started.

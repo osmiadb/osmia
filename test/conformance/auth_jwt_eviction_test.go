@@ -126,7 +126,7 @@ func TestAuthJWTEvictionOnAlterDropAndExpiry(t *testing.T) {
 	}
 
 	// 3. Advancing clock to exact exp evicts both Consume and Transaction with UNAUTHENTICATED.
-	control(`{"op":"clock","name":"` + faultOSClock + `","set":"` + expAt.UTC().Format(time.RFC3339) + `"}`)
+	control(`{"op":"clock","name":"` + faultOSClock + `","advance":"5m"}`)
 	if err := csExp.end(t); connect.CodeOf(err) != connect.CodeUnauthenticated {
 		t.Fatalf("expired JWT Consume = %v, want Unauthenticated", err)
 	}

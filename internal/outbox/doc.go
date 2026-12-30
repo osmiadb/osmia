@@ -79,7 +79,7 @@
 // maxActiveGroupsPerShard) groups whose last try waits:
 //
 //   - the time of the next try, with a backoff that doubles from RetryMin up
-//     to RetryMax on the clock of the node;
+//     to RetryMax on the monotonic reading of the clock;
 //   - the reason of the error of the last try, which system.outbox shows via
 //     LastError;
 //   - whether the group waits for a wake.

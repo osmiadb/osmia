@@ -148,8 +148,10 @@ type Monitor struct {
 	refStepMax    func() int64
 	dataShards    []*statemachine.Machine
 
-	task     atomic.Pointer[background.Task]
-	lastWake atomic.Int64
+	ex        atomic.Pointer[background.Executor]
+	task      atomic.Pointer[background.Task]
+	lastWake  atomic.Pointer[time.Duration]
+	debounced atomic.Bool
 
 	hasFree      atomic.Bool
 	freeBytes    atomic.Uint64
@@ -182,7 +184,6 @@ func New(cfg Config) *Monitor {
 		dataShards:    slices.Clone(cfg.DataShards),
 		changed:       make(chan struct{}),
 	}
-	m.lastWake.Store(math.MinInt64)
 	return m
 }
 
@@ -191,9 +192,10 @@ func (m *Monitor) Start(ex *background.Executor) {
 	if m.inMemory || ex == nil {
 		return
 	}
+	m.ex.Store(ex)
 	t := ex.Register(taskName, background.Maintenance, m.step, m.stopOnFailure)
 	m.task.Store(t)
-	t.Schedule(m.clk.Now().Add(RefreshInterval))
+	t.ScheduleAfter(RefreshInterval)
 }
 
 // Close stops the background refresh task if started.
@@ -281,19 +283,21 @@ func (m *Monitor) Wake() {
 		return
 	}
 	t := m.task.Load()
-	if t == nil {
+	ex := m.ex.Load()
+	if t == nil || ex == nil {
 		return
 	}
-	now := m.clk.Now()
-	nowNano := now.UnixNano()
+	now := ex.Elapsed()
 	for {
 		last := m.lastWake.Load()
-		if last != math.MinInt64 && nowNano >= last && nowNano-last < int64(WakeDebounce) {
-			remaining := WakeDebounce - time.Duration(nowNano-last)
-			t.Schedule(now.Add(remaining))
+		if last != nil && now >= *last && now-*last < WakeDebounce {
+			if !m.debounced.Swap(true) {
+				t.Wake()
+			}
 			return
 		}
-		if m.lastWake.CompareAndSwap(last, nowNano) {
+		if m.lastWake.CompareAndSwap(last, new(now)) {
+			m.debounced.Store(false)
 			t.Wake()
 			return
 		}
@@ -301,10 +305,17 @@ func (m *Monitor) Wake() {
 }
 
 func (m *Monitor) step(context.Context) (background.Next, error) {
+	if m.debounced.Load() {
+		now := m.ex.Load().Elapsed()
+		if last := m.lastWake.Load(); last != nil && now >= *last && now-*last < WakeDebounce {
+			return background.Next{After: WakeDebounce - (now - *last)}, nil
+		}
+		m.debounced.Store(false)
+	}
 	if err := m.refresh(); err != nil {
 		return background.Next{}, err
 	}
-	return background.Next{At: m.clk.Now().Add(RefreshInterval)}, nil
+	return background.Next{After: RefreshInterval}, nil
 }
 
 // Refresh queries Statfs, recomputes disk_write_stop_bytes from lock-free

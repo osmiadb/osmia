@@ -162,7 +162,7 @@ type Config struct {
 type ShardSummary struct {
 	Groups       int
 	OverflowUsed bool
-	Backoffs     []time.Time
+	Backoffs     []time.Duration
 	Pass         uint64
 	InPass       bool
 	Cursor       []byte
@@ -249,7 +249,7 @@ type senderShared struct {
 type deliveryPassCursor struct {
 	inPass   bool
 	seen     uint64
-	start    time.Time
+	start    time.Duration
 	pass     uint64
 	progress bool
 	gateGen  uint64
@@ -282,7 +282,7 @@ func (a gens) same(b gens) bool {
 // the waits; the generations at the start of the try; the reason of the error
 // of the last try, or ""; and the pass that last saw it.
 type groupState struct {
-	retryAt time.Time
+	retryAt opt.Val[time.Duration]
 	backoff time.Duration
 	held    bool
 	gens    gens
@@ -295,7 +295,7 @@ type groupState struct {
 // the start of the try that started it, and the pass of that try. set is
 // false when no try started it.
 type backoff struct {
-	retryAt time.Time
+	retryAt time.Duration
 	backoff time.Duration
 	gens    gens
 	pass    uint64
@@ -306,7 +306,7 @@ type backoff struct {
 // gs: from RetryMin when a wake ended the last one, and twice the last one
 // otherwise, up to RetryMax. A backoff that a try of the same pass started
 // stays as it is.
-func (b *backoff) wait(now time.Time, gs gens, pass uint64) {
+func (b *backoff) wait(now time.Duration, gs gens, pass uint64) {
 	if b.set && b.pass == pass {
 		return
 	}
@@ -315,7 +315,7 @@ func (b *backoff) wait(now time.Time, gs gens, pass uint64) {
 	} else {
 		b.backoff = min(2*b.backoff, RetryMax)
 	}
-	b.gens, b.retryAt, b.pass, b.set = gs, now.Add(b.backoff), pass, true
+	b.gens, b.retryAt, b.pass, b.set = gs, now+b.backoff, pass, true
 }
 
 // waitKind is why the last try of a group waits.
@@ -679,7 +679,7 @@ func (e *Engine) ShardSummary(shardID ids.ShardID) ShardSummary {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var backoffs []time.Time
+	var backoffs []time.Duration
 	for _, b := range s.shared.over.dests {
 		if b.set {
 			backoffs = append(backoffs, b.retryAt)
@@ -718,7 +718,7 @@ func (e *Engine) deliverStep(ctx context.Context, s *sender) (background.Next, e
 	if !cur.inPass {
 		cur.inPass, cur.progress, cur.retryAll = true, false, false
 		cur.seen = s.wakes.Load()
-		cur.start = e.clock.Now()
+		cur.start = e.executor.Elapsed()
 		cur.pass++
 	}
 	if g := e.gate.Generation(); g != cur.gateGen {
@@ -751,7 +751,7 @@ func (e *Engine) deliverStep(ctx context.Context, s *sender) (background.Next, e
 	if cur.progress || dropped || s.wakes.Load() != cur.seen {
 		return background.Next{More: true}, nil
 	}
-	return background.Next{At: e.nextTry(s)}, nil
+	return e.nextTry(s), nil
 }
 
 // finishPass ends the pass of s: the next pass starts at the first group, and
@@ -787,7 +787,7 @@ func (e *Engine) finishPass(s *sender) (dropped bool) {
 		o.paused = o.paused && o.pausedGen == held
 		maps.DeleteFunc(o.fenced, func(_ keyspace.Tenant, gen uint64) bool { return gen != held })
 		ended := func(b *backoff) {
-			if b.set && b.pass != cur.pass && !b.retryAt.After(cur.start) {
+			if b.set && b.pass != cur.pass && cur.start >= b.retryAt {
 				*b = backoff{}
 			}
 		}
@@ -838,38 +838,40 @@ func (e *Engine) woken(s *sender, gs gens) bool {
 	return gs.roomAll >= 0 && e.roomGens[gs.roomAll].Load() != gs.roomAllGen
 }
 
-// nextTry returns the earliest time at which a group of s that waits for no
-// wake, or a backoff of its summary, ends its backoff, or the zero time when
-// none waits for a time. The time is always after now. After a pass in which
-// the shard failed, it is RetryMax later at most, and a backoff that ended
-// does not count: the pass did not reach its group. Without a failure, a
-// backoff that ended during the pass makes the time RetryMin later.
-func (e *Engine) nextTry(s *sender) time.Time {
-	now := e.clock.Now()
-	var next time.Time
+// nextTry returns the wait until the earliest executor elapsed reading at
+// which a group of s that waits for no wake, or a backoff of its summary, ends
+// its backoff, or zero Next when none waits for a time. The wait is always
+// positive. After a pass in which the shard failed, it is RetryMax at most,
+// and a backoff that ended does not count: the pass did not reach its group.
+// Without a failure, a backoff that ended during the pass waits RetryMin.
+func (e *Engine) nextTry(s *sender) background.Next {
+	now := e.executor.Elapsed()
+	var next opt.Val[time.Duration]
 	retryAll := s.pass.retryAll
 	if retryAll {
-		next = now.Add(RetryMax)
+		next = opt.Some(now + RetryMax)
 	}
-	consider := func(at time.Time, gs gens) {
-		if at.IsZero() || e.woken(s, gs) {
+	consider := func(at time.Duration, gs gens) {
+		if e.woken(s, gs) {
 			return
 		}
-		if !at.After(now) {
+		if now >= at {
 			if retryAll {
 				return
 			}
-			at = now.Add(RetryMin)
+			at = now + RetryMin
 		}
-		if next.IsZero() || at.Before(next) {
-			next = at
+		if cur, ok := next.Get(); !ok || at < cur {
+			next = opt.Some(at)
 		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, st := range s.shared.groups {
 		if !st.held {
-			consider(st.retryAt, st.gens)
+			if at, ok := st.retryAt.Get(); ok {
+				consider(at, st.gens)
+			}
 		}
 	}
 	for _, b := range s.shared.over.dests {
@@ -884,7 +886,10 @@ func (e *Engine) nextTry(s *sender) time.Time {
 			}
 		}
 	}
-	return next
+	if at, ok := next.Get(); ok {
+		return background.Next{After: at - now}
+	}
+	return background.Next{}
 }
 
 // deliverOn reads the next keys of the groups of s after the key at which the
@@ -928,7 +933,7 @@ func (e *Engine) deliverOn(ctx context.Context, s *sender) (done bool, err error
 	if err := errors.Join(scanErr, v.Close()); err != nil {
 		return false, err
 	}
-	now := e.clock.Now()
+	now := e.executor.Elapsed()
 	for _, key := range index {
 		k, err := outboxkey.DecodeOutboxShardMetaKey(key)
 		if err != nil {
@@ -994,7 +999,7 @@ func (e *Engine) gens(s *sender, g outboxkey.OutboxGroup, dest int) gens {
 // summary does not hold it back. It marks the state, and the target when the
 // delivery logged it as dropped, as seen by the pass: a group of the target
 // that waits keeps the target logged until its events are discarded.
-func (e *Engine) due(s *sender, g outboxkey.OutboxGroup, now time.Time) bool {
+func (e *Engine) due(s *sender, g outboxkey.OutboxGroup, now time.Duration) bool {
 	pass := s.pass.pass
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1008,7 +1013,8 @@ func (e *Engine) due(s *sender, g outboxkey.OutboxGroup, now time.Time) bool {
 		if st.held {
 			return st.gens.held != s.held.Load()
 		}
-		return e.woken(s, st.gens) || !now.Before(st.retryAt)
+		at, hasAt := st.retryAt.Get()
+		return e.woken(s, st.gens) || !hasAt || now >= at
 	}
 	o := &sh.over
 	if !o.used {
@@ -1025,7 +1031,7 @@ func (e *Engine) due(s *sender, g outboxkey.OutboxGroup, now time.Time) bool {
 	// the pass, so that each group that shares it is tried once in each of
 	// its backoffs.
 	waits := func(b *backoff) bool {
-		return b.set && b.pass != pass && !e.woken(s, b.gens) && now.Before(b.retryAt)
+		return b.set && b.pass != pass && !e.woken(s, b.gens) && now < b.retryAt
 	}
 	if slices.ContainsFunc(o.dests, func(b backoff) bool { return b.set }) {
 		if dest := e.destIndex(g.Dst); dest >= 0 && waits(&o.dests[dest]) {
@@ -1041,7 +1047,7 @@ func (e *Engine) due(s *sender, g outboxkey.OutboxGroup, now time.Time) bool {
 // try, or for its backoff for waitBackoff. A shard that keeps the state of
 // activeMax groups records the wait of another group in its summary.
 func (e *Engine) waited(s *sender, g outboxkey.OutboxGroup, gs gens, w waitKind, reason string) {
-	now := e.clock.Now()
+	now := e.executor.Elapsed()
 	pass := s.pass.pass
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1061,16 +1067,17 @@ func (e *Engine) waited(s *sender, g outboxkey.OutboxGroup, gs gens, w waitKind,
 		st.held, st.gens = true, gs
 		return
 	}
-	b := backoff{retryAt: st.retryAt, backoff: st.backoff, gens: st.gens, set: !st.held && st.backoff > 0}
+	prevAt, hasAt := st.retryAt.Get()
+	b := backoff{retryAt: prevAt, backoff: st.backoff, gens: st.gens, set: !st.held && hasAt && st.backoff > 0}
 	b.wait(now, gs, pass)
-	st.held, st.gens, st.retryAt, st.backoff = false, gs, b.retryAt, b.backoff
+	st.held, st.gens, st.retryAt, st.backoff = false, gs, opt.Some(b.retryAt), b.backoff
 }
 
 // overflowed records the wait w of the group g of s, which has no state, in
 // the summary of s. A wait for the gate, which holds some senders and
 // receivers alone, and a fenced receiver past the bound of the summary, wait
 // for the backoff of the bucket of the group. The caller holds s.mu.
-func (e *Engine) overflowed(s *sender, g outboxkey.OutboxGroup, gs gens, w waitKind, reason string, now time.Time, pass uint64) {
+func (e *Engine) overflowed(s *sender, g outboxkey.OutboxGroup, gs gens, w waitKind, reason string, now time.Duration, pass uint64) {
 	o := &s.shared.over
 	o.used = true
 	switch {

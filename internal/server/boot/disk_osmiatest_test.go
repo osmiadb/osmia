@@ -14,15 +14,19 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
 
+	"github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/process/config"
@@ -32,6 +36,7 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/pipelistener"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 func TestFaultDiskAppliesStartupOverrideAndRuntimeSpaceOps(t *testing.T) {
@@ -239,4 +244,176 @@ func TestBootRunClearsOnSpaceWhenBootstrapAdminFails(t *testing.T) {
 	if got := probe.statfsDuringClose.Load(); got != 1 {
 		t.Fatalf("Statfs calls during node.Close probe = %d, want 1 (setOnSpace(nil) must clear n.RefreshDiskSpace)", got)
 	}
+}
+
+type blockingSyncFS struct {
+	vfs.FS
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (f *blockingSyncFS) Create(name string) (vfs.File, error) {
+	file, err := f.FS.Create(name)
+	if err != nil {
+		return nil, err
+	}
+	return &blockingSyncFile{File: file, entered: f.entered, release: f.release}, nil
+}
+
+type blockingSyncFile struct {
+	vfs.File
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (f *blockingSyncFile) Sync() error {
+	close(f.entered)
+	<-f.release
+	return nil
+}
+
+func TestDiskWatchIgnoresOSClockMoveDuringSync(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var stopped atomic.Bool
+		logger := logging.New(&bytes.Buffer{}, slog.LevelInfo)
+		h := halt.New(logger, func(int) { stopped.Store(true) })
+		fsys := &blockingSyncFS{
+			FS:      vfs.NewMem(),
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		w, _, cleanup, err := disk(fsys, h, "data", clock.Real{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			w.Close()
+			cleanup()
+		}()
+
+		if err := fsys.Mkdir("data"); err != nil {
+			t.Fatal(err)
+		}
+		f, err := w.Create("data/wal")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = f.Close() }()
+
+		done := make(chan error, 1)
+		go func() {
+			done <- f.Sync()
+		}()
+		<-fsys.entered
+
+		w0 := clock.Real{}.Now()
+		defer testport.SetOSClock(w0.Add(24 * time.Hour))()
+		restoreAdv, err := testport.AdvanceOSClock(24 * time.Hour)
+		if err != nil {
+			t.Fatalf("AdvanceOSClock: %v", err)
+		}
+		defer restoreAdv()
+
+		<-clock.NewElapsedTimer(vfs.StallLimit - time.Second).C()
+		synctest.Wait()
+		if stopped.Load() {
+			t.Fatal("disk watch stopped server after os_clock moved by 24h during sync")
+		}
+		close(fsys.release)
+		if serr := <-done; serr != nil {
+			t.Fatalf("Sync: %v", serr)
+		}
+		if stopped.Load() {
+			t.Fatal("disk watch stopped server after sync returned")
+		}
+	})
+}
+
+func TestDiskFullTriggersAfterOSClockStepsBack(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var avail atomic.Uint64
+		avail.Store(1 << 40)
+		fsys := &vfstest.HookFS{
+			Base: vfs.NewMem(),
+			OnStatfs: func(vfs.FS, string) (vfs.DiskSpace, error) {
+				return vfs.DiskSpace{Avail: avail.Load(), Total: 1 << 40}, nil
+			},
+		}
+		logger := logging.New(&bytes.Buffer{}, slog.LevelInfo)
+		h := halt.New(logger, func(int) {})
+		clk := clock.Real{}
+		w0 := clk.Now().UTC()
+		defer testport.SetOSClock(w0)()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ex := background.New(background.Options{Clock: clk})
+		d := server.Deps{
+			Config: config.Config{Listen: "127.0.0.1:0", DataDir: "data"},
+			Logger: logger,
+			Clock:  clk,
+			Halt:   h,
+		}
+		ln := pipelistener.New()
+		srv := server.New(d, mustMetricsRegistry(t, logger))
+		srv.Start(ln)
+		n, err := openNode(ctx, d, fsys, nil, ex, nil)
+		if err != nil {
+			_ = srv.Close()
+			_ = ex.Close()
+			t.Fatalf("openNode: %v", err)
+		}
+		lead, err := n.Lead(ctx)
+		if err != nil {
+			_ = n.Close(context.WithoutCancel(ctx), false)
+			_ = srv.Close()
+			_ = ex.Close()
+			t.Fatalf("Lead: %v", err)
+		}
+		srv.Attach(lead, n.Delivery(), n, n, nil)
+		srv.Serving(ctx, "127.0.0.1:0")
+		var h2 http.Protocols
+		h2.SetUnencryptedHTTP2(true)
+		tr := &http.Transport{
+			Protocols: &h2,
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return ln.Dial(ctx)
+			},
+		}
+		defer func() {
+			avail.Store(1 << 40)
+			tr.CloseIdleConnections()
+			cancel()
+			if err := srv.Close(); err != nil {
+				t.Errorf("srv.Close: %v", err)
+			}
+			if err := n.Close(t.Context(), false); err != nil {
+				t.Errorf("n.Close: %v", err)
+			}
+			if err := ex.Close(); err != nil {
+				t.Errorf("ex.Close: %v", err)
+			}
+		}()
+		hc := &http.Client{Transport: tr}
+		client := osmiav1connect.NewDatabaseServiceClient(connect.NewClient(connecthttp.NewTransport(hc, "http://pipe", connecthttp.WithGRPC())))
+		mustCatalogTx(t, client, "CREATE TABLE t (id INT64, PRIMARY KEY (id))")
+
+		// Step wall clock back 1h, then drop free disk space below stop bytes.
+		defer testport.SetOSClock(w0.Add(-time.Hour))()
+		avail.Store(1)
+		// Drive diskmon through one refresh interval (1s) on the real monotonic clock.
+		<-clock.NewElapsedTimer(time.Second).C()
+		ex.RunUntilQuiet()
+
+		// Writes must now be refused with DISK_FULL within one refresh interval.
+		_, err = client.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{
+			Steps: []*osmiav1.SqlStep{{Sql: "INSERT INTO t (id) VALUES (1)"}},
+		})
+		if err == nil {
+			t.Fatal("ExecuteTx succeeded after free disk fell below limit following -1h os_clock step")
+		}
+		if got := connectErrorReason(t, err); got != reasons.DiskFull.Reason() {
+			t.Fatalf("ExecuteTx reason = %q (err=%v), want %s", got, err, reasons.DiskFull.Reason())
+		}
+	})
 }

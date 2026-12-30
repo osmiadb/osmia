@@ -628,3 +628,79 @@ func TestChangedClosesOnEachDiskFullTransition(t *testing.T) {
 		t.Fatal("IsDiskFull() = true after Changed closed on exit")
 	}
 }
+
+type wallJumpClock struct {
+	*clock.Virtual
+	wallOffset atomic.Int64
+}
+
+func (c *wallJumpClock) Now() time.Time {
+	return c.Virtual.Now().Add(time.Duration(c.wallOffset.Load()))
+}
+
+func TestStartWaitsForFirstPeriodAndIgnoresBackwardWallJump(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		v.Freeze()
+		clk := &wallJumpClock{Virtual: v}
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		var calls atomic.Int64
+		fsys := &vfstest.HookFS{
+			Base: vfs.NewMem(),
+			OnStatfs: func(vfs.FS, string) (vfs.DiskSpace, error) {
+				calls.Add(1)
+				return vfs.DiskSpace{Avail: 1 << 40, Total: 1 << 40}, nil
+			},
+		}
+		m := New(Config{
+			FS:            fsys,
+			Dir:           "data",
+			InMemory:      false,
+			Clock:         clk,
+			Logger:        nil,
+			StopOnFailure: func(err error) { t.Errorf("unexpected stop: %v", err) },
+			KVStores:      nil,
+			RefStepMax:    func() int64 { return 0 },
+			DataShards:    nil,
+		})
+		m.Start(ex)
+		t.Cleanup(func() {
+			if err := m.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+
+		// Does nothing before its first period ends.
+		ex.RunUntilQuiet()
+		if got := calls.Load(); got != 0 {
+			t.Fatalf("Statfs called %d times immediately after Start, want 0", got)
+		}
+		clk.wallOffset.Store(-int64(time.Hour))
+		if _, err := v.Advance(RefreshInterval - time.Nanosecond); err != nil {
+			t.Fatal(err)
+		}
+		ex.RunUntilQuiet()
+		if got := calls.Load(); got != 0 {
+			t.Fatalf("Statfs called %d times before first period ended, want 0", got)
+		}
+		if _, err := v.Advance(time.Nanosecond); err != nil {
+			t.Fatal(err)
+		}
+		ex.RunUntilQuiet()
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("Statfs called %d times at first period after -1h wall jump, want 1", got)
+		}
+		if _, err := v.Advance(RefreshInterval); err != nil {
+			t.Fatal(err)
+		}
+		ex.RunUntilQuiet()
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("Statfs called %d times after 2 periods with -1h wall jump, want 2", got)
+		}
+	})
+}

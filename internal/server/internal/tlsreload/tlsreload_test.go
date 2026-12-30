@@ -185,7 +185,7 @@ func TestReloadSkipsUnchangedLogsTransitionsAndRunsPeriodically(t *testing.T) {
 		// Periodic 1-minute maintenance reload swaps in certB/keyB on virtual time.
 		clk := clock.NewVirtual(clock.Real{})
 		ex := backgroundtest.New(t, clk)
-		r.Start(ex, clk, func(err error) { t.Errorf("unexpected reload task failure: %v", err) })
+		r.Start(ex, func(err error) { t.Errorf("unexpected reload task failure: %v", err) })
 		defer func() {
 			if cerr := r.Close(); cerr != nil {
 				t.Errorf("Close: %v", cerr)
@@ -201,6 +201,35 @@ func TestReloadSkipsUnchangedLogsTransitionsAndRunsPeriodically(t *testing.T) {
 		backgroundtest.RunFor(t, ex, clk, time.Nanosecond)
 		if r.cert.Load() == initialPtr || len(r.CertExpiry()) != 1 || !r.CertExpiry()[0].NotAfter.Equal(expB) {
 			t.Fatalf("after 1m reload, CertExpiry = %+v, want server at %v", r.CertExpiry(), expB)
+		}
+	})
+}
+
+func TestPeriodicReloadRunsTwiceAfterBackwardWallJump(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fsys := vfs.NewMem()
+		v := clock.NewVirtual(clock.Real{})
+		v.Freeze()
+		base := v.Now().UTC().Truncate(time.Second)
+		certA, keyA := generateCertPair(t, "a", base.Add(24*time.Hour))
+		writeFile(t, fsys, "cert.pem", certA)
+		writeFile(t, fsys, "key.pem", keyA)
+
+		r, err := Open(fsys, "cert.pem", "key.pem", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ex := backgroundtest.New(t, v)
+		r.Start(ex, func(err error) { t.Errorf("unexpected reload task failure: %v", err) })
+		defer func() {
+			if cerr := r.Close(); cerr != nil {
+				t.Errorf("Close: %v", cerr)
+			}
+		}()
+
+		ran := backgroundtest.RunFor(t, ex, v, 2*ReloadInterval)
+		if got := ran[taskName]; got != 2 {
+			t.Fatalf("reload ran %d times in 2 intervals, want 2", got)
 		}
 	})
 }

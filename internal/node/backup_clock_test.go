@@ -32,16 +32,16 @@ import (
 // at W.
 func TestNodeStartWithClockAheadRespectsPersistedDeletable(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		v := clock.NewVirtual(clock.Real{})
-		sc := &wallShiftClock{base: v}
+		sc := &wallShiftClock{base: clock.Real{}}
+		v := clock.NewVirtual(sc)
 		mem := vfs.NewMem()
 		store := objstore.NewMem()
 		h, _, codes := testHalter()
 		retention := 14 * 24 * time.Hour
 
-		ex1 := backgroundtest.New(t, sc)
+		ex1 := backgroundtest.New(t, v)
 		n1, err := Open(Options{
-			FS: mem, Dir: "/data", Clock: sc, Stop: h.Stop, Executor: ex1,
+			FS: mem, Dir: "/data", Clock: v, Stop: h.Stop, Executor: ex1,
 			SegmentSize: 1,
 			Backup:      &backup.Options{Store: store, URL: "mem://dest", Retention: retention},
 		})
@@ -56,7 +56,7 @@ func TestNodeStartWithClockAheadRespectsPersistedDeletable(t *testing.T) {
 			"CREATE TABLE t (id INT64, PRIMARY KEY (id))",
 			"INSERT INTO t (id) VALUES (1)",
 		)
-		tWrite := sc.Now().UTC()
+		tWrite := v.Now().UTC()
 		backgroundtest.RunFor(t, ex1, v, 5*time.Second)
 		if err := n1.Close(context.Background(), true); err != nil {
 			t.Fatal(err)
@@ -67,9 +67,9 @@ func TestNodeStartWithClockAheadRespectsPersistedDeletable(t *testing.T) {
 
 		// Jump W 20 days ahead before restarting; persisted uptime file stays at day 0.
 		sc.setOffset(20 * 24 * time.Hour)
-		ex2 := backgroundtest.New(t, sc)
+		ex2 := backgroundtest.New(t, v)
 		n2, err := Open(Options{
-			FS: mem, Dir: "/data", Clock: sc, Stop: h.Stop, Executor: ex2,
+			FS: mem, Dir: "/data", Clock: v, Stop: h.Stop, Executor: ex2,
 			SegmentSize: 1,
 			Backup:      &backup.Options{Store: store, URL: "mem://dest", Retention: retention},
 		})
@@ -97,13 +97,13 @@ func TestNodeStartWithClockAheadRespectsPersistedDeletable(t *testing.T) {
 		restoredFS := vfs.NewMem()
 		if _, err := backup.Restore(t.Context(), backup.RestoreOptions{
 			FS: restoredFS, Store: store, DataDir: "/restored",
-			ToTime: opt.Some(tWrite.Add(time.Second)), Clock: sc,
+			ToTime: opt.Some(tWrite.Add(time.Second)), Clock: v,
 		}); err != nil {
 			t.Fatalf("restore day-0 write after clock-ahead restart: %v", err)
 		}
-		exR := backgroundtest.New(t, sc)
+		exR := backgroundtest.New(t, v)
 		nR, err := Open(Options{
-			FS: restoredFS, Dir: "/restored", Clock: sc, Stop: h.Stop, Executor: exR,
+			FS: restoredFS, Dir: "/restored", Clock: v, Stop: h.Stop, Executor: exR,
 			SegmentSize: 1,
 		})
 		if err != nil {
@@ -377,15 +377,15 @@ func tryNextEvent(w *delivery.Worker) (delivery.Delivered, bool) {
 
 func TestPlannedStopCloseCutRecordsWallDateWhenClockSteppedBack(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		v := clock.NewVirtual(clock.Real{})
-		sc := &wallShiftClock{base: v}
+		sc := &wallShiftClock{base: clock.Real{}}
+		v := clock.NewVirtual(sc)
 		mem := vfs.NewMem()
 		store := objstore.NewMem()
 		h, _, codes := testHalter()
 
-		ex := backgroundtest.New(t, sc)
+		ex := backgroundtest.New(t, v)
 		n, err := Open(Options{
-			FS: mem, Dir: "/data", Clock: sc, Stop: h.Stop, Executor: ex,
+			FS: mem, Dir: "/data", Clock: v, Stop: h.Stop, Executor: ex,
 			SegmentSize: 1,
 			Backup:      &backup.Options{Store: store, URL: "mem://dest", Retention: 24 * time.Hour},
 		})
@@ -407,8 +407,8 @@ func TestPlannedStopCloseCutRecordsWallDateWhenClockSteppedBack(t *testing.T) {
 
 		// Step W back to real virtual time immediately before planned stop so
 		// only closeCutAtStop observes W < cut.
-		tBack := v.Now().UTC()
 		sc.setOffset(0)
+		tBack := v.Now().UTC()
 		if err := n.Close(t.Context(), true); err != nil {
 			t.Fatal(err)
 		}
@@ -418,7 +418,7 @@ func TestPlannedStopCloseCutRecordsWallDateWhenClockSteppedBack(t *testing.T) {
 
 		rfs := vfs.NewMem()
 		res, err := backup.Restore(t.Context(), backup.RestoreOptions{
-			FS: rfs, Store: store, DataDir: "/restored", Clock: sc,
+			FS: rfs, Store: store, DataDir: "/restored", Clock: v,
 		})
 		if err != nil {
 			t.Fatalf("restore after planned stop: %v", err)

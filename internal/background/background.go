@@ -18,11 +18,11 @@
 //
 // The owner of a task registers it with Executor.Register. A step does a
 // bounded amount of work, and returns a Next: the task has work again now,
-// once a duration passed, or only when something wakes or schedules it. A
-// step never waits for time: it returns the time instead. A step can wait for
-// a stage, for a lock of a request, or for the disk. It never waits for
-// another task, because in the stepped mode that task runs only when the test
-// asks for it.
+// once a duration passed, once Elapsed reaches a reading, or only when
+// something wakes or schedules it. A step never waits for time: it returns
+// the time instead. A step can wait for a stage, for a lock of a request, or
+// for the disk. It never waits for another task, because in the stepped mode
+// that task runs only when the test asks for it.
 //
 // The steps of one task never overlap. The steps of different tasks run at
 // the same time in the free mode.
@@ -57,14 +57,16 @@
 // # Durations
 //
 // A task can only wait for a duration (Next.After) that passes after the
-// step. The executor measures it as Elapsed does: on Clock.MonoNow in the
-// stepped mode, so that a test moves through it with the monotonic reading of
-// the clock; and in the free mode on OS monotonic time plus advances of test
-// clocks (testport os_clock advances and clock.Virtual advances), never on the
-// wall clock or a frozen Virtual, so that a clock that goes back, stops, or
-// freezes neither delays it nor holds it. While a clock.Virtual is frozen,
-// the executor applies the 10ms floor described below to repeated Next.After
-// waits at the same monotonic reading.
+// step, or until Elapsed reaches a reading (Next.Until). The executor
+// measures both as Elapsed does: on Clock.MonoNow in the stepped mode, so that
+// a test moves through them with the monotonic reading of the clock; and in
+// the free mode on OS monotonic time plus advances of test clocks (testport
+// os_clock advances and clock.Virtual advances), never on the wall clock or a
+// frozen Virtual, so that a clock that goes back, stops, or freezes neither
+// delays them nor holds them. Next.Until avoids shifting a deadline when time
+// advances between a step reading Elapsed and the step returning. While a
+// clock.Virtual is frozen, the executor applies the 10ms floor described below
+// to repeated waits at the same monotonic reading.
 //
 // In the free mode, the goroutine of the timer waits on one timer from
 // clock.NewElapsedTimer, for the earliest end of the durations of the tasks
@@ -270,10 +272,10 @@ func New(o Options) *Executor {
 }
 
 // Elapsed returns the time that passed since New, as the executor measures
-// Next.After: on Clock.MonoNow in the stepped mode, and in the free mode on
-// OS monotonic time plus advances of test clocks. A step that spaces work out
-// over several steps, such as a pace that began in an earlier step, takes the
-// readings of Elapsed, and returns the rest of the time as After.
+// Next.After and Next.Until: on Clock.MonoNow in the stepped mode, and in the
+// free mode on OS monotonic time plus advances of test clocks. A step that
+// waits for a deadline computed from Elapsed returns that reading as
+// Next.Until so advances before the step returns do not push the wait later.
 func (e *Executor) Elapsed() time.Duration {
 	if e.stepped {
 		return e.clock.MonoNow().Sub(e.startedMono)

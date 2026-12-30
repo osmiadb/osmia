@@ -17,9 +17,9 @@ import (
 const frozenWaitBackoff = 10 * time.Millisecond
 
 // Next says when a task has work again. A step returns it. When More is
-// false and After is not positive, the task has work only when something wakes
-// or schedules it. When More is true, the task has work now and After is
-// ignored.
+// false, After is not positive, and Until is absent, the task has work only
+// when something wakes or schedules it. When More is true, the task has work
+// now and After and Until are ignored.
 type Next struct {
 	// More is true when the task has work now: its next step runs without a
 	// wake or a wait.
@@ -28,6 +28,12 @@ type Next struct {
 	// the step before the task has work. The executor measures it as Elapsed
 	// does.
 	After time.Duration
+	// Until, when present, is the reading of Executor.Elapsed at which the
+	// task has work again. If Elapsed has already reached Until when the step
+	// ends, the task runs again at once. It avoids shifting a deadline when
+	// time advances between reading Elapsed and returning from the step.
+	// Setting both a positive After and a present Until panics.
+	Until opt.Val[time.Duration]
 }
 
 // Step is one step of a task. It does a bounded amount of work, and returns
@@ -249,34 +255,66 @@ func (e *Executor) removeLocked(t *task) {
 	e.cond.Broadcast()
 }
 
-// waitLocked makes t wait for the duration that next says, or makes t idle.
-// The caller holds the lock of e.
-func (e *Executor) waitLocked(t *task, next Next) {
-	switch {
-	case next.After > 0 && e.stepped:
-		t.waitMono = opt.None[clock.Mono]()
-		end := e.clock.MonoNow().Add(next.After)
-		t.exactEnd, t.clockEnd = end, end
-		e.holdElapsingLocked(t, end)
-	case next.After > 0:
-		elapsed := clock.ElapsedNow(e.clock)
-		t.exactEnd = elapsed.Add(next.After)
-		mono := e.clock.MonoNow()
-		t.clockEnd = mono.Add(next.After)
-		end := t.exactEnd
-		if v, ok := e.clock.(*clock.Virtual); ok && v.Read().Frozen {
-			if prev, has := t.waitMono.Get(); has && mono == prev {
-				end = elapsed.Add(max(next.After, frozenWaitBackoff))
-			}
-			t.waitMono = opt.Some(mono)
-		} else {
-			t.waitMono = opt.None[clock.Mono]()
+// waitLocked makes t wait for the duration or elapsed deadline that next says,
+// or makes t idle. It returns false when next.Until already passed so the
+// caller runs the task again at once. The caller holds the lock of e.
+func (e *Executor) waitLocked(t *task, next Next) bool {
+	var rem time.Duration
+	var curMono, exactEnd clock.Mono
+	if until, ok := next.Until.Get(); ok {
+		if next.After > 0 {
+			// Precondition: callers do not combine a positive After with Until.
+			panic(fmt.Sprintf("wait for the background task %q: Next sets both After (%s) and Until (%s)", t.name, next.After, until))
 		}
-		e.holdElapsingLocked(t, end)
-	default:
-		t.waitMono = opt.None[clock.Mono]()
-		t.state = idle
+		if e.stepped {
+			if until <= e.clock.MonoNow().Sub(e.startedMono) {
+				return false
+			}
+			t.waitMono = opt.None[clock.Mono]()
+			end := e.startedMono.Add(until)
+			t.exactEnd, t.clockEnd = end, end
+			e.holdElapsingLocked(t, end)
+			return true
+		}
+		curMono = clock.ElapsedNow(e.clock)
+		elapsed := curMono.Sub(e.startedEnd)
+		if until <= elapsed {
+			return false
+		}
+		rem = until - elapsed
+		exactEnd = e.startedEnd.Add(until)
+	} else {
+		switch {
+		case next.After <= 0:
+			t.waitMono = opt.None[clock.Mono]()
+			t.state = idle
+			return true
+		case e.stepped:
+			t.waitMono = opt.None[clock.Mono]()
+			end := e.clock.MonoNow().Add(next.After)
+			t.exactEnd, t.clockEnd = end, end
+			e.holdElapsingLocked(t, end)
+			return true
+		default:
+			curMono = clock.ElapsedNow(e.clock)
+			rem = next.After
+			exactEnd = curMono.Add(next.After)
+		}
 	}
+	t.exactEnd = exactEnd
+	mono := e.clock.MonoNow()
+	t.clockEnd = mono.Add(rem)
+	end := exactEnd
+	if v, ok := e.clock.(*clock.Virtual); ok && v.Read().Frozen {
+		if prev, has := t.waitMono.Get(); has && mono == prev {
+			end = curMono.Add(max(rem, frozenWaitBackoff))
+		}
+		t.waitMono = opt.Some(mono)
+	} else {
+		t.waitMono = opt.None[clock.Mono]()
+	}
+	e.holdElapsingLocked(t, end)
+	return true
 }
 
 // holdElapsingLocked puts t into e.elapsing until end. The caller holds the
@@ -366,11 +404,13 @@ func (e *Executor) endStepLocked(t *task, next Next, err error) (again, report b
 		e.beginReportLocked(t)
 		return false, true
 	case !next.More && !t.awake.Load():
-		e.waitLocked(t, next)
-		return false, false
+		if e.waitLocked(t, next) {
+			return false, false
+		}
 	}
-	// Preserve waitMono across Next.More so multi-step passes (such as
-	// scanning shards before waiting) still back off on a frozen Virtual.
+	// Preserve waitMono across Next.More and already-elapsed Next.Until so
+	// multi-step passes (such as scanning shards before waiting) still back
+	// off on a frozen Virtual.
 	if t.awake.Load() {
 		t.waitMono = opt.None[clock.Mono]()
 	}

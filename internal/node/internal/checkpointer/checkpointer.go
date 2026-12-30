@@ -423,7 +423,7 @@ func (c *Checkpointer) timerStep(context.Context) (background.Next, error) {
 		return background.Next{}, nil
 	}
 	if now := c.executor.Elapsed(); now < due {
-		return background.Next{After: due - now}, nil
+		return background.Next{Until: opt.Some(due)}, nil
 	}
 	c.dueMu.Lock()
 	due, hasDue = c.dueAt.Get()
@@ -440,7 +440,7 @@ func (c *Checkpointer) timerStep(context.Context) (background.Next, error) {
 		return background.Next{}, nil
 	}
 	c.dueMu.Unlock()
-	return background.Next{After: due - now}, nil
+	return background.Next{Until: opt.Some(due)}, nil
 }
 
 func (c *Checkpointer) loop(ctx context.Context) error {

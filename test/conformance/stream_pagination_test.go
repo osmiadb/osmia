@@ -1,10 +1,12 @@
 package conformance
 
 import (
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"connectrpc.com/connect/v2"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
@@ -407,4 +409,94 @@ func TestStreamPaginationWithTheSQLCommand(t *testing.T) {
 	}
 	r := sqlCLI(t, s, "", "--page-size", "2", "-c", "CROSS TENANT SELECT type FROM tev ORDER BY _seq")
 	r.wantExit(t, 1)
+}
+
+// A write transaction that reads a reverse stream page (ORDER BY _seq DESC
+// with next_page_token, or ORDER BY _seq with prev_page_token) using a token
+// from a newer snapshot conflicts with TX_CONFLICT when late async events
+// exceeding the tenant's prior emit delay arrive below the upper _emitted_at
+// bound and inside the page's range.
+func TestStreamPaginationNewerTokenConflictsOnLateEvents(t *testing.T) {
+	parallel(t)
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
+		for _, tc := range []struct {
+			name    string
+			orderBy string
+			ascPrev bool
+		}{
+			{"desc_next_page_token", " ORDER BY _seq DESC", false},
+			{"asc_prev_page_token", " ORDER BY _seq", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s := startIn(t, c.configuration)
+				cl := newClient(t, s, c.entryPoint)
+				cl.execDDL(t, sqlStep("CREATE STREAM ev (typ STRING)"), sqlStep("CREATE TABLE summary (id INT64, n INT64, PRIMARY KEY (id))"))
+				cl.emitIn(t, "", sqlStep("EMIT INTO ev (typ) VALUES ('a')"), sqlStep("EMIT INTO ev (typ) VALUES ('b')"))
+				controlled(t, cl, "PAUSE OUTBOX", true)
+				cl.emitIn(t, "", sqlStep("EMIT ASYNC INTO ev (typ) VALUES ('late1')"), sqlStep("EMIT ASYNC INTO ev (typ) VALUES ('late2')"))
+				// Wait for the server clock to tick past late1 and late2
+				// so 'after' gets a strictly later _emitted_at.
+				serverNow := func() time.Time {
+					return cl.queryNotRecorded(t, "", "SELECT NOW()")[0].GetValues()[0].GetTimestampValue().AsTime()
+				}
+				emitDone := serverNow()
+				eventually(t, "server clock to advance past late async emits", func() bool {
+					return serverNow().After(emitDone)
+				})
+				after := cl.emitIn(t, "", sqlStep("EMIT INTO ev (typ) VALUES ('after') RETURNING _emitted_at"))
+				hi := after[0].GetRows().GetRows()[0].GetValues()[0].GetTimestampValue().AsTime()
+				sql := "SELECT _seq, typ FROM ev WHERE _emitted_at < TIMESTAMP '" + hi.UTC().Format(time.RFC3339Nano) + "'" + tc.orderBy
+				count := func() int64 {
+					return cl.queryNotRecorded(t, "", "SELECT count(*) FROM ev")[0].GetValues()[0].GetInt64Value()
+				}
+				pageRows := func(rows []*osmiav1.Row) []string {
+					out := make([]string, len(rows))
+					for i, r := range rows {
+						out[i] = fmt.Sprintf("%d:%s", r.GetValues()[0].GetUint64Value(), r.GetValues()[1].GetStringValue())
+					}
+					return out
+				}
+				query := func(size uint32, tok string) ([]string, string, string) {
+					res := queryPageNotRecorded(t, cl, &osmiav1.QueryRequest{Sql: sql, PageSize: size, PageToken: tok})
+					return pageRows(res.GetRows()), res.GetNextPageToken(), res.GetPrevPageToken()
+				}
+
+				have := count()
+				tx := cl.begin(t, &osmiav1.BeginTx{})
+				controlled(t, cl, "RESUME OUTBOX", true)
+				eventually(t, "both late async events to arrive", func() bool { return count() >= have+2 })
+
+				// Another client reads the same query and passes a token newer than tx's snapshot.
+				var tok string
+				if tc.ascPrev {
+					all, _, _ := query(100, "")
+					if len(all) < 2 {
+						t.Fatalf("expected at least 2 rows after delivery, got %v", all)
+					}
+					_, next, _ := query(uint32(len(all)-1), "")
+					_, _, tok = query(10, next)
+				} else {
+					_, tok, _ = query(1, "")
+				}
+				if tok == "" {
+					t.Fatal("expected non-empty page token from newer snapshot")
+				}
+
+				in := pageRows(tx.run(t, pageStep(sql, 10, tok)).GetRows().GetRows())
+				tx.run(t, sqlStep("INSERT INTO summary (id, n) VALUES (1, $p1)", int64Value(int64(len(in)))))
+				got := tx.commit(t)
+				serial, _, _ := query(10, tok)
+				if slices.Equal(in, serial) {
+					t.Fatalf("test setup did not place late event inside page range: in_tx=%v serial=%v", in, serial)
+				}
+				wantError(t, "commit after reading newer reverse page token", got, connect.CodeAborted, "TX_CONFLICT", map[string]string{
+					"objectType":   "STREAM",
+					"objectName":   "public.ev",
+					"keyType":      "EVENT_SEQ",
+					"rangeColumns": "_emitted_at",
+					"path":         "ev",
+				})
+			})
+		}
+	}))
 }

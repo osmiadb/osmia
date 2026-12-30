@@ -456,11 +456,6 @@
 //   - A node with a wrong clock gives wrong dates while it leads, while the
 //     order stays right.
 //   - A clock before 1970 or after 2262 can stop the server.
-//   - The time inside a UUIDv7 follows the stamp, so after a clock that ran
-//     ahead it stays ahead until W passes it.
-//   - A node with a wrong clock gives wrong dates while it leads, while the
-//     order stays right.
-//   - A clock before 1970 or after 2262 can stop the server.
 //   - After a step back, commit dates go back by its length. Dates of
 //     neighbouring commits can swap, also after a small step, and planned
 //     times in between come again. Event order is in _seq.

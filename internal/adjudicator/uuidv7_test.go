@@ -63,14 +63,14 @@ func TestUUIDv7GrowsInTheOrderOfTheCallsWhileTheClockGoesBack(t *testing.T) {
 	}
 }
 
-// A UUID holds the millisecond of the leader time. While the clock stays
-// behind the leader time, the UUIDs keep its millisecond, and still grow.
-func TestUUIDv7HoldsTheMillisecondOfTheLeaderTime(t *testing.T) {
+// A UUID holds the millisecond of the stamp. While the clock stays
+// behind the stamp, the UUIDs keep its millisecond, and still grow.
+func TestUUIDv7HoldsTheMillisecondOfTheStamp(t *testing.T) {
 	base := &setClock{now: t0.Add(1500 * time.Microsecond)}
 	l := adjudicator.NewLeaderClock(base, opt.None[ids.Stamp]())
 	first := l.NewV7()
 	if got, want := millisOf(first), t0.Add(time.Millisecond).UnixMilli(); got != want {
-		t.Fatalf("the leader time is %v, and the UUID holds the millisecond %d, want %d", l.StampNow(), got, want)
+		t.Fatalf("the stamp is %v, and the UUID holds the millisecond %d, want %d", l.StampNow(), got, want)
 	}
 	base.set(t0.Add(-time.Hour))
 	second := l.NewV7()

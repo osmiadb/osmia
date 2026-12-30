@@ -37,6 +37,14 @@ func (*scheduleDecider) blockingTick(ids.ObjectID, [16]byte, ids.StreamSeq) kvst
 	return kvstage.Missing[struct{}]()
 }
 
+type receiverStamps struct{}
+
+func newReceiverStamps(opt.Val[ids.Stamp]) receiverStamps { return receiverStamps{} }
+
+func (*receiverStamps) took(ids.Stamp) {}
+
+func (*receiverStamps) last() opt.Val[ids.Stamp] { return opt.None[ids.Stamp]() }
+
 func unadvancedReceiverStamp(_ []commitrequest.StreamOp, _ opt.Val[ids.Stamp], stamp ids.Stamp) ids.Stamp {
 	return stamp
 }

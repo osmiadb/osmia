@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -27,7 +28,7 @@ func TestCommitterStartTakesTheSendThatTheFirstPassGaveTheCommit(t *testing.T) {
 	}
 	tr := NewTracker(len(ops))
 	for _, lsn := range []logentry.LSN{3, 7, 9} {
-		tr.RecordCommit(lsn, opt.Some(base))
+		tr.RecordCommit(lsn, opt.Some(NewCommitClock(base, ids.StampOf(base))))
 	}
 	tr.idem.Marker[0], tr.idem.Marker[1], tr.idem.Marker[2] = 1, 1, 1
 	stmts := make([][]syntax.Statement, len(ops))
@@ -180,10 +181,10 @@ func TestCheckOutcomesAttributesResendsOfAReuseProbe(t *testing.T) {
 			}
 			for _, lsn := range c.commits {
 				if c.purged && lsn > 5 {
-					tr.RecordCommit(5, opt.None[time.Time]())
+					tr.RecordCommit(5, opt.None[CommitClock]())
 					tr.RecordMarkerCommit(ops, 5, purgeOp)
 				}
-				tr.RecordCommit(lsn, opt.Some(time.Date(2026, 1, 1, 0, 0, int(lsn), 0, time.UTC)))
+				tr.RecordCommit(lsn, opt.Some(NewCommitClock(time.Date(2026, 1, 1, 0, 0, int(lsn), 0, time.UTC), ids.StampOf(time.Date(2026, 1, 1, 0, 0, int(lsn), 0, time.UTC)))))
 				tr.RecordMarkerCommit(ops, lsn, 0)
 			}
 			tr.BuildPurgeIndex(ops, stmts, nil, false, nil)

@@ -137,13 +137,9 @@ func (a *Adjudicator) entryMeta(changesCatalog, hasTarget bool, target logentry.
 // gate room via journalroom, tracks appended tickets and LSNs, and maps
 // Journal errors.
 //
-// lastStamp is the stamp of the last entry of the shard: the one of the last
-// entry that the Journal took, or before the first, the one of the last entry
-// before the term.
-//
-// Only the holder of serial reads or writes appended, lastTicket, and
-// lastStamp and calls try, append, or waitRoom. appendedAtomic mirrors appended for concurrent
-// readers.
+// Only the holder of serial reads or writes appended, lastTicket, and receiver
+// and calls try, append, or waitRoom. appendedAtomic mirrors appended for
+// concurrent readers.
 type entryAppender struct {
 	journal        Journal
 	waits          *waits
@@ -154,7 +150,7 @@ type entryAppender struct {
 	notLeader      error
 	appended       logentry.LSN
 	lastTicket     logentry.Ticket
-	lastStamp      opt.Val[ids.Stamp]
+	receiver       receiverStamps
 	appendedAtomic atomic.Uint64
 }
 
@@ -258,7 +254,7 @@ func (e *entryAppender) try(ctx context.Context, stamp ids.Stamp, date ids.Epoch
 		return e.journal.Append(ctx, data)
 	})
 	if _, ok := res.(logentry.Accepted); ok {
-		e.lastStamp = opt.Some(stamp)
+		e.receiver.took(stamp)
 	}
 	return res, err
 }
@@ -296,7 +292,7 @@ func (e *entryAppender) appendEntry(ctx context.Context, stamp ids.Stamp, date i
 	if err != nil {
 		return logentry.Ticket{}, err
 	}
-	e.lastStamp = opt.Some(stamp)
+	e.receiver.took(stamp)
 	return accepted.Ticket, nil
 }
 

@@ -168,7 +168,7 @@ func (h *dlqTestHarness) insertEntryBytes(op int, n byte, payload []byte, more [
 	}
 	events := append([]logentry.Mutation{logentry.StreamAppend{Stream: 1, Events: [][]byte{data}}}, more...)
 	h.lsn++
-	h.c.idem.RecordCommit(h.lsn, opt.Some(time.UnixMicro(h.now)))
+	h.c.idem.RecordCommit(h.lsn, opt.Some(idempotency.NewCommitClock(time.UnixMicro(h.now), ids.StampOf(time.UnixMicro(h.now)))))
 	h.c.shardOf[h.lsn] = shardA
 	h.c.idem.RecordMarkerCommit(h.c.ops, h.lsn, op)
 	if h.lsn == 1 {
@@ -188,7 +188,7 @@ func (h *dlqTestHarness) insertEntryBytes(op int, n byte, payload []byte, more [
 func (h *dlqTestHarness) entry(op int, muts ...logentry.Mutation) {
 	h.t.Helper()
 	h.lsn++
-	h.c.idem.RecordCommit(h.lsn, opt.Some(time.UnixMicro(h.now)))
+	h.c.idem.RecordCommit(h.lsn, opt.Some(idempotency.NewCommitClock(time.UnixMicro(h.now), ids.StampOf(time.UnixMicro(h.now)))))
 	h.c.shardOf[h.lsn] = shardA
 	if op >= 0 {
 		h.c.idem.RecordMarkerCommit(h.c.ops, h.lsn, op)
@@ -338,7 +338,7 @@ func TestTheChecksOfTheConsumersTakeAnInsertIntoTheDLQThatPassesItsMaxSize(t *te
 			t.Fatal(err)
 		}
 		h.lsn++
-		h.c.idem.RecordCommit(h.lsn, opt.Some(time.UnixMicro(h.now)))
+		h.c.idem.RecordCommit(h.lsn, opt.Some(idempotency.NewCommitClock(time.UnixMicro(h.now), ids.StampOf(time.UnixMicro(h.now)))))
 		h.c.shardOf[h.lsn] = shardA
 		ch1 := txmodel.NewEntryChanges()
 		ch1.Events = []logentry.Mutation{logentry.StreamAppend{Stream: 1, Events: [][]byte{e1Data}}, visiblePut(t, streamEventOf{1, e1}, 0)}

@@ -223,11 +223,11 @@ func (h *streamHistory) checker() *TxChecker {
 	pos := map[[16]byte]uint64{}
 	for k, cm := range h.commits {
 		lsn := logentry.LSN(k + 1)
-		var lt opt.Val[time.Time]
+		var clock opt.Val[idempotency.CommitClock]
 		if cm.leader != 0 {
-			lt = opt.Some(time.UnixMicro(cm.leader))
+			clock = opt.Some(idempotency.NewCommitClock(time.UnixMicro(cm.leader), ids.StampOf(time.UnixMicro(cm.leader))))
 		}
-		c.idem.RecordCommit(lsn, lt)
+		c.idem.RecordCommit(lsn, clock)
 		c.shardOf[lsn] = ids.ShardID(cm.shard)
 		if cm.op >= 0 {
 			if len(cm.sends) > 0 && c.idem.Index().Group[cm.op] < 0 {

@@ -165,13 +165,9 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *txmodel.EntryChang
 		}
 	}
 	leaderTime := c.idem.LeaderTime(lsn)
-	commitStamp, hasStamp := c.idem.LeaderStamp(lsn)
-	if !hasStamp {
-		commitStamp = ids.StampOf(leaderTime)
-	}
-	var optStamp opt.Val[ids.Stamp]
-	if hasStamp || !leaderTime.IsZero() {
-		optStamp = opt.Some(commitStamp)
+	var commitStamp opt.Val[ids.Stamp]
+	if s, ok := c.idem.LeaderStamp(lsn); ok {
+		commitStamp = opt.Some(s)
 	}
 	b := txmodel.NewBatchRun(c.batchConfig(txmodel.BatchRunConfig{
 		Model:        c.model,
@@ -187,7 +183,7 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *txmodel.EntryChang
 		EmitResult:   nil,
 		DLQFails:     nil,
 	}, leaderTime, lsn))
-	b.SetLeaderStamp(optStamp)
+	b.SetLeaderStamp(commitStamp)
 	if ex, ok := op.Request.ExecuteTx(); ok {
 		txmodel.RecordSettlements(b, ex.Settlements)
 	}

@@ -154,11 +154,8 @@ func checkOneTransaction(h *checkcore.HistoryIndex, f *checkcore.Findings, v IDV
 	}
 	if len(v.Ts) > 0 && v.Ts[0].Timestamp != nil {
 		now, err := history.ParseTimestamp(*v.Ts[0].Timestamp)
-		commit := h.LeaderTime[v.LSN]
-		if stamp, ok := h.LeaderStamp[v.LSN]; ok {
-			commit = stamp.Time()
-		}
-		if err == nil && now.After(commit.Truncate(time.Microsecond).Add(time.Microsecond-1)) {
+		stamp, ok := h.LeaderStamp[v.LSN]
+		if commit := stamp.Time(); ok && err == nil && now.After(commit.Truncate(time.Microsecond).Add(time.Microsecond-1)) {
 			f.AddViolation("TX-7", "the transaction of operation %d wrote the value %s of NOW(), which is after its commit stamp %s at LSN %d", op, *v.Ts[0].Timestamp, commit.Format(time.RFC3339Nano), v.LSN)
 		}
 	}

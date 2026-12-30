@@ -103,17 +103,28 @@ func (t *Tracker) PurgeIndex(ops []history.Op, stmts [][]syntax.Statement, refus
 	return t.purges
 }
 
-// RecordCommit appends lsn to the commit ledger and stores leaderTime when present.
-func (t *Tracker) RecordCommit(lsn logentry.LSN, leaderTime opt.Val[time.Time]) {
-	t.lsns = append(t.lsns, lsn)
-	if at, ok := leaderTime.Get(); ok {
-		t.leaderTime[lsn] = at
-	}
+// CommitClock holds the times of one commit: the date of its entry and its
+// monotonic commit stamp. NewCommitClock takes both, so a commit has both or
+// neither.
+type CommitClock struct {
+	date  time.Time
+	stamp ids.Stamp
 }
 
-// RecordCommitStamp records the monotonic commit stamp of lsn.
-func (t *Tracker) RecordCommitStamp(lsn logentry.LSN, stamp ids.Stamp) {
-	t.leaderStamp[lsn] = stamp
+// NewCommitClock returns the times of a commit whose entry has the date date
+// and the commit stamp stamp.
+func NewCommitClock(date time.Time, stamp ids.Stamp) CommitClock {
+	return CommitClock{date: date, stamp: stamp}
+}
+
+// RecordCommit appends lsn to the commit ledger and stores its times when
+// present.
+func (t *Tracker) RecordCommit(lsn logentry.LSN, clock opt.Val[CommitClock]) {
+	t.lsns = append(t.lsns, lsn)
+	if at, ok := clock.Get(); ok {
+		t.leaderTime[lsn] = at.date
+		t.leaderStamp[lsn] = at.stamp
+	}
 }
 
 // RecordMarkerCommit attributes lsn to representative op i and all sends of its marker.

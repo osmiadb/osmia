@@ -10,6 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
@@ -251,8 +252,9 @@ func eventHeldScope(ev checkcore.StreamEventView) [2]checkcore.HeldScope {
 // statements of the objects in ddl. add adds a violation about the entry.
 // commitStamp is the entry's monotonic commit stamp, which upper-bounds
 // DEFAULT NOW() even when the wall clock stepped backward before commit.
+// Without it, DEFAULT NOW() has no upper bound.
 func (c *Checker) CheckEventAlters(
-	commitStamp ids.Stamp,
+	commitStamp opt.Val[ids.Stamp],
 	ddl *sqlmodel.DDLBatch,
 	ch AlterChanges,
 	add func(invariant, format string, args ...any),
@@ -301,14 +303,16 @@ func (c *Checker) CheckEventAlters(
 			}
 			origin, _ := gotShape.Origin(w.ID)
 			v, err := checkcore.OriginValue(cols[pos])
+			var at time.Time
+			if err == nil && v.Timestamp != nil {
+				at, err = history.ParseTimestamp(*v.Timestamp)
+			}
 			if err != nil || v.Timestamp == nil {
 				add("TX-3", "gives the column %s of the %s %s, which ADD COLUMN added with the DEFAULT NOW(), the value %s in the events from before it, which is no time", w.Name, got.Kind(), a.From, origin)
 				continue
 			}
-			at, err := history.ParseTimestamp(*v.Timestamp)
-			commitTime := commitStamp.Time()
-			if err != nil || at.After(commitTime.Truncate(time.Microsecond).Add(time.Microsecond-1)) {
-				add("TX-7", "gives the column %s of the %s %s, which ADD COLUMN added with the DEFAULT NOW(), the time %s in the events from before it, after the commit stamp %s of the entry", w.Name, got.Kind(), a.From, *v.Timestamp, commitTime)
+			if stamp, ok := commitStamp.Get(); ok && at.After(stamp.Time().Truncate(time.Microsecond).Add(time.Microsecond-1)) {
+				add("TX-7", "gives the column %s of the %s %s, which ADD COLUMN added with the DEFAULT NOW(), the time %s in the events from before it, after the commit stamp %s of the entry", w.Name, got.Kind(), a.From, *v.Timestamp, stamp.Time())
 			}
 			want.SetOrigin(w.ID, origin)
 			addOrigin(v)

@@ -845,7 +845,7 @@ func checkColumnBackfillChunk(m *Model, tbl *catalog.Table, colID catalog.Column
 					add("TX-2", "column backfill chunk on table %d wrote invalid timestamp %s for column %s of row %x", tbl.ID, *got.Timestamp, targetCol.Name, []byte(rk))
 				} else if stamp, ok := commitStamp.Get(); ok {
 					if commit := stamp.Time(); ts.After(commit.Truncate(time.Microsecond).Add(time.Microsecond - 1)) {
-						add("TX-2", "column backfill chunk on table %d wrote future timestamp %s after commit stamp %s for column %s of row %x", tbl.ID, *got.Timestamp, commit.Format(time.RFC3339Nano), targetCol.Name, []byte(rk))
+						add("TX-7", "column backfill chunk on table %d wrote future timestamp %s after commit stamp %s for column %s of row %x", tbl.ID, *got.Timestamp, commit.Format(time.RFC3339Nano), targetCol.Name, []byte(rk))
 					}
 				}
 			default:

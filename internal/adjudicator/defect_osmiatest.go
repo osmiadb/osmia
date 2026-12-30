@@ -105,6 +105,22 @@ func (d *scheduleDecider) blockingTick(sched ids.ObjectID, id [16]byte, seq ids.
 	return kvstage.Ready(struct{}{})
 }
 
+// receiverStamps holds the stamp of the last entry of the shard, for
+// defectSkipsHLCAdvance: the one of the last entry that the Journal took, or
+// before the first, the one of the last entry before the term. Only the
+// holder of serial reads or writes it.
+type receiverStamps struct {
+	stamp opt.Val[ids.Stamp]
+}
+
+func newReceiverStamps(beforeTerm opt.Val[ids.Stamp]) receiverStamps {
+	return receiverStamps{stamp: beforeTerm}
+}
+
+func (r *receiverStamps) took(stamp ids.Stamp) { r.stamp = opt.Some(stamp) }
+
+func (r *receiverStamps) last() opt.Val[ids.Stamp] { return r.stamp }
+
 // unadvancedReceiverStamp returns the stamp of the entry of ops, with
 // defectSkipsHLCAdvance, in place of stamp. A delivery of EMIT ASYNC INTO
 // takes the latest stamp of its events, as a receiver does whose clock

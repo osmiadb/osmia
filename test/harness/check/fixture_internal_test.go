@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -251,7 +250,7 @@ func TestSharedLinearizeAcrossUnrelatedMetaDDL(t *testing.T) {
 		idem.Index().Group = []int{-1, -1, -1, -1, -1, -1}
 		idem.Index().Marker = []int64{1, 2, 3, 4, 5, 6}
 		for opIdx, lsn := range []logentry.LSN{lsnM1, lsnG0, lsnG1, lsnM2, lsnD0, lsnD1} {
-			idem.RecordCommit(lsn, opt.None[time.Time]())
+			idem.RecordCommit(lsn, opt.None[idempotency.CommitClock]())
 			idem.RecordMarkerCommit(synOps, lsn, opIdx)
 		}
 		c := &TxChecker{
@@ -617,7 +616,7 @@ func TestSharedLinearizeNominalTypeScope(t *testing.T) {
 			idem := idempotency.NewTracker(4)
 			idem.Index().Group = []int{-1, -1, -1, -1}
 			for opIdx, lsn := range []logentry.LSN{lsnM1, lsnCreate, lsnDrop} {
-				idem.RecordCommit(lsn, opt.None[time.Time]())
+				idem.RecordCommit(lsn, opt.None[idempotency.CommitClock]())
 				idem.RecordMarkerCommit(roOps, lsn, opIdx)
 			}
 			probes := probecheck.NewChecker(4)
@@ -702,7 +701,7 @@ func TestMatchCrossTenantInFindsWideWindowPivotMatch(t *testing.T) {
 	for idx := range c.idem.Index().Group {
 		c.idem.Index().Group[idx] = -1
 	}
-	c.idem.RecordCommit(lastSetupLSN, opt.None[time.Time]())
+	c.idem.RecordCommit(lastSetupLSN, opt.None[idempotency.CommitClock]())
 	c.idem.RecordMarkerCommit(c.ops, lastSetupLSN, 0)
 	tn0tv := c.model.Version("tn0", lastSetupLSN)
 	if tn0tv == nil || tn0tv.Table == nil {
@@ -723,7 +722,7 @@ func TestMatchCrossTenantInFindsWideWindowPivotMatch(t *testing.T) {
 			k := int64(r*10 + sIdx + 1)
 			row := []history.Value{history.StringValue(tn), history.Int64Value(k), history.StringValue(fmt.Sprintf("w-%d-%d", r, sIdx)), history.BoolValue(true), history.Int64Value(100)}
 			curRows = append(slices.Clone(curRows), row)
-			c.idem.RecordCommit(nextLSN, opt.None[time.Time]())
+			c.idem.RecordCommit(nextLSN, opt.None[idempotency.CommitClock]())
 			c.shardOf[nextLSN] = ids.ShardID(sid)
 			versions = append(versions, &txmodel.TableVersion{LSN: nextLSN, Table: tn0, Rows: slices.Clone(curRows)})
 			roundLSNs[r][sIdx] = nextLSN

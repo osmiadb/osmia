@@ -490,7 +490,7 @@ func TestTrackerCheckOutcomes(t *testing.T) {
 	idx := tr.Index()
 	idx.Group = []int{-1, -1, -1, -1}
 	idx.Marker = []int64{1, 2, 3, 4}
-	tr.RecordCommit(10, opt.None[time.Time]())
+	tr.RecordCommit(10, opt.None[idempotency.CommitClock]())
 	tr.RecordMarkerCommit(ops, 10, 1)
 	var findings checkcore.Findings
 	tr.CheckOutcomes(ops, &findings)

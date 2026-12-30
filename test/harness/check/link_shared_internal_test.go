@@ -5,7 +5,6 @@ import (
 	"errors"
 	"slices"
 	"testing"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
@@ -126,7 +125,7 @@ func TestSerialStepsPreservesPreCommitSlotOnSharedReorder(t *testing.T) {
 	idem.Index().Group = []int{-1, -1, -1, -1}
 	idem.Index().Marker = []int64{1, 2, 3, 0}
 	for opIdx, lsn := range []logentry.LSN{lsnM, lsnG1, lsnD1} {
-		idem.RecordCommit(lsn, opt.None[time.Time]())
+		idem.RecordCommit(lsn, opt.None[idempotency.CommitClock]())
 		idem.RecordMarkerCommit(ops, lsn, opIdx)
 	}
 	probes := probecheck.NewChecker(4)
@@ -243,7 +242,7 @@ func TestReorderedReadSlotsDoesNotBreakOnOtherShardCommit(t *testing.T) {
 		lsn logentry.LSN
 		op  int
 	}{{lsnM, 0}, {lsnDs2, 2}, {lsnDs1, 3}, {lsnG1, 4}} {
-		idem.RecordCommit(pair.lsn, opt.None[time.Time]())
+		idem.RecordCommit(pair.lsn, opt.None[idempotency.CommitClock]())
 		idem.RecordMarkerCommit(ops, pair.lsn, pair.op)
 	}
 	probes := probecheck.NewChecker(6)
@@ -346,7 +345,7 @@ func TestReorderSharedCommitsEnforcesShardCausalFloorCycle(t *testing.T) {
 	idem := idempotency.NewTracker(7)
 	idem.Index().Group = []int{-1, -1, -1, -1, -1, -1, -1}
 	for opIdx, lsn := range []logentry.LSN{lsnM0, lsnG0, lsnG1, lsnDs2, lsnM1, lsnD0, lsnD1} {
-		idem.RecordCommit(lsn, opt.None[time.Time]())
+		idem.RecordCommit(lsn, opt.None[idempotency.CommitClock]())
 		idem.RecordMarkerCommit(ops, lsn, opIdx)
 	}
 	c := &TxChecker{
@@ -534,7 +533,7 @@ func TestReorderSharedCommitsDetectsCycle(t *testing.T) {
 	idem.Index().Group = []int{-1, -1, -1, -1, -1}
 	idem.Index().Marker = []int64{1, 2, 3, 4, 5}
 	for opIdx, lsn := range []logentry.LSN{lsnM, lsnG1, lsnG2, lsnD1, lsnD2} {
-		idem.RecordCommit(lsn, opt.None[time.Time]())
+		idem.RecordCommit(lsn, opt.None[idempotency.CommitClock]())
 		idem.RecordMarkerCommit(ops, lsn, opIdx)
 	}
 	c := &TxChecker{

@@ -51,27 +51,7 @@ func main() {
 			ReadFile:         os.ReadFile,
 			Stat:             os.Stat,
 			CreateAdminToken: boot.CreateAdminToken,
-			Restore: func(ctx context.Context, req cli.RestoreRequest) (cli.RestoreResult, error) {
-				res, err := boot.Restore(ctx, boot.RestoreOptions{
-					From:      req.From,
-					DataDir:   req.DataDir,
-					ToTime:    req.ToTime,
-					Quiesce:   req.Quiesce,
-					LookupEnv: os.LookupEnv,
-				})
-				if err != nil {
-					if _, ok := errors.AsType[*server.StartupError](err); ok {
-						return cli.RestoreResult{}, cli.NewUsageError(err)
-					}
-					return cli.RestoreResult{}, err
-				}
-				return cli.RestoreResult{
-					DatabaseID:    res.DatabaseHistory.DatabaseID(),
-					CutTime:       res.CutTime,
-					ShardCount:    res.ShardCount,
-					ClockWentBack: res.ClockWentBack,
-				}, nil
-			},
+			Restore:          runRestore,
 			Takeover: func(ctx context.Context, req cli.TakeoverRequest) (cli.TakeoverResult, error) {
 				var confirm func(boot.TakeoverPlan) (bool, error)
 				if req.Confirm != nil {
@@ -143,6 +123,29 @@ func main() {
 		}).Code())
 	}
 	os.Exit(run().Code())
+}
+
+// runRestore restores a data directory from a backup for the CLI.
+func runRestore(ctx context.Context, req cli.RestoreRequest) (cli.RestoreResult, error) {
+	res, err := boot.Restore(ctx, boot.RestoreOptions{
+		From:      req.From,
+		DataDir:   req.DataDir,
+		ToTime:    req.ToTime,
+		Quiesce:   req.Quiesce,
+		LookupEnv: os.LookupEnv,
+	})
+	if err != nil {
+		if _, ok := errors.AsType[*server.StartupError](err); ok {
+			return cli.RestoreResult{}, cli.NewUsageError(err)
+		}
+		return cli.RestoreResult{}, err
+	}
+	return cli.RestoreResult{
+		DatabaseID:    res.DatabaseHistory.DatabaseID(),
+		CutTime:       res.CutTime,
+		ShardCount:    res.ShardCount,
+		ClockWentBack: res.ClockWentBack,
+	}, nil
 }
 
 // run runs the server, and returns the exit code of the process.

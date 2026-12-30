@@ -350,13 +350,25 @@ func findCommit(
 	case ledger.DateFound:
 		return m.At, m.CutTime, m.ClockWentBack, nil
 	case ledger.DateGap:
-		return ledger.At{}, 0, false, gapErrorAt(ctx, h, oldestPlace, t, m.At)
+		return ledger.At{}, 0, false, gapErrorAt(ctx, h, head, oldestPlace, oldestTime, t, m.At, scan)
 	default:
 		return ledger.At{}, 0, false, fmt.Errorf("unexpected date search result %T", match)
 	}
 }
 
-func gapErrorAt(ctx context.Context, h *ledger.History, oldestPlace opt.Val[backupfmt.Place], t backupfmt.UnixNanos, at ledger.At) error {
+// gapErrorAt builds the GapError for target t, whose search ended at the
+// unrestorable commit at. A bound that it reports is before or after the gap in
+// time and is one that a restore accepts.
+func gapErrorAt(
+	ctx context.Context,
+	h *ledger.History,
+	head ledger.At,
+	oldestPlace opt.Val[backupfmt.Place],
+	oldestTime backupfmt.UnixNanos,
+	t backupfmt.UnixNanos,
+	at ledger.At,
+	scan func(at ledger.At, maxStamp, maxDate backupfmt.UnixNanos) (opt.Val[backupfmt.UnixNanos], error),
+) error {
 	e := &GapError{Requested: t}
 	if place, hasPlace := at.Commit.Commit.LastRestorable.Get(); hasPlace {
 		oldest, hasOldest := oldestPlace.Get()
@@ -368,7 +380,24 @@ func gapErrorAt(ctx context.Context, h *ledger.History, oldestPlace opt.Val[back
 				}
 				return toArchiveError(err)
 			}
-			e.After = opt.Some(before.Commit.Commit.Date())
+			// The clock can go back after that commit, so its date can be
+			// at or after t, or a date that no restore accepts.
+			if d := before.Commit.Commit.Date(); d < t {
+				match, err := h.SearchDate(ctx, head, oldestPlace, oldestTime, d, scan)
+				if err != nil {
+					if errors.Is(err, objstore.ErrNotFound) {
+						return err
+					}
+					return toArchiveError(err)
+				}
+				switch match.(type) {
+				case ledger.DateFound:
+					e.After = opt.Some(d)
+				case ledger.DateBeforeOldest, ledger.DateGap:
+				default:
+					return fmt.Errorf("unexpected date search result %T", match)
+				}
+			}
 		}
 	}
 	after, ok, err := h.Restorable(ctx, at)

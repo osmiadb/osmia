@@ -826,6 +826,145 @@ func TestGapErrorReportsDatesAndBothBoundsRestore(t *testing.T) {
 	}
 }
 
+func TestGapErrorOmitsAfterWhenClockWentBackDuringGap(t *testing.T) {
+	store, h := objstore.NewMem(), realHost(t)
+	t0800 := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
+	tAhead := t0800.Add(20 * 24 * time.Hour)
+	t0840 := t0800.Add(40 * time.Minute)
+	t0841 := t0800.Add(41 * time.Minute)
+	t0842 := t0800.Add(42 * time.Minute)
+	t0844 := t0800.Add(44 * time.Minute)
+
+	h.clk.SetWall(tAhead)
+	l := startLife(t, store, h)
+	l.nextGC = l.now().mono.Add(100_000 * time.Hour)
+
+	// A restorable commit while the clock is 20 days ahead.
+	stamp1 := tAhead.Add(time.Second)
+	h.clk.SetWall(stamp1)
+	h.stampFloor = opt.Some(ids.StampOf(stamp1))
+	h.appendEntryWithDate(tenant, stamp1, stamp1, "x", "ahead")
+	l.pass(t)
+
+	// The clock is corrected, and WAL is lost before it is uploaded.
+	stamp2 := tAhead.Add(2 * time.Second)
+	stamp3 := tAhead.Add(3 * time.Second)
+	h.appendEntryWithDate(tenant, stamp2, t0840, "x", "hole-1")
+	hole2LSN := h.appendEntryWithDate(tenant, stamp3, t0840, "x", "hole-2")
+	h.reclaimedBelow[tenant] = hole2LSN
+	h.clk.SetWall(t0840)
+	h.stampFloor = opt.Some(ids.StampOf(stamp3))
+	l.pass(t)
+	stamp4 := tAhead.Add(4 * time.Second)
+	h.appendEntryWithDate(tenant, stamp4, t0842, "x", "hole-3")
+	h.clk.SetWall(t0842)
+	h.stampFloor = opt.Some(ids.StampOf(stamp4))
+	l.pass(t)
+
+	gapAt0841 := func(wantUntil opt.Val[backupfmt.UnixNanos]) {
+		t.Helper()
+		_, _, err := restoreWithResult(t, store, t0841)
+		ge, ok := errors.AsType[*GapError](err)
+		if !ok {
+			t.Fatalf("restore to 08:41 = %v, want *GapError", err)
+		}
+		if after, ok := ge.After.Get(); ok {
+			t.Fatalf("GapError.After = %s, want unset", formatUnixNanos(after))
+		}
+		if ge.Until != wantUntil {
+			t.Fatalf("GapError.Until = %v, want %v", ge.Until, wantUntil)
+		}
+	}
+	gapAt0841(opt.None[backupfmt.UnixNanos]())
+
+	// Heal the gap at 08:44.
+	h.checkpoint(t, tenant)
+	stamp5 := tAhead.Add(5 * time.Second)
+	h.clk.SetWall(t0844)
+	h.stampFloor = opt.Some(ids.StampOf(stamp5))
+	h.appendEntryWithDate(tenant, stamp5, t0844, "x", "at-0844")
+	l.pass(t)
+	l.enqueueBase(tenant)
+	for l.base != nil || len(l.baseQueue) > 0 {
+		if _, err := l.stepBase(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.stampFloor = opt.Some(ids.StampOf(tAhead.Add(6 * time.Second)))
+	l.pass(t)
+
+	gapAt0841(opt.Some(backupfmt.UnixNanos(t0844.UnixNano())))
+	got, _, err := restoreWithResult(t, store, t0844)
+	if err != nil {
+		t.Fatalf("restore to GapError.Until: %v", err)
+	}
+	if got["x"] != "at-0844" {
+		t.Fatalf("restore to GapError.Until returned x=%q, want at-0844", got["x"])
+	}
+}
+
+// The date of the last restorable commit is before the requested time, but the
+// clock went back inside the gap, so no restore accepts that date.
+func TestGapErrorOmitsAfterThatNoRestoreAccepts(t *testing.T) {
+	store, h := objstore.NewMem(), realHost(t)
+	t0800 := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
+	tAhead := t0800.Add(20 * 24 * time.Hour)
+	t0830 := t0800.Add(30 * time.Minute)
+	t0840 := t0800.Add(40 * time.Minute)
+	t0845 := t0800.Add(45 * time.Minute)
+	t0850 := t0800.Add(50 * time.Minute)
+
+	h.clk.SetWall(tAhead)
+	l := startLife(t, store, h)
+	l.nextGC = l.now().mono.Add(100_000 * time.Hour)
+
+	stamp1 := tAhead.Add(time.Second)
+	h.clk.SetWall(t0840)
+	h.stampFloor = opt.Some(ids.StampOf(stamp1))
+	h.appendEntryWithDate(tenant, stamp1, t0840, "x", "at-0840")
+	l.pass(t)
+
+	stamp2 := tAhead.Add(2 * time.Second)
+	stamp3 := tAhead.Add(3 * time.Second)
+	h.appendEntryWithDate(tenant, stamp2, t0830, "x", "hole-1")
+	hole2LSN := h.appendEntryWithDate(tenant, stamp3, t0830, "x", "hole-2")
+	h.reclaimedBelow[tenant] = hole2LSN
+	h.clk.SetWall(t0830)
+	h.stampFloor = opt.Some(ids.StampOf(stamp3))
+	l.pass(t)
+	stamp4 := tAhead.Add(4 * time.Second)
+	h.appendEntryWithDate(tenant, stamp4, t0850, "x", "hole-3")
+	h.clk.SetWall(t0850)
+	h.stampFloor = opt.Some(ids.StampOf(stamp4))
+	l.pass(t)
+
+	// Heal the gap at 08:55, so that 08:45 is inside the restorable range.
+	t0855 := t0800.Add(55 * time.Minute)
+	h.checkpoint(t, tenant)
+	h.clk.SetWall(t0855)
+	h.stampFloor = opt.Some(ids.StampOf(tAhead.Add(5 * time.Second)))
+	h.appendEntryWithDate(tenant, tAhead.Add(5*time.Second), t0855, "x", "at-0855")
+	l.pass(t)
+	l.enqueueBase(tenant)
+	for l.base != nil || len(l.baseQueue) > 0 {
+		if _, err := l.stepBase(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.stampFloor = opt.Some(ids.StampOf(tAhead.Add(6 * time.Second)))
+	l.pass(t)
+
+	_, _, err := restoreWithResult(t, store, t0845)
+	ge, ok := errors.AsType[*GapError](err)
+	if !ok {
+		t.Fatalf("restore to 08:45 = %v, want *GapError", err)
+	}
+	if after, ok := ge.After.Get(); ok {
+		_, _, err := restoreWithResult(t, store, time.Unix(0, int64(after)).UTC())
+		t.Fatalf("GapError.After = %s, want unset; restoring to it = %v", formatUnixNanos(after), err)
+	}
+}
+
 func TestRestoreWithoutToTimeAndTSafeUsesDate(t *testing.T) {
 	store, h := objstore.NewMem(), realHost(t)
 	t0800 := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)

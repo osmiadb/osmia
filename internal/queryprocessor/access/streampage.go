@@ -83,7 +83,9 @@ type StreamPageOptions struct {
 // time while counting skipped keys toward the scan bound, and records a read
 // range on the index by emitted_at for the part that the lower time bound
 // skips, and for the whole time range when reaching its upper end (or on the
-// first page for DESC).
+// first page for DESC). On a reverse page with a boundary where the upper
+// time bound lowers the scan end below the unclipped upper bound, the
+// recorded sequence-number read range extends up to the unclipped upper bound.
 func ScanStreamPage(tx source.EventScanSource, src catalog.ReadSource, acct *account.Statement, s catalog.StreamRef, seq, time StreamRange, opts StreamPageOptions, fn func(values []types.Value, size int) (PageAction, error)) (PageScanResult, error) {
 	id := s.ID
 	r := StreamRange{Tenant: seq.Tenant, SeqLower: seq.SeqLower, SeqUpper: seq.SeqUpper}
@@ -92,10 +94,14 @@ func ScanStreamPage(tx source.EventScanSource, src catalog.ReadSource, acct *acc
 			r.SeqLower = opt.Some(v)
 		}
 	}
-	upperAt := func(v ids.StreamSeq) {
-		if prev, has := r.SeqUpper.Get(); !has || v < prev {
-			r.SeqUpper = opt.Some(v)
+	minSeq := func(cur opt.Val[ids.StreamSeq], v ids.StreamSeq) opt.Val[ids.StreamSeq] {
+		if prev, has := cur.Get(); has {
+			return opt.Some(min(prev, v))
 		}
+		return opt.Some(v)
+	}
+	upperAt := func(v ids.StreamSeq) {
+		r.SeqUpper = minSeq(r.SeqUpper, v)
 	}
 	hasTime := time.TimeLower.IsSome() || time.TimeUpper.IsSome()
 	if lo, hasLo := time.TimeLower.Get(); hasLo {
@@ -129,7 +135,7 @@ func ScanStreamPage(tx source.EventScanSource, src catalog.ReadSource, acct *acc
 		}
 		return tx.RecordReadRange(src, emittedLower, emittedUpper)
 	}
-	callerLower := r.SeqLower
+	callerLower, callerUpper := r.SeqLower, r.SeqUpper
 	if lo, has := time.TimeLower.Get(); has {
 		firstOpt, err := firstSeqFrom(tx, acct, id, seq.Tenant, ids.Stamp(lo))
 		if err != nil {
@@ -190,6 +196,7 @@ func ScanStreamPage(tx source.EventScanSource, src catalog.ReadSource, acct *acc
 			}
 		}
 	}
+	var unclippedUpper opt.Val[ids.StreamSeq]
 	if bnd, has := opts.Boundary.Get(); has {
 		b := bnd.Seq
 		switch {
@@ -200,9 +207,13 @@ func ScanStreamPage(tx source.EventScanSource, src catalog.ReadSource, acct *acc
 		case !opts.Reverse:
 			lowerAt(b + 1)
 		case !bnd.Inclusive:
+			unclippedUpper = minSeq(callerUpper, b)
 			upperAt(b)
 		case b != math.MaxUint64:
+			unclippedUpper = minSeq(callerUpper, b+1)
 			upperAt(b + 1)
+		default:
+			unclippedUpper = callerUpper
 		}
 	}
 	lower, upper, ok, err := r.span(id)
@@ -211,6 +222,20 @@ func ScanStreamPage(tx source.EventScanSource, src catalog.ReadSource, acct *acc
 	}
 	if !ok {
 		return PageScanResult{}, recordEmittedRead(true)
+	}
+	var recordUpper opt.Val[[]byte]
+	if opts.Reverse && opts.Boundary.IsSome() && r.SeqUpper.IsSome() {
+		// TimeUpper can lower the scan end below the unclipped upper bound
+		// (the token boundary clamped to seq.SeqUpper). Keep the recorded
+		// StreamBySeq range anchored at the unclipped upper bound so a
+		// concurrent event in the clipped tail conflicts with this page
+		// without widening to events at or past the boundary.
+		gap := StreamRange{Tenant: seq.Tenant, SeqLower: r.SeqUpper, SeqUpper: unclippedUpper}
+		if _, gapUpper, hasGap, err := gap.span(id); err != nil {
+			return PageScanResult{}, err
+		} else if hasGap {
+			recordUpper = opt.Some(gapUpper)
+		}
 	}
 	tenantPos, tenantValue, err := eventTenantColumn(s.Events, "stream", s.ID, seq.Tenant)
 	if err != nil {
@@ -225,7 +250,7 @@ func ScanStreamPage(tx source.EventScanSource, src catalog.ReadSource, acct *acc
 		timeLower:   time.TimeLower,
 		timeUpper:   time.TimeUpper,
 	}
-	res, mode, err := scanEventPage(tx, acct, src, lower, upper, opts, vr, fn)
+	res, mode, err := scanEventPageRecorded(tx, acct, src, lower, upper, opts, recordUpper, vr, fn)
 	if err != nil {
 		return res, err
 	}
@@ -312,6 +337,12 @@ type eventReader interface {
 // ScanStreamPage says. It records the read of the keys that it touched
 // through the source src.
 func scanEventPage(tx source.EventScanSource, acct *account.Statement, src catalog.ReadSource, lower, upper []byte, opts StreamPageOptions, er eventReader, fn func(values []types.Value, size int) (PageAction, error)) (PageScanResult, PageAction, error) {
+	return scanEventPageRecorded(tx, acct, src, lower, upper, opts, opt.None[[]byte](), er, fn)
+}
+
+// scanEventPageRecorded reads a page like scanEventPage, extending the
+// recorded upper end to recordUpper when it is set and lies past upper.
+func scanEventPageRecorded(tx source.EventScanSource, acct *account.Statement, src catalog.ReadSource, lower, upper []byte, opts StreamPageOptions, recordUpper opt.Val[[]byte], er eventReader, fn func(values []types.Value, size int) (PageAction, error)) (PageScanResult, PageAction, error) {
 	limitBytes, hasLimit := opts.ScanLimit.resolve().Get()
 	var (
 		res     PageScanResult
@@ -322,7 +353,7 @@ func scanEventPage(tx source.EventScanSource, acct *account.Statement, src catal
 		acct.AddScanBytes(uint64(res.ScannedBytes))
 	}()
 	cs := NewClippedScan(tx, src, keyspace.Span{Start: lower, End: upper}, opts.Reverse)
-	_, err := cs.Run(func(key, value []byte) error {
+	stopped, err := cs.Walk(func(key, value []byte) error {
 		skipSize, buildRow, skip, err := er.checkSkip(key, value)
 		if err != nil {
 			return err
@@ -371,6 +402,22 @@ func scanEventPage(tx source.EventScanSource, acct *account.Statement, src catal
 		}
 		return nil
 	})
+	if err != nil {
+		return res, mode, err
+	}
+	if end, has := recordUpper.Get(); has && bytes.Compare(end, upper) > 0 {
+		recLower := lower
+		if stopped {
+			if l, _, ok := cs.StoppedBounds(); ok {
+				recLower = l
+			} else {
+				recLower = upper
+			}
+		}
+		err = tx.RecordReadRange(src, recLower, end)
+	} else {
+		err = cs.Record(stopped)
+	}
 	if err != nil {
 		return res, mode, err
 	}

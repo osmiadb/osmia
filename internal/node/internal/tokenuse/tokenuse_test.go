@@ -581,3 +581,69 @@ func TestPreStartFlushDoesNotSetStaleNextFlush(t *testing.T) {
 		t.Fatal("token 2 did not flush once FlushInterval elapsed after Start")
 	}
 }
+
+func TestStartDuringPreStartFlushWaitsFlushInterval(t *testing.T) {
+	mem := vfs.NewMem()
+	dir := "/data"
+	if err := mem.Mkdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	clk := clock.NewVirtual(clock.Real{})
+	clk.Freeze()
+	ex := background.New(background.Options{Clock: clk, Stepped: true})
+	t.Cleanup(func() {
+		if err := ex.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	var tr *Tracker
+	flushes := 0
+	fsys := &vfstest.HookFS{
+		Base: mem,
+		OnRename: func(base vfs.FS, oldname, newname string) error {
+			flushes++
+			if flushes == 1 {
+				if _, err := clk.Advance(5 * time.Minute); err != nil {
+					return err
+				}
+				tr.Start(ex, func(err error) { t.Errorf("unexpected flush error: %v", err) })
+			}
+			return base.Rename(oldname, newname)
+		},
+	}
+	tr, err := Open(fsys, dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if cerr := tr.Close(); cerr != nil {
+			t.Error(cerr)
+		}
+	})
+
+	usedAt := clk.Now().UTC().Truncate(time.Microsecond)
+	tr.RecordTokenUse(1, usedAt)
+	if err := tr.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	tr.RecordTokenUse(2, usedAt)
+	ex.RunUntilQuiet()
+	if flushes != 1 {
+		t.Fatalf("flushes right after the second use = %d, want 1", flushes)
+	}
+	if _, err := clk.Advance(FlushInterval - time.Nanosecond); err != nil {
+		t.Fatal(err)
+	}
+	ex.RunUntilQuiet()
+	if flushes != 1 {
+		t.Fatalf("flushes before FlushInterval elapsed = %d, want 1", flushes)
+	}
+	if _, err := clk.Advance(time.Nanosecond); err != nil {
+		t.Fatal(err)
+	}
+	ex.RunUntilQuiet()
+	if flushes != 2 {
+		t.Fatalf("flushes at FlushInterval = %d, want 2", flushes)
+	}
+}

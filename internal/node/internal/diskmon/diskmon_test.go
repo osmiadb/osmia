@@ -706,7 +706,7 @@ func TestStartWaitsForFirstPeriodAndIgnoresBackwardWallJump(t *testing.T) {
 }
 
 func TestWakeDebounceAndNoStarvation(t *testing.T) {
-	newMon := func(t *testing.T) (*Monitor, *background.Executor, *clock.Virtual, *atomic.Int64) {
+	newMon := func(t *testing.T, onStatfs func(m *Monitor, call int64)) (*Monitor, *background.Executor, *clock.Virtual, *atomic.Int64) {
 		t.Helper()
 		v := clock.NewVirtual(clock.Real{})
 		v.Freeze()
@@ -717,14 +717,18 @@ func TestWakeDebounceAndNoStarvation(t *testing.T) {
 			}
 		})
 		var calls atomic.Int64
+		var m *Monitor
 		fsys := &vfstest.HookFS{
 			Base: vfs.NewMem(),
 			OnStatfs: func(vfs.FS, string) (vfs.DiskSpace, error) {
-				calls.Add(1)
+				call := calls.Add(1)
+				if onStatfs != nil {
+					onStatfs(m, call)
+				}
 				return vfs.DiskSpace{Avail: 1 << 40, Total: 1 << 40}, nil
 			},
 		}
-		m := New(Config{
+		m = New(Config{
 			FS:            fsys,
 			Dir:           "data",
 			InMemory:      false,
@@ -746,7 +750,7 @@ func TestWakeDebounceAndNoStarvation(t *testing.T) {
 
 	t.Run("two_wakes_same_instant_refresh_once", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			m, ex, _, calls := newMon(t)
+			m, ex, _, calls := newMon(t, nil)
 			m.Wake()
 			m.Wake()
 			ex.RunUntilQuiet()
@@ -758,7 +762,7 @@ func TestWakeDebounceAndNoStarvation(t *testing.T) {
 
 	t.Run("continuous_wakes_do_not_starve", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			m, ex, v, calls := newMon(t)
+			m, ex, v, calls := newMon(t, nil)
 			for range 1000 {
 				m.Wake()
 				m.Wake()
@@ -778,7 +782,7 @@ func TestWakeDebounceAndNoStarvation(t *testing.T) {
 
 	t.Run("rapid_wakes_debounced_until_interval_elapses", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			m, ex, v, calls := newMon(t)
+			m, ex, v, calls := newMon(t, nil)
 			m.Wake()
 			ex.RunUntilQuiet()
 			if got := calls.Load(); got != 1 {
@@ -793,12 +797,16 @@ func TestWakeDebounceAndNoStarvation(t *testing.T) {
 				t.Fatal(err)
 			}
 			m.Wake()
-			ex.RunUntilQuiet()
+			if got := ex.RunUntilQuiet()[taskName]; got != 0 {
+				t.Fatalf("coalesced Wake ran the step %d times, want 0", got)
+			}
 			if _, err := v.Advance(WakeDebounce - 5*time.Millisecond - time.Nanosecond); err != nil {
 				t.Fatal(err)
 			}
 			m.Wake()
-			ex.RunUntilQuiet()
+			if got := ex.RunUntilQuiet()[taskName]; got != 0 {
+				t.Fatalf("coalesced Wake ran the step %d times, want 0", got)
+			}
 			if got := calls.Load(); got != 1 {
 				t.Fatalf("Statfs called %d times before WakeDebounce elapsed, want 1", got)
 			}
@@ -808,6 +816,25 @@ func TestWakeDebounceAndNoStarvation(t *testing.T) {
 			ex.RunUntilQuiet()
 			if got := calls.Load(); got != 2 {
 				t.Fatalf("Statfs called %d times once WakeDebounce elapsed, want 2", got)
+			}
+		})
+	})
+
+	t.Run("wake_during_refresh_refreshes_again", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			m, ex, v, calls := newMon(t, func(m *Monitor, call int64) {
+				if call == 1 {
+					m.Wake()
+				}
+			})
+			m.Wake()
+			ex.RunUntilQuiet()
+			if _, err := v.Advance(WakeDebounce); err != nil {
+				t.Fatal(err)
+			}
+			ex.RunUntilQuiet()
+			if got := calls.Load(); got != 2 {
+				t.Fatalf("Statfs called %d times after a wake during a refresh, want 2", got)
 			}
 		})
 	})

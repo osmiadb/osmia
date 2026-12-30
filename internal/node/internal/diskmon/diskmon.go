@@ -35,6 +35,9 @@
 //     SampleInterval, an active disk_space_low is kept unless the margin is
 //     strictly greater than that of the oldest sample. Leaving DISK_FULL does
 //     not clear it by itself.
+//   - The background step alone reads and writes lastRefresh. It clears
+//     wakePending before it reads the disk, so a Wake that arrives during a
+//     refresh causes one more refresh.
 package diskmon
 
 import (

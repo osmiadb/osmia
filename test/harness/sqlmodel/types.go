@@ -129,7 +129,7 @@ func ParamValue(v Value) (Value, error) {
 			return DateValue(d), nil
 		},
 		Interval: func() (Value, error) {
-			iv, err := timeval.ParseUnitInterval(*v.Interval)
+			iv, err := timeval.ParseInterval(*v.Interval)
 			if err != nil {
 				return Value{}, err
 			}
@@ -397,11 +397,11 @@ var compareKernels = sqltypes.NewTable(sqltypes.Cases[func(a, b Value) (int, err
 		return cmp.Compare(x.Days(), y.Days()), nil
 	},
 	Interval: func(a, b Value) (int, error) {
-		x, err := timeval.ParseUnitInterval(*a.Interval)
+		x, err := timeval.ParseInterval(*a.Interval)
 		if err != nil {
 			return 0, err
 		}
-		y, err := timeval.ParseUnitInterval(*b.Interval)
+		y, err := timeval.ParseInterval(*b.Interval)
 		if err != nil {
 			return 0, err
 		}

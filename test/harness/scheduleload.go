@@ -37,7 +37,7 @@ import (
 //     time, two times that pass while the Schedule is paused, a TRIGGER
 //     SCHEDULE whose tick a worker takes while it is paused, and a RESUME
 //     SCHEDULE, after which the next time fires. With fill, the prologue
-//     also fills sc_full, whose max_size is the least, with ticks of
+//     also fills sc_full, whose max_bytes is the least, with ticks of
 //     TRIGGER SCHEDULE, so that its firing waits with 'BUFFER_FULL', takes
 //     one tick, after which the firing adds the tick of the latest time, and
 //     pauses it while it waits again, which counts the times as 'MISSED'.
@@ -75,7 +75,7 @@ const (
 // creates sc_run and sc_alt, and the drive sc_full. sc_run
 // fires each minute, and moves a tick to its DLQ after two deliveries;
 // sc_alt has two in process at once, and ALTER SCHEDULE switches its rule
-// among scheduleAltRules; sc_full has the least max_size, which 16,384
+// among scheduleAltRules; sc_full has the least max_bytes, which 16,384
 // ticks fill.
 var scheduleCreates = map[string]string{
 	schedRun:  "CREATE SCHEDULE " + schedRun + " SET cron = '* * * * *', ack_wait = 30s, max_deliver = 2, retry_delay_min = 1s, retry_delay_max = 2s",
@@ -592,7 +592,7 @@ func (d *scheduleDrive) bufferFull(ctx context.Context) error {
 			return err
 		}
 	}
-	// The ticks fill max_size: one more fails with BUFFER_FULL, and the
+	// The ticks fill max_bytes: one more fails with BUFFER_FULL, and the
 	// firing waits. A PAUSE counts the times that wait as 'MISSED', and
 	// after the RESUME the firing waits again until a worker takes a tick.
 	if err := d.sendAll(ctx, d.triggerOp(schedFull, time.Time{})); err != nil {

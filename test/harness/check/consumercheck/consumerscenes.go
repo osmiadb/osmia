@@ -42,7 +42,7 @@ const (
 	// the worker had deliveries of the stream that it had not settled.
 	SceneConsumeCut = "consumer_disconnect_in_process"
 	// SceneDLQLimitDeleted is a deletion of an event of a DLQ by its
-	// dead_letter_max_age or its dead_letter_max_size.
+	// dead_letter_max_age or its dead_letter_max_bytes.
 	SceneDLQLimitDeleted = "consumer_dlq_limit_deleted"
 	// SceneAlterWhileDelivering is an ALTER CONSUMER that committed while
 	// the Consumer had an event in delivery.
@@ -52,7 +52,7 @@ const (
 	// waiting for their deliveries.
 	SceneTenantFlood = "consumer_tenant_flood"
 	// SceneTenantAtMaxInflight is a first delivery after which the tenant
-	// has max_inflight_per_tenant events in process, and more events that
+	// has max_delivering_per_tenant events in process, and more events that
 	// wait.
 	SceneTenantAtMaxInflight = "consumer_tenant_at_max_inflight"
 	// SceneOrderingKeyBlockedByNak is a NAK of an event with an ordering

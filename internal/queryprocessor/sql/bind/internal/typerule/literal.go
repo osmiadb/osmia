@@ -94,7 +94,6 @@ var typedLiterals = map[syntax.TypeKind]types.Kind{
 	syntax.TypeUUID:      types.UUID,
 	syntax.TypeTimestamp: types.Timestamp,
 	syntax.TypeDate:      types.Date,
-	syntax.TypeInterval:  types.Interval,
 	syntax.TypeJSON:      types.JSON,
 }
 
@@ -105,7 +104,7 @@ func TypedLiteralKind(k syntax.TypeKind) (types.Kind, bool) {
 }
 
 var textTypes = map[types.Kind]bool{
-	types.UUID: true, types.Timestamp: true, types.Date: true, types.Interval: true, types.JSON: true,
+	types.UUID: true, types.Timestamp: true, types.Date: true, types.JSON: true,
 }
 
 // ParseLiteral parses the literal l, where its place expects want. negative is
@@ -161,7 +160,7 @@ func parseIntervalLiteral(l *syntax.Literal, want Expect) LiteralResult {
 			resType = w
 		}
 	}
-	iv, err := timeval.ParseUnitInterval(l.Text.Raw())
+	iv, err := timeval.ParseInterval(l.Text.Raw())
 	if err != nil {
 		return LiteralValueErr{Type: resType, Err: literalError(err, l.At)}
 	}

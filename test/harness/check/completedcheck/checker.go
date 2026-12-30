@@ -2,7 +2,7 @@
 // completed_event presence under normal and DISK_FULL operation, justified
 // oldest-first eviction, and justified range deletes), extended EV-9 (0x02
 // byte recomputation, 0x00/0x01/0x03/0x10/0x11 consistency, zero tenant bytes
-// in 0x10/0x11, completed_max_size bound, and SH-1 shard isolation), extended
+// in 0x10/0x11, completed_max_bytes bound, and SH-1 shard isolation), extended
 // EV-11 (ordered deduplicated _caused_by across Stream, Queue, Schedule,
 // Outbox, and DLQ including interactive Transaction StepEvents, zero-settlement
 // batches, Outbox destination preservation, and crash-truncated histories), SE-8

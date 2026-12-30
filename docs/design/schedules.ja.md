@@ -7,46 +7,43 @@ Stream・Queue・Consumer との関係と名前の一意性は[オブジェク�
 ## `CREATE SCHEDULE`
 
 ```sql
-CREATE SCHEDULE [IF NOT EXISTS] <schedule> WITH (
+CREATE SCHEDULE [IF NOT EXISTS] <schedule> SET
   cron = '<cron式>',
-  <項目> = <値>, ...
-);
-ALTER SCHEDULE <schedule> SET (<項目> = <値>, ...);
+  <項目> = <値>, ...;
+ALTER SCHEDULE <schedule> SET <項目> = <値>, ...;
 DROP SCHEDULE [IF EXISTS] <schedule>;
 ```
 
 ```sql
-CREATE SCHEDULE billing.daily_report WITH (
+CREATE SCHEDULE billing.daily_report SET
   cron      = '0 9 * * *',
-  time_zone = 'Asia/Tokyo'
-);
+  time_zone = 'Asia/Tokyo';
 
-CREATE SCHEDULE sync_exchange_rates WITH (
+CREATE SCHEDULE sync_exchange_rates SET
   cron     = '0 * * * *',
-  ack_wait = '2 minutes'
-);
+  ack_wait = 2m;
 ```
 
 | 項目 | 既定値 | 内容 |
 | --- | --- | --- |
 | `cron` | 必須 | ティックを積む時刻を表す cron 式（[cron 式](#cron-式)） |
 | `time_zone` | `'UTC'` | `cron` を解釈するタイムゾーン（IANA Time Zone Database の名前） |
-| `max_size` | `'64 MiB'` | 未決着のティック（待機・配信中・再配信待ち・先送り待ち）の容量の上限 |
-| `max_inflight` | `1` | 同時に配信中にできるティックの数（`1`〜`10,000`）。既定値 `1` により、同じ定期処理が重なって走らない |
-| `ack_wait` | `'5 minutes'` | 配信してから決着を待つ時間。過ぎたら `receipt` を失効させ、指数バックオフ付きで再配信する |
+| `max_bytes` | `64MiB` | 未決着のティック（待機・配信中・再配信待ち・先送り待ち）の容量の上限 |
+| `max_delivering` | `1` | 同時に配信中にできるティックの数（`1`〜`10,000`）。既定値 `1` により、同じ定期処理が重なって走らない |
+| `ack_wait` | `5m` | 配信してから決着を待つ時間。過ぎたら `receipt` を失効させ、指数バックオフ付きで再配信する |
 | `max_deliver` | `5` | 先送り後の再配信を除いた配信の最大回数。この回数以上に達し、最後の配信が `NAK` か期限切れで終わったら DLQ へ移す |
 | `max_defer` | `100` | `DEFER` で先送りできる最大回数 |
-| `retry_delay_min` | `'5 seconds'` | 遅延未指定の `NAK` または `ack_wait` 期限切れの後、最初に再配信するまでの待ち時間 |
-| `retry_delay_max` | `'5 minutes'` | 遅延未指定の `NAK` または `ack_wait` 期限切れの後の待ち時間の上限 |
+| `retry_delay_min` | `5s` | 遅延未指定の `NAK` または `ack_wait` 期限切れの後、最初に再配信するまでの待ち時間 |
+| `retry_delay_max` | `5m` | 遅延未指定の `NAK` または `ack_wait` 期限切れの後の待ち時間の上限 |
 | `dead_letter_max_age` | `NULL`（上限なし） | DLQ に移したティックを保持する期間 |
-| `dead_letter_max_size` | `NULL`（上限なし） | DLQ に保持する容量の上限。超えたら古いティックから削除する |
-| `completed_max_age` | `'7 days'` | [`completed_events(<schedule>)`](consumers.ja.md#完了したイベントの記録と因果リンク) に完了・隔離の記録を保持する期間。`'0 seconds'` で無効化できる |
-| `completed_max_size` | `'64 MiB'` | `completed_events(<schedule>)` に保持する完了記録の容量の上限。超えたら古い記録から削除する |
+| `dead_letter_max_bytes` | `NULL`（上限なし） | DLQ に保持する容量の上限。超えたら古いティックから削除する |
+| `completed_max_age` | `7d` | [`completed_events(<schedule>)`](consumers.ja.md#完了したイベントの記録と因果リンク) に完了・隔離の記録を保持する期間。`0s` で無効化できる |
+| `completed_max_bytes` | `64MiB` | `completed_events(<schedule>)` に保持する完了記録の容量の上限。超えたら古い記録から削除する |
 
 * DB がするのは、ティックを積んで配信することまでである。処理は、ティックを受け取るワーカーが行う（[データベース内での業務ロジックの実行](../non-goals.ja.md#データベース内での業務ロジックの実行)）。
-* `cron` は必須である。書かなかった場合はエラー（`INVALID_REQUEST`）とする。`dead_letter_max_age` と `dead_letter_max_size` を除き、どの項目にも `NULL` は書けない（`INVALID_VALUE`）。
+* `cron` は必須である。書かなかった場合はエラー（`INVALID_REQUEST`）とする。`dead_letter_max_age` と `dead_letter_max_bytes` を除き、どの項目にも `NULL` は書けない（`INVALID_VALUE`）。
 * 値の範囲は、[設定値の範囲](limits.ja.md#設定値の範囲)にある。`ack_wait` 以降の項目の意味は、[Queue](queues.ja.md#create-queue) の同じ名前の項目と同じである。
-* `WITH (...)` のすべての項目は `ALTER SCHEDULE <schedule> SET (...)` でオンライン変更でき、[`system.schedules`](system-views.ja.md#systemschedules) の設定列と 1 対 1 に一致する。
+* `SET` のすべての項目は `ALTER SCHEDULE <schedule> SET <項目> = <値>, ...` でオンライン変更でき、[`system.schedules`](system-views.ja.md#systemschedules) の設定列と 1 対 1 に一致する。
 * Schedule は常に Global Shard に置かれ、`TENANT KEY` を持たない。DDL のスキーマ定義はどのテナントにも属さず、特定のテナント ID を埋め込まないためである（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)）。テナントごとの処理は、ティックを受けたワーカーがテナントの Queue へ振り分ける（[使うときの指針](#使うときの指針)）。
 * ティックは定義列を持たない。発行先の Stream や Queue は指定しない。Schedule は Stream と Queue にイベントを流し込まないため、Stream と Queue の列の変更は Schedule に縛られない。
 * `CREATE SCHEDULE` には、Schedule を置く名前空間の `CREATE` 権限が要る（[権限](security.ja.md#権限)）。
@@ -62,7 +59,7 @@ CREATE SCHEDULE sync_exchange_rates WITH (
 | `_trigger` | 自動発火では `'cron'`、`TRIGGER SCHEDULE` では `'manual'`（`STRING`） |
 
 * 基本システム列のうち、`_ordering_key` と `_name` は `NULL`、`_headers` は空のマップ `MAP[]` とする。`_caused_by` は、自動発火では空配列 `[]`、`TRIGGER SCHEDULE` では同じトランザクション内で決着した配信があればその重複のない `_event_id` の並びとする（[完了したイベントの記録と因果リンク](consumers.ja.md#完了したイベントの記録と因果リンク)）。`_emitted_at` と `_visible_at` は、ティックを積んだ時刻とする。
-* 同時に処理されるティックの数は、`max_inflight` で決まる。
+* 同時に処理されるティックの数は、`max_delivering` で決まる。
 
 ## 受け取りと決着
 
@@ -70,7 +67,7 @@ CREATE SCHEDULE sync_exchange_rates WITH (
 * 決着は `ACK / NAK / DEFER / TERM ON <schedule> <receipt>` で行い、期限の延長は `Extend` RPC（`delivery`）で行う（[`ACK` / `NAK` / `DEFER` / `TERM`](consumers.ja.md#ack--nak--defer--term)）。決着はテナントを指定しない Global Shard のトランザクションで送る。同じトランザクションで、グローバルテーブルの更新や、テナントの Queue への [`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) とあわせて確定できる。
 * `EMIT INTO <schedule>` と `CANCEL ON <schedule>` は書けない（`INVALID_REQUEST`）。ティックを積めるのは、自動発火と `TRIGGER SCHEDULE` だけである。
 * 未決着のティックの読み取り（`FROM unsettled_events(<schedule>)`）、DLQ の読み取り・再投入・削除（`FROM dead_letters(<schedule>)`、`REDRIVE FROM dead_letters(<schedule>)`、`DELETE FROM dead_letters(<schedule>)`）、および完了記録の読み取り（`FROM completed_events(<schedule>)`）は、[Queue を読む](queues.ja.md#queue-を読む)と同じ規則で働く。`unsettled_events(<schedule>)` と `dead_letters(<schedule>)` の列は、基本システム列、`_scheduled_at`、`_trigger` の後ろに、それぞれの関数の状態列が並ぶ。`completed_events(<schedule>)` の列は、グローバル Queue の場合と同じである。`scheduled_events(<schedule>)` は持たない（ティックは積んだ時点で見える）。
-* 再投入（`REDRIVE`）は `max_size` の上限を検査し、超える場合は `BUFFER_FULL` とする。
+* 再投入（`REDRIVE`）は `max_bytes` の上限を検査し、超える場合は `BUFFER_FULL` とする。
 * 必要な権限は、受け取りと決着が `CONSUME` 権限、読み取りが `SELECT` 権限、DLQ の再投入と削除が Queue と同じ権限である（[権限](security.ja.md#権限)）。
 
 ## 自動発火の規則
@@ -83,9 +80,9 @@ CREATE SCHEDULE sync_exchange_rates WITH (
   * 理由：外部 API の取得や定時バッチが予定の間隔より長くかかったときに、同じ処理が重なって走ったり、ワーカーが止まっている間にティックが溜まり続けたりしないようにするためである（[既定値を有用かつ安全にする](../principles.ja.md#既定値を有用かつ安全にする)）。
   * DLQ へ移ったティックは、決着したものとして扱う。毒ティックが 1 件あっても、次の回は積まれる。
   * 手動発火（`TRIGGER SCHEDULE`）のティックと、DLQ から `REDRIVE` で戻したティックは、この判定に数えない。どちらも、過ぎた回を運用者が明示的に補うものだからである。昨日の失敗分を戻して処理している間に、今日の予定の時刻が来ても、今日の回は見送られずに積まれる。
-  * 同時に処理されるのは、`max_inflight`（既定値 `1`）件までである。既定値では、戻したティックと、その後に積まれた回は、1 件ずつ順に処理される。
+  * 同時に処理されるのは、`max_delivering`（既定値 `1`）件までである。既定値では、戻したティックと、その後に積まれた回は、1 件ずつ順に処理される。
 * **過ぎた予定の時刻が複数ある場合：** 最新の 1 回だけを積む。残りは、出さなかった回（理由 `'MISSED'`）として数える。`'STILL_RUNNING'` 以外の理由で出さなかった回は、すべて `'MISSED'` とする。サーバーが止まっていた場合も、仮想時計（[開発とテスト](operations.ja.md#開発とテスト)）を進めた場合も、同じである。
-* **積めない間：** 未決着のティックが `max_size` に達している場合（`blocked_reason = 'BUFFER_FULL'`）と、ディスクの空きが足りない場合（`blocked_reason = 'DISK_FULL'`。[ディスクの空きと書き込みの失敗](operations.ja.md#ディスクの空きと書き込みの失敗)）は、積まずに待つ。積めるようになったら、上の規則で積む。
+* **積めない間：** 未決着のティックが `max_bytes` に達している場合（`blocked_reason = 'BUFFER_FULL'`）と、ディスクの空きが足りない場合（`blocked_reason = 'DISK_FULL'`。[ディスクの空きと書き込みの失敗](operations.ja.md#ディスクの空きと書き込みの失敗)）は、積まずに待つ。積めるようになったら、上の規則で積む。
 * `CREATE SCHEDULE` の時点、または `ALTER SCHEDULE` で `cron` もしくは `time_zone` を変更した時点では、その変更までに有効期間中で積めずに待っていた予定の時刻があれば出さなかった回に数えて確定したうえで、そのコミット時刻より後の、最初の予定の時刻から積む。
 * 一時停止中（[一時停止](#一時停止)、および [`PAUSE BACKGROUND`](operations.ja.md#バックグラウンドの静止と複製) 中）は自動発火せず、停止へ切り替わる前の有効期間中に過ぎてまだ積めていなかった予定の時刻をすべて出さなかった回に清算したうえで、停止している間に過ぎた予定の時刻は出さなかった回に数えない（`CR-3`）。
 * リーダーが替わっても、同じ予定の時刻のティックが 2 件積まれることはない。
@@ -110,10 +107,10 @@ TRIGGER SCHEDULE billing.daily_report AT TIMESTAMP '2026-03-31 18:00:00Z';
 * `TRIGGER SCHEDULE` はイベント操作（DML）の文であり、テナントを指定しない Global Shard のトランザクション（`ExecuteTx` および `Transaction`）で送る（[文の送り方](sql.ja.md#文の送り方)）。他の Global Shard の操作と同じトランザクションに含められ、冪等キーによる二重発火防止も働く。テナントを指定したトランザクションには書けない（`INVALID_REQUEST`）。
 * `AT <式>` は、ティックの `_scheduled_at` に入れる `TIMESTAMP` の式を指定する。省略した場合は、そのトランザクションのコミット時刻を使う。`NULL` が渡った場合はエラー（`INVALID_VALUE`）とする。
 * ティックの `_trigger` は `'manual'` とする。
-* 未決着のティックがあっても、`max_size` の範囲で積める。同時に処理される数は `max_inflight` で決まる。
+* 未決着のティックがあっても、`max_bytes` の範囲で積める。同時に処理される数は `max_delivering` で決まる。
 * `TRIGGER SCHEDULE` は、Schedule の自動発火の状態（最後に数えた予定の時刻、次回の予定の時刻、出さなかった回数）を変えない。
 * 一時停止中（[一時停止](#一時停止)）の Schedule に対しても実行できる。
-* 未決着のティックが `max_size` に達している場合は `BUFFER_FULL`、ディスクの空きが足りない場合は `DISK_FULL` で失敗する。
+* 未決着のティックが `max_bytes` に達している場合は `BUFFER_FULL`、ディスクの空きが足りない場合は `DISK_FULL` で失敗する。
 * `RETURNING` には、基本システム列 8 列、`_scheduled_at`、`_trigger` を書ける。`EMIT` と同じく、コミットのときに決まる `_seq`、`_emitted_at`、`_visible_at`、`_caused_by`（およびそれらを含む `RETURNING *`、また `AT` を省略したときの `_scheduled_at`）は対話型トランザクション（`TransactionRequest.execute`）の `RETURNING` には書けない（`INVALID_REQUEST`。一括トランザクション `ExecuteTx` では書ける。[対話型トランザクションの結果](transactions.ja.md#対話型トランザクションの結果)）。件数は常に `1` を返す。
 * 要る権限は、その Schedule の `TRIGGER` 権限である（[権限](security.ja.md#権限)）。
 

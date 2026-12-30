@@ -67,7 +67,7 @@ const (
 	// BlockedNone is a firing that does not wait.
 	BlockedNone ScheduleBlockedReason = iota
 	// BlockedBufferFull is a firing that waits because the ticks that are
-	// not settled reached max_size.
+	// not settled reached max_bytes.
 	BlockedBufferFull
 	// BlockedDiskFull is a firing that waits for free disk space.
 	BlockedDiskFull

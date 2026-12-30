@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
+	"math/bits"
 	"net"
 	"net/url"
 	"regexp"
@@ -362,43 +364,142 @@ func ParsePeers(v string) error {
 	return nil
 }
 
-var intervalUnits = map[string]time.Duration{
-	"day": 24 * time.Hour, "hour": time.Hour, "minute": time.Minute,
-	"second": time.Second, "millisecond": time.Millisecond, "microsecond": time.Microsecond,
+var intervalUnits = [...]struct {
+	name   string
+	micros uint64
+}{
+	{"d", uint64(24 * time.Hour / time.Microsecond)},
+	{"h", uint64(time.Hour / time.Microsecond)},
+	{"m", uint64(time.Minute / time.Microsecond)},
+	{"s", uint64(time.Second / time.Microsecond)},
+	{"ms", uint64(time.Millisecond / time.Microsecond)},
+	{"us", 1},
 }
 
-var intervalNumberRE = regexp.MustCompile(`^-?[0-9]+(\.[0-9]+)?$`)
+func intervalUnitIndex(name string) int {
+	for i, u := range intervalUnits {
+		if u.name == name {
+			return i
+		}
+	}
+	return -1
+}
 
-// ParseInterval reads an INTERVAL literal with microsecond precision.
+func isASCIIDigit(c byte) bool { return '0' <= c && c <= '9' }
+func isASCIILetter(c byte) bool {
+	return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z'
+}
+
+// ParseInterval reads a unit-form INTERVAL literal (matching timeval's grammar:
+// optional leading '-', descending {d, h, m, s, ms, us} segments with no spaces,
+// and an optional decimal only on the final segment) with microsecond precision.
 func ParseInterval(v string) (time.Duration, error) {
-	words := strings.Fields(v)
-	if len(words) == 0 || len(words)%2 != 0 || strings.Join(words, " ") != v {
-		return 0, errors.New("an interval is terms \"<number> <unit>\" separated by one space")
+	if v == "" {
+		return 0, errors.New("the INTERVAL text does not match the unit form such as 1h30m, 500ms, or 0s")
 	}
-	var total time.Duration
-	for i := 0; i < len(words); i += 2 {
-		num, unit := words[i], strings.TrimSuffix(words[i+1], "s")
-		size, ok := intervalUnits[unit]
-		if !ok || !intervalNumberRE.MatchString(num) {
-			return 0, fmt.Errorf("the term %q is not a decimal number and one of the units day, hour, minute, second, millisecond, and microsecond", num+" "+words[i+1])
+	negative := v[0] == '-'
+	body := v
+	if negative {
+		body = v[1:]
+	}
+	if body == "" {
+		return 0, errors.New("the INTERVAL text does not match the unit form such as 1h30m, 500ms, or 0s")
+	}
+	const maxMicros = uint64(math.MaxInt64 / time.Microsecond)
+	var total uint64
+	overflow := false
+	prev := -1
+	for i := 0; i < len(body); {
+		intStart := i
+		for i < len(body) && isASCIIDigit(body[i]) {
+			i++
 		}
-		whole, frac, _ := strings.Cut(strings.TrimPrefix(num, "-"), ".")
-		n, err := strconv.ParseInt(whole, 10, 64)
-		if err != nil {
-			return 0, err
+		if i == intStart {
+			return 0, errors.New("the INTERVAL text does not match the unit form such as 1h30m, 500ms, or 0s")
 		}
-		d := time.Duration(n) * size
-		for _, c := range frac {
-			size /= 10
-			if size == 0 || size%time.Microsecond != 0 {
-				return 0, fmt.Errorf("the term %q is finer than a microsecond", num+" "+words[i+1])
+		intDigits := body[intStart:i]
+		var fracDigits string
+		hasDot := false
+		if i < len(body) && body[i] == '.' {
+			hasDot = true
+			i++
+			fracStart := i
+			for i < len(body) && isASCIIDigit(body[i]) {
+				i++
 			}
-			d += time.Duration(c-'0') * size
+			if i == fracStart {
+				return 0, errors.New("the INTERVAL text does not match the unit form such as 1h30m, 500ms, or 0s")
+			}
+			fracDigits = body[fracStart:i]
 		}
-		if strings.HasPrefix(num, "-") {
-			d = -d
+		unitStart := i
+		for i < len(body) && isASCIILetter(body[i]) {
+			i++
 		}
-		total += d
+		idx := intervalUnitIndex(body[unitStart:i])
+		if idx < 0 || idx <= prev {
+			return 0, errors.New("the INTERVAL text does not match the unit form such as 1h30m, 500ms, or 0s")
+		}
+		prev = idx
+		if hasDot && i < len(body) {
+			return 0, errors.New("the INTERVAL text does not match the unit form such as 1h30m, 500ms, or 0s")
+		}
+		m, exact, fits := intervalTermMicros(intDigits, fracDigits, intervalUnits[idx].micros)
+		if !exact {
+			return 0, errors.New("the INTERVAL text has a fraction of a microsecond")
+		}
+		if !fits {
+			overflow = true
+			continue
+		}
+		var carry uint64
+		total, carry = bits.Add64(total, m, 0)
+		if carry != 0 || total > maxMicros {
+			overflow = true
+		}
 	}
-	return total, nil
+	if overflow {
+		return 0, errors.New("the INTERVAL value is out of range")
+	}
+	d := time.Duration(total) * time.Microsecond
+	if negative {
+		d = -d
+	}
+	return d, nil
+}
+
+func intervalTermMicros(intDigits, fracDigits string, unit uint64) (m uint64, exact, fits bool) {
+	for len(intDigits) > 1 && intDigits[0] == '0' {
+		intDigits = intDigits[1:]
+	}
+	for len(fracDigits) > 0 && fracDigits[len(fracDigits)-1] == '0' {
+		fracDigits = fracDigits[:len(fracDigits)-1]
+	}
+	if len(fracDigits) > 13 {
+		return 0, false, true
+	}
+	var frac uint64
+	if len(fracDigits) > 0 {
+		f, _ := strconv.ParseUint(fracDigits, 10, 64)
+		p := uint64(1)
+		for range len(fracDigits) {
+			p *= 10
+		}
+		h, l := bits.Mul64(f, unit)
+		q, r := bits.Div64(h, l, p)
+		if r != 0 {
+			return 0, false, true
+		}
+		frac = q
+	}
+	if len(intDigits) > 19 {
+		return 0, true, false
+	}
+	n, _ := strconv.ParseUint(intDigits, 10, 64)
+	h, l := bits.Mul64(n, unit)
+	sum, carry := bits.Add64(l, frac, 0)
+	if h != 0 || carry != 0 || sum > 1<<63 {
+		return 0, true, false
+	}
+	return sum, true, true
 }

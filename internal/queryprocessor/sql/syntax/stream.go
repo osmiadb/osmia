@@ -3,6 +3,7 @@ package syntax
 import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // Setting is <name> = <value> in the settings of a DDL statement, such as
@@ -28,8 +29,7 @@ type EventDef struct {
 	// or nil.
 	TenantKey *Ident
 	// Settings is nil when the statement writes no settings clause.
-	Settings     []*Setting
-	SettingsForm SettingsForm
+	Settings []*Setting
 }
 
 // CreateStream is CREATE STREAM.
@@ -52,10 +52,9 @@ type CreateQueue struct {
 // SET <name> = <expr>, ..., or an action of the form of an action of ALTER
 // TABLE.
 type AlterEvents struct {
-	At           int
-	Name         *ObjectName
-	Settings     []*Setting
-	SettingsForm SettingsForm
+	At       int
+	Name     *ObjectName
+	Settings []*Setting
 	// Alter holds a column, constraint, rename, or other action of the
 	// form of an action of ALTER TABLE when Settings is nil.
 	Alter *SchemaAlteration
@@ -269,7 +268,7 @@ func (p *parser) eventDef(d *EventDef) {
 		p.tableElements(&d.SchemaElements)
 		_, _, d.TenantKey = p.parseTrailingScope(false)
 	}
-	d.Settings, d.SettingsForm = p.parseOptionalCreateSettings()
+	d.Settings = p.parseOptionalCreateSettings()
 }
 
 // alterStream parses ALTER STREAM <stream> SET <setting>, ... or
@@ -291,12 +290,8 @@ func (p *parser) alterEvents(object, want dberr.ConstMsg) AlterEvents {
 	a := AlterEvents{At: p.advance().pos}
 	p.expectKeyword(object)
 	a.Name = p.objectName(want)
-	if p.tryLegacyAlterSettings(&a) {
-		return a
-	}
-	if isWord(p.peek(), "SET") && !p.isLegacyAlterSetTTL() {
+	if isWord(p.peek(), "SET") {
 		a.Settings = p.parseSettingsClause()
-		a.SettingsForm = SettingsClauseSet
 		return a
 	}
 	act := &SchemaAlteration{}
@@ -337,35 +332,21 @@ func (p *parser) ifExists() bool {
 
 // parseOptionalCreateSettings parses an optional trailing settings clause on a
 // CREATE statement.
-func (p *parser) parseOptionalCreateSettings() ([]*Setting, SettingsForm) {
+func (p *parser) parseOptionalCreateSettings() []*Setting {
 	if isWord(p.peek(), "SET") {
-		return p.parseSettingsClause(), SettingsClauseSet
+		return p.parseSettingsClause()
 	}
-	if list, form, ok := p.tryLegacyCreateSettings(); ok {
-		return list, form
-	}
-	return nil, SettingsClauseNone
+	return nil
 }
 
 // parseRequiredCreateSettings parses a required trailing settings clause on a
 // CREATE statement.
-func (p *parser) parseRequiredCreateSettings() ([]*Setting, SettingsForm) {
+func (p *parser) parseRequiredCreateSettings() []*Setting {
 	if isWord(p.peek(), "SET") {
-		return p.parseSettingsClause(), SettingsClauseSet
-	}
-	if list, form, ok := p.tryLegacyCreateSettings(); ok {
-		return list, form
+		return p.parseSettingsClause()
 	}
 	p.unexpected("SET")
-	return nil, SettingsClauseNone
-}
-
-// parseAlterSettings parses the settings clause of an ALTER statement.
-func (p *parser) parseAlterSettings() ([]*Setting, SettingsForm) {
-	if isWord(p.peek(), "SET") && p.peekAt(1).kind == tLParen {
-		return p.parseLegacyAlterSettings()
-	}
-	return p.parseSettingsClause(), SettingsClauseSet
+	return nil
 }
 
 // parseSettingsClause parses SET <name> = <expression> [, <name> = <expression>]*
@@ -416,14 +397,14 @@ func matchesSettingName(id *Ident, wantLower string) bool {
 }
 
 func lowerCreateTableTTL(p *parser, c *CreateTable) {
-	for _, s := range c.Settings {
-		if matchesSettingName(s.Name, "ttl") {
-			c.InTupleTTLs = append(c.InTupleTTLs, TTLClause{
-				Expr: s.Value,
-				Text: p.lex.src[s.valueStart:s.valueEnd],
-			})
-		}
+	if len(c.Settings) != 1 || !matchesSettingName(c.Settings[0].Name, "ttl") {
+		return
 	}
+	s := c.Settings[0]
+	c.RowTTL = opt.Some(TTLClause{
+		Expr: s.Value,
+		Text: p.lex.src[s.valueStart:s.valueEnd],
+	})
 }
 
 func lowerAlterTableTTL(p *parser, a *AlterTable) {

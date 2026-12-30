@@ -41,7 +41,7 @@ func exState(t *testing.T) *sqlmodel.State {
 	}
 	st := sqlmodel.NewState(c)
 	date := must(timeval.ParseDate("2026-01-15"))
-	iv := must(timeval.ParseUnitInterval("1d"))
+	iv := must(timeval.ParseInterval("1d"))
 	row := []sqlmodel.Value{
 		history.Int64Value(1), history.Int64Value(7), history.Uint64Value(3), history.Float64Value(1.5), history.DecimalValue("2.5000"),
 		history.DecimalValue("999999999999999999999999999999999999.99"), history.StringValue("a%b"), history.BytesValue([]byte{0, 0xff}),
@@ -324,6 +324,22 @@ func TestIntervalLiteralDoesNotAdoptSiblingType(t *testing.T) {
 	for _, sql := range []string{
 		"SELECT COALESCE(1d, s) FROM ex",
 		"SELECT (1d, k) IN ((s, 1)) FROM ex",
+	} {
+		b, err := sqlmodel.Bind(st.Catalog(), parse(t, sql), nil)
+		if err == nil {
+			_, err = sqlmodel.NewTx(st, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{}).Run(b)
+		}
+		if !sqlmodel.NotRun(err) {
+			t.Errorf("%s = %v, want NotRunForm", sql, err)
+		}
+	}
+}
+
+func TestIntervalDoesNotCoerceString(t *testing.T) {
+	st := exState(t)
+	for _, sql := range []string{
+		"SELECT k FROM ex WHERE 1h = '1h'",
+		"SELECT k FROM ex WHERE '1h' < 2h",
 	} {
 		b, err := sqlmodel.Bind(st.Catalog(), parse(t, sql), nil)
 		if err == nil {

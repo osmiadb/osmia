@@ -29,7 +29,7 @@ message ServerFlag {
     KIND_LOG_LEVEL = 5;
     // A URL with a scheme.
     KIND_URL = 6;
-    // A period in the form of the literal of INTERVAL, such as "14 days".
+    // A period in the form of the literal of INTERVAL, such as "14d".
     KIND_INTERVAL = 7;
     // A comma-separated list of "<node-id>=<address>".
     KIND_PEERS = 8;

@@ -127,7 +127,7 @@ func (d *streamDecider) emit(e commitrequest.StreamEmit) kvstage.Step[struct{}] 
 		}
 		if !fits(tenantBytes(), size, most) {
 			testport.Scene(sceneTenantQuotaRejected)
-			return kvstage.Fault[struct{}](dberr.NewMsg(reasons.TenantQuotaExceeded, dberr.Sprintf("the tenant has %d bytes of events in the %s %s, and an event of %d bytes would pass the max_size_per_tenant of %d bytes", tenantBytes(), kind, e.Name, size, most), meta...))
+			return kvstage.Fault[struct{}](dberr.NewMsg(reasons.TenantQuotaExceeded, dberr.Sprintf("the tenant has %d bytes of events in the %s %s, and an event of %d bytes would pass the max_bytes_per_tenant of %d bytes", tenantBytes(), kind, e.Name, size, most), meta...))
 		}
 	}
 	shardBytes := func() uint64 { _, b := s.shard.Events(); return b }
@@ -148,7 +148,7 @@ func (d *streamDecider) emit(e commitrequest.StreamEmit) kvstage.Step[struct{}] 
 		}
 		if !fits(shardBytes(), size, most) {
 			testport.Scene(sceneStreamFullRejected)
-			return kvstage.Fault[struct{}](dberr.NewMsg(reasons.BufferFull, dberr.Sprintf("the %s %s has %d bytes of events on the shard, and an event of %d bytes would pass its max_size of %d bytes", kind, e.Name, shardBytes(), size, most), meta...))
+			return kvstage.Fault[struct{}](dberr.NewMsg(reasons.BufferFull, dberr.Sprintf("the %s %s has %d bytes of events on the shard, and an event of %d bytes would pass its max_bytes of %d bytes", kind, e.Name, shardBytes(), size, most), meta...))
 		}
 	}
 	if e.TickAtCommit {

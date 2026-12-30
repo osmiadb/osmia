@@ -41,7 +41,7 @@ CREATE QUEUE billing.payment_retries ( ... );
 | **定義** | `CREATE TABLE`（`PRIMARY KEY` 必須） | `CREATE STREAM` ＋ `CREATE CONSUMER`（`0` 個以上） | `CREATE QUEUE`（単一消費状態・DLQ・完了記録を一体内包） | `CREATE SCHEDULE`（cron 発火器・単一消費状態・DLQ・完了記録を一体内包） |
 | **書き込み・起動** | `INSERT` / `UPDATE` / `DELETE` | `EMIT [ASYNC] INTO <stream>`、`CANCEL` | `EMIT [ASYNC] INTO <queue>`（`VISIBLE AT / AFTER` を含む）、`CANCEL` | cron による自動発火、`TRIGGER SCHEDULE`（`EMIT` は書けない） |
 | **読み出し・消費** | `SELECT`（主キー・単一列ビットマップ索引・列投影による範囲集計）、`Watch` | 配信は Consumer。履歴参照は `SELECT ... FROM <stream>`、購読別の未決着調査は `unsettled_events(<consumer>)` | 配信は Queue 自身。未決着調査は `unsettled_events(<queue>)` | 配信は Schedule 自身。未決着調査は `unsettled_events(<schedule>)` |
-| **寿命・回収** | 業務が続く限り（行と列の `TTL` も可） | 消費状態とは無関係に `max_age`・`max_size`・`on_full` で回収 | `ACK` または DLQ 隔離の時点で本体から即時破棄 | `ACK` または DLQ 隔離の時点で本体から即時破棄 |
+| **寿命・回収** | 業務が続く限り（行と列の `TTL` も可） | 消費状態とは無関係に `max_age`・`max_bytes`・`on_full` で回収 | `ACK` または DLQ 隔離の時点で本体から即時破棄 | `ACK` または DLQ 隔離の時点で本体から即時破棄 |
 | **スコープ** | 後置 `TENANT KEY (<列>)`・`SHARED`・省略（`GLOBAL`） | 後置 `TENANT KEY (<列>)`・省略（`GLOBAL`） | 後置 `TENANT KEY (<列>)`・省略（`GLOBAL`） | 常に `GLOBAL`（Global Shard） |
 | **仕様** | [テーブル](tables.ja.md)、[列指向ストレージ](columnar-storage.ja.md) | [Stream](streams.ja.md)、[Consumer](consumers.ja.md) | [Queue](queues.ja.md) | [Schedule](schedules.ja.md) |
 
@@ -59,7 +59,7 @@ CREATE QUEUE billing.payment_retries ( ... );
 Stream と Queue を流れる単位はどちらも型付き**イベント**（共通の 8 個のシステム列＋定義列）であり、用途の独立性によって使い分ける。Schedule が積む単位は定義列を持たない**ティック**（同じ 8 個のシステム列＋ `_scheduled_at`・`_trigger`）である。
 
 * **使い分けの指針：** 他のサービスや将来の別ワーカーも独立に購読しうる「業務上の状態変化・事実」（`invoice_paid`、`profile_changed` など）は最初から **Stream** で定義し、単一のワーカー群に閉じる「実行タスク・外部送信ジョブ・他テナント軸への更新指令」（`send_welcome_email`、`card_refresh` など）は **Queue** で定義する。時刻だけで起動する定期処理（`sync_exchange_rates`、`daily_report` など）は **Schedule** で定義する。
-* **Stream：** `0` 個以上の型付き列、`CHECK` 制約、および非強制 `LINK` を持ち、消費状態とは無関係に `max_age`・`max_size`・`max_size_per_tenant`・`on_full` に従ってイベントを保持する（[Stream](streams.ja.md)）。
+* **Stream：** `0` 個以上の型付き列、`CHECK` 制約、および非強制 `LINK` を持ち、消費状態とは無関係に `max_age`・`max_bytes`・`max_bytes_per_tenant`・`on_full` に従ってイベントを保持する（[Stream](streams.ja.md)）。
 * **Consumer：** 1 つの Stream の全体に結び付く独立カーソル（`0` 個以上作成可）であり、すべての Consumer が初期位置 `START AT`、処理中状態、再配信、専用 DLQ、完了記録、および巻き戻し `SEEK CONSUMER` を持つ（[Consumer](consumers.ja.md)）。
 * **Queue：** `0` 個以上の型付き列、`CHECK` 制約、および非強制 `LINK` に加え、単一の競合消費状態・専用 DLQ・完了記録を 1 オブジェクト・1 名前で不可分に持つワークキューである（Consumer は持たず作成できない。`ACK` または DLQ 移行で本体から破棄する。[Queue](queues.ja.md)）。
 * **Schedule：** cron 式が表す時刻ごとにティックを 1 件積む発火器と、Queue と同じ単一の競合消費状態・専用 DLQ・完了記録を、Global Shard 上の 1 オブジェクト・1 名前で不可分に持つ（[Schedule](schedules.ja.md)）。前回の自動発火のティックが未決着の間は次の自動発火を積まず、定期処理が重なって走らない。

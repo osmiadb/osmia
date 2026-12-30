@@ -385,7 +385,7 @@ func TestRunFaultsReportsTwoEventsOfAnOrderingKeyInProcess(t *testing.T) {
 
 // TestRunFaultsReportsATenantOverMaxInflight runs the deliveries of c_fan
 // with a defect of the Adjudicator: a first delivery does not check
-// max_inflight_per_tenant. A tenant has two events more than the limit of
+// max_delivering_per_tenant. A tenant has two events more than the limit of
 // c_fan waiting, and the worker keeps each delivery up to the limit. It
 // then emits an event of another tenant, and takes the deliveries up to
 // that event. The server delivers the events of the first
@@ -434,7 +434,7 @@ func TestRunFaultsReportsATenantThatStarvesTheOthers(t *testing.T) {
 
 // TestRunFaultsReportsADLQOverItsMaxSize runs two TERMs of events of almost
 // 1 MiB with a defect of the Adjudicator: the DLQ deletes no event for its
-// dead_letter_max_size_per_tenant and its dead_letter_max_size. The DLQ of
+// dead_letter_max_bytes_per_tenant and its dead_letter_max_bytes. The DLQ of
 // the tenant of c_fan then holds more than its limit, and the check of the
 // Consumers reports EV-9.
 func TestRunFaultsReportsADLQOverItsMaxSize(t *testing.T) {
@@ -685,7 +685,7 @@ func TestRunFaultsReportsADeliveryWhilePausedPastTheCredits(t *testing.T) {
 		if err := d.control(ctx, workload.ActionResume); err != nil {
 			return err
 		}
-		// c_fan has at most max_inflight_per_tenant events of the tenant in
+		// c_fan has at most max_delivering_per_tenant events of the tenant in
 		// process, so the worker ACKs each delivery before the next.
 		for ; taken < n; taken++ {
 			got, err := d.take(1)

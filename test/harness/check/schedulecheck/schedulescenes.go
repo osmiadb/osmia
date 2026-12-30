@@ -22,7 +22,7 @@ const (
 	// the next scheduled time.
 	SceneScheduleClockBack = "schedule_clock_back"
 	// SceneScheduleBufferFull is a firing that waits with 'BUFFER_FULL'
-	// because the ticks that are not settled fill max_size, and
+	// because the ticks that are not settled fill max_bytes, and
 	// SceneScheduleFiredAfterRoom a cron tick that ends such a wait.
 	SceneScheduleBufferFull      = "schedule_buffer_full"
 	SceneScheduleFiredAfterRoom  = "schedule_fired_after_room"

@@ -428,17 +428,17 @@ const (
 // them when it ends without a kill (batchScenes).
 const (
 	// SceneStreamFull is an EMIT that a Stream rejects with BUFFER_FULL,
-	// because its max_size on the shard has no room for the event.
+	// because its max_bytes on the shard has no room for the event.
 	SceneStreamFull = "stream_full_rejected"
 	// SceneStreamDropOldest is a committed entry that deletes the oldest
 	// events of a Stream with on_full = 'DROP_OLDEST', to make room for an
-	// event within max_size or max_size_per_tenant.
+	// event within max_bytes or max_bytes_per_tenant.
 	SceneStreamDropOldest = "stream_drop_oldest"
 	// SceneStreamMaxAge is a committed entry that deletes the events of a
 	// Stream that have been visible for its max_age or longer.
 	SceneStreamMaxAge = "stream_max_age_expired"
 	// SceneStreamTenantQuota is an EMIT that a Stream rejects with
-	// TENANT_QUOTA_EXCEEDED, because the max_size_per_tenant of the tenant
+	// TENANT_QUOTA_EXCEEDED, because the max_bytes_per_tenant of the tenant
 	// has no room for the event.
 	SceneStreamTenantQuota = "stream_tenant_quota_rejected"
 	// SceneStreamSegment is a new segment of a Stream of the Stream layer,

@@ -2,33 +2,35 @@
 
 ## DDL の設定項目の書き方
 
-オブジェクトの保持・容量・配信・発火・検証に関する可変の運用設定は、すべての対象オブジェクト（Stream、Queue、Consumer、Schedule、トークン、トークン発行元）で共通して、作成時は `WITH (<項目> = <値>, ...)`、変更時は `ALTER ... SET (<項目> = <値>, ...)` で書く。値の型は項目ごとに決まっている。
+オブジェクトの保持・容量・配信・発火・検証に関する可変の運用設定と、テーブルの行 TTL は、すべての対象オブジェクト（テーブル、Stream、Queue、Consumer、Schedule、トークン、トークン発行元）で共通して、作成時も変更時も括弧なしの `SET <項目> = <値>, ...` で書く。値の型は項目ごとに決まっている。
 
 ```sql
-CREATE STREAM <stream> [(<列・制約・リンク>, ...) [TENANT KEY (<列>)]] [WITH (<項目> = <値>, ...)];
-ALTER STREAM <stream> SET (<項目> = <値>, ...);
-CREATE QUEUE <queue> [(<列・制約・リンク>, ...) [TENANT KEY (<列>)]] [WITH (<項目> = <値>, ...)];
-ALTER QUEUE <queue> SET (<項目> = <値>, ...);
-CREATE CONSUMER <consumer> ON <stream> [START AT ...] [WITH (<項目> = <値>, ...)];
-ALTER CONSUMER <consumer> SET (<項目> = <値>, ...);
-CREATE SCHEDULE <schedule> WITH (<項目> = <値>, ...);
-ALTER SCHEDULE <schedule> SET (<項目> = <値>, ...);
-CREATE TOKEN <トークン> WITH (<項目> = <値>, ...);
-ALTER TOKEN <トークン> SET (<項目> = <値>, ...);
-CREATE TOKEN ISSUER <発行元> FOR <issuer文字列リテラル> WITH (<項目> = <値>, ...);
-ALTER TOKEN ISSUER <発行元> SET (<項目> = <値>, ...);
+CREATE TABLE <table> (<列・制約・リンク・索引・削除フック>, ...) [TENANT KEY (<列>) | SHARED] [SET ttl = <timestamp式>];
+ALTER TABLE <table> SET ttl = <timestamp式|NULL>;
+CREATE STREAM <stream> [(<列・制約・リンク>, ...) [TENANT KEY (<列>)]] [SET <項目> = <値>, ...];
+ALTER STREAM <stream> SET <項目> = <値>, ...;
+CREATE QUEUE <queue> [(<列・制約・リンク>, ...) [TENANT KEY (<列>)]] [SET <項目> = <値>, ...];
+ALTER QUEUE <queue> SET <項目> = <値>, ...;
+CREATE CONSUMER <consumer> ON <stream> [START AT ...] [SET <項目> = <値>, ...];
+ALTER CONSUMER <consumer> SET <項目> = <値>, ...;
+CREATE SCHEDULE <schedule> SET <項目> = <値>, ...;
+ALTER SCHEDULE <schedule> SET <項目> = <値>, ...;
+CREATE TOKEN <トークン> SET <項目> = <値>, ...;
+ALTER TOKEN <トークン> SET <項目> = <値>, ...;
+CREATE TOKEN ISSUER <発行元> FOR <issuer文字列リテラル> SET <項目> = <値>, ...;
+ALTER TOKEN ISSUER <発行元> SET <項目> = <値>, ...;
 ```
 
-* 作成する文では、常に `WITH (<項目> = <値>, ...)` のかっこの中に項目を並べる（裸の `(...)` はタプル構造の定義だけに使い、設定リストには使わない。空の `WITH ()` は `SQL_SYNTAX` とする）。書かなかった項目は、既定値になる。項目を 1 つも書かない場合は、`WITH (...)` ごと省く（必須項目を持たない Stream、Queue、Consumer に限る。必須項目を持つ Schedule、トークン、トークン発行元では `WITH (...)` を必須とする）。
-* 変更する文では、`SET (<項目> = <値>, ...)` のかっこの中に項目を並べる（`START JOB` は付けられない）。書かなかった項目は、変わらない。作成時に一度だけ決まる対象・初期位置・識別子・スコープ（`ON <stream>`、`START AT ...`、`FOR <issuer文字列リテラル>`、`TENANT KEY (<列>)`）はすべて `WITH (...)` の外に置くため、`WITH (...)` に書ける項目と `ALTER ... SET (...)` でオンライン変更できる項目（および対応する `system.*` ビューの設定列）は全オブジェクトで 1 対 1 に一致する（テーブルは `WITH (...)` 設定項目も `ALTER TABLE ... SET (...)` も持たない）。
-* 知らない項目、または同じ項目の重複を書いた場合は、エラー（`INVALID_REQUEST`）とする。
+* DDL は 3 層構造に従う。(1) `(...)` 内の構造要素（列、`ADD` / `DROP` / `RENAME` / `ALTER COLUMN`、列の `TTL (<式>) SET <値>`、制約、リンク、索引、`ON DELETE EMIT INTO`）、(2) 閉じ括弧の後のスコープ・対象句（`ON <stream>`、`START AT ...`、`FOR '<issuer>'`、`TENANT KEY (<列>)`、`SHARED`）、(3) 括弧なしの `SET <列> = <式>, ...`（`CREATE` と `ALTER` の両方で使い、`system.*` の設定列と 1 対 1 に対応する。`WITH` は CTE の `WITH name AS (...)` 専用とする）。
+* 作成する文でも変更する文でも、括弧なしの `SET <項目> = <値>, ...` を書く（空の `SET` と `SET <項目> = DEFAULT` は `SQL_SYNTAX` とする）。`WITH (...)` や括弧付きの `SET (...)` も `SQL_SYNTAX` とする。作成時に書かなかった項目は、既定値になる。項目を 1 つも書かない場合は、`SET` ごと省く（必須項目を持たないテーブル、Stream、Queue、Consumer に限る。必須項目を持つ Schedule、トークン、トークン発行元では `SET` を必須とする）。
+* 変更する文では、Meta Shard の `ExecuteCatalogTx` で即座に完了し、`START JOB` は付けられない（`ALTER ... SET` に `START JOB` を付けた場合は `INVALID_REQUEST`）。書かなかった項目は、変わらない。引用符なしの設定名は小文字に畳み込んで照合し、二重引用符付き `"..."` は大文字・小文字を区別して照合する。
+* 知らない項目、適用できない項目、または同じ項目の重複を書いた場合は、エラー（`INVALID_REQUEST`）とする。
 * 整数は、`5` のように、整数のリテラルで書く。
 * 文字列の配列を受け付ける項目（トークン発行元の `roles`。[外部の認証基盤が発行する JWT](security.ja.md#外部の認証基盤が発行する-jwt)）は、`ARRAY['app_user', 'viewer']` のように文字列リテラルだけを要素とする `ARRAY[...]` で書く（空の配列、文字列リテラル以外の要素、または `NULL` 要素を書いた場合は `INVALID_VALUE` とする）。
-* それ以外の値は、文字列のリテラルで書く。
-  * 期間は、`'30 seconds'` や `'7 days'` のように、`INTERVAL` のリテラルと同じ書式で書く。
-  * 容量は、`'10 GiB'` や `'100 MiB'` のように、数と単位を空白で区切って書く。単位は `B`、`KiB`、`MiB`、`GiB`、`TiB` のどれかで、大文字と小文字を区別する。数には小数を書ける。バイトの整数にならない場合は、エラー（`INVALID_VALUE`）とする。
-  * 時刻は、`'2026-01-15T09:00:00+09:00'` のように、`TIMESTAMP` のリテラルと同じ書式で書く。
-* 上限を設けない場合、または省略可能な文字列項目を未設定にする場合は、`NULL` と書く。`NULL` を書けるのは、`NULL` を許す項目だけである。
+* 期間は、`30s` や `7d` のように、引用符なしの単位付き `INTERVAL` リテラルで書く（文字列を渡すと `TYPE_MISMATCH`、型付きリテラル `INTERVAL '...'` を渡すと `SQL_SYNTAX`）。
+* 容量（`byte_size`）は、`10GiB` や `100MiB` のように、2 進容量リテラルで書く。単位は `B`、`KiB`、`MiB`、`GiB`、`TiB` のどれかで、大文字と小文字を区別する。数には小数を書ける。バイトの整数にならない場合は、エラー（`INVALID_VALUE`）とする。整数のバイト数や文字列を渡すと `TYPE_MISMATCH` とし、逆に整数の件数設定に容量リテラルを渡しても `TYPE_MISMATCH` とする。
+* 時刻は、`TIMESTAMP '2026-01-15T09:00:00+09:00'` のような `TIMESTAMP` リテラル、または `'2026-01-15T09:00:00+09:00'` のような RFC 3339 文字列リテラルで書く。
+* 上限を設けない場合、または省略可能な項目を未設定にする場合は、`NULL` と書く。`NULL` を書けるのは、`NULL` を許す項目だけである。
 
 ## DDL とトランザクション
 
@@ -56,9 +58,9 @@ ALTER TOKEN ISSUER <発行元> SET (<項目> = <値>, ...);
 ```sql
 ALTER TABLE <テーブル> <操作>;
 START JOB ALTER TABLE <テーブル> <操作>;
-ALTER STREAM <stream> SET (<項目> = <値>, ...);
+ALTER STREAM <stream> SET <項目> = <値>, ...;
 ALTER STREAM <stream> <操作>;
-ALTER QUEUE <queue> SET (<項目> = <値>, ...);
+ALTER QUEUE <queue> SET <項目> = <値>, ...;
 ALTER QUEUE <queue> <操作>;
 ```
 
@@ -84,16 +86,16 @@ ALTER QUEUE <queue> <操作>;
 | `ADD [CONSTRAINT <名前>] CHECK (<条件>)` | `CHECK` 制約を足す |
 | `DROP CONSTRAINT <名前>` | 制約（テーブルではユニーク制約または `CHECK` 制約、Stream・Queue では `CHECK` 制約）を消す（リンクが指すユニーク制約では `DEPENDENTS_EXIST`。`objectType` は `"LINK"`、`objectName` は `<名前空間>.<テーブル>.<リンク名>`） |
 | `REBUILD CONSTRAINT <名前>` | ユニーク制約を、最新のキーの符号化の版で作り直す（`ALTER TABLE` のみ） |
-| `SET TTL (<timestamp式>)` | テーブルの行の TTL を設定または変更する（`ALTER TABLE` のみ。強制リンクの対象のテーブルでは `DEPENDENTS_EXIST`。[行の TTL と列の TTL](tables.ja.md#行の-ttl-と列の-ttl)） |
-| `DROP TTL` | テーブルの行の TTL を解除して無期限にする（`ALTER TABLE` のみ） |
+| `SET ttl = <timestamp式>` | テーブルの行の TTL を設定または変更する（`ALTER TABLE` のみ。強制リンクの対象のテーブルでは `DEPENDENTS_EXIST`。[行の TTL と列の TTL](tables.ja.md#行の-ttl-と列の-ttl)） |
+| `SET ttl = NULL` | テーブルの行の TTL を解除して無期限にする（`ALTER TABLE` のみ） |
 | `ALTER COLUMN <列> SET TTL (<timestamp式>) SET <式>` | テーブルの列の TTL を設定または変更する（`ALTER TABLE` のみ。[行の TTL と列の TTL](tables.ja.md#行の-ttl-と列の-ttl)） |
 | `ALTER COLUMN <列> DROP TTL` | テーブルの列の TTL を解除する（`ALTER TABLE` のみ） |
 | `ADD ON DELETE [<名前>] EMIT INTO <queue_or_stream> ...` | 削除フックを足す（`ALTER TABLE` のみ。[行の削除で発行するイベント](tables.ja.md#行の削除で発行するイベントon-delete-emit-into)） |
 | `DROP ON DELETE <名前>` | 削除フックを消す（`ALTER TABLE` のみ） |
 
-* 1 つの `ALTER TABLE`、`ALTER STREAM`、または `ALTER QUEUE` に書ける操作は 1 つとする（`ALTER { STREAM | QUEUE } ... SET (<項目> = <値>, ...)` では設定項目を複数まとめて書ける）。
+* 1 つの `ALTER TABLE`、`ALTER STREAM`、または `ALTER QUEUE` に書ける操作は 1 つとする（`ALTER { STREAM | QUEUE } ... SET <項目> = <値>, ...` では設定項目を複数まとめて書ける）。
 * **Stream と Queue の変更（すべて物理書き換えなしの即時操作）：** Stream・Queue と DLQ のイベントは不変でありバックグラウンド書き換えジョブ（`START JOB ALTER ...`）を持たないため、`ALTER STREAM` および `ALTER QUEUE` では `.seg` や DLQ の書き換えを伴わずに即座に完了する操作だけを許可する（`START JOB` を付けた場合や対象外の操作を指定した場合は `INVALID_REQUEST`）。
-  * `ALTER STREAM ... SET (max_age = ..., max_size = ..., max_size_per_tenant = ..., on_full = ...)` および `ALTER QUEUE ... SET (...)`：それぞれの `WITH` 設定項目をオンライン変更する（[Stream](streams.ja.md#create-stream)、[Queue](queues.ja.md#create-queue)）。
+  * `ALTER STREAM ... SET max_age = ..., max_bytes = ..., max_bytes_per_tenant = ..., on_full = ...` および `ALTER QUEUE ... SET ...`：それぞれの `SET` 設定項目をオンライン変更する（[Stream](streams.ja.md#create-stream)、[Queue](queues.ja.md#create-queue)）。
   * `ADD COLUMN <列の定義>`：既存の Stream・Queue には、`Nullable` の通常列（定数または `NOW()` の `DEFAULT` 付きも可）または定数もしくは `NOW()` を `DEFAULT` に持つ非 `Nullable` の通常列だけを追加できる（`uuidv7()` / `uuidv4()` を `DEFAULT` に持つ列と生成列 `AS (...) STORED` は既存の Stream・Queue には追加できない。ただし、同じ `ExecuteCatalogTx` 内で新規作成した空の Stream・Queue に限り制約なく追加できる）。追加前に `.seg`・未可視予約・DLQ にあったイベントは、読み取りと配信の双方で追加時点の既定値（なければ `NULL`、`NOW()` は DDL 実行時刻）を返す。
   * `DROP COLUMN <列>`（`TENANT KEY` の列を除く）、`RENAME TO <名前>`、`RENAME COLUMN <列> TO <名前>`、`ALTER COLUMN <列> { SET DEFAULT <式> | DROP DEFAULT }`（`TENANT KEY` の列への `SET DEFAULT` を除く）、`ALTER COLUMN <列> SET DATA TYPE <型>`（`TENANT KEY` の列を除く。`Nullable` 化、名目型と基底スカラー型の間の `NULL` 可否を変えない変更（ただし `STRING` または `Nullable(STRING)` から `STRING` 基底のテナント型またはその `Nullable` への変更は文字種制約が加わるため既存の Stream・Queue には行えず、同じ `ExecuteCatalogTx` 内で新規作成した空の Stream・Queue に限る）、`DECIMAL` の整数桁拡張）、`ALTER COLUMN <列> DROP EXPRESSION`、`ALTER COLUMN <列> { ADD FIELD <フィールド> <Nullable の型> | RENAME FIELD <フィールド> TO <名前> | DROP FIELD <フィールド> }`、`ADD LINK <リンク名> (<列>, ...) TO <テーブル> [(<列>, ...)]`、`DROP LINK <リンク名>`、`DROP CONSTRAINT <名前>`：すぐ終わる変更として即座に適用する（Stream・Queue に `LINK ... ENFORCED` は追加できない）。
   * **購読名と `RENAME TO`：** 有効な `Consume` 購読 `(object_id, kind, <namespace>.<name>)` は、Meta のカタログ上の `<namespace>.<name>` が同じ `(kind, object_id)` を指している間だけ維持される。`ALTER QUEUE <queue> RENAME TO <new_name>` が確定してその対応が崩れると（同じ `ExecuteCatalogTx` 内の `RENAME` に続けて旧名で `CREATE QUEUE` を実行した場合を含む）、旧名を購読していた `Consume` ストリームをエラー（`OBJECT_NOT_FOUND`、`objectType` は `"QUEUE"`、`objectName` は `"<namespace>.<name>"`）で終了する（同じ `ExecuteCatalogTx` 内で `q -> q2 -> q` と元の名前に戻した場合は対応が変わらないため接続を維持する）。
@@ -158,8 +160,8 @@ ALTER QUEUE <queue> <操作>;
 * `SET NULL` を持つ列の `TTL` が設定された列を `NULL` を許さないように変える操作、および `UNIQUE` 制約の追加によって列の `TTL` の規則（[宣言の規則](tables.ja.md#宣言の規則)）に反することになる操作は、エラー（`DEPENDENTS_EXIST`）とする。
 * `DROP FIELD` と `RENAME FIELD` にも、`DROP COLUMN` と `RENAME COLUMN` の規則を適用する。フィールドを参照する `CHECK` 制約、生成列、または `TTL` の式がある場合、`DROP FIELD` はエラー（`DEPENDENTS_EXIST`）とする。`RENAME FIELD` の後も、それらは、名前を変えたフィールドを参照し続ける。
 * 他のテーブル・Stream・Queue のリンク（`ENFORCED` の有無を問わない）が指すキー（主キーまたはユニーク制約）の列の型の変更は、エラー（`DEPENDENTS_EXIST`）とする。ただし、名目型 `M` とその基底スカラー型 `B` の間の `NULL` の可否を変えない型変更については、1 つの `ExecuteCatalogTx` の中でキーの列とそれを指すすべての `LINK` 構成列を一緒に揃えられ、トランザクションが終わる時点で型が一致していなければエラー（`DEPENDENTS_EXIST`）とする。リンクの対象のテーブルと、そのキーの列の名前を変えても、リンクは、そのテーブルを指し続ける。
-* **`TTL` の式がたどるもの：** 行または列の `TTL` の式がたどるリンク、リンクの先のテーブル、およびリンクの先の列は、`ENFORCED` の有無にかかわらず、その `TTL` から参照される。それらの削除（`DROP LINK`、`DROP TABLE`、`DROP COLUMN`）と、式が型の規則に合わなくなる型の変更は、エラー（`DEPENDENTS_EXIST`、`objectType` は `"TABLE"`、`objectName` は `TTL` を持つテーブル）とする。先に `TTL` を `DROP TTL` するか変更すれば、同じ `ExecuteCatalogTx` で削除できる（[宣言の規則](tables.ja.md#宣言の規則)）。
-* **行の `TTL` と強制リンク：** 強制リンク（`LINK ... ENFORCED`）の対象のテーブルへの `SET TTL` はエラー（`DEPENDENTS_EXIST`、`objectType` は `"LINK"`、`objectName` は親を指している強制リンク）とし、行の `TTL` を持つテーブルを対象とする `ADD LINK ... ENFORCED` はエラー（`INVALID_REQUEST`）とする。列の `TTL` には、この制限はない。理由は [宣言の規則](tables.ja.md#宣言の規則)にある。
+* **`TTL` の式がたどるもの：** 行または列の `TTL` の式がたどるリンク、リンクの先のテーブル、およびリンクの先の列は、`ENFORCED` の有無にかかわらず、その `TTL` から参照される。それらの削除（`DROP LINK`、`DROP TABLE`、`DROP COLUMN`）と、式が型の規則に合わなくなる型の変更は、エラー（`DEPENDENTS_EXIST`、`objectType` は `"TABLE"`、`objectName` は `TTL` を持つテーブル）とする。先に行の `TTL` を `SET ttl = NULL`（列の `TTL` は `ALTER COLUMN ... DROP TTL`）するか変更すれば、同じ `ExecuteCatalogTx` で削除できる（[宣言の規則](tables.ja.md#宣言の規則)）。
+* **行の `TTL` と強制リンク：** 強制リンク（`LINK ... ENFORCED`）の対象のテーブルへの `SET ttl = <timestamp式>` はエラー（`DEPENDENTS_EXIST`、`objectType` は `"LINK"`、`objectName` は親を指している強制リンク）とし、行の `TTL` を持つテーブルを対象とする `ADD LINK ... ENFORCED` はエラー（`INVALID_REQUEST`）とする。列の `TTL` には、この制限はない。理由は [宣言の規則](tables.ja.md#宣言の規則)にある。
 * **削除フックが参照するもの：** 削除フックが参照するテーブルの列は `RENAME COLUMN` に追従し、`DROP COLUMN` と非互換な型の変更はエラー（`DEPENDENTS_EXIST`）とする。宛先の Queue または Stream の参照される列の削除と非互換な型の変更、および宛先への `NULL` を許さず既定値を持たない列の追加も、エラー（`DEPENDENTS_EXIST`、`objectType` は `"TABLE"`、`objectName` は削除フックを持つテーブル）とする。先に `DROP ON DELETE` すれば、同じ `ExecuteCatalogTx` で変更できる。
 
 ### 列の値を変換する
@@ -227,7 +229,7 @@ ALTER TABLE notes_new RENAME TO notes;
 
 次の例では、`TENANT KEY` を持たない `notes`（列は `id UUID`、`workspace_id STRING`、`body STRING`、主キーは `(id)`）を、`TENANT KEY (workspace_id)` を持つ `notes_new` へ移す。
 
-1. 新しいテーブル、同じ `TENANT KEY` を持つ Queue、切り替えの状態を持つテーブルを作る。Queue には `max_inflight_per_tenant = 1` を付け、テナント内のイベントがコミット順に 1 件ずつ処理されるようにする（[配信と順序](consumers.ja.md#配信と順序)）。既存のテナント一覧テーブルを古い側で持っている場合は、`notes_move_tenants` の代わりにそれを使える。
+1. 新しいテーブル、同じ `TENANT KEY` を持つ Queue、切り替えの状態を持つテーブルを作る。Queue には `max_delivering_per_tenant = 1` を付け、テナント内のイベントがコミット順に 1 件ずつ処理されるようにする（[配信と順序](consumers.ja.md#配信と順序)）。既存のテナント一覧テーブルを古い側で持っている場合は、`notes_move_tenants` の代わりにそれを使える。
 
 ```sql
 -- DDL トランザクション（ExecuteCatalogTx）
@@ -251,9 +253,8 @@ CREATE QUEUE notes_move (
     (kind = 'DELETE'  AND id IS NOT NULL AND body IS NULL) OR
     (kind = 'CUTOVER' AND id IS NULL     AND body IS NULL)
   )
-) TENANT KEY (workspace_id) WITH (
-  max_inflight_per_tenant = 1
-);
+) TENANT KEY (workspace_id) SET
+  max_delivering_per_tenant = 1;
 
 CREATE TABLE notes_move_state (
   id    INT64,
@@ -369,7 +370,7 @@ ACK ON notes_move $receipt;
 
 * 移行中のイベントが DLQ に入った場合（`TERM` だけでなく `max_deliver` 到達でも移る）は、`REDRIVE` を使ってはならない。`REDRIVE` はイベントを待ち行列の末尾に戻すため、後続の新しい値を古い値で上書きしたうえで DLQ が空になる。
 * 代わりに、`tenant` 未指定のトランザクションで古いテーブル `notes` から同じ `id` の現在行を読み、同じ `workspace_id` の行があれば `'UPSERT'` を、行がなくなっているか別の `workspace_id` へ移っていれば DLQ のイベントの `workspace_id` 宛てに `'DELETE'` を `EMIT ASYNC INTO notes_move` で出し直す。その後、対象テナントのトランザクションで `DELETE FROM dead_letters(notes_move) WHERE _event_id = $event_id` を実行して DLQ の項目を消す。
-* 上の `'CUTOVER'` トランザクションは、先頭の `dead_letters(notes_move)` の検査が `assert` `matched_count = 0` で失敗（`ASSERTION_FAILED`）すると、`notes_ready` を作らずにアボートする（アボートした `'CUTOVER'` は再試行され、DLQ が空にならないまま `max_deliver` に達すると自身も DLQ へ移る）。`moved = FALSE` の間は修復イベントを出し直して DLQ の項目を消してから手順 5 へ進む。すでに `moved = TRUE` で `'CUTOVER'` が送られている場合は、`max_inflight_per_tenant = 1` により再試行中の `'CUTOVER'` が後続の修復イベントを塞ぐため、`'CUTOVER'` が DLQ へ移り [`system.outbox`](system-views.ja.md#systemoutbox) に `notes_move` 宛ての未配送イベントがない（かつそのテナントの `notes_ready` が未作成である）ことを確かめてから、古いテーブルから修復イベントを出し直して反映と `ACK` を待ち、修復対象と `'CUTOVER'` を `dead_letters(notes_move)` から消してそのテナントへ `'CUTOVER'` を出し直す。
+* 上の `'CUTOVER'` トランザクションは、先頭の `dead_letters(notes_move)` の検査が `assert` `matched_count = 0` で失敗（`ASSERTION_FAILED`）すると、`notes_ready` を作らずにアボートする（アボートした `'CUTOVER'` は再試行され、DLQ が空にならないまま `max_deliver` に達すると自身も DLQ へ移る）。`moved = FALSE` の間は修復イベントを出し直して DLQ の項目を消してから手順 5 へ進む。すでに `moved = TRUE` で `'CUTOVER'` が送られている場合は、`max_delivering_per_tenant = 1` により再試行中の `'CUTOVER'` が後続の修復イベントを塞ぐため、`'CUTOVER'` が DLQ へ移り [`system.outbox`](system-views.ja.md#systemoutbox) に `notes_move` 宛ての未配送イベントがない（かつそのテナントの `notes_ready` が未作成である）ことを確かめてから、古いテーブルから修復イベントを出し直して反映と `ACK` を待ち、修復対象と `'CUTOVER'` を `dead_letters(notes_move)` から消してそのテナントへ `'CUTOVER'` を出し直す。
 
 5. 手順 3 のすべての塊が終わったら、1 つのトランザクションで古い側を移行済みに印を付けて、各対象テナントへ最後のイベント `'CUTOVER'` を送る。印が付いた後は古い側の書き込みが `assert` で拒否される。新しい側では、`notes_ready` に行 `id = 1` が入ってから（書き込みでは `SELECT id FROM notes_ready WHERE id = 1` に `assert` `matched_count = 1` を付けて）読み書きを始める。
 

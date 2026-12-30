@@ -548,7 +548,7 @@ func TestTxModelCompletedEventAuthorization(t *testing.T) {
 				logentry.TablePut{Key: mustKey(consumerkey.CompletedByTimeKey(tc.target, tc.tn, 10, evID))},
 			}
 			if tc.tn.HasTenant() {
-				// Inline completed_max_size eviction of another tenant's oldest record.
+				// Inline completed_max_bytes eviction of another tenant's oldest record.
 				muts = append(muts,
 					logentry.TablePut{Key: mustKey(consumerkey.CompletedCountsKey(tc.target, tnB))},
 					logentry.TableDelete{Key: mustKey(consumerkey.CompletedRecordKey(tc.target, tnB, evID))},

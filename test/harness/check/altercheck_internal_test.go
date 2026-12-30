@@ -860,8 +860,8 @@ func TestEventLimitsHoldAtTheAppends(t *testing.T) {
 		want          string
 	}{
 		{name: "within the limits", all: 1 << 20, ofTenant: 1 << 20},
-		{name: "over max_size", all: 1<<20 + 1, ofTenant: 1, want: "max_size of"},
-		{name: "over max_size_per_tenant", all: 1, ofTenant: 1<<20 + 1, want: "max_size_per_tenant"},
+		{name: "over max_bytes", all: 1<<20 + 1, ofTenant: 1, want: "max_bytes of"},
+		{name: "over max_bytes_per_tenant", all: 1, ofTenant: 1<<20 + 1, want: "max_bytes_per_tenant"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := &TxChecker{model: txmodel.NewModel(sqlmodel.DefaultTenantLayout()), ddl: ddlcheck.NewChecker(), streams: streamcheck.NewChecker(), consumers: consumercheck.NewChecker(), fences: fencecheck.NewChecker(sqlmodel.DefaultTenantLayout()), schedules: schedulecheck.NewChecker()}

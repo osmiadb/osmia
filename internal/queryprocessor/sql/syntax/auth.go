@@ -89,19 +89,17 @@ type Revoke struct {
 
 // CreateToken is CREATE TOKEN [IF NOT EXISTS] <token> [SET <setting>, ...].
 type CreateToken struct {
-	At           int
-	IfNotExists  bool
-	Name         *Ident
-	Settings     []*Setting
-	SettingsForm SettingsForm
+	At          int
+	IfNotExists bool
+	Name        *Ident
+	Settings    []*Setting
 }
 
 // AlterToken is ALTER TOKEN <token> SET <setting>, ....
 type AlterToken struct {
-	At           int
-	Name         *Ident
-	Settings     []*Setting
-	SettingsForm SettingsForm
+	At       int
+	Name     *Ident
+	Settings []*Setting
 }
 
 // DropToken is DROP TOKEN [IF EXISTS] <token>.
@@ -113,20 +111,18 @@ type DropToken struct {
 
 // CreateTokenIssuer is CREATE TOKEN ISSUER [IF NOT EXISTS] <name> FOR '<issuer>' SET <setting>, ....
 type CreateTokenIssuer struct {
-	At           int
-	IfNotExists  bool
-	Name         *Ident
-	Issuer       string
-	Settings     []*Setting
-	SettingsForm SettingsForm
+	At          int
+	IfNotExists bool
+	Name        *Ident
+	Issuer      string
+	Settings    []*Setting
 }
 
 // AlterTokenIssuer is ALTER TOKEN ISSUER <name> SET <setting>, ....
 type AlterTokenIssuer struct {
-	At           int
-	Name         *Ident
-	Settings     []*Setting
-	SettingsForm SettingsForm
+	At       int
+	Name     *Ident
+	Settings []*Setting
 }
 
 // DropTokenIssuer is DROP TOKEN ISSUER [IF EXISTS] <name>.
@@ -182,10 +178,7 @@ func isStaticTokenStmt(p *parser) bool {
 	if after.kind == tEOF || after.kind == tSemicolon {
 		return true
 	}
-	if isWord(after, "SET") && isName(p.peekAt(nameIdx+2)) && p.peekAt(nameIdx+3).kind == tEq {
-		return true
-	}
-	return legacyIsStaticTokenStmt(p, nameIdx)
+	return isWord(after, "SET") && isName(p.peekAt(nameIdx+2)) && p.peekAt(nameIdx+3).kind == tEq
 }
 
 func parseCreateRole(p *parser) *CreateRole {
@@ -360,7 +353,7 @@ func parseCreateToken(p *parser) *CreateToken {
 		c.IfNotExists = true
 	}
 	c.Name = p.ident("the name of a token")
-	c.Settings, c.SettingsForm = p.parseOptionalCreateSettings()
+	c.Settings = p.parseOptionalCreateSettings()
 	return c
 }
 
@@ -368,7 +361,7 @@ func parseAlterToken(p *parser) *AlterToken {
 	a := &AlterToken{At: p.advance().pos}
 	p.expectKeyword("TOKEN")
 	a.Name = p.ident("the name of a token")
-	a.Settings, a.SettingsForm = p.parseAlterSettings()
+	a.Settings = p.parseSettingsClause()
 	return a
 }
 
@@ -397,7 +390,7 @@ func parseCreateTokenIssuer(p *parser) *CreateTokenIssuer {
 	c.Name = p.ident("the name of a token issuer")
 	p.expectKeyword("FOR")
 	c.Issuer = p.expect(tString).text
-	c.Settings, c.SettingsForm = p.parseRequiredCreateSettings()
+	c.Settings = p.parseRequiredCreateSettings()
 	return c
 }
 
@@ -406,7 +399,7 @@ func parseAlterTokenIssuer(p *parser) *AlterTokenIssuer {
 	p.expectKeyword("TOKEN")
 	p.expectKeyword("ISSUER")
 	a.Name = p.ident("the name of a token issuer")
-	a.Settings, a.SettingsForm = p.parseAlterSettings()
+	a.Settings = p.parseSettingsClause()
 	return a
 }
 

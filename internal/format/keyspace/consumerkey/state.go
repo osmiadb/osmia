@@ -158,7 +158,7 @@ func heldBytes(dlq, redriven, out uint64) uint64 {
 }
 
 // HeldBytes returns the bytes that the DLQ of a Consumer with the state m
-// on the shard holds, which its dead_letter_max_size bounds: the events in
+// on the shard holds, which its dead_letter_max_bytes bounds: the events in
 // the DLQ, the events that came back from it while the Stream had them, and
 // the events of the band out of the Stream. It is math.MaxUint64 when the
 // sum does not fit.
@@ -204,7 +204,7 @@ func (c ConsumerBandCounts) Of(state ConsumerDeliveryState) uint64 {
 }
 
 // HeldBytes returns the bytes that the DLQ of the tenant with the counts s
-// holds, which its dead_letter_max_size_per_tenant bounds, as
+// holds, which its dead_letter_max_bytes_per_tenant bounds, as
 // ConsumerShardMeta.HeldBytes counts them on the shard.
 func (s ConsumerTenantStats) HeldBytes() uint64 {
 	return heldBytes(s.DLQBytes, s.InStreamRedrivenBytes, s.OutOfStreamBytes)
@@ -225,7 +225,7 @@ func (s ConsumerTenantStats) PendingCount() uint64 {
 }
 
 // InProcess returns the number of the events of s in process, in both
-// bands: the count that max_inflight_per_tenant and max_inflight bound.
+// bands: the count that max_delivering_per_tenant and max_delivering bound.
 func (s ConsumerTenantStats) InProcess() uint64 {
 	return s.InStream.InProcess() + s.OutOfStream.InProcess()
 }

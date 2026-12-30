@@ -14,8 +14,8 @@ import (
 
 func checkConsumer(t *testing.T, sql string, perTenant bool) (map[string]Value, error) {
 	t.Helper()
-	op, list, form := settingsOf(t, sql)
-	return CheckConsumer(op, list, form, perTenant)
+	op, list := settingsOf(t, sql)
+	return CheckConsumer(op, list, perTenant)
 }
 
 func wantReason(t *testing.T, what string, err error, want reasons.Error) {
@@ -109,14 +109,14 @@ func TestCheckRetryDelays(t *testing.T) {
 }
 
 func TestDeliverySettings(t *testing.T) {
-	checks := map[string]func(Op, []*syntax.Setting, syntax.SettingsForm, bool) (map[string]Value, error){
+	checks := map[string]func(Op, []*syntax.Setting, bool) (map[string]Value, error){
 		"CONSUMER": CheckConsumer,
 		"QUEUE":    CheckQueue,
 	}
 	for kind, checkOf := range checks {
 		run := func(sql string, tenant bool) (map[string]Value, error) {
-			op, list, form := settingsOf(t, sql)
-			return checkOf(op, list, form, tenant)
+			op, list := settingsOf(t, sql)
+			return checkOf(op, list, tenant)
 		}
 		create := "CREATE QUEUE q SET "
 		alter := "ALTER QUEUE q SET "
@@ -191,7 +191,6 @@ func TestDeliverySettings(t *testing.T) {
 			{create + "completed_max_age = 0s", true, reasons.Error{}},
 			{create + "completed_max_age = 1h", true, reasons.Error{}},
 			{create + "completed_max_age = '1 hour'", true, reasons.TypeMismatch},
-			{create + "completed_max_age = INTERVAL '1 hour'", true, reasons.TypeMismatch},
 			{create + "completed_max_age = NULL", true, reasons.InvalidValue},
 			{create + "completed_max_bytes = 1MiB", false, reasons.Error{}},
 			{create + "completed_max_bytes = 16TiB", false, reasons.Error{}},
@@ -216,23 +215,23 @@ func TestDeliverySettings(t *testing.T) {
 			wantReason(t, c.sql, err, c.want)
 		}
 	}
-	op, list, form := settingsOf(t, "CREATE QUEUE q SET max_bytes_per_tenant = 1MiB")
-	if _, err := CheckQueue(op, list, form, true); err != nil {
+	op, list := settingsOf(t, "CREATE QUEUE q SET max_bytes_per_tenant = 1MiB")
+	if _, err := CheckQueue(op, list, true); err != nil {
 		t.Errorf("max_bytes_per_tenant of a Queue with TENANT KEY: %v", err)
 	}
-	_, err := CheckQueue(op, list, form, false)
+	_, err := CheckQueue(op, list, false)
 	wantReason(t, "max_bytes_per_tenant of a Queue without TENANT KEY", err, reasons.InvalidRequest)
 	for _, sql := range []string{"CREATE QUEUE q SET dead_letter_max_bytes_per_tenant = 1MiB", "ALTER QUEUE q SET dead_letter_max_bytes_per_tenant = 2MiB"} {
-		op, list, form := settingsOf(t, sql)
-		if _, err := CheckQueue(op, list, form, true); err != nil {
+		op, list := settingsOf(t, sql)
+		if _, err := CheckQueue(op, list, true); err != nil {
 			t.Errorf("%s with TENANT KEY: %v", sql, err)
 		}
-		_, err := CheckQueue(op, list, form, false)
+		_, err := CheckQueue(op, list, false)
 		wantReason(t, sql+" without TENANT KEY", err, reasons.InvalidRequest)
 	}
 	for _, sql := range []string{"CREATE QUEUE q SET dead_letter_max_bytes_per_tenant = NULL", "CREATE QUEUE q"} {
-		op, list, form := settingsOf(t, sql)
-		if _, err := CheckQueue(op, list, form, false); err != nil {
+		op, list := settingsOf(t, sql)
+		if _, err := CheckQueue(op, list, false); err != nil {
 			t.Errorf("%s without TENANT KEY: %v", sql, err)
 		}
 	}

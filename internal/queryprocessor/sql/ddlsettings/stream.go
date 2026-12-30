@@ -49,10 +49,10 @@ func CheckPerTenant(object string, values map[string]Value, tenant bool) error {
 	return nil
 }
 
-// written reports whether list (in form) writes the unified setting name of s.
-func (s *Schema) written(list []*syntax.Setting, form syntax.SettingsForm, name string) bool {
+// written reports whether list writes the unified setting name of s.
+func (s *Schema) written(list []*syntax.Setting, name string) bool {
 	for _, w := range list {
-		if st, _ := s.lookupForForm(w.Name, form); st != nil && st.Name == name {
+		if st := s.lookup(w.Name); st != nil && st.Name == name {
 			return true
 		}
 	}

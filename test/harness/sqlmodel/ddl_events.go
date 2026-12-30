@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -461,47 +460,28 @@ func ApplyEventSettings(d EventDef, settings []*syntax.Setting) error {
 		}
 		isNull := lit.Kind == syntax.LiteralNull
 		raw := lit.Text.Raw()
-		size := func(allowLegacyString bool) (opt.Val[uint64], error) {
+		size := func() (opt.Val[uint64], error) {
 			if isNull {
 				return opt.None[uint64](), nil
 			}
-			switch lit.Kind {
-			case syntax.LiteralSize:
-				n, err := ParseSizeBytes(raw)
-				if err != nil {
-					return opt.None[uint64](), err
-				}
-				return opt.Some(n), nil
-			case syntax.LiteralString:
-				if !allowLegacyString {
-					return opt.None[uint64](), fmt.Errorf("the size %q is not a size literal", raw)
-				}
-				n, err := settingBytes(raw)
-				if err != nil {
-					return opt.None[uint64](), err
-				}
-				return opt.Some(n), nil
-			case syntax.LiteralInt, syntax.LiteralDecimal, syntax.LiteralFloat,
-				syntax.LiteralBytes, syntax.LiteralBool, syntax.LiteralNull, syntax.LiteralInterval:
+			if lit.Kind != syntax.LiteralSize {
 				return opt.None[uint64](), fmt.Errorf("the size %q is not a size literal", raw)
 			}
-			return opt.None[uint64](), fmt.Errorf("the size %q is not a size literal", raw)
+			n, err := ParseSizeBytes(raw)
+			if err != nil {
+				return opt.None[uint64](), err
+			}
+			return opt.Some(n), nil
 		}
 		micros := func() (int64, error) {
-			switch lit.Kind {
-			case syntax.LiteralInterval:
-				iv, err := timeval.ParseUnitInterval(raw)
-				if err != nil {
-					return 0, err
-				}
-				return iv.Micros(), nil
-			case syntax.LiteralString:
-				return settingMicros(raw)
-			case syntax.LiteralInt, syntax.LiteralDecimal, syntax.LiteralFloat,
-				syntax.LiteralBytes, syntax.LiteralBool, syntax.LiteralNull, syntax.LiteralSize:
+			if lit.Kind != syntax.LiteralInterval {
 				return 0, fmt.Errorf("the period %q is not an interval literal", raw)
 			}
-			return 0, fmt.Errorf("the period %q is not an interval literal", raw)
+			iv, err := timeval.ParseInterval(raw)
+			if err != nil {
+				return 0, err
+			}
+			return iv.Micros(), nil
 		}
 		count := func() (opt.Val[uint64], error) {
 			if lit.Kind != syntax.LiteralInt {
@@ -511,14 +491,14 @@ func ApplyEventSettings(d EventDef, settings []*syntax.Setting) error {
 		}
 		var err error
 		switch q, name := d.Queue, st.Name.Name; {
-		case (name == "max_bytes" || name == "max_size") && q != nil:
-			q.MaxSize, err = size(name == "max_size")
-		case (name == "max_bytes" || name == "max_size") && q == nil:
-			d.Stream.MaxSize, err = size(name == "max_size")
-		case (name == "max_bytes_per_tenant" || name == "max_size_per_tenant") && q != nil:
-			q.MaxSizePerTenant, err = size(name == "max_size_per_tenant")
-		case (name == "max_bytes_per_tenant" || name == "max_size_per_tenant") && q == nil:
-			d.Stream.MaxSizePerTenant, err = size(name == "max_size_per_tenant")
+		case name == "max_bytes" && q != nil:
+			q.MaxSize, err = size()
+		case name == "max_bytes" && q == nil:
+			d.Stream.MaxSize, err = size()
+		case name == "max_bytes_per_tenant" && q != nil:
+			q.MaxSizePerTenant, err = size()
+		case name == "max_bytes_per_tenant" && q == nil:
+			d.Stream.MaxSizePerTenant, err = size()
 		case name == "max_age" && q == nil && isNull:
 			d.Stream.MaxAge = opt.None[ids.DurationMicros]()
 		case name == "max_age" && q == nil:
@@ -531,9 +511,9 @@ func ApplyEventSettings(d EventDef, settings []*syntax.Setting) error {
 			d.Stream.OnFull = catalog.OnFullReject
 		case name == "on_full" && q == nil && lit.Kind == syntax.LiteralString && raw == "DROP_OLDEST":
 			d.Stream.OnFull = catalog.OnFullDropOldest
-		case (name == "max_delivering" || name == "max_inflight") && q != nil:
+		case name == "max_delivering" && q != nil:
 			q.MaxInflight, err = count()
-		case (name == "max_delivering_per_tenant" || name == "max_inflight_per_tenant") && q != nil:
+		case name == "max_delivering_per_tenant" && q != nil:
 			q.MaxInflightPerTenant, err = count()
 		case name == "max_deliver" && q != nil && lit.Kind == syntax.LiteralInt:
 			q.MaxDeliver, err = strconv.ParseUint(raw, 10, 64)
@@ -549,8 +529,8 @@ func ApplyEventSettings(d EventDef, settings []*syntax.Setting) error {
 			var delay int64
 			delay, err = micros()
 			q.RetryDelayMax = ids.DurationMicros(delay)
-		case (name == "dead_letter_max_bytes" || name == "dead_letter_max_size") && q != nil:
-			q.DeadLetterMaxSize, err = size(name == "dead_letter_max_size")
+		case name == "dead_letter_max_bytes" && q != nil:
+			q.DeadLetterMaxSize, err = size()
 		case name == "completed_max_age" && q != nil && isNull:
 			q.CompletedMaxAge = opt.None[ids.DurationMicros]()
 		case name == "completed_max_age" && q != nil:
@@ -559,8 +539,8 @@ func ApplyEventSettings(d EventDef, settings []*syntax.Setting) error {
 			if err == nil {
 				q.CompletedMaxAge = opt.Some(ids.DurationMicros(age))
 			}
-		case (name == "completed_max_bytes" || name == "completed_max_size") && q != nil:
-			q.CompletedMaxSize, err = size(name == "completed_max_size")
+		case name == "completed_max_bytes" && q != nil:
+			q.CompletedMaxSize, err = size()
 		default:
 			return NotRunForm("the setting %s = %s of a %s", name, raw, d.Kind())
 		}
@@ -578,29 +558,6 @@ func settingCount(text string) (opt.Val[uint64], error) {
 		return opt.None[uint64](), err
 	}
 	return opt.Some(n), nil
-}
-
-// settingBytes returns the bytes of a size setting, such as '4 MiB'.
-func settingBytes(text string) (uint64, error) {
-	n, unit, ok := strings.Cut(text, " ")
-	shift := map[string]uint{"B": 0, "KiB": 10, "MiB": 20, "GiB": 30}[unit]
-	v, err := strconv.ParseUint(n, 10, 64)
-	if !ok || err != nil || (shift == 0 && unit != "B") {
-		return 0, fmt.Errorf("the size %q is not one of the load", text)
-	}
-	return v << shift, nil
-}
-
-// settingMicros returns the microseconds of a period setting, such as
-// '10 seconds' or '1 hour'.
-func settingMicros(text string) (int64, error) {
-	n, unit, ok := strings.Cut(text, " ")
-	per := map[string]time.Duration{"second": time.Second, "seconds": time.Second, "hour": time.Hour, "hours": time.Hour}[unit]
-	v, err := strconv.ParseInt(n, 10, 64)
-	if !ok || err != nil || per == 0 {
-		return 0, fmt.Errorf("the period %q is not one of the load", text)
-	}
-	return (time.Duration(v) * per).Microseconds(), nil
 }
 
 // SameCreatedEvents returns an error when d is not the definition that the

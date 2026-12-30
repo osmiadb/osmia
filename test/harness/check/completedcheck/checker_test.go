@@ -646,14 +646,14 @@ func TestEV9AllStructuralAndMaxSizeRules(t *testing.T) {
 		t.Fatalf("got violations %+v, want SH-1 cross-shard duplicate", dupF.Violations())
 	}
 
-	// P14: live bytes over completed_max_size fails EV-9 when no ALTER/cap exemption exists.
+	// P14: live bytes over completed_max_bytes fails EV-9 when no ALTER/cap exemption exists.
 	overF := runCheck(t, Input{
 		ShardMap:      sm,
 		LayersByShard: map[ids.ShardID]history.Model{sA: {Tables: tblA}},
 		Objects:       []ObjectConfig{{ID: objID, TenantType: testTenantType, CompletedMaxAgeMicros: 60_000_000, CompletedMaxSizeBytes: szA - 1}},
 	})
-	if !hasViolation(overF.Violations(), "EV-9", "exceed completed_max_size") {
-		t.Fatalf("P14 missed EV-9 completed_max_size violation: %+v", overF.Violations())
+	if !hasViolation(overF.Violations(), "EV-9", "exceed completed_max_bytes") {
+		t.Fatalf("P14 missed EV-9 completed_max_bytes violation: %+v", overF.Violations())
 	}
 
 	// Downward ALTER exempts transient over-size bytes.
@@ -692,7 +692,7 @@ func TestEV9AllStructuralAndMaxSizeRules(t *testing.T) {
 			},
 		},
 	})
-	if hasViolation(altF.Violations(), "EV-9", "exceed completed_max_size") {
+	if hasViolation(altF.Violations(), "EV-9", "exceed completed_max_bytes") {
 		t.Fatalf("downward ALTER should exempt transient over-size: %+v", altF.Violations())
 	}
 }

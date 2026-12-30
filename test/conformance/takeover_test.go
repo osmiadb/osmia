@@ -290,7 +290,7 @@ func TestTakeoverProdTokensAndAfterCloseParentHistoryNumber(t *testing.T) {
 	prodDir := t.TempDir()
 	copyDir := filepath.Join(t.TempDir(), "copy")
 
-	s1, ask1 := startBackupServer(t, prodDir, backupURL, []string{"--backup-retention", "1 hour"}, env, true)
+	s1, ask1 := startBackupServer(t, prodDir, backupURL, []string{"--backup-retention", "1h"}, env, true)
 	clk1 := &outboxClock{control: func(r string) { ask1(r) }, ask: ask1, t0: t0, now: t0}
 	cl1 := newClient(t, s1, entryGRPC)
 	cl1.execDDL(t, sqlStep("CREATE TABLE tp_t (id INT64, v STRING, PRIMARY KEY (id))"))
@@ -319,7 +319,7 @@ func TestTakeoverProdTokensAndAfterCloseParentHistoryNumber(t *testing.T) {
 	// The copy moves the destination ahead of production. Its clock stays within
 	// gcGrace of that Close item, so it closes nothing more and leaves cut1 open
 	// and log index 3 free for the switch.
-	sCopy, askCopy := startBackupServer(t, copyDir, backupURL, []string{"--backup-retention", "1 hour"}, env, true)
+	sCopy, askCopy := startBackupServer(t, copyDir, backupURL, []string{"--backup-retention", "1h"}, env, true)
 	clkCopy := &outboxClock{control: func(r string) { askCopy(r) }, ask: askCopy, t0: t0, now: t0}
 	clCopy := newClient(t, sCopy, entryGRPC)
 	clkCopy.step(2 * time.Minute)

@@ -224,7 +224,7 @@ WHERE created_at >= parse_timestamp('2026-12-11 12:00', 'Asia/Tokyo')
 SELECT id, created_at
 FROM orders
 WHERE created_at >= to_timestamp($target_date, $tz)
-  AND created_at <  to_timestamp($target_date + INTERVAL '1 day', $tz);
+  AND created_at <  to_timestamp($target_date + 1d, $tz);
 ```
 
 * `NOW()` が返す時刻の決まり方、OS の時計が狂ったときの振る舞い、テスト時の仮想時計の振る舞いは、[時刻](transactions.ja.md#時刻)にある。

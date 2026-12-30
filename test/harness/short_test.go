@@ -285,8 +285,8 @@ func mergeShortPartReports(dir string) (*shortMergedReport, error) {
 // each fault of the size, and when each scene of the faults of the size
 // happens. With the fixed seeds, in the test-only build, whose server
 // processes count the scenes of the Streams, each scene of the Streams
-// happens in the runs on a server: an EMIT that max_size rejects, one that
-// max_size_per_tenant rejects, the delete of the oldest events to make room
+// happens in the runs on a server: an EMIT that max_bytes rejects, one that
+// max_bytes_per_tenant rejects, the delete of the oldest events to make room
 // for an event, the delete of the events older than max_age, and a new
 // segment of the Stream layer. Each run on a server, and the runs of the
 // faults, reach each scene of SkipRowSceneNames: INSERT into a table, EMIT,

@@ -48,7 +48,7 @@ import (
 //     EV-5).
 //   - After the entry of a batch that appends events to such an object, the
 //     events of the object on the shard, and of the tenant, have at most
-//     the max_size and the max_size_per_tenant of its definition. A change
+//     the max_bytes and the max_bytes_per_tenant of its definition. A change
 //     that lowers a limit below the bytes that the object holds deletes no
 //     event with on_full = 'REJECT', so the limits hold at the appends
 //     (EV-9).
@@ -592,11 +592,11 @@ func (c *Checker) CheckEventLimits(streams checkcore.StreamView, findings *check
 			switch s := sc.(type) {
 			case checkcore.AllHeld:
 				if size > 0 && n > size {
-					findings.AddViolation("EV-9", "after the committed entry at LSN %d, which appends the event %s, the %s %d holds %d bytes of events on the shard %q, more than its max_size of %d bytes", lsn, checkcore.EventIDText(ce.ID), v.Def.Kind(), id, n, ce.Shard, size)
+					findings.AddViolation("EV-9", "after the committed entry at LSN %d, which appends the event %s, the %s %d holds %d bytes of events on the shard %q, more than its max_bytes of %d bytes", lsn, checkcore.EventIDText(ce.ID), v.Def.Kind(), id, n, ce.Shard, size)
 				}
 			case checkcore.TenantHeld:
 				if perTenant > 0 && n > perTenant {
-					findings.AddViolation("EV-9", "after the committed entry at LSN %d, which appends the event %s, the %s %d holds %d bytes of events of the tenant %s, more than its max_size_per_tenant of %d bytes", lsn, checkcore.EventIDText(ce.ID), v.Def.Kind(), id, n, s.Tenant, perTenant)
+					findings.AddViolation("EV-9", "after the committed entry at LSN %d, which appends the event %s, the %s %d holds %d bytes of events of the tenant %s, more than its max_bytes_per_tenant of %d bytes", lsn, checkcore.EventIDText(ce.ID), v.Def.Kind(), id, n, s.Tenant, perTenant)
 				}
 			case checkcore.NoTenantHeld:
 			}

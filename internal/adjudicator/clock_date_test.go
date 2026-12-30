@@ -479,7 +479,7 @@ func TestDLQOldestAtReplacedWhenClockStepsBack(t *testing.T) {
 	if _, ok := tnB.dlq[evB.Event.EventID]; !ok {
 		t.Fatalf("event b (08:50 day0) was expired before its max_age")
 	}
-	// Re-add an earlier event on tenant a and enforce dead_letter_max_size: it evicts first.
+	// Re-add an earlier event on tenant a and enforce dead_letter_max_bytes: it evicts first.
 	e.clk.set(at841)
 	evA3 := e.event(1, "a", "")
 	evA3.Event.EventID = emitID(604)
@@ -494,7 +494,7 @@ func TestDLQOldestAtReplacedWhenClockStepsBack(t *testing.T) {
 	e.mustCommit(t, settleOf(t, c, ds3[0], commitrequest.SettleTerm, "bad"))
 	st = e.checkConsumer(t, c)
 	if _, ok := tenantOfTest(t, st, "a").dlq[evA3.Event.EventID]; ok {
-		t.Fatalf("earlier event a3 (08:41 day0) was not evicted by dead_letter_max_size")
+		t.Fatalf("earlier event a3 (08:41 day0) was not evicted by dead_letter_max_bytes")
 	}
 	if _, ok := tenantOfTest(t, st, "a").dlq[evA1.Event.EventID]; !ok {
 		t.Fatalf("later event a1 (+20d 08:39) was evicted instead of a3")

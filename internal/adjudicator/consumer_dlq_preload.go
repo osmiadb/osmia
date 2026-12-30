@@ -28,7 +28,7 @@ type dlqMove struct {
 }
 
 // dlqEvictTarget describes a tenant whose DLQ must drop at least excess bytes
-// to fit dead_letter_max_size_per_tenant.
+// to fit dead_letter_max_bytes_per_tenant.
 type dlqEvictTarget struct {
 	t      *runCTenant
 	excess uint64

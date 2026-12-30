@@ -124,7 +124,7 @@ func obOther(layout sqlmodel.TenantLayout) string {
 const (
 	obDst = "ob_dst"
 	// obQuotaStream is the Stream of the load of h_tenant with
-	// max_size_per_tenant and on_full = 'REJECT'.
+	// max_bytes_per_tenant and on_full = 'REJECT'.
 	obQuotaStream = "ev_quota"
 )
 
@@ -653,7 +653,7 @@ func (d *outboxDrive) fenced(ctx context.Context) error {
 	return d.drained(ctx)
 }
 
-// full fills ev_quota for obFull up to max_size_per_tenant, sends events
+// full fills ev_quota for obFull up to max_bytes_per_tenant, sends events
 // to it and to another receiver, waits until the other is stored while the
 // group of obFull waits, and makes room with TRUNCATE STREAM. The fill
 // sends events of a size until one does not fit, and then smaller ones, down

@@ -98,8 +98,8 @@ func (n *ConsumerCounts) deadLettered(reason consumerkey.DeadLetterReason) {
 
 // enforceDLQLimits applies the limits of the size of the DLQ of c after an
 // event of t, one of its tenants, entered it: first the
-// dead_letter_max_size_per_tenant of t, which deletes the oldest events of
-// t alone, and then the dead_letter_max_size of the shard, which deletes the
+// dead_letter_max_bytes_per_tenant of t, which deletes the oldest events of
+// t alone, and then the dead_letter_max_bytes of the shard, which deletes the
 // oldest events of every tenant. The two delete at most maxConsumerChanges
 // events together.
 func (d *consumerDLQ) enforceDLQLimits(c *runConsumer, t *runCTenant, prefetch dlqEvictPrefetch) kvstage.Step[struct{}] {
@@ -316,7 +316,7 @@ func (d *consumerDLQ) dropDLQ(c *runConsumer, t *runCTenant, kv commitrequest.Ke
 
 // enforceDLQSize deletes the oldest events of the DLQ of c until the bytes
 // that the limits of the DLQ count (keyspace.ConsumerShardMeta.HeldBytes)
-// fit its dead_letter_max_size, at most limit of them. The events that came
+// fit its dead_letter_max_bytes, at most limit of them. The events that came
 // back from the DLQ are not settled, so the limit deletes none of them.
 func (d *consumerDLQ) enforceDLQSize(c *runConsumer, limit int, prefetch dlqEvictPrefetch) kvstage.Step[struct{}] {
 	if defectOn(defectIgnoresDLQMaxSize) {

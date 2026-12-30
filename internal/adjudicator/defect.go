@@ -14,8 +14,8 @@ const (
 	// defectSeqNotMonotonic gives an event after the first of a stream on a
 	// shard the sequence number of the event before it (EV-1).
 	defectSeqNotMonotonic = "stream_seq_not_monotonic"
-	// defectIgnoresMaxSize makes an EMIT check neither max_size nor
-	// max_size_per_tenant (EV-9).
+	// defectIgnoresMaxSize makes an EMIT check neither max_bytes nor
+	// max_bytes_per_tenant (EV-9).
 	defectIgnoresMaxSize = "stream_ignores_max_size"
 	// defectPurgeKeepsEvents makes PURGE TENANT keep the events of the
 	// tenant (TN-2).
@@ -44,7 +44,7 @@ const (
 	defectAckAfterExpiry = "ack_after_expiry"
 	// defectCapBlocksRedelivery makes the delivery of an event that waits
 	// for a redelivery or is deferred wait while the tenant is at its
-	// max_inflight_per_tenant, as a first delivery does.
+	// max_delivering_per_tenant, as a first delivery does.
 	defectCapBlocksRedelivery = "cap_blocks_redelivery"
 	// defectDropsExpired ends a delivery whose ack_wait passed as an ACK
 	// ends it (EV-2).
@@ -60,14 +60,14 @@ const (
 	// ordering key an event in process holds (EV-6).
 	defectIgnoresOrderingKey = "consumer_ignores_ordering_key"
 	// defectIgnoresMaxInflight makes a first delivery of an event of a
-	// tenant not check max_inflight_per_tenant (EV-7).
+	// tenant not check max_delivering_per_tenant (EV-7).
 	defectIgnoresMaxInflight = "consumer_ignores_max_inflight"
 	// defectStarvesTenants makes a decision of the deliveries go on with the
 	// tenant that it delivered to while the tenant can take a delivery, and
 	// the next decision start at the same tenant (EV-8).
 	defectStarvesTenants = "consumer_starves_other_tenants"
 	// defectIgnoresDLQMaxSize makes the DLQ delete no event for its
-	// dead_letter_max_size (EV-9).
+	// dead_letter_max_bytes (EV-9).
 	defectIgnoresDLQMaxSize = "consumer_ignores_dlq_max_size"
 	// defectSeekKeepsReceipts makes a SEEK forget only the events of its
 	// tenant that wait for a delivery: the events in process keep their

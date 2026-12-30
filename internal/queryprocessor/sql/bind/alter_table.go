@@ -113,8 +113,8 @@ func (b ddlBinder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 	def := t.Clone()
 	a := &alteration{name: s.Name, full: nsName + "." + s.Name.Name.Name, kind: catalog.KindTable, old: tableDef{t}, def: tableDef{def}, object: def}
 	act := &s.SchemaAlteration
-	if s.SettingsForm != syntax.SettingsClauseNone {
-		if _, err := ddlsettings.CheckTable(ddlsettings.Alter, s.Settings, s.SettingsForm); err != nil {
+	if len(s.Settings) > 0 {
+		if _, err := ddlsettings.CheckTable(ddlsettings.Alter, s.Settings); err != nil {
 			return nil, err
 		}
 	}

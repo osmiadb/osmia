@@ -19,7 +19,7 @@ import (
 // with no tenant, and each Tenant Shard the counts of the events of its
 // tenants. system.stream_stats sums the counts of every shard, which it
 // reads through SystemLookup, and its utilization_pct is the use of the
-// shard that is closest to max_size, which bounds one shard. The keys of
+// shard that is closest to max_bytes, which bounds one shard. The keys of
 // the oldest events of the tenants on each shard name the tenants that have
 // events, so system.stream_tenants reads one key for each tenant, and not
 // for each event. It skips the events with no tenant.

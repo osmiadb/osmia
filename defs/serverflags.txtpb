@@ -59,7 +59,7 @@ flags {
 flags {
   name: "--backup-retention"
   kind: KIND_INTERVAL
-  default_value: "14 days"
+  default_value: "14d"
   description: "The period for which the backups are kept"
 }
 flags {

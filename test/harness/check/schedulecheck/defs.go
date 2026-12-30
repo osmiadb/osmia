@@ -5,7 +5,6 @@ import (
 	"maps"
 	"slices"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -24,29 +23,17 @@ func scheduleSettings(d *catalog.Schedule, settings []*syntax.Setting) error {
 			return sqlmodel.NotRunForm("the value of the setting %s that is not a literal", st.Name.Name)
 		}
 		text := lit.Text.Raw()
-		size := func(allowLegacyString bool) (uint64, error) {
-			switch lit.Kind {
-			case syntax.LiteralSize:
-				return sqlmodel.ParseSizeBytes(text)
-			case syntax.LiteralString:
-				if allowLegacyString {
-					return sizeOfText(text)
-				}
-			case syntax.LiteralInt, syntax.LiteralDecimal, syntax.LiteralFloat,
-				syntax.LiteralBytes, syntax.LiteralBool, syntax.LiteralNull, syntax.LiteralInterval:
+		size := func() (uint64, error) {
+			if lit.Kind != syntax.LiteralSize {
+				return 0, fmt.Errorf("the value %q is not a size literal", text)
 			}
-			return 0, fmt.Errorf("the value %q is not a size literal", text)
+			return sqlmodel.ParseSizeBytes(text)
 		}
 		interval := func() (timeval.Interval, error) {
-			switch lit.Kind {
-			case syntax.LiteralInterval:
-				return timeval.ParseUnitInterval(text)
-			case syntax.LiteralString:
-				return timeval.ParseInterval(text)
-			case syntax.LiteralInt, syntax.LiteralDecimal, syntax.LiteralFloat,
-				syntax.LiteralBytes, syntax.LiteralBool, syntax.LiteralNull, syntax.LiteralSize:
+			if lit.Kind != syntax.LiteralInterval {
+				return timeval.Interval{}, fmt.Errorf("the value %q is not an interval literal", text)
 			}
-			return timeval.Interval{}, fmt.Errorf("the value %q is not an interval literal", text)
+			return timeval.ParseInterval(text)
 		}
 		var err error
 		switch name := st.Name.Name; name {
@@ -62,11 +49,11 @@ func scheduleSettings(d *catalog.Schedule, settings []*syntax.Setting) error {
 			} else {
 				d.TimeZone = text
 			}
-		case "max_bytes", "max_size":
-			d.MaxSizeBytes, err = size(name == "max_size")
-		case "completed_max_bytes", "completed_max_size":
+		case "max_bytes":
+			d.MaxSizeBytes, err = size()
+		case "completed_max_bytes":
 			var sz uint64
-			sz, err = size(name == "completed_max_size")
+			sz, err = size()
 			if err == nil {
 				d.CompletedMaxSize = opt.Some(sz)
 			}
@@ -85,7 +72,7 @@ func scheduleSettings(d *catalog.Schedule, settings []*syntax.Setting) error {
 					d.CompletedMaxAge = opt.Some(ids.DurationMicros(iv.Micros()))
 				}
 			}
-		case "max_delivering", "max_inflight", "max_deliver", "max_defer":
+		case "max_delivering", "max_deliver", "max_defer":
 			if lit.Kind != syntax.LiteralInt {
 				err = fmt.Errorf("the value %q is not an integer literal", text)
 				break
@@ -93,7 +80,7 @@ func scheduleSettings(d *catalog.Schedule, settings []*syntax.Setting) error {
 			var n uint64
 			n, err = strconv.ParseUint(text, 10, 64)
 			switch name {
-			case "max_delivering", "max_inflight":
+			case "max_delivering":
 				d.MaxInflight = opt.Some(n)
 			case "max_deliver":
 				d.MaxDeliver = n
@@ -108,27 +95,6 @@ func scheduleSettings(d *catalog.Schedule, settings []*syntax.Setting) error {
 		}
 	}
 	return nil
-}
-
-func sizeOfText(text string) (uint64, error) {
-	num, unit, _ := strings.Cut(text, " ")
-	n, err := strconv.ParseUint(num, 10, 64)
-	if err != nil {
-		return 0, err
-	}
-	switch unit {
-	case "B":
-		return n, nil
-	case "KiB":
-		return n << 10, nil
-	case "MiB":
-		return n << 20, nil
-	case "GiB":
-		return n << 30, nil
-	case "TiB":
-		return n << 40, nil
-	}
-	return 0, fmt.Errorf("the unit %q", unit)
 }
 
 func defaultSchedule(id catalog.ObjectID) *catalog.Schedule {

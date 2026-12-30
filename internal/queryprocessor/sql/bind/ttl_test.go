@@ -901,7 +901,7 @@ func TestTableSetTTLPrivilegesValidationAndRename(t *testing.T) {
 		}
 	}
 
-	// ALTER TABLE SET ttl = <LINK expr> records SELECT privilege identically to SET TTL (...).
+	// ALTER TABLE SET ttl = <LINK expr> records SELECT privilege on the linked parent table.
 	parentTbl := s.tabs["child_parent"]
 	pc.add(catalog.PublicID, "child_parent", parentTbl)
 	linkedTbl := catalog.NewTable(199)

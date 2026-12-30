@@ -83,7 +83,7 @@ func TestLoadBackupFlagsAndRetentionValidation(t *testing.T) {
 	if c.BackupURL != "" || c.BackupRetention != 14*24*time.Hour {
 		t.Fatalf("defaults = (%q, %v), want (\"\", 14d)", c.BackupURL, c.BackupRetention)
 	}
-	c, err = Load([]string{"--backup-url", "file:///tmp/b", "--backup-retention", "1 hour 30 minutes"}, noEnv, nil)
+	c, err = Load([]string{"--backup-url", "file:///tmp/b", "--backup-retention", "1h30m"}, noEnv, nil)
 	if err != nil {
 		t.Fatalf("Load valid backup flags: %v", err)
 	}
@@ -95,7 +95,7 @@ func TestLoadBackupFlagsAndRetentionValidation(t *testing.T) {
 		case "OSMIA_BACKUP_URL":
 			return "s3://bucket/prefix", true
 		case "OSMIA_BACKUP_RETENTION":
-			return "1 second", true
+			return "1s", true
 		}
 		return "", false
 	}, nil)
@@ -106,7 +106,7 @@ func TestLoadBackupFlagsAndRetentionValidation(t *testing.T) {
 		t.Fatalf("env parsed = (%q, %v), want (s3://bucket/prefix, 1s)", c.BackupURL, c.BackupRetention)
 	}
 	c, err = Load([]string{"--config", "f"}, noEnv, func(string) ([]byte, error) {
-		return []byte("backup-url = \"file:///b\"\nbackup-retention = \"2 days\"\n"), nil
+		return []byte("backup-url = \"file:///b\"\nbackup-retention = \"2d\"\n"), nil
 	})
 	if err != nil {
 		t.Fatalf("Load valid backup config file: %v", err)
@@ -116,12 +116,13 @@ func TestLoadBackupFlagsAndRetentionValidation(t *testing.T) {
 	}
 	bad := []string{
 		"",
-		"0 seconds",
-		"999 milliseconds",
-		"-1 day",
-		"2 weeks",
+		"0s",
+		"999ms",
+		"-1d",
+		"2w",
 		"not-an-interval",
-		"150000 days",
+		"150000d",
+		"14 days",
 	}
 	for _, val := range bad {
 		_, err := Load([]string{"--backup-retention", val}, noEnv, nil)

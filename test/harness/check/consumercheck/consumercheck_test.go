@@ -463,7 +463,7 @@ func TestTheChecksOfTheConsumersReportATenantOverMaxInflight(t *testing.T) {
 	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false),
 		h.delPending("a", 2), h.inflight("a", 2, "", 1, 12, h.now+1e6, false),
 		h.delPending("a", 3), h.inflight("a", 3, "", 1, 13, h.now+1e6, false))
-	expectOnly(t, h.violations(), "EV-7", "more than its max_inflight_per_tenant of 2")
+	expectOnly(t, h.violations(), "EV-7", "more than its max_delivering_per_tenant of 2")
 }
 
 func TestTheChecksOfTheConsumersReportATenantThatTheDeliveriesPass(t *testing.T) {
@@ -483,7 +483,7 @@ func TestTheChecksOfTheConsumersReportADLQOverItsMaxSize(t *testing.T) {
 	h.entry(-1, h.pending("a", 1, ""), h.pending("a", 2, ""))
 	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false), h.delPending("a", 2), h.inflight("a", 2, "", 1, 12, h.now+1e6, false))
 	h.entry(-1, h.delInflight("a", 1), h.dlq("a", 1, 600<<10, consumerkey.DeadLetterTerm), h.delInflight("a", 2), h.dlq("a", 2, 600<<10, consumerkey.DeadLetterTerm))
-	expectOnly(t, h.violations(), "EV-9", "more than its dead_letter_max_size")
+	expectOnly(t, h.violations(), "EV-9", "more than its dead_letter_max_bytes")
 }
 
 func TestTheChecksOfTheConsumersReportAPurgeThatKeepsTheStateOfItsTenant(t *testing.T) {
@@ -732,7 +732,7 @@ func TestTheChecksOfTheConsumersTakeASeekOverAnACKOfAnUnknownOutcome(t *testing.
 	}
 }
 
-// Two events that enter the DLQ in one entry pass its dead_letter_max_size
+// Two events that enter the DLQ in one entry pass its dead_letter_max_bytes
 // together, and the DLQ deletes the older at once: the expiry at the last
 // delivery explains the end of that event, with the TERM of the other.
 func TestTheChecksOfTheConsumersTakeTheEventsThatEnterTheDLQTogether(t *testing.T) {
@@ -1722,8 +1722,8 @@ func TestTheChecksOfTheQueuesReportAnEventThatWaitsAfterItsEntry(t *testing.T) {
 	}
 }
 
-// The events of a Queue that are not settled count in its max_size and
-// its max_size_per_tenant.
+// The events of a Queue that are not settled count in its max_bytes and
+// its max_bytes_per_tenant.
 func TestTheChecksOfTheQueuesReportAQueueOverItsLimits(t *testing.T) {
 	for _, perTenant := range []bool{false, true} {
 		h := newConsumerHistory(t)
@@ -1735,15 +1735,15 @@ func TestTheChecksOfTheQueuesReportAQueueOverItsLimits(t *testing.T) {
 		h.queueEvent("a", 1, 1)
 		h.queueEvent("a", 2, 1)
 		h.entry(-1, h.pending("a", 1, ""), h.pending("a", 2, ""))
-		want := "more than its max_size of 150 bytes"
+		want := "more than its max_bytes of 150 bytes"
 		if perTenant {
-			want = "more than its max_size_per_tenant of 150 bytes"
+			want = "more than its max_bytes_per_tenant of 150 bytes"
 		}
 		expectOnly(t, h.violations(), "EV-9", want)
 	}
 }
 
-// A Queue without TENANT KEY delivers first at most max_inflight events.
+// A Queue without TENANT KEY delivers first at most max_delivering events.
 func TestTheChecksOfTheQueuesReportAGlobalQueueOverMaxInflight(t *testing.T) {
 	for _, max := range []uint64{2, 1} {
 		h := newConsumerHistory(t)
@@ -1754,10 +1754,10 @@ func TestTheChecksOfTheQueuesReportAGlobalQueueOverMaxInflight(t *testing.T) {
 		h.entry(-1, h.delPending("", 1), h.inflight("", 1, "", 1, 11, h.now+1e6, false), h.delPending("", 2), h.inflight("", 2, "", 1, 12, h.now+1e6, false))
 		vs := h.violations()
 		if max == 2 && len(vs) > 0 {
-			t.Errorf("the checks of the Queues report %v for two events in process under max_inflight 2", vs)
+			t.Errorf("the checks of the Queues report %v for two events in process under max_delivering 2", vs)
 		}
 		if max == 1 {
-			expectOnly(t, vs, "EV-7", "more than its max_inflight of 1")
+			expectOnly(t, vs, "EV-7", "more than its max_delivering of 1")
 		}
 	}
 }
@@ -2026,10 +2026,10 @@ func TestTheChecksOfTheQueuesReportAScheduledEventOverTheLimits(t *testing.T) {
 		h.entry(-1)
 		vs := h.violations()
 		if payload == 100 && len(vs) > 0 {
-			t.Errorf("the checks of the Queues report %v for a Queue at its max_size_per_tenant", vs)
+			t.Errorf("the checks of the Queues report %v for a Queue at its max_bytes_per_tenant", vs)
 		}
 		if payload == 101 {
-			expectOnly(t, vs, "EV-9", "holds 201 bytes of events of the tenant a that are not settled, more than its max_size_per_tenant of 200 bytes")
+			expectOnly(t, vs, "EV-9", "holds 201 bytes of events of the tenant a that are not settled, more than its max_bytes_per_tenant of 200 bytes")
 		}
 	}
 }
@@ -2050,7 +2050,7 @@ func (h *consumerHistory) termed(n byte, size uint32) int64 {
 }
 
 // The events that a REDRIVE moved back out of the Stream count in the DLQ:
-// a move to the DLQ that passes dead_letter_max_size with them deletes the
+// a move to the DLQ that passes dead_letter_max_bytes with them deletes the
 // oldest events of the DLQ.
 func TestTheChecksOfTheConsumersTakeTheEventsOutOfTheStreamInTheMaxSizeOfTheDLQ(t *testing.T) {
 	// The DLQ and the event out of the Stream hold 1048500 bytes, under the
@@ -2075,7 +2075,7 @@ func TestTheChecksOfTheConsumersTakeTheEventsOutOfTheStreamInTheMaxSizeOfTheDLQ(
 		h.entry(-1, h.delInflight("a", 2), h.dlq("a", 2, 100, consumerkey.DeadLetterTerm), h.delDLQ("a", 1, dead))
 		vs := h.violations()
 		if size > 100 && len(vs) > 0 {
-			t.Errorf("the checks of the Consumers report %v for a DLQ that passes its max_size with an event out of the Stream", vs)
+			t.Errorf("the checks of the Consumers report %v for a DLQ that passes its max_bytes with an event out of the Stream", vs)
 		}
 		if size == 100 {
 			expectOnly(t, vs, "EV-2", "no limit of the DLQ that it passes")
@@ -2085,7 +2085,7 @@ func TestTheChecksOfTheConsumersTakeTheEventsOutOfTheStreamInTheMaxSizeOfTheDLQ(
 
 // The events of a Consumer that a REDRIVE moved back while the Stream had
 // them count in its DLQ too: a move to the DLQ that passes
-// dead_letter_max_size with them deletes the oldest events of the DLQ.
+// dead_letter_max_bytes with them deletes the oldest events of the DLQ.
 func TestTheChecksOfTheConsumersTakeTheRedrivenEventsInTheStreamInTheMaxSizeOfTheDLQ(t *testing.T) {
 	for _, size := range []uint32{524250, 100} {
 		h := newConsumerHistory(t)
@@ -2107,7 +2107,7 @@ func TestTheChecksOfTheConsumersTakeTheRedrivenEventsInTheStreamInTheMaxSizeOfTh
 		h.entry(-1, h.delInflight("a", 2), h.dlq("a", 2, 100, consumerkey.DeadLetterTerm), h.delDLQ("a", 1, dead))
 		vs := h.violations()
 		if size > 100 && len(vs) > 0 {
-			t.Errorf("the checks of the Consumers report %v for a DLQ that passes its max_size with a redriven event in the Stream", vs)
+			t.Errorf("the checks of the Consumers report %v for a DLQ that passes its max_bytes with a redriven event in the Stream", vs)
 		}
 		if size == 100 {
 			expectOnly(t, vs, "EV-2", "no limit of the DLQ that it passes")
@@ -2115,7 +2115,7 @@ func TestTheChecksOfTheConsumersTakeTheRedrivenEventsInTheStreamInTheMaxSizeOfTh
 	}
 }
 
-// dead_letter_max_size_per_tenant counts the DLQ of each tenant apart: a
+// dead_letter_max_bytes_per_tenant counts the DLQ of each tenant apart: a
 // move to the DLQ that passes it deletes the oldest events of the tenant,
 // and a DLQ of a tenant above it is a violation of EV-9, unless the bound of
 // the bytes of each tenant that the shard records is above the limit, as
@@ -2159,7 +2159,7 @@ func TestTheChecksOfTheConsumersTakeTheTenantLimitOfTheDLQ(t *testing.T) {
 			t.Errorf("the checks of the Consumers report %v for a DLQ of a tenant above its limit while the walk of the tenants goes on", vs)
 		}
 		if !converging {
-			expectOnly(t, vs, "EV-9", "more than its dead_letter_max_size_per_tenant")
+			expectOnly(t, vs, "EV-9", "more than its dead_letter_max_bytes_per_tenant")
 		}
 	}
 }

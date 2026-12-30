@@ -61,7 +61,7 @@ type ConsumerShardMeta struct {
 	// shard in the band out of the Stream, and ShardInStreamRedrivenBytes
 	// the sum of the sizes of the events of the shard that came back from
 	// the DLQ while the Stream had them and are not settled. Both count in
-	// the dead_letter_max_size of a Consumer with the DLQ (HeldBytes). A
+	// the dead_letter_max_bytes of a Consumer with the DLQ (HeldBytes). A
 	// Queue has no events of the first kind, and counts none of the second,
 	// which count in its own size limits.
 	ShardOutOfStreamBytes      uint64
@@ -69,7 +69,7 @@ type ConsumerShardMeta struct {
 	// ConvergedPerTenantBytes is a bound of the bytes that each tenant of
 	// the shard holds in the DLQ (ConsumerTenantStats.HeldBytes), with
 	// math.MaxUint64 when nothing bounds them: when it is at most the
-	// dead_letter_max_size_per_tenant of the Consumer, no tenant holds more
+	// dead_letter_max_bytes_per_tenant of the Consumer, no tenant holds more
 	// than that limit.
 	ConvergedPerTenantBytes uint64
 	// DroppedUnconsumedCount is the number of the events that the limits of

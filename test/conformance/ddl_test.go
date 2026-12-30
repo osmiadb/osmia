@@ -357,3 +357,92 @@ func TestAPrimaryKeyOverItsLimitFails(t *testing.T) {
 		},
 	})
 }
+
+// DDL settings use parenthesless SET clauses, intervals use unit literals,
+// and byte sizes use binary-unit literals.
+func TestCanonicalDDLAndIntervalCutover(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+
+			cl.execDDL(t,
+				sqlStep("CREATE TABLE zc (id INT64, ts TIMESTAMP, d INTERVAL, note Nullable(STRING) TTL (ts + 1d) SET NULL, PRIMARY KEY (id))"),
+				sqlStep("ALTER TABLE zc ALTER COLUMN note SET TTL (ts + 2d) SET NULL"),
+				sqlStep("ALTER TABLE zc ALTER COLUMN note DROP TTL"),
+				sqlStep("CREATE STREAM zc_s (k INT64)"),
+				sqlStep("CREATE QUEUE zc_q (k INT64)"),
+				sqlStep("CREATE CONSUMER zc_c ON zc_s"),
+			)
+			cl.batch(t, sqlStep("INSERT INTO zc (id, ts, d, note) VALUES (1, TIMESTAMP '2026-03-15T10:00:00Z', 30m, 'hi')"))
+			cl.checkBoth(t,
+				"SELECT date_trunc('month', ts, 'UTC') AS m, count(*) AS n FROM zc GROUP BY m FILL FROM TIMESTAMP '2026-03-01T00:00:00Z' TO TIMESTAMP '2026-05-01T00:00:00Z' STEP '1 month' TIME ZONE 'UTC' ORDER BY m",
+				nil,
+				cols("m", "TIMESTAMP", "n", "INT64"),
+				[]*osmiav1.Row{
+					values(instant(t, "2026-03-01T00:00:00Z"), int64Value(1)),
+					values(instant(t, "2026-04-01T00:00:00Z"), int64Value(0)),
+				},
+				true,
+			)
+
+			at := func(reason, offset string) failure {
+				return failure{code: connect.CodeInvalidArgument, reason: reason, metadata: map[string]string{"sqlOffset": offset}}
+			}
+			for _, tc := range []struct {
+				sql, offset string
+			}{
+				{"CREATE STREAM bad_s (k INT64) WITH (max_age = 1d)", "30"},
+				{"ALTER STREAM zc_s SET (max_age = 1d)", "22"},
+				{"CREATE TABLE bad_t (id INT64, ts TIMESTAMP, PRIMARY KEY (id), TTL (ts + 1d))", "66"},
+				{"ALTER TABLE zc SET TTL (ts + 1d)", "23"},
+				{"ALTER TABLE zc DROP TTL", "20"},
+				{"CREATE CONSUMER bad_c ON zc_s SET ack_wait = DEFAULT", "45"},
+			} {
+				cl.execDDLFails(t, at("SQL_SYNTAX", tc.offset), sqlStep(tc.sql))
+			}
+			for _, tc := range []struct {
+				sql, offset string
+			}{
+				{"SELECT INTERVAL '30s'", "16"},
+				{"SELECT 1.5h30m", "10"},
+				{"SELECT 64MB", "9"},
+			} {
+				cl.fails(t, at("SQL_SYNTAX", tc.offset), sqlStep(tc.sql))
+			}
+
+			for _, tc := range []struct {
+				sql, offset string
+			}{
+				{"CREATE STREAM bad_s (k INT64) SET max_bytes = 1048576", "46"},
+				{"CREATE STREAM bad_s (k INT64) SET max_bytes = '64MiB'", "46"},
+				{"CREATE CONSUMER bad_c ON zc_s SET max_deliver = 1KiB", "48"},
+				{"CREATE STREAM bad_s (k INT64) SET max_age = '1h'", "44"},
+			} {
+				cl.execDDLFails(t, at("TYPE_MISMATCH", tc.offset), sqlStep(tc.sql))
+			}
+			for _, tc := range []struct {
+				sql, offset string
+			}{
+				{"EMIT INTO zc_s (k) VALUES (1) VISIBLE AFTER '10s'", "44"},
+				{"SELECT time_bucket(1m, ts) AS b, count(*) AS n FROM zc GROUP BY b FILL FROM TIMESTAMP '2026-03-15T10:00:00Z' TO TIMESTAMP '2026-03-15T10:02:00Z' STEP '1m'", "150"},
+			} {
+				cl.fails(t, at("TYPE_MISMATCH", tc.offset), sqlStep(tc.sql))
+			}
+
+			invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}
+			for _, sql := range []string{
+				"CREATE STREAM bad_s (k INT64) SET max_size = 64MiB",
+				"CREATE QUEUE bad_q (k INT64) SET max_inflight = 10",
+				"CREATE TABLE bad_t (id INT64, ts TIMESTAMP, PRIMARY KEY (id)) SET ttl_expr = ts + 1d",
+				"CREATE TOKEN bad_tok SET role_name = 'r', sha256 = '" + strings.Repeat("a", 64) + "'",
+			} {
+				cl.execDDLFails(t, invalid, sqlStep(sql))
+			}
+		},
+	})
+}

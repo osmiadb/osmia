@@ -96,37 +96,25 @@ func fillKey(keys []syntax.Expr) (*syntax.Call, string, Failures) {
 func fillStep(f *syntax.Fill, name string, args []syntax.Expr) (unit string, width int64, fails Failures, err error) {
 	if name == "time_bucket" {
 		var text string
-		var unitStep bool
 		switch s := f.Step.(type) {
 		case *syntax.Literal:
-			switch s.Kind {
-			case syntax.LiteralInterval:
-				text, unitStep = s.Text.Raw(), true
-			case syntax.LiteralString:
-				text = s.Text.Raw()
-			case syntax.LiteralInt, syntax.LiteralDecimal, syntax.LiteralFloat,
-				syntax.LiteralBytes, syntax.LiteralBool, syntax.LiteralNull, syntax.LiteralSize:
-				return "", 0, 0, NotRunForm("a STEP of FILL that is no interval or string literal")
+			if s.Kind != syntax.LiteralInterval {
+				return "", 0, 0, NotRunForm("a STEP of FILL that is no interval literal")
 			}
+			text = s.Text.Raw()
 		case *syntax.Unary:
 			lit, ok := s.X.(*syntax.Literal)
 			if !ok || s.Op != syntax.OpNeg || lit.Kind != syntax.LiteralInterval {
-				return "", 0, 0, NotRunForm("a STEP of FILL that is no interval or string literal")
+				return "", 0, 0, NotRunForm("a STEP of FILL that is no interval literal")
 			}
-			text, unitStep = "-"+lit.Text.Raw(), true
+			text = "-" + lit.Text.Raw()
 		default:
-			return "", 0, 0, NotRunForm("a STEP of FILL that is no interval or string literal")
+			return "", 0, 0, NotRunForm("a STEP of FILL that is no interval literal")
 		}
 		if f.TimeZone != nil {
 			return "", 0, FailRequest, nil
 		}
-		var iv timeval.Interval
-		var perr error
-		if unitStep {
-			iv, perr = timeval.ParseUnitInterval(text)
-		} else {
-			iv, perr = timeval.ParseInterval(text)
-		}
+		iv, perr := timeval.ParseInterval(text)
 		if perr != nil {
 			if de, ok := errors.AsType[*dberr.Error](perr); ok {
 				if f := FailureOf(de.Reason().Reason()); f != 0 {

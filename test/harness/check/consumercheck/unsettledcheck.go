@@ -33,8 +33,8 @@ import (
 //     are those of every event (TX-3), and the link of each event gives the
 //     row of the table of the link that the Transaction reads (TX-3),
 //   - on one snapshot of a Queue, an ordering key has at most one event in
-//     process (EV-6), the events in process stay within max_inflight_per_tenant
-//     or max_inflight (EV-7), and no count passes max_deliver or max_defer,
+//     process (EV-6), the events in process stay within max_delivering_per_tenant
+//     or max_delivering (EV-7), and no count passes max_deliver or max_defer,
 //   - each request of refusalSteps failed with its reason, and the objectType
 //     and the objectName of its rule, or its pendingCategory,
 //   - after the load, the counts of each Consumer and Queue that

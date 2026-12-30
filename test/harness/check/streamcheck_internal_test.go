@@ -562,8 +562,8 @@ func TestStreamChecksGiveAReplayedTransactionTheBoundStepsOfItsCommit(t *testing
 	wantStreamViolation(t, build(wrong).check(), "EV-1", "the answer of operation 1 gives its event e1.0 the event ID")
 }
 
-// EV-9: a Stream holds at most max_size bytes on a shard, and at most
-// max_size_per_tenant bytes of a tenant.
+// EV-9: a Stream holds at most max_bytes bytes on a shard, and at most
+// max_bytes_per_tenant bytes of a tenant.
 func TestStreamChecksReportAStreamOverItsLimits(t *testing.T) {
 	spec, _ := workload.StreamSpecOf("ev_drop")
 	big := func(tn string, seq uint64, m int64) logentry.StreamEvent {
@@ -580,8 +580,8 @@ func TestStreamChecksReportAStreamOverItsLimits(t *testing.T) {
 	}
 	vs := h.check()
 	held := 2 * checkcore.EventSize(big("", 1, 1))
-	wantStreamViolation(t, vs, "EV-9", fmt.Sprintf("the Stream ev_drop holds %d bytes of events on the shard \"global\", more than its max_size of 1048576 bytes", held))
-	wantStreamViolation(t, vs, "EV-9", fmt.Sprintf("the Stream ev_drop holds %d bytes of events of the tenant tenant-a, more than its max_size_per_tenant of 1048576 bytes", held))
+	wantStreamViolation(t, vs, "EV-9", fmt.Sprintf("the Stream ev_drop holds %d bytes of events on the shard \"global\", more than its max_bytes of 1048576 bytes", held))
+	wantStreamViolation(t, vs, "EV-9", fmt.Sprintf("the Stream ev_drop holds %d bytes of events of the tenant tenant-a, more than its max_bytes_per_tenant of 1048576 bytes", held))
 }
 
 // TN-1: the events of a batch with a tenant ID have its tenant, and a read

@@ -25,10 +25,10 @@ WITH t AS (SELECT id FROM invoices) SELECT id FROM t;
 DELETE FROM invoices WHERE id = 1 /* a ';' here */;
 CANCEL ON s RECEIPT $p2;
 ACK ON w $p3;
-NAK ON w $p4 DELAY INTERVAL '10 minutes' REASON 'timeout';
-DEFER ON w $p6 DELAY INTERVAL '30 seconds';
+NAK ON w $p4 DELAY 10m REASON 'timeout';
+DEFER ON w $p6 DELAY 30s;
 TERM ON w $p5 REASON 'invalid order';
-SEEK CONSUMER w TO TIMESTAMP NOW() - INTERVAL '2 hours';
+SEEK CONSUMER w TO TIMESTAMP NOW() - 2h;
 DROP TABLE invoices
 ` + "```\n\n" + "```sql\n" + `-- The syntax of a statement is not an example.
 SELECT <列> FROM <テーブル> [WHERE <条件>];

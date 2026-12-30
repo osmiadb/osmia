@@ -136,7 +136,8 @@ types {
   key: true
   index: true
   nullable: true
-  literals: "INTERVAL '30 minutes'"
+  literals: "30m"
+  literals: "1h30m"
   value_field: "interval_value"
 }
 types {

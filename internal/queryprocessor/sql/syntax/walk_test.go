@@ -488,6 +488,10 @@ func (p *walkPopulator) fillValue(typ reflect.Type, path string, isRoot bool) re
 			et := p.fillValue(reflect.TypeFor[ExprText](), path, false).Interface().(ExprText)
 			return reflect.ValueOf(opt.Some(et))
 		}
+		if typ == reflect.TypeFor[opt.Val[TTLClause]]() {
+			tc := p.fillValue(reflect.TypeFor[TTLClause](), path, false).Interface().(TTLClause)
+			return reflect.ValueOf(opt.Some(tc))
+		}
 		p.inStack[typ] = true
 		defer delete(p.inStack, typ)
 		v := reflect.New(typ).Elem()
@@ -496,7 +500,7 @@ func (p *walkPopulator) fillValue(typ reflect.Type, path string, isRoot bool) re
 			if !f.IsExported() {
 				continue
 			}
-			// CreateTable and AlterTable lower a ttl setting into InTupleTTLs
+			// CreateTable and AlterTable lower a ttl setting into RowTTL
 			// or SchemaAlteration; Walk skips Settings to avoid double visits.
 			if (typ == reflect.TypeFor[CreateTable]() || typ == reflect.TypeFor[AlterTable]()) && f.Name == "Settings" {
 				continue

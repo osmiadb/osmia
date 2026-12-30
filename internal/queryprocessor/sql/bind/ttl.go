@@ -237,17 +237,13 @@ func checkSingleColumnChecks(b ddlBinder, t *catalog.Table, full string, colPos 
 }
 
 func bindCreateTableTTL(b ddlBinder, t *catalog.Table, s *syntax.CreateTable, full string) error {
-	if s.SettingsForm != syntax.SettingsClauseNone {
-		if _, err := ddlsettings.CheckTable(ddlsettings.Create, s.Settings, s.SettingsForm); err != nil {
+	if len(s.Settings) > 0 {
+		if _, err := ddlsettings.CheckTable(ddlsettings.Create, s.Settings); err != nil {
 			return err
 		}
 	}
-	if len(s.InTupleTTLs) > 1 {
-		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the table %s declares %d row TTL clauses; a table declares at most one", qualifiedIdent(full), len(s.InTupleTTLs)))
-	}
-	if len(s.InTupleTTLs) == 1 {
-		ttl := s.InTupleTTLs[0]
-		if lit, ok := ttl.Expr.(*syntax.Literal); s.SettingsForm == syntax.SettingsClauseSet && ok && lit.Kind == syntax.LiteralNull {
+	if ttl, ok := s.RowTTL.Get(); ok {
+		if lit, ok := ttl.Expr.(*syntax.Literal); ok && lit.Kind == syntax.LiteralNull {
 			// Setting ttl = NULL leaves the table without a row TTL.
 		} else {
 			for _, in := range t.IncomingTableLinks {

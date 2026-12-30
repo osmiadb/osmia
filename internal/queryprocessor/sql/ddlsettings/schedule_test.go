@@ -18,9 +18,9 @@ func checkSchedule(t *testing.T, sql string) (map[string]Value, error) {
 	}
 	switch s := parsed.Statement.(type) {
 	case *syntax.CreateSchedule:
-		return CheckSchedule(Create, s.Settings, s.SettingsForm)
+		return CheckSchedule(Create, s.Settings)
 	case *syntax.AlterSchedule:
-		return CheckSchedule(Alter, s.Settings, s.SettingsForm)
+		return CheckSchedule(Alter, s.Settings)
 	}
 	t.Fatalf("Parse(%q) is a %T", sql, parsed.Statement)
 	return nil, nil

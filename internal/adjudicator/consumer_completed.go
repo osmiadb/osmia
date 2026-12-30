@@ -381,7 +381,7 @@ func (cc *consumerCompleted) prefetch(c *runConsumer, items []completedPrefetch)
 }
 
 // record writes (or replaces across REDRIVE) the 0x26 terminal record for
-// eventID of t on c, then enforces completed_max_size inline up to
+// eventID of t on c, then enforces completed_max_bytes inline up to
 // commitrequest.MaxCompletedEvictPerSettle records. When
 // CompletedMaxAgeMicros == 0, it writes no new record and deletes any older
 // pre-ALTER record for eventID.

@@ -83,24 +83,35 @@ type scheduleStreamHooks struct {
 	lastEmit     func() commitrequest.AssignedEmit
 }
 
-var _ outboxstage.DeliverTarget = (*streamOutboxTarget)(nil)
+var (
+	_ outboxstage.HoldTarget    = (*streamHoldTarget)(nil)
+	_ outboxstage.DeliverTarget = (*streamOutboxTarget)(nil)
+)
+
+// streamHoldTarget adapts the pause and receiver-fence policy of a run to
+// outboxstage.HoldTarget without carrying delivery callbacks.
+//
+//exhaustruct:enforce
+type streamHoldTarget struct {
+	outboxPaused     func() bool
+	backgroundPaused func() bool
+	receiverFenced   func(dst keyspace.Tenant) bool
+}
+
+func (t *streamHoldTarget) OutboxPaused() bool     { return t.outboxPaused() }
+func (t *streamHoldTarget) BackgroundPaused() bool { return t.backgroundPaused() }
+func (t *streamHoldTarget) ReceiverFenced(dst keyspace.Tenant) bool {
+	return t.receiverFenced(dst)
+}
 
 // streamOutboxTarget adapts Stream/Queue capacity and append operations to
 // outboxstage.DeliverTarget with the pause and fence policy of the run.
 //
 //exhaustruct:enforce
 type streamOutboxTarget struct {
-	outboxPaused     func() bool
-	backgroundPaused func() bool
-	receiverFenced   func(dst keyspace.Tenant) bool
-	checkCapacity    func(id logentry.StreamID, queue bool, tn keyspace.Tenant, check outboxstage.TargetCheck) kvstage.Step[outboxstage.TargetRoom]
-	appendDelivered  func(id logentry.StreamID, queue bool, tn keyspace.Tenant, item outboxstage.DeliveredEvent) kvstage.Step[struct{}]
-}
-
-func (t *streamOutboxTarget) OutboxPaused() bool     { return t.outboxPaused() }
-func (t *streamOutboxTarget) BackgroundPaused() bool { return t.backgroundPaused() }
-func (t *streamOutboxTarget) ReceiverFenced(dst keyspace.Tenant) bool {
-	return t.receiverFenced(dst)
+	streamHoldTarget
+	checkCapacity   func(id logentry.StreamID, queue bool, tn keyspace.Tenant, check outboxstage.TargetCheck) kvstage.Step[outboxstage.TargetRoom]
+	appendDelivered func(id logentry.StreamID, queue bool, tn keyspace.Tenant, item outboxstage.DeliveredEvent) kvstage.Step[struct{}]
 }
 
 func (*streamOutboxTarget) WantTarget(loads *kvstage.Loads, id logentry.StreamID, tn keyspace.Tenant) {
@@ -147,7 +158,6 @@ type runCoord struct {
 	stamp     ids.Stamp
 	now       ids.EpochMicros
 	deletable ids.EpochMicros
-	mono      clock.Mono
 	at        time.Time
 	sched     TransitionSchedule
 
@@ -297,11 +307,10 @@ type outboxStep struct {
 	sender keyspace.Tenant
 }
 
-// newRun returns a runCoord on the state after the last entry at stamp, date,
-// monotonic reading mono, and age-deletion cutoff deletable, with the
-// ConsumerSet of the catalog version that loads names. ok is false when the
-// cache does not hold that set; loads then asks preload for it.
-func (c *streamCache) newRun(loads *streamLoads, stamp ids.Stamp, date ids.EpochMicros, mono clock.Mono, deletable ids.EpochMicros, nextLSN logentry.LSN) (*runCoord, bool) {
+// resolveSet returns the ConsumerSet for the catalog version named by loads,
+// adopting loads.set when ready or flagging loads.needSet when preload must
+// fetch it.
+func (c *streamCache) resolveSet(loads *streamLoads) (ConsumerSet, bool) {
 	set := c.cons.set
 	if loads != nil && (set == nil || set.Catalog() != loads.catalog) {
 		switch {
@@ -319,8 +328,21 @@ func (c *streamCache) newRun(loads *streamLoads, stamp ids.Stamp, date ids.Epoch
 	if set == nil {
 		set = noConsumers{}
 	}
-	at := date.Time()
-	epochNow := date
+	return set, true
+}
+
+// newRun returns a runCoord on the state after the last entry at entryTime et
+// and age-deletion cutoff deletable, with the ConsumerSet of the catalog
+// version that loads names. ok is false when the cache does not hold that set;
+// loads then asks preload for it.
+func (c *streamCache) newRun(loads *streamLoads, et entryTime, deletable ids.EpochMicros, nextLSN logentry.LSN) (*runCoord, bool) {
+	set, ok := c.resolveSet(loads)
+	if !ok {
+		return nil, false
+	}
+	stamp := et.stamp
+	at := et.date.Time()
+	epochNow := et.date
 	var kvLoads *kvstage.Loads
 	if loads != nil {
 		kvLoads = loads.kv
@@ -331,7 +353,6 @@ func (c *streamCache) newRun(loads *streamLoads, stamp ids.Stamp, date ids.Epoch
 		stamp:     stamp,
 		now:       epochNow,
 		deletable: deletable,
-		mono:      mono,
 		at:        at,
 	}
 	str := &streamDecider{
@@ -367,7 +388,8 @@ func (c *streamCache) newRun(loads *streamLoads, stamp ids.Stamp, date ids.Epoch
 		stamp:     stamp,
 		now:       epochNow,
 		deletable: deletable,
-		mono:      mono,
+		monoCheck: et.monoCheck,
+		monoStart: et.monoStart,
 		set:       set,
 		str: streamHooks{
 			preloadAllocSeq: str.PreloadAllocSeq,
@@ -440,35 +462,33 @@ func (c *streamCache) newRun(loads *streamLoads, stamp ids.Stamp, date ids.Epoch
 
 // heldDelivery returns the outcomes of an OutboxDeliver held back by PAUSE
 // OUTBOX or a fence of its receiver before promoting or expiring anything.
-func (c *streamCache) heldDelivery(ops []commitrequest.StreamOp, loads *streamLoads, date ids.EpochMicros, mono clock.Mono) (outcomes []commitrequest.OutboxDeliverOutcome, held, retry bool, err error) {
+func (c *streamCache) heldDelivery(ops []commitrequest.StreamOp, loads *streamLoads) (outcomes []commitrequest.OutboxDeliverOutcome, held, retry bool, err error) {
 	if len(ops) != 1 {
 		return nil, false, false, nil
 	}
 	if _, ok := ops[0].(commitrequest.OutboxDeliver); !ok {
 		return nil, false, false, nil
 	}
-	r, ok := c.newRun(loads, 0, date, mono, date, 0)
+	set, ok := c.resolveSet(loads)
 	if !ok {
 		return nil, false, true, nil
 	}
-	outcomes, held, err = outboxstage.HeldDelivery(ops, &streamOutboxTarget{
-		outboxPaused:     r.str.set.OutboxPaused,
-		backgroundPaused: r.str.set.BackgroundPaused,
-		receiverFenced:   r.con.fenceState.fenced,
-		checkCapacity:    r.str.CheckCapacity,
-		appendDelivered:  r.str.AppendDelivered,
+	outcomes, held, err = outboxstage.HeldDelivery(ops, &streamHoldTarget{
+		outboxPaused:     set.OutboxPaused,
+		backgroundPaused: set.BackgroundPaused,
+		receiverFenced:   c.cons.fenced,
 	})
 	return outcomes, held, false, err
 }
 
 // hasDueScheduled reports whether any stream in loads has a scheduled event
-// due at date. ok is false when the cache no longer holds a stream's
+// due at et.date. ok is false when the cache no longer holds a stream's
 // scheduled head window or catalog version.
-func (c *streamCache) hasDueScheduled(loads *streamLoads, stamp ids.Stamp, date ids.EpochMicros, mono clock.Mono) (due, ok bool, err error) {
+func (c *streamCache) hasDueScheduled(loads *streamLoads, et entryTime) (due, ok bool, err error) {
 	if loads == nil || len(loads.streams) == 0 {
 		return false, true, nil
 	}
-	r, ok := c.newRun(loads, stamp, date, mono, date, 0)
+	r, ok := c.newRun(loads, et, et.date, 0)
 	if !ok {
 		return false, false, nil
 	}
@@ -499,17 +519,17 @@ func (c *streamCache) hasDueScheduled(loads *streamLoads, stamp ids.Stamp, date 
 	return false, true, nil
 }
 
-// prepare decides ops at stamp, date, monotonic reading mono, and age-deletion
-// cutoff deletable without modifying the cache. It returns (nil, nil) when
-// more state must be preloaded.
-func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, stamp ids.Stamp, date ids.EpochMicros, mono clock.Mono, deletable ids.EpochMicros, fence fenceStep, ob outboxStep) (*runCoord, error) {
+// prepare decides ops at entryTime et and age-deletion cutoff deletable
+// without modifying the cache. It returns (nil, nil) when more state must be
+// preloaded.
+func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, et entryTime, deletable ids.EpochMicros, fence fenceStep, ob outboxStep) (*runCoord, error) {
 	if len(ops) == 0 && !fence.out.Writes() {
 		return &noStreamRun, nil
 	}
 	if loads == nil {
 		return nil, errors.New("a request that changes the fence of its tenant has no reads of the state of the Streams")
 	}
-	r, ok := c.newRun(loads, stamp, date, mono, deletable, ob.next)
+	r, ok := c.newRun(loads, et, deletable, ob.next)
 	if !ok {
 		return nil, nil
 	}
@@ -588,11 +608,11 @@ func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, 
 	return r, nil
 }
 
-// prepareDetach decides a step of dropping Consumer id at stamp, date, and
-// monotonic reading mono, holding a drop fence lease in drops across chunked
-// entries and preload retries until the caller releases drops.
-func (c *streamCache) prepareDetach(id ids.ObjectID, loads *streamLoads, stamp ids.Stamp, date ids.EpochMicros, mono clock.Mono, droppedStreams []ids.ObjectID, drops *[]dropLease) (run *runCoord, done bool, err error) {
-	r, ok := c.newRun(loads, stamp, date, mono, date, 0)
+// prepareDetach decides a step of dropping Consumer id at entryTime et,
+// holding a drop fence lease in drops across chunked entries and preload
+// retries until the caller releases drops.
+func (c *streamCache) prepareDetach(id ids.ObjectID, loads *streamLoads, et entryTime, droppedStreams []ids.ObjectID, drops *[]dropLease) (run *runCoord, done bool, err error) {
+	r, ok := c.newRun(loads, et, et.date, 0)
 	if !ok {
 		return nil, false, nil
 	}

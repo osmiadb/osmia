@@ -582,7 +582,7 @@ func (d *consumerDeliverer) deliver(op commitrequest.ConsumerDeliver) kvstage.St
 	if !s.loaded {
 		return d.core.walkConsumer(c)
 	}
-	d.core.cons.classify(s, d.core.mono)
+	d.core.cons.classify(s, d.core.monoCheck)
 	if len(s.expired) > 0 {
 		if expiryHeld() {
 			return kvstage.Ready(struct{}{})

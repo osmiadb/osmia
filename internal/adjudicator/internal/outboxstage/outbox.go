@@ -100,12 +100,18 @@ type DeliveredEvent struct {
 	Limits commitrequest.StreamLimits
 }
 
-// DeliverTarget is the unidirectional boundary from outbox decisions to the
-// Stream/Queue target owner.
-type DeliverTarget interface {
+// HoldTarget reports the pause and receiver-fence policy checked by
+// HeldDelivery before promoting or expiring target events.
+type HoldTarget interface {
 	OutboxPaused() bool
 	BackgroundPaused() bool
 	ReceiverFenced(dst keyspace.Tenant) bool
+}
+
+// DeliverTarget is the unidirectional boundary from outbox decisions to the
+// Stream/Queue target owner.
+type DeliverTarget interface {
+	HoldTarget
 	WantTarget(loads *kvstage.Loads, id logentry.StreamID, tn keyspace.Tenant)
 	CheckCapacity(id logentry.StreamID, queue bool, tn keyspace.Tenant, check TargetCheck) kvstage.Step[TargetRoom]
 	AppendDelivered(id logentry.StreamID, queue bool, tn keyspace.Tenant, item DeliveredEvent) kvstage.Step[struct{}]

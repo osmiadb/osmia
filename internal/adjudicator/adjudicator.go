@@ -441,8 +441,22 @@
 // The LeaderClock returns the machine clock W as the date and a monotonic
 // stamp that grows across commits, restarts, and backward jumps of W. The
 // stamp orders entries, events, UUIDv7 values, and outbox hours; the date W
-// supplies NOW(), event times, TTL and schedule deadlines, and ages. When W
-// is wrong or steps back, the following limits apply:
+// supplies NOW(), event times, TTL and schedule deadlines, and ages.
+//
+// For ack_wait, each entry pairs its wall-clock date W with two readings of
+// the monotonic clock M taken immediately before and after reading W:
+// monoCheck and monoStart. Letting M(W) be the instant of M when W is read,
+// the call order keeps monoCheck <= M(W) <= monoStart. A delivery records
+// DueAt (W_d + ack_wait) and starts its in-memory timer from monoStart_d. An
+// expiry check compares that timer against monoCheck_e. When the timer expires
+// (monoCheck_e >= monoStart_d + ack_wait), the bounds M(W_d) <= monoStart_d
+// and monoCheck_e <= M(W_e) ensure M(W_e) - M(W_d) >= ack_wait. This holds
+// even if execution pauses between readings. Absent a backward jump of W, the
+// timer does not expire before W reaches DueAt. Both readings always stay
+// paired with the same entry's W. A retry or promotion step that reads a new W
+// takes a new pair.
+//
+// When W is wrong or steps back, the following limits apply:
 //
 //   - While W is ahead, waiting events become due early, and each schedule
 //     ticks at once for its latest planned time and then at each planned time
@@ -1048,18 +1062,10 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	// Read DeletableUpTo before sampling leader time and clamp so age-based
 	// deletions never pass the entry date even if the wall clock steps ahead.
 	deletable := a.deletableUpTo()
-	mono := a.clock.MonoNow()
 	if pre.streams != nil {
 		pre.streams.catalog = a.catalog
 	}
-	var heldDate ids.EpochMicros
-	if slices.ContainsFunc(req.StreamOps, func(op commitrequest.StreamOp) bool {
-		_, ok := op.(commitrequest.OutboxDeliver)
-		return ok
-	}) {
-		heldDate = a.clock.peekDate()
-	}
-	if outcomes, held, retry, err := a.streams.heldDelivery(req.StreamOps, pre.streams, heldDate, mono); err != nil || retry {
+	if outcomes, held, retry, err := a.streams.heldDelivery(req.StreamOps, pre.streams); err != nil || retry {
 		return commitrequest.Answer{}, retry, err
 	} else if held {
 		return commitrequest.Answer{Kind: commitrequest.Committed, OutboxDeliver: outcomes, CommitPos: opt.None[commitrequest.CommitPos]()}, false, nil
@@ -1069,16 +1075,15 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		return commitrequest.Answer{}, false, err
 	}
 	var (
-		stamp        ids.Stamp
-		date         ids.EpochMicros
-		hasStamp     bool
+		et           entryTime
+		hasTime      bool
 		promotedUpTo opt.Val[ids.EpochMicros]
 	)
 	if pre.streams != nil && len(pre.streams.streams) > 0 {
-		stamp, date = a.clock.Next(req.MinCommitTime)
-		hasStamp = true
-		deletable = min(deletable, date)
-		stamp, date, promotedUpTo, retry, err = a.promoteDue(ctx, pre, stamp, date, mono, deletable, !alone, policy)
+		et = a.clock.nextTime(req.MinCommitTime)
+		hasTime = true
+		deletable = min(deletable, et.date)
+		et, promotedUpTo, retry, err = a.promoteDue(ctx, pre, et, deletable, !alone, policy)
 		if err != nil || retry {
 			return commitrequest.Answer{}, retry, err
 		}
@@ -1096,10 +1101,10 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if logentry.LSN(req.BaseCatalogVersion) < a.catalog || (changesCatalog && hasTarget && logentry.LSN(target) <= a.catalog) {
 		return commitrequest.Answer{Kind: commitrequest.BuildAgain, Catalog: a.CatalogLSN()}, false, nil
 	}
-	if !hasStamp {
-		stamp, date = a.clock.Next(req.MinCommitTime)
+	if !hasTime {
+		et = a.clock.nextTime(req.MinCommitTime)
 	}
-	stamp, date, retry, err = a.detachDropped(ctx, req, pre, stamp, date, mono, !alone, policy)
+	et, retry, err = a.detachDropped(ctx, req, pre, et, !alone, policy)
 	if err != nil || retry {
 		return commitrequest.Answer{}, retry, err
 	}
@@ -1111,8 +1116,8 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if err := a.shared.check(sharedDelta); err != nil {
 		return commitrequest.Answer{}, false, err
 	}
-	if ceiling, hasCeiling := promotedUpTo.Get(); hasCeiling && date > ceiling {
-		due, ok, err := a.streams.hasDueScheduled(pre.streams, stamp, date, mono)
+	if ceiling, hasCeiling := promotedUpTo.Get(); hasCeiling && et.date > ceiling {
+		due, ok, err := a.streams.hasDueScheduled(pre.streams, et)
 		if err != nil {
 			return commitrequest.Answer{}, false, err
 		}
@@ -1121,11 +1126,12 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		}
 	}
 	if defectOn(defectSkipsHLCAdvance) {
-		stamp = unadvancedReceiverStamp(req.StreamOps, a.appender.receiver.last(), stamp)
+		et.stamp = unadvancedReceiverStamp(req.StreamOps, a.appender.receiver.last(), et.stamp)
 	}
+	stamp, date := et.stamp, et.date
 	now := date.Time()
 	deletable = min(deletable, date)
-	run, err := a.streams.prepare(req.StreamOps, pre.streams, stamp, date, mono, deletable, fenceStep{tenant: req.Tenant, out: fence}, outboxStep{next: a.appender.appended + 1, sender: req.Tenant})
+	run, err := a.streams.prepare(req.StreamOps, pre.streams, et, deletable, fenceStep{tenant: req.Tenant, out: fence}, outboxStep{next: a.appender.appended + 1, sender: req.Tenant})
 	if errors.Is(err, errConsumerDropping) {
 		return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: commitrequest.Conflict, LSN: a.appender.appended, Read: -1}, false, nil
 	}

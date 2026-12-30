@@ -1391,7 +1391,8 @@ func testCompletedHelper(st *kvstage.Stage) *consumerCompleted {
 		stamp:     0,
 		now:       0,
 		deletable: 0,
-		mono:      clock.Mono{},
+		monoCheck: clock.Mono{},
+		monoStart: clock.Mono{},
 		set:       nil,
 		str: streamHooks{
 			preloadAllocSeq: nil,

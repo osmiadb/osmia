@@ -212,7 +212,7 @@ func TestSeekAndStartAtTimestampDuringBackfill(t *testing.T) {
 		}
 
 		// Exact boundary T == commit saves SeekFloorTimePast.
-		exactT := e.a.clock.peekDate()
+		exactT := e.peekDate()
 		e.mustCommit(t, commitrequest.ConsumerSeek{Stream: streamID, Consumer: c.ID, To: commitrequest.SeekTime, TimeMicros: exactT})
 		checkSeekFloor("exact T == commit", consumerkey.SeekFloorTimePast)
 
@@ -505,13 +505,13 @@ func TestPromoteDueRechecksWhenDecideStampAdvances(t *testing.T) {
 	}
 	warmB := e.event(streamB, "", "")
 	warmB.Event.EventID = emitID(102)
-	warmBAt := e.a.clock.peekDate().Add(5)
+	warmBAt := e.peekDate().Add(5)
 	warmB.Schedule = commitrequest.Schedule{Kind: commitrequest.ScheduleAt, AtMicros: warmBAt, Token: 76}
 	e.mustCommit(t, warmB)
 	e.clk.set(warmBAt.Time())
 	e.mustCommit(t, commitrequest.StreamPromote{Stream: streamB})
 
-	base := e.a.clock.peekDate().Add(10)
+	base := e.peekDate().Add(10)
 	dueB := base
 	dueA := base.Add(1)
 

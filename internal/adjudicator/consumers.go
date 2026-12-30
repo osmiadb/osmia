@@ -206,12 +206,15 @@ func (a *Adjudicator) ConsumerState(ctx context.Context, id ids.ObjectID) (Consu
 //
 //exhaustruct:enforce
 type consumerDecider struct {
-	kv           *kvstage.Stage
-	cons         *consumers
-	stamp        ids.Stamp
-	now          ids.EpochMicros
-	deletable    ids.EpochMicros
-	mono         clock.Mono
+	kv        *kvstage.Stage
+	cons      *consumers
+	stamp     ids.Stamp
+	now       ids.EpochMicros
+	deletable ids.EpochMicros
+	// monoCheck is sampled before now (W) for classify; monoStart is sampled
+	// after now (W) for new or restarted delivery timers.
+	monoCheck    clock.Mono
+	monoStart    clock.Mono
 	set          ConsumerSet
 	str          streamHooks
 	sch          scheduleHooks
@@ -370,7 +373,7 @@ const (
 	// activeTimerRemove removes the delivery timer when an event leaves
 	// StateDelivering.
 	activeTimerRemove activeTimerAction = iota
-	// activeTimerStart installs or replaces the delivery timer from r.mono.
+	// activeTimerStart installs or replaces the delivery timer from r.monoStart.
 	activeTimerStart
 	// activeTimerMove updates the band of an existing delivery timer when
 	// migrating a record into BandOutOfStream with old == nil.
@@ -789,7 +792,7 @@ func waiting(f consumerkey.ConsumerInflight) bool { return !f.Delivering() }
 // process in the band b, in place of the record old, or as a new record
 // when old is nil, with its key by state, and counts it. It writes the
 // counts of t when they changed. timerAction selects how the in-memory
-// delivery timer is updated (remove, start from r.mono, or move to band b).
+// delivery timer is updated (remove, start from r.monoStart, or move to band b).
 func (r *consumerDecider) putActive(c *runConsumer, t *runCTenant, b consumerkey.ConsumerBand, id [16]byte, f consumerkey.ConsumerInflight, old *consumerkey.ConsumerInflight, timerAction activeTimerAction) kvstage.Step[struct{}] {
 	key, err := consumerkey.ConsumerActiveKey(c.id, t.tenant, b, id)
 	if err != nil {
@@ -868,7 +871,7 @@ func (r *consumerDecider) putActive(c *runConsumer, t *runCTenant, b consumerkey
 		if !ok || d <= 0 {
 			return kvstage.Fault[struct{}](fmt.Errorf("consumer %d has a delivery with invalid ack_wait %d", c.id, f.AckWaitMicros))
 		}
-		due := r.mono.Add(d)
+		due := r.monoStart.Add(d)
 		r.leaveMono(due)
 		c.changes.timers = append(c.changes.timers, timerSet{t: &timer{id: id, part: string(t.part), band: b, due: due, seq: f.Event.Seq, index: -1}})
 	case activeTimerMove:

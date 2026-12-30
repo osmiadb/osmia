@@ -130,6 +130,11 @@ func consumersOf(source ConsumerSource) opt.Val[ConsumersConfig] {
 	return opt.Some(ConsumersConfig{Source: source, Ready: func([]ids.ObjectID) {}, NextDue: func(commitrequest.NextDue) {}})
 }
 
+// peekDate returns W in whole microseconds without moving LeaderClock.last.
+func (e *consumerEnv) peekDate() ids.EpochMicros {
+	return e.a.clock.base.WallNow().EpochMicros()
+}
+
 // stateKeys returns the number of the keys of the state of the Consumer c in
 // the store, which its walks read walkWindow at a time.
 func (e *consumerEnv) stateKeys(c Consumer) int {
@@ -1981,7 +1986,7 @@ func (m *schedRefModel) verifyScanCursors(t *testing.T, step int, e *consumerEnv
 	if s == nil {
 		return
 	}
-	now := int64(e.a.clock.peekDate())
+	now := int64(e.peekDate())
 	_, locks := m.snapshot(t, step, c, now)
 	checkCursor := func(tn keyspace.Tenant, skip []byte) {
 		if len(skip) == 0 {
@@ -2049,7 +2054,7 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]i
 	m := newSchedRefModel(shardCap, c.MaxInflight)
 
 	commitEmits := func(emits []commitrequest.StreamEmit) {
-		m.promoteAt(int64(e.a.clock.peekDate()))
+		m.promoteAt(int64(e.peekDate()))
 		for len(emits) > 0 {
 			before := e.j.last
 			n := min(len(emits), 500)
@@ -2098,7 +2103,7 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]i
 			cur := e.a.streams.cons.scheds[c.ID]
 			wasLoaded := cur != nil && cur.loaded
 			before := e.j.last
-			peek := int64(e.a.clock.peekDate())
+			peek := int64(e.peekDate())
 			ans, err := e.commitOps(t, commitrequest.ConsumerDeliver{Stream: c.Stream, Consumer: c.ID, Max: limit})
 			if err != nil || ans.Kind != Committed {
 				t.Fatalf("step %d: ConsumerDeliver = %+v, %v", step, ans, err)
@@ -2139,7 +2144,7 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]i
 			cur := e.a.streams.cons.scheds[c.ID]
 			wasLoaded := cur != nil && cur.loaded
 			before := e.j.last
-			peek := int64(e.a.clock.peekDate())
+			peek := int64(e.peekDate())
 			ans, err := e.commitOps(t, commitrequest.ConsumerDeliver{Stream: c.Stream, Consumer: c.ID, Max: limit})
 			if err != nil || ans.Kind != Committed {
 				t.Fatalf("step %d: ConsumerDeliver = %+v, %v", step, ans, err)
@@ -2264,7 +2269,7 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]i
 			if rnd.IntN(2) == 0 {
 				before := e.j.last
 				e.run(t, commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: c.ID})
-				commitNow := int64(e.a.clock.peekDate())
+				commitNow := int64(e.peekDate())
 				m.promoteAt(commitNow)
 				m.syncPromoted(t, e, c, before)
 				m.expireAt(t, e, c, e.clk.now.UnixMicro(), commitNow, nil)
@@ -2273,7 +2278,7 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]i
 			m.reached["clock advance"]++
 		case r == 13:
 			tn := hot[rnd.IntN(len(hot))]
-			now := int64(e.a.clock.peekDate())
+			now := int64(e.peekDate())
 			m.promoteAt(now)
 			before := e.j.last
 			e.mustCommit(t, commitrequest.StreamTruncate{Stream: 1, Tenant: tenantOfParts(tn != "", testTenantType, tn)})
@@ -2295,15 +2300,15 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]i
 			e.alter(t, c)
 			m.reached["ALTER of max_delivering_per_tenant"]++
 		}
-		m.pruneWaiting(t, step, c, int64(e.a.clock.peekDate()))
+		m.pruneWaiting(t, step, c, int64(e.peekDate()))
 		checkSchedulerBudget(t, &e.a.streams.cons)
 		m.verifyScanCursors(t, step, e, c)
 		if step == cfg.steps/2 {
 			for _, ev := range m.events {
-				if ev.status == refDelivering && ev.dueAt <= int64(e.a.clock.peekDate()) {
+				if ev.status == refDelivering && ev.dueAt <= int64(e.peekDate()) {
 					before := e.j.last
 					e.run(t, commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: c.ID})
-					commitNow := int64(e.a.clock.peekDate())
+					commitNow := int64(e.peekDate())
 					m.promoteAt(commitNow)
 					m.syncPromoted(t, e, c, before)
 					m.expireAt(t, e, c, e.clk.now.UnixMicro(), commitNow, nil)
@@ -2320,7 +2325,7 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]i
 	now := e.clk.now.UnixMicro()
 	m.promoteAt(now)
 	e.run(t, commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: c.ID})
-	m.expireAt(t, e, c, now, int64(e.a.clock.peekDate()), nil)
+	m.expireAt(t, e, c, now, int64(e.peekDate()), nil)
 	stepDeliver(cfg.steps, commitrequest.MaxDeliveredEvents, 400)
 	cCheck := c
 	cCheck.MaxInflightPerTenant, cCheck.MaxInflight = m.maxTenantCapSeen, m.maxTenantCapSeen

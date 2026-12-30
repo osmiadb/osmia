@@ -38,6 +38,10 @@ message OutboxPayload {
   // of the event settled, without duplicates, in the order of their
   // settlements.
   repeated bytes caused_by = 8;
+  // The wall-clock date of the emit transaction for _emitted_at, in
+  // microseconds since the Unix epoch, set only when it differs from
+  // emitted_at_micros (the monotonic stamp).
+  optional sfixed64 emitted_date_micros = 9;
 }
 
 // OutboxGroupMeta is the value of the key of one group of a sender: the

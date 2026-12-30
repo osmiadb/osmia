@@ -167,8 +167,9 @@ type scheduleTrack struct {
 	// their order, and autoFires the entries of the firing that added cron
 	// ticks or counted times while the catalog of the Global Shard held the
 	// Schedule active.
-	fires     []scheduleFiring
-	autoFires []autoFire
+	fires      []scheduleFiring
+	autoFires  []autoFire
+	resetFloor opt.Val[ids.EpochMicros]
 }
 
 // autoFire is an entry of the firing at lsn that added cron cron ticks.
@@ -198,14 +199,7 @@ func (sc *Checker) track(id catalog.ObjectID) *scheduleTrack {
 // state is st, counts the scheduled times, floored by the latest RESUME
 // BACKGROUND commit time when present.
 func baseline(v *scheduleVersion, bgResume opt.Val[ids.EpochMicros], st streamkey.ScheduleState) int64 {
-	base := v.anchor
-	if r, ok := bgResume.Get(); ok {
-		base = max(base, int64(r))
-	}
-	if st.HasLastScheduled {
-		base = max(base, int64(st.LastScheduledMicros))
-	}
-	return base
+	return int64(streamkey.StoredScheduleBase(ids.EpochMicros(v.anchor), bgResume, st))
 }
 
 // skipped returns the number of the skipped times of st.
@@ -408,8 +402,12 @@ func (sc *Checker) checkFiring(env Env, lsn logentry.LSN, i int, at ids.EpochMic
 		}
 	}
 	counts := st.HasLastScheduled != old.HasLastScheduled || st.LastScheduledMicros != old.LastScheduledMicros || skipped(st) != skipped(old)
+	resetWritten := put != nil && put.HasResetBase && (!old.HasResetBase || put.ResetBaseMicros != old.ResetBaseMicros || put.ReplacedAnchorMicros != old.ReplacedAnchorMicros || put.HasReplacedResume != old.HasReplacedResume || put.ReplacedResumeMicros != old.ReplacedResumeMicros)
+	resetActive := old.HasResetBase && view != nil && old.MatchesReset(ids.EpochMicros(view.anchor), oldControl.ScheduleResumeMicros)
 	if counts && st.HasLastScheduled && old.HasLastScheduled && st.LastScheduledMicros < old.LastScheduledMicros {
-		add("CR-2", "moves the last counted time back from %s to %s", checkcore.MicrosText(int64(old.LastScheduledMicros)), checkcore.MicrosText(int64(st.LastScheduledMicros)))
+		if !resetActive || st.LastScheduledMicros <= old.ResetBaseMicros {
+			add("CR-2", "moves the last counted time back from %s to %s", checkcore.MicrosText(int64(old.LastScheduledMicros)), checkcore.MicrosText(int64(st.LastScheduledMicros)))
+		}
 	}
 	if skipped(st) < skipped(old) || st.SkippedStillRunningCount < old.SkippedStillRunningCount {
 		add("CR-3", "lowers the counts of the skipped times from %d missed and %d still running to %d and %d", old.SkippedMissedCount, old.SkippedStillRunningCount, st.SkippedMissedCount, st.SkippedStillRunningCount)
@@ -419,6 +417,9 @@ func (sc *Checker) checkFiring(env Env, lsn logentry.LSN, i int, at ids.EpochMic
 	case i < 0 && ((next != nil && view != next) || (isBGPauseTransition && view != nil)):
 		sc.checkLiquidation(add, view, next, old, st, cron, oldControl, nextControl)
 	case !counts && len(cron) == 0:
+		if resetWritten {
+			sc.checkReset(add, at, t, view, old, st, oldControl.ScheduleResumeMicros)
+		}
 	case i >= 0:
 		add("CR-3", "is of the transaction of operation %d, and counts scheduled times or adds cron ticks, which only the firing does", env.History.Ops[i].ID)
 	case view == nil:
@@ -455,7 +456,14 @@ func (sc *Checker) checkFiring(env Env, lsn logentry.LSN, i int, at ids.EpochMic
 				add("CR-5", "adds the cron tick %s of %s while the cron tick %s of %s before it is not settled and was never in the DLQ", eventTagOf(env.Streams, ce.ID), checkcore.MicrosText(ce.ScheduledAt), eventTagOf(env.Streams, lastCron.ID), checkcore.MicrosText(lastCron.ScheduledAt))
 			}
 			if ce.ScheduledAt <= lastCron.ScheduledAt {
-				add("CR-2", "adds the cron tick %s of %s, and the cron tick %s before it has the scheduled time %s", eventTagOf(env.Streams, ce.ID), checkcore.MicrosText(ce.ScheduledAt), eventTagOf(env.Streams, lastCron.ID), checkcore.MicrosText(lastCron.ScheduledAt))
+				floor, hasFloor := t.resetFloor.Get()
+				if !hasFloor || ids.EpochMicros(ce.ScheduledAt) <= floor || floor >= ids.EpochMicros(lastCron.ScheduledAt) {
+					add("CR-2", "adds the cron tick %s of %s, and the cron tick %s before it has the scheduled time %s", eventTagOf(env.Streams, ce.ID), checkcore.MicrosText(ce.ScheduledAt), eventTagOf(env.Streams, lastCron.ID), checkcore.MicrosText(lastCron.ScheduledAt))
+				} else {
+					t.resetFloor = opt.None[ids.EpochMicros]()
+				}
+			} else if t.resetFloor.IsSome() {
+				t.resetFloor = opt.None[ids.EpochMicros]()
 			}
 			if t.lastCronLeft && sc.unsettledTicks(env, t.id) > 0 {
 				sc.scenes[SceneScheduleFiresPastUnsettled]++
@@ -470,6 +478,42 @@ func (sc *Checker) checkFiring(env Env, lsn logentry.LSN, i int, at ids.EpochMic
 	if next != nil {
 		t.global = next
 	}
+}
+
+// checkReset checks a reset-only state write committed after the clock
+// stepped strictly behind a planned time before the stored baseline.
+func (sc *Checker) checkReset(add func(invariant, format string, args ...any), at ids.EpochMicros, t *scheduleTrack, view *scheduleVersion, old, st streamkey.ScheduleState, bgResume opt.Val[ids.EpochMicros]) {
+	if view == nil {
+		add("CR-3", "resets its baseline, and the catalog of the Global Shard has no Schedule")
+		return
+	}
+	if view.def.PausedAt.IsSome() {
+		add("CR-4", "resets its baseline, and the catalog of the Global Shard holds the Schedule paused since %s", checkcore.MicrosText(view.paused))
+		return
+	}
+	if !st.MatchesReset(ids.EpochMicros(view.anchor), bgResume) {
+		add("CR-3", "resets its baseline with replaced anchor or resume time that does not match the catalog")
+		return
+	}
+	if st.ResetBaseMicros != at {
+		add("CR-3", "resets its baseline to %s, which is not the entry date %s", checkcore.MicrosText(int64(st.ResetBaseMicros)), checkcore.MicrosText(int64(at)))
+		return
+	}
+	storedBase := baseline(view, bgResume, old)
+	if int64(at) >= storedBase {
+		add("CR-3", "resets its baseline to %s, which is not before the stored baseline %s", checkcore.MicrosText(int64(at)), checkcore.MicrosText(storedBase))
+		return
+	}
+	crossed, err := scheduleOracle(view.def.Cron, view.def.TimeZone, int64(at), storedBase-1)
+	if err != nil {
+		add("CR-1", "has a rule that the checks cannot read: %v", err)
+		return
+	}
+	if len(crossed) == 0 {
+		add("CR-3", "resets its baseline to %s with no planned time strictly between %s and %s", checkcore.MicrosText(int64(at)), checkcore.MicrosText(int64(at)), checkcore.MicrosText(storedBase))
+		return
+	}
+	t.resetFloor = opt.Some(at)
 }
 
 // checkFire checks an entry of the firing of the version view of t, at the
@@ -625,9 +669,11 @@ func (sc *Checker) checkLiquidation(add func(invariant, format string, args ...a
 	}
 	var times []int64
 	last := old
-	for _, iv := range intervals {
+	for idx, iv := range intervals {
 		base := iv.anchor
-		if last.HasLastScheduled {
+		if idx == 0 && view != nil && iv.rule == view && old.MatchesReset(ids.EpochMicros(view.anchor), oldControl.ScheduleResumeMicros) {
+			base = int64(old.ResetBaseMicros)
+		} else if last.HasLastScheduled {
 			base = max(base, int64(last.LastScheduledMicros))
 		}
 		ts, err := scheduleOracle(iv.rule.def.Cron, iv.rule.def.TimeZone, base, iv.upTo)

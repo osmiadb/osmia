@@ -231,6 +231,6 @@
 // post-checkpoint entries while verifying shard-set equality against Meta's
 // shard_map, per-shard AppliedLSN == committedLSN, and
 // ref_lsn/catalog_version/shard_map_epoch lower bounds, applies FixupClone
-// with PausedAt set to the maximum observed entry time, and publishes through
+// with PausedAt set to the wall clock at command time, and publishes through
 // newdir.Staging.Commit.
 package backup

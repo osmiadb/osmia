@@ -112,6 +112,7 @@ func (e OutboxEmit) MaxWrites(src keyspace.Tenant) (int, error) {
 	p := e.Payload
 	p.OriginShardID = ids.ShardID(strings.Repeat("s", maxShardIDBytes))
 	p.EmittedAtMicros = -1
+	p.EmittedDate = opt.Some(ids.EpochMicros(-2))
 	// The request gets the catalog version of its build, which a statement
 	// does not know yet.
 	p.CatalogVersion = math.MaxUint64

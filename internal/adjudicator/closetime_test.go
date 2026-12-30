@@ -47,18 +47,21 @@ func TestLeaderClockReserveClosedTimeStrictlyAdvances(t *testing.T) {
 		t.Fatalf("ReserveClosedTime() = %d, want %d", closed, ids.StampOf(t0))
 	}
 	base.set(t0.Add(-time.Hour))
-	if got := lc.Now(); got != closed.Next() {
-		t.Fatalf("Now() after ReserveClosedTime and backward clock = %d, want %d", got, closed.Next())
+	if got := lc.StampNow(); got != closed.Next() {
+		t.Fatalf("StampNow() after ReserveClosedTime and backward clock = %d, want %d", got, closed.Next())
 	}
-	if got := lc.Next(opt.Some(closed)); got <= closed {
+	if got := lc.Now(); got != ids.EpochMicrosOf(t0.Add(-time.Hour)) {
+		t.Fatalf("Now() after backward clock = %d, want %d", got, ids.EpochMicrosOf(t0.Add(-time.Hour)))
+	}
+	if got, _ := lc.Next(opt.Some(closed)); got <= closed {
 		t.Fatalf("Next(closed) = %d, want > %d", got, closed)
 	}
 	closed2 := lc.ReserveClosedTime()
 	if closed2 <= closed {
 		t.Fatalf("second ReserveClosedTime() = %d, want > %d", closed2, closed)
 	}
-	if got := lc.Now(); got != closed2.Next() {
-		t.Fatalf("Now() after second ReserveClosedTime = %d, want %d", got, closed2.Next())
+	if got := lc.StampNow(); got != closed2.Next() {
+		t.Fatalf("StampNow() after second ReserveClosedTime = %d, want %d", got, closed2.Next())
 	}
 }
 

@@ -399,7 +399,7 @@ func TestEventJSONRejectsInvalidPayloads(t *testing.T) {
 }
 
 func TestEntryRecordKeepsEachMutation(t *testing.T) {
-	e := logentry.Entry{LeaderTime: at(3), Mutations: []logentry.Mutation{
+	e := logentry.Entry{LeaderTime: at(3), Date: opt.Some(ids.EpochMicrosOf(at(2).Time())), Mutations: []logentry.Mutation{
 		put("a", "1"),
 		logentry.TableDelete{Key: []byte("b")},
 		logentry.TableDeleteRange{Lower: []byte("c"), Upper: []byte("d")},

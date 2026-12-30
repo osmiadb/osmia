@@ -634,7 +634,7 @@ func outboxPending(v *statemachine.View, now time.Time) (metrics.OutboxShard, er
 		return metrics.OutboxShard{}, err
 	}
 	var (
-		oldest int64
+		group  outboxkey.OutboxGroup
 		groups bool
 	)
 	span := outboxkey.OutboxGroupAgeSpan()
@@ -643,7 +643,7 @@ func outboxPending(v *statemachine.View, now time.Time) (metrics.OutboxShard, er
 		if err != nil {
 			return err
 		}
-		oldest, groups = int64(k.OldestMicros), true
+		group, groups = k.Group, true
 		return errStop
 	})
 	if err != nil && !errors.Is(err, errStop) {
@@ -652,11 +652,61 @@ func outboxPending(v *statemachine.View, now time.Time) (metrics.OutboxShard, er
 	if !groups {
 		return metrics.OutboxShard{}, fmt.Errorf("the outbox of the shard counts %d events, and has no group of events", stats.Count)
 	}
+	oldestDate, err := outboxGroupOldestDate(v, group)
+	if err != nil {
+		return metrics.OutboxShard{}, err
+	}
 	return metrics.OutboxShard{
 		PendingEvents: stats.Count,
 		PendingBytes:  stats.Bytes,
-		OldestAge:     max(0, now.Sub(time.UnixMicro(oldest))),
+		OldestAge:     max(0, now.Sub(oldestDate.Time())),
 	}, nil
+}
+
+func outboxGroupOldestDate(v *statemachine.View, g outboxkey.OutboxGroup) (ids.EpochMicros, error) {
+	span, err := outboxkey.OutboxEntrySpan(g)
+	if err != nil {
+		return 0, err
+	}
+	var (
+		pos   outboxkey.OutboxPos
+		ent   outboxkey.OutboxEntry
+		found bool
+	)
+	err = v.Scan(span.Start, span.End, func(key, value []byte) error {
+		k, err := outboxkey.DecodeOutboxMetaKey(key)
+		if err != nil {
+			return err
+		}
+		e, err := outboxkey.DecodeOutboxEntry(value)
+		if err != nil {
+			return err
+		}
+		pos, ent, found = k.Pos, e, true
+		return errStop
+	})
+	if err != nil && !errors.Is(err, errStop) {
+		return 0, err
+	}
+	if !found {
+		return 0, errors.New("a group of the outbox has no event entry")
+	}
+	pkey, err := outboxkey.OutboxPayloadKey(ent.EmitHour, g, pos)
+	if err != nil {
+		return 0, err
+	}
+	raw, has, err := v.Get(pkey)
+	if err != nil {
+		return 0, err
+	}
+	if !has {
+		return 0, errors.New("an event of the outbox has no payload")
+	}
+	p, err := outboxkey.DecodeOutboxPayload(raw)
+	if err != nil {
+		return 0, err
+	}
+	return p.Date(), nil
 }
 
 // Schedules returns firing overdue times and skip counters for all Schedules.

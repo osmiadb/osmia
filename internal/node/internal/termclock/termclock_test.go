@@ -135,8 +135,8 @@ func TestClockPersistenceFloorAndRaise(t *testing.T) {
 		t.Fatalf("floor = %v, want Some(%v)", got, tHi)
 	}
 	// Clock initialized before RaiseToFloor stays strictly past watermarkFloor.
-	if got := c1.Clock().Now(); got <= tHi {
-		t.Fatalf("Clock().Now() = %v, want > %v", got, tHi)
+	if got := c1.Clock().StampNow(); got <= tHi {
+		t.Fatalf("Clock().StampNow() = %v, want > %v", got, tHi)
 	}
 
 	// Reopen with a clock stepped backward and lower maxAppliedEntryTime.
@@ -145,16 +145,16 @@ func TestClockPersistenceFloorAndRaise(t *testing.T) {
 		t.Fatal(err)
 	}
 	lc := c2.RaiseToFloor(opt.Some(baseStamp))
-	if got := lc.Now(); got <= tHi {
-		t.Fatalf("RaiseToFloor(base).Now() = %v, want > %v", got, tHi)
+	if got := lc.StampNow(); got <= tHi {
+		t.Fatalf("RaiseToFloor(base).StampNow() = %v, want > %v", got, tHi)
 	}
 	// Raising with a higher applied entry time moves the shared clock forward.
 	higher := tHi.Add(ids.DurationMicrosOf(2 * time.Hour))
 	if got := c2.RaiseToFloor(opt.Some(higher)); got != lc {
 		t.Fatal("RaiseToFloor replaced LeaderClock instance")
 	}
-	if got := lc.Now(); got <= higher {
-		t.Fatalf("RaiseToFloor(higher).Now() = %v, want > %v", got, higher)
+	if got := lc.StampNow(); got <= higher {
+		t.Fatalf("RaiseToFloor(higher).StampNow() = %v, want > %v", got, higher)
 	}
 
 	// Write failure leaves in-memory floor and clock unchanged.
@@ -176,8 +176,8 @@ func TestClockPersistenceFloorAndRaise(t *testing.T) {
 	if got := floorOf(cErr); got != opt.Some(tHi) {
 		t.Fatalf("floor after failed write = %v, want unchanged Some(%v)", got, tHi)
 	}
-	if got := lcErr.Now(); got >= tooHigh {
-		t.Fatalf("LeaderClock after failed write = %v, want < %v", got, tooHigh)
+	if got := lcErr.StampNow(); got >= tooHigh {
+		t.Fatalf("LeaderClock stamp after failed write = %v, want < %v", got, tooHigh)
 	}
 
 	// Corrupt file size fails Open with ErrDataCorrupted.

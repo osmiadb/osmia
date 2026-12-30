@@ -4,7 +4,9 @@ import (
 	"encoding/binary"
 	"fmt"
 
+	"github.com/osmiadb/osmia/internal/cron"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // The key of the kind schedule_state of a Schedule holds the state of its
@@ -27,9 +29,18 @@ import (
 //     added. Zero bytes when it added none.
 //   - 8 bytes: the sequence number of that tick, 1 or more. 0 when the
 //     automatic firing added none.
+//   - 1 byte: 1 when the firing reset its baseline after the clock stepped
+//     back over a planned time, and 0 when not.
+//   - 8 bytes: the reset baseline, in microseconds since the Unix epoch. 0
+//     when no reset is stored.
+//   - 8 bytes: the catalog anchor replaced by the reset. 0 when no reset is
+//     stored.
+//   - 1 byte: 1 when the reset also replaced an instance resume time, and 0
+//     when not.
+//   - 8 bytes: the replaced instance resume time. 0 when none was replaced.
 //
 // A decoder refuses any other value, so that each state has one encoding.
-const scheduleStateValueSize = 1 + 8 + 8 + 8 + 1 + 1 + 1 + 16 + 8
+const scheduleStateValueSize = 1 + 8 + 8 + 8 + 1 + 1 + 1 + 16 + 8 + 1 + 8 + 8 + 1 + 8
 
 // ScheduleSkipReason is why the automatic firing skipped a scheduled time.
 type ScheduleSkipReason uint8
@@ -82,6 +93,79 @@ type ScheduleState struct {
 	HasLastAutoTick bool
 	LastAutoTickID  [16]byte
 	LastAutoTickSeq ids.StreamSeq
+	// HasResetBase tells whether the firing reset its baseline after the wall
+	// clock stepped back over a planned time. While the catalog anchor and
+	// instance resume time match ReplacedAnchorMicros and (HasReplacedResume,
+	// ReplacedResumeMicros), ResetBaseMicros replaces them and
+	// LastScheduledMicros as the baseline. All reset fields are zero when
+	// HasResetBase is false; ReplacedResumeMicros is zero when
+	// HasReplacedResume is false.
+	HasResetBase         bool
+	ResetBaseMicros      ids.EpochMicros
+	ReplacedAnchorMicros ids.EpochMicros
+	HasReplacedResume    bool
+	ReplacedResumeMicros ids.EpochMicros
+}
+
+// MatchesReset reports whether s holds a reset baseline whose replaced anchor
+// and instance resume time match anchor and resume.
+func (s ScheduleState) MatchesReset(anchor ids.EpochMicros, resume opt.Val[ids.EpochMicros]) bool {
+	if !s.HasResetBase || s.ReplacedAnchorMicros != anchor {
+		return false
+	}
+	r, hasR := resume.Get()
+	return s.HasReplacedResume == hasR && (!hasR || s.ReplacedResumeMicros == r)
+}
+
+// SetReset stores resetBase as the baseline replacing anchor and resume.
+func (s *ScheduleState) SetReset(resetBase, anchor ids.EpochMicros, resume opt.Val[ids.EpochMicros]) {
+	s.HasResetBase = true
+	s.ResetBaseMicros = resetBase
+	s.ReplacedAnchorMicros = anchor
+	if r, ok := resume.Get(); ok {
+		s.HasReplacedResume = true
+		s.ReplacedResumeMicros = r
+	} else {
+		s.HasReplacedResume = false
+		s.ReplacedResumeMicros = 0
+	}
+}
+
+// ClearReset clears any stored baseline reset fields.
+func (s *ScheduleState) ClearReset() {
+	s.HasResetBase = false
+	s.ResetBaseMicros = 0
+	s.ReplacedAnchorMicros = 0
+	s.HasReplacedResume = false
+	s.ReplacedResumeMicros = 0
+}
+
+// StoredScheduleBase returns the effective baseline from anchor, resume, and
+// st before checking whether now stepped back over a planned time.
+func StoredScheduleBase(anchor ids.EpochMicros, resume opt.Val[ids.EpochMicros], st ScheduleState) ids.EpochMicros {
+	if st.MatchesReset(anchor, resume) {
+		return st.ResetBaseMicros
+	}
+	base := anchor
+	if r, ok := resume.Get(); ok {
+		base = max(base, r)
+	}
+	if st.HasLastScheduled {
+		base = max(base, st.LastScheduledMicros)
+	}
+	return base
+}
+
+// ScheduleBase returns the baseline from which a Schedule firing counts its
+// next planned time at date now, and whether now stepped strictly behind a
+// planned time before the stored baseline so that the firing must record the
+// reset in ScheduleState.
+func ScheduleBase(rule cron.Schedule, anchor ids.EpochMicros, resume opt.Val[ids.EpochMicros], st ScheduleState, now ids.EpochMicros) (base ids.EpochMicros, reset bool) {
+	base = StoredScheduleBase(anchor, resume, st)
+	if next, ok := rule.Next(int64(now)); ok && ids.EpochMicros(next) < base {
+		return now, true
+	}
+	return base, false
 }
 
 // EncodeScheduleState returns the value of the key of the kind
@@ -94,7 +178,12 @@ func EncodeScheduleState(s ScheduleState) []byte {
 	v = binary.BigEndian.AppendUint64(v, s.SkippedStillRunningCount)
 	v = append(v, byte(s.LastSkipReason), byte(s.BlockedReason), flagByte(s.HasLastAutoTick))
 	v = append(v, s.LastAutoTickID[:]...)
-	return binary.BigEndian.AppendUint64(v, uint64(s.LastAutoTickSeq))
+	v = binary.BigEndian.AppendUint64(v, uint64(s.LastAutoTickSeq))
+	v = append(v, flagByte(s.HasResetBase))
+	v = binary.BigEndian.AppendUint64(v, uint64(s.ResetBaseMicros))
+	v = binary.BigEndian.AppendUint64(v, uint64(s.ReplacedAnchorMicros))
+	v = append(v, flagByte(s.HasReplacedResume))
+	return binary.BigEndian.AppendUint64(v, uint64(s.ReplacedResumeMicros))
 }
 
 func flagByte(b bool) byte {
@@ -116,6 +205,9 @@ func DecodeScheduleState(value []byte) (ScheduleState, error) {
 		LastSkipReason:           ScheduleSkipReason(value[25]),
 		BlockedReason:            ScheduleBlockedReason(value[26]),
 		LastAutoTickSeq:          ids.StreamSeq(binary.BigEndian.Uint64(value[44:])),
+		ResetBaseMicros:          ids.EpochMicros(binary.BigEndian.Uint64(value[53:])),
+		ReplacedAnchorMicros:     ids.EpochMicros(binary.BigEndian.Uint64(value[61:])),
+		ReplacedResumeMicros:     ids.EpochMicros(binary.BigEndian.Uint64(value[70:])),
 	}
 	copy(s.LastAutoTickID[:], value[28:44])
 	var err error
@@ -123,6 +215,12 @@ func DecodeScheduleState(value []byte) (ScheduleState, error) {
 		return ScheduleState{}, err
 	}
 	if s.HasLastAutoTick, err = decodeFlag(value[27], "the flag of the last tick"); err != nil {
+		return ScheduleState{}, err
+	}
+	if s.HasResetBase, err = decodeFlag(value[52], "the flag of the reset baseline"); err != nil {
+		return ScheduleState{}, err
+	}
+	if s.HasReplacedResume, err = decodeFlag(value[69], "the flag of the replaced resume time"); err != nil {
 		return ScheduleState{}, err
 	}
 	switch {
@@ -140,6 +238,10 @@ func DecodeScheduleState(value []byte) (ScheduleState, error) {
 		return ScheduleState{}, fmt.Errorf("decode the state of a Schedule: the last tick has the sequence number 0, want 1 or more")
 	case !s.HasLastAutoTick && (s.LastAutoTickSeq != 0 || s.LastAutoTickID != [16]byte{}):
 		return ScheduleState{}, fmt.Errorf("decode the state of a Schedule: the last tick has an event ID or a sequence number with no tick added, want zeros")
+	case !s.HasResetBase && (s.ResetBaseMicros != 0 || s.ReplacedAnchorMicros != 0 || s.HasReplacedResume || s.ReplacedResumeMicros != 0):
+		return ScheduleState{}, fmt.Errorf("decode the state of a Schedule: reset fields are set without a reset baseline")
+	case !s.HasReplacedResume && s.ReplacedResumeMicros != 0:
+		return ScheduleState{}, fmt.Errorf("decode the state of a Schedule: the replaced resume time is %d with no replaced resume time, want 0", s.ReplacedResumeMicros)
 	}
 	return s, nil
 }

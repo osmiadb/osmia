@@ -106,7 +106,7 @@ func TestCommitsOnStandingClockHaveStrictlyGrowingStamps(t *testing.T) {
 // backward by 1 second, the next commit still receives a stamp after Now().
 func TestNowMovesLastStampBeforeBackwardClockCommit(t *testing.T) {
 	e := newStreamEnv(0)
-	nowRead := e.a.clock.Now()
+	nowRead := e.a.clock.StampNow()
 	e.clk.add(-time.Second)
 	k := []byte("after-now")
 	ans, err := e.a.Commit(t.Context(), Request{
@@ -212,13 +212,13 @@ func TestSeekAndStartAtTimestampDuringBackfill(t *testing.T) {
 		}
 
 		// Exact boundary T == commit saves SeekFloorTimePast.
-		exactT := e.a.clock.peekNow().Next().EpochMicros()
+		exactT := e.a.clock.peekDate()
 		e.mustCommit(t, commitrequest.ConsumerSeek{Stream: streamID, Consumer: c.ID, To: commitrequest.SeekTime, TimeMicros: exactT})
 		checkSeekFloor("exact T == commit", consumerkey.SeekFloorTimePast)
 
 		// SEEK TO TIMESTAMP (future T = now + 10s): events before T are excluded;
 		// events at or after T are delivered once.
-		futureT := e.a.clock.Now().Add(ids.DurationMicrosOf(10 * time.Second)).EpochMicros()
+		futureT := e.a.clock.Now().Add(ids.DurationMicrosOf(10 * time.Second))
 		e.mustCommit(t, commitrequest.ConsumerSeek{Stream: streamID, Consumer: c.ID, To: commitrequest.SeekTime, TimeMicros: futureT})
 		checkSeekFloor("future T", consumerkey.SeekFloorTime)
 		e.clk.add(5 * time.Second)
@@ -239,7 +239,7 @@ func TestSeekAndStartAtTimestampDuringBackfill(t *testing.T) {
 		tPast := emit(e, "p2")
 		e.clk.add(2 * time.Second)
 		nowAtCreate := e.a.clock.Now()
-		tFuture := nowAtCreate.Add(ids.DurationMicrosOf(10 * time.Second)).EpochMicros()
+		tFuture := nowAtCreate.Add(ids.DurationMicrosOf(10 * time.Second))
 
 		cPast := testOrderedConsumer(203, streamID)
 		cPast.Start = ConsumerStartTime
@@ -361,11 +361,11 @@ func TestEmitAsyncClockBackOneHourKeepsHourAndDedups(t *testing.T) {
 func TestReserveClosedTimeSeparatesEntriesWithinOneMicrosecond(t *testing.T) {
 	clk := &streamClock{now: t0}
 	lc := NewLeaderClock(clk, opt.None[ids.Stamp]())
-	before := lc.Next(opt.None[ids.Stamp]())
+	before, _ := lc.Next(opt.None[ids.Stamp]())
 	closed := lc.ReserveClosedTime()
-	nowAfter := lc.Now()
+	nowAfter := lc.StampNow()
 	closed2 := lc.ReserveClosedTime()
-	after := lc.Next(opt.None[ids.Stamp]())
+	after, _ := lc.Next(opt.None[ids.Stamp]())
 	if before > closed {
 		t.Fatalf("entry before cut (%d) > closed (%d)", before, closed)
 	}
@@ -485,9 +485,9 @@ func TestNextDuringPrepareDoesNotLivelock(t *testing.T) {
 	}
 }
 
-// When promoting stream B advances the decision stamp by +1us past the stamp
-// at which stream A (earlier in sorted order) was checked, decide re-checks
-// and promotes stream A's newly due event before running StreamCancel, so
+// When promoting stream B advances the wall-clock date past the date at
+// which stream A (earlier in sorted order) was checked, decide re-checks and
+// promotes stream A's newly due event before running StreamCancel, so
 // StreamCancel fails with RECEIPT_INVALID.
 func TestPromoteDueRechecksWhenDecideStampAdvances(t *testing.T) {
 	const (
@@ -505,15 +505,15 @@ func TestPromoteDueRechecksWhenDecideStampAdvances(t *testing.T) {
 	}
 	warmB := e.event(streamB, "", "")
 	warmB.Event.EventID = emitID(102)
-	warmBAt := e.a.clock.peekNow().Add(5)
-	warmB.Schedule = commitrequest.Schedule{Kind: commitrequest.ScheduleAt, AtMicros: warmBAt.EpochMicros(), Token: 76}
+	warmBAt := e.a.clock.peekDate().Add(5)
+	warmB.Schedule = commitrequest.Schedule{Kind: commitrequest.ScheduleAt, AtMicros: warmBAt, Token: 76}
 	e.mustCommit(t, warmB)
 	e.clk.set(warmBAt.Time())
 	e.mustCommit(t, commitrequest.StreamPromote{Stream: streamB})
 
-	base := e.a.clock.peekNow().Add(10)
-	dueB := base.EpochMicros()
-	dueA := base.Next().EpochMicros()
+	base := e.a.clock.peekDate().Add(10)
+	dueB := base
+	dueA := base.Add(1)
 
 	evA := e.event(streamA, "", "")
 	evA.Event.EventID = emitID(42)
@@ -525,9 +525,12 @@ func TestPromoteDueRechecksWhenDecideStampAdvances(t *testing.T) {
 	evB.Schedule = commitrequest.Schedule{Kind: commitrequest.ScheduleAt, AtMicros: dueB, Token: 78}
 	emitBAns := e.mustCommit(t, evB)
 
-	// Set wall clock to dueB so stream A (checked first) is not yet due while
-	// stream B promotes at dueB and advances the decision stamp to dueA.
+	// Set wall clock to dueB and advance it by 1us after the first Next read
+	// (when stream B promotes), so stream A (checked earlier at dueB) is
+	// re-checked and promoted at dueA before StreamCancel runs.
 	e.clk.set(base.Time())
+	e.clk.tick = time.Microsecond
+	defer func() { e.clk.tick = 0 }()
 	target, err := commitrequest.NewReceiptTarget(commitrequest.ReceiptObjectStream, dberr.Qualified(testTargetIdent("public"), testTargetIdent("s")))
 	if err != nil {
 		t.Fatal(err)
@@ -543,7 +546,7 @@ func TestPromoteDueRechecksWhenDecideStampAdvances(t *testing.T) {
 		e.event(streamB, "", ""),
 	)
 	if err == nil {
-		t.Fatal("StreamCancel succeeded on an event due at CommitStamp; expected RECEIPT_INVALID after promotion")
+		t.Fatal("StreamCancel succeeded on an event due at EntryDate; expected RECEIPT_INVALID after promotion")
 	}
 	de, ok := errors.AsType[*dberr.Error](err)
 	if !ok || de.Reason() != reasons.ReceiptInvalid {
@@ -552,10 +555,10 @@ func TestPromoteDueRechecksWhenDecideStampAdvances(t *testing.T) {
 	if e.j.last != emitBAns.LSN+2 {
 		t.Fatalf("expected two promotion entries (stream B then stream A): j.last=%d emitBLSN=%d", e.j.last, emitBAns.LSN)
 	}
-	if got := e.j.entry(t, emitBAns.LSN+1).LeaderTime.EpochMicros(); got != dueB {
-		t.Fatalf("stream B promotion stamp = %d, want %d", got, dueB)
+	if got := e.j.entry(t, emitBAns.LSN+1).EntryDate(); got < dueB {
+		t.Fatalf("stream B promotion date = %d, want >= %d", got, dueB)
 	}
-	if got := e.j.entry(t, emitBAns.LSN+2).LeaderTime.EpochMicros(); got <= dueA {
-		t.Fatalf("stream A promotion stamp = %d, want > %d", got, dueA)
+	if got := e.j.entry(t, emitBAns.LSN+2).EntryDate(); got < dueA {
+		t.Fatalf("stream A promotion date = %d, want >= %d", got, dueA)
 	}
 }

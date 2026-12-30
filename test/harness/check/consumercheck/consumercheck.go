@@ -2240,10 +2240,10 @@ func (cc *Checker) checkEntering(env Env, lsn logentry.LSN, g cgroup, ev cevent,
 		return
 	}
 	name, tag := cc.consumerName(ev.consumer), eventTagOf(env.Streams, ev.id)
-	if vis := a.val.event.VisibleAt; vis > now {
+	ce, hasEv := env.Streams.EventByID(ev.id)
+	if vis := a.val.event.VisibleAt; vis > now && !alreadyVisibleBefore(env, opt.Some(lsn), ce, hasEv, vis) {
 		env.Findings.AddViolation("EV-5", "the committed entry at LSN %d makes the event %s %s for the Consumer %s at %d microseconds, before its visible_at at %d", lsn, tag, describeCState(a), name, now, vis)
 	}
-	ce, hasEv := env.Streams.EventByID(ev.id)
 	if b.kind == ckOther {
 		canceledAt, hasCancel := ce.CanceledAt.Get()
 		dlqOf, hasDLQ := ce.DLQOf.Get()
@@ -2276,6 +2276,32 @@ func (cc *Checker) checkEntering(env Env, lsn logentry.LSN, g cgroup, ev cevent,
 			return
 		}
 	}
+}
+
+// alreadyVisibleBefore reports whether ce was already made visible by a
+// committed entry (strictly before beforeLSN when set) whose date was at or
+// after vis: either an unscheduled emission or a promotion from the scheduled
+// index. After a backward wall-clock jump, such an event remains visible even
+// when a later entry or query reads a date before vis.
+func alreadyVisibleBefore(env Env, beforeLSN opt.Val[logentry.LSN], ce checkcore.StreamEventView, hasEv bool, vis ids.EpochMicros) bool {
+	if !hasEv {
+		return false
+	}
+	limit, hasLimit := beforeLSN.Get()
+	entryOK := func(atLSN logentry.LSN) bool {
+		if hasLimit && atLSN >= limit {
+			return false
+		}
+		at, ok := env.History.LeaderTime[atLSN]
+		return ok && !at.IsZero() && vis <= ids.EpochMicros(at.UnixMicro())
+	}
+	if !ce.SchedAt.IsSome() && entryOK(ce.LSN) {
+		return true
+	}
+	if unschedAt, ok := ce.UnschedAt.Get(); ok && entryOK(unschedAt) {
+		return true
+	}
+	return false
 }
 
 // describeCState describes the state st of an event of a Consumer.

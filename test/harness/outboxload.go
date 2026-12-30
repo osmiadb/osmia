@@ -978,8 +978,8 @@ func (d *outboxDrive) sweepsBy(ctx context.Context, moves ...time.Duration) erro
 
 // clockBack moves the clock of the server back by outboxClockBack, sends
 // events while the clock is behind the leader time, and waits until they
-// are stored. It counts check.SceneOutboxClockBack when the commit time of
-// the events is after the time of the clock.
+// are stored. It counts check.SceneOutboxClockBack when _emitted_at follows
+// the clock back before d.high.
 func (d *outboxDrive) clockBack(ctx context.Context) error {
 	d.high = d.now
 	back := d.now.Add(-outboxClockBack)
@@ -995,15 +995,15 @@ func (d *outboxDrive) clockBack(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if o == history.OK && emittedAfter(res, back) {
+	if o == history.OK && emittedInWindow(res, back, d.high) {
 		d.s.scenes[check.SceneOutboxClockBack]++
 	}
 	return d.drained(ctx)
 }
 
-// emittedAfter reports whether the first row of the first result of res
-// holds an _emitted_at after t.
-func emittedAfter(res *history.Response, t time.Time) bool {
+// emittedInWindow reports whether the first row of the first result of res
+// holds an _emitted_at in [from, before).
+func emittedInWindow(res *history.Response, from, before time.Time) bool {
 	if res == nil || len(res.Results) == 0 || len(res.Results[0].Rows) == 0 || len(res.Results[0].Rows[0]) == 0 {
 		return false
 	}
@@ -1012,7 +1012,7 @@ func emittedAfter(res *history.Response, t time.Time) bool {
 		return false
 	}
 	at, err := history.ParseTimestamp(*text)
-	return err == nil && at.After(t)
+	return err == nil && !at.Before(from.Truncate(time.Microsecond)) && at.Before(before)
 }
 
 // killInDelivery holds the sends of the outboxes after the receiver stored

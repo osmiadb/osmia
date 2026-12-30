@@ -322,7 +322,7 @@ func checkWALAndEV12(
 			}
 
 			explicitActions := explicitSettlementActions(in, e, sid, cm.LSN)
-			leaderMicros := e.LeaderTime.EpochMicros()
+			leaderMicros := e.EntryDate()
 			retentionDroppedBudget := map[ids.ObjectID]uint64{}
 			for _, cid := range slices.Sorted(maps.Keys(curDropped)) {
 				cur := curDropped[cid]

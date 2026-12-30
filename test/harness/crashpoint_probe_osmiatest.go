@@ -457,9 +457,8 @@ func probeMultiShardRecovery(
 }
 
 // probeMonotonicityAndCounters verifies Probe 3: under a -5s rewound OS clock,
-// NOW() >= maxLeaderTime, uuidv7() > maxUUIDv7 & monotonic, and fresh
-// AUTO_INCREMENT, row_id, and Stream seq allocations exceed all
-// pre-crash values without collision.
+// uuidv7() > maxUUIDv7 & monotonic, and fresh AUTO_INCREMENT, row_id, and
+// Stream seq allocations exceed all pre-crash values without collision.
 func probeMonotonicityAndCounters(
 	ctx context.Context,
 	n *node.Node,
@@ -472,7 +471,7 @@ func probeMonotonicityAndCounters(
 ) []history.Violation {
 	var vs []history.Violation
 
-	// 1. NOW() and uuidv7() under rewound clock.
+	// 1. uuidv7() under rewound clock.
 	res, err := executeTx(lead, ctx, tenant.Key{}, []queryprocessor.Step{
 		{SQL: "SELECT NOW(), uuidv7(), uuidv7()"},
 	}, nil, nil)
@@ -483,16 +482,8 @@ func probeMonotonicityAndCounters(
 		return append(vs, history.Violation{Check: history.CheckNameHistory, Invariant: "TX-7", Message: "probe SELECT NOW(), uuidv7(), uuidv7() returned unexpected row shape"})
 	}
 	row := res[0].Rows[0]
-	gotNowMicros := row[0].AsTimestamp().Micros()
 	u1 := row[1].AsUUID()
 	u2 := row[2].AsUUID()
-	if !maxLT.IsZero() && gotNowMicros < maxLT.UnixMicro() {
-		vs = append(vs, history.Violation{
-			Check:     history.CheckNameHistory,
-			Invariant: "TX-7",
-			Message:   fmt.Sprintf("post-restart NOW() went backwards under rewound clock: got %d us, want >= %d us", gotNowMicros, maxLT.UnixMicro()),
-		})
-	}
 	if !maxLT.IsZero() {
 		u1Millis := uuidV7Millis(u1)
 		wantMillis := uint64(maxLT.UnixMilli())

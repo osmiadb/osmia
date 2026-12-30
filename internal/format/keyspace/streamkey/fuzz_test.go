@@ -334,8 +334,8 @@ func FuzzDecodeScheduleState(f *testing.F) {
 		f.Add(streamkey.EncodeScheduleState(s))
 	}
 	f.Add([]byte{})
-	f.Add(make([]byte, 51))
-	f.Add(make([]byte, 53))
+	f.Add(make([]byte, 77))
+	f.Add(make([]byte, 79))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		var s streamkey.ScheduleState
 		var err error

@@ -1089,8 +1089,9 @@ type OutboxHeader struct {
 }
 
 // OutboxPayload is the value of an outbox_payload key: one event that a
-// sender holds for delivery. EmittedAtMicros is the commit time of its
-// emit, in microseconds since the Unix epoch, and CatalogVersion the
+// sender holds for delivery. EmittedAtMicros is the stamp of its emit in
+// microseconds since the Unix epoch, EmittedDate is the wall-clock date for
+// _emitted_at when it differs from EmittedAtMicros, and CatalogVersion is the
 // catalog version with which its transaction encoded Columns, the typed
 // columns in the encoding of the value of a row of a table. OriginShardID
 // is the ID of the shard that committed it. Headers are in increasing order
@@ -1099,12 +1100,22 @@ type OutboxHeader struct {
 type OutboxPayload struct {
 	EventID         [16]byte
 	EmittedAtMicros ids.Stamp
+	EmittedDate     opt.Val[ids.EpochMicros]
 	CatalogVersion  ids.CatalogVersion
 	OriginShardID   ids.ShardID
 	OrderingKey     opt.Val[string]
 	Headers         []OutboxHeader
 	Columns         []byte
 	CausedBy        [][16]byte
+}
+
+// Date returns the wall-clock date of p for _emitted_at: EmittedDate when set,
+// and otherwise EmittedAtMicros.EpochMicros().
+func (p OutboxPayload) Date() ids.EpochMicros {
+	if d, ok := p.EmittedDate.Get(); ok {
+		return d
+	}
+	return p.EmittedAtMicros.EpochMicros()
 }
 
 // EncodeOutboxPayload returns the value of an outbox_payload key. It fails
@@ -1123,6 +1134,9 @@ func EncodeOutboxPayload(p OutboxPayload) ([]byte, error) {
 	}
 	if key, ok := p.OrderingKey.Get(); ok {
 		msg.OrderingKey = &key
+	}
+	if date, ok := p.EmittedDate.Get(); ok && date != p.EmittedAtMicros.EpochMicros() {
+		msg.EmittedDateMicros = new(int64(date))
 	}
 	for i, h := range p.Headers {
 		if i > 0 && p.Headers[i-1].Name >= h.Name {
@@ -1161,6 +1175,11 @@ func DecodeOutboxPayload(value []byte) (OutboxPayload, error) {
 	}
 	if msg.OrderingKey != nil {
 		p.OrderingKey = opt.Some(msg.GetOrderingKey())
+	}
+	if msg.EmittedDateMicros != nil {
+		if date := ids.EpochMicros(*msg.EmittedDateMicros); date != p.EmittedAtMicros.EpochMicros() {
+			p.EmittedDate = opt.Some(date)
+		}
 	}
 	if cols := msg.GetPayload(); len(cols) > 0 {
 		p.Columns = cols

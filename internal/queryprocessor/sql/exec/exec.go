@@ -82,7 +82,6 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
-	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
@@ -751,9 +750,6 @@ func (queryOnly) UseDeadLettersColumns(catalog.DeadLetters, string, string, dber
 // transactionTime returns the transaction time of tx, to the microsecond
 // of a TIMESTAMP.
 func transactionTime(tx ReadContext) time.Time {
-	if defectOn(defectNowGoesBack) {
-		return clock.Real{}.Now().Truncate(time.Microsecond)
-	}
 	return tx.Time().Truncate(time.Microsecond)
 }
 

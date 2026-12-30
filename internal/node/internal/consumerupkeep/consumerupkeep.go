@@ -687,13 +687,13 @@ func (r *Runner) RunSchedules(ctx context.Context, sh streamupkeep.Shard, v *sta
 		if err != nil {
 			return false, err
 		}
-		next, ok := c.Firing.Next(st, set.ScheduleResumeMicros())
+		next, reset, ok := c.Firing.NextAt(st, set.ScheduleResumeMicros(), now)
 		switch {
 		case !ok:
-		case next > now && !defectOn(defectScheduleFiresBeforeScheduledAt):
+		case next > now && !reset && !defectOn(defectScheduleFiresBeforeScheduledAt):
 			p.Pend(next)
 		default:
-			if r.isDiskFull() && st.BlockedReason == streamkey.BlockedDiskFull && !defectOn(defectScheduleSkipsWhenDiskFull) {
+			if r.isDiskFull() && !reset && st.BlockedReason == streamkey.BlockedDiskFull && !defectOn(defectScheduleSkipsWhenDiskFull) {
 				continue
 			}
 			if w := (streamupkeep.Work{Kind: streamupkeep.ScheduleFireWork, ID: id}); !p.Finished(w) {
@@ -836,7 +836,7 @@ func ScheduleOverdue(d *catalog.Schedule, name dberr.Ident, v *statemachine.View
 	if c.Firing.Paused {
 		return 0, nil
 	}
-	next, ok := c.Firing.Next(st, control.ScheduleResumeMicros)
+	next, ok := c.Firing.Next(st, control.ScheduleResumeMicros, ids.EpochMicrosOf(now))
 	if !ok {
 		return 0, nil
 	}

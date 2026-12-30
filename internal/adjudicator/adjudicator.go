@@ -652,11 +652,10 @@ func Start(c Config) *Adjudicator {
 
 // Stamp returns the current stamp without taking one for an entry, moving last
 // up to W.
-func (a *Adjudicator) Stamp() ids.Stamp { return a.clock.Now() }
+func (a *Adjudicator) Stamp() ids.Stamp { return a.clock.StampNow() }
 
-// LeaderTime returns the current leader time as a time.Time. It does not go
-// back: the leader time of an entry that the Adjudicator appends later is
-// strictly after it.
+// LeaderTime returns the current date W in whole microseconds, moving last
+// stamp up to W without taking a stamp.
 func (a *Adjudicator) LeaderTime() time.Time { return a.clock.Now().Time() }
 
 // NewV7 returns a UUID of version 7 on the leader time. It is greater than
@@ -1013,20 +1012,20 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		return commitrequest.Answer{}, false, err
 	}
 	// Read DeletableUpTo before sampling leader time and clamp so age-based
-	// deletions never pass entry.LeaderTime even if the wall clock steps ahead.
+	// deletions never pass the entry date even if the wall clock steps ahead.
 	deletable := a.deletableUpTo()
 	mono := a.clock.MonoNow()
 	if pre.streams != nil {
 		pre.streams.catalog = a.catalog
 	}
-	var heldNow ids.Stamp
+	var heldDate ids.EpochMicros
 	if slices.ContainsFunc(req.StreamOps, func(op commitrequest.StreamOp) bool {
 		_, ok := op.(commitrequest.OutboxDeliver)
 		return ok
 	}) {
-		heldNow = a.clock.peekNow()
+		heldDate = a.clock.peekDate()
 	}
-	if outcomes, held, retry, err := a.streams.heldDelivery(req.StreamOps, pre.streams, heldNow, mono); err != nil || retry {
+	if outcomes, held, retry, err := a.streams.heldDelivery(req.StreamOps, pre.streams, heldDate, mono); err != nil || retry {
 		return commitrequest.Answer{}, retry, err
 	} else if held {
 		return commitrequest.Answer{Kind: commitrequest.Committed, OutboxDeliver: outcomes, CommitPos: opt.None[commitrequest.CommitPos]()}, false, nil
@@ -1037,14 +1036,15 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	}
 	var (
 		stamp        ids.Stamp
+		date         ids.EpochMicros
 		hasStamp     bool
-		promotedUpTo opt.Val[ids.Stamp]
+		promotedUpTo opt.Val[ids.EpochMicros]
 	)
 	if pre.streams != nil && len(pre.streams.streams) > 0 {
-		stamp = a.clock.Next(req.MinCommitTime)
+		stamp, date = a.clock.Next(req.MinCommitTime)
 		hasStamp = true
-		deletable = min(deletable, stamp.EpochMicros())
-		stamp, promotedUpTo, retry, err = a.promoteDue(ctx, pre, stamp, mono, deletable, !alone, policy)
+		deletable = min(deletable, date)
+		stamp, date, promotedUpTo, retry, err = a.promoteDue(ctx, pre, stamp, date, mono, deletable, !alone, policy)
 		if err != nil || retry {
 			return commitrequest.Answer{}, retry, err
 		}
@@ -1063,9 +1063,9 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		return commitrequest.Answer{Kind: commitrequest.BuildAgain, Catalog: a.CatalogLSN()}, false, nil
 	}
 	if !hasStamp {
-		stamp = a.clock.Next(req.MinCommitTime)
+		stamp, date = a.clock.Next(req.MinCommitTime)
 	}
-	stamp, retry, err = a.detachDropped(ctx, req, pre, stamp, mono, !alone, policy)
+	stamp, date, retry, err = a.detachDropped(ctx, req, pre, stamp, date, mono, !alone, policy)
 	if err != nil || retry {
 		return commitrequest.Answer{}, retry, err
 	}
@@ -1077,8 +1077,8 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if err := a.shared.check(sharedDelta); err != nil {
 		return commitrequest.Answer{}, false, err
 	}
-	if ceiling, hasCeiling := promotedUpTo.Get(); hasCeiling && stamp > ceiling {
-		due, ok, err := a.streams.hasDueScheduled(pre.streams, stamp, mono)
+	if ceiling, hasCeiling := promotedUpTo.Get(); hasCeiling && date > ceiling {
+		due, ok, err := a.streams.hasDueScheduled(pre.streams, stamp, date, mono)
 		if err != nil {
 			return commitrequest.Answer{}, false, err
 		}
@@ -1086,9 +1086,9 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 			return commitrequest.Answer{}, true, nil
 		}
 	}
-	now := stamp.Time()
-	deletable = min(deletable, stamp.EpochMicros())
-	run, err := a.streams.prepare(req.StreamOps, pre.streams, stamp, mono, deletable, fenceStep{tenant: req.Tenant, out: fence}, outboxStep{next: a.appender.appended + 1, sender: req.Tenant})
+	now := date.Time()
+	deletable = min(deletable, date)
+	run, err := a.streams.prepare(req.StreamOps, pre.streams, stamp, date, mono, deletable, fenceStep{tenant: req.Tenant, out: fence}, outboxStep{next: a.appender.appended + 1, sender: req.Tenant})
 	if errors.Is(err, errConsumerDropping) {
 		return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: commitrequest.Conflict, LSN: a.appender.appended, Read: -1}, false, nil
 	}
@@ -1145,7 +1145,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		}
 		mutations = append(mutations, more...)
 	}
-	ticket, err := a.appender.appendEntry(ctx, stamp, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, req.TTLOrigin, policy, mutations)
+	ticket, err := a.appender.appendEntry(ctx, stamp, date, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, req.TTLOrigin, policy, mutations)
 	if err != nil {
 		return commitrequest.Answer{}, false, err
 	}

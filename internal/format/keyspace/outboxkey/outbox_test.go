@@ -538,3 +538,38 @@ func TestTheSizesOfTheValuesOfEmitAsyncIntoAreTheLengthsOfTheirEncodings(t *test
 		}
 	}
 }
+
+func TestOutboxPayloadEmittedDateRoundTrip(t *testing.T) {
+	base := outboxkey.OutboxPayload{
+		OriginShardID:   "shard_1",
+		EventID:         [16]byte{1, 2, 3},
+		EmittedAtMicros: ids.Stamp(10_000_000),
+	}
+	noDate, err := outboxkey.EncodeOutboxPayload(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	same := base
+	same.EmittedDate = opt.Some(ids.EpochMicros(10_000_000))
+	sameBytes, err := outboxkey.EncodeOutboxPayload(same)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(noDate, sameBytes) {
+		t.Fatalf("encoding with EmittedDate == stamp added bytes: %x vs %x", noDate, sameBytes)
+	}
+	gotSame, err := outboxkey.DecodeOutboxPayload(sameBytes)
+	if err != nil || gotSame.EmittedDate.IsSome() || gotSame.Date() != ids.EpochMicros(10_000_000) {
+		t.Fatalf("DecodeOutboxPayload(same) = (%+v, %v), want no EmittedDate and Date()=10_000_000", gotSame, err)
+	}
+	diff := base
+	diff.EmittedDate = opt.Some(ids.EpochMicros(7_000_000))
+	diffBytes, err := outboxkey.EncodeOutboxPayload(diff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotDiff, err := outboxkey.DecodeOutboxPayload(diffBytes)
+	if err != nil || gotDiff.EmittedDate != diff.EmittedDate || gotDiff.Date() != ids.EpochMicros(7_000_000) {
+		t.Fatalf("DecodeOutboxPayload(diff) = (%+v, %v), want EmittedDate=Some(7_000_000)", gotDiff, err)
+	}
+}

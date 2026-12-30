@@ -155,13 +155,16 @@ func checkOneTransaction(h *checkcore.HistoryIndex, f *checkcore.Findings, v IDV
 	if len(v.Ts) > 0 && v.Ts[0].Timestamp != nil {
 		now, err := history.ParseTimestamp(*v.Ts[0].Timestamp)
 		commit := h.LeaderTime[v.LSN]
+		if stamp, ok := h.LeaderStamp[v.LSN]; ok {
+			commit = stamp.Time()
+		}
 		if err == nil && now.After(commit.Truncate(time.Microsecond).Add(time.Microsecond-1)) {
-			f.AddViolation("TX-7", "the transaction of operation %d wrote the value %s of NOW(), which is after its commit time %s at LSN %d", op, *v.Ts[0].Timestamp, commit.Format(time.RFC3339Nano), v.LSN)
+			f.AddViolation("TX-7", "the transaction of operation %d wrote the value %s of NOW(), which is after its commit stamp %s at LSN %d", op, *v.Ts[0].Timestamp, commit.Format(time.RFC3339Nano), v.LSN)
 		}
 	}
 }
 
-func checkGenerationOrder(h *checkcore.HistoryIndex, f *checkcore.Findings, a, b IDValues, addID func(format string, args ...any)) {
+func checkGenerationOrder(h *checkcore.HistoryIndex, _ *checkcore.Findings, a, b IDValues, addID func(format string, args ...any)) {
 	before := a.Ended >= 0 && a.Ended < b.Invoked && a.Life == b.Life || a.LSN != 0 && a.Life < b.Life
 	if !before {
 		return
@@ -174,20 +177,6 @@ func checkGenerationOrder(h *checkcore.HistoryIndex, f *checkcore.Findings, a, b
 		if order, err := sqlmodel.CompareValues(hi, lo); err == nil && order >= 0 {
 			addID("%s, and got the value %s of uuidv7(), which is not greater than the value %s that operation %d got: the values of uuidv7() grow in the order of their generation", how, *lo.UUID, *hi.UUID, h.Ops[a.Op].ID)
 		}
-	}
-	hi, lo := maxValue(a.Ts), minValue(b.Ts)
-	if hi.Timestamp == nil || lo.Timestamp == nil {
-		return
-	}
-	if order, err := sqlmodel.CompareValues(hi, lo); err == nil && order > 0 {
-		f.AddViolation("TX-7", "%s, and got the value %s of NOW(), which is before the value %s of NOW() of operation %d: the time of the leader does not go back", how, *lo.Timestamp, *hi.Timestamp, h.Ops[a.Op].ID)
-	}
-	if a.LSN == 0 {
-		return
-	}
-	commit := h.LeaderTime[a.LSN]
-	if now, err := history.ParseTimestamp(*lo.Timestamp); err == nil && now.Before(commit.Truncate(time.Microsecond)) {
-		f.AddViolation("TX-7", "%s, and got the value %s of NOW(), which is before the commit time %s of operation %d: the time of the leader does not go back", how, *lo.Timestamp, commit.Format(time.RFC3339Nano), h.Ops[a.Op].ID)
 	}
 }
 

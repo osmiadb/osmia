@@ -181,7 +181,7 @@ func startNode(t *testing.T, disk vfs.FS, base clock.Clock, gen int) *node {
 // returns the leader time of the entry.
 func (n *node) appendEntry(t *testing.T, i int) ids.Stamp {
 	t.Helper()
-	at := n.leader.Next(opt.None[ids.Stamp]())
+	at, _ := n.leader.Next(opt.None[ids.Stamp]())
 	data, err := logentry.EncodeEntry(logentry.Entry{
 		LeaderTime: at,
 		Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte("k"), Value: fmt.Appendf(nil, "op %d", i)}},

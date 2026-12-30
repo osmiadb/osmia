@@ -69,8 +69,11 @@ func TestLeaderClockDoesNotGoBackWhenTheClockGoesBack(t *testing.T) {
 	}
 	for _, s := range steps {
 		base.set(s.clock)
-		if got := l.Now(); got != s.want {
-			t.Fatalf("%s: the clock is at %s, and Now returned %d, want %d", s.name, s.clock, got, s.want)
+		if got := l.StampNow(); got != s.want {
+			t.Fatalf("%s: the clock is at %s, and StampNow returned %d, want %d", s.name, s.clock, got, s.want)
+		}
+		if got := l.Now(); got != ids.EpochMicrosOf(s.clock) {
+			t.Fatalf("%s: the clock is at %s, and Now returned %d, want %d", s.name, s.clock, got, ids.EpochMicrosOf(s.clock))
 		}
 	}
 }
@@ -81,13 +84,16 @@ func TestLeaderClockStartsAtTheFloor(t *testing.T) {
 	floor := ids.StampOf(t0.Add(time.Hour))
 	base := &setClock{now: t0}
 	l := adjudicator.NewLeaderClock(base, opt.Some(floor))
-	if got := l.Now(); got != floor {
-		t.Fatalf("the clock is at %s before the floor %d, and Now returned %d, want the floor", t0, floor, got)
+	if got := l.StampNow(); got != floor {
+		t.Fatalf("the clock is at %s before the floor %d, and StampNow returned %d, want the floor", t0, floor, got)
+	}
+	if got := l.Now(); got != ids.EpochMicrosOf(t0) {
+		t.Fatalf("the clock is at %s before the floor %d, and Now returned %d, want %d", t0, floor, got, ids.EpochMicrosOf(t0))
 	}
 	later := t0.Add(time.Hour + time.Second)
 	base.set(later)
-	if got := l.Now(); got != ids.StampOf(later) {
-		t.Fatalf("the clock is at %s after the floor %d, and Now returned %d, want the time of the clock", later, floor, got)
+	if got := l.StampNow(); got != ids.StampOf(later) {
+		t.Fatalf("the clock is at %s after the floor %d, and StampNow returned %d, want the time of the clock", later, floor, got)
 	}
 }
 
@@ -96,12 +102,12 @@ func TestLeaderClockStartsAtTheFloor(t *testing.T) {
 func TestLeaderClockGivesWallClockTimes(t *testing.T) {
 	floor := ids.StampOf(clock.Real{}.Now())
 	l := adjudicator.NewLeaderClock(clock.Real{}, opt.Some(floor))
-	got := l.Now()
+	got := l.StampNow()
 	if s := got.Time().String(); strings.Contains(s, " m=") {
-		t.Fatalf("Now().Time() returned %s, which has a monotonic clock reading", s)
+		t.Fatalf("StampNow().Time() returned %s, which has a monotonic clock reading", s)
 	}
 	if got < floor {
-		t.Fatalf("Now returned %d, which is before the floor %d", got, floor)
+		t.Fatalf("StampNow returned %d, which is before the floor %d", got, floor)
 	}
 }
 
@@ -120,7 +126,8 @@ func TestLeaderClockTimesFollowTheOrderOfTheCalls(t *testing.T) {
 	calls := testworkers.Start(callers, func(int) error {
 		for range each {
 			mu.Lock()
-			stamps = append(stamps, l.Next(opt.None[ids.Stamp]()))
+			s, _ := l.Next(opt.None[ids.Stamp]())
+			stamps = append(stamps, s)
 			mu.Unlock()
 		}
 		return nil
@@ -180,24 +187,27 @@ func TestNextComputesMaxOfLastPlusOneWAndCausePlusOne(t *testing.T) {
 	base := &setClock{now: t0}
 	l := adjudicator.NewLeaderClock(base, opt.None[ids.Stamp]())
 	s0 := ids.StampOf(t0)
-	if got := l.Next(opt.None[ids.Stamp]()); got != s0 {
-		t.Fatalf("first Next(None) = %d, want %d", got, s0)
+	if got, date := l.Next(opt.None[ids.Stamp]()); got != s0 || date != ids.EpochMicrosOf(t0) {
+		t.Fatalf("first Next(None) = (%d, %d), want (%d, %d)", got, date, s0, ids.EpochMicrosOf(t0))
 	}
-	// Standing W: Next must advance by 1us.
-	if got := l.Next(opt.None[ids.Stamp]()); got != s0.Next() {
-		t.Fatalf("second Next(None) with standing W = %d, want %d", got, s0.Next())
+	// Standing W: Next must advance by 1us while date stays W.
+	if got, date := l.Next(opt.None[ids.Stamp]()); got != s0.Next() || date != ids.EpochMicrosOf(t0) {
+		t.Fatalf("second Next(None) with standing W = (%d, %d), want (%d, %d)", got, date, s0.Next(), ids.EpochMicrosOf(t0))
 	}
 	// Past cause: ignored.
-	if got := l.Next(opt.Some(s0.Sub(1_000_000))); got != s0+2 {
-		t.Fatalf("Next(past cause) = %d, want %d", got, s0+2)
+	if got, date := l.Next(opt.Some(s0.Sub(1_000_000))); got != s0+2 || date != ids.EpochMicrosOf(t0) {
+		t.Fatalf("Next(past cause) = (%d, %d), want (%d, %d)", got, date, s0+2, ids.EpochMicrosOf(t0))
 	}
-	// Future cause: returns cause + 1us.
+	// Future cause: returns cause + 1us for stamp and W for date.
 	cause := ids.StampOf(t0.Add(time.Hour + time.Microsecond))
-	if got := l.Next(opt.Some(cause)); got != cause.Next() {
-		t.Fatalf("Next(future cause) = %d, want %d", got, cause.Next())
+	if got, date := l.Next(opt.Some(cause)); got != cause.Next() || date != ids.EpochMicrosOf(t0) {
+		t.Fatalf("Next(future cause) = (%d, %d), want (%d, %d)", got, date, cause.Next(), ids.EpochMicrosOf(t0))
 	}
-	if got := l.Now(); got != cause.Next() {
-		t.Fatalf("Now after Next(cause) = %d, want %d while clock is behind", got, cause.Next())
+	if got := l.StampNow(); got != cause.Next() {
+		t.Fatalf("StampNow after Next(cause) = %d, want %d while clock is behind", got, cause.Next())
+	}
+	if got := l.Now(); got != ids.EpochMicrosOf(t0) {
+		t.Fatalf("Now after Next(cause) = %d, want %d while clock is behind", got, ids.EpochMicrosOf(t0))
 	}
 	if u := l.NewV7(); binary.BigEndian.Uint64(u[:8])>>16 < uint64(cause.Next().Time().UnixMilli()) {
 		t.Fatalf("the UUID %x after Next(cause) is before the millisecond of %d", u, cause.Next())
@@ -205,12 +215,12 @@ func TestNextComputesMaxOfLastPlusOneWAndCausePlusOne(t *testing.T) {
 	// Now moves last up to W without taking a stamp; Next advances past Now.
 	jumped := t0.Add(2 * time.Hour)
 	base.set(jumped)
-	if got := l.Now(); got != ids.StampOf(jumped) {
-		t.Fatalf("Now after jump = %d, want %d", got, ids.StampOf(jumped))
+	if got := l.Now(); got != ids.EpochMicrosOf(jumped) {
+		t.Fatalf("Now after jump = %d, want %d", got, ids.EpochMicrosOf(jumped))
 	}
 	base.set(jumped.Add(-time.Second))
-	if got := l.Next(opt.None[ids.Stamp]()); got != ids.StampOf(jumped).Next() {
-		t.Fatalf("Next after Now and -1s W = %d, want %d", got, ids.StampOf(jumped).Next())
+	if got, date := l.Next(opt.None[ids.Stamp]()); got != ids.StampOf(jumped).Next() || date != ids.EpochMicrosOf(jumped.Add(-time.Second)) {
+		t.Fatalf("Next after Now and -1s W = (%d, %d), want (%d, %d)", got, date, ids.StampOf(jumped).Next(), ids.EpochMicrosOf(jumped.Add(-time.Second)))
 	}
 }
 

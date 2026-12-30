@@ -169,7 +169,7 @@ func CloneRemote(ctx context.Context, opts CloneRemoteOptions) (res CloneResult,
 		return CloneResult{}, fmt.Errorf("clone remote: %w", err)
 	}
 	seedLSNs, err := ApplyPreStartFixup(opts.FS, stagingDir, finalShards, newHistory, FixupClone{
-		PausedAt: ids.EpochMicrosOf(recv.cutTime.UTC()),
+		PausedAt: ids.EpochMicrosOf(clk.Now()),
 	}, clk)
 	if err != nil {
 		return CloneResult{}, err

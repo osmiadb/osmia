@@ -224,16 +224,6 @@ func TestRunFaultsReportsALeaderTimeThatGoesBack(t *testing.T) {
 	checkDefect(t, "leader_time_goes_back", ofInvariant("TX-7"), clockBack)
 }
 
-// TestRunFaultsReportsANowThatGoesBack runs a server whose clock goes back
-// an hour between two lives, with a defect of NOW(): NOW() takes the time
-// of the clock of the operating system, as the server reads it, and not
-// the transaction time. The leader time does not go back, so the second
-// life runs, and its Query of NOW() gets a time before the NOW() and the
-// commit of the batch of the first life. The history check reports TX-7.
-func TestRunFaultsReportsANowThatGoesBack(t *testing.T) {
-	checkDefect(t, "now_goes_back", ofViolation("TX-7", "NOW()"), clockBack)
-}
-
 // TestRunFaultsReportsAUUIDv7ThatGoesBack runs a server whose clock goes
 // back an hour between two lives, with a defect of uuidv7(): a UUID takes
 // the millisecond of the clock under the leader, with a random counter. The

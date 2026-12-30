@@ -69,6 +69,10 @@ func TestEncodeEntryAndDecodeEntryKeepTheEntry(t *testing.T) {
 			RefLSN:     opt.Some(logentry.LSN(77)),
 			TTLOrigin:  true,
 		}},
+		{"with date different from stamp", logentry.Entry{
+			LeaderTime: t0,
+			Date:       opt.Some(t0.EpochMicros().Sub(ids.DurationMicrosOf(3 * time.Second))),
+		}},
 		{"with max catalog version and shard map epoch", logentry.Entry{
 			LeaderTime:     t0,
 			CatalogVersion: ^logentry.LSN(0),
@@ -89,7 +93,7 @@ func TestEncodeEntryAndDecodeEntryKeepTheEntry(t *testing.T) {
 				t.Fatalf("DecodeEntry: %v", err)
 			}
 			e.LSN = 42
-			if got.LeaderTime != e.LeaderTime || got.LSN != e.LSN || got.CatalogVersion != e.CatalogVersion || got.ShardMapEpoch != e.ShardMapEpoch || got.RefLSN != e.RefLSN || got.TTLOrigin != e.TTLOrigin || !reflect.DeepEqual(got.Mutations, e.Mutations) {
+			if got.LeaderTime != e.LeaderTime || got.Date != e.Date || got.LSN != e.LSN || got.CatalogVersion != e.CatalogVersion || got.ShardMapEpoch != e.ShardMapEpoch || got.RefLSN != e.RefLSN || got.TTLOrigin != e.TTLOrigin || !reflect.DeepEqual(got.Mutations, e.Mutations) {
 				t.Errorf("DecodeEntry(EncodeEntry(e)) = %+v, want %+v", got, e)
 			}
 		})

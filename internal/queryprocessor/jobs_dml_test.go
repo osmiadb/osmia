@@ -391,7 +391,7 @@ func TestDMLJobChunkFrozenNowProgressCursorAndTerminalCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartJob: %v", err)
 	}
-	frozenAt := lastEntry(t, e).LeaderTime.Time()
+	frozenAt := lastEntry(t, e).EntryDate().Time()
 	jobID := parseJobIDTest(t, res.JobID)
 	activeKey, _ := keyspace.ActiveDmlJobKey(keyspace.NoTenant(), jobID)
 	payloadKey, _ := keyspace.JobPayloadKey(keyspace.NoTenant(), jobID)

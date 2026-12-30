@@ -386,7 +386,7 @@ func deliverOf(t *testing.T, s *outboxEnv, g outboxkey.OutboxGroup, n int, lim c
 		}
 		id, has := g.Dst.ID()
 		d.Events = append(d.Events, commitrequest.OutboxDeliverEvent{Pos: h.pos, OriginShardID: p.OriginShardID, EmittedAtStamp: p.EmittedAtMicros, Event: logentry.StreamEvent{
-			EventID: p.EventID, EmittedAt: p.EmittedAtMicros.EpochMicros(), HasTenant: has, TenantTypeID: g.Dst.TypeID(), Tenant: id, Payload: logentry.NewEventBytes(p.Columns),
+			EventID: p.EventID, EmittedAt: p.Date(), HasTenant: has, TenantTypeID: g.Dst.TypeID(), Tenant: id, Payload: logentry.NewEventBytes(p.Columns),
 		}})
 	}
 	return d
@@ -425,6 +425,7 @@ func TestOutboxTimesFollowEachOtherUnderFrozenClocks(t *testing.T) {
 	snd, rcv := newOutboxEnv("shard_1", 0), newOutboxEnv("shard_2", 0)
 	ans := snd.must(t, acme, time.Time{}, snd.emitTo(shopT, outboxTarget, 100), snd.emitTo(shopT, outboxTarget, 10))
 	t1 := ans.CommitTime
+	t1Stamp := ans.CommitStamp
 	if len(ans.Emits) != 2 || !ans.Emits[0].EmittedAt.Equal(t1) {
 		t.Fatalf("the emits got %+v, want two events emitted at the commit time %s", ans.Emits, t1)
 	}
@@ -434,10 +435,11 @@ func TestOutboxTimesFollowEachOtherUnderFrozenClocks(t *testing.T) {
 		t.Fatalf("the outbox holds %+v, want the two events at the LSN %d of the emit, with the sizes 100 and 64", held, ans.LSN)
 	}
 	d := deliverOf(t, snd, g, 10, commitrequest.StreamLimits{})
-	got := rcv.must(t, global, t1.Add(time.Microsecond), d)
+	got := rcv.must(t, global, t1Stamp.Time().Add(time.Microsecond), d)
 	t3 := got.CommitTime
-	if !t3.After(t1) || len(got.OutboxDeliver) != 2 || got.OutboxDeliver[0].Kind != commitrequest.OutboxStored || got.OutboxDeliver[1].Kind != commitrequest.OutboxStored {
-		t.Fatalf("the delivery at %s decided %+v, want both stored after T1 %s", t3, got.OutboxDeliver, t1)
+	t3Stamp := got.CommitStamp
+	if t3Stamp <= t1Stamp || !t3.Equal(t1) || len(got.OutboxDeliver) != 2 || got.OutboxDeliver[0].Kind != commitrequest.OutboxStored || got.OutboxDeliver[1].Kind != commitrequest.OutboxStored {
+		t.Fatalf("the delivery at (%s, stamp %d) decided %+v, want both stored at date %s with stamp > %d", t3, t3Stamp, got.OutboxDeliver, t1, t1Stamp)
 	}
 	for _, m := range rcv.entryOf(t, got.LSN) {
 		if a, ok := m.(logentry.StreamAppend); ok {
@@ -452,10 +454,11 @@ func TestOutboxTimesFollowEachOtherUnderFrozenClocks(t *testing.T) {
 			}
 		}
 	}
-	ack := snd.must(t, acme, t3.Add(time.Microsecond), ackOf(d, got))
+	ack := snd.must(t, acme, t3Stamp.Time().Add(time.Microsecond), ackOf(d, got))
 	t4 := ack.CommitTime
-	if !t4.After(t3) {
-		t.Fatalf("the ack committed at %s, want after T3 %s", t4, t3)
+	t4Stamp := ack.CommitStamp
+	if t4Stamp <= t3Stamp || !t4.Equal(t3) {
+		t.Fatalf("the ack committed at (%s, stamp %d), want date %s with stamp > %d", t4, t4Stamp, t3, t3Stamp)
 	}
 	for _, m := range snd.entryOf(t, ack.LSN) {
 		if _, ok := m.(logentry.TableDeleteRange); ok {
@@ -469,11 +472,11 @@ func TestOutboxTimesFollowEachOtherUnderFrozenClocks(t *testing.T) {
 	if len(idList) != 2 || idList[0] != d.Events[0].Event.EventID {
 		t.Fatalf("the sender keeps %x to retire, want the two stored events", idList)
 	}
-	ret := rcv.must(t, global, t4, commitrequest.OutboxRetireDedup{Dst: shopT, EventIDs: idList})
-	if t5 := ret.CommitTime; t5.Before(t4) {
-		t.Fatalf("the retirement committed at %s, before T4 %s", t5, t4)
+	ret := rcv.must(t, global, t4Stamp.Time(), commitrequest.OutboxRetireDedup{Dst: shopT, EventIDs: idList})
+	if t5Stamp := ret.CommitStamp; t5Stamp < t4Stamp {
+		t.Fatalf("the retirement committed at stamp %d, before T4 stamp %d", t5Stamp, t4Stamp)
 	}
-	hour, _ := outboxkey.OutboxHour(ids.Stamp(ret.CommitTime.UnixMicro()))
+	hour, _ := outboxkey.OutboxHour(ret.CommitStamp)
 	for _, id := range idList {
 		inbox, _ := outboxkey.InboxDedupEventKey(shopT, id)
 		retired, _ := outboxkey.RetiredDedupKey(hour, shopT, id)
@@ -481,8 +484,8 @@ func TestOutboxTimesFollowEachOtherUnderFrozenClocks(t *testing.T) {
 		if _, ok := kv[string(inbox)]; ok {
 			t.Fatalf("the receiver keeps the record of %x after its retirement", id)
 		}
-		if v, ok := kv[string(retired)]; !ok || !bytes.Equal(v, outboxkey.EncodeDedupCommittedAt(ids.Stamp(t3.UnixMicro()))) {
-			t.Fatalf("the retired record of %x = %x, %v, want T3", id, v, ok)
+		if v, ok := kv[string(retired)]; !ok || !bytes.Equal(v, outboxkey.EncodeDedupCommittedAt(t3Stamp)) {
+			t.Fatalf("the retired record of %x = %x, %v, want T3 stamp %d", id, v, ok, t3Stamp)
 		}
 	}
 	snd.must(t, acme, time.Time{}, commitrequest.OutboxClearPendingRetire{Dst: shopT, AckLSN: uint64(ack.LSN)})
@@ -503,11 +506,11 @@ func TestOutboxDeliveryOfAStoredEventIsADuplicate(t *testing.T) {
 	snd, rcv := newOutboxEnv("shard_1", 0), newOutboxEnv("shard_2", 0)
 	e := snd.must(t, acme, time.Time{}, snd.emitTo(shopT, outboxTarget, 80))
 	d := deliverOf(t, snd, outboxkey.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}, 1, commitrequest.StreamLimits{})
-	first := rcv.must(t, global, e.CommitTime.Add(time.Microsecond), d)
+	first := rcv.must(t, global, e.CommitStamp.Time().Add(time.Microsecond), d)
 	before := rcv.allKeys()
 	check := func(when string) {
 		t.Helper()
-		again := rcv.must(t, global, e.CommitTime.Add(time.Microsecond), d)
+		again := rcv.must(t, global, e.CommitStamp.Time().Add(time.Microsecond), d)
 		if o := again.OutboxDeliver; len(o) != 1 || o[0].Kind != commitrequest.OutboxDuplicate || o[0].CommittedAt != first.CommitStamp {
 			t.Fatalf("a delivery %s of a stored event = %+v, want Duplicate at %s", when, o, first.CommitTime)
 		}
@@ -537,7 +540,7 @@ func TestOutboxRetireDedupAfterAPurgeWritesNothing(t *testing.T) {
 	snd, rcv := newOutboxEnv("shard_1", 0), newOutboxEnv("shard_2", 0)
 	e := snd.must(t, acme, time.Time{}, snd.emitTo(shopT, outboxTarget, 80))
 	d := deliverOf(t, snd, outboxkey.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}, 1, commitrequest.StreamLimits{})
-	rcv.must(t, global, e.CommitTime.Add(time.Microsecond), d)
+	rcv.must(t, global, e.CommitStamp.Time().Add(time.Microsecond), d)
 	span, err := outboxkey.InboxDedupSpan(shopT.Scope())
 	if err != nil {
 		t.Fatal(err)
@@ -766,14 +769,14 @@ func metaOf(t *testing.T, err error) map[string]string {
 	return out
 }
 
-// floorOf returns the earliest commit time of a delivery of d: after the
-// commit time of each of its events.
+// floorOf returns the earliest commit stamp of a delivery of d: after the
+// commit stamp of each of its events.
 func floorOf(d commitrequest.OutboxDeliver) time.Time {
-	var at ids.EpochMicros
+	var at ids.Stamp
 	for _, e := range d.Events {
-		at = max(at, e.Event.EmittedAt)
+		at = max(at, e.EmittedAtStamp)
 	}
-	return time.UnixMicro(int64(at) + 1).UTC()
+	return at.Next().Time()
 }
 
 // The outbox takes events up to the limit of their group exactly, and up
@@ -1363,7 +1366,7 @@ func TestOutboxSweepRetiredDedupPropagatesOriginElapsed(t *testing.T) {
 	if drift := sweep.CommitTime.Sub(sweepAt); drift < 0 || drift >= time.Millisecond {
 		t.Fatalf("sweep commit time %s drifted by %s from %s", sweep.CommitTime, drift, sweepAt)
 	}
-	wantElapsed := sweep.CommitTime.Sub(origin)
+	wantElapsed := sweep.CommitStamp.Time().Sub(origin)
 	found := false
 	for _, m := range rcv.entryOf(t, sweep.LSN) {
 		dr, ok := m.(logentry.TableDeleteRange)

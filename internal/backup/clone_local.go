@@ -134,7 +134,7 @@ func CloneLocal(ctx context.Context, opts CloneLocalOptions) (res CloneResult, r
 		return CloneResult{}, fmt.Errorf("clone local: %w", err)
 	}
 	seedLSNs, err := ApplyPreStartFixup(opts.FS, stagingDir, shardIDs, newHistory, FixupClone{
-		PausedAt: ids.EpochMicrosOf(maxEntryTime.UTC()),
+		PausedAt: ids.EpochMicrosOf(clk.Now()),
 	}, clk)
 	if err != nil {
 		return CloneResult{}, err

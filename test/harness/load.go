@@ -171,7 +171,12 @@ func newLeader(l journal.Log, c clock.Clock, h *recorder) *leader {
 func (ld *leader) appendEntry(ctx context.Context, worker int, mutations []logentry.Mutation) (op int, ticket logentry.Ticket, appendErr, err error) {
 	ld.mu.Lock()
 	defer ld.mu.Unlock()
-	e := logentry.Entry{LeaderTime: ld.clock.Next(opt.None[ids.Stamp]()), Mutations: make([]logentry.Mutation, len(mutations))}
+	stamp, date := ld.clock.Next(opt.None[ids.Stamp]())
+	var optDate opt.Val[ids.EpochMicros]
+	if date != stamp.EpochMicros() {
+		optDate = opt.Some(date)
+	}
+	e := logentry.Entry{LeaderTime: stamp, Date: optDate, Mutations: make([]logentry.Mutation, len(mutations))}
 	// lengths holds the lengths of the streams that this entry appends to.
 	lengths := map[logentry.StreamID]uint64{}
 	for i, eff := range mutations {

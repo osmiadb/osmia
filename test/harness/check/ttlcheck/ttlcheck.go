@@ -888,7 +888,8 @@ func (c *Checker) CheckAndApply(f *checkcore.Findings, shard ids.ShardID, lsn lo
 		return sf, nil
 	}
 
-	entryTime := e.LeaderTime.Time()
+	entryTime := e.EntryDate().Time()
+	stampTime := e.LeaderTime.Time()
 	primary, err := evalEntryAt(entryTime, false)
 	if err != nil {
 		return err
@@ -899,14 +900,33 @@ func (c *Checker) CheckAndApply(f *checkcore.Findings, shard ids.ShardID, lsn lo
 		}
 		return nil
 	}
+	if !stampTime.Equal(entryTime) {
+		alt, aerr := evalEntryAt(stampTime, false)
+		if aerr != nil {
+			return aerr
+		}
+		if len(alt.Violations()) == 0 {
+			if f != nil {
+				f.AddScenes(alt.Scenes())
+			}
+			return nil
+		}
+	}
 
-	// Retry with candidate evaluation times strictly before entryTime derived
+	// Retry with candidate evaluation times strictly before maxTime derived
 	// from row and column deadlines in the entry; one common T must explain
 	// every row. In lives where the wall clock did not jump ahead of
-	// clock.Mono, T is bounded below by entryTime - maxEvalTimeLag.
-	minTime := entryTime.Add(-maxEvalTimeLag)
+	// clock.Mono, T is bounded below by minTime - maxEvalTimeLag.
+	maxTime := entryTime
+	minBase := entryTime
+	if stampTime.After(maxTime) {
+		maxTime = stampTime
+	} else if stampTime.Before(minBase) {
+		minBase = stampTime
+	}
+	minTime := minBase.Add(-maxEvalTimeLag)
 	hasLo := !c.wallClockMoved
-	lo, hi := minTime, entryTime
+	lo, hi := minTime, maxTime
 	var rawCands []time.Time
 	for _, r := range decodedRows {
 		rowDL, colDLs, derr := bt.Deadlines(preSrc, r.oldVals)
@@ -919,7 +939,7 @@ func (c *Checker) CheckAndApply(f *checkcore.Findings, shard ids.ShardID, lsn lo
 					lo = d
 					hasLo = true
 				}
-			} else if !d.After(entryTime) {
+			} else if !d.After(maxTime) {
 				before := d.Add(-time.Microsecond)
 				if before.Before(hi) {
 					hi = before
@@ -927,18 +947,18 @@ func (c *Checker) CheckAndApply(f *checkcore.Findings, shard ids.ShardID, lsn lo
 			}
 		}
 		for _, cd := range colDLs {
-			if (c.wallClockMoved || !cd.Before(minTime)) && !cd.After(entryTime) {
+			if (c.wallClockMoved || !cd.Before(minTime)) && !cd.After(maxTime) {
 				rawCands = append(rawCands, cd.Add(-time.Microsecond))
 			}
 		}
 	}
 	if !hasLo || !lo.After(hi) {
-		if hi.Before(entryTime) {
+		if hi.Before(maxTime) {
 			rawCands = append(rawCands, hi)
 		}
 		var cands []time.Time
 		for _, cand := range rawCands {
-			if cand.Before(entryTime) && (!hasLo || !cand.Before(lo)) && !cand.After(hi) {
+			if cand.Before(maxTime) && (!hasLo || !cand.Before(lo)) && !cand.After(hi) {
 				cands = append(cands, cand)
 			}
 		}

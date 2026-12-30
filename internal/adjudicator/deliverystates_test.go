@@ -369,7 +369,7 @@ func TestTheKeyOfTheEarliestWaitingEventFollowsTheWaitingEvents(t *testing.T) {
 		op := settleOf(t, c, ds[i], commitrequest.SettleNak, "")
 		op.Delay = opt.Some(ids.DurationMicrosOf(delay))
 		ans := e.mustCommit(t, op)
-		waits[i] = ans.CommitStamp.Time().Add(delay).UnixMicro()
+		waits[i] = ans.CommitTime.Add(delay).UnixMicro()
 	}
 	st := e.checkConsumer(t, c)
 	if st.waits[part("a")] != waits[1] || st.waits[part("b")] != waits[2] || len(st.waits) != 2 {
@@ -408,13 +408,13 @@ func TestTheKeyOfTheEarliestWaitingEventFollowsTheWaitingEvents(t *testing.T) {
 	if err := e.settle(t, c, redelivered[0], commitrequest.SettleNak, 5*time.Second, true); err != nil {
 		t.Fatal(err)
 	}
-	outAt := e.a.Stamp().Time().Add(5 * time.Second).UnixMicro()
+	outAt := e.clk.Now().Add(5 * time.Second).UnixMicro()
 	e.mustCommit(t, seekOf(c, "c", commitrequest.SeekLatest, 0, 0))
 	st = e.checkConsumer(t, c)
 	if ts := st.tenants[part("c")]; st.waits[part("c")] != outAt || ts.stats.OutOfStream.RetryWaitingCount != 1 || ts.stats.InStream.InProcess() != 0 {
 		t.Fatalf("after the SEEK the key of c is at %d and the counts %+v, want the event out of the Stream at %d", st.waits[part("c")], ts.stats, outAt)
 	}
-	e.clk.set(e.a.Stamp().Time().Add(5 * time.Second))
+	e.clk.set(e.clk.Now().Add(5 * time.Second))
 	if got := e.deliver(t, c, 10); len(got) != 1 || got[0].EventID != out[0].EventID {
 		t.Fatalf("after the SEEK the deliveries are %+v, want the event out of the Stream", got)
 	}

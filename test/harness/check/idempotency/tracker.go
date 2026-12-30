@@ -31,8 +31,9 @@ type Tracker struct {
 	sendsOf map[logentry.LSN][]int
 	// lsns are the LSNs of the commits, in order, and leaderTime holds the
 	// leader time of each.
-	lsns       []logentry.LSN
-	leaderTime map[logentry.LSN]time.Time
+	lsns        []logentry.LSN
+	leaderTime  map[logentry.LSN]time.Time
+	leaderStamp map[logentry.LSN]ids.Stamp
 	// boundSteps holds the statements, with the names before the renames
 	// after its start put in place, of each commit of a transaction that
 	// ran across RENAME TO or RENAME COLUMN.
@@ -55,6 +56,7 @@ func NewTracker(numOps int) Tracker {
 		sendsOf:       map[logentry.LSN][]int{},
 		lsns:          nil,
 		leaderTime:    map[logentry.LSN]time.Time{},
+		leaderStamp:   map[logentry.LSN]ids.Stamp{},
 		boundSteps:    map[logentry.LSN][]history.Step{},
 		purges:        nil,
 		hist:          checkcore.HistoryIndex{},
@@ -79,6 +81,7 @@ func (t *Tracker) HistoryIndex(ops []history.Op, stmts [][]syntax.Statement, ref
 		SendsOf:       t.sendsOf,
 		LSNs:          t.lsns,
 		LeaderTime:    t.leaderTime,
+		LeaderStamp:   t.leaderStamp,
 		MultiShard:    multiShard,
 		ShardOf:       shardOf,
 		BoundSteps:    t.boundSteps,
@@ -106,6 +109,11 @@ func (t *Tracker) RecordCommit(lsn logentry.LSN, leaderTime opt.Val[time.Time]) 
 	if at, ok := leaderTime.Get(); ok {
 		t.leaderTime[lsn] = at
 	}
+}
+
+// RecordCommitStamp records the monotonic commit stamp of lsn.
+func (t *Tracker) RecordCommitStamp(lsn logentry.LSN, stamp ids.Stamp) {
+	t.leaderStamp[lsn] = stamp
 }
 
 // RecordMarkerCommit attributes lsn to representative op i and all sends of its marker.

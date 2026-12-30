@@ -102,7 +102,7 @@ func (l *LeaderClock) nextV7(seed uint64) v7State {
 	if defectOn(defectUUIDv7GoesBack) {
 		return v7State{millis: v7Millis(ids.StampOf(l.base.Now())), counter: seed}
 	}
-	now := v7Millis(l.now())
+	now := v7Millis(l.stampNow())
 	switch {
 	case now > l.ids.millis:
 		l.ids = v7State{millis: now, counter: seed}

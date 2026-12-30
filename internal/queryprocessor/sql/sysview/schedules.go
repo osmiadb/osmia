@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/osmiadb/osmia/internal/cron"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -174,14 +175,8 @@ func readScheduleStats(c *Context, yield func(row systemviews.ScheduleStatsRow[t
 		if err != nil {
 			return err
 		}
-		base := int64(anchor)
-		if r, ok := control.ScheduleResumeMicros.Get(); ok {
-			base = max(base, int64(r))
-		}
-		if st.HasLastScheduled {
-			base = max(base, int64(st.LastScheduledMicros))
-		}
-		if next, ok := rule.Next(base); ok {
+		base, _ := streamkey.ScheduleBase(rule, anchor, control.ScheduleResumeMicros, st, ids.EpochMicrosOf(c.Now))
+		if next, ok := rule.Next(int64(base)); ok {
 			if row.NextAt, err = scheduleTime(s.ID, "next scheduled time", next); err != nil {
 				return err
 			}

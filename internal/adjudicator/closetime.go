@@ -195,9 +195,14 @@ func (e *entryAppender) mapErr(ctx context.Context, n int, err error) error {
 	return fmt.Errorf("append the entry of %d mutations: %w", n, err)
 }
 
-func encodeEntry(stamp ids.Stamp, catalogVersion logentry.LSN, epoch ids.ShardMapEpoch, refLSN opt.Val[logentry.LSN], ttlOrigin bool, mutations []logentry.Mutation) ([]byte, error) {
+func encodeEntry(stamp ids.Stamp, date ids.EpochMicros, catalogVersion logentry.LSN, epoch ids.ShardMapEpoch, refLSN opt.Val[logentry.LSN], ttlOrigin bool, mutations []logentry.Mutation) ([]byte, error) {
+	var optDate opt.Val[ids.EpochMicros]
+	if date != stamp.EpochMicros() {
+		optDate = opt.Some(date)
+	}
 	data, err := logentry.EncodeEntry(logentry.Entry{
 		LeaderTime:     stamp,
+		Date:           optDate,
 		CatalogVersion: catalogVersion,
 		ShardMapEpoch:  epoch,
 		RefLSN:         refLSN,
@@ -239,8 +244,8 @@ func (e *entryAppender) run(ctx context.Context, n int, fn func(context.Context)
 // over and appended, lastTicket, and appendedAtomic are updated. When try
 // returns logentry.Full or an error, the Journal did not take the entry and
 // waits has cleared the hand-over.
-func (e *entryAppender) try(ctx context.Context, stamp ids.Stamp, catalogVersion logentry.LSN, epoch ids.ShardMapEpoch, refLSN opt.Val[logentry.LSN], mutations []logentry.Mutation) (logentry.Appended, error) {
-	data, err := encodeEntry(stamp, catalogVersion, epoch, refLSN, false, mutations)
+func (e *entryAppender) try(ctx context.Context, stamp ids.Stamp, date ids.EpochMicros, catalogVersion logentry.LSN, epoch ids.ShardMapEpoch, refLSN opt.Val[logentry.LSN], mutations []logentry.Mutation) (logentry.Appended, error) {
+	data, err := encodeEntry(stamp, date, catalogVersion, epoch, refLSN, false, mutations)
 	if err != nil {
 		return nil, err
 	}
@@ -249,20 +254,20 @@ func (e *entryAppender) try(ctx context.Context, stamp ids.Stamp, catalogVersion
 	})
 }
 
-// append appends the entry of mutations with the stamp and causal metadata,
-// waiting in journalroom when the gate is full, and returns its Ticket. The
-// caller holds the token of serial, so the stamps of the entries strictly
-// increase in the order of their LSNs.
+// append appends the entry of mutations with the stamp, date, and causal
+// metadata, waiting in journalroom when the gate is full, and returns its
+// Ticket. The caller holds the token of serial, so the stamps of the entries
+// strictly increase in the order of their LSNs.
 //
 // When append fails, the Journal did not take the entry, and never commits
 // it. It fails with LEADER_UNAVAILABLE when the Journal is closed, when the
 // node is not the leader, or when the leader term ends while waiting.
-func (e *entryAppender) append(ctx context.Context, stamp ids.Stamp, catalogVersion logentry.LSN, epoch ids.ShardMapEpoch, refLSN opt.Val[logentry.LSN], policy commitrequest.DiskFullPolicy, mutations []logentry.Mutation) (logentry.Ticket, error) {
-	return e.appendEntry(ctx, stamp, catalogVersion, epoch, refLSN, false, policy, mutations)
+func (e *entryAppender) append(ctx context.Context, stamp ids.Stamp, date ids.EpochMicros, catalogVersion logentry.LSN, epoch ids.ShardMapEpoch, refLSN opt.Val[logentry.LSN], policy commitrequest.DiskFullPolicy, mutations []logentry.Mutation) (logentry.Ticket, error) {
+	return e.appendEntry(ctx, stamp, date, catalogVersion, epoch, refLSN, false, policy, mutations)
 }
 
-func (e *entryAppender) appendEntry(ctx context.Context, stamp ids.Stamp, catalogVersion logentry.LSN, epoch ids.ShardMapEpoch, refLSN opt.Val[logentry.LSN], ttlOrigin bool, policy commitrequest.DiskFullPolicy, mutations []logentry.Mutation) (logentry.Ticket, error) {
-	data, err := encodeEntry(stamp, catalogVersion, epoch, refLSN, ttlOrigin, mutations)
+func (e *entryAppender) appendEntry(ctx context.Context, stamp ids.Stamp, date ids.EpochMicros, catalogVersion logentry.LSN, epoch ids.ShardMapEpoch, refLSN opt.Val[logentry.LSN], ttlOrigin bool, policy commitrequest.DiskFullPolicy, mutations []logentry.Mutation) (logentry.Ticket, error) {
+	data, err := encodeEntry(stamp, date, catalogVersion, epoch, refLSN, ttlOrigin, mutations)
 	if err != nil {
 		return logentry.Ticket{}, err
 	}

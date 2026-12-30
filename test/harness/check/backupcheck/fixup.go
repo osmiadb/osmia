@@ -39,7 +39,7 @@ type modelActiveDML struct {
 	tables []ids.ObjectID
 }
 
-func applyModelFixup(machines map[ids.ShardID]*statemachine.Machine, shardIDs []ids.ShardID, newHistory ids.DatabaseHistory, mode FixupMode) error {
+func applyModelFixup(machines map[ids.ShardID]*statemachine.Machine, shardIDs []ids.ShardID, newHistory ids.DatabaseHistory, mode FixupMode, fixupFinishedAt opt.Val[ids.EpochMicros]) error {
 	var (
 		pauseAt   opt.Val[ids.EpochMicros]
 		clearAuth bool
@@ -60,7 +60,7 @@ func applyModelFixup(machines map[ids.ShardID]*statemachine.Machine, shardIDs []
 	}
 
 	// Step 0: read Meta's LeaderTime, 0x08 table descriptors, and doomed cross-tenant 0x06 DML jobs.
-	metaSnap, err := readModelMetaSnapshot(mm)
+	metaSnap, err := readModelMetaSnapshot(mm, fixupFinishedAt)
 	if err != nil {
 		return err
 	}
@@ -204,7 +204,7 @@ func classifyModelMetaDMLJob(rec jobfmt.JobRecord, spec jobfmt.DMLJobSpec, liveT
 	return tables, modelMetaDMLPause, nil
 }
 
-func readModelMetaSnapshot(meta *statemachine.Machine) (snap modelMetaSnapshot, retErr error) {
+func readModelMetaSnapshot(meta *statemachine.Machine, fixupFinishedAt opt.Val[ids.EpochMicros]) (snap modelMetaSnapshot, retErr error) {
 	v, err := meta.Views().View()
 	if err != nil {
 		return modelMetaSnapshot{}, err
@@ -264,7 +264,9 @@ func readModelMetaSnapshot(meta *statemachine.Machine) (snap modelMetaSnapshot, 
 	}
 
 	var cutTime ids.EpochMicros
-	if s, ok := meta.LeaderTime().Get(); ok {
+	if fa, ok := fixupFinishedAt.Get(); ok {
+		cutTime = fa
+	} else if s, ok := meta.LeaderTime().Get(); ok {
 		cutTime = s.EpochMicros()
 	}
 	return modelMetaSnapshot{

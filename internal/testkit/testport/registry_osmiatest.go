@@ -101,7 +101,6 @@ var registry = []Entry{
 	{Name: ErrorOverSizeLimit, GoIdent: "ErrorOverSizeLimit", Kind: PortDefect, Description: "Each request fails with an error whose message and metadata have one byte more than the largest size"},
 	{Name: LeaderTimeGoesBack, GoIdent: "LeaderTimeGoesBack", Kind: PortDefect, Description: "The leader time goes back with the clock under the leader"},
 	{Name: Uuidv7GoesBack, GoIdent: "Uuidv7GoesBack", Kind: PortDefect, Description: "The UUIDs of uuidv7() take the millisecond of the clock under the leader and a random counter, so they go back with that clock"},
-	{Name: NowGoesBack, GoIdent: "NowGoesBack", Kind: PortDefect, Description: "NOW() takes the time of the clock of the operating system, as the server reads it, when its statement starts, in place of the transaction time, so it goes back with that clock"},
 	{Name: CommitWithoutFsync, GoIdent: "CommitWithoutFsync", Kind: PortDefect, Description: "The WAL commits each group after the write of its frame, without the sync of the segment"},
 	{Name: IgnoreFailedFsync, GoIdent: "IgnoreFailedFsync", Kind: PortDefect, Description: "The WAL ignores a failed sync of the segment, and commits the group"},
 	{Name: HaltWritesStopping, GoIdent: "HaltWritesStopping", Kind: PortDefect, Description: "A stop of the process by itself writes the line of `server_stopping` before the line of its case, as a stop that SIGTERM asks for does"},

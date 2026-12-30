@@ -108,6 +108,7 @@ type outboxEntry struct {
 	lsn     logentry.LSN
 	shard   ids.ShardID
 	at      ids.EpochMicros
+	date    ids.EpochMicros
 	muts    []logentry.Mutation
 	appends []logentry.StreamAppend
 	fences  []checkcore.FenceWrite
@@ -137,7 +138,7 @@ type Drop struct {
 // entry at lsn on shard, at the commit time at, whose changes are ch and
 // whose batch purges the tenants purges.
 func outboxEntryOf(lsn logentry.LSN, shard ids.ShardID, at ids.EpochMicros, ch ApplyChanges, purges []outboxPurge) outboxEntry {
-	e := outboxEntry{lsn: lsn, shard: shard, at: at, muts: ch.Outbox, fences: ch.Fences, dropped: ch.DroppedObjects, purges: purges}
+	e := outboxEntry{lsn: lsn, shard: shard, at: at, date: at, muts: ch.Outbox, fences: ch.Fences, dropped: ch.DroppedObjects, purges: purges}
 	for _, m := range ch.Events {
 		if a, ok := m.(logentry.StreamAppend); ok {
 			e.appends = append(e.appends, a)
@@ -288,14 +289,15 @@ func (s *outboxShard) has(key []byte) bool {
 
 // outboxEvent is an event that a committed entry emitted.
 type outboxEvent struct {
-	id        [16]byte
-	g         outboxkey.OutboxGroup
-	pos       outboxkey.OutboxPos
-	shard     ids.ShardID
-	lsn       logentry.LSN
-	emittedAt ids.EpochMicros
-	hour      uint64
-	causedBy  [][16]byte
+	id          [16]byte
+	g           outboxkey.OutboxGroup
+	pos         outboxkey.OutboxPos
+	shard       ids.ShardID
+	lsn         logentry.LSN
+	emittedAt   ids.EpochMicros
+	emittedDate ids.EpochMicros
+	hour        uint64
+	causedBy    [][16]byte
 	// removal is the first entry that removed the event from the outbox of
 	// its sender, or nil.
 	removal *outboxRemoval
@@ -323,6 +325,7 @@ type outboxStore struct {
 	lsn    logentry.LSN
 	shard  ids.ShardID
 	at     ids.EpochMicros
+	date   ids.EpochMicros
 	dst    keyspace.Tenant
 	event  logentry.StreamEvent
 	stream logentry.StreamID
@@ -706,6 +709,8 @@ func (o *Checker) emitted(e outboxEntry, w *entryWork) {
 			o.add("EV-11", "the committed entry at LSN %d on %s writes the payload of the event %x at the hour %d, the group %+v, and the position %+v, and its key in the order of its group at the hour %d, the group %+v, and the position %+v", e.lsn, e.shard, id, w.payloadHour[id], pk.Group, pk.Pos, v.EmitHour, k.Group, k.Pos)
 		case p.EmittedAtMicros.EpochMicros() != e.at || v.EmittedAtMicros.EpochMicros() != e.at:
 			o.add("EV-11", "the committed entry at LSN %d on %s emits the event %x with the emitted_at %d and %d, and its commit time is %d", e.lsn, e.shard, id, p.EmittedAtMicros, v.EmittedAtMicros, e.at)
+		case p.Date() != e.date:
+			o.add("EV-11", "the committed entry at LSN %d on %s emits the event %x with the emitted date %d, and its entry date is %d", e.lsn, e.shard, id, p.Date(), e.date)
 		case p.OriginShardID != e.shard:
 			o.add("EV-11", "the committed entry at LSN %d on %s emits the event %x with the shard %q", e.lsn, e.shard, id, p.OriginShardID)
 		}
@@ -713,7 +718,7 @@ func (o *Checker) emitted(e outboxEntry, w *entryWork) {
 			o.add("EV-1", "the committed entries at LSN %d on %s and at LSN %d on %s both emit the event %x", old.lsn, old.shard, e.lsn, e.shard, id)
 			continue
 		}
-		o.events[id] = &outboxEvent{id: id, g: k.Group, pos: k.Pos, shard: e.shard, lsn: e.lsn, emittedAt: e.at, hour: uint64(v.EmitHour), causedBy: p.CausedBy, whilePaused: o.paused}
+		o.events[id] = &outboxEvent{id: id, g: k.Group, pos: k.Pos, shard: e.shard, lsn: e.lsn, emittedAt: e.at, emittedDate: p.Date(), hour: uint64(v.EmitHour), causedBy: p.CausedBy, whilePaused: o.paused}
 	}
 }
 
@@ -799,7 +804,7 @@ func (o *Checker) storedIn(e outboxEntry, w *entryWork) {
 			o.add("EV-11", "the committed entry at LSN %d on %s stores the event %x for the receiver %s, which stored it before with no PURGE TENANT of the receiver between", e.lsn, e.shard, id, tenantText(k.Dst))
 		}
 		seen[id] = true
-		o.stores = append(o.stores, outboxStore{lsn: e.lsn, shard: e.shard, at: e.at, dst: k.Dst, event: ev, stream: streamOf[id], resets: o.resets[k.Dst]})
+		o.stores = append(o.stores, outboxStore{lsn: e.lsn, shard: e.shard, at: e.at, date: e.date, dst: k.Dst, event: ev, stream: streamOf[id], resets: o.resets[k.Dst]})
 	}
 }
 
@@ -989,12 +994,12 @@ func (o *Checker) checkStore(s outboxStore, ev *outboxEvent) {
 	got := s.event
 	where := fmt.Sprintf("the committed entry at LSN %d on %s stores the event %x", s.lsn, s.shard, ev.id)
 	switch {
-	case got.EmittedAt != ev.emittedAt:
-		o.add("EV-11", "%s with the emitted_at %d, and its emit has %d", where, got.EmittedAt, ev.emittedAt)
+	case got.EmittedAt != ev.emittedDate:
+		o.add("EV-11", "%s with the emitted_at %d, and its emit has %d", where, got.EmittedAt, ev.emittedDate)
 	case !slices.Equal(got.CausedBy, ev.causedBy):
 		o.add("EV-11", "%s with the caused_by %x, and its emit has %x", where, got.CausedBy, ev.causedBy)
-	case got.VisibleAt != s.at:
-		o.add("EV-11", "%s with the visible_at %d, and the commit time of the store is %d", where, got.VisibleAt, s.at)
+	case got.VisibleAt != s.date:
+		o.add("EV-11", "%s with the visible_at %d, and the entry date of the store is %d", where, got.VisibleAt, s.date)
 	case s.at <= ev.emittedAt:
 		o.add("EV-11", "%s at the commit time %d, which is not after its emitted_at %d", where, s.at, ev.emittedAt)
 	case ids.ObjectID(uint64(s.stream)) != ev.g.Target:

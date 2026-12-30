@@ -833,7 +833,7 @@ func TestTheDeliveriesKeepTheRulesOfTheStateOfAConsumer(t *testing.T) {
 							m.stale = append(m.stale, old)
 						}
 						m.state[id], m.count[id], m.receipt[id] = "delivering", d.DeliverCount, d
-						m.due[id] = int64(ids.DurationMicros(e.a.Stamp().Time().UnixMicro()) + d.AckWaitMicros)
+						m.due[id] = int64(ids.DurationMicros(e.clk.Now().UnixMicro()) + d.AckWaitMicros)
 					}
 				case r < 8:
 					var idList [][16]byte
@@ -865,7 +865,7 @@ func TestTheDeliveriesKeepTheRulesOfTheStateOfAConsumer(t *testing.T) {
 						m.stale = append(m.stale, d)
 						delete(m.receipt, id)
 					} else {
-						m.due[id] = int64(ids.DurationMicros(e.a.Stamp().Time().UnixMicro()) + c.AckWaitMicros)
+						m.due[id] = int64(ids.DurationMicros(e.clk.Now().UnixMicro()) + c.AckWaitMicros)
 					}
 				default:
 					e.clk.add(time.Duration(rnd.IntN(8)) * time.Second)
@@ -1146,7 +1146,7 @@ func TestTheLimitsOfTheDLQDeleteItsOldestEvents(t *testing.T) {
 				t.Fatal(err)
 			}
 			if i == 0 {
-				termed = append(termed, e.a.Stamp().Time())
+				termed = append(termed, e.clk.Now())
 			}
 		}
 		ds = append(ds, got...)
@@ -1981,7 +1981,7 @@ func (m *schedRefModel) verifyScanCursors(t *testing.T, step int, e *consumerEnv
 	if s == nil {
 		return
 	}
-	now := e.a.clock.peekNow().Time().UnixMicro()
+	now := int64(e.a.clock.peekDate())
 	_, locks := m.snapshot(t, step, c, now)
 	checkCursor := func(tn keyspace.Tenant, skip []byte) {
 		if len(skip) == 0 {
@@ -2049,7 +2049,7 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]i
 	m := newSchedRefModel(shardCap, c.MaxInflight)
 
 	commitEmits := func(emits []commitrequest.StreamEmit) {
-		m.promoteAt(e.a.clock.peekNow().Time().UnixMicro())
+		m.promoteAt(int64(e.a.clock.peekDate()))
 		for len(emits) > 0 {
 			before := e.j.last
 			n := min(len(emits), 500)
@@ -2059,7 +2059,7 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]i
 			}
 			ans := e.mustCommit(t, ops...)
 			for i := range n {
-				m.addEmit(t, uint64(c.ID), ans.CommitStamp.Time().UnixMicro(), emits[i], ans.Emits[i])
+				m.addEmit(t, uint64(c.ID), ans.CommitTime.UnixMicro(), emits[i], ans.Emits[i])
 			}
 			m.syncPromoted(t, e, c, before)
 			emits = emits[n:]
@@ -2098,14 +2098,14 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]i
 			cur := e.a.streams.cons.scheds[c.ID]
 			wasLoaded := cur != nil && cur.loaded
 			before := e.j.last
-			peek := e.a.clock.peekNow().Time().UnixMicro()
+			peek := int64(e.a.clock.peekDate())
 			ans, err := e.commitOps(t, commitrequest.ConsumerDeliver{Stream: c.Stream, Consumer: c.ID, Max: limit})
 			if err != nil || ans.Kind != Committed {
 				t.Fatalf("step %d: ConsumerDeliver = %+v, %v", step, ans, err)
 			}
 			commitNow := peek
 			if ans.LSN != 0 {
-				commitNow = ans.CommitStamp.Time().UnixMicro()
+				commitNow = ans.CommitTime.UnixMicro()
 			}
 			m.promoteAt(commitNow)
 			m.syncPromoted(t, e, c, before)
@@ -2139,14 +2139,14 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]i
 			cur := e.a.streams.cons.scheds[c.ID]
 			wasLoaded := cur != nil && cur.loaded
 			before := e.j.last
-			peek := e.a.clock.peekNow().Time().UnixMicro()
+			peek := int64(e.a.clock.peekDate())
 			ans, err := e.commitOps(t, commitrequest.ConsumerDeliver{Stream: c.Stream, Consumer: c.ID, Max: limit})
 			if err != nil || ans.Kind != Committed {
 				t.Fatalf("step %d: ConsumerDeliver = %+v, %v", step, ans, err)
 			}
 			commitNow := peek
 			if ans.LSN != 0 {
-				commitNow = ans.CommitStamp.Time().UnixMicro()
+				commitNow = ans.CommitTime.UnixMicro()
 			}
 			m.promoteAt(commitNow)
 			m.syncPromoted(t, e, c, before)
@@ -2252,19 +2252,19 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]i
 				m.reached["NAK at max_deliver"]++
 			case action == commitrequest.SettleNak && hasDelay:
 				ev.status = refRetry
-				ev.dueAt = e.a.Stamp().Time().UnixMicro() + delay.Microseconds()
+				ev.dueAt = e.clk.Now().UnixMicro() + delay.Microseconds()
 				m.reached[map[bool]string{true: "NAK with no delay", false: "NAK with a delay"}[delay == 0]]++
 			case action == commitrequest.SettleNak:
 				ev.status = refRetry
 				m.reached["NAK with backoff"]++
-				ev.dueAt = m.readDue(t, e, c, ev, e.a.Stamp().Time().UnixMicro())
+				ev.dueAt = m.readDue(t, e, c, ev, e.clk.Now().UnixMicro())
 			}
 		case r == 11 || r == 12:
 			e.clk.add(time.Duration(500*(1+rnd.IntN(7))) * time.Millisecond)
 			if rnd.IntN(2) == 0 {
 				before := e.j.last
 				e.run(t, commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: c.ID})
-				commitNow := e.a.clock.peekNow().Time().UnixMicro()
+				commitNow := int64(e.a.clock.peekDate())
 				m.promoteAt(commitNow)
 				m.syncPromoted(t, e, c, before)
 				m.expireAt(t, e, c, e.clk.now.UnixMicro(), commitNow, nil)
@@ -2273,7 +2273,7 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]i
 			m.reached["clock advance"]++
 		case r == 13:
 			tn := hot[rnd.IntN(len(hot))]
-			now := e.a.clock.peekNow().Time().UnixMicro()
+			now := int64(e.a.clock.peekDate())
 			m.promoteAt(now)
 			before := e.j.last
 			e.mustCommit(t, commitrequest.StreamTruncate{Stream: 1, Tenant: tenantOfParts(tn != "", testTenantType, tn)})
@@ -2295,15 +2295,15 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]i
 			e.alter(t, c)
 			m.reached["ALTER of max_delivering_per_tenant"]++
 		}
-		m.pruneWaiting(t, step, c, e.a.clock.peekNow().Time().UnixMicro())
+		m.pruneWaiting(t, step, c, int64(e.a.clock.peekDate()))
 		checkSchedulerBudget(t, &e.a.streams.cons)
 		m.verifyScanCursors(t, step, e, c)
 		if step == cfg.steps/2 {
 			for _, ev := range m.events {
-				if ev.status == refDelivering && ev.dueAt <= e.a.clock.peekNow().Time().UnixMicro() {
+				if ev.status == refDelivering && ev.dueAt <= int64(e.a.clock.peekDate()) {
 					before := e.j.last
 					e.run(t, commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: c.ID})
-					commitNow := e.a.clock.peekNow().Time().UnixMicro()
+					commitNow := int64(e.a.clock.peekDate())
 					m.promoteAt(commitNow)
 					m.syncPromoted(t, e, c, before)
 					m.expireAt(t, e, c, e.clk.now.UnixMicro(), commitNow, nil)
@@ -2320,7 +2320,7 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]i
 	now := e.clk.now.UnixMicro()
 	m.promoteAt(now)
 	e.run(t, commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: c.ID})
-	m.expireAt(t, e, c, now, e.a.clock.peekNow().Time().UnixMicro(), nil)
+	m.expireAt(t, e, c, now, int64(e.a.clock.peekDate()), nil)
 	stepDeliver(cfg.steps, commitrequest.MaxDeliveredEvents, 400)
 	cCheck := c
 	cCheck.MaxInflightPerTenant, cCheck.MaxInflight = m.maxTenantCapSeen, m.maxTenantCapSeen
@@ -2793,16 +2793,14 @@ func TestAnExtensionPastTheEndOfTimestampFails(t *testing.T) {
 		return e.checkConsumer(t, c).tenants[string(part)].inflight[r.EventID]
 	}
 	before := inflight()
-	edge := ids.DurationMicros(e.a.Stamp().Next().Time().UnixMicro()) + c.AckWaitMicros
+	edge := ids.DurationMicros(e.clk.Now().UnixMicro()) + c.AckWaitMicros
 	if err := extend(int64(edge - 1)); !hasReason(err, reasons.ValueOutOfRange) {
 		t.Fatalf("an extension past the end of TIMESTAMP = %v, want VALUE_OUT_OF_RANGE", err)
 	}
 	if after := inflight(); !reflect.DeepEqual(after, before) {
 		t.Fatalf("after the extension that failed, the delivery is %+v, want %+v", after, before)
 	}
-	// The rejected request may consume a stamp before failing; recompute the
-	// exact inclusive boundary for the next commit attempt.
-	edge = ids.DurationMicros(e.a.Stamp().Next().Time().UnixMicro()) + c.AckWaitMicros
+	edge = ids.DurationMicros(e.clk.Now().UnixMicro()) + c.AckWaitMicros
 	if err := extend(int64(edge)); err != nil {
 		t.Fatalf("an extension up to the end of TIMESTAMP = %v", err)
 	}

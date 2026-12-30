@@ -99,9 +99,13 @@ type OutboxPayload struct {
 	// The event IDs, each 16 bytes, of the deliveries that the transaction
 	// of the event settled, without duplicates, in the order of their
 	// settlements.
-	CausedBy      [][]byte `protobuf:"bytes,8,rep,name=caused_by,json=causedBy,proto3" json:"caused_by,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	CausedBy [][]byte `protobuf:"bytes,8,rep,name=caused_by,json=causedBy,proto3" json:"caused_by,omitempty"`
+	// The wall-clock date of the emit transaction for _emitted_at, in
+	// microseconds since the Unix epoch, set only when it differs from
+	// emitted_at_micros (the monotonic stamp).
+	EmittedDateMicros *int64 `protobuf:"fixed64,9,opt,name=emitted_date_micros,json=emittedDateMicros,proto3,oneof" json:"emitted_date_micros,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *OutboxPayload) Reset() {
@@ -188,6 +192,13 @@ func (x *OutboxPayload) GetCausedBy() [][]byte {
 		return x.CausedBy
 	}
 	return nil
+}
+
+func (x *OutboxPayload) GetEmittedDateMicros() int64 {
+	if x != nil && x.EmittedDateMicros != nil {
+		return *x.EmittedDateMicros
+	}
+	return 0
 }
 
 // OutboxGroupMeta is the value of the key of one group of a sender: the
@@ -287,7 +298,7 @@ var File_internal_v1_outbox_proto protoreflect.FileDescriptor
 
 const file_internal_v1_outbox_proto_rawDesc = "" +
 	"\n" +
-	"\x18internal/v1/outbox.proto\x12\vinternal.v1\x1a\x18internal/v1/stream.proto\"\xd1\x02\n" +
+	"\x18internal/v1/outbox.proto\x12\vinternal.v1\x1a\x18internal/v1/stream.proto\"\x9e\x03\n" +
 	"\rOutboxPayload\x12\x19\n" +
 	"\bevent_id\x18\x01 \x01(\fR\aeventId\x12*\n" +
 	"\x11emitted_at_micros\x18\x02 \x01(\x10R\x0femittedAtMicros\x12'\n" +
@@ -296,8 +307,10 @@ const file_internal_v1_outbox_proto_rawDesc = "" +
 	"\fordering_key\x18\x05 \x01(\tH\x00R\vorderingKey\x88\x01\x01\x128\n" +
 	"\aheaders\x18\x06 \x03(\v2\x1e.internal.v1.StreamEventHeaderR\aheaders\x12\x18\n" +
 	"\apayload\x18\a \x01(\fR\apayload\x12\x1b\n" +
-	"\tcaused_by\x18\b \x03(\fR\bcausedByB\x0f\n" +
-	"\r_ordering_key\"\x9a\x02\n" +
+	"\tcaused_by\x18\b \x03(\fR\bcausedBy\x123\n" +
+	"\x13emitted_date_micros\x18\t \x01(\x10H\x01R\x11emittedDateMicros\x88\x01\x01B\x0f\n" +
+	"\r_ordering_keyB\x16\n" +
+	"\x14_emitted_date_micros\"\x9a\x02\n" +
 	"\x0fOutboxGroupMeta\x12#\n" +
 	"\rpending_count\x18\x01 \x01(\x04R\fpendingCount\x12#\n" +
 	"\rpending_bytes\x18\x02 \x01(\x04R\fpendingBytes\x127\n" +

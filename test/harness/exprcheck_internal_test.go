@@ -219,14 +219,6 @@ func TestCheckTransactionsReportsAUUIDOfAnotherVersion(t *testing.T) {
 	checkReports(t, ops, commits, "", "operation 6 got the value", "which is not a UUID of the version 7")
 }
 
-// A NOW() before the NOW() and the commit time of a request that ended
-// before it goes back with the time of the leader.
-func TestCheckTransactionsReportsANowThatGoesBack(t *testing.T) {
-	ops, commits, _ := exprScriptRun(t)
-	ops = withResult(ops, exprOpIDQuery, 0, 1, history.TimestampValue(0, 0))
-	checkReports(t, ops, commits, "TX-7", "operation 6 started after operation 5 ended", "the time of the leader does not go back")
-}
-
 // A transaction writes one value of NOW(), which is not later than its
 // commit time.
 func TestCheckTransactionsReportsAnotherNowInOneTransaction(t *testing.T) {

@@ -500,16 +500,19 @@ func TestBackupCheckAgainstRealBackupRestore(t *testing.T) {
 	t.Run("quiesced", func(t *testing.T) {
 		mem := vfs.NewMem()
 		rdir := "/restored/quiesced"
+		restoreClk := clock.NewVirtual(clock.Real{})
+		restoreAt := restoreClk.Freeze().Now
 		res, err := backup.Restore(ctx, backup.RestoreOptions{
 			FS: mem, Store: store, DataDir: rdir,
 			ToTime:  opt.Some(time.Unix(0, int64(tCut)).UTC()),
 			Quiesce: true,
+			Clock:   restoreClk,
 			NewDBID: opt.Some(newID),
 		})
 		if err != nil {
 			t.Fatalf("backup.Restore --quiesce: %v", err)
 		}
-		pausedAt := ids.EpochMicrosOf(time.Unix(0, int64(tCut)).UTC())
+		pausedAt := ids.EpochMicrosOf(restoreAt)
 		f := checkcore.NewFindings(nil, nil)
 		if err := backupcheck.CheckRestore(backupcheck.Input{
 			ArchiveObjects: objs, RestoredFS: mem, RestoredDir: rdir,
@@ -792,12 +795,15 @@ func TestDMLJobFixupMatchesBackupCheck(t *testing.T) {
 			dir := "/stage/" + tc.name
 			shards, _ := stageArchiveForClone(t, store, mem, dir)
 			newHist := testHistoryFromDBID(t, newID, 1)
-			if _, err := backup.ApplyPreStartFixup(mem, dir, shards, newHist, tc.fixupMode, clock.Real{}); err != nil {
+			fixupClk := clock.NewVirtual(clock.Real{})
+			fixupAt := fixupClk.Freeze().Now
+			if _, err := backup.ApplyPreStartFixup(mem, dir, shards, newHist, tc.fixupMode, fixupClk); err != nil {
 				t.Fatalf("ApplyPreStartFixup: %v", err)
 			}
 			f := checkcore.NewFindings(nil, nil)
 			if err := backupcheck.CheckRestore(backupcheck.Input{
-				ArchiveObjects: objs, RestoredFS: mem, RestoredDir: dir, NewHistory: newHist, Mode: tc.checkMode, Findings: f,
+				ArchiveObjects: objs, RestoredFS: mem, RestoredDir: dir, NewHistory: newHist, Mode: tc.checkMode,
+				FixupFinishedAt: opt.Some(ids.EpochMicrosOf(fixupAt)), Findings: f,
 			}); err != nil {
 				t.Fatal(err)
 			}

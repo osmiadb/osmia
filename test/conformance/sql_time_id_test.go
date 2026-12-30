@@ -138,8 +138,7 @@ func millisOf(u uuid.UUID) int64 {
 
 // NOW() returns the time at which the transaction began: every call in a
 // statement, and in each statement of the transaction, has the same value.
-// The clock of the tests moves the transaction time, and the transaction
-// time does not go back with the clock of the operating system.
+// NOW() follows the wall clock of the server even when it steps back.
 func TestNowIsTheTimeAtWhichTheTransactionBegan(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -158,11 +157,16 @@ func TestNowIsTheTimeAtWhichTheTransactionBegan(t *testing.T) {
 			advance(time.Hour)
 			cl.checkBoth(t, "SELECT NOW() AS a, Now() AS b", nil, nowColumns, nowRows(clockT0.Add(time.Hour)), true)
 
-			setClock(control, clockT0.Add(-24*time.Hour))
+			back := clockT0.Add(-24 * time.Hour)
+			osBack := back
+			if c.configuration == configInMemory {
+				osBack = back.Add(-time.Hour)
+			}
+			setClock(control, osBack)
 			cl.batch(t, sqlStep("INSERT INTO at (id, at) VALUES (2, NOW())"))
-			cl.checkBoth(t, "SELECT NOW() AS a, NOW() AS b", nil, nowColumns, nowRows(clockT0.Add(time.Hour)), true)
+			cl.checkBoth(t, "SELECT NOW() AS a, NOW() AS b", nil, nowColumns, nowRows(back), true)
 			cl.checkBoth(t, "SELECT * FROM at", nil, []*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "at", Type: "TIMESTAMP"}},
-				[]*osmiav1.Row{values(int64Value(1), timeValue(clockT0)), values(int64Value(2), timeValue(clockT0.Add(time.Hour)))}, true)
+				[]*osmiav1.Row{values(int64Value(1), timeValue(clockT0)), values(int64Value(2), timeValue(back))}, true)
 		},
 	})
 }
@@ -190,12 +194,19 @@ func TestNowStaysInAnInteractiveTransactionWhileTheClockMoves(t *testing.T) {
 		checkResult(t, "SELECT NOW() at the start", tx.run(t, sqlStep("SELECT NOW() AS a, NOW() AS b")), nowColumns, nowRows(clockT0), true)
 		advance(time.Minute)
 		checkResult(t, "SELECT NOW() after the clock moved", tx.run(t, sqlStep("SELECT NOW() AS a, NOW() AS b")), nowColumns, nowRows(clockT0), true)
+		back := clockT0.Add(-time.Hour)
+		osBack := back
+		if c.configuration == configInMemory {
+			osBack = back.Add(-time.Minute)
+		}
+		setClock(control, osBack)
+		checkResult(t, "SELECT NOW() after the clock stepped back", tx.run(t, sqlStep("SELECT NOW() AS a, NOW() AS b")), nowColumns, nowRows(clockT0), true)
 		tx.run(t, sqlStep("INSERT INTO at (id, at) VALUES (1, NOW())"))
 		if got := tx.commit(t); got.code != 0 {
 			t.Fatalf("CommitTx = %v, want committed", got)
 		}
 		cl.checkBoth(t, "SELECT at FROM at", nil, []*osmiav1.Column{{Name: "at", Type: "TIMESTAMP"}}, []*osmiav1.Row{values(timeValue(clockT0))}, true)
-		cl.checkBoth(t, "SELECT NOW() AS a, NOW() AS b", nil, nowColumns, nowRows(clockT0.Add(time.Minute)), true)
+		cl.checkBoth(t, "SELECT NOW() AS a, NOW() AS b", nil, nowColumns, nowRows(back), true)
 	}))
 }
 
@@ -486,9 +497,9 @@ func TestTheCheckOfTheUUIDv7OrderFindsUUIDsThatGoBack(t *testing.T) {
 }
 
 // After a restart with the clock of the operating system behind the leader
-// time, each new value of uuidv7() is greater than each value that a
-// committed transaction wrote, and NOW() is not before a time that a
-// committed transaction wrote.
+// stamp, each new value of uuidv7() is greater than each value that a
+// committed transaction wrote, and NOW() reads the clock of the operating
+// system.
 func TestUUIDv7AfterARestartIsGreaterThanEachCommittedValue(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -540,8 +551,8 @@ func TestUUIDv7AfterARestartIsGreaterThanEachCommittedValue(t *testing.T) {
 					t.Errorf("after the restart, uuidv7() gave %s, which is not greater than %s of a committed transaction before it", after[0], u)
 				}
 			}
-			if restarted.Before(latest) {
-				t.Errorf("after the restart, NOW() is %s, which is before %s of a committed transaction before it", restarted, latest)
+			if !restarted.Before(latest) {
+				t.Errorf("after the restart, NOW() is %s, which is not before %s of a committed transaction before it", restarted, latest)
 			}
 		},
 	})

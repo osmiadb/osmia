@@ -2,7 +2,12 @@ package consumercheck
 
 import (
 	"testing"
+	"time"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/workload"
 )
@@ -407,4 +412,50 @@ func TestTheChecksOfTheUnsettledEventsReportCountsThatDiffer(t *testing.T) {
 			expectOnly(t, vs, tc.invariant, tc.want)
 		})
 	}
+}
+
+func TestUnsettledVisibleFalseAllowedOnlyAfterVisibleEntryAndClockMove(t *testing.T) {
+	makeWalk := func() *history.WalkRecord {
+		w := keptWalk()
+		w.Paths = w.Paths[:1]
+		w.Paths[0].Rows = w.Paths[0].Rows[:1]
+		w.Paths[0].Rows[0].Visible = false
+		return w
+	}
+
+	w := makeWalk()
+	h := newConsumerHistory(t)
+	h.wallClockMovedFromLife = opt.Some(0)
+	h.streams.names[logentry.StreamID(testConsumer)] = w.Target
+	h.streams.byID[consumerEventID(1)] = checkcore.StreamEventView{
+		ID:        consumerEventID(1),
+		Stream:    logentry.StreamID(testConsumer),
+		LSN:       1,
+		Seq:       1,
+		VisibleAt: h.now,
+		Tenant:    opt.Some(w.Tenant),
+	}
+	h.hi.LeaderTime[1] = time.UnixMicro(h.now)
+	h.consumes = append(h.consumes, history.ConsumeRecord{Index: 0, Kind: history.ConsumeWalk, Consumer: w.Target, Walk: w})
+	if vs := h.violations(); len(vs) != 0 {
+		t.Fatalf("already-visible event after clock move reported %v, want none", vs)
+	}
+
+	// An event that was still scheduled (never promoted) must still report EV-5.
+	w2 := makeWalk()
+	h2 := newConsumerHistory(t)
+	h2.wallClockMovedFromLife = opt.Some(0)
+	h2.streams.names[logentry.StreamID(testConsumer)] = w2.Target
+	h2.streams.byID[consumerEventID(1)] = checkcore.StreamEventView{
+		ID:        consumerEventID(1),
+		Stream:    logentry.StreamID(testConsumer),
+		LSN:       1,
+		Seq:       1,
+		VisibleAt: h2.now + int64(ids.EpochMicros(10)),
+		Tenant:    opt.Some(w2.Tenant),
+		SchedAt:   opt.Some(logentry.LSN(1)),
+	}
+	h2.hi.LeaderTime[1] = time.UnixMicro(h2.now)
+	h2.consumes = append(h2.consumes, history.ConsumeRecord{Index: 0, Kind: history.ConsumeWalk, Consumer: w2.Target, Walk: w2})
+	expectOnly(t, h2.violations(), "EV-5", "is not visible yet")
 }

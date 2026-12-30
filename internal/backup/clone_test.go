@@ -1473,6 +1473,9 @@ func TestCloneLocalConsistencyChecksWALReplayTornTailAnd65Shards(t *testing.T) {
 			}
 
 			before := snapshotDirHashes(t, mem, "/src")
+			if _, err := clk.Advance(time.Minute); err != nil {
+				t.Fatal(err)
+			}
 			res, err := CloneLocal(t.Context(), CloneLocalOptions{FS: mem, FromDir: "/src", DataDir: "/dst", Clock: clk})
 			if err != nil {
 				t.Fatalf("CloneLocal with WAL replay + torn tail: %v", err)
@@ -1509,8 +1512,8 @@ func TestCloneLocalConsistencyChecksWALReplayTornTailAnd65Shards(t *testing.T) {
 			if err != nil || !ctrl.BackgroundPaused {
 				t.Fatalf("control_state = (%+v, %v), want BackgroundPaused=true", ctrl, err)
 			}
-			if pausedAt, ok := ctrl.BackgroundPausedAtMicros.Get(); !ok || pausedAt != ids.EpochMicrosOf(t3) {
-				t.Fatalf("control_state.BackgroundPausedAtMicros = %v, want Some(%v)", ctrl.BackgroundPausedAtMicros, ids.EpochMicrosOf(t3))
+			if pausedAt, ok := ctrl.BackgroundPausedAtMicros.Get(); !ok || pausedAt != ids.EpochMicrosOf(clk.Now()) {
+				t.Fatalf("control_state.BackgroundPausedAtMicros = %v, want Some(%v)", ctrl.BackgroundPausedAtMicros, ids.EpochMicrosOf(clk.Now()))
 			}
 
 			sm1, err := statemachine.Open(mem, "/dst/shards/shard_1", statemachine.Options{

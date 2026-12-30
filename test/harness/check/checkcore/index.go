@@ -239,6 +239,7 @@ type HistoryIndex struct {
 	SendsOf                map[logentry.LSN][]int
 	LSNs                   []logentry.LSN
 	LeaderTime             map[logentry.LSN]time.Time
+	LeaderStamp            map[logentry.LSN]ids.Stamp
 	MultiShard             bool
 	ShardOf                map[logentry.LSN]ids.ShardID
 	BoundSteps             map[logentry.LSN][]history.Step

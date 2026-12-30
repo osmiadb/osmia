@@ -66,7 +66,7 @@ func TestAdjudicatorAgeUsesDeletableUpToOnceAndSizeIgnoresIt(t *testing.T) {
 		}
 
 		// Advance both W and D to event "b"'s max_age without deletable exceeding clk.
-		expB := emitB.CommitStamp.Time().Add(time.Hour)
+		expB := emitB.CommitTime.Add(time.Hour)
 		clk.add(expB.Sub(clk.Now()))
 		deletable = ids.EpochMicrosOf(expB)
 		ans = e.mustCommit(t, commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: maxAge})
@@ -127,7 +127,7 @@ func TestAdjudicatorAgeUsesDeletableUpToOnceAndSizeIgnoresIt(t *testing.T) {
 		if ans.NextDue.Date.IsSome() {
 			t.Fatalf("ConsumerExpire age wait set NextDue.Date=%v instead of DeleteDate", ans.NextDue.Date)
 		}
-		wantDel := opt.Some(termAns.CommitStamp.EpochMicros().Add(ids.DurationMicrosOf(time.Hour)))
+		wantDel := opt.Some(ids.EpochMicrosOf(termAns.CommitTime).Add(ids.DurationMicrosOf(time.Hour)))
 		if ans.NextDue.DeleteDate != wantDel {
 			t.Fatalf("ConsumerExpire NextDue.DeleteDate = %v, want %v", ans.NextDue.DeleteDate, wantDel)
 		}

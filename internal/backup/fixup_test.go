@@ -227,7 +227,6 @@ func TestApplyPreStartFixupTwoPassDMLAndLeases(t *testing.T) {
 	oldID, _ := ids.ParseDatabaseID("019512ef-0000-7000-8000-000000000501")
 	newID, _ := ids.ParseDatabaseID("019512ef-0000-7000-8000-000000000502")
 	tBase := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
-	metaCutTime := ids.EpochMicrosOf(tBase)
 	farFuture := fixupFixedClock{now: time.Date(2035, 6, 1, 0, 0, 0, 0, time.UTC)}
 	pausedAt := ids.EpochMicrosOf(tBase.Add(time.Minute))
 
@@ -525,7 +524,7 @@ func TestApplyPreStartFixupTwoPassDMLAndLeases(t *testing.T) {
 				r := rec
 				r.ProcessedRows = rows
 				r.StopSeq++
-				r.Status = jobfmt.StatusKilled{FinishedAt: metaCutTime}
+				r.Status = jobfmt.StatusKilled{FinishedAt: ids.EpochMicrosOf(farFuture.Now())}
 				b, eerr := jobfmt.EncodeJobRecord(r)
 				if eerr != nil {
 					t.Fatal(eerr)

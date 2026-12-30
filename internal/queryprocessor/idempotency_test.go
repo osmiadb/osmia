@@ -192,7 +192,7 @@ func TestTheRecordHoldsTheLeaderTimeOfItsEntry(t *testing.T) {
 	if !ok {
 		t.Fatal("the state has no record of the key")
 	}
-	at := lastEntry(t, e).LeaderTime.Time()
+	at := lastEntry(t, e).EntryDate().Time()
 	if r.Kind != idempotency.RecordOfExecuteTx || r.Hash != [sha256.Size]byte{7} || !r.Committed.Equal(at) || !r.Expires.Equal(at.Add(90*time.Minute)) || string(r.Response) != "response" {
 		t.Fatalf("the record is %+v, want a batch with the hash 7, the commit time %v, the expiry %v, and the response \"response\"", r, at, at.Add(90*time.Minute))
 	}
@@ -223,7 +223,7 @@ func TestARequestAtTheExpiryTimeRunsAgain(t *testing.T) {
 	batch(t, l, step(createIDs))
 	first := &keyedRun{key: "k", ttl: time.Hour, hash: 1, response: "first"}
 	first.ran(t, l, step(insert1))
-	exp := lastEntry(t, e).LeaderTime.Time().Add(time.Hour)
+	exp := lastEntry(t, e).EntryDate().Time().Add(time.Hour)
 	c.set(exp.Add(-time.Nanosecond))
 	(&keyedRun{key: "k", ttl: time.Hour, hash: 1, response: "x"}).replayed(t, l, "first", step(insert2))
 	c.set(exp)

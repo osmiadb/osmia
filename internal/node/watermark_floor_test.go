@@ -70,8 +70,11 @@ func TestWatermarkFloorSurvivesBackwardClockAcrossRestart(t *testing.T) {
 	if got := readWatermarkFloorFile(t, dir); !got.Equal(ids.StampOf(tHi).Time()) {
 		t.Fatalf("watermark-floor = %v, want %v", got, ids.StampOf(tHi).Time())
 	}
-	if got := n1.byID[shardmap.MetaID].currentAdj().LeaderTime(); !got.After(tHi) {
-		t.Fatalf("in-process LeaderTime after AdvanceWatermarkFloor = %v, want > %v", got, tHi)
+	if got := n1.byID[shardmap.MetaID].currentAdj().Stamp(); !got.Time().After(tHi) {
+		t.Fatalf("in-process Stamp after AdvanceWatermarkFloor = %v, want > %v", got.Time(), tHi)
+	}
+	if got := n1.byID[shardmap.MetaID].currentAdj().LeaderTime(); !got.Equal(tBase.Truncate(time.Microsecond)) {
+		t.Fatalf("in-process LeaderTime after AdvanceWatermarkFloor = %v, want %v", got, tBase.Truncate(time.Microsecond))
 	}
 	if err := n1.Close(t.Context(), true); err != nil {
 		t.Fatalf("close node 1: %v", err)
@@ -97,9 +100,9 @@ func TestWatermarkFloorSurvivesBackwardClockAcrossRestart(t *testing.T) {
 		_ = n2.Close(context.Background(), false)
 		t.Fatalf("committed LeaderTime after backward clock restart = (%v, %t), want > %v", got, ok, ids.StampOf(tHi))
 	}
-	if got := n2.byID[shardmap.GlobalID].currentAdj().LeaderTime(); !got.After(tHi) {
+	if got := n2.byID[shardmap.GlobalID].currentAdj().Stamp(); !got.Time().After(tHi) {
 		_ = n2.Close(context.Background(), false)
-		t.Fatalf("global LeaderTime after backward clock restart = %v, want > %v", got, tHi)
+		t.Fatalf("global Stamp after backward clock restart = %v, want > %v", got.Time(), tHi)
 	}
 	if err := n2.Close(t.Context(), true); err != nil {
 		t.Fatalf("close node 2: %v", err)
@@ -188,8 +191,8 @@ func TestWatermarkFloorSurvivesLockHandoff(t *testing.T) {
 	if _, err := n2.Lead(t.Context()); err != nil {
 		t.Fatalf("lead node 2: %v", err)
 	}
-	if got := n2.byID[shardmap.MetaID].currentAdj().LeaderTime(); !got.After(tHi) {
-		t.Fatalf("meta LeaderTime after lock handoff = %v, want > %v", got, tHi)
+	if got := n2.byID[shardmap.MetaID].currentAdj().Stamp(); !got.Time().After(tHi) {
+		t.Fatalf("meta Stamp after lock handoff = %v, want > %v", got.Time(), tHi)
 	}
 	closedCut, err := n2.ReserveClosedCut(t.Context())
 	if err != nil {

@@ -50,7 +50,6 @@ const (
 	ErrorOverSizeLimit             = "error_over_size_limit"
 	LeaderTimeGoesBack             = "leader_time_goes_back"
 	Uuidv7GoesBack                 = "uuidv7_goes_back"
-	NowGoesBack                    = "now_goes_back"
 	CommitWithoutFsync             = "commit_without_fsync"
 	IgnoreFailedFsync              = "ignore_failed_fsync"
 	HaltWritesStopping             = "halt_writes_stopping"

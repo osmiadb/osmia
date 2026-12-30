@@ -436,8 +436,9 @@ func (ev *Event) UnmarshalJSON(data []byte) error {
 // EntryRecord is an entry in the history. The keys, the values, and the
 // events of the load are text, so that a kept history is readable.
 type EntryRecord struct {
-	LeaderTime time.Time      `json:"leader_time"`
-	Effects    []EffectRecord `json:"effects"`
+	LeaderTime time.Time          `json:"leader_time"`
+	Date       opt.Val[time.Time] `json:"date,omitzero"`
+	Effects    []EffectRecord     `json:"effects"`
 }
 
 // EffectRecord is one mutation of an entry. Exactly one of its members is set.
@@ -476,6 +477,9 @@ type AppendRecord struct {
 // TablePut, a TableDelete, a TableDeleteRange, or a StreamAppend.
 func RecordOf(e logentry.Entry) (*EntryRecord, error) {
 	r := &EntryRecord{LeaderTime: e.LeaderTime.Time(), Effects: make([]EffectRecord, len(e.Mutations))}
+	if date, ok := e.Date.Get(); ok {
+		r.Date = opt.Some(date.Time())
+	}
 	for i, eff := range e.Mutations {
 		switch eff := eff.(type) {
 		case logentry.TablePut:
@@ -501,6 +505,9 @@ func RecordOf(e logentry.Entry) (*EntryRecord, error) {
 // exactly one member.
 func (r *EntryRecord) Entry() (logentry.Entry, error) {
 	e := logentry.Entry{LeaderTime: ids.StampOf(r.LeaderTime), Mutations: make([]logentry.Mutation, len(r.Effects))}
+	if date, ok := r.Date.Get(); ok {
+		e.Date = opt.Some(ids.EpochMicrosOf(date))
+	}
 	for i, eff := range r.Effects {
 		set := 0
 		if eff.Put != nil {

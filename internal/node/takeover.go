@@ -345,10 +345,7 @@ func applyRestoredTakeoverJobs(ctx context.Context, n *Node, identity ids.Databa
 	if err != nil {
 		return err
 	}
-	var metaAt ids.EpochMicros
-	if s, ok := n.meta.machine.Views().LeaderTime().Get(); ok {
-		metaAt = s.EpochMicros()
-	}
+	metaAt := n.termClock.Clock().Now()
 	metaSnap, serr := backup.ReadMetaJobSnapshot(mv, metaAt)
 	if err := errors.Join(serr, mv.Close()); err != nil {
 		return err

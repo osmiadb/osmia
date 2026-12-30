@@ -136,7 +136,7 @@ func TestAFiringAddsOneTickForTheLatestTime(t *testing.T) {
 		t.Fatalf("the firing after three times = %+v, want one tick and the next time %d", ans, schedMicros(4*time.Minute))
 	}
 	ticks := e.ticksOf(t, s)
-	now := ans.CommitStamp.Time().UnixMicro()
+	now := ans.CommitTime.UnixMicro()
 	if len(ticks) != 1 || ticks[0].ScheduledAt != schedMicros(3*time.Minute) || ticks[0].Trigger != logentry.TickCron || ticks[0].EmittedAt != ids.EpochMicros(now) || ticks[0].VisibleAt != ids.EpochMicros(now) {
 		t.Fatalf("the ticks are %+v, want one cron tick scheduled at %d and emitted at %d", ticks, schedMicros(3*time.Minute), now)
 	}

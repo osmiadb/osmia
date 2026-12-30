@@ -111,9 +111,9 @@ func (d *consumerDLQ) enforceDLQLimits(c *runConsumer, t *runCTenant, prefetch d
 }
 
 // putDeadLetter writes the event id of t, a tenant of c, with the record rec
-// in the DLQ at the leader time, whose position the DLQ holds: its key, its
+// in the DLQ at the entry date, whose position the DLQ holds: its key, its
 // keys by event ID and by ordering key, and the key of the oldest event of
-// the DLQ of t when it is the first, and counts it. The caller then applies
+// the DLQ of t when it is the first or earlier than the oldest, and counts it. The caller then applies
 // the limits of the DLQ (enforceDLQLimits), which raise the bound of the
 // bytes of each tenant to the bytes of t.
 func (d *consumerDLQ) putDeadLetter(c *runConsumer, t *runCTenant, id [16]byte, rec consumerkey.ConsumerDeadLetter) error {
@@ -137,7 +137,15 @@ func (d *consumerDLQ) putDeadLetter(c *runConsumer, t *runCTenant, id [16]byte, 
 		}
 		d.core.kv.PutConflict(byOrd, []byte{}, false)
 	}
-	if t.stats.DLQCount == 0 {
+	if t.stats.DLQCount == 0 || at < t.stats.OldestDLQAt {
+		if t.stats.DLQCount > 0 {
+			oldAge, err := consumerkey.ConsumerDLQAgeKey(c.id, t.stats.OldestDLQAt, t.tenant)
+			if err != nil {
+				return err
+			}
+			d.core.kv.DelConflict(oldAge)
+			c.dlq.age.Remove(oldAge)
+		}
 		t.stats.OldestDLQAt = at
 		age, err := consumerkey.ConsumerDLQAgeKey(c.id, at, t.tenant)
 		if err != nil {

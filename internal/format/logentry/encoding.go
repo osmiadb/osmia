@@ -37,6 +37,9 @@ func EncodeEntry(e Entry) ([]byte, error) {
 	if refLSN, ok := e.RefLSN.Get(); ok {
 		msg.RefLsn = new(uint64(refLSN))
 	}
+	if date, ok := e.Date.Get(); ok && date != e.LeaderTime.EpochMicros() {
+		msg.DateMicros = new(int64(date))
+	}
 	for i, eff := range e.Mutations {
 		var kind *internalv1.Effect
 		switch eff := eff.(type) {
@@ -128,6 +131,11 @@ func DecodeEntry(lsn LSN, data []byte) (Entry, error) {
 	}
 	if msg.RefLsn != nil {
 		e.RefLSN = opt.Some(LSN(*msg.RefLsn))
+	}
+	if msg.DateMicros != nil {
+		if date := ids.EpochMicros(*msg.DateMicros); date != e.LeaderTime.EpochMicros() {
+			e.Date = opt.Some(date)
+		}
 	}
 	if len(msg.Effects) > 0 {
 		e.Mutations = make([]Mutation, len(msg.Effects))

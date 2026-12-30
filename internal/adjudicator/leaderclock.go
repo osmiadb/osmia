@@ -8,13 +8,15 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
-// LeaderClock is the clock of the stamp: the strictly increasing logical
-// timestamp (HLC) in whole microseconds assigned to each entry.
+// LeaderClock owns both the monotonic stamp (HLC) and the wall-clock date W
+// in whole microseconds.
 //
-// Next computes max(last + 1us, W, cause + 1us), where W is the OS clock
-// rounded down to whole microseconds. Now moves last up to W without taking a
-// stamp, so no later entry receives a stamp before a time the server returned.
-// ReserveClosedTime closes last so the next stamp is strictly after it.
+// The date is always W rounded down to whole microseconds. Next reads W once
+// and returns (max(last + 1us, W, cause + 1us), W), updating last to the new
+// stamp. Now returns W and still moves last up to W without taking a stamp, so
+// no later stamp precedes a date that was given out. StampNow returns
+// max(last, W) and moves last up to W. ReserveClosedTime closes last so the
+// next stamp is strictly after it.
 //
 // The LeaderClock also gives the UUIDs of version 7, so that their
 // milliseconds follow the stamp (NewV7). When a UUID needs a millisecond after
@@ -41,33 +43,44 @@ func NewLeaderClock(base clock.Clock, floor opt.Val[ids.Stamp]) *LeaderClock {
 	return &LeaderClock{base: base, last: floor, ids: v7}
 }
 
-// peekNow returns the later of W and the last stamp without moving last.
-func (l *LeaderClock) peekNow() ids.Stamp {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	t := ids.StampOf(l.base.Now())
-	if last, ok := l.last.Get(); ok && t < last && !defectOn(defectLeaderTimeGoesBack) {
-		return last
-	}
-	return t
+// peekDate returns W in whole microseconds without moving last.
+func (l *LeaderClock) peekDate() ids.EpochMicros {
+	return ids.EpochMicrosOf(l.base.Now())
 }
 
-// Now returns the later of W and the last stamp, moving last up to W without
-// taking a stamp.
-func (l *LeaderClock) Now() ids.Stamp {
+// StampNow returns the later of W and the last stamp, moving last up to W
+// without taking a stamp.
+func (l *LeaderClock) StampNow() ids.Stamp {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.now()
+	return l.stampNow()
+}
+
+// Now returns the date W in whole microseconds and moves last stamp up to W
+// without taking a stamp, so no later stamp precedes a date given out.
+func (l *LeaderClock) Now() ids.EpochMicros {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	w := l.base.Now()
+	date := ids.EpochMicrosOf(w)
+	t := ids.StampOf(w)
+	if last, ok := l.last.Get(); !ok || t > last || defectOn(defectLeaderTimeGoesBack) {
+		l.last = opt.Some(t)
+	}
+	return date
 }
 
 // MonoNow returns the monotonic reading of the clock under the LeaderClock.
 func (l *LeaderClock) MonoNow() clock.Mono { return l.base.MonoNow() }
 
-// Next returns max(last + 1us, W, cause + 1us) and records it as last.
-func (l *LeaderClock) Next(cause opt.Val[ids.Stamp]) ids.Stamp {
+// Next reads W once and returns (max(last + 1us, W, cause + 1us), W),
+// recording the returned stamp as last.
+func (l *LeaderClock) Next(cause opt.Val[ids.Stamp]) (ids.Stamp, ids.EpochMicros) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	t := ids.StampOf(l.base.Now())
+	w := l.base.Now()
+	date := ids.EpochMicrosOf(w)
+	t := ids.StampOf(w)
 	if last, ok := l.last.Get(); ok && !defectOn(defectLeaderTimeGoesBack) {
 		if next := last.Next(); next > t {
 			t = next
@@ -79,22 +92,22 @@ func (l *LeaderClock) Next(cause opt.Val[ids.Stamp]) ids.Stamp {
 		}
 	}
 	l.last = opt.Some(t)
-	return t
+	return t, date
 }
 
 // ReserveClosedTime closes all stamps at or before the returned stamp. Under
-// mu, it reads closed from now and sets last to closed + 1us so every
-// subsequent call to Now or Next returns a stamp strictly after closed.
+// mu, it reads closed from stampNow and sets last to closed + 1us so every
+// subsequent stamp is strictly after closed.
 func (l *LeaderClock) ReserveClosedTime() ids.Stamp {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	closed := l.now()
+	closed := l.stampNow()
 	l.last = opt.Some(closed.Next())
 	return closed
 }
 
-// now is Now for a caller that holds mu.
-func (l *LeaderClock) now() ids.Stamp {
+// stampNow is StampNow for a caller that holds mu.
+func (l *LeaderClock) stampNow() ids.Stamp {
 	t := ids.StampOf(l.base.Now())
 	if last, ok := l.last.Get(); ok && t < last && !defectOn(defectLeaderTimeGoesBack) {
 		return last

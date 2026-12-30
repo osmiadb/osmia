@@ -450,6 +450,16 @@ func isPreKeyReason(reason string) bool {
 	return false
 }
 
+func deadlinePassed(h *checkcore.HistoryIndex, lsn logentry.LSN, expiry time.Time) bool {
+	if !h.LeaderTime[lsn].Before(expiry) {
+		return true
+	}
+	if stamp, ok := h.LeaderStamp[lsn]; ok && !stamp.Time().Before(expiry) {
+		return true
+	}
+	return false
+}
+
 func canReadRecord(h *checkcore.HistoryIndex, i int, e keyEpoch, lower, upper logentry.LSN) bool {
 	if e.commitLSN > upper {
 		return false
@@ -463,7 +473,7 @@ func canReadRecord(h *checkcore.HistoryIndex, i int, e keyEpoch, lower, upper lo
 	if e.purgeLSN > 0 && lower >= e.purgeLSN {
 		return false
 	}
-	if !wallClockMovedAt(h, i) && lower > 0 && !h.LeaderTime[lower].Before(e.expiry) {
+	if !wallClockMovedAt(h, i) && lower > 0 && deadlinePassed(h, lower, e.expiry) {
 		return false
 	}
 	return true
@@ -634,7 +644,7 @@ func CheckKeysWithAuth(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyInde
 				continue
 			}
 			purged := epochs[k].purgeLSN > 0 && epochs[k].purgeLSN < epochs[k+1].commitLSN
-			expired := epochs[k].ttl > 0 && !epochs[k+1].commitTime.Before(epochs[k].expiry)
+			expired := epochs[k].ttl > 0 && deadlinePassed(h, epochs[k+1].commitLSN, epochs[k].expiry)
 			if !purged && !expired {
 				f.AddViolation("TX-6", "the key %q of the tenant %q committed at LSN %d and again at LSN %d before its record expired or was purged", b.key, b.tenant, epochs[k].commitLSN, epochs[k+1].commitLSN)
 			}
@@ -663,7 +673,7 @@ func CheckKeysWithAuth(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyInde
 				continue
 			}
 			for _, e := range epochs {
-				if lower > 0 && e.commitLSN <= lower && (e.nextLSN == 0 || lower < e.nextLSN) && (e.purgeLSN == 0 || lower < e.purgeLSN) && !h.LeaderTime[lower].Before(e.expiry) {
+				if lower > 0 && e.commitLSN <= lower && (e.nextLSN == 0 || lower < e.nextLSN) && (e.purgeLSN == 0 || lower < e.purgeLSN) && deadlinePassed(h, lower, e.expiry) {
 					f.RecordScene(checkcore.SceneResendAfterTTL, 1)
 					break
 				}
@@ -765,7 +775,7 @@ func reportDeadZoneReplay(h *checkcore.HistoryIndex, f *checkcore.Findings, op h
 			f.AddViolation("TX-6", "operation %d got the first response of the key %q of the tenant %q replayed from LSN %d after an earlier request with the key ran anew", op.ID, key, tenant, e.commitLSN)
 			return
 		}
-		if lower > 0 && !h.LeaderTime[lower].Before(e.expiry) {
+		if lower > 0 && deadlinePassed(h, lower, e.expiry) {
 			f.AddViolation("TX-6", "operation %d got the first response of the key %q of the tenant %q replayed, and it started after the commit at LSN %d with the leader time %s, after the expiry %s of the record of the key", op.ID, key, tenant, lower, h.LeaderTime[lower].UTC().Format(time.RFC3339Nano), e.expiry.UTC().Format(time.RFC3339Nano))
 			return
 		}
@@ -904,7 +914,7 @@ func beforeExpiryOnShard(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyIn
 		if !h.OnShard(lsn, shard) {
 			continue
 		}
-		if start, ok := h.CommitStart(idx, lsn); ok && start > end && h.LeaderTime[lsn].Before(expiry) {
+		if start, ok := h.CommitStart(idx, lsn); ok && start > end && !deadlinePassed(h, lsn, expiry) {
 			return true
 		}
 	}

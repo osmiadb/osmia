@@ -1187,7 +1187,7 @@ func readBatch(v KVView, g outboxkey.OutboxGroup) (b batch, found bool, err erro
 			return b, false, fmt.Errorf("the payload of an event of EMIT ASYNC INTO has another event ID or commit time than its key in the order of its group")
 		}
 		ev := logentry.StreamEvent{
-			EventID: p.EventID, EmittedAt: p.EmittedAtMicros.EpochMicros(),
+			EventID: p.EventID, EmittedAt: p.Date(),
 			Payload: logentry.NewEventBytes(p.Columns), CausedBy: p.CausedBy,
 		}
 		if key, ok := p.OrderingKey.Get(); ok {

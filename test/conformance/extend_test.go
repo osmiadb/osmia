@@ -252,7 +252,7 @@ func TestFreezeAndAdvanceByExactAckWaitEndsDelivery(t *testing.T) {
 			cl := newClient(t, startIn(t, c.configuration), c.entryPoint)
 			cl.execDDL(t,
 				sqlStep("CREATE STREAM jobs "+globalEvents),
-				sqlStep("CREATE CONSUMER w ON jobs WITH (ack_wait = '10 seconds', max_deliver = 3, retry_delay_min = '1 minute', retry_delay_max = '1 minute')"),
+				sqlStep("CREATE CONSUMER w ON jobs SET ack_wait = 10s, max_deliver = 3, retry_delay_min = 1m, retry_delay_max = 1m"),
 			)
 			freezeClock(t, cl)
 			cl.emitIn(t, "", emitStep("job"))

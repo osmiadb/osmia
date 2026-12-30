@@ -39,13 +39,18 @@ func TestParseInterval(t *testing.T) {
 		in   string
 		want time.Duration
 	}{
-		{"14 days", 14 * 24 * time.Hour},
-		{"1 day", 24 * time.Hour},
-		{"30 minutes", 30 * time.Minute},
-		{"1 day 2 hours 30 seconds", 26*time.Hour + 30*time.Second},
-		{"1.5 seconds", 1500 * time.Millisecond},
-		{"-1 hour -30 minutes", -90 * time.Minute},
-		{"2 milliseconds 3 microseconds", 2003 * time.Microsecond},
+		{"0s", 0},
+		{"-0s", 0},
+		{"14d", 14 * 24 * time.Hour},
+		{"1d", 24 * time.Hour},
+		{"30m", 30 * time.Minute},
+		{"1d2h30s", 26*time.Hour + 30*time.Second},
+		{"1.5s", 1500 * time.Millisecond},
+		{"-1h30m", -90 * time.Minute},
+		{"2ms3us", 2003 * time.Microsecond},
+		{"0.0000000003125d", 27 * time.Microsecond},
+		{"1.000000000000000000000s", time.Second},
+		{"0000000000000000000000000001us", time.Microsecond},
 	}
 	for _, c := range cases {
 		got, err := ParseInterval(c.in)
@@ -53,15 +58,31 @@ func TestParseInterval(t *testing.T) {
 			t.Errorf("ParseInterval(%q) = %v, %v; want %v", c.in, got, err, c.want)
 		}
 	}
+	const badForm = "does not match the unit form"
 	for in, want := range map[string]string{
-		"":                             "an interval is terms",
-		"14":                           "an interval is terms",
-		"14  days":                     "an interval is terms",
-		"1.5 microseconds":             "finer than a microsecond",
-		"1 Day":                        "is not a decimal number and one of the units",
-		"x days":                       "is not a decimal number and one of the units",
-		"99999999999999999999 s":       "is not a decimal number and one of the units",
-		"99999999999999999999 seconds": "value out of range",
+		"":                       badForm,
+		"-":                      badForm,
+		"14":                     badForm,
+		"14 days":                badForm,
+		"2w":                     badForm,
+		"1.5h30m":                badForm,
+		"1m2h":                   badForm,
+		"1h1h":                   badForm,
+		"1D":                     badForm,
+		"+1s":                    badForm,
+		"- 1s":                   badForm,
+		"--1s":                   badForm,
+		" 1s":                    badForm,
+		"1s ":                    badForm,
+		".5s":                    badForm,
+		"1.s":                    badForm,
+		"1e3s":                   badForm,
+		"00:00:30":               badForm,
+		"1.5us":                  "fraction of a microsecond",
+		"0.0000005s":             "fraction of a microsecond",
+		"0.0000000000001d":       "fraction of a microsecond",
+		"150000d":                "out of range",
+		"99999999999999999999us": "out of range",
 	} {
 		if _, err := ParseInterval(in); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("ParseInterval(%q) error = %v, want %q", in, err, want)

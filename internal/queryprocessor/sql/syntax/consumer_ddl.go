@@ -14,8 +14,7 @@ type CreateConsumer struct {
 	StartAt    ConsumerStart
 	StartValue Expr
 	// Settings is nil when the statement writes no settings clause.
-	Settings     []*Setting
-	SettingsForm SettingsForm
+	Settings []*Setting
 }
 
 // ConsumerStart is the initial position of a CREATE CONSUMER.
@@ -32,10 +31,9 @@ const (
 // AlterConsumer is ALTER CONSUMER ... SET <name> = <expr>, .... Settings is
 // not empty.
 type AlterConsumer struct {
-	At           int
-	Name         *ObjectName
-	Settings     []*Setting
-	SettingsForm SettingsForm
+	At       int
+	Name     *ObjectName
+	Settings []*Setting
 }
 
 // DropConsumer is DROP CONSUMER. CASCADE drops what DROP CONSUMER drops
@@ -99,7 +97,7 @@ func (p *parser) createConsumer() *CreateConsumer {
 			p.unexpected("LATEST, EARLIEST, or TIMESTAMP")
 		}
 	}
-	c.Settings, c.SettingsForm = p.parseOptionalCreateSettings()
+	c.Settings = p.parseOptionalCreateSettings()
 	return c
 }
 
@@ -108,7 +106,7 @@ func (p *parser) alterConsumer() *AlterConsumer {
 	a := &AlterConsumer{At: p.advance().pos}
 	p.expectKeyword("CONSUMER")
 	a.Name = p.objectName("the name of a consumer")
-	a.Settings, a.SettingsForm = p.parseAlterSettings()
+	a.Settings = p.parseSettingsClause()
 	return a
 }
 

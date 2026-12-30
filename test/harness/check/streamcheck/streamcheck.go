@@ -69,8 +69,8 @@ import (
 //     of the events of a Stream and a tenant, and of a Stream and no tenant,
 //     grow in the commit order.
 //   - EV-9: after each committed entry, the visible and the scheduled
-//     events of a Stream on a shard have at most its max_size bytes, and
-//     those of each tenant at most its max_size_per_tenant. The size of an
+//     events of a Stream on a shard have at most its max_bytes bytes, and
+//     those of each tenant at most its max_bytes_per_tenant. The size of an
 //     event is the bytes of its payload, and of the name and the value of
 //     each header. The events of a Queue that wait or are in process are in
 //     the state of the Queue, whose limits the checks of the Consumers
@@ -1056,9 +1056,9 @@ func (sc *Checker) checkLimits(env Env, lsn logentry.LSN, touched map[heldScope]
 		n := sc.bytes[s]
 		switch {
 		case !s.tenant && spec.MaxSize > 0 && n > spec.MaxSize:
-			env.Findings.AddViolation("EV-9", "after the committed entry at LSN %d, the Stream %s holds %d bytes of events on the shard %q, more than its max_size of %d bytes", lsn, spec.Name, n, s.shard, spec.MaxSize)
+			env.Findings.AddViolation("EV-9", "after the committed entry at LSN %d, the Stream %s holds %d bytes of events on the shard %q, more than its max_bytes of %d bytes", lsn, spec.Name, n, s.shard, spec.MaxSize)
 		case s.tenant && s.hasTenant && spec.MaxSizePerTenant > 0 && n > spec.MaxSizePerTenant:
-			env.Findings.AddViolation("EV-9", "after the committed entry at LSN %d, the Stream %s holds %d bytes of events of the tenant %s, more than its max_size_per_tenant of %d bytes", lsn, spec.Name, n, s.id, spec.MaxSizePerTenant)
+			env.Findings.AddViolation("EV-9", "after the committed entry at LSN %d, the Stream %s holds %d bytes of events of the tenant %s, more than its max_bytes_per_tenant of %d bytes", lsn, spec.Name, n, s.id, spec.MaxSizePerTenant)
 		}
 	}
 }

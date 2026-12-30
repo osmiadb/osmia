@@ -302,7 +302,7 @@ func TestTheChecksOfTheConsumersFollowTheRedriveCountOfAnInsertIntoTheDLQ(t *tes
 }
 
 // The DLQ deletes its oldest events when an event that INSERT INTO
-// dead_letters() puts in it passes its dead_letter_max_size, and not
+// dead_letters() puts in it passes its dead_letter_max_bytes, and not
 // otherwise.
 func TestTheChecksOfTheConsumersTakeAnInsertIntoTheDLQThatPassesItsMaxSize(t *testing.T) {
 	for _, size := range []uint32{600 << 10, 100} {

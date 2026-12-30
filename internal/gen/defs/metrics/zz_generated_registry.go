@@ -1707,7 +1707,7 @@ type OsmiaBufferMaxSizeBytesMetric struct {
 // RegisterOsmiaBufferMaxSizeBytes registers the gauge osmia_buffer_max_size_bytes in r.
 // It fails when r has the metric already.
 func (r *Registry) RegisterOsmiaBufferMaxSizeBytes() (*OsmiaBufferMaxSizeBytesMetric, error) {
-	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_buffer_max_size_bytes", Help: "The value of the `max_size` setting of the Stream, the Queue, or the Schedule"}, []string{"object_type", "schema_name", "object_name"})
+	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_buffer_max_size_bytes", Help: "The value of the `max_bytes` setting of the Stream, the Queue, or the Schedule"}, []string{"object_type", "schema_name", "object_name"})
 	if err := r.reg.Register(v); err != nil {
 		return nil, err
 	}
@@ -1725,7 +1725,7 @@ func (m *OsmiaBufferMaxSizeBytesMetric) Set(objectType, schemaName, objectName s
 // When f fails, r cannot collect the metric.
 // It fails when r has the metric already.
 func (r *Registry) RegisterOsmiaBufferMaxSizeBytesFunc(f func(add func(objectType, schemaName, objectName string, n float64)) error) error {
-	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_buffer_max_size_bytes", "The value of the `max_size` setting of the Stream, the Queue, or the Schedule", []string{"object_type", "schema_name", "object_name"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
+	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_buffer_max_size_bytes", "The value of the `max_bytes` setting of the Stream, the Queue, or the Schedule", []string{"object_type", "schema_name", "object_name"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
 		return f(func(objectType, schemaName, objectName string, n float64) { add(n, objectType, schemaName, objectName) })
 	}})
 }

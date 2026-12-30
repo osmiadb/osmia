@@ -182,27 +182,29 @@ func stepUnit(text string) (timeval.Unit, bool) {
 }
 
 // fillTimeBucket checks STEP of f for the key key, a call of time_bucket:
-// a positive interval literal or string literal, which the width of the call
+// a positive interval literal, which the width of the call
 // has when the query runs. f has no TIME ZONE.
 func (b binder) fillTimeBucket(f *syntax.Fill, key *syntax.Call, sc *scope, out *Fill) error {
-	if !isFillStepSyntax(f.Step) {
-		return typerule.Mismatch(f.Step.Pos(), dberr.Sprintf("STEP of FILL takes an interval literal or a string literal"))
+	var raw string
+	switch s := f.Step.(type) {
+	case *syntax.Literal:
+		if s.Kind != syntax.LiteralInterval {
+			return typerule.Mismatch(f.Step.Pos(), dberr.Sprintf("STEP of FILL for time_bucket takes an interval literal"))
+		}
+		raw = s.Text.Raw()
+	case *syntax.Unary:
+		lit, ok := typerule.NegativeInterval(s)
+		if !ok {
+			return typerule.Mismatch(f.Step.Pos(), dberr.Sprintf("STEP of FILL for time_bucket takes an interval literal"))
+		}
+		raw = "-" + lit.Text.Raw()
+	default:
+		return typerule.Mismatch(f.Step.Pos(), dberr.Sprintf("STEP of FILL for time_bucket takes an interval literal"))
 	}
 	if f.TimeZone != nil {
 		return fillError(f.TimeZone.Pos(), dberr.Sprintf("FILL of a key of time_bucket takes no TIME ZONE"))
 	}
-	var iv timeval.Interval
-	var err error
-	switch s := f.Step.(type) {
-	case *syntax.Literal:
-		if s.Kind == syntax.LiteralInterval {
-			iv, err = timeval.ParseUnitInterval(s.Text.Raw())
-		} else {
-			iv, err = timeval.ParseInterval(s.Text.Raw())
-		}
-	case *syntax.Unary:
-		iv, err = timeval.ParseUnitInterval("-" + s.X.(*syntax.Literal).Text.Raw())
-	}
+	iv, err := timeval.ParseUnitInterval(raw)
 	if err != nil {
 		if e, ok := errors.AsType[*dberr.Error](err); ok {
 			return e.Within(fmt.Sprintf("STEP of FILL at the offset %d", f.Step.Pos()))

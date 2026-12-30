@@ -321,34 +321,22 @@ func TestApplyEventSettings(t *testing.T) {
 			errSubstr: "not an interval literal",
 		},
 		{
-			name:    "stream legacy max_size accepts quoted string",
-			base:    newSeededStream,
-			setting: eventSetting("max_size", syntax.LiteralString, "8 MiB"),
-			check: func(t *testing.T, d sqlmodel.EventDef) {
-				if got, want := d.Stream.MaxSize, opt.Some[uint64](8<<20); got != want {
-					t.Errorf("MaxSize = %v, want %v", got, want)
-				}
-			},
+			name:      "queue ack_wait rejects string literal",
+			base:      newSeededQueue,
+			setting:   eventSetting("ack_wait", syntax.LiteralString, "10 seconds"),
+			errSubstr: "not an interval literal",
 		},
 		{
-			name:    "queue legacy max_size accepts quoted string",
-			base:    newSeededQueue,
-			setting: eventSetting("max_size", syntax.LiteralString, "8 MiB"),
-			check: func(t *testing.T, d sqlmodel.EventDef) {
-				if got, want := d.Queue.MaxSize, opt.Some[uint64](8<<20); got != want {
-					t.Errorf("MaxSize = %v, want %v", got, want)
-				}
-			},
+			name:      "stream rejects removed max_size alias",
+			base:      newSeededStream,
+			setting:   eventSetting("max_size", syntax.LiteralSize, "8MiB"),
+			errSubstr: "max_size",
 		},
 		{
-			name:    "queue legacy max_inflight accepts integer literal",
-			base:    newSeededQueue,
-			setting: eventSetting("max_inflight", syntax.LiteralInt, "4"),
-			check: func(t *testing.T, d sqlmodel.EventDef) {
-				if got, want := d.Queue.MaxInflight, opt.Some[uint64](4); got != want {
-					t.Errorf("MaxInflight = %v, want %v", got, want)
-				}
-			},
+			name:      "queue rejects removed max_inflight alias",
+			base:      newSeededQueue,
+			setting:   eventSetting("max_inflight", syntax.LiteralInt, "4"),
+			errSubstr: "max_inflight",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

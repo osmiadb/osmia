@@ -833,9 +833,9 @@ func TestRejectsABrokenSource(t *testing.T) {
 		{
 			name: "an interval default with an unknown unit",
 			edit: func(t *testing.T, dir string) {
-				replace(t, dir, "defs/serverflags.txtpb", "14 days", "2 weeks")
+				replace(t, dir, "defs/serverflags.txtpb", "14d", "2w")
 			},
-			want: "defs/serverflags.txtpb: item 11: the default value \"2 weeks\" of the flag \"--backup-retention\" is not a value of the kind KIND_INTERVAL: the term \"2 weeks\" is not a decimal number and one of the units day, hour, minute, second, millisecond, and microsecond",
+			want: "defs/serverflags.txtpb: item 11: the default value \"2w\" of the flag \"--backup-retention\" is not a value of the kind KIND_INTERVAL: the INTERVAL text does not match the unit form such as 1h30m, 500ms, or 0s",
 		},
 		{
 			name: "a URL default with no scheme",

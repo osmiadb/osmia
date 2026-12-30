@@ -806,7 +806,7 @@ func (d *streamDecider) deliveryFull(s *runStream, t *runTenant, lim commitreque
 	}
 	if most, ok := lim.MaxSizePerTenant.Get(); ok && t.tenant.HasTenant() && !fits(used, size, most) {
 		testport.Scene(sceneTenantQuotaRejected)
-		return dberr.NewMsg(reasons.TenantQuotaExceeded, dberr.Sprintf("the receiver tenant has %d bytes of events in the %s %s that it cannot delete, and an event of EMIT ASYNC INTO of %d bytes would pass the max_size_per_tenant of %d bytes", used, kind, nameMsg, size, most), meta...)
+		return dberr.NewMsg(reasons.TenantQuotaExceeded, dberr.Sprintf("the receiver tenant has %d bytes of events in the %s %s that it cannot delete, and an event of EMIT ASYNC INTO of %d bytes would pass the max_bytes_per_tenant of %d bytes", used, kind, nameMsg, size, most), meta...)
 	}
 	_, used = s.shard.Events()
 	if lim.DropOldest {
@@ -814,7 +814,7 @@ func (d *streamDecider) deliveryFull(s *runStream, t *runTenant, lim commitreque
 	}
 	most, _ := lim.MaxSize.Get()
 	testport.Scene(sceneStreamFullRejected)
-	return dberr.NewMsg(reasons.BufferFull, dberr.Sprintf("the %s %s has %d bytes of events on the shard that it cannot delete, and an event of EMIT ASYNC INTO of %d bytes would pass its max_size of %d bytes", kind, nameMsg, used, size, most), meta...)
+	return dberr.NewMsg(reasons.BufferFull, dberr.Sprintf("the %s %s has %d bytes of events on the shard that it cannot delete, and an event of EMIT ASYNC INTO of %d bytes would pass its max_bytes of %d bytes", kind, nameMsg, used, size, most), meta...)
 }
 
 // PreloadAllocSeq gathers the shard stats and stream end needed by AllocSeq.
@@ -941,11 +941,11 @@ func (d *streamDecider) QueueFits(id logentry.StreamID, tn keyspace.Tenant, name
 	meta := []dberr.FieldValue{objectType, dberr.FieldIdent(reasons.MetadataObjectName, name)}
 	if _, b := st.stats.Events(); tn.HasTenant() && !fitsLimit(b, size, lim.MaxSizePerTenant) {
 		most, _ := lim.MaxSizePerTenant.Get()
-		return kvstage.Fault[struct{}](dberr.NewMsg(reasons.TenantQuotaExceeded, dberr.Sprintf("the tenant has %d bytes of events in the queue %s, and %d bytes more would pass its max_size_per_tenant of %d bytes", b, name, size, most), meta...))
+		return kvstage.Fault[struct{}](dberr.NewMsg(reasons.TenantQuotaExceeded, dberr.Sprintf("the tenant has %d bytes of events in the queue %s, and %d bytes more would pass its max_bytes_per_tenant of %d bytes", b, name, size, most), meta...))
 	}
 	if _, b := s.shard.Events(); !fitsLimit(b, size, lim.MaxSize) {
 		most, _ := lim.MaxSize.Get()
-		return kvstage.Fault[struct{}](dberr.NewMsg(reasons.BufferFull, dberr.Sprintf("the %s %s has %d bytes of events on the shard, and %d bytes more would pass its max_size of %d bytes", kind, name, b, size, most), meta...))
+		return kvstage.Fault[struct{}](dberr.NewMsg(reasons.BufferFull, dberr.Sprintf("the %s %s has %d bytes of events on the shard, and %d bytes more would pass its max_bytes of %d bytes", kind, name, b, size, most), meta...))
 	}
 	return kvstage.Ready(struct{}{})
 }

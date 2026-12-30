@@ -84,7 +84,7 @@ func TestAlterTableErrors(t *testing.T) {
 		{"ALTER TABLE t ADD PRIMARY KEY (a)", "PRIMARY", "expected COLUMN, INDEX, LINK, CONSTRAINT, UNIQUE, CHECK, or ON DELETE, found a reserved word"},
 		{"ALTER TABLE t ADD CONSTRAINT pk PRIMARY KEY (a)", "PRIMARY", "expected UNIQUE or CHECK, found a reserved word"},
 		{"ALTER TABLE t ADD INDEX (a, b)", ",", "expected ')', found ','"},
-		{"ALTER TABLE t DROP c", "c", "expected COLUMN, INDEX, LINK, CONSTRAINT, TTL, or ON DELETE, found a name"},
+		{"ALTER TABLE t DROP c", "c", "expected COLUMN, INDEX, LINK, CONSTRAINT, or ON DELETE, found a name"},
 		{"ALTER TABLE t DROP INDEX i", "i", "expected '(', found a name"},
 		{"ALTER TABLE t RENAME a TO b", "a", "expected COLUMN, found a name"},
 		{"ALTER TABLE t RENAME COLUMN a b", "b", "expected TO, found a name"},
@@ -141,8 +141,8 @@ func TestTableSetTTLLowering(t *testing.T) {
 	}
 	ctNew := pNew.Statement.(*CreateTable)
 	const wantCreate = "(create-table t (column id INT64) (column at TIMESTAMP) (primary-key (id)) (ttl (+ at 1d)))"
-	if ctNew.SettingsForm != SettingsClauseSet || len(ctNew.InTupleTTLs) != 1 || ctNew.InTupleTTLs[0].Text != "at + 1d" || dump(ctNew) != wantCreate {
-		t.Fatalf("CREATE TABLE lowering mismatch:\n got=%s (form=%v text=%q)\nwant=%s", dump(ctNew), ctNew.SettingsForm, ctNew.InTupleTTLs[0].Text, wantCreate)
+	if len(ctNew.Settings) != 1 || len(ctNew.InTupleTTLs) != 1 || ctNew.InTupleTTLs[0].Text != "at + 1d" || dump(ctNew) != wantCreate {
+		t.Fatalf("CREATE TABLE lowering mismatch:\n got=%s (settings=%d text=%q)\nwant=%s", dump(ctNew), len(ctNew.Settings), ctNew.InTupleTTLs[0].Text, wantCreate)
 	}
 
 	pAltNew, err := Parse("ALTER TABLE t SET ttl = at + 1d")
@@ -151,8 +151,8 @@ func TestTableSetTTLLowering(t *testing.T) {
 	}
 	atNew := pAltNew.Statement.(*AlterTable)
 	const wantAlter = "(alter-table t (set-ttl (+ at 1d)))"
-	if atNew.SettingsForm != SettingsClauseSet || atNew.Action != AlterSetTTL || atNew.TTLText != "at + 1d" || dump(atNew) != wantAlter {
-		t.Fatalf("ALTER TABLE SET ttl mismatch:\n got=%s (form=%v text=%q)\nwant=%s", dump(atNew), atNew.SettingsForm, atNew.TTLText, wantAlter)
+	if len(atNew.Settings) != 1 || atNew.Action != AlterSetTTL || atNew.TTLText != "at + 1d" || dump(atNew) != wantAlter {
+		t.Fatalf("ALTER TABLE SET ttl mismatch:\n got=%s (settings=%d text=%q)\nwant=%s", dump(atNew), len(atNew.Settings), atNew.TTLText, wantAlter)
 	}
 
 	pDropNew, err := Parse("ALTER TABLE t SET ttl = NULL")
@@ -172,7 +172,7 @@ func TestTableSetTTLLowering(t *testing.T) {
 			t.Fatalf("CREATE SET %s: %v", kw, err)
 		}
 		ct := pCreate.Statement.(*CreateTable)
-		if ct.SettingsForm != SettingsClauseSet || len(ct.InTupleTTLs) != 1 || ct.InTupleTTLs[0].Text != "at + 1d" || dump(ct) != wantCreate {
+		if len(ct.Settings) != 1 || len(ct.InTupleTTLs) != 1 || ct.InTupleTTLs[0].Text != "at + 1d" || dump(ct) != wantCreate {
 			t.Fatalf("CREATE SET %s lowering mismatch: dump=%s ttls=%+v", kw, dump(ct), ct.InTupleTTLs)
 		}
 
@@ -181,7 +181,7 @@ func TestTableSetTTLLowering(t *testing.T) {
 			t.Fatalf("ALTER SET %s: %v", kw, err)
 		}
 		at := pAlter.Statement.(*AlterTable)
-		if at.SettingsForm != SettingsClauseSet || at.Action != AlterSetTTL || at.TTLText != "at + 1d" || dump(at) != wantAlter {
+		if len(at.Settings) != 1 || at.Action != AlterSetTTL || at.TTLText != "at + 1d" || dump(at) != wantAlter {
 			t.Fatalf("ALTER SET %s lowering mismatch: dump=%s action=%v text=%q", kw, dump(at), at.Action, at.TTLText)
 		}
 

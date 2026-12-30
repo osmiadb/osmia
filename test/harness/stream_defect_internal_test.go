@@ -27,8 +27,8 @@ func TestRunFaultsReportsAStreamSeqThatDoesNotGrow(t *testing.T) {
 }
 
 // TestRunFaultsReportsAStreamOverItsLimits runs a burst on a server with a
-// defect of the Adjudicator: an EMIT checks neither max_size nor
-// max_size_per_tenant. The burst emits more bytes than the limit of 1 MiB
+// defect of the Adjudicator: an EMIT checks neither max_bytes nor
+// max_bytes_per_tenant. The burst emits more bytes than the limit of 1 MiB
 // of ev_reject, which then holds more bytes than its limit, and the history
 // check reports EV-9.
 func TestRunFaultsReportsAStreamOverItsLimits(t *testing.T) {

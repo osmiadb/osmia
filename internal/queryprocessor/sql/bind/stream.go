@@ -426,7 +426,7 @@ func (b ddlBinder) bindCreateStream(s *syntax.CreateStream) (Statement, error) {
 	if def.Schema, err = b.eventSchema(&s.EventDef, n.full, catalog.KindStream); err != nil {
 		return nil, err
 	}
-	if err := setEventSettings(def, s.Settings, s.SettingsForm, ddlsettings.Create); err != nil {
+	if err := setEventSettings(def, s.Settings, ddlsettings.Create); err != nil {
 		return nil, err
 	}
 	return &CreateStream{Namespace: n.ns, Name: n.name, Full: n.full, Def: def}, nil

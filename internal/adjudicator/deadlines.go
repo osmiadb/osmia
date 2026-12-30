@@ -8,7 +8,7 @@ package adjudicator
 // earliest monotonic end as NextDue.
 //
 // Work that is due at once is no deadline: a DLQ over its
-// dead_letter_max_size, which the change of the catalog that lowers the
+// dead_letter_max_bytes, which the change of the catalog that lowers the
 // limit leaves, and the rest of the work of a request whose answer says
 // More.
 type DeadlineKind uint8

@@ -63,7 +63,7 @@ func TestALiteralOfEachFormHasItsType(t *testing.T) {
 
 // A literal that a statement writes to a column takes the type of the
 // column, when the type holds its value: a number exactly, or the nearest
-// FLOAT64, and a string the types UUID, TIMESTAMP, DATE, INTERVAL, and JSON.
+// FLOAT64, and a string the types UUID, TIMESTAMP, DATE, and JSON.
 // An operand of a comparison takes the type of the other operand in the same
 // way. A literal that the type does not hold fails, and no other type takes
 // a literal: the statement fails with TYPE_MISMATCH.

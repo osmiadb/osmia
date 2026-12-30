@@ -15,7 +15,6 @@ func (p *parser) createTable() *CreateTable {
 	c.Scope, c.ScopeAt, c.TenantKey = p.parseTrailingScope(true)
 	if isWord(p.peek(), "SET") {
 		c.Settings = p.parseSettingsClause()
-		c.SettingsForm = SettingsClauseSet
 		lowerCreateTableTTL(p, c)
 	}
 	return c
@@ -57,8 +56,6 @@ func (p *parser) tableElements(c *SchemaElements) {
 			c.Indexes = append(c.Indexes, p.indexDef())
 		case p.startsLink():
 			c.Links = append(c.Links, p.linkDef())
-		case isWord(t, "TTL") && p.peekAt(1).kind == tLParen:
-			parseLegacyTableTTL(p, c)
 		case isKeyword(t, "ON") && isWord(p.peekAt(1), "DELETE"):
 			parseTableOnDeleteEmit(p, c)
 		default:

@@ -7,7 +7,7 @@
 //     columns and decoded values.
 //   - ALTER STREAM and ALTER QUEUE entries write matching shapes, origin
 //     defaults (TX-7 for DEFAULT NOW()), settings, and renames (TX-2).
-//   - Appended events stay within max_size and max_size_per_tenant of the
+//   - Appended events stay within max_bytes and max_bytes_per_tenant of the
 //     pre-commit definition (EV-9).
 //   - Reads return event values matching at least one definition in the read
 //     window, respect tenant scoping (TN-1) and visibility windows (EV-5),

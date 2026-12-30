@@ -27,22 +27,22 @@ var Token = Schema{
 	},
 }
 
-// CheckToken validates the settings list of CREATE TOKEN or ALTER TOKEN
-// written in form. For Create, both role and sha256 are required. For Alter,
+// CheckToken validates the settings list of CREATE TOKEN or ALTER TOKEN.
+// For Create, both role and sha256 are required. For Alter,
 // at least one setting is required. NULL for role or sha256 fails with
 // INVALID_VALUE.
-func CheckToken(op Op, list []*syntax.Setting, form syntax.SettingsForm) (map[string]Value, error) {
+func CheckToken(op Op, list []*syntax.Setting) (map[string]Value, error) {
 	s := &Token
 	if op == Alter && len(list) == 0 {
 		return nil, dberr.New(reasons.InvalidRequest, "ALTER TOKEN requires at least one setting (role, sha256, or expires_at)")
 	}
-	values, err := s.Check(op, list, form)
+	values, err := s.Check(op, list)
 	if err != nil {
 		return nil, err
 	}
 	if op == Create {
 		for _, req := range []string{"role", "sha256"} {
-			if !s.written(list, form, req) {
+			if !s.written(list, req) {
 				return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("CREATE TOKEN has no setting %s; write SET role = '<role>', sha256 = '<64 lowercase hex>'", settingMsg(req)))
 			}
 		}

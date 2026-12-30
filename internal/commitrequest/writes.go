@@ -19,7 +19,7 @@ const (
 	MaxOrderingKeyBytes = 255
 	MaxEventNameBytes   = 255
 	// MaxCompletedEvictPerSettle is the maximum number of oldest completed_event
-	// records that one settlement deletes inline to stay within completed_max_size.
+	// records that one settlement deletes inline to stay within completed_max_bytes.
 	MaxCompletedEvictPerSettle = 8
 )
 
@@ -148,7 +148,7 @@ func queueBound(b *writeBound, st ids.ObjectID, tenant keyspace.Tenant, part int
 
 // completedBound adds to b the most bytes that recording one 0x26 terminal
 // record (including overwriting a prior REDRIVE record) and evicting up to
-// MaxCompletedEvictPerSettle oldest records for completed_max_size can write.
+// MaxCompletedEvictPerSettle oldest records for completed_max_bytes can write.
 // Evicted records may belong to any tenant on the shard, so eviction key
 // lengths use a maximum-length tenant ID of the same tenant type.
 func completedBound(b *writeBound, c ids.ObjectID, tenant keyspace.Tenant) {
@@ -214,7 +214,7 @@ func completedBound(b *writeBound, c ids.ObjectID, tenant keyspace.Tenant) {
 // none, so each record counts the longest reason.
 //
 // A move to the DLQ can also delete the oldest events of the DLQ, to keep
-// it within dead_letter_max_size_per_tenant and dead_letter_max_size.
+// it within dead_letter_max_bytes_per_tenant and dead_letter_max_bytes.
 // MaxWrites does not count those deletions: the limits of the DLQ decide
 // them, as DROP_OLDEST and max_age decide the deletions of events for an
 // EMIT, and one move to the DLQ makes at most 1000 of them.

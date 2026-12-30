@@ -51,7 +51,7 @@ func TestAdjudicatorAgeUsesDeletableUpToOnceAndSizeIgnoresIt(t *testing.T) {
 			t.Fatalf("StreamExpire NextDue.DeleteDate = %v, want %v", ans.NextDue.DeleteDate, wantDel)
 		}
 
-		// Size limit (max_size) still deletes immediately even while D is behind W.
+		// Size limit (max_bytes) still deletes immediately even while D is behind W.
 		emitB := e.mustCommit(t, e.emit(1, "b", 20, commitrequest.StreamLimits{MaxSize: opt.Some[uint64](80), DropOldest: true}))
 		raw, ok := e.streamKeys()[string(streamkey.StreamShardStatsKey(1))]
 		if !ok {
@@ -62,7 +62,7 @@ func TestAdjudicatorAgeUsesDeletableUpToOnceAndSizeIgnoresIt(t *testing.T) {
 			t.Fatal(err)
 		}
 		if st.VisibleCount != 1 {
-			t.Fatalf("max_size with D behind W left VisibleCount=%d, want 1", st.VisibleCount)
+			t.Fatalf("max_bytes with D behind W left VisibleCount=%d, want 1", st.VisibleCount)
 		}
 
 		// Advance both W and D to event "b"'s max_age without deletable exceeding clk.

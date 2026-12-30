@@ -161,7 +161,7 @@ osmia migrate diff drop_legacy_code --drop invoices.legacy_code
 | 既定値の違い。`NULL` を許すようにする変更。名目型と基底スカラー型の間の変更（`STRING` から `STRING` 基底のテナント型への変更は既存のテーブルでは `START JOB ALTER TABLE ...` を書き、Stream・Queue では止まる）。`DECIMAL` の桁を広げる変更。生成列を普通の列にする変更。テーブルの行と列の `TTL` の違い | 変える文を書く |
 | `NULL` を許さないようにする変更 | 既存のテーブルでは `START JOB ALTER TABLE ...` を書く。Stream・Queue では変える文がないため止まる |
 | 宣言にだけある、索引、リンク（`LINK`）、ユニーク制約、`CHECK` 制約 | 既定の非強制リンク（`ENFORCED` なしの `LINK`）は即座に終わる `ALTER { TABLE \| STREAM \| QUEUE } ... ADD LINK ...` を書く。既存のテーブルへの索引と既存列を参照する `CHECK` 制約、および既存テーブルへの強制リンク `LINK ... ENFORCED`・ユニーク制約は `START JOB ALTER TABLE ... ADD ...` を書く（既存のテーブルで同じ `diff` で追加する列だけを参照してその追加時の既定値で満たされる `CHECK` 制約、および既存の Stream・Queue でその条件を満たす `CHECK` 制約は即座に終わる `ALTER ... ADD CHECK` を書き、既存の Stream・Queue で既存列を参照する `CHECK` 制約は止まる。既存のテーブルに構成列の索引と `LINK ... ENFORCED` の両方を足す場合は、[リンクと索引](tables.ja.md#リンクと索引)の前提条件を満たすため `START JOB ALTER TABLE ... ADD INDEX (<列>)` のファイルを `START JOB ALTER TABLE ... ADD LINK ... ENFORCED` のファイルより先に出す） |
-| Stream、Queue、Consumer、Schedule の `WITH` 設定項目の違い | `ALTER ... SET` を書く。宣言から外した項目には、既定値を書く |
+| Table、Stream、Queue、Consumer、Schedule の `SET` 設定項目の違い | `ALTER ... SET` を書く。`120s` と `2m`、`1.5GiB` と `1536MiB` のように意味的に等価な値は差とみなさない。宣言から外した項目には、`= DEFAULT` ではなく解決済みの既定値リテラルを書く |
 | 宣言にだけある削除フック（`ON DELETE EMIT INTO`） | 既存のテーブルには、既存の行を検証するジョブ `START JOB ALTER TABLE ... ADD ON DELETE ...` を書く（[変更できるもの](schema-changes.ja.md#変更できるもの)）。ディレクトリの側にだけある削除フックを消す文は、そのジョブより後のファイルに並べる |
 | 名前が同じで、定義が違う削除フック | 差分を作らず、エラーにする。既存のテーブルへの追加はジョブであり、同じ名前の消去と追加を 1 つの `ExecuteCatalogTx` で入れ替えられないためである。消してから足すと、その間の削除がイベントを発行しない。新しい定義を別の名前で宣言すれば、上の 2 行の規則で、新しい削除フックを足した後に古いものを消す |
 | ディレクトリの側にだけある、索引、リンク（`LINK`）、制約、削除フック、権限、ロール、名目型、空の名前空間 | 消す文を書く（索引は `ALTER TABLE ... DROP INDEX (<列>)`、リンクは `ALTER { TABLE \| STREAM \| QUEUE } ... DROP LINK <リンク名>`、制約は `ALTER { TABLE \| STREAM \| QUEUE } ... DROP CONSTRAINT <制約名>`、削除フックは `ALTER TABLE ... DROP ON DELETE <名前>`。強制リンクとその構成列の索引を一緒に消すときに `DEPENDENTS_EXIST` にならないよう、`DROP LINK` を `DROP INDEX` より先に並べる） |
@@ -437,7 +437,7 @@ osmia migrate up --baseline 20261130120000
 osmia schema inspect > schema.sql
 ```
 
-* DB の定義を、宣言の形の SQL で、標準出力に書く（[スキーマの宣言](#スキーマの宣言)）。
+* DB の定義を、宣言の形の SQL で、標準出力に書く（[スキーマの宣言](#スキーマの宣言)）。既定値と等しい設定項目は省略し、期間は正規形（`0s`、`1d2h30s` など）、バイト容量は整数で表せる最大の 2 進単位（`B`、`KiB`、`MiB`、`GiB`、`TiB`）で出力する。
 * 出力は、宣言としてそのまま使える。
 * 次のものは、出力しない。
   * トークン、トークン発行元

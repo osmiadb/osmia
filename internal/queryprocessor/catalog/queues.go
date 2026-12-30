@@ -71,8 +71,8 @@ func (q *Queue) Clone() *Queue {
 // validate checks that q is a definition that a build can read and write:
 // it has an object ID and a valid EventSchema, each size limit that it has is
 // at least StreamMaxSizeMinBytes and each that it does not have is 0, it has
-// max_size_per_tenant and max_inflight_per_tenant only with TENANT KEY and
-// max_inflight only without it, and each setting of its deliveries is within
+// max_bytes_per_tenant and max_delivering_per_tenant only with TENANT KEY and
+// max_delivering only without it, and each setting of its deliveries is within
 // the bounds of the settings of a Consumer.
 func (q *Queue) validate() error {
 	if q.ID == 0 {
@@ -85,7 +85,7 @@ func (q *Queue) validate() error {
 	for _, l := range []struct {
 		name string
 		val  opt.Val[uint64]
-	}{{"max_size", q.MaxSize}, {"max_size_per_tenant", q.MaxSizePerTenant}} {
+	}{{"max_bytes", q.MaxSize}, {"max_bytes_per_tenant", q.MaxSizePerTenant}} {
 		if bytes, ok := l.val.Get(); ok && bytes < StreamMaxSizeMinBytes {
 			return fmt.Errorf("%s has a %s of %d bytes, less than the lowest %d", owner, l.name, bytes, StreamMaxSizeMinBytes)
 		}
@@ -93,13 +93,13 @@ func (q *Queue) validate() error {
 	tenant := q.Schema.HasTenant()
 	switch {
 	case q.MaxSizePerTenant.IsSome() && !tenant:
-		return fmt.Errorf("%s has a max_size_per_tenant and no TENANT KEY", owner)
+		return fmt.Errorf("%s has a max_bytes_per_tenant and no TENANT KEY", owner)
 	case q.DeadLetterMaxSizePerTenant.IsSome() && !tenant:
-		return fmt.Errorf("%s has a dead_letter_max_size_per_tenant and no TENANT KEY", owner)
+		return fmt.Errorf("%s has a dead_letter_max_bytes_per_tenant and no TENANT KEY", owner)
 	case tenant && (!q.MaxInflightPerTenant.IsSome() || q.MaxInflight.IsSome()):
-		return fmt.Errorf("%s has TENANT KEY, a max_inflight_per_tenant of %d, and a max_inflight of %d", owner, orZero(q.MaxInflightPerTenant), orZero(q.MaxInflight))
+		return fmt.Errorf("%s has TENANT KEY, a max_delivering_per_tenant of %d, and a max_delivering of %d", owner, orZero(q.MaxInflightPerTenant), orZero(q.MaxInflight))
 	case !tenant && (!q.MaxInflight.IsSome() || q.MaxInflightPerTenant.IsSome()):
-		return fmt.Errorf("%s has no TENANT KEY, a max_inflight_per_tenant of %d, and a max_inflight of %d", owner, orZero(q.MaxInflightPerTenant), orZero(q.MaxInflight))
+		return fmt.Errorf("%s has no TENANT KEY, a max_delivering_per_tenant of %d, and a max_delivering of %d", owner, orZero(q.MaxInflightPerTenant), orZero(q.MaxInflight))
 	}
 	if err := q.DeliveryPolicy.validate(owner); err != nil {
 		return err
@@ -153,11 +153,11 @@ func queue(id ObjectID, msg *internalv1.QueueDescriptor) (*Queue, error) {
 	if err != nil {
 		return nil, err
 	}
-	maxSize, err := present(owner, "max_size", msg.GetHasMaxSize(), msg.GetMaxSizeBytes())
+	maxSize, err := present(owner, "max_bytes", msg.GetHasMaxSize(), msg.GetMaxSizeBytes())
 	if err != nil {
 		return nil, err
 	}
-	maxSizePerTenant, err := present(owner, "max_size_per_tenant", msg.GetHasMaxSizePerTenant(), msg.GetMaxSizePerTenantBytes())
+	maxSizePerTenant, err := present(owner, "max_bytes_per_tenant", msg.GetHasMaxSizePerTenant(), msg.GetMaxSizePerTenantBytes())
 	if err != nil {
 		return nil, err
 	}

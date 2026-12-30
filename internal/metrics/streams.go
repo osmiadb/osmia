@@ -25,7 +25,7 @@ type Buffer struct {
 	// Events is the number of the events that the Stream or the Queue
 	// keeps, and SizeBytes their size.
 	Events, SizeBytes uint64
-	// MaxSizeBytes is the setting max_size, when set.
+	// MaxSizeBytes is the setting max_bytes, when set.
 	MaxSizeBytes opt.Val[uint64]
 	// EmittedEvents is the number of the events that entries emitted since
 	// the node began to lead. An event that an INSERT INTO dead_letters()
@@ -36,7 +36,7 @@ type Buffer struct {
 // ObserveBuffers makes the metrics osmia_buffer_events,
 // osmia_buffer_size_bytes, osmia_buffer_max_size_bytes, and
 // osmia_emitted_events_total return the numbers that read returns, at each
-// scrape: one series for each Stream and each Queue. One with no max_size
+// scrape: one series for each Stream and each Queue. One with no max_bytes
 // has no series of osmia_buffer_max_size_bytes. Before the server sets it,
 // the metrics have no series. When read fails, /metrics answers 500.
 func (r *Registry) ObserveBuffers(read func() ([]Buffer, error)) { r.buffers.Store(&read) }

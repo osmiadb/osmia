@@ -64,7 +64,7 @@ Meta Shard のカタログに記録されたマイグレーションの版ごと
 
 Meta Shard のカタログに定義されたテーブルごとに 1 行を返す（データシャードへの問い合わせを行わない静的な定義ビューである。行数と容量の稼働集計は [`system.table_stats`](#systemtable_stats) で返し、実装する Milestone で旧 `table_kind`・`time_index_column`・`ttl_interval`・`row_count`・`size_bytes`・`is_shared`・`tenant_column` を [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) から除く）。
 
-* 列は、`schema_name`（`STRING`）、`table_name`（`STRING`）、`scope`（`STRING`：`'TENANT'`、`'GLOBAL'`、または `'SHARED'`）、`tenant_type`（`Nullable(STRING)`、`<schema>.<type>`、`scope = 'TENANT'` 以外では `NULL`）、`tenant_key_column`（`Nullable(STRING)`、`scope = 'TENANT'` 以外では `NULL`）、および行の `TTL` の式 `ttl_expr`（`Nullable(STRING)`、未設定では `NULL`）である。
+* 列は、`schema_name`（`STRING`）、`table_name`（`STRING`）、`scope`（`STRING`：`'TENANT'`、`'GLOBAL'`、または `'SHARED'`）、`tenant_type`（`Nullable(STRING)`、`<schema>.<type>`、`scope = 'TENANT'` 以外では `NULL`）、`tenant_key_column`（`Nullable(STRING)`、`scope = 'TENANT'` 以外では `NULL`）、および行の `TTL` の式 `ttl`（`Nullable(STRING)`、未設定では `NULL`）である。
 
 ### `system.table_stats`
 
@@ -128,7 +128,7 @@ Meta Shard のカタログに定義されたテーブルごとに 1 行を返す
 
 Meta Shard のカタログに定義された Stream ごとに 1 行を返す（データシャードへの問い合わせを行わない静的な定義ビューである。稼働集計は [`system.stream_stats`](#systemstream_stats) で返し、実装する Milestone で旧 `retention`・`cron*`・`event_count`・`size_bytes`・`utilization_pct`・`unmatched_*`・`scheduled_event_count`・`next_scheduled_at` を [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) から除く）。
 
-* 列は、`schema_name`（`STRING`）、`stream_name`（`STRING`）、`scope`（`STRING`：`'TENANT'` または `'GLOBAL'`）、`tenant_type`（`Nullable(STRING)`、`<schema>.<type>`、グローバル Stream では `NULL`）、`tenant_key_column`（`Nullable(STRING)`、グローバル Stream では `NULL`）、`max_age`（`Nullable(INTERVAL)`）、`max_size_bytes`（`Nullable(UINT64)`）、`max_size_per_tenant_bytes`（`Nullable(UINT64)`）、`on_full`（`STRING`：`'REJECT'` または `'DROP_OLDEST'`）である。
+* 列は、`schema_name`（`STRING`）、`stream_name`（`STRING`）、`scope`（`STRING`：`'TENANT'` または `'GLOBAL'`）、`tenant_type`（`Nullable(STRING)`、`<schema>.<type>`、グローバル Stream では `NULL`）、`tenant_key_column`（`Nullable(STRING)`、グローバル Stream では `NULL`）、`max_age`（`Nullable(INTERVAL)`）、`max_bytes`（`Nullable(UINT64)`）、`max_bytes_per_tenant`（`Nullable(UINT64)`）、`on_full`（`STRING`：`'REJECT'` または `'DROP_OLDEST'`）である。
 
 ### `system.stream_stats`
 
@@ -146,25 +146,25 @@ Stream ごとの全体稼働集計を 1 行ずつ返す（クラスタ・全体�
 
 Meta Shard のカタログに定義された Queue ごとに 1 行を返す（[`CREATE QUEUE`](queues.ja.md#create-queue)。静的な定義ビューであり、一時停止状態と稼働集計は [`system.queue_stats`](#systemqueue_stats) で返す）。
 
-* 列は、`schema_name`（`STRING`）、`queue_name`（`STRING`）、`scope`（`STRING`：`'TENANT'` または `'GLOBAL'`）、`tenant_type`（`Nullable(STRING)`）、`tenant_key_column`（`Nullable(STRING)`）、および設定列（`max_size_bytes` `Nullable(UINT64)`、`max_size_per_tenant_bytes` `Nullable(UINT64)`、`max_inflight_per_tenant` `Nullable(UINT64)`、`max_inflight` `Nullable(UINT64)`、`ack_wait` `INTERVAL`、`max_deliver` `UINT64`、`max_defer` `UINT64`、`retry_delay_min` `INTERVAL`、`retry_delay_max` `INTERVAL`、`dead_letter_max_age` `Nullable(INTERVAL)`、`dead_letter_max_size_bytes` `Nullable(UINT64)`、`dead_letter_max_size_per_tenant_bytes` `Nullable(UINT64)`、`completed_max_age` `INTERVAL`、`completed_max_size_bytes` `UINT64`）である（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
+* 列は、`schema_name`（`STRING`）、`queue_name`（`STRING`）、`scope`（`STRING`：`'TENANT'` または `'GLOBAL'`）、`tenant_type`（`Nullable(STRING)`）、`tenant_key_column`（`Nullable(STRING)`）、および設定列（`max_bytes` `Nullable(UINT64)`、`max_bytes_per_tenant` `Nullable(UINT64)`、`max_delivering_per_tenant` `Nullable(UINT64)`、`max_delivering` `Nullable(UINT64)`、`ack_wait` `INTERVAL`、`max_deliver` `UINT64`、`max_defer` `UINT64`、`retry_delay_min` `INTERVAL`、`retry_delay_max` `INTERVAL`、`dead_letter_max_age` `Nullable(INTERVAL)`、`dead_letter_max_bytes` `Nullable(UINT64)`、`dead_letter_max_bytes_per_tenant` `Nullable(UINT64)`、`completed_max_age` `INTERVAL`、`completed_max_bytes` `UINT64`）である。
 
 ### `system.queue_stats`
 
 Queue ごとの一時停止状態と全体稼働集計を 1 行ずつ返す（クラスタ・全体稼働ビュー。バッファ保持に関わる列は [`system.stream_stats`](#systemstream_stats) と、配信・DLQ・完了記録に関わる列は [`system.consumer_stats`](#systemconsumer_stats) と 1 対 1 で一致する。実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
 
-* 列は、`schema_name`（`STRING`）、`queue_name`（`STRING`）、`scope`（`STRING`：`'TENANT'` または `'GLOBAL'`）、`state`（`STRING`：`'ACTIVE'` または `'PAUSED'`。[一時停止](queues.ja.md#一時停止)）、`paused_at`（`Nullable(TIMESTAMP)`）、`worker_count`（`UINT64`）、`pending_count`（`UINT64`）、`inflight_count`（`UINT64`：処理中合計 `delivering_count + retry_waiting_count + deferred_count`）、`delivering_count`（`UINT64`：現在配信中の件数）、`retry_waiting_count`（`UINT64`：再配信待ちの件数）、`deferred_count`（`UINT64`：`DEFER` 先送り待ちの件数）、`size_bytes`（`UINT64`）、`utilization_pct`（`Nullable(FLOAT64)`：`max_size_bytes` に対する使用率 `0..100` で上限なしなら `NULL`）、`oldest_pending_age`（`Nullable(INTERVAL)`）、`blocked_ordering_key_count`（`UINT64`）、`scheduled_event_count`（`UINT64`）、`next_scheduled_at`（`Nullable(TIMESTAMP)`）、`dead_letter_count`（`UINT64`）、`dead_letter_size_bytes`（`UINT64`）、`dead_letter_held_bytes`（`UINT64`：DLQ の容量の上限が数える容量。[DLQ](consumers.ja.md#dlq)）、`dead_letter_dropped_count`（`UINT64`：`dead_letter_max_age`、`dead_letter_max_size_per_tenant`、または `dead_letter_max_size` により DLQ から自動削除された累計件数）、`completed_count`（`UINT64`）、`completed_size_bytes`（`UINT64`）である。
+* 列は、`schema_name`（`STRING`）、`queue_name`（`STRING`）、`scope`（`STRING`：`'TENANT'` または `'GLOBAL'`）、`state`（`STRING`：`'ACTIVE'` または `'PAUSED'`。[一時停止](queues.ja.md#一時停止)）、`paused_at`（`Nullable(TIMESTAMP)`）、`worker_count`（`UINT64`）、`pending_count`（`UINT64`）、`inflight_count`（`UINT64`：処理中合計 `delivering_count + retry_waiting_count + deferred_count`）、`delivering_count`（`UINT64`：現在配信中の件数）、`retry_waiting_count`（`UINT64`：再配信待ちの件数）、`deferred_count`（`UINT64`：`DEFER` 先送り待ちの件数）、`size_bytes`（`UINT64`）、`utilization_pct`（`Nullable(FLOAT64)`：`max_bytes` に対する使用率 `0..100` で上限なしなら `NULL`）、`oldest_pending_age`（`Nullable(INTERVAL)`）、`blocked_ordering_key_count`（`UINT64`）、`scheduled_event_count`（`UINT64`）、`next_scheduled_at`（`Nullable(TIMESTAMP)`）、`dead_letter_count`（`UINT64`）、`dead_letter_size_bytes`（`UINT64`）、`dead_letter_held_bytes`（`UINT64`：DLQ の容量の上限が数える容量。[DLQ](consumers.ja.md#dlq)）、`dead_letter_dropped_count`（`UINT64`：`dead_letter_max_age`、`dead_letter_max_bytes_per_tenant`、または `dead_letter_max_bytes` により DLQ から自動削除された累計件数）、`completed_count`（`UINT64`）、`completed_size_bytes`（`UINT64`）である。
 
 ### `system.queue_tenants`
 
 `TENANT KEY` を宣言した Queue とテナントの組ごとに 1 行を返す（テナント別パーティションビュー：モード ① の `tenant = (T, id)` 指定、またはモード ③ の `CROSS TENANT <query>` で読む）。グローバル Queue の全体集計は [`system.queue_stats`](#systemqueue_stats) で返すため `tenant IS NULL` の行は持たない。バッファ保持に関わる列は [`system.stream_tenants`](#systemstream_tenants) と、配信・DLQ・完了記録に関わる列は [`system.consumer_tenants`](#systemconsumer_tenants) と 1 対 1 で一致する。
 
-* 列は、`schema_name`（`STRING`）、`queue_name`（`STRING`）、`tenant_type`（`STRING`、`<schema>.<type>`）、`tenant`（`STRING`）、`pending_count`（`UINT64`）、`inflight_count`（`UINT64`）、`delivering_count`（`UINT64`）、`retry_waiting_count`（`UINT64`）、`deferred_count`（`UINT64`）、`size_bytes`（`UINT64`）、`utilization_pct`（`Nullable(FLOAT64)`：`max_size_per_tenant_bytes` に対する使用率 `0..100` で上限なしなら `NULL`）、`oldest_pending_age`（`Nullable(INTERVAL)`）、`blocked_ordering_key_count`（`UINT64`）、`scheduled_event_count`（`UINT64`）、`next_scheduled_at`（`Nullable(TIMESTAMP)`）、`dead_letter_count`（`UINT64`）、`dead_letter_size_bytes`（`UINT64`）、`dead_letter_held_bytes`（`UINT64`：DLQ の容量の上限がそのテナントについて数える容量）、`completed_count`（`UINT64`）、`completed_size_bytes`（`UINT64`）である（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
+* 列は、`schema_name`（`STRING`）、`queue_name`（`STRING`）、`tenant_type`（`STRING`、`<schema>.<type>`）、`tenant`（`STRING`）、`pending_count`（`UINT64`）、`inflight_count`（`UINT64`）、`delivering_count`（`UINT64`）、`retry_waiting_count`（`UINT64`）、`deferred_count`（`UINT64`）、`size_bytes`（`UINT64`）、`utilization_pct`（`Nullable(FLOAT64)`：`max_bytes_per_tenant` に対する使用率 `0..100` で上限なしなら `NULL`）、`oldest_pending_age`（`Nullable(INTERVAL)`）、`blocked_ordering_key_count`（`UINT64`）、`scheduled_event_count`（`UINT64`）、`next_scheduled_at`（`Nullable(TIMESTAMP)`）、`dead_letter_count`（`UINT64`）、`dead_letter_size_bytes`（`UINT64`）、`dead_letter_held_bytes`（`UINT64`：DLQ の容量の上限がそのテナントについて数える容量）、`completed_count`（`UINT64`）、`completed_size_bytes`（`UINT64`）である。
 
 ### `system.consumers`
 
 Meta Shard のカタログに定義された Consumer ごとに 1 行を返す（データシャードへの問い合わせを行わない静的な定義ビューである。一時停止状態と稼働集計は [`system.consumer_stats`](#systemconsumer_stats) で返し、実装する Milestone で旧稼働列と `state`・`paused_at`・`filter` を [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) から移す）。
 
-* 設定項目の列は [`CREATE CONSUMER`](consumers.ja.md#create-consumer) の `WITH` 設定リストと 1 対 1 に対応する（`filter` は持たず、`max_inflight_per_tenant` はグローバル Stream の Consumer では `NULL`、`max_inflight` は `TENANT KEY` Stream の Consumer では `NULL`、`max_defer` は `UINT64`、`completed_max_age` は `INTERVAL`、完了記録の容量上限は `max_size_bytes`・`dead_letter_max_size_bytes` と同じ命名規則の **`completed_max_size_bytes`**（`UINT64`）で返す。作成時専用の `START AT` は列を持たない）。
+* 設定項目の列は [`CREATE CONSUMER`](consumers.ja.md#create-consumer) の `SET` 設定リストと 1 対 1 に対応する（`filter` は持たず、`max_delivering_per_tenant` はグローバル Stream の Consumer では `NULL`、`max_delivering` は `TENANT KEY` Stream の Consumer では `NULL`、`max_defer` は `UINT64`、`completed_max_age` は `INTERVAL`、完了記録の容量上限は `completed_max_bytes`（`UINT64`）、DLQ の容量上限は `dead_letter_max_bytes`・`dead_letter_max_bytes_per_tenant`（`Nullable(UINT64)`）で返す。作成時専用の `START AT` は列を持たない）。
 
 ### `system.consumer_stats`
 
@@ -186,13 +186,13 @@ Consumer ごとの一時停止状態と全体稼働集計を 1 行ずつ返す�
 
 Meta Shard のカタログに定義された Schedule ごとに 1 行を返す（[`CREATE SCHEDULE`](schedules.ja.md#create-schedule)。静的な定義ビューであり、一時停止状態、発火の進み具合、および稼働集計は [`system.schedule_stats`](#systemschedule_stats) で返す）。
 
-* 列は、`schema_name`（`STRING`）、`schedule_name`（`STRING`）、および設定列（`cron` `STRING`、`time_zone` `STRING`、`max_size_bytes` `UINT64`、`max_inflight` `UINT64`、`ack_wait` `INTERVAL`、`max_deliver` `UINT64`、`max_defer` `UINT64`、`retry_delay_min` `INTERVAL`、`retry_delay_max` `INTERVAL`、`dead_letter_max_age` `Nullable(INTERVAL)`、`dead_letter_max_size_bytes` `Nullable(UINT64)`、`completed_max_age` `INTERVAL`、`completed_max_size_bytes` `UINT64`）である。設定列は `WITH (...)` の項目と 1 対 1 に対応する（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
+* 列は、`schema_name`（`STRING`）、`schedule_name`（`STRING`）、および設定列（`cron` `STRING`、`time_zone` `STRING`、`max_bytes` `UINT64`、`max_delivering` `UINT64`、`ack_wait` `INTERVAL`、`max_deliver` `UINT64`、`max_defer` `UINT64`、`retry_delay_min` `INTERVAL`、`retry_delay_max` `INTERVAL`、`dead_letter_max_age` `Nullable(INTERVAL)`、`dead_letter_max_bytes` `Nullable(UINT64)`、`completed_max_age` `INTERVAL`、`completed_max_bytes` `UINT64`）である。設定列は `SET` の項目と 1 対 1 に対応する。
 
 ### `system.schedule_stats`
 
 Schedule ごとの一時停止状態、発火の進み具合、および全体稼働集計を 1 行ずつ返す（クラスタ・全体稼働ビュー。配信・DLQ・完了記録に関わる列は [`system.queue_stats`](#systemqueue_stats) の同じ名前の列と同じ意味を持つ。実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
 
-* 列は、`schema_name`（`STRING`）、`schedule_name`（`STRING`）、`state`（`STRING`：`'ACTIVE'` または `'PAUSED'`。[一時停止](schedules.ja.md#一時停止)）、`paused_at`（`Nullable(TIMESTAMP)`）、`next_at`（`Nullable(TIMESTAMP)`：次の予定の時刻。過去の時刻は、積めずに待っていることを表す）、`blocked_reason`（`Nullable(STRING)`：`'BUFFER_FULL'`、`'DISK_FULL'`、または `NULL`）、`last_scheduled_at`（`Nullable(TIMESTAMP)`：最後に数えた予定の時刻）、`skipped_count`（`UINT64`：[自動発火の規則](schedules.ja.md#自動発火の規則)が数える出さなかった回の累計）、`last_skip_reason`（`Nullable(STRING)`：最後に出さなかった回の理由。`'MISSED'`、`'STILL_RUNNING'`、または出さなかった回がなければ `NULL`）、`worker_count`（`UINT64`）、`pending_count`（`UINT64`）、`inflight_count`（`UINT64`：処理中合計 `delivering_count + retry_waiting_count + deferred_count`）、`delivering_count`（`UINT64`）、`retry_waiting_count`（`UINT64`）、`deferred_count`（`UINT64`）、`size_bytes`（`UINT64`）、`utilization_pct`（`FLOAT64`：`max_size_bytes` に対する使用率 `0..100`）、`oldest_pending_age`（`Nullable(INTERVAL)`）、`dead_letter_count`（`UINT64`）、`dead_letter_size_bytes`（`UINT64`）、`dead_letter_dropped_count`（`UINT64`）、`completed_count`（`UINT64`）、`completed_size_bytes`（`UINT64`）である。
+* 列は、`schema_name`（`STRING`）、`schedule_name`（`STRING`）、`state`（`STRING`：`'ACTIVE'` または `'PAUSED'`。[一時停止](schedules.ja.md#一時停止)）、`paused_at`（`Nullable(TIMESTAMP)`）、`next_at`（`Nullable(TIMESTAMP)`：次の予定の時刻。過去の時刻は、積めずに待っていることを表す）、`blocked_reason`（`Nullable(STRING)`：`'BUFFER_FULL'`、`'DISK_FULL'`、または `NULL`）、`last_scheduled_at`（`Nullable(TIMESTAMP)`：最後に数えた予定の時刻）、`skipped_count`（`UINT64`：[自動発火の規則](schedules.ja.md#自動発火の規則)が数える出さなかった回の累計）、`last_skip_reason`（`Nullable(STRING)`：最後に出さなかった回の理由。`'MISSED'`、`'STILL_RUNNING'`、または出さなかった回がなければ `NULL`）、`worker_count`（`UINT64`）、`pending_count`（`UINT64`）、`inflight_count`（`UINT64`：処理中合計 `delivering_count + retry_waiting_count + deferred_count`）、`delivering_count`（`UINT64`）、`retry_waiting_count`（`UINT64`）、`deferred_count`（`UINT64`）、`size_bytes`（`UINT64`）、`utilization_pct`（`FLOAT64`：`max_bytes` に対する使用率 `0..100`）、`oldest_pending_age`（`Nullable(INTERVAL)`）、`dead_letter_count`（`UINT64`）、`dead_letter_size_bytes`（`UINT64`）、`dead_letter_dropped_count`（`UINT64`）、`completed_count`（`UINT64`）、`completed_size_bytes`（`UINT64`）である。
 
 ## ジョブ・実行中クエリ
 
@@ -281,7 +281,7 @@ KILL WATCH $watch_id;
 -- 直近 1 時間で、実行時間の合計が大きい文
 SELECT tag, statement, sum(execution_count), sum(total_time_us)
 FROM system.statement_stats
-WHERE period_start >= NOW() - INTERVAL '1 hour'
+WHERE period_start >= NOW() - 1h
 GROUP BY tag, fingerprint, statement
 ORDER BY sum(total_time_us) DESC
 LIMIT 20;
@@ -289,7 +289,7 @@ LIMIT 20;
 -- 1 つの処理が実行した文と、その失敗
 SELECT statement, reason, sum(execution_count)
 FROM system.statement_stats
-WHERE tag = 'checkout.create_order' AND period_start >= NOW() - INTERVAL '1 day'
+WHERE tag = 'checkout.create_order' AND period_start >= NOW() - 1d
 GROUP BY fingerprint, statement, reason;
 ```
 
@@ -365,7 +365,7 @@ CROSS TENANT SELECT tenant_type,
                     sum(write_bytes),
                     sum(tx_conflict_count)
 FROM system.tenant_stats
-WHERE NOT is_other AND tenant IS NOT NULL AND period_start >= NOW() - INTERVAL '10 minutes'
+WHERE NOT is_other AND tenant IS NOT NULL AND period_start >= NOW() - 10m
 GROUP BY tenant_type, tenant
 ORDER BY sum(execution_time_us) DESC
 LIMIT 20;
@@ -436,7 +436,7 @@ SELECT period_start,
        sum(tx_conflict_count),
        min(disk_free_bytes)
 FROM system.node_metrics
-WHERE resolution = '1m' AND period_start >= NOW() - INTERVAL '24 hours'
+WHERE resolution = '1m' AND period_start >= NOW() - 24h
 GROUP BY period_start
 ORDER BY period_start ASC;
 ```
@@ -466,7 +466,7 @@ ORDER BY period_start ASC;
 
 登録済みの[静的トークン](security.ja.md#静的トークン)ごとに 1 行を返す。トークンの平文値は保持せず表示しない。
 
-* 列は、`name`（`STRING`）、`role_name`（`STRING`）、`sha256`（`STRING`：トークン平文値の SHA-256 ダイジェストの小文字 16 進数 64 桁）、`created_at`（`TIMESTAMP`）、`expires_at`（`Nullable(TIMESTAMP)`）、`last_used_at`（`Nullable(TIMESTAMP)`）の 6 列とする（`sha256` は実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
+* 列は、`name`（`STRING`）、`role`（`STRING`）、`sha256`（`STRING`：トークン平文値の SHA-256 ダイジェストの小文字 16 進数 64 桁）、`created_at`（`TIMESTAMP`）、`expires_at`（`Nullable(TIMESTAMP)`）、`last_used_at`（`Nullable(TIMESTAMP)`）の 6 列とする。
 
 
 ### `system.token_issuers`

@@ -828,12 +828,10 @@ type CreateTable struct {
 	// Settings holds the written settings of a trailing SET clause. A written
 	// ttl setting is also lowered into InTupleTTLs; Walk skips Settings so
 	// expressions are visited once.
-	Settings     []*Setting
-	SettingsForm SettingsForm
+	Settings []*Setting
 }
 
-// TTLClause holds a table-level TTL (<expression>) clause and its raw SQL
-// text inside the parentheses.
+// TTLClause holds a table row TTL expression and its raw SQL text.
 type TTLClause struct {
 	Expr Expr
 	Text string
@@ -846,7 +844,8 @@ type SchemaElements struct {
 	Constraints []*Constraint
 	Indexes     []*IndexDef
 	Links       []*LinkDef
-	// InTupleTTLs holds the TTL (<expression>) elements, in their order.
+	// InTupleTTLs holds row TTL clauses lowered from a trailing SET ttl =
+	// <expr> clause, in declaration order.
 	InTupleTTLs []TTLClause
 	// OnDeleteEmits holds the ON DELETE EMIT INTO elements, in declaration order.
 	OnDeleteEmits []*OnDeleteEmitDef

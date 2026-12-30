@@ -114,9 +114,9 @@ CREATE TABLE task_activities (
   action      STRING,
   PRIMARY KEY (id),
   INDEX (task_id),
-  INDEX (occurred_at),
-  TTL (occurred_at + INTERVAL '180 days')  -- rows expire automatically
-) TENANT KEY (tenant_id);
+  INDEX (occurred_at)
+) TENANT KEY (tenant_id)
+  SET ttl = occurred_at + 180d;  -- rows expire automatically
 
 -- Async jobs & domain events: competing Queue for 1-to-1 tasks, Stream + Consumer for 1-to-many events
 CREATE QUEUE task_jobs (
@@ -134,10 +134,9 @@ CREATE STREAM notifications (
 CREATE CONSUMER notification_worker ON notifications;
 
 -- Recurring job: workers consume a tick from the schedule itself every day at 9:00
-CREATE SCHEDULE daily_digest WITH (
+CREATE SCHEDULE daily_digest SET
   cron      = '0 9 * * *',
-  time_zone = 'Asia/Tokyo'
-);
+  time_zone = 'Asia/Tokyo';
 ```
 
 ### 2. Save data, emit events, and process jobs in one transaction
@@ -149,7 +148,7 @@ BEGIN FOR TENANT workspace_id 'tenant_42';
   INSERT INTO tasks (id, project_id, title) VALUES ($task_id, $project_id, $title);
   EMIT INTO notifications (task_id, kind) VALUES ($task_id, 'task.created');
   EMIT INTO notifications (task_id, kind) VALUES ($task_id, 'task.remind')
-    VISIBLE AFTER INTERVAL '7 days';
+    VISIBLE AFTER 7d;
 COMMIT;
 ```
 
@@ -230,14 +229,12 @@ CREATE TABLE attachments (
   confirmed_at Nullable(TIMESTAMP),
   PRIMARY KEY (id),
   LINK workspace (tenant_id) TO workspaces,
-  TTL (
-    CASE
-      WHEN confirmed_at IS NULL THEN created_at + INTERVAL '1 hour'
-      ELSE confirmed_at + workspace.plan.files_for  -- retention follows the tenant's plan
-    END
-  ),
   ON DELETE EMIT INTO delete_blob (object_key) VALUES (object_key)  -- tenant Queue; forward to a global Queue and delete after --backup-retention
-) TENANT KEY (tenant_id);
+) TENANT KEY (tenant_id)
+  SET ttl = CASE
+    WHEN confirmed_at IS NULL THEN created_at + 1h
+    ELSE confirmed_at + workspace.plan.files_for  -- retention follows the tenant's plan
+  END;
 ```
 
 Reserve the row before uploading so an unfinished upload expires and queues cleanup. Do not store the bucket name in the row, so a copy of the database in a development environment does not point at the production bucket. To keep files recoverable on restore, do not delete the S3 object immediately. Forward the job to a global Queue and wait at least `--backup-retention` with `VISIBLE AFTER` before deleting it (see the full pattern in [`ON DELETE EMIT INTO`](docs/design/tables.ja.md#行の削除で発行するイベントon-delete-emit-into)).
@@ -274,7 +271,7 @@ Reserve the row before uploading so an unfinished upload expires and queues clea
 
 * **Isolation you cannot forget.** Declare `CREATE TENANT TYPE` and `TENANT KEY` once. A tenant transaction can read and write only that tenant's rows, history, and events, plus read tables explicitly marked `SHARED` (such as pricing plans) (while events to other tenants, other tenant axes, or global Streams travel safely via `EMIT ASYNC INTO`). Cross-tenant reads require explicit `CROSS TENANT SELECT` syntax and a dedicated privilege, and cross-tenant write transactions are disallowed.
 * **Per-tenant numbering and constraints.** `AUTO_INCREMENT` starts from 1 for each tenant, and `UNIQUE` constraints apply within each tenant.
-* **Fair event delivery and per-tenant Stream and Queue limits.** The database delivers events fairly across tenants. It limits concurrent deliveries per tenant for Consumers and Queues (`max_inflight_per_tenant`). You can set per-tenant size limits for Streams, Queues, and DLQs (`max_size_per_tenant` and `dead_letter_max_size_per_tenant`). Watch the number of queries, the number of transactions, and the size of tables in your application.
+* **Fair event delivery and per-tenant Stream and Queue limits.** The database delivers events fairly across tenants. It limits concurrent deliveries per tenant for Consumers and Queues (`max_delivering_per_tenant`). You can set per-tenant size limits for Streams, Queues, and DLQs (`max_bytes_per_tenant` and `dead_letter_max_bytes_per_tenant`). Watch the number of queries, the number of transactions, and the size of tables in your application.
 * **Zero cost for idle tenants.** Adding a tenant creates no tables, queues, or workers, so millions of idle tenants cost nothing.
 * **One-statement tenant cleanup.** When a user or organization leaves, `PURGE TENANT` deletes all of that tenant's rows, history, and events together.
 

@@ -119,7 +119,7 @@ func (b ddlBinder) bindCreateConsumer(s *syntax.CreateConsumer) (Statement, erro
 		return nil, err
 	}
 	perTenant := st.Schema.HasTenant()
-	values, err := ddlsettings.CheckConsumer(ddlsettings.Create, s.Settings, s.SettingsForm, perTenant)
+	values, err := ddlsettings.CheckConsumer(ddlsettings.Create, s.Settings, perTenant)
 	if err != nil {
 		return nil, err
 	}
@@ -155,7 +155,7 @@ func (b ddlBinder) bindAlterConsumer(s *syntax.AlterConsumer) (Statement, error)
 	if err != nil {
 		return nil, err
 	}
-	values, err := ddlsettings.CheckConsumer(ddlsettings.Alter, s.Settings, s.SettingsForm, old.MaxInflightPerTenant.IsSome())
+	values, err := ddlsettings.CheckConsumer(ddlsettings.Alter, s.Settings, old.MaxInflightPerTenant.IsSome())
 	if err != nil {
 		return nil, err
 	}

@@ -72,7 +72,7 @@ CREATE TABLE plans (
   * **既定の `GLOBAL` 非公開（`SHARED` なしのテーブル、グローバル Stream、グローバル Queue）：** テナントを指定していない通常の `Query` およびトランザクション（Global Shard）からのみ直接読み書きできる。いずれかのテナントを指定したトランザクションや `Query`、および [`CROSS TENANT`](#読み書きできる範囲) クエリからは直接の読み取り（`SELECT`）も書き込み（同期 `EMIT INTO` を含む）もできない（`INVALID_REQUEST` とする）。`TENANT KEY` の書き忘れによって全テナントから見えるグローバルデータが黙って作られる事故を防ぎ、かつ非公開データの書き込みや WAL がクラスタ全ノードへ複製されないようにするためである（[既定値を有用かつ安全にする](../principles.ja.md#既定値を有用かつ安全にする)、[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。テナント指定トランザクションとグローバル Stream・グローバル Queue の間のイベント連携は、[`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) によって非同期に行う。
   * **共有マスタテーブル（後置 `SHARED` を宣言したテーブル）：** 料金プラン、機能フラグ、国・通貨コード、システム定数など全テナント共通の参照マスタ向けに、`CREATE TABLE ... (...) SHARED` を明示したテーブルだけは、Global Shard で合意された確定差分がクラスタ全ノードの軽量参照ミラー（`RefKV`）へ投影され、**いずれかのテナントを指定した `Query` とトランザクション、および `CROSS TENANT` クエリからも 2 相コミットなしにローカルで `SELECT`（既定の `LINK` によるパス参照やサブクエリを含む）ができる**（全テナントに共有する参照データの置き場をテーブルの `SHARED` 1 つに統一する。[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)、[スナップショットと範囲の削除](architecture.ja.md#shared-テーブルの参照投影refkv)）。`SHARED` テーブルへの書き込み（`INSERT`、`UPDATE`、`DELETE`、`TRUNCATE TABLE`、`SET AUTO_INCREMENT`）はテナントを指定していない Global Shard トランザクションからのみ行え、同じトランザクションの中で非公開 `GLOBAL` テーブルの読み書きやグローバル Stream・グローバル Queue への同期 `EMIT INTO`・決着と制限なく原子的に組み合わせられる（`SHARED` テーブルに対するバックグラウンド DML ジョブも `tenant` 未指定の `StartJob` で Global Shard に登録し、テナント指定リクエストからの書き込みやジョブ登録は `INVALID_REQUEST` とする）。全ノードへ等倍投影される `SHARED` テーブル群の合計論理サイズにはインスタンス上限（`1 GiB`。[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）を設け、`SHARED` はテーブル作成時にだけ宣言でき後から変更できない（[主キーと `TENANT KEY`](schema-changes.ja.md#主キーと-tenant-key)）。
 
-テナントごとの上限（`max_size_per_tenant`、`max_inflight_per_tenant`）と `PURGE TENANT`・`FENCE TENANT` は、テナントを持つデータとイベントにだけ適用する。テナントなしのデータには適用しない。非テナントオブジェクトの全体集計は `system.*_stats` ビューで返し、デュアルパーティション状態ビュー（`system.auto_increments`、`system.jobs`）ならびにパーティション横断の運用ビュー（[`system.outbox`](system-views.ja.md#systemoutbox)、[`system.tenant_stats`](system-views.ja.md#systemtenant_stats)）ではテナントなしの分を `tenant_type IS NULL` かつ `tenant IS NULL` の行として返す。
+テナントごとの上限（`max_bytes_per_tenant`、`max_delivering_per_tenant`）と `PURGE TENANT`・`FENCE TENANT` は、テナントを持つデータとイベントにだけ適用する。テナントなしのデータには適用しない。非テナントオブジェクトの全体集計は `system.*_stats` ビューで返し、デュアルパーティション状態ビュー（`system.auto_increments`、`system.jobs`）ならびにパーティション横断の運用ビュー（[`system.outbox`](system-views.ja.md#systemoutbox)、[`system.tenant_stats`](system-views.ja.md#systemtenant_stats)）ではテナントなしの分を `tenant_type IS NULL` かつ `tenant IS NULL` の行として返す。
 
 ### 大元のテナントテーブルの設計指針
 
@@ -484,8 +484,8 @@ UNFENCE TENANT FORCE;
 | DML のジョブとテナント | [テナントと権限](jobs.ja.md#テナントと権限) |
 | 冪等キーはテナントごとに一意 | [冪等キー](transactions.ja.md#冪等キーidempotency_key) |
 | 自動採番はテナントごとに 1 から | [自動採番](tables.ja.md#自動採番) |
-| テナントごとの容量の上限（`max_size_per_tenant`） | [`CREATE STREAM`](streams.ja.md#create-stream)、[`CREATE QUEUE`](queues.ja.md#create-queue) |
-| テナントごとの公平な配信と `max_inflight_per_tenant` | [`CREATE CONSUMER`](consumers.ja.md#create-consumer)、[`CREATE QUEUE`](queues.ja.md#create-queue)、[公平スケジューラ](architecture.ja.md#ルーティング公平スケジューラ領域回収gc) |
+| テナントごとの容量の上限（`max_bytes_per_tenant`） | [`CREATE STREAM`](streams.ja.md#create-stream)、[`CREATE QUEUE`](queues.ja.md#create-queue) |
+| テナントごとの公平な配信と `max_delivering_per_tenant` | [`CREATE CONSUMER`](consumers.ja.md#create-consumer)、[`CREATE QUEUE`](queues.ja.md#create-queue)、[公平スケジューラ](architecture.ja.md#ルーティング公平スケジューラ領域回収gc) |
 | テナントごとの `SEEK` | [`SEEK`](consumers.ja.md#seek) |
 | テナントごとの DLQ の再投入 | [再投入](consumers.ja.md#再投入) |
 | テナント ID に使える文字 | [名前の規則](limits.ja.md#名前の規則) |

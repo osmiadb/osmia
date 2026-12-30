@@ -68,7 +68,7 @@ type TenantDeliveryLimits struct {
 // owner names, is within its bounds.
 func (d DeliveryPolicy) validate(owner string) error {
 	if n, ok := d.MaxInflight.Get(); ok && (n < ConsumerMaxInflightMin || n > ConsumerMaxInflightMax) {
-		return fmt.Errorf("%s has a max_inflight of %d", owner, n)
+		return fmt.Errorf("%s has a max_delivering of %d", owner, n)
 	}
 	switch {
 	case d.AckWait < ConsumerAckWaitMinMicros || d.AckWait > ConsumerAckWaitMaxMicros:
@@ -84,13 +84,13 @@ func (d DeliveryPolicy) validate(owner string) error {
 		return fmt.Errorf("%s has a dead_letter_max_age of %d microseconds", owner, age)
 	}
 	if size, ok := d.DeadLetterMaxSize.Get(); ok && size < DeadLetterMaxSizeMinBytes {
-		return fmt.Errorf("%s has a dead_letter_max_size of %d bytes", owner, size)
+		return fmt.Errorf("%s has a dead_letter_max_bytes of %d bytes", owner, size)
 	}
 	if age, ok := d.CompletedMaxAge.Get(); ok && age < 0 {
 		return fmt.Errorf("%s has a completed_max_age of %d microseconds", owner, age)
 	}
 	if size, ok := d.CompletedMaxSize.Get(); ok && size < CompletedMaxSizeMinBytes {
-		return fmt.Errorf("%s has a completed_max_size of %d bytes", owner, size)
+		return fmt.Errorf("%s has a completed_max_bytes of %d bytes", owner, size)
 	}
 	return nil
 }
@@ -99,10 +99,10 @@ func (d DeliveryPolicy) validate(owner string) error {
 // names, is within its bounds.
 func (l TenantDeliveryLimits) validate(owner string) error {
 	if n, ok := l.MaxInflightPerTenant.Get(); ok && (n < ConsumerMaxInflightMin || n > ConsumerMaxInflightPerTenantMax) {
-		return fmt.Errorf("%s has a max_inflight_per_tenant of %d", owner, n)
+		return fmt.Errorf("%s has a max_delivering_per_tenant of %d", owner, n)
 	}
 	if size, ok := l.DeadLetterMaxSizePerTenant.Get(); ok && size < DeadLetterMaxSizeMinBytes {
-		return fmt.Errorf("%s has a dead_letter_max_size_per_tenant of %d bytes", owner, size)
+		return fmt.Errorf("%s has a dead_letter_max_bytes_per_tenant of %d bytes", owner, size)
 	}
 	return nil
 }
@@ -132,7 +132,7 @@ func deliveryPolicy(owner string, msg deliveryMessage, defaultCompletedMaxAge id
 	if err != nil {
 		return DeliveryPolicy{}, err
 	}
-	size, err := present(owner, "dead_letter_max_size", msg.GetHasDeadLetterMaxSize(), msg.GetDeadLetterMaxSizeBytes())
+	size, err := present(owner, "dead_letter_max_bytes", msg.GetHasDeadLetterMaxSize(), msg.GetDeadLetterMaxSizeBytes())
 	if err != nil {
 		return DeliveryPolicy{}, err
 	}
@@ -170,7 +170,7 @@ type tenantDeliveryMessage interface {
 // object that owner names. It fails when msg has the value of a limit that
 // it marks as missing.
 func tenantDeliveryLimits(owner string, msg tenantDeliveryMessage) (TenantDeliveryLimits, error) {
-	size, err := present(owner, "dead_letter_max_size_per_tenant", msg.GetHasDeadLetterMaxSizePerTenant(), msg.GetDeadLetterMaxSizePerTenantBytes())
+	size, err := present(owner, "dead_letter_max_bytes_per_tenant", msg.GetHasDeadLetterMaxSizePerTenant(), msg.GetDeadLetterMaxSizePerTenantBytes())
 	if err != nil {
 		return TenantDeliveryLimits{}, err
 	}

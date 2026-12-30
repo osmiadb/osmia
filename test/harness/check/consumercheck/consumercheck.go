@@ -99,8 +99,8 @@ import (
 //     and a REDRIVE puts its events after each event of the tenant that
 //     waited before it.
 //   - EV-7: a first delivery of an event of a tenant leaves at most
-//     max_inflight_per_tenant events of the tenant in process, and of an
-//     event of no tenant at most max_inflight events of no tenant: deferred
+//     max_delivering_per_tenant events of the tenant in process, and of an
+//     event of no tenant at most max_delivering events of no tenant: deferred
 //     events count, and hold their ordering keys (EV-6).
 //   - EV-8: while two tenants of a Consumer on a shard can take a delivery,
 //     the numbers of their deliveries differ by at most 1. An entry writes
@@ -109,15 +109,15 @@ import (
 //     keeps the difference at most 1 while both tenants can take one, from
 //     what each could take at the start of the entry.
 //   - EV-9: after each entry, the DLQ of a Consumer on a shard has at most
-//     its dead_letter_max_size bytes of events, and the DLQ of each tenant
-//     with events in it at most its dead_letter_max_size_per_tenant bytes,
+//     its dead_letter_max_bytes bytes of events, and the DLQ of each tenant
+//     with events in it at most its dead_letter_max_bytes_per_tenant bytes,
 //     with the events that a REDRIVE moved back and that are not settled:
 //     out of its Stream, which no SEEK deletes (EV-2), and, for a Consumer
 //     that is not a Queue, in its Stream. The limit of a tenant holds once
 //     the bound of the bytes of each tenant that the shard records is at
 //     most the limit, which an ALTER that lowers the limit leaves above it
-//     for a few entries. The events of a Queue that are not settled at most its max_size bytes,
-//     and those of a tenant its max_size_per_tenant: an ACK and a move to the
+//     for a few entries. The events of a Queue that are not settled at most its max_bytes bytes,
+//     and those of a tenant its max_bytes_per_tenant: an ACK and a move to the
 //     DLQ take an event out of them at once. The steps of the probes of the
 //     limits (limitProbe) fail with BUFFER_FULL and TENANT_QUOTA_EXCEEDED
 //     and the objectType and the objectName of their object, or succeed.
@@ -1633,7 +1633,7 @@ func (cc *Checker) consumerMove(env Env, lsn logentry.LSN, i, life int, shard id
 		switch {
 		case a.kind == ckOther && toDLQ && cc.dlqOver(env, g, held):
 			// The event moved to the DLQ, which deleted it for its
-			// dead_letter_max_size in the same entry.
+			// dead_letter_max_bytes in the same entry.
 			cc.scenes[SceneDLQLimitDeleted]++
 			cc.dead[ev], cc.deadLeft[ev] = lsn, lsn
 		case a.kind == ckOther && settled && action == history.SettleAck:
@@ -2380,14 +2380,14 @@ func (cc *Checker) checkFirstDeliveries(env Env, lsn logentry.LSN, shard ids.Sha
 	if !g.tenant.HasTenant() {
 		if d := cc.def(g.consumer); d != nil {
 			if limit, ok := d.MaxInflight.Get(); ok && uint64(len(st.inflight)) > limit {
-				env.Findings.AddViolation("EV-7", "after the committed entry at LSN %d, which delivers an event %s first, the Consumer %s has %d events in process, more than its max_inflight of %d", lsn, describeGroupTenant(g), name, len(st.inflight), limit)
+				env.Findings.AddViolation("EV-7", "after the committed entry at LSN %d, which delivers an event %s first, the Consumer %s has %d events in process, more than its max_delivering of %d", lsn, describeGroupTenant(g), name, len(st.inflight), limit)
 			}
 		}
 		return
 	}
 	if d := cc.def(g.consumer); d != nil {
 		if limit, _ := d.MaxInflightPerTenant.Get(); uint64(len(st.inflight)) > limit {
-			env.Findings.AddViolation("EV-7", "after the committed entry at LSN %d, which delivers an event %s first, the Consumer %s has %d events of the tenant in process, more than its max_inflight_per_tenant of %d", lsn, describeGroupTenant(g), name, len(st.inflight), limit)
+			env.Findings.AddViolation("EV-7", "after the committed entry at LSN %d, which delivers an event %s first, the Consumer %s has %d events of the tenant in process, more than its max_delivering_per_tenant of %d", lsn, describeGroupTenant(g), name, len(st.inflight), limit)
 		}
 	}
 }
@@ -2405,9 +2405,9 @@ func (h dlqHeld) add(g cgroup, n uint64) {
 	h.tenant[g] += n
 }
 
-// dlqOver reports whether the bytes held pass the dead_letter_max_size of
+// dlqOver reports whether the bytes held pass the dead_letter_max_bytes of
 // the Consumer of the tenant g, or the bytes of g its
-// dead_letter_max_size_per_tenant, so that a limit deletes the oldest
+// dead_letter_max_bytes_per_tenant, so that a limit deletes the oldest
 // events of the DLQ.
 func (cc *Checker) dlqOver(env Env, g cgroup, held dlqHeld) bool {
 	d := cc.def(g.consumer)
@@ -2516,11 +2516,11 @@ func (cc *Checker) checkDLQSizes(env Env, lsn logentry.LSN, shard ids.ShardID, t
 			// within the limit. A tenant with no event in the DLQ has
 			// nothing that the limit deletes.
 			if perTenant, ok := d.DeadLetterMaxSizePerTenant.Get(); ok && len(st.dlq) > 0 && held > perTenant && meta.ConvergedPerTenantBytes <= perTenant {
-				env.Findings.AddViolation("EV-9", "after the committed entry at LSN %d, the DLQ of the Consumer %s holds %d bytes of events %s on the shard %q, more than its dead_letter_max_size_per_tenant of %d bytes", lsn, cc.consumerName(id), held, describeGroupTenant(g), shard, perTenant)
+				env.Findings.AddViolation("EV-9", "after the committed entry at LSN %d, the DLQ of the Consumer %s holds %d bytes of events %s on the shard %q, more than its dead_letter_max_bytes_per_tenant of %d bytes", lsn, cc.consumerName(id), held, describeGroupTenant(g), shard, perTenant)
 			}
 		}
 		if size, ok := d.DeadLetterMaxSize.Get(); ok && n > size {
-			env.Findings.AddViolation("EV-9", "after the committed entry at LSN %d, the DLQ of the Consumer %s holds %d bytes of events on the shard %q, more than its dead_letter_max_size of %d bytes", lsn, cc.consumerName(id), n, shard, size)
+			env.Findings.AddViolation("EV-9", "after the committed entry at LSN %d, the DLQ of the Consumer %s holds %d bytes of events on the shard %q, more than its dead_letter_max_bytes of %d bytes", lsn, cc.consumerName(id), n, shard, size)
 		}
 	}
 }
@@ -2541,9 +2541,9 @@ func (cc *Checker) scheduledQueues(env Env, lsn logentry.LSN) map[ids.ObjectID]b
 
 // checkQueueSizes checks EV-9 on the Queues queues on the shard after the
 // entry at lsn: the events of a Queue that are not settled, which wait for
-// a delivery, are in process, or are scheduled, have at most its max_size
+// a delivery, are in process, or are scheduled, have at most its max_bytes
 // bytes on the shard, and those of each tenant at most its
-// max_size_per_tenant. An ACK and a move to the DLQ take an event out of
+// max_bytes_per_tenant. An ACK and a move to the DLQ take an event out of
 // them at once.
 func (cc *Checker) checkQueueSizes(env Env, lsn logentry.LSN, shard ids.ShardID, queues map[ids.ObjectID]bool) {
 	var groups map[cgroup]*cgroupState
@@ -2576,11 +2576,11 @@ func (cc *Checker) checkQueueSizes(env Env, lsn logentry.LSN, shard ids.ShardID,
 			}
 		}
 		if maxSize, ok := q.MaxSize.Get(); ok && all > maxSize {
-			env.Findings.AddViolation("EV-9", "after the committed entry at LSN %d, the Queue %s holds %d bytes of events that are not settled on the shard %q, more than its max_size of %d bytes", lsn, cc.consumerName(id), all, shard, maxSize)
+			env.Findings.AddViolation("EV-9", "after the committed entry at LSN %d, the Queue %s holds %d bytes of events that are not settled on the shard %q, more than its max_bytes of %d bytes", lsn, cc.consumerName(id), all, shard, maxSize)
 		}
 		for _, tn := range slices.Sorted(maps.Keys(perTenant)) {
 			if maxPerTenant, ok := q.MaxSizePerTenant.Get(); ok && tn != "" && perTenant[tn] > maxPerTenant {
-				env.Findings.AddViolation("EV-9", "after the committed entry at LSN %d, the Queue %s holds %d bytes of events of the tenant %s that are not settled, more than its max_size_per_tenant of %d bytes", lsn, cc.consumerName(id), perTenant[tn], tn, maxPerTenant)
+				env.Findings.AddViolation("EV-9", "after the committed entry at LSN %d, the Queue %s holds %d bytes of events of the tenant %s that are not settled, more than its max_bytes_per_tenant of %d bytes", lsn, cc.consumerName(id), perTenant[tn], tn, maxPerTenant)
 			}
 		}
 	}
@@ -2591,7 +2591,7 @@ func (cc *Checker) checkQueueSizes(env Env, lsn logentry.LSN, shard ids.ShardID,
 // its deliveries: each redelivery that is due, and the first deliveries of
 // the events that wait, before the gate of the backfill of a SEEK
 // (seekGate), one for each ordering key that no event in process holds, up
-// to the max_inflight_per_tenant of the Consumer.
+// to the max_delivering_per_tenant of the Consumer.
 func (cc *Checker) capacity(env Env, shard ids.ShardID, g cgroup, now ids.EpochMicros) int {
 	st := cc.shards[shard].groups[g]
 	if st == nil || fenceBlocks(env.History.TenantLayout, env.Fences, g.tenant) {

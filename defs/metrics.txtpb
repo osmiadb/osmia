@@ -398,7 +398,7 @@ metrics {
   labels: "object_type"
   labels: "schema_name"
   labels: "object_name"
-  description: "The value of the `max_size` setting of the Stream, the Queue, or the Schedule"
+  description: "The value of the `max_bytes` setting of the Stream, the Queue, or the Schedule"
   nodes: METRIC_NODES_LEADER
 }
 metrics {

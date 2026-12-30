@@ -39,7 +39,7 @@ const (
 	ServerFlag_KIND_LOG_LEVEL ServerFlag_Kind = 5
 	// A URL with a scheme.
 	ServerFlag_KIND_URL ServerFlag_Kind = 6
-	// A period in the form of the literal of INTERVAL, such as "14 days".
+	// A period in the form of the literal of INTERVAL, such as "14d".
 	ServerFlag_KIND_INTERVAL ServerFlag_Kind = 7
 	// A comma-separated list of "<node-id>=<address>".
 	ServerFlag_KIND_PEERS ServerFlag_Kind = 8

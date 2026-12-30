@@ -15,28 +15,26 @@
 ### 静的トークン
 
 ```sql
-CREATE TOKEN [IF NOT EXISTS] <トークン> WITH (<項目> = <値>, ...);
-ALTER TOKEN <トークン> SET (<項目> = <値>, ...);
+CREATE TOKEN [IF NOT EXISTS] <トークン> [SET <項目> = <値>, ...];
+ALTER TOKEN <トークン> SET <項目> = <値>, ...;
 DROP TOKEN [IF EXISTS] <トークン>;
 ```
 
 ```sql
-CREATE TOKEN app_key WITH (
+CREATE TOKEN app_key SET
   role   = 'app_server',
-  sha256 = '4f9a2b8c1d0e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a'
-);
+  sha256 = '4f9a2b8c1d0e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a';
 
-CREATE TOKEN ci_key WITH (
+CREATE TOKEN ci_key SET
   role       = 'app_server',
   sha256     = '8e7d6c5b4a3f2e1d0c9b8a7f6e5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d',
-  expires_at = '2027-03-31T00:00:00+09:00'
-);
+  expires_at = '2027-03-31T00:00:00+09:00';
 
-ALTER TOKEN ci_key SET (expires_at = '2027-06-30T00:00:00+09:00');
+ALTER TOKEN ci_key SET expires_at = '2027-06-30T00:00:00+09:00';
 DROP TOKEN app_key;
 ```
 
-| `WITH` 設定項目 | 既定値 | 内容 |
+| `SET` 設定項目 | 既定値 | 内容 |
 | --- | --- | --- |
 | `role` | 必須 | 結び付けるロールの名前（[名前の規則](limits.ja.md#名前の規則)に違反する場合は `INVALID_VALUE`、存在しないロールは `OBJECT_NOT_FOUND`） |
 | `sha256` | 必須 | トークンの平文値の ASCII バイト列の SHA-256 ダイジェスト（小文字の 16 進数 64 桁。形式違反は `INVALID_VALUE`、他のトークンがすでに使っている値は `INVALID_REQUEST`） |
@@ -55,36 +53,36 @@ DROP TOKEN app_key;
 ### 外部の認証基盤が発行する JWT
 
 ```sql
-CREATE TOKEN ISSUER [IF NOT EXISTS] <発行元> FOR <issuer文字列リテラル> WITH (<項目> = <値>, ...);
-ALTER TOKEN ISSUER <発行元> SET (<項目> = <値>, ...);
+CREATE TOKEN ISSUER [IF NOT EXISTS] <発行元> FOR <issuer文字列リテラル> SET <項目> = <値>, ...;
+ALTER TOKEN ISSUER <発行元> SET <項目> = <値>, ...;
 DROP TOKEN ISSUER [IF EXISTS] <発行元>;
 ```
 
+* **`TOKEN issuer` と `TOKEN ISSUER set` の区別：** `TOKEN` の直後が引用符なしの `issuer`（ASCII の大文字・小文字を区別しない）のときは、次のトークン以降で静的トークンとトークン発行元を見分ける。`issuer` の直後が文末または `;` の場合、または `issuer` の直後が引用符なしの `SET`、識別子、`=` の順（5 トークン先読み）である場合は静的トークン文（名前が `issuer` の `TOKEN`）として読み、それ以外は `TOKEN ISSUER` 文として読む。
+
 ```sql
 -- テナントに縛られたユーザー向け JWT 発行元（roles を上限として role_claim との積集合を付与）
-CREATE TOKEN ISSUER customer_portal_auth FOR 'https://auth.example.com' WITH (
+CREATE TOKEN ISSUER customer_portal_auth FOR 'https://auth.example.com' SET
   jwks_url     = 'https://auth.example.com/.well-known/jwks.json',
   audience     = 'osmia-portal',
   roles        = ARRAY['portal_member', 'portal_viewer'],
   role_claim   = 'osmia_roles',
   tenant_type  = 'billing.workspace_id',
-  tenant_claim = 'workspace_id'
-);
+  tenant_claim = 'workspace_id';
 
 -- 単一のワークロード（CI や BFF サービスアカウント）に固定した M2M OIDC 発行元
-CREATE TOKEN ISSUER billing_bff_workload FOR 'https://accounts.google.com' WITH (
+CREATE TOKEN ISSUER billing_bff_workload FOR 'https://accounts.google.com' SET
   jwks_url = 'https://www.googleapis.com/oauth2/v3/certs',
   audience = 'osmia-prod',
   subject  = '114422335566778899000',
-  roles    = ARRAY['billing_service']
-);
+  roles    = ARRAY['billing_service'];
 ```
 
 | 発行元クレーム句（作成時のみ） | 内容 |
 | --- | --- |
 | `FOR <issuer文字列リテラル>` | JWT の `iss` クレームとバイト単位で完全一致する空でない文字列リテラル（空文字列は `INVALID_VALUE`）。作成後に変更できない |
 
-| `WITH` 設定項目 | 既定値 | 内容 |
+| `SET` 設定項目 | 既定値 | 内容 |
 | --- | --- | --- |
 | `jwks_url` | 必須 | 公開鍵セット（JWKS）の URL。`https`（ホストがループバック `127.0.0.0/8`・`::1` または `localhost` のときのみ `http` も可。それ以外は `INVALID_VALUE`） |
 | `audience` | 必須 | JWT の `aud` クレーム（文字列または文字列配列）に含まれるべき空でない文字列 |
@@ -111,7 +109,7 @@ CREATE TOKEN ISSUER billing_bff_workload FOR 'https://accounts.google.com' WITH 
   * `tenant_type` と `tenant_claim` がともに `NULL` の発行元だけが、テナントに縛られないトークンを発行できる。
   * `tenant_type` と `tenant_claim` は認証情報の**パーティションのスコープ**だけをその単一テナント `(tenant_type, id)` に絞り、その単一テナントのデータ操作の中で何を許すかは付与された**ロールの権限**だけで直交して決まる（[権限](#権限)）。1 ユーザー 1 テナントのクライアント（ブラウザやモバイル）に直接渡す JWT には読み取りや同期 `EMIT` などの最小ロールを与え、テナント単位で影響範囲（Blast Radius）を隔離したい BFF やエッジワーカー用の JWT には `EMIT ASYNC`・`CONSUME`・`PURGE` などの必要なロールを与える使い分けを、同じ仕組みの上で行える。1 つのテナントの中に権限の異なる複数の利用者がいるアプリでは、行単位の認可や業務ルール（[データベース内での業務ロジックの実行](../non-goals.ja.md#データベース内での業務ロジックの実行)）をアプリのサーバーが仲介して担う（[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)）。
 * **変更と削除：**
-  * `FOR <issuer文字列リテラル>` を `WITH (...)` の外へ分離しているため、`WITH (...)` の 7 項目はすべて `ALTER TOKEN ISSUER <発行元> SET (...)` でオンライン変更できる（省略可能な項目を未設定に戻すときは `NULL` を指定する）。設定を変更すると、その発行元名で張られている既存の接続をすぐに切る（`jwks_url` が変わっていなければ各ノードの JWKS 鍵キャッシュはそのまま引き継ぐ）。`FOR` の `issuer` 文字列自体を変える場合は、同じ `ExecuteCatalogTx` 内で `DROP TOKEN ISSUER` と `CREATE TOKEN ISSUER` を並べて置き換える。
+  * `FOR <issuer文字列リテラル>` を `SET` 句の外へ分離しているため、`SET` の 7 項目はすべて `ALTER TOKEN ISSUER <発行元> SET <項目> = <値>, ...` でオンライン変更できる（省略可能な項目を未設定に戻すときは `NULL` を指定する）。設定を変更すると、その発行元名で張られている既存の接続をすぐに切る（`jwks_url` が変わっていなければ各ノードの JWKS 鍵キャッシュはそのまま引き継ぐ）。`FOR` の `issuer` 文字列自体を変える場合は、同じ `ExecuteCatalogTx` 内で `DROP TOKEN ISSUER` と `CREATE TOKEN ISSUER` を並べて置き換える。
   * 発行元は `DROP TOKEN ISSUER` で削除でき、削除した発行元名で張られている接続はすぐに切る。一覧は [`system.token_issuers`](system-views.ja.md#systemtoken_issuers) で見られる。
 
 ### 認証情報の見分け方

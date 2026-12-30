@@ -164,7 +164,7 @@ func TestTheChecksOfTheUnsettledEventsReportTheFaultsOfARead(t *testing.T) {
 			w.Paths = w.Paths[:1]
 			w.Paths[0].Rows[3] = history.UnsettledRow{Seq: 4, State: workload.StateRetryWaiting, Key: strPtr("j"), Delivered: true, Due: intPtr(60), DeliverCount: 1, Visible: true, HasLink: true}
 		}},
-		{"max_inflight_per_tenant", "EV-7", "4 events in process", func(w *history.WalkRecord) {
+		{"max_delivering_per_tenant", "EV-7", "4 events in process", func(w *history.WalkRecord) {
 			w.Paths = w.Paths[:1]
 			w.Paths[0].Rows[0] = history.UnsettledRow{Seq: 1, State: workload.StateRetryWaiting, Key: strPtr("k"), Delivered: true, Due: intPtr(60), DeliverCount: 1, Visible: true, HasLink: true}
 			w.Paths[0].Rows[3] = history.UnsettledRow{Seq: 4, State: workload.StateInflight, Delivered: true, Due: intPtr(60), DeliverCount: 1, Visible: true, HasLink: true}

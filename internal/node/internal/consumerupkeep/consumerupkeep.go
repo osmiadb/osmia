@@ -782,7 +782,7 @@ func dlqDue(v *statemachine.View, c adjudicator.Consumer, meta consumerkey.Consu
 
 // completedDue returns when the oldest 0x26 completed_event record of c passes
 // completed_max_age (if any) and whether completed_max_age or
-// completed_max_size work is due at now.
+// completed_max_bytes work is due at now.
 func completedDue(v *statemachine.View, c adjudicator.Consumer, now ids.EpochMicros) (at opt.Val[ids.EpochMicros], due bool, err error) {
 	raw, found, err := v.Get(consumerkey.CompletedShardCountsKey(c.ID))
 	if err != nil || !found {

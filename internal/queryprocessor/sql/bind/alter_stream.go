@@ -218,7 +218,7 @@ func (b ddlBinder) bindAlterEvents(kind catalog.ObjectKind, s *syntax.AlterEvent
 	def, events, _ := cloneEvents(old)
 	out := &AlterStream{Kind: kind, Full: full, FullIdent: qualifiedIdent(full), Old: old, Def: def}
 	if s.Alter == nil {
-		if err := setEventSettings(out.Def, s.Settings, s.SettingsForm, ddlsettings.Alter); err != nil {
+		if err := setEventSettings(out.Def, s.Settings, ddlsettings.Alter); err != nil {
 			return nil, err
 		}
 		return out, nil
@@ -341,11 +341,11 @@ func (b ddlBinder) addEventCheck(s *syntax.SchemaAlteration, a *alteration) (*Or
 }
 
 // setEventSettings checks the settings list of a statement of the kind op
-// written in form on d, a Stream or a Queue, and sets them in d.
-func setEventSettings(d catalog.Descriptor, list []*syntax.Setting, form syntax.SettingsForm, op ddlsettings.Op) error {
+// on d, a Stream or a Queue, and sets them in d.
+func setEventSettings(d catalog.Descriptor, list []*syntax.Setting, op ddlsettings.Op) error {
 	switch d := d.(type) {
 	case *catalog.Stream:
-		values, err := ddlsettings.Stream.Check(op, list, form)
+		values, err := ddlsettings.Stream.Check(op, list)
 		if err != nil {
 			return err
 		}
@@ -354,7 +354,7 @@ func setEventSettings(d catalog.Descriptor, list []*syntax.Setting, form syntax.
 		}
 		return setStream(d, values)
 	case *catalog.Queue:
-		values, err := ddlsettings.CheckQueue(op, list, form, d.Schema.HasTenant())
+		values, err := ddlsettings.CheckQueue(op, list, d.Schema.HasTenant())
 		if err != nil {
 			return err
 		}

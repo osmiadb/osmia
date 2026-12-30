@@ -275,8 +275,7 @@ func TestParseUnitIntervalAndFallback(t *testing.T) {
 		}
 	}
 
-	// ParseInterval returns unit-grammar errors directly instead of falling back
-	// to the legacy word-form error.
+	// ParseInterval rejects legacy word forms and returns unit-grammar errors directly.
 	for _, tc := range []struct {
 		text       string
 		wantReason string
@@ -285,6 +284,8 @@ func TestParseUnitIntervalAndFallback(t *testing.T) {
 		{"-315576000001s", "VALUE_OUT_OF_RANGE"},
 		{"0.1us", "INVALID_VALUE"},
 		{"0.0000001s", "INVALID_VALUE"},
+		{"30 minutes", "INVALID_VALUE"},
+		{"00:00:30", "INVALID_VALUE"},
 	} {
 		if _, err := ParseInterval(tc.text); reason(err) != tc.wantReason {
 			t.Errorf("ParseInterval(%q) reason = %q, want %q (err=%v)", tc.text, reason(err), tc.wantReason, err)

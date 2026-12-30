@@ -50,9 +50,9 @@ const (
 	AlterDropConstraint
 	// AlterRebuildConstraint is REBUILD CONSTRAINT <name>.
 	AlterRebuildConstraint
-	// AlterSetTTL is SET TTL (<expression>).
+	// AlterSetTTL is SET ttl = <expression>.
 	AlterSetTTL
-	// AlterDropTTL is DROP TTL.
+	// AlterDropTTL is SET ttl = NULL.
 	AlterDropTTL
 	// AlterAddLink is ADD LINK <name> (<column>, ...) TO <table>.
 	AlterAddLink
@@ -106,8 +106,7 @@ type AlterTable struct {
 	// clause. A single written ttl setting is also lowered into
 	// SchemaAlteration as AlterSetTTL or AlterDropTTL; Walk skips Settings so
 	// expressions are visited once.
-	Settings     []*Setting
-	SettingsForm SettingsForm
+	Settings []*Setting
 }
 
 // SchemaAlteration is the action of ALTER TABLE, ALTER STREAM, and ALTER
@@ -166,10 +165,9 @@ func (p *parser) alterTable() *AlterTable {
 	a := &AlterTable{At: p.advance().pos}
 	p.expectKeyword("TABLE")
 	a.Name = p.objectName("the name of a table")
-	if isWord(p.peek(), "SET") && !p.isLegacyAlterSetTTL() {
+	if isWord(p.peek(), "SET") {
 		a.ActionAt = p.peek().pos
 		a.Settings = p.parseSettingsClause()
-		a.SettingsForm = SettingsClauseSet
 		lowerAlterTableTTL(p, a)
 		return a
 	}
@@ -208,8 +206,6 @@ func (p *parser) alterAction(a *SchemaAlteration, renameWant dberr.ConstMsg) {
 		default:
 			p.unexpected("INDEX or CONSTRAINT")
 		}
-	case p.acceptKeyword("SET"):
-		parseLegacyAlterSetTTL(p, a)
 	default:
 		p.unexpected("ADD, DROP, RENAME, ALTER, REBUILD, or SET")
 	}
@@ -251,7 +247,7 @@ func (p *parser) addedConstraint(at int, name *Ident) *Constraint {
 }
 
 // alterDrop parses the action after DROP: COLUMN <column>, INDEX
-// (<column>), LINK <name>, CONSTRAINT <name>, or TTL.
+// (<column>), LINK <name>, CONSTRAINT <name>, or ON DELETE <name>.
 func (p *parser) alterDrop(a *SchemaAlteration) {
 	switch {
 	case p.acceptKeyword("COLUMN"):
@@ -262,11 +258,10 @@ func (p *parser) alterDrop(a *SchemaAlteration) {
 		a.Action, a.LinkName = AlterDropLink, p.ident("the name of a link")
 	case p.acceptKeyword("CONSTRAINT"):
 		a.Action, a.ConstraintName = AlterDropConstraint, p.ident("the name of a constraint")
-	case p.tryLegacyAlterDropTTL(a):
 	case p.acceptKeyword("ON"):
 		parseAlterDropOnDelete(p, a)
 	default:
-		p.unexpected("COLUMN, INDEX, LINK, CONSTRAINT, TTL, or ON DELETE")
+		p.unexpected("COLUMN, INDEX, LINK, CONSTRAINT, or ON DELETE")
 	}
 }
 

@@ -20,10 +20,10 @@ import (
 // The bounds of the settings of a Consumer and of a Queue, in their units:
 // microseconds for a time, and bytes for a size.
 const (
-	// ConsumerMaxInflightMin is the lowest max_inflight_per_tenant and
-	// max_inflight. ConsumerMaxInflightPerTenantMax is the highest
-	// max_inflight_per_tenant, and ConsumerMaxInflightMax the highest
-	// max_inflight.
+	// ConsumerMaxInflightMin is the lowest max_delivering_per_tenant and
+	// max_delivering. ConsumerMaxInflightPerTenantMax is the highest
+	// max_delivering_per_tenant, and ConsumerMaxInflightMax the highest
+	// max_delivering.
 	ConsumerMaxInflightMin          = 1
 	ConsumerMaxInflightPerTenantMax = 1_000
 	ConsumerMaxInflightMax          = 10_000
@@ -43,14 +43,14 @@ const (
 	ConsumerRetryDelayMinMicros = 1_000
 	ConsumerRetryDelayMaxMicros = 24 * 60 * 60 * 1_000_000
 	// DeadLetterMaxAgeMinMicros is the shortest dead_letter_max_age, and
-	// DeadLetterMaxSizeMinBytes the smallest dead_letter_max_size: an event
+	// DeadLetterMaxSizeMinBytes the smallest dead_letter_max_bytes: an event
 	// of the largest size fits.
 	DeadLetterMaxAgeMinMicros = 1_000_000
 	DeadLetterMaxSizeMinBytes = 1 << 20
 	// ConsumerCompletedMaxAgeDefaultMicros is the default completed_max_age of
 	// a Consumer or a Queue (24 hours), ScheduleCompletedMaxAgeDefaultMicros
 	// that of a Schedule (7 days), CompletedMaxSizeMinBytes the lowest
-	// completed_max_size (1 MiB), and CompletedMaxSizeDefaultBytes its default
+	// completed_max_bytes (1 MiB), and CompletedMaxSizeDefaultBytes its default
 	// (64 MiB).
 	ConsumerCompletedMaxAgeDefaultMicros ids.DurationMicros = 24 * 60 * 60 * 1_000_000
 	ScheduleCompletedMaxAgeDefaultMicros ids.DurationMicros = 7 * 24 * 60 * 60 * 1_000_000
@@ -177,7 +177,7 @@ func (a AttachedConsumer) Ident() dberr.Ident { return dberr.Qualified(a.SchemaI
 
 // NewConsumer returns the definition of a new Consumer of the Stream stream,
 // which has the name name in the namespace schema, with the object ID 0 and
-// the default max_defer, completed_max_age, and completed_max_size. A
+// the default max_defer, completed_max_age, and completed_max_bytes. A
 // statement sets the other settings.
 func NewConsumer(stream ObjectID, schema, name string) *Consumer {
 	return &Consumer{
@@ -264,9 +264,9 @@ func (c *Consumer) validate() error {
 	case c.Start == nil:
 		return fmt.Errorf("the consumer %d has a start_at that this build does not know", c.ID)
 	case c.MaxInflightPerTenant.IsSome() == c.MaxInflight.IsSome():
-		return fmt.Errorf("the consumer %d has a max_inflight_per_tenant of %d and a max_inflight of %d, and has one of them", c.ID, orZero(c.MaxInflightPerTenant), orZero(c.MaxInflight))
+		return fmt.Errorf("the consumer %d has a max_delivering_per_tenant of %d and a max_delivering of %d, and has one of them", c.ID, orZero(c.MaxInflightPerTenant), orZero(c.MaxInflight))
 	case c.DeadLetterMaxSizePerTenant.IsSome() && !c.MaxInflightPerTenant.IsSome():
-		return fmt.Errorf("the consumer %d has a dead_letter_max_size_per_tenant and a stream without TENANT KEY", c.ID)
+		return fmt.Errorf("the consumer %d has a dead_letter_max_bytes_per_tenant and a stream without TENANT KEY", c.ID)
 	}
 	if s, ok := c.Start.(StartTime); ok && s.Decision > StartDecisionCompares {
 		return fmt.Errorf("the consumer %d has a start_at_decision %d that this build does not know", c.ID, s.Decision)

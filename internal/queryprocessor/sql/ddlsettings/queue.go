@@ -47,21 +47,21 @@ var Queue = Schema{
 	},
 }
 
-// CheckQueue checks the settings list of a CREATE QUEUE or an ALTER QUEUE
-// written in form, for a Queue with TENANT KEY when tenant is true. A Queue
+// CheckQueue checks the settings list of a CREATE QUEUE or an ALTER QUEUE,
+// for a Queue with TENANT KEY when tenant is true. A Queue
 // with TENANT KEY takes max_delivering_per_tenant and no max_delivering, and
 // a Queue without it takes the other: writing the wrong one fails with
 // INVALID_REQUEST.
-func CheckQueue(op Op, list []*syntax.Setting, form syntax.SettingsForm, tenant bool) (map[string]Value, error) {
-	return checkDelivery(&Queue, op, list, form, tenant)
+func CheckQueue(op Op, list []*syntax.Setting, tenant bool) (map[string]Value, error) {
+	return checkDelivery(&Queue, op, list, tenant)
 }
 
-func checkDelivery(s *Schema, op Op, list []*syntax.Setting, form syntax.SettingsForm, tenant bool) (map[string]Value, error) {
-	values, err := s.Check(op, list, form)
+func checkDelivery(s *Schema, op Op, list []*syntax.Setting, tenant bool) (map[string]Value, error) {
+	values, err := s.Check(op, list)
 	if err != nil {
 		return nil, err
 	}
-	if err := checkDelivering(s, list, form, tenant); err != nil {
+	if err := checkDelivering(s, list, tenant); err != nil {
 		return nil, err
 	}
 	if !tenant {
@@ -75,11 +75,11 @@ func checkDelivery(s *Schema, op Op, list []*syntax.Setting, form syntax.Setting
 	return values, nil
 }
 
-func checkDelivering(s *Schema, list []*syntax.Setting, form syntax.SettingsForm, tenant bool) error {
+func checkDelivering(s *Schema, list []*syntax.Setting, tenant bool) error {
 	switch {
-	case !tenant && s.written(list, form, "max_delivering_per_tenant"):
+	case !tenant && s.written(list, "max_delivering_per_tenant"):
 		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a %s of events without TENANT KEY has no tenant, and takes max_delivering in place of max_delivering_per_tenant", objectMsg(s.Object)))
-	case tenant && s.written(list, form, "max_delivering"):
+	case tenant && s.written(list, "max_delivering"):
 		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a %s of events with TENANT KEY takes max_delivering_per_tenant in place of max_delivering", objectMsg(s.Object)))
 	}
 	return nil

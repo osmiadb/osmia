@@ -40,21 +40,21 @@ var TokenIssuer = Schema{
 }
 
 // CheckTokenIssuer validates the settings list of CREATE TOKEN ISSUER or
-// ALTER TOKEN ISSUER written in form. For Create, jwks_url, audience, and
+// ALTER TOKEN ISSUER. For Create, jwks_url, audience, and
 // roles are required. For Alter, at least one setting is required. NULL for a
 // non-nullable setting fails with INVALID_VALUE.
-func CheckTokenIssuer(op Op, list []*syntax.Setting, form syntax.SettingsForm) (map[string]Value, error) {
+func CheckTokenIssuer(op Op, list []*syntax.Setting) (map[string]Value, error) {
 	s := &TokenIssuer
 	if op == Alter && len(list) == 0 {
 		return nil, dberr.New(reasons.InvalidRequest, "ALTER TOKEN ISSUER requires at least one setting")
 	}
-	values, err := s.Check(op, list, form)
+	values, err := s.Check(op, list)
 	if err != nil {
 		return nil, err
 	}
 	if op == Create {
 		for _, req := range []string{"jwks_url", "audience", "roles"} {
-			if !s.written(list, form, req) {
+			if !s.written(list, req) {
 				return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("CREATE TOKEN ISSUER has no setting %s", settingMsg(req)))
 			}
 		}

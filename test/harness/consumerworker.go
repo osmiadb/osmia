@@ -920,8 +920,8 @@ var LimitProbeSceneNames = []string{
 
 // The probes of the limits. probePad is the length of the payload of an
 // event of the probes that fills a limit: two such events of a tenant pass
-// the max_size_per_tenant of 1 MiB of ev_qcap and ev_scap, and three of
-// three tenants their max_size of 1536 KiB, probeWait is the longest wait
+// the max_bytes_per_tenant of 1 MiB of ev_qcap and ev_scap, and three of
+// three tenants their max_bytes of 1536 KiB, probeWait is the longest wait
 // for a delivery of a probe, and subscribeHandshakeWait is the longest wait
 // for SubscribeResult before delivery timing starts.
 const (
@@ -953,13 +953,13 @@ func probeTenants(layout sqlmodel.TenantLayout) [3]string {
 // limitProbe sends the probes of the limits of ev_qcap and ev_scap, with
 // the tenants a, b, and c of probeTenants on one shard, in the first life
 // of a run, and records each step (ProbeRecord): an EMIT of a that passes
-// max_size_per_tenant, and one of c that passes max_size, after b filled
+// max_bytes_per_tenant, and one of c that passes max_bytes, after b filled
 // the shard, fail with TENANT_QUOTA_EXCEEDED and BUFFER_FULL of the Queue,
 // and with the objectType QUEUE and the objectName ev_qcap. An ACK and a
 // TERM of the delivery of an event of a, which the worker takes with a
 // stream of Consume of a alone, make room for an EMIT of a at once (EV-9).
-// A REDRIVE of the DLQ of a then passes max_size_per_tenant, and after the
-// events of a and b leave, and b and c fill the shard again, max_size: the
+// A REDRIVE of the DLQ of a then passes max_bytes_per_tenant, and after the
+// events of a and b leave, and b and c fill the shard again, max_bytes: the
 // REDRIVEs fail with the same reasons. The same EMITs to ev_scap fail with
 // the objectType STREAM. Extend of a scheduled event of ev_scap with VISIBLE
 // AFTER succeeds, twice, and of one with VISIBLE AT fails with

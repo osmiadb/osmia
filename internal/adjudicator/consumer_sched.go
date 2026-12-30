@@ -70,7 +70,7 @@ const (
 // (keyspace.ConsumerWaitDueKey) says which tenants have such events that
 // are due, and a decision visits those tenants with the members of the
 // ring, in the order of their tenant parts. So the memory of the scheduler
-// does not grow with them, though max_inflight_per_tenant alone bounds them.
+// does not grow with them, though max_delivering_per_tenant alone bounds them.
 //
 // When the scheduler memory budget cannot hold the members, overflow becomes
 // true, all members and ring nodes are dropped, and decisions walk the
@@ -112,7 +112,7 @@ type consumerSched struct {
 	// its state.
 	dropFence dropfence.DropFence
 	// dlqWalk is the next key of the walk over the tenants with events in
-	// the DLQ that brings each within dead_letter_max_size_per_tenant, or
+	// the DLQ that brings each within dead_letter_max_bytes_per_tenant, or
 	// nil before it began or after it ended, and dlqWalkLimit the limit of
 	// that walk.
 	dlqWalk      []byte
@@ -293,9 +293,9 @@ func (cs *consumers) sched(id ids.ObjectID) *consumerSched {
 }
 
 // adopt takes set, and lets go of the schedulers of the Consumers that it
-// does not have. A Consumer whose max_inflight_per_tenant or max_inflight
+// does not have. A Consumer whose max_delivering_per_tenant or max_delivering
 // changed puts its parked tenants back in the ring and wakes any idle walk.
-// A Consumer whose dead_letter_max_size_per_tenant changed starts the walk
+// A Consumer whose dead_letter_max_bytes_per_tenant changed starts the walk
 // over the tenants with events in the DLQ again from the first tenant: the
 // tenants before its cursor fit only the limit of that walk, and an event
 // that entered the DLQ under another limit can leave one of them above a

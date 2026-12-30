@@ -112,7 +112,7 @@ var (
 	AdminToken      = Item{f: fields{name: "--admin-token", kind: KindString, description: "The value of the token of the first `admin`"}}
 	LogLevel        = Item{f: fields{name: "--log-level", kind: KindLogLevel, description: "The minimum level of the logs (`debug`, `info`, `warn`, `error`). The server writes audit events regardless of this setting", def: "info", hasDef: true}}
 	BackupUrl       = Item{f: fields{name: "--backup-url", kind: KindUrl, description: "The URL of the destination of the backups"}}
-	BackupRetention = Item{f: fields{name: "--backup-retention", kind: KindInterval, description: "The period for which the backups are kept", def: "14 days", hasDef: true, duration: 1209600000000000}}
+	BackupRetention = Item{f: fields{name: "--backup-retention", kind: KindInterval, description: "The period for which the backups are kept", def: "14d", hasDef: true, duration: 1209600000000000}}
 	NodeId          = Item{f: fields{name: "--node-id", kind: KindString, description: "The unique ID that identifies the node in a high availability configuration"}}
 	RaftListen      = Item{f: fields{name: "--raft-listen", kind: KindAddress, description: "The address on which the node listens for the communication between nodes in a high availability configuration (example: `10.0.0.11:7601`)"}}
 	RaftAdvertise   = Item{f: fields{name: "--raft-advertise", kind: KindAddress, description: "The address that the node announces to the other nodes in a high availability configuration", sameAs: &RaftListen}}

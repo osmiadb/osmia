@@ -404,7 +404,6 @@ var typedLiterals = map[string]TypeKind{
 	"UUID":      TypeUUID,
 	"TIMESTAMP": TypeTimestamp,
 	"DATE":      TypeDate,
-	"INTERVAL":  TypeInterval,
 	"JSON":      TypeJSON,
 }
 

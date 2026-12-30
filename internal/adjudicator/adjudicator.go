@@ -225,7 +225,7 @@
 // delivery ('INFLIGHT'), waiting for a redelivery after a NAK or the end of
 // its ack_wait, and deferred by a DEFER. MaxShardInflight bounds the events
 // in delivery of a Consumer on a shard: every delivery waits while the shard
-// is at it. max_inflight_per_tenant (max_inflight for the events with no
+// is at it. max_delivering_per_tenant (max_delivering for the events with no
 // tenant) bounds the events in process of a tenant, in all three states: a
 // first delivery waits while the tenant is at it, and a due redelivery does
 // not.
@@ -247,8 +247,8 @@
 // process keeps the place that it had when it waited for its first
 // delivery.
 // A decision reads a bounded number of keys. It reads all the due waiting
-// events of a tenant that it visits, which max_inflight_per_tenant or
-// max_inflight bounds, and visits no other tenant once it reached the
+// events of a tenant that it visits, which max_delivering_per_tenant or
+// max_delivering bounds, and visits no other tenant once it reached the
 // bound. The scan of the events of a tenant that wait for a delivery walks
 // both bands together in the order of their places, and goes on from a
 // cursor past the events whose ordering keys are held: the cursor is a
@@ -297,8 +297,8 @@
 // events of the Stream, so the Stream layer deletes a position only when
 // neither the Stream nor a Consumer holds it. A ConsumerExpire ends the
 // deliveries whose deadlines passed and deletes the oldest events of the DLQ
-// past dead_letter_max_age, dead_letter_max_size_per_tenant, or
-// dead_letter_max_size, in bounded entries. A
+// past dead_letter_max_age, dead_letter_max_bytes_per_tenant, or
+// dead_letter_max_bytes, in bounded entries. A
 // ConsumerInsertDLQ puts an event in the DLQ of one Consumer with a new
 // sequence number and position, which no index of the Stream has: the DLQ
 // alone holds it, so no other Consumer and no SEEK gives it.

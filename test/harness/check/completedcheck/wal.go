@@ -380,7 +380,7 @@ func checkWALAndEV12(
 				} else if _, wrote := puts02[rk]; wrote {
 					outcome = consumerkey.CompletedOutcomeAck
 				} else if consumeStreamRetentionExcuse(rk, hasCfg, cfg, streamVisDels, retentionUsed, retentionDroppedBudget, explicitActions) {
-					// Stream max_age / max_size retention removes a Consumer's
+					// Stream max_age / max_bytes retention removes a Consumer's
 					// active state while deleting all three stream indexes and
 					// incrementing DroppedUnconsumedCount without calling comp.record.
 					continue
@@ -496,7 +496,7 @@ func checkWALAndEV12(
 				case sizeExceeded:
 					evictSizeCount++
 				default:
-					in.Findings.AddViolation("EV-12", "shard %q commit LSN %d evicted object %d event %x (completed_at %d, bytes %d/%d) without completed_max_age (%d) elapsed at leader_time %d or completed_max_size exceeded", sid, cm.LSN, rk.objID, rk.eventID, delRec.CompletedAt, remObjBytes[rk.objID], cfg.CompletedMaxSizeBytes, cfg.CompletedMaxAgeMicros, leaderMicros)
+					in.Findings.AddViolation("EV-12", "shard %q commit LSN %d evicted object %d event %x (completed_at %d, bytes %d/%d) without completed_max_age (%d) elapsed at leader_time %d or completed_max_bytes exceeded", sid, cm.LSN, rk.objID, rk.eventID, delRec.CompletedAt, remObjBytes[rk.objID], cfg.CompletedMaxSizeBytes, cfg.CompletedMaxAgeMicros, leaderMicros)
 				}
 				remObjBytes[rk.objID] -= stateBytes[rk]
 				evictedCount[rk.objID]++
@@ -536,7 +536,7 @@ func checkWALAndEV12(
 			}
 			// Update per-settle cap and downward ALTER size exemption state.
 			// A downward ALTER exempts only until the next settlement entry;
-			// every settlement that ends above completed_max_size must evict
+			// every settlement that ends above completed_max_bytes must evict
 			// MaxCompletedEvictPerSettle records.
 			finalBytes := map[ids.ObjectID]uint64{}
 			for _, rk := range slices.SortedFunc(maps.Keys(stateBytes), compareRecordKey) {
@@ -554,7 +554,7 @@ func checkWALAndEV12(
 						ws.sizeExempt[so] = true
 					} else {
 						delete(ws.sizeExempt, so)
-						in.Findings.AddViolation("EV-9", "shard %q commit LSN %d object %d settled with live completed_event bytes %d exceeding completed_max_size %d after evicting only %d records (want %d)", sid, cm.LSN, oid, finalBytes[oid], cfg.CompletedMaxSizeBytes, evictedCount[oid], maxCompletedEvictPerSettle)
+						in.Findings.AddViolation("EV-9", "shard %q commit LSN %d object %d settled with live completed_event bytes %d exceeding completed_max_bytes %d after evicting only %d records (want %d)", sid, cm.LSN, oid, finalBytes[oid], cfg.CompletedMaxSizeBytes, evictedCount[oid], maxCompletedEvictPerSettle)
 					}
 					continue
 				}

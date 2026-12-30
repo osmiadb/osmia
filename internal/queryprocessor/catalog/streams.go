@@ -29,8 +29,8 @@ const (
 	// StreamMaxAgeMinMicros is the shortest max_age, one second in
 	// microseconds.
 	StreamMaxAgeMinMicros = 1_000_000
-	// StreamMaxSizeMinBytes is the smallest max_size and
-	// max_size_per_tenant, 1 MiB: an event of the largest size fits.
+	// StreamMaxSizeMinBytes is the smallest max_bytes and
+	// max_bytes_per_tenant, 1 MiB: an event of the largest size fits.
 	StreamMaxSizeMinBytes = 1 << 20
 )
 
@@ -121,7 +121,7 @@ func (s *Stream) validate() error {
 	for _, l := range []struct {
 		name string
 		val  opt.Val[uint64]
-	}{{"max_size", s.MaxSize}, {"max_size_per_tenant", s.MaxSizePerTenant}} {
+	}{{"max_bytes", s.MaxSize}, {"max_bytes_per_tenant", s.MaxSizePerTenant}} {
 		if bytes, ok := l.val.Get(); ok && bytes < StreamMaxSizeMinBytes {
 			return fmt.Errorf("the stream %d has a %s of %d bytes, less than the lowest %d", s.ID, l.name, bytes, StreamMaxSizeMinBytes)
 		}
@@ -173,11 +173,11 @@ func stream(id ObjectID, msg *internalv1.StreamDescriptor) (*Stream, error) {
 	if err != nil {
 		return nil, err
 	}
-	maxSize, err := present(owner, "max_size", msg.GetHasMaxSize(), msg.GetMaxSizeBytes())
+	maxSize, err := present(owner, "max_bytes", msg.GetHasMaxSize(), msg.GetMaxSizeBytes())
 	if err != nil {
 		return nil, err
 	}
-	maxSizePerTenant, err := present(owner, "max_size_per_tenant", msg.GetHasMaxSizePerTenant(), msg.GetMaxSizePerTenantBytes())
+	maxSizePerTenant, err := present(owner, "max_bytes_per_tenant", msg.GetHasMaxSizePerTenant(), msg.GetMaxSizePerTenantBytes())
 	if err != nil {
 		return nil, err
 	}

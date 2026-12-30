@@ -54,10 +54,10 @@ func seconds(n int64) Value {
 }
 
 // CheckConsumer checks the settings list of a CREATE CONSUMER or an ALTER
-// CONSUMER written in form: perTenant says that the Consumer takes
+// CONSUMER: perTenant says that the Consumer takes
 // max_delivering_per_tenant, otherwise it takes max_delivering.
-func CheckConsumer(op Op, list []*syntax.Setting, form syntax.SettingsForm, perTenant bool) (map[string]Value, error) {
-	return checkDelivery(&Consumer, op, list, form, perTenant)
+func CheckConsumer(op Op, list []*syntax.Setting, perTenant bool) (map[string]Value, error) {
+	return checkDelivery(&Consumer, op, list, perTenant)
 }
 
 // CheckRetryDelays checks that retry_delay_min, minMicros, is at most

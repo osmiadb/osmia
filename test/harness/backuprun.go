@@ -33,7 +33,7 @@ import (
 const (
 	backupShipTimeout = 30 * time.Second
 	backupShipPoll    = 20 * time.Millisecond
-	backupRetention   = "24 hours"
+	backupRetention   = "24h"
 	backupPrefix      = "arch/"
 	backupSidecarName = "life-0.backup.json"
 )

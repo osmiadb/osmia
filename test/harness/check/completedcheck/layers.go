@@ -236,7 +236,7 @@ func checkLayers(
 			}
 			if hasCfg && !cfg.Dropped && cfg.CompletedMaxAgeMicros > 0 && cfg.CompletedMaxSizeBytes > 0 {
 				if ws.bytes > cfg.CompletedMaxSizeBytes && !sizeExempt[so] {
-					findings.AddViolation("EV-9", "shard %q object %d live completed_event bytes %d exceed completed_max_size %d", sid, objID, ws.bytes, cfg.CompletedMaxSizeBytes)
+					findings.AddViolation("EV-9", "shard %q object %d live completed_event bytes %d exceed completed_max_bytes %d", sid, objID, ws.bytes, cfg.CompletedMaxSizeBytes)
 				}
 			}
 		}

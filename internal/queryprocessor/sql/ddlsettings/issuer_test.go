@@ -20,9 +20,9 @@ func checkIssuerSQL(t *testing.T, sql string) (map[string]Value, error) {
 	}
 	switch s := parsed.Statement.(type) {
 	case *syntax.CreateTokenIssuer:
-		return CheckTokenIssuer(Create, s.Settings, s.SettingsForm)
+		return CheckTokenIssuer(Create, s.Settings)
 	case *syntax.AlterTokenIssuer:
-		return CheckTokenIssuer(Alter, s.Settings, s.SettingsForm)
+		return CheckTokenIssuer(Alter, s.Settings)
 	default:
 		t.Fatalf("unexpected statement %T for %q", s, sql)
 		return nil, nil
@@ -89,7 +89,7 @@ func TestCheckTokenIssuerSettingsAndStringArray(t *testing.T) {
 	}
 
 	// Direct CheckTokenIssuer with empty Alter fails with INVALID_REQUEST.
-	if _, err := CheckTokenIssuer(Alter, nil, syntax.SettingsClauseNone); issuerReasonOf(err) != reasons.InvalidRequest {
+	if _, err := CheckTokenIssuer(Alter, nil); issuerReasonOf(err) != reasons.InvalidRequest {
 		t.Errorf("empty ALTER = %v, want INVALID_REQUEST", err)
 	}
 

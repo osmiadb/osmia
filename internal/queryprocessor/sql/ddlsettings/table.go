@@ -1,8 +1,6 @@
 package ddlsettings
 
 import (
-	"github.com/osmiadb/osmia/internal/dberr"
-	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
@@ -18,9 +16,6 @@ var Table = Schema{
 }
 
 // CheckTable validates the SET clause of CREATE TABLE or ALTER TABLE.
-func CheckTable(op Op, list []*syntax.Setting, form syntax.SettingsForm) (map[string]Value, error) {
-	if form == syntax.SettingsClauseLegacyParen {
-		return nil, dberr.New(reasons.InvalidRequest, "a table accepts settings only in a SET clause")
-	}
-	return Table.Check(op, list, form)
+func CheckTable(op Op, list []*syntax.Setting) (map[string]Value, error) {
+	return Table.Check(op, list)
 }

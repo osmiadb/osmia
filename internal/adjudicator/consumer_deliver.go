@@ -395,7 +395,7 @@ type dueRef struct {
 // dueWaiting returns the due event of t, a tenant of c, that waits for a
 // redelivery or is deferred, with the earliest place: the event of the next
 // redelivery of the tenant. It reads the keys by state of all the waiting
-// events of t that are due, which max_inflight_per_tenant or max_inflight
+// events of t that are due, which max_delivering_per_tenant or max_delivering
 // bounds, and counts them in the keys of the decision: a decision that
 // reaches its keys there visits no other tenant.
 func (d *consumerDeliverer) dueWaiting(c *runConsumer, t *runCTenant) (dueRef, kvstage.Step[bool]) {

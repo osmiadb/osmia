@@ -553,7 +553,7 @@ func (t *Tx) Emit(id catalog.ObjectID, kind catalog.ObjectKind, name string, nam
 // at the commit. atCommit says that the scheduled time of the tick is the
 // commit time, which the Adjudicator sets. size is the size of the tick
 // that the writes of t count, as for Emit. The tick reads nothing, so it
-// conflicts with nothing: the Adjudicator checks max_size at the commit.
+// conflicts with nothing: the Adjudicator checks max_bytes at the commit.
 func (t *Tx) Trigger(id catalog.ObjectID, name string, nameIdent dberr.Ident, e logentry.StreamEvent, atCommit bool, size int) (Emitted, error) {
 	if !e.HasTick {
 		return Emitted{}, fmt.Errorf("a TRIGGER SCHEDULE of the schedule %d adds an event that is no tick", id)

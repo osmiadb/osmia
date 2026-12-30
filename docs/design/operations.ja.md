@@ -37,7 +37,7 @@
 * `--raft-advertise` と `--raft-peers` の各要素のアドレスには、ホスト名（DNS 名）または IP アドレスと、`1`〜`65535` のポートを書く。告知するアドレス（`--raft-advertise` を省略した場合は `--raft-listen` の値）のホストに未指定アドレス（`0.0.0.0`、`::`）は指定できず、ポートに `0` も指定できない（`--raft-listen` に `0.0.0.0` や `::` を指定する場合は、`--raft-advertise` に他のノードから到達できるアドレスを指定しなければならない）。満たさない場合は、起動しない。
 * Stream、Queue、Consumer などの設定はすべて DDL で行う。サーバーの設定項目は [`defs/serverflags.txtpb`](../../defs/serverflags.txtpb) のものに限る。
 * フラグに関わる規則は、次の節にもある。`--auth`・`--insecure`・`--tls-cert`・`--tls-key` は[既定の状態](security.ja.md#既定の状態)、`--admin-token` は[最初の管理者](security.ja.md#最初の管理者)、`--log-level` と監査イベントは[監査](errors-and-logs.ja.md#監査)、`--node-id`・`--raft-listen`・`--raft-advertise`・`--raft-peers`・`--raft-ca` は[起動と通信](high-availability.ja.md#起動と通信)、`--quiesce` は[バックグラウンドの静止と複製](#バックグラウンドの静止と複製)にある。
-* `--backup-retention` の値は、`14 days` のように、`INTERVAL` のリテラルと同じ書式で書く（[`INTERVAL`](types.ja.md#interval)）。1 秒以上でなければならない。上限は設けない。範囲の外の値と、書式に合わない値では、起動しない。
+* `--backup-retention` の値は、`14d` のように、`INTERVAL` のリテラルと同じ書式で書く（[`INTERVAL`](types.ja.md#interval)）。1 秒以上でなければならない。上限は設けない。範囲の外の値と、書式に合わない値では、起動しない。
 * `SIGTERM` を受けたら、新しいリクエストを断ってから、終了する。
   * 新しいリクエストを断った後、実行中のトランザクションを最大 25 秒待つ（一般的なコンテナ環境の停止猶予 30 秒に対して 5 秒の余裕を残す）。
   * トランザクションでない実行中のリクエストも、同じ上限まで待つ。上限を過ぎたら、残った接続を閉じて、終了コード `0` で終了する。

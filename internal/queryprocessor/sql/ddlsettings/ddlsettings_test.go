@@ -16,8 +16,8 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
-// settingsOf parses sql and returns its op, settings list, and clause form.
-func settingsOf(t *testing.T, sql string) (Op, []*syntax.Setting, syntax.SettingsForm) {
+// settingsOf parses sql and returns its op and settings list.
+func settingsOf(t *testing.T, sql string) (Op, []*syntax.Setting) {
 	t.Helper()
 	parsed, err := syntax.Parse(sql)
 	if err != nil {
@@ -25,31 +25,31 @@ func settingsOf(t *testing.T, sql string) (Op, []*syntax.Setting, syntax.Setting
 	}
 	switch s := parsed.Statement.(type) {
 	case *syntax.CreateTable:
-		return Create, s.Settings, s.SettingsForm
+		return Create, s.Settings
 	case *syntax.AlterTable:
-		return Alter, s.Settings, s.SettingsForm
+		return Alter, s.Settings
 	case *syntax.CreateStream:
-		return Create, s.Settings, s.SettingsForm
+		return Create, s.Settings
 	case *syntax.AlterStream:
-		return Alter, s.Settings, s.SettingsForm
+		return Alter, s.Settings
 	case *syntax.CreateQueue:
-		return Create, s.Settings, s.SettingsForm
+		return Create, s.Settings
 	case *syntax.AlterQueue:
-		return Alter, s.Settings, s.SettingsForm
+		return Alter, s.Settings
 	case *syntax.CreateConsumer:
-		return Create, s.Settings, s.SettingsForm
+		return Create, s.Settings
 	case *syntax.AlterConsumer:
-		return Alter, s.Settings, s.SettingsForm
+		return Alter, s.Settings
 	}
 	t.Fatalf("Parse(%q) is a %T", sql, parsed.Statement)
-	return 0, nil, syntax.SettingsClauseNone
+	return 0, nil
 }
 
 // check checks the settings of the statement sql with the schema.
 func check(t *testing.T, schema *Schema, sql string) (map[string]Value, error) {
 	t.Helper()
-	op, list, form := settingsOf(t, sql)
-	return schema.Check(op, list, form)
+	op, list := settingsOf(t, sql)
+	return schema.Check(op, list)
 }
 
 // metadata returns the reason and the metadata that the server sends for err.
@@ -142,8 +142,8 @@ func TestTableSettings(t *testing.T) {
 		"ALTER TABLE t SET TTL = at + 1d",
 		"ALTER TABLE t SET ttl = NULL",
 	} {
-		op, list, form := settingsOf(t, sql)
-		if _, err := CheckTable(op, list, form); err != nil {
+		op, list := settingsOf(t, sql)
+		if _, err := CheckTable(op, list); err != nil {
 			t.Errorf("CheckTable(%q): %v", sql, err)
 		}
 	}
@@ -157,12 +157,9 @@ func TestTableSettings(t *testing.T) {
 		"ALTER TABLE t SET ttl = at, ttl = at",
 		"ALTER TABLE t SET unknown = 1",
 	} {
-		op, list, form := settingsOf(t, sql)
-		_, err := CheckTable(op, list, form)
+		op, list := settingsOf(t, sql)
+		_, err := CheckTable(op, list)
 		wantReason(t, sql, err, reasons.InvalidRequest)
-	}
-	if _, err := CheckTable(Create, nil, syntax.SettingsClauseLegacyParen); reasonOfErr(err) != reasons.InvalidRequest {
-		t.Errorf("CheckTable with SettingsClauseLegacyParen = %v, want INVALID_REQUEST", err)
 	}
 }
 
@@ -272,7 +269,6 @@ func TestStreamSettingErrors(t *testing.T) {
 		{"CREATE STREAM s SET max_age = 5", "TYPE_MISMATCH", "5"},
 		{"CREATE STREAM s SET max_age = '7 days'", "TYPE_MISMATCH", "'7 days'"},
 		{"CREATE STREAM s SET max_age = '7d'", "TYPE_MISMATCH", "'7d'"},
-		{"CREATE STREAM s SET max_age = INTERVAL '7 days'", "TYPE_MISMATCH", "INTERVAL"},
 		{"CREATE STREAM s SET max_bytes = 1048576", "TYPE_MISMATCH", "1048576"},
 		{"CREATE STREAM s SET max_bytes = 1048576.0", "TYPE_MISMATCH", "1048576.0"},
 		{"CREATE STREAM s SET max_bytes = 1e6", "TYPE_MISMATCH", "1e6"},
@@ -301,12 +297,6 @@ func TestStreamSettingErrors(t *testing.T) {
 		{"CREATE STREAM s SET max_bytes = 16777216TiB", "INVALID_VALUE", ""},
 		{"CREATE STREAM s SET max_bytes = 18446744073709551616B", "INVALID_VALUE", ""},
 	})
-
-	// Non-empty list with SettingsClauseNone fails with INTERNAL.
-	_, list, _ := settingsOf(t, "CREATE STREAM s SET max_age = 1d")
-	if _, err := Stream.Check(Create, list, syntax.SettingsClauseNone); reasonOfErr(err) != reasons.Internal {
-		t.Errorf("SettingsClauseNone with non-empty list = %v, want INTERNAL", err)
-	}
 }
 
 var sizes = Schema{Object: "test", Settings: []Setting{{Name: "size", Kind: ByteSize, Mutable: true}}}

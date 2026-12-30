@@ -286,7 +286,7 @@ func CompletedBucketByIDSpan(objectID ids.ObjectID) keyspace.Span {
 	return keyenc.PrefixSpan(completedShardKey(objectID, completedBucketByIDMark))
 }
 
-// CompletedRecordBytes returns the byte size accounted by completed_max_size
+// CompletedRecordBytes returns the byte size accounted by completed_max_bytes
 // and pagination scan accounting for one primary record (mark 0x02): the
 // encoded 0x02 key length plus value length only.
 func CompletedRecordBytes(recordKey, recordValue []byte) (uint64, error) {

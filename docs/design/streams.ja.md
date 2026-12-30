@@ -7,8 +7,8 @@ Table・Stream・Queue・Schedule の関係と使い分けは[オブジェクト
 ```sql
 CREATE STREAM [IF NOT EXISTS] <stream> [ (
   { <列の定義> | <制約の定義> | <リンクの定義> }, ...
-) [ TENANT KEY (<列>) ] ] [ WITH (<項目> = <値>, ...) ];
-ALTER STREAM <stream> SET (<項目> = <値>, ...);
+) [ TENANT KEY (<列>) ] ] [ SET <項目> = <値>, ... ];
+ALTER STREAM <stream> SET <項目> = <値>, ...;
 ALTER STREAM <stream> <操作>;
 ```
 
@@ -18,7 +18,7 @@ ALTER STREAM <stream> <操作>;
 | `<制約の定義>` | `[CONSTRAINT <名前>] CHECK (<条件>)` |
 | `<リンクの定義>` | `LINK <リンク名> (<列>, ...) TO <テーブル> [(<列>, ...)]` |
 | `TENANT KEY (<列>)` | 閉じ括弧 `)` の直後に置く後置スコープ句（[宣言](tenants.ja.md#宣言)）。省略すると Global Shard のグローバル Stream になる |
-| `WITH (<項目> = <値>, ...)` | 保持期間・容量の上限と満杯時の挙動（下表） |
+| `SET <項目> = <値>, ...` | 保持期間・容量の上限と満杯時の挙動（下表） |
 
 ```sql
 -- 0 列かつすべての設定項目が既定値のグローバル Stream（Global Shard）
@@ -34,34 +34,32 @@ CREATE STREAM billing.invoice_paid (
   amount       DECIMAL(12, 2),
   paid_at      TIMESTAMP DEFAULT NOW(),
   CHECK (amount >= 0)
-) TENANT KEY (workspace_id) WITH (
-  max_age             = '7 days',
-  max_size            = '10 GiB',
-  max_size_per_tenant = '100 MiB',
-  on_full             = 'REJECT'
-);
+) TENANT KEY (workspace_id) SET
+  max_age              = 7d,
+  max_bytes            = 10GiB,
+  max_bytes_per_tenant = 100MiB,
+  on_full              = 'REJECT';
 
 -- グローバルな型付きイベント配信用 Stream（複数の Consumer が独立に購読可能）
 CREATE STREAM directory.plan_catalog_changed (
   plan_code  STRING,
   changed_at TIMESTAMP DEFAULT NOW()
-) WITH (
-  max_age  = '30 days',
-  max_size = '2 GiB'
-);
+) SET
+  max_age   = 30d,
+  max_bytes = 2GiB;
 ```
 
 | 項目 | 既定値 | 内容 |
 | --- | --- | --- |
 | `max_age` | `NULL`（上限なし） | 保持する期間。イベントが見えるようになった時点から数える。過ぎたイベントは未消費の Consumer があっても削除する |
-| `max_size` | `NULL`（上限なし） | 1 シャードあたりの Stream の容量の上限 |
-| `max_size_per_tenant` | `NULL`（上限なし） | テナントごとの容量の上限。`TENANT KEY` を宣言した Stream にだけ設定でき、グローバル Stream（`TENANT KEY` なし）に非 `NULL` の値を設定した場合はエラー（`INVALID_REQUEST`）とする |
+| `max_bytes` | `NULL`（上限なし） | 1 シャードあたりの Stream の容量の上限 |
+| `max_bytes_per_tenant` | `NULL`（上限なし） | テナントごとの容量の上限。`TENANT KEY` を宣言した Stream にだけ設定でき、グローバル Stream（`TENANT KEY` なし）に非 `NULL` の値を設定した場合はエラー（`INVALID_REQUEST`）とする |
 | `on_full` | `'REJECT'` | 上限に達したときの挙動。`'REJECT'` はその同期 `EMIT INTO` を含むトランザクションをアボートする（`BUFFER_FULL`。テナントごとの上限では `TENANT_QUOTA_EXCEEDED`）。`'DROP_OLDEST'` は対象範囲の古い可視イベントから削除する |
 
 * **役割と保持モデル：**
   * Stream は起きた出来事を保持する 1 対多の不変イベントログであり、`0` 個以上の [Consumer](consumers.ja.md) がそれぞれ独立したカーソルと `SEEK CONSUMER` を持って全体を購読できる。消費と同時に破棄する 1 対 1 の競合ワークキューには、Stream の設定ではなく [`CREATE QUEUE`](queues.ja.md#create-queue) を使う（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。
 * **列・テナント分割・制約：**
-  * Stream は `0` 個以上の型付き列、`CHECK` 制約、非強制 `LINK`、および閉じ括弧 `)` の直後の後置句として最大 `1` つの `TENANT KEY (<列>)` を持つ（`0` 列で `(...)` を省いた Stream には文法上 `TENANT KEY` を書けない）。列に使える型（[`defs/sqltypes.txtpb`](../../defs/sqltypes.txtpb) の全スカラー型、`Nullable`、`Array`、`Struct`、`Map`、`JSON`、`BYTES`、および[名目型](types.ja.md#名目型)）、`DEFAULT <式>`、[生成列](tables.ja.md#生成列)（`AS (<式>) STORED`）、[`CHECK` 制約](tables.ja.md#check-制約)、名前を省略した制約への自動命名（`_..._check` / `_check`。[制約](tables.ja.md#制約)）は、テーブルと同じ規則に従う。空の `()` と空の `WITH ()` は文法外（`SQL_SYNTAX`）とする。
+  * Stream は `0` 個以上の型付き列、`CHECK` 制約、非強制 `LINK`、および閉じ括弧 `)` の直後の後置句として最大 `1` つの `TENANT KEY (<列>)` を持つ（`0` 列で `(...)` を省いた Stream には文法上 `TENANT KEY` を書けない）。列に使える型（[`defs/sqltypes.txtpb`](../../defs/sqltypes.txtpb) の全スカラー型、`Nullable`、`Array`、`Struct`、`Map`、`JSON`、`BYTES`、および[名目型](types.ja.md#名目型)）、`DEFAULT <式>`、[生成列](tables.ja.md#生成列)（`AS (<式>) STORED`）、[`CHECK` 制約](tables.ja.md#check-制約)、名前を省略した制約への自動命名（`_..._check` / `_check`。[制約](tables.ja.md#制約)）は、テーブルと同じ規則に従う。空の `()` と空の `SET` は文法外（`SQL_SYNTAX`）とする。
   * 列・リンク・制約の名前の予約（`_` で始まる名前の禁止、`INVALID_VALUE`）と一意性の範囲、ならびに列数と `CHECK` 制約数の上限は、[名前の一意性](objects.ja.md#名前の一意性)と[大きさと時間の上限](limits.ja.md#大きさと時間の上限)にある。
   * 後置 `TENANT KEY (<列>)` を宣言した Stream はテナント分割された Stream となり、`<列>` の[テナント型](types.ja.md#テナント型)と値によって各イベントの所属テナントと担当 Tenant Shard が決まる（[宣言](tenants.ja.md#宣言)と同じく、`<列>` は非 `Nullable` のテナント型の通常列であり、`DEFAULT` や生成列は指定できない）。`TENANT KEY` を宣言しない Stream は Global Shard に置かれる**グローバル Stream**（テナントなしイベントの Stream）となる。どちらの Stream も、暗黙の `_tenant` システム列は持たない。
   * 同じテナント型のテーブル（グローバル Stream では Global Shard の `GLOBAL` テーブル）および `SHARED` テーブルに対して既定の非強制 [`LINK`](tables.ja.md#リンク)（`LINK <リンク名> (<列>, ...) TO <テーブル> [(<列>, ...)]`）を宣言でき、`FROM <stream>`・`unsettled_events(<consumer|queue>)`・`scheduled_events(<stream|queue>)`・`dead_letters(<consumer|queue>)` から `<別名>.<リンク名>.<列>` や `<別名>.<リンク名>.(...)` のパス記法でそのまま参照できる（[リンクとテナント](tenants.ja.md#リンクとテナント)、[リンクをたどる](expressions.ja.md#リンクをたどる)）。
@@ -69,9 +67,9 @@ CREATE STREAM directory.plan_catalog_changed (
 * **保持設定と `ALTER STREAM`：**
   * 値の範囲は、[設定値の範囲](limits.ja.md#設定値の範囲)にある。
   * `on_full` の既定値は `'REJECT'` とする。コミットしたイベントを既定で失わないためである（[既定値を有用かつ安全にする](../principles.ja.md#既定値を有用かつ安全にする)）。古いイベントが消えてもよい Stream では、利用者が明示的に `'DROP_OLDEST'` を選ぶ。
-  * 1 つのテナントが `max_size_per_tenant` に達した場合は、そのテナントへのイベント格納だけが `on_full` の対象になる。
-  * まだ見えていない時刻指定のイベントも Stream の容量の上限（`max_size`・`max_size_per_tenant`）に数える（一方、元イベントが Stream 本体から削除された後または直接投入された後に Consumer で `REDRIVE` された本体外未決着イベントは、上流の `EMIT` を塞がないようその Consumer 自身の `dead_letter_max_size_per_tenant` と `dead_letter_max_size` の枠に数える。[再投入](consumers.ja.md#再投入)）。`'DROP_OLDEST'` は見えるようになった順に古い可視イベントから削除し、まだ見えていない時刻指定イベントは削除しない（未可視イベントだけで上限に達しているときの新たな同期発行は `'DROP_OLDEST'` でも `BUFFER_FULL` または `TENANT_QUOTA_EXCEEDED` となり、Outbox 配送は空きができるまで待機する）。
-  * `ALTER STREAM` で `max_size` または `max_size_per_tenant` を現在の保持量を下回る値へ引き下げた場合、`on_full = 'REJECT'` では既存イベントを破棄せず下回るまで該当スコープへの新規の同期 `EMIT INTO` を `BUFFER_FULL` または `TENANT_QUOTA_EXCEEDED` で拒否し（Outbox 配送は待機）、`on_full = 'DROP_OLDEST'` では上限付きのバッチで対象スコープの古い可視イベントから新しい上限以下になるまで削除する（残った未可視イベントだけで新上限を超えている間は DDL を失敗させずそのまま保持し、下回るまで新規発行の拒否・待機を行う）。変更できる保持設定（`WITH` の 4 項目すべて）と、列・リンク・制約の即時オンライン変更の規則は、[変更できるもの](schema-changes.ja.md#変更できるもの)にある。`TENANT KEY` は作成後に変更できない。
+  * 1 つのテナントが `max_bytes_per_tenant` に達した場合は、そのテナントへのイベント格納だけが `on_full` の対象になる。
+  * まだ見えていない時刻指定のイベントも Stream の容量の上限（`max_bytes`・`max_bytes_per_tenant`）に数える（一方、元イベントが Stream 本体から削除された後または直接投入された後に Consumer で `REDRIVE` された本体外未決着イベントは、上流の `EMIT` を塞がないようその Consumer 自身の `dead_letter_max_bytes_per_tenant` と `dead_letter_max_bytes` の枠に数える。[再投入](consumers.ja.md#再投入)）。`'DROP_OLDEST'` は見えるようになった順に古い可視イベントから削除し、まだ見えていない時刻指定イベントは削除しない（未可視イベントだけで上限に達しているときの新たな同期発行は `'DROP_OLDEST'` でも `BUFFER_FULL` または `TENANT_QUOTA_EXCEEDED` となり、Outbox 配送は空きができるまで待機する）。
+  * `ALTER STREAM` で `max_bytes` または `max_bytes_per_tenant` を現在の保持量を下回る値へ引き下げた場合、`on_full = 'REJECT'` では既存イベントを破棄せず下回るまで該当スコープへの新規の同期 `EMIT INTO` を `BUFFER_FULL` または `TENANT_QUOTA_EXCEEDED` で拒否し（Outbox 配送は待機）、`on_full = 'DROP_OLDEST'` では上限付きのバッチで対象スコープの古い可視イベントから新しい上限以下になるまで削除する（残った未可視イベントだけで新上限を超えている間は DDL を失敗させずそのまま保持し、下回るまで新規発行の拒否・待機を行う）。変更できる保持設定（`SET` の 4 項目すべて）と、列・リンク・制約の即時オンライン変更の規則は、[変更できるもの](schema-changes.ja.md#変更できるもの)にある。`TENANT KEY` は作成後に変更できない。
 * cron 式が表す時刻ごとに処理を起動したい場合は、Stream ではなく [Schedule](schedules.ja.md) を使う。Schedule は Stream と Queue にイベントを発行しない。
 
 ## イベントの構造
@@ -197,7 +195,7 @@ EMIT ASYNC INTO shop.card_refresh (shop, customer, name, phone, version)
   * **順序保証と非閉塞：** 同じ送信元パーティション（同一の送信元テナント、または Global Shard）から同じ宛先パーティション（同一の宛先テナント、またはグローバル対象の Global Shard）の同じ対象（Stream または Queue）へ発行されたイベントは、送信元のコミット順（同じトランザクション内では文の実行順、`FROM` では `ORDER BY` の順）どおりに宛先へ格納される。異なる宛先パーティションへの配送は独立して進み、特定の宛先テナントの [`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) や一部シャードの一時障害が他の宛先への配送を塞ぐ（Head-of-Line ブロッキングを起こす）ことはない。
 * **送信元 Outbox の容量上限と待機：**
   * 未配送の送信 Outbox バイト量は 2 段で上限を持つ（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。1 段目は送信元・宛先パーティション・対象（Stream または Queue）の組ごとの上限、2 段目は送信元ごとの上限である。上限を超える `EMIT ASYNC INTO` は、組ごとの上限と送信元テナントごとの上限では `TENANT_QUOTA_EXCEEDED`、Global Shard 全体の上限では `BUFFER_FULL`（いずれも `metadata` に `limit = "outbox"` を付け、`objectType` と `objectName` は付けない。[エラー](api.ja.md#エラー)）で送信元トランザクションをアボートする。組ごとの上限があるため、配送が止まった 1 つの宛先が送信元の上限を使い切って、他の宛先や対象への発行を止めることはない。
-  * 宛先 Stream（`on_full = 'REJECT'`、または `'DROP_OLDEST'` で未可視イベントだけで満杯のとき）または宛先 Queue が `max_size` / `max_size_per_tenant` に達している間、宛先テナントが Fence されている間、`PAUSE OUTBOX` / `PAUSE BACKGROUND` が有効な間、または宛先シャードが `DISK_FULL` や通信断の間は、イベントを破棄せず送信元 Outbox に保持して自動再試行する（`on_full = 'DROP_OLDEST'` の宛先 Stream では同期 `EMIT INTO` と同じく宛先の古い可視イベントを削除して格納する）。滞留状況は [`system.outbox`](system-views.ja.md#systemoutbox) と `osmia_outbox_*`（[監視指標](operations.ja.md#監視指標)）で確認できる。
+  * 宛先 Stream（`on_full = 'REJECT'`、または `'DROP_OLDEST'` で未可視イベントだけで満杯のとき）または宛先 Queue が `max_bytes` / `max_bytes_per_tenant` に達している間、宛先テナントが Fence されている間、`PAUSE OUTBOX` / `PAUSE BACKGROUND` が有効な間、または宛先シャードが `DISK_FULL` や通信断の間は、イベントを破棄せず送信元 Outbox に保持して自動再試行する（`on_full = 'DROP_OLDEST'` の宛先 Stream では同期 `EMIT INTO` と同じく宛先の古い可視イベントを削除して格納する）。滞留状況は [`system.outbox`](system-views.ja.md#systemoutbox) と `osmia_outbox_*`（[監視指標](operations.ja.md#監視指標)）で確認できる。
 * **宛先のスキーマ変更・削除との扱い：**
   * `outbox_payload` は送信元コミット時点の `catalog_version` と不変の列 ID タグ付き TLV を保持し、配送前に宛先でオンライン `ALTER { STREAM | QUEUE }`（既定値付き列の追加とその後の `DROP DEFAULT` 等を含む。[変更できるもの](schema-changes.ja.md#変更できるもの)）が行われていた場合も `.seg` と同じく各追加列の `origin_default` を補完して欠損なく格納する（スキーマ変更によって確定済み Outbox イベントが破棄されることはない）。
   * 送信元コミット後に宛先オブジェクト（内部 ID `target_object_id`）が `DROP STREAM` または `DROP QUEUE` で削除された場合（同名で再作成された場合を含む）に限り、Outbox が永久に詰まるのを防ぐため該当イベントを破棄し、`warn` ログ（`outbox_event_discarded`、`cause = 'target_dropped'`、`target_type`・`target_schema`・`target_name` を含む）と監視指標（`osmia_outbox_discarded_events_total`、`cause = 'target_dropped'`）に記録する（データ値はログに出さない）。
@@ -233,7 +231,7 @@ DROP OUTBOX FROM GLOBAL ON shop.card_refresh;
 ```sql
 EMIT INTO orders.payment_timers (order_id)
   VALUES ($order_id)
-  VISIBLE AFTER INTERVAL '30 minutes'
+  VISIBLE AFTER 30m
     NAMED 'order:123:expire'
     ON CONFLICT IGNORE
   RETURNING _receipt;
@@ -288,7 +286,7 @@ CANCEL ON orders.payment_timers NAMED 'order:123:expire';
 SELECT e._seq, e.invoice_id, e.amount,
        (SELECT i.status FROM billing.invoices AS i WHERE i.id = e.invoice_id) AS status
 FROM billing.invoice_paid AS e
-WHERE e._emitted_at > NOW() - INTERVAL '1 hour'
+WHERE e._emitted_at > NOW() - 1h
 ORDER BY e._seq;
 ```
 

@@ -100,7 +100,7 @@ func (b ddlBinder) bindCreateSchedule(s *syntax.CreateSchedule) (Statement, erro
 	if err != nil || n == nil {
 		return nothingOr(n, err, statements.CreateSchedule)
 	}
-	values, err := ddlsettings.CheckSchedule(ddlsettings.Create, s.Settings, s.SettingsForm)
+	values, err := ddlsettings.CheckSchedule(ddlsettings.Create, s.Settings)
 	if err != nil {
 		return nil, err
 	}
@@ -122,7 +122,7 @@ func (b ddlBinder) bindAlterSchedule(s *syntax.AlterSchedule) (Statement, error)
 	if err != nil {
 		return nil, err
 	}
-	values, err := ddlsettings.CheckSchedule(ddlsettings.Alter, s.Settings, s.SettingsForm)
+	values, err := ddlsettings.CheckSchedule(ddlsettings.Alter, s.Settings)
 	if err != nil {
 		return nil, err
 	}

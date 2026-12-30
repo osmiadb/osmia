@@ -238,6 +238,8 @@ func TestCastOfAValueFollowsTheRuleOfItsPair(t *testing.T) {
 				{"CAST('2026-01-15T09:00:60Z' AS TIMESTAMP)", invalid},
 				{"CAST('2026-02-30' AS DATE)", invalid},
 				{"CAST('1 month' AS INTERVAL)", invalid},
+				{"CAST('30 seconds' AS INTERVAL)", invalid},
+				{"CAST('00:00:30' AS INTERVAL)", invalid},
 				{"CAST(X'ff' AS STRING)", invalid},
 				{"CAST('{\"a\": 1, \"a\": 2}' AS JSON)", invalid},
 				{"CAST(X'ff' AS JSON)", invalid},
@@ -280,7 +282,8 @@ func TestCastOfAValueFollowsTheRuleOfItsPair(t *testing.T) {
 				"CAST(ARRAY[STRUCT(X'00ff' AS b, TIMESTAMP '2026-01-15T09:00:00+09:00' AS t)] AS JSON) AS ja, "+
 				"CAST(JSON 'null' AS INT64) AS jn, CAST(JSON 'null' AS Array(STRING)) AS jna, CAST(JSON 'null' AS Map(STRING, INT64)) AS jnm, "+
 				"CAST(JSON '{\"a\": 1}'->'b' AS Array(STRING)) AS jma, CAST(JSON '{\"a\": 1}'->'b' AS DATE) AS jmd, CAST(JSON 'null' AS STRING) AS jns, "+
-				"CAST(JSON 'null' AS Nullable(Struct(a INT64))) AS jnst, CAST(JSON '{\"a\": 1}' AS Nullable(Struct(a INT64))) AS jost, CAST(JSON '{\"a\": 1}' AS Struct(a INT64)) AS jst",
+				"CAST(JSON 'null' AS Nullable(Struct(a INT64))) AS jnst, CAST(JSON '{\"a\": 1}' AS Nullable(Struct(a INT64))) AS jost, CAST(JSON '{\"a\": 1}' AS Struct(a INT64)) AS jst, "+
+				"CAST('1h30m' AS INTERVAL) AS ivu",
 				nil,
 				[]*osmiav1.Column{
 					{Name: "i", Type: "Nullable(INT64)"}, {Name: "s", Type: "Nullable(Struct(a INT64))"}, {Name: "a", Type: "Nullable(Array(STRING))"}, {Name: "m", Type: "Nullable(Map(STRING, INT64))"},
@@ -290,6 +293,7 @@ func TestCastOfAValueFollowsTheRuleOfItsPair(t *testing.T) {
 					{Name: "jn", Type: "Nullable(INT64)"}, {Name: "jna", Type: "Nullable(Array(STRING))"}, {Name: "jnm", Type: "Nullable(Map(STRING, INT64))"},
 					{Name: "jma", Type: "Nullable(Array(STRING))"}, {Name: "jmd", Type: "Nullable(DATE)"}, {Name: "jns", Type: "STRING"},
 					{Name: "jnst", Type: "Nullable(Struct(a INT64))"}, {Name: "jost", Type: "Nullable(Struct(a INT64))"}, {Name: "jst", Type: "Struct(a INT64)"},
+					{Name: "ivu", Type: "INTERVAL"},
 				},
 				[]*osmiav1.Row{values(
 					nullValue(), nullValue(), nullValue(), nullValue(),
@@ -298,7 +302,7 @@ func TestCastOfAValueFollowsTheRuleOfItsPair(t *testing.T) {
 					structValue(timestampValue(castInstant, 0), bytesValue(0x00, 0xff), nullValue(), nullValue()),
 					jsonValue(`[{"b":"AP8=","t":"2026-01-15T00:00:00.000000Z"}]`),
 					nullValue(), nullValue(), nullValue(), nullValue(), nullValue(), stringValue("null"),
-					nullValue(), structValue(int64Value(1)), structValue(int64Value(1)),
+					nullValue(), structValue(int64Value(1)), structValue(int64Value(1)), intervalValue(5400, 0),
 				)},
 				true)
 		},

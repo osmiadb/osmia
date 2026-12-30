@@ -64,8 +64,8 @@ type Consumer struct {
 	Limits  commitrequest.StreamLimits
 	// MaxInflightPerTenant is the most events in process of one tenant, and
 	// MaxInflight the most of the events with no tenant: the
-	// max_inflight_per_tenant of a Consumer of a Stream with TENANT KEY, and
-	// the max_inflight of a Consumer of a Stream without it. A Consumer whose
+	// max_delivering_per_tenant of a Consumer of a Stream with TENANT KEY, and
+	// the max_delivering of a Consumer of a Stream without it. A Consumer whose
 	// events have no such bound has 0 there.
 	MaxInflightPerTenant uint64
 	MaxInflight          uint64

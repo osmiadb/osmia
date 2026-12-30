@@ -50,7 +50,7 @@ const (
 	// SceneOutboxFenceHeld is a group whose receiver is fenced that waits in
 	// the outbox of its sender while the groups of the same sender to other
 	// receivers are stored, and SceneOutboxFullHeld one whose target has no
-	// room within max_size_per_tenant for its receiver. The drive counts
+	// room within max_bytes_per_tenant for its receiver. The drive counts
 	// them from system.outbox.
 	SceneOutboxFenceHeld = "outbox_fenced_receiver_held_others_stored"
 	SceneOutboxFullHeld  = "outbox_full_target_held_others_stored"

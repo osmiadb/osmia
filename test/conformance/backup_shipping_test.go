@@ -30,7 +30,7 @@ import (
 
 const (
 	faultBackupBaseUploadHold = "backup_base_upload_hold"
-	backupRetentionTest       = "1 day"
+	backupRetentionTest       = "1d"
 )
 
 func s3Env(srv *s3fake.Server, virtualHosted bool) []string {
@@ -391,7 +391,7 @@ func TestBackupDestinationOwnership(t *testing.T) {
 	})
 
 	t.Run("config_invalid_retention", func(t *testing.T) {
-		for _, val := range []string{"0 seconds", "999 milliseconds", "2 weeks"} {
+		for _, val := range []string{"0s", "999ms", "2w", "14 days"} {
 			p := startOsmia(t, []string{"--listen", listenAnyPort, "--data-dir", t.TempDir(), "--backup-retention", val}, nil)
 			if code := p.wait(t); code != 3 {
 				t.Fatalf("retention %q exit = %d, want 3", val, code)

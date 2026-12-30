@@ -59,7 +59,7 @@ SET customer_name = (SELECT name FROM customers WHERE customers.id = orders.cust
 WHERE customer_name IS NULL;
 
 -- 単一テナントまたは非テナントテーブルで、古い行を大量に消す
-START JOB DELETE FROM audit_logs WHERE created_at < NOW() - INTERVAL '90 days';
+START JOB DELETE FROM audit_logs WHERE created_at < NOW() - 90d;
 ```
 
 トランザクションの上限（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）を超える量の更新と削除は、`START JOB`（全テナント横断では `START JOB CROSS TENANT`）を付けて `StartJob` RPC で送り、DML のジョブとして実行する。サーバーが、テーブルを主キーの範囲で塊に分け、塊ごとに別のトランザクションで文を実行する。

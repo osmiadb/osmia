@@ -12,16 +12,14 @@ type CreateSchedule struct {
 	IfNotExists bool
 	Name        *ObjectName
 	// Settings is nil when the statement writes no settings clause.
-	Settings     []*Setting
-	SettingsForm SettingsForm
+	Settings []*Setting
 }
 
 // AlterSchedule is ALTER SCHEDULE <schedule> SET <setting>, ....
 type AlterSchedule struct {
-	At           int
-	Name         *ObjectName
-	Settings     []*Setting
-	SettingsForm SettingsForm
+	At       int
+	Name     *ObjectName
+	Settings []*Setting
 }
 
 // DropSchedule is DROP SCHEDULE [IF EXISTS] <schedule> [CASCADE]. CASCADE
@@ -80,7 +78,7 @@ func (p *parser) createSchedule() *CreateSchedule {
 	p.expectKeyword("SCHEDULE")
 	c.IfNotExists = p.ifNotExists()
 	c.Name = p.objectName("the name of a schedule")
-	c.Settings, c.SettingsForm = p.parseOptionalCreateSettings()
+	c.Settings = p.parseOptionalCreateSettings()
 	return c
 }
 
@@ -89,7 +87,7 @@ func (p *parser) alterSchedule() *AlterSchedule {
 	a := &AlterSchedule{At: p.advance().pos}
 	p.expectKeyword("SCHEDULE")
 	a.Name = p.objectName("the name of a schedule")
-	a.Settings, a.SettingsForm = p.parseAlterSettings()
+	a.Settings = p.parseSettingsClause()
 	return a
 }
 

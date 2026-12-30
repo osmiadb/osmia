@@ -27,7 +27,7 @@ import (
 
 // enforceTenantDLQSize deletes the oldest events of the DLQ of t, a tenant
 // of c, until the bytes that the DLQ holds for t fit the
-// dead_letter_max_size_per_tenant of c, at most limit of them, and returns
+// dead_letter_max_bytes_per_tenant of c, at most limit of them, and returns
 // how many it deleted. Then it raises the bound of the bytes of each tenant
 // to the bytes of t, when t keeps events in the DLQ. When it stops at limit
 // with t above the limit, the bound stays above the limit, and the walk of
@@ -80,7 +80,7 @@ func (d *consumerDLQ) rewindDLQWalk(c *runConsumer, t *runCTenant) error {
 
 // convergeTenantDLQ takes a step of the walk over the tenants of c with
 // events in the DLQ, in the order of the keys of their oldest events, that
-// brings the bytes of each within the dead_letter_max_size_per_tenant of c,
+// brings the bytes of each within the dead_letter_max_bytes_per_tenant of c,
 // while the bound of the bytes of each tenant is above that limit. A step
 // reads at most walkWindow tenants and deletes at most limit events, and
 // a step that deletes none writes nothing. The cursor of the walk is in the

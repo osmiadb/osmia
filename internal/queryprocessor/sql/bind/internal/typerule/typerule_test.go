@@ -238,4 +238,13 @@ func TestUnitLiteralRankAndTyping(t *testing.T) {
 	} else if _, isDBErr := errors.AsType[*dberr.Error](r.(LiteralFatalErr).Err); isDBErr {
 		t.Errorf("ParseLiteral(not-a-size, INT64) err = %v, want non-dberr internal error", r.(LiteralFatalErr).Err)
 	}
+
+	// String literals do not coerce to INTERVAL, and INTERVAL is not a typed literal.
+	strIv := &syntax.Literal{At: 0, Kind: syntax.LiteralString, Text: syntax.NewLiteralText("1h30m")}
+	if okRes, ok = ParseLiteral(strIv, false, Expect{T: types.Of(types.Interval)}).(LiteralOK); !ok || okRes.Type.Kind() != types.String {
+		t.Errorf("ParseLiteral('1h30m', INTERVAL) = %#v, want LiteralOK of STRING", okRes)
+	}
+	if _, ok := TypedLiteralKind(syntax.TypeInterval); ok {
+		t.Errorf("TypedLiteralKind(TypeInterval) reported ok, want false")
+	}
 }

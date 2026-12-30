@@ -14,7 +14,7 @@ import (
 // Schedule is the definition of a Schedule: a cron expression whose
 // instants add ticks, and the settings of the deliveries of a global Queue
 // without TENANT KEY, which deliver the ticks. A Schedule always has a
-// max_size and a max_inflight. Each time is in microseconds, and each size
+// max_bytes and a max_delivering. Each time is in microseconds, and each size
 // in bytes.
 type Schedule struct {
 	// ID is the object ID of the Schedule. It is the part of the descriptor
@@ -57,7 +57,7 @@ func (s *Schedule) EffectiveCompletedMaxAge() ids.DurationMicros {
 }
 
 // Limits returns the limits of the ticks of s: a Schedule is a Queue of
-// ticks with a max_size.
+// ticks with a max_bytes.
 func (s *Schedule) Limits() Limits {
 	return Limits{MaxSize: opt.Some(s.MaxSizeBytes), IsQueue: true, IsSchedule: true}
 }
@@ -92,7 +92,7 @@ func (s *Schedule) CommittedAnchor() (ids.EpochMicros, error) {
 
 // validate checks that s is a definition that a build can read and write:
 // it has an object ID, a cron expression and a time zone that cron.Parse
-// takes, a max_size of at least StreamMaxSizeMinBytes, the settings of its
+// takes, a max_bytes of at least StreamMaxSizeMinBytes, the settings of its
 // deliveries within the bounds of the settings of a Consumer, and a paused
 // time only when it is paused.
 func (s *Schedule) validate() error {
@@ -105,9 +105,9 @@ func (s *Schedule) validate() error {
 	}
 	switch {
 	case s.MaxSizeBytes < StreamMaxSizeMinBytes:
-		return fmt.Errorf("%s has a max_size of %d bytes, less than the lowest %d", owner, s.MaxSizeBytes, StreamMaxSizeMinBytes)
+		return fmt.Errorf("%s has a max_bytes of %d bytes, less than the lowest %d", owner, s.MaxSizeBytes, StreamMaxSizeMinBytes)
 	case !s.MaxInflight.IsSome():
-		return fmt.Errorf("%s has no max_inflight", owner)
+		return fmt.Errorf("%s has no max_delivering", owner)
 	}
 	return s.DeliveryPolicy.validate(owner)
 }

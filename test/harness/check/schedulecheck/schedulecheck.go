@@ -481,7 +481,7 @@ func (sc *Checker) checkFiring(env Env, lsn logentry.LSN, i int, at ids.EpochMic
 			def = next.def
 		}
 		if room := uint64(sc.unsettledTicks(env, t.id)+1) * tickSize; room <= def.MaxSizeBytes {
-			add("CR-3", "makes the firing wait with 'BUFFER_FULL', and the %d ticks that are not settled leave room for a tick in max_size %d", sc.unsettledTicks(env, t.id), def.MaxSizeBytes)
+			add("CR-3", "makes the firing wait with 'BUFFER_FULL', and the %d ticks that are not settled leave room for a tick in max_bytes %d", sc.unsettledTicks(env, t.id), def.MaxSizeBytes)
 		}
 		sc.scenes[SceneScheduleBufferFull]++
 	}

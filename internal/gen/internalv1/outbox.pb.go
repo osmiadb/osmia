@@ -103,6 +103,10 @@ type OutboxPayload struct {
 	// The wall-clock date of the emit transaction for _emitted_at, in
 	// microseconds since the Unix epoch, set only when it differs from
 	// emitted_at_micros (the monotonic stamp).
+	//
+	// Skip: an old binary that skips this field delivers the event with the
+	// same columns and headers, and gives _emitted_at the monotonic stamp of
+	// the same emit, emitted_at_micros.
 	EmittedDateMicros *int64 `protobuf:"fixed64,9,opt,name=emitted_date_micros,json=emittedDateMicros,proto3,oneof" json:"emitted_date_micros,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache

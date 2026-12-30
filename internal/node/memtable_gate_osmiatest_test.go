@@ -293,6 +293,9 @@ func TestLiveApplyNeverBlocksOnFlushOrHoldWaiter(t *testing.T) {
 				}
 				<-sh.run.waitPassed(ans.LSN)
 			}
+			// The gate is one for the node: it counts the entries of every
+			// shard, not only of the shards of the commits above.
+			synctest.Wait()
 			if got := n.global.run.gate.walGate.UnappliedBytes(); got != 0 {
 				t.Fatalf("walGate.UnappliedBytes() = %d, want 0", got)
 			}

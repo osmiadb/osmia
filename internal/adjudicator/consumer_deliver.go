@@ -229,8 +229,9 @@ func (t *runCTenant) atBand(b consumerkey.ConsumerBand, key []byte) []byte {
 	return out
 }
 
-// lockLookahead is the multiplier for following pending entries per band whose
-// ordering-key locks unlockedHead asks for on a lock-key miss.
+// lockLookahead multiplies a tenant's successful ordering-key lock reads in
+// the current decision attempt to bound the already-loaded pending entries
+// per band whose ordering-key locks unlockedHead requests on a lock-key miss.
 const lockLookahead = 4
 
 // unlockedHead returns the event of t, a tenant of c, with the earliest
@@ -241,11 +242,16 @@ const lockLookahead = 4
 // nil. While the SEEK of t gives events in later entries, an event of
 // either band after the place of the cursor of its backfill waits for them:
 // the scan of each band stops there (seekGate), so that its cursor never
-// passes an event that waits. nextSkip is the cursor of the
-// scan, a key of the band in the Stream: every event of either band whose
-// place is before it has an ordering key that an event in process holds. A
-// scan that reached the keys of the decision pauses once it read one key,
-// so that each decision moves the cursor.
+// passes an event that waits. On an ordering-key lock miss, it inspects at
+// most min(lockLookahead*max(1, t.lockReads), walkWindow) already-loaded
+// pending entries per band, stopping at s.gate and bound, only to add wants
+// for their ordering-key locks without advancing the scan or counters; a
+// corrupt entry key (when bound is not nil) or value in that range, or a
+// lock-key fault, faults the decision. nextSkip is the cursor of the scan, a
+// key of the band in the Stream: every event of either band whose place is
+// before it has an ordering key that an event in process holds. A scan that
+// reached the keys of the decision pauses once it read one key, so that each
+// decision moves the cursor.
 func (d *consumerDeliverer) unlockedHead(c *runConsumer, t *runCTenant, start []byte, bound *consumerkey.ConsumerQueuePos) (b consumerkey.ConsumerBand, kv commitrequest.KeyValue, nextSkip []byte, step kvstage.Step[scanResult]) {
 	gate, err := seekGate(c, t)
 	if err != nil {

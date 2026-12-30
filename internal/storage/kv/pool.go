@@ -157,7 +157,8 @@ func (p *Pool) Stats() PoolStats {
 // which they ask for them. After each step, the next one waits for the
 // bytes of the step divided by background_speed: the pace.
 //
-// A Turn never waits. Claim gives the turn, or says how long to wait, and
+// A Turn never waits. Claim gives the turn, or returns the Executor.Elapsed
+// deadline at which the pace ends (or None while waiting for wake), and
 // the Pool calls the function wake of the place when the place can claim
 // the turn again. The owner measures the time that passes on one source,
 // the readings of Executor.Elapsed of its executor, and all the places of a

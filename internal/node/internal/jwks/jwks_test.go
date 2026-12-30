@@ -1336,3 +1336,47 @@ func TestPeriodicRefreshIgnoresBackwardWallJump(t *testing.T) {
 		}
 	}
 }
+
+func TestStepReturnsUntilDeadlines(t *testing.T) {
+	vclk, _, m, _ := newTestEnv(t, true)
+	jwks1 := mustJWKS(t, "k1", jwkstest.P256(), "ES256")
+	srv, err := jwkstest.NewServer(jwks1)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer func() { mustClose(t, "server", srv.Close) }()
+
+	issuer := mustIssuer(t, 8, "until_check", srv.URL())
+	m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{issuer}}, 1, vclk.WallNow())
+	m.mu.Lock()
+	s := m.byID[issuer.ID]
+	m.mu.Unlock()
+
+	if _, err := vclk.Advance(5 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	next, err := s.step(t.Context())
+	if err != nil {
+		t.Fatalf("initial step: %v", err)
+	}
+	m.mu.Lock()
+	want, ok := s.nextRefreshAt.Get()
+	m.mu.Unlock()
+	if !ok || want != 5*time.Second+RefreshInterval {
+		t.Fatalf("nextRefreshAt = (%s, %t), want (%s, true)", want, ok, 5*time.Second+RefreshInterval)
+	}
+	if next != background.Until(want) {
+		t.Fatalf("post-fetch step() = %+v, want Until(%s)", next, want)
+	}
+
+	if _, err := vclk.Advance(2 * time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	next, err = s.step(t.Context())
+	if err != nil {
+		t.Fatalf("not-due step: %v", err)
+	}
+	if next != background.Until(want) {
+		t.Fatalf("not-due step() = %+v, want Until(%s)", next, want)
+	}
+}

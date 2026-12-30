@@ -2440,3 +2440,57 @@ func TestShardBackgroundPausedPreventsBusySpin(t *testing.T) {
 		}
 	})
 }
+
+func TestShardStepReturnsUntilCoalesceDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		clk.Freeze()
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("unexpected stop: %v", err) })
+		cfg := Config{
+			Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
+			WaitFor:                 func(d ids.EpochMicros) time.Duration { return max(0, d.Time().Sub(clk.WallNow().Time())) },
+			ShardLeading:            func(ids.ShardID) bool { return true },
+			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+			IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+			IsDiskFull:              func() bool { return false },
+			ListShardTTLTables:      func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) { return nil, nil },
+			ListTTLTableTenants: func(context.Context, ids.ShardID, ids.ObjectID, ids.TenantTypeID) ([]keyspace.Tenant, error) {
+				return nil, nil
+			},
+			IsTTLTenantFenced: func(context.Context, ids.ShardID, keyspace.Tenant) (bool, error) { return false, nil },
+			ExecuteTTLChunk: func(context.Context, ids.ShardID, queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
+				return nil, nil
+			},
+			ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
+			ReportError:      func(context.Context, ids.ShardID, ids.ObjectID, error) {},
+		}
+		r.cfg.Store(&cfg)
+		w := r.byID[shardmap.GlobalID]
+		w.hasTables.Store(true)
+
+		if _, err := clk.Advance(20 * time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+		lastData := ex.Elapsed()
+		w.lastDataElapsed = opt.Some(lastData)
+		w.dataWakePending = true
+		want := lastData + dataWakeCoalesceInterval
+
+		if _, err := clk.Advance(30 * time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+		next, err := r.shardStep(t.Context(), w)
+		if err != nil {
+			t.Fatalf("shardStep: %v", err)
+		}
+		if next != background.Until(want) {
+			t.Fatalf("shardStep() = %+v, want Until(%s)", next, want)
+		}
+	})
+}

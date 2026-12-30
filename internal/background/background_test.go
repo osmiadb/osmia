@@ -583,7 +583,7 @@ func TestStepWithNoWorkReturnsFalse(t *testing.T) {
 	}
 }
 
-// TestFrozenVirtualAfterDoesNotSpin verifies that repeated Next.After waits
+// TestFrozenVirtualAfterDoesNotSpin verifies that repeated After waits
 // in free mode while a frozen Virtual clock makes no monotonic progress are
 // bounded by the executor's backoff, and still fire immediately once Advance
 // reaches the deadline.
@@ -631,7 +631,7 @@ func TestFrozenVirtualAfterDoesNotSpin(t *testing.T) {
 }
 
 // TestFrozenVirtualAfterBackoffPreservesAdvancePrecision verifies that two
-// Next.After waits at the same frozen instant 1ms before due preserve the
+// After waits at the same frozen instant 1ms before due preserve the
 // exact Quiet deadline and run promptly after Advance in both modes.
 func TestFrozenVirtualAfterBackoffPreservesAdvancePrecision(t *testing.T) {
 	t.Run("free", func(t *testing.T) {
@@ -795,8 +795,8 @@ func TestFrozenVirtualAfterBackoffPreservesAdvancePrecision(t *testing.T) {
 	})
 }
 
-// TestFrozenVirtualAfterBackoffAcrossMore verifies that Next.More steps
-// between Next.After waits at the same frozen monotonic instant preserve the
+// TestFrozenVirtualAfterBackoffAcrossMore verifies that Now steps
+// between After waits at the same frozen monotonic instant preserve the
 // backoff state and do not spin, while still firing immediately on Advance.
 func TestFrozenVirtualAfterBackoffAcrossMore(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

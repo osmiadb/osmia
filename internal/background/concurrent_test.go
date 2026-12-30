@@ -536,7 +536,7 @@ func TestAfterRunsOnElapsedTimeWhenTheClockGoesBackAndStops(t *testing.T) {
 }
 
 // TestRunUntilQuietRunsADurationAtOnceAfterVirtualAdvance moves the virtual
-// clock past the end of a task's Next.After duration in the free mode. The
+// clock past the end of a task's After duration in the free mode. The
 // advance wakes the executor and runs the task immediately without waiting on
 // real time.
 func TestRunUntilQuietRunsADurationAtOnceAfterVirtualAdvance(t *testing.T) {
@@ -638,7 +638,7 @@ func TestAfterRunsAtOnceOnVirtualAdvance(t *testing.T) {
 }
 
 // TestAfterKeepsRunningWhileVirtualIsFrozen verifies that freezing a Virtual
-// clock does not stop Next.After durations in free mode.
+// clock does not stop After durations in free mode.
 func TestAfterKeepsRunningWhileVirtualIsFrozen(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		v := frozen()
@@ -738,7 +738,7 @@ func TestTheTimerEndsWhenNoTaskWaitsForATime(t *testing.T) {
 }
 
 // TestNextUntilDoesNotDriftAcrossConcurrentAdvance forces clock advances
-// between a step reading Executor.Elapsed and returning Next.Until, checking
+// between a step reading Executor.Elapsed and returning Until, checking
 // that both full and partial advances preserve the exact target deadline.
 func TestNextUntilDoesNotDriftAcrossConcurrentAdvance(t *testing.T) {
 	for _, tc := range []struct {
@@ -931,6 +931,99 @@ func TestNextUntilFrozenVirtualBackoff(t *testing.T) {
 		}
 		if got := clock.Monotonic().Sub(begun); got != 0 {
 			t.Errorf("after Advance(1us), task ran after %s, want immediately", got)
+		}
+		closeTask(t, task)
+		if err := ex.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+type advancingMonoClock struct {
+	mu       sync.Mutex
+	wallBase clock.Wall
+	monoBase clock.Mono
+	hook     func()
+	hookRan  atomic.Bool
+}
+
+func newAdvancingMonoClock(wall time.Time) *advancingMonoClock {
+	return &advancingMonoClock{
+		wallBase: clock.WallOf(wall),
+		monoBase: clock.Monotonic(),
+	}
+}
+
+func (c *advancingMonoClock) armMonoHook(fn func()) {
+	c.mu.Lock()
+	c.hook = fn
+	c.mu.Unlock()
+}
+
+func (c *advancingMonoClock) WallNow() clock.Wall {
+	return c.wallBase.Add(clock.Monotonic().Sub(c.monoBase))
+}
+
+func (c *advancingMonoClock) MonoNow() clock.Mono {
+	c.mu.Lock()
+	h := c.hook
+	c.hook = nil
+	c.mu.Unlock()
+	if h != nil {
+		c.hookRan.Store(true)
+		h()
+	}
+	return clock.Monotonic()
+}
+
+// TestNextUntilUsesSingleElapsedSnapshotForQuiet advances time inside
+// Clock.MonoNow while waitLocked parks an Until step in free mode. Using a
+// single ElapsedSnapshotNow keeps Quiet's deadline aligned with the Until
+// deadline instead of shifting it forward by the advance.
+func TestNextUntilUsesSingleElapsedSnapshotForQuiet(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newAdvancingMonoClock(time.Unix(1_700_000_000, 0).UTC())
+		ex := background.New(background.Options{Clock: c})
+		const (
+			waitFor = 25 * time.Minute
+			jump    = 10 * time.Minute
+		)
+		due := ex.Elapsed() + waitFor
+		wantAt := c.wallBase.Time().Add(due)
+		hookDone := make(chan struct{})
+		var steps atomic.Int64
+		task := ex.Register("probe", background.Maintenance, func(context.Context) (background.Next, error) {
+			if steps.Add(1) == 1 {
+				c.armMonoHook(func() {
+					<-clock.NewElapsedTimer(jump).C()
+					close(hookDone)
+				})
+				return background.Until(due), nil
+			}
+			return background.Idle(), nil
+		}, noFailure(t))
+		task.Wake()
+		<-hookDone
+		synctest.Wait()
+		if !c.hookRan.Load() {
+			t.Fatal("MonoNow hook did not run during waitLocked")
+		}
+		quiet, next := ex.Quiet()
+		if !quiet {
+			t.Fatal("Quiet() = false after step 1 parked")
+		}
+		if !next.Equal(wantAt) {
+			t.Fatalf("Quiet() deadline = %s, want %s (delta %s)", next, wantAt, next.Sub(wantAt))
+		}
+		rem := waitFor - jump
+		sleep(t, rem-time.Nanosecond)
+		if got := steps.Load(); got != 1 {
+			t.Fatalf("task ran %d steps 1ns before Until deadline, want 1", got)
+		}
+		sleep(t, time.Nanosecond)
+		ex.RunUntilQuiet()
+		if got := steps.Load(); got != 2 {
+			t.Fatalf("task ran %d steps at Until deadline, want 2", got)
 		}
 		closeTask(t, task)
 		if err := ex.Close(); err != nil {

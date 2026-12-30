@@ -54,7 +54,7 @@ func TestAfterRunsAtOnceOnOSClockAdvance(t *testing.T) {
 }
 
 // TestRunUntilQuietIgnoresOSClockSetForAfter verifies that jumping the OS wall
-// clock forward without advancing the elapsed reading leaves a Next.After task
+// clock forward without advancing the elapsed reading leaves an After task
 // not due: RunUntilQuiet returns at once with no steps, and Quiet reports the
 // remaining duration relative to the new wall clock.
 func TestRunUntilQuietIgnoresOSClockSetForAfter(t *testing.T) {

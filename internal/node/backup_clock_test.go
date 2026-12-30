@@ -155,7 +155,7 @@ func TestCrossShardEmitAsyncRestoreConsistentWhenClockStepsBack(t *testing.T) {
 		store := objstore.NewMem()
 		h, _, codes := testHalter()
 
-		// Free mode schedules Next.After waits on M, so stepping W back does
+		// Free mode schedules After waits on M, so stepping W back does
 		// not stall backup or outbox passes.
 		ex := background.New(background.Options{Clock: sc})
 		defer func() {

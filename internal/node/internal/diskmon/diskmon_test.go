@@ -933,3 +933,49 @@ func TestWakeDebounceAndNoStarvation(t *testing.T) {
 		})
 	})
 }
+
+func TestStepReturnsUntilWakeDebounceDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		v.Freeze()
+		ex := background.New(background.Options{Clock: v, Stepped: true})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		var avail atomic.Uint64
+		avail.Store(1 << 40)
+		var statErr atomic.Pointer[error]
+		m := New(Config{
+			FS:            newTestFS(&avail, &statErr),
+			Dir:           "data",
+			InMemory:      false,
+			Clock:         v,
+			Logger:        nil,
+			StopOnFailure: func(err error) { t.Error(err) },
+			KVStores:      nil,
+			RefStepMax:    func() int64 { return 0 },
+			DataShards:    nil,
+		})
+		m.ex.Store(ex)
+
+		if _, err := v.Advance(3 * time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.step(t.Context()); err != nil {
+			t.Fatalf("initial step: %v", err)
+		}
+		want := 3*time.Millisecond + WakeDebounce
+		if _, err := v.Advance(2 * time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+		next, err := m.step(t.Context())
+		if err != nil {
+			t.Fatalf("debounced step: %v", err)
+		}
+		if next != background.Until(want) {
+			t.Fatalf("debounced step() = %+v, want Until(%s)", next, want)
+		}
+	})
+}

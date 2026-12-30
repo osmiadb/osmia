@@ -838,10 +838,10 @@ func (e *Engine) woken(s *sender, gs gens) bool {
 	return gs.roomAll >= 0 && e.roomGens[gs.roomAll].Load() != gs.roomAllGen
 }
 
-// nextTry returns the wait until the earliest executor elapsed reading at
-// which a group of s that waits for no wake, or a backoff of its summary, ends
-// its backoff, or zero Next when none waits for a time. The wait is always
-// positive. After a pass in which the shard failed, it is RetryMax at most,
+// nextTry returns Until with the earliest executor elapsed reading at which a
+// group of s that waits for no wake, or a backoff of its summary, ends its
+// backoff, or Idle when none waits for a time. The deadline is always after
+// now. After a pass in which the shard failed, it is RetryMax at most,
 // and a backoff that ended does not count: the pass did not reach its group.
 // Without a failure, a backoff that ended during the pass waits RetryMin.
 func (e *Engine) nextTry(s *sender) background.Next {

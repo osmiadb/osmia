@@ -1167,9 +1167,9 @@ func (s *Shipper) logRefusal(ctx context.Context, reason HaltReason, err error) 
 	}
 }
 
-// waitUntil returns the schedule for the next pass due at at: More when at
+// waitUntil returns the schedule for the next pass due at at: Now when at
 // has been reached, or After with the remaining positive duration. It never
-// returns a zero Next, which the executor treats as idle until woken.
+// returns Idle, which the executor treats as idle until woken.
 func (s *Shipper) waitUntil(at clock.Mono) background.Next {
 	if rem := at.Sub(s.now().mono); rem > 0 {
 		return background.After(rem)

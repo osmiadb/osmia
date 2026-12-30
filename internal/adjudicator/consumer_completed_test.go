@@ -1386,13 +1386,13 @@ func TestCompletedEvictionsStressLayouts(t *testing.T) {
 
 func testCompletedHelper(st *kvstage.Stage) *consumerCompleted {
 	return &consumerCompleted{diskFull: nil, core: &consumerDecider{
-		kv:           st,
-		cons:         nil,
-		stamp:        0,
-		now:          0,
-		deletable:    0,
-		mono:         clock.Mono{},
-		set:          nil,
+		kv:        st,
+		cons:      nil,
+		stamp:     0,
+		now:       0,
+		deletable: 0,
+		mono:      clock.Mono{},
+		set:       nil,
 		str: streamHooks{
 			preloadAllocSeq: nil,
 			allocSeq:        nil,

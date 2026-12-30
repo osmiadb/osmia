@@ -1016,7 +1016,6 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	// deletions never pass entry.LeaderTime even if the wall clock steps ahead.
 	deletable := a.deletableUpTo()
 	mono := a.clock.MonoNow()
-	deletable = min(deletable, ids.EpochMicrosOf(now.Truncate(time.Microsecond)))
 	if pre.streams != nil {
 		pre.streams.catalog = a.catalog
 	}

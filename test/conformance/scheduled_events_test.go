@@ -91,8 +91,7 @@ func TestScheduledEventsReadsTheEventsThatAreNotVisibleYet(t *testing.T) {
 			cl.emitIn(t, "", sqlStep("CANCEL ON ev RECEIPT $p1", read[0].GetValues()[0]))
 			cl.checkTx(t, "", "SELECT type FROM scheduled_events(ev)", typeColumn, typeRows("soon"), true)
 
-			// TODO(#2429): revert to time.Hour once wall-clock date is separated from stamp.
-			advance(time.Hour + time.Millisecond)
+			advance(time.Hour)
 			checkVisible(t, c, cl, "SELECT type FROM ev ORDER BY type", typeColumn, typeRows("plain", "soon"))
 			checkVisible(t, c, cl, "CROSS TENANT SELECT type FROM tev ORDER BY type", typeColumn, typeRows("acme"))
 			cl.checkQueryIn(t, "", "SELECT type FROM scheduled_events(ev)", typeColumn, nil, true)
@@ -232,8 +231,7 @@ func TestScheduledEventsReadsTheSnapshotOfItsTransaction(t *testing.T) {
 		tx.run(t, sqlStep("CANCEL ON ev RECEIPT $p1", kept))
 		checkResult(t, "the read after the EMIT and the CANCEL of the transaction", tx.run(t, read), typeColumn, want, true)
 		cl.emitIn(t, "", sqlStep("EMIT INTO ev (type, payload) VALUES ('other', X'') VISIBLE AFTER 1h"), sqlStep("CANCEL ON ev RECEIPT $p1", canceled))
-		// TODO(#2429): revert to time.Minute once wall-clock date is separated from stamp.
-		advance(time.Minute + time.Millisecond)
+		advance(time.Minute)
 		checkVisible(t, c, cl, "SELECT type FROM ev", typeColumn, typeRows("soon"))
 		checkResult(t, "the read after the commits of others", tx.run(t, read), typeColumn, want, true)
 		checkResult(t, "the read of the visible events", tx.run(t, sqlStep("SELECT type FROM ev")), typeColumn, nil, true)

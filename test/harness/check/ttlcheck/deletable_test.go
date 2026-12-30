@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -62,7 +63,7 @@ func TestTTLCheckWallClockMovedLagAndStrictNotBefore(t *testing.T) {
 		c.SetWallClockMoved(false)
 		var f checkcore.Findings
 		if err := c.CheckAndApply(&f, shardmap.GlobalID, 2, logentry.Entry{
-			LeaderTime: commitTime,
+			LeaderTime: ids.StampOf(commitTime),
 			TTLOrigin:  true,
 			Mutations:  []logentry.Mutation{logentry.TablePut{Key: rk, Value: updVal}},
 		}); err != nil {
@@ -78,7 +79,7 @@ func TestTTLCheckWallClockMovedLagAndStrictNotBefore(t *testing.T) {
 		c.SetWallClockMoved(true)
 		var f checkcore.Findings
 		if err := c.CheckAndApply(&f, shardmap.GlobalID, 2, logentry.Entry{
-			LeaderTime: commitTime,
+			LeaderTime: ids.StampOf(commitTime),
 			TTLOrigin:  true,
 			Mutations:  []logentry.Mutation{logentry.TablePut{Key: rk, Value: updVal}},
 		}); err != nil {
@@ -95,7 +96,7 @@ func TestTTLCheckWallClockMovedLagAndStrictNotBefore(t *testing.T) {
 		c.SetWallClockMoved(true)
 		var f checkcore.Findings
 		if err := c.CheckAndApply(&f, shardmap.GlobalID, 2, logentry.Entry{
-			LeaderTime: commitTime,
+			LeaderTime: ids.StampOf(commitTime),
 			TTLOrigin:  true,
 			Mutations:  []logentry.Mutation{logentry.TableDelete{Key: rk}},
 		}); err != nil {

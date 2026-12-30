@@ -52,7 +52,7 @@ func TestAdjudicatorAgeUsesDeletableUpToOnceAndSizeIgnoresIt(t *testing.T) {
 		}
 
 		// Size limit (max_size) still deletes immediately even while D is behind W.
-		e.mustCommit(t, e.emit(1, "b", 20, commitrequest.StreamLimits{MaxSize: opt.Some[uint64](80), DropOldest: true}))
+		emitB := e.mustCommit(t, e.emit(1, "b", 20, commitrequest.StreamLimits{MaxSize: opt.Some[uint64](80), DropOldest: true}))
 		raw, ok := e.streamKeys()[string(streamkey.StreamShardStatsKey(1))]
 		if !ok {
 			t.Fatal("missing stream shard stats key")
@@ -65,10 +65,10 @@ func TestAdjudicatorAgeUsesDeletableUpToOnceAndSizeIgnoresIt(t *testing.T) {
 			t.Fatalf("max_size with D behind W left VisibleCount=%d, want 1", st.VisibleCount)
 		}
 
-		// Advance both W and D to t0 + 25h (past event "b"'s max_age of 1h after t0 + 24h):
-		// StreamExpire now deletes event "b" without deletable exceeding clk.
-		clk.add(time.Hour)
-		deletable = ids.EpochMicrosOf(t0.Add(25 * time.Hour))
+		// Advance both W and D to event "b"'s max_age without deletable exceeding clk.
+		expB := emitB.CommitStamp.Time().Add(time.Hour)
+		clk.add(expB.Sub(clk.Now()))
+		deletable = ids.EpochMicrosOf(expB)
 		ans = e.mustCommit(t, commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: maxAge})
 		if ans.LSN == 0 {
 			t.Fatal("StreamExpire did not delete once D passed max_age")
@@ -110,7 +110,7 @@ func TestAdjudicatorAgeUsesDeletableUpToOnceAndSizeIgnoresIt(t *testing.T) {
 		if len(ds) != 1 {
 			t.Fatalf("deliveries = %d, want 1", len(ds))
 		}
-		e.mustCommit(t, settleOf(t, c, ds[0], commitrequest.SettleTerm, "bad"))
+		termAns := e.mustCommit(t, settleOf(t, c, ds[0], commitrequest.SettleTerm, "bad"))
 
 		// W jumps 24h ahead while D stays at t0: neither DLQ nor completed evicts.
 		clk.add(24 * time.Hour)
@@ -127,7 +127,7 @@ func TestAdjudicatorAgeUsesDeletableUpToOnceAndSizeIgnoresIt(t *testing.T) {
 		if ans.NextDue.Date.IsSome() {
 			t.Fatalf("ConsumerExpire age wait set NextDue.Date=%v instead of DeleteDate", ans.NextDue.Date)
 		}
-		wantDel := opt.Some(ids.EpochMicrosOf(t0.Add(time.Hour)))
+		wantDel := opt.Some(termAns.CommitStamp.EpochMicros().Add(ids.DurationMicrosOf(time.Hour)))
 		if ans.NextDue.DeleteDate != wantDel {
 			t.Fatalf("ConsumerExpire NextDue.DeleteDate = %v, want %v", ans.NextDue.DeleteDate, wantDel)
 		}

@@ -350,25 +350,48 @@ func findCommit(
 	case ledger.DateFound:
 		return m.At, m.CutTime, m.ClockWentBack, nil
 	case ledger.DateGap:
-		return ledger.At{}, 0, false, gapErrorAt(ctx, h, head, oldestPlace, oldestTime, t, m.At, scan)
+		return ledger.At{}, 0, false, gapErrorAt(ctx, h, head, oldestPlace, oldestTime, t, window.TSafe, m.At, scan)
 	default:
 		return ledger.At{}, 0, false, fmt.Errorf("unexpected date search result %T", match)
 	}
 }
 
 // gapErrorAt builds the GapError for target t, whose search ended at the
-// unrestorable commit at. A bound that it reports is before or after the gap in
-// time and is one that a restore accepts.
+// unrestorable commit at. It reports After only when that date is before t, and
+// Until only when that date is after t. Each reported bound is one that a
+// restore accepts: it is not after tSafe, and the date search finds a state at it.
 func gapErrorAt(
 	ctx context.Context,
 	h *ledger.History,
 	head ledger.At,
 	oldestPlace opt.Val[backupfmt.Place],
 	oldestTime backupfmt.UnixNanos,
-	t backupfmt.UnixNanos,
+	t, tSafe backupfmt.UnixNanos,
 	at ledger.At,
 	scan func(at ledger.At, maxStamp, maxDate backupfmt.UnixNanos) (opt.Val[backupfmt.UnixNanos], error),
 ) error {
+	// The clock can go back after a commit, so its date can be one that no
+	// restore accepts.
+	accepted := func(bound backupfmt.UnixNanos) (bool, error) {
+		if bound > tSafe {
+			return false, nil
+		}
+		match, err := h.SearchDate(ctx, head, oldestPlace, oldestTime, bound, scan)
+		if err != nil {
+			if errors.Is(err, objstore.ErrNotFound) {
+				return false, err
+			}
+			return false, toArchiveError(err)
+		}
+		switch match.(type) {
+		case ledger.DateFound:
+			return true, nil
+		case ledger.DateBeforeOldest, ledger.DateGap:
+			return false, nil
+		default:
+			return false, fmt.Errorf("unexpected date search result %T", match)
+		}
+	}
 	e := &GapError{Requested: t}
 	if place, hasPlace := at.Commit.Commit.LastRestorable.Get(); hasPlace {
 		oldest, hasOldest := oldestPlace.Get()
@@ -380,22 +403,13 @@ func gapErrorAt(
 				}
 				return toArchiveError(err)
 			}
-			// The clock can go back after that commit, so its date can be
-			// at or after t, or a date that no restore accepts.
 			if d := before.Commit.Commit.Date(); d < t {
-				match, err := h.SearchDate(ctx, head, oldestPlace, oldestTime, d, scan)
+				ok, err := accepted(d)
 				if err != nil {
-					if errors.Is(err, objstore.ErrNotFound) {
-						return err
-					}
-					return toArchiveError(err)
+					return err
 				}
-				switch match.(type) {
-				case ledger.DateFound:
+				if ok {
 					e.After = opt.Some(d)
-				case ledger.DateBeforeOldest, ledger.DateGap:
-				default:
-					return fmt.Errorf("unexpected date search result %T", match)
 				}
 			}
 		}
@@ -415,7 +429,15 @@ func gapErrorAt(
 			}
 			return toArchiveError(err)
 		}
-		e.Until = opt.Some(min(until, after.Commit.Commit.Date()))
+		if u := min(until, after.Commit.Commit.Date()); u > t {
+			ok, err := accepted(u)
+			if err != nil {
+				return err
+			}
+			if ok {
+				e.Until = opt.Some(u)
+			}
+		}
 	}
 	return e
 }

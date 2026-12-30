@@ -903,15 +903,15 @@ func TestGapErrorOmitsAfterWhenClockWentBackDuringGap(t *testing.T) {
 	}
 }
 
-// The date of the last restorable commit is before the requested time, but the
-// clock went back inside the gap, so no restore accepts that date.
-func TestGapErrorOmitsAfterThatNoRestoreAccepts(t *testing.T) {
+// healedGapWithBackwardClock builds a restorable commit at 08:40, a gap in
+// which the clock goes back to 08:30 and forward to 08:50, and a heal at 08:55.
+func healedGapWithBackwardClock(t *testing.T) (*objstore.Mem, *fakeHost, life) {
+	t.Helper()
 	store, h := objstore.NewMem(), realHost(t)
 	t0800 := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
 	tAhead := t0800.Add(20 * 24 * time.Hour)
 	t0830 := t0800.Add(30 * time.Minute)
 	t0840 := t0800.Add(40 * time.Minute)
-	t0845 := t0800.Add(45 * time.Minute)
 	t0850 := t0800.Add(50 * time.Minute)
 
 	h.clk.SetWall(tAhead)
@@ -954,6 +954,14 @@ func TestGapErrorOmitsAfterThatNoRestoreAccepts(t *testing.T) {
 	h.stampFloor = opt.Some(ids.StampOf(tAhead.Add(6 * time.Second)))
 	l.pass(t)
 
+	return store, h, l
+}
+
+// The date of the last restorable commit is before the requested time, but the
+// clock went back inside the gap, so no restore accepts that date.
+func TestGapErrorOmitsAfterThatNoRestoreAccepts(t *testing.T) {
+	store, _, _ := healedGapWithBackwardClock(t)
+	t0845 := time.Date(2026, 12, 1, 8, 45, 0, 0, time.UTC)
 	_, _, err := restoreWithResult(t, store, t0845)
 	ge, ok := errors.AsType[*GapError](err)
 	if !ok {
@@ -962,6 +970,42 @@ func TestGapErrorOmitsAfterThatNoRestoreAccepts(t *testing.T) {
 	if after, ok := ge.After.Get(); ok {
 		_, _, err := restoreWithResult(t, store, time.Unix(0, int64(after)).UTC())
 		t.Fatalf("GapError.After = %s, want unset; restoring to it = %v", formatUnixNanos(after), err)
+	}
+}
+
+// The clock goes back after the gap heals, so the date of the healing commit is
+// after TSafe and no restore accepts it.
+func TestGapErrorOmitsUntilAfterTSafe(t *testing.T) {
+	store, h, l := healedGapWithBackwardClock(t)
+	t0845 := time.Date(2026, 12, 1, 8, 45, 0, 0, time.UTC)
+	t0852 := time.Date(2026, 12, 1, 8, 52, 0, 0, time.UTC)
+	t0855 := time.Date(2026, 12, 1, 8, 55, 0, 0, time.UTC)
+	gapAt0845 := func() *GapError {
+		t.Helper()
+		_, _, err := restoreWithResult(t, store, t0845)
+		ge, ok := errors.AsType[*GapError](err)
+		if !ok {
+			t.Fatalf("restore to 08:45 = %v, want *GapError", err)
+		}
+		return ge
+	}
+	if got, want := gapAt0845().Until, opt.Some(backupfmt.UnixNanos(t0855.UnixNano())); got != want {
+		t.Fatalf("GapError.Until before the clock goes back = %v, want %v", got, want)
+	}
+
+	stamp := time.Date(2026, 12, 21, 8, 0, 7, 0, time.UTC)
+	h.clk.SetWall(t0852)
+	h.stampFloor = opt.Some(ids.StampOf(stamp))
+	h.appendEntryWithDate(tenant, stamp, t0852, "x", "at-0852")
+	l.pass(t)
+
+	_, _, err := restoreWithResult(t, store, t0855)
+	re, ok := errors.AsType[*RangeError](err)
+	if !ok || re.Window.TSafe != backupfmt.UnixNanos(t0852.UnixNano()) {
+		t.Fatalf("restore to 08:55 = %v, want *RangeError with TSafe 08:52", err)
+	}
+	if until, ok := gapAt0845().Until.Get(); ok {
+		t.Fatalf("GapError.Until = %s, want unset", formatUnixNanos(until))
 	}
 }
 

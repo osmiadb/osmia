@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"math"
 	"path/filepath"
 	"slices"
 
@@ -498,9 +497,6 @@ func PlanDataShardJobFixup(
 	// Kill skewed or orphaned jobs first so they never enter activeLeases.
 	for _, entry := range toKill {
 		rec := entry.rec
-		if rec.StopSeq == math.MaxUint64 {
-			return nil, fmt.Errorf("apply pre-start fixup: shard %q: active DML job %s stop_seq exhausted", sid, rec.ID)
-		}
 		payloadKey, err := keyspace.JobPayloadKey(entry.tenant, rec.ID)
 		if err != nil {
 			return nil, fmt.Errorf("apply pre-start fixup: shard %q: %w", sid, err)
@@ -530,6 +526,16 @@ func PlanDataShardJobFixup(
 			}
 			processedRows = max(processedRows, cur.ProcessedRows)
 		}
+		nextRec, eff, err := jobfmt.Next(rec, jobfmt.RestoreKill{
+			FinishedAt:    metaSnap.cutTime,
+			ProcessedRows: opt.Some(processedRows),
+		})
+		if err != nil {
+			return nil, fmt.Errorf("apply pre-start fixup: shard %q: active DML job %s: %w", sid, rec.ID, err)
+		}
+		if !eff.WriteRecord {
+			return nil, fmt.Errorf("apply pre-start fixup: shard %q: active DML job %s restore kill returned no write", sid, rec.ID)
+		}
 		muts = append(muts,
 			logentry.TableDelete{Key: entry.key},
 			logentry.TableDelete{Key: payloadKey},
@@ -537,10 +543,7 @@ func PlanDataShardJobFixup(
 		if hasCursor {
 			muts = append(muts, logentry.TableDelete{Key: cursorKey})
 		}
-		rec.ProcessedRows = processedRows
-		rec.StopSeq++
-		rec.Status = jobfmt.StatusKilled{FinishedAt: metaSnap.cutTime}
-		encoded, err := jobfmt.EncodeJobRecord(rec)
+		encoded, err := jobfmt.EncodeJobRecord(nextRec)
 		if err != nil {
 			return nil, fmt.Errorf("apply pre-start fixup: shard %q: encode killed job %s: %w", sid, rec.ID, err)
 		}
@@ -548,24 +551,22 @@ func PlanDataShardJobFixup(
 	}
 
 	// Only surviving unfinished jobs contribute to activeLeases; RUNNING and
-	// FAILED transition to PAUSED (clearing failure fields via StatusPaused).
+	// FAILED transition to PAUSED (clearing failure fields via RestorePause).
 	for _, entry := range surviving {
 		for _, tableID := range entry.tables {
 			lk := TableShardLease{TableID: tableID, ShardID: sid}
 			activeLeases[lk] = max(activeLeases[lk], entry.epoch)
 		}
-		rec := entry.rec
-		if rec.State() == jobfmt.JobStatePaused {
+		nextRec, eff, err := jobfmt.Next(entry.rec, jobfmt.RestorePause{})
+		if err != nil {
+			return nil, fmt.Errorf("apply pre-start fixup: shard %q: active DML job %s: %w", sid, entry.rec.ID, err)
+		}
+		if !eff.WriteRecord {
 			continue
 		}
-		if rec.StopSeq == math.MaxUint64 {
-			return nil, fmt.Errorf("apply pre-start fixup: shard %q: active DML job %s stop_seq exhausted", sid, rec.ID)
-		}
-		rec.StopSeq++
-		rec.Status = jobfmt.StatusPaused{}
-		encoded, err := jobfmt.EncodeJobRecord(rec)
+		encoded, err := jobfmt.EncodeJobRecord(nextRec)
 		if err != nil {
-			return nil, fmt.Errorf("apply pre-start fixup: shard %q: encode paused job %s: %w", sid, rec.ID, err)
+			return nil, fmt.Errorf("apply pre-start fixup: shard %q: encode paused job %s: %w", sid, entry.rec.ID, err)
 		}
 		muts = append(muts, logentry.TablePut{Key: entry.key, Value: encoded})
 	}
@@ -696,11 +697,12 @@ func PlanMetaJobFixup(
 	for _, rec := range jobs {
 		switch spec := rec.Spec.(type) {
 		case jobfmt.DDLJobSpec:
-			if rec.State() != jobfmt.JobStateRunning {
-				continue
+			nextRec, eff, err := jobfmt.Next(rec, jobfmt.RestorePause{})
+			if err != nil {
+				return nil, fmt.Errorf("apply pre-start fixup: %w", err)
 			}
-			if rec.StopSeq == math.MaxUint64 {
-				return nil, fmt.Errorf("apply pre-start fixup: job %s stop_seq exhausted", rec.ID)
+			if !eff.WriteRecord {
+				continue
 			}
 			oldStopSeq := rec.StopSeq
 			tbl, err := loadTable(spec.TableID, rec.ID)
@@ -723,9 +725,7 @@ func PlanMetaJobFixup(
 					break
 				}
 			}
-			rec.StopSeq = oldStopSeq + 1
-			rec.Status = jobfmt.StatusPaused{}
-			encoded, err := jobfmt.EncodeJobRecord(rec)
+			encoded, err := jobfmt.EncodeJobRecord(nextRec)
 			if err != nil {
 				return nil, fmt.Errorf("apply pre-start fixup: encode job %s: %w", rec.ID, err)
 			}
@@ -739,17 +739,39 @@ func PlanMetaJobFixup(
 			if err != nil {
 				return nil, err
 			}
-			var missingTable bool
+			var cmd jobfmt.Command
 			switch action {
 			case metaDMLSkip:
 				continue
 			case metaDMLPause:
-				missingTable = false
+				cmd = jobfmt.RestorePause{}
 			case metaDMLKill:
-				missingTable = true
+				cmd = jobfmt.RestoreKill{
+					FinishedAt:    metaSnap.cutTime,
+					ProcessedRows: opt.None[uint64](),
+				}
 			}
-			if rec.StopSeq == math.MaxUint64 {
-				return nil, fmt.Errorf("apply pre-start fixup: job %s stop_seq exhausted", rec.ID)
+			nextRec, eff, err := jobfmt.Next(rec, cmd)
+			if err != nil {
+				return nil, fmt.Errorf("apply pre-start fixup: %w", err)
+			}
+			if !eff.WriteRecord {
+				continue
+			}
+			var newRes opt.Val[catalog.DMLSlotReservation]
+			switch re := eff.Reservation.(type) {
+			case jobfmt.ClearReservation:
+				newRes = opt.None[catalog.DMLSlotReservation]()
+			case jobfmt.SetReservation:
+				newRes = opt.Some(catalog.DMLSlotReservation{
+					JobID:   rec.ID,
+					StopSeq: re.StopSeq,
+					Paused:  re.Paused,
+				})
+			case jobfmt.NoReservationEffect:
+				return nil, fmt.Errorf("apply pre-start fixup: meta DML job %s returned no reservation effect", rec.ID)
+			default:
+				return nil, fmt.Errorf("apply pre-start fixup: meta DML job %s returned unexpected reservation effect %T", rec.ID, eff.Reservation)
 			}
 			oldStopSeq := rec.StopSeq
 			for _, tid := range tables {
@@ -771,29 +793,17 @@ func PlanMetaJobFixup(
 					return nil, fmt.Errorf("apply pre-start fixup: job %s stop_seq %d disagrees with table %d DML reservation stop_seq %d", rec.ID, oldStopSeq, tid, res.StopSeq)
 				}
 				cloned := tbl.Clone()
-				if missingTable {
-					cloned.DMLReservation = opt.None[catalog.DMLSlotReservation]()
-				} else {
-					cloned.DMLReservation = opt.Some(catalog.DMLSlotReservation{
-						JobID:   res.JobID,
-						StopSeq: oldStopSeq + 1,
-						Paused:  true,
-					})
-				}
+				cloned.DMLReservation = newRes
 				updatedTables[tid] = cloned
 			}
-			rec.StopSeq = oldStopSeq + 1
-			if missingTable {
+			if action == metaDMLKill {
 				payloadKey, perr := keyspace.JobPayloadKey(keyspace.NoTenant(), rec.ID)
 				if perr != nil {
 					return nil, fmt.Errorf("apply pre-start fixup: %w", perr)
 				}
 				muts = append(muts, logentry.TableDelete{Key: payloadKey})
-				rec.Status = jobfmt.StatusKilled{FinishedAt: metaSnap.cutTime}
-			} else {
-				rec.Status = jobfmt.StatusPaused{}
 			}
-			encoded, err := jobfmt.EncodeJobRecord(rec)
+			encoded, err := jobfmt.EncodeJobRecord(nextRec)
 			if err != nil {
 				return nil, fmt.Errorf("apply pre-start fixup: encode job %s: %w", rec.ID, err)
 			}

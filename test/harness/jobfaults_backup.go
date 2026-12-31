@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
@@ -206,7 +207,25 @@ func startRecoveredJobServerLife(
 	return proc, ctl, nil
 }
 
-func verifyRecoveredJobDir(ctx context.Context, dir, name, dataDir, keepWAL string, res *Result) error {
+func filterJobFramesAfterLSN(rawJobFrames []jobcheck.RawFrame, afterLSN map[ids.ShardID]logentry.LSN) []jobcheck.RawFrame {
+	if len(afterLSN) == 0 {
+		return rawJobFrames
+	}
+	filtered := make([]jobcheck.RawFrame, 0, len(rawJobFrames))
+	for _, fr := range rawJobFrames {
+		if floor, has := afterLSN[fr.ShardID]; has && fr.LSN <= floor {
+			continue
+		}
+		filtered = append(filtered, fr)
+	}
+	return filtered
+}
+
+// verifyRecoveredJobDir checks shard state models and WAL job history for
+// dataDir. When afterLSN is non-empty, frames on each listed shard with
+// LSN <= afterLSN[shard] are skipped strictly after check.ExtractJobFrames so
+// catalog-version and dropped-span derivation still sees earlier history.
+func verifyRecoveredJobDir(ctx context.Context, dir, name, dataDir, keepWAL string, afterLSN map[ids.ShardID]logentry.LSN, res *Result) error {
 	mem := vfs.NewMem()
 	allShards := node.AllShardIDs()
 	layers := make(map[ids.ShardID]history.Model, len(allShards))
@@ -255,6 +274,7 @@ func verifyRecoveredJobDir(ctx context.Context, dir, name, dataDir, keepWAL stri
 	if err != nil {
 		return fmt.Errorf("%s extract job frames: %w", name, err)
 	}
+	rawJobFrames = filterJobFramesAfterLSN(rawJobFrames, afterLSN)
 	jf := checkcore.NewFindings(nil, nil)
 	if err := jobcheck.Check(jobcheck.Input{
 		ShardMap:  shardmap.Default(),
@@ -462,7 +482,7 @@ func jobBackupDestinationFaultRun(ctx context.Context, dir string, s Seed, defec
 	}
 	res.Violations = append(res.Violations, lifeViolations(0, check.CheckStop(stopSrc, nil))...)
 	srcWAL := filepath.Join(dir, fmt.Sprintf("%s-%d", removedWALDir, 0))
-	if err := verifyRecoveredJobDir(ctx, dir, "source", srcData, srcWAL, res); err != nil {
+	if err := verifyRecoveredJobDir(ctx, dir, "source", srcData, srcWAL, nil, res); err != nil {
 		return 0, err
 	}
 	if err := verifyBackupSourceTxAndCatalog(ctx, dir, srcData, srcWAL, srcEnv, res); err != nil {
@@ -585,7 +605,7 @@ func jobBackupDestinationFaultRun(ctx context.Context, dir string, s Seed, defec
 		}
 		res.Stop = stopRec
 		res.Violations = append(res.Violations, lifeViolations(i+1, check.CheckStop(stopRec, nil))...)
-		if err := verifyRecoveredJobDir(ctx, dir, tc.name, tc.dataDir, keepWAL, res); err != nil {
+		if err := verifyRecoveredJobDir(ctx, dir, tc.name, tc.dataDir, keepWAL, nil, res); err != nil {
 			return 0, err
 		}
 	}

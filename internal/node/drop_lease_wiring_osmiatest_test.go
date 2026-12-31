@@ -101,7 +101,9 @@ func TestNodeDropCascadeKillsDualTableActiveDMLAndReleasesPartnerLease(t *testin
 	t.Cleanup(func() { testport.SetFault(testport.Clock, testport.DropSyncHold, false) })
 	synctest.Test(t, func(t *testing.T) {
 		h, _, codes := testHalter()
-		n, err := Open(withExecutor(t, Options{InMemory: true, Clock: clock.Real{}, Stop: h.Stop}))
+		// Keep background job workers idle so the synthetic running job is
+		// killed by DROP TABLE CASCADE rather than executed concurrently.
+		n, err := Open(withExecutor(t, Options{InMemory: true, Clock: clock.Real{}, Quiesce: true, Stop: h.Stop}))
 		if err != nil {
 			t.Fatalf("open node: %v", err)
 		}
@@ -191,15 +193,28 @@ func TestNodeDropCascadeKillsDualTableActiveDMLAndReleasesPartnerLease(t *testin
 		if err != nil {
 			t.Fatal(err)
 		}
+		const syntheticSQL = "START JOB INSERT INTO dst SELECT id FROM src"
+		payloadVal, err := jobfmt.EncodeDMLExecPayload(jobfmt.DMLExecPayload{
+			RawSQL:             syntheticSQL,
+			Params:             nil,
+			ReferencedTableIDs: nil,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
 		cursorVal, err := jobfmt.EncodeJobRowCursor(jobfmt.JobRowCursor{StopSeq: 1, ProcessedRows: 17, PrimaryKey: []byte{1}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stmtVal, err := jobfmt.EncodeJobStatement(jobfmt.JobStatement{Statement: syntheticSQL})
 		if err != nil {
 			t.Fatal(err)
 		}
 		commitShardPuts(t, n, tenantSh,
 			logentry.TablePut{Key: activeKey, Value: activeVal},
-			logentry.TablePut{Key: payloadKey, Value: []byte("payload")},
+			logentry.TablePut{Key: payloadKey, Value: payloadVal},
 			logentry.TablePut{Key: cursorKey, Value: cursorVal},
-			logentry.TablePut{Key: stmtKey, Value: []byte("stmt")},
+			logentry.TablePut{Key: stmtKey, Value: stmtVal},
 		)
 		if _, err := coord.ReconcileShardTableJobLeases(t.Context(), tenantSh.id); err != nil {
 			t.Fatalf("ReconcileShardTableJobLeases: %v", err)

@@ -211,7 +211,8 @@ func TestShardMapPersistsAcrossRestartAndRejectsCorruption(t *testing.T) {
 		t.Fatalf("close node: %v", err)
 	}
 
-	n2, err := Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop}))
+	// Keep background job workers idle while corrupting the shard map for n3's boot check.
+	n2, err := Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Quiesce: true, Stop: h.Stop}))
 	if err != nil {
 		t.Fatalf("reopen node: %v", err)
 	}

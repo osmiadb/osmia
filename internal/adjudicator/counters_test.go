@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 )
@@ -891,7 +892,8 @@ func TestACommitRaisesItsCounters(t *testing.T) {
 		{"a raise to 0", commitrequest.CounterRaise{Key: key, Limit: 100, Floor: 0}, []Mark{mark}},
 		{"a raise above its limit", commitrequest.CounterRaise{Key: key, Limit: 100, Floor: 101}, []Mark{mark}},
 		{"a raise without the mark of its counter", commitrequest.CounterRaise{Key: key, Limit: 100, Floor: 5}, nil},
-		{"a raise of a key of another kind", commitrequest.CounterRaise{Key: []byte("c"), Limit: 100, Floor: 5}, []Mark{counterMark("c")}},
+		{"a raise of a key of no known kind", commitrequest.CounterRaise{Key: []byte("c"), Limit: 100, Floor: 5}, []Mark{counterMark("c")}},
+		{"a raise of a table_row key", commitrequest.CounterRaise{Key: keys.TableRow.Tag(), Limit: 100, Floor: 5}, []Mark{counterMark(string(keys.TableRow.Tag()))}},
 	} {
 		if _, err := a.Commit(t.Context(), Request{Marks: tc.marks, CounterRaises: []commitrequest.CounterRaise{tc.raise}}); err == nil {
 			t.Errorf("Commit of %s succeeded, want an error", tc.what)

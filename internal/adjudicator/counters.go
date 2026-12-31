@@ -337,9 +337,10 @@ func (cs *counters) deletedAfter(key []byte, snapshot logentry.LSN) logentry.LSN
 // of a counter that it held at the preload, the request reads again, and
 // decides again.
 
-// checkRaises fails when a raise of raises cannot be made: it is not of a
-// counter of an AUTO_INCREMENT column, its floor is not from 1 up to its
-// limit, or marks has no mark of the value Counter that writes its counter.
+// checkRaises fails when a raise of raises cannot be made: its key is not of
+// a table counter kind (an AUTO_INCREMENT column or the row IDs), its floor is
+// not from 1 up to its limit, or marks has no mark of the value Counter that
+// writes its counter.
 func checkRaises(raises []commitrequest.CounterRaise, marks []commitrequest.Mark) error {
 	if len(raises) == 0 {
 		return nil

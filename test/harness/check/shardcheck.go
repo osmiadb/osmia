@@ -652,7 +652,7 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 			if want := sm.ShardForTenant(tn.TypeID(), tenantID); shardID != want {
 				vs = append(vs, ShardViolation("SH-1", "the tenant_fence key %x of the tenant %q is on shard %q (%s), want %q", key, tenantID, shardID, where, want))
 			}
-		case bytes.HasPrefix(key, keys.ColumnarPart.Tag()), bytes.HasPrefix(key, keys.ColumnarWatermark.Tag()), bytes.HasPrefix(key, keys.ColumnarMark.Tag()):
+		case history.IsColumnarKey(key):
 			vs = append(vs, checkColumnarPlacement(sm, tables, shardID, key, where)...)
 		case outboxcheck.IsOutboxKey(key):
 			vs = append(vs, checkOutboxPlacement(sm, shardID, key, where)...)

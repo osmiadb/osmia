@@ -265,6 +265,38 @@ func TestMergeShardLayersSkipsTheProjectionOfADroppedTable(t *testing.T) {
 	}
 }
 
+// The projection of a table is never on the Meta shard. CheckShardPlacement
+// reports a key of each columnar kind there.
+func TestCheckShardPlacementReportsColumnarKeysOnMeta(t *testing.T) {
+	smBytes, err := shardmap.Marshal(shardmap.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wm, err := tablekey.ColumnarWatermarkKey(7, keyspace.NoTenant())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mark, err := tablekey.ColumnarMarkKey(7, keyspace.NoTenant(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		kind keys.Kind
+		key  []byte
+	}{
+		{keys.ColumnarPart, tablekey.ColumnarPartKey(7, [32]byte{})},
+		{keys.ColumnarWatermark, wm},
+		{keys.ColumnarMark, mark},
+	} {
+		vs := CheckShardPlacement(map[ids.ShardID]history.Model{
+			ids.ShardID(string(shardmap.MetaID)): {Tables: map[string]string{string(keyspace.ShardMapKey()): string(smBytes), string(tc.key): "v"}},
+		}, nil)
+		if len(vs) != 1 || vs[0].Invariant != "SH-1" || !strings.Contains(vs[0].Message, "the "+tc.kind.Name()+" key") {
+			t.Errorf("CheckShardPlacement of a %s key on meta reported %v, want one SH-1 of that kind", tc.kind.Name(), vs)
+		}
+	}
+}
+
 // The key of the fence of a tenant is on the Data Shard of the tenant, and
 // has a tenant. CheckShardPlacement reports one on another shard, one with
 // no tenant, and one that does not decode.

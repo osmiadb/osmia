@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/uuidvalue"
@@ -319,10 +320,27 @@ func eventStraddleOf(ops []history.Op, i int) (checkcore.StraddleRun, bool) {
 	return checkcore.StraddleRun{}, false
 }
 
+// EventStraddleEnv is the input of CheckEventStraddles.
+//
+//exhaustruct:enforce
+type EventStraddleEnv struct {
+	Ops []history.Op
+	// Windows are the DiskSpaceWindow marks of the run.
+	Windows []history.DiskSpaceWindow
+	// CanSnapshotExpire reports whether the snapshot of op can have expired.
+	CanSnapshotExpire func(op history.Op) bool
+	// PlanBrokenAt has, for each life whose plan of the worker of the
+	// changes broke, the Invoked of the first request that did not follow it.
+	PlanBrokenAt map[int]int
+	Findings     *checkcore.Findings
+}
+
 // CheckEventStraddles checks the Transactions across a change of an object of
 // the changes: each ends as the change gives it, and counts the scene of each
-// that does.
-func CheckEventStraddles(ops []history.Op, findings *checkcore.Findings) {
+// that does. A Transaction that was sent after the plan of its life broke can
+// fail in another way, but must not commit where the change forbids that.
+func CheckEventStraddles(env EventStraddleEnv) {
+	ops, findings := env.Ops, env.Findings
 	for i := range ops {
 		st, ok := eventStraddleOf(ops, i)
 		if !ok {
@@ -331,12 +349,17 @@ func CheckEventStraddles(ops []history.Op, findings *checkcore.Findings) {
 		want, got := st.Expect(), st.Got()
 		txBody, _ := st.Tx.Request.Transaction()
 		straddle, _ := txBody.Straddle.Get()
+		broken, isBroken := env.PlanBrokenAt[st.Tx.Request.Life]
 		switch {
 		case got == want:
 			findings.RecordScene(checkcore.EventStraddleScenes[straddle], 1)
 		case got == checkcore.StraddleCommitted:
 			findings.AddViolation("TX-3", "operation %d, a Transaction of the kind %s across the change of operation %d of an object of the changes, committed, and the change gives it %s, as its run after the change in the commit order fails or gives another result", st.Tx.ID, straddle, st.Change.ID, want)
 		case workload.NoAnswer(got):
+		case got == reasons.DiskFull.Reason() && history.PossiblyFull(env.Windows, st.Tx.Request.Life, st.Tx.Invoked, st.Tx.Ended):
+		case (got == reasons.SnapshotExpired.Reason() || got == reasons.TxConflict.Reason()) && env.CanSnapshotExpire(st.Tx):
+			// A snapshot past the hold limit can also fail with TX_CONFLICT.
+		case isBroken && st.Tx.Invoked > broken:
 		default:
 			findings.AddViolation("OP-1", "operation %d, a Transaction of the kind %s across the change of operation %d of an object of the changes, failed with %s, and the change gives it %s: %s", st.Tx.ID, straddle, st.Change.ID, got, want, strings.TrimSpace(st.Tx.Error))
 		}

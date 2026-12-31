@@ -326,7 +326,7 @@ func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf ma
 		return nil, err
 	}
 	c.ddl.CheckAlterEventReads(c.ddlEnv())
-	ddlcheck.CheckEventStraddles(c.ops, &c.findings)
+	ddlcheck.CheckEventStraddles(c.eventStraddleEnv())
 	if err := c.streams.CheckEmitResults(c.streamEnv()); err != nil {
 		return nil, err
 	}

@@ -11,13 +11,13 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
-	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
@@ -302,7 +302,7 @@ func TestTrackerFailedReleaseMarksDirtyAndWakes(t *testing.T) {
 				t.Fatal(err)
 			}
 			wakes.Store(0)
-			if err := reg.Resolve(t.Context(), OutcomeAborted{}); !errors.Is(err, relErr) {
+			if err := reg.Resolve(t.Context(), commitrequest.OutcomeAborted{}); !errors.Is(err, relErr) {
 				t.Fatalf("Resolve err = %v, want %v", err, relErr)
 			}
 			if wakes.Load() == 0 {
@@ -391,9 +391,9 @@ func TestTrackerProtectedRegistrationPurgeAndUndecided(t *testing.T) {
 			t.Fatal("eager Reconcile speculatively released in-flight registration")
 		}
 
-		// Resolve as OutcomeUnknownIndeterminate with EntryLSN=10 (> viewLSN=5).
+		// Resolve as OutcomeUnknown with EntryLSN=10 (> viewLSN=5).
 		wakes.Store(0)
-		if err := reg.Resolve(t.Context(), OutcomeUnknownIndeterminate{EntryLSN: opt.Some(logentry.LSN(10))}); err != nil {
+		if err := reg.Resolve(t.Context(), commitrequest.OutcomeUnknownOf(logentry.NewTicket(1, 10))); err != nil {
 			t.Fatal(err)
 		}
 		if wakes.Load() == 0 {
@@ -424,13 +424,13 @@ func TestTrackerProtectedRegistrationPurgeAndUndecided(t *testing.T) {
 			t.Fatalf("remaining local slots = %d, want 0", remainingSlots)
 		}
 
-		// OutcomeUnknownIndeterminate with None EntryLSN keeps slot held without spinning Settle.
+		// OutcomeUnknown with None EntryLSN keeps slot held without spinning Settle.
 		jid2 := makeJobID(t, 6)
 		reg2, err := tr.BeginRegistration(t.Context(), jid2, []ids.ObjectID{tblID})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := reg2.Resolve(t.Context(), OutcomeUnknownIndeterminate{EntryLSN: opt.None[logentry.LSN]()}); err != nil {
+		if err := reg2.Resolve(t.Context(), commitrequest.OutcomeUnknownOf(logentry.Ticket{})); err != nil {
 			t.Fatal(err)
 		}
 		tr.NoteUnsettled()
@@ -785,7 +785,7 @@ func TestTrackerUnresolvedGuardsAcquiringInflightAndTouchDuringScan(t *testing.T
 			if err := w.Wait(); err != nil {
 				t.Fatal(err)
 			}
-			if err := reg.Resolve(t.Context(), OutcomeAborted{}); err != nil {
+			if err := reg.Resolve(t.Context(), commitrequest.OutcomeAborted{}); err != nil {
 				t.Fatal(err)
 			}
 			owed, err = tr.Settle(t.Context())
@@ -808,10 +808,10 @@ func TestTrackerUnresolvedGuardsAcquiringInflightAndTouchDuringScan(t *testing.T
 			tr.NoteUnsettled()
 			owed, err := tr.Settle(t.Context())
 			if err != nil || !owed {
-				_ = reg.Resolve(t.Context(), OutcomeAborted{})
+				_ = reg.Resolve(t.Context(), commitrequest.OutcomeAborted{})
 				t.Fatalf("Settle during inflightJobs = (%t, %v), want (true, nil)", owed, err)
 			}
-			if err := reg.Resolve(t.Context(), OutcomeAborted{}); err != nil {
+			if err := reg.Resolve(t.Context(), commitrequest.OutcomeAborted{}); err != nil {
 				t.Fatal(err)
 			}
 			owed, err = tr.Settle(t.Context())
@@ -843,7 +843,7 @@ func TestTrackerUnresolvedGuardsAcquiringInflightAndTouchDuringScan(t *testing.T
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := reg1.Resolve(t.Context(), OutcomeCommitted{}); err != nil {
+			if err := reg1.Resolve(t.Context(), commitrequest.OutcomeCommitted{}); err != nil {
 				t.Fatal(err)
 			}
 			if owed, err := tr.Settle(t.Context()); err != nil || owed {
@@ -868,7 +868,7 @@ func TestTrackerUnresolvedGuardsAcquiringInflightAndTouchDuringScan(t *testing.T
 				_ = sw.Wait()
 				t.Fatal(err)
 			}
-			if err := reg2.Resolve(t.Context(), OutcomeCommitted{}); err != nil {
+			if err := reg2.Resolve(t.Context(), commitrequest.OutcomeCommitted{}); err != nil {
 				close(viewRelease)
 				_ = sw.Wait()
 				t.Fatal(err)

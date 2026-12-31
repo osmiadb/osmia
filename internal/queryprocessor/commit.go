@@ -291,38 +291,43 @@ type commitEffects struct {
 // The entry joins the group of the entries that the Journal makes durable
 // together, so the commits that arrive together share one sync.
 func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, diskFullPolicy commitrequest.DiskFullPolicy, ca *commitAuth, effects commitEffects) (commitResult, error) {
+	cr, _, err := p.commitWithOutcome(ctx, tx, send, diskFullPolicy, ca, effects)
+	return cr, err
+}
+
+func (p *Processor) commitWithOutcome(ctx context.Context, tx *txn.Tx, send send, diskFullPolicy commitrequest.DiskFullPolicy, ca *commitAuth, effects commitEffects) (commitResult, commitrequest.CommitOutcome, error) {
 	jobEvents := effects.events
 	killed := effects.killed
 	if err := tx.CheckLive(); err != nil {
-		return commitResult{}, abort(tx, err)
+		return commitResult{}, commitrequest.OutcomeAborted{}, abort(tx, err)
 	}
 	if tx.WroteNothing() {
-		return commitResult{}, tx.Close()
+		return commitResult{}, commitrequest.OutcomeAborted{}, tx.Close()
 	}
 	start := p.wall.MonoNow()
 	req, failure, err := tx.Request()
 	if err != nil {
-		return commitResult{}, abort(tx, err)
+		return commitResult{}, commitrequest.OutcomeAborted{}, abort(tx, err)
 	}
 	emitted, settled, purged := streamOpStats(req.StreamOps)
 	req.Tenant = sharedrefs.RefTenant(tx.Tenant())
 	req.DiskFullPolicy = diskFullPolicy
 	if p.holdsShared() {
 		if err = ComputeSharedDataDelta(&req, tx.PostStepSnapshot().Get, tx.SnapshotCatalog()); err != nil {
-			return commitResult{}, abort(tx, err)
+			return commitResult{}, commitrequest.OutcomeAborted{}, abort(tx, err)
 		}
 	}
 	if failure == nil {
 		pausedEvents, perr := tenantPausedJobEvents(req, tx.PostStepSnapshot().Get)
 		if perr != nil {
-			return commitResult{}, abort(tx, perr)
+			return commitResult{}, commitrequest.OutcomeAborted{}, abort(tx, perr)
 		}
 		if len(pausedEvents) > 0 {
 			jobEvents = append(slices.Clone(jobEvents), pausedEvents...)
 		}
 	}
 	if err := tx.Close(); err != nil {
-		return commitResult{}, err
+		return commitResult{}, commitrequest.OutcomeAborted{}, err
 	}
 	var auditRoles []authz.RoleName
 	h, hasHandle := inflight.LookupHandle(ctx)
@@ -330,7 +335,7 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 		if ca != nil {
 			roles, verr := p.auth.verifyCommitAuth(ctx, ca.principal, ca.tenant, ca.isCatalog, logentry.LSN(req.BaseCatalogVersion), ca.privileges, ca.nonLifecycle)
 			if verr != nil {
-				return commitResult{}, verr
+				return commitResult{}, commitrequest.OutcomeAborted{}, verr
 			}
 			auditRoles = roles
 		}
@@ -340,7 +345,7 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 			var eerr error
 			sendCtx, eerr = h.EnterCommit()
 			if eerr != nil {
-				return commitResult{}, eerr
+				return commitResult{}, commitrequest.OutcomeAborted{}, eerr
 			}
 		}
 		if ca != nil && failure == nil && p.onClientWrite != nil {
@@ -348,7 +353,7 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 				if hasHandle {
 					_ = h.LeaveCommit(inflight.OutcomeRetryableAbort)
 				}
-				return commitResult{}, merr
+				return commitResult{}, commitrequest.OutcomeAborted{}, merr
 			}
 		}
 		ans, err := send(sendCtx, req)
@@ -358,31 +363,31 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 		if err != nil {
 			if hasHandle {
 				if kerr := h.LeaveCommit(inflight.OutcomeRetryableAbort); kerr != nil {
-					return commitResult{}, kerr
+					return commitResult{}, commitrequest.OutcomeAborted{}, kerr
 				}
 			}
-			return commitResult{}, wrapMetaCommitErr(ca != nil && ca.isCatalog, p.fenceError(tx.Tenant(), err))
+			return commitResult{}, commitrequest.OutcomeAborted{}, wrapMetaCommitErr(ca != nil && ca.isCatalog, p.fenceError(tx.Tenant(), err))
 		}
 		switch ans.Kind {
 		case commitrequest.Aborted:
 			if hasHandle {
 				if kerr := h.LeaveCommit(inflight.OutcomeRetryableAbort); kerr != nil {
-					return commitResult{}, kerr
+					return commitResult{}, commitrequest.OutcomeAborted{}, kerr
 				}
 			}
 			c := conflictError{last: ans.LSN, reason: ans.Reason}
 			if ans.Reason == commitrequest.Conflict {
 				c.read = tx.Conflicted(ans.Read)
 			}
-			return commitResult{}, c
+			return commitResult{}, commitrequest.OutcomeAborted{}, c
 		case commitrequest.BuildAgain:
 			if hasHandle {
 				if kerr := h.LeaveCommit(inflight.OutcomeRetryableAbort); kerr != nil {
-					return commitResult{}, kerr
+					return commitResult{}, commitrequest.OutcomeAborted{}, kerr
 				}
 			}
 			if req, err = p.buildAgain(ctx, tx, req, ans.Catalog); err != nil {
-				return commitResult{}, wrapMetaCommitErr(ca != nil && ca.isCatalog, err)
+				return commitResult{}, commitrequest.OutcomeAborted{}, wrapMetaCommitErr(ca != nil && ca.isCatalog, err)
 			}
 			emitted, settled, purged = streamOpStats(req.StreamOps)
 			continue
@@ -423,14 +428,14 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 			if hasHandle {
 				_ = h.LeaveCommit(inflight.OutcomeUnknown)
 			}
-			return commitResult{}, wrapMetaCommitErr(ca != nil && ca.isCatalog, commitUnknownErr(ans.Err))
+			return commitResult{}, commitrequest.OutcomeUnknownOf(ans.Ticket), wrapMetaCommitErr(ca != nil && ca.isCatalog, commitUnknownErr(ans.Err))
 		case commitrequest.Committed:
 			if hasHandle {
 				_ = h.LeaveCommit(inflight.OutcomeCommitted)
 			}
 		}
 		if failure != nil {
-			return commitResult{}, failure
+			return commitResult{}, commitrequest.OutcomeAborted{}, failure
 		}
 		if fullAtSend && req.DiskFullPolicy == commitrequest.DiskFullAdmitClient {
 			testport.Scene(testport.DiskFullReclaimAdmitted)
@@ -462,11 +467,11 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 					p.leases.NoteJobLeft(kj.jobID, kj.tableIDs)
 				}
 			}
-			return commitResult{}, appliedErr
+			return commitResult{}, commitrequest.OutcomeCommitted{}, appliedErr
 		}
 		p.metrics.TxCommitTook(p.wall.MonoNow().Sub(start))
 		if err := afterTenantCommit(appliedWaitCtx, p, req, purged); err != nil {
-			return commitResult{}, err
+			return commitResult{}, commitrequest.OutcomeCommitted{}, err
 		}
 		ver := logentry.LSN(req.BaseCatalogVersion)
 		if req.CatalogChange.IsSome() {
@@ -482,7 +487,7 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 			settled:        settled,
 			purged:         purged,
 			committed:      true,
-		}, nil
+		}, commitrequest.OutcomeCommitted{}, nil
 	}
 }
 

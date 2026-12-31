@@ -1199,13 +1199,23 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	lsn := ticket.LSN()
 	if usedCommitPos && lsn != pos.LSN {
 		a.appender.waits.done(ticket)
-		return commitrequest.Answer{}, false, fmt.Errorf("the entry got the LSN %d, and its commit position holds the LSN %d that the Adjudicator gave it", lsn, pos.LSN)
+		return commitrequest.Answer{
+			Kind:   commitrequest.Unknown,
+			LSN:    lsn,
+			Ticket: ticket,
+			Err:    dberr.Internal(fmt.Errorf("the entry got the LSN %d, and its commit position holds the LSN %d that the Adjudicator gave it", lsn, pos.LSN)),
+		}, false, nil
 	}
 	if run.outboxUsedLSN() && lsn != run.outboxNext() {
 		// The Journal took the entry, and no caller of the commit waits
 		// for it.
 		a.appender.waits.done(ticket)
-		return commitrequest.Answer{}, false, fmt.Errorf("the entry of a request of EMIT ASYNC INTO got the LSN %d, and its keys hold the LSN %d that the Adjudicator gave it", lsn, run.outboxNext())
+		return commitrequest.Answer{
+			Kind:   commitrequest.Unknown,
+			LSN:    lsn,
+			Ticket: ticket,
+			Err:    dberr.Internal(fmt.Errorf("the entry of a request of EMIT ASYNC INTO got the LSN %d, and its keys hold the LSN %d that the Adjudicator gave it", lsn, run.outboxNext())),
+		}, false, nil
 	}
 	if req.RefTicket != 0 {
 		a.refTickets.appended(req.Tenant, req.RefTicket, lsn)

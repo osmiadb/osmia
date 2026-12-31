@@ -22,20 +22,23 @@
 //     changed.
 //   - If a job is released (for example killed by catalog sync) while its
 //     BeginRegistration handle has not yet resolved, slot.releasedInflight
-//     records that release so Resolve(OutcomeCommitted) does not resurrect
-//     the job into slot.committedJobs.
+//     records that release so Resolve(commitrequest.OutcomeCommitted{}) does
+//     not resurrect the job into slot.committedJobs.
 //   - When releasing a table slot whose epoch is Some(ep), slot.epoch is
 //     cleared and the slot is removed from Tracker.slots before unlocking and
 //     calling MetaClient.Release(expectedEpoch); NoteJobLeft instead removes
 //     the slot under Tracker.mu without calling MetaClient.Release and marks
 //     the tracker dirty so an owed Settle deletes 0x29.
-//   - An OutcomeUnknownIndeterminate resolution keeps its JobID and optional
+//   - A commitrequest.OutcomeUnknown resolution keeps its JobID and optional
 //     EntryLSN in slot.undecidedJobs so slot.empty stays false and 0x29 cannot
-//     be released by another job's abort or completion. Reconcile clears an
-//     undecided job only when it observes the job in 0x2a, or when the job is
-//     absent from 0x2a and EntryLSN is Some(lsn) with view.LSN() >= lsn. When
-//     EntryLSN is None, an absent undecided job stays held until observed in
-//     0x2a, released by ReleaseJob or NoteJobLeft, or discarded by Reset.
+//     be released by another job's abort or completion, and marks the tracker
+//     dirty once after updating all tables (combined with dirtyGen > startGen
+//     and release failure) and wakes the worker outside Tracker.mu when no
+//     foreground peer is active. Reconcile clears an undecided job only when
+//     it observes the job in 0x2a, or when the job is absent from 0x2a and
+//     EntryLSN is Some(lsn) with view.LSN() >= lsn. When EntryLSN is None, an
+//     absent undecided job stays held until observed in 0x2a, released by
+//     ReleaseJob or NoteJobLeft, or discarded by Reset.
 //   - A newly constructed or Reset Tracker starts unreconciled.
 //     BeginRegistration runs (or awaits) an initial Reconcile before admitting
 //     any registration so an aborted registration cannot release a live job's
@@ -54,7 +57,8 @@
 //   - ReleaseJob and NoteJobLeft record (tableID, jobID) while reconciling > 0
 //     even when the table slot is nil, and delete jobID from committedJobs and
 //     undecidedJobs before checking inflightJobs so a killed job never leaves
-//     a phantom committed entry after Resolve(OutcomeCommitted) or an initial
+//     a phantom committed entry after Resolve(commitrequest.OutcomeCommitted{})
+//     or an initial
 //     Reconcile.
 //   - Tracker tracks monotonic dirtyGen, settledGen, writerStarts, and
 //     activePeers for background lease settlement. A lost and regained
@@ -91,6 +95,7 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -168,36 +173,6 @@ type MetaClient interface {
 	// returns ErrBackgroundPaused while ControlState.BackgroundPaused holds.
 	Sync(ctx context.Context, shardID ids.ShardID, bound ids.LeaseEpoch, active map[ids.ObjectID]ids.LeaseEpoch, protected []ids.ObjectID, mode SyncMode) error
 }
-
-// ResolveOutcome reports the commit outcome of a registered DML job.
-type ResolveOutcome interface {
-	resolveOutcome()
-}
-
-// OutcomeCommitted means the 0x2a record committed on the Data Shard.
-type OutcomeCommitted struct{}
-
-// OutcomeAborted means the registration definitively did not commit.
-type OutcomeAborted struct{}
-
-// OutcomeUnknownAbsent means an unknown outcome was confirmed absent after
-// waiting for the proposal barrier and checking the shard view.
-type OutcomeUnknownAbsent struct{}
-
-// OutcomeUnknownIndeterminate means the outcome could not be confirmed.
-// EntryLSN carries commitrequest.Answer.LSN when available; when None, the job
-// stays in undecidedJobs until Reconcile observes it in 0x2a, ReleaseJob
-// releases it, or Reset discards tracker state.
-//
-//exhaustruct:enforce
-type OutcomeUnknownIndeterminate struct {
-	EntryLSN opt.Val[logentry.LSN]
-}
-
-func (OutcomeCommitted) resolveOutcome()            {}
-func (OutcomeAborted) resolveOutcome()              {}
-func (OutcomeUnknownAbsent) resolveOutcome()        {}
-func (OutcomeUnknownIndeterminate) resolveOutcome() {}
 
 // ReconcileResult summarizes the active 0x2a records observed during
 // Reconcile.
@@ -662,21 +637,13 @@ func (t *Tracker) abortTable(ctx context.Context, gen uint64, jobID ids.JobID, t
 
 // Resolve completes r according to outcome, cleans up its term-bound context,
 // and releases any table slot that drops to zero committed, in-flight, and
-// undecided jobs. It returns ErrTrackerReset if the Tracker was reset since
+// undecided jobs. A nil outcome is treated as OutcomeUnknown with no LSN. It
+// marks the tracker dirty once after updating all tables when outcome is
+// OutcomeUnknown, when a compensating Release failed, or when dirtyGen moved
+// past r.startGen, waking outside Tracker.mu when no foreground peer is
+// active. It returns ErrTrackerReset if the Tracker was reset since
 // BeginRegistration ran. Calling Resolve more than once is a no-op.
-func (r *Registration) Resolve(ctx context.Context, outcome ResolveOutcome) error {
-	switch o := outcome.(type) {
-	case OutcomeCommitted, OutcomeAborted, OutcomeUnknownAbsent:
-	case OutcomeUnknownIndeterminate:
-		if lsn, ok := o.EntryLSN.Get(); ok && lsn == 0 {
-			return errors.New("resolve table job lease: indeterminate outcome has zero entry LSN")
-		}
-	case nil:
-		return errors.New("resolve table job lease: outcome is nil")
-	default:
-		return fmt.Errorf("unknown table job lease resolve outcome %T", outcome)
-	}
-
+func (r *Registration) Resolve(ctx context.Context, outcome commitrequest.CommitOutcome) error {
 	r.mu.Lock()
 	if r.resolved {
 		r.mu.Unlock()
@@ -694,6 +661,12 @@ func (r *Registration) Resolve(ctx context.Context, outcome ResolveOutcome) erro
 	if reset {
 		return ErrTrackerReset
 	}
+
+	isUnknown := commitrequest.MatchOutcome(outcome, commitrequest.OutcomeCases[bool]{
+		Committed: func() bool { return false },
+		Unknown:   func(opt.Val[logentry.LSN]) bool { return true },
+		Aborted:   func() bool { return false },
+	})
 
 	var (
 		errs          []error
@@ -716,29 +689,35 @@ func (r *Registration) Resolve(ctx context.Context, outcome ResolveOutcome) erro
 		delete(slot.releasedInflight, r.jobID)
 		t.markTouchedLocked(tableID)
 
-		var (
-			relEpoch  ids.LeaseEpoch
+		type tableRelease struct {
+			epoch     ids.LeaseEpoch
 			doRelease bool
-		)
-		switch o := outcome.(type) {
-		case OutcomeCommitted:
-			if !killed {
-				slot.addCommitted(r.jobID)
-			} else {
-				relEpoch, doRelease = t.releaseIfIdleLocked(tableID, slot)
-			}
-		case OutcomeAborted, OutcomeUnknownAbsent:
-			relEpoch, doRelease = t.releaseIfIdleLocked(tableID, slot)
-		case OutcomeUnknownIndeterminate:
-			if !killed {
-				slot.addUndecided(r.jobID, o.EntryLSN)
-			} else {
-				relEpoch, doRelease = t.releaseIfIdleLocked(tableID, slot)
-			}
 		}
+		rel := commitrequest.MatchOutcome(outcome, commitrequest.OutcomeCases[tableRelease]{
+			Committed: func() tableRelease {
+				if !killed {
+					slot.addCommitted(r.jobID)
+					return tableRelease{epoch: 0, doRelease: false}
+				}
+				ep, doRel := t.releaseIfIdleLocked(tableID, slot)
+				return tableRelease{epoch: ep, doRelease: doRel}
+			},
+			Unknown: func(entryLSN opt.Val[logentry.LSN]) tableRelease {
+				if !killed {
+					slot.addUndecided(r.jobID, entryLSN)
+					return tableRelease{epoch: 0, doRelease: false}
+				}
+				ep, doRel := t.releaseIfIdleLocked(tableID, slot)
+				return tableRelease{epoch: ep, doRelease: doRel}
+			},
+			Aborted: func() tableRelease {
+				ep, doRel := t.releaseIfIdleLocked(tableID, slot)
+				return tableRelease{epoch: ep, doRelease: doRel}
+			},
+		})
 		t.mu.Unlock()
-		if doRelease {
-			if rerr := t.meta.Release(ctx, tableID, t.shardID, relEpoch); rerr != nil {
+		if rel.doRelease {
+			if rerr := t.meta.Release(ctx, tableID, t.shardID, rel.epoch); rerr != nil {
 				releaseFailed = true
 				errs = append(errs, rerr)
 			}
@@ -746,7 +725,7 @@ func (r *Registration) Resolve(ctx context.Context, outcome ResolveOutcome) erro
 	}
 	var shouldWake bool
 	t.mu.Lock()
-	if t.termGen == r.gen && (releaseFailed || t.dirtyGen > r.startGen) {
+	if t.termGen == r.gen && (isUnknown || releaseFailed || t.dirtyGen > r.startGen) {
 		shouldWake = t.markDirtyLocked()
 	}
 	t.mu.Unlock()

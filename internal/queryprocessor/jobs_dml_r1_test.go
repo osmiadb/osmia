@@ -597,15 +597,17 @@ func TestDMLJobPostCommitResolveErrAndResolveOutcomes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 2. CommitResultUnknown passes OutcomeUnknownIndeterminate (keeping table protected).
+	// 2. CommitResultUnknown passes OutcomeUnknown with Ticket LSN > 0 (keeping table protected).
 	l.leases.Reset()
 	meta.mu.Lock()
 	meta.released = nil
+	meta.lastActive = nil
+	beforeEpoch := meta.nextEpoch
 	meta.mu.Unlock()
 	l.adj = &dmlCaptureAdjudicator{
 		Adjudicator: origAdj,
 		commitFn: func(context.Context, commitrequest.Request) (commitrequest.Answer, error) {
-			return commitrequest.Answer{Kind: commitrequest.Unknown, LSN: 999999}, nil
+			return commitrequest.Answer{Kind: commitrequest.Unknown, LSN: 999999, Ticket: logentry.NewTicket(1, 999999)}, nil
 		},
 	}
 	_, _, err = l.StartJob(t.Context(), StartJobRequest{
@@ -619,9 +621,14 @@ func TestDMLJobPostCommitResolveErrAndResolveOutcomes(t *testing.T) {
 	}
 	meta.mu.Lock()
 	relUnknown := len(meta.released)
+	wantEp := meta.nextEpoch
+	gotActiveEp := meta.lastActive[tblID]
 	meta.mu.Unlock()
 	if relUnknown != 0 {
-		t.Fatalf("OutcomeUnknownIndeterminate prematurely released lease (%d releases)", relUnknown)
+		t.Fatalf("OutcomeUnknown prematurely released lease (%d releases)", relUnknown)
+	}
+	if wantEp <= beforeEpoch || gotActiveEp != wantEp {
+		t.Fatalf("lastActive[%d] = %d (before=%d want=%d), want protected non-zero epoch", tblID, gotActiveEp, beforeEpoch, wantEp)
 	}
 
 	// 3. Aborted non-conflict commit passes OutcomeAborted and releases lease immediately.

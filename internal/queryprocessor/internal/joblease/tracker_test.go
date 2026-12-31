@@ -244,7 +244,7 @@ func TestTracker1To2BlocksConcurrent1To0Release(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := r1.Resolve(t.Context(), OutcomeCommitted{}); err != nil {
+		if err := r1.Resolve(t.Context(), commitrequest.OutcomeCommitted{}); err != nil {
 			t.Fatal(err)
 		}
 
@@ -260,7 +260,7 @@ func TestTracker1To2BlocksConcurrent1To0Release(t *testing.T) {
 			t.Fatalf("Release ran while 1->2 registration was in flight: %+v", meta.releases)
 		}
 
-		if err := r2.Resolve(t.Context(), OutcomeCommitted{}); err != nil {
+		if err := r2.Resolve(t.Context(), commitrequest.OutcomeCommitted{}); err != nil {
 			t.Fatal(err)
 		}
 		if len(meta.releases) != 0 || meta.leases[10] != 1 {
@@ -279,7 +279,7 @@ func TestTracker1To2BlocksConcurrent1To0Release(t *testing.T) {
 		if len(meta.releases) != 0 {
 			t.Fatalf("Release ran while j3 was in flight: %+v", meta.releases)
 		}
-		if err := r3.Resolve(t.Context(), OutcomeAborted{}); err != nil {
+		if err := r3.Resolve(t.Context(), commitrequest.OutcomeAborted{}); err != nil {
 			t.Fatal(err)
 		}
 		if len(meta.releases) != 1 || meta.releases[0] != (releaseCall{tableID: 10, epoch: 1}) {
@@ -310,7 +310,7 @@ func TestTracker1To0Before1To2AcquiresNewEpoch(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := r1.Resolve(t.Context(), OutcomeCommitted{}); err != nil {
+		if err := r1.Resolve(t.Context(), commitrequest.OutcomeCommitted{}); err != nil {
 			t.Fatal(err)
 		}
 		var r2 *Registration
@@ -380,18 +380,18 @@ func TestTrackerReleasedWhileInflightDoesNotResurrect(t *testing.T) {
 			t.Fatal(err)
 		}
 		// Simulate drop-sync killing j1 (table 10 dropped, partner 20 survives)
-		// before StartJob goroutine calls Resolve(OutcomeCommitted).
+		// before StartJob goroutine calls Resolve(commitrequest.OutcomeCommitted{}).
 		if err := tr.ReleaseJob(t.Context(), j1, []ids.ObjectID{10, 20}, map[ids.ObjectID]bool{10: true}); err != nil {
 			t.Fatal(err)
 		}
 		if len(meta.releases) != 0 {
 			t.Fatalf("Release fired before Resolve: %+v", meta.releases)
 		}
-		if err := r1.Resolve(t.Context(), OutcomeCommitted{}); err != nil {
+		if err := r1.Resolve(t.Context(), commitrequest.OutcomeCommitted{}); err != nil {
 			t.Fatal(err)
 		}
 		// Calling Resolve a second time must be a no-op.
-		if err := r1.Resolve(t.Context(), OutcomeCommitted{}); err != nil {
+		if err := r1.Resolve(t.Context(), commitrequest.OutcomeCommitted{}); err != nil {
 			t.Fatal(err)
 		}
 		if len(meta.leases) != 0 {
@@ -409,22 +409,22 @@ func TestTrackerUnknownOutcomeHandling(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := r1.Resolve(t.Context(), OutcomeUnknownAbsent{}); err != nil {
+	if err := r1.Resolve(t.Context(), commitrequest.OutcomeAborted{}); err != nil {
 		t.Fatal(err)
 	}
 	if len(meta.releases) != 1 || len(meta.leases) != 0 {
-		t.Fatalf("OutcomeUnknownAbsent: releases=%+v leases=%+v, want 1 release and empty leases", meta.releases, meta.leases)
+		t.Fatalf("OutcomeAborted: releases=%+v leases=%+v, want 1 release and empty leases", meta.releases, meta.leases)
 	}
 
 	r2, err := tr.BeginRegistration(t.Context(), j2, []ids.ObjectID{20})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := r2.Resolve(t.Context(), OutcomeUnknownIndeterminate{EntryLSN: opt.Some(logentry.LSN(5))}); err != nil {
+	if err := r2.Resolve(t.Context(), commitrequest.OutcomeUnknownOf(logentry.NewTicket(1, 5))); err != nil {
 		t.Fatal(err)
 	}
 	if len(meta.releases) != 1 || meta.leases[20] != 2 {
-		t.Fatalf("OutcomeUnknownIndeterminate released lease prematurely: releases=%+v leases=%+v", meta.releases, meta.leases)
+		t.Fatalf("OutcomeUnknown released lease prematurely: releases=%+v leases=%+v", meta.releases, meta.leases)
 	}
 }
 
@@ -643,7 +643,7 @@ func TestReconcileSyncDoesNotDeleteOrDowngradeLeaseAcquiredAfterBound(t *testing
 				t.Error(err)
 				return
 			}
-			if err := r.Resolve(t.Context(), OutcomeCommitted{}); err != nil {
+			if err := r.Resolve(t.Context(), commitrequest.OutcomeCommitted{}); err != nil {
 				t.Error(err)
 			}
 		}
@@ -666,7 +666,7 @@ func TestReconcileSyncDoesNotDeleteOrDowngradeLeaseAcquiredAfterBound(t *testing
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := r1.Resolve(t.Context(), OutcomeCommitted{}); err != nil {
+		if err := r1.Resolve(t.Context(), commitrequest.OutcomeCommitted{}); err != nil {
 			t.Fatal(err)
 		}
 		once := true
@@ -684,7 +684,7 @@ func TestReconcileSyncDoesNotDeleteOrDowngradeLeaseAcquiredAfterBound(t *testing
 				t.Error(rerr)
 				return
 			}
-			if rerr := r2.Resolve(t.Context(), OutcomeCommitted{}); rerr != nil {
+			if rerr := r2.Resolve(t.Context(), commitrequest.OutcomeCommitted{}); rerr != nil {
 				t.Error(rerr)
 			}
 		}
@@ -721,7 +721,7 @@ func TestReconcileStartsTouchRecordingBeforeOpenView(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		if err := r.Resolve(t.Context(), OutcomeCommitted{}); err != nil {
+		if err := r.Resolve(t.Context(), commitrequest.OutcomeCommitted{}); err != nil {
 			return nil, err
 		}
 		return activeDMLView(t, 1), nil
@@ -748,17 +748,14 @@ func TestIndeterminateJobHoldsLeaseUntilReconcile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := r1.Resolve(t.Context(), OutcomeUnknownIndeterminate{EntryLSN: opt.Some(logentry.LSN(0))}); err == nil {
-		t.Fatal("Resolve accepted OutcomeUnknownIndeterminate with Some(0)")
-	}
-	if err := r1.Resolve(t.Context(), OutcomeUnknownIndeterminate{EntryLSN: opt.Some(logentry.LSN(5))}); err != nil {
+	if err := r1.Resolve(t.Context(), commitrequest.OutcomeUnknownOf(logentry.NewTicket(1, 5))); err != nil {
 		t.Fatal(err)
 	}
 	r2, err := tr.BeginRegistration(t.Context(), j2, []ids.ObjectID{10})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := r2.Resolve(t.Context(), OutcomeAborted{}); err != nil {
+	if err := r2.Resolve(t.Context(), commitrequest.OutcomeAborted{}); err != nil {
 		t.Fatal(err)
 	}
 	if got := meta.leases[10]; got != 1 {
@@ -783,7 +780,7 @@ func TestIndeterminateJobHoldsLeaseUntilReconcile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := r3.Resolve(t.Context(), OutcomeUnknownIndeterminate{EntryLSN: opt.Some(logentry.LSN(10))}); err != nil {
+	if err := r3.Resolve(t.Context(), commitrequest.OutcomeUnknownOf(logentry.NewTicket(1, 10))); err != nil {
 		t.Fatal(err)
 	}
 	viewFn = func(context.Context) (View, error) {
@@ -811,7 +808,7 @@ func TestIndeterminateJobHoldsLeaseUntilReconcile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := r4.Resolve(t.Context(), OutcomeUnknownIndeterminate{EntryLSN: opt.None[logentry.LSN]()}); err != nil {
+	if err := r4.Resolve(t.Context(), commitrequest.OutcomeUnknownOf(logentry.Ticket{})); err != nil {
 		t.Fatal(err)
 	}
 	viewFn = func(context.Context) (View, error) {
@@ -831,7 +828,7 @@ func TestIndeterminateJobHoldsLeaseUntilReconcile(t *testing.T) {
 		t.Fatal(err)
 	}
 	ep5, _ := r5.Epoch(20)
-	if err := r5.Resolve(t.Context(), OutcomeUnknownIndeterminate{EntryLSN: opt.Some(logentry.LSN(10))}); err != nil {
+	if err := r5.Resolve(t.Context(), commitrequest.OutcomeUnknownOf(logentry.NewTicket(1, 10))); err != nil {
 		t.Fatal(err)
 	}
 	tn := keyspace.ForTenant(1, "t1")
@@ -873,7 +870,7 @@ func TestFreshAndResetTrackerReconcileBeforeAdmittingRegistration(t *testing.T) 
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := r.Resolve(t.Context(), OutcomeAborted{}); err != nil {
+		if err := r.Resolve(t.Context(), commitrequest.OutcomeAborted{}); err != nil {
 			t.Fatal(err)
 		}
 		if got := meta.leases[10]; got != 7 {
@@ -901,7 +898,7 @@ func TestFreshAndResetTrackerReconcileBeforeAdmittingRegistration(t *testing.T) 
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := r.Resolve(t.Context(), OutcomeAborted{}); err != nil {
+		if err := r.Resolve(t.Context(), commitrequest.OutcomeAborted{}); err != nil {
 			t.Fatal(err)
 		}
 		if got := meta.leases[10]; got != 9 {
@@ -930,7 +927,7 @@ func TestReleaseJobAfterReconcileOfInflightClearsCommitted(t *testing.T) {
 	if err := tr.ReleaseJob(t.Context(), j, []ids.ObjectID{10}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.Resolve(t.Context(), OutcomeCommitted{}); err != nil {
+	if err := r.Resolve(t.Context(), commitrequest.OutcomeCommitted{}); err != nil {
 		t.Fatal(err)
 	}
 	if ep, ok := meta.leases[10]; ok {
@@ -957,13 +954,13 @@ func TestRegistrationBoundToTermAcrossReset(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := r2.Resolve(t.Context(), OutcomeCommitted{}); err != nil {
+		if err := r2.Resolve(t.Context(), commitrequest.OutcomeCommitted{}); err != nil {
 			t.Fatal(err)
 		}
-		if err := r1.Resolve(t.Context(), OutcomeCommitted{}); !errors.Is(err, ErrTrackerReset) {
+		if err := r1.Resolve(t.Context(), commitrequest.OutcomeCommitted{}); !errors.Is(err, ErrTrackerReset) {
 			t.Fatalf("r1.Resolve after Reset = %v, want ErrTrackerReset", err)
 		}
-		if err := r1.Resolve(t.Context(), OutcomeCommitted{}); err != nil {
+		if err := r1.Resolve(t.Context(), commitrequest.OutcomeCommitted{}); err != nil {
 			t.Fatalf("second r1.Resolve = %v, want nil", err)
 		}
 		if meta.leases[10] != 0 {
@@ -1017,7 +1014,7 @@ func TestReleaseDuringInitialReconcileExcludesKilledJob(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := r.Resolve(t.Context(), OutcomeAborted{}); err != nil {
+		if err := r.Resolve(t.Context(), commitrequest.OutcomeAborted{}); err != nil {
 			t.Fatal(err)
 		}
 		if ep, ok := meta.leases[10]; ok {
@@ -1085,14 +1082,14 @@ func TestReleaseDuringInitialReconcileExcludesKilledJob(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := r1.Resolve(t.Context(), OutcomeCommitted{}); err != nil {
+		if err := r1.Resolve(t.Context(), commitrequest.OutcomeCommitted{}); err != nil {
 			t.Fatal(err)
 		}
 		r2, err := tr.BeginRegistration(t.Context(), j2, []ids.ObjectID{10})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := r2.Resolve(t.Context(), OutcomeCommitted{}); err != nil {
+		if err := r2.Resolve(t.Context(), commitrequest.OutcomeCommitted{}); err != nil {
 			t.Fatal(err)
 		}
 		viewFn = func(context.Context) (View, error) {
@@ -1147,12 +1144,13 @@ func openRegCount(tr *Tracker) int {
 func TestResolveDropsOpenRegistrationAndCancelsContext(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
-		outcome ResolveOutcome
+		outcome commitrequest.CommitOutcome
 	}{
-		{"committed", OutcomeCommitted{}},
-		{"aborted", OutcomeAborted{}},
-		{"unknown_absent", OutcomeUnknownAbsent{}},
-		{"unknown_indeterminate", OutcomeUnknownIndeterminate{EntryLSN: opt.Some(logentry.LSN(5))}},
+		{"committed", commitrequest.OutcomeCommitted{}},
+		{"aborted", commitrequest.OutcomeAborted{}},
+		{"unknown_with_lsn", commitrequest.OutcomeUnknownOf(logentry.NewTicket(1, 5))},
+		{"unknown_without_lsn", commitrequest.OutcomeUnknownOf(logentry.Ticket{})},
+		{"nil_routes_to_unknown", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tr := NewTracker("shard_1", false, newFakeMeta(), emptyView, nil)

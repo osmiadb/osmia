@@ -1206,10 +1206,7 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 
 	for _, mode := range []string{"cold", "warmed"} {
 		t.Run("single_failing_job_among_healthy_3_kinds/"+mode, func(t *testing.T) {
-			var firstScanVisits [2]uint64
-			idx := 0
-			workmeter.Check(t, "failing_job_calls_"+mode, sizes, workmeter.Flat{Slack: 1}, func(n int) uint64 {
-				var failCount uint64
+			runOnce := func(t *testing.T, n int, live bool) (failCount, visits uint64) {
 				synctest.Test(t, func(t *testing.T) {
 					v := clock.NewVirtual(clock.Real{})
 					f := newFakeHarness()
@@ -1283,19 +1280,12 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 					}
 					badHealthy := false
 					cfg.ExecuteDDLChunk = func(_ context.Context, _ ids.ShardID, task queryprocessor.PendingDDLTask, _ jobfmt.JobOwner, _ int, _ bool) (queryprocessor.ChunkOutcome, error) {
-						if task.JobID == badID {
-							mu.Lock()
-							if !badHealthy {
-								failTS = append(failTS, r.executor.Elapsed())
-								mu.Unlock()
-								return nil, dberr.New(reasons.ServerBusy, "busy")
-							}
-							healthyDone[task.JobID] = true
-							activeDDL = slices.DeleteFunc(activeDDL, func(t queryprocessor.PendingDDLTask) bool { return t.JobID == task.JobID })
-							mu.Unlock()
-							return queryprocessor.ChunkAdvanced{Done: true}, nil
-						}
 						mu.Lock()
+						if task.JobID == badID && !badHealthy {
+							failTS = append(failTS, r.executor.Elapsed())
+							mu.Unlock()
+							return nil, dberr.New(reasons.ServerBusy, "busy")
+						}
 						healthyDone[task.JobID] = true
 						activeDDL = slices.DeleteFunc(activeDDL, func(t queryprocessor.PendingDDLTask) bool { return t.JobID == task.JobID })
 						mu.Unlock()
@@ -1316,6 +1306,29 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 						return queryprocessor.DMLChunkAdvanced{Done: true}, nil
 					}
 
+					if !live {
+						// Measure one exact shardStep on a bound, non-started Runner so no
+						// executor goroutine runs concurrently in -background-free mode.
+						bind(r, cfg)
+						w := r.byID[sh]
+						if mode == "warmed" {
+							if _, err := r.shardStep(t.Context(), w); err != nil {
+								t.Fatal(err)
+							}
+							if _, err := v.Advance(50 * time.Millisecond); err != nil {
+								t.Fatal(err)
+							}
+							populateHealthy()
+						}
+						scanPhase = true
+						if _, err := r.shardStep(t.Context(), w); err != nil {
+							t.Fatal(err)
+						}
+						scanPhase = false
+						visits = scanVisits
+						return
+					}
+
 					r.Start(cfg)
 					if mode == "warmed" {
 						// Warm the failing job's backoff before introducing n healthy siblings.
@@ -1326,18 +1339,6 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 						f.mu.Unlock()
 						mu.Unlock()
 					}
-					// Measure one unfiltered full-list scan while all n+1 jobs are present.
-					w := r.byID[sh]
-					mu.Lock()
-					scanPhase = true
-					mu.Unlock()
-					if _, err := r.shardStep(t.Context(), w); err != nil {
-						t.Fatal(err)
-					}
-					mu.Lock()
-					scanPhase = false
-					firstScanVisits[idx] = scanVisits
-					mu.Unlock()
 
 					for range 10 {
 						r.WakeShard(sh, false)
@@ -1367,6 +1368,7 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 					r.WakeShard(sh, false)
 					r.executor.RunUntilQuiet()
 
+					w := r.byID[sh]
 					w.scope.mu.Lock()
 					leftover := countJobBackoffEntries(&w.scope.backoff)
 					w.scope.mu.Unlock()
@@ -1407,14 +1409,20 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 						t.Errorf("failing job never ran")
 					}
 				})
-				idx++
+				return failCount, visits
+			}
+
+			workmeter.Check(t, "failing_job_calls_"+mode, sizes, workmeter.Flat{Slack: 1}, func(n int) uint64 {
+				failCount, _ := runOnce(t, n, true)
 				return failCount
 			})
+			var firstScanVisits [2]uint64
+			idx := 0
 			workmeter.Check(t, "unfiltered_list_visits_"+mode, sizes, workmeter.Proportional{Factor: 10}, func(n int) uint64 {
-				if n == sizes.Small {
-					return firstScanVisits[0]
-				}
-				return firstScanVisits[1]
+				_, visits := runOnce(t, n, false)
+				firstScanVisits[idx] = visits
+				idx++
+				return visits
 			})
 			if firstScanVisits[1] <= firstScanVisits[0] {
 				t.Fatalf("expected proportional unfiltered list visits to grow with n: %v", firstScanVisits)

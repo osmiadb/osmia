@@ -48,17 +48,23 @@ type recorder struct {
 	// eventCountLen mirrors len(events) for lock-free reads inside clock hooks
 	// that may execute while mu is already held by the caller.
 	eventCountLen atomic.Int64
-	// currentLife and lifeStartMono tag each recorded event with its life and
+	// currentLife and lifeStart tag each recorded event with its life and
 	// elapsed harness monotonic time.
-	currentLife   atomic.Int64
-	lifeStartMono atomic.Pointer[clock.Mono]
-	eventTimings  []workload.EventTiming
+	currentLife  atomic.Int64
+	lifeStart    atomic.Pointer[lifeStart]
+	eventTimings []workload.EventTiming
 }
 
-func (r *recorder) startLife(life int, monoStart clock.Mono) {
+// lifeStart is the start of a life: a monotonic reading and the clock that
+// gave it, which is the only clock that the reading compares with.
+type lifeStart struct {
+	clk  clock.Clock
+	mono clock.Mono
+}
+
+func (r *recorder) startLife(life int, clk clock.Clock, monoStart clock.Mono) {
 	r.currentLife.Store(int64(life))
-	start := monoStart
-	r.lifeStartMono.Store(&start)
+	r.lifeStart.Store(&lifeStart{clk: clk, mono: monoStart})
 }
 
 func (r *recorder) eventCountAtomic() int {
@@ -66,11 +72,11 @@ func (r *recorder) eventCountAtomic() int {
 }
 
 func (r *recorder) lifeElapsedMono() time.Duration {
-	start := r.lifeStartMono.Load()
-	if start == nil {
+	s := r.lifeStart.Load()
+	if s == nil || s.clk == nil {
 		return 0
 	}
-	return max(0, clock.Monotonic().Sub(*start))
+	return max(0, s.clk.MonoNow().Sub(s.mono))
 }
 
 func (r *recorder) timings() []workload.EventTiming {

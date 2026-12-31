@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/workload"
 )
 
@@ -223,6 +224,23 @@ func TestStartLifeClockSpansItsWallReadings(t *testing.T) {
 	lc := l.lifeClocks[0]
 	if span := lc.WallEnd.Sub(lc.WallStart); lc.MonoElapsed < span {
 		t.Fatalf("monotonic time %s is shorter than the wall span %s", lc.MonoElapsed, span)
+	}
+}
+
+// TestRecorderLifeElapsedMono checks that the monotonic time of a recorded
+// event is measured on the clock that gave the start of its life, over a clock
+// whose readings are far from those of the operating system.
+func TestRecorderLifeElapsedMono(t *testing.T) {
+	clk := &haltingClock{}
+	r := &recorder{}
+	monoStart := clk.MonoNow()
+	r.startLife(0, clk, monoStart)
+	clk.elapsed += 3 * time.Second
+	if err := r.step(0, 0, history.Step{}); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := r.timings()[0].Mono, clk.MonoNow().Sub(monoStart); got != want {
+		t.Fatalf("monotonic time of the event = %s, want %s", got, want)
 	}
 }
 

@@ -656,7 +656,7 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 		return check.Stop{}, nil, 0, err
 	}
 	monoStart := l.startLifeClock(i, clk, uptimePresent, life.clockPattern)
-	l.rec.startLife(i, monoStart)
+	l.rec.startLife(i, clk, monoStart)
 	if hasPin {
 		l.recordWallClockMoved(i)
 		l.recordInitClockSet(i, pinTime)

@@ -51,6 +51,22 @@
 //     Code-only non-zero reasons.Error values are rejected on encode so error
 //     identity is never silently lost.
 //   - DecodeJobRecordSummary accepts 0x06, 0x28, and 0x2a JobRecord values.
+//   - PlaceholderCommitTime (ids.EpochMicros(math.MaxInt64)) marks commit
+//     timestamps awaiting FillCommitTime.
+//   - JobEvent, ReservationEffect, CommitTimeFill, and Command are sealed
+//     interfaces with unexported marker methods; nil or unknown variants are
+//     rejected.
+//   - StartDDL, StartDML, Next, and FillCommitTime validate input and written
+//     records with EncodeJobRecord so every WriteRecord: true output encodes
+//     and decodes cleanly.
+//   - Live StopSeq bumps saturate at math.MaxUint64; RestorePause and
+//     RestoreKill evaluate no-write and invalid-state outcomes before
+//     rejecting an increment from math.MaxUint64 with "stop_seq exhausted".
+//   - Active PauseDDL and ResumeDDL writes reject HeaderStopSeq < rec.StopSeq.
+//   - FailDDL, FailDML, and FailCrossTenantDML sanitize failure messages to
+//     valid UTF-8 of at most MaxFailureMessageBytes (defaulting empty messages
+//     to "job failed") and replace code-only non-zero reasons.Error values
+//     with the zero reasons.Error.
 //   - Error messages returned by this package never include statements, JWT
 //     subjects, tenant IDs, primary keys, parameter values, or failure
 //     messages.

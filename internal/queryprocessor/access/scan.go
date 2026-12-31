@@ -66,8 +66,8 @@ type Interval struct {
 // is on that column.
 //
 // Within, when it is not nil, holds intervals of the column in the order of
-// their values, and a value meets the conditions only in one of them. It
-// narrows only a column without a condition of equality.
+// their values, and a value meets the conditions only in one of them
+// (including when Equal is also set).
 //
 // Tuples, when it is not nil, holds the tuples of a condition of equality
 // on the column and the columns of the key after it, each tuple of
@@ -312,7 +312,7 @@ func compileRangePlan(lay keyLayout, cols []Column, acct, scratch *account.State
 			if err != nil || empty {
 				return compiledRange{}, empty, err
 			}
-			if values, err = meeting(lay, first, typ, c.Equal, within, acct, scratch); err != nil || len(values) == 0 {
+			if values, err = meeting(lay, first, typ, c.Equal, within, c.Within, acct, scratch); err != nil || len(values) == 0 {
 				return compiledRange{}, len(values) == 0, err
 			}
 		}
@@ -501,17 +501,8 @@ func tuplesMeeting(lay keyLayout, vs []types.Value, i int, tuples [][]types.Valu
 				return false, nil
 			}
 		}
-		if c.Within != nil {
-			inAny := false
-			for _, iv := range c.Within {
-				if types.Compare(v, iv.Lo) >= 0 && types.Compare(v, iv.Hi) <= 0 {
-					inAny = true
-					break
-				}
-			}
-			if !inAny {
-				return false, nil
-			}
+		if !valueInWithin(v, c.Within) {
+			return false, nil
 		}
 		return true, nil
 	}
@@ -654,16 +645,34 @@ func (ts Tenants) spans(t codec.Table, acct *account.Statement, reverse bool, fn
 	return nil
 }
 
+// valueInWithin reports whether v falls inside at least one interval of
+// within. A nil within imposes no interval constraint.
+func valueInWithin(v types.Value, within []Interval) bool {
+	if within == nil {
+		return true
+	}
+	if v.IsNull() {
+		return false
+	}
+	for _, iv := range within {
+		if types.Compare(v, iv.Lo) >= 0 && types.Compare(v, iv.Hi) <= 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // meeting returns the values of the column of the type typ after the values
 // vs of the columns before it in the keys of lay that meet the conditions
-// equal and are in the keys within, each once, in the order of the keys. A
-// value is one of the values of each element of equal. It charges peak
-// memory to scratch and passes each value through acct.
-func meeting(lay keyLayout, vs []types.Value, typ types.Type, equal [][]types.Value, within keyspace.Span, acct, scratch *account.Statement) ([]types.Value, error) {
+// equal, lie in colWithin (when non-nil), and are in the keys within, each
+// once, in the order of the keys. A value is one of the values of each
+// element of equal. It charges peak memory to scratch and passes each value
+// through acct.
+func meeting(lay keyLayout, vs []types.Value, typ types.Type, equal [][]types.Value, within keyspace.Span, colWithin []Interval, acct, scratch *account.Statement) ([]types.Value, error) {
 	// start returns the first key of the keys with the value v after vs,
 	// or false when no key has v.
 	start := func(v types.Value) ([]byte, bool, error) {
-		if !holds(lay, typ, v) {
+		if !holds(lay, typ, v) || !valueInWithin(v, colWithin) {
 			return nil, false, nil
 		}
 		s, err := lay.span(append(vs[:len(vs):len(vs)], v))
@@ -726,9 +735,9 @@ func meeting(lay keyLayout, vs []types.Value, typ types.Type, equal [][]types.Va
 }
 
 // one returns the value of c when c has one condition, of one value, and
-// no bound.
+// no bound or interval constraint.
 func (c Column) one() (types.Value, bool) {
-	if len(c.Equal) != 1 || len(c.Equal[0]) != 1 || len(c.Lower)+len(c.Upper) != 0 {
+	if len(c.Equal) != 1 || len(c.Equal[0]) != 1 || len(c.Lower)+len(c.Upper) != 0 || c.Within != nil {
 		return types.Value{}, false
 	}
 	return c.Equal[0][0], true

@@ -215,3 +215,106 @@ func TestR1AuditFixesEndToEnd(t *testing.T) {
 		t.Fatalf("F10 unique+order: ok=%t meta=%v, want keyType=UNIQUE", ok, m)
 	}
 }
+
+func TestR2AuditFixesEndToEnd(t *testing.T) {
+	p := newEnv(t, true).start(t, &fixedClock{t0})
+	batch(t, p,
+		step("CREATE TABLE k3 (a INT64, b INT64, c INT64, v INT64, PRIMARY KEY (a, b, c))"),
+		step("CREATE TABLE x3 (a INT64, b INT64, c INT64, v INT64, PRIMARY KEY (a, b, c), INDEX (a), INDEX (b), INDEX (c))"),
+		step("CREATE TABLE x4 (a INT64, b INT64, c INT64, d INT64, PRIMARY KEY (a, b, c, d), INDEX (a), INDEX (b), INDEX (c), INDEX (d))"),
+		step("CREATE TABLE sm (id INT64, k INT64, PRIMARY KEY (id))"),
+		step("CREATE TABLE bg (id INT64, k INT64, m INT64, PRIMARY KEY (id))"),
+	)
+	for s := 1; s <= 1100; s += 275 {
+		var r3, r4 []string
+		for i := s; i < s+275; i++ {
+			r3 = append(r3, fmt.Sprintf("(1, %d, %d, 0)", i, i))
+			r4 = append(r4, fmt.Sprintf("(1, %d, %d, %d)", i, i, i))
+		}
+		batch(t, p,
+			step("INSERT INTO k3 (a, b, c, v) VALUES "+strings.Join(r3, ", ")),
+			step("INSERT INTO x3 (a, b, c, v) VALUES "+strings.Join(r3, ", ")),
+			step("INSERT INTO x4 (a, b, c, d) VALUES "+strings.Join(r4, ", ")),
+		)
+	}
+	var b []string
+	for i := 1; i <= 40; i++ {
+		b = append(b, fmt.Sprintf("(%d, %d, 1)", i, i))
+	}
+	batch(t, p,
+		step("INSERT INTO sm (id, k) VALUES (1, 1)"),
+		step("INSERT INTO bg (id, k, m) VALUES "+strings.Join(b, ", ")),
+	)
+
+	pkWidths := func(entries []explainEntry, table string) [][]string {
+		var out [][]string
+		for _, e := range entries {
+			if e.objectName == table && e.keyType == "PRIMARY_KEY" {
+				out = append(out, e.rangeColumns)
+			}
+		}
+		return out
+	}
+
+	for _, tc := range []struct {
+		name       string
+		sql        string
+		table      string
+		wantWidths [][]string
+		wantRow    string
+	}{
+		{
+			name:       "range_tuple_ab_eq_b_semi_c",
+			sql:        "SELECT a, b, c FROM k3 WHERE (a, b) IN (SELECT id, k FROM sm) AND b = 1 AND c IN (SELECT id FROM bg WHERE m = 1)",
+			table:      "public.k3",
+			wantWidths: [][]string{nil, {"a", "b"}, {"a", "b", "c"}},
+			wantRow:    "1,1,1",
+		},
+		{
+			name:       "range_tuple_ab_eq_b_semi_c_ordered",
+			sql:        "SELECT a, b, c FROM k3 WHERE (a, b) IN (SELECT id, k FROM sm) AND b = 1 AND c IN (SELECT id FROM bg WHERE m = 1) ORDER BY a, b, c",
+			table:      "public.k3",
+			wantWidths: [][]string{nil, {"a", "b"}, {"a", "b", "c"}},
+			wantRow:    "1,1,1",
+		},
+		{
+			name:       "order_semi_a_semi_b_semitup_abc",
+			sql:        "SELECT a, b, c FROM x3 WHERE a IN (SELECT id FROM sm) AND b IN (SELECT id FROM sm) AND (a, b, c) IN (SELECT m, id, k FROM bg) ORDER BY a, b, c",
+			table:      "public.x3",
+			wantWidths: [][]string{nil, {"a"}, {"a", "b"}, {"a", "b", "c"}},
+			wantRow:    "1,1,1",
+		},
+		{
+			name:       "order_multi_or_semi_widths",
+			sql:        "SELECT a, b, c, d FROM x4 WHERE (a = 1 OR a = 2) AND ((c = 1 AND d = 1) OR (c = 2 AND d = 2)) AND a IN (SELECT id FROM bg WHERE m = 1) AND b IN (SELECT id FROM sm) AND c IN (SELECT id FROM bg WHERE m = 1) ORDER BY a, b, c, d",
+			table:      "public.x4",
+			wantWidths: [][]string{{"a"}, {"a", "b"}, {"a", "b", "c"}, {"a", "b", "c", "d"}},
+			wantRow:    "1,1,1,1",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sk rdSink
+			if err := p.Query(t.Context(), tenant.Key{}, tc.sql, nil, &sk); err != nil {
+				t.Fatalf("Query(%s): %v", tc.sql, err)
+			}
+			var gotRow []string
+			if len(sk.rows) == 1 {
+				for _, v := range sk.rows[0] {
+					gotRow = append(gotRow, fmt.Sprint(v.AsInt64()))
+				}
+			}
+			if len(sk.rows) != 1 || strings.Join(gotRow, ",") != tc.wantRow {
+				t.Fatalf("Query(%s) rows = %v (got %s), want [[%s]]", tc.sql, sk.rows, strings.Join(gotRow, ","), tc.wantRow)
+			}
+			got := pkWidths(readExplainEntries(t, p, tenant.Key{}, tc.sql, 0), tc.table)
+			if len(got) != len(tc.wantWidths) {
+				t.Fatalf("EXPLAIN(%s) widths = %v, want %v", tc.sql, got, tc.wantWidths)
+			}
+			for i := range got {
+				if !slices.Equal(got[i], tc.wantWidths[i]) {
+					t.Fatalf("EXPLAIN(%s) widths = %v, want %v", tc.sql, got, tc.wantWidths)
+				}
+			}
+		})
+	}
+}

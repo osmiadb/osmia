@@ -289,7 +289,7 @@ func TakeKeys(t codec.Table, acct *account.Statement, key catalog.Key, where Bit
 	}
 	scratch := acct.Scope()
 	defer scratch.Release()
-	sOpt, rem, err := takeKeys(t, acct, scratch, key, space, where)
+	sOpt, rem, _, err := takeKeysTagged(t, acct, scratch, key, space, taggedPred{pred: where, tag: 0})
 	if err != nil {
 		return opt.None[scanplan.KeySet](), where, err
 	}
@@ -313,41 +313,57 @@ func TakeUnionKeys(t codec.Table, acct *account.Statement, key catalog.Key, ps [
 	}
 	scratch := acct.Scope()
 	defer scratch.Release()
-	sk, ok, ex, err := takeUnionKeys(t, acct, scratch, key, space, ps)
+	sk, ok, maxRemTag, err := takeUnionKeysTagged(t, acct, scratch, key, space, tagAll(ps, 0))
 	if err != nil || !ok {
 		return opt.None[scanplan.KeySet](), false, err
 	}
-	return opt.Some(sk.ks), ex, nil
+	return opt.Some(sk.ks), maxRemTag < 0, nil
 }
 
-func takeUnionKeys(t codec.Table, acct, scratch *account.Statement, key catalog.Key, space keyspace.Span, ps []BitmapPredicate) (sizedKeySet, bool, bool, error) {
+type taggedPred struct {
+	pred BitmapPredicate
+	tag  int
+}
+
+func tagAll(ps []BitmapPredicate, tag int) []taggedPred {
+	out := make([]taggedPred, len(ps))
+	for i, p := range ps {
+		out[i] = taggedPred{pred: p, tag: tag}
+	}
+	return out
+}
+
+// takeUnionKeysTagged extracts the canonical union KeySet across all tagged
+// arms ps, returning maxRemTag = -1 when every arm is consumed without a
+// residual predicate, or the maximum tag among residuals across arms.
+func takeUnionKeysTagged(t codec.Table, acct, scratch *account.Statement, key catalog.Key, space keyspace.Span, ps []taggedPred) (sizedKeySet, bool, int, error) {
 	if len(ps) == 0 {
-		return sizedKeySet{}, false, false, nil
+		return sizedKeySet{}, false, -1, nil
 	}
 	sets := make([]sizedKeySet, 0, len(ps))
-	allExact := true
+	maxRemTag := -1
 	for _, arm := range ps {
-		if arm == nil || isAllRows(arm) {
-			return sizedKeySet{}, false, false, nil
+		if arm.pred == nil || isAllRows(arm.pred) {
+			return sizedKeySet{}, false, -1, nil
 		}
-		armOpt, rem, err := takeKeys(t, acct, scratch, key, space, arm)
+		armOpt, rem, remTag, err := takeKeysTagged(t, acct, scratch, key, space, arm)
 		if err != nil {
-			return sizedKeySet{}, false, false, err
+			return sizedKeySet{}, false, -1, err
 		}
 		sk, ok := armOpt.Get()
 		if !ok {
-			return sizedKeySet{}, false, false, nil
+			return sizedKeySet{}, false, -1, nil
 		}
 		if rem != nil {
-			allExact = false
+			maxRemTag = max(maxRemTag, remTag)
 		}
 		sets = append(sets, sk)
 	}
 	merged, err := unionBalanced(space, sets, scratch)
 	if err != nil {
-		return sizedKeySet{}, false, false, err
+		return sizedKeySet{}, false, -1, err
 	}
-	return merged, true, allExact, nil
+	return merged, true, maxRemTag, nil
 }
 
 func keyColumnPositions(def *catalog.Table, k catalog.Key) []catalog.ColPos {
@@ -386,30 +402,35 @@ func keyColumnPositions(def *catalog.Table, k catalog.Key) []catalog.ColPos {
 	return out
 }
 
-func takeKeys(t codec.Table, acct, scratch *account.Statement, key catalog.Key, space keyspace.Span, where BitmapPredicate) (opt.Val[sizedKeySet], BitmapPredicate, error) {
+func takeKeysTagged(t codec.Table, acct, scratch *account.Statement, key catalog.Key, space keyspace.Span, tp taggedPred) (opt.Val[sizedKeySet], BitmapPredicate, int, error) {
+	where := tp.pred
 	if where == nil {
-		return opt.None[sizedKeySet](), nil, nil
+		return opt.None[sizedKeySet](), nil, -1, nil
 	}
 	if key.Kind() != catalog.IndexKeyKind {
 		if and, ok := where.(AndPred); ok {
-			return takeKeyConjunction(t, acct, scratch, key, space, and.Children)
+			return takeKeyConjunctionTagged(t, acct, scratch, key, space, tp.tag, tagAll(and.Children, tp.tag))
 		}
 		if or, ok := where.(OrPred); ok {
 			if slices.ContainsFunc(or.Children, isAllRows) {
-				return opt.None[sizedKeySet](), nil, nil
+				return opt.None[sizedKeySet](), nil, -1, nil
 			}
-			merged, ok, exact, err := takeUnionKeys(t, acct, scratch, key, space, or.Children)
+			merged, ok, maxRemTag, err := takeUnionKeysTagged(t, acct, scratch, key, space, tagAll(or.Children, tp.tag))
 			if err != nil || !ok {
-				return opt.None[sizedKeySet](), where, err
+				return opt.None[sizedKeySet](), where, tp.tag, err
 			}
-			if exact {
-				return opt.Some(merged), nil, nil
+			if maxRemTag < 0 {
+				return opt.Some(merged), nil, -1, nil
 			}
-			return opt.Some(merged), where, nil
+			return opt.Some(merged), where, tp.tag, nil
 		}
-		return takeKeyConjunction(t, acct, scratch, key, space, []BitmapPredicate{where})
+		return takeKeyConjunctionTagged(t, acct, scratch, key, space, tp.tag, []taggedPred{tp})
 	}
-	return takeIndexKeys(t, acct, scratch, key, space, where)
+	ks, rem, err := takeIndexKeys(t, acct, scratch, key, space, where)
+	if rem != nil {
+		return ks, rem, tp.tag, err
+	}
+	return ks, nil, -1, err
 }
 
 func normalizeWithin(ivs []Interval) []Interval {
@@ -487,7 +508,7 @@ func mergeColConds(dst *Column, src Column) (empty bool) {
 	return false
 }
 
-func takeKeyConjunction(t codec.Table, acct, scratch *account.Statement, key catalog.Key, space keyspace.Span, conjuncts []BitmapPredicate) (opt.Val[sizedKeySet], BitmapPredicate, error) {
+func takeKeyConjunctionTagged(t codec.Table, acct, scratch *account.Statement, key catalog.Key, space keyspace.Span, depth int, conjuncts []taggedPred) (opt.Val[sizedKeySet], BitmapPredicate, int, error) {
 	positions := keyColumnPositions(t.Def, key)
 	posToIdx := make(map[catalog.ColPos]int, len(positions))
 	for i, p := range positions {
@@ -495,6 +516,7 @@ func takeKeyConjunction(t codec.Table, acct, scratch *account.Statement, key cat
 	}
 	type trackedLeaf struct {
 		pred       BitmapPredicate
+		tag        int
 		cols       []int
 		allCovered bool
 	}
@@ -507,7 +529,7 @@ func takeKeyConjunction(t codec.Table, acct, scratch *account.Statement, key cat
 	var (
 		hasKS       bool
 		acc         sizedKeySet
-		rem         []BitmapPredicate
+		rem         []taggedPred
 		deferredOrs []OrPred
 	)
 	intersectSet := func(sk sizedKeySet) error {
@@ -525,22 +547,22 @@ func takeKeyConjunction(t codec.Table, acct, scratch *account.Statement, key cat
 		acc = sizedKeySet{ks: next, bytes: estimateKeySetBytes(next)}
 		return nil
 	}
-	addCol := func(idx int, leaf BitmapPredicate, col Column, empty bool) {
+	addCol := func(idx int, leaf taggedPred, col Column, empty bool) {
 		colHas[idx] = true
-		leaves = append(leaves, trackedLeaf{pred: leaf, cols: []int{idx}, allCovered: true})
+		leaves = append(leaves, trackedLeaf{pred: leaf.pred, tag: leaf.tag, cols: []int{idx}, allCovered: true})
 		if empty || mergeColConds(&colConds[idx], col) {
 			colEmpty = true
 		}
 	}
-	var flat []BitmapPredicate
-	var flattenAnd func(ps []BitmapPredicate)
-	flattenAnd = func(ps []BitmapPredicate) {
+	var flat []taggedPred
+	var flattenAnd func(ps []taggedPred)
+	flattenAnd = func(ps []taggedPred) {
 		for _, p := range ps {
-			if p == nil {
+			if p.pred == nil {
 				continue
 			}
-			if a, ok := p.(AndPred); ok {
-				flattenAnd(a.Children)
+			if a, ok := p.pred.(AndPred); ok {
+				flattenAnd(tagAll(a.Children, p.tag))
 				continue
 			}
 			flat = append(flat, p)
@@ -548,7 +570,14 @@ func takeKeyConjunction(t codec.Table, acct, scratch *account.Statement, key cat
 	}
 	flattenAnd(conjuncts)
 	conjuncts = flat
-	handleKeyMatch := func(m KeyMatch, sameKey bool, srcKey catalog.Key, leaf BitmapPredicate) error {
+	rawConjuncts := func() BitmapPredicate {
+		out := make([]BitmapPredicate, len(conjuncts))
+		for i, c := range conjuncts {
+			out[i] = c.pred
+		}
+		return combineAnd(out)
+	}
+	handleKeyMatch := func(m KeyMatch, sameKey bool, srcKey catalog.Key, leaf taggedPred) error {
 		return MatchKeyMatch(m, KeyMatchCases[error]{
 			Range: func(mr KeyMatchRange) error {
 				if sameKey {
@@ -569,7 +598,7 @@ func takeKeyConjunction(t codec.Table, acct, scratch *account.Statement, key cat
 					}
 					if canMerge {
 						leafIdx := len(leaves)
-						leaves = append(leaves, trackedLeaf{pred: leaf, allCovered: true})
+						leaves = append(leaves, trackedLeaf{pred: leaf.pred, tag: leaf.tag, allCovered: true})
 						for i, rc := range mr.Range.Columns {
 							if len(rc.Tuples) > 0 {
 								w := len(rc.Tuples[0])
@@ -597,7 +626,7 @@ func takeKeyConjunction(t codec.Table, acct, scratch *account.Statement, key cat
 				srcPos := keyColumnPositions(t.Def, srcKey)
 				allCovered := len(mr.Range.Columns) > 0
 				leafIdx := len(leaves)
-				leaves = append(leaves, trackedLeaf{pred: leaf})
+				leaves = append(leaves, trackedLeaf{pred: leaf.pred, tag: leaf.tag})
 				for i, rc := range mr.Range.Columns {
 					if rc.Tuples != nil {
 						allCovered = false
@@ -637,7 +666,7 @@ func takeKeyConjunction(t codec.Table, acct, scratch *account.Statement, key cat
 			},
 		})
 	}
-	addIndexLeaf := func(idxID ids.IndexID, leaf BitmapPredicate, build func(codec.BitmapIndexSpec) (Column, bool)) error {
+	addIndexLeaf := func(idxID ids.IndexID, leaf taggedPred, build func(codec.BitmapIndexSpec) (Column, bool)) error {
 		spec, err := codec.BitmapIndexByID(t.Def, idxID)
 		if err != nil {
 			return err
@@ -657,20 +686,20 @@ func takeKeyConjunction(t codec.Table, acct, scratch *account.Statement, key cat
 	}
 
 	for _, ch := range conjuncts {
-		if ch == nil {
+		if ch.pred == nil {
 			continue
 		}
-		err := MatchBitmapPredicate(ch, BitmapPredicateCases[error]{
+		err := MatchBitmapPredicate(ch.pred, BitmapPredicateCases[error]{
 			AllRows: func(AllRowsPred) error {
 				return nil
 			},
 			And: func(p AndPred) error {
-				subOpt, subRem, serr := takeKeyConjunction(t, acct, scratch, key, space, p.Children)
+				subOpt, subRem, subTag, serr := takeKeyConjunctionTagged(t, acct, scratch, key, space, ch.tag, tagAll(p.Children, ch.tag))
 				if serr != nil {
 					return serr
 				}
 				if subRem != nil {
-					rem = append(rem, subRem)
+					rem = append(rem, taggedPred{pred: subRem, tag: subTag})
 				}
 				if sk, ok := subOpt.Get(); ok {
 					return intersectSet(sk)
@@ -743,12 +772,12 @@ func takeKeyConjunction(t codec.Table, acct, scratch *account.Statement, key cat
 			Link:      func(LinkPred) error { rem = append(rem, ch); return nil },
 		})
 		if err != nil {
-			return opt.None[sizedKeySet](), combineAnd(conjuncts), err
+			return opt.None[sizedKeySet](), rawConjuncts(), depth, err
 		}
 	}
 
 	if colEmpty {
-		return opt.Some(sizedKeySet{ks: scanplan.EmptyKeySet(space)}), nil, nil
+		return opt.Some(sizedKeySet{ks: scanplan.EmptyKeySet(space)}), nil, -1, nil
 	}
 
 	prefixLen := 0
@@ -775,10 +804,10 @@ func takeKeyConjunction(t codec.Table, acct, scratch *account.Statement, key cat
 		rng := Range{Key: key, Columns: colConds[:prefixLen]}
 		ks, err := rng.KeySet(t, acct)
 		if err != nil {
-			return opt.None[sizedKeySet](), combineAnd(conjuncts), err
+			return opt.None[sizedKeySet](), rawConjuncts(), depth, err
 		}
 		if err := intersectSet(sizedKeySet{ks: ks, bytes: estimateKeySetBytes(ks)}); err != nil {
-			return opt.None[sizedKeySet](), combineAnd(conjuncts), err
+			return opt.None[sizedKeySet](), rawConjuncts(), depth, err
 		}
 	}
 	consumed := make([]bool, len(leaves))
@@ -811,72 +840,104 @@ func takeKeyConjunction(t codec.Table, acct, scratch *account.Statement, key cat
 		canExtend := len(leaves) > 0 && (hasLater || allEqualPrefix)
 		var (
 			outerLeafIdx []int
-			outerLeaves  []BitmapPredicate
+			outerLeaves  []taggedPred
 		)
 		if canExtend {
 			for li, lf := range leaves {
 				if len(lf.cols) > 0 {
 					outerLeafIdx = append(outerLeafIdx, li)
-					outerLeaves = append(outerLeaves, lf.pred)
+					outerLeaves = append(outerLeaves, taggedPred{pred: lf.pred, tag: lf.tag})
 				}
 			}
 		}
+		armTag := depth + 1
 		for _, or := range deferredOrs {
-			arms := or.Children
+			var (
+				merged    sizedKeySet
+				ok        bool
+				maxRemTag int
+				uerr      error
+			)
 			if len(outerLeaves) > 0 {
-				arms = make([]BitmapPredicate, len(or.Children))
-				for i, arm := range or.Children {
-					children := make([]BitmapPredicate, 0, len(outerLeaves)+1)
-					children = append(children, outerLeaves...)
-					children = append(children, arm)
-					arms[i] = AndPred{Children: children}
-				}
+				merged, ok, maxRemTag, uerr = takeUnionConjunctions(t, acct, scratch, key, space, armTag, outerLeaves, or.Children)
+			} else {
+				merged, ok, maxRemTag, uerr = takeUnionKeysTagged(t, acct, scratch, key, space, tagAll(or.Children, armTag))
 			}
-			merged, ok, exact, uerr := takeUnionKeys(t, acct, scratch, key, space, arms)
 			if uerr != nil {
-				return opt.None[sizedKeySet](), combineAnd(conjuncts), uerr
+				return opt.None[sizedKeySet](), rawConjuncts(), depth, uerr
 			}
 			if !ok {
-				rem = append(rem, or)
+				rem = append(rem, taggedPred{pred: or, tag: depth})
 				continue
 			}
-			if !exact {
-				orConsumed := false
-				if len(outerLeaves) > 0 {
-					_, baseOK, baseExact, berr := takeUnionKeys(t, acct, scratch, key, space, or.Children)
-					if berr != nil {
-						return opt.None[sizedKeySet](), combineAnd(conjuncts), berr
-					}
-					orConsumed = baseOK && baseExact
-				}
-				if !orConsumed {
-					rem = append(rem, or)
-				}
-			} else {
+			if maxRemTag < 0 {
 				for _, li := range outerLeafIdx {
 					if leaves[li].allCovered {
 						consumed[li] = true
 					}
 				}
+			} else if maxRemTag > depth {
+				// At least one arm kept a residual from the OR itself rather than
+				// solely from outer leaves, so the OR cannot be dropped.
+				rem = append(rem, taggedPred{pred: or, tag: depth})
 			}
 			if err := intersectSet(merged); err != nil {
-				return opt.None[sizedKeySet](), combineAnd(conjuncts), err
+				return opt.None[sizedKeySet](), rawConjuncts(), depth, err
 			}
 		}
 	}
 	if hasKS && acc.ks.IsEmpty() {
-		return opt.Some(acc), nil, nil
+		return opt.Some(acc), nil, -1, nil
 	}
 	for li, lf := range leaves {
 		if !consumed[li] {
-			rem = append(rem, lf.pred)
+			rem = append(rem, taggedPred{pred: lf.pred, tag: lf.tag})
 		}
 	}
 	var outKeys opt.Val[sizedKeySet]
 	if hasKS {
 		outKeys = opt.Some(acc)
 	}
-	return outKeys, combineAnd(rem), nil
+	maxRemTag := -1
+	outRem := make([]BitmapPredicate, len(rem))
+	for i, r := range rem {
+		outRem[i] = r.pred
+		maxRemTag = max(maxRemTag, r.tag)
+	}
+	return outKeys, combineAnd(outRem), maxRemTag, nil
+}
+
+func takeUnionConjunctions(t codec.Table, acct, scratch *account.Statement, key catalog.Key, space keyspace.Span, armTag int, outerLeaves []taggedPred, arms []BitmapPredicate) (sizedKeySet, bool, int, error) {
+	if len(arms) == 0 {
+		return sizedKeySet{}, false, -1, nil
+	}
+	sets := make([]sizedKeySet, 0, len(arms))
+	maxRemTag := -1
+	for _, arm := range arms {
+		if arm == nil || isAllRows(arm) {
+			return sizedKeySet{}, false, -1, nil
+		}
+		children := make([]taggedPred, 0, len(outerLeaves)+1)
+		children = append(children, outerLeaves...)
+		children = append(children, taggedPred{pred: arm, tag: armTag})
+		armOpt, rem, remTag, err := takeKeyConjunctionTagged(t, acct, scratch, key, space, armTag, children)
+		if err != nil {
+			return sizedKeySet{}, false, -1, err
+		}
+		sk, ok := armOpt.Get()
+		if !ok {
+			return sizedKeySet{}, false, -1, nil
+		}
+		if rem != nil {
+			maxRemTag = max(maxRemTag, remTag)
+		}
+		sets = append(sets, sk)
+	}
+	merged, err := unionBalanced(space, sets, scratch)
+	if err != nil {
+		return sizedKeySet{}, false, -1, err
+	}
+	return merged, true, maxRemTag, nil
 }
 
 func combineAnd(ps []BitmapPredicate) BitmapPredicate {
@@ -1062,12 +1123,12 @@ func takeIndexKeys(t codec.Table, acct, scratch *account.Statement, key catalog.
 				outKeys, outRest = opt.None[sizedKeySet](), nil
 				return nil
 			}
-			merged, ok, exact, uerr := takeUnionKeys(t, acct, scratch, key, space, p.Children)
+			merged, ok, maxRemTag, uerr := takeUnionKeysTagged(t, acct, scratch, key, space, tagAll(p.Children, 0))
 			if uerr != nil || !ok {
 				return uerr
 			}
 			outKeys = opt.Some(merged)
-			if exact {
+			if maxRemTag < 0 {
 				outRest = nil
 			}
 			return nil
@@ -1242,7 +1303,7 @@ func indexColKeySet(t codec.Table, kt keyspace.Tenant, spec codec.BitmapIndexSpe
 	if err != nil || empty {
 		return sizedKeySet{}, empty, err
 	}
-	vals, err := meeting(lay, nil, spec.ColType, c.Equal, within, acct, scratch)
+	vals, err := meeting(lay, nil, spec.ColType, c.Equal, within, c.Within, acct, scratch)
 	if err != nil || len(vals) == 0 {
 		return sizedKeySet{}, len(vals) == 0, err
 	}

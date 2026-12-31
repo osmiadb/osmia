@@ -2,8 +2,10 @@ package access
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"slices"
 	"testing"
 
@@ -829,5 +831,496 @@ func TestTakeKeysUniquePredWithinAndCompositeOr(t *testing.T) {
 		t.Fatalf("TakeKeys(INDEX:a, TupleIn) = (hasKS=%t, rest=%#v, err=%v), want Some non-nil rest", ks6.IsSome(), rest6, err)
 	} else if ksVal, ok := ks6.Get(); !ok || ksVal.Len() != 2 {
 		t.Fatalf("TakeKeys(INDEX:a, TupleIn) = (ok=%t, len=%d), want Some len=2", ok, ksVal.Len())
+	}
+}
+
+func TestTakeKeysNestedOrLinearWork(t *testing.T) {
+	def := catalog.NewTable(720)
+	i64 := types.Of(types.Int64)
+	for _, name := range []string{"a", "b", "x"} {
+		if _, err := def.AddColumn(name, i64); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := def.SetPrimaryKey("_pkey", []catalog.ColumnID{1, 2}); err != nil {
+		t.Fatal(err)
+	}
+	ai, err := def.AddIndex(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	xi, err := def.AddIndex(3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl := codec.Prepare(catalog.TableRef{Def: def, Name: "public.nested_or"})
+	eqA := EqPred{IndexID: ai, Value: types.Int64Value(1)}
+	eqX := EqPred{IndexID: xi, Value: types.Int64Value(1)}
+
+	runDepth := func(depth int, maxChecks int) (uint64, error) {
+		var p BitmapPredicate = AndPred{Children: []BitmapPredicate{eqA, eqX}}
+		for range depth {
+			p = AndPred{Children: []BitmapPredicate{eqA, eqX, OrPred{Children: []BitmapPredicate{p, eqA}}}}
+		}
+		checks := 0
+		acct := account.NewRequest(context.Background(), tenant.Key{}, account.User).Transaction(func() error {
+			checks++
+			if checks > maxChecks {
+				return errors.New("nested OR exceeded work bound")
+			}
+			return nil
+		}).Statement()
+		ks, rest, err := TakeKeys(tbl, acct, catalog.PKKey(), p)
+		if err != nil {
+			return uint64(acct.Transaction().WorkUnits()), err
+		}
+		if !ks.IsSome() || rest == nil {
+			return uint64(acct.Transaction().WorkUnits()), fmt.Errorf("depth=%d: got (some=%t, rest=%#v), want (true, non-nil)", depth, ks.IsSome(), rest)
+		}
+		return uint64(acct.Transaction().WorkUnits()), nil
+	}
+
+	w10, err := runDepth(10, 8)
+	if err != nil {
+		t.Fatalf("depth=10 failed: %v (work=%d)", err, w10)
+	}
+	w40, err := runDepth(40, 8)
+	if err != nil {
+		t.Fatalf("depth=40 failed: %v (work=%d)", err, w40)
+	}
+	// Quadratic growth across 4x depth is at most ~16x; exponential 2^30 would exceed 1e9.
+	if w40 > w10*32 {
+		t.Fatalf("nested OR work grew too fast: depth=10 work=%d, depth=40 work=%d", w10, w40)
+	}
+}
+
+func TestTakeKeysEqualAndWithin(t *testing.T) {
+	def := catalog.NewTable(721)
+	i64 := types.Of(types.Int64)
+	for _, name := range []string{"a", "b"} {
+		if _, err := def.AddColumn(name, i64); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := def.SetPrimaryKey("_pkey", []catalog.ColumnID{1, 2}); err != nil {
+		t.Fatal(err)
+	}
+	uqA, err := def.AddUnique("uq_a", []catalog.ColumnID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aIdx, err := def.AddIndex(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl := codec.Prepare(catalog.TableRef{Def: def, Name: "public.eq_within"})
+	acct := statement(t)
+	iv := types.Int64Value
+
+	// PK: Equal IN (2, 3) AND Within [0, 1] -> Some(empty), rest == nil.
+	emptyPK := AndPred{Children: []BitmapPredicate{
+		PKPred{Match: KeyMatchRange{Range: Range{Key: catalog.PKKey(), Columns: []Column{{Equal: [][]types.Value{{iv(2), iv(3)}}}}}}},
+		PKPred{Match: KeyMatchRange{Range: Range{Key: catalog.PKKey(), Columns: []Column{{Within: []Interval{{Lo: iv(0), Hi: iv(1)}}}}}}},
+	}}
+	if ks, rest, err := TakeKeys(tbl, acct, catalog.PKKey(), emptyPK); err != nil || rest != nil {
+		t.Fatalf("PK IN(2,3) AND Within[0,1] = (hasKS=%t, rest=%#v, err=%v), want (empty, nil, nil)", ks.IsSome(), rest, err)
+	} else if ksVal, ok := ks.Get(); !ok || !ksVal.IsEmpty() {
+		t.Fatalf("PK IN(2,3) AND Within[0,1] = (ok=%t, empty=%t), want Some(empty)", ok, ok && ksVal.IsEmpty())
+	}
+
+	// PK: single Equal = 1 AND Within [5, 6] -> Some(empty), rest == nil.
+	singleEmptyPK := PKPred{Match: KeyMatchRange{Range: Range{Key: catalog.PKKey(), Columns: []Column{
+		{Equal: [][]types.Value{{iv(1)}}, Within: []Interval{{Lo: iv(5), Hi: iv(6)}}},
+	}}}}
+	if ks, rest, err := TakeKeys(tbl, acct, catalog.PKKey(), singleEmptyPK); err != nil || rest != nil {
+		t.Fatalf("PK a=1 AND Within[5,6] = (hasKS=%t, rest=%#v, err=%v), want (empty, nil, nil)", ks.IsSome(), rest, err)
+	} else if ksVal, ok := ks.Get(); !ok || !ksVal.IsEmpty() {
+		t.Fatalf("PK a=1 AND Within[5,6] = (ok=%t, empty=%t), want Some(empty)", ok, ok && ksVal.IsEmpty())
+	}
+
+	// PK: Equal IN (1, 2, 4) AND Within [2, 3] -> keeps only {2}, rest == nil.
+	keepPK := AndPred{Children: []BitmapPredicate{
+		PKPred{Match: KeyMatchRange{Range: Range{Key: catalog.PKKey(), Columns: []Column{{Equal: [][]types.Value{{iv(1), iv(2), iv(4)}}}}}}},
+		PKPred{Match: KeyMatchRange{Range: Range{Key: catalog.PKKey(), Columns: []Column{{Within: []Interval{{Lo: iv(2), Hi: iv(3)}}}}}}},
+	}}
+	if ks, rest, err := TakeKeys(tbl, acct, catalog.PKKey(), keepPK); err != nil || rest != nil {
+		t.Fatalf("PK IN(1,2,4) AND Within[2,3] = (hasKS=%t, rest=%#v, err=%v), want (len 1, nil, nil)", ks.IsSome(), rest, err)
+	} else if ksVal, ok := ks.Get(); !ok || ksVal.Len() != 1 {
+		t.Fatalf("PK IN(1,2,4) AND Within[2,3] = (ok=%t, len=%d), want Some(len=1)", ok, ksVal.Len())
+	} else {
+		k1, _ := codec.BuildRowKey(def, keyspace.NoTenant(), []types.Value{iv(1), iv(0)})
+		k2, _ := codec.BuildRowKey(def, keyspace.NoTenant(), []types.Value{iv(2), iv(0)})
+		k4, _ := codec.BuildRowKey(def, keyspace.NoTenant(), []types.Value{iv(4), iv(0)})
+		hit := func(k []byte) bool {
+			found := false
+			_ = ksVal.Each(false, func(sp keyspace.Span) error {
+				if bytes.Compare(k, sp.Start) >= 0 && bytes.Compare(k, sp.End) < 0 {
+					found = true
+				}
+				return nil
+			})
+			return found
+		}
+		if hit(k1) || !hit(k2) || hit(k4) {
+			t.Fatalf("PK IN(1,2,4) AND Within[2,3] membership = (1:%t 2:%t 4:%t), want (false true false)", hit(k1), hit(k2), hit(k4))
+		}
+	}
+
+	// Secondary index via PKPred: Equal IN (2, 3) AND Within [0, 1] -> Some(empty), rest == nil.
+	emptyIdx := PKPred{Match: KeyMatchRange{Range: Range{Key: catalog.PKKey(), Columns: []Column{
+		{Equal: [][]types.Value{{iv(2), iv(3)}}, Within: []Interval{{Lo: iv(0), Hi: iv(1)}}},
+	}}}}
+	if ks, rest, err := TakeKeys(tbl, acct, catalog.IndexKey(aIdx), emptyIdx); err != nil || rest != nil {
+		t.Fatalf("INDEX:a IN(2,3) Within[0,1] = (hasKS=%t, rest=%#v, err=%v), want (empty, nil, nil)", ks.IsSome(), rest, err)
+	} else if ksVal, ok := ks.Get(); !ok || !ksVal.IsEmpty() {
+		t.Fatalf("INDEX:a IN(2,3) Within[0,1] = (ok=%t, empty=%t), want Some(empty)", ok, ok && ksVal.IsEmpty())
+	}
+
+	// Secondary index via UniquePred: Equal IN (1, 2, 4) AND Within [2, 3] -> keeps only {2}, rest == nil.
+	keepIdx := UniquePred{Key: catalog.UniqueKey(uqA), Match: KeyMatchRange{Range: Range{Key: catalog.UniqueKey(uqA), Columns: []Column{
+		{Equal: [][]types.Value{{iv(1), iv(2), iv(4)}}, Within: []Interval{{Lo: iv(2), Hi: iv(3)}}},
+	}}}}
+	if ks, rest, err := TakeKeys(tbl, acct, catalog.IndexKey(aIdx), keepIdx); err != nil || rest != nil {
+		t.Fatalf("INDEX:a UQ IN(1,2,4) Within[2,3] = (hasKS=%t, rest=%#v, err=%v), want (len 1, nil, nil)", ks.IsSome(), rest, err)
+	} else if ksVal, ok := ks.Get(); !ok || ksVal.Len() != 1 {
+		t.Fatalf("INDEX:a UQ IN(1,2,4) Within[2,3] = (ok=%t, len=%d), want Some(len=1)", ok, ksVal.Len())
+	} else {
+		kt, _ := codec.KeyTenant(tbl.Def, tbl.Tenant)
+		sc, _ := codec.BitmapIndexByID(tbl.Def, aIdx)
+		lay := indexColumnLayout{t: tbl, kt: kt, spec: sc}
+		sp1, _ := lay.span([]types.Value{iv(1)})
+		sp2, _ := lay.span([]types.Value{iv(2)})
+		sp4, _ := lay.span([]types.Value{iv(4)})
+		hit := func(sp keyspace.Span) bool {
+			found := false
+			_ = ksVal.Each(false, func(got keyspace.Span) error {
+				if bytes.Compare(sp.Start, got.Start) >= 0 && bytes.Compare(sp.Start, got.End) < 0 {
+					found = true
+				}
+				return nil
+			})
+			return found
+		}
+		if hit(sp1) || !hit(sp2) || hit(sp4) {
+			t.Fatalf("INDEX:a UQ IN(1,2,4) Within[2,3] membership = (1:%t 2:%t 4:%t), want (false true false)", hit(sp1), hit(sp2), hit(sp4))
+		}
+	}
+
+	// Non-nil empty Within with Equal on both PK and index -> Some(empty), rest == nil.
+	emptySliceCol := PKPred{Match: KeyMatchRange{Range: Range{Key: catalog.PKKey(), Columns: []Column{
+		{Equal: [][]types.Value{{iv(2)}}, Within: []Interval{}},
+	}}}}
+	for _, k := range []catalog.Key{catalog.PKKey(), catalog.IndexKey(aIdx)} {
+		if ks, rest, err := TakeKeys(tbl, acct, k, emptySliceCol); err != nil || rest != nil {
+			t.Fatalf("key=%v Equal+empty Within = (hasKS=%t, rest=%#v, err=%v), want (empty, nil, nil)", k, ks.IsSome(), rest, err)
+		} else if ksVal, ok := ks.Get(); !ok || !ksVal.IsEmpty() {
+			t.Fatalf("key=%v Equal+empty Within = (ok=%t, empty=%t), want Some(empty)", k, ok, ok && ksVal.IsEmpty())
+		}
+	}
+}
+
+func TestTakeKeysDifferential(t *testing.T) {
+	def := catalog.NewTable(722)
+	i64 := types.Of(types.Int64)
+	for _, name := range []string{"a", "b", "c"} {
+		if _, err := def.AddColumn(name, i64); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := def.SetPrimaryKey("_pkey", []catalog.ColumnID{1, 2, 3}); err != nil {
+		t.Fatal(err)
+	}
+	ub, err := def.AddUnique("ub", []catalog.ColumnID{2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ubc, err := def.AddUnique("ubc", []catalog.ColumnID{2, 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ix [3]catalog.IndexID
+	for i := range ix {
+		ix[i], err = def.AddIndex(catalog.ColumnID(i + 1))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	tbl := codec.Prepare(catalog.TableRef{Def: def, Name: "public.diff"})
+	rng := rand.New(rand.NewPCG(7, 11))
+	iv := types.Int64Value
+	const domain = 4
+
+	type predNode struct {
+		p BitmapPredicate
+		f func([3]int64) bool
+		s string
+	}
+	colCond := func(i int) (Column, func(int64) bool, string) {
+		v, w := int64(rng.IntN(domain)), int64(rng.IntN(domain))
+		switch rng.IntN(5) {
+		case 0:
+			return Column{Equal: [][]types.Value{{iv(v), iv(w)}}}, func(x int64) bool { return x == v || x == w }, fmt.Sprintf("c%d in(%d,%d)", i, v, w)
+		case 1:
+			return Column{Lower: []scanplan.Bound[types.Value]{{Value: iv(v), Inclusive: true}}}, func(x int64) bool { return x >= v }, fmt.Sprintf("c%d>=%d", i, v)
+		case 2:
+			return Column{Upper: []scanplan.Bound[types.Value]{{Value: iv(v)}}}, func(x int64) bool { return x < v }, fmt.Sprintf("c%d<%d", i, v)
+		case 3:
+			return Column{Equal: [][]types.Value{{iv(v), iv(w)}}, Within: []Interval{{Lo: iv(v), Hi: iv(v)}, {Lo: iv(0), Hi: iv(1)}}},
+				func(x int64) bool { return (x == v || x == w) && (x == v || (x >= 0 && x <= 1)) },
+				fmt.Sprintf("c%d in(%d,%d)&within[%d|0-1]", i, v, w, v)
+		default:
+			return Column{Within: []Interval{{Lo: iv(v), Hi: iv(v)}, {Lo: iv(w), Hi: iv(w + 1)}}},
+				func(x int64) bool { return x == v || (x >= w && x <= w+1) },
+				fmt.Sprintf("c%d within[%d|%d-%d]", i, v, w, w+1)
+		}
+	}
+	var gen func(d int) predNode
+	gen = func(d int) predNode {
+		k := rng.IntN(8)
+		if d == 0 && k >= 5 {
+			k = rng.IntN(5)
+		}
+		switch k {
+		case 0:
+			c, v := rng.IntN(3), int64(rng.IntN(domain))
+			return predNode{EqPred{IndexID: ix[c], Value: iv(v)}, func(x [3]int64) bool { return x[c] == v }, fmt.Sprintf("ix%d=%d", c, v)}
+		case 1:
+			c, v := rng.IntN(3), int64(rng.IntN(domain))
+			return predNode{RangePred{IndexID: ix[c], Lower: []scanplan.Bound[types.Value]{{Value: iv(v)}}}, func(x [3]int64) bool { return x[c] > v }, fmt.Sprintf("ix%d>%d", c, v)}
+		case 2, 3:
+			key, cols := catalog.PKKey(), []int{0, 1, 2}
+			switch rng.IntN(3) {
+			case 1:
+				key, cols = catalog.UniqueKey(ub), []int{1}
+			case 2:
+				key, cols = catalog.UniqueKey(ubc), []int{1, 2}
+			}
+			n := 1 + rng.IntN(len(cols))
+			cs := make([]Column, 0, n)
+			fs := make([]func([3]int64) bool, 0, n+1)
+			desc := fmt.Sprintf("K%d{", len(cols))
+			for j := range n {
+				c, f, s := colCond(cols[j])
+				if j < n-1 {
+					v, w := int64(rng.IntN(domain)), int64(rng.IntN(domain))
+					if rng.IntN(4) == 0 {
+						c = Column{Equal: [][]types.Value{{iv(v), iv(w)}}, Within: []Interval{{Lo: iv(0), Hi: iv(1)}}}
+						f = func(x int64) bool { return (x == v || x == w) && x >= 0 && x <= 1 }
+						s = fmt.Sprintf("c%d in(%d,%d)&w[0-1]", cols[j], v, w)
+					} else {
+						c = Column{Equal: [][]types.Value{{iv(v), iv(w)}}}
+						f = func(x int64) bool { return x == v || x == w }
+						s = fmt.Sprintf("c%d in(%d,%d)", cols[j], v, w)
+					}
+				}
+				cj := cols[j]
+				cs = append(cs, c)
+				fs = append(fs, func(x [3]int64) bool { return f(x[cj]) })
+				desc += s + " "
+			}
+			if n >= 2 && rng.IntN(2) == 0 {
+				var tu [][]types.Value
+				var raw [][2]int64
+				for range 2 {
+					a, b := int64(rng.IntN(domain)), int64(rng.IntN(domain))
+					tu = append(tu, []types.Value{iv(a), iv(b)})
+					raw = append(raw, [2]int64{a, b})
+				}
+				cs[0].Tuples = tu
+				c0, c1 := cols[0], cols[1]
+				fs = append(fs, func(x [3]int64) bool {
+					return slices.ContainsFunc(raw, func(q [2]int64) bool { return x[c0] == q[0] && x[c1] == q[1] })
+				})
+				desc += fmt.Sprint("tup", raw)
+			}
+			m := KeyMatchRange{Range: Range{Key: key, Columns: cs}}
+			f := func(x [3]int64) bool {
+				return !slices.ContainsFunc(fs, func(g func([3]int64) bool) bool { return !g(x) })
+			}
+			if key == catalog.PKKey() {
+				return predNode{PKPred{Match: m}, f, desc + "}"}
+			}
+			return predNode{UniquePred{Key: key, Match: m}, f, desc + "}"}
+		case 4:
+			c, v, w := rng.IntN(3), int64(rng.IntN(domain)), int64(rng.IntN(domain))
+			return predNode{InPred{IndexID: ix[c], Values: []types.Value{iv(v), iv(w)}}, func(x [3]int64) bool { return x[c] == v || x[c] == w }, fmt.Sprintf("ix%d in(%d,%d)", c, v, w)}
+		}
+		n := 2 + rng.IntN(2)
+		ch := make([]BitmapPredicate, 0, n)
+		fs := make([]func([3]int64) bool, 0, n)
+		desc := "("
+		for range n {
+			q := gen(d - 1)
+			ch = append(ch, q.p)
+			fs = append(fs, q.f)
+			desc += q.s + "; "
+		}
+		if k == 5 {
+			return predNode{OrPred{Children: ch}, func(x [3]int64) bool {
+				return slices.ContainsFunc(fs, func(g func([3]int64) bool) bool { return g(x) })
+			}, "OR" + desc + ")"}
+		}
+		return predNode{AndPred{Children: ch}, func(x [3]int64) bool {
+			return !slices.ContainsFunc(fs, func(g func([3]int64) bool) bool { return !g(x) })
+		}, "AND" + desc + ")"}
+	}
+
+	evalCol := func(c Column, x int64) bool {
+		for _, list := range c.Equal {
+			if !slices.ContainsFunc(list, func(v types.Value) bool { return v.AsInt64() == x }) {
+				return false
+			}
+		}
+		for _, b := range c.Lower {
+			if x < b.Value.AsInt64() || (!b.Inclusive && x == b.Value.AsInt64()) {
+				return false
+			}
+		}
+		for _, b := range c.Upper {
+			if x > b.Value.AsInt64() || (!b.Inclusive && x == b.Value.AsInt64()) {
+				return false
+			}
+		}
+		if c.Within != nil && !slices.ContainsFunc(c.Within, func(w Interval) bool {
+			return x >= w.Lo.AsInt64() && x <= w.Hi.AsInt64()
+		}) {
+			return false
+		}
+		return true
+	}
+	ixCol := func(id catalog.IndexID) int {
+		for i, v := range ix {
+			if v == id {
+				return i
+			}
+		}
+		t.Fatalf("unknown index id %v", id)
+		return -1
+	}
+	evalMatch := func(m KeyMatch, cols []int, x [3]int64) bool {
+		for i, c := range m.(KeyMatchRange).Range.Columns {
+			if !evalCol(c, x[cols[i]]) {
+				return false
+			}
+			if c.Tuples != nil && !slices.ContainsFunc(c.Tuples, func(tu []types.Value) bool {
+				for j, v := range tu {
+					if x[cols[i+j]] != v.AsInt64() {
+						return false
+					}
+				}
+				return true
+			}) {
+				return false
+			}
+		}
+		return true
+	}
+	var evalPred func(p BitmapPredicate, x [3]int64) bool
+	evalPred = func(p BitmapPredicate, x [3]int64) bool {
+		switch q := p.(type) {
+		case nil:
+			return true
+		case AndPred:
+			return !slices.ContainsFunc(q.Children, func(c BitmapPredicate) bool { return !evalPred(c, x) })
+		case OrPred:
+			return slices.ContainsFunc(q.Children, func(c BitmapPredicate) bool { return evalPred(c, x) })
+		case EqPred:
+			return x[ixCol(q.IndexID)] == q.Value.AsInt64()
+		case InPred:
+			return slices.ContainsFunc(q.Values, func(v types.Value) bool { return v.AsInt64() == x[ixCol(q.IndexID)] })
+		case RangePred:
+			return evalCol(Column{Lower: q.Lower, Upper: q.Upper}, x[ixCol(q.IndexID)])
+		case PKPred:
+			return evalMatch(q.Match, []int{0, 1, 2}, x)
+		case UniquePred:
+			cols := []int{1, 2}
+			if q.Key == catalog.UniqueKey(ub) {
+				cols = []int{1}
+			}
+			return evalMatch(q.Match, cols, x)
+		default:
+			t.Fatalf("unexpected predicate %T", p)
+			return false
+		}
+	}
+
+	type keyCase struct {
+		key  catalog.Key
+		cols []int
+	}
+	keys := []keyCase{
+		{catalog.PKKey(), []int{0, 1, 2}},
+		{catalog.UniqueKey(ubc), []int{1, 2}},
+		{catalog.IndexKey(ix[0]), []int{0}},
+		{catalog.IndexKey(ix[1]), []int{1}},
+	}
+	const numRows = 125
+	var rows [numRows][3]int64
+	for m := range numRows {
+		rows[m] = [3]int64{int64(m % 5), int64(m / 5 % 5), int64(m / 25)}
+	}
+	starts := make([][numRows][]byte, len(keys))
+	kt, err := codec.KeyTenant(tbl.Def, tbl.Tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for ki, kc := range keys {
+		for m, x := range rows {
+			vs := make([]types.Value, len(kc.cols))
+			for j, col := range kc.cols {
+				vs[j] = iv(x[col])
+			}
+			var sp keyspace.Span
+			if kc.key.Kind() == catalog.IndexKeyKind {
+				id, _ := kc.key.Index()
+				sc, serr := codec.BitmapIndexByID(tbl.Def, id)
+				if serr != nil {
+					t.Fatal(serr)
+				}
+				sp, err = indexColumnLayout{t: tbl, kt: kt, spec: sc}.span(vs)
+			} else {
+				lay, lerr := tableKeyLayout(tbl, kc.key)
+				if lerr != nil {
+					t.Fatal(lerr)
+				}
+				sp, err = lay.span(vs)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			starts[ki][m] = sp.Start
+		}
+	}
+
+	acct := statement(t)
+	const numPreds = 10000
+	for n := range numPreds {
+		q := gen(2)
+		for ki, kc := range keys {
+			ks, rest, err := TakeKeys(tbl, acct, kc.key, q.p)
+			if err != nil {
+				t.Fatalf("pred#%d key#%d err=%v: %s", n, ki, err, q.s)
+			}
+			var spans []keyspace.Span
+			set, some := ks.Get()
+			if some {
+				spans = set.Spans()
+			}
+			for m, x := range rows {
+				in := !some
+				if some {
+					b := starts[ki][m]
+					for _, sp := range spans {
+						if bytes.Compare(b, sp.Start) >= 0 && (sp.End == nil || bytes.Compare(b, sp.End) < 0) {
+							in = true
+							break
+						}
+					}
+				}
+				if got, want := in && evalPred(rest, x), q.f(x); got != want {
+					t.Fatalf("pred#%d key#%d row=%v got=%t want=%t rest=%#v pred=%s", n, ki, x, got, want, rest, q.s)
+				}
+			}
+		}
 	}
 }

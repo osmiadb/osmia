@@ -3,12 +3,14 @@ package plan
 import (
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -596,4 +598,307 @@ func TestReadScopeR1Fixes(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReachableWidthsAllSubsets(t *testing.T) {
+	allSubsetWidths := func(ids []bind.SemiJoinID, widthOf func(map[bind.SemiJoinID]bool) int) []scanplan.NarrowCols {
+		seen := map[int]bool{}
+		for mask := range 1 << len(ids) {
+			pulled := make(map[bind.SemiJoinID]bool, len(ids))
+			for i, id := range ids {
+				if mask&(1<<i) != 0 {
+					pulled[id] = true
+				}
+			}
+			seen[widthOf(pulled)] = true
+		}
+		var out []scanplan.NarrowCols
+		for _, w := range slices.Sorted(func(yield func(int) bool) {
+			for w := range seen {
+				if !yield(w) {
+					return
+				}
+			}
+		}) {
+			out = append(out, scanplan.NarrowedCols(w))
+		}
+		return out
+	}
+
+	t.Run("range", func(t *testing.T) {
+		checkRange := func(name string, r Range, ids []bind.SemiJoinID) {
+			t.Helper()
+			got := reachableRangeWidths(r)
+			want := allSubsetWidths(ids, func(p map[bind.SemiJoinID]bool) int {
+				return ActiveRangeWidth(r, p).Cols()
+			})
+			if !slices.Equal(got, want) {
+				t.Fatalf("%s: reachableRangeWidths = %v, want exact all-subset widths %v", name, got, want)
+			}
+		}
+
+		// Targeted regression: (a, b) semi-tuple + b = 1 + c semi.
+		checkRange("tuple_ab_eq_b_semi_c", Range{
+			Columns: []Column{
+				{Tuple: &TupleEq{Order: []int{0, 1}, Semi: opt.Some(bind.SemiJoinID(0))}},
+				{Equal: []EqConstraint{{}}},
+				{Queries: []QueryConstraint{{Semi: opt.Some(bind.SemiJoinID(1))}}},
+			},
+		}, []bind.SemiJoinID{0, 1})
+
+		// Targeted: shared SemiJoinID across two columns.
+		checkRange("shared_semi_id", Range{
+			Columns: []Column{
+				{Queries: []QueryConstraint{{Semi: opt.Some(bind.SemiJoinID(0))}}},
+				{Queries: []QueryConstraint{{Semi: opt.Some(bind.SemiJoinID(1))}}},
+				{Queries: []QueryConstraint{{Semi: opt.Some(bind.SemiJoinID(0))}}},
+			},
+		}, []bind.SemiJoinID{0, 1})
+
+		// Targeted: non-semi gap returns ActiveRangeWidth(r, nil).
+		checkRange("no_semi_with_gap", Range{
+			Columns: []Column{
+				{Lower: make([]scanplan.Bound[bind.EvalExpr], 1)},
+				{Equal: []EqConstraint{{}}},
+			},
+		}, nil)
+
+		rng := rand.New(rand.NewPCG(1, 2))
+		checked := 0
+		for range 20000 {
+			n := 1 + rng.IntN(4)
+			var r Range
+			r.Columns = make([]Column, n)
+			var ids []bind.SemiJoinID
+			nextID := bind.SemiJoinID(0)
+			allocSemi := func() bind.SemiJoinID {
+				if len(ids) > 0 && rng.IntN(8) == 0 {
+					return ids[rng.IntN(len(ids))]
+				}
+				id := nextID
+				nextID++
+				ids = append(ids, id)
+				return id
+			}
+			for i := range n {
+				c := &r.Columns[i]
+				if rng.IntN(4) == 0 {
+					c.Equal = []EqConstraint{{}}
+				}
+				if rng.IntN(3) == 0 {
+					c.Queries = append(c.Queries, QueryConstraint{Semi: opt.Some(allocSemi())})
+				}
+				if rng.IntN(6) == 0 {
+					c.Queries = append(c.Queries, QueryConstraint{})
+				}
+				if rng.IntN(4) == 0 {
+					c.Lower = make([]scanplan.Bound[bind.EvalExpr], 1)
+				}
+				if n-i >= 2 && rng.IntN(5) == 0 {
+					w := 2 + rng.IntN(n-i-1)
+					c.Tuple = &TupleEq{Order: make([]int, w)}
+					if rng.IntN(3) > 0 {
+						c.Tuple.Semi = opt.Some(allocSemi())
+					}
+				}
+			}
+			if len(ids) > 8 {
+				continue
+			}
+			checkRange(fmt.Sprintf("rand_%d", checked), r, ids)
+			checked++
+		}
+		if checked < 10000 {
+			t.Fatalf("only checked %d random range cases", checked)
+		}
+	})
+
+	t.Run("order", func(t *testing.T) {
+		def := catalog.NewTable(990)
+		for _, name := range []string{"a", "b", "c", "d"} {
+			if _, err := def.AddColumn(name, types.Of(types.Int64)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := def.SetPrimaryKey("_pkey", []catalog.ColumnID{1, 2, 3, 4}); err != nil {
+			t.Fatal(err)
+		}
+		eq := func(p int) BitmapPredicate { return &EqPred{Pos: catalog.ColPos(p)} }
+		ineq := func(p int) BitmapPredicate { return &RangePred{Pos: catalog.ColPos(p)} }
+		semi := func(id bind.SemiJoinID, leaf BitmapPredicate) BitmapPredicate {
+			return &SemiJoinPred{Semi: bind.SemiJoinRef{ID: id}, Leaf: leaf}
+		}
+		checkOrder := func(name string, pred BitmapPredicate, ids []bind.SemiJoinID) {
+			t.Helper()
+			got := reachableOrderWidths(def, catalog.PKKey(), pred)
+			want := allSubsetWidths(ids, func(p map[bind.SemiJoinID]bool) int {
+				return ActiveNarrowWidth(def, catalog.PKKey(), pred, p).Cols()
+			})
+			if !slices.Equal(got, want) {
+				var fmtPred func(e BitmapPredicate) string
+				fmtPred = func(e BitmapPredicate) string {
+					switch p := e.(type) {
+					case *EqPred:
+						return fmt.Sprintf("eq(%d)", p.Pos)
+					case *RangePred:
+						return fmt.Sprintf("rng(%d)", p.Pos)
+					case *AndPred:
+						var s []string
+						for _, c := range p.Children {
+							s = append(s, fmtPred(c))
+						}
+						return "AND(" + strings.Join(s, ",") + ")"
+					case *OrPred:
+						var s []string
+						for _, c := range p.Children {
+							s = append(s, fmtPred(c))
+						}
+						return "OR(" + strings.Join(s, ",") + ")"
+					case *SemiJoinPred:
+						return fmt.Sprintf("SEMI[%d](%s)", p.Semi.ID, fmtPred(p.Leaf))
+					case *PKPred:
+						return fmt.Sprintf("PK(cols=%d)", len(p.KeyRange.Columns))
+					default:
+						return fmt.Sprintf("%T", e)
+					}
+				}
+				var masks []string
+				for mask := range 1 << len(ids) {
+					pulled := map[bind.SemiJoinID]bool{}
+					for i, id := range ids {
+						if mask&(1<<i) != 0 {
+							pulled[id] = true
+						}
+					}
+					masks = append(masks, fmt.Sprintf("%b:%d", mask, ActiveNarrowWidth(def, catalog.PKKey(), pred, pulled).Cols()))
+				}
+				t.Fatalf("%s: baseW=%v evalNil=%v reachableOrderWidths = %v, want exact all-subset widths %v\nmasks=%v\npred=%s", name, narrowWidth(def, catalog.PKKey(), pred), ActiveNarrowWidth(def, catalog.PKKey(), pred, nil), got, want, masks, fmtPred(pred))
+			}
+		}
+
+		// Targeted regression: a IN semi AND b IN semi AND (a, b, c) IN semi -> [0, 1, 2, 3].
+		checkOrder("semi_a_semi_b_semitup_abc", &AndPred{Children: []BitmapPredicate{
+			semi(0, eq(0)),
+			semi(1, eq(1)),
+			semi(2, &PKPred{KeyRange: Range{Columns: []Column{{Tuple: &TupleEq{Order: []int{0, 1, 2}}}, {}, {}}}}),
+		}}, []bind.SemiJoinID{0, 1, 2})
+
+		// Targeted multi-OR interaction: (a=1 OR a=2) AND ((c=1 AND d=1) OR (c=2 AND d=2)) AND semi(a) AND semi(b) AND semi(c).
+		checkOrder("multi_or_needs_both_col0_and_col2_excluded", &AndPred{Children: []BitmapPredicate{
+			&OrPred{Children: []BitmapPredicate{eq(0), eq(0)}},
+			&OrPred{Children: []BitmapPredicate{
+				&AndPred{Children: []BitmapPredicate{eq(2), eq(3)}},
+				&AndPred{Children: []BitmapPredicate{eq(2), eq(3)}},
+			}},
+			semi(0, eq(0)),
+			semi(1, eq(1)),
+			semi(2, eq(2)),
+		}}, []bind.SemiJoinID{0, 1, 2})
+
+		// Targeted: non-monotone single OR shrinks from 2 (none pulled) to 1 (a pulled).
+		checkOrder("non_monotone_single_or", &AndPred{Children: []BitmapPredicate{
+			&OrPred{Children: []BitmapPredicate{
+				eq(0),
+				&AndPred{Children: []BitmapPredicate{eq(0), eq(1)}},
+			}},
+			semi(0, eq(0)),
+		}}, []bind.SemiJoinID{0})
+
+		// Targeted: shared SemiJoinID across two SemiJoinPreds.
+		checkOrder("shared_semi_id", &AndPred{Children: []BitmapPredicate{
+			semi(0, eq(0)),
+			semi(1, eq(1)),
+			semi(0, eq(2)),
+		}}, []bind.SemiJoinID{0, 1})
+
+		// Targeted: nested OrPred inside OrPred arm and OrPred inside SemiJoinPred.Leaf.
+		checkOrder("nested_or_and_semi_or", &AndPred{Children: []BitmapPredicate{
+			&OrPred{Children: []BitmapPredicate{
+				&AndPred{Children: []BitmapPredicate{eq(0), &OrPred{Children: []BitmapPredicate{eq(1), eq(2)}}}},
+				eq(0),
+			}},
+			semi(0, &OrPred{Children: []BitmapPredicate{eq(1), eq(2)}}),
+			semi(1, eq(0)),
+			semi(2, eq(2)),
+		}}, []bind.SemiJoinID{0, 1, 2})
+
+		rng := rand.New(rand.NewPCG(3, 4))
+		var randOr func(depth int) BitmapPredicate
+		randOr = func(depth int) BitmapPredicate {
+			arms := make([]BitmapPredicate, 2)
+			for i := range arms {
+				switch rng.IntN(4) {
+				case 0:
+					arms[i] = eq(rng.IntN(4))
+				case 1:
+					arms[i] = &AndPred{Children: []BitmapPredicate{eq(rng.IntN(4)), eq(rng.IntN(4))}}
+				case 2:
+					if depth > 0 {
+						arms[i] = &AndPred{Children: []BitmapPredicate{eq(rng.IntN(4)), randOr(depth - 1)}}
+					} else {
+						arms[i] = ineq(rng.IntN(4))
+					}
+				default:
+					arms[i] = ineq(rng.IntN(4))
+				}
+			}
+			return &OrPred{Children: arms}
+		}
+
+		checked := 0
+		for range 10000 {
+			numTerms := 1 + rng.IntN(6)
+			ch := make([]BitmapPredicate, 0, numTerms)
+			var ids []bind.SemiJoinID
+			nextID := bind.SemiJoinID(0)
+			allocSemi := func() bind.SemiJoinID {
+				if len(ids) > 0 && rng.IntN(8) == 0 {
+					return ids[rng.IntN(len(ids))]
+				}
+				id := nextID
+				nextID++
+				ids = append(ids, id)
+				return id
+			}
+			for range numTerms {
+				p := rng.IntN(4)
+				switch rng.IntN(7) {
+				case 0:
+					ch = append(ch, eq(p))
+				case 1:
+					ch = append(ch, ineq(p))
+				case 2:
+					ch = append(ch, randOr(1))
+				default:
+					id := allocSemi()
+					switch rng.IntN(5) {
+					case 0:
+						w := 2 + rng.IntN(3)
+						cols := make([]Column, w)
+						cols[0].Tuple = &TupleEq{Order: make([]int, w)}
+						ch = append(ch, semi(id, &PKPred{KeyRange: Range{Columns: cols}}))
+					case 1:
+						// Multi-column leaf carrying ineq on an earlier col and eq on a later col.
+						ch = append(ch, semi(id, &AndPred{Children: []BitmapPredicate{ineq(p), eq(rng.IntN(4))}}))
+					case 2:
+						if rng.IntN(4) == 0 {
+							ch = append(ch, semi(id, randOr(0)))
+						} else {
+							ch = append(ch, semi(id, ineq(p)))
+						}
+					default:
+						ch = append(ch, semi(id, eq(p)))
+					}
+				}
+			}
+			if len(ids) > 6 {
+				continue
+			}
+			checkOrder(fmt.Sprintf("rand_%d", checked), &AndPred{Children: ch}, ids)
+			checked++
+		}
+		if checked < 5000 {
+			t.Fatalf("only checked %d random order cases", checked)
+		}
+	})
 }

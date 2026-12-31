@@ -306,17 +306,21 @@ func ActiveNarrowWidth(def *catalog.Table, key catalog.Key, pred BitmapPredicate
 	return c.resolve(def, false)
 }
 
-func resolveStates(def *catalog.Table, base colConstraintCollector, states []colNarrowState) scanplan.NarrowCols {
-	c := colConstraintCollector{posToIdx: base.posToIdx, states: states, ors: base.ors}
-	return c.resolve(def, false)
-}
-
 // reachableOrderWidths computes all distinct leading prefix widths of key that
 // can be produced depending on which top-level SemiJoinPreds are pulled back,
-// using the same colConstraintCollector.resolve rule as ActiveNarrowWidth.
-// It runs in a single pass over the key columns rather than enumerating 2^N
-// subsets. The returned slice is sorted ascending and always contains at least
-// one entry (the required base width).
+// by evaluating ActiveNarrowWidth directly. The returned slice is sorted
+// ascending and always contains at least one entry (the required base width).
+//
+// When neither base.ors nor any semi-join leaf contains an OrPred,
+// ActiveNarrowWidth is monotone and needs only 2n+2 evaluations: none pulled,
+// all pulled, and for each key column c, (i) every semi-join that does not
+// constrain c and (ii) every semi-join that does not carry equality past c.
+// When OrPreds are present, NarrowCols.Or (max) combined with dropping arms
+// that do not beat outerW makes ActiveNarrowWidth non-monotone, so a
+// column-cap search explores lower states (memoized per cap vector) to find
+// any missing width without dropping widths below baseW. Every recorded width
+// comes from evaluating ActiveNarrowWidth on an actual subset, so no surplus
+// width is ever emitted.
 func reachableOrderWidths(def *catalog.Table, key catalog.Key, pred BitmapPredicate) []scanplan.NarrowCols {
 	baseW := narrowWidth(def, key, pred)
 	positions := keyPositions(def, key)
@@ -364,58 +368,196 @@ func reachableOrderWidths(def *catalog.Table, key catalog.Key, pred BitmapPredic
 		return []scanplan.NarrowCols{baseW}
 	}
 
+	type semiGroup struct {
+		id     bind.SemiJoinID
+		states []colNarrowState
+		hasOr  bool
+	}
 	base := newColConstraintCollector(positions)
 	base.add(def, pred, false)
 
-	var semiCols [][]colNarrowState
+	grouped := make(map[bind.SemiJoinID]int, len(semis))
+	var groups []semiGroup
+	semiHasOr := false
 	for _, sj := range semis {
 		sc := newColConstraintCollector(positions)
 		sc.add(def, sj.Leaf, true)
-		anyOnKey := false
-		for _, st := range sc.states {
-			if st != narrowNone {
-				anyOnKey = true
-				break
+		hasOr := len(sc.ors) > 0
+		if idx, ok := grouped[sj.Semi.ID]; ok {
+			for j, st := range sc.states {
+				groups[idx].states[j] = groups[idx].states[j].merge(st)
 			}
+			groups[idx].hasOr = groups[idx].hasOr || hasOr
+		} else {
+			grouped[sj.Semi.ID] = len(groups)
+			groups = append(groups, semiGroup{id: sj.Semi.ID, states: sc.states, hasOr: hasOr})
 		}
-		if anyOnKey {
-			semiCols = append(semiCols, sc.states)
+		if hasOr {
+			semiHasOr = true
 		}
 	}
-	if len(semiCols) == 0 {
+	activeGroups := groups[:0]
+	for _, g := range groups {
+		if g.hasOr || slices.ContainsFunc(g.states, func(st colNarrowState) bool { return st != narrowNone }) {
+			activeGroups = append(activeGroups, g)
+		}
+	}
+	groups = activeGroups
+	if len(groups) == 0 {
 		return []scanplan.NarrowCols{baseW}
 	}
 
-	seen := make([]bool, len(positions)+1)
-	record := func(st []colNarrowState) {
-		seen[resolveStates(def, base, st).Cols()] = true
+	n := len(positions)
+	seen := make([]bool, n+1)
+	eval := func(pulled map[bind.SemiJoinID]bool) int {
+		w := ActiveNarrowWidth(def, key, pred, pulled).Cols()
+		seen[w] = true
+		return w
 	}
-	cur := slices.Clone(base.states)
-	record(cur)
-	for k := range len(positions) {
-		next := slices.Clone(cur)
-		for _, sc := range semiCols {
-			if sc[k] <= cur[k] {
-				continue
-			}
-			tmp := slices.Clone(cur)
-			for j, st := range sc {
-				tmp[j] = tmp[j].merge(st)
-			}
-			record(tmp)
-			if sc[k] == narrowEq {
-				for j, st := range sc {
-					next[j] = next[j].merge(st)
+
+	eval(nil)
+	all := make(map[bind.SemiJoinID]bool, len(groups))
+	for _, g := range groups {
+		all[g.id] = true
+	}
+	eval(all)
+
+	for c := range n {
+		for _, limit := range [2]colNarrowState{narrowNone, narrowIneq} {
+			pulled := make(map[bind.SemiJoinID]bool, len(groups))
+			for _, g := range groups {
+				if g.states[c] <= limit {
+					pulled[g.id] = true
 				}
 			}
+			eval(pulled)
 		}
-		record(next)
-		cur = next
 	}
+
+	hasOr := semiHasOr || len(base.ors) > 0
+	if hasOr {
+		maxTarget := -1
+		missing := 0
+		for w := 1; w < n; w++ {
+			if !seen[w] {
+				maxTarget = w
+				missing++
+			}
+		}
+		if maxTarget >= 0 {
+			initCap := make([]colNarrowState, maxTarget+1)
+			for j := range initCap {
+				initCap[j] = narrowEq
+			}
+			visited := make(map[string]struct{})
+			var orSemiIDs []int
+			if semiHasOr {
+				for idx, g := range groups {
+					if g.hasOr {
+						orSemiIDs = append(orSemiIDs, idx)
+					}
+				}
+			}
+			var searchSlice func(capVec []colNarrowState, excluded []bool)
+			searchSlice = func(capVec []colNarrowState, excluded []bool) {
+				if missing == 0 {
+					return
+				}
+				keyBuf := make([]byte, len(capVec)+len(orSemiIDs))
+				for j, st := range capVec {
+					keyBuf[j] = byte(st)
+				}
+				for k, gi := range orSemiIDs {
+					if excluded[gi] {
+						keyBuf[len(capVec)+k] = 1
+					}
+				}
+				vk := string(keyBuf)
+				if _, ok := visited[vk]; ok {
+					return
+				}
+				visited[vk] = struct{}{}
+
+				pulled := make(map[bind.SemiJoinID]bool, len(groups))
+				outerStates := slices.Clone(base.states)
+				var activeOrSemis []int
+				for gi, g := range groups {
+					if g.hasOr && excluded[gi] {
+						continue
+					}
+					ok := true
+					for j, lim := range capVec {
+						if g.states[j] > lim {
+							ok = false
+							break
+						}
+					}
+					if !ok {
+						continue
+					}
+					pulled[g.id] = true
+					for j, st := range g.states {
+						outerStates[j] = outerStates[j].merge(st)
+					}
+					if g.hasOr {
+						activeOrSemis = append(activeOrSemis, gi)
+					}
+				}
+				wasUnseen := false
+				w := ActiveNarrowWidth(def, key, pred, pulled).Cols()
+				if !seen[w] {
+					seen[w] = true
+					if w <= maxTarget {
+						wasUnseen = true
+					}
+				}
+				if wasUnseen {
+					missing--
+					if missing == 0 {
+						return
+					}
+				}
+
+				for j := range maxTarget + 1 {
+					if outerStates[j] <= base.states[j] {
+						continue
+					}
+					nextLim := base.states[j]
+					for _, g := range groups {
+						if pulled[g.id] && g.states[j] < outerStates[j] && g.states[j] > nextLim {
+							nextLim = g.states[j]
+						}
+					}
+					if nextLim >= capVec[j] {
+						continue
+					}
+					nextCap := slices.Clone(capVec)
+					nextCap[j] = nextLim
+					searchSlice(nextCap, excluded)
+					if missing == 0 {
+						return
+					}
+				}
+				for _, gi := range activeOrSemis {
+					nextEx := slices.Clone(excluded)
+					nextEx[gi] = true
+					searchSlice(capVec, nextEx)
+					if missing == 0 {
+						return
+					}
+				}
+			}
+			var excluded []bool
+			if semiHasOr {
+				excluded = make([]bool, len(groups))
+			}
+			searchSlice(initCap, excluded)
+		}
+	}
+
 	var out []scanplan.NarrowCols
-	minW := baseW.Cols()
 	for w, ok := range seen {
-		if ok && w >= minW {
+		if ok {
 			out = append(out, scanplan.NarrowedCols(w))
 		}
 	}
@@ -480,54 +622,88 @@ func ActiveRangeWidth(r Range, pulledBack map[bind.SemiJoinID]bool) scanplan.Nar
 }
 
 // reachableRangeWidths computes all distinct leading prefix widths of
-// non-bitmap Range r reachable across semi-join pullback choices in a single
-// pass over r.Columns (no 2^N enumeration).
+// non-bitmap Range r reachable across semi-join pullback choices by evaluating
+// ActiveRangeWidth directly on 2n+2 subsets: none pulled, all pulled, and for
+// each key column c, (i) every semi-join that does not constrain c and
+// (ii) every semi-join that does not carry equality past c. Because every
+// column's constrain and pass predicates are monotone disjunctions over the
+// active semi-joins, this produces every reachable width and no surplus width.
 func reachableRangeWidths(r Range) []scanplan.NarrowCols {
 	n := len(r.Columns)
 	if n == 0 {
 		return []scanplan.NarrowCols{scanplan.Unnarrowed()}
 	}
-	baseW := ActiveRangeWidth(r, nil)
-	baseEq, baseIneq, baseTuple, hasSemi := rangeColFlags(r, nil, false)
-	if !hasSemi {
-		return []scanplan.NarrowCols{scanplan.NarrowedCols(n)}
+	type semiRange struct {
+		id         bind.SemiJoinID
+		constrains []bool
+		passes     []bool
 	}
-	allEq, _, allTuple, _ := rangeColFlags(r, nil, true)
+	grouped := make(map[bind.SemiJoinID]int)
+	var groups []semiRange
+	groupOf := func(id bind.SemiJoinID) *semiRange {
+		if idx, ok := grouped[id]; ok {
+			return &groups[idx]
+		}
+		grouped[id] = len(groups)
+		groups = append(groups, semiRange{
+			id:         id,
+			constrains: make([]bool, n),
+			passes:     make([]bool, n),
+		})
+		return &groups[len(groups)-1]
+	}
+	for i, c := range r.Columns {
+		if c.Tuple != nil {
+			if id, ok := c.Tuple.Semi.Get(); ok {
+				end := min(i+len(c.Tuple.Order), n)
+				g := groupOf(id)
+				for col := i; col < end; col++ {
+					g.constrains[col] = true
+					if col+1 < end {
+						g.passes[col] = true
+					}
+				}
+			}
+		}
+		for _, qc := range c.Queries {
+			if id, ok := qc.Semi.Get(); ok {
+				g := groupOf(id)
+				g.constrains[i] = true
+				g.passes[i] = true
+			}
+		}
+	}
+	if len(groups) == 0 {
+		return []scanplan.NarrowCols{ActiveRangeWidth(r, nil)}
+	}
 
 	seen := make([]bool, n+1)
-	seen[baseW.Cols()] = true
-	baseTupleEnd := 0
-	maxTupleEnd := 0
-	canStopBefore := true
-	for i := range n {
-		if baseTuple[i] > baseTupleEnd {
-			baseTupleEnd = baseTuple[i]
+	eval := func(pulled map[bind.SemiJoinID]bool) {
+		seen[ActiveRangeWidth(r, pulled).Cols()] = true
+	}
+	eval(nil)
+	all := make(map[bind.SemiJoinID]bool, len(groups))
+	for _, g := range groups {
+		all[g.id] = true
+	}
+	eval(all)
+	for c := range n {
+		noConstrain := make(map[bind.SemiJoinID]bool, len(groups))
+		noPass := make(map[bind.SemiJoinID]bool, len(groups))
+		for _, g := range groups {
+			if !g.constrains[c] {
+				noConstrain[g.id] = true
+			}
+			if !g.passes[c] {
+				noPass[g.id] = true
+			}
 		}
-		if allTuple[i] > maxTupleEnd {
-			maxTupleEnd = allTuple[i]
-		}
-		if baseTupleEnd > maxTupleEnd {
-			maxTupleEnd = baseTupleEnd
-		}
-		if canStopBefore && !baseEq[i] && !baseIneq[i] && i >= baseTupleEnd {
-			seen[i] = true
-		}
-		hasAny := allEq[i] || baseIneq[i] || i < maxTupleEnd
-		if !hasAny {
-			break
-		}
-		if i == n-1 || (!baseEq[i] && i+1 >= baseTupleEnd && (baseIneq[i] || i+1 == maxTupleEnd)) {
-			seen[i+1] = true
-		}
-		if !allEq[i] && i+1 >= maxTupleEnd {
-			break
-		}
-		canStopBefore = canStopBefore && (allEq[i] || i+1 < baseTupleEnd)
+		eval(noConstrain)
+		eval(noPass)
 	}
 	var out []scanplan.NarrowCols
-	minW := baseW.Cols()
 	for w, ok := range seen {
-		if ok && w >= minW {
+		if ok {
 			out = append(out, scanplan.NarrowedCols(w))
 		}
 	}

@@ -233,10 +233,18 @@ func TestDMLWorkerHalvesChunkOnTooLargeAndRoundRobinsWithDDL(t *testing.T) {
 				dmlRemaining--
 				return queryprocessor.DMLChunkAdvanced{Done: dmlRemaining == 0}, nil
 			},
-			ListActiveMetaDMLJobs:       nil,
-			ListShardCrossTenantDMLJobs: nil,
-			ExecuteCrossTenantDMLChunk:  nil,
-			FinalizeCrossTenantDMLJob:   nil,
+			ListActiveMetaDMLJobs: func(context.Context) ([]queryprocessor.MetaDMLJob, error) {
+				return nil, nil
+			},
+			ListShardCrossTenantDMLJobs: func(context.Context, ids.ShardID) ([]queryprocessor.CrossTenantDMLTask, error) {
+				return nil, nil
+			},
+			ExecuteCrossTenantDMLChunk: func(context.Context, ids.ShardID, queryprocessor.CrossTenantDMLTask, int, queryprocessor.CrossTenantChunkHooks) (queryprocessor.DMLChunkOutcome, error) {
+				return queryprocessor.DMLChunkAdvanced{}, nil
+			},
+			FinalizeCrossTenantDMLJob: func(context.Context, ids.JobID, ids.ObjectID, uint64) (queryprocessor.StageTransitionResult, error) {
+				return queryprocessor.StageTransitionResult{}, nil
+			},
 		}
 		r.Start(cfg)
 		t.Cleanup(func() { _ = r.Close() })

@@ -30,6 +30,16 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/workmeter"
 )
 
+func countJobBackoffEntries(b *backoffState) int {
+	n := 0
+	for k := range b.entries {
+		if _, ok := k.(jobBackoff); ok {
+			n++
+		}
+	}
+	return n
+}
+
 func TestClassifyAllReasonsExhaustive(t *testing.T) {
 	want := map[reasons.Error]reasonClass{
 		reasons.LeaderUnavailable:     classLeader,
@@ -126,6 +136,7 @@ func TestClassifyAllReasonsExhaustive(t *testing.T) {
 
 func TestClassifyMixedJoinPairsAndDefinedReasonCause(t *testing.T) {
 	writeFailed := diskerr.WriteFailed(errors.New("eio"))
+	diskDefect := diskerr.Defect(errors.New("the step changed a read (SE-3)"))
 	stalled := &vfs.StallError{Op: "fsync", Path: "wal"}
 	retryErr := dberr.New(reasons.TxConflict, "conflict")
 	defectErr := dberr.New(reasons.AssertionFailed, "invariant broken")
@@ -142,10 +153,12 @@ func TestClassifyMixedJoinPairsAndDefinedReasonCause(t *testing.T) {
 		allowJobFail     bool
 		wantSev          errSeverity
 		wantWinner       error
+		wantEvent        string
 		forbidSubstr     string
 		wantDetailSubstr string
 	}{
-		{name: "shutdown_vs_write_failed", a: context.Canceled, b: writeFailed, allowJobFail: true, wantSev: sevFatal, wantWinner: writeFailed},
+		{name: "shutdown_vs_write_failed", a: context.Canceled, b: writeFailed, allowJobFail: true, wantSev: sevFatal, wantWinner: writeFailed, wantEvent: "write_failed"},
+		{name: "disk_defect_vs_write_failed", a: diskDefect, b: writeFailed, allowJobFail: true, wantSev: sevFatal, wantWinner: writeFailed, wantEvent: "write_failed", forbidSubstr: "SE-3"},
 		{name: "leader_vs_stalled", a: leaderErr, b: stalled, allowJobFail: true, wantSev: sevFatal, wantWinner: stalled, forbidSubstr: "lost"},
 		{name: "retry_vs_stalled_sentinel", a: retryErr, b: stalledSentinel, allowJobFail: true, wantSev: sevFatal, wantWinner: vfs.ErrStalled, forbidSubstr: "conflict"},
 		{name: "retry_vs_write_failed_sentinel", a: retryErr, b: writeFailedSentinel, allowJobFail: true, wantSev: sevFatal, wantWinner: diskerr.ErrWriteFailed, forbidSubstr: "conflict"},
@@ -172,6 +185,11 @@ func TestClassifyMixedJoinPairsAndDefinedReasonCause(t *testing.T) {
 				if !errors.Is(cl.err, tc.wantWinner) {
 					t.Fatalf("winningErr = %T (%v), want %v", cl.err, cl.err, tc.wantWinner)
 				}
+				if tc.wantEvent != "" {
+					if got := halt.Record(cl.err).Event(); got != tc.wantEvent {
+						t.Fatalf("event = %q, want %q", got, tc.wantEvent)
+					}
+				}
 				other := tc.a
 				if errors.Is(tc.wantWinner, tc.a) {
 					other = tc.b
@@ -190,9 +208,12 @@ func TestClassifyMixedJoinPairsAndDefinedReasonCause(t *testing.T) {
 		}
 	}
 
-	// Verify fatal inside dberr.Internal wins, and untyped inside dberr.Internal preserves dbErr.
+	// Verify fatal inside dberr.Internal and diskerr.Defect wins, and untyped inside dberr.Internal preserves dbErr.
 	if cl := classifyError(dberr.Internal(writeFailed), true); cl.sev != sevFatal {
 		t.Fatalf("dberr.Internal(writeFailed) sev = %d, want sevFatal", cl.sev)
+	}
+	if cl := classifyError(diskerr.Defect(writeFailed), true); cl.sev != sevFatal || !errors.Is(cl.err, writeFailed) || halt.Record(cl.err).Event() != "write_failed" {
+		t.Fatalf("diskerr.Defect(writeFailed) = %+v (event=%q), want sevFatal write_failed winner", cl, halt.Record(cl.err).Event())
 	}
 	if cl := classifyError(dberr.Internal(untypedErr), true); cl.sev != sevDefect || cl.dbErr == nil {
 		t.Fatalf("dberr.Internal(untyped) = %+v, want sevDefect preserving dbErr", cl)
@@ -207,6 +228,21 @@ func TestClassifyMixedJoinPairsAndDefinedReasonCause(t *testing.T) {
 	detail := halt.Detail(attached)
 	if !strings.Contains(detail, jid.String()) || strings.Contains(detail, "secret") {
 		t.Fatalf("detail = %q, want job ID %s without raw text", detail, jid.String())
+	}
+	// diskerr.ErrDefect alone classifies as sevDefect and keeps both JobID and safe diskerr text.
+	clDefect := classifyError(diskDefect, false)
+	if clDefect.sev != sevDefect {
+		t.Fatalf("diskerr.Defect sev = %d, want sevDefect", clDefect.sev)
+	}
+	attachedDefect := attachJobID(clDefect, opt.Some(jid))
+	if got := halt.Record(attachedDefect).Event(); got != "bug_detected" {
+		t.Fatalf("diskerr.Defect event = %q, want bug_detected", got)
+	}
+	if got := halt.Detail(attachedDefect); !strings.Contains(got, jid.String()) || !strings.Contains(got, "SE-3") {
+		t.Fatalf("diskerr.Defect detail = %q, want job ID %s and SE-3", got, jid.String())
+	}
+	if !errors.Is(attachedDefect, diskerr.ErrDefect) {
+		t.Fatalf("attachedDefect lost diskerr.ErrDefect mark: %v", attachedDefect)
 	}
 }
 
@@ -1332,7 +1368,7 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 					r.executor.RunUntilQuiet()
 
 					w.scope.mu.Lock()
-					leftover := w.scope.backoff.jobEntries()
+					leftover := countJobBackoffEntries(&w.scope.backoff)
 					w.scope.mu.Unlock()
 					if leftover != 0 {
 						t.Errorf("leftover jobBackoff entries after prune (no ResetTerm) = %d, want 0", leftover)

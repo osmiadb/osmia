@@ -305,9 +305,12 @@ func Fatal(err error) bool {
 
 // DirectFatal reports whether err is itself a concrete fatal error or
 // sentinel rather than a wrapper or join container matching a fatal child.
+// For *diskerr.Error, only ErrWriteFailed and ErrDataCorrupted are fatal.
 func DirectFatal(err error) bool {
-	switch err.(type) {
-	case *diskerr.Error, *vfs.StallError, *logentry.UnknownMutationError:
+	switch e := err.(type) {
+	case *diskerr.Error:
+		return e != nil && (e.Is(diskerr.ErrWriteFailed) || e.Is(diskerr.ErrDataCorrupted))
+	case *vfs.StallError, *logentry.UnknownMutationError:
 		return true
 	}
 	switch err {

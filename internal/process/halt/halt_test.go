@@ -327,6 +327,42 @@ func TestFatal(t *testing.T) {
 	}
 }
 
+func TestDirectFatal(t *testing.T) {
+	writeFailed := diskerr.WriteFailed(errors.New("eio"))
+	corrupted := diskerr.Corrupted(errors.New("bad checksum"))
+	defect := diskerr.Defect(errors.New("the step changed a read (SE-3)"))
+	stalled := &vfs.StallError{Op: "sync", Path: "/d/wal/1.wal", Limit: time.Minute}
+	mutation := unknownMutation(t)
+	var nilDiskErr *diskerr.Error
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"write_failed_mark", writeFailed, true},
+		{"corrupted_mark", corrupted, true},
+		{"defect_mark", defect, false},
+		{"defect_wrapping_write_failed", diskerr.Defect(writeFailed), false},
+		{"nil_diskerr", nilDiskErr, false},
+		{"stall_error", stalled, true},
+		{"unknown_mutation_wrapped", mutation, false},
+		{"unknown_mutation_direct", errors.Unwrap(mutation), true},
+		{"write_failed_sentinel", diskerr.ErrWriteFailed, true},
+		{"corrupted_sentinel", diskerr.ErrDataCorrupted, true},
+		{"defect_sentinel", diskerr.ErrDefect, false},
+		{"unknown_mutation_sentinel", logentry.ErrUnknownMutation, true},
+		{"stalled_sentinel", vfs.ErrStalled, true},
+		{"wrapped_write_failed", fmt.Errorf("wrap: %w", writeFailed), false},
+		{"joined_write_failed", errors.Join(writeFailed), false},
+		{"nil", nil, false},
+	}
+	for _, c := range cases {
+		if got := halt.DirectFatal(c.err); got != c.want {
+			t.Errorf("%s: DirectFatal(%T %v) = %t, want %t", c.name, c.err, c.err, got, c.want)
+		}
+	}
+}
+
 // failFirstWriter fails its first write, and keeps the later lines.
 type failFirstWriter struct {
 	failed bool

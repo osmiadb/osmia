@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -132,6 +133,14 @@ func asDBErrNode(e error) (*dberr.Error, bool) {
 	return de, ok
 }
 
+func asDiskDefectNode(e error) (*diskerr.Error, bool) {
+	de, ok := e.(*diskerr.Error)
+	if ok && de != nil && de.Is(diskerr.ErrDefect) {
+		return de, true
+	}
+	return nil, false
+}
+
 func isFatalNode(e error) bool {
 	return halt.Fatal(e) || errors.Is(e, vfs.ErrStalled)
 }
@@ -142,6 +151,11 @@ func walkErr(e error, allowJobFail bool, best *classifiedErr) {
 	}
 	if halt.DirectFatal(e) {
 		considerErr(best, classifiedErr{sev: sevFatal, err: e})
+		return
+	}
+	if de, ok := asDiskDefectNode(e); ok {
+		considerErr(best, classifiedErr{sev: sevDefect, err: de})
+		walkHigherOnly(de.Unwrap(), true, best)
 		return
 	}
 	if ue, ok := asUnreadableNode(e); ok {
@@ -208,8 +222,10 @@ type jobDefectCause struct {
 func (c jobDefectCause) Error() string { return c.msg.String() }
 func (c jobDefectCause) Unwrap() error { return c.err }
 
-// attachJobID wraps an unexpected untyped defect error with jobID when known,
-// keeping sevDefect severity and exposing only the safe type chain of err.
+// attachJobID attaches jobID to a non-*dberr.Error defect when known, keeping
+// sevDefect severity and exposing only the safe detail of err. A
+// diskerr.Defect mark stays outermost so halt.Detail preserves jobID alongside
+// its safe text.
 func attachJobID(cl classifiedErr, jobID opt.Val[ids.JobID]) error {
 	if cl.sev != sevDefect || cl.dbErr != nil {
 		return cl.err
@@ -218,8 +234,12 @@ func attachJobID(cl classifiedErr, jobID opt.Val[ids.JobID]) error {
 	if !ok {
 		return cl.err
 	}
-	return dberr.Internal(jobDefectCause{
+	cause := jobDefectCause{
 		msg: dberr.Sprintf("job %s: %s", dberr.IdentOf(jid), halt.DetailMsg(cl.err)),
 		err: cl.err,
-	})
+	}
+	if _, ok := asDiskDefectNode(cl.err); ok {
+		return diskerr.Defect(cause)
+	}
+	return dberr.Internal(cause)
 }

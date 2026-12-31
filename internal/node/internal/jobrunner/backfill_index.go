@@ -69,48 +69,44 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 	}
 
 	var dmlTasks []queryprocessor.ActiveDMLTask
-	if cfg.ListShardActiveDMLJobs != nil && cfg.ExecuteDMLChunk != nil {
-		if w.scope.due(listBackoff{kind: listShardActiveDML}, now) {
-			dmlTasks, err = cfg.ListShardActiveDMLJobs(ctx, w.shardID)
-			if err != nil {
-				_, action, next, stopErr := w.scope.handleErr(ctx, cfg, gen, listBackoff{kind: listShardActiveDML}, "ListShardActiveDMLJobs", opt.None[ids.JobID](), err, false, true)
-				if action == errStop {
-					return next, stopErr
-				}
-			} else {
-				keep := make(map[ids.JobID]struct{}, len(dmlTasks))
-				for _, t := range dmlTasks {
-					keep[t.JobID] = struct{}{}
-				}
-				w.scope.pruneJobs(gen, listShardActiveDML, keep)
-				w.mu.Lock()
-				pruneJobMap(w.dmlChunkSizes, keep)
-				pruneJobMap(w.dmlSingleConflicts, keep)
-				w.mu.Unlock()
+	if w.scope.due(listBackoff{kind: listShardActiveDML}, now) {
+		dmlTasks, err = cfg.ListShardActiveDMLJobs(ctx, w.shardID)
+		if err != nil {
+			_, action, next, stopErr := w.scope.handleErr(ctx, cfg, gen, listBackoff{kind: listShardActiveDML}, "ListShardActiveDMLJobs", opt.None[ids.JobID](), err, false, true)
+			if action == errStop {
+				return next, stopErr
 			}
+		} else {
+			keep := make(map[ids.JobID]struct{}, len(dmlTasks))
+			for _, t := range dmlTasks {
+				keep[t.JobID] = struct{}{}
+			}
+			w.scope.pruneJobs(gen, listShardActiveDML, keep)
+			w.mu.Lock()
+			pruneJobMap(w.dmlChunkSizes, keep)
+			pruneJobMap(w.dmlSingleConflicts, keep)
+			w.mu.Unlock()
 		}
 	}
 
 	var crossTasks []queryprocessor.CrossTenantDMLTask
-	if cfg.ListShardCrossTenantDMLJobs != nil && cfg.ExecuteCrossTenantDMLChunk != nil {
-		if w.scope.due(listBackoff{kind: listShardCrossDML}, now) {
-			crossTasks, err = cfg.ListShardCrossTenantDMLJobs(ctx, w.shardID)
-			if err != nil {
-				_, action, next, stopErr := w.scope.handleErr(ctx, cfg, gen, listBackoff{kind: listShardCrossDML}, "ListShardCrossTenantDMLJobs", opt.None[ids.JobID](), err, false, true)
-				if action == errStop {
-					return next, stopErr
-				}
-			} else {
-				keep := make(map[ids.JobID]struct{}, len(crossTasks))
-				for _, t := range crossTasks {
-					keep[t.JobID] = struct{}{}
-				}
-				w.scope.pruneJobs(gen, listShardCrossDML, keep)
-				w.mu.Lock()
-				pruneJobMap(w.crossDMLChunkSizes, keep)
-				pruneJobMap(w.crossDMLSingleConflicts, keep)
-				w.mu.Unlock()
+	if w.scope.due(listBackoff{kind: listShardCrossDML}, now) {
+		crossTasks, err = cfg.ListShardCrossTenantDMLJobs(ctx, w.shardID)
+		if err != nil {
+			_, action, next, stopErr := w.scope.handleErr(ctx, cfg, gen, listBackoff{kind: listShardCrossDML}, "ListShardCrossTenantDMLJobs", opt.None[ids.JobID](), err, false, true)
+			if action == errStop {
+				return next, stopErr
 			}
+		} else {
+			keep := make(map[ids.JobID]struct{}, len(crossTasks))
+			for _, t := range crossTasks {
+				keep[t.JobID] = struct{}{}
+			}
+			w.scope.pruneJobs(gen, listShardCrossDML, keep)
+			w.mu.Lock()
+			pruneJobMap(w.crossDMLChunkSizes, keep)
+			pruneJobMap(w.crossDMLSingleConflicts, keep)
+			w.mu.Unlock()
 		}
 	}
 
@@ -273,17 +269,18 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 	outcome, err := cfg.ExecuteDDLChunk(chunkCtx, w.shardID, task, job.Record.Owner, maxRows, useAlone)
 	doneChunk()
 	if err != nil {
-		next, stopped, done, stopErr := w.scope.handleChunkErr(ctx, chunkCtx, cfg, gen, jb, "ExecuteDDLChunk", task.JobID, err)
-		if stopped {
+		action, next, stopErr := w.scope.handleChunkErr(ctx, chunkCtx, cfg, gen, jb, "ExecuteDDLChunk", task.JobID, err)
+		switch action {
+		case chunkErrStop:
 			w.advance(task)
 			w.clearJob(gen, task.JobID)
 			return next, stopErr
-		}
-		if done {
+		case chunkErrReturn:
 			return next, stopErr
+		case chunkErrRetry:
+			w.advance(task)
+			return nextOrIdle(), nil
 		}
-		w.advance(task)
-		return nextOrIdle(), nil
 	}
 	switch out := outcome.(type) {
 	case queryprocessor.ChunkAdvanced:

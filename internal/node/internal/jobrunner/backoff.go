@@ -164,15 +164,13 @@ func (b *backoffState) earliestAfter(now time.Duration) (time.Duration, bool) {
 	return minAt, found
 }
 
-func (b *backoffState) jobEntries() int {
-	n := 0
-	for k := range b.entries {
-		if _, ok := k.(jobBackoff); ok {
-			n++
-		}
-	}
-	return n
-}
+type chunkErrAction uint8
+
+const (
+	chunkErrReturn chunkErrAction = iota
+	chunkErrStop
+	chunkErrRetry
+)
 
 type errAction uint8
 
@@ -347,28 +345,28 @@ func (s *retryScope) handleChunkErr(
 	scope dberr.ConstMsg,
 	jobID ids.JobID,
 	err error,
-) (next background.Next, stopped bool, done bool, stopErr error) {
+) (action chunkErrAction, next background.Next, stopErr error) {
 	jidOpt := opt.Some(jobID)
 	cl := classifyError(err, false)
 	if cl.sev >= sevDefect {
-		return background.Idle(), false, true, attachJobID(cl, jidOpt)
+		return chunkErrReturn, background.Idle(), attachJobID(cl, jidOpt)
 	}
 	if errors.Is(context.Cause(chunkCtx), errChunkStopped) {
-		return background.Now(), true, true, nil
+		return chunkErrStop, background.Now(), nil
 	}
 	if ctx.Err() != nil || !s.isLeading(cfg) {
-		return background.Idle(), false, true, nil
+		return chunkErrReturn, background.Idle(), nil
 	}
 	if cl.sev == sevDiskFull {
 		if !s.recordFixed(gen, key, diskFullWaitInterval) {
-			return background.Now(), false, true, nil
+			return chunkErrReturn, background.Now(), nil
 		}
-		return background.Next{}, false, false, nil
+		return chunkErrRetry, background.Next{}, nil
 	}
 	if !s.recordExp(ctx, cfg, gen, key, scope, jidOpt, cl.err, true) {
-		return background.Now(), false, true, nil
+		return chunkErrReturn, background.Now(), nil
 	}
-	return background.Next{}, false, false, nil
+	return chunkErrRetry, background.Next{}, nil
 }
 
 func (s *retryScope) syncCat(

@@ -252,9 +252,9 @@ func (c *JobCoordinator) ExecuteDDLChunk(ctx context.Context, shardID ids.ShardI
 	if !hasName {
 		tableNameStr = "table"
 	}
-	backfill, err := prepareBackfillTarget(shardID, catReader, s.Scan, tbl, tableNameStr, tableName, task.Target)
+	backfill, err := prepareBackfillTarget(catReader, s.Scan, tbl, tableNameStr, tableName, task.Target)
 	if err != nil {
-		return nil, errors.Join(err, s.Close())
+		return nil, errors.Join(wrapCatalogErr(shardID, err), s.Close())
 	}
 
 	if tbl.HasTenant() {

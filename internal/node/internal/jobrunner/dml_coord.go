@@ -23,9 +23,6 @@ func (r *Runner) metaDMLStep(
 	stepSyncedVer *logentry.LSN,
 	now time.Duration,
 ) (anyActive, anyDiskFull bool, stopNext background.Next, stopErr error, done bool) {
-	if cfg.ListActiveMetaDMLJobs == nil || cfg.FinalizeCrossTenantDMLJob == nil {
-		return false, false, background.Next{}, nil, false
-	}
 	if !r.metaScope.due(listBackoff{kind: listMetaDML}, now) {
 		return false, false, background.Next{}, nil, false
 	}
@@ -215,17 +212,18 @@ func (r *Runner) runCrossTenantDMLTask(
 	})
 	doneChunk()
 	if err != nil {
-		next, stopped, done, stopErr := w.scope.handleChunkErr(ctx, chunkCtx, cfg, gen, jb, "ExecuteCrossTenantDMLChunk", task.JobID, err)
-		if stopped {
+		action, next, stopErr := w.scope.handleChunkErr(ctx, chunkCtx, cfg, gen, jb, "ExecuteCrossTenantDMLChunk", task.JobID, err)
+		switch action {
+		case chunkErrStop:
 			w.advanceCrossDML(task)
 			w.clearCrossDMLJob(gen, task.JobID)
 			return next, stopErr
-		}
-		if done {
+		case chunkErrReturn:
 			return next, stopErr
+		case chunkErrRetry:
+			w.advanceCrossDML(task)
+			return nextOrIdle(), nil
 		}
-		w.advanceCrossDML(task)
-		return nextOrIdle(), nil
 	}
 	switch out := outcome.(type) {
 	case queryprocessor.DMLChunkAdvanced:

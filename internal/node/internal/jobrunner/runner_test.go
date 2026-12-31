@@ -248,12 +248,24 @@ func (f *fakeHarness) runner(t *testing.T, v *clock.Virtual) (*Runner, Config) {
 		DeleteShardJobs: func(context.Context, ids.ShardID, []queryprocessor.FinishedJobRef) (int, bool, error) {
 			return 0, false, nil
 		},
-		ListShardActiveDMLJobs:      nil,
-		ExecuteDMLChunk:             nil,
-		ListActiveMetaDMLJobs:       nil,
-		ListShardCrossTenantDMLJobs: nil,
-		ExecuteCrossTenantDMLChunk:  nil,
-		FinalizeCrossTenantDMLJob:   nil,
+		ListShardActiveDMLJobs: func(context.Context, ids.ShardID) ([]queryprocessor.ActiveDMLTask, error) {
+			return nil, nil
+		},
+		ExecuteDMLChunk: func(context.Context, ids.ShardID, queryprocessor.ActiveDMLTask, int) (queryprocessor.DMLChunkOutcome, error) {
+			return queryprocessor.DMLChunkAdvanced{}, nil
+		},
+		ListActiveMetaDMLJobs: func(context.Context) ([]queryprocessor.MetaDMLJob, error) {
+			return nil, nil
+		},
+		ListShardCrossTenantDMLJobs: func(context.Context, ids.ShardID) ([]queryprocessor.CrossTenantDMLTask, error) {
+			return nil, nil
+		},
+		ExecuteCrossTenantDMLChunk: func(context.Context, ids.ShardID, queryprocessor.CrossTenantDMLTask, int, queryprocessor.CrossTenantChunkHooks) (queryprocessor.DMLChunkOutcome, error) {
+			return queryprocessor.DMLChunkAdvanced{}, nil
+		},
+		FinalizeCrossTenantDMLJob: func(context.Context, ids.JobID, ids.ObjectID, uint64) (queryprocessor.StageTransitionResult, error) {
+			return queryprocessor.StageTransitionResult{}, nil
+		},
 	}
 	t.Cleanup(func() {
 		if err := r.Close(); err != nil {

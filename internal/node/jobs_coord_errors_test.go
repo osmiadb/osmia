@@ -21,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
@@ -29,6 +30,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/node/internal/jobrunner"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -102,9 +104,14 @@ func TestUnreadableRecordAndUntypedJobDefectHaltWithBugDetected(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				hh, hb, hc := testHalter()
+				var called bool
 				cfg := jobRunnerConfig(n, p)
 				cfg.ListActiveMetaDDLJobs = func(context.Context) ([]queryprocessor.MetaDDLJob, error) {
+					called = true
 					return nil, tc.err
+				}
+				cfg.ReadShardJobSnapshotChunk = func(_ context.Context, sid ids.ShardID, _ opt.Val[queryprocessor.JobScanCursor], _ int) (queryprocessor.JobShardSnapshotChunk, error) {
+					return queryprocessor.JobShardSnapshotChunk{Counts: queryprocessor.JobShardCounts{ShardID: sid}}, nil
 				}
 				ex := backgroundtest.New(t, clock.Real{})
 				r := jobrunner.New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { _ = hh.Stop(context.Background(), err) })
@@ -112,6 +119,9 @@ func TestUnreadableRecordAndUntypedJobDefectHaltWithBugDetected(t *testing.T) {
 				ex.RunUntilQuiet()
 				_ = r.Close()
 
+				if !called {
+					t.Fatal("ListActiveMetaDDLJobs was not called")
+				}
 				if len(*hc) != 1 || (*hc)[0] != 1 {
 					t.Fatalf("halt codes = %v, want [1]", *hc)
 				}
@@ -123,6 +133,53 @@ func TestUnreadableRecordAndUntypedJobDefectHaltWithBugDetected(t *testing.T) {
 				}
 				if strings.Contains(line, "deadline exceeded") {
 					t.Fatalf("stop line %q logged timeout instead of unreadable record", line)
+				}
+			})
+		}
+		// Feed errors.Join(diskerr.Defect, unreadable) in both orders, wrapped, and nested
+		// and verify sevUnreadable wins over diskerr.ErrDefect.
+		diskDefect := diskerr.Defect(errors.New("the step changed a read (SE-3)"))
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{"defect_then_unreadable", errors.Join(diskDefect, listErr)},
+			{"unreadable_then_defect", errors.Join(listErr, diskDefect)},
+			{"wrapped_defect_then_unreadable", fmt.Errorf("outer: %w", errors.Join(fmt.Errorf("d: %w", diskDefect), fmt.Errorf("u: %w", listErr)))},
+			{"wrapped_unreadable_then_defect", fmt.Errorf("outer: %w", errors.Join(fmt.Errorf("u: %w", listErr), fmt.Errorf("d: %w", diskDefect)))},
+			{"defect_wrapping_unreadable", diskerr.Defect(listErr)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				hh, hb, hc := testHalter()
+				var called bool
+				cfg := jobRunnerConfig(n, p)
+				cfg.ListActiveMetaDDLJobs = func(context.Context) ([]queryprocessor.MetaDDLJob, error) {
+					called = true
+					return nil, tc.err
+				}
+				cfg.ReadShardJobSnapshotChunk = func(_ context.Context, sid ids.ShardID, _ opt.Val[queryprocessor.JobScanCursor], _ int) (queryprocessor.JobShardSnapshotChunk, error) {
+					return queryprocessor.JobShardSnapshotChunk{Counts: queryprocessor.JobShardCounts{ShardID: sid}}, nil
+				}
+				ex := backgroundtest.New(t, clock.Real{})
+				r := jobrunner.New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { _ = hh.Stop(context.Background(), err) })
+				r.Start(cfg)
+				ex.RunUntilQuiet()
+				_ = r.Close()
+
+				if !called {
+					t.Fatal("ListActiveMetaDDLJobs was not called")
+				}
+				if len(*hc) != 1 || (*hc)[0] != 1 {
+					t.Fatalf("halt codes = %v, want [1]", *hc)
+				}
+				line := hb.String()
+				for _, want := range []string{`"event":"bug_detected"`, jid.String(), "job"} {
+					if !strings.Contains(line, want) {
+						t.Fatalf("stop line %q missing %q", line, want)
+					}
+				}
+				if strings.Contains(line, "SE-3") {
+					t.Fatalf("stop line %q logged diskerr.Defect instead of unreadable record", line)
 				}
 			})
 		}

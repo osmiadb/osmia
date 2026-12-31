@@ -42,17 +42,18 @@ func (r *Runner) runDMLTask(
 	outcome, err := cfg.ExecuteDMLChunk(chunkCtx, w.shardID, task, maxRows)
 	doneChunk()
 	if err != nil {
-		next, stopped, done, stopErr := w.scope.handleChunkErr(ctx, chunkCtx, cfg, gen, jb, "ExecuteDMLChunk", task.JobID, err)
-		if stopped {
+		action, next, stopErr := w.scope.handleChunkErr(ctx, chunkCtx, cfg, gen, jb, "ExecuteDMLChunk", task.JobID, err)
+		switch action {
+		case chunkErrStop:
 			w.advanceDML(task)
 			w.clearDMLJob(gen, task.JobID)
 			return next, stopErr
-		}
-		if done {
+		case chunkErrReturn:
 			return next, stopErr
+		case chunkErrRetry:
+			w.advanceDML(task)
+			return nextOrIdle(), nil
 		}
-		w.advanceDML(task)
-		return nextOrIdle(), nil
 	}
 	switch out := outcome.(type) {
 	case queryprocessor.DMLChunkAdvanced:

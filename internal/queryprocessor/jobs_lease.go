@@ -10,6 +10,8 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
+	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -238,7 +240,7 @@ func (c *JobCoordinator) acquireTableJobLeaseOnce(ctx context.Context, tableID i
 		return 0, err
 	}
 	txOpen = false
-	cr, err := c.meta.commitCatalog(ctx, tx, stampLeaseSend(c.meta.adj.Commit, leaseKey), commitrequest.DiskFullRejectClient, nil)
+	cr, err := c.meta.commitCatalog(ctx, tx, stampLeaseSend(c.meta.adj.Commit, leaseKey), commitrequest.DiskFullRejectClient, nil, commitEffects{})
 	if err != nil {
 		return 0, err
 	}
@@ -319,7 +321,7 @@ func (c *JobCoordinator) releaseTableJobLeaseOnce(ctx context.Context, tableID i
 		return err
 	}
 	txOpen = false
-	_, err = c.meta.commitCatalog(ctx, tx, c.meta.adj.Commit, commitrequest.DiskFullAllowInternal, nil)
+	_, err = c.meta.commitCatalog(ctx, tx, c.meta.adj.Commit, commitrequest.DiskFullAllowInternal, nil, commitEffects{})
 	return err
 }
 
@@ -493,7 +495,7 @@ func (c *JobCoordinator) syncShardTableJobLeasesOnce(ctx context.Context, shardI
 		return 0, nil
 	}
 	txOpen = false
-	if _, err := c.meta.commitCatalog(ctx, tx, c.meta.adj.Commit, commitrequest.DiskFullAllowInternal, nil); err != nil {
+	if _, err := c.meta.commitCatalog(ctx, tx, c.meta.adj.Commit, commitrequest.DiskFullAllowInternal, nil, commitEffects{}); err != nil {
 		return 0, err
 	}
 	return deleted, nil
@@ -508,11 +510,6 @@ func mapLeaseErr(shardID ids.ShardID, err error) error {
 	return out
 }
 
-type multiUnwrapper interface {
-	error
-	Unwrap() []error
-}
-
 func unreadableActiveDML(shardID ids.ShardID, ce *joblease.CorruptRecordError) error {
 	if jid, hasJob := ce.JobID.Get(); hasJob {
 		return unreadableJobRecord(shardID, keys.ActiveDmlJob, opt.Some(jid), ce.Err)
@@ -520,22 +517,27 @@ func unreadableActiveDML(shardID ids.ShardID, ce *joblease.CorruptRecordError) e
 	return unreadableKey(shardID, keys.ActiveDmlJob, ce.Err)
 }
 
+func hasDirectDefectOrFatalMark(parent, child error) bool {
+	return (errors.Is(parent, diskerr.ErrDefect) && !errors.Is(child, diskerr.ErrDefect)) ||
+		(errors.Is(parent, diskerr.ErrWriteFailed) && !errors.Is(child, diskerr.ErrWriteFailed)) ||
+		(errors.Is(parent, diskerr.ErrDataCorrupted) && !errors.Is(child, diskerr.ErrDataCorrupted)) ||
+		(errors.Is(parent, vfs.ErrStalled) && !errors.Is(child, vfs.ErrStalled))
+}
+
 func mapLeaseErrForShard(shardID ids.ShardID, err error, stripPaused bool) (paused bool, out error, changed bool) {
 	if err == nil {
 		return false, nil, false
 	}
-	if child := errors.Unwrap(err); child != nil {
-		cp, mc, cc := mapLeaseErrForShard(shardID, child, stripPaused)
-		if cc {
-			return cp, mc, true
+	var children []error
+	hasChildren := dberr.VisitChildren(err, func(c error) {
+		children = append(children, c)
+	})
+	if hasChildren {
+		if len(children) == 1 && hasDirectDefectOrFatalMark(err, children[0]) {
+			// Keep typed defect or fatal parent wrappers intact rather than
+			// rewriting or dropping their inner sentinel.
+			return false, err, false
 		}
-		if ce, ok := errors.AsType[*joblease.CorruptRecordError](err); ok {
-			return false, unreadableActiveDML(shardID, ce), true
-		}
-		return cp, err, false
-	}
-	if mu, ok := errors.AsType[multiUnwrapper](err); ok {
-		children := mu.Unwrap()
 		var kept []error
 		anyChanged := false
 		for _, c := range children {
@@ -551,7 +553,16 @@ func mapLeaseErrForShard(shardID ids.ShardID, err error, stripPaused bool) (paus
 			}
 		}
 		if !anyChanged {
+			if ce, ok := errors.AsType[*joblease.CorruptRecordError](err); ok && len(children) == 1 {
+				return false, unreadableActiveDML(shardID, ce), true
+			}
 			return paused, err, false
+		}
+		if len(kept) == 0 {
+			return paused, nil, true
+		}
+		if len(children) == 1 {
+			return paused, kept[0], true
 		}
 		return paused, errors.Join(kept...), true
 	}

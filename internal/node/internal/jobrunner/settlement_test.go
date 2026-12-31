@@ -15,12 +15,10 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
-	"github.com/osmiadb/osmia/internal/testkit/workmeter"
 )
 
 func TestShardStepSettlementMatrixAndBackoffGen(t *testing.T) {
@@ -194,63 +192,5 @@ func TestShardStepSettlementMatrixAndBackoffGen(t *testing.T) {
 				t.Fatalf("nextIdle = %+v, want Until(%v)", got, now+retryInterval)
 			}
 		})
-	})
-}
-
-func TestSettlementWorkMeterFlatAcrossChunkCounts(t *testing.T) {
-	sizes := workmeter.Sizes{Small: 4, Large: 40}
-	var initRuns, midRuns, scannedKeys atomic.Int64
-	workmeter.Check(t, "mid_run_settlement_runs", sizes, workmeter.Flat{Slack: 0}, func(chunks int) uint64 {
-		initRuns.Store(0)
-		midRuns.Store(0)
-		scannedKeys.Store(0)
-		var out uint64
-		synctest.Test(t, func(t *testing.T) {
-			v := clock.NewVirtual(clock.Real{})
-			f := newFakeHarness()
-			jid := testJobID(12)
-			remaining := chunks
-			initialized := false
-			dirty := true
-			r, cfg := f.runner(t, v)
-			cfg.ListShardActiveDMLJobs = func(_ context.Context, sid ids.ShardID) ([]queryprocessor.ActiveDMLTask, error) {
-				if sid != shardmap.GlobalID || remaining <= 0 {
-					return nil, nil
-				}
-				return []queryprocessor.ActiveDMLTask{{TableID: 1, JobID: jid, Tenant: opt.None[keyspace.Tenant](), StopSeq: 0}}, nil
-			}
-			cfg.ExecuteDMLChunk = func(context.Context, ids.ShardID, queryprocessor.ActiveDMLTask, int) (queryprocessor.DMLChunkOutcome, error) {
-				remaining--
-				if remaining == chunks/2 {
-					// Force one mid-run dirty transition (NoteJobLeft / NoteUnsettled).
-					dirty = true
-				}
-				return queryprocessor.DMLChunkAdvanced{Done: remaining == 0}, nil
-			}
-			cfg.SettleShardTableJobLeases = func(_ context.Context, sid ids.ShardID) (bool, bool, error) {
-				if sid != shardmap.GlobalID || !dirty {
-					return false, false, nil
-				}
-				dirty = false
-				scannedKeys.Add(1)
-				if !initialized {
-					initialized = true
-					initRuns.Add(1)
-					return false, false, nil
-				}
-				midRuns.Add(1)
-				return false, false, nil
-			}
-			r.Start(cfg)
-			r.executor.RunUntilQuiet()
-			if initRuns.Load() != 1 {
-				t.Errorf("initRuns = %d, want 1", initRuns.Load())
-			}
-			if midRuns.Load() <= 0 {
-				t.Errorf("midRuns = %d, want > 0", midRuns.Load())
-			}
-			out = uint64(midRuns.Load())
-		})
-		return out
 	})
 }

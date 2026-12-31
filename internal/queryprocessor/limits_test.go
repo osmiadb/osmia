@@ -24,7 +24,7 @@ import (
 )
 
 func commitTx(ctx context.Context, l *Processor, tx *txn.Tx, send send) error {
-	_, err := l.commitCatalog(ctx, tx, send, commitrequest.DiskFullRejectClient, nil)
+	_, err := l.commitCatalog(ctx, tx, send, commitrequest.DiskFullRejectClient, nil, commitEffects{})
 	return err
 }
 

@@ -30,6 +30,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/joblease"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
+	"github.com/osmiadb/osmia/internal/testkit/workmeter"
 )
 
 func TestMapLeaseErrPerBranch(t *testing.T) {
@@ -119,6 +120,35 @@ func TestMapLeaseErrPerBranch(t *testing.T) {
 				ue, ok := errors.AsType[*UnreadableJobStateError](out)
 				if paused || !ok || !strings.Contains(ue.Error(), jid.String()) || !strings.Contains(ue.Error(), "shard_1") || !errors.Is(out, context.DeadlineExceeded) {
 					t.Fatalf("got (paused=%t, %T %v), want *UnreadableJobStateError naming %s and shard_1 plus DeadlineExceeded", paused, out, out, jid)
+				}
+			},
+		},
+		{
+			name: "diskerr_defect_wrapping_reset_preserved",
+			err:  diskerr.Defect(joblease.ErrTrackerReset),
+			check: func(t *testing.T, paused bool, out error) {
+				de, ok := errors.AsType[*diskerr.Error](out)
+				if paused || !ok || !de.Is(diskerr.ErrDefect) || !errors.Is(out, joblease.ErrTrackerReset) {
+					t.Fatalf("got (paused=%t, %T %v), want *diskerr.Error(ErrDefect) wrapping ErrTrackerReset", paused, out, out)
+				}
+			},
+		},
+		{
+			name: "diskerr_defect_wrapping_paused_preserved",
+			err:  diskerr.Defect(joblease.ErrBackgroundPaused),
+			check: func(t *testing.T, paused bool, out error) {
+				de, ok := errors.AsType[*diskerr.Error](out)
+				if paused || !ok || !de.Is(diskerr.ErrDefect) || !errors.Is(out, joblease.ErrBackgroundPaused) {
+					t.Fatalf("got (paused=%t, %T %v), want (false, *diskerr.Error(ErrDefect) wrapping ErrBackgroundPaused)", paused, out, out)
+				}
+			},
+		},
+		{
+			name: "vfs_stall_error_preserved",
+			err:  &vfs.StallError{Op: "fsync", Path: "wal"},
+			check: func(t *testing.T, paused bool, out error) {
+				if _, ok := errors.AsType[*vfs.StallError](out); paused || !ok || !errors.Is(out, vfs.ErrStalled) {
+					t.Fatalf("got (paused=%t, %T %v), want *vfs.StallError preserved", paused, out, out)
 				}
 			},
 		},
@@ -594,7 +624,7 @@ func TestCompletionEffectsUnknownAppliedExpiredAndPurgeOverlap(t *testing.T) {
 			}
 			_, err = l.commitCatalog(t.Context(), tx, func(context.Context, commitrequest.Request) (commitrequest.Answer, error) {
 				return commitrequest.Answer{Kind: commitrequest.Unknown, LSN: 900, Ticket: tk}, nil
-			}, commitrequest.DiskFullAllowInternal, nil)
+			}, commitrequest.DiskFullAllowInternal, nil, commitEffects{})
 			l.adj = origAdj
 			if err == nil {
 				t.Fatal("expected Unknown error")
@@ -630,7 +660,7 @@ func TestCompletionEffectsUnknownAppliedExpiredAndPurgeOverlap(t *testing.T) {
 				waitGate.armed.Store(true)
 				cancelPurgeExp()
 				return commitrequest.Answer{Kind: commitrequest.Committed, LSN: 901, Ticket: logentry.NewTicket(1, 901)}, nil
-			}, commitrequest.DiskFullAllowInternal, nil)
+			}, commitrequest.DiskFullAllowInternal, nil, commitEffects{})
 			l.storage = origStorage
 			if !errors.Is(err, context.Canceled) {
 				t.Fatalf("PURGE expired p.applied err = %v, want context.Canceled", err)
@@ -761,7 +791,7 @@ func TestCompletionEffectsUnknownAppliedExpiredAndPurgeOverlap(t *testing.T) {
 			}
 			_, _ = l.commitCatalog(t.Context(), txDisc, func(context.Context, commitrequest.Request) (commitrequest.Answer, error) {
 				return commitrequest.Answer{Kind: commitrequest.Unknown, LSN: 902, Ticket: tkDisc}, nil
-			}, commitrequest.DiskFullAllowInternal, nil)
+			}, commitrequest.DiskFullAllowInternal, nil, commitEffects{})
 			l.adj = origAdj
 			close(stopped)
 			l.pendingAudits.Flush(tkDisc.LSN())
@@ -795,7 +825,7 @@ func TestCompletionEffectsUnknownAppliedExpiredAndPurgeOverlap(t *testing.T) {
 			// tk.LSN()=900 is already <= applied (902 flushed above), so Add fires inline.
 			_, _ = l.commitCatalog(t.Context(), txIn, func(context.Context, commitrequest.Request) (commitrequest.Answer, error) {
 				return commitrequest.Answer{Kind: commitrequest.Unknown, LSN: 900, Ticket: tk}, nil
-			}, commitrequest.DiskFullAllowInternal, nil)
+			}, commitrequest.DiskFullAllowInternal, nil, commitEffects{})
 			l.adj = origAdj
 			meta.mu.Lock()
 			syncBeforeIn := meta.syncCalls
@@ -936,4 +966,262 @@ func (s *neverReadyWaitStorage) Wait(lsn logentry.LSN) <-chan struct{} {
 		return make(chan struct{})
 	}
 	return s.Storage.Wait(lsn)
+}
+
+func TestNoteDropKillsLeftAndTerminalDMLUnknownDiscarded(t *testing.T) {
+	t.Run("note_drop_kills_left_nil_safe_and_marks_dirty_without_meta_io", func(t *testing.T) {
+		killed := []KilledJob{{JobID: parseJobIDTest(t, "01950000-0000-7000-8000-000000000071"), TableIDs: []ids.ObjectID{1, 2}}}
+		// Nil processor is a safe no-op.
+		NoteDropKillsLeft(nil, killed)
+
+		l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+		meta := attachRecordingLeaseTracker(l)
+		var wakes atomic.Int32
+		l.leases = joblease.NewTracker(shardmap.GlobalID, true, meta, openLeaseView(l), func() { wakes.Add(1) })
+		batch(t, l, step("CREATE TABLE ndk_t (id INT64, v INT64, PRIMARY KEY (id))"))
+		tblID := tableIDOf(t, l, "ndk_t")
+		res, _, err := l.StartJob(t.Context(), StartJobRequest{
+			SQL: "START JOB UPDATE ndk_t SET v = 1",
+			Cap: internalcap.MintLoopbackJob(),
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if owed, serr := l.leases.Settle(t.Context()); serr != nil || owed {
+			t.Fatalf("initial Settle = (%t, %v), want (false, nil)", owed, serr)
+		}
+		wakes.Store(0)
+		meta.mu.Lock()
+		relBefore := len(meta.released)
+		syncBefore := meta.syncCalls
+		meta.mu.Unlock()
+
+		NoteDropKillsLeft(l, []KilledJob{{JobID: parseJobIDTest(t, res.JobID), TableIDs: []ids.ObjectID{tblID}}})
+		meta.mu.Lock()
+		relAfter := len(meta.released)
+		syncAfterNote := meta.syncCalls
+		meta.mu.Unlock()
+		if relAfter != relBefore || syncAfterNote != syncBefore {
+			t.Fatalf("NoteDropKillsLeft performed Meta I/O: released %d->%d syncs %d->%d", relBefore, relAfter, syncBefore, syncAfterNote)
+		}
+		if wakes.Load() == 0 {
+			t.Fatal("NoteDropKillsLeft did not wake settlement worker")
+		}
+		if owed, serr := l.leases.Settle(t.Context()); serr != nil || owed {
+			t.Fatalf("post-NoteDropKillsLeft Settle = (%t, %v), want (false, nil)", owed, serr)
+		}
+		meta.mu.Lock()
+		if meta.syncCalls != syncBefore+1 {
+			meta.mu.Unlock()
+			t.Fatalf("post-NoteDropKillsLeft Settle syncCalls %d -> %d, want +1", syncBefore, meta.syncCalls)
+		}
+		meta.mu.Unlock()
+	})
+
+	t.Run("terminal_dml_chunk_unknown_discarded_emits_nothing_and_stays_clean", func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		var logBuf bytes.Buffer
+		l := newEnv(t, true).start(t, clk)
+		l.logger = logging.New(&logBuf, slog.LevelInfo)
+		meta := attachRecordingLeaseTracker(l)
+		var wakes atomic.Int32
+		l.leases = joblease.NewTracker(shardmap.GlobalID, true, meta, openLeaseView(l), func() { wakes.Add(1) })
+		batch(t, l, step("CREATE TABLE disc_dml (id INT64, v INT64, PRIMARY KEY (id))"))
+		if _, _, err := l.StartJob(t.Context(), StartJobRequest{
+			SQL: "START JOB UPDATE disc_dml SET v = 1",
+			Cap: internalcap.MintLoopbackJob(),
+		}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if owed, serr := l.leases.Settle(t.Context()); serr != nil || owed {
+			t.Fatalf("initial Settle = (%t, %v), want (false, nil)", owed, serr)
+		}
+		origAdj := l.adj
+		stopped := make(chan struct{})
+		tk := logentry.NewTicket(1, 550)
+		l.adj = &interceptCommitAdj{
+			Adjudicator: origAdj,
+			commitFn: func(context.Context, commitrequest.Request) (commitrequest.Answer, error) {
+				return commitrequest.Answer{Kind: commitrequest.Unknown, LSN: 550, Ticket: tk}, nil
+			},
+			stoppedForFn: func(logentry.Term) <-chan struct{} { return stopped },
+		}
+		logBuf.Reset()
+		wakes.Store(0)
+		meta.mu.Lock()
+		syncBefore := meta.syncCalls
+		meta.mu.Unlock()
+
+		out := listAndRunOneDMLChunk(t, l, 10)
+		l.adj = origAdj
+		if _, ok := out.(DMLChunkConflict); !ok {
+			t.Fatalf("Unknown terminal chunk = %#v, want DMLChunkConflict", out)
+		}
+		close(stopped)
+		l.pendingAudits.Flush(tk.LSN())
+		if got := countEventLines(logBuf.String(), "job_state_changed"); got != 0 {
+			t.Fatalf("discarded terminal DML emitted %d job_state_changed lines: %s", got, logBuf.String())
+		}
+		if wakes.Load() != 0 {
+			t.Fatalf("discarded terminal DML woke settlement worker %d times", wakes.Load())
+		}
+		if owed, serr := l.leases.Settle(t.Context()); serr != nil || owed {
+			t.Fatalf("Settle after discarded terminal DML = (%t, %v), want (false, nil)", owed, serr)
+		}
+		meta.mu.Lock()
+		if meta.syncCalls != syncBefore {
+			meta.mu.Unlock()
+			t.Fatalf("discarded terminal DML triggered %d Meta.Sync calls", meta.syncCalls-syncBefore)
+		}
+		meta.mu.Unlock()
+	})
+}
+
+type leaseScanStorage struct {
+	Storage
+	targetPrefix []byte
+	scans        atomic.Int64
+	scannedKeys  atomic.Int64
+}
+
+func (s *leaseScanStorage) View() (View, error) {
+	v, err := s.Storage.View()
+	if err != nil {
+		return nil, err
+	}
+	return &leaseScanView{View: v, owner: s}, nil
+}
+
+type leaseScanView struct {
+	View
+	owner *leaseScanStorage
+}
+
+func (v *leaseScanView) Scan(lower, upper []byte, fn func(key, value []byte) error) error {
+	match := bytes.Equal(lower, v.owner.targetPrefix)
+	if match {
+		v.owner.scans.Add(1)
+	}
+	return v.View.Scan(lower, upper, func(key, value []byte) error {
+		if match {
+			v.owner.scannedKeys.Add(1)
+		}
+		return fn(key, value)
+	})
+}
+
+func TestRealTrackerWorkMeterFlatAcrossChunkCounts(t *testing.T) {
+	sizes := workmeter.Sizes{Small: 4, Large: 40}
+	type counts struct {
+		midScans2a uint64
+		midKeys2a  uint64
+		midScans29 uint64
+		midKeys29  uint64
+	}
+	measure := func(t *testing.T, chunks int) counts {
+		t.Helper()
+		e := newMultiEnv(t)
+		e.ddl(step("CREATE TABLE wm_t (id INT64, v INT64, PRIMARY KEY (id))"))
+		metaProc := e.query
+		shardID := shardmap.GlobalID
+		tenantProc := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+		batch(t, tenantProc, step("CREATE TABLE wm_t (id INT64, v INT64, PRIMARY KEY (id))"))
+		var vals []string
+		for i := 1; i <= chunks; i++ {
+			vals = append(vals, fmt.Sprintf("(%d, 0)", i))
+		}
+		if _, err := tenantProc.ExecuteTx(t.Context(), tenant.Key{}, []Step{
+			step("INSERT INTO wm_t (id, v) VALUES " + strings.Join(vals, ",")),
+		}, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		wired := &twoJobRouter{
+			ShardRouter: e.router,
+			meta:        procShard{Shard: e.router.meta, proc: metaProc},
+			global:      procShard{Shard: e.router.global, proc: tenantProc},
+			data:        []Shard{procShard{Shard: e.router.dataShards[0], proc: tenantProc}},
+		}
+		metaProc.router = wired
+		defer func() { metaProc.router = e.router }()
+		scan2a := &leaseScanStorage{Storage: tenantProc.storage, targetPrefix: keys.ActiveDmlJob.Tag()}
+		scan29 := &leaseScanStorage{Storage: metaProc.storage, targetPrefix: keys.TableJobLease.Tag()}
+		tenantProc.storage = scan2a
+		metaProc.storage = scan29
+		tenantProc.leases = joblease.NewTracker(shardID, true, metaLeaseClient{router: wired}, openLeaseView(tenantProc), nil)
+		coord := NewJobCoordinator(metaProc)
+
+		// Separate term-start initialization from mid-run settlement.
+		if owed, paused, err := coord.SettleShardTableJobLeases(t.Context(), shardID); err != nil || paused || owed {
+			t.Fatalf("init Settle = (%t, %t, %v), want (false, false, nil)", owed, paused, err)
+		}
+		init2a := scan2a.scans.Load()
+		init29 := scan29.scans.Load()
+		if init2a != 1 || init29 != 1 {
+			t.Fatalf("init scans = (0x2a:%d, 0x29:%d), want (1, 1)", init2a, init29)
+		}
+		scan2a.scans.Store(0)
+		scan2a.scannedKeys.Store(0)
+		scan29.scans.Store(0)
+		scan29.scannedKeys.Store(0)
+
+		tblID := tableIDOf(t, tenantProc, "wm_t")
+		res, _, err := tenantProc.StartJob(t.Context(), StartJobRequest{
+			SQL: "START JOB UPDATE wm_t SET v = 1",
+			Cap: internalcap.MintLoopbackJob(),
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		jid := parseJobIDTest(t, res.JobID)
+		tasks, err := NewJobCoordinator(tenantProc).ListShardActiveDMLJobs(t.Context(), shardmap.GlobalID)
+		if err != nil || len(tasks) != 1 {
+			t.Fatalf("ListShardActiveDMLJobs = (%+v, %v)", tasks, err)
+		}
+		// Run chunks one row at a time, calling SettleShardTableJobLeases on
+		// every chunk step just like jobrunner.shardStep does. Force one
+		// mid-run NoteDropKillsLeft on an unrelated job ID so mid-run
+		// settlement executes strictly > 0 times without dropping the live job.
+		unrelated := parseJobIDTest(t, "01950000-0000-7000-8000-0000000000fe")
+		for i := range chunks {
+			if i == chunks/2 {
+				NoteDropKillsLeft(tenantProc, []KilledJob{{JobID: unrelated, TableIDs: []ids.ObjectID{tblID}}})
+			}
+			if _, _, err := coord.SettleShardTableJobLeases(t.Context(), shardID); err != nil {
+				t.Fatalf("mid Settle %d: %v", i, err)
+			}
+			out, err := NewJobCoordinator(tenantProc).ExecuteDMLChunk(t.Context(), shardmap.GlobalID, tasks[0], 1)
+			if err != nil {
+				t.Fatalf("chunk %d: %v", i, err)
+			}
+			if _, ok := out.(DMLChunkAdvanced); !ok {
+				t.Fatalf("chunk %d outcome = %#v, want DMLChunkAdvanced", i, out)
+			}
+		}
+		_ = jid
+		if scan2a.scans.Load() == 0 || scan29.scans.Load() == 0 {
+			t.Fatalf("expected positive mid-run settlement scans, got (0x2a:%d, 0x29:%d)", scan2a.scans.Load(), scan29.scans.Load())
+		}
+		return counts{
+			midScans2a: uint64(scan2a.scans.Load()),
+			midKeys2a:  uint64(scan2a.scannedKeys.Load()),
+			midScans29: uint64(scan29.scans.Load()),
+			midKeys29:  uint64(scan29.scannedKeys.Load()),
+		}
+	}
+	var gotSmall, gotLarge counts
+	workmeter.Check(t, "mid_run_0x2a_scans", sizes, workmeter.Flat{Slack: 0}, func(chunks int) uint64 {
+		c := measure(t, chunks)
+		if chunks == sizes.Small {
+			gotSmall = c
+		} else {
+			gotLarge = c
+		}
+		return c.midScans2a
+	})
+	if gotSmall.midKeys2a == 0 || gotSmall.midKeys29 == 0 {
+		t.Fatalf("expected positive mid-run scanned keys, got small=%+v", gotSmall)
+	}
+	if gotSmall.midKeys2a != gotLarge.midKeys2a || gotSmall.midScans29 != gotLarge.midScans29 || gotSmall.midKeys29 != gotLarge.midKeys29 {
+		t.Fatalf("scanned counters scaled with chunks: small=%+v large=%+v", gotSmall, gotLarge)
+	}
 }

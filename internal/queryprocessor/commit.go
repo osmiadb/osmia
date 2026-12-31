@@ -252,6 +252,16 @@ type commitResult struct {
 	committed      bool
 }
 
+type killedDMLJob struct {
+	jobID    ids.JobID
+	tableIDs []ids.ObjectID
+}
+
+type commitEffects struct {
+	events []jobEvent
+	killed []killedDMLJob
+}
+
 // commitCatalog commits tx, and returns when the State Machine applied its
 // entry. It sends the commit request of tx with send. A transaction that wrote
 // nothing sends no request, and never conflicts.
@@ -280,16 +290,9 @@ type commitResult struct {
 //
 // The entry joins the group of the entries that the Journal makes durable
 // together, so the commits that arrive together share one sync.
-type killedDMLJob struct {
-	jobID    ids.JobID
-	tableIDs []ids.ObjectID
-}
-
-func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, diskFullPolicy commitrequest.DiskFullPolicy, ca *commitAuth, jobEvents ...jobEvent) (commitResult, error) {
-	return p.commitCatalogWithKilledDML(ctx, tx, send, diskFullPolicy, ca, nil, jobEvents...)
-}
-
-func (p *Processor) commitCatalogWithKilledDML(ctx context.Context, tx *txn.Tx, send send, diskFullPolicy commitrequest.DiskFullPolicy, ca *commitAuth, killed []killedDMLJob, jobEvents ...jobEvent) (commitResult, error) {
+func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, diskFullPolicy commitrequest.DiskFullPolicy, ca *commitAuth, effects commitEffects) (commitResult, error) {
+	jobEvents := effects.events
+	killed := effects.killed
 	if err := tx.CheckLive(); err != nil {
 		return commitResult{}, abort(tx, err)
 	}

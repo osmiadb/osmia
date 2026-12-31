@@ -103,7 +103,7 @@ func TestOnClientWriteVerifyCommitAuthPreconditionAndStopPoints(t *testing.T) {
 	_, err = f.l.commitCatalog(t.Context(), txPre, f.l.adj.Commit, commitrequest.DiskFullRejectClient, &commitAuth{
 		principal: appCap.Principal(),
 		tenant:    f.tn,
-	})
+	}, commitEffects{})
 	wantReason(t, "tx.Request failing precondition", err, reasons.ObjectNotFound)
 	if calls != 0 {
 		t.Fatalf("failing tx.Request precondition invoked onClientWrite %d times, want 0", calls)
@@ -146,7 +146,7 @@ func TestOnClientWriteVerifyCommitAuthPreconditionAndStopPoints(t *testing.T) {
 		privileges: []idempotency.PrivilegeEntry{
 			idempotency.ObjectPrivilege(idempotency.PrivTargetTable, authz.PrivInsert, catalog.PublicID, rTarget.ID),
 		},
-	})
+	}, commitEffects{})
 	wantReason(t, "direct commitCatalog revoked auth", err, reasons.PermissionDenied)
 	if calls != 0 {
 		t.Fatalf("direct commitCatalog verifyCommitAuth PERMISSION_DENIED invoked onClientWrite %d times, want 0", calls)
@@ -188,7 +188,7 @@ func TestOnClientWriteVerifyCommitAuthPreconditionAndStopPoints(t *testing.T) {
 	if err := tx.Put([]byte("internal-test-key"), []byte("v")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.l.commitCatalog(t.Context(), tx, f.l.adj.Commit, commitrequest.DiskFullAllowInternal, nil); err != nil {
+	if _, err := f.l.commitCatalog(t.Context(), tx, f.l.adj.Commit, commitrequest.DiskFullAllowInternal, nil, commitEffects{}); err != nil {
 		t.Fatal(err)
 	}
 	if calls != 0 {
@@ -211,7 +211,7 @@ func TestOnClientWriteVerifyCommitAuthPreconditionAndStopPoints(t *testing.T) {
 	_, err = f.l.commitCatalog(t.Context(), tx2, func(context.Context, commitrequest.Request) (commitrequest.Answer, error) {
 		sent = true
 		return commitrequest.Answer{}, nil
-	}, commitrequest.DiskFullRejectClient, &commitAuth{principal: appCap.Principal(), tenant: f.tn})
+	}, commitrequest.DiskFullRejectClient, &commitAuth{principal: appCap.Principal(), tenant: f.tn}, commitEffects{})
 	if !errors.Is(err, markErr) {
 		t.Fatalf("commitCatalog err = %v, want %v", err, markErr)
 	}
@@ -233,7 +233,7 @@ func TestOnClientWriteVerifyCommitAuthPreconditionAndStopPoints(t *testing.T) {
 	}
 	_, err = f.l.commitCatalog(t.Context(), tx3, func(context.Context, commitrequest.Request) (commitrequest.Answer, error) {
 		return commitrequest.Answer{}, sendErr
-	}, commitrequest.DiskFullRejectClient, &commitAuth{principal: appCap.Principal(), tenant: f.tn})
+	}, commitrequest.DiskFullRejectClient, &commitAuth{principal: appCap.Principal(), tenant: f.tn}, commitEffects{})
 	if !errors.Is(err, sendErr) {
 		t.Fatalf("commitCatalog send err = %v, want %v", err, sendErr)
 	}

@@ -674,3 +674,216 @@ type callbackView struct {
 func (v *callbackView) LSN() logentry.LSN                                        { return 1 }
 func (v *callbackView) Get([]byte) ([]byte, bool, error)                         { return nil, false, nil }
 func (v *callbackView) Scan(_, _ []byte, fn func(key, value []byte) error) error { return v.scanFn(fn) }
+
+func TestTrackerCrossTermAcquireErrorAndReleaseErrorMarkDirty(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		failAcq   bool
+		wantCause error
+	}{
+		{name: "acquire_error", failAcq: true, wantCause: errors.New("acquire lost after meta commit")},
+		{name: "release_error", failAcq: false, wantCause: errors.New("compensating release failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const tblID ids.ObjectID = 93
+				meta := newSettlementMeta()
+				entered := make(chan struct{})
+				release := make(chan struct{})
+				var wakes atomic.Int32
+
+				meta.onAcquire = func(_ context.Context, id ids.ObjectID, _ ids.ShardID) (ids.LeaseEpoch, error) {
+					close(entered)
+					<-release
+					// Store key with epoch > term 2's ReadBound (0).
+					meta.storeLease(id, 5)
+					if tc.failAcq {
+						return 0, tc.wantCause
+					}
+					return 5, nil
+				}
+				meta.onRelease = func(context.Context, ids.ObjectID, ids.ShardID, ids.LeaseEpoch) error {
+					return tc.wantCause
+				}
+
+				tr := NewTracker("shard_1", false, meta, emptyView, func() { wakes.Add(1) })
+				if owed, err := tr.Settle(t.Context()); err != nil || owed {
+					t.Fatalf("term 1 initial Settle = (%t, %v), want (false, nil)", owed, err)
+				}
+				regWorker := testworkers.Start(1, func(int) error {
+					_, err := tr.BeginRegistration(t.Context(), makeJobID(t, 21), []ids.ObjectID{tblID})
+					return err
+				})
+				<-entered
+
+				// Lose and regain leadership: term 2 settles cleanly before term 1 Acquire returns.
+				tr.Reset()
+				owed, err := tr.Settle(t.Context())
+				if err != nil || owed {
+					close(release)
+					_ = regWorker.Wait()
+					t.Fatalf("term 2 clean Settle = (%t, %v), want (false, nil)", owed, err)
+				}
+				wakes.Store(0)
+				syncsBefore := meta.getSyncCalls()
+				close(release)
+				regErr := regWorker.Wait()
+				if !errors.Is(regErr, ErrTrackerReset) || !errors.Is(regErr, tc.wantCause) {
+					t.Fatalf("BeginRegistration err = %v, want join(ErrTrackerReset, %v)", regErr, tc.wantCause)
+				}
+				if wakes.Load() == 0 {
+					t.Fatal("cross-term Acquire/Release error did not wake term 2 worker")
+				}
+				owed, err = tr.Settle(t.Context())
+				if err != nil || owed {
+					t.Fatalf("term 2 re-Settle = (%t, %v), want (false, nil)", owed, err)
+				}
+				if meta.getSyncCalls() != syncsBefore+1 {
+					t.Fatalf("term 2 re-Settle syncCalls %d -> %d, want +1", syncsBefore, meta.getSyncCalls())
+				}
+				if _, exists := meta.hasLease(tblID); exists {
+					t.Fatal("stranded 0x29 key survived term 2 re-Settle")
+				}
+			})
+		})
+	}
+}
+
+func TestTrackerUnresolvedGuardsAcquiringInflightAndTouchDuringScan(t *testing.T) {
+	t.Run("acquiring_slot_keeps_settle_owed", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			const tblID ids.ObjectID = 61
+			meta := newSettlementMeta()
+			acqEntered := make(chan struct{})
+			acqRelease := make(chan struct{})
+			meta.onAcquire = func(_ context.Context, id ids.ObjectID, _ ids.ShardID) (ids.LeaseEpoch, error) {
+				close(acqEntered)
+				<-acqRelease
+				meta.storeLease(id, 1)
+				return 1, nil
+			}
+			tr := NewTracker("shard_1", false, meta, emptyView, nil)
+			if owed, err := tr.Settle(t.Context()); err != nil || owed {
+				t.Fatalf("initial Settle = (%t, %v), want (false, nil)", owed, err)
+			}
+			var reg *Registration
+			w := testworkers.Start(1, func(int) error {
+				var err error
+				reg, err = tr.BeginRegistration(t.Context(), makeJobID(t, 31), []ids.ObjectID{tblID})
+				return err
+			})
+			<-acqEntered
+			// Mark unsettled while slot.acquiring is true; Settle must stay owed.
+			tr.NoteUnsettled()
+			owed, err := tr.Settle(t.Context())
+			if err != nil || !owed {
+				close(acqRelease)
+				_ = w.Wait()
+				t.Fatalf("Settle during acquiring = (%t, %v), want (true, nil)", owed, err)
+			}
+			close(acqRelease)
+			if err := w.Wait(); err != nil {
+				t.Fatal(err)
+			}
+			if err := reg.Resolve(t.Context(), OutcomeAborted{}); err != nil {
+				t.Fatal(err)
+			}
+			owed, err = tr.Settle(t.Context())
+			if err != nil || owed {
+				t.Fatalf("post-abort Settle = (%t, %v), want (false, nil)", owed, err)
+			}
+		})
+	})
+
+	t.Run("inflight_slot_keeps_settle_owed", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			const tblID ids.ObjectID = 62
+			meta := newSettlementMeta()
+			tr := NewTracker("shard_1", false, meta, emptyView, nil)
+			reg, err := tr.BeginRegistration(t.Context(), makeJobID(t, 32), []ids.ObjectID{tblID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Mark unsettled while inflightJobs is held (acquiring is false).
+			tr.NoteUnsettled()
+			owed, err := tr.Settle(t.Context())
+			if err != nil || !owed {
+				_ = reg.Resolve(t.Context(), OutcomeAborted{})
+				t.Fatalf("Settle during inflightJobs = (%t, %v), want (true, nil)", owed, err)
+			}
+			if err := reg.Resolve(t.Context(), OutcomeAborted{}); err != nil {
+				t.Fatal(err)
+			}
+			owed, err = tr.Settle(t.Context())
+			if err != nil || owed {
+				t.Fatalf("post-Resolve Settle = (%t, %v), want (false, nil)", owed, err)
+			}
+		})
+	})
+
+	t.Run("touch_during_scan_keeps_settle_owed", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			const tblID ids.ObjectID = 63
+			meta := newSettlementMeta()
+			viewEntered := make(chan struct{})
+			viewRelease := make(chan struct{})
+			var holdOnce atomic.Bool
+			var armHold atomic.Bool
+
+			tr := NewTracker("shard_1", false, meta, func(context.Context) (View, error) {
+				if armHold.Load() && holdOnce.CompareAndSwap(false, true) {
+					close(viewEntered)
+					<-viewRelease
+				}
+				return memView{lsn: 1, data: map[string][]byte{}}, nil
+			}, nil)
+			// Establish a cached epoch for tblID so J2 hits slot.epoch without
+			// calling Acquire (so dirtyGen stays equal to snapGen).
+			reg1, err := tr.BeginRegistration(t.Context(), makeJobID(t, 33), []ids.ObjectID{tblID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := reg1.Resolve(t.Context(), OutcomeCommitted{}); err != nil {
+				t.Fatal(err)
+			}
+			if owed, err := tr.Settle(t.Context()); err != nil || owed {
+				t.Fatalf("baseline Settle = (%t, %v), want (false, nil)", owed, err)
+			}
+			// Mark dirty once so Settle enters openView and pauses during scan.
+			tr.NoteUnsettled()
+			armHold.Store(true)
+			var settleOwed bool
+			sw := testworkers.Start(1, func(int) error {
+				var serr error
+				settleOwed, serr = tr.Settle(t.Context())
+				return serr
+			})
+			<-viewEntered
+			// Touch tblID via a cached-epoch registration while Settle scans;
+			// neither acquireTable nor Resolve calls markDirtyLocked because
+			// dirtyGen == startGen, so only t.touched keeps Settle owed.
+			reg2, err := tr.BeginRegistration(t.Context(), makeJobID(t, 34), []ids.ObjectID{tblID})
+			if err != nil {
+				close(viewRelease)
+				_ = sw.Wait()
+				t.Fatal(err)
+			}
+			if err := reg2.Resolve(t.Context(), OutcomeCommitted{}); err != nil {
+				close(viewRelease)
+				_ = sw.Wait()
+				t.Fatal(err)
+			}
+			close(viewRelease)
+			if err := sw.Wait(); err != nil {
+				t.Fatal(err)
+			}
+			if !settleOwed {
+				t.Fatal("Settle advanced settledGen despite touch during scan")
+			}
+			owed, err := tr.Settle(t.Context())
+			if err != nil || owed {
+				t.Fatalf("follow-up clean Settle = (%t, %v), want (false, nil)", owed, err)
+			}
+		})
+	})
+}

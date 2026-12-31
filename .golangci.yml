@@ -226,7 +226,7 @@ linters:
         text: time\.(Now|Since|Until|Sleep|NewTimer|AfterFunc)
       # The walk visits each error of the tree itself, so it inspects each
       # node's own Unwrap methods rather than calling errors.As.
-      - path: ^internal/process/halt/halt\.go$
+      - path: ^internal/dberr/tree\.go$
         linters:
           - errorlint
         text: type switch on error will fail on wrapped errors

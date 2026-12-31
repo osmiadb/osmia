@@ -127,7 +127,7 @@ func commitKVOnAdj(t *testing.T, p *Processor, adj Adjudicator, puts ...logentry
 			t.Fatal(err)
 		}
 	}
-	if _, err := p.commitCatalog(t.Context(), tx, adj.Commit, commitrequest.DiskFullAllowInternal, nil); err != nil {
+	if _, err := p.commitCatalog(t.Context(), tx, adj.Commit, commitrequest.DiskFullAllowInternal, nil, commitEffects{}); err != nil {
 		t.Fatal(err)
 	}
 }

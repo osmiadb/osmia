@@ -958,7 +958,7 @@ func (c *JobCoordinator) failDMLJob(ctx context.Context, p *Processor, shardID i
 		if evErr != nil {
 			return nil, abort(tx, evErr)
 		}
-		_, cerr = p.commitCatalog(ctx, tx, p.adj.Commit, commitrequest.DiskFullAllowInternal, nil, evs...)
+		_, cerr = p.commitCatalog(ctx, tx, p.adj.Commit, commitrequest.DiskFullAllowInternal, nil, commitEffects{events: evs})
 		if cf, isConflict := errors.AsType[conflictError](cerr); isConflict {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()

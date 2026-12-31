@@ -604,7 +604,7 @@ func TestSweepOrphanProgressConfirmsMetaAndPreservesNonTerminal(t *testing.T) {
 	if err := tx.Put(orphanProgKey, orphanVal); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := l.commitCatalog(t.Context(), tx, l.adj.Commit, commitrequest.DiskFullAllowInternal, nil); err != nil {
+	if _, err := l.commitCatalog(t.Context(), tx, l.adj.Commit, commitrequest.DiskFullAllowInternal, nil, commitEffects{}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -825,7 +825,7 @@ func TestJobTimestampsLimitsPrivilegeLossAndDroppedSpans(t *testing.T) {
 	if err := tx.Put(catalog.DescriptorKey(bigDef.ID), bigEnc); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := l.commitCatalog(t.Context(), tx, l.adj.Commit, commitrequest.DiskFullAllowInternal, nil); err != nil {
+	if _, err := l.commitCatalog(t.Context(), tx, l.adj.Commit, commitrequest.DiskFullAllowInternal, nil, commitEffects{}); err != nil {
 		t.Fatal(err)
 	}
 	_, _, err = l.StartJob(t.Context(), StartJobRequest{

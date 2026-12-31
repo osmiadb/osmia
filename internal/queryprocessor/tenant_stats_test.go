@@ -388,7 +388,7 @@ func TestTenantStatsBuildAgainRefreshesWriteBytes(t *testing.T) {
 		rebuiltCat = logentry.LSN(req.BaseCatalogVersion)
 		return commitrequest.Answer{Kind: commitrequest.Committed, LSN: bumpedVer + 1}, nil
 	}
-	cr, err := l.commitCatalog(t.Context(), tx, retrySend, commitrequest.DiskFullRejectClient, nil)
+	cr, err := l.commitCatalog(t.Context(), tx, retrySend, commitrequest.DiskFullRejectClient, nil, commitEffects{})
 	if err != nil {
 		t.Fatalf("commitCatalog after BuildAgain failed: %v", err)
 	}

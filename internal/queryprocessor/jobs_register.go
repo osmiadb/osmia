@@ -278,7 +278,7 @@ func startDDLJobOnce(p *Processor, ctx context.Context, req StartJobRequest, par
 	}
 	txAcct := tx.Account()
 	txOpen = false
-	cr, err := p.commitCatalog(ctx, tx, withJobCommitTime(p.adj.Commit, jobKey, rec, eff.CommitTimeFill), commitrequest.DiskFullRejectClient, ca, evs...)
+	cr, err := p.commitCatalog(ctx, tx, withJobCommitTime(p.adj.Commit, jobKey, rec, eff.CommitTimeFill), commitrequest.DiskFullRejectClient, ca, commitEffects{events: evs})
 	if err != nil {
 		if _, isConflict := errors.AsType[conflictError](err); !isConflict {
 			recordOutcome(err, txAcct)

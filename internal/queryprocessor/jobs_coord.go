@@ -634,7 +634,7 @@ func (c *JobCoordinator) promoteDDLJobOnce(ctx context.Context, jobID ids.JobID,
 		return StageTransitionResult{}, err
 	}
 	txOpen = false
-	cr, err := c.meta.commitCatalog(ctx, tx, c.meta.adj.Commit, commitrequest.DiskFullAllowInternal, nil)
+	cr, err := c.meta.commitCatalog(ctx, tx, c.meta.adj.Commit, commitrequest.DiskFullAllowInternal, nil, commitEffects{})
 	if err != nil {
 		return StageTransitionResult{}, err
 	}
@@ -725,7 +725,7 @@ func (c *JobCoordinator) finalizeDDLJobOnce(ctx context.Context, jobID ids.JobID
 		return StageTransitionResult{}, err
 	}
 	txOpen = false
-	cr, err := c.meta.commitCatalog(ctx, tx, withJobCommitTime(c.meta.adj.Commit, jobKey, nextRec, eff.CommitTimeFill), commitrequest.DiskFullAllowInternal, nil, evs...)
+	cr, err := c.meta.commitCatalog(ctx, tx, withJobCommitTime(c.meta.adj.Commit, jobKey, nextRec, eff.CommitTimeFill), commitrequest.DiskFullAllowInternal, nil, commitEffects{events: evs})
 	if err != nil {
 		return StageTransitionResult{}, err
 	}
@@ -816,7 +816,7 @@ func (c *JobCoordinator) failDDLJobOnce(ctx context.Context, jobID ids.JobID, ta
 		return StageTransitionResult{}, err
 	}
 	txOpen = false
-	cr, err := c.meta.commitCatalog(ctx, tx, withJobCommitTime(c.meta.adj.Commit, jobKey, nextRec, eff.CommitTimeFill), commitrequest.DiskFullAllowInternal, nil, evs...)
+	cr, err := c.meta.commitCatalog(ctx, tx, withJobCommitTime(c.meta.adj.Commit, jobKey, nextRec, eff.CommitTimeFill), commitrequest.DiskFullAllowInternal, nil, commitEffects{events: evs})
 	if err != nil {
 		return StageTransitionResult{}, err
 	}
@@ -875,7 +875,7 @@ func (c *JobCoordinator) updateJobProgressOnce(ctx context.Context, jobID ids.Jo
 		return err
 	}
 	txOpen = false
-	_, err = c.meta.commitCatalog(ctx, tx, c.meta.adj.Commit, commitrequest.DiskFullAllowInternal, nil)
+	_, err = c.meta.commitCatalog(ctx, tx, c.meta.adj.Commit, commitrequest.DiskFullAllowInternal, nil, commitEffects{})
 	return err
 }
 
@@ -1057,7 +1057,7 @@ func (c *JobCoordinator) SweepOrphanProgress(ctx context.Context, shardID ids.Sh
 			}
 			return opt.Some(0), nil
 		}
-		_, err = p.commitCatalog(ctx, tx, p.adj.Commit, commitrequest.DiskFullAllowInternal, nil)
+		_, err = p.commitCatalog(ctx, tx, p.adj.Commit, commitrequest.DiskFullAllowInternal, nil, commitEffects{})
 		if cf, isConflict := errors.AsType[conflictError](err); isConflict {
 			if ctx.Err() != nil {
 				return opt.None[int](), ctx.Err()

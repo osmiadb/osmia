@@ -575,7 +575,7 @@ func controlJobOnce(
 			}
 		}
 		txOpen = false
-		cr, err := owner.commitCatalog(ctx, tx, sendFn, commitrequest.DiskFullAdmitClient, ca, evs...)
+		cr, err := owner.commitCatalog(ctx, tx, sendFn, commitrequest.DiskFullAdmitClient, ca, commitEffects{events: evs})
 		if err != nil {
 			if _, isFence := errors.AsType[*commitrequest.FenceRejected](err); isFence {
 				return ControlJobResult{}, true, owner.fenceError(tn, err)
@@ -684,7 +684,7 @@ func controlJobOnce(
 			}
 		}
 		txOpen = false
-		cr, err := owner.commitCatalog(ctx, tx, sendFn, commitrequest.DiskFullRejectClient, ca, evs...)
+		cr, err := owner.commitCatalog(ctx, tx, sendFn, commitrequest.DiskFullRejectClient, ca, commitEffects{events: evs})
 		if err != nil {
 			if _, isFence := errors.AsType[*commitrequest.FenceRejected](err); isFence {
 				return ControlJobResult{}, true, owner.fenceError(tn, err)
@@ -850,7 +850,7 @@ func controlJobOnce(
 		if len(dmlTablesToRelease) > 0 {
 			killedDML = []killedDMLJob{{jobID: jobID, tableIDs: dmlTablesToRelease}}
 		}
-		cr, err := owner.commitCatalogWithKilledDML(ctx, tx, sendFn, commitrequest.DiskFullAdmitClient, ca, killedDML, evs...)
+		cr, err := owner.commitCatalog(ctx, tx, sendFn, commitrequest.DiskFullAdmitClient, ca, commitEffects{events: evs, killed: killedDML})
 		if err != nil {
 			if _, isFence := errors.AsType[*commitrequest.FenceRejected](err); isFence {
 				return ControlJobResult{}, true, owner.fenceError(tn, err)

@@ -773,12 +773,8 @@ func (s *Syncer) commitCatalog(ctx context.Context, sh Shard, snapshot, version 
 			if werr := sh.WaitAppliedLSN(ctx, ans.LSN); werr != nil {
 				if len(killed) > 0 {
 					postCommit = func(pctx context.Context) {
-						if sh.EmitDropKillEvents != nil {
-							sh.EmitDropKillEvents(context.WithoutCancel(pctx), killed)
-						}
-						if sh.NoteDropKillsLeft != nil {
-							sh.NoteDropKillsLeft(killed)
-						}
+						sh.EmitDropKillEvents(context.WithoutCancel(pctx), killed)
+						sh.NoteDropKillsLeft(killed)
 					}
 				}
 				return werr
@@ -792,7 +788,7 @@ func (s *Syncer) commitCatalog(ctx context.Context, sh Shard, snapshot, version 
 			}
 			if len(killed) > 0 || onApplied != nil {
 				postCommit = func(pctx context.Context) {
-					if len(killed) > 0 && sh.EmitDropKillEvents != nil {
+					if len(killed) > 0 {
 						sh.EmitDropKillEvents(context.WithoutCancel(pctx), killed)
 					}
 					if onApplied != nil {
@@ -825,23 +821,16 @@ func (s *Syncer) commitCatalog(ctx context.Context, sh Shard, snapshot, version 
 			return shardcommit.Again, nil
 		},
 	})
-	if ans.Kind == commitrequest.Unknown && len(lastKilled) > 0 && !ans.Ticket.IsZero() && sh.AddPendingAudit != nil {
+	if ans.Kind == commitrequest.Unknown && len(lastKilled) > 0 && !ans.Ticket.IsZero() {
 		killed := lastKilled
 		eventCtx := context.WithoutCancel(ctx)
-		var stopped <-chan struct{}
-		if sh.StoppedFor != nil {
-			stopped = sh.StoppedFor(ans.Ticket.Term())
-		}
+		stopped := sh.StoppedFor(ans.Ticket.Term())
 		sh.AddPendingAudit(ans.Ticket.LSN(), stopped, func(applied bool) {
 			if !applied {
 				return
 			}
-			if sh.EmitDropKillEvents != nil {
-				sh.EmitDropKillEvents(eventCtx, killed)
-			}
-			if sh.NoteDropKillsLeft != nil {
-				sh.NoteDropKillsLeft(killed)
-			}
+			sh.EmitDropKillEvents(eventCtx, killed)
+			sh.NoteDropKillsLeft(killed)
 		})
 	}
 	if err != nil {

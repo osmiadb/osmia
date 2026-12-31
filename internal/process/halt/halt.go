@@ -247,34 +247,6 @@ func Detail(err error) string {
 // a long chain or a wide tree stays short.
 const maxChainTypes = 32
 
-type singleUnwrapper interface{ Unwrap() error }
-type multiUnwrapper interface{ Unwrap() []error }
-
-// VisitChildren calls fn for each non-nil error directly wrapped by err and
-// reports whether err wrapped at least one non-nil error.
-func VisitChildren(e error, fn func(error)) bool {
-	if e == nil {
-		return false
-	}
-	switch u := e.(type) { // the walk visits each error of the tree itself
-	case singleUnwrapper:
-		if inner := u.Unwrap(); inner != nil {
-			fn(inner)
-			return true
-		}
-	case multiUnwrapper:
-		visited := false
-		for _, c := range u.Unwrap() {
-			if c != nil {
-				visited = true
-				fn(c)
-			}
-		}
-		return visited
-	}
-	return false
-}
-
 // chainTypes returns the types of the errors of the tree of err, in the
 // order in which errors.Is visits them, such as *fmt.wrapError and
 // *errors.errorString. After maxChainTypes types, it ends with "...".
@@ -290,7 +262,7 @@ func chainTypes(err error) string {
 			return
 		}
 		names = append(names, reflect.TypeOf(e).String())
-		VisitChildren(e, visit)
+		dberr.VisitChildren(e, visit)
 	}
 	visit(err)
 	return strings.Join(names, ", ")

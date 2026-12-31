@@ -79,7 +79,7 @@ func putDirectJob(t *testing.T, p *Processor, rec jobfmt.JobRecord) {
 	if err := tx.Put(keyspace.JobKey(rec.ID), enc); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.commitCatalog(t.Context(), tx, p.adj.Commit, commitrequest.DiskFullAllowInternal, nil); err != nil {
+	if _, err := p.commitCatalog(t.Context(), tx, p.adj.Commit, commitrequest.DiskFullAllowInternal, nil, commitEffects{}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -679,7 +679,7 @@ func TestControlJobAndDropCascadeEmitEventBeforeBarrierAndRecoverUnknown(t *test
 			Ticket: ticket,
 			Err:    context.Canceled,
 		}, nil
-	}, commitrequest.DiskFullAllowInternal, nil, jobStateChangedEvent{id: jid, kind: jobfmt.JobKindDDL, state: jobfmt.JobStateKilled})
+	}, commitrequest.DiskFullAllowInternal, nil, commitEffects{events: []jobEvent{jobStateChangedEvent{id: jid, kind: jobfmt.JobKindDDL, state: jobfmt.JobStateKilled}}})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("Unknown commitCatalog err = %v, want context.Canceled", err)
 	}

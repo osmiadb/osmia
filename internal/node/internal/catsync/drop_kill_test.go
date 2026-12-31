@@ -705,8 +705,8 @@ func TestDropSyncReplacesKilledSliceHandlesWaitFailureAndUnknownTicket(t *testin
 						}
 						return nil
 					},
-					StoppedFor:      nil,
-					AddPendingAudit: nil,
+					StoppedFor:      func(logentry.Term) <-chan struct{} { return make(chan struct{}) },
+					AddPendingAudit: func(logentry.LSN, <-chan struct{}, func(bool)) {},
 					EmitDropKillEvents: func(_ context.Context, killed []queryprocessor.KilledJob) {
 						for _, kj := range killed {
 							emitted = append(emitted, kj.JobID)

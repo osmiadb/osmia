@@ -26,14 +26,16 @@
 //     the job into slot.committedJobs.
 //   - When releasing a table slot whose epoch is Some(ep), slot.epoch is
 //     cleared and the slot is removed from Tracker.slots before unlocking and
-//     calling MetaClient.Release(expectedEpoch).
+//     calling MetaClient.Release(expectedEpoch); NoteJobLeft instead removes
+//     the slot under Tracker.mu without calling MetaClient.Release and marks
+//     the tracker dirty so an owed Settle deletes 0x29.
 //   - An OutcomeUnknownIndeterminate resolution keeps its JobID and optional
 //     EntryLSN in slot.undecidedJobs so slot.empty stays false and 0x29 cannot
 //     be released by another job's abort or completion. Reconcile clears an
 //     undecided job only when it observes the job in 0x2a, or when the job is
 //     absent from 0x2a and EntryLSN is Some(lsn) with view.LSN() >= lsn. When
 //     EntryLSN is None, an absent undecided job stays held until observed in
-//     0x2a, released by ReleaseJob, or discarded by Reset.
+//     0x2a, released by ReleaseJob or NoteJobLeft, or discarded by Reset.
 //   - A newly constructed or Reset Tracker starts unreconciled.
 //     BeginRegistration runs (or awaits) an initial Reconcile before admitting
 //     any registration so an aborted registration cannot release a live job's
@@ -43,21 +45,23 @@
 //     and waitApplied) after being called so every commit resolved before
 //     touch recording started is visible in the scanned view. Reconcile never
 //     overwrites a slot mutated concurrently during the scan, excludes jobs
-//     recorded by ReleaseJob while reconciling > 0 (including nil-slot
-//     releases during an initial reconcile) from both committedJobs and
-//     SmallestJobID without dropping surviving sibling jobs on the table,
+//     recorded by ReleaseJob or NoteJobLeft while reconciling > 0 (including
+//     nil-slot releases during an initial reconcile) from both committedJobs
+//     and SmallestJobID without dropping surviving sibling jobs on the table,
 //     reports in-flight slots without an epoch in Protected, and passes the
 //     pre-snapshot bound to MetaClient.Sync so leases acquired after the
 //     snapshot are never deleted or downgraded.
-//   - ReleaseJob records (tableID, jobID) while reconciling > 0 even when the
-//     table slot is nil, and deletes jobID from committedJobs and
+//   - ReleaseJob and NoteJobLeft record (tableID, jobID) while reconciling > 0
+//     even when the table slot is nil, and delete jobID from committedJobs and
 //     undecidedJobs before checking inflightJobs so a killed job never leaves
 //     a phantom committed entry after Resolve(OutcomeCommitted) or an initial
 //     Reconcile.
 //   - Tracker tracks monotonic dirtyGen, settledGen, writerStarts, and
 //     activePeers for background lease settlement. A lost and regained
 //     leadership on one node is closed by rechecking termGen after
-//     MetaClient.Sync (including on error) and bumping dirtyGen. Across nodes,
+//     MetaClient.Sync (including on error) and in acquireTable after
+//     MetaClient.Acquire (on Acquire error or failed compensating Release),
+//     bumping dirtyGen and waking outside Tracker.mu. Across nodes,
 //     or when a Sync commit returns Unknown and applies after a later clean
 //     Settle, Meta's bound (LeaseEpoch, a Meta LSN) protects newer
 //     acquisitions only (epoch > bound) and does not fence an old Data Shard
@@ -584,14 +588,24 @@ func (t *Tracker) acquireTable(ctx, regCtx context.Context, gen uint64, jobID id
 	slot.wait = nil
 	close(waitCh)
 	if t.termGen != gen {
-		t.mu.Unlock()
-		if err == nil {
-			return 0, errors.Join(
-				ErrTrackerReset,
-				t.meta.Release(ctx, tableID, t.shardID, ep),
-			)
+		if err != nil {
+			// Meta may have committed 0x29 (possibly with epoch > term 2's
+			// ReadBound) before returning err; mark the new term dirty so its
+			// worker re-settles even if term 2 already ran a clean Settle.
+			shouldWake := t.markDirtyLocked()
+			t.mu.Unlock()
+			t.wakeIf(shouldWake)
+			return 0, errors.Join(ErrTrackerReset, err)
 		}
-		return 0, errors.Join(ErrTrackerReset, err)
+		t.mu.Unlock()
+		if relErr := t.meta.Release(ctx, tableID, t.shardID, ep); relErr != nil {
+			t.mu.Lock()
+			shouldWake := t.markDirtyLocked()
+			t.mu.Unlock()
+			t.wakeIf(shouldWake)
+			return 0, errors.Join(ErrTrackerReset, relErr)
+		}
+		return 0, ErrTrackerReset
 	}
 	t.markTouchedLocked(tableID)
 	if err != nil {

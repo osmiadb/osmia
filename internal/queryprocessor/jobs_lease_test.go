@@ -421,7 +421,7 @@ func TestCheckCrossTenantDMLSlotRecordsSpanAndConflictsWithAcquire(t *testing.T)
 		_ = tx.Close()
 		t.Fatal(err)
 	}
-	_, err = metaProc.commitCatalog(t.Context(), tx, metaProc.adj.Commit, commitrequest.DiskFullAllowInternal, nil)
+	_, err = metaProc.commitCatalog(t.Context(), tx, metaProc.adj.Commit, commitrequest.DiskFullAllowInternal, nil, commitEffects{})
 	if _, ok := errors.AsType[conflictError](err); !ok {
 		t.Fatalf("commit after concurrent Acquire = %v, want conflictError", err)
 	}
@@ -467,7 +467,7 @@ func commitDirectKV(t *testing.T, p *Processor, puts ...logentry.TablePut) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := p.commitCatalog(t.Context(), tx, p.adj.Commit, commitrequest.DiskFullAllowInternal, nil); err != nil {
+	if _, err := p.commitCatalog(t.Context(), tx, p.adj.Commit, commitrequest.DiskFullAllowInternal, nil, commitEffects{}); err != nil {
 		t.Fatal(err)
 	}
 }

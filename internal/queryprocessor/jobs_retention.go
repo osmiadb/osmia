@@ -395,7 +395,7 @@ func (c *JobCoordinator) DeleteShardJobs(ctx context.Context, shardID ids.ShardI
 		if n == 0 {
 			return 0, false, tx.Close()
 		}
-		_, cerr = p.commitCatalog(ctx, tx, p.adj.Commit, commitrequest.DiskFullAllowInternal, nil)
+		_, cerr = p.commitCatalog(ctx, tx, p.adj.Commit, commitrequest.DiskFullAllowInternal, nil, commitEffects{})
 		if cf, isConflict := errors.AsType[conflictError](cerr); isConflict {
 			if ctx.Err() != nil {
 				return 0, false, ctx.Err()

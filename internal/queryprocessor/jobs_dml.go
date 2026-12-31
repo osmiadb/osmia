@@ -522,7 +522,7 @@ func startDMLJobOnce(
 		}
 		return ans, serr
 	}
-	_, err = p.commitCatalog(commitCtx, tx, trackedSend, commitrequest.DiskFullRejectClient, ca, evs...)
+	_, err = p.commitCatalog(commitCtx, tx, trackedSend, commitrequest.DiskFullRejectClient, ca, commitEffects{events: evs})
 	if reg != nil {
 		resolved = true
 		outcome := joblease.OutcomeCommitted{}

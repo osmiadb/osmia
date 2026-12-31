@@ -54,8 +54,12 @@
 //   - PlaceholderCommitTime (ids.EpochMicros(math.MaxInt64)) marks commit
 //     timestamps awaiting FillCommitTime.
 //   - JobEvent, ReservationEffect, CommitTimeFill, and Command are sealed
-//     interfaces with unexported marker methods; nil or unknown variants are
-//     rejected.
+//     interfaces with unexported marker methods. Next rejects nil or unknown
+//     Command values, and FillCommitTime rejects nil or unknown CommitTimeFill
+//     values. JobEvent and ReservationEffect are output-only types.
+//   - Each field of Effects applies independently; Reservation can be
+//     non-empty even when WriteRecord is false (for example,
+//     StopCrossTenantDML on FAILED).
 //   - StartDDL, StartDML, Next, and FillCommitTime validate input and written
 //     records with EncodeJobRecord so every WriteRecord: true output encodes
 //     and decodes cleanly.

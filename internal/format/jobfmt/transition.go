@@ -51,7 +51,8 @@ type EventFailed struct {
 func (EventFailed) jobEvent() {}
 
 // ReservationEffect is the sealed set of cross-tenant DML slot reservation
-// mutations that the caller must apply alongside a job record write.
+// mutations that the caller must apply. It can be non-empty even when
+// Effects.WriteRecord is false (for example, StopCrossTenantDML on FAILED).
 type ReservationEffect interface {
 	reservationEffect()
 }
@@ -242,7 +243,9 @@ type RestoreKill struct {
 func (RestoreKill) jobCommand() {}
 
 // Effects describes the side effects that a caller must apply for a job
-// transition returned by StartDDL, StartDML, or Next.
+// transition returned by StartDDL, StartDML, or Next. Each field applies
+// independently; Reservation can be non-empty even when WriteRecord is false
+// (for example, StopCrossTenantDML on FAILED).
 //
 //exhaustruct:enforce
 type Effects struct {
@@ -337,9 +340,9 @@ func StartDML(in DMLStart) (JobRecord, Effects, error) {
 	if _, err := EncodeJobRecord(rec); err != nil {
 		return JobRecord{}, Effects{}, fmt.Errorf("start DML job: %w", err)
 	}
-	var res ReservationEffect = NoReservationEffect{}
-	if isCrossTenantDML(spec) {
-		res = SetReservation{Paused: false, StopSeq: 0}
+	res, err := dmlReservationEffect(spec.Scope, false, 0)
+	if err != nil {
+		return JobRecord{}, Effects{}, fmt.Errorf("start DML job: %w", err)
 	}
 	return rec, Effects{
 		WriteRecord:       true,
@@ -517,9 +520,9 @@ func applyPauseDML(rec JobRecord) (JobRecord, Effects, error) {
 		out := rec
 		out.StopSeq = newSeq
 		out.Status = StatusPaused{}
-		var res ReservationEffect = NoReservationEffect{}
-		if _, isCross := dml.Scope.(DMLCrossTenant); isCross {
-			res = SetReservation{Paused: true, StopSeq: newSeq}
+		res, err := dmlReservationEffect(dml.Scope, true, newSeq)
+		if err != nil {
+			return JobRecord{}, Effects{}, fmt.Errorf("job %s: %w", rec.ID, err)
 		}
 		return finishWrite(out, Effects{
 			WriteRecord:       true,
@@ -717,7 +720,10 @@ func applySucceed(rec JobRecord, cmd Succeed) (JobRecord, Effects, error) {
 		out := rec
 		out.ProcessedRows = cmd.ProcessedRows
 		out.Status = StatusSucceeded{FinishedAt: cmd.FinishedAt}
-		res, release := terminalDMLEffects(rec.Spec)
+		res, release, err := terminalDMLEffects(rec.Spec)
+		if err != nil {
+			return JobRecord{}, Effects{}, fmt.Errorf("job %s: %w", rec.ID, err)
+		}
 		return finishWrite(out, Effects{
 			WriteRecord:       true,
 			StateChanged:      true,
@@ -851,7 +857,10 @@ func applyKill(rec JobRecord, cmd Kill) (JobRecord, Effects, error) {
 		out.ProcessedRows = n
 	}
 	out.Status = StatusKilled{FinishedAt: cmd.FinishedAt}
-	res, release := terminalDMLEffects(rec.Spec)
+	res, release, err := terminalDMLEffects(rec.Spec)
+	if err != nil {
+		return JobRecord{}, Effects{}, fmt.Errorf("job %s: %w", rec.ID, err)
+	}
 	return finishWrite(out, Effects{
 		WriteRecord:       true,
 		StateChanged:      true,
@@ -883,9 +892,18 @@ func applyRestorePause(rec JobRecord) (JobRecord, Effects, error) {
 	out := rec
 	out.StopSeq = newSeq
 	out.Status = StatusPaused{}
-	var res ReservationEffect = NoReservationEffect{}
-	if isCrossTenantDML(rec.Spec) {
-		res = SetReservation{Paused: true, StopSeq: newSeq}
+	var res ReservationEffect
+	switch sp := rec.Spec.(type) {
+	case DDLJobSpec:
+		res = NoReservationEffect{}
+	case DMLJobSpec:
+		var rerr error
+		res, rerr = dmlReservationEffect(sp.Scope, true, newSeq)
+		if rerr != nil {
+			return JobRecord{}, Effects{}, fmt.Errorf("job %s: %w", rec.ID, rerr)
+		}
+	default:
+		return JobRecord{}, Effects{}, fmt.Errorf("job %s: unsupported job spec %T", rec.ID, rec.Spec)
 	}
 	return finishWrite(out, Effects{
 		WriteRecord:       true,
@@ -918,7 +936,10 @@ func applyRestoreKill(rec JobRecord, cmd RestoreKill) (JobRecord, Effects, error
 		out.ProcessedRows = n
 	}
 	out.Status = StatusKilled{FinishedAt: cmd.FinishedAt}
-	res, release := terminalDMLEffects(rec.Spec)
+	res, release, err := terminalDMLEffects(rec.Spec)
+	if err != nil {
+		return JobRecord{}, Effects{}, fmt.Errorf("job %s: %w", rec.ID, err)
+	}
 	return finishWrite(out, Effects{
 		WriteRecord:       true,
 		StateChanged:      true,
@@ -966,18 +987,32 @@ func checkedAddOne(rec JobRecord) (uint64, error) {
 	return rec.StopSeq + 1, nil
 }
 
-func terminalDMLEffects(spec JobSpec) (ReservationEffect, bool) {
-	dml, ok := spec.(DMLJobSpec)
-	if !ok {
-		return NoReservationEffect{}, false
-	}
-	switch dml.Scope.(type) {
+func dmlReservationEffect(scope DMLScope, paused bool, stopSeq uint64) (ReservationEffect, error) {
+	switch scope.(type) {
 	case DMLCrossTenant:
-		return ClearReservation{}, false
+		return SetReservation{Paused: paused, StopSeq: stopSeq}, nil
 	case DMLSingleTenant, DMLGlobal:
-		return NoReservationEffect{}, true
+		return NoReservationEffect{}, nil
 	default:
-		return NoReservationEffect{}, false
+		return nil, fmt.Errorf("unsupported DML job scope %T", scope)
+	}
+}
+
+func terminalDMLEffects(spec JobSpec) (ReservationEffect, bool, error) {
+	switch sp := spec.(type) {
+	case DDLJobSpec:
+		return NoReservationEffect{}, false, nil
+	case DMLJobSpec:
+		switch sp.Scope.(type) {
+		case DMLCrossTenant:
+			return ClearReservation{}, false, nil
+		case DMLSingleTenant, DMLGlobal:
+			return NoReservationEffect{}, true, nil
+		default:
+			return nil, false, fmt.Errorf("unsupported DML job scope %T", sp.Scope)
+		}
+	default:
+		return nil, false, fmt.Errorf("unsupported job spec %T", spec)
 	}
 }
 

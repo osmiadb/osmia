@@ -1269,3 +1269,24 @@ func TestMalformedInputsAndErrorPrivacy(t *testing.T) {
 		t.Fatalf("InvalidTransitionError.Error() = %q", inv.Error())
 	}
 }
+
+func TestNextRejectsMalformedRecordOnNoWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		shape recordShape
+		state jobfmt.JobState
+		cmd   jobfmt.Command
+	}{
+		{name: "DDL PAUSED RestorePause", shape: shapeDDL, state: jobfmt.JobStatePaused, cmd: jobfmt.RestorePause{}},
+		{name: "DML PAUSED PauseDML", shape: shapeGlobal, state: jobfmt.JobStatePaused, cmd: jobfmt.PauseDML{}},
+		{name: "cross-tenant FAILED StopCrossTenantDML", shape: shapeCrossTenant, state: jobfmt.JobStateFailed, cmd: jobfmt.StopCrossTenantDML{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := makeMatrixRecord(t, tc.shape, tc.state, 1)
+			rec.ID = ids.JobID{}
+			if _, _, err := jobfmt.Next(rec, tc.cmd); err == nil {
+				t.Fatalf("Next accepted a record with a zero job ID on no-write cell %s", tc.name)
+			}
+		})
+	}
+}

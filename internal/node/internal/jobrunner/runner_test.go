@@ -170,6 +170,9 @@ func (f *fakeHarness) runner(t *testing.T, v *clock.Virtual) (*Runner, Config) {
 			}
 			return opt.Some(0), nil
 		},
+		SettleShardTableJobLeases: func(context.Context, ids.ShardID) (bool, bool, error) {
+			return false, false, nil
+		},
 		PromoteDDLJob: func(_ context.Context, jid ids.JobID, _ ids.ObjectID, _ catalog.SchemaStage) (queryprocessor.StageTransitionResult, error) {
 			f.mu.Lock()
 			defer f.mu.Unlock()

@@ -724,7 +724,7 @@ func controlJobOnce(
 						// 0x29 when an earlier failed attempt already removed the local slot
 						// or a leader transition emptied the tracker.
 						if _, rerr := owner.leases.Reconcile(context.WithoutCancel(ctx)); rerr != nil {
-							return ControlJobResult{}, true, mapLeaseErr(rerr)
+							return ControlJobResult{}, true, mapLeaseErr(owner.leases.ShardID(), rerr)
 						}
 					}
 				}
@@ -846,7 +846,11 @@ func controlJobOnce(
 			}
 		}
 		txOpen = false
-		cr, err := owner.commitCatalog(ctx, tx, sendFn, commitrequest.DiskFullAdmitClient, ca, evs...)
+		var killedDML []killedDMLJob
+		if len(dmlTablesToRelease) > 0 {
+			killedDML = []killedDMLJob{{jobID: jobID, tableIDs: dmlTablesToRelease}}
+		}
+		cr, err := owner.commitCatalogWithKilledDML(ctx, tx, sendFn, commitrequest.DiskFullAdmitClient, ca, killedDML, evs...)
 		if err != nil {
 			if _, isFence := errors.AsType[*commitrequest.FenceRejected](err); isFence {
 				return ControlJobResult{}, true, owner.fenceError(tn, err)
@@ -861,6 +865,9 @@ func controlJobOnce(
 			}
 		}
 		if err := owner.router.AwaitJobStopBarrier(ctx, StopOneJob{JobID: jobID, StopSeq: math.MaxUint64}, barrierLSN); err != nil {
+			if len(dmlTablesToRelease) > 0 && owner.leases != nil {
+				owner.leases.NoteJobLeft(jobID, dmlTablesToRelease)
+			}
 			return ControlJobResult{}, true, err
 		}
 		if lerr := releaseKilledDMLJobLease(ctx, owner, jobID, dmlTablesToRelease); lerr != nil {

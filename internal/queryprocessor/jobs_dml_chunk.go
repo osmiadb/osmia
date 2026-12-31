@@ -563,6 +563,24 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 		accum.finishOutcome(p.stats, tn, TenantTxRetry)
 		return DMLChunkConflict{LastLSN: ans.Catalog}, nil
 	case commitrequest.Unknown:
+		if finished && !ans.Ticket.IsZero() {
+			eventCtx := context.WithoutCancel(ctx)
+			eventsCopy := slices.Clone(finishEvs)
+			tablesCopy := slices.Clone(slotTables)
+			logger := p.logger
+			leases := p.leases
+			jobID := task.JobID
+			releaseLease := finishEff.ReleaseShardLease
+			p.pendingAudits.Add(ans.Ticket.LSN(), p.adj.StoppedFor(ans.Ticket.Term()), func(applied bool) {
+				if !applied {
+					return
+				}
+				emitJobEvents(eventCtx, logger, eventsCopy)
+				if releaseLease && leases != nil {
+					leases.NoteJobLeft(jobID, tablesCopy)
+				}
+			})
+		}
 		accum.finishOutcome(p.stats, tn, TenantTxRetry)
 		return DMLChunkConflict{LastLSN: ans.LSN}, nil
 	case commitrequest.Committed:
@@ -576,18 +594,21 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 		})
 		accum.finishOutcome(p.stats, tn, TenantTxCommitted)
 		p.snapshots.Expire()
-		if err := p.applied(ctx, ans.Ticket); err != nil {
-			return nil, err
-		}
+		appliedErr := p.applied(ctx, ans.Ticket)
 		if finished {
-			emitJobEvents(ctx, p.logger, finishEvs)
+			emitJobEvents(context.WithoutCancel(ctx), p.logger, finishEvs)
 			if finishEff.ReleaseShardLease && p.leases != nil {
-				if lerr := p.leases.ReleaseJob(context.WithoutCancel(ctx), task.JobID, slotTables, nil); lerr != nil && p.logger != nil {
+				if appliedErr != nil {
+					p.leases.NoteJobLeft(task.JobID, slotTables)
+				} else if lerr := p.leases.ReleaseJob(context.WithoutCancel(ctx), task.JobID, slotTables, nil); lerr != nil && p.logger != nil {
 					p.logger.Debug(ctx, "table job lease release failed after DML job completion",
 						slog.Any("job_id", dberr.IdentOf(task.JobID)),
 						slog.Any("error", leaseSyncErrMsg(lerr)))
 				}
 			}
+		}
+		if appliedErr != nil {
+			return nil, appliedErr
 		}
 		return DMLChunkAdvanced{ProcessedRows: nextProcessed, Done: finished}, nil
 	default:

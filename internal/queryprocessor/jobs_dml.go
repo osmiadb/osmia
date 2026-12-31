@@ -368,7 +368,7 @@ func startDMLJobOnce(
 	if p.leases != nil {
 		reg, err = p.leases.BeginRegistration(ctx, jobID, slotTables)
 		if err != nil {
-			err = mapLeaseErr(err)
+			err = mapLeaseErr(p.leases.ShardID(), err)
 			recordOutcome(err, nil)
 			return StartJobResult{}, TxMeta{}, err
 		}
@@ -678,7 +678,7 @@ func releaseKilledDMLJobLease(ctx context.Context, owner *Processor, jobID ids.J
 	if len(tableIDs) == 0 || owner.leases == nil {
 		return nil
 	}
-	return mapLeaseErr(owner.leases.ReleaseJob(context.WithoutCancel(ctx), jobID, tableIDs, nil))
+	return mapLeaseErr(owner.leases.ShardID(), owner.leases.ReleaseJob(context.WithoutCancel(ctx), jobID, tableIDs, nil))
 }
 
 func encodeDMLJobParams(table bind.ParamTable, params ParamMap) ([]jobfmt.NamedParamValue, error) {

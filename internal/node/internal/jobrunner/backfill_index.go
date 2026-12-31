@@ -42,6 +42,32 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 		return background.Idle(), nil
 	}
 
+	if w.scope.due(settlementBackoff{}, now) {
+		stillOwed, settledPaused, serr := cfg.SettleShardTableJobLeases(ctx, w.shardID)
+		switch {
+		case serr != nil:
+			if settledPaused {
+				cl := classifyError(serr, false)
+				if cl.sev >= sevDefect {
+					return background.Idle(), attachJobID(cl, opt.None[ids.JobID]())
+				}
+				return background.Idle(), nil
+			}
+			_, action, next, stopErr := w.scope.handleErr(ctx, cfg, gen, settlementBackoff{}, "SettleShardTableJobLeases", opt.None[ids.JobID](), serr, false, true)
+			if action == errStop {
+				return next, stopErr
+			}
+		case settledPaused:
+			return background.Idle(), nil
+		case stillOwed:
+			if !w.scope.recordFixed(gen, settlementBackoff{}, retryInterval) {
+				return background.Now(), nil
+			}
+		default:
+			w.scope.clear(gen, settlementBackoff{})
+		}
+	}
+
 	if w.scope.due(sweepBackoff{}, now) && w.sweepNeeded.Swap(false) {
 		swept, serr := cfg.SweepOrphanProgress(ctx, w.shardID)
 		if serr != nil {

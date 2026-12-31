@@ -58,7 +58,7 @@ type catalogDelta struct {
 }
 
 // DropJobKillPlan carries the conflict reads, write ranges, staged mutations,
-// CommitTime finalizer, and post-commit hook returned by
+// CommitTime finalizer, killed-job metadata, and post-commit hook returned by
 // Config.OnDroppedTables. Committed runs after both the Adjudicator entry
 // Ticket and the per-shard sync gate are released and cannot fail the
 // committed catalog sync.
@@ -69,6 +69,7 @@ type DropJobKillPlan struct {
 	Writes    []commitrequest.Range
 	Mutations []logentry.Mutation
 	Finalize  func(fin commitrequest.Finalized) ([]logentry.Mutation, error)
+	Killed    []queryprocessor.KilledJob
 	Committed func(ctx context.Context)
 }
 
@@ -86,6 +87,10 @@ type Shard struct {
 	View               func() (*statemachine.View, error)
 	WaitCatalogApplied func(ctx context.Context) error
 	WaitAppliedLSN     func(ctx context.Context, target logentry.LSN) error
+	StoppedFor         func(logentry.Term) <-chan struct{}
+	AddPendingAudit    func(lsn logentry.LSN, stopped <-chan struct{}, emit func(applied bool))
+	EmitDropKillEvents func(ctx context.Context, killed []queryprocessor.KilledJob)
+	NoteDropKillsLeft  func(killed []queryprocessor.KilledJob)
 }
 
 // MetaShard exposes the Meta Shard operations that Syncer and MetaAdjudicator
@@ -640,6 +645,7 @@ func (s *Syncer) commitCatalog(ctx context.Context, sh Shard, snapshot, version 
 	var (
 		droppedChecked bool
 		dropped        []ids.ObjectID
+		lastKilled     []queryprocessor.KilledJob
 		dropCommitted  func(context.Context)
 		postCommit     func(context.Context)
 		alreadySynced  bool
@@ -714,12 +720,14 @@ func (s *Syncer) commitCatalog(ctx context.Context, sh Shard, snapshot, version 
 			req.Writes = slices.Concat(baseWrites, plan.Writes)
 			req.Mutations = slices.Concat(baseMutations, plan.Mutations)
 			req.Finalize = plan.Finalize
+			lastKilled = slices.Clone(plan.Killed)
 			dropCommitted = plan.Committed
 		} else {
 			req.Reads = baseReads
 			req.Writes = baseWrites
 			req.Mutations = baseMutations
 			req.Finalize = nil
+			lastKilled = nil
 			dropCommitted = nil
 		}
 		req.Snapshot = v.LSN()
@@ -760,7 +768,19 @@ func (s *Syncer) commitCatalog(ctx context.Context, sh Shard, snapshot, version 
 			return built, nil
 		},
 		Committed: func(ctx context.Context, ans commitrequest.Answer) error {
+			killed := lastKilled
+			onApplied := dropCommitted
 			if werr := sh.WaitAppliedLSN(ctx, ans.LSN); werr != nil {
+				if len(killed) > 0 {
+					postCommit = func(pctx context.Context) {
+						if sh.EmitDropKillEvents != nil {
+							sh.EmitDropKillEvents(context.WithoutCancel(pctx), killed)
+						}
+						if sh.NoteDropKillsLeft != nil {
+							sh.NoteDropKillsLeft(killed)
+						}
+					}
+				}
 				return werr
 			}
 			// The change can add a Consumer or move where it starts, and the
@@ -770,13 +790,22 @@ func (s *Syncer) commitCatalog(ctx context.Context, sh Shard, snapshot, version 
 			if mayTriggerRetirement(mutations) {
 				s.wakeRetirement()
 			}
-			postCommit = dropCommitted
+			if len(killed) > 0 || onApplied != nil {
+				postCommit = func(pctx context.Context) {
+					if len(killed) > 0 && sh.EmitDropKillEvents != nil {
+						sh.EmitDropKillEvents(context.WithoutCancel(pctx), killed)
+					}
+					if onApplied != nil {
+						onApplied(pctx)
+					}
+				}
+			}
 			return nil
 		},
 		Unknown:      shardcommit.UnknownErr,
 		BeforeCommit: nil,
 	}
-	_, err = committer.CommitRetry(ctx, shardcommit.RetryLoop{
+	ans, err := committer.CommitRetry(ctx, shardcommit.RetryLoop{
 		OnAborted: func(ans commitrequest.Answer) (shardcommit.Outcome, error) {
 			aborts++
 			nextMinLSN = ans.LSN
@@ -796,11 +825,30 @@ func (s *Syncer) commitCatalog(ctx context.Context, sh Shard, snapshot, version 
 			return shardcommit.Again, nil
 		},
 	})
+	if ans.Kind == commitrequest.Unknown && len(lastKilled) > 0 && !ans.Ticket.IsZero() && sh.AddPendingAudit != nil {
+		killed := lastKilled
+		eventCtx := context.WithoutCancel(ctx)
+		var stopped <-chan struct{}
+		if sh.StoppedFor != nil {
+			stopped = sh.StoppedFor(ans.Ticket.Term())
+		}
+		sh.AddPendingAudit(ans.Ticket.LSN(), stopped, func(applied bool) {
+			if !applied {
+				return
+			}
+			if sh.EmitDropKillEvents != nil {
+				sh.EmitDropKillEvents(eventCtx, killed)
+			}
+			if sh.NoteDropKillsLeft != nil {
+				sh.NoteDropKillsLeft(killed)
+			}
+		})
+	}
 	if err != nil {
 		if alreadySynced && errors.Is(err, errAlreadySynced) {
 			return nil, nil
 		}
-		return nil, err
+		return postCommit, err
 	}
 	return postCommit, nil
 }

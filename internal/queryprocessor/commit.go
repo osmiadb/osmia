@@ -280,7 +280,16 @@ type commitResult struct {
 //
 // The entry joins the group of the entries that the Journal makes durable
 // together, so the commits that arrive together share one sync.
+type killedDMLJob struct {
+	jobID    ids.JobID
+	tableIDs []ids.ObjectID
+}
+
 func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, diskFullPolicy commitrequest.DiskFullPolicy, ca *commitAuth, jobEvents ...jobEvent) (commitResult, error) {
+	return p.commitCatalogWithKilledDML(ctx, tx, send, diskFullPolicy, ca, nil, jobEvents...)
+}
+
+func (p *Processor) commitCatalogWithKilledDML(ctx context.Context, tx *txn.Tx, send send, diskFullPolicy commitrequest.DiskFullPolicy, ca *commitAuth, killed []killedDMLJob, jobEvents ...jobEvent) (commitResult, error) {
 	if err := tx.CheckLive(); err != nil {
 		return commitResult{}, abort(tx, err)
 	}
@@ -376,7 +385,8 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 			continue
 		case commitrequest.Unknown:
 			hasAudits := ca != nil && len(ca.audits) > 0
-			if (hasAudits || len(jobEvents) > 0) && !ans.Ticket.IsZero() {
+			hasKilled := len(killed) > 0 && p.leases != nil
+			if (hasAudits || len(jobEvents) > 0 || (purged && p.leases != nil) || hasKilled) && !ans.Ticket.IsZero() {
 				eventCtx := context.WithoutCancel(ctx)
 				roles := slices.Clone(auditRoles)
 				var audits []interactive.AuditEntry
@@ -386,7 +396,9 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 					principal = ca.principal
 				}
 				eventsCopy := slices.Clone(jobEvents)
+				killedCopy := slices.Clone(killed)
 				logger := p.logger
+				leases := p.leases
 				p.pendingAudits.Add(ans.Ticket.LSN(), p.adj.StoppedFor(ans.Ticket.Term()), func(applied bool) {
 					if !applied {
 						return
@@ -395,6 +407,14 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 						emitAuditLines(eventCtx, logger, principal, roles, audits)
 					}
 					emitJobEvents(eventCtx, logger, eventsCopy)
+					if purged && leases != nil {
+						leases.NoteUnsettled()
+					}
+					if leases != nil {
+						for _, kj := range killedCopy {
+							leases.NoteJobLeft(kj.jobID, kj.tableIDs)
+						}
+					}
 				})
 			}
 			if hasHandle {
@@ -431,6 +451,14 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 		}
 		emitJobEvents(eventCtx, p.logger, jobEvents)
 		if appliedErr != nil {
+			if p.leases != nil {
+				if purged {
+					p.leases.NoteUnsettled()
+				}
+				for _, kj := range killed {
+					p.leases.NoteJobLeft(kj.jobID, kj.tableIDs)
+				}
+			}
 			return commitResult{}, appliedErr
 		}
 		p.metrics.TxCommitTook(p.wall.MonoNow().Sub(start))
@@ -562,6 +590,9 @@ func afterTenantCommit(ctx context.Context, p *Processor, req commitrequest.Requ
 		barrierErr = errors.Join(errs...)
 	}
 	if purged && p.leases != nil {
+		// Mark unsettled before eager Reconcile so an overlapping older
+		// Reconcile cannot leave settledGen clean if it writes a 0x29 key back.
+		p.leases.NoteUnsettled()
 		// PURGE TENANT is already durable and applied on this shard. A bounded
 		// failed eager Meta lease sync must not fail the committed purge, and
 		// runs even when the local chunk barrier returned an error; Meta lazily

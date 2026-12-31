@@ -349,6 +349,9 @@ type Config struct {
 	// idempotency-key expirations may proceed (min(W, D)). Required; Start
 	// returns an error when nil.
 	DeletableUpTo func() ids.EpochMicros
+	// WakeJobLease, when non-nil, wakes the shard's background worker to
+	// settle table_job_lease (0x29) state after dirty transitions.
+	WakeJobLease func()
 }
 
 // Processor wires requests on the leader to the domain subsystems owning
@@ -518,7 +521,7 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 		MinCatalogVersion: minCatalogVersion,
 	})
 	if c.Router != nil && c.ShardID != "" && c.ShardID != shardmap.MetaID {
-		p.leases = joblease.NewTracker(c.ShardID, c.ShardID == shardmap.GlobalID, metaLeaseClient{router: p.router}, openLeaseView(p))
+		p.leases = joblease.NewTracker(c.ShardID, c.ShardID == shardmap.GlobalID, metaLeaseClient{router: p.router}, openLeaseView(p), c.WakeJobLease)
 	}
 	if !found && !c.SkipBootstrap {
 		if err := p.bootstrap(ctx, committed, catVer); err != nil {

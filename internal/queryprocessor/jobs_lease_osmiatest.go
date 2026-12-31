@@ -14,9 +14,9 @@ import (
 func BeginTableJobLeaseForTest(ctx context.Context, proc *Processor, jobID ids.JobID, tableIDs []ids.ObjectID) (regCtx context.Context, abort func(context.Context) error, err error) {
 	reg, err := proc.leases.BeginRegistration(ctx, jobID, tableIDs)
 	if err != nil {
-		return nil, nil, mapLeaseErr(err)
+		return nil, nil, mapLeaseErr(proc.leases.ShardID(), err)
 	}
 	return reg.Context(), func(rctx context.Context) error {
-		return mapLeaseErr(reg.Resolve(rctx, joblease.OutcomeAborted{}))
+		return mapLeaseErr(proc.leases.ShardID(), reg.Resolve(rctx, joblease.OutcomeAborted{}))
 	}, nil
 }

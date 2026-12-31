@@ -1034,6 +1034,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 			Budget:        n.memory,
 			OnClientWrite: n.markLocalChange,
 			DeletableUpTo: n.uptime.DeletableUpTo,
+			WakeJobLease:  func() { n.jobs.WakeShard(shID, false) },
 		})
 		if err != nil {
 			return nil, err

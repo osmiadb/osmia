@@ -121,11 +121,14 @@ type Config struct {
 	// SweepOrphanProgress returns the number of keys that it deleted, or no
 	// value when it did not sweep.
 	SweepOrphanProgress func(ctx context.Context, shardID ids.ShardID) (opt.Val[int], error)
-	PromoteDDLJob       func(ctx context.Context, jobID ids.JobID, tableID ids.ObjectID, expectedStage catalog.SchemaStage) (queryprocessor.StageTransitionResult, error)
-	FinalizeDDLJob      func(ctx context.Context, jobID ids.JobID, tableID ids.ObjectID, processedRows uint64) (queryprocessor.StageTransitionResult, error)
-	FailDDLJob          func(ctx context.Context, jobID ids.JobID, tableID ids.ObjectID, reason reasons.Error, message string) (queryprocessor.StageTransitionResult, error)
-	UpdateJobProgress   func(ctx context.Context, jobID ids.JobID, processedRows uint64) error
-	ExecuteDDLChunk     func(ctx context.Context, shardID ids.ShardID, task queryprocessor.PendingDDLTask, owner jobfmt.JobOwner, maxRows int, useAlone bool) (queryprocessor.ChunkOutcome, error)
+	// SettleShardTableJobLeases runs one bounded background settlement pass
+	// for shardID's table_job_lease (0x29) entries.
+	SettleShardTableJobLeases func(ctx context.Context, shardID ids.ShardID) (stillOwed, paused bool, err error)
+	PromoteDDLJob             func(ctx context.Context, jobID ids.JobID, tableID ids.ObjectID, expectedStage catalog.SchemaStage) (queryprocessor.StageTransitionResult, error)
+	FinalizeDDLJob            func(ctx context.Context, jobID ids.JobID, tableID ids.ObjectID, processedRows uint64) (queryprocessor.StageTransitionResult, error)
+	FailDDLJob                func(ctx context.Context, jobID ids.JobID, tableID ids.ObjectID, reason reasons.Error, message string) (queryprocessor.StageTransitionResult, error)
+	UpdateJobProgress         func(ctx context.Context, jobID ids.JobID, processedRows uint64) error
+	ExecuteDDLChunk           func(ctx context.Context, shardID ids.ShardID, task queryprocessor.PendingDDLTask, owner jobfmt.JobOwner, maxRows int, useAlone bool) (queryprocessor.ChunkOutcome, error)
 	// ReportChunkError records an error of ExecuteDDLChunk that the
 	// worker retries.
 	ReportChunkError func(ctx context.Context, shardID ids.ShardID, jobID ids.JobID, err error)

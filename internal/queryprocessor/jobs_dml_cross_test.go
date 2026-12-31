@@ -768,7 +768,7 @@ func TestCrossTenantDMLReconcilesOrphan0x29AndRejectsLive0x29(t *testing.T) {
 		global:      procShard{Shard: e.router.global, proc: e.query},
 		data:        []Shard{procShard{Shard: e.router.dataShards[0], proc: tenantProc}},
 	}
-	tenantProc.leases = joblease.NewTracker(shardID, false, metaLeaseClient{router: wired}, openLeaseView(tenantProc))
+	tenantProc.leases = joblease.NewTracker(shardID, false, metaLeaseClient{router: wired}, openLeaseView(tenantProc), nil)
 	e.query.router = wired
 	defer func() { e.query.router = e.router }()
 	tblID := tableIDOf(t, metaProc, "lease_ct")

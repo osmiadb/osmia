@@ -5,8 +5,8 @@ package queryprocessor
 import (
 	"context"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/queryprocessor/internal/joblease"
 )
 
 // BeginTableJobLeaseForTest starts a table_job_lease registration on proc for
@@ -17,6 +17,6 @@ func BeginTableJobLeaseForTest(ctx context.Context, proc *Processor, jobID ids.J
 		return nil, nil, mapLeaseErr(proc.leases.ShardID(), err)
 	}
 	return reg.Context(), func(rctx context.Context) error {
-		return mapLeaseErr(proc.leases.ShardID(), reg.Resolve(rctx, joblease.OutcomeAborted{}))
+		return mapLeaseErr(proc.leases.ShardID(), reg.Resolve(rctx, commitrequest.OutcomeAborted{}))
 	}, nil
 }

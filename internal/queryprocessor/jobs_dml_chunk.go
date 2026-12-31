@@ -580,6 +580,9 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 				}
 			})
 		}
+		if de, isDB := errors.AsType[*dberr.Error](ans.Err); isDB && de.Reason() == reasons.Internal {
+			return nil, ans.Err
+		}
 		accum.finishOutcome(p.stats, tn, TenantTxRetry)
 		return DMLChunkConflict{LastLSN: ans.LSN}, nil
 	case commitrequest.Committed:

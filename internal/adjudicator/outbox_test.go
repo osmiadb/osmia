@@ -1701,8 +1701,8 @@ func TestOutboxCutoffOfEveryTargetCompactsTheCoveredCutoffs(t *testing.T) {
 }
 
 // A commit whose entry gets another LSN than the one that its keys of EMIT
-// ASYNC INTO hold fails after the Journal took the entry, and leaves no wait
-// for the entry behind: no caller gets its Ticket to release it.
+// ASYNC INTO hold returns Unknown with an internal error, the actual LSN, and
+// a Ticket carrying that LSN, and leaves no wait for the entry behind.
 func TestCommitThatFailsAfterTheAppendLeavesNoWait(t *testing.T) {
 	e := newOutboxEnv("shard_1", 0)
 	data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: ids.StampOf(t0)})
@@ -1714,9 +1714,21 @@ func TestCommitThatFailsAfterTheAppendLeavesNoWait(t *testing.T) {
 	e.j.mu.Lock()
 	e.j.last++
 	e.j.entries[e.j.last] = data
+	wantLSN := e.j.last + 1
 	e.j.mu.Unlock()
-	if _, err := e.do(t, acme, time.Time{}, e.emitTo(shopT, outboxTarget, 10)); err == nil || !strings.Contains(err.Error(), "got the LSN") {
-		t.Fatalf("the commit whose entry got another LSN = %v, want an error that names the LSN", err)
+	ans, err := e.do(t, acme, time.Time{}, e.emitTo(shopT, outboxTarget, 10))
+	if err != nil {
+		t.Fatalf("the commit whose entry got another LSN returned outer error %v, want nil with Unknown", err)
+	}
+	if ans.Kind != commitrequest.Unknown {
+		t.Fatalf("answer Kind = %v, want Unknown", ans.Kind)
+	}
+	if ans.LSN != wantLSN || ans.Ticket.LSN() != wantLSN || ans.Ticket.LSN() == 0 {
+		t.Fatalf("answer LSN/Ticket = (%d, %+v), want LSN %d", ans.LSN, ans.Ticket, wantLSN)
+	}
+	de, ok := errors.AsType[*dberr.Error](ans.Err)
+	if !ok || de.Reason() != reasons.Internal || !strings.Contains(de.Detail(), "got the LSN") {
+		t.Fatalf("answer Err = %v, want INTERNAL containing %q", ans.Err, "got the LSN")
 	}
 	e.a.appender.waits.mu.Lock()
 	left := len(e.a.appender.waits.byTicket)

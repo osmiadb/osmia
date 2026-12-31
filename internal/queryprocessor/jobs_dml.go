@@ -355,14 +355,18 @@ func startDMLJobOnce(
 
 	var (
 		reg        *joblease.Registration
-		leaseEpoch = ids.LeaseEpoch(1)
-		commitCtx  = ctx
+		leaseEpoch                             = ids.LeaseEpoch(1)
+		commitCtx                              = ctx
+		outcome    commitrequest.CommitOutcome = commitrequest.OutcomeAborted{}
 	)
-	resolved := false
 	defer func() {
-		if reg != nil && !resolved {
-			resolved = true
-			_ = reg.Resolve(context.WithoutCancel(ctx), joblease.OutcomeAborted{})
+		if reg == nil {
+			return
+		}
+		if rerr := reg.Resolve(context.WithoutCancel(ctx), outcome); rerr != nil && p.logger != nil {
+			p.logger.Debug(ctx, "table job lease resolution failed after DML job registration",
+				slog.Any("job_id", dberr.IdentOf(jobID)),
+				slog.Any("error", leaseSyncErrMsg(rerr)))
 		}
 	}()
 	if p.leases != nil {
@@ -514,34 +518,8 @@ func startDMLJobOnce(
 			return base(c, creq)
 		}
 	}
-	var entryLSN opt.Val[logentry.LSN]
-	trackedSend := func(c context.Context, creq commitrequest.Request) (commitrequest.Answer, error) {
-		ans, serr := sendFn(c, creq)
-		if ans.Kind == commitrequest.Unknown && ans.LSN > 0 {
-			entryLSN = opt.Some(ans.LSN)
-		}
-		return ans, serr
-	}
-	_, err = p.commitCatalog(commitCtx, tx, trackedSend, commitrequest.DiskFullRejectClient, ca, commitEffects{events: evs})
-	if reg != nil {
-		resolved = true
-		outcome := joblease.OutcomeCommitted{}
-		var ro joblease.ResolveOutcome = outcome
-		if err != nil {
-			if de, ok := errors.AsType[*dberr.Error](err); ok && de.Reason() == reasons.CommitResultUnknown {
-				ro = joblease.OutcomeUnknownIndeterminate{EntryLSN: entryLSN}
-			} else {
-				ro = joblease.OutcomeAborted{}
-			}
-		}
-		if rerr := reg.Resolve(context.WithoutCancel(ctx), ro); rerr != nil {
-			if err == nil && p.logger != nil {
-				p.logger.Debug(ctx, "table job lease resolution failed after DML job commit",
-					slog.Any("job_id", dberr.IdentOf(jobID)),
-					slog.Any("error", leaseSyncErrMsg(rerr)))
-			}
-		}
-	}
+	outcome = commitrequest.OutcomeUnknownOf(logentry.Ticket{})
+	_, outcome, err = p.commitWithOutcome(commitCtx, tx, sendFn, commitrequest.DiskFullRejectClient, ca, commitEffects{events: evs})
 	if err != nil {
 		if _, isConflict := errors.AsType[conflictError](err); !isConflict {
 			recordOutcome(err, txAcct)

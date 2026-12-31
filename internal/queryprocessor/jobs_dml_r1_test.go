@@ -3,7 +3,9 @@ package queryprocessor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"slices"
 	"strings"
@@ -21,6 +23,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -597,15 +600,17 @@ func TestDMLJobPostCommitResolveErrAndResolveOutcomes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 2. CommitResultUnknown passes OutcomeUnknownIndeterminate (keeping table protected).
+	// 2. CommitResultUnknown passes OutcomeUnknown with Ticket LSN > 0 (keeping table protected).
 	l.leases.Reset()
 	meta.mu.Lock()
 	meta.released = nil
+	meta.lastActive = nil
+	beforeEpoch := meta.nextEpoch
 	meta.mu.Unlock()
 	l.adj = &dmlCaptureAdjudicator{
 		Adjudicator: origAdj,
 		commitFn: func(context.Context, commitrequest.Request) (commitrequest.Answer, error) {
-			return commitrequest.Answer{Kind: commitrequest.Unknown, LSN: 999999}, nil
+			return commitrequest.Answer{Kind: commitrequest.Unknown, LSN: 999999, Ticket: logentry.NewTicket(1, 999999)}, nil
 		},
 	}
 	_, _, err = l.StartJob(t.Context(), StartJobRequest{
@@ -619,9 +624,14 @@ func TestDMLJobPostCommitResolveErrAndResolveOutcomes(t *testing.T) {
 	}
 	meta.mu.Lock()
 	relUnknown := len(meta.released)
+	wantEp := meta.nextEpoch
+	gotActiveEp := meta.lastActive[tblID]
 	meta.mu.Unlock()
 	if relUnknown != 0 {
-		t.Fatalf("OutcomeUnknownIndeterminate prematurely released lease (%d releases)", relUnknown)
+		t.Fatalf("OutcomeUnknown prematurely released lease (%d releases)", relUnknown)
+	}
+	if wantEp <= beforeEpoch || gotActiveEp != wantEp {
+		t.Fatalf("lastActive[%d] = %d (before=%d want=%d), want protected non-zero epoch", tblID, gotActiveEp, beforeEpoch, wantEp)
 	}
 
 	// 3. Aborted non-conflict commit passes OutcomeAborted and releases lease immediately.
@@ -643,6 +653,148 @@ func TestDMLJobPostCommitResolveErrAndResolveOutcomes(t *testing.T) {
 	meta.mu.Unlock()
 	if len(relAborted) != 1 || relAborted[0] != tblID {
 		t.Fatalf("OutcomeAborted releases = %v, want [%d]", relAborted, tblID)
+	}
+}
+
+func TestDMLChunkTerminalUnknownInternalReturnsErrWithoutFailingJob(t *testing.T) {
+	var logBuf bytes.Buffer
+	l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+	l.logger = logging.New(&logBuf, slog.LevelInfo)
+	meta := attachRecordingLeaseTracker(l)
+	var wakes int
+	l.leases = joblease.NewTracker(shardmap.GlobalID, true, meta, openLeaseView(l), func() { wakes++ })
+	batch(t, l, step("CREATE TABLE r1_chk (id INT64, v INT64, PRIMARY KEY (id))"))
+	sj, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB UPDATE r1_chk SET v = 1",
+		Cap: internalcap.MintLoopbackJob(),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coord := NewJobCoordinator(l)
+	tasks, err := coord.ListShardActiveDMLJobs(t.Context(), shardmap.GlobalID)
+	if err != nil || len(tasks) != 1 {
+		t.Fatalf("tasks = (%+v, %v), want 1", tasks, err)
+	}
+	cause := errors.New("the entry got the LSN 9, and its commit position holds the LSN 8")
+	origAdj := l.adj
+	tk := logentry.NewTicket(1, 9)
+	sawFinalize := false
+	commitCalls := 0
+	stopped := make(chan struct{})
+	l.adj = &interceptCommitAdj{
+		Adjudicator: origAdj,
+		commitFn: func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+			commitCalls++
+			sawFinalize = sawFinalize || req.Finalize != nil
+			if commitCalls > 1 {
+				return origAdj.Commit(ctx, req)
+			}
+			return commitrequest.Answer{
+				Kind:   commitrequest.Unknown,
+				LSN:    9,
+				Ticket: tk,
+				Err:    dberr.Internal(cause),
+			}, nil
+		},
+		stoppedForFn: func(logentry.Term) <-chan struct{} { return stopped },
+	}
+	logBuf.Reset()
+	out, cerr := coord.ExecuteDMLChunk(t.Context(), shardmap.GlobalID, tasks[0], 10)
+	l.adj = origAdj
+	if !sawFinalize {
+		t.Fatal("terminal DML chunk did not set Finalize")
+	}
+	if commitCalls != 1 {
+		t.Fatalf("ExecuteDMLChunk commitCalls = %d, want 1 (out=%#v err=%v)", commitCalls, out, cerr)
+	}
+	if out != nil {
+		t.Fatalf("ExecuteDMLChunk outcome = %#v, want nil with INTERNAL error", out)
+	}
+	de, ok := errors.AsType[*dberr.Error](cerr)
+	if !ok || de.Reason() != reasons.Internal || !errors.Is(cerr, cause) {
+		t.Fatalf("ExecuteDMLChunk err = %v, want INTERNAL wrapping %v", cerr, cause)
+	}
+	// Job must remain RUNNING (not transitioned via failDMLJob).
+	afterTasks, lerr := coord.ListShardActiveDMLJobs(t.Context(), shardmap.GlobalID)
+	if lerr != nil || len(afterTasks) != 1 {
+		t.Fatalf("active DML tasks after Unknown+INTERNAL = (%+v, %v), want 1 RUNNING", afterTasks, lerr)
+	}
+	// pendingAudits must still flush post-apply completion event and NoteJobLeft.
+	if wakes != 0 || countEventLines(logBuf.String(), "job_state_changed") != 0 {
+		t.Fatalf("completion side effects ran before Flush: wakes=%d log=%s", wakes, logBuf.String())
+	}
+	l.pendingAudits.Flush(tk.LSN())
+	if wakes != 1 || countEventLines(logBuf.String(), "job_state_changed") != 1 || !strings.Contains(logBuf.String(), sj.JobID) {
+		t.Fatalf("pendingAudits.Flush did not run completion side effects: wakes=%d log=%s", wakes, logBuf.String())
+	}
+}
+
+func TestDMLJobCommitPanicKeepsLease(t *testing.T) {
+	l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+	meta := attachRecordingLeaseTracker(l)
+	batch(t, l, step("CREATE TABLE r1_panic (id INT64, v INT64, PRIMARY KEY (id))"))
+	tblID := tableIDOf(t, l, "r1_panic")
+
+	origAdj := l.adj
+	l.adj = &dmlCaptureAdjudicator{
+		Adjudicator: origAdj,
+		commitFn: func(context.Context, commitrequest.Request) (commitrequest.Answer, error) {
+			panic("injected commit panic")
+		},
+	}
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		_, _, _ = l.StartJob(t.Context(), StartJobRequest{
+			SQL: "START JOB UPDATE r1_panic SET v = 1",
+			Cap: internalcap.MintLoopbackJob(),
+		}, nil)
+	}()
+	l.adj = origAdj
+	if recovered != "injected commit panic" {
+		t.Fatalf("recovered = %v, want injected commit panic", recovered)
+	}
+	if _, rerr := l.leases.Reconcile(t.Context()); rerr != nil {
+		t.Fatal(rerr)
+	}
+	meta.mu.Lock()
+	releases := len(meta.released)
+	wantEp := meta.nextEpoch
+	gotActive := meta.lastActive[tblID]
+	meta.mu.Unlock()
+	if releases != 0 {
+		t.Fatalf("panic during commit released lease (%d releases)", releases)
+	}
+	if wantEp == 0 || gotActive != wantEp {
+		t.Fatalf("lastActive[%d] = %d, want protected epoch %d", tblID, gotActive, wantEp)
+	}
+}
+
+func TestDMLJobAbortedResolveFailureLogsDebug(t *testing.T) {
+	var logBuf bytes.Buffer
+	l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+	l.logger = logging.New(&logBuf, slog.LevelDebug)
+	meta := attachRecordingLeaseTracker(l)
+	meta.releaseErr = errors.New("meta release failed")
+	batch(t, l, step("CREATE TABLE r1_dbg (id INT64, v INT64, PRIMARY KEY (id))"))
+
+	origAdj := l.adj
+	l.adj = &dmlCaptureAdjudicator{
+		Adjudicator: origAdj,
+		commitFn: func(context.Context, commitrequest.Request) (commitrequest.Answer, error) {
+			return commitrequest.Answer{}, dberr.New(reasons.DiskFull, "disk full")
+		},
+	}
+	logBuf.Reset()
+	_, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB UPDATE r1_dbg SET v = 1",
+		Cap: internalcap.MintLoopbackJob(),
+	}, nil)
+	l.adj = origAdj
+	wantReason(t, "aborted StartJob with release failure", err, reasons.DiskFull)
+	if !strings.Contains(logBuf.String(), "table job lease resolution failed after DML job registration") {
+		t.Fatalf("missing debug log line on failed Resolve after aborted commit: %s", logBuf.String())
 	}
 }
 

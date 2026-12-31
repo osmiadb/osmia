@@ -26,18 +26,63 @@ const RoleNestingMaxDepth = 32
 // record (role, grant, token, or token_hash).
 const AuthValueMaxBytes = DefinitionMaxBytes
 
+// exhaustruct in golangci-lint (not the Go compiler) checks keys.Cases.
+var countsTowardCatalogMaxBytes = keys.NewTable(keys.Cases[bool]{
+	Descriptor:        true,
+	Role:              true,
+	Grant:             true,
+	Token:             true,
+	Issuer:            true,
+	TokenHash:         true,
+	Name:              false,
+	IdCounter:         false,
+	ControlState:      false,
+	TableRow:          false,
+	IndexEntry:        false,
+	UniqueEntry:       false,
+	AutoIncrement:     false,
+	IdempotencyKey:    false,
+	Job:               false,
+	StatementStats:    false,
+	ConsumerState:     false,
+	ClusterState:      false,
+	StreamEnd:         false,
+	ColumnarPart:      false,
+	ColumnarWatermark: false,
+	ShardMap:          false,
+	RowIdCounter:      false,
+	RowIdMap:          false,
+	ColumnarMark:      false,
+	StreamEvent:       false,
+	StreamMeta:        false,
+	ScheduleState:     false,
+	TenantFence:       false,
+	OutboxMeta:        false,
+	OutboxPayload:     false,
+	InboxDedup:        false,
+	RetiredDedup:      false,
+	DatabaseId:        false,
+	TenantStats:       false,
+	CompletedEvent:    false,
+	JobProgress:       false,
+	TenantJob:         false,
+	TableJobLease:     false,
+	ActiveDmlJob:      false,
+	JobData:           false,
+	RowCell:           false,
+})
+
 // SizeSpans returns the key spans whose value byte sizes count toward
 // CatalogMaxBytes: object descriptors (0x08) and auth catalog records
-// (0x0d..0x11).
+// (0x0d..0x11), in key-list order.
 func SizeSpans() []keyspace.Span {
-	return []keyspace.Span{
-		keyspace.DescriptorSpan(),
-		RoleSpan(),
-		GrantSpan(),
-		TokenSpan(),
-		IssuerSpan(),
-		TokenHashSpan(),
+	var spans []keyspace.Span
+	for _, k := range keys.Kinds() {
+		if countsTowardCatalogMaxBytes.Get(k) {
+			spans = append(spans, keyspace.Span{Start: k.Tag(), End: k.End()})
+		}
 	}
+	return spans
 }
 
 // RoleSpan returns the span of all role keys (0x0d).

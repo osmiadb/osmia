@@ -36,10 +36,6 @@ type tableKeySpec interface {
 	// tenantCounterSpans returns the spans that PURGE TENANT removes from t in
 	// scope and TRUNCATE TABLE keeps.
 	tenantCounterSpans(t *Table, scope keyspace.Scope) ([]keyspace.Span, error)
-	// isRowData reports whether the keys of the kind are row data of a table.
-	isRowData() bool
-	// isCounter reports whether the keys of the kind are a counter of a table.
-	isCounter() bool
 	// droppedSpans returns the spans, of every tenant, that the change of the
 	// definition of a table from old to def takes away.
 	droppedSpans(old, def *Table) ([]keyspace.Span, error)
@@ -69,10 +65,6 @@ func (r rowData) tenantRowSpans(t *Table, scope keyspace.Scope) ([]keyspace.Span
 
 func (rowData) tenantCounterSpans(*Table, keyspace.Scope) ([]keyspace.Span, error) { return nil, nil }
 
-func (rowData) isRowData() bool { return true }
-
-func (rowData) isCounter() bool { return false }
-
 // counter answers for a kind that holds a counter of a table.
 //
 //exhaustruct:enforce
@@ -97,10 +89,6 @@ func (c counter) tenantCounterSpans(t *Table, scope keyspace.Scope) ([]keyspace.
 	return c.tenant(t, scope)
 }
 
-func (counter) isRowData() bool { return false }
-
-func (counter) isCounter() bool { return true }
-
 // columnar answers for a kind of the columnar copy of a table, which no
 // statement on the table removes.
 type columnar struct{}
@@ -120,10 +108,6 @@ func (columnar) tenantRowSpans(*Table, keyspace.Scope) ([]keyspace.Span, error) 
 func (columnar) tenantCounterSpans(*Table, keyspace.Scope) ([]keyspace.Span, error) {
 	return nil, nil
 }
-
-func (columnar) isRowData() bool { return false }
-
-func (columnar) isCounter() bool { return false }
 
 // keptOnChange is the answer of a kind whose keys stay when the definition of
 // the table changes.
@@ -412,13 +396,11 @@ func TenantCounterSpans(t *Table, scope keyspace.Scope) ([]keyspace.Span, error)
 // IsRowDataKind reports whether k is a table row-data key kind included in
 // TRUNCATE TABLE, SHARED projection, and row-data size accounting.
 func IsRowDataKind(k keys.Kind) bool {
-	spec, ok := tablekey.MatchKind(k, tableKinds{})
-	return ok && spec.isRowData()
+	return tablekey.IsRowDataKind(k)
 }
 
 // IsCounterKind reports whether k is a table counter key kind preserved by
 // TRUNCATE TABLE and removed by DROP TABLE and PURGE TENANT.
 func IsCounterKind(k keys.Kind) bool {
-	spec, ok := tablekey.MatchKind(k, tableKinds{})
-	return ok && spec.isCounter()
+	return tablekey.IsCounterKind(k)
 }

@@ -5,6 +5,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
@@ -62,6 +63,66 @@ func PurgeTenant(id tenant.Key) txn.Ranges { return purge{id: id} }
 // purge is the delete of PURGE TENANT of one tenant.
 type purge struct{ id tenant.Key }
 
+func noPurgeNonTableSpan(keyspace.Scope) (opt.Val[keyspace.Span], error) {
+	return opt.None[keyspace.Span](), nil
+}
+
+func somePurgeSpan(fn func(keyspace.Scope) (keyspace.Span, error)) func(keyspace.Scope) (opt.Val[keyspace.Span], error) {
+	return func(scope keyspace.Scope) (opt.Val[keyspace.Span], error) {
+		sp, err := fn(scope)
+		if err != nil {
+			return opt.None[keyspace.Span](), err
+		}
+		return opt.Some(sp), nil
+	}
+}
+
+// exhaustruct in golangci-lint (not the Go compiler) checks keys.Cases.
+var purgeNonTableKindSpans = keys.NewTable(keys.Cases[func(keyspace.Scope) (opt.Val[keyspace.Span], error)]{
+	IdempotencyKey:    somePurgeSpan(keyspace.IdempotencyKeySpan),
+	TenantStats:       somePurgeSpan(keyspace.TenantStatsSpan),
+	TenantJob:         somePurgeSpan(keyspace.TenantJobSpan),
+	ActiveDmlJob:      somePurgeSpan(keyspace.ActiveDmlJobSpan),
+	JobData:           somePurgeSpan(keyspace.JobDataSpan),
+	TableRow:          noPurgeNonTableSpan,
+	IndexEntry:        noPurgeNonTableSpan,
+	UniqueEntry:       noPurgeNonTableSpan,
+	AutoIncrement:     noPurgeNonTableSpan,
+	Job:               noPurgeNonTableSpan,
+	StatementStats:    noPurgeNonTableSpan,
+	Descriptor:        noPurgeNonTableSpan,
+	Name:              noPurgeNonTableSpan,
+	IdCounter:         noPurgeNonTableSpan,
+	ConsumerState:     noPurgeNonTableSpan,
+	Role:              noPurgeNonTableSpan,
+	Grant:             noPurgeNonTableSpan,
+	Token:             noPurgeNonTableSpan,
+	Issuer:            noPurgeNonTableSpan,
+	TokenHash:         noPurgeNonTableSpan,
+	ClusterState:      noPurgeNonTableSpan,
+	StreamEnd:         noPurgeNonTableSpan,
+	ColumnarPart:      noPurgeNonTableSpan,
+	ColumnarWatermark: noPurgeNonTableSpan,
+	ShardMap:          noPurgeNonTableSpan,
+	RowIdCounter:      noPurgeNonTableSpan,
+	RowIdMap:          noPurgeNonTableSpan,
+	ColumnarMark:      noPurgeNonTableSpan,
+	StreamEvent:       noPurgeNonTableSpan,
+	StreamMeta:        noPurgeNonTableSpan,
+	ScheduleState:     noPurgeNonTableSpan,
+	TenantFence:       noPurgeNonTableSpan,
+	OutboxMeta:        noPurgeNonTableSpan,
+	OutboxPayload:     noPurgeNonTableSpan,
+	InboxDedup:        noPurgeNonTableSpan,
+	RetiredDedup:      noPurgeNonTableSpan,
+	ControlState:      noPurgeNonTableSpan,
+	DatabaseId:        noPurgeNonTableSpan,
+	CompletedEvent:    noPurgeNonTableSpan,
+	JobProgress:       noPurgeNonTableSpan,
+	TableJobLease:     noPurgeNonTableSpan,
+	RowCell:           noPurgeNonTableSpan,
+})
+
 // purgeTenantSpans returns the key spans deleted by PURGE TENANT for tenant id
 // across tables: idempotency keys, tenant_stats, tenant_job (0x28),
 // active_dml_job (0x2a), and job_data (0x2b) plus, for every table with a
@@ -75,27 +136,16 @@ func purgeTenantSpans(tables []*catalog.Table, id tenant.Key) ([]keyspace.Span, 
 		return nil, errors.New("PURGE TENANT has no tenant ID")
 	}
 	scope := keyspace.ForTenant(id.TypeID(), s).Scope()
-	idempotency, err := keyspace.IdempotencyKeySpan(scope)
-	if err != nil {
-		return nil, err
+	var spans []keyspace.Span
+	for _, k := range keys.Kinds() {
+		spVal, err := purgeNonTableKindSpans.Get(k)(scope)
+		if err != nil {
+			return nil, err
+		}
+		if sp, ok := spVal.Get(); ok {
+			spans = append(spans, sp)
+		}
 	}
-	tenantStats, err := keyspace.TenantStatsSpan(scope)
-	if err != nil {
-		return nil, err
-	}
-	tenantJob, err := keyspace.TenantJobSpan(scope)
-	if err != nil {
-		return nil, err
-	}
-	activeDmlJob, err := keyspace.ActiveDmlJobSpan(scope)
-	if err != nil {
-		return nil, err
-	}
-	jobData, err := keyspace.JobDataSpan(scope)
-	if err != nil {
-		return nil, err
-	}
-	spans := []keyspace.Span{idempotency, tenantStats, tenantJob, activeDmlJob, jobData}
 	keepLater := defectOn(defectPurgeKeepsLaterTables)
 	for _, t := range tables {
 		if t.TenantTypeID() != id.TypeID() {

@@ -9,6 +9,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
@@ -628,5 +629,27 @@ func TestAuthSnapshotObjectIdentityAcrossVersionsAndSingleNamespaceScan(t *testi
 	}
 	if _, ok := snap2.ObjectIdentityByID(tableID); !ok {
 		t.Fatal("v2 ObjectIdentityByID mutated after v3 drop")
+	}
+}
+
+func TestSizeSpansDerivedFromCountsTowardCatalogMaxBytes(t *testing.T) {
+	for _, k := range keys.Kinds() {
+		if !k.Catalog() && countsTowardCatalogMaxBytes.Get(k) {
+			t.Errorf("non-catalog kind %s unexpectedly counts toward CatalogMaxBytes", k.Name())
+		}
+	}
+	want := []keyspace.Span{
+		keyspace.DescriptorSpan(),
+		RoleSpan(),
+		GrantSpan(),
+		TokenSpan(),
+		IssuerSpan(),
+		TokenHashSpan(),
+	}
+	got := SizeSpans()
+	if !slices.EqualFunc(got, want, func(a, b keyspace.Span) bool {
+		return bytes.Equal(a.Start, b.Start) && bytes.Equal(a.End, b.End)
+	}) {
+		t.Fatalf("SizeSpans() =\n got: %x\nwant: %x", got, want)
 	}
 }

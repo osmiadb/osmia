@@ -499,13 +499,9 @@ func startDMLJobOnce(
 		nonLifecycle: nonLifecycle,
 		audits:       audits,
 	}
-	ev, hasEv, err := mapJobEvent(eff.Event)
+	evs, err := mapJobEvent(eff.Event)
 	if err != nil {
 		return StartJobResult{}, TxMeta{}, err
-	}
-	var evs []jobEvent
-	if hasEv {
-		evs = append(evs, ev)
 	}
 	txAcct := tx.Account()
 	txOpen = false

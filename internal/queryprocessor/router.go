@@ -66,8 +66,10 @@ type ShardRouter interface {
 // It is StopOneJob, StopTenantJobs, or StopAllJobs.
 type StopBarrierTarget interface{ stopBarrierTarget() }
 
-// StopOneJob stops the chunks of JobID that run with a StopSeq below StopSeq.
-// The StopSeq math.MaxUint64 ends the job. JobID must not be zero.
+// StopOneJob stops the active chunks of JobID that run with a StopSeq below
+// StopSeq. When StopSeq is math.MaxUint64, it stops every active chunk of
+// JobID (including chunks at equal StopSeq) and ends the job. JobID must not
+// be zero.
 type StopOneJob struct {
 	JobID   ids.JobID
 	StopSeq uint64

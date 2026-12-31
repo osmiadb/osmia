@@ -706,13 +706,9 @@ func (c *JobCoordinator) finalizeDDLJobOnce(ctx context.Context, jobID ids.JobID
 	if err := tx.Put(jobKey, placeholder); err != nil {
 		return StageTransitionResult{}, err
 	}
-	ev, hasEv, err := mapJobEvent(eff.Event)
+	evs, err := mapJobEvent(eff.Event)
 	if err != nil {
 		return StageTransitionResult{}, err
-	}
-	var evs []jobEvent
-	if hasEv {
-		evs = append(evs, ev)
 	}
 	txOpen = false
 	cr, err := c.meta.commitCatalog(ctx, tx, withJobCommitTime(c.meta.adj.Commit, jobKey, nextRec, eff.CommitTimeFill), commitrequest.DiskFullAllowInternal, nil, evs...)
@@ -798,13 +794,9 @@ func (c *JobCoordinator) failDDLJobOnce(ctx context.Context, jobID ids.JobID, ta
 	if err := tx.Put(jobKey, placeholder); err != nil {
 		return StageTransitionResult{}, err
 	}
-	ev, hasEv, err := mapJobEvent(eff.Event)
+	evs, err := mapJobEvent(eff.Event)
 	if err != nil {
 		return StageTransitionResult{}, err
-	}
-	var evs []jobEvent
-	if hasEv {
-		evs = append(evs, ev)
 	}
 	txOpen = false
 	cr, err := c.meta.commitCatalog(ctx, tx, withJobCommitTime(c.meta.adj.Commit, jobKey, nextRec, eff.CommitTimeFill), commitrequest.DiskFullAllowInternal, nil, evs...)

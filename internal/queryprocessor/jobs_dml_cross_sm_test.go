@@ -223,9 +223,32 @@ func TestStopCrossTenantDMLAllPausedFastPathAndLowerSeqRepair(t *testing.T) {
 		l.router = recRouter
 		defer func() { l.router = recRouter.ShardRouter }()
 
+		folded, err := pauseAndFoldCrossTenantDML(NewJobCoordinator(l), t.Context(), j)
+		if err != nil {
+			t.Fatalf("pauseAndFoldCrossTenantDML with lower paused reservation StopSeq = %v, want nil", err)
+		}
+		if !folded.found || folded.stopSeq != 6 || folded.pausedByBatch {
+			t.Fatalf("folded = %+v, want found=true stopSeq=6 pausedByBatch=false", folded)
+		}
+		repairedRes, hasRepairedRes := mustTable(t, l, "a").DMLReservation.Get()
+		if !hasRepairedRes || !repairedRes.Paused || repairedRes.StopSeq != 6 {
+			t.Fatalf("repaired reservation = (%+v, %v), want {Paused:true StopSeq:6}", repairedRes, hasRepairedRes)
+		}
+		repairedRec := readJobRecordTest(t, l, j)
+		if repairedRec.State() != jobfmt.JobStatePaused || repairedRec.StopSeq != 6 {
+			t.Fatalf("repaired record = (state=%s stopSeq=%d), want (PAUSED, 6)", repairedRec.State(), repairedRec.StopSeq)
+		}
+		repairCalls := recRouter.take()
+		if len(repairCalls) != 1 {
+			t.Fatalf("repair barrier calls = %+v, want 1 call at StopSeq 6", repairCalls)
+		}
+		if so, ok := repairCalls[0].target.(StopOneJob); !ok || so.JobID != j || so.StopSeq != 6 {
+			t.Fatalf("repair barrier = %+v, want StopOneJob{%s, 6}", repairCalls[0], j)
+		}
+
 		res, err := l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, fmt.Sprintf("KILL JOB '%s'", j), nil, internalcap.MintLoopbackJob())
 		if err != nil {
-			t.Fatalf("KILL JOB with lower paused reservation StopSeq = %v, want nil", err)
+			t.Fatalf("KILL JOB after lower paused reservation StopSeq repair = %v, want nil", err)
 		}
 		if res.State != jobfmt.JobStateKilled.String() || !res.Changed {
 			t.Fatalf("KILL JOB result = %+v, want KILLED changed=true", res)
@@ -239,10 +262,10 @@ func TestStopCrossTenantDMLAllPausedFastPathAndLowerSeqRepair(t *testing.T) {
 		}
 		calls := recRouter.take()
 		if len(calls) != 2 {
-			t.Fatalf("barrier calls = %+v, want 2 (repair at 6, kill at MaxUint64)", calls)
+			t.Fatalf("KILL JOB barrier calls = %+v, want 2 (fast-path at 6, kill at MaxUint64)", calls)
 		}
 		if so, ok := calls[0].target.(StopOneJob); !ok || so.JobID != j || so.StopSeq != 6 {
-			t.Fatalf("first barrier = %+v, want StopOneJob{%s, 6}", calls[0], j)
+			t.Fatalf("first KILL JOB barrier = %+v, want StopOneJob{%s, 6}", calls[0], j)
 		}
 	})
 }

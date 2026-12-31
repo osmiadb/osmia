@@ -425,6 +425,7 @@ func startCrossTenantDMLJobOnce(
 			}
 		}
 	case jobfmt.NoReservationEffect:
+		return StartJobResult{}, TxMeta{}, dberr.Internal(errors.New("start cross-tenant DML job returned NoReservationEffect"))
 	case jobfmt.ClearReservation:
 		return StartJobResult{}, TxMeta{}, dberr.Internal(errors.New("start cross-tenant DML job returned ClearReservation"))
 	default:
@@ -472,13 +473,9 @@ func startCrossTenantDMLJobOnce(
 		nonLifecycle: nonLifecycle,
 		audits:       audits,
 	}
-	ev, hasEv, err := mapJobEvent(eff.Event)
+	evs, err := mapJobEvent(eff.Event)
 	if err != nil {
 		return StartJobResult{}, TxMeta{}, err
-	}
-	var evs []jobEvent
-	if hasEv {
-		evs = append(evs, ev)
 	}
 	txAcct := tx.Account()
 	txOpen = false

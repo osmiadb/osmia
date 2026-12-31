@@ -182,13 +182,9 @@ func failCrossTenantDMLJobOnce(
 			return 0, 0, crossFailNotApplied, err
 		}
 	}
-	ev, hasEv, err := mapJobEvent(eff.Event)
+	evs, err := mapJobEvent(eff.Event)
 	if err != nil {
 		return 0, 0, crossFailNotApplied, err
-	}
-	var evs []jobEvent
-	if hasEv {
-		evs = append(evs, ev)
 	}
 	txOpen = false
 	cr, err := c.meta.commitCatalog(ctx, tx, c.meta.adj.Commit, commitrequest.DiskFullAllowInternal, nil, evs...)
@@ -284,13 +280,9 @@ func finalizeCrossTenantDMLJobOnce(c *JobCoordinator, ctx context.Context, jobID
 	if err := tx.Put(jobKey, placeholder); err != nil {
 		return StageTransitionResult{}, err
 	}
-	ev, hasEv, err := mapJobEvent(eff.Event)
+	evs, err := mapJobEvent(eff.Event)
 	if err != nil {
 		return StageTransitionResult{}, err
-	}
-	var evs []jobEvent
-	if hasEv {
-		evs = append(evs, ev)
 	}
 	txOpen = false
 	cr, err := c.meta.commitCatalog(ctx, tx, withJobCommitTime(c.meta.adj.Commit, jobKey, nextRec, eff.CommitTimeFill), commitrequest.DiskFullAllowInternal, nil, evs...)
@@ -613,7 +605,6 @@ func pauseCrossTenantDMLOnce(c *JobCoordinator, ctx context.Context, jobID ids.J
 	if _, err := applyCrossTenantReservationEffect(tx, slotTables, jobID, eff.Reservation); err != nil {
 		return 0, 0, 0, false, false, err
 	}
-	var evs []jobEvent
 	if eff.WriteRecord {
 		encoded, err := jobfmt.EncodeJobRecord(nextRec)
 		if err != nil {
@@ -623,14 +614,9 @@ func pauseCrossTenantDMLOnce(c *JobCoordinator, ctx context.Context, jobID ids.J
 			return 0, 0, 0, false, false, err
 		}
 	}
-	if _, isStateChanged := eff.Event.(jobfmt.EventStateChanged); isStateChanged {
-		ev, ok, err := mapJobEvent(eff.Event)
-		if err != nil {
-			return 0, 0, 0, false, false, err
-		}
-		if ok {
-			evs = append(evs, ev)
-		}
+	evs, err := mapJobEvent(eff.Event)
+	if err != nil {
+		return 0, 0, 0, false, false, err
 	}
 	if c.meta.onClientWrite != nil {
 		if merr := c.meta.onClientWrite(); merr != nil {
@@ -670,7 +656,7 @@ func resumeCrossTenantDMLIfAtStopSeq(c *JobCoordinator, ctx context.Context, job
 	}
 }
 
-func resumeCrossTenantDMLInTx(tx *txn.Tx, jobID ids.JobID, stopSeq uint64) (jobEvent, bool, error) {
+func resumeCrossTenantDMLInTx(tx *txn.Tx, jobID ids.JobID, stopSeq uint64) ([]jobEvent, bool, error) {
 	rec, exists, err := readMetaJobInTx(tx, jobID)
 	if err != nil || !exists {
 		return nil, false, err
@@ -705,11 +691,11 @@ func resumeCrossTenantDMLInTx(tx *txn.Tx, jobID ids.JobID, stopSeq uint64) (jobE
 			return nil, false, err
 		}
 	}
-	ev, ok, err := mapJobEvent(eff.Event)
+	evs, err := mapJobEvent(eff.Event)
 	if err != nil {
 		return nil, false, err
 	}
-	return ev, ok, nil
+	return evs, eff.WriteRecord, nil
 }
 
 type stoppedCrossJob struct {
@@ -759,13 +745,11 @@ func prepareBatchCommitEvents(tx *txn.Tx, b *batchRun) ([]jobEvent, error) {
 		if !s.pausedByBatch {
 			continue
 		}
-		ev, ok, err := resumeCrossTenantDMLInTx(tx, s.jobID, s.stopSeq)
+		ev, _, err := resumeCrossTenantDMLInTx(tx, s.jobID, s.stopSeq)
 		if err != nil {
 			return nil, err
 		}
-		if ok {
-			evs = append(evs, ev)
-		}
+		evs = append(evs, ev...)
 	}
 	return evs, nil
 }
@@ -782,12 +766,12 @@ func resumeCrossTenantDMLIfAtStopSeqOnce(c *JobCoordinator, ctx context.Context,
 			retErr = errors.Join(retErr, tx.Close())
 		}
 	}()
-	ev, ok, err := resumeCrossTenantDMLInTx(tx, jobID, stopSeq)
-	if err != nil || !ok {
+	ev, resumed, err := resumeCrossTenantDMLInTx(tx, jobID, stopSeq)
+	if err != nil || !resumed {
 		return 0, false, err
 	}
 	txOpen = false
-	cr, err := c.meta.commitCatalog(ctx, tx, c.meta.adj.Commit, commitrequest.DiskFullRejectClient, nil, ev)
+	cr, err := c.meta.commitCatalog(ctx, tx, c.meta.adj.Commit, commitrequest.DiskFullRejectClient, nil, ev...)
 	if err != nil {
 		return 0, false, err
 	}
@@ -917,13 +901,9 @@ func finalizeKillCrossTenantDMLOnce(
 	if err := tx.Put(jobKey, placeholder); err != nil {
 		return ControlJobResult{}, true, err
 	}
-	ev, hasEv, err := mapJobEvent(eff.Event)
+	evs, err := mapJobEvent(eff.Event)
 	if err != nil {
 		return ControlJobResult{}, true, err
-	}
-	var evs []jobEvent
-	if hasEv {
-		evs = append(evs, ev)
 	}
 	audits, err := jobControlAudits(owner, parsed, tn, jobID)
 	if err != nil {

@@ -549,13 +549,9 @@ func controlJobOnce(
 		if err := tx.Put(loc.key, encoded); err != nil {
 			return ControlJobResult{}, true, err
 		}
-		ev, hasEv, err := mapJobEvent(eff.Event)
+		evs, err := mapJobEvent(eff.Event)
 		if err != nil {
 			return ControlJobResult{}, true, err
-		}
-		var evs []jobEvent
-		if hasEv {
-			evs = append(evs, ev)
 		}
 		audits, err := jobControlAudits(owner, parsed, tn, jobID)
 		if err != nil {
@@ -662,13 +658,9 @@ func controlJobOnce(
 		if err := tx.Put(loc.key, encoded); err != nil {
 			return ControlJobResult{}, true, err
 		}
-		ev, hasEv, err := mapJobEvent(eff.Event)
+		evs, err := mapJobEvent(eff.Event)
 		if err != nil {
 			return ControlJobResult{}, true, err
-		}
-		var evs []jobEvent
-		if hasEv {
-			evs = append(evs, ev)
 		}
 		audits, err := jobControlAudits(owner, parsed, tn, jobID)
 		if err != nil {
@@ -828,13 +820,9 @@ func controlJobOnce(
 		if err := tx.Put(termKey, placeholder); err != nil {
 			return ControlJobResult{}, true, err
 		}
-		ev, hasEv, err := mapJobEvent(eff.Event)
+		evs, err := mapJobEvent(eff.Event)
 		if err != nil {
 			return ControlJobResult{}, true, err
-		}
-		var evs []jobEvent
-		if hasEv {
-			evs = append(evs, ev)
 		}
 		audits, err := jobControlAudits(owner, parsed, tn, jobID)
 		if err != nil {

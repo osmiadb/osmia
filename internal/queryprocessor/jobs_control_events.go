@@ -157,18 +157,18 @@ func (e jobFailedEvent) emit(ctx context.Context, logger *logging.Logger) {
 	emitJobFailed(ctx, logger, e.id, e.kind)
 }
 
-func mapJobEvent(ev jobfmt.JobEvent) (jobEvent, bool, error) {
+func mapJobEvent(ev jobfmt.JobEvent) ([]jobEvent, error) {
 	switch e := ev.(type) {
 	case jobfmt.NoJobEvent:
-		return nil, false, nil
+		return nil, nil
 	case jobfmt.EventStateChanged:
-		return jobStateChangedEvent{id: e.ID, kind: e.Kind, state: e.State}, true, nil
+		return []jobEvent{jobStateChangedEvent{id: e.ID, kind: e.Kind, state: e.State}}, nil
 	case jobfmt.EventFailed:
-		return jobFailedEvent{id: e.ID, kind: e.Kind}, true, nil
+		return []jobEvent{jobFailedEvent{id: e.ID, kind: e.Kind}}, nil
 	case nil:
-		return nil, false, dberr.Internal(errors.New("job transition returned nil event"))
+		return nil, dberr.Internal(errors.New("job transition returned nil event"))
 	default:
-		return nil, false, dberr.Internal(fmt.Errorf("unsupported job event %T", ev))
+		return nil, dberr.Internal(fmt.Errorf("unsupported job event %T", ev))
 	}
 }
 
@@ -187,13 +187,11 @@ func killedJobEvents(killed []killedJobEntry) ([]jobEvent, error) {
 	}
 	evs := make([]jobEvent, 0, len(killed))
 	for _, k := range killed {
-		ev, ok, err := mapJobEvent(k.eff.Event)
+		ev, err := mapJobEvent(k.eff.Event)
 		if err != nil {
 			return nil, err
 		}
-		if ok {
-			evs = append(evs, ev)
-		}
+		evs = append(evs, ev...)
 	}
 	return evs, nil
 }

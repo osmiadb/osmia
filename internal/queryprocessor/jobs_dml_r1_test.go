@@ -1077,3 +1077,101 @@ func TestDMLJobFencePreconditionOCCStopSeqHookSharedAndStats(t *testing.T) {
 		t.Fatalf("killed RUNNING job ProcessedRows = (%d, %v), want 1", recKP.ProcessedRows, err)
 	}
 }
+
+func TestSingleTenantDMLProcessedRowsMonotonic(t *testing.T) {
+	setupJob := func(t *testing.T) (*Processor, *JobCoordinator, ids.JobID, ActiveDMLTask, []byte, []byte) {
+		t.Helper()
+		clk := clock.NewVirtual(clock.Real{})
+		l := newEnv(t, true).start(t, clk)
+		batch(t, l, step("CREATE TABLE mono (id INT64, v INT64, PRIMARY KEY (id))"))
+		if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
+			step("INSERT INTO mono (id, v) VALUES (1, 10), (2, 20)"),
+		}, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		res, _, err := l.StartJob(t.Context(), StartJobRequest{
+			SQL: "START JOB UPDATE mono SET v = v + 1",
+			Cap: internalcap.MintLoopbackJob(),
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		jid := parseJobIDTest(t, res.JobID)
+		coord := NewJobCoordinator(l)
+		tasks, err := coord.ListShardActiveDMLJobs(t.Context(), shardmap.GlobalID)
+		if err != nil || len(tasks) != 1 {
+			t.Fatalf("ListShardActiveDMLJobs = (%v, %v), want 1 task", tasks, err)
+		}
+		activeKey, err := keyspace.ActiveDmlJobKey(keyspace.NoTenant(), jid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cursorKey, err := keyspace.JobRowCursorKey(keyspace.NoTenant(), jid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rawActive, found := readKV(t, l, activeKey)
+		if !found {
+			t.Fatal("missing active job record")
+		}
+		rec, err := jobfmt.DecodeJobRecord(rawActive)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec.ProcessedRows = 10
+		encRec, err := jobfmt.EncodeJobRecord(rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		encCur, err := jobfmt.EncodeJobRowCursor(jobfmt.JobRowCursor{
+			StopSeq:       rec.StopSeq,
+			ProcessedRows: 3,
+			PrimaryKey:    []byte{1},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		commitDirectKV(t, l,
+			logentry.TablePut{Key: activeKey, Value: encRec},
+			logentry.TablePut{Key: cursorKey, Value: encCur},
+		)
+		return l, coord, jid, tasks[0], activeKey, cursorKey
+	}
+
+	t.Run("failDMLJob_preserves_higher_record_processed_rows", func(t *testing.T) {
+		l, coord, _, task, activeKey, _ := setupJob(t)
+		out, err := coord.failDMLJob(t.Context(), l, task, reasons.InvalidState, "boom")
+		if err != nil || out != (DMLChunkFailed{Reason: reasons.InvalidState}) {
+			t.Fatalf("failDMLJob = (%#v, %v), want DMLChunkFailed{INVALID_STATE}", out, err)
+		}
+		rawAfter, found := readKV(t, l, activeKey)
+		if !found {
+			t.Fatal("missing failed active job record")
+		}
+		recAfter, err := jobfmt.DecodeJobRecord(rawAfter)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if recAfter.State() != jobfmt.JobStateFailed || recAfter.ProcessedRows != 10 {
+			t.Fatalf("failed job = (state=%s processedRows=%d), want (FAILED, 10)", recAfter.State(), recAfter.ProcessedRows)
+		}
+	})
+
+	t.Run("kill_job_preserves_higher_record_processed_rows", func(t *testing.T) {
+		l, _, jid, _, _, _ := setupJob(t)
+		if _, err := l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "KILL JOB '"+jid.String()+"'", nil, internalcap.MintLoopbackJob()); err != nil {
+			t.Fatalf("KILL JOB = %v, want nil", err)
+		}
+		rawKilled, found := readKV(t, l, keyspace.JobKey(jid))
+		if !found {
+			t.Fatal("missing killed job record")
+		}
+		recKilled, err := jobfmt.DecodeJobRecord(rawKilled)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if recKilled.State() != jobfmt.JobStateKilled || recKilled.ProcessedRows != 10 {
+			t.Fatalf("killed job = (state=%s processedRows=%d), want (KILLED, 10)", recKilled.State(), recKilled.ProcessedRows)
+		}
+	})
+}

@@ -457,6 +457,7 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 		finished  = chunkRes.ReachedEnd
 		finishRec jobfmt.JobRecord
 		finishEff jobfmt.Effects
+		finishEvs []jobEvent
 	)
 	if finished {
 		if err := tx.Delete(activeKey); err != nil {
@@ -485,6 +486,11 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 		})
 		if nerr != nil {
 			return nil, dberr.Internal(nerr)
+		}
+		var evErr error
+		finishEvs, evErr = mapJobEvent(finishEff.Event)
+		if evErr != nil {
+			return nil, evErr
 		}
 		placeholder, eerr := jobfmt.EncodeJobRecord(finishRec)
 		if eerr != nil {
@@ -524,29 +530,6 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 	req.Tenant = sharedrefs.RefTenant(tn)
 	req.FencePrecondition = fencePre
 	req.DiskFullPolicy = commitrequest.DiskFullRejectClient
-	if finished {
-		recCopy := finishRec
-		fill := finishEff.CommitTimeFill
-		prev := req.Finalize
-		req.Finalize = func(f commitrequest.Finalized) ([]logentry.Mutation, error) {
-			var more []logentry.Mutation
-			if prev != nil {
-				var ferr error
-				if more, ferr = prev(f); ferr != nil {
-					return nil, ferr
-				}
-			}
-			stamped, ferr := jobfmt.FillCommitTime(recCopy, fill, ids.EpochMicrosOf(f.CommitTime))
-			if ferr != nil {
-				return nil, ferr
-			}
-			encoded, eerr := jobfmt.EncodeJobRecord(stamped)
-			if eerr != nil {
-				return nil, eerr
-			}
-			return append(more, logentry.TablePut{Key: termKey, Value: encoded}), nil
-		}
-	}
 	if p.holdsShared() {
 		if err := ComputeSharedDataDelta(&req, tx.PostStepSnapshot().Get, tx.SnapshotCatalog()); err != nil {
 			return failErr(err)
@@ -557,7 +540,11 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 		return nil, err
 	}
 
-	ans, err := p.adj.Commit(ctx, req)
+	sendFn := p.adj.Commit
+	if finished {
+		sendFn = withJobCommitTime(sendFn, termKey, finishRec, finishEff.CommitTimeFill)
+	}
+	ans, err := sendFn(ctx, req)
 	if err != nil {
 		if _, isFence := errors.AsType[*commitrequest.FenceRejected](err); isFence {
 			fe := p.fenceError(tn, err)
@@ -592,13 +579,7 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 			return nil, err
 		}
 		if finished {
-			ev, hasEv, evErr := mapJobEvent(finishEff.Event)
-			if evErr != nil {
-				return nil, evErr
-			}
-			if hasEv && p.logger != nil {
-				ev.emit(ctx, p.logger)
-			}
+			emitJobEvents(ctx, p.logger, finishEvs)
 			if finishEff.ReleaseShardLease && p.leases != nil {
 				if lerr := p.leases.ReleaseJob(context.WithoutCancel(ctx), task.JobID, slotTables, nil); lerr != nil && p.logger != nil {
 					p.logger.Debug(ctx, "table job lease release failed after DML job completion",
@@ -951,13 +932,9 @@ func (c *JobCoordinator) failDMLJob(ctx context.Context, p *Processor, task Acti
 		if perr := tx.Put(activeKey, encoded); perr != nil {
 			return nil, abort(tx, perr)
 		}
-		ev, hasEv, evErr := mapJobEvent(eff.Event)
+		evs, evErr := mapJobEvent(eff.Event)
 		if evErr != nil {
 			return nil, abort(tx, evErr)
-		}
-		var evs []jobEvent
-		if hasEv {
-			evs = append(evs, ev)
 		}
 		_, cerr = p.commitCatalog(ctx, tx, p.adj.Commit, commitrequest.DiskFullAllowInternal, nil, evs...)
 		if cf, isConflict := errors.AsType[conflictError](cerr); isConflict && ctx.Err() == nil {

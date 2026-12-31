@@ -4,9 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"math"
 	"slices"
-	"unicode/utf8"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -693,22 +691,31 @@ func (c *JobCoordinator) finalizeDDLJobOnce(ctx context.Context, jobID ids.JobID
 	if err := exec.FinalizeOnlineDDL(tx, oldTbl, jobID); err != nil {
 		return StageTransitionResult{}, err
 	}
-	rec.ProcessedRows = processedRows
-	rec.Status = jobfmt.StatusSucceeded{FinishedAt: ids.EpochMicros(math.MaxInt64)}
-	jobKey := keyspace.JobKey(jobID)
-	placeholder, err := jobfmt.EncodeJobRecord(rec)
+	nextRec, eff, err := jobfmt.Next(rec, jobfmt.Succeed{
+		FinishedAt:    jobfmt.PlaceholderCommitTime,
+		ProcessedRows: processedRows,
+	})
 	if err != nil {
-		return StageTransitionResult{}, err
+		return StageTransitionResult{}, dberr.Internal(err)
+	}
+	jobKey := keyspace.JobKey(jobID)
+	placeholder, err := jobfmt.EncodeJobRecord(nextRec)
+	if err != nil {
+		return StageTransitionResult{}, dberr.Internal(err)
 	}
 	if err := tx.Put(jobKey, placeholder); err != nil {
 		return StageTransitionResult{}, err
 	}
+	ev, hasEv, err := mapJobEvent(eff.Event)
+	if err != nil {
+		return StageTransitionResult{}, err
+	}
+	var evs []jobEvent
+	if hasEv {
+		evs = append(evs, ev)
+	}
 	txOpen = false
-	cr, err := c.meta.commitCatalog(ctx, tx, stampJobSend(c.meta.adj.Commit, jobKey, func(at ids.EpochMicros) (jobfmt.JobRecord, error) {
-		r := rec
-		r.Status = jobfmt.StatusSucceeded{FinishedAt: at}
-		return r, nil
-	}), commitrequest.DiskFullAllowInternal, nil, jobStateChangedEvent{id: jobID, kind: rec.Spec.Kind(), state: jobfmt.JobStateSucceeded})
+	cr, err := c.meta.commitCatalog(ctx, tx, withJobCommitTime(c.meta.adj.Commit, jobKey, nextRec, eff.CommitTimeFill), commitrequest.DiskFullAllowInternal, nil, evs...)
 	if err != nil {
 		return StageTransitionResult{}, err
 	}
@@ -775,37 +782,32 @@ func (c *JobCoordinator) failDDLJobOnce(ctx context.Context, jobID ids.JobID, ta
 	if err := exec.AbortOnlineDDL(tx, tableID, jobID); err != nil {
 		return StageTransitionResult{}, err
 	}
-	var recReason reasons.Error
-	if reason.Reason() != "" {
-		recReason = reason
-	}
-	safeMsg := truncateUTF8(message, jobfmt.MaxFailureMessageBytes)
-	if safeMsg == "" {
-		safeMsg = "job failed"
-	}
-	rec.Status = jobfmt.StatusFailed{
-		FinishedAt:   opt.Some(ids.EpochMicros(math.MaxInt64)),
-		Failure:      jobfmt.JobFailure{Reason: recReason, Message: safeMsg},
-		FailedTenant: opt.None[jobfmt.JobTenantRef](),
+	nextRec, eff, err := jobfmt.Next(rec, jobfmt.FailDDL{
+		FinishedAt: jobfmt.PlaceholderCommitTime,
+		Reason:     reason,
+		Message:    message,
+	})
+	if err != nil {
+		return StageTransitionResult{}, dberr.Internal(err)
 	}
 	jobKey := keyspace.JobKey(jobID)
-	placeholder, err := jobfmt.EncodeJobRecord(rec)
+	placeholder, err := jobfmt.EncodeJobRecord(nextRec)
 	if err != nil {
-		return StageTransitionResult{}, err
+		return StageTransitionResult{}, dberr.Internal(err)
 	}
 	if err := tx.Put(jobKey, placeholder); err != nil {
 		return StageTransitionResult{}, err
 	}
+	ev, hasEv, err := mapJobEvent(eff.Event)
+	if err != nil {
+		return StageTransitionResult{}, err
+	}
+	var evs []jobEvent
+	if hasEv {
+		evs = append(evs, ev)
+	}
 	txOpen = false
-	cr, err := c.meta.commitCatalog(ctx, tx, stampJobSend(c.meta.adj.Commit, jobKey, func(at ids.EpochMicros) (jobfmt.JobRecord, error) {
-		r := rec
-		r.Status = jobfmt.StatusFailed{
-			FinishedAt:   opt.Some(at),
-			Failure:      jobfmt.JobFailure{Reason: recReason, Message: safeMsg},
-			FailedTenant: opt.None[jobfmt.JobTenantRef](),
-		}
-		return r, nil
-	}), commitrequest.DiskFullAllowInternal, nil, jobFailedEvent{id: jobID, kind: rec.Spec.Kind()})
+	cr, err := c.meta.commitCatalog(ctx, tx, withJobCommitTime(c.meta.adj.Commit, jobKey, nextRec, eff.CommitTimeFill), commitrequest.DiskFullAllowInternal, nil, evs...)
 	if err != nil {
 		return StageTransitionResult{}, err
 	}
@@ -1069,14 +1071,4 @@ func resolveTableIdent(scan catalog.Scan, schemaID, tableID ids.ObjectID) (dberr
 		return dberr.Ident{}, false
 	}
 	return dberr.Qualified(dberr.IdentOf(sn), dberr.IdentOf(on)), true
-}
-
-func truncateUTF8(s string, maxBytes int) string {
-	if len(s) <= maxBytes {
-		return s
-	}
-	for maxBytes > 0 && !utf8.RuneStart(s[maxBytes]) {
-		maxBytes--
-	}
-	return s[:maxBytes]
 }

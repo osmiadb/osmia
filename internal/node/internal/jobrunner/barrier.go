@@ -90,14 +90,15 @@ func (t *chunkTracker) beginTracked(parent context.Context, jobID ids.JobID, ten
 	}
 }
 
-// cancelJob cancels the chunks of jobID whose StopSeq is below stopSeq, and
-// returns a channel for each that closes when the chunk ends.
+// cancelJob cancels the chunks of jobID whose StopSeq is below stopSeq (or all
+// chunks of jobID when stopSeq is math.MaxUint64), and returns a channel for
+// each that closes when the chunk ends.
 func (t *chunkTracker) cancelJob(jobID ids.JobID, stopSeq uint64) []<-chan struct{} {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	var waits []<-chan struct{}
 	for _, c := range t.byJob[jobID] {
-		if c.stopSeq < stopSeq {
+		if c.stopSeq < stopSeq || stopSeq == math.MaxUint64 {
 			c.cancel()
 			waits = append(waits, c.done)
 		}

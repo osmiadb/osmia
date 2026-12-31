@@ -3,7 +3,6 @@ package exec
 import (
 	"bytes"
 	"fmt"
-	"math"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -132,21 +131,19 @@ func scanActiveDMLJobs(tx TenantAdminContext, ktn keyspace.Tenant, fn func(key [
 	})
 }
 
-func unbindJobUpdate(key []byte, rec jobfmt.JobRecord, dml jobfmt.DMLJobSpec, sc jobfmt.DMLSingleTenant) (jobUpdate, error) {
-	sc.Registration = jobfmt.DMLRegistrationUnbound{}
-	dml.Scope = sc
-	rec.Spec = dml
-	if _, running := rec.Status.(jobfmt.StatusRunning); running {
-		rec.Status = jobfmt.StatusPaused{}
-		if rec.StopSeq < math.MaxUint64 {
-			rec.StopSeq++
-		}
-	}
-	encoded, err := jobfmt.EncodeJobRecord(rec)
+func unbindJobUpdate(key []byte, rec jobfmt.JobRecord) (jobUpdate, bool, error) {
+	nextRec, eff, err := jobfmt.Next(rec, jobfmt.UnbindFence{})
 	if err != nil {
-		return jobUpdate{}, dberr.Internal(err)
+		return jobUpdate{}, false, dberr.Internal(err)
 	}
-	return jobUpdate{key: bytes.Clone(key), value: encoded}, nil
+	if !eff.WriteRecord {
+		return jobUpdate{}, false, nil
+	}
+	encoded, err := jobfmt.EncodeJobRecord(nextRec)
+	if err != nil {
+		return jobUpdate{}, false, dberr.Internal(err)
+	}
+	return jobUpdate{key: bytes.Clone(key), value: encoded}, true, nil
 }
 
 func applyJobUpdates(tx TenantAdminContext, updates []jobUpdate) error {
@@ -220,11 +217,13 @@ func (ta tenantAdmin) fenceTenant(p *plan.FenceTenant, env *bind.Env) (Result, e
 		if !isBound || bound.FenceTokenSHA256 != superseded {
 			return nil
 		}
-		u, uerr := unbindJobUpdate(key, rec, dml, sc)
+		u, ok, uerr := unbindJobUpdate(key, rec)
 		if uerr != nil {
 			return uerr
 		}
-		updates = append(updates, u)
+		if ok {
+			updates = append(updates, u)
+		}
 		return nil
 	}); err != nil {
 		return Result{}, err
@@ -261,11 +260,13 @@ func (ta tenantAdmin) unfenceTenant(p *plan.UnfenceTenant) (Result, error) {
 			}
 			return nil
 		}
-		u, uerr := unbindJobUpdate(key, rec, dml, sc)
+		u, ok, uerr := unbindJobUpdate(key, rec)
 		if uerr != nil {
 			return uerr
 		}
-		updates = append(updates, u)
+		if ok {
+			updates = append(updates, u)
+		}
 		return nil
 	}); err != nil {
 		return Result{}, err

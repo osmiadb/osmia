@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -368,21 +367,19 @@ func startCrossTenantDMLJobOnce(
 		return StartJobResult{}, TxMeta{}, err
 	}
 
-	rec := jobfmt.JobRecord{
-		ID:            jobID,
-		Statement:     "",
-		Status:        jobfmt.StatusRunning{},
-		ProcessedRows: 0,
-		StartedAt:     ids.EpochMicros(math.MaxInt64),
-		StopSeq:       0,
-		Owner:         owner,
+	rec, eff, err := jobfmt.StartDML(jobfmt.DMLStart{
+		ID:    jobID,
+		Owner: owner,
 		Spec: jobfmt.DMLJobSpec{
 			Scope:             jobfmt.DMLCrossTenant{},
 			Statement:         dmlStmt,
 			TargetNamespaceID: opt.Some(targetNamespaceID),
 			TargetTableID:     targetTableID,
-			FrozenNow:         ids.EpochMicros(math.MaxInt64),
+			FrozenNow:         0,
 		},
+	})
+	if err != nil {
+		return StartJobResult{}, TxMeta{}, dberr.Internal(err)
 	}
 	jobKey := keyspace.JobKey(jobID)
 	payloadKey, err := keyspace.JobPayloadKey(keyspace.NoTenant(), jobID)
@@ -409,21 +406,29 @@ func startCrossTenantDMLJobOnce(
 		recordOutcome(err, tx.Account())
 		return StartJobResult{}, TxMeta{}, err
 	}
-	for _, tid := range slotTables {
-		cloned := liveTables[tid].Clone()
-		cloned.DMLReservation = opt.Some(catalog.DMLSlotReservation{
-			JobID:   jobID,
-			StopSeq: 0,
-			Paused:  false,
-		})
-		descBytes, err := catalog.EncodeDescriptor(cloned)
-		if err != nil {
-			return StartJobResult{}, TxMeta{}, dberr.Internal(err)
+	switch resEff := eff.Reservation.(type) {
+	case jobfmt.SetReservation:
+		for _, tid := range slotTables {
+			cloned := liveTables[tid].Clone()
+			cloned.DMLReservation = opt.Some(catalog.DMLSlotReservation{
+				JobID:   jobID,
+				StopSeq: resEff.StopSeq,
+				Paused:  resEff.Paused,
+			})
+			descBytes, err := catalog.EncodeDescriptor(cloned)
+			if err != nil {
+				return StartJobResult{}, TxMeta{}, dberr.Internal(err)
+			}
+			if err := tx.Put(keyspace.DescriptorKey(tid), descBytes); err != nil {
+				recordOutcome(err, tx.Account())
+				return StartJobResult{}, TxMeta{}, err
+			}
 		}
-		if err := tx.Put(keyspace.DescriptorKey(tid), descBytes); err != nil {
-			recordOutcome(err, tx.Account())
-			return StartJobResult{}, TxMeta{}, err
-		}
+	case jobfmt.NoReservationEffect:
+	case jobfmt.ClearReservation:
+		return StartJobResult{}, TxMeta{}, dberr.Internal(errors.New("start cross-tenant DML job returned ClearReservation"))
+	default:
+		return StartJobResult{}, TxMeta{}, dberr.Internal(fmt.Errorf("unexpected reservation effect %T", eff.Reservation))
 	}
 
 	privs, nonLifecycle, err := resolvePrivilegeEntries(tx.Catalog(), tenant.Key{}, true, cp.Bound, parsed.Statement.Kind())
@@ -467,16 +472,17 @@ func startCrossTenantDMLJobOnce(
 		nonLifecycle: nonLifecycle,
 		audits:       audits,
 	}
+	ev, hasEv, err := mapJobEvent(eff.Event)
+	if err != nil {
+		return StartJobResult{}, TxMeta{}, err
+	}
+	var evs []jobEvent
+	if hasEv {
+		evs = append(evs, ev)
+	}
 	txAcct := tx.Account()
 	txOpen = false
-	cr, err := p.commitCatalog(ctx, tx, stampJobSend(p.adj.Commit, jobKey, func(at ids.EpochMicros) (jobfmt.JobRecord, error) {
-		r := rec
-		r.StartedAt = at
-		sp := r.Spec.(jobfmt.DMLJobSpec)
-		sp.FrozenNow = at
-		r.Spec = sp
-		return r, nil
-	}), commitrequest.DiskFullRejectClient, ca, jobStateChangedEvent{id: jobID, kind: jobfmt.JobKindDML, state: jobfmt.JobStateRunning})
+	cr, err := p.commitCatalog(ctx, tx, withJobCommitTime(p.adj.Commit, jobKey, rec, eff.CommitTimeFill), commitrequest.DiskFullRejectClient, ca, evs...)
 	if err != nil {
 		if _, isConflict := errors.AsType[conflictError](err); !isConflict {
 			recordOutcome(err, txAcct)

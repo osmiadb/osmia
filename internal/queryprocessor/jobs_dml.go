@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"math"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -415,21 +414,19 @@ func startDMLJobOnce(
 		scope = jobfmt.DMLGlobal{LeaseEpoch: leaseEpoch}
 	}
 
-	rec := jobfmt.JobRecord{
-		ID:            jobID,
-		Statement:     "",
-		Status:        jobfmt.StatusRunning{},
-		ProcessedRows: 0,
-		StartedAt:     ids.EpochMicros(math.MaxInt64),
-		StopSeq:       0,
-		Owner:         owner,
+	rec, eff, err := jobfmt.StartDML(jobfmt.DMLStart{
+		ID:    jobID,
+		Owner: owner,
 		Spec: jobfmt.DMLJobSpec{
 			Scope:             scope,
 			Statement:         dmlStmt,
 			TargetNamespaceID: opt.Some(targetNamespaceID),
 			TargetTableID:     targetTableID,
-			FrozenNow:         ids.EpochMicros(math.MaxInt64),
+			FrozenNow:         0,
 		},
+	})
+	if err != nil {
+		return StartJobResult{}, TxMeta{}, dberr.Internal(err)
 	}
 	activeKey, err := keyspace.ActiveDmlJobKey(ktn, jobID)
 	if err != nil {
@@ -502,16 +499,17 @@ func startDMLJobOnce(
 		nonLifecycle: nonLifecycle,
 		audits:       audits,
 	}
+	ev, hasEv, err := mapJobEvent(eff.Event)
+	if err != nil {
+		return StartJobResult{}, TxMeta{}, err
+	}
+	var evs []jobEvent
+	if hasEv {
+		evs = append(evs, ev)
+	}
 	txAcct := tx.Account()
 	txOpen = false
-	sendFn := stampJobSend(p.adj.Commit, activeKey, func(at ids.EpochMicros) (jobfmt.JobRecord, error) {
-		r := rec
-		r.StartedAt = at
-		sp := r.Spec.(jobfmt.DMLJobSpec)
-		sp.FrozenNow = at
-		r.Spec = sp
-		return r, nil
-	})
+	sendFn := withJobCommitTime(p.adj.Commit, activeKey, rec, eff.CommitTimeFill)
 	if _, hasTenant := req.Tenant.Get(); hasTenant {
 		fence := req.Fence
 		base := sendFn
@@ -528,7 +526,7 @@ func startDMLJobOnce(
 		}
 		return ans, serr
 	}
-	_, err = p.commitCatalog(commitCtx, tx, trackedSend, commitrequest.DiskFullRejectClient, ca, jobStateChangedEvent{id: jobID, kind: jobfmt.JobKindDML, state: jobfmt.JobStateRunning})
+	_, err = p.commitCatalog(commitCtx, tx, trackedSend, commitrequest.DiskFullRejectClient, ca, evs...)
 	if reg != nil {
 		resolved = true
 		outcome := joblease.OutcomeCommitted{}

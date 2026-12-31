@@ -368,79 +368,131 @@ func TestKeySetResumeAfterCases(t *testing.T) {
 }
 
 func TestKeySetImmutability(t *testing.T) {
-	run := func(name string, spStart, spEnd, aStart, aEnd, resumeKey []byte) {
+	flip := func(b []byte) {
+		for i := range b {
+			b[i] ^= 0xff
+		}
+	}
+	cloneSpanIn := func(start, end []byte) keyspace.Span {
+		return keyspace.Span{Start: bytes.Clone(start), End: bytes.Clone(end)}
+	}
+	run := func(name string, spStart, spEnd, aStart, aEnd, bStart, bEnd, resumeKey1, resumeKey2 []byte) {
 		t.Run(name, func(t *testing.T) {
-			spaceIn := keyspace.Span{Start: bytes.Clone(spStart), End: bytes.Clone(spEnd)}
-			empty := EmptyKeySet(spaceIn)
+			wantSpace := keyspace.Span{Start: spStart, End: spEnd}
+			wantBase := []keyspace.Span{{Start: aStart, End: aEnd}, {Start: bStart, End: bEnd}}
+			wantResumed := []keyspace.Span{{Start: resumeKey1, End: aEnd}, {Start: bStart, End: bEnd}}
+			wantResumed2 := []keyspace.Span{{Start: resumeKey2, End: aEnd}, {Start: bStart, End: bEnd}}
 
-			spansIn := []keyspace.Span{{Start: bytes.Clone(aStart), End: bytes.Clone(aEnd)}}
-			ks, err := KeySetOf(spaceIn, spansIn...)
+			spaceIn := cloneSpanIn(spStart, spEnd)
+			empty := EmptyKeySet(spaceIn)
+			flip(spaceIn.Start)
+			flip(spaceIn.End)
+
+			noSpansSpace := cloneSpanIn(spStart, spEnd)
+			noSpans, err := KeySetOf(noSpansSpace)
+			if err != nil {
+				t.Fatalf("KeySetOf(no spans): %v", err)
+			}
+			flip(noSpansSpace.Start)
+			flip(noSpansSpace.End)
+
+			onlyEmptySpace := cloneSpanIn(spStart, spEnd)
+			emptySpansIn := []keyspace.Span{
+				{},
+				cloneSpanIn(aStart, aStart),
+				cloneSpanIn(aEnd, aStart),
+			}
+			onlyEmpty, err := KeySetOf(onlyEmptySpace, emptySpansIn...)
+			if err != nil {
+				t.Fatalf("KeySetOf(only empty spans): %v", err)
+			}
+			flip(onlyEmptySpace.Start)
+			flip(onlyEmptySpace.End)
+			for i := range emptySpansIn {
+				flip(emptySpansIn[i].Start)
+				flip(emptySpansIn[i].End)
+				emptySpansIn[i] = keyspace.Span{}
+			}
+
+			ksSpace := cloneSpanIn(spStart, spEnd)
+			spansIn := []keyspace.Span{cloneSpanIn(aStart, aEnd), cloneSpanIn(bStart, bEnd)}
+			ks, err := KeySetOf(ksSpace, spansIn...)
 			if err != nil {
 				t.Fatalf("KeySetOf: %v", err)
 			}
+			flip(ksSpace.Start)
+			flip(ksSpace.End)
+			for i := range spansIn {
+				flip(spansIn[i].Start)
+				flip(spansIn[i].End)
+				spansIn[i] = keyspace.Span{}
+			}
 
-			// Mutate input space, input span bytes, and outer slice.
-			for i := range spaceIn.Start {
-				spaceIn.Start[i] ^= 0xff
+			for _, s := range []KeySet{empty, noSpans, onlyEmpty} {
+				assertCanonical(t, s, wantSpace)
+				if !s.IsEmpty() {
+					t.Fatalf("expected empty KeySet, got %v", s.Spans())
+				}
+				gotSp := s.Space()
+				flip(gotSp.Start)
+				flip(gotSp.End)
+				assertCanonical(t, s, wantSpace)
 			}
-			for i := range spaceIn.End {
-				spaceIn.End[i] ^= 0xff
-			}
-			for i := range spansIn[0].Start {
-				spansIn[0].Start[i] ^= 0xff
-			}
-			for i := range spansIn[0].End {
-				spansIn[0].End[i] ^= 0xff
-			}
-			spansIn[0] = keyspace.Span{}
+			assertCanonical(t, ks, wantSpace)
+			assertSpansEqual(t, ks.Spans(), wantBase)
 
-			assertCanonical(t, empty, keyspace.Span{Start: spStart, End: spEnd})
-			assertCanonical(t, ks, keyspace.Span{Start: spStart, End: spEnd})
-			assertSpansEqual(t, ks.Spans(), []keyspace.Span{{Start: aStart, End: aEnd}})
+			// Mutate resume input key after ResumeAfter trims inside a span in spans.
+			rk1 := bytes.Clone(resumeKey1)
+			resumed := ks.ResumeAfter(rk1)
+			flip(rk1)
+			assertSpansEqual(t, ks.Spans(), wantBase)
+			assertSpansEqual(t, resumed.Spans(), wantResumed)
 
-			// Mutate resume input key after ResumeAfter trims inside span.
-			rk := bytes.Clone(resumeKey)
-			resumed := ks.ResumeAfter(rk)
-			for i := range rk {
-				rk[i] ^= 0xff
-			}
-			assertSpansEqual(t, ks.Spans(), []keyspace.Span{{Start: aStart, End: aEnd}})
-			assertSpansEqual(t, resumed.Spans(), []keyspace.Span{{Start: resumeKey, End: aEnd}})
+			// Mutate second resume key after ResumeAfter trims inside an existing head.
+			rk2 := bytes.Clone(resumeKey2)
+			resumed2 := resumed.ResumeAfter(rk2)
+			flip(rk2)
+			assertSpansEqual(t, ks.Spans(), wantBase)
+			assertSpansEqual(t, resumed.Spans(), wantResumed)
+			assertSpansEqual(t, resumed2.Spans(), wantResumed2)
 
-			// Mutate returned Space, Spans, and Each slices on both ks and resumed.
+			// Mutate returned Space, Spans, and Each slices on ks, resumed, and resumed2.
 			for _, cur := range []struct {
 				s    KeySet
 				want []keyspace.Span
 			}{
-				{ks, []keyspace.Span{{Start: aStart, End: aEnd}}},
-				{resumed, []keyspace.Span{{Start: resumeKey, End: aEnd}}},
+				{ks, wantBase},
+				{resumed, wantResumed},
+				{resumed2, wantResumed2},
 			} {
 				gotSp := cur.s.Space()
-				gotSp.Start[0] ^= 0xff
-				gotSp.End[len(gotSp.End)-1] ^= 0xff
+				flip(gotSp.Start)
+				flip(gotSp.End)
 
 				got := cur.s.Spans()
-				got[0].Start[0] ^= 0xff
-				got[0].End[len(got[0].End)-1] ^= 0xff
-				got[0] = keyspace.Span{}
+				for i := range got {
+					flip(got[i].Start)
+					flip(got[i].End)
+					got[i] = keyspace.Span{}
+				}
 
 				for _, rev := range []bool{false, true} {
 					if err := cur.s.Each(rev, func(sp keyspace.Span) error {
-						sp.Start[0] ^= 0xff
-						sp.End[len(sp.End)-1] ^= 0xff
+						flip(sp.Start)
+						flip(sp.End)
 						return nil
 					}); err != nil {
 						t.Fatalf("Each(%t): %v", rev, err)
 					}
 				}
-				assertCanonical(t, cur.s, keyspace.Span{Start: spStart, End: spEnd})
+				assertCanonical(t, cur.s, wantSpace)
 				assertSpansEqual(t, cur.s.Spans(), cur.want)
 			}
 		})
 	}
 
-	run("short", makeKey(0), makeKey(100), makeKey(10), makeKey(50), makeKey(30))
-	run("long_gt_32", makeLongKey('a', 0), makeLongKey('a', 100), makeLongKey('a', 10), makeLongKey('a', 50), makeLongKey('a', 30))
+	run("short", makeKey(0), makeKey(100), makeKey(10), makeKey(50), makeKey(60), makeKey(80), makeKey(20), makeKey(35))
+	run("long_gt_32", makeLongKey('a', 0), makeLongKey('a', 100), makeLongKey('a', 10), makeLongKey('a', 50), makeLongKey('a', 60), makeLongKey('a', 80), makeLongKey('a', 20), makeLongKey('a', 35))
 }
 
 func TestKeySetLawsAgainstModel(t *testing.T) {
@@ -642,6 +694,49 @@ func TestKeySetResumeAfterAllocations(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestKeySetResumeAfterSharesTail(t *testing.T) {
+	space := makeSpan(0, 100)
+	ks := mustKeySet(t, space, makeSpan(10, 20), makeSpan(30, 40), makeSpan(50, 60), makeSpan(70, 80))
+
+	assertShares := func(name string, got KeySet, wantHead bool, wantIdx int) {
+		t.Helper()
+		assertCanonical(t, got, space)
+		if got.head.IsSome() != wantHead {
+			t.Fatalf("%s: head.IsSome() = %t, want %t", name, got.head.IsSome(), wantHead)
+		}
+		wantLen := len(ks.spans) - wantIdx
+		if len(got.spans) != wantLen {
+			t.Fatalf("%s: len(spans) = %d, want %d", name, len(got.spans), wantLen)
+		}
+		if cap(got.spans) != len(got.spans) {
+			t.Fatalf("%s: cap(spans) = %d, want clipped %d", name, cap(got.spans), len(got.spans))
+		}
+		if wantLen == 0 {
+			if got.spans != nil {
+				t.Fatalf("%s: empty tail spans != nil", name)
+			}
+			return
+		}
+		if &got.spans[0] != &ks.spans[wantIdx] {
+			t.Fatalf("%s: tail backing array was copied (&got.spans[0]=%p, &ks.spans[%d]=%p)", name, &got.spans[0], wantIdx, &ks.spans[wantIdx])
+		}
+	}
+
+	assertShares("at_first_start", ks.ResumeAfter(makeKey(10)), false, 0)
+	assertShares("at_middle_start", ks.ResumeAfter(makeKey(30)), false, 1)
+	r1 := ks.ResumeAfter(makeKey(15))
+	assertShares("inside_first", r1, true, 1)
+	assertShares("inside_middle", ks.ResumeAfter(makeKey(35)), true, 2)
+	assertShares("inside_last", ks.ResumeAfter(makeKey(75)), true, 4)
+
+	// Chained ResumeAfter calls reuse the same backing array from r1.
+	assertShares("chained_before_head", r1.ResumeAfter(makeKey(12)), true, 1)
+	assertShares("chained_at_head_start", r1.ResumeAfter(makeKey(15)), true, 1)
+	assertShares("chained_inside_head", r1.ResumeAfter(makeKey(17)), true, 1)
+	assertShares("chained_at_next_start", r1.ResumeAfter(makeKey(30)), false, 1)
+	assertShares("chained_inside_next", r1.ResumeAfter(makeKey(35)), true, 2)
 }
 
 func mustKeySet(t *testing.T, space keyspace.Span, spans ...keyspace.Span) KeySet {

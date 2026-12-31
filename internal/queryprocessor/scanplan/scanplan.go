@@ -24,9 +24,10 @@
 //     their key spaces differ.
 //   - KeySet values are immutable: constructors and ResumeAfter clone caller
 //     byte slices that they retain, and Space, Spans, and Each return clones.
-//   - When ResumeAfter trims the first surviving span, it stores that span in
-//     head and shares the clipped immutable tail slice, keeping both time
-//     and allocations independent of the number of surviving spans.
+//   - ResumeAfter takes O(log(Len)) key comparisons and keeps allocations
+//     independent of the number of surviving spans. It shares the clipped
+//     immutable tail slice rather than copying it, storing a trimmed first
+//     surviving span in head when needed.
 //   - Each stops at and returns the first non-nil error from fn.
 package scanplan
 

@@ -73,7 +73,7 @@
 //     transitively reach the exact root package internal/queryprocessor.
 //
 // Outside internal/, suites.go checks cmd/, cmd/osmia-sdk-testserver,
-// test/conformance, test/sdkcontract, test/querygen, test/rangegen,
+// test/conformance, test/sdkcontract, test/querygen,
 // test/boundary, test/harness/archive, test/harness/history,
 // test/harness/sqlmodel, test/harness/workload, and test/harness/check via
 // positive allowlists and forbiddenLiveServer.
@@ -498,9 +498,6 @@ func check(r Rules, pkgs []Package) []string {
 		case isUnder(p.ImportPath, "test/querygen"):
 			findings = append(findings, checkSuiteImports(prod, generatorAllowedInternal, generatorPolicy)...)
 			findings = append(findings, checkModuleImports(prod, generatorAllowedModule, generatorModulePolicy)...)
-		case isUnder(p.ImportPath, "test/rangegen"):
-			findings = append(findings, checkSuiteImports(prod, rangegenAllowedInternal, rangegenPolicy)...)
-			findings = append(findings, checkModuleImports(prod, rangegenAllowedModule, rangegenModulePolicy)...)
 		case isUnder(p.ImportPath, "test/boundary"):
 			findings = append(findings, checkSuiteImports(p, boundaryAllowedInternal, boundaryPolicy)...)
 		case isUnder(p.ImportPath, "test/harness/archive"):

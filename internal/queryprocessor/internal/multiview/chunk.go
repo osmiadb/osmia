@@ -20,6 +20,8 @@
 //     first non-cancellation error when the parent context is still live.
 //   - Each restricted view returned by MultiView.ShardViews reads only keys
 //     belonging to its single assigned Data Shard.
+//   - Point reads and scans, of MultiView and of its restricted views, fail
+//     closed on every key kind that keyroute places ShardOwned.
 package multiview
 
 import (

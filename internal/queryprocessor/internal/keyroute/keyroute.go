@@ -1,7 +1,9 @@
 // Package keyroute holds what the Query Processor knows of each kind of key
 // of the KV Store to route a read of it: the shard that holds the keys of
 // the kind, which also says whether they are the data of the rows of a
-// table, and whether they begin with the ID of an object.
+// table, and whether they begin with the ID of an object. A kind with the
+// placement ShardOwned has no such shard, and a read of several shards fails
+// closed on it.
 //
 // One table gives these facts for every kind of the list of keys. exhaustruct
 // in golangci-lint (not the Go compiler) fails on a new kind until the table
@@ -67,7 +69,8 @@ const (
 	// ShardOwned marks a kind whose owning shard is not uniquely routable
 	// through MultiView from key bytes alone because writers and replicas
 	// access it on shard-specific Storage.View()s (and system.jobs reads job
-	// records via MultiView.SystemJobsLookup's per-shard scanSingle).
+	// records via MultiView.SystemJobsLookup's per-shard scanSingle). A point
+	// read and a scan through MultiView both return an error.
 	ShardOwned
 )
 

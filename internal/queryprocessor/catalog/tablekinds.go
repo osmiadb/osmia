@@ -369,20 +369,22 @@ func eachKindErr(part func(tableKeySpec) ([]keyspace.Span, error)) ([]keyspace.S
 }
 
 // SharedSpans returns the row-data key spans of table id held by the
-// projection of SHARED tables: rows, index entries, unique entries, and row ID
-// map entries, in key-list order.
+// projection of SHARED tables: rows, index entries, unique entries, row ID
+// map entries, and row cells, in key-list order.
 func SharedSpans(id ObjectID) []keyspace.Span {
 	return eachKind(func(s tableKeySpec) []keyspace.Span { return s.sharedSpans(id) })
 }
 
 // SecondaryRowSpans returns the non-row row-data key spans of table id: index
-// entries, unique entries, and row ID map entries, in key-list order.
+// entries, unique entries, row ID map entries, and row cells, in key-list
+// order.
 func SecondaryRowSpans(id ObjectID) []keyspace.Span {
 	return eachKind(func(s tableKeySpec) []keyspace.Span { return s.secondarySpans(id) })
 }
 
 // TenantRowSpans returns the row-data key spans of table t in scope: rows,
-// index entries, unique entries, and row ID map entries, in key-list order.
+// index entries, unique entries, row ID map entries, and row cells, in
+// key-list order.
 func TenantRowSpans(t *Table, scope keyspace.Scope) ([]keyspace.Span, error) {
 	return eachKindErr(func(s tableKeySpec) ([]keyspace.Span, error) { return s.tenantRowSpans(t, scope) })
 }

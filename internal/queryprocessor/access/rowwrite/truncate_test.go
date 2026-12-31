@@ -25,6 +25,14 @@ func TestPurgeTenantNonTableSpansParityAndOrder(t *testing.T) {
 		t.Fatal("PurgeTenant with empty tenant ID succeeded, want error")
 	}
 
+	untyped, err := tenant.Parse(ids.NoTenantType, "acme", "the tenant ID")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spans, err := PurgeTenant(untyped).Build(nil); err == nil {
+		t.Fatalf("PurgeTenant with no tenant type = %x, want the error of the span encoding", spans)
+	}
+
 	id := tenantID(t, "acme")
 	scope := keyspace.ForTenant(typestest.TenantTypeID, "acme").Scope()
 	mustSpan := func(fn func(keyspace.Scope) (keyspace.Span, error)) keyspace.Span {

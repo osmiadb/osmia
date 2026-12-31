@@ -101,9 +101,8 @@ func TenantSizes(look catalog.Scan, acct *account.Statement, t *catalog.Table, i
 	return end()
 }
 
-// tenantExtra returns the bytes of the index entries, of the unique
-// entries, of the row ID map, and of the counters of the tenant kt in the
-// table t.
+// tenantExtra returns the bytes of the row data beside the rows and of the
+// counters of the tenant kt in the table t.
 func tenantExtra(look catalog.Scan, acct *account.Statement, t *catalog.Table, kt keyspace.Tenant) (uint64, error) {
 	spans, err := catalog.TenantRowSpans(t, kt.Scope())
 	if err != nil {

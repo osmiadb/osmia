@@ -1082,7 +1082,7 @@ func TestInsertSelectSourceRenameIdentityGuards(t *testing.T) {
 		}
 		discLSN := discSnap.LSN()
 		_ = discSnap.Close()
-		outRow, err := executeCrossTenantRowChunk(coord, t.Context(), l, tasks2[0], dmlSpec, payload, nil, 1, CrossTenantChunkHooks{}, kt, progKey, 0, opt.None[[]byte](), false, nil, nil, discLSN)
+		outRow, err := executeCrossTenantRowChunk(coord, t.Context(), l, shardmap.GlobalID, tasks2[0], dmlSpec, payload, nil, 1, CrossTenantChunkHooks{}, kt, progKey, 0, opt.None[[]byte](), false, nil, nil, discLSN)
 		if err != nil {
 			t.Fatalf("executeCrossTenantRowChunk: %v", err)
 		}

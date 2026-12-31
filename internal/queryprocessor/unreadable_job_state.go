@@ -1,0 +1,105 @@
+package queryprocessor
+
+import (
+	"errors"
+
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+)
+
+// UnreadableJobStateError reports a job, progress, control-state, shard-map, or
+// catalog key/value decode or structural consistency failure encountered while
+// coordinating background jobs. It never wraps ctx.Err(), raw storage scan/get
+// I/O errors, or View.Close() errors. It unwraps to a *dberr.Error with
+// reasons.Internal whose detail names only typed object, job, and shard
+// identifiers.
+type UnreadableJobStateError struct {
+	dbErr *dberr.Error
+}
+
+// Error returns the safe operator description naming the unreadable record.
+func (e *UnreadableJobStateError) Error() string { return e.dbErr.Detail() }
+
+// Unwrap returns the underlying *dberr.Error (reasons.Internal).
+func (e *UnreadableJobStateError) Unwrap() error { return e.dbErr }
+
+type unreadableCause struct {
+	msg dberr.Msg
+	err error
+}
+
+func (c unreadableCause) Error() string { return c.msg.String() }
+func (c unreadableCause) Unwrap() error { return c.err }
+
+func newUnreadableJobState(msg dberr.Msg, cause error) error {
+	return &UnreadableJobStateError{
+		dbErr: dberr.Internal(unreadableCause{msg: msg, err: cause}),
+	}
+}
+
+func unreadableKey(shardID ids.ShardID, ks keys.Kind, cause error) error {
+	return newUnreadableJobState(dberr.Sprintf("unreadable %s key on shard %s", dberr.IdentOf(ks), shardMsg(shardID)), cause)
+}
+
+func unreadableJobRecord(shardID ids.ShardID, ks keys.Kind, jobID opt.Val[ids.JobID], cause error) error {
+	if jid, ok := jobID.Get(); ok {
+		return newUnreadableJobState(dberr.Sprintf("unreadable %s record for job %s on shard %s", dberr.IdentOf(ks), dberr.IdentOf(jid), shardMsg(shardID)), cause)
+	}
+	return newUnreadableJobState(dberr.Sprintf("unreadable %s record on shard %s", dberr.IdentOf(ks), shardMsg(shardID)), cause)
+}
+
+func unreadableJobProgress(shardID ids.ShardID, tt ids.TenantTypeID, bucket uint16, jobID ids.JobID, cause error) error {
+	return newUnreadableJobState(dberr.Sprintf("unreadable %s record for job %s (tenant type %d, bucket %d) on shard %s", dberr.IdentOf(keys.JobProgress), dberr.IdentOf(jobID), uint64(tt), bucket, shardMsg(shardID)), cause)
+}
+
+func unreadableJobRowCursor(shardID ids.ShardID, jobID ids.JobID, cause error) error {
+	return newUnreadableJobState(dberr.Sprintf("unreadable %s row cursor for job %s on shard %s", dberr.IdentOf(keys.JobData), dberr.IdentOf(jobID), shardMsg(shardID)), cause)
+}
+
+func unreadableJobPayload(shardID ids.ShardID, jobID ids.JobID, cause error) error {
+	return newUnreadableJobState(dberr.Sprintf("unreadable %s payload for job %s on shard %s", dberr.IdentOf(keys.JobData), dberr.IdentOf(jobID), shardMsg(shardID)), cause)
+}
+
+func unreadableJobParams(shardID ids.ShardID, jobID ids.JobID, cause error) error {
+	return newUnreadableJobState(dberr.Sprintf("unreadable %s parameters for job %s on shard %s", dberr.IdentOf(keys.JobData), dberr.IdentOf(jobID), shardMsg(shardID)), cause)
+}
+
+func unreadableControlState(shardID ids.ShardID, cause error) error {
+	return newUnreadableJobState(dberr.Sprintf("unreadable %s record on shard %s", dberr.IdentOf(keys.ControlState), shardMsg(shardID)), cause)
+}
+
+func unreadableShardMap(cause error) error {
+	return newUnreadableJobState(dberr.Sprintf("unreadable %s record on shard %s", dberr.IdentOf(keys.ShardMap), shardMsg(shardmap.MetaID)), cause)
+}
+
+func unreadableCatalogObject(shardID ids.ShardID, ce *catalog.CorruptObjectError) error {
+	return newUnreadableJobState(dberr.Sprintf("unreadable catalog entry on shard %s: %s", shardMsg(shardID), ce.Msg()), ce)
+}
+
+func unreadableTableDescriptor(shardID ids.ShardID, tableID ids.ObjectID, cause error) error {
+	return newUnreadableJobState(dberr.Sprintf("unreadable %s record for table %d on shard %s", dberr.IdentOf(keys.Descriptor), uint64(tableID), shardMsg(shardID)), cause)
+}
+
+func readControlState(shardID ids.ShardID, get func([]byte) ([]byte, bool, error)) (catalog.ControlState, error) {
+	raw, found, err := get(keyspace.ControlStateKey())
+	if err != nil || !found {
+		return catalog.ControlState{}, err
+	}
+	st, err := catalog.DecodeControlState(raw)
+	if err != nil {
+		return catalog.ControlState{}, unreadableControlState(shardID, err)
+	}
+	return st, nil
+}
+
+func wrapCatalogErr(shardID ids.ShardID, err error) error {
+	if ce, ok := errors.AsType[*catalog.CorruptObjectError](err); ok {
+		return unreadableCatalogObject(shardID, ce)
+	}
+	return err
+}

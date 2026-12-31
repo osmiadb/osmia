@@ -63,7 +63,10 @@ func failCrossTenantDMLJobWithBarrier(
 	var seen logentry.LSN
 	for {
 		newSeq, catVer, status, err := failCrossTenantDMLJobOnce(c, ctx, jobID, chunkStopSeq, reason, message, failedTenant, seen)
-		if cf, isConflict := errors.AsType[conflictError](err); isConflict && ctx.Err() == nil {
+		if cf, isConflict := errors.AsType[conflictError](err); isConflict {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			seen = max(seen, cf.last)
 			continue
 		}
@@ -117,7 +120,7 @@ func failCrossTenantDMLJobOnce(
 	}()
 	// Reading ControlState through tx adds ControlStateKey to req.Reads so
 	// a concurrent pause aborts commitCatalog instead of rebuilding in place.
-	ctrl, err := catalog.Get(func(k []byte) ([]byte, bool, error) { return tx.Get(nil, k) }).ControlState()
+	ctrl, err := readControlState(shardmap.MetaID, func(k []byte) ([]byte, bool, error) { return tx.Get(nil, k) })
 	if err != nil {
 		return 0, 0, crossFailNotApplied, err
 	}
@@ -206,7 +209,10 @@ func (c *JobCoordinator) FinalizeCrossTenantDMLJob(ctx context.Context, jobID id
 	var seen logentry.LSN
 	for {
 		res, err := finalizeCrossTenantDMLJobOnce(c, ctx, jobID, tableID, processedRows, seen)
-		if cf, ok := errors.AsType[conflictError](err); ok && ctx.Err() == nil {
+		if cf, ok := errors.AsType[conflictError](err); ok {
+			if ctx.Err() != nil {
+				return StageTransitionResult{}, ctx.Err()
+			}
 			seen = max(seen, cf.last)
 			continue
 		}
@@ -226,7 +232,7 @@ func finalizeCrossTenantDMLJobOnce(c *JobCoordinator, ctx context.Context, jobID
 			retErr = errors.Join(retErr, tx.Close())
 		}
 	}()
-	ctrl, err := catalog.Get(func(k []byte) ([]byte, bool, error) { return tx.Get(nil, k) }).ControlState()
+	ctrl, err := readControlState(shardmap.MetaID, func(k []byte) ([]byte, bool, error) { return tx.Get(nil, k) })
 	if err != nil {
 		return StageTransitionResult{}, err
 	}
@@ -323,7 +329,7 @@ func sumCrossTenantProgress(c *JobCoordinator, ctx context.Context, tt ids.Tenan
 		if err != nil {
 			return 0, snapshots.StateStopped()
 		}
-		entries, eerr := scanJobProgressOnView(v.Scan, tt, jobID)
+		entries, eerr := scanJobProgressOnView(sid, v.Scan, tt, jobID)
 		if cerr := v.Close(); cerr != nil {
 			return 0, errors.Join(eerr, cerr)
 		}
@@ -349,7 +355,7 @@ func updateCrossTenantDMLReservation(
 	}
 	desc, err := catalog.DecodeDescriptor(tableID, rawDesc)
 	if err != nil {
-		return 0, false, err
+		return 0, false, unreadableTableDescriptor(shardmap.MetaID, tableID, err)
 	}
 	tbl, isTbl := desc.(*catalog.Table)
 	if !isTbl {
@@ -425,7 +431,7 @@ func clearCrossTenantDMLReservationsIf(tx *txn.Tx, tableIDs []ids.ObjectID, jobI
 		}
 		desc, err := catalog.DecodeDescriptor(tableID, rawDesc)
 		if err != nil {
-			return false, err
+			return false, unreadableTableDescriptor(shardmap.MetaID, tableID, err)
 		}
 		tbl, isTbl := desc.(*catalog.Table)
 		if !isTbl {

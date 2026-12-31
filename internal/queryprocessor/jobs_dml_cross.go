@@ -510,17 +510,21 @@ func (c *JobCoordinator) ListActiveMetaDMLJobs(_ context.Context) (out []MetaDML
 	cv := c.meta.catalogs.Take(catVer)
 	defer c.meta.catalogs.Release(cv)
 	cat := cv.Reader(v.Get)
-	err = v.Scan(keys.Job.Tag(), keys.Job.End(), func(_, value []byte) error {
+	err = v.Scan(keys.Job.Tag(), keys.Job.End(), func(key, value []byte) error {
+		jid, kerr := keyspace.DecodeJobKey(key)
+		if kerr != nil {
+			return unreadableKey(shardmap.MetaID, keys.Job, kerr)
+		}
 		sum, derr := jobfmt.DecodeJobRecordSummary(value)
 		if derr != nil {
-			return derr
+			return unreadableJobRecord(shardmap.MetaID, keys.Job, opt.Some(jid), derr)
 		}
 		if sum.State.IsTerminal(sum.Kind) || sum.Kind != jobfmt.JobKindDML {
 			return nil
 		}
 		rec, derr := jobfmt.DecodeJobRecord(value)
 		if derr != nil {
-			return derr
+			return unreadableJobRecord(shardmap.MetaID, keys.Job, opt.Some(jid), derr)
 		}
 		dmlSpec, isDML := rec.Spec.(jobfmt.DMLJobSpec)
 		if !isDML {
@@ -536,7 +540,7 @@ func (c *JobCoordinator) ListActiveMetaDMLJobs(_ context.Context) (out []MetaDML
 		}
 		d, found, derr := cat.Descriptor(dmlSpec.TargetTableID)
 		if derr != nil {
-			return derr
+			return wrapCatalogErr(shardmap.MetaID, derr)
 		}
 		if found {
 			if tbl, isTbl := d.(*catalog.Table); isTbl {
@@ -572,7 +576,7 @@ func (c *JobCoordinator) ListShardCrossTenantDMLJobs(ctx context.Context, shardI
 	defer func() { retErr = errors.Join(retErr, v.Close()) }()
 	tables, err := listTablesCtx(ctx, v.Scan, v.Get)
 	if err != nil {
-		return nil, err
+		return nil, wrapCatalogErr(shardID, err)
 	}
 	seenJobs := make(map[ids.JobID]bool)
 	for _, named := range tables {
@@ -590,7 +594,7 @@ func (c *JobCoordinator) ListShardCrossTenantDMLJobs(ctx context.Context, shardI
 		if len(owned) == 0 {
 			continue
 		}
-		entries, eerr := scanJobProgressOnView(v.Scan, tt, res.JobID)
+		entries, eerr := scanJobProgressOnView(shardID, v.Scan, tt, res.JobID)
 		if eerr != nil {
 			return nil, eerr
 		}

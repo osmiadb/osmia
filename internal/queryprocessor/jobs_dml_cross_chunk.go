@@ -14,6 +14,8 @@ import (
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -93,7 +95,7 @@ func (c *JobCoordinator) ExecuteCrossTenantDMLChunk(
 			retErr = errors.Join(retErr, cerr)
 		}
 	}()
-	ctrl, err := catalog.Get(s.Get).ControlState()
+	ctrl, err := readControlState(shardID, s.Get)
 	if err != nil {
 		return nil, err
 	}
@@ -122,7 +124,7 @@ func (c *JobCoordinator) ExecuteCrossTenantDMLChunk(
 		}
 		desc, err := catalog.DecodeDescriptor(tid, rawDesc)
 		if err != nil {
-			return nil, err
+			return nil, unreadableTableDescriptor(shardID, tid, err)
 		}
 		tbl, isTbl := desc.(*catalog.Table)
 		if !isTbl {
@@ -142,7 +144,7 @@ func (c *JobCoordinator) ExecuteCrossTenantDMLChunk(
 	}
 	chunkParams, err := decodeDMLJobParams(payload.Params)
 	if err != nil {
-		return nil, err
+		return nil, unreadableJobParams(shardmap.MetaID, task.JobID, err)
 	}
 	checkSQL := "START JOB CROSS TENANT " + payload.RawSQL
 	checkParsed, err := parse(checkSQL, statements.RpcStartJob, tenant.Key{}, chunkParams, false)
@@ -201,7 +203,7 @@ func (c *JobCoordinator) ExecuteCrossTenantDMLChunk(
 	if err != nil {
 		return classifyCrossDMLChunkErr(ctx, c, task, opt.None[jobfmt.JobTenantRef](), err, maxRows, hooks.BeforeBarrier)
 	}
-	workCtrl, err := catalog.Get(workSnap.Get).ControlState()
+	workCtrl, err := readControlState(shardID, workSnap.Get)
 	if err != nil {
 		return nil, errors.Join(err, workSnap.Close())
 	}
@@ -212,7 +214,7 @@ func (c *JobCoordinator) ExecuteCrossTenantDMLChunk(
 	if srcID, hasSrc := dmlSpecSourceID(dmlSpec).Get(); hasSrc {
 		scanTableID = srcID
 	}
-	work, err := nextBucketWork(workSnap.Scan, owned, scanTableID, task.TenantTypeID, task.JobID, false)
+	work, err := nextBucketWork(shardID, workSnap.Scan, owned, scanTableID, task.TenantTypeID, task.JobID, false)
 	if err != nil {
 		return nil, errors.Join(err, workSnap.Close())
 	}
@@ -223,13 +225,13 @@ func (c *JobCoordinator) ExecuteCrossTenantDMLChunk(
 		}
 		return DMLChunkAdvanced{ProcessedRows: w.totalProcessed, Done: true}, nil
 	case bucketWorkEmptySpan:
-		entries, eerr := scanJobProgressOnView(workSnap.Scan, task.TenantTypeID, task.JobID)
+		entries, eerr := scanJobProgressOnView(shardID, workSnap.Scan, task.TenantTypeID, task.JobID)
 		if eerr != nil {
 			return nil, errors.Join(eerr, workSnap.Close())
 		}
 		doneAfter := isShardFinishedAfter(entries, owned, w.bucket, w.throughBucket)
 		reportProcessed := totalProcessedAfter(entries, w.bucket, w.bucketProcessed)
-		return commitCrossProgressOnly(c, ctx, p, workSnap, task, w.progKey, w.bucketProcessed, reportProcessed, jobfmt.CursorBucketDone{ThroughBucket: w.throughBucket}, func(tx *txn.Tx) error {
+		return commitCrossProgressOnly(c, ctx, p, shardID, workSnap, task, w.progKey, w.bucketProcessed, reportProcessed, jobfmt.CursorBucketDone{ThroughBucket: w.throughBucket}, func(tx *txn.Tx) error {
 			_, rerr := checkEmptySpanInTx(tx, w.rangeStart, w.rangeEnd)
 			return rerr
 		}, doneAfter, hooks.BeforeBarrier)
@@ -249,7 +251,7 @@ func (c *JobCoordinator) ExecuteCrossTenantDMLChunk(
 			return out, errors.Join(ferr, cerr)
 		}
 		if !foundCursor && len(w.legacyPK) == 0 {
-			return commitCrossProgressOnly(c, ctx, p, workSnap, task, w.progKey, w.bucketProcessed, w.bucketProcessed, jobfmt.CursorAfterTenant{TenantID: w.tenantID}, func(tx *txn.Tx) error {
+			return commitCrossProgressOnly(c, ctx, p, shardID, workSnap, task, w.progKey, w.bucketProcessed, w.bucketProcessed, jobfmt.CursorAfterTenant{TenantID: w.tenantID}, func(tx *txn.Tx) error {
 				_, exists, err := tx.Get(nil, cursorKey)
 				if err != nil {
 					return err
@@ -264,13 +266,13 @@ func (c *JobCoordinator) ExecuteCrossTenantDMLChunk(
 		if cerr := workSnap.Close(); cerr != nil {
 			return nil, cerr
 		}
-		return executeCrossTenantRowChunk(c, ctx, p, task, dmlSpec, payload, chunkParams, maxRows, hooks, kt, w.progKey, w.bucketProcessed, opt.Some(w.legacyPK), true, nil, nil, discoveryLSN)
+		return executeCrossTenantRowChunk(c, ctx, p, shardID, task, dmlSpec, payload, chunkParams, maxRows, hooks, kt, w.progKey, w.bucketProcessed, opt.Some(w.legacyPK), true, nil, nil, discoveryLSN)
 	case bucketWorkStartTenant:
 		discoveryLSN := workSnap.LSN()
 		if cerr := workSnap.Close(); cerr != nil {
 			return nil, cerr
 		}
-		return executeCrossTenantRowChunk(c, ctx, p, task, dmlSpec, payload, chunkParams, maxRows, hooks, w.tenant, w.progKey, w.bucketProcessed, opt.None[[]byte](), false, w.gapStart, w.gapEnd, discoveryLSN)
+		return executeCrossTenantRowChunk(c, ctx, p, shardID, task, dmlSpec, payload, chunkParams, maxRows, hooks, w.tenant, w.progKey, w.bucketProcessed, opt.None[[]byte](), false, w.gapStart, w.gapEnd, discoveryLSN)
 	default:
 		return nil, errors.Join(fmt.Errorf("unexpected bucket work %T", work), workSnap.Close())
 	}
@@ -291,7 +293,7 @@ func loadActiveCrossTenantMeta(c *JobCoordinator, jobID ids.JobID, stopSeq uint6
 	}
 	rec, err = jobfmt.DecodeJobRecord(raw)
 	if err != nil {
-		return zeroRec, zeroPayload, zeroSpec, false, err
+		return zeroRec, zeroPayload, zeroSpec, false, unreadableJobRecord(shardmap.MetaID, keys.Job, opt.Some(jobID), err)
 	}
 	if rec.State() != jobfmt.JobStateRunning || rec.StopSeq != stopSeq {
 		return zeroRec, zeroPayload, zeroSpec, false, nil
@@ -313,7 +315,7 @@ func loadActiveCrossTenantMeta(c *JobCoordinator, jobID ids.JobID, stopSeq uint6
 	}
 	payload, err = jobfmt.DecodeDMLExecPayload(rawPayload)
 	if err != nil {
-		return jobfmt.JobRecord{}, jobfmt.DMLExecPayload{}, jobfmt.DMLJobSpec{}, false, err
+		return jobfmt.JobRecord{}, jobfmt.DMLExecPayload{}, jobfmt.DMLJobSpec{}, false, unreadableJobPayload(shardmap.MetaID, jobID, err)
 	}
 	return rec, payload, spec, true, nil
 }
@@ -352,6 +354,7 @@ func commitCrossProgressOnly(
 	c *JobCoordinator,
 	ctx context.Context,
 	p *Processor,
+	shardID ids.ShardID,
 	s *snapshots.Handle,
 	task CrossTenantDMLTask,
 	progKey []byte,
@@ -385,7 +388,7 @@ func commitCrossProgressOnly(
 	}
 	desc, err := catalog.DecodeDescriptor(task.TableID, rawDesc)
 	if err != nil {
-		return nil, err
+		return nil, unreadableTableDescriptor(shardID, task.TableID, err)
 	}
 	tbl, isTbl := desc.(*catalog.Table)
 	if !isTbl {
@@ -467,6 +470,7 @@ func executeCrossTenantRowChunk(
 	c *JobCoordinator,
 	ctx context.Context,
 	p *Processor,
+	shardID ids.ShardID,
 	task CrossTenantDMLTask,
 	dmlSpec jobfmt.DMLJobSpec,
 	payload jobfmt.DMLExecPayload,
@@ -526,7 +530,7 @@ func executeCrossTenantRowChunk(
 			return classifyCrossDMLChunkErr(ctx, c, task, ftRef, err, maxRows, hooks.BeforeBarrier)
 		}
 	}
-	ctrl, err := catalog.Get(s.Get).ControlState()
+	ctrl, err := readControlState(shardID, s.Get)
 	if err != nil {
 		return nil, errors.Join(err, s.Close())
 	}
@@ -592,7 +596,7 @@ func executeCrossTenantRowChunk(
 		}
 		desc, err := catalog.DecodeDescriptor(tid, rawDesc)
 		if err != nil {
-			return nil, err
+			return nil, unreadableTableDescriptor(shardID, tid, err)
 		}
 		tbl, isTbl := desc.(*catalog.Table)
 		if !isTbl {
@@ -623,7 +627,7 @@ func executeCrossTenantRowChunk(
 		}
 		prog, derr := jobfmt.DecodeJobProgress(rawProg)
 		if derr != nil {
-			return nil, derr
+			return nil, unreadableJobProgress(shardID, task.TenantTypeID, kt.Bucket(), task.JobID, derr)
 		}
 		curAR, ok := prog.Cursor.(jobfmt.CursorAfterRow)
 		if !ok {
@@ -642,7 +646,7 @@ func executeCrossTenantRowChunk(
 		if foundCursor {
 			cur, decErr := jobfmt.DecodeJobRowCursor(rawCursor)
 			if decErr != nil {
-				return nil, decErr
+				return nil, unreadableJobRowCursor(shardID, task.JobID, decErr)
 			}
 			afterPK = opt.Some(cur.PrimaryKey)
 			tenantDone = cur.ProcessedRows
@@ -658,7 +662,7 @@ func executeCrossTenantRowChunk(
 		if hasProg {
 			prog, derr := jobfmt.DecodeJobProgress(rawProg)
 			if derr != nil {
-				return nil, derr
+				return nil, unreadableJobProgress(shardID, task.TenantTypeID, kt.Bucket(), task.JobID, derr)
 			}
 			bucketProcessed = prog.ProcessedRows
 		}

@@ -16,11 +16,13 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
+var errChunkStopped = errors.New("chunk stopped by barrier")
+
 type activeChunk struct {
 	id      uint64
 	tenant  opt.Val[keyspace.Tenant]
 	stopSeq uint64
-	cancel  context.CancelFunc
+	cancel  context.CancelCauseFunc
 	done    chan struct{}
 }
 
@@ -40,7 +42,7 @@ func (t *chunkTracker) beginWithTenant(parent context.Context, jobID ids.JobID, 
 }
 
 func (t *chunkTracker) beginTracked(parent context.Context, jobID ids.JobID, tenant opt.Val[keyspace.Tenant], stopSeq uint64) (context.Context, func(keyspace.Tenant), func()) {
-	ctx, cancel := context.WithCancel(parent)
+	ctx, cancel := context.WithCancelCause(parent)
 	done := make(chan struct{})
 	t.mu.Lock()
 	t.nextID++
@@ -70,7 +72,7 @@ func (t *chunkTracker) beginTracked(parent context.Context, jobID ids.JobID, ten
 	var once sync.Once
 	return ctx, attach, func() {
 		once.Do(func() {
-			cancel()
+			cancel(nil)
 			t.mu.Lock()
 			list := t.byJob[jobID]
 			for i, c := range list {
@@ -99,7 +101,7 @@ func (t *chunkTracker) cancelJob(jobID ids.JobID, stopSeq uint64) []<-chan struc
 	var waits []<-chan struct{}
 	for _, c := range t.byJob[jobID] {
 		if c.stopSeq < stopSeq || stopSeq == math.MaxUint64 {
-			c.cancel()
+			c.cancel(errChunkStopped)
 			waits = append(waits, c.done)
 		}
 	}
@@ -115,7 +117,7 @@ func (t *chunkTracker) cancelTenant(tn keyspace.Tenant) []<-chan struct{} {
 	for _, list := range t.byJob {
 		for _, c := range list {
 			if ct, ok := c.tenant.Get(); ok && ct == tn {
-				c.cancel()
+				c.cancel(errChunkStopped)
 				waits = append(waits, c.done)
 			}
 		}
@@ -131,7 +133,7 @@ func (t *chunkTracker) cancelAll() []<-chan struct{} {
 	var waits []<-chan struct{}
 	for _, list := range t.byJob {
 		for _, c := range list {
-			c.cancel()
+			c.cancel(errChunkStopped)
 			waits = append(waits, c.done)
 		}
 	}

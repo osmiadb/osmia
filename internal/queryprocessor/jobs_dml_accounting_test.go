@@ -161,7 +161,7 @@ func TestDMLChunkErrorClassifierTable(t *testing.T) {
 
 			// Single-partition outcome mapping.
 			if _, isPerm := tc.wantClass.(dmlErrPermanent); !isPerm {
-				outS, errS := classifyDMLChunkErr(t.Context(), coord, l, ActiveDMLTask{TableID: tblID, JobID: ids.JobID{}, Tenant: opt.None[keyspace.Tenant](), StopSeq: 0}, tc.err, tc.maxRows)
+				outS, errS := classifyDMLChunkErr(t.Context(), coord, l, shardmap.GlobalID, ActiveDMLTask{TableID: tblID, JobID: ids.JobID{}, Tenant: opt.None[keyspace.Tenant](), StopSeq: 0}, tc.err, tc.maxRows)
 				if tc.wantErrBack {
 					if !errors.Is(errS, tc.err) || outS != nil {
 						t.Fatalf("classifyDMLChunkErr = (%#v, %v), want (nil, %v)", outS, errS, tc.err)
@@ -182,7 +182,7 @@ func TestDMLChunkErrorClassifierTable(t *testing.T) {
 				ftblID := tableIDOf(t, fl, "ft")
 				fcoord := NewJobCoordinator(fl)
 				jS := startSingleUpdate(t, fl, ftn, "START JOB UPDATE ft SET v = v + 1")
-				outS, errS := classifyDMLChunkErr(t.Context(), fcoord, fl, ActiveDMLTask{TableID: ftblID, JobID: jS, Tenant: opt.Some(keyspaceTenantOf(ftn)), StopSeq: 0}, tc.err, tc.maxRows)
+				outS, errS := classifyDMLChunkErr(t.Context(), fcoord, fl, shardmap.GlobalID, ActiveDMLTask{TableID: ftblID, JobID: jS, Tenant: opt.Some(keyspaceTenantOf(ftn)), StopSeq: 0}, tc.err, tc.maxRows)
 				if errS != nil {
 					t.Fatalf("classifyDMLChunkErr permanent err: %v", errS)
 				}
@@ -489,7 +489,7 @@ func TestDMLChunkPreExecFailuresAndStops(t *testing.T) {
 		_ = discSnap.Close()
 		progKey := keyspace.JobProgressKey(tasks[0].TenantTypeID, 0, jid)
 		take()
-		out, err := executeCrossTenantRowChunk(coord, t.Context(), l, tasks[0], missingSpec, payload, nil, 10, CrossTenantChunkHooks{}, keyspaceTenantOf(tn), progKey, 0, opt.None[[]byte](), false, nil, nil, discLSN)
+		out, err := executeCrossTenantRowChunk(coord, t.Context(), l, shardmap.GlobalID, tasks[0], missingSpec, payload, nil, 10, CrossTenantChunkHooks{}, keyspaceTenantOf(tn), progKey, 0, opt.None[[]byte](), false, nil, nil, discLSN)
 		if err != nil || out != (DMLChunkFailed{Reason: reasons.ObjectNotFound}) {
 			t.Fatalf("cross missing slot table = (%#v, %v), want OBJECT_NOT_FOUND", out, err)
 		}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"log/slog"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -12,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/node/internal/jobrunner"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 )
@@ -31,7 +33,8 @@ func jobRunnerConfig(n *Node, metaProc *queryprocessor.Processor) jobrunner.Conf
 		SyncAllTo: func(ctx context.Context, version logentry.LSN) error {
 			return n.syncer.SyncAllTo(ctx, version)
 		},
-		MetaLeading: func() bool { return n.meta.currentAdj() != nil },
+		MetaCatalogVersion: n.meta.catalogVersion,
+		MetaLeading:        func() bool { return n.meta.currentAdj() != nil },
 		ShardLeading: func(shardID ids.ShardID) bool {
 			sh := n.byID[shardID]
 			return sh != nil && sh.currentAdj() != nil
@@ -51,6 +54,7 @@ func jobRunnerConfig(n *Node, metaProc *queryprocessor.Processor) jobrunner.Conf
 		ExecuteDDLChunk:             coord.ExecuteDDLChunk,
 		ReportChunkError:            reportChunkError(n.o.Logger),
 		ReportRetentionError:        reportRetentionError(n.o.Logger),
+		ReportRetryError:            reportRetryError(n.o.Logger),
 		ReadShardJobSnapshot:        coord.ReadShardJobSnapshot,
 		ReadShardJobSnapshotChunk:   coord.ReadShardJobSnapshotChunk,
 		DeleteShardJobs:             coord.DeleteShardJobs,
@@ -112,6 +116,44 @@ func reportRetentionError(logger *logging.Logger) func(context.Context, ids.Shar
 		logger.Debug(ctx, "job retention step failed",
 			slog.Any("shard_id", shardMsg(shardID)),
 			slog.Any("error", halt.DetailMsg(err)))
+	}
+}
+
+// reportRetryError returns the report of a job coordinator operation that
+// retries with backoff. The operator has nothing to do for it, so the line is
+// at the level debug.
+func reportRetryError(logger *logging.Logger) func(context.Context, ids.ShardID, dberr.ConstMsg, opt.Val[ids.JobID], time.Duration, error) {
+	return func(ctx context.Context, shardID ids.ShardID, scope dberr.ConstMsg, jobID opt.Val[ids.JobID], delay time.Duration, err error) {
+		if logger == nil {
+			return
+		}
+		jid, hasJob := jobID.Get()
+		switch {
+		case hasJob && err != nil:
+			logger.Debug(ctx, "job coordinator retrying after error",
+				slog.Any("shard_id", shardMsg(shardID)),
+				slog.Any("scope", dberr.Const(scope)),
+				slog.Any("delay", dberr.DurationMsg(delay)),
+				slog.Any("job_id", dberr.IdentOf(jid)),
+				slog.Any("error", halt.DetailMsg(err)))
+		case hasJob:
+			logger.Debug(ctx, "job coordinator retrying after error",
+				slog.Any("shard_id", shardMsg(shardID)),
+				slog.Any("scope", dberr.Const(scope)),
+				slog.Any("delay", dberr.DurationMsg(delay)),
+				slog.Any("job_id", dberr.IdentOf(jid)))
+		case err != nil:
+			logger.Debug(ctx, "job coordinator retrying after error",
+				slog.Any("shard_id", shardMsg(shardID)),
+				slog.Any("scope", dberr.Const(scope)),
+				slog.Any("delay", dberr.DurationMsg(delay)),
+				slog.Any("error", halt.DetailMsg(err)))
+		default:
+			logger.Debug(ctx, "job coordinator retrying after error",
+				slog.Any("shard_id", shardMsg(shardID)),
+				slog.Any("scope", dberr.Const(scope)),
+				slog.Any("delay", dberr.DurationMsg(delay)))
+		}
 	}
 }
 

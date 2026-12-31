@@ -2,7 +2,6 @@ package jobrunner
 
 import (
 	"context"
-	"errors"
 	"slices"
 	"sync"
 	"testing"
@@ -281,7 +280,7 @@ func TestRetentionErrorReportsAndBacksOff(t *testing.T) {
 		var (
 			mu      sync.Mutex
 			reports []errReport
-			curErr  = errors.New("undecodable job record")
+			curErr  = dberr.New(reasons.ServerBusy, "server busy")
 		)
 		cfg.ReportRetentionError = func(_ context.Context, sid ids.ShardID, err error) {
 			mu.Lock()
@@ -339,7 +338,7 @@ func TestRetentionErrorReportsAndBacksOff(t *testing.T) {
 					Next:   opt.Some(queryprocessor.JobScanCursor{}),
 				}, nil
 			}
-			return queryprocessor.JobShardSnapshotChunk{}, errors.New("corrupt record in chunk 2")
+			return queryprocessor.JobShardSnapshotChunk{}, dberr.New(reasons.ServerBusy, "transient chunk 2")
 		}
 		bind(r, cfg)
 		for _, want := range []time.Duration{100 * time.Millisecond, 200 * time.Millisecond} {
@@ -364,7 +363,7 @@ func TestRetentionErrorReportsAndBacksOff(t *testing.T) {
 			t.Fatal(err)
 		}
 		cfg.ReadShardJobSnapshotChunk = func(context.Context, ids.ShardID, opt.Val[queryprocessor.JobScanCursor], int) (queryprocessor.JobShardSnapshotChunk, error) {
-			return queryprocessor.JobShardSnapshotChunk{}, errors.New("transient")
+			return queryprocessor.JobShardSnapshotChunk{}, dberr.New(reasons.ServerBusy, "transient")
 		}
 		bind(r, cfg)
 		resetNext, err := r.retentionStep(t.Context(), r.metaRetention)
@@ -372,11 +371,14 @@ func TestRetentionErrorReportsAndBacksOff(t *testing.T) {
 			t.Fatalf("post-reset error next = (%+v, %v), want After(%v)", resetNext, err, retentionErrBackoffBase)
 		}
 
-		// LEADER_UNAVAILABLE clears metrics without invoking ReportRetentionError.
+		// LEADER_UNAVAILABLE after losing own-shard leadership clears metrics without invoking ReportRetentionError.
 		mu.Lock()
 		beforeLeaderLost := len(reports)
 		mu.Unlock()
 		cfg.ReadShardJobSnapshotChunk = func(context.Context, ids.ShardID, opt.Val[queryprocessor.JobScanCursor], int) (queryprocessor.JobShardSnapshotChunk, error) {
+			f.mu.Lock()
+			f.metaLeading = false
+			f.mu.Unlock()
 			return queryprocessor.JobShardSnapshotChunk{}, dberr.New(reasons.LeaderUnavailable, "lost")
 		}
 		bind(r, cfg)

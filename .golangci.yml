@@ -238,3 +238,10 @@ linters:
           - errorlint
         text: comparing with == will fail on wrapped errors
         source: 'r == http\.ErrAbortHandler'
+      # The job error classifier checks the current error node itself before
+      # descending into wrapped children, so it must not descend via errors.As.
+      - path: ^internal/node/internal/jobrunner/classify\.go$
+        linters:
+          - errorlint
+        text: type assertion on error will fail on wrapped errors
+        source: 'e\.\(\*(queryprocessor\.UnreadableJobStateError|dberr\.Error)\)'

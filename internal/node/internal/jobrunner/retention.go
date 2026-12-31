@@ -252,13 +252,17 @@ func (r *Runner) isLeading(cfg *Config, shardID ids.ShardID) bool {
 	return cfg.ShardLeading(shardID)
 }
 
-func (r *Runner) retentionError(ctx context.Context, cfg *Config, rw *retentionWorker, err error) background.Next {
-	if isLeaderLost(err) {
-		rw.clearMetrics()
-		return background.Idle()
+func (r *Runner) retentionError(ctx context.Context, cfg *Config, rw *retentionWorker, err error) (background.Next, error) {
+	cl := classifyError(err, false)
+	if cl.sev >= sevDefect {
+		return background.Idle(), cl.err
 	}
-	cfg.ReportRetentionError(ctx, rw.shardID, err)
-	return background.After(rw.recordError())
+	if ctx.Err() != nil || !r.isLeading(cfg, rw.shardID) {
+		rw.clearMetrics()
+		return background.Idle(), nil
+	}
+	cfg.ReportRetentionError(ctx, rw.shardID, cl.err)
+	return background.After(rw.recordError()), nil
 }
 
 func (r *Runner) retentionStep(ctx context.Context, rw *retentionWorker) (background.Next, error) {
@@ -274,7 +278,7 @@ func (r *Runner) retentionStep(ctx context.Context, rw *retentionWorker) (backgr
 	if err != nil {
 		rw.clearScan()
 		rw.clearWait()
-		return r.retentionError(ctx, cfg, rw, err), nil
+		return r.retentionError(ctx, cfg, rw, err)
 	}
 	if paused {
 		rw.clearScan()
@@ -302,7 +306,7 @@ func (r *Runner) retentionStep(ctx context.Context, rw *retentionWorker) (backgr
 	}
 	chunk, err := cfg.ReadShardJobSnapshotChunk(ctx, rw.shardID, cur.cursor, r.policy.scanChunk)
 	if err != nil {
-		return r.retentionError(ctx, cfg, rw, err), nil
+		return r.retentionError(ctx, cfg, rw, err)
 	}
 	cur.counts.Running += chunk.Counts.Running
 	cur.counts.Paused += chunk.Counts.Paused
@@ -324,7 +328,7 @@ func (r *Runner) retentionStep(ctx context.Context, rw *retentionWorker) (backgr
 		deleted, bgOff, derr := cfg.DeleteShardJobs(ctx, rw.shardID, plan.Evict)
 		if derr != nil {
 			rw.dirtyGen.Add(1)
-			return r.retentionError(ctx, cfg, rw, derr), nil
+			return r.retentionError(ctx, cfg, rw, derr)
 		}
 		if bgOff {
 			rw.resetErrors()
@@ -392,7 +396,7 @@ func (r *Runner) JobMetrics() ([]queryprocessor.JobShardCounts, error) {
 		metricsGen := rw.metricsDirtyGen.Load()
 		snap, err := cfg.ReadShardJobSnapshot(context.Background(), rw.shardID)
 		if err != nil {
-			if isLeaderLost(err) {
+			if classifyError(err, false).sev == sevLeader {
 				rw.clearMetrics()
 				return nil
 			}

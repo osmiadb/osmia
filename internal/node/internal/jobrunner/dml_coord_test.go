@@ -153,7 +153,12 @@ func TestCrossTenantDMLFinalizeFoldsBeforeWakingSweep(t *testing.T) {
 		for _, sid := range []ids.ShardID{"shard_1", "shard_2"} {
 			r.byID[sid].sweepNeeded.Store(false)
 		}
-		r.metaDMLStep(t.Context(), &cfg)
+		var catSyncBlocked bool
+		var stepSyncedVer logentry.LSN
+		_, _, _, stopErr, done := r.metaDMLStep(t.Context(), &cfg, r.metaGen(), &catSyncBlocked, &stepSyncedVer, 0)
+		if done || stopErr != nil {
+			t.Fatalf("metaDMLStep = (done=%t, err=%v), want (false, nil)", done, stopErr)
+		}
 
 		if finalizedRows != 8 {
 			t.Fatalf("finalized rows = %d, want 8", finalizedRows)
@@ -242,7 +247,13 @@ func TestCrossTenantDMLWorkerRunsUnderDiskFullAndHalvesOnTooLarge(t *testing.T) 
 		}
 		r.cfg.Store(&cfg)
 		w := r.byID[sh]
-		for range 3 {
+		for step := range 3 {
+			if step == 2 {
+				// Advance past step 2's conflictBackoffInterval before retrying.
+				if _, err := v.Advance(conflictBackoffInterval); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if _, err := r.shardStep(t.Context(), w); err != nil {
 				t.Fatalf("shardStep: %v", err)
 			}
@@ -319,7 +330,9 @@ func TestMetaDMLStepUpdatesRunningProgressUnlessDiskFull(t *testing.T) {
 		f.mu.Lock()
 		f.diskFull = true
 		f.mu.Unlock()
-		active, _ := r.metaDMLStep(t.Context(), &cfg)
+		var catSyncBlocked bool
+		var stepSyncedVer logentry.LSN
+		active, _, _, _, _ := r.metaDMLStep(t.Context(), &cfg, r.metaGen(), &catSyncBlocked, &stepSyncedVer, 0)
 		if !active || len(updates) != 0 {
 			t.Fatalf("under DISK_FULL: active=%t updates=%v, want true []", active, updates)
 		}
@@ -328,7 +341,7 @@ func TestMetaDMLStepUpdatesRunningProgressUnlessDiskFull(t *testing.T) {
 		f.mu.Lock()
 		f.diskFull = false
 		f.mu.Unlock()
-		active, _ = r.metaDMLStep(t.Context(), &cfg)
+		active, _, _, _, _ = r.metaDMLStep(t.Context(), &cfg, r.metaGen(), &catSyncBlocked, &stepSyncedVer, 0)
 		if !active || !slices.Equal(updates, []uint64{11}) {
 			t.Fatalf("normal disk: active=%t updates=%v, want true [11]", active, updates)
 		}

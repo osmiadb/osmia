@@ -441,3 +441,38 @@ func TestTrackingADroppedTableKeepsNothing(t *testing.T) {
 		t.Fatal("the Machine keeps a projection of a dropped table")
 	}
 }
+
+// TestDropTableDeletesEveryColumnarCopyKind checks that dropTable deletes a
+// span covering every table key kind classified as ContentColumnarCopy for the
+// dropped table, without touching adjacent tables.
+func TestDropTableDeletesEveryColumnarCopyKind(t *testing.T) {
+	it := newItMachine(t)
+	it.apply(itInsert(t, "r00", 1, 0)...)
+	it.seal(1)
+	tbl := it.m.col.tables[itTable]
+	if tbl == nil {
+		t.Fatal("table is not tracked")
+	}
+	x := it.m.col.beginTx(it.m.tables, it.m.applied+1, ids.EpochMicros(it.at.Add(time.Second).UnixMicro()))
+	x.dropTable(tbl)
+
+	var checked int
+	for _, k := range keys.Kinds() {
+		if !tablekey.IsColumnarCopyKind(k) {
+			continue
+		}
+		checked++
+		// itTable (9) and itTable+1 (10) each encode as one byte.
+		sample := append(k.Tag(), byte(itTable))
+		other := append(k.Tag(), byte(itTable+1))
+		if !slices.ContainsFunc(x.deletes, func(sp keyspace.Span) bool { return sp.Contains(sample) }) {
+			t.Errorf("dropTable deletes %v do not cover %s key %x of table %d", x.deletes, k.Name(), sample, itTable)
+		}
+		if slices.ContainsFunc(x.deletes, func(sp keyspace.Span) bool { return sp.Contains(other) }) {
+			t.Errorf("dropTable deletes %v unexpectedly cover %s key %x of table %d", x.deletes, k.Name(), other, itTable+1)
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no columnar copy kinds found")
+	}
+}

@@ -57,6 +57,8 @@
 package keyspace
 
 import (
+	"bytes"
+
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/internal/keyenc"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -112,3 +114,39 @@ func BucketsForType(typeID ids.TenantTypeID, start, end uint16) Scope {
 
 // DescriptorSpan returns the span of the descriptor keys of every object.
 func DescriptorSpan() Span { return keyenc.PrefixSpan(keys.Descriptor.Tag()) }
+
+type tagSpan struct{ tag, end []byte }
+
+// objectCatalogTagSpans caches the tag and end slices for watched
+// object-catalog kinds so predicates allocate nothing and do not assume
+// adjacent tags.
+var objectCatalogTagSpans = [2]tagSpan{
+	{tag: keys.Descriptor.Tag(), end: keys.Descriptor.End()},
+	{tag: keys.Name.Tag(), end: keys.Name.End()},
+}
+
+// IsObjectCatalogKey reports whether key belongs to a watched object-catalog
+// kind (descriptor or name).
+func IsObjectCatalogKey(key []byte) bool {
+	for _, sp := range objectCatalogTagSpans {
+		if bytes.HasPrefix(key, sp.tag) {
+			return true
+		}
+	}
+	return false
+}
+
+// OverlapsObjectCatalog reports whether the half-open range [lower, upper)
+// overlaps any watched object-catalog kind (descriptor or name). A nil upper
+// bound is unbounded. Empty and inverted ranges return false.
+func OverlapsObjectCatalog(lower, upper []byte) bool {
+	if upper != nil && bytes.Compare(lower, upper) >= 0 {
+		return false
+	}
+	for _, sp := range objectCatalogTagSpans {
+		if bytes.Compare(lower, sp.end) < 0 && (upper == nil || bytes.Compare(sp.tag, upper) < 0) {
+			return true
+		}
+	}
+	return false
+}

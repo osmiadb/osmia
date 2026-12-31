@@ -1099,7 +1099,7 @@ func (m *Machine) ColumnarParts() []ColumnarPart {
 // isColumnarKey reports whether key is a key of the projection, which is
 // local to the replica.
 func isColumnarKey(key []byte) bool {
-	return bytes.HasPrefix(key, keys.ColumnarPart.Tag()) || bytes.HasPrefix(key, keys.ColumnarWatermark.Tag()) || bytes.HasPrefix(key, keys.ColumnarMark.Tag())
+	return tablekey.IsColumnarKey(key)
 }
 
 // marshalDet encodes m with one encoding for each value.

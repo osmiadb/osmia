@@ -33,7 +33,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
-	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -646,18 +645,12 @@ func compareShard(f *checkcore.Findings, sid ids.ShardID, wantM, gotM *statemach
 	}
 }
 
-func isColumnarKey(key []byte) bool {
-	return bytes.HasPrefix(key, keys.ColumnarPart.Tag()) ||
-		bytes.HasPrefix(key, keys.ColumnarWatermark.Tag()) ||
-		bytes.HasPrefix(key, keys.ColumnarMark.Tag())
-}
-
 func snapshotKV(m *statemachine.Machine) (map[string][]byte, LtHash, error) {
 	tables, _ := m.Layers()
 	out := map[string][]byte{}
 	var h LtHash
 	err := tables.Scan(nil, nil, func(k, v []byte) error {
-		if isColumnarKey(k) {
+		if history.IsColumnarKey(k) {
 			return nil
 		}
 		out[string(k)] = bytes.Clone(v)

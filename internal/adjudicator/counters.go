@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -351,8 +352,10 @@ func checkRaises(raises []commitrequest.CounterRaise, marks []commitrequest.Mark
 	}
 	for _, r := range raises {
 		switch kind, ok := keys.KindOf(r.Key); {
-		case !ok || (kind != keys.AutoIncrement && kind != keys.RowIdCounter):
-			return fmt.Errorf("a raise of a counter has a key that is neither %s nor %s", keys.AutoIncrement.Name(), keys.RowIdCounter.Name())
+		case !ok:
+			return errors.New("a raise of a counter has a key of no known kind")
+		case !tablekey.IsCounterKind(kind):
+			return fmt.Errorf("a raise of a counter has a key of kind %s, which is not a table counter kind", kind.Name())
 		case r.Floor == 0 || r.Floor > r.Limit:
 			return fmt.Errorf("a raise of a counter has the floor %d, outside 1 to its limit %d", r.Floor, r.Limit)
 		case !written[string(r.Key)]:

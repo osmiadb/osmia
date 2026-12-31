@@ -1,7 +1,6 @@
 package queryprocessor
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -15,7 +14,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/format/watermark"
-	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -644,17 +642,13 @@ func isWatchUnimplemented(err error) bool {
 
 func splitWatchRanges(ranges []commitrequest.Range) (catReads, dataReads []commitrequest.Range) {
 	for _, r := range ranges {
-		if overlapsWatchKind(r.Lower, r.Upper, keys.Descriptor) || overlapsWatchKind(r.Lower, r.Upper, keys.Name) {
+		if keyspace.OverlapsObjectCatalog(r.Lower, r.Upper) {
 			catReads = append(catReads, r)
 		} else {
 			dataReads = append(dataReads, r)
 		}
 	}
 	return catReads, dataReads
-}
-
-func overlapsWatchKind(lower, upper []byte, k keys.Kind) bool {
-	return bytes.Compare(lower, k.End()) < 0 && (upper == nil || bytes.Compare(k.Tag(), upper) < 0)
 }
 
 func evaluateWatchGap(

@@ -55,7 +55,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
-	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -745,7 +744,7 @@ func (r *Registry) matchTreesLocked(points, spans *intervalTree, reverse *revers
 		if isEmptyRange(keyRange{Lower: w.Lower, Upper: w.Upper}) {
 			continue
 		}
-		if isCatalogRange(w) {
+		if keyspace.OverlapsObjectCatalog(w.Lower, w.Upper) {
 			catWrites = append(catWrites, w)
 		} else {
 			dataWrites = append(dataWrites, w)
@@ -796,14 +795,6 @@ func appendBucketHits(hits []*watchEntry, b *intervalBucket) []*watchEntry {
 		hits = append(hits, ref.entry)
 	}
 	return hits
-}
-
-func isCatalogRange(r commitrequest.Range) bool {
-	return overlapsKind(r.Lower, r.Upper, keys.Descriptor) || overlapsKind(r.Lower, r.Upper, keys.Name)
-}
-
-func overlapsKind(lower, upper []byte, k keys.Kind) bool {
-	return bytes.Compare(lower, k.End()) < 0 && (upper == nil || bytes.Compare(k.Tag(), upper) < 0)
 }
 
 // OnSnapshotRestored advances shardID's published position (and RefKV's when

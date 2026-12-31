@@ -3,6 +3,7 @@ package queryprocessor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -137,15 +138,20 @@ func failCrossTenantDMLJobOnce(
 	if _, isCross := dmlSpec.Scope.(jobfmt.DMLCrossTenant); !isCross {
 		return 0, 0, crossFailNotApplied, nil
 	}
-	newSeq = rec.StopSeq
-	if newSeq < math.MaxUint64 {
-		newSeq++
+	nextRec, eff, err := jobfmt.Next(rec, jobfmt.FailCrossTenantDML{
+		Reason:        reason,
+		Message:       message,
+		FailedTenant:  failedTenant,
+		ProcessedRows: opt.None[uint64](),
+	})
+	if err != nil {
+		return 0, 0, crossFailNotApplied, dberr.Internal(err)
 	}
 	slotTables, serr := dmlSpec.SlotTableIDs()
 	if serr != nil {
 		return 0, 0, crossFailNotApplied, dberr.Internal(serr)
 	}
-	tt, err := setCrossTenantDMLReservations(tx, slotTables, jobID, true, newSeq)
+	tt, err := applyCrossTenantReservationEffect(tx, slotTables, jobID, eff.Reservation)
 	if err != nil {
 		return 0, 0, crossFailNotApplied, err
 	}
@@ -154,33 +160,34 @@ func failCrossTenantDMLJobOnce(
 		if serr != nil {
 			return 0, 0, crossFailNotApplied, serr
 		}
-		if sum > rec.ProcessedRows {
-			rec.ProcessedRows = sum
+		if sum > nextRec.ProcessedRows {
+			nextRec, eff, err = jobfmt.Next(rec, jobfmt.FailCrossTenantDML{
+				Reason:        reason,
+				Message:       message,
+				FailedTenant:  failedTenant,
+				ProcessedRows: opt.Some(sum),
+			})
+			if err != nil {
+				return 0, 0, crossFailNotApplied, dberr.Internal(err)
+			}
 		}
 	}
-	safeMsg := truncateUTF8(message, jobfmt.MaxFailureMessageBytes)
-	if safeMsg == "" {
-		safeMsg = "job failed"
+	newSeq = nextRec.StopSeq
+	if eff.WriteRecord {
+		encoded, err := jobfmt.EncodeJobRecord(nextRec)
+		if err != nil {
+			return 0, 0, crossFailNotApplied, dberr.Internal(err)
+		}
+		if err := tx.Put(keyspace.JobKey(jobID), encoded); err != nil {
+			return 0, 0, crossFailNotApplied, err
+		}
 	}
-	storedReason := reason
-	if storedReason != (reasons.Error{}) && storedReason.Reason() == "" {
-		storedReason = reasons.Error{}
-	}
-	rec.StopSeq = newSeq
-	rec.Status = jobfmt.StatusFailed{
-		FinishedAt:   opt.None[ids.EpochMicros](),
-		Failure:      jobfmt.JobFailure{Reason: storedReason, Message: safeMsg},
-		FailedTenant: failedTenant,
-	}
-	encoded, err := jobfmt.EncodeJobRecord(rec)
+	evs, err := mapJobEvent(eff.Event)
 	if err != nil {
 		return 0, 0, crossFailNotApplied, err
 	}
-	if err := tx.Put(keyspace.JobKey(jobID), encoded); err != nil {
-		return 0, 0, crossFailNotApplied, err
-	}
 	txOpen = false
-	cr, err := c.meta.commitCatalog(ctx, tx, c.meta.adj.Commit, commitrequest.DiskFullAllowInternal, nil, jobFailedEvent{id: jobID, kind: jobfmt.JobKindDML})
+	cr, err := c.meta.commitCatalog(ctx, tx, c.meta.adj.Commit, commitrequest.DiskFullAllowInternal, nil, evs...)
 	if err != nil {
 		return 0, 0, crossFailNotApplied, err
 	}
@@ -258,22 +265,27 @@ func finalizeCrossTenantDMLJobOnce(c *JobCoordinator, ctx context.Context, jobID
 	if err := tx.Delete(payloadKey); err != nil {
 		return StageTransitionResult{}, err
 	}
-	rec.ProcessedRows = max(rec.ProcessedRows, processedRows)
-	rec.Status = jobfmt.StatusSucceeded{FinishedAt: ids.EpochMicros(math.MaxInt64)}
-	jobKey := keyspace.JobKey(jobID)
-	placeholder, err := jobfmt.EncodeJobRecord(rec)
+	nextRec, eff, err := jobfmt.Next(rec, jobfmt.Succeed{
+		FinishedAt:    jobfmt.PlaceholderCommitTime,
+		ProcessedRows: max(rec.ProcessedRows, processedRows),
+	})
 	if err != nil {
-		return StageTransitionResult{}, err
+		return StageTransitionResult{}, dberr.Internal(err)
+	}
+	jobKey := keyspace.JobKey(jobID)
+	placeholder, err := jobfmt.EncodeJobRecord(nextRec)
+	if err != nil {
+		return StageTransitionResult{}, dberr.Internal(err)
 	}
 	if err := tx.Put(jobKey, placeholder); err != nil {
 		return StageTransitionResult{}, err
 	}
+	evs, err := mapJobEvent(eff.Event)
+	if err != nil {
+		return StageTransitionResult{}, err
+	}
 	txOpen = false
-	cr, err := c.meta.commitCatalog(ctx, tx, stampJobSend(c.meta.adj.Commit, jobKey, func(at ids.EpochMicros) (jobfmt.JobRecord, error) {
-		r := rec
-		r.Status = jobfmt.StatusSucceeded{FinishedAt: at}
-		return r, nil
-	}), commitrequest.DiskFullAllowInternal, nil, jobStateChangedEvent{id: jobID, kind: jobfmt.JobKindDML, state: jobfmt.JobStateSucceeded})
+	cr, err := c.meta.commitCatalog(ctx, tx, withJobCommitTime(c.meta.adj.Commit, jobKey, nextRec, eff.CommitTimeFill), commitrequest.DiskFullAllowInternal, nil, evs...)
 	if err != nil {
 		return StageTransitionResult{}, err
 	}
@@ -362,6 +374,19 @@ func updateCrossTenantDMLReservation(
 		return 0, false, perr
 	}
 	return tt, false, nil
+}
+
+func applyCrossTenantReservationEffect(tx *txn.Tx, tableIDs []ids.ObjectID, jobID ids.JobID, eff jobfmt.ReservationEffect) (ids.TenantTypeID, error) {
+	switch r := eff.(type) {
+	case jobfmt.NoReservationEffect:
+		return ids.NoTenantType, nil
+	case jobfmt.SetReservation:
+		return setCrossTenantDMLReservations(tx, tableIDs, jobID, r.Paused, r.StopSeq)
+	case jobfmt.ClearReservation:
+		return ids.NoTenantType, clearCrossTenantDMLReservationsForJob(tx, tableIDs, jobID)
+	default:
+		return ids.NoTenantType, dberr.Internal(fmt.Errorf("unexpected reservation effect %T", eff))
+	}
 }
 
 func setCrossTenantDMLReservations(tx *txn.Tx, tableIDs []ids.ObjectID, jobID ids.JobID, paused bool, stopSeq uint64) (ids.TenantTypeID, error) {
@@ -460,18 +485,19 @@ type crossTenantFoldResult struct {
 	found         bool
 }
 
-// pauseAndFoldCrossTenantDML pauses jobID (setting both 0x06 and 0x08
-// DMLReservation Paused=true with StopSeq++), waits for AwaitJobStopBarrier
+// pauseAndFoldCrossTenantDML stops jobID via StopCrossTenantDML (pausing
+// RUNNING with StopSeq++, bumping PAUSED with StopSeq++ when a slot needs
+// repair, or repairing unpaused/lower-sequence matching reservations on FAILED
+// without writing 0x06 or changing StopSeq), waits for AwaitJobStopBarrier
 // across all Data Shards without waking orphan sweep, and returns the exact
-// summed 0x27 ProcessedRows across all Data Shards along with the paused
-// StopSeq. Once the pause is committed, it returns the paused result
-// (found=true, stopSeq, pausedByBatch) even if the stop barrier or progress sum
-// subsequently fails.
+// summed 0x27 ProcessedRows across all Data Shards along with the stopped
+// StopSeq. Once committed, it returns found=true with stopSeq and
+// pausedByBatch even if the stop barrier or progress sum subsequently fails.
 func pauseAndFoldCrossTenantDML(c *JobCoordinator, ctx context.Context, jobID ids.JobID) (crossTenantFoldResult, error) {
 	ctx = inflight.WithoutHandle(ctx)
 	var seen logentry.LSN
 	for {
-		recStopSeq, barrierStopSeq, barrierLSN, tt, pausedFromRunning, found, err := pauseCrossTenantDMLOnce(c, ctx, jobID, seen)
+		stopSeq, barrierLSN, tt, pausedFromRunning, found, err := pauseCrossTenantDMLOnce(c, ctx, jobID, seen)
 		if cf, ok := errors.AsType[conflictError](err); ok && ctx.Err() == nil {
 			seen = max(seen, cf.last)
 			continue
@@ -483,14 +509,14 @@ func pauseAndFoldCrossTenantDML(c *JobCoordinator, ctx context.Context, jobID id
 			return crossTenantFoldResult{}, nil
 		}
 		paused := crossTenantFoldResult{
-			stopSeq:       recStopSeq,
+			stopSeq:       stopSeq,
 			pausedByBatch: pausedFromRunning,
 			found:         true,
 		}
 		if err := ctx.Err(); err != nil {
 			return paused, err
 		}
-		if err := c.meta.router.AwaitJobStopBarrier(ctx, StopOneJob{JobID: jobID, StopSeq: barrierStopSeq}, barrierLSN); err != nil {
+		if err := c.meta.router.AwaitJobStopBarrier(ctx, StopOneJob{JobID: jobID, StopSeq: stopSeq}, barrierLSN); err != nil {
 			return paused, err
 		}
 		sum, err := sumCrossTenantProgress(c, ctx, tt, jobID)
@@ -502,10 +528,10 @@ func pauseAndFoldCrossTenantDML(c *JobCoordinator, ctx context.Context, jobID id
 	}
 }
 
-func pauseCrossTenantDMLOnce(c *JobCoordinator, ctx context.Context, jobID ids.JobID, seen logentry.LSN) (recStopSeq uint64, barrierStopSeq uint64, barrierLSN logentry.LSN, tt ids.TenantTypeID, pausedFromRunning bool, found bool, retErr error) {
+func pauseCrossTenantDMLOnce(c *JobCoordinator, ctx context.Context, jobID ids.JobID, seen logentry.LSN) (stopSeq uint64, barrierLSN logentry.LSN, tt ids.TenantTypeID, pausedFromRunning bool, found bool, retErr error) {
 	s, err := c.meta.sharedRefs.TenantSnapshot(ctx, tenant.Key{}, seen)
 	if err != nil {
-		return 0, 0, 0, 0, false, false, err
+		return 0, 0, 0, false, false, err
 	}
 	snapVer := s.Catalog().Version()
 	tx := c.meta.newTxWithShared(s, nil, newRequest(ctx, tenant.Key{}))
@@ -517,36 +543,35 @@ func pauseCrossTenantDMLOnce(c *JobCoordinator, ctx context.Context, jobID ids.J
 	}()
 	rec, exists, err := readMetaJobInTx(tx, jobID)
 	if err != nil || !exists {
-		return 0, 0, 0, 0, false, false, err
+		return 0, 0, 0, false, false, err
 	}
 	dmlSpec, isDML := rec.Spec.(jobfmt.DMLJobSpec)
 	if !isDML {
-		return 0, 0, 0, 0, false, false, nil
+		return 0, 0, 0, false, false, nil
 	}
 	if _, isCross := dmlSpec.Scope.(jobfmt.DMLCrossTenant); !isCross {
-		return 0, 0, 0, 0, false, false, nil
+		return 0, 0, 0, false, false, nil
 	}
 	if rec.State().IsTerminal(jobfmt.JobKindDML) {
-		return 0, 0, 0, 0, false, false, nil
+		return 0, 0, 0, false, false, nil
 	}
 	slotTables, serr := dmlSpec.SlotTableIDs()
 	if serr != nil {
-		return 0, 0, 0, 0, false, false, dberr.Internal(serr)
+		return 0, 0, 0, false, false, dberr.Internal(serr)
 	}
 	allPaused := true
 	sawTable := false
-	maxResStopSeq := rec.StopSeq
 	for _, tid := range slotTables {
 		rawDesc, foundDesc, err := tx.Get(nil, keyspace.DescriptorKey(tid))
 		if err != nil {
-			return 0, 0, 0, 0, false, false, err
+			return 0, 0, 0, false, false, err
 		}
 		if !foundDesc {
 			continue
 		}
 		desc, derr := catalog.DecodeDescriptor(tid, rawDesc)
 		if derr != nil {
-			return 0, 0, 0, 0, false, false, derr
+			return 0, 0, 0, false, false, derr
 		}
 		t, isTbl := desc.(*catalog.Table)
 		if !isTbl {
@@ -557,55 +582,57 @@ func pauseCrossTenantDMLOnce(c *JobCoordinator, ctx context.Context, jobID ids.J
 			tt = t.TenantTypeID()
 		}
 		res, hasRes := t.DMLReservation.Get()
-		if !hasRes || res.JobID != jobID || !res.Paused {
+		if !hasRes || res.JobID != jobID {
 			allPaused = false
 			continue
 		}
-		if res.StopSeq > maxResStopSeq {
-			maxResStopSeq = res.StopSeq
+		if res.StopSeq > rec.StopSeq {
+			return 0, 0, 0, false, false, dberr.Internal(fmt.Errorf("job %s table %d has reservation stop_seq %d above record stop_seq %d", jobID, tid, res.StopSeq, rec.StopSeq))
+		}
+		if !res.Paused || res.StopSeq != rec.StopSeq {
+			allPaused = false
 		}
 	}
 	if rec.State() == jobfmt.JobStatePaused || rec.State() == jobfmt.JobStateFailed {
 		if !sawTable || allPaused {
-			return rec.StopSeq, maxResStopSeq, snapVer, tt, false, true, nil
+			return rec.StopSeq, snapVer, tt, false, true, nil
 		}
 	}
-	newSeq := rec.StopSeq
-	if newSeq < math.MaxUint64 {
-		newSeq++
-	}
-	if _, err := setCrossTenantDMLReservations(tx, slotTables, jobID, true, newSeq); err != nil {
-		return 0, 0, 0, 0, false, false, err
-	}
-	rec.StopSeq = newSeq
-	var evs []jobEvent
-	if rec.State() == jobfmt.JobStateRunning {
-		rec.Status = jobfmt.StatusPaused{}
-		pausedFromRunning = true
-		evs = append(evs, jobStateChangedEvent{id: jobID, kind: jobfmt.JobKindDML, state: jobfmt.JobStatePaused})
-	}
-	encoded, err := jobfmt.EncodeJobRecord(rec)
+	nextRec, eff, err := jobfmt.Next(rec, jobfmt.StopCrossTenantDML{})
 	if err != nil {
-		return 0, 0, 0, 0, false, false, err
+		return 0, 0, 0, false, false, dberr.Internal(err)
 	}
-	if err := tx.Put(keyspace.JobKey(jobID), encoded); err != nil {
-		return 0, 0, 0, 0, false, false, err
+	if _, err := applyCrossTenantReservationEffect(tx, slotTables, jobID, eff.Reservation); err != nil {
+		return 0, 0, 0, false, false, err
+	}
+	if eff.WriteRecord {
+		encoded, err := jobfmt.EncodeJobRecord(nextRec)
+		if err != nil {
+			return 0, 0, 0, false, false, dberr.Internal(err)
+		}
+		if err := tx.Put(keyspace.JobKey(jobID), encoded); err != nil {
+			return 0, 0, 0, false, false, err
+		}
+	}
+	evs, err := mapJobEvent(eff.Event)
+	if err != nil {
+		return 0, 0, 0, false, false, err
 	}
 	if c.meta.onClientWrite != nil {
 		if merr := c.meta.onClientWrite(); merr != nil {
-			return 0, 0, 0, 0, false, false, merr
+			return 0, 0, 0, false, false, merr
 		}
 	}
 	txOpen = false
 	cr, err := c.meta.commitCatalog(context.WithoutCancel(ctx), tx, c.meta.adj.Commit, commitrequest.DiskFullAdmitClient, nil, evs...)
 	if err != nil {
-		return 0, 0, 0, 0, false, false, err
+		return 0, 0, 0, false, false, err
 	}
 	ver := snapVer
 	if cr.committed {
 		ver = cr.catalogVersion
 	}
-	return newSeq, newSeq, ver, tt, pausedFromRunning, true, nil
+	return nextRec.StopSeq, ver, tt, eff.StateChanged, true, nil
 }
 
 // resumeCrossTenantDMLIfAtStopSeq resumes jobID back to RUNNING only if it is
@@ -629,7 +656,7 @@ func resumeCrossTenantDMLIfAtStopSeq(c *JobCoordinator, ctx context.Context, job
 	}
 }
 
-func resumeCrossTenantDMLInTx(tx *txn.Tx, jobID ids.JobID, stopSeq uint64) (jobEvent, bool, error) {
+func resumeCrossTenantDMLInTx(tx *txn.Tx, jobID ids.JobID, stopSeq uint64) ([]jobEvent, bool, error) {
 	rec, exists, err := readMetaJobInTx(tx, jobID)
 	if err != nil || !exists {
 		return nil, false, err
@@ -644,27 +671,31 @@ func resumeCrossTenantDMLInTx(tx *txn.Tx, jobID ids.JobID, stopSeq uint64) (jobE
 	if rec.State() != jobfmt.JobStatePaused || rec.StopSeq != stopSeq {
 		return nil, false, nil
 	}
-	newSeq := rec.StopSeq
-	if newSeq < math.MaxUint64 {
-		newSeq++
+	nextRec, eff, err := jobfmt.Next(rec, jobfmt.ResumeCrossTenantDML{})
+	if err != nil {
+		return nil, false, dberr.Internal(err)
 	}
 	slotTables, serr := dmlSpec.SlotTableIDs()
 	if serr != nil {
 		return nil, false, dberr.Internal(serr)
 	}
-	if _, err := setCrossTenantDMLReservations(tx, slotTables, jobID, false, newSeq); err != nil {
+	if _, err := applyCrossTenantReservationEffect(tx, slotTables, jobID, eff.Reservation); err != nil {
 		return nil, false, err
 	}
-	rec.StopSeq = newSeq
-	rec.Status = jobfmt.StatusRunning{}
-	encoded, err := jobfmt.EncodeJobRecord(rec)
+	if eff.WriteRecord {
+		encoded, err := jobfmt.EncodeJobRecord(nextRec)
+		if err != nil {
+			return nil, false, dberr.Internal(err)
+		}
+		if err := tx.Put(keyspace.JobKey(jobID), encoded); err != nil {
+			return nil, false, err
+		}
+	}
+	evs, err := mapJobEvent(eff.Event)
 	if err != nil {
 		return nil, false, err
 	}
-	if err := tx.Put(keyspace.JobKey(jobID), encoded); err != nil {
-		return nil, false, err
-	}
-	return jobStateChangedEvent{id: jobID, kind: jobfmt.JobKindDML, state: jobfmt.JobStateRunning}, true, nil
+	return evs, eff.WriteRecord, nil
 }
 
 type stoppedCrossJob struct {
@@ -706,18 +737,19 @@ func setStoppedCrossJob(list []stoppedCrossJob, jobID ids.JobID, folded crossTen
 // with the batch. Killed jobs already carry StatusKilled in tx's buffered
 // writes, so resumeCrossTenantDMLInTx skips them automatically.
 func prepareBatchCommitEvents(tx *txn.Tx, b *batchRun) ([]jobEvent, error) {
-	evs := killedJobEvents(b.killedJobs)
+	evs, err := killedJobEvents(b.killedJobs)
+	if err != nil {
+		return nil, err
+	}
 	for _, s := range b.stoppedCrossJobs {
 		if !s.pausedByBatch {
 			continue
 		}
-		ev, ok, err := resumeCrossTenantDMLInTx(tx, s.jobID, s.stopSeq)
+		ev, _, err := resumeCrossTenantDMLInTx(tx, s.jobID, s.stopSeq)
 		if err != nil {
 			return nil, err
 		}
-		if ok {
-			evs = append(evs, ev)
-		}
+		evs = append(evs, ev...)
 	}
 	return evs, nil
 }
@@ -734,12 +766,12 @@ func resumeCrossTenantDMLIfAtStopSeqOnce(c *JobCoordinator, ctx context.Context,
 			retErr = errors.Join(retErr, tx.Close())
 		}
 	}()
-	ev, ok, err := resumeCrossTenantDMLInTx(tx, jobID, stopSeq)
-	if err != nil || !ok {
+	ev, resumed, err := resumeCrossTenantDMLInTx(tx, jobID, stopSeq)
+	if err != nil || !resumed {
 		return 0, false, err
 	}
 	txOpen = false
-	cr, err := c.meta.commitCatalog(ctx, tx, c.meta.adj.Commit, commitrequest.DiskFullRejectClient, nil, ev)
+	cr, err := c.meta.commitCatalog(ctx, tx, c.meta.adj.Commit, commitrequest.DiskFullRejectClient, nil, ev...)
 	if err != nil {
 		return 0, false, err
 	}
@@ -854,17 +886,23 @@ func finalizeKillCrossTenantDMLOnce(
 	if err := tx.Delete(payloadKey); err != nil {
 		return ControlJobResult{}, true, err
 	}
-	if rec.StopSeq < math.MaxUint64 {
-		rec.StopSeq++
+	nextRec, eff, err := jobfmt.Next(rec, jobfmt.Kill{
+		FinishedAt:    jobfmt.PlaceholderCommitTime,
+		ProcessedRows: opt.Some(max(rec.ProcessedRows, folded.processed)),
+	})
+	if err != nil {
+		return ControlJobResult{}, true, dberr.Internal(err)
 	}
-	rec.ProcessedRows = max(rec.ProcessedRows, folded.processed)
-	rec.Status = jobfmt.StatusKilled{FinishedAt: ids.EpochMicros(math.MaxInt64)}
 	jobKey := keyspace.JobKey(jobID)
-	placeholder, err := jobfmt.EncodeJobRecord(rec)
+	placeholder, err := jobfmt.EncodeJobRecord(nextRec)
 	if err != nil {
 		return ControlJobResult{}, true, dberr.Internal(err)
 	}
 	if err := tx.Put(jobKey, placeholder); err != nil {
+		return ControlJobResult{}, true, err
+	}
+	evs, err := mapJobEvent(eff.Event)
+	if err != nil {
 		return ControlJobResult{}, true, err
 	}
 	audits, err := jobControlAudits(owner, parsed, tn, jobID)
@@ -879,11 +917,7 @@ func finalizeKillCrossTenantDMLOnce(
 		audits:     audits,
 	}
 	txOpen = false
-	cr, err := owner.commitCatalog(ctx, tx, stampJobSend(owner.adj.Commit, jobKey, func(at ids.EpochMicros) (jobfmt.JobRecord, error) {
-		r := rec
-		r.Status = jobfmt.StatusKilled{FinishedAt: at}
-		return r, nil
-	}), commitrequest.DiskFullAdmitClient, ca, jobStateChangedEvent{id: jobID, kind: jobfmt.JobKindDML, state: jobfmt.JobStateKilled})
+	cr, err := owner.commitCatalog(ctx, tx, withJobCommitTime(owner.adj.Commit, jobKey, nextRec, eff.CommitTimeFill), commitrequest.DiskFullAdmitClient, ca, evs...)
 	if err != nil {
 		return ControlJobResult{}, true, hideRevokedJobErr(err, canSeeJobs, jobID)
 	}
@@ -894,7 +928,7 @@ func finalizeKillCrossTenantDMLOnce(
 	if err := owner.router.AwaitJobStopBarrier(ctx, StopOneJob{JobID: jobID, StopSeq: math.MaxUint64}, barrierLSN); err != nil {
 		return ControlJobResult{}, true, err
 	}
-	return ControlJobResult{State: jobfmt.JobStateKilled.String(), Changed: true}, true, nil
+	return ControlJobResult{State: nextRec.State().String(), Changed: eff.StateChanged}, true, nil
 }
 
 // crossTenantDropStopError signals runBatch that a DROP TABLE/SCHEMA CASCADE

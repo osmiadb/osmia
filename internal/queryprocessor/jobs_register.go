@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -209,19 +208,18 @@ func startDDLJobOnce(p *Processor, ctx context.Context, req StartJobRequest, par
 		return StartJobResult{}, TxMeta{}, err
 	}
 	shape := syntax.StatementShapeOf(parsed)
-	rec := jobfmt.JobRecord{
-		ID:            jobID,
-		Statement:     shape.Statement.String(),
-		Status:        jobfmt.StatusRunning{},
-		ProcessedRows: 0,
-		StartedAt:     ids.EpochMicros(math.MaxInt64),
-		StopSeq:       0,
-		Owner:         owner,
+	rec, eff, err := jobfmt.StartDDL(jobfmt.DDLStart{
+		ID:        jobID,
+		Statement: shape.Statement.String(),
+		Owner:     owner,
 		Spec: jobfmt.DDLJobSpec{
 			NamespaceID:    pl.NamespaceID,
 			TableID:        pl.TableID,
 			CatalogVersion: ids.CatalogVersion(snapCatalog),
 		},
+	})
+	if err != nil {
+		return StartJobResult{}, TxMeta{}, dberr.Internal(err)
 	}
 	jobKey := keyspace.JobKey(jobID)
 	placeholder, err := jobfmt.EncodeJobRecord(rec)
@@ -274,13 +272,13 @@ func startDDLJobOnce(p *Processor, ctx context.Context, req StartJobRequest, par
 		nonLifecycle: nonLifecycle,
 		audits:       audits,
 	}
+	evs, err := mapJobEvent(eff.Event)
+	if err != nil {
+		return StartJobResult{}, TxMeta{}, err
+	}
 	txAcct := tx.Account()
 	txOpen = false
-	cr, err := p.commitCatalog(ctx, tx, stampJobSend(p.adj.Commit, jobKey, func(at ids.EpochMicros) (jobfmt.JobRecord, error) {
-		r := rec
-		r.StartedAt = at
-		return r, nil
-	}), commitrequest.DiskFullRejectClient, ca, jobStateChangedEvent{id: jobID, kind: jobfmt.JobKindDDL, state: jobfmt.JobStateRunning})
+	cr, err := p.commitCatalog(ctx, tx, withJobCommitTime(p.adj.Commit, jobKey, rec, eff.CommitTimeFill), commitrequest.DiskFullRejectClient, ca, evs...)
 	if err != nil {
 		if _, isConflict := errors.AsType[conflictError](err); !isConflict {
 			recordOutcome(err, txAcct)
@@ -372,9 +370,12 @@ func buildJobOwner(p *Processor, tx *txn.Tx, s *snapshots.Handle, principal auth
 	}, nil
 }
 
-// stampJobSend wraps next so req.Finalize appends a second put of jobKey
-// encoded with the finalized commit time.
-func stampJobSend(next send, jobKey []byte, build func(at ids.EpochMicros) (jobfmt.JobRecord, error)) send {
+// withJobCommitTime wraps next so req.Finalize appends a second put of jobKey
+// encoded with commit-time placeholders replaced according to fill.
+func withJobCommitTime(next send, jobKey []byte, rec jobfmt.JobRecord, fill jobfmt.CommitTimeFill) send {
+	if _, none := fill.(jobfmt.NoCommitTimeFill); none {
+		return next
+	}
 	return func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
 		prev := req.Finalize
 		req.Finalize = func(f commitrequest.Finalized) ([]logentry.Mutation, error) {
@@ -385,11 +386,11 @@ func stampJobSend(next send, jobKey []byte, build func(at ids.EpochMicros) (jobf
 					return nil, err
 				}
 			}
-			rec, err := build(ids.EpochMicrosOf(f.CommitTime))
+			stamped, err := jobfmt.FillCommitTime(rec, fill, ids.EpochMicrosOf(f.CommitTime))
 			if err != nil {
 				return nil, err
 			}
-			encoded, err := jobfmt.EncodeJobRecord(rec)
+			encoded, err := jobfmt.EncodeJobRecord(stamped)
 			if err != nil {
 				return nil, err
 			}

@@ -3,6 +3,7 @@ package queryprocessor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"slices"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/logging"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
@@ -22,9 +24,9 @@ import (
 )
 
 type killedJobEntry struct {
-	id   ids.JobID
-	kind jobfmt.JobKind
-	rec  jobfmt.JobRecord
+	id  ids.JobID
+	rec jobfmt.JobRecord
+	eff jobfmt.Effects
 }
 
 func killJobsOnDrop(
@@ -64,8 +66,13 @@ func killJobsOnDrop(
 			}
 			*stepPrivs = append(*stepPrivs, idempotency.AdminPrivilege())
 		}
+		processedOpt := opt.None[uint64]()
+		var crossSlotTables []ids.ObjectID
+		var crossPayloadKey []byte
+		isCrossDML := false
 		if dmlSpec, isDML := rec.Spec.(jobfmt.DMLJobSpec); isDML {
 			if _, cross := dmlSpec.Scope.(jobfmt.DMLCrossTenant); cross {
+				isCrossDML = true
 				if !b.dryRun {
 					stopped, alreadyStopped := lookupStoppedCrossJob(b.stoppedCrossJobs, jid)
 					stillStopped := alreadyStopped &&
@@ -75,50 +82,54 @@ func killJobsOnDrop(
 						if !slices.Contains(b.pendingStopCrossJobs, jid) {
 							b.pendingStopCrossJobs = append(b.pendingStopCrossJobs, jid)
 						}
-					} else if stopped.processed > rec.ProcessedRows {
-						rec.ProcessedRows = stopped.processed
+					} else {
+						processedOpt = opt.Some(max(rec.ProcessedRows, stopped.processed))
 					}
 				}
-				slotTables, serr := dmlSpec.SlotTableIDs()
+				var serr error
+				crossSlotTables, serr = dmlSpec.SlotTableIDs()
 				if serr != nil {
 					return dberr.Internal(serr)
 				}
-				if derr := clearCrossTenantDMLReservationsForJob(tx, slotTables, jid); derr != nil {
-					return derr
-				}
-				payloadKey, perr := keyspace.JobPayloadKey(keyspace.NoTenant(), jid)
-				if perr != nil {
-					return dberr.Internal(perr)
-				}
-				if derr := tx.Delete(payloadKey); derr != nil {
-					return derr
+				crossPayloadKey, serr = keyspace.JobPayloadKey(keyspace.NoTenant(), jid)
+				if serr != nil {
+					return dberr.Internal(serr)
 				}
 			}
 		}
-		if rec.StopSeq < math.MaxUint64 {
-			rec.StopSeq++
+		nextRec, eff, err := jobfmt.Next(rec, jobfmt.Kill{
+			FinishedAt:    jobfmt.PlaceholderCommitTime,
+			ProcessedRows: processedOpt,
+		})
+		if err != nil {
+			return dberr.Internal(err)
 		}
-		rec.Status = jobfmt.StatusKilled{FinishedAt: ids.EpochMicros(math.MaxInt64)}
-		encoded, err := jobfmt.EncodeJobRecord(rec)
+		if isCrossDML {
+			if _, derr := applyCrossTenantReservationEffect(tx, crossSlotTables, jid, eff.Reservation); derr != nil {
+				return derr
+			}
+			if derr := tx.Delete(crossPayloadKey); derr != nil {
+				return derr
+			}
+		}
+		if !eff.WriteRecord {
+			continue
+		}
+		encoded, err := jobfmt.EncodeJobRecord(nextRec)
 		if err != nil {
 			return dberr.Internal(err)
 		}
 		if err := tx.Put(keyspace.JobKey(jid), encoded); err != nil {
 			return err
 		}
-		b.killedJobs = append(b.killedJobs, killedJobEntry{id: jid, kind: rec.Spec.Kind(), rec: rec})
+		b.killedJobs = append(b.killedJobs, killedJobEntry{id: jid, rec: nextRec, eff: eff})
 	}
 	return nil
 }
 
 func stampKilledJobs(next send, killed []killedJobEntry) send {
 	for _, k := range killed {
-		rec := k.rec
-		next = stampJobSend(next, keyspace.JobKey(k.id), func(at ids.EpochMicros) (jobfmt.JobRecord, error) {
-			r := rec
-			r.Status = jobfmt.StatusKilled{FinishedAt: at}
-			return r, nil
-		})
+		next = withJobCommitTime(next, keyspace.JobKey(k.id), k.rec, k.eff.CommitTimeFill)
 	}
 	return next
 }
@@ -146,6 +157,21 @@ func (e jobFailedEvent) emit(ctx context.Context, logger *logging.Logger) {
 	emitJobFailed(ctx, logger, e.id, e.kind)
 }
 
+func mapJobEvent(ev jobfmt.JobEvent) ([]jobEvent, error) {
+	switch e := ev.(type) {
+	case jobfmt.NoJobEvent:
+		return nil, nil
+	case jobfmt.EventStateChanged:
+		return []jobEvent{jobStateChangedEvent{id: e.ID, kind: e.Kind, state: e.State}}, nil
+	case jobfmt.EventFailed:
+		return []jobEvent{jobFailedEvent{id: e.ID, kind: e.Kind}}, nil
+	case nil:
+		return nil, dberr.Internal(errors.New("job transition returned nil event"))
+	default:
+		return nil, dberr.Internal(fmt.Errorf("unsupported job event %T", ev))
+	}
+}
+
 func emitJobEvents(ctx context.Context, logger *logging.Logger, evs []jobEvent) {
 	if logger == nil {
 		return
@@ -155,15 +181,19 @@ func emitJobEvents(ctx context.Context, logger *logging.Logger, evs []jobEvent) 
 	}
 }
 
-func killedJobEvents(killed []killedJobEntry) []jobEvent {
+func killedJobEvents(killed []killedJobEntry) ([]jobEvent, error) {
 	if len(killed) == 0 {
-		return nil
+		return nil, nil
 	}
-	evs := make([]jobEvent, len(killed))
-	for i, k := range killed {
-		evs[i] = jobStateChangedEvent{id: k.id, kind: k.kind, state: jobfmt.JobStateKilled}
+	evs := make([]jobEvent, 0, len(killed))
+	for _, k := range killed {
+		ev, err := mapJobEvent(k.eff.Event)
+		if err != nil {
+			return nil, err
+		}
+		evs = append(evs, ev...)
 	}
-	return evs
+	return evs, nil
 }
 
 func batchHasDropCascade(parsed []*syntax.Parsed) bool {

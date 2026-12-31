@@ -3,7 +3,6 @@ package exec
 import (
 	"bytes"
 	"fmt"
-	"math"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -11,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/drain"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -88,65 +88,63 @@ func (ta tenantAdmin) keyspaceTenant(stmt string) (keyspace.Tenant, error) {
 	return keyspace.ForTenant(ta.tenant.TypeID(), s), nil
 }
 
-func decodeTenantActiveDMLJob(ktn keyspace.Tenant, key, value []byte) (jobfmt.JobRecord, jobfmt.DMLJobSpec, jobfmt.DMLSingleTenant, error) {
+func decodeTenantActiveDMLJob(ktn keyspace.Tenant, key, value []byte) (jobfmt.JobRecord, jobfmt.DMLSingleTenant, error) {
 	_, jid, err := keyspace.DecodeActiveDmlJobKey(key)
 	if err != nil {
-		return jobfmt.JobRecord{}, jobfmt.DMLJobSpec{}, jobfmt.DMLSingleTenant{}, dberr.Internal(err)
+		return jobfmt.JobRecord{}, jobfmt.DMLSingleTenant{}, dberr.Internal(err)
 	}
 	rec, err := jobfmt.DecodeJobRecord(value)
 	if err != nil {
-		return jobfmt.JobRecord{}, jobfmt.DMLJobSpec{}, jobfmt.DMLSingleTenant{}, dberr.Internal(err)
+		return jobfmt.JobRecord{}, jobfmt.DMLSingleTenant{}, dberr.Internal(err)
 	}
 	if rec.ID != jid {
-		return jobfmt.JobRecord{}, jobfmt.DMLJobSpec{}, jobfmt.DMLSingleTenant{}, dberr.Internal(fmt.Errorf("active_dml_job key %s holds record ID %s", jid, rec.ID))
+		return jobfmt.JobRecord{}, jobfmt.DMLSingleTenant{}, dberr.Internal(fmt.Errorf("active_dml_job key %s holds record ID %s", jid, rec.ID))
 	}
 	dml, ok := rec.Spec.(jobfmt.DMLJobSpec)
 	if !ok {
-		return jobfmt.JobRecord{}, jobfmt.DMLJobSpec{}, jobfmt.DMLSingleTenant{}, dberr.Internal(fmt.Errorf("active_dml_job %s has spec %T, want DMLJobSpec", jid, rec.Spec))
+		return jobfmt.JobRecord{}, jobfmt.DMLSingleTenant{}, dberr.Internal(fmt.Errorf("active_dml_job %s has spec %T, want DMLJobSpec", jid, rec.Spec))
 	}
 	sc, ok := dml.Scope.(jobfmt.DMLSingleTenant)
 	if !ok {
-		return jobfmt.JobRecord{}, jobfmt.DMLJobSpec{}, jobfmt.DMLSingleTenant{}, dberr.Internal(fmt.Errorf("active_dml_job %s has scope %T, want DMLSingleTenant", jid, dml.Scope))
+		return jobfmt.JobRecord{}, jobfmt.DMLSingleTenant{}, dberr.Internal(fmt.Errorf("active_dml_job %s has scope %T, want DMLSingleTenant", jid, dml.Scope))
 	}
 	wantID, _ := ktn.ID()
 	if sc.Tenant.TypeID != ktn.TypeID() || sc.Tenant.ID != wantID {
-		return jobfmt.JobRecord{}, jobfmt.DMLJobSpec{}, jobfmt.DMLSingleTenant{}, dberr.Internal(fmt.Errorf("active_dml_job %s tenant scope does not match key tenant", jid))
+		return jobfmt.JobRecord{}, jobfmt.DMLSingleTenant{}, dberr.Internal(fmt.Errorf("active_dml_job %s tenant scope does not match key tenant", jid))
 	}
 	if rec.State().IsTerminal(jobfmt.JobKindDML) {
-		return jobfmt.JobRecord{}, jobfmt.DMLJobSpec{}, jobfmt.DMLSingleTenant{}, dberr.Internal(fmt.Errorf("active_dml_job %s has terminal state %s", jid, rec.State()))
+		return jobfmt.JobRecord{}, jobfmt.DMLSingleTenant{}, dberr.Internal(fmt.Errorf("active_dml_job %s has terminal state %s", jid, rec.State()))
 	}
-	return rec, dml, sc, nil
+	return rec, sc, nil
 }
 
-func scanActiveDMLJobs(tx TenantAdminContext, ktn keyspace.Tenant, fn func(key []byte, rec jobfmt.JobRecord, dml jobfmt.DMLJobSpec, sc jobfmt.DMLSingleTenant) error) error {
+func scanActiveDMLJobs(tx TenantAdminContext, ktn keyspace.Tenant, fn func(key []byte, rec jobfmt.JobRecord, sc jobfmt.DMLSingleTenant) error) error {
 	span, err := keyspace.ActiveDmlJobSpan(ktn.Scope())
 	if err != nil {
 		return dberr.Internal(err)
 	}
 	return tx.Scan(nil, span.Start, span.End, func(key, value []byte) error {
-		rec, dml, sc, derr := decodeTenantActiveDMLJob(ktn, key, value)
+		rec, sc, derr := decodeTenantActiveDMLJob(ktn, key, value)
 		if derr != nil {
 			return derr
 		}
-		return fn(key, rec, dml, sc)
+		return fn(key, rec, sc)
 	})
 }
 
-func unbindJobUpdate(key []byte, rec jobfmt.JobRecord, dml jobfmt.DMLJobSpec, sc jobfmt.DMLSingleTenant) (jobUpdate, error) {
-	sc.Registration = jobfmt.DMLRegistrationUnbound{}
-	dml.Scope = sc
-	rec.Spec = dml
-	if _, running := rec.Status.(jobfmt.StatusRunning); running {
-		rec.Status = jobfmt.StatusPaused{}
-		if rec.StopSeq < math.MaxUint64 {
-			rec.StopSeq++
-		}
-	}
-	encoded, err := jobfmt.EncodeJobRecord(rec)
+func unbindJobUpdate(key []byte, rec jobfmt.JobRecord) (opt.Val[jobUpdate], error) {
+	nextRec, eff, err := jobfmt.Next(rec, jobfmt.UnbindFence{})
 	if err != nil {
-		return jobUpdate{}, dberr.Internal(err)
+		return opt.None[jobUpdate](), dberr.Internal(err)
 	}
-	return jobUpdate{key: bytes.Clone(key), value: encoded}, nil
+	if !eff.WriteRecord {
+		return opt.None[jobUpdate](), nil
+	}
+	encoded, err := jobfmt.EncodeJobRecord(nextRec)
+	if err != nil {
+		return opt.None[jobUpdate](), dberr.Internal(err)
+	}
+	return opt.Some(jobUpdate{key: bytes.Clone(key), value: encoded}), nil
 }
 
 func applyJobUpdates(tx TenantAdminContext, updates []jobUpdate) error {
@@ -212,7 +210,7 @@ func (ta tenantAdmin) fenceTenant(p *plan.FenceTenant, env *bind.Env) (Result, e
 		}
 	}
 	var updates []jobUpdate
-	if err := scanActiveDMLJobs(ta.tx, ktn, func(key []byte, rec jobfmt.JobRecord, dml jobfmt.DMLJobSpec, sc jobfmt.DMLSingleTenant) error {
+	if err := scanActiveDMLJobs(ta.tx, ktn, func(key []byte, rec jobfmt.JobRecord, sc jobfmt.DMLSingleTenant) error {
 		if !clearBound {
 			return nil
 		}
@@ -220,11 +218,13 @@ func (ta tenantAdmin) fenceTenant(p *plan.FenceTenant, env *bind.Env) (Result, e
 		if !isBound || bound.FenceTokenSHA256 != superseded {
 			return nil
 		}
-		u, uerr := unbindJobUpdate(key, rec, dml, sc)
+		u, uerr := unbindJobUpdate(key, rec)
 		if uerr != nil {
 			return uerr
 		}
-		updates = append(updates, u)
+		if val, ok := u.Get(); ok {
+			updates = append(updates, val)
+		}
 		return nil
 	}); err != nil {
 		return Result{}, err
@@ -251,7 +251,7 @@ func (ta tenantAdmin) unfenceTenant(p *plan.UnfenceTenant) (Result, error) {
 		hasBound bool
 		updates  []jobUpdate
 	)
-	if err := scanActiveDMLJobs(ta.tx, ktn, func(key []byte, rec jobfmt.JobRecord, dml jobfmt.DMLJobSpec, sc jobfmt.DMLSingleTenant) error {
+	if err := scanActiveDMLJobs(ta.tx, ktn, func(key []byte, rec jobfmt.JobRecord, sc jobfmt.DMLSingleTenant) error {
 		if _, isBound := sc.Registration.(jobfmt.DMLRegistrationBoundTenant); !isBound {
 			return nil
 		}
@@ -261,11 +261,13 @@ func (ta tenantAdmin) unfenceTenant(p *plan.UnfenceTenant) (Result, error) {
 			}
 			return nil
 		}
-		u, uerr := unbindJobUpdate(key, rec, dml, sc)
+		u, uerr := unbindJobUpdate(key, rec)
 		if uerr != nil {
 			return uerr
 		}
-		updates = append(updates, u)
+		if val, ok := u.Get(); ok {
+			updates = append(updates, val)
+		}
 		return nil
 	}); err != nil {
 		return Result{}, err

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"math"
 	"slices"
 	"time"
 
@@ -454,8 +453,11 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 
 	nextProcessed := processedRows + chunkRes.ProcessedRows
 	var (
-		termKey  []byte
-		finished = chunkRes.ReachedEnd
+		termKey   []byte
+		finished  = chunkRes.ReachedEnd
+		finishRec jobfmt.JobRecord
+		finishEff jobfmt.Effects
+		finishEvs []jobEvent
 	)
 	if finished {
 		if err := tx.Delete(activeKey); err != nil {
@@ -477,9 +479,20 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 		if err != nil {
 			return nil, err
 		}
-		rec.ProcessedRows = nextProcessed
-		rec.Status = jobfmt.StatusSucceeded{FinishedAt: ids.EpochMicros(math.MaxInt64)}
-		placeholder, eerr := jobfmt.EncodeJobRecord(rec)
+		var nerr error
+		finishRec, finishEff, nerr = jobfmt.Next(rec, jobfmt.Succeed{
+			FinishedAt:    jobfmt.PlaceholderCommitTime,
+			ProcessedRows: nextProcessed,
+		})
+		if nerr != nil {
+			return nil, dberr.Internal(nerr)
+		}
+		var evErr error
+		finishEvs, evErr = mapJobEvent(finishEff.Event)
+		if evErr != nil {
+			return nil, evErr
+		}
+		placeholder, eerr := jobfmt.EncodeJobRecord(finishRec)
 		if eerr != nil {
 			return nil, eerr
 		}
@@ -517,25 +530,6 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 	req.Tenant = sharedrefs.RefTenant(tn)
 	req.FencePrecondition = fencePre
 	req.DiskFullPolicy = commitrequest.DiskFullRejectClient
-	if finished {
-		recCopy := rec
-		prev := req.Finalize
-		req.Finalize = func(f commitrequest.Finalized) ([]logentry.Mutation, error) {
-			var more []logentry.Mutation
-			if prev != nil {
-				var ferr error
-				if more, ferr = prev(f); ferr != nil {
-					return nil, ferr
-				}
-			}
-			recCopy.Status = jobfmt.StatusSucceeded{FinishedAt: ids.EpochMicrosOf(f.CommitTime)}
-			encoded, eerr := jobfmt.EncodeJobRecord(recCopy)
-			if eerr != nil {
-				return nil, eerr
-			}
-			return append(more, logentry.TablePut{Key: termKey, Value: encoded}), nil
-		}
-	}
 	if p.holdsShared() {
 		if err := ComputeSharedDataDelta(&req, tx.PostStepSnapshot().Get, tx.SnapshotCatalog()); err != nil {
 			return failErr(err)
@@ -546,7 +540,11 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 		return nil, err
 	}
 
-	ans, err := p.adj.Commit(ctx, req)
+	sendFn := p.adj.Commit
+	if finished {
+		sendFn = withJobCommitTime(sendFn, termKey, finishRec, finishEff.CommitTimeFill)
+	}
+	ans, err := sendFn(ctx, req)
 	if err != nil {
 		if _, isFence := errors.AsType[*commitrequest.FenceRejected](err); isFence {
 			fe := p.fenceError(tn, err)
@@ -581,8 +579,8 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 			return nil, err
 		}
 		if finished {
-			emitJobStateChanged(ctx, p.logger, task.JobID, jobfmt.JobKindDML, jobfmt.JobStateSucceeded)
-			if p.leases != nil {
+			emitJobEvents(ctx, p.logger, finishEvs)
+			if finishEff.ReleaseShardLease && p.leases != nil {
 				if lerr := p.leases.ReleaseJob(context.WithoutCancel(ctx), task.JobID, slotTables, nil); lerr != nil && p.logger != nil {
 					p.logger.Debug(ctx, "table job lease release failed after DML job completion",
 						slog.Any("job_id", dberr.IdentOf(task.JobID)),
@@ -909,6 +907,7 @@ func (c *JobCoordinator) failDMLJob(ctx context.Context, p *Processor, task Acti
 		if rec.State() != jobfmt.JobStateRunning || rec.StopSeq != task.StopSeq {
 			return DMLChunkStopped{}, tx.Close()
 		}
+		processedOpt := opt.None[uint64]()
 		if rawCur, hasCur, cerr := tx.Get(nil, cursorKey); cerr != nil {
 			return nil, abort(tx, cerr)
 		} else if hasCur {
@@ -916,32 +915,28 @@ func (c *JobCoordinator) failDMLJob(ctx context.Context, p *Processor, task Acti
 			if decErr != nil {
 				return nil, abort(tx, decErr)
 			}
-			rec.ProcessedRows = cur.ProcessedRows
+			processedOpt = opt.Some(max(rec.ProcessedRows, cur.ProcessedRows))
 		}
-		if rec.StopSeq < math.MaxUint64 {
-			rec.StopSeq++
+		nextRec, eff, nerr := jobfmt.Next(rec, jobfmt.FailDML{
+			Reason:        reason,
+			Message:       message,
+			ProcessedRows: processedOpt,
+		})
+		if nerr != nil {
+			return nil, abort(tx, dberr.Internal(nerr))
 		}
-		safeMsg := truncateUTF8(message, jobfmt.MaxFailureMessageBytes)
-		if safeMsg == "" {
-			safeMsg = "job failed"
-		}
-		storedReason := reason
-		if storedReason != (reasons.Error{}) && storedReason.Reason() == "" {
-			storedReason = reasons.Error{}
-		}
-		rec.Status = jobfmt.StatusFailed{
-			FinishedAt:   opt.None[ids.EpochMicros](),
-			Failure:      jobfmt.JobFailure{Reason: storedReason, Message: safeMsg},
-			FailedTenant: opt.None[jobfmt.JobTenantRef](),
-		}
-		encoded, eerr := jobfmt.EncodeJobRecord(rec)
+		encoded, eerr := jobfmt.EncodeJobRecord(nextRec)
 		if eerr != nil {
 			return nil, abort(tx, eerr)
 		}
 		if perr := tx.Put(activeKey, encoded); perr != nil {
 			return nil, abort(tx, perr)
 		}
-		_, cerr = p.commitCatalog(ctx, tx, p.adj.Commit, commitrequest.DiskFullAllowInternal, nil, jobFailedEvent{id: task.JobID, kind: jobfmt.JobKindDML})
+		evs, evErr := mapJobEvent(eff.Event)
+		if evErr != nil {
+			return nil, abort(tx, evErr)
+		}
+		_, cerr = p.commitCatalog(ctx, tx, p.adj.Commit, commitrequest.DiskFullAllowInternal, nil, evs...)
 		if cf, isConflict := errors.AsType[conflictError](cerr); isConflict && ctx.Err() == nil {
 			seen = max(seen, cf.last)
 			continue

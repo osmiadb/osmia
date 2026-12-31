@@ -3,7 +3,6 @@ package joblease
 import (
 	"bytes"
 	"fmt"
-	"math"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -12,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
@@ -23,6 +23,7 @@ import (
 type KilledJob struct {
 	JobID    ids.JobID
 	TableIDs []ids.ObjectID
+	Event    jobfmt.JobEvent
 }
 
 // DropKillPlan holds the conflict reads, write ranges, staged deletions,
@@ -41,6 +42,7 @@ type DropKillPlan struct {
 type finalizedKill struct {
 	termKey []byte
 	rec     jobfmt.JobRecord
+	fill    jobfmt.CommitTimeFill
 }
 
 // PlanDropTableKills inspects v's active_dml_job (0x2a) records and builds a
@@ -146,12 +148,15 @@ func PlanDropTableKills(v View, isGlobal bool, dropped []ids.ObjectID) (DropKill
 			plan.Mutations = append(plan.Mutations, logentry.TableDelete{Key: cursorKey})
 		}
 
-		rec.ProcessedRows = processedRows
-		if rec.StopSeq < math.MaxUint64 {
-			rec.StopSeq++
+		nextRec, eff, nerr := jobfmt.Next(rec, jobfmt.Kill{
+			FinishedAt:    jobfmt.PlaceholderCommitTime,
+			ProcessedRows: opt.Some(processedRows),
+		})
+		if nerr != nil {
+			return fmt.Errorf("active_dml_job %s: %w", jid, nerr)
 		}
-		finalized = append(finalized, finalizedKill{termKey: termKey, rec: rec})
-		plan.Killed = append(plan.Killed, KilledJob{JobID: jid, TableIDs: tables})
+		finalized = append(finalized, finalizedKill{termKey: termKey, rec: nextRec, fill: eff.CommitTimeFill})
+		plan.Killed = append(plan.Killed, KilledJob{JobID: jid, TableIDs: tables, Event: eff.Event})
 		return nil
 	})
 	if err != nil {
@@ -162,9 +167,11 @@ func PlanDropTableKills(v View, isGlobal bool, dropped []ids.ObjectID) (DropKill
 			at := ids.EpochMicrosOf(fin.CommitTime)
 			out := make([]logentry.Mutation, 0, len(finalized))
 			for _, fj := range finalized {
-				r := fj.rec
-				r.Status = jobfmt.StatusKilled{FinishedAt: at}
-				encoded, eerr := jobfmt.EncodeJobRecord(r)
+				stamped, ferr := jobfmt.FillCommitTime(fj.rec, fj.fill, at)
+				if ferr != nil {
+					return nil, ferr
+				}
+				encoded, eerr := jobfmt.EncodeJobRecord(stamped)
 				if eerr != nil {
 					return nil, eerr
 				}

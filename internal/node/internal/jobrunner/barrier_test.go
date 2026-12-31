@@ -286,3 +286,61 @@ func TestAwaitStopBarrierTenantJobsWithoutTenantFailsClosed(t *testing.T) {
 		}
 	})
 }
+
+func TestAwaitStopBarrierMaxUint64CancelsEqualStopSeqChunk(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		f := newFakeHarness()
+		r, cfg := f.runner(t, v)
+		r.cfg.Store(&cfg)
+		for _, wkr := range r.workers {
+			wkr.sweepNeeded.Store(false)
+		}
+
+		jid := testJobID(1)
+		otherJob := testJobID(2)
+		maxCtx, doneMax := r.chunks.begin(t.Context(), jid, opt.None[keyspace.Tenant](), math.MaxUint64)
+		otherCtx, doneOther := r.chunks.begin(t.Context(), otherJob, opt.None[keyspace.Tenant](), math.MaxUint64)
+		defer doneOther()
+
+		// A non-terminal barrier at equal sequence does not cancel an active chunk at that sequence.
+		eqCtx, doneEq := r.chunks.begin(t.Context(), testJobID(3), opt.None[keyspace.Tenant](), 5)
+		defer doneEq()
+		if err := r.AwaitStopBarrier(t.Context(), queryprocessor.StopOneJob{JobID: testJobID(3), StopSeq: 5}, 11); err != nil {
+			t.Fatalf("equal non-terminal AwaitStopBarrier = %v, want nil", err)
+		}
+		if eqCtx.Err() != nil {
+			t.Fatalf("equal non-terminal barrier canceled chunk at stopSeq=5: %v", eqCtx.Err())
+		}
+
+		barrierErr := make(chan error, 1)
+		go func() {
+			barrierErr <- r.AwaitStopBarrier(t.Context(), queryprocessor.StopOneJob{JobID: jid, StopSeq: math.MaxUint64}, 77)
+		}()
+		synctest.Wait()
+		if maxCtx.Err() == nil {
+			t.Fatal("MaxUint64 stop barrier did not cancel active chunk running at StopSeq == math.MaxUint64")
+		}
+		if otherCtx.Err() != nil {
+			t.Fatalf("MaxUint64 stop barrier canceled unrelated job chunk: %v", otherCtx.Err())
+		}
+		select {
+		case err := <-barrierErr:
+			t.Fatalf("AwaitStopBarrier returned before MaxUint64 chunk drained: %v", err)
+		default:
+		}
+		doneMax()
+		synctest.Wait()
+		if err := <-barrierErr; err != nil {
+			t.Fatalf("MaxUint64 AwaitStopBarrier = %v, want nil", err)
+		}
+		if len(f.syncCalls) != 2 || f.syncCalls[1] != 77 {
+			t.Fatalf("syncCalls = %v, want [11 77]", f.syncCalls)
+		}
+		for _, wkr := range r.workers {
+			if !wkr.sweepNeeded.Load() {
+				t.Fatalf("shard %s sweepNeeded = false after MaxUint64 barrier, want true", wkr.shardID)
+			}
+		}
+	})
+}

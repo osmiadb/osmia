@@ -576,6 +576,10 @@ func TestPlanDropTableKillsReadsRangeCursorAndPreservesSubkey03(t *testing.T) {
 		if len(plan.Killed) != 1 || plan.Killed[0].JobID != jHit || !slices.Equal(plan.Killed[0].TableIDs, []ids.ObjectID{10, 20}) {
 			t.Fatalf("Killed = %+v, want [{%s [10 20]}]", plan.Killed, jHit)
 		}
+		wantEv := jobfmt.EventStateChanged{ID: jHit, Kind: jobfmt.JobKindDML, State: jobfmt.JobStateKilled}
+		if plan.Killed[0].Event != wantEv {
+			t.Fatalf("Killed[0].Event = %#v, want %#v", plan.Killed[0].Event, wantEv)
+		}
 	})
 
 	t.Run("global_shard_writes_0x06_killed", func(t *testing.T) {

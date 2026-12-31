@@ -328,6 +328,7 @@ type EventStraddleEnv struct {
 	// Windows are the DiskSpaceWindow marks of the run.
 	Windows []history.DiskSpaceWindow
 	// CanSnapshotExpire reports whether the snapshot of op can have expired.
+	// A nil func reports false.
 	CanSnapshotExpire func(op history.Op) bool
 	// PlanBrokenAt has, for each life whose plan of the worker of the
 	// changes broke, the Invoked of the first request that did not follow it.
@@ -357,7 +358,7 @@ func CheckEventStraddles(env EventStraddleEnv) {
 			findings.AddViolation("TX-3", "operation %d, a Transaction of the kind %s across the change of operation %d of an object of the changes, committed, and the change gives it %s, as its run after the change in the commit order fails or gives another result", st.Tx.ID, straddle, st.Change.ID, want)
 		case workload.NoAnswer(got):
 		case got == reasons.DiskFull.Reason() && history.PossiblyFull(env.Windows, st.Tx.Request.Life, st.Tx.Invoked, st.Tx.Ended):
-		case (got == reasons.SnapshotExpired.Reason() || got == reasons.TxConflict.Reason()) && env.CanSnapshotExpire(st.Tx):
+		case (got == reasons.SnapshotExpired.Reason() || got == reasons.TxConflict.Reason()) && env.CanSnapshotExpire != nil && env.CanSnapshotExpire(st.Tx):
 			// A snapshot past the hold limit can also fail with TX_CONFLICT.
 		case isBroken && st.Tx.Invoked > broken:
 		default:

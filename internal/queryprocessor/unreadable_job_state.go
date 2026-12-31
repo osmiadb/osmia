@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/tableproj"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 )
@@ -104,6 +105,23 @@ func wrapCatalogErr(shardID ids.ShardID, err error) error {
 		return unreadableCatalogObject(shardID, ce)
 	}
 	return err
+}
+
+func wrapTableProjReadErr(shardID ids.ShardID, err error) error {
+	if ec, ok := errors.AsType[tableproj.ReadWithCloseError](err); ok {
+		if re, isRead := errors.AsType[tableproj.ReadError](ec.Err); isRead {
+			return errors.Join(unreadableTableProjErr(shardID, re), ec.CloseErr)
+		}
+		return errors.Join(ec.Err, ec.CloseErr)
+	}
+	if re, ok := errors.AsType[tableproj.ReadError](err); ok {
+		return unreadableTableProjErr(shardID, re)
+	}
+	return err
+}
+
+func unreadableTableProjErr(shardID ids.ShardID, re tableproj.ReadError) error {
+	return newUnreadableJobState(dberr.Sprintf("%s on shard %s", re.Msg(), shardMsg(shardID)), re)
 }
 
 func readJobDescriptor(shardID ids.ShardID, cat catalog.Reader, id ids.ObjectID) (catalog.Descriptor, bool, error) {

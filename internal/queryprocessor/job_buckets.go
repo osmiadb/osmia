@@ -3,7 +3,6 @@ package queryprocessor
 import (
 	"bytes"
 	"cmp"
-	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -15,7 +14,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
-	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 )
@@ -112,30 +110,6 @@ func jobProgressTypeSpan(tt ids.TenantTypeID) keyspace.Span {
 		Start: binary.BigEndian.AppendUint16(append([]byte(nil), prefix...), 0),
 		End:   binary.BigEndian.AppendUint16(append([]byte(nil), prefix...), keyspace.BucketCount),
 	}
-}
-
-// listTablesCtx is catalog.ListObjects of the tables. It returns the error of
-// ctx before it reads the next name or decodes the next definition. A catalog
-// can be large, and a task that stops must not wait for all of it.
-func listTablesCtx(ctx context.Context, scan catalog.Scan, get catalog.Get) ([]catalog.Named[*catalog.Table], error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return catalog.ListObjects[*catalog.Table](
-		func(lower, upper []byte, fn func(key, value []byte) error) error {
-			return scan(lower, upper, func(key, value []byte) error {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				return fn(key, value)
-			})
-		},
-		func(key []byte) ([]byte, bool, error) {
-			if err := ctx.Err(); err != nil {
-				return nil, false, err
-			}
-			return get(key)
-		})
 }
 
 type bucketProgressEntry struct {

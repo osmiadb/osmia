@@ -110,6 +110,8 @@
 //     fence admission/rechecks, and lazy SHARED-table pinning.
 //   - internal/keyroute and internal/stepbind: key placement and step-result
 //     parameter binding.
+//   - internal/tableproj: shard-local incremental projection of catalog tables
+//     and live names.
 //
 // The sibling packages under this one hold the SQL layers: sql runs the
 // statements, txn holds a transaction over its snapshot, catalog encodes and
@@ -149,6 +151,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/tableproj"
 	"github.com/osmiadb/osmia/internal/queryprocessor/seats"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -683,6 +686,7 @@ type reader struct {
 	catalogs  *catalog.Versions
 	stale     snapshots.StaleDefect
 	plans     *plancache.Cache
+	tableProj *tableproj.Projection
 	held      int
 }
 
@@ -707,6 +711,7 @@ func newReader(journal Journal, storage Storage, now func() time.Time, monoNow f
 		snapshots: snapshots.NewRegistry(monoNow),
 		catalogs:  catalog.NewVersions(),
 		plans:     plancache.New(budget),
+		tableProj: tableproj.New(),
 	}
 }
 

@@ -569,27 +569,24 @@ func (c *JobCoordinator) ListShardCrossTenantDMLJobs(ctx context.Context, shardI
 	if err != nil {
 		return nil, err
 	}
-	v, err := p.storage.View()
+	candidates, v, err := p.tableProj.CrossTenantDMLTables(ctx, p.storage)
 	if err != nil {
-		return nil, snapshots.StateStopped()
+		return nil, wrapTableProjReadErr(shardID, err)
 	}
-	defer func() { retErr = errors.Join(retErr, v.Close()) }()
-	tables, err := listTablesCtx(ctx, v.Scan, v.Get)
-	if err != nil {
-		return nil, wrapCatalogErr(shardID, err)
-	}
-	seenJobs := make(map[ids.JobID]bool)
-	for _, named := range tables {
-		tbl := named.Def
-		if !tbl.HasTenant() {
-			continue
+	defer func() {
+		retErr = errors.Join(retErr, v.Close())
+		if retErr != nil {
+			out = nil
 		}
-		res, hasRes := tbl.DMLReservation.Get()
-		if !hasRes || res.Paused || seenJobs[res.JobID] {
+	}()
+	seenJobs := make(map[ids.JobID]bool)
+	for _, cand := range candidates {
+		res := cand.Reservation
+		if res.Paused || seenJobs[res.JobID] {
 			continue
 		}
 		seenJobs[res.JobID] = true
-		tt := tbl.TenantTypeID()
+		tt := cand.TenantTypeID
 		owned := ownedBuckets(c.meta.sharedRefs.IsMultiShard(), sm, shardID, tt)
 		if len(owned) == 0 {
 			continue
@@ -602,7 +599,7 @@ func (c *JobCoordinator) ListShardCrossTenantDMLJobs(ctx context.Context, shardI
 			continue
 		}
 		out = append(out, CrossTenantDMLTask{
-			TableID:      tbl.ID,
+			TableID:      cand.TableID,
 			JobID:        res.JobID,
 			TenantTypeID: tt,
 			StopSeq:      res.StopSeq,

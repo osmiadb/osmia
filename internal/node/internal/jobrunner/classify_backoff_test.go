@@ -1219,7 +1219,14 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 					var mu sync.Mutex
 					var failTS []time.Duration
 					var scanVisits uint64
-					var scanPhase bool
+					var scanArmed bool
+					var scanDone bool
+					finishScanLocked := func() {
+						if scanArmed {
+							scanArmed = false
+							scanDone = true
+						}
+					}
 					var activeDDL []queryprocessor.PendingDDLTask
 					var activeDML []queryprocessor.ActiveDMLTask
 					var activeCross []queryprocessor.CrossTenantDMLTask
@@ -1242,6 +1249,7 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 					activeDDL = append(activeDDL, pendingTask(999, badID))
 					if mode == "cold" {
 						populateHealthy()
+						scanArmed = true
 					}
 					f.tasks[sh] = slices.Clone(activeDDL)
 
@@ -1250,7 +1258,7 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 							return nil, nil
 						}
 						mu.Lock()
-						if scanPhase {
+						if scanArmed {
 							scanVisits += uint64(len(activeDML))
 						}
 						out := slices.Clone(activeDML)
@@ -1262,7 +1270,7 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 							return nil, nil
 						}
 						mu.Lock()
-						if scanPhase {
+						if scanArmed {
 							scanVisits += uint64(len(activeCross))
 						}
 						out := slices.Clone(activeCross)
@@ -1274,7 +1282,7 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 							return nil, nil
 						}
 						mu.Lock()
-						if scanPhase {
+						if scanArmed {
 							scanVisits += uint64(len(activeDDL))
 						}
 						out := slices.Clone(activeDDL)
@@ -1283,19 +1291,13 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 					}
 					badHealthy := false
 					cfg.ExecuteDDLChunk = func(_ context.Context, _ ids.ShardID, task queryprocessor.PendingDDLTask, _ jobfmt.JobOwner, _ int, _ bool) (queryprocessor.ChunkOutcome, error) {
-						if task.JobID == badID {
-							mu.Lock()
-							if !badHealthy {
-								failTS = append(failTS, r.executor.Elapsed())
-								mu.Unlock()
-								return nil, dberr.New(reasons.ServerBusy, "busy")
-							}
-							healthyDone[task.JobID] = true
-							activeDDL = slices.DeleteFunc(activeDDL, func(t queryprocessor.PendingDDLTask) bool { return t.JobID == task.JobID })
-							mu.Unlock()
-							return queryprocessor.ChunkAdvanced{Done: true}, nil
-						}
 						mu.Lock()
+						finishScanLocked()
+						if task.JobID == badID && !badHealthy {
+							failTS = append(failTS, r.executor.Elapsed())
+							mu.Unlock()
+							return nil, dberr.New(reasons.ServerBusy, "busy")
+						}
 						healthyDone[task.JobID] = true
 						activeDDL = slices.DeleteFunc(activeDDL, func(t queryprocessor.PendingDDLTask) bool { return t.JobID == task.JobID })
 						mu.Unlock()
@@ -1303,6 +1305,7 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 					}
 					cfg.ExecuteDMLChunk = func(_ context.Context, _ ids.ShardID, task queryprocessor.ActiveDMLTask, _ int) (queryprocessor.DMLChunkOutcome, error) {
 						mu.Lock()
+						finishScanLocked()
 						healthyDone[task.JobID] = true
 						activeDML = slices.DeleteFunc(activeDML, func(t queryprocessor.ActiveDMLTask) bool { return t.JobID == task.JobID })
 						mu.Unlock()
@@ -1310,6 +1313,7 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 					}
 					cfg.ExecuteCrossTenantDMLChunk = func(_ context.Context, _ ids.ShardID, task queryprocessor.CrossTenantDMLTask, _ int, _ queryprocessor.CrossTenantChunkHooks) (queryprocessor.DMLChunkOutcome, error) {
 						mu.Lock()
+						finishScanLocked()
 						healthyDone[task.JobID] = true
 						activeCross = slices.DeleteFunc(activeCross, func(t queryprocessor.CrossTenantDMLTask) bool { return t.JobID == task.JobID })
 						mu.Unlock()
@@ -1324,26 +1328,20 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 						f.mu.Lock()
 						populateHealthy()
 						f.mu.Unlock()
+						// Measure the first executor-driven full-list scan while all n+1 jobs are present.
+						scanArmed = true
 						mu.Unlock()
 					}
-					// Measure one unfiltered full-list scan while all n+1 jobs are present.
-					w := r.byID[sh]
-					mu.Lock()
-					scanPhase = true
-					mu.Unlock()
-					if _, err := r.shardStep(t.Context(), w); err != nil {
-						t.Fatal(err)
-					}
-					mu.Lock()
-					scanPhase = false
-					firstScanVisits[idx] = scanVisits
-					mu.Unlock()
 
 					for range 10 {
 						r.WakeShard(sh, false)
 						backgroundtest.RunFor(t, r.executor, v, 50*time.Millisecond)
 					}
 					mu.Lock()
+					if !scanDone {
+						t.Errorf("first full-list scan did not complete")
+					}
+					firstScanVisits[idx] = scanVisits
 					if gotDone := len(healthyDone); gotDone != n {
 						t.Errorf("completed healthy jobs = %d, want %d", gotDone, n)
 					}
@@ -1367,6 +1365,7 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 					r.WakeShard(sh, false)
 					r.executor.RunUntilQuiet()
 
+					w := r.byID[sh]
 					w.scope.mu.Lock()
 					leftover := countJobBackoffEntries(&w.scope.backoff)
 					w.scope.mu.Unlock()

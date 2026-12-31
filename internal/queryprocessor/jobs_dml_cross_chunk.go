@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -707,6 +708,26 @@ func executeCrossTenantRowChunk(
 	if err != nil {
 		return failErr(ftRef, err)
 	}
+	// Check whether a freshly discovered tenant still has rows before
+	// ExecuteDMLChunk runs: primaryKeySet can read shared subqueries (making
+	// ScannedBytes positive even for a vanished tenant), and checking
+	// tx.LookupRange after the chunk would observe staged deletes.
+	hasRow := true
+	if !resuming {
+		scanTableID := task.TableID
+		if srcID, hasSrc := dmlSpecSourceID(dmlSpec).Get(); hasSrc {
+			scanTableID = srcID
+		}
+		rowSpan, serr := tablekey.TableRowSpan(scanTableID, kt.Scope())
+		if serr != nil {
+			return failErr(ftRef, serr)
+		}
+		var rerr error
+		_, hasRow, rerr = firstRowInSpan(tx.LookupRange, rowSpan.Start, rowSpan.End)
+		if rerr != nil {
+			return failErr(ftRef, rerr)
+		}
+	}
 	acct := tx.Account().Statement()
 	chunkRes, err := exec.ExecuteDMLChunk(tx, acct, cp.Bound.Plan, pv, p.lead, exec.DMLChunkOptions{
 		AfterPK:       afterPK,
@@ -724,7 +745,7 @@ func executeCrossTenantRowChunk(
 	// If a freshly discovered tenant vanished before s opened (e.g. concurrent
 	// PURGE TENANT or DELETE), advance 0x27 as a progress-only commit without
 	// attributing tenant stats.
-	if !resuming && acct.ScannedBytes() == 0 {
+	if !resuming && !hasRow {
 		accum = tenantTxAccum{}
 	}
 

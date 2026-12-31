@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/rowvalue"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -17,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -76,27 +78,68 @@ func ExecuteDMLChunk(tx Txn, acct *account.Statement, p plan.Plan, params *bind.
 	}
 }
 
-func (d *tableDML) chunkSpan(t codec.Table, afterPK opt.Val[[]byte]) (startKey, endKey []byte, err error) {
-	kt, err := codec.KeyTenant(t.Def, d.tenant)
+// resolveChunkKeySet returns the primary-key KeySet to scan for one DML job
+// chunk. Non-bleed chunks call primaryKeySet fresh on every chunk and verify
+// that returned Some(got) matches rowSpace even when got.IsEmpty() is true.
+func resolveChunkKeySet(
+	t codec.Table,
+	tn tenant.Key,
+	sc *plan.Scan,
+	env *bind.Env,
+	afterPK opt.Val[[]byte],
+	primaryKeySet func(*plan.Scan, *bind.Env) (opt.Val[scanplan.KeySet], error),
+) (scanplan.KeySet, error) {
+	kt, err := codec.KeyTenant(t.Def, tn)
 	if err != nil {
-		return nil, nil, err
+		return scanplan.KeySet{}, err
 	}
-	span, err := tablekey.TableRowSpan(t.Def.ID, kt.Scope())
+	rowSpace, err := tablekey.TableRowSpan(t.Def.ID, kt.Scope())
 	if err != nil {
-		return nil, nil, err
+		return scanplan.KeySet{}, err
 	}
-	startKey, endKey = span.Start, span.End
-	if t.Def.HasTenant() && testport.Enabled && testport.Defect(testport.DefectDMLChunkCrossTenantBleed) {
-		endKey = tablekey.TableRowGroupSpan(t.Def.ID).End
-	}
+	var lastRowKey []byte
 	if pk, hasPK := afterPK.Get(); hasPK {
-		lastKey, kerr := codec.TableRowKeyFromPK(t.Def.ID, kt, pk)
-		if kerr != nil {
-			return nil, nil, kerr
+		lastRowKey, err = codec.TableRowKeyFromPK(t.Def.ID, kt, pk)
+		if err != nil {
+			return scanplan.KeySet{}, err
 		}
-		startKey = codec.KeyAfter(lastKey)
 	}
-	return startKey, endKey, nil
+	if t.Def.HasTenant() && testport.Enabled && testport.Defect(testport.DefectDMLChunkCrossTenantBleed) {
+		groupSpace := tablekey.TableRowGroupSpan(t.Def.ID)
+		startKey := rowSpace.Start
+		if lastRowKey != nil {
+			startKey = codec.KeyAfter(lastRowKey)
+		}
+		if bytes.Compare(startKey, groupSpace.End) >= 0 {
+			return scanplan.EmptyKeySet(groupSpace), nil
+		}
+		ks, err := scanplan.KeySetOf(groupSpace, keyspace.Span{Start: startKey, End: groupSpace.End})
+		if err != nil {
+			return scanplan.KeySet{}, dberr.Internal(err)
+		}
+		return ks, nil
+	}
+	ksOpt, err := primaryKeySet(sc, env)
+	if err != nil {
+		return scanplan.KeySet{}, err
+	}
+	var ks scanplan.KeySet
+	if got, ok := ksOpt.Get(); ok {
+		gotSpace := got.Space()
+		if !bytes.Equal(gotSpace.Start, rowSpace.Start) || !bytes.Equal(gotSpace.End, rowSpace.End) {
+			return scanplan.KeySet{}, dberr.Internal(fmt.Errorf("DML chunk key set space does not match row space of table %d", t.Def.ID))
+		}
+		ks = got
+	} else {
+		ks, err = scanplan.KeySetOf(rowSpace, rowSpace)
+		if err != nil {
+			return scanplan.KeySet{}, dberr.Internal(err)
+		}
+	}
+	if lastRowKey != nil {
+		ks = ks.ResumeAfter(codec.KeyAfter(lastRowKey))
+	}
+	return ks, nil
 }
 
 // scanChunkRows calls onMatch with each row of the next chunk for which where
@@ -106,6 +149,7 @@ func (d *tableDML) chunkSpan(t codec.Table, afterPK opt.Val[[]byte]) (startKey, 
 func (d *tableDML) scanChunkRows(
 	src source.ScanSource,
 	lookupRange func(lower, upper []byte, fn func(key, value []byte) error) error,
+	sc *plan.Scan,
 	t codec.Table,
 	need codec.Need,
 	where opt.Val[bind.EvalExpr],
@@ -114,14 +158,29 @@ func (d *tableDML) scanChunkRows(
 	writeFactor int64,
 	onMatch func(old codec.KVRow, size int) (estWrite int64, emitWrite int64, heldBytes int64, err error),
 ) (lastPK opt.Val[[]byte], reachedEnd bool, err error) {
-	startKey, endKey, err := d.chunkSpan(t, opts.AfterPK)
+	ks, err := resolveChunkKeySet(t, d.tenant, sc, env, opts.AfterPK, d.scanner.primaryKeySet)
 	if err != nil {
 		return opt.None[[]byte](), false, err
 	}
-	reachedEnd = true
-	if bytes.Compare(startKey, endKey) >= 0 {
+	return d.scanKeySetRows(src, lookupRange, t, ks, need, where, env, opts, writeFactor, onMatch)
+}
+
+func (d *tableDML) scanKeySetRows(
+	src source.ScanSource,
+	lookupRange func(lower, upper []byte, fn func(key, value []byte) error) error,
+	t codec.Table,
+	ks scanplan.KeySet,
+	need codec.Need,
+	where opt.Val[bind.EvalExpr],
+	env *bind.Env,
+	opts DMLChunkOptions,
+	writeFactor int64,
+	onMatch func(old codec.KVRow, size int) (estWrite int64, emitWrite int64, heldBytes int64, err error),
+) (lastPK opt.Val[[]byte], reachedEnd bool, err error) {
+	if ks.IsEmpty() {
 		return opt.None[[]byte](), true, nil
 	}
+	reachedEnd = true
 	var (
 		scannedRows         int
 		readBytes           int64
@@ -133,105 +192,112 @@ func (d *tableDML) scanChunkRows(
 	limitHit := func() bool {
 		return writeBytes >= opts.MaxWriteBytes || heldBytes >= account.MemoryMax/2
 	}
+	budgetExhausted := func() bool {
+		return scannedRows >= opts.MaxRows || (scannedRows > 0 && limitHit())
+	}
 	type candidateRow struct {
 		key      []byte
 		size     int64
 		physSize int64
 	}
-	curStart := startKey
-	for {
-		var batch []candidateRow
-		batchLimit := opts.MaxRows - scannedRows
-		if batchLimit <= 0 {
+	eachErr := ks.Each(false, func(sp keyspace.Span) error {
+		if err := d.acct.Pass(0); err != nil {
+			return err
+		}
+		if budgetExhausted() {
 			reachedEnd = false
-			break
+			return errDMLChunkDone
 		}
-		batchFull := false
-		scanErr := lookupRange(curStart, endKey, func(key, value []byte) error {
-			rowSize := rowvalue.CountedSize(key, value)
-			if len(batch) >= batchLimit || ((scannedRows+len(batch)) > 0 && readBytes+rowSize > opts.MaxReadBytes) {
-				batchFull = true
-				return errDMLChunkDone
-			}
-			batch = append(batch, candidateRow{
-				key:      bytes.Clone(key),
-				size:     rowSize,
-				physSize: int64(len(key) + len(value)),
+		curStart := sp.Start
+		for {
+			var batch []candidateRow
+			batchLimit := opts.MaxRows - scannedRows
+			batchFull := false
+			scanErr := lookupRange(curStart, sp.End, func(key, value []byte) error {
+				rowSize := rowvalue.CountedSize(key, value)
+				if len(batch) >= batchLimit || ((scannedRows+len(batch)) > 0 && readBytes+rowSize > opts.MaxReadBytes) {
+					batchFull = true
+					return errDMLChunkDone
+				}
+				batch = append(batch, candidateRow{
+					key:      bytes.Clone(key),
+					size:     rowSize,
+					physSize: int64(len(key) + len(value)),
+				})
+				readBytes += rowSize
+				return nil
 			})
-			readBytes += rowSize
-			return nil
-		})
-		if scanErr != nil && !errors.Is(scanErr, errDMLChunkDone) {
-			return opt.None[[]byte](), false, scanErr
-		}
-		if len(batch) == 0 {
-			if batchFull {
-				reachedEnd = false
+			if scanErr != nil && !errors.Is(scanErr, errDMLChunkDone) {
+				return scanErr
 			}
-			break
-		}
-		hitWriteLimit := false
-		for i, cand := range batch {
-			if scannedRows > 0 && limitHit() {
-				reachedEnd = false
-				hitWriteLimit = true
-				break
-			}
-			if err := d.acct.Pass(int(cand.physSize)); err != nil {
-				return opt.None[[]byte](), false, err
-			}
-			// Record a point read on each visited row so concurrent writes inside
-			// the scanned chunk boundary abort and retry rather than silently
-			// missing a row that flips into the WHERE predicate.
-			curVal, exists, gerr := d.tx.Get(nil, cand.key)
-			if gerr != nil {
-				return opt.None[[]byte](), false, gerr
-			}
-			if !exists {
-				if i == len(batch)-1 && batchFull {
+			if len(batch) == 0 {
+				if batchFull {
 					reachedEnd = false
+					return errDMLChunkDone
 				}
-				continue
+				return nil
 			}
-			d.acct.AddScanBytes(uint64(rowvalue.CountedSize(cand.key, curVal)))
-			old, derr := access.DecodeKVRow(src, d.acct, t, cand.key, curVal, need)
-			if derr != nil {
-				return opt.None[[]byte](), false, derr
-			}
-			row := old.Row()
-			_, pkBytes, kerr := codec.RowKeyTenantAndPK(t.Def, &row)
-			if kerr != nil {
-				return opt.None[[]byte](), false, kerr
-			}
-			scannedRows++
-			lastPKBytes = bytes.Clone(pkBytes)
-			if hasWhere {
-				wv, werr := whereExpr.Eval(old.Values(), env)
-				if werr != nil {
-					return opt.None[[]byte](), false, werr
+			for _, cand := range batch {
+				if scannedRows > 0 && limitHit() {
+					reachedEnd = false
+					return errDMLChunkDone
 				}
-				if wv.IsNull() || !wv.AsBool() {
+				if err := d.acct.Pass(int(cand.physSize)); err != nil {
+					return err
+				}
+				// Record a point read on each visited row so concurrent writes inside
+				// the scanned chunk boundary abort and retry rather than silently
+				// missing a row that flips into the WHERE predicate.
+				curVal, exists, gerr := d.tx.Get(nil, cand.key)
+				if gerr != nil {
+					return gerr
+				}
+				if !exists {
 					continue
 				}
+				d.acct.AddScanBytes(uint64(rowvalue.CountedSize(cand.key, curVal)))
+				old, derr := access.DecodeKVRow(src, d.acct, t, cand.key, curVal, need)
+				if derr != nil {
+					return derr
+				}
+				row := old.Row()
+				_, pkBytes, kerr := codec.RowKeyTenantAndPK(t.Def, &row)
+				if kerr != nil {
+					return kerr
+				}
+				scannedRows++
+				lastPKBytes = bytes.Clone(pkBytes)
+				if hasWhere {
+					wv, werr := whereExpr.Eval(old.Values(), env)
+					if werr != nil {
+						return werr
+					}
+					if wv.IsNull() || !wv.AsBool() {
+						continue
+					}
+				}
+				est, emitEst, held, merr := onMatch(old, int(cand.size))
+				if merr != nil {
+					return merr
+				}
+				writeBytes += est*writeFactor + emitEst
+				heldBytes += held
 			}
-			est, emitEst, held, merr := onMatch(old, int(cand.size))
-			if merr != nil {
-				return opt.None[[]byte](), false, merr
+			if !batchFull {
+				return nil
 			}
-			writeBytes += est*writeFactor + emitEst
-			heldBytes += held
+			if budgetExhausted() {
+				reachedEnd = false
+				return errDMLChunkDone
+			}
+			curStart = codec.KeyAfter(batch[len(batch)-1].key)
 		}
-		if hitWriteLimit {
-			break
-		}
-		if !batchFull {
-			break
-		}
-		if scannedRows >= opts.MaxRows || limitHit() {
-			reachedEnd = false
-			break
-		}
-		curStart = codec.KeyAfter(batch[len(batch)-1].key)
+	})
+	if eachErr != nil && !errors.Is(eachErr, errDMLChunkDone) {
+		return opt.None[[]byte](), false, eachErr
+	}
+	if !reachedEnd && lastPKBytes == nil {
+		return opt.None[[]byte](), false, dberr.Internal(errors.New("DML chunk stopped before reaching end without advancing cursor"))
 	}
 	if lastPKBytes != nil {
 		lastPK = opt.Some(lastPKBytes)
@@ -257,7 +323,7 @@ func (d *tableDML) updateChunk(src source.ScanSource, lookupRange func(lower, up
 	)
 	need := updateNeed(p, set, t, env)
 	look := access.CellLookup(src, d.acct)
-	lastPK, reachedEnd, err := d.scanChunkRows(src, lookupRange, t, need, p.Where, env, opts, writeFactor, func(old codec.KVRow, size int) (int64, int64, int64, error) {
+	lastPK, reachedEnd, err := d.scanChunkRows(src, lookupRange, &p.Scan, t, need, p.Where, env, opts, writeFactor, func(old codec.KVRow, size int) (int64, int64, int64, error) {
 		rw, err := rewriteRow(p, set, t, old, env, look)
 		if err != nil {
 			return 0, 0, 0, err
@@ -325,7 +391,7 @@ func (d *tableDML) deleteChunk(src source.ScanSource, lookupRange func(lower, up
 		lastEmitStart int
 	)
 	need := deleteNeed(p, t, env)
-	lastPK, reachedEnd, err := d.scanChunkRows(src, lookupRange, t, need, p.Where, env, opts, writeFactor, func(old codec.KVRow, size int) (int64, int64, int64, error) {
+	lastPK, reachedEnd, err := d.scanChunkRows(src, lookupRange, &p.Scan, t, need, p.Where, env, opts, writeFactor, func(old codec.KVRow, size int) (int64, int64, int64, error) {
 		held := account.RowMemorySize(size, old.Values())
 		if err := d.acct.Hold(held); err != nil {
 			return 0, 0, 0, err

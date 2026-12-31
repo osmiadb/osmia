@@ -504,3 +504,57 @@ func TestCheckOnlineChangesSnapshotExpiredRequiresElapsedMono(t *testing.T) {
 	}
 	onlineReports(t, CheckOnlineChanges(nil, []history.Op{planned}, nil, nil, nil), "OP-1", "SNAPSHOT_EXPIRED")
 }
+
+func TestCheckOnlineChangesExcusesAStraddleAfterABrokenPlan(t *testing.T) {
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	// The clock jumps by 5m between the events 0 and 2, so only a request
+	// that runs across them can have an expired snapshot.
+	lives := []workload.LifeClock{{
+		Life:         0,
+		WallStart:    t0,
+		WallEnd:      t0.Add(time.Second),
+		MonoElapsed:  time.Second,
+		ClockPattern: true,
+		Moves:        []workload.ClockMove{{Kind: workload.ClockAdvance{By: 5 * time.Minute}, BeforeEvents: 1, AfterEvents: opt.Some(1), BeforeMono: 10 * time.Millisecond, AfterMono: 10 * time.Millisecond}},
+	}}
+	var events []workload.EventTiming
+	for k := range 12 {
+		events = append(events, workload.EventTiming{Life: 0, Mono: time.Duration(k) * 10 * time.Millisecond, Wall: t0})
+	}
+	// ops returns a request of the plan that was sent at the event sent and
+	// ends with the outcome and SNAPSHOT_EXPIRED, and a Transaction of the
+	// kind write_dropped that was sent at the event 4.
+	ops := func(sent int, planned, tx history.Outcome) []history.Op {
+		insert := history.Op{ID: 0, Worker: 3, Request: &history.Request{Planned: true, Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "INSERT INTO t (k, d) VALUES (1, 1)"}}}}, Outcome: planned, Invoked: sent, Ended: sent + 3}
+		if planned == history.Fail {
+			insert.Reason = reasons.SnapshotExpired.Reason()
+		}
+		straddle := straddleOps(workload.StraddleWriteDropped, tx, "", history.OK)
+		straddle[0].ID, straddle[0].Invoked, straddle[0].Ended = 1, 4, 8
+		straddle[1].ID, straddle[1].Invoked, straddle[1].Ended = 2, 5, 6
+		if tx == history.Fail {
+			straddle[0].Reason = reasons.TxConflict.Reason()
+		}
+		if sent > straddle[0].Invoked {
+			return append(straddle, insert)
+		}
+		return append([]history.Op{insert}, straddle...)
+	}
+	check := func(h []history.Op) []history.Violation {
+		return CheckOnlineChanges(nil, h, nil, lives, events)
+	}
+
+	if vs := check(ops(0, history.Fail, history.Fail)); len(vs) > 0 {
+		t.Fatalf("a TX_CONFLICT after a broken plan: got %v, want none", vs)
+	}
+	onlineReports(t, check(ops(0, history.Fail, history.OK)), "TX-3", "operation 1", "committed", "gives it OBJECT_NOT_FOUND")
+	onlineReports(t, check(ops(0, history.OK, history.Fail)), "OP-1", "operation 1", "failed with TX_CONFLICT")
+
+	// A request that breaks the plan after the Transaction was sent excuses
+	// nothing. It is sent at the event 5, and fails for a full disk.
+	late := ops(5, history.Fail, history.Fail)
+	late[len(late)-1].Reason = reasons.DiskFull.Reason()
+	late[len(late)-1].Ended = 10
+	windows := []history.DiskSpaceWindow{{Life: 0, SetMark: opt.Some(history.DiskSpaceMark{At: 9})}}
+	onlineReports(t, CheckOnlineChanges(nil, late, windows, lives, events), "OP-1", "operation 1", "failed with TX_CONFLICT")
+}

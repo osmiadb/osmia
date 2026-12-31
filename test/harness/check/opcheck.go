@@ -81,7 +81,10 @@ func onlineViolation(invariant, format string, args ...any) history.Violation {
 // a Transaction across a change that fails otherwise than its plan gives
 // it. A batch of the worker of the changes that kept conflicting with the
 // other workers, and failed with TX_CONFLICT, is also excused
-// (keptConflicting).
+// (keptConflicting). A Transaction across a change that was sent after a
+// request of the worker of the changes of its life did not succeed by its
+// plan can also fail otherwise, but must not commit where the change forbids
+// that.
 //
 // frames are the committed CommitLog frames of every shard in their order,
 // ops the history of the run, windows the life-scoped DiskSpaceWindow marks
@@ -100,7 +103,8 @@ func CheckOnlineChanges(frames []commitlog.FrameEntry, ops []history.Op, windows
 			}
 		}
 	}
-	vs := append(checkStraddles(ops, windows, lives, events), checkPlanned(ops, windows, lives, events)...)
+	planned, brokenAt := checkPlanned(ops, windows, lives, events)
+	vs := append(checkStraddles(ops, windows, lives, events, brokenAt), planned...)
 	prefix, err := keyspace.IdempotencyKeyPrefix(keyspace.NoTenant())
 	if err != nil {
 		return append(vs, onlineViolation("OP-1", "the prefix of the records of the idempotency keys does not encode: %v", err))
@@ -322,7 +326,12 @@ func straddleOf(ops []history.Op, i int) (st straddleRun, ok bool) {
 
 const committed = checkcore.StraddleCommitted
 
-func checkStraddles(ops []history.Op, windows []history.DiskSpaceWindow, lives []workload.LifeClock, events []workload.EventTiming) []history.Violation {
+// checkStraddles checks that each Transaction across a change ends as the
+// change gives it. brokenAt is the second result of checkPlanned: a
+// Transaction that was sent after the plan of its life broke can fail in
+// another way, as the requests of the plan that it needs did not all run. It
+// still must not commit where the change forbids that.
+func checkStraddles(ops []history.Op, windows []history.DiskSpaceWindow, lives []workload.LifeClock, events []workload.EventTiming, brokenAt map[int]int) []history.Violation {
 	var vs []history.Violation
 	for i := range ops {
 		st, ok := straddleOf(ops, i)
@@ -332,6 +341,7 @@ func checkStraddles(ops []history.Op, windows []history.DiskSpaceWindow, lives [
 		want, got := st.Expect(), st.Got()
 		txBody, _ := st.Tx.Request.Transaction()
 		straddle, _ := txBody.Straddle.Get()
+		broken, isBroken := brokenAt[st.Tx.Request.Life]
 		switch {
 		case got == want:
 		case got == committed:
@@ -342,6 +352,7 @@ func checkStraddles(ops []history.Op, windows []history.DiskSpaceWindow, lives [
 			// The commit history goes back a little further than the longest
 			// snapshot hold, so a snapshot past the hold limit can also fail
 			// with TX_CONFLICT.
+		case isBroken && st.Tx.Invoked > broken:
 		default:
 			vs = append(vs, onlineViolation("OP-1", "operation %d, a Transaction of the kind %s across the change of operation %d, failed with %s, and the change gives it %s: %s", st.Tx.ID, straddle, st.Change.ID, got, want, strings.TrimSpace(st.Tx.Error)))
 		}
@@ -385,10 +396,10 @@ func keptConflicting(op history.Op) bool {
 // with another error. Only a failure without an answer of the server
 // (noAnswer), and a batch that kept conflicting (keptConflicting), are no
 // violation. A request that does not succeed by its plan ends the check of
-// the life, as the requests after it need it.
-func checkPlanned(ops []history.Op, windows []history.DiskSpaceWindow, lives []workload.LifeClock, events []workload.EventTiming) []history.Violation {
-	var vs []history.Violation
-	broken := map[int]bool{}
+// the life, as the requests after it need it. brokenAt has, for each life
+// whose check ended, the Invoked of that request.
+func checkPlanned(ops []history.Op, windows []history.DiskSpaceWindow, lives []workload.LifeClock, events []workload.EventTiming) (vs []history.Violation, brokenAt map[int]int) {
+	brokenAt = map[int]int{}
 	for _, op := range ops {
 		if op.Request == nil || !op.Request.Planned {
 			continue
@@ -396,24 +407,25 @@ func checkPlanned(ops []history.Op, windows []history.DiskSpaceWindow, lives []w
 		life := op.Request.Life
 		failsWith, hasFail := op.Request.FailsWith.Get()
 		minCat, _ := op.Request.MinCatalogVersion.Get()
+		_, broken := brokenAt[life]
 		switch {
-		case broken[life], op.Outcome == history.OK:
+		case broken, op.Outcome == history.OK:
 		case op.Outcome == history.Fail && hasFail && op.Reason == failsWith:
 		case op.Outcome == history.Fail && (workload.NoAnswer(op.Reason) || keptConflicting(op)):
-			broken[life] = true
+			brokenAt[life] = op.Invoked
 		case op.Outcome == history.Fail && op.Reason == reasons.DiskFull.Reason() && history.PossiblyFull(windows, life, op.Invoked, op.Ended):
-			broken[life] = true
+			brokenAt[life] = op.Invoked
 		case op.Outcome == history.Fail && op.Reason == reasons.SnapshotExpired.Reason() && clockcheck.CanSnapshotExpire(lives, events, op):
-			broken[life] = true
+			brokenAt[life] = op.Invoked
 		case op.Outcome == history.Fail && oldDefinition[op.Reason]:
 			vs = append(vs, onlineViolation("SH-3", "operation %d of the worker of the changes, with the catalog version %q of the changes before it, which succeeded, failed with %s, an error of a definition before them: %s", op.ID, minCat, op.Reason, strings.TrimSpace(op.Error)))
-			broken[life] = true
+			brokenAt[life] = op.Invoked
 		case op.Outcome == history.Fail:
 			vs = append(vs, onlineViolation("OP-1", "operation %d of the worker of the changes, after the requests before it succeeded, failed with %s, which its plan does not give it: %s", op.ID, op.Reason, strings.TrimSpace(op.Error)))
-			broken[life] = true
+			brokenAt[life] = op.Invoked
 		default:
-			broken[life] = true
+			brokenAt[life] = op.Invoked
 		}
 	}
-	return vs
+	return vs, brokenAt
 }

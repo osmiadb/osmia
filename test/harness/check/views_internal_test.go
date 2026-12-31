@@ -486,3 +486,61 @@ func TestCheckRunTransactionsCanSnapshotExpireHooks(t *testing.T) {
 		}
 	})
 }
+
+func TestCheckRunTransactionsEventStraddleHooks(t *testing.T) {
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	var events []workload.EventTiming
+	for k := range 12 {
+		events = append(events, workload.EventTiming{Life: 0, Mono: time.Duration(k) * 10 * time.Millisecond, Wall: t0})
+	}
+	// The clock jumps between the events 1 and 2.
+	lives := func(advance time.Duration) []workload.LifeClock {
+		return []workload.LifeClock{{
+			Life:        0,
+			WallStart:   t0,
+			WallEnd:     t0.Add(time.Second),
+			MonoElapsed: time.Second,
+			Moves:       []workload.ClockMove{{Kind: workload.ClockAdvance{By: advance}, BeforeEvents: 2, AfterEvents: opt.Some(2), BeforeMono: 10 * time.Millisecond, AfterMono: 10 * time.Millisecond}},
+		}}
+	}
+	// ops returns a Transaction across a change of a Stream that was sent at
+	// the event sent and failed with reason, after a request of the plan
+	// that ends with planned.
+	ops := func(sent int, reason string, planned history.Outcome) []history.Op {
+		return []history.Op{
+			{ID: 0, Request: &history.Request{Planned: true, Body: history.ExecuteTxRequest{}}, Outcome: planned, Invoked: 0, Ended: 1},
+			{ID: 1, Request: &history.Request{Body: history.TransactionRequest{Straddle: opt.Some(workload.StraddleWriteDropped)}}, Outcome: history.Fail, Reason: reason, Invoked: sent, Ended: 9},
+			{ID: 2, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "ALTER STREAM alt_ev_s DROP COLUMN d0"}}}}, Outcome: history.OK, Invoked: sent + 1, Ended: sent + 2},
+		}
+	}
+	window := []history.DiskSpaceWindow{{Life: 0, SetMark: opt.Some(history.DiskSpaceMark{At: 4})}}
+	expired, full := reasons.SnapshotExpired.Reason(), reasons.DiskFull.Reason()
+	conflict := reasons.TxConflict.Reason()
+	for _, tc := range []struct {
+		name    string
+		ops     []history.Op
+		windows []history.DiskSpaceWindow
+		advance time.Duration
+		wantErr bool
+	}{
+		{"short life", ops(1, expired, history.OK), nil, 4 * time.Minute, true},
+		{"5m advance", ops(1, expired, history.OK), nil, 5 * time.Minute, false},
+		{"full disk", ops(3, full, history.OK), window, 0, false},
+		{"no full disk", ops(3, full, history.OK), nil, 0, true},
+		{"broken plan", ops(3, conflict, history.Unknown), nil, 0, false},
+		{"whole plan", ops(3, conflict, history.OK), nil, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := CheckRunTransactions(tc.ops, nil, nil, nil, nil, tc.windows, sqlmodel.DefaultTenantLayout(), opt.None[int](), nil, nil, lives(tc.advance), events)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := slices.ContainsFunc(c.Violations(), func(v history.Violation) bool {
+				return v.Invariant == "OP-1" && strings.Contains(v.Message, "of an object of the changes")
+			})
+			if got != tc.wantErr {
+				t.Fatalf("violations = %v, want the OP-1 of the Transaction: %t", c.Violations(), tc.wantErr)
+			}
+		})
+	}
+}

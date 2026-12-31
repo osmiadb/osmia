@@ -178,7 +178,7 @@ func TestCheckEventStraddlesAndAlterReadsTolerateTruncation(t *testing.T) {
 		t.Fatalf("Ops: %v", err)
 	}
 	var findings checkcore.Findings
-	CheckEventStraddles(ops, &findings)
+	CheckEventStraddles(EventStraddleEnv{Ops: ops, Windows: nil, CanSnapshotExpire: nil, PlanBrokenAt: nil, Findings: &findings})
 	c := NewChecker()
 	c.CheckAlterEventReads(Env{
 		History:          &checkcore.HistoryIndex{Ops: ops, Statements: make([][]syntax.Statement, len(ops))},
@@ -192,5 +192,69 @@ func TestCheckEventStraddlesAndAlterReadsTolerateTruncation(t *testing.T) {
 	})
 	if len(findings.Violations()) != 0 {
 		t.Fatalf("truncated event straddle/read produced false violations: %v", findings.Violations())
+	}
+}
+
+func TestCheckEventStraddlesJudgesTheEndOfATransaction(t *testing.T) {
+	const (
+		conflict = "TX_CONFLICT"
+		expired  = "SNAPSHOT_EXPIRED"
+		full     = "DISK_FULL"
+	)
+	window := func(at int) []history.DiskSpaceWindow {
+		return []history.DiskSpaceWindow{{Life: 0, SetMark: opt.Some(history.DiskSpaceMark{At: at})}}
+	}
+	for _, tc := range []struct {
+		name      string
+		reason    string // Empty for a commit.
+		windows   []history.DiskSpaceWindow
+		canExpire bool
+		nilExpire bool // CanSnapshotExpire is nil.
+		brokenAt  map[int]int
+		want      string // The invariant of the violation, or empty.
+	}{
+		{"commit", "", window(0), true, false, map[int]int{0: 0}, "TX-3"},
+		{"disk full in a window", full, window(0), false, false, nil, ""},
+		{"disk full before a window", full, window(30), false, false, nil, "OP-1"},
+		{"expired snapshot", expired, nil, true, false, nil, ""},
+		{"expired snapshot too early", expired, nil, false, false, nil, "OP-1"},
+		{"conflict of an expired snapshot", conflict, nil, true, false, nil, ""},
+		{"conflict", conflict, nil, false, false, nil, "OP-1"},
+		{"expired snapshot with a nil func", expired, nil, false, true, nil, "OP-1"},
+		{"conflict with a nil func", conflict, nil, false, true, nil, "OP-1"},
+		{"sent after the plan broke", conflict, nil, false, false, map[int]int{0: 9}, ""},
+		{"sent before the plan broke", conflict, nil, false, false, map[int]int{0: 11}, "OP-1"},
+		{"plan of another life broke", conflict, nil, false, false, map[int]int{1: 9}, "OP-1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tx := history.Op{ID: 0, Request: &history.Request{Body: history.TransactionRequest{Straddle: opt.Some(workload.StraddleWriteDropped)}}, Outcome: history.OK, Invoked: 10, Ended: 20}
+			if tc.reason != "" {
+				tx.Outcome, tx.Reason = history.Fail, tc.reason
+			}
+			change := history.Op{ID: 1, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "ALTER STREAM alt_ev_s DROP COLUMN d0"}}}}, Outcome: history.OK, Invoked: 12, Ended: 13}
+			var canExpire func(history.Op) bool
+			if !tc.nilExpire {
+				canExpire = func(history.Op) bool { return tc.canExpire }
+			}
+			var findings checkcore.Findings
+			CheckEventStraddles(EventStraddleEnv{
+				Ops:               []history.Op{tx, change},
+				Windows:           tc.windows,
+				CanSnapshotExpire: canExpire,
+				PlanBrokenAt:      tc.brokenAt,
+				Findings:          &findings,
+			})
+			var got []string
+			for _, v := range findings.Violations() {
+				got = append(got, v.Invariant)
+			}
+			var want []string
+			if tc.want != "" {
+				want = []string{tc.want}
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("violations = %v, want %v", findings.Violations(), want)
+			}
+		})
 	}
 }

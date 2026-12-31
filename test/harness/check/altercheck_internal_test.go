@@ -730,7 +730,7 @@ func TestEventStraddlesEndAsTheChangesSay(t *testing.T) {
 	} {
 		t.Run(tc.kind+"/"+string(tc.outcome)+tc.reason, func(t *testing.T) {
 			c := &TxChecker{ops: []history.Op{tx(tc.kind, tc.outcome, tc.reason), change}}
-			ddlcheck.CheckEventStraddles(c.ops, &c.findings)
+			ddlcheck.CheckEventStraddles(c.eventStraddleEnv())
 			scene := EventStraddleScenes[tc.kind]
 			switch {
 			case tc.invariant != "":
@@ -751,7 +751,7 @@ func TestEventStraddlesEndAsTheChangesSay(t *testing.T) {
 	table := change
 	table.Request = &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "ALTER TABLE alta DROP COLUMN dk0"}}}}
 	c := &TxChecker{ops: []history.Op{tx(workload.StraddleWriteDropped, history.OK, ""), table}}
-	ddlcheck.CheckEventStraddles(c.ops, &c.findings)
+	ddlcheck.CheckEventStraddles(c.eventStraddleEnv())
 	if len(c.Violations()) > 0 {
 		t.Fatalf("checkEventStraddles reported %v on a Transaction across an ALTER TABLE, want none", c.Violations())
 	}

@@ -157,6 +157,20 @@ func (c *TxChecker) ddlEnv() ddlcheck.Env {
 	}
 }
 
+func (c *TxChecker) eventStraddleEnv() ddlcheck.EventStraddleEnv {
+	// checkPlanned gives the violations of the plan to CheckOnlineChanges.
+	_, brokenAt := checkPlanned(c.ops, c.windows, c.lives, c.events)
+	return ddlcheck.EventStraddleEnv{
+		Ops:     c.ops,
+		Windows: c.windows,
+		CanSnapshotExpire: func(op history.Op) bool {
+			return clockcheck.CanSnapshotExpire(c.lives, c.events, op)
+		},
+		PlanBrokenAt: brokenAt,
+		Findings:     &c.findings,
+	}
+}
+
 func (c *TxChecker) probeEnv() probecheck.Env {
 	return probecheck.Env{
 		History:         c.historyIndex(),

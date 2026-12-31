@@ -424,10 +424,10 @@ func uptimeFileExists(dataDir string) (bool, error) {
 	return false, fmt.Errorf("stat uptime file in %s: %w", dataDir, err)
 }
 
-func (l *serverLives) readLifeEndLSNs(ctx context.Context) (_ opt.Val[workload.LifeEndLSNs], err error) {
+func (l *serverLives) readLifeEndLSNs(ctx context.Context) (_ workload.LifeEndLSNs, err error) {
 	tmpDir, err := os.MkdirTemp(l.dir, "life-end-wal-*")
 	if err != nil {
-		return opt.None[workload.LifeEndLSNs](), fmt.Errorf("create temp directory for life end LSNs: %w", err)
+		return workload.LifeEndLSNs{}, fmt.Errorf("create temp directory for life end LSNs: %w", err)
 	}
 	defer func() {
 		if rerr := os.RemoveAll(tmpDir); rerr != nil {
@@ -438,12 +438,12 @@ func (l *serverLives) readLifeEndLSNs(ctx context.Context) (_ opt.Val[workload.L
 	// if a segment name appears in both directories.
 	for _, from := range []string{filepath.Join(l.dataDir, serverWALDir), filepath.Join(l.dir, removedWALDir)} {
 		if err := copySegments(from, tmpDir); err != nil {
-			return opt.None[workload.LifeEndLSNs](), fmt.Errorf("copy WAL segments from %s for life end LSNs: %w", from, err)
+			return workload.LifeEndLSNs{}, fmt.Errorf("copy WAL segments from %s for life end LSNs: %w", from, err)
 		}
 	}
 	entries, err := os.ReadDir(tmpDir)
 	if err != nil {
-		return opt.None[workload.LifeEndLSNs](), fmt.Errorf("list copied WAL segments for life end LSNs: %w", err)
+		return workload.LifeEndLSNs{}, fmt.Errorf("list copied WAL segments for life end LSNs: %w", err)
 	}
 	hasWAL := false
 	for _, e := range entries {
@@ -453,11 +453,11 @@ func (l *serverLives) readLifeEndLSNs(ctx context.Context) (_ opt.Val[workload.L
 		}
 	}
 	if !hasWAL {
-		return opt.Some(workload.LifeEndLSNs{ByShard: map[ids.ShardID]logentry.LSN{}}), nil
+		return workload.LifeEndLSNs{ByShard: map[ids.ShardID]logentry.LSN{}}, nil
 	}
 	frames, err := scanCopiedCommitLogFrames(ctx, tmpDir)
 	if err != nil {
-		return opt.None[workload.LifeEndLSNs](), fmt.Errorf("scan WAL frames for life end LSNs: %w", err)
+		return workload.LifeEndLSNs{}, fmt.Errorf("scan WAL frames for life end LSNs: %w", err)
 	}
 	endLSN := map[ids.ShardID]logentry.LSN{}
 	for _, fe := range frames {
@@ -466,7 +466,7 @@ func (l *serverLives) readLifeEndLSNs(ctx context.Context) (_ opt.Val[workload.L
 			endLSN[sid] = fe.LSN
 		}
 	}
-	return opt.Some(workload.LifeEndLSNs{ByShard: endLSN}), nil
+	return workload.LifeEndLSNs{ByShard: endLSN}, nil
 }
 
 // startLifeClock records the start of life lifeIdx and returns its monotonic
@@ -819,7 +819,10 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 	var endLSN opt.Val[workload.LifeEndLSNs]
 	var endLSNErr error
 	if life.flip == nil && life.want == "" {
-		endLSN, endLSNErr = l.readLifeEndLSNs(ctx)
+		var end workload.LifeEndLSNs
+		if end, endLSNErr = l.readLifeEndLSNs(ctx); endLSNErr == nil {
+			endLSN = opt.Some(end)
+		}
 	}
 	l.finishLifeClock(i, clk.WallNow().Time(), max(0, clk.MonoNow().Sub(monoStart)), l.rec.eventCountAtomic(), endLSN)
 	if err = errors.Join(loadErr, err, endLSNErr); err != nil {
@@ -872,29 +875,74 @@ func answeredAll(h []history.Event, life int) (bool, error) {
 	return true, nil
 }
 
-// flipServerFrame changes one bit of a frame in frames, as flipFrame does.
-// frames are the frames that a life of a server wrote, and SIGKILL from the
-// harness ended that life. The process writes the line of a write to the
-// trace after the write returns, so the kill can leave one frame in the
-// segment that frames do not have. The WAL did not sync that frame, so a
-// crash can lose it, and no operation has an outcome that needs it.
-// flipServerFrame cuts it first, so that the last frame of frames is the last
-// frame of its segment.
+// flipServerFrame changes one bit of a frame in frames, as flipFrame does,
+// after it cuts the frame that frames do not have.
 func flipServerFrame(dir string, frames []frameWrite, f Flip) (bitChange, error) {
-	if len(frames) > 0 {
-		last := frames[len(frames)-1]
-		path := filepath.Join(dir, last.File)
-		info, err := os.Stat(path)
-		if err != nil {
-			return bitChange{}, err
+	if _, err := cutUntracedServerFrames(dir, frames); err != nil {
+		return bitChange{}, err
+	}
+	return flipFrame(dir, frames, f)
+}
+
+// cutUntracedServerFrames cuts the end of the segment of the last frame of
+// frames that frames do not have, and reports whether it cut. frames are the
+// frames that a life of a server wrote, and SIGKILL from the harness ended
+// that life. The process writes the line of a write to the trace after the
+// write returns, so the kill can leave one frame in the segment that frames
+// do not have. The WAL did not sync that frame, so a crash can lose it, and
+// no operation has an outcome that needs it. After the cut, the last frame of
+// frames is the last frame of its segment.
+func cutUntracedServerFrames(dir string, frames []frameWrite) (bool, error) {
+	if len(frames) == 0 {
+		return false, nil
+	}
+	last := frames[len(frames)-1]
+	path := filepath.Join(dir, last.File)
+	info, err := os.Stat(path)
+	if err != nil {
+		return false, err
+	}
+	end := last.Off + last.Len
+	if info.Size() <= end {
+		return false, nil
+	}
+	if err := os.Truncate(path, end); err != nil {
+		return false, fmt.Errorf("cut the frame of %s that the trace does not have: %w", last.File, err)
+	}
+	return true, nil
+}
+
+// cutUntracedFramesBeforeFlip cuts, before life lifeIdx changes a bit of a
+// frame in frames, the frame that frames do not have. The lives after the cut
+// write other entries at the LSNs of the cut ones, so it lowers the end LSNs
+// of each earlier life to the ones that the WAL still holds. It reads the WAL,
+// so the WAL must not have a changed bit.
+func (l *serverLives) cutUntracedFramesBeforeFlip(ctx context.Context, lifeIdx int, frames []frameWrite) error {
+	cut, err := cutUntracedServerFrames(filepath.Join(l.dataDir, serverWALDir), frames)
+	if err != nil || !cut {
+		return err
+	}
+	kept, err := l.readLifeEndLSNs(ctx)
+	if err != nil {
+		return err
+	}
+	l.clockMu.Lock()
+	defer l.clockMu.Unlock()
+	for _, lc := range l.lifeClocks[:min(lifeIdx, len(l.lifeClocks))] {
+		end, ok := lc.EndLSN.Get()
+		if !ok {
+			continue
 		}
-		if end := last.Off + last.Len; info.Size() > end {
-			if err := os.Truncate(path, end); err != nil {
-				return bitChange{}, fmt.Errorf("cut the frame of %s that the trace does not have: %w", last.File, err)
+		for sid, lsn := range end.ByShard {
+			switch tail, held := kept.ByShard[sid]; {
+			case !held:
+				delete(end.ByShard, sid)
+			case lsn > tail:
+				end.ByShard[sid] = tail
 			}
 		}
 	}
-	return flipFrame(dir, frames, f)
+	return nil
 }
 
 // faultShortBatchLimit is the clock fault of the test-only build that makes

@@ -194,7 +194,10 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 	)
 	for i, life := range run.lives {
 		if life.flip != nil {
-			c, err := flipServerFrame(filepath.Join(l.dataDir, serverWALDir), frames, *life.flip)
+			if err := l.cutUntracedFramesBeforeFlip(ctx, i, frames); err != nil {
+				return 0, fmt.Errorf("cut the frame that the trace does not have before life %d: %w", i, err)
+			}
+			c, err := flipFrame(filepath.Join(l.dataDir, serverWALDir), frames, *life.flip)
 			if err != nil {
 				return 0, fmt.Errorf("change a bit of a committed WAL frame before life %d: %w", i, err)
 			}

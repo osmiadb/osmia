@@ -2,6 +2,7 @@ package harness
 
 import (
 	"encoding/binary"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/check/clockcheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -114,5 +116,124 @@ func TestCheckServerRunGivesTheClockCheckTheSendsOfACommit(t *testing.T) {
 	// send and have no answer, so none of them is proven to precede it.
 	if run(t, 1) {
 		t.Fatal("TX-6 of the clock check with every candidate send in the life of the last send")
+	}
+}
+
+// TestTheCutOfAnUntracedFrameLowersTheEndLSNsOfEarlierLives checks the record
+// of a life whose segment holds frames that its trace does not have. The
+// harness cuts them before a change of a bit, and a later life writes other
+// entries at their LSNs, so the earlier life ends at the last frame that the
+// WAL still holds.
+func TestTheCutOfAnUntracedFrameLowersTheEndLSNsOfEarlierLives(t *testing.T) {
+	dir := t.TempDir()
+	dataDir := filepath.Join(dir, "data")
+	walDir := filepath.Join(dataDir, serverWALDir)
+	if err := os.MkdirAll(walDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cl, err := commitlog.Open(vfs.OS{}, walDir, commitlog.Options{Gate: gate.New(gate.Config{})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Unix(1_700_000_000, 0).UTC()
+	entry := func(lsn logentry.LSN, stamp time.Time) []byte {
+		t.Helper()
+		data, err := logentry.EncodeEntry(logentry.Entry{LSN: lsn, LeaderTime: ids.StampOf(stamp)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	appendTo := func(sid ids.ShardID, data []byte) {
+		t.Helper()
+		sh, err := cl.Shard(sid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		appended, err := sh.Append(t.Context(), data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		accepted, ok := appended.(logentry.Accepted)
+		if !ok {
+			t.Fatalf("Append returned %T", appended)
+		}
+		if err := sh.WaitCommitted(t.Context(), accepted.Ticket); err != nil {
+			t.Fatal(err)
+		}
+	}
+	segment := func() (string, int64) {
+		t.Helper()
+		paths, err := filepath.Glob(filepath.Join(walDir, "*"+walSuffix))
+		if err != nil || len(paths) != 1 {
+			t.Fatalf("the WAL has the segments %v, want one: %v", paths, err)
+		}
+		info, err := os.Stat(paths[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return filepath.Base(paths[0]), info.Size()
+	}
+
+	// The trace has the first frame only. The other two, one of them of a
+	// shard that no traced frame names, are the frames that a kill leaves.
+	const tailShard = ids.ShardID("shard_1")
+	// The registration of a shard starts a new segment, so both shards are
+	// registered before the first frame.
+	for _, sid := range []ids.ShardID{shardmap.GlobalID, tailShard} {
+		if _, err := cl.Shard(sid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, start := segment()
+	appendTo(shardmap.GlobalID, entry(1, at))
+	name, end := segment()
+	appendTo(shardmap.GlobalID, entry(2, at.Add(500*time.Millisecond)))
+	appendTo(tailShard, entry(1, at.Add(500*time.Millisecond)))
+	if err := cl.Close(); err != nil {
+		t.Fatal(err)
+	}
+	frames := []frameWrite{{File: name, Off: start, Len: end - start}}
+
+	l := &serverLives{dir: dir, dataDir: dataDir}
+	read, err := l.readLifeEndLSNs(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if read.ByShard[shardmap.GlobalID] != 2 || read.ByShard[tailShard] != 1 {
+		t.Fatalf("end LSNs of life 0 before the cut are %v", read.ByShard)
+	}
+	l.lifeClocks = []workload.LifeClock{{Life: 0, WallStart: at, WallEnd: at.Add(time.Second), MonoElapsed: time.Second, EndLSN: opt.Some(read)}}
+
+	if err := l.cutUntracedFramesBeforeFlip(t.Context(), 1, frames); err != nil {
+		t.Fatal(err)
+	}
+	cut, ok := l.lifeClocks[0].EndLSN.Get()
+	if !ok {
+		t.Fatal("life 0 has no end LSNs after the cut")
+	}
+	if want := map[ids.ShardID]logentry.LSN{shardmap.GlobalID: 1}; !maps.Equal(cut.ByShard, want) {
+		t.Errorf("end LSNs of life 0 after the cut are %v, want %v", cut.ByShard, want)
+	}
+
+	// Life 1 writes at the LSNs of the cut frames, long after life 0 ended.
+	later := at.Add(time.Hour)
+	lives := append(l.lifeClocks, workload.LifeClock{Life: 1, UptimeFilePresent: true, WallStart: later, WallEnd: later.Add(time.Second), MonoElapsed: time.Second})
+	vs, err := clockcheck.Check(clockcheck.Input{
+		CommitsByShard: map[ids.ShardID][]history.Commit{
+			shardmap.GlobalID: {
+				{LSN: 1, Data: entry(1, at)},
+				{LSN: 2, Data: entry(2, later.Add(500*time.Millisecond))},
+			},
+			tailShard: {{LSN: 1, Data: entry(1, later.Add(500*time.Millisecond))}},
+		},
+		Lives:  lives,
+		Events: []workload.EventTiming{{Life: 0}, {Life: 1}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vs) != 0 {
+		t.Errorf("violations of the clock rules: %v", vs)
 	}
 }

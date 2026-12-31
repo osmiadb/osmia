@@ -175,7 +175,7 @@ func (d *tableDML) insertSelectChunk(
 		return int64(next.Size()), int64(held), nil
 	}
 
-	lastPK, reachedEnd, err := d.scanChunkRows(src, lookupRange, srcTable, need, opt.None[bind.EvalExpr](), env, opts, writeFactor, func(old codec.KVRow, _ int) (int64, int64, int64, error) {
+	lastPK, reachedEnd, err := d.scanChunkRows(src, lookupRange, cs.scan, srcTable, need, opt.None[bind.EvalExpr](), env, opts, writeFactor, func(old codec.KVRow, _ int) (int64, int64, int64, error) {
 		ok, werr := allTermsHold(cs.srcWhere, old.Values(), env)
 		if werr != nil || !ok {
 			return 0, 0, 0, werr

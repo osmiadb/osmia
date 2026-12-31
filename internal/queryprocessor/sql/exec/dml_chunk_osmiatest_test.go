@@ -3,15 +3,22 @@
 package exec
 
 import (
+	"bytes"
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // badBool is a payload byte that no decode of a BOOL accepts. A column that
@@ -107,4 +114,80 @@ func TestDMLChunkDecodesOnlyTheColumnsItNeeds(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestResolveChunkKeySetCrossTenantBleedBypass(t *testing.T) {
+	def := catalog.NewTable(32)
+	if _, err := def.AddColumn("g", types.Of(types.String)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := def.AddColumn("id", types.Of(types.Int64)); err != nil {
+		t.Fatal(err)
+	}
+	def.TenantType = typestest.TenantTypeID
+	def.TenantColumn = 1
+	if err := def.SetPrimaryKey("_pkey", []catalog.ColumnID{2}); err != nil {
+		t.Fatal(err)
+	}
+	tn, err := tenant.Parse(typestest.TenantTypeID, "t1", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ct := codec.Prepare(catalog.TableRef{Def: def, Name: "public.b"})
+	// Mirror updateChunk/deleteChunk clearing t.Tenant under DefectDMLChunkCrossTenantBleed.
+	ct.Tenant = tenant.Key{}
+	kt, err := codec.KeyTenant(def, tn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rowSpace, err := tablekey.TableRowSpan(def.ID, kt.Scope())
+	if err != nil {
+		t.Fatal(err)
+	}
+	groupSpace := tablekey.TableRowGroupSpan(def.ID)
+
+	testport.SetDefect(testport.DefectDMLChunkCrossTenantBleed, true)
+	t.Cleanup(func() { testport.SetDefect(testport.DefectDMLChunkCrossTenantBleed, false) })
+
+	called := 0
+	badKeySet := func(*plan.Scan, *bind.Env) (opt.Val[scanplan.KeySet], error) {
+		called++
+		return opt.Some(scanplan.EmptyKeySet(groupSpace)), nil
+	}
+	ks, err := resolveChunkKeySet(ct, tn, &plan.Scan{}, &bind.Env{}, opt.None[[]byte](), badKeySet)
+	if err != nil {
+		t.Fatalf("resolveChunkKeySet(bleed): %v", err)
+	}
+	if called != 0 {
+		t.Fatalf("primaryKeySet called %d times under bleed defect, want 0", called)
+	}
+	spans := ks.Spans()
+	if len(spans) != 1 || !bytes.Equal(spans[0].Start, rowSpace.Start) || !bytes.Equal(spans[0].End, groupSpace.End) {
+		t.Fatalf("bleed spans = %+v, want [%x, %x)", spans, rowSpace.Start, groupSpace.End)
+	}
+
+	k1, err := codec.BuildRowKey(def, kt, []types.Value{types.Int64Value(1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, pk1, err := tablekey.DecodeTableRowPrefix(k1, def.TenantTypeID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	lastKey, err := codec.TableRowKeyFromPK(def.ID, kt, pk1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ksAfter, err := resolveChunkKeySet(ct, tn, &plan.Scan{}, &bind.Env{}, opt.Some(pk1), badKeySet)
+	if err != nil {
+		t.Fatalf("resolveChunkKeySet(bleed, afterPK): %v", err)
+	}
+	if called != 0 {
+		t.Fatalf("primaryKeySet called %d times under bleed defect with afterPK, want 0", called)
+	}
+	afterSpans := ksAfter.Spans()
+	wantStart := codec.KeyAfter(lastKey)
+	if len(afterSpans) != 1 || !bytes.Equal(afterSpans[0].Start, wantStart) || !bytes.Equal(afterSpans[0].End, groupSpace.End) {
+		t.Fatalf("bleed afterPK spans = %+v, want [%x, %x)", afterSpans, wantStart, groupSpace.End)
+	}
 }

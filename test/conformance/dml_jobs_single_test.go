@@ -297,3 +297,115 @@ func TestSinglePartitionDMLJobLifecycleAndRules(t *testing.T) {
 		},
 	})
 }
+
+// TestSinglePartitionDMLJobPKRangeNarrowing checks the user-visible promises
+// of PK-narrowed background UPDATE, DELETE, and INSERT ... SELECT jobs:
+// rows outside matched PK spans are not evaluated, UNIQUE-only and composite
+// PK prefixes behave identically to single-transaction DML, empty predicates
+// finish with processed_rows = 0, and index changes across PAUSE/RESUME
+// preserve final state.
+func TestSinglePartitionDMLJobPKRangeNarrowing(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("exercises StartJob and ControlJob RPCs directly"),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t,
+				sqlStep("CREATE TABLE pkn_t (id INT64, u INT64, v INT64, note STRING, PRIMARY KEY (id), UNIQUE (u), INDEX (v))"),
+				sqlStep("CREATE TABLE pkn_dst (id INT64, v INT64, PRIMARY KEY (id))"),
+				sqlStep("CREATE TABLE pkn_c (a INT64, b INT64, v INT64, PRIMARY KEY (a, b))"),
+			)
+			cl.batch(t,
+				sqlStep("INSERT INTO pkn_t (id, u, v, note) VALUES (1, 10, 1, 'a'), (2, 20, 0, 'zero'), (3, 30, 5, 'b'), (5, 50, 5, 'c')"),
+				sqlStep("INSERT INTO pkn_c (a, b, v) VALUES (1, 1, 0), (1, 2, 0), (2, 1, 0)"),
+			)
+
+			// WHERE id = 1 AND 1 / v > 0 skips id = 2 (v = 0) across UPDATE, INSERT ... SELECT, and DELETE.
+			out, sjUpd, _ := startJobWithHeaders(t, cl, &osmiav1.StartJobRequest{
+				Sql: "START JOB UPDATE pkn_t SET note = 'ok' WHERE id = 1 AND 1 / v > 0",
+			})
+			if out.code != 0 {
+				t.Fatalf("StartJob UPDATE div0: %+v", out)
+			}
+			if got := waitJobState(t, cl, sjUpd.GetJobId(), "SUCCEEDED"); got != 1 {
+				t.Fatalf("UPDATE div0 processed_rows = %d, want 1", got)
+			}
+			out, sjIns, _ := startJobWithHeaders(t, cl, &osmiav1.StartJobRequest{
+				Sql: "START JOB INSERT INTO pkn_dst (id, v) SELECT id, v FROM pkn_t WHERE id = 1 AND 1 / v > 0",
+			})
+			if out.code != 0 {
+				t.Fatalf("StartJob INSERT SELECT div0: %+v", out)
+			}
+			if got := waitJobState(t, cl, sjIns.GetJobId(), "SUCCEEDED"); got != 1 {
+				t.Fatalf("INSERT SELECT div0 processed_rows = %d, want 1", got)
+			}
+			out, sjDel, _ := startJobWithHeaders(t, cl, &osmiav1.StartJobRequest{
+				Sql: "START JOB DELETE FROM pkn_t WHERE id = 1 AND 1 / v > 0",
+			})
+			if out.code != 0 {
+				t.Fatalf("StartJob DELETE div0: %+v", out)
+			}
+			if got := waitJobState(t, cl, sjDel.GetJobId(), "SUCCEEDED"); got != 1 {
+				t.Fatalf("DELETE div0 processed_rows = %d, want 1", got)
+			}
+
+			// Empty predicate finishes SUCCEEDED with processed_rows = 0.
+			out, sjEmpty, _ := startJobWithHeaders(t, cl, &osmiav1.StartJobRequest{
+				Sql: "START JOB UPDATE pkn_t SET note = 'none' WHERE id IN (NULL)",
+			})
+			if out.code != 0 {
+				t.Fatalf("StartJob empty predicate: %+v", out)
+			}
+			if got := waitJobState(t, cl, sjEmpty.GetJobId(), "SUCCEEDED"); got != 0 {
+				t.Fatalf("empty predicate processed_rows = %d, want 0", got)
+			}
+
+			// UNIQUE-only lookup updates matching row.
+			out, sjUq, _ := startJobWithHeaders(t, cl, &osmiav1.StartJobRequest{
+				Sql: "START JOB UPDATE pkn_t SET note = 'uq' WHERE u = 30",
+			})
+			if out.code != 0 {
+				t.Fatalf("StartJob UNIQUE lookup: %+v", out)
+			}
+			if got := waitJobState(t, cl, sjUq.GetJobId(), "SUCCEEDED"); got != 1 {
+				t.Fatalf("UNIQUE lookup processed_rows = %d, want 1", got)
+			}
+
+			// Composite PK prefix update.
+			out, sjComp, _ := startJobWithHeaders(t, cl, &osmiav1.StartJobRequest{
+				Sql: "START JOB UPDATE pkn_c SET v = 7 WHERE a = 1 AND b >= 2",
+			})
+			if out.code != 0 {
+				t.Fatalf("StartJob composite PK: %+v", out)
+			}
+			if got := waitJobState(t, cl, sjComp.GetJobId(), "SUCCEEDED"); got != 1 {
+				t.Fatalf("composite PK processed_rows = %d, want 1", got)
+			}
+
+			// PAUSE/RESUME across DROP INDEX (Bitmap -> Range flip) preserves final result.
+			if got := cl.control(t, &osmiav1.ControlRequest{Sql: "PAUSE BACKGROUND"}); got.code != 0 {
+				t.Fatalf("PAUSE BACKGROUND: %+v", got)
+			}
+			out, sjFlip, _ := startJobWithHeaders(t, cl, &osmiav1.StartJobRequest{
+				Sql: "START JOB UPDATE pkn_t SET note = 'flip' WHERE id IN (3, 5) AND v = 5",
+			})
+			if out.code != 0 {
+				t.Fatalf("StartJob plan flip: %+v", out)
+			}
+			cl.execDDL(t, sqlStep("ALTER TABLE pkn_t DROP INDEX (v)"))
+			if got := cl.control(t, &osmiav1.ControlRequest{Sql: "RESUME BACKGROUND"}); got.code != 0 {
+				t.Fatalf("RESUME BACKGROUND: %+v", got)
+			}
+			if got := waitJobState(t, cl, sjFlip.GetJobId(), "SUCCEEDED"); got != 2 {
+				t.Fatalf("plan flip processed_rows = %d, want 2", got)
+			}
+			_, rows := queryRowsMapReq(t, cl, &osmiav1.QueryRequest{Sql: "SELECT id, note FROM pkn_t ORDER BY id"})
+			if len(rows) != 3 || rows[0]["note"].GetStringValue() != "zero" || rows[1]["note"].GetStringValue() != "flip" || rows[2]["note"].GetStringValue() != "flip" {
+				t.Fatalf("pkn_t final rows = %+v", rows)
+			}
+		},
+	})
+}

@@ -160,7 +160,7 @@ func PlanDMLJobOp(kind DMLJobOpKind, cfg DMLJobConfig) DMLJobStepSpec {
 			Protocol: history.JobProtocolGRPC,
 			Tenant:   opt.Some(c.Tenant),
 			Tag:      "dml.job.single_tenant_update",
-			SQL:      fmt.Sprintf("START JOB UPDATE %s SET n = n + 1, big = $p1 WHERE n > 0", c.TenantTable),
+			SQL:      fmt.Sprintf("START JOB UPDATE %s SET n = n + 1, big = $p1 WHERE id >= 1 AND id <= 3 AND n > 0", c.TenantTable),
 			Params:   []history.Value{history.BytesValue(bytes.Repeat([]byte("t"), DMLJobLargeColBytes))},
 		}
 	case DMLJobOpCrossTenantUpdate:

@@ -120,6 +120,77 @@ func TestRunFaultsDMLJobCrossTenantBleed(t *testing.T) {
 	})
 }
 
+func (e *jobEnv) queryTenantSingleInt64(ctx context.Context, tn, sqlText string) (int64, error) {
+	stream, err := e.client.db.Query(ctx, &osmiav1.QueryRequest{
+		Tenant: dmlTenantKeyProto(tn),
+		Sql:    sqlText,
+	})
+	if err != nil {
+		return 0, err
+	}
+	var rows []*osmiav1.Row
+	for {
+		part, rerr := stream.Receive()
+		if errors.Is(rerr, io.EOF) {
+			break
+		}
+		if rerr != nil {
+			return 0, errors.Join(rerr, stream.Close())
+		}
+		rows = append(rows, part.GetRows()...)
+	}
+	if err := stream.Close(); err != nil {
+		return 0, err
+	}
+	if len(rows) != 1 || len(rows[0].GetValues()) != 1 {
+		return 0, fmt.Errorf("query %q for tenant %s returned %d rows, want 1", sqlText, tn, len(rows))
+	}
+	return rows[0].GetValues()[0].GetInt64Value(), nil
+}
+
+// 3b. DefectDMLChunkCrossTenantBleed on a PK-filtered job -> jobcheck JB-4 (TN-1).
+func TestRunFaultsDMLJobCrossTenantBleedPKFiltered(t *testing.T) {
+	checkDefect(t, testport.DefectDMLChunkCrossTenantBleed, ofViolation("JB-4", "TN-1"), func(ctx context.Context, root string, s Seed, defects []string) (*Result, int, error) {
+		return runJobScenario(ctx, root, s, defects, func(ctx context.Context, e *jobEnv) error {
+			tn1, tn2 := sameShardOrderedTenants()
+			if err := e.execCatalog(ctx,
+				workload.CreateTenantType,
+				workload.CreateTenantMarkerTable,
+				"CREATE TABLE dml_bleed (g h_tenant, id INT64, n INT64, PRIMARY KEY (id)) TENANT KEY (g)",
+			); err != nil {
+				return err
+			}
+			if err := e.execTenantTxSQL(ctx, tn1, fmt.Sprintf("INSERT INTO dml_bleed (g, id, n) VALUES ('%s', 1, 0)", tn1)); err != nil {
+				return err
+			}
+			if err := e.execTenantTxSQL(ctx, tn2, fmt.Sprintf("INSERT INTO dml_bleed (g, id, n) VALUES ('%s', 1, 0)", tn2)); err != nil {
+				return err
+			}
+			jid, err := e.startDMLJob(ctx, tn1, "START JOB UPDATE dml_bleed SET n = n + 1 WHERE id = 1", nil)
+			if err != nil {
+				return err
+			}
+			if err := e.waitDMLJobState(ctx, tn1, jid, "SUCCEEDED"); err != nil {
+				return err
+			}
+			if len(defects) == 0 {
+				got1, err := e.queryTenantSingleInt64(ctx, tn1, "SELECT n FROM dml_bleed WHERE id = 1")
+				if err != nil {
+					return err
+				}
+				got2, err := e.queryTenantSingleInt64(ctx, tn2, "SELECT n FROM dml_bleed WHERE id = 1")
+				if err != nil {
+					return err
+				}
+				if got1 != 1 || got2 != 0 {
+					return fmt.Errorf("clean PK-filtered job left tn1.n=%d tn2.n=%d, want 1 and 0", got1, got2)
+				}
+			}
+			return nil
+		})
+	})
+}
+
 // 4. DefectDropCascadeSkipPausedDMLKill -> jobcheck JB-3 (post-drop 0x2a).
 func TestRunFaultsDMLJobDropCascadeSkipPausedKill(t *testing.T) {
 	checkDefect(t, testport.DefectDropCascadeSkipPausedDMLKill, ofViolation("JB-3", "active_dml_job (0x2a)"), func(ctx context.Context, root string, s Seed, defects []string) (*Result, int, error) {

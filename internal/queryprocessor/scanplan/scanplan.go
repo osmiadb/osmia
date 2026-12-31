@@ -1,7 +1,7 @@
 // Package scanplan holds the descriptors of a scan that the planner builds
 // and the access layer reads: the hops of a LINK and their columns, the
-// columns of an order by a single-column bitmap index, and the bounds of a
-// range on a key.
+// columns of an order by a single-column bitmap index, the bounds of a
+// range on a key, and canonical sets of KV byte spans within one key space.
 //
 // A descriptor is parameterized over what differs between the two layers.
 // A plan holds the tables of the statement and the reads that EXPLAIN names,
@@ -9,6 +9,25 @@
 // that it reads, the sources that a conflict names, and the values of those
 // expressions. The executor converts the one into the other at the start of
 // a scan, and the planner never depends on the access layer.
+//
+// KeySet maintains these invariants:
+//   - Every non-zero KeySet belongs to one non-empty half-open key space
+//     [Start, End) with Start < End. A zero KeySet has no key space.
+//   - Stored spans are canonical: non-empty, sorted by Start, strictly
+//     disjoint, non-adjacent (each span's End is strictly before the next
+//     span's Start), and contained within the key space.
+//   - KeySetOf rejects any non-empty span outside the key space without
+//     clamping and drops empty spans (Start >= End).
+//   - EmptyKeySet panics on an invalid key space (Start >= End); KeySetOf
+//     returns an error on an invalid key space.
+//   - Union and Intersect fail when either operand is a zero KeySet or when
+//     their key spaces differ.
+//   - KeySet values are immutable: constructors and ResumeAfter clone caller
+//     byte slices that they retain, and Space, Spans, and Each return clones.
+//   - When ResumeAfter trims the first surviving span, it stores that span in
+//     head and shares the clipped immutable tail slice, keeping both time
+//     and allocations independent of the number of surviving spans.
+//   - Each stops at and returns the first non-nil error from fn.
 package scanplan
 
 import "github.com/osmiadb/osmia/internal/queryprocessor/catalog"

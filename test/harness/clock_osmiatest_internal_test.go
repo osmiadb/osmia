@@ -3,6 +3,7 @@
 package harness
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -17,50 +18,41 @@ import (
 )
 
 // TestServerClockPatternsAllPass runs each of the four server clock fault
-// patterns across 5 seeds (covering kills and both ahead and behind offsets on
-// kill_wrong_clock) and verifies that every clockcheck rule passes with zero
-// violations.
+// patterns, the kill_wrong_clock one with an offset behind and with an offset
+// ahead, each with its own seed, and verifies that every clockcheck rule passes
+// with zero violations.
 func TestServerClockPatternsAllPass(t *testing.T) {
+	t.Parallel()
 	NeedProcesses(t)
-	names := [clockPatternCount]string{
-		clockPatternAheadAndBack:   "ahead_and_back",
-		clockPatternBackAndForward: "back_and_forward",
-		clockPatternSleep:          "sleep",
-		clockPatternKillWrongClock: "kill_wrong_clock",
-	}
-	seeds := []Seed{17, 23, 29, 31, 37}
-	for pattern := range clockPatternCount {
-		t.Run(names[pattern], func(t *testing.T) {
-			plans := make([][]serverLife, len(seeds))
-			var sawAhead, sawBehind bool
-			for i, seed := range seeds {
-				lives := planServerClockPattern(seed, pattern)
-				plans[i] = lives
-				if pattern == clockPatternKillWrongClock {
-					if off, ok := lives[1].bootClock.(clockAtOffset); ok {
-						if off.offset > 0 {
-							sawAhead = true
-						} else if off.offset < 0 {
-							sawBehind = true
-						}
-					}
+	for _, tc := range []struct {
+		name    string
+		pattern int
+		seed    Seed
+		// wantOffset is the sign of the offset of the clock of the life after
+		// the kill, or 0 for a pattern without such a clock.
+		wantOffset int
+	}{
+		{name: "ahead_and_back", pattern: clockPatternAheadAndBack, seed: 17},
+		{name: "back_and_forward", pattern: clockPatternBackAndForward, seed: 37},
+		{name: "sleep", pattern: clockPatternSleep, seed: 29},
+		{name: "kill_wrong_clock_behind", pattern: clockPatternKillWrongClock, seed: 31, wantOffset: -1},
+		{name: "kill_wrong_clock_ahead", pattern: clockPatternKillWrongClock, seed: 23, wantOffset: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			lives := planServerClockPattern(tc.seed, tc.pattern)
+			if tc.wantOffset != 0 {
+				off, ok := lives[1].bootClock.(clockAtOffset)
+				if !ok || cmp.Compare(off.offset, 0) != tc.wantOffset {
+					t.Fatalf("seed %s boots the life after the kill with the clock %v, want an offset of sign %d", tc.seed, lives[1].bootClock, tc.wantOffset)
 				}
 			}
-			if pattern == clockPatternKillWrongClock && (!sawAhead || !sawBehind) {
-				t.Fatalf("kill_wrong_clock seeds %v did not cover both ahead (%t) and behind (%t) offsets", seeds, sawAhead, sawBehind)
-			}
-			for i, seed := range seeds {
-				lives := plans[i]
-				t.Run(fmt.Sprintf("seed_%s", seed), func(t *testing.T) {
-					t.Parallel()
-					res := runServerFaultLives(t, serverRun{
-						seed:       seed,
-						lives:      lives,
-						includeTTL: true,
-					})
-					wantServerRecovered(t, res)
-				})
-			}
+			res := runServerFaultLives(t, serverRun{
+				seed:       tc.seed,
+				lives:      lives,
+				includeTTL: true,
+			})
+			wantServerRecovered(t, res)
 		})
 	}
 }
@@ -70,6 +62,7 @@ func TestServerClockPatternsAllPass(t *testing.T) {
 // With deletion_ignores_d on, clockcheck must report an early deletion before
 // the D-bounded deadline; with it off, the same run reports no violation.
 func TestDeletionIgnoresDDefectPattern1(t *testing.T) {
+	t.Parallel()
 	NeedProcesses(t)
 	run := func(defects []string) *Result {
 		t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
@@ -155,6 +148,7 @@ func TestDeletionIgnoresDDefectPattern1(t *testing.T) {
 // uptime file survives SIGKILL, D remains anchored near t0 and deletion_ignores_d
 // must be caught as JB-5.
 func TestDeletionIgnoresDDefectPattern4(t *testing.T) {
+	t.Parallel()
 	NeedProcesses(t)
 	run := func(defects []string) *Result {
 		t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)

@@ -1051,13 +1051,17 @@ func newClockFaultsFor(s Seed, pattern int) *clockFaults {
 }
 
 func (f *clockFaults) Clock(c clock.Clock) clock.Clock {
+	// A reading of the wall time may move the clock under it, so the monotonic
+	// start comes first. The monotonic time of a life then covers each wall
+	// reading of the life.
+	monoStart := c.MonoNow()
 	now := c.WallNow().Time()
 	f.clock = &jumpClock{
 		base:      c,
 		jumps:     append([]workload.ClockJump(nil), f.jumps...),
 		wallStart: now,
 		wallEnd:   now,
-		monoStart: c.MonoNow(),
+		monoStart: monoStart,
 	}
 	return f.clock
 }
@@ -1073,6 +1077,8 @@ func (f *clockFaults) lifeClock(eventCount int) workload.LifeClock {
 	if now.After(end) {
 		end = now
 	}
+	// The monotonic end comes after the last wall reading.
+	monoEnd := f.clock.base.MonoNow()
 	moves := slices.Clone(f.clock.moves)
 	for i := range moves {
 		moves[i].AfterEvents = opt.Some(max(1, eventCount))
@@ -1081,7 +1087,7 @@ func (f *clockFaults) lifeClock(eventCount int) workload.LifeClock {
 		Life:         0,
 		WallStart:    f.clock.wallStart,
 		WallEnd:      end,
-		MonoElapsed:  max(0, f.clock.base.MonoNow().Sub(f.clock.monoStart)),
+		MonoElapsed:  max(0, monoEnd.Sub(f.clock.monoStart)),
 		ClockPattern: true,
 		Moves:        moves,
 	}

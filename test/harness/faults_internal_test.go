@@ -5,9 +5,12 @@ import (
 	"context"
 	"slices"
 	"testing"
+	"time"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/workload"
 )
 
 func TestPlanFaultRunsPartitionsEveryRunOnce(t *testing.T) {
@@ -172,5 +175,50 @@ func TestPlanFaultRunsPreservesPriorFaultSeeds(t *testing.T) {
 				t.Fatalf("part %s: prior fault runs shifted after appending %s (got %d, want %d)", part, FaultBackupDestination, len(gotNoBackupAndJWKS), len(wantNoBackupAndJWKS))
 			}
 		}
+	}
+}
+
+// haltingClock is a clock that each of its first ticks readings of the wall
+// time moves by 1 ms, and that stands after them.
+type haltingClock struct {
+	ticks   int
+	elapsed time.Duration
+}
+
+func (c *haltingClock) WallNow() clock.Wall {
+	t := workload.ClockStart.Add(c.elapsed)
+	if c.ticks > 0 {
+		c.ticks--
+		c.elapsed += time.Millisecond
+	}
+	return clock.WallOf(t)
+}
+
+func (c *haltingClock) MonoNow() clock.Mono { return clock.MonoFromElapsed(c.elapsed) }
+
+// TestClockFaultsLifeSpansItsWallReadings checks that the record of a clock
+// with jumps has no less monotonic time than the wall time between its first
+// and last reading, over a clock that a reading of the wall time moves.
+func TestClockFaultsLifeSpansItsWallReadings(t *testing.T) {
+	faults := newClockFaultsFor(Seed(1), clockPatternAheadAndBack)
+	c := faults.Clock(&haltingClock{ticks: 8})
+	for range 16 {
+		c.WallNow()
+	}
+	lc := faults.lifeClock(1)
+	if span := lc.WallEnd.Sub(lc.WallStart); lc.MonoElapsed < span {
+		t.Fatalf("monotonic time %s is shorter than the wall span %s", lc.MonoElapsed, span)
+	}
+}
+
+// TestClockRunAcceptsTheDatesAtTheEndOfItsLife runs a seed whose last entry
+// has a date at the last reading of the clock.
+func TestClockRunAcceptsTheDatesAtTheEndOfItsLife(t *testing.T) {
+	res, injected, err := clockRun(Context(t), t.TempDir(), Seed(17919174449422006103), 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if injected != 1 || len(res.Violations) != 0 {
+		t.Fatalf("injected = %d, violations = %v, want 1 and none", injected, res.Violations)
 	}
 }

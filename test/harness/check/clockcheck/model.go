@@ -310,7 +310,13 @@ func (m *clockModel) lifeWallBounds(lm lifeModel, monoLo, monoHi time.Duration) 
 	}
 	if lm.monoElapsed > 0 {
 		lo := min(we, addMicrosSat(ws, microsFloor(monoLo)))
-		hi := min(we, addMicrosSat(ws, microsCeil(monoHi)))
+		hi := we
+		// The wall end of a life may be a little after its monotonic time, by
+		// the order of the two readings or by a slew of the clock, so a span
+		// that reaches the end of the life reaches its wall end.
+		if monoHi < lm.monoElapsed {
+			hi = min(we, addMicrosSat(ws, microsCeil(monoHi)))
+		}
 		if hi < lo {
 			hi = lo
 		}

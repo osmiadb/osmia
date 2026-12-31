@@ -286,25 +286,23 @@ func (c *JobCoordinator) ListShardPendingDDL(ctx context.Context, shardID ids.Sh
 	if !ok {
 		return nil, nil
 	}
-	v, err := p.storage.View()
+	candidates, v, err := p.tableProj.PendingDDLTables(ctx, p.storage)
 	if err != nil {
-		return nil, snapshots.StateStopped()
+		return nil, wrapTableProjReadErr(shardID, err)
 	}
-	tables, err := listTablesCtx(ctx, v.Scan, v.Get)
-	if err != nil {
-		return nil, errors.Join(wrapCatalogErr(shardID, err), v.Close())
-	}
+	defer func() { retErr = errors.Join(retErr, v.Close()) }()
 	isGlobal := shardID == shardmap.GlobalID
 	type matchedTarget struct {
 		target PendingDDLTarget
 		ok     bool
 	}
-	for _, named := range tables {
-		tbl := named.Def
-		if tbl.HasTenant() == isGlobal {
+	var smLoaded bool
+	var sm shardmap.Map
+	for _, cand := range candidates {
+		if cand.HasTenant == isGlobal {
 			continue
 		}
-		for _, pending := range tbl.PendingDDL {
+		for _, pending := range cand.Ops {
 			if pending == nil {
 				continue
 			}
@@ -355,28 +353,32 @@ func (c *JobCoordinator) ListShardPendingDDL(ctx context.Context, shardID ids.Sh
 			if !mt.ok {
 				continue
 			}
-			if tbl.HasTenant() {
-				sm, serr := shardMapOf(c.meta)
-				if serr != nil {
-					return nil, errors.Join(serr, v.Close())
+			if cand.HasTenant {
+				if !smLoaded {
+					var serr error
+					sm, serr = shardMapOf(c.meta)
+					if serr != nil {
+						return nil, serr
+					}
+					smLoaded = true
 				}
-				owned := ownedBuckets(c.meta.sharedRefs.IsMultiShard(), sm, shardID, tbl.TenantTypeID())
-				entries, eerr := scanJobProgressOnView(shardID, v.Scan, tbl.TenantTypeID(), hdr.JobID)
+				owned := ownedBuckets(c.meta.sharedRefs.IsMultiShard(), sm, shardID, cand.TenantTypeID)
+				entries, eerr := scanJobProgressOnView(shardID, v.Scan, cand.TenantTypeID, hdr.JobID)
 				if eerr != nil {
-					return nil, errors.Join(eerr, v.Close())
+					return nil, eerr
 				}
 				if _, allDone, _, _ := summarizeShardProgress(owned, entries); allDone {
 					continue
 				}
 			} else {
-				raw, found, gerr := v.Get(keyspace.JobProgressKey(tbl.TenantTypeID(), 0, hdr.JobID))
+				raw, found, gerr := v.Get(keyspace.JobProgressKey(cand.TenantTypeID, 0, hdr.JobID))
 				if gerr != nil {
-					return nil, errors.Join(gerr, v.Close())
+					return nil, gerr
 				}
 				if found {
 					prog, derr := jobfmt.DecodeJobProgress(raw)
 					if derr != nil {
-						return nil, errors.Join(unreadableJobProgress(shardID, tbl.TenantTypeID(), 0, hdr.JobID, derr), v.Close())
+						return nil, unreadableJobProgress(shardID, cand.TenantTypeID, 0, hdr.JobID, derr)
 					}
 					if cur, done := prog.Cursor.(jobfmt.CursorBucketDone); done && cur.ThroughBucket >= keyspace.BucketCount-1 {
 						continue
@@ -384,16 +386,13 @@ func (c *JobCoordinator) ListShardPendingDDL(ctx context.Context, shardID ids.Sh
 				}
 			}
 			out = append(out, PendingDDLTask{
-				TableID:      tbl.ID,
-				TenantTypeID: tbl.TenantTypeID(),
+				TableID:      cand.TableID,
+				TenantTypeID: cand.TenantTypeID,
 				JobID:        hdr.JobID,
 				Target:       mt.target,
 				Expected:     hdr,
 			})
 		}
-	}
-	if cerr := v.Close(); cerr != nil {
-		return nil, cerr
 	}
 	slices.SortFunc(out, func(a, b PendingDDLTask) int {
 		if n := cmp.Compare(a.TableID, b.TableID); n != 0 {

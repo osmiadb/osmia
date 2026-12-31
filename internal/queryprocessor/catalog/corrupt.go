@@ -146,6 +146,29 @@ func (e *CorruptObjectError) Error() string { return e.Msg().String() }
 
 func (e *CorruptObjectError) Unwrap() error { return e.Cause }
 
+// DecodedNameKey holds a decoded 0x09 catalog name key together with its
+// validated schema or object name when it passes name validation.
+type DecodedNameKey struct {
+	NamespaceID ObjectID
+	RawName     string
+	Valid       opt.Val[types.ValidName]
+}
+
+// DecodeValidatedNameKey decodes a 0x09 catalog name key and validates its
+// name as a schema name (for NoNamespace) or object name without exposing raw
+// name bytes in an error.
+func DecodeValidatedNameKey(key []byte) (DecodedNameKey, error) {
+	ns, name, err := DecodeNameKey(key)
+	if err != nil {
+		return DecodedNameKey{}, err
+	}
+	return DecodedNameKey{
+		NamespaceID: ns,
+		RawName:     name,
+		Valid:       parseValidCatalogName(ns, name),
+	}, nil
+}
+
 func parseValidCatalogName(ns ObjectID, name string) opt.Val[types.ValidName] {
 	kind := dberr.ConstMsg("object")
 	if ns == NoNamespace {

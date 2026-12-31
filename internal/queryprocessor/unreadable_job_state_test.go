@@ -115,11 +115,12 @@ func TestDecodeBoundariesWrapUnreadableJobStateError(t *testing.T) {
 		coord := NewJobCoordinator(l)
 		_, err := coord.ListShardPendingDDL(t.Context(), shardmap.GlobalID)
 		ue, ok := errors.AsType[*UnreadableJobStateError](err)
-		if !ok || !strings.Contains(ue.Error(), "badtbl") {
-			t.Fatalf("ListShardPendingDDL(corrupt descriptor) = %T (%v), want *UnreadableJobStateError naming badtbl", err, err)
+		if !ok || !strings.Contains(ue.Error(), formatUint64(uint64(tblID))) || !strings.Contains(ue.Error(), "descriptor") {
+			t.Fatalf("ListShardPendingDDL(corrupt descriptor) = %T (%v), want *UnreadableJobStateError naming descriptor and table %d", err, err, uint64(tblID))
 		}
-		if _, isCorrupt := errors.AsType[*catalog.CorruptObjectError](err); !isCorrupt {
-			t.Fatalf("expected *catalog.CorruptObjectError in chain: %v", err)
+		de, isDBErr := errors.AsType[*dberr.Error](err)
+		if !isDBErr || de.Reason() != reasons.Internal {
+			t.Fatalf("expected *dberr.Error with INTERNAL, got %T (%v)", de, err)
 		}
 	})
 
@@ -127,36 +128,33 @@ func TestDecodeBoundariesWrapUnreadableJobStateError(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		l := newEnv(t, true).start(t, clk)
 		batch(t, l, step("CREATE TABLE a (id INT64, PRIMARY KEY (id))"))
-		v, err := l.storage.View()
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = v.Close() }()
+		coord := NewJobCoordinator(l)
+		origStorage := l.storage
 
 		ctx, cancel := context.WithCancel(t.Context())
-		_, err = listTablesCtx(ctx, v.Scan, func(key []byte) ([]byte, bool, error) {
-			cancel()
-			return nil, false, context.Canceled
-		})
-		if !errors.Is(err, context.Canceled) || isUnreadable(err) {
-			t.Fatalf("listTablesCtx(cancel) = %v, want context.Canceled unwrapped", err)
+		l.storage = &hookListStorage{
+			Storage: origStorage,
+			onScanRow: func() {
+				cancel()
+			},
 		}
-		if _, isCorrupt := errors.AsType[*catalog.CorruptObjectError](err); isCorrupt {
-			t.Fatalf("listTablesCtx(cancel) wrapped context.Canceled as *CorruptObjectError: %v", err)
+		_, err := coord.ListShardPendingDDL(ctx, shardmap.GlobalID)
+		if !errors.Is(err, context.Canceled) || isUnreadable(err) {
+			t.Fatalf("ListShardPendingDDL(cancel) = %v, want context.Canceled unwrapped", err)
 		}
 
 		ioErr := errors.New("disk read boom")
 		closeErr := errors.New("view close boom")
 		joined := errors.Join(ioErr, closeErr)
-		_, err = listTablesCtx(t.Context(), func(lower, upper []byte, fn func(key, value []byte) error) error {
-			return joined
-		}, v.Get)
+		l.storage = &hookListStorage{
+			Storage: origStorage,
+			scanErr: joined,
+		}
+		_, err = coord.ListShardCrossTenantDMLJobs(t.Context(), shardmap.GlobalID)
 		if !errors.Is(err, ioErr) || !errors.Is(err, closeErr) || isUnreadable(err) {
-			t.Fatalf("listTablesCtx(io+close) = %v, want raw joined error unwrapped", err)
+			t.Fatalf("ListShardCrossTenantDMLJobs(io+close) = %v, want raw joined error unwrapped", err)
 		}
-		if _, isCorrupt := errors.AsType[*catalog.CorruptObjectError](err); isCorrupt {
-			t.Fatalf("listTablesCtx(io+close) wrapped I/O error as *CorruptObjectError: %v", err)
-		}
+		l.storage = origStorage
 	})
 }
 

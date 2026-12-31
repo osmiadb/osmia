@@ -1,24 +1,30 @@
 package queryprocessor
 
 import (
-	"bytes"
+	"errors"
 	"fmt"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/testkit/workmeter"
 )
 
 type workCountStorage struct {
 	Storage
-	descGets uint64
+	catGets  uint64
 	scanRows uint64
 }
 
 func (s *workCountStorage) reset() {
-	s.descGets = 0
+	s.catGets = 0
 	s.scanRows = 0
+}
+
+func (s *workCountStorage) work() uint64 {
+	return s.scanRows + s.catGets
 }
 
 func (s *workCountStorage) View() (View, error) {
@@ -41,14 +47,26 @@ func (v workCountView) Scan(lower, upper []byte, fn func(key, value []byte) erro
 	})
 }
 
+func (v workCountView) ScanReverse(lower, upper []byte, fn func(key, value []byte) error) error {
+	return v.View.ScanReverse(lower, upper, func(key, value []byte) error {
+		v.s.scanRows++
+		return fn(key, value)
+	})
+}
+
+func (v workCountView) Cursor() (cursor.RangeCursor, error) {
+	return nil, errors.New("workCountView: Cursor is forbidden in baseline measurements")
+}
+
 func (v workCountView) Get(key []byte) ([]byte, bool, error) {
-	if bytes.HasPrefix(key, keys.Descriptor.Tag()) {
-		v.s.descGets++
+	if k, ok := keys.KindOf(key); ok && k.Catalog() {
+		v.s.catGets++
 	}
 	return v.View.Get(key)
 }
 
 type workBaselineEnv struct {
+	proc  *Processor
 	coord *JobCoordinator
 	count *workCountStorage
 }
@@ -71,6 +89,7 @@ func newWorkBaselineEnv(t *testing.T, tableCount int) *workBaselineEnv {
 	counter := &workCountStorage{Storage: p.storage}
 	p.storage = counter
 	return &workBaselineEnv{
+		proc:  p,
 		coord: NewJobCoordinator(p),
 		count: counter,
 	}
@@ -78,53 +97,175 @@ func newWorkBaselineEnv(t *testing.T, tableCount int) *workBaselineEnv {
 
 func TestWorkBaselineCatalogScans(t *testing.T) {
 	sizes := workmeter.Sizes{Small: 20, Large: 200}
-	envs := map[int]*workBaselineEnv{
-		sizes.Small: newWorkBaselineEnv(t, sizes.Small),
-		sizes.Large: newWorkBaselineEnv(t, sizes.Large),
+
+	type listerCase struct {
+		name string
+		call func(t *testing.T, env *workBaselineEnv, n int)
+	}
+	listers := []listerCase{
+		{
+			name: "ListShardPendingDDL",
+			call: func(t *testing.T, env *workBaselineEnv, n int) {
+				tasks, err := env.coord.ListShardPendingDDL(t.Context(), shardmap.GlobalID)
+				if err != nil {
+					t.Fatalf("ListShardPendingDDL(%d): %v", n, err)
+				}
+				if len(tasks) != 0 {
+					t.Fatalf("ListShardPendingDDL(%d) returned %d tasks, want 0", n, len(tasks))
+				}
+			},
+		},
+		{
+			name: "ListShardCrossTenantDMLJobs",
+			call: func(t *testing.T, env *workBaselineEnv, n int) {
+				tasks, err := env.coord.ListShardCrossTenantDMLJobs(t.Context(), shardmap.GlobalID)
+				if err != nil {
+					t.Fatalf("ListShardCrossTenantDMLJobs(%d): %v", n, err)
+				}
+				if len(tasks) != 0 {
+					t.Fatalf("ListShardCrossTenantDMLJobs(%d) returned %d tasks, want 0", n, len(tasks))
+				}
+			},
+		},
+		{
+			name: "ListShardTTLTables",
+			call: func(t *testing.T, env *workBaselineEnv, n int) {
+				got, err := env.coord.ListShardTTLTables(t.Context(), shardmap.GlobalID)
+				if err != nil {
+					t.Fatalf("ListShardTTLTables(%d): %v", n, err)
+				}
+				if len(got) != n {
+					t.Fatalf("ListShardTTLTables(%d) returned %d tables, want %d", n, len(got), n)
+				}
+			},
+		},
 	}
 
-	t.Run("ListShardPendingDDL", func(t *testing.T) {
-		workmeter.Check(t, "descriptor gets", sizes, workmeter.Proportional{Factor: 12}, func(n int) uint64 {
-			env := envs[n]
-			env.count.reset()
-			tasks, err := env.coord.ListShardPendingDDL(t.Context(), shardmap.GlobalID)
-			if err != nil {
-				t.Fatalf("ListShardPendingDDL(%d): %v", n, err)
-			}
-			if len(tasks) != 0 {
-				t.Fatalf("ListShardPendingDDL(%d) returned %d tasks, want 0", n, len(tasks))
-			}
-			return env.count.descGets
-		})
+	t.Run("cold", func(t *testing.T) {
+		for _, lc := range listers {
+			t.Run(lc.name, func(t *testing.T) {
+				workmeter.Check(t, "catalog work", sizes, workmeter.Proportional{Factor: 12}, func(n int) uint64 {
+					env := newWorkBaselineEnv(t, n)
+					env.count.reset()
+					lc.call(t, env, n)
+					return env.count.work()
+				})
+			})
+		}
 	})
 
-	t.Run("ListShardCrossTenantDMLJobs", func(t *testing.T) {
-		workmeter.Check(t, "descriptor gets", sizes, workmeter.Proportional{Factor: 12}, func(n int) uint64 {
+	t.Run("warm_unchanged_and_data_only_insert", func(t *testing.T) {
+		envs := map[int]*workBaselineEnv{
+			sizes.Small: newWorkBaselineEnv(t, sizes.Small),
+			sizes.Large: newWorkBaselineEnv(t, sizes.Large),
+		}
+		for _, n := range []int{sizes.Small, sizes.Large} {
+			// Warm projection once before measuring steady-state reads.
+			listers[0].call(t, envs[n], n)
+		}
+		for _, lc := range listers {
+			t.Run(lc.name, func(t *testing.T) {
+				workmeter.Check(t, "catalog work", sizes, workmeter.Flat{Slack: 0}, func(n int) uint64 {
+					env := envs[n]
+					env.count.reset()
+					lc.call(t, env, n)
+					if work := env.count.work(); work != 0 {
+						t.Fatalf("%s(%d) warm unchanged work = %d (scanRows=%d catGets=%d), want 0", lc.name, n, work, env.count.scanRows, env.count.catGets)
+					}
+					return env.count.work()
+				})
+			})
+		}
+		for _, n := range []int{sizes.Small, sizes.Large} {
 			env := envs[n]
-			env.count.reset()
-			tasks, err := env.coord.ListShardCrossTenantDMLJobs(t.Context(), shardmap.GlobalID)
+			beforeLSN, err := env.proc.storage.Applied()
 			if err != nil {
-				t.Fatalf("ListShardCrossTenantDMLJobs(%d): %v", n, err)
+				t.Fatalf("Applied before insert (%d): %v", n, err)
 			}
-			if len(tasks) != 0 {
-				t.Fatalf("ListShardCrossTenantDMLJobs(%d) returned %d tasks, want 0", n, len(tasks))
+			if _, err := env.proc.ExecuteTx(t.Context(), tenant.Key{}, []Step{step("INSERT INTO ttl_base_0 (id, exp) VALUES (1, '2030-01-01T00:00:00Z')")}, nil, nil); err != nil {
+				t.Fatalf("INSERT (%d): %v", n, err)
 			}
-			return env.count.descGets
-		})
+			afterLSN, err := env.proc.storage.Applied()
+			if err != nil {
+				t.Fatalf("Applied after insert (%d): %v", n, err)
+			}
+			if afterLSN <= beforeLSN {
+				t.Fatalf("applied LSN did not advance after INSERT (%d): before=%d after=%d", n, beforeLSN, afterLSN)
+			}
+		}
+		for _, lc := range listers {
+			t.Run(lc.name+"_after_data_insert", func(t *testing.T) {
+				workmeter.Check(t, "catalog work", sizes, workmeter.Flat{Slack: 0}, func(n int) uint64 {
+					env := envs[n]
+					env.count.reset()
+					lc.call(t, env, n)
+					if work := env.count.work(); work != 0 {
+						t.Fatalf("%s(%d) after data-only INSERT work = %d (scanRows=%d catGets=%d), want 0", lc.name, n, work, env.count.scanRows, env.count.catGets)
+					}
+					return env.count.work()
+				})
+			})
+		}
 	})
 
-	t.Run("ListShardTTLTablesScanRows", func(t *testing.T) {
-		workmeter.Check(t, "scan rows", sizes, workmeter.Proportional{Factor: 82}, func(n int) uint64 {
-			env := envs[n]
-			env.count.reset()
-			got, err := env.coord.ListShardTTLTables(t.Context(), shardmap.GlobalID)
-			if err != nil {
-				t.Fatalf("ListShardTTLTables(%d): %v", n, err)
-			}
-			if len(got) != n {
-				t.Fatalf("ListShardTTLTables(%d) returned %d tables, want %d", n, len(got), n)
-			}
-			return env.count.scanRows
-		})
+	t.Run("warm_single_table_ddl_delta", func(t *testing.T) {
+		ddlOps := []struct {
+			name     string
+			sql      string
+			ttlDelta int
+		}{
+			{
+				name:     "CREATE_TABLE",
+				sql:      "CREATE TABLE ttl_extra (id INT64, exp TIMESTAMP, PRIMARY KEY (id)) SET ttl = exp",
+				ttlDelta: 1,
+			},
+			{
+				name:     "ALTER_TABLE",
+				sql:      "ALTER TABLE ttl_extra ADD COLUMN note STRING DEFAULT ''",
+				ttlDelta: 1,
+			},
+			{
+				name:     "RENAME_TABLE",
+				sql:      "ALTER TABLE ttl_extra RENAME TO ttl_extra_renamed",
+				ttlDelta: 1,
+			},
+			{
+				name:     "DROP_TABLE",
+				sql:      "DROP TABLE ttl_extra_renamed",
+				ttlDelta: 0,
+			},
+		}
+		for _, lc := range listers {
+			t.Run(lc.name, func(t *testing.T) {
+				envs := map[int]*workBaselineEnv{
+					sizes.Small: newWorkBaselineEnv(t, sizes.Small),
+					sizes.Large: newWorkBaselineEnv(t, sizes.Large),
+				}
+				for _, n := range []int{sizes.Small, sizes.Large} {
+					lc.call(t, envs[n], n)
+				}
+				for _, op := range ddlOps {
+					t.Run(op.name, func(t *testing.T) {
+						workmeter.Check(t, "catalog work", sizes, workmeter.Flat{Slack: 3}, func(n int) uint64 {
+							env := envs[n]
+							if _, _, err := env.proc.ExecuteCatalogTx(t.Context(), []Step{step(op.sql)}, nil, nil); err != nil {
+								t.Fatalf("%s (%d): %v", op.name, n, err)
+							}
+							env.count.reset()
+							wantCount := n + op.ttlDelta
+							lc.call(t, env, wantCount)
+							if env.count.scanRows != 0 {
+								t.Fatalf("%s/%s(%d): scanRows=%d, want 0", lc.name, op.name, n, env.count.scanRows)
+							}
+							work := env.count.work()
+							if work < 1 || work > 3 {
+								t.Fatalf("%s/%s(%d): work=%d (catGets=%d), want 1..3", lc.name, op.name, n, work, env.count.catGets)
+							}
+							return work
+						})
+					})
+				}
+			})
+		}
 	})
 }

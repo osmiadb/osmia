@@ -14,7 +14,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
-	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -22,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/tableproj"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -163,15 +163,6 @@ func (TTLChunkSharedDataSize) ttlChunkOutcome() {}
 func (TTLChunkTooLarge) ttlChunkOutcome()       {}
 func (TTLChunkBufferFull) ttlChunkOutcome()     {}
 
-func tableHasTTL(t *catalog.Table) bool {
-	if t.RowTTL.IsSome() {
-		return true
-	}
-	return slices.ContainsFunc(t.Columns, func(c catalog.Column) bool {
-		return c.Stage == catalog.StagePublic && c.TTL.IsSome()
-	})
-}
-
 func tableTTLHasSharedRef(cat catalog.Reader, t *catalog.Table) (bool, error) {
 	checkRefs := func(refs []catalog.LinkedTableColumnRef) (bool, error) {
 		for _, ref := range refs {
@@ -210,14 +201,14 @@ func quoteSQLIdent(s string) string {
 	return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
 }
 
-func shardOwnsTable(p *Processor, shardID ids.ShardID, t *catalog.Table) bool {
+func shardOwnsTable(p *Processor, shardID ids.ShardID, hasTenant bool) bool {
 	if shardID == shardmap.MetaID {
 		return false
 	}
 	if !p.sharedRefs.IsMultiShard() {
 		return true
 	}
-	if t.HasTenant() {
+	if hasTenant {
 		return shardID != shardmap.GlobalID
 	}
 	return shardID == shardmap.GlobalID
@@ -226,62 +217,31 @@ func shardOwnsTable(p *Processor, shardID ids.ShardID, t *catalog.Table) bool {
 // ListShardTTLTables returns every live table owned by shardID that declares a
 // row TTL or at least one public column TTL. It reads locally applied state
 // without opening a foreground snapshot.
-func (c *JobCoordinator) ListShardTTLTables(_ context.Context, shardID ids.ShardID) ([]TTLTableTarget, error) {
+func (c *JobCoordinator) ListShardTTLTables(ctx context.Context, shardID ids.ShardID) ([]TTLTableTarget, error) {
 	p, ok := c.processorFor(shardID)
 	if !ok {
 		return nil, nil
 	}
-	v, err := p.storage.View()
+	cands, err := p.tableProj.ListTTLTables(ctx, p.storage, func(hasTenant bool) bool {
+		return shardOwnsTable(p, shardID, hasTenant)
+	})
 	if err != nil {
-		return nil, snapshots.StateStopped()
+		return nil, err
 	}
-	var out []TTLTableTarget
-	catScan := catalog.Scan(v.Scan)
-	scanErr := v.Scan(keys.Descriptor.Tag(), keys.Descriptor.End(), func(key, value []byte) error {
-		id, derr := keyspace.DecodeDescriptorKey(key)
-		if derr != nil {
-			return derr
+	out := make([]TTLTableTarget, len(cands))
+	for i, cand := range cands {
+		out[i] = TTLTableTarget{
+			TableID:      cand.TableID,
+			SchemaName:   cand.SchemaName,
+			TableName:    cand.TableName,
+			SchemaIdent:  cand.SchemaIdent,
+			TableIdent:   cand.TableIdent,
+			HasTenant:    cand.HasTenant,
+			TenantTypeID: cand.TenantTypeID,
+			HasRowTTL:    cand.HasRowTTL,
+			IsShared:     cand.IsShared,
 		}
-		d, derr := catalog.DecodeDescriptor(id, value)
-		if derr != nil {
-			return derr
-		}
-		tbl, isTbl := d.(*catalog.Table)
-		if !isTbl || !tableHasTTL(tbl) || !shardOwnsTable(p, shardID, tbl) {
-			return nil
-		}
-		sn, on, found, nerr := catScan.ObjectValidNamesByID(catalog.KindTable, id)
-		if nerr != nil {
-			return nerr
-		}
-		if !found {
-			return nil
-		}
-		schemaName, tableName := sn.String(), on.String()
-		schemaIdent := dberr.IdentOf(sn)
-		tableIdent := dberr.IdentOf(on)
-		out = append(out, TTLTableTarget{
-			TableID:      id,
-			SchemaName:   schemaName,
-			TableName:    tableName,
-			SchemaIdent:  schemaIdent,
-			TableIdent:   tableIdent,
-			HasTenant:    tbl.HasTenant(),
-			TenantTypeID: tbl.TenantTypeID(),
-			HasRowTTL:    tbl.RowTTL.IsSome(),
-			IsShared:     tbl.Shared,
-		})
-		return nil
-	})
-	if cerr := v.Close(); cerr != nil {
-		return nil, errors.Join(scanErr, cerr)
 	}
-	if scanErr != nil {
-		return nil, scanErr
-	}
-	slices.SortFunc(out, func(a, b TTLTableTarget) int {
-		return cmp.Compare(a.TableID, b.TableID)
-	})
 	return out, nil
 }
 
@@ -364,7 +324,7 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 			return false, derr
 		}
 		tbl, isTbl := d.(*catalog.Table)
-		if !isTbl || !tableHasTTL(tbl) {
+		if !isTbl || !tableproj.TableHasTTL(tbl) {
 			return false, nil
 		}
 		return tableTTLHasSharedRef(cat, tbl)
@@ -408,7 +368,7 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 		return nil, err
 	}
 	tbl, isTbl := desc.(*catalog.Table)
-	if !isTbl || !tableHasTTL(tbl) {
+	if !isTbl || !tableproj.TableHasTTL(tbl) {
 		return TTLChunkTableGone{}, nil
 	}
 	fullName, foundName, err := catalog.Scan(s.Scan).ObjectFullNameByID(catalog.KindTable, req.TableID)
@@ -786,7 +746,7 @@ func (c *JobCoordinator) peekTTLFutureAfterCommit(ctx context.Context, p *Proces
 			return false, derr
 		}
 		tbl, isTbl := d.(*catalog.Table)
-		if !isTbl || !tableHasTTL(tbl) {
+		if !isTbl || !tableproj.TableHasTTL(tbl) {
 			return false, nil
 		}
 		return tableTTLHasSharedRef(cat, tbl)
@@ -801,7 +761,7 @@ func (c *JobCoordinator) peekTTLFutureAfterCommit(ctx context.Context, p *Proces
 		return opt.None[time.Time](), err
 	}
 	tbl, isTbl := d.(*catalog.Table)
-	if !isTbl || !tableHasTTL(tbl) {
+	if !isTbl || !tableproj.TableHasTTL(tbl) {
 		return opt.None[time.Time](), nil
 	}
 	fullName, foundName, err := catalog.Scan(s.Scan).ObjectFullNameByID(catalog.KindTable, tableID)

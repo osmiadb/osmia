@@ -665,6 +665,9 @@ var _ queryprocessor.View = (*view)(nil)
 
 func (v *view) LSN() logentry.LSN            { return v.lsn }
 func (v *view) CatalogVersion() logentry.LSN { return v.catalog }
+func (v *view) CatalogChangesSince(logentry.LSN) ([][]byte, bool) {
+	return nil, false
+}
 func (v *view) Columnar() (colpart.State, bool) {
 	return nil, false
 }

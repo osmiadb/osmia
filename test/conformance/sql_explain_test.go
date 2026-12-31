@@ -23,11 +23,21 @@ var explainColumns = func() []*osmiav1.Column {
 }()
 
 // explainRow returns the row of EXPLAIN with the values vs of the columns
-// from object_type to path, and the values of a read that no OPTIONAL term
-// makes, that gives the order of no branch of ORDER BY SWITCH, and that gives
-// no page.
+// from object_type to path, read_scope RANGE when range_columns is non-empty
+// and FULL otherwise, optional false, sort_branch null, and key_ordered null.
 func explainRow(vs ...*osmiav1.Value) *osmiav1.Row {
-	return values(append(vs, boolValue(false), nullValue(), nullValue())...)
+	scope := "FULL"
+	if len(vs) > 5 && len(vs[5].GetArrayValue().GetValues()) > 0 {
+		scope = "RANGE"
+	}
+	return values(append(vs, boolValue(false), stringValue(scope), nullValue(), nullValue())...)
+}
+
+// withScope returns the row r of EXPLAIN with read_scope set to scope.
+func withScope(r *osmiav1.Row, scope string) *osmiav1.Row {
+	vs := slices.Clone(r.GetValues())
+	vs[8] = stringValue(scope)
+	return values(vs...)
 }
 
 // paged returns the row r of EXPLAIN of a read of the top level of a SELECT
@@ -704,7 +714,7 @@ func TestExplainShowsWhetherAPageReadsInTheOrderOfAKey(t *testing.T) {
 				{"SELECT id FROM pets ORDER BY name", []*osmiav1.Row{paged(readOf("pets"), false)}},
 				{"SELECT p.id, p.owner_link.name AS o FROM pets AS p ORDER BY p.id", []*osmiav1.Row{paged(readAs("p", "pets"), true), readAs("p.owner_link", "owners", "id")}},
 				{"SELECT id FROM tags WHERE v > 1 ORDER BY id", []*osmiav1.Row{paged(readOf("tags"), true), keyRead("tags", "INDEX", "v", "v")}},
-				{"SELECT id FROM tags WHERE v > 1 ORDER BY w", []*osmiav1.Row{keyRead("tags", "INDEX", "v", "v"), paged(keyRead("tags", "INDEX", "w"), true)}},
+				{"SELECT id FROM tags WHERE v > 1 ORDER BY w", []*osmiav1.Row{keyRead("tags", "INDEX", "v", "v"), paged(withScope(keyRead("tags", "INDEX", "w"), "ADAPTIVE"), true)}},
 				{"SELECT p.id FROM projects AS p WHERE p.name = 'test' ORDER BY p.owner_link.name", []*osmiav1.Row{keyReadAs("p", "projects", "INDEX", "name", "name"), paged(keyReadAs("p", "projects", "INDEX", "owner", "owner"), true), readAs("p.owner_link", "people", "id"), keyReadAs("p.owner_link", "people", "INDEX", "name")}},
 			} {
 				out, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: "EXPLAIN " + tc.sql, PageSize: 1})
@@ -809,7 +819,7 @@ func TestExplainShowsTheReadOfEachBranchOfOrderBySwitch(t *testing.T) {
 			const sql = "SELECT id FROM boards WHERE v > $min ORDER BY SWITCH $s DEFAULT 'by_w' WHEN 'by_w' THEN w WHEN 'by_id' THEN id DESC WHEN 'by_sum' THEN v + w END"
 			want := []*osmiav1.Row{
 				keyRead("boards", "INDEX", "v", "v"),
-				paged(branch(keyRead("boards", "INDEX", "w"), "by_w"), true),
+				paged(branch(withScope(keyRead("boards", "INDEX", "w"), "ADAPTIVE"), "by_w"), true),
 				paged(branch(readOf("boards"), "by_id"), true),
 				paged(branch(keyRead("boards", "INDEX", "v", "v"), "by_sum"), false),
 			}
@@ -923,7 +933,7 @@ func TestExplainShowsTheOrderOfAnUpdateAndADelete(t *testing.T) {
 				{"DELETE FROM tags ORDER BY id DESC LIMIT 1", "SELECT * FROM tags ORDER BY id DESC LIMIT 1", []*osmiav1.Row{readOf("tags")}},
 				{"DELETE FROM tags ORDER BY w LIMIT 2", "SELECT * FROM tags ORDER BY w LIMIT 2", []*osmiav1.Row{keyRead("tags", "INDEX", "w")}},
 				{"UPDATE tags AS t SET name = 'x' WHERE t.v > 1 ORDER BY t.w DESC LIMIT 1", "SELECT * FROM tags AS t WHERE t.v > 1 ORDER BY t.w DESC LIMIT 1",
-					[]*osmiav1.Row{keyReadAs("t", "tags", "INDEX", "v", "v"), keyReadAs("t", "tags", "INDEX", "w")}},
+					[]*osmiav1.Row{keyReadAs("t", "tags", "INDEX", "v", "v"), withScope(keyReadAs("t", "tags", "INDEX", "w"), "ADAPTIVE")}},
 				{"UPDATE tags SET name = 'x' WHERE id > 1 ORDER BY name LIMIT 1", "SELECT * FROM tags WHERE id > 1 ORDER BY name LIMIT 1", []*osmiav1.Row{readOf("tags", "id")}},
 			} {
 				cl.checkBoth(t, "EXPLAIN "+tc.read, nil, explainColumns, tc.want, true)

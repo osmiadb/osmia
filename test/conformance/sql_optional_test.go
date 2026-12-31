@@ -247,12 +247,14 @@ func TestExplainShowsTheReadsOfOptionalTerms(t *testing.T) {
 				}},
 				{"EXPLAIN SELECT n.id FROM notes AS n WHERE OPTIONAL (n.owner.name = $n)", nil, []*osmiav1.Row{
 					readAs("n", "notes"),
+					optionalRead(withScope(keyReadAs("n", "notes", "INDEX", "owner_id"), "ADAPTIVE")),
 					optionalRead(keyReadAs("n", "notes", "INDEX", "owner_id", "owner_id")),
 					optionalRead(readAs("n.owner", "owners", "id")),
 					optionalRead(keyReadAs("n.owner", "owners", "INDEX", "name", "name")),
 				}},
 				{"EXPLAIN SELECT n.owner.name FROM notes AS n WHERE OPTIONAL (n.owner.name = $n)", nil, []*osmiav1.Row{
 					readAs("n", "notes"),
+					optionalRead(withScope(keyReadAs("n", "notes", "INDEX", "owner_id"), "ADAPTIVE")),
 					optionalRead(keyReadAs("n", "notes", "INDEX", "owner_id", "owner_id")),
 					readAs("n.owner", "owners", "id"),
 					optionalRead(keyReadAs("n.owner", "owners", "INDEX", "name", "name")),
@@ -299,6 +301,7 @@ func TestExplainShowsTheReadsOfOptionalTerms(t *testing.T) {
 				}},
 				{"EXPLAIN SELECT i.n FROM items AS i WHERE OPTIONAL (i.owner.name = $n)", nil, []*osmiav1.Row{
 					readAs("i", "items"),
+					optionalRead(readAs("i", "items", "owner_id")),
 					optionalRead(readAs("i.owner", "owners", "id")),
 					optionalRead(keyReadAs("i.owner", "owners", "INDEX", "name", "name")),
 				}},

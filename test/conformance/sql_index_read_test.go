@@ -100,7 +100,7 @@ func TestEachReadOfATableChoosesItsKeyByTheRule(t *testing.T) {
 				{sql: "EXPLAIN SELECT * FROM docs WHERE tags = ARRAY['x'] OR has(tags, 'x')", want: rows(readOf("docs"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE tags = ARRAY['x']", want: rows(readOf("docs"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE s != 'a' AND NOT has(tags, 'x')", want: rows(keyRead("docs", "INDEX", "tags", "tags"))},
-				{sql: "EXPLAIN SELECT * FROM docs WHERE s = 'a' ORDER BY n", want: rows(keyRead("docs", "INDEX", "n"), keyRead("docs", "INDEX", "s", "s"))},
+				{sql: "EXPLAIN SELECT * FROM docs WHERE s = 'a' ORDER BY n", want: rows(withScope(keyRead("docs", "INDEX", "n"), "ADAPTIVE"), keyRead("docs", "INDEX", "s", "s"))},
 				{
 					sql:  "EXPLAIN SELECT p.id, ARRAY(SELECT d.id FROM docs AS d WHERE d.s = p.s) AS ds FROM plain AS p WHERE p.id = 1",
 					want: rows(keyReadAs("d", "docs", "INDEX", "s", "s"), readAs("p", "plain", "id")),
@@ -379,7 +379,7 @@ func TestBitmapPriorityPlanningAndPagination(t *testing.T) {
 				// Priority 2 + 0x01 ORDER BY on separate indexed column (range_columns = []).
 				{
 					sql:  "EXPLAIN SELECT k1, k2 FROM items WHERE s = 'a' AND parent = 1 ORDER BY ord DESC",
-					want: rows(keyRead("items", "INDEX", "ord"), keyRead("items", "INDEX", "parent", "parent"), keyRead("items", "INDEX", "s", "s")),
+					want: rows(withScope(keyRead("items", "INDEX", "ord"), "ADAPTIVE"), keyRead("items", "INDEX", "parent", "parent"), keyRead("items", "INDEX", "s", "s")),
 				},
 				// Priority 3a: PK prefix (when no bitmap index narrows WHERE).
 				{
@@ -558,7 +558,7 @@ func TestBitmapIndexesOnTenantedAndSharedTables(t *testing.T) {
 			const tenSQL = "SELECT id FROM tc WHERE s = 'a' AND parent = 1 AND has(tags, 'x') ORDER BY ord ASC"
 			// With request tenant set: EXPLAIN uses bitmap indexes (ord, parent, s, tags) in byte order.
 			cl.checkIn(t, t1, "EXPLAIN "+tenSQL, explainColumns, []*osmiav1.Row{
-				keyRead("tc", "INDEX", "ord"),
+				withScope(keyRead("tc", "INDEX", "ord"), "ADAPTIVE"),
 				keyRead("tc", "INDEX", "parent", "parent"),
 				keyRead("tc", "INDEX", "s", "s"),
 				keyRead("tc", "INDEX", "tags", "tags"),
@@ -573,7 +573,7 @@ func TestBitmapIndexesOnTenantedAndSharedTables(t *testing.T) {
 			// Shared table without tenant uses bitmap indexes normally.
 			const shSQL = "SELECT id FROM sc WHERE s = 'a' AND parent = 1 AND has(tags, 'x') ORDER BY ord ASC"
 			cl.checkBoth(t, "EXPLAIN "+shSQL, nil, explainColumns, []*osmiav1.Row{
-				keyRead("sc", "INDEX", "ord"),
+				withScope(keyRead("sc", "INDEX", "ord"), "ADAPTIVE"),
 				keyRead("sc", "INDEX", "parent", "parent"),
 				keyRead("sc", "INDEX", "s", "s"),
 				keyRead("sc", "INDEX", "tags", "tags"),

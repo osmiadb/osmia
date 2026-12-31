@@ -61,7 +61,7 @@ func TestAUniqueConstraintNarrowsAReadByIndexes(t *testing.T) {
 				{"SELECT id FROM users WHERE NOT (email = 'a@x') AND status = 'ACTIVE'", []*osmiav1.Row{email, status}},
 				{"SELECT id FROM users WHERE org = 1 AND code >= 2 AND status = 'ACTIVE'", []*osmiav1.Row{keyRead("users", "UNIQUE", "users_org_code", "org", "code"), status}},
 				{"SELECT id FROM users WHERE (email = 'a@x' OR id = 6) AND status = 'VIP'", []*osmiav1.Row{keyRead("users", "PRIMARY_KEY", "", "id"), email, status}},
-				{"SELECT id FROM users WHERE email > 'b' ORDER BY created_at", []*osmiav1.Row{email, keyRead("users", "INDEX", "created_at")}},
+				{"SELECT id FROM users WHERE email > 'b' ORDER BY created_at", []*osmiav1.Row{email, withScope(keyRead("users", "INDEX", "created_at"), "ADAPTIVE")}},
 				{"SELECT id FROM users WHERE email >= 'b' AND email <= 'f' AND status = 'ACTIVE'", []*osmiav1.Row{email, status}},
 				// The primary key, a UNIQUE prefix, and an index narrow one read.
 				{"SELECT id FROM users WHERE id IN (1, 2) AND org = 1 AND code > 1 AND status = 'ACTIVE'", []*osmiav1.Row{keyRead("users", "PRIMARY_KEY", "", "id"), keyRead("users", "UNIQUE", "users_org_code", "org", "code"), status}},

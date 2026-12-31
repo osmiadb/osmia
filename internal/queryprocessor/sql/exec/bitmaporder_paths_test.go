@@ -383,9 +383,9 @@ func TestOrderPathsReadAlikeWithOrWithoutTheFiles(t *testing.T) {
 			if fmt.Sprint(files) != fmt.Sprint(kvOnly) {
 				t.Errorf("EXPLAIN %s shows %v with the files, and %v without", q.sql, files, kvOnly)
 			}
-			if top := topExplainRow(files); q.keyType != "" && (top == nil || top[3].AsString() != q.keyType || !top[9].AsBool() != !q.ordered) {
+			if top := topExplainRow(files); q.keyType != "" && (top == nil || top[3].AsString() != q.keyType || !top[10].AsBool() != !q.ordered) {
 				t.Errorf("EXPLAIN %s shows the top read %v, want key_type %s and key_ordered %v", q.sql, top, q.keyType, q.ordered)
-			} else if q.keyType == "" && top != nil && top[9].AsBool() {
+			} else if q.keyType == "" && top != nil && top[10].AsBool() {
 				t.Errorf("EXPLAIN %s shows the top read %v in the order of its key, want a heap page", q.sql, top)
 			}
 		}
@@ -414,7 +414,7 @@ func explainPath(t *testing.T, tbl *catalog.Table, kv *pageTestTxn, proj *access
 // row whose key_ordered is not NULL.
 func topExplainRow(rows [][]types.Value) []types.Value {
 	for _, r := range rows {
-		if !r[9].IsNull() {
+		if !r[10].IsNull() {
 			return r
 		}
 	}

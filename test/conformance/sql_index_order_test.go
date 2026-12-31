@@ -85,15 +85,15 @@ func TestAnOrderOfSeveralIndexedColumnsReadsInTheOrderOfTheIndexes(t *testing.T)
 				}
 				checkRowSet(t, "EXPLAIN "+sql+" with page_size = 1", res.GetColumns(), res.GetRows(), explainColumns, want, true)
 			}
-			explain(multi, nil, paged(keyRead("work", "INDEX", "due"), true), keyRead("work", "INDEX", "priority"))
+			explain(multi, nil, paged(keyRead("work", "INDEX", "due"), true), withScope(keyRead("work", "INDEX", "priority"), "CANDIDATES"))
 			const sw = "SELECT id FROM work WHERE status = $s AND priority >= 0 ORDER BY SWITCH $o DEFAULT 'newest' " +
 				"WHEN 'due_soon' THEN due ASC NULLS LAST, priority DESC WHEN 'newest' THEN created DESC END"
 			explain(sw, map[string]*osmiav1.Value{"s": stringValue("open"), "o": stringValue("due_soon")},
 				keyRead("work", "INDEX", "priority", "priority"),
 				keyRead("work", "INDEX", "status", "status"),
-				paged(branch(keyRead("work", "INDEX", "due"), "due_soon"), true),
+				paged(branch(withScope(keyRead("work", "INDEX", "due"), "ADAPTIVE"), "due_soon"), true),
 				paged(branch(keyRead("work", "INDEX", "priority", "priority"), "due_soon"), true),
-				paged(branch(keyRead("work", "INDEX", "created"), "newest"), true),
+				paged(branch(withScope(keyRead("work", "INDEX", "created"), "ADAPTIVE"), "newest"), true),
 			)
 
 			for _, tc := range []struct {

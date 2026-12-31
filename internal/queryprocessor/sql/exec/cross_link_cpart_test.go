@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/accesstest"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
@@ -210,8 +211,7 @@ func TestCrossLinkPageUsesColumnarPKs(t *testing.T) {
 }
 
 // TestSplitOrderWhereDisjointNullOrder verifies that combining IS NULL and
-// non-NULL bounds on the same index column returns empty=true via
-// NullOrderMode.Narrow in both splitOrderWhere and splitCrossLinkOrderWhere.
+// non-NULL equality on the same index collapses to Some(empty) via TakeKeys.
 func TestSplitOrderWhereDisjointNullOrder(t *testing.T) {
 	i64 := types.Of(types.Int64)
 	ni64, err := types.NullableOf(i64)
@@ -243,39 +243,22 @@ func TestSplitOrderWhereDisjointNullOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := plan.Build(bound.Statement)
-	r, env := newRun(Transactional(tx), tx, acct, p, nil, &pageTestLeader{})
+	r, _ := newRun(Transactional(tx), tx, acct, p, nil, &pageTestLeader{})
 	defer func() { _ = r.cursors.close() }()
 	scope := &lazyScope{acct: acct}
 	defer scope.release()
 
-	val10 := bound.Statement.(*bind.Select).Items[0].AsEval()
-	disjoint := &plan.AndPred{Children: []plan.BitmapPredicate{
-		&plan.IsNullPred{IndexID: grpIdx},
-		&plan.EqPred{IndexID: grpIdx, Value: val10},
+	disjoint := access.AndPred{Children: []access.BitmapPredicate{
+		access.IsNullPred{IndexID: grpIdx},
+		access.EqPred{IndexID: grpIdx, Value: types.Int64Value(10)},
 	}}
-	_, _, nullOrder, _, _, empty, err := r.scanner.splitOrderWhere(disjoint, grpIdx, nil, env, scope.get, nil)
+	ks, rest, err := access.TakeKeys(r.tables.table(catalog.TableRef{Def: tbl}), acct, catalog.IndexKey(grpIdx), disjoint)
 	if err != nil {
-		t.Fatalf("splitOrderWhere: %v", err)
+		t.Fatalf("TakeKeys: %v", err)
 	}
-	if !empty {
-		t.Fatalf("splitOrderWhere disjoint returned empty=false (nullOrder=%d), want true", nullOrder)
-	}
-
-	hop := plan.PlannedLinkHop{Path: &bind.Path{Index: 1}}
-	clo := &plan.CrossLinkOrderBy{
-		Hop:          hop,
-		OrderIndexID: grpIdx,
-	}
-	linkDisjoint := &plan.AndPred{Children: []plan.BitmapPredicate{
-		&plan.LinkPred{Link: &plan.PlannedLinkExpr{Hops: []plan.PlannedLinkHop{hop}, TargetWhere: &plan.IsNullPred{IndexID: grpIdx}}},
-		&plan.LinkPred{Link: &plan.PlannedLinkExpr{Hops: []plan.PlannedLinkHop{hop}, TargetWhere: &plan.EqPred{IndexID: grpIdx, Value: val10}}},
-	}}
-	_, _, nullOrder, _, _, _, empty, err = r.scanner.splitCrossLinkOrderWhere(linkDisjoint, clo, nil, env, scope.get, nil)
-	if err != nil {
-		t.Fatalf("splitCrossLinkOrderWhere: %v", err)
-	}
-	if !empty {
-		t.Fatalf("splitCrossLinkOrderWhere disjoint returned empty=false (nullOrder=%d), want true", nullOrder)
+	gotKS, ok := ks.Get()
+	if !ok || !gotKS.IsEmpty() || rest != nil {
+		t.Fatalf("TakeKeys disjoint = (ks=%v, rest=%T), want Some(empty) and nil rest", ks, rest)
 	}
 }
 

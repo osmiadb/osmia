@@ -350,7 +350,7 @@ func rdGenRandomStmt(c *rdCluster, src *choice.Source) *rdStmtSpec {
 		stmt = &rdStmtSpec{kind: rdStmtSelect, table: aName, alias: "a", proj: rdProjAll}
 		subWhere := rdGenWhere(bTbl, "b", stmt, src, nil)
 		bColName := bTbl.columns[bCol].name
-		inSQL := "a." + aTbl.columns[aCol].name + " IN (SELECT b." + bColName + " FROM " + bName + " AS b WHERE " + subWhere.sql + " GROUP BY b." + bColName + ")"
+		inSQL := "a." + aTbl.columns[aCol].name + " IN (SELECT b." + bColName + " FROM " + bName + " AS b WHERE " + subWhere.sql + ")"
 		inExpr := &rdExpr{kind: rdExprInQuery, col: aCol, sql: inSQL}
 		src.Maybe("not", func() { inExpr = rdNotOf(inExpr) })
 		if aTbl.tagsCol >= 0 {

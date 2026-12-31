@@ -3,7 +3,11 @@ package exec
 import (
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -44,5 +48,47 @@ func TestAPageInTheOrderOfAnIndexReadsItsRowsUnderItsRowRead(t *testing.T) {
 	want := bitmapRowSource(s.Bitmap)
 	if opts.RowSource != want || opts.OrderSource == want {
 		t.Errorf("%s reads its rows under %v and its order under %v, want its rows under %v", sql, opts.RowSource, opts.OrderSource, want)
+	}
+}
+
+func TestBitmapBaseAndActiveRowSourceNeverReturnTypedNil(t *testing.T) {
+	empty := &plan.BitmapPlan{}
+	if got := bitmapBaseRowSource(empty); got != nil {
+		t.Fatalf("bitmapBaseRowSource(empty) = %#v, want untyped nil", got)
+	}
+	if got := activeRowSource(empty, nil, nil, nil); got != nil {
+		t.Fatalf("activeRowSource(empty) = %#v, want untyped nil", got)
+	}
+	if got := fallbackPKSource(empty, bitmapBaseRowSource(empty)); got != nil {
+		t.Fatalf("fallbackPKSource(empty) = %#v, want untyped nil", got)
+	}
+
+	optLink := &plan.ScanRead{Optional: true}
+	reqLink := &plan.ScanRead{}
+	bp := &plan.BitmapPlan{LinkFallbacks: []*plan.ScanRead{optLink, reqLink}}
+	if got := bitmapBaseRowSource(bp); got != reqLink {
+		t.Fatalf("bitmapBaseRowSource(LinkFallbacks) = %p, want required %p", got, reqLink)
+	}
+	if got := activeRowSource(bp, nil, nil, nil); got != reqLink {
+		t.Fatalf("activeRowSource(LinkFallbacks) = %p, want required %p", got, reqLink)
+	}
+
+	hopFB := &plan.ScanRead{}
+	lp := access.LinkPred{
+		Link: access.BitmapLinkExpr{
+			Hops: []scanplan.LinkHop[codec.Table, catalog.ReadSource]{
+				{FallbackSource: hopFB},
+			},
+		},
+	}
+	if got := accessPredSourceOr(lp, nil); got != hopFB {
+		t.Fatalf("accessPredSourceOr(LinkPred) = %p, want %p", got, hopFB)
+	}
+	if got := firstNonAllRowsSource(access.OrPred{Children: []access.BitmapPredicate{lp}}); got != hopFB {
+		t.Fatalf("firstNonAllRowsSource(Or(LinkPred)) = %p, want %p", got, hopFB)
+	}
+	var typedNil *plan.ScanRead
+	if got := activeRowSource(empty, nil, nil, readSource(typedNil)); got != nil {
+		t.Fatalf("activeRowSource(readSource(typedNil)) = %#v, want untyped nil", got)
 	}
 }

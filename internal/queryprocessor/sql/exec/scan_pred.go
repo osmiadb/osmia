@@ -55,9 +55,14 @@ func (sc *tableScanner) evalTopLevelBitmap(e plan.BitmapPredicate, left []types.
 // evalBitmapExpr evaluates all fixed bound expressions in a planned
 // BitmapPredicate tree into an executable access.BitmapPredicate. If
 // evaluating a fixed expression fails at runtime (and the statement account
-// has not failed), that leaf falls back to access.AllRowsPred so per-row
-// WHERE evaluation preserves short-circuit error semantics.
+// has not failed), a positive-context conjunction or range drops only the
+// failed bound; under NOT, the leaf falls back to access.AllRowsPred so
+// 3-valued negation remains exact.
 func (sc *tableScanner) evalBitmapExpr(e plan.BitmapPredicate, left []types.Value, env *bind.Env, acct func() *account.Statement, baseRowSource catalog.ReadSource) (access.BitmapPredicate, error) {
+	return sc.evalBitmapExprMode(e, left, env, acct, baseRowSource, false)
+}
+
+func (sc *tableScanner) evalBitmapExprMode(e plan.BitmapPredicate, left []types.Value, env *bind.Env, acct func() *account.Statement, baseRowSource catalog.ReadSource, underNot bool) (access.BitmapPredicate, error) {
 	fallback := func(src catalog.ReadSource) (access.BitmapPredicate, error) {
 		if err := sc.acct.Pass(0); err != nil {
 			return nil, err
@@ -68,13 +73,13 @@ func (sc *tableScanner) evalBitmapExpr(e plan.BitmapPredicate, left []types.Valu
 	err := plan.MatchBitmapPredicate(e, plan.BitmapPredicateCases[error]{
 		Optional: func(p *plan.OptionalPred) error {
 			var err error
-			out, err = sc.evalBitmapExpr(p.Pred, left, env, acct, baseRowSource)
+			out, err = sc.evalBitmapExprMode(p.Pred, left, env, acct, baseRowSource, underNot)
 			return err
 		},
 		And: func(p *plan.AndPred) error {
 			ch := make([]access.BitmapPredicate, len(p.Children))
 			for i, c := range p.Children {
-				ev, err := sc.evalBitmapExpr(c, left, env, acct, baseRowSource)
+				ev, err := sc.evalBitmapExprMode(c, left, env, acct, baseRowSource, underNot)
 				if err != nil {
 					return err
 				}
@@ -86,7 +91,7 @@ func (sc *tableScanner) evalBitmapExpr(e plan.BitmapPredicate, left []types.Valu
 		Or: func(p *plan.OrPred) error {
 			ch := make([]access.BitmapPredicate, len(p.Children))
 			for i, c := range p.Children {
-				ev, err := sc.evalBitmapExpr(c, left, env, acct, baseRowSource)
+				ev, err := sc.evalBitmapExprMode(c, left, env, acct, baseRowSource, underNot)
 				if err != nil {
 					return err
 				}
@@ -96,7 +101,7 @@ func (sc *tableScanner) evalBitmapExpr(e plan.BitmapPredicate, left []types.Valu
 			return nil
 		},
 		Not: func(p *plan.NotPred) error {
-			ev, err := sc.evalBitmapExpr(p.Child, left, env, acct, baseRowSource)
+			ev, err := sc.evalBitmapExprMode(p.Child, left, env, acct, baseRowSource, true)
 			if err != nil {
 				return err
 			}
@@ -160,8 +165,14 @@ func (sc *tableScanner) evalBitmapExpr(e plan.BitmapPredicate, left []types.Valu
 			for _, b := range p.Lower {
 				v, err := b.Value.Eval(left, env)
 				if err != nil {
-					out, err = fallback(p.Source)
-					return err
+					if underNot {
+						out, err = fallback(p.Source)
+						return err
+					}
+					if perr := sc.acct.Pass(0); perr != nil {
+						return perr
+					}
+					continue
 				}
 				lo = append(lo, scanplan.Bound[types.Value]{Value: v, Inclusive: b.Inclusive})
 			}
@@ -169,14 +180,25 @@ func (sc *tableScanner) evalBitmapExpr(e plan.BitmapPredicate, left []types.Valu
 			for _, b := range p.Upper {
 				v, err := b.Value.Eval(left, env)
 				if err != nil {
-					out, err = fallback(p.Source)
-					return err
+					if underNot {
+						out, err = fallback(p.Source)
+						return err
+					}
+					if perr := sc.acct.Pass(0); perr != nil {
+						return perr
+					}
+					continue
 				}
 				hi = append(hi, scanplan.Bound[types.Value]{Value: v, Inclusive: b.Inclusive})
 			}
 			if len(p.Arith) > 0 {
 				out = arithLeaf(p, lo, hi, left, env)
 				return nil
+			}
+			if len(lo) == 0 && len(hi) == 0 {
+				var err error
+				out, err = fallback(p.Source)
+				return err
 			}
 			out = access.RangePred{IndexID: p.IndexID, Source: p.Source, Lower: lo, Upper: hi}
 			return nil
@@ -239,10 +261,10 @@ func (sc *tableScanner) evalBitmapExpr(e plan.BitmapPredicate, left []types.Valu
 				return err
 			}
 			if v.IsNull() {
-				out, err = sc.evalBitmapExpr(p.Null, left, env, acct, baseRowSource)
+				out, err = sc.evalBitmapExprMode(p.Null, left, env, acct, baseRowSource, underNot)
 				return err
 			}
-			eq, err := sc.evalBitmapExpr(p.Eq, left, env, acct, baseRowSource)
+			eq, err := sc.evalBitmapExprMode(p.Eq, left, env, acct, baseRowSource, underNot)
 			if err != nil || !p.UnderNot {
 				out = eq
 				return err
@@ -280,7 +302,7 @@ func (sc *tableScanner) evalBitmapExpr(e plan.BitmapPredicate, left []types.Valu
 			return nil
 		},
 		PK: func(p *plan.PKPred) error {
-			kr, failed, err := sc.evalRange3VL(p.KeyRange, left, env, acct, false)
+			kr, failed, err := sc.evalRange3VL(p.KeyRange, left, env, acct, false, underNot)
 			if err != nil {
 				return err
 			}
@@ -294,7 +316,7 @@ func (sc *tableScanner) evalBitmapExpr(e plan.BitmapPredicate, left []types.Valu
 		Unique: func(p *plan.UniquePred) error {
 			// The entries of a UNIQUE constraint hold NULL: IS NULL and IS NOT
 			// DISTINCT FROM NULL read its entries of NULL.
-			kr, failed, err := sc.evalRange3VL(p.KeyRange, left, env, acct, true)
+			kr, failed, err := sc.evalRange3VL(p.KeyRange, left, env, acct, true, underNot)
 			if err != nil {
 				return err
 			}
@@ -314,14 +336,14 @@ func (sc *tableScanner) evalBitmapExpr(e plan.BitmapPredicate, left []types.Valu
 			switch {
 			case p.Link.TargetWhere != nil:
 				lastHop := p.Link.Hops[len(p.Link.Hops)-1]
-				tw, err := sc.evalBitmapExpr(p.Link.TargetWhere, left, env, acct, lastHop.TargetPKSource)
+				tw, err := sc.evalBitmapExprMode(p.Link.TargetWhere, left, env, acct, lastHop.TargetPKSource, underNot)
 				if err != nil {
 					return err
 				}
 				le.Target = access.BitmapTargetPred{Expr: tw}
 			case p.Link.TargetUnique != nil:
 				tu := p.Link.TargetUnique
-				kr, failed, err := sc.evalRange3VL(tu.Range, left, env, acct, true)
+				kr, failed, err := sc.evalRange3VL(tu.Range, left, env, acct, true, underNot)
 				if err != nil {
 					return err
 				}
@@ -405,34 +427,40 @@ func (kr keyRange3VL) match() access.KeyMatch {
 	}
 }
 
-func (sc *tableScanner) evalRange3VL(pr plan.Range, left []types.Value, env *bind.Env, acct func() *account.Statement, allowNullEq bool) (kr keyRange3VL, failed bool, err error) {
+func (sc *tableScanner) evalRange3VL(pr plan.Range, left []types.Value, env *bind.Env, acct func() *account.Statement, allowNullEq, underNot bool) (kr keyRange3VL, failed bool, err error) {
 	kr.rng.Key = pr.Key
 	cols := make([]access.Column, 0, len(pr.Columns))
+	tupleEnd := 0
 	for i := 0; i < len(pr.Columns); i++ {
 		c := pr.Columns[i]
+		var col access.Column
 		if c.Tuple != nil {
 			rows, ok, err := tupleValues(c.Tuple, left, env, acct)
 			switch {
 			case err != nil:
 				return keyRange3VL{}, false, err
 			case !ok:
+				if underNot {
+					if perr := sc.acct.Pass(0); perr != nil {
+						return keyRange3VL{}, false, perr
+					}
+					return keyRange3VL{}, true, nil
+				}
 				if perr := sc.acct.Pass(0); perr != nil {
 					return keyRange3VL{}, false, perr
 				}
-				return keyRange3VL{}, true, nil
+			case len(rows) == 0:
+				kr.empty = true
+				if i+len(c.Tuple.Order) > tupleEnd {
+					tupleEnd = i + len(c.Tuple.Order)
+				}
+			default:
+				col.Tuples = rows
+				if i+len(c.Tuple.Order) > tupleEnd {
+					tupleEnd = i + len(c.Tuple.Order)
+				}
 			}
-			col := access.Column{Tuples: rows}
-			if len(rows) == 0 {
-				col.Tuples, kr.empty = nil, true
-			}
-			cols = append(cols, col)
-			for range len(c.Tuple.Order) - 1 {
-				cols = append(cols, access.Column{})
-			}
-			i += len(c.Tuple.Order) - 1
-			continue
 		}
-		var col access.Column
 		for _, eq := range c.Equal {
 			if eq.IsNull {
 				if !allowNullEq {
@@ -448,19 +476,30 @@ func (sc *tableScanner) evalRange3VL(pr plan.Range, left []types.Value, env *bin
 			}
 			var nonNull []types.Value
 			hasNull := false
+			eqFailed := false
 			for _, x := range eq.Values {
 				v, evalErr := x.Eval(left, env)
 				if evalErr != nil {
+					if underNot {
+						if perr := sc.acct.Pass(0); perr != nil {
+							return keyRange3VL{}, false, perr
+						}
+						return keyRange3VL{}, true, nil
+					}
 					if perr := sc.acct.Pass(0); perr != nil {
 						return keyRange3VL{}, false, perr
 					}
-					return keyRange3VL{}, true, nil
+					eqFailed = true
+					break
 				}
 				if v.IsNull() {
 					hasNull = true
 				} else {
 					nonNull = append(nonNull, v)
 				}
+			}
+			if eqFailed {
+				continue
 			}
 			if hasNull {
 				kr.unknown = true
@@ -479,10 +518,16 @@ func (sc *tableScanner) evalRange3VL(pr plan.Range, left []types.Value, env *bin
 		for _, ax := range c.Arrays {
 			v, evalErr := ax.Eval(left, env)
 			if evalErr != nil {
+				if underNot {
+					if perr := sc.acct.Pass(0); perr != nil {
+						return keyRange3VL{}, false, perr
+					}
+					return keyRange3VL{}, true, nil
+				}
 				if perr := sc.acct.Pass(0); perr != nil {
 					return keyRange3VL{}, false, perr
 				}
-				return keyRange3VL{}, true, nil
+				continue
 			}
 			if v.IsNull() {
 				kr.empty, kr.unknown = true, true
@@ -503,10 +548,16 @@ func (sc *tableScanner) evalRange3VL(pr plan.Range, left []types.Value, env *bin
 		for _, x := range c.Same {
 			v, evalErr := x.Eval(left, env)
 			if evalErr != nil {
+				if underNot {
+					if perr := sc.acct.Pass(0); perr != nil {
+						return keyRange3VL{}, false, perr
+					}
+					return keyRange3VL{}, true, nil
+				}
 				if perr := sc.acct.Pass(0); perr != nil {
 					return keyRange3VL{}, false, perr
 				}
-				return keyRange3VL{}, true, nil
+				continue
 			}
 			if v.IsNull() && !allowNullEq {
 				kr.empty = true
@@ -523,10 +574,16 @@ func (sc *tableScanner) evalRange3VL(pr plan.Range, left []types.Value, env *bin
 			}
 			vs, hasNull, qerr := qc.Expr.ValuesWithNull(env)
 			if qerr != nil {
+				if underNot {
+					if perr := sc.acct.Pass(0); perr != nil {
+						return keyRange3VL{}, false, perr
+					}
+					return keyRange3VL{}, true, nil
+				}
 				if perr := sc.acct.Pass(0); perr != nil {
 					return keyRange3VL{}, false, perr
 				}
-				return keyRange3VL{}, true, nil
+				continue
 			}
 			if hasNull {
 				kr.unknown = true
@@ -545,10 +602,16 @@ func (sc *tableScanner) evalRange3VL(pr plan.Range, left []types.Value, env *bin
 		for _, b := range c.Lower {
 			v, evalErr := b.Value.Eval(left, env)
 			if evalErr != nil {
+				if underNot {
+					if perr := sc.acct.Pass(0); perr != nil {
+						return keyRange3VL{}, false, perr
+					}
+					return keyRange3VL{}, true, nil
+				}
 				if perr := sc.acct.Pass(0); perr != nil {
 					return keyRange3VL{}, false, perr
 				}
-				return keyRange3VL{}, true, nil
+				continue
 			}
 			if v.IsNull() {
 				kr.empty = true
@@ -560,10 +623,16 @@ func (sc *tableScanner) evalRange3VL(pr plan.Range, left []types.Value, env *bin
 		for _, b := range c.Upper {
 			v, evalErr := b.Value.Eval(left, env)
 			if evalErr != nil {
+				if underNot {
+					if perr := sc.acct.Pass(0); perr != nil {
+						return keyRange3VL{}, false, perr
+					}
+					return keyRange3VL{}, true, nil
+				}
 				if perr := sc.acct.Pass(0); perr != nil {
 					return keyRange3VL{}, false, perr
 				}
-				return keyRange3VL{}, true, nil
+				continue
 			}
 			if v.IsNull() {
 				kr.empty = true
@@ -578,7 +647,19 @@ func (sc *tableScanner) evalRange3VL(pr plan.Range, left []types.Value, env *bin
 				kr.empty = true
 			}
 		}
+		if len(col.Equal)+len(col.Lower)+len(col.Upper)+len(col.Within)+len(col.Tuples) == 0 && i >= tupleEnd {
+			if underNot {
+				return keyRange3VL{}, true, nil
+			}
+			break
+		}
 		cols = append(cols, col)
+		if len(col.Equal) == 0 && i+1 >= tupleEnd {
+			break
+		}
+	}
+	if len(cols) == 0 && !kr.empty {
+		return keyRange3VL{}, true, nil
 	}
 	kr.rng.Columns = cols
 	return kr, false, nil
@@ -681,85 +762,6 @@ func splitTopLevelAdaptiveLinks(where access.BitmapPredicate) (localWhere access
 	return localWhere, links
 }
 
-// splitTopLevelKeyRange extracts a conjunct of the top-level AND of where
-// that reads a range of key, a PKPred for the primary key or a UniquePred of
-// the UNIQUE constraint key, into a Range of key. A scan in the order of key
-// then reads only the entries of that range, and records only them. The rows
-// of the range are the rows for which the conjunct is TRUE. keyEmpty is true
-// when the range is empty.
-func splitTopLevelKeyRange(where access.BitmapPredicate, key catalog.Key) (keyRange *access.Range, keyEmpty bool, rest access.BitmapPredicate) {
-	if where == nil {
-		return nil, false, nil
-	}
-	conjuncts := []access.BitmapPredicate{where}
-	if and, ok := asAccessAnd(where); ok {
-		conjuncts = and.Children
-	}
-	var rem []access.BitmapPredicate
-	for _, ch := range conjuncts {
-		match, onKey := matchKeyPred(ch, key)
-		if onKey && keyRange == nil {
-			isEmpty := access.MatchKeyMatch(match, access.KeyMatchCases[bool]{
-				Range: func(m access.KeyMatchRange) bool {
-					r := m.Range
-					keyRange = &r
-					return false
-				},
-				EmptyUnknown:     func(access.KeyMatchEmptyUnknown) bool { return true },
-				EmptyFalse:       func(access.KeyMatchEmptyFalse) bool { return true },
-				EmptyNullUnknown: func(access.KeyMatchEmptyNullUnknown) bool { return true },
-			})
-			if isEmpty {
-				return nil, true, nil
-			}
-			continue
-		}
-		rem = append(rem, ch)
-	}
-	if len(rem) == 1 {
-		rest = rem[0]
-	} else if len(rem) > 1 {
-		rest = access.AndPred{Children: rem}
-	}
-	return keyRange, false, rest
-}
-
-func matchKeyPred(p access.BitmapPredicate, key catalog.Key) (access.KeyMatch, bool) {
-	var out access.KeyMatch
-	ok := access.MatchBitmapPredicate(p, access.BitmapPredicateCases[bool]{
-		PK: func(p access.PKPred) bool {
-			if key.Kind() != catalog.PrimaryKeyKind {
-				return false
-			}
-			out = p.Match
-			return true
-		},
-		Unique: func(p access.UniquePred) bool {
-			if key.Kind() != catalog.UniqueKeyKind || p.Key != key {
-				return false
-			}
-			out = p.Match
-			return true
-		},
-		And:          func(access.AndPred) bool { return false },
-		Or:           func(access.OrPred) bool { return false },
-		Not:          func(access.NotPred) bool { return false },
-		IsTrue:       func(access.IsTruePred) bool { return false },
-		AllRows:      func(access.AllRowsPred) bool { return false },
-		Eq:           func(access.EqPred) bool { return false },
-		In:           func(access.InPred) bool { return false },
-		InEmptyArray: func(access.InEmptyArrayPred) bool { return false },
-		Range:        func(access.RangePred) bool { return false },
-		IsNull:       func(access.IsNullPred) bool { return false },
-		IsNotNull:    func(access.IsNotNullPred) bool { return false },
-		Has:          func(access.HasPred) bool { return false },
-		HasAny:       func(access.HasAnyPred) bool { return false },
-		HasAll:       func(access.HasAllPred) bool { return false },
-		Link:         func(access.LinkPred) bool { return false },
-	})
-	return out, ok
-}
-
 func asAccessAnd(p access.BitmapPredicate) (access.AndPred, bool) {
 	var out access.AndPred
 	ok := access.MatchBitmapPredicate(p, access.BitmapPredicateCases[bool]{
@@ -802,7 +804,12 @@ func accessPredSourceOr(p access.BitmapPredicate, fallback catalog.ReadSource) c
 		HasAll:       func(p access.HasAllPred) catalog.ReadSource { return p.Source },
 		PK:           func(p access.PKPred) catalog.ReadSource { return p.Source },
 		Unique:       func(p access.UniquePred) catalog.ReadSource { return p.Source },
-		Link:         func(access.LinkPred) catalog.ReadSource { return fallback },
+		Link: func(p access.LinkPred) catalog.ReadSource {
+			if src := linkHop0Source(p.Link.Hops); src != nil {
+				return src
+			}
+			return fallback
+		},
 	})
 }
 
@@ -902,11 +909,28 @@ func bitmapRowSource(bp *plan.BitmapPlan) *plan.ScanRead {
 
 // usedWhere returns the bitmap predicate where of WHERE without the
 // subtrees of the OPTIONAL terms that env omits, unwrapping kept OptionalPred
-// nodes, or nil when env omits each term of where. A run reads nothing for
-// the subtrees that it leaves out.
+// nodes and flattening nested ANDs inside them, or nil when env omits each
+// term of where. A run reads nothing for the subtrees that it leaves out.
 func usedWhere(where plan.BitmapPredicate, env *bind.Env) plan.BitmapPredicate {
 	if where == nil {
 		return nil
+	}
+	var collect func(e plan.BitmapPredicate) []plan.BitmapPredicate
+	collect = func(e plan.BitmapPredicate) []plan.BitmapPredicate {
+		if o, ok := asPlanOptional(e); ok {
+			if env.Omitted.Omitted(o.Item) {
+				return nil
+			}
+			return collect(o.Pred)
+		}
+		if and, ok := asPlanAnd(e); ok {
+			out := make([]plan.BitmapPredicate, 0, len(and.Children))
+			for _, ch := range and.Children {
+				out = append(out, collect(ch)...)
+			}
+			return out
+		}
+		return []plan.BitmapPredicate{e}
 	}
 	if o, ok := asPlanOptional(where); ok {
 		if env.Omitted.Omitted(o.Item) {
@@ -918,20 +942,14 @@ func usedWhere(where plan.BitmapPredicate, env *bind.Env) plan.BitmapPredicate {
 	if !ok {
 		return where
 	}
-	if !slices.ContainsFunc(and.Children, func(ch plan.BitmapPredicate) bool { _, ok := asPlanOptional(ch); return ok }) {
+	hasOpt := slices.ContainsFunc(and.Children, func(ch plan.BitmapPredicate) bool {
+		_, isOpt := asPlanOptional(ch)
+		return isOpt
+	})
+	if !hasOpt {
 		return where
 	}
-	children := make([]plan.BitmapPredicate, 0, len(and.Children))
-	for _, ch := range and.Children {
-		if o, ok := asPlanOptional(ch); ok {
-			if env.Omitted.Omitted(o.Item) {
-				continue
-			}
-			children = append(children, o.Pred)
-			continue
-		}
-		children = append(children, ch)
-	}
+	children := collect(where)
 	switch len(children) {
 	case 0:
 		return nil
@@ -939,4 +957,144 @@ func usedWhere(where plan.BitmapPredicate, env *bind.Env) plan.BitmapPredicate {
 		return children[0]
 	}
 	return &plan.AndPred{Children: children}
+}
+
+// chosenOrderSource returns the immutable *plan.ScanRead in bp.OrderWidths
+// matching the active narrowing width of key under bp.Where and the current
+// semi-join pullback choices in env.
+func (sc *tableScanner) chosenOrderSource(s *plan.Scan, key catalog.Key, env *bind.Env) (*plan.ScanRead, error) {
+	bp := s.Bitmap
+	if len(bp.OrderWidths) == 0 {
+		return bp.OrderSource, nil
+	}
+	pulled := make(map[bind.SemiJoinID]bool, len(s.Semis))
+	for _, sj := range s.Semis {
+		mode, err := sc.semis.SemiMode(sj.ID, env)
+		if err != nil {
+			return nil, err
+		}
+		if mode == bind.SemiPullback {
+			pulled[sj.ID] = true
+		}
+	}
+	w := plan.ActiveNarrowWidth(s.Table.Def, key, bp.Where, pulled)
+	return bp.OrderWidthSource(w), nil
+}
+
+// bitmapBaseRowSource returns the non-nil row read source for bp when one
+// exists, falling back through PKFallbackSource, LinkFallbacks, and PullBacks
+// when bitmapRowSource returns nil. A nil result is always an untyped nil
+// catalog.ReadSource.
+func bitmapBaseRowSource(bp *plan.BitmapPlan) catalog.ReadSource {
+	if r := bitmapRowSource(bp); r != nil {
+		return r
+	}
+	if bp.PKFallbackSource != nil {
+		return bp.PKFallbackSource
+	}
+	for _, list := range [][]*plan.ScanRead{bp.LinkFallbacks, bp.PullBacks} {
+		for _, r := range list {
+			if r != nil && !r.Optional {
+				return r
+			}
+		}
+		for _, r := range list {
+			if r != nil {
+				return r
+			}
+		}
+	}
+	return nil
+}
+
+func linkHop0Source(hops []scanplan.LinkHop[codec.Table, catalog.ReadSource]) catalog.ReadSource {
+	if len(hops) == 0 {
+		return nil
+	}
+	h0 := hops[0]
+	if h0.FallbackSource != nil {
+		return h0.FallbackSource
+	}
+	if h0.PKSource != nil {
+		return h0.PKSource
+	}
+	for _, c := range h0.Cols {
+		if src, ok := c.ReadSource(); ok && src != nil {
+			return src
+		}
+	}
+	return nil
+}
+
+// fallbackPKSource returns the unnarrowed primary-key read source to use when
+// no local condition, link, or order drives a bitmap scan.
+func fallbackPKSource(bp *plan.BitmapPlan, defaultSrc catalog.ReadSource) catalog.ReadSource {
+	if bp.PKFallbackSource != nil {
+		return bp.PKFallbackSource
+	}
+	if bp.PKSource != nil {
+		return bp.PKSource
+	}
+	return defaultSrc
+}
+
+// activeRowSource selects a row read source from a read that the execution
+// actually uses after usedWhere and chooseBitmap.
+func activeRowSource(bp *plan.BitmapPlan, chosen access.BitmapPredicate, lazyLinks []access.AdaptiveLinkPred, orderSrc catalog.ReadSource) catalog.ReadSource {
+	if orderSrc != nil {
+		return orderSrc
+	}
+	if chosen != nil {
+		if src := firstNonAllRowsSource(chosen); src != nil {
+			return src
+		}
+		if src := accessPredSourceOr(chosen, nil); src != nil {
+			return src
+		}
+	}
+	if len(lazyLinks) > 0 {
+		if src := linkHop0Source(lazyLinks[0].Link.Hops); src != nil {
+			return src
+		}
+	}
+	return fallbackPKSource(bp, bitmapBaseRowSource(bp))
+}
+
+func firstNonAllRowsSource(p access.BitmapPredicate) catalog.ReadSource {
+	if p == nil {
+		return nil
+	}
+	return access.MatchBitmapPredicate(p, access.BitmapPredicateCases[catalog.ReadSource]{
+		And: func(a access.AndPred) catalog.ReadSource {
+			for _, ch := range a.Children {
+				if src := firstNonAllRowsSource(ch); src != nil {
+					return src
+				}
+			}
+			return nil
+		},
+		Or: func(o access.OrPred) catalog.ReadSource {
+			for _, ch := range o.Children {
+				if src := firstNonAllRowsSource(ch); src != nil {
+					return src
+				}
+			}
+			return nil
+		},
+		Not:          func(n access.NotPred) catalog.ReadSource { return firstNonAllRowsSource(n.Child) },
+		IsTrue:       func(p access.IsTruePred) catalog.ReadSource { return p.Source },
+		AllRows:      func(access.AllRowsPred) catalog.ReadSource { return nil },
+		Eq:           func(p access.EqPred) catalog.ReadSource { return p.Source },
+		In:           func(p access.InPred) catalog.ReadSource { return p.Source },
+		InEmptyArray: func(p access.InEmptyArrayPred) catalog.ReadSource { return p.Source },
+		Range:        func(p access.RangePred) catalog.ReadSource { return p.Source },
+		IsNull:       func(p access.IsNullPred) catalog.ReadSource { return p.Source },
+		IsNotNull:    func(p access.IsNotNullPred) catalog.ReadSource { return p.Source },
+		Has:          func(p access.HasPred) catalog.ReadSource { return p.Source },
+		HasAny:       func(p access.HasAnyPred) catalog.ReadSource { return p.Source },
+		HasAll:       func(p access.HasAllPred) catalog.ReadSource { return p.Source },
+		PK:           func(p access.PKPred) catalog.ReadSource { return p.Source },
+		Unique:       func(p access.UniquePred) catalog.ReadSource { return p.Source },
+		Link:         func(p access.LinkPred) catalog.ReadSource { return linkHop0Source(p.Link.Hops) },
+	})
 }

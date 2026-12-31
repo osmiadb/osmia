@@ -324,7 +324,7 @@ func TestMultiBitmapAndOrderByPKPaginatedOCCPrecision(t *testing.T) {
 		cl.checkBoth(t, "EXPLAIN "+mbSQL, nil, explainColumns, []*osmiav1.Row{
 			keyRead("mb", "INDEX", "a", "a"),
 			keyRead("mb", "INDEX", "b", "b"),
-			keyRead("mb", "INDEX", "ord"),
+			withScope(keyRead("mb", "INDEX", "ord"), "ADAPTIVE"),
 		}, true)
 
 		// Outside scanned ord prefix (lookahead=30) and outside a=1, b=2 -> commits cleanly.

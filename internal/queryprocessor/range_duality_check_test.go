@@ -595,7 +595,8 @@ func rdKeyspaceAllowed(keyType string, kind keys.Kind, isRev bool) bool {
 		// Covering PRIMARY_KEY scans may read reverse bitmap entries (0x01) for covered projection columns.
 		return kind == keys.TableRow || kind == keys.RowIdMap || (kind == keys.IndexEntry && isRev)
 	case "UNIQUE":
-		return kind == keys.UniqueEntry || kind == keys.TableRow || kind == keys.RowIdMap
+		// Covering UNIQUE scans may read reverse bitmap entries (0x01) for covered projection columns.
+		return kind == keys.UniqueEntry || kind == keys.TableRow || kind == keys.RowIdMap || (kind == keys.IndexEntry && isRev)
 	case "INDEX", "REF":
 		if kind == keys.IndexEntry {
 			return true

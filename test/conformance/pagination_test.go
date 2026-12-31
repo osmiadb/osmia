@@ -769,7 +769,7 @@ func TestPaginationBitmapMultiIndexScanCutoff(t *testing.T) {
 			cl.checkBoth(t, "EXPLAIN "+sql, nil, explainColumns, []*osmiav1.Row{
 				keyRead("bmcut", "INDEX", "a", "a"),
 				keyRead("bmcut", "INDEX", "b", "b"),
-				keyRead("bmcut", "INDEX", "ord"),
+				withScope(keyRead("bmcut", "INDEX", "ord"), "ADAPTIVE"),
 			}, true)
 
 			// 1. Short-page cutoff (rows 1..4 = 72 MiB > 64 MiB): page 1 returns
@@ -1032,15 +1032,15 @@ func TestPaginationInTheOrderOfAUniqueConstraint(t *testing.T) {
 				}
 				var top []*osmiav1.Value
 				for _, row := range res.GetRows() {
-					if vs := row.GetValues(); !isNull(vs[9]) {
+					if vs := row.GetValues(); !isNull(vs[10]) {
 						top = vs
 					}
 				}
 				switch {
 				case top == nil:
 					t.Errorf("EXPLAIN %s shows no top read", tc.sql)
-				case top[9].GetBoolValue() != tc.ordered:
-					t.Errorf("EXPLAIN %s shows key_ordered = %v, want %v", tc.sql, top[9].GetBoolValue(), tc.ordered)
+				case top[10].GetBoolValue() != tc.ordered:
+					t.Errorf("EXPLAIN %s shows key_ordered = %v, want %v", tc.sql, top[10].GetBoolValue(), tc.ordered)
 				case tc.ordered && top[3].GetStringValue() != "UNIQUE":
 					t.Errorf("EXPLAIN %s shows the top read of the key type %s, want UNIQUE", tc.sql, top[3].GetStringValue())
 				}

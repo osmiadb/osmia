@@ -226,85 +226,146 @@ func (r Range) rangesOrder(t codec.Table, acct *account.Statement, reverse bool,
 	if n := lay.width(); len(r.Columns) > n {
 		return fmt.Errorf("the ranges of the rows of the table %d have conditions on %d columns, and the key %+v has %d columns", t.Def.ID, len(r.Columns), r.Key, n)
 	}
-	// groups holds the values of each column with a condition of equality,
-	// and of the columns of a tuple together: each element of a group holds
-	// the values of its columns. bounds is the column after them with bounds
-	// alone, or -1. first holds the first values of each group: the values
-	// of the columns before a column, for its keys.
-	var groups [][][]types.Value
+	scratch := acct.Scope()
+	defer scratch.Release()
+	plan, empty, err := compileRangePlan(lay, r.Columns, acct, scratch)
+	if err != nil || empty {
+		return err
+	}
+	return plan.emit(lay, reverse, fn)
+}
+
+type rangeGroup struct {
+	rows        [][]types.Value
+	maxKeyBytes uint64
+}
+
+type compiledRange struct {
+	groups       []rangeGroup
+	bounds       int
+	tailCol      Column
+	tailWithin   []Interval
+	tailMaxBytes uint64
+}
+
+func compileRangePlan(lay keyLayout, cols []Column, acct, scratch *account.Statement) (compiledRange, bool, error) {
+	cr := compiledRange{bounds: -1}
 	var first []types.Value
-	bounds := -1
-	for i := 0; i < len(r.Columns); {
-		c := r.Columns[i]
+	for i := 0; i < len(cols); {
+		c := cols[i]
 		if c.Tuples != nil {
-			rows, err := tuplesMeeting(lay, first, i, c.Tuples, acct)
-			if err != nil || len(rows) == 0 {
-				return err
+			w := len(c.Tuples[0])
+			if i+w > len(cols) {
+				return compiledRange{}, false, fmt.Errorf("a condition of tuples of %d values on column %d exceeds %d columns", w, i, len(cols))
 			}
-			groups = append(groups, rows)
+			rows, maxBytes, err := tuplesMeeting(lay, first, i, c.Tuples, cols[i:i+w], acct, scratch)
+			if err != nil || len(rows) == 0 {
+				return compiledRange{}, len(rows) == 0, err
+			}
+			cr.groups = append(cr.groups, rangeGroup{rows: rows, maxKeyBytes: maxBytes})
 			first = append(first, rows[0]...)
-			i += len(rows[0])
+			i += w
 			continue
 		}
 		if len(c.Equal) == 0 {
-			bounds = i
+			cr.bounds = i
+			cr.tailCol = c
+			if c.Within != nil {
+				typ, err := lay.column(i)
+				if err != nil {
+					return compiledRange{}, false, err
+				}
+				ivs, maxBytes, empty, err := pruneWithin(lay, first, typ, c.Lower, c.Upper, c.Within)
+				if err != nil || empty {
+					return compiledRange{}, empty, err
+				}
+				cr.tailWithin = ivs
+				cr.tailMaxBytes = maxBytes
+			} else {
+				typ, err := lay.column(i)
+				if err != nil {
+					return compiledRange{}, false, err
+				}
+				sp, empty, err := bounded(lay, first, typ, c.Lower, c.Upper)
+				if err != nil || empty {
+					return compiledRange{}, empty, err
+				}
+				cr.tailMaxBytes = max(uint64(len(sp.Start)), uint64(len(sp.End)))
+			}
 			break
 		}
 		typ, err := lay.column(i)
 		if err != nil {
-			return err
+			return compiledRange{}, false, err
 		}
 		var values []types.Value
 		if v, ok := c.one(); ok {
-			// One value, which no other value comes before or after: the
-			// column takes it when a key holds it.
-			if err := acct.Pass(0); err != nil || !holds(lay, typ, v) {
-				return err
+			if err := acct.Pass(0); err != nil {
+				return compiledRange{}, false, err
+			}
+			if !holds(lay, typ, v) {
+				return compiledRange{}, true, nil
 			}
 			values = c.Equal[0]
 		} else {
 			within, empty, err := bounded(lay, first, typ, c.Lower, c.Upper)
 			if err != nil || empty {
-				return err
+				return compiledRange{}, empty, err
 			}
-			if values, err = meeting(lay, first, typ, c.Equal, within, acct); err != nil || len(values) == 0 {
-				return err
+			if values, err = meeting(lay, first, typ, c.Equal, within, acct, scratch); err != nil || len(values) == 0 {
+				return compiledRange{}, len(values) == 0, err
 			}
+		}
+		var maxBytes uint64
+		for _, v := range values {
+			sp, err := lay.span(append(first[:len(first):len(first)], v))
+			if err != nil {
+				return compiledRange{}, false, err
+			}
+			if b := max(uint64(len(sp.Start)), uint64(len(sp.End))); b > maxBytes {
+				maxBytes = b
+			}
+		}
+		if err := holdBytes(scratch, mulCharge(uint64(len(values)), 24)); err != nil {
+			return compiledRange{}, false, err
 		}
 		group := make([][]types.Value, len(values))
 		for j := range values {
 			group[j] = values[j : j+1 : j+1]
 		}
-		groups = append(groups, group)
+		cr.groups = append(cr.groups, rangeGroup{rows: group, maxKeyBytes: maxBytes})
 		first = append(first, values[0])
 		i++
 	}
-	// at holds the position of the values of each group in the group, for
-	// the range that comes next.
-	at := make([]int, len(groups))
-	vs := make([]types.Value, 0, len(first))
+	return cr, false, nil
+}
+
+func (cr compiledRange) emit(lay keyLayout, reverse bool, fn func(keyspace.Span) error) error {
+	at := make([]int, len(cr.groups))
+	vs := make([]types.Value, 0, len(cr.groups))
 	if reverse {
-		for i, g := range groups {
-			at[i] = len(g) - 1
+		for i, g := range cr.groups {
+			at[i] = len(g.rows) - 1
 		}
 	}
 	for {
 		vs = vs[:0]
-		for i, g := range groups {
-			vs = append(vs, g[at[i]]...)
+		for i, g := range cr.groups {
+			vs = append(vs, g.rows[at[i]]...)
 		}
-		if bounds >= 0 && r.Columns[bounds].Within != nil {
-			if err := r.Columns[bounds].within(lay, vs, bounds, reverse, fn); err != nil {
+		if cr.bounds >= 0 && cr.tailWithin != nil {
+			col := cr.tailCol
+			col.Within = cr.tailWithin
+			if err := col.within(lay, vs, cr.bounds, reverse, fn); err != nil {
 				return err
 			}
 		} else {
 			s, err := lay.span(vs)
 			empty := false
-			if err == nil && bounds >= 0 {
-				c := r.Columns[bounds]
+			if err == nil && cr.bounds >= 0 {
 				var typ types.Type
-				if typ, err = lay.column(bounds); err == nil {
-					s, empty, err = bounded(lay, vs, typ, c.Lower, c.Upper)
+				if typ, err = lay.column(cr.bounds); err == nil {
+					s, empty, err = bounded(lay, vs, typ, cr.tailCol.Lower, cr.tailCol.Upper)
 				}
 			}
 			if err != nil {
@@ -322,7 +383,7 @@ func (r Range) rangesOrder(t codec.Table, acct *account.Statement, reverse bool,
 				if at[i]--; at[i] >= 0 {
 					break
 				}
-				at[i] = len(groups[i]) - 1
+				at[i] = len(cr.groups[i].rows) - 1
 			}
 			if i < 0 {
 				return nil
@@ -330,7 +391,7 @@ func (r Range) rangesOrder(t codec.Table, acct *account.Statement, reverse bool,
 		} else {
 			i := len(at) - 1
 			for ; i >= 0; i-- {
-				if at[i]++; at[i] < len(groups[i]) {
+				if at[i]++; at[i] < len(cr.groups[i].rows) {
 					break
 				}
 				at[i] = 0
@@ -342,32 +403,142 @@ func (r Range) rangesOrder(t codec.Table, acct *account.Statement, reverse bool,
 	}
 }
 
+func pruneWithin(lay keyLayout, vs []types.Value, typ types.Type, lower, upper []scanplan.Bound[types.Value], within []Interval) ([]Interval, uint64, bool, error) {
+	var out []Interval
+	var maxBytes uint64
+	for _, iv := range within {
+		lo := append(lower[:len(lower):len(lower)], scanplan.Bound[types.Value]{Value: iv.Lo, Inclusive: true})
+		hi := append(upper[:len(upper):len(upper)], scanplan.Bound[types.Value]{Value: iv.Hi, Inclusive: true})
+		s, empty, err := bounded(lay, vs, typ, lo, hi)
+		if err != nil {
+			return nil, 0, false, err
+		}
+		if empty {
+			continue
+		}
+		out = append(out, iv)
+		if b := max(uint64(len(s.Start)), uint64(len(s.End))); b > maxBytes {
+			maxBytes = b
+		}
+	}
+	if len(out) == 0 {
+		return nil, 0, true, nil
+	}
+	return out, maxBytes, false, nil
+}
+
 // tuplesMeeting returns the tuples of tuples whose values the columns of
 // lay from the column i on take, after the values vs of the columns before
-// them: the tuples whose values a key holds, each once, in the order of the
-// keys. It passes each tuple through acct.
-func tuplesMeeting(lay keyLayout, vs []types.Value, i int, tuples [][]types.Value, acct *account.Statement) ([][]types.Value, error) {
+// them, intersected with the scalar conditions on cols: the tuples whose
+// values a key holds, each once, in the order of the keys. It charges peak
+// memory in scratch and passes each tuple through acct.
+func tuplesMeeting(lay keyLayout, vs []types.Value, i int, tuples [][]types.Value, cols []Column, acct, scratch *account.Statement) ([][]types.Value, uint64, error) {
 	w := len(tuples[0])
 	if n := lay.width(); i+w > n {
-		return nil, fmt.Errorf("a condition of tuples of %d values on the column %d of a key of %d columns", w, i, n)
+		return nil, 0, fmt.Errorf("a condition of tuples of %d values on the column %d of a key of %d columns", w, i, n)
 	}
 	typs := make([]types.Type, w)
 	for j := range typs {
 		typ, err := lay.column(i + j)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		typs[j] = typ
 	}
+	// Precompute scalar equality key-value sets per tuple column.
+	eqSets := make([][]map[string]struct{}, w)
+	for j, c := range cols {
+		if len(c.Equal) == 0 {
+			continue
+		}
+		eqSets[j] = make([]map[string]struct{}, 0, len(c.Equal))
+		for _, list := range c.Equal {
+			m := make(map[string]struct{}, len(list))
+			for _, ev := range list {
+				if ev.IsNull() || !keyHolds(typs[j], ev) {
+					continue
+				}
+				enc, err := encodeSingleKeyVal(typs[j], ev)
+				if err != nil {
+					return nil, 0, err
+				}
+				m[enc] = struct{}{}
+			}
+			if len(m) == 0 {
+				return nil, 0, nil
+			}
+			eqSets[j] = append(eqSets[j], m)
+		}
+	}
+	tupleMatchesScalar := func(j int, v types.Value) (bool, error) {
+		c := cols[j]
+		if len(eqSets[j]) > 0 {
+			enc, err := encodeSingleKeyVal(typs[j], v)
+			if err != nil {
+				return false, err
+			}
+			for _, m := range eqSets[j] {
+				if _, ok := m[enc]; !ok {
+					return false, nil
+				}
+			}
+		}
+		for _, b := range c.Lower {
+			if b.Value.IsNull() {
+				return false, nil
+			}
+			cmpRes, ok := compareKeyVal(typs[j], v, b.Value, false)
+			if !ok || cmpRes < 0 || (!b.Inclusive && cmpRes == 0) {
+				return false, nil
+			}
+		}
+		for _, b := range c.Upper {
+			if b.Value.IsNull() {
+				return false, nil
+			}
+			cmpRes, ok := compareKeyVal(typs[j], v, b.Value, true)
+			if !ok || cmpRes > 0 || (!b.Inclusive && cmpRes == 0) {
+				return false, nil
+			}
+		}
+		if c.Within != nil {
+			inAny := false
+			for _, iv := range c.Within {
+				loCmp, okLo := compareKeyVal(typs[j], v, iv.Lo, false)
+				hiCmp, okHi := compareKeyVal(typs[j], v, iv.Hi, true)
+				if okLo && okHi && loCmp >= 0 && hiCmp <= 0 {
+					inAny = true
+					break
+				}
+			}
+			if !inAny {
+				return false, nil
+			}
+		}
+		return true, nil
+	}
+
 	type keyed struct {
 		key   []byte
 		tuple []types.Value
 	}
+	if err := holdBytes(scratch, mulCharge(uint64(len(tuples)), 48)); err != nil {
+		return nil, 0, err
+	}
 	out := make([]keyed, 0, len(tuples))
+	var maxBytes uint64
 	for _, tuple := range tuples {
 		held := true
 		for j, v := range tuple {
 			if v.IsNull() || !keyHolds(typs[j], v) {
+				held = false
+				break
+			}
+			ok, err := tupleMatchesScalar(j, v)
+			if err != nil {
+				return nil, 0, err
+			}
+			if !ok {
 				held = false
 				break
 			}
@@ -377,10 +548,16 @@ func tuplesMeeting(lay keyLayout, vs []types.Value, i int, tuples [][]types.Valu
 		}
 		s, err := lay.span(append(vs[:len(vs):len(vs)], tuple...))
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if err := acct.Pass(len(s.Start)); err != nil {
-			return nil, err
+			return nil, 0, err
+		}
+		if err := holdBytes(scratch, addCharge(uint64(len(s.Start)), uint64(len(s.End)))); err != nil {
+			return nil, 0, err
+		}
+		if b := max(uint64(len(s.Start)), uint64(len(s.End))); b > maxBytes {
+			maxBytes = b
 		}
 		out = append(out, keyed{s.Start, tuple})
 	}
@@ -390,7 +567,33 @@ func tuplesMeeting(lay keyLayout, vs []types.Value, i int, tuples [][]types.Valu
 	for j, o := range out {
 		rows[j] = o.tuple
 	}
-	return rows, nil
+	return rows, maxBytes, nil
+}
+
+func encodeSingleKeyVal(typ types.Type, v types.Value) (string, error) {
+	kv, err := codec.KeyValue(typ, v)
+	if err != nil {
+		return "", err
+	}
+	b, err := tablekey.EncodeBitmapValue(tablekey.BitmapOf(kv))
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+func compareKeyVal(typ types.Type, v, bound types.Value, upper bool) (int, bool) {
+	b, holds, past := keyBound(typ, scanplan.Bound[types.Value]{Value: bound, Inclusive: true}, upper)
+	if past {
+		return 0, false
+	}
+	if !holds {
+		if upper {
+			return -1, true
+		}
+		return 1, true
+	}
+	return types.Compare(v, b.Value), true
 }
 
 // within calls fn with the keys of lay whose first columns have the values
@@ -470,9 +673,9 @@ func (ts Tenants) spans(t codec.Table, acct *account.Statement, reverse bool, fn
 // meeting returns the values of the column of the type typ after the values
 // vs of the columns before it in the keys of lay that meet the conditions
 // equal and are in the keys within, each once, in the order of the keys. A
-// value is one of the values of each element of equal. It passes each value
-// through acct.
-func meeting(lay keyLayout, vs []types.Value, typ types.Type, equal [][]types.Value, within keyspace.Span, acct *account.Statement) ([]types.Value, error) {
+// value is one of the values of each element of equal. It charges peak
+// memory to scratch and passes each value through acct.
+func meeting(lay keyLayout, vs []types.Value, typ types.Type, equal [][]types.Value, within keyspace.Span, acct, scratch *account.Statement) ([]types.Value, error) {
 	// start returns the first key of the keys with the value v after vs,
 	// or false when no key has v.
 	start := func(v types.Value) ([]byte, bool, error) {
@@ -498,8 +701,16 @@ func meeting(lay keyLayout, vs []types.Value, typ types.Type, equal [][]types.Va
 				return nil, err
 			}
 			if ok {
-				others[j][string(k)] = true
+				if !others[j][string(k)] {
+					if err := holdBytes(scratch, addCharge(uint64(account.HashEntryOverhead), uint64(len(k)))); err != nil {
+						return nil, err
+					}
+					others[j][string(k)] = true
+				}
 			}
+		}
+		if len(others[j]) == 0 {
+			return nil, nil
 		}
 	}
 	type keyed struct {
@@ -515,6 +726,9 @@ func meeting(lay keyLayout, vs []types.Value, typ types.Type, equal [][]types.Va
 		}
 		if !ok || seen[string(k)] || slices.ContainsFunc(others, func(o map[string]bool) bool { return !o[string(k)] }) {
 			continue
+		}
+		if err := holdBytes(scratch, addCharge(uint64(account.HashEntryOverhead)+40, uint64(len(k)))); err != nil {
+			return nil, err
 		}
 		seen[string(k)] = true
 		out = append(out, keyed{k, v})
@@ -682,29 +896,30 @@ func ScanReverse(tx source.ScanSource, acct *account.Statement, t codec.Table, r
 
 // scanRows reads the rows of t in the ranges of r through tx as Scan does,
 // in the reverse order when reverse is true.
-func scanRows(tx source.ScanSource, acct *account.Statement, t codec.Table, r Range, cols []int, need codec.Need, src catalog.ReadSource, reverse bool, out rowSink) error {
-	if r.Key.Kind() != catalog.PrimaryKeyKind {
-		return scanEntries(tx, acct, t, r, cols, need, src, reverse, out)
+func scanRows(tx source.ScanSource, acct *account.Statement, t codec.Table, sel Selection, cols []int, need codec.Need, src catalog.ReadSource, reverse bool, out rowSink) error {
+	if sel.selectionKey().Kind() != catalog.PrimaryKeyKind {
+		return scanEntries(tx, acct, t, sel, cols, need, src, reverse, out)
 	}
 	reader := cells.New(tx, acct)
-	return scanKeys(tx, acct, t, r, src, reverse, func(key, value []byte) (bool, error) {
+	return scanKeys(tx, acct, t, sel, src, reverse, func(key, value []byte) (bool, error) {
 		size := int(rowvalue.CountedSize(key, value))
 		acct.AddScanBytes(uint64(size))
 		return decodeSendRow(out, reader, t, bytes.Clone(key), value, need, size, nil)
 	})
 }
 
-// scanKeys reads the keys of the ranges of r in t through tx, and calls fn
+// scanKeys reads the keys of the ranges of sel in t through tx, and calls fn
 // with each key and its value, as Scan does with each row, in the reverse
 // order when reverse is true. fn returns false to stop the scan. The scan
 // adds the keys that it read to the reads of tx, with the source src, as
 // Scan does.
-func scanKeys(tx source.ScanSource, acct *account.Statement, t codec.Table, r Range, src catalog.ReadSource, reverse bool, fn func(key, value []byte) (bool, error)) error {
-	if !reverse && t.EveryTenant() && !r.Tenants.Listed && r.Tenants.Keep != nil {
-		return scanKept(tx, acct, t, r.Tenants.Keep, src, fn)
+func scanKeys(tx source.ScanSource, acct *account.Statement, t codec.Table, sel Selection, src catalog.ReadSource, reverse bool, fn func(key, value []byte) (bool, error)) error {
+	ts := sel.selectionTenants()
+	if !reverse && t.EveryTenant() && !ts.Listed && ts.Keep != nil {
+		return scanKept(tx, acct, t, ts.Keep, src, fn)
 	}
 	n := 0
-	err := r.rangesOrder(t, acct, reverse, func(s keyspace.Span) error {
+	err := sel.spansOrder(t, acct, reverse, func(s keyspace.Span) error {
 		if n++; n > 1 {
 			if err := acct.Pass(len(s.Start) + len(s.End)); err != nil {
 				return err

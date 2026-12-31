@@ -1220,6 +1220,7 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 					var failTS []time.Duration
 					var scanVisits uint64
 					var scanArmed bool
+					var scanListed bool
 					var scanDone bool
 					finishScanLocked := func() {
 						if scanArmed {
@@ -1258,7 +1259,12 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 							return nil, nil
 						}
 						mu.Lock()
+						// This list opens a step: the second one ends the measured step.
+						if scanListed {
+							finishScanLocked()
+						}
 						if scanArmed {
+							scanListed = true
 							scanVisits += uint64(len(activeDML))
 						}
 						out := slices.Clone(activeDML)
@@ -1292,7 +1298,6 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 					badHealthy := false
 					cfg.ExecuteDDLChunk = func(_ context.Context, _ ids.ShardID, task queryprocessor.PendingDDLTask, _ jobfmt.JobOwner, _ int, _ bool) (queryprocessor.ChunkOutcome, error) {
 						mu.Lock()
-						finishScanLocked()
 						if task.JobID == badID && !badHealthy {
 							failTS = append(failTS, r.executor.Elapsed())
 							mu.Unlock()
@@ -1305,7 +1310,6 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 					}
 					cfg.ExecuteDMLChunk = func(_ context.Context, _ ids.ShardID, task queryprocessor.ActiveDMLTask, _ int) (queryprocessor.DMLChunkOutcome, error) {
 						mu.Lock()
-						finishScanLocked()
 						healthyDone[task.JobID] = true
 						activeDML = slices.DeleteFunc(activeDML, func(t queryprocessor.ActiveDMLTask) bool { return t.JobID == task.JobID })
 						mu.Unlock()
@@ -1313,7 +1317,6 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 					}
 					cfg.ExecuteCrossTenantDMLChunk = func(_ context.Context, _ ids.ShardID, task queryprocessor.CrossTenantDMLTask, _ int, _ queryprocessor.CrossTenantChunkHooks) (queryprocessor.DMLChunkOutcome, error) {
 						mu.Lock()
-						finishScanLocked()
 						healthyDone[task.JobID] = true
 						activeCross = slices.DeleteFunc(activeCross, func(t queryprocessor.CrossTenantDMLTask) bool { return t.JobID == task.JobID })
 						mu.Unlock()

@@ -264,9 +264,9 @@ func TestApplyPreStartFixupTwoPassDMLAndLeases(t *testing.T) {
 	}, 20, 120, 3)
 	crossKill, rawCrossKill := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000001004", jobfmt.DMLCrossTenant{}, jobfmt.DMLInsertSelect{Source: tblDropped, SourceNamespaceID: opt.None[ids.ObjectID](), HasConflictUpdate: false}, tblCrossKillPartner, jobfmt.StatusRunning{}, 30, 130, 4)
 	crossPausedMiss, rawCrossPausedMiss := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000001005", jobfmt.DMLCrossTenant{}, jobfmt.DMLUpdate{}, tblDropped, jobfmt.StatusPaused{}, 40, 140, 5)
-	crossPausedLive, rawCrossPausedLive := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000001006", jobfmt.DMLCrossTenant{}, jobfmt.DMLUpdate{}, tblCrossPaused, jobfmt.StatusPaused{}, 50, 150, 6)
-	crossSucceeded, rawCrossSucceeded := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000001007", jobfmt.DMLCrossTenant{}, jobfmt.DMLUpdate{}, tblCrossDone, jobfmt.StatusSucceeded{FinishedAt: 160}, 60, 155, 7)
-	crossKilled, rawCrossKilled := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000001008", jobfmt.DMLCrossTenant{}, jobfmt.DMLUpdate{}, tblCrossDone, jobfmt.StatusKilled{FinishedAt: 170}, 70, 165, 8)
+	crossPausedLive, rawCrossPausedLive := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000001006", jobfmt.DMLCrossTenant{}, jobfmt.DMLUpdate{}, tblCrossPaused, jobfmt.StatusPaused{}, 50, 150, math.MaxUint64)
+	crossSucceeded, rawCrossSucceeded := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000001007", jobfmt.DMLCrossTenant{}, jobfmt.DMLUpdate{}, tblCrossDone, jobfmt.StatusSucceeded{FinishedAt: 160}, 60, 155, math.MaxUint64)
+	crossKilled, rawCrossKilled := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000001008", jobfmt.DMLCrossTenant{}, jobfmt.DMLUpdate{}, tblCrossDone, jobfmt.StatusKilled{FinishedAt: 170}, 70, 165, math.MaxUint64)
 	crossSelf, rawCrossSelf := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000001009", jobfmt.DMLCrossTenant{}, jobfmt.DMLInsertSelect{Source: tblCrossSelf, SourceNamespaceID: opt.None[ids.ObjectID](), HasConflictUpdate: false}, tblCrossSelf, jobfmt.StatusRunning{}, 80, 175, 1)
 	crossKillOrphanPartner, rawCrossKillOrphanPartner := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000001010", jobfmt.DMLCrossTenant{}, jobfmt.DMLInsertSelect{Source: tblDropped, SourceNamespaceID: opt.None[ids.ObjectID](), HasConflictUpdate: false}, tblOrphanPartner, jobfmt.StatusRunning{}, 90, 185, 1)
 
@@ -300,9 +300,13 @@ func TestApplyPreStartFixupTwoPassDMLAndLeases(t *testing.T) {
 	// Same tenant as t1FailDual (3003, epoch 7) with a higher job ID so epoch 7 is scanned before epoch 3.
 	t1PausedLowEpoch, rawT1PausedLowEpoch := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000003009", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 3, CredentialTenantBound: false}, jobfmt.DMLUpdate{}, tblLiveA, jobfmt.StatusPaused{}, 13, 380, 2)
 	t1KillOrphanReserved, rawT1KillOrphanReserved := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000003010", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 66, CredentialTenantBound: false}, jobfmt.DMLUpdate{}, tblOrphanPartner, jobfmt.StatusRunning{}, 14, 390, 1)
+	// Already-PAUSED at math.MaxUint64 must remain untouched while contributing its higher epoch to activeLeases.
+	t2PausedMaxEpoch, rawT2PausedMaxEpoch := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000003011", jobfmt.DMLSingleTenant{Tenant: tn2Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 19, CredentialTenantBound: false}, jobfmt.DMLUpdate{}, tblLiveA, jobfmt.StatusPaused{}, 15, 395, math.MaxUint64)
+	// Record ProcessedRows (100) exceeds cursor ProcessedRows (40); kill must retain max (100).
+	t1KillRecGtCursor, rawT1KillRecGtCursor := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000003012", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 55, CredentialTenantBound: false}, jobfmt.DMLUpdate{}, tblDropped, jobfmt.StatusRunning{}, 100, 396, 1)
 
 	// Tenant shard 2 0x2a job: PAUSED only, so FixupRestore writes zero entries to shard 2.
-	s2PausedOnly, rawS2PausedOnly := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000004001", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 4, CredentialTenantBound: false}, jobfmt.DMLUpdate{}, tblLiveA, jobfmt.StatusPaused{}, 12, 400, 1)
+	s2PausedOnly, rawS2PausedOnly := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000004001", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 4, CredentialTenantBound: false}, jobfmt.DMLUpdate{}, tblLiveA, jobfmt.StatusPaused{}, 12, 400, math.MaxUint64)
 
 	nsBytes, err := catalog.EncodeDescriptor(&catalog.Namespace{ID: nsOnlyID})
 	if err != nil {
@@ -315,6 +319,7 @@ func TestApplyPreStartFixupTwoPassDMLAndLeases(t *testing.T) {
 	sampleCursorT2Drop := mustEncodeCursor(t, 2, 150)
 	sampleCursorT1Res := mustEncodeCursor(t, 3, 210)
 	sampleCursorT2Fail := mustEncodeCursor(t, 5, 250)
+	sampleCursorT1Lower := mustEncodeCursor(t, 1, 40)
 
 	baseByShard := map[ids.ShardID][]logentry.Mutation{
 		shardmap.MetaID: {
@@ -324,7 +329,7 @@ func TestApplyPreStartFixupTwoPassDMLAndLeases(t *testing.T) {
 			logentry.TablePut{Key: keyspace.DescriptorKey(tblReserved), Value: encodeTestTableWithReservation(t, tblReserved, nil, opt.Some(catalog.DMLSlotReservation{JobID: crossRun.ID, StopSeq: 2, Paused: false}))},
 			logentry.TablePut{Key: keyspace.DescriptorKey(tblCrossFailLive), Value: encodeTestTableWithReservation(t, tblCrossFailLive, nil, opt.Some(catalog.DMLSlotReservation{JobID: crossFail.ID, StopSeq: 3, Paused: false}))},
 			logentry.TablePut{Key: keyspace.DescriptorKey(tblCrossKillPartner), Value: encodeTestTableWithReservation(t, tblCrossKillPartner, nil, opt.Some(catalog.DMLSlotReservation{JobID: crossKill.ID, StopSeq: 4, Paused: false}))},
-			logentry.TablePut{Key: keyspace.DescriptorKey(tblCrossPaused), Value: encodeTestTableWithReservation(t, tblCrossPaused, nil, opt.Some(catalog.DMLSlotReservation{JobID: crossPausedLive.ID, StopSeq: 6, Paused: true}))},
+			logentry.TablePut{Key: keyspace.DescriptorKey(tblCrossPaused), Value: encodeTestTableWithReservation(t, tblCrossPaused, nil, opt.Some(catalog.DMLSlotReservation{JobID: crossPausedLive.ID, StopSeq: math.MaxUint64, Paused: true}))},
 			logentry.TablePut{Key: keyspace.DescriptorKey(tblCrossDone), Value: encodeTestTableWithReservation(t, tblCrossDone, nil, opt.None[catalog.DMLSlotReservation]())},
 			logentry.TablePut{Key: keyspace.DescriptorKey(tblCrossSelf), Value: encodeTestTableWithReservation(t, tblCrossSelf, nil, opt.Some(catalog.DMLSlotReservation{JobID: crossSelf.ID, StopSeq: 1, Paused: false}))},
 			logentry.TablePut{Key: keyspace.DescriptorKey(tblOrphanPartner), Value: encodeTestTableWithReservation(t, tblOrphanPartner, nil, opt.Some(catalog.DMLSlotReservation{JobID: orphanID, StopSeq: 9, Paused: false}))},
@@ -403,6 +408,9 @@ func TestApplyPreStartFixupTwoPassDMLAndLeases(t *testing.T) {
 			logentry.TablePut{Key: mustKey(t, func() ([]byte, error) { return keyspace.JobPayloadKey(tn1, t1PausedLowEpoch.ID) }), Value: samplePayload},
 			logentry.TablePut{Key: mustKey(t, func() ([]byte, error) { return keyspace.JobStatementKey(tn1, t1PausedLowEpoch.ID) }), Value: sampleStmt},
 			logentry.TablePut{Key: mustKey(t, func() ([]byte, error) { return keyspace.ActiveDmlJobKey(tn1, t1KillOrphanReserved.ID) }), Value: rawT1KillOrphanReserved},
+			logentry.TablePut{Key: mustKey(t, func() ([]byte, error) { return keyspace.ActiveDmlJobKey(tn2, t2PausedMaxEpoch.ID) }), Value: rawT2PausedMaxEpoch},
+			logentry.TablePut{Key: mustKey(t, func() ([]byte, error) { return keyspace.ActiveDmlJobKey(tn1, t1KillRecGtCursor.ID) }), Value: rawT1KillRecGtCursor},
+			logentry.TablePut{Key: mustKey(t, func() ([]byte, error) { return keyspace.JobRowCursorKey(tn1, t1KillRecGtCursor.ID) }), Value: sampleCursorT1Lower},
 		},
 		s2: {
 			logentry.TablePut{Key: mustKey(t, func() ([]byte, error) { return keyspace.ActiveDmlJobKey(tn1, s2PausedOnly.ID) }), Value: rawS2PausedOnly},
@@ -562,7 +570,7 @@ func TestApplyPreStartFixupTwoPassDMLAndLeases(t *testing.T) {
 			checkReservation(tblReserved, opt.Some(catalog.DMLSlotReservation{JobID: crossRun.ID, StopSeq: 3, Paused: true}))
 			checkReservation(tblCrossFailLive, opt.Some(catalog.DMLSlotReservation{JobID: crossFail.ID, StopSeq: 4, Paused: true}))
 			checkReservation(tblCrossKillPartner, opt.None[catalog.DMLSlotReservation]())
-			checkReservation(tblCrossPaused, opt.Some(catalog.DMLSlotReservation{JobID: crossPausedLive.ID, StopSeq: 6, Paused: true}))
+			checkReservation(tblCrossPaused, opt.Some(catalog.DMLSlotReservation{JobID: crossPausedLive.ID, StopSeq: math.MaxUint64, Paused: true}))
 			checkReservation(tblCrossSelf, opt.Some(catalog.DMLSlotReservation{JobID: crossSelf.ID, StopSeq: 2, Paused: true}))
 			checkReservation(tblOrphanPartner, opt.Some(catalog.DMLSlotReservation{JobID: orphanID, StopSeq: 9, Paused: false}))
 
@@ -570,7 +578,7 @@ func TestApplyPreStartFixupTwoPassDMLAndLeases(t *testing.T) {
 			wantLeases := map[string]ids.LeaseEpoch{
 				string(keyspace.TableJobLeaseKey(tblLivePendingDDL, shardmap.GlobalID)): 6,
 				string(keyspace.TableJobLeaseKey(tblLiveA, shardmap.GlobalID)):          12,
-				string(keyspace.TableJobLeaseKey(tblLiveA, s1)):                         7,
+				string(keyspace.TableJobLeaseKey(tblLiveA, s1)):                         19,
 				string(keyspace.TableJobLeaseKey(tblLiveB, s1)):                         7,
 				string(keyspace.TableJobLeaseKey(tblCrossKillPartner, s1)):              11,
 				string(keyspace.TableJobLeaseKey(tblLiveA, s2)):                         4,
@@ -643,6 +651,10 @@ func TestApplyPreStartFixupTwoPassDMLAndLeases(t *testing.T) {
 			assertKeyBytes(v1, "s1_t1_paused_low_epoch_untouched", mustKey(t, func() ([]byte, error) { return keyspace.ActiveDmlJobKey(tn1, t1PausedLowEpoch.ID) }), rawT1PausedLowEpoch)
 			assertAbsent(v1, "s1_t1_orphan_reserved_0x2a", mustKey(t, func() ([]byte, error) { return keyspace.ActiveDmlJobKey(tn1, t1KillOrphanReserved.ID) }))
 			assertKeyBytes(v1, "s1_t1_orphan_reserved_summary", mustKey(t, func() ([]byte, error) { return keyspace.TenantJobKey(tn1, t1KillOrphanReserved.ID) }), killedEncoded(t1KillOrphanReserved, t1KillOrphanReserved.ProcessedRows))
+			assertKeyBytes(v1, "s1_t2_paused_max_epoch_untouched", mustKey(t, func() ([]byte, error) { return keyspace.ActiveDmlJobKey(tn2, t2PausedMaxEpoch.ID) }), rawT2PausedMaxEpoch)
+			assertAbsent(v1, "s1_t1_kill_rec_gt_cursor_0x2a", mustKey(t, func() ([]byte, error) { return keyspace.ActiveDmlJobKey(tn1, t1KillRecGtCursor.ID) }))
+			assertAbsent(v1, "s1_t1_kill_rec_gt_cursor_cursor", mustKey(t, func() ([]byte, error) { return keyspace.JobRowCursorKey(tn1, t1KillRecGtCursor.ID) }))
+			assertKeyBytes(v1, "s1_t1_kill_rec_gt_cursor_summary", mustKey(t, func() ([]byte, error) { return keyspace.TenantJobKey(tn1, t1KillRecGtCursor.ID) }), killedEncoded(t1KillRecGtCursor, 100))
 			if err := errorsJoinClose(v1, m1); err != nil {
 				t.Fatal(err)
 			}
@@ -652,6 +664,62 @@ func TestApplyPreStartFixupTwoPassDMLAndLeases(t *testing.T) {
 			assertKeyBytes(v2, "s2_paused_untouched", mustKey(t, func() ([]byte, error) { return keyspace.ActiveDmlJobKey(tn1, s2PausedOnly.ID) }), rawS2PausedOnly)
 			if err := errorsJoinClose(v2, m2); err != nil {
 				t.Fatal(err)
+			}
+
+			// A second fixup pass over the already-fixed directory is a no-op on
+			// every job, descriptor, cursor, payload, and lease entry.
+			snap2, err := func() (MetaJobSnapshot, error) {
+				m, v := openView(shardmap.MetaID)
+				s, serr := ReadMetaJobSnapshot(v, ids.EpochMicrosOf(farFuture.WallNow().Time()))
+				if cerr := errorsJoinClose(v, m); cerr != nil {
+					return MetaJobSnapshot{}, cerr
+				}
+				return s, serr
+			}()
+			if err != nil {
+				t.Fatalf("second ReadMetaJobSnapshot: %v", err)
+			}
+			leases2 := make(map[TableShardLease]ids.LeaseEpoch)
+			for _, sid := range []ids.ShardID{shardmap.GlobalID, s1, s2} {
+				m, v := openView(sid)
+				muts2, perr := PlanDataShardJobFixup(v, sid, snap2, leases2)
+				cerr := errorsJoinClose(v, m)
+				if perr != nil || cerr != nil {
+					t.Fatalf("second PlanDataShardJobFixup(%q): plan=%v close=%v", sid, perr, cerr)
+				}
+				if len(muts2) != 0 {
+					t.Fatalf("second PlanDataShardJobFixup(%q) returned %d mutations, want 0", sid, len(muts2))
+				}
+			}
+			mm2, mv2 := openView(shardmap.MetaID)
+			metaMuts2, err := PlanMetaJobFixup(mv2, snap2, leases2)
+			if cerr := errorsJoinClose(mv2, mm2); cerr != nil {
+				t.Fatal(cerr)
+			}
+			if err != nil {
+				t.Fatalf("second PlanMetaJobFixup: %v", err)
+			}
+			if len(metaMuts2) != 0 {
+				t.Fatalf("second PlanMetaJobFixup returned %d mutations, want 0", len(metaMuts2))
+			}
+
+			if err := vfs.RemoveAll(mem, "/stage/wal"); err != nil {
+				t.Fatalf("remove /stage/wal before second ApplyPreStartFixup: %v", err)
+			}
+			secondID, _ := ids.ParseDatabaseID("019512ef-0000-7000-8000-000000000503")
+			secondHistory := testHistoryFromDBID(t, secondID, 2)
+			seeds2, err := ApplyPreStartFixup(mem, "/stage", unsorted, secondHistory, FixupRestore{}, farFuture)
+			if err != nil {
+				t.Fatalf("second ApplyPreStartFixup: %v", err)
+			}
+			for i, sid := range wantOrder {
+				wantAfter := wantLSN[sid]
+				if sid == shardmap.MetaID {
+					wantAfter++
+				}
+				if seeds2[i].ShardID != sid || seeds2[i].AppliedLSN != wantAfter {
+					t.Fatalf("second seeds[%d] = %+v, want {%q, %d}", i, seeds2[i], sid, wantAfter)
+				}
 			}
 		})
 	}
@@ -805,6 +873,64 @@ func TestApplyPreStartFixupDMLErrors(t *testing.T) {
 				}
 			}(),
 			wantErr: "stop_seq exhausted",
+		},
+		{
+			name: "active_dml_failed_stop_seq_exhausted_pause",
+			byShard: func() map[ids.ShardID][]logentry.Mutation {
+				rec, raw := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000005011", jobfmt.DMLSingleTenant{Tenant: tn1Ref, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 1, CredentialTenantBound: false}, jobfmt.DMLUpdate{}, tblLive, jobfmt.StatusFailed{
+					FinishedAt:   opt.None[ids.EpochMicros](),
+					Failure:      jobfmt.JobFailure{Reason: reasons.InvalidState, Message: "boom"},
+					FailedTenant: opt.None[jobfmt.JobTenantRef](),
+				}, 0, 1, math.MaxUint64)
+				return map[ids.ShardID][]logentry.Mutation{
+					shardmap.MetaID: {liveTablePut},
+					s1:              {logentry.TablePut{Key: mustKey(t, func() ([]byte, error) { return keyspace.ActiveDmlJobKey(tn1, rec.ID) }), Value: raw}},
+				}
+			}(),
+			wantErr: "stop_seq exhausted",
+		},
+		{
+			name: "meta_dml_failed_stop_seq_exhausted_pause",
+			byShard: func() map[ids.ShardID][]logentry.Mutation {
+				rec, raw := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000005012", jobfmt.DMLCrossTenant{}, jobfmt.DMLUpdate{}, tblLive, jobfmt.StatusFailed{
+					FinishedAt:   opt.None[ids.EpochMicros](),
+					Failure:      jobfmt.JobFailure{Reason: reasons.InvalidState, Message: "boom"},
+					FailedTenant: opt.None[jobfmt.JobTenantRef](),
+				}, 0, 1, math.MaxUint64)
+				return map[ids.ShardID][]logentry.Mutation{
+					shardmap.MetaID: {
+						logentry.TablePut{Key: keyspace.DescriptorKey(tblLive), Value: encodeTestTableWithReservation(t, tblLive, nil, opt.Some(catalog.DMLSlotReservation{JobID: rec.ID, StopSeq: math.MaxUint64, Paused: false}))},
+						logentry.TablePut{Key: keyspace.JobKey(rec.ID), Value: raw},
+					},
+				}
+			}(),
+			wantErr: "stop_seq exhausted",
+		},
+		{
+			name: "meta_dml_stop_seq_exhausted_kill",
+			byShard: func() map[ids.ShardID][]logentry.Mutation {
+				rec, raw := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000005013", jobfmt.DMLCrossTenant{}, jobfmt.DMLUpdate{}, tblDropped, jobfmt.StatusPaused{}, 0, 1, math.MaxUint64)
+				return map[ids.ShardID][]logentry.Mutation{
+					shardmap.MetaID: {
+						liveTablePut,
+						logentry.TablePut{Key: keyspace.JobKey(rec.ID), Value: raw},
+					},
+				}
+			}(),
+			wantErr: "stop_seq exhausted",
+		},
+		{
+			name: "meta_dml_kill_reservation_stop_seq_mismatch",
+			byShard: func() map[ids.ShardID][]logentry.Mutation {
+				rec, raw := makeTestDMLJobRecord(t, "019512ef-0000-7000-8000-000000005014", jobfmt.DMLCrossTenant{}, jobfmt.DMLInsertSelect{Source: tblDropped, SourceNamespaceID: opt.None[ids.ObjectID](), HasConflictUpdate: false}, tblLive, jobfmt.StatusRunning{}, 0, 1, 5)
+				return map[ids.ShardID][]logentry.Mutation{
+					shardmap.MetaID: {
+						logentry.TablePut{Key: keyspace.DescriptorKey(tblLive), Value: encodeTestTableWithReservation(t, tblLive, nil, opt.Some(catalog.DMLSlotReservation{JobID: rec.ID, StopSeq: 2, Paused: false}))},
+						logentry.TablePut{Key: keyspace.JobKey(rec.ID), Value: raw},
+					},
+				}
+			}(),
+			wantErr: "disagrees",
 		},
 		{
 			name: "meta_invalid_lease_value",

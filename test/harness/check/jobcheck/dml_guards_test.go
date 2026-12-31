@@ -2445,3 +2445,69 @@ func TestDMLCheckUUIDv7SentinelGuards(t *testing.T) {
 		t.Fatalf("UUID PK v4 violations = %+v, want JB-2 omitted PUT", vs)
 	}
 }
+
+func TestDMLCheckRejectsContiguousFailedToPaused(t *testing.T) {
+	const (
+		tt = ids.TenantTypeID(1)
+		tn = "tenant-0"
+	)
+	kt := keyspace.ForTenant(tt, tn)
+	sid := shardmap.DataShardID(1)
+	sm := shardmap.Map{Ranges: []shardmap.BucketRange{{Start: 0, End: keyspace.BucketCount, ShardID: sid}}}
+	failedStatus := jobfmt.StatusFailed{
+		FinishedAt:   opt.None[ids.EpochMicros](),
+		Failure:      jobfmt.JobFailure{Reason: reasons.CheckViolation, Message: "div0"},
+		FailedTenant: opt.None[jobfmt.JobTenantRef](),
+	}
+
+	t.Run("data_shard_single_tenant", func(t *testing.T) {
+		jid := dmlTestJobID(0x91)
+		spec := jobfmt.DMLJobSpec{
+			Scope: jobfmt.DMLSingleTenant{
+				Tenant:                jobfmt.JobTenantRef{TypeID: tt, ID: tn, TypeName: opt.None[string]()},
+				Registration:          jobfmt.DMLRegistrationUnbound{},
+				LeaseEpoch:            1,
+				CredentialTenantBound: false,
+			},
+			Statement:         jobfmt.DMLUpdate{},
+			TargetNamespaceID: opt.Some(ids.ObjectID(catalog.PublicID)),
+			TargetTableID:     10,
+			FrozenNow:         100,
+		}
+		ak := mustKey(t, func() ([]byte, error) { return keyspace.ActiveDmlJobKey(kt, jid) })
+		f := checkcore.NewFindings(nil, nil)
+		if err := Check(Input{ShardMap: sm, Findings: f, RawFrames: []RawFrame{
+			{ShardID: sid, LSN: 1, Entry: logentry.Entry{LSN: 1, CatalogVersion: 1, Mutations: []logentry.Mutation{
+				logentry.TablePut{Key: ak, Value: encodeDMLJobRec(t, jid, spec, failedStatus, 1, 0)},
+			}}},
+			{ShardID: sid, LSN: 2, Entry: logentry.Entry{LSN: 2, CatalogVersion: 1, Mutations: []logentry.Mutation{
+				logentry.TablePut{Key: ak, Value: encodeDMLJobRec(t, jid, spec, jobfmt.StatusPaused{}, 2, 0)},
+			}}},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		if !hasInvariant(f.Violations(), "JB-3", "invalid state transition FAILED -> PAUSED") {
+			t.Fatalf("single-tenant FAILED -> PAUSED violations = %+v, want JB-3 invalid state transition", f.Violations())
+		}
+	})
+
+	t.Run("meta_shard_cross_tenant", func(t *testing.T) {
+		jid := dmlTestJobID(0x92)
+		spec := makeCrossDMLSpec(10)
+		jk := keyspace.JobKey(jid)
+		f := checkcore.NewFindings(nil, nil)
+		if err := Check(Input{ShardMap: sm, Findings: f, RawFrames: []RawFrame{
+			{ShardID: shardmap.MetaID, LSN: 1, Entry: logentry.Entry{LSN: 1, Mutations: []logentry.Mutation{
+				logentry.TablePut{Key: jk, Value: encodeDMLJobRec(t, jid, spec, failedStatus, 1, 0)},
+			}}},
+			{ShardID: shardmap.MetaID, LSN: 2, Entry: logentry.Entry{LSN: 2, Mutations: []logentry.Mutation{
+				logentry.TablePut{Key: jk, Value: encodeDMLJobRec(t, jid, spec, jobfmt.StatusPaused{}, 2, 0)},
+			}}},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		if !hasInvariant(f.Violations(), "JB-3", "invalid state transition FAILED -> PAUSED") {
+			t.Fatalf("cross-tenant FAILED -> PAUSED violations = %+v, want JB-3 invalid state transition", f.Violations())
+		}
+	})
+}

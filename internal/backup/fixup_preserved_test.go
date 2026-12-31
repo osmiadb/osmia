@@ -49,13 +49,14 @@ func TestApplyPreStartFixupPausesRunningJobs(t *testing.T) {
 	runNoPend, rawRunNoPend := makeTestDDLJobRecord(t, "019512ef-0000-7000-8000-000000000104", tblNoPendingID, jobfmt.StatusRunning{}, 4444, 0)
 	runSecond, rawRunSecond := makeTestDDLJobRecord(t, "019512ef-0000-7000-8000-000000000109", tblSecondID, jobfmt.StatusRunning{}, 9999, 8)
 	alreadyPaused, rawPaused := makeTestDDLJobRecord(t, "019512ef-0000-7000-8000-000000000105", tblPausedID, jobfmt.StatusPaused{}, 5555, 4)
-	succeeded, rawSucceeded := makeTestDDLJobRecord(t, "019512ef-0000-7000-8000-000000000106", tblNoPendingID, jobfmt.StatusSucceeded{FinishedAt: 6666}, 6000, 3)
-	killed, rawKilled := makeTestDDLJobRecord(t, "019512ef-0000-7000-8000-000000000107", tblNoPendingID, jobfmt.StatusKilled{FinishedAt: 7777}, 7000, 5)
+	pausedMax, rawPausedMax := makeTestDDLJobRecord(t, "019512ef-0000-7000-8000-000000000110", tblPausedID, jobfmt.StatusPaused{}, 5556, math.MaxUint64)
+	succeeded, rawSucceeded := makeTestDDLJobRecord(t, "019512ef-0000-7000-8000-000000000106", tblNoPendingID, jobfmt.StatusSucceeded{FinishedAt: 6666}, 6000, math.MaxUint64)
+	killed, rawKilled := makeTestDDLJobRecord(t, "019512ef-0000-7000-8000-000000000107", tblNoPendingID, jobfmt.StatusKilled{FinishedAt: 7777}, 7000, math.MaxUint64)
 	failed, rawFailed := makeTestDDLJobRecord(t, "019512ef-0000-7000-8000-000000000108", tblNoPendingID, jobfmt.StatusFailed{
 		FinishedAt:   opt.Some(ids.EpochMicros(8888)),
 		Failure:      jobfmt.JobFailure{Reason: reasons.InvalidState, Message: "boom"},
 		FailedTenant: opt.None[jobfmt.JobTenantRef](),
-	}, 8000, 6)
+	}, 8000, math.MaxUint64)
 
 	descShared := encodeTestPendingTableDesc(t, tblSharedID, []pendingIdxSpec{
 		{jobID: runA.ID, indexID: 1, colID: 2, stage: internalv1.SchemaStage_SCHEMA_STAGE_WRITE_ONLY, stopSeq: 0, paused: false},
@@ -129,6 +130,7 @@ func TestApplyPreStartFixupPausesRunningJobs(t *testing.T) {
 		logentry.TablePut{Key: keyspace.JobKey(runMiss.ID), Value: rawRunMiss},
 		logentry.TablePut{Key: keyspace.JobKey(runNoPend.ID), Value: rawRunNoPend},
 		logentry.TablePut{Key: keyspace.JobKey(alreadyPaused.ID), Value: rawPaused},
+		logentry.TablePut{Key: keyspace.JobKey(pausedMax.ID), Value: rawPausedMax},
 		logentry.TablePut{Key: keyspace.JobKey(succeeded.ID), Value: rawSucceeded},
 		logentry.TablePut{Key: keyspace.JobKey(killed.ID), Value: rawKilled},
 		logentry.TablePut{Key: keyspace.JobKey(failed.ID), Value: rawFailed},
@@ -248,6 +250,7 @@ func TestApplyPreStartFixupPausesRunningJobs(t *testing.T) {
 				want []byte
 			}{
 				{"paused_job", keyspace.JobKey(alreadyPaused.ID), rawPaused},
+				{"paused_max_job", keyspace.JobKey(pausedMax.ID), rawPausedMax},
 				{"succeeded_job", keyspace.JobKey(succeeded.ID), rawSucceeded},
 				{"killed_job", keyspace.JobKey(killed.ID), rawKilled},
 				{"failed_ddl_job", keyspace.JobKey(failed.ID), rawFailed},
@@ -322,6 +325,31 @@ func TestApplyPreStartFixupPausesRunningJobs(t *testing.T) {
 		})
 		if _, err := ApplyPreStartFixup(mem, "/stage", allShards, testHistoryFromDBID(t, newID, 1), FixupRestore{}, farFuture); err == nil || !strings.Contains(err.Error(), "does not match record ID") {
 			t.Fatalf("err = %v, want key/record ID mismatch", err)
+		}
+	})
+
+	t.Run("skips_non_running_ddl_without_loading_table", func(t *testing.T) {
+		nsBytes, err := catalog.EncodeDescriptor(&catalog.Namespace{ID: tblSharedID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, rawP := makeTestDDLJobRecord(t, "019512ef-0000-7000-8000-000000000206", tblSharedID, jobfmt.StatusPaused{}, 1, math.MaxUint64)
+		s, rawS := makeTestDDLJobRecord(t, "019512ef-0000-7000-8000-000000000207", tblSharedID, jobfmt.StatusSucceeded{FinishedAt: 2}, 1, math.MaxUint64)
+		k, rawK := makeTestDDLJobRecord(t, "019512ef-0000-7000-8000-000000000208", tblSharedID, jobfmt.StatusKilled{FinishedAt: 3}, 1, math.MaxUint64)
+		f, rawF := makeTestDDLJobRecord(t, "019512ef-0000-7000-8000-000000000209", tblSharedID, jobfmt.StatusFailed{
+			FinishedAt:   opt.Some(ids.EpochMicros(4)),
+			Failure:      jobfmt.JobFailure{Reason: reasons.InvalidState, Message: "boom"},
+			FailedTenant: opt.None[jobfmt.JobTenantRef](),
+		}, 1, math.MaxUint64)
+		mem, allShards := stageDB(t, []logentry.Mutation{
+			logentry.TablePut{Key: keyspace.DescriptorKey(tblSharedID), Value: nsBytes},
+			logentry.TablePut{Key: keyspace.JobKey(p.ID), Value: rawP},
+			logentry.TablePut{Key: keyspace.JobKey(s.ID), Value: rawS},
+			logentry.TablePut{Key: keyspace.JobKey(k.ID), Value: rawK},
+			logentry.TablePut{Key: keyspace.JobKey(f.ID), Value: rawF},
+		})
+		if _, err := ApplyPreStartFixup(mem, "/stage", allShards, testHistoryFromDBID(t, newID, 1), FixupRestore{}, farFuture); err != nil {
+			t.Fatalf("ApplyPreStartFixup returned error on non-running DDL jobs referencing non-table descriptor: %v", err)
 		}
 	})
 }

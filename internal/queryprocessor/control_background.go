@@ -105,7 +105,7 @@ func setBackgroundPausedOnce(p *Processor, ctx context.Context, pause bool, clas
 		privileges: []idempotency.PrivilegeEntry{idempotency.AdminPrivilege()},
 		audits:     audits,
 	}
-	cr, err := p.commitCatalog(ctx, tx, stampControlSend(p.adj.Commit, state, pause), controlDiskFullPolicy(class), ca)
+	cr, err := p.commitCatalog(ctx, tx, stampControlSend(p.adj.Commit, state, pause), controlDiskFullPolicy(class), ca, commitEffects{})
 	if err != nil {
 		return ControlResult{}, 0, err
 	}

@@ -195,6 +195,9 @@ func TestDMLWorkerHalvesChunkOnTooLargeAndRoundRobinsWithDDL(t *testing.T) {
 				return zero, false, nil
 			},
 			SweepOrphanProgress: func(context.Context, ids.ShardID) (opt.Val[int], error) { return opt.Some(0), nil },
+			SettleShardTableJobLeases: func(context.Context, ids.ShardID) (bool, bool, error) {
+				return false, false, nil
+			},
 			PromoteDDLJob: func(context.Context, ids.JobID, ids.ObjectID, catalog.SchemaStage) (queryprocessor.StageTransitionResult, error) {
 				return queryprocessor.StageTransitionResult{}, nil
 			},

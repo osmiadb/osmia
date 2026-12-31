@@ -189,6 +189,7 @@ message:  unique constraint "users_email_key" on table "public.users" is violate
 * `internal_error` と `bug_detected` の `error` は、内部の詳細を含む。秘密とデータの値は、含めない（[エラーとログに書かないもの](#エラーとログに書かないもの)）。
 * `method` は、RPC の名前である。
 * `kind` と `state` の値は、[`system.jobs`](system-views.ja.md#systemjobs) の列と同じである。
+* `job_state_changed` と `job_failed` の行は、サーバーの停止やリーダーの交代と重なった場合と、復元、複製、引き継ぎの起動前の調整では、出ないことがある。ジョブの状態の正本は [`system.jobs`](system-views.ja.md#systemjobs) である。
 * `disk_space_low` と `writes_rejected` の条件は、[ディスクの空きと書き込みの失敗](operations.ja.md#ディスクの空きと書き込みの失敗)にある。
 * 最初の `admin` のトークンを登録する手順は、[最初の管理者](security.ja.md#最初の管理者)にある。
 * `outbox_event_discarded`（レベル `warn`）は、宛先 Stream または Queue の削除（`cause = 'target_dropped'`）によって [`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) の未配送イベントを破棄したときに `shard_id`、`target_type`（`'STREAM'` または `'QUEUE'`）、`target_schema`、`target_name`、`cause` を記録する（実装する Milestone で [`defs/events.txtpb`](../../defs/events.txtpb) に加える）。

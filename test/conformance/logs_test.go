@@ -15,6 +15,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/gen/defs/serverflags"
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 )
 
 // The tests in this file check the shape and the levels of the log lines.
@@ -405,5 +406,42 @@ func TestEventFieldNamesFollowTheRules(t *testing.T) {
 				t.Errorf("the number field %s of the event %s has no unit in its name", k, name)
 			}
 		}
+	}
+}
+
+func TestDropTableCascadeEmitsJobStateChangedKilled(t *testing.T) {
+	parallel(t)
+	defined := definedEvents(t)
+	s := startIn(t, configInMemory, "--log-level", "info")
+	cl := newClient(t, s, entryGRPC)
+	cl.execDDL(t, sqlStep("CREATE TABLE drop_log_t (id INT64, v INT64, PRIMARY KEY (id))"))
+	if got := cl.control(t, &osmiav1.ControlRequest{Sql: "PAUSE BACKGROUND"}); got.code != 0 {
+		t.Fatalf("PAUSE BACKGROUND: %+v", got)
+	}
+	sj, err := cl.db.StartJob(t.Context(), &osmiav1.StartJobRequest{
+		Sql: "START JOB UPDATE drop_log_t SET v = 1",
+	})
+	if err != nil {
+		t.Fatalf("StartJob: %v", err)
+	}
+	jobID := sj.GetJobId()
+	cl.execDDL(t, sqlStep("DROP TABLE drop_log_t CASCADE"))
+
+	runningLines := awaitLogLines(t, s.p, 1, func(l outputLine) bool {
+		return l.fields["event"] == "job_state_changed" &&
+			l.fields["job_id"] == jobID &&
+			l.fields["kind"] == "DML" &&
+			l.fields["state"] == "RUNNING"
+	})
+	checkLogLine(t, defined, runningLines[0])
+	killedLines := awaitLogLines(t, s.p, 1, func(l outputLine) bool {
+		return l.fields["event"] == "job_state_changed" &&
+			l.fields["job_id"] == jobID &&
+			l.fields["kind"] == "DML" &&
+			l.fields["state"] == "KILLED"
+	})
+	checkLogLine(t, defined, killedLines[0])
+	if code := s.stop(t); code != 0 {
+		t.Fatalf("osmia exited with %d after SIGTERM, want 0", code)
 	}
 }

@@ -622,11 +622,11 @@ func TestR3DataShardFailureDuringBatchResumesOnMeta(t *testing.T) {
 			},
 		}
 		defer func() { metaProc.router = e.router }()
-		d0.leases = joblease.NewTracker(s0.ID(), false, metaLeaseClient{router: metaProc.router}, openLeaseView(d0))
+		d0.leases = joblease.NewTracker(s0.ID(), false, metaLeaseClient{router: metaProc.router}, openLeaseView(d0), nil)
 		d1.leases = joblease.NewTracker(s1.ID(), false, errLeaseClient{
 			MetaClient: metaLeaseClient{router: metaProc.router},
 			err:        dberr.New(reasons.LeaderUnavailable, "data shard down during lease reconcile"),
-		}, openLeaseView(d1))
+		}, openLeaseView(d1), nil)
 
 		ja := startCrossUpdate(t, metaProc, "ms_lease_a")
 		tblB := mustTable(t, metaProc, "ms_lease_b")

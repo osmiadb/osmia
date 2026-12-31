@@ -712,26 +712,31 @@ func TestInsertSelectDualTableLeasesAndReservations(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Force first KILL to commit KILLED while failing at AwaitJobStopBarrier
-		// so the local slot stays held and retry enters the JobStateKilled branch.
+		// Force first KILL to commit KILLED while failing at AwaitJobStopBarrier.
+		// NoteJobLeft clears both local slots without issuing Meta Release, so
+		// the retry reconciles Meta 0x29 via Sync with neither table active.
 		origRouter := l.router
 		l.router = &barrierRecordingRouter{ShardRouter: origRouter, err: errTestLeaseMetaDown()}
 		_, err = l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "KILL JOB '"+res.JobID+"'", nil, internalcap.MintLoopbackJob())
 		wantReason(t, "initial KILL barrier error", err, reasons.LeaderUnavailable)
 		l.router = origRouter
 
-		// Capture released slice on retry to prove retry releases BOTH src and dst.
 		meta.mu.Lock()
 		meta.released = nil
+		syncBefore := meta.syncCalls
 		meta.mu.Unlock()
 		if _, err := l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "KILL JOB '"+res.JobID+"'", nil, internalcap.MintLoopbackJob()); err != nil {
 			t.Fatalf("retry KILL: %v", err)
 		}
 		meta.mu.Lock()
-		retryRel := slices.Clone(meta.released)
+		syncAfter := meta.syncCalls
+		_, srcActive := meta.lastActive[srcID]
+		_, dstActive := meta.lastActive[dstID]
+		srcProt := slices.Contains(meta.lastProtect, srcID)
+		dstProt := slices.Contains(meta.lastProtect, dstID)
 		meta.mu.Unlock()
-		if !slices.Contains(retryRel, srcID) || !slices.Contains(retryRel, dstID) {
-			t.Fatalf("after KILL retry: released=%v, want both src=%d dst=%d released", retryRel, srcID, dstID)
+		if syncAfter != syncBefore+1 || srcActive || dstActive || srcProt || dstProt {
+			t.Fatalf("after KILL retry: syncCalls %d->%d active=(%t,%t) protected=(%t,%t), want +1 and all false", syncBefore, syncAfter, srcActive, dstActive, srcProt, dstProt)
 		}
 
 		// Clean KILL without failure releases both leases directly.
@@ -912,7 +917,7 @@ func TestInsertSelectDualTableLeasesAndReservations(t *testing.T) {
 		l := newEnv(t, true).start(t, clk)
 		meta := &recordingLeaseMeta{}
 		// Use isGlobal=false so Reconcile scans tenant-scoped 0x2a keys.
-		l.leases = joblease.NewTracker(shardmap.GlobalID, false, meta, openLeaseView(l))
+		l.leases = joblease.NewTracker(shardmap.GlobalID, false, meta, openLeaseView(l), nil)
 		batch(t, l,
 			step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
 			step("CREATE TABLE pt_src (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),

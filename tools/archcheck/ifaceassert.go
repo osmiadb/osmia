@@ -28,15 +28,15 @@ var ifaceAssertAllowlist = []ifaceAssertAllowEntry{
 		why:  "optional timer factory implemented by controllable clocks",
 	},
 	{
-		file: "internal/process/halt/halt.go",
+		file: "internal/dberr/tree.go",
 		src:  "error",
-		dst:  "internal/process/halt.singleUnwrapper",
+		dst:  "internal/dberr.singleUnwrapper",
 		why:  "standard library single-child error tree unwrapper",
 	},
 	{
-		file: "internal/process/halt/halt.go",
+		file: "internal/dberr/tree.go",
 		src:  "error",
-		dst:  "internal/process/halt.multiUnwrapper",
+		dst:  "internal/dberr.multiUnwrapper",
 		why:  "standard library multi-child error tree unwrapper",
 	},
 	{

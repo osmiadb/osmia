@@ -63,7 +63,7 @@ func (m *recordingLeaseMeta) ReadBound(context.Context) (ids.LeaseEpoch, error) 
 	return 100, nil
 }
 
-func (m *recordingLeaseMeta) Sync(_ context.Context, _ ids.ShardID, _ ids.LeaseEpoch, active map[ids.ObjectID]ids.LeaseEpoch, protected []ids.ObjectID) error {
+func (m *recordingLeaseMeta) Sync(_ context.Context, _ ids.ShardID, _ ids.LeaseEpoch, active map[ids.ObjectID]ids.LeaseEpoch, protected []ids.ObjectID, _ joblease.SyncMode) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.syncCalls++
@@ -77,7 +77,7 @@ func (m *recordingLeaseMeta) Sync(_ context.Context, _ ids.ShardID, _ ids.LeaseE
 
 func attachRecordingLeaseTracker(l *Processor) *recordingLeaseMeta {
 	meta := &recordingLeaseMeta{}
-	l.leases = joblease.NewTracker(shardmap.GlobalID, true, meta, openLeaseView(l))
+	l.leases = joblease.NewTracker(shardmap.GlobalID, true, meta, openLeaseView(l), nil)
 	return meta
 }
 
@@ -406,7 +406,9 @@ func TestDMLJobKillBarrierErrorAndReleaseRetry(t *testing.T) {
 	jid := res.JobID
 	tblID := tableIDOf(t, l, "kt")
 
-	// First KILL JOB commits KILLED, then fails at AwaitJobStopBarrier before releasing 0x29.
+	// First KILL JOB commits KILLED, then fails at AwaitJobStopBarrier before
+	// releasing 0x29. NoteJobLeft already clears the local slot, so retrying
+	// KILL JOB reconciles via Meta Sync instead of calling Meta Release.
 	origRouter := l.router
 	br := &barrierRecordingRouter{ShardRouter: origRouter, err: dberr.New(reasons.LeaderUnavailable, "barrier lost")}
 	l.router = br
@@ -421,30 +423,27 @@ func TestDMLJobKillBarrierErrorAndReleaseRetry(t *testing.T) {
 		t.Fatalf("after barrier failure: acquired=%d released=%d, want (1, 0)", acqCount, relBefore)
 	}
 
-	// Retry KILL JOB on the SAME job while Meta fails both Release and Sync:
-	// attempt 2 fails in ReleaseJob (removing the local slot), and attempt 3
-	// must STILL fail via Reconcile rather than returning {KILLED, changed=false}.
+	// Retry KILL JOB while Meta fails Sync: the retry fails via Reconcile
+	// rather than returning {KILLED, changed=false}.
 	meta.mu.Lock()
 	meta.releaseErr = dberr.New(reasons.LeaderUnavailable, "meta release failed")
 	meta.syncErr = dberr.New(reasons.LeaderUnavailable, "meta sync failed")
 	meta.mu.Unlock()
 	_, err = l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "KILL JOB '"+jid+"'", nil, internalcap.MintLoopbackJob())
-	wantReason(t, "KILL JOB retry 1 surfaces release error", err, reasons.LeaderUnavailable)
-	_, err = l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "KILL JOB '"+jid+"'", nil, internalcap.MintLoopbackJob())
-	wantReason(t, "KILL JOB retry 2 fails via Reconcile while Meta still fails", err, reasons.LeaderUnavailable)
+	wantReason(t, "KILL JOB retry fails via Reconcile while Meta Sync fails", err, reasons.LeaderUnavailable)
 	meta.mu.Lock()
 	syncWhileDown := meta.syncCalls
 	meta.releaseErr = nil
 	meta.syncErr = nil
 	meta.mu.Unlock()
 	if syncWhileDown == 0 {
-		t.Fatal("retried KILL JOB did not call Meta Sync after local slot was already removed")
+		t.Fatal("retried KILL JOB did not call Meta Sync after NoteJobLeft cleared the local slot")
 	}
 
-	// Retry 3 on the SAME job succeeds once Meta recovers and reconciles 0x29.
+	// Retry on the SAME job succeeds once Meta recovers and reconciles 0x29.
 	resKillRetry, err := l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "KILL JOB '"+jid+"'", nil, internalcap.MintLoopbackJob())
 	if err != nil || resKillRetry.State != "KILLED" || resKillRetry.Changed {
-		t.Fatalf("KILL JOB retry 3 after Meta recovery = (%+v, %v), want {KILLED false}", resKillRetry, err)
+		t.Fatalf("KILL JOB retry after Meta recovery = (%+v, %v), want {KILLED false}", resKillRetry, err)
 	}
 	meta.mu.Lock()
 	syncAfterRecover := meta.syncCalls
@@ -458,26 +457,35 @@ func TestDMLJobKillBarrierErrorAndReleaseRetry(t *testing.T) {
 		t.Fatalf("recovered Meta Sync kept killed table %d active=%t protected=%t", tblID, stillActive, stillProtected)
 	}
 
-	// Direct barrier-only failure retry reaches Meta Release on the KILLED branch.
-	resBarrier, _, err := l.StartJob(t.Context(), StartJobRequest{
+	// Direct Meta Release failure on a barrier-clean KILL JOB surfaces the
+	// Release error and subsequent retry reconciles Meta 0x29 via Sync.
+	resRelFail, _, err := l.StartJob(t.Context(), StartJobRequest{
 		SQL: "START JOB UPDATE kt SET v = 4",
 		Cap: internalcap.MintLoopbackJob(),
 	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	l.router = br
-	_, err = l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "KILL JOB '"+resBarrier.JobID+"'", nil, internalcap.MintLoopbackJob())
-	wantReason(t, "second KILL JOB barrier failure", err, reasons.LeaderUnavailable)
-	l.router = origRouter
-	if _, err := l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "KILL JOB '"+resBarrier.JobID+"'", nil, internalcap.MintLoopbackJob()); err != nil {
-		t.Fatalf("KILL JOB barrier retry releasing lease: %v", err)
+	meta.mu.Lock()
+	meta.releaseErr = dberr.New(reasons.LeaderUnavailable, "direct meta release failed")
+	meta.syncErr = dberr.New(reasons.LeaderUnavailable, "meta sync failed")
+	meta.mu.Unlock()
+	_, err = l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "KILL JOB '"+resRelFail.JobID+"'", nil, internalcap.MintLoopbackJob())
+	wantReason(t, "KILL JOB direct meta.Release failure", err, reasons.LeaderUnavailable)
+	meta.mu.Lock()
+	syncBeforeRelRetry := meta.syncCalls
+	meta.releaseErr = nil
+	meta.syncErr = nil
+	meta.mu.Unlock()
+	resRelRetry, err := l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "KILL JOB '"+resRelFail.JobID+"'", nil, internalcap.MintLoopbackJob())
+	if err != nil || resRelRetry.State != "KILLED" || resRelRetry.Changed {
+		t.Fatalf("KILL JOB retry after direct meta.Release failure = (%+v, %v), want {KILLED false}", resRelRetry, err)
 	}
 	meta.mu.Lock()
-	relAfterBarrierRetry := slices.Clone(meta.released)
+	syncAfterRelRetry := meta.syncCalls
 	meta.mu.Unlock()
-	if len(relAfterBarrierRetry) != 1 || relAfterBarrierRetry[0] != tblID {
-		t.Fatalf("released tables after barrier retry = %v, want [%d]", relAfterBarrierRetry, tblID)
+	if syncAfterRelRetry != syncBeforeRelRetry+1 {
+		t.Fatalf("syncCalls after direct meta.Release retry = %d, want %d", syncAfterRelRetry, syncBeforeRelRetry+1)
 	}
 
 	// First-time KILL JOB also releases the 0x29 lease cleanly.
@@ -494,8 +502,8 @@ func TestDMLJobKillBarrierErrorAndReleaseRetry(t *testing.T) {
 	meta.mu.Lock()
 	relAfterKill := slices.Clone(meta.released)
 	meta.mu.Unlock()
-	if len(relAfterKill) != 2 || relAfterKill[1] != tblID {
-		t.Fatalf("released tables after KILL = %v, want [%d %d]", relAfterKill, tblID, tblID)
+	if len(relAfterKill) != 1 || relAfterKill[0] != tblID {
+		t.Fatalf("released tables after KILL = %v, want [%d]", relAfterKill, tblID)
 	}
 
 	// SUCCEEDED releases 0x29 as well.
@@ -513,8 +521,8 @@ func TestDMLJobKillBarrierErrorAndReleaseRetry(t *testing.T) {
 	meta.mu.Lock()
 	relCount := len(meta.released)
 	meta.mu.Unlock()
-	if relCount != 3 {
-		t.Fatalf("released count after SUCCEEDED = %d, want 3", relCount)
+	if relCount != 2 {
+		t.Fatalf("released count after SUCCEEDED = %d, want 2", relCount)
 	}
 }
 

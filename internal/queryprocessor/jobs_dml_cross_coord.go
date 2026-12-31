@@ -190,7 +190,7 @@ func failCrossTenantDMLJobOnce(
 		return 0, 0, crossFailNotApplied, err
 	}
 	txOpen = false
-	cr, err := c.meta.commitCatalog(ctx, tx, c.meta.adj.Commit, commitrequest.DiskFullAllowInternal, nil, evs...)
+	cr, err := c.meta.commitCatalog(ctx, tx, c.meta.adj.Commit, commitrequest.DiskFullAllowInternal, nil, commitEffects{events: evs})
 	if err != nil {
 		return 0, 0, crossFailNotApplied, err
 	}
@@ -291,7 +291,7 @@ func finalizeCrossTenantDMLJobOnce(c *JobCoordinator, ctx context.Context, jobID
 		return StageTransitionResult{}, err
 	}
 	txOpen = false
-	cr, err := c.meta.commitCatalog(ctx, tx, withJobCommitTime(c.meta.adj.Commit, jobKey, nextRec, eff.CommitTimeFill), commitrequest.DiskFullAllowInternal, nil, evs...)
+	cr, err := c.meta.commitCatalog(ctx, tx, withJobCommitTime(c.meta.adj.Commit, jobKey, nextRec, eff.CommitTimeFill), commitrequest.DiskFullAllowInternal, nil, commitEffects{events: evs})
 	if err != nil {
 		return StageTransitionResult{}, err
 	}
@@ -630,7 +630,7 @@ func pauseCrossTenantDMLOnce(c *JobCoordinator, ctx context.Context, jobID ids.J
 		}
 	}
 	txOpen = false
-	cr, err := c.meta.commitCatalog(context.WithoutCancel(ctx), tx, c.meta.adj.Commit, commitrequest.DiskFullAdmitClient, nil, evs...)
+	cr, err := c.meta.commitCatalog(context.WithoutCancel(ctx), tx, c.meta.adj.Commit, commitrequest.DiskFullAdmitClient, nil, commitEffects{events: evs})
 	if err != nil {
 		return 0, 0, 0, false, false, err
 	}
@@ -777,7 +777,7 @@ func resumeCrossTenantDMLIfAtStopSeqOnce(c *JobCoordinator, ctx context.Context,
 		return 0, false, err
 	}
 	txOpen = false
-	cr, err := c.meta.commitCatalog(ctx, tx, c.meta.adj.Commit, commitrequest.DiskFullRejectClient, nil, ev...)
+	cr, err := c.meta.commitCatalog(ctx, tx, c.meta.adj.Commit, commitrequest.DiskFullRejectClient, nil, commitEffects{events: ev})
 	if err != nil {
 		return 0, false, err
 	}
@@ -923,7 +923,7 @@ func finalizeKillCrossTenantDMLOnce(
 		audits:     audits,
 	}
 	txOpen = false
-	cr, err := owner.commitCatalog(ctx, tx, withJobCommitTime(owner.adj.Commit, jobKey, nextRec, eff.CommitTimeFill), commitrequest.DiskFullAdmitClient, ca, evs...)
+	cr, err := owner.commitCatalog(ctx, tx, withJobCommitTime(owner.adj.Commit, jobKey, nextRec, eff.CommitTimeFill), commitrequest.DiskFullAdmitClient, ca, commitEffects{events: evs})
 	if err != nil {
 		return ControlJobResult{}, true, hideRevokedJobErr(err, canSeeJobs, jobID)
 	}

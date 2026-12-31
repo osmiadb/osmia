@@ -321,7 +321,7 @@ func TestOnlineRebuildIndexSharedAndRebuildConstraintPeerRepoint(t *testing.T) {
 	if err := txDelMap.Delete(mapKey1); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := l.commitCatalog(t.Context(), txDelMap, l.adj.Commit, commitrequest.DiskFullAllowInternal, nil); err != nil {
+	if _, err := l.commitCatalog(t.Context(), txDelMap, l.adj.Commit, commitrequest.DiskFullAllowInternal, nil, commitEffects{}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -665,7 +665,7 @@ func TestOnlineRebuildIndexSharedAndRebuildConstraintPeerRepoint(t *testing.T) {
 	if err := txDropPeer.Delete(catalog.DescriptorKey(peerToDrop)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := l.commitCatalog(t.Context(), txDropPeer, l.adj.Commit, commitrequest.DiskFullAllowInternal, nil); err != nil {
+	if _, err := l.commitCatalog(t.Context(), txDropPeer, l.adj.Commit, commitrequest.DiskFullAllowInternal, nil, commitEffects{}); err != nil {
 		t.Fatal(err)
 	}
 	_, err = coord.FinalizeDDLJob(t.Context(), jidMiss, jobMiss.Spec.TableID, 2)

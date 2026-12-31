@@ -176,7 +176,7 @@ func walkErr(e error, allowJobFail bool, best *classifiedErr) {
 	}
 	// Descend before checking isFatalNode so an outer errors.Join or wrapper
 	// never becomes the winning error when a child branch is fatal.
-	if halt.VisitChildren(e, func(c error) { walkErr(c, allowJobFail, best) }) {
+	if dberr.VisitChildren(e, func(c error) { walkErr(c, allowJobFail, best) }) {
 		if best.sev < sevFatal && isFatalNode(e) {
 			considerErr(best, classifiedErr{sev: sevFatal, err: e})
 		}
@@ -208,7 +208,7 @@ func walkHigherOnly(e error, includeUnreadable bool, best *classifiedErr) {
 			return
 		}
 	}
-	halt.VisitChildren(e, func(c error) { walkHigherOnly(c, includeUnreadable, best) })
+	dberr.VisitChildren(e, func(c error) { walkHigherOnly(c, includeUnreadable, best) })
 	if best.sev < sevFatal && isFatalNode(e) {
 		considerErr(best, classifiedErr{sev: sevFatal, err: e})
 	}

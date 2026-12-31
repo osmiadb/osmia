@@ -614,7 +614,7 @@ func (p *Processor) runConcurrent(ctx context.Context, b *batchRun, targetShard 
 			nonLifecycle: b.nonLifecycle,
 			audits:       audits,
 		}
-		cr, err := p.commitCatalog(ctx, tx, stampKilledJobs(p.adj.Commit, b.killedJobs), batchDiskFullPolicy(b), ca, commitEvents...)
+		cr, err := p.commitCatalog(ctx, tx, stampKilledJobs(p.adj.Commit, b.killedJobs), batchDiskFullPolicy(b), ca, commitEffects{events: commitEvents})
 		if err != nil {
 			if c, ok := errors.AsType[conflictError](err); ok {
 				b.conflicted = tx.Preconditions()
@@ -800,7 +800,7 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 			nonLifecycle: b.nonLifecycle,
 			audits:       audits,
 		}
-		cr, err := p.commitCatalog(ctx, tx, send, batchDiskFullPolicy(b), ca, commitEvents...)
+		cr, err := p.commitCatalog(ctx, tx, send, batchDiskFullPolicy(b), ca, commitEffects{events: commitEvents})
 		if err != nil {
 			if c, ok := errors.AsType[conflictError](err); ok {
 				b.conflicted = tx.Preconditions()

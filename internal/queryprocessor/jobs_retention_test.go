@@ -58,7 +58,7 @@ func putDirectKV(t *testing.T, l *Processor, key, val []byte) {
 	if err := tx.Put(key, val); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := l.commitCatalog(t.Context(), tx, l.adj.Commit, commitrequest.DiskFullAllowInternal, nil); err != nil {
+	if _, err := l.commitCatalog(t.Context(), tx, l.adj.Commit, commitrequest.DiskFullAllowInternal, nil, commitEffects{}); err != nil {
 		t.Fatalf("putDirectKV(%x): %v", key, err)
 	}
 }

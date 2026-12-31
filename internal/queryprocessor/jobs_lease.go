@@ -10,19 +10,28 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
+	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/inflight"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/joblease"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
+
+// KilledJob identifies one active_dml_job (0x2a) killed during catalog drop
+// sync together with its slot table IDs and state-change event.
+type KilledJob = joblease.KilledJob
 
 // DropKillPlan carries the conflict reads, write ranges, staged deletions,
 // CommitTime finalizer, and killed-job metadata returned by
@@ -68,7 +77,7 @@ func openLeaseView(p *Processor) func(context.Context) (joblease.View, error) {
 // NotifyDropKills informs proc's table_job_lease tracker of single-partition
 // DML jobs killed by a committed catalog drop sync so surviving partner tables
 // of INSERT ... SELECT jobs release their 0x29 leases when idle.
-func NotifyDropKills(ctx context.Context, proc *Processor, killed []joblease.KilledJob, dropped []ids.ObjectID) error {
+func NotifyDropKills(ctx context.Context, proc *Processor, killed []KilledJob, dropped []ids.ObjectID) error {
 	if proc == nil || proc.leases == nil || len(killed) == 0 {
 		return nil
 	}
@@ -83,6 +92,36 @@ func NotifyDropKills(ctx context.Context, proc *Processor, killed []joblease.Kil
 		errs = append(errs, proc.leases.ReleaseJob(ctx, kj.JobID, kj.TableIDs, droppedSet))
 	}
 	return errors.Join(errs...)
+}
+
+// NoteDropKillsLeft removes each killed job from proc's local table lease
+// tracker without issuing Meta I/O and wakes background settlement when no
+// foreground peer is active. It is a no-op when proc or its tracker is nil.
+func NoteDropKillsLeft(proc *Processor, killed []KilledJob) {
+	if proc == nil || proc.leases == nil || len(killed) == 0 {
+		return
+	}
+	for _, kj := range killed {
+		proc.leases.NoteJobLeft(kj.JobID, kj.TableIDs)
+	}
+}
+
+// EmitDropKillEvents emits the committed job events for single-partition DML
+// jobs killed by a catalog drop sync. It is a no-op when proc or its logger is
+// nil.
+func EmitDropKillEvents(proc *Processor, killed []KilledJob) {
+	if proc == nil || proc.logger == nil || len(killed) == 0 {
+		return
+	}
+	for _, kj := range killed {
+		switch e := kj.Event.(type) {
+		case jobfmt.NoJobEvent, nil:
+		case jobfmt.EventStateChanged:
+			emitJobStateChanged(proc.logger, e.ID, e.Kind, e.State)
+		case jobfmt.EventFailed:
+			emitJobFailed(proc.logger, e.ID, e.Kind)
+		}
+	}
 }
 
 type metaLeaseClient struct {
@@ -128,12 +167,12 @@ func (m metaLeaseClient) ReadBound(ctx context.Context) (ids.LeaseEpoch, error) 
 	return ids.LeaseEpoch(lsn), nil
 }
 
-func (m metaLeaseClient) Sync(ctx context.Context, shardID ids.ShardID, bound ids.LeaseEpoch, active map[ids.ObjectID]ids.LeaseEpoch, protected []ids.ObjectID) error {
+func (m metaLeaseClient) Sync(ctx context.Context, shardID ids.ShardID, bound ids.LeaseEpoch, active map[ids.ObjectID]ids.LeaseEpoch, protected []ids.ObjectID, mode joblease.SyncMode) error {
 	coord, err := m.metaCoordinator()
 	if err != nil {
 		return err
 	}
-	_, err = coord.SyncShardTableJobLeases(ctx, shardID, bound, active, protected)
+	_, err = coord.SyncShardTableJobLeases(ctx, shardID, bound, active, protected, mode)
 	return err
 }
 
@@ -200,7 +239,7 @@ func (c *JobCoordinator) acquireTableJobLeaseOnce(ctx context.Context, tableID i
 		return 0, err
 	}
 	txOpen = false
-	cr, err := c.meta.commitCatalog(ctx, tx, stampLeaseSend(c.meta.adj.Commit, leaseKey), commitrequest.DiskFullRejectClient, nil)
+	cr, err := c.meta.commitCatalog(ctx, tx, stampLeaseSend(c.meta.adj.Commit, leaseKey), commitrequest.DiskFullRejectClient, nil, commitEffects{})
 	if err != nil {
 		return 0, err
 	}
@@ -281,7 +320,7 @@ func (c *JobCoordinator) releaseTableJobLeaseOnce(ctx context.Context, tableID i
 		return err
 	}
 	txOpen = false
-	_, err = c.meta.commitCatalog(ctx, tx, c.meta.adj.Commit, commitrequest.DiskFullAllowInternal, nil)
+	_, err = c.meta.commitCatalog(ctx, tx, c.meta.adj.Commit, commitrequest.DiskFullAllowInternal, nil, commitEffects{})
 	return err
 }
 
@@ -290,8 +329,11 @@ func (c *JobCoordinator) releaseTableJobLeaseOnce(ctx context.Context, tableID i
 // registrations without an epoch yet). Existing leases for live tables whose
 // stored epoch is > bound are left untouched so a lease acquired after the
 // shard captured its snapshot bound is never deleted or downgraded; missing
-// active entries with epoch > bound are likewise not inserted.
-func (c *JobCoordinator) SyncShardTableJobLeases(ctx context.Context, shardID ids.ShardID, bound ids.LeaseEpoch, active map[ids.ObjectID]ids.LeaseEpoch, protected []ids.ObjectID) (deleted int, err error) {
+// active entries with epoch > bound are likewise not inserted. Under
+// joblease.SyncBackground, ControlState is read through tx.Get and
+// joblease.ErrBackgroundPaused is returned without committing when
+// BackgroundPaused holds.
+func (c *JobCoordinator) SyncShardTableJobLeases(ctx context.Context, shardID ids.ShardID, bound ids.LeaseEpoch, active map[ids.ObjectID]ids.LeaseEpoch, protected []ids.ObjectID, mode joblease.SyncMode) (deleted int, err error) {
 	if shardID == "" {
 		return 0, errors.New("sync shard table job leases: shard ID is empty")
 	}
@@ -312,8 +354,11 @@ func (c *JobCoordinator) SyncShardTableJobLeases(ctx context.Context, shardID id
 	ctx = inflight.WithoutHandle(ctx)
 	var seen logentry.LSN
 	for {
-		n, serr := c.syncShardTableJobLeasesOnce(ctx, shardID, bound, active, protectedSet, seen)
-		if cf, ok := errors.AsType[conflictError](serr); ok && ctx.Err() == nil {
+		n, serr := c.syncShardTableJobLeasesOnce(ctx, shardID, bound, active, protectedSet, mode, seen)
+		if cf, ok := errors.AsType[conflictError](serr); ok {
+			if cerr := ctx.Err(); cerr != nil {
+				return 0, cerr
+			}
 			seen = max(seen, cf.last)
 			continue
 		}
@@ -321,7 +366,7 @@ func (c *JobCoordinator) SyncShardTableJobLeases(ctx context.Context, shardID id
 	}
 }
 
-func (c *JobCoordinator) syncShardTableJobLeasesOnce(ctx context.Context, shardID ids.ShardID, bound ids.LeaseEpoch, active map[ids.ObjectID]ids.LeaseEpoch, protected map[ids.ObjectID]bool, seen logentry.LSN) (deleted int, retErr error) {
+func (c *JobCoordinator) syncShardTableJobLeasesOnce(ctx context.Context, shardID ids.ShardID, bound ids.LeaseEpoch, active map[ids.ObjectID]ids.LeaseEpoch, protected map[ids.ObjectID]bool, mode joblease.SyncMode, seen logentry.LSN) (deleted int, retErr error) {
 	s, err := c.meta.sharedRefs.TenantSnapshot(ctx, tenant.Key{}, seen)
 	if err != nil {
 		return 0, err
@@ -334,6 +379,16 @@ func (c *JobCoordinator) syncShardTableJobLeasesOnce(ctx context.Context, shardI
 		}
 	}()
 
+	if mode == joblease.SyncBackground {
+		ctrl, cerr := readControlState(shardmap.MetaID, func(k []byte) ([]byte, bool, error) { return tx.Get(nil, k) })
+		if cerr != nil {
+			return 0, cerr
+		}
+		if ctrl.BackgroundPaused && (!testport.Enabled || !testport.Defect(testport.DefectJobRunsWhileBackgroundPaused)) {
+			return 0, joblease.ErrBackgroundPaused
+		}
+	}
+
 	type existingLease struct {
 		tableID ids.ObjectID
 		key     []byte
@@ -341,16 +396,19 @@ func (c *JobCoordinator) syncShardTableJobLeasesOnce(ctx context.Context, shardI
 	}
 	var existing []existingLease
 	if err := tx.Scan(nil, keys.TableJobLease.Tag(), keys.TableJobLease.End(), func(key, value []byte) error {
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
 		tableID, sid, derr := keyspace.DecodeTableJobLeaseKey(key)
 		if derr != nil {
-			return derr
+			return unreadableTableJobLeaseKey(shardID, derr)
 		}
 		if sid != shardID {
 			return nil
 		}
 		ep, derr := keyspace.DecodeTableJobLeaseEpoch(value)
 		if derr != nil {
-			return derr
+			return unreadableTableJobLease(shardID, tableID, derr)
 		}
 		existing = append(existing, existingLease{
 			tableID: tableID,
@@ -436,17 +494,87 @@ func (c *JobCoordinator) syncShardTableJobLeasesOnce(ctx context.Context, shardI
 		return 0, nil
 	}
 	txOpen = false
-	if _, err := c.meta.commitCatalog(ctx, tx, c.meta.adj.Commit, commitrequest.DiskFullAllowInternal, nil); err != nil {
+	if _, err := c.meta.commitCatalog(ctx, tx, c.meta.adj.Commit, commitrequest.DiskFullAllowInternal, nil, commitEffects{}); err != nil {
 		return 0, err
 	}
 	return deleted, nil
 }
 
-func mapLeaseErr(err error) error {
-	if errors.Is(err, joblease.ErrTrackerReset) {
-		return dberr.New(reasons.LeaderUnavailable, "the shard leader term changed during table job lease coordination; send the request to the leader")
+// mapLeaseErr translates lease sentinels per leaf across errors.Join trees
+// and single-unwrap chains without collapsing sibling fatal or unreadable
+// branches. Direct node checks are used instead of errors.Is/errors.AsType
+// because matching at a join root would drop sibling errors.
+func mapLeaseErr(shardID ids.ShardID, err error) error {
+	_, out, _ := mapLeaseErrForShard(shardID, err, false)
+	return out
+}
+
+func unreadableActiveDML(shardID ids.ShardID, ce *joblease.CorruptRecordError) error {
+	if jid, hasJob := ce.JobID.Get(); hasJob {
+		return unreadableJobRecord(shardID, keys.ActiveDmlJob, opt.Some(jid), ce.Err)
 	}
-	return err
+	return unreadableKey(shardID, keys.ActiveDmlJob, ce.Err)
+}
+
+func hasDirectDefectOrFatalMark(parent, child error) bool {
+	return (errors.Is(parent, diskerr.ErrDefect) && !errors.Is(child, diskerr.ErrDefect)) ||
+		(errors.Is(parent, diskerr.ErrWriteFailed) && !errors.Is(child, diskerr.ErrWriteFailed)) ||
+		(errors.Is(parent, diskerr.ErrDataCorrupted) && !errors.Is(child, diskerr.ErrDataCorrupted)) ||
+		(errors.Is(parent, vfs.ErrStalled) && !errors.Is(child, vfs.ErrStalled))
+}
+
+func mapLeaseErrForShard(shardID ids.ShardID, err error, stripPaused bool) (paused bool, out error, changed bool) {
+	if err == nil {
+		return false, nil, false
+	}
+	var children []error
+	hasChildren := dberr.VisitChildren(err, func(c error) {
+		children = append(children, c)
+	})
+	if hasChildren {
+		if len(children) == 1 && hasDirectDefectOrFatalMark(err, children[0]) {
+			// Keep typed defect or fatal parent wrappers intact rather than
+			// rewriting or dropping their inner sentinel.
+			return false, err, false
+		}
+		var kept []error
+		anyChanged := false
+		for _, c := range children {
+			cp, mc, cc := mapLeaseErrForShard(shardID, c, stripPaused)
+			if cp {
+				paused = true
+			}
+			if cc {
+				anyChanged = true
+			}
+			if mc != nil {
+				kept = append(kept, mc)
+			}
+		}
+		if !anyChanged {
+			if ce, ok := errors.AsType[*joblease.CorruptRecordError](err); ok && len(children) == 1 {
+				return false, unreadableActiveDML(shardID, ce), true
+			}
+			return paused, err, false
+		}
+		if len(kept) == 0 {
+			return paused, nil, true
+		}
+		if len(children) == 1 {
+			return paused, kept[0], true
+		}
+		return paused, errors.Join(kept...), true
+	}
+	if stripPaused && errors.Is(err, joblease.ErrBackgroundPaused) {
+		return true, nil, true
+	}
+	if ce, ok := errors.AsType[*joblease.CorruptRecordError](err); ok {
+		return false, unreadableActiveDML(shardID, ce), true
+	}
+	if errors.Is(err, joblease.ErrTrackerReset) {
+		return false, dberr.New(reasons.LeaderUnavailable, "the shard leader term changed during table job lease coordination; send the request to the leader"), true
+	}
+	return false, err, false
 }
 
 // ReconcileShardTableJobLeases rebuilds shardID's in-memory lease tracker
@@ -462,7 +590,30 @@ func (c *JobCoordinator) ReconcileShardTableJobLeases(ctx context.Context, shard
 		return joblease.ReconcileResult{SmallestJobID: nil, Active: nil, Protected: nil}, nil
 	}
 	res, err := p.leases.Reconcile(ctx)
-	return res, mapLeaseErr(err)
+	return res, mapLeaseErr(shardID, err)
+}
+
+// SettleShardTableJobLeases runs one cooperative, 2-second bounded background
+// lease settlement pass for shardID. It translates lease sentinels per branch
+// without dropping fatal or unreadable branches, reports paused=true when Meta
+// ControlState.BackgroundPaused skipped the sync, and returns stillOwed=true
+// when another settlement pass is required.
+func (c *JobCoordinator) SettleShardTableJobLeases(ctx context.Context, shardID ids.ShardID) (stillOwed, paused bool, err error) {
+	p, ok := c.processorFor(shardID)
+	if !ok || shardID == shardmap.MetaID {
+		return false, false, dberr.New(reasons.LeaderUnavailable, "the shard leader is unavailable")
+	}
+	if p.leases == nil {
+		return false, false, nil
+	}
+	settleCtx, cancel := context.WithTimeout(ctx, purgeLeaseSyncTimeout)
+	defer cancel()
+	stillOwed, err = p.leases.Settle(settleCtx)
+	if err == nil {
+		return stillOwed, false, nil
+	}
+	paused, mapped, _ := mapLeaseErrForShard(shardID, err, true)
+	return stillOwed, paused, mapped
 }
 
 type closeOnReturnView struct {

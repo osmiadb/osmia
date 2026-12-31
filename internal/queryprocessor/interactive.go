@@ -154,7 +154,7 @@ func (p *Processor) interactiveDeps(h *inflight.Handle, targetShard ids.ShardID,
 				privileges:   ca.Privileges,
 				nonLifecycle: ca.NonLifecycle,
 				audits:       ca.Audits,
-			})
+			}, commitEffects{})
 			if c, ok := errors.AsType[conflictError](err); ok {
 				return opt.None[commitrequest.CommitPos](), 0, p.conflicted(ctx, tx.Preconditions(), c, ta)
 			}

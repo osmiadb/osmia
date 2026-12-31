@@ -431,7 +431,7 @@ func (p *Processor) setOutboxPausedOnce(ctx context.Context, pause bool, class b
 		privileges: []idempotency.PrivilegeEntry{idempotency.AdminPrivilege()},
 		audits:     audits,
 	}
-	cr, err := p.commitCatalog(ctx, tx, p.adj.Commit, controlDiskFullPolicy(class), ca)
+	cr, err := p.commitCatalog(ctx, tx, p.adj.Commit, controlDiskFullPolicy(class), ca, commitEffects{})
 	if err != nil {
 		return ControlResult{}, 0, err
 	}
@@ -704,7 +704,7 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, class bind
 		privileges: privs,
 		audits:     audits,
 	}
-	cr, err := p.commitCatalog(ctx, tx, p.adj.Commit, controlDiskFullPolicy(class), ca)
+	cr, err := p.commitCatalog(ctx, tx, p.adj.Commit, controlDiskFullPolicy(class), ca, commitEffects{})
 	if err != nil {
 		return ControlResult{}, nil, 0, err
 	}

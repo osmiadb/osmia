@@ -123,7 +123,7 @@ func (m failingMetaClient) ReadBound(context.Context) (ids.LeaseEpoch, error) {
 	return 0, m.err
 }
 
-func (m failingMetaClient) Sync(context.Context, ids.ShardID, ids.LeaseEpoch, map[ids.ObjectID]ids.LeaseEpoch, []ids.ObjectID) error {
+func (m failingMetaClient) Sync(context.Context, ids.ShardID, ids.LeaseEpoch, map[ids.ObjectID]ids.LeaseEpoch, []ids.ObjectID, joblease.SyncMode) error {
 	return m.err
 }
 
@@ -585,7 +585,7 @@ func TestPurgeTenantDeletesJobKeysZeroReadsAndSyncsLeases(t *testing.T) {
 	recAdj := &recordingAdj{Adjudicator: tenantProc.adj}
 	tenantProc.router = barrier
 	tenantProc.adj = recAdj
-	tenantProc.leases = joblease.NewTracker(shardID, false, metaLeaseClient{router: router}, openLeaseView(tenantProc))
+	tenantProc.leases = joblease.NewTracker(shardID, false, metaLeaseClient{router: router}, openLeaseView(tenantProc), nil)
 
 	tn1, err := tkString(tenantProc, "t1")
 	if err != nil {
@@ -812,7 +812,7 @@ func TestPurgeTenantDeletesJobKeysZeroReadsAndSyncsLeases(t *testing.T) {
 	_ = v.Close()
 
 	// Failed post-commit Meta lease sync must NOT fail a committed PURGE TENANT.
-	tenantProc.leases = joblease.NewTracker(shardID, false, failingMetaClient{err: dberr.New(reasons.LeaderUnavailable, "meta down")}, openLeaseView(tenantProc))
+	tenantProc.leases = joblease.NewTracker(shardID, false, failingMetaClient{err: dberr.New(reasons.LeaderUnavailable, "meta down")}, openLeaseView(tenantProc), nil)
 	actKey2Only := seedActiveDMLJob(t, tenantProc, tn2, testJobID(t, 0x09), onlyTbl, epOnly, jobfmt.DMLRegistrationUnbound{}, jobfmt.StatusRunning{}, 0)
 	if err := tenantProc.Transaction(t.Context(), Begin{Tenant: tn2, Cap: internalcap.MintLoopbackDataTx()}, func(it *Interactive) (End, error) {
 		_, eerr := it.Execute(step("PURGE TENANT FORCE"))
@@ -834,7 +834,7 @@ func TestPurgeTenantDeletesJobKeysZeroReadsAndSyncsLeases(t *testing.T) {
 	}
 
 	// Interactive PURGE TENANT FORCE releases surviving 1->0 lease when Meta is reachable.
-	tenantProc.leases = joblease.NewTracker(shardID, false, metaLeaseClient{router: router}, openLeaseView(tenantProc))
+	tenantProc.leases = joblease.NewTracker(shardID, false, metaLeaseClient{router: router}, openLeaseView(tenantProc), nil)
 	if err := tenantProc.Transaction(t.Context(), Begin{Tenant: tn2, Cap: internalcap.MintLoopbackDataTx()}, func(it *Interactive) (End, error) {
 		_, eerr := it.Execute(step("PURGE TENANT FORCE"))
 		return Commit, eerr
@@ -895,7 +895,7 @@ func (m *ctxCapturingMetaClient) ReadBound(ctx context.Context) (ids.LeaseEpoch,
 	return bound, nil
 }
 
-func (m *ctxCapturingMetaClient) Sync(context.Context, ids.ShardID, ids.LeaseEpoch, map[ids.ObjectID]ids.LeaseEpoch, []ids.ObjectID) error {
+func (m *ctxCapturingMetaClient) Sync(context.Context, ids.ShardID, ids.LeaseEpoch, map[ids.ObjectID]ids.LeaseEpoch, []ids.ObjectID, joblease.SyncMode) error {
 	m.mu.Lock()
 	m.syncs++
 	m.mu.Unlock()
@@ -949,7 +949,7 @@ func TestKillDuringCommitDoesNotCancelTenantBarrierOrPurge(t *testing.T) {
 				barrier := &recordingBarrierRouter{ShardRouter: f.l.router}
 				f.l.router = barrier
 				meta := &ctxCapturingMetaClient{bound: 1}
-				f.l.leases = joblease.NewTracker("shard_1", false, meta, openLeaseView(f.l))
+				f.l.leases = joblease.NewTracker("shard_1", false, meta, openLeaseView(f.l), nil)
 				var seededKey []byte
 				if tc.purge {
 					seededKey = seedActiveDMLJob(t, f.l, f.tn, testJobID(t, 0x01), tableIDOf(t, f.l, "r"), 1, jobfmt.DMLRegistrationUnbound{}, jobfmt.StatusRunning{}, 1)
@@ -1196,7 +1196,7 @@ func TestPurgeTenantBoundsMetaLeaseSyncAndExcludesItFromCommitMetric(t *testing.
 		recMetrics := &recordingCommitMetrics{}
 		f.l.metrics = recMetrics
 		meta := &ctxCapturingMetaClient{block: true}
-		f.l.leases = joblease.NewTracker("shard_1", false, meta, openLeaseView(f.l))
+		f.l.leases = joblease.NewTracker("shard_1", false, meta, openLeaseView(f.l), nil)
 
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
@@ -1240,7 +1240,7 @@ func TestPurgeTenantBarrierErrorStillSyncsLeasesAndLogsSyncError(t *testing.T) {
 		wantErr := errors.New("tenant drain failed")
 		f.l.router = &recordingBarrierRouter{ShardRouter: f.l.router, err: wantErr}
 		meta := &ctxCapturingMetaClient{bound: 1}
-		f.l.leases = joblease.NewTracker("shard_1", false, meta, openLeaseView(f.l))
+		f.l.leases = joblease.NewTracker("shard_1", false, meta, openLeaseView(f.l), nil)
 		key := seedActiveDMLJob(t, f.l, f.tn, testJobID(t, 0x01), tableIDOf(t, f.l, "r"), 1, jobfmt.DMLRegistrationUnbound{}, jobfmt.StatusRunning{}, 1)
 
 		err := f.run(fencetoken.Digest{}, step("PURGE TENANT FORCE"))
@@ -1269,7 +1269,7 @@ func TestPurgeTenantBarrierErrorStillSyncsLeasesAndLogsSyncError(t *testing.T) {
 		var logBuf bytes.Buffer
 		f.l.logger = logging.New(&logBuf, slog.LevelDebug)
 		f.l.router = &recordingBarrierRouter{ShardRouter: f.l.router}
-		f.l.leases = joblease.NewTracker("shard_1", false, failingMetaClient{err: dberr.New(reasons.LeaderUnavailable, "meta down")}, openLeaseView(f.l))
+		f.l.leases = joblease.NewTracker("shard_1", false, failingMetaClient{err: dberr.New(reasons.LeaderUnavailable, "meta down")}, openLeaseView(f.l), nil)
 		key := seedActiveDMLJob(t, f.l, f.tn, testJobID(t, 0x02), tableIDOf(t, f.l, "r"), 1, jobfmt.DMLRegistrationUnbound{}, jobfmt.StatusRunning{}, 1)
 
 		if err := f.run(fencetoken.Digest{}, step("PURGE TENANT FORCE")); err != nil {
@@ -1492,7 +1492,7 @@ func TestTenantBarrierNotCalledWhenApplyFails(t *testing.T) {
 			barrier := &recordingBarrierRouter{ShardRouter: f.l.router}
 			f.l.router = barrier
 			meta := &ctxCapturingMetaClient{bound: 1}
-			f.l.leases = joblease.NewTracker("shard_1", false, meta, openLeaseView(f.l))
+			f.l.leases = joblease.NewTracker("shard_1", false, meta, openLeaseView(f.l), nil)
 			applied, err := f.l.storage.Applied()
 			if err != nil {
 				t.Fatal(err)
@@ -1547,7 +1547,7 @@ func TestPurgeTenantBarrierDeadlineStillSyncsLeases(t *testing.T) {
 		f := newFenceTest(t)
 		f.l.router = &waitBarrierRouter{ShardRouter: f.l.router}
 		meta := &ctxCapturingMetaClient{bound: 1}
-		f.l.leases = joblease.NewTracker("shard_1", false, meta, openLeaseView(f.l))
+		f.l.leases = joblease.NewTracker("shard_1", false, meta, openLeaseView(f.l), nil)
 		var logBuf bytes.Buffer
 		f.l.logger = logging.New(&logBuf, slog.LevelDebug)
 		seedActiveDMLJob(t, f.l, f.tn, testJobID(t, 0x01), tableIDOf(t, f.l, "r"), 1, jobfmt.DMLRegistrationUnbound{}, jobfmt.StatusRunning{}, 1)
@@ -1579,7 +1579,7 @@ func TestPurgeTenantBarrierDeadlineStillSyncsLeases(t *testing.T) {
 func TestPurgeTenantCorruptOtherTenantLogsCorruptRecord(t *testing.T) {
 	f := newFenceTest(t)
 	meta := &ctxCapturingMetaClient{bound: 1}
-	f.l.leases = joblease.NewTracker("shard_1", false, meta, openLeaseView(f.l))
+	f.l.leases = joblease.NewTracker("shard_1", false, meta, openLeaseView(f.l), nil)
 	key, err := keyspace.ActiveDmlJobKey(keyspace.ForTenant(f.tn.TypeID(), "zz"), testJobID(t, 7))
 	if err != nil {
 		t.Fatal(err)

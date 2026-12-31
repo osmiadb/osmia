@@ -152,6 +152,10 @@ func TestDropSyncInvokesOnDroppedTablesOnBuildAbortedAndBuildAgain(t *testing.T)
 					}
 					return nil
 				},
+				StoppedFor:         nil,
+				AddPendingAudit:    nil,
+				EmitDropKillEvents: nil,
+				NoteDropKillsLeft:  nil,
 			}},
 			WakeTransitions: func() {},
 			WakeRetirement:  func() {},
@@ -168,6 +172,7 @@ func TestDropSyncInvokesOnDroppedTablesOnBuildAbortedAndBuildAgain(t *testing.T)
 					Writes:    nil,
 					Mutations: []logentry.Mutation{logentry.TableDelete{Key: append(keys.ActiveDmlJob.Tag(), byte(callbackCalls))}},
 					Finalize:  nil,
+					Killed:    nil,
 					Committed: func(context.Context) {
 						committedCalls++
 					},
@@ -275,6 +280,10 @@ func TestDropSyncAntiStarvationEscalatesToAlone(t *testing.T) {
 					}
 					return nil
 				},
+				StoppedFor:         nil,
+				AddPendingAudit:    nil,
+				EmitDropKillEvents: nil,
+				NoteDropKillsLeft:  nil,
 			}},
 			WakeTransitions: func() {},
 			WakeRetirement:  func() {},
@@ -287,6 +296,7 @@ func TestDropSyncAntiStarvationEscalatesToAlone(t *testing.T) {
 					Writes:    nil,
 					Mutations: nil,
 					Finalize:  nil,
+					Killed:    nil,
 					Committed: nil,
 				}, nil
 			},
@@ -342,13 +352,17 @@ func TestDropPlanRebuildsDiffPendingFromSameView(t *testing.T) {
 			View:               m.Views().View,
 			WaitCatalogApplied: func(context.Context) error { return nil },
 			WaitAppliedLSN:     func(context.Context, logentry.LSN) error { return nil },
+			StoppedFor:         nil,
+			AddPendingAudit:    nil,
+			EmitDropKillEvents: nil,
+			NoteDropKillsLeft:  nil,
 		}},
 		WakeTransitions: func() {},
 		WakeRetirement:  func() {},
 		WakeOutboxRetry: func() {},
 		ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
 		OnDroppedTables: func(*statemachine.View, ids.ShardID, []ids.ObjectID) (DropJobKillPlan, error) {
-			return DropJobKillPlan{Reads: nil, Writes: nil, Mutations: nil, Finalize: nil, Committed: nil}, nil
+			return DropJobKillPlan{Reads: nil, Writes: nil, Mutations: nil, Finalize: nil, Killed: nil, Committed: nil}, nil
 		},
 	})
 	post, err := s.applyDiff(t.Context(), s.byID["shard_1"], 1, 5, opt.None[ids.Stamp](), []logentry.Mutation{
@@ -408,6 +422,10 @@ func TestDropSyncReleasesTicketAndGateBeforePartnerRelease(t *testing.T) {
 					}
 					return nil
 				},
+				StoppedFor:         nil,
+				AddPendingAudit:    nil,
+				EmitDropKillEvents: nil,
+				NoteDropKillsLeft:  nil,
 			}},
 			WakeTransitions: func() {},
 			WakeRetirement:  func() {},
@@ -419,6 +437,7 @@ func TestDropSyncReleasesTicketAndGateBeforePartnerRelease(t *testing.T) {
 					Writes:    nil,
 					Mutations: nil,
 					Finalize:  nil,
+					Killed:    nil,
 					Committed: func(context.Context) {
 						close(entered)
 						<-proceed
@@ -510,6 +529,10 @@ func TestDropSyncEndsAloneOnEveryExitPath(t *testing.T) {
 							}
 							return nil
 						},
+						StoppedFor:         nil,
+						AddPendingAudit:    nil,
+						EmitDropKillEvents: nil,
+						NoteDropKillsLeft:  nil,
 					}},
 					WakeTransitions: func() {},
 					WakeRetirement:  func() {},
@@ -518,9 +541,9 @@ func TestDropSyncEndsAloneOnEveryExitPath(t *testing.T) {
 					OnDroppedTables: func(*statemachine.View, ids.ShardID, []ids.ObjectID) (DropJobKillPlan, error) {
 						attempts++
 						if mode == "dropped" && aloneObj != nil {
-							return DropJobKillPlan{Reads: nil, Writes: nil, Mutations: nil, Finalize: nil, Committed: nil}, dropErr
+							return DropJobKillPlan{Reads: nil, Writes: nil, Mutations: nil, Finalize: nil, Killed: nil, Committed: nil}, dropErr
 						}
-						return DropJobKillPlan{Reads: nil, Writes: nil, Mutations: nil, Finalize: nil, Committed: nil}, nil
+						return DropJobKillPlan{Reads: nil, Writes: nil, Mutations: nil, Finalize: nil, Killed: nil, Committed: nil}, nil
 					},
 				})
 				err := s.ApplyDelta(ctx, "shard_1", 5, []logentry.Mutation{
@@ -605,6 +628,10 @@ func TestAlreadySyncedReturnsViewCloseErr(t *testing.T) {
 				View:               func() (*statemachine.View, error) { return pinned, nil },
 				WaitCatalogApplied: nil,
 				WaitAppliedLSN:     func(context.Context, logentry.LSN) error { return nil },
+				StoppedFor:         nil,
+				AddPendingAudit:    nil,
+				EmitDropKillEvents: nil,
+				NoteDropKillsLeft:  nil,
 			}},
 			WakeTransitions: func() {},
 			WakeRetirement:  func() {},
@@ -623,6 +650,204 @@ func TestAlreadySyncedReturnsViewCloseErr(t *testing.T) {
 		}
 		if errors.Is(err, errAlreadySynced) {
 			t.Fatalf("applyDiff err = %v unexpectedly wrapped errAlreadySynced", err)
+		}
+	})
+}
+
+func TestDropSyncReplacesKilledSliceHandlesWaitFailureAndUnknownTicket(t *testing.T) {
+	makeJob := func(tail byte) ids.JobID {
+		var raw [ids.JobIDSize]byte
+		raw[0] = 0x01
+		raw[1] = 0x95
+		raw[15] = tail
+		id, err := ids.JobIDFromBytes(raw[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	j1 := makeJob(1)
+	j2 := makeJob(2)
+
+	t.Run("rebuild_replaces_killed_slice_and_wait_failure_emits_and_notes_left", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			m := openCatsyncMachine(t, vfs.NewMem(), "shard")
+			seedTableDescriptor(t, m, 10)
+			var (
+				attempt   int
+				emitted   []ids.JobID
+				notedLeft []ids.JobID
+				committed int
+				waitErr   = errors.New("wait applied failed")
+			)
+			fl := &scriptedLeader{commitFn: func(context.Context, commitrequest.Request) (commitrequest.Answer, error) {
+				attempt++
+				if attempt == 1 {
+					return commitrequest.Answer{Kind: commitrequest.Aborted, LSN: 1}, nil
+				}
+				return commitrequest.Answer{Kind: commitrequest.Committed, LSN: 2}, nil
+			}}
+			s := New(Config{
+				BaseVersion: 0,
+				Meta:        MetaShard{View: m.Views().View, WaitApplied: nil, WaitCatalogApplied: nil, CatalogVersion: nil},
+				DataShards: []Shard{{
+					ID:                 "shard_1",
+					IsGlobal:           false,
+					CatalogVersion:     func() logentry.LSN { return 1 },
+					CommittedLSN:       func() logentry.LSN { return 1 },
+					Leading:            func() (shardcommit.Leader, error) { return fl, nil },
+					Alone:              nil,
+					View:               m.Views().View,
+					WaitCatalogApplied: func(context.Context) error { return nil },
+					WaitAppliedLSN: func(_ context.Context, target logentry.LSN) error {
+						if target == 2 {
+							return waitErr
+						}
+						return nil
+					},
+					StoppedFor:      func(logentry.Term) <-chan struct{} { return make(chan struct{}) },
+					AddPendingAudit: func(logentry.LSN, <-chan struct{}, func(bool)) {},
+					EmitDropKillEvents: func(killed []queryprocessor.KilledJob) {
+						for _, kj := range killed {
+							emitted = append(emitted, kj.JobID)
+						}
+					},
+					NoteDropKillsLeft: func(killed []queryprocessor.KilledJob) {
+						for _, kj := range killed {
+							notedLeft = append(notedLeft, kj.JobID)
+						}
+					},
+				}},
+				WakeTransitions: func() {},
+				WakeRetirement:  func() {},
+				WakeOutboxRetry: func() {},
+				ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
+				OnDroppedTables: func(*statemachine.View, ids.ShardID, []ids.ObjectID) (DropJobKillPlan, error) {
+					jid := j1
+					if attempt >= 1 {
+						jid = j2
+					}
+					return DropJobKillPlan{
+						Reads:     nil,
+						Writes:    nil,
+						Mutations: nil,
+						Finalize:  nil,
+						Killed:    []queryprocessor.KilledJob{{JobID: jid, TableIDs: []ids.ObjectID{10, 20}}},
+						Committed: func(context.Context) { committed++ },
+					}, nil
+				},
+			})
+			err := s.ApplyDelta(t.Context(), "shard_1", 5, []logentry.Mutation{logentry.TableDelete{Key: catalog.DescriptorKey(10)}})
+			if !errors.Is(err, waitErr) {
+				t.Fatalf("ApplyDelta err = %v, want %v", err, waitErr)
+			}
+			if !slices.Equal(emitted, []ids.JobID{j2}) || !slices.Equal(notedLeft, []ids.JobID{j2}) || committed != 0 {
+				t.Fatalf("emitted=%v notedLeft=%v committed=%d, want [%s] [%s] 0", emitted, notedLeft, committed, j2, j2)
+			}
+		})
+	})
+
+	t.Run("unknown_with_ticket_registers_pending_audit_and_handles_applied_and_discarded", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			ticket  logentry.Ticket
+			applied bool
+			wantRun bool
+		}{
+			{name: "applied_true", ticket: logentry.NewTicket(3, 55), applied: true, wantRun: true},
+			{name: "applied_false", ticket: logentry.NewTicket(3, 56), applied: false, wantRun: false},
+			{name: "zero_ticket", ticket: logentry.Ticket{}, applied: true, wantRun: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					m := openCatsyncMachine(t, vfs.NewMem(), "shard")
+					seedTableDescriptor(t, m, 10)
+					var (
+						gotTerm    logentry.Term
+						gotLSN     logentry.LSN
+						registered bool
+						cb         func(bool)
+						emitted    []ids.JobID
+						notedLeft  []ids.JobID
+					)
+					fl := &scriptedLeader{commitFn: func(context.Context, commitrequest.Request) (commitrequest.Answer, error) {
+						return commitrequest.Answer{
+							Kind:   commitrequest.Unknown,
+							Ticket: tc.ticket,
+							Err:    context.Canceled,
+						}, nil
+					}}
+					s := New(Config{
+						BaseVersion: 0,
+						Meta:        MetaShard{View: m.Views().View, WaitApplied: nil, WaitCatalogApplied: nil, CatalogVersion: nil},
+						DataShards: []Shard{{
+							ID:                 "shard_1",
+							IsGlobal:           false,
+							CatalogVersion:     func() logentry.LSN { return 1 },
+							CommittedLSN:       func() logentry.LSN { return 1 },
+							Leading:            func() (shardcommit.Leader, error) { return fl, nil },
+							Alone:              nil,
+							View:               m.Views().View,
+							WaitCatalogApplied: func(context.Context) error { return nil },
+							WaitAppliedLSN:     func(context.Context, logentry.LSN) error { return nil },
+							StoppedFor: func(term logentry.Term) <-chan struct{} {
+								gotTerm = term
+								return make(chan struct{})
+							},
+							AddPendingAudit: func(lsn logentry.LSN, _ <-chan struct{}, emit func(applied bool)) {
+								registered = true
+								gotLSN = lsn
+								cb = emit
+							},
+							EmitDropKillEvents: func(killed []queryprocessor.KilledJob) {
+								for _, kj := range killed {
+									emitted = append(emitted, kj.JobID)
+								}
+							},
+							NoteDropKillsLeft: func(killed []queryprocessor.KilledJob) {
+								for _, kj := range killed {
+									notedLeft = append(notedLeft, kj.JobID)
+								}
+							},
+						}},
+						WakeTransitions: func() {},
+						WakeRetirement:  func() {},
+						WakeOutboxRetry: func() {},
+						ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
+						OnDroppedTables: func(*statemachine.View, ids.ShardID, []ids.ObjectID) (DropJobKillPlan, error) {
+							return DropJobKillPlan{
+								Reads:     nil,
+								Writes:    nil,
+								Mutations: nil,
+								Finalize:  nil,
+								Killed:    []queryprocessor.KilledJob{{JobID: j1, TableIDs: []ids.ObjectID{10, 20}}},
+								Committed: nil,
+							}, nil
+						},
+					})
+					err := s.ApplyDelta(t.Context(), "shard_1", 5, []logentry.Mutation{logentry.TableDelete{Key: catalog.DescriptorKey(10)}})
+					if !errors.Is(err, context.Canceled) {
+						t.Fatalf("ApplyDelta err = %v, want context.Canceled", err)
+					}
+					if tc.ticket.IsZero() {
+						if registered {
+							t.Fatal("zero ticket registered pending audit")
+						}
+						return
+					}
+					if !registered || gotTerm != tc.ticket.Term() || gotLSN != tc.ticket.LSN() {
+						t.Fatalf("registered=%t term=%d lsn=%d, want true %d %d", registered, gotTerm, gotLSN, tc.ticket.Term(), tc.ticket.LSN())
+					}
+					cb(tc.applied)
+					if tc.wantRun {
+						if !slices.Equal(emitted, []ids.JobID{j1}) || !slices.Equal(notedLeft, []ids.JobID{j1}) {
+							t.Fatalf("emitted=%v notedLeft=%v, want [%s]", emitted, notedLeft, j1)
+						}
+					} else if len(emitted) != 0 || len(notedLeft) != 0 {
+						t.Fatalf("discarded callback ran: emitted=%v notedLeft=%v", emitted, notedLeft)
+					}
+				})
+			})
 		}
 	})
 }

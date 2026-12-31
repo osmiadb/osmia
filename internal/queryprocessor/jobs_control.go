@@ -575,7 +575,7 @@ func controlJobOnce(
 			}
 		}
 		txOpen = false
-		cr, err := owner.commitCatalog(ctx, tx, sendFn, commitrequest.DiskFullAdmitClient, ca, evs...)
+		cr, err := owner.commitCatalog(ctx, tx, sendFn, commitrequest.DiskFullAdmitClient, ca, commitEffects{events: evs})
 		if err != nil {
 			if _, isFence := errors.AsType[*commitrequest.FenceRejected](err); isFence {
 				return ControlJobResult{}, true, owner.fenceError(tn, err)
@@ -684,7 +684,7 @@ func controlJobOnce(
 			}
 		}
 		txOpen = false
-		cr, err := owner.commitCatalog(ctx, tx, sendFn, commitrequest.DiskFullRejectClient, ca, evs...)
+		cr, err := owner.commitCatalog(ctx, tx, sendFn, commitrequest.DiskFullRejectClient, ca, commitEffects{events: evs})
 		if err != nil {
 			if _, isFence := errors.AsType[*commitrequest.FenceRejected](err); isFence {
 				return ControlJobResult{}, true, owner.fenceError(tn, err)
@@ -724,7 +724,7 @@ func controlJobOnce(
 						// 0x29 when an earlier failed attempt already removed the local slot
 						// or a leader transition emptied the tracker.
 						if _, rerr := owner.leases.Reconcile(context.WithoutCancel(ctx)); rerr != nil {
-							return ControlJobResult{}, true, mapLeaseErr(rerr)
+							return ControlJobResult{}, true, mapLeaseErr(owner.leases.ShardID(), rerr)
 						}
 					}
 				}
@@ -846,7 +846,11 @@ func controlJobOnce(
 			}
 		}
 		txOpen = false
-		cr, err := owner.commitCatalog(ctx, tx, sendFn, commitrequest.DiskFullAdmitClient, ca, evs...)
+		var killedDML []killedDMLJob
+		if len(dmlTablesToRelease) > 0 {
+			killedDML = []killedDMLJob{{jobID: jobID, tableIDs: dmlTablesToRelease}}
+		}
+		cr, err := owner.commitCatalog(ctx, tx, sendFn, commitrequest.DiskFullAdmitClient, ca, commitEffects{events: evs, killed: killedDML})
 		if err != nil {
 			if _, isFence := errors.AsType[*commitrequest.FenceRejected](err); isFence {
 				return ControlJobResult{}, true, owner.fenceError(tn, err)
@@ -861,6 +865,9 @@ func controlJobOnce(
 			}
 		}
 		if err := owner.router.AwaitJobStopBarrier(ctx, StopOneJob{JobID: jobID, StopSeq: math.MaxUint64}, barrierLSN); err != nil {
+			if len(dmlTablesToRelease) > 0 && owner.leases != nil {
+				owner.leases.NoteJobLeft(jobID, dmlTablesToRelease)
+			}
 			return ControlJobResult{}, true, err
 		}
 		if lerr := releaseKilledDMLJobLease(ctx, owner, jobID, dmlTablesToRelease); lerr != nil {
@@ -1161,16 +1168,20 @@ func jobStateMsg(s jobfmt.JobState) dberr.Msg {
 	}
 }
 
-func emitJobStateChanged(ctx context.Context, logger *logging.Logger, id ids.JobID, kind jobfmt.JobKind, state jobfmt.JobState) {
+func emitJobStateChanged(logger *logging.Logger, id ids.JobID, kind jobfmt.JobKind, state jobfmt.JobState) {
 	if logger == nil {
 		return
 	}
-	logger.Log(context.WithoutCancel(ctx), events.JobStateChanged(dberr.Sprintf("%s", dberr.IdentOf(id)), jobKindMsg(kind), jobStateMsg(state)))
+	// Use context.Background so this non-request lifecycle event cannot inherit
+	// a request trace_id.
+	logger.Log(context.Background(), events.JobStateChanged(dberr.Sprintf("%s", dberr.IdentOf(id)), jobKindMsg(kind), jobStateMsg(state)))
 }
 
-func emitJobFailed(ctx context.Context, logger *logging.Logger, id ids.JobID, kind jobfmt.JobKind) {
+func emitJobFailed(logger *logging.Logger, id ids.JobID, kind jobfmt.JobKind) {
 	if logger == nil {
 		return
 	}
-	logger.Log(context.WithoutCancel(ctx), events.JobFailed(dberr.Sprintf("%s", dberr.IdentOf(id)), jobKindMsg(kind)))
+	// Use context.Background so this non-request lifecycle event cannot inherit
+	// a request trace_id.
+	logger.Log(context.Background(), events.JobFailed(dberr.Sprintf("%s", dberr.IdentOf(id)), jobKindMsg(kind)))
 }

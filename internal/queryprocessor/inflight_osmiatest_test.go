@@ -335,7 +335,7 @@ func TestCommitCatalogSendRunsOnWithoutCancelContext(t *testing.T) {
 	var killErr error
 	workers := testworkers.Start(2, func(i int) error {
 		if i == 0 {
-			_, commitErr = p.commitCatalog(killCtx, tx, send, commitrequest.DiskFullRejectClient, nil)
+			_, commitErr = p.commitCatalog(killCtx, tx, send, commitrequest.DiskFullRejectClient, nil, commitEffects{})
 			return nil
 		}
 		<-enteredSend

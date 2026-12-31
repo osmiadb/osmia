@@ -47,6 +47,7 @@ func jobRunnerConfig(n *Node, metaProc *queryprocessor.Processor) jobrunner.Conf
 		ListShardPendingDDL:         coord.ListShardPendingDDL,
 		ReadShardProgress:           coord.ReadShardProgress,
 		SweepOrphanProgress:         coord.SweepOrphanProgress,
+		SettleShardTableJobLeases:   coord.SettleShardTableJobLeases,
 		PromoteDDLJob:               coord.PromoteDDLJob,
 		FinalizeDDLJob:              coord.FinalizeDDLJob,
 		FailDDLJob:                  coord.FailDDLJob,

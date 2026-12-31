@@ -204,7 +204,7 @@ func TestStartJobReplayBeforeBindConflictLimitDryRunAndObservability(t *testing.
 			t.Fatal(err)
 		}
 	}
-	if _, err := l.commitCatalog(t.Context(), tx, l.adj.Commit, commitrequest.DiskFullAllowInternal, nil); err != nil {
+	if _, err := l.commitCatalog(t.Context(), tx, l.adj.Commit, commitrequest.DiskFullAllowInternal, nil, commitEffects{}); err != nil {
 		t.Fatal(err)
 	}
 	_, _, err = l.StartJob(t.Context(), StartJobRequest{
@@ -441,7 +441,7 @@ func TestSharedAddIndexResidualRowIDAndChunkFenceAndOrphanSweep(t *testing.T) {
 	if err := tx.Put(orphanKey, orphanVal); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := l.commitCatalog(t.Context(), tx, l.adj.Commit, commitrequest.DiskFullAllowInternal, nil); err != nil {
+	if _, err := l.commitCatalog(t.Context(), tx, l.adj.Commit, commitrequest.DiskFullAllowInternal, nil, commitEffects{}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := l.Control(t.Context(), "PAUSE BACKGROUND", nil, internalcap.MintLoopbackControl()); err != nil {

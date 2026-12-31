@@ -67,7 +67,7 @@ func TestMetaLeaseAcquireReleaseAndSync(t *testing.T) {
 		t.Fatal(err)
 	}
 	bound := ids.LeaseEpoch(boundLSN)
-	deleted, err := coord.SyncShardTableJobLeases(t.Context(), "shard_1", bound, map[ids.ObjectID]ids.LeaseEpoch{tblID: ep3 + 10}, nil)
+	deleted, err := coord.SyncShardTableJobLeases(t.Context(), "shard_1", bound, map[ids.ObjectID]ids.LeaseEpoch{tblID: ep3 + 10}, nil, joblease.SyncForeground)
 	if err != nil || deleted != 1 {
 		t.Fatalf("SyncShardTableJobLeases = (%d, %v), want (1, nil)", deleted, err)
 	}
@@ -87,7 +87,7 @@ func TestMetaLeaseAcquireReleaseAndSync(t *testing.T) {
 	if err != nil || ep5 <= ep4 {
 		t.Fatalf("Acquire tblID after bound = (%d, %v), want > %d", ep5, err, ep4)
 	}
-	deleted, err = coord.SyncShardTableJobLeases(t.Context(), "shard_1", bound, map[ids.ObjectID]ids.LeaseEpoch{tblID: ep3 + 10}, nil)
+	deleted, err = coord.SyncShardTableJobLeases(t.Context(), "shard_1", bound, map[ids.ObjectID]ids.LeaseEpoch{tblID: ep3 + 10}, nil, joblease.SyncForeground)
 	if err != nil || deleted != 0 {
 		t.Fatalf("bounded Sync = (%d, %v), want (0, nil)", deleted, err)
 	}
@@ -129,7 +129,7 @@ func TestDropTableReconcilesOrphanLeaseAndReportsSmallestJobID(t *testing.T) {
 		meta:        procShard{Shard: e.router.meta, proc: e.query},
 		global:      procShard{Shard: e.router.global, proc: e.query},
 		data:        []Shard{procShard{Shard: e.router.dataShards[0], proc: tenantProc}},
-	}}, openLeaseView(tenantProc))
+	}}, openLeaseView(tenantProc), nil)
 	e.query.router = &twoJobRouter{
 		ShardRouter: e.router,
 		meta:        procShard{Shard: e.router.meta, proc: e.query},
@@ -369,7 +369,7 @@ func TestReconcileResetMapsToLeaderUnavailable(t *testing.T) {
 	tenantProc.leases = joblease.NewTracker(shardID, false, metaLeaseClient{router: router}, func(ctx context.Context) (joblease.View, error) {
 		ResetTableJobLeases(tenantProc)
 		return innerOpen(ctx)
-	})
+	}, nil)
 	e.query.router = router
 	defer func() { e.query.router = e.router }()
 
@@ -421,7 +421,7 @@ func TestCheckCrossTenantDMLSlotRecordsSpanAndConflictsWithAcquire(t *testing.T)
 		_ = tx.Close()
 		t.Fatal(err)
 	}
-	_, err = metaProc.commitCatalog(t.Context(), tx, metaProc.adj.Commit, commitrequest.DiskFullAllowInternal, nil)
+	_, err = metaProc.commitCatalog(t.Context(), tx, metaProc.adj.Commit, commitrequest.DiskFullAllowInternal, nil, commitEffects{})
 	if _, ok := errors.AsType[conflictError](err); !ok {
 		t.Fatalf("commit after concurrent Acquire = %v, want conflictError", err)
 	}
@@ -467,7 +467,7 @@ func commitDirectKV(t *testing.T, p *Processor, puts ...logentry.TablePut) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := p.commitCatalog(t.Context(), tx, p.adj.Commit, commitrequest.DiskFullAllowInternal, nil); err != nil {
+	if _, err := p.commitCatalog(t.Context(), tx, p.adj.Commit, commitrequest.DiskFullAllowInternal, nil, commitEffects{}); err != nil {
 		t.Fatal(err)
 	}
 }

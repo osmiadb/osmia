@@ -287,6 +287,16 @@ func startNode(cl clusterLog, walGate *gate.Gate, pool *kv.Pool, memory *memlimi
 			View:               sh.machine.Views().View,
 			WaitCatalogApplied: func(ctx context.Context) error { return n.waitShardCatalogApplied(ctx, sh) },
 			WaitAppliedLSN:     func(ctx context.Context, target logentry.LSN) error { return n.waitShardAppliedLSN(ctx, sh, target) },
+			StoppedFor: func(term logentry.Term) <-chan struct{} {
+				return termAdjudicator{n: n, sh: sh}.StoppedFor(term)
+			},
+			AddPendingAudit: sh.pendingAudits.Add,
+			EmitDropKillEvents: func(killed []queryprocessor.KilledJob) {
+				queryprocessor.EmitDropKillEvents(sh.proc, killed)
+			},
+			NoteDropKillsLeft: func(killed []queryprocessor.KilledJob) {
+				queryprocessor.NoteDropKillsLeft(sh.proc, killed)
+			},
 		}
 		streamShards[i] = streamupkeep.Shard{
 			ID:           sh.id,
@@ -426,6 +436,7 @@ func startNode(cl clusterLog, walGate *gate.Gate, pool *kv.Pool, memory *memlimi
 				Writes:    plan.Writes,
 				Mutations: plan.Mutations,
 				Finalize:  plan.Finalize,
+				Killed:    plan.Killed,
 				Committed: committed,
 			}, nil
 		},

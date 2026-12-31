@@ -525,7 +525,7 @@ func TestBuildAgainBackfillWritesNonConflictAndMergeAndSharedRowIDAlloc(t *testi
 	cr, err := p.commitCatalog(t.Context(), writerTx, func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
 		sendCalls++
 		return p.adj.Commit(ctx, req)
-	}, commitrequest.DiskFullAdmitClient, nil)
+	}, commitrequest.DiskFullAdmitClient, nil, commitEffects{})
 	if err != nil || !cr.committed || sendCalls != 2 {
 		t.Fatalf("writer commitCatalog = (cr=%+v, err=%v, calls=%d), want committed in 2 calls", cr, err, sendCalls)
 	}

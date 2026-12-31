@@ -117,7 +117,7 @@ func (m *fakeMeta) Release(ctx context.Context, tableID ids.ObjectID, shardID id
 	return nil
 }
 
-func (m *fakeMeta) Sync(_ context.Context, _ ids.ShardID, bound ids.LeaseEpoch, active map[ids.ObjectID]ids.LeaseEpoch, protected []ids.ObjectID) error {
+func (m *fakeMeta) Sync(_ context.Context, _ ids.ShardID, bound ids.LeaseEpoch, active map[ids.ObjectID]ids.LeaseEpoch, protected []ids.ObjectID, _ SyncMode) error {
 	if m.onSync != nil {
 		m.onSync(bound, active, protected)
 	}
@@ -203,7 +203,7 @@ func TestTracker0To1AndConcurrentWaiterCoalescing(t *testing.T) {
 			meta.leases[tableID] = ep
 			return ep, nil
 		}
-		tr := NewTracker("shard_1", false, meta, emptyView)
+		tr := NewTracker("shard_1", false, meta, emptyView, nil)
 		j1, j2 := makeJobID(t, 1), makeJobID(t, 2)
 		var r1, r2 *Registration
 		w := testworkers.Start(2, func(i int) error {
@@ -237,7 +237,7 @@ func TestTracker0To1AndConcurrentWaiterCoalescing(t *testing.T) {
 func TestTracker1To2BlocksConcurrent1To0Release(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		meta := newFakeMeta()
-		tr := NewTracker("shard_1", false, meta, emptyView)
+		tr := NewTracker("shard_1", false, meta, emptyView, nil)
 		j1, j2 := makeJobID(t, 1), makeJobID(t, 2)
 
 		r1, err := tr.BeginRegistration(t.Context(), j1, []ids.ObjectID{10})
@@ -304,7 +304,7 @@ func TestTracker1To0Before1To2AcquiresNewEpoch(t *testing.T) {
 			}
 			return nil
 		}
-		tr := NewTracker("shard_1", false, meta, emptyView)
+		tr := NewTracker("shard_1", false, meta, emptyView, nil)
 		j1, j2 := makeJobID(t, 1), makeJobID(t, 2)
 		r1, err := tr.BeginRegistration(t.Context(), j1, []ids.ObjectID{10})
 		if err != nil {
@@ -356,7 +356,7 @@ func TestTrackerMultiTableSortedOrderAndRollback(t *testing.T) {
 			meta.leases[tableID] = ep
 			return ep, nil
 		}
-		tr := NewTracker("shard_1", false, meta, emptyView)
+		tr := NewTracker("shard_1", false, meta, emptyView, nil)
 		j1 := makeJobID(t, 1)
 		if _, err := tr.BeginRegistration(t.Context(), j1, []ids.ObjectID{20, 10, 20}); !errors.Is(err, failErr) {
 			t.Fatalf("BeginRegistration err = %v, want %v", err, failErr)
@@ -373,7 +373,7 @@ func TestTrackerMultiTableSortedOrderAndRollback(t *testing.T) {
 func TestTrackerReleasedWhileInflightDoesNotResurrect(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		meta := newFakeMeta()
-		tr := NewTracker("shard_1", false, meta, emptyView)
+		tr := NewTracker("shard_1", false, meta, emptyView, nil)
 		j1 := makeJobID(t, 1)
 		r1, err := tr.BeginRegistration(t.Context(), j1, []ids.ObjectID{10, 20})
 		if err != nil {
@@ -402,7 +402,7 @@ func TestTrackerReleasedWhileInflightDoesNotResurrect(t *testing.T) {
 
 func TestTrackerUnknownOutcomeHandling(t *testing.T) {
 	meta := newFakeMeta()
-	tr := NewTracker("shard_1", false, meta, emptyView)
+	tr := NewTracker("shard_1", false, meta, emptyView, nil)
 	j1, j2 := makeJobID(t, 1), makeJobID(t, 2)
 
 	r1, err := tr.BeginRegistration(t.Context(), j1, []ids.ObjectID{10})
@@ -449,7 +449,7 @@ func TestTrackerReconcileRebuildsProtectsInflightAndReportsSmallest(t *testing.T
 		viewFn := emptyView
 		tr := NewTracker("shard_1", false, meta, func(ctx context.Context) (View, error) {
 			return viewFn(ctx)
-		})
+		}, nil)
 
 		// Hold an in-flight Acquire on table 40 (no epoch yet) while Reconcile scans.
 		acqEntered := make(chan struct{})
@@ -627,7 +627,7 @@ func activeDMLView(t *testing.T, ep ids.LeaseEpoch, jobs ...ids.JobID) memView {
 func TestReconcileSyncDoesNotDeleteOrDowngradeLeaseAcquiredAfterBound(t *testing.T) {
 	t.Run("delete_prevented", func(t *testing.T) {
 		meta := newFakeMeta()
-		tr := NewTracker("shard_1", false, meta, emptyView)
+		tr := NewTracker("shard_1", false, meta, emptyView, nil)
 		if _, err := tr.Reconcile(t.Context()); err != nil {
 			t.Fatal(err)
 		}
@@ -660,7 +660,7 @@ func TestReconcileSyncDoesNotDeleteOrDowngradeLeaseAcquiredAfterBound(t *testing
 		viewFn := emptyView
 		tr := NewTracker("shard_1", false, meta, func(ctx context.Context) (View, error) {
 			return viewFn(ctx)
-		})
+		}, nil)
 		j1, j2 := makeJobID(t, 1), makeJobID(t, 2)
 		r1, err := tr.BeginRegistration(t.Context(), j1, []ids.ObjectID{10})
 		if err != nil {
@@ -705,7 +705,7 @@ func TestReconcileStartsTouchRecordingBeforeOpenView(t *testing.T) {
 	viewFn := emptyView
 	tr := NewTracker("shard_1", false, meta, func(ctx context.Context) (View, error) {
 		return viewFn(ctx)
-	})
+	}, nil)
 	if _, err := tr.Reconcile(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -742,7 +742,7 @@ func TestIndeterminateJobHoldsLeaseUntilReconcile(t *testing.T) {
 	viewFn := emptyView
 	tr := NewTracker("shard_1", false, meta, func(ctx context.Context) (View, error) {
 		return viewFn(ctx)
-	})
+	}, nil)
 	j1, j2 := makeJobID(t, 1), makeJobID(t, 2)
 	r1, err := tr.BeginRegistration(t.Context(), j1, []ids.ObjectID{10})
 	if err != nil {
@@ -868,7 +868,7 @@ func TestFreshAndResetTrackerReconcileBeforeAdmittingRegistration(t *testing.T) 
 		meta.leases[10] = 7
 		tr := NewTracker("shard_1", false, meta, func(context.Context) (View, error) {
 			return activeDMLView(t, 7, jLive), nil
-		})
+		}, nil)
 		r, err := tr.BeginRegistration(t.Context(), jAbort, []ids.ObjectID{10})
 		if err != nil {
 			t.Fatal(err)
@@ -889,7 +889,7 @@ func TestFreshAndResetTrackerReconcileBeforeAdmittingRegistration(t *testing.T) 
 				return activeDMLView(t, 9, jLive), nil
 			}
 			return memView{data: map[string][]byte{}}, nil
-		})
+		}, nil)
 		if _, err := tr.Reconcile(t.Context()); err != nil {
 			t.Fatal(err)
 		}
@@ -915,7 +915,7 @@ func TestReleaseJobAfterReconcileOfInflightClearsCommitted(t *testing.T) {
 	viewFn := emptyView
 	tr := NewTracker("shard_1", false, meta, func(ctx context.Context) (View, error) {
 		return viewFn(ctx)
-	})
+	}, nil)
 	j := makeJobID(t, 1)
 	r, err := tr.BeginRegistration(t.Context(), j, []ids.ObjectID{10})
 	if err != nil {
@@ -941,7 +941,7 @@ func TestReleaseJobAfterReconcileOfInflightClearsCommitted(t *testing.T) {
 func TestRegistrationBoundToTermAcrossReset(t *testing.T) {
 	t.Run("context_cancelled_and_resolve_rejected", func(t *testing.T) {
 		meta := newFakeMeta()
-		tr := NewTracker("shard_1", false, meta, emptyView)
+		tr := NewTracker("shard_1", false, meta, emptyView, nil)
 		r1, err := tr.BeginRegistration(t.Context(), makeJobID(t, 1), []ids.ObjectID{10})
 		if err != nil {
 			t.Fatal(err)
@@ -973,7 +973,7 @@ func TestRegistrationBoundToTermAcrossReset(t *testing.T) {
 
 	t.Run("reset_during_acquire_returns_typed_error_and_releases", func(t *testing.T) {
 		meta := newFakeMeta()
-		tr := NewTracker("shard_1", false, meta, emptyView)
+		tr := NewTracker("shard_1", false, meta, emptyView, nil)
 		if _, err := tr.Reconcile(t.Context()); err != nil {
 			t.Fatal(err)
 		}
@@ -1012,7 +1012,7 @@ func TestReleaseDuringInitialReconcileExcludesKilledJob(t *testing.T) {
 				return nil, err
 			}
 			return v, nil
-		})
+		}, nil)
 		r, err := tr.BeginRegistration(t.Context(), makeJobID(t, 2), []ids.ObjectID{10})
 		if err != nil {
 			t.Fatal(err)
@@ -1054,7 +1054,7 @@ func TestReleaseDuringInitialReconcileExcludesKilledJob(t *testing.T) {
 				return nil, rerr
 			}
 			return v, nil
-		})
+		}, nil)
 		res, err := tr.Reconcile(t.Context())
 		if err != nil {
 			t.Fatal(err)
@@ -1080,7 +1080,7 @@ func TestReleaseDuringInitialReconcileExcludesKilledJob(t *testing.T) {
 		viewFn := emptyView
 		tr := NewTracker("shard_1", false, meta, func(ctx context.Context) (View, error) {
 			return viewFn(ctx)
-		})
+		}, nil)
 		r1, err := tr.BeginRegistration(t.Context(), j1, []ids.ObjectID{10})
 		if err != nil {
 			t.Fatal(err)
@@ -1119,7 +1119,7 @@ func TestResetReturnsErrTrackerReset(t *testing.T) {
 		tr = NewTracker("shard_1", false, meta, func(context.Context) (View, error) {
 			tr.Reset()
 			return emptyView(t.Context())
-		})
+		}, nil)
 		if _, err := tr.Reconcile(t.Context()); !errors.Is(err, ErrTrackerReset) {
 			t.Fatalf("Reconcile err = %v, want ErrTrackerReset", err)
 		}
@@ -1131,7 +1131,7 @@ func TestResetReturnsErrTrackerReset(t *testing.T) {
 		meta.onSync = func(ids.LeaseEpoch, map[ids.ObjectID]ids.LeaseEpoch, []ids.ObjectID) {
 			tr.Reset()
 		}
-		tr = NewTracker("shard_1", false, meta, emptyView)
+		tr = NewTracker("shard_1", false, meta, emptyView, nil)
 		if _, err := tr.Reconcile(t.Context()); !errors.Is(err, ErrTrackerReset) {
 			t.Fatalf("Reconcile err = %v, want ErrTrackerReset", err)
 		}
@@ -1155,7 +1155,7 @@ func TestResolveDropsOpenRegistrationAndCancelsContext(t *testing.T) {
 		{"unknown_indeterminate", OutcomeUnknownIndeterminate{EntryLSN: opt.Some(logentry.LSN(5))}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tr := NewTracker("shard_1", false, newFakeMeta(), emptyView)
+			tr := NewTracker("shard_1", false, newFakeMeta(), emptyView, nil)
 			r, err := tr.BeginRegistration(t.Context(), makeJobID(t, 1), []ids.ObjectID{10})
 			if err != nil {
 				t.Fatal(err)
@@ -1184,7 +1184,7 @@ func TestFailedBeginRegistrationDropsOpenRegistrationAndCancelsContext(t *testin
 		regCtx = ctx
 		return 0, failErr
 	}
-	tr := NewTracker("shard_1", false, meta, emptyView)
+	tr := NewTracker("shard_1", false, meta, emptyView, nil)
 	if _, err := tr.BeginRegistration(t.Context(), makeJobID(t, 1), []ids.ObjectID{10}); !errors.Is(err, failErr) {
 		t.Fatalf("BeginRegistration err = %v, want %v", err, failErr)
 	}
@@ -1220,7 +1220,7 @@ func TestOverlappingReconcilesKeepReleasedJobsUntilLastFinishes(t *testing.T) {
 			t.Errorf("after inner Reconcile: releasedDuringReconcile has %d tables, want 1", n)
 		}
 		return emptyView(t.Context())
-	})
+	}, nil)
 	if _, err := tr.Reconcile(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -1288,7 +1288,7 @@ func TestReconcileWrapsCorruptActiveDMLRecords(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			tr := NewTracker("shard_1", false, newFakeMeta(), func(context.Context) (View, error) {
 				return memView{data: tc.data}, nil
-			})
+			}, nil)
 			_, rerr := tr.Reconcile(t.Context())
 			if !errors.Is(rerr, ErrCorruptRecord) {
 				t.Fatalf("Reconcile err = %v, want ErrCorruptRecord", rerr)
@@ -1300,7 +1300,7 @@ func TestReconcileWrapsCorruptActiveDMLRecords(t *testing.T) {
 		ioErr := errors.New("storage read failed")
 		tr := NewTracker("shard_1", false, newFakeMeta(), func(context.Context) (View, error) {
 			return scanErrView{err: ioErr}, nil
-		})
+		}, nil)
 		_, rerr := tr.Reconcile(t.Context())
 		if !errors.Is(rerr, ioErr) || errors.Is(rerr, ErrCorruptRecord) {
 			t.Fatalf("Reconcile err = %v, want %v without ErrCorruptRecord", rerr, ioErr)

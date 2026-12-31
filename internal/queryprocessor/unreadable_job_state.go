@@ -88,6 +88,14 @@ func unreadableTableDescriptor(shardID ids.ShardID, tableID ids.ObjectID, cause 
 	return newUnreadableJobState(dberr.Sprintf("unreadable %s record for table %d on shard %s", dberr.IdentOf(keys.Descriptor), uint64(tableID), shardMsg(shardID)), cause)
 }
 
+func unreadableTableJobLeaseKey(shardID ids.ShardID, cause error) error {
+	return newUnreadableJobState(dberr.Sprintf("unreadable %s key on shard %s (syncing shard %s)", dberr.IdentOf(keys.TableJobLease), shardMsg(shardmap.MetaID), shardMsg(shardID)), cause)
+}
+
+func unreadableTableJobLease(shardID ids.ShardID, tableID ids.ObjectID, cause error) error {
+	return newUnreadableJobState(dberr.Sprintf("unreadable %s record for table %d on shard %s (syncing shard %s)", dberr.IdentOf(keys.TableJobLease), uint64(tableID), shardMsg(shardmap.MetaID), shardMsg(shardID)), cause)
+}
+
 func readControlState(shardID ids.ShardID, get func([]byte) ([]byte, bool, error)) (catalog.ControlState, error) {
 	raw, found, err := get(keyspace.ControlStateKey())
 	if err != nil || !found {

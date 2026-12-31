@@ -54,9 +54,10 @@ const (
 	Outbox
 	// RowData is the Data Shard of the tenant of the key, or the shard of
 	// the tables without a tenant column for a table without one: the data
-	// of the rows of a table, which are its rows, its row ID map, and the
-	// entries of its indexes and of its unique constraints. The projection
-	// of the SHARED tables holds these keys of each SHARED table.
+	// of the rows of a table, which are its rows, its row ID map, its row
+	// cells, and the entries of its indexes and of its unique constraints.
+	// The projection of the SHARED tables holds these keys of each SHARED
+	// table.
 	RowData
 	// Table is the Data Shard of the tenant of the key, or the shard of the
 	// tables without a tenant column for a table without one: the other
@@ -68,9 +69,10 @@ const (
 	TableCounter
 	// ShardOwned marks a kind whose owning shard is not uniquely routable
 	// through MultiView from key bytes alone because writers and replicas
-	// access it on shard-specific Storage.View()s (and system.jobs reads job
-	// records via MultiView.SystemJobsLookup's per-shard scanSingle). A point
-	// read and a scan through MultiView both return an error.
+	// access it on shard-specific Storage.View()s. A key-routed read through
+	// MultiView (SnapshotLookup* or SnapshotCursor) returns an error.
+	// MultiView.SystemJobsLookup, which gives system.jobs the job records, is
+	// a per-shard read: it scans each shard directly, without key routing.
 	ShardOwned
 )
 

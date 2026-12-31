@@ -51,7 +51,8 @@ func truncateTenant(tx TableWriter, t codec.Table, id tenant.Key) error {
 // txn.Tx.DeleteRanges: the spans of the tenant that belong to no table, and
 // the row data and the counters of the tenant in each table with a tenant
 // column of its tenant type. The non-table spans depend on no table, so the
-// delete has ranges in every catalog.
+// delete has ranges in every catalog. These ranges do not hold the keys that
+// Tx.PurgeStreams removes, such as the events and the outbox.
 func PurgeTenant(id tenant.Key) txn.Ranges { return purge{id: id} }
 
 // purge is the delete of PURGE TENANT of one tenant.
@@ -73,8 +74,9 @@ func somePurgeSpan(fn func(keyspace.Scope) (keyspace.Span, error)) func(keyspace
 
 // purgeNonTableKindSpans gives, for each kind of key, the span of a tenant
 // that PURGE TENANT deletes apart from the tables. opt.Some is that span.
-// opt.None says that the kind has no such span: either the per-table spans
-// remove its keys, or PURGE TENANT does not remove them.
+// opt.None says that the kind has no such span, for one of three reasons: the
+// per-table spans remove its keys, the stream and outbox purge of the commit
+// (Tx.PurgeStreams) removes them, or PURGE TENANT keeps them.
 //
 // exhaustruct in golangci-lint (not the Go compiler) checks keys.Cases.
 var purgeNonTableKindSpans = keys.NewTable(keys.Cases[func(keyspace.Scope) (opt.Val[keyspace.Span], error)]{

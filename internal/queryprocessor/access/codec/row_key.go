@@ -187,11 +187,9 @@ func (t Table) WrittenTenant(values []types.Value) (tenant.Key, error) {
 	return id, nil
 }
 
-// TenantSpans returns the spans of the keys of the rows of the tenant id in
-// the table t, which has a tenant column, with the entries of its indexes,
-// of its unique constraints, and of its row_id_map entries: one span for the
-// rows, then one for each index, one for each unique constraint, and one for
-// row_id_map. It fails when t has no tenant column, or id is the zero ID.
+// TenantSpans returns the spans of the row data of the tenant id in the table
+// t, which has a tenant column. It fails when t has no tenant column, or id is
+// the zero ID.
 func TenantSpans(t *catalog.Table, id tenant.Key) ([]keyspace.Span, error) {
 	if !t.HasTenant() {
 		return nil, fmt.Errorf("the spans of a tenant of the table %d: the table has no tenant column", t.ID)

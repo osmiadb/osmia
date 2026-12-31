@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -25,6 +26,8 @@ import (
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/workload"
 )
@@ -888,4 +891,220 @@ func TestDispatchPathsHonorAwaitParts(t *testing.T) {
 			t.Errorf("history events at /metrics poll = %d, want 0", got)
 		}
 	})
+}
+
+// refusingTxHandler refuses each statement of a Transaction that starts with
+// refuse, and serves a schema of one column that an ALTER TABLE adds: an
+// INSERT fails until that ALTER TABLE ran. It replays each Transaction that
+// has an idempotency key.
+type refusingTxHandler struct {
+	osmiav1connect.UnimplementedDatabaseServiceHandler
+	refuse  string
+	refusal error
+	altered atomic.Bool
+}
+
+const addedCatalogVersion = "34"
+
+func (f *refusingTxHandler) ExecuteTx(_ context.Context, req *osmiav1.ExecuteTxRequest) (*osmiav1.ExecuteTxResponse, error) {
+	if strings.HasPrefix(req.GetSteps()[0].GetSql(), "INSERT") && !f.altered.Load() {
+		return nil, reasonConnectErr(connect.CodeInvalidArgument, reasons.TypeMismatch.Reason())
+	}
+	return &osmiav1.ExecuteTxResponse{Results: []*osmiav1.StepResult{{}}}, nil
+}
+
+func (f *refusingTxHandler) ExecuteCatalogTx(ctx context.Context, _ *osmiav1.ExecuteCatalogTxRequest) (*osmiav1.ExecuteCatalogTxResponse, error) {
+	info, ok := connect.CallInfoForServerContext(ctx)
+	if !ok {
+		return nil, errors.New("no call info")
+	}
+	info.ResponseHeader().Set("x-osmia-catalog-version", addedCatalogVersion)
+	f.altered.Store(true)
+	return &osmiav1.ExecuteCatalogTxResponse{Results: []*osmiav1.StepResult{{}}}, nil
+}
+
+func (f *refusingTxHandler) Transaction(_ context.Context, stream osmiav1connect.DatabaseServiceTransactionServerStream) error {
+	for {
+		req, err := stream.Receive()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+		var resp *osmiav1.TransactionResponse
+		switch {
+		case req.GetBegin() != nil:
+			if req.GetBegin().GetIdempotencyKey() != "" {
+				return stream.Send(committedResp(true))
+			}
+			resp = begunResp()
+		case req.GetExecute() != nil:
+			if strings.HasPrefix(req.GetExecute().GetSql(), f.refuse) {
+				return f.refusal
+			}
+			resp = stepOKResp()
+		case req.GetCommit() != nil:
+			return stream.Send(committedResp(false))
+		default:
+			return fmt.Errorf("unexpected transaction frame: %v", req)
+		}
+		if err := stream.Send(resp); err != nil {
+			return err
+		}
+	}
+}
+
+func reasonConnectErr(code connect.Code, reason string) error {
+	det, err := connectproto.NewErrorDetail(&errdetails.ErrorInfo{Reason: reason})
+	if err != nil {
+		return err
+	}
+	return connect.NewError(code, "refused").WithDetail(det)
+}
+
+func startRefusingTx(t *testing.T, refuse string, refusal error) *serverClient {
+	t.Helper()
+	rpc := connect.NewServer()
+	osmiav1connect.RegisterDatabaseServiceHandler(rpc, &refusingTxHandler{refuse: refuse, refusal: refusal})
+	mux := http.NewServeMux()
+	connecthttp.Mount(mux, rpc)
+	srv := httptest.NewUnstartedServer(mux)
+	var protocols http.Protocols
+	protocols.SetUnencryptedHTTP2(true)
+	srv.Config.Protocols = &protocols
+	srv.Start()
+	t.Cleanup(srv.Close)
+	client, err := newServerClient(srv.Listener.Addr().String(), history.EntryGRPC, authIdentity{})
+	if err != nil {
+		t.Fatalf("newServerClient: %v", err)
+	}
+	t.Cleanup(client.close)
+	return client
+}
+
+func plannedExec(sql string) workload.TxOp {
+	op := workload.ExecuteTxOp("", history.Step{SQL: sql})
+	op.Planned = true
+	return op
+}
+
+func betweenTx(between workload.TxBetween) workload.TxOp {
+	return workload.BetweenTxOp("", []history.Step{{SQL: "SELECT k FROM t"}}, between,
+		func([]history.StepResult) ([]history.Step, bool) {
+			return []history.Step{{SQL: "UPDATE t SET k = 1"}}, false
+		})
+}
+
+func recordedOps(t *testing.T, rec *recorder) []history.Op {
+	t.Helper()
+	ops, err := history.Ops(rec.history())
+	if err != nil {
+		t.Fatalf("history.Ops: %v", err)
+	}
+	return ops
+}
+
+func TestSendRefusedTransactionSendsItsPlannedBetween(t *testing.T) {
+	ddl := plannedExec("ALTER TABLE t ADD COLUMN c Nullable(INT64)")
+	// The barrier returns no catalog version.
+	barrier := plannedExec("SELECT 1")
+	barrier.MinLatestCatalog = true
+	straddle := func(first workload.TxOp, more ...workload.TxOp) workload.TxOp {
+		return betweenTx(workload.NewBetweenStraddle(workload.StraddleUsedPartWrite, first, more...))
+	}
+	for _, tc := range []struct {
+		name string
+		tx   workload.TxOp
+	}{
+		{"straddle", straddle(ddl, barrier)},
+		{"nested_straddle_plain", straddle(betweenTx(workload.NewBetweenPlain(ddl, barrier)))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := startRefusingTx(t, "SELECT", reasonConnectErr(connect.CodeFailedPrecondition, reasons.SnapshotExpired.Reason()))
+			insert := plannedExec("INSERT INTO t VALUES (1, 2)")
+			insert.MinLatestCatalog = true
+			rec := &recorder{}
+			if err := sendAll(t.Context(), client.addr, history.EntryGRPC, authIdentity{}, 0, 0, []workload.TxOp{tc.tx, insert}, rec); err != nil {
+				t.Fatalf("sendAll: %v", err)
+			}
+			ops := recordedOps(t, rec)
+			outer, last := ops[0], ops[len(ops)-1]
+			if outer.Outcome != history.Fail || outer.Reason != reasons.SnapshotExpired.Reason() {
+				t.Fatalf("Transaction ended %s %q, want a refusal", outer.Outcome, outer.Reason)
+			}
+			for _, op := range ops[1:] {
+				if op.Invoked <= outer.Ended {
+					t.Errorf("operation %d started at event %d, before the Transaction ended at %d", op.ID, op.Invoked, outer.Ended)
+				}
+			}
+			for i := range ops {
+				if _, ok := checkcore.StraddleOf(ops, i); ok {
+					t.Errorf("operation %d counts as a straddle", i)
+				}
+			}
+			if got, _ := last.Request.MinCatalogVersion.Get(); got != addedCatalogVersion {
+				t.Errorf("the next request asks for the catalog version %q, want %q", got, addedCatalogVersion)
+			}
+			at := slices.IndexFunc(ops, func(op history.Op) bool {
+				steps := op.Request.Steps()
+				return len(steps) == 1 && steps[0].SQL == barrier.Steps()[0].SQL
+			})
+			if at < 0 {
+				t.Fatal("the barrier of the between-sequence was not sent")
+			}
+			if got, _ := ops[at].Request.MinCatalogVersion.Get(); got != addedCatalogVersion {
+				t.Errorf("the barrier asks for the catalog version %q, want %q", got, addedCatalogVersion)
+			}
+			if vs := check.CheckOnlineChanges(nil, ops, nil, nil, nil); len(vs) != 0 {
+				t.Errorf("violations: %v", vs)
+			}
+		})
+	}
+}
+
+func TestSendTransactionSendsBetweenAtMostOnce(t *testing.T) {
+	ddl := plannedExec("ALTER TABLE t ADD COLUMN c Nullable(INT64)")
+	straddle := workload.NewBetweenStraddle(workload.StraddleUsedPartWrite, ddl)
+	expired := reasonConnectErr(connect.CodeFailedPrecondition, reasons.SnapshotExpired.Reason())
+	cut := betweenTx(straddle)
+	body, ok := cut.Transaction()
+	if !ok {
+		t.Fatal("BetweenTxOp is no Transaction")
+	}
+	body.Cut = opt.Some(workload.NewCutAtStep(1, false))
+	cut.Body = body
+	replayed := betweenTx(straddle)
+	body, ok = replayed.Transaction()
+	if !ok {
+		t.Fatal("BetweenTxOp is no Transaction")
+	}
+	body.Idempotency = opt.Some(workload.TxIdempotency{Key: "replayed", TTLSeconds: workload.LongTTLSeconds, Fingerprint: ""})
+	replayed.Body = body
+	for _, tc := range []struct {
+		name    string
+		tx      workload.TxOp
+		refuse  string
+		refusal error
+		want    int
+	}{
+		{"forced", betweenTx(workload.NewBetweenForced("forced", ddl)), "SELECT", expired, 0},
+		{"fence_race", betweenTx(workload.NewBetweenFenceRace("fence", ddl)), "SELECT", expired, 0},
+		{"no_answer", betweenTx(straddle), "SELECT", reasonConnectErr(connect.CodeUnavailable, reasons.LeaderUnavailable.Reason()), 0},
+		{"error_without_reason", betweenTx(straddle), "SELECT", connect.NewError(connect.CodeUnavailable, "gone"), 0},
+		{"cut", cut, "never", expired, 0},
+		{"replayed", replayed, "never", expired, 0},
+		{"refused_after_between", betweenTx(straddle), "UPDATE", expired, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := startRefusingTx(t, tc.refuse, tc.refusal)
+			rec := &recorder{}
+			if _, _, _, err := client.sendOp(t.Context(), 0, 0, tc.tx, "", rec); err != nil {
+				t.Fatalf("sendOp: %v", err)
+			}
+			if got := len(recordedOps(t, rec)) - 1; got != tc.want {
+				t.Errorf("sent %d requests of the between-sequence, want %d", got, tc.want)
+			}
+		})
+	}
 }

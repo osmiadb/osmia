@@ -291,7 +291,7 @@ func checkTables(invariant, what string, commits []history.Commit, got TableStat
 		w, inModel := want[k]
 		g, inLayer := got.Tables[k]
 		switch {
-		case isColumnarKey([]byte(k)):
+		case history.IsColumnarKey([]byte(k)):
 			// The State Machine writes the keys of the projection of its
 			// tables on its own, with no entry.
 		case !inLayer:

@@ -567,3 +567,99 @@ func TestTheKeyOfARowTakesItsTenantTypeFromTheTable(t *testing.T) {
 		}
 	}
 }
+
+var objectCatalogSink bool
+
+func TestIsObjectCatalogKey(t *testing.T) {
+	for _, k := range keys.Kinds() {
+		want := k == keys.Descriptor || k == keys.Name
+		longKey := append(k.Tag(), make([]byte, 48)...)
+		for _, sample := range [][]byte{k.Tag(), append(k.Tag(), 0x01, 0xff), longKey} {
+			if got := keyspace.IsObjectCatalogKey(sample); got != want {
+				t.Errorf("IsObjectCatalogKey(%x) for %s = %t, want %t", sample, k.Name(), got, want)
+			}
+		}
+	}
+	for _, sample := range [][]byte{nil, {}, {0x00}, {0x07}, {0x0a}, {0xff}, append([]byte{0x07}, make([]byte, 48)...), append([]byte{0x0a}, make([]byte, 48)...)} {
+		if keyspace.IsObjectCatalogKey(sample) {
+			t.Errorf("IsObjectCatalogKey(%x) = true, want false", sample)
+		}
+	}
+	longMatch := append(keys.Name.Tag(), make([]byte, 48)...)
+	longMiss := append(keys.IdCounter.Tag(), make([]byte, 48)...)
+	if allocs := testing.AllocsPerRun(100, func() { objectCatalogSink = keyspace.IsObjectCatalogKey(longMatch) }); allocs != 0 {
+		t.Errorf("IsObjectCatalogKey(match, len>32) allocated %.1f times/op, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(100, func() { objectCatalogSink = keyspace.IsObjectCatalogKey(longMiss) }); allocs != 0 {
+		t.Errorf("IsObjectCatalogKey(miss, len>32) allocated %.1f times/op, want 0", allocs)
+	}
+}
+
+func TestOverlapsObjectCatalog(t *testing.T) {
+	pad := make([]byte, 48)
+	longDescLo := append(keys.Descriptor.Tag(), pad...)
+	longDescHi := append(append(keys.Descriptor.Tag(), pad...), 0x01)
+	longNameLo := append(keys.Name.Tag(), pad...)
+	longNameHi := append(append(keys.Name.Tag(), pad...), 0x01)
+	longMissLo := append(keys.IdCounter.Tag(), pad...)
+	longMissHi := append(append(keys.IdCounter.Tag(), pad...), 0x01)
+
+	tests := []struct {
+		name         string
+		lower, upper []byte
+		want         bool
+	}{
+		{"before descriptor", []byte{0x07}, []byte{0x08}, false},
+		{"nil lower before descriptor", nil, []byte{0x08}, false},
+		{"nil lower into descriptor", nil, []byte{0x08, 0x00}, true},
+		{"exact descriptor", keys.Descriptor.Tag(), keys.Descriptor.End(), true},
+		{"subrange descriptor", []byte{0x08, 0x05}, []byte{0x08, 0x06}, true},
+		{"descriptor high boundary", []byte{0x08, 0xff}, []byte{0x09}, true},
+		{"exact name", keys.Name.Tag(), keys.Name.End(), true},
+		{"subrange name", []byte{0x09, 0x01}, []byte{0x09, 0x02}, true},
+		{"name high boundary", []byte{0x09, 0xff}, []byte{0x0a}, true},
+		{"both descriptor and name", keys.Descriptor.Tag(), keys.Name.End(), true},
+		{"spanning both from before", []byte{0x07}, []byte{0x0b}, true},
+		{"spanning midpoint", []byte{0x08, 0x50}, []byte{0x09, 0x50}, true},
+		{"unbounded from nil", nil, nil, true},
+		{"unbounded from descriptor", keys.Descriptor.Tag(), nil, true},
+		{"unbounded from name", keys.Name.Tag(), nil, true},
+		{"unbounded from inside name", []byte{0x09, 0x50}, nil, true},
+		{"unbounded from before", []byte{0x07}, nil, true},
+		{"unbounded after name", keys.Name.End(), nil, false},
+		{"unbounded far after name", []byte{0x0a, 0x00}, nil, false},
+		{"after name", []byte{0x0a}, []byte{0x0b}, false},
+		{"empty at descriptor", keys.Descriptor.Tag(), keys.Descriptor.Tag(), false},
+		{"empty inside name", []byte{0x09, 0x01}, []byte{0x09, 0x01}, false},
+		{"empty nil to empty slice", nil, []byte{}, false},
+		{"empty slice to empty slice", []byte{}, []byte{}, false},
+		{"inverted descriptor to empty slice", keys.Descriptor.Tag(), []byte{}, false},
+		{"inverted name before descriptor", keys.Name.Tag(), keys.Descriptor.Tag(), false},
+		{"inverted inside descriptor", []byte{0x08, 0x05}, []byte{0x08, 0x04}, false},
+		{"inverted after to before", []byte{0x0a}, []byte{0x07}, false},
+		{"long descriptor overlap", longDescLo, longDescHi, true},
+		{"long name overlap", longNameLo, longNameHi, true},
+		{"long miss disjoint", longMissLo, longMissHi, false},
+	}
+	for _, tc := range tests {
+		if got := keyspace.OverlapsObjectCatalog(tc.lower, tc.upper); got != tc.want {
+			t.Errorf("%s: OverlapsObjectCatalog(%x, %x) = %t, want %t", tc.name, tc.lower, tc.upper, got, tc.want)
+		}
+	}
+
+	allocChecks := []struct {
+		name         string
+		lower, upper []byte
+	}{
+		{"overlap_gt32", longNameLo, longNameHi},
+		{"miss_gt32", longMissLo, longMissHi},
+		{"unbounded_gt32", longMissLo, nil},
+	}
+	for _, tc := range allocChecks {
+		if allocs := testing.AllocsPerRun(100, func() {
+			objectCatalogSink = keyspace.OverlapsObjectCatalog(tc.lower, tc.upper)
+		}); allocs != 0 {
+			t.Errorf("%s allocated %.1f times/op, want 0", tc.name, allocs)
+		}
+	}
+}

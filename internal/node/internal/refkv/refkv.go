@@ -295,20 +295,6 @@ func (s *Store) empty() (bool, error) {
 	return err == nil, err
 }
 
-func refCatalogWatchKind(key []byte) bool {
-	k, ok := keys.KindOf(key)
-	return ok && (k == keys.Descriptor || k == keys.Name)
-}
-
-func overlapsRefCatalogWatchKind(lower, upper []byte) bool {
-	for _, k := range [2]keys.Kind{keys.Descriptor, keys.Name} {
-		if bytes.Compare(lower, k.End()) < 0 && (upper == nil || bytes.Compare(k.Tag(), upper) < 0) {
-			return true
-		}
-	}
-	return false
-}
-
 // change describes the projection mutations and SHARED write ranges of one
 // Global Shard entry.
 type change struct {
@@ -365,15 +351,15 @@ func (s *Store) changeOf(e logentry.Entry) (change, error) {
 			c.catalog = true
 			switch m := m.(type) {
 			case logentry.TablePut:
-				if refCatalogWatchKind(m.Key) {
+				if keyspace.IsObjectCatalogKey(m.Key) {
 					c.writes = append(c.writes, commitrequest.Point(m.Key))
 				}
 			case logentry.TableDelete:
-				if refCatalogWatchKind(m.Key) {
+				if keyspace.IsObjectCatalogKey(m.Key) {
 					c.writes = append(c.writes, commitrequest.Point(m.Key))
 				}
 			case logentry.TableDeleteRange:
-				if overlapsRefCatalogWatchKind(m.Lower, m.Upper) {
+				if keyspace.OverlapsObjectCatalog(m.Lower, m.Upper) {
 					c.writes = append(c.writes, commitrequest.Range{Lower: bytes.Clone(m.Lower), Upper: bytes.Clone(m.Upper)})
 				}
 			}

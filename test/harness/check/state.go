@@ -242,7 +242,7 @@ func RuleViolationsWithProgress(m history.Model, layout sqlmodel.TenantLayout, p
 			} else if streams[catalog.ObjectID(id)] == nil {
 				vs = append(vs, stateViolation("the state has stream_end key %x of the stream %d, which has no descriptor", kb, id))
 			}
-		case isColumnarKey(kb):
+		case history.IsColumnarKey(kb):
 			kind, id, ok := keyspace.GroupID(kb)
 			switch {
 			case !ok:
@@ -978,7 +978,7 @@ func decodeStateWithProgress(m history.Model, layout sqlmodel.TenantLayout, prog
 				jobRecs[jid] = rec
 			}
 			continue
-		case isColumnarKey(k):
+		case history.IsColumnarKey(k):
 			// The keys of the projection of the tables are local to each
 			// replica: each seals and rewrites on its own time.
 			continue
@@ -1162,10 +1162,4 @@ func canonicalStreamEvent(ev logentry.StreamEvent) string {
 	b.WriteString("|p=")
 	b.WriteString(hex.EncodeToString(ev.Payload.Bytes()))
 	return b.String()
-}
-
-// isColumnarKey reports whether key is a key of the projection of a table:
-// of the kind columnar_part, columnar_watermark, or columnar_mark.
-func isColumnarKey(key []byte) bool {
-	return bytes.HasPrefix(key, keys.ColumnarPart.Tag()) || bytes.HasPrefix(key, keys.ColumnarWatermark.Tag()) || bytes.HasPrefix(key, keys.ColumnarMark.Tag())
 }

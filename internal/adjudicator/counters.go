@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -336,9 +337,10 @@ func (cs *counters) deletedAfter(key []byte, snapshot logentry.LSN) logentry.LSN
 // of a counter that it held at the preload, the request reads again, and
 // decides again.
 
-// checkRaises fails when a raise of raises cannot be made: it is not of a
-// counter of an AUTO_INCREMENT column, its floor is not from 1 up to its
-// limit, or marks has no mark of the value Counter that writes its counter.
+// checkRaises fails when a raise of raises cannot be made: its key is not of
+// a table counter kind (an AUTO_INCREMENT column or the row IDs), its floor is
+// not from 1 up to its limit, or marks has no mark of the value Counter that
+// writes its counter.
 func checkRaises(raises []commitrequest.CounterRaise, marks []commitrequest.Mark) error {
 	if len(raises) == 0 {
 		return nil
@@ -351,8 +353,10 @@ func checkRaises(raises []commitrequest.CounterRaise, marks []commitrequest.Mark
 	}
 	for _, r := range raises {
 		switch kind, ok := keys.KindOf(r.Key); {
-		case !ok || (kind != keys.AutoIncrement && kind != keys.RowIdCounter):
-			return fmt.Errorf("a raise of a counter has a key that is neither %s nor %s", keys.AutoIncrement.Name(), keys.RowIdCounter.Name())
+		case !ok:
+			return errors.New("a raise of a counter has a key of no known kind")
+		case !tablekey.IsCounterKind(kind):
+			return fmt.Errorf("a raise of a counter has a key of kind %s, which is not a table counter kind", kind.Name())
 		case r.Floor == 0 || r.Floor > r.Limit:
 			return fmt.Errorf("a raise of a counter has the floor %d, outside 1 to its limit %d", r.Floor, r.Limit)
 		case !written[string(r.Key)]:

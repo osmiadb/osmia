@@ -11,4 +11,8 @@
 // the encoding that keeps the order of each kind, and the bytes of a bitmap
 // index. A key of a table takes the Tenant of keyspace, and its tenant part
 // is empty when the table has no tenant column.
+//
+// Every table key kind has exactly one Content, which this package owns. Code
+// that treats kinds by what their keys store takes the classification from
+// here.
 package tablekey

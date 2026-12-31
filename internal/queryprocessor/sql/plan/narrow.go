@@ -200,30 +200,46 @@ func (c colConstraintCollector) prefixWidth() int {
 	return w
 }
 
-func (c colConstraintCollector) resolve(def *catalog.Table, includeSemi bool) scanplan.NarrowCols {
+func (c colConstraintCollector) resolve(def *catalog.Table) (width scanplan.NarrowCols, narrowedByOr bool) {
 	baseW := c.prefixWidth()
-	if len(c.ors) == 0 {
-		return scanplan.NarrowedCols(baseW)
-	}
 	best := scanplan.NarrowedCols(baseW)
 	for _, or := range c.ors {
-		w := resolveOrWidth(def, or, c, includeSemi)
+		w := resolveOrWidth(def, or, c)
+		if w.IsNarrowed() {
+			narrowedByOr = true
+		}
 		best = best.And(w)
 	}
-	return best
+	return best, narrowedByOr
 }
 
-func resolveOrWidth(def *catalog.Table, or *OrPred, outer colConstraintCollector, includeSemi bool) scanplan.NarrowCols {
+// resolveOrWidth returns the narrowing width contributed by or given outer.
+// An arm qualifies iff its resolved width is narrowed AND either the arm
+// itself constrains at least one key column before that width or an inner OR
+// of the arm returned a narrowed width. This rejects non-narrowing arms (such
+// as unindexed predicates or gap-blocked trailing columns) while remaining
+// monotone in outer.
+func resolveOrWidth(def *catalog.Table, or *OrPred, outer colConstraintCollector) scanplan.NarrowCols {
 	if len(or.Children) == 0 {
 		return scanplan.Unnarrowed()
 	}
-	outerW := outer.prefixWidth()
 	acc := scanplan.Unnarrowed()
 	for i, arm := range or.Children {
+		self := colConstraintCollector{
+			posToIdx: outer.posToIdx,
+			states:   make([]colNarrowState, len(outer.states)),
+		}
+		self.add(def, arm, false)
 		sub := outer.clone()
-		sub.add(def, arm, includeSemi)
-		armW := sub.resolve(def, includeSemi)
-		if !armW.IsNarrowed() || (outerW > 0 && armW.Cols() <= outerW) {
+		for j, st := range self.states {
+			sub.states[j] = sub.states[j].merge(st)
+		}
+		sub.ors = self.ors
+		armW, innerOrNarrowed := sub.resolve(def)
+		if !armW.IsNarrowed() {
+			return scanplan.Unnarrowed()
+		}
+		if !innerOrNarrowed && !slices.ContainsFunc(self.states[:armW.Cols()], func(st colNarrowState) bool { return st != narrowNone }) {
 			return scanplan.Unnarrowed()
 		}
 		if i == 0 {
@@ -247,7 +263,8 @@ func narrowWidth(def *catalog.Table, key catalog.Key, pred BitmapPredicate) scan
 	}
 	c := newColConstraintCollector(positions)
 	c.add(def, pred, false)
-	return c.resolve(def, false)
+	w, _ := c.resolve(def)
+	return w
 }
 
 // ActiveNarrowWidth returns the leading prefix width of key narrowed by pred
@@ -303,29 +320,638 @@ func ActiveNarrowWidth(def *catalog.Table, key catalog.Key, pred BitmapPredicate
 		})
 	}
 	addActive(pred)
-	return c.resolve(def, false)
+	w, _ := c.resolve(def)
+	return w
 }
 
-// reachableOrderWidths computes all distinct leading prefix widths of key that
-// can be produced depending on which top-level SemiJoinPreds are pulled back,
-// by evaluating ActiveNarrowWidth directly. The returned slice is sorted
-// ascending and always contains at least one entry (the required base width).
+type narrowOrNode struct {
+	arms []narrowArmNode
+}
+
+type narrowArmNode struct {
+	states []colNarrowState
+	ors    []narrowOrNode
+	// firstSelf is the smallest index j with states[j] != narrowNone, or -1.
+	firstSelf int
+}
+
+func compileNarrowOr(def *catalog.Table, posToIdx map[catalog.ColPos]int, or *OrPred) narrowOrNode {
+	arms := make([]narrowArmNode, len(or.Children))
+	for i, arm := range or.Children {
+		c := colConstraintCollector{
+			posToIdx: posToIdx,
+			states:   make([]colNarrowState, len(posToIdx)),
+		}
+		c.add(def, arm, false)
+		first := -1
+		for j, st := range c.states {
+			if st != narrowNone {
+				first = j
+				break
+			}
+		}
+		var ors []narrowOrNode
+		if len(c.ors) > 0 {
+			ors = make([]narrowOrNode, len(c.ors))
+			for k, childOr := range c.ors {
+				ors[k] = compileNarrowOr(def, posToIdx, childOr)
+			}
+		}
+		arms[i] = narrowArmNode{states: c.states, ors: ors, firstSelf: first}
+	}
+	return narrowOrNode{arms: arms}
+}
+
+func mergeStates(dst, a, b []colNarrowState) {
+	for j := range dst {
+		dst[j] = a[j].merge(b[j])
+	}
+}
+
+func prefixWidthOf(states []colNarrowState) int {
+	w := 0
+	for i, st := range states {
+		if st == narrowNone {
+			break
+		}
+		w = i + 1
+		if st == narrowIneq {
+			break
+		}
+	}
+	return w
+}
+
+func evalNarrowArm(arm narrowArmNode, outer []colNarrowState) (width int, innerOrNarrowed bool) {
+	sub := make([]colNarrowState, len(outer))
+	mergeStates(sub, outer, arm.states)
+	best := prefixWidthOf(sub)
+	for _, or := range arm.ors {
+		w := evalNarrowOr(or, sub)
+		if w > 0 {
+			innerOrNarrowed = true
+			if w > best {
+				best = w
+			}
+		}
+	}
+	return best, innerOrNarrowed
+}
+
+func evalNarrowOr(or narrowOrNode, outer []colNarrowState) int {
+	if len(or.arms) == 0 {
+		return 0
+	}
+	acc := 0
+	for _, arm := range or.arms {
+		armW, innerOrNarrowed := evalNarrowArm(arm, outer)
+		if armW == 0 {
+			return 0
+		}
+		if !innerOrNarrowed && (arm.firstSelf < 0 || arm.firstSelf >= armW) {
+			return 0
+		}
+		if armW > acc {
+			acc = armW
+		}
+	}
+	return acc
+}
+
+// reachableOrderWidths computes a sorted, duplicate-free superset of every
+// leading prefix width of key that ActiveNarrowWidth can produce across
+// pullback choices of top-level SemiJoinPreds. SemiJoinPred.Leaf holds no
+// OrPred (it lowers only InQueryForm or TupleInQueryForm), so each semi-join
+// contributes only a column-state vector and groups sharing a state signature
+// are collapsed.
 //
-// When neither base.ors nor any semi-join leaf contains an OrPred,
-// ActiveNarrowWidth is monotone and needs only 2n+2 evaluations: none pulled,
-// all pulled, and for each key column c, (i) every semi-join that does not
-// constrain c and (ii) every semi-join that does not carry equality past c.
-// When OrPreds are present, NarrowCols.Or (max) combined with dropping arms
-// that do not beat outerW makes ActiveNarrowWidth non-monotone, so a
-// column-cap search explores lower states (memoized per cap vector) to find
-// any missing width without dropping widths below baseW. Every recorded width
-// comes from evaluating ActiveNarrowWidth on an actual subset, so no surplus
-// width is ever emitted.
+// Because ActiveNarrowWidth is monotone in pulled-back semi-joins:
+//   - eval(none) is the exact minimum reachable width and eval(all) is the
+//     exact maximum reachable width (including full width n when reachable).
+//   - When base has no OrPred, the 2n+2 probes (none, all, and for each key
+//     column c, classes with states[c] <= narrowNone and <= narrowIneq) are
+//     exact (0 missing, 0 surplus).
+//   - When base has OrPreds, deciding whether an arbitrary intermediate width w
+//     in (minW, maxW) is reachable is NP-complete with multi-column semi-joins
+//     (reduction from Monotone-3-SAT via UNIQUE-tuple semi-joins). To remain
+//     strictly polynomial and 100% sound (0 missing widths, never INTERNAL),
+//     each un-witnessed w in (minW, maxW) undergoes polynomial unit
+//     propagation and arm-targeted greedy witness search; if neither witnesses
+//     nor soundly refutes w, w is emitted conservatively.
 func reachableOrderWidths(def *catalog.Table, key catalog.Key, pred BitmapPredicate) []scanplan.NarrowCols {
+	widths, _, _ := reachableOrderWidthsReport(def, key, pred)
+	return widths
+}
+
+type orderWidthSolver struct {
+	n       int
+	base    narrowArmNode
+	classes [][]colNarrowState
+	seen    []bool
+	evals   int
+}
+
+func (s *orderWidthSolver) evalStates(states []colNarrowState) int {
+	s.evals++
+	w, _ := evalNarrowArm(s.base, states)
+	s.seen[w] = true
+	return w
+}
+
+func (s *orderWidthSolver) statesOfMask(selected []bool) []colNarrowState {
+	st := make([]colNarrowState, s.n)
+	for i, on := range selected {
+		if !on {
+			continue
+		}
+		mergeStates(st, st, s.classes[i])
+	}
+	return st
+}
+
+// reqQualify computes sound necessary lower bounds on the semi-join state
+// vector s so that arm can qualify (with 1 <= armW <= w) under ancestor fixed
+// state anc, assuming must <= s <= maxS.
+func reqQualify(arm narrowArmNode, anc, must, maxS []colNarrowState, w int) (req []colNarrowState, ok bool) {
+	n := len(anc)
+	fixed := make([]colNarrowState, n)
+	mergeStates(fixed, anc, arm.states)
+	mustSub := make([]colNarrowState, n)
+	mergeStates(mustSub, must, fixed)
+	if prefixWidthOf(mustSub) > w {
+		return nil, false
+	}
+	maxSub := make([]colNarrowState, n)
+	mergeStates(maxSub, maxS, fixed)
+
+	var best []colNarrowState
+	update := func(cand []colNarrowState) {
+		if !ok {
+			best = cand
+			ok = true
+			return
+		}
+		for j := range n {
+			best[j] = min(best[j], cand[j])
+		}
+	}
+
+	// Way 1: arm qualifies directly via its own constraint before armW <= w.
+	if arm.firstSelf >= 0 && arm.firstSelf < w {
+		cand := make([]colNarrowState, n)
+		possible := true
+		for j := range arm.firstSelf {
+			if maxSub[j] < narrowEq {
+				possible = false
+				break
+			}
+			if fixed[j] < narrowEq {
+				cand[j] = narrowEq
+			}
+		}
+		if possible {
+			update(cand)
+		}
+	}
+
+	// Way 2: arm qualifies via one of its inner ORs returning in [1, w].
+	for _, or := range arm.ors {
+		if len(or.arms) == 0 {
+			continue
+		}
+		if evalNarrowOr(or, maxSub) == 0 || evalNarrowOr(or, mustSub) > w {
+			continue
+		}
+		cand := make([]colNarrowState, n)
+		allOK := true
+		for _, child := range or.arms {
+			creq, cok := reqQualify(child, fixed, must, maxS, w)
+			if !cok {
+				allOK = false
+				break
+			}
+			mergeStates(cand, cand, creq)
+		}
+		if allOK {
+			update(cand)
+		}
+	}
+	return best, ok
+}
+
+// reqReach computes sound necessary lower bounds on the semi-join state vector
+// s so that node reaches width >= w (with 1 <= width <= w on the winning path)
+// under ancestor fixed state anc, assuming must <= s <= maxS.
+func reqReach(node narrowArmNode, anc, must, maxS []colNarrowState, w int, isRoot bool) (req []colNarrowState, ok bool) {
+	n := len(anc)
+	fixed := make([]colNarrowState, n)
+	mergeStates(fixed, anc, node.states)
+	mustSub := make([]colNarrowState, n)
+	mergeStates(mustSub, must, fixed)
+	maxSub := make([]colNarrowState, n)
+	mergeStates(maxSub, maxS, fixed)
+
+	var best []colNarrowState
+	update := func(cand []colNarrowState) {
+		if !ok {
+			best = cand
+			ok = true
+			return
+		}
+		for j := range n {
+			best[j] = min(best[j], cand[j])
+		}
+	}
+
+	// Way 1: node reaches width >= w via its own prefixWidth.
+	if prefixWidthOf(maxSub) >= w && prefixWidthOf(mustSub) <= w {
+		cand := make([]colNarrowState, n)
+		for j := range w - 1 {
+			if fixed[j] < narrowEq {
+				cand[j] = narrowEq
+			}
+		}
+		if fixed[w-1] < narrowIneq {
+			cand[w-1] = narrowIneq
+		}
+		if isRoot {
+			update(cand)
+		} else if qreq, qok := reqQualify(node, anc, must, maxS, w); qok {
+			mergeStates(cand, cand, qreq)
+			update(cand)
+		}
+	}
+
+	// Way 2: node reaches width >= w via one of its inner ORs.
+	for _, or := range node.ors {
+		if len(or.arms) == 0 {
+			continue
+		}
+		if evalNarrowOr(or, maxSub) < w || evalNarrowOr(or, mustSub) > w {
+			continue
+		}
+		allQual := make([]colNarrowState, n)
+		allOK := true
+		for _, child := range or.arms {
+			creq, cok := reqQualify(child, fixed, must, maxS, w)
+			if !cok {
+				allOK = false
+				break
+			}
+			mergeStates(allQual, allQual, creq)
+		}
+		if !allOK {
+			continue
+		}
+		var someReach []colNarrowState
+		someOK := false
+		for _, child := range or.arms {
+			rreq, rok := reqReach(child, fixed, must, maxS, w, false)
+			if !rok {
+				continue
+			}
+			if !someOK {
+				someReach = rreq
+				someOK = true
+			} else {
+				for j := range n {
+					someReach[j] = min(someReach[j], rreq[j])
+				}
+			}
+		}
+		if someOK {
+			mergeStates(allQual, allQual, someReach)
+			update(allQual)
+		}
+	}
+	return best, ok
+}
+
+type propagateOutcome uint8
+
+const (
+	propagateUndecided propagateOutcome = iota
+	propagateWitnessed
+	propagateRefuted
+)
+
+func (s *orderWidthSolver) propagate(w int, allowed, forced []bool) (propagateOutcome, []colNarrowState, []colNarrowState) {
+	k := len(s.classes)
+	must := make([]colNarrowState, s.n)
+	maxS := make([]colNarrowState, s.n)
+	zeros := make([]colNarrowState, s.n)
+
+	for {
+		clear(must)
+		clear(maxS)
+		for i := range k {
+			if forced[i] {
+				mergeStates(must, must, s.classes[i])
+			}
+			if allowed[i] {
+				mergeStates(maxS, maxS, s.classes[i])
+			}
+		}
+		mw := s.evalStates(must)
+		if mw == w {
+			return propagateWitnessed, must, maxS
+		}
+		if mw > w {
+			return propagateRefuted, must, maxS
+		}
+		xw := s.evalStates(maxS)
+		if xw == w {
+			return propagateWitnessed, must, maxS
+		}
+		if xw < w {
+			return propagateRefuted, must, maxS
+		}
+
+		changed := false
+		tmp := make([]colNarrowState, s.n)
+		for i := range k {
+			if !allowed[i] || forced[i] {
+				continue
+			}
+			mergeStates(tmp, must, s.classes[i])
+			tw := s.evalStates(tmp)
+			if tw == w {
+				return propagateWitnessed, must, maxS
+			}
+			if tw > w {
+				allowed[i] = false
+				changed = true
+			}
+		}
+		if changed {
+			continue
+		}
+
+		req, ok := reqReach(s.base, zeros, must, maxS, w, true)
+		if !ok {
+			return propagateRefuted, must, maxS
+		}
+		for j := range s.n {
+			if req[j] <= must[j] {
+				continue
+			}
+			count := 0
+			only := -1
+			for i := range k {
+				if allowed[i] && !forced[i] && s.classes[i][j] >= req[j] {
+					count++
+					only = i
+					if count > 1 {
+						break
+					}
+				}
+			}
+			if count == 0 {
+				return propagateRefuted, must, maxS
+			}
+			if count == 1 {
+				forced[only] = true
+				changed = true
+			}
+		}
+		if !changed {
+			return propagateUndecided, must, maxS
+		}
+	}
+}
+
+func collectWitnessTargets(node narrowArmNode, anc, must, maxS []colNarrowState, w int, isRoot bool, out *[][]colNarrowState) {
+	n := len(anc)
+	fixed := make([]colNarrowState, n)
+	mergeStates(fixed, anc, node.states)
+	mustSub := make([]colNarrowState, n)
+	mergeStates(mustSub, must, fixed)
+	maxSub := make([]colNarrowState, n)
+	mergeStates(maxSub, maxS, fixed)
+
+	if prefixWidthOf(maxSub) >= w && prefixWidthOf(mustSub) <= w {
+		cand := make([]colNarrowState, n)
+		for j := range w - 1 {
+			if fixed[j] < narrowEq {
+				cand[j] = narrowEq
+			}
+		}
+		if fixed[w-1] < narrowIneq {
+			cand[w-1] = narrowIneq
+		}
+		if isRoot {
+			*out = append(*out, cand)
+		} else if qreq, qok := reqQualify(node, anc, must, maxS, w); qok {
+			mergeStates(cand, cand, qreq)
+			*out = append(*out, cand)
+		}
+	}
+	for _, or := range node.ors {
+		if len(or.arms) == 0 || evalNarrowOr(or, maxSub) < w || evalNarrowOr(or, mustSub) > w {
+			continue
+		}
+		allQual := make([]colNarrowState, n)
+		allOK := true
+		for _, child := range or.arms {
+			creq, cok := reqQualify(child, fixed, must, maxS, w)
+			if !cok {
+				allOK = false
+				break
+			}
+			mergeStates(allQual, allQual, creq)
+		}
+		if !allOK {
+			continue
+		}
+		for _, child := range or.arms {
+			var subTargets [][]colNarrowState
+			collectWitnessTargets(child, fixed, must, maxS, w, false, &subTargets)
+			for _, st := range subTargets {
+				mergeStates(st, st, allQual)
+				*out = append(*out, st)
+			}
+		}
+	}
+}
+
+func (s *orderWidthSolver) greedyCover(w int, allowed, forced []bool, must, target []colNarrowState, preferLeastCollateral bool) bool {
+	k := len(s.classes)
+	selected := slices.Clone(forced)
+	cur := slices.Clone(must)
+	tmp := make([]colNarrowState, s.n)
+
+	for {
+		unsat := 0
+		for j := range s.n {
+			if cur[j] < target[j] {
+				unsat++
+			}
+		}
+		if unsat == 0 {
+			break
+		}
+		bestIdx := -1
+		bestGain := -1
+		bestExtra := s.n + 1
+		for i := range k {
+			if !allowed[i] || selected[i] {
+				continue
+			}
+			gain := 0
+			extra := 0
+			for j := range s.n {
+				if cur[j] < target[j] && s.classes[i][j] >= target[j] {
+					gain++
+				} else if cur[j] < s.classes[i][j] && s.classes[i][j] > target[j] {
+					extra++
+					if j >= w {
+						extra += s.n
+					}
+				}
+			}
+			if gain == 0 {
+				continue
+			}
+			mergeStates(tmp, cur, s.classes[i])
+			tw := s.evalStates(tmp)
+			if tw == w {
+				return true
+			}
+			if tw > w {
+				continue
+			}
+			better := false
+			if bestIdx < 0 {
+				better = true
+			} else if preferLeastCollateral {
+				better = extra < bestExtra || (extra == bestExtra && gain > bestGain)
+			} else {
+				better = gain > bestGain || (gain == bestGain && extra < bestExtra)
+			}
+			if better {
+				bestIdx = i
+				bestGain = gain
+				bestExtra = extra
+			}
+		}
+		if bestIdx < 0 {
+			return false
+		}
+		selected[bestIdx] = true
+		mergeStates(cur, cur, s.classes[bestIdx])
+	}
+
+	// Target is satisfied with evalStates(cur) <= w; greedily add allowed
+	// classes without exceeding w in case an arm needs one more column.
+	for {
+		cw := s.evalStates(cur)
+		if cw == w {
+			return true
+		}
+		added := false
+		for i := range k {
+			if !allowed[i] || selected[i] {
+				continue
+			}
+			mergeStates(tmp, cur, s.classes[i])
+			tw := s.evalStates(tmp)
+			if tw == w {
+				return true
+			}
+			if tw < w && tw >= cw {
+				selected[i] = true
+				copy(cur, tmp)
+				cw = tw
+				added = true
+			}
+		}
+		if !added {
+			return false
+		}
+	}
+}
+
+func (s *orderWidthSolver) findWitness(w int, allowed, forced []bool, must, maxS []colNarrowState) bool {
+	zeros := make([]colNarrowState, s.n)
+	var targets [][]colNarrowState
+	collectWitnessTargets(s.base, zeros, must, maxS, w, true, &targets)
+
+	// Deduplicate targets and also try promoting target[w-1] to narrowEq if
+	// base leaves it below narrowEq.
+	seenTarget := make(map[string]struct{}, len(targets))
+	var uniqueTargets [][]colNarrowState
+	addTarget := func(t []colNarrowState) {
+		b := make([]byte, s.n)
+		for j, st := range t {
+			b[j] = byte(st)
+		}
+		key := string(b)
+		if _, ok := seenTarget[key]; ok {
+			return
+		}
+		seenTarget[key] = struct{}{}
+		uniqueTargets = append(uniqueTargets, t)
+	}
+	for _, t := range targets {
+		addTarget(t)
+		if w > 0 && t[w-1] == narrowIneq {
+			t2 := slices.Clone(t)
+			t2[w-1] = narrowEq
+			addTarget(t2)
+		}
+	}
+	for _, t := range uniqueTargets {
+		if s.greedyCover(w, allowed, forced, must, t, false) {
+			return true
+		}
+		if s.greedyCover(w, allowed, forced, must, t, true) {
+			return true
+		}
+	}
+
+	// Greedy downward strip from allowed: drop classes one at a time while
+	// staying >= w, preferring classes that constrain columns >= w.
+	selected := slices.Clone(allowed)
+	for {
+		dropped := -1
+		bestHigh := -1
+		for i := range len(s.classes) {
+			if !selected[i] || forced[i] {
+				continue
+			}
+			selected[i] = false
+			st := s.statesOfMask(selected)
+			tw := s.evalStates(st)
+			selected[i] = true
+			if tw == w {
+				return true
+			}
+			if tw > w {
+				high := 0
+				for j := w; j < s.n; j++ {
+					if s.classes[i][j] != narrowNone {
+						high++
+					}
+				}
+				if high > bestHigh {
+					bestHigh = high
+					dropped = i
+				}
+			}
+		}
+		if dropped < 0 {
+			break
+		}
+		selected[dropped] = false
+	}
+	return false
+}
+
+func reachableOrderWidthsReport(def *catalog.Table, key catalog.Key, pred BitmapPredicate) (widths []scanplan.NarrowCols, evals int, conservative []int) {
 	baseW := narrowWidth(def, key, pred)
 	positions := keyPositions(def, key)
 	if len(positions) == 0 || pred == nil {
-		return []scanplan.NarrowCols{baseW}
+		return []scanplan.NarrowCols{baseW}, 0, nil
 	}
 	var semis []*SemiJoinPred
 	var collectSemis func(e BitmapPredicate)
@@ -365,203 +991,156 @@ func reachableOrderWidths(def *catalog.Table, key catalog.Key, pred BitmapPredic
 	}
 	collectSemis(pred)
 	if len(semis) == 0 {
-		return []scanplan.NarrowCols{baseW}
+		return []scanplan.NarrowCols{baseW}, 0, nil
 	}
 
-	type semiGroup struct {
-		id     bind.SemiJoinID
-		states []colNarrowState
-		hasOr  bool
-	}
 	base := newColConstraintCollector(positions)
 	base.add(def, pred, false)
 
-	grouped := make(map[bind.SemiJoinID]int, len(semis))
-	var groups []semiGroup
-	semiHasOr := false
+	grouped := make(map[bind.SemiJoinID][]colNarrowState, len(semis))
+	var orderIDs []bind.SemiJoinID
 	for _, sj := range semis {
 		sc := newColConstraintCollector(positions)
 		sc.add(def, sj.Leaf, true)
-		hasOr := len(sc.ors) > 0
-		if idx, ok := grouped[sj.Semi.ID]; ok {
-			for j, st := range sc.states {
-				groups[idx].states[j] = groups[idx].states[j].merge(st)
-			}
-			groups[idx].hasOr = groups[idx].hasOr || hasOr
+		if existing, ok := grouped[sj.Semi.ID]; ok {
+			mergeStates(existing, existing, sc.states)
 		} else {
-			grouped[sj.Semi.ID] = len(groups)
-			groups = append(groups, semiGroup{id: sj.Semi.ID, states: sc.states, hasOr: hasOr})
+			grouped[sj.Semi.ID] = sc.states
+			orderIDs = append(orderIDs, sj.Semi.ID)
 		}
-		if hasOr {
-			semiHasOr = true
-		}
-	}
-	activeGroups := groups[:0]
-	for _, g := range groups {
-		if g.hasOr || slices.ContainsFunc(g.states, func(st colNarrowState) bool { return st != narrowNone }) {
-			activeGroups = append(activeGroups, g)
-		}
-	}
-	groups = activeGroups
-	if len(groups) == 0 {
-		return []scanplan.NarrowCols{baseW}
 	}
 
+	// Collapse distinct semi-join state signatures so identical column-state
+	// contributions are represented once.
 	n := len(positions)
-	seen := make([]bool, n+1)
-	eval := func(pulled map[bind.SemiJoinID]bool) int {
-		w := ActiveNarrowWidth(def, key, pred, pulled).Cols()
-		seen[w] = true
-		return w
+	sigSeen := make(map[string]struct{}, len(orderIDs))
+	var classes [][]colNarrowState
+	buf := make([]byte, n)
+	for _, id := range orderIDs {
+		st := grouped[id]
+		if !slices.ContainsFunc(st, func(x colNarrowState) bool { return x != narrowNone }) {
+			continue
+		}
+		for j, x := range st {
+			buf[j] = byte(x)
+		}
+		sig := string(buf)
+		if _, ok := sigSeen[sig]; ok {
+			continue
+		}
+		sigSeen[sig] = struct{}{}
+		classes = append(classes, st)
+	}
+	if len(classes) == 0 {
+		return []scanplan.NarrowCols{baseW}, 0, nil
 	}
 
-	eval(nil)
-	all := make(map[bind.SemiJoinID]bool, len(groups))
-	for _, g := range groups {
-		all[g.id] = true
+	orNodes := make([]narrowOrNode, len(base.ors))
+	for i, or := range base.ors {
+		orNodes[i] = compileNarrowOr(def, base.posToIdx, or)
 	}
-	eval(all)
+	firstSelf := -1
+	for j, st := range base.states {
+		if st != narrowNone {
+			firstSelf = j
+			break
+		}
+	}
+	solver := orderWidthSolver{
+		n:       n,
+		base:    narrowArmNode{states: base.states, ors: orNodes, firstSelf: firstSelf},
+		classes: classes,
+		seen:    make([]bool, n+1),
+	}
 
-	for c := range n {
-		for _, limit := range [2]colNarrowState{narrowNone, narrowIneq} {
-			pulled := make(map[bind.SemiJoinID]bool, len(groups))
-			for _, g := range groups {
-				if g.states[c] <= limit {
-					pulled[g.id] = true
+	minW := solver.evalStates(make([]colNarrowState, n))
+	allStates := make([]colNarrowState, n)
+	for _, cl := range classes {
+		mergeStates(allStates, allStates, cl)
+	}
+	maxW := solver.evalStates(allStates)
+
+	if maxW > minW {
+		probe := make([]colNarrowState, n)
+		for c := range n {
+			for _, limit := range [2]colNarrowState{narrowNone, narrowIneq} {
+				clear(probe)
+				for _, cl := range classes {
+					if cl[c] <= limit {
+						mergeStates(probe, probe, cl)
+					}
 				}
+				solver.evalStates(probe)
 			}
-			eval(pulled)
 		}
 	}
 
-	hasOr := semiHasOr || len(base.ors) > 0
-	if hasOr {
-		maxTarget := -1
-		missing := 0
-		for w := 1; w < n; w++ {
-			if !seen[w] {
-				maxTarget = w
-				missing++
+	if len(base.ors) > 0 && maxW > minW {
+		k := len(classes)
+		for w := minW + 1; w < maxW; w++ {
+			if solver.seen[w] {
+				continue
 			}
-		}
-		if maxTarget >= 0 {
-			initCap := make([]colNarrowState, maxTarget+1)
-			for j := range initCap {
-				initCap[j] = narrowEq
+			allowed := make([]bool, k)
+			for i := range k {
+				allowed[i] = true
 			}
-			visited := make(map[string]struct{})
-			var orSemiIDs []int
-			if semiHasOr {
-				for idx, g := range groups {
-					if g.hasOr {
-						orSemiIDs = append(orSemiIDs, idx)
-					}
-				}
+			forced := make([]bool, k)
+			outcome, must, maxS := solver.propagate(w, allowed, forced)
+			if outcome != propagateUndecided || solver.seen[w] {
+				continue
 			}
-			var searchSlice func(capVec []colNarrowState, excluded []bool)
-			searchSlice = func(capVec []colNarrowState, excluded []bool) {
-				if missing == 0 {
-					return
+			if solver.findWitness(w, allowed, forced, must, maxS) || solver.seen[w] {
+				continue
+			}
+			// Polynomial 1-step assumption check before falling back to
+			// conservative emission.
+			refuted := false
+			witnessed := false
+			changed := false
+			for i := range k {
+				if !allowed[i] || forced[i] {
+					continue
 				}
-				keyBuf := make([]byte, len(capVec)+len(orSemiIDs))
-				for j, st := range capVec {
-					keyBuf[j] = byte(st)
+				a2 := slices.Clone(allowed)
+				f2 := slices.Clone(forced)
+				f2[i] = true
+				out2, _, _ := solver.propagate(w, a2, f2)
+				if out2 == propagateWitnessed || solver.seen[w] {
+					witnessed = true
+					break
 				}
-				for k, gi := range orSemiIDs {
-					if excluded[gi] {
-						keyBuf[len(capVec)+k] = 1
-					}
-				}
-				vk := string(keyBuf)
-				if _, ok := visited[vk]; ok {
-					return
-				}
-				visited[vk] = struct{}{}
-
-				pulled := make(map[bind.SemiJoinID]bool, len(groups))
-				outerStates := slices.Clone(base.states)
-				var activeOrSemis []int
-				for gi, g := range groups {
-					if g.hasOr && excluded[gi] {
-						continue
-					}
-					ok := true
-					for j, lim := range capVec {
-						if g.states[j] > lim {
-							ok = false
-							break
-						}
-					}
-					if !ok {
-						continue
-					}
-					pulled[g.id] = true
-					for j, st := range g.states {
-						outerStates[j] = outerStates[j].merge(st)
-					}
-					if g.hasOr {
-						activeOrSemis = append(activeOrSemis, gi)
-					}
-				}
-				wasUnseen := false
-				w := ActiveNarrowWidth(def, key, pred, pulled).Cols()
-				if !seen[w] {
-					seen[w] = true
-					if w <= maxTarget {
-						wasUnseen = true
-					}
-				}
-				if wasUnseen {
-					missing--
-					if missing == 0 {
-						return
-					}
-				}
-
-				for j := range maxTarget + 1 {
-					if outerStates[j] <= base.states[j] {
-						continue
-					}
-					nextLim := base.states[j]
-					for _, g := range groups {
-						if pulled[g.id] && g.states[j] < outerStates[j] && g.states[j] > nextLim {
-							nextLim = g.states[j]
-						}
-					}
-					if nextLim >= capVec[j] {
-						continue
-					}
-					nextCap := slices.Clone(capVec)
-					nextCap[j] = nextLim
-					searchSlice(nextCap, excluded)
-					if missing == 0 {
-						return
-					}
-				}
-				for _, gi := range activeOrSemis {
-					nextEx := slices.Clone(excluded)
-					nextEx[gi] = true
-					searchSlice(capVec, nextEx)
-					if missing == 0 {
-						return
-					}
+				if out2 == propagateRefuted {
+					allowed[i] = false
+					changed = true
 				}
 			}
-			var excluded []bool
-			if semiHasOr {
-				excluded = make([]bool, len(groups))
+			if witnessed {
+				continue
 			}
-			searchSlice(initCap, excluded)
+			if changed {
+				outcome, must, maxS = solver.propagate(w, allowed, forced)
+				if outcome == propagateRefuted {
+					refuted = true
+				} else if outcome == propagateWitnessed || solver.seen[w] {
+					continue
+				} else if solver.findWitness(w, allowed, forced, must, maxS) || solver.seen[w] {
+					continue
+				}
+			}
+			if !refuted && !solver.seen[w] {
+				solver.seen[w] = true
+				conservative = append(conservative, w)
+			}
 		}
 	}
 
-	var out []scanplan.NarrowCols
-	for w, ok := range seen {
+	for w, ok := range solver.seen {
 		if ok {
-			out = append(out, scanplan.NarrowedCols(w))
+			widths = append(widths, scanplan.NarrowedCols(w))
 		}
 	}
-	return out
+	return widths, solver.evals, conservative
 }
 
 func rangeColFlags(r Range, pulled map[bind.SemiJoinID]bool, includeAllSemis bool) (eq, ineq []bool, tupEnd []int, hasSemi bool) {

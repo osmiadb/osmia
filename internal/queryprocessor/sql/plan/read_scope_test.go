@@ -728,13 +728,52 @@ func TestReachableWidthsAllSubsets(t *testing.T) {
 		semi := func(id bind.SemiJoinID, leaf BitmapPredicate) BitmapPredicate {
 			return &SemiJoinPred{Semi: bind.SemiJoinRef{ID: id}, Leaf: leaf}
 		}
-		checkOrder := func(name string, pred BitmapPredicate, ids []bind.SemiJoinID) {
+		checkOrder := func(name string, pred BitmapPredicate, ids []bind.SemiJoinID, requireExact bool) (hasConservative bool, consCount int) {
 			t.Helper()
-			got := reachableOrderWidths(def, catalog.PKKey(), pred)
-			want := allSubsetWidths(ids, func(p map[bind.SemiJoinID]bool) int {
-				return ActiveNarrowWidth(def, catalog.PKKey(), pred, p).Cols()
-			})
-			if !slices.Equal(got, want) {
+			got, _, cons := reachableOrderWidthsReport(def, catalog.PKKey(), pred)
+			widths := make([]int, 1<<len(ids))
+			for mask := range 1 << len(ids) {
+				pulled := make(map[bind.SemiJoinID]bool, len(ids))
+				for i, id := range ids {
+					if mask&(1<<i) != 0 {
+						pulled[id] = true
+					}
+				}
+				widths[mask] = ActiveNarrowWidth(def, catalog.PKKey(), pred, pulled).Cols()
+			}
+			// Monotonicity: adding any semi-join must never shrink ActiveNarrowWidth.
+			for mask := range 1 << len(ids) {
+				for i := range len(ids) {
+					if mask&(1<<i) != 0 {
+						continue
+					}
+					next := mask | (1 << i)
+					if widths[next] < widths[mask] {
+						t.Fatalf("%s: ActiveNarrowWidth not monotone: mask %b (%d) -> %b (%d)", name, mask, widths[mask], next, widths[next])
+					}
+				}
+			}
+			seenWant := map[int]bool{}
+			for _, w := range widths {
+				seenWant[w] = true
+			}
+			var want []scanplan.NarrowCols
+			for _, w := range slices.Sorted(func(yield func(int) bool) {
+				for w := range seenWant {
+					if !yield(w) {
+						return
+					}
+				}
+			}) {
+				want = append(want, scanplan.NarrowedCols(w))
+			}
+			// Soundness: zero missing widths across all predicates.
+			for _, ww := range want {
+				if !slices.Contains(got, ww) {
+					t.Fatalf("%s: missing width %v (got=%v want=%v)", name, ww, got, want)
+				}
+			}
+			if requireExact && !slices.Equal(got, want) {
 				var fmtPred func(e BitmapPredicate) string
 				fmtPred = func(e BitmapPredicate) string {
 					switch p := e.(type) {
@@ -764,16 +803,20 @@ func TestReachableWidthsAllSubsets(t *testing.T) {
 				}
 				var masks []string
 				for mask := range 1 << len(ids) {
-					pulled := map[bind.SemiJoinID]bool{}
-					for i, id := range ids {
-						if mask&(1<<i) != 0 {
-							pulled[id] = true
-						}
-					}
-					masks = append(masks, fmt.Sprintf("%b:%d", mask, ActiveNarrowWidth(def, catalog.PKKey(), pred, pulled).Cols()))
+					masks = append(masks, fmt.Sprintf("%b:%d", mask, widths[mask]))
 				}
-				t.Fatalf("%s: baseW=%v evalNil=%v reachableOrderWidths = %v, want exact all-subset widths %v\nmasks=%v\npred=%s", name, narrowWidth(def, catalog.PKKey(), pred), ActiveNarrowWidth(def, catalog.PKKey(), pred, nil), got, want, masks, fmtPred(pred))
+				t.Fatalf("%s: baseW=%v evalNil=%v reachableOrderWidths = %v, want exact all-subset widths %v (cons=%v)\nmasks=%v\npred=%s", name, narrowWidth(def, catalog.PKKey(), pred), ActiveNarrowWidth(def, catalog.PKKey(), pred, nil), got, want, cons, masks, fmtPred(pred))
 			}
+			surplus := 0
+			for _, gw := range got {
+				if !seenWant[gw.Cols()] {
+					surplus++
+				}
+			}
+			if surplus != len(cons) {
+				t.Fatalf("%s: unwitnessed surplus count=%d != conservative=%v (got=%v want=%v)", name, surplus, cons, got, want)
+			}
+			return surplus > 0, surplus
 		}
 
 		// Targeted regression: a IN semi AND b IN semi AND (a, b, c) IN semi -> [0, 1, 2, 3].
@@ -781,7 +824,7 @@ func TestReachableWidthsAllSubsets(t *testing.T) {
 			semi(0, eq(0)),
 			semi(1, eq(1)),
 			semi(2, &PKPred{KeyRange: Range{Columns: []Column{{Tuple: &TupleEq{Order: []int{0, 1, 2}}}, {}, {}}}}),
-		}}, []bind.SemiJoinID{0, 1, 2})
+		}}, []bind.SemiJoinID{0, 1, 2}, true)
 
 		// Targeted multi-OR interaction: (a=1 OR a=2) AND ((c=1 AND d=1) OR (c=2 AND d=2)) AND semi(a) AND semi(b) AND semi(c).
 		checkOrder("multi_or_needs_both_col0_and_col2_excluded", &AndPred{Children: []BitmapPredicate{
@@ -793,41 +836,77 @@ func TestReachableWidthsAllSubsets(t *testing.T) {
 			semi(0, eq(0)),
 			semi(1, eq(1)),
 			semi(2, eq(2)),
-		}}, []bind.SemiJoinID{0, 1, 2})
+		}}, []bind.SemiJoinID{0, 1, 2}, true)
 
-		// Targeted: non-monotone single OR shrinks from 2 (none pulled) to 1 (a pulled).
-		checkOrder("non_monotone_single_or", &AndPred{Children: []BitmapPredicate{
+		// Targeted R3-F1: (a=2 OR (a=1 AND ((c=1 AND d=1) OR c=3))) AND semi(b) AND semi(a) AND semi(c).
+		// Must be strictly monotone and include full width 4 (reachable widths [1, 4]).
+		r3f1Pred := &AndPred{Children: []BitmapPredicate{
+			&OrPred{Children: []BitmapPredicate{
+				eq(0),
+				&AndPred{Children: []BitmapPredicate{
+					eq(0),
+					&OrPred{Children: []BitmapPredicate{
+						&AndPred{Children: []BitmapPredicate{eq(2), eq(3)}},
+						eq(2),
+					}},
+				}},
+			}},
+			semi(0, eq(1)),
+			semi(1, eq(0)),
+			semi(2, eq(2)),
+		}}
+		checkOrder("r3_f1_x4_nested_or", r3f1Pred, []bind.SemiJoinID{0, 1, 2}, true)
+		if got := reachableOrderWidths(def, catalog.PKKey(), r3f1Pred); !slices.Equal(got, []scanplan.NarrowCols{1, 4}) {
+			t.Fatalf("r3_f1_x4_nested_or widths = %v, want [1 4]", got)
+		}
+
+		// Targeted: non-narrowing arm (unindexed col x=99) and gap-blocked arm (c=3 behind a=1) stay at width 1.
+		nonKeyEq := &EqPred{Pos: catalog.ColPos(99)}
+		for _, tc := range []struct {
+			name string
+			pred BitmapPredicate
+		}{
+			{"unindexed_or_arm", &AndPred{Children: []BitmapPredicate{eq(0), &OrPred{Children: []BitmapPredicate{nonKeyEq, eq(1)}}}}},
+			{"gap_blocked_or_arm", &AndPred{Children: []BitmapPredicate{eq(0), &OrPred{Children: []BitmapPredicate{eq(2), eq(1)}}}}},
+		} {
+			if got := ActiveNarrowWidth(def, catalog.PKKey(), tc.pred, nil); got != 1 {
+				t.Fatalf("%s: ActiveNarrowWidth = %v, want 1", tc.name, got)
+			}
+		}
+
+		// Targeted: previously non-monotone single OR is now monotone at width 2.
+		checkOrder("monotone_single_or", &AndPred{Children: []BitmapPredicate{
 			&OrPred{Children: []BitmapPredicate{
 				eq(0),
 				&AndPred{Children: []BitmapPredicate{eq(0), eq(1)}},
 			}},
 			semi(0, eq(0)),
-		}}, []bind.SemiJoinID{0})
+		}}, []bind.SemiJoinID{0}, true)
 
 		// Targeted: shared SemiJoinID across two SemiJoinPreds.
 		checkOrder("shared_semi_id", &AndPred{Children: []BitmapPredicate{
 			semi(0, eq(0)),
 			semi(1, eq(1)),
 			semi(0, eq(2)),
-		}}, []bind.SemiJoinID{0, 1})
+		}}, []bind.SemiJoinID{0, 1}, true)
 
-		// Targeted: nested OrPred inside OrPred arm and OrPred inside SemiJoinPred.Leaf.
-		checkOrder("nested_or_and_semi_or", &AndPred{Children: []BitmapPredicate{
+		// Targeted: nested OrPred inside OrPred arm with non-OR semi-join leaves.
+		checkOrder("nested_or_with_semis", &AndPred{Children: []BitmapPredicate{
 			&OrPred{Children: []BitmapPredicate{
 				&AndPred{Children: []BitmapPredicate{eq(0), &OrPred{Children: []BitmapPredicate{eq(1), eq(2)}}}},
 				eq(0),
 			}},
-			semi(0, &OrPred{Children: []BitmapPredicate{eq(1), eq(2)}}),
+			semi(0, eq(1)),
 			semi(1, eq(0)),
 			semi(2, eq(2)),
-		}}, []bind.SemiJoinID{0, 1, 2})
+		}}, []bind.SemiJoinID{0, 1, 2}, true)
 
 		rng := rand.New(rand.NewPCG(3, 4))
 		var randOr func(depth int) BitmapPredicate
 		randOr = func(depth int) BitmapPredicate {
 			arms := make([]BitmapPredicate, 2)
 			for i := range arms {
-				switch rng.IntN(4) {
+				switch rng.IntN(5) {
 				case 0:
 					arms[i] = eq(rng.IntN(4))
 				case 1:
@@ -838,6 +917,8 @@ func TestReachableWidthsAllSubsets(t *testing.T) {
 					} else {
 						arms[i] = ineq(rng.IntN(4))
 					}
+				case 3:
+					arms[i] = &EqPred{Pos: catalog.ColPos(99)}
 				default:
 					arms[i] = ineq(rng.IntN(4))
 				}
@@ -845,8 +926,80 @@ func TestReachableWidthsAllSubsets(t *testing.T) {
 			return &OrPred{Children: arms}
 		}
 
+		// No-OR and single-column depth-1 OR predicates must be exact (0 missing, 0 surplus).
+		exactNoOr := 0
+		for exactNoOr < 10000 {
+			numTerms := 1 + rng.IntN(6)
+			ch := make([]BitmapPredicate, 0, numTerms)
+			var ids []bind.SemiJoinID
+			nextID := bind.SemiJoinID(0)
+			for range numTerms {
+				p := rng.IntN(4)
+				switch rng.IntN(6) {
+				case 0:
+					ch = append(ch, eq(p))
+				case 1:
+					ch = append(ch, ineq(p))
+				default:
+					id := nextID
+					nextID++
+					ids = append(ids, id)
+					if rng.IntN(4) == 0 {
+						w := 2 + rng.IntN(3)
+						cols := make([]Column, w)
+						cols[0].Tuple = &TupleEq{Order: make([]int, w)}
+						ch = append(ch, semi(id, &PKPred{KeyRange: Range{Columns: cols}}))
+					} else if rng.IntN(3) == 0 {
+						ch = append(ch, semi(id, ineq(p)))
+					} else {
+						ch = append(ch, semi(id, eq(p)))
+					}
+				}
+			}
+			if len(ids) > 6 {
+				continue
+			}
+			checkOrder(fmt.Sprintf("no_or_%d", exactNoOr), &AndPred{Children: ch}, ids, true)
+			exactNoOr++
+		}
+
+		exactSingleCol := 0
+		for exactSingleCol < 10000 {
+			numTerms := 1 + rng.IntN(6)
+			ch := make([]BitmapPredicate, 0, numTerms)
+			var ids []bind.SemiJoinID
+			nextID := bind.SemiJoinID(0)
+			for range numTerms {
+				p := rng.IntN(4)
+				switch rng.IntN(5) {
+				case 0:
+					ch = append(ch, eq(p))
+				case 1:
+					ch = append(ch, ineq(p))
+				case 2:
+					ch = append(ch, randOr(0))
+				default:
+					id := nextID
+					nextID++
+					ids = append(ids, id)
+					if rng.IntN(4) == 0 {
+						ch = append(ch, semi(id, ineq(p)))
+					} else {
+						ch = append(ch, semi(id, eq(p)))
+					}
+				}
+			}
+			if len(ids) > 6 {
+				continue
+			}
+			checkOrder(fmt.Sprintf("single_col_%d", exactSingleCol), &AndPred{Children: ch}, ids, true)
+			exactSingleCol++
+		}
+
 		checked := 0
-		for range 10000 {
+		conservativeCases := 0
+		conservativeWidths := 0
+		for checked < 100000 {
 			numTerms := 1 + rng.IntN(6)
 			ch := make([]BitmapPredicate, 0, numTerms)
 			var ids []bind.SemiJoinID
@@ -868,10 +1021,10 @@ func TestReachableWidthsAllSubsets(t *testing.T) {
 				case 1:
 					ch = append(ch, ineq(p))
 				case 2:
-					ch = append(ch, randOr(1))
+					ch = append(ch, randOr(2))
 				default:
 					id := allocSemi()
-					switch rng.IntN(5) {
+					switch rng.IntN(4) {
 					case 0:
 						w := 2 + rng.IntN(3)
 						cols := make([]Column, w)
@@ -881,11 +1034,7 @@ func TestReachableWidthsAllSubsets(t *testing.T) {
 						// Multi-column leaf carrying ineq on an earlier col and eq on a later col.
 						ch = append(ch, semi(id, &AndPred{Children: []BitmapPredicate{ineq(p), eq(rng.IntN(4))}}))
 					case 2:
-						if rng.IntN(4) == 0 {
-							ch = append(ch, semi(id, randOr(0)))
-						} else {
-							ch = append(ch, semi(id, ineq(p)))
-						}
+						ch = append(ch, semi(id, ineq(p)))
 					default:
 						ch = append(ch, semi(id, eq(p)))
 					}
@@ -894,11 +1043,142 @@ func TestReachableWidthsAllSubsets(t *testing.T) {
 			if len(ids) > 6 {
 				continue
 			}
-			checkOrder(fmt.Sprintf("rand_%d", checked), &AndPred{Children: ch}, ids)
+			hasCons, nCons := checkOrder(fmt.Sprintf("rand_%d", checked), &AndPred{Children: ch}, ids, false)
+			if hasCons {
+				conservativeCases++
+				conservativeWidths += nCons
+			}
 			checked++
 		}
-		if checked < 5000 {
-			t.Fatalf("only checked %d random order cases", checked)
-		}
+		t.Logf("order brute-force: noOrExact=%d singleColDepth1Exact=%d nestedOrTuple=%d conservativeCases=%d conservativeWidths=%d", exactNoOr, exactSingleCol, checked, conservativeCases, conservativeWidths)
 	})
+}
+
+func TestReachableOrderWidthsHighColumnPolynomial(t *testing.T) {
+	const k = 20
+	cat := newMultiTableCat()
+	tbl := catalog.NewTable(995)
+	pkIDs := make([]catalog.ColumnID, k)
+	for i := range k {
+		id, err := tbl.AddColumn(fmt.Sprintf("c%d", i), types.Of(types.Int64))
+		if err != nil {
+			t.Fatal(err)
+		}
+		pkIDs[i] = id
+	}
+	if err := tbl.SetPrimaryKey("_pkey", pkIDs); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range pkIDs {
+		if _, err := tbl.AddIndex(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cat.addTable("x20", tbl)
+
+	sm := catalog.NewTable(996)
+	if _, err := sm.AddColumn("id", types.Of(types.Int64)); err != nil {
+		t.Fatal(err)
+	}
+	if err := sm.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	cat.addTable("sm", sm)
+
+	var parts []string
+	parts = append(parts, "(c0 = 1 OR c0 = 2)", "c19 = 5")
+	for i := 1; i < k-1; i++ {
+		parts = append(parts, fmt.Sprintf("c%d IN (SELECT id FROM sm)", i))
+	}
+	var cols []string
+	for i := range k {
+		cols = append(cols, fmt.Sprintf("c%d", i))
+	}
+	sql := fmt.Sprintf("SELECT %s FROM x20 WHERE %s ORDER BY %s", strings.Join(cols, ", "), strings.Join(parts, " AND "), strings.Join(cols, ", "))
+	p := planWithCat(t, cat, sql, bind.Request{})
+	sc := Scans(p)[0]
+	var planWidths []scanplan.NarrowCols
+	for _, ow := range sc.Bitmap.OrderWidths {
+		planWidths = append(planWidths, ow.Width)
+	}
+	widths, evals, cons := reachableOrderWidthsReport(tbl, catalog.PKKey(), sc.Bitmap.Where)
+
+	var want []scanplan.NarrowCols
+	for w := 1; w <= k-2; w++ {
+		want = append(want, scanplan.NarrowedCols(w))
+	}
+	want = append(want, scanplan.NarrowedCols(k))
+	if !slices.Equal(planWidths, want) || !slices.Equal(widths, want) {
+		t.Fatalf("k=20 planWidths=%v widths=%v, want %v", planWidths, widths, want)
+	}
+	if len(cons) != 0 {
+		t.Fatalf("k=20 emitted conservative widths %v, want none", cons)
+	}
+	const maxEvals = 256
+	if evals > maxEvals {
+		t.Fatalf("k=20 used %d evaluations, want <= %d (polynomial)", evals, maxEvals)
+	}
+	t.Logf("k=20: widths=%d evals=%d conservative=%d", len(widths), evals, len(cons))
+}
+
+func TestReachableOrderWidthsMonotone3SATSound(t *testing.T) {
+	// Monotone-3-SAT reduction instance:
+	//   positive clauses: P0 = {0, 1}, P1 = {1, 2}, P2 = {0, 2}
+	//   negative clause:  N0 = {0, 1, 2}
+	//   columns: [y0, y1, y2, x0, x1, x2, z] (n = 7), target w = 6.
+	def := catalog.NewTable(997)
+	for _, name := range []string{"y0", "y1", "y2", "x0", "x1", "x2", "z"} {
+		if _, err := def.AddColumn(name, types.Of(types.Int64)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := def.SetPrimaryKey("_pkey", []catalog.ColumnID{1, 2, 3, 4, 5, 6, 7}); err != nil {
+		t.Fatal(err)
+	}
+	uq0, err := def.AddUnique("u0", []catalog.ColumnID{1, 3, 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uq1, err := def.AddUnique("u1", []catalog.ColumnID{1, 2, 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uq2, err := def.AddUnique("u2", []catalog.ColumnID{2, 3, 6})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq := func(p int) BitmapPredicate { return &EqPred{Pos: catalog.ColPos(p)} }
+	tupSemi := func(id bind.SemiJoinID, uq catalog.ConstraintID) BitmapPredicate {
+		return &SemiJoinPred{
+			Semi: bind.SemiJoinRef{ID: id},
+			Leaf: &UniquePred{Key: catalog.UniqueKey(uq), KeyRange: Range{Columns: []Column{{Tuple: &TupleEq{Order: []int{0, 1, 2}}}, {}, {}}}},
+		}
+	}
+	pred := &AndPred{Children: []BitmapPredicate{
+		&OrPred{Children: []BitmapPredicate{
+			&AndPred{Children: []BitmapPredicate{eq(3), eq(4), eq(5)}},
+			&AndPred{Children: []BitmapPredicate{eq(3), eq(4), eq(5)}},
+		}},
+		&OrPred{Children: []BitmapPredicate{eq(6), eq(6)}},
+		tupSemi(0, uq0),
+		tupSemi(1, uq1),
+		tupSemi(2, uq2),
+	}}
+	got, evals, cons := reachableOrderWidthsReport(def, catalog.PKKey(), pred)
+	seenWant := map[int]bool{}
+	for mask := range 1 << 3 {
+		pulled := map[bind.SemiJoinID]bool{}
+		for i := range 3 {
+			if mask&(1<<i) != 0 {
+				pulled[bind.SemiJoinID(i)] = true
+			}
+		}
+		seenWant[ActiveNarrowWidth(def, catalog.PKKey(), pred, pulled).Cols()] = true
+	}
+	for w := range seenWant {
+		if !slices.Contains(got, scanplan.NarrowedCols(w)) {
+			t.Fatalf("monotone-3sat missing reachable width %d (got=%v)", w, got)
+		}
+	}
+	t.Logf("monotone-3sat: got=%v evals=%d conservative=%v", got, evals, cons)
 }

@@ -318,3 +318,51 @@ func TestR2AuditFixesEndToEnd(t *testing.T) {
 		})
 	}
 }
+
+func TestR3AuditFixesEndToEnd(t *testing.T) {
+	p := newEnv(t, true).start(t, &fixedClock{t0})
+	batch(t, p,
+		step("CREATE TABLE x4 (a INT64, b INT64, c INT64, d INT64, PRIMARY KEY (a, b, c, d), INDEX (a), INDEX (b), INDEX (c), INDEX (d))"),
+		step("CREATE TABLE sm (id INT64, PRIMARY KEY (id))"),
+		step("CREATE TABLE bg (id INT64, PRIMARY KEY (id))"),
+	)
+	for s := 1; s <= 1100; s += 275 {
+		var r4 []string
+		for i := s; i < s+275; i++ {
+			r4 = append(r4, fmt.Sprintf("(1, %d, %d, %d)", i, i, i))
+		}
+		batch(t, p, step("INSERT INTO x4 (a, b, c, d) VALUES "+strings.Join(r4, ", ")))
+	}
+	for s := range 6000 {
+		if s%1000 != 0 {
+			continue
+		}
+		var b []string
+		for i := s; i < s+1000; i++ {
+			b = append(b, fmt.Sprintf("(%d)", i))
+		}
+		batch(t, p, step("INSERT INTO bg (id) VALUES "+strings.Join(b, ", ")))
+	}
+	batch(t, p, step("INSERT INTO sm (id) VALUES (1)"))
+
+	const q = "SELECT a, b, c, d FROM x4 WHERE (a = 2 OR (a = 1 AND ((c = 1 AND d = 1) OR c = 3))) AND b IN (SELECT id FROM sm) AND a IN (SELECT id FROM bg) AND c IN (SELECT id FROM bg) ORDER BY a, b, c, d"
+	var sk rdSink
+	if err := p.Query(t.Context(), tenant.Key{}, q, nil, &sk); err != nil {
+		t.Fatalf("Query(x4): %v", err)
+	}
+	if len(sk.rows) != 1 || len(sk.rows[0]) != 4 ||
+		sk.rows[0][0].AsInt64() != 1 || sk.rows[0][1].AsInt64() != 1 ||
+		sk.rows[0][2].AsInt64() != 1 || sk.rows[0][3].AsInt64() != 1 {
+		t.Fatalf("Query(x4) rows = %v, want [[1 1 1 1]]", sk.rows)
+	}
+	var gotWidths [][]string
+	for _, e := range readExplainEntries(t, p, tenant.Key{}, q, 0) {
+		if e.objectName == "public.x4" && e.keyType == "PRIMARY_KEY" {
+			gotWidths = append(gotWidths, e.rangeColumns)
+		}
+	}
+	wantWidths := [][]string{{"a"}, {"a", "b", "c", "d"}}
+	if len(gotWidths) != len(wantWidths) || !slices.Equal(gotWidths[0], wantWidths[0]) || !slices.Equal(gotWidths[1], wantWidths[1]) {
+		t.Fatalf("EXPLAIN(x4) widths = %v, want %v", gotWidths, wantWidths)
+	}
+}

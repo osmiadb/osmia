@@ -71,8 +71,10 @@
 //     narrow; matching is by column ID across indexes, primary keys, and
 //     UNIQUE constraints; a conjunction stops at the first gap and after an
 //     inequality; an OR narrows only when every arm together with the outer
-//     conditions narrows at least one column, and reports the widest arm;
-//     tuples remain paired.
+//     conditions narrows at least one column, and each arm either constrains
+//     at least one key column before its resolved width or has a narrowed
+//     inner OR, reporting the widest arm (so ActiveNarrowWidth is monotone in
+//     pulled-back semi-joins); tuples remain paired.
 //   - A condition that an ordered walk consumes exactly (including leaves
 //     inside a nested AND of an OPTIONAL item) emits no separate read row.
 //     For OrderBy[0], OPTIONAL is opened only to check exact consumption, so
@@ -87,9 +89,18 @@
 //     ScopeCandidates read. For a 1-hop cross-link order, matching uses the
 //     full path read name and OrderIndexID; width 0 is always ScopeFull.
 //   - Reachable widths of a key or ordered walk with top-level semi-joins are
-//     computed in one pass over the key columns (not over all 2^N subsets),
-//     allocating one immutable *ScanRead per width (ScopeAdaptive for width 0
-//     when a semi-join can narrow the walk, else ScopeFull; RANGE for > 0).
+//     computed in polynomial time (never over all 2^N subsets), collapsing
+//     semi-join groups with identical column-state signatures and allocating
+//     one immutable *ScanRead per width (ScopeAdaptive for width 0 when a
+//     semi-join can narrow the walk, else ScopeFull; RANGE for > 0).
+//     SemiJoinPred.Leaf holds no OrPred. For non-bitmap Range plans and bitmap
+//     plans with no base OrPred, the 2n+2 probes are exact (0 missing, 0
+//     surplus). When base OrPreds are present, exactness for intermediate
+//     widths strictly between minW (none pulled) and maxW (all pulled) with
+//     multi-column semi-joins is NP-complete; reachableOrderWidths runs
+//     polynomial unit propagation and greedy witness search and emits an
+//     unrefuted intermediate width conservatively so planning stays strictly
+//     polynomial and 100% sound (0 missing widths).
 //   - A cross-link inside OR or a compound NOT always pulls back and emits
 //     only its pull-back read. Each pull-back owns its own *ScanRead and is
 //     never merged with a local key read. On a 0-bitmap origin, pullable means

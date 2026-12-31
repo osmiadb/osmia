@@ -438,23 +438,45 @@ func TestNodePeerCoalescingWithJobRunnerOverVirtualMinutes(t *testing.T) {
 		}
 
 		// Replace n.jobs with a Runner wired to the REAL coord.SettleShardTableJobLeases
-		// and a scripted chunk counter so DML chunks progress without hitting gateFS.
+		// and scripted DDL/DML chunk counters so both chunk kinds progress without hitting gateFS.
+		// Drain any in-flight apply goroutine before closing and reassigning n.jobs.
+		synctest.Wait()
 		if err := n.jobs.Close(); err != nil {
 			t.Fatal(err)
 		}
 		var (
-			settleCalls atomic.Int32
-			settleOwed  atomic.Int32
-			chunkRuns   atomic.Int32
-			remaining   atomic.Int32
-			settleDone  atomic.Bool
+			settleCalls  atomic.Int32
+			settleOwed   atomic.Int32
+			chunkRuns    atomic.Int32
+			remaining    atomic.Int32
+			ddlChunkRuns atomic.Int32
+			ddlRemaining atomic.Int32
+			settleDone   atomic.Bool
 		)
 		remaining.Store(5)
+		ddlRemaining.Store(5)
 		dmlID, err := ids.JobIDFromBytes([]byte{0x01, 0x95, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99})
 		if err != nil {
 			t.Fatal(err)
 		}
+		ddlID, err := ids.JobIDFromBytes([]byte{0x01, 0x95, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x98})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ddlMetaVer := n.meta.catalogVersion()
+		ddlSpec := jobfmt.DDLJobSpec{
+			NamespaceID:    catalog.PublicID,
+			TableID:        tblID,
+			CatalogVersion: ids.CatalogVersion(ddlMetaVer),
+		}
+		ddlHeader := catalog.PendingDDLHeader{
+			JobID:   ddlID,
+			Stage:   catalog.StageWriteOnly,
+			StopSeq: 1,
+			Paused:  false,
+		}
 		cfg := jobRunnerConfig(n, lead)
+		cfg.MetaLeading = func() bool { return false }
 		cfg.SettleShardTableJobLeases = func(ctx context.Context, sid ids.ShardID) (bool, bool, error) {
 			owed, paused, serr := coord.SettleShardTableJobLeases(ctx, sid)
 			if sid == tenantSh.id {
@@ -479,7 +501,45 @@ func TestNodePeerCoalescingWithJobRunnerOverVirtualMinutes(t *testing.T) {
 			return queryprocessor.DMLChunkAdvanced{Done: left == 0}, nil
 		}
 		cfg.ListShardCrossTenantDMLJobs = func(context.Context, ids.ShardID) ([]queryprocessor.CrossTenantDMLTask, error) { return nil, nil }
-		cfg.ListShardPendingDDL = func(context.Context, ids.ShardID) ([]queryprocessor.PendingDDLTask, error) { return nil, nil }
+		cfg.ListActiveMetaDDLJobs = func(context.Context) ([]queryprocessor.MetaDDLJob, error) {
+			if ddlRemaining.Load() <= 0 {
+				return nil, nil
+			}
+			return []queryprocessor.MetaDDLJob{{
+				Record: jobfmt.JobRecord{
+					ID:            ddlID,
+					Statement:     "START JOB ALTER TABLE pc_t ADD INDEX (id)",
+					Status:        jobfmt.StatusRunning{},
+					ProcessedRows: 0,
+					StartedAt:     0,
+					StopSeq:       0,
+					Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
+					Spec:          ddlSpec,
+				},
+				Spec:               ddlSpec,
+				MetaCatalogVersion: ddlMetaVer,
+				TenantTypeID:       typeID,
+				HasTenant:          opt.Some(true),
+				Header:             opt.Some(ddlHeader),
+			}}, nil
+		}
+		cfg.ListShardPendingDDL = func(_ context.Context, sid ids.ShardID) ([]queryprocessor.PendingDDLTask, error) {
+			if sid != tenantSh.id || ddlRemaining.Load() <= 0 {
+				return nil, nil
+			}
+			return []queryprocessor.PendingDDLTask{{
+				TableID:      tblID,
+				TenantTypeID: typeID,
+				JobID:        ddlID,
+				Target:       queryprocessor.BackfillIndexTarget{IndexID: 1},
+				Expected:     ddlHeader,
+			}}, nil
+		}
+		cfg.ExecuteDDLChunk = func(context.Context, ids.ShardID, queryprocessor.PendingDDLTask, jobfmt.JobOwner, int, bool) (queryprocessor.ChunkOutcome, error) {
+			ddlChunkRuns.Add(1)
+			left := ddlRemaining.Add(-1)
+			return queryprocessor.ChunkAdvanced{ProcessedRows: 1, Done: left == 0}, nil
+		}
 		cfg.SweepOrphanProgress = func(context.Context, ids.ShardID) (opt.Val[int], error) { return opt.Some(0), nil }
 		cfg.ReadShardJobSnapshotChunk = func(_ context.Context, sid ids.ShardID, _ opt.Val[queryprocessor.JobScanCursor], _ int) (queryprocessor.JobShardSnapshotChunk, error) {
 			return queryprocessor.JobShardSnapshotChunk{Counts: queryprocessor.JobShardCounts{ShardID: sid}}, nil
@@ -513,15 +573,23 @@ func TestNodePeerCoalescingWithJobRunnerOverVirtualMinutes(t *testing.T) {
 			r.WakeShard(tenantSh.id, false)
 			backgroundtest.RunFor(t, ex, clk, 10*time.Second)
 		}
+		if got := ddlChunkRuns.Load(); got != 5 {
+			release()
+			_ = fg.Wait()
+			t.Fatalf("DDL chunks did not progress while foreground Reconcile held: %d, want 5", got)
+		}
 		if got := chunkRuns.Load(); got != 5 {
 			release()
 			_ = fg.Wait()
 			t.Fatalf("DML chunks did not progress while foreground Reconcile held: %d, want 5", got)
 		}
-		if settleCalls.Load() == 0 || settleOwed.Load() != settleCalls.Load() || settleDone.Load() {
+		// At the 100ms flat settlement retry interval across 120s (plus up to 12
+		// explicit WakeShard calls), settleCalls stays near 1201 and never spins.
+		const maxSettleCalls = 1213
+		if got := settleCalls.Load(); got == 0 || got > maxSettleCalls || settleOwed.Load() != got || settleDone.Load() {
 			release()
 			_ = fg.Wait()
-			t.Fatalf("expected all Settle calls to coalesce (stillOwed=true): calls=%d owed=%d done=%t", settleCalls.Load(), settleOwed.Load(), settleDone.Load())
+			t.Fatalf("expected coalesced Settle calls in (0, %d] with stillOwed=true: calls=%d owed=%d done=%t", maxSettleCalls, got, settleOwed.Load(), settleDone.Load())
 		}
 		if got := n.meta.log.CommittedLSN(); got != metaLSNBeforeFG {
 			release()

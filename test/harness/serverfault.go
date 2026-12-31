@@ -469,7 +469,12 @@ func (l *serverLives) readLifeEndLSNs(ctx context.Context) (_ opt.Val[workload.L
 	return opt.Some(workload.LifeEndLSNs{ByShard: endLSN}), nil
 }
 
-func (l *serverLives) startLifeClock(lifeIdx int, wallStart time.Time, uptimePresent, clockPattern bool) {
+// startLifeClock records the start of life lifeIdx and returns its monotonic
+// start. It reads the monotonic time before the wall time, so that the
+// monotonic span of the life covers its wall span.
+func (l *serverLives) startLifeClock(lifeIdx int, clk clock.Clock, uptimePresent, clockPattern bool) clock.Mono {
+	monoStart := clk.MonoNow()
+	wallStart := clk.WallNow().Time()
 	l.clockMu.Lock()
 	lc := l.ensureLifeClockLocked(lifeIdx)
 	lc.Life = lifeIdx
@@ -483,6 +488,7 @@ func (l *serverLives) startLifeClock(lifeIdx int, wallStart time.Time, uptimePre
 		l.clockPatternLives[lifeIdx] = true
 	}
 	l.clockMu.Unlock()
+	return monoStart
 }
 
 func (l *serverLives) recordInitClockSet(lifeIdx int, target time.Time) {
@@ -636,8 +642,8 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 	holdPromotions := l.killed && !life.load && testport.Enabled
 	var ctl *controlSocket
 	var initReqs []controlRequest
-	wallStart := clock.Real{}.WallNow().Time()
-	pinTime, hasPin := resolveBootClock(life.bootClock, wallStart).Get()
+	clk := clock.Real{}
+	pinTime, hasPin := resolveBootClock(life.bootClock, clk.WallNow().Time()).Get()
 	hasClock := len(life.clock) > 0 || len(life.clockSteps) > 0
 	if hasClock || long || cliAdvance || hasPin || stopInTerm || holdPromotions || life.control {
 		if ctl, err = listenControl(); err != nil {
@@ -649,9 +655,8 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 	if err != nil {
 		return check.Stop{}, nil, 0, err
 	}
-	monoStart := clock.Monotonic()
+	monoStart := l.startLifeClock(i, clk, uptimePresent, life.clockPattern)
 	l.rec.startLife(i, monoStart)
-	l.startLifeClock(i, wallStart, uptimePresent, life.clockPattern)
 	if hasPin {
 		l.recordWallClockMoved(i)
 		l.recordInitClockSet(i, pinTime)
@@ -665,7 +670,7 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 	}
 	p, err := startServer(ctx, l.dir, fmt.Sprintf("life-%d.spec.json", i), spec, ctl, initReqs...)
 	if err != nil {
-		l.finishLifeClock(i, clock.Real{}.WallNow().Time(), max(0, clock.Monotonic().Sub(monoStart)), l.rec.eventCountAtomic(), opt.None[workload.LifeEndLSNs]())
+		l.finishLifeClock(i, clk.WallNow().Time(), max(0, clk.MonoNow().Sub(monoStart)), l.rec.eventCountAtomic(), opt.None[workload.LifeEndLSNs]())
 		return check.Stop{}, nil, 0, err
 	}
 	if p.control != nil {
@@ -816,7 +821,7 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 	if life.flip == nil && life.want == "" {
 		endLSN, endLSNErr = l.readLifeEndLSNs(ctx)
 	}
-	l.finishLifeClock(i, clock.Real{}.WallNow().Time(), max(0, clock.Monotonic().Sub(monoStart)), l.rec.eventCountAtomic(), endLSN)
+	l.finishLifeClock(i, clk.WallNow().Time(), max(0, clk.MonoNow().Sub(monoStart)), l.rec.eventCountAtomic(), endLSN)
 	if err = errors.Join(loadErr, err, endLSNErr); err != nil {
 		return check.Stop{}, nil, 0, err
 	}

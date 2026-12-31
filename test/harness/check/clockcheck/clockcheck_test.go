@@ -254,6 +254,21 @@ func TestStampAndDateRules(t *testing.T) {
 		requireViolation(t, vsBad, "TX-7", "outside every reachable harness clock interval")
 	})
 
+	t.Run("entry date past the monotonic span of its operation rejected", func(t *testing.T) {
+		date := baseTime.Add(30 * time.Second)
+		vs, err := clockcheck.Check(clockcheck.Input{
+			CommitsByShard: map[ids.ShardID][]history.Commit{shard0: {{LSN: 1, Data: mustEncodeEntry(t, date, date)}}},
+			Ops:            []history.Op{{ID: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Life: 0, Body: history.ExecuteTxRequest{}}}},
+			CommitOps:      oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: logentry.LSN(1)}: 0}),
+			Events:         []workload.EventTiming{{Life: 0, Mono: time.Millisecond}, {Life: 0, Mono: 2 * time.Millisecond}},
+			Lives:          []workload.LifeClock{{Life: 0, WallStart: baseTime, WallEnd: baseTime.Add(time.Minute), MonoElapsed: time.Minute}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireViolation(t, vs, "TX-7", "outside every reachable harness clock interval")
+	})
+
 	t.Run("entry date at the wall end of a life accepted when monotonic time is shorter", func(t *testing.T) {
 		end := baseTime.Add(64 * time.Millisecond)
 		vs, err := clockcheck.Check(clockcheck.Input{

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -206,6 +207,20 @@ func TestClockFaultsLifeSpansItsWallReadings(t *testing.T) {
 		c.WallNow()
 	}
 	lc := faults.lifeClock(1)
+	if span := lc.WallEnd.Sub(lc.WallStart); lc.MonoElapsed < span {
+		t.Fatalf("monotonic time %s is shorter than the wall span %s", lc.MonoElapsed, span)
+	}
+}
+
+// TestStartLifeClockSpansItsWallReadings checks that the record of a life has
+// no less monotonic time than the wall time between its start and end, over a
+// clock that the reading of the wall time at the start moves.
+func TestStartLifeClockSpansItsWallReadings(t *testing.T) {
+	clk := &haltingClock{ticks: 1}
+	l := &serverLives{}
+	monoStart := l.startLifeClock(0, clk, false, false)
+	l.finishLifeClock(0, clk.WallNow().Time(), clk.MonoNow().Sub(monoStart), 0, opt.None[workload.LifeEndLSNs]())
+	lc := l.lifeClocks[0]
 	if span := lc.WallEnd.Sub(lc.WallStart); lc.MonoElapsed < span {
 		t.Fatalf("monotonic time %s is shorter than the wall span %s", lc.MonoElapsed, span)
 	}

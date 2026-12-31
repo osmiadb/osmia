@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -894,7 +895,8 @@ func TestDispatchPathsHonorAwaitParts(t *testing.T) {
 
 // refusingTxHandler refuses each statement of a Transaction that starts with
 // refuse, and serves a schema of one column that an ALTER TABLE adds: an
-// INSERT fails until that ALTER TABLE ran.
+// INSERT fails until that ALTER TABLE ran. It replays each Transaction that
+// has an idempotency key.
 type refusingTxHandler struct {
 	osmiav1connect.UnimplementedDatabaseServiceHandler
 	refuse  string
@@ -933,6 +935,9 @@ func (f *refusingTxHandler) Transaction(_ context.Context, stream osmiav1connect
 		var resp *osmiav1.TransactionResponse
 		switch {
 		case req.GetBegin() != nil:
+			if req.GetBegin().GetIdempotencyKey() != "" {
+				return stream.Send(committedResp(true))
+			}
 			resp = begunResp()
 		case req.GetExecute() != nil:
 			if strings.HasPrefix(req.GetExecute().GetSql(), f.refuse) {
@@ -1041,6 +1046,16 @@ func TestSendRefusedTransactionSendsItsPlannedBetween(t *testing.T) {
 			if got, _ := last.Request.MinCatalogVersion.Get(); got != addedCatalogVersion {
 				t.Errorf("the next request asks for the catalog version %q, want %q", got, addedCatalogVersion)
 			}
+			at := slices.IndexFunc(ops, func(op history.Op) bool {
+				steps := op.Request.Steps()
+				return len(steps) == 1 && steps[0].SQL == barrier.Steps()[0].SQL
+			})
+			if at < 0 {
+				t.Fatal("the barrier of the between-sequence was not sent")
+			}
+			if got, _ := ops[at].Request.MinCatalogVersion.Get(); got != addedCatalogVersion {
+				t.Errorf("the barrier asks for the catalog version %q, want %q", got, addedCatalogVersion)
+			}
 			if vs := check.CheckOnlineChanges(nil, ops, nil, nil, nil); len(vs) != 0 {
 				t.Errorf("violations: %v", vs)
 			}
@@ -1059,6 +1074,13 @@ func TestSendTransactionSendsBetweenAtMostOnce(t *testing.T) {
 	}
 	body.Cut = opt.Some(workload.NewCutAtStep(1, false))
 	cut.Body = body
+	replayed := betweenTx(straddle)
+	body, ok = replayed.Transaction()
+	if !ok {
+		t.Fatal("BetweenTxOp is no Transaction")
+	}
+	body.Idempotency = opt.Some(workload.TxIdempotency{Key: "replayed", TTLSeconds: workload.LongTTLSeconds, Fingerprint: ""})
+	replayed.Body = body
 	for _, tc := range []struct {
 		name    string
 		tx      workload.TxOp
@@ -1069,8 +1091,9 @@ func TestSendTransactionSendsBetweenAtMostOnce(t *testing.T) {
 		{"forced", betweenTx(workload.NewBetweenForced("forced", ddl)), "SELECT", expired, 0},
 		{"fence_race", betweenTx(workload.NewBetweenFenceRace("fence", ddl)), "SELECT", expired, 0},
 		{"no_answer", betweenTx(straddle), "SELECT", reasonConnectErr(connect.CodeUnavailable, reasons.LeaderUnavailable.Reason()), 0},
-		{"unknown", betweenTx(straddle), "SELECT", connect.NewError(connect.CodeUnavailable, "gone"), 0},
+		{"error_without_reason", betweenTx(straddle), "SELECT", connect.NewError(connect.CodeUnavailable, "gone"), 0},
 		{"cut", cut, "never", expired, 0},
+		{"replayed", replayed, "never", expired, 0},
 		{"refused_after_between", betweenTx(straddle), "UPDATE", expired, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

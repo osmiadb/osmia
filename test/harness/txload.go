@@ -915,11 +915,13 @@ func (c *serverClient) sendOpEndCausal(ctx context.Context, life, w int, p workl
 	// The requests that the worker plans after a Transaction need the changes
 	// of its between-sequence, also when the server refused the Transaction
 	// before its client sent them. They go after the end of the Transaction is
-	// recorded, so that no check takes them to run across it. An unknown
-	// outcome, a cut, or no answer of the server sends nothing.
+	// recorded, so that no check takes them to run across it. Only an answer of
+	// the server that refused the Transaction sends them. A cut, a lost
+	// connection, an error with no reason, and a replayed BeginTx end with no
+	// reason, and LEADER_UNAVAILABLE is of a server that stops: NoAnswer holds
+	// for each of them.
 	reason, _ := res.end.Reason.Get()
-	if b, ok := res.skipped.Get(); ok && res.end.Outcome == history.Fail && !res.end.Cut &&
-		!workload.NoAnswer(reason) && sentAfterRefusal(b) {
+	if b, ok := res.skipped.Get(); ok && !workload.NoAnswer(reason) && sentAfterRefusal(b) {
 		if ver, err = c.sendBetween(ctx, life, w, b, minCatalogVersion, rec); err != nil {
 			return history.EndRequestEvent{}, "", fmt.Errorf("worker %d, operation %d: %w", w, op, err)
 		}

@@ -1206,10 +1206,7 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 
 	for _, mode := range []string{"cold", "warmed"} {
 		t.Run("single_failing_job_among_healthy_3_kinds/"+mode, func(t *testing.T) {
-			var firstScanVisits [2]uint64
-			idx := 0
-			workmeter.Check(t, "failing_job_calls_"+mode, sizes, workmeter.Flat{Slack: 1}, func(n int) uint64 {
-				var failCount uint64
+			runOnce := func(t *testing.T, n int, live bool) (failCount, visits uint64) {
 				synctest.Test(t, func(t *testing.T) {
 					v := clock.NewVirtual(clock.Real{})
 					f := newFakeHarness()
@@ -1219,15 +1216,7 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 					var mu sync.Mutex
 					var failTS []time.Duration
 					var scanVisits uint64
-					var scanArmed bool
-					var scanListed bool
-					var scanDone bool
-					finishScanLocked := func() {
-						if scanArmed {
-							scanArmed = false
-							scanDone = true
-						}
-					}
+					var scanPhase bool
 					var activeDDL []queryprocessor.PendingDDLTask
 					var activeDML []queryprocessor.ActiveDMLTask
 					var activeCross []queryprocessor.CrossTenantDMLTask
@@ -1250,7 +1239,6 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 					activeDDL = append(activeDDL, pendingTask(999, badID))
 					if mode == "cold" {
 						populateHealthy()
-						scanArmed = true
 					}
 					f.tasks[sh] = slices.Clone(activeDDL)
 
@@ -1259,12 +1247,7 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 							return nil, nil
 						}
 						mu.Lock()
-						// This list opens a step: the second one ends the measured step.
-						if scanListed {
-							finishScanLocked()
-						}
-						if scanArmed {
-							scanListed = true
+						if scanPhase {
 							scanVisits += uint64(len(activeDML))
 						}
 						out := slices.Clone(activeDML)
@@ -1276,7 +1259,7 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 							return nil, nil
 						}
 						mu.Lock()
-						if scanArmed {
+						if scanPhase {
 							scanVisits += uint64(len(activeCross))
 						}
 						out := slices.Clone(activeCross)
@@ -1288,7 +1271,7 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 							return nil, nil
 						}
 						mu.Lock()
-						if scanArmed {
+						if scanPhase {
 							scanVisits += uint64(len(activeDDL))
 						}
 						out := slices.Clone(activeDDL)
@@ -1323,6 +1306,29 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 						return queryprocessor.DMLChunkAdvanced{Done: true}, nil
 					}
 
+					if !live {
+						// Measure one exact shardStep on a bound, non-started Runner so no
+						// executor goroutine runs concurrently in -background-free mode.
+						bind(r, cfg)
+						w := r.byID[sh]
+						if mode == "warmed" {
+							if _, err := r.shardStep(t.Context(), w); err != nil {
+								t.Fatal(err)
+							}
+							if _, err := v.Advance(50 * time.Millisecond); err != nil {
+								t.Fatal(err)
+							}
+							populateHealthy()
+						}
+						scanPhase = true
+						if _, err := r.shardStep(t.Context(), w); err != nil {
+							t.Fatal(err)
+						}
+						scanPhase = false
+						visits = scanVisits
+						return
+					}
+
 					r.Start(cfg)
 					if mode == "warmed" {
 						// Warm the failing job's backoff before introducing n healthy siblings.
@@ -1331,8 +1337,6 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 						f.mu.Lock()
 						populateHealthy()
 						f.mu.Unlock()
-						// Measure the first executor-driven full-list scan while all n+1 jobs are present.
-						scanArmed = true
 						mu.Unlock()
 					}
 
@@ -1341,10 +1345,6 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 						backgroundtest.RunFor(t, r.executor, v, 50*time.Millisecond)
 					}
 					mu.Lock()
-					if !scanDone {
-						t.Errorf("first full-list scan did not complete")
-					}
-					firstScanVisits[idx] = scanVisits
 					if gotDone := len(healthyDone); gotDone != n {
 						t.Errorf("completed healthy jobs = %d, want %d", gotDone, n)
 					}
@@ -1409,14 +1409,20 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 						t.Errorf("failing job never ran")
 					}
 				})
-				idx++
+				return failCount, visits
+			}
+
+			workmeter.Check(t, "failing_job_calls_"+mode, sizes, workmeter.Flat{Slack: 1}, func(n int) uint64 {
+				failCount, _ := runOnce(t, n, true)
 				return failCount
 			})
+			var firstScanVisits [2]uint64
+			idx := 0
 			workmeter.Check(t, "unfiltered_list_visits_"+mode, sizes, workmeter.Proportional{Factor: 10}, func(n int) uint64 {
-				if n == sizes.Small {
-					return firstScanVisits[0]
-				}
-				return firstScanVisits[1]
+				_, visits := runOnce(t, n, false)
+				firstScanVisits[idx] = visits
+				idx++
+				return visits
 			})
 			if firstScanVisits[1] <= firstScanVisits[0] {
 				t.Fatalf("expected proportional unfiltered list visits to grow with n: %v", firstScanVisits)

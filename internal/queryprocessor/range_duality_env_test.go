@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -31,6 +32,7 @@ import (
 type rdNodeEnv struct {
 	env     *env
 	p       *Processor
+	clk     *monoStepClock
 	cluster *rdCluster
 }
 
@@ -319,20 +321,21 @@ func rdReadNameToMeta(n catalog.ReadName, step int) map[string]string {
 }
 
 type rdHarness struct {
-	cluster  *rdCluster
-	main     *rdNodeEnv
-	serial   *rdNodeEnv
-	modelCat *sqlmodel.Catalog
-	idToName map[ids.ObjectID]string
-	logSeq   int64
+	cluster    *rdCluster
+	main       *rdNodeEnv
+	serial     *rdNodeEnv
+	modelCat   *sqlmodel.Catalog
+	idToName   map[ids.ObjectID]string
+	tablesByID map[ids.ObjectID]*catalog.Table
+	logSeq     int64
 }
 
 func newRDHarness(t *testing.T, mode rdMode, seed uint64) *rdHarness {
 	t.Helper()
-	// Probe the tenant type ID on a temporary processor? Wait: create tenant type
-	// first on both envs so the real type ID drives bucket synthesis cleanly.
+	// Create the tenant type first so its assigned TenantTypeID drives bucket synthesis.
 	eMain := newEnv(t, true)
-	pMain := eMain.start(t, &fixedClock{t0})
+	clkMain := &monoStepClock{wall: t0}
+	pMain := eMain.start(t, clkMain)
 	if _, _, err := pMain.ExecuteCatalogTx(t.Context(), []Step{{SQL: "CREATE TENANT TYPE IF NOT EXISTS " + rdTenantType + " AS STRING"}}, nil, nil); err != nil {
 		t.Fatalf("create tenant type: %v", err)
 	}
@@ -341,7 +344,7 @@ func newRDHarness(t *testing.T, mode rdMode, seed uint64) *rdHarness {
 		t.Fatalf("resolve probe tenant: %v", err)
 	}
 	c := newRDCluster(seed, mode, txProbe.TypeID())
-	main := &rdNodeEnv{env: eMain, p: pMain, cluster: c}
+	main := &rdNodeEnv{env: eMain, p: pMain, clk: clkMain, cluster: c}
 	main.execDDL(t, c.createDDL()...)
 	for _, ten := range c.allTenants() {
 		if sqls := c.seedSQLs[ten]; len(sqls) > 0 {
@@ -351,7 +354,7 @@ func newRDHarness(t *testing.T, mode rdMode, seed uint64) *rdHarness {
 	serial := openRDNodeEnv(t, c)
 	// Share main's DatabaseHistory on serial so page_token values issued by main validate on serial.
 	serial.p.router = rdSharedHistoryRouter{ShardRouter: serial.p.router, dbHistory: main.p.router.DatabaseHistory()}
-	h := &rdHarness{cluster: c, main: main, serial: serial, idToName: map[ids.ObjectID]string{}}
+	h := &rdHarness{cluster: c, main: main, serial: serial, idToName: map[ids.ObjectID]string{}, tablesByID: map[ids.ObjectID]*catalog.Table{}}
 	h.buildModelState(t)
 	return h
 }
@@ -409,6 +412,7 @@ func (h *rdHarness) buildModelState(t *testing.T) {
 			t.Fatal(err)
 		}
 		h.idToName[tbl.ID] = name
+		h.tablesByID[tbl.ID] = tbl
 	}
 	h.modelCat = cat
 }
@@ -431,12 +435,15 @@ func (h *rdHarness) preparePageToken(t *testing.T, sc *rdScenario) (string, erro
 		tok = tokens.Next
 	}
 	if sc.pageMode == rdPageReversePrev {
+		if prevTok == "" {
+			return "", fmt.Errorf("prime pages (%d) for %s produced empty prev token", sc.primePages, sc.name)
+		}
 		return prevTok, nil
 	}
 	return tok, nil
 }
 
-func (h *rdHarness) buildPageWindow(t *testing.T, sc *rdScenario, inputTok string, res exec.Result) *rdPageWindow {
+func (h *rdHarness) buildPageWindow(t *testing.T, sc *rdScenario, res exec.Result) *rdPageWindow {
 	t.Helper()
 	if sc.pageMode == rdPageNone {
 		return nil
@@ -500,21 +507,35 @@ func (h *rdHarness) buildPageWindow(t *testing.T, sc *rdScenario, inputTok strin
 			}
 		}
 	}
-	_ = inputTok
 	if firstIdx >= 0 && lastIdx >= firstIdx {
-		if firstIdx > 0 {
-			pw.beforeStart = fullRowOf(allRows[firstIdx-1])
-		}
 		for i := firstIdx; i <= lastIdx; i++ {
 			if fr := fullRowOf(allRows[i]); fr != nil {
 				pw.windowRows = append(pw.windowRows, fr)
 			}
 		}
-		if sc.pageMode == rdPageByteCutoff {
+		switch sc.pageMode {
+		case rdPageReversePrev:
+			if lastIdx+1 < len(allRows) {
+				pw.beforeStart = fullRowOf(allRows[lastIdx+1])
+			}
+			if firstIdx > 0 {
+				pw.lookaheadRow = fullRowOf(allRows[firstIdx-1])
+				pw.hasMoreAfter = firstIdx >= 2
+			}
+			if firstIdx >= 2 {
+				pw.pastStopRow = fullRowOf(allRows[firstIdx-2])
+			}
+		case rdPageByteCutoff:
+			if firstIdx > 0 {
+				pw.beforeStart = fullRowOf(allRows[firstIdx-1])
+			}
 			if lastIdx+1 < len(allRows) {
 				pw.cutoffRow = fullRowOf(allRows[lastIdx+1])
 			}
-		} else {
+		case rdPageNone, rdPageForwardFirst, rdPageForwardFollow, rdPageNonKeyOrderHeap:
+			if firstIdx > 0 {
+				pw.beforeStart = fullRowOf(allRows[firstIdx-1])
+			}
 			if lastIdx+1 < len(allRows) {
 				pw.lookaheadRow = fullRowOf(allRows[lastIdx+1])
 				pw.hasMoreAfter = lastIdx+2 < len(allRows)
@@ -674,19 +695,57 @@ var (
 	rdParamRe        = regexp.MustCompile(`\$p([0-9]+)`)
 )
 
+// rdInlineOutsideOptional replaces $pN with its SQL literal only outside
+// OPTIONAL (...) clauses so sqlmodel retains every OPTIONAL control parameter.
+func rdInlineOutsideOptional(sql string, spec *rdStmtSpec, decimalOnly bool) string {
+	var b strings.Builder
+	optDepth := 0
+	for i := 0; i < len(sql); {
+		if optDepth == 0 && strings.HasPrefix(sql[i:], "OPTIONAL (") {
+			b.WriteString("OPTIONAL (")
+			i += len("OPTIONAL (")
+			optDepth = 1
+			continue
+		}
+		if optDepth > 0 {
+			switch sql[i] {
+			case '(':
+				optDepth++
+			case ')':
+				optDepth--
+			}
+			b.WriteByte(sql[i])
+			i++
+			continue
+		}
+		if loc := rdParamRe.FindStringSubmatchIndex(sql[i:]); loc != nil && loc[0] == 0 {
+			tok := sql[i : i+loc[1]]
+			idx, err := strconv.Atoi(sql[i+loc[2] : i+loc[3]])
+			if err == nil && idx >= 1 && idx <= len(spec.params) && !spec.absent[idx-1] {
+				v := spec.params[idx-1]
+				if !decimalOnly || (v.kind == sqltypes.Decimal && !v.null) {
+					b.WriteString(v.sql())
+					i += loc[1]
+					continue
+				}
+			}
+			b.WriteString(tok)
+			i += loc[1]
+			continue
+		}
+		b.WriteByte(sql[i])
+		i++
+	}
+	return b.String()
+}
+
 // rdPrepareModelSQL adapts Array CAST forms and parameter-typed literals
 // unsupported by sqlmodel without modifying the SQL executed against the engine.
 func rdPrepareModelSQL(sql string, spec *rdStmtSpec) (*syntax.Parsed, []history.Value, error) {
 	extra := map[string]history.Value{}
 	n := 0
-	if !strings.HasPrefix(sql, "INSERT ") && spec.sw == nil && !strings.Contains(sql, "OPTIONAL ") {
-		sql = rdParamRe.ReplaceAllStringFunc(sql, func(tok string) string {
-			idx, err := strconv.Atoi(strings.TrimPrefix(tok, "$p"))
-			if err != nil || idx < 1 || idx > len(spec.params) || spec.absent[idx-1] {
-				return tok
-			}
-			return spec.params[idx-1].sql()
-		})
+	if !strings.HasPrefix(sql, "INSERT ") && spec.sw == nil {
+		sql = rdInlineOutsideOptional(sql, spec, strings.Contains(sql, "OPTIONAL "))
 	}
 	if strings.HasPrefix(sql, "INSERT ") {
 		sql = rdCastEmptyArrRe.ReplaceAllStringFunc(sql, func(string) string {
@@ -715,7 +774,7 @@ func rdPrepareModelSQL(sql string, spec *rdStmtSpec) (*syntax.Parsed, []history.
 	return parsed, params, nil
 }
 
-func (h *rdHarness) verifySingleTxParity(t *testing.T, sc *rdScenario, gotRows [][]rdValue) error {
+func (h *rdHarness) verifySingleTxParity(t *testing.T, sc *rdScenario, gotRows [][]rdValue, extra ...rdMutation) error {
 	t.Helper()
 	stmt := sc.target
 	if !stmt.isSelect() {
@@ -724,6 +783,25 @@ func (h *rdHarness) verifySingleTxParity(t *testing.T, sc *rdScenario, gotRows [
 	st, err := h.newModelState()
 	if err != nil {
 		return err
+	}
+	for _, mut := range extra {
+		for _, sql := range mut.sqls {
+			parsed, params, err := rdPrepareModelSQL(sql, &rdStmtSpec{})
+			if err != nil {
+				return fmt.Errorf("sqlmodel parse mutation %q: %w", sql, err)
+			}
+			b, err := sqlmodel.BindNamed(h.modelCat, parsed, params)
+			if err != nil {
+				return fmt.Errorf("sqlmodel bind mutation %q: %w", sql, err)
+			}
+			tx := sqlmodel.NewTx(st, mut.tenant, sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{})
+			if _, err := tx.Run(b); err != nil {
+				return fmt.Errorf("sqlmodel run mutation %q: %w", sql, err)
+			}
+			if err := st.Apply(tx.Changes()); err != nil {
+				return fmt.Errorf("sqlmodel apply mutation %q: %w", sql, err)
+			}
+		}
 	}
 	ten := sc.tenant
 	if stmt.crossTenant {
@@ -804,19 +882,31 @@ func (h *rdHarness) checkAttribution(txA *txn.Tx, reqAReads []commitrequest.Rang
 	var errs []string
 	omittedOnly := rdOmittedOnlyCols(h.cluster.tables[sc.target.table], sc.target)
 	for ri, rr := range reqAReads {
+		kind, kindOK := keys.KindOf(rr.Lower)
+		if !kindOK {
+			errs = append(errs, fmt.Sprintf("read %d lower key %x has unknown keyspace kind", ri, rr.Lower))
+			continue
+		}
+		isTableKeyspace := kind == keys.TableRow || kind == keys.RowIdMap || kind == keys.IndexEntry || kind == keys.UniqueEntry
 		conf := txA.Conflicted(ri)
-		if !conf.Named || conf.Name.Definition || conf.Name.ObjectType != catalog.ObjectTable || conf.Name.Object == "log" {
+		if !conf.Named {
+			if isTableKeyspace {
+				if tblName, isLog := h.tableNameOfKey(rr.Lower, kind); isLog && tblName == "log" {
+					continue
+				}
+				errs = append(errs, fmt.Sprintf("read %d on table keyspace %v (%x) is unnamed", ri, kind, rr.Lower))
+			}
+			continue
+		}
+		if conf.Name.Definition || conf.Name.ObjectType != catalog.ObjectTable || conf.Name.Object == "log" {
 			continue
 		}
 		if conf.Step != len(sc.overlaySteps) {
 			continue
 		}
-		// (a) Physical keyspace lies in allowed set for read source's KeyType.
-		if kind, ok := keys.KindOf(rr.Lower); ok {
-			isRev := rr.ReverseRows != nil || (len(rr.Upper) == len(rr.Lower)+1 && rr.Upper[len(rr.Lower)] == 0 && kind == keys.IndexEntry)
-			if !rdKeyspaceAllowed(conf.Name.KeyType, kind, isRev) {
-				errs = append(errs, fmt.Sprintf("read %d keyspace kind=%v (rev=%t) not allowed for source %+v", ri, kind, isRev, conf.Name))
-			}
+		// (a) Physical keyspace and decoded table/index/constraint/direction byte match conf.Name.
+		if msg := h.verifyReadSpan(rr, kind, conf.Name, sc); msg != "" {
+			errs = append(errs, fmt.Sprintf("read %d: %s", ri, msg))
 		}
 		// (b) Every read source name matches a non-omitted EXPLAIN row.
 		// DML writes also record their own row/constraint check key with empty Path,
@@ -842,6 +932,16 @@ func (h *rdHarness) checkAttribution(txA *txn.Tx, reqAReads []commitrequest.Rang
 		}
 	}
 	return errs
+}
+
+func (h *rdHarness) catalogTableByName(name string) (*catalog.Table, bool) {
+	for id, n := range h.idToName {
+		if n == name {
+			tbl, ok := h.tablesByID[id]
+			return tbl, ok
+		}
+	}
+	return nil, false
 }
 
 func (h *rdHarness) checkPinnedExplain(sc *rdScenario, expRows []plan.Read, cov *rdCoverage) []string {

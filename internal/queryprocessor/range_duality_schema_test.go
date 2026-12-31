@@ -581,7 +581,7 @@ type rdCluster struct {
 	tables     map[string]*rdTableDef
 	tableOrder []string
 	// seedRows stores the immutable initial rows per tenant and table for
-	// synthesizing probes without maintaining a shadow database.
+	// synthesizing boundary probes from the real initial dataset.
 	seedRows map[string]map[string][][]rdValue
 	// seedSQLs holds the INSERT statements for seeding and resetting each tenant.
 	seedSQLs map[string][]string

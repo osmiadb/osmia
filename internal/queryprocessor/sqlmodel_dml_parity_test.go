@@ -67,10 +67,17 @@ func TestEngineParityClosedDMLBlindSpots(t *testing.T) {
 	}
 	catSeq := sqlmodel.NewCatalog(sqlmodel.DefaultTenantLayout())
 	tblSeq := catalog.NewTable(1)
-	colK, _ := tblSeq.AddColumn("k", types.Of(types.String))
-	_, _ = tblSeq.AddColumn("n", types.Of(types.Int64))
+	colK, err := tblSeq.AddColumn("k", types.Of(types.String))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tblSeq.AddColumn("n", types.Of(types.Int64)); err != nil {
+		t.Fatal(err)
+	}
 	tblSeq.Columns[1].AutoIncrement = true
-	_, _ = tblSeq.AddColumn("v", types.Of(types.Int64))
+	if _, err := tblSeq.AddColumn("v", types.Of(types.Int64)); err != nil {
+		t.Fatal(err)
+	}
 	if err := tblSeq.SetPrimaryKey("seqs_pk", []catalog.ColumnID{colK}); err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +88,9 @@ func TestEngineParityClosedDMLBlindSpots(t *testing.T) {
 		t.Fatal(err)
 	}
 	stSeq := sqlmodel.NewState(catSeq)
-	_ = stSeq.Put(1, []sqlmodel.Value{history.StringValue("u1"), history.Int64Value(1), history.Int64Value(10)})
+	if err := stSeq.Put(1, []sqlmodel.Value{history.StringValue("u1"), history.Int64Value(1), history.Int64Value(10)}); err != nil {
+		t.Fatal(err)
+	}
 	engineNums := []int64{3, resMixed[0].Rows[1][1].AsInt64()}
 	numIdx := 0
 	txSeq := sqlmodel.NewTx(stSeq, "", sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{
@@ -120,7 +129,9 @@ func TestEngineParityClosedDMLBlindSpots(t *testing.T) {
 	if resOpt[0].MatchedCount != opt.Some[uint64](1) || resOpt[0].ChangedCount != opt.Some[uint64](0) || resOpt[0].Rows[0][1].AsInt64() != 20 {
 		t.Fatalf("engine optional DO UPDATE = %+v rows=%v, want matched=1 changed=0 v=20", resOpt[0], resOpt[0].Rows)
 	}
-	_ = stSeq.Put(1, []sqlmodel.Value{history.StringValue("u2"), history.Int64Value(2), history.Int64Value(20)})
+	if err := stSeq.Put(1, []sqlmodel.Value{history.StringValue("u2"), history.Int64Value(2), history.Int64Value(20)}); err != nil {
+		t.Fatal(err)
+	}
 	bOpt, err := sqlmodel.Bind(catSeq, parseStmt("INSERT INTO seqs (k, v) VALUES ('u2', 99) ON CONFLICT (k) DO UPDATE SET OPTIONAL v = $p1 RETURNING k, v"), []sqlmodel.Value{history.OmittedValue()})
 	if err != nil {
 		t.Fatalf("sqlmodel.Bind optional DO UPDATE: %v", err)
@@ -169,9 +180,17 @@ func TestEngineParityClosedDMLBlindSpots(t *testing.T) {
 	}
 	catDoc := sqlmodel.NewCatalog(sqlmodel.DefaultTenantLayout())
 	tblDoc := catalog.NewTable(2)
-	dk, _ := tblDoc.AddColumn("k", types.Of(types.Int64))
-	mapT, _ := types.MapOf(types.Of(types.String), types.Of(types.Int64))
-	_, _ = tblDoc.AddColumn("m", mapT)
+	dk, err := tblDoc.AddColumn("k", types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mapT, err := types.MapOf(types.Of(types.String), types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tblDoc.AddColumn("m", mapT); err != nil {
+		t.Fatal(err)
+	}
 	if err := tblDoc.SetPrimaryKey("docs_pk", []catalog.ColumnID{dk}); err != nil {
 		t.Fatal(err)
 	}
@@ -179,8 +198,12 @@ func TestEngineParityClosedDMLBlindSpots(t *testing.T) {
 		t.Fatal(err)
 	}
 	stDoc := sqlmodel.NewState(catDoc)
-	_ = stDoc.Put(2, []sqlmodel.Value{history.Int64Value(1), history.MapValue()})
-	_ = stDoc.Put(2, []sqlmodel.Value{history.Int64Value(2), history.MapValue(history.MapEntry{Key: history.StringValue("a"), Value: history.Int64Value(1)})})
+	if err := stDoc.Put(2, []sqlmodel.Value{history.Int64Value(1), history.MapValue()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := stDoc.Put(2, []sqlmodel.Value{history.Int64Value(2), history.MapValue(history.MapEntry{Key: history.StringValue("a"), Value: history.Int64Value(1)})}); err != nil {
+		t.Fatal(err)
+	}
 	bOrd, err := sqlmodel.Bind(catDoc, parseStmt("SELECT k FROM docs ORDER BY k + 1 DESC"), nil)
 	if err != nil {
 		t.Fatalf("sqlmodel.Bind ORDER BY expr: %v", err)

@@ -41,6 +41,41 @@ const (
 	rdExprOptional
 )
 
+func (k rdExprKind) String() string {
+	names := [...]string{
+		rdExprAnd:         "AND",
+		rdExprOr:          "OR",
+		rdExprNot:         "NOT",
+		rdExprEq:          "EQ",
+		rdExprIn:          "IN",
+		rdExprInQuery:     "IN_QUERY",
+		rdExprRange:       "RANGE",
+		rdExprBetween:     "BETWEEN",
+		rdExprIsNull:      "IS_NULL",
+		rdExprIsNotNull:   "IS_NOT_NULL",
+		rdExprNeq:         "NEQ",
+		rdExprNotIn:       "NOT_IN",
+		rdExprNotBetween:  "NOT_BETWEEN",
+		rdExprHas:         "HAS",
+		rdExprHasAny:      "HAS_ANY",
+		rdExprHasAll:      "HAS_ALL",
+		rdExprArrEq:       "ARR_EQ",
+		rdExprNotDistinct: "NOT_DISTINCT",
+		rdExprInArray:     "IN_ARRAY",
+		rdExprOptional:    "OPTIONAL",
+	}
+	return names[k]
+}
+
+func rdAllExprKinds() []rdExprKind {
+	return []rdExprKind{
+		rdExprAnd, rdExprOr, rdExprNot, rdExprEq, rdExprIn, rdExprInQuery,
+		rdExprRange, rdExprBetween, rdExprIsNull, rdExprIsNotNull, rdExprNeq,
+		rdExprNotIn, rdExprNotBetween, rdExprHas, rdExprHasAny, rdExprHasAll,
+		rdExprArrEq, rdExprNotDistinct, rdExprInArray, rdExprOptional,
+	}
+}
+
 type rdRangeBound struct {
 	op        rdOperand
 	lower     bool
@@ -342,19 +377,19 @@ func (t *rdTableDef) toCatalogTable() *catalog.Table {
 }
 
 // rdFilterMatchingRows selects rows matching e via sqlmodel.BindPred when e
-// contains no subquery or correlated reference; otherwise it returns rows as-is
-// so probe synthesis still finds valid mutation targets.
-func rdFilterMatchingRows(t *rdTableDef, e *rdExpr, rows [][]rdValue) [][]rdValue {
+// contains no subquery or correlated reference; unsupported forms return rows
+// unchanged via toSyntax returning ok=false, while BindPred/Eval errors fail.
+func rdFilterMatchingRows(t *rdTableDef, e *rdExpr, rows [][]rdValue) ([][]rdValue, error) {
 	if e == nil {
-		return rows
+		return rows, nil
 	}
 	sx, ok := e.toSyntax(t)
 	if !ok {
-		return rows
+		return rows, nil
 	}
 	pred, err := sqlmodel.BindPred(t.toCatalogTable(), sx)
 	if err != nil {
-		return rows
+		return nil, fmt.Errorf("bind predicate %q on %s: %w", e.sql, t.name, err)
 	}
 	var out [][]rdValue
 	for _, row := range rows {
@@ -362,11 +397,15 @@ func rdFilterMatchingRows(t *rdTableDef, e *rdExpr, rows [][]rdValue) [][]rdValu
 		for i, v := range row {
 			hRow[i] = v.toHistory()
 		}
-		if tr, err := pred.Eval(hRow, nil, nil); err == nil && tr == sqlmodel.TruthTrue {
+		tr, err := pred.Eval(hRow, nil, nil)
+		if err != nil {
+			return nil, fmt.Errorf("eval predicate %q on %s: %w", e.sql, t.name, err)
+		}
+		if tr == sqlmodel.TruthTrue {
 			out = append(out, row)
 		}
 	}
-	return out
+	return out, nil
 }
 
 // rdProjMode enumerates all 8 projection modes.

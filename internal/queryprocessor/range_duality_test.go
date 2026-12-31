@@ -2,21 +2,30 @@ package queryprocessor
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/testkit/choice"
@@ -142,7 +151,11 @@ func TestRangeDualityShrinkerFindsSmallestCounterexample(t *testing.T) {
 			ov, _, _, err := h.main.checkDirectConflict(t, txA, reqA.Reads, m)
 			return ov, err
 		}
-		for _, probe := range rdSynthesizeProbes(h.cluster, &sc, expRows, nil, overlapFn) {
+		probes, err := rdSynthesizeProbes(h.cluster, &sc, expRows, nil, overlapFn)
+		if err != nil {
+			t.Fatalf("%s: rdSynthesizeProbes: %v", sc.describe(), err)
+		}
+		for _, probe := range probes {
 			writes, err := h.main.collectWrites(t, probe.mutation)
 			if err != nil {
 				t.Fatalf("%s [%s]: %v", sc.describe(), probe.role, err)
@@ -218,8 +231,167 @@ func TestRangeDuality(t *testing.T) {
 	if cov.totals["scenarios"] < 360 {
 		t.Errorf("scenarios = %d, want >= 360", cov.totals["scenarios"])
 	}
-	if cov.totals["conflict_checks"] < 1000 {
-		t.Errorf("conflict_checks = %d, want >= 1000", cov.totals["conflict_checks"])
+	if got := cov.totals["clean"] + cov.totals["conflicts"]; got < 1000 {
+		t.Errorf("clean + conflicts = %d, want >= 1000", got)
+	}
+}
+
+type rdSharedWrite struct {
+	lsn   logentry.LSN
+	spans []keyspace.Span
+}
+
+type rdTrackingSharedRef struct {
+	testRef
+	mu      sync.Mutex
+	updates []rdSharedWrite
+}
+
+func (r *rdTrackingSharedRef) record(lsn logentry.LSN, spans []keyspace.Span) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.updates = append(r.updates, rdSharedWrite{lsn: lsn, spans: spans})
+}
+
+func (r *rdTrackingSharedRef) Check(snapshot logentry.LSN, reads []commitrequest.Range) (commitrequest.Reason, int, bool) {
+	r.mu.Lock()
+	updates := slices.Clone(r.updates)
+	r.mu.Unlock()
+	for _, u := range updates {
+		if u.lsn <= snapshot {
+			continue
+		}
+		for i, rr := range reads {
+			for _, sp := range u.spans {
+				if rdReadOverlaps(rr, commitrequest.Range{Lower: sp.Start, Upper: sp.End}) {
+					return commitrequest.Conflict, i, true
+				}
+			}
+		}
+	}
+	return 0, 0, false
+}
+
+// TestRangeDualityReadOnlyLazySharedConflict verifies that Begin{ReadOnly:true}
+// never conflicts on non-lazy-SHARED reads, conflicts when a SHARED table is
+// updated between Begin and its first lazy read, and does not conflict after
+// the SHARED table is pinned or in ExecuteBatch{ReadOnly:true}.
+func TestRangeDualityReadOnlyLazySharedConflict(t *testing.T) {
+	gProc, tProc, router := startTwoShards(t, twoShards{})
+	ta, ok := tProc.sharedRefs.TenantAccess()
+	if !ok {
+		t.Fatal("expected tenant shard access")
+	}
+	ref := &rdTrackingSharedRef{testRef: testRef{global: func() *Processor { return gProc }}}
+	role, err := sharedrefs.TenantShard(sharedrefs.TenantAccess{
+		ShardID: ta.ShardID,
+		Barrier: ta.Barrier,
+		Ref:     ref,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tProc.sharedRefs = sharedrefs.NewCoordinator(sharedrefs.Deps{
+		Role:              role,
+		Snapshots:         tProc.snapshots,
+		Catalogs:          tProc.catalogs,
+		Now:               tProc.now,
+		MonoNow:           tProc.monoNow,
+		ReadLSN:           tProc.readLSN,
+		ConfirmedSnapshot: tProc.confirmedSnapshot,
+		SnapshotAt:        tProc.snapshot,
+		CatchUpCatalog:    router.CatchUpCatalog,
+		MinCatalogVersion: minCatalogVersion,
+	})
+	gv, err := gProc.storage.View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	catR := catalog.Get(gv.Get)
+	nt, found, err := catR.Name(catalog.PublicID, "plans")
+	_ = gv.Close()
+	if err != nil || !found {
+		t.Fatalf("lookup plans: found=%v err=%v", found, err)
+	}
+	plansID := nt.ID
+	tn, err := tkString(tProc, "ro_acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := executeTx(tProc, t.Context(), tn, []Step{{SQL: "INSERT INTO items (id, v) VALUES (1, 100)"}}, nil, nil); err != nil {
+		t.Fatalf("seed items: %v", err)
+	}
+	bumpPlans := func(val int64) {
+		t.Helper()
+		if _, err := executeTx(gProc, t.Context(), tenant.Key{}, []Step{{SQL: fmt.Sprintf("UPDATE plans SET lim = %d WHERE id = 1", val)}}, nil, nil); err != nil {
+			t.Fatalf("update plans: %v", err)
+		}
+		lsn, err := gProc.storage.Applied()
+		if err != nil {
+			t.Fatalf("gProc applied LSN: %v", err)
+		}
+		ref.record(lsn, catalog.SharedSpans(plansID))
+	}
+
+	// 1. Non-lazy-SHARED read never conflicts with concurrent tenant or SHARED writes.
+	if err := tProc.Transaction(t.Context(), Begin{Tenant: tn, ReadOnly: true, Cap: internalcap.MintLoopbackDataTx()}, func(tx *Interactive) (End, error) {
+		if _, err := tx.Execute(Step{SQL: "SELECT id, v FROM items WHERE id = 1"}); err != nil {
+			return Rollback, err
+		}
+		if _, err := executeTx(tProc, t.Context(), tn, []Step{{SQL: "UPDATE items SET v = 101 WHERE id = 1"}}, nil, nil); err != nil {
+			return Rollback, err
+		}
+		bumpPlans(11)
+		return Commit, nil
+	}); err != nil {
+		t.Fatalf("non-SHARED Begin{ReadOnly:true} conflicted: %v", err)
+	}
+
+	// 2. Lazy SHARED read after a concurrent SHARED update fails with TX_CONFLICT.
+	err = tProc.Transaction(t.Context(), Begin{Tenant: tn, ReadOnly: true, Cap: internalcap.MintLoopbackDataTx()}, func(tx *Interactive) (End, error) {
+		if _, err := tx.Execute(Step{SQL: "SELECT id, v FROM items WHERE id = 1"}); err != nil {
+			return Rollback, err
+		}
+		bumpPlans(12)
+		if _, err := tx.Execute(Step{SQL: "SELECT lim FROM plans WHERE id = 1"}); err != nil {
+			return Rollback, err
+		}
+		return Commit, nil
+	})
+	de, ok := errors.AsType[*dberr.Error](err)
+	if !ok || de.Reason() != reasons.TxConflict {
+		t.Fatalf("lazy SHARED Begin{ReadOnly:true} err = %v, want *dberr.Error(TX_CONFLICT)", err)
+	}
+
+	// 3. ExecuteBatch{ReadOnly:true} reading plans never conflicts with concurrent SHARED update.
+	interleaved := false
+	if _, _, err := tProc.ExecuteBatch(t.Context(), Batch{
+		Tenant:   tn,
+		Steps:    []Step{{SQL: "SELECT lim FROM plans WHERE id = 1"}},
+		ReadOnly: true,
+		Auth:     DataBatch(internalcap.MintLoopbackDataTx()),
+		SetWatermark: func(string) {
+			if !interleaved {
+				interleaved = true
+				bumpPlans(13)
+			}
+		},
+	}); err != nil {
+		t.Fatalf("ExecuteBatch{ReadOnly:true} on SHARED table conflicted: %v", err)
+	}
+	if !interleaved {
+		t.Fatal("ExecuteBatch{ReadOnly:true} SetWatermark hook did not fire")
+	}
+
+	// 4. Begin{ReadOnly:true} after pinning plans never conflicts on Commit.
+	if err := tProc.Transaction(t.Context(), Begin{Tenant: tn, ReadOnly: true, Cap: internalcap.MintLoopbackDataTx()}, func(tx *Interactive) (End, error) {
+		if _, err := tx.Execute(Step{SQL: "SELECT lim FROM plans WHERE id = 1"}); err != nil {
+			return Rollback, err
+		}
+		bumpPlans(14)
+		return Commit, nil
+	}); err != nil {
+		t.Fatalf("pinned SHARED Begin{ReadOnly:true} conflicted on Commit: %v", err)
 	}
 }
 
@@ -273,49 +445,51 @@ func TestRangeDualitySmallPageScan(t *testing.T) {
 	t.Cleanup(func() { testport.SetSmallPageScan(false) })
 
 	h := newRDHarness(t, rdModeShared, 0)
-	var cutMultiRow int
+	var cutMultiRowClean int
 	for _, sc := range rdBuildSuite(h.cluster, 0) {
 		switch sc.pageMode {
-		case rdPageForwardFirst, rdPageForwardFollow, rdPageReversePrev:
-		case rdPageNone, rdPageByteCutoff, rdPageNonKeyOrderHeap:
+		case rdPageForwardFirst, rdPageByteCutoff:
+		case rdPageNone, rdPageForwardFollow, rdPageReversePrev, rdPageNonKeyOrderHeap:
 			continue
 		}
-		tok, err := h.preparePageToken(t, &sc)
-		if err != nil {
-			t.Fatalf("%s: prepare token: %v", sc.name, err)
-		}
+		// Keep pageSize strictly larger than matching row counts so limitBytes cuts mid-table.
+		sc.pageSize = 20
+		sc.target.pageSize = 20
+		sc.primePages = 0
 		expRows, err := h.main.explain(t, sc.tenant, sc.target, sc.pageSize)
 		if err != nil {
 			t.Fatalf("%s: explain: %v", sc.name, err)
 		}
-		txA, resA, err := h.main.runDirectTx(t, sc.tenant, sc.allSteps(), tok, access.DefaultPageScanLimit(), false)
+		txA, resA, err := h.main.runDirectTx(t, sc.tenant, sc.allSteps(), "", access.DefaultPageScanLimit(), false)
 		if err != nil {
 			t.Fatalf("%s: direct exec: %v", sc.name, err)
 		}
 		reqA, _, err := txA.Request()
-		_ = txA.Close()
 		if err != nil {
+			_ = txA.Close()
 			t.Fatalf("%s: txA.Request: %v", sc.name, err)
 		}
-		pw := h.buildPageWindow(t, &sc, tok, resA)
-		if len(resA.Rows) >= 2 && (resA.NextPageToken != "" || resA.PrevPageToken != "") {
-			cutMultiRow++
-		}
-		probes := rdSynthesizeProbes(h.cluster, &sc, expRows, pw, func(m rdMutation) (bool, error) {
-			txC, _, err := h.main.runDirectTx(t, sc.tenant, sc.allSteps(), tok, access.DefaultPageScanLimit(), false)
-			if err != nil {
-				return false, err
-			}
-			defer func() { _ = txC.Close() }()
-			rC, _, err := txC.Request()
-			if err != nil {
-				return false, err
-			}
-			ov, _, _, err := h.main.checkDirectConflict(t, txC, rC.Reads, m)
+		pw := h.buildPageWindow(t, &sc, resA)
+		overlapFn := func(m rdMutation) (bool, error) {
+			ov, _, _, err := h.main.checkDirectConflict(t, txA, reqA.Reads, m)
 			return ov, err
-		})
+		}
+		probes, err := rdSynthesizeProbes(h.cluster, &sc, expRows, pw, overlapFn)
+		if err != nil {
+			_ = txA.Close()
+			t.Fatalf("%s: rdSynthesizeProbes: %v", sc.name, err)
+		}
 		for _, probe := range probes {
-			isReverse := sc.pageMode == rdPageReversePrev
+			writes, err := h.main.collectWrites(t, probe.mutation)
+			if err != nil {
+				_ = txA.Close()
+				t.Fatalf("%s [%s]: collectWrites: %v", sc.name, probe.role, err)
+			}
+			wantConflict, _, _, err := rdFirstOverlap(txA, reqA.Reads, writes)
+			if err != nil {
+				_ = txA.Close()
+				t.Fatalf("%s [%s]: rdFirstOverlap: %v", sc.name, probe.role, err)
+			}
 			h.logSeq++
 			tenID := h.main.tenant(t, sc.tenant)
 			var gotRes exec.Result
@@ -325,7 +499,7 @@ func TestRangeDualitySmallPageScan(t *testing.T) {
 						return Rollback, err
 					}
 				}
-				res, err := tx.Execute(Step{SQL: sc.target.sql, Params: rdToParamMap(t, sc.target), PageSize: sc.pageSize, PageToken: tok})
+				res, err := tx.Execute(Step{SQL: sc.target.sql, Params: rdToParamMap(t, sc.target), PageSize: sc.pageSize})
 				if err != nil {
 					return Rollback, err
 				}
@@ -338,9 +512,21 @@ func TestRangeDualitySmallPageScan(t *testing.T) {
 				h.main.execBatch(t, probe.mutation.tenant, probe.mutation.sqls...)
 				return Commit, nil
 			})
+			ce, isCE := errors.AsType[*dberr.Error](commitErr)
+			gotConflict := isCE && ce.Reason() == reasons.TxConflict
+			if commitErr != nil && !gotConflict {
+				t.Errorf("%s [%s]: unexpected commit error: %v", sc.name, probe.role, commitErr)
+			} else if gotConflict != wantConflict {
+				t.Errorf("%s [%s]: conflict=%v, want %v", sc.name, probe.role, gotConflict, wantConflict)
+			}
 			if commitErr == nil {
-				if err := h.verifyCutSoundness(t, &sc, tok, access.DefaultPageScanLimit(), probe.mutation, gotRes, isReverse); err != nil {
+				if err := h.verifyCutSoundness(t, &sc, "", access.DefaultPageScanLimit(), probe.mutation, gotRes, false); err != nil {
 					t.Errorf("%s [%s]: %v", sc.name, probe.role, err)
+				} else {
+					full := h.drainAllRowsDirect(t, h.serial, sc.tenant, sc.allSteps(), "", false)
+					if len(gotRes.Rows) >= 2 && len(gotRes.Rows) < len(full) && (gotRes.NextPageToken != "" || gotRes.PrevPageToken != "") {
+						cutMultiRowClean++
+					}
 				}
 				h.serial.resetTenant(t, probe.mutation.tenant)
 				if !sc.isReadOnly && probe.mutation.tenant != sc.tenant {
@@ -352,10 +538,10 @@ func TestRangeDualitySmallPageScan(t *testing.T) {
 				h.main.resetTenant(t, sc.tenant)
 			}
 		}
-		_ = reqA
+		_ = txA.Close()
 	}
-	if cutMultiRow == 0 {
-		t.Errorf("SetSmallPageScan cut scenes never returned >= 2 rows with a continuation token")
+	if cutMultiRowClean == 0 {
+		t.Errorf("SetSmallPageScan cut scenes performed 0 clean multi-row mid-table cut comparisons")
 	}
 }
 
@@ -410,6 +596,7 @@ type rdCoverage struct {
 	projs     map[rdProjMode]int
 	pages     map[rdPageMode]int
 	mutations map[rdMutationKind]int
+	exprs     map[rdExprKind]int
 	tags      map[string]int
 	totals    map[string]int
 }
@@ -420,8 +607,19 @@ func newRDCoverage() *rdCoverage {
 		projs:     map[rdProjMode]int{},
 		pages:     map[rdPageMode]int{},
 		mutations: map[rdMutationKind]int{},
+		exprs:     map[rdExprKind]int{},
 		tags:      map[string]int{},
 		totals:    map[string]int{},
+	}
+}
+
+func (c *rdCoverage) recordExpr(e *rdExpr) {
+	if e == nil {
+		return
+	}
+	c.exprs[e.kind]++
+	for _, ch := range e.children {
+		c.recordExpr(ch)
 	}
 }
 
@@ -447,17 +645,202 @@ func (c *rdCoverage) assert(t *testing.T) {
 			t.Errorf("MutationKind %s was never exercised", mk)
 		}
 	}
+	for _, ek := range rdAllExprKinds() {
+		if c.exprs[ek] == 0 {
+			t.Errorf("ExprKind %s was never exercised", ek)
+		}
+	}
 	for _, tag := range rdAllCoverageTags() {
 		if c.tags[tag] == 0 {
 			t.Errorf("coverage tag %s was never exercised", tag)
 		}
 	}
-	for _, total := range []string{"scenarios", "explain", "explain_pinned", "attribution", "sqlmodel_parity", "conflicts", "clean", "conflict_checks", "soundness", "read_only", "batch_retry", "cross_tenant_probes", "omitted_column_clean"} {
+	for _, total := range []string{"scenarios", "explain", "explain_pinned", "attribution", "sqlmodel_parity", "conflicts", "clean", "conflict_checks", "soundness", "read_only", "batch_retry", "batch_conflict_step_index", "partial_cut_multi_row", "cross_tenant_probes", "omitted_column_clean"} {
 		if c.totals[total] == 0 {
 			t.Errorf("total %s is 0 in %v", total, c.totals)
 		}
 	}
-	t.Logf("range duality summary: %v roles=%d/%d tags=%v", c.totals, len(c.roles), len(rdAllBoundaryRoles()), c.tags)
+	t.Logf("range duality summary: %v clean+conflicts=%d roles=%d/%d exprs=%d/%d tags=%v", c.totals, c.totals["clean"]+c.totals["conflicts"], len(c.roles), len(rdAllBoundaryRoles()), len(c.exprs), len(rdAllExprKinds()), c.tags)
+}
+
+type rdInterleaveSink struct {
+	rdSink
+	once   bool
+	onCols func()
+}
+
+func (s *rdInterleaveSink) Columns(cols []bind.Column) error {
+	if !s.once && s.onCols != nil {
+		s.once = true
+		s.onCols()
+	}
+	return s.rdSink.Columns(cols)
+}
+
+func (h *rdHarness) readTableRows(t *testing.T, ne *rdNodeEnv, ten, tblName string) [][]rdValue {
+	t.Helper()
+	tbl := h.cluster.tables[tblName]
+	pkNames := make([]string, len(tbl.pk))
+	for i, c := range tbl.pk {
+		pkNames[i] = tbl.columns[c].name
+	}
+	sql := "SELECT * FROM " + tblName + " ORDER BY " + strings.Join(pkNames, ", ")
+	var sk rdSink
+	if err := ne.p.Query(t.Context(), ne.tenant(t, ten), sql, nil, &sk); err != nil {
+		t.Fatalf("readTableRows(%s.%s): %v", ten, tblName, err)
+	}
+	return rdTypesToRDValues(t, rdColTypes(sk.cols), sk.rows)
+}
+
+func (h *rdHarness) verifyDMLSerialSoundness(t *testing.T, sc *rdScenario, inputTok string, mut rdMutation, gotRes exec.Result) string {
+	t.Helper()
+	stmt := sc.target
+	steps := make([]Step, 0, len(sc.overlaySteps)+1)
+	for _, ov := range sc.overlaySteps {
+		steps = append(steps, Step{SQL: ov.sql, Params: rdToParamMap(t, ov)})
+	}
+	steps = append(steps, Step{
+		SQL:       stmt.sql,
+		Params:    rdToParamMap(t, stmt),
+		PageSize:  sc.pageSize,
+		PageToken: inputTok,
+	})
+	serialResults, err := h.serial.p.ExecuteTx(t.Context(), h.serial.tenant(t, sc.tenant), steps, nil, nil)
+	if err != nil {
+		return fmt.Sprintf("serial ExecuteTx failed: %v", err)
+	}
+	serialRes := serialResults[len(serialResults)-1]
+	if stmt.isSelect() {
+		gotRows := rdTypesToRDValues(t, rdColTypes(gotRes.Columns), gotRes.Rows)
+		wantRows := rdTypesToRDValues(t, rdColTypes(serialRes.Columns), serialRes.Rows)
+		ordered := len(stmt.orderBy) > 0 || sc.pageMode != rdPageNone || stmt.proj == rdProjCount
+		if diff := rdCompareResultRows(gotRows, wantRows, ordered); diff != "" {
+			return diff
+		}
+		if (gotRes.NextPageToken != "") != (serialRes.NextPageToken != "") {
+			return fmt.Sprintf("next_page_token presence got=%t serial=%t", gotRes.NextPageToken != "", serialRes.NextPageToken != "")
+		}
+		if (gotRes.PrevPageToken != "") != (serialRes.PrevPageToken != "") {
+			return fmt.Sprintf("prev_page_token presence got=%t serial=%t", gotRes.PrevPageToken != "", serialRes.PrevPageToken != "")
+		}
+	} else {
+		if gotRes.MatchedCount != serialRes.MatchedCount {
+			return fmt.Sprintf("MatchedCount got=%v serial=%v", gotRes.MatchedCount, serialRes.MatchedCount)
+		}
+		if gotRes.ChangedCount != serialRes.ChangedCount {
+			return fmt.Sprintf("ChangedCount got=%v serial=%v", gotRes.ChangedCount, serialRes.ChangedCount)
+		}
+		if len(gotRes.Columns) > 0 || len(serialRes.Columns) > 0 {
+			gotRows := rdTypesToRDValues(t, rdColTypes(gotRes.Columns), gotRes.Rows)
+			wantRows := rdTypesToRDValues(t, rdColTypes(serialRes.Columns), serialRes.Rows)
+			if diff := rdCompareResultRows(gotRows, wantRows, len(stmt.orderBy) > 0); diff != "" {
+				return fmt.Sprintf("RETURNING mismatch: %s", diff)
+			}
+		}
+	}
+	touched := map[string]bool{}
+	for _, st := range sc.allSteps() {
+		if st.table != "" && st.table != "log" {
+			touched[st.table] = true
+		}
+	}
+	if mut.table != "" && mut.table != "log" {
+		touched[mut.table] = true
+	}
+	tenants := []string{sc.tenant}
+	if mut.tenant != sc.tenant {
+		tenants = append(tenants, mut.tenant)
+	}
+	for _, ten := range tenants {
+		for _, tblName := range slices.Sorted(maps.Keys(touched)) {
+			gotRows := h.readTableRows(t, h.main, ten, tblName)
+			wantRows := h.readTableRows(t, h.serial, ten, tblName)
+			if diff := rdCompareResultRows(gotRows, wantRows, true); diff != "" {
+				return fmt.Sprintf("final table %s (tenant=%q) mismatch: %s", tblName, ten, diff)
+			}
+		}
+	}
+	return ""
+}
+
+func (h *rdHarness) checkBatchConflictStepIndex(t *testing.T, sc *rdScenario, expRows []plan.Read, mut rdMutation) string {
+	t.Helper()
+	tbl, ok := h.cluster.tables[mut.table]
+	if !ok || tbl.vCol < 0 {
+		return fmt.Sprintf("table %q has no updatable v column", mut.table)
+	}
+	disjointSQL := "SELECT id, v FROM nb WHERE id = -10"
+	if mut.table == "nb" {
+		disjointSQL = "SELECT id, v FROM p WHERE id = -10"
+	}
+	repeatableMut := rdMutation{
+		kind:   rdMutUpdateUnindexed,
+		tenant: mut.tenant,
+		table:  mut.table,
+		sqls:   []string{fmt.Sprintf("UPDATE %s SET v = v + 1 WHERE %s", mut.table, tbl.pkWhereSQL(mut.oldPK))},
+		oldPK:  mut.oldPK,
+	}
+	h.logSeq++
+	writeSpec := &rdStmtSpec{
+		kind:   rdStmtInsert,
+		table:  "log",
+		sql:    "INSERT INTO log (id) VALUES ($p1)",
+		params: []rdValue{rdIntVal(h.logSeq)},
+	}
+	directSteps := []*rdStmtSpec{
+		{kind: rdStmtSelect, table: "nb", sql: disjointSQL},
+		sc.target,
+		writeSpec,
+	}
+	if mut.table == "nb" {
+		directSteps[0].table = "p"
+	}
+	txProbe, _, err := h.main.runDirectTx(t, sc.tenant, directSteps, "", access.DefaultPageScanLimit(), false)
+	if err != nil {
+		return fmt.Sprintf("direct multi-step probe failed: %v", err)
+	}
+	reqP, _, err := txProbe.Request()
+	if err != nil {
+		_ = txProbe.Close()
+		return fmt.Sprintf("txProbe.Request: %v", err)
+	}
+	writes, err := h.main.collectWrites(t, repeatableMut)
+	if err != nil {
+		_ = txProbe.Close()
+		return fmt.Sprintf("collectWrites: %v", err)
+	}
+	wantMin := rdEarliestStep(txProbe, reqP.Reads, writes)
+	_ = txProbe.Close()
+	if wantMin != 1 {
+		return fmt.Sprintf("expected multi-step earliest overlapping stepIndex=1, got %d", wantMin)
+	}
+
+	steps := []Step{
+		{SQL: disjointSQL},
+		{SQL: sc.target.sql, Params: rdToParamMap(t, sc.target)},
+		{SQL: "INSERT INTO log (id) VALUES ($p1)", Params: ParamMap{"p1": {State: bind.ParamValue, Value: types.Int64Value(h.logSeq)}}},
+	}
+	attempts := 0
+	_, err = h.main.p.ExecuteTx(t.Context(), h.main.tenant(t, sc.tenant), steps, func([]exec.Result) error {
+		attempts++
+		h.main.execBatch(t, repeatableMut.tenant, repeatableMut.sqls...)
+		if attempts >= concurrentRuns {
+			h.main.clk.step(0, shortBatch+time.Millisecond)
+		}
+		return nil
+	}, nil)
+	de, ok := errors.AsType[*dberr.Error](err)
+	if !ok || de.Reason() != reasons.TxConflict {
+		return fmt.Sprintf("ExecuteTx got err=%v, want *dberr.Error(TX_CONFLICT)", err)
+	}
+	meta := rdErrorMetadata(t, de)
+	if got := meta["stepIndex"]; got != strconv.Itoa(wantMin) {
+		return fmt.Sprintf("ExecuteTx TX_CONFLICT metadata[stepIndex]=%q, want %q (meta=%v)", got, strconv.Itoa(wantMin), meta)
+	}
+	if !h.rdMetaMatchesExplain(meta, expRows, sc.target, writes) {
+		return fmt.Sprintf("ExecuteTx TX_CONFLICT meta=%v does not match EXPLAIN=%+v", meta, expRows)
+	}
+	return ""
 }
 
 type rdMismatch struct {

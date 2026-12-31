@@ -1,11 +1,18 @@
 package queryprocessor
 
 import (
+	"bytes"
 	"fmt"
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/testkit/choice"
@@ -28,14 +35,14 @@ type rdPageWindow struct {
 
 // rdSynthesizeProbes builds targeted concurrent Tx B mutations for sc using
 // real snapshot rows, real EXPLAIN rows, and an overlap checker on Tx A's real
-// reads (with no shadow database or shadow planner).
+// reads.
 func rdSynthesizeProbes(
 	c *rdCluster,
 	sc *rdScenario,
 	explainRows []plan.Read,
 	pw *rdPageWindow,
 	checkOverlap func(rdMutation) (bool, error),
-) []rdBoundaryProbe {
+) ([]rdBoundaryProbe, error) {
 	ten := sc.tenant
 	stmt := sc.target
 	t := c.tables[stmt.table]
@@ -65,7 +72,10 @@ func rdSynthesizeProbes(
 
 	// 1. Covering-scan probes (non-covered update vs covered-column update).
 	if stmt.isSelect() && isCoveringProj(stmt.proj) {
-		hitRows := rdFilterMatchingRows(t, stmt.where, rows)
+		hitRows, err := rdFilterMatchingRows(t, stmt.where, rows)
+		if err != nil {
+			return nil, err
+		}
 		if len(hitRows) == 0 {
 			hitRows = rows
 		}
@@ -143,12 +153,15 @@ func rdSynthesizeProbes(
 				})
 			default:
 				addProbe(rdRolePageAtLookahead, "PK lookahead row update", makeUnindexedUpdate(t, ten, lr))
-				if !pw.hasMoreAfter && t.name == "p" && t.extractPK(lr)[0].intV == 50 {
-					oldPK := t.extractPK(lr)
-					addProbe(rdRolePageAtLookahead, "delete sole remaining PK lookahead row p(50)", rdMutation{
-						kind: rdMutDelete, tenant: ten, table: t.name,
-						sqls: []string{t.buildDeleteSQL(oldPK)}, oldPK: oldPK,
-					})
+				if !pw.hasMoreAfter && t.name == "p" {
+					pkID := t.extractPK(lr)[0].intV
+					if (sc.pageMode != rdPageReversePrev && pkID == 50) || (sc.pageMode == rdPageReversePrev && pkID == -10) {
+						oldPK := t.extractPK(lr)
+						addProbe(rdRolePageAtLookahead, fmt.Sprintf("delete sole remaining PK lookahead row p(%d)", pkID), rdMutation{
+							kind: rdMutDelete, tenant: ten, table: t.name,
+							sqls: []string{t.buildDeleteSQL(oldPK)}, oldPK: oldPK,
+						})
+					}
 				}
 			}
 		}
@@ -170,7 +183,11 @@ func rdSynthesizeProbes(
 					kind: rdMutUpdateIndexedCol, tenant: ten, table: t.name,
 					sqls: []string{t.buildUpdateSQL(oldPK, []int{pw.orderCol}, next)}, oldPK: oldPK,
 				}
-				if ov, err := checkOverlap(m); err == nil && !ov {
+				ov, err := checkOverlap(m)
+				if err != nil {
+					return nil, fmt.Errorf("checkOverlap(%s): %w", m.sqls, err)
+				}
+				if !ov {
 					addProbe(rdRoleRangeOut, "update order column of a row outside page", m)
 					break
 				}
@@ -319,7 +336,10 @@ func rdSynthesizeProbes(
 
 	// 9. Columns read only by omitted OPTIONAL items.
 	if cols := rdOmittedOnlyCols(t, stmt); len(cols) > 0 {
-		hitRows := rdFilterMatchingRows(t, stmt.where, rows)
+		hitRows, err := rdFilterMatchingRows(t, stmt.where, rows)
+		if err != nil {
+			return nil, err
+		}
 		var row []rdValue
 		if len(hitRows) > 0 {
 			row = hitRows[0]
@@ -359,7 +379,11 @@ func rdSynthesizeProbes(
 	// 10. Dedicated reverse-bitmap and complementary-range probes so read-recording omissions flip results.
 	if sc.name == "reverse_bitmap_narrow_and" {
 		yCol := t.colPos("y")
-		for _, row := range rdFilterMatchingRows(t, stmt.where, rows) {
+		hitRows, err := rdFilterMatchingRows(t, stmt.where, rows)
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range hitRows {
 			next := slices.Clone(row)
 			next[yCol] = rdNullVal(t.columns[yCol].kind)
 			oldPK := t.extractPK(row)
@@ -381,9 +405,11 @@ func rdSynthesizeProbes(
 
 	// 11. General RangeIn / RangeOut / Delete / Insert probes for generated and multi-step scenarios.
 	if len(probes) == 0 || sc.feature != rdFeatureFixed || sc.name == "overlay_min_step_attr" || sc.name == "clead_pk_prefix" {
-		rdSynthGeneralProbes(c, sc, checkOverlap, addProbe)
+		if err := rdSynthGeneralProbes(c, sc, checkOverlap, addProbe); err != nil {
+			return nil, err
+		}
 	}
-	return probes
+	return probes, nil
 }
 
 func isCoveringProj(p rdProjMode) bool {
@@ -430,9 +456,9 @@ func rdSynthGeneralProbes(
 	sc *rdScenario,
 	checkOverlap func(rdMutation) (bool, error),
 	addProbe func(rdBoundaryRole, string, rdMutation),
-) {
+) error {
 	if checkOverlap == nil {
-		return
+		return nil
 	}
 	src := sc.src
 	ten := sc.tenant
@@ -547,7 +573,7 @@ func rdSynthGeneralProbes(
 		}
 		ov, err := checkOverlap(m)
 		if err != nil {
-			continue
+			return fmt.Errorf("checkOverlap(%s): %w", m.sqls, err)
 		}
 		if ov && !g.in {
 			addProbe(rdRoleRangeIn, "general in-range "+m.kind.String(), m)
@@ -557,6 +583,7 @@ func rdSynthGeneralProbes(
 			g.out = true
 		}
 	}
+	return nil
 }
 
 func rdTypesToRDValues(t *testing.T, cols []types.Type, rows [][]types.Value) [][]rdValue {
@@ -574,4 +601,250 @@ func rdTypesToRDValues(t *testing.T, cols []types.Type, rows [][]types.Value) []
 		out[i] = row
 	}
 	return out
+}
+
+type rdTableIDDecoderFn func(key []byte, tenantTypeID ids.TenantTypeID) (ids.ObjectID, error)
+
+type rdTableIDDecoders struct{}
+
+func (rdTableIDDecoders) TableRow() rdTableIDDecoderFn {
+	return func(k []byte, tt ids.TenantTypeID) (ids.ObjectID, error) {
+		tid, _, _, err := tablekey.DecodeTableRowPrefix(k, tt)
+		return tid, err
+	}
+}
+func (rdTableIDDecoders) IndexEntry() rdTableIDDecoderFn {
+	return func(k []byte, tt ids.TenantTypeID) (ids.ObjectID, error) {
+		tid, _, _, _, err := tablekey.DecodeIndexEntryPrefix(k, tt)
+		return tid, err
+	}
+}
+func (rdTableIDDecoders) UniqueEntry() rdTableIDDecoderFn {
+	return func(k []byte, tt ids.TenantTypeID) (ids.ObjectID, error) {
+		tid, _, _, _, err := tablekey.DecodeUniqueEntryPrefix(k, tt)
+		return tid, err
+	}
+}
+func (rdTableIDDecoders) RowIdMap() rdTableIDDecoderFn {
+	return func(k []byte, tt ids.TenantTypeID) (ids.ObjectID, error) {
+		tid, _, _, err := tablekey.DecodeRowIdMapPrefix(k, tt)
+		return tid, err
+	}
+}
+func (rdTableIDDecoders) AutoIncrement() rdTableIDDecoderFn     { return nil }
+func (rdTableIDDecoders) ColumnarPart() rdTableIDDecoderFn      { return nil }
+func (rdTableIDDecoders) ColumnarWatermark() rdTableIDDecoderFn { return nil }
+func (rdTableIDDecoders) RowIdCounter() rdTableIDDecoderFn      { return nil }
+func (rdTableIDDecoders) ColumnarMark() rdTableIDDecoderFn      { return nil }
+func (rdTableIDDecoders) RowCell() rdTableIDDecoderFn           { return nil }
+
+func (h *rdHarness) tableNameOfKey(key []byte, kind keys.Kind) (string, bool) {
+	dec, ok := tablekey.MatchKind(kind, rdTableIDDecoders{})
+	if !ok || dec == nil {
+		return "", false
+	}
+	for id, tbl := range h.tablesByID {
+		tid, err := dec(key, tbl.TenantTypeID())
+		if err == nil && tid == id {
+			return h.idToName[id], true
+		}
+	}
+	return "", false
+}
+
+func rdSpanContainsRange(sp keyspace.Span, rr commitrequest.Range) bool {
+	if bytes.Compare(rr.Lower, sp.Start) < 0 {
+		return false
+	}
+	if sp.End != nil && bytes.Compare(rr.Lower, sp.End) >= 0 {
+		return false
+	}
+	if rr.Upper != nil {
+		if bytes.Compare(rr.Upper, rr.Lower) <= 0 {
+			return false
+		}
+		if sp.End != nil && bytes.Compare(rr.Upper, sp.End) > 0 {
+			return false
+		}
+	} else if sp.End != nil {
+		return false
+	}
+	return true
+}
+
+type rdReadSpanCheckFn func(tbl *catalog.Table, rr commitrequest.Range, name catalog.ReadName, scope keyspace.Scope, kt keyspace.Tenant, isAll bool) (keyspace.Span, bool, string)
+
+type rdReadSpanChecks struct{}
+
+func (rdReadSpanChecks) TableRow() rdReadSpanCheckFn {
+	return func(tbl *catalog.Table, rr commitrequest.Range, _ catalog.ReadName, scope keyspace.Scope, _ keyspace.Tenant, _ bool) (keyspace.Span, bool, string) {
+		sp, err := tablekey.TableRowSpan(tbl.ID, scope)
+		if err != nil {
+			return keyspace.Span{}, false, fmt.Sprintf("TableRowSpan: %v", err)
+		}
+		return sp, rr.ReverseRows != nil, ""
+	}
+}
+func (rdReadSpanChecks) RowIdMap() rdReadSpanCheckFn {
+	return func(tbl *catalog.Table, rr commitrequest.Range, _ catalog.ReadName, scope keyspace.Scope, _ keyspace.Tenant, _ bool) (keyspace.Span, bool, string) {
+		sp, err := tablekey.RowIdMapSpan(tbl.ID, scope)
+		if err != nil {
+			return keyspace.Span{}, false, fmt.Sprintf("RowIdMapSpan: %v", err)
+		}
+		return sp, rr.ReverseRows != nil, ""
+	}
+}
+func (rdReadSpanChecks) IndexEntry() rdReadSpanCheckFn {
+	return func(tbl *catalog.Table, rr commitrequest.Range, name catalog.ReadName, scope keyspace.Scope, kt keyspace.Tenant, isAll bool) (keyspace.Span, bool, string) {
+		var (
+			gotTID  ids.ObjectID
+			gotIdx  ids.IndexID
+			rest    []byte
+			decoded bool
+			err     error
+		)
+		isRev := rr.ReverseRows != nil
+		if !isAll {
+			gotTID, gotIdx, _, rest, err = tablekey.DecodeIndexEntryPrefix(rr.Lower, tbl.TenantTypeID())
+			if err != nil {
+				return keyspace.Span{}, isRev, fmt.Sprintf("DecodeIndexEntryPrefix(%x): %v", rr.Lower, err)
+			}
+			decoded = true
+			if gotTID != tbl.ID {
+				return keyspace.Span{}, isRev, fmt.Sprintf("index_entry tableID=%d want %d for %+v", gotTID, tbl.ID, name)
+			}
+			if len(rest) == 0 || (rest[0] != 0x00 && rest[0] != 0x01) {
+				return keyspace.Span{}, isRev, fmt.Sprintf("index_entry missing valid direction byte in %x for %+v", rr.Lower, name)
+			}
+			if rest[0] == 0x01 {
+				isRev = true
+			} else if rr.ReverseRows != nil {
+				return keyspace.Span{}, isRev, fmt.Sprintf("ReverseRows set on forward (0x00) index_entry %x for %+v", rr.Lower, name)
+			}
+		}
+		wantIdx := gotIdx
+		if name.KeyType == "INDEX" {
+			idxID, ok := rdTableIndexID(tbl, name.KeyName)
+			if !ok {
+				return keyspace.Span{}, isRev, fmt.Sprintf("index %q not found on table %s", name.KeyName, name.Object)
+			}
+			// RowSource attributes 0x01 point reads of covered/link/residual columns
+			// to the scan's primary ReadSource; forward (0x00) spans and ReverseRows
+			// bitmap sets must match name.KeyName's exact index ID.
+			isReversePoint := decoded && isRev && rr.ReverseRows == nil
+			if isReversePoint {
+				if !slices.ContainsFunc(tbl.Indexes, func(ix catalog.Index) bool { return ix.ID == gotIdx }) {
+					return keyspace.Span{}, isRev, fmt.Sprintf("reverse point index_entry %x has invalid indexID %d for %+v", rr.Lower, gotIdx, name)
+				}
+			} else if decoded && gotIdx != idxID {
+				return keyspace.Span{}, isRev, fmt.Sprintf("index_entry (rev=%t,dir=0x%02x,rr=%t) indexID=%d want %d (%s) for %+v", isRev, rest[0], rr.ReverseRows != nil, gotIdx, idxID, name.KeyName, name)
+			} else {
+				wantIdx = idxID
+			}
+		} else if !decoded || !slices.ContainsFunc(tbl.Indexes, func(ix catalog.Index) bool { return ix.ID == gotIdx }) {
+			return keyspace.Span{}, isRev, fmt.Sprintf("index_entry %x has invalid indexID for %+v", rr.Lower, name)
+		}
+		var expSpan keyspace.Span
+		switch {
+		case isAll:
+			expSpan, err = tablekey.IndexEntrySpan(tbl.ID, wantIdx, scope)
+		case isRev:
+			expSpan, err = tablekey.BitmapReverseSpan(tbl.ID, wantIdx, kt)
+		default:
+			expSpan, err = tablekey.BitmapForwardSpan(tbl.ID, wantIdx, kt)
+		}
+		if err != nil {
+			return keyspace.Span{}, isRev, fmt.Sprintf("index span: %v", err)
+		}
+		return expSpan, isRev, ""
+	}
+}
+func (rdReadSpanChecks) UniqueEntry() rdReadSpanCheckFn {
+	return func(tbl *catalog.Table, rr commitrequest.Range, name catalog.ReadName, scope keyspace.Scope, _ keyspace.Tenant, isAll bool) (keyspace.Span, bool, string) {
+		if name.KeyType != "UNIQUE" {
+			return keyspace.Span{}, false, fmt.Sprintf("unique_entry not allowed for keyType %q in %+v", name.KeyType, name)
+		}
+		cid, ok := rdTableUniqueID(tbl, name.KeyName)
+		if !ok {
+			return keyspace.Span{}, false, fmt.Sprintf("unique constraint %q not found on table %s", name.KeyName, name.Object)
+		}
+		if !isAll {
+			gotTID, gotCID, _, _, err := tablekey.DecodeUniqueEntryPrefix(rr.Lower, tbl.TenantTypeID())
+			if err != nil {
+				return keyspace.Span{}, false, fmt.Sprintf("DecodeUniqueEntryPrefix(%x): %v", rr.Lower, err)
+			}
+			if gotTID != tbl.ID || gotCID != cid {
+				return keyspace.Span{}, false, fmt.Sprintf("unique_entry (table=%d,cid=%d) want (%d,%d) for %+v", gotTID, gotCID, tbl.ID, cid, name)
+			}
+		}
+		expSpan, err := tablekey.UniqueEntrySpan(tbl.ID, cid, scope)
+		if err != nil {
+			return keyspace.Span{}, false, fmt.Sprintf("UniqueEntrySpan: %v", err)
+		}
+		return expSpan, rr.ReverseRows != nil, ""
+	}
+}
+func (rdReadSpanChecks) AutoIncrement() rdReadSpanCheckFn     { return nil }
+func (rdReadSpanChecks) ColumnarPart() rdReadSpanCheckFn      { return nil }
+func (rdReadSpanChecks) ColumnarWatermark() rdReadSpanCheckFn { return nil }
+func (rdReadSpanChecks) RowIdCounter() rdReadSpanCheckFn      { return nil }
+func (rdReadSpanChecks) ColumnarMark() rdReadSpanCheckFn      { return nil }
+func (rdReadSpanChecks) RowCell() rdReadSpanCheckFn           { return nil }
+
+func (h *rdHarness) verifyReadSpan(rr commitrequest.Range, kind keys.Kind, name catalog.ReadName, sc *rdScenario) string {
+	tbl, ok := h.catalogTableByName(name.Object)
+	if !ok {
+		return fmt.Sprintf("unknown table %q in source %+v", name.Object, name)
+	}
+	var (
+		scope keyspace.Scope
+		kt    keyspace.Tenant
+		isAll bool
+	)
+	if sc.target.crossTenant {
+		scope = keyspace.AllTenants()
+		isAll = true
+	} else if tbl.HasTenant() {
+		kt = keyspace.ForTenant(tbl.TenantTypeID(), sc.tenant)
+		scope = kt.Scope()
+	} else {
+		kt = keyspace.NoTenant()
+		scope = kt.Scope()
+	}
+	check, ok := tablekey.MatchKind(kind, rdReadSpanChecks{})
+	if !ok || check == nil {
+		if !rdKeyspaceAllowed(name.KeyType, kind, rr.ReverseRows != nil) {
+			return fmt.Sprintf("keyspace kind=%v (rev=%t) not allowed for source %+v", kind, rr.ReverseRows != nil, name)
+		}
+		return ""
+	}
+	expSpan, isRev, msg := check(tbl, rr, name, scope, kt, isAll)
+	if msg != "" {
+		return msg
+	}
+	if !rdKeyspaceAllowed(name.KeyType, kind, isRev) {
+		return fmt.Sprintf("keyspace kind=%v (rev=%t) not allowed for source %+v", kind, isRev, name)
+	}
+	if !rdSpanContainsRange(expSpan, rr) {
+		return fmt.Sprintf("range [%x, %x) escapes expected span [%x, %x) for %+v", rr.Lower, rr.Upper, expSpan.Start, expSpan.End, name)
+	}
+	return ""
+}
+
+func rdTableIndexID(tbl *catalog.Table, colName string) (ids.IndexID, bool) {
+	for _, ix := range tbl.Indexes {
+		if pos, ok := tbl.ColumnIndex(ix.Column); ok && tbl.Columns[pos].Name == colName {
+			return ix.ID, true
+		}
+	}
+	return 0, false
+}
+
+func rdTableUniqueID(tbl *catalog.Table, name string) (ids.ConstraintID, bool) {
+	for _, u := range tbl.Uniques {
+		if u.Name == name {
+			return u.ID, true
+		}
+	}
+	return 0, false
 }

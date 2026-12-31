@@ -478,7 +478,7 @@ func rdGenScalarLeaf(t *rdTableDef, alias string, stmt *rdStmtSpec, src *choice.
 		}
 	}
 
-	switch src.IntN(16) {
+	switch src.IntN(18) {
 	case 0, 1, 2:
 		o := pickOp()
 		return &rdExpr{kind: rdExprEq, col: col, op: o, sql: cname + " = " + o.sql}
@@ -511,6 +511,17 @@ func rdGenScalarLeaf(t *rdTableDef, alias string, stmt *rdStmtSpec, src *choice.
 		return &rdExpr{kind: rdExprIsNotNull, col: col, sql: cname + " IS NOT NULL"}
 	case 12, 13:
 		return rdNotDistinct(col, cname, pickOp())
+	case 14:
+		ops := []rdOperand{pickOp()}
+		src.Repeat("op", 2, func(int) { ops = append(ops, pickOp()) })
+		ss := make([]string, len(ops))
+		for i, o := range ops {
+			ss[i] = o.sql
+		}
+		return &rdExpr{kind: rdExprNotIn, col: col, ops: ops, sql: cname + " NOT IN (" + strings.Join(ss, ", ") + ")"}
+	case 15:
+		lo, hi := pickOp(), pickOp()
+		return &rdExpr{kind: rdExprNotBetween, col: col, bounds: []rdRangeBound{{op: lo, lower: true, inclusive: true}, {op: hi, lower: false, inclusive: true}}, sql: cname + " NOT BETWEEN " + lo.sql + " AND " + hi.sql}
 	default:
 		return rdGenInArray(t, cname, col, src)
 	}
@@ -636,7 +647,6 @@ func rdBuildSuite(c *rdCluster, seed uint64) []rdScenario {
 	u1Col, u2Col, idCol, vCol := pTbl.colPos("u1"), pTbl.colPos("u2"), pTbl.colPos("id"), pTbl.colPos("v")
 	pxVal := pRows[5][xCol]
 	pu1Val := pRows[2][u1Col]
-	pyVal := pRows[2][yCol]
 
 	sources := 0
 	nextSource := func() *choice.Source {
@@ -696,11 +706,15 @@ func rdBuildSuite(c *rdCluster, seed uint64) []rdScenario {
 	suite = append(suite, makeSel("proj_ref_terminal_id", &rdStmtSpec{kind: rdStmtSelect, table: "c_ref", alias: "c", proj: rdProjRefTerminalPK, projCols: []int{cRefTbl.colPos("k0")}, paths: []rdPathChain{{startCol: cRefTbl.colPos("parent"), hops: []string{"parent"}, finalCol: "id"}}, where: cParentEq20}))
 	suite = append(suite, makeSel("proj_ref_2hop_terminal_id", &rdStmtSpec{kind: rdStmtSelect, table: "c_ref", alias: "c", proj: rdProjRefTerminalPK, projCols: []int{cRefTbl.colPos("k0")}, paths: []rdPathChain{{startCol: cRefTbl.colPos("parent"), hops: []string{"parent", "mgr"}, finalCol: "id"}}, where: cParentEq20}))
 
-	// Reverse-bitmap narrow AND scene (hits RecordReadReverseBitmap) and complementary forward-range scene (hits recordComplementaryNonNullSpans).
-	geY := &rdExpr{kind: rdExprRange, col: yCol, bounds: []rdRangeBound{{op: rdFixedOp(pyVal.sql(), pyVal), lower: true, inclusive: true}}, sql: "y >= " + pyVal.sql()}
+	// Reverse-bitmap narrow AND scene (hits RecordReadReverseBitmap without scanning table_row or projecting y)
+	// and complementary forward-range scene (hits recordComplementaryNonNullSpans).
+	revXVal := pRows[6][xCol]
+	revYVal := pRows[6][yCol]
+	revEqX := &rdExpr{kind: rdExprEq, col: xCol, op: rdFixedOp(revXVal.sql(), revXVal), sql: "x = " + revXVal.sql()}
+	revGeY := &rdExpr{kind: rdExprRange, col: yCol, bounds: []rdRangeBound{{op: rdFixedOp(revYVal.sql(), revYVal), lower: true, inclusive: true}}, sql: "y >= " + revYVal.sql()}
 	suite = append(suite, makeSel("reverse_bitmap_narrow_and", &rdStmtSpec{
-		kind: rdStmtSelect, table: "p", proj: rdProjPKOnly, projCols: []int{idCol, yCol},
-		where: rdAndOf([]*rdExpr{geID0, geY}), orderBy: []rdSortKey{{col: idCol}},
+		kind: rdStmtSelect, table: "p", proj: rdProjCount,
+		where: rdAndOf([]*rdExpr{revEqX, revGeY}),
 	}))
 	suite = append(suite, makeSel("bitmap_not_eq_complementary", &rdStmtSpec{
 		kind: rdStmtSelect, table: "p", proj: rdProjCount, where: rdNotOf(eqX),
@@ -711,15 +725,17 @@ func rdBuildSuite(c *rdCluster, seed uint64) []rdScenario {
 		name  string
 		mode  rdPageMode
 		prime int
+		size  uint32
 	}{
-		{"page_pk_fwd_first", rdPageForwardFirst, 0},
-		{"page_pk_fwd_follow", rdPageForwardFollow, 1},
-		{"page_pk_rev_prev", rdPageReversePrev, 2},
-		{"page_pk_byte_cutoff", rdPageByteCutoff, 0},
+		{"page_pk_fwd_first", rdPageForwardFirst, 0, 2},
+		{"page_pk_fwd_follow", rdPageForwardFollow, 1, 2},
+		{"page_pk_rev_prev", rdPageReversePrev, 3, 2},
+		{"page_pk_rev_last_lookahead", rdPageReversePrev, 3, 1},
+		{"page_pk_byte_cutoff", rdPageByteCutoff, 0, 20},
 	} {
 		sc := makeSel(pm.name, &rdStmtSpec{
 			kind: rdStmtSelect, table: "p", proj: rdProjPKOnly, projCols: []int{idCol, vCol},
-			orderBy: []rdSortKey{{col: idCol}}, pageMode: pm.mode, pageSize: 2,
+			orderBy: []rdSortKey{{col: idCol}}, pageMode: pm.mode, pageSize: pm.size,
 		})
 		sc.primePages = pm.prime
 		suite = append(suite, sc)
@@ -739,15 +755,16 @@ func rdBuildSuite(c *rdCluster, seed uint64) []rdScenario {
 		name  string
 		mode  rdPageMode
 		prime int
+		size  uint32
 	}{
-		{"page_uniq_fwd_first", rdPageForwardFirst, 0},
-		{"page_uniq_fwd_follow", rdPageForwardFollow, 1},
-		{"page_uniq_rev_prev", rdPageReversePrev, 2},
-		{"page_uniq_byte_cutoff", rdPageByteCutoff, 0},
+		{"page_uniq_fwd_first", rdPageForwardFirst, 0, 2},
+		{"page_uniq_fwd_follow", rdPageForwardFollow, 1, 2},
+		{"page_uniq_rev_prev", rdPageReversePrev, 3, 1},
+		{"page_uniq_byte_cutoff", rdPageByteCutoff, 0, 20},
 	} {
 		sc := makeSel(pm.name, &rdStmtSpec{
 			kind: rdStmtSelect, table: "p", proj: rdProjPKOnly, projCols: []int{idCol, u1Col, vCol},
-			where: u1NotNull, orderBy: []rdSortKey{{col: u1Col}}, pageMode: pm.mode, pageSize: 2,
+			where: u1NotNull, orderBy: []rdSortKey{{col: u1Col}}, pageMode: pm.mode, pageSize: pm.size,
 		})
 		sc.primePages = pm.prime
 		suite = append(suite, sc)
@@ -773,14 +790,15 @@ func rdBuildSuite(c *rdCluster, seed uint64) []rdScenario {
 		name  string
 		mode  rdPageMode
 		prime int
+		size  uint32
 	}{
-		{"page_bm_fwd_first", rdPageForwardFirst, 0},
-		{"page_bm_fwd_follow", rdPageForwardFollow, 1},
-		{"page_bm_byte_cutoff", rdPageByteCutoff, 0},
+		{"page_bm_fwd_first", rdPageForwardFirst, 0, 2},
+		{"page_bm_fwd_follow", rdPageForwardFollow, 1, 2},
+		{"page_bm_byte_cutoff", rdPageByteCutoff, 0, 20},
 	} {
 		sc := makeSel(pm.name, &rdStmtSpec{
 			kind: rdStmtSelect, table: "p", proj: rdProjPKOnly, projCols: []int{idCol, zCol, vCol},
-			orderBy: []rdSortKey{{col: zCol}}, pageMode: pm.mode, pageSize: 2,
+			orderBy: []rdSortKey{{col: zCol}}, pageMode: pm.mode, pageSize: pm.size,
 		})
 		sc.primePages = pm.prime
 		suite = append(suite, sc)
@@ -810,7 +828,7 @@ func rdBuildSuite(c *rdCluster, seed uint64) []rdScenario {
 	upsertRow[vCol] = rdIntVal(77)
 	suite = append(suite, makeSel("upsert_on_conflict_u1", &rdStmtSpec{
 		kind: rdStmtUpsert, table: "p", insertRow: upsertRow, upsertKey: "u1_single",
-		sql: pTbl.insertSQL(upsertRow) + " ON CONFLICT (u1) DO UPDATE SET v = excluded.v + 1",
+		sql: pTbl.insertSQL(upsertRow) + " ON CONFLICT (u1) DO UPDATE SET v = p.v + excluded.v + 1",
 	}))
 
 	// Uncommitted overlay steps in Tx A.
@@ -848,9 +866,13 @@ func rdBuildSuite(c *rdCluster, seed uint64) []rdScenario {
 		tieRows = append(tieRows, &rdStmtSpec{kind: rdStmtInsert, table: "p", insertRow: row, sql: pTbl.insertSQL(row)})
 	}
 	for _, pm := range []rdPageMode{rdPageNone, rdPageForwardFirst, rdPageByteCutoff} {
-		size := uint32(0)
-		if pm != rdPageNone {
+		var size uint32
+		switch pm {
+		case rdPageForwardFirst:
 			size = 2
+		case rdPageByteCutoff:
+			size = 20
+		case rdPageNone, rdPageForwardFollow, rdPageReversePrev, rdPageNonKeyOrderHeap:
 		}
 		suite = append(suite, makeSel("order_tie_group_"+pm.String(), &rdStmtSpec{
 			kind: rdStmtSelect, table: "p", proj: rdProjPKOnly, projCols: []int{idCol, xCol, vCol},
@@ -861,6 +883,11 @@ func rdBuildSuite(c *rdCluster, seed uint64) []rdScenario {
 			where: geID0, orderBy: []rdSortKey{{col: xCol}, {col: zCol, desc: true, nullsFirst: true}}, pageMode: pm, pageSize: size,
 		}))
 	}
+	suite = append(suite, makeSel("order_small_candidates", &rdStmtSpec{
+		kind: rdStmtSelect, table: "p", proj: rdProjPKOnly, projCols: []int{idCol, xCol, zCol},
+		where:   &rdExpr{kind: rdExprRange, col: idCol, bounds: []rdRangeBound{{op: rdFixedOp("30", rdIntVal(30)), lower: true, inclusive: true}}, sql: "id >= 30"},
+		orderBy: []rdSortKey{{col: xCol}, {col: zCol, desc: true, nullsFirst: true}},
+	}))
 
 	return suite
 }
@@ -922,7 +949,7 @@ func rdAllCoverageTags() []string {
 }
 
 // rdCoverageTags extracts the 19 form/plan tags from sc and the engine's actual
-// EXPLAIN rows (replacing any shadow planner metadata).
+// EXPLAIN rows.
 func rdCoverageTags(c *rdCluster, sc *rdScenario, explainRows []plan.Read) []string {
 	stmt := sc.target
 	tags := map[string]bool{}

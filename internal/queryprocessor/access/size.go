@@ -15,10 +15,9 @@ import (
 type Size struct {
 	// Rows is the number of the rows.
 	Rows uint64
-	// Bytes is the bytes of the keys and of the values of the rows, of the
-	// entries of the indexes and of the unique constraints, and of the
-	// counters of the AUTO_INCREMENT columns, as the KV Store holds them
-	// before compression.
+	// Bytes is the bytes of the keys and of the values of the row data and of
+	// the counters of the table, as the KV Store holds them before
+	// compression.
 	Bytes uint64
 }
 
@@ -101,9 +100,8 @@ func TenantSizes(look catalog.Scan, acct *account.Statement, t *catalog.Table, i
 	return end()
 }
 
-// tenantExtra returns the bytes of the index entries, of the unique
-// entries, of the row ID map, and of the counters of the tenant kt in the
-// table t.
+// tenantExtra returns the bytes of the row data beside the rows and of the
+// counters of the tenant kt in the table t.
 func tenantExtra(look catalog.Scan, acct *account.Statement, t *catalog.Table, kt keyspace.Tenant) (uint64, error) {
 	spans, err := catalog.TenantRowSpans(t, kt.Scope())
 	if err != nil {

@@ -20,6 +20,10 @@
 //     first non-cancellation error when the parent context is still live.
 //   - Each restricted view returned by MultiView.ShardViews reads only keys
 //     belonging to its single assigned Data Shard.
+//   - Key-routed reads (SnapshotLookup* and SnapshotCursor), of MultiView and
+//     of its restricted views, fail closed on every key kind that keyroute
+//     places ShardOwned. SystemJobsLookup is a per-shard read: it scans each
+//     shard directly, without key routing.
 package multiview
 
 import (

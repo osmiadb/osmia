@@ -5,6 +5,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
@@ -13,9 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
-// TruncateTable removes the rows of t that the statement writes, with the
-// index entries, the unique entries, and the row ID map entries of the
-// rows: in a table with a tenant column and a transaction with a tenant ID,
+// TruncateTable removes the row data of t that the statement writes: in a table with a tenant column and a transaction with a tenant ID,
 // the rows of that tenant, and otherwise every row of t, of every tenant.
 // The counters of the AUTO_INCREMENT columns and of the row IDs stay, so no
 // number and no row ID is given twice.
@@ -29,9 +28,8 @@ func TruncateTable(tx TableWriter, t codec.Table) error {
 	return deleteSpans(tx, catalog.TruncateSpans(t.Def.ID))
 }
 
-// truncateTenant removes the rows of the tenant id of the table t, which has
-// a tenant column, with the index entries, the unique entries, and the row
-// ID map entries of the rows. The counters of the AUTO_INCREMENT columns and
+// truncateTenant removes the row data of the tenant id of the table t, which
+// has a tenant column. The counters of the AUTO_INCREMENT columns and
 // of the row IDs stay.
 //
 // TruncateTable and truncateTenant fail with DEPENDENTS_EXIST when an
@@ -50,23 +48,86 @@ func truncateTenant(tx TableWriter, t codec.Table, id tenant.Key) error {
 }
 
 // PurgeTenant returns the delete of PURGE TENANT of the tenant id, for
-// txn.Tx.DeleteRanges: the idempotency keys, tenant_stats, tenant_job (0x28),
-// active_dml_job (0x2a), and job_data (0x2b) spans of the tenant, plus the
-// rows of the tenant in each table with a tenant column of its tenant type,
-// with their index entries and unique entries, and the counters of the tenant
-// of the AUTO_INCREMENT columns and of the row IDs of those tables. The
-// non-table spans depend on no table, so the delete has ranges in every
-// catalog.
+// txn.Tx.DeleteRanges: the spans of the tenant that belong to no table, and
+// the row data and the counters of the tenant in each table with a tenant
+// column of its tenant type. The non-table spans depend on no table, so the
+// delete has ranges in every catalog. These ranges do not hold the keys that
+// Tx.PurgeStreams removes, such as the events and the outbox.
 func PurgeTenant(id tenant.Key) txn.Ranges { return purge{id: id} }
 
 // purge is the delete of PURGE TENANT of one tenant.
 type purge struct{ id tenant.Key }
 
-// purgeTenantSpans returns the key spans deleted by PURGE TENANT for tenant id
-// across tables: idempotency keys, tenant_stats, tenant_job (0x28),
-// active_dml_job (0x2a), and job_data (0x2b) plus, for every table with a
-// tenant column of the tenant type of id, table_row, index_entry,
-// unique_entry, ref_key, row_id_map, auto_increment, and row_id_counter. The
+func noPurgeNonTableSpan(keyspace.Scope) (opt.Val[keyspace.Span], error) {
+	return opt.None[keyspace.Span](), nil
+}
+
+func somePurgeSpan(fn func(keyspace.Scope) (keyspace.Span, error)) func(keyspace.Scope) (opt.Val[keyspace.Span], error) {
+	return func(scope keyspace.Scope) (opt.Val[keyspace.Span], error) {
+		sp, err := fn(scope)
+		if err != nil {
+			return opt.None[keyspace.Span](), err
+		}
+		return opt.Some(sp), nil
+	}
+}
+
+// purgeNonTableKindSpans gives, for each kind of key, the span of a tenant
+// that PURGE TENANT deletes apart from the tables. opt.Some is that span.
+// opt.None says that the kind has no such span, for one of three reasons: the
+// per-table spans remove its keys, the stream and outbox purge of the commit
+// (Tx.PurgeStreams) removes them, or PURGE TENANT keeps them.
+//
+// exhaustruct in golangci-lint (not the Go compiler) checks keys.Cases.
+var purgeNonTableKindSpans = keys.NewTable(keys.Cases[func(keyspace.Scope) (opt.Val[keyspace.Span], error)]{
+	IdempotencyKey:    somePurgeSpan(keyspace.IdempotencyKeySpan),
+	TenantStats:       somePurgeSpan(keyspace.TenantStatsSpan),
+	TenantJob:         somePurgeSpan(keyspace.TenantJobSpan),
+	ActiveDmlJob:      somePurgeSpan(keyspace.ActiveDmlJobSpan),
+	JobData:           somePurgeSpan(keyspace.JobDataSpan),
+	TableRow:          noPurgeNonTableSpan,
+	IndexEntry:        noPurgeNonTableSpan,
+	UniqueEntry:       noPurgeNonTableSpan,
+	AutoIncrement:     noPurgeNonTableSpan,
+	Job:               noPurgeNonTableSpan,
+	StatementStats:    noPurgeNonTableSpan,
+	Descriptor:        noPurgeNonTableSpan,
+	Name:              noPurgeNonTableSpan,
+	IdCounter:         noPurgeNonTableSpan,
+	ConsumerState:     noPurgeNonTableSpan,
+	Role:              noPurgeNonTableSpan,
+	Grant:             noPurgeNonTableSpan,
+	Token:             noPurgeNonTableSpan,
+	Issuer:            noPurgeNonTableSpan,
+	TokenHash:         noPurgeNonTableSpan,
+	ClusterState:      noPurgeNonTableSpan,
+	StreamEnd:         noPurgeNonTableSpan,
+	ColumnarPart:      noPurgeNonTableSpan,
+	ColumnarWatermark: noPurgeNonTableSpan,
+	ShardMap:          noPurgeNonTableSpan,
+	RowIdCounter:      noPurgeNonTableSpan,
+	RowIdMap:          noPurgeNonTableSpan,
+	ColumnarMark:      noPurgeNonTableSpan,
+	StreamEvent:       noPurgeNonTableSpan,
+	StreamMeta:        noPurgeNonTableSpan,
+	ScheduleState:     noPurgeNonTableSpan,
+	TenantFence:       noPurgeNonTableSpan,
+	OutboxMeta:        noPurgeNonTableSpan,
+	OutboxPayload:     noPurgeNonTableSpan,
+	InboxDedup:        noPurgeNonTableSpan,
+	RetiredDedup:      noPurgeNonTableSpan,
+	ControlState:      noPurgeNonTableSpan,
+	DatabaseId:        noPurgeNonTableSpan,
+	CompletedEvent:    noPurgeNonTableSpan,
+	JobProgress:       noPurgeNonTableSpan,
+	TableJobLease:     noPurgeNonTableSpan,
+	RowCell:           noPurgeNonTableSpan,
+})
+
+// purgeTenantSpans returns the key spans deleted by PURGE TENANT for tenant
+// id: first the span of each kind that has one in purgeNonTableKindSpans, in
+// key-list order, then, for each table of tables that has a tenant column of
+// the tenant type of id, its row-data spans and its counter spans. The
 // keys of a table hold no tenant type, so a table of another tenant type,
 // whose rows of the same tenant ID are another tenant, has no span.
 func purgeTenantSpans(tables []*catalog.Table, id tenant.Key) ([]keyspace.Span, error) {
@@ -75,27 +136,16 @@ func purgeTenantSpans(tables []*catalog.Table, id tenant.Key) ([]keyspace.Span, 
 		return nil, errors.New("PURGE TENANT has no tenant ID")
 	}
 	scope := keyspace.ForTenant(id.TypeID(), s).Scope()
-	idempotency, err := keyspace.IdempotencyKeySpan(scope)
-	if err != nil {
-		return nil, err
+	var spans []keyspace.Span
+	for _, k := range keys.Kinds() {
+		spVal, err := purgeNonTableKindSpans.Get(k)(scope)
+		if err != nil {
+			return nil, err
+		}
+		if sp, ok := spVal.Get(); ok {
+			spans = append(spans, sp)
+		}
 	}
-	tenantStats, err := keyspace.TenantStatsSpan(scope)
-	if err != nil {
-		return nil, err
-	}
-	tenantJob, err := keyspace.TenantJobSpan(scope)
-	if err != nil {
-		return nil, err
-	}
-	activeDmlJob, err := keyspace.ActiveDmlJobSpan(scope)
-	if err != nil {
-		return nil, err
-	}
-	jobData, err := keyspace.JobDataSpan(scope)
-	if err != nil {
-		return nil, err
-	}
-	spans := []keyspace.Span{idempotency, tenantStats, tenantJob, activeDmlJob, jobData}
 	keepLater := defectOn(defectPurgeKeepsLaterTables)
 	for _, t := range tables {
 		if t.TenantTypeID() != id.TypeID() {

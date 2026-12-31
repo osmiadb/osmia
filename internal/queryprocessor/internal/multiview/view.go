@@ -956,14 +956,7 @@ var singleTenantDecoders = keys.NewTable(keys.Cases[singleTenantDecoder]{
 		span, err := keyspace.ActiveDmlJobSpan(kt.Scope())
 		return kt, span, err == nil
 	},
-	JobData: func(lower []byte, _ ids.TenantTypeID) (keyspace.Tenant, keyspace.Span, bool) {
-		kt, _, err := keyspace.DecodeJobDataPrefix(lower)
-		if err != nil || !kt.HasTenant() {
-			return keyspace.Tenant{}, keyspace.Span{}, false
-		}
-		span, err := keyspace.JobDataSpan(kt.Scope())
-		return kt, span, err == nil
-	},
+	JobData:       noSingleTenant,
 	TableJobLease: noSingleTenant,
 	JobProgress:   noSingleTenant,
 })

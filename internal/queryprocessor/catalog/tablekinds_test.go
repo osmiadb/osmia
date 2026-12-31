@@ -41,11 +41,19 @@ func spanKinds(t *testing.T, spans []keyspace.Span) []keys.Kind {
 func TestCatalogTableKindsAgreeWithKeyrouteAndExactSpans(t *testing.T) {
 	for _, k := range keys.Kinds() {
 		r := keyroute.Of(k)
-		if got, want := catalog.IsRowDataKind(k), r.RowData(); got != want {
-			t.Errorf("kind %s: IsRowDataKind = %v, keyroute.RowData = %v", k.Name(), got, want)
+		wantRow := tablekey.IsRowDataKind(k)
+		wantCounter := tablekey.IsCounterKind(k)
+		if got := r.RowData(); got != wantRow {
+			t.Errorf("kind %s: keyroute.RowData = %v, tablekey.IsRowDataKind = %v", k.Name(), got, wantRow)
 		}
-		if got, want := catalog.IsCounterKind(k), r.Placement == keyroute.TableCounter; got != want {
-			t.Errorf("kind %s: IsCounterKind = %v, keyroute.TableCounter = %v", k.Name(), got, want)
+		if got := catalog.IsRowDataKind(k); got != wantRow {
+			t.Errorf("kind %s: catalog.IsRowDataKind = %v, tablekey.IsRowDataKind = %v", k.Name(), got, wantRow)
+		}
+		if got := r.Placement == keyroute.TableCounter; got != wantCounter {
+			t.Errorf("kind %s: keyroute.TableCounter = %v, tablekey.IsCounterKind = %v", k.Name(), got, wantCounter)
+		}
+		if got := catalog.IsCounterKind(k); got != wantCounter {
+			t.Errorf("kind %s: catalog.IsCounterKind = %v, tablekey.IsCounterKind = %v", k.Name(), got, wantCounter)
 		}
 	}
 

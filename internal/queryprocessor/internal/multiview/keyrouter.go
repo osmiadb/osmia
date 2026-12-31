@@ -53,6 +53,8 @@ func (mv *MultiView) shardForKey(key []byte) (*shardSnap, error) {
 		return mv.outboxShard(kt)
 	case keyroute.RowData, keyroute.Table, keyroute.TableCounter:
 		return mv.tableShardForKey(kind, route.Placement, key)
+	case keyroute.ShardOwned:
+		return nil, shardOwnedKeyError(kind)
 	}
 	return nil, unroutedKind(kind)
 }
@@ -119,6 +121,8 @@ func (mv *MultiView) scanShards(lower, upper []byte) ([]*shardSnap, error) {
 			return mv.viewShards(kt)
 		}
 		return mv.dataShards, nil
+	case keyroute.ShardOwned:
+		return nil, shardOwnedKeyError(kind)
 	}
 	return nil, unroutedKind(kind)
 }
@@ -129,6 +133,10 @@ func unroutedKind(k keys.Kind) error {
 
 func shardLocalKeyError(k keys.Kind) error {
 	return fmt.Errorf("a key of the kind %s belongs to each shard, so a read of one such key has no shard", k.Name())
+}
+
+func shardOwnedKeyError(k keys.Kind) error {
+	return fmt.Errorf("a key of the kind %s is shard-owned, so a read of it through MultiView has no shard route", k.Name())
 }
 
 // perShardScan returns the snapshots owned by mv for a per-shard kind such as
@@ -352,10 +360,7 @@ var tenantOrGlobalDecoders = keys.NewTable(keys.Cases[func(k keys.Kind, key []by
 		kt, _, err := keyspace.DecodeActiveDmlJobKey(key)
 		return kt, err
 	},
-	JobData: func(_ keys.Kind, key []byte) (keyspace.Tenant, error) {
-		kt, _, err := keyspace.DecodeJobDataPrefix(key)
-		return kt, err
-	},
+	JobData:           notTenantOrGlobalKey,
 	TableRow:          notTenantOrGlobalKey,
 	IndexEntry:        notTenantOrGlobalKey,
 	UniqueEntry:       notTenantOrGlobalKey,
@@ -401,7 +406,7 @@ var tenantOrGlobalDecoders = keys.NewTable(keys.Cases[func(k keys.Kind, key []by
 // exhaustruct in golangci-lint (not the Go compiler) checks keys.Cases.
 var noTenantTenantOrGlobalRangeChecks = keys.NewTable(keys.Cases[func(lower, upper []byte) bool]{
 	ActiveDmlJob:      noTenantActiveDmlJobRange,
-	JobData:           noTenantJobDataRange,
+	JobData:           noNoTenantRange,
 	TableRow:          noNoTenantRange,
 	IndexEntry:        noNoTenantRange,
 	UniqueEntry:       noNoTenantRange,
@@ -453,18 +458,6 @@ func noTenantActiveDmlJobRange(lower, upper []byte) bool {
 		return false
 	}
 	span, err := keyspace.ActiveDmlJobSpan(kt.Scope())
-	return err == nil && bytes.Compare(lower, span.Start) >= 0 && bytes.Compare(upper, span.End) <= 0
-}
-
-func noTenantJobDataRange(lower, upper []byte) bool {
-	if upper == nil {
-		return false
-	}
-	kt, _, err := keyspace.DecodeJobDataPrefix(lower)
-	if err != nil || kt.HasTenant() {
-		return false
-	}
-	span, err := keyspace.JobDataSpan(kt.Scope())
 	return err == nil && bytes.Compare(lower, span.Start) >= 0 && bytes.Compare(upper, span.End) <= 0
 }
 

@@ -25,9 +25,27 @@ func TestEachKindHasAPlacementThatAgreesWithItsFacts(t *testing.T) {
 		if r.RowData() && !r.Object {
 			t.Errorf("the keys of the kind %s of the data of rows do not begin with the ID of the table", k.Name())
 		}
+		if got, want := r.RowData(), tablekey.IsRowDataKind(k); got != want {
+			t.Errorf("kind %s: RowData = %v, tablekey.IsRowDataKind = %v", k.Name(), got, want)
+		}
+		if got, want := r.Placement == keyroute.TableCounter, tablekey.IsCounterKind(k); got != want {
+			t.Errorf("kind %s: TableCounter = %v, tablekey.IsCounterKind = %v", k.Name(), got, want)
+		}
 	}
 	if r := keyroute.Of(keys.Kind{}); r != (keyroute.Route{}) {
 		t.Errorf("the zero Kind has the route %+v, want none", r)
+	}
+	for _, k := range []keys.Kind{
+		keys.IdempotencyKey,
+		keys.Job,
+		keys.StreamEnd,
+		keys.ColumnarPart,
+		keys.JobProgress,
+		keys.JobData,
+	} {
+		if r := keyroute.Of(k); r.Placement != keyroute.ShardOwned || r.Object {
+			t.Errorf("%s route = %+v, want {Placement: ShardOwned (%d), Object: false}", k.Name(), r, keyroute.ShardOwned)
+		}
 	}
 	if r := keyroute.Of(keys.StatementStats); r.Placement != keyroute.PerShard {
 		t.Errorf("StatementStats placement = %d, want PerShard (%d)", r.Placement, keyroute.PerShard)
@@ -38,9 +56,6 @@ func TestEachKindHasAPlacementThatAgreesWithItsFacts(t *testing.T) {
 	if r := keyroute.Of(keys.CompletedEvent); r.Placement != keyroute.Stream {
 		t.Errorf("CompletedEvent placement = %d, want Stream (%d)", r.Placement, keyroute.Stream)
 	}
-	if r := keyroute.Of(keys.Job); r.Placement != keyroute.Meta {
-		t.Errorf("Job placement = %d, want Meta (%d)", r.Placement, keyroute.Meta)
-	}
 	if r := keyroute.Of(keys.TableJobLease); r.Placement != keyroute.Meta {
 		t.Errorf("TableJobLease placement = %d, want Meta (%d)", r.Placement, keyroute.Meta)
 	}
@@ -49,9 +64,6 @@ func TestEachKindHasAPlacementThatAgreesWithItsFacts(t *testing.T) {
 	}
 	if r := keyroute.Of(keys.ActiveDmlJob); r.Placement != keyroute.TenantOrGlobal {
 		t.Errorf("ActiveDmlJob placement = %d, want TenantOrGlobal (%d)", r.Placement, keyroute.TenantOrGlobal)
-	}
-	if r := keyroute.Of(keys.JobData); r.Placement != keyroute.TenantOrGlobal {
-		t.Errorf("JobData placement = %d, want TenantOrGlobal (%d)", r.Placement, keyroute.TenantOrGlobal)
 	}
 }
 

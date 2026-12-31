@@ -1,7 +1,9 @@
 // Package keyroute holds what the Query Processor knows of each kind of key
 // of the KV Store to route a read of it: the shard that holds the keys of
 // the kind, which also says whether they are the data of the rows of a
-// table, and whether they begin with the ID of an object.
+// table, and whether they begin with the ID of an object. A kind with the
+// placement ShardOwned has no such shard, and a read of several shards fails
+// closed on it.
 //
 // One table gives these facts for every kind of the list of keys. exhaustruct
 // in golangci-lint (not the Go compiler) fails on a new kind until the table
@@ -22,7 +24,7 @@ type Placement uint8
 // The placements of the kinds.
 const (
 	// Meta is the Meta Shard: the catalog, the ShardMap, the state of the
-	// cluster, and the jobs.
+	// cluster, and the table job leases.
 	Meta Placement = iota + 1
 	// Global is the Global Shard, or the Meta Shard for a read without the
 	// Global Shard.
@@ -52,9 +54,10 @@ const (
 	Outbox
 	// RowData is the Data Shard of the tenant of the key, or the shard of
 	// the tables without a tenant column for a table without one: the data
-	// of the rows of a table, which are its rows, its row ID map, and the
-	// entries of its indexes and of its unique constraints. The projection
-	// of the SHARED tables holds these keys of each SHARED table.
+	// of the rows of a table, which are its rows, its row ID map, its row
+	// cells, and the entries of its indexes and of its unique constraints.
+	// The projection of the SHARED tables holds these keys of each SHARED
+	// table.
 	RowData
 	// Table is the Data Shard of the tenant of the key, or the shard of the
 	// tables without a tenant column for a table without one: the other
@@ -64,6 +67,13 @@ const (
 	// Shard for a table without a tenant column: the projection of the
 	// SHARED tables holds no counter.
 	TableCounter
+	// ShardOwned marks a kind whose owning shard is not uniquely routable
+	// through MultiView from key bytes alone because writers and replicas
+	// access it on shard-specific Storage.View()s. A key-routed read through
+	// MultiView (SnapshotLookup* or SnapshotCursor) returns an error.
+	// MultiView.SystemJobsLookup, which gives system.jobs the job records, is
+	// a per-shard read: it scans each shard directly, without key routing.
+	ShardOwned
 )
 
 // Route is what the Query Processor knows of the keys of one kind.
@@ -90,6 +100,7 @@ var (
 	table          = Route{Placement: Table}
 	tableCounter   = Route{Placement: TableCounter}
 	rowData        = Route{Placement: RowData, Object: true}
+	shardOwned     = Route{Placement: ShardOwned}
 )
 
 var routes = keys.NewTable(keys.Cases[Route]{
@@ -97,8 +108,8 @@ var routes = keys.NewTable(keys.Cases[Route]{
 	IndexEntry:        rowData,
 	UniqueEntry:       rowData,
 	AutoIncrement:     tableCounter,
-	IdempotencyKey:    global,
-	Job:               meta,
+	IdempotencyKey:    shardOwned,
+	Job:               shardOwned,
 	StatementStats:    perShard,
 	Descriptor:        metaObject,
 	Name:              metaObject,
@@ -110,8 +121,8 @@ var routes = keys.NewTable(keys.Cases[Route]{
 	Issuer:            meta,
 	TokenHash:         meta,
 	ClusterState:      meta,
-	StreamEnd:         global,
-	ColumnarPart:      global,
+	StreamEnd:         shardOwned,
+	ColumnarPart:      shardOwned,
 	ColumnarWatermark: table,
 	ShardMap:          meta,
 	RowIdCounter:      tableCounter,
@@ -129,11 +140,11 @@ var routes = keys.NewTable(keys.Cases[Route]{
 	DatabaseId:        meta,
 	TenantStats:       stream,
 	CompletedEvent:    stream,
-	JobProgress:       perShard,
+	JobProgress:       shardOwned,
 	TenantJob:         tenantOnly,
 	TableJobLease:     meta,
 	ActiveDmlJob:      tenantOrGlobal,
-	JobData:           tenantOrGlobal,
+	JobData:           shardOwned,
 	RowCell:           rowData,
 })
 

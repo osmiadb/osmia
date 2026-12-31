@@ -227,9 +227,9 @@ func TestStartLifeClockSpansItsWallReadings(t *testing.T) {
 	}
 }
 
-// TestRecorderLifeElapsedMono checks that the monotonic time of a recorded
-// event is measured on the clock that gave the start of its life, over a clock
-// whose readings are far from those of the operating system.
+// TestRecorderLifeElapsedMono checks that the monotonic time and the date of a
+// recorded event are read on the clock that gave the start of its life, over a
+// clock whose readings are far from those of the operating system.
 func TestRecorderLifeElapsedMono(t *testing.T) {
 	clk := &haltingClock{}
 	r := &recorder{}
@@ -241,6 +241,9 @@ func TestRecorderLifeElapsedMono(t *testing.T) {
 	}
 	if got, want := r.timings()[0].Mono, clk.MonoNow().Sub(monoStart); got != want {
 		t.Fatalf("monotonic time of the event = %s, want %s", got, want)
+	}
+	if got, want := r.timings()[0].Wall, clk.WallNow().Time(); !got.Equal(want) {
+		t.Fatalf("date of the event = %s, want %s", got, want)
 	}
 }
 

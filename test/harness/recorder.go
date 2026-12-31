@@ -73,10 +73,26 @@ func (r *recorder) eventCountAtomic() int {
 
 func (r *recorder) lifeElapsedMono() time.Duration {
 	s := r.lifeStart.Load()
-	if s == nil || s.clk == nil {
+	if s == nil {
 		return 0
 	}
+	return s.elapsed()
+}
+
+func (s *lifeStart) elapsed() time.Duration {
 	return max(0, s.clk.MonoNow().Sub(s.mono))
+}
+
+// eventTiming returns the timing of an event that happens now. Both times are
+// on the clock of the life. Before the start of a life there is no such clock,
+// and the date is that of the operating system.
+func (r *recorder) eventTiming() workload.EventTiming {
+	life := int(r.currentLife.Load())
+	s := r.lifeStart.Load()
+	if s == nil {
+		return workload.EventTiming{Life: life, Wall: clock.Real{}.WallNow().Time()}
+	}
+	return workload.EventTiming{Life: life, Mono: s.elapsed(), Wall: s.clk.WallNow().Time()}
 }
 
 func (r *recorder) timings() []workload.EventTiming {
@@ -104,11 +120,7 @@ func (r *recorder) add(ev history.Event) func() {
 	ev.Index = len(r.events)
 	r.events = append(r.events, ev)
 	r.eventCountLen.Store(int64(len(r.events)))
-	r.eventTimings = append(r.eventTimings, workload.EventTiming{
-		Life: int(r.currentLife.Load()),
-		Mono: r.lifeElapsedMono(),
-		Wall: clock.Real{}.WallNow().Time(),
-	})
+	r.eventTimings = append(r.eventTimings, r.eventTiming())
 	if r.mark != nil {
 		r.marks = append(r.marks, r.mark())
 	}

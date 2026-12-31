@@ -577,7 +577,7 @@ func pauseCrossTenantDMLOnce(c *JobCoordinator, ctx context.Context, jobID ids.J
 		}
 		desc, derr := catalog.DecodeDescriptor(tid, rawDesc)
 		if derr != nil {
-			return 0, 0, 0, false, false, derr
+			return 0, 0, 0, false, false, unreadableTableDescriptor(shardmap.MetaID, tid, derr)
 		}
 		t, isTbl := desc.(*catalog.Table)
 		if !isTbl {

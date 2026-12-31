@@ -19,140 +19,48 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
-func (r *Runner) handleMetaErr(
-	ctx context.Context,
-	cfg *Config,
-	gen uint64,
-	key backoffKey,
-	scope dberr.ConstMsg,
-	jobID opt.Val[ids.JobID],
-	err error,
-	allowJobFail bool,
-	record bool,
-) (cl classifiedErr, next background.Next, stopErr error, done bool) {
-	cl = classifyError(err, allowJobFail)
-	if cl.sev >= sevDefect {
-		return cl, background.Idle(), attachJobID(cl, jobID), true
-	}
-	if ctx.Err() != nil || !cfg.MetaLeading() {
-		return cl, background.Idle(), nil, true
-	}
-	if cl.sev == sevJob || cl.sev == sevDiskFull {
-		return cl, background.Next{}, nil, false
-	}
-	if record {
-		if !r.metaRecordExp(ctx, cfg, gen, key, scope, jobID, cl.err) {
-			return cl, background.Now(), nil, true
-		}
-	}
-	return cl, background.Next{}, nil, false
-}
-
-func (r *Runner) syncMetaCat(
-	ctx context.Context,
-	cfg *Config,
-	gen uint64,
-	ver logentry.LSN,
-	jobID opt.Val[ids.JobID],
-	catSyncBlocked *bool,
-	stepSyncedVer *logentry.LSN,
-	now time.Duration,
-) (ok bool, next background.Next, stopErr error, done bool) {
-	if ver > 0 && ver <= *stepSyncedVer {
-		return true, background.Next{}, nil, false
-	}
-	r.metaMu.Lock()
-	if ver > 0 {
-		r.metaBackoff.raiseCatSync(ver)
-	}
-	target := r.metaBackoff.pendingCatSyncVer
-	stale := r.metaBackoff.gen != gen
-	due := r.metaBackoff.due(catSyncBackoff{}, now)
-	r.metaMu.Unlock()
-	if stale {
-		return false, background.Now(), nil, true
-	}
-	if target == 0 || target <= *stepSyncedVer {
-		return true, background.Next{}, nil, false
-	}
-	if *catSyncBlocked || !due {
-		return false, background.Next{}, nil, false
-	}
-	if err := cfg.SyncAllTo(ctx, target); err != nil {
-		cl := classifyError(err, false)
-		if cl.sev >= sevDefect {
-			return false, background.Idle(), attachJobID(cl, jobID), true
-		}
-		if ctx.Err() != nil || !cfg.MetaLeading() {
-			return false, background.Idle(), nil, true
-		}
-		if !r.metaRecordExp(ctx, cfg, gen, catSyncBackoff{}, "SyncAllTo", jobID, cl.err) {
-			return false, background.Now(), nil, true
-		}
-		*catSyncBlocked = true
-		return false, background.Next{}, nil, false
-	}
-	r.metaMu.Lock()
-	r.metaBackoff.clearCatSyncIfReached(gen, target)
-	r.metaMu.Unlock()
-	*stepSyncedVer = max(*stepSyncedVer, target)
-	return true, background.Next{}, nil, false
-}
-
 func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 	now := r.executor.Elapsed()
 	cfg := r.cfg.Load()
 	if cfg == nil || !cfg.MetaLeading() {
 		return background.Idle(), nil
 	}
-	gen := r.metaGen()
-	if !r.metaDue(pauseBackoff{}, now) {
-		return r.metaIdle(now), nil
+	gen := r.metaScope.gen()
+	if !r.metaScope.due(pauseBackoff{}, now) {
+		return r.metaScope.nextIdle(now), nil
 	}
 	paused, err := cfg.IsBackgroundPaused(ctx)
 	if err != nil {
-		_, next, stopErr, done := r.handleMetaErr(ctx, cfg, gen, pauseBackoff{}, "IsBackgroundPaused", opt.None[ids.JobID](), err, false, true)
-		if done {
+		_, action, next, stopErr := r.metaScope.handleErr(ctx, cfg, gen, pauseBackoff{}, "IsBackgroundPaused", opt.None[ids.JobID](), err, false, true)
+		if action == errStop {
 			return next, stopErr
 		}
-		return r.metaIdle(now), nil
+		return r.metaScope.nextIdle(now), nil
 	}
-	r.metaClear(gen, pauseBackoff{})
+	r.metaScope.clear(gen, pauseBackoff{})
 	if paused && (!testport.Enabled || !testport.Defect(testport.DefectJobRunsWhileBackgroundPaused)) {
 		return background.Idle(), nil
-	}
-
-	// Seed pendingCatSyncVer once per Meta term so committed catalog changes
-	// from before takeover finish syncing even after terminal jobs disappear.
-	r.metaMu.Lock()
-	needSeed := r.metaBackoff.gen == gen && !r.metaBackoff.catSyncSeeded
-	r.metaMu.Unlock()
-	if needSeed && cfg.MetaCatalogVersion != nil {
-		curVer := cfg.MetaCatalogVersion()
-		r.metaMu.Lock()
-		if r.metaBackoff.gen == gen {
-			r.metaBackoff.raiseCatSync(curVer)
-			r.metaBackoff.catSyncSeeded = true
-		}
-		r.metaMu.Unlock()
 	}
 
 	var (
 		catSyncBlocked bool
 		stepSyncedVer  logentry.LSN
 	)
-	if _, next, stopErr, done := r.syncMetaCat(ctx, cfg, gen, 0, opt.None[ids.JobID](), &catSyncBlocked, &stepSyncedVer, now); done {
+	if _, next, stopErr, done := r.metaScope.syncCat(ctx, cfg, gen, 0, opt.None[ids.JobID](), &catSyncBlocked, &stepSyncedVer, now); done {
 		return next, stopErr
 	}
 
 	var anyDiskFull, anyActive bool
 	var jobs []queryprocessor.MetaDDLJob
-	if r.metaDue(listBackoff{kind: listMetaDDL}, now) {
+	if r.metaScope.due(listBackoff{kind: listMetaDDL}, now) {
 		jobs, err = cfg.ListActiveMetaDDLJobs(ctx)
 		if err != nil {
-			_, next, stopErr, done := r.handleMetaErr(ctx, cfg, gen, listBackoff{kind: listMetaDDL}, "ListActiveMetaDDLJobs", opt.None[ids.JobID](), err, false, true)
-			if done {
+			_, action, next, stopErr := r.metaScope.handleErr(ctx, cfg, gen, listBackoff{kind: listMetaDDL}, "ListActiveMetaDDLJobs", opt.None[ids.JobID](), err, false, true)
+			if action == errStop {
 				return next, stopErr
+			}
+			if action == errDiskFull {
+				anyDiskFull = true
 			}
 		} else {
 			keep := make(map[ids.JobID]struct{}, len(jobs))
@@ -161,10 +69,7 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 					keep[j.Record.ID] = struct{}{}
 				}
 			}
-			r.metaMu.Lock()
-			r.metaBackoff.clear(gen, listBackoff{kind: listMetaDDL})
-			r.metaBackoff.pruneJobs(gen, listMetaDDL, keep)
-			r.metaMu.Unlock()
+			r.metaScope.pruneJobs(gen, listMetaDDL, keep)
 		}
 	}
 
@@ -174,7 +79,7 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 			continue
 		}
 		jb := jobBackoff{kind: listMetaDDL, ID: rec.ID}
-		if !r.metaDue(jb, now) {
+		if !r.metaScope.due(jb, now) {
 			continue
 		}
 		jidOpt := opt.Some(rec.ID)
@@ -182,9 +87,12 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 		if !hasHdr {
 			res, ferr := cfg.FailDDLJob(ctx, rec.ID, job.Spec.TableID, reasons.ObjectNotFound, "target table no longer exists")
 			if ferr != nil {
-				_, next, stopErr, done := r.handleMetaErr(ctx, cfg, gen, jb, "FailDDLJob", jidOpt, ferr, false, true)
-				if done {
+				_, action, next, stopErr := r.metaScope.handleErr(ctx, cfg, gen, jb, "FailDDLJob", jidOpt, ferr, false, true)
+				if action == errStop {
 					return next, stopErr
+				}
+				if action == errDiskFull {
+					anyDiskFull = true
 				}
 				continue
 			}
@@ -192,14 +100,14 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 				return background.Idle(), nil
 			}
 			if res.Paused {
-				if !r.metaRecordExp(ctx, cfg, gen, jb, "FailDDLJob", jidOpt, dberr.New(reasons.InvalidState, "DDL job is paused during abort")) {
+				if !r.metaScope.recordExp(ctx, cfg, gen, jb, "FailDDLJob", jidOpt, dberr.New(reasons.InvalidState, "DDL job is paused during abort"), false) {
 					return background.Now(), nil
 				}
 				continue
 			}
 			r.requestOrphanSweep(job)
 			if res.CatalogVersion > 0 {
-				okSync, next, stopErr, done := r.syncMetaCat(ctx, cfg, gen, res.CatalogVersion, jidOpt, &catSyncBlocked, &stepSyncedVer, now)
+				okSync, next, stopErr, done := r.metaScope.syncCat(ctx, cfg, gen, res.CatalogVersion, jidOpt, &catSyncBlocked, &stepSyncedVer, now)
 				if done {
 					return next, stopErr
 				}
@@ -207,7 +115,7 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 					continue
 				}
 			}
-			r.metaClear(gen, jb)
+			r.metaScope.clear(gen, jb)
 			continue
 		}
 		// PromoteToWriteOnly and FinalizeOnlineDDL accept paused headers, so
@@ -221,7 +129,7 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 				anyDiskFull = true
 				continue
 			}
-			okSync, next, stopErr, done := r.syncMetaCat(ctx, cfg, gen, job.MetaCatalogVersion, jidOpt, &catSyncBlocked, &stepSyncedVer, now)
+			okSync, next, stopErr, done := r.metaScope.syncCat(ctx, cfg, gen, job.MetaCatalogVersion, jidOpt, &catSyncBlocked, &stepSyncedVer, now)
 			if done {
 				return next, stopErr
 			}
@@ -230,12 +138,11 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 			}
 			res, err := cfg.PromoteDDLJob(ctx, rec.ID, job.Spec.TableID, catalog.StageDeleteOnly)
 			if err != nil {
-				cl, next, stopErr, done := r.handleMetaErr(ctx, cfg, gen, jb, "PromoteDDLJob", jidOpt, err, true, false)
-				if done {
+				cl, action, next, stopErr := r.metaScope.handleErr(ctx, cfg, gen, jb, "PromoteDDLJob", jidOpt, err, true, false)
+				switch action {
+				case errStop:
 					return next, stopErr
-				}
-				switch cl.sev {
-				case sevJob:
+				case errJob:
 					fnext, fdone, fDiskFull, fstopErr := r.failDDLJobFromStage(ctx, cfg, gen, job, cl.dbErr, &catSyncBlocked, &stepSyncedVer, now)
 					if fdone {
 						return fnext, fstopErr
@@ -243,10 +150,10 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 					if fDiskFull {
 						anyDiskFull = true
 					}
-				case sevDiskFull:
+				case errDiskFull:
 					anyDiskFull = true
-				case sevNone, sevLeader, sevRetry, sevDefect, sevUnreadable, sevFatal:
-					if !r.metaRecordExp(ctx, cfg, gen, jb, "PromoteDDLJob", jidOpt, cl.err) {
+				case errRetry:
+					if !r.metaScope.recordExp(ctx, cfg, gen, jb, "PromoteDDLJob", jidOpt, cl.err, false) {
 						return background.Now(), nil
 					}
 				}
@@ -259,11 +166,11 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 				continue
 			}
 			if res.Done || res.NotFound {
-				r.metaClear(gen, jb)
+				r.metaScope.clear(gen, jb)
 				continue
 			}
 			if res.CatalogVersion > 0 {
-				okSync, next, stopErr, done := r.syncMetaCat(ctx, cfg, gen, res.CatalogVersion, jidOpt, &catSyncBlocked, &stepSyncedVer, now)
+				okSync, next, stopErr, done := r.metaScope.syncCat(ctx, cfg, gen, res.CatalogVersion, jidOpt, &catSyncBlocked, &stepSyncedVer, now)
 				if done {
 					return next, stopErr
 				}
@@ -274,10 +181,10 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 			for _, sid := range r.owningShards(job) {
 				r.WakeShard(sid, false)
 			}
-			r.metaClear(gen, jb)
+			r.metaScope.clear(gen, jb)
 			anyActive = true
 		case catalog.StageWriteOnly:
-			okSync, next, stopErr, done := r.syncMetaCat(ctx, cfg, gen, job.MetaCatalogVersion, jidOpt, &catSyncBlocked, &stepSyncedVer, now)
+			okSync, next, stopErr, done := r.metaScope.syncCat(ctx, cfg, gen, job.MetaCatalogVersion, jidOpt, &catSyncBlocked, &stepSyncedVer, now)
 			if done {
 				return next, stopErr
 			}
@@ -288,19 +195,17 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 			allDone := true
 			var (
 				totalProcessed uint64
-				jobErr         error
+				jobCL          classifiedErr
 			)
 			for _, sid := range owners {
 				prog, found, perr := cfg.ReadShardProgress(ctx, sid, job.TenantTypeID, rec.ID)
 				if perr != nil {
-					cl, next, stopErr, done := r.handleMetaErr(ctx, cfg, gen, jb, "ReadShardProgress", jidOpt, perr, false, false)
-					if done {
+					cl, action, next, stopErr := r.metaScope.handleErr(ctx, cfg, gen, jb, "ReadShardProgress", jidOpt, perr, false, false)
+					if action == errStop {
 						return next, stopErr
 					}
 					allDone = false
-					if jobErr == nil {
-						jobErr = cl.err
-					}
+					considerErr(&jobCL, cl)
 					continue
 				}
 				totalProcessed += prog.ProcessedRows
@@ -321,28 +226,30 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 			if !allDone {
 				if totalProcessed > rec.ProcessedRows && !cfg.IsDiskFull() {
 					if uerr := cfg.UpdateJobProgress(ctx, rec.ID, totalProcessed); uerr != nil {
-						cl, next, stopErr, done := r.handleMetaErr(ctx, cfg, gen, jb, "UpdateJobProgress", jidOpt, uerr, false, false)
-						if done {
+						cl, action, next, stopErr := r.metaScope.handleErr(ctx, cfg, gen, jb, "UpdateJobProgress", jidOpt, uerr, false, false)
+						if action == errStop {
 							return next, stopErr
 						}
-						if jobErr == nil {
-							jobErr = cl.err
-						}
+						considerErr(&jobCL, cl)
 					}
 				}
-				if jobErr != nil {
-					if !r.metaRecordExp(ctx, cfg, gen, jb, "StageWriteOnly", jidOpt, jobErr) {
+				switch jobCL.sev {
+				case sevNone:
+					r.metaScope.clear(gen, jb)
+					anyActive = true
+				case sevDiskFull:
+					anyDiskFull = true
+				case sevLeader, sevRetry, sevJob, sevDefect, sevUnreadable, sevFatal:
+					if !r.metaScope.recordExp(ctx, cfg, gen, jb, "StageWriteOnly", jidOpt, jobCL.err, false) {
 						return background.Now(), nil
 					}
-				} else {
-					r.metaClear(gen, jb)
+					anyActive = true
 				}
-				anyActive = true
 				continue
 			}
 			if cfg.IsDiskFull() {
-				if jobErr != nil {
-					if !r.metaRecordExp(ctx, cfg, gen, jb, "ReadShardProgress", jidOpt, jobErr) {
+				if jobCL.sev != sevNone && jobCL.sev != sevDiskFull {
+					if !r.metaScope.recordExp(ctx, cfg, gen, jb, "ReadShardProgress", jidOpt, jobCL.err, false) {
 						return background.Now(), nil
 					}
 				}
@@ -354,12 +261,11 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 			}
 			res, err := cfg.FinalizeDDLJob(ctx, rec.ID, job.Spec.TableID, totalProcessed)
 			if err != nil {
-				cl, next, stopErr, done := r.handleMetaErr(ctx, cfg, gen, jb, "FinalizeDDLJob", jidOpt, err, true, false)
-				if done {
+				cl, action, next, stopErr := r.metaScope.handleErr(ctx, cfg, gen, jb, "FinalizeDDLJob", jidOpt, err, true, false)
+				switch action {
+				case errStop:
 					return next, stopErr
-				}
-				switch cl.sev {
-				case sevJob:
+				case errJob:
 					fnext, fdone, fDiskFull, fstopErr := r.failDDLJobFromStage(ctx, cfg, gen, job, cl.dbErr, &catSyncBlocked, &stepSyncedVer, now)
 					if fdone {
 						return fnext, fstopErr
@@ -367,10 +273,10 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 					if fDiskFull {
 						anyDiskFull = true
 					}
-				case sevDiskFull:
+				case errDiskFull:
 					anyDiskFull = true
-				case sevNone, sevLeader, sevRetry, sevDefect, sevUnreadable, sevFatal:
-					if !r.metaRecordExp(ctx, cfg, gen, jb, "FinalizeDDLJob", jidOpt, cl.err) {
+				case errRetry:
+					if !r.metaScope.recordExp(ctx, cfg, gen, jb, "FinalizeDDLJob", jidOpt, cl.err, false) {
 						return background.Now(), nil
 					}
 				}
@@ -383,12 +289,12 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 				continue
 			}
 			if res.NotFound {
-				r.metaClear(gen, jb)
+				r.metaScope.clear(gen, jb)
 				continue
 			}
 			r.requestOrphanSweep(job)
 			if res.CatalogVersion > 0 {
-				okSync, next, stopErr, done := r.syncMetaCat(ctx, cfg, gen, res.CatalogVersion, jidOpt, &catSyncBlocked, &stepSyncedVer, now)
+				okSync, next, stopErr, done := r.metaScope.syncCat(ctx, cfg, gen, res.CatalogVersion, jidOpt, &catSyncBlocked, &stepSyncedVer, now)
 				if done {
 					return next, stopErr
 				}
@@ -396,8 +302,8 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 					continue
 				}
 			}
-			if jobErr == nil {
-				r.metaClear(gen, jb)
+			if jobCL.sev == sevNone {
+				r.metaScope.clear(gen, jb)
 			}
 		case catalog.StagePublic:
 		}
@@ -415,11 +321,11 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 	}
 	switch {
 	case anyActive:
-		return r.metaAfter(metaPollInterval, now), nil
+		return r.metaScope.nextAfter(metaPollInterval, now), nil
 	case anyDiskFull:
-		return r.metaAfter(diskFullWaitInterval, now), nil
+		return r.metaScope.nextAfter(diskFullWaitInterval, now), nil
 	default:
-		return r.metaIdle(now), nil
+		return r.metaScope.nextIdle(now), nil
 	}
 }
 
@@ -439,15 +345,16 @@ func (r *Runner) failDDLJobFromStage(
 	if ferr != nil {
 		// Classify FailDDLJob's error with allowJobFail=false so failure
 		// handling never recurses.
-		cl, next, stopErr, done := r.handleMetaErr(ctx, cfg, gen, jb, "FailDDLJob", jidOpt, ferr, false, false)
-		if done {
+		cl, action, next, stopErr := r.metaScope.handleErr(ctx, cfg, gen, jb, "FailDDLJob", jidOpt, ferr, false, false)
+		switch action {
+		case errStop:
 			return next, true, false, stopErr
-		}
-		if cl.sev == sevDiskFull {
+		case errDiskFull:
 			return background.Next{}, false, true, nil
-		}
-		if !r.metaRecordExp(ctx, cfg, gen, jb, "FailDDLJob", jidOpt, cl.err) {
-			return background.Now(), true, false, nil
+		case errJob, errRetry:
+			if !r.metaScope.recordExp(ctx, cfg, gen, jb, "FailDDLJob", jidOpt, cl.err, false) {
+				return background.Now(), true, false, nil
+			}
 		}
 		return background.Next{}, false, false, nil
 	}
@@ -455,14 +362,14 @@ func (r *Runner) failDDLJobFromStage(
 		return background.Idle(), true, false, nil
 	}
 	if fres.Paused {
-		if !r.metaRecordExp(ctx, cfg, gen, jb, "FailDDLJob", jidOpt, dberr.New(reasons.InvalidState, "DDL job is paused during abort")) {
+		if !r.metaScope.recordExp(ctx, cfg, gen, jb, "FailDDLJob", jidOpt, dberr.New(reasons.InvalidState, "DDL job is paused during abort"), false) {
 			return background.Now(), true, false, nil
 		}
 		return background.Next{}, false, false, nil
 	}
 	r.requestOrphanSweep(job)
 	if fres.CatalogVersion > 0 {
-		okSync, next, stopErr, done := r.syncMetaCat(ctx, cfg, gen, fres.CatalogVersion, jidOpt, catSyncBlocked, stepSyncedVer, now)
+		okSync, next, stopErr, done := r.metaScope.syncCat(ctx, cfg, gen, fres.CatalogVersion, jidOpt, catSyncBlocked, stepSyncedVer, now)
 		if done {
 			return next, true, false, stopErr
 		}
@@ -470,7 +377,7 @@ func (r *Runner) failDDLJobFromStage(
 			return background.Next{}, false, false, nil
 		}
 	}
-	r.metaClear(gen, jb)
+	r.metaScope.clear(gen, jb)
 	return background.Next{}, false, false, nil
 }
 

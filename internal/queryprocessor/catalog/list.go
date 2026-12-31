@@ -31,25 +31,18 @@ func (s Scan) Names(ns ObjectID, fn func(name string, target NameTarget) error) 
 		_, name, err := DecodeNameKey(key)
 		if err != nil {
 			return &CorruptObjectError{
-				NamespaceID: opt.Some(ns),
-				ObjectID:    opt.None[ObjectID](),
-				Kind:        opt.None[ObjectKind](),
-				Schema:      opt.None[types.ValidName](),
-				Name:        opt.None[types.ValidName](),
-				What:        "decode name key",
-				Cause:       err,
+				Failure: CorruptNameKey{NamespaceID: ns},
+				Cause:   err,
 			}
 		}
 		target, err := DecodeNameTarget(value)
 		if err != nil {
 			return &CorruptObjectError{
-				NamespaceID: opt.Some(ns),
-				ObjectID:    opt.None[ObjectID](),
-				Kind:        opt.None[ObjectKind](),
-				Schema:      opt.None[types.ValidName](),
-				Name:        parseValidCatalogName(ns, name),
-				What:        "decode name target",
-				Cause:       err,
+				Failure: CorruptNameTarget{
+					NamespaceID: ns,
+					Name:        parseValidCatalogName(ns, name),
+				},
+				Cause: err,
 			}
 		}
 		return fn(name, target)

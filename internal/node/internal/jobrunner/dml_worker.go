@@ -3,7 +3,6 @@ package jobrunner
 import (
 	"cmp"
 	"context"
-	"errors"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
@@ -34,7 +33,7 @@ func (r *Runner) runDMLTask(
 		if hasOtherEligible {
 			return background.Now()
 		}
-		return r.shardIdle(w, now)
+		return w.scope.nextIdle(now)
 	}
 
 	// Pass task.Tenant (opt.Some(kt) for single-tenant DML jobs) so
@@ -43,22 +42,16 @@ func (r *Runner) runDMLTask(
 	outcome, err := cfg.ExecuteDMLChunk(chunkCtx, w.shardID, task, maxRows)
 	doneChunk()
 	if err != nil {
-		cl := classifyError(err, false)
-		if cl.sev >= sevDefect {
-			return background.Idle(), attachJobID(cl, jidOpt)
-		}
-		if errors.Is(context.Cause(chunkCtx), errChunkStopped) {
+		next, stopped, done, stopErr := w.scope.handleChunkErr(ctx, chunkCtx, cfg, gen, jb, "ExecuteDMLChunk", task.JobID, err)
+		if stopped {
 			w.advanceDML(task)
 			w.clearDMLJob(gen, task.JobID)
-			return background.Now(), nil
+			return next, stopErr
 		}
-		if ctx.Err() != nil || !cfg.ShardLeading(w.shardID) {
-			return background.Idle(), nil
+		if done {
+			return next, stopErr
 		}
 		w.advanceDML(task)
-		if !r.shardRecordExp(ctx, cfg, w, gen, jb, "ExecuteDMLChunk", jidOpt, cl.err, true) {
-			return background.Now(), nil
-		}
 		return nextOrIdle(), nil
 	}
 	switch out := outcome.(type) {
@@ -71,10 +64,10 @@ func (r *Runner) runDMLTask(
 		} else {
 			w.dmlChunkSizes[task.JobID] = min(queryprocessor.DMLChunkMaxRows, max(maxRows+1, maxRows+min(maxRows/2, 512)))
 		}
-		w.backoff.clear(gen, jb)
 		w.mu.Unlock()
+		w.scope.clear(gen, jb)
 		if out.Done && !hasOtherEligible {
-			return r.shardIdle(w, now), nil
+			return w.scope.nextIdle(now), nil
 		}
 		return background.Now(), nil
 	case queryprocessor.DMLChunkConflict:
@@ -90,10 +83,10 @@ func (r *Runner) runDMLTask(
 		}
 		w.mu.Unlock()
 		if escalate {
-			if !r.shardRecordExp(ctx, cfg, w, gen, jb, "DMLChunkConflict", jidOpt, nil, false) {
+			if !w.scope.recordExp(ctx, cfg, gen, jb, "DMLChunkConflict", jidOpt, nil, false) {
 				return background.Now(), nil
 			}
-		} else if !r.shardRecordFixed(w, gen, jb, conflictBackoffInterval) {
+		} else if !w.scope.recordFixed(gen, jb, conflictBackoffInterval) {
 			return background.Now(), nil
 		}
 		return nextOrIdle(), nil
@@ -115,13 +108,13 @@ func (r *Runner) runDMLTask(
 			return background.Idle(), nil
 		}
 		w.advanceDML(task)
-		if !r.shardRecordExp(ctx, cfg, w, gen, jb, "DMLChunkNotLeader", jidOpt, nil, false) {
+		if !w.scope.recordExp(ctx, cfg, gen, jb, "DMLChunkNotLeader", jidOpt, nil, false) {
 			return background.Now(), nil
 		}
 		return nextOrIdle(), nil
 	default:
 		w.advanceDML(task)
-		if !r.shardRecordExp(ctx, cfg, w, gen, jb, "ExecuteDMLChunk", jidOpt, nil, false) {
+		if !w.scope.recordExp(ctx, cfg, gen, jb, "ExecuteDMLChunk", jidOpt, nil, false) {
 			return background.Now(), nil
 		}
 		return nextOrIdle(), nil
@@ -138,8 +131,8 @@ func (w *shardWorker) clearDMLJob(gen uint64, jobID ids.JobID) {
 	w.mu.Lock()
 	delete(w.dmlChunkSizes, jobID)
 	delete(w.dmlSingleConflicts, jobID)
-	w.backoff.clear(gen, jobBackoff{kind: listShardActiveDML, ID: jobID})
 	w.mu.Unlock()
+	w.scope.clear(gen, jobBackoff{kind: listShardActiveDML, ID: jobID})
 }
 
 func pickDMLRoundRobin(tasks []queryprocessor.ActiveDMLTask, last taskCursor) queryprocessor.ActiveDMLTask {

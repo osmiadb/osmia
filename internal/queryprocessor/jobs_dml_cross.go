@@ -538,9 +538,9 @@ func (c *JobCoordinator) ListActiveMetaDMLJobs(_ context.Context) (out []MetaDML
 			Spec:               dmlSpec,
 			MetaCatalogVersion: catVer,
 		}
-		d, found, derr := cat.Descriptor(dmlSpec.TargetTableID)
+		d, found, derr := readJobDescriptor(shardmap.MetaID, cat, dmlSpec.TargetTableID)
 		if derr != nil {
-			return wrapCatalogErr(shardmap.MetaID, derr)
+			return derr
 		}
 		if found {
 			if tbl, isTbl := d.(*catalog.Table); isTbl {

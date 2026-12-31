@@ -241,9 +241,9 @@ func (c *JobCoordinator) ListActiveMetaDDLJobs(_ context.Context) (out []MetaDDL
 // cat holds at catalog version catVer.
 func metaDDLJobOf(cat catalog.Reader, catVer logentry.LSN, rec jobfmt.JobRecord, spec jobfmt.DDLJobSpec) (MetaDDLJob, error) {
 	entry := MetaDDLJob{Record: rec, Spec: spec, MetaCatalogVersion: catVer}
-	d, found, err := cat.Descriptor(spec.TableID)
+	d, found, err := readJobDescriptor(shardmap.MetaID, cat, spec.TableID)
 	if err != nil || !found {
-		return entry, wrapCatalogErr(shardmap.MetaID, err)
+		return entry, err
 	}
 	if tbl, isTbl := d.(*catalog.Table); isTbl {
 		entry.TenantTypeID = tbl.TenantTypeID()
@@ -499,7 +499,7 @@ func (c *JobCoordinator) CheckDDLJobPrivilege(ctx context.Context, jobID ids.Job
 		return false, nil
 	}
 	if !jobID.IsZero() {
-		d, dfound, derr := s.Catalog().Reader(s.Get).Descriptor(spec.TableID)
+		d, dfound, derr := readJobDescriptor(shardmap.MetaID, s.Catalog().Reader(s.Get), spec.TableID)
 		if derr != nil {
 			return false, derr
 		}
@@ -609,7 +609,7 @@ func (c *JobCoordinator) promoteDDLJobOnce(ctx context.Context, jobID ids.JobID,
 	if rec.State() == jobfmt.JobStatePaused {
 		return StageTransitionResult{Paused: true}, nil
 	}
-	oldTbl, found, err := exec.OnlineDDLTable(tx, tableID)
+	oldTbl, found, err := readJobTable(shardmap.MetaID, tx, tableID)
 	if err != nil || !found {
 		return StageTransitionResult{NotFound: !found}, err
 	}
@@ -684,7 +684,7 @@ func (c *JobCoordinator) finalizeDDLJobOnce(ctx context.Context, jobID ids.JobID
 	if rec.State() == jobfmt.JobStatePaused {
 		return StageTransitionResult{Paused: true}, nil
 	}
-	oldTbl, found, err := exec.OnlineDDLTable(tx, tableID)
+	oldTbl, found, err := readJobTable(shardmap.MetaID, tx, tableID)
 	if err != nil || !found {
 		return StageTransitionResult{NotFound: !found}, err
 	}
@@ -779,7 +779,7 @@ func (c *JobCoordinator) failDDLJobOnce(ctx context.Context, jobID ids.JobID, ta
 	if rec.State() == jobfmt.JobStatePaused {
 		return StageTransitionResult{Paused: true}, nil
 	}
-	oldTbl, foundTbl, err := exec.OnlineDDLTable(tx, tableID)
+	oldTbl, foundTbl, err := readJobTable(shardmap.MetaID, tx, tableID)
 	if err != nil {
 		return StageTransitionResult{}, err
 	}

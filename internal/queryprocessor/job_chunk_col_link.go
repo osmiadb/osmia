@@ -148,12 +148,12 @@ type preparedLinkValidation struct {
 
 func (p preparedLinkValidation) need() codec.Need { return p.reads }
 
-func prepareLinkValidation(cat catalog.Reader, tbl *catalog.Table, linkID ids.LinkID) (preparedBackfill, error) {
+func prepareLinkValidation(shardID ids.ShardID, cat catalog.Reader, tbl *catalog.Table, linkID ids.LinkID) (preparedBackfill, error) {
 	l, found := tbl.LinkByID(linkID)
 	if !found {
 		return nil, fmt.Errorf("the table %d has no link with ID %d", tbl.ID, linkID)
 	}
-	d, dfound, err := cat.Descriptor(l.TargetTable)
+	d, dfound, err := readJobDescriptor(shardID, cat, l.TargetTable)
 	if err != nil {
 		return nil, err
 	}

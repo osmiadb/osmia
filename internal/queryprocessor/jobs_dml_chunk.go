@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
@@ -629,7 +630,7 @@ func (c *JobCoordinator) checkDMLJobPrivilege(ctx context.Context, spec jobfmt.D
 }
 
 func checkDMLSlotPrivileges(s *snapshots.Handle, authSnap catalog.AuthSnapshot, roles []catalog.RoleIdentity, spec jobfmt.DMLJobSpec, boundPrivs []authz.RequiredPrivilege) (bool, error) {
-	d, found, err := s.Catalog().Reader(s.Get).Descriptor(spec.TargetTableID)
+	d, found, err := readJobDescriptor(shardmap.MetaID, s.Catalog().Reader(s.Get), spec.TargetTableID)
 	if err != nil || !found {
 		return false, err
 	}
@@ -660,7 +661,7 @@ func checkDMLSlotPrivileges(s *snapshots.Handle, authSnap catalog.AuthSnapshot, 
 		if ins.HasConflictUpdate && !authSnap.HasRolesPrivilege(roles, authz.RequiredPrivilege{Privilege: authz.PrivUpdate, Target: target}) {
 			return false, nil
 		}
-		sd, sfound, serr := s.Catalog().Reader(s.Get).Descriptor(ins.Source)
+		sd, sfound, serr := readJobDescriptor(shardmap.MetaID, s.Catalog().Reader(s.Get), ins.Source)
 		if serr != nil || !sfound {
 			return false, serr
 		}

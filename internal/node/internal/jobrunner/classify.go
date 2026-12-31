@@ -132,11 +132,15 @@ func asDBErrNode(e error) (*dberr.Error, bool) {
 	return de, ok
 }
 
+func isFatalNode(e error) bool {
+	return halt.Fatal(e) || errors.Is(e, vfs.ErrStalled)
+}
+
 func walkErr(e error, allowJobFail bool, best *classifiedErr) {
-	if e == nil {
+	if e == nil || best.sev >= sevFatal {
 		return
 	}
-	if halt.Fatal(e) || errors.Is(e, vfs.ErrStalled) {
+	if halt.DirectFatal(e) {
 		considerErr(best, classifiedErr{sev: sevFatal, err: e})
 		return
 	}
@@ -156,7 +160,16 @@ func walkErr(e error, allowJobFail bool, best *classifiedErr) {
 		walkHigherOnly(de.Unwrap(), true, best)
 		return
 	}
+	// Descend before checking isFatalNode so an outer errors.Join or wrapper
+	// never becomes the winning error when a child branch is fatal.
 	if halt.VisitChildren(e, func(c error) { walkErr(c, allowJobFail, best) }) {
+		if best.sev < sevFatal && isFatalNode(e) {
+			considerErr(best, classifiedErr{sev: sevFatal, err: e})
+		}
+		return
+	}
+	if isFatalNode(e) {
+		considerErr(best, classifiedErr{sev: sevFatal, err: e})
 		return
 	}
 	if errors.Is(e, context.Canceled) || errors.Is(e, context.DeadlineExceeded) {
@@ -167,10 +180,10 @@ func walkErr(e error, allowJobFail bool, best *classifiedErr) {
 }
 
 func walkHigherOnly(e error, includeUnreadable bool, best *classifiedErr) {
-	if e == nil {
+	if e == nil || best.sev >= sevFatal {
 		return
 	}
-	if halt.Fatal(e) || errors.Is(e, vfs.ErrStalled) {
+	if halt.DirectFatal(e) {
 		considerErr(best, classifiedErr{sev: sevFatal, err: e})
 		return
 	}
@@ -182,6 +195,9 @@ func walkHigherOnly(e error, includeUnreadable bool, best *classifiedErr) {
 		}
 	}
 	halt.VisitChildren(e, func(c error) { walkHigherOnly(c, includeUnreadable, best) })
+	if best.sev < sevFatal && isFatalNode(e) {
+		considerErr(best, classifiedErr{sev: sevFatal, err: e})
+	}
 }
 
 type jobDefectCause struct {

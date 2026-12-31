@@ -443,13 +443,8 @@ func ListObjects[T Listable](scan Scan, get Get) ([]Named[T], error) {
 		nsID, err := types.ParseName("schema", namespace)
 		if err != nil {
 			return &CorruptObjectError{
-				NamespaceID: opt.Some(ns.ID),
-				ObjectID:    opt.None[ObjectID](),
-				Kind:        opt.Some(KindNamespace),
-				Schema:      opt.None[types.ValidName](),
-				Name:        opt.None[types.ValidName](),
-				What:        "invalid schema name",
-				Cause:       err,
+				Failure: CorruptInvalidSchemaName{NamespaceID: ns.ID},
+				Cause:   err,
 			}
 		}
 		return scan.Names(ns.ID, func(name string, target NameTarget) error {
@@ -460,17 +455,22 @@ func ListObjects[T Listable](scan Scan, get Get) ([]Named[T], error) {
 			d, found, err := get.Descriptor(target.ID)
 			if err != nil {
 				if ce, isCorrupt := errors.AsType[*CorruptObjectError](err); isCorrupt {
-					if !ce.NamespaceID.IsSome() {
-						ce.NamespaceID = opt.Some(ns.ID)
-					}
-					if !ce.Kind.IsSome() {
-						ce.Kind = opt.Some(kind)
-					}
-					if !ce.Schema.IsSome() {
-						ce.Schema = opt.Some(nsID)
-					}
-					if !ce.Name.IsSome() && nameErr == nil {
-						ce.Name = opt.Some(objID)
+					if cd, isDesc := ce.Failure.(CorruptDescriptor); isDesc && !cd.Context.IsSome() {
+						nameOpt := opt.None[types.ValidName]()
+						if nameErr == nil {
+							nameOpt = opt.Some(objID)
+						}
+						return &CorruptObjectError{
+							Failure: CorruptDescriptor{
+								ObjectID: cd.ObjectID,
+								Context: opt.Some(CorruptObjectContext{
+									Kind:   kind,
+									Schema: nsID,
+									Name:   nameOpt,
+								}),
+							},
+							Cause: ce,
+						}
 					}
 				}
 				return err
@@ -482,24 +482,24 @@ func ListObjects[T Listable](scan Scan, get Get) ([]Named[T], error) {
 					nameOpt = opt.Some(objID)
 				}
 				return &CorruptObjectError{
-					NamespaceID: opt.Some(ns.ID),
-					ObjectID:    opt.Some(target.ID),
-					Kind:        opt.Some(kind),
-					Schema:      opt.Some(nsID),
-					Name:        nameOpt,
-					What:        corruptMissingDescriptor,
-					Cause:       fmt.Errorf("the name of the %s %d names no definition of a %s", kind, target.ID, kind),
+					Failure: CorruptMissingDefinition{
+						ObjectID: target.ID,
+						Kind:     kind,
+						Schema:   nsID,
+						Name:     nameOpt,
+					},
+					Cause: fmt.Errorf("the name of the %s %d names no definition of a %s", kind, target.ID, kind),
 				}
 			}
 			if nameErr != nil {
 				return &CorruptObjectError{
-					NamespaceID: opt.Some(ns.ID),
-					ObjectID:    opt.Some(target.ID),
-					Kind:        opt.Some(kind),
-					Schema:      opt.Some(nsID),
-					Name:        opt.None[types.ValidName](),
-					What:        "invalid object name",
-					Cause:       nameErr,
+					Failure: CorruptInvalidObjectName{
+						NamespaceID: ns.ID,
+						ObjectID:    target.ID,
+						Kind:        kind,
+						Schema:      nsID,
+					},
+					Cause: nameErr,
 				}
 			}
 			out = append(out, Named[T]{Namespace: namespace, Name: name, NameIdent: dberr.Qualified(dberr.IdentOf(nsID), dberr.IdentOf(objID)), Def: def})

@@ -6,17 +6,20 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -86,28 +89,45 @@ func TestUnreadableRecordAndUntypedJobDefectHaltWithBugDetected(t *testing.T) {
 		if !errors.As(listErr, &ue) {
 			t.Fatalf("ListActiveMetaDDLJobs = %T (%v), want *UnreadableJobStateError", listErr, listErr)
 		}
-		// Feed errors.Join(timeout, unreadable) through jobrunner and verify halt logs the record, not timeout or generic "internal error".
-		cfg := jobRunnerConfig(n, p)
-		cfg.ListActiveMetaDDLJobs = func(context.Context) ([]queryprocessor.MetaDDLJob, error) {
-			return nil, errors.Join(context.DeadlineExceeded, listErr)
-		}
-		ex := backgroundtest.New(t, clock.Real{})
-		r := jobrunner.New(ex, []ids.ShardID{shardmap.GlobalID}, n.stopOnFailure)
-		r.Start(cfg)
-		ex.RunUntilQuiet()
-		_ = r.Close()
+		// Feed errors.Join(timeout, unreadable) in both orders and nested wrappers through jobrunner
+		// and verify halt logs the unreadable record rather than timeout or generic "internal error".
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{"timeout_then_unreadable", errors.Join(context.DeadlineExceeded, listErr)},
+			{"unreadable_then_timeout", errors.Join(listErr, context.DeadlineExceeded)},
+			{"wrapped_timeout_then_unreadable", fmt.Errorf("outer: %w", errors.Join(fmt.Errorf("t: %w", context.DeadlineExceeded), fmt.Errorf("u: %w", listErr)))},
+			{"wrapped_unreadable_then_timeout", fmt.Errorf("outer: %w", errors.Join(fmt.Errorf("u: %w", listErr), fmt.Errorf("t: %w", context.DeadlineExceeded)))},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				hh, hb, hc := testHalter()
+				cfg := jobRunnerConfig(n, p)
+				cfg.ListActiveMetaDDLJobs = func(context.Context) ([]queryprocessor.MetaDDLJob, error) {
+					return nil, tc.err
+				}
+				ex := backgroundtest.New(t, clock.Real{})
+				r := jobrunner.New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { _ = hh.Stop(context.Background(), err) })
+				r.Start(cfg)
+				ex.RunUntilQuiet()
+				_ = r.Close()
 
-		if len(*codes) != 1 || (*codes)[0] != 1 {
-			t.Fatalf("halt codes = %v, want [1]", *codes)
+				if len(*hc) != 1 || (*hc)[0] != 1 {
+					t.Fatalf("halt codes = %v, want [1]", *hc)
+				}
+				line := hb.String()
+				for _, want := range []string{`"event":"bug_detected"`, jid.String(), "job"} {
+					if !strings.Contains(line, want) {
+						t.Fatalf("stop line %q missing %q", line, want)
+					}
+				}
+				if strings.Contains(line, "deadline exceeded") {
+					t.Fatalf("stop line %q logged timeout instead of unreadable record", line)
+				}
+			})
 		}
-		line := logBuf.String()
-		for _, want := range []string{`"event":"bug_detected"`, jid.String(), "job"} {
-			if !strings.Contains(line, want) {
-				t.Fatalf("stop line %q missing %q", line, want)
-			}
-		}
-		if strings.Contains(line, "deadline exceeded") {
-			t.Fatalf("stop line %q logged timeout instead of unreadable record", line)
+		if len(*codes) != 0 {
+			t.Fatalf("node halted unexpectedly: codes=%v log=%s", *codes, logBuf.String())
 		}
 	})
 
@@ -603,4 +623,95 @@ func TestNodeProcessorDMLConflictFairness(t *testing.T) {
 			t.Fatalf("uf_good row = %v, want [[22]]", rows.rows)
 		}
 	})
+}
+
+func TestLeaderTermChangeResetsJobBackoff(t *testing.T) {
+	setup := func(t *testing.T) (*Node, *clock.Virtual, *atomic.Bool, *atomic.Int64) {
+		t.Helper()
+		v := clock.NewVirtual(clock.Real{})
+		dir := filepath.Join(t.TempDir(), "data")
+		hh, _, codes := testHalter()
+		ex := backgroundtest.New(t, v)
+		n, err := Open(Options{FS: vfs.OS{}, Dir: dir, Clock: v, Executor: ex, Stop: hh.Stop})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() {
+			if len(*codes) != 0 {
+				t.Errorf("unexpected halt codes: %v", *codes)
+			}
+		})
+		p, err := n.Lead(t.Context())
+		if err != nil {
+			_ = n.Close(context.Background(), false)
+			t.Fatalf("Lead: %v", err)
+		}
+		synctest.Wait()
+		if err := n.jobs.Close(); err != nil {
+			t.Fatal(err)
+		}
+		var failList atomic.Bool
+		failList.Store(true)
+		var listCalls atomic.Int64
+		cfg := jobRunnerConfig(n, p)
+		cfg.ListShardPendingDDL = func(ctx context.Context, sid ids.ShardID) ([]queryprocessor.PendingDDLTask, error) {
+			listCalls.Add(1)
+			if sid == shardmap.GlobalID && failList.Load() {
+				return nil, queryprocessorErrorBusy()
+			}
+			return nil, nil
+		}
+		n.jobs = newJobRunnerShell(n)
+		n.jobs.Start(cfg)
+		// Drive exponential backoff up past 10s (100ms, 200ms, 400ms, 800ms, 1.6s, 3.2s, 6.4s, 12.8s).
+		backgroundtest.RunFor(t, ex, v, 20*time.Second)
+		failList.Store(false)
+		before := listCalls.Load()
+		n.jobs.WakeShard(shardmap.GlobalID, false)
+		backgroundtest.RunFor(t, ex, v, 100*time.Millisecond)
+		if got := listCalls.Load(); got != before {
+			t.Fatalf("backoff was not armed before term change: calls before=%d after 100ms=%d", before, got)
+		}
+		return n, v, &failList, &listCalls
+	}
+
+	t.Run("endTerm_resets_backoff", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			n, v, _, listCalls := setup(t)
+			defer func() { _ = n.Close(context.Background(), false) }()
+			before := listCalls.Load()
+			saved := n.global.state.Load()
+			n.endTerm(n.global)
+			// Restore state directly so only endTerm's ResetTerm is exercised.
+			n.global.state.Store(saved)
+			n.jobs.WakeShard(shardmap.GlobalID, false)
+			backgroundtest.RunFor(t, n.o.Executor, v, 100*time.Millisecond)
+			if listCalls.Load() == before {
+				t.Fatalf("endTerm did not call n.jobs.ResetTerm: ListShardPendingDDL stayed blocked at %d", before)
+			}
+		})
+	})
+
+	t.Run("startTerm_resets_backoff", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			n, v, _, listCalls := setup(t)
+			defer func() { _ = n.Close(context.Background(), false) }()
+			before := listCalls.Load()
+			st, _ := n.global.log.LeaderState()
+			// Clear state directly so only startTerm's ResetTerm is exercised.
+			n.global.state.Store(nil)
+			if err := n.startTerm(n.global, st); err != nil {
+				t.Fatal(err)
+			}
+			n.jobs.WakeShard(shardmap.GlobalID, false)
+			backgroundtest.RunFor(t, n.o.Executor, v, 100*time.Millisecond)
+			if listCalls.Load() == before {
+				t.Fatalf("startTerm did not call n.jobs.ResetTerm: ListShardPendingDDL stayed blocked at %d", before)
+			}
+		})
+	})
+}
+
+func queryprocessorErrorBusy() error {
+	return dberr.New(reasons.ServerBusy, "transient busy")
 }

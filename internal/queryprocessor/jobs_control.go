@@ -475,7 +475,7 @@ func controlJobOnce(
 		if state == jobfmt.JobStatePaused {
 			stopSeq := rec.StopSeq
 			if ddlSpec, isDDL := rec.Spec.(jobfmt.DDLJobSpec); isDDL {
-				if tbl, ok, terr := exec.OnlineDDLTable(tx, ddlSpec.TableID); terr != nil {
+				if tbl, ok, terr := readJobTable(shardmap.MetaID, tx, ddlSpec.TableID); terr != nil {
 					return ControlJobResult{}, true, terr
 				} else if ok {
 					if hdr, hasHdr := tbl.PendingHeader(jobID); hasHdr && hdr.StopSeq > stopSeq {
@@ -488,7 +488,7 @@ func controlJobOnce(
 					return ControlJobResult{}, true, dberr.Internal(serr)
 				}
 				for _, tid := range slotTables {
-					if tbl, ok, terr := exec.OnlineDDLTable(tx, tid); terr != nil {
+					if tbl, ok, terr := readJobTable(shardmap.MetaID, tx, tid); terr != nil {
 						return ControlJobResult{}, true, terr
 					} else if ok {
 						if res, hasRes := tbl.DMLReservation.Get(); hasRes && res.JobID == jobID && res.StopSeq > stopSeq {
@@ -939,7 +939,7 @@ func authorizeJobControlRecord(
 		}
 		d, found, derr := lookupDesc(sp.TargetTableID)
 		if derr != nil {
-			return false, nil, canSeeJobs, derr
+			return false, nil, canSeeJobs, wrapCatalogErr(shardmap.MetaID, derr)
 		}
 		nsID, hasNS := sp.TargetNamespaceID.Get()
 		var outPrivs []idempotency.PrivilegeEntry
@@ -1062,7 +1062,7 @@ func authorizeJobControlRecord(
 // setJobPaused writes the pause flag of jobID on the table of spec, when the
 // table holds the job, and returns the stop sequence of the job, or stopSeq.
 func setJobPaused(tx *txn.Tx, spec jobfmt.DDLJobSpec, jobID ids.JobID, paused bool, stopSeq uint64) (uint64, error) {
-	tbl, found, err := exec.OnlineDDLTable(tx, spec.TableID)
+	tbl, found, err := readJobTable(shardmap.MetaID, tx, spec.TableID)
 	if err != nil || !found {
 		return stopSeq, err
 	}

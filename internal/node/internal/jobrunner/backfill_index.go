@@ -3,13 +3,10 @@ package jobrunner
 import (
 	"cmp"
 	"context"
-	"errors"
 	"maps"
 	"slices"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
-	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -19,132 +16,47 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
-func (r *Runner) handleShardErr(
-	ctx context.Context,
-	cfg *Config,
-	w *shardWorker,
-	gen uint64,
-	key backoffKey,
-	scope dberr.ConstMsg,
-	jobID opt.Val[ids.JobID],
-	err error,
-) (cl classifiedErr, next background.Next, stopErr error, done bool) {
-	cl = classifyError(err, false)
-	if cl.sev >= sevDefect {
-		return cl, background.Idle(), attachJobID(cl, jobID), true
-	}
-	if ctx.Err() != nil || !cfg.ShardLeading(w.shardID) {
-		return cl, background.Idle(), nil, true
-	}
-	if !r.shardRecordExp(ctx, cfg, w, gen, key, scope, jobID, cl.err, false) {
-		return cl, background.Now(), nil, true
-	}
-	return cl, background.Next{}, nil, false
-}
-
-func (r *Runner) syncShardCat(
-	ctx context.Context,
-	cfg *Config,
-	w *shardWorker,
-	gen uint64,
-	ver logentry.LSN,
-	jobID opt.Val[ids.JobID],
-	catSyncBlocked *bool,
-	stepSyncedVer *logentry.LSN,
-	now time.Duration,
-) (ok bool, next background.Next, stopErr error, done bool) {
-	if ver > 0 && ver <= *stepSyncedVer {
-		return true, background.Next{}, nil, false
-	}
-	w.mu.Lock()
-	if ver > 0 {
-		w.backoff.raiseCatSync(ver)
-	}
-	target := w.backoff.pendingCatSyncVer
-	stale := w.backoff.gen != gen
-	due := w.backoff.due(catSyncBackoff{}, now)
-	w.mu.Unlock()
-	if stale {
-		return false, background.Now(), nil, true
-	}
-	if target == 0 || target <= *stepSyncedVer {
-		return true, background.Next{}, nil, false
-	}
-	if *catSyncBlocked || !due {
-		return false, background.Next{}, nil, false
-	}
-	if err := cfg.SyncAllTo(ctx, target); err != nil {
-		cl := classifyError(err, false)
-		if cl.sev >= sevDefect {
-			return false, background.Idle(), attachJobID(cl, jobID), true
-		}
-		if ctx.Err() != nil || !cfg.ShardLeading(w.shardID) {
-			return false, background.Idle(), nil, true
-		}
-		if !r.shardRecordExp(ctx, cfg, w, gen, catSyncBackoff{}, "SyncAllTo", jobID, cl.err, false) {
-			return false, background.Now(), nil, true
-		}
-		*catSyncBlocked = true
-		return false, background.Next{}, nil, false
-	}
-	w.mu.Lock()
-	w.backoff.clearCatSyncIfReached(gen, target)
-	w.mu.Unlock()
-	*stepSyncedVer = max(*stepSyncedVer, target)
-	return true, background.Next{}, nil, false
-}
-
 func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next, error) {
 	now := r.executor.Elapsed()
 	cfg := r.cfg.Load()
 	if cfg == nil || !cfg.ShardLeading(w.shardID) {
 		return background.Idle(), nil
 	}
-	w.mu.Lock()
-	gen := w.backoff.gen
-	pauseDue := w.backoff.due(pauseBackoff{}, now)
-	w.mu.Unlock()
-	if !pauseDue {
-		return r.shardIdle(w, now), nil
+	gen := w.scope.gen()
+	if !w.scope.due(pauseBackoff{}, now) {
+		return w.scope.nextIdle(now), nil
 	}
 	paused, err := cfg.IsBackgroundPaused(ctx)
 	if err == nil && !paused {
 		paused, err = cfg.IsShardBackgroundPaused(ctx, w.shardID)
 	}
 	if err != nil {
-		_, next, stopErr, done := r.handleShardErr(ctx, cfg, w, gen, pauseBackoff{}, "IsBackgroundPaused", opt.None[ids.JobID](), err)
-		if done {
+		_, action, next, stopErr := w.scope.handleErr(ctx, cfg, gen, pauseBackoff{}, "IsBackgroundPaused", opt.None[ids.JobID](), err, false, true)
+		if action == errStop {
 			return next, stopErr
 		}
-		return r.shardIdle(w, now), nil
+		return w.scope.nextIdle(now), nil
 	}
-	w.mu.Lock()
-	w.backoff.clear(gen, pauseBackoff{})
-	w.mu.Unlock()
+	w.scope.clear(gen, pauseBackoff{})
 	if paused && (!testport.Enabled || !testport.Defect(testport.DefectJobRunsWhileBackgroundPaused)) {
 		return background.Idle(), nil
 	}
 
-	w.mu.Lock()
-	sweepDue := w.backoff.due(sweepBackoff{}, now)
-	w.mu.Unlock()
-	if sweepDue && w.sweepNeeded.Swap(false) {
+	if w.scope.due(sweepBackoff{}, now) && w.sweepNeeded.Swap(false) {
 		swept, serr := cfg.SweepOrphanProgress(ctx, w.shardID)
 		if serr != nil {
 			w.sweepNeeded.Store(true)
-			_, next, stopErr, done := r.handleShardErr(ctx, cfg, w, gen, sweepBackoff{}, "SweepOrphanProgress", opt.None[ids.JobID](), serr)
-			if done {
+			_, action, next, stopErr := w.scope.handleErr(ctx, cfg, gen, sweepBackoff{}, "SweepOrphanProgress", opt.None[ids.JobID](), serr, false, true)
+			if action == errStop {
 				return next, stopErr
 			}
 		} else if !swept.IsSome() {
 			w.sweepNeeded.Store(true)
-			if !r.shardRecordExp(ctx, cfg, w, gen, sweepBackoff{}, "SweepOrphanProgress", opt.None[ids.JobID](), nil, false) {
+			if !w.scope.recordExp(ctx, cfg, gen, sweepBackoff{}, "SweepOrphanProgress", opt.None[ids.JobID](), nil, false) {
 				return background.Now(), nil
 			}
 		} else {
-			w.mu.Lock()
-			w.backoff.clear(gen, sweepBackoff{})
-			w.mu.Unlock()
+			w.scope.clear(gen, sweepBackoff{})
 		}
 	}
 
@@ -152,20 +64,17 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 		catSyncBlocked bool
 		stepSyncedVer  logentry.LSN
 	)
-	if _, next, stopErr, done := r.syncShardCat(ctx, cfg, w, gen, 0, opt.None[ids.JobID](), &catSyncBlocked, &stepSyncedVer, now); done {
+	if _, next, stopErr, done := w.scope.syncCat(ctx, cfg, gen, 0, opt.None[ids.JobID](), &catSyncBlocked, &stepSyncedVer, now); done {
 		return next, stopErr
 	}
 
 	var dmlTasks []queryprocessor.ActiveDMLTask
 	if cfg.ListShardActiveDMLJobs != nil && cfg.ExecuteDMLChunk != nil {
-		w.mu.Lock()
-		due := w.backoff.due(listBackoff{kind: listShardActiveDML}, now)
-		w.mu.Unlock()
-		if due {
+		if w.scope.due(listBackoff{kind: listShardActiveDML}, now) {
 			dmlTasks, err = cfg.ListShardActiveDMLJobs(ctx, w.shardID)
 			if err != nil {
-				_, next, stopErr, done := r.handleShardErr(ctx, cfg, w, gen, listBackoff{kind: listShardActiveDML}, "ListShardActiveDMLJobs", opt.None[ids.JobID](), err)
-				if done {
+				_, action, next, stopErr := w.scope.handleErr(ctx, cfg, gen, listBackoff{kind: listShardActiveDML}, "ListShardActiveDMLJobs", opt.None[ids.JobID](), err, false, true)
+				if action == errStop {
 					return next, stopErr
 				}
 			} else {
@@ -173,9 +82,8 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 				for _, t := range dmlTasks {
 					keep[t.JobID] = struct{}{}
 				}
+				w.scope.pruneJobs(gen, listShardActiveDML, keep)
 				w.mu.Lock()
-				w.backoff.clear(gen, listBackoff{kind: listShardActiveDML})
-				w.backoff.pruneJobs(gen, listShardActiveDML, keep)
 				pruneJobMap(w.dmlChunkSizes, keep)
 				pruneJobMap(w.dmlSingleConflicts, keep)
 				w.mu.Unlock()
@@ -185,14 +93,11 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 
 	var crossTasks []queryprocessor.CrossTenantDMLTask
 	if cfg.ListShardCrossTenantDMLJobs != nil && cfg.ExecuteCrossTenantDMLChunk != nil {
-		w.mu.Lock()
-		due := w.backoff.due(listBackoff{kind: listShardCrossDML}, now)
-		w.mu.Unlock()
-		if due {
+		if w.scope.due(listBackoff{kind: listShardCrossDML}, now) {
 			crossTasks, err = cfg.ListShardCrossTenantDMLJobs(ctx, w.shardID)
 			if err != nil {
-				_, next, stopErr, done := r.handleShardErr(ctx, cfg, w, gen, listBackoff{kind: listShardCrossDML}, "ListShardCrossTenantDMLJobs", opt.None[ids.JobID](), err)
-				if done {
+				_, action, next, stopErr := w.scope.handleErr(ctx, cfg, gen, listBackoff{kind: listShardCrossDML}, "ListShardCrossTenantDMLJobs", opt.None[ids.JobID](), err, false, true)
+				if action == errStop {
 					return next, stopErr
 				}
 			} else {
@@ -200,9 +105,8 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 				for _, t := range crossTasks {
 					keep[t.JobID] = struct{}{}
 				}
+				w.scope.pruneJobs(gen, listShardCrossDML, keep)
 				w.mu.Lock()
-				w.backoff.clear(gen, listBackoff{kind: listShardCrossDML})
-				w.backoff.pruneJobs(gen, listShardCrossDML, keep)
 				pruneJobMap(w.crossDMLChunkSizes, keep)
 				pruneJobMap(w.crossDMLSingleConflicts, keep)
 				w.mu.Unlock()
@@ -214,18 +118,18 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 		eligDML   []queryprocessor.ActiveDMLTask
 		eligCross []queryprocessor.CrossTenantDMLTask
 	)
-	w.mu.Lock()
+	w.scope.mu.Lock()
 	for _, t := range dmlTasks {
-		if w.backoff.due(jobBackoff{kind: listShardActiveDML, ID: t.JobID}, now) {
+		if w.scope.backoff.due(jobBackoff{kind: listShardActiveDML, ID: t.JobID}, now) {
 			eligDML = append(eligDML, t)
 		}
 	}
 	for _, t := range crossTasks {
-		if w.backoff.due(jobBackoff{kind: listShardCrossDML, ID: t.JobID}, now) {
+		if w.scope.backoff.due(jobBackoff{kind: listShardCrossDML, ID: t.JobID}, now) {
 			eligCross = append(eligCross, t)
 		}
 	}
-	w.mu.Unlock()
+	w.scope.mu.Unlock()
 
 	if cfg.IsDiskFull() {
 		// Do not list or prune DDL tasks while DISK_FULL skips them.
@@ -241,19 +145,19 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 			w.mu.Unlock()
 			return r.runCrossTenantDMLTask(ctx, cfg, w, gen, task, len(eligCross) > 1, now)
 		}
-		return r.shardAfter(w, diskFullWaitInterval, now), nil
+		return w.scope.nextAfter(diskFullWaitInterval, now), nil
 	}
 
 	var tasks []queryprocessor.PendingDDLTask
-	w.mu.Lock()
-	ddlListDue := w.backoff.due(listBackoff{kind: listShardPendingDDL}, now)
-	metaDDLListDue := w.backoff.due(listBackoff{kind: listMetaDDL}, now)
-	w.mu.Unlock()
+	w.scope.mu.Lock()
+	ddlListDue := w.scope.backoff.due(listBackoff{kind: listShardPendingDDL}, now)
+	metaDDLListDue := w.scope.backoff.due(listBackoff{kind: listMetaDDL}, now)
+	w.scope.mu.Unlock()
 	if ddlListDue {
 		tasks, err = cfg.ListShardPendingDDL(ctx, w.shardID)
 		if err != nil {
-			_, next, stopErr, done := r.handleShardErr(ctx, cfg, w, gen, listBackoff{kind: listShardPendingDDL}, "ListShardPendingDDL", opt.None[ids.JobID](), err)
-			if done {
+			_, action, next, stopErr := w.scope.handleErr(ctx, cfg, gen, listBackoff{kind: listShardPendingDDL}, "ListShardPendingDDL", opt.None[ids.JobID](), err, false, true)
+			if action == errStop {
 				return next, stopErr
 			}
 		} else {
@@ -261,9 +165,8 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 			for _, t := range tasks {
 				keep[t.JobID] = struct{}{}
 			}
+			w.scope.pruneJobs(gen, listShardPendingDDL, keep)
 			w.mu.Lock()
-			w.backoff.clear(gen, listBackoff{kind: listShardPendingDDL})
-			w.backoff.pruneJobs(gen, listShardPendingDDL, keep)
 			pruneJobMap(w.chunkSizes, keep)
 			pruneJobMap(w.singleConflicts, keep)
 			w.mu.Unlock()
@@ -272,23 +175,23 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 
 	var eligDDL []queryprocessor.PendingDDLTask
 	if metaDDLListDue {
-		w.mu.Lock()
+		w.scope.mu.Lock()
 		for _, t := range tasks {
-			if w.backoff.due(jobBackoff{kind: listShardPendingDDL, ID: t.JobID}, now) {
+			if w.scope.backoff.due(jobBackoff{kind: listShardPendingDDL, ID: t.JobID}, now) {
 				eligDDL = append(eligDDL, t)
 			}
 		}
-		w.mu.Unlock()
+		w.scope.mu.Unlock()
 	}
 	if len(eligDDL) == 0 && len(eligDML) == 0 && len(eligCross) == 0 {
-		return r.shardIdle(w, now), nil
+		return w.scope.nextIdle(now), nil
 	}
 
 	w.mu.Lock()
 	if cfg.ForegroundCount(w.shardID) > 0 && w.consecutiveYields < maxConsecutiveYields {
 		w.consecutiveYields++
 		w.mu.Unlock()
-		return r.shardAfter(w, foregroundYieldInterval, now), nil
+		return w.scope.nextAfter(foregroundYieldInterval, now), nil
 	}
 	w.consecutiveYields = 0
 	const (
@@ -338,29 +241,27 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 		if totalOther > 0 {
 			return background.Now()
 		}
-		return r.shardIdle(w, now)
+		return w.scope.nextIdle(now)
 	}
 
 	metaJobs, err := cfg.ListActiveMetaDDLJobs(ctx)
 	if err != nil {
-		_, next, stopErr, done := r.handleShardErr(ctx, cfg, w, gen, listBackoff{kind: listMetaDDL}, "ListActiveMetaDDLJobs", opt.None[ids.JobID](), err)
-		if done {
+		_, action, next, stopErr := w.scope.handleErr(ctx, cfg, gen, listBackoff{kind: listMetaDDL}, "ListActiveMetaDDLJobs", opt.None[ids.JobID](), err, false, true)
+		if action == errStop {
 			return next, stopErr
 		}
 		if len(eligDML) > 0 || len(eligCross) > 0 {
 			return background.Now(), nil
 		}
-		return r.shardIdle(w, now), nil
+		return w.scope.nextIdle(now), nil
 	}
-	w.mu.Lock()
-	w.backoff.clear(gen, listBackoff{kind: listMetaDDL})
-	w.mu.Unlock()
+	w.scope.clear(gen, listBackoff{kind: listMetaDDL})
 
 	i := slices.IndexFunc(metaJobs, func(j queryprocessor.MetaDDLJob) bool { return j.Record.ID == task.JobID })
 	ignoreStopFence := testport.Enabled && testport.Defect(testport.DefectJobChunkIgnoresStopFence)
 	if i < 0 || (!ignoreStopFence && (metaJobs[i].Record.State().IsTerminal(metaJobs[i].Record.Spec.Kind()) || metaJobs[i].Record.State() == jobfmt.JobStatePaused)) {
 		w.advance(task)
-		if !r.shardRecordExp(ctx, cfg, w, gen, jb, "ListActiveMetaDDLJobs", jidOpt, nil, false) {
+		if !w.scope.recordExp(ctx, cfg, gen, jb, "ListActiveMetaDDLJobs", jidOpt, nil, false) {
 			return background.Now(), nil
 		}
 		r.WakeMeta()
@@ -372,22 +273,16 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 	outcome, err := cfg.ExecuteDDLChunk(chunkCtx, w.shardID, task, job.Record.Owner, maxRows, useAlone)
 	doneChunk()
 	if err != nil {
-		cl := classifyError(err, false)
-		if cl.sev >= sevDefect {
-			return background.Idle(), attachJobID(cl, jidOpt)
-		}
-		if errors.Is(context.Cause(chunkCtx), errChunkStopped) {
+		next, stopped, done, stopErr := w.scope.handleChunkErr(ctx, chunkCtx, cfg, gen, jb, "ExecuteDDLChunk", task.JobID, err)
+		if stopped {
 			w.advance(task)
 			w.clearJob(gen, task.JobID)
-			return background.Now(), nil
+			return next, stopErr
 		}
-		if ctx.Err() != nil || !cfg.ShardLeading(w.shardID) {
-			return background.Idle(), nil
+		if done {
+			return next, stopErr
 		}
 		w.advance(task)
-		if !r.shardRecordExp(ctx, cfg, w, gen, jb, "ExecuteDDLChunk", jidOpt, cl.err, true) {
-			return background.Now(), nil
-		}
 		return nextOrIdle(), nil
 	}
 	switch out := outcome.(type) {
@@ -400,12 +295,12 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 			delete(w.chunkSizes, task.JobID)
 			delete(w.singleConflicts, task.JobID)
 		}
-		w.backoff.clear(gen, jb)
 		w.mu.Unlock()
+		w.scope.clear(gen, jb)
 		if out.Done {
 			r.WakeMeta()
 			if totalOther == 0 {
-				return r.shardIdle(w, now), nil
+				return w.scope.nextIdle(now), nil
 			}
 		}
 		return background.Now(), nil
@@ -422,28 +317,28 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 		}
 		w.mu.Unlock()
 		if escalate {
-			if !r.shardRecordExp(ctx, cfg, w, gen, jb, "ChunkConflict", jidOpt, nil, false) {
+			if !w.scope.recordExp(ctx, cfg, gen, jb, "ChunkConflict", jidOpt, nil, false) {
 				return background.Now(), nil
 			}
-		} else if !r.shardRecordFixed(w, gen, jb, conflictBackoffInterval) {
+		} else if !w.scope.recordFixed(gen, jb, conflictBackoffInterval) {
 			return background.Now(), nil
 		}
 		return nextOrIdle(), nil
 	case queryprocessor.ChunkFenceChanged:
 		w.advance(task)
-		w.clearJob(gen, task.JobID)
-		if !r.shardRecordExp(ctx, cfg, w, gen, jb, "ChunkFenceChanged", jidOpt, nil, false) {
+		w.clearJobSizing(task.JobID)
+		if !w.scope.recordExp(ctx, cfg, gen, jb, "ChunkFenceChanged", jidOpt, nil, false) {
 			return background.Now(), nil
 		}
 		r.WakeMeta()
 		return nextOrIdle(), nil
 	case queryprocessor.ChunkFailed:
 		w.advance(task)
-		w.clearJob(gen, task.JobID)
+		w.clearJobSizing(task.JobID)
 		res, ferr := cfg.FailDDLJob(ctx, task.JobID, task.TableID, out.Reason, out.Message)
 		if ferr != nil {
-			_, next, stopErr, done := r.handleShardErr(ctx, cfg, w, gen, jb, "FailDDLJob", jidOpt, ferr)
-			if done {
+			_, action, next, stopErr := w.scope.handleErr(ctx, cfg, gen, jb, "FailDDLJob", jidOpt, ferr, false, true)
+			if action == errStop {
 				return next, stopErr
 			}
 			return nextOrIdle(), nil
@@ -452,24 +347,24 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 			return background.Idle(), nil
 		}
 		if res.Paused {
-			if !r.shardRecordExp(ctx, cfg, w, gen, jb, "FailDDLJob", jidOpt, nil, false) {
+			if !w.scope.recordExp(ctx, cfg, gen, jb, "FailDDLJob", jidOpt, nil, false) {
 				return background.Now(), nil
 			}
 			return nextOrIdle(), nil
 		}
 		r.requestOrphanSweep(job)
-		if !r.shardRecordExp(ctx, cfg, w, gen, jb, "ChunkFailed", jidOpt, nil, false) {
+		if !w.scope.recordExp(ctx, cfg, gen, jb, "ChunkFailed", jidOpt, nil, false) {
 			return background.Now(), nil
 		}
 		if res.CatalogVersion > 0 {
-			if _, next, stopErr, done := r.syncShardCat(ctx, cfg, w, gen, res.CatalogVersion, jidOpt, &catSyncBlocked, &stepSyncedVer, now); done {
+			if _, next, stopErr, done := w.scope.syncCat(ctx, cfg, gen, res.CatalogVersion, jidOpt, &catSyncBlocked, &stepSyncedVer, now); done {
 				return next, stopErr
 			}
 		}
 		r.WakeMeta()
 		return nextOrIdle(), nil
 	case queryprocessor.ChunkDiskFull:
-		return r.shardAfter(w, diskFullWaitInterval, now), nil
+		return w.scope.nextAfter(diskFullWaitInterval, now), nil
 	case queryprocessor.ChunkBackgroundPaused:
 		return background.Idle(), nil
 	case queryprocessor.ChunkNotLeader:
@@ -477,13 +372,13 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 			return background.Idle(), nil
 		}
 		w.advance(task)
-		if !r.shardRecordExp(ctx, cfg, w, gen, jb, "ChunkNotLeader", jidOpt, nil, false) {
+		if !w.scope.recordExp(ctx, cfg, gen, jb, "ChunkNotLeader", jidOpt, nil, false) {
 			return background.Now(), nil
 		}
 		return nextOrIdle(), nil
 	default:
 		w.advance(task)
-		if !r.shardRecordExp(ctx, cfg, w, gen, jb, "ExecuteDDLChunk", jidOpt, nil, false) {
+		if !w.scope.recordExp(ctx, cfg, gen, jb, "ExecuteDDLChunk", jidOpt, nil, false) {
 			return background.Now(), nil
 		}
 		return nextOrIdle(), nil
@@ -503,12 +398,16 @@ func (w *shardWorker) advance(task queryprocessor.PendingDDLTask) {
 	w.mu.Unlock()
 }
 
-func (w *shardWorker) clearJob(gen uint64, jobID ids.JobID) {
+func (w *shardWorker) clearJobSizing(jobID ids.JobID) {
 	w.mu.Lock()
 	delete(w.chunkSizes, jobID)
 	delete(w.singleConflicts, jobID)
-	w.backoff.clear(gen, jobBackoff{kind: listShardPendingDDL, ID: jobID})
 	w.mu.Unlock()
+}
+
+func (w *shardWorker) clearJob(gen uint64, jobID ids.JobID) {
+	w.clearJobSizing(jobID)
+	w.scope.clear(gen, jobBackoff{kind: listShardPendingDDL, ID: jobID})
 }
 
 func pickRoundRobin(tasks []queryprocessor.PendingDDLTask, last taskCursor) queryprocessor.PendingDDLTask {

@@ -3,7 +3,6 @@ package jobrunner
 import (
 	"cmp"
 	"context"
-	"errors"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
@@ -27,16 +26,16 @@ func (r *Runner) metaDMLStep(
 	if cfg.ListActiveMetaDMLJobs == nil || cfg.FinalizeCrossTenantDMLJob == nil {
 		return false, false, background.Next{}, nil, false
 	}
-	if !r.metaDue(listBackoff{kind: listMetaDML}, now) {
+	if !r.metaScope.due(listBackoff{kind: listMetaDML}, now) {
 		return false, false, background.Next{}, nil, false
 	}
 	jobs, err := cfg.ListActiveMetaDMLJobs(ctx)
 	if err != nil {
-		_, next, sErr, stop := r.handleMetaErr(ctx, cfg, gen, listBackoff{kind: listMetaDML}, "ListActiveMetaDMLJobs", opt.None[ids.JobID](), err, false, true)
-		if stop {
+		_, action, next, sErr := r.metaScope.handleErr(ctx, cfg, gen, listBackoff{kind: listMetaDML}, "ListActiveMetaDMLJobs", opt.None[ids.JobID](), err, false, true)
+		if action == errStop {
 			return false, false, next, sErr, true
 		}
-		return false, false, background.Next{}, nil, false
+		return false, action == errDiskFull, background.Next{}, nil, false
 	}
 	keep := make(map[ids.JobID]struct{}, len(jobs))
 	for _, j := range jobs {
@@ -45,10 +44,7 @@ func (r *Runner) metaDMLStep(
 			keep[j.Record.ID] = struct{}{}
 		}
 	}
-	r.metaMu.Lock()
-	r.metaBackoff.clear(gen, listBackoff{kind: listMetaDML})
-	r.metaBackoff.pruneJobs(gen, listMetaDML, keep)
-	r.metaMu.Unlock()
+	r.metaScope.pruneJobs(gen, listMetaDML, keep)
 
 	for _, job := range jobs {
 		rec := job.Record
@@ -59,12 +55,12 @@ func (r *Runner) metaDMLStep(
 			continue
 		}
 		jb := jobBackoff{kind: listMetaDML, ID: rec.ID}
-		if !r.metaDue(jb, now) {
+		if !r.metaScope.due(jb, now) {
 			continue
 		}
 		jidOpt := opt.Some(rec.ID)
 		if job.MetaCatalogVersion > 0 {
-			okSync, next, sErr, stop := r.syncMetaCat(ctx, cfg, gen, job.MetaCatalogVersion, jidOpt, catSyncBlocked, stepSyncedVer, now)
+			okSync, next, sErr, stop := r.metaScope.syncCat(ctx, cfg, gen, job.MetaCatalogVersion, jidOpt, catSyncBlocked, stepSyncedVer, now)
 			if stop {
 				return false, false, next, sErr, true
 			}
@@ -76,19 +72,17 @@ func (r *Runner) metaDMLStep(
 		allDone := true
 		var (
 			totalProcessed uint64
-			jobErr         error
+			jobCL          classifiedErr
 		)
 		for _, sid := range owners {
 			prog, found, perr := cfg.ReadShardProgress(ctx, sid, job.TenantTypeID, rec.ID)
 			if perr != nil {
-				cl, next, sErr, stop := r.handleMetaErr(ctx, cfg, gen, jb, "ReadShardProgress", jidOpt, perr, false, false)
-				if stop {
+				cl, action, next, sErr := r.metaScope.handleErr(ctx, cfg, gen, jb, "ReadShardProgress", jidOpt, perr, false, false)
+				if action == errStop {
 					return false, false, next, sErr, true
 				}
 				allDone = false
-				if jobErr == nil {
-					jobErr = cl.err
-				}
+				considerErr(&jobCL, cl)
 				continue
 			}
 			totalProcessed += prog.ProcessedRows
@@ -106,39 +100,41 @@ func (r *Runner) metaDMLStep(
 		if !allDone {
 			if totalProcessed > rec.ProcessedRows && !cfg.IsDiskFull() {
 				if uerr := cfg.UpdateJobProgress(ctx, rec.ID, totalProcessed); uerr != nil {
-					cl, next, sErr, stop := r.handleMetaErr(ctx, cfg, gen, jb, "UpdateJobProgress", jidOpt, uerr, false, false)
-					if stop {
+					cl, action, next, sErr := r.metaScope.handleErr(ctx, cfg, gen, jb, "UpdateJobProgress", jidOpt, uerr, false, false)
+					if action == errStop {
 						return false, false, next, sErr, true
 					}
-					if jobErr == nil {
-						jobErr = cl.err
-					}
+					considerErr(&jobCL, cl)
 				}
 			}
-			if jobErr != nil {
-				if !r.metaRecordExp(ctx, cfg, gen, jb, "metaDMLProgress", jidOpt, jobErr) {
+			switch jobCL.sev {
+			case sevNone:
+				r.metaScope.clear(gen, jb)
+				anyActive = true
+			case sevDiskFull:
+				anyDiskFull = true
+			case sevLeader, sevRetry, sevJob, sevDefect, sevUnreadable, sevFatal:
+				if !r.metaScope.recordExp(ctx, cfg, gen, jb, "metaDMLProgress", jidOpt, jobCL.err, false) {
 					return false, false, background.Now(), nil, true
 				}
-			} else {
-				r.metaClear(gen, jb)
+				anyActive = true
 			}
-			anyActive = true
 			continue
 		}
 		// Fold exact ProcessedRows into Meta 0x06 SUCCEEDED and clear 0x08/0x2b(0x01)
 		// strictly BEFORE waking SweepOrphanProgress on the tenant Data Shards.
 		res, err := cfg.FinalizeCrossTenantDMLJob(ctx, rec.ID, job.Spec.TargetTableID, totalProcessed)
 		if err != nil {
-			cl, next, sErr, stop := r.handleMetaErr(ctx, cfg, gen, jb, "FinalizeCrossTenantDMLJob", jidOpt, err, false, false)
-			if stop {
+			cl, action, next, sErr := r.metaScope.handleErr(ctx, cfg, gen, jb, "FinalizeCrossTenantDMLJob", jidOpt, err, false, false)
+			switch action {
+			case errStop:
 				return false, false, next, sErr, true
-			}
-			if cl.sev == sevDiskFull {
+			case errDiskFull:
 				anyDiskFull = true
-				continue
-			}
-			if !r.metaRecordExp(ctx, cfg, gen, jb, "FinalizeCrossTenantDMLJob", jidOpt, cl.err) {
-				return false, false, background.Now(), nil, true
+			case errJob, errRetry:
+				if !r.metaScope.recordExp(ctx, cfg, gen, jb, "FinalizeCrossTenantDMLJob", jidOpt, cl.err, false) {
+					return false, false, background.Now(), nil, true
+				}
 			}
 			continue
 		}
@@ -149,14 +145,14 @@ func (r *Runner) metaDMLStep(
 			continue
 		}
 		if res.NotFound {
-			r.metaClear(gen, jb)
+			r.metaScope.clear(gen, jb)
 			continue
 		}
 		for _, sid := range owners {
 			r.WakeShard(sid, true)
 		}
 		if res.CatalogVersion > 0 {
-			okSync, next, sErr, stop := r.syncMetaCat(ctx, cfg, gen, res.CatalogVersion, jidOpt, catSyncBlocked, stepSyncedVer, now)
+			okSync, next, sErr, stop := r.metaScope.syncCat(ctx, cfg, gen, res.CatalogVersion, jidOpt, catSyncBlocked, stepSyncedVer, now)
 			if stop {
 				return false, false, next, sErr, true
 			}
@@ -164,8 +160,8 @@ func (r *Runner) metaDMLStep(
 				continue
 			}
 		}
-		if jobErr == nil {
-			r.metaClear(gen, jb)
+		if jobCL.sev == sevNone {
+			r.metaScope.clear(gen, jb)
 		}
 	}
 	return anyActive, anyDiskFull, background.Next{}, nil, false
@@ -206,7 +202,7 @@ func (r *Runner) runCrossTenantDMLTask(
 		if hasOtherEligible {
 			return background.Now()
 		}
-		return r.shardIdle(w, now)
+		return w.scope.nextIdle(now)
 	}
 
 	chunkCtx, attachTenant, doneChunk := r.chunks.beginWithTenant(ctx, task.JobID, task.StopSeq)
@@ -219,22 +215,16 @@ func (r *Runner) runCrossTenantDMLTask(
 	})
 	doneChunk()
 	if err != nil {
-		cl := classifyError(err, false)
-		if cl.sev >= sevDefect {
-			return background.Idle(), attachJobID(cl, jidOpt)
-		}
-		if errors.Is(context.Cause(chunkCtx), errChunkStopped) {
+		next, stopped, done, stopErr := w.scope.handleChunkErr(ctx, chunkCtx, cfg, gen, jb, "ExecuteCrossTenantDMLChunk", task.JobID, err)
+		if stopped {
 			w.advanceCrossDML(task)
 			w.clearCrossDMLJob(gen, task.JobID)
-			return background.Now(), nil
+			return next, stopErr
 		}
-		if ctx.Err() != nil || !cfg.ShardLeading(w.shardID) {
-			return background.Idle(), nil
+		if done {
+			return next, stopErr
 		}
 		w.advanceCrossDML(task)
-		if !r.shardRecordExp(ctx, cfg, w, gen, jb, "ExecuteCrossTenantDMLChunk", jidOpt, cl.err, true) {
-			return background.Now(), nil
-		}
 		return nextOrIdle(), nil
 	}
 	switch out := outcome.(type) {
@@ -247,11 +237,11 @@ func (r *Runner) runCrossTenantDMLTask(
 		} else {
 			w.crossDMLChunkSizes[task.JobID] = min(queryprocessor.DMLChunkMaxRows, max(maxRows+1, maxRows+min(maxRows/2, 512)))
 		}
-		w.backoff.clear(gen, jb)
 		w.mu.Unlock()
+		w.scope.clear(gen, jb)
 		r.WakeMeta()
 		if out.Done && !hasOtherEligible {
-			return r.shardIdle(w, now), nil
+			return w.scope.nextIdle(now), nil
 		}
 		return background.Now(), nil
 	case queryprocessor.DMLChunkConflict:
@@ -267,10 +257,10 @@ func (r *Runner) runCrossTenantDMLTask(
 		}
 		w.mu.Unlock()
 		if escalate {
-			if !r.shardRecordExp(ctx, cfg, w, gen, jb, "DMLChunkConflict", jidOpt, nil, false) {
+			if !w.scope.recordExp(ctx, cfg, gen, jb, "DMLChunkConflict", jidOpt, nil, false) {
 				return background.Now(), nil
 			}
-		} else if !r.shardRecordFixed(w, gen, jb, conflictBackoffInterval) {
+		} else if !w.scope.recordFixed(gen, jb, conflictBackoffInterval) {
 			return background.Now(), nil
 		}
 		return nextOrIdle(), nil
@@ -293,13 +283,13 @@ func (r *Runner) runCrossTenantDMLTask(
 			return background.Idle(), nil
 		}
 		w.advanceCrossDML(task)
-		if !r.shardRecordExp(ctx, cfg, w, gen, jb, "DMLChunkNotLeader", jidOpt, nil, false) {
+		if !w.scope.recordExp(ctx, cfg, gen, jb, "DMLChunkNotLeader", jidOpt, nil, false) {
 			return background.Now(), nil
 		}
 		return nextOrIdle(), nil
 	default:
 		w.advanceCrossDML(task)
-		if !r.shardRecordExp(ctx, cfg, w, gen, jb, "ExecuteCrossTenantDMLChunk", jidOpt, nil, false) {
+		if !w.scope.recordExp(ctx, cfg, gen, jb, "ExecuteCrossTenantDMLChunk", jidOpt, nil, false) {
 			return background.Now(), nil
 		}
 		return nextOrIdle(), nil
@@ -316,8 +306,8 @@ func (w *shardWorker) clearCrossDMLJob(gen uint64, jobID ids.JobID) {
 	w.mu.Lock()
 	delete(w.crossDMLChunkSizes, jobID)
 	delete(w.crossDMLSingleConflicts, jobID)
-	w.backoff.clear(gen, jobBackoff{kind: listShardCrossDML, ID: jobID})
 	w.mu.Unlock()
+	w.scope.clear(gen, jobBackoff{kind: listShardCrossDML, ID: jobID})
 }
 
 func pickCrossDMLRoundRobin(tasks []queryprocessor.CrossTenantDMLTask, last taskCursor) queryprocessor.CrossTenantDMLTask {

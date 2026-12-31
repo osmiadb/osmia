@@ -6,6 +6,125 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
+// CorruptFailure is the sealed set of structural catalog corruption details
+// carried by CorruptObjectError.
+type CorruptFailure interface {
+	corruptFailure()
+	msg() dberr.Msg
+}
+
+// CorruptNameKey reports a name key decode failure in NamespaceID.
+//
+//exhaustruct:enforce
+type CorruptNameKey struct {
+	NamespaceID ObjectID
+}
+
+func (f CorruptNameKey) corruptFailure() {}
+
+func (f CorruptNameKey) msg() dberr.Msg {
+	return dberr.Sprintf("decode name key in namespace %d", uint64(f.NamespaceID))
+}
+
+// CorruptNameTarget reports a name target decode failure in NamespaceID.
+//
+//exhaustruct:enforce
+type CorruptNameTarget struct {
+	NamespaceID ObjectID
+	Name        opt.Val[types.ValidName]
+}
+
+func (f CorruptNameTarget) corruptFailure() {}
+
+func (f CorruptNameTarget) msg() dberr.Msg {
+	if name, ok := f.Name.Get(); ok {
+		return dberr.Sprintf("decode name target for object %s in namespace %d", dberr.IdentOf(name), uint64(f.NamespaceID))
+	}
+	return dberr.Sprintf("decode name target in namespace %d", uint64(f.NamespaceID))
+}
+
+// CorruptObjectContext identifies the catalog entry referencing a corrupt
+// descriptor discovered via ListObjects.
+//
+//exhaustruct:enforce
+type CorruptObjectContext struct {
+	Kind   ObjectKind
+	Schema types.ValidName
+	Name   opt.Val[types.ValidName]
+}
+
+// CorruptDescriptor reports a descriptor decode failure for ObjectID.
+//
+//exhaustruct:enforce
+type CorruptDescriptor struct {
+	ObjectID ObjectID
+	Context  opt.Val[CorruptObjectContext]
+}
+
+func (f CorruptDescriptor) corruptFailure() {}
+
+func (f CorruptDescriptor) msg() dberr.Msg {
+	if ctx, ok := f.Context.Get(); ok {
+		if name, hasName := ctx.Name.Get(); hasName {
+			return dberr.Sprintf("decode descriptor for %s %s (object %d)", dberr.IdentOf(ctx.Kind), dberr.Qualified(dberr.IdentOf(ctx.Schema), dberr.IdentOf(name)), uint64(f.ObjectID))
+		}
+		return dberr.Sprintf("decode descriptor for %s %d in schema %s", dberr.IdentOf(ctx.Kind), uint64(f.ObjectID), dberr.IdentOf(ctx.Schema))
+	}
+	return dberr.Sprintf("decode descriptor for object %d", uint64(f.ObjectID))
+}
+
+// CorruptMissingDefinition reports a name entry whose target descriptor is
+// missing or has the wrong kind.
+//
+//exhaustruct:enforce
+type CorruptMissingDefinition struct {
+	ObjectID ObjectID
+	Kind     ObjectKind
+	Schema   types.ValidName
+	Name     opt.Val[types.ValidName]
+}
+
+func (f CorruptMissingDefinition) corruptFailure() {}
+
+func (f CorruptMissingDefinition) msg() dberr.Msg {
+	kind := dberr.IdentOf(f.Kind)
+	if name, ok := f.Name.Get(); ok {
+		return dberr.Sprintf("the name %s (object %d) names no definition of a %s", dberr.Qualified(dberr.IdentOf(f.Schema), dberr.IdentOf(name)), uint64(f.ObjectID), kind)
+	}
+	return dberr.Sprintf("the name of the %s %d in schema %s names no definition of a %s", kind, uint64(f.ObjectID), dberr.IdentOf(f.Schema), kind)
+}
+
+// CorruptInvalidSchemaName reports a schema name key whose name failed
+// validation.
+//
+//exhaustruct:enforce
+type CorruptInvalidSchemaName struct {
+	NamespaceID ObjectID
+}
+
+func (f CorruptInvalidSchemaName) corruptFailure() {}
+
+func (f CorruptInvalidSchemaName) msg() dberr.Msg {
+	return dberr.Sprintf("invalid schema name in namespace %d", uint64(f.NamespaceID))
+}
+
+// CorruptInvalidObjectName reports an object name key whose name failed
+// validation.
+//
+//exhaustruct:enforce
+type CorruptInvalidObjectName struct {
+	NamespaceID ObjectID
+	ObjectID    ObjectID
+	Kind        ObjectKind
+	Schema      types.ValidName
+}
+
+func (f CorruptInvalidObjectName) corruptFailure() {}
+
+func (f CorruptInvalidObjectName) msg() dberr.Msg {
+	return dberr.Sprintf("invalid %s name for %s %d in schema %s", dberr.IdentOf(f.Kind), dberr.IdentOf(f.Kind), uint64(f.ObjectID), dberr.IdentOf(f.Schema))
+}
+
 // CorruptObjectError reports a catalog key, name target, or descriptor decode
 // failure, or a name entry whose target descriptor is missing or has the wrong
 // kind. Raw scan and get callback errors (such as ctx.Err() or storage I/O
@@ -13,53 +132,14 @@ import (
 //
 //exhaustruct:enforce
 type CorruptObjectError struct {
-	NamespaceID opt.Val[ObjectID]
-	ObjectID    opt.Val[ObjectID]
-	Kind        opt.Val[ObjectKind]
-	Schema      opt.Val[types.ValidName]
-	Name        opt.Val[types.ValidName]
-	What        dberr.ConstMsg
-	Cause       error
+	Failure CorruptFailure
+	Cause   error
 }
-
-const corruptMissingDescriptor dberr.ConstMsg = "names no definition"
 
 // Msg returns a safe operator message containing only typed catalog
 // identifiers and the failure category, without echoing raw error text.
 func (e *CorruptObjectError) Msg() dberr.Msg {
-	kindWord := dberr.Sprintf("object")
-	if k, ok := e.Kind.Get(); ok {
-		kindWord = dberr.Sprintf("%s", dberr.IdentOf(k))
-	}
-	schema, hasSchema := e.Schema.Get()
-	name, hasName := e.Name.Get()
-	objID, hasObj := e.ObjectID.Get()
-	nsID, hasNS := e.NamespaceID.Get()
-	if e.What == corruptMissingDescriptor {
-		switch {
-		case hasSchema && hasName && hasObj:
-			return dberr.Sprintf("the name %s (object %d) names no definition of a %s", dberr.Qualified(dberr.IdentOf(schema), dberr.IdentOf(name)), uint64(objID), kindWord)
-		case hasObj:
-			return dberr.Sprintf("the name of the %s %d names no definition of a %s", kindWord, uint64(objID), kindWord)
-		}
-	}
-	what := dberr.Const(e.What)
-	switch {
-	case hasSchema && hasName && hasObj:
-		return dberr.Sprintf("%s for %s %s (object %d)", what, kindWord, dberr.Qualified(dberr.IdentOf(schema), dberr.IdentOf(name)), uint64(objID))
-	case hasSchema && hasName:
-		return dberr.Sprintf("%s for %s %s", what, kindWord, dberr.Qualified(dberr.IdentOf(schema), dberr.IdentOf(name)))
-	case hasObj && hasSchema:
-		return dberr.Sprintf("%s for %s %d in schema %s", what, kindWord, uint64(objID), dberr.IdentOf(schema))
-	case hasObj:
-		return dberr.Sprintf("%s for %s %d", what, kindWord, uint64(objID))
-	case hasNS && hasName:
-		return dberr.Sprintf("%s for %s %s in namespace %d", what, kindWord, dberr.IdentOf(name), uint64(nsID))
-	case hasNS:
-		return dberr.Sprintf("%s in namespace %d", what, uint64(nsID))
-	default:
-		return what
-	}
+	return e.Failure.msg()
 }
 
 func (e *CorruptObjectError) Error() string { return e.Msg().String() }

@@ -156,9 +156,9 @@ type shardWorker struct {
 	task        atomic.Pointer[background.Task]
 	retention   *retentionWorker
 	sweepNeeded atomic.Bool
+	scope       retryScope
 
 	mu                      sync.Mutex
-	backoff                 backoffState
 	last                    taskCursor
 	lastDML                 taskCursor
 	lastCrossDML            taskCursor
@@ -180,8 +180,7 @@ type Runner struct {
 	stopOnFailure func(error)
 	cfg           atomic.Pointer[Config]
 	metaTask      atomic.Pointer[background.Task]
-	metaMu        sync.Mutex
-	metaBackoff   backoffState
+	metaScope     retryScope
 	metaRetention *retentionWorker
 	workers       []*shardWorker
 	byID          map[ids.ShardID]*shardWorker
@@ -200,7 +199,7 @@ func New(executor *background.Executor, dataShardIDs []ids.ShardID, stopOnFailur
 		w := &shardWorker{
 			shardID:                 sid,
 			retention:               newRetentionWorker(sid),
-			backoff:                 newBackoffState(),
+			scope:                   newRetryScope(sid, executor),
 			chunkSizes:              map[ids.JobID]int{},
 			dmlChunkSizes:           map[ids.JobID]int{},
 			crossDMLChunkSizes:      map[ids.JobID]int{},
@@ -216,7 +215,7 @@ func New(executor *background.Executor, dataShardIDs []ids.ShardID, stopOnFailur
 		executor:      executor,
 		dataShardIDs:  idsCopy,
 		stopOnFailure: stopOnFailure,
-		metaBackoff:   newBackoffState(),
+		metaScope:     newRetryScope(shardmap.MetaID, executor),
 		metaRetention: newRetentionWorker(shardmap.MetaID),
 		workers:       workers,
 		byID:          byID,
@@ -224,11 +223,14 @@ func New(executor *background.Executor, dataShardIDs []ids.ShardID, stopOnFailur
 	}
 }
 
-// Start binds cfg, registers the Meta DDL stage driver, per-shard backfill
-// tasks, and per-shard retention tasks, and wakes them for initial discovery
-// and cleanup.
+// Start binds cfg, seeds pendingCatSyncVer synchronously when Meta is leading,
+// registers the Meta DDL stage driver, per-shard backfill tasks, and per-shard
+// retention tasks, and wakes them for initial discovery and cleanup.
 func (r *Runner) Start(cfg Config) {
 	r.cfg.Store(&cfg)
+	if cfg.MetaLeading() {
+		r.seedMetaCatSync(&cfg, r.metaScope.gen())
+	}
 	r.metaTask.Store(r.executor.Register("job ddl coordinator", background.Autonomous, r.metaStep, r.stopOnFailure))
 	r.metaRetention.task.Store(r.executor.Register("job retention "+string(r.metaRetention.shardID), background.Maintenance, func(ctx context.Context) (background.Next, error) {
 		return r.retentionStep(ctx, r.metaRetention)
@@ -244,125 +246,33 @@ func (r *Runner) Start(cfg Config) {
 	r.WakeAll()
 }
 
+func (r *Runner) seedMetaCatSync(cfg *Config, gen uint64) {
+	ver := cfg.MetaCatalogVersion()
+	r.metaScope.raiseCatSyncIfGen(gen, ver)
+}
+
 // ResetTerm increments backoffGen and clears backoff deadlines for shardID
 // (Meta plus every Data Shard worker for shardmap.MetaID, or that Data Shard
-// worker alone) while preserving pendingCatSyncVer. It is a no-op on a nil
-// Runner.
+// worker alone) while preserving pendingCatSyncVer, and synchronously re-seeds
+// Meta's pendingCatSyncVer from cfg.MetaCatalogVersion outside locks. It is a
+// no-op on a nil Runner.
 func (r *Runner) ResetTerm(shardID ids.ShardID) {
 	if r == nil {
 		return
 	}
 	if shardID == shardmap.MetaID {
-		r.metaMu.Lock()
-		r.metaBackoff.resetTerm()
-		r.metaMu.Unlock()
+		gen := r.metaScope.resetTerm()
 		for _, w := range r.workers {
-			w.mu.Lock()
-			w.backoff.resetTerm()
-			w.mu.Unlock()
+			w.scope.resetTerm()
+		}
+		if cfg := r.cfg.Load(); cfg != nil {
+			r.seedMetaCatSync(cfg, gen)
 		}
 		return
 	}
 	if w, ok := r.byID[shardID]; ok {
-		w.mu.Lock()
-		w.backoff.resetTerm()
-		w.mu.Unlock()
+		w.scope.resetTerm()
 	}
-}
-
-func (r *Runner) nextAfterLocked(b *backoffState, d, now time.Duration) background.Next {
-	if at, ok := b.earliestAfter(now); ok && at-r.executor.Elapsed() < d {
-		return background.Until(at)
-	}
-	return background.After(d)
-}
-
-func (r *Runner) nextIdleLocked(b *backoffState, now time.Duration) background.Next {
-	if at, ok := b.earliestAfter(now); ok {
-		return background.Until(at)
-	}
-	return background.Idle()
-}
-
-func (r *Runner) metaIdle(now time.Duration) background.Next {
-	r.metaMu.Lock()
-	defer r.metaMu.Unlock()
-	return r.nextIdleLocked(&r.metaBackoff, now)
-}
-
-func (r *Runner) metaAfter(d, now time.Duration) background.Next {
-	r.metaMu.Lock()
-	defer r.metaMu.Unlock()
-	return r.nextAfterLocked(&r.metaBackoff, d, now)
-}
-
-func (r *Runner) shardIdle(w *shardWorker, now time.Duration) background.Next {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return r.nextIdleLocked(&w.backoff, now)
-}
-
-func (r *Runner) shardAfter(w *shardWorker, d, now time.Duration) background.Next {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return r.nextAfterLocked(&w.backoff, d, now)
-}
-
-func (r *Runner) metaGen() uint64 {
-	r.metaMu.Lock()
-	defer r.metaMu.Unlock()
-	return r.metaBackoff.gen
-}
-
-func (r *Runner) metaDue(key backoffKey, now time.Duration) bool {
-	r.metaMu.Lock()
-	defer r.metaMu.Unlock()
-	return r.metaBackoff.due(key, now)
-}
-
-func (r *Runner) metaClear(gen uint64, key backoffKey) {
-	r.metaMu.Lock()
-	r.metaBackoff.clear(gen, key)
-	r.metaMu.Unlock()
-}
-
-func (r *Runner) metaRecordExp(ctx context.Context, cfg *Config, gen uint64, key backoffKey, scope dberr.ConstMsg, jobID opt.Val[ids.JobID], err error) (applied bool) {
-	at := r.executor.Elapsed()
-	r.metaMu.Lock()
-	delay, applied := r.metaBackoff.recordExp(gen, key, at)
-	r.metaMu.Unlock()
-	if applied && cfg.ReportRetryError != nil {
-		cfg.ReportRetryError(ctx, shardmap.MetaID, scope, jobID, delay, err)
-	}
-	return applied
-}
-
-func (r *Runner) shardRecordExp(ctx context.Context, cfg *Config, w *shardWorker, gen uint64, key backoffKey, scope dberr.ConstMsg, jobID opt.Val[ids.JobID], err error, reportChunk bool) (applied bool) {
-	at := r.executor.Elapsed()
-	w.mu.Lock()
-	delay, applied := w.backoff.recordExp(gen, key, at)
-	w.mu.Unlock()
-	if !applied {
-		return false
-	}
-	if reportChunk {
-		if jid, ok := jobID.Get(); ok && cfg.ReportChunkError != nil {
-			cfg.ReportChunkError(ctx, w.shardID, jid, err)
-		}
-		return true
-	}
-	if cfg.ReportRetryError != nil {
-		cfg.ReportRetryError(ctx, w.shardID, scope, jobID, delay, err)
-	}
-	return true
-}
-
-func (r *Runner) shardRecordFixed(w *shardWorker, gen uint64, key backoffKey, delay time.Duration) bool {
-	at := r.executor.Elapsed()
-	w.mu.Lock()
-	applied := w.backoff.recordFixed(gen, key, at, delay)
-	w.mu.Unlock()
-	return applied
 }
 
 // WakeMeta wakes the Meta DDL stage driver without invalidating or waking

@@ -133,20 +133,26 @@ func TestClassifyMixedJoinPairsAndDefinedReasonCause(t *testing.T) {
 	leaderErr := dberr.New(reasons.LeaderUnavailable, "lost")
 	jobErr := dberr.New(reasons.CheckViolation, "check failed")
 	diskFullErr := dberr.New(reasons.DiskFull, "disk full")
+	stalledSentinel := fmt.Errorf("wal fsync: %w", vfs.ErrStalled)
+	writeFailedSentinel := fmt.Errorf("wal fsync: %w", diskerr.ErrWriteFailed)
 
 	cases := []struct {
-		name         string
-		a, b         error
-		allowJobFail bool
-		wantSev      errSeverity
-		wantWinner   error
+		name             string
+		a, b             error
+		allowJobFail     bool
+		wantSev          errSeverity
+		wantWinner       error
+		forbidSubstr     string
+		wantDetailSubstr string
 	}{
 		{name: "shutdown_vs_write_failed", a: context.Canceled, b: writeFailed, allowJobFail: true, wantSev: sevFatal, wantWinner: writeFailed},
-		{name: "leader_vs_stalled", a: leaderErr, b: stalled, allowJobFail: true, wantSev: sevFatal, wantWinner: stalled},
-		{name: "retry_vs_defect", a: retryErr, b: defectErr, allowJobFail: true, wantSev: sevDefect, wantWinner: defectErr},
-		{name: "retry_vs_untyped", a: retryErr, b: untypedErr, allowJobFail: true, wantSev: sevDefect, wantWinner: untypedErr},
-		{name: "leader_vs_job_allow", a: leaderErr, b: jobErr, allowJobFail: true, wantSev: sevJob, wantWinner: jobErr},
-		{name: "diskfull_vs_job_disallow", a: diskFullErr, b: jobErr, allowJobFail: false, wantSev: sevDiskFull, wantWinner: diskFullErr},
+		{name: "leader_vs_stalled", a: leaderErr, b: stalled, allowJobFail: true, wantSev: sevFatal, wantWinner: stalled, forbidSubstr: "lost"},
+		{name: "retry_vs_stalled_sentinel", a: retryErr, b: stalledSentinel, allowJobFail: true, wantSev: sevFatal, wantWinner: vfs.ErrStalled, forbidSubstr: "conflict"},
+		{name: "retry_vs_write_failed_sentinel", a: retryErr, b: writeFailedSentinel, allowJobFail: true, wantSev: sevFatal, wantWinner: diskerr.ErrWriteFailed, forbidSubstr: "conflict"},
+		{name: "retry_vs_defect", a: retryErr, b: defectErr, allowJobFail: true, wantSev: sevDefect, wantWinner: defectErr, forbidSubstr: "conflict", wantDetailSubstr: "invariant broken"},
+		{name: "retry_vs_untyped", a: retryErr, b: untypedErr, allowJobFail: true, wantSev: sevDefect, wantWinner: untypedErr, forbidSubstr: "conflict"},
+		{name: "leader_vs_job_allow", a: leaderErr, b: jobErr, allowJobFail: true, wantSev: sevJob, wantWinner: jobErr, forbidSubstr: "lost"},
+		{name: "diskfull_vs_job_disallow", a: diskFullErr, b: jobErr, allowJobFail: false, wantSev: sevDiskFull, wantWinner: diskFullErr, forbidSubstr: "check failed"},
 	}
 	for _, tc := range cases {
 		for _, order := range []struct {
@@ -164,21 +170,27 @@ func TestClassifyMixedJoinPairsAndDefinedReasonCause(t *testing.T) {
 					t.Fatalf("sev = %d, want %d", cl.sev, tc.wantSev)
 				}
 				if !errors.Is(cl.err, tc.wantWinner) {
-					t.Fatalf("winningErr = %v, want %v", cl.err, tc.wantWinner)
+					t.Fatalf("winningErr = %T (%v), want %v", cl.err, cl.err, tc.wantWinner)
 				}
-				if tc.name == "retry_vs_defect" {
-					if detail := halt.Detail(cl.err); !strings.Contains(detail, "invariant broken") || strings.Contains(detail, "conflict") {
-						t.Fatalf("halt.Detail(winningErr) = %q, want defect detail without retry", detail)
-					}
+				other := tc.a
+				if errors.Is(tc.wantWinner, tc.a) {
+					other = tc.b
+				}
+				if errors.Is(cl.err, other) {
+					t.Fatalf("winningErr = %T (%v) still contains losing branch %v", cl.err, cl.err, other)
+				}
+				detail := halt.Detail(cl.err)
+				if tc.forbidSubstr != "" && strings.Contains(detail, tc.forbidSubstr) {
+					t.Fatalf("halt.Detail(winningErr) = %q contains losing branch text %q", detail, tc.forbidSubstr)
+				}
+				if tc.wantDetailSubstr != "" && !strings.Contains(detail, tc.wantDetailSubstr) {
+					t.Fatalf("halt.Detail(winningErr) = %q missing winning detail %q", detail, tc.wantDetailSubstr)
 				}
 			})
 		}
 	}
 
-	// A *dberr.Error with a defined Reason() keeps its class despite an untyped internal cause.
-	wrappedRetry := fmt.Errorf("outer: %w", dberr.New(reasons.TxConflict, "conflict").With())
-	_ = wrappedRetry
-	// Verify via errors.Join inside a plain wrapper and via dberr.Internal wrapping fatal.
+	// Verify fatal inside dberr.Internal wins, and untyped inside dberr.Internal preserves dbErr.
 	if cl := classifyError(dberr.Internal(writeFailed), true); cl.sev != sevFatal {
 		t.Fatalf("dberr.Internal(writeFailed) sev = %d, want sevFatal", cl.sev)
 	}
@@ -435,7 +447,7 @@ func TestIndependentBackoffScopesAndSettlementKey(t *testing.T) {
 			jDDL, jDML := testJobID(1), testJobID(2)
 			r, cfg := f.runner(t, v)
 			w := r.byID["shard_1"]
-			r.shardRecordFixed(w, w.backoff.gen, jobBackoff{kind: listShardPendingDDL, ID: jDDL}, time.Second)
+			r.byID["shard_1"].scope.recordFixed(w.scope.gen(), jobBackoff{kind: listShardPendingDDL, ID: jDDL}, time.Second)
 			var dmlRan int
 			cfg.ListShardPendingDDL = func(context.Context, ids.ShardID) ([]queryprocessor.PendingDDLTask, error) {
 				return nil, dberr.New(reasons.ServerBusy, "ddl list down")
@@ -454,7 +466,7 @@ func TestIndependentBackoffScopesAndSettlementKey(t *testing.T) {
 			if dmlRan != 1 {
 				t.Fatalf("dmlRan = %d, want 1", dmlRan)
 			}
-			if w.backoff.due(jobBackoff{kind: listShardPendingDDL, ID: jDDL}, 0) {
+			if w.scope.due(jobBackoff{kind: listShardPendingDDL, ID: jDDL}, 0) {
 				t.Fatal("failed ListShardPendingDDL prematurely pruned DDL jobBackoff")
 			}
 			// Under IsDiskFull, DDL list is skipped and jobBackoff stays preserved.
@@ -469,7 +481,7 @@ func TestIndependentBackoffScopesAndSettlementKey(t *testing.T) {
 			if _, err := r.shardStep(t.Context(), w); err != nil {
 				t.Fatal(err)
 			}
-			if w.backoff.due(jobBackoff{kind: listShardPendingDDL, ID: jDDL}, 0) {
+			if w.scope.due(jobBackoff{kind: listShardPendingDDL, ID: jDDL}, 0) {
 				t.Fatal("IsDiskFull DDL skip prematurely pruned DDL jobBackoff")
 			}
 		})
@@ -504,7 +516,7 @@ func TestIndependentBackoffScopesAndSettlementKey(t *testing.T) {
 			if next != background.Until(retryInterval) {
 				t.Fatalf("next = %+v, want Until(%v)", next, retryInterval)
 			}
-			if r.metaDue(jobBackoff{kind: listMetaDDL, ID: jid}, 0) {
+			if r.metaScope.due(jobBackoff{kind: listMetaDDL, ID: jid}, 0) {
 				t.Fatal("successful UpdateJobProgress cleared jobBackoff despite failed ReadShardProgress")
 			}
 		})
@@ -556,8 +568,11 @@ func TestIndependentBackoffScopesAndSettlementKey(t *testing.T) {
 			if !slices.Equal(syncAttempts, []logentry.LSN{10, finVer, finVer}) {
 				t.Fatalf("syncAttempts = %v, want [10 %d %d]", syncAttempts, finVer, finVer)
 			}
-			if r.metaBackoff.pendingCatSyncVer != 0 {
-				t.Fatalf("pendingCatSyncVer = %d, want 0 after sync succeeded", r.metaBackoff.pendingCatSyncVer)
+			r.metaScope.mu.Lock()
+			pending := r.metaScope.backoff.pendingCatSyncVer
+			r.metaScope.mu.Unlock()
+			if pending != 0 {
+				t.Fatalf("pendingCatSyncVer = %d, want 0 after sync succeeded", pending)
 			}
 		})
 	})
@@ -570,7 +585,7 @@ func TestResetTermBackoffGenFenceAndPreservesPendingCatSyncVer(t *testing.T) {
 			f := newFakeHarness()
 			r, cfg := f.runner(t, v)
 			// Pre-populate shard_2 backoff to verify Data-only reset leaves it untouched.
-			r.shardRecordFixed(r.byID["shard_2"], r.byID["shard_2"].backoff.gen, sweepBackoff{}, time.Second)
+			r.byID["shard_2"].scope.recordFixed(r.byID["shard_2"].scope.gen(), sweepBackoff{}, time.Second)
 
 			entered := make(chan struct{})
 			release := make(chan struct{})
@@ -596,15 +611,15 @@ func TestResetTermBackoffGenFenceAndPreservesPendingCatSyncVer(t *testing.T) {
 			if got := <-resCh; got != background.Now() {
 				t.Fatalf("stale Meta step returned %+v, want Now()", got)
 			}
-			if !r.metaDue(listBackoff{kind: listMetaDDL}, 0) {
+			if !r.metaScope.due(listBackoff{kind: listMetaDDL}, 0) {
 				t.Fatal("stale Meta error installed backoff after ResetTerm(MetaID)")
 			}
-			if !r.byID["shard_2"].backoff.due(sweepBackoff{}, 0) {
+			if !r.byID["shard_2"].scope.due(sweepBackoff{}, 0) {
 				t.Fatal("ResetTerm(MetaID) did not clear shard_2 backoff")
 			}
 
 			// Data-only reset drops stale shard_1 error without clearing shard_2.
-			r.shardRecordFixed(r.byID["shard_2"], r.byID["shard_2"].backoff.gen, sweepBackoff{}, time.Second)
+			r.byID["shard_2"].scope.recordFixed(r.byID["shard_2"].scope.gen(), sweepBackoff{}, time.Second)
 			sEntered := make(chan struct{})
 			sRelease := make(chan struct{})
 			cfg.ListShardPendingDDL = func(context.Context, ids.ShardID) ([]queryprocessor.PendingDDLTask, error) {
@@ -627,10 +642,10 @@ func TestResetTermBackoffGenFenceAndPreservesPendingCatSyncVer(t *testing.T) {
 			if got := <-sResCh; got != background.Now() {
 				t.Fatalf("stale shard_1 step returned %+v, want Now()", got)
 			}
-			if !r.byID["shard_1"].backoff.due(listBackoff{kind: listShardPendingDDL}, 0) {
+			if !r.byID["shard_1"].scope.due(listBackoff{kind: listShardPendingDDL}, 0) {
 				t.Fatal("stale shard_1 error installed backoff after ResetTerm(shard_1)")
 			}
-			if r.byID["shard_2"].backoff.due(sweepBackoff{}, 0) {
+			if r.byID["shard_2"].scope.due(sweepBackoff{}, 0) {
 				t.Fatal("ResetTerm(shard_1) cleared shard_2 backoff")
 			}
 		})
@@ -649,10 +664,8 @@ func TestResetTermBackoffGenFenceAndPreservesPendingCatSyncVer(t *testing.T) {
 			}
 			bind(r, cfg)
 
-			r.metaMu.Lock()
-			r.metaBackoff.raiseCatSync(syncVer)
-			r.metaMu.Unlock()
-			r.metaRecordExp(t.Context(), &cfg, r.metaGen(), catSyncBackoff{}, "SyncAllTo", opt.None[ids.JobID](), dberr.New(reasons.ServerBusy, "down"))
+			r.metaScope.raiseCatSyncIfGen(r.metaScope.gen(), syncVer)
+			r.metaScope.recordExp(t.Context(), &cfg, r.metaScope.gen(), catSyncBackoff{}, "SyncAllTo", opt.None[ids.JobID](), dberr.New(reasons.ServerBusy, "down"), false)
 			r.ResetTerm(shardmap.MetaID)
 			if _, err := r.metaStep(t.Context()); err != nil {
 				t.Fatal(err)
@@ -663,16 +676,103 @@ func TestResetTermBackoffGenFenceAndPreservesPendingCatSyncVer(t *testing.T) {
 
 			synced = nil
 			w := r.byID["shard_1"]
-			w.mu.Lock()
-			w.backoff.raiseCatSync(syncVer)
-			w.mu.Unlock()
-			r.shardRecordExp(t.Context(), &cfg, w, w.backoff.gen, catSyncBackoff{}, "SyncAllTo", opt.None[ids.JobID](), dberr.New(reasons.ServerBusy, "down"), false)
+			w.scope.raiseCatSyncIfGen(w.scope.gen(), syncVer)
+			w.scope.recordExp(t.Context(), &cfg, w.scope.gen(), catSyncBackoff{}, "SyncAllTo", opt.None[ids.JobID](), dberr.New(reasons.ServerBusy, "down"), false)
 			r.ResetTerm("shard_1")
 			if _, err := r.shardStep(t.Context(), w); err != nil {
 				t.Fatal(err)
 			}
 			if !slices.Equal(synced, []logentry.LSN{syncVer}) {
 				t.Fatalf("shard_1 synced after ResetTerm = %v, want [%d]", synced, syncVer)
+			}
+		})
+	})
+
+	t.Run("remote_recovery_without_wake_completes_on_backoff_timer", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			v := clock.NewVirtual(clock.Real{})
+			f := newFakeHarness()
+			r, cfg := f.runner(t, v)
+			const sh = ids.ShardID("shard_1")
+			jid := testJobID(0x88)
+			var calls int
+			var done bool
+			healthy := false
+			cfg.ListShardActiveDMLJobs = func(_ context.Context, sid ids.ShardID) ([]queryprocessor.ActiveDMLTask, error) {
+				if sid != sh || done {
+					return nil, nil
+				}
+				return []queryprocessor.ActiveDMLTask{{TableID: 10, JobID: jid, Tenant: opt.None[keyspace.Tenant](), StopSeq: 0}}, nil
+			}
+			cfg.ExecuteDMLChunk = func(_ context.Context, _ ids.ShardID, _ queryprocessor.ActiveDMLTask, _ int) (queryprocessor.DMLChunkOutcome, error) {
+				calls++
+				if !healthy {
+					return nil, dberr.New(reasons.LeaderUnavailable, "meta unavailable")
+				}
+				done = true
+				return queryprocessor.DMLChunkAdvanced{Done: true}, nil
+			}
+			r.Start(cfg)
+			backgroundtest.RunFor(t, r.executor, v, 50*time.Millisecond)
+			if calls != 1 || done {
+				t.Fatalf("after 50ms: calls=%d done=%v, want (1, false)", calls, done)
+			}
+			// Recover remote dependency with NO WakeShard and NO ResetTerm.
+			healthy = true
+			backgroundtest.RunFor(t, r.executor, v, 40*time.Millisecond)
+			if done {
+				t.Fatal("completed before backoff deadline elapsed")
+			}
+			backgroundtest.RunFor(t, r.executor, v, 20*time.Millisecond)
+			if !done || calls != 2 {
+				t.Fatalf("after timer fired without wake: calls=%d done=%v, want (2, true)", calls, done)
+			}
+		})
+	})
+
+	t.Run("nonzero_MetaCatalogVersion_seeds_at_start_and_reset_outside_lock", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			v := clock.NewVirtual(clock.Real{})
+			f := newFakeHarness()
+			r, cfg := f.runner(t, v)
+			var curVer logentry.LSN = 25
+			var seedCalls int
+			var synced []logentry.LSN
+			cfg.MetaCatalogVersion = func() logentry.LSN {
+				// Calling r.metaScope.gen() deadlocks if MetaCatalogVersion is invoked while holding metaScope.mu.
+				_ = r.metaScope.gen()
+				seedCalls++
+				return curVer
+			}
+			f.syncFn = func(ver logentry.LSN) error {
+				synced = append(synced, ver)
+				return nil
+			}
+			r.Start(cfg)
+			// Post-start catalog advance without ResetTerm must NOT fire a spurious sync.
+			curVer = 29
+			r.executor.RunUntilQuiet()
+			if seedCalls != 1 || !slices.Equal(synced, []logentry.LSN{25}) {
+				t.Fatalf("after Start: seedCalls=%d synced=%v, want (1, [25])", seedCalls, synced)
+			}
+			// Second step with no jobs and no ResetTerm must NOT re-sync.
+			r.WakeMeta()
+			r.executor.RunUntilQuiet()
+			if !slices.Equal(synced, []logentry.LSN{25}) {
+				t.Fatalf("after idle wake: synced=%v, want [25]", synced)
+			}
+			// ResetTerm(MetaID) re-seeds synchronously outside locks and syncs the new version once.
+			r.ResetTerm(shardmap.MetaID)
+			r.WakeMeta()
+			r.executor.RunUntilQuiet()
+			if seedCalls != 2 || !slices.Equal(synced, []logentry.LSN{25, 29}) {
+				t.Fatalf("after ResetTerm: seedCalls=%d synced=%v, want (2, [25 29])", seedCalls, synced)
+			}
+			// Subsequent wake without ResetTerm must NOT re-sync.
+			r.WakeMeta()
+			r.executor.RunUntilQuiet()
+			if !slices.Equal(synced, []logentry.LSN{25, 29}) {
+				t.Fatalf("after second idle wake: synced=%v, want [25 29]", synced)
 			}
 		})
 	})
@@ -1070,7 +1170,7 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 
 	for _, mode := range []string{"cold", "warmed"} {
 		t.Run("single_failing_job_among_healthy_3_kinds/"+mode, func(t *testing.T) {
-			var listVisits [2]uint64
+			var firstScanVisits [2]uint64
 			idx := 0
 			workmeter.Check(t, "failing_job_calls_"+mode, sizes, workmeter.Flat{Slack: 1}, func(n int) uint64 {
 				var failCount uint64
@@ -1082,7 +1182,8 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 					badID := testJobID(0xff)
 					var mu sync.Mutex
 					var failTS []time.Duration
-					var visits uint64
+					var scanVisits uint64
+					var scanPhase bool
 					var activeDDL []queryprocessor.PendingDDLTask
 					var activeDML []queryprocessor.ActiveDMLTask
 					var activeCross []queryprocessor.CrossTenantDMLTask
@@ -1113,7 +1214,9 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 							return nil, nil
 						}
 						mu.Lock()
-						visits += uint64(len(activeDML))
+						if scanPhase {
+							scanVisits += uint64(len(activeDML))
+						}
 						out := slices.Clone(activeDML)
 						mu.Unlock()
 						return out, nil
@@ -1123,7 +1226,9 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 							return nil, nil
 						}
 						mu.Lock()
-						visits += uint64(len(activeCross))
+						if scanPhase {
+							scanVisits += uint64(len(activeCross))
+						}
 						out := slices.Clone(activeCross)
 						mu.Unlock()
 						return out, nil
@@ -1133,17 +1238,26 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 							return nil, nil
 						}
 						mu.Lock()
-						visits += uint64(len(activeDDL))
+						if scanPhase {
+							scanVisits += uint64(len(activeDDL))
+						}
 						out := slices.Clone(activeDDL)
 						mu.Unlock()
 						return out, nil
 					}
+					badHealthy := false
 					cfg.ExecuteDDLChunk = func(_ context.Context, _ ids.ShardID, task queryprocessor.PendingDDLTask, _ jobfmt.JobOwner, _ int, _ bool) (queryprocessor.ChunkOutcome, error) {
 						if task.JobID == badID {
 							mu.Lock()
-							failTS = append(failTS, r.executor.Elapsed())
+							if !badHealthy {
+								failTS = append(failTS, r.executor.Elapsed())
+								mu.Unlock()
+								return nil, dberr.New(reasons.ServerBusy, "busy")
+							}
+							healthyDone[task.JobID] = true
+							activeDDL = slices.DeleteFunc(activeDDL, func(t queryprocessor.PendingDDLTask) bool { return t.JobID == task.JobID })
 							mu.Unlock()
-							return nil, dberr.New(reasons.ServerBusy, "busy")
+							return queryprocessor.ChunkAdvanced{Done: true}, nil
 						}
 						mu.Lock()
 						healthyDone[task.JobID] = true
@@ -1175,8 +1289,20 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 						populateHealthy()
 						f.mu.Unlock()
 						mu.Unlock()
-						r.WakeShard(sh, false)
 					}
+					// Measure one unfiltered full-list scan while all n+1 jobs are present.
+					w := r.byID[sh]
+					mu.Lock()
+					scanPhase = true
+					mu.Unlock()
+					if _, err := r.shardStep(t.Context(), w); err != nil {
+						t.Fatal(err)
+					}
+					mu.Lock()
+					scanPhase = false
+					firstScanVisits[idx] = scanVisits
+					mu.Unlock()
+
 					for range 10 {
 						r.WakeShard(sh, false)
 						backgroundtest.RunFor(t, r.executor, v, 50*time.Millisecond)
@@ -1185,7 +1311,7 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 					if gotDone := len(healthyDone); gotDone != n {
 						t.Errorf("completed healthy jobs = %d, want %d", gotDone, n)
 					}
-					// Verify zero early retries on exponential schedule before ResetTerm.
+					// Verify zero early retries on exponential schedule.
 					delay := retryInterval
 					for i := 1; i < len(failTS); i++ {
 						if gap := failTS[i] - failTS[i-1]; gap < delay {
@@ -1195,8 +1321,8 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 					}
 					mu.Unlock()
 
-					// Churn all jobs away (including badID) and confirm ResetTerm + prune drop cardinality to 0.
-					r.ResetTerm(sh)
+					// Churn all jobs away (including badID) and confirm pruneJobs ALONE
+					// (without ResetTerm) drops jobBackoff cardinality to 0.
 					mu.Lock()
 					activeDDL = nil
 					activeDML = nil
@@ -1205,16 +1331,41 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 					r.WakeShard(sh, false)
 					r.executor.RunUntilQuiet()
 
-					w := r.byID[sh]
-					w.mu.Lock()
-					leftover := w.backoff.jobEntries()
-					w.mu.Unlock()
+					w.scope.mu.Lock()
+					leftover := w.scope.backoff.jobEntries()
+					w.scope.mu.Unlock()
 					if leftover != 0 {
-						t.Errorf("leftover jobBackoff entries after churn = %d, want 0", leftover)
+						t.Errorf("leftover jobBackoff entries after prune (no ResetTerm) = %d, want 0", leftover)
 					}
+
+					// Separately verify ResetTerm clears live backoff so all 3 job kinds finish upon recovery.
+					recDDL, recDML, recCross := testJobID(0xe1), testJobID(0xe2), testJobID(0xe3)
 					mu.Lock()
+					badID = recDDL
+					badHealthy = false
+					f.mu.Lock()
+					f.jobs = append(f.jobs, makeMetaJob(recDDL, true, catalog.StageWriteOnly, false, 10))
+					f.mu.Unlock()
+					activeDDL = []queryprocessor.PendingDDLTask{pendingTask(901, recDDL)}
+					activeDML = []queryprocessor.ActiveDMLTask{{TableID: 902, JobID: recDML, Tenant: opt.None[keyspace.Tenant](), StopSeq: 0}}
+					activeCross = []queryprocessor.CrossTenantDMLTask{{TableID: 903, JobID: recCross, TenantTypeID: 0, StopSeq: 0}}
+					mu.Unlock()
+					r.WakeShard(sh, false)
+					r.executor.RunUntilQuiet()
+
+					mu.Lock()
+					badHealthy = true
+					mu.Unlock()
+					r.ResetTerm(sh)
+					r.WakeShard(sh, false)
+					r.executor.RunUntilQuiet()
+					mu.Lock()
+					for _, id := range []ids.JobID{recDDL, recDML, recCross} {
+						if !healthyDone[id] {
+							t.Errorf("post-recovery job %s did not complete after ResetTerm", id)
+						}
+					}
 					failCount = uint64(len(failTS))
-					listVisits[idx] = visits
 					mu.Unlock()
 					if failCount == 0 {
 						t.Errorf("failing job never ran")
@@ -1223,8 +1374,14 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 				idx++
 				return failCount
 			})
-			if listVisits[1] <= listVisits[0] {
-				t.Fatalf("expected proportional unfiltered list visits to grow with n: %v", listVisits)
+			workmeter.Check(t, "unfiltered_list_visits_"+mode, sizes, workmeter.Proportional{Factor: 10}, func(n int) uint64 {
+				if n == sizes.Small {
+					return firstScanVisits[0]
+				}
+				return firstScanVisits[1]
+			})
+			if firstScanVisits[1] <= firstScanVisits[0] {
+				t.Fatalf("expected proportional unfiltered list visits to grow with n: %v", firstScanVisits)
 			}
 		})
 	}
@@ -1271,4 +1428,364 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 			return syncCount
 		})
 	})
+}
+
+func TestChunkFenceChangedAndChunkFailedGrowBackoff(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		outcome queryprocessor.ChunkOutcome
+		failErr error
+		paused  bool
+	}{
+		{name: "ChunkFenceChanged", outcome: queryprocessor.ChunkFenceChanged{}},
+		{name: "ChunkFailed_FailDDLJob_Err", outcome: queryprocessor.ChunkFailed{Reason: reasons.InvalidValue, Message: "bad"}, failErr: dberr.New(reasons.ServerBusy, "busy")},
+		{name: "ChunkFailed_FailDDLJob_Paused", outcome: queryprocessor.ChunkFailed{Reason: reasons.InvalidValue, Message: "bad"}, paused: true},
+		{name: "ChunkFailed_Success_StaleList", outcome: queryprocessor.ChunkFailed{Reason: reasons.InvalidValue, Message: "bad"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				v := clock.NewVirtual(clock.Real{})
+				f := newFakeHarness()
+				jid := testJobID(0x22)
+				f.jobs = []queryprocessor.MetaDDLJob{makeMetaJob(jid, false, catalog.StageWriteOnly, false, 10)}
+				f.tasks[shardmap.GlobalID] = []queryprocessor.PendingDDLTask{pendingTask(2, jid)}
+				f.chunkFn = func(ids.ShardID, queryprocessor.PendingDDLTask, int, bool) queryprocessor.ChunkOutcome {
+					return tc.outcome
+				}
+				r, cfg := f.runner(t, v)
+				var delays []time.Duration
+				cfg.ReportRetryError = func(_ context.Context, _ ids.ShardID, _ dberr.ConstMsg, _ opt.Val[ids.JobID], d time.Duration, _ error) {
+					delays = append(delays, d)
+				}
+				cfg.FailDDLJob = func(context.Context, ids.JobID, ids.ObjectID, reasons.Error, string) (queryprocessor.StageTransitionResult, error) {
+					if tc.failErr != nil {
+						return queryprocessor.StageTransitionResult{}, tc.failErr
+					}
+					return queryprocessor.StageTransitionResult{Paused: tc.paused}, nil
+				}
+				bind(r, cfg)
+				w := r.byID[shardmap.GlobalID]
+				w.mu.Lock()
+				w.chunkSizes[jid] = 32
+				w.singleConflicts[jid] = 2
+				w.mu.Unlock()
+
+				wantDelays := []time.Duration{retryInterval, 2 * retryInterval, 4 * retryInterval}
+				var elapsed time.Duration
+				for i, want := range wantDelays {
+					next, err := r.shardStep(t.Context(), w)
+					if err != nil {
+						t.Fatalf("attempt %d err: %v", i+1, err)
+					}
+					wantNext := background.Until(elapsed + want)
+					if next != wantNext {
+						t.Fatalf("attempt %d next = %+v, want %+v", i+1, next, wantNext)
+					}
+					w.mu.Lock()
+					_, hasSize := w.chunkSizes[jid]
+					_, hasConf := w.singleConflicts[jid]
+					w.mu.Unlock()
+					if hasSize || hasConf {
+						t.Fatalf("attempt %d sizing state not cleared: hasSize=%v hasConf=%v", i+1, hasSize, hasConf)
+					}
+					if _, err := v.Advance(want); err != nil {
+						t.Fatal(err)
+					}
+					elapsed += want
+				}
+				if !slices.Equal(delays, wantDelays) {
+					t.Fatalf("reported delays = %v, want %v", delays, wantDelays)
+				}
+			})
+		})
+	}
+}
+
+func TestDiskFullSchedulesWaitNeverIdle(t *testing.T) {
+	diskFull := dberr.New(reasons.DiskFull, "disk full")
+	mixedCheckDiskFull := errors.Join(dberr.New(reasons.CheckViolation, "check"), diskFull)
+
+	metaCases := []struct {
+		name  string
+		setup func(f *fakeHarness, cfg *Config)
+	}{
+		{
+			name: "meta_IsBackgroundPaused_mixed_join",
+			setup: func(_ *fakeHarness, cfg *Config) {
+				cfg.IsBackgroundPaused = func(context.Context) (bool, error) {
+					return false, mixedCheckDiskFull
+				}
+			},
+		},
+		{
+			name: "meta_ListActiveMetaDDLJobs",
+			setup: func(_ *fakeHarness, cfg *Config) {
+				cfg.ListActiveMetaDDLJobs = func(context.Context) ([]queryprocessor.MetaDDLJob, error) {
+					return nil, diskFull
+				}
+			},
+		},
+		{
+			name: "meta_SyncAllTo",
+			setup: func(f *fakeHarness, _ *Config) {
+				f.jobs = []queryprocessor.MetaDDLJob{makeMetaJob(testJobID(1), false, catalog.StageDeleteOnly, false, 10)}
+				f.syncFn = func(logentry.LSN) error { return mixedCheckDiskFull }
+			},
+		},
+		{
+			name: "meta_FailDDLJob_no_header",
+			setup: func(f *fakeHarness, cfg *Config) {
+				j := makeMetaJob(testJobID(1), false, catalog.StageDeleteOnly, false, 10)
+				j.Header = opt.None[catalog.PendingDDLHeader]()
+				f.jobs = []queryprocessor.MetaDDLJob{j}
+				cfg.FailDDLJob = func(context.Context, ids.JobID, ids.ObjectID, reasons.Error, string) (queryprocessor.StageTransitionResult, error) {
+					return queryprocessor.StageTransitionResult{}, diskFull
+				}
+			},
+		},
+		{
+			name: "meta_PromoteDDLJob_diskfull",
+			setup: func(f *fakeHarness, cfg *Config) {
+				f.jobs = []queryprocessor.MetaDDLJob{makeMetaJob(testJobID(1), false, catalog.StageDeleteOnly, false, 10)}
+				cfg.PromoteDDLJob = func(context.Context, ids.JobID, ids.ObjectID, catalog.SchemaStage) (queryprocessor.StageTransitionResult, error) {
+					return queryprocessor.StageTransitionResult{}, diskFull
+				}
+			},
+		},
+		{
+			name: "meta_ReadShardProgress_diskfull",
+			setup: func(f *fakeHarness, cfg *Config) {
+				f.jobs = []queryprocessor.MetaDDLJob{makeMetaJob(testJobID(1), false, catalog.StageWriteOnly, false, 10)}
+				cfg.ReadShardProgress = func(context.Context, ids.ShardID, ids.TenantTypeID, ids.JobID) (jobfmt.JobProgress, bool, error) {
+					return jobfmt.JobProgress{}, false, mixedCheckDiskFull
+				}
+			},
+		},
+		{
+			name: "meta_UpdateJobProgress_diskfull",
+			setup: func(f *fakeHarness, cfg *Config) {
+				f.jobs = []queryprocessor.MetaDDLJob{makeMetaJob(testJobID(1), false, catalog.StageWriteOnly, false, 10)}
+				f.progress[shardmap.GlobalID] = map[ids.JobID]jobfmt.JobProgress{
+					testJobID(1): {JobID: testJobID(1), StopSeq: 0, ProcessedRows: 5, Cursor: jobfmt.CursorNotStarted{}},
+				}
+				cfg.UpdateJobProgress = func(context.Context, ids.JobID, uint64) error {
+					return diskFull
+				}
+			},
+		},
+		{
+			name: "meta_ListActiveMetaDMLJobs",
+			setup: func(_ *fakeHarness, cfg *Config) {
+				cfg.ListActiveMetaDMLJobs = func(context.Context) ([]queryprocessor.MetaDMLJob, error) {
+					return nil, mixedCheckDiskFull
+				}
+				cfg.FinalizeCrossTenantDMLJob = func(context.Context, ids.JobID, ids.ObjectID, uint64) (queryprocessor.StageTransitionResult, error) {
+					return queryprocessor.StageTransitionResult{}, nil
+				}
+			},
+		},
+		{
+			name: "meta_FinalizeCrossTenantDMLJob",
+			setup: func(f *fakeHarness, cfg *Config) {
+				jid := testJobID(7)
+				f.progress[shardmap.GlobalID] = map[ids.JobID]jobfmt.JobProgress{
+					jid: {JobID: jid, StopSeq: 0, ProcessedRows: 1, Cursor: jobfmt.CursorBucketDone{ThroughBucket: keyspace.BucketCount - 1}},
+				}
+				cfg.ListActiveMetaDMLJobs = func(context.Context) ([]queryprocessor.MetaDMLJob, error) {
+					dmlSpec := jobfmt.DMLJobSpec{
+						Statement:         jobfmt.DMLUpdate{},
+						TargetNamespaceID: opt.Some(catalog.PublicID),
+						TargetTableID:     10,
+						Scope:             jobfmt.DMLCrossTenant{},
+						FrozenNow:         0,
+					}
+					return []queryprocessor.MetaDMLJob{{
+						Record: jobfmt.JobRecord{
+							ID:            jid,
+							Statement:     "START JOB CROSS TENANT UPDATE t SET v = 1",
+							Status:        jobfmt.StatusRunning{},
+							ProcessedRows: 0,
+							StartedAt:     0,
+							StopSeq:       0,
+							Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
+							Spec:          dmlSpec,
+						},
+						Spec: dmlSpec,
+					}}, nil
+				}
+				cfg.FinalizeCrossTenantDMLJob = func(context.Context, ids.JobID, ids.ObjectID, uint64) (queryprocessor.StageTransitionResult, error) {
+					return queryprocessor.StageTransitionResult{}, diskFull
+				}
+			},
+		},
+	}
+	for _, tc := range metaCases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				v := clock.NewVirtual(clock.Real{})
+				f := newFakeHarness()
+				f.dataShards = []ids.ShardID{shardmap.GlobalID}
+				r, cfg := f.runner(t, v)
+				tc.setup(f, &cfg)
+				bind(r, cfg)
+				next, err := r.metaStep(t.Context())
+				if err != nil {
+					t.Fatalf("unexpected err: %v", err)
+				}
+				if next != background.After(diskFullWaitInterval) && next != background.Until(diskFullWaitInterval) {
+					t.Fatalf("metaStep next = %+v, want wait of %v (never Idle)", next, diskFullWaitInterval)
+				}
+			})
+		})
+	}
+
+	t.Run("meta_PromoteDDLJob_mixed_check_and_diskfull_fails_job", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			v := clock.NewVirtual(clock.Real{})
+			f := newFakeHarness()
+			f.jobs = []queryprocessor.MetaDDLJob{makeMetaJob(testJobID(1), false, catalog.StageDeleteOnly, false, 10)}
+			r, cfg := f.runner(t, v)
+			var failCalls int
+			cfg.PromoteDDLJob = func(context.Context, ids.JobID, ids.ObjectID, catalog.SchemaStage) (queryprocessor.StageTransitionResult, error) {
+				return queryprocessor.StageTransitionResult{}, mixedCheckDiskFull
+			}
+			cfg.FailDDLJob = func(context.Context, ids.JobID, ids.ObjectID, reasons.Error, string) (queryprocessor.StageTransitionResult, error) {
+				failCalls++
+				return queryprocessor.StageTransitionResult{Done: true}, nil
+			}
+			bind(r, cfg)
+			if _, err := r.metaStep(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if failCalls != 1 {
+				t.Fatalf("failCalls = %d, want 1 (sevJob outranks sevDiskFull in PromoteDDLJob)", failCalls)
+			}
+		})
+	})
+
+	shardCases := []struct {
+		name  string
+		setup func(f *fakeHarness, w *shardWorker, cfg *Config)
+	}{
+		{
+			name: "shard_IsBackgroundPaused",
+			setup: func(_ *fakeHarness, _ *shardWorker, cfg *Config) {
+				cfg.IsShardBackgroundPaused = func(context.Context, ids.ShardID) (bool, error) {
+					return false, mixedCheckDiskFull
+				}
+			},
+		},
+		{
+			name: "shard_SweepOrphanProgress",
+			setup: func(f *fakeHarness, w *shardWorker, _ *Config) {
+				w.sweepNeeded.Store(true)
+				f.sweepFn = func(ids.ShardID) (opt.Val[int], error) {
+					return opt.None[int](), diskFull
+				}
+			},
+		},
+		{
+			name: "shard_SyncAllTo",
+			setup: func(f *fakeHarness, w *shardWorker, _ *Config) {
+				w.scope.raiseCatSyncIfGen(w.scope.gen(), 15)
+				f.syncFn = func(logentry.LSN) error { return mixedCheckDiskFull }
+			},
+		},
+		{
+			name: "shard_ListShardPendingDDL",
+			setup: func(_ *fakeHarness, _ *shardWorker, cfg *Config) {
+				cfg.ListShardPendingDDL = func(context.Context, ids.ShardID) ([]queryprocessor.PendingDDLTask, error) {
+					return nil, diskFull
+				}
+			},
+		},
+		{
+			name: "shard_ListShardActiveDMLJobs",
+			setup: func(_ *fakeHarness, _ *shardWorker, cfg *Config) {
+				cfg.ListShardActiveDMLJobs = func(context.Context, ids.ShardID) ([]queryprocessor.ActiveDMLTask, error) {
+					return nil, diskFull
+				}
+				cfg.ExecuteDMLChunk = func(context.Context, ids.ShardID, queryprocessor.ActiveDMLTask, int) (queryprocessor.DMLChunkOutcome, error) {
+					return queryprocessor.DMLChunkAdvanced{Done: true}, nil
+				}
+			},
+		},
+		{
+			name: "shard_ListActiveMetaDDLJobs",
+			setup: func(f *fakeHarness, _ *shardWorker, cfg *Config) {
+				f.tasks[shardmap.GlobalID] = []queryprocessor.PendingDDLTask{pendingTask(2, testJobID(1))}
+				cfg.ListActiveMetaDDLJobs = func(context.Context) ([]queryprocessor.MetaDDLJob, error) {
+					return nil, diskFull
+				}
+			},
+		},
+		{
+			name: "shard_ExecuteDDLChunk_error",
+			setup: func(f *fakeHarness, _ *shardWorker, _ *Config) {
+				jid := testJobID(1)
+				f.jobs = []queryprocessor.MetaDDLJob{makeMetaJob(jid, false, catalog.StageWriteOnly, false, 10)}
+				f.tasks[shardmap.GlobalID] = []queryprocessor.PendingDDLTask{pendingTask(2, jid)}
+				f.chunkErr = map[ids.JobID]error{jid: mixedCheckDiskFull}
+			},
+		},
+		{
+			name: "shard_FailDDLJob_after_ChunkFailed",
+			setup: func(f *fakeHarness, _ *shardWorker, cfg *Config) {
+				jid := testJobID(1)
+				f.jobs = []queryprocessor.MetaDDLJob{makeMetaJob(jid, false, catalog.StageWriteOnly, false, 10)}
+				f.tasks[shardmap.GlobalID] = []queryprocessor.PendingDDLTask{pendingTask(2, jid)}
+				f.chunkFn = func(ids.ShardID, queryprocessor.PendingDDLTask, int, bool) queryprocessor.ChunkOutcome {
+					return queryprocessor.ChunkFailed{Reason: reasons.InvalidValue, Message: "bad"}
+				}
+				cfg.FailDDLJob = func(context.Context, ids.JobID, ids.ObjectID, reasons.Error, string) (queryprocessor.StageTransitionResult, error) {
+					return queryprocessor.StageTransitionResult{}, diskFull
+				}
+			},
+		},
+		{
+			name: "shard_ExecuteDMLChunk_error",
+			setup: func(_ *fakeHarness, _ *shardWorker, cfg *Config) {
+				jid := testJobID(2)
+				cfg.ListShardActiveDMLJobs = func(context.Context, ids.ShardID) ([]queryprocessor.ActiveDMLTask, error) {
+					return []queryprocessor.ActiveDMLTask{{TableID: 10, JobID: jid, Tenant: opt.None[keyspace.Tenant](), StopSeq: 0}}, nil
+				}
+				cfg.ExecuteDMLChunk = func(context.Context, ids.ShardID, queryprocessor.ActiveDMLTask, int) (queryprocessor.DMLChunkOutcome, error) {
+					return nil, diskFull
+				}
+			},
+		},
+		{
+			name: "shard_ExecuteCrossTenantDMLChunk_error",
+			setup: func(_ *fakeHarness, _ *shardWorker, cfg *Config) {
+				jid := testJobID(3)
+				cfg.ListShardCrossTenantDMLJobs = func(context.Context, ids.ShardID) ([]queryprocessor.CrossTenantDMLTask, error) {
+					return []queryprocessor.CrossTenantDMLTask{{TableID: 20, JobID: jid, TenantTypeID: 0, StopSeq: 0}}, nil
+				}
+				cfg.ExecuteCrossTenantDMLChunk = func(context.Context, ids.ShardID, queryprocessor.CrossTenantDMLTask, int, queryprocessor.CrossTenantChunkHooks) (queryprocessor.DMLChunkOutcome, error) {
+					return nil, diskFull
+				}
+			},
+		},
+	}
+	for _, tc := range shardCases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				v := clock.NewVirtual(clock.Real{})
+				f := newFakeHarness()
+				r, cfg := f.runner(t, v)
+				w := r.byID[shardmap.GlobalID]
+				bind(r, cfg)
+				tc.setup(f, w, &cfg)
+				// Store updated cfg without clearing sweepNeeded set by tc.setup.
+				r.cfg.Store(&cfg)
+				next, err := r.shardStep(t.Context(), w)
+				if err != nil {
+					t.Fatalf("unexpected err: %v", err)
+				}
+				if next != background.After(diskFullWaitInterval) && next != background.Until(diskFullWaitInterval) {
+					t.Fatalf("shardStep next = %+v, want wait of %v (never Idle)", next, diskFullWaitInterval)
+				}
+			})
+		})
+	}
 }

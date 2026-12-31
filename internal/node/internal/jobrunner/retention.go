@@ -28,10 +28,8 @@ const (
 	// deleted in a single retention transaction.
 	DefaultRetentionMaxDelete = 1024
 
-	retentionMinWait        = time.Second
-	retentionMaxWait        = time.Hour
-	retentionErrBackoffBase = retryInterval
-	retentionErrBackoffMax  = time.Minute
+	retentionMinWait = time.Second
+	retentionMaxWait = time.Hour
 )
 
 type retentionPolicy struct {
@@ -198,11 +196,7 @@ func (rw *retentionWorker) recordError() time.Duration {
 	rw.mu.Lock()
 	defer rw.mu.Unlock()
 	rw.errStreak++
-	delay := retentionErrBackoffBase
-	for i := 1; i < rw.errStreak && delay < retentionErrBackoffMax; i++ {
-		delay *= 2
-	}
-	return min(delay, retentionErrBackoffMax)
+	return backoffDelay(rw.errStreak)
 }
 
 func (rw *retentionWorker) resetErrors() {

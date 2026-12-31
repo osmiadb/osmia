@@ -233,9 +233,9 @@ func (c *JobCoordinator) ExecuteDDLChunk(ctx context.Context, shardID ids.ShardI
 	}
 
 	catReader := s.Catalog().Reader(s.Get)
-	desc, found, err := catReader.Descriptor(task.TableID)
+	desc, found, err := readJobDescriptor(shardID, catReader, task.TableID)
 	if err != nil {
-		return nil, errors.Join(wrapCatalogErr(shardID, err), s.Close())
+		return nil, errors.Join(err, s.Close())
 	}
 	tbl, isTable := desc.(*catalog.Table)
 	if !found || !isTable {
@@ -252,7 +252,7 @@ func (c *JobCoordinator) ExecuteDDLChunk(ctx context.Context, shardID ids.ShardI
 	if !hasName {
 		tableNameStr = "table"
 	}
-	backfill, err := prepareBackfillTarget(catReader, s.Scan, tbl, tableNameStr, tableName, task.Target)
+	backfill, err := prepareBackfillTarget(shardID, catReader, s.Scan, tbl, tableNameStr, tableName, task.Target)
 	if err != nil {
 		return nil, errors.Join(err, s.Close())
 	}
@@ -387,7 +387,7 @@ func (c *JobCoordinator) ExecuteDDLChunk(ctx context.Context, shardID ids.ShardI
 		if ignoreStopFence {
 			return ChunkConflict{LastLSN: ans.Catalog}, nil
 		}
-		target, ferr := checkChunkFenceAt(ctx, p, task, ans.Catalog)
+		target, ferr := checkChunkFenceAt(ctx, p, shardID, task, ans.Catalog)
 		if errors.Is(ferr, rowwrite.ErrChunkFenceChanged) {
 			return ChunkFenceChanged{}, nil
 		}
@@ -687,7 +687,7 @@ func (c *JobCoordinator) executeTenantDDLChunk(
 		if ignoreStopFence {
 			return ChunkConflict{LastLSN: ans.Catalog}, nil
 		}
-		target, ferr := checkChunkFenceAt(ctx, p, task, ans.Catalog)
+		target, ferr := checkChunkFenceAt(ctx, p, shardID, task, ans.Catalog)
 		if errors.Is(ferr, rowwrite.ErrChunkFenceChanged) {
 			return ChunkFenceChanged{}, nil
 		}
@@ -821,7 +821,7 @@ func classifyChunkError(err error, maxRows int) (ChunkOutcome, error) {
 	return nil, err
 }
 
-func checkChunkFenceAt(ctx context.Context, p *Processor, task PendingDDLTask, lsn logentry.LSN) (logentry.LSN, error) {
+func checkChunkFenceAt(ctx context.Context, p *Processor, shardID ids.ShardID, task PendingDDLTask, lsn logentry.LSN) (logentry.LSN, error) {
 	committed, err := p.readLSN(ctx)
 	if err != nil {
 		return 0, err
@@ -836,7 +836,7 @@ func checkChunkFenceAt(ctx context.Context, p *Processor, task PendingDDLTask, l
 	}
 	v := p.catalogs.Take(view.CatalogVersion())
 	cat := v.Reader(view.Get)
-	desc, found, err := cat.Descriptor(task.TableID)
+	desc, found, err := readJobDescriptor(shardID, cat, task.TableID)
 	if err == nil {
 		if !found {
 			err = rowwrite.ErrChunkFenceChanged

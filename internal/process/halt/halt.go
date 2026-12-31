@@ -303,6 +303,20 @@ func Fatal(err error) bool {
 	return corrupted(err) || errors.Is(err, diskerr.ErrWriteFailed)
 }
 
+// DirectFatal reports whether err is itself a concrete fatal error or
+// sentinel rather than a wrapper or join container matching a fatal child.
+func DirectFatal(err error) bool {
+	switch err.(type) {
+	case *diskerr.Error, *vfs.StallError, *logentry.UnknownMutationError:
+		return true
+	}
+	switch err {
+	case diskerr.ErrWriteFailed, diskerr.ErrDataCorrupted, logentry.ErrUnknownMutation, vfs.ErrStalled:
+		return true
+	}
+	return false
+}
+
 // corrupted reports whether err is committed data that could not be read
 // correctly: a checksum that does not match, a read with an I/O error, or an
 // mutation of a kind that this build does not know.

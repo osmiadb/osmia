@@ -155,7 +155,7 @@ func TestCrossTenantDMLFinalizeFoldsBeforeWakingSweep(t *testing.T) {
 		}
 		var catSyncBlocked bool
 		var stepSyncedVer logentry.LSN
-		_, _, _, stopErr, done := r.metaDMLStep(t.Context(), &cfg, r.metaGen(), &catSyncBlocked, &stepSyncedVer, 0)
+		_, _, _, stopErr, done := r.metaDMLStep(t.Context(), &cfg, r.metaScope.gen(), &catSyncBlocked, &stepSyncedVer, 0)
 		if done || stopErr != nil {
 			t.Fatalf("metaDMLStep = (done=%t, err=%v), want (false, nil)", done, stopErr)
 		}
@@ -332,7 +332,7 @@ func TestMetaDMLStepUpdatesRunningProgressUnlessDiskFull(t *testing.T) {
 		f.mu.Unlock()
 		var catSyncBlocked bool
 		var stepSyncedVer logentry.LSN
-		active, _, _, _, _ := r.metaDMLStep(t.Context(), &cfg, r.metaGen(), &catSyncBlocked, &stepSyncedVer, 0)
+		active, _, _, _, _ := r.metaDMLStep(t.Context(), &cfg, r.metaScope.gen(), &catSyncBlocked, &stepSyncedVer, 0)
 		if !active || len(updates) != 0 {
 			t.Fatalf("under DISK_FULL: active=%t updates=%v, want true []", active, updates)
 		}
@@ -341,7 +341,7 @@ func TestMetaDMLStepUpdatesRunningProgressUnlessDiskFull(t *testing.T) {
 		f.mu.Lock()
 		f.diskFull = false
 		f.mu.Unlock()
-		active, _, _, _, _ = r.metaDMLStep(t.Context(), &cfg, r.metaGen(), &catSyncBlocked, &stepSyncedVer, 0)
+		active, _, _, _, _ = r.metaDMLStep(t.Context(), &cfg, r.metaScope.gen(), &catSyncBlocked, &stepSyncedVer, 0)
 		if !active || !slices.Equal(updates, []uint64{11}) {
 			t.Fatalf("normal disk: active=%t updates=%v, want true [11]", active, updates)
 		}

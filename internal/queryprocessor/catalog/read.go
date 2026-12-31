@@ -6,7 +6,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // Reader gives the names and the definitions of the objects of the catalog.
@@ -39,13 +38,11 @@ func (g Get) Name(ns ObjectID, name string) (target NameTarget, found bool, err 
 	target, err = DecodeNameTarget(value)
 	if err != nil {
 		return NameTarget{}, false, &CorruptObjectError{
-			NamespaceID: opt.Some(ns),
-			ObjectID:    opt.None[ObjectID](),
-			Kind:        opt.None[ObjectKind](),
-			Schema:      opt.None[types.ValidName](),
-			Name:        parseValidCatalogName(ns, name),
-			What:        "decode name target",
-			Cause:       err,
+			Failure: CorruptNameTarget{
+				NamespaceID: ns,
+				Name:        parseValidCatalogName(ns, name),
+			},
+			Cause: err,
 		}
 	}
 	return target, true, nil
@@ -62,13 +59,11 @@ func (g Get) Descriptor(id ObjectID) (d Descriptor, found bool, err error) {
 	d, err = DecodeDescriptor(id, value)
 	if err != nil {
 		return nil, false, &CorruptObjectError{
-			NamespaceID: opt.None[ObjectID](),
-			ObjectID:    opt.Some(id),
-			Kind:        opt.None[ObjectKind](),
-			Schema:      opt.None[types.ValidName](),
-			Name:        opt.None[types.ValidName](),
-			What:        "decode descriptor",
-			Cause:       err,
+			Failure: CorruptDescriptor{
+				ObjectID: id,
+				Context:  opt.None[CorruptObjectContext](),
+			},
+			Cause: err,
 		}
 	}
 	return d, true, nil

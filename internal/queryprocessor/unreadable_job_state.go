@@ -10,6 +10,8 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 )
 
 // UnreadableJobStateError reports a job, progress, control-state, shard-map, or
@@ -102,4 +104,20 @@ func wrapCatalogErr(shardID ids.ShardID, err error) error {
 		return unreadableCatalogObject(shardID, ce)
 	}
 	return err
+}
+
+func readJobDescriptor(shardID ids.ShardID, cat catalog.Reader, id ids.ObjectID) (catalog.Descriptor, bool, error) {
+	d, found, err := cat.Descriptor(id)
+	if err != nil {
+		return nil, false, wrapCatalogErr(shardID, err)
+	}
+	return d, found, nil
+}
+
+func readJobTable(shardID ids.ShardID, tx *txn.Tx, id ids.ObjectID) (*catalog.Table, bool, error) {
+	tbl, found, err := exec.OnlineDDLTable(tx, id)
+	if err != nil {
+		return nil, false, wrapCatalogErr(shardID, err)
+	}
+	return tbl, found, nil
 }

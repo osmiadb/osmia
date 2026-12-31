@@ -16,8 +16,10 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -311,9 +313,328 @@ func TestRealUnknownCommitAndLeaderLossChunkOutcomes(t *testing.T) {
 	})
 }
 
+func TestCorruptDescriptorAtAllJobBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  func(t *testing.T, l *Processor, c *JobCoordinator, j MetaDDLJob, tbl ids.ObjectID) error
+	}{
+		{"PromoteDDLJob", func(t *testing.T, _ *Processor, c *JobCoordinator, j MetaDDLJob, tbl ids.ObjectID) error {
+			_, err := c.PromoteDDLJob(t.Context(), j.Record.ID, tbl, catalog.StageDeleteOnly)
+			return err
+		}},
+		{"FinalizeDDLJob", func(t *testing.T, _ *Processor, c *JobCoordinator, j MetaDDLJob, tbl ids.ObjectID) error {
+			_, err := c.FinalizeDDLJob(t.Context(), j.Record.ID, tbl, 0)
+			return err
+		}},
+		{"FailDDLJob", func(t *testing.T, _ *Processor, c *JobCoordinator, j MetaDDLJob, tbl ids.ObjectID) error {
+			_, err := c.FailDDLJob(t.Context(), j.Record.ID, tbl, reasons.CheckViolation, "x")
+			return err
+		}},
+		{"CheckDDLJobPrivilege", func(t *testing.T, _ *Processor, c *JobCoordinator, j MetaDDLJob, _ ids.ObjectID) error {
+			_, err := c.CheckDDLJobPrivilege(t.Context(), j.Record.ID, j.Record.Spec.(jobfmt.DDLJobSpec), j.Record.Owner)
+			return err
+		}},
+		{"checkChunkFenceAt", func(t *testing.T, l *Processor, _ *JobCoordinator, j MetaDDLJob, tbl ids.ObjectID) error {
+			_, err := checkChunkFenceAt(t.Context(), l, shardmap.GlobalID, PendingDDLTask{TableID: tbl, JobID: j.Record.ID}, 0)
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+			batch(t, l, step("CREATE TABLE bad (id INT64, k INT64, PRIMARY KEY (id))"))
+			if _, _, err := l.StartJob(t.Context(), StartJobRequest{SQL: "START JOB ALTER TABLE bad ADD INDEX (k)", Cap: internalcap.MintLoopbackJob()}, nil); err != nil {
+				t.Fatal(err)
+			}
+			c := NewJobCoordinator(l)
+			jobs, err := c.ListActiveMetaDDLJobs(t.Context())
+			if err != nil || len(jobs) != 1 {
+				t.Fatalf("jobs = %v, %v", jobs, err)
+			}
+			tbl := tableIDOf(t, l, "bad")
+			commitDirectKV(t, l, logentry.TablePut{Key: keyspace.DescriptorKey(tbl), Value: []byte{0xff}})
+			err = tc.run(t, l, c, jobs[0], tbl)
+			ue, ok := errors.AsType[*UnreadableJobStateError](err)
+			if !ok {
+				t.Fatalf("%s error = %T (%v), want *UnreadableJobStateError", tc.name, err, err)
+			}
+			if !strings.Contains(ue.Error(), formatUint64(uint64(tbl))) {
+				t.Fatalf("%s error = %q, want table ID %d", tc.name, ue.Error(), uint64(tbl))
+			}
+		})
+	}
+
+	t.Run("prepareLinkValidation_corrupt_target_descriptor", func(t *testing.T) {
+		l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+		batch(t, l,
+			step("CREATE TABLE parent (id INT64, PRIMARY KEY (id))"),
+			step("CREATE TABLE child (id INT64, pid INT64, PRIMARY KEY (id))"),
+		)
+		parentID := tableIDOf(t, l, "parent")
+		childTbl := mustTable(t, l, "child")
+		childTbl.Links = append(childTbl.Links, catalog.Link{
+			ID:           1,
+			TargetTable:  parentID,
+			TargetSchema: catalog.PublicName,
+			Columns:      []catalog.ColumnID{childTbl.Columns[1].ID},
+		})
+		commitDirectKV(t, l, logentry.TablePut{Key: keyspace.DescriptorKey(parentID), Value: []byte{0xff}})
+		v, err := l.storage.View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = v.Close() }()
+		_, err = prepareLinkValidation(shardmap.GlobalID, catalog.Get(v.Get), childTbl, 1)
+		ue, ok := errors.AsType[*UnreadableJobStateError](err)
+		if !ok || !strings.Contains(ue.Error(), formatUint64(uint64(parentID))) {
+			t.Fatalf("prepareLinkValidation = %T (%v), want *UnreadableJobStateError naming table %d", err, err, uint64(parentID))
+		}
+	})
+
+	t.Run("checkDMLSlotPrivileges_target_and_source_descriptors", func(t *testing.T) {
+		l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+		batch(t, l,
+			step("CREATE TABLE src_t (id INT64, v INT64, PRIMARY KEY (id))"),
+			step("CREATE TABLE dst_t (id INT64, v INT64, PRIMARY KEY (id))"),
+			step("CREATE ROLE r_ins"),
+			step("GRANT INSERT, JOB ON TABLE dst_t TO r_ins"),
+		)
+		_, lpIns := mintNamedToken(t, l, "r_ins", "tok_ins_unreadable", 199)
+		srcID := tableIDOf(t, l, "src_t")
+		dstID := tableIDOf(t, l, "dst_t")
+		spec := jobfmt.DMLJobSpec{
+			TargetTableID:     dstID,
+			TargetNamespaceID: opt.Some(catalog.PublicID),
+			Scope:             jobfmt.DMLCrossTenant{},
+			FrozenNow:         0,
+			Statement:         jobfmt.DMLInsertSelect{SourceNamespaceID: opt.Some(catalog.PublicID), Source: srcID, HasConflictUpdate: false},
+		}
+		// Corrupt source descriptor first (target is valid, r_ins passes target INSERT+JOB checks).
+		commitDirectKV(t, l, logentry.TablePut{Key: keyspace.DescriptorKey(srcID), Value: []byte{0xff}})
+		s, err := l.sharedRefs.TenantSnapshot(t.Context(), tenant.Key{}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		authSnap, err := s.Catalog().Auth(s.Scan)
+		if err != nil {
+			_ = s.Close()
+			t.Fatal(err)
+		}
+		_, err = checkDMLSlotPrivileges(s, authSnap, roleIdentitiesOf(t, s, lpIns), spec, nil)
+		_ = s.Close()
+		ue, ok := errors.AsType[*UnreadableJobStateError](err)
+		if !ok || !strings.Contains(ue.Error(), formatUint64(uint64(srcID))) {
+			t.Fatalf("checkDMLSlotPrivileges(corrupt source) = %T (%v), want *UnreadableJobStateError naming %d", err, err, uint64(srcID))
+		}
+		// Corrupt target descriptor.
+		commitDirectKV(t, l, logentry.TablePut{Key: keyspace.DescriptorKey(dstID), Value: []byte{0xff}})
+		s2, err := l.sharedRefs.TenantSnapshot(t.Context(), tenant.Key{}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		authSnap2, err := s2.Catalog().Auth(s2.Scan)
+		if err != nil {
+			_ = s2.Close()
+			t.Fatal(err)
+		}
+		_, err = checkDMLSlotPrivileges(s2, authSnap2, roleIdentitiesOf(t, s2, lpIns), spec, nil)
+		_ = s2.Close()
+		ue, ok = errors.AsType[*UnreadableJobStateError](err)
+		if !ok || !strings.Contains(ue.Error(), formatUint64(uint64(dstID))) {
+			t.Fatalf("checkDMLSlotPrivileges(corrupt target) = %T (%v), want *UnreadableJobStateError naming %d", err, err, uint64(dstID))
+		}
+	})
+
+	t.Run("jobs_lease_and_cross_pause_corrupt_descriptors", func(t *testing.T) {
+		l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+		batch(t, l, step("CREATE TABLE lease_t (id INT64, v INT64, PRIMARY KEY (id))"))
+		tblID := tableIDOf(t, l, "lease_t")
+		c := NewJobCoordinator(l)
+		commitDirectKV(t, l, logentry.TablePut{Key: keyspace.DescriptorKey(tblID), Value: []byte{0xff}})
+		if _, err := c.AcquireTableJobLease(t.Context(), tblID, shardmap.GlobalID); !isUnreadable(err) || !strings.Contains(err.Error(), formatUint64(uint64(tblID))) {
+			t.Fatalf("AcquireTableJobLease = %T (%v), want *UnreadableJobStateError naming %d", err, err, uint64(tblID))
+		}
+		s, err := l.sharedRefs.TenantSnapshot(t.Context(), tenant.Key{}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx := l.newTxWithShared(s, nil, newRequest(t.Context(), tenant.Key{}))
+		cerr := CheckCrossTenantDMLSlot(tx, tblID)
+		_ = tx.Close()
+		if !isUnreadable(cerr) || !strings.Contains(cerr.Error(), formatUint64(uint64(tblID))) {
+			t.Fatalf("CheckCrossTenantDMLSlot = %T (%v), want *UnreadableJobStateError naming %d", cerr, cerr, uint64(tblID))
+		}
+	})
+}
+
+func TestUnreadableJobStateAllSixWrappers(t *testing.T) {
+	t.Run("control_state", func(t *testing.T) {
+		l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+		commitDirectKV(t, l, logentry.TablePut{Key: keyspace.ControlStateKey(), Value: []byte{0xff}})
+		_, err := NewJobCoordinator(l).IsBackgroundPaused(t.Context())
+		ue, ok := errors.AsType[*UnreadableJobStateError](err)
+		if !ok || !strings.Contains(ue.Error(), "control_state") {
+			t.Fatalf("IsBackgroundPaused = %T (%v), want *UnreadableJobStateError naming control_state", err, err)
+		}
+	})
+
+	t.Run("shard_map", func(t *testing.T) {
+		l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+		commitDirectKV(t, l, logentry.TablePut{Key: keyspace.ShardMapKey(), Value: []byte{0xff}})
+		jid := parseJobIDTest(t, "01950000-0000-7000-8000-000000000011")
+		_, _, err := NewJobCoordinator(l).ReadShardProgress(t.Context(), shardmap.GlobalID, 1, jid)
+		ue, ok := errors.AsType[*UnreadableJobStateError](err)
+		if !ok || !strings.Contains(ue.Error(), "shard_map") {
+			t.Fatalf("ReadShardProgress(corrupt shard_map) = %T (%v), want *UnreadableJobStateError naming shard_map", err, err)
+		}
+	})
+
+	t.Run("dml_payload_params_cursor_and_descriptor", func(t *testing.T) {
+		setup := func(t *testing.T) (*Processor, *JobCoordinator, ActiveDMLTask, ids.JobID, ids.ObjectID) {
+			t.Helper()
+			l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+			batch(t, l, step("CREATE TABLE w_t (id INT64, v INT64, PRIMARY KEY (id))"))
+			if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{step("INSERT INTO w_t (id, v) VALUES (1, 10)")}, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			res, _, err := l.StartJob(t.Context(), StartJobRequest{
+				SQL: "START JOB UPDATE w_t SET v = 20",
+				Cap: internalcap.MintLoopbackJob(),
+			}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			jid := parseJobIDTest(t, res.JobID)
+			coord := NewJobCoordinator(l)
+			tasks, err := coord.ListShardActiveDMLJobs(t.Context(), shardmap.GlobalID)
+			if err != nil || len(tasks) != 1 {
+				t.Fatalf("tasks = (%v, %v), want 1", tasks, err)
+			}
+			return l, coord, tasks[0], jid, tableIDOf(t, l, "w_t")
+		}
+
+		t.Run("payload", func(t *testing.T) {
+			l, coord, task, jid, _ := setup(t)
+			pk, err := keyspace.JobPayloadKey(keyspace.NoTenant(), jid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			commitDirectKV(t, l, logentry.TablePut{Key: pk, Value: []byte{0xff}})
+			_, err = coord.ExecuteDMLChunk(t.Context(), shardmap.GlobalID, task, 10)
+			if !isUnreadable(err) || !strings.Contains(err.Error(), "payload") || !strings.Contains(err.Error(), jid.String()) {
+				t.Fatalf("corrupt payload = %T (%v), want *UnreadableJobStateError naming payload and %s", err, err, jid)
+			}
+		})
+
+		t.Run("params", func(t *testing.T) {
+			l, coord, task, jid, _ := setup(t)
+			pk, err := keyspace.JobPayloadKey(keyspace.NoTenant(), jid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := jobfmt.EncodeDMLExecPayload(jobfmt.DMLExecPayload{
+				RawSQL:             "UPDATE w_t SET v = 20",
+				Params:             []jobfmt.NamedParamValue{{Name: "p", ValueBytes: []byte{0xff, 0xff}}},
+				ReferencedTableIDs: nil,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			commitDirectKV(t, l, logentry.TablePut{Key: pk, Value: raw})
+			_, err = coord.ExecuteDMLChunk(t.Context(), shardmap.GlobalID, task, 10)
+			if !isUnreadable(err) || !strings.Contains(err.Error(), "parameters") || !strings.Contains(err.Error(), jid.String()) {
+				t.Fatalf("corrupt params = %T (%v), want *UnreadableJobStateError naming parameters and %s", err, err, jid)
+			}
+		})
+
+		t.Run("row_cursor", func(t *testing.T) {
+			l, coord, task, jid, _ := setup(t)
+			ck, err := keyspace.JobRowCursorKey(keyspace.NoTenant(), jid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			commitDirectKV(t, l, logentry.TablePut{Key: ck, Value: []byte{0xff}})
+			_, err = coord.ExecuteDMLChunk(t.Context(), shardmap.GlobalID, task, 10)
+			if !isUnreadable(err) || !strings.Contains(err.Error(), "row cursor") || !strings.Contains(err.Error(), jid.String()) {
+				t.Fatalf("corrupt row cursor = %T (%v), want *UnreadableJobStateError naming row cursor and %s", err, err, jid)
+			}
+		})
+
+		t.Run("table_descriptor", func(t *testing.T) {
+			l, coord, task, _, tblID := setup(t)
+			commitDirectKV(t, l, logentry.TablePut{Key: keyspace.DescriptorKey(tblID), Value: []byte{0xff}})
+			_, err := coord.ExecuteDMLChunk(t.Context(), shardmap.GlobalID, task, 10)
+			if !isUnreadable(err) || !strings.Contains(err.Error(), formatUint64(uint64(tblID))) {
+				t.Fatalf("corrupt table descriptor = %T (%v), want *UnreadableJobStateError naming table %d", err, err, uint64(tblID))
+			}
+		})
+	})
+}
+
+func TestCatalogCorruptObjectErrorSealedKindsAndNoMutation(t *testing.T) {
+	nsName, err := types.ParseName("schema", "public")
+	if err != nil {
+		t.Fatal(err)
+	}
+	objName, err := types.ParseName("object", "tbl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	origErr := &catalog.CorruptObjectError{
+		Failure: catalog.CorruptDescriptor{ObjectID: 99, Context: opt.None[catalog.CorruptObjectContext]()},
+		Cause:   errors.New("raw"),
+	}
+	scan := catalog.Scan(func(lower, upper []byte, fn func(key, value []byte) error) error {
+		switch {
+		case string(lower) == string(catalog.NamePrefix(catalog.NoNamespace)):
+			val, merr := catalog.EncodeNameTarget(catalog.NameTarget{Kind: catalog.KindNamespace, ID: 1})
+			if merr != nil {
+				return merr
+			}
+			return fn(catalog.NameKey(catalog.NoNamespace, "public"), val)
+		case string(lower) == string(catalog.NamePrefix(1)):
+			val, merr := catalog.EncodeNameTarget(catalog.NameTarget{Kind: catalog.KindTable, ID: 99})
+			if merr != nil {
+				return merr
+			}
+			return fn(catalog.NameKey(1, "tbl"), val)
+		default:
+			return nil
+		}
+	})
+	get := catalog.Get(func([]byte) ([]byte, bool, error) {
+		return nil, false, origErr
+	})
+	_, err = catalog.ListObjects[*catalog.Table](scan, get)
+	ce, ok := errors.AsType[*catalog.CorruptObjectError](err)
+	if !ok || ce == origErr {
+		t.Fatalf("ListObjects err = %T (%v), want fresh *CorruptObjectError", err, err)
+	}
+	if origDesc, isDesc := origErr.Failure.(catalog.CorruptDescriptor); !isDesc || origDesc.Context.IsSome() {
+		t.Fatalf("ListObjects mutated original CorruptDescriptor: %+v", origErr.Failure)
+	}
+	if !strings.Contains(ce.Error(), "public.tbl") || !strings.Contains(ce.Error(), "99") {
+		t.Fatalf("fresh error = %q, want public.tbl and 99", ce.Error())
+	}
+	for _, f := range []catalog.CorruptFailure{
+		catalog.CorruptNameKey{NamespaceID: 1},
+		catalog.CorruptNameTarget{NamespaceID: 1, Name: opt.Some(objName)},
+		catalog.CorruptDescriptor{ObjectID: 99, Context: opt.Some(catalog.CorruptObjectContext{Kind: catalog.KindTable, Schema: nsName, Name: opt.Some(objName)})},
+		catalog.CorruptMissingDefinition{ObjectID: 99, Kind: catalog.KindTable, Schema: nsName, Name: opt.Some(objName)},
+		catalog.CorruptInvalidSchemaName{NamespaceID: 1},
+		catalog.CorruptInvalidObjectName{NamespaceID: 1, ObjectID: 99, Kind: catalog.KindTable, Schema: nsName},
+	} {
+		msg := (&catalog.CorruptObjectError{Failure: f, Cause: errors.New("raw")}).Error()
+		if msg == "" || strings.Contains(msg, "raw") {
+			t.Fatalf("variant %T produced bad message %q", f, msg)
+		}
+	}
+}
+
+func formatUint64(v uint64) string {
+	return dberr.Sprintf("%d", v).String()
+}
+
 func isUnreadable(err error) bool {
 	_, ok := errors.AsType[*UnreadableJobStateError](err)
 	return ok
 }
-
-var _ ids.JobID

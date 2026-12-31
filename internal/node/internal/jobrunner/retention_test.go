@@ -367,8 +367,8 @@ func TestRetentionErrorReportsAndBacksOff(t *testing.T) {
 		}
 		bind(r, cfg)
 		resetNext, err := r.retentionStep(t.Context(), r.metaRetention)
-		if err != nil || resetNext != background.After(retentionErrBackoffBase) {
-			t.Fatalf("post-reset error next = (%+v, %v), want After(%v)", resetNext, err, retentionErrBackoffBase)
+		if err != nil || resetNext != background.After(backoffBase) {
+			t.Fatalf("post-reset error next = (%+v, %v), want After(%v)", resetNext, err, backoffBase)
 		}
 
 		// LEADER_UNAVAILABLE after losing own-shard leadership clears metrics without invoking ReportRetentionError.

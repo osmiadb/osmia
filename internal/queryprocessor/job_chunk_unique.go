@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
@@ -45,7 +46,7 @@ func (p preparedUniqueBackfill) applyRow(tx *txn.Tx, ct *codec.Table, _, _ []byt
 	return false, wb, err
 }
 
-func prepareBackfillTarget(cat catalog.Reader, scan catalog.Scan, tbl *catalog.Table, tableName string, tableIdent dberr.Ident, target PendingDDLTarget) (preparedBackfill, error) {
+func prepareBackfillTarget(shardID ids.ShardID, cat catalog.Reader, scan catalog.Scan, tbl *catalog.Table, tableName string, tableIdent dberr.Ident, target PendingDDLTarget) (preparedBackfill, error) {
 	switch t := target.(type) {
 	case BackfillIndexTarget:
 		spec, err := codec.BitmapIndexByID(tbl, t.IndexID)
@@ -74,7 +75,7 @@ func prepareBackfillTarget(cat catalog.Reader, scan catalog.Scan, tbl *catalog.T
 	case BackfillColumnTarget:
 		return prepareColumnBackfill(cat, tbl, tableName, t.ColumnID)
 	case ValidateLinkTarget:
-		return prepareLinkValidation(cat, tbl, t.LinkID)
+		return prepareLinkValidation(shardID, cat, tbl, t.LinkID)
 	case ValidateOnDeleteTarget:
 		return prepareOnDeleteValidation(cat, scan, tbl, tableName, tableIdent, t.HookID)
 	default:

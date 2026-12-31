@@ -23,6 +23,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
+	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/server/boot"
@@ -207,9 +208,17 @@ func startRecoveredJobServerLife(
 	return proc, ctl, nil
 }
 
-func filterJobFramesAfterLSN(rawJobFrames []jobcheck.RawFrame, afterLSN map[ids.ShardID]logentry.LSN) []jobcheck.RawFrame {
+// extractJobFramesAfterLSN runs check.ExtractJobFrames on the full CommitLog
+// slice before filtering out frames on each listed shard with
+// LSN <= afterLSN[shard], so catalog-version (IsSync) and dropped-span
+// derivation still sees earlier history.
+func extractJobFramesAfterLSN(frames []commitlog.FrameEntry, afterLSN map[ids.ShardID]logentry.LSN) ([]jobcheck.RawFrame, error) {
+	rawJobFrames, err := check.ExtractJobFrames(frames)
+	if err != nil {
+		return nil, err
+	}
 	if len(afterLSN) == 0 {
-		return rawJobFrames
+		return rawJobFrames, nil
 	}
 	filtered := make([]jobcheck.RawFrame, 0, len(rawJobFrames))
 	for _, fr := range rawJobFrames {
@@ -218,13 +227,14 @@ func filterJobFramesAfterLSN(rawJobFrames []jobcheck.RawFrame, afterLSN map[ids.
 		}
 		filtered = append(filtered, fr)
 	}
-	return filtered
+	return filtered, nil
 }
 
 // verifyRecoveredJobDir checks shard state models and WAL job history for
 // dataDir. When afterLSN is non-empty, frames on each listed shard with
-// LSN <= afterLSN[shard] are skipped strictly after check.ExtractJobFrames so
-// catalog-version and dropped-span derivation still sees earlier history.
+// LSN <= afterLSN[shard] are skipped strictly after check.ExtractJobFrames via
+// extractJobFramesAfterLSN so catalog-version and dropped-span derivation still
+// sees earlier history.
 func verifyRecoveredJobDir(ctx context.Context, dir, name, dataDir, keepWAL string, afterLSN map[ids.ShardID]logentry.LSN, res *Result) error {
 	mem := vfs.NewMem()
 	allShards := node.AllShardIDs()
@@ -270,11 +280,10 @@ func verifyRecoveredJobDir(ctx context.Context, dir, name, dataDir, keepWAL stri
 	if err != nil {
 		return fmt.Errorf("%s scan recovered WAL frames: %w", name, err)
 	}
-	rawJobFrames, err := check.ExtractJobFrames(frames)
+	rawJobFrames, err := extractJobFramesAfterLSN(frames, afterLSN)
 	if err != nil {
 		return fmt.Errorf("%s extract job frames: %w", name, err)
 	}
-	rawJobFrames = filterJobFramesAfterLSN(rawJobFrames, afterLSN)
 	jf := checkcore.NewFindings(nil, nil)
 	if err := jobcheck.Check(jobcheck.Input{
 		ShardMap:  shardmap.Default(),

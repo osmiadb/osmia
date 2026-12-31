@@ -35,6 +35,7 @@ import (
 type observedJobMutation struct {
 	shard   ids.ShardID
 	lsn     logentry.LSN
+	isSync  bool
 	keyKind string
 	jobID   ids.JobID
 	state   jobfmt.JobState
@@ -96,6 +97,7 @@ func extractTargetJobMutations(frames []jobcheck.RawFrame, targets map[ids.JobID
 			out = append(out, observedJobMutation{
 				shard:   fr.ShardID,
 				lsn:     fr.LSN,
+				isSync:  fr.IsSync,
 				keyKind: kind,
 				jobID:   jid,
 				state:   rec.State(),
@@ -457,18 +459,17 @@ func TestTakeoverFailedDMLJobHistory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("scan post-takeover WAL frames: %v", err)
 	}
-	allJobFrames, err := check.ExtractJobFrames(allFrames)
+	postCutFrames, err := extractJobFramesAfterLSN(allFrames, preCutLastLSN)
 	if err != nil {
 		t.Fatalf("extract post-takeover job frames: %v", err)
 	}
-	postCutFrames := filterJobFramesAfterLSN(allJobFrames, preCutLastLSN)
 	postCutMuts, err := extractTargetJobMutations(postCutFrames, targets)
 	if err != nil {
 		t.Fatalf("extract post-cut target job mutations: %v", err)
 	}
 	for _, mut := range postCutMuts {
-		t.Logf("postCutFrame: shard=%s lsn=%d key=%s job=%s state=%s stop_seq=%d has_db_id=%t db_hist=%d",
-			mut.shard, mut.lsn, mut.keyKind, mut.jobID, mut.state, mut.stopSeq, mut.hasDBID, mut.dbHist)
+		t.Logf("postCutFrame: shard=%s lsn=%d is_sync=%t key=%s job=%s state=%s stop_seq=%d has_db_id=%t db_hist=%d",
+			mut.shard, mut.lsn, mut.isSync, mut.keyKind, mut.jobID, mut.state, mut.stopSeq, mut.hasDBID, mut.dbHist)
 	}
 	firstPost := make(map[ids.JobID]observedJobMutation, 2)
 	for _, mut := range postCutMuts {
@@ -481,8 +482,8 @@ func TestTakeoverFailedDMLJobHistory(t *testing.T) {
 	if !ok {
 		t.Fatalf("missing post-cut frame for single-partition job %s", spID)
 	}
-	if spPost.keyKind != "0x2a" || spPost.state != jobfmt.JobStatePaused || spPost.stopSeq != spPre.stopSeq+1 {
-		t.Fatalf("single-partition first post-cut frame = %+v, want 0x2a PAUSED stop_seq=%d", spPost, spPre.stopSeq+1)
+	if spPost.keyKind != "0x2a" || spPost.state != jobfmt.JobStatePaused || spPost.stopSeq != spPre.stopSeq+1 || spPost.isSync {
+		t.Fatalf("single-partition first post-cut frame = %+v, want 0x2a PAUSED stop_seq=%d isSync=false", spPost, spPre.stopSeq+1)
 	}
 	ctPre := preCutLastMut[ctID]
 	ctPost, ok := firstPost[ctID]

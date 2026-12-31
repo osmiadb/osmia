@@ -573,7 +573,12 @@ func (c *JobCoordinator) ListShardCrossTenantDMLJobs(ctx context.Context, shardI
 	if err != nil {
 		return nil, wrapTableProjReadErr(shardID, err)
 	}
-	defer func() { retErr = errors.Join(retErr, v.Close()) }()
+	defer func() {
+		retErr = errors.Join(retErr, v.Close())
+		if retErr != nil {
+			out = nil
+		}
+	}()
 	seenJobs := make(map[ids.JobID]bool)
 	for _, cand := range candidates {
 		res := cand.Reservation

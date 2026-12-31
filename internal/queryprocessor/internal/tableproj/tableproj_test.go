@@ -749,10 +749,11 @@ func TestTableProjParseNameLeakAndStagedSchemaOverlay(t *testing.T) {
 	}
 
 	// Brand-new schema "brandnew" and corrupt object name target in the SAME delta:
-	// DecodeNameTarget failure must report Schema == "brandnew" and Object == "corrupt_obj".
+	// place the corrupt object 0x09 key before putNS so applyDeltaLocked must sort
+	// nsID == 0 ahead of nsID > 0 to report Schema == "brandnew" and Object == "corrupt_obj".
 	var muts []logentry.Mutation
-	muts = append(muts, putNS(2, "brandnew")...)
 	muts = append(muts, logentry.TablePut{Key: catalog.NameKey(2, "corrupt_obj"), Value: []byte{0xff}})
+	muts = append(muts, putNS(2, "brandnew")...)
 	sm.apply(t, muts...)
 	_, _, err := proj.PendingDDLTables(t.Context(), sm)
 	un, ok := errors.AsType[UnreadableName](err)
@@ -1057,4 +1058,344 @@ func TestTableProjRandomizedDDLParity50Seeds(t *testing.T) {
 			assertParity(t, fmt.Sprintf("seed=%d/step=%d/op=%d", seed, stepIdx, op), proj, sm, ownsAll)
 		}
 	}
+}
+
+type trackedStorage struct {
+	snapshots.Storage
+	opened, closed int
+	viewErr        error
+	closeErr       error
+}
+
+type trackedView struct {
+	snapshots.View
+	s *trackedStorage
+}
+
+func (s *trackedStorage) View() (snapshots.View, error) {
+	if s.viewErr != nil {
+		return nil, s.viewErr
+	}
+	v, err := s.Storage.View()
+	if err != nil {
+		return nil, err
+	}
+	s.opened++
+	return trackedView{View: v, s: s}, nil
+}
+
+func (v trackedView) Close() error {
+	v.s.closed++
+	return errors.Join(v.View.Close(), v.s.closeErr)
+}
+
+func projListCalls(p *Projection, s snapshots.Storage) map[string]func(context.Context) error {
+	return map[string]func(context.Context) error{
+		"ttl": func(ctx context.Context) error {
+			_, err := p.ListTTLTables(ctx, s, func(bool) bool { return true })
+			return err
+		},
+		"ddl": func(ctx context.Context) error {
+			_, v, err := p.PendingDDLTables(ctx, s)
+			if v != nil {
+				err = errors.Join(err, v.Close())
+			}
+			return err
+		},
+		"dml": func(ctx context.Context) error {
+			_, v, err := p.CrossTenantDMLTables(ctx, s)
+			if v != nil {
+				err = errors.Join(err, v.Close())
+			}
+			return err
+		},
+	}
+}
+
+func TestTableProjViewClosedOnEveryErrorPath(t *testing.T) {
+	for _, name := range []string{"ttl", "ddl", "dml"} {
+		for _, bad := range []string{"missing", "corrupt"} {
+			t.Run(name+"/"+bad, func(t *testing.T) {
+				sm, _ := newSMStorage(t, "s")
+				sm.apply(t, putNS(catalog.PublicID, catalog.PublicName)...)
+				if bad == "missing" {
+					sm.apply(t, putName(catalog.PublicID, "gone", catalog.KindTable, 77))
+				} else {
+					sm.apply(t, logentry.TablePut{Key: catalog.DescriptorKey(77), Value: []byte{0xff}})
+				}
+				ts := &trackedStorage{Storage: sm}
+				err := projListCalls(New(), ts)[name](t.Context())
+				if (err == nil) != (name == "ttl" && bad == "missing") {
+					t.Fatalf("err = %v", err)
+				}
+				if ts.opened != 1 || ts.closed != 1 {
+					t.Fatalf("opened=%d closed=%d, want 1 and 1", ts.opened, ts.closed)
+				}
+			})
+		}
+	}
+}
+
+func TestTableProjWaiterHoldsNoView(t *testing.T) {
+	for _, name := range []string{"ttl", "ddl", "dml"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				sm, _ := newSMStorage(t, "s")
+				ts := &trackedStorage{Storage: sm}
+				p := New()
+				p.sem <- struct{}{}
+				ctx, cancel := context.WithCancel(t.Context())
+				done := make(chan error, 1)
+				go func() { done <- projListCalls(p, ts)[name](ctx) }()
+				synctest.Wait()
+				held := ts.opened - ts.closed
+				cancel()
+				if err := <-done; !errors.Is(err, context.Canceled) {
+					t.Errorf("err = %v", err)
+				}
+				if held != 0 {
+					t.Errorf("waiter on sem holds %d views, want 0", held)
+				}
+			})
+		})
+	}
+}
+
+func TestTableProjStoppedStorageReleasesSem(t *testing.T) {
+	for _, name := range []string{"ttl", "ddl", "dml"} {
+		t.Run(name, func(t *testing.T) {
+			p := New()
+			ts := &trackedStorage{viewErr: errors.New("stopped")}
+			err := projListCalls(p, ts)[name](t.Context())
+			if _, isRead := errors.AsType[ReadError](err); err == nil || isRead || err.Error() != snapshots.StateStopped().Error() {
+				t.Errorf("err = %v, want StateStopped", err)
+			}
+			if len(p.sem) != 0 {
+				t.Error("sem stays taken after a failed View")
+			}
+		})
+	}
+}
+
+func TestTableProjTTLCloseError(t *testing.T) {
+	sm, _ := newSMStorage(t, "s")
+	boom := errors.New("close boom")
+	ts := &trackedStorage{Storage: sm, closeErr: boom}
+	if err := projListCalls(New(), ts)["ttl"](t.Context()); !errors.Is(err, boom) {
+		t.Fatalf("err = %v, want close error", err)
+	}
+}
+
+func TestTableProjNonTableBodyIsNotDecoded(t *testing.T) {
+	for _, warm := range []bool{false, true} {
+		name := "cold_rebuild"
+		if warm {
+			name = "incremental_delta"
+		}
+		t.Run(name, func(t *testing.T) {
+			sm, _ := newSMStorage(t, "s")
+			sm.apply(t, putNS(catalog.PublicID, catalog.PublicName)...)
+			p := New()
+			if warm {
+				if err := projListCalls(p, sm)["ddl"](t.Context()); err != nil {
+					t.Fatalf("warm: %v", err)
+				}
+			}
+			muts := putStream(catalog.PublicID, "st", 20)
+			good := muts[1].(logentry.TablePut).Value
+			// Keep the KindStream outer field tag and make its inner body undecodable.
+			bad := []byte{good[0], 0x01, 0xff}
+			if k, err := catalog.PeekDescriptorKind(bad); err != nil || k != catalog.KindStream {
+				t.Fatalf("PeekDescriptorKind = (%v, %v), want (KindStream, nil)", k, err)
+			}
+			if _, err := catalog.DecodeDescriptor(20, bad); err == nil {
+				t.Fatal("DecodeDescriptor succeeded on malformed KindStream body")
+			}
+			sm.apply(t, muts[0], logentry.TablePut{Key: catalog.DescriptorKey(20), Value: bad})
+			if err := projListCalls(p, sm)["ddl"](t.Context()); err != nil {
+				t.Fatalf("err = %v, want nil", err)
+			}
+		})
+	}
+}
+
+func TestTableProjKindTableDecodeDescriptorError(t *testing.T) {
+	for _, warm := range []bool{false, true} {
+		name := "cold_rebuild"
+		if warm {
+			name = "incremental_delta"
+		}
+		t.Run(name, func(t *testing.T) {
+			sm, _ := newSMStorage(t, "s")
+			sm.apply(t, putNS(catalog.PublicID, catalog.PublicName)...)
+			p := New()
+			if warm {
+				if err := projListCalls(p, sm)["ddl"](t.Context()); err != nil {
+					t.Fatalf("warm: %v", err)
+				}
+			}
+			tbl := makeTestTable(21, false, false, false, false, false, nil, opt.None[catalog.DMLSlotReservation]())
+			muts := putTable(catalog.PublicID, "bad_inner", tbl)
+			good := muts[1].(logentry.TablePut).Value
+			bad := []byte{good[0], 0x01, 0xff}
+			if k, err := catalog.PeekDescriptorKind(bad); err != nil || k != catalog.KindTable {
+				t.Fatalf("PeekDescriptorKind = (%v, %v), want (KindTable, nil)", k, err)
+			}
+			if _, err := catalog.DecodeDescriptor(21, bad); err == nil {
+				t.Fatal("DecodeDescriptor succeeded on malformed KindTable body")
+			}
+			sm.apply(t, muts[0], logentry.TablePut{Key: catalog.DescriptorKey(21), Value: bad})
+			err := projListCalls(p, sm)["ddl"](t.Context())
+			ud, ok := errors.AsType[UnreadableDescriptor](err)
+			if !ok || ud.TableID != opt.Some(ids.ObjectID(21)) {
+				t.Fatalf("err = %T (%v), want UnreadableDescriptor for table 21", err, err)
+			}
+		})
+	}
+}
+
+func TestTableProjCancelInsideDescriptorScan(t *testing.T) {
+	sm, _ := newSMStorage(t, "s")
+	sm.apply(t, putNS(catalog.PublicID, catalog.PublicName)...)
+	for i := range 3 {
+		tbl := makeTestTable(ids.ObjectID(10+i), true, false, false, false, false, nil, opt.None[catalog.DMLSlotReservation]())
+		sm.apply(t, putTable(catalog.PublicID, string(rune('a'+i)), tbl)...)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	rows := 0
+	cs := &countStorage{Storage: sm, onScan: func() {
+		if rows++; rows == 5 { // 4 name rows, then the first descriptor row
+			cancel()
+		}
+	}}
+	err := projListCalls(New(), cs)["ttl"](ctx)
+	if !errors.Is(err, context.Canceled) || rows != 5 {
+		t.Fatalf("rows=%d err=%v, want 5 and context.Canceled", rows, err)
+	}
+}
+
+func TestTableProjDeltaDeduplicatesRepeatedKeys(t *testing.T) {
+	sm, _ := newSMStorage(t, "dedup")
+	proj := New()
+	ownsAll := func(bool) bool { return true }
+	tbl := makeTestTable(10, true, false, false, false, false, nil, opt.None[catalog.DMLSlotReservation]())
+	var base []logentry.Mutation
+	base = append(base, putNS(catalog.PublicID, catalog.PublicName)...)
+	base = append(base, putTable(catalog.PublicID, "t", tbl)...)
+	sm.apply(t, base...)
+	if got, err := proj.ListTTLTables(t.Context(), sm, ownsAll); err != nil || len(got) != 1 {
+		t.Fatalf("warm = (%+v, %v), want 1 table", got, err)
+	}
+
+	// Mutate the same 0x08 and 0x09 keys across two LSNs before refreshing.
+	sm.apply(t, putTable(catalog.PublicID, "t", tbl)...)
+	sm.apply(t, putTable(catalog.PublicID, "t", tbl)...)
+
+	cs := &countStorage{Storage: sm}
+	got, err := proj.ListTTLTables(t.Context(), cs, ownsAll)
+	if err != nil || len(got) != 1 || got[0].TableID != 10 {
+		t.Fatalf("ListTTLTables = (%+v, %v), want table 10", got, err)
+	}
+	if cs.scans != 0 || cs.gets != 2 || cs.descGets != 1 {
+		t.Fatalf("counts = (scans=%d gets=%d descGets=%d), want (0, 2, 1)", cs.scans, cs.gets, cs.descGets)
+	}
+}
+
+func TestTableProjMultiNamedAndUnnamedLiveTables(t *testing.T) {
+	ownsAll := func(bool) bool { return true }
+
+	t.Run("multi_named_earliest_binding_and_delete", func(t *testing.T) {
+		sm, _ := newSMStorage(t, "multiname")
+		proj := New()
+		res := opt.Some(catalog.DMLSlotReservation{JobID: mustJobID(7), StopSeq: 1})
+		tbl := makeTestTable(10, true, false, false, true, false, nil, res)
+		var initMuts []logentry.Mutation
+		initMuts = append(initMuts, putNS(2, "alpha")...)
+		initMuts = append(initMuts, putNS(3, "zebra")...)
+		initMuts = append(initMuts, putTable(3, "aaa", tbl)...)
+		initMuts = append(initMuts, putName(2, "zzz", catalog.KindTable, 10))
+		sm.apply(t, initMuts...)
+
+		got, err := proj.ListTTLTables(t.Context(), sm, ownsAll)
+		if err != nil || len(got) != 1 || got[0].SchemaName != "alpha" || got[0].TableName != "zzz" {
+			t.Fatalf("cross-schema earliest = (%+v, %v), want alpha.zzz", got, err)
+		}
+		assertParity(t, "cross_schema_earliest", proj, sm, ownsAll)
+
+		// Add an earlier name inside alpha.
+		sm.apply(t, putName(2, "aaa", catalog.KindTable, 10))
+		got, err = proj.ListTTLTables(t.Context(), sm, ownsAll)
+		if err != nil || len(got) != 1 || got[0].SchemaName != "alpha" || got[0].TableName != "aaa" {
+			t.Fatalf("same-schema earliest = (%+v, %v), want alpha.aaa", got, err)
+		}
+		assertParity(t, "same_schema_earliest", proj, sm, ownsAll)
+
+		// Delete alpha.aaa; earliest must fall back to alpha.zzz.
+		sm.apply(t, logentry.TableDelete{Key: catalog.NameKey(2, "aaa")})
+		got, err = proj.ListTTLTables(t.Context(), sm, ownsAll)
+		if err != nil || len(got) != 1 || got[0].SchemaName != "alpha" || got[0].TableName != "zzz" {
+			t.Fatalf("after deleting alpha.aaa = (%+v, %v), want alpha.zzz", got, err)
+		}
+		assertParity(t, "after_delete_alpha_aaa", proj, sm, ownsAll)
+
+		// Delete alpha.zzz; earliest must fall back to zebra.aaa.
+		sm.apply(t, logentry.TableDelete{Key: catalog.NameKey(2, "zzz")})
+		got, err = proj.ListTTLTables(t.Context(), sm, ownsAll)
+		if err != nil || len(got) != 1 || got[0].SchemaName != "zebra" || got[0].TableName != "aaa" {
+			t.Fatalf("after deleting alpha.zzz = (%+v, %v), want zebra.aaa", got, err)
+		}
+		assertParity(t, "after_delete_alpha_zzz", proj, sm, ownsAll)
+	})
+
+	t.Run("unnamed_and_dropped_namespace_live_tables_skipped", func(t *testing.T) {
+		sm, _ := newSMStorage(t, "unnamed")
+		proj := New()
+		pending := func(jid uint64) []catalog.PendingDDL {
+			return []catalog.PendingDDL{
+				catalog.PendingAddIndex{
+					Header:  catalog.PendingDDLHeader{JobID: mustJobID(jid), Stage: catalog.StageWriteOnly, StopSeq: 1},
+					IndexID: 1,
+				},
+			}
+		}
+		tUnnamed := makeTestTable(50, true, false, false, true, false, pending(50), opt.Some(catalog.DMLSlotReservation{JobID: mustJobID(51), StopSeq: 1}))
+		tOrphanNS := makeTestTable(51, true, false, false, true, false, pending(52), opt.Some(catalog.DMLSlotReservation{JobID: mustJobID(53), StopSeq: 1}))
+		dv50, err := catalog.EncodeDescriptor(tUnnamed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dv51, err := catalog.EncodeDescriptor(tOrphanNS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var muts []logentry.Mutation
+		muts = append(muts, putNS(catalog.PublicID, catalog.PublicName)...)
+		muts = append(muts,
+			logentry.TablePut{Key: catalog.DescriptorKey(50), Value: dv50},
+			logentry.TablePut{Key: catalog.DescriptorKey(51), Value: dv51},
+			putName(99, "under_dropped_ns", catalog.KindTable, 51),
+		)
+		sm.apply(t, muts...)
+
+		ttl, err := proj.ListTTLTables(t.Context(), sm, ownsAll)
+		if err != nil || len(ttl) != 0 {
+			t.Fatalf("ListTTLTables = (%+v, %v), want empty", ttl, err)
+		}
+		ddl, dv, err := proj.PendingDDLTables(t.Context(), sm)
+		if dv != nil {
+			_ = dv.Close()
+		}
+		if err != nil || len(ddl) != 0 {
+			t.Fatalf("PendingDDLTables = (%+v, %v), want empty", ddl, err)
+		}
+		dml, cv, err := proj.CrossTenantDMLTables(t.Context(), sm)
+		if cv != nil {
+			_ = cv.Close()
+		}
+		if err != nil || len(dml) != 0 {
+			t.Fatalf("CrossTenantDMLTables = (%+v, %v), want empty", dml, err)
+		}
+		assertParity(t, "unnamed_and_dropped_ns", proj, sm, ownsAll)
+	})
 }

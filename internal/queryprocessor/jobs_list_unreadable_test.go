@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/tableproj"
 )
@@ -113,6 +114,21 @@ func TestShardJobListersUnreadableCatalogBoundaries(t *testing.T) {
 				l, c := setup(t)
 				tblID := tableIDOf(t, l, "base_t")
 				commitDirectKV(t, l, logentry.TablePut{Key: keyspace.DescriptorKey(tblID), Value: []byte{0xff}})
+				err := ls.call(c, t.Context(), shardmap.GlobalID)
+				assertUnreadableInternal(t, err, "descriptor", formatUint64(uint64(tblID)), "global")
+			})
+
+			t.Run(prefix+"a2_corrupt_kind_table_inner_0x08_payload", func(t *testing.T) {
+				l, c := setup(t)
+				tblID := tableIDOf(t, l, "base_t")
+				bad := []byte{0x12, 0x01, 0xff}
+				if k, err := catalog.PeekDescriptorKind(bad); err != nil || k != catalog.KindTable {
+					t.Fatalf("PeekDescriptorKind = (%v, %v), want (KindTable, nil)", k, err)
+				}
+				if _, err := catalog.DecodeDescriptor(tblID, bad); err == nil {
+					t.Fatal("DecodeDescriptor succeeded on malformed KindTable payload")
+				}
+				commitDirectKV(t, l, logentry.TablePut{Key: keyspace.DescriptorKey(tblID), Value: bad})
 				err := ls.call(c, t.Context(), shardmap.GlobalID)
 				assertUnreadableInternal(t, err, "descriptor", formatUint64(uint64(tblID)), "global")
 			})
@@ -291,5 +307,62 @@ func TestShardJobListersUnreadableCatalogBoundaries(t *testing.T) {
 				}
 			})
 		}
+
+		t.Run("ListShardPendingDDL/close_err_clears_candidate_tasks", func(t *testing.T) {
+			l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+			batch(t, l,
+				step("CREATE QUEUE close_q (id INT64, body STRING)"),
+				step("CREATE TABLE close_pd (id INT64, body STRING, PRIMARY KEY (id))"),
+			)
+			if _, _, err := l.StartJob(t.Context(), StartJobRequest{
+				SQL: "START JOB ALTER TABLE close_pd ADD ON DELETE h_close EMIT INTO close_q (id, body) VALUES (id, body)",
+				Cap: internalcap.MintLoopbackJob(),
+			}, nil); err != nil {
+				t.Fatalf("StartJob ADD ON DELETE: %v", err)
+			}
+			c := NewJobCoordinator(l)
+			warmTasks, err := c.ListShardPendingDDL(t.Context(), shardmap.GlobalID)
+			if err != nil || len(warmTasks) != 1 {
+				t.Fatalf("warm ListShardPendingDDL = (%d tasks, %v), want 1 task", len(warmTasks), err)
+			}
+			l.storage = &hookListStorage{Storage: l.storage, closeErr: closeBoom}
+			tasks, err := c.ListShardPendingDDL(t.Context(), shardmap.GlobalID)
+			if !errors.Is(err, closeBoom) || isUnreadable(err) || tasks != nil {
+				t.Fatalf("ListShardPendingDDL = (%d tasks, nil=%v, %v), want nil tasks and raw close error", len(tasks), tasks == nil, err)
+			}
+		})
+
+		t.Run("ListShardCrossTenantDMLJobs/close_err_clears_candidate_tasks", func(t *testing.T) {
+			l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+			batch(t, l,
+				step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+				step("CREATE TABLE close_ct (tn tk_string, id INT64, v INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),
+			)
+			tn, _ := tkString(l, "t1")
+			if _, err := l.ExecuteTx(t.Context(), tn, []Step{
+				step("INSERT INTO close_ct (id, v) VALUES (1, 1)"),
+			}, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := l.StartJob(t.Context(), StartJobRequest{
+				SQL: "START JOB CROSS TENANT UPDATE close_ct SET v = 2",
+				Cap: internalcap.MintLoopbackJob(),
+			}, nil); err != nil {
+				t.Fatalf("StartJob CROSS TENANT UPDATE: %v", err)
+			}
+			c := NewJobCoordinator(l)
+			warmTasks, err := c.ListShardCrossTenantDMLJobs(t.Context(), shardmap.GlobalID)
+			if err != nil || len(warmTasks) != 1 {
+				t.Fatalf("warm ListShardCrossTenantDMLJobs = (%d tasks, %v), want 1 task", len(warmTasks), err)
+			}
+			// shardMapOf opens and closes an earlier view via Get without scanning;
+			// closeErrOnlyAfterScan fails the view returned by CrossTenantDMLTables
+			// after scanJobProgressOnView has run.
+			l.storage = &hookListStorage{Storage: l.storage, closeErr: closeBoom, closeErrOnlyAfterScan: true}
+			tasks, err := c.ListShardCrossTenantDMLJobs(t.Context(), shardmap.GlobalID)
+			if !errors.Is(err, closeBoom) || isUnreadable(err) || tasks != nil {
+				t.Fatalf("ListShardCrossTenantDMLJobs = (%d tasks, nil=%v, %v), want nil tasks and raw close error", len(tasks), tasks == nil, err)
+			}
+		})
 	})
 }

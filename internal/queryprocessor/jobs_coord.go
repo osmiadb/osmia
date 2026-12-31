@@ -290,7 +290,12 @@ func (c *JobCoordinator) ListShardPendingDDL(ctx context.Context, shardID ids.Sh
 	if err != nil {
 		return nil, wrapTableProjReadErr(shardID, err)
 	}
-	defer func() { retErr = errors.Join(retErr, v.Close()) }()
+	defer func() {
+		retErr = errors.Join(retErr, v.Close())
+		if retErr != nil {
+			out = nil
+		}
+	}()
 	isGlobal := shardID == shardmap.GlobalID
 	type matchedTarget struct {
 		target PendingDDLTarget

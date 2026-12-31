@@ -61,6 +61,8 @@ var (
 // failures returned by Projection.
 type ReadError interface {
 	error
+	// Msg names the record with typed identifiers only.
+	Msg() dberr.Msg
 	tableProjReadError()
 }
 
@@ -74,11 +76,13 @@ type UnreadableDescriptor struct {
 
 func (UnreadableDescriptor) tableProjReadError() {}
 
-func (e UnreadableDescriptor) Error() string {
+func (e UnreadableDescriptor) Error() string { return e.Msg().String() }
+
+func (e UnreadableDescriptor) Msg() dberr.Msg {
 	if id, ok := e.TableID.Get(); ok {
-		return dberr.Sprintf("unreadable %s record for table %d", dberr.IdentOf(keys.Descriptor), uint64(id)).String()
+		return dberr.Sprintf("unreadable %s record for table %d", dberr.IdentOf(keys.Descriptor), uint64(id))
 	}
-	return dberr.Sprintf("unreadable %s key", dberr.IdentOf(keys.Descriptor)).String()
+	return dberr.Sprintf("unreadable %s key", dberr.IdentOf(keys.Descriptor))
 }
 
 func (e UnreadableDescriptor) Unwrap() error { return e.Err }
@@ -95,24 +99,26 @@ type UnreadableName struct {
 
 func (UnreadableName) tableProjReadError() {}
 
-func (e UnreadableName) Error() string {
+func (e UnreadableName) Error() string { return e.Msg().String() }
+
+func (e UnreadableName) Msg() dberr.Msg {
 	nsID, hasNS := e.NamespaceID.Get()
 	if !hasNS {
-		return dberr.Sprintf("unreadable %s key", dberr.IdentOf(keys.Name)).String()
+		return dberr.Sprintf("unreadable %s key", dberr.IdentOf(keys.Name))
 	}
 	schema, hasSchema := e.Schema.Get()
 	obj, hasObj := e.Object.Get()
 	switch {
 	case hasSchema && hasObj:
-		return dberr.Sprintf("unreadable %s record for %s in namespace %d", dberr.IdentOf(keys.Name), dberr.Qualified(dberr.IdentOf(schema), dberr.IdentOf(obj)), uint64(nsID)).String()
+		return dberr.Sprintf("unreadable %s record for %s in namespace %d", dberr.IdentOf(keys.Name), dberr.Qualified(dberr.IdentOf(schema), dberr.IdentOf(obj)), uint64(nsID))
 	case hasSchema && nsID == catalog.NoNamespace:
-		return dberr.Sprintf("unreadable %s record for schema %s in namespace %d", dberr.IdentOf(keys.Name), dberr.IdentOf(schema), uint64(nsID)).String()
+		return dberr.Sprintf("unreadable %s record for schema %s in namespace %d", dberr.IdentOf(keys.Name), dberr.IdentOf(schema), uint64(nsID))
 	case hasSchema:
-		return dberr.Sprintf("unreadable %s record in schema %s (namespace %d)", dberr.IdentOf(keys.Name), dberr.IdentOf(schema), uint64(nsID)).String()
+		return dberr.Sprintf("unreadable %s record in schema %s (namespace %d)", dberr.IdentOf(keys.Name), dberr.IdentOf(schema), uint64(nsID))
 	case hasObj:
-		return dberr.Sprintf("unreadable %s record for object %s in namespace %d", dberr.IdentOf(keys.Name), dberr.IdentOf(obj), uint64(nsID)).String()
+		return dberr.Sprintf("unreadable %s record for object %s in namespace %d", dberr.IdentOf(keys.Name), dberr.IdentOf(obj), uint64(nsID))
 	default:
-		return dberr.Sprintf("unreadable %s record in namespace %d", dberr.IdentOf(keys.Name), uint64(nsID)).String()
+		return dberr.Sprintf("unreadable %s record in namespace %d", dberr.IdentOf(keys.Name), uint64(nsID))
 	}
 }
 
@@ -126,31 +132,10 @@ type MissingDescriptor struct {
 
 func (MissingDescriptor) tableProjReadError() {}
 
-func (e MissingDescriptor) Error() string {
-	return dberr.Sprintf("missing %s record for table %d", dberr.IdentOf(keys.Descriptor), uint64(e.TableID)).String()
-}
+func (e MissingDescriptor) Error() string { return e.Msg().String() }
 
-// ReadErrorCases holds one handler for each ReadError variant.
-//
-//exhaustruct:enforce
-type ReadErrorCases[R any] struct {
-	UnreadableDescriptor func(UnreadableDescriptor) R
-	UnreadableName       func(UnreadableName) R
-	MissingDescriptor    func(MissingDescriptor) R
-}
-
-// MatchReadError dispatches exhaustively over the sealed ReadError set.
-func MatchReadError[R any](err ReadError, c ReadErrorCases[R]) R {
-	switch e := err.(type) {
-	case UnreadableDescriptor:
-		return c.UnreadableDescriptor(e)
-	case UnreadableName:
-		return c.UnreadableName(e)
-	case MissingDescriptor:
-		return c.MissingDescriptor(e)
-	default:
-		panic("tableproj: unexpected ReadError variant")
-	}
+func (e MissingDescriptor) Msg() dberr.Msg {
+	return dberr.Sprintf("missing %s record for table %d", dberr.IdentOf(keys.Descriptor), uint64(e.TableID))
 }
 
 // ReadWithCloseError pairs a refresh or missing-descriptor error with a
@@ -599,6 +584,9 @@ func (s *projState) listCrossTenantDMLCandidates() []CrossTenantDMLCandidate {
 				})
 			}
 		}
+	}
+	if len(bound) == 0 {
+		return nil
 	}
 	slices.SortFunc(bound, func(a, b boundCand) int {
 		if n := cmp.Compare(a.schema, b.schema); n != 0 {

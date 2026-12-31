@@ -121,64 +121,7 @@ func wrapTableProjReadErr(shardID ids.ShardID, err error) error {
 }
 
 func unreadableTableProjErr(shardID ids.ShardID, re tableproj.ReadError) error {
-	return tableproj.MatchReadError(re, tableproj.ReadErrorCases[error]{
-		UnreadableDescriptor: func(e tableproj.UnreadableDescriptor) error {
-			if id, ok := e.TableID.Get(); ok {
-				return newUnreadableJobState(
-					dberr.Sprintf("unreadable %s record for table %d on shard %s", dberr.IdentOf(keys.Descriptor), uint64(id), shardMsg(shardID)),
-					e,
-				)
-			}
-			return newUnreadableJobState(
-				dberr.Sprintf("unreadable %s key on shard %s", dberr.IdentOf(keys.Descriptor), shardMsg(shardID)),
-				e,
-			)
-		},
-		UnreadableName: func(e tableproj.UnreadableName) error {
-			nsID, hasNS := e.NamespaceID.Get()
-			if !hasNS {
-				return newUnreadableJobState(
-					dberr.Sprintf("unreadable %s key on shard %s", dberr.IdentOf(keys.Name), shardMsg(shardID)),
-					e,
-				)
-			}
-			schema, hasSchema := e.Schema.Get()
-			obj, hasObj := e.Object.Get()
-			switch {
-			case hasSchema && hasObj:
-				return newUnreadableJobState(
-					dberr.Sprintf("unreadable %s record for %s in namespace %d on shard %s", dberr.IdentOf(keys.Name), dberr.Qualified(dberr.IdentOf(schema), dberr.IdentOf(obj)), uint64(nsID), shardMsg(shardID)),
-					e,
-				)
-			case hasSchema && nsID == catalog.NoNamespace:
-				return newUnreadableJobState(
-					dberr.Sprintf("unreadable %s record for schema %s in namespace %d on shard %s", dberr.IdentOf(keys.Name), dberr.IdentOf(schema), uint64(nsID), shardMsg(shardID)),
-					e,
-				)
-			case hasSchema:
-				return newUnreadableJobState(
-					dberr.Sprintf("unreadable %s record in schema %s (namespace %d) on shard %s", dberr.IdentOf(keys.Name), dberr.IdentOf(schema), uint64(nsID), shardMsg(shardID)),
-					e,
-				)
-			case hasObj:
-				return newUnreadableJobState(
-					dberr.Sprintf("unreadable %s record for object %s in namespace %d on shard %s", dberr.IdentOf(keys.Name), dberr.IdentOf(obj), uint64(nsID), shardMsg(shardID)),
-					e,
-				)
-			default:
-				return newUnreadableJobState(
-					dberr.Sprintf("unreadable %s record in namespace %d on shard %s", dberr.IdentOf(keys.Name), uint64(nsID), shardMsg(shardID)),
-					e,
-				)
-			}
-		},
-		MissingDescriptor: func(e tableproj.MissingDescriptor) error {
-			return newUnreadableJobState(
-				dberr.Sprintf("missing %s record for table %d on shard %s", dberr.IdentOf(keys.Descriptor), uint64(e.TableID), shardMsg(shardID)),
-				e,
-			)
-		},
-	})
+	return newUnreadableJobState(dberr.Sprintf("%s on shard %s", re.Msg(), shardMsg(shardID)), re)
 }
 
 func readJobDescriptor(shardID ids.ShardID, cat catalog.Reader, id ids.ObjectID) (catalog.Descriptor, bool, error) {

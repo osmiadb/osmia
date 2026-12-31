@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -1223,5 +1224,50 @@ func TestRealTrackerWorkMeterFlatAcrossChunkCounts(t *testing.T) {
 	}
 	if gotSmall.midKeys2a != gotLarge.midKeys2a || gotSmall.midScans29 != gotLarge.midScans29 || gotSmall.midKeys29 != gotLarge.midKeys29 {
 		t.Fatalf("scanned counters scaled with chunks: small=%+v large=%+v", gotSmall, gotLarge)
+	}
+}
+
+func TestJobLifecycleEventsOmitTraceID(t *testing.T) {
+	var buf bytes.Buffer
+	logger := logging.New(&buf, slog.LevelInfo)
+	ctx := logging.WithTraceID(t.Context(), "0123456789abcdef0123456789abcdef")
+	id := parseJobIDTest(t, "01950000-0000-7000-8000-0000000000aa")
+
+	emitJobStateChanged(ctx, logger, id, jobfmt.JobKindDML, jobfmt.JobStateRunning)
+	emitJobFailed(ctx, logger, id, jobfmt.JobKindDML)
+	proc := &Processor{logger: logger}
+	EmitDropKillEvents(ctx, proc, []KilledJob{
+		{
+			JobID:    id,
+			TableIDs: nil,
+			Event:    jobfmt.EventStateChanged{ID: id, Kind: jobfmt.JobKindDML, State: jobfmt.JobStateKilled},
+		},
+		{
+			JobID:    id,
+			TableIDs: nil,
+			Event:    jobfmt.EventFailed{ID: id, Kind: jobfmt.JobKindDML},
+		},
+	})
+
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("emitted %d log lines, want 4:\n%s", len(lines), buf.String())
+	}
+	for i, line := range lines {
+		if strings.Contains(line, `"trace_id"`) {
+			t.Fatalf("line %d leaked trace_id: %s", i, line)
+		}
+	}
+	if !strings.Contains(lines[0], `"event":"job_state_changed"`) || !strings.Contains(lines[0], `"state":"RUNNING"`) {
+		t.Fatalf("line 0 = %s, want job_state_changed RUNNING", lines[0])
+	}
+	if !strings.Contains(lines[1], `"event":"job_failed"`) {
+		t.Fatalf("line 1 = %s, want job_failed", lines[1])
+	}
+	if !strings.Contains(lines[2], `"event":"job_state_changed"`) || !strings.Contains(lines[2], `"state":"KILLED"`) {
+		t.Fatalf("line 2 = %s, want job_state_changed KILLED", lines[2])
+	}
+	if !strings.Contains(lines[3], `"event":"job_failed"`) {
+		t.Fatalf("line 3 = %s, want job_failed", lines[3])
 	}
 }

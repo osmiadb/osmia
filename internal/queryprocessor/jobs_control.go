@@ -1168,16 +1168,20 @@ func jobStateMsg(s jobfmt.JobState) dberr.Msg {
 	}
 }
 
-func emitJobStateChanged(ctx context.Context, logger *logging.Logger, id ids.JobID, kind jobfmt.JobKind, state jobfmt.JobState) {
+func emitJobStateChanged(_ context.Context, logger *logging.Logger, id ids.JobID, kind jobfmt.JobKind, state jobfmt.JobState) {
 	if logger == nil {
 		return
 	}
-	logger.Log(context.WithoutCancel(ctx), events.JobStateChanged(dberr.Sprintf("%s", dberr.IdentOf(id)), jobKindMsg(kind), jobStateMsg(state)))
+	// Use context.Background so this non-request lifecycle event never inherits
+	// a request trace_id from the caller's context.
+	logger.Log(context.Background(), events.JobStateChanged(dberr.Sprintf("%s", dberr.IdentOf(id)), jobKindMsg(kind), jobStateMsg(state)))
 }
 
-func emitJobFailed(ctx context.Context, logger *logging.Logger, id ids.JobID, kind jobfmt.JobKind) {
+func emitJobFailed(_ context.Context, logger *logging.Logger, id ids.JobID, kind jobfmt.JobKind) {
 	if logger == nil {
 		return
 	}
-	logger.Log(context.WithoutCancel(ctx), events.JobFailed(dberr.Sprintf("%s", dberr.IdentOf(id)), jobKindMsg(kind)))
+	// Use context.Background so this non-request lifecycle event never inherits
+	// a request trace_id from the caller's context.
+	logger.Log(context.Background(), events.JobFailed(dberr.Sprintf("%s", dberr.IdentOf(id)), jobKindMsg(kind)))
 }

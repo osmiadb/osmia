@@ -427,13 +427,20 @@ func TestDropTableCascadeEmitsJobStateChangedKilled(t *testing.T) {
 	jobID := sj.GetJobId()
 	cl.execDDL(t, sqlStep("DROP TABLE drop_log_t CASCADE"))
 
-	lines := awaitLogLines(t, s.p, 1, func(l outputLine) bool {
+	runningLines := awaitLogLines(t, s.p, 1, func(l outputLine) bool {
+		return l.fields["event"] == "job_state_changed" &&
+			l.fields["job_id"] == jobID &&
+			l.fields["kind"] == "DML" &&
+			l.fields["state"] == "RUNNING"
+	})
+	checkLogLine(t, defined, runningLines[0])
+	killedLines := awaitLogLines(t, s.p, 1, func(l outputLine) bool {
 		return l.fields["event"] == "job_state_changed" &&
 			l.fields["job_id"] == jobID &&
 			l.fields["kind"] == "DML" &&
 			l.fields["state"] == "KILLED"
 	})
-	checkLogLine(t, defined, lines[0])
+	checkLogLine(t, defined, killedLines[0])
 	if code := s.stop(t); code != 0 {
 		t.Fatalf("osmia exited with %d after SIGTERM, want 0", code)
 	}

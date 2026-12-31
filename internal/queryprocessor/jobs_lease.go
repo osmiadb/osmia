@@ -113,14 +113,13 @@ func EmitDropKillEvents(ctx context.Context, proc *Processor, killed []KilledJob
 	if proc == nil || proc.logger == nil || len(killed) == 0 {
 		return
 	}
-	eventCtx := context.WithoutCancel(ctx)
 	for _, kj := range killed {
 		switch e := kj.Event.(type) {
 		case jobfmt.NoJobEvent, nil:
 		case jobfmt.EventStateChanged:
-			emitJobStateChanged(eventCtx, proc.logger, e.ID, e.Kind, e.State)
+			emitJobStateChanged(ctx, proc.logger, e.ID, e.Kind, e.State)
 		case jobfmt.EventFailed:
-			emitJobFailed(eventCtx, proc.logger, e.ID, e.Kind)
+			emitJobFailed(ctx, proc.logger, e.ID, e.Kind)
 		}
 	}
 }

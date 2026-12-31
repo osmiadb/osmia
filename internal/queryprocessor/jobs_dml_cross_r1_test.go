@@ -395,7 +395,7 @@ func TestLegacyDDLCursorAtBucketZero(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	w, werr := nextBucketWork(vCheck.Scan, upperOwned, tbl.ID, tt, j, true)
+	w, werr := nextBucketWork(shardmap.GlobalID, vCheck.Scan, upperOwned, tbl.ID, tt, j, true)
 	_ = vCheck.Close()
 	if werr != nil {
 		t.Fatal(werr)

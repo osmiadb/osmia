@@ -267,8 +267,8 @@ func TestR3DropFailsWhenResumeWriteFails(t *testing.T) {
 	}}
 
 	err := r2Drop(t.Context(), l, "DROP TABLE a CASCADE")
-	if err == nil || !strings.Contains(err.Error(), "decode job record") {
-		t.Fatalf("DROP TABLE a CASCADE = %v, want a job record decode error", err)
+	if _, ok := errors.AsType[*UnreadableJobStateError](err); !ok || !strings.Contains(err.Error(), j.String()) {
+		t.Fatalf("DROP TABLE a CASCADE = %T (%v), want *UnreadableJobStateError naming %s", err, err, j)
 	}
 	if got := mustTable(t, l, "a").ID; got != newTblID {
 		t.Fatalf("table a ID = %v, want %v", got, newTblID)

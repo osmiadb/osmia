@@ -15,7 +15,6 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -173,9 +172,13 @@ func (c *JobCoordinator) readShardJobSnapshot(shardID ids.ShardID, startFrom opt
 			tag:   keys.Job.Tag(),
 			end:   keys.Job.End(),
 			visit: func(key, value []byte) error {
+				jid, kerr := keyspace.DecodeJobKey(key)
+				if kerr != nil {
+					return unreadableKey(shardID, keys.Job, kerr)
+				}
 				sum, derr := jobfmt.DecodeJobRecordSummary(value)
 				if derr != nil {
-					return derr
+					return unreadableJobRecord(shardID, keys.Job, opt.Some(jid), derr)
 				}
 				sz := int64(len(key) + len(value))
 				chunk.Counts.RecordBytes += uint64(sz)
@@ -205,9 +208,13 @@ func (c *JobCoordinator) readShardJobSnapshot(shardID ids.ShardID, startFrom opt
 			tag:   keys.ActiveDmlJob.Tag(),
 			end:   keys.ActiveDmlJob.End(),
 			visit: func(key, value []byte) error {
+				_, jid, kerr := keyspace.DecodeActiveDmlJobKey(key)
+				if kerr != nil {
+					return unreadableKey(shardID, keys.ActiveDmlJob, kerr)
+				}
 				sum, derr := jobfmt.DecodeJobRecordSummary(value)
 				if derr != nil {
-					return derr
+					return unreadableJobRecord(shardID, keys.ActiveDmlJob, opt.Some(jid), derr)
 				}
 				chunk.Counts.RecordBytes += uint64(len(key) + len(value))
 				countJobState(&chunk.Counts, sum.State)
@@ -221,11 +228,11 @@ func (c *JobCoordinator) readShardJobSnapshot(shardID ids.ShardID, startFrom opt
 			visit: func(key, value []byte) error {
 				kt, jid, derr := keyspace.DecodeTenantJobKey(key)
 				if derr != nil {
-					return derr
+					return unreadableKey(shardID, keys.TenantJob, derr)
 				}
 				sum, derr := jobfmt.DecodeJobRecordSummary(value)
 				if derr != nil {
-					return derr
+					return unreadableJobRecord(shardID, keys.TenantJob, opt.Some(jid), derr)
 				}
 				sz := int64(len(key) + len(value))
 				chunk.Counts.RecordBytes += uint64(sz)
@@ -326,7 +333,7 @@ func (c *JobCoordinator) DeleteShardJobs(ctx context.Context, shardID ids.ShardI
 		tx := p.newTxWithShared(s, nil, newRequest(ctx, tenant.Key{}))
 		// Reading ControlState through tx adds ControlStateKey to req.Reads so
 		// a concurrent pause aborts commitCatalog instead of rebuilding in place.
-		ctrl, cerr := catalog.Get(func(k []byte) ([]byte, bool, error) { return tx.Get(nil, k) }).ControlState()
+		ctrl, cerr := readControlState(shardID, func(k []byte) ([]byte, bool, error) { return tx.Get(nil, k) })
 		if cerr != nil {
 			return 0, false, abort(tx, cerr)
 		}
@@ -356,7 +363,11 @@ func (c *JobCoordinator) DeleteShardJobs(ctx context.Context, shardID ids.ShardI
 			}
 			rec, derr := jobfmt.DecodeJobRecord(raw)
 			if derr != nil {
-				return 0, false, abort(tx, derr)
+				ks := keys.Job
+				if ref.Tenant.HasTenant() {
+					ks = keys.TenantJob
+				}
+				return 0, false, abort(tx, unreadableJobRecord(shardID, ks, opt.Some(ref.ID), derr))
 			}
 			if rec.Spec == nil || !rec.State().IsTerminal(rec.Spec.Kind()) {
 				continue
@@ -385,7 +396,10 @@ func (c *JobCoordinator) DeleteShardJobs(ctx context.Context, shardID ids.ShardI
 			return 0, false, tx.Close()
 		}
 		_, cerr = p.commitCatalog(ctx, tx, p.adj.Commit, commitrequest.DiskFullAllowInternal, nil)
-		if cf, isConflict := errors.AsType[conflictError](cerr); isConflict && ctx.Err() == nil {
+		if cf, isConflict := errors.AsType[conflictError](cerr); isConflict {
+			if ctx.Err() != nil {
+				return 0, false, ctx.Err()
+			}
 			seen = max(seen, cf.last)
 			continue
 		}

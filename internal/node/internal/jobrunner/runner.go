@@ -17,7 +17,20 @@
 //   - When Meta acquires leadership (WakeShard(meta, true)), every Data Shard
 //     worker is woken so DML workers stalled on Meta unavailability resume
 //     immediately; when a Data Shard still leads and receives NotLeader from a
-//     Meta dependency, it retries with retryInterval backoff.
+//     Meta dependency, it retries with exponential backoff per retry scope.
+//   - Every step classifies nested error trees in severity order
+//     (sevFatal > sevUnreadable > sevDefect > sevJob > sevDiskFull > sevRetry >
+//     sevLeader), stopping the process on fatal, unreadable, and defect errors
+//     with the winning branch. Job-class reasons convert to sevRetry outside
+//     PromoteDDLJob and FinalizeDDLJob.
+//   - Retries are isolated across pauseBackoff, listBackoff, sweepBackoff,
+//     catSyncBackoff (paired with monotonic pendingCatSyncVer),
+//     settlementBackoff, and jobBackoff, using monotonic executor time.
+//     ResetTerm increments backoffGen and clears backoff deadlines without
+//     zeroing pendingCatSyncVer; stale in-flight completions drop their
+//     backoff update and return background.Now().
+//   - Intentional chunk stop cancellation uses context.WithCancelCause with
+//     errChunkStopped; bare remote context.Canceled backs off.
 //   - While ControlState.BackgroundPaused is true, both the Meta stage driver
 //     and every Data Shard worker quiesce silently without errors, logs, or
 //     orphan progress deletes.
@@ -67,6 +80,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -94,6 +108,7 @@ const (
 type Config struct {
 	WaitFor                 func(ids.EpochMicros) time.Duration
 	SyncAllTo               func(ctx context.Context, version logentry.LSN) error
+	MetaCatalogVersion      func() logentry.LSN
 	MetaLeading             func() bool
 	ShardLeading            func(shardID ids.ShardID) bool
 	IsBackgroundPaused      func(ctx context.Context) (bool, error)
@@ -116,7 +131,10 @@ type Config struct {
 	ReportChunkError func(ctx context.Context, shardID ids.ShardID, jobID ids.JobID, err error)
 	// ReportRetentionError records a non-LEADER_UNAVAILABLE error of a
 	// retention step that retries with backoff.
-	ReportRetentionError        func(ctx context.Context, shardID ids.ShardID, err error)
+	ReportRetentionError func(ctx context.Context, shardID ids.ShardID, err error)
+	// ReportRetryError records an operational error that retries with backoff
+	// under scope.
+	ReportRetryError            func(ctx context.Context, shardID ids.ShardID, scope dberr.ConstMsg, jobID opt.Val[ids.JobID], delay time.Duration, err error)
 	ReadShardJobSnapshot        func(ctx context.Context, shardID ids.ShardID) (queryprocessor.JobShardSnapshot, error)
 	ReadShardJobSnapshotChunk   func(ctx context.Context, shardID ids.ShardID, startFrom opt.Val[queryprocessor.JobScanCursor], limit int) (queryprocessor.JobShardSnapshotChunk, error)
 	DeleteShardJobs             func(ctx context.Context, shardID ids.ShardID, jobs []queryprocessor.FinishedJobRef) (deleted int, backgroundOff bool, err error)
@@ -138,17 +156,20 @@ type shardWorker struct {
 	task        atomic.Pointer[background.Task]
 	retention   *retentionWorker
 	sweepNeeded atomic.Bool
+	scope       retryScope
 
-	mu                 sync.Mutex
-	last               taskCursor
-	lastDML            taskCursor
-	lastCrossDML       taskCursor
-	turnKind           uint8
-	chunkSizes         map[ids.JobID]int
-	dmlChunkSizes      map[ids.JobID]int
-	crossDMLChunkSizes map[ids.JobID]int
-	singleConflicts    map[ids.JobID]int
-	consecutiveYields  int
+	mu                      sync.Mutex
+	last                    taskCursor
+	lastDML                 taskCursor
+	lastCrossDML            taskCursor
+	turnKind                uint8
+	chunkSizes              map[ids.JobID]int
+	dmlChunkSizes           map[ids.JobID]int
+	crossDMLChunkSizes      map[ids.JobID]int
+	singleConflicts         map[ids.JobID]int
+	dmlSingleConflicts      map[ids.JobID]int
+	crossDMLSingleConflicts map[ids.JobID]int
+	consecutiveYields       int
 }
 
 // Runner owns the Meta DDL stage driver, per-shard single-worker round-robin
@@ -159,6 +180,7 @@ type Runner struct {
 	stopOnFailure func(error)
 	cfg           atomic.Pointer[Config]
 	metaTask      atomic.Pointer[background.Task]
+	metaScope     retryScope
 	metaRetention *retentionWorker
 	workers       []*shardWorker
 	byID          map[ids.ShardID]*shardWorker
@@ -167,20 +189,23 @@ type Runner struct {
 }
 
 // New constructs a Runner shell without registering background tasks.
-// WakeMeta, WakeShard, WakeRetention, InvalidateJobMetrics, WakeAll, and Close
-// are safe no-ops before Start.
+// WakeMeta, WakeShard, WakeRetention, InvalidateJobMetrics, ResetTerm, WakeAll,
+// and Close are safe no-ops before Start.
 func New(executor *background.Executor, dataShardIDs []ids.ShardID, stopOnFailure func(error)) *Runner {
 	idsCopy := slices.Clone(dataShardIDs)
 	workers := make([]*shardWorker, len(idsCopy))
 	byID := make(map[ids.ShardID]*shardWorker, len(idsCopy))
 	for i, sid := range idsCopy {
 		w := &shardWorker{
-			shardID:            sid,
-			retention:          newRetentionWorker(sid),
-			chunkSizes:         map[ids.JobID]int{},
-			dmlChunkSizes:      map[ids.JobID]int{},
-			crossDMLChunkSizes: map[ids.JobID]int{},
-			singleConflicts:    map[ids.JobID]int{},
+			shardID:                 sid,
+			retention:               newRetentionWorker(sid),
+			scope:                   newRetryScope(sid, executor),
+			chunkSizes:              map[ids.JobID]int{},
+			dmlChunkSizes:           map[ids.JobID]int{},
+			crossDMLChunkSizes:      map[ids.JobID]int{},
+			singleConflicts:         map[ids.JobID]int{},
+			dmlSingleConflicts:      map[ids.JobID]int{},
+			crossDMLSingleConflicts: map[ids.JobID]int{},
 		}
 		w.sweepNeeded.Store(true)
 		workers[i] = w
@@ -190,6 +215,7 @@ func New(executor *background.Executor, dataShardIDs []ids.ShardID, stopOnFailur
 		executor:      executor,
 		dataShardIDs:  idsCopy,
 		stopOnFailure: stopOnFailure,
+		metaScope:     newRetryScope(shardmap.MetaID, executor),
 		metaRetention: newRetentionWorker(shardmap.MetaID),
 		workers:       workers,
 		byID:          byID,
@@ -197,11 +223,14 @@ func New(executor *background.Executor, dataShardIDs []ids.ShardID, stopOnFailur
 	}
 }
 
-// Start binds cfg, registers the Meta DDL stage driver, per-shard backfill
-// tasks, and per-shard retention tasks, and wakes them for initial discovery
-// and cleanup.
+// Start binds cfg, seeds pendingCatSyncVer synchronously when Meta is leading,
+// registers the Meta DDL stage driver, per-shard backfill tasks, and per-shard
+// retention tasks, and wakes them for initial discovery and cleanup.
 func (r *Runner) Start(cfg Config) {
 	r.cfg.Store(&cfg)
+	if cfg.MetaLeading() {
+		r.seedMetaCatSync(&cfg, r.metaScope.gen())
+	}
 	r.metaTask.Store(r.executor.Register("job ddl coordinator", background.Autonomous, r.metaStep, r.stopOnFailure))
 	r.metaRetention.task.Store(r.executor.Register("job retention "+string(r.metaRetention.shardID), background.Maintenance, func(ctx context.Context) (background.Next, error) {
 		return r.retentionStep(ctx, r.metaRetention)
@@ -215,6 +244,35 @@ func (r *Runner) Start(cfg Config) {
 		}, r.stopOnFailure))
 	}
 	r.WakeAll()
+}
+
+func (r *Runner) seedMetaCatSync(cfg *Config, gen uint64) {
+	ver := cfg.MetaCatalogVersion()
+	r.metaScope.raiseCatSyncIfGen(gen, ver)
+}
+
+// ResetTerm increments backoffGen and clears backoff deadlines for shardID
+// (Meta plus every Data Shard worker for shardmap.MetaID, or that Data Shard
+// worker alone) while preserving pendingCatSyncVer, and synchronously re-seeds
+// Meta's pendingCatSyncVer from cfg.MetaCatalogVersion outside locks. It is a
+// no-op on a nil Runner.
+func (r *Runner) ResetTerm(shardID ids.ShardID) {
+	if r == nil {
+		return
+	}
+	if shardID == shardmap.MetaID {
+		gen := r.metaScope.resetTerm()
+		for _, w := range r.workers {
+			w.scope.resetTerm()
+		}
+		if cfg := r.cfg.Load(); cfg != nil {
+			r.seedMetaCatSync(cfg, gen)
+		}
+		return
+	}
+	if w, ok := r.byID[shardID]; ok {
+		w.scope.resetTerm()
+	}
 }
 
 // WakeMeta wakes the Meta DDL stage driver without invalidating or waking

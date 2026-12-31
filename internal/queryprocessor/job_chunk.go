@@ -224,7 +224,7 @@ func (c *JobCoordinator) ExecuteDDLChunk(ctx context.Context, shardID ids.ShardI
 	if err != nil {
 		return classifyChunkError(err, maxRows)
 	}
-	ctrl, err := catalog.Get(s.Get).ControlState()
+	ctrl, err := readControlState(shardID, s.Get)
 	if err != nil {
 		return nil, errors.Join(err, s.Close())
 	}
@@ -233,7 +233,7 @@ func (c *JobCoordinator) ExecuteDDLChunk(ctx context.Context, shardID ids.ShardI
 	}
 
 	catReader := s.Catalog().Reader(s.Get)
-	desc, found, err := catReader.Descriptor(task.TableID)
+	desc, found, err := readJobDescriptor(shardID, catReader, task.TableID)
 	if err != nil {
 		return nil, errors.Join(err, s.Close())
 	}
@@ -254,7 +254,7 @@ func (c *JobCoordinator) ExecuteDDLChunk(ctx context.Context, shardID ids.ShardI
 	}
 	backfill, err := prepareBackfillTarget(catReader, s.Scan, tbl, tableNameStr, tableName, task.Target)
 	if err != nil {
-		return nil, errors.Join(err, s.Close())
+		return nil, errors.Join(wrapCatalogErr(shardID, err), s.Close())
 	}
 
 	if tbl.HasTenant() {
@@ -289,7 +289,7 @@ func (c *JobCoordinator) ExecuteDDLChunk(ctx context.Context, shardID ids.ShardI
 	if hasProg {
 		prog, derr := jobfmt.DecodeJobProgress(progRaw)
 		if derr != nil {
-			return nil, derr
+			return nil, unreadableJobProgress(shardID, task.TenantTypeID, 0, task.JobID, derr)
 		}
 		processedRows = prog.ProcessedRows
 		switch cur := prog.Cursor.(type) {
@@ -387,7 +387,7 @@ func (c *JobCoordinator) ExecuteDDLChunk(ctx context.Context, shardID ids.ShardI
 		if ignoreStopFence {
 			return ChunkConflict{LastLSN: ans.Catalog}, nil
 		}
-		target, ferr := checkChunkFenceAt(ctx, p, task, ans.Catalog)
+		target, ferr := checkChunkFenceAt(ctx, p, shardID, task, ans.Catalog)
 		if errors.Is(ferr, rowwrite.ErrChunkFenceChanged) {
 			return ChunkFenceChanged{}, nil
 		}
@@ -432,7 +432,7 @@ func (c *JobCoordinator) executeTenantDDLChunk(
 	}
 	tt := tbl.TenantTypeID()
 	owned := ownedBuckets(c.meta.sharedRefs.IsMultiShard(), sm, shardID, tt)
-	work, err := nextBucketWork(s.Scan, owned, task.TableID, tt, task.JobID, true)
+	work, err := nextBucketWork(shardID, s.Scan, owned, task.TableID, tt, task.JobID, true)
 	if err != nil {
 		return nil, errors.Join(err, s.Close())
 	}
@@ -477,7 +477,7 @@ func (c *JobCoordinator) executeTenantDDLChunk(
 		if _, rerr := checkEmptySpanInTx(tx, w.rangeStart, w.rangeEnd); rerr != nil {
 			return classifyChunkError(rerr, maxRows)
 		}
-		entries, eerr := scanJobProgressOnView(s.Scan, tt, task.JobID)
+		entries, eerr := scanJobProgressOnView(shardID, s.Scan, tt, task.JobID)
 		if eerr != nil {
 			return nil, eerr
 		}
@@ -530,7 +530,7 @@ func (c *JobCoordinator) executeTenantDDLChunk(
 			if foundCur {
 				cur, derr := jobfmt.DecodeJobRowCursor(rawCur)
 				if derr != nil {
-					return nil, derr
+					return nil, unreadableJobRowCursor(shardID, task.JobID, derr)
 				}
 				resumePK = cur.PrimaryKey
 				tenantDone = cur.ProcessedRows
@@ -687,7 +687,7 @@ func (c *JobCoordinator) executeTenantDDLChunk(
 		if ignoreStopFence {
 			return ChunkConflict{LastLSN: ans.Catalog}, nil
 		}
-		target, ferr := checkChunkFenceAt(ctx, p, task, ans.Catalog)
+		target, ferr := checkChunkFenceAt(ctx, p, shardID, task, ans.Catalog)
 		if errors.Is(ferr, rowwrite.ErrChunkFenceChanged) {
 			return ChunkFenceChanged{}, nil
 		}
@@ -821,7 +821,7 @@ func classifyChunkError(err error, maxRows int) (ChunkOutcome, error) {
 	return nil, err
 }
 
-func checkChunkFenceAt(ctx context.Context, p *Processor, task PendingDDLTask, lsn logentry.LSN) (logentry.LSN, error) {
+func checkChunkFenceAt(ctx context.Context, p *Processor, shardID ids.ShardID, task PendingDDLTask, lsn logentry.LSN) (logentry.LSN, error) {
 	committed, err := p.readLSN(ctx)
 	if err != nil {
 		return 0, err
@@ -836,7 +836,7 @@ func checkChunkFenceAt(ctx context.Context, p *Processor, task PendingDDLTask, l
 	}
 	v := p.catalogs.Take(view.CatalogVersion())
 	cat := v.Reader(view.Get)
-	desc, found, err := cat.Descriptor(task.TableID)
+	desc, found, err := readJobDescriptor(shardID, cat, task.TableID)
 	if err == nil {
 		if !found {
 			err = rowwrite.ErrChunkFenceChanged

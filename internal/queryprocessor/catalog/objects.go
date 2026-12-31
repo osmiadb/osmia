@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"errors"
 	"fmt"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -13,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -440,23 +442,65 @@ func ListObjects[T Listable](scan Scan, get Get) ([]Named[T], error) {
 		}
 		nsID, err := types.ParseName("schema", namespace)
 		if err != nil {
-			return err
+			return &CorruptObjectError{
+				Failure: CorruptInvalidSchemaName{NamespaceID: ns.ID},
+				Cause:   err,
+			}
 		}
 		return scan.Names(ns.ID, func(name string, target NameTarget) error {
 			if target.Kind != kind {
 				return nil
 			}
+			objID, nameErr := types.ParseName("object", name)
 			d, found, err := get.Descriptor(target.ID)
 			if err != nil {
+				if ce, isCorrupt := errors.AsType[*CorruptObjectError](err); isCorrupt {
+					if cd, isDesc := ce.Failure.(CorruptDescriptor); isDesc && !cd.Context.IsSome() {
+						nameOpt := opt.None[types.ValidName]()
+						if nameErr == nil {
+							nameOpt = opt.Some(objID)
+						}
+						return &CorruptObjectError{
+							Failure: CorruptDescriptor{
+								ObjectID: cd.ObjectID,
+								Context: opt.Some(CorruptObjectContext{
+									Kind:   kind,
+									Schema: nsID,
+									Name:   nameOpt,
+								}),
+							},
+							Cause: ce,
+						}
+					}
+				}
 				return err
 			}
 			def, ok := d.(T)
 			if !found || !ok {
-				return fmt.Errorf("the name of the %s %d names no definition of a %s", kind, target.ID, kind)
+				nameOpt := opt.None[types.ValidName]()
+				if nameErr == nil {
+					nameOpt = opt.Some(objID)
+				}
+				return &CorruptObjectError{
+					Failure: CorruptMissingDefinition{
+						ObjectID: target.ID,
+						Kind:     kind,
+						Schema:   nsID,
+						Name:     nameOpt,
+					},
+					Cause: fmt.Errorf("the name of the %s %d names no definition of a %s", kind, target.ID, kind),
+				}
 			}
-			objID, err := types.ParseName("object", name)
-			if err != nil {
-				return err
+			if nameErr != nil {
+				return &CorruptObjectError{
+					Failure: CorruptInvalidObjectName{
+						NamespaceID: ns.ID,
+						ObjectID:    target.ID,
+						Kind:        kind,
+						Schema:      nsID,
+					},
+					Cause: nameErr,
+				}
 			}
 			out = append(out, Named[T]{Namespace: namespace, Name: name, NameIdent: dberr.Qualified(dberr.IdentOf(nsID), dberr.IdentOf(objID)), Def: def})
 			return nil

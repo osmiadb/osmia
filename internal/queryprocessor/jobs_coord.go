@@ -176,7 +176,7 @@ func (c *JobCoordinator) IsShardBackgroundPaused(_ context.Context, shardID ids.
 		return false, snapshots.StateStopped()
 	}
 	defer func() { retErr = errors.Join(retErr, v.Close()) }()
-	state, err := catalog.Get(v.Get).ControlState()
+	state, err := readControlState(shardID, v.Get)
 	return state.BackgroundPaused, err
 }
 
@@ -207,17 +207,21 @@ func (c *JobCoordinator) ListActiveMetaDDLJobs(_ context.Context) (out []MetaDDL
 	cv := c.meta.catalogs.Take(catVer)
 	defer c.meta.catalogs.Release(cv)
 	cat := cv.Reader(v.Get)
-	err = v.Scan(keys.Job.Tag(), keys.Job.End(), func(_, value []byte) error {
+	err = v.Scan(keys.Job.Tag(), keys.Job.End(), func(key, value []byte) error {
+		jid, kerr := keyspace.DecodeJobKey(key)
+		if kerr != nil {
+			return unreadableKey(shardmap.MetaID, keys.Job, kerr)
+		}
 		sum, derr := jobfmt.DecodeJobRecordSummary(value)
 		if derr != nil {
-			return derr
+			return unreadableJobRecord(shardmap.MetaID, keys.Job, opt.Some(jid), derr)
 		}
 		if sum.State.IsTerminal(sum.Kind) {
 			return nil
 		}
 		rec, derr := jobfmt.DecodeJobRecord(value)
 		if derr != nil {
-			return derr
+			return unreadableJobRecord(shardmap.MetaID, keys.Job, opt.Some(jid), derr)
 		}
 		spec, isDDL := rec.Spec.(jobfmt.DDLJobSpec)
 		if !isDDL {
@@ -237,7 +241,7 @@ func (c *JobCoordinator) ListActiveMetaDDLJobs(_ context.Context) (out []MetaDDL
 // cat holds at catalog version catVer.
 func metaDDLJobOf(cat catalog.Reader, catVer logentry.LSN, rec jobfmt.JobRecord, spec jobfmt.DDLJobSpec) (MetaDDLJob, error) {
 	entry := MetaDDLJob{Record: rec, Spec: spec, MetaCatalogVersion: catVer}
-	d, found, err := cat.Descriptor(spec.TableID)
+	d, found, err := readJobDescriptor(shardmap.MetaID, cat, spec.TableID)
 	if err != nil || !found {
 		return entry, err
 	}
@@ -263,7 +267,7 @@ func (c *JobCoordinator) activeDDLJobSpec(jobID ids.JobID) (spec opt.Val[jobfmt.
 	}
 	rec, err := jobfmt.DecodeJobRecord(raw)
 	if err != nil {
-		return opt.None[jobfmt.DDLJobSpec](), err
+		return opt.None[jobfmt.DDLJobSpec](), unreadableJobRecord(shardmap.MetaID, keys.Job, opt.Some(jobID), err)
 	}
 	ddlSpec, isDDL := rec.Spec.(jobfmt.DDLJobSpec)
 	ignoreStopFence := testport.Enabled && testport.Defect(testport.DefectJobChunkIgnoresStopFence)
@@ -288,7 +292,7 @@ func (c *JobCoordinator) ListShardPendingDDL(ctx context.Context, shardID ids.Sh
 	}
 	tables, err := listTablesCtx(ctx, v.Scan, v.Get)
 	if err != nil {
-		return nil, errors.Join(err, v.Close())
+		return nil, errors.Join(wrapCatalogErr(shardID, err), v.Close())
 	}
 	isGlobal := shardID == shardmap.GlobalID
 	type matchedTarget struct {
@@ -357,7 +361,7 @@ func (c *JobCoordinator) ListShardPendingDDL(ctx context.Context, shardID ids.Sh
 					return nil, errors.Join(serr, v.Close())
 				}
 				owned := ownedBuckets(c.meta.sharedRefs.IsMultiShard(), sm, shardID, tbl.TenantTypeID())
-				entries, eerr := scanJobProgressOnView(v.Scan, tbl.TenantTypeID(), hdr.JobID)
+				entries, eerr := scanJobProgressOnView(shardID, v.Scan, tbl.TenantTypeID(), hdr.JobID)
 				if eerr != nil {
 					return nil, errors.Join(eerr, v.Close())
 				}
@@ -372,7 +376,7 @@ func (c *JobCoordinator) ListShardPendingDDL(ctx context.Context, shardID ids.Sh
 				if found {
 					prog, derr := jobfmt.DecodeJobProgress(raw)
 					if derr != nil {
-						return nil, errors.Join(derr, v.Close())
+						return nil, errors.Join(unreadableJobProgress(shardID, tbl.TenantTypeID(), 0, hdr.JobID, derr), v.Close())
 					}
 					if cur, done := prog.Cursor.(jobfmt.CursorBucketDone); done && cur.ThroughBucket >= keyspace.BucketCount-1 {
 						continue
@@ -420,7 +424,7 @@ func (c *JobCoordinator) ReadShardProgress(_ context.Context, shardID ids.ShardI
 			return zero, false, errors.Join(serr, v.Close())
 		}
 		owned := ownedBuckets(c.meta.sharedRefs.IsMultiShard(), sm, shardID, tenantTypeID)
-		entries, eerr := scanJobProgressOnView(v.Scan, tenantTypeID, jobID)
+		entries, eerr := scanJobProgressOnView(shardID, v.Scan, tenantTypeID, jobID)
 		if cerr := v.Close(); cerr != nil {
 			return zero, false, errors.Join(eerr, cerr)
 		}
@@ -455,7 +459,7 @@ func (c *JobCoordinator) ReadShardProgress(_ context.Context, shardID ids.ShardI
 	}
 	prog, err := jobfmt.DecodeJobProgress(raw)
 	if err != nil {
-		return zero, false, err
+		return zero, false, unreadableJobProgress(shardID, tenantTypeID, 0, jobID, err)
 	}
 	return prog, true, nil
 }
@@ -495,7 +499,7 @@ func (c *JobCoordinator) CheckDDLJobPrivilege(ctx context.Context, jobID ids.Job
 		return false, nil
 	}
 	if !jobID.IsZero() {
-		d, dfound, derr := s.Catalog().Reader(s.Get).Descriptor(spec.TableID)
+		d, dfound, derr := readJobDescriptor(shardmap.MetaID, s.Catalog().Reader(s.Get), spec.TableID)
 		if derr != nil {
 			return false, derr
 		}
@@ -565,7 +569,10 @@ func (c *JobCoordinator) PromoteDDLJob(ctx context.Context, jobID ids.JobID, tab
 	var seen logentry.LSN
 	for {
 		res, err := c.promoteDDLJobOnce(ctx, jobID, tableID, expectedStage, seen)
-		if cf, ok := errors.AsType[conflictError](err); ok && ctx.Err() == nil {
+		if cf, ok := errors.AsType[conflictError](err); ok {
+			if ctx.Err() != nil {
+				return StageTransitionResult{}, ctx.Err()
+			}
 			seen = max(seen, cf.last)
 			continue
 		}
@@ -585,7 +592,7 @@ func (c *JobCoordinator) promoteDDLJobOnce(ctx context.Context, jobID ids.JobID,
 			retErr = errors.Join(retErr, tx.Close())
 		}
 	}()
-	ctrl, err := catalog.Get(func(k []byte) ([]byte, bool, error) { return tx.Get(nil, k) }).ControlState()
+	ctrl, err := readControlState(shardmap.MetaID, func(k []byte) ([]byte, bool, error) { return tx.Get(nil, k) })
 	if err != nil {
 		return StageTransitionResult{}, err
 	}
@@ -602,7 +609,7 @@ func (c *JobCoordinator) promoteDDLJobOnce(ctx context.Context, jobID ids.JobID,
 	if rec.State() == jobfmt.JobStatePaused {
 		return StageTransitionResult{Paused: true}, nil
 	}
-	oldTbl, found, err := exec.OnlineDDLTable(tx, tableID)
+	oldTbl, found, err := readJobTable(shardmap.MetaID, tx, tableID)
 	if err != nil || !found {
 		return StageTransitionResult{NotFound: !found}, err
 	}
@@ -637,7 +644,10 @@ func (c *JobCoordinator) FinalizeDDLJob(ctx context.Context, jobID ids.JobID, ta
 	var seen logentry.LSN
 	for {
 		res, err := c.finalizeDDLJobOnce(ctx, jobID, tableID, processedRows, seen)
-		if cf, ok := errors.AsType[conflictError](err); ok && ctx.Err() == nil {
+		if cf, ok := errors.AsType[conflictError](err); ok {
+			if ctx.Err() != nil {
+				return StageTransitionResult{}, ctx.Err()
+			}
 			seen = max(seen, cf.last)
 			continue
 		}
@@ -657,7 +667,7 @@ func (c *JobCoordinator) finalizeDDLJobOnce(ctx context.Context, jobID ids.JobID
 			retErr = errors.Join(retErr, tx.Close())
 		}
 	}()
-	ctrl, err := catalog.Get(func(k []byte) ([]byte, bool, error) { return tx.Get(nil, k) }).ControlState()
+	ctrl, err := readControlState(shardmap.MetaID, func(k []byte) ([]byte, bool, error) { return tx.Get(nil, k) })
 	if err != nil {
 		return StageTransitionResult{}, err
 	}
@@ -674,7 +684,7 @@ func (c *JobCoordinator) finalizeDDLJobOnce(ctx context.Context, jobID ids.JobID
 	if rec.State() == jobfmt.JobStatePaused {
 		return StageTransitionResult{Paused: true}, nil
 	}
-	oldTbl, found, err := exec.OnlineDDLTable(tx, tableID)
+	oldTbl, found, err := readJobTable(shardmap.MetaID, tx, tableID)
 	if err != nil || !found {
 		return StageTransitionResult{NotFound: !found}, err
 	}
@@ -729,7 +739,10 @@ func (c *JobCoordinator) FailDDLJob(ctx context.Context, jobID ids.JobID, tableI
 	var seen logentry.LSN
 	for {
 		res, err := c.failDDLJobOnce(ctx, jobID, tableID, reason, message, seen)
-		if cf, ok := errors.AsType[conflictError](err); ok && ctx.Err() == nil {
+		if cf, ok := errors.AsType[conflictError](err); ok {
+			if ctx.Err() != nil {
+				return StageTransitionResult{}, ctx.Err()
+			}
 			seen = max(seen, cf.last)
 			continue
 		}
@@ -749,7 +762,7 @@ func (c *JobCoordinator) failDDLJobOnce(ctx context.Context, jobID ids.JobID, ta
 			retErr = errors.Join(retErr, tx.Close())
 		}
 	}()
-	ctrl, err := catalog.Get(func(k []byte) ([]byte, bool, error) { return tx.Get(nil, k) }).ControlState()
+	ctrl, err := readControlState(shardmap.MetaID, func(k []byte) ([]byte, bool, error) { return tx.Get(nil, k) })
 	if err != nil {
 		return StageTransitionResult{}, err
 	}
@@ -766,7 +779,7 @@ func (c *JobCoordinator) failDDLJobOnce(ctx context.Context, jobID ids.JobID, ta
 	if rec.State() == jobfmt.JobStatePaused {
 		return StageTransitionResult{Paused: true}, nil
 	}
-	oldTbl, foundTbl, err := exec.OnlineDDLTable(tx, tableID)
+	oldTbl, foundTbl, err := readJobTable(shardmap.MetaID, tx, tableID)
 	if err != nil {
 		return StageTransitionResult{}, err
 	}
@@ -815,7 +828,10 @@ func (c *JobCoordinator) UpdateJobProgress(ctx context.Context, jobID ids.JobID,
 	var seen logentry.LSN
 	for {
 		err := c.updateJobProgressOnce(ctx, jobID, processedRows, seen)
-		if cf, ok := errors.AsType[conflictError](err); ok && ctx.Err() == nil {
+		if cf, ok := errors.AsType[conflictError](err); ok {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			seen = max(seen, cf.last)
 			continue
 		}
@@ -835,7 +851,7 @@ func (c *JobCoordinator) updateJobProgressOnce(ctx context.Context, jobID ids.Jo
 			retErr = errors.Join(retErr, tx.Close())
 		}
 	}()
-	ctrl, err := catalog.Get(func(k []byte) ([]byte, bool, error) { return tx.Get(nil, k) }).ControlState()
+	ctrl, err := readControlState(shardmap.MetaID, func(k []byte) ([]byte, bool, error) { return tx.Get(nil, k) })
 	if err != nil || (ctrl.BackgroundPaused && (!testport.Enabled || !testport.Defect(testport.DefectJobRunsWhileBackgroundPaused))) {
 		return err
 	}
@@ -884,13 +900,17 @@ func (c *JobCoordinator) SweepOrphanProgress(ctx context.Context, shardID ids.Sh
 		if err != nil {
 			return opt.None[int](), snapshots.StateStopped()
 		}
-		ctrl, err := catalog.Get(mv.Get).ControlState()
+		ctrl, err := readControlState(shardmap.MetaID, mv.Get)
 		active := make(map[ids.JobID]struct{})
 		if err == nil && !ctrl.BackgroundPaused {
-			err = mv.Scan(keys.Job.Tag(), keys.Job.End(), func(_, value []byte) error {
+			err = mv.Scan(keys.Job.Tag(), keys.Job.End(), func(key, value []byte) error {
+				jid, kerr := keyspace.DecodeJobKey(key)
+				if kerr != nil {
+					return unreadableKey(shardmap.MetaID, keys.Job, kerr)
+				}
 				rec, derr := jobfmt.DecodeJobRecord(value)
 				if derr != nil {
-					return derr
+					return unreadableJobRecord(shardmap.MetaID, keys.Job, opt.Some(jid), derr)
 				}
 				if rec.Spec == nil || !rec.State().IsTerminal(rec.Spec.Kind()) {
 					active[rec.ID] = struct{}{}
@@ -926,7 +946,7 @@ func (c *JobCoordinator) SweepOrphanProgress(ctx context.Context, shardID ids.Sh
 			if serr := scan(keys.JobProgress.Tag(), keys.JobProgress.End(), func(key, _ []byte) error {
 				_, _, jid, derr := keyspace.DecodeJobProgressKey(key)
 				if derr != nil {
-					return derr
+					return unreadableKey(shardID, keys.JobProgress, derr)
 				}
 				if _, ok := active[jid]; !ok {
 					orphanProg = append(orphanProg, append([]byte(nil), key...))
@@ -994,7 +1014,7 @@ func (c *JobCoordinator) SweepOrphanProgress(ctx context.Context, shardID ids.Sh
 		tx := p.newTxWithShared(s, nil, newRequest(ctx, tenant.Key{}))
 		// Reading ControlState through tx adds ControlStateKey to req.Reads so
 		// a concurrent pause aborts commitCatalog instead of rebuilding in place.
-		ctrl, err = catalog.Get(func(k []byte) ([]byte, bool, error) { return tx.Get(nil, k) }).ControlState()
+		ctrl, err = readControlState(shardID, func(k []byte) ([]byte, bool, error) { return tx.Get(nil, k) })
 		if err != nil {
 			return opt.None[int](), abort(tx, err)
 		}
@@ -1034,7 +1054,10 @@ func (c *JobCoordinator) SweepOrphanProgress(ctx context.Context, shardID ids.Sh
 			return opt.Some(0), nil
 		}
 		_, err = p.commitCatalog(ctx, tx, p.adj.Commit, commitrequest.DiskFullAllowInternal, nil)
-		if cf, isConflict := errors.AsType[conflictError](err); isConflict && ctx.Err() == nil {
+		if cf, isConflict := errors.AsType[conflictError](err); isConflict {
+			if ctx.Err() != nil {
+				return opt.None[int](), ctx.Err()
+			}
 			seen = max(seen, cf.last)
 			continue
 		}
@@ -1052,7 +1075,7 @@ func readMetaJobInTx(tx *txn.Tx, jobID ids.JobID) (jobfmt.JobRecord, bool, error
 	}
 	rec, err := jobfmt.DecodeJobRecord(raw)
 	if err != nil {
-		return jobfmt.JobRecord{}, false, err
+		return jobfmt.JobRecord{}, false, unreadableJobRecord(shardmap.MetaID, keys.Job, opt.Some(jobID), err)
 	}
 	return rec, true, nil
 }

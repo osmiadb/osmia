@@ -231,6 +231,13 @@ linters:
           - errorlint
         text: type switch on error will fail on wrapped errors
         source: 'switch u := e\.\(type\)'
+      # DirectFatal inspects the current error node itself without unwrapping,
+      # so wrappers and errors.Join containers descend to the winning branch.
+      - path: ^internal/process/halt/halt\.go$
+        linters:
+          - errorlint
+        text: (type switch on error|switch on an error) will fail on wrapped errors
+        source: '(switch (e := )?err\.\(type\)|case diskerr\.ErrWriteFailed)'
       # net/http ends a request quietly only for http.ErrAbortHandler itself,
       # and not for an error that wraps it.
       - path: ^internal/server/errors\.go$
@@ -238,3 +245,10 @@ linters:
           - errorlint
         text: comparing with == will fail on wrapped errors
         source: 'r == http\.ErrAbortHandler'
+      # The job error classifier checks the current error node itself before
+      # descending into wrapped children, so it must not descend via errors.As.
+      - path: ^internal/node/internal/jobrunner/classify\.go$
+        linters:
+          - errorlint
+        text: type assertion on error will fail on wrapped errors
+        source: 'e\.\(\*(queryprocessor\.UnreadableJobStateError|dberr\.Error|diskerr\.Error)\)'

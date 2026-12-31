@@ -250,6 +250,31 @@ const maxChainTypes = 32
 type singleUnwrapper interface{ Unwrap() error }
 type multiUnwrapper interface{ Unwrap() []error }
 
+// VisitChildren calls fn for each non-nil error directly wrapped by err and
+// reports whether err wrapped at least one non-nil error.
+func VisitChildren(e error, fn func(error)) bool {
+	if e == nil {
+		return false
+	}
+	switch u := e.(type) { // the walk visits each error of the tree itself
+	case singleUnwrapper:
+		if inner := u.Unwrap(); inner != nil {
+			fn(inner)
+			return true
+		}
+	case multiUnwrapper:
+		visited := false
+		for _, c := range u.Unwrap() {
+			if c != nil {
+				visited = true
+				fn(c)
+			}
+		}
+		return visited
+	}
+	return false
+}
+
 // chainTypes returns the types of the errors of the tree of err, in the
 // order in which errors.Is visits them, such as *fmt.wrapError and
 // *errors.errorString. After maxChainTypes types, it ends with "...".
@@ -265,14 +290,7 @@ func chainTypes(err error) string {
 			return
 		}
 		names = append(names, reflect.TypeOf(e).String())
-		switch u := e.(type) { // the walk visits each error of the tree itself
-		case singleUnwrapper:
-			visit(u.Unwrap())
-		case multiUnwrapper:
-			for _, c := range u.Unwrap() {
-				visit(c)
-			}
-		}
+		VisitChildren(e, visit)
 	}
 	visit(err)
 	return strings.Join(names, ", ")
@@ -283,6 +301,23 @@ func chainTypes(err error) string {
 // after such an error, and must not try the operation again.
 func Fatal(err error) bool {
 	return corrupted(err) || errors.Is(err, diskerr.ErrWriteFailed)
+}
+
+// DirectFatal reports whether err is itself a concrete fatal error or
+// sentinel rather than a wrapper or join container matching a fatal child.
+// For *diskerr.Error, only ErrWriteFailed and ErrDataCorrupted are fatal.
+func DirectFatal(err error) bool {
+	switch e := err.(type) {
+	case *diskerr.Error:
+		return e != nil && (e.Is(diskerr.ErrWriteFailed) || e.Is(diskerr.ErrDataCorrupted))
+	case *vfs.StallError, *logentry.UnknownMutationError:
+		return true
+	}
+	switch err {
+	case diskerr.ErrWriteFailed, diskerr.ErrDataCorrupted, logentry.ErrUnknownMutation, vfs.ErrStalled:
+		return true
+	}
+	return false
 }
 
 // corrupted reports whether err is committed data that could not be read

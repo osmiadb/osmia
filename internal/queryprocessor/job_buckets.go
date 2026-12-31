@@ -42,7 +42,11 @@ func shardMapOf(meta *Processor) (sm shardmap.Map, retErr error) {
 	if !found {
 		return shardmap.Default(), nil
 	}
-	return shardmap.Unmarshal(raw)
+	sm, uerr := shardmap.Unmarshal(raw)
+	if uerr != nil {
+		return shardmap.Map{}, unreadableShardMap(uerr)
+	}
+	return sm, nil
 }
 
 // ownedBuckets returns the sorted, deduplicated virtual buckets (0..1023)
@@ -141,6 +145,7 @@ type bucketProgressEntry struct {
 }
 
 func scanJobProgressOnView(
+	shardID ids.ShardID,
 	scan func(lower, upper []byte, fn func(key, value []byte) error) error,
 	tt ids.TenantTypeID,
 	jobID ids.JobID,
@@ -150,14 +155,14 @@ func scanJobProgressOnView(
 	err := scan(sp.Start, sp.End, func(key, value []byte) error {
 		keyTT, bucket, keyJID, derr := keyspace.DecodeJobProgressKey(key)
 		if derr != nil {
-			return derr
+			return unreadableKey(shardID, keys.JobProgress, derr)
 		}
 		if keyTT != tt || keyJID != jobID {
 			return nil
 		}
 		prog, perr := jobfmt.DecodeJobProgress(value)
 		if perr != nil {
-			return perr
+			return unreadableJobProgress(shardID, keyTT, bucket, keyJID, perr)
 		}
 		keyCopy := make([]byte, len(key))
 		copy(keyCopy, key)
@@ -301,6 +306,7 @@ func checkEmptySpanInTx(tx *txn.Tx, lower, upper []byte) (bool, error) {
 }
 
 func nextBucketWork(
+	shardID ids.ShardID,
 	scan func(lower, upper []byte, fn func(key, value []byte) error) error,
 	owned []uint16,
 	tableID ids.ObjectID,
@@ -308,7 +314,7 @@ func nextBucketWork(
 	jobID ids.JobID,
 	allowLegacyBucket0 bool,
 ) (bucketWork, error) {
-	entries, err := scanJobProgressOnView(scan, tt, jobID)
+	entries, err := scanJobProgressOnView(shardID, scan, tt, jobID)
 	if err != nil {
 		return nil, err
 	}
@@ -353,7 +359,7 @@ func nextBucketWork(
 				case jobfmt.CursorAfterRow:
 					tid, hasTID := cur.TenantID.Get()
 					if !hasTID {
-						return nil, fmt.Errorf("bucket %d progress for job %s has CursorAfterRow without tenant_id", b, jobID)
+						return nil, unreadableJobProgress(shardID, tt, b, jobID, fmt.Errorf("bucket %d progress for job %s has CursorAfterRow without tenant_id", b, jobID))
 					}
 					return bucketWorkResumeTenant{
 						bucket:          b,

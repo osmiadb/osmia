@@ -383,10 +383,10 @@ func TestDMLJobWideRowUpdateSplitsAndStatementMemoryTooLarge(t *testing.T) {
 	}
 	task := ActiveDMLTask{TableID: tableIDOf(t, l, "wide"), JobID: parseJobIDTest(t, res2.JobID), Tenant: opt.None[keyspace.Tenant](), StopSeq: 0}
 	coord := NewJobCoordinator(l)
-	if out, err := classifyDMLChunkErr(t.Context(), coord, l, task, memErr, 4); err != nil || out != (DMLChunkTooLarge{}) {
+	if out, err := classifyDMLChunkErr(t.Context(), coord, l, shardmap.GlobalID, task, memErr, 4); err != nil || out != (DMLChunkTooLarge{}) {
 		t.Fatalf("statement_memory with maxRows=4 = (%#v, %v), want DMLChunkTooLarge", out, err)
 	}
-	if out, err := classifyDMLChunkErr(t.Context(), coord, l, task, memErr, 1); err != nil || out != (DMLChunkFailed{Reason: reasons.SizeLimitExceeded}) {
+	if out, err := classifyDMLChunkErr(t.Context(), coord, l, shardmap.GlobalID, task, memErr, 1); err != nil || out != (DMLChunkFailed{Reason: reasons.SizeLimitExceeded}) {
 		t.Fatalf("statement_memory with maxRows=1 = (%#v, %v), want DMLChunkFailed{SIZE_LIMIT_EXCEEDED}", out, err)
 	}
 }
@@ -686,7 +686,7 @@ func TestDMLJobPermanentTypeMismatchAndErrorTable(t *testing.T) {
 
 	// Verify classifyDMLChunkErr routes reasons-table conflicts to DMLChunkConflict.
 	coord := NewJobCoordinator(l)
-	if out, err := classifyDMLChunkErr(t.Context(), coord, l, ActiveDMLTask{
+	if out, err := classifyDMLChunkErr(t.Context(), coord, l, shardmap.GlobalID, ActiveDMLTask{
 		TableID: tableIDOf(t, l, "main"),
 		JobID:   ids.JobID{},
 		Tenant:  opt.None[keyspace.Tenant](),
@@ -886,7 +886,7 @@ func TestDMLJobFencePreconditionOCCStopSeqHookSharedAndStats(t *testing.T) {
 		t.Fatalf("stale StopSeq chunk = (%#v, %v), want DMLChunkStopped", out, err)
 	}
 	// Stale StopSeq passed to failDMLJob returns DMLChunkStopped and leaves job RUNNING.
-	if out, err := coord.failDMLJob(t.Context(), l, staleTask, reasons.InvalidState, "stale failure"); err != nil || out != (DMLChunkStopped{}) {
+	if out, err := coord.failDMLJob(t.Context(), l, shardmap.GlobalID, staleTask, reasons.InvalidState, "stale failure"); err != nil || out != (DMLChunkStopped{}) {
 		t.Fatalf("stale StopSeq failDMLJob = (%#v, %v), want DMLChunkStopped", out, err)
 	}
 	rawStillRunning, okStillRunning := readKV(t, l, activeKey)
@@ -1140,7 +1140,7 @@ func TestSingleTenantDMLProcessedRowsMonotonic(t *testing.T) {
 
 	t.Run("failDMLJob_preserves_higher_record_processed_rows", func(t *testing.T) {
 		l, coord, _, task, activeKey, _ := setupJob(t)
-		out, err := coord.failDMLJob(t.Context(), l, task, reasons.InvalidState, "boom")
+		out, err := coord.failDMLJob(t.Context(), l, shardmap.GlobalID, task, reasons.InvalidState, "boom")
 		if err != nil || out != (DMLChunkFailed{Reason: reasons.InvalidState}) {
 			t.Fatalf("failDMLJob = (%#v, %v), want DMLChunkFailed{INVALID_STATE}", out, err)
 		}

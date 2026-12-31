@@ -175,7 +175,7 @@ func (c *JobCoordinator) acquireTableJobLeaseOnce(ctx context.Context, tableID i
 		}
 	}()
 
-	d, found, err := catalog.Get(func(k []byte) ([]byte, bool, error) { return tx.Get(nil, k) }).Descriptor(tableID)
+	d, found, err := readJobDescriptor(shardmap.MetaID, catalog.Get(func(k []byte) ([]byte, bool, error) { return tx.Get(nil, k) }), tableID)
 	if err != nil {
 		return 0, err
 	}
@@ -368,7 +368,7 @@ func (c *JobCoordinator) syncShardTableJobLeasesOnce(ctx context.Context, shardI
 
 	for _, ex := range existing {
 		handled[ex.tableID] = true
-		d, found, derr := cat.Descriptor(ex.tableID)
+		d, found, derr := readJobDescriptor(shardmap.MetaID, cat, ex.tableID)
 		if derr != nil {
 			return 0, derr
 		}
@@ -414,7 +414,7 @@ func (c *JobCoordinator) syncShardTableJobLeasesOnce(ctx context.Context, shardI
 		if active[tableID] > bound {
 			continue
 		}
-		d, found, derr := cat.Descriptor(tableID)
+		d, found, derr := readJobDescriptor(shardmap.MetaID, cat, tableID)
 		if derr != nil {
 			return 0, derr
 		}
@@ -510,7 +510,7 @@ func (e *CrossTenantDMLSlotError) WithJobIDs(extra []ids.JobID) error {
 // and retries.
 func CheckCrossTenantDMLSlot(tx *txn.Tx, tableID ids.ObjectID) error {
 	var holders []ids.JobID
-	d, found, err := catalog.Get(func(k []byte) ([]byte, bool, error) { return tx.Get(nil, k) }).Descriptor(tableID)
+	d, found, err := readJobDescriptor(shardmap.MetaID, catalog.Get(func(k []byte) ([]byte, bool, error) { return tx.Get(nil, k) }), tableID)
 	if err != nil {
 		return err
 	}

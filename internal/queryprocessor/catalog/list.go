@@ -30,11 +30,20 @@ func (s Scan) Names(ns ObjectID, fn func(name string, target NameTarget) error) 
 	return s(span.Start, span.End, func(key, value []byte) error {
 		_, name, err := DecodeNameKey(key)
 		if err != nil {
-			return err
+			return &CorruptObjectError{
+				Failure: CorruptNameKey{NamespaceID: ns},
+				Cause:   err,
+			}
 		}
 		target, err := DecodeNameTarget(value)
 		if err != nil {
-			return err
+			return &CorruptObjectError{
+				Failure: CorruptNameTarget{
+					NamespaceID: ns,
+					Name:        parseValidCatalogName(ns, name),
+				},
+				Cause: err,
+			}
 		}
 		return fn(name, target)
 	})

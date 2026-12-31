@@ -5,6 +5,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // Reader gives the names and the definitions of the objects of the catalog.
@@ -36,7 +37,13 @@ func (g Get) Name(ns ObjectID, name string) (target NameTarget, found bool, err 
 	}
 	target, err = DecodeNameTarget(value)
 	if err != nil {
-		return NameTarget{}, false, err
+		return NameTarget{}, false, &CorruptObjectError{
+			Failure: CorruptNameTarget{
+				NamespaceID: ns,
+				Name:        parseValidCatalogName(ns, name),
+			},
+			Cause: err,
+		}
 	}
 	return target, true, nil
 }
@@ -51,7 +58,13 @@ func (g Get) Descriptor(id ObjectID) (d Descriptor, found bool, err error) {
 	}
 	d, err = DecodeDescriptor(id, value)
 	if err != nil {
-		return nil, false, err
+		return nil, false, &CorruptObjectError{
+			Failure: CorruptDescriptor{
+				ObjectID: id,
+				Context:  opt.None[CorruptObjectContext](),
+			},
+			Cause: err,
+		}
 	}
 	return d, true, nil
 }

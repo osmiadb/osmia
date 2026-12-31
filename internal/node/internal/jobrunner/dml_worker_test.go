@@ -160,6 +160,7 @@ func TestDMLWorkerHalvesChunkOnTooLargeAndRoundRobinsWithDDL(t *testing.T) {
 				return min(max(0, d.Time().Sub(v.WallNow().Time())), time.Minute)
 			},
 			SyncAllTo:               func(context.Context, logentry.LSN) error { return nil },
+			MetaCatalogVersion:      func() logentry.LSN { return 0 },
 			MetaLeading:             func() bool { return false },
 			ShardLeading:            func(ids.ShardID) bool { return true },
 			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
@@ -211,6 +212,7 @@ func TestDMLWorkerHalvesChunkOnTooLargeAndRoundRobinsWithDDL(t *testing.T) {
 			},
 			ReportChunkError:     func(context.Context, ids.ShardID, ids.JobID, error) {},
 			ReportRetentionError: func(context.Context, ids.ShardID, error) {},
+			ReportRetryError:     func(context.Context, ids.ShardID, dberr.ConstMsg, opt.Val[ids.JobID], time.Duration, error) {},
 			ReadShardJobSnapshot: func(context.Context, ids.ShardID) (queryprocessor.JobShardSnapshot, error) {
 				return queryprocessor.JobShardSnapshot{}, nil
 			},
@@ -231,10 +233,18 @@ func TestDMLWorkerHalvesChunkOnTooLargeAndRoundRobinsWithDDL(t *testing.T) {
 				dmlRemaining--
 				return queryprocessor.DMLChunkAdvanced{Done: dmlRemaining == 0}, nil
 			},
-			ListActiveMetaDMLJobs:       nil,
-			ListShardCrossTenantDMLJobs: nil,
-			ExecuteCrossTenantDMLChunk:  nil,
-			FinalizeCrossTenantDMLJob:   nil,
+			ListActiveMetaDMLJobs: func(context.Context) ([]queryprocessor.MetaDMLJob, error) {
+				return nil, nil
+			},
+			ListShardCrossTenantDMLJobs: func(context.Context, ids.ShardID) ([]queryprocessor.CrossTenantDMLTask, error) {
+				return nil, nil
+			},
+			ExecuteCrossTenantDMLChunk: func(context.Context, ids.ShardID, queryprocessor.CrossTenantDMLTask, int, queryprocessor.CrossTenantChunkHooks) (queryprocessor.DMLChunkOutcome, error) {
+				return queryprocessor.DMLChunkAdvanced{}, nil
+			},
+			FinalizeCrossTenantDMLJob: func(context.Context, ids.JobID, ids.ObjectID, uint64) (queryprocessor.StageTransitionResult, error) {
+				return queryprocessor.StageTransitionResult{}, nil
+			},
 		}
 		r.Start(cfg)
 		t.Cleanup(func() { _ = r.Close() })
@@ -281,10 +291,14 @@ func TestDMLWorkerFairnessOnConflictTooLargeAndGradualGrowth(t *testing.T) {
 		}
 		r.cfg.Store(&cfg)
 		w := r.byID[sh]
-		// Step 1: j1 conflicts -> advances cursor to j1 and halves 4096 -> 2048.
+		// Step 1: j1 conflicts -> advances cursor to j1, halves 4096 -> 2048,
+		// records 10ms jobBackoff, and returns Now() because j2 is eligible.
 		next1, err := r.shardStep(t.Context(), w)
-		if err != nil || next1 != background.After(conflictBackoffInterval) {
-			t.Fatalf("step 1 = (%+v, %v), want conflict backoff", next1, err)
+		if err != nil || next1 != background.Now() {
+			t.Fatalf("step 1 = (%+v, %v), want Now() with j2 eligible", next1, err)
+		}
+		if w.scope.due(jobBackoff{kind: listShardActiveDML, ID: j1}, 0) {
+			t.Fatal("j1 did not record conflict backoff deadline")
 		}
 		// Step 2: j2 MUST run next (no starvation by j1).
 		if _, err := r.shardStep(t.Context(), w); err != nil {
@@ -293,8 +307,13 @@ func TestDMLWorkerFairnessOnConflictTooLargeAndGradualGrowth(t *testing.T) {
 		if !j2Done {
 			t.Fatal("j1 Conflict starved runnable j2")
 		}
-		// Step 3: j2 completes and j1 gets TooLarge -> halves 2048 -> 1024 and advances.
+		// Step 3: while j1 is still within its 10ms conflict backoff, step 3 runs
+		// only j2; advancing past conflictBackoffInterval makes j1 eligible for
+		// TooLarge (2048 -> 1024) and advances past j1 so j2 runs next.
 		j2Done = false
+		if _, err := v.Advance(conflictBackoffInterval); err != nil {
+			t.Fatal(err)
+		}
 		next3, err := r.shardStep(t.Context(), w)
 		if err != nil || next3 != background.Now() {
 			t.Fatalf("step 3 = (%+v, %v), want Now()", next3, err)
@@ -319,7 +338,7 @@ func TestDMLWorkerFairnessOnConflictTooLargeAndGradualGrowth(t *testing.T) {
 		cfg.ExecuteDMLChunk = func(_ context.Context, _ ids.ShardID, task queryprocessor.ActiveDMLTask, maxRows int) (queryprocessor.DMLChunkOutcome, error) {
 			return queryprocessor.DMLChunkAdvanced{ProcessedRows: 1, Done: false}, nil
 		}
-		if _, err := r.runDMLTask(t.Context(), &cfg, w, queryprocessor.ActiveDMLTask{TableID: 10, JobID: j1, Tenant: opt.None[keyspace.Tenant](), StopSeq: 0}, false); err != nil {
+		if _, err := r.runDMLTask(t.Context(), &cfg, w, w.scope.gen(), queryprocessor.ActiveDMLTask{TableID: 10, JobID: j1, Tenant: opt.None[keyspace.Tenant](), StopSeq: 0}, false, 0); err != nil {
 			t.Fatalf("runDMLTask(Advanced): %v", err)
 		}
 		w.mu.Lock()
@@ -355,16 +374,16 @@ func TestDMLWorkerRetriesWhileShardLeadsAndWakesOnMetaLeadership(t *testing.T) {
 		}
 		w := r.byID[sh]
 		w.sweepNeeded.Store(false)
-		// While Data Shard still leads, NotLeader from Meta dependency schedules retryInterval.
-		next, err := r.runDMLTask(t.Context(), &cfg, w, queryprocessor.ActiveDMLTask{TableID: 10, JobID: jobID, Tenant: opt.None[keyspace.Tenant](), StopSeq: 0}, false)
-		if err != nil || next != background.After(retryInterval) {
-			t.Fatalf("NotLeader while Data Shard leads = (%+v, %v), want After(%v)", next, err, retryInterval)
+		// While Data Shard still leads, NotLeader from Meta dependency schedules exponential backoff.
+		next, err := r.runDMLTask(t.Context(), &cfg, w, w.scope.gen(), queryprocessor.ActiveDMLTask{TableID: 10, JobID: jobID, Tenant: opt.None[keyspace.Tenant](), StopSeq: 0}, false, 0)
+		if err != nil || next != background.Until(retryInterval) {
+			t.Fatalf("NotLeader while Data Shard leads = (%+v, %v), want Until(%v)", next, err, retryInterval)
 		}
 		// Losing Data Shard leadership sleeps without a timer.
 		f.mu.Lock()
 		f.shardLeading[sh] = false
 		f.mu.Unlock()
-		nextLost, err := r.runDMLTask(t.Context(), &cfg, w, queryprocessor.ActiveDMLTask{TableID: 10, JobID: jobID, Tenant: opt.None[keyspace.Tenant](), StopSeq: 0}, false)
+		nextLost, err := r.runDMLTask(t.Context(), &cfg, w, w.scope.gen(), queryprocessor.ActiveDMLTask{TableID: 10, JobID: jobID, Tenant: opt.None[keyspace.Tenant](), StopSeq: 0}, false, 0)
 		if err != nil || nextLost != background.Idle() {
 			t.Fatalf("NotLeader after losing Data Shard leadership = (%+v, %v), want Idle()", nextLost, err)
 		}
@@ -385,6 +404,7 @@ func TestDMLWorkerRetriesWhileShardLeadsAndWakesOnMetaLeadership(t *testing.T) {
 		f.shardLeading[sh] = true
 		f.mu.Unlock()
 		w.sweepNeeded.Store(false)
+		r.ResetTerm(shardmap.MetaID)
 		r.WakeShard(shardmap.MetaID, true)
 		r.executor.RunUntilQuiet()
 		if w.sweepNeeded.Load() {
@@ -409,8 +429,11 @@ func TestShardStepRetriesPausedLookupWhenLeaderUnavailable(t *testing.T) {
 		w := r.byID[sh]
 
 		next, err := r.shardStep(t.Context(), w)
-		if err != nil || next != background.After(retryInterval) {
-			t.Fatalf("shardStep(LeaderUnavailable while ShardLeading=true) = (%+v, %v), want After(%v)", next, err, retryInterval)
+		if err != nil || next != background.Until(retryInterval) {
+			t.Fatalf("shardStep(LeaderUnavailable while ShardLeading=true) = (%+v, %v), want Until(%v)", next, err, retryInterval)
+		}
+		if _, err := v.Advance(retryInterval); err != nil {
+			t.Fatal(err)
 		}
 
 		cfg.IsBackgroundPaused = func(context.Context) (bool, error) {

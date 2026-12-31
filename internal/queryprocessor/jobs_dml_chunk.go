@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
@@ -104,11 +105,11 @@ func (c *JobCoordinator) ListShardActiveDMLJobs(_ context.Context, shardID ids.S
 	scanErr := v.Scan(keys.ActiveDmlJob.Tag(), keys.ActiveDmlJob.End(), func(key, value []byte) error {
 		ktn, jid, derr := keyspace.DecodeActiveDmlJobKey(key)
 		if derr != nil {
-			return derr
+			return unreadableKey(shardID, keys.ActiveDmlJob, derr)
 		}
 		rec, derr := jobfmt.DecodeJobRecord(value)
 		if derr != nil {
-			return derr
+			return unreadableJobRecord(shardID, keys.ActiveDmlJob, opt.Some(jid), derr)
 		}
 		if rec.State() != jobfmt.JobStateRunning {
 			return nil
@@ -173,7 +174,7 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 		return DMLChunkBackgroundPaused{}, nil
 	}
 	if diskfull.IsFull(p.diskFull) {
-		return c.failDMLJob(ctx, p, task, reasons.DiskFull, "disk space is below disk_write_stop_bytes; free disk space before resuming the job")
+		return c.failDMLJob(ctx, p, shardID, task, reasons.DiskFull, "disk space is below disk_write_stop_bytes; free disk space before resuming the job")
 	}
 
 	ktn := keyspace.NoTenant()
@@ -204,9 +205,9 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 	chunkStart := ss.startTime()
 	s, err := p.sharedRefs.TenantSnapshot(ctx, tn, 0)
 	if err != nil {
-		return classifyDMLChunkErr(ctx, c, p, task, err, maxRows)
+		return classifyDMLChunkErr(ctx, c, p, shardID, task, err, maxRows)
 	}
-	ctrl, cerr := catalog.Get(s.Get).ControlState()
+	ctrl, cerr := readControlState(shardID, s.Get)
 	if cerr != nil {
 		return nil, errors.Join(cerr, s.Close())
 	}
@@ -218,7 +219,7 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 		rawPrePayload, foundPre, gerr := s.Get(payloadKey)
 		if gerr != nil {
 			cerr := s.Close()
-			out, ferr := classifyDMLChunkErr(ctx, c, p, task, gerr, maxRows)
+			out, ferr := classifyDMLChunkErr(ctx, c, p, shardID, task, gerr, maxRows)
 			return out, errors.Join(ferr, cerr)
 		}
 		if !foundPre {
@@ -226,25 +227,25 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 		}
 		prePayload, derr := jobfmt.DecodeDMLExecPayload(rawPrePayload)
 		if derr != nil {
-			return nil, errors.Join(derr, s.Close())
+			return nil, errors.Join(unreadableJobPayload(shardID, task.JobID, derr), s.Close())
 		}
 		preParams, derr := decodeDMLJobParams(prePayload.Params)
 		if derr != nil {
-			return nil, errors.Join(derr, s.Close())
+			return nil, errors.Join(unreadableJobParams(shardID, task.JobID, derr), s.Close())
 		}
 		preParsed, perr := parse(prePayload.RawSQL, statements.RpcExecuteTx, tn, preParams, false)
 		if perr != nil {
 			cerr := s.Close()
-			out, ferr := classifyDMLChunkErr(ctx, c, p, task, perr, maxRows)
+			out, ferr := classifyDMLChunkErr(ctx, c, p, shardID, task, perr, maxRows)
 			return out, errors.Join(ferr, cerr)
 		}
 		s, shared, err = p.sharedRefs.Align(ctx, tn, s, 0, func(sn *snapshots.Handle) (bool, error) {
 			return sharedrefs.StmtReferences(preParsed.Statement, sn)
 		})
 		if err != nil {
-			return classifyDMLChunkErr(ctx, c, p, task, err, maxRows)
+			return classifyDMLChunkErr(ctx, c, p, shardID, task, err, maxRows)
 		}
-		ctrl, cerr = catalog.Get(s.Get).ControlState()
+		ctrl, cerr = readControlState(shardID, s.Get)
 		if cerr != nil {
 			return nil, errors.Join(cerr, s.Close())
 		}
@@ -281,7 +282,7 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 				return nil, cerr
 			}
 		}
-		out, ferr := handleClassifiedDMLChunkErr(ctx, c, p, task, err, cl)
+		out, ferr := handleClassifiedDMLChunkErr(ctx, c, p, shardID, task, err, cl)
 		return out, errors.Join(ferr, cerr)
 	}
 	failErr := func(err error) (DMLChunkOutcome, error) {
@@ -302,7 +303,7 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 	}
 	rec, err := jobfmt.DecodeJobRecord(rawActive)
 	if err != nil {
-		return nil, err
+		return nil, unreadableJobRecord(shardID, keys.ActiveDmlJob, opt.Some(task.JobID), err)
 	}
 	if rec.State() != jobfmt.JobStateRunning || rec.StopSeq != task.StopSeq {
 		return DMLChunkStopped{}, nil
@@ -331,7 +332,7 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 		}
 		desc, err := catalog.DecodeDescriptor(tid, rawDesc)
 		if err != nil {
-			return nil, err
+			return nil, unreadableTableDescriptor(shardID, tid, err)
 		}
 		_, isTbl := desc.(*catalog.Table)
 		if !isTbl {
@@ -374,7 +375,7 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 	}
 	payload, err := jobfmt.DecodeDMLExecPayload(rawPayload)
 	if err != nil {
-		return nil, err
+		return nil, unreadableJobPayload(shardID, task.JobID, err)
 	}
 	var processedRows uint64
 	afterPK := opt.None[[]byte]()
@@ -385,7 +386,7 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 	if foundCursor {
 		cur, derr := jobfmt.DecodeJobRowCursor(rawCursor)
 		if derr != nil {
-			return nil, derr
+			return nil, unreadableJobRowCursor(shardID, task.JobID, derr)
 		}
 		processedRows = cur.ProcessedRows
 		afterPK = opt.Some(cur.PrimaryKey)
@@ -393,7 +394,7 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 
 	chunkParams, err := decodeDMLJobParams(payload.Params)
 	if err != nil {
-		return nil, err
+		return nil, unreadableJobParams(shardID, task.JobID, err)
 	}
 	parsed, err := parse(payload.RawSQL, statements.RpcExecuteTx, tn, chunkParams, false)
 	if err != nil {
@@ -427,11 +428,11 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 	// outcome.
 	allowed, privErr := c.checkDMLJobPrivilege(ctx, dmlSpec, rec.Owner, cp.Bound.Privileges)
 	if privErr != nil {
-		return classifyDMLChunkErr(ctx, c, p, task, privErr, maxRows)
+		return classifyDMLChunkErr(ctx, c, p, shardID, task, privErr, maxRows)
 	}
 	if !allowed {
 		_ = closeTx()
-		return c.failDMLJob(ctx, p, task, reasons.PermissionDenied, "job owner no longer holds required privileges")
+		return c.failDMLJob(ctx, p, shardID, task, reasons.PermissionDenied, "job owner no longer holds required privileges")
 	}
 	pv, err := boundParamValues(chunkParams)(cp.Bound.Params, cp.Bound.Optionals)
 	if err != nil {
@@ -629,7 +630,7 @@ func (c *JobCoordinator) checkDMLJobPrivilege(ctx context.Context, spec jobfmt.D
 }
 
 func checkDMLSlotPrivileges(s *snapshots.Handle, authSnap catalog.AuthSnapshot, roles []catalog.RoleIdentity, spec jobfmt.DMLJobSpec, boundPrivs []authz.RequiredPrivilege) (bool, error) {
-	d, found, err := s.Catalog().Reader(s.Get).Descriptor(spec.TargetTableID)
+	d, found, err := readJobDescriptor(shardmap.MetaID, s.Catalog().Reader(s.Get), spec.TargetTableID)
 	if err != nil || !found {
 		return false, err
 	}
@@ -660,7 +661,7 @@ func checkDMLSlotPrivileges(s *snapshots.Handle, authSnap catalog.AuthSnapshot, 
 		if ins.HasConflictUpdate && !authSnap.HasRolesPrivilege(roles, authz.RequiredPrivilege{Privilege: authz.PrivUpdate, Target: target}) {
 			return false, nil
 		}
-		sd, sfound, serr := s.Catalog().Reader(s.Get).Descriptor(ins.Source)
+		sd, sfound, serr := readJobDescriptor(shardmap.MetaID, s.Catalog().Reader(s.Get), ins.Source)
 		if serr != nil || !sfound {
 			return false, serr
 		}
@@ -838,7 +839,7 @@ func recordDMLChunkErr(accum *tenantTxAccum, rec StatsRecorder, tn tenant.Key, c
 	}
 }
 
-func handleClassifiedDMLChunkErr(ctx context.Context, c *JobCoordinator, p *Processor, task ActiveDMLTask, err error, cl classifiedDMLErr) (DMLChunkOutcome, error) {
+func handleClassifiedDMLChunkErr(ctx context.Context, c *JobCoordinator, p *Processor, shardID ids.ShardID, task ActiveDMLTask, err error, cl classifiedDMLErr) (DMLChunkOutcome, error) {
 	switch cl := cl.(type) {
 	case dmlErrInterrupted, dmlErrUnclassified:
 		return nil, err
@@ -851,17 +852,17 @@ func handleClassifiedDMLChunkErr(ctx context.Context, c *JobCoordinator, p *Proc
 	case dmlErrTooLarge:
 		return DMLChunkTooLarge{}, nil
 	case dmlErrPermanent:
-		return c.failDMLJob(ctx, p, task, cl.reason, cl.message)
+		return c.failDMLJob(ctx, p, shardID, task, cl.reason, cl.message)
 	default:
 		return nil, err
 	}
 }
 
-func classifyDMLChunkErr(ctx context.Context, c *JobCoordinator, p *Processor, task ActiveDMLTask, err error, maxRows int) (DMLChunkOutcome, error) {
-	return handleClassifiedDMLChunkErr(ctx, c, p, task, err, classifyDMLError(err, maxRows))
+func classifyDMLChunkErr(ctx context.Context, c *JobCoordinator, p *Processor, shardID ids.ShardID, task ActiveDMLTask, err error, maxRows int) (DMLChunkOutcome, error) {
+	return handleClassifiedDMLChunkErr(ctx, c, p, shardID, task, err, classifyDMLError(err, maxRows))
 }
 
-func (c *JobCoordinator) failDMLJob(ctx context.Context, p *Processor, task ActiveDMLTask, reason reasons.Error, message string) (DMLChunkOutcome, error) {
+func (c *JobCoordinator) failDMLJob(ctx context.Context, p *Processor, shardID ids.ShardID, task ActiveDMLTask, reason reasons.Error, message string) (DMLChunkOutcome, error) {
 	ktn := keyspace.NoTenant()
 	if tk, hasTn := task.Tenant.Get(); hasTn {
 		ktn = tk
@@ -886,7 +887,7 @@ func (c *JobCoordinator) failDMLJob(ctx context.Context, p *Processor, task Acti
 		tx := p.newTxWithShared(s, nil, newRequest(ctx, tenant.Key{}))
 		// Reading ControlState through tx adds ControlStateKey to req.Reads so
 		// a concurrent pause aborts commitCatalog instead of rebuilding in place.
-		ctrl, cerr := catalog.Get(func(k []byte) ([]byte, bool, error) { return tx.Get(nil, k) }).ControlState()
+		ctrl, cerr := readControlState(shardID, func(k []byte) ([]byte, bool, error) { return tx.Get(nil, k) })
 		if cerr != nil {
 			return nil, abort(tx, cerr)
 		}
@@ -902,7 +903,7 @@ func (c *JobCoordinator) failDMLJob(ctx context.Context, p *Processor, task Acti
 		}
 		rec, derr := jobfmt.DecodeJobRecord(raw)
 		if derr != nil {
-			return nil, abort(tx, derr)
+			return nil, abort(tx, unreadableJobRecord(shardID, keys.ActiveDmlJob, opt.Some(task.JobID), derr))
 		}
 		if rec.State() != jobfmt.JobStateRunning || rec.StopSeq != task.StopSeq {
 			return DMLChunkStopped{}, tx.Close()
@@ -913,7 +914,7 @@ func (c *JobCoordinator) failDMLJob(ctx context.Context, p *Processor, task Acti
 		} else if hasCur {
 			cur, decErr := jobfmt.DecodeJobRowCursor(rawCur)
 			if decErr != nil {
-				return nil, abort(tx, decErr)
+				return nil, abort(tx, unreadableJobRowCursor(shardID, task.JobID, decErr))
 			}
 			processedOpt = opt.Some(max(rec.ProcessedRows, cur.ProcessedRows))
 		}
@@ -937,7 +938,10 @@ func (c *JobCoordinator) failDMLJob(ctx context.Context, p *Processor, task Acti
 			return nil, abort(tx, evErr)
 		}
 		_, cerr = p.commitCatalog(ctx, tx, p.adj.Commit, commitrequest.DiskFullAllowInternal, nil, evs...)
-		if cf, isConflict := errors.AsType[conflictError](cerr); isConflict && ctx.Err() == nil {
+		if cf, isConflict := errors.AsType[conflictError](cerr); isConflict {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			seen = max(seen, cf.last)
 			continue
 		}

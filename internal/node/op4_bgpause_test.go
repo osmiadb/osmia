@@ -5,9 +5,11 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -478,6 +480,7 @@ func TestMetaControlApplyWakesJobsAndRetention(t *testing.T) {
 		r.Start(jobrunner.Config{
 			WaitFor:            n.uptime.WaitFor,
 			SyncAllTo:          func(context.Context, logentry.LSN) error { return nil },
+			MetaCatalogVersion: func() logentry.LSN { return 0 },
 			MetaLeading:        func() bool { return true },
 			ShardLeading:       func(ids.ShardID) bool { return true },
 			IsBackgroundPaused: func(context.Context) (bool, error) { return false, nil },
@@ -512,6 +515,7 @@ func TestMetaControlApplyWakesJobsAndRetention(t *testing.T) {
 			},
 			ReportChunkError:     func(context.Context, ids.ShardID, ids.JobID, error) {},
 			ReportRetentionError: func(context.Context, ids.ShardID, error) {},
+			ReportRetryError:     func(context.Context, ids.ShardID, dberr.ConstMsg, opt.Val[ids.JobID], time.Duration, error) {},
 			ReadShardJobSnapshot: func(context.Context, ids.ShardID) (queryprocessor.JobShardSnapshot, error) {
 				return queryprocessor.JobShardSnapshot{}, nil
 			},

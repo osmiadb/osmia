@@ -293,3 +293,39 @@ func TestCommitOpsExcludesFailAndReplayedSends(t *testing.T) {
 		t.Fatalf("CommitOps(all fail) = (%v, %t), want (nil, false)", got4, ok)
 	}
 }
+
+// The history of the two sends of a key that committed again after its TTL
+// tells which send made each commit, so each commit has only that send.
+func TestCommitOpsGivesAMultiAssignedCommitItsSendOnly(t *testing.T) {
+	p, err := syntax.Parse("INSERT INTO marker (id) VALUES ($p1)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	send := func(id int) history.Op {
+		return history.Op{ID: id, Invoked: 2 * id, Ended: 2*id + 1, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{
+			Key:   opt.Some("k"),
+			Steps: []history.Step{{SQL: "INSERT INTO marker (id) VALUES ($p1)", Params: []history.Value{history.Int64Value(1)}}},
+		}}}
+	}
+	ops := []history.Op{send(0), send(1)}
+	stmts := [][]syntax.Statement{{p.Statement}, {p.Statement}}
+	tr := NewTracker(len(ops))
+	tr.idem.Marker[0], tr.idem.Marker[1] = 1, 1
+	if err := GroupKeys(ops, stmts, tr.Index()); err != nil {
+		t.Fatal(err)
+	}
+	base := time.Unix(1_700_000_000, 0)
+	for k, lsn := range []logentry.LSN{10, 20} {
+		at := base.Add(time.Duration(k) * 2 * history.DefaultTTL)
+		tr.RecordCommit(lsn, opt.Some(NewCommitClock(at, ids.StampOf(at))))
+		tr.RecordMarkerCommit(ops, lsn, 0)
+	}
+	tr.BuildPurgeIndex(ops, stmts, nil, false, nil)
+	tr.AssignMultiCommitOps(ops, stmts, false, nil)
+	for send, lsn := range []logentry.LSN{10, 20} {
+		got, ok := tr.CommitOps(ops, stmts, lsn)
+		if !ok || !slices.Equal(got, []int{send}) {
+			t.Errorf("CommitOps(%d) = (%v, %t), want ([%d], true)", lsn, got, ok, send)
+		}
+	}
+}

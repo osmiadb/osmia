@@ -330,12 +330,14 @@ func checkServerRunWithProbes(ctx context.Context, dir, dataDir string, res *Res
 		Ops:            ops,
 		History:        res.History,
 		Consumes:       res.Consumes,
-		CommitOp:       commitOpIdx,
-		CommitOps:      commitOps,
-		Lives:          ends.Lives,
-		Events:         ends.Events,
-		TTLDeletions:   tc.TTLDeletions(),
-		Findings:       clockFindings,
+		CommitOps: func(sid ids.ShardID, lsn logentry.LSN) ([]int, bool) {
+			cands, ok := commitOps[checkcore.CommitRef{Shard: sid, LSN: lsn}]
+			return cands, ok
+		},
+		Lives:        ends.Lives,
+		Events:       ends.Events,
+		TTLDeletions: tc.TTLDeletions(),
+		Findings:     clockFindings,
 	})
 	if err != nil {
 		return fmt.Errorf("check clock invariants: %w", err)

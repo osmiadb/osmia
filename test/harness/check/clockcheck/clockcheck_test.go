@@ -119,6 +119,23 @@ func mustNewConsumer(streamID, consumerID ids.ObjectID) *catalog.Consumer {
 	return cs
 }
 
+// candidates attributes each commit of m to its candidate sends.
+func candidates(m map[checkcore.CommitRef][]int) func(ids.ShardID, logentry.LSN) ([]int, bool) {
+	return func(sid ids.ShardID, lsn logentry.LSN) ([]int, bool) {
+		sends, ok := m[checkcore.CommitRef{Shard: sid, LSN: lsn}]
+		return sends, ok
+	}
+}
+
+// oneSend attributes each commit of m to its one send.
+func oneSend(m map[checkcore.CommitRef]int) func(ids.ShardID, logentry.LSN) ([]int, bool) {
+	each := make(map[checkcore.CommitRef][]int, len(m))
+	for ref, send := range m {
+		each[ref] = []int{send}
+	}
+	return candidates(each)
+}
+
 func requireViolation(t *testing.T, vs []history.Violation, inv, substr string) {
 	t.Helper()
 	for _, v := range vs {
@@ -212,9 +229,9 @@ func TestStampAndDateRules(t *testing.T) {
 					{LSN: 2, Data: mustEncodeEntry(t, baseTime.Add(24*time.Hour+2*time.Minute), baseTime.Add(24*time.Hour+2*time.Minute))},
 				},
 			},
-			Ops:      []history.Op{op0, op1},
-			CommitOp: map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1},
-			Lives:    []workload.LifeClock{lc},
+			Ops:       []history.Op{op0, op1},
+			CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1}),
+			Lives:     []workload.LifeClock{lc},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -227,9 +244,9 @@ func TestStampAndDateRules(t *testing.T) {
 					{LSN: 1, Data: mustEncodeEntry(t, baseTime.Add(48*time.Hour), baseTime.Add(48*time.Hour))},
 				},
 			},
-			Ops:      []history.Op{op0},
-			CommitOp: map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0},
-			Lives:    []workload.LifeClock{lc},
+			Ops:       []history.Op{op0},
+			CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0}),
+			Lives:     []workload.LifeClock{lc},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -286,10 +303,10 @@ func TestStampAndDateRules(t *testing.T) {
 			CommitsByShard: map[ids.ShardID][]history.Commit{
 				shard0: {{LSN: 1, Data: mustEncodeEntry(t, baseTime.Add(500*time.Millisecond), baseTime.Add(500*time.Millisecond))}},
 			},
-			Ops:      []history.Op{op},
-			CommitOp: map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0},
-			Lives:    []workload.LifeClock{lc},
-			Events:   ev,
+			Ops:       []history.Op{op},
+			CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0}),
+			Lives:     []workload.LifeClock{lc},
+			Events:    ev,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -300,10 +317,10 @@ func TestStampAndDateRules(t *testing.T) {
 			CommitsByShard: map[ids.ShardID][]history.Commit{
 				shard0: {{LSN: 1, Data: mustEncodeEntry(t, baseTime.Add(59*time.Minute), baseTime.Add(59*time.Minute))}},
 			},
-			Ops:      []history.Op{op},
-			CommitOp: map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0},
-			Lives:    []workload.LifeClock{lc},
-			Events:   ev,
+			Ops:       []history.Op{op},
+			CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0}),
+			Lives:     []workload.LifeClock{lc},
+			Events:    ev,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -316,10 +333,10 @@ func TestStampAndDateRules(t *testing.T) {
 			CommitsByShard: map[ids.ShardID][]history.Commit{
 				shard0: {{LSN: 1, Data: mustEncodeEntry(t, baseTime.Add(1500*time.Millisecond), baseTime.Add(1500*time.Millisecond))}},
 			},
-			Ops:      []history.Op{opUnk},
-			CommitOp: map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0},
-			Lives:    []workload.LifeClock{lc},
-			Events:   ev,
+			Ops:       []history.Op{opUnk},
+			CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0}),
+			Lives:     []workload.LifeClock{lc},
+			Events:    ev,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -330,10 +347,10 @@ func TestStampAndDateRules(t *testing.T) {
 			CommitsByShard: map[ids.ShardID][]history.Commit{
 				shard0: {{LSN: 1, Data: mustEncodeEntry(t, baseTime.Add(61*time.Minute), baseTime.Add(61*time.Minute))}},
 			},
-			Ops:      []history.Op{opUnk},
-			CommitOp: map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0},
-			Lives:    []workload.LifeClock{lc},
-			Events:   ev,
+			Ops:       []history.Op{opUnk},
+			CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0}),
+			Lives:     []workload.LifeClock{lc},
+			Events:    ev,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -381,7 +398,7 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 				},
 			},
 			Ops:          ops,
-			CommitOp:     map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1},
+			CommitOps:    oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1}),
 			Lives:        lives,
 			TTLDeletions: []clockcheck.TTLDeletion{{Shard: shard0, LSN: 2, Deadline: deadline}},
 			Findings:     cf,
@@ -403,7 +420,7 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 				},
 			},
 			Ops:          opsOK,
-			CommitOp:     map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1},
+			CommitOps:    oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1}),
 			Lives:        livesOK,
 			TTLDeletions: []clockcheck.TTLDeletion{{Shard: shard0, LSN: 2, Deadline: deadline}},
 		})
@@ -448,7 +465,7 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 					},
 				},
 				Ops:          ops,
-				CommitOp:     map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1},
+				CommitOps:    oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1}),
 				Lives:        lives,
 				TTLDeletions: []clockcheck.TTLDeletion{{Shard: shard0, LSN: 2, Deadline: ids.EpochMicrosOf(baseTime.Add(2 * time.Hour))}},
 			})
@@ -489,7 +506,7 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 					},
 				},
 				Ops:          ops,
-				CommitOp:     map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 2},
+				CommitOps:    oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 2}),
 				Lives:        lives,
 				TTLDeletions: []clockcheck.TTLDeletion{{Shard: shard0, LSN: 2, Deadline: ids.EpochMicrosOf(deadline)}},
 			})
@@ -533,7 +550,7 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 					},
 				},
 				Ops:          ops,
-				CommitOp:     map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1},
+				CommitOps:    oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1}),
 				Lives:        lives,
 				Events:       ev,
 				TTLDeletions: []clockcheck.TTLDeletion{{Shard: shard0, LSN: 2, Deadline: ids.EpochMicrosOf(deadline)}},
@@ -580,7 +597,7 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 				},
 			},
 			Ops:          ops,
-			CommitOp:     map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 3}: 1},
+			CommitOps:    oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 3}: 1}),
 			Lives:        lives,
 			Events:       ev,
 			TTLDeletions: []clockcheck.TTLDeletion{{Shard: shard0, LSN: 2, Deadline: ids.EpochMicrosOf(baseTime.Add(10 * time.Minute))}},
@@ -622,7 +639,7 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 				},
 			},
 			Ops:          p2Ops,
-			CommitOp:     map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1},
+			CommitOps:    oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1}),
 			Lives:        p2Lives,
 			Events:       p2Ev,
 			TTLDeletions: []clockcheck.TTLDeletion{{Shard: shard0, LSN: 2, Deadline: ids.EpochMicrosOf(baseTime.Add(time.Hour))}},
@@ -657,7 +674,7 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 					},
 				},
 				Ops:          p2Ops,
-				CommitOp:     map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1},
+				CommitOps:    oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1}),
 				Lives:        ql,
 				Events:       qev,
 				TTLDeletions: []clockcheck.TTLDeletion{{Shard: shard0, LSN: 2, Deadline: ids.EpochMicrosOf(deadline)}},
@@ -699,7 +716,7 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 				},
 			},
 			Ops:          p2Ops,
-			CommitOp:     map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1},
+			CommitOps:    oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1}),
 			Lives:        rpcLives,
 			Events:       rpcEv,
 			TTLDeletions: []clockcheck.TTLDeletion{{Shard: shard0, LSN: 2, Deadline: ids.EpochMicrosOf(baseTime.Add(3 * time.Second))}},
@@ -760,9 +777,9 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 						)},
 					},
 				},
-				Ops:      ops,
-				CommitOp: map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1},
-				Lives:    lives,
+				Ops:       ops,
+				CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1}),
+				Lives:     lives,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -780,10 +797,10 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 					{LSN: 2, Data: mustEncodeEntry(t, baseTime.Add(48*time.Hour), baseTime.Add(48*time.Hour), logentry.TableDelete{Key: visKey})},
 				},
 			},
-			Ops:      opsStream,
-			CommitOp: map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1},
-			Lives:    livesStream,
-			Findings: cfStream,
+			Ops:       opsStream,
+			CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1}),
+			Lives:     livesStream,
+			Findings:  cfStream,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -854,9 +871,9 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 					)},
 				},
 			},
-			Ops:      ops,
-			CommitOp: map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1},
-			Lives:    lives,
+			Ops:       ops,
+			CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1}),
+			Lives:     lives,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -917,9 +934,9 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 						)},
 					},
 				},
-				Ops:      ops,
-				CommitOp: map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1},
-				Lives:    lives,
+				Ops:       ops,
+				CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1}),
+				Lives:     lives,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -937,10 +954,10 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 					{LSN: 2, Data: mustEncodeEntry(t, baseTime.Add(48*time.Hour), baseTime.Add(48*time.Hour), logentry.TableDelete{Key: dlqKey})},
 				},
 			},
-			Ops:      opsDLQ,
-			CommitOp: map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1},
-			Lives:    livesDLQ,
-			Findings: cfDLQ,
+			Ops:       opsDLQ,
+			CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1}),
+			Lives:     livesDLQ,
+			Findings:  cfDLQ,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -1025,9 +1042,9 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 						{LSN: 2, Data: mustEncodeEntry(t, baseTime.Add(48*time.Hour), baseTime.Add(48*time.Hour), delMuts...)},
 					},
 				},
-				Ops:      ops,
-				CommitOp: map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1},
-				Lives:    lives,
+				Ops:       ops,
+				CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1}),
+				Lives:     lives,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -1092,9 +1109,9 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 						)},
 					},
 				},
-				Ops:      ops,
-				CommitOp: map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1},
-				Lives:    lives,
+				Ops:       ops,
+				CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1}),
+				Lives:     lives,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -1112,10 +1129,10 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 					{LSN: 2, Data: mustEncodeEntry(t, baseTime.Add(48*time.Hour), baseTime.Add(48*time.Hour), logentry.TableDelete{Key: compKey})},
 				},
 			},
-			Ops:      opsComp,
-			CommitOp: map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1},
-			Lives:    livesComp,
-			Findings: cfComp,
+			Ops:       opsComp,
+			CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1}),
+			Lives:     livesComp,
+			Findings:  cfComp,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -1141,9 +1158,9 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 					{LSN: 2, Data: mustEncodeEntry(t, baseTime.Add(48*time.Hour), baseTime.Add(48*time.Hour), logentry.TableDelete{Key: k})},
 				},
 			},
-			Ops:      ops,
-			CommitOp: map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1},
-			Lives:    lives,
+			Ops:       ops,
+			CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1}),
+			Lives:     lives,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -1158,9 +1175,9 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 					{LSN: 2, Data: mustEncodeEntry(t, baseTime.Add(48*time.Hour), baseTime.Add(48*time.Hour), logentry.TablePut{Key: k, Value: mustEncodeIdemVal(baseTime.Add(48*time.Hour), baseTime.Add(50*time.Hour))})},
 				},
 			},
-			Ops:      ops,
-			CommitOp: map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1},
-			Lives:    lives,
+			Ops:       ops,
+			CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1}),
+			Lives:     lives,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -1179,9 +1196,9 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 					)},
 				},
 			},
-			Ops:      ops,
-			CommitOp: map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1},
-			Lives:    lives,
+			Ops:       ops,
+			CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1}),
+			Lives:     lives,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -1199,10 +1216,10 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 			CommitsByShard: map[ids.ShardID][]history.Commit{
 				shardmap.GlobalID: {{LSN: 1, Data: mustEncodeEntry(t, baseTime, baseTime, logentry.TablePut{Key: k, Value: val})}},
 			},
-			Ops:      opsNC,
-			CommitOp: map[checkcore.CommitRef]int{{Shard: shardmap.GlobalID, LSN: 1}: 0},
-			Lives:    lives,
-			Findings: cfIdem,
+			Ops:       opsNC,
+			CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shardmap.GlobalID, LSN: 1}: 0}),
+			Lives:     lives,
+			Findings:  cfIdem,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -1224,9 +1241,9 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 			CommitsByShard: map[ids.ShardID][]history.Commit{
 				shardmap.GlobalID: {{LSN: 1, Data: mustEncodeEntry(t, baseTime, baseTime, logentry.TablePut{Key: k, Value: val})}},
 			},
-			Ops:      opsPreKey,
-			CommitOp: map[checkcore.CommitRef]int{{Shard: shardmap.GlobalID, LSN: 1}: 0},
-			Lives:    lives,
+			Ops:       opsPreKey,
+			CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shardmap.GlobalID, LSN: 1}: 0}),
+			Lives:     lives,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -1255,9 +1272,9 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 					)},
 				},
 			},
-			Ops:      opsEpoch,
-			CommitOp: map[checkcore.CommitRef]int{{Shard: shardmap.GlobalID, LSN: 1}: 0, {Shard: shardmap.GlobalID, LSN: 2}: 2},
-			Lives:    lives,
+			Ops:       opsEpoch,
+			CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shardmap.GlobalID, LSN: 1}: 0, {Shard: shardmap.GlobalID, LSN: 2}: 2}),
+			Lives:     lives,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -1289,9 +1306,9 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 					CommitsByShard: map[ids.ShardID][]history.Commit{
 						shardmap.GlobalID: {{LSN: 1, Data: mustEncodeEntry(t, baseTime, baseTime, logentry.TablePut{Key: k, Value: mustEncodeIdemVal(baseTime, baseTime.Add(2*time.Hour))})}},
 					},
-					Ops:      []history.Op{opsEpoch[0], tc.op},
-					CommitOp: map[checkcore.CommitRef]int{{Shard: shardmap.GlobalID, LSN: 1}: 0},
-					Lives:    lives,
+					Ops:       []history.Op{opsEpoch[0], tc.op},
+					CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shardmap.GlobalID, LSN: 1}: 0}),
+					Lives:     lives,
 				})
 				if err != nil {
 					t.Fatal(err)
@@ -1310,9 +1327,9 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 			CommitsByShard: map[ids.ShardID][]history.Commit{
 				shardmap.GlobalID: {{LSN: 1, Data: mustEncodeEntry(t, baseTime, baseTime, logentry.TablePut{Key: k, Value: mustEncodeIdemVal(baseTime, baseTime.Add(2*time.Hour))})}},
 			},
-			Ops:      opsMetaGlobal,
-			CommitOp: map[checkcore.CommitRef]int{{Shard: shardmap.GlobalID, LSN: 1}: 0},
-			Lives:    lives,
+			Ops:       opsMetaGlobal,
+			CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shardmap.GlobalID, LSN: 1}: 0}),
+			Lives:     lives,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -1327,9 +1344,9 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 			CommitsByShard: map[ids.ShardID][]history.Commit{
 				shardmap.MetaID: {{LSN: 1, Data: mustEncodeEntry(t, baseTime, baseTime, logentry.TablePut{Key: k, Value: mustEncodeIdemVal(baseTime, baseTime.Add(2*time.Hour))})}},
 			},
-			Ops:      opsMetaSame,
-			CommitOp: map[checkcore.CommitRef]int{{Shard: shardmap.MetaID, LSN: 1}: 0},
-			Lives:    lives,
+			Ops:       opsMetaSame,
+			CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shardmap.MetaID, LSN: 1}: 0}),
+			Lives:     lives,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -1356,9 +1373,9 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 					)},
 				},
 			},
-			Ops:      ops,
-			CommitOp: map[checkcore.CommitRef]int{{Shard: shardmap.GlobalID, LSN: 1}: 0, {Shard: shardmap.GlobalID, LSN: 2}: 1},
-			Lives:    lives,
+			Ops:       ops,
+			CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shardmap.GlobalID, LSN: 1}: 0, {Shard: shardmap.GlobalID, LSN: 2}: 1}),
+			Lives:     lives,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -1401,9 +1418,9 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 					)},
 				},
 			},
-			Ops:      ops,
-			CommitOp: map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1},
-			Lives:    lives,
+			Ops:       ops,
+			CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1}),
+			Lives:     lives,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -1475,11 +1492,11 @@ func TestRunningTimeRules(t *testing.T) {
 						{LSN: 2, Data: mustEncodeEntry(t, baseTime.Add(elapsed), baseTime.Add(elapsed), mkInf(state, newTok, 30*time.Second))},
 					},
 				},
-				Ops:      ops,
-				CommitOp: map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1},
-				Consumes: consumes,
-				Lives:    []workload.LifeClock{lc},
-				Events:   ev,
+				Ops:       ops,
+				CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1}),
+				Consumes:  consumes,
+				Lives:     []workload.LifeClock{lc},
+				Events:    ev,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -1512,10 +1529,10 @@ func TestRunningTimeRules(t *testing.T) {
 					{LSN: 3, Data: mustEncodeEntry(t, baseTime.Add(40*time.Second), baseTime.Add(40*time.Second), mkInf(consumerkey.StateRetryWaiting, 1, 30*time.Second))},
 				},
 			},
-			Ops:      ops,
-			CommitOp: map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1, {Shard: shard0, LSN: 3}: 2},
-			Lives:    []workload.LifeClock{lc},
-			Events:   ev,
+			Ops:       ops,
+			CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1, {Shard: shard0, LSN: 3}: 2}),
+			Lives:     []workload.LifeClock{lc},
+			Events:    ev,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -1544,10 +1561,10 @@ func TestRunningTimeRules(t *testing.T) {
 						{LSN: 2, Data: mustEncodeEntry(t, baseTime.Add(25*time.Second+life1Elapsed), baseTime.Add(25*time.Second+life1Elapsed), mkInf(consumerkey.StateRetryWaiting, 1, 30*time.Second))},
 					},
 				},
-				Ops:      ops,
-				CommitOp: map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1},
-				Lives:    lives,
-				Events:   ev,
+				Ops:       ops,
+				CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1}),
+				Lives:     lives,
+				Events:    ev,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -1597,10 +1614,10 @@ func TestRunningTimeRules(t *testing.T) {
 						{LSN: 2, Data: mustEncodeEntry(t, baseTime.Add(elapsed), baseTime.Add(elapsed), endMuts...)},
 					},
 				},
-				Ops:      ops,
-				CommitOp: map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1},
-				Lives:    []workload.LifeClock{lc},
-				Events:   ev,
+				Ops:       ops,
+				CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1}),
+				Lives:     []workload.LifeClock{lc},
+				Events:    ev,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -1652,10 +1669,10 @@ func TestRunningTimeRules(t *testing.T) {
 					{LSN: 3, Data: mustEncodeEntry(t, baseTime.Add(6*time.Minute), baseTime.Add(6*time.Minute))},
 				},
 			},
-			Ops:      ops,
-			CommitOp: map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 3}: 1},
-			Lives:    lives,
-			Events:   ev,
+			Ops:       ops,
+			CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 3}: 1}),
+			Lives:     lives,
+			Events:    ev,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -1824,9 +1841,9 @@ func TestDLQHeldBytesIncludesRedrivenAndOutOfStream(t *testing.T) {
 					)},
 				},
 			},
-			Ops:      ops,
-			CommitOp: map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1},
-			Lives:    lives,
+			Ops:       ops,
+			CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1}),
+			Lives:     lives,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -2015,7 +2032,7 @@ func TestAdvanceUnseenRandomizedAgainstTracker(t *testing.T) {
 				shard0: {{LSN: 1, Data: mustEncodeEntry(t, realW, realW)}},
 			},
 			Ops:          []history.Op{op},
-			CommitOp:     map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0},
+			CommitOps:    oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0}),
 			Lives:        []workload.LifeClock{lc},
 			Events:       []workload.EventTiming{{Life: 0, Mono: 0}, {Life: 0, Mono: endMono}},
 			TTLDeletions: []clockcheck.TTLDeletion{{Shard: shard0, LSN: 1, Deadline: deletable}},
@@ -2068,9 +2085,9 @@ func TestClockcheckMutantGuards(t *testing.T) {
 					{LSN: 2, Data: mustEncodeEntry(t, baseTime.Add(48*time.Hour), baseTime.Add(48*time.Hour), logentry.TableDeleteRange{Lower: k, Upper: upper})},
 				},
 			},
-			Ops:      ops,
-			CommitOp: map[checkcore.CommitRef]int{{Shard: shardmap.GlobalID, LSN: 1}: 0, {Shard: shardmap.GlobalID, LSN: 2}: 1},
-			Lives:    lives,
+			Ops:       ops,
+			CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shardmap.GlobalID, LSN: 1}: 0, {Shard: shardmap.GlobalID, LSN: 2}: 1}),
+			Lives:     lives,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -2131,9 +2148,9 @@ func TestClockcheckMutantGuards(t *testing.T) {
 					)},
 				},
 			},
-			Ops:      ops,
-			CommitOp: map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1},
-			Lives:    lives,
+			Ops:       ops,
+			CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1}),
+			Lives:     lives,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -2163,9 +2180,9 @@ func TestClockcheckMutantGuards(t *testing.T) {
 					)},
 				},
 			},
-			Ops:      ops3,
-			CommitOp: map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1, {Shard: shard0, LSN: 3}: 2},
-			Lives:    lives,
+			Ops:       ops3,
+			CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1, {Shard: shard0, LSN: 3}: 2}),
+			Lives:     lives,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -2231,10 +2248,10 @@ func TestClockcheckMutantGuards(t *testing.T) {
 					{LSN: 3, Data: mustEncodeEntry(t, baseTime.Add(6*time.Minute+time.Second), baseTime.Add(6*time.Minute+time.Second))},
 				},
 			},
-			Ops:      ops,
-			CommitOp: map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 3}: 1},
-			Lives:    lives,
-			Events:   ev,
+			Ops:       ops,
+			CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 3}: 1}),
+			Lives:     lives,
+			Events:    ev,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -2298,9 +2315,9 @@ func TestClockcheckMutantGuards(t *testing.T) {
 						{LSN: 2, Data: mustEncodeEntry(t, baseTime.Add(48*time.Hour), baseTime.Add(48*time.Hour), logentry.TableDelete{Key: delKey})},
 					},
 				},
-				Ops:      ops,
-				CommitOp: map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1},
-				Lives:    lives,
+				Ops:       ops,
+				CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1}),
+				Lives:     lives,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -2349,9 +2366,9 @@ func TestClockcheckMutantGuards(t *testing.T) {
 						{LSN: 2, Data: mustEncodeEntry(t, baseTime.Add(48*time.Hour), baseTime.Add(48*time.Hour), logentry.TableDelete{Key: dlqKeyA1})},
 					},
 				},
-				Ops:      ops,
-				CommitOp: map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1},
-				Lives:    lives,
+				Ops:       ops,
+				CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1}),
+				Lives:     lives,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -2396,7 +2413,7 @@ func TestClockcheckMutantGuards(t *testing.T) {
 					},
 				},
 				Ops:          ops,
-				CommitOp:     map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1},
+				CommitOps:    oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1}),
 				Lives:        lives,
 				Events:       ev,
 				TTLDeletions: []clockcheck.TTLDeletion{{Shard: shard0, LSN: 2, Deadline: ids.EpochMicrosOf(deadline)}},
@@ -2444,7 +2461,7 @@ func TestClockcheckMutantGuards(t *testing.T) {
 				},
 			},
 			Ops:          ops,
-			CommitOp:     map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1},
+			CommitOps:    oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1}),
 			Lives:        lives,
 			Events:       ev,
 			TTLDeletions: []clockcheck.TTLDeletion{{Shard: shard0, LSN: 2, Deadline: ids.EpochMicrosOf(baseTime.Add(25*time.Minute + 2*time.Second))}},
@@ -2493,9 +2510,9 @@ func TestClockcheckMutantGuards(t *testing.T) {
 					)},
 				},
 			},
-			Ops:      ops,
-			CommitOp: map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1},
-			Lives:    lives,
+			Ops:       ops,
+			CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1}),
+			Lives:     lives,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -2544,9 +2561,9 @@ func TestClockcheckMutantGuards(t *testing.T) {
 					)},
 				},
 			},
-			Ops:      ops3,
-			CommitOp: map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1, {Shard: shard0, LSN: 3}: 2},
-			Lives:    lives,
+			Ops:       ops3,
+			CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1, {Shard: shard0, LSN: 3}: 2}),
+			Lives:     lives,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -2609,9 +2626,9 @@ func TestClockcheckMutantGuards(t *testing.T) {
 					)},
 				},
 			},
-			Ops:      ops3,
-			CommitOp: map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1, {Shard: shard0, LSN: 3}: 2},
-			Lives:    lives,
+			Ops:       ops3,
+			CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1, {Shard: shard0, LSN: 3}: 2}),
+			Lives:     lives,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -2620,7 +2637,7 @@ func TestClockcheckMutantGuards(t *testing.T) {
 	})
 }
 
-func TestAssignWindowsUnionsCandidateSendsAndSkipsFail(t *testing.T) {
+func TestAssignWindowsUnionsCandidateSends(t *testing.T) {
 	back := baseTime.Add(-time.Hour)
 	lc := workload.LifeClock{
 		Life:        0,
@@ -2647,7 +2664,7 @@ func TestAssignWindowsUnionsCandidateSendsAndSkipsFail(t *testing.T) {
 		{Life: 0, Mono: 6 * time.Second, Wall: back},
 	}
 	ops := []history.Op{
-		// Send 0 failed with TX_CONFLICT before the -1h step (what Representative returns).
+		// Send 0 failed with TX_CONFLICT before the -1h step (never a candidate).
 		{ID: 0, Invoked: 0, Ended: 1, Outcome: history.Fail, Reason: "TX_CONFLICT", Request: &history.Request{Life: 0, Body: history.ExecuteTxRequest{Key: opt.Some("k")}}},
 		// Sends 1 and 2 are Unknown after the -1h step.
 		{ID: 1, Invoked: 2, Ended: 3, Outcome: history.Unknown, Request: &history.Request{Life: 0, Body: history.ExecuteTxRequest{Key: opt.Some("k")}}},
@@ -2660,8 +2677,7 @@ func TestAssignWindowsUnionsCandidateSendsAndSkipsFail(t *testing.T) {
 			shard0: {{LSN: 1, Data: mustEncodeEntry(t, back, back)}},
 		},
 		Ops:       ops,
-		CommitOp:  map[checkcore.CommitRef]int{ref: 0},
-		CommitOps: map[checkcore.CommitRef][]int{ref: {1, 2}},
+		CommitOps: candidates(map[checkcore.CommitRef][]int{ref: {1, 2}}),
 		Lives:     []workload.LifeClock{lc},
 		Events:    ev,
 	})
@@ -2682,8 +2698,7 @@ func TestAssignWindowsUnionsCandidateSendsAndSkipsFail(t *testing.T) {
 				shard0: {{LSN: 1, Data: mustEncodeEntry(t, date, date)}},
 			},
 			Ops:       opsOK,
-			CommitOp:  map[checkcore.CommitRef]int{ref: 1},
-			CommitOps: map[checkcore.CommitRef][]int{ref: {0, 1}},
+			CommitOps: candidates(map[checkcore.CommitRef][]int{ref: {0, 1}}),
 			Lives:     []workload.LifeClock{lc},
 			Events:    ev,
 		})
@@ -2697,8 +2712,7 @@ func TestAssignWindowsUnionsCandidateSendsAndSkipsFail(t *testing.T) {
 			shard0: {{LSN: 1, Data: mustEncodeEntry(t, baseTime.Add(2*time.Hour), baseTime.Add(2*time.Hour))}},
 		},
 		Ops:       opsOK,
-		CommitOp:  map[checkcore.CommitRef]int{ref: 1},
-		CommitOps: map[checkcore.CommitRef][]int{ref: {0, 1}},
+		CommitOps: candidates(map[checkcore.CommitRef][]int{ref: {0, 1}}),
 		Lives:     []workload.LifeClock{lc},
 		Events:    ev,
 	})
@@ -2706,20 +2720,4 @@ func TestAssignWindowsUnionsCandidateSendsAndSkipsFail(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireViolation(t, vsOut, "TX-7", "outside every reachable harness clock interval")
-
-	// When CommitOps is absent and CommitOp points to a Fail send, assignWindows
-	// must skip the Fail send instead of anchoring on it.
-	vsSkipFail, err := clockcheck.Check(clockcheck.Input{
-		CommitsByShard: map[ids.ShardID][]history.Commit{
-			shard0: {{LSN: 1, Data: mustEncodeEntry(t, back, back)}},
-		},
-		Ops:      ops,
-		CommitOp: map[checkcore.CommitRef]int{ref: 0},
-		Lives:    []workload.LifeClock{lc},
-		Events:   ev,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	requireNoViolations(t, vsSkipFail)
 }

@@ -105,12 +105,11 @@ type Input struct {
 	Ops            []history.Op
 	History        []history.Event
 	Consumes       []history.ConsumeRecord
-	CommitOp       map[checkcore.CommitRef]int
-	// CommitOps holds the candidate committing operation indices for each
-	// commit (non-replayed OK or Unknown sends, never Fail). When present for
-	// a commit ref, assignWindows anchors on the union of those candidates
-	// instead of CommitOp.
-	CommitOps    map[checkcore.CommitRef][]int
+	// CommitOps returns the indices in Ops of the sends that may have produced
+	// the commit at lsn of shard, and false when no send is attributed to it.
+	// It returns no Fail or replayed send. A nil CommitOps attributes no
+	// commit.
+	CommitOps    func(shard ids.ShardID, lsn logentry.LSN) ([]int, bool)
 	Lives        []workload.LifeClock
 	Events       []workload.EventTiming
 	TTLDeletions []TTLDeletion
@@ -123,7 +122,6 @@ type decodedShardEntry struct {
 	commit  history.Commit
 	entry   logentry.Entry
 	win     entryWindow
-	opIdx   opt.Val[int]
 	opCands []int
 }
 
@@ -184,25 +182,17 @@ func Check(in Input) ([]history.Violation, error) {
 				f.AddViolation("TX-7", "shard %q entry at LSN %d cannot be decoded: %v", sid, cm.LSN, err)
 				continue
 			}
-			ref := checkcore.CommitRef{Shard: sid, LSN: cm.LSN}
-			var opIdx opt.Val[int]
-			if in.CommitOp != nil {
-				if idx, ok := in.CommitOp[ref]; ok && idx >= 0 && idx < len(in.Ops) {
-					opIdx = opt.Some(idx)
-				}
-			}
 			var cands []int
-			if cs, ok := in.CommitOps[ref]; ok {
-				cands = cs
-			} else if idx, ok := opIdx.Get(); ok {
-				cands = []int{idx}
+			if in.CommitOps != nil {
+				if sends, ok := in.CommitOps(sid, cm.LSN); ok {
+					cands = sends
+				}
 			}
 			opCands[i] = cands
 			entries = append(entries, decodedShardEntry{
 				shard:   sid,
 				commit:  cm,
 				entry:   e,
-				opIdx:   opIdx,
 				opCands: cands,
 			})
 		}

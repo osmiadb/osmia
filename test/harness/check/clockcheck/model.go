@@ -10,7 +10,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/workload"
 )
@@ -387,15 +386,7 @@ func (m *clockModel) assignWindows(sid ids.ShardID, ops []history.Op, opCands []
 		var a anchor
 		found := false
 		for _, opIdx := range cands {
-			if opIdx < 0 || opIdx >= len(ops) || ops[opIdx].Request == nil {
-				continue
-			}
 			op := ops[opIdx]
-			// Never anchor on a Fail send or a replayed send: only a
-			// non-replayed OK or Unknown send can have committed the entry.
-			if op.Outcome == history.Fail || checkcore.Replayed(op) {
-				continue
-			}
 			life := op.Request.Life
 			if life < 0 || life >= len(m.lives) {
 				continue

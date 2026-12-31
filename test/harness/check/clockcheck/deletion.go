@@ -63,11 +63,10 @@ type idemActive struct {
 
 type idemEpoch struct {
 	commitLSN   logentry.LSN
-	commitOpIdx opt.Val[int]
+	commitCands []int
 	expires     time.Time
 	endLSN      opt.Val[logentry.LSN]
-	endedAtOp   opt.Val[int]
-	endedAtLife opt.Val[int]
+	endCands    []int
 	endWin      entryWindow
 }
 
@@ -257,7 +256,7 @@ func (d *deletionChecker) observe(de decodedShardEntry) {
 		inflightOmittedTenBytes[consumerTenantKey{consumer: cid, tenant: tn}] += sz
 	}
 
-	batchDeletesDLQ := d.opDeletesOrRedrivesDLQ(de.opIdx)
+	batchDeletesDLQ := d.opDeletesOrRedrivesDLQ(de.opCands)
 
 	// Check stream max_age deletions before updating live stream state.
 	streamPreBytes := maps.Clone(st.streamBytes)
@@ -303,14 +302,14 @@ func (d *deletionChecker) observe(de decodedShardEntry) {
 		switch mut := mut.(type) {
 		case logentry.TableDeleteRange:
 			seenRanges = append(seenRanges, mut)
-			d.applyRangeDelete(sid, lsn, de.opIdx, de.win, st, mut)
+			d.applyRangeDelete(sid, lsn, de.opCands, de.win, st, mut)
 		case logentry.TableDelete:
 			ks := string(mut.Key)
 			if replacedKeys[ks] {
 				continue
 			}
 			if coveredByAny(ranges, mut.Key) {
-				d.removeDeletedState(sid, lsn, de.opIdx, de.win, st, ks)
+				d.removeDeletedState(sid, lsn, de.opCands, de.win, st, ks)
 				continue
 			}
 			if oid, ok := checkcore.DroppedObject(mut.Key); ok {
@@ -318,9 +317,9 @@ func (d *deletionChecker) observe(de decodedShardEntry) {
 				continue
 			}
 			d.checkPointDelete(sid, lsn, st, mut.Key, hasDL, dlMax, droppedNow, batchDeletesDLQ, inflightOmittedBytes, inflightOmittedTenBytes, streamPreBytes, streamPreTenBytes, dlqPreBytes, dlqPreTenBytes, dlqConvergedTen, compPreBytes)
-			d.removeDeletedState(sid, lsn, de.opIdx, de.win, st, ks)
+			d.removeDeletedState(sid, lsn, de.opCands, de.win, st, ks)
 		case logentry.TablePut:
-			d.applyPut(sid, lsn, de.opIdx, de.win, st, mut.Key, mut.Value, hasDL, dlMax, seenRanges)
+			d.applyPut(sid, lsn, de.opCands, de.win, st, mut.Key, mut.Value, hasDL, dlMax, seenRanges)
 		case logentry.StreamAppend, logentry.StreamDelete:
 		}
 	}
@@ -503,7 +502,7 @@ func (d *deletionChecker) checkPointDelete(
 	}
 }
 
-func (d *deletionChecker) closeIdemEpoch(sid ids.ShardID, ks string, active idemActive, lsn logentry.LSN, opIdx opt.Val[int], win entryWindow) {
+func (d *deletionChecker) closeIdemEpoch(sid ids.ShardID, ks string, active idemActive, lsn logentry.LSN, opCands []int, win entryWindow) {
 	sk := shardIdemKey{shard: sid, key: ks}
 	list := d.idemEpochs[sk]
 	if active.epochIdx < 0 || active.epochIdx >= len(list) {
@@ -511,17 +510,14 @@ func (d *deletionChecker) closeIdemEpoch(sid ids.ShardID, ks string, active idem
 	}
 	ep := &list[active.epochIdx]
 	ep.endLSN = opt.Some(lsn)
-	ep.endedAtOp = opIdx
-	if idx, ok := opIdx.Get(); ok && idx >= 0 && idx < len(d.ops) && d.ops[idx].Request != nil {
-		ep.endedAtLife = opt.Some(d.ops[idx].Request.Life)
-	}
+	ep.endCands = opCands
 	ep.endWin = win
 }
 
 func (d *deletionChecker) applyPut(
 	sid ids.ShardID,
 	lsn logentry.LSN,
-	opIdx opt.Val[int],
+	opCands []int,
 	win entryWindow,
 	st *shardDeletionState,
 	key, val []byte,
@@ -618,13 +614,13 @@ func (d *deletionChecker) applyPut(
 			if hasDL && dlMax.Time().Before(prev.expires) {
 				d.findings.AddViolation("TX-6", "shard %q entry at LSN %d runs idempotency key again while record from LSN %d (expires %s) is still valid at bounded deletion clock %s", sid, lsn, prev.lsn, prev.expires.UTC().Format(time.RFC3339Nano), dlMax.Time().UTC().Format(time.RFC3339Nano))
 			}
-			d.closeIdemEpoch(sid, ks, prev, lsn, opIdx, win)
+			d.closeIdemEpoch(sid, ks, prev, lsn, opCands, win)
 		}
 		sk := shardIdemKey{shard: sid, key: ks}
 		idx := len(d.idemEpochs[sk])
 		d.idemEpochs[sk] = append(d.idemEpochs[sk], idemEpoch{
 			commitLSN:   lsn,
-			commitOpIdx: opIdx,
+			commitCands: opCands,
 			expires:     expires,
 		})
 		st.activeIdem[ks] = idemActive{epochIdx: idx, lsn: lsn, expires: expires}
@@ -690,7 +686,7 @@ func (d *deletionChecker) recordDescriptor(sid ids.ShardID, st *shardDeletionSta
 	}
 }
 
-func (d *deletionChecker) applyRangeDelete(sid ids.ShardID, lsn logentry.LSN, opIdx opt.Val[int], win entryWindow, st *shardDeletionState, r logentry.TableDeleteRange) {
+func (d *deletionChecker) applyRangeDelete(sid ids.ShardID, lsn logentry.LSN, opCands []int, win entryWindow, st *shardDeletionState, r logentry.TableDeleteRange) {
 	for ks, ev := range st.streamVis {
 		if inRange(r, []byte(ks)) {
 			st.streamBytes[ev.stream] -= ev.size
@@ -731,13 +727,13 @@ func (d *deletionChecker) applyRangeDelete(sid ids.ShardID, lsn logentry.LSN, op
 	}
 	for ks, active := range st.activeIdem {
 		if inRange(r, []byte(ks)) {
-			d.closeIdemEpoch(sid, ks, active, lsn, opIdx, win)
+			d.closeIdemEpoch(sid, ks, active, lsn, opCands, win)
 			delete(st.activeIdem, ks)
 		}
 	}
 }
 
-func (d *deletionChecker) removeDeletedState(sid ids.ShardID, lsn logentry.LSN, opIdx opt.Val[int], win entryWindow, st *shardDeletionState, ks string) {
+func (d *deletionChecker) removeDeletedState(sid ids.ShardID, lsn logentry.LSN, opCands []int, win entryWindow, st *shardDeletionState, ks string) {
 	if ev, ok := st.streamVis[ks]; ok {
 		st.streamBytes[ev.stream] -= ev.size
 		st.streamTenBytes[streamTenantKey{stream: ev.stream, tenant: ev.tenant}] -= ev.size
@@ -765,7 +761,7 @@ func (d *deletionChecker) removeDeletedState(sid ids.ShardID, lsn logentry.LSN, 
 		delete(st.dlqTenantStats, consumerTenantKey{consumer: cid, tenant: tn})
 	}
 	if active, ok := st.activeIdem[ks]; ok {
-		d.closeIdemEpoch(sid, ks, active, lsn, opIdx, win)
+		d.closeIdemEpoch(sid, ks, active, lsn, opCands, win)
 		delete(st.activeIdem, ks)
 	}
 }
@@ -805,22 +801,31 @@ func isNonCommittingSecondRun(op history.Op) bool {
 	}
 }
 
+// committedBefore reports whether the history proves that the commit of send,
+// which may have committed, precedes the start of op: a kill ends the life of
+// an earlier send, and in one life only an OK answer before the start of op
+// bounds the commit. It is false when send is op.
+func committedBefore(send, op history.Op) bool {
+	if send.Request.Life != op.Request.Life {
+		return send.Request.Life < op.Request.Life
+	}
+	return send.Outcome == history.OK && send.Ended >= 0 && send.Ended < op.Invoked
+}
+
 func (d *deletionChecker) epochLiveDuringOp(ep idemEpoch, op history.Op) bool {
 	if !ep.endLSN.IsSome() {
 		return true
 	}
-	if endLife, ok := ep.endedAtLife.Get(); ok {
-		if endLife < op.Request.Life {
-			return false
-		}
-		if endLife == op.Request.Life {
-			endIdx, hasIdx := ep.endedAtOp.Get()
-			if !hasIdx || endIdx < 0 || endIdx >= len(d.ops) || op.Ended < 0 {
-				return false
+	if len(ep.endCands) > 0 {
+		// Every send that may have ended the epoch must come after op, or
+		// the history does not prove that the epoch was live during op.
+		return !slices.ContainsFunc(ep.endCands, func(c int) bool {
+			end := d.ops[c]
+			if end.Request.Life != op.Request.Life {
+				return end.Request.Life < op.Request.Life
 			}
-			return op.Ended < d.ops[endIdx].Invoked
-		}
-		return true
+			return op.Ended < 0 || op.Ended >= end.Invoked
+		})
 	}
 	if !ep.endWin.known {
 		return false
@@ -850,23 +855,16 @@ func (d *deletionChecker) checkNonCommittingSecondRuns() {
 		return cmp.Or(cmp.Compare(a.shard, b.shard), cmp.Compare(a.key, b.key))
 	}) {
 		for _, ep := range d.idemEpochs[sk] {
-			prevIdx, ok := ep.commitOpIdx.Get()
-			if !ok || prevIdx < 0 || prevIdx >= len(d.ops) {
+			if len(ep.commitCands) == 0 {
 				continue
 			}
-			prevOp := d.ops[prevIdx]
-			if prevOp.Request == nil {
-				continue
-			}
-			for i, op := range d.ops {
-				if i == prevIdx || !isNonCommittingSecondRun(op) {
+			for _, op := range d.ops {
+				if !isNonCommittingSecondRun(op) {
 					continue
 				}
-				// Require proof that prevOp finished strictly before op started.
-				if op.Request.Life < prevOp.Request.Life {
-					continue
-				}
-				if op.Request.Life == prevOp.Request.Life && (prevOp.Ended < 0 || prevOp.Ended >= op.Invoked) {
+				// Every send that may have committed the epoch must be proven
+				// to have committed before op started.
+				if slices.ContainsFunc(ep.commitCands, func(c int) bool { return !committedBefore(d.ops[c], op) }) {
 					continue
 				}
 				if !d.epochLiveDuringOp(ep, op) {
@@ -918,26 +916,24 @@ func (d *deletionChecker) checkTTLDeletions(ttls []TTLDeletion, entryWin map[che
 	return nil
 }
 
-func (d *deletionChecker) opDeletesOrRedrivesDLQ(opIdxOpt opt.Val[int]) bool {
-	opIdx, ok := opIdxOpt.Get()
-	if !ok || opIdx < 0 || opIdx >= len(d.ops) || d.ops[opIdx].Request == nil {
-		return false
-	}
-	for _, step := range d.ops[opIdx].Request.Steps() {
-		p, err := syntax.Parse(step.SQL)
-		if err != nil {
-			continue
-		}
-		switch st := p.Statement.(type) {
-		case *syntax.Delete:
-			if st.DeadLetters != nil {
+// opDeletesOrRedrivesDLQ reports whether a send of opCands deletes or
+// redrives dead letters.
+func (d *deletionChecker) opDeletesOrRedrivesDLQ(opCands []int) bool {
+	return slices.ContainsFunc(opCands, func(c int) bool {
+		return slices.ContainsFunc(d.ops[c].Request.Steps(), func(step history.Step) bool {
+			p, err := syntax.Parse(step.SQL)
+			if err != nil {
+				return false
+			}
+			switch st := p.Statement.(type) {
+			case *syntax.Delete:
+				return st.DeadLetters != nil
+			case *syntax.Redrive:
 				return true
 			}
-		case *syntax.Redrive:
-			return true
-		}
-	}
-	return false
+			return false
+		})
+	})
 }
 
 func isPreKeyOrReuseReason(reason string) bool {

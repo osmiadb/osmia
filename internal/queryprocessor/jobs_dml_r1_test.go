@@ -680,11 +680,16 @@ func TestDMLChunkTerminalUnknownInternalReturnsErrWithoutFailingJob(t *testing.T
 	origAdj := l.adj
 	tk := logentry.NewTicket(1, 9)
 	sawFinalize := false
+	commitCalls := 0
 	stopped := make(chan struct{})
 	l.adj = &interceptCommitAdj{
 		Adjudicator: origAdj,
-		commitFn: func(_ context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
-			sawFinalize = req.Finalize != nil
+		commitFn: func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+			commitCalls++
+			sawFinalize = sawFinalize || req.Finalize != nil
+			if commitCalls > 1 {
+				return origAdj.Commit(ctx, req)
+			}
 			return commitrequest.Answer{
 				Kind:   commitrequest.Unknown,
 				LSN:    9,
@@ -699,6 +704,9 @@ func TestDMLChunkTerminalUnknownInternalReturnsErrWithoutFailingJob(t *testing.T
 	l.adj = origAdj
 	if !sawFinalize {
 		t.Fatal("terminal DML chunk did not set Finalize")
+	}
+	if commitCalls != 1 {
+		t.Fatalf("ExecuteDMLChunk commitCalls = %d, want 1 (out=%#v err=%v)", commitCalls, out, cerr)
 	}
 	if out != nil {
 		t.Fatalf("ExecuteDMLChunk outcome = %#v, want nil with INTERNAL error", out)

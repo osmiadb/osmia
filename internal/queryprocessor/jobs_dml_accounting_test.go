@@ -1078,3 +1078,66 @@ func assertOnlyRetriesAndOneCommit(t *testing.T, samples []TenantTxSample) {
 		t.Fatalf("samples = %+v -> retries=%d commits=%d aborts=%d conflicts=%d, want retry=3 commit=1 abort=0 conflict=0", samples, retries, commits, aborts, conflicts)
 	}
 }
+
+func TestCrossTenantDMLStatsNarrowedNonMatchingAndVanished(t *testing.T) {
+	t.Run("non_matching_tenant_with_rows_recorded", func(t *testing.T) {
+		l, tnAlpha, take := newDMLAccountingEnv(t)
+		tnBeta, err := tkString(l, "t2")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := l.ExecuteTx(t.Context(), tnAlpha, []Step{step("INSERT INTO ft (id, v) VALUES (7, 70)")}, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := l.ExecuteTx(t.Context(), tnBeta, []Step{step("INSERT INTO ft (id, v) VALUES (1, 10), (2, 20), (3, 30)")}, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		take()
+
+		jid := startCrossSQL(t, l, "START JOB CROSS TENANT UPDATE ft SET v = v + 1 WHERE id = 7")
+		coord := NewJobCoordinator(l)
+		total := runCrossJobToCompletion(t, coord, shardmap.GlobalID, jid, 10)
+		if total != 1 {
+			t.Fatalf("processed rows = %d, want 1", total)
+		}
+		alphaID, _ := tnAlpha.Get()
+		betaID, _ := tnBeta.Get()
+		seen := map[string]int{}
+		for _, s := range take() {
+			if s.Outcome == TenantTxCommitted {
+				id, _ := s.Tenant.ID()
+				seen[id]++
+			}
+		}
+		if seen[alphaID] != 1 || seen[betaID] != 1 {
+			t.Fatalf("committed tenant_stats samples = %+v, want 1 for %s and 1 for %s", seen, alphaID, betaID)
+		}
+	})
+
+	t.Run("vanished_tenant_clears_stats", func(t *testing.T) {
+		l, tn, take := newDMLAccountingEnv(t)
+		_ = startCrossSQL(t, l, "START JOB CROSS TENANT UPDATE ft SET v = v + 1 WHERE id = 1")
+		purged := false
+		out, err := runOneCrossChunk(t, l, 10, CrossTenantChunkHooks{
+			AttachTenant: func(keyspace.Tenant) {
+				if purged {
+					return
+				}
+				purged = true
+				if _, perr := l.ExecuteTx(t.Context(), tn, []Step{step("PURGE TENANT FORCE")}, nil, nil); perr != nil {
+					t.Fatal(perr)
+				}
+				take()
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := out.(DMLChunkAdvanced); !ok {
+			t.Fatalf("out = %#v, want DMLChunkAdvanced", out)
+		}
+		if samples := take(); len(samples) != 0 {
+			t.Fatalf("vanished tenant samples = %+v, want none", samples)
+		}
+	})
+}

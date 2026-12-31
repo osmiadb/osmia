@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -723,9 +724,25 @@ func executeCrossTenantRowChunk(
 
 	// If a freshly discovered tenant vanished before s opened (e.g. concurrent
 	// PURGE TENANT or DELETE), advance 0x27 as a progress-only commit without
-	// attributing tenant stats.
+	// attributing tenant stats. A narrowed chunk can also scan zero bytes when
+	// the tenant still has rows outside the matched PK range, so check the
+	// tenant's row span directly without recording an OCC read.
 	if !resuming && acct.ScannedBytes() == 0 {
-		accum = tenantTxAccum{}
+		scanTableID := task.TableID
+		if srcID, hasSrc := dmlSpecSourceID(dmlSpec).Get(); hasSrc {
+			scanTableID = srcID
+		}
+		rowSpan, serr := tablekey.TableRowSpan(scanTableID, kt.Scope())
+		if serr != nil {
+			return failErr(ftRef, serr)
+		}
+		_, hasRow, rerr := firstRowInSpan(tx.LookupRange, rowSpan.Start, rowSpan.End)
+		if rerr != nil {
+			return failErr(ftRef, rerr)
+		}
+		if !hasRow {
+			accum = tenantTxAccum{}
+		}
 	}
 
 	nextBucketProcessed := bucketProcessed + chunkRes.ProcessedRows

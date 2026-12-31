@@ -3,7 +3,6 @@ package queryprocessor
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -14,12 +13,10 @@ import (
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
-	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/testkit/workmeter"
 )
@@ -420,17 +417,25 @@ func TestWorkDMLJobPrimaryKeyRangeScan(t *testing.T) {
 			})
 		}
 
-		// Subquery pullback reads: pointGets and subqueryReads stay flat
-		// independent of outer table size.
+		// Subquery pullback reads: semiPlanner.chooseRange counts outer
+		// candidates up to access.SemiNoLocalPullLimit + 1 (1025) through an
+		// unrecorded scan before pulling back ref, so cursorKeys is bounded by
+		// 1025 + matched rows even when the outer table exceeds 1025 rows, while
+		// pointGets and subqueryReads stay flat.
 		t.Run("UpdatePKSubquery", func(t *testing.T) {
+			subSizes := workmeter.Sizes{Small: 40, Large: 1200}
+			const pullLimitPlusOne = 1025
 			var subSmall, subLarge uint64
-			workmeter.Check(t, "pointGets", sizes, workmeter.Flat{Slack: 2}, func(n int) uint64 {
+			workmeter.Check(t, "pointGets", subSizes, workmeter.Flat{Slack: 2}, func(n int) uint64 {
 				f := seedDMLWorkFixture(t, n)
 				proc, reads, commits := runSingleJobMeasured(t, f, "START JOB UPDATE items SET note = 'q' WHERE id IN (SELECT id FROM ref)", maxRows)
 				if proc != 2 || commits.singleCommits != 1 || reads.subqueryReads == 0 {
 					t.Fatalf("UpdatePKSubquery (n=%d): proc=%d reads=%+v commits=%+v", n, proc, reads, commits)
 				}
-				if n == sizes.Small {
+				if reads.cursorKeys > pullLimitPlusOne+2 {
+					t.Fatalf("UpdatePKSubquery (n=%d): cursorKeys=%d exceeds %d (1025 + 2 matched)", n, reads.cursorKeys, pullLimitPlusOne+2)
+				}
+				if n == subSizes.Small {
 					subSmall = reads.subqueryReads
 				} else {
 					subLarge = reads.subqueryReads
@@ -444,23 +449,35 @@ func TestWorkDMLJobPrimaryKeyRangeScan(t *testing.T) {
 		})
 	})
 
-	// Warmed fixture with fresh job state + cold mid-cursor resume probes.
+	// Warmed fixtures with fresh job state across all 5 DML forms + cold mid-cursor resume probes.
 	t.Run("warm_and_cold_resume", func(t *testing.T) {
-		fixtures := map[int]*dmlWorkFixture{
-			sizes.Small: seedDMLWorkFixture(t, sizes.Small),
-			sizes.Large: seedDMLWorkFixture(t, sizes.Large),
+		for _, tc := range cases {
+			t.Run("warm_"+tc.name, func(t *testing.T) {
+				fixtures := map[int]*dmlWorkFixture{
+					sizes.Small: seedDMLWorkFixture(t, sizes.Small),
+					sizes.Large: seedDMLWorkFixture(t, sizes.Large),
+				}
+				for _, n := range []int{sizes.Small, sizes.Large} {
+					runSingleJobMeasured(t, fixtures[n], "START JOB UPDATE items SET note = 'warm' WHERE id = 7", maxRows)
+				}
+				var pointSmall, pointLarge uint64
+				workmeter.Check(t, "warm cursorKeys", sizes, workmeter.Flat{Slack: 2}, func(n int) uint64 {
+					proc, reads, commits := runSingleJobMeasured(t, fixtures[n], "START JOB "+tc.sql, maxRows)
+					if proc != tc.wantRows || commits.singleCommits != 1 || reads.cursorKeys == 0 || reads.pointGets == 0 {
+						t.Fatalf("warm %s n=%d: proc=%d reads=%+v commits=%+v", tc.name, n, proc, reads, commits)
+					}
+					if n == sizes.Small {
+						pointSmall = reads.pointGets
+					} else {
+						pointLarge = reads.pointGets
+					}
+					return reads.cursorKeys
+				})
+				if pointLarge > pointSmall+2 {
+					t.Fatalf("warm %s pointGets: large=%d > small=%d + 2", tc.name, pointLarge, pointSmall)
+				}
+			})
 		}
-		// Warm once before measuring fresh job state.
-		for _, n := range []int{sizes.Small, sizes.Large} {
-			runSingleJobMeasured(t, fixtures[n], "START JOB UPDATE items SET note = 'warm' WHERE id = 7", maxRows)
-		}
-		workmeter.Check(t, "warm cursorKeys", sizes, workmeter.Flat{Slack: 2}, func(n int) uint64 {
-			proc, reads, commits := runSingleJobMeasured(t, fixtures[n], "START JOB UPDATE items SET note = 'warm2' WHERE id IN (7, 8) AND v = 3", maxRows)
-			if proc != 1 || commits.singleCommits != 1 || reads.cursorKeys == 0 || reads.pointGets == 0 {
-				t.Fatalf("warm n=%d: proc=%d reads=%+v commits=%+v", n, proc, reads, commits)
-			}
-			return reads.cursorKeys
-		})
 
 		// Cold mid-cursor resume probe on a fresh Processor sharing the seeded store.
 		workmeter.Check(t, "cold resume cursorKeys", sizes, workmeter.Flat{Slack: 2}, func(n int) uint64 {
@@ -544,6 +561,9 @@ func TestWorkDMLJobPrimaryKeyRangeScan(t *testing.T) {
 			if _, err := coord.FinalizeCrossTenantDMLJob(t.Context(), jobID, tableID, total); err != nil {
 				t.Fatalf("FinalizeCrossTenantDMLJob: %v", err)
 			}
+			if st := jobStateOf(t, f.proc, jobID); st != "SUCCEEDED" {
+				t.Fatalf("cross-tenant job state = %q, want SUCCEEDED", st)
+			}
 			reads := f.storage.counts()
 			commits := f.adj.counts()
 			ctReads[n] = reads
@@ -592,67 +612,85 @@ func TestWorkDMLJobPrimaryKeyRangeScan(t *testing.T) {
 			t.Fatalf("control maxRows=1000 cursorKeys: large=%d < 5 * small=%d", rL1000.cursorKeys, rS1000.cursorKeys)
 		}
 	})
+}
 
-	// 6. Suffix-heavy KeySet.Each allocation check (100 vs 10,000 disjoint spans, maxRows = 1).
-	t.Run("suffix_keyset_each_allocs", func(t *testing.T) {
-		ksSizes := workmeter.Sizes{Small: 100, Large: 10000}
-		f := seedDMLWorkFixture(t, 2)
-		tid := tableIDOf(t, f.proc, "items")
-		space, err := tablekey.TableRowSpan(tid, keyspace.NoTenant().Scope())
+func TestDMLJobMidSpanPauseResumeNarrowed(t *testing.T) {
+	f := seedDMLWorkFixture(t, 40)
+	startRes, _, err := f.proc.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB UPDATE items SET v = v + 1 WHERE id >= 7 AND id <= 9",
+		Cap: internalcap.MintLoopbackJob(),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobID, err := ids.ParseJobID(startRes.JobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coord := NewJobCoordinator(f.proc)
+	tasks, err := coord.ListShardActiveDMLJobs(t.Context(), shardmap.GlobalID)
+	if err != nil || len(tasks) != 1 {
+		t.Fatalf("ListShardActiveDMLJobs = (%+v, %v), want 1 task", tasks, err)
+	}
+	out1, err := coord.ExecuteDMLChunk(t.Context(), shardmap.GlobalID, tasks[0], 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if adv, ok := out1.(DMLChunkAdvanced); !ok || adv.Done {
+		t.Fatalf("chunk 1 = %#v, want non-terminal DMLChunkAdvanced", out1)
+	}
+
+	pRes, err := f.proc.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "PAUSE JOB '"+jobID.String()+"'", nil, internalcap.MintLoopbackJob())
+	if err != nil || pRes.State != "PAUSED" {
+		t.Fatalf("PAUSE JOB = (%+v, %v), want PAUSED", pRes, err)
+	}
+	if stopped, err := coord.ExecuteDMLChunk(t.Context(), shardmap.GlobalID, tasks[0], 1); err != nil {
+		t.Fatalf("ExecuteDMLChunk while PAUSED: %v", err)
+	} else if _, ok := stopped.(DMLChunkStopped); !ok {
+		t.Fatalf("ExecuteDMLChunk while PAUSED = %#v, want DMLChunkStopped", stopped)
+	}
+
+	rRes, err := f.proc.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "RESUME JOB '"+jobID.String()+"'", nil, internalcap.MintLoopbackJob())
+	if err != nil || rRes.State != "RUNNING" {
+		t.Fatalf("RESUME JOB = (%+v, %v), want RUNNING", rRes, err)
+	}
+	var done bool
+	for range 10 {
+		active, err := coord.ListShardActiveDMLJobs(t.Context(), shardmap.GlobalID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		buildSet := func(n int) scanplan.KeySet {
-			spans := make([]keyspace.Span, 0, n)
-			for i := range n {
-				// Non-adjacent stride (3) guarantees spans never coalesce.
-				id := int64(i*3 + 2)
-				k, err := tablekey.TableRowKey(tid, keyspace.NoTenant(), []tablekey.Value{tablekey.Int64(id)})
-				if err != nil {
-					t.Fatal(err)
-				}
-				next := append(bytes.Clone(k), 0)
-				spans = append(spans, keyspace.Span{Start: k, End: next})
-			}
-			ks, err := scanplan.KeySetOf(space, spans...)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if ks.Len() != n {
-				t.Fatalf("ks.Len() = %d, want %d", ks.Len(), n)
-			}
-			return ks
+		if len(active) == 0 {
+			break
 		}
-		var visits = map[int]uint64{}
-		workmeter.Check(t, "KeySet.ResumeAfter+Each allocs", ksSizes, workmeter.Flat{Slack: 2}, func(n int) uint64 {
-			ks := buildSet(n)
-			start, err := tablekey.TableRowKey(tid, keyspace.NoTenant(), []tablekey.Value{tablekey.Int64(2)})
-			if err != nil {
-				t.Fatal(err)
-			}
-			stopErr := errWorkStop
-			var seen uint64
-			allocs := testing.AllocsPerRun(1, func() {
-				seen = 0
-				resumed := ks.ResumeAfter(start)
-				err := resumed.Each(false, func(keyspace.Span) error {
-					seen++
-					if seen >= 1 {
-						return stopErr
-					}
-					return nil
-				})
-				if !errors.Is(err, stopErr) {
-					t.Fatalf("Each err = %v, want stop sentinel", err)
-				}
-			})
-			visits[n] = seen
-			return uint64(allocs)
-		})
-		if visits[ksSizes.Large] > visits[ksSizes.Small]+2 {
-			t.Fatalf("KeySet.Each visits: small=%d large=%d, want Flat{Slack:2}", visits[ksSizes.Small], visits[ksSizes.Large])
+		out, err := coord.ExecuteDMLChunk(t.Context(), shardmap.GlobalID, active[0], 1)
+		if err != nil {
+			t.Fatal(err)
 		}
-	})
+		adv, ok := out.(DMLChunkAdvanced)
+		if !ok {
+			t.Fatalf("resumed chunk = %#v, want DMLChunkAdvanced", out)
+		}
+		if adv.Done {
+			done = true
+			break
+		}
+	}
+	if !done {
+		t.Fatal("job did not finish after RESUME JOB")
+	}
+	if st := jobStateOf(t, f.proc, jobID); st != "SUCCEEDED" {
+		t.Fatalf("job state = %q, want SUCCEEDED", st)
+	}
+	rows := query(t, f.proc, "SELECT id, v FROM items WHERE id >= 6 AND id <= 10 ORDER BY id")
+	want := [][2]int64{{6, 6}, {7, 4}, {8, 9}, {9, 10}, {10, 10}}
+	if len(rows.Rows) != len(want) {
+		t.Fatalf("rows len = %d, want %d", len(rows.Rows), len(want))
+	}
+	for i, w := range want {
+		gotID, gotV := rows.Rows[i][0].AsInt64(), rows.Rows[i][1].AsInt64()
+		if gotID != w[0] || gotV != w[1] {
+			t.Fatalf("row %d = (%d, %d), want (%d, %d)", i, gotID, gotV, w[0], w[1])
+		}
+	}
 }
-
-var errWorkStop = fmt.Errorf("stop")

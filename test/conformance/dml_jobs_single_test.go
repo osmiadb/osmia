@@ -385,7 +385,8 @@ func TestSinglePartitionDMLJobPKRangeNarrowing(t *testing.T) {
 				t.Fatalf("composite PK processed_rows = %d, want 1", got)
 			}
 
-			// PAUSE/RESUME across DROP INDEX (Bitmap -> Range flip) preserves final result.
+			// PAUSE BACKGROUND before START JOB, drop the secondary index before
+			// any chunk runs, then RESUME BACKGROUND and confirm the job completes.
 			if got := cl.control(t, &osmiav1.ControlRequest{Sql: "PAUSE BACKGROUND"}); got.code != 0 {
 				t.Fatalf("PAUSE BACKGROUND: %+v", got)
 			}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -404,6 +405,31 @@ func TestExecuteDMLChunkNarrowedEdgeCases(t *testing.T) {
 		if hasRangeReadForTable(rtx.reads, main) {
 			t.Fatalf("disjoint IN recorded outer range read: %+v", rtx.reads)
 		}
+		kOf := func(id int64) []byte {
+			k, kerr := codec.BuildRowKey(main, keyspace.NoTenant(), []types.Value{types.Int64Value(id)})
+			if kerr != nil {
+				t.Fatal(kerr)
+			}
+			return k
+		}
+		pointKeys := func(reads []recordedRead) map[string]bool {
+			out := map[string]bool{}
+			for _, rr := range reads {
+				if len(rr.upper) == 0 {
+					out[string(rr.lower)] = true
+				}
+			}
+			return out
+		}
+		pts := pointKeys(rtx.reads)
+		if !pts[string(kOf(1))] || !pts[string(kOf(10))] {
+			t.Fatalf("disjoint IN missing point reads on {1, 10}: %+v", rtx.reads)
+		}
+		for _, skippedID := range []int64{2, 3, 4} {
+			if pts[string(kOf(skippedID))] {
+				t.Fatalf("disjoint IN unexpectedly point-read unvisited row %d", skippedID)
+			}
+		}
 		got := rowIDsAndV(t, base, main)
 		if got[1] != 11 || got[2] != 20 || got[3] != 30 || got[4] != 40 || got[10] != 101 {
 			t.Fatalf("rows after disjoint IN = %+v", got)
@@ -505,11 +531,41 @@ func TestExecuteDMLChunkNarrowedEdgeCases(t *testing.T) {
 		if c1.ProcessedRows != 1 || c1.ReachedEnd || !c1.LastPK.IsSome() {
 			t.Fatalf("ghost row chunk 1 = %+v, want row 3 updated with ReachedEnd=false", c1)
 		}
-		// Delete cursor row (id=3) before chunk 2 resumes past AfterPK.
 		k3, err := codec.BuildRowKey(main, keyspace.NoTenant(), []types.Value{types.Int64Value(3)})
 		if err != nil {
 			t.Fatal(err)
 		}
+		_, _, pk3, err := tablekey.DecodeTableRowPrefix(k3, main.TenantTypeID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotPK1, hasPK1 := c1.LastPK.Get()
+		if !hasPK1 || !bytes.Equal(gotPK1, pk3) {
+			t.Fatalf("ghost row chunk 1 LastPK = (%x, %t), want %x", gotPK1, hasPK1, pk3)
+		}
+		afterC1 := rowIDsAndV(t, base, main)
+		if _, ok := afterC1[1]; ok {
+			t.Fatalf("ghost row id=1 still present after c1: %+v", afterC1)
+		}
+		if afterC1[3] != 99 {
+			t.Fatalf("after c1 rows = %+v, want id=3 v=99", afterC1)
+		}
+		sawK1, sawK3 := false, false
+		for _, rr := range gtx.reads {
+			if len(rr.upper) != 0 {
+				continue
+			}
+			if bytes.Equal(rr.lower, k1) {
+				sawK1 = true
+			}
+			if bytes.Equal(rr.lower, k3) {
+				sawK3 = true
+			}
+		}
+		if !sawK1 || !sawK3 {
+			t.Fatalf("ghost row chunk 1 point reads: sawK1=%t sawK3=%t reads=%+v", sawK1, sawK3, gtx.reads)
+		}
+		// Delete cursor row (id=3) before chunk 2 resumes past AfterPK.
 		if err := base.Delete(k3); err != nil {
 			t.Fatal(err)
 		}
@@ -569,6 +625,40 @@ func TestExecuteDMLChunkNarrowedEdgeCases(t *testing.T) {
 		})
 		if err != nil || !resEnd.ReachedEnd || resEnd.ProcessedRows != 1 {
 			t.Fatalf("disjoint final chunk = (%+v, %v), want 1 row with ReachedEnd=true", resEnd, err)
+		}
+
+		// Held-memory cap across disjoint IN spans with wide updated rows and
+		// MaxWriteBytes too large to stop before heldBytes reaches MemoryMax/2.
+		heldTx := newPageTestTxn(cat)
+		inIDs := make([]string, 0, 40)
+		for i := range 40 {
+			id := int64(i*3 + 2)
+			inIDs = append(inIDs, strconv.FormatInt(id, 10))
+			seedTableRows(t, heldTx, "t", main, tenant.Key{}, [][]types.Value{
+				{types.Int64Value(id), types.Int64Value(id), types.Int64Value(0), types.Int64Value(1), types.StringValue("s")},
+			})
+		}
+		plHeld := planSQL(t, heldTx, "UPDATE t SET pad = $b WHERE id IN ("+strings.Join(inIDs, ", ")+")", nil, false)
+		pvHeld := bind.Values(types.StringValue(strings.Repeat("w", 1<<20)))
+		h1, err := ExecuteDMLChunk(heldTx, newMemAcct(t, nil), plHeld, pvHeld, &pageTestLeader{}, DMLChunkOptions{
+			AfterPK:       opt.None[[]byte](),
+			MaxRows:       100,
+			MaxReadBytes:  1 << 30,
+			MaxWriteBytes: 1 << 30,
+			FrozenNow:     frozen,
+		})
+		if err != nil || h1.ReachedEnd || h1.ProcessedRows == 0 || h1.ProcessedRows >= 40 || !h1.LastPK.IsSome() {
+			t.Fatalf("disjoint heldBytes chunk 1 = (%+v, %v), want partial chunk (0 < rows < 40, ReachedEnd=false)", h1, err)
+		}
+		h2, err := ExecuteDMLChunk(heldTx, newMemAcct(t, nil), plHeld, pvHeld, &pageTestLeader{}, DMLChunkOptions{
+			AfterPK:       h1.LastPK,
+			MaxRows:       100,
+			MaxReadBytes:  1 << 30,
+			MaxWriteBytes: 1 << 30,
+			FrozenNow:     frozen,
+		})
+		if err != nil || !h2.ReachedEnd || h1.ProcessedRows+h2.ProcessedRows != 40 {
+			t.Fatalf("disjoint heldBytes chunk 2 = (%+v, %v), want total 40 rows with ReachedEnd=true (h1=%+v)", h2, err, h1)
 		}
 	})
 
@@ -692,15 +782,56 @@ func TestExecuteDMLChunkNarrowedEdgeCases(t *testing.T) {
 		if hasRangeReadForTable(rPull.reads, main) {
 			t.Fatalf("pulled-back semi-join recorded outer range read: %+v", rPull.reads)
 		}
-		if len(rPull.reads) == 0 {
-			t.Fatal("pulled-back semi-join dropped inner OCC read")
+		if !hasReadForTable(rPull.reads, inner, tenant.Key{}) {
+			t.Fatalf("pulled-back semi-join dropped inner OCC read on i: %+v", rPull.reads)
+		}
+		mainRowSp, err := tablekey.TableRowSpan(main.ID, keyspace.NoTenant().Scope())
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotMainPts := map[string]bool{}
+		for _, rr := range rPull.reads {
+			if bytes.Compare(rr.lower, mainRowSp.Start) >= 0 && bytes.Compare(rr.lower, mainRowSp.End) < 0 {
+				if len(rr.upper) != 0 {
+					t.Fatalf("pulled-back semi-join recorded range read on main: %+v", rr)
+				}
+				gotMainPts[string(rr.lower)] = true
+			}
+		}
+		if len(gotMainPts) != 3 {
+			t.Fatalf("pulled-back semi-join main point reads = %d, want 3", len(gotMainPts))
+		}
+		for _, id := range []int64{1, 2, 3} {
+			rk, kerr := codec.BuildRowKey(main, keyspace.NoTenant(), []types.Value{types.Int64Value(id)})
+			if kerr != nil {
+				t.Fatal(kerr)
+			}
+			if !gotMainPts[string(rk)] {
+				t.Fatalf("pulled-back semi-join missing main point read for id=%d", id)
+			}
 		}
 
-		// Lazy semi-join (1024 outer candidates, 1025 inner keys) still updates matching rows.
-		plLazy := planSQL(t, base, "DELETE FROM t WHERE flag = 1 AND id IN (SELECT k FROM i WHERE k >= 1024)", nil, false)
-		resLazy, err := ExecuteDMLChunk(base, newMemAcct(t, nil), plLazy, bind.Values(), &pageTestLeader{}, defaultOpts(opt.None[[]byte](), 2000))
+		// Lazy semi-join: 1024 outer candidates with 1025 inner keys stays SemiLazy (primaryKeySet == None).
+		plLazy := planSQL(t, base, "DELETE FROM t WHERE flag = 1 AND (v + 0) >= 1024 AND id IN (SELECT k FROM i WHERE k >= 1)", nil, false)
+		rLazyCheck, envLazy := newRun(Transactional(base), base, newMemAcct(t, nil), plLazy, bind.Values(), &pageTestLeader{})
+		ksLazy, lazyErr := rLazyCheck.scanner.primaryKeySet(plan.Scans(plLazy)[0], envLazy)
+		_ = rLazyCheck.cursors.close()
+		if lazyErr != nil {
+			t.Fatalf("lazy semi-join primaryKeySet: %v", lazyErr)
+		}
+		if ksLazy.IsSome() {
+			t.Fatalf("lazy semi-join primaryKeySet = Some, want None")
+		}
+		rLazyExec := &recordingTxn{pageTestTxn: base}
+		resLazy, err := ExecuteDMLChunk(rLazyExec, newMemAcct(t, nil), plLazy, bind.Values(), &pageTestLeader{}, defaultOpts(opt.None[[]byte](), 2000))
 		if err != nil || resLazy.ProcessedRows != 1 || !resLazy.ReachedEnd {
 			t.Fatalf("lazy semi-join = (%+v, %v), want 1 deleted row (id=1024)", resLazy, err)
+		}
+		if hasRangeReadForTable(rLazyExec.reads, main) {
+			t.Fatalf("lazy semi-join recorded outer range read on main: %+v", rLazyExec.reads)
+		}
+		if _, ok := rowIDsAndV(t, base, main)[1024]; ok {
+			t.Fatal("lazy semi-join failed to delete id=1024")
 		}
 
 		// Division by zero outside narrowed PK span does not run (UPDATE, DELETE, INSERT ... SELECT).
@@ -776,6 +907,55 @@ func TestExecuteDMLChunkNarrowedEdgeCases(t *testing.T) {
 		if hasRangeReadForTable(rtx.reads, src) {
 			t.Fatalf("INSERT SELECT recorded outer range read on src: %+v", rtx.reads)
 		}
+
+		// Disjoint-span INSERT ... SELECT enforces MaxReadBytes and MaxWriteBytes caps.
+		srcW := catalog.NewTable(923)
+		swID, _ := srcW.AddColumn("id", types.Of(types.Int64))
+		_, _ = srcW.AddColumn("pad", types.Of(types.String))
+		_ = srcW.SetPrimaryKey("_pkey", []catalog.ColumnID{swID})
+		dstW := catalog.NewTable(924)
+		dwID, _ := dstW.AddColumn("id", types.Of(types.Int64))
+		_, _ = dstW.AddColumn("pad", types.Of(types.String))
+		_ = dstW.SetPrimaryKey("_pkey", []catalog.ColumnID{dwID})
+		catW := newMultiCatalog(namedTable{"srcw", srcW}, namedTable{"dstw", dstW})
+		txW := newPageTestTxn(catW)
+		wide := strings.Repeat("z", 1024)
+		for _, id := range []int64{1, 5, 10} {
+			seedTableRows(t, txW, "srcw", srcW, tenant.Key{}, [][]types.Value{
+				{types.Int64Value(id), types.StringValue(wide)},
+			})
+		}
+		plW := planSQL(t, txW, "INSERT INTO dstw (id, pad) SELECT id, pad FROM srcw WHERE id IN (1, 5, 10)", nil, false)
+		wRead, err := ExecuteDMLChunk(txW, newMemAcct(t, nil), plW, bind.Values(), &pageTestLeader{}, DMLChunkOptions{
+			AfterPK:       opt.None[[]byte](),
+			MaxRows:       10,
+			MaxReadBytes:  1500,
+			MaxWriteBytes: 64 << 20,
+			FrozenNow:     frozen,
+		})
+		if err != nil || wRead.ReachedEnd || wRead.ProcessedRows != 1 || !wRead.LastPK.IsSome() {
+			t.Fatalf("INSERT SELECT MaxReadBytes = (%+v, %v), want 1 row non-terminal", wRead, err)
+		}
+		wWrite, err := ExecuteDMLChunk(txW, newMemAcct(t, nil), plW, bind.Values(), &pageTestLeader{}, DMLChunkOptions{
+			AfterPK:       wRead.LastPK,
+			MaxRows:       10,
+			MaxReadBytes:  64 << 20,
+			MaxWriteBytes: 500,
+			FrozenNow:     frozen,
+		})
+		if err != nil || wWrite.ReachedEnd || wWrite.ProcessedRows != 1 || !wWrite.LastPK.IsSome() {
+			t.Fatalf("INSERT SELECT MaxWriteBytes = (%+v, %v), want 1 row non-terminal", wWrite, err)
+		}
+		wEnd, err := ExecuteDMLChunk(txW, newMemAcct(t, nil), plW, bind.Values(), &pageTestLeader{}, DMLChunkOptions{
+			AfterPK:       wWrite.LastPK,
+			MaxRows:       10,
+			MaxReadBytes:  64 << 20,
+			MaxWriteBytes: 64 << 20,
+			FrozenNow:     frozen,
+		})
+		if err != nil || !wEnd.ReachedEnd || wEnd.ProcessedRows != 1 {
+			t.Fatalf("INSERT SELECT final chunk = (%+v, %v), want 1 row terminal", wEnd, err)
+		}
 	})
 }
 
@@ -809,7 +989,7 @@ func TestExecuteDMLChunkPlanFlipsAndDynamicINOracle(t *testing.T) {
 				{types.Int64Value(id), types.Int64Value(10)},
 			})
 		}
-		// Add dummy v column value on row 3 so residual matches only {1, 5, 7}.
+		// Every row has v = 10; IN (1, 5, 7) excludes row 3.
 		// Flip Range -> Bitmap after chunk 1, then Bitmap -> Range after chunk 2.
 		const sql = "UPDATE t SET v = 99 WHERE id IN (1, 5, 7) AND v = 10"
 
@@ -822,7 +1002,8 @@ func TestExecuteDMLChunkPlanFlipsAndDynamicINOracle(t *testing.T) {
 			t.Fatalf("Range chunk 1 = (%+v, %v), want 1 row non-terminal", c1, err)
 		}
 
-		// Add index on v and rebuild index entries so Bitmap plan is chosen.
+		// Add index metadata on v so planSQL switches to a Bitmap plan;
+		// primaryKeySet still narrows the PK scan directly to {1, 5, 7}.
 		if _, err := tbl.AddIndex(2); err != nil {
 			t.Fatal(err)
 		}
@@ -990,19 +1171,7 @@ func TestExecuteDMLChunkPlanFlipsAndDynamicINOracle(t *testing.T) {
 			t.Fatalf("mutated IDs = %v, want [7 20] (3 inserted behind cursor must be skipped)", mutatedAll)
 		}
 
-		// Also insert a newly eligible key ahead of cursor: {1, 3, 7, 20}, snap {1} -> {7, 20}.
-		tx2 := newPageTestTxn(cat)
-		tx = tx2
-		for _, id := range outerIDs {
-			seedTableRows(t, tx, "outer_t", outer, tenant.Key{}, [][]types.Value{{types.Int64Value(id), types.Int64Value(0)}})
-		}
-		setInner([]int64{1})
-		plAhead1 := planSQL(t, tx, sql, nil, false)
-		c1, err := ExecuteDMLChunk(tx, newMemAcct(t, nil), plAhead1, bind.Values(), &pageTestLeader{}, opts(opt.None[[]byte](), 1))
-		if err != nil || c1.ProcessedRows != 1 || !c1.ReachedEnd {
-			t.Fatalf("ahead chunk 1 = (%+v, %v), want 1 row terminal", c1, err)
-		}
-		// Reset with {1, 20} -> after chunk 1 at 1, insert 7 ahead of cursor ({7, 20}).
+		// Insert a newly eligible key ahead of cursor: {1, 20} -> {7, 20} -> {7, 20}.
 		tx3 := newPageTestTxn(cat)
 		tx = tx3
 		for _, id := range outerIDs {
@@ -1020,9 +1189,24 @@ func TestExecuteDMLChunkPlanFlipsAndDynamicINOracle(t *testing.T) {
 				t.Fatalf("ahead chunk %d: %v", i, err)
 			}
 			after := readOuter()
+			entryID, hasEntry := idOfPK(entry).Get()
+			exitID, hasExit := idOfPK(res.LastPK).Get()
+			if !hasExit && !res.ReachedEnd {
+				t.Fatalf("ahead chunk %d: non-terminal with no LastPK", i)
+			}
+			snapSet := map[int64]bool{}
+			for _, k := range snap {
+				snapSet[k] = true
+			}
 			for _, id := range outerIDs {
-				if after[id]-before[id] == 1 {
+				inWindow := (!hasEntry || id > entryID) && (!hasExit || id <= exitID)
+				wantDelta := int64(0)
+				if inWindow && snapSet[id] {
+					wantDelta = 1
 					aheadMutated = append(aheadMutated, id)
+				}
+				if gotDelta := after[id] - before[id]; gotDelta != wantDelta {
+					t.Fatalf("ahead chunk %d (snap=%v entry=%v exit=%v) id=%d delta=%d, want %d", i, snap, entryID, exitID, id, gotDelta, wantDelta)
 				}
 			}
 			entry = res.LastPK
@@ -1088,7 +1272,7 @@ func TestScanKeySetRowsSuffixAllocsFlat(t *testing.T) {
 	}
 	frozen := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
 
-	buildFixture := func(n int) (*pageTestTxn, scanplan.KeySet, *tableDML, *bind.Env, codec.Table) {
+	buildFixture := func(n int) (*pageTestTxn, scanplan.KeySet, *tableDML, *bind.Env, codec.Table, []byte) {
 		tx := newPageTestTxn(cat)
 		// Non-adjacent gaps (stride 3) prevent KeySetOf from coalescing spans.
 		spans := make([]keyspace.Span, 0, n)
@@ -1103,7 +1287,16 @@ func TestScanKeySetRowsSuffixAllocsFlat(t *testing.T) {
 		seedTableRows(t, tx, "t", def, tenant.Key{}, [][]types.Value{
 			{types.Int64Value(2), types.Int64Value(1)},
 			{types.Int64Value(5), types.Int64Value(1)},
+			{types.Int64Value(8), types.Int64Value(1)},
 		})
+		k2, err := codec.BuildRowKey(def, keyspace.NoTenant(), []types.Value{types.Int64Value(2)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, pk2, err := tablekey.DecodeTableRowPrefix(k2, def.TenantTypeID())
+		if err != nil {
+			t.Fatal(err)
+		}
 		ks, err := scanplan.KeySetOf(rowSpace, spans...)
 		if err != nil {
 			t.Fatal(err)
@@ -1115,14 +1308,14 @@ func TestScanKeySetRowsSuffixAllocsFlat(t *testing.T) {
 		r, env := newRun(Transactional(tx), tx, newMemAcct(t, nil), pl, bind.Values(), &pageTestLeader{})
 		t.Cleanup(func() { _ = r.cursors.close() })
 		ct := codec.Prepare(catalog.TableRef{Def: def, Name: "public.t"})
-		return tx, ks, newTableDML(tx, r), env, ct
+		return tx, ks, newTableDML(tx, r), env, ct, pk2
 	}
 
 	visits := map[int]uint64{}
-	workmeter.Check(t, "scanKeySetRows suffix allocs", sizes, workmeter.Flat{Slack: 2}, func(n int) uint64 {
-		tx, ks, d, env, ct := buildFixture(n)
+	workmeter.Check(t, "resolveChunkKeySet+scanKeySetRows suffix allocs", sizes, workmeter.Flat{Slack: 2}, func(n int) uint64 {
+		tx, ks, d, env, ct, pk2 := buildFixture(n)
 		opts := DMLChunkOptions{
-			AfterPK:       opt.None[[]byte](),
+			AfterPK:       opt.Some(pk2),
 			MaxRows:       1,
 			MaxReadBytes:  64 << 20,
 			MaxWriteBytes: 64 << 20,
@@ -1131,11 +1324,17 @@ func TestScanKeySetRowsSuffixAllocsFlat(t *testing.T) {
 		var lastVisits uint64
 		allocs := testing.AllocsPerRun(1, func() {
 			lastVisits = 0
+			resolved, rerr := resolveChunkKeySet(ct, tenant.Key{}, &plan.Scan{}, env, opts.AfterPK, func(*plan.Scan, *bind.Env) (opt.Val[scanplan.KeySet], error) {
+				return opt.Some(ks), nil
+			})
+			if rerr != nil {
+				t.Fatalf("n=%d: resolveChunkKeySet: %v", n, rerr)
+			}
 			lookup := func(lower, upper []byte, fn func(key, value []byte) error) error {
 				lastVisits++
 				return tx.LookupRange(lower, upper, fn)
 			}
-			_, reached, err := d.scanKeySetRows(Transactional(tx).scanSource(), lookup, ct, ks, codec.Every(), opt.None[bind.EvalExpr](), env, opts, 1, func(codec.KVRow, int) (int64, int64, int64, error) {
+			_, reached, err := d.scanKeySetRows(Transactional(tx).scanSource(), lookup, ct, resolved, codec.Every(), opt.None[bind.EvalExpr](), env, opts, 1, func(codec.KVRow, int) (int64, int64, int64, error) {
 				return 0, 0, 0, nil
 			})
 			if err != nil || reached {

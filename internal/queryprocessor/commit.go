@@ -409,7 +409,7 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 					if len(audits) > 0 {
 						emitAuditLines(eventCtx, logger, principal, roles, audits)
 					}
-					emitJobEvents(eventCtx, logger, eventsCopy)
+					emitJobEvents(logger, eventsCopy)
 					if purged && leases != nil {
 						leases.NoteUnsettled()
 					}
@@ -452,7 +452,7 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 		if ca != nil && len(ca.audits) > 0 {
 			emitAuditLines(eventCtx, p.logger, ca.principal, auditRoles, ca.audits)
 		}
-		emitJobEvents(eventCtx, p.logger, jobEvents)
+		emitJobEvents(p.logger, jobEvents)
 		if appliedErr != nil {
 			if p.leases != nil {
 				if purged {

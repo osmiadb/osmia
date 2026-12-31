@@ -1228,15 +1228,15 @@ func TestRealTrackerWorkMeterFlatAcrossChunkCounts(t *testing.T) {
 }
 
 func TestJobLifecycleEventsOmitTraceID(t *testing.T) {
+	const traceID = "0123456789abcdef0123456789abcdef"
 	var buf bytes.Buffer
 	logger := logging.New(&buf, slog.LevelInfo)
-	ctx := logging.WithTraceID(t.Context(), "0123456789abcdef0123456789abcdef")
 	id := parseJobIDTest(t, "01950000-0000-7000-8000-0000000000aa")
 
-	emitJobStateChanged(ctx, logger, id, jobfmt.JobKindDML, jobfmt.JobStateRunning)
-	emitJobFailed(ctx, logger, id, jobfmt.JobKindDML)
+	emitJobStateChanged(logger, id, jobfmt.JobKindDML, jobfmt.JobStateRunning)
+	emitJobFailed(logger, id, jobfmt.JobKindDML)
 	proc := &Processor{logger: logger}
-	EmitDropKillEvents(ctx, proc, []KilledJob{
+	EmitDropKillEvents(proc, []KilledJob{
 		{
 			JobID:    id,
 			TableIDs: nil,
@@ -1269,5 +1269,40 @@ func TestJobLifecycleEventsOmitTraceID(t *testing.T) {
 	}
 	if !strings.Contains(lines[3], `"event":"job_failed"`) {
 		t.Fatalf("line 3 = %s, want job_failed", lines[3])
+	}
+
+	// Verify on a real request path: StartJob logs audit WITH trace_id while
+	// job_state_changed RUNNING omits trace_id.
+	buf.Reset()
+	l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+	l.logger = logger
+	batch(t, l, step("CREATE TABLE tr_t (id INT64, v INT64, PRIMARY KEY (id))"))
+	reqCtx := logging.WithTraceID(t.Context(), traceID)
+	if _, _, err := l.StartJob(reqCtx, StartJobRequest{
+		SQL: "START JOB UPDATE tr_t SET v = 1",
+		Cap: internalcap.MintLoopbackJob(),
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	var sawAuditWithTrace, sawJobStateChanged bool
+	for line := range strings.SplitSeq(strings.TrimSpace(buf.String()), "\n") {
+		if strings.Contains(line, `"event":"audit"`) && strings.Contains(line, "START JOB") {
+			if !strings.Contains(line, `"trace_id":"`+traceID+`"`) {
+				t.Fatalf("StartJob audit line missing trace_id: %s", line)
+			}
+			sawAuditWithTrace = true
+		}
+		if strings.Contains(line, `"event":"job_state_changed"`) {
+			if strings.Contains(line, `"trace_id"`) {
+				t.Fatalf("StartJob job_state_changed leaked trace_id: %s", line)
+			}
+			sawJobStateChanged = true
+		}
+		if strings.Contains(line, `"event":"job_failed"`) && strings.Contains(line, `"trace_id"`) {
+			t.Fatalf("job_failed leaked trace_id: %s", line)
+		}
+	}
+	if !sawAuditWithTrace || !sawJobStateChanged {
+		t.Fatalf("sawAuditWithTrace=%t sawJobStateChanged=%t; logs:\n%s", sawAuditWithTrace, sawJobStateChanged, buf.String())
 	}
 }

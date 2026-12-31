@@ -89,7 +89,7 @@ type Shard struct {
 	WaitAppliedLSN     func(ctx context.Context, target logentry.LSN) error
 	StoppedFor         func(logentry.Term) <-chan struct{}
 	AddPendingAudit    func(lsn logentry.LSN, stopped <-chan struct{}, emit func(applied bool))
-	EmitDropKillEvents func(ctx context.Context, killed []queryprocessor.KilledJob)
+	EmitDropKillEvents func(killed []queryprocessor.KilledJob)
 	NoteDropKillsLeft  func(killed []queryprocessor.KilledJob)
 }
 
@@ -773,7 +773,7 @@ func (s *Syncer) commitCatalog(ctx context.Context, sh Shard, snapshot, version 
 			if werr := sh.WaitAppliedLSN(ctx, ans.LSN); werr != nil {
 				if len(killed) > 0 {
 					postCommit = func(pctx context.Context) {
-						sh.EmitDropKillEvents(context.WithoutCancel(pctx), killed)
+						sh.EmitDropKillEvents(killed)
 						sh.NoteDropKillsLeft(killed)
 					}
 				}
@@ -789,7 +789,7 @@ func (s *Syncer) commitCatalog(ctx context.Context, sh Shard, snapshot, version 
 			if len(killed) > 0 || onApplied != nil {
 				postCommit = func(pctx context.Context) {
 					if len(killed) > 0 {
-						sh.EmitDropKillEvents(context.WithoutCancel(pctx), killed)
+						sh.EmitDropKillEvents(killed)
 					}
 					if onApplied != nil {
 						onApplied(pctx)
@@ -823,13 +823,12 @@ func (s *Syncer) commitCatalog(ctx context.Context, sh Shard, snapshot, version 
 	})
 	if ans.Kind == commitrequest.Unknown && len(lastKilled) > 0 && !ans.Ticket.IsZero() {
 		killed := lastKilled
-		eventCtx := context.WithoutCancel(ctx)
 		stopped := sh.StoppedFor(ans.Ticket.Term())
 		sh.AddPendingAudit(ans.Ticket.LSN(), stopped, func(applied bool) {
 			if !applied {
 				return
 			}
-			sh.EmitDropKillEvents(eventCtx, killed)
+			sh.EmitDropKillEvents(killed)
 			sh.NoteDropKillsLeft(killed)
 		})
 	}

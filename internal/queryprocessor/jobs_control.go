@@ -1168,20 +1168,20 @@ func jobStateMsg(s jobfmt.JobState) dberr.Msg {
 	}
 }
 
-func emitJobStateChanged(_ context.Context, logger *logging.Logger, id ids.JobID, kind jobfmt.JobKind, state jobfmt.JobState) {
+func emitJobStateChanged(logger *logging.Logger, id ids.JobID, kind jobfmt.JobKind, state jobfmt.JobState) {
 	if logger == nil {
 		return
 	}
-	// Use context.Background so this non-request lifecycle event never inherits
-	// a request trace_id from the caller's context.
+	// Use context.Background so this non-request lifecycle event cannot inherit
+	// a request trace_id.
 	logger.Log(context.Background(), events.JobStateChanged(dberr.Sprintf("%s", dberr.IdentOf(id)), jobKindMsg(kind), jobStateMsg(state)))
 }
 
-func emitJobFailed(_ context.Context, logger *logging.Logger, id ids.JobID, kind jobfmt.JobKind) {
+func emitJobFailed(logger *logging.Logger, id ids.JobID, kind jobfmt.JobKind) {
 	if logger == nil {
 		return
 	}
-	// Use context.Background so this non-request lifecycle event never inherits
-	// a request trace_id from the caller's context.
+	// Use context.Background so this non-request lifecycle event cannot inherit
+	// a request trace_id.
 	logger.Log(context.Background(), events.JobFailed(dberr.Sprintf("%s", dberr.IdentOf(id)), jobKindMsg(kind)))
 }

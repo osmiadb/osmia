@@ -291,8 +291,8 @@ func startNode(cl clusterLog, walGate *gate.Gate, pool *kv.Pool, memory *memlimi
 				return termAdjudicator{n: n, sh: sh}.StoppedFor(term)
 			},
 			AddPendingAudit: sh.pendingAudits.Add,
-			EmitDropKillEvents: func(ctx context.Context, killed []queryprocessor.KilledJob) {
-				queryprocessor.EmitDropKillEvents(ctx, sh.proc, killed)
+			EmitDropKillEvents: func(killed []queryprocessor.KilledJob) {
+				queryprocessor.EmitDropKillEvents(sh.proc, killed)
 			},
 			NoteDropKillsLeft: func(killed []queryprocessor.KilledJob) {
 				queryprocessor.NoteDropKillsLeft(sh.proc, killed)

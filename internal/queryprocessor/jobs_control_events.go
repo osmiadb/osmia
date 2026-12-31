@@ -135,7 +135,7 @@ func stampKilledJobs(next send, killed []killedJobEntry) send {
 }
 
 type jobEvent interface {
-	emit(ctx context.Context, logger *logging.Logger)
+	emit(logger *logging.Logger)
 }
 
 type jobStateChangedEvent struct {
@@ -144,8 +144,8 @@ type jobStateChangedEvent struct {
 	state jobfmt.JobState
 }
 
-func (e jobStateChangedEvent) emit(ctx context.Context, logger *logging.Logger) {
-	emitJobStateChanged(ctx, logger, e.id, e.kind, e.state)
+func (e jobStateChangedEvent) emit(logger *logging.Logger) {
+	emitJobStateChanged(logger, e.id, e.kind, e.state)
 }
 
 type jobFailedEvent struct {
@@ -153,8 +153,8 @@ type jobFailedEvent struct {
 	kind jobfmt.JobKind
 }
 
-func (e jobFailedEvent) emit(ctx context.Context, logger *logging.Logger) {
-	emitJobFailed(ctx, logger, e.id, e.kind)
+func (e jobFailedEvent) emit(logger *logging.Logger) {
+	emitJobFailed(logger, e.id, e.kind)
 }
 
 func mapJobEvent(ev jobfmt.JobEvent) ([]jobEvent, error) {
@@ -172,12 +172,12 @@ func mapJobEvent(ev jobfmt.JobEvent) ([]jobEvent, error) {
 	}
 }
 
-func emitJobEvents(ctx context.Context, logger *logging.Logger, evs []jobEvent) {
+func emitJobEvents(logger *logging.Logger, evs []jobEvent) {
 	if logger == nil {
 		return
 	}
 	for _, ev := range evs {
-		ev.emit(ctx, logger)
+		ev.emit(logger)
 	}
 }
 

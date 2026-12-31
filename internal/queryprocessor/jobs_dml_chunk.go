@@ -564,7 +564,6 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 		return DMLChunkConflict{LastLSN: ans.Catalog}, nil
 	case commitrequest.Unknown:
 		if finished && !ans.Ticket.IsZero() {
-			eventCtx := context.WithoutCancel(ctx)
 			eventsCopy := slices.Clone(finishEvs)
 			tablesCopy := slices.Clone(slotTables)
 			logger := p.logger
@@ -575,7 +574,7 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 				if !applied {
 					return
 				}
-				emitJobEvents(eventCtx, logger, eventsCopy)
+				emitJobEvents(logger, eventsCopy)
 				if releaseLease && leases != nil {
 					leases.NoteJobLeft(jobID, tablesCopy)
 				}
@@ -596,7 +595,7 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 		p.snapshots.Expire()
 		appliedErr := p.applied(ctx, ans.Ticket)
 		if finished {
-			emitJobEvents(context.WithoutCancel(ctx), p.logger, finishEvs)
+			emitJobEvents(p.logger, finishEvs)
 			if finishEff.ReleaseShardLease && p.leases != nil {
 				if appliedErr != nil {
 					p.leases.NoteJobLeft(task.JobID, slotTables)

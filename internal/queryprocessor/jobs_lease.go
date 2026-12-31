@@ -109,7 +109,7 @@ func NoteDropKillsLeft(proc *Processor, killed []KilledJob) {
 // EmitDropKillEvents emits the committed job events for single-partition DML
 // jobs killed by a catalog drop sync. It is a no-op when proc or its logger is
 // nil.
-func EmitDropKillEvents(ctx context.Context, proc *Processor, killed []KilledJob) {
+func EmitDropKillEvents(proc *Processor, killed []KilledJob) {
 	if proc == nil || proc.logger == nil || len(killed) == 0 {
 		return
 	}
@@ -117,9 +117,9 @@ func EmitDropKillEvents(ctx context.Context, proc *Processor, killed []KilledJob
 		switch e := kj.Event.(type) {
 		case jobfmt.NoJobEvent, nil:
 		case jobfmt.EventStateChanged:
-			emitJobStateChanged(ctx, proc.logger, e.ID, e.Kind, e.State)
+			emitJobStateChanged(proc.logger, e.ID, e.Kind, e.State)
 		case jobfmt.EventFailed:
-			emitJobFailed(ctx, proc.logger, e.ID, e.Kind)
+			emitJobFailed(proc.logger, e.ID, e.Kind)
 		}
 	}
 }

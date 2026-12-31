@@ -889,19 +889,6 @@ func reconcileTableJobLeases(v *statemachine.View, activeLeases map[TableShardLe
 	return muts, nil
 }
 
-// authClearMutations removes static tokens (0x0f), JWT issuers (0x10), and
-// token hashes (0x11) while keeping roles (0x0d) and grants (0x0e).
-func authClearMutations() []logentry.Mutation {
-	tokenSpan := catalog.TokenSpan()
-	issuerSpan := catalog.IssuerSpan()
-	hashSpan := catalog.TokenHashSpan()
-	return []logentry.Mutation{
-		logentry.TableDeleteRange{Lower: tokenSpan.Start, Upper: tokenSpan.End},
-		logentry.TableDeleteRange{Lower: issuerSpan.Start, Upper: issuerSpan.End},
-		logentry.TableDeleteRange{Lower: hashSpan.Start, Upper: hashSpan.End},
-	}
-}
-
 func sortCanonicalShards(in []ids.ShardID) []ids.ShardID {
 	var hasMeta, hasGlobal bool
 	tenants := make([]ids.ShardID, 0, len(in))

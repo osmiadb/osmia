@@ -159,6 +159,10 @@ const (
 	// before the write takes the store lock of the Views and calls Write on
 	// the Table / State layer.
 	StageBeforeStoreWrite
+	// StageAfterCatalogRecord runs after recording an entry's catalog point
+	// keys or reset in Views and before writing the KV batch to the Table /
+	// State layer. It runs only for entries that change the catalog.
+	StageAfterCatalogRecord
 )
 
 // Options are the options of Open.
@@ -502,12 +506,25 @@ func (m *Machine) write(e logentry.Entry, r record) error {
 	x := m.col.beginTx(m.tables, r.lsn, e.LeaderTime.EpochMicros())
 	var b kv.Batch
 	var sawRangeDelete bool
+	var catKeys [][]byte
+	var catReset bool
+	recordCatKey := func(m logentry.Mutation, key []byte) {
+		if catReset || !logentry.ChangesCatalog(m) {
+			return
+		}
+		if len(catKeys) == catalogChangeCap {
+			catReset, catKeys = true, nil
+			return
+		}
+		catKeys = append(catKeys, key)
+	}
 	for _, eff := range e.Mutations {
 		switch eff := eff.(type) {
 		case logentry.TablePut:
 			if dropTables {
 				continue
 			}
+			recordCatKey(eff, eff.Key)
 			if x != nil {
 				if err := x.write(eff.Key, eff.Value); err != nil {
 					return err
@@ -522,6 +539,7 @@ func (m *Machine) write(e logentry.Entry, r record) error {
 			if dropTables {
 				continue
 			}
+			recordCatKey(eff, eff.Key)
 			if x != nil {
 				if err := x.write(eff.Key, nil); err != nil {
 					return err
@@ -531,6 +549,9 @@ func (m *Machine) write(e logentry.Entry, r record) error {
 		case logentry.TableDeleteRange:
 			if dropTables {
 				continue
+			}
+			if !catReset && logentry.ChangesCatalog(eff) {
+				catReset, catKeys = true, nil
 			}
 			m.col.rangeDeleted(eff.Lower, eff.Upper, r.lsn)
 			if x != nil {
@@ -582,6 +603,10 @@ func (m *Machine) write(e logentry.Entry, r record) error {
 		return err
 	}
 	b.SetApplied(data)
+	if len(catKeys) > 0 || catReset {
+		m.views.recordCatalog(r.lsn, catKeys, catReset)
+		commitStage(StageAfterCatalogRecord)
+	}
 	if x.changesStore() {
 		err = m.writeWithStore(&b, true, x.installRetired)
 	} else {

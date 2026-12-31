@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -60,6 +61,21 @@ func TestCommitStageHooksFireInOrder(t *testing.T) {
 	}
 	if !slices.Equal(got, wantApply) {
 		t.Fatalf("Apply stages = %v, want %v", got, wantApply)
+	}
+
+	// Entry 2 puts one catalog key, exercising StageAfterCatalogRecord ->
+	// StageAfterTablesWrite.
+	applyAll(t, m, entry{
+		at:        t0.Add(time.Microsecond),
+		mutations: []logentry.Mutation{put(descriptorKey, "d2")},
+	})
+	got = take()
+	wantCatalogApply := []statemachine.CommitStage{
+		statemachine.StageAfterCatalogRecord,
+		statemachine.StageAfterTablesWrite,
+	}
+	if !slices.Equal(got, wantCatalogApply) {
+		t.Fatalf("catalog Apply stages = %v, want %v", got, wantCatalogApply)
 	}
 
 	// Close a View to exercise StageBeforeStreamReclaim.

@@ -77,6 +77,10 @@ type View interface {
 	// catalog. The view reads it with LSN, from the state that it reads, so
 	// two views with one catalog version read the same catalog.
 	CatalogVersion() logentry.LSN
+	// CatalogChangesSince returns copies of the catalog point keys mutated in
+	// (from, LSN()] in chronological apply order, or ok == false when the
+	// view cannot prove the complete delta.
+	CatalogChangesSince(from logentry.LSN) (keys [][]byte, ok bool)
 	// Columnar returns the columnar projection of the state, and false when
 	// the view has none. The view holds the projection until it closes.
 	Columnar() (colpart.State, bool)

@@ -84,6 +84,21 @@ func (v *View) LeaderTime() opt.Val[ids.Stamp] { return v.record.leaderTime }
 // with the same catalog version read the same keys of the catalog.
 func (v *View) CatalogVersion() logentry.LSN { return v.record.catalog }
 
+// CatalogChangesSince returns copies of the catalog point keys mutated in
+// (from, v.LSN()] in chronological apply order, or ok == false when the
+// complete delta cannot be proved from the retained ring. When ok is true and
+// no catalog point key changed in (from, v.LSN()], keys is nil.
+func (v *View) CatalogChangesSince(from logentry.LSN) (keys [][]byte, ok bool) {
+	at := v.record.lsn
+	if from == at {
+		return nil, true
+	}
+	v.views.mu.Lock()
+	keys, _, ok = v.views.cat.changesSince(from, at)
+	v.views.mu.Unlock()
+	return keys, ok
+}
+
 // Get returns the value at key in the state of v.
 func (v *View) Get(key []byte) (value []byte, found bool, err error) {
 	return v.tables.Get(key)
@@ -210,6 +225,9 @@ type Views struct {
 	published  logentry.LSN
 	leaderTime opt.Val[ids.Stamp]
 	catalog    logentry.LSN
+	// cat holds the bounded ring of recent catalog point-key changes and its
+	// floor LSN. Guarded by mu.
+	cat catRing
 	// stopped holds the error of a Machine that stopped after a failed write,
 	// or that closed. Then View fails.
 	stopped error
@@ -292,6 +310,7 @@ func (v *Views) start(tables *kv.EngineStore, streams *stream.Store, cols *colum
 	v.tables, v.streams, v.cols = tables, streams, cols
 	v.published, v.leaderTime, v.catalog = lsn, at, catalog
 	v.durable, v.pins = lsn, map[logentry.LSN]int{}
+	v.cat.resetAt(lsn)
 	v.installing = false
 	v.wake(lsn)
 	v.cond.Broadcast()
@@ -658,6 +677,15 @@ func (v *Views) open(tables *kv.EngineStore, streams *stream.Store, cols *column
 	defer v.mu.Unlock()
 	v.tables, v.streams, v.cols = tables, streams, cols
 	v.durable, v.pins = lsn, map[logentry.LSN]int{}
+	v.cat.resetAt(lsn)
+}
+
+// recordCatalog records the catalog point-key mutations or reset of the entry
+// at lsn before the entry is written to the Table / State layer.
+func (v *Views) recordCatalog(lsn logentry.LSN, keys [][]byte, reset bool) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.cat.record(lsn, keys, reset)
 }
 
 // heldView returns a View of the layers that open gave, at lsn, before start

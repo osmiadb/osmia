@@ -1,9 +1,11 @@
 package statemachine_test
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -15,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv"
@@ -420,5 +423,373 @@ func TestCatalogVersionOnlyEntryChangesDigest(t *testing.T) {
 	}
 	if v2.LeaderTime() != opt.Some(ids.StampOf(t0)) {
 		t.Errorf("v2.LeaderTime = %v, want %v", v2.LeaderTime(), t0)
+	}
+}
+
+const testCatalogChangeCap = 4096
+
+func allCatalogKinds(t *testing.T) []keys.Kind {
+	t.Helper()
+	var out []keys.Kind
+	for _, k := range keys.Kinds() {
+		if k.Catalog() {
+			out = append(out, k)
+		}
+	}
+	if len(out) == 0 {
+		t.Fatal("keys.Kinds() returned no catalog kinds")
+	}
+	return out
+}
+
+// exhaustruct in golangci-lint (not the Go compiler) checks keys.Cases.
+var catalogKeyBuilders = keys.NewTable(keys.Cases[func(uint64) []byte]{
+	TableRow:          nil,
+	IndexEntry:        nil,
+	UniqueEntry:       nil,
+	AutoIncrement:     nil,
+	IdempotencyKey:    nil,
+	Job:               nil,
+	StatementStats:    nil,
+	Descriptor:        func(id uint64) []byte { return keyspace.DescriptorKey(ids.ObjectID(id)) },
+	Name:              func(id uint64) []byte { return keyspace.NameKey(1, fmt.Sprintf("t%d", id)) },
+	IdCounter:         func(uint64) []byte { return keyspace.IdCounterKey() },
+	ConsumerState:     nil,
+	Role:              func(id uint64) []byte { return fmt.Appendf(keys.Role.Tag(), "%04d", id) },
+	Grant:             func(id uint64) []byte { return fmt.Appendf(keys.Grant.Tag(), "%04d", id) },
+	Token:             func(id uint64) []byte { return keyspace.TokenKey(ids.ObjectID(id)) },
+	Issuer:            func(id uint64) []byte { return keyspace.IssuerKey(ids.ObjectID(id)) },
+	TokenHash:         func(id uint64) []byte { return fmt.Appendf(keys.TokenHash.Tag(), "%04d", id) },
+	ClusterState:      nil,
+	StreamEnd:         nil,
+	ColumnarPart:      nil,
+	ColumnarWatermark: nil,
+	ShardMap:          nil,
+	RowIdCounter:      nil,
+	RowIdMap:          nil,
+	ColumnarMark:      nil,
+	StreamEvent:       nil,
+	StreamMeta:        nil,
+	ScheduleState:     nil,
+	TenantFence:       nil,
+	OutboxMeta:        nil,
+	OutboxPayload:     nil,
+	InboxDedup:        nil,
+	RetiredDedup:      nil,
+	ControlState:      func(uint64) []byte { return keyspace.ControlStateKey() },
+	DatabaseId:        nil,
+	TenantStats:       nil,
+	CompletedEvent:    nil,
+	JobProgress:       nil,
+	TenantJob:         nil,
+	TableJobLease:     nil,
+	ActiveDmlJob:      nil,
+	JobData:           nil,
+	RowCell:           nil,
+})
+
+func catalogKeyFor(k keys.Kind, id uint64) []byte {
+	if fn := catalogKeyBuilders.Get(k); fn != nil {
+		return fn(id)
+	}
+	return fmt.Appendf(k.Tag(), "%04d", id)
+}
+
+func equalKeySlices(got, want [][]byte) bool {
+	return slices.EqualFunc(got, want, bytes.Equal)
+}
+
+func TestCatalogChangesPartialEntryEvictionAndCopies(t *testing.T) {
+	m := newMachine(t)
+	ts := t0
+	next := func() time.Time {
+		ts = ts.Add(time.Microsecond)
+		return ts
+	}
+
+	pre := keyspace.DescriptorKey(1)
+	e0 := keyspace.DescriptorKey(2)
+	e1 := keyspace.DescriptorKey(3)
+	e2 := keyspace.DescriptorKey(4)
+	evictPre := keyspace.DescriptorKey(5)
+	evictE0 := keyspace.DescriptorKey(6)
+
+	// Entry 1: 1 key (pre).
+	applyAll(t, m, entry{next(), []logentry.Mutation{logentry.TablePut{Key: pre, Value: []byte("p")}}})
+	// Entry 2 (E): 3 keys (e0, e1, e2).
+	applyAll(t, m, entry{next(), []logentry.Mutation{
+		logentry.TablePut{Key: e0, Value: []byte("0")},
+		logentry.TablePut{Key: e1, Value: []byte("1")},
+		logentry.TablePut{Key: e2, Value: []byte("2")},
+	}})
+	// Entry 3: 4092 keys filling the ring to exactly 4096 slots.
+	const fillCount = testCatalogChangeCap - 4
+	fillKeys := make([][]byte, fillCount)
+	fillMuts := make([]logentry.Mutation, fillCount)
+	for i := range fillCount {
+		k := keyspace.DescriptorKey(ids.ObjectID(100 + i))
+		fillKeys[i] = k
+		fillMuts[i] = logentry.TablePut{Key: k, Value: []byte("f")}
+	}
+	applyAll(t, m, entry{next(), fillMuts})
+
+	v3 := view(t, m)
+	wantAll := slices.Concat([][]byte{pre, e0, e1, e2}, fillKeys)
+	got3, ok := v3.CatalogChangesSince(0)
+	if !ok || !equalKeySlices(got3, wantAll) {
+		t.Fatalf("at LSN 3: ok=%t len=%d want %d", ok, len(got3), len(wantAll))
+	}
+	// Mutating a returned key slice must not affect subsequent reads.
+	saved := bytes.Clone(got3[0])
+	got3[0][0] ^= 0xff
+	got3Again, ok := v3.CatalogChangesSince(0)
+	if !ok || !bytes.Equal(got3Again[0], saved) {
+		t.Fatalf("returned slice aliased internal ring: got %x want %x", got3Again[0], saved)
+	}
+	if got, ok := v3.CatalogChangesSince(v3.LSN() + 1); ok || got != nil {
+		t.Fatalf("from > LSN returned (%v, %t), want (nil, false)", got, ok)
+	}
+	if got, ok := v3.CatalogChangesSince(v3.LSN()); !ok || got != nil {
+		t.Fatalf("from == LSN returned (%v, %t), want (nil, true)", got, ok)
+	}
+	closeView(t, v3)
+
+	// Entry 4: evicts pre (LSN 1), so floor == 1 while all of entry 2 remains.
+	applyAll(t, m, entry{next(), []logentry.Mutation{logentry.TablePut{Key: evictPre, Value: []byte("x")}}})
+	v4 := view(t, m)
+	if _, ok := v4.CatalogChangesSince(0); ok {
+		t.Fatal("at LSN 4: CatalogChangesSince(0) = ok, want false")
+	}
+	wantFrom1 := slices.Concat([][]byte{e0, e1, e2}, fillKeys, [][]byte{evictPre})
+	if got, ok := v4.CatalogChangesSince(1); !ok || !equalKeySlices(got, wantFrom1) {
+		t.Fatalf("at LSN 4: CatalogChangesSince(1) ok=%t len=%d want %d", ok, len(got), len(wantFrom1))
+	}
+	closeView(t, v4)
+
+	// Entry 5: evicts only e0 of entry 2 (E = 2), leaving e1 and e2 in the ring.
+	// floor becomes 2, so from = E - 1 = 1 returns false while from = E = 2
+	// returns all keys of entries 3..5 in chronological order.
+	applyAll(t, m, entry{next(), []logentry.Mutation{logentry.TablePut{Key: evictE0, Value: []byte("y")}}})
+	v5 := view(t, m)
+	defer closeView(t, v5)
+	if _, ok := v5.CatalogChangesSince(1); ok {
+		t.Fatal("at LSN 5: CatalogChangesSince(E-1=1) = ok, want false after partial eviction of E=2")
+	}
+	wantFrom2 := slices.Concat(fillKeys, [][]byte{evictPre, evictE0})
+	if got, ok := v5.CatalogChangesSince(2); !ok || !equalKeySlices(got, wantFrom2) {
+		t.Fatalf("at LSN 5: CatalogChangesSince(E=2) ok=%t len=%d want %d", ok, len(got), len(wantFrom2))
+	}
+	wantFrom3 := [][]byte{evictPre, evictE0}
+	if got, ok := v5.CatalogChangesSince(3); !ok || !equalKeySlices(got, wantFrom3) {
+		t.Fatalf("at LSN 5: CatalogChangesSince(3) = (%x, %t), want (%x, true)", got, ok, wantFrom3)
+	}
+	if got, ok := v5.CatalogChangesSince(4); !ok || !equalKeySlices(got, [][]byte{evictE0}) {
+		t.Fatalf("at LSN 5: CatalogChangesSince(4) = (%x, %t), want ([%x], true)", got, ok, evictE0)
+	}
+}
+
+func TestCatalogChangesDataRangeDeleteDoesNotResetFloor(t *testing.T) {
+	m := newMachine(t)
+	c1 := keyspace.DescriptorKey(1)
+	c2 := keyspace.NameKey(1, "t")
+	applyAll(t, m,
+		entry{t0, []logentry.Mutation{logentry.TablePut{Key: c1, Value: []byte("1")}}},
+		entry{t0.Add(time.Microsecond), []logentry.Mutation{logentry.TablePut{Key: c2, Value: []byte("2")}}},
+		entry{t0.Add(2 * time.Microsecond), []logentry.Mutation{logentry.TableDeleteRange{Lower: keys.TableRow.Tag(), Upper: keys.TableRow.End()}}},
+		entry{t0.Add(3 * time.Microsecond), []logentry.Mutation{logentry.TableDeleteRange{Lower: keys.ConsumerState.Tag(), Upper: keys.ConsumerState.End()}}},
+		// Covers consumer_state (0x0b) and unused gap (0x0c), stopping before role (0x0d).
+		entry{t0.Add(4 * time.Microsecond), []logentry.Mutation{logentry.TableDeleteRange{Lower: keys.ConsumerState.Tag(), Upper: keys.Role.Tag()}}},
+	)
+	v := view(t, m)
+	defer closeView(t, v)
+	if got, ok := v.CatalogChangesSince(0); !ok || !equalKeySlices(got, [][]byte{c1, c2}) {
+		t.Fatalf("CatalogChangesSince(0) = (%x, %t), want ([%x %x], true)", got, ok, c1, c2)
+	}
+	if got, ok := v.CatalogChangesSince(1); !ok || !equalKeySlices(got, [][]byte{c2}) {
+		t.Fatalf("CatalogChangesSince(1) = (%x, %t), want ([%x], true)", got, ok, c2)
+	}
+}
+
+func TestCatalogChangesAllCatalogKindsAndRangeResets(t *testing.T) {
+	kinds := allCatalogKinds(t)
+	m := newMachine(t)
+	ts := t0
+	next := func() time.Time {
+		ts = ts.Add(time.Microsecond)
+		return ts
+	}
+
+	var want [][]byte
+	for i, k := range kinds {
+		key := catalogKeyFor(k, uint64(i+1))
+		applyAll(t, m, entry{next(), []logentry.Mutation{logentry.TablePut{Key: key, Value: []byte("v")}}})
+		want = append(want, key)
+	}
+	for i, k := range kinds {
+		key := catalogKeyFor(k, uint64(i+1))
+		applyAll(t, m, entry{next(), []logentry.Mutation{logentry.TableDelete{Key: key}}})
+		want = append(want, key)
+	}
+	v := view(t, m)
+	if got, ok := v.CatalogChangesSince(0); !ok || !equalKeySlices(got, want) {
+		t.Fatalf("point mutations across all catalog kinds: ok=%t got=%x want=%x", ok, got, want)
+	}
+	closeView(t, v)
+
+	for _, k := range kinds {
+		t.Run("range_delete/"+k.Name(), func(t *testing.T) {
+			rm := newMachine(t)
+			seed := keyspace.DescriptorKey(1)
+			applyAll(t, rm,
+				entry{t0, []logentry.Mutation{logentry.TablePut{Key: seed, Value: []byte("s")}}},
+				entry{t0.Add(time.Microsecond), []logentry.Mutation{logentry.TableDeleteRange{Lower: k.Tag(), Upper: k.End()}}},
+			)
+			rv := view(t, rm)
+			defer closeView(t, rv)
+			if _, ok := rv.CatalogChangesSince(0); ok {
+				t.Fatalf("CatalogChangesSince(0) = ok after range delete on %s", k.Name())
+			}
+			if _, ok := rv.CatalogChangesSince(1); ok {
+				t.Fatalf("CatalogChangesSince(1) = ok after range delete on %s", k.Name())
+			}
+			if got, ok := rv.CatalogChangesSince(2); !ok || got != nil {
+				t.Fatalf("CatalogChangesSince(2) = (%v, %t), want (nil, true)", got, ok)
+			}
+		})
+	}
+}
+
+func TestCatalogChangesSingleEntryCapBoundary(t *testing.T) {
+	m := newMachine(t)
+	exact := make([][]byte, testCatalogChangeCap)
+	exactMuts := make([]logentry.Mutation, testCatalogChangeCap)
+	for i := range testCatalogChangeCap {
+		k := keyspace.DescriptorKey(ids.ObjectID(i + 1))
+		exact[i] = k
+		exactMuts[i] = logentry.TablePut{Key: k, Value: []byte("v")}
+	}
+	applyAll(t, m, entry{t0, exactMuts})
+	v1 := view(t, m)
+	if got, ok := v1.CatalogChangesSince(0); !ok || !equalKeySlices(got, exact) {
+		t.Fatalf("4096-key entry: ok=%t len=%d want %d", ok, len(got), len(exact))
+	}
+	closeView(t, v1)
+
+	overflowMuts := append(slices.Clone(exactMuts), logentry.TablePut{Key: keyspace.DescriptorKey(testCatalogChangeCap + 1), Value: []byte("o")})
+	applyAll(t, m, entry{t0.Add(time.Microsecond), overflowMuts})
+	v2 := view(t, m)
+	defer closeView(t, v2)
+	if _, ok := v2.CatalogChangesSince(0); ok {
+		t.Fatal("4097-key entry: CatalogChangesSince(0) = ok, want false")
+	}
+	if _, ok := v2.CatalogChangesSince(1); ok {
+		t.Fatal("4097-key entry: CatalogChangesSince(1) = ok, want false")
+	}
+	if got, ok := v2.CatalogChangesSince(2); !ok || got != nil {
+		t.Fatalf("4097-key entry: CatalogChangesSince(2) = (%v, %t), want (nil, true)", got, ok)
+	}
+}
+
+func TestCatalogChangesReopenAndInstallSnapshotResetFloor(t *testing.T) {
+	t.Run("reopen", func(t *testing.T) {
+		fsys := vfs.NewMem()
+		m, _ := openMachine(t, fsys, smallSegments)
+		c1 := keyspace.DescriptorKey(1)
+		c2 := keyspace.DescriptorKey(2)
+		applyAll(t, m,
+			entry{t0, []logentry.Mutation{logentry.TablePut{Key: c1, Value: []byte("1")}}},
+			entry{t0.Add(time.Microsecond), []logentry.Mutation{logentry.TablePut{Key: c2, Value: []byte("2")}}},
+		)
+		if err := m.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		reopened, _ := openMachine(t, fsys, smallSegments)
+		vr := view(t, reopened)
+		if _, ok := vr.CatalogChangesSince(0); ok {
+			t.Fatal("after reopen: CatalogChangesSince(0) = ok, want false")
+		}
+		if _, ok := vr.CatalogChangesSince(1); ok {
+			t.Fatal("after reopen: CatalogChangesSince(1) = ok, want false")
+		}
+		if got, ok := vr.CatalogChangesSince(2); !ok || got != nil {
+			t.Fatalf("after reopen: CatalogChangesSince(2) = (%v, %t), want (nil, true)", got, ok)
+		}
+		closeView(t, vr)
+
+		c3 := keyspace.DescriptorKey(3)
+		applyAll(t, reopened, entry{t0.Add(2 * time.Microsecond), []logentry.Mutation{logentry.TablePut{Key: c3, Value: []byte("3")}}})
+		v3 := view(t, reopened)
+		defer closeView(t, v3)
+		if _, ok := v3.CatalogChangesSince(1); ok {
+			t.Fatal("after reopen+apply: CatalogChangesSince(1) = ok, want false")
+		}
+		if got, ok := v3.CatalogChangesSince(2); !ok || !equalKeySlices(got, [][]byte{c3}) {
+			t.Fatalf("after reopen+apply: CatalogChangesSince(2) = (%x, %t), want ([%x], true)", got, ok, c3)
+		}
+	})
+
+	for _, withHook := range []bool{false, true} {
+		name := "install_snapshot"
+		if withHook {
+			name = "install_snapshot_with"
+		}
+		t.Run(name, func(t *testing.T) {
+			src, _ := buildSource(t, vfs.NewMem())
+			snap := takeSnapshot(t, src)
+			dst, _ := buildLagging(t, vfs.NewMem())
+			applyAll(t, dst, entry{t0.Add(time.Second), []logentry.Mutation{logentry.TablePut{Key: keyspace.DescriptorKey(1), Value: []byte("d")}}})
+
+			var hookRan bool
+			if withHook {
+				err := dst.InstallSnapshotWith(snap, func(held *statemachine.View) error {
+					hookRan = true
+					if _, ok := held.CatalogChangesSince(0); ok {
+						return errors.New("beforePublish held View: CatalogChangesSince(0) = ok, want false")
+					}
+					if _, ok := held.CatalogChangesSince(held.LSN() - 1); ok {
+						return errors.New("beforePublish held View: CatalogChangesSince(LSN-1) = ok, want false")
+					}
+					if got, ok := held.CatalogChangesSince(held.LSN()); !ok || got != nil {
+						return fmt.Errorf("beforePublish held View: CatalogChangesSince(LSN) = (%v, %t), want (nil, true)", got, ok)
+					}
+					return nil
+				})
+				if err != nil {
+					t.Fatalf("InstallSnapshotWith: %v", err)
+				}
+				if !hookRan {
+					t.Fatal("beforePublish hook did not run")
+				}
+			} else {
+				if err := dst.InstallSnapshot(snap); err != nil {
+					t.Fatalf("InstallSnapshot: %v", err)
+				}
+			}
+
+			at := snap.LSN()
+			v := view(t, dst)
+			if _, ok := v.CatalogChangesSince(0); ok {
+				t.Fatal("after install: CatalogChangesSince(0) = ok, want false")
+			}
+			if _, ok := v.CatalogChangesSince(at - 1); ok {
+				t.Fatalf("after install: CatalogChangesSince(%d) = ok, want false", at-1)
+			}
+			if got, ok := v.CatalogChangesSince(at); !ok || got != nil {
+				t.Fatalf("after install: CatalogChangesSince(%d) = (%v, %t), want (nil, true)", at, got, ok)
+			}
+			closeView(t, v)
+
+			post := keyspace.DescriptorKey(9)
+			applyAll(t, dst, entry{t0.Add(20 * time.Second), []logentry.Mutation{logentry.TablePut{Key: post, Value: []byte("p")}}})
+			vp := view(t, dst)
+			defer closeView(t, vp)
+			if _, ok := vp.CatalogChangesSince(at - 1); ok {
+				t.Fatalf("after install+apply: CatalogChangesSince(%d) = ok, want false", at-1)
+			}
+			if got, ok := vp.CatalogChangesSince(at); !ok || !equalKeySlices(got, [][]byte{post}) {
+				t.Fatalf("after install+apply: CatalogChangesSince(%d) = (%x, %t), want ([%x], true)", at, got, ok, post)
+			}
+		})
 	}
 }

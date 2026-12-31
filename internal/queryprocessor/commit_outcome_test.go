@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -130,6 +131,29 @@ func TestCommitWithOutcomeExitTable(t *testing.T) {
 		assertOutcomeKind(t, "tx_request_error", out, "aborted", opt.None[logentry.LSN]())
 	})
 
+	t.Run("shared_delta_error_aborted", func(t *testing.T) {
+		p := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+		s, err := p.confirmedSnapshot(t.Context(), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = s.Close() }()
+		wantErr := errors.New("shared delta descriptor read failed")
+		tx := txn.New(failingGetSnapshot{Snapshot: s, err: wantErr}, p.txLeader(nil), newRequest(t.Context(), tenant.Key{}))
+		rowKey, err := tablekey.TableRowKey(42, keyspace.NoTenant(), []tablekey.Value{tablekey.Int64(1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Put(rowKey, []byte("val")); err != nil {
+			t.Fatal(err)
+		}
+		_, out, err := p.commitWithOutcome(t.Context(), tx, p.adj.Commit, commitrequest.DiskFullAllowInternal, nil, commitEffects{})
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("err = %v, want %v", err, wantErr)
+		}
+		assertOutcomeKind(t, "shared_delta_error", out, "aborted", opt.None[logentry.LSN]())
+	})
+
 	t.Run("pause_event_decode_error_aborted", func(t *testing.T) {
 		p := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
 		var raw [16]byte
@@ -236,6 +260,100 @@ func TestCommitWithOutcomeExitTable(t *testing.T) {
 			t.Fatalf("err = %v, want context.Canceled", err)
 		}
 		assertOutcomeKind(t, "send_ctx_canceled", out, "aborted", opt.None[logentry.LSN]())
+	})
+
+	t.Run("send_err_leave_commit_killed_aborted", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			p := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+			tx := newWriteTx(t, p, makeKey(18))
+			kctx, h, err := p.inFlight.Register(t.Context(), inflight.Entry{
+				Kind:      inflight.KindQuery,
+				Principal: internalcap.LoopbackPrincipal(),
+				StartedAt: p.now(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer h.Close()
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var (
+				out  commitrequest.CommitOutcome
+				cerr error
+			)
+			w := testworkers.Start(2, func(i int) error {
+				if i == 0 {
+					_, out, cerr = p.commitWithOutcome(kctx, tx, func(context.Context, commitrequest.Request) (commitrequest.Answer, error) {
+						close(entered)
+						<-release
+						return commitrequest.Answer{}, errors.New("send failed")
+					}, commitrequest.DiskFullRejectClient, nil, commitEffects{})
+					return nil
+				}
+				<-entered
+				killW := testworkers.Start(1, func(int) error {
+					_, kerr := p.inFlight.Kill(t.Context(), h.ID(), nil)
+					return kerr
+				})
+				for h.KillErr() == nil {
+					synctest.Wait()
+				}
+				close(release)
+				return killW.Wait()
+			})
+			if err := w.Wait(); err != nil {
+				t.Fatal(err)
+			}
+			wantReason(t, "send_err_leave_commit_killed", cerr, reasons.QueryKilled)
+			assertOutcomeKind(t, "send_err_leave_commit_killed", out, "aborted", opt.None[logentry.LSN]())
+		})
+	})
+
+	t.Run("build_again_leave_commit_killed_aborted", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			p := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+			tx := newWriteTx(t, p, makeKey(19))
+			kctx, h, err := p.inFlight.Register(t.Context(), inflight.Entry{
+				Kind:      inflight.KindQuery,
+				Principal: internalcap.LoopbackPrincipal(),
+				StartedAt: p.now(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer h.Close()
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var (
+				out  commitrequest.CommitOutcome
+				cerr error
+			)
+			w := testworkers.Start(2, func(i int) error {
+				if i == 0 {
+					_, out, cerr = p.commitWithOutcome(kctx, tx, func(context.Context, commitrequest.Request) (commitrequest.Answer, error) {
+						close(entered)
+						<-release
+						return commitrequest.Answer{Kind: commitrequest.BuildAgain, Catalog: 0}, nil
+					}, commitrequest.DiskFullRejectClient, nil, commitEffects{})
+					return nil
+				}
+				<-entered
+				killW := testworkers.Start(1, func(int) error {
+					_, kerr := p.inFlight.Kill(t.Context(), h.ID(), nil)
+					return kerr
+				})
+				for h.KillErr() == nil {
+					synctest.Wait()
+				}
+				close(release)
+				return killW.Wait()
+			})
+			if err := w.Wait(); err != nil {
+				t.Fatal(err)
+			}
+			wantReason(t, "build_again_leave_commit_killed", cerr, reasons.QueryKilled)
+			assertOutcomeKind(t, "build_again_leave_commit_killed", out, "aborted", opt.None[logentry.LSN]())
+		})
 	})
 
 	t.Run("answer_aborted_and_kill_leave_commit_aborted", func(t *testing.T) {

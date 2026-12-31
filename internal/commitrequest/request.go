@@ -1161,12 +1161,13 @@ func (n NextDue) IsZero() bool {
 // Answer is the answer to a commit request.
 type Answer struct {
 	Kind Kind
-	// LSN is the LSN of the entry of Committed, and the LSN to read from of
-	// Aborted.
+	// LSN is the LSN of the entry of Committed, the actual LSN of the entry of
+	// Unknown when known, and the LSN to read from of Aborted.
 	LSN logentry.LSN
 	// Ticket is the Ticket of the entry of Committed, or the zero Ticket
 	// when Committed has no entry. The caller of the commit releases the
-	// entry with it.
+	// entry with it. For Unknown produced by the Adjudicator, Ticket carries
+	// the entry's Ticket with LSN > 0.
 	Ticket logentry.Ticket
 	// Reason is the reason of Aborted.
 	Reason Reason

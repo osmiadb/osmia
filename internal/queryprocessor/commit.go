@@ -295,6 +295,11 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 	return cr, err
 }
 
+// commitWithOutcome runs the commit path of commitCatalog and also returns a
+// CommitOutcome describing the fate of the requested write entry itself, never
+// derived from the returned error. An error can accompany OutcomeCommitted
+// when the apply wait or post-commit work fails after the Journal committed
+// the entry.
 func (p *Processor) commitWithOutcome(ctx context.Context, tx *txn.Tx, send send, diskFullPolicy commitrequest.DiskFullPolicy, ca *commitAuth, effects commitEffects) (commitResult, commitrequest.CommitOutcome, error) {
 	jobEvents := effects.events
 	killed := effects.killed

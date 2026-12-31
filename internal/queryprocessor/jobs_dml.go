@@ -364,7 +364,7 @@ func startDMLJobOnce(
 			return
 		}
 		if rerr := reg.Resolve(context.WithoutCancel(ctx), outcome); rerr != nil && p.logger != nil {
-			p.logger.Debug(ctx, "table job lease resolution failed after DML job commit",
+			p.logger.Debug(ctx, "table job lease resolution failed after DML job registration",
 				slog.Any("job_id", dberr.IdentOf(jobID)),
 				slog.Any("error", leaseSyncErrMsg(rerr)))
 		}

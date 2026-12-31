@@ -143,7 +143,7 @@ func TestLeaseElectionAndRestartWithoutStartJob(t *testing.T) {
 		dir := filepath.Join(t.TempDir(), "data")
 		h, _, codes := testHalter()
 		clk := clock.NewVirtual(clock.Real{})
-		n1, err := Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: clk, Stop: h.Stop}))
+		n1, err := Open(manualExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: clk, Stop: h.Stop}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -167,9 +167,8 @@ func TestLeaseElectionAndRestartWithoutStartJob(t *testing.T) {
 			t.Fatal(err)
 		}
 		tenantShID := shRef.ID()
-		if _, err := lead1.Control(t.Context(), "PAUSE BACKGROUND", nil, internalcap.MintLoopbackControl()); err != nil {
-			t.Fatal(err)
-		}
+		// Pause the manual executor in memory only so persistent BackgroundPaused stays false on disk.
+		pauseBackgroundTasks(n1.o.Executor)
 		if _, err := queryprocessor.NewJobCoordinator(lead1).AcquireTableJobLease(t.Context(), tblID, tenantShID); err != nil {
 			t.Fatal(err)
 		}

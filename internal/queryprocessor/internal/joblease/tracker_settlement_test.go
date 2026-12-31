@@ -393,11 +393,15 @@ func TestTrackerProtectedRegistrationPurgeAndUndecided(t *testing.T) {
 
 		// Resolve as OutcomeUnknown with EntryLSN=10 (> viewLSN=5).
 		wakes.Store(0)
+		dirtyBefore := trackerDirtyGen(tr)
 		if err := reg.Resolve(t.Context(), commitrequest.OutcomeUnknownOf(logentry.NewTicket(1, 10))); err != nil {
 			t.Fatal(err)
 		}
-		if wakes.Load() == 0 {
-			t.Fatal("Resolve with dirtyGen > startGen did not wake worker")
+		if got := trackerDirtyGen(tr) - dirtyBefore; got != 1 {
+			t.Fatalf("dirtyGen delta for OutcomeUnknown with dirtyGen > startGen = %d, want 1", got)
+		}
+		if got := wakes.Load(); got != 1 {
+			t.Fatalf("wakes for OutcomeUnknown with dirtyGen > startGen = %d, want 1", got)
 		}
 		// While viewLSN=5 < EntryLSN=10, Settle keeps lease held and returns stillOwed=true.
 		owed, err := tr.Settle(t.Context())
@@ -885,5 +889,34 @@ func TestTrackerUnresolvedGuardsAcquiringInflightAndTouchDuringScan(t *testing.T
 				t.Fatalf("follow-up clean Settle = (%t, %v), want (false, nil)", owed, err)
 			}
 		})
+	})
+}
+
+func TestResolveCommittedWithDirtyGenPastStartGenWakes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const tblID ids.ObjectID = 71
+		meta := newSettlementMeta()
+		var wakes atomic.Int32
+		tr := NewTracker("shard_1", false, meta, emptyView, func() { wakes.Add(1) })
+		if owed, err := tr.Settle(t.Context()); err != nil || owed {
+			t.Fatalf("initial Settle = (%t, %v), want (false, nil)", owed, err)
+		}
+		reg, err := tr.BeginRegistration(t.Context(), makeJobID(t, 41), []ids.ObjectID{tblID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Advance dirtyGen strictly past reg.startGen while reg is in flight.
+		tr.NoteUnsettled()
+		wakes.Store(0)
+		dirtyBefore := trackerDirtyGen(tr)
+		if err := reg.Resolve(t.Context(), commitrequest.OutcomeCommitted{}); err != nil {
+			t.Fatal(err)
+		}
+		if got := trackerDirtyGen(tr) - dirtyBefore; got != 1 {
+			t.Fatalf("dirtyGen delta on committed Resolve with dirtyGen > startGen = %d, want 1", got)
+		}
+		if got := wakes.Load(); got != 1 {
+			t.Fatalf("wakes on committed Resolve with dirtyGen > startGen = %d, want 1", got)
+		}
 	})
 }

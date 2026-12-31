@@ -27,7 +27,10 @@
 // Journal tell the outcome. An entry that the Journal did not take, or that
 // it knows is lost, did not commit, and the commit fails with
 // LEADER_UNAVAILABLE. An entry whose fate the Journal cannot tell answers
-// Unknown with COMMIT_RESULT_UNKNOWN.
+// Unknown with COMMIT_RESULT_UNKNOWN. An entry that the Journal took with
+// another LSN than the one that the Adjudicator gave its commit position or
+// outbox keys answers Unknown with INTERNAL and a nil outer error after
+// dropping its wait. Every Unknown answer carries a Ticket with LSN > 0.
 //
 // When the Journal gate is full, entryAppender waits in journalroom while
 // holding the token of serial, and never while holding counters.mu. Internal
@@ -762,8 +765,13 @@ func takeToken(ctx context.Context, token chan struct{}) error {
 // Commit returns an error, and no answer, when the request did not run: ctx
 // ended before the Journal took the entry, the Journal is closed or the node
 // is not the leader (LEADER_UNAVAILABLE), the Journal knows that it lost the
-// entry (LEADER_UNAVAILABLE), or the request is not valid. The Journal then
-// never commits an entry of req.
+// entry (LEADER_UNAVAILABLE), or the request is not valid. An outer error from
+// Commit always means the Journal never commits an entry of req.
+//
+// When the Journal took the entry and either its fate is not known or its
+// assigned LSN disagrees with the commit position or outbox keys, Commit
+// returns Unknown with a nil outer error, a Ticket with LSN > 0, the actual
+// entry LSN, and Err holding ctx.Err(), COMMIT_RESULT_UNKNOWN, or INTERNAL.
 //
 // When the answer is Committed with an entry, ctx stays among the contexts
 // that StopWaiting returns until the caller calls Release with the Ticket of
@@ -1315,9 +1323,10 @@ func (a *Adjudicator) fill(mutations []logentry.Mutation, marks []commitrequest.
 // answer with a NextDue gives it to the NextDue of the ConsumersConfig
 // then. It fails with LEADER_UNAVAILABLE when the Journal knows that the
 // entry never commits.
-// It answers Unknown with COMMIT_RESULT_UNKNOWN when the Journal cannot tell
-// whether the entry commits, and when StopWaiting ends the wait first. It
-// answers Unknown with the error of ctx when ctx ends first.
+// It answers Unknown with a Ticket whose LSN > 0 and COMMIT_RESULT_UNKNOWN
+// when the Journal cannot tell whether the entry commits, and when StopWaiting
+// ends the wait first. It answers Unknown with that Ticket and the error of
+// ctx when ctx ends first.
 func (a *Adjudicator) await(ctx context.Context, ans commitrequest.Answer) (commitrequest.Answer, error) {
 	ans, err := a.awaitEntry(ctx, ans)
 	if err == nil && ans.Kind == commitrequest.Committed && a.nextDue != nil && !ans.NextDue.IsZero() {

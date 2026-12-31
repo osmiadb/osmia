@@ -323,7 +323,7 @@ EXPLAIN SELECT e.name,
   * `changed_count <= matched_count` が常に成り立つ文（`UPDATE`、`DELETE`、`CANCEL`、`REDRIVE FROM dead_letters()`、`DELETE FROM dead_letters()`。新規挿入で `matched_count = 0`、`changed_count = 1` となりうる `INSERT ... ON CONFLICT DO UPDATE` は除く）で、両軸の条件がともに設定され、必要な `changed_count` の最小値（`BOUND_OP_EQ` または `BOUND_OP_MIN`）が許容される `matched_count` の最大値（`BOUND_OP_EQ` または `BOUND_OP_MAX`）を上回る場合は、両方の対象が `count` なら `INVALID_REQUEST`、少なくとも一方が `param` または `param_len` なら `INVALID_VALUE` とする。
 * `assert` は、そのステップの文を実行した時点の `matched_count` と `changed_count`（[`ON ROW ERROR SKIP`](#行単位エラーの捕捉とスキップon-row-error-skip) を付けた文では、エラーでスキップされた行を除いて実際に受理された件数）で、`matched`、`changed` の順に判定する。
 * 条件を満たさなければ、トランザクション全体をアボートし（`ASSERTION_FAILED`）、エラーの `metadata` にはその文が持つ観測済みの `matchedCount` と `changedCount`（`0` を含み、持たない軸は省略）を返す。`ExecuteTx` では `stepIndex` も付ける。エラーメッセージには、パラメータから解決された目標値や不正なパラメータ名文字列を含めない（[エラーとログに書かないもの](errors-and-logs.ja.md#エラーとログに書かないもの)）。
-* `assert` は、一括トランザクション（`ExecuteTxRequest.steps`、`read_only` や `dry_run` やページングを含む）でも対話型トランザクション（`TransactionRequest.execute`）でも同じ規則で使える。`ExecuteCatalogTx` は `assert` を受け付けない（`INVALID_REQUEST`）。
+* `assert` は、一括トランザクション（`ExecuteTxRequest.steps`、`read_only` や `dry_run` やページングを含む）でも対話型トランザクション（`TransactionRequest.execute`）でも同じ規則で使える（`64 MiB` の走査量上限で打ち切られうるページの行数への注意は[ページング](api.ja.md#ページング)にある）。`ExecuteCatalogTx` は `assert` を受け付けない（`INVALID_REQUEST`）。
 
 ## `UPDATE` と `DELETE`
 

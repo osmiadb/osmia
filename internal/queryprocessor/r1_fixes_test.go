@@ -366,3 +366,46 @@ func TestR3AuditFixesEndToEnd(t *testing.T) {
 		t.Fatalf("EXPLAIN(x4) widths = %v, want %v", gotWidths, wantWidths)
 	}
 }
+
+func TestR4AuditFixesEndToEnd(t *testing.T) {
+	p := newEnv(t, true).start(t, &fixedClock{t0})
+	batch(t, p,
+		step("CREATE TABLE x7 (a INT64, b INT64, c INT64, d INT64, e INT64, f INT64, g INT64, PRIMARY KEY (a, b, c, d, e, f, g), UNIQUE (a, b, e), UNIQUE (b, c, d), UNIQUE (e, f), INDEX (a), INDEX (b), INDEX (c), INDEX (d), INDEX (e), INDEX (f), INDEX (g))"),
+		step("CREATE TABLE sm (id INT64, k INT64, m INT64, PRIMARY KEY (id))"),
+		step("CREATE TABLE bg (id INT64, k INT64, m INT64, PRIMARY KEY (id))"),
+	)
+	for s := 1; s <= 1100; s += 275 {
+		var r7 []string
+		for i := s; i < s+275; i++ {
+			r7 = append(r7, fmt.Sprintf("(%d, %d, %d, %d, %d, %d, %d)", i, i, i, i, i, i, i))
+		}
+		batch(t, p, step("INSERT INTO x7 (a, b, c, d, e, f, g) VALUES "+strings.Join(r7, ", ")))
+	}
+	for s := 0; s < 6000; s += 1000 {
+		var b []string
+		for i := s; i < s+1000; i++ {
+			b = append(b, fmt.Sprintf("(%d, %d, %d)", i, i, i))
+		}
+		batch(t, p, step("INSERT INTO bg (id, k, m) VALUES "+strings.Join(b, ", ")))
+	}
+	batch(t, p, step("INSERT INTO sm (id, k, m) VALUES (1, 1, 1)"))
+
+	const q = "SELECT a FROM x7 WHERE ((g = 1 AND c = 1) OR (c = 1 AND d = 1)) AND (a,b,e) IN (SELECT id,k,m FROM sm) AND (b,c,d) IN (SELECT id,k,m FROM bg) AND g IN (SELECT id FROM bg) AND (e,f) IN (SELECT id,k FROM sm) AND c IN (SELECT id FROM sm) ORDER BY a,b,c,d,e,f,g"
+	var sk rdSink
+	if err := p.Query(t.Context(), tenant.Key{}, q, nil, &sk); err != nil {
+		t.Fatalf("Query(x7): %v", err)
+	}
+	if len(sk.rows) != 1 || len(sk.rows[0]) != 1 || sk.rows[0][0].AsInt64() != 1 {
+		t.Fatalf("Query(x7) rows = %v, want [[1]]", sk.rows)
+	}
+	var gotWidths [][]string
+	for _, e := range readExplainEntries(t, p, tenant.Key{}, q, 0) {
+		if e.objectName == "public.x7" && e.keyType == "PRIMARY_KEY" {
+			gotWidths = append(gotWidths, e.rangeColumns)
+		}
+	}
+	wantWidth6 := []string{"a", "b", "c", "d", "e", "f"}
+	if !slices.ContainsFunc(gotWidths, func(cols []string) bool { return slices.Equal(cols, wantWidth6) }) {
+		t.Fatalf("EXPLAIN(x7) widths = %v, want width 6 (%v)", gotWidths, wantWidth6)
+	}
+}

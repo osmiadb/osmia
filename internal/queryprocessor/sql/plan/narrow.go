@@ -711,6 +711,7 @@ func (s *orderWidthSolver) propagate(w int, allowed, forced []bool) (propagateOu
 			}
 			if count == 1 {
 				forced[only] = true
+				mergeStates(must, must, s.classes[only])
 				changed = true
 			}
 		}

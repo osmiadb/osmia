@@ -713,6 +713,99 @@ func TestReachableWidthsAllSubsets(t *testing.T) {
 		}
 	})
 
+	checkOrderDef := func(t *testing.T, def *catalog.Table, name string, pred BitmapPredicate, ids []bind.SemiJoinID, requireExact bool) (hasConservative bool, consCount int) {
+		t.Helper()
+		got, _, cons := reachableOrderWidthsReport(def, catalog.PKKey(), pred)
+		widths := make([]int, 1<<len(ids))
+		for mask := range 1 << len(ids) {
+			pulled := make(map[bind.SemiJoinID]bool, len(ids))
+			for i, id := range ids {
+				if mask&(1<<i) != 0 {
+					pulled[id] = true
+				}
+			}
+			widths[mask] = ActiveNarrowWidth(def, catalog.PKKey(), pred, pulled).Cols()
+		}
+		// Monotonicity: adding any semi-join must never shrink ActiveNarrowWidth.
+		for mask := range 1 << len(ids) {
+			for i := range len(ids) {
+				if mask&(1<<i) != 0 {
+					continue
+				}
+				next := mask | (1 << i)
+				if widths[next] < widths[mask] {
+					t.Fatalf("%s: ActiveNarrowWidth not monotone: mask %b (%d) -> %b (%d)", name, mask, widths[mask], next, widths[next])
+				}
+			}
+		}
+		seenWant := map[int]bool{}
+		for _, w := range widths {
+			seenWant[w] = true
+		}
+		var want []scanplan.NarrowCols
+		for _, w := range slices.Sorted(func(yield func(int) bool) {
+			for w := range seenWant {
+				if !yield(w) {
+					return
+				}
+			}
+		}) {
+			want = append(want, scanplan.NarrowedCols(w))
+		}
+		// Soundness: zero missing widths across all predicates.
+		for _, ww := range want {
+			if !slices.Contains(got, ww) {
+				t.Fatalf("%s: missing width %v (got=%v want=%v)", name, ww, got, want)
+			}
+		}
+		if requireExact && !slices.Equal(got, want) {
+			var fmtPred func(e BitmapPredicate) string
+			fmtPred = func(e BitmapPredicate) string {
+				switch p := e.(type) {
+				case *EqPred:
+					return fmt.Sprintf("eq(%d)", p.Pos)
+				case *RangePred:
+					return fmt.Sprintf("rng(%d)", p.Pos)
+				case *AndPred:
+					var s []string
+					for _, c := range p.Children {
+						s = append(s, fmtPred(c))
+					}
+					return "AND(" + strings.Join(s, ",") + ")"
+				case *OrPred:
+					var s []string
+					for _, c := range p.Children {
+						s = append(s, fmtPred(c))
+					}
+					return "OR(" + strings.Join(s, ",") + ")"
+				case *SemiJoinPred:
+					return fmt.Sprintf("SEMI[%d](%s)", p.Semi.ID, fmtPred(p.Leaf))
+				case *PKPred:
+					return fmt.Sprintf("PK(cols=%d)", len(p.KeyRange.Columns))
+				case *UniquePred:
+					return fmt.Sprintf("UQ(key=%v,cols=%d)", p.Key, len(p.KeyRange.Columns))
+				default:
+					return fmt.Sprintf("%T", e)
+				}
+			}
+			var masks []string
+			for mask := range 1 << len(ids) {
+				masks = append(masks, fmt.Sprintf("%b:%d", mask, widths[mask]))
+			}
+			t.Fatalf("%s: baseW=%v evalNil=%v reachableOrderWidths = %v, want exact all-subset widths %v (cons=%v)\nmasks=%v\npred=%s", name, narrowWidth(def, catalog.PKKey(), pred), ActiveNarrowWidth(def, catalog.PKKey(), pred, nil), got, want, cons, masks, fmtPred(pred))
+		}
+		surplus := 0
+		for _, gw := range got {
+			if !seenWant[gw.Cols()] {
+				surplus++
+			}
+		}
+		if surplus != len(cons) {
+			t.Fatalf("%s: unwitnessed surplus count=%d != conservative=%v (got=%v want=%v)", name, surplus, cons, got, want)
+		}
+		return surplus > 0, surplus
+	}
+
 	t.Run("order", func(t *testing.T) {
 		def := catalog.NewTable(990)
 		for _, name := range []string{"a", "b", "c", "d"} {
@@ -728,95 +821,9 @@ func TestReachableWidthsAllSubsets(t *testing.T) {
 		semi := func(id bind.SemiJoinID, leaf BitmapPredicate) BitmapPredicate {
 			return &SemiJoinPred{Semi: bind.SemiJoinRef{ID: id}, Leaf: leaf}
 		}
-		checkOrder := func(name string, pred BitmapPredicate, ids []bind.SemiJoinID, requireExact bool) (hasConservative bool, consCount int) {
+		checkOrder := func(name string, pred BitmapPredicate, ids []bind.SemiJoinID, requireExact bool) (bool, int) {
 			t.Helper()
-			got, _, cons := reachableOrderWidthsReport(def, catalog.PKKey(), pred)
-			widths := make([]int, 1<<len(ids))
-			for mask := range 1 << len(ids) {
-				pulled := make(map[bind.SemiJoinID]bool, len(ids))
-				for i, id := range ids {
-					if mask&(1<<i) != 0 {
-						pulled[id] = true
-					}
-				}
-				widths[mask] = ActiveNarrowWidth(def, catalog.PKKey(), pred, pulled).Cols()
-			}
-			// Monotonicity: adding any semi-join must never shrink ActiveNarrowWidth.
-			for mask := range 1 << len(ids) {
-				for i := range len(ids) {
-					if mask&(1<<i) != 0 {
-						continue
-					}
-					next := mask | (1 << i)
-					if widths[next] < widths[mask] {
-						t.Fatalf("%s: ActiveNarrowWidth not monotone: mask %b (%d) -> %b (%d)", name, mask, widths[mask], next, widths[next])
-					}
-				}
-			}
-			seenWant := map[int]bool{}
-			for _, w := range widths {
-				seenWant[w] = true
-			}
-			var want []scanplan.NarrowCols
-			for _, w := range slices.Sorted(func(yield func(int) bool) {
-				for w := range seenWant {
-					if !yield(w) {
-						return
-					}
-				}
-			}) {
-				want = append(want, scanplan.NarrowedCols(w))
-			}
-			// Soundness: zero missing widths across all predicates.
-			for _, ww := range want {
-				if !slices.Contains(got, ww) {
-					t.Fatalf("%s: missing width %v (got=%v want=%v)", name, ww, got, want)
-				}
-			}
-			if requireExact && !slices.Equal(got, want) {
-				var fmtPred func(e BitmapPredicate) string
-				fmtPred = func(e BitmapPredicate) string {
-					switch p := e.(type) {
-					case *EqPred:
-						return fmt.Sprintf("eq(%d)", p.Pos)
-					case *RangePred:
-						return fmt.Sprintf("rng(%d)", p.Pos)
-					case *AndPred:
-						var s []string
-						for _, c := range p.Children {
-							s = append(s, fmtPred(c))
-						}
-						return "AND(" + strings.Join(s, ",") + ")"
-					case *OrPred:
-						var s []string
-						for _, c := range p.Children {
-							s = append(s, fmtPred(c))
-						}
-						return "OR(" + strings.Join(s, ",") + ")"
-					case *SemiJoinPred:
-						return fmt.Sprintf("SEMI[%d](%s)", p.Semi.ID, fmtPred(p.Leaf))
-					case *PKPred:
-						return fmt.Sprintf("PK(cols=%d)", len(p.KeyRange.Columns))
-					default:
-						return fmt.Sprintf("%T", e)
-					}
-				}
-				var masks []string
-				for mask := range 1 << len(ids) {
-					masks = append(masks, fmt.Sprintf("%b:%d", mask, widths[mask]))
-				}
-				t.Fatalf("%s: baseW=%v evalNil=%v reachableOrderWidths = %v, want exact all-subset widths %v (cons=%v)\nmasks=%v\npred=%s", name, narrowWidth(def, catalog.PKKey(), pred), ActiveNarrowWidth(def, catalog.PKKey(), pred, nil), got, want, cons, masks, fmtPred(pred))
-			}
-			surplus := 0
-			for _, gw := range got {
-				if !seenWant[gw.Cols()] {
-					surplus++
-				}
-			}
-			if surplus != len(cons) {
-				t.Fatalf("%s: unwitnessed surplus count=%d != conservative=%v (got=%v want=%v)", name, surplus, cons, got, want)
-			}
-			return surplus > 0, surplus
+			return checkOrderDef(t, def, name, pred, ids, requireExact)
 		}
 
 		// Targeted regression: a IN semi AND b IN semi AND (a, b, c) IN semi -> [0, 1, 2, 3].
@@ -1051,6 +1058,140 @@ func TestReachableWidthsAllSubsets(t *testing.T) {
 			checked++
 		}
 		t.Logf("order brute-force: noOrExact=%d singleColDepth1Exact=%d nestedOrTuple=%d conservativeCases=%d conservativeWidths=%d", exactNoOr, exactSingleCol, checked, conservativeCases, conservativeWidths)
+	})
+
+	t.Run("order_n5_to_7", func(t *testing.T) {
+		rng := rand.New(rand.NewPCG(5, 7))
+		checked := 0
+		conservativeCases := 0
+		conservativeWidths := 0
+		for checked < 50000 {
+			n := 5 + rng.IntN(3)
+			def := catalog.NewTable(991)
+			pkIDs := make([]catalog.ColumnID, n)
+			for i := range n {
+				id, err := def.AddColumn(fmt.Sprintf("c%d", i), types.Of(types.Int64))
+				if err != nil {
+					t.Fatal(err)
+				}
+				pkIDs[i] = id
+			}
+			if err := def.SetPrimaryKey("_pkey", pkIDs); err != nil {
+				t.Fatal(err)
+			}
+			uqByMask := map[uint8]catalog.ConstraintID{}
+			getUnique := func(cols []int) catalog.ConstraintID {
+				var mask uint8
+				for _, c := range cols {
+					mask |= 1 << c
+				}
+				if id, ok := uqByMask[mask]; ok {
+					return id
+				}
+				colIDs := make([]catalog.ColumnID, len(cols))
+				for i, c := range cols {
+					colIDs[i] = pkIDs[c]
+				}
+				id, err := def.AddUnique(fmt.Sprintf("u_%d", mask), colIDs)
+				if err != nil {
+					t.Fatal(err)
+				}
+				uqByMask[mask] = id
+				return id
+			}
+			eq := func(p int) BitmapPredicate { return &EqPred{Pos: catalog.ColPos(p)} }
+			ineq := func(p int) BitmapPredicate { return &RangePred{Pos: catalog.ColPos(p)} }
+			semi := func(id bind.SemiJoinID, leaf BitmapPredicate) BitmapPredicate {
+				return &SemiJoinPred{Semi: bind.SemiJoinRef{ID: id}, Leaf: leaf}
+			}
+			var randOr func(depth int) BitmapPredicate
+			randOr = func(depth int) BitmapPredicate {
+				arms := make([]BitmapPredicate, 2)
+				for i := range arms {
+					switch rng.IntN(5) {
+					case 0:
+						arms[i] = eq(rng.IntN(n))
+					case 1:
+						arms[i] = &AndPred{Children: []BitmapPredicate{eq(rng.IntN(n)), eq(rng.IntN(n))}}
+					case 2:
+						if depth > 0 {
+							arms[i] = &AndPred{Children: []BitmapPredicate{eq(rng.IntN(n)), randOr(depth - 1)}}
+						} else {
+							arms[i] = &AndPred{Children: []BitmapPredicate{eq(rng.IntN(n)), ineq(rng.IntN(n))}}
+						}
+					case 3:
+						arms[i] = &EqPred{Pos: catalog.ColPos(99)}
+					default:
+						arms[i] = ineq(rng.IntN(n))
+					}
+				}
+				return &OrPred{Children: arms}
+			}
+
+			numTerms := 3 + rng.IntN(6)
+			ch := make([]BitmapPredicate, 0, numTerms)
+			var ids []bind.SemiJoinID
+			nextID := bind.SemiJoinID(0)
+			allocSemi := func() bind.SemiJoinID {
+				if len(ids) > 0 && rng.IntN(8) == 0 {
+					return ids[rng.IntN(len(ids))]
+				}
+				id := nextID
+				nextID++
+				ids = append(ids, id)
+				return id
+			}
+			for range numTerms {
+				p := rng.IntN(n)
+				switch rng.IntN(8) {
+				case 0:
+					ch = append(ch, eq(p))
+				case 1:
+					ch = append(ch, ineq(p))
+				case 2, 3:
+					ch = append(ch, randOr(2))
+				default:
+					id := allocSemi()
+					switch rng.IntN(5) {
+					case 0, 1:
+						w := 2 + rng.IntN(2)
+						perm := rng.Perm(n)[:w]
+						slices.Sort(perm)
+						uq := getUnique(perm)
+						cols := make([]Column, w)
+						order := make([]int, w)
+						for i := range w {
+							order[i] = i
+						}
+						cols[0].Tuple = &TupleEq{Order: order}
+						ch = append(ch, semi(id, &UniquePred{Key: catalog.UniqueKey(uq), KeyRange: Range{Columns: cols}}))
+					case 2:
+						w := 2 + rng.IntN(min(3, n-1))
+						cols := make([]Column, w)
+						cols[0].Tuple = &TupleEq{Order: make([]int, w)}
+						ch = append(ch, semi(id, &PKPred{KeyRange: Range{Columns: cols}}))
+					case 3:
+						ch = append(ch, semi(id, &AndPred{Children: []BitmapPredicate{ineq(p), eq(rng.IntN(n))}}))
+					default:
+						if rng.IntN(3) == 0 {
+							ch = append(ch, semi(id, ineq(p)))
+						} else {
+							ch = append(ch, semi(id, eq(p)))
+						}
+					}
+				}
+			}
+			if len(ids) > 6 || len(ids) == 0 {
+				continue
+			}
+			hasCons, nCons := checkOrderDef(t, def, fmt.Sprintf("wide_n%d_%d", n, checked), &AndPred{Children: ch}, ids, false)
+			if hasCons {
+				conservativeCases++
+				conservativeWidths += nCons
+			}
+			checked++
+		}
+		t.Logf("order n=5..7 brute-force: checked=%d conservativeCases=%d conservativeWidths=%d", checked, conservativeCases, conservativeWidths)
 	})
 }
 

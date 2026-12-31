@@ -445,12 +445,21 @@ func TestRangeDualitySmallPageScan(t *testing.T) {
 	t.Cleanup(func() { testport.SetSmallPageScan(false) })
 
 	h := newRDHarness(t, rdModeShared, 0)
-	var cutMultiRowClean int
+	var cutMultiRowClean, revCutMultiRowClean int
 	for _, sc := range rdBuildSuite(h.cluster, 0) {
+		isReverse := sc.pageMode == rdPageReversePrev
 		switch sc.pageMode {
-		case rdPageForwardFirst, rdPageByteCutoff:
-		case rdPageNone, rdPageForwardFollow, rdPageReversePrev, rdPageNonKeyOrderHeap:
+		case rdPageForwardFirst, rdPageByteCutoff, rdPageReversePrev:
+		case rdPageNone, rdPageForwardFollow, rdPageNonKeyOrderHeap:
 			continue
+		}
+		var inputTok string
+		if isReverse {
+			var err error
+			inputTok, err = h.preparePageToken(t, &sc)
+			if err != nil {
+				t.Fatalf("%s: preparePageToken: %v", sc.name, err)
+			}
 		}
 		// Keep pageSize strictly larger than matching row counts so limitBytes cuts mid-table.
 		sc.pageSize = 20
@@ -460,7 +469,7 @@ func TestRangeDualitySmallPageScan(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: explain: %v", sc.name, err)
 		}
-		txA, resA, err := h.main.runDirectTx(t, sc.tenant, sc.allSteps(), "", access.DefaultPageScanLimit(), false)
+		txA, resA, err := h.main.runDirectTx(t, sc.tenant, sc.allSteps(), inputTok, access.DefaultPageScanLimit(), false)
 		if err != nil {
 			t.Fatalf("%s: direct exec: %v", sc.name, err)
 		}
@@ -499,7 +508,7 @@ func TestRangeDualitySmallPageScan(t *testing.T) {
 						return Rollback, err
 					}
 				}
-				res, err := tx.Execute(Step{SQL: sc.target.sql, Params: rdToParamMap(t, sc.target), PageSize: sc.pageSize})
+				res, err := tx.Execute(Step{SQL: sc.target.sql, Params: rdToParamMap(t, sc.target), PageSize: sc.pageSize, PageToken: inputTok})
 				if err != nil {
 					return Rollback, err
 				}
@@ -520,12 +529,16 @@ func TestRangeDualitySmallPageScan(t *testing.T) {
 				t.Errorf("%s [%s]: conflict=%v, want %v", sc.name, probe.role, gotConflict, wantConflict)
 			}
 			if commitErr == nil {
-				if err := h.verifyCutSoundness(t, &sc, "", access.DefaultPageScanLimit(), probe.mutation, gotRes, false); err != nil {
+				if err := h.verifyCutSoundness(t, &sc, inputTok, access.DefaultPageScanLimit(), probe.mutation, gotRes, isReverse); err != nil {
 					t.Errorf("%s [%s]: %v", sc.name, probe.role, err)
 				} else {
-					full := h.drainAllRowsDirect(t, h.serial, sc.tenant, sc.allSteps(), "", false)
+					full := h.drainAllRowsDirect(t, h.serial, sc.tenant, sc.allSteps(), inputTok, isReverse)
 					if len(gotRes.Rows) >= 2 && len(gotRes.Rows) < len(full) && (gotRes.NextPageToken != "" || gotRes.PrevPageToken != "") {
-						cutMultiRowClean++
+						if isReverse {
+							revCutMultiRowClean++
+						} else {
+							cutMultiRowClean++
+						}
 					}
 				}
 				h.serial.resetTenant(t, probe.mutation.tenant)
@@ -542,6 +555,9 @@ func TestRangeDualitySmallPageScan(t *testing.T) {
 	}
 	if cutMultiRowClean == 0 {
 		t.Errorf("SetSmallPageScan cut scenes performed 0 clean multi-row mid-table cut comparisons")
+	}
+	if revCutMultiRowClean == 0 {
+		t.Errorf("SetSmallPageScan cut scenes performed 0 clean reverse multi-row mid-table cut comparisons")
 	}
 }
 
@@ -790,6 +806,7 @@ func (h *rdHarness) checkBatchConflictStepIndex(t *testing.T, sc *rdScenario, ex
 	directSteps := []*rdStmtSpec{
 		{kind: rdStmtSelect, table: "nb", sql: disjointSQL},
 		sc.target,
+		sc.target,
 		writeSpec,
 	}
 	if mut.table == "nb" {
@@ -810,13 +827,29 @@ func (h *rdHarness) checkBatchConflictStepIndex(t *testing.T, sc *rdScenario, ex
 		return fmt.Sprintf("collectWrites: %v", err)
 	}
 	wantMin := rdEarliestStep(txProbe, reqP.Reads, writes)
+	hasStep2 := false
+	for ri, rr := range reqP.Reads {
+		if txProbe.Conflicted(ri).Step != 2 {
+			continue
+		}
+		for _, wr := range writes {
+			if rdReadOverlaps(rr, wr) {
+				hasStep2 = true
+				break
+			}
+		}
+	}
 	_ = txProbe.Close()
 	if wantMin != 1 {
 		return fmt.Sprintf("expected multi-step earliest overlapping stepIndex=1, got %d", wantMin)
 	}
+	if !hasStep2 {
+		return "expected multi-step second overlapping read at stepIndex=2"
+	}
 
 	steps := []Step{
 		{SQL: disjointSQL},
+		{SQL: sc.target.sql, Params: rdToParamMap(t, sc.target)},
 		{SQL: sc.target.sql, Params: rdToParamMap(t, sc.target)},
 		{SQL: "INSERT INTO log (id) VALUES ($p1)", Params: ParamMap{"p1": {State: bind.ParamValue, Value: types.Int64Value(h.logSeq)}}},
 	}

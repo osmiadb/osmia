@@ -706,10 +706,12 @@ func rdBuildSuite(c *rdCluster, seed uint64) []rdScenario {
 	suite = append(suite, makeSel("proj_ref_terminal_id", &rdStmtSpec{kind: rdStmtSelect, table: "c_ref", alias: "c", proj: rdProjRefTerminalPK, projCols: []int{cRefTbl.colPos("k0")}, paths: []rdPathChain{{startCol: cRefTbl.colPos("parent"), hops: []string{"parent"}, finalCol: "id"}}, where: cParentEq20}))
 	suite = append(suite, makeSel("proj_ref_2hop_terminal_id", &rdStmtSpec{kind: rdStmtSelect, table: "c_ref", alias: "c", proj: rdProjRefTerminalPK, projCols: []int{cRefTbl.colPos("k0")}, paths: []rdPathChain{{startCol: cRefTbl.colPos("parent"), hops: []string{"parent", "mgr"}, finalCol: "id"}}, where: cParentEq20}))
 
-	// Reverse-bitmap narrow AND scene (hits RecordReadReverseBitmap without scanning table_row or projecting y)
-	// and complementary forward-range scene (hits recordComplementaryNonNullSpans).
-	revXVal := pRows[6][xCol]
-	revYVal := pRows[6][yCol]
+	// Reverse-bitmap narrow AND scene (hits RecordReadReverseBitmap without scanning table_row or projecting y);
+	// pick pRows[1] (y=NULL) and the domain max for y so both x-matching rows are excluded and moving
+	// pRows[1].y into range flips count(*) from 0 to 1.
+	yDom := rdSeedDomains.Get(pTbl.columns[yCol].kind)
+	revXVal := pRows[1][xCol]
+	revYVal := yDom[len(yDom)-1]
 	revEqX := &rdExpr{kind: rdExprEq, col: xCol, op: rdFixedOp(revXVal.sql(), revXVal), sql: "x = " + revXVal.sql()}
 	revGeY := &rdExpr{kind: rdExprRange, col: yCol, bounds: []rdRangeBound{{op: rdFixedOp(revYVal.sql(), revYVal), lower: true, inclusive: true}}, sql: "y >= " + revYVal.sql()}
 	suite = append(suite, makeSel("reverse_bitmap_narrow_and", &rdStmtSpec{

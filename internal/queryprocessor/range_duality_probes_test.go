@@ -378,20 +378,40 @@ func rdSynthesizeProbes(
 
 	// 10. Dedicated reverse-bitmap and complementary-range probes so read-recording omissions flip results.
 	if sc.name == "reverse_bitmap_narrow_and" {
+		if stmt.where == nil || len(stmt.where.children) < 2 || len(stmt.where.children[1].bounds) == 0 {
+			return nil, fmt.Errorf("reverse_bitmap_narrow_and: unexpected WHERE structure %+v", stmt.where)
+		}
+		xPred := stmt.where.children[0]
+		targetY := stmt.where.children[1].bounds[0].op.fixedVal
 		yCol := t.colPos("y")
+		xRows, err := rdFilterMatchingRows(t, xPred, rows)
+		if err != nil {
+			return nil, err
+		}
 		hitRows, err := rdFilterMatchingRows(t, stmt.where, rows)
 		if err != nil {
 			return nil, err
 		}
-		for _, row := range hitRows {
-			next := slices.Clone(row)
-			next[yCol] = rdNullVal(t.columns[yCol].kind)
+		added := false
+		for _, row := range xRows {
 			oldPK := t.extractPK(row)
-			addProbe(rdRoleRangeIn, "set y=NULL on reverse-bitmap matched row", rdMutation{
+			alreadyHit := slices.ContainsFunc(hitRows, func(hr []rdValue) bool {
+				return slices.EqualFunc(t.extractPK(hr), oldPK, rdValue.equal)
+			})
+			if alreadyHit {
+				continue
+			}
+			next := slices.Clone(row)
+			next[yCol] = targetY
+			addProbe(rdRoleRangeIn, "move excluded x-matching row y into range", rdMutation{
 				kind: rdMutUpdateIndexedCol, tenant: ten, table: t.name,
 				sqls: []string{t.buildUpdateSQL(oldPK, []int{yCol}, next)}, oldPK: oldPK,
 			})
+			added = true
 			break
+		}
+		if !added {
+			return nil, fmt.Errorf("reverse_bitmap_narrow_and: no excluded x-matching row found for %s", stmt.sql)
 		}
 	}
 	if sc.name == "bitmap_not_eq_complementary" {
@@ -723,26 +743,39 @@ func (rdReadSpanChecks) IndexEntry() rdReadSpanCheckFn {
 			}
 		}
 		wantIdx := gotIdx
-		if name.KeyType == "INDEX" {
+		hasRowID := false
+		if decoded && len(rest) > 1 {
+			_, hasRowID = tablekey.DecodeBitmapReverseSuffix(rest[1:])
+		}
+		// RowSource attributes 0x01 point reads of covered/link/residual columns
+		// to the scan's primary ReadSource; forward (0x00) spans, non-point 0x01
+		// ranges, and ReverseRows bitmap sets must match name.KeyName's exact index ID
+		// (and are forbidden under PRIMARY_KEY).
+		isReversePoint := decoded && isRev && rr.ReverseRows == nil && rdIsPointRange(rr) && hasRowID
+		validIdx := decoded && slices.ContainsFunc(tbl.Indexes, func(ix catalog.Index) bool { return ix.ID == gotIdx })
+		switch name.KeyType {
+		case "INDEX":
 			idxID, ok := rdTableIndexID(tbl, name.KeyName)
 			if !ok {
 				return keyspace.Span{}, isRev, fmt.Sprintf("index %q not found on table %s", name.KeyName, name.Object)
 			}
-			// RowSource attributes 0x01 point reads of covered/link/residual columns
-			// to the scan's primary ReadSource; forward (0x00) spans and ReverseRows
-			// bitmap sets must match name.KeyName's exact index ID.
-			isReversePoint := decoded && isRev && rr.ReverseRows == nil
 			if isReversePoint {
-				if !slices.ContainsFunc(tbl.Indexes, func(ix catalog.Index) bool { return ix.ID == gotIdx }) {
+				if !validIdx {
 					return keyspace.Span{}, isRev, fmt.Sprintf("reverse point index_entry %x has invalid indexID %d for %+v", rr.Lower, gotIdx, name)
 				}
 			} else if decoded && gotIdx != idxID {
-				return keyspace.Span{}, isRev, fmt.Sprintf("index_entry (rev=%t,dir=0x%02x,rr=%t) indexID=%d want %d (%s) for %+v", isRev, rest[0], rr.ReverseRows != nil, gotIdx, idxID, name.KeyName, name)
+				return keyspace.Span{}, isRev, fmt.Sprintf("index_entry (rev=%t,dir=0x%02x,rr=%t,point=%t) indexID=%d want %d (%s) for %+v", isRev, rest[0], rr.ReverseRows != nil, rdIsPointRange(rr), gotIdx, idxID, name.KeyName, name)
 			} else {
 				wantIdx = idxID
 			}
-		} else if !decoded || !slices.ContainsFunc(tbl.Indexes, func(ix catalog.Index) bool { return ix.ID == gotIdx }) {
-			return keyspace.Span{}, isRev, fmt.Sprintf("index_entry %x has invalid indexID for %+v", rr.Lower, name)
+		case "PRIMARY_KEY":
+			if !isReversePoint || !validIdx {
+				return keyspace.Span{}, isRev, fmt.Sprintf("PRIMARY_KEY index_entry %x (rev=%t,rr=%t,point=%t) must be a 0x01 point read of a valid index for %+v", rr.Lower, isRev, rr.ReverseRows != nil, rdIsPointRange(rr), name)
+			}
+		default:
+			if !validIdx {
+				return keyspace.Span{}, isRev, fmt.Sprintf("index_entry %x has invalid indexID for %+v", rr.Lower, name)
+			}
 		}
 		var expSpan keyspace.Span
 		switch {

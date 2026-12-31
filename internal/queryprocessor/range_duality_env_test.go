@@ -292,8 +292,7 @@ func rdReadOverlaps(rr, wr commitrequest.Range) bool {
 	if rr.ReverseRows == nil {
 		return true
 	}
-	point := len(wr.Upper) == len(wr.Lower)+1 && wr.Upper[len(wr.Lower)] == 0 && bytes.HasPrefix(wr.Upper, wr.Lower)
-	if !point {
+	if !rdIsPointRange(wr) {
 		return true
 	}
 	if !bytes.HasPrefix(wr.Lower, rr.ReversePrefix) {
@@ -301,6 +300,10 @@ func rdReadOverlaps(rr, wr commitrequest.Range) bool {
 	}
 	rowID, ok := tablekey.DecodeBitmapReverseSuffix(wr.Lower[len(rr.ReversePrefix):])
 	return ok && rr.ReverseRows.Contains(uint64(rowID))
+}
+
+func rdIsPointRange(rr commitrequest.Range) bool {
+	return len(rr.Upper) == len(rr.Lower)+1 && rr.Upper[len(rr.Lower)] == 0x00 && bytes.Equal(rr.Upper[:len(rr.Lower)], rr.Lower)
 }
 
 func rdReadNameToMeta(n catalog.ReadName, step int) map[string]string {
@@ -839,7 +842,7 @@ func (h *rdHarness) verifySingleTxParity(t *testing.T, sc *rdScenario, gotRows [
 	}
 	gotH := rdRowsToHistory(gotRows)
 	ordered := len(stmt.orderBy) > 0 || stmt.proj == rdProjCount
-	if ordered && stmt.pageMode == rdPageNone {
+	if ordered && (stmt.pageMode == rdPageNone || len(stmt.orderBy) == 0) {
 		if len(gotH) != len(mRes.Rows) {
 			return fmt.Errorf("sqlmodel row count mismatch for %q: got=%d want=%d", stmt.sql, len(gotH), len(mRes.Rows))
 		}
@@ -854,6 +857,9 @@ func (h *rdHarness) verifySingleTxParity(t *testing.T, sc *rdScenario, gotRows [
 			}
 		}
 		return nil
+	}
+	if len(stmt.orderBy) > 0 {
+		return h.verifyPaginatedOrder(st, ten, stmt, gotH, mRes.Rows)
 	}
 	gs := sqlmodel.ResultSet(gotH)
 	ws := sqlmodel.ResultSet(mRes.Rows)
@@ -874,6 +880,100 @@ func (h *rdHarness) verifySingleTxParity(t *testing.T, sc *rdScenario, gotRows [
 	}
 	if !slices.Equal(gs, ws) {
 		return fmt.Errorf("sqlmodel multiset mismatch for %q: got=%v want=%v", stmt.sql, gs, ws)
+	}
+	return nil
+}
+
+// verifyPaginatedOrder checks that drained rows of a paginated ORDER BY query
+// follow sqlmodel's ORDER BY sort keys (including ASC/DESC and NULLS
+// FIRST/LAST), comparing rows within equal sort-key tie groups as a multiset.
+func (h *rdHarness) verifyPaginatedOrder(st *sqlmodel.State, ten string, stmt *rdStmtSpec, gotH, wantRows [][]history.Value) error {
+	if len(gotH) != len(wantRows) {
+		return fmt.Errorf("sqlmodel row count mismatch for %q: got=%d want=%d", stmt.sql, len(gotH), len(wantRows))
+	}
+	parsed, params, err := rdPrepareModelSQL(stmt.sql, stmt)
+	if err != nil {
+		return fmt.Errorf("sqlmodel parse %q (order): %w", stmt.sql, err)
+	}
+	q, ok := parsed.Statement.(*syntax.Query)
+	if !ok {
+		return fmt.Errorf("sqlmodel paginated statement %q is %T, want *syntax.Query", stmt.sql, parsed.Statement)
+	}
+	if q.OrderSwitch != nil {
+		sw := q.OrderSwitch
+		label := ""
+		pIdx := slices.Index(parsed.ParamNames, sw.Param.Name)
+		if pIdx >= 0 && !params[pIdx].IsOmitted() && params[pIdx].String != nil {
+			label = *params[pIdx].String
+		} else if sw.Default != nil {
+			label = sw.Default.Text.Raw()
+		} else {
+			return fmt.Errorf("ORDER BY SWITCH parameter $%s missing with no DEFAULT in %q", sw.Param.Name, stmt.sql)
+		}
+		idx := slices.IndexFunc(sw.Branches, func(br *syntax.OrderWhen) bool {
+			return br.Label.Text.Raw() == label
+		})
+		if idx < 0 {
+			return fmt.Errorf("ORDER BY SWITCH label %q not found in %q", label, stmt.sql)
+		}
+		q.OrderBy = sw.Branches[idx].OrderBy
+		q.OrderSwitch = nil
+	}
+	bPage, err := sqlmodel.BindNamed(h.modelCat, parsed, params)
+	if err != nil {
+		return fmt.Errorf("sqlmodel bind %q (order): %w", stmt.sql, err)
+	}
+	txPage := sqlmodel.NewTx(st, ten, sqlmodel.DefaultTenantLayout(), sqlmodel.TxOptions{})
+	paged, err := txPage.Page(bPage)
+	if err != nil {
+		return fmt.Errorf("sqlmodel page %q (order): %w", stmt.sql, err)
+	}
+	if len(gotH) != len(paged.Rows) {
+		return fmt.Errorf("sqlmodel paged row count mismatch for %q: got=%d want=%d", stmt.sql, len(gotH), len(paged.Rows))
+	}
+	k := len(q.OrderBy)
+	equalKeys := func(a, b []sqlmodel.Value) (bool, error) {
+		for j := range k {
+			o := q.OrderBy[j]
+			nf := o.Desc
+			switch o.Nulls {
+			case syntax.NullsFirst:
+				nf = true
+			case syntax.NullsLast:
+				nf = false
+			}
+			c, err := sqlmodel.SortOrder(a[j], b[j], o.Desc, nf)
+			if err != nil {
+				return false, err
+			}
+			if c != 0 {
+				return false, nil
+			}
+		}
+		return true, nil
+	}
+	for start := 0; start < len(paged.Rows); {
+		end := start + 1
+		for end < len(paged.Rows) {
+			eq, err := equalKeys(paged.Rows[start].Key, paged.Rows[end].Key)
+			if err != nil {
+				return fmt.Errorf("sqlmodel SortOrder %q: %w", stmt.sql, err)
+			}
+			if !eq {
+				break
+			}
+			end++
+		}
+		wantGroup := make([][]history.Value, end-start)
+		for i := range wantGroup {
+			wantGroup[i] = paged.Rows[start+i].Values
+		}
+		gs := sqlmodel.ResultSet(gotH[start:end])
+		ws := sqlmodel.ResultSet(wantGroup)
+		if !slices.Equal(gs, ws) {
+			return fmt.Errorf("sqlmodel paginated order mismatch for %q group [%d:%d] (key=%v): got=%v want=%v", stmt.sql, start, end, paged.Rows[start].Key[:k], gs, ws)
+		}
+		start = end
 	}
 	return nil
 }

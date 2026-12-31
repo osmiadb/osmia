@@ -1,12 +1,16 @@
 package access
 
 import (
+	"errors"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
@@ -19,31 +23,58 @@ import (
 )
 
 func TestNullOrderModeAndOptionValidation(t *testing.T) {
-	narrowCases := []struct {
-		cur, next NullOrderMode
-		want      NullOrderMode
-		wantOK    bool
-	}{
-		{NullOrderAll, NullOrderAll, NullOrderAll, true},
-		{NullOrderAll, NullOrderOnly, NullOrderOnly, true},
-		{NullOrderAll, NullOrderExclude, NullOrderExclude, true},
-		{NullOrderOnly, NullOrderAll, NullOrderOnly, true},
-		{NullOrderOnly, NullOrderOnly, NullOrderOnly, true},
-		{NullOrderOnly, NullOrderExclude, NullOrderOnly, false},
-		{NullOrderExclude, NullOrderAll, NullOrderExclude, true},
-		{NullOrderExclude, NullOrderExclude, NullOrderExclude, true},
-		{NullOrderExclude, NullOrderOnly, NullOrderExclude, false},
-		{0, NullOrderAll, 0, true},
-		{NullOrderAll, 0, 0, true},
-		{NullOrderOnly, 0, 0, true},
-		{NullOrderExclude, 0, 0, true},
-		{NullOrderAll, 99, 99, true},
-		{99, NullOrderAll, 99, true},
+	i64 := types.Of(types.Int64)
+	ni64, err := types.NullableOf(i64)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, tc := range narrowCases {
-		got, ok := tc.cur.Narrow(tc.next)
-		if ok != tc.wantOK || got != tc.want {
-			t.Errorf("(%d).Narrow(%d) = (%d, %v), want (%d, %v)", tc.cur, tc.next, got, ok, tc.want, tc.wantOK)
+	def := catalog.NewTable(640)
+	if _, err := def.AddColumn("id", i64); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := def.AddColumn("grp", ni64); err != nil {
+		t.Fatal(err)
+	}
+	if err := def.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	grpIdx, err := def.AddIndex(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl := codec.Prepare(catalog.TableRef{Def: def, Name: "public.t_opt"})
+	grpKey := catalog.IndexKey(grpIdx)
+	acct := statement(t)
+
+	// Disjoint predicates on the same index collapse to Some(empty).
+	for _, tc := range []struct {
+		name  string
+		where BitmapPredicate
+	}{
+		{"null_and_not_null", AndPred{Children: []BitmapPredicate{IsNullPred{IndexID: grpIdx}, NotPred{Child: IsNullPred{IndexID: grpIdx}}}}},
+		{"null_and_eq", AndPred{Children: []BitmapPredicate{IsNullPred{IndexID: grpIdx}, EqPred{IndexID: grpIdx, Value: types.Int64Value(10)}}}},
+		{"empty_range", RangePred{IndexID: grpIdx, Lower: []scanplan.Bound[types.Value]{{Value: types.Int64Value(20), Inclusive: true}}, Upper: []scanplan.Bound[types.Value]{{Value: types.Int64Value(10), Inclusive: true}}}},
+		{"empty_in", InPred{IndexID: grpIdx, Values: nil}},
+	} {
+		if tc.name == "null_and_not_null" {
+			// NOT does not narrow; check TakeKeys leaves it unnarrowed except for IS NULL.
+			ks, rest, err := TakeKeys(tbl, acct, grpKey, tc.where)
+			if err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			got, ok := ks.Get()
+			if !ok || got.IsEmpty() || rest == nil {
+				t.Fatalf("%s: got (ks=%v, rest=%T), want non-empty IS NULL KeySet and residual NOT", tc.name, ks, rest)
+			}
+			continue
+		}
+		ks, rest, err := TakeKeys(tbl, acct, grpKey, tc.where)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		got, ok := ks.Get()
+		if !ok || !got.IsEmpty() {
+			t.Fatalf("%s: got (ks=%v, rest=%T), want Some(empty)", tc.name, ks, rest)
 		}
 	}
 
@@ -70,9 +101,7 @@ func TestNullOrderModeAndOptionValidation(t *testing.T) {
 		PKDesc:       false,
 		Reverse:      false,
 		Boundary:     nil,
-		OrderLower:   nil,
-		OrderUpper:   nil,
-		NullOrder:    NullOrderAll,
+		Keys:         opt.None[scanplan.KeySet](),
 		Where:        nil,
 		LazyLinks:    nil,
 		OrderSource:  nil,
@@ -89,8 +118,6 @@ func TestNullOrderModeAndOptionValidation(t *testing.T) {
 		name string
 		edit func(*OrderPageOptions)
 	}{
-		{"zero_null_order", func(o *OrderPageOptions) { o.NullOrder = 0 }},
-		{"invalid_null_order", func(o *OrderPageOptions) { o.NullOrder = 99 }},
 		{"zero_want", func(o *OrderPageOptions) { o.Want = opt.Some(uint64(0)) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -100,6 +127,23 @@ func TestNullOrderModeAndOptionValidation(t *testing.T) {
 				t.Fatalf("%s: expected validation error, got nil", tc.name)
 			}
 		})
+	}
+
+	// Wrong-space KeySet returns dberr.Internal from buildOrderPagePhases.
+	pkSpace, err := tablekey.TableRowSpan(def.ID, keyspace.NoTenant().Scope())
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec, err := codec.BitmapIndexByID(def, grpIdx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = buildOrderPagePhases(def.ID, spec, keyspace.NoTenant(), false, false, orderPhaseOptions{
+		keys: opt.Some(scanplan.EmptyKeySet(pkSpace)),
+	})
+	var dbe *dberr.Error
+	if !errors.As(err, &dbe) || dbe.Reason() != reasons.Internal {
+		t.Fatalf("wrong-space KeySet err = %v, want InternalError", err)
 	}
 }
 
@@ -187,7 +231,44 @@ func TestOrderPageOptionsNullOrderAndResidualWantGuard(t *testing.T) {
 		Cols:     []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 1, Nullable: true, Access: scanplan.LinkColIndex[catalog.ReadSource]{IndexID: tidIdx}}},
 	}
 
-	run := func(name string, where BitmapPredicate, nullOrder NullOrderMode, want opt.Val[uint64], residual bool, fn func(id int64) PageAction) ([]int64, error) {
+	buildKeys := func(tbl codec.Table, idx catalog.IndexID, mode string) opt.Val[scanplan.KeySet] {
+		t.Helper()
+		space, err := tablekey.BitmapForwardSpan(tbl.Def.ID, idx, keyspace.NoTenant())
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch mode {
+		case "all":
+			return opt.None[scanplan.KeySet]()
+		case "empty":
+			return opt.Some(scanplan.EmptyKeySet(space))
+		case "null_only":
+			nullSpan, err := tablekey.BitmapForwardValueSpan(tbl.Def.ID, idx, keyspace.NoTenant(), tablekey.BitmapNull())
+			if err != nil {
+				t.Fatal(err)
+			}
+			ks, err := scanplan.KeySetOf(space, nullSpan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return opt.Some(ks)
+		case "non_null":
+			nonNullSpan, err := tablekey.BitmapForwardRangeSpan(tbl.Def.ID, idx, keyspace.NoTenant(), nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ks, err := scanplan.KeySetOf(space, nonNullSpan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return opt.Some(ks)
+		default:
+			t.Fatalf("unknown mode %q", mode)
+			return opt.None[scanplan.KeySet]()
+		}
+	}
+
+	run := func(name string, where BitmapPredicate, keys opt.Val[scanplan.KeySet], want opt.Val[uint64], residual bool, fn func(id int64) PageAction) ([]int64, error) {
 		var ids []int64
 		switch name {
 		case "bitmap_forward", "bitmap_topk":
@@ -198,9 +279,7 @@ func TestOrderPageOptionsNullOrderAndResidualWantGuard(t *testing.T) {
 				PKDesc:         false,
 				Reverse:        false,
 				Boundary:       nil,
-				OrderLower:     nil,
-				OrderUpper:     nil,
-				NullOrder:      nullOrder,
+				Keys:           keys,
 				Where:          where,
 				LazyLinks:      nil,
 				OrderSource:    nil,
@@ -227,9 +306,7 @@ func TestOrderPageOptionsNullOrderAndResidualWantGuard(t *testing.T) {
 				PKDesc:       false,
 				Reverse:      false,
 				Boundary:     nil,
-				OrderLower:   nil,
-				OrderUpper:   nil,
-				NullOrder:    nullOrder,
+				Keys:         keys,
 				Where:        where,
 				LazyLinks:    nil,
 				OrderSource:  nil,
@@ -250,35 +327,35 @@ func TestOrderPageOptionsNullOrderAndResidualWantGuard(t *testing.T) {
 	modes := []struct {
 		name  string
 		where BitmapPredicate
+		tbl   codec.Table
+		idx   catalog.IndexID
 	}{
-		{"bitmap_forward", nil},
-		{"bitmap_topk", EqPred{IndexID: flagIdx, Value: types.Int64Value(1)}},
-		{"cross_link", nil},
+		{"bitmap_forward", nil, origins, oGrpIdx},
+		{"bitmap_topk", EqPred{IndexID: flagIdx, Value: types.Int64Value(1)}, origins, oGrpIdx},
+		{"cross_link", nil, targets, tGrpIdx},
 	}
 	for _, m := range modes {
 		t.Run(m.name, func(t *testing.T) {
-			if _, err := run(m.name, m.where, 0, opt.None[uint64](), false, func(int64) PageAction { return PageContinue }); err == nil {
-				t.Fatalf("expected error for zero NullOrderMode")
-			}
 			for _, nc := range []struct {
-				mode NullOrderMode
+				mode string
 				want []int64
 			}{
-				{NullOrderAll, []int64{1, 2, 3, 4, 5}},
-				{NullOrderOnly, []int64{4, 5}},
-				{NullOrderExclude, []int64{1, 2, 3}},
+				{"all", []int64{1, 2, 3, 4, 5}},
+				{"null_only", []int64{4, 5}},
+				{"non_null", []int64{1, 2, 3}},
+				{"empty", nil},
 			} {
-				got, err := run(m.name, m.where, nc.mode, opt.None[uint64](), false, func(int64) PageAction { return PageContinue })
+				got, err := run(m.name, m.where, buildKeys(m.tbl, m.idx, nc.mode), opt.None[uint64](), false, func(int64) PageAction { return PageContinue })
 				if err != nil {
-					t.Fatalf("nullOrder=%d: %v", nc.mode, err)
+					t.Fatalf("keys=%s: %v", nc.mode, err)
 				}
 				if !slices.Equal(got, nc.want) {
-					t.Fatalf("nullOrder=%d: got %v, want %v", nc.mode, got, nc.want)
+					t.Fatalf("keys=%s: got %v, want %v", nc.mode, got, nc.want)
 				}
 			}
 
 			// Residual == true disables Want bounding so callback can discard rows 1 and 2.
-			gotAll, err := run(m.name, m.where, NullOrderAll, opt.Some(uint64(2)), true, func(int64) PageAction { return PageContinue })
+			gotAll, err := run(m.name, m.where, opt.None[scanplan.KeySet](), opt.Some(uint64(2)), true, func(int64) PageAction { return PageContinue })
 			if err != nil {
 				t.Fatalf("Residual=true Want=2: %v", err)
 			}
@@ -287,7 +364,7 @@ func TestOrderPageOptionsNullOrderAndResidualWantGuard(t *testing.T) {
 			}
 
 			var kept []int64
-			_, err = run(m.name, m.where, NullOrderAll, opt.Some(uint64(2)), true, func(id int64) PageAction {
+			_, err = run(m.name, m.where, opt.None[scanplan.KeySet](), opt.Some(uint64(2)), true, func(id int64) PageAction {
 				if id > 2 {
 					kept = append(kept, id)
 				}
@@ -395,9 +472,7 @@ func TestCrossLinkTieHeapBoundsPeakMemory(t *testing.T) {
 					PKDesc:       tc.pkDesc,
 					Reverse:      false,
 					Boundary:     nil,
-					OrderLower:   nil,
-					OrderUpper:   nil,
-					NullOrder:    NullOrderAll,
+					Keys:         opt.None[scanplan.KeySet](),
 					Where:        nil,
 					LazyLinks:    nil,
 					OrderSource:  nil,
@@ -700,9 +775,7 @@ func TestCrossLinkTieHeapBoundsPeakMemory(t *testing.T) {
 					PKDesc:       tc.pkDesc,
 					Reverse:      false,
 					Boundary:     nil,
-					OrderLower:   nil,
-					OrderUpper:   nil,
-					NullOrder:    NullOrderAll,
+					Keys:         opt.None[scanplan.KeySet](),
 					Where:        nil,
 					LazyLinks:    nil,
 					OrderSource:  nil,

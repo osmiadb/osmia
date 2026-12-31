@@ -435,13 +435,31 @@ func (sel *selector) passes(e *topEntry) bool {
 // inPhases reports whether the encoded value encVal of <col> is in a phase
 // of the walk: in the bounds of WHERE on <col>, and not before the boundary.
 func (s *orderScan) inPhases(encVal []byte) bool {
-	key := append(slices.Clip(s.fwdPrefix), encVal...)
-	for _, p := range s.phases {
-		if bytes.Compare(key, p.span.Start) >= 0 && (p.span.End == nil || bytes.Compare(key, p.span.End) < 0) {
-			return true
+	if len(encVal) == 1 && encVal[0] == 0x01 {
+		return s.phaseNull
+	}
+	if len(s.phaseSpans) == 0 {
+		return false
+	}
+	s.phaseKey = append(s.phaseKey[:0], s.fwdPrefix...)
+	s.phaseKey = append(s.phaseKey, encVal...)
+	key := s.phaseKey
+	lo, hi := 0, len(s.phaseSpans)
+	for lo < hi {
+		s.phaseCmps++
+		mid := int(uint(lo+hi) >> 1)
+		sp := s.phaseSpans[mid]
+		if sp.End != nil && bytes.Compare(key, sp.End) >= 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
 		}
 	}
-	return false
+	if lo >= len(s.phaseSpans) {
+		return false
+	}
+	sp := s.phaseSpans[lo]
+	return bytes.Compare(key, sp.Start) >= 0 && (sp.End == nil || bytes.Compare(key, sp.End) < 0)
 }
 
 // size returns the size that the heap charges for the candidate e: of its

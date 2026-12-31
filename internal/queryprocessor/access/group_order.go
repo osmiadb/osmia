@@ -7,6 +7,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
@@ -28,10 +29,8 @@ type orderBoundary struct {
 // orderPhaseOptions configures buildOrderPagePhases for one scalar bitmap
 // index column.
 type orderPhaseOptions struct {
-	orderLower []scanplan.Bound[types.Value]
-	orderUpper []scanplan.Bound[types.Value]
-	nullOrder  NullOrderMode
-	boundary   opt.Val[orderBoundary]
+	keys     opt.Val[scanplan.KeySet]
+	boundary opt.Val[orderBoundary]
 }
 
 // phaseWalk tracks one phase of the 0x00 forward entries of the ORDER BY
@@ -444,71 +443,69 @@ func buildOrderPagePhases(
 	effDesc, effNullsFirst bool,
 	opts orderPhaseOptions,
 ) (phases []bitmapPagePhase, boundaryEncVal []byte, err error) {
-	var includeNull, includeNonNull bool
-	switch opts.nullOrder {
-	case NullOrderAll:
-		includeNull, includeNonNull = true, true
-	case NullOrderOnly:
-		includeNull = true
-	case NullOrderExclude:
-		includeNonNull = true
-	default:
-		return nil, nil, fmt.Errorf("invalid null order mode %d", opts.nullOrder)
+	space, err := tablekey.BitmapForwardSpan(tableID, spec.ID, kt)
+	if err != nil {
+		return nil, nil, err
 	}
-
-	var nonNullSpan keyspace.Span
-	if includeNonNull {
-		if len(opts.orderLower) > 0 || len(opts.orderUpper) > 0 {
-			includeNull = false
-			lo, ok := keyBounds(spec.ColType, opts.orderLower, false)
-			if !ok {
-				includeNonNull = false
-			}
-			var hi []scanplan.Bound[types.Value]
-			if includeNonNull {
-				hi, ok = keyBounds(spec.ColType, opts.orderUpper, true)
-				if !ok {
-					includeNonNull = false
-				}
-			}
-			if includeNonNull {
-				toKeyBounds := func(bs []scanplan.Bound[types.Value]) ([]tablekey.EntryBound, error) {
-					out := make([]tablekey.EntryBound, len(bs))
-					for i, eb := range bs {
-						kv, err := codec.KeyValue(spec.ColType, eb.Value)
-						if err != nil {
-							return nil, err
-						}
-						out[i] = tablekey.EntryBound{Value: kv, Inclusive: eb.Inclusive}
-					}
-					return out, nil
-				}
-				klo, err := toKeyBounds(lo)
-				if err != nil {
-					return nil, nil, err
-				}
-				khi, err := toKeyBounds(hi)
-				if err != nil {
-					return nil, nil, err
-				}
-				nonNullSpan, err = tablekey.BitmapForwardRangeSpan(tableID, spec.ID, kt, klo, khi)
-				if err != nil {
-					return nil, nil, err
-				}
-				if bytes.Compare(nonNullSpan.Start, nonNullSpan.End) >= 0 {
-					includeNonNull = false
-				}
-			}
-		} else {
-			nonNullSpan, err = tablekey.BitmapForwardRangeSpan(tableID, spec.ID, kt, nil, nil)
-			if err != nil {
-				return nil, nil, err
-			}
-		}
+	nonNullSpan, err := tablekey.BitmapForwardRangeSpan(tableID, spec.ID, kt, nil, nil)
+	if err != nil {
+		return nil, nil, err
 	}
 	nullSpan, err := tablekey.BitmapForwardValueSpan(tableID, spec.ID, kt, tablekey.BitmapNull())
 	if err != nil {
 		return nil, nil, err
+	}
+
+	nonNullFull, err := scanplan.KeySetOf(space, nonNullSpan)
+	if err != nil {
+		return nil, nil, err
+	}
+	nullFull, err := scanplan.KeySetOf(space, nullSpan)
+	if err != nil {
+		return nil, nil, err
+	}
+	var (
+		nonNullKS      = nonNullFull
+		includeNull    = true
+		includeNonNull = true
+	)
+	if ks, hasKeys := opts.keys.Get(); hasKeys {
+		gotSpace := ks.Space()
+		if !bytes.Equal(gotSpace.Start, space.Start) || !bytes.Equal(gotSpace.End, space.End) {
+			return nil, nil, dberr.Internal(fmt.Errorf("order page key set space [%x, %x) does not match index space [%x, %x) for table %d index %d", gotSpace.Start, gotSpace.End, space.Start, space.End, tableID, spec.ID))
+		}
+		if nonNullKS, err = ks.Intersect(nonNullFull); err != nil {
+			return nil, nil, err
+		}
+		includeNonNull = !nonNullKS.IsEmpty()
+		nullKS, err := ks.Intersect(nullFull)
+		if err != nil {
+			return nil, nil, err
+		}
+		includeNull = !nullKS.IsEmpty()
+	}
+
+	clipNonNullEdge := func(edge []byte) error {
+		if !effDesc {
+			nonNullKS = nonNullKS.ResumeAfter(edge)
+			includeNonNull = !nonNullKS.IsEmpty()
+			return nil
+		}
+		if bytes.Compare(edge, space.Start) <= 0 {
+			includeNonNull = false
+			return nil
+		}
+		if bytes.Compare(edge, space.End) < 0 {
+			clip, cerr := scanplan.KeySetOf(space, keyspace.Span{Start: space.Start, End: edge})
+			if cerr != nil {
+				return cerr
+			}
+			if nonNullKS, cerr = nonNullKS.Intersect(clip); cerr != nil {
+				return cerr
+			}
+			includeNonNull = !nonNullKS.IsEmpty()
+		}
+		return nil
 	}
 
 	if b, hasBoundary := opts.boundary.Get(); hasBoundary {
@@ -540,36 +537,24 @@ func buildOrderPagePhases(
 					if err != nil {
 						return nil, nil, invalidPageBoundary()
 					}
+					var edge []byte
 					if !effDesc {
-						if b.skipOrderValue {
-							edge := bSpan.End
-							if b.inclusive {
-								edge = bSpan.Start
-							}
-							if bytes.Compare(edge, nonNullSpan.Start) > 0 {
-								nonNullSpan.Start = edge
-							}
-						} else {
-							if bytes.Compare(bSpan.Start, nonNullSpan.Start) > 0 {
-								nonNullSpan.Start = bSpan.Start
-							}
+						edge = bSpan.Start
+						if b.skipOrderValue && !b.inclusive {
+							edge = bSpan.End
+						} else if !b.skipOrderValue {
 							boundaryEncVal = encVal
 						}
 					} else {
-						if b.skipOrderValue {
-							edge := bSpan.Start
-							if b.inclusive {
-								edge = bSpan.End
-							}
-							if bytes.Compare(edge, nonNullSpan.End) < 0 {
-								nonNullSpan.End = edge
-							}
-						} else {
-							if bytes.Compare(bSpan.End, nonNullSpan.End) < 0 {
-								nonNullSpan.End = bSpan.End
-							}
+						edge = bSpan.End
+						if b.skipOrderValue && !b.inclusive {
+							edge = bSpan.Start
+						} else if !b.skipOrderValue {
 							boundaryEncVal = encVal
 						}
+					}
+					if err := clipNonNullEdge(edge); err != nil {
+						return nil, nil, err
 					}
 				} else {
 					kb, ok, past := keyBound(spec.ColType, scanplan.Bound[types.Value]{Value: b.orderValue, Inclusive: b.inclusive}, effDesc)
@@ -584,14 +569,12 @@ func buildOrderPagePhases(
 						if err != nil {
 							return nil, nil, invalidPageBoundary()
 						}
-						if !effDesc {
-							if bytes.Compare(bSpan.Start, nonNullSpan.Start) > 0 {
-								nonNullSpan.Start = bSpan.Start
-							}
-						} else {
-							if bytes.Compare(bSpan.End, nonNullSpan.End) < 0 {
-								nonNullSpan.End = bSpan.End
-							}
+						edge := bSpan.Start
+						if effDesc {
+							edge = bSpan.End
+						}
+						if err := clipNonNullEdge(edge); err != nil {
+							return nil, nil, err
 						}
 					}
 				}
@@ -604,20 +587,26 @@ func buildOrderPagePhases(
 			phases = append(phases, p)
 		}
 	}
+	addNonNull := func() {
+		if !includeNonNull {
+			return
+		}
+		_ = nonNullKS.Each(effDesc, func(sp keyspace.Span) error {
+			addPhase(bitmapPagePhase{span: sp, reverse: effDesc, isNull: false})
+			return nil
+		})
+	}
+	addNull := func() {
+		if includeNull {
+			addPhase(bitmapPagePhase{span: nullSpan, reverse: false, isNull: true})
+		}
+	}
 	if effNullsFirst {
-		if includeNull {
-			addPhase(bitmapPagePhase{span: nullSpan, reverse: false, isNull: true})
-		}
-		if includeNonNull {
-			addPhase(bitmapPagePhase{span: nonNullSpan, reverse: effDesc, isNull: false})
-		}
+		addNull()
+		addNonNull()
 	} else {
-		if includeNonNull {
-			addPhase(bitmapPagePhase{span: nonNullSpan, reverse: effDesc, isNull: false})
-		}
-		if includeNull {
-			addPhase(bitmapPagePhase{span: nullSpan, reverse: false, isNull: true})
-		}
+		addNonNull()
+		addNull()
 	}
 	return phases, boundaryEncVal, nil
 }

@@ -102,8 +102,10 @@ func (sc *tableScanner) newSemiDriver(s bind.SemiJoinRef, leaf plan.BitmapPredic
 func values(pr plan.Range, left []types.Value, env *bind.Env, acct func() *account.Statement, buf *rangeBuffer) (r access.Range, ok bool, err error) {
 	r.Key = pr.Key
 	buf.columns = buf.columns[:0]
+	tupleEnd := 0
 	for i := 0; i < len(pr.Columns); i++ {
 		c := pr.Columns[i]
+		var col access.Column
 		if c.Tuple != nil {
 			rows, ok, err := tupleValues(c.Tuple, left, env, acct)
 			switch {
@@ -112,17 +114,14 @@ func values(pr plan.Range, left []types.Value, env *bind.Env, acct func() *accou
 			case ok && len(rows) == 0:
 				return access.Range{}, false, nil
 			case ok:
-				buf.columns = append(buf.columns, access.Column{Tuples: rows})
-				for range len(c.Tuple.Order) - 1 {
-					buf.columns = append(buf.columns, access.Column{})
+				col.Tuples = rows
+				if i+len(c.Tuple.Order) > tupleEnd {
+					tupleEnd = i + len(c.Tuple.Order)
 				}
-				i += len(c.Tuple.Order) - 1
-				continue
 			}
 			// A condition of tuples that narrows nothing leaves the column
 			// its own conditions.
 		}
-		var col access.Column
 		first := len(buf.equal)
 		for _, eq := range c.Equal {
 			vs, ok, err := equalValues(eq, left, env, acct, buf)
@@ -206,11 +205,11 @@ func values(pr plan.Range, left []types.Value, env *bind.Env, acct func() *accou
 				return access.Range{}, false, nil
 			}
 		}
-		if len(col.Equal)+len(col.Lower)+len(col.Upper)+len(col.Within) == 0 {
+		if len(col.Equal)+len(col.Lower)+len(col.Upper)+len(col.Within)+len(col.Tuples) == 0 && i >= tupleEnd {
 			break
 		}
 		buf.columns = append(buf.columns, col)
-		if len(col.Equal) == 0 {
+		if len(col.Equal) == 0 && i+1 >= tupleEnd {
 			break
 		}
 	}
@@ -422,15 +421,19 @@ func (sc *tableScanner) scanExec(scanAcct *account.Statement, s *plan.Scan, env 
 	if err != nil || !ok {
 		return err
 	}
+	src, err := sc.chosenRangeSource(s, env)
+	if err != nil {
+		return err
+	}
 	rng.Tenants = tenants
-	if done, err := sink.columnar(sc, s, rng, env); done {
+	if done, err := sink.columnar(sc, s, rng, src, env); done {
 		return err
 	}
 	tx, err := sc.cursors.reader(c)
 	if err != nil {
 		return err
 	}
-	return sink.scanRange(sc, tx, scanAcct, sc.tables.table(s.Table.TableRef), rng, s, env)
+	return sink.scanRange(sc, tx, scanAcct, sc.tables.table(s.Table.TableRef), rng, src, s, env)
 }
 
 // scanBitmapExec reads the rows of a scan through its Bitmap. A scan in the
@@ -442,7 +445,7 @@ func (sc *tableScanner) scanBitmapExec(scanAcct *account.Statement, s *plan.Scan
 		return err
 	}
 	bp := s.Bitmap
-	rowSource := bitmapRowSource(bp)
+	rowSource := bitmapBaseRowSource(bp)
 	baseHasBM := catalog.HasPublicBitmapIndexes(s.Table.Def)
 	where := usedWhere(bp.Where, env)
 	tbl := sc.tables.table(s.Table.TableRef)
@@ -454,9 +457,12 @@ func (sc *tableScanner) scanBitmapExec(scanAcct *account.Statement, s *plan.Scan
 			return err
 		}
 		opts.ScanLimit = access.UnlimitedPageScan()
-		if opts.Where, err = sc.semis.chooseBitmap(s, opts.Where, semis, env, sc.acct, sc.semis.crossLinkPageCount(s, opts)); err != nil {
+		chosen, err := sc.semis.chooseBitmap(s, opts.Where, semis, env, sc.acct, sc.semis.crossLinkPageCount(s, opts))
+		if err != nil {
 			return err
 		}
+		opts.Where = chosen
+		opts.RowSource = activeRowSource(bp, chosen, opts.LazyLinks, nil)
 		if w, ok := sc.wants[s]; ok {
 			opts.Want, opts.Residual = opt.Some(w.n), w.residual
 		}
@@ -472,9 +478,28 @@ func (sc *tableScanner) scanBitmapExec(scanAcct *account.Statement, s *plan.Scan
 			return err
 		}
 		opts.ScanLimit = access.UnlimitedPageScan()
-		if opts.Where, err = sc.semis.chooseBitmap(s, opts.Where, semis, env, sc.acct, sc.semis.bitmapPageCount(s, opts)); err != nil {
+		chosen, err := sc.semis.chooseBitmap(s, opts.Where, semis, env, sc.acct, sc.semis.bitmapPageCount(s, tbl, opts))
+		if err != nil {
 			return err
 		}
+		if bp.ExtraNullWhere == nil {
+			keys, rest, err := access.TakeKeys(tbl, scope.get(), catalog.IndexKey(bp.OrderBy[0].IndexID), chosen)
+			if err != nil {
+				return err
+			}
+			if ks, ok := keys.Get(); ok && ks.IsEmpty() {
+				return nil
+			}
+			opts.Keys, opts.Where = keys, rest
+			orderSrc, err := sc.chosenOrderSource(s, catalog.IndexKey(bp.OrderBy[0].IndexID), env)
+			if err != nil {
+				return err
+			}
+			opts.OrderSource = readSource(orderSrc)
+		} else {
+			opts.Where = chosen
+		}
+		opts.RowSource = activeRowSource(bp, opts.Where, opts.LazyLinks, opts.OrderSource)
 		if w, ok := sc.wants[s]; ok {
 			opts.Want, opts.Residual = opt.Some(w.n), w.residual
 		}
@@ -487,73 +512,74 @@ func (sc *tableScanner) scanBitmapExec(scanAcct *account.Statement, s *plan.Scan
 	}
 	localWhere, lazyLinks := splitTopLevelAdaptiveLinks(whereExpr)
 
-	keyRange := access.Range{Key: bp.OrderKey}
-	// wholeKey is true when the scan reads each live row: no range narrows
-	// the order of the primary key.
-	wholeKey := bp.OrderKey.Kind() == catalog.PrimaryKeyKind
-	if bp.OrderByKey {
-		r, empty, rest := splitTopLevelKeyRange(localWhere, bp.OrderKey)
-		if empty {
-			return nil
-		}
-		if r != nil {
-			keyRange, wholeKey = *r, false
-		}
-		localWhere = rest
-	}
-
 	opts := access.BitmapScanOptions{
 		LazyLinks:   lazyLinks,
 		OrderByKey:  bp.OrderByKey,
 		OrderPKDesc: bp.OrderPKDesc,
-		KeyRange:    keyRange,
+		KeyRange:    access.Range{Key: bp.OrderKey},
 		KeySource:   bp.OrderSource,
 		PKSource:    bp.PKSource,
 		RowSource:   rowSource,
 	}
-	// withWhere returns opts with the predicate where. A scan without a
-	// predicate, a link, or an order reads every live row: in the order of
-	// the primary key when a semi-join that it probes lazily was its
-	// predicate, so that it reads the rows that the statement takes alone,
-	// as a scan by the key would.
-	withWhere := func(where access.BitmapPredicate) access.BitmapScanOptions {
-		o := opts
-		switch {
-		case where != nil || len(lazyLinks) > 0 || bp.OrderByKey:
-			o.Where = where
-		case localWhere != nil || len(semis) > 0:
-			o.OrderByKey, o.KeyRange, o.KeySource = true, access.Range{Key: catalog.PKKey()}, rowSource
-		default:
-			// A run that omits each term of WHERE reads every live row.
-			o.Where = access.AllRowsPred{Source: rowSource}
+	buildKeySelection := func(acct *account.Statement, w access.BitmapPredicate) (sel access.Selection, rest access.BitmapPredicate, whole, empty bool, err error) {
+		whole = bp.OrderKey.Kind() == catalog.PrimaryKeyKind
+		if !bp.OrderByKey {
+			return access.Range{Key: bp.OrderKey}, w, whole, false, nil
 		}
-		return o
-	}
-	// rows counts the candidates of the scan in the order of its key, or of
-	// the primary key for a scan in another order, up to the cutoff of a
-	// page: the candidates are the same in each order.
-	rows := scanCount(func(tx source.ScanSource, acct *account.Statement, where access.BitmapPredicate, row func() bool) error {
-		rng, src := access.Range{Key: catalog.PKKey()}, rowSource
-		if bp.OrderByKey {
-			rng = keyRange
-			if bp.OrderSource != nil {
-				src = bp.OrderSource
+		keys, rem, err := access.TakeKeys(tbl, acct, bp.OrderKey, w)
+		if err != nil {
+			return nil, nil, false, false, err
+		}
+		if ks, ok := keys.Get(); ok {
+			if ks.IsEmpty() {
+				return nil, nil, false, true, nil
 			}
+			return access.SpanRange{Key: bp.OrderKey, Keys: ks}, rem, false, false, nil
 		}
-		opts := access.PageScanOptions{Where: where, LazyLinks: lazyLinks, NonNullKey: rng.Key.Kind() == catalog.UniqueKeyKind}
-		_, err := access.ScanPage(tx, acct, tbl, rng, codec.None(), src, opts, func(codec.Row, int) (access.PageAction, error) {
+		return access.Range{Key: bp.OrderKey}, rem, whole, false, nil
+	}
+	rows := scanCount(func(tx source.ScanSource, acct *account.Statement, w access.BitmapPredicate, row func() bool) error {
+		var (
+			sel access.Selection = access.Range{Key: catalog.PKKey()}
+			src catalog.ReadSource
+		)
+		rem := w
+		if bp.OrderByKey {
+			var empty bool
+			var err error
+			sel, rem, _, empty, err = buildKeySelection(acct, w)
+			if err != nil || empty {
+				return err
+			}
+			orderSrc, err := sc.chosenOrderSource(s, bp.OrderKey, env)
+			if err != nil {
+				return err
+			}
+			src = readSource(orderSrc)
+		}
+		if src == nil {
+			src = activeRowSource(bp, rem, lazyLinks, nil)
+		}
+		pOpts := access.PageScanOptions{Where: rem, LazyLinks: lazyLinks, NonNullKey: bp.OrderByKey && bp.OrderKey.Kind() == catalog.UniqueKeyKind}
+		_, err := access.ScanPage(tx, acct, tbl, sel, codec.None(), src, pOpts, func(codec.Row, int) (access.PageAction, error) {
 			return pageAction(row()), nil
 		})
 		return err
 	})
-	chosen, err := sc.semis.chooseBitmap(s, localWhere, semis, env, sc.acct, func(tx source.ScanSource, acct *account.Statement, where access.BitmapPredicate, limit uint64) (uint64, bool, error) {
-		if !baseHasBM || where == nil || len(lazyLinks) > 0 || bp.OrderByKey && !wholeKey {
-			return rows(tx, acct, where, limit)
+	chosen, err := sc.semis.chooseBitmap(s, localWhere, semis, env, sc.acct, func(tx source.ScanSource, acct *account.Statement, w access.BitmapPredicate, limit uint64) (uint64, bool, error) {
+		whole := !bp.OrderByKey || bp.OrderKey.Kind() == catalog.PrimaryKeyKind
+		if bp.OrderByKey {
+			var empty bool
+			var err error
+			_, _, whole, empty, err = buildKeySelection(acct, w)
+			if err != nil || empty {
+				return 0, true, err
+			}
 		}
-		// The candidates of a scan of each live row, in the order of its
-		// row IDs or of its primary key, are the rows of the bitmap of its
-		// predicate.
-		res, err := access.EvalBitmap(tx, acct, tbl, where)
+		if !baseHasBM || w == nil || len(lazyLinks) > 0 || bp.OrderByKey && !whole {
+			return rows(tx, acct, w, limit)
+		}
+		res, err := access.EvalBitmap(tx, acct, tbl, w)
 		if err != nil {
 			return 0, false, err
 		}
@@ -564,7 +590,31 @@ func (sc *tableScanner) scanBitmapExec(scanAcct *account.Statement, s *plan.Scan
 	if err != nil {
 		return err
 	}
-	opts = withWhere(chosen)
+	if bp.OrderByKey {
+		sel, rest, _, empty, err := buildKeySelection(getAcct(), chosen)
+		if err != nil || empty {
+			return err
+		}
+		orderSrc, err := sc.chosenOrderSource(s, bp.OrderKey, env)
+		if err != nil {
+			return err
+		}
+		opts.KeyRange, opts.KeySource, opts.Where = sel, readSource(orderSrc), rest
+		opts.RowSource = activeRowSource(bp, rest, lazyLinks, readSource(orderSrc))
+	} else {
+		switch {
+		case chosen != nil || len(lazyLinks) > 0:
+			opts.Where = chosen
+			opts.RowSource = activeRowSource(bp, chosen, lazyLinks, nil)
+		case localWhere != nil || len(semis) > 0:
+			fb := fallbackPKSource(bp, rowSource)
+			opts.OrderByKey, opts.KeyRange, opts.KeySource, opts.RowSource = true, access.Range{Key: catalog.PKKey()}, fb, fb
+		default:
+			fb := fallbackPKSource(bp, rowSource)
+			opts.Where = access.AllRowsPred{Source: fb}
+			opts.RowSource = fb
+		}
+	}
 	return sink.scanBitmap(sc, tx, scanAcct, tbl, s, env, opts)
 }
 

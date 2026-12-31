@@ -304,7 +304,7 @@ func TestEqConstraintIsNullVsEmptyValues(t *testing.T) {
 	}
 
 	isNullPR := plan.Range{Columns: []plan.Column{{Equal: []plan.EqConstraint{{IsNull: true}}}}}
-	krNull, failed, err := sc.evalRange3VL(isNullPR, nil, env, func() *account.Statement { return scope }, true)
+	krNull, failed, err := sc.evalRange3VL(isNullPR, nil, env, func() *account.Statement { return scope }, true, false)
 	if err != nil || failed {
 		t.Fatalf("evalRange3VL(IsNull) failed=%t err=%v", failed, err)
 	}
@@ -314,7 +314,7 @@ func TestEqConstraintIsNullVsEmptyValues(t *testing.T) {
 	}
 
 	emptyPR := plan.Range{Columns: []plan.Column{{Equal: []plan.EqConstraint{{Values: []bind.EvalExpr{}}}}}}
-	krEmpty, failed, err := sc.evalRange3VL(emptyPR, nil, env, func() *account.Statement { return scope }, true)
+	krEmpty, failed, err := sc.evalRange3VL(emptyPR, nil, env, func() *account.Statement { return scope }, true, false)
 	if err != nil || failed {
 		t.Fatalf("evalRange3VL(empty) failed=%t err=%v", failed, err)
 	}
@@ -322,7 +322,7 @@ func TestEqConstraintIsNullVsEmptyValues(t *testing.T) {
 		t.Fatalf("evalRange3VL(empty).match() = %T, want KeyMatchEmptyFalse", krEmpty.match())
 	}
 
-	krPKNull, failed, err := sc.evalRange3VL(isNullPR, nil, env, func() *account.Statement { return scope }, false)
+	krPKNull, failed, err := sc.evalRange3VL(isNullPR, nil, env, func() *account.Statement { return scope }, false, false)
 	if err != nil || failed {
 		t.Fatalf("evalRange3VL(IsNull, allowNullEq=false) failed=%t err=%v", failed, err)
 	}

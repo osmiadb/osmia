@@ -61,13 +61,16 @@ func topSource(p Plan) Node {
 // indexes in the order of their names, whatever branch reads each.
 func switchReads(s *Select) []Read {
 	var before, tops, after []Read
-	// merged counts the occurrences of each read in before and after.
-	type count struct {
+	// merged tracks the occurrences and list indices of each read in before
+	// and after so optionality and scope merge across branches regardless of
+	// branch order.
+	type entry struct {
 		read Read
 		n    int
+		idx  int
 	}
-	var merged []*count
-	find := func(list []*count, r Read) *count {
+	var mergedBefore, mergedAfter []*entry
+	find := func(list []*entry, r Read) *entry {
 		for _, c := range list {
 			if c.read.same(r) {
 				return c
@@ -76,23 +79,28 @@ func switchReads(s *Select) []Read {
 		return nil
 	}
 	for i, br := range s.Switch.Branches {
-		var own []*count
-		add := func(list []Read, r Read) []Read {
-			o := find(own, r)
+		var ownBefore, ownAfter []*entry
+		add := func(list []Read, own *[]*entry, merged *[]*entry, r Read) []Read {
+			o := find(*own, r)
 			if o == nil {
-				o = &count{read: r}
-				own = append(own, o)
+				o = &entry{read: r}
+				*own = append(*own, o)
 			}
 			o.n++
-			m := find(merged, r)
+			m := find(*merged, r)
 			if m == nil {
-				m = &count{read: r}
-				merged = append(merged, m)
+				m = &entry{read: r, idx: len(list)}
+				*merged = append(*merged, m)
 			}
 			if o.n <= m.n {
+				if o.n == 1 && m.idx < len(list) {
+					list[m.idx].Optional = list[m.idx].Optional && r.Optional
+					list[m.idx].Scope = mergeScope(list[m.idx].Scope, r.Scope)
+				}
 				return list
 			}
 			m.n++
+			m.idx = len(list)
 			return append(list, r)
 		}
 		run := s.Branch(i)
@@ -108,14 +116,14 @@ func switchReads(s *Select) []Read {
 				if r.KeyType == catalog.KeyTypeIndex && len(r.RangeColumns) > 0 && (sorts || r.sort > 0) {
 					filter := r
 					filter.top, filter.sort, filter.Order = false, 0, NotPaged
-					before = add(before, filter)
+					before = add(before, &ownBefore, &mergedBefore, filter)
 				}
 				r.SortBranch, r.Order = br.Label, order
 				branch = append(branch, r)
 			case len(branch) > 0 && !r.base:
-				after = add(after, r)
+				after = add(after, &ownAfter, &mergedAfter, r)
 			default:
-				before = add(before, r)
+				before = add(before, &ownBefore, &mergedBefore, r)
 			}
 		}
 		slices.SortStableFunc(branch, func(a, b Read) int { return cmp.Compare(a.sort, b.sort) })
@@ -174,12 +182,46 @@ func keyOrderOfPaths(reads []Read) []Read {
 		if c := cmp.Compare(a.group, b.group); c != 0 || !a.read.path {
 			return c
 		}
-		return cmp.Or(cmp.Compare(keyRank(a.read.KeyType), keyRank(b.read.KeyType)), strings.Compare(a.read.KeyName, b.read.KeyName))
+		return cmp.Or(cmp.Compare(keyRank(a.read.KeyType), keyRank(b.read.KeyType)), strings.Compare(a.read.KeyName, b.read.KeyName), cmp.Compare(len(a.read.RangeColumns), len(b.read.RangeColumns)))
 	})
 	out := make([]Read, len(all))
 	for i, p := range all {
 		out[i] = p.read
 	}
+	return out
+}
+
+// dedupAndSortReads merges rows with the same key type, key name, and range
+// columns within one scan occurrence (optional is logical AND, scope takes
+// precedence FULL > ADAPTIVE > CANDIDATES) and sorts by key rank, key name,
+// and length of range_columns ascending.
+func dedupAndSortReads(reads []Read) []Read {
+	if len(reads) <= 1 {
+		return reads
+	}
+	out := make([]Read, 0, len(reads))
+	for _, r := range reads {
+		idx := -1
+		for i, existing := range out {
+			if existing.KeyType == r.KeyType && existing.KeyName == r.KeyName && slices.Equal(existing.RangeColumns, r.RangeColumns) {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			out = append(out, r)
+			continue
+		}
+		out[idx].Optional = out[idx].Optional && r.Optional
+		out[idx].Scope = mergeScope(out[idx].Scope, r.Scope)
+	}
+	slices.SortFunc(out, func(a, b Read) int {
+		return cmp.Or(
+			cmp.Compare(keyRank(a.KeyType), keyRank(b.KeyType)),
+			strings.Compare(a.KeyName, b.KeyName),
+			cmp.Compare(len(a.RangeColumns), len(b.RangeColumns)),
+		)
+	})
 	return out
 }
 
@@ -195,9 +237,10 @@ func keyRank(keyType string) int {
 	return 1
 }
 
-// same reports whether r and o are one read, apart from the order of a page.
+// same reports whether r and o are one read occurrence, apart from the order
+// of a page, optionality, and read_scope.
 func (r Read) same(o Read) bool {
 	return r.ObjectType == o.ObjectType && r.Schema == o.Schema && r.Object == o.Object &&
 		r.KeyType == o.KeyType && r.KeyName == o.KeyName && r.Path == o.Path &&
-		slices.Equal(r.RangeColumns, o.RangeColumns) && r.Check == o.Check && r.Optional == o.Optional
+		slices.Equal(r.RangeColumns, o.RangeColumns) && r.Check == o.Check
 }

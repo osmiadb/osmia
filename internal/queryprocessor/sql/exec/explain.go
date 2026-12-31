@@ -55,6 +55,7 @@ func explain(tx SchemaUseRecorder, acct *account.Statement, p *plan.Explain) (Re
 			RangeColumns: types.ArrayValue(cols),
 			Path:         orNull(r.Path),
 			Optional:     types.BoolValue(r.Optional),
+			ReadScope:    types.StringValue(r.ReadScope()),
 			SortBranch:   orNull(r.SortBranch),
 			KeyOrdered:   keyOrdered(r.Order),
 		}.Values())

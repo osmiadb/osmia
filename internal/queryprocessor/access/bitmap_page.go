@@ -40,57 +40,12 @@ type BitmapPageBoundary struct {
 	SkipOrderValue bool
 }
 
-// NullOrderMode selects whether an index-ordered page scan walks both NULL
-// and non-NULL entries, NULL entries only, or non-NULL entries only. The zero
-// value is invalid and rejected by buildOrderPagePhases.
-type NullOrderMode uint8
-
-const (
-	// NullOrderAll walks both NULL and non-NULL entries.
-	NullOrderAll NullOrderMode = iota + 1
-	// NullOrderOnly restricts the 0x00 walk to NULL entries only.
-	NullOrderOnly
-	// NullOrderExclude excludes NULL entries from the 0x00 walk.
-	NullOrderExclude
-)
-
-// Narrow combines m with constraint. ok is false only when m and constraint
-// are disjoint (NullOrderOnly and NullOrderExclude). If either mode is
-// invalid, Narrow returns that invalid mode with ok = true so validate rejects
-// it instead of silently treating it as an empty result.
-func (m NullOrderMode) Narrow(constraint NullOrderMode) (next NullOrderMode, ok bool) {
-	switch m {
-	case NullOrderAll:
-		return constraint, true
-	case NullOrderOnly:
-		switch constraint {
-		case NullOrderAll, NullOrderOnly:
-			return NullOrderOnly, true
-		case NullOrderExclude:
-			return NullOrderOnly, false
-		default:
-			return constraint, true
-		}
-	case NullOrderExclude:
-		switch constraint {
-		case NullOrderAll, NullOrderExclude:
-			return NullOrderExclude, true
-		case NullOrderOnly:
-			return NullOrderExclude, false
-		default:
-			return constraint, true
-		}
-	default:
-		return m, true
-	}
-}
-
 // OrderPageOptions holds the pagination options shared by ScanBitmapPage and
 // ScanCrossLinkPage.
 //
 // # Invariants
-//   - NullOrder must be NullOrderAll, NullOrderOnly, or NullOrderExclude; the
-//     zero value is rejected.
+//   - When Keys is Some(ks), ks must belong to the forward (0x00) index key
+//     space of OrderIndexID (on the target table for ScanCrossLinkPage).
 //   - ScanLimit's zero value applies the default per-page cutoff.
 //   - When Want is Some(n), n must be positive.
 //   - When Residual is true, Want does not cap candidate selection because
@@ -112,13 +67,9 @@ type OrderPageOptions struct {
 	// Boundary narrows the walk to entries past (or at, when Inclusive) the
 	// boundary. Nil starts from the beginning (or end, when Reverse).
 	Boundary *BitmapPageBoundary
-	// OrderLower and OrderUpper optionally clip the non-NULL 0x00 range of
-	// OrderIndexID (excluding NULL when non-empty) so single-column WHERE
-	// bounds on the ORDER BY column stay page-scoped for OCC.
-	OrderLower, OrderUpper []scanplan.Bound[types.Value]
-	// NullOrder selects whether the 0x00 walk includes NULL entries, non-NULL
-	// entries, or both.
-	NullOrder NullOrderMode
+	// Keys optionally restricts the 0x00 walk of OrderIndexID to a canonical
+	// KeySet in that index's forward key space. None walks the whole index.
+	Keys opt.Val[scanplan.KeySet]
 	// Where optionally filters rows by a 3-valued bitmap predicate.
 	Where BitmapPredicate
 	// LazyLinks optionally filters rows with adaptive cross-link predicates.
@@ -146,14 +97,8 @@ type OrderPageOptions struct {
 	Columnar source.ColumnarSource
 }
 
-// validate checks NullOrder and Want invariants and returns the resolved
-// scanned-byte cutoff.
+// validate checks Want invariants and returns the resolved scanned-byte cutoff.
 func (o OrderPageOptions) validate() (opt.Val[int64], error) {
-	switch o.NullOrder {
-	case NullOrderAll, NullOrderOnly, NullOrderExclude:
-	default:
-		return opt.None[int64](), fmt.Errorf("invalid null order mode %d", o.NullOrder)
-	}
 	if w, ok := o.Want.Get(); ok && w == 0 {
 		return opt.None[int64](), fmt.Errorf("page scan want must be positive when set")
 	}
@@ -434,9 +379,7 @@ func orderPhaseOptsFromOrder(opts OrderPageOptions) orderPhaseOptions {
 		})
 	}
 	return orderPhaseOptions{
-		orderLower: opts.OrderLower,
-		orderUpper: opts.OrderUpper,
-		nullOrder:  opts.NullOrder,
-		boundary:   b,
+		keys:     opts.Keys,
+		boundary: b,
 	}
 }

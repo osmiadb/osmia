@@ -1,56 +1,3 @@
-// Package plan is the stage of SQL between bind and the executor. It takes a
-// bound statement, and returns its plan: the key and the range of each read,
-// and what the executor does with the rows.
-//
-// A plan is a function of the bound statement, so it depends only on the
-// text of the statement, the catalog, and the kinds of the values of the
-// parameters. It holds no value of a parameter: the executor evaluates the
-// ends of each range with them. So a statement reads the same key and the
-// same columns of a range in every run on the same catalog, and Reads gives
-// them before the statement runs.
-//
-// The plan of a query is a tree of nodes, and each kind of node is a type
-// that implements Node. The executor runs the nodes, and Reads walks the
-// same nodes: a Scan is the one place that holds the table, the key, and
-// the range of a read, for both.
-//
-// The plan of a query takes the clauses in one order, in query. The step of
-// each clause is in the file of its area:
-//
-//   - query.go: the order of the steps, ORDER BY, LIMIT, and the items of
-//     the SELECT.
-//   - from.go: the items of FROM, their joins, and WHERE. source dispatches
-//     each kind of FROM source at compile time via bind.SourceHandlers and
-//     bind.MatchSource.
-//   - scan.go: the scan of a table and its read/range types.
-//     scan_select.go chooses the access path across key ranges and bitmap
-//     plans, scan_keys.go derives the ranges of a primary key or a UNIQUE
-//     key, scan_bitmap_lower.go lowers expressions to bitmap predicates,
-//     scan_bitmap_fold.go folds composite key prefixes and merges sibling
-//     ranges, scan_bitmap_query.go inspects bitmap predicates, scan_link.go
-//     plans cross-link predicates and cross-link ORDER BY hops,
-//     scan_order.go owns the canonical key-order and pagination eligibility
-//     contract, and scan_reads.go attaches deduplicated EXPLAIN/OCC reads.
-//   - cover.go: the columns that a scan gives.
-//   - stream.go: the scan of a Stream, and the choice of its index and
-//     range.
-//   - tenant_range.go: the tenants that a read of every tenant reads.
-//   - group.go: GROUP BY and HAVING. distinct.go: DISTINCT.
-//   - union.go: UNION.
-//   - node.go: the nodes that no area owns.
-//
-// Invariants of the planned representation:
-//
-//   - plan is the final stage that inspects *bind.Expr, *bind.Query,
-//     bind.Nested, *bind.BoundSubquery, bind.SemiJoin, and bind.OrderSwitch.
-//   - Finished plans retain only bind.EvalExpr, opt.Val[bind.EvalExpr],
-//     bind.SubqueryRef, bind.PathRef, bind.SemiJoinID, bind.SemiJoinRef,
-//     *bind.Path, and precomputed planner metadata (including Scan
-//     column-dependency tables).
-//   - Build-only state (such as raw Project items and SubqueryMeta) lives in
-//     the builder local to Build and is never stored on finished Plan structs.
-//   - Every production Node type has one field in NodeHandlers and one case in
-//     MatchNode (walk.go).
 package plan
 
 import (
@@ -597,6 +544,9 @@ type Read struct {
 	// Order tells whether the read gives the rows of a page of a paginated
 	// SELECT in the order of its key.
 	Order PageOrder
+	// Scope records the scope of an unnarrowed read. ReadScope() returns
+	// "RANGE" whenever RangeColumns is non-empty.
+	Scope ReadScope
 	// Optional is true when only OPTIONAL items of the statement use the
 	// read, so a run that omits them does not read it.
 	Optional bool
@@ -633,6 +583,22 @@ const (
 	// statement sorts for each page.
 	HeapPage
 )
+
+// ReadScope returns the EXPLAIN read_scope string for r.
+func (r Read) ReadScope() string {
+	if len(r.RangeColumns) > 0 {
+		return "RANGE"
+	}
+	switch r.Scope {
+	case ScopeFull:
+		return "FULL"
+	case ScopeAdaptive:
+		return "ADAPTIVE"
+	case ScopeCandidates:
+		return "CANDIDATES"
+	}
+	return "FULL"
+}
 
 // String returns r in one line.
 func (r Read) String() string {
@@ -692,15 +658,27 @@ func Reads(p Plan) []Read {
 				if hg.Path == nil {
 					continue
 				}
-				reads := make([]Read, len(hg.Reads))
-				for i, sr := range hg.Reads {
+				_, _, fullCols := catalog.KeyName(hg.Path.Target.Def, hg.Path.Key, -1)
+				reads := make([]Read, 0, len(hg.Reads)+1)
+				matchedFull := false
+				for _, sr := range hg.Reads {
+					rn := sr.ReadName()
 					// The read of the key that the link of the hop names
-					// reads the rows of the path, which an expression
-					// outside OPTIONAL can read too.
-					opt := sr.Optional && (sr.Key != hg.Path.Key || hg.Path.Optional)
-					reads[i] = Read{ReadName: sr.ReadName(), Optional: opt || optional[s], path: true}
+					// clears optional only when both the key and full width
+					// match the hop's path key.
+					isFullPathKey := sr.Key == hg.Path.Key && slices.Equal(rn.RangeColumns, fullCols)
+					if isFullPathKey {
+						matchedFull = true
+					}
+					opt := sr.Optional && (!isFullPathKey || hg.Path.Optional)
+					reads = append(reads, Read{ReadName: rn, Scope: sr.Scope, Optional: opt || optional[s], path: true})
 				}
-				hopByPath[hg.Path.Index] = reads
+				if !matchedFull {
+					pr := pathRead(hg.Path)
+					pr.Optional, pr.path = hg.Path.Optional || optional[s], true
+					reads = append(reads, pr)
+				}
+				hopByPath[hg.Path.Index] = dedupAndSortReads(reads)
 			}
 		}
 	}

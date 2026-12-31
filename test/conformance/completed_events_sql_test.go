@@ -33,6 +33,10 @@ func completedExplainRow(objType, objName string, ordered *bool, rangeCols ...st
 	if ordered != nil {
 		ordVal = boolValue(*ordered)
 	}
+	scope := "FULL"
+	if len(rangeCols) > 0 {
+		scope = "RANGE"
+	}
 	return values(
 		stringValue(objType),
 		stringValue("public"),
@@ -42,6 +46,7 @@ func completedExplainRow(objType, objName string, ordered *bool, rangeCols ...st
 		arrayValue(elems...),
 		stringValue(objName),
 		boolValue(false),
+		stringValue(scope),
 		nullValue(),
 		ordVal,
 	)

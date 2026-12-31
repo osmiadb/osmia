@@ -222,6 +222,13 @@ type orderScan struct {
 	rest      *bitmap.RoaringBitmap
 	walkScope *account.Statement
 	probed    int
+	// phaseSpans holds ascending non-NULL phases clipped to the boundary for
+	// binary search in inPhases; phaseNull records whether the NULL phase is
+	// active; phaseKey is a reused scratch buffer.
+	phaseSpans []keyspace.Span
+	phaseNull  bool
+	phaseKey   []byte
+	phaseCmps  int
 	// lastKey, lastVal, and lastOrder hold the last row of a walk of
 	// table_row that is not in its value of <col>, when it is the last unit.
 	lastKey, lastVal []byte
@@ -304,6 +311,16 @@ func newOrderScan(tx source.ScanSource, acct *account.Statement, t codec.Table, 
 	if s.phases, s.bEnc, err = buildOrderPagePhases(s.indexTableID, s.indexSpec, kt, s.cols[0].desc, s.cols[0].nullsFirst, orderPhaseOptsFromOrder(opts.OrderPageOptions)); err != nil {
 		return nil, err
 	}
+	for _, p := range s.phases {
+		if p.isNull {
+			s.phaseNull = true
+			continue
+		}
+		s.phaseSpans = append(s.phaseSpans, p.span)
+	}
+	slices.SortFunc(s.phaseSpans, func(a, b keyspace.Span) int {
+		return bytes.Compare(a.Start, b.Start)
+	})
 	if b := opts.Boundary; b != nil && !b.SkipOrderValue && len(opts.ThenBy) > 0 {
 		if len(b.ThenValues) != len(opts.ThenBy) {
 			return nil, invalidPageBoundary()

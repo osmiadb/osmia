@@ -196,11 +196,11 @@ func TestExplainOfASemiJoinListsTheReadsOfBothWays(t *testing.T) {
 	}{
 		{
 			sql:  "EXPLAIN SELECT o.id FROM o WHERE o.x IN (SELECT i.y FROM i WHERE i.tag = 1)",
-			want: []string{"o x [x]", "i tag [tag]", "i y [y]"},
+			want: []string{"o PRIMARY_KEY []", "o x [x]", "i tag [tag]", "i y [y]"},
 		},
 		{
 			sql:  "EXPLAIN SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.y = o.x AND i.tag = 1)",
-			want: []string{"o x [x]", "i y [y]", "i tag [tag]"},
+			want: []string{"o PRIMARY_KEY []", "o x [x]", "i y [y]", "i tag [tag]"},
 		},
 		{
 			sql:  "EXPLAIN SELECT o.id FROM o WHERE o.flag = 1 AND (o.id, o.x) IN (SELECT i.id, i.y FROM i WHERE i.tag = 1)",

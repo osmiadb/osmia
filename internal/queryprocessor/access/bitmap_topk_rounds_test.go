@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -116,9 +117,7 @@ func TestResidualCandidateTopKGrowsItsSelections(t *testing.T) {
 		PKDesc:         false,
 		Reverse:        false,
 		Boundary:       nil,
-		OrderLower:     nil,
-		OrderUpper:     nil,
-		NullOrder:      NullOrderAll,
+		Keys:           opt.None[scanplan.KeySet](),
 		Where:          EqPred{IndexID: idxA, Value: types.Int64Value(1)},
 		LazyLinks:      nil,
 		OrderSource:    nil,

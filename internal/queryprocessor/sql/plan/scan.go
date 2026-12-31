@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"fmt"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -75,9 +76,12 @@ type Scan struct {
 	// At is the offset of the table in the text of the statement. It is 0
 	// for the table of an UPDATE and of a DELETE, which is before every
 	// other table of its statement.
-	At     int
-	Range  Range
-	Bitmap *BitmapPlan
+	At    int
+	Range Range
+	// RangeWidths holds the immutable ScanRead for each reachable narrowing
+	// width of Range (when Bitmap is nil), sorted ascending by Width.
+	RangeWidths []OrderWidth
+	Bitmap      *BitmapPlan
 	// Reverse is true when the scan reads Range in the reverse order of
 	// its key, which is the order of ORDER BY above it: the rows then need
 	// no sort.
@@ -164,6 +168,43 @@ func (*Scan) Inputs() []Node { return nil }
 // Width returns the number of the columns of the table.
 func (s *Scan) Width() int { return len(s.Table.Def.Columns) }
 
+// ReadScope describes how much of a key an unnarrowed read can cover. A read
+// with non-empty RangeColumns always reports "RANGE" from Read.ReadScope.
+type ReadScope uint8
+
+const (
+	// ScopeFull indicates the read can cover the whole key regardless of row
+	// counts.
+	ScopeFull ReadScope = iota
+	// ScopeAdaptive indicates runtime row counts decide whether the read
+	// covers the whole key.
+	ScopeAdaptive
+	// ScopeCandidates indicates the read inspects only entries of rows
+	// selected by the rest of the statement (later ORDER BY indexes).
+	ScopeCandidates
+)
+
+// mergeScope returns the wider of a and b with precedence
+// ScopeFull > ScopeAdaptive > ScopeCandidates.
+func mergeScope(a, b ReadScope) ReadScope {
+	switch {
+	case a == ScopeFull || b == ScopeFull:
+		return ScopeFull
+	case a == ScopeAdaptive || b == ScopeAdaptive:
+		return ScopeAdaptive
+	default:
+		return ScopeCandidates
+	}
+}
+
+// OrderWidth pairs a reachable narrowing width of an ordered key walk or
+// OrderBy[0] walk with the immutable ScanRead used when runtime semi-join
+// choices yield that width.
+type OrderWidth struct {
+	Width  scanplan.NarrowCols
+	Source *ScanRead
+}
+
 // ScanRead names one key or single-column index read of a Scan for both
 // EXPLAIN output and OCC conflict attribution.
 type ScanRead struct {
@@ -172,9 +213,12 @@ type ScanRead struct {
 	// Path overrides Table.As when non-empty (used for cross-link hop reads).
 	Path      string
 	PathIdent dberr.Ident
-	// RangeCols is the number of leading key columns narrowed by WHERE (0 for
-	// ORDER BY-only or unnarrowed scans, -1 for all columns of Key).
-	RangeCols int
+	// RangeCols is the static count of leading key columns narrowed by WHERE
+	// (0 when unnarrowed).
+	RangeCols scanplan.NarrowCols
+	// Scope records the scope of an unnarrowed read. Ignored when RangeCols
+	// is narrowed, because Read.ReadScope reports "RANGE" in that case.
+	Scope ReadScope
 	// Optional is true when only OPTIONAL terms of WHERE use the read, so a
 	// run that omits them does not read it.
 	Optional bool
@@ -187,9 +231,13 @@ func (r *ScanRead) ReadName() catalog.ReadName {
 		path, pathIdent = r.Table.As, r.Table.AsIdent
 	}
 	n := catalog.ReadName{ObjectType: catalog.ObjectTable, FullIdent: r.Table.NameIdent, Schema: r.Table.Schema, Object: r.Table.Object, Path: path, PathIdent: pathIdent}
-	n.KeyType, n.KeyName, n.RangeColumns = catalog.KeyName(r.Table.Def, r.Key, r.RangeCols)
-	n.KeyNameIdent, n.RangeColumnIdents = catalog.KeyNameIdent(r.Table.Def, r.Key, r.RangeCols)
+	n.KeyType, n.KeyName, n.RangeColumns = catalog.KeyName(r.Table.Def, r.Key, r.RangeCols.Cols())
+	n.KeyNameIdent, n.RangeColumnIdents = catalog.KeyNameIdent(r.Table.Def, r.Key, r.RangeCols.Cols())
 	return n
+}
+
+func (r *ScanRead) toRead() Read {
+	return Read{ReadName: r.ReadName(), Scope: r.Scope, Optional: r.Optional}
 }
 
 // HopReadGroup holds all EXPLAIN / OCC ScanReads for one table-reading LINK hop
@@ -246,9 +294,62 @@ type BitmapPlan struct {
 	// PKSource attributes primary-key reads on the base table when BitmapPK,
 	// OrderByKey, or a PK-prefix/sole-PK link read is used.
 	PKSource *ScanRead
+	// PKFallbackSource attributes an unnarrowed adaptive primary-key scan
+	// when a SemiJoinPred is present with no other required local condition,
+	// no required link, and no order.
+	PKFallbackSource *ScanRead
+	// OrderWidths holds the immutable ScanRead for each reachable narrowing
+	// width of OrderByKey or OrderBy[0], sorted ascending by Width.
+	OrderWidths []OrderWidth
+	// PullBacks holds dedicated pull-back ScanReads created for cross-link
+	// hop0 reads so they never merge with local key reads during planning.
+	PullBacks []*ScanRead
+	// LinkFallbacks holds dedicated unnarrowed ADAPTIVE fallback ScanReads
+	// for top-level cross-link predicates on bitmap origins without a required
+	// local bitmap condition or order walk.
+	LinkFallbacks []*ScanRead
 	// HopReads lists deduplicated per-hop EXPLAIN / OCC ScanReads for all
 	// table-reading LINK hops participating in cross-link WHERE or ORDER BY.
 	HopReads []HopReadGroup
+}
+
+func lookupWidthSource(widths []OrderWidth, w scanplan.NarrowCols) (*ScanRead, error) {
+	for _, ow := range widths {
+		if ow.Width == w {
+			return ow.Source, nil
+		}
+	}
+	return nil, dberr.Internal(fmt.Errorf("missing width %d in planned widths", w.Cols()))
+}
+
+// OrderWidthSource returns the immutable ScanRead in OrderWidths for w, or an
+// internal error when w is absent from OrderWidths.
+func (b *BitmapPlan) OrderWidthSource(w scanplan.NarrowCols) (*ScanRead, error) {
+	return lookupWidthSource(b.OrderWidths, w)
+}
+
+// RangeWidthSource returns the immutable ScanRead in RangeWidths for w, or an
+// internal error when w is absent from RangeWidths.
+func (s *Scan) RangeWidthSource(w scanplan.NarrowCols) (*ScanRead, error) {
+	return lookupWidthSource(s.RangeWidths, w)
+}
+
+func (s *Scan) finalizeRangeReads() {
+	if s.Bitmap != nil {
+		return
+	}
+	widths := reachableRangeWidths(s.Range)
+	s.RangeWidths = make([]OrderWidth, len(widths))
+	for i, w := range widths {
+		scope := ScopeFull
+		if !w.IsNarrowed() && len(widths) > 1 {
+			scope = ScopeAdaptive
+		}
+		s.RangeWidths[i] = OrderWidth{
+			Width:  w,
+			Source: &ScanRead{Table: s.Table, Key: s.Range.Key, RangeCols: w, Scope: scope},
+		}
+	}
 }
 
 // Range is the primary key or UNIQUE key that a non-bitmap scan reads with,
@@ -392,41 +493,75 @@ func (s *Scan) keyOrder() (cols []keyColumn, one []bool) {
 	return cols, one
 }
 
-// reads returns all EXPLAIN Read rows for s: of a bitmap scan, the primary
-// key first, then the UNIQUE constraints, and then the indexes.
+// reads returns all EXPLAIN Read rows for s: merged within the occurrence
+// (optional AND, scope precedence FULL > ADAPTIVE > CANDIDATES) and sorted by
+// key rank, key name, and then length of range_columns ascending.
 func (s *Scan) reads() []Read {
 	if s.Bitmap == nil {
+		if len(s.RangeWidths) > 0 {
+			raw := make([]Read, 0, len(s.RangeWidths))
+			for _, rw := range s.RangeWidths {
+				if rw.Source != nil {
+					raw = append(raw, rw.Source.toRead())
+				}
+			}
+			return dedupAndSortReads(raw)
+		}
 		return []Read{{ReadName: s.ReadName()}}
 	}
-	out := make([]Read, 0, len(s.Bitmap.Uniques)+len(s.Bitmap.Reads)+1)
-	if s.Bitmap.PKSource != nil {
-		out = append(out, Read{ReadName: s.Bitmap.PKSource.ReadName(), Optional: s.Bitmap.PKSource.Optional})
+	b := s.Bitmap
+	raw := make([]Read, 0, len(b.Uniques)+len(b.Reads)+len(b.OrderWidths)+len(b.PullBacks)+len(b.LinkFallbacks)+2)
+	if b.PKSource != nil {
+		raw = append(raw, b.PKSource.toRead())
 	}
-	for _, r := range slices.Concat(s.Bitmap.Uniques, s.Bitmap.Reads) {
-		out = append(out, Read{ReadName: r.ReadName(), Optional: r.Optional})
+	if b.PKFallbackSource != nil {
+		raw = append(raw, b.PKFallbackSource.toRead())
 	}
-	return out
+	for _, ow := range b.OrderWidths {
+		if ow.Source != nil {
+			raw = append(raw, ow.Source.toRead())
+		}
+	}
+	for _, r := range b.Uniques {
+		raw = append(raw, r.toRead())
+	}
+	for _, r := range b.Reads {
+		raw = append(raw, r.toRead())
+	}
+	for _, r := range b.PullBacks {
+		raw = append(raw, r.toRead())
+	}
+	for _, r := range b.LinkFallbacks {
+		raw = append(raw, r.toRead())
+	}
+	return dedupAndSortReads(raw)
+}
+
+func firstReadMatching(reads []Read, rn catalog.ReadName) int {
+	for i, r := range reads {
+		if r.KeyType == rn.KeyType && r.KeyName == rn.KeyName {
+			return i
+		}
+	}
+	return -1
 }
 
 // topRead returns the index in the reads of the scan s of its top-level
-// read: the read whose order gives the rows of s in the order of ORDER BY,
-// or else the read of the primary key, or else the first read. An order by
-// a column of a link takes the rows of s through the read of the link on
-// s. The other reads of a bitmap scan only filter the rows by WHERE.
+// read: the shortest-width read whose order gives the rows of s in the order
+// of ORDER BY, or else the first read (PRIMARY_KEY first for a heap page).
 func (s *Scan) topRead() int {
 	b := s.Bitmap
 	if b == nil {
 		return 0
 	}
+	reads := s.reads()
 	if b.OrderByKey {
-		i := slices.Index(b.Uniques, b.OrderSource)
-		if i < 0 {
-			return 0
+		rn := catalog.ReadName{}
+		rn.KeyType, rn.KeyName, _ = catalog.KeyName(s.Table.Def, b.OrderKey, 0)
+		if i := firstReadMatching(reads, rn); i >= 0 {
+			return i
 		}
-		if b.PKSource != nil {
-			i++
-		}
-		return i
+		return 0
 	}
 	var top *ScanRead
 	switch {
@@ -442,37 +577,32 @@ func (s *Scan) topRead() int {
 			}
 		}
 	}
-	if top == nil || top == b.PKSource {
+	if top == nil {
 		return 0
 	}
-	i := slices.Index(b.Reads, top)
-	if i < 0 {
-		return 0
+	if i := firstReadMatching(reads, top.ReadName()); i >= 0 {
+		return i
 	}
-	i += len(b.Uniques)
-	if b.PKSource != nil {
-		i++
-	}
-	return i
+	return 0
 }
 
 // sortRead returns the place plus one in the ORDER BY of the scan s of the
-// index whose read is the i-th read of s, or 0 when s does not order its rows
-// by the values of that index.
+// index whose read is the i-th read of s (only on the shortest width when a
+// key appears with multiple widths), or 0 otherwise.
 func (s *Scan) sortRead(i int) int {
 	b := s.Bitmap
-	if b == nil {
+	if b == nil || len(b.OrderBy) == 0 {
 		return 0
 	}
-	i -= len(b.Uniques)
-	if b.PKSource != nil {
-		i--
-	}
-	if i < 0 || i >= len(b.Reads) {
+	reads := s.reads()
+	if i < 0 || i >= len(reads) {
 		return 0
 	}
 	for j, oc := range b.OrderBy {
-		if oc.Source == b.Reads[i] {
+		if oc.Source == nil {
+			continue
+		}
+		if firstReadMatching(reads, oc.Source.ReadName()) == i {
 			return j + 1
 		}
 	}
@@ -512,6 +642,7 @@ func buildScan(t bind.Table, tableAt int, where *bind.Expr, order []bind.SortKey
 	}
 	scan.at, scan.TermBounds, scan.Semis = at, termBounds(&scan.Table, at, where), semisOf(conds, at)
 	scan.folded = collectFolded(&scan.Table, at, where)
+	scan.finalizeRangeReads()
 	return scan
 }
 

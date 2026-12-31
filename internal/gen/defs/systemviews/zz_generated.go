@@ -1435,13 +1435,14 @@ type ExplainRow[V any] struct {
 	RangeColumns V // range_columns Array(STRING)
 	Path         V // path Nullable(STRING)
 	Optional     V // optional BOOL
+	ReadScope    V // read_scope STRING
 	SortBranch   V // sort_branch Nullable(STRING)
 	KeyOrdered   V // key_ordered Nullable(BOOL)
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r ExplainRow[V]) Values() []V {
-	return []V{r.ObjectType, r.SchemaName, r.ObjectName, r.KeyType, r.KeyName, r.RangeColumns, r.Path, r.Optional, r.SortBranch, r.KeyOrdered}
+	return []V{r.ObjectType, r.SchemaName, r.ObjectName, r.KeyType, r.KeyName, r.RangeColumns, r.Path, r.Optional, r.ReadScope, r.SortBranch, r.KeyOrdered}
 }
 
 type viewEntry struct {
@@ -2158,6 +2159,7 @@ var explainColumns = []Column{
 	{name: "range_columns", typeName: "Array(STRING)", typ: sqltypes.Array, element: sqltypes.String, description: "The columns that narrow the range that it reads, in order. An empty array means that no condition narrows the range"},
 	{name: "path", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "Which read of the statement the row shows. For an object that the statement names, its alias, or its name when it has no alias. For a path, the path, such as `e.manager.manager`. `NULL` for a read of a check of a `LINK`, and for the read of the DLQ by `REDRIVE` and `DELETE FROM dead_letters()`"},
 	{name: "optional", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether only an `OPTIONAL` term of `WHERE` makes the read, so that the omission of a parameter skips it"},
+	{name: "read_scope", typeName: "STRING", typ: sqltypes.String, description: "How much of the key the read can cover: `'RANGE'` when conditions narrow it by `range_columns`; otherwise `'FULL'` when it can cover the whole key whatever the row counts are, `'ADAPTIVE'` when the row counts at run time can decide whether it covers the whole key, and `'CANDIDATES'` when it reads only the entries of rows that the rest of the statement selects"},
 	{name: "sort_branch", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The label of the branch of `ORDER BY SWITCH` whose order the read gives. `NULL` for the other reads"},
 	{name: "key_ordered", typeName: "Nullable(BOOL)", typ: sqltypes.Bool, nullable: true, description: "For the read of the top level of `EXPLAIN <SELECT>` with `page_size > 0`, whether the read gives the rows in the order of its key, so that it stops at the end of a page. `NULL` for the other reads"},
 }

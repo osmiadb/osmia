@@ -36,7 +36,7 @@ type BitmapScanOptions struct {
 	// no row of the scan holds NULL in the columns of the constraint.
 	OrderByKey  bool
 	OrderPKDesc bool
-	KeyRange    Range
+	KeyRange    Selection
 	KeySource   catalog.ReadSource
 	// PKSource attributes the reads of table_row of a cross-link scan of a
 	// table without bitmap indexes.
@@ -112,11 +112,15 @@ func scanBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, ne
 			if src == nil {
 				src = opts.RowSource
 			}
-			_, err := scanPage(tx, acct, t, opts.KeyRange, need, src, PageScanOptions{
+			keyRange := opts.KeyRange
+			if keyRange == nil {
+				keyRange = Range{Key: catalog.PKKey()}
+			}
+			_, err := scanPage(tx, acct, t, keyRange, need, src, PageScanOptions{
 				Reverse:    opts.OrderPKDesc,
 				LazyLinks:  opts.LazyLinks,
 				ScanLimit:  UnlimitedPageScan(),
-				NonNullKey: opts.KeyRange.Key.Kind() == catalog.UniqueKeyKind,
+				NonNullKey: keyRange.selectionKey().Kind() == catalog.UniqueKeyKind,
 			}, out.pageSink())
 			return err
 		}
@@ -127,12 +131,16 @@ func scanBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, ne
 		if src == nil {
 			src = opts.RowSource
 		}
-		_, err := scanPage(tx, acct, t, opts.KeyRange, need, src, PageScanOptions{
+		keyRange := opts.KeyRange
+		if keyRange == nil {
+			keyRange = Range{Key: catalog.PKKey()}
+		}
+		_, err := scanPage(tx, acct, t, keyRange, need, src, PageScanOptions{
 			Reverse:    opts.OrderPKDesc,
 			Where:      opts.Where,
 			LazyLinks:  opts.LazyLinks,
 			ScanLimit:  UnlimitedPageScan(),
-			NonNullKey: opts.KeyRange.Key.Kind() == catalog.UniqueKeyKind,
+			NonNullKey: keyRange.selectionKey().Kind() == catalog.UniqueKeyKind,
 		}, out.pageSink())
 		return err
 	}
@@ -173,11 +181,17 @@ func scanBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, ne
 			return err
 		}
 	}
+	rowSource := opts.RowSource
+	if st.driverSource != nil {
+		rowSource = st.driverSource
+	} else if st.localBM == nil && len(st.probes) > 0 && st.probes[0].hops[0].FallbackSource != nil {
+		rowSource = st.probes[0].hops[0].FallbackSource
+	}
 	rowNeed := probeNeed(len(t.Def.Columns), need, st.probes)
 	reader := cells.New(tx, acct)
 	fetchAndEmit := func(rowID ids.RowID) (bool, error) {
 		if cover != nil {
-			row, size, err := cover.row(tx, opts.RowSource, rowID, nil, nil)
+			row, size, err := cover.row(tx, rowSource, rowID, nil, nil)
 			if err != nil {
 				return false, err
 			}
@@ -191,7 +205,7 @@ func scanBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, ne
 		if err != nil {
 			return false, err
 		}
-		pkBytes, found, err := tx.Get(opts.RowSource, mapKey)
+		pkBytes, found, err := tx.Get(rowSource, mapKey)
 		if err != nil {
 			return false, err
 		}
@@ -202,7 +216,7 @@ func scanBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, ne
 		copy(rowKey, rowPrefix)
 		copy(rowKey[len(rowPrefix):], pkBytes)
 
-		rowVal, found, err := tx.Get(opts.RowSource, rowKey)
+		rowVal, found, err := tx.Get(rowSource, rowKey)
 		if err != nil {
 			return false, err
 		}
@@ -240,7 +254,7 @@ func scanBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, ne
 	}
 
 	if isAny && cover == nil && opts.Columnar != nil {
-		return colscan.ScanBitmapColumnar(tx, acct, t, kt, rowNeed, opts.RowSource, opts.Columnar, opts.Unordered, st.localBM, probesMatchRowID, func(rowID ids.RowID) (bool, error) {
+		return colscan.ScanBitmapColumnar(tx, acct, t, kt, rowNeed, rowSource, opts.Columnar, opts.Unordered, st.localBM, probesMatchRowID, func(rowID ids.RowID) (bool, error) {
 			return fetchAndEmit(rowID)
 		}, anyOut.sendRow)
 	}
@@ -293,7 +307,11 @@ func streamLazyLinkOrigin(
 		if err != nil {
 			return err
 		}
-		cs := NewClippedScan(tx, hop0.PKSource, fullSpan, false)
+		streamSrc := hop0.FallbackSource
+		if streamSrc == nil {
+			streamSrc = hop0.PKSource
+		}
+		cs := NewClippedScan(tx, streamSrc, fullSpan, false)
 		_, err = cs.Run(func(key, value []byte) error {
 			cs.Touch(key)
 			size := int(rowvalue.CountedSize(key, value))
@@ -366,8 +384,12 @@ func streamLazyLinkOrigin(
 	}
 	spans = append(spans, nonNullSp)
 
+	streamSrc := hop0.FallbackSource
+	if streamSrc == nil {
+		streamSrc = idxCol0.Source
+	}
 	for _, sp := range spans {
-		cs := NewClippedScan(tx, idxCol0.Source, sp, false)
+		cs := NewClippedScan(tx, streamSrc, sp, false)
 		stopped, scanErr := cs.Run(func(key, value []byte) error {
 			cs.Touch(key)
 			entryBytes := len(key) + len(value)
@@ -559,13 +581,7 @@ func scanNoBitmapCrossLink(tx source.ScanSource, acct *account.Statement, t code
 		return nil
 	}
 
-	var driverPullable bool
-	switch driver.(type) {
-	case *uniqueHopTarget:
-		driverPullable = true
-	case *bitmapHopTarget:
-		driverPullable = driver.targetCard() <= crossLinkNoLocalPullLimit
-	}
+	driverPullable := driver.targetCard() <= crossLinkNoLocalPullLimit
 	canPullDriver := driverHop0.PKPrefix && driverPullable && len(driverPred.Link.Hops) == 1 && !driverHop0.Nullable
 	if canPullDriver {
 		for i := range evals {
@@ -659,7 +675,11 @@ func scanNoBitmapCrossLink(tx source.ScanSource, acct *account.Statement, t code
 		return err
 	}
 	rowNeed := probeNeed(len(t.Def.Columns), need, probes)
-	cs := NewClippedScan(tx, driverHop0.PKSource, fullSpan, opts.OrderPKDesc)
+	lazySrc := driverHop0.FallbackSource
+	if lazySrc == nil {
+		lazySrc = fallbackSrc
+	}
+	cs := NewClippedScan(tx, lazySrc, fullSpan, opts.OrderPKDesc)
 	_, err = cs.Run(func(key, value []byte) error {
 		cs.Touch(key)
 		size := int(rowvalue.CountedSize(key, value))

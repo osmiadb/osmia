@@ -100,7 +100,7 @@ func TestUniqueOrderTokensPastAPassedRowHoldEachItem(t *testing.T) {
 		for _, r := range slices.SortedFunc(slices.Values(kept), q.order) {
 			want = append(want, r.id)
 		}
-		if top := topExplainRow(explainPath(t, tbl, kv, proj, q.sql, nil)); top == nil || top[3].AsString() != catalog.KeyTypeUnique || !top[9].AsBool() {
+		if top := topExplainRow(explainPath(t, tbl, kv, proj, q.sql, nil)); top == nil || top[3].AsString() != catalog.KeyTypeUnique || !top[10].AsBool() {
 			t.Fatalf("EXPLAIN %s shows the top read %v, want the order of a UNIQUE constraint", q.sql, top)
 		}
 		for _, limit := range []int64{1, 200, 700} {
@@ -217,7 +217,7 @@ func TestUniqueOrderWithExpressionsAfterItEvaluatesThemOnRowsOfWhereOnly(t *test
 		for _, r := range slices.SortedFunc(slices.Values(slices.DeleteFunc(slices.Clone(rows), func(r exprRow) bool { return !q.keep(r) })), q.order) {
 			want = append(want, r.id)
 		}
-		if top := topExplainRow(explainPath(t, tbl, kv, proj, q.sql, nil)); top != nil && top[3].AsString() == catalog.KeyTypeUnique && top[9].AsBool() {
+		if top := topExplainRow(explainPath(t, tbl, kv, proj, q.sql, nil)); top != nil && top[3].AsString() == catalog.KeyTypeUnique && top[10].AsBool() {
 			t.Fatalf("EXPLAIN %s shows the top read %v in the order of a UNIQUE constraint", q.sql, top)
 		}
 		for _, limit := range []int64{1, 2, 0} {

@@ -1448,9 +1448,10 @@ func (p *lazyLinkProbe) probeFirstHopVals(tx source.ScanSource, acct *account.St
 //     (or crossLinkNoLocalPullLimit when localBM == nil) and will be evaluated
 //     lazily with memoized PeekRowID as candidates stream.
 type adaptiveLinkState struct {
-	empty   bool
-	localBM *trackedbm.Bitmap
-	probes  []*lazyLinkProbe
+	empty        bool
+	localBM      *trackedbm.Bitmap
+	driverSource catalog.ReadSource
+	probes       []*lazyLinkProbe
 }
 
 func (s *adaptiveLinkState) release() {
@@ -1483,7 +1484,6 @@ func (hopTargetSkip) hopChainTarget()  {}
 type matchedHopTarget interface {
 	hopChainTarget
 	matchedHopTarget()
-	hopRank() int
 	predOf() AdaptiveLinkPred
 	targetCard() uint64
 	release()
@@ -1493,9 +1493,6 @@ type matchedHopTarget interface {
 }
 
 func compareHopSelectivity(a, b matchedHopTarget) int {
-	if ra, rb := a.hopRank(), b.hopRank(); ra != rb {
-		return cmp.Compare(ra, rb)
-	}
 	return cmp.Compare(a.targetCard(), b.targetCard())
 }
 
@@ -1506,7 +1503,6 @@ type uniqueHopTarget struct {
 
 func (uniqueHopTarget) hopChainTarget()             {}
 func (uniqueHopTarget) matchedHopTarget()           {}
-func (*uniqueHopTarget) hopRank() int               { return 0 }
 func (u *uniqueHopTarget) predOf() AdaptiveLinkPred { return u.pred }
 func (u *uniqueHopTarget) targetCard() uint64       { return uint64(len(u.pks)) }
 func (*uniqueHopTarget) release()                   {}
@@ -1530,7 +1526,6 @@ type bitmapHopTarget struct {
 
 func (bitmapHopTarget) hopChainTarget()             {}
 func (bitmapHopTarget) matchedHopTarget()           {}
-func (*bitmapHopTarget) hopRank() int               { return 1 }
 func (b *bitmapHopTarget) predOf() AdaptiveLinkPred { return b.pred }
 
 func (b *bitmapHopTarget) targetCard() uint64 {
@@ -1626,6 +1621,22 @@ func evalHopChainTarget(
 	return res, nil
 }
 
+func linkDriverSource(hops []scanplan.LinkHop[codec.Table, catalog.ReadSource]) catalog.ReadSource {
+	if len(hops) == 0 {
+		return nil
+	}
+	h0 := hops[0]
+	if h0.PKSource != nil {
+		return h0.PKSource
+	}
+	for _, c := range h0.Cols {
+		if src, ok := c.ReadSource(); ok && src != nil {
+			return src
+		}
+	}
+	return h0.FallbackSource
+}
+
 // prepareAdaptiveLinks evaluates whereExpr (when non-nil) and lazyLinks on
 // table t (which has HasPublicBitmapIndexes(t.Def) == true), comparing exact
 // RoaringBitmap cardinalities |B_local| vs |B_target| to decide per predicate
@@ -1686,15 +1697,10 @@ func prepareAdaptiveLinks(tx source.ScanSource, acct, scope *account.Statement, 
 
 	for _, el := range evals {
 		var pullBack bool
-		switch el.(type) {
-		case *uniqueHopTarget:
-			pullBack = true
-		case *bitmapHopTarget:
-			if st.localBM != nil {
-				pullBack = el.targetCard() <= st.localBM.Cardinality()
-			} else {
-				pullBack = el.targetCard() <= crossLinkNoLocalPullLimit
-			}
+		if st.localBM != nil {
+			pullBack = el.targetCard() <= st.localBM.Cardinality()
+		} else {
+			pullBack = el.targetCard() <= crossLinkNoLocalPullLimit
 		}
 		if pullBack {
 			pulled, err := el.pullBack(tx, acct, scope, el.predOf().unsetMatches(), scannedBytes)
@@ -1706,6 +1712,7 @@ func prepareAdaptiveLinks(tx source.ScanSource, acct, scope *account.Statement, 
 			}
 			if st.localBM == nil {
 				st.localBM = pulled
+				st.driverSource = linkDriverSource(el.predOf().Link.Hops)
 			} else {
 				err := st.localBM.And(pulled)
 				pulled.Release()

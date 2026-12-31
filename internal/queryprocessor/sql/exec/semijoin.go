@@ -440,11 +440,22 @@ var pullSeed = maphash.MakeSeed()
 
 // bitmapPageCount returns the scan of chooseBitmap for the scan s by
 // access.ScanBitmapPage with the options opts.
-func (sp *semiPlanner) bitmapPageCount(s *plan.Scan, opts access.BitmapPageOptions) bitmapCount {
+func (sp *semiPlanner) bitmapPageCount(s *plan.Scan, tbl codec.Table, opts access.BitmapPageOptions) bitmapCount {
+	useKeys := s.Bitmap != nil && s.Bitmap.ExtraNullWhere == nil
 	return scanCount(func(tx source.ScanSource, acct *account.Statement, where access.BitmapPredicate, row func() bool) error {
 		o := opts
 		o.Where, o.ScanLimit, o.Want, o.Residual, o.Columns, o.Columnar = where, countScanLimit(o.ScanLimit), opt.None[uint64](), false, []int{}, nil
-		_, err := access.ScanBitmapPage(tx, acct, sp.tables.table(s.Table.TableRef), codec.None(), o, func(codec.Row, int) (access.PageAction, error) {
+		if useKeys {
+			keys, rest, err := access.TakeKeys(tbl, acct, catalog.IndexKey(o.OrderIndexID), where)
+			if err != nil {
+				return err
+			}
+			if ks, ok := keys.Get(); ok && ks.IsEmpty() {
+				return nil
+			}
+			o.Keys, o.Where = keys, rest
+		}
+		_, err := access.ScanBitmapPage(tx, acct, tbl, codec.None(), o, func(codec.Row, int) (access.PageAction, error) {
 			return pageAction(row()), nil
 		})
 		return err
@@ -465,13 +476,13 @@ func (sp *semiPlanner) crossLinkPageCount(s *plan.Scan, opts access.CrossLinkPag
 }
 
 // pageCount returns the scan of chooseBitmap for the scan s by
-// access.ScanPage of the range rng through the source src, with the
+// access.ScanPage of the selection sel through the source src, with the
 // options opts.
-func (sp *semiPlanner) pageCount(s *plan.Scan, rng access.Range, src catalog.ReadSource, opts access.PageScanOptions) bitmapCount {
+func (sp *semiPlanner) pageCount(s *plan.Scan, sel access.Selection, src catalog.ReadSource, opts access.PageScanOptions) bitmapCount {
 	return scanCount(func(tx source.ScanSource, acct *account.Statement, where access.BitmapPredicate, row func() bool) error {
 		o := opts
 		o.Where, o.ScanLimit = where, countScanLimit(o.ScanLimit)
-		_, err := access.ScanPage(tx, acct, sp.tables.table(s.Table.TableRef), rng, codec.None(), src, o, func(codec.Row, int) (access.PageAction, error) {
+		_, err := access.ScanPage(tx, acct, sp.tables.table(s.Table.TableRef), sel, codec.None(), src, o, func(codec.Row, int) (access.PageAction, error) {
 			return pageAction(row()), nil
 		})
 		return err

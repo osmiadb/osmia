@@ -118,11 +118,18 @@ func (e *rdNodeEnv) explain(t *testing.T, ten string, spec *rdStmtSpec, pageSize
 			rcols[j] = el.AsString()
 		}
 		order := plan.NotPaged
-		if !row[9].IsNull() {
+		if !row[10].IsNull() {
 			order = plan.HeapPage
-			if row[9].AsBool() {
+			if row[10].AsBool() {
 				order = plan.KeyOrderedPage
 			}
+		}
+		var scope plan.ReadScope
+		switch str(row[8]) {
+		case "ADAPTIVE":
+			scope = plan.ScopeAdaptive
+		case "CANDIDATES":
+			scope = plan.ScopeCandidates
 		}
 		out[i] = plan.Read{
 			ReadName: catalog.ReadName{
@@ -135,7 +142,8 @@ func (e *rdNodeEnv) explain(t *testing.T, ten string, spec *rdStmtSpec, pageSize
 				Path:         str(row[6]),
 			},
 			Optional:   row[7].AsBool(),
-			SortBranch: str(row[8]),
+			Scope:      scope,
+			SortBranch: str(row[9]),
 			Order:      order,
 		}
 	}

@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/testkit/workmeter"
 )
 
@@ -351,4 +352,190 @@ func TestWorkReadUnnarrowedControlGrows(t *testing.T) {
 	if rLarge.total() < 5*rSmall.total() {
 		t.Fatalf("control %s: large reads %d < 5 * small reads %d", sql, rLarge.total(), rSmall.total())
 	}
+}
+
+func seedCompWorkReadTable(t *testing.T, rowCount int, withIDIndex bool) (*Processor, *workReadStorage) {
+	t.Helper()
+	p := newEnv(t, true).start(t, &fixedClock{t0})
+	idxSQL := "INDEX (k)"
+	if withIDIndex {
+		idxSQL = "INDEX (id)"
+	}
+	batch(t, p, step("CREATE TABLE comp_items (id INT64, k INT64, u1 INT64, u2 INT64, PRIMARY KEY (id, k), UNIQUE (u1, u2), "+idxSQL+")"))
+	const chunkSize = 200
+	for start := 1; start <= rowCount; start += chunkSize {
+		end := min(start+chunkSize-1, rowCount)
+		var b strings.Builder
+		b.WriteString("INSERT INTO comp_items (id, k, u1, u2) VALUES ")
+		for i := start; i <= end; i++ {
+			if i > start {
+				b.WriteString(", ")
+			}
+			fmt.Fprintf(&b, "(%d, %d, %d, %d)", i, i, i, i)
+		}
+		batch(t, p, step(b.String()))
+	}
+	counter := &workReadStorage{Storage: p.storage}
+	p.storage = counter
+	return p, counter
+}
+
+func seedStatusWorkReadTable(t *testing.T, fillerCount int) (*Processor, *workReadStorage) {
+	t.Helper()
+	p := newEnv(t, true).start(t, &fixedClock{t0})
+	batch(t, p, step("CREATE TABLE st_items (id INT64, status STRING, PRIMARY KEY (id), INDEX (status))"))
+	const chunkSize = 500
+	id := 1
+	// Seed fillers strictly before 'm0' ('a%06d') so an unnarrowed forward walk
+	// must scan all filler rows before reaching the matching rows.
+	for start := 0; start < fillerCount; start += chunkSize {
+		end := min(start+chunkSize, fillerCount)
+		var b strings.Builder
+		b.WriteString("INSERT INTO st_items (id, status) VALUES ")
+		for i := start; i < end; i++ {
+			if i > start {
+				b.WriteString(", ")
+			}
+			fmt.Fprintf(&b, "(%d, 'a%06d')", id, i)
+			id++
+		}
+		batch(t, p, step(b.String()))
+	}
+	for _, st := range []string{"m0", "m1"} {
+		for start := 0; start < 750; start += chunkSize {
+			end := min(start+chunkSize, 750)
+			var b strings.Builder
+			b.WriteString("INSERT INTO st_items (id, status) VALUES ")
+			for i := start; i < end; i++ {
+				if i > start {
+					b.WriteString(", ")
+				}
+				fmt.Fprintf(&b, "(%d, '%s')", id, st)
+				id++
+			}
+			batch(t, p, step(b.String()))
+		}
+	}
+	counter := &workReadStorage{Storage: p.storage}
+	p.storage = counter
+	return p, counter
+}
+
+func TestWorkReadOrOrderByAndCompositeKeyRangesStayFlat(t *testing.T) {
+	sizes := workmeter.Sizes{Small: 200, Large: 2000}
+
+	for _, tc := range []struct {
+		name        string
+		withIDIndex bool
+	}{
+		{"OrOrderBy_WithIDIndex", true},
+		{"OrOrderBy_WithKIndex", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workmeter.Check(t, "storage reads", sizes, workmeter.Flat{Slack: 2}, func(n int) uint64 {
+				p, counter := seedCompWorkReadTable(t, n, tc.withIDIndex)
+				res, reads := runWorkReadQuery(t, p, counter, "SELECT id, k FROM comp_items WHERE (id = 20 OR id = 30) ORDER BY id")
+				if len(res.Rows) != 2 || res.Rows[0][0].AsInt64() != 20 || res.Rows[1][0].AsInt64() != 30 {
+					t.Fatalf("%s (n=%d): unexpected rows %v", tc.name, n, res.Rows)
+				}
+				t.Logf("%s n=%d: reads=%+v", tc.name, n, reads)
+				return reads.total()
+			})
+		})
+	}
+
+	compCases := []struct {
+		name     string
+		sql      string
+		wantRows int
+	}{
+		{"PK_IN", "SELECT id, k FROM comp_items WHERE id IN (20, 30) ORDER BY id, k", 2},
+		{"PK_NotDistinct", "SELECT id, k FROM comp_items WHERE id IS NOT DISTINCT FROM 20 AND k = 20 ORDER BY id, k", 1},
+		{"PK_Has", "SELECT id, k FROM comp_items WHERE has(ARRAY[20, 30], id) ORDER BY id, k", 2},
+		{"PK_OR", "SELECT id, k FROM comp_items WHERE (id = 20 AND k = 20) OR (id = 30 AND k = 30) ORDER BY id, k", 2},
+		{"UQ_IN", "SELECT u1, u2 FROM comp_items WHERE u1 IN (20, 30) ORDER BY u1, u2", 2},
+		{"UQ_NotDistinct", "SELECT u1, u2 FROM comp_items WHERE u1 IS NOT DISTINCT FROM 20 AND u2 = 20 ORDER BY u1, u2", 1},
+		{"UQ_Has", "SELECT u1, u2 FROM comp_items WHERE has(ARRAY[20, 30], u1) ORDER BY u1, u2", 2},
+		{"UQ_OR", "SELECT u1, u2 FROM comp_items WHERE (u1 = 20 AND u2 = 20) OR (u1 = 30 AND u2 = 30) ORDER BY u1, u2", 2},
+	}
+	for _, tc := range compCases {
+		t.Run(tc.name, func(t *testing.T) {
+			workmeter.Check(t, "key reads", sizes, workmeter.Flat{Slack: 4}, func(n int) uint64 {
+				p, counter := seedCompWorkReadTable(t, n, false)
+				res, reads := runWorkReadQuery(t, p, counter, tc.sql)
+				if len(res.Rows) != tc.wantRows {
+					t.Fatalf("%s (n=%d): len(rows)=%d, want %d", tc.name, n, len(res.Rows), tc.wantRows)
+				}
+				if reads.total() == 0 {
+					t.Fatalf("%s (n=%d): reads=0", tc.name, n)
+				}
+				t.Logf("%s n=%d: reads=%+v", tc.name, n, reads)
+				return reads.total()
+			})
+			workmeter.Check(t, "empty seeks", sizes, workmeter.Flat{Slack: 4}, func(n int) uint64 {
+				p, counter := seedCompWorkReadTable(t, n, false)
+				_, reads := runWorkReadQuery(t, p, counter, tc.sql)
+				return reads.emptySeeks
+			})
+		})
+	}
+
+	// Missing-key seek control: unnarrowed OR against non-indexed expression grows.
+	const missingCtrl = "SELECT id, k FROM comp_items WHERE id = 999999 OR (k % 100000 = 1)"
+	pS, cS := seedCompWorkReadTable(t, sizes.Small, false)
+	_, rS := runWorkReadQuery(t, pS, cS, missingCtrl)
+	pL, cL := seedCompWorkReadTable(t, sizes.Large, false)
+	_, rL := runWorkReadQuery(t, pL, cL, missingCtrl)
+	t.Logf("missing-key wide control: n=%d -> %d (%+v), n=%d -> %d (%+v)", sizes.Small, rS.total(), rS, sizes.Large, rL.total(), rL)
+	if rL.total() < 5*rS.total() {
+		t.Fatalf("missing-key control: large reads %d < 5 * small reads %d", rL.total(), rS.total())
+	}
+}
+
+func TestWorkReadStatusInOrderLimitAndPageStayFlat(t *testing.T) {
+	sizes := workmeter.Sizes{Small: 1000, Large: 10000}
+	const limitSQL = "SELECT id, status FROM st_items WHERE status IN ('m0', 'm1') ORDER BY status, id LIMIT 3"
+	const pageSQL = "SELECT id, status FROM st_items WHERE status IN ('m0', 'm1') ORDER BY status, id"
+
+	workmeter.Check(t, "limit reads", sizes, workmeter.Flat{Slack: 64}, func(n int) uint64 {
+		p, counter := seedStatusWorkReadTable(t, n)
+		res, reads := runWorkReadQuery(t, p, counter, limitSQL)
+		want := []int64{int64(n + 1), int64(n + 2), int64(n + 3)}
+		if len(res.Rows) != 3 {
+			t.Fatalf("LIMIT n=%d: len(rows)=%d, want 3", n, len(res.Rows))
+		}
+		for i, w := range want {
+			if got := res.Rows[i][0].AsInt64(); got != w {
+				t.Fatalf("LIMIT n=%d row %d: id=%d, want %d", n, i, got, w)
+			}
+		}
+		t.Logf("status IN LIMIT n=%d: reads=%+v", n, reads)
+		return reads.total()
+	})
+
+	workmeter.Check(t, "page reads", sizes, workmeter.Flat{Slack: 64}, func(n int) uint64 {
+		p, counter := seedStatusWorkReadTable(t, n)
+		counter.reset()
+		var sk rdSink
+		res, err := p.QueryPage(t.Context(), tenant.Key{}, pageSQL, nil, 3, "", &sk)
+		if err != nil {
+			t.Fatalf("QueryPage n=%d: %v", n, err)
+		}
+		tok := res.Next
+		reads := counter.counts()
+		want := []int64{int64(n + 1), int64(n + 2), int64(n + 3)}
+		if len(sk.rows) != 3 {
+			t.Fatalf("PAGE n=%d: len(rows)=%d, want 3", n, len(sk.rows))
+		}
+		for i, w := range want {
+			if got := sk.rows[i][0].AsInt64(); got != w {
+				t.Fatalf("PAGE n=%d row %d: id=%d, want %d", n, i, got, w)
+			}
+		}
+		if tok == "" {
+			t.Fatalf("PAGE n=%d: empty next page token", n)
+		}
+		t.Logf("status IN PAGE n=%d: reads=%+v", n, reads)
+		return reads.total()
+	})
 }

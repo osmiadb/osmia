@@ -134,7 +134,8 @@ func TestTheKeysOfARangeFollowItsValuesAndBounds(t *testing.T) {
 			r:    Range{Columns: []Column{eq(is(i(1))), {Within: []Interval{{Lo: s("a"), Hi: s("b")}}}}},
 			want: keys(pair(span(i(1), s("a"))[0], span(i(1), s("b"))[1])),
 		},
-		{name: "a = 1 within [5, 6]: the values of equality alone", r: Range{Columns: []Column{{Equal: [][]types.Value{is(i(1))}, Within: []Interval{{Lo: i(5), Hi: i(6)}}}}}, want: keys(span(i(1)))},
+		{name: "a = 1 within [5, 6]: empty", r: Range{Columns: []Column{{Equal: [][]types.Value{is(i(1))}, Within: []Interval{{Lo: i(5), Hi: i(6)}}}}}},
+		{name: "a IN (1, 5, 7) within [5, 6]: keeps 5", r: Range{Columns: []Column{{Equal: [][]types.Value{is(i(1), i(5), i(7))}, Within: []Interval{{Lo: i(5), Hi: i(6)}}}}}, want: keys(span(i(5)))},
 	} {
 		if got, err := spansOf(tbl, c.r); err != nil || !sameSpans(got, c.want) {
 			t.Errorf("the keys of %s = %x, %v; want %x", c.name, got, err, c.want)

@@ -358,7 +358,7 @@ func TestScaleBitmapKeyOrderPaginationDoesNotScanPrefix(t *testing.T) {
 				const sql = "SELECT id, pad FROM bmscale WHERE grp = 1 AND tag = 'hot' ORDER BY ord ASC"
 				cl.checkBoth(t, "EXPLAIN "+sql, nil, explainColumns, []*osmiav1.Row{
 					keyRead("bmscale", "INDEX", "grp", "grp"),
-					keyRead("bmscale", "INDEX", "ord"),
+					withScope(keyRead("bmscale", "INDEX", "ord"), "ADAPTIVE"),
 					keyRead("bmscale", "INDEX", "tag", "tag"),
 				}, true)
 

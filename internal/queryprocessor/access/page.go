@@ -292,21 +292,22 @@ func boundarySpan(t codec.Table, k catalog.Key, b *PageBoundary) (keyspace.Span,
 	return keyspace.Span{Start: key, End: codec.KeyAfter(key)}, nil
 }
 
-// ScanPage performs a key-ordered paginated scan over the spans of r in t.
+// ScanPage performs a key-ordered paginated scan over the spans of sel in t.
 // It clips spans against opts.Boundary, skips non-overlapping spans without
 // scanning or recording them, enforces the per-page scanned-byte cutoff
 // (reading the first entry unconditionally), supports 1-entry raw lookahead
 // excluded from the byte cutoff, and records only the touched half-open KV
 // range and fetched base row point reads in tx under src.
-func ScanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, r Range, need codec.Need, src catalog.ReadSource, opts PageScanOptions, fn func(row codec.Row, size int) (PageAction, error)) (PageScanResult, error) {
-	return scanPage(tx, acct, t, r, need, src, opts, anyPageSink{fn: fn})
+func ScanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, sel Selection, need codec.Need, src catalog.ReadSource, opts PageScanOptions, fn func(row codec.Row, size int) (PageAction, error)) (PageScanResult, error) {
+	return scanPage(tx, acct, t, sel, need, src, opts, anyPageSink{fn: fn})
 }
 
-func scanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, r Range, need codec.Need, src catalog.ReadSource, opts PageScanOptions, out pageRowSink) (PageScanResult, error) {
+func scanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, sel Selection, need codec.Need, src catalog.ReadSource, opts PageScanOptions, out pageRowSink) (PageScanResult, error) {
+	key := sel.selectionKey()
 	limitBytes, hasLimit := opts.ScanLimit.resolve().Get()
 	var clipLower, clipUpper []byte
 	if opts.Boundary != nil {
-		bSpan, err := boundarySpan(t, r.Key, opts.Boundary)
+		bSpan, err := boundarySpan(t, key, opts.Boundary)
 		if err != nil {
 			return PageScanResult{}, err
 		}
@@ -326,9 +327,9 @@ func scanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, r Ra
 	}
 
 	var entries *codec.EntryKeys
-	if r.Key.Kind() != catalog.PrimaryKeyKind {
+	if key.Kind() != catalog.PrimaryKeyKind {
 		var err error
-		entries, err = t.EntryKeysOf(r.Key)
+		entries, err = t.EntryKeysOf(key)
 		if err != nil {
 			return PageScanResult{}, err
 		}
@@ -413,7 +414,7 @@ func scanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, r Ra
 			return nil, err
 		}
 		if !found {
-			return nil, fmt.Errorf("the entry %x of the key %+v of the table %d has no row at %x", key, r.Key, t.Def.ID, rowKey)
+			return nil, fmt.Errorf("the entry %x of the key %+v of the table %d has no row at %x", key, sel.selectionKey(), t.Def.ID, rowKey)
 		}
 		return rowVal, nil
 	}
@@ -468,7 +469,7 @@ func scanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, r Ra
 		return true, nil
 	}
 
-	err := r.rangesOrder(t, acct, opts.Reverse, func(s keyspace.Span) error {
+	err := sel.spansOrder(t, acct, opts.Reverse, func(s keyspace.Span) error {
 		if !opts.Reverse && clipLower != nil {
 			if s.End != nil && bytes.Compare(s.End, clipLower) <= 0 {
 				return nil

@@ -61,8 +61,9 @@ func (e entryKeyLayout) between(vs []types.Value, lower, upper []scanplan.Bound[
 // scanEntries reads the rows of t in the ranges of r, a range of the
 // entries of a unique constraint, with the columns cols, in reverse order
 // when reverse is true.
-func scanEntries(tx source.ScanSource, acct *account.Statement, t codec.Table, r Range, cols []int, need codec.Need, src catalog.ReadSource, reverse bool, out rowSink) error {
-	e, err := t.EntryKeysOf(r.Key)
+func scanEntries(tx source.ScanSource, acct *account.Statement, t codec.Table, sel Selection, cols []int, need codec.Need, src catalog.ReadSource, reverse bool, out rowSink) error {
+	key := sel.selectionKey()
+	e, err := t.EntryKeysOf(key)
 	if err != nil {
 		return err
 	}
@@ -78,19 +79,19 @@ func scanEntries(tx source.ScanSource, acct *account.Statement, t codec.Table, r
 		}
 	}
 	reader := cells.New(tx, acct)
-	return scanKeys(tx, acct, t, r, src, reverse, func(key, _ []byte) (bool, error) {
-		if err := acct.Pass(len(key)); err != nil {
+	return scanKeys(tx, acct, t, sel, src, reverse, func(keyBytes, _ []byte) (bool, error) {
+		if err := acct.Pass(len(keyBytes)); err != nil {
 			return false, err
 		}
 		if cover != nil {
-			row, err := cover.row(e, key)
+			row, err := cover.row(e, keyBytes)
 			if err != nil {
 				return false, err
 			}
-			acct.AddScanBytes(uint64(len(key)))
-			return anyOut.sendRow(row, len(key))
+			acct.AddScanBytes(uint64(len(keyBytes)))
+			return anyOut.sendRow(row, len(keyBytes))
 		}
-		rowKey, err := e.RowKey(key)
+		rowKey, err := e.RowKey(keyBytes)
 		if err != nil {
 			return false, err
 		}
@@ -99,10 +100,10 @@ func scanEntries(tx source.ScanSource, acct *account.Statement, t codec.Table, r
 			return false, err
 		}
 		if !found {
-			return false, fmt.Errorf("the entry %x of the key %+v of the table %d has no row at %x", key, r.Key, t.Def.ID, rowKey)
+			return false, fmt.Errorf("the entry %x of the key %+v of the table %d has no row at %x", keyBytes, key, t.Def.ID, rowKey)
 		}
 		rowSize := int(rowvalue.CountedSize(rowKey, value))
-		acct.AddScanBytes(uint64(len(key) + rowSize))
+		acct.AddScanBytes(uint64(len(keyBytes) + rowSize))
 		return decodeSendRow(out, reader, t, rowKey, value, need, rowSize, nil)
 	})
 }

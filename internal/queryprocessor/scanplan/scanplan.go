@@ -169,7 +169,9 @@ func mapLinkColSource[S, R catalog.ReadSource](a LinkColSource[S], source func(S
 // link, which PKSource reads. Otherwise Cols reads each column of the link.
 // TargetPKSource reads the rows of Target by its primary key, and
 // TargetKeySource the key of Target that the link names: the primary key,
-// with the source TargetPKSource, or a UNIQUE constraint.
+// with the source TargetPKSource, or a UNIQUE constraint. FallbackSource
+// attributes an unnarrowed lazy-probe origin scan of the link's key when no
+// local filter narrows Origin.
 type LinkHop[T any, S catalog.ReadSource] struct {
 	Link            catalog.Link
 	Origin          T
@@ -180,6 +182,7 @@ type LinkHop[T any, S catalog.ReadSource] struct {
 	TargetPKSource  S
 	TargetKeySource S
 	Nullable        bool
+	FallbackSource  S
 }
 
 // MapHop returns h with each table converted by table and each source by
@@ -203,6 +206,7 @@ func MapHop[T, U any, S, R catalog.ReadSource](h LinkHop[T, S], table func(T) U,
 		TargetPKSource:  source(h.TargetPKSource),
 		TargetKeySource: source(h.TargetKeySource),
 		Nullable:        h.Nullable,
+		FallbackSource:  source(h.FallbackSource),
 	}
 }
 

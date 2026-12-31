@@ -993,6 +993,24 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 				t.Fatal(err)
 			}
 			requireNoViolations(t, vs)
+
+			first := []history.Op{ops[0], third, ops[1]}
+			first[1].ID, first[2].ID = 1, 2
+			vs, err = clockcheck.Check(clockcheck.Input{
+				CommitsByShard: map[ids.ShardID][]history.Commit{
+					shard0: {
+						{LSN: 1, Data: mustEncodeEntry(t, baseTime, baseTime, mustDescPut(t, csDLQ), logentry.StreamAppend{Stream: streamID, Position: 1, Events: [][]byte{mustStreamEvent(t, evID, 1, deadAt)}}, logentry.TablePut{Key: dlqKey, Value: dlqVal})},
+						{LSN: 2, Data: mustEncodeEntry(t, baseTime.Add(48*time.Hour), baseTime.Add(48*time.Hour), logentry.TableDelete{Key: dlqKey})},
+					},
+				},
+				Ops:       first,
+				CommitOps: candidates(map[checkcore.CommitRef][]int{{Shard: shard0, LSN: 1}: {0}, {Shard: shard0, LSN: 2}: {1, 2}}),
+				Lives:     lives,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireNoViolations(t, vs)
 		}
 	})
 

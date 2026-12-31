@@ -79,6 +79,10 @@ func TestSecondRunNeedsEveryCandidateBeforeIt(t *testing.T) {
 		keyedSend(0, 0, history.Unknown, ""),
 		keyedSend(1, 0, history.Fail, "NOT_NULL_VIOLATION"),
 	}, []int{0}))
+	// An OK answer after the start of a later send does not bound the commit.
+	late := keyedSend(0, 0, history.OK, "")
+	late.Ended = 5
+	requireNoViolations(t, run(t, []history.Op{late, keyedSend(1, 0, history.Fail, "NOT_NULL_VIOLATION")}, []int{0}))
 }
 
 func TestEpochEndNeedsEveryCandidateAfterTheRerun(t *testing.T) {

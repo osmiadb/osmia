@@ -270,6 +270,18 @@ func TestCommitOpsExcludesFailAndReplayedSends(t *testing.T) {
 		t.Fatalf("CommitOps(replayed) = (%v, %t), want ([0 2], true)", got2, ok)
 	}
 
+	// The one OK send of a key is the only candidate of its commit.
+	ops3 := []history.Op{send(0, history.OK, "", false), send(1, history.Unknown, "", false)}
+	tr3 := NewTracker(len(ops3))
+	tr3.idem.Marker[0], tr3.idem.Marker[1] = 1, 1
+	if err := GroupKeys(ops3, stmts[:2], tr3.Index()); err != nil {
+		t.Fatal(err)
+	}
+	tr3.RecordMarkerCommit(ops3, 10, 0)
+	if got5, ok := tr3.CommitOps(ops3, stmts[:2], 10); !ok || !slices.Equal(got5, []int{0}) {
+		t.Fatalf("CommitOps(executor) = (%v, %t), want ([0], true)", got5, ok)
+	}
+
 	// Multi-commit ambiguous sendsOf filters out Fail entries if present.
 	tr.sendsOf[11] = []int{0, 2}
 	tr.commitOp[11] = 0

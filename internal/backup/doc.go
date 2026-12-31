@@ -269,4 +269,7 @@
 // ref_lsn/catalog_version/shard_map_epoch lower bounds, applies FixupClone
 // with PausedAt set to the wall clock at command time, and publishes through
 // newdir.Staging.Commit.
+//
+// FixupClone derives the key-kind ranges it clears on Meta, Global, and every
+// tenant shard from the exhaustive clearedOnClone table.
 package backup

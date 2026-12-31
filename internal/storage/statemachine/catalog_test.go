@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -791,5 +792,196 @@ func TestCatalogChangesReopenAndInstallSnapshotResetFloor(t *testing.T) {
 				t.Fatalf("after install+apply: CatalogChangesSince(%d) = (%x, %t), want ([%x], true)", at, got, ok, post)
 			}
 		})
+	}
+}
+
+// TestCatalogChangesConcurrentWithApply exercises concurrent View opens and
+// CatalogChangesSince calls against Machine.Apply across point mutations,
+// ring wraparound evictions, and catalog range deletes.
+func TestCatalogChangesConcurrentWithApply(t *testing.T) {
+	const readers = 4
+	descKeys := make([][]byte, 8)
+	nameKeys := make([][]byte, 8)
+	for i := range 8 {
+		descKeys[i] = keyspace.DescriptorKey(ids.ObjectID(i + 1))
+		nameKeys[i] = keyspace.NameKey(1, fmt.Sprintf("t%d", i))
+	}
+
+	var entries [][]byte
+	model := map[string]string{}
+	modelAt := []map[string]string{maps.Clone(model)}
+	addEntry := func(muts ...logentry.Mutation) {
+		lsn := len(entries) + 1
+		entries = append(entries, mustEncode(t, logentry.Entry{
+			LeaderTime: ids.StampOf(t0.Add(time.Duration(lsn) * time.Microsecond)),
+			Mutations:  muts,
+		}))
+		for _, mut := range muts {
+			switch mut := mut.(type) {
+			case logentry.TablePut:
+				if logentry.ChangesCatalog(mut) {
+					model[string(mut.Key)] = string(mut.Value)
+				}
+			case logentry.TableDelete:
+				if logentry.ChangesCatalog(mut) {
+					delete(model, string(mut.Key))
+				}
+			case logentry.TableDeleteRange:
+				if logentry.ChangesCatalog(mut) {
+					lo, hi := string(mut.Lower), string(mut.Upper)
+					maps.DeleteFunc(model, func(k, _ string) bool {
+						return k >= lo && k < hi
+					})
+				}
+			case logentry.StreamAppend, logentry.StreamDelete:
+			}
+		}
+		modelAt = append(modelAt, maps.Clone(model))
+	}
+	burst := func(pool [][]byte, n int, tag string) []logentry.Mutation {
+		muts := make([]logentry.Mutation, n)
+		for i := range n {
+			muts[i] = logentry.TablePut{Key: pool[i%len(pool)], Value: fmt.Appendf(nil, "%s-%d", tag, i)}
+		}
+		return muts
+	}
+
+	// Point puts and deletes interleaved with a data-only write.
+	for i := range 8 {
+		addEntry(
+			logentry.TablePut{Key: descKeys[i], Value: fmt.Appendf(nil, "d%d", i)},
+			logentry.TablePut{Key: nameKeys[i], Value: fmt.Appendf(nil, "n%d", i)},
+			logentry.TablePut{Key: []byte(rowKey), Value: fmt.Appendf(nil, "r%d", i)},
+		)
+	}
+	addEntry(logentry.TableDelete{Key: descKeys[0]}, logentry.TableDelete{Key: nameKeys[1]})
+	// Data range delete must not affect the catalog ring.
+	addEntry(logentry.TableDeleteRange{Lower: keys.TableRow.Tag(), Upper: keys.TableRow.End()})
+	// Two bursts exceed catalogChangeCap to force wraparound and partial eviction.
+	addEntry(burst(descKeys, 2100, "w1a")...)
+	addEntry(burst(descKeys, 2100, "w1b")...)
+	addEntry(logentry.TablePut{Key: descKeys[2], Value: []byte("post-w1")})
+	addEntry(logentry.TableDelete{Key: descKeys[3]})
+	// Catalog range delete on Name, followed by point writes.
+	addEntry(logentry.TableDeleteRange{Lower: keys.Name.Tag(), Upper: keys.Name.End()})
+	for i := range 4 {
+		addEntry(logentry.TablePut{Key: nameKeys[i], Value: fmt.Appendf(nil, "after-name-%d", i)})
+	}
+	// Catalog range delete on Descriptor, followed by a second wraparound burst.
+	addEntry(logentry.TableDeleteRange{Lower: keys.Descriptor.Tag(), Upper: keys.Descriptor.End()})
+	addEntry(burst(nameKeys, 2100, "w2a")...)
+	addEntry(burst(nameKeys, 2100, "w2b")...)
+	for i := range 4 {
+		addEntry(logentry.TablePut{Key: descKeys[i], Value: fmt.Appendf(nil, "final-d%d", i)})
+		addEntry(logentry.TableDelete{Key: nameKeys[i]})
+	}
+
+	catalogInErr := func(v *statemachine.View) (map[string]string, error) {
+		got := map[string]string{}
+		if err := v.Scan(nil, nil, func(key, value []byte) error {
+			if logentry.ChangesCatalog(logentry.TableDelete{Key: key}) {
+				got[string(key)] = string(value)
+			}
+			return nil
+		}); err != nil {
+			return nil, fmt.Errorf("Scan at LSN %d: %w", v.LSN(), err)
+		}
+		return got, nil
+	}
+	applyDelta := func(v *statemachine.View, base map[string]string, delta [][]byte) (map[string]string, error) {
+		out := maps.Clone(base)
+		for _, k := range delta {
+			val, found, err := v.Get(k)
+			if err != nil {
+				return nil, fmt.Errorf("Get(%x) at LSN %d: %w", k, v.LSN(), err)
+			}
+			if found {
+				out[string(k)] = string(val)
+			} else {
+				delete(out, string(k))
+			}
+		}
+		return out, nil
+	}
+
+	m := newMachine(t)
+	finalLSN := logentry.LSN(len(entries))
+	ready := make(chan struct{})
+	var writerDone atomic.Bool
+
+	err := testworkers.Start(1+readers, func(i int) error {
+		if i == 0 {
+			defer writerDone.Store(true)
+			for range readers {
+				<-ready
+			}
+			for n, data := range entries {
+				if err := m.Apply(logentry.LSN(n+1), data); err != nil {
+					return fmt.Errorf("Apply(%d): %w", n+1, err)
+				}
+			}
+			return nil
+		}
+		ready <- struct{}{}
+		proj := map[string]string{}
+		var projLSN logentry.LSN
+		for {
+			v, err := m.Views().View()
+			if err != nil {
+				return err
+			}
+			at := v.LSN()
+			checkErr := func() error {
+				want := modelAt[at]
+				full, err := catalogInErr(v)
+				if err != nil {
+					return err
+				}
+				if !maps.Equal(full, want) {
+					return fmt.Errorf("LSN %d: full scan mismatch", at)
+				}
+				if got, ok := v.CatalogChangesSince(at); !ok || got != nil {
+					return fmt.Errorf("LSN %d: CatalogChangesSince(at) = (%x, %t), want (nil, true)", at, got, ok)
+				}
+				if delta, ok := v.CatalogChangesSince(projLSN); ok {
+					next, err := applyDelta(v, proj, delta)
+					if err != nil {
+						return err
+					}
+					if !maps.Equal(next, want) {
+						return fmt.Errorf("LSN %d: incremental delta from %d diverged from KV state", at, projLSN)
+					}
+					proj = next
+				} else {
+					proj = full
+				}
+				projLSN = at
+				for _, from := range []logentry.LSN{0, at / 2, at - 1} {
+					if at == 0 || from > at {
+						continue
+					}
+					if delta, ok := v.CatalogChangesSince(from); ok {
+						rebuilt, err := applyDelta(v, modelAt[from], delta)
+						if err != nil {
+							return err
+						}
+						if !maps.Equal(rebuilt, want) {
+							return fmt.Errorf("LSN %d: delta from %d diverged from KV state", at, from)
+						}
+					}
+				}
+				return nil
+			}()
+			cerr := v.Close()
+			if err := errors.Join(checkErr, cerr); err != nil {
+				return err
+			}
+			if at == finalLSN || writerDone.Load() {
+				return nil
+			}
+		}
+	}).Wait()
+	if err != nil {
+		t.Fatal(err)
 	}
 }

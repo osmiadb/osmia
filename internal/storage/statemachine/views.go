@@ -40,8 +40,8 @@ var ErrNoEvent = errors.New("the state holds no event at the position")
 // range as they were before it, and for a StreamDelete: the View reads the
 // events that it deleted.
 //
-// Get, Scan, and StreamEvent are safe for concurrent use, also while the
-// Machine applies entries. Close must not run at the same time as another
+// Get, Scan, StreamEvent, and CatalogChangesSince are safe for concurrent use,
+// also while the Machine applies entries. Close must not run at the same time as another
 // method of the View. A View that stays open keeps on the disk the data that
 // later entries replaced or deleted, so the caller closes it when it no
 // longer reads. After the Machine closes, every method of a View returns an
@@ -681,7 +681,8 @@ func (v *Views) open(tables *kv.EngineStore, streams *stream.Store, cols *column
 }
 
 // recordCatalog records the catalog point-key mutations or reset of the entry
-// at lsn before the entry is written to the Table / State layer.
+// at lsn strictly before the entry is written to the Table / State layer, so
+// a View that observes lsn never reads a stale unchanged catalog.
 func (v *Views) recordCatalog(lsn logentry.LSN, keys [][]byte, reset bool) {
 	v.mu.Lock()
 	defer v.mu.Unlock()

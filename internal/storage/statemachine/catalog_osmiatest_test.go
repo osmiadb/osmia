@@ -68,6 +68,47 @@ func TestCatalogChangesStageWindows(t *testing.T) {
 			vBefore := view(t, m)
 			defer closeView(t, vBefore)
 
+			checkLSN1 := func(label string, v *statemachine.View) error {
+				if v.LSN() != 1 {
+					return fmt.Errorf("%s: LSN = %d, want 1", label, v.LSN())
+				}
+				if got, ok := v.CatalogChangesSince(1); !ok || got != nil {
+					return fmt.Errorf("%s: CatalogChangesSince(1) = (%x, %t), want (nil, true)", label, got, ok)
+				}
+				got0, ok0 := v.CatalogChangesSince(0)
+				if tc.resets {
+					if ok0 {
+						return fmt.Errorf("%s: CatalogChangesSince(0) = (%x, true), want ok=false after reset", label, got0)
+					}
+					return nil
+				}
+				if !ok0 || !equalKeySlices(got0, [][]byte{seed}) {
+					return fmt.Errorf("%s: CatalogChangesSince(0) = (%x, %t), want ([%x], true)", label, got0, ok0, seed)
+				}
+				return nil
+			}
+			checkLSN2 := func(label string, v *statemachine.View, fromWin logentry.LSN) error {
+				if v.LSN() != 2 {
+					return fmt.Errorf("%s: LSN = %d, want 2", label, v.LSN())
+				}
+				gotFromWin, okFromWin := v.CatalogChangesSince(fromWin)
+				gotFrom0, okFrom0 := v.CatalogChangesSince(0)
+				if tc.resets {
+					if okFromWin || okFrom0 {
+						return fmt.Errorf("%s: after reset: fromWin=(%x,%t) from0=(%x,%t), want both false", label, gotFromWin, okFromWin, gotFrom0, okFrom0)
+					}
+					return nil
+				}
+				if !okFromWin || !equalKeySlices(gotFromWin, tc.wantKeys) {
+					return fmt.Errorf("%s: CatalogChangesSince(%d) = (%x, %t), want (%x, true)", label, fromWin, gotFromWin, okFromWin, tc.wantKeys)
+				}
+				wantAll := slices.Concat([][]byte{seed}, tc.wantKeys)
+				if !okFrom0 || !equalKeySlices(gotFrom0, wantAll) {
+					return fmt.Errorf("%s: CatalogChangesSince(0) = (%x, %t), want (%x, true)", label, gotFrom0, okFrom0, wantAll)
+				}
+				return nil
+			}
+
 			var (
 				stages    []statemachine.CommitStage
 				vInRecord *statemachine.View
@@ -76,6 +117,9 @@ func TestCatalogChangesStageWindows(t *testing.T) {
 			)
 			statemachine.SetCommitHook(func(stage statemachine.CommitStage) {
 				stages = append(stages, stage)
+				if hookErr != nil {
+					return
+				}
 				switch stage {
 				case statemachine.StageAfterCatalogRecord:
 					v, err := m.Views().View()
@@ -84,6 +128,9 @@ func TestCatalogChangesStageWindows(t *testing.T) {
 						return
 					}
 					vInRecord = v
+					if err := checkLSN1("StageAfterCatalogRecord hook", v); err != nil {
+						hookErr = err
+					}
 				case statemachine.StageAfterTablesWrite:
 					v, err := m.Views().View()
 					if err != nil {
@@ -91,20 +138,31 @@ func TestCatalogChangesStageWindows(t *testing.T) {
 						return
 					}
 					vInWrite = v
+					if vInRecord == nil {
+						hookErr = errors.New("StageAfterTablesWrite ran before StageAfterCatalogRecord")
+						return
+					}
+					if err := checkLSN2("StageAfterTablesWrite hook", v, vInRecord.LSN()); err != nil {
+						hookErr = err
+					}
 				case statemachine.StageAfterStreamMutate, statemachine.StageBeforeStreamReclaim, statemachine.StageInstallDrain, statemachine.StageSnapshotHeld, statemachine.StageBrokenReport, statemachine.StageBeforeStoreWrite:
 				}
 			})
 			defer statemachine.SetCommitHook(nil)
 
 			applyAll(t, m, entry{t0.Add(time.Microsecond), tc.mutations})
+			if vInRecord != nil {
+				defer closeView(t, vInRecord)
+			}
+			if vInWrite != nil {
+				defer closeView(t, vInWrite)
+			}
 			if hookErr != nil {
 				t.Fatal(hookErr)
 			}
 			if vInRecord == nil || vInWrite == nil {
 				t.Fatalf("missing stage views: record=%v write=%v stages=%v", vInRecord, vInWrite, stages)
 			}
-			defer closeView(t, vInRecord)
-			defer closeView(t, vInWrite)
 
 			wantStages := []statemachine.CommitStage{statemachine.StageAfterCatalogRecord, statemachine.StageAfterTablesWrite}
 			if !slices.Equal(stages, wantStages) {
@@ -113,20 +171,9 @@ func TestCatalogChangesStageWindows(t *testing.T) {
 
 			// In StageAfterCatalogRecord, tables.Write has not happened yet, so
 			// both vBefore and vInRecord still see LSN 1.
-			if vInRecord.LSN() != 1 {
-				t.Fatalf("vInRecord.LSN() = %d, want 1", vInRecord.LSN())
-			}
 			for _, lv := range []*statemachine.View{vBefore, vInRecord} {
-				if got, ok := lv.CatalogChangesSince(1); !ok || got != nil {
-					t.Fatalf("LSN 1 view CatalogChangesSince(1) = (%x, %t), want (nil, true)", got, ok)
-				}
-				got0, ok0 := lv.CatalogChangesSince(0)
-				if tc.resets {
-					if ok0 {
-						t.Fatalf("LSN 1 view CatalogChangesSince(0) = (%x, true), want ok=false after reset", got0)
-					}
-				} else if !ok0 || !equalKeySlices(got0, [][]byte{seed}) {
-					t.Fatalf("LSN 1 view CatalogChangesSince(0) = (%x, %t), want ([%x], true)", got0, ok0, seed)
+				if err := checkLSN1("post-Apply LSN 1 view", lv); err != nil {
+					t.Fatal(err)
 				}
 			}
 
@@ -136,23 +183,8 @@ func TestCatalogChangesStageWindows(t *testing.T) {
 			vAfter := view(t, m)
 			defer closeView(t, vAfter)
 			for _, hv := range []*statemachine.View{vInWrite, vAfter} {
-				if hv.LSN() != 2 {
-					t.Fatalf("post-write view LSN = %d, want 2", hv.LSN())
-				}
-				gotFromWin, okFromWin := hv.CatalogChangesSince(vInRecord.LSN())
-				gotFrom0, okFrom0 := hv.CatalogChangesSince(0)
-				if tc.resets {
-					if okFromWin || okFrom0 {
-						t.Fatalf("LSN 2 view after reset: fromWin=(%x,%t) from0=(%x,%t), want both false", gotFromWin, okFromWin, gotFrom0, okFrom0)
-					}
-				} else {
-					if !okFromWin || !equalKeySlices(gotFromWin, tc.wantKeys) {
-						t.Fatalf("LSN 2 view CatalogChangesSince(1) = (%x, %t), want (%x, true)", gotFromWin, okFromWin, tc.wantKeys)
-					}
-					wantAll := slices.Concat([][]byte{seed}, tc.wantKeys)
-					if !okFrom0 || !equalKeySlices(gotFrom0, wantAll) {
-						t.Fatalf("LSN 2 view CatalogChangesSince(0) = (%x, %t), want (%x, true)", gotFrom0, okFrom0, wantAll)
-					}
+				if err := checkLSN2("post-Apply LSN 2 view", hv, vInRecord.LSN()); err != nil {
+					t.Fatal(err)
 				}
 			}
 		})

@@ -127,8 +127,11 @@ func TestCatRingCapacityBoundsAndOverflowReset(t *testing.T) {
 	}
 
 	// Recording one more key wraps in place without growing cap(r.buf).
+	// Mutating the caller's slice after record must not alter the stored key.
 	extra := keyspace.DescriptorKey(ids.ObjectID(catalogChangeCap + 1))
-	r.record(2, [][]byte{extra}, false)
+	extraCopy := bytes.Clone(extra)
+	r.record(2, [][]byte{extraCopy}, false)
+	extraCopy[0] ^= 0xff
 	if r.count != catalogChangeCap || len(r.buf) != catalogChangeCap || cap(r.buf) > catalogChangeCap || r.floor != 1 || r.head != 1 {
 		t.Fatalf("after wrap, count=%d len=%d cap=%d floor=%d head=%d", r.count, len(r.buf), cap(r.buf), r.floor, r.head)
 	}

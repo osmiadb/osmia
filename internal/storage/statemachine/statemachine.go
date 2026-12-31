@@ -51,6 +51,14 @@
 // decodes no definition, and records the catalog version in the applied record
 // of the same batch as the entry so a View reads the data, LSN, and catalog
 // version of one state.
+//
+// Views keeps a bounded ring of recent catalog point-key mutations ordered by
+// entry LSN. The Machine records an entry's catalog changes strictly before it
+// writes the entry to the Table / State layer, so a View that observes the new
+// LSN never sees a stale unchanged catalog. Because the ring may already hold
+// entries newer than an older View, CatalogChangesSince ignores slots above
+// View.LSN. Opening a state or installing a snapshot resets the ring floor to
+// that state's LSN, because the ring cannot prove deltas across LSNs before it.
 package statemachine
 
 import (
@@ -507,13 +515,9 @@ func (m *Machine) write(e logentry.Entry, r record) error {
 	var b kv.Batch
 	var sawRangeDelete bool
 	var catKeys [][]byte
-	var catReset bool
+	var catRangeDelete bool
 	recordCatKey := func(m logentry.Mutation, key []byte) {
-		if catReset || !logentry.ChangesCatalog(m) {
-			return
-		}
-		if len(catKeys) == catalogChangeCap {
-			catReset, catKeys = true, nil
+		if catRangeDelete || !logentry.ChangesCatalog(m) {
 			return
 		}
 		catKeys = append(catKeys, key)
@@ -550,8 +554,8 @@ func (m *Machine) write(e logentry.Entry, r record) error {
 			if dropTables {
 				continue
 			}
-			if !catReset && logentry.ChangesCatalog(eff) {
-				catReset, catKeys = true, nil
+			if !catRangeDelete && logentry.ChangesCatalog(eff) {
+				catRangeDelete, catKeys = true, nil
 			}
 			m.col.rangeDeleted(eff.Lower, eff.Upper, r.lsn)
 			if x != nil {
@@ -603,8 +607,8 @@ func (m *Machine) write(e logentry.Entry, r record) error {
 		return err
 	}
 	b.SetApplied(data)
-	if len(catKeys) > 0 || catReset {
-		m.views.recordCatalog(r.lsn, catKeys, catReset)
+	if len(catKeys) > 0 || catRangeDelete {
+		m.views.recordCatalog(r.lsn, catKeys, catRangeDelete)
 		commitStage(StageAfterCatalogRecord)
 	}
 	if x.changesStore() {

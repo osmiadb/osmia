@@ -435,7 +435,6 @@ func TestCheckIsolatesCmdConformanceAndBoundarySuites(t *testing.T) {
 				prefix + "node",
 				module + "/test/harness",
 				module + "/test/querygen",
-				module + "/test/rangegen",
 			},
 			XTestImports: []string{
 				prefix + "queryprocessor/access",
@@ -443,17 +442,7 @@ func TestCheckIsolatesCmdConformanceAndBoundarySuites(t *testing.T) {
 		},
 		{
 			ImportPath: module + "/test/querygen",
-			Imports:    []string{prefix + "queryprocessor/sql/syntax", module + "/test/rangegen"},
-		},
-		{
-			ImportPath:  module + "/test/rangegen",
-			Imports:     []string{prefix + "testkit/choice", prefix + "format/keyspace", prefix + "queryprocessor/sql/syntax", module + "/test/harness/sqlmodel"},
-			TestImports: []string{prefix + "node"},
-		},
-		{
-			ImportPath:  module + "/test/rangegen/deeper",
-			Imports:     []string{module + "/test/harness"},
-			TestImports: []string{module + "/test/harness"},
+			Imports:    []string{prefix + "queryprocessor/sql/syntax", module + "/test/harness"},
 		},
 		{
 			ImportPath: module + "/test/sdkcontract",
@@ -503,11 +492,8 @@ func TestCheckIsolatesCmdConformanceAndBoundarySuites(t *testing.T) {
 		"test/conformance imports internal/node; " + conformancePolicy,
 		"test/conformance imports internal/queryprocessor/access; " + conformancePolicy,
 		"test/conformance imports test/harness; " + conformanceModulePolicy,
-		"test/conformance imports test/rangegen; " + conformanceModulePolicy,
 		"test/querygen imports internal/queryprocessor/sql/syntax; " + generatorPolicy,
-		"test/querygen imports test/rangegen; " + generatorModulePolicy,
-		"test/rangegen imports internal/format/keyspace; " + rangegenPolicy,
-		"test/rangegen/deeper imports test/harness; " + rangegenModulePolicy,
+		"test/querygen imports test/harness; " + generatorModulePolicy,
 		"test/sdkcontract imports internal/server; " + sdkcontractPolicy,
 		"test/sdkcontract imports internal/testkit/testworkers; " + sdkcontractPolicy,
 		"test/sdkcontract imports internal/node; " + sdkcontractPolicy,
@@ -1056,12 +1042,6 @@ func TestSuiteAllowlistsAndDenyListsMatchLiveImports(t *testing.T) {
 			matchPkg: func(ip string) bool { return isUnder(ip, "test/querygen") },
 			prodOnly: true,
 			allow:    generatorAllowlist,
-		},
-		{
-			name:     "rangegen",
-			matchPkg: func(ip string) bool { return isUnder(ip, "test/rangegen") },
-			prodOnly: true,
-			allow:    rangegenInternal,
 		},
 		{
 			name:     "workload",

@@ -17,8 +17,6 @@ const (
 	sdkcontractModulePolicy = "test/sdkcontract may import no package of the module outside internal/"
 	generatorPolicy         = "the code of test/querygen, which test/conformance runs, may import only internal/gen/defs/sqltypes"
 	generatorModulePolicy   = "the code of test/querygen, which test/conformance runs, may import no package of the module outside internal/"
-	rangegenPolicy          = "the code of test/rangegen may import only internal/format/keyspace/bitmap, internal/gen/defs/sqltypes, internal/testkit/choice, internal/testkit/testport, internal/queryprocessor/sql/syntax, internal/queryprocessor/catalog, and internal/queryprocessor/types"
-	rangegenModulePolicy    = "the code of test/rangegen may import of the module only test/harness/history and test/harness/sqlmodel"
 	boundaryPolicy          = "test/boundary may import only internal/journal/..., internal/format/ids, internal/format/logentry, internal/environment/..., and internal/testkit/..."
 	checkPolicy             = "test/harness/check may import only the packages of internal/ that tools/archcheck lists for it, and no binder, planner, executor, Adjudicator, node, or server"
 	checkModulePolicy       = "test/harness/check/... may import of the module only test/harness/archive, test/harness/history, test/harness/sqlmodel, and test/harness/workload (and test/harness/archive/archivetest in their tests); test/harness/check may also import test/harness/check/checkcore and the registered oracle packages, each registered oracle may also import test/harness/check/checkcore, and test/harness/check/checkcore may import no other package under test/harness/check"
@@ -312,7 +310,7 @@ func conformanceAllowedInternal(to string) bool {
 
 // conformanceAllowedModule reports whether test/conformance may import the
 // package <to> of the module: the generator test/querygen, and not the
-// harness or test/rangegen.
+// harness.
 func conformanceAllowedModule(_, to string) bool {
 	return under(to, []string{"test/querygen"})
 }
@@ -354,32 +352,6 @@ func generatorAllowedInternal(to string) bool { return generatorAllowlist.allows
 // the package <to> of the module outside internal/: none, so that no import
 // of test/conformance reaches the harness that runs a server.
 func generatorAllowedModule(string, string) bool { return false }
-
-var rangegenInternal = internalAllowlist{
-	exact: slices.Concat(generatorInternal, []string{
-		"format/keyspace/bitmap",
-		"queryprocessor/catalog",
-		"queryprocessor/sql/syntax",
-		"queryprocessor/types",
-		"testkit/choice",
-		"testkit/testport",
-	}),
-}
-
-// rangegenAllowedInternal reports whether the code of test/rangegen may
-// import internal/<to>: generatorInternal plus the bitmap format, test
-// choice/port helpers, and passive SQL definitions (syntax, catalog, and
-// types) used to bind predicates against sqlmodel.
-func rangegenAllowedInternal(to string) bool {
-	return rangegenInternal.allows(to)
-}
-
-// rangegenAllowedModule reports whether the code of test/rangegen may import
-// the package <to> of the module outside internal/: test/harness/history and
-// test/harness/sqlmodel.
-func rangegenAllowedModule(_, to string) bool {
-	return under(to, []string{"test/harness/history", "test/harness/sqlmodel"})
-}
 
 var boundaryInternal = internalAllowlist{
 	exact:    []string{"format/ids", "format/logentry"},

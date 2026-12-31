@@ -564,7 +564,7 @@ osmia/
 │   └── gen/                        # buf・defgen の生成コード（osmia/v1 / internalv1 / defs）
 ├── spec/                           # 検証の基準データ（SDK 契約テスト spec/sdk-contract/ を含む）
 ├── tools/                          # コード生成と静的検査コマンド群
-└── test/                           # conformance / boundary / querygen / rangegen / recovery / applybench / leadertime / harness（history / sqlmodel / workload / check）等
+└── test/                           # conformance / boundary / querygen / recovery / applybench / leadertime / harness（history / sqlmodel / workload / check）等
 ```
 
 * `osmia.v1` を含む Protobuf 生成コードは、すべて `internal/gen` の下に置く。公式 SDK は Go（`osmiadb/osmia-go`）を含めすべて言語ごとの専用リポジトリに分離し、サーバーリポジトリから SDK への依存も、外部アプリからサーバーモジュールへの Go パッケージ依存も持たない。

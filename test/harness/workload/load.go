@@ -11,6 +11,7 @@ import (
 	"connectrpc.com/connect/v2"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
@@ -162,10 +163,106 @@ type ClockJump struct {
 	By time.Duration
 }
 
-// LongTTL is the shortest TTL that outlasts every run: a run lasts seconds
-// of leader time, and a jump of the clock of a server goes forward by at
-// most maxForwardJump. The checks take the record of such a key for valid
-// in the whole run.
+// ClockStepKind is a sealed planned step of a server clock fault.
+type ClockStepKind interface {
+	isClockStepKind()
+}
+
+// StepWall shifts the pinned wall clock W by By without moving M.
+type StepWall struct{ By time.Duration }
+
+// StepAdvance advances both W and M by By.
+type StepAdvance struct{ By time.Duration }
+
+func (StepWall) isClockStepKind()    {}
+func (StepAdvance) isClockStepKind() {}
+
+// ClockStep applies Kind once the history has at least At events.
+type ClockStep struct {
+	At   int
+	Kind ClockStepKind
+}
+
+// ClockMoveKind is a sealed harness-recorded move of W and/or M.
+type ClockMoveKind interface {
+	isClockMoveKind()
+}
+
+// ClockSet pins the server wall clock W to Target without advancing M.
+type ClockSet struct{ Target time.Time }
+
+// ClockAdvance advances both W and M by By.
+type ClockAdvance struct{ By time.Duration }
+
+// ClockShift shifts a ticking real wall clock W by By without moving M.
+type ClockShift struct{ By time.Duration }
+
+func (ClockSet) isClockMoveKind()     {}
+func (ClockAdvance) isClockMoveKind() {}
+func (ClockShift) isClockMoveKind()   {}
+
+// ClockMove records one harness move of a run's clock, bracketed by history
+// event indices and elapsed harness monotonic time from the start of its life.
+type ClockMove struct {
+	Kind         ClockMoveKind
+	BeforeEvents int
+	AfterEvents  opt.Val[int]
+	BeforeMono   time.Duration
+	AfterMono    time.Duration
+	WallAfter    opt.Val[time.Time]
+}
+
+// LifeEndLSNs records the highest committed LSN per shard observed at the end
+// of a life.
+type LifeEndLSNs struct {
+	ByShard map[ids.ShardID]logentry.LSN
+}
+
+// LifeClock holds the harness-observed clock timeline of one life.
+type LifeClock struct {
+	Life              int
+	WallStart         time.Time
+	WallEnd           time.Time
+	MonoElapsed       time.Duration
+	UptimeFilePresent bool
+	ClockPattern      bool
+	// EndLSN is set when the life's WAL was scanned at shutdown and None when
+	// scanning was skipped (for example, flip or want-stop lives, or a server
+	// that exited before serving).
+	EndLSN opt.Val[LifeEndLSNs]
+	Moves  []ClockMove
+}
+
+// BootPinned reports whether lc booted directly on a pinned ClockSet move
+// before any history event or monotonic time elapsed.
+func (lc LifeClock) BootPinned() (time.Time, bool) {
+	if len(lc.Moves) == 0 {
+		return time.Time{}, false
+	}
+	m0 := lc.Moves[0]
+	afterEv, hasAfter := m0.AfterEvents.Get()
+	if m0.BeforeEvents != 0 || !hasAfter || afterEv != 0 || m0.BeforeMono != 0 || m0.AfterMono != 0 {
+		return time.Time{}, false
+	}
+	set, isSet := m0.Kind.(ClockSet)
+	if !isSet {
+		return time.Time{}, false
+	}
+	return set.Target, true
+}
+
+// EventTiming holds the harness-observed life, elapsed monotonic time since
+// life start, and wall clock time of one history event.
+type EventTiming struct {
+	Life int
+	Mono time.Duration
+	Wall time.Time
+}
+
+// LongTTL is the shortest TTL that outlasts a normal run: a normal run lasts
+// seconds of wall time. In a life with one of the clock fault patterns,
+// beforeExpiryOnShard treats every key as possibly expired and clockcheck
+// judges second runs instead.
 const LongTTL = time.Hour
 
 // FingerprintMarker begins each idempotency_fingerprint of the load, which
@@ -206,6 +303,23 @@ const CommittedReturning = "_seq, _emitted_at, _visible_at, _receipt"
 // VisibleLimit is the longest time from NOW() at which VISIBLE AT and
 // VISIBLE AFTER make an event visible.
 const VisibleLimit = 365 * 24 * time.Hour
+
+// Clock fault pattern jump bounds shared by serverClockPattern, limitProbes,
+// and probeExtend so client-clock probes keep clear margins across every
+// injected wall-clock step.
+const (
+	ClockPatternMinForwardDays = 2
+	ClockPatternMaxForwardDays = 7
+	ClockPatternMaxForward     = ClockPatternMaxForwardDays * 24 * time.Hour
+	ClockPatternMaxBackward    = time.Hour
+	// ClockPatternMargin exceeds ClockPatternMaxForward and
+	// ClockPatternMaxBackward with headroom for clock advances, consumerJump,
+	// and real elapsed test time.
+	ClockPatternMargin = 30 * 24 * time.Hour
+)
+
+// Compile-time guard: ClockPatternMargin must exceed ClockPatternMaxForward.
+const _ = uint(ClockPatternMargin - ClockPatternMaxForward - 1)
 
 // KindSchedule is the kind of the target of Control of a Schedule.
 const KindSchedule = "SCHEDULE"
@@ -462,6 +576,13 @@ type LifeEnds struct {
 	// WallClockBackLives marks each life index in which the wall clock
 	// stepped backward.
 	WallClockBackLives map[int]bool
+	// ClockPatternLives marks each life index running one of the four clock
+	// fault patterns.
+	ClockPatternLives map[int]bool
+	// Lives holds the harness-observed clock timeline of each life.
+	Lives []LifeClock
+	// Events holds per-history-event timing indexed by history.Event.Index.
+	Events []EventTiming
 }
 
 const (
@@ -1095,9 +1216,10 @@ const (
 )
 
 // StepProbeRecord returns the record of the step step of the probes of the
-// limits, which succeeds, whose batch ended with end.
-func StepProbeRecord(step string, end history.EndRequestEvent) *history.ProbeRecord {
-	return &history.ProbeRecord{Step: step, Outcome: ProbeOutcome(end.Outcome, reasonOrEmpty(end.Reason), true), Reason: reasonOrEmpty(end.Reason)}
+// limits, sent at event position invoked, which succeeds, whose batch ended
+// with end.
+func StepProbeRecord(step string, invoked int, end history.EndRequestEvent) *history.ProbeRecord {
+	return &history.ProbeRecord{Step: step, Invoked: opt.Some(invoked), Outcome: ProbeOutcome(end.Outcome, reasonOrEmpty(end.Reason), true), Reason: reasonOrEmpty(end.Reason)}
 }
 
 func reasonOrEmpty(v opt.Val[string]) string {
@@ -1126,13 +1248,14 @@ func RefTypeName(ref string) string {
 const AutoIncrementsSQL = "SELECT table_name, column_name, tenant_type, tenant, last_value FROM system.auto_increments WHERE table_name = '" + ApTable + "'"
 
 // ExtendProbeRecord returns the record of the step step of the probes of
-// the limits, an Extend of a scheduled event, which settlementOutcome gives
-// the outcome o and the reason reason, with the error metadata objectType and
-// objectName. An Extend that the server answers with a reason, such as
-// RECEIPT_INVALID, fails: the step of an event with VISIBLE AT fails so on
-// STREAM public.ev_scap, and the step of an event with VISIBLE AFTER succeeds.
-func ExtendProbeRecord(step string, o history.Outcome, reason, objectType, objectName string) *history.ProbeRecord {
-	pr := &history.ProbeRecord{Step: step, Outcome: ProbeOutcome(o, reason, false), Reason: reason, ObjectType: objectType, ObjectName: objectName}
+// the limits, an Extend of a scheduled event sent at event position invoked,
+// which settlementOutcome gives the outcome o and the reason reason, with the
+// error metadata objectType and objectName. An Extend that the server answers
+// with a reason, such as RECEIPT_INVALID, fails: the step of an event with
+// VISIBLE AT fails so on STREAM public.ev_scap, and the step of an event with
+// VISIBLE AFTER succeeds.
+func ExtendProbeRecord(step string, invoked int, o history.Outcome, reason, objectType, objectName string) *history.ProbeRecord {
+	pr := &history.ProbeRecord{Step: step, Invoked: opt.Some(invoked), Outcome: ProbeOutcome(o, reason, false), Reason: reason, ObjectType: objectType, ObjectName: objectName}
 	if step == ProbeExtendVisibleAt {
 		pr.Want = reasons.ReceiptInvalid.Reason()
 		pr.WantType = "STREAM"

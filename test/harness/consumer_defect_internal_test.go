@@ -69,7 +69,7 @@ func consumerRunIn(faults serverLife, drive func(ctx context.Context, d *consume
 	return func(ctx context.Context, root string, s Seed, defects []string) (*Result, int, error) {
 		d := &consumerDrive{}
 		first := faults
-		first.load, first.small, first.clockAt = true, true, clock.Real{}.WallNow().Time()
+		first.load, first.small, first.bootClock = true, true, clockAt{at: clock.Real{}.WallNow().Time()}
 		lives := []serverLife{first, {small: true}}
 		return runServerFault(ctx, root, serverRun{seed: s, lives: lives, defects: defects,
 			script: func(l workload.TxLoad, p *workload.Planner) []workload.TxOp {

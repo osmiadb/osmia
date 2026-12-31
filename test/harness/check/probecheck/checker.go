@@ -46,6 +46,9 @@ type Env struct {
 	CompositeSource   func(snapByShard map[ids.ShardID]logentry.LSN, sm shardmap.Map) checkcore.Source
 	CommitResults     func(lsn logentry.LSN, op int) (int, []history.StepResult, bool)
 	TableChanges      func(tables []string, lower, upper logentry.LSN) []logentry.LSN
+	// CanSnapshotExpire reports whether the snapshot of the Transaction op
+	// can have expired while it ran. A nil func reports false.
+	CanSnapshotExpire func(op history.Op) bool
 }
 
 // Checker owns parsed request statements, refusal classifications, recorded

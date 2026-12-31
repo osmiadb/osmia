@@ -360,6 +360,9 @@ func (cc *Checker) checkRefusal(env Env, rc history.ConsumeRecord) {
 	if p.Outcome == history.Unknown {
 		return
 	}
+	if p.Reason == reasons.SnapshotExpired.Reason() && canProbeExpire(env, rc) {
+		return
+	}
 	inv := workload.RefusalInvariant[p.Step]
 	switch {
 	case p.Outcome == history.OK:

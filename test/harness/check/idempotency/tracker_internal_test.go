@@ -2,6 +2,7 @@ package idempotency
 
 import (
 	"cmp"
+	"slices"
 	"testing"
 	"time"
 
@@ -201,5 +202,142 @@ func TestCheckOutcomesAttributesResendsOfAReuseProbe(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCommitOpsExcludesFailAndReplayedSends(t *testing.T) {
+	const marker = "INSERT INTO marker (id) VALUES ($p1)"
+	p, err := syntax.Parse(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	send := func(id int, outcome history.Outcome, reason string, replayed bool) history.Op {
+		op := history.Op{
+			ID:      id,
+			Invoked: 2 * id,
+			Ended:   2*id + 1,
+			Outcome: outcome,
+			Reason:  reason,
+			Request: &history.Request{Body: history.ExecuteTxRequest{
+				Key:   opt.Some("k"),
+				Steps: []history.Step{{SQL: marker, Params: []history.Value{history.Int64Value(1)}}},
+			}},
+		}
+		if replayed {
+			op.Response = &history.Response{Replayed: true}
+		}
+		return op
+	}
+	ops := []history.Op{
+		send(0, history.Fail, "TX_CONFLICT", false),
+		send(1, history.Unknown, "", false),
+		send(2, history.Unknown, "", false),
+	}
+	stmts := [][]syntax.Statement{{p.Statement}, {p.Statement}, {p.Statement}}
+	tr := NewTracker(len(ops))
+	for i := range ops {
+		tr.idem.Marker[i] = 1
+	}
+	if err := GroupKeys(ops, stmts, tr.Index()); err != nil {
+		t.Fatal(err)
+	}
+	rep := tr.idem.Representative(ops, stmts, 0)
+	if rep != 0 {
+		t.Fatalf("Representative = %d, want 0 (setup expects Fail representative)", rep)
+	}
+	tr.RecordMarkerCommit(ops, 10, rep)
+	got, ok := tr.CommitOps(ops, stmts, 10)
+	if !ok || !slices.Equal(got, []int{1, 2}) {
+		t.Fatalf("CommitOps = (%v, %t), want ([1 2], true)", got, ok)
+	}
+
+	// A replayed OK send is excluded from the candidates of its marker.
+	ops2 := []history.Op{
+		send(0, history.Unknown, "", false),
+		send(1, history.OK, "", true),
+		send(2, history.Unknown, "", false),
+	}
+	tr2 := NewTracker(len(ops2))
+	for i := range ops2 {
+		tr2.idem.Marker[i] = 1
+	}
+	if err := GroupKeys(ops2, stmts, tr2.Index()); err != nil {
+		t.Fatal(err)
+	}
+	tr2.RecordMarkerCommit(ops2, 10, 0)
+	got2, ok := tr2.CommitOps(ops2, stmts, 10)
+	if !ok || !slices.Equal(got2, []int{0, 2}) {
+		t.Fatalf("CommitOps(replayed) = (%v, %t), want ([0 2], true)", got2, ok)
+	}
+
+	// The one OK send of a key is the only candidate of its commit.
+	ops3 := []history.Op{send(0, history.OK, "", false), send(1, history.Unknown, "", false)}
+	tr3 := NewTracker(len(ops3))
+	tr3.idem.Marker[0], tr3.idem.Marker[1] = 1, 1
+	if err := GroupKeys(ops3, stmts[:2], tr3.Index()); err != nil {
+		t.Fatal(err)
+	}
+	tr3.RecordMarkerCommit(ops3, 10, 0)
+	if got5, ok := tr3.CommitOps(ops3, stmts[:2], 10); !ok || !slices.Equal(got5, []int{0}) {
+		t.Fatalf("CommitOps(executor) = (%v, %t), want ([0], true)", got5, ok)
+	}
+
+	// Multi-commit ambiguous sendsOf filters out Fail entries if present.
+	tr.sendsOf[11] = []int{0, 2}
+	tr.commitOp[11] = 0
+	got3, ok := tr.CommitOps(ops, stmts, 11)
+	if !ok || !slices.Equal(got3, []int{2}) {
+		t.Fatalf("CommitOps(sendsOf) = (%v, %t), want ([2], true)", got3, ok)
+	}
+
+	// When every send failed, CommitOps returns (nil, false).
+	opsFail := []history.Op{
+		send(0, history.Fail, "TX_CONFLICT", false),
+		send(1, history.Fail, "TX_CONFLICT", false),
+	}
+	trFail := NewTracker(len(opsFail))
+	trFail.idem.Marker[0], trFail.idem.Marker[1] = 1, 1
+	if err := GroupKeys(opsFail, stmts[:2], trFail.Index()); err != nil {
+		t.Fatal(err)
+	}
+	trFail.RecordMarkerCommit(opsFail, 10, 0)
+	if got4, ok := trFail.CommitOps(opsFail, stmts[:2], 10); ok || len(got4) != 0 {
+		t.Fatalf("CommitOps(all fail) = (%v, %t), want (nil, false)", got4, ok)
+	}
+}
+
+// The history of the two sends of a key that committed again after its TTL
+// tells which send made each commit, so each commit has only that send.
+func TestCommitOpsGivesAMultiAssignedCommitItsSendOnly(t *testing.T) {
+	p, err := syntax.Parse("INSERT INTO marker (id) VALUES ($p1)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	send := func(id int) history.Op {
+		return history.Op{ID: id, Invoked: 2 * id, Ended: 2*id + 1, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{
+			Key:   opt.Some("k"),
+			Steps: []history.Step{{SQL: "INSERT INTO marker (id) VALUES ($p1)", Params: []history.Value{history.Int64Value(1)}}},
+		}}}
+	}
+	ops := []history.Op{send(0), send(1)}
+	stmts := [][]syntax.Statement{{p.Statement}, {p.Statement}}
+	tr := NewTracker(len(ops))
+	tr.idem.Marker[0], tr.idem.Marker[1] = 1, 1
+	if err := GroupKeys(ops, stmts, tr.Index()); err != nil {
+		t.Fatal(err)
+	}
+	base := time.Unix(1_700_000_000, 0)
+	for k, lsn := range []logentry.LSN{10, 20} {
+		at := base.Add(time.Duration(k) * 2 * history.DefaultTTL)
+		tr.RecordCommit(lsn, opt.Some(NewCommitClock(at, ids.StampOf(at))))
+		tr.RecordMarkerCommit(ops, lsn, 0)
+	}
+	tr.BuildPurgeIndex(ops, stmts, nil, false, nil)
+	tr.AssignMultiCommitOps(ops, stmts, false, nil)
+	for send, lsn := range []logentry.LSN{10, 20} {
+		got, ok := tr.CommitOps(ops, stmts, lsn)
+		if !ok || !slices.Equal(got, []int{send}) {
+			t.Errorf("CommitOps(%d) = (%v, %t), want ([%d], true)", lsn, got, ok, send)
+		}
 	}
 }

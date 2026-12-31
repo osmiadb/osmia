@@ -35,7 +35,7 @@ func TestBackfillDefaultNowIsBoundedByTheCommitStamp(t *testing.T) {
 	}
 	run := func(t *testing.T, now time.Time) []history.Violation {
 		t.Helper()
-		c, err := CheckRunTransactions(nil, nil, nil, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int](), nil)
+		c, err := CheckRunTransactions(nil, nil, nil, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int](), nil, nil, nil, nil)
 		must(t, err)
 		base := &catalog.Table{
 			ID: 40, KeyVersion: catalog.KeyVersion1, MaxColumnID: 1, MaxConstraintID: 1,

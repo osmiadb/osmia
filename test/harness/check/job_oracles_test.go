@@ -135,7 +135,7 @@ func TestBuildEpochCommitsOrdersJobProgressCleanupByPhysicalCommitOrder(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	tcOK, err := check.CheckRunTransactions(nil, commitsOK, shardOfOK, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int](), nil)
+	tcOK, err := check.CheckRunTransactions(nil, commitsOK, shardOfOK, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int](), nil, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +150,7 @@ func TestBuildEpochCommitsOrdersJobProgressCleanupByPhysicalCommitOrder(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	tcBad, err := check.CheckRunTransactions(nil, commitsBad, shardOfBad, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int](), nil)
+	tcBad, err := check.CheckRunTransactions(nil, commitsBad, shardOfBad, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int](), nil, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,7 +263,7 @@ func TestBuildEpochCommitsCleanupPreservesOrderAndReportsOP4(t *testing.T) {
 	if want := []logentry.LSN{3, 4, 5, 6}; !slices.Equal(gotGlobal, want) {
 		t.Fatalf("Global LSN order = %v, want %v", gotGlobal, want)
 	}
-	tc, err := check.CheckRunTransactions(nil, commits, shardOf, localOf, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int](), nil)
+	tc, err := check.CheckRunTransactions(nil, commits, shardOf, localOf, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int](), nil, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -360,7 +360,7 @@ func TestBuildEpochCommitsCleanupBeforeChunkPreservesShardLSNOrder(t *testing.T)
 	if want := []logentry.LSN{2, 3, 4}; !slices.Equal(gotGlobal, want) {
 		t.Fatalf("Global LSN order = %v, want %v (must never emit 4 before 3)", gotGlobal, want)
 	}
-	tc, err := check.CheckRunTransactions(nil, commits, shardOf, localOf, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int](), nil)
+	tc, err := check.CheckRunTransactions(nil, commits, shardOf, localOf, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int](), nil, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

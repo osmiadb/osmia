@@ -88,6 +88,14 @@ func SceneNames() []string {
 // gap while preserving strict Row-TTL precedence for older deadlines.
 const maxEvalTimeLag = 10 * time.Second
 
+// TTLDeletion records one verified row or column TTL expiry deadline produced
+// for a committed TableTTLChunk entry.
+type TTLDeletion struct {
+	Shard    ids.ShardID
+	LSN      logentry.LSN
+	Deadline ids.EpochMicros
+}
+
 // Checker maintains catalog state and per-shard pre-commit KV snapshots so
 // every TableTTLChunk commit is verified strictly against its owning shard's
 // LSN - 1 state and Entry.LeaderTime.
@@ -107,6 +115,13 @@ type Checker struct {
 	globalRows     map[ids.ObjectID]map[string][]kvVersion
 	globalCells    map[string][]kvVersion
 	wallClockMoved bool
+	deletions      []TTLDeletion
+}
+
+// Deletions returns a copy of every verified row and column TTL expiry deadline
+// observed by c.
+func (c *Checker) Deletions() []TTLDeletion {
+	return slices.Clone(c.deletions)
 }
 
 // SetWallClockMoved records whether the harness moved the OS wall clock ahead
@@ -788,34 +803,42 @@ func (c *Checker) CheckAndApply(f *checkcore.Findings, shard ids.ShardID, lsn lo
 		decodedRows = append(decodedRows, dr)
 	}
 
-	evalEntryAt := func(evalTime time.Time, stopOnFirst bool) (checkcore.Findings, error) {
+	evalEntryAt := func(evalTime time.Time, stopOnFirst bool) (checkcore.Findings, []TTLDeletion, error) {
 		var sf checkcore.Findings
 		var wantEmits []eventKey
+		var dels []TTLDeletion
 		deltas := newEntryDeltaAccum()
 		for _, r := range decodedRows {
 			res, err := bt.EvalRow(preSrc, r.oldVals, evalTime, sqlmodel.TTLOptions{})
 			if err != nil {
-				return checkcore.Findings{}, fmt.Errorf("ttlcheck: eval TTL for table %d row %x: %w", tbl.ID, r.rk, err)
+				return checkcore.Findings{}, nil, fmt.Errorf("ttlcheck: eval TTL for table %d row %x: %w", tbl.ID, r.rk, err)
 			}
 			if !r.isPut {
 				del, ok := res.(sqlmodel.TTLDelete)
 				if !ok {
 					addJB5On(&sf, "deleted row %x of table %d, but pre-image TTL evaluation gave %s", r.rk, tbl.ID, describeTTLResult(res))
 					if stopOnFirst {
-						return sf, nil
+						return sf, nil, nil
 					}
 					continue
+				}
+				rowDL, _, derr := bt.Deadlines(preSrc, r.oldVals)
+				if derr != nil {
+					return checkcore.Findings{}, nil, fmt.Errorf("ttlcheck: eval TTL deadlines for table %d row %x: %w", tbl.ID, r.rk, derr)
+				}
+				if dl, has := rowDL.Get(); has {
+					dels = append(dels, TTLDeletion{Shard: shard, LSN: lsn, Deadline: ids.EpochMicrosOf(dl)})
 				}
 				sf.RecordScene(SceneTTLRowDeleted, 1)
 				for _, em := range del.Emits {
 					ek, eerr := c.expectedEventKey(em, tnRefOpt)
 					if eerr != nil {
-						return checkcore.Findings{}, eerr
+						return checkcore.Findings{}, nil, eerr
 					}
 					wantEmits = append(wantEmits, ek)
 				}
 				if err := deltas.addRowDelta(tbl, []byte(r.rk), r.oldVals, r.oldRowID, nil, 0); err != nil {
-					return checkcore.Findings{}, err
+					return checkcore.Findings{}, nil, err
 				}
 				continue
 			}
@@ -824,26 +847,37 @@ func (c *Checker) CheckAndApply(f *checkcore.Findings, shard ids.ShardID, lsn lo
 			if sk, isSkip := res.(sqlmodel.TTLSkip); isSkip && sk.Fails == sqlmodel.FailUnique {
 				res, err = bt.EvalRow(preSrc, r.oldVals, evalTime, sqlmodel.TTLOptions{SkipUniqueCheck: true})
 				if err != nil {
-					return checkcore.Findings{}, fmt.Errorf("ttlcheck: re-eval TTL for table %d row %x: %w", tbl.ID, r.rk, err)
+					return checkcore.Findings{}, nil, fmt.Errorf("ttlcheck: re-eval TTL for table %d row %x: %w", tbl.ID, r.rk, err)
 				}
 			}
 			upd, ok := res.(sqlmodel.TTLUpdate)
 			if !ok {
 				addJB5On(&sf, "updated row %x of table %d, but pre-image TTL evaluation gave %s", r.rk, tbl.ID, describeTTLResult(res))
 				if stopOnFirst {
-					return sf, nil
+					return sf, nil, nil
 				}
 				continue
 			}
 			if hasRowIDs && r.newRowID != r.oldRowID {
 				addJB5On(&sf, "changed row_id of updated row %x on table %d from %d to %d", r.rk, tbl.ID, r.oldRowID, r.newRowID)
 				if stopOnFirst {
-					return sf, nil
+					return sf, nil, nil
 				}
 			}
 			allowedChanged := map[catalog.ColumnID]bool{}
 			for _, cid := range upd.ExpiredColumns {
 				allowedChanged[cid] = true
+			}
+			if len(upd.ExpiredColumns) > 0 {
+				colDLs, derr := bt.ColumnDeadlines(preSrc, r.oldVals)
+				if derr != nil {
+					return checkcore.Findings{}, nil, fmt.Errorf("ttlcheck: eval TTL deadlines for table %d row %x: %w", tbl.ID, r.rk, derr)
+				}
+				for _, cid := range upd.ExpiredColumns {
+					if dl, has := colDLs[cid]; has {
+						dels = append(dels, TTLDeletion{Shard: shard, LSN: lsn, Deadline: ids.EpochMicrosOf(dl)})
+					}
+				}
 			}
 			for _, cid := range upd.RecomputedColumns {
 				allowedChanged[cid] = true
@@ -857,13 +891,13 @@ func (c *Checker) CheckAndApply(f *checkcore.Findings, shard ids.ShardID, lsn lo
 				if !sameOld && !allowedChanged[col.ID] {
 					addJB5On(&sf, "updated non-expired column %q on table %d row %x", col.Name, tbl.ID, r.rk)
 					if stopOnFirst {
-						return sf, nil
+						return sf, nil, nil
 					}
 				}
 				if !sameWant {
 					addJB5On(&sf, "column %q on table %d row %x holds %s, want %s", col.Name, tbl.ID, r.rk, history.RowText(r.newVals[i:i+1]), history.RowText(upd.NewRow[i:i+1]))
 					if stopOnFirst {
-						return sf, nil
+						return sf, nil, nil
 					}
 				}
 			}
@@ -872,25 +906,25 @@ func (c *Checker) CheckAndApply(f *checkcore.Findings, shard ids.ShardID, lsn lo
 				sf.RecordScene(SceneTTLGeneratedRecomputed, 1)
 			}
 			if err := deltas.addRowDelta(tbl, []byte(r.rk), r.oldVals, r.oldRowID, r.newVals, r.newRowID); err != nil {
-				return checkcore.Findings{}, err
+				return checkcore.Findings{}, nil, err
 			}
 		}
 
 		if err := c.checkEmits(&sf, shard, lsn, pe, wantEmits); err != nil {
-			return checkcore.Findings{}, err
+			return checkcore.Findings{}, nil, err
 		}
 		if stopOnFirst && len(sf.Violations()) > 0 {
-			return sf, nil
+			return sf, nil, nil
 		}
 		if err := c.checkEntryDeltas(&sf, shard, lsn, st, pe, deltas); err != nil {
-			return checkcore.Findings{}, err
+			return checkcore.Findings{}, nil, err
 		}
-		return sf, nil
+		return sf, dels, nil
 	}
 
 	entryTime := e.EntryDate().Time()
 	stampTime := e.LeaderTime.Time()
-	primary, err := evalEntryAt(entryTime, false)
+	primary, primaryDels, err := evalEntryAt(entryTime, false)
 	if err != nil {
 		return err
 	}
@@ -898,10 +932,11 @@ func (c *Checker) CheckAndApply(f *checkcore.Findings, shard ids.ShardID, lsn lo
 		if f != nil {
 			f.AddScenes(primary.Scenes())
 		}
+		c.deletions = append(c.deletions, primaryDels...)
 		return nil
 	}
 	if !stampTime.Equal(entryTime) {
-		alt, aerr := evalEntryAt(stampTime, false)
+		alt, altDels, aerr := evalEntryAt(stampTime, false)
 		if aerr != nil {
 			return aerr
 		}
@@ -909,6 +944,7 @@ func (c *Checker) CheckAndApply(f *checkcore.Findings, shard ids.ShardID, lsn lo
 			if f != nil {
 				f.AddScenes(alt.Scenes())
 			}
+			c.deletions = append(c.deletions, altDels...)
 			return nil
 		}
 	}
@@ -965,7 +1001,7 @@ func (c *Checker) CheckAndApply(f *checkcore.Findings, shard ids.ShardID, lsn lo
 		slices.SortFunc(cands, func(a, b time.Time) int { return b.Compare(a) })
 		cands = slices.CompactFunc(cands, time.Time.Equal)
 		for _, cand := range cands {
-			sf, cerr := evalEntryAt(cand, true)
+			sf, sfDels, cerr := evalEntryAt(cand, true)
 			if cerr != nil {
 				return cerr
 			}
@@ -973,6 +1009,7 @@ func (c *Checker) CheckAndApply(f *checkcore.Findings, shard ids.ShardID, lsn lo
 				if f != nil {
 					f.AddScenes(sf.Scenes())
 				}
+				c.deletions = append(c.deletions, sfDels...)
 				return nil
 			}
 		}

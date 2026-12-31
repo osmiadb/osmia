@@ -504,3 +504,26 @@ func TestTrackerCheckOutcomes(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckKeysDelegatesSecondRunExpiryInClockPatternLives(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	mk := func(clockPattern bool) []history.Violation {
+		ops := []history.Op{
+			{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Life: 0, Body: history.ExecuteTxRequest{Key: opt.Some("k"), TTLSeconds: opt.Some(int64(workload.LongTTLSeconds)), Steps: []history.Step{workload.MarkerStep(1)}}}, Response: &history.Response{}},
+			{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.Fail, Reason: "CONSTRAINT_VIOLATION", Request: &history.Request{Life: 0, Body: history.ExecuteTxRequest{Key: opt.Some("k"), TTLSeconds: opt.Some(int64(workload.LongTTLSeconds)), Steps: []history.Step{workload.MarkerStep(1)}}}},
+		}
+		h, idx, f := newTestState(ops, map[int][]logentry.LSN{0: {10}}, map[logentry.LSN]int{10: 0}, []logentry.LSN{10, 11}, map[logentry.LSN]time.Time{10: base, 11: base.Add(48 * time.Hour)}, nil)
+		if clockPattern {
+			h.ClockPatternLives = map[int]bool{0: true}
+		}
+		parseAndGroup(t, h, idx)
+		idempotency.CheckKeys(h, idx, checkcore.NewPurgeIndex(h), f, h.Done())
+		return f.Violations()
+	}
+	if vs := mk(false); len(vs) == 0 {
+		t.Fatalf("without ClockPatternLives, CheckKeys violations = %v, want TX-6", vs)
+	}
+	if vs := mk(true); len(vs) != 0 {
+		t.Fatalf("with ClockPatternLives, CheckKeys violations = %v, want none (delegated to clockcheck)", vs)
+	}
+}

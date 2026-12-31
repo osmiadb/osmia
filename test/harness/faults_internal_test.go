@@ -5,9 +5,14 @@ import (
 	"context"
 	"slices"
 	"testing"
+	"time"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/workload"
 )
 
 func TestPlanFaultRunsPartitionsEveryRunOnce(t *testing.T) {
@@ -172,5 +177,84 @@ func TestPlanFaultRunsPreservesPriorFaultSeeds(t *testing.T) {
 				t.Fatalf("part %s: prior fault runs shifted after appending %s (got %d, want %d)", part, FaultBackupDestination, len(gotNoBackupAndJWKS), len(wantNoBackupAndJWKS))
 			}
 		}
+	}
+}
+
+// haltingClock is a clock that each of its first ticks readings of the wall
+// time moves by 1 ms, and that stands after them.
+type haltingClock struct {
+	ticks   int
+	elapsed time.Duration
+}
+
+func (c *haltingClock) WallNow() clock.Wall {
+	t := workload.ClockStart.Add(c.elapsed)
+	if c.ticks > 0 {
+		c.ticks--
+		c.elapsed += time.Millisecond
+	}
+	return clock.WallOf(t)
+}
+
+func (c *haltingClock) MonoNow() clock.Mono { return clock.MonoFromElapsed(c.elapsed) }
+
+// TestClockFaultsLifeSpansItsWallReadings checks that the record of a clock
+// with jumps has no less monotonic time than the wall time between its first
+// and last reading, over a clock that a reading of the wall time moves.
+func TestClockFaultsLifeSpansItsWallReadings(t *testing.T) {
+	faults := newClockFaultsFor(Seed(1), clockPatternAheadAndBack)
+	c := faults.Clock(&haltingClock{ticks: 8})
+	for range 16 {
+		c.WallNow()
+	}
+	lc := faults.lifeClock(1)
+	if span := lc.WallEnd.Sub(lc.WallStart); lc.MonoElapsed < span {
+		t.Fatalf("monotonic time %s is shorter than the wall span %s", lc.MonoElapsed, span)
+	}
+}
+
+// TestStartLifeClockSpansItsWallReadings checks that the record of a life has
+// no less monotonic time than the wall time between its start and end, over a
+// clock that the reading of the wall time at the start moves.
+func TestStartLifeClockSpansItsWallReadings(t *testing.T) {
+	clk := &haltingClock{ticks: 1}
+	l := &serverLives{}
+	monoStart := l.startLifeClock(0, clk, false, false)
+	l.finishLifeClock(0, clk.WallNow().Time(), clk.MonoNow().Sub(monoStart), 0, opt.None[workload.LifeEndLSNs]())
+	lc := l.lifeClocks[0]
+	if span := lc.WallEnd.Sub(lc.WallStart); lc.MonoElapsed < span {
+		t.Fatalf("monotonic time %s is shorter than the wall span %s", lc.MonoElapsed, span)
+	}
+}
+
+// TestRecorderLifeElapsedMono checks that the monotonic time and the date of a
+// recorded event are read on the clock that gave the start of its life, over a
+// clock whose readings are far from those of the operating system.
+func TestRecorderLifeElapsedMono(t *testing.T) {
+	clk := &haltingClock{}
+	r := &recorder{}
+	monoStart := clk.MonoNow()
+	r.startLife(0, clk, monoStart)
+	clk.elapsed += 3 * time.Second
+	if err := r.step(0, 0, history.Step{}); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := r.timings()[0].Mono, clk.MonoNow().Sub(monoStart); got != want {
+		t.Fatalf("monotonic time of the event = %s, want %s", got, want)
+	}
+	if got, want := r.timings()[0].Wall, clk.WallNow().Time(); !got.Equal(want) {
+		t.Fatalf("date of the event = %s, want %s", got, want)
+	}
+}
+
+// TestClockRunAcceptsTheDatesAtTheEndOfItsLife runs a seed whose last entry
+// has a date at the last reading of the clock.
+func TestClockRunAcceptsTheDatesAtTheEndOfItsLife(t *testing.T) {
+	res, injected, err := clockRun(Context(t), t.TempDir(), Seed(17919174449422006103), 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if injected != 1 || len(res.Violations) != 0 {
+		t.Fatalf("injected = %d, violations = %v, want 1 and none", injected, res.Violations)
 	}
 }

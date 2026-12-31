@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // A server process of the test-only build opens a control connection to the
@@ -123,14 +125,27 @@ type controlResponse struct {
 	PinnedCloneBytes *int64 `json:"pinned_clone_bytes,omitempty"`
 }
 
+// controlClockHook observes os_clock moves sent over a control connection.
+type controlClockHook interface {
+	begin(req controlRequest) opt.Val[int]
+	finish(id int, res controlResponse, ok bool)
+}
+
 // control is the control connection of a server process.
 type control struct {
-	mu   sync.Mutex
-	conn net.Conn
-	in   *bufio.Reader
+	mu        sync.Mutex
+	conn      net.Conn
+	in        *bufio.Reader
+	clockHook controlClockHook
 }
 
 func newControl(conn net.Conn) *control { return &control{conn: conn, in: bufio.NewReader(conn)} }
+
+func (c *control) setClockHook(h controlClockHook) {
+	c.mu.Lock()
+	c.clockHook = h
+	c.mu.Unlock()
+}
 
 // do sends req, and returns the response. It fails when the response has
 // an error.
@@ -141,7 +156,7 @@ func (c *control) do(req controlRequest) (controlResponse, error) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.doLocked(req.Op, b)
+	return c.doLocked(req, b)
 }
 
 // doWithTimeout sends req with a bounded socket deadline and clears the
@@ -157,23 +172,43 @@ func (c *control) doWithTimeout(req controlRequest, timeout time.Duration) (cont
 		return controlResponse{}, fmt.Errorf("set deadline for the %s request: %w", req.Op, err)
 	}
 	defer func() { _ = c.conn.SetDeadline(time.Time{}) }()
-	return c.doLocked(req.Op, b)
+	return c.doLocked(req, b)
 }
 
-func (c *control) doLocked(op string, b []byte) (controlResponse, error) {
+func (c *control) doLocked(req controlRequest, b []byte) (controlResponse, error) {
+	hook := c.clockHook
+	var hookID opt.Val[int]
+	if hook != nil && req.Op == "clock" && req.Name == testport.OsClock {
+		hookID = hook.begin(req)
+	}
 	if _, err := c.conn.Write(append(b, '\n')); err != nil {
-		return controlResponse{}, fmt.Errorf("send the %s request: %w", op, err)
+		if id, ok := hookID.Get(); ok {
+			hook.finish(id, controlResponse{}, false)
+		}
+		return controlResponse{}, fmt.Errorf("send the %s request: %w", req.Op, err)
 	}
 	line, err := c.in.ReadBytes('\n')
 	if err != nil {
-		return controlResponse{}, fmt.Errorf("read the response to the %s request: %w", op, err)
+		if id, ok := hookID.Get(); ok {
+			hook.finish(id, controlResponse{}, false)
+		}
+		return controlResponse{}, fmt.Errorf("read the response to the %s request: %w", req.Op, err)
 	}
 	var res controlResponse
 	if err := json.Unmarshal(line, &res); err != nil {
-		return controlResponse{}, fmt.Errorf("decode the response to the %s request: %w", op, err)
+		if id, ok := hookID.Get(); ok {
+			hook.finish(id, controlResponse{}, false)
+		}
+		return controlResponse{}, fmt.Errorf("decode the response to the %s request: %w", req.Op, err)
 	}
 	if res.Error != "" {
-		return res, fmt.Errorf("the %s request failed: %s", op, res.Error)
+		if id, ok := hookID.Get(); ok {
+			hook.finish(id, res, false)
+		}
+		return res, fmt.Errorf("the %s request failed: %s", req.Op, res.Error)
+	}
+	if id, ok := hookID.Get(); ok {
+		hook.finish(id, res, true)
 	}
 	return res, nil
 }

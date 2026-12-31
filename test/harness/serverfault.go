@@ -23,7 +23,8 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
-	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -171,6 +172,16 @@ type serverLife struct {
 	// server of a life with load reads it. A jump runs after the event of
 	// the history with its number. They need the test-only build.
 	clock []workload.ClockJump
+	// clockSteps holds planned wall-set and monotonic+wall advance steps of a
+	// clock fault pattern. When non-empty, they run after any clock jumps at
+	// the matching history event count.
+	clockSteps []workload.ClockStep
+	// clockPattern marks a life running one of the four clock fault patterns
+	// so idempotency delegates second-run expiry checks to clockcheck.
+	clockPattern bool
+	// bootClock optionally pins the OS clock before the server opens its
+	// storage (clockAt or clockAtOffset). Nil leaves the OS clock unpinned.
+	bootClock bootClock
 	// want is the event of the case where the server stops in this life,
 	// or "" when the life must end without a stop.
 	want string
@@ -208,10 +219,6 @@ type serverLife struct {
 	compactLoad   bool
 	compactStream bool
 	streamSeed    bool
-	// clockAt, when it is not zero, stops the clock of the operating
-	// system, as the server reads it, at this time before the server opens
-	// its storage. It needs the test-only build.
-	clockAt time.Time
 	// holdSteps makes each step of the storage engine of the life wait
 	// until SIGTERM. It needs the test-only build, and a life without the
 	// small thresholds (serverSpec.HoldSteps).
@@ -357,11 +364,216 @@ type serverLives struct {
 	driveJumps      int
 	driveViolations []history.Violation
 	// clockMu guards wallClockMovedFromLife (earliest life index in which the
-	// harness called OsClock Set on the server process) and wallClockBackLives
-	// (every life index in which the wall clock stepped backward).
+	// harness called OsClock Set on the server process), wallClockBackLives
+	// (every life index in which the wall clock stepped backward),
+	// clockPatternLives, and per-life clock timelines for clockcheck.
 	clockMu                sync.Mutex
 	wallClockMovedFromLife opt.Val[int]
 	wallClockBackLives     map[int]bool
+	clockPatternLives      map[int]bool
+	lifeClocks             []workload.LifeClock
+}
+
+func (l *serverLives) ensureLifeClockLocked(lifeIdx int) *workload.LifeClock {
+	if lifeIdx >= len(l.lifeClocks) {
+		grown := make([]workload.LifeClock, lifeIdx+1)
+		copy(grown, l.lifeClocks)
+		for idx := len(l.lifeClocks); idx <= lifeIdx; idx++ {
+			grown[idx].Life = idx
+		}
+		l.lifeClocks = grown
+	}
+	return &l.lifeClocks[lifeIdx]
+}
+
+// bootClock is a sealed boot-time clock pin for a serverLife.
+type bootClock interface {
+	isBootClock()
+}
+
+// clockAt pins the OS clock at boot to the absolute time at.
+type clockAt struct{ at time.Time }
+
+// clockAtOffset pins the OS clock at boot to realNow + offset.
+type clockAtOffset struct{ offset time.Duration }
+
+func (clockAt) isBootClock()       {}
+func (clockAtOffset) isBootClock() {}
+
+func resolveBootClock(bc bootClock, now time.Time) opt.Val[time.Time] {
+	switch c := bc.(type) {
+	case nil:
+		return opt.None[time.Time]()
+	case clockAt:
+		return opt.Some(c.at)
+	case clockAtOffset:
+		return opt.Some(now.Add(c.offset))
+	default:
+		panic(fmt.Sprintf("unknown bootClock %T", bc))
+	}
+}
+
+func uptimeFileExists(dataDir string) (bool, error) {
+	_, err := os.Stat(filepath.Join(dataDir, "uptime"))
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return false, fmt.Errorf("stat uptime file in %s: %w", dataDir, err)
+}
+
+func (l *serverLives) readLifeEndLSNs(ctx context.Context) (_ workload.LifeEndLSNs, err error) {
+	tmpDir, err := os.MkdirTemp(l.dir, "life-end-wal-*")
+	if err != nil {
+		return workload.LifeEndLSNs{}, fmt.Errorf("create temp directory for life end LSNs: %w", err)
+	}
+	defer func() {
+		if rerr := os.RemoveAll(tmpDir); rerr != nil {
+			err = errors.Join(err, fmt.Errorf("remove temp directory %s for life end LSNs: %w", tmpDir, rerr))
+		}
+	}()
+	// Copy active walDir before removedWALDir so sealed immutable segments win
+	// if a segment name appears in both directories.
+	for _, from := range []string{filepath.Join(l.dataDir, serverWALDir), filepath.Join(l.dir, removedWALDir)} {
+		if err := copySegments(from, tmpDir); err != nil {
+			return workload.LifeEndLSNs{}, fmt.Errorf("copy WAL segments from %s for life end LSNs: %w", from, err)
+		}
+	}
+	entries, err := os.ReadDir(tmpDir)
+	if err != nil {
+		return workload.LifeEndLSNs{}, fmt.Errorf("list copied WAL segments for life end LSNs: %w", err)
+	}
+	hasWAL := false
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), walSuffix) && e.Type().IsRegular() {
+			hasWAL = true
+			break
+		}
+	}
+	if !hasWAL {
+		return workload.LifeEndLSNs{ByShard: map[ids.ShardID]logentry.LSN{}}, nil
+	}
+	frames, err := scanCopiedCommitLogFrames(ctx, tmpDir)
+	if err != nil {
+		return workload.LifeEndLSNs{}, fmt.Errorf("scan WAL frames for life end LSNs: %w", err)
+	}
+	endLSN := map[ids.ShardID]logentry.LSN{}
+	for _, fe := range frames {
+		sid := ids.ShardID(fe.ShardID)
+		if fe.LSN > endLSN[sid] {
+			endLSN[sid] = fe.LSN
+		}
+	}
+	return workload.LifeEndLSNs{ByShard: endLSN}, nil
+}
+
+// startLifeClock records the start of life lifeIdx and returns its monotonic
+// start. It reads the monotonic time before the wall time, so that the
+// monotonic span of the life covers its wall span.
+func (l *serverLives) startLifeClock(lifeIdx int, clk clock.Clock, uptimePresent, clockPattern bool) clock.Mono {
+	monoStart := clk.MonoNow()
+	wallStart := clk.WallNow().Time()
+	l.clockMu.Lock()
+	lc := l.ensureLifeClockLocked(lifeIdx)
+	lc.Life = lifeIdx
+	lc.WallStart = wallStart
+	lc.UptimeFilePresent = uptimePresent
+	lc.ClockPattern = clockPattern
+	if clockPattern {
+		if l.clockPatternLives == nil {
+			l.clockPatternLives = map[int]bool{}
+		}
+		l.clockPatternLives[lifeIdx] = true
+	}
+	l.clockMu.Unlock()
+	return monoStart
+}
+
+func (l *serverLives) recordInitClockSet(lifeIdx int, target time.Time) {
+	l.clockMu.Lock()
+	lc := l.ensureLifeClockLocked(lifeIdx)
+	lc.Moves = append(lc.Moves, workload.ClockMove{
+		Kind:         workload.ClockSet{Target: target},
+		BeforeEvents: 0,
+		AfterEvents:  opt.Some(0),
+		BeforeMono:   0,
+		AfterMono:    0,
+		WallAfter:    opt.Some(target),
+	})
+	l.clockMu.Unlock()
+}
+
+func (l *serverLives) finishLifeClock(lifeIdx int, wallEnd time.Time, monoElapsed time.Duration, afterEv int, endLSN opt.Val[workload.LifeEndLSNs]) {
+	l.clockMu.Lock()
+	lc := l.ensureLifeClockLocked(lifeIdx)
+	lc.WallEnd = wallEnd
+	lc.MonoElapsed = monoElapsed
+	lc.EndLSN = endLSN
+	for j := range lc.Moves {
+		if !lc.Moves[j].AfterEvents.IsSome() {
+			lc.Moves[j].AfterEvents = opt.Some(afterEv)
+			lc.Moves[j].AfterMono = monoElapsed
+		}
+	}
+	l.clockMu.Unlock()
+}
+
+type lifeClockHook struct {
+	lives   *serverLives
+	lifeIdx int
+}
+
+func (h lifeClockHook) begin(req controlRequest) opt.Val[int] {
+	var kind workload.ClockMoveKind
+	switch {
+	case req.Set != "":
+		t, err := time.Parse(time.RFC3339Nano, req.Set)
+		if err != nil {
+			return opt.None[int]()
+		}
+		kind = workload.ClockSet{Target: t}
+		h.lives.recordWallClockMoved(h.lifeIdx)
+	case req.Advance != "":
+		d, err := time.ParseDuration(req.Advance)
+		if err != nil || d <= 0 {
+			return opt.None[int]()
+		}
+		kind = workload.ClockAdvance{By: d}
+	default:
+		return opt.None[int]()
+	}
+	beforeEv := h.lives.rec.eventCountAtomic()
+	beforeMono := h.lives.rec.lifeElapsedMono()
+	h.lives.clockMu.Lock()
+	lc := h.lives.ensureLifeClockLocked(h.lifeIdx)
+	id := len(lc.Moves)
+	lc.Moves = append(lc.Moves, workload.ClockMove{
+		Kind:         kind,
+		BeforeEvents: beforeEv,
+		BeforeMono:   beforeMono,
+		AfterMono:    beforeMono,
+	})
+	h.lives.clockMu.Unlock()
+	return opt.Some(id)
+}
+
+func (h lifeClockHook) finish(id int, res controlResponse, ok bool) {
+	afterEv := h.lives.rec.eventCountAtomic()
+	afterMono := h.lives.rec.lifeElapsedMono()
+	h.lives.clockMu.Lock()
+	lc := h.lives.ensureLifeClockLocked(h.lifeIdx)
+	if id >= 0 && id < len(lc.Moves) {
+		lc.Moves[id].AfterEvents = opt.Some(afterEv)
+		lc.Moves[id].AfterMono = afterMono
+		if ok && res.Now != "" {
+			if t, err := time.Parse(time.RFC3339Nano, res.Now); err == nil {
+				lc.Moves[id].WallAfter = opt.Some(t)
+			}
+		}
+	}
+	h.lives.clockMu.Unlock()
 }
 
 // recordWallClockMoved records lifeIdx as a life in which OsClock Set stopped
@@ -430,15 +642,25 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 	holdPromotions := l.killed && !life.load && testport.Enabled
 	var ctl *controlSocket
 	var initReqs []controlRequest
-	if len(life.clock) > 0 || long || cliAdvance || !life.clockAt.IsZero() || stopInTerm || holdPromotions || life.control {
+	clk := clock.Real{}
+	pinTime, hasPin := resolveBootClock(life.bootClock, clk.WallNow().Time()).Get()
+	hasClock := len(life.clock) > 0 || len(life.clockSteps) > 0
+	if hasClock || long || cliAdvance || hasPin || stopInTerm || holdPromotions || life.control {
 		if ctl, err = listenControl(); err != nil {
 			return check.Stop{}, nil, 0, err
 		}
 		defer func() { err = errors.Join(err, ctl.close()) }()
 	}
-	if !life.clockAt.IsZero() {
+	uptimePresent, err := uptimeFileExists(l.dataDir)
+	if err != nil {
+		return check.Stop{}, nil, 0, err
+	}
+	monoStart := l.startLifeClock(i, clk, uptimePresent, life.clockPattern)
+	l.rec.startLife(i, clk, monoStart)
+	if hasPin {
 		l.recordWallClockMoved(i)
-		initReqs = append(initReqs, controlRequest{Op: "clock", Name: testport.OsClock, Set: life.clockAt.UTC().Format(time.RFC3339Nano)})
+		l.recordInitClockSet(i, pinTime)
+		initReqs = append(initReqs, controlRequest{Op: "clock", Name: testport.OsClock, Set: pinTime.UTC().Format(time.RFC3339Nano)})
 	}
 	if cliAdvance || stopInTerm {
 		initReqs = append(initReqs, controlRequest{Op: "fault", Kind: "clock", Name: testport.IdempotencyRemovalTurn, On: true})
@@ -448,15 +670,19 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 	}
 	p, err := startServer(ctx, l.dir, fmt.Sprintf("life-%d.spec.json", i), spec, ctl, initReqs...)
 	if err != nil {
+		l.finishLifeClock(i, clk.WallNow().Time(), max(0, clk.MonoNow().Sub(monoStart)), l.rec.eventCountAtomic(), opt.None[workload.LifeEndLSNs]())
 		return check.Stop{}, nil, 0, err
+	}
+	if p.control != nil {
+		p.control.setClockHook(lifeClockHook{lives: l, lifeIdx: i})
 	}
 	var (
 		loadErr    error
 		terminated bool
 	)
 	l.lifeKilled.Store(false)
-	if !life.clockAt.IsZero() && p.addr != "" {
-		// The server served with its clock stopped at clockAt: a jump of
+	if hasPin && p.addr != "" {
+		// The server served with its clock stopped at pinTime: a jump of
 		// its clock.
 		jumps = 1
 	}
@@ -514,18 +740,25 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 			loadErr = readySelfStop(p, life.selfStop)
 		}
 		if loadErr == nil && life.sqlCLIPagination {
-			if target, ok := pickSQLCLIPageTarget(l.run.seed, l.plan, l.rec.history(), i); ok {
-				var c *control
-				if cliAdvance {
-					c = p.control
-				}
-				pastLimit, cliVs, cliErr := l.runSQLCLIPagination(ctx, i, p.addr, c, target)
-				if cliErr != nil {
-					loadErr = cliErr
-				} else {
-					l.cliViolations = append(l.cliViolations, cliVs...)
-					if pastLimit {
-						l.scenes[check.SceneSQLCLIPaginationPastSnapshotLimit]++
+			if l.killed {
+				// PromoteOps runs after FinalReads and inserts marker rows, so
+				// re-read marker before selecting a pagination target.
+				loadErr = sendAll(ctx, p.addr, history.EntryHTTPJSON, l.auth, i, l.driver(), []workload.TxOp{workload.QueryStepOp("", workload.SelectAll(workload.MarkerTable))}, l.rec)
+			}
+			if loadErr == nil {
+				if target, ok := pickSQLCLIPageTarget(l.run.seed, l.plan, l.rec.history(), i); ok {
+					var c *control
+					if cliAdvance {
+						c = p.control
+					}
+					pastLimit, cliVs, cliErr := l.runSQLCLIPagination(ctx, i, p.addr, c, target)
+					if cliErr != nil {
+						loadErr = cliErr
+					} else {
+						l.cliViolations = append(l.cliViolations, cliVs...)
+						if pastLimit {
+							l.scenes[check.SceneSQLCLIPaginationPastSnapshotLimit]++
+						}
 					}
 				}
 			}
@@ -583,7 +816,16 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 		endSig = 0
 	}
 	stop, ran, err := endServer(p, l.dir, i, endSig)
-	if err = errors.Join(loadErr, err); err != nil {
+	var endLSN opt.Val[workload.LifeEndLSNs]
+	var endLSNErr error
+	if life.flip == nil && life.want == "" {
+		var end workload.LifeEndLSNs
+		if end, endLSNErr = l.readLifeEndLSNs(ctx); endLSNErr == nil {
+			endLSN = opt.Some(end)
+		}
+	}
+	l.finishLifeClock(i, clk.WallNow().Time(), max(0, clk.MonoNow().Sub(monoStart)), l.rec.eventCountAtomic(), endLSN)
+	if err = errors.Join(loadErr, err, endLSNErr); err != nil {
 		return check.Stop{}, nil, 0, err
 	}
 	stop.Terminated = terminated && ran && stop.Stopped
@@ -633,29 +875,74 @@ func answeredAll(h []history.Event, life int) (bool, error) {
 	return true, nil
 }
 
-// flipServerFrame changes one bit of a frame in frames, as flipFrame does.
-// frames are the frames that a life of a server wrote, and SIGKILL from the
-// harness ended that life. The process writes the line of a write to the
-// trace after the write returns, so the kill can leave one frame in the
-// segment that frames do not have. The WAL did not sync that frame, so a
-// crash can lose it, and no operation has an outcome that needs it.
-// flipServerFrame cuts it first, so that the last frame of frames is the last
-// frame of its segment.
+// flipServerFrame changes one bit of a frame in frames, as flipFrame does,
+// after it cuts the frame that frames do not have.
 func flipServerFrame(dir string, frames []frameWrite, f Flip) (bitChange, error) {
-	if len(frames) > 0 {
-		last := frames[len(frames)-1]
-		path := filepath.Join(dir, last.File)
-		info, err := os.Stat(path)
-		if err != nil {
-			return bitChange{}, err
+	if _, err := cutUntracedServerFrames(dir, frames); err != nil {
+		return bitChange{}, err
+	}
+	return flipFrame(dir, frames, f)
+}
+
+// cutUntracedServerFrames cuts the end of the segment of the last frame of
+// frames that frames do not have, and reports whether it cut. frames are the
+// frames that a life of a server wrote, and SIGKILL from the harness ended
+// that life. The process writes the line of a write to the trace after the
+// write returns, so the kill can leave one frame in the segment that frames
+// do not have. The WAL did not sync that frame, so a crash can lose it, and
+// no operation has an outcome that needs it. After the cut, the last frame of
+// frames is the last frame of its segment.
+func cutUntracedServerFrames(dir string, frames []frameWrite) (bool, error) {
+	if len(frames) == 0 {
+		return false, nil
+	}
+	last := frames[len(frames)-1]
+	path := filepath.Join(dir, last.File)
+	info, err := os.Stat(path)
+	if err != nil {
+		return false, err
+	}
+	end := last.Off + last.Len
+	if info.Size() <= end {
+		return false, nil
+	}
+	if err := os.Truncate(path, end); err != nil {
+		return false, fmt.Errorf("cut the frame of %s that the trace does not have: %w", last.File, err)
+	}
+	return true, nil
+}
+
+// cutUntracedFramesBeforeFlip cuts, before life lifeIdx changes a bit of a
+// frame in frames, the frame that frames do not have. The lives after the cut
+// write other entries at the LSNs of the cut ones, so it lowers the end LSNs
+// of each earlier life to the ones that the WAL still holds. It reads the WAL,
+// so the WAL must not have a changed bit.
+func (l *serverLives) cutUntracedFramesBeforeFlip(ctx context.Context, lifeIdx int, frames []frameWrite) error {
+	cut, err := cutUntracedServerFrames(filepath.Join(l.dataDir, serverWALDir), frames)
+	if err != nil || !cut {
+		return err
+	}
+	kept, err := l.readLifeEndLSNs(ctx)
+	if err != nil {
+		return err
+	}
+	l.clockMu.Lock()
+	defer l.clockMu.Unlock()
+	for _, lc := range l.lifeClocks[:min(lifeIdx, len(l.lifeClocks))] {
+		end, ok := lc.EndLSN.Get()
+		if !ok {
+			continue
 		}
-		if end := last.Off + last.Len; info.Size() > end {
-			if err := os.Truncate(path, end); err != nil {
-				return bitChange{}, fmt.Errorf("cut the frame of %s that the trace does not have: %w", last.File, err)
+		for sid, lsn := range end.ByShard {
+			switch tail, held := kept.ByShard[sid]; {
+			case !held:
+				delete(end.ByShard, sid)
+			case lsn > tail:
+				end.ByShard[sid] = tail
 			}
 		}
 	}
-	return flipFrame(dir, frames, f)
+	return nil
 }
 
 // faultShortBatchLimit is the clock fault of the test-only build that makes
@@ -697,11 +984,20 @@ func (l *serverLives) load(ctx context.Context, lifeIdx int, p *serverProcess, l
 		}
 	}
 	var forward func()
-	if len(life.clock) > 0 {
+	if len(life.clock) > 0 || len(life.clockSteps) > 0 {
+		steps := make([]workload.ClockStep, 0, len(life.clock)+len(life.clockSteps))
+		for _, j := range life.clock {
+			steps = append(steps, workload.ClockStep{At: j.At, Kind: workload.StepWall{By: j.By}})
+		}
+		steps = append(steps, life.clockSteps...)
+		sort.SliceStable(steps, func(a, b int) bool { return steps[a].At < steps[b].At })
 		c := &serverClock{
-			jumps:    life.clock,
+			steps:    steps,
 			setClock: func(at time.Time) (controlResponse, error) { return l.setOsClock(lifeIdx, p.control, at) },
-			onBack:   func() { l.recordWallClockBack(lifeIdx) },
+			advanceClock: func(by time.Duration) (controlResponse, error) {
+				return p.control.do(controlRequest{Op: "clock", Name: testport.OsClock, Advance: by.String()})
+			},
+			onBack: func() { l.recordWallClockBack(lifeIdx) },
 		}
 		l.rec.mu.Lock()
 		l.rec.at = c.at
@@ -734,7 +1030,7 @@ func (l *serverLives) load(ctx context.Context, lifeIdx int, p *serverProcess, l
 	// The fault of the life can land during the setup. A jump of the clock
 	// can also land there, after the start of the setup batch, and stop a
 	// server whose leader time goes back with the clock.
-	stops := fault || len(life.clock) > 0
+	stops := fault || len(life.clock) > 0 || len(life.clockSteps) > 0
 	if len(l.run.defects) == 0 {
 		for _, ev := range l.rec.history()[setupBefore:] {
 			if ev.Type() != history.TypeInvoke && ev.Type() != history.TypeStep && ev.Type() != string(history.OK) && (!stops || !p.waitExit(stopWait)) {
@@ -903,44 +1199,75 @@ func killAfter(d time.Duration, kill func() error) func() error {
 	}
 }
 
-// maxForwardJump is the longest jump forward of the clock of a server. The
-// server measures the time of each write and each sync on its disk with the
-// same clock, and a jump forward over vfs.StallLimit makes a write or a sync
-// in flight look stalled.
-const maxForwardJump = vfs.StallLimit / 2
+// Server clock fault pattern identifiers.
+const (
+	clockPatternAheadAndBack = iota
+	clockPatternBackAndForward
+	clockPatternSleep
+	clockPatternKillWrongClock
+	clockPatternCount
+)
 
-// serverClockPlan returns the jumps of the clock of the server of a run of
-// the load plan with the seed s: 2 to 6 jumps, after events of the history
-// of the setup and the workers. One jump is forward, and the others go
-// back. A jump back is at least one second.
-func serverClockPlan(s Seed, plan workload.TxLoad) []workload.ClockJump {
+func serverClockPattern(s Seed, plan workload.TxLoad, pattern int) (steps []workload.ClockStep, wrongOffset time.Duration) {
 	r := s.Rand(StreamFaults)
-	n := 2 + r.IntN(5)
-	events := txLoadEvents(plan)
-	forward := r.IntN(n)
-	jumps := make([]workload.ClockJump, n)
-	for i := range jumps {
-		jumps[i].At = 1 + r.IntN(events-1)
-		if i == forward {
-			jumps[i].By = time.Duration(1 + r.Int64N(int64(maxForwardJump)))
-		} else {
-			jumps[i].By = -(time.Second + time.Duration(r.Int64N(int64(48*time.Hour))))
+	events := max(6, txLoadEvents(plan))
+	third := max(1, events/3)
+	switch pattern {
+	case clockPatternAheadAndBack:
+		days := time.Duration(workload.ClockPatternMinForwardDays+r.IntN(workload.ClockPatternMaxForwardDays-workload.ClockPatternMinForwardDays+1)) * 24 * time.Hour
+		mins := time.Duration(1+r.IntN(3)) * time.Minute
+		at0 := 1 + r.IntN(third)
+		at1 := at0 + 1 + r.IntN(third)
+		at2 := min(events-1, at1+1+r.IntN(third))
+		if at2 <= at1 {
+			at2 = at1 + 1
 		}
+		return []workload.ClockStep{
+			{At: at0, Kind: workload.StepWall{By: days}},
+			{At: at1, Kind: workload.StepAdvance{By: mins}},
+			{At: at2, Kind: workload.StepWall{By: -days}},
+		}, 0
+	case clockPatternBackAndForward:
+		at0 := 1 + r.IntN(third)
+		at1 := at0 + 1 + r.IntN(third)
+		at2 := min(events-1, at1+1+r.IntN(third))
+		if at2 <= at1 {
+			at2 = at1 + 1
+		}
+		return []workload.ClockStep{
+			{At: at0, Kind: workload.StepWall{By: -workload.ClockPatternMaxBackward}},
+			{At: at1, Kind: workload.StepAdvance{By: workload.ClockPatternMaxBackward}},
+			{At: at2, Kind: workload.StepWall{By: workload.ClockPatternMaxBackward}},
+		}, 0
+	case clockPatternSleep:
+		hours := time.Duration(2+r.IntN(22)) * time.Hour
+		at0 := 1 + r.IntN(events-1)
+		return []workload.ClockStep{
+			{At: at0, Kind: workload.StepWall{By: hours}},
+		}, 0
+	default:
+		offset := time.Duration(workload.ClockPatternMinForwardDays+r.IntN(workload.ClockPatternMaxForwardDays-workload.ClockPatternMinForwardDays+1)) * 24 * time.Hour
+		if r.IntN(2) == 0 {
+			offset = -workload.ClockPatternMaxBackward
+		}
+		at0 := 1 + r.IntN(max(1, events/2))
+		return []workload.ClockStep{
+			{At: at0, Kind: workload.StepWall{By: offset}},
+		}, offset
 	}
-	sort.SliceStable(jumps, func(i, j int) bool { return jumps[i].At < jumps[j].At })
-	return jumps
 }
 
-// serverClock makes the jumps of the clock of a server process through its
+// serverClock makes the steps of the clock of a server process through its
 // control connection. Its fields are guarded by the mutex of the recorder
 // whose hook at runs it.
 type serverClock struct {
-	setClock func(time.Time) (controlResponse, error)
-	onBack   func()
-	// jumps are the jumps that are not made yet, in order.
-	jumps []workload.ClockJump
-	// now is the time of the clock after the last jump, or zero before the
-	// first. Before the first jump, the clock of the server is the clock of
+	setClock     func(time.Time) (controlResponse, error)
+	advanceClock func(time.Duration) (controlResponse, error)
+	onBack       func()
+	// steps are the clock steps not made yet, in order.
+	steps []workload.ClockStep
+	// now is the time of the clock after the last step, or zero before the
+	// first. Before the first step, the clock of the server is the clock of
 	// the operating system. high is the latest time of the clock so far, from
 	// which the leader time does not go back.
 	now, high time.Time
@@ -948,13 +1275,13 @@ type serverClock struct {
 	err       error
 }
 
-// at makes the jumps that are due after the event number events of the
-// history. Each jump sets the clock to the time of the clock before it plus
-// the jump, and stops it there.
+// at makes the steps that are due after the event number events of the
+// history. StepWall pins W to the previous time plus By without moving M;
+// StepAdvance advances both W and M by By.
 func (c *serverClock) at(events int) {
-	for len(c.jumps) > 0 && c.jumps[0].At <= events && c.err == nil {
-		j := c.jumps[0]
-		c.jumps = c.jumps[1:]
+	for len(c.steps) > 0 && c.steps[0].At <= events && c.err == nil {
+		st := c.steps[0]
+		c.steps = c.steps[1:]
 		base := c.now
 		if base.IsZero() {
 			base = clock.Real{}.WallNow().Time()
@@ -962,16 +1289,34 @@ func (c *serverClock) at(events int) {
 		if base.After(c.high) {
 			c.high = base
 		}
-		if j.By < 0 && c.onBack != nil {
-			c.onBack()
-		}
-		res, err := c.setClock(base.Add(j.By))
-		if err != nil {
-			c.err = fmt.Errorf("make the jump of the clock by %s after event %d: %w", j.By, j.At, err)
-			return
+		var res controlResponse
+		var err error
+		switch k := st.Kind.(type) {
+		case workload.StepWall:
+			if k.By < 0 && c.onBack != nil {
+				c.onBack()
+			}
+			res, err = c.setClock(base.Add(k.By))
+			if err != nil {
+				c.err = fmt.Errorf("make the jump of the clock by %s after event %d: %w", k.By, st.At, err)
+				return
+			}
+		case workload.StepAdvance:
+			if c.now.IsZero() {
+				res, err = c.setClock(base)
+				if err != nil {
+					c.err = fmt.Errorf("pin the clock before advancing by %s after event %d: %w", k.By, st.At, err)
+					return
+				}
+			}
+			res, err = c.advanceClock(k.By)
+			if err != nil {
+				c.err = fmt.Errorf("advance the clock by %s after event %d: %w", k.By, st.At, err)
+				return
+			}
 		}
 		if c.now, err = time.Parse(time.RFC3339Nano, res.Now); err != nil {
-			c.err = fmt.Errorf("read the time of the clock after a jump: %w", err)
+			c.err = fmt.Errorf("read the time of the clock after a move: %w", err)
 			return
 		}
 		if c.now.After(c.high) {
@@ -1164,19 +1509,30 @@ func planServerCut(kind int) []serverLife {
 	return []serverLife{{load: true, small: true, cut: kind}, {small: true}}
 }
 
-// planServerClock returns the lives of a run of jumps of the clock of a
-// server: a life with the load, in which the clock jumps, and a life that
-// reads every table, runs osmia sql --page-size across clock advances
-// exceeding the 5-minute SNAPSHOT_EXPIRED limit between pages, runs osmia
-// dlq redrive with an interrupt, and runs osmia sql with ON ROW ERROR SKIP.
-// The second life holds the steps of
-// the storage engine, so that no write of a step is in flight across an
-// advance, where it would look stalled. So it has the release thresholds.
-func planServerClock(s Seed) []serverLife {
-	return []serverLife{
-		{load: true, small: true, clock: serverClockPlan(s, workload.NewTxLoad(uint64(s), sqlmodel.DefaultTenantLayout()))},
-		{holdSteps: true, sqlCLIPagination: true, sqlCLIClockAdvance: true, dlqCLI: true, sqlSkipCLI: true},
+// planServerClockPattern returns the two lives of a run of one of the four
+// clock fault patterns on a server:
+//  0. ahead by days for some minutes, and back;
+//  1. back by an hour for an hour, and forward;
+//  2. a sleep: ahead by hours while M stands;
+//  3. a kill and a start while the clock is wrong.
+//
+// The second life holds the steps of the storage engine, runs osmia sql
+// --page-size across clock advances exceeding the 5-minute SNAPSHOT_EXPIRED
+// limit between pages, runs osmia dlq redrive with an interrupt, and runs
+// osmia sql with ON ROW ERROR SKIP.
+func planServerClockPattern(s Seed, pattern int) []serverLife {
+	plan := workload.NewTxLoad(uint64(s), sqlmodel.DefaultTenantLayout())
+	steps, offset := serverClockPattern(s, plan, pattern)
+	first := serverLife{load: true, small: true, clockSteps: steps, clockPattern: true}
+	second := serverLife{holdSteps: true, sqlCLIPagination: true, sqlCLIClockAdvance: true, dlqCLI: true, sqlSkipCLI: true, clockPattern: true}
+	if pattern == clockPatternKillWrongClock {
+		r := s.Rand(StreamFaults)
+		events := max(steps[0].At+2, txLoadEvents(plan))
+		killAt := steps[0].At + 1 + r.IntN(max(1, events-steps[0].At-1))
+		first.kill = &serverKill{Events: killAt}
+		second.bootClock = clockAtOffset{offset: offset}
 	}
+	return []serverLife{first, second}
 }
 
 // SceneCpartByteChanged is a change of a bit of a .cpart file of the

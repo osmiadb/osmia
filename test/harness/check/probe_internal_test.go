@@ -81,7 +81,8 @@ func TestProbeOutcomeCommitOnlyOnWinner(t *testing.T) {
 			CommitResults: func(_ logentry.LSN, op int) (int, []history.StepResult, bool) {
 				return op, []history.StepResult{{}, {}, {}}, true
 			},
-			TableChanges: nil,
+			TableChanges:      nil,
+			CanSnapshotExpire: nil,
 		}
 		p.CheckEntryReads(pe)
 		return steps

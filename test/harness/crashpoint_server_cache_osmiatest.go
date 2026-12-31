@@ -177,7 +177,7 @@ func (sc *serverScenario) evalHist(b int, lsns crashLSNs) ([]history.Violation, 
 			entry.err = fmt.Errorf("read the history: %w", err)
 			return
 		}
-		tc, err := check.CheckRunTransactions(ops, globalCommits, shardOf, localOf, consumes, windows, sqlmodel.DefaultTenantLayout(), opt.None[int](), nil)
+		tc, err := check.CheckRunTransactions(ops, globalCommits, shardOf, localOf, consumes, windows, sqlmodel.DefaultTenantLayout(), opt.None[int](), nil, nil, nil, nil)
 		if err != nil {
 			entry.err = fmt.Errorf("check the history: %w", err)
 			return
@@ -185,7 +185,7 @@ func (sc *serverScenario) evalHist(b int, lsns crashLSNs) ([]history.Violation, 
 		var vs []history.Violation
 		vs = append(vs, tc.Violations()...)
 		vs = append(vs, check.CheckCatalogSync(survivingFrames, ops)...)
-		vs = append(vs, check.CheckOnlineChanges(survivingFrames, ops, windows)...)
+		vs = append(vs, check.CheckOnlineChanges(survivingFrames, ops, windows, nil, nil)...)
 		rawJobFrames, jerr := check.ExtractJobFrames(survivingFrames)
 		if jerr != nil {
 			entry.err = fmt.Errorf("extract job frames: %w", jerr)
@@ -224,7 +224,7 @@ func (sc *serverScenario) evalHist(b int, lsns crashLSNs) ([]history.Violation, 
 				probes = append(probes, pr)
 			}
 		}
-		m33Vs, m33Scenes, merr := checkM33ServerRun(ops, nil, commitsByShard, commitOpIdx, commitOpID, windows, probes, sqlmodel.DefaultTenantLayout())
+		m33Vs, m33Scenes, merr := checkM33ServerRun(ops, nil, commitsByShard, commitOpIdx, commitOpID, windows, probes, sqlmodel.DefaultTenantLayout(), nil)
 		if merr != nil {
 			entry.err = fmt.Errorf("check M33 invariants: %w", merr)
 			return
@@ -263,7 +263,7 @@ func evalShardState(shardIDs []ids.ShardID, committedByShard map[ids.ShardID][]h
 	merged, mergeVs := check.MergeShardLayers(liveLayers)
 	vs = append(vs, mergeVs...)
 	vs = append(vs, check.CheckState(merged, sqlmodel.DefaultTenantLayout())...)
-	m33Vs, _, merr := checkM33ServerRun(nil, liveLayers, committedByShard, nil, nil, nil, nil, sqlmodel.DefaultTenantLayout())
+	m33Vs, _, merr := checkM33ServerRun(nil, liveLayers, committedByShard, nil, nil, nil, nil, sqlmodel.DefaultTenantLayout(), nil)
 	if merr != nil {
 		vs = append(vs, history.Violation{Check: history.CheckNameHistory, Invariant: "OP-3", Message: fmt.Sprintf("check M33 crash state: %v", merr)})
 	} else {

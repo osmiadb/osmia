@@ -78,16 +78,16 @@ func TestCheckOnlineChangesReportsARewriteOfRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	put := logentry.TablePut{Key: append(row, 1), Value: []byte("v")}
-	if vs := CheckOnlineChanges(alterFrames(t, nil, nil), alterOps(), nil); len(vs) > 0 {
+	if vs := CheckOnlineChanges(alterFrames(t, nil, nil), alterOps(), nil, nil, nil); len(vs) > 0 {
 		t.Fatalf("an ALTER TABLE that writes only its definition: got the violations %v, want none", vs)
 	}
-	onlineReports(t, CheckOnlineChanges(alterFrames(t, []logentry.Mutation{put}, nil), alterOps(), nil), "OP-1", "of an immediate ALTER TABLE writes the key")
-	onlineReports(t, CheckOnlineChanges(alterFrames(t, nil, []logentry.Mutation{put}), alterOps(), nil), "OP-1", "of the sync of the immediate ALTER TABLE of the catalog version 5 writes the row")
+	onlineReports(t, CheckOnlineChanges(alterFrames(t, []logentry.Mutation{put}, nil), alterOps(), nil, nil, nil), "OP-1", "of an immediate ALTER TABLE writes the key")
+	onlineReports(t, CheckOnlineChanges(alterFrames(t, nil, []logentry.Mutation{put}), alterOps(), nil, nil, nil), "OP-1", "of the sync of the immediate ALTER TABLE of the catalog version 5 writes the row")
 	span := tablekey.TableRowGroupSpan(41)
 	rows := logentry.TableDeleteRange{Lower: span.Start, Upper: span.End}
-	onlineReports(t, CheckOnlineChanges(alterFrames(t, nil, []logentry.Mutation{rows}), alterOps(), nil), "OP-1", "deletes the range", "whose definition stays")
+	onlineReports(t, CheckOnlineChanges(alterFrames(t, nil, []logentry.Mutation{rows}), alterOps(), nil, nil, nil), "OP-1", "deletes the range", "whose definition stays")
 	drop := logentry.TableDelete{Key: catalog.DescriptorKey(41)}
-	if vs := CheckOnlineChanges(alterFrames(t, nil, []logentry.Mutation{drop, rows}), alterOps(), nil); len(vs) > 0 {
+	if vs := CheckOnlineChanges(alterFrames(t, nil, []logentry.Mutation{drop, rows}), alterOps(), nil, nil, nil); len(vs) > 0 {
 		t.Fatalf("a sync that also drops the table: got the violations %v, want none", vs)
 	}
 }
@@ -103,12 +103,12 @@ func TestCheckOnlineChangesReportsRowCellWrites(t *testing.T) {
 	span := tablekey.RowCellGroupSpan(41)
 	rng := logentry.TableDeleteRange{Lower: span.Start, Upper: span.End}
 
-	onlineReports(t, CheckOnlineChanges(alterFrames(t, []logentry.Mutation{rng}, nil), alterOps(), nil), "OP-1", "deletes the range")
-	onlineReports(t, CheckOnlineChanges(alterFrames(t, nil, []logentry.Mutation{put}), alterOps(), nil), "OP-1", "writes the row")
-	onlineReports(t, CheckOnlineChanges(alterFrames(t, nil, []logentry.Mutation{del}), alterOps(), nil), "OP-1", "deletes the row")
-	onlineReports(t, CheckOnlineChanges(alterFrames(t, nil, []logentry.Mutation{rng}), alterOps(), nil), "OP-1", "deletes the range", "whose definition stays")
+	onlineReports(t, CheckOnlineChanges(alterFrames(t, []logentry.Mutation{rng}, nil), alterOps(), nil, nil, nil), "OP-1", "deletes the range")
+	onlineReports(t, CheckOnlineChanges(alterFrames(t, nil, []logentry.Mutation{put}), alterOps(), nil, nil, nil), "OP-1", "writes the row")
+	onlineReports(t, CheckOnlineChanges(alterFrames(t, nil, []logentry.Mutation{del}), alterOps(), nil, nil, nil), "OP-1", "deletes the row")
+	onlineReports(t, CheckOnlineChanges(alterFrames(t, nil, []logentry.Mutation{rng}), alterOps(), nil, nil, nil), "OP-1", "deletes the range", "whose definition stays")
 	drop := logentry.TableDelete{Key: catalog.DescriptorKey(41)}
-	if vs := CheckOnlineChanges(alterFrames(t, nil, []logentry.Mutation{drop, rng}), alterOps(), nil); len(vs) > 0 {
+	if vs := CheckOnlineChanges(alterFrames(t, nil, []logentry.Mutation{drop, rng}), alterOps(), nil, nil, nil); len(vs) > 0 {
 		t.Fatalf("a sync that drops the table and deletes its row_cell range: got %v, want none", vs)
 	}
 }
@@ -157,19 +157,19 @@ func TestCheckOnlineChangesReportsASpuriousConflict(t *testing.T) {
 		{workload.StraddleDisjointWrite, reasons.LeaderUnavailable.Reason(), history.Fail},
 		{workload.StraddleIndexDisjointWrite, "", history.OK},
 	} {
-		if vs := CheckOnlineChanges(nil, straddleOps(tc.kind, tc.outcome, tc.reason, history.OK), nil); len(vs) > 0 {
+		if vs := CheckOnlineChanges(nil, straddleOps(tc.kind, tc.outcome, tc.reason, history.OK), nil, nil, nil); len(vs) > 0 {
 			t.Errorf("a Transaction of the kind %s that ended with %s %s: got the violations %v, want none", tc.kind, tc.outcome, tc.reason, vs)
 		}
 	}
-	if vs := CheckOnlineChanges(nil, straddleOps(workload.StraddleDisjointWrite, history.Fail, conflict, history.Fail), nil); len(vs) > 0 {
+	if vs := CheckOnlineChanges(nil, straddleOps(workload.StraddleDisjointWrite, history.Fail, conflict, history.Fail), nil, nil, nil); len(vs) > 0 {
 		t.Errorf("a Transaction whose change failed: got the violations %v, want none", vs)
 	}
-	onlineReports(t, CheckOnlineChanges(nil, straddleOps(workload.StraddleDisjointWrite, history.Fail, conflict, history.OK), nil), "OP-1", "failed with TX_CONFLICT, and the change gives it a commit")
-	onlineReports(t, CheckOnlineChanges(nil, straddleOps(workload.StraddleReadOnly, history.Fail, notFound, history.OK), nil), "OP-1", "failed with OBJECT_NOT_FOUND")
-	onlineReports(t, CheckOnlineChanges(nil, straddleOps(workload.StraddleIndexDisjointWrite, history.Fail, conflict, history.OK), nil), "OP-1", "of the kind index_disjoint_write", "failed with TX_CONFLICT")
-	onlineReports(t, CheckOnlineChanges(nil, straddleOps(workload.StraddleReadDroppedWrite, history.Fail, notFound, history.OK), nil), "OP-1", "the change gives it TX_CONFLICT")
-	onlineReports(t, CheckOnlineChanges(nil, straddleOps(workload.StraddleReadDroppedWrite, history.OK, "", history.OK), nil), "TX-3", "committed")
-	onlineReports(t, CheckOnlineChanges(nil, straddleOps(workload.StraddleWriteDropped, history.OK, "", history.OK), nil), "TX-3", "gives it OBJECT_NOT_FOUND")
+	onlineReports(t, CheckOnlineChanges(nil, straddleOps(workload.StraddleDisjointWrite, history.Fail, conflict, history.OK), nil, nil, nil), "OP-1", "failed with TX_CONFLICT, and the change gives it a commit")
+	onlineReports(t, CheckOnlineChanges(nil, straddleOps(workload.StraddleReadOnly, history.Fail, notFound, history.OK), nil, nil, nil), "OP-1", "failed with OBJECT_NOT_FOUND")
+	onlineReports(t, CheckOnlineChanges(nil, straddleOps(workload.StraddleIndexDisjointWrite, history.Fail, conflict, history.OK), nil, nil, nil), "OP-1", "of the kind index_disjoint_write", "failed with TX_CONFLICT")
+	onlineReports(t, CheckOnlineChanges(nil, straddleOps(workload.StraddleReadDroppedWrite, history.Fail, notFound, history.OK), nil, nil, nil), "OP-1", "the change gives it TX_CONFLICT")
+	onlineReports(t, CheckOnlineChanges(nil, straddleOps(workload.StraddleReadDroppedWrite, history.OK, "", history.OK), nil, nil, nil), "TX-3", "committed")
+	onlineReports(t, CheckOnlineChanges(nil, straddleOps(workload.StraddleWriteDropped, history.OK, "", history.OK), nil, nil, nil), "TX-3", "gives it OBJECT_NOT_FOUND")
 }
 
 // TestCheckOnlineChangesReportsAWriteAcrossAChangeOfAPartThatItUsed gives
@@ -181,15 +181,15 @@ func TestCheckOnlineChangesReportsASpuriousConflict(t *testing.T) {
 // and a conflict of the second, or another error of either, OP-1.
 func TestCheckOnlineChangesReportsAWriteAcrossAChangeOfAPartThatItUsed(t *testing.T) {
 	conflict, unavailable := reasons.TxConflict.Reason(), reasons.LeaderUnavailable.Reason()
-	if vs := CheckOnlineChanges(nil, partStraddleOps(history.Fail, conflict, history.OK, ""), nil); len(vs) > 0 {
+	if vs := CheckOnlineChanges(nil, partStraddleOps(history.Fail, conflict, history.OK, ""), nil, nil, nil); len(vs) > 0 {
 		t.Fatalf("Transactions that ended as the change gives them: got the violations %v, want none", vs)
 	}
-	if vs := CheckOnlineChanges(nil, partStraddleOps(history.Fail, unavailable, history.Fail, unavailable), nil); len(vs) > 0 {
+	if vs := CheckOnlineChanges(nil, partStraddleOps(history.Fail, unavailable, history.Fail, unavailable), nil, nil, nil); len(vs) > 0 {
 		t.Fatalf("Transactions without an answer of the server: got the violations %v, want none", vs)
 	}
-	onlineReports(t, CheckOnlineChanges(nil, partStraddleOps(history.OK, "", history.OK, ""), nil), "TX-3", "operation 0, a Transaction of the kind used_part_write across the change of operation 2, committed", "gives it TX_CONFLICT")
-	onlineReports(t, CheckOnlineChanges(nil, partStraddleOps(history.Fail, conflict, history.Fail, conflict), nil), "OP-1", "operation 1, a Transaction of the kind unused_part_write", "failed with TX_CONFLICT, and the change gives it a commit")
-	onlineReports(t, CheckOnlineChanges(nil, partStraddleOps(history.Fail, reasons.TypeMismatch.Reason(), history.OK, ""), nil), "OP-1", "operation 0", "failed with TYPE_MISMATCH, and the change gives it TX_CONFLICT")
+	onlineReports(t, CheckOnlineChanges(nil, partStraddleOps(history.OK, "", history.OK, ""), nil, nil, nil), "TX-3", "operation 0, a Transaction of the kind used_part_write across the change of operation 2, committed", "gives it TX_CONFLICT")
+	onlineReports(t, CheckOnlineChanges(nil, partStraddleOps(history.Fail, conflict, history.Fail, conflict), nil, nil, nil), "OP-1", "operation 1, a Transaction of the kind unused_part_write", "failed with TX_CONFLICT, and the change gives it a commit")
+	onlineReports(t, CheckOnlineChanges(nil, partStraddleOps(history.Fail, reasons.TypeMismatch.Reason(), history.OK, ""), nil, nil, nil), "OP-1", "operation 0", "failed with TYPE_MISMATCH, and the change gives it TX_CONFLICT")
 }
 
 // TestCheckOnlineChangesReportsARequestOnAnOldDefinition gives
@@ -202,16 +202,16 @@ func TestCheckOnlineChangesReportsARequestOnAnOldDefinition(t *testing.T) {
 		return history.Op{ID: id, Request: &history.Request{Planned: true, MinCatalogVersion: opt.Some("9"), Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "INSERT INTO t (k, s) VALUES (1, $p1)"}}}}, Outcome: outcome, Reason: reason, Invoked: 2 * id, Ended: 2*id + 1}
 	}
 	mismatch := reasons.TypeMismatch.Reason()
-	if vs := CheckOnlineChanges(nil, []history.Op{planned(0, history.OK, ""), planned(1, history.OK, "")}, nil); len(vs) > 0 {
+	if vs := CheckOnlineChanges(nil, []history.Op{planned(0, history.OK, ""), planned(1, history.OK, "")}, nil, nil, nil); len(vs) > 0 {
 		t.Fatalf("requests that succeeded: got the violations %v, want none", vs)
 	}
-	onlineReports(t, CheckOnlineChanges(nil, []history.Op{planned(0, history.OK, ""), planned(1, history.Fail, mismatch), planned(2, history.Fail, mismatch)}, nil), "SH-3", "operation 1 of the worker of the changes", "TYPE_MISMATCH")
-	if vs := CheckOnlineChanges(nil, []history.Op{planned(0, history.Unknown, ""), planned(1, history.Fail, mismatch)}, nil); len(vs) > 0 {
+	onlineReports(t, CheckOnlineChanges(nil, []history.Op{planned(0, history.OK, ""), planned(1, history.Fail, mismatch), planned(2, history.Fail, mismatch)}, nil, nil, nil), "SH-3", "operation 1 of the worker of the changes", "TYPE_MISMATCH")
+	if vs := CheckOnlineChanges(nil, []history.Op{planned(0, history.Unknown, ""), planned(1, history.Fail, mismatch)}, nil, nil, nil); len(vs) > 0 {
 		t.Fatalf("a request after one whose outcome is unknown: got the violations %v, want none", vs)
 	}
 	other := planned(0, history.Fail, mismatch)
 	other.Request.Planned = false
-	if vs := CheckOnlineChanges(nil, []history.Op{other}, nil); len(vs) > 0 {
+	if vs := CheckOnlineChanges(nil, []history.Op{other}, nil, nil, nil); len(vs) > 0 {
 		t.Fatalf("a request of another worker: got the violations %v, want none", vs)
 	}
 }
@@ -223,13 +223,13 @@ func TestCheckOnlineChangesReportsARequestOnAnOldDefinition(t *testing.T) {
 func TestCheckOnlineChangesReportsAnyOtherFailureOfAStraddle(t *testing.T) {
 	for _, kind := range []string{workload.StraddleReadOnly, workload.StraddleDisjointWrite, workload.StraddleIndexDisjointWrite, workload.StraddleWriteDropped, workload.StraddleReadDroppedWrite} {
 		for _, reason := range []string{reasons.NotNullViolation.Reason(), reasons.TypeMismatch.Reason(), reasons.ObjectAlreadyExists.Reason()} {
-			vs := CheckOnlineChanges(nil, straddleOps(kind, history.Fail, reason, history.OK), nil)
+			vs := CheckOnlineChanges(nil, straddleOps(kind, history.Fail, reason, history.OK), nil, nil, nil)
 			if len(vs) != 1 || vs[0].Invariant != "OP-1" || !strings.Contains(vs[0].Message, "failed with "+reason) {
 				t.Errorf("a Transaction of the kind %s that failed with %s: got the violations %v, want one of OP-1", kind, reason, vs)
 			}
 		}
 		for _, reason := range []string{reasons.LeaderUnavailable.Reason(), ""} {
-			if vs := CheckOnlineChanges(nil, straddleOps(kind, history.Fail, reason, history.OK), nil); len(vs) > 0 {
+			if vs := CheckOnlineChanges(nil, straddleOps(kind, history.Fail, reason, history.OK), nil, nil, nil); len(vs) > 0 {
 				t.Errorf("a Transaction of the kind %s without an answer of the server (%q): got the violations %v, want none", kind, reason, vs)
 			}
 		}
@@ -247,21 +247,21 @@ func TestCheckOnlineChangesReportsAnyOtherFailureOfAPlannedRequest(t *testing.T)
 		return history.Op{ID: id, Request: &history.Request{Planned: true, Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "ALTER TABLE t ALTER COLUMN s DROP FIELD a"}}}}, Outcome: outcome, Reason: reason, Invoked: 2 * id, Ended: 2*id + 1}
 	}
 	for _, reason := range []string{reasons.InvalidState.Reason(), reasons.SqlSyntax.Reason(), reasons.AssertionFailed.Reason()} {
-		vs := CheckOnlineChanges(nil, []history.Op{planned(0, history.OK, ""), planned(1, history.Fail, reason)}, nil)
+		vs := CheckOnlineChanges(nil, []history.Op{planned(0, history.OK, ""), planned(1, history.Fail, reason)}, nil, nil, nil)
 		if len(vs) != 1 || vs[0].Invariant != "OP-1" || !strings.Contains(vs[0].Message, "failed with "+reason) {
 			t.Errorf("a planned request that failed with %s: got the violations %v, want one of OP-1", reason, vs)
 		}
 	}
 	for _, reason := range []string{reasons.LeaderUnavailable.Reason(), ""} {
-		if vs := CheckOnlineChanges(nil, []history.Op{planned(0, history.Fail, reason), planned(1, history.Fail, reasons.InvalidState.Reason())}, nil); len(vs) > 0 {
+		if vs := CheckOnlineChanges(nil, []history.Op{planned(0, history.Fail, reason), planned(1, history.Fail, reasons.InvalidState.Reason())}, nil, nil, nil); len(vs) > 0 {
 			t.Errorf("a planned request after one without an answer of the server (%q): got the violations %v, want none", reason, vs)
 		}
 	}
 	fails := planned(0, history.Fail, reasons.ObjectNotFound.Reason())
 	fails.Request.FailsWith = opt.Some(reasons.ObjectNotFound.Reason())
-	onlineReports(t, CheckOnlineChanges(nil, []history.Op{fails, planned(1, history.Fail, reasons.InvalidState.Reason())}, nil), "OP-1", "operation 1")
+	onlineReports(t, CheckOnlineChanges(nil, []history.Op{fails, planned(1, history.Fail, reasons.InvalidState.Reason())}, nil, nil, nil), "OP-1", "operation 1")
 	fails.Reason = reasons.InvalidState.Reason()
-	onlineReports(t, CheckOnlineChanges(nil, []history.Op{fails}, nil), "OP-1", "operation 0", "failed with INVALID_STATE")
+	onlineReports(t, CheckOnlineChanges(nil, []history.Op{fails}, nil, nil, nil), "OP-1", "operation 0", "failed with INVALID_STATE")
 }
 
 // TestCheckOnlineChangesExcusesAPlannedBatchThatKeptConflicting gives
@@ -280,10 +280,10 @@ func TestCheckOnlineChangesExcusesAPlannedBatchThatKeptConflicting(t *testing.T)
 		return history.Op{ID: id, Request: &history.Request{Planned: true, MinCatalogVersion: opt.Some("9"), Body: body}, Outcome: outcome, Reason: reason, Invoked: 2 * id, Ended: 2*id + 1}
 	}
 	conflict := reasons.TxConflict.Reason()
-	if vs := CheckOnlineChanges(nil, []history.Op{planned(0, history.MethodExecuteTx, history.OK, ""), planned(1, history.MethodExecuteTx, history.Fail, conflict), planned(2, history.MethodExecuteTx, history.Fail, reasons.TypeMismatch.Reason())}, nil); len(vs) > 0 {
+	if vs := CheckOnlineChanges(nil, []history.Op{planned(0, history.MethodExecuteTx, history.OK, ""), planned(1, history.MethodExecuteTx, history.Fail, conflict), planned(2, history.MethodExecuteTx, history.Fail, reasons.TypeMismatch.Reason())}, nil, nil, nil); len(vs) > 0 {
 		t.Fatalf("a planned batch that kept conflicting, and a request after it: got the violations %v, want none", vs)
 	}
-	onlineReports(t, CheckOnlineChanges(nil, []history.Op{planned(0, history.MethodExecuteTx, history.OK, ""), planned(1, history.MethodTransaction, history.Fail, conflict)}, nil), "OP-1", "operation 1 of the worker of the changes", "failed with TX_CONFLICT")
+	onlineReports(t, CheckOnlineChanges(nil, []history.Op{planned(0, history.MethodExecuteTx, history.OK, ""), planned(1, history.MethodTransaction, history.Fail, conflict)}, nil, nil, nil), "OP-1", "operation 1 of the worker of the changes", "failed with TX_CONFLICT")
 }
 
 func testOPGrantKey(t *testing.T, role string, priv authz.Privilege, kind catalog.GrantTargetKind, schema, obj string) []byte {
@@ -400,7 +400,7 @@ func TestCheckOnlineChangesGrantMovesOnRename(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			vs := CheckOnlineChanges(alterFrames(t, tc.more, nil), opsWith(tc.steps...), nil)
+			vs := CheckOnlineChanges(alterFrames(t, tc.more, nil), opsWith(tc.steps...), nil, nil, nil)
 			if len(vs) != tc.want {
 				t.Fatalf("got %d violations %v, want %d OP-1", len(vs), vs, tc.want)
 			}
@@ -446,7 +446,61 @@ func TestCheckOnlineChangesSkipsStampedNonSyncDataEntry(t *testing.T) {
 		Invoked: 0,
 		Ended:   1,
 	}}
-	if vs := CheckOnlineChanges(frames, ops, nil); len(vs) != 0 {
+	if vs := CheckOnlineChanges(frames, ops, nil, nil, nil); len(vs) != 0 {
 		t.Fatalf("got violations %v, want none for stamped non-sync entry", vs)
 	}
+}
+
+func TestCheckOnlineChangesSnapshotExpiredRequiresElapsedMono(t *testing.T) {
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	makeLives := func(adv time.Duration) ([]workload.LifeClock, []workload.EventTiming) {
+		lc := workload.LifeClock{
+			Life:         0,
+			WallStart:    t0,
+			WallEnd:      t0.Add(time.Second),
+			MonoElapsed:  time.Second,
+			ClockPattern: true,
+			Moves: []workload.ClockMove{
+				{Kind: workload.ClockAdvance{By: adv}, BeforeEvents: 1, AfterEvents: opt.Some(1), BeforeMono: 10 * time.Millisecond, AfterMono: 10 * time.Millisecond},
+			},
+		}
+		ev := []workload.EventTiming{
+			{Life: 0, Mono: 0, Wall: t0},
+			{Life: 0, Mono: 10 * time.Millisecond, Wall: t0},
+			{Life: 0, Mono: 20 * time.Millisecond, Wall: t0},
+			{Life: 0, Mono: 30 * time.Millisecond, Wall: t0},
+			{Life: 0, Mono: 40 * time.Millisecond, Wall: t0},
+			{Life: 0, Mono: 50 * time.Millisecond, Wall: t0},
+		}
+		return []workload.LifeClock{lc}, ev
+	}
+	expired := reasons.SnapshotExpired.Reason()
+
+	shortLives, shortEv := makeLives(4 * time.Minute)
+	longLives, longEv := makeLives(5 * time.Minute)
+
+	onlineReports(t, CheckOnlineChanges(nil, straddleOps(workload.StraddleDisjointWrite, history.Fail, expired, history.OK), nil, shortLives, shortEv), "OP-1", "SNAPSHOT_EXPIRED")
+	if vs := CheckOnlineChanges(nil, straddleOps(workload.StraddleDisjointWrite, history.Fail, expired, history.OK), nil, longLives, longEv); len(vs) > 0 {
+		t.Fatalf("straddle SNAPSHOT_EXPIRED across 5m advance got %v, want none", vs)
+	}
+
+	conflict := reasons.TxConflict.Reason()
+	onlineReports(t, CheckOnlineChanges(nil, straddleOps(workload.StraddleDisjointWrite, history.Fail, conflict, history.OK), nil, shortLives, shortEv), "OP-1", "TX_CONFLICT")
+	if vs := CheckOnlineChanges(nil, straddleOps(workload.StraddleDisjointWrite, history.Fail, conflict, history.OK), nil, longLives, longEv); len(vs) > 0 {
+		t.Fatalf("straddle TX_CONFLICT across 5m advance got %v, want none", vs)
+	}
+
+	planned := history.Op{
+		ID:      0,
+		Request: &history.Request{Life: 0, Planned: true, Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "INSERT INTO t (k) VALUES (1)"}}}},
+		Outcome: history.Fail,
+		Reason:  expired,
+		Invoked: 0,
+		Ended:   5,
+	}
+	onlineReports(t, CheckOnlineChanges(nil, []history.Op{planned}, nil, shortLives, shortEv), "OP-1", "SNAPSHOT_EXPIRED")
+	if vs := CheckOnlineChanges(nil, []history.Op{planned}, nil, longLives, longEv); len(vs) > 0 {
+		t.Fatalf("planned SNAPSHOT_EXPIRED across 5m advance got %v, want none", vs)
+	}
+	onlineReports(t, CheckOnlineChanges(nil, []history.Op{planned}, nil, nil, nil), "OP-1", "SNAPSHOT_EXPIRED")
 }

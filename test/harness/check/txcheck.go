@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/test/harness/check/authcheck"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/check/clockcheck"
 	"github.com/osmiadb/osmia/test/harness/check/consumercheck"
 	"github.com/osmiadb/osmia/test/harness/check/ddlcheck"
 	"github.com/osmiadb/osmia/test/harness/check/diskfullcheck"
@@ -91,13 +92,35 @@ func CheckTransactions(ops []history.Op, commits []history.Commit) ([]history.Vi
 // Transactions runs the checks of CheckTransactions, and returns the
 // checker with what it read.
 func Transactions(ops []history.Op, commits []history.Commit) (*TxChecker, error) {
-	return CheckRunTransactions(ops, commits, nil, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int](), nil)
+	return CheckRunTransactions(ops, commits, nil, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int](), nil, nil, nil, nil)
 }
 
 // TransactionsOnShards runs the checks of CheckTransactions on the commits
 // of the shards of shardOf, and returns the checker with what it read.
 func TransactionsOnShards(ops []history.Op, commits []history.Commit, shardOf map[logentry.LSN]ids.ShardID) (*TxChecker, error) {
-	return CheckRunTransactions(ops, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int](), nil)
+	return CheckRunTransactions(ops, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int](), nil, nil, nil, nil)
+}
+
+// TTLDeletions returns the verified row and column TTL expiry deadlines
+// observed by c for clockcheck validation.
+func (c *TxChecker) TTLDeletions() []clockcheck.TTLDeletion {
+	if c.ttl == nil {
+		return nil
+	}
+	raw := c.ttl.Deletions()
+	out := make([]clockcheck.TTLDeletion, len(raw))
+	for i, d := range raw {
+		lsn := d.LSN
+		if local, ok := c.localOf[d.LSN]; ok {
+			lsn = local
+		}
+		out[i] = clockcheck.TTLDeletion{
+			Shard:    d.Shard,
+			LSN:      lsn,
+			Deadline: d.Deadline,
+		}
+	}
+	return out
 }
 
 // Violations returns the violations that the checks of c found.
@@ -139,12 +162,18 @@ type TxChecker struct {
 	ops                    []history.Op
 	multiShard             bool
 	shardOf                map[logentry.LSN]ids.ShardID
+	localOf                map[logentry.LSN]logentry.LSN
 	consumes               []history.ConsumeRecord
 	windows                []history.DiskSpaceWindow
 	wallClockMovedFromLife opt.Val[int]
 	wallClockBackLives     map[int]bool
+	clockPatternLives      map[int]bool
 	ttlLife                int
 	authBootstrapped       bool
+	// lives and events are the clock timelines of the run. Without them, no
+	// snapshot of the run can have expired.
+	lives  []workload.LifeClock
+	events []workload.EventTiming
 
 	model     *txmodel.Model
 	ddl       ddlcheck.Checker
@@ -169,17 +198,24 @@ type TxChecker struct {
 // Consumers consumes and life-scoped DiskSpaceWindow marks windows under
 // layout. wallClockMovedFromLife holds the earliest life index in which the
 // wall clock moved alone without moving clock.Mono; wallClockBackLives marks
-// each life in which the wall clock stepped backward.
-func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf map[logentry.LSN]ids.ShardID, localOf map[logentry.LSN]logentry.LSN, consumes []history.ConsumeRecord, windows []history.DiskSpaceWindow, layout sqlmodel.TenantLayout, wallClockMovedFromLife opt.Val[int], wallClockBackLives map[int]bool) (*TxChecker, error) {
+// each life in which the wall clock stepped backward; clockPatternLives marks
+// each life running one of the clock fault patterns so idempotency delegates
+// second-run expiry checks to clockcheck. lives and events are the clock
+// timelines of the run, which say whether a snapshot can have expired.
+func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf map[logentry.LSN]ids.ShardID, localOf map[logentry.LSN]logentry.LSN, consumes []history.ConsumeRecord, windows []history.DiskSpaceWindow, layout sqlmodel.TenantLayout, wallClockMovedFromLife opt.Val[int], wallClockBackLives map[int]bool, clockPatternLives map[int]bool, lives []workload.LifeClock, events []workload.EventTiming) (*TxChecker, error) {
 	c := &TxChecker{
 		layout:                 layout,
 		ops:                    ops,
 		multiShard:             shardOf != nil,
 		shardOf:                shardOf,
+		localOf:                localOf,
 		consumes:               consumes,
 		windows:                windows,
 		wallClockMovedFromLife: wallClockMovedFromLife,
 		wallClockBackLives:     wallClockBackLives,
+		clockPatternLives:      clockPatternLives,
+		lives:                  lives,
+		events:                 events,
 		model:                  txmodel.NewModel(layout),
 		ddl:                    ddlcheck.NewChecker(),
 		probes:                 probecheck.NewChecker(len(ops)),

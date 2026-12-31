@@ -172,7 +172,7 @@ func scheduleRun(s Seed, kind scheduleFault, fill bool, steps int, defects []str
 	d := &scheduleDrive{kind: kind, fill: fill, steps: steps, m33Suite: kind == scheduleDiskFull && len(defects) == 0, now: start, start: start, rng: rng, paused: map[string]bool{}}
 	return serverRun{
 		seed: s, defects: defects,
-		lives: []serverLife{{load: true, small: !fill, clockAt: start, control: kind == scheduleDiskFull}, {small: true, clockAt: stopped}},
+		lives: []serverLife{{load: true, small: !fill, bootClock: clockAt{at: start}, control: kind == scheduleDiskFull}, {small: true, bootClock: clockAt{at: stopped}}},
 		script: func(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
 			d.p = p
 			var steps []history.Step

@@ -26,6 +26,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // The probes of the unsettled events of a run on a server. One worker of the
@@ -575,8 +576,9 @@ func (cw *consumerWorker) refusalSteps() []refusalStep {
 	}
 	ddl := func(step, sql, name string) refusalStep {
 		return func(ctx context.Context) (bool, error) {
+			invoked := cw.rec.position()
 			_, err := cw.client.db.ExecuteCatalogTx(ctx, &osmiav1.ExecuteCatalogTxRequest{Statements: []*osmiav1.SqlStep{{Sql: sql}}})
-			return cw.recordRefusal(step, reasons.DependentsExist.Reason(), "COLUMN", name, err, true)
+			return cw.recordRefusal(step, invoked, reasons.DependentsExist.Reason(), "COLUMN", name, err, true)
 		}
 	}
 	var sched scheduledProbe
@@ -592,12 +594,13 @@ func (cw *consumerWorker) refusalSteps() []refusalStep {
 			return cw.refuseQuery(ctx, workload.RefusalBareConsumer, tn, "SELECT _seq FROM "+workload.CwFanName, "CONSUMER", publicName(workload.CwFanName))
 		},
 		func(ctx context.Context) (bool, error) {
+			invoked := cw.rec.position()
 			_, err := cw.client.db.Extend(ctx, &osmiav1.ExtendRequest{
 				Tenant:  check.RequestTenant(tn),
 				Receipt: "r",
 				Target:  &osmiav1.ExtendRequest_Scheduled{Scheduled: workload.CwFanName},
 			})
-			return cw.recordRefusal(workload.RefusalExtendWrongKind, reasons.ObjectNotFound.Reason(), "STREAM", publicName(workload.CwFanName), err, false)
+			return cw.recordRefusal(workload.RefusalExtendWrongKind, invoked, reasons.ObjectNotFound.Reason(), "STREAM", publicName(workload.CwFanName), err, false)
 		},
 		ddl(workload.RefusalDropStreamType, "DROP TYPE "+workload.TpsType, publicName(workload.TpsStream)+".g"),
 		ddl(workload.RefusalDropQueueType, "DROP TYPE "+workload.TpqType, publicName(workload.TpqQueue)+".t"),
@@ -635,17 +638,18 @@ func (cw *consumerWorker) refusalSteps() []refusalStep {
 	}
 }
 
-// recordRefusal records the answer of the request of the step step, which
-// fails with the reason want, and with the objectType typ and the objectName
-// name in its metadata, unless typ is "". It returns whether the answer says
-// whether the rule holds.
-func (cw *consumerWorker) recordRefusal(step, want, typ, name string, sendErr error, batch bool) (bool, error) {
-	return cw.recordAnswer(&history.ProbeRecord{Step: step, Want: want, WantType: typ, WantName: name}, sendErr, batch)
+// recordRefusal records the answer of the request of the step step, sent at
+// event position invoked, which fails with the reason want, and with the
+// objectType typ and the objectName name in its metadata, unless typ is "". It
+// returns whether the answer says whether the rule holds.
+func (cw *consumerWorker) recordRefusal(step string, invoked int, want, typ, name string, sendErr error, batch bool) (bool, error) {
+	return cw.recordAnswer(&history.ProbeRecord{Step: step, Want: want, WantType: typ, WantName: name}, invoked, sendErr, batch)
 }
 
 // recordAnswer records the answer sendErr of the request of the refusal
-// rec, as recordRefusal does.
-func (cw *consumerWorker) recordAnswer(rec *history.ProbeRecord, sendErr error, batch bool) (bool, error) {
+// rec, sent at event position invoked, as recordRefusal does.
+func (cw *consumerWorker) recordAnswer(rec *history.ProbeRecord, invoked int, sendErr error, batch bool) (bool, error) {
+	rec.Invoked = opt.Some(invoked)
 	rec.Outcome = history.OK
 	if ce, ok := errors.AsType[*connect.Error](sendErr); ok && ce.IsRemote() {
 		rec.Outcome = history.Fail
@@ -681,16 +685,18 @@ func (cw *consumerWorker) refuseBatch(ctx context.Context, step, tn string, st h
 		}
 		steps = append(steps, p)
 	}
+	invoked := cw.rec.position()
 	_, err := cw.client.db.ExecuteTx(ctx, &osmiav1.ExecuteTxRequest{Tenant: check.RequestTenant(tn), Steps: steps})
-	return cw.recordRefusal(step, want, typ, name, err, true)
+	return cw.recordRefusal(step, invoked, want, typ, name, err, true)
 }
 
 // refuseQuery sends the Query sql of the tenant ref tn, which fails with
 // INVALID_REQUEST and the object typ and name, and records its answer as
 // the step step.
 func (cw *consumerWorker) refuseQuery(ctx context.Context, step, tn, sql, typ, name string) (bool, error) {
+	invoked := cw.rec.position()
 	_, _, _, err := queryAll(ctx, cw.client.db, &osmiav1.QueryRequest{Sql: sql, Tenant: check.RequestTenant(tn)})
-	return cw.recordRefusal(step, reasons.InvalidRequest.Reason(), typ, name, err, false)
+	return cw.recordRefusal(step, invoked, reasons.InvalidRequest.Reason(), typ, name, err, false)
 }
 
 // refuseInTransaction reads unsettled_events() in a Transaction of the
@@ -699,9 +705,10 @@ func (cw *consumerWorker) refuseQuery(ctx context.Context, step, tn, sql, typ, n
 // ended the stream is the answer, so the close of the stream fails the
 // probe only after a RollbackTx that ended the stream with no error.
 func (cw *consumerWorker) refuseInTransaction(ctx context.Context, tn string) (_ bool, err error) {
+	invoked := cw.rec.position()
 	stream, err := cw.client.db.Transaction(ctx)
 	if err != nil {
-		return cw.recordRefusal(workload.RefusalUnsettledInTransaction, reasons.InvalidRequest.Reason(), "", "", err, false)
+		return cw.recordRefusal(workload.RefusalUnsettledInTransaction, invoked, reasons.InvalidRequest.Reason(), "", "", err, false)
 	}
 	// clean says that the stream ended with no error after RollbackTx, so
 	// that its close does not fail.
@@ -719,7 +726,7 @@ func (cw *consumerWorker) refuseInTransaction(ctx context.Context, tn string) (_
 	res, end, err := ts.call(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Begin{Begin: &osmiav1.BeginTx{Tenant: check.RequestTenant(tn)}}})
 	switch {
 	case err != nil:
-		return cw.recordRefusal(workload.RefusalUnsettledInTransaction, reasons.InvalidRequest.Reason(), "", "", err, false)
+		return cw.recordRefusal(workload.RefusalUnsettledInTransaction, invoked, reasons.InvalidRequest.Reason(), "", "", err, false)
 	case end || res.GetBegun() == nil:
 		return false, outOfOrder("BeginTx", "begun", res)
 	}
@@ -733,17 +740,17 @@ func (cw *consumerWorker) refuseInTransaction(ctx context.Context, tn string) (_
 		res, end, err = ts.call(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Rollback{Rollback: &osmiav1.RollbackTx{}}})
 		switch {
 		case err != nil:
-			return cw.recordRefusal(workload.RefusalUnsettledInTransaction, reasons.InvalidRequest.Reason(), "", "", err, false)
+			return cw.recordRefusal(workload.RefusalUnsettledInTransaction, invoked, reasons.InvalidRequest.Reason(), "", "", err, false)
 		case !end:
 			return false, outOfOrder("RollbackTx", "the end of the stream", res)
 		}
 		clean = true
-		return cw.recordRefusal(workload.RefusalUnsettledInTransaction, reasons.InvalidRequest.Reason(), "", "", nil, false)
+		return cw.recordRefusal(workload.RefusalUnsettledInTransaction, invoked, reasons.InvalidRequest.Reason(), "", "", nil, false)
 	}
 	if err == nil {
 		return false, outOfOrder("a statement", "its result or an error", res)
 	}
-	return cw.recordRefusal(workload.RefusalUnsettledInTransaction, reasons.InvalidRequest.Reason(), "", "", err, false)
+	return cw.recordRefusal(workload.RefusalUnsettledInTransaction, invoked, reasons.InvalidRequest.Reason(), "", "", err, false)
 }
 
 // refuseStaleExtend extends a delivery that a worker of the Consumers ACKed
@@ -765,12 +772,13 @@ func (cw *consumerWorker) refuseStaleExtend(ctx context.Context) (sent, done boo
 	if acked == nil {
 		return false, false, nil
 	}
+	invoked := cw.rec.position()
 	serr := sendSettlement(ctx, cw.client.db, history.Settlement{Receipt: acked.Receipt, Action: history.SettleExtend, Target: acked.Target, Tenant: acked.Tenant})
 	typ := "CONSUMER"
 	if workload.IsQueueName(acked.Target) {
 		typ = "QUEUE"
 	}
-	done, err = cw.recordRefusal(workload.RefusalExtendStale, reasons.ReceiptInvalid.Reason(), typ, publicName(acked.Target), serr, false)
+	done, err = cw.recordRefusal(workload.RefusalExtendStale, invoked, reasons.ReceiptInvalid.Reason(), typ, publicName(acked.Target), serr, false)
 	return true, done, err
 }
 
@@ -806,8 +814,9 @@ func (cw *consumerWorker) refuseExtend(ctx context.Context, step string, sched *
 		return true, nil
 	}
 	s.Receipt = sched.receipt
+	invoked := cw.rec.position()
 	err := sendSettlement(ctx, cw.client.db, s)
-	return cw.recordRefusal(step, want, typ, name, err, false)
+	return cw.recordRefusal(step, invoked, want, typ, name, err, false)
 }
 
 // The reads of reconcileUnsettled: reconcileReads is the most reads of all

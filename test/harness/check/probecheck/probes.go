@@ -28,7 +28,10 @@ import (
 // cannot read, commits: a TX_CONFLICT says that the server took a write of
 // a GLOBAL table for a write of the SHARED tables that the Transaction
 // reads. Only another request in the time of the Transaction can make it
-// conflict (sharedConflictCause).
+// conflict (sharedConflictCause). A TX_CONFLICT of a Transaction that
+// CanSnapshotExpire reports is none of these: the commit history goes back a
+// little further than the longest snapshot hold, so a snapshot past the hold
+// limit can also fail with TX_CONFLICT.
 func (c *Checker) CheckForced(env Env) {
 	ops := env.History.Ops
 	for i, op := range ops {
@@ -42,6 +45,9 @@ func (c *Checker) CheckForced(env Env) {
 			forced, _ = txBody.Forced.Get()
 		}
 		opTn, _ := op.Request.Tenant.Get()
+		if forced != "" && end == reasons.TxConflict.Reason() && env.CanSnapshotExpire != nil && env.CanSnapshotExpire(op) {
+			continue
+		}
 		switch {
 		case (forced == workload.ForcedGlobalBeforeRead || forced == workload.ForcedGlobalBetweenRead) && end == reasons.TxConflict.Reason() && !c.sharedConflictCause(env, i):
 			env.Findings.AddViolation("TX-3", "operation %d, a Transaction with the tenant %s whose client sent a batch without a tenant that wrote only a GLOBAL table (%s), failed with TX_CONFLICT, and no other request in its time changed a definition, wrote %s, or wrote its tenant", op.ID, opTn, forced, workload.KtShx)

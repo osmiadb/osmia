@@ -49,6 +49,7 @@ const (
 	ErrorAtSizeLimit               = "error_at_size_limit"
 	ErrorOverSizeLimit             = "error_over_size_limit"
 	LeaderTimeGoesBack             = "leader_time_goes_back"
+	DeletionIgnoresD               = "deletion_ignores_d"
 	Uuidv7GoesBack                 = "uuidv7_goes_back"
 	CommitWithoutFsync             = "commit_without_fsync"
 	IgnoreFailedFsync              = "ignore_failed_fsync"

@@ -409,7 +409,7 @@ func TestAJumpOfTheClockBackRecordsItsLifeBeforeTheClockMoves(t *testing.T) {
 		var atSet map[int]bool
 		sets := 0
 		c := &serverClock{
-			jumps: []workload.ClockJump{{At: 0, By: tc.by}},
+			steps: []workload.ClockStep{{At: 0, Kind: workload.StepWall{By: tc.by}}},
 			setClock: func(at time.Time) (controlResponse, error) {
 				sets++
 				atSet = maps.Clone(lives.wallClockBackLives)

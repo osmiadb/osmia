@@ -309,6 +309,9 @@ func (t *Tracker) DeletableUpTo() ids.EpochMicros {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	w, d := t.advanceWithClocksLocked()
+	if defectOn(defectDeletionIgnoresD) {
+		return w
+	}
 	return min(w, d)
 }
 
@@ -329,7 +332,7 @@ func (t *Tracker) WaitFor(deadline ids.EpochMicros) time.Duration {
 		}
 		return time.Duration(diff) * time.Microsecond
 	}
-	if d < deadline {
+	if !defectOn(defectDeletionIgnoresD) && d < deadline {
 		diff := uint64(deadline) - uint64(d)
 		if diff >= uint64(SaveInterval.Microseconds())*maxGainRate {
 			return SaveInterval

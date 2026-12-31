@@ -160,6 +160,44 @@ func (t *Tracker) CommitOp(lsn logentry.LSN) (int, bool) {
 	return i, ok
 }
 
+// CommitOps returns the candidate operation indices that may have produced
+// commit lsn: the uniquely assigned send when MultiAssigned holds, the
+// matched candidates when SendsOf holds them, the Executor when a single
+// send committed, or otherwise every non-replayed OK or Unknown send of the
+// commit's marker. A Fail or replayed send is never returned.
+func (t *Tracker) CommitOps(ops []history.Op, stmts [][]syntax.Statement, lsn logentry.LSN) ([]int, bool) {
+	i, ok := t.commitOp[lsn]
+	if !ok {
+		return nil, false
+	}
+	if t.multiAssigned[lsn] {
+		return filterCanCommit(ops, []int{i})
+	}
+	if sends := t.sendsOf[lsn]; len(sends) > 0 {
+		return filterCanCommit(ops, sends)
+	}
+	if g, hasGroup := t.idem.GroupOf(i); hasGroup {
+		if e := t.idem.Executor(ops, stmts, g); e >= 0 {
+			return []int{e}, true
+		}
+	}
+	return filterCanCommit(ops, t.idem.Sends(ops, i))
+}
+
+func filterCanCommit(ops []history.Op, sends []int) ([]int, bool) {
+	var out []int
+	for _, j := range sends {
+		if j < 0 || j >= len(ops) {
+			continue
+		}
+		op := ops[j]
+		if !checkcore.Replayed(op) && (op.Outcome == history.OK || op.Outcome == history.Unknown) {
+			out = append(out, j)
+		}
+	}
+	return out, len(out) > 0
+}
+
 // Committed returns a clone of the committed LSNs attributed to operation i.
 func (t *Tracker) Committed(i int) []logentry.LSN { return slices.Clone(t.committed[i]) }
 

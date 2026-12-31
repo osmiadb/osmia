@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/check/clockcheck"
 	"github.com/osmiadb/osmia/test/harness/check/fencecheck"
 	"github.com/osmiadb/osmia/test/harness/check/watchcheck"
 	"github.com/osmiadb/osmia/test/harness/history"
@@ -215,6 +216,12 @@ func CheckLeaderTime(commits []history.Commit) []history.Violation {
 		prev, prevLSN = e.LeaderTime, c.LSN
 	}
 	return vs
+}
+
+// CheckClock runs the clockcheck oracle over committed entries, harness clock
+// moves, operations, and Consumer records.
+func CheckClock(in clockcheck.Input) ([]history.Violation, error) {
+	return clockcheck.Check(in)
 }
 
 // CheckWatch composes watchcheck (WT-1 through WT-5) with optional

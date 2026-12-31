@@ -96,6 +96,7 @@ func (h *consumerHistory) env() Env {
 		Consumes:               h.consumes,
 		Hooks:                  h,
 		WallClockMovedFromLife: h.wallClockMovedFromLife,
+		CanSnapshotExpire:      nil,
 	}
 }
 
@@ -1924,14 +1925,14 @@ func TestTheChecksOfTheConsumersReportAnExtendOfAScheduledEventThatFails(t *test
 		record *history.ProbeRecord
 		want   string
 	}{
-		{"scheduled", workload.ExtendProbeRecord(workload.ProbeExtendScheduled, history.OK, "", "", ""), ""},
-		{"scheduled invalid", workload.ExtendProbeRecord(workload.ProbeExtendScheduled, history.OK, invalid, "STREAM", "public."+workload.CapStream), "fails with RECEIPT_INVALID, and the step succeeds"},
+		{"scheduled", workload.ExtendProbeRecord(workload.ProbeExtendScheduled, 0, history.OK, "", "", ""), ""},
+		{"scheduled invalid", workload.ExtendProbeRecord(workload.ProbeExtendScheduled, 0, history.OK, invalid, "STREAM", "public."+workload.CapStream), "fails with RECEIPT_INVALID, and the step succeeds"},
 		{"scheduled invalid record", &history.ProbeRecord{Step: workload.ProbeExtendScheduled, Outcome: history.OK, Reason: invalid}, "fails with RECEIPT_INVALID, and the step succeeds"},
-		{"visible at", workload.ExtendProbeRecord(workload.ProbeExtendVisibleAt, history.OK, invalid, "STREAM", "public."+workload.CapStream), ""},
-		{"visible at wrong type", workload.ExtendProbeRecord(workload.ProbeExtendVisibleAt, history.OK, invalid, "QUEUE", "public."+workload.CapStream), `the objectType "QUEUE", and the objectName "public.` + workload.CapStream + `"`},
-		{"visible at wrong name", workload.ExtendProbeRecord(workload.ProbeExtendVisibleAt, history.OK, invalid, "STREAM", "public.other"), `the objectType "STREAM", and the objectName "public.other"`},
-		{"visible at missing object", workload.ExtendProbeRecord(workload.ProbeExtendVisibleAt, history.OK, invalid, "", ""), `the objectType "", and the objectName ""`},
-		{"visible at extended", workload.ExtendProbeRecord(workload.ProbeExtendVisibleAt, history.OK, "", "", ""), "and the step fails with RECEIPT_INVALID"},
+		{"visible at", workload.ExtendProbeRecord(workload.ProbeExtendVisibleAt, 0, history.OK, invalid, "STREAM", "public."+workload.CapStream), ""},
+		{"visible at wrong type", workload.ExtendProbeRecord(workload.ProbeExtendVisibleAt, 0, history.OK, invalid, "QUEUE", "public."+workload.CapStream), `the objectType "QUEUE", and the objectName "public.` + workload.CapStream + `"`},
+		{"visible at wrong name", workload.ExtendProbeRecord(workload.ProbeExtendVisibleAt, 0, history.OK, invalid, "STREAM", "public.other"), `the objectType "STREAM", and the objectName "public.other"`},
+		{"visible at missing object", workload.ExtendProbeRecord(workload.ProbeExtendVisibleAt, 0, history.OK, invalid, "", ""), `the objectType "", and the objectName ""`},
+		{"visible at extended", workload.ExtendProbeRecord(workload.ProbeExtendVisibleAt, 0, history.OK, "", "", ""), "and the step fails with RECEIPT_INVALID"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newConsumerHistory(t)
@@ -1962,17 +1963,17 @@ func TestTheChecksOfTheConsumersTakeAProbeOfTheLimitsThatAFaultEnds(t *testing.T
 	var cases []probeCase
 	for _, r := range append(transient, reasons.TxConflict.Reason()) {
 		cases = append(cases,
-			probeCase{"step " + r, workload.StepProbeRecord(workload.ProbeQueueReclaimAck, history.EndRequestEvent{Outcome: history.Fail, Reason: opt.Some(r)}), ""},
+			probeCase{"step " + r, workload.StepProbeRecord(workload.ProbeQueueReclaimAck, 0, history.EndRequestEvent{Outcome: history.Fail, Reason: opt.Some(r)}), ""},
 			probeCase{"fail " + r, &history.ProbeRecord{Step: workload.ProbeQueueTenantQuota, Want: quota, WantType: "QUEUE", WantName: "public.ev_qcap", Outcome: workload.ProbeOutcome(history.Fail, r, true), Reason: r}, ""},
 		)
 	}
 	for _, r := range transient {
-		cases = append(cases, probeCase{"extend " + r, workload.ExtendProbeRecord(workload.ProbeExtendScheduled, history.Fail, r, "", ""), ""})
+		cases = append(cases, probeCase{"extend " + r, workload.ExtendProbeRecord(workload.ProbeExtendScheduled, 0, history.Fail, r, "", ""), ""})
 	}
 	cases = append(cases,
-		probeCase{"step other", workload.StepProbeRecord(workload.ProbeQueueReclaimAck, history.EndRequestEvent{Outcome: history.Fail, Reason: opt.Some(quota)}), "fails with TENANT_QUOTA_EXCEEDED, and the step succeeds"},
+		probeCase{"step other", workload.StepProbeRecord(workload.ProbeQueueReclaimAck, 0, history.EndRequestEvent{Outcome: history.Fail, Reason: opt.Some(quota)}), "fails with TENANT_QUOTA_EXCEEDED, and the step succeeds"},
 		probeCase{"fail other", &history.ProbeRecord{Step: workload.ProbeQueueTenantQuota, Want: quota, WantType: "QUEUE", WantName: "public.ev_qcap", Outcome: workload.ProbeOutcome(history.Fail, reasons.BufferFull.Reason(), true), Reason: reasons.BufferFull.Reason()}, "fails with BUFFER_FULL"},
-		probeCase{"extend conflict", workload.ExtendProbeRecord(workload.ProbeExtendScheduled, history.Fail, reasons.TxConflict.Reason(), "", ""), "fails with TX_CONFLICT, and the step succeeds"},
+		probeCase{"extend conflict", workload.ExtendProbeRecord(workload.ProbeExtendScheduled, 0, history.Fail, reasons.TxConflict.Reason(), "", ""), "fails with TX_CONFLICT, and the step succeeds"},
 	)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3434,7 +3435,7 @@ func TestAddSeeksChecksSavedFloorKind(t *testing.T) {
 		stmts := entryDLQStmts{
 			seeks: []dlqStmt{{group: g, seek: &syntax.SeekConsumer{To: syntax.SeekTimestamp}}},
 		}
-		h.cc.addSeeks(env, 1, s, stmts, nil, func(cgroup, [16]byte) bool { return false })
+		h.cc.addSeeks(env, 1, 0, s, stmts, nil, func(cgroup, [16]byte) bool { return false })
 		vs := env.Findings.Violations()
 		if wantViolation {
 			if len(vs) == 0 || !strings.Contains(vs[0].Message, "saved SeekFloor") {
@@ -3455,4 +3456,84 @@ func TestAddSeeksChecksSavedFloorKind(t *testing.T) {
 	run(-time.Second, consumerkey.SeekFloorTime, true)
 	run(0, consumerkey.SeekFloorTime, true)
 	run(time.Second, consumerkey.SeekFloorTimePast, true)
+
+	t.Run("future target allowed only in backward clock life", func(t *testing.T) {
+		mk := func(clockBack bool, floor consumerkey.ConsumerSeekFloor) []history.Violation {
+			h := newConsumerHistory(t)
+			leader := time.UnixMicro(h.now).UTC()
+			target := leader.Add(time.Second)
+			key, err := consumerkey.ConsumerTenantStatsKey(testConsumer, keyspace.NoTenant())
+			if err != nil {
+				t.Fatal(err)
+			}
+			g := cgroup{consumer: testConsumer, tenant: keyspace.NoTenant()}
+			s := &cshard{kv: map[string]*cval{
+				string(key): {stats: consumerkey.ConsumerTenantStats{
+					SeekFloor:   floor,
+					SeekFloorAt: ids.EpochMicrosOf(target),
+				}},
+			}}
+			env := Env{
+				History: &checkcore.HistoryIndex{
+					LeaderTime:         map[logentry.LSN]time.Time{1: leader},
+					WallClockBackLives: map[int]bool{0: clockBack},
+				},
+				Streams:  h.streams,
+				Findings: checkcore.NewFindings(nil, nil),
+			}
+			stmts := entryDLQStmts{
+				seeks: []dlqStmt{{group: g, seek: &syntax.SeekConsumer{To: syntax.SeekTimestamp}}},
+			}
+			h.cc.addSeeks(env, 1, 0, s, stmts, nil, func(cgroup, [16]byte) bool { return false })
+			return env.Findings.Violations()
+		}
+		if vs := mk(false, consumerkey.SeekFloorTime); len(vs) != 1 || !strings.Contains(vs[0].Message, "after its leader time") {
+			t.Fatalf("clockBack=false future target: violations = %v, want after its leader time", vs)
+		}
+		if vs := mk(true, consumerkey.SeekFloorTime); len(vs) != 0 {
+			t.Fatalf("clockBack=true future target: violations = %v, want none", vs)
+		}
+		if vs := mk(true, consumerkey.SeekFloorTimePast); len(vs) != 1 || !strings.Contains(vs[0].Message, "saved SeekFloor") {
+			t.Fatalf("clockBack=true mismatched floor: violations = %v, want saved SeekFloor", vs)
+		}
+	})
+}
+
+// A SNAPSHOT_EXPIRED of a step of the probes of the limits is a violation
+// only when no snapshot can have expired during the step.
+func TestTheChecksOfTheConsumersAllowAProbeWhoseSnapshotCanExpire(t *testing.T) {
+	const life, sent = 0, 3
+	for _, tc := range []struct {
+		name    string
+		invoked opt.Val[int]
+		can     bool
+		want    bool
+	}{
+		{"can expire", opt.Some(sent), true, false},
+		{"cannot expire", opt.Some(sent), false, true},
+		{"no window", opt.None[int](), true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newConsumerHistory(t)
+			p := workload.StepProbeRecord(workload.ProbeQueueReclaimAck, sent, history.EndRequestEvent{Outcome: history.Fail, Reason: opt.Some(reasons.SnapshotExpired.Reason())})
+			p.Invoked = tc.invoked
+			h.consumes = append(h.consumes, history.ConsumeRecord{Life: life, At: sent + 2, Kind: history.ConsumeProbe, Probe: p})
+			env := h.env()
+			env.CanSnapshotExpire = func(gotLife, gotSent, recorded int) bool {
+				if gotLife != life || gotSent != sent || recorded != sent+2 {
+					t.Errorf("the window is (%d, %d, %d), want (%d, %d, %d)", gotLife, gotSent, recorded, life, sent, sent+2)
+				}
+				return tc.can
+			}
+			h.cc.checkProbes(env)
+			vs := h.f.Violations()
+			if !tc.want {
+				if len(vs) != 0 {
+					t.Errorf("got %v, want none", vs)
+				}
+				return
+			}
+			expectOnly(t, vs, "EV-9", "SNAPSHOT_EXPIRED")
+		})
+	}
 }

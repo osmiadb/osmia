@@ -149,16 +149,19 @@ type SettleRecord struct {
 // pendingCategory of a refused PURGE TENANT, or "" for none, and what the
 // server answered.
 type ProbeRecord struct {
-	Step         string  `json:"step"`
-	Want         string  `json:"want,omitempty"`
-	WantType     string  `json:"want_type,omitempty"`
-	WantName     string  `json:"want_name,omitempty"`
-	WantCategory string  `json:"want_category,omitempty"`
-	Outcome      Outcome `json:"outcome"`
-	Reason       string  `json:"reason,omitempty"`
-	ObjectType   string  `json:"object_type,omitempty"`
-	ObjectName   string  `json:"object_name,omitempty"`
-	Category     string  `json:"category,omitempty"`
+	Step string `json:"step"`
+	// Invoked is the number of the events of the history when the worker
+	// sent the request of the step.
+	Invoked      opt.Val[int] `json:"invoked,omitzero"`
+	Want         string       `json:"want,omitempty"`
+	WantType     string       `json:"want_type,omitempty"`
+	WantName     string       `json:"want_name,omitempty"`
+	WantCategory string       `json:"want_category,omitempty"`
+	Outcome      Outcome      `json:"outcome"`
+	Reason       string       `json:"reason,omitempty"`
+	ObjectType   string       `json:"object_type,omitempty"`
+	ObjectName   string       `json:"object_name,omitempty"`
+	Category     string       `json:"category,omitempty"`
 }
 
 // ControlRecord is a statement that a client sent with Control: its action,

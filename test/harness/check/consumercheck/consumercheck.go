@@ -1303,7 +1303,14 @@ func (cc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 		}
 	}
 	now := env.History.LeaderTime[lsn].UnixMicro()
-	cc.addSeeks(env, lsn, s, stmts, counted, func(g cgroup, id [16]byte) bool {
+	entryLife := cc.life
+	if i >= 0 && i < len(env.History.Ops) && env.History.Ops[i].Request != nil {
+		entryLife = env.History.Ops[i].Request.Life
+		if entryLife > cc.life {
+			cc.life = entryLife
+		}
+	}
+	cc.addSeeks(env, lsn, entryLife, s, stmts, counted, func(g cgroup, id [16]byte) bool {
 		if b, ok := before[cevent{consumer: g.consumer, id: id}]; ok {
 			return b.kind == ckDLQ
 		}
@@ -1333,13 +1340,6 @@ func (cc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 	// fromDLQ holds the events of each tenant that left the DLQ in the
 	// entry: back to waiting, or out of the state, other than by a range.
 	fromDLQ := map[cgroup][]cval{}
-	entryLife := cc.life
-	if i >= 0 && i < len(env.History.Ops) && env.History.Ops[i].Request != nil {
-		entryLife = env.History.Ops[i].Request.Life
-		if entryLife > cc.life {
-			cc.life = entryLife
-		}
-	}
 	for _, ev := range slices.SortedFunc(maps.Keys(before), compareCEvents) {
 		g := groupOf[ev]
 		b, a := before[ev], s.StateOf(g, ev.id)
@@ -1859,7 +1859,7 @@ func (s *cshard) seekEpoch(g cgroup) uint64 {
 // tenant are on the shard of the tenant, so an entry of another shard, which
 // writes the state of the Consumer on its own shard with the prefix of no
 // tenant, keeps the SEEKs of the events with no tenant.
-func (cc *Checker) addSeeks(env Env, lsn logentry.LSN, s *cshard, stmts entryDLQStmts, counted map[cgroup]bool, inDLQ func(cgroup, [16]byte) bool) {
+func (cc *Checker) addSeeks(env Env, lsn logentry.LSN, life int, s *cshard, stmts entryDLQStmts, counted map[cgroup]bool, inDLQ func(cgroup, [16]byte) bool) {
 	for _, g := range slices.SortedFunc(maps.Keys(counted), compareCGroups) {
 		if !s.hasStats(g) && !has(stmts.seeks, g) {
 			delete(cc.seeks, g)
@@ -1881,7 +1881,9 @@ func (cc *Checker) addSeeks(env Env, lsn logentry.LSN, s *cshard, stmts entryDLQ
 			if wantPast := k.at <= ids.EpochMicros(now); k.past != wantPast {
 				env.Findings.AddViolation("TX-3", "the committed entry at LSN %d of a SEEK TO TIMESTAMP of the Consumer %s %s saved SeekFloor %d for target %d microseconds at leader time %d, want past=%t", lsn, cc.consumerName(d.group.consumer), describeGroupTenant(d.group), v.stats.SeekFloor, k.at, now, wantPast)
 			}
-			if k.at > ids.EpochMicros(now) {
+			// Under a backward wall-clock jump in the life, NOW() evaluated
+			// during SQL execution can exceed the entry's commit wall time.
+			if k.at > ids.EpochMicros(now) && !env.History.WallClockBackLives[life] {
 				env.Findings.AddViolation("TX-3", "the committed entry at LSN %d of a SEEK TO TIMESTAMP of the Consumer %s %s takes the events from %d microseconds, after its leader time %d, and the place of the load is before NOW()", lsn, cc.consumerName(d.group.consumer), describeGroupTenant(d.group), k.at, now)
 			}
 		case syntax.SeekSeq:
@@ -2846,11 +2848,15 @@ func (cc *Checker) CheckEnds(env Env) {
 // limits (limitProbe) that the server answered: each step that succeeds
 // succeeded, and each step that fails failed with its reason and with the
 // objectType and the objectName of its object in its metadata. A step that
-// the server answered as it says is a scene.
+// the server answered as it says is a scene. A SNAPSHOT_EXPIRED of a step
+// during which a snapshot can have expired says nothing of the limits.
 func (cc *Checker) checkProbes(env Env) {
 	for _, rc := range env.Consumes {
 		p := rc.Probe
 		if rc.Kind != history.ConsumeProbe || p == nil || p.Outcome == history.Unknown {
+			continue
+		}
+		if p.Reason == reasons.SnapshotExpired.Reason() && canProbeExpire(env, rc) {
 			continue
 		}
 		invariant := "EV-9"
@@ -2866,6 +2872,13 @@ func (cc *Checker) checkProbes(env Env) {
 			cc.scenes[p.Step]++
 		}
 	}
+}
+
+// canProbeExpire reports whether a snapshot can have expired during the step
+// of the probes of the record rc.
+func canProbeExpire(env Env, rc history.ConsumeRecord) bool {
+	sent, ok := rc.Probe.Invoked.Get()
+	return ok && env.CanSnapshotExpire != nil && env.CanSnapshotExpire(rc.Life, sent, rc.At)
 }
 
 func canonicalTargetName(name string) string {

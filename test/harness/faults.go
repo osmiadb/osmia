@@ -7,7 +7,6 @@ import (
 	"math/rand/v2"
 	"runtime"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,12 +15,18 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/check/authcheck"
+	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/check/clockcheck"
+	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
@@ -99,10 +104,17 @@ type faultVariant struct {
 	// scenes are the scenes of the faults that each run of the variant
 	// makes happen.
 	scenes []string
-	// run runs the variant with the seed s, in a new directory under root,
-	// with the defect switches defects. It returns the record of the run,
-	// and the number of times that the run injected its fault: 1 or 0.
-	run func(ctx context.Context, root string, s Seed, defects []string) (*Result, int, error)
+	// run runs the variant with the seed s and its occurrence index occ within
+	// the variant, in a new directory under root, with the defect switches
+	// defects. It returns the record of the run, and the number of times that
+	// the run injected its fault: 1 or 0.
+	run func(ctx context.Context, root string, s Seed, occ int, defects []string) (*Result, int, error)
+}
+
+func ignoreOcc(fn func(context.Context, string, Seed, []string) (*Result, int, error)) func(context.Context, string, Seed, int, []string) (*Result, int, error) {
+	return func(ctx context.Context, root string, s Seed, _ int, defects []string) (*Result, int, error) {
+		return fn(ctx, root, s, defects)
+	}
 }
 
 // processRun returns the run of a variant that runs the lives that plan
@@ -133,20 +145,35 @@ func serverFaultRun(plan func(s Seed) []serverLife) func(context.Context, string
 // serverFaultRunWithTTL runs serverFaultRun with table TTL setup and workload
 // enabled so completion runs and selected fault runs cover all TTL scenes
 // without waking tablettl workers across unrelated fault variants.
-func serverFaultRunWithTTL(plan func(s Seed) []serverLife) func(context.Context, string, Seed, []string) (*Result, int, error) {
-	return func(ctx context.Context, root string, s Seed, defects []string) (*Result, int, error) {
-		return runServerFault(ctx, root, serverRun{seed: s, lives: plan(s), defects: defects, includeTTL: true})
+func serverFaultRunWithTTL(plan func(s Seed, occ int) []serverLife) func(context.Context, string, Seed, int, []string) (*Result, int, error) {
+	return func(ctx context.Context, root string, s Seed, occ int, defects []string) (*Result, int, error) {
+		return runServerFault(ctx, root, serverRun{seed: s, lives: plan(s, occ), defects: defects, includeTTL: true})
 	}
 }
 
-// clockRun runs the jumps of the clock under the leader clock of a run of
-// the load in the process, on the Journal in memory.
-func clockRun(ctx context.Context, root string, s Seed, _ []string) (*Result, int, error) {
-	faults := newClockFaults(s)
+// clockRun runs one of the four clock fault patterns under the leader clock of
+// a run in the process, on the Journal in memory, and checks the committed
+// entries with clockcheck. Because Mem has Reopen == nil, pattern 3 (wrong
+// clock) runs as a single in-memory life with the wrong clock held throughout,
+// while server pattern 3 (planServerClockPattern) performs SIGKILL + restart.
+func clockRun(ctx context.Context, root string, s Seed, occ int, _ []string) (*Result, int, error) {
+	faults := newClockFaultsFor(s, occ%clockPatternCount)
 	res, err := Run(ctx, Config{Seed: s, LogLayer: Mem, Root: root, Faults: faults})
 	if err != nil {
 		return nil, 0, err
 	}
+	lc := faults.lifeClock(len(res.History))
+	cf := checkcore.NewFindings(nil, nil)
+	vs, err := check.CheckClock(clockcheck.Input{
+		CommitsByShard: map[ids.ShardID][]history.Commit{shardmap.GlobalID: res.Commits},
+		Lives:          []workload.LifeClock{lc},
+		Findings:       cf,
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	res.Violations = append(res.Violations, vs...)
+	res.Scenes.Add(cf.Scenes())
 	return res, min(1, faults.jumped()), nil
 }
 
@@ -164,14 +191,14 @@ func faultVariants(fault string) []faultVariant {
 	switch fault {
 	case FaultKill:
 		vs = []faultVariant{
-			{"a kill of a child process at the sync of a WAL frame", []string{check.SceneKillInGroupCommit}, processRun(kill(0))},
-			{"a kill of a child process at an event of the history", nil, processRun(kill(1))},
-			{"a kill of a child process at a time", nil, processRun(kill(2))},
-			{"a kill of a server at a time", nil, serverFaultRun(serverKill(serverKillAtTime))},
-			{"a kill of a server at the sync of a WAL frame, in the middle of a commit", []string{check.SceneKillInGroupCommit}, serverFaultRun(serverKill(serverKillAtFrameSync))},
-			{"a kill of a server at an event of the history", nil, serverFaultRun(serverKill(serverKillAtEvent))},
-			{"a kill of a server right after a FENCE TENANT or an UNFENCE TENANT", nil, fenceFaultRun(fenceKill)},
-			{"a kill of a server with active Watch and post-apply FENCE TENANT eviction", watchKillScenes(), watchKillFaultRun},
+			{"a kill of a child process at the sync of a WAL frame", []string{check.SceneKillInGroupCommit}, ignoreOcc(processRun(kill(0)))},
+			{"a kill of a child process at an event of the history", nil, ignoreOcc(processRun(kill(1)))},
+			{"a kill of a child process at a time", nil, ignoreOcc(processRun(kill(2)))},
+			{"a kill of a server at a time", nil, ignoreOcc(serverFaultRun(serverKill(serverKillAtTime)))},
+			{"a kill of a server at the sync of a WAL frame, in the middle of a commit", []string{check.SceneKillInGroupCommit}, ignoreOcc(serverFaultRun(serverKill(serverKillAtFrameSync)))},
+			{"a kill of a server at an event of the history", nil, ignoreOcc(serverFaultRun(serverKill(serverKillAtEvent)))},
+			{"a kill of a server right after a FENCE TENANT or an UNFENCE TENANT", nil, ignoreOcc(fenceFaultRun(fenceKill))},
+			{"a kill of a server with active Watch and post-apply FENCE TENANT eviction", watchKillScenes(), ignoreOcc(watchKillFaultRun)},
 		}
 		// The server makes checkpoints while the load runs only with the
 		// small thresholds of the test-only build.
@@ -180,13 +207,13 @@ func faultVariants(fault string) []faultVariant {
 				return func(s Seed) []serverLife { return planServerStepKill(s, step) }
 			}
 			vs = append(vs,
-				faultVariant{"a kill of a server in the middle of a checkpoint", []string{check.SceneKillInCheckpoint}, serverFaultRun(serverKill(serverKillInCheckpoint))},
-				faultVariant{"a kill of a server in the middle of a flush of the storage engine", []string{check.SceneKillInFlush}, serverFaultRun(stepKill(StepFlush))},
-				faultVariant{"a kill of a server in the middle of a merge of the storage engine", []string{check.SceneKillInMerge}, serverFaultRun(stepKill(StepMerge))},
-				faultVariant{"a kill of a server in the middle of a compaction of the Stream Store", []string{SceneKillInStreamCompact}, serverFaultRun(planServerStreamCompactKill)},
-				faultVariant{"a kill of a server right after the firing of a Schedule", check.ScheduleKillScenes, scheduleFaultRun(scheduleKill)},
-				faultVariant{"a kill of a server between the store of an event of EMIT ASYNC INTO and its removal from the outbox", []string{check.SceneOutboxRedeliveredAfterKill}, outboxFaultRun(outboxKillSteps)},
-				faultVariant{"a kill of a server with active RUNNING and PAUSED online DDL jobs across pause barrier, abort, and BuildAgain", jobKillScenes(), jobKillFaultRun},
+				faultVariant{"a kill of a server in the middle of a checkpoint", []string{check.SceneKillInCheckpoint}, ignoreOcc(serverFaultRun(serverKill(serverKillInCheckpoint)))},
+				faultVariant{"a kill of a server in the middle of a flush of the storage engine", []string{check.SceneKillInFlush}, ignoreOcc(serverFaultRun(stepKill(StepFlush)))},
+				faultVariant{"a kill of a server in the middle of a merge of the storage engine", []string{check.SceneKillInMerge}, ignoreOcc(serverFaultRun(stepKill(StepMerge)))},
+				faultVariant{"a kill of a server in the middle of a compaction of the Stream Store", []string{SceneKillInStreamCompact}, ignoreOcc(serverFaultRun(planServerStreamCompactKill))},
+				faultVariant{"a kill of a server right after the firing of a Schedule", check.ScheduleKillScenes, ignoreOcc(scheduleFaultRun(scheduleKill))},
+				faultVariant{"a kill of a server between the store of an event of EMIT ASYNC INTO and its removal from the outbox", []string{check.SceneOutboxRedeliveredAfterKill}, ignoreOcc(outboxFaultRun(outboxKillSteps))},
+				faultVariant{"a kill of a server with active RUNNING and PAUSED online DDL jobs across pause barrier, abort, and BuildAgain", jobKillScenes(), ignoreOcc(jobKillFaultRun)},
 			)
 		}
 	case FaultWrite:
@@ -201,14 +228,14 @@ func faultVariants(fault string) []faultVariant {
 			return func(s Seed) []serverLife { return planServerStepWrite(s, step) }
 		}
 		vs = []faultVariant{
-			{"a failed sync in a child process", []string{check.SceneStopOnFailedSync}, processRun(write(0))},
-			{"a write with an I/O error in a child process", []string{check.SceneStopOnWriteError}, processRun(write(1))},
-			{"a failed sync of a server", []string{check.SceneStopOnFailedSync}, serverFaultRun(serverWrite(true))},
-			{"a write with an I/O error of a server", []string{check.SceneStopOnWriteError}, serverFaultRun(serverWrite(false))},
-			{"a failed write or sync of a server in the middle of a flush of the storage engine", []string{check.SceneStopOnFlushFailure}, serverFaultRun(stepWrite(StepFlush))},
-			{"a failed write or sync of a server in the middle of a merge of the storage engine", []string{check.SceneStopOnMergeFailure}, serverFaultRun(stepWrite(StepMerge))},
-			{"a failed write or sync of a server to a segment of the Stream Store", []string{SceneStopOnStreamWriteFailure}, serverFaultRun(planServerStreamWrite)},
-			{"a failed write or sync of a server in the middle of a compaction of the Stream Store", []string{SceneStopOnStreamCompactFailure}, serverFaultRun(planServerStreamCompactWrite)},
+			{"a failed sync in a child process", []string{check.SceneStopOnFailedSync}, ignoreOcc(processRun(write(0)))},
+			{"a write with an I/O error in a child process", []string{check.SceneStopOnWriteError}, ignoreOcc(processRun(write(1)))},
+			{"a failed sync of a server", []string{check.SceneStopOnFailedSync}, ignoreOcc(serverFaultRun(serverWrite(true)))},
+			{"a write with an I/O error of a server", []string{check.SceneStopOnWriteError}, ignoreOcc(serverFaultRun(serverWrite(false)))},
+			{"a failed write or sync of a server in the middle of a flush of the storage engine", []string{check.SceneStopOnFlushFailure}, ignoreOcc(serverFaultRun(stepWrite(StepFlush)))},
+			{"a failed write or sync of a server in the middle of a merge of the storage engine", []string{check.SceneStopOnMergeFailure}, ignoreOcc(serverFaultRun(stepWrite(StepMerge)))},
+			{"a failed write or sync of a server to a segment of the Stream Store", []string{SceneStopOnStreamWriteFailure}, ignoreOcc(serverFaultRun(planServerStreamWrite))},
+			{"a failed write or sync of a server in the middle of a compaction of the Stream Store", []string{SceneStopOnStreamCompactFailure}, ignoreOcc(serverFaultRun(planServerStreamCompactWrite))},
 		}
 	case FaultCorruption:
 		corrupt := func(variant int) func(Seed) []Life { return func(s Seed) []Life { return planCorruption(s, variant) } }
@@ -216,35 +243,37 @@ func faultVariants(fault string) []faultVariant {
 			return func(s Seed) []serverLife { return planServerFlip(s, last) }
 		}
 		vs = []faultVariant{
-			{"a changed bit of a committed WAL frame before the last frame, in a child process", []string{check.SceneStopOnChecksum}, processRun(corrupt(0))},
-			{"a changed bit of the last committed WAL frame, in a child process", []string{check.SceneStopOnChecksum}, processRun(corrupt(1))},
-			{"a changed bit of a committed WAL frame before the last frame, of a server", []string{check.SceneStopOnChecksum}, serverFaultRun(serverFlip(false))},
-			{"a changed bit of the last committed WAL frame, of a server", []string{check.SceneStopOnChecksum}, serverFaultRun(serverFlip(true))},
-			{"a changed bit of a committed WAL frame of a server after the fences of tenants", []string{check.SceneStopOnChecksum}, fenceFaultRun(fenceFlip)},
-			{"a changed bit of a committed WAL frame after Watch auth revocation and catalog DDL", watchCorruptionScenes(), watchCorruptionFaultRun},
+			{"a changed bit of a committed WAL frame before the last frame, in a child process", []string{check.SceneStopOnChecksum}, ignoreOcc(processRun(corrupt(0)))},
+			{"a changed bit of the last committed WAL frame, in a child process", []string{check.SceneStopOnChecksum}, ignoreOcc(processRun(corrupt(1)))},
+			{"a changed bit of a committed WAL frame before the last frame, of a server", []string{check.SceneStopOnChecksum}, ignoreOcc(serverFaultRun(serverFlip(false)))},
+			{"a changed bit of the last committed WAL frame, of a server", []string{check.SceneStopOnChecksum}, ignoreOcc(serverFaultRun(serverFlip(true)))},
+			{"a changed bit of a committed WAL frame of a server after the fences of tenants", []string{check.SceneStopOnChecksum}, ignoreOcc(fenceFaultRun(fenceFlip))},
+			{"a changed bit of a committed WAL frame after Watch auth revocation and catalog DDL", watchCorruptionScenes(), ignoreOcc(watchCorruptionFaultRun)},
 		}
 		if diskFaultsBuilt {
 			vs = append(vs,
-				faultVariant{"a read with an I/O error in a child process", []string{check.SceneStopOnReadError}, processRun(corrupt(2))},
-				faultVariant{"a read with an I/O error of a server", []string{check.SceneStopOnReadError}, serverFaultRun(planServerRead)},
-				faultVariant{"a changed bit of a committed file of the storage engine of a server", []string{check.SceneEngineByteChanged}, serverFaultRun(planServerEngineFlip)},
-				faultVariant{"a changed bit of a value of a row that each life reads, in a committed file of the storage engine of a server", []string{check.SceneEngineByteChanged}, serverFaultRun(planServerEngineValueFlip)},
-				faultVariant{"a read with an I/O error of a data file of the storage engine of a server", []string{check.SceneStopOnReadError}, serverFaultRun(planServerEngineRead)},
-				faultVariant{"a changed bit of a segment of the Stream Store of a server", []string{SceneStreamByteChanged}, serverFaultRun(planServerStreamFlip)},
-				faultVariant{"a changed bit of an event payload in a segment of the Stream Store of a server", []string{SceneStreamByteChanged}, serverFaultRun(planServerStreamReadFlip)},
-				faultVariant{"a changed bit of a .cpart file of the Columnar Store of a server", []string{SceneCpartByteChanged}, serverFaultRun(planServerCpartFlip)},
+				faultVariant{"a read with an I/O error in a child process", []string{check.SceneStopOnReadError}, ignoreOcc(processRun(corrupt(2)))},
+				faultVariant{"a read with an I/O error of a server", []string{check.SceneStopOnReadError}, ignoreOcc(serverFaultRun(planServerRead))},
+				faultVariant{"a changed bit of a committed file of the storage engine of a server", []string{check.SceneEngineByteChanged}, ignoreOcc(serverFaultRun(planServerEngineFlip))},
+				faultVariant{"a changed bit of a value of a row that each life reads, in a committed file of the storage engine of a server", []string{check.SceneEngineByteChanged}, ignoreOcc(serverFaultRun(planServerEngineValueFlip))},
+				faultVariant{"a read with an I/O error of a data file of the storage engine of a server", []string{check.SceneStopOnReadError}, ignoreOcc(serverFaultRun(planServerEngineRead))},
+				faultVariant{"a changed bit of a segment of the Stream Store of a server", []string{SceneStreamByteChanged}, ignoreOcc(serverFaultRun(planServerStreamFlip))},
+				faultVariant{"a changed bit of an event payload in a segment of the Stream Store of a server", []string{SceneStreamByteChanged}, ignoreOcc(serverFaultRun(planServerStreamReadFlip))},
+				faultVariant{"a changed bit of a .cpart file of the Columnar Store of a server", []string{SceneCpartByteChanged}, ignoreOcc(serverFaultRun(planServerCpartFlip))},
 			)
 		}
 	case FaultClock:
 		vs = []faultVariant{{"jumps of the clock under the leader clock of a run in the process", []string{check.SceneClockBack}, clockRun}}
 		if testport.Enabled {
 			vs = append(vs,
-				faultVariant{"jumps of the clock of the operating system, as a server reads it", []string{check.SceneClockBack}, serverFaultRunWithTTL(planServerClock)},
-				faultVariant{"a jump back of the clock of the operating system under the firing of the Schedules", check.ScheduleClockScenes, scheduleFaultRun(scheduleClock)},
-				faultVariant{"a jump back of the clock of the operating system under the delivery and the sweeps of the outboxes", outboxClockScenes, outboxFaultRun(outboxClockSteps)},
-				faultVariant{"a clock jump under idle Watch snapshot release and trimmed history convergence", watchClockScenes(), watchClockFaultRun},
-				faultVariant{"age and node-cap CommitHistory drops under held Watch", historyDropScenes(), historyDropFaultRun},
-				faultVariant{"a clock jump under an online DDL job backfill", jobClockScenes(), jobClockFaultRun},
+				faultVariant{"jumps of the clock of the operating system, as a server reads it", []string{check.SceneClockBack}, serverFaultRunWithTTL(func(s Seed, occ int) []serverLife {
+					return planServerClockPattern(s, occ%clockPatternCount)
+				})},
+				faultVariant{"a jump back of the clock of the operating system under the firing of the Schedules", check.ScheduleClockScenes, ignoreOcc(scheduleFaultRun(scheduleClock))},
+				faultVariant{"a jump back of the clock of the operating system under the delivery and the sweeps of the outboxes", outboxClockScenes, ignoreOcc(outboxFaultRun(outboxClockSteps))},
+				faultVariant{"a clock jump under idle Watch snapshot release and trimmed history convergence", watchClockScenes(), ignoreOcc(watchClockFaultRun)},
+				faultVariant{"age and node-cap CommitHistory drops under held Watch", historyDropScenes(), ignoreOcc(historyDropFaultRun)},
+				faultVariant{"a clock jump under an online DDL job backfill", jobClockScenes(), ignoreOcc(jobClockFaultRun)},
 			)
 		}
 	case FaultDisconnect:
@@ -252,23 +281,23 @@ func faultVariants(fault string) []faultVariant {
 			return func(s Seed) []serverLife { return planServerCut(kind) }
 		}
 		vs = []faultVariant{
-			{"cuts of the connections of clients of a server in the middle of their requests", []string{check.SceneCutInRequest}, serverFaultRun(cut(workload.CutInRequest))},
-			{"cuts of the connections of clients of a server after they sent CommitTx", []string{check.SceneCutAfterCommit}, serverFaultRun(cut(workload.CutAfterCommit))},
-			{"cuts of the connections of clients of a server in the middle of the requests of fenced tenants", []string{check.SceneCutInRequest}, fenceFaultRun(fenceCut)},
-			{"cuts of Watch streams with gap, transient, SHARED, and refused Watch checks", watchDisconnectScenes(), watchDisconnectFaultRun},
+			{"cuts of the connections of clients of a server in the middle of their requests", []string{check.SceneCutInRequest}, ignoreOcc(serverFaultRun(cut(workload.CutInRequest)))},
+			{"cuts of the connections of clients of a server after they sent CommitTx", []string{check.SceneCutAfterCommit}, ignoreOcc(serverFaultRun(cut(workload.CutAfterCommit)))},
+			{"cuts of the connections of clients of a server in the middle of the requests of fenced tenants", []string{check.SceneCutInRequest}, ignoreOcc(fenceFaultRun(fenceCut))},
+			{"cuts of Watch streams with gap, transient, SHARED, and refused Watch checks", watchDisconnectScenes(), ignoreOcc(watchDisconnectFaultRun)},
 		}
 		if testport.Enabled {
-			vs = append(vs, faultVariant{"a cut of a StartJob registration with idempotency-key replay", jobDisconnectScenes(), jobDisconnectFaultRun})
+			vs = append(vs, faultVariant{"a cut of a StartJob registration with idempotency-key replay", jobDisconnectScenes(), ignoreOcc(jobDisconnectFaultRun)})
 		}
 	case FaultDiskFull:
 		if !diskFaultsBuilt {
 			return nil
 		}
 		vs = []faultVariant{
-			{"a simulated disk-full window across mixed writes, reclaim, recovery, and SIGKILL on a server", []string{check.SceneDiskFullRejected, check.SceneDiskFullReclaimAdmitted, check.SceneDiskFullResumed}, diskFullFaultRun(diskFullMidLoadVariant)},
-			{"a simulated disk-full window blocking a Schedule until free space recovers on a server", []string{check.SceneDiskFullResumed, check.SceneScheduleBlockedDiskFull}, diskFullFaultRun(diskFullScheduleVariant)},
-			{"a simulated disk-full window verifying KILL WATCH admission and causal recovery", watchDiskFullScenes(), watchDiskFullFaultRun},
-			{"a simulated disk-full window rejecting StartJob until free space recovers", jobDiskFullScenes(), jobDiskFullFaultRun},
+			{"a simulated disk-full window across mixed writes, reclaim, recovery, and SIGKILL on a server", []string{check.SceneDiskFullRejected, check.SceneDiskFullReclaimAdmitted, check.SceneDiskFullResumed}, ignoreOcc(diskFullFaultRun(diskFullMidLoadVariant))},
+			{"a simulated disk-full window blocking a Schedule until free space recovers on a server", []string{check.SceneDiskFullResumed, check.SceneScheduleBlockedDiskFull}, ignoreOcc(diskFullFaultRun(diskFullScheduleVariant))},
+			{"a simulated disk-full window verifying KILL WATCH admission and causal recovery", watchDiskFullScenes(), ignoreOcc(watchDiskFullFaultRun)},
+			{"a simulated disk-full window rejecting StartJob until free space recovers", jobDiskFullScenes(), ignoreOcc(jobDiskFullFaultRun)},
 		}
 	case FaultBackupDestination:
 		if !testport.Enabled {
@@ -276,26 +305,26 @@ func faultVariants(fault string) []faultVariant {
 		}
 		pitrScenes := check.BackupCompletionSceneNames()
 		vs = []faultVariant{
-			{"an unreachable backup destination at boot and mid-load with recovery drain and PITR restore", []string{SceneBackupUnreachableRecovered, pitrScenes[0]}, runBackupFaultVariant(backupUnreachableFaultRun)},
-			{"a SIGKILL during a backup base upload followed by torn upload cleanup, retention GC, and PITR restore", []string{SceneBackupKillInBaseUpload, SceneBackupRetentionGC, pitrScenes[0]}, runBackupFaultVariant(backupKillInBaseUploadFaultRun)},
-			{"a torn mid-body backup PUT retry and If-None-Match marker contention refusal", []string{SceneBackupTornUploadRetried, SceneBackupDestinationInUse}, runBackupFaultVariant(backupTornUploadAndContentionFaultRun)},
-			{"inter-shard clock skew across SHARED ref_lsn and Outbox with destination stall and PITR restore", pitrScenes, runBackupFaultVariant(backupClockSkewRefLSNPITRFaultRun)},
-			{"PAUSE BACKGROUND and --quiesce with SIGKILL, overdue INFLIGHT settlement, and RESUME BACKGROUND", check.QuiesceSceneNames(), quiesceDestinationFaultRun},
-			{"an aborted online clone followed by a live concurrent clone booted quiesced with a fresh admin credential", []string{SceneCloneOnlineQuiesced}, runBackupFaultVariant(cloneOnlineQuiescedFaultRun)},
-			{"a RUNNING online DDL job with a committed chunk across an unreachable backup destination, recovery, restore, restore --quiesce, and authenticated clone", jobBackupDestinationScenes(), runBackupFaultVariant(jobBackupDestinationFaultRun)},
-			{"a copy of the data directory started next to a running server after idle keepalive", []string{SceneBackupCopyRefused}, runBackupFaultVariant(backupCopyNextToServerFaultRun)},
-			{"a data directory rolled back to an earlier snapshot on the same backup destination", []string{SceneBackupRollbackRefused}, runBackupFaultVariant(backupRollbackToSnapshotFaultRun)},
-			{"takeovers mixed with kills, copies, and retention checked by archive reader", []string{SceneBackupTakeover}, runBackupFaultVariant(backupTakeoverFaultRun)},
+			{"an unreachable backup destination at boot and mid-load with recovery drain and PITR restore", []string{SceneBackupUnreachableRecovered, pitrScenes[0]}, ignoreOcc(runBackupFaultVariant(backupUnreachableFaultRun))},
+			{"a SIGKILL during a backup base upload followed by torn upload cleanup, retention GC, and PITR restore", []string{SceneBackupKillInBaseUpload, SceneBackupRetentionGC, pitrScenes[0]}, ignoreOcc(runBackupFaultVariant(backupKillInBaseUploadFaultRun))},
+			{"a torn mid-body backup PUT retry and If-None-Match marker contention refusal", []string{SceneBackupTornUploadRetried, SceneBackupDestinationInUse}, ignoreOcc(runBackupFaultVariant(backupTornUploadAndContentionFaultRun))},
+			{"inter-shard clock skew across SHARED ref_lsn and Outbox with destination stall and PITR restore", pitrScenes, ignoreOcc(runBackupFaultVariant(backupClockSkewRefLSNPITRFaultRun))},
+			{"PAUSE BACKGROUND and --quiesce with SIGKILL, overdue INFLIGHT settlement, and RESUME BACKGROUND", check.QuiesceSceneNames(), ignoreOcc(quiesceDestinationFaultRun)},
+			{"an aborted online clone followed by a live concurrent clone booted quiesced with a fresh admin credential", []string{SceneCloneOnlineQuiesced}, ignoreOcc(runBackupFaultVariant(cloneOnlineQuiescedFaultRun))},
+			{"a RUNNING online DDL job with a committed chunk across an unreachable backup destination, recovery, restore, restore --quiesce, and authenticated clone", jobBackupDestinationScenes(), ignoreOcc(runBackupFaultVariant(jobBackupDestinationFaultRun))},
+			{"a copy of the data directory started next to a running server after idle keepalive", []string{SceneBackupCopyRefused}, ignoreOcc(runBackupFaultVariant(backupCopyNextToServerFaultRun))},
+			{"a data directory rolled back to an earlier snapshot on the same backup destination", []string{SceneBackupRollbackRefused}, ignoreOcc(runBackupFaultVariant(backupRollbackToSnapshotFaultRun))},
+			{"takeovers mixed with kills, copies, and retention checked by archive reader", []string{SceneBackupTakeover}, ignoreOcc(runBackupFaultVariant(backupTakeoverFaultRun))},
 		}
 	case FaultJWKS:
 		if !testport.Enabled {
 			return nil
 		}
 		vs = []faultVariant{
-			{"jwks_initial_unavailable: JWKS starts 503 with Stage 9 fast-fail then recovers across child restart", nil, runJWKSFaultVariant(jwksInitialUnavailableRun)},
-			{"jwks_refresh_failure_cached: refresh faults across +10m and SIGKILL keep cached keys verifying before recovery", []string{authcheck.SceneJWTVerifiedUnderJWKSFailure}, runJWKSFaultVariant(jwksRefreshFailureCachedRun)},
-			{"jwks_timeout_and_key_rotation: HangUntilCancel timeout, unknown-kid rotation after cooldown, and tenant-bound FENCE TENANT", []string{authcheck.SceneJWTKeyRotatedOnUnknownKid, authcheck.SceneJWTTenantBoundFenced}, runJWKSFaultVariant(jwksTimeoutAndKeyRotationRun)},
-			{"jwks_flapping_with_issuer_ddl: flapping JWKS interleaved with ALTER/DROP TOKEN ISSUER stream eviction and crashes", []string{authcheck.SceneJWTStreamEvictedOnIssuerChange}, runJWKSFaultVariant(jwksFlappingWithIssuerDDLRun)},
+			{"jwks_initial_unavailable: JWKS starts 503 with Stage 9 fast-fail then recovers across child restart", nil, ignoreOcc(runJWKSFaultVariant(jwksInitialUnavailableRun))},
+			{"jwks_refresh_failure_cached: refresh faults across +10m and SIGKILL keep cached keys verifying before recovery", []string{authcheck.SceneJWTVerifiedUnderJWKSFailure}, ignoreOcc(runJWKSFaultVariant(jwksRefreshFailureCachedRun))},
+			{"jwks_timeout_and_key_rotation: HangUntilCancel timeout, unknown-kid rotation after cooldown, and tenant-bound FENCE TENANT", []string{authcheck.SceneJWTKeyRotatedOnUnknownKid, authcheck.SceneJWTTenantBoundFenced}, ignoreOcc(runJWKSFaultVariant(jwksTimeoutAndKeyRotationRun))},
+			{"jwks_flapping_with_issuer_ddl: flapping JWKS interleaved with ALTER/DROP TOKEN ISSUER stream eviction and crashes", []string{authcheck.SceneJWTStreamEvictedOnIssuerChange}, ignoreOcc(runJWKSFaultVariant(jwksFlappingWithIssuerDDLRun))},
 		}
 	}
 	return vs
@@ -498,8 +527,9 @@ type FaultReport struct {
 
 // faultRun is one run of a fault.
 type faultRun struct {
-	fault   string
-	variant int
+	fault    string
+	variant  int
+	runIndex int
 	// seed decides the load of the run and the point of its fault.
 	seed Seed
 	// name says what the variant injects.
@@ -578,7 +608,8 @@ func planFaultRuns(cfg FaultConfig) []faultRun {
 				continue
 			}
 			v := take[i%len(take)]
-			runs = append(runs, faultRun{fault: FaultNames[f], variant: v, seed: faultSeed(cfg.Seed, f, i), name: vs[v].name})
+			occ := i / len(take)
+			runs = append(runs, faultRun{fault: FaultNames[f], variant: v, runIndex: occ, seed: faultSeed(cfg.Seed, f, i), name: vs[v].name})
 		}
 	}
 	add(0, cfg.Size.Kills)
@@ -726,7 +757,7 @@ func (fr faultRun) run(ctx context.Context, root string, defects []string) (*Res
 	if fr.variant >= len(vs) {
 		return nil, 0, fmt.Errorf("the harness has no variant %d of the fault %q", fr.variant, fr.fault)
 	}
-	return vs[fr.variant].run(ctx, root, fr.seed, defects)
+	return vs[fr.variant].run(ctx, root, fr.seed, fr.runIndex, defects)
 }
 
 // killWindow is the length of the time from the start of a life in which a
@@ -908,27 +939,42 @@ func (l load) operations() int {
 	return n
 }
 
-// clockPlan returns the jumps of the clock of a run of the load plan with
-// the seed s: 2 to 6 jumps, at least one forward and one back. A jump back
-// is at least one second, so that the reading after it is before the
-// reading before it.
-func clockPlan(s Seed, plan load) []workload.ClockJump {
+// clockPlanFor returns the jumps of one of the four clock fault patterns for a
+// run of load plan with seed s:
+//  0. ahead by days, then back;
+//  1. back by an hour, then forward;
+//  2. a sleep: ahead by hours while M stands;
+//  3. wrong clock held through the run (ahead by days or back by an hour).
+func clockPlanFor(s Seed, plan load, pattern int) []workload.ClockJump {
 	r := s.Rand(StreamFaults)
-	n := 2 + r.IntN(5)
-	readings := max(2, plan.operations())
-	jumps := make([]workload.ClockJump, n)
-	back := r.IntN(2)
-	for i := range jumps {
-		jumps[i].At = 1 + r.IntN(readings-1)
-		forward := i != back && (i < 2 || r.IntN(2) == 0)
-		if forward {
-			jumps[i].By = time.Duration(1 + r.Int64N(int64(2*time.Hour)))
-		} else {
-			jumps[i].By = -(time.Second + time.Duration(r.Int64N(int64(48*time.Hour))))
+	readings := max(3, plan.operations())
+	half := max(1, readings/2)
+	switch pattern {
+	case 0:
+		days := time.Duration(2+r.IntN(6)) * 24 * time.Hour
+		at0 := 1 + r.IntN(half)
+		at1 := min(readings-1, at0+1+r.IntN(half))
+		return []workload.ClockJump{
+			{At: at0, By: days},
+			{At: at1, By: -days},
 		}
+	case 1:
+		at0 := 1 + r.IntN(half)
+		at1 := min(readings-1, at0+1+r.IntN(half))
+		return []workload.ClockJump{
+			{At: at0, By: -time.Hour},
+			{At: at1, By: time.Hour},
+		}
+	case 2:
+		hours := time.Duration(2+r.IntN(22)) * time.Hour
+		return []workload.ClockJump{{At: 1 + r.IntN(readings-1), By: hours}}
+	default:
+		offset := time.Duration(2+r.IntN(6)) * 24 * time.Hour
+		if r.IntN(2) == 0 {
+			offset = -time.Hour
+		}
+		return []workload.ClockJump{{At: 1 + r.IntN(readings-1), By: offset}}
 	}
-	sort.SliceStable(jumps, func(i, j int) bool { return jumps[i].At < jumps[j].At })
-	return jumps
 }
 
 // jumpClock is the clock of the operating system, as the server sees it, when
@@ -943,6 +989,12 @@ type jumpClock struct {
 	reads  int
 	offset time.Duration
 	last   time.Time
+	// wallStart, wallEnd, monoStart, and moves record the clock timeline for
+	// clockcheck.
+	wallStart time.Time
+	wallEnd   time.Time
+	monoStart clock.Mono
+	moves     []workload.ClockMove
 	// jumped is the number of jumps that the clock made, and back is the
 	// number of readings that are before the reading before them.
 	jumped int
@@ -954,12 +1006,28 @@ var _ clock.Clock = (*jumpClock)(nil)
 func (c *jumpClock) WallNow() clock.Wall {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	nowBase := c.base.WallNow()
+	nowMono := max(0, c.base.MonoNow().Sub(c.monoStart))
+	if c.wallStart.IsZero() || nowBase.Time().Before(c.wallStart) {
+		c.wallStart = nowBase.Time()
+	}
+	if nowBase.Time().After(c.wallEnd) {
+		c.wallEnd = nowBase.Time()
+	}
 	for len(c.jumps) > 0 && c.jumps[0].At <= c.reads {
-		c.offset += c.jumps[0].By
+		by := c.jumps[0].By
+		c.offset += by
+		c.moves = append(c.moves, workload.ClockMove{
+			Kind:         workload.ClockShift{By: by},
+			BeforeEvents: 0,
+			AfterEvents:  opt.Some(0),
+			BeforeMono:   nowMono,
+			AfterMono:    nowMono,
+		})
 		c.jumps = c.jumps[1:]
 		c.jumped++
 	}
-	t := c.base.WallNow().Add(c.offset)
+	t := nowBase.Add(c.offset)
 	if c.reads > 0 && t.Before(clock.WallOf(c.last)) {
 		c.back++
 	}
@@ -978,13 +1046,51 @@ type clockFaults struct {
 	clock *jumpClock
 }
 
-func newClockFaults(s Seed) *clockFaults {
-	return &clockFaults{jumps: clockPlan(s, newLoad(s))}
+func newClockFaultsFor(s Seed, pattern int) *clockFaults {
+	return &clockFaults{jumps: clockPlanFor(s, newLoad(s), pattern)}
 }
 
 func (f *clockFaults) Clock(c clock.Clock) clock.Clock {
-	f.clock = &jumpClock{base: c, jumps: append([]workload.ClockJump(nil), f.jumps...)}
+	// A reading of the wall time may move the clock under it, so the monotonic
+	// start comes first. The monotonic time of a life then covers each wall
+	// reading of the life.
+	monoStart := c.MonoNow()
+	now := c.WallNow().Time()
+	f.clock = &jumpClock{
+		base:      c,
+		jumps:     append([]workload.ClockJump(nil), f.jumps...),
+		wallStart: now,
+		wallEnd:   now,
+		monoStart: monoStart,
+	}
 	return f.clock
+}
+
+func (f *clockFaults) lifeClock(eventCount int) workload.LifeClock {
+	if f.clock == nil {
+		return workload.LifeClock{ClockPattern: true}
+	}
+	f.clock.mu.Lock()
+	defer f.clock.mu.Unlock()
+	now := f.clock.base.WallNow().Time()
+	end := f.clock.wallEnd
+	if now.After(end) {
+		end = now
+	}
+	// The monotonic end comes after the last wall reading.
+	monoEnd := f.clock.base.MonoNow()
+	moves := slices.Clone(f.clock.moves)
+	for i := range moves {
+		moves[i].AfterEvents = opt.Some(max(1, eventCount))
+	}
+	return workload.LifeClock{
+		Life:         0,
+		WallStart:    f.clock.wallStart,
+		WallEnd:      end,
+		MonoElapsed:  max(0, monoEnd.Sub(f.clock.monoStart)),
+		ClockPattern: true,
+		Moves:        moves,
+	}
 }
 
 // jumped returns the number of jumps that the clock of the run made.

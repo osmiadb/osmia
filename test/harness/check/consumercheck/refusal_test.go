@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -25,5 +26,57 @@ func TestARefusedPurgeNamesTheCategoryOfItsEvents(t *testing.T) {
 		case got != "outbox" && (len(f.Violations()) != 1 || f.Violations()[0].Invariant != "TN-2"):
 			t.Errorf("a refusal with the category %q gave the violations %v, want one of TN-2", got, f.Violations())
 		}
+	}
+}
+
+func TestCheckRefusalAllowsSnapshotExpiredOnlyWhenSnapshotCanExpire(t *testing.T) {
+	const life, sent = 0, 3
+	for _, tc := range []struct {
+		name    string
+		invoked opt.Val[int]
+		can     bool
+		wantErr bool
+	}{
+		{"can expire", opt.Some(sent), true, false},
+		{"cannot expire", opt.Some(sent), false, true},
+		{"no invoked position", opt.None[int](), true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cc := NewChecker()
+			var f checkcore.Findings
+			env := Env{
+				Findings: &f,
+				CanSnapshotExpire: func(gotLife, gotSent, recorded int) bool {
+					if gotLife != life || gotSent != sent || recorded != sent+2 {
+						t.Errorf("CanSnapshotExpire window = (%d, %d, %d), want (%d, %d, %d)", gotLife, gotSent, recorded, life, sent, sent+2)
+					}
+					return tc.can
+				},
+			}
+			rec := history.ConsumeRecord{
+				Life: life,
+				At:   sent + 2,
+				Kind: workload.ConsumeRefusal,
+				Probe: &history.ProbeRecord{
+					Step:    workload.RefusalUnsettledInTransaction,
+					Invoked: tc.invoked,
+					Want:    reasons.InvalidRequest.Reason(),
+					Outcome: history.Fail,
+					Reason:  reasons.SnapshotExpired.Reason(),
+				},
+			}
+			cc.checkRefusal(env, rec)
+			vs := f.Violations()
+			if !tc.wantErr {
+				if len(vs) != 0 {
+					t.Errorf("got violations %v, want none", vs)
+				}
+				if cc.scenes[workload.RefusalUnsettledInTransaction] != 0 {
+					t.Errorf("scene count = %d, want 0", cc.scenes[workload.RefusalUnsettledInTransaction])
+				}
+				return
+			}
+			expectOnly(t, vs, "TX-3", "SNAPSHOT_EXPIRED")
+		})
 	}
 }

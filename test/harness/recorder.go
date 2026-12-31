@@ -6,10 +6,14 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
+	"time"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/workload"
 )
 
 // recorder records the history of a run. Its methods are safe for
@@ -41,6 +45,60 @@ type recorder struct {
 	// spaceWindows couples each life-scoped DiskSpaceWindow with its matching
 	// VFS recording boundaries so marks and boundaries stay paired atomically.
 	spaceWindows []recordedSpaceWindow
+	// eventCountLen mirrors len(events) for lock-free reads inside clock hooks
+	// that may execute while mu is already held by the caller.
+	eventCountLen atomic.Int64
+	// currentLife and lifeStart tag each recorded event with its life and
+	// elapsed harness monotonic time.
+	currentLife  atomic.Int64
+	lifeStart    atomic.Pointer[lifeStart]
+	eventTimings []workload.EventTiming
+}
+
+// lifeStart is the start of a life: a monotonic reading and the clock that
+// gave it, which is the only clock that the reading compares with.
+type lifeStart struct {
+	clk  clock.Clock
+	mono clock.Mono
+}
+
+func (r *recorder) startLife(life int, clk clock.Clock, monoStart clock.Mono) {
+	r.currentLife.Store(int64(life))
+	r.lifeStart.Store(&lifeStart{clk: clk, mono: monoStart})
+}
+
+func (r *recorder) eventCountAtomic() int {
+	return int(r.eventCountLen.Load())
+}
+
+func (r *recorder) lifeElapsedMono() time.Duration {
+	s := r.lifeStart.Load()
+	if s == nil {
+		return 0
+	}
+	return s.elapsed()
+}
+
+func (s *lifeStart) elapsed() time.Duration {
+	return max(0, s.clk.MonoNow().Sub(s.mono))
+}
+
+// eventTiming returns the timing of an event that happens now. Both times are
+// on the clock of the life. Before the start of a life there is no such clock,
+// and the date is that of the operating system.
+func (r *recorder) eventTiming() workload.EventTiming {
+	life := int(r.currentLife.Load())
+	s := r.lifeStart.Load()
+	if s == nil {
+		return workload.EventTiming{Life: life, Wall: clock.Real{}.WallNow().Time()}
+	}
+	return workload.EventTiming{Life: life, Mono: s.elapsed(), Wall: s.clk.WallNow().Time()}
+}
+
+func (r *recorder) timings() []workload.EventTiming {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]workload.EventTiming(nil), r.eventTimings...)
 }
 
 type recordedSpaceWindow struct {
@@ -61,6 +119,8 @@ type diskSpaceBoundary struct {
 func (r *recorder) add(ev history.Event) func() {
 	ev.Index = len(r.events)
 	r.events = append(r.events, ev)
+	r.eventCountLen.Store(int64(len(r.events)))
+	r.eventTimings = append(r.eventTimings, r.eventTiming())
 	if r.mark != nil {
 		r.marks = append(r.marks, r.mark())
 	}

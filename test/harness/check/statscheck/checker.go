@@ -138,11 +138,12 @@ type Input struct {
 	// client operation (including read-only queries) targeting that tenant
 	// started strictly after the purge completed. Unlike RewrittenAfterPurge,
 	// it never exempts SE-8 compaction erasure checks.
-	PostPurgeActivity map[keyspace.Tenant][]logentry.LSN
-	TenantTypes       map[string]ids.TenantTypeID
-	CompactedRawBytes map[ids.ShardID][]byte
-	Reads             []StatsReadCheck
-	Findings          *checkcore.Findings
+	PostPurgeActivity   map[keyspace.Tenant][]logentry.LSN
+	TenantTypes         map[string]ids.TenantTypeID
+	CompactedRawBytes   map[ids.ShardID][]byte
+	Reads               []StatsReadCheck
+	PostPurgeMinPeriods map[checkcore.CommitRef]ids.StatsPeriodStart
+	Findings            *checkcore.Findings
 }
 
 // Check runs all statscheck invariants and appends violations and scene counts
@@ -161,7 +162,7 @@ func Check(in Input) error {
 	checkDrainedQueries(in.DrainedQueries, in.Findings)
 	checkCatalogVersionStability(in.CommitsByShard, in.Findings)
 	checkStatsLayers(sm, in.LayersByShard, in.Findings)
-	purges := checkTenantStatsPurgeAndErasure(in.LayersByShard, in.CommitsByShard, in.PurgedTenants, in.RewrittenAfterPurge, in.PostPurgeActivity, in.CompactedRawBytes, in.Findings)
+	purges := checkTenantStatsPurgeAndErasure(in.LayersByShard, in.CommitsByShard, in.PurgedTenants, in.RewrittenAfterPurge, in.PostPurgeActivity, in.PostPurgeMinPeriods, in.CompactedRawBytes, in.Findings)
 	checkStatsReads(in.Reads, in.Ops, in.CommitOps, in.PurgedTenants, purges, in.RewrittenAfterPurge, in.PostPurgeActivity, in.TenantTypes, in.Findings)
 	return nil
 }
@@ -562,10 +563,24 @@ func recordPurgeEntry(dst map[ids.ShardID]map[keyspace.Tenant][]purgeEntry, sid 
 	dst[sid][tn] = list
 }
 
-func shrinkPurgeMinPeriods(purges map[ids.ShardID]map[keyspace.Tenant][]purgeEntry, commitsByShard map[ids.ShardID][]history.Commit) {
+func shrinkPurgeMinPeriods(purges map[ids.ShardID]map[keyspace.Tenant][]purgeEntry, commitsByShard map[ids.ShardID][]history.Commit, postPurgeMin map[checkcore.CommitRef]ids.StatsPeriodStart) {
 	for sid, byTenant := range purges {
 		if len(byTenant) == 0 {
 			continue
+		}
+		for tn, list := range byTenant {
+			changed := false
+			for i := range list {
+				if p, ok := postPurgeMin[checkcore.CommitRef{Shard: sid, LSN: list[i].lsn}]; ok && list[i].period.IsSome() {
+					if cur, has := list[i].minPeriod.Get(); !has || p < cur {
+						list[i].minPeriod = opt.Some(p)
+						changed = true
+					}
+				}
+			}
+			if changed {
+				byTenant[tn] = list
+			}
 		}
 		for _, cm := range commitsByShard[sid] {
 			e, err := logentry.DecodeEntry(cm.LSN, cm.Data)
@@ -597,6 +612,7 @@ func checkTenantStatsPurgeAndErasure(
 	purged []PurgedTenant,
 	rewritten map[keyspace.Tenant][]logentry.LSN,
 	postPurge map[keyspace.Tenant][]logentry.LSN,
+	postPurgeMin map[checkcore.CommitRef]ids.StatsPeriodStart,
 	compacted map[ids.ShardID][]byte,
 	findings *checkcore.Findings,
 ) map[ids.ShardID]map[keyspace.Tenant][]purgeEntry {
@@ -628,7 +644,7 @@ func checkTenantStatsPurgeAndErasure(
 	}
 	// A backward clock jump after a purge lets legitimate post-purge entries
 	// write and read stats in the earlier period that the clock stepped back to.
-	shrinkPurgeMinPeriods(purges, commitsByShard)
+	shrinkPurgeMinPeriods(purges, commitsByShard, postPurgeMin)
 
 	for _, sid := range slices.Sorted(maps.Keys(commitsByShard)) {
 		if sid == shardmap.MetaID {

@@ -37,7 +37,7 @@ func TestDuplicateReclaimMarkerCommitFlagsTX2(t *testing.T) {
 
 	t.Run("two_reclaim_markers_in_one_commit", func(t *testing.T) {
 		commits := []history.Commit{encodeCommit(1, keyspace.NoTenant(), 7, 8)}
-		c, err := CheckRunTransactions(nil, commits, nil, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int](), nil)
+		c, err := CheckRunTransactions(nil, commits, nil, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int](), nil, nil, nil, nil)
 		if err != nil {
 			t.Fatalf("CheckRunTransactions: %v", err)
 		}
@@ -73,7 +73,7 @@ func TestDuplicateReclaimMarkerCommitFlagsTX2(t *testing.T) {
 			encodeCommit(1, tn, 9),
 			encodeCommit(2, tn, 9),
 		}
-		c, err := CheckRunTransactions(ops, commits, nil, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int](), nil)
+		c, err := CheckRunTransactions(ops, commits, nil, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int](), nil, nil, nil, nil)
 		if err != nil {
 			t.Fatalf("CheckRunTransactions: %v", err)
 		}

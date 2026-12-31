@@ -903,6 +903,9 @@ func EmitCommitCandidates(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyI
 }
 
 func beforeExpiryOnShard(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyIndex, i int, shard ids.ShardID, expiry time.Time, ttl time.Duration) bool {
+	if i >= 0 && i < len(h.Ops) && h.Ops[i].Request != nil && h.ClockPatternLives[h.Ops[i].Request.Life] {
+		return false
+	}
 	if ttl >= workload.LongTTL {
 		return true
 	}

@@ -785,4 +785,39 @@ func TestR2StatsProbesAndMutationKills(t *testing.T) {
 			t.Fatalf("valid self-row probe got unexpected OP-3: %+v", withSelf.Violations())
 		}
 	})
+
+	t.Run("PostPurgeMinPeriods allows stepped-back period while rejecting older pre-purge period", func(t *testing.T) {
+		purgeAt := at(t, 5, 3, del)
+		steppedBack := row(2) // >= minPeriod (hour 2), < purge period (hour 3)
+		olderPre := row(1)    // < minPeriod (hour 2)
+		minPeriod := ids.StatsPeriodStartOf(ids.EpochMicros((1_700_000_000 + 2*3600) * 1_000_000))
+		minMap := map[checkcore.CommitRef]ids.StatsPeriodStart{{Shard: sid, LSN: 5}: minPeriod}
+
+		okStepped := runCheck(t, Input{
+			ShardMap:            sm,
+			CommitsByShard:      map[ids.ShardID][]history.Commit{sid: {purgeAt, at(t, 10, 3, steppedBack)}},
+			LayersByShard:       map[ids.ShardID]history.Model{sid: {Tables: map[string]string{string(steppedBack.Key): string(steppedBack.Value)}}},
+			PurgedTenants:       []PurgedTenant{{Tenant: tn, TenantID: "t1", ShardID: sid}},
+			PostPurgeActivity:   map[keyspace.Tenant][]logentry.LSN{tn: {5}},
+			PostPurgeMinPeriods: minMap,
+		})
+		if hasViolation(okStepped.Violations(), "TN-2", "") {
+			t.Fatalf("stepped-back period >= PostPurgeMinPeriods wrongly rejected: %+v", okStepped.Violations())
+		}
+
+		badOlder := runCheck(t, Input{
+			ShardMap:            sm,
+			CommitsByShard:      map[ids.ShardID][]history.Commit{sid: {purgeAt, at(t, 10, 3, olderPre)}},
+			LayersByShard:       map[ids.ShardID]history.Model{sid: {Tables: map[string]string{string(olderPre.Key): string(olderPre.Value)}}},
+			PurgedTenants:       []PurgedTenant{{Tenant: tn, TenantID: "t1", ShardID: sid}},
+			PostPurgeActivity:   map[keyspace.Tenant][]logentry.LSN{tn: {5}},
+			PostPurgeMinPeriods: minMap,
+		})
+		if !hasViolation(badOlder.Violations(), "TN-2", "wrote pre-purge period") {
+			t.Fatalf("pre-purge period < PostPurgeMinPeriods missed TN-2: %+v", badOlder.Violations())
+		}
+		if !hasViolation(badOlder.Violations(), "TN-2", "still has pre-purge period") {
+			t.Fatalf("live-layer pre-purge period < PostPurgeMinPeriods missed TN-2: %+v", badOlder.Violations())
+		}
+	})
 }

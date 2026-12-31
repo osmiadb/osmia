@@ -137,13 +137,21 @@ func TestStopCheckReportsAServerThatDoesNotStopAfterAFailedSync(t *testing.T) {
 // entries do not go back (TX-7), and the checks pass.
 func TestClockJumpsOfAServer(t *testing.T) {
 	const seed = 11
-	plan := serverClockPlan(seed, workload.NewTxLoad(seed, sqlmodel.DefaultTenantLayout()))
-	if !slices.ContainsFunc(plan, func(j workload.ClockJump) bool { return j.By > 0 && j.By <= vfs.StallLimit/2 }) || !slices.ContainsFunc(plan, func(j workload.ClockJump) bool { return j.By <= -time.Second }) {
-		t.Fatalf("the plan %+v has no jump forward within half the limit of a stall, or no jump back by a second", plan)
+	steps, _ := serverClockPattern(seed, workload.NewTxLoad(seed, sqlmodel.DefaultTenantLayout()), clockPatternAheadAndBack)
+	hasForward := slices.ContainsFunc(steps, func(st workload.ClockStep) bool {
+		w, ok := st.Kind.(workload.StepWall)
+		return ok && w.By > 0
+	})
+	hasBack := slices.ContainsFunc(steps, func(st workload.ClockStep) bool {
+		w, ok := st.Kind.(workload.StepWall)
+		return ok && w.By < 0
+	})
+	if !hasForward || !hasBack {
+		t.Fatalf("the plan %+v must contain both forward and backward wall steps", steps)
 	}
-	res := runServerFaultLives(t, serverRun{seed: seed, lives: []serverLife{{load: true, small: true, clock: plan}, {small: true}}})
+	res := runServerFaultLives(t, serverRun{seed: seed, lives: []serverLife{{load: true, small: true, clockSteps: steps, clockPattern: true}, {small: true, clockPattern: true}}})
 	if res.Scenes[check.SceneClockBack] == 0 {
-		t.Errorf("the run counted no scene %s", check.SceneClockBack)
+		t.Errorf("the run counted the scenes %v, want %s > 0", res.Scenes, check.SceneClockBack)
 	}
 	wantServerRecovered(t, res)
 }
@@ -160,7 +168,7 @@ func TestClockJumpsOfAServer(t *testing.T) {
 func TestTheLifeOfAClockRunThatHoldsTheStepsServesAfterItsOwnEntries(t *testing.T) {
 	NeedProcesses(t)
 	const rows = 8
-	life := planServerClock(5)[1]
+	life := planServerClockPattern(5, clockPatternAheadAndBack)[1]
 	if !life.holdSteps {
 		t.Fatalf("the second life of the run of the jumps of the clock is %+v, want a life that holds the steps", life)
 	}

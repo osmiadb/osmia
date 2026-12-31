@@ -71,6 +71,14 @@ func TestSecondRunNeedsEveryCandidateBeforeIt(t *testing.T) {
 		keyedSend(0, 0, history.OK, ""),
 		keyedSend(1, 0, history.Fail, "NOT_NULL_VIOLATION"),
 	}, []int{0}), "TX-6", "bounded deletion clock")
+	// A commit with no candidate send proves nothing about a later send.
+	requireNoViolations(t, run(t, []history.Op{keyedSend(0, 0, history.Fail, "NOT_NULL_VIOLATION")}, nil))
+	// A candidate whose outcome is Unknown does not prove that it committed
+	// before a later send of the same life.
+	requireNoViolations(t, run(t, []history.Op{
+		keyedSend(0, 0, history.Unknown, ""),
+		keyedSend(1, 0, history.Fail, "NOT_NULL_VIOLATION"),
+	}, []int{0}))
 }
 
 func TestEpochEndNeedsEveryCandidateAfterTheRerun(t *testing.T) {

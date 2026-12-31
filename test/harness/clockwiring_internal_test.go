@@ -72,33 +72,47 @@ func TestCheckServerRunGivesTheClockCheckTheSendsOfACommit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var events []history.Event
-	for op, s := range []struct {
-		life    int
-		outcome history.Outcome
-		reason  opt.Val[string]
-	}{
-		{0, history.Fail, opt.Some("TX_CONFLICT")},
-		{0, history.Unknown, opt.None[string]()},
-		{0, history.Unknown, opt.None[string]()},
-		{1, history.Fail, opt.Some("NOT_NULL_VIOLATION")},
-	} {
-		req := history.Request{Life: s.life, EntryPoint: history.EntryGRPC, Body: history.ExecuteTxRequest{Key: opt.Some(key)}}
-		events = append(events,
-			history.Event{Index: 2 * op, Op: op, Kind: history.InvokeRequestEvent{Request: req}},
-			history.Event{Index: 2*op + 1, Op: op, Kind: history.EndRequestEvent{Outcome: s.outcome, Error: opt.Some("refused"), Reason: s.reason}})
+	// run checks a server run of the four sends of the key, where the first
+	// is in life 0 and the last is in life 1, and reports whether the clock
+	// check found the rerun of the last send.
+	run := func(t *testing.T, middleLife int) bool {
+		t.Helper()
+		var events []history.Event
+		for op, s := range []struct {
+			life    int
+			outcome history.Outcome
+			reason  opt.Val[string]
+		}{
+			{0, history.Fail, opt.Some("TX_CONFLICT")},
+			{middleLife, history.Unknown, opt.None[string]()},
+			{middleLife, history.Unknown, opt.None[string]()},
+			{1, history.Fail, opt.Some("NOT_NULL_VIOLATION")},
+		} {
+			req := history.Request{Life: s.life, EntryPoint: history.EntryGRPC, Body: history.ExecuteTxRequest{Key: opt.Some(key)}}
+			events = append(events,
+				history.Event{Index: 2 * op, Op: op, Kind: history.InvokeRequestEvent{Request: req}},
+				history.Event{Index: 2*op + 1, Op: op, Kind: history.EndRequestEvent{Outcome: s.outcome, Error: opt.Some("refused"), Reason: s.reason}})
+		}
+		ends := workload.LifeEnds{Lives: []workload.LifeClock{
+			{Life: 0, WallStart: at, WallEnd: at.Add(time.Minute), MonoElapsed: time.Minute},
+			{Life: 1, WallStart: at.Add(time.Minute), WallEnd: at.Add(2 * time.Minute), MonoElapsed: time.Minute},
+		}}
+		res := &Result{Seed: 1, LogLayer: ServerLogLayer, Scenes: check.Scenes{}, History: events}
+		if err := checkServerRunWithProbes(t.Context(), t.TempDir(), filepath.Join(dir, "data"), res, false, false, ends, nil, opt.None[uint64](), authIdentity{}, sqlmodel.DefaultTenantLayout(), check.SecretWatch{}, nil); err != nil {
+			t.Fatal(err)
+		}
+		return slices.ContainsFunc(res.Violations, func(v history.Violation) bool {
+			return v.Invariant == "TX-6" && strings.Contains(v.Message, "bounded deletion clock")
+		})
 	}
-	ends := workload.LifeEnds{Lives: []workload.LifeClock{
-		{Life: 0, WallStart: at, WallEnd: at.Add(time.Minute), MonoElapsed: time.Minute},
-		{Life: 1, WallStart: at.Add(time.Minute), WallEnd: at.Add(2 * time.Minute), MonoElapsed: time.Minute},
-	}}
-	res := &Result{Seed: 1, LogLayer: ServerLogLayer, Scenes: check.Scenes{}, History: events}
-	if err := checkServerRunWithProbes(t.Context(), dir, filepath.Join(dir, "data"), res, false, false, ends, nil, opt.None[uint64](), authIdentity{}, sqlmodel.DefaultTenantLayout(), check.SecretWatch{}, nil); err != nil {
-		t.Fatal(err)
+	// Every send that can have made the commit is in the life before the last
+	// send, so the key was taken when the last send ran.
+	if !run(t, 0) {
+		t.Fatal("no TX-6 of the clock check with every candidate send in life 0")
 	}
-	if !slices.ContainsFunc(res.Violations, func(v history.Violation) bool {
-		return v.Invariant == "TX-6" && strings.Contains(v.Message, "bounded deletion clock")
-	}) {
-		t.Fatalf("violations = %+v, want TX-6 of the clock check", res.Violations)
+	// The sends that can have made the commit are in the life of the last
+	// send and have no answer, so none of them is proven to precede it.
+	if run(t, 1) {
+		t.Fatal("TX-6 of the clock check with every candidate send in the life of the last send")
 	}
 }

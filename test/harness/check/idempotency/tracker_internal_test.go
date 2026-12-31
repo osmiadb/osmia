@@ -251,9 +251,9 @@ func TestCommitOpsExcludesFailAndReplayedSends(t *testing.T) {
 		t.Fatalf("CommitOps = (%v, %t), want ([1 2], true)", got, ok)
 	}
 
-	// Replayed OK send is excluded; sole remaining Unknown send becomes Executor.
+	// A replayed OK send is excluded from the candidates of its marker.
 	ops2 := []history.Op{
-		send(0, history.Fail, "TX_CONFLICT", false),
+		send(0, history.Unknown, "", false),
 		send(1, history.OK, "", true),
 		send(2, history.Unknown, "", false),
 	}
@@ -266,16 +266,16 @@ func TestCommitOpsExcludesFailAndReplayedSends(t *testing.T) {
 	}
 	tr2.RecordMarkerCommit(ops2, 10, 0)
 	got2, ok := tr2.CommitOps(ops2, stmts, 10)
-	if !ok || !slices.Equal(got2, []int{2}) {
-		t.Fatalf("CommitOps(replayed) = (%v, %t), want ([2], true)", got2, ok)
+	if !ok || !slices.Equal(got2, []int{0, 2}) {
+		t.Fatalf("CommitOps(replayed) = (%v, %t), want ([0 2], true)", got2, ok)
 	}
 
 	// Multi-commit ambiguous sendsOf filters out Fail entries if present.
-	tr.sendsOf[11] = []int{0, 1, 2}
+	tr.sendsOf[11] = []int{0, 2}
 	tr.commitOp[11] = 0
 	got3, ok := tr.CommitOps(ops, stmts, 11)
-	if !ok || !slices.Equal(got3, []int{1, 2}) {
-		t.Fatalf("CommitOps(sendsOf) = (%v, %t), want ([1 2], true)", got3, ok)
+	if !ok || !slices.Equal(got3, []int{2}) {
+		t.Fatalf("CommitOps(sendsOf) = (%v, %t), want ([2], true)", got3, ok)
 	}
 
 	// When every send failed, CommitOps returns (nil, false).

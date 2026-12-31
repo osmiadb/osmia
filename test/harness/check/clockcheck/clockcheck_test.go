@@ -970,6 +970,30 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 		requireNoViolations(t, run(opt.Some(uint64(1<<20)), 0, nil))
 		requireNoViolations(t, run(opt.None[uint64](), 0, history.ExecuteTxRequest{Steps: []history.Step{{SQL: "DELETE FROM dead_letters(c)"}}}))
 		requireNoViolations(t, run(opt.None[uint64](), 0, history.ExecuteTxRequest{Steps: []history.Step{{SQL: "REDRIVE FROM dead_letters(c)"}}}))
+
+		// One candidate send that deletes or redrives dead letters exempts the
+		// deletion, whichever place it has among the candidates.
+		for _, sql := range []string{"DELETE FROM dead_letters(c)", "REDRIVE FROM dead_letters(c)"} {
+			lives, ops := makeLives(0)
+			third := ops[1]
+			third.ID = 2
+			third.Request = &history.Request{Life: ops[1].Request.Life, Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: sql}}}}
+			vs, err := clockcheck.Check(clockcheck.Input{
+				CommitsByShard: map[ids.ShardID][]history.Commit{
+					shard0: {
+						{LSN: 1, Data: mustEncodeEntry(t, baseTime, baseTime, mustDescPut(t, csDLQ), logentry.StreamAppend{Stream: streamID, Position: 1, Events: [][]byte{mustStreamEvent(t, evID, 1, deadAt)}}, logentry.TablePut{Key: dlqKey, Value: dlqVal})},
+						{LSN: 2, Data: mustEncodeEntry(t, baseTime.Add(48*time.Hour), baseTime.Add(48*time.Hour), logentry.TableDelete{Key: dlqKey})},
+					},
+				},
+				Ops:       append(ops, third),
+				CommitOps: candidates(map[checkcore.CommitRef][]int{{Shard: shard0, LSN: 1}: {0}, {Shard: shard0, LSN: 2}: {1, 2}}),
+				Lives:     lives,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireNoViolations(t, vs)
+		}
 	})
 
 	t.Run("DLQ mixed inflight delete exempts only bytes explained by size limit", func(t *testing.T) {

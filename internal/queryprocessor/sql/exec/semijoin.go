@@ -440,7 +440,7 @@ var pullSeed = maphash.MakeSeed()
 
 // bitmapPageCount returns the scan of chooseBitmap for the scan s by
 // access.ScanBitmapPage with the options opts.
-func (sp *semiPlanner) bitmapPageCount(s *plan.Scan, tbl codec.Table, _ *plan.Scan, _ *bind.Env, opts access.BitmapPageOptions) bitmapCount {
+func (sp *semiPlanner) bitmapPageCount(s *plan.Scan, tbl codec.Table, opts access.BitmapPageOptions) bitmapCount {
 	useKeys := s.Bitmap != nil && s.Bitmap.ExtraNullWhere == nil
 	return scanCount(func(tx source.ScanSource, acct *account.Statement, where access.BitmapPredicate, row func() bool) error {
 		o := opts

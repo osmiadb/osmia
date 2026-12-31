@@ -166,7 +166,11 @@ func (pe *pageExecutor) keyRangePageScan(kind pageKind, pp *plan.PagePlan, left 
 		}
 		bp := pp.Scan.Bitmap
 		if kind == tableRangePage || bp == nil {
-			res, scanErr := access.ScanPage(pe.tx.scanSource(), pe.acct, tbl, rng, readNeed(pp.Scan, env), pp.Scan, opts, fn)
+			src, serr := pe.scanner.chosenRangeSource(pp.Scan, env)
+			if serr != nil {
+				return pageEnd{}, serr
+			}
+			res, scanErr := access.ScanPage(pe.tx.scanSource(), pe.acct, tbl, rng, readNeed(pp.Scan, env), src, opts, fn)
 			return scanPageEnd(res), scanErr
 		}
 		buildSel := func(acct *account.Statement, w access.BitmapPredicate) (access.Selection, access.BitmapPredicate, bool, error) {
@@ -243,7 +247,7 @@ func (pe *pageExecutor) orderPageScan(kind orderScanKind, pp *plan.PagePlan, lef
 		need := readNeed(pp.Scan, env)
 		rawWhere := opts.Where
 		scan = func(_ bool, fn pageRowFunc) (pageEnd, error) {
-			chosen, chooseErr := pe.semis.chooseBitmap(pp.Scan, rawWhere, semis, env, pe.acct, pe.semis.bitmapPageCount(pp.Scan, tbl, pp.Scan, env, opts))
+			chosen, chooseErr := pe.semis.chooseBitmap(pp.Scan, rawWhere, semis, env, pe.acct, pe.semis.bitmapPageCount(pp.Scan, tbl, opts))
 			if chooseErr != nil {
 				return pageEnd{}, chooseErr
 			}

@@ -135,7 +135,7 @@ func TestExplainShowsEachReadOfAStatement(t *testing.T) {
 					// rows of its query, and the rows of one key, which it
 					// can probe lazily.
 					sql:  "EXPLAIN SELECT l.n FROM lines AS l WHERE l.order_id IN (SELECT o.id FROM orders AS o WHERE o.id = 2)",
-					want: rows(readAs("l", "lines", "order_id"), readAs("o", "orders", "id"), readAs("o", "orders", "id")),
+					want: rows(withScope(readAs("l", "lines"), "ADAPTIVE"), readAs("l", "lines", "order_id"), readAs("o", "orders", "id"), readAs("o", "orders", "id")),
 				},
 				{
 					sql:  "EXPLAIN SELECT o.id FROM orders AS o WHERE o.id = 2 AND EXISTS (SELECT 1 FROM orders AS p WHERE p.id > o.id)",
@@ -881,7 +881,7 @@ func TestExplainOfOrderBySwitchKeepsTheRowsOfEachRead(t *testing.T) {
 				{"SELECT id FROM sw WHERE id IN (SELECT id FROM sw_other WHERE x = 1) AND id IN (SELECT id FROM sw_other WHERE x = 2) ORDER BY SWITCH $s WHEN 'a' THEN id WHEN 'b' THEN y END", true,
 					// Each IN is a semi-join, which reads the rows of its
 					// query, or the row of one key of sw_other.
-					[]*osmiav1.Row{paged(branch(readOf("sw", "id"), "a"), true), paged(branch(readOf("sw", "id"), "b"), false), keyRead("sw_other", "INDEX", "x", "x"), readOf("sw_other", "id"), keyRead("sw_other", "INDEX", "x", "x"), readOf("sw_other", "id")}},
+					[]*osmiav1.Row{readOf("sw", "id"), paged(branch(withScope(readOf("sw"), "ADAPTIVE"), "a"), true), paged(branch(withScope(readOf("sw"), "ADAPTIVE"), "b"), false), keyRead("sw_other", "INDEX", "x", "x"), readOf("sw_other", "id"), keyRead("sw_other", "INDEX", "x", "x"), readOf("sw_other", "id")}},
 				{"SELECT id FROM sw_child ORDER BY SWITCH $s WHEN 'a' THEN p.x WHEN 'b' THEN p.tag END", true,
 					[]*osmiav1.Row{
 						paged(branch(keyRead("sw_child", "INDEX", "pid", "pid"), "a"), true), paged(branch(keyRead("sw_child", "INDEX", "pid", "pid"), "b"), true),

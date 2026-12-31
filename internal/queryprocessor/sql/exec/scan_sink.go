@@ -5,6 +5,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -17,8 +18,8 @@ import (
 type execScanSink interface {
 	// columnar reads the rows from the projection of the table when the
 	// transaction can, and reports whether it did.
-	columnar(sc *tableScanner, s *plan.Scan, rng access.Range, env *bind.Env) (done bool, err error)
-	scanRange(sc *tableScanner, tx source.ScanSource, scanAcct *account.Statement, tbl codec.Table, rng access.Range, s *plan.Scan, env *bind.Env) error
+	columnar(sc *tableScanner, s *plan.Scan, rng access.Range, src catalog.ReadSource, env *bind.Env) (done bool, err error)
+	scanRange(sc *tableScanner, tx source.ScanSource, scanAcct *account.Statement, tbl codec.Table, rng access.Range, src catalog.ReadSource, s *plan.Scan, env *bind.Env) error
 	scanCrossLink(sc *tableScanner, tx source.ScanSource, tbl codec.Table, s *plan.Scan, env *bind.Env, opts access.CrossLinkPageOptions) error
 	// scanOrdered reads the rows in the order of bitmap indexes.
 	scanOrdered(sc *tableScanner, tx source.ScanSource, tbl codec.Table, s *plan.Scan, env *bind.Env, opts access.BitmapPageOptions) error
@@ -52,16 +53,16 @@ func (sc *tableScanner) paged(more bool, err error) (access.PageAction, error) {
 	return access.PageContinue, nil
 }
 
-func (r readExecSink) columnar(sc *tableScanner, s *plan.Scan, rng access.Range, env *bind.Env) (bool, error) {
-	return sc.scanColumnar(s, rng, r.hook, env, r.fn)
+func (r readExecSink) columnar(sc *tableScanner, s *plan.Scan, rng access.Range, src catalog.ReadSource, env *bind.Env) (bool, error) {
+	return sc.scanColumnar(s, rng, src, r.hook, env, r.fn)
 }
 
-func (r readExecSink) scanRange(sc *tableScanner, tx source.ScanSource, scanAcct *account.Statement, tbl codec.Table, rng access.Range, s *plan.Scan, env *bind.Env) error {
+func (r readExecSink) scanRange(sc *tableScanner, tx source.ScanSource, scanAcct *account.Statement, tbl codec.Table, rng access.Range, src catalog.ReadSource, s *plan.Scan, env *bind.Env) error {
 	scan := access.Scan
 	if s.Reverse {
 		scan = access.ScanReverse
 	}
-	return scan(tx, scanAcct, tbl, rng, s.ColumnsIn(env), readNeed(s, env), s, func(row codec.Row, size int) (bool, error) {
+	return scan(tx, scanAcct, tbl, rng, s.ColumnsIn(env), readNeed(s, env), src, func(row codec.Row, size int) (bool, error) {
 		more, err := r.fn(row, size)
 		return sc.passed(more, err, size)
 	})
@@ -97,16 +98,16 @@ func (r readExecSink) scanBitmap(sc *tableScanner, tx source.ScanSource, scanAcc
 }
 
 // columnar reads nothing: a projection has no rows that a write can take.
-func (kvExecSink) columnar(*tableScanner, *plan.Scan, access.Range, *bind.Env) (bool, error) {
+func (kvExecSink) columnar(*tableScanner, *plan.Scan, access.Range, catalog.ReadSource, *bind.Env) (bool, error) {
 	return false, nil
 }
 
-func (k kvExecSink) scanRange(sc *tableScanner, tx source.ScanSource, scanAcct *account.Statement, tbl codec.Table, rng access.Range, s *plan.Scan, _ *bind.Env) error {
+func (k kvExecSink) scanRange(sc *tableScanner, tx source.ScanSource, scanAcct *account.Statement, tbl codec.Table, rng access.Range, src catalog.ReadSource, s *plan.Scan, _ *bind.Env) error {
 	scan := access.ScanKV
 	if s.Reverse {
 		scan = access.ScanReverseKV
 	}
-	return scan(tx, scanAcct, tbl, rng, k.need, s, func(row codec.KVRow, size int) (bool, error) {
+	return scan(tx, scanAcct, tbl, rng, k.need, src, func(row codec.KVRow, size int) (bool, error) {
 		more, err := k.fn(row, size)
 		return sc.passed(more, err, size)
 	})

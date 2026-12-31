@@ -137,13 +137,15 @@ func TestRangeDualityReadScopeAndLinksAndSemiJoins(t *testing.T) {
 				midRows = append(midRows, fmt.Sprintf("('acme', %d, %d, %d)", i, (i%3)+1, i%3))
 				origRows = append(origRows, fmt.Sprintf("('acme', %d, %d, %d, %d, %d)", i, i, i*10, (i%5)*10, i%2))
 			}
+			// Seed a tie on x = 10 so WHERE x = 10 ORDER BY x, w reads INDEX:w 0x01 reverse entries.
+			origRows = append(origRows, "('acme', 31, 1, 10, 20, 0)")
 			batchIn(t, p, tn,
 				step("INSERT INTO rd_mid (ws, id, sh_id, tag) VALUES "+strings.Join(midRows, ", ")),
 				step("INSERT INTO rd_orig (ws, id, mid_id, x, w, flag) VALUES "+strings.Join(origRows, ", ")),
 			)
 
 			logSeq := int64(0)
-			tryConflict := func(label string, txTenant tenant.Key, readSQL string, pageSize uint32, writeTenant tenant.Key, writeSQL string, wantConflict bool, entries []explainEntry) {
+			tryConflictMeta := func(label string, txTenant tenant.Key, readSQL string, pageSize uint32, writeTenant tenant.Key, writeSQL string, wantConflict bool, entries []explainEntry) map[string]string {
 				t.Helper()
 				logSeq++
 				err := p.Transaction(t.Context(), Begin{Tenant: txTenant, Cap: internalcap.MintLoopbackDataTx()}, func(tx *Interactive) (End, error) {
@@ -166,12 +168,18 @@ func TestRangeDualityReadScopeAndLinksAndSemiJoins(t *testing.T) {
 				if gotConflict != wantConflict {
 					t.Fatalf("%s: conflict=%t, want %t (SQL=%q, write=%q)", label, gotConflict, wantConflict, readSQL, writeSQL)
 				}
-				if gotConflict && len(entries) > 0 {
-					meta := rdErrorMetadata(t, de)
-					if !rdMetaMatchesEntry(meta, entries) {
-						t.Fatalf("%s: TX_CONFLICT meta %v matches no EXPLAIN entry in %+v", label, meta, entries)
-					}
+				if !gotConflict {
+					return nil
 				}
+				meta := rdErrorMetadata(t, de)
+				if len(entries) > 0 && !rdMetaMatchesEntry(meta, entries) {
+					t.Fatalf("%s: TX_CONFLICT meta %v matches no EXPLAIN entry in %+v", label, meta, entries)
+				}
+				return meta
+			}
+			tryConflict := func(label string, txTenant tenant.Key, readSQL string, pageSize uint32, writeTenant tenant.Key, writeSQL string, wantConflict bool, entries []explainEntry) {
+				t.Helper()
+				_ = tryConflictMeta(label, txTenant, readSQL, pageSize, writeTenant, writeSQL, wantConflict, entries)
 			}
 
 			// 1. CANDIDATES runtime rule: new row outside candidates does not conflict; updating candidate w conflicts.
@@ -201,8 +209,11 @@ func TestRangeDualityReadScopeAndLinksAndSemiJoins(t *testing.T) {
 			}
 			// Inserting a new row with x = 9999, w = 9999 must commit (disjoint from x=10 and CANDIDATES read does not cover whole w).
 			tryConflict("candidates_insert_disjoint", tn, pureCandSQL, 0, tn, "INSERT INTO rd_orig (ws, id, mid_id, x, w, flag) VALUES ('acme', 9001, 1, 9999, 9999, 0)", false, pureCandEntries)
-			// Updating w on candidate row id=1 (x=10) must conflict.
-			tryConflict("candidates_update_candidate_w", tn, pureCandSQL, 0, tn, "UPDATE rd_orig SET w = 777 WHERE id = 1", true, pureCandEntries)
+			// Updating w on candidate row id=1 (tied on x=10 with id=31) must conflict via INDEX w ().
+			wMeta := tryConflictMeta("candidates_update_candidate_w", tn, pureCandSQL, 0, tn, "UPDATE rd_orig SET w = 777 WHERE id = 1", true, pureCandEntries)
+			if wMeta["keyType"] != "INDEX" || wMeta["keyName"] != "w" || wMeta["rangeColumns"] != "" {
+				t.Fatalf("candidates_update_candidate_w meta = %v, want INDEX w ()", wMeta)
+			}
 			batchIn(t, p, tn, step("DELETE FROM rd_orig WHERE id = 9001"), step("UPDATE rd_orig SET w = 10 WHERE id = 1"))
 
 			// 2. FULL runtime rule: unconditional ORDER BY x covers the entire index x so any inserted x conflicts.
@@ -252,9 +263,9 @@ func TestRangeDualityReadScopeAndLinksAndSemiJoins(t *testing.T) {
 			}
 			// Gap x = 20 is strictly between 10 and 30 and must NOT conflict.
 			tryConflict("page_in_gap", tn, pageSQL, 1, tn, "INSERT INTO rd_orig (ws, id, mid_id, x, w, flag) VALUES ('acme', 9006, 1, 20, 0, 0)", false, pageEntries)
-			// Lookahead row x = 30 must conflict.
-			tryConflict("page_in_lookahead", tn, pageSQL, 1, tn, "UPDATE rd_orig SET x = 35 WHERE id = 3", true, pageEntries)
-			batchIn(t, p, tn, step("DELETE FROM rd_orig WHERE id = 9006"), step("UPDATE rd_orig SET x = 30 WHERE id = 3"))
+			// Lookahead row (x=10, id=31) must conflict.
+			tryConflict("page_in_lookahead", tn, pageSQL, 1, tn, "UPDATE rd_orig SET x = 35 WHERE id = 31", true, pageEntries)
+			batchIn(t, p, tn, step("DELETE FROM rd_orig WHERE id = 9006"), step("UPDATE rd_orig SET x = 10 WHERE id = 31"))
 
 			// Confirm rd_log received commits without leaving dangling state.
 			var sk rdSink

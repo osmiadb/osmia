@@ -306,8 +306,14 @@ func ActiveNarrowWidth(def *catalog.Table, key catalog.Key, pred BitmapPredicate
 	return c.resolve(def, false)
 }
 
+func resolveStates(def *catalog.Table, base colConstraintCollector, states []colNarrowState) scanplan.NarrowCols {
+	c := colConstraintCollector{posToIdx: base.posToIdx, states: states, ors: base.ors}
+	return c.resolve(def, false)
+}
+
 // reachableOrderWidths computes all distinct leading prefix widths of key that
-// can be produced depending on which top-level SemiJoinPreds are pulled back.
+// can be produced depending on which top-level SemiJoinPreds are pulled back,
+// using the same colConstraintCollector.resolve rule as ActiveNarrowWidth.
 // It runs in a single pass over the key columns rather than enumerating 2^N
 // subsets. The returned slice is sorted ascending and always contains at least
 // one entry (the required base width).
@@ -360,85 +366,163 @@ func reachableOrderWidths(def *catalog.Table, key catalog.Key, pred BitmapPredic
 
 	base := newColConstraintCollector(positions)
 	base.add(def, pred, false)
-	// When an OR in base narrows column 0 (and possibly later columns) via
-	// equality in every arm, semi-joins on later columns can extend the width.
-	for _, or := range base.ors {
-		allEq := len(or.Children) > 0
-		orStates := make([]colNarrowState, len(positions))
-		for i, arm := range or.Children {
-			sub := newColConstraintCollector(positions)
-			sub.add(def, arm, false)
-			if sub.prefixWidth() == 0 {
-				allEq = false
-				break
-			}
-			for j := range len(positions) {
-				if i == 0 {
-					orStates[j] = sub.states[j]
-				} else if orStates[j] == narrowEq && sub.states[j] == narrowEq {
-					orStates[j] = narrowEq
-				} else if orStates[j] != narrowNone && sub.states[j] != narrowNone {
-					orStates[j] = narrowIneq
-				} else {
-					orStates[j] = narrowNone
-				}
-			}
-		}
-		if allEq {
-			for j, st := range orStates {
-				base.states[j] = base.states[j].merge(st)
-			}
-		}
-	}
 
-	semiStates := make([]colNarrowState, len(positions))
-	semiEq := make([]bool, len(positions))
-	semiIneq := make([]bool, len(positions))
-	anySemiOnKey := false
+	var semiCols [][]colNarrowState
 	for _, sj := range semis {
 		sc := newColConstraintCollector(positions)
 		sc.add(def, sj.Leaf, true)
-		for i, st := range sc.states {
-			switch st {
-			case narrowNone:
-			case narrowEq:
-				semiEq[i] = true
-				semiStates[i] = semiStates[i].merge(narrowEq)
-				anySemiOnKey = true
-			case narrowIneq:
-				semiIneq[i] = true
-				semiStates[i] = semiStates[i].merge(narrowIneq)
-				anySemiOnKey = true
+		anyOnKey := false
+		for _, st := range sc.states {
+			if st != narrowNone {
+				anyOnKey = true
+				break
 			}
 		}
+		if anyOnKey {
+			semiCols = append(semiCols, sc.states)
+		}
 	}
-	if !anySemiOnKey {
+	if len(semiCols) == 0 {
 		return []scanplan.NarrowCols{baseW}
 	}
 
 	seen := make([]bool, len(positions)+1)
+	record := func(st []colNarrowState) {
+		seen[resolveStates(def, base, st).Cols()] = true
+	}
+	cur := slices.Clone(base.states)
+	record(cur)
+	for k := range len(positions) {
+		next := slices.Clone(cur)
+		for _, sc := range semiCols {
+			if sc[k] <= cur[k] {
+				continue
+			}
+			tmp := slices.Clone(cur)
+			for j, st := range sc {
+				tmp[j] = tmp[j].merge(st)
+			}
+			record(tmp)
+			if sc[k] == narrowEq {
+				for j, st := range sc {
+					next[j] = next[j].merge(st)
+				}
+			}
+		}
+		record(next)
+		cur = next
+	}
+	var out []scanplan.NarrowCols
+	minW := baseW.Cols()
+	for w, ok := range seen {
+		if ok && w >= minW {
+			out = append(out, scanplan.NarrowedCols(w))
+		}
+	}
+	return out
+}
+
+func rangeColFlags(r Range, pulled map[bind.SemiJoinID]bool, includeAllSemis bool) (eq, ineq []bool, tupEnd []int, hasSemi bool) {
+	n := len(r.Columns)
+	eq = make([]bool, n)
+	ineq = make([]bool, n)
+	tupEnd = make([]int, n)
+	for i, c := range r.Columns {
+		if c.Tuple != nil {
+			if id, ok := c.Tuple.Semi.Get(); ok {
+				hasSemi = true
+				if includeAllSemis || pulled[id] {
+					tupEnd[i] = min(i+len(c.Tuple.Order), n)
+				}
+			} else {
+				tupEnd[i] = min(i+len(c.Tuple.Order), n)
+			}
+		}
+		if len(c.Equal) > 0 || len(c.Arrays) > 0 || len(c.Same) > 0 {
+			eq[i] = true
+		}
+		for _, qc := range c.Queries {
+			if id, ok := qc.Semi.Get(); ok {
+				hasSemi = true
+				if includeAllSemis || pulled[id] {
+					eq[i] = true
+				}
+			} else {
+				eq[i] = true
+			}
+		}
+		if len(c.Lower) > 0 || len(c.Upper) > 0 || len(c.Arith) > 0 {
+			ineq[i] = true
+		}
+	}
+	return eq, ineq, tupEnd, hasSemi
+}
+
+// ActiveRangeWidth returns the leading prefix width of non-bitmap Range r
+// when only the semi-joins for which pulledBack returns true are active.
+func ActiveRangeWidth(r Range, pulledBack map[bind.SemiJoinID]bool) scanplan.NarrowCols {
+	eq, ineq, tupEnd, _ := rangeColFlags(r, pulledBack, false)
+	curTupleEnd := 0
+	w := 0
+	for i := range len(r.Columns) {
+		if tupEnd[i] > curTupleEnd {
+			curTupleEnd = tupEnd[i]
+		}
+		if !eq[i] && !ineq[i] && i >= curTupleEnd {
+			break
+		}
+		w = i + 1
+		if !eq[i] && i+1 >= curTupleEnd {
+			break
+		}
+	}
+	return scanplan.NarrowedCols(w)
+}
+
+// reachableRangeWidths computes all distinct leading prefix widths of
+// non-bitmap Range r reachable across semi-join pullback choices in a single
+// pass over r.Columns (no 2^N enumeration).
+func reachableRangeWidths(r Range) []scanplan.NarrowCols {
+	n := len(r.Columns)
+	if n == 0 {
+		return []scanplan.NarrowCols{scanplan.Unnarrowed()}
+	}
+	baseW := ActiveRangeWidth(r, nil)
+	baseEq, baseIneq, baseTuple, hasSemi := rangeColFlags(r, nil, false)
+	if !hasSemi {
+		return []scanplan.NarrowCols{scanplan.NarrowedCols(n)}
+	}
+	allEq, _, allTuple, _ := rangeColFlags(r, nil, true)
+
+	seen := make([]bool, n+1)
 	seen[baseW.Cols()] = true
-	for i := range len(positions) {
-		bst := base.states[i]
-		hasSemiEq := semiEq[i]
-		hasSemiIneq := semiIneq[i]
-		if bst == narrowNone && !hasSemiEq && !hasSemiIneq {
+	baseTupleEnd := 0
+	maxTupleEnd := 0
+	canStopBefore := true
+	for i := range n {
+		if baseTuple[i] > baseTupleEnd {
+			baseTupleEnd = baseTuple[i]
+		}
+		if allTuple[i] > maxTupleEnd {
+			maxTupleEnd = allTuple[i]
+		}
+		if baseTupleEnd > maxTupleEnd {
+			maxTupleEnd = baseTupleEnd
+		}
+		if canStopBefore && !baseEq[i] && !baseIneq[i] && i >= baseTupleEnd {
 			seen[i] = true
+		}
+		hasAny := allEq[i] || baseIneq[i] || i < maxTupleEnd
+		if !hasAny {
 			break
 		}
-		if bst == narrowNone && (hasSemiEq || hasSemiIneq) {
-			seen[i] = true
-		}
-		if (bst == narrowIneq && !hasSemiEq) || (bst == narrowNone && !hasSemiEq && hasSemiIneq) {
+		if i == n-1 || (!baseEq[i] && i+1 >= baseTupleEnd && (baseIneq[i] || i+1 == maxTupleEnd)) {
 			seen[i+1] = true
+		}
+		if !allEq[i] && i+1 >= maxTupleEnd {
 			break
 		}
-		if (bst == narrowIneq && hasSemiEq) || (bst == narrowNone && hasSemiEq && hasSemiIneq) {
-			seen[i+1] = true
-		}
-		if i == len(positions)-1 {
-			seen[len(positions)] = true
-		}
+		canStopBefore = canStopBefore && (allEq[i] || i+1 < baseTupleEnd)
 	}
 	var out []scanplan.NarrowCols
 	minW := baseW.Cols()
@@ -750,8 +834,8 @@ func hasRequiredLocalBitmap(pred BitmapPredicate) bool {
 		SemiJoin:     func(*SemiJoinPred) bool { return false },
 		Link:         func(*LinkPred) bool { return false },
 		Or:           func(*OrPred) bool { return true },
-		Not:          func(*NotPred) bool { return true },
-		NotDistinct:  func(*NotDistinctPred) bool { return true },
+		Not:          func(p *NotPred) bool { return !isLinkPred(p.Child) },
+		NotDistinct:  func(p *NotDistinctPred) bool { return hasRequiredLocalBitmap(p.Eq) || hasRequiredLocalBitmap(p.Null) },
 		PK:           func(*PKPred) bool { return true },
 		Unique:       func(*UniquePred) bool { return true },
 		Eq:           func(*EqPred) bool { return true },

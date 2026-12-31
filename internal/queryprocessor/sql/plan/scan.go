@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"fmt"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -75,9 +76,12 @@ type Scan struct {
 	// At is the offset of the table in the text of the statement. It is 0
 	// for the table of an UPDATE and of a DELETE, which is before every
 	// other table of its statement.
-	At     int
-	Range  Range
-	Bitmap *BitmapPlan
+	At    int
+	Range Range
+	// RangeWidths holds the immutable ScanRead for each reachable narrowing
+	// width of Range (when Bitmap is nil), sorted ascending by Width.
+	RangeWidths []OrderWidth
+	Bitmap      *BitmapPlan
 	// Reverse is true when the scan reads Range in the reverse order of
 	// its key, which is the order of ORDER BY above it: the rows then need
 	// no sort.
@@ -309,25 +313,43 @@ type BitmapPlan struct {
 	HopReads []HopReadGroup
 }
 
-// OrderWidthSource returns the immutable ScanRead in OrderWidths for w, or
-// the entry with the closest width <= w if an exact match is absent.
-func (b *BitmapPlan) OrderWidthSource(w scanplan.NarrowCols) *ScanRead {
-	var best *ScanRead
-	for _, ow := range b.OrderWidths {
+func lookupWidthSource(widths []OrderWidth, w scanplan.NarrowCols) (*ScanRead, error) {
+	for _, ow := range widths {
 		if ow.Width == w {
-			return ow.Source
-		}
-		if ow.Width < w {
-			best = ow.Source
+			return ow.Source, nil
 		}
 	}
-	if best != nil {
-		return best
+	return nil, dberr.Internal(fmt.Errorf("missing width %d in planned widths", w.Cols()))
+}
+
+// OrderWidthSource returns the immutable ScanRead in OrderWidths for w, or an
+// internal error when w is absent from OrderWidths.
+func (b *BitmapPlan) OrderWidthSource(w scanplan.NarrowCols) (*ScanRead, error) {
+	return lookupWidthSource(b.OrderWidths, w)
+}
+
+// RangeWidthSource returns the immutable ScanRead in RangeWidths for w, or an
+// internal error when w is absent from RangeWidths.
+func (s *Scan) RangeWidthSource(w scanplan.NarrowCols) (*ScanRead, error) {
+	return lookupWidthSource(s.RangeWidths, w)
+}
+
+func (s *Scan) finalizeRangeReads() {
+	if s.Bitmap != nil {
+		return
 	}
-	if len(b.OrderWidths) > 0 {
-		return b.OrderWidths[0].Source
+	widths := reachableRangeWidths(s.Range)
+	s.RangeWidths = make([]OrderWidth, len(widths))
+	for i, w := range widths {
+		scope := ScopeFull
+		if !w.IsNarrowed() && len(widths) > 1 {
+			scope = ScopeAdaptive
+		}
+		s.RangeWidths[i] = OrderWidth{
+			Width:  w,
+			Source: &ScanRead{Table: s.Table, Key: s.Range.Key, RangeCols: w, Scope: scope},
+		}
 	}
-	return b.OrderSource
 }
 
 // Range is the primary key or UNIQUE key that a non-bitmap scan reads with,
@@ -476,6 +498,15 @@ func (s *Scan) keyOrder() (cols []keyColumn, one []bool) {
 // key rank, key name, and then length of range_columns ascending.
 func (s *Scan) reads() []Read {
 	if s.Bitmap == nil {
+		if len(s.RangeWidths) > 0 {
+			raw := make([]Read, 0, len(s.RangeWidths))
+			for _, rw := range s.RangeWidths {
+				if rw.Source != nil {
+					raw = append(raw, rw.Source.toRead())
+				}
+			}
+			return dedupAndSortReads(raw)
+		}
 		return []Read{{ReadName: s.ReadName()}}
 	}
 	b := s.Bitmap
@@ -611,6 +642,7 @@ func buildScan(t bind.Table, tableAt int, where *bind.Expr, order []bind.SortKey
 	}
 	scan.at, scan.TermBounds, scan.Semis = at, termBounds(&scan.Table, at, where), semisOf(conds, at)
 	scan.folded = collectFolded(&scan.Table, at, where)
+	scan.finalizeRangeReads()
 	return scan
 }
 

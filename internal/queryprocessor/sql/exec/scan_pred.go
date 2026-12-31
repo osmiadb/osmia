@@ -959,14 +959,7 @@ func usedWhere(where plan.BitmapPredicate, env *bind.Env) plan.BitmapPredicate {
 	return &plan.AndPred{Children: children}
 }
 
-// chosenOrderSource returns the immutable *plan.ScanRead in bp.OrderWidths
-// matching the active narrowing width of key under bp.Where and the current
-// semi-join pullback choices in env.
-func (sc *tableScanner) chosenOrderSource(s *plan.Scan, key catalog.Key, env *bind.Env) (*plan.ScanRead, error) {
-	bp := s.Bitmap
-	if len(bp.OrderWidths) == 0 {
-		return bp.OrderSource, nil
-	}
+func (sc *tableScanner) pulledSemis(s *plan.Scan, env *bind.Env) (map[bind.SemiJoinID]bool, error) {
 	pulled := make(map[bind.SemiJoinID]bool, len(s.Semis))
 	for _, sj := range s.Semis {
 		mode, err := sc.semis.SemiMode(sj.ID, env)
@@ -977,8 +970,38 @@ func (sc *tableScanner) chosenOrderSource(s *plan.Scan, key catalog.Key, env *bi
 			pulled[sj.ID] = true
 		}
 	}
+	return pulled, nil
+}
+
+// chosenOrderSource returns the immutable *plan.ScanRead in bp.OrderWidths
+// matching the active narrowing width of key under bp.Where and the current
+// semi-join pullback choices in env.
+func (sc *tableScanner) chosenOrderSource(s *plan.Scan, key catalog.Key, env *bind.Env) (*plan.ScanRead, error) {
+	bp := s.Bitmap
+	if len(bp.OrderWidths) == 0 {
+		return bp.OrderSource, nil
+	}
+	pulled, err := sc.pulledSemis(s, env)
+	if err != nil {
+		return nil, err
+	}
 	w := plan.ActiveNarrowWidth(s.Table.Def, key, bp.Where, pulled)
-	return bp.OrderWidthSource(w), nil
+	return bp.OrderWidthSource(w)
+}
+
+// chosenRangeSource returns the immutable catalog.ReadSource in s.RangeWidths
+// matching the active narrowing width of s.Range and the current semi-join
+// pullback choices in env.
+func (sc *tableScanner) chosenRangeSource(s *plan.Scan, env *bind.Env) (catalog.ReadSource, error) {
+	if len(s.RangeWidths) == 0 {
+		return s, nil
+	}
+	pulled, err := sc.pulledSemis(s, env)
+	if err != nil {
+		return nil, err
+	}
+	w := plan.ActiveRangeWidth(s.Range, pulled)
+	return s.RangeWidthSource(w)
 }
 
 // bitmapBaseRowSource returns the non-nil row read source for bp when one
@@ -1012,9 +1035,6 @@ func linkHop0Source(hops []scanplan.LinkHop[codec.Table, catalog.ReadSource]) ca
 		return nil
 	}
 	h0 := hops[0]
-	if h0.FallbackSource != nil {
-		return h0.FallbackSource
-	}
 	if h0.PKSource != nil {
 		return h0.PKSource
 	}
@@ -1022,6 +1042,9 @@ func linkHop0Source(hops []scanplan.LinkHop[codec.Table, catalog.ReadSource]) ca
 		if src, ok := c.ReadSource(); ok && src != nil {
 			return src
 		}
+	}
+	if h0.FallbackSource != nil {
+		return h0.FallbackSource
 	}
 	return nil
 }
@@ -1041,9 +1064,6 @@ func fallbackPKSource(bp *plan.BitmapPlan, defaultSrc catalog.ReadSource) catalo
 // activeRowSource selects a row read source from a read that the execution
 // actually uses after usedWhere and chooseBitmap.
 func activeRowSource(bp *plan.BitmapPlan, chosen access.BitmapPredicate, lazyLinks []access.AdaptiveLinkPred, orderSrc catalog.ReadSource) catalog.ReadSource {
-	if orderSrc != nil {
-		return orderSrc
-	}
 	if chosen != nil {
 		if src := firstNonAllRowsSource(chosen); src != nil {
 			return src
@@ -1056,6 +1076,9 @@ func activeRowSource(bp *plan.BitmapPlan, chosen access.BitmapPredicate, lazyLin
 		if src := linkHop0Source(lazyLinks[0].Link.Hops); src != nil {
 			return src
 		}
+	}
+	if orderSrc != nil {
+		return orderSrc
 	}
 	return fallbackPKSource(bp, bitmapBaseRowSource(bp))
 }

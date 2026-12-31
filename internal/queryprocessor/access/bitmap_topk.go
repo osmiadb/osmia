@@ -446,6 +446,7 @@ func (s *orderScan) inPhases(encVal []byte) bool {
 	key := s.phaseKey
 	lo, hi := 0, len(s.phaseSpans)
 	for lo < hi {
+		s.phaseCmps++
 		mid := int(uint(lo+hi) >> 1)
 		sp := s.phaseSpans[mid]
 		if sp.End != nil && bytes.Compare(key, sp.End) >= 0 {

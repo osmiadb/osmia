@@ -1,12 +1,16 @@
 package plan
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -467,5 +471,129 @@ func TestReadScopeSwitchReversedBranchesAndReadSame(t *testing.T) {
 	}
 	if len(tPKWidths) != 2 || !slices.Equal(tPKWidths[0], []string{"a"}) || !slices.Equal(tPKWidths[1], []string{"a", "b"}) {
 		t.Fatalf("comp_tgt PK widths = %v, want [[a] [a b]] (reads=%s)", tPKWidths, formatReadsWithScope(Reads(pMid)))
+	}
+}
+
+func TestReadScopeR1Fixes(t *testing.T) {
+	cat := makeScopeCatalog(t)
+	i64 := types.Of(types.Int64)
+
+	comp3 := catalog.NewTable(920)
+	for _, name := range []string{"a", "b", "c"} {
+		if _, err := comp3.AddColumn(name, i64); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := comp3.SetPrimaryKey("_pkey", []catalog.ColumnID{1, 2, 3}); err != nil {
+		t.Fatal(err)
+	}
+	for _, cid := range []catalog.ColumnID{1, 2, 3} {
+		if _, err := comp3.AddIndex(cid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cat.addTable("comp3", comp3)
+
+	p0 := catalog.NewTable(921)
+	if _, err := p0.AddColumn("id", i64); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p0.AddColumn("v", i64); err != nil {
+		t.Fatal(err)
+	}
+	if err := p0.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	cat.addTable("p0", p0)
+
+	p0c3 := catalog.NewTable(922)
+	for _, name := range []string{"a", "b", "c", "v"} {
+		if _, err := p0c3.AddColumn(name, i64); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := p0c3.SetPrimaryKey("_pkey", []catalog.ColumnID{1, 2, 3}); err != nil {
+		t.Fatal(err)
+	}
+	cat.addTable("p0c3", p0c3)
+
+	// F7: NOT (link) and link IS NOT DISTINCT FROM emit INDEX e_id () ADAPTIVE and FallbackSource.
+	for _, sql := range []string{
+		"SELECT id FROM o WHERE NOT (e.kind = 5)",
+		"SELECT id FROM o WHERE e.kind IS NOT DISTINCT FROM 1",
+		"SELECT id FROM o WHERE e.kind IS NOT DISTINCT FROM NULL",
+	} {
+		t.Run("f7_"+sql, func(t *testing.T) {
+			p := planWithCat(t, cat, sql, bind.Request{})
+			got := formatReadsWithScope(Reads(p))
+			if !strings.Contains(got, "TABLE public.o INDEX e_id () ADAPTIVE") {
+				t.Fatalf("%s missing ADAPTIVE e_id read: %s", sql, got)
+			}
+			sc := Scans(p)[0]
+			if len(sc.Bitmap.LinkFallbacks) == 0 {
+				t.Fatalf("%s missing LinkFallbacks", sql)
+			}
+		})
+	}
+
+	// F8: reachableOrderWidths matches ActiveNarrowWidth for OR + semi-joins, and missing width errors.
+	for _, tc := range []struct {
+		name string
+		sql  string
+		want []int
+	}{
+		{"semi_a_or_b", "SELECT a, b, c FROM comp3 WHERE a IN (SELECT k FROM j) AND (b = 1 OR b = 5) ORDER BY a, b, c", []int{0, 2}},
+		{"semi_a_or_b_semi_c", "SELECT a, b, c FROM comp3 WHERE a IN (SELECT k FROM j) AND (b = 1 OR b = 5) AND c IN (SELECT k FROM j) ORDER BY a, b, c", []int{0, 2, 3}},
+		{"a_eq_semi_b_or_c", "SELECT a, b, c FROM comp3 WHERE a = 1 AND b IN (SELECT k FROM j) AND (c = 2 OR c = 3) ORDER BY a, b, c", []int{1, 3}},
+		{"or_a_semi_b", "SELECT a, b, c FROM comp3 WHERE b IN (SELECT k FROM j) AND (a = 1 OR a = 2) ORDER BY a, b, c", []int{1, 2}},
+	} {
+		t.Run("f8_"+tc.name, func(t *testing.T) {
+			p := planWithCat(t, cat, tc.sql, bind.Request{})
+			sc := Scans(p)[0]
+			var got []int
+			for _, ow := range sc.Bitmap.OrderWidths {
+				got = append(got, ow.Width.Cols())
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("%s OrderWidths = %v, want %v", tc.sql, got, tc.want)
+			}
+			if _, err := sc.Bitmap.OrderWidthSource(scanplan.NarrowedCols(99)); err == nil {
+				t.Fatalf("%s OrderWidthSource(99) returned nil error, want Internal", tc.sql)
+			} else if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() != reasons.Internal {
+				t.Fatalf("%s OrderWidthSource(99) err = %v, want Internal", tc.sql, err)
+			}
+		})
+	}
+
+	// F9: non-bitmap Range semi-joins emit reachable prefix widths in EXPLAIN and error on missing width.
+	for _, tc := range []struct {
+		name string
+		sql  string
+		want []int
+		text string
+	}{
+		{"pk_id_semi", "SELECT id FROM p0 WHERE id IN (SELECT k FROM j)", []int{0, 1}, "TABLE public.p0 PRIMARY_KEY () ADAPTIVE; TABLE public.p0 PRIMARY_KEY (id) RANGE"},
+		{"pk_abc_a_eq_semi_b_c_eq", "SELECT a, b, c FROM p0c3 WHERE a = 1 AND b IN (SELECT k FROM j) AND c = 2", []int{1, 3}, "TABLE public.p0c3 PRIMARY_KEY (a) RANGE; TABLE public.p0c3 PRIMARY_KEY (a, b, c) RANGE"},
+		{"pk_abc_tuple_semi", "SELECT a, b, c FROM p0c3 WHERE (a, b) IN (SELECT id, k FROM j)", []int{0, 2}, "TABLE public.p0c3 PRIMARY_KEY () ADAPTIVE; TABLE public.p0c3 PRIMARY_KEY (a, b) RANGE"},
+	} {
+		t.Run("f9_"+tc.name, func(t *testing.T) {
+			p := planWithCat(t, cat, tc.sql, bind.Request{})
+			sc := Scans(p)[0]
+			var got []int
+			for _, rw := range sc.RangeWidths {
+				got = append(got, rw.Width.Cols())
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("%s RangeWidths = %v, want %v", tc.sql, got, tc.want)
+			}
+			if text := formatReadsWithScope(Reads(p)); !strings.Contains(text, tc.text) {
+				t.Fatalf("%s Reads = %s, want substring %s", tc.sql, text, tc.text)
+			}
+			if _, err := sc.RangeWidthSource(scanplan.NarrowedCols(99)); err == nil {
+				t.Fatalf("%s RangeWidthSource(99) returned nil error, want Internal", tc.sql)
+			} else if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() != reasons.Internal {
+				t.Fatalf("%s RangeWidthSource(99) err = %v, want Internal", tc.sql, err)
+			}
+		})
 	}
 }

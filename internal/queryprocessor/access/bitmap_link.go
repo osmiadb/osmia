@@ -1448,9 +1448,10 @@ func (p *lazyLinkProbe) probeFirstHopVals(tx source.ScanSource, acct *account.St
 //     (or crossLinkNoLocalPullLimit when localBM == nil) and will be evaluated
 //     lazily with memoized PeekRowID as candidates stream.
 type adaptiveLinkState struct {
-	empty   bool
-	localBM *trackedbm.Bitmap
-	probes  []*lazyLinkProbe
+	empty        bool
+	localBM      *trackedbm.Bitmap
+	driverSource catalog.ReadSource
+	probes       []*lazyLinkProbe
 }
 
 func (s *adaptiveLinkState) release() {
@@ -1620,6 +1621,22 @@ func evalHopChainTarget(
 	return res, nil
 }
 
+func linkDriverSource(hops []scanplan.LinkHop[codec.Table, catalog.ReadSource]) catalog.ReadSource {
+	if len(hops) == 0 {
+		return nil
+	}
+	h0 := hops[0]
+	if h0.PKSource != nil {
+		return h0.PKSource
+	}
+	for _, c := range h0.Cols {
+		if src, ok := c.ReadSource(); ok && src != nil {
+			return src
+		}
+	}
+	return h0.FallbackSource
+}
+
 // prepareAdaptiveLinks evaluates whereExpr (when non-nil) and lazyLinks on
 // table t (which has HasPublicBitmapIndexes(t.Def) == true), comparing exact
 // RoaringBitmap cardinalities |B_local| vs |B_target| to decide per predicate
@@ -1695,6 +1712,7 @@ func prepareAdaptiveLinks(tx source.ScanSource, acct, scope *account.Statement, 
 			}
 			if st.localBM == nil {
 				st.localBM = pulled
+				st.driverSource = linkDriverSource(el.predOf().Link.Hops)
 			} else {
 				err := st.localBM.And(pulled)
 				pulled.Release()

@@ -182,7 +182,9 @@ func scanBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, ne
 		}
 	}
 	rowSource := opts.RowSource
-	if st.localBM == nil && len(st.probes) > 0 && st.probes[0].hops[0].FallbackSource != nil {
+	if st.driverSource != nil {
+		rowSource = st.driverSource
+	} else if st.localBM == nil && len(st.probes) > 0 && st.probes[0].hops[0].FallbackSource != nil {
 		rowSource = st.probes[0].hops[0].FallbackSource
 	}
 	rowNeed := probeNeed(len(t.Def.Columns), need, st.probes)
@@ -252,7 +254,7 @@ func scanBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, ne
 	}
 
 	if isAny && cover == nil && opts.Columnar != nil {
-		return colscan.ScanBitmapColumnar(tx, acct, t, kt, rowNeed, opts.RowSource, opts.Columnar, opts.Unordered, st.localBM, probesMatchRowID, func(rowID ids.RowID) (bool, error) {
+		return colscan.ScanBitmapColumnar(tx, acct, t, kt, rowNeed, rowSource, opts.Columnar, opts.Unordered, st.localBM, probesMatchRowID, func(rowID ids.RowID) (bool, error) {
 			return fetchAndEmit(rowID)
 		}, anyOut.sendRow)
 	}

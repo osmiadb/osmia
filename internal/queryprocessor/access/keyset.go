@@ -2,6 +2,7 @@ package access
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
 	"math/bits"
 	"slices"
@@ -232,6 +233,10 @@ func unionBalanced(space keyspace.Span, sets []sizedKeySet, scratch *account.Sta
 	}
 	for len(cur) > 1 {
 		roundScope := scratch.Scope()
+		if err := holdBytes(roundScope, curBytes); err != nil {
+			roundScope.Release()
+			return sizedKeySet{}, err
+		}
 		next := make([]sizedKeySet, 0, (len(cur)+1)/2)
 		var nextBytes uint64
 		for i := 0; i < len(cur); i += 2 {
@@ -241,7 +246,7 @@ func unionBalanced(space keyspace.Span, sets []sizedKeySet, scratch *account.Sta
 				continue
 			}
 			mergedBytes := addCharge(cur[i].bytes, cur[i+1].bytes)
-			if err := holdBytes(roundScope, addCharge(curBytes, mergedBytes)); err != nil {
+			if err := holdBytes(roundScope, mergedBytes); err != nil {
 				roundScope.Release()
 				return sizedKeySet{}, err
 			}
@@ -407,15 +412,95 @@ func takeKeys(t codec.Table, acct, scratch *account.Statement, key catalog.Key, 
 	return takeIndexKeys(t, acct, scratch, key, space, where)
 }
 
+func normalizeWithin(ivs []Interval) []Interval {
+	if len(ivs) == 0 {
+		return nil
+	}
+	out := make([]Interval, 0, len(ivs))
+	for _, iv := range ivs {
+		if types.Compare(iv.Lo, iv.Hi) <= 0 {
+			out = append(out, iv)
+		}
+	}
+	if len(out) <= 1 {
+		return out
+	}
+	slices.SortFunc(out, func(a, b Interval) int {
+		return cmp.Or(types.Compare(a.Lo, b.Lo), types.Compare(a.Hi, b.Hi))
+	})
+	merged := out[:1]
+	for _, iv := range out[1:] {
+		last := &merged[len(merged)-1]
+		if types.Compare(iv.Lo, last.Hi) <= 0 {
+			if types.Compare(iv.Hi, last.Hi) > 0 {
+				last.Hi = iv.Hi
+			}
+			continue
+		}
+		merged = append(merged, iv)
+	}
+	return merged
+}
+
+func intersectWithin(a, b []Interval) []Interval {
+	a = normalizeWithin(a)
+	b = normalizeWithin(b)
+	var out []Interval
+	for i, j := 0, 0; i < len(a) && j < len(b); {
+		lo := a[i].Lo
+		if types.Compare(b[j].Lo, lo) > 0 {
+			lo = b[j].Lo
+		}
+		hi := a[i].Hi
+		if types.Compare(b[j].Hi, hi) < 0 {
+			hi = b[j].Hi
+		}
+		if types.Compare(lo, hi) <= 0 {
+			out = append(out, Interval{Lo: lo, Hi: hi})
+		}
+		if types.Compare(a[i].Hi, b[j].Hi) < 0 {
+			i++
+		} else {
+			j++
+		}
+	}
+	return out
+}
+
+func mergeColConds(dst *Column, src Column) (empty bool) {
+	dst.Equal = append(dst.Equal, src.Equal...)
+	dst.Lower = append(dst.Lower, src.Lower...)
+	dst.Upper = append(dst.Upper, src.Upper...)
+	if src.Within != nil {
+		if dst.Within == nil {
+			if len(src.Within) == 0 {
+				return true
+			}
+			dst.Within = normalizeWithin(src.Within)
+			return len(dst.Within) == 0
+		}
+		dst.Within = intersectWithin(dst.Within, src.Within)
+		if len(dst.Within) == 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func takeKeyConjunction(t codec.Table, acct, scratch *account.Statement, key catalog.Key, space keyspace.Span, conjuncts []BitmapPredicate) (opt.Val[sizedKeySet], BitmapPredicate, error) {
 	positions := keyColumnPositions(t.Def, key)
 	posToIdx := make(map[catalog.ColPos]int, len(positions))
 	for i, p := range positions {
 		posToIdx[p] = i
 	}
+	type trackedLeaf struct {
+		pred       BitmapPredicate
+		cols       []int
+		allCovered bool
+	}
 	colConds := make([]Column, len(positions))
 	colHas := make([]bool, len(positions))
-	colLeaves := make([][]BitmapPredicate, len(positions))
+	var leaves []trackedLeaf
 	colEmpty := false
 	allowNullEq := key.Kind() == catalog.UniqueKeyKind
 
@@ -442,15 +527,10 @@ func takeKeyConjunction(t codec.Table, acct, scratch *account.Statement, key cat
 	}
 	addCol := func(idx int, leaf BitmapPredicate, col Column, empty bool) {
 		colHas[idx] = true
-		colLeaves[idx] = append(colLeaves[idx], leaf)
-		if empty {
+		leaves = append(leaves, trackedLeaf{pred: leaf, cols: []int{idx}, allCovered: true})
+		if empty || mergeColConds(&colConds[idx], col) {
 			colEmpty = true
-			return
 		}
-		colConds[idx].Equal = append(colConds[idx].Equal, col.Equal...)
-		colConds[idx].Lower = append(colConds[idx].Lower, col.Lower...)
-		colConds[idx].Upper = append(colConds[idx].Upper, col.Upper...)
-		colConds[idx].Within = append(colConds[idx].Within, col.Within...)
 	}
 	var flat []BitmapPredicate
 	var flattenAnd func(ps []BitmapPredicate)
@@ -475,29 +555,36 @@ func takeKeyConjunction(t codec.Table, acct, scratch *account.Statement, key cat
 					canMerge := len(mr.Range.Columns) > 0 && len(mr.Range.Columns) <= len(positions)
 					if canMerge {
 						for i, rc := range mr.Range.Columns {
-							if rc.Tuples != nil && colConds[i].Tuples != nil {
-								canMerge = false
-								break
+							if rc.Tuples != nil {
+								if len(rc.Tuples) == 0 {
+									colEmpty = true
+									return nil
+								}
+								if colConds[i].Tuples != nil || i+len(rc.Tuples[0]) > len(positions) {
+									canMerge = false
+									break
+								}
 							}
 						}
 					}
 					if canMerge {
+						leafIdx := len(leaves)
+						leaves = append(leaves, trackedLeaf{pred: leaf, allCovered: true})
 						for i, rc := range mr.Range.Columns {
 							if len(rc.Tuples) > 0 {
 								w := len(rc.Tuples[0])
 								colConds[i].Tuples = rc.Tuples
 								for j := range w {
-									if i+j < len(colHas) {
-										colHas[i+j] = true
-									}
+									colHas[i+j] = true
+									leaves[leafIdx].cols = append(leaves[leafIdx].cols, i+j)
 								}
-							} else if len(rc.Equal)+len(rc.Lower)+len(rc.Upper)+len(rc.Within) > 0 {
+							} else if len(rc.Equal)+len(rc.Lower)+len(rc.Upper) > 0 || rc.Within != nil {
 								colHas[i] = true
+								leaves[leafIdx].cols = append(leaves[leafIdx].cols, i)
 							}
-							colConds[i].Equal = append(colConds[i].Equal, rc.Equal...)
-							colConds[i].Lower = append(colConds[i].Lower, rc.Lower...)
-							colConds[i].Upper = append(colConds[i].Upper, rc.Upper...)
-							colConds[i].Within = append(colConds[i].Within, rc.Within...)
+							if mergeColConds(&colConds[i], rc) {
+								colEmpty = true
+							}
 						}
 						return nil
 					}
@@ -508,8 +595,9 @@ func takeKeyConjunction(t codec.Table, acct, scratch *account.Statement, key cat
 					return intersectSet(sizedKeySet{ks: ks, bytes: estimateKeySetBytes(ks)})
 				}
 				srcPos := keyColumnPositions(t.Def, srcKey)
-				matched := false
 				allCovered := len(mr.Range.Columns) > 0
+				leafIdx := len(leaves)
+				leaves = append(leaves, trackedLeaf{pred: leaf})
 				for i, rc := range mr.Range.Columns {
 					if rc.Tuples != nil {
 						allCovered = false
@@ -524,16 +612,15 @@ func takeKeyConjunction(t codec.Table, acct, scratch *account.Statement, key cat
 						allCovered = false
 						continue
 					}
-					colHas[dstIdx] = true
-					colConds[dstIdx].Equal = append(colConds[dstIdx].Equal, rc.Equal...)
-					colConds[dstIdx].Lower = append(colConds[dstIdx].Lower, rc.Lower...)
-					colConds[dstIdx].Upper = append(colConds[dstIdx].Upper, rc.Upper...)
-					colConds[dstIdx].Within = append(colConds[dstIdx].Within, rc.Within...)
-					matched = true
+					if len(rc.Equal)+len(rc.Lower)+len(rc.Upper) > 0 || rc.Within != nil {
+						colHas[dstIdx] = true
+						leaves[leafIdx].cols = append(leaves[leafIdx].cols, dstIdx)
+						if mergeColConds(&colConds[dstIdx], rc) {
+							colEmpty = true
+						}
+					}
 				}
-				if !matched || !allCovered {
-					rem = append(rem, leaf)
-				}
+				leaves[leafIdx].allCovered = allCovered
 				return nil
 			},
 			EmptyUnknown: func(KeyMatchEmptyUnknown) error {
@@ -594,18 +681,8 @@ func takeKeyConjunction(t codec.Table, acct, scratch *account.Statement, key cat
 				if slices.ContainsFunc(p.Children, isAllRows) {
 					return nil
 				}
-				merged, ok, exact, uerr := takeUnionKeys(t, acct, scratch, key, space, p.Children)
-				if uerr != nil {
-					return uerr
-				}
-				if !ok {
-					deferredOrs = append(deferredOrs, p)
-					return nil
-				}
-				if !exact {
-					rem = append(rem, ch)
-				}
-				return intersectSet(merged)
+				deferredOrs = append(deferredOrs, p)
+				return nil
 			},
 			PK: func(p PKPred) error {
 				return handleKeyMatch(p.Match, key.Kind() == catalog.PrimaryKeyKind, catalog.PKKey(), ch)
@@ -704,8 +781,17 @@ func takeKeyConjunction(t codec.Table, acct, scratch *account.Statement, key cat
 			return opt.None[sizedKeySet](), combineAnd(conjuncts), err
 		}
 	}
+	consumed := make([]bool, len(leaves))
+	for li, lf := range leaves {
+		if lf.allCovered && len(lf.cols) > 0 && !slices.ContainsFunc(lf.cols, func(c int) bool { return c >= prefixLen }) {
+			consumed[li] = true
+		}
+	}
 	if len(deferredOrs) > 0 {
-		canExtend := prefixLen > 0 && prefixLen < len(positions)
+		hasLater := slices.ContainsFunc(leaves, func(lf trackedLeaf) bool {
+			return slices.ContainsFunc(lf.cols, func(c int) bool { return c >= prefixLen })
+		})
+		allEqualPrefix := prefixLen > 0
 		for i := range prefixLen {
 			if len(colConds[i].Equal) == 0 && colConds[i].Tuples == nil {
 				// A column covered solely by an earlier tuple still has equality semantics.
@@ -717,50 +803,74 @@ func takeKeyConjunction(t codec.Table, acct, scratch *account.Statement, key cat
 					}
 				}
 				if !coveredByTuple {
-					canExtend = false
+					allEqualPrefix = false
 					break
 				}
 			}
 		}
+		canExtend := len(leaves) > 0 && (hasLater || allEqualPrefix)
+		var (
+			outerLeafIdx []int
+			outerLeaves  []BitmapPredicate
+		)
 		if canExtend {
-			var outerPrefix []BitmapPredicate
-			for i := range prefixLen {
-				outerPrefix = append(outerPrefix, colLeaves[i]...)
+			for li, lf := range leaves {
+				if len(lf.cols) > 0 {
+					outerLeafIdx = append(outerLeafIdx, li)
+					outerLeaves = append(outerLeaves, lf.pred)
+				}
 			}
-			for _, or := range deferredOrs {
-				arms := make([]BitmapPredicate, len(or.Children))
+		}
+		for _, or := range deferredOrs {
+			arms := or.Children
+			if len(outerLeaves) > 0 {
+				arms = make([]BitmapPredicate, len(or.Children))
 				for i, arm := range or.Children {
-					children := make([]BitmapPredicate, 0, len(outerPrefix)+1)
-					children = append(children, outerPrefix...)
+					children := make([]BitmapPredicate, 0, len(outerLeaves)+1)
+					children = append(children, outerLeaves...)
 					children = append(children, arm)
 					arms[i] = AndPred{Children: children}
 				}
-				merged, ok, exact, uerr := takeUnionKeys(t, acct, scratch, key, space, arms)
-				if uerr != nil {
-					return opt.None[sizedKeySet](), combineAnd(conjuncts), uerr
+			}
+			merged, ok, exact, uerr := takeUnionKeys(t, acct, scratch, key, space, arms)
+			if uerr != nil {
+				return opt.None[sizedKeySet](), combineAnd(conjuncts), uerr
+			}
+			if !ok {
+				rem = append(rem, or)
+				continue
+			}
+			if !exact {
+				orConsumed := false
+				if len(outerLeaves) > 0 {
+					_, baseOK, baseExact, berr := takeUnionKeys(t, acct, scratch, key, space, or.Children)
+					if berr != nil {
+						return opt.None[sizedKeySet](), combineAnd(conjuncts), berr
+					}
+					orConsumed = baseOK && baseExact
 				}
-				if !ok {
+				if !orConsumed {
 					rem = append(rem, or)
-					continue
 				}
-				if !exact {
-					rem = append(rem, or)
-				}
-				if err := intersectSet(merged); err != nil {
-					return opt.None[sizedKeySet](), combineAnd(conjuncts), err
+			} else {
+				for _, li := range outerLeafIdx {
+					if leaves[li].allCovered {
+						consumed[li] = true
+					}
 				}
 			}
-		} else {
-			for _, or := range deferredOrs {
-				rem = append(rem, or)
+			if err := intersectSet(merged); err != nil {
+				return opt.None[sizedKeySet](), combineAnd(conjuncts), err
 			}
 		}
 	}
-	for i := prefixLen; i < len(positions); i++ {
-		rem = append(rem, colLeaves[i]...)
-	}
 	if hasKS && acc.ks.IsEmpty() {
 		return opt.Some(acc), nil, nil
+	}
+	for li, lf := range leaves {
+		if !consumed[li] {
+			rem = append(rem, lf.pred)
+		}
 	}
 	var outKeys opt.Val[sizedKeySet]
 	if hasKS {
@@ -821,10 +931,52 @@ func takeIndexKeys(t codec.Table, acct, scratch *account.Statement, key catalog.
 		)
 		err := MatchKeyMatch(m, KeyMatchCases[error]{
 			Range: func(mr KeyMatchRange) error {
-				if len(mr.Range.Columns) == 0 || mr.Range.Columns[0].Tuples != nil {
+				if len(mr.Range.Columns) == 0 {
 					return nil
 				}
 				c := mr.Range.Columns[0]
+				hadTuples := c.Tuples != nil
+				if hadTuples {
+					if len(c.Tuples) == 0 {
+						outKS, outRest = opt.Some(sizedKeySet{ks: scanplan.EmptyKeySet(space)}), nil
+						return nil
+					}
+					srcLay, lerr := tableKeyLayout(t, srcKey)
+					if lerr != nil {
+						return lerr
+					}
+					tupVals := make([]types.Value, 0, len(c.Tuples))
+					for _, tup := range c.Tuples {
+						if len(tup) == 0 {
+							continue
+						}
+						held := true
+						for j, v := range tup {
+							if v.IsNull() {
+								held = false
+								break
+							}
+							colTyp, cerr := srcLay.column(j)
+							if cerr != nil {
+								return cerr
+							}
+							if !keyHolds(colTyp, v) {
+								held = false
+								break
+							}
+						}
+						if !held {
+							continue
+						}
+						tupVals = append(tupVals, tup[0])
+					}
+					if len(tupVals) == 0 {
+						outKS, outRest = opt.Some(sizedKeySet{ks: scanplan.EmptyKeySet(space)}), nil
+						return nil
+					}
+					c.Tuples = nil
+					c.Equal = append(slices.Clone(c.Equal), tupVals)
+				}
 				ks, empty, kerr := indexColKeySet(t, kt, spec, space, c, srcKey.Kind() == catalog.UniqueKeyKind, acct, scratch)
 				if kerr != nil {
 					return kerr
@@ -834,7 +986,7 @@ func takeIndexKeys(t codec.Table, acct, scratch *account.Statement, key catalog.
 					return nil
 				}
 				outKS = opt.Some(ks)
-				if len(mr.Range.Columns) == 1 {
+				if !hadTuples && len(mr.Range.Columns) == 1 {
 					outRest = nil
 				}
 				return nil
@@ -965,7 +1117,7 @@ func takeIndexKeys(t codec.Table, acct, scratch *account.Statement, key catalog.
 				}
 				b := estimateSpanBytes(sp)
 				totalBytes = addCharge(totalBytes, b)
-				if err := holdBytes(scratch, mulCharge(2, totalBytes)); err != nil {
+				if err := holdBytes(scratch, mulCharge(2, b)); err != nil {
 					return err
 				}
 				spans = append(spans, sp)
@@ -1105,7 +1257,7 @@ func indexColKeySet(t codec.Table, kt keyspace.Tenant, spec codec.BitmapIndexSpe
 		}
 		b := estimateSpanBytes(sp)
 		totalBytes = addCharge(totalBytes, b)
-		if err := holdBytes(scratch, mulCharge(2, totalBytes)); err != nil {
+		if err := holdBytes(scratch, mulCharge(2, b)); err != nil {
 			return sizedKeySet{}, false, err
 		}
 		spans = append(spans, sp)

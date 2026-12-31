@@ -421,15 +421,19 @@ func (sc *tableScanner) scanExec(scanAcct *account.Statement, s *plan.Scan, env 
 	if err != nil || !ok {
 		return err
 	}
+	src, err := sc.chosenRangeSource(s, env)
+	if err != nil {
+		return err
+	}
 	rng.Tenants = tenants
-	if done, err := sink.columnar(sc, s, rng, env); done {
+	if done, err := sink.columnar(sc, s, rng, src, env); done {
 		return err
 	}
 	tx, err := sc.cursors.reader(c)
 	if err != nil {
 		return err
 	}
-	return sink.scanRange(sc, tx, scanAcct, sc.tables.table(s.Table.TableRef), rng, s, env)
+	return sink.scanRange(sc, tx, scanAcct, sc.tables.table(s.Table.TableRef), rng, src, s, env)
 }
 
 // scanBitmapExec reads the rows of a scan through its Bitmap. A scan in the
@@ -474,7 +478,7 @@ func (sc *tableScanner) scanBitmapExec(scanAcct *account.Statement, s *plan.Scan
 			return err
 		}
 		opts.ScanLimit = access.UnlimitedPageScan()
-		chosen, err := sc.semis.chooseBitmap(s, opts.Where, semis, env, sc.acct, sc.semis.bitmapPageCount(s, tbl, s, env, opts))
+		chosen, err := sc.semis.chooseBitmap(s, opts.Where, semis, env, sc.acct, sc.semis.bitmapPageCount(s, tbl, opts))
 		if err != nil {
 			return err
 		}

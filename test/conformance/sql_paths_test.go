@@ -353,7 +353,7 @@ func TestInAQueryNarrowsARead(t *testing.T) {
 			}{
 				// An IN that is a semi-join reads the rows of its query, or
 				// the row of one key of invoices.
-				{"EXPLAIN " + narrowed, rows(readAs("l", "invoice_lines", "invoice_id"), readAs("i", "invoices"), readAs("i", "invoices", "id"))},
+				{"EXPLAIN " + narrowed, rows(withScope(readAs("l", "invoice_lines"), "ADAPTIVE"), readAs("l", "invoice_lines", "invoice_id"), readAs("i", "invoices"), readAs("i", "invoices", "id"))},
 				{"EXPLAIN SELECT p.id FROM payments AS p WHERE p.invoice_id IN (SELECT i.id FROM invoices AS i WHERE i.id > 10)", rows(withScope(readAs("p", "payments"), "ADAPTIVE"), keyReadAs("p", "payments", "INDEX", "invoice_id", "invoice_id"), readAs("i", "invoices", "id"), readAs("i", "invoices", "id"))},
 				{"EXPLAIN SELECT i.id FROM invoices AS i WHERE i.id IN (SELECT k.v FROM keys AS k) AND i.note IS NULL", rows(readAs("i", "invoices", "id"), readAs("k", "keys"))},
 				{"EXPLAIN SELECT p.id FROM payments AS p WHERE p.invoice_id IN (SELECT i.id FROM invoices AS i WHERE i.id = p.id + 9)", rows(readAs("p", "payments"), readAs("i", "invoices", "id"))},

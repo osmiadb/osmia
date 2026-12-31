@@ -664,7 +664,7 @@ func TestAConditionOnAColumnOfALinkWithNullReturnsTheRowsOfAReadWithoutIndexes(t
 			const pets = " (id, owner_id, kind) VALUES (1, 1, 'cat'), (2, 2, 'dog'), (3, NULL, 'cat'), (4, 3, 'dog'), (5, 1, 'dog')"
 			cl.batch(t, sqlStep("INSERT INTO owners"+owners), sqlStep("INSERT INTO plain_owners"+owners), sqlStep("INSERT INTO pets"+pets), sqlStep("INSERT INTO plain_pets"+pets))
 			cl.checkBoth(t, "EXPLAIN SELECT p.id FROM pets AS p WHERE p.owner.name IS NOT DISTINCT FROM $p1", []*osmiav1.Value{stringValue("ann")}, explainColumns,
-				[]*osmiav1.Row{keyReadAs("p", "pets", "INDEX", "owner_id", "owner_id"), keyReadAs("p.owner", "owners", "PRIMARY_KEY", "", "id"), keyReadAs("p.owner", "owners", "INDEX", "name", "name")}, true)
+				[]*osmiav1.Row{withScope(keyReadAs("p", "pets", "INDEX", "owner_id"), "ADAPTIVE"), keyReadAs("p", "pets", "INDEX", "owner_id", "owner_id"), keyReadAs("p.owner", "owners", "PRIMARY_KEY", "", "id"), keyReadAs("p.owner", "owners", "INDEX", "name", "name")}, true)
 			plainName := "(SELECT o.name FROM plain_owners AS o WHERE o.id = p.owner_id)"
 			for _, cond := range []string{
 				"%s IS NOT DISTINCT FROM 'ann'",

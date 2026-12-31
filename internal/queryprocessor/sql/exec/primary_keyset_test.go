@@ -588,4 +588,58 @@ func TestPrimaryKeySetTenantIsolation(t *testing.T) {
 	if ksNoLead.IsSome() {
 		t.Fatalf("single tenant without ws predicate: got Some, want None")
 	}
+
+	// Folded-row FALSE and UNKNOWN yield Some(empty).
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{"folded_false", "SELECT id FROM td WHERE ws = 'beta' AND id = 1"},
+		{"folded_unknown", "SELECT id FROM td WHERE ws = NULL AND id = 1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ksOpt, _, err := runPrimaryKeySet(t, tx, Transactional(tx), cat, tc.sql, nil, tnA)
+			if err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			ks, ok := ksOpt.Get()
+			if !ok || !ks.IsEmpty() {
+				t.Fatalf("%s: got (%v, %t), want Some(empty)", tc.name, ks, ok)
+			}
+			assertKeySetSpace(t, tc.name, ks, def, keyspace.ForTenant(typestest.TenantTypeID, "acme"))
+		})
+	}
+
+	// Folded-path OCC read preservation: subquery inside a folded tenant-column
+	// predicate records its real OCC read on the referenced table.
+	ref := catalog.NewTable(807)
+	ref.Shared = true
+	if _, err := ref.AddColumn("id", types.Of(types.Int64)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ref.AddColumn("name", types.Of(types.String)); err != nil {
+		t.Fatal(err)
+	}
+	if err := ref.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	seedTableRows(t, tx, "tref", ref, tenant.Key{}, [][]types.Value{{types.Int64Value(1), types.StringValue("acme")}})
+	catRef := newPKSCatalog(pksNamedTable{"td", def}, pksNamedTable{"tref", ref})
+	rFold := &recordingTxn{pageTestTxn: tx}
+	ksFold, scFold, err := runPrimaryKeySet(t, tx, Transactional(rFold), catRef, "SELECT id FROM td WHERE ws = (SELECT name FROM tref WHERE id = 1) AND id = 1", nil, tnA)
+	if err != nil {
+		t.Fatalf("folded OCC test: %v", err)
+	}
+	if scFold.Fold == nil {
+		t.Fatalf("expected non-nil Fold on tenant-subquery predicate")
+	}
+	if ks, ok := ksFold.Get(); !ok || !slices.Equal(scanIDsInKeySet(t, tx, "td", def, tnA, ks), []int64{1}) {
+		t.Fatalf("folded OCC test KeySet = (%v, %t), want Some({1})", ks, ok)
+	}
+	if !hasReadForTable(rFold.reads, ref, tenant.Key{}) {
+		t.Fatalf("folded path dropped OCC read on tref: %+v", rFold.reads)
+	}
+	if hasReadForTable(rFold.reads, def, tnA) {
+		t.Fatalf("folded path recorded speculative outer read on td: %+v", rFold.reads)
+	}
 }

@@ -487,8 +487,8 @@ func tuplesMeeting(lay keyLayout, vs []types.Value, i int, tuples [][]types.Valu
 			if b.Value.IsNull() {
 				return false, nil
 			}
-			cmpRes, ok := compareKeyVal(typs[j], v, b.Value, false)
-			if !ok || cmpRes < 0 || (!b.Inclusive && cmpRes == 0) {
+			cmpRes := types.Compare(v, b.Value)
+			if cmpRes < 0 || (!b.Inclusive && cmpRes == 0) {
 				return false, nil
 			}
 		}
@@ -496,17 +496,15 @@ func tuplesMeeting(lay keyLayout, vs []types.Value, i int, tuples [][]types.Valu
 			if b.Value.IsNull() {
 				return false, nil
 			}
-			cmpRes, ok := compareKeyVal(typs[j], v, b.Value, true)
-			if !ok || cmpRes > 0 || (!b.Inclusive && cmpRes == 0) {
+			cmpRes := types.Compare(v, b.Value)
+			if cmpRes > 0 || (!b.Inclusive && cmpRes == 0) {
 				return false, nil
 			}
 		}
 		if c.Within != nil {
 			inAny := false
 			for _, iv := range c.Within {
-				loCmp, okLo := compareKeyVal(typs[j], v, iv.Lo, false)
-				hiCmp, okHi := compareKeyVal(typs[j], v, iv.Hi, true)
-				if okLo && okHi && loCmp >= 0 && hiCmp <= 0 {
+				if types.Compare(v, iv.Lo) >= 0 && types.Compare(v, iv.Hi) <= 0 {
 					inAny = true
 					break
 				}
@@ -580,20 +578,6 @@ func encodeSingleKeyVal(typ types.Type, v types.Value) (string, error) {
 		return "", err
 	}
 	return string(b), nil
-}
-
-func compareKeyVal(typ types.Type, v, bound types.Value, upper bool) (int, bool) {
-	b, holds, past := keyBound(typ, scanplan.Bound[types.Value]{Value: bound, Inclusive: true}, upper)
-	if past {
-		return 0, false
-	}
-	if !holds {
-		if upper {
-			return -1, true
-		}
-		return 1, true
-	}
-	return types.Compare(v, b.Value), true
 }
 
 // within calls fn with the keys of lay whose first columns have the values

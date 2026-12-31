@@ -91,4 +91,25 @@ func TestBitmapBaseAndActiveRowSourceNeverReturnTypedNil(t *testing.T) {
 	if got := activeRowSource(empty, nil, nil, readSource(typedNil)); got != nil {
 		t.Fatalf("activeRowSource(readSource(typedNil)) = %#v, want untyped nil", got)
 	}
+
+	// F10: activeRowSource prefers chosen filter read over orderSrc.
+	chosenSrc := &plan.ScanRead{Key: catalog.UniqueKey(1), RangeCols: scanplan.NarrowedCols(1)}
+	orderSrc := &plan.ScanRead{Key: catalog.IndexKey(1)}
+	if got := activeRowSource(empty, access.UniquePred{Source: chosenSrc}, nil, orderSrc); got != chosenSrc {
+		t.Fatalf("activeRowSource(chosen, orderSrc) = %p, want chosen %p", got, chosenSrc)
+	}
+
+	// F10: linkHop0Source prefers pull-back source over FallbackSource.
+	pullPK := &plan.ScanRead{Key: catalog.PKKey(), RangeCols: scanplan.NarrowedCols(1)}
+	fb := &plan.ScanRead{Key: catalog.PKKey(), Scope: plan.ScopeAdaptive}
+	if got := linkHop0Source([]scanplan.LinkHop[codec.Table, catalog.ReadSource]{{PKSource: pullPK, FallbackSource: fb}}); got != pullPK {
+		t.Fatalf("linkHop0Source(PKSource, FallbackSource) = %p, want PKSource %p", got, pullPK)
+	}
+	pullIdx := &plan.ScanRead{Key: catalog.IndexKey(2), RangeCols: scanplan.NarrowedCols(1)}
+	if got := linkHop0Source([]scanplan.LinkHop[codec.Table, catalog.ReadSource]{{
+		Cols:           []scanplan.LinkCol[catalog.ReadSource]{{Access: scanplan.LinkColIndex[catalog.ReadSource]{IndexID: 2, Source: pullIdx}}},
+		FallbackSource: fb,
+	}}); got != pullIdx {
+		t.Fatalf("linkHop0Source(Index, FallbackSource) = %p, want Index %p", got, pullIdx)
+	}
 }

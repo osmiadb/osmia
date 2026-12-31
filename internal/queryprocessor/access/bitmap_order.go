@@ -228,6 +228,7 @@ type orderScan struct {
 	phaseSpans []keyspace.Span
 	phaseNull  bool
 	phaseKey   []byte
+	phaseCmps  int
 	// lastKey, lastVal, and lastOrder hold the last row of a walk of
 	// table_row that is not in its value of <col>, when it is the last unit.
 	lastKey, lastVal []byte

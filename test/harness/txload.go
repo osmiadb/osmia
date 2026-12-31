@@ -805,8 +805,7 @@ func clearOpCutAndWait(p workload.TxOp) workload.TxOp {
 // sendOp sends the request p as worker w of the life life, records it in
 // rec, as sendAll does, and returns its outcome, catalog version header, and
 // response (if any). A Transaction has no catalog version header, and
-// returns the one of the request that its client sent between its
-// statements. After a cut of its connections, the client connects again for
+// returns the last one of the requests of its between-sequence. After a cut of its connections, the client connects again for
 // its next request.
 func (c *serverClient) sendOp(ctx context.Context, life, w int, p workload.TxOp, minCatalogVersion string, rec *recorder) (history.Outcome, string, *history.Response, error) {
 	return c.sendOpCausal(ctx, life, w, p, minCatalogVersion, rec, nil)
@@ -853,30 +852,26 @@ func (c *serverClient) sendOpEndCausal(ctx context.Context, life, w int, p workl
 	type sendOut struct {
 		end history.EndRequestEvent
 		ver string
-		err error
+		// skipped is the between-sequence of a Transaction that ended before
+		// its client sent it.
+		skipped opt.Val[workload.TxBetween]
+		err     error
 	}
 	runTx := func(spec txRunSpec, btw opt.Val[workload.TxBetween]) sendOut {
 		spec.stepCausal = causal
 		var ver string
+		skipped := btw
 		between := func() error { return nil }
 		if b, ok := btw.Get(); ok {
 			between = func() error {
-				for _, step := range b.Ops() {
-					bm := ""
-					if step.MinLatestCatalog {
-						bm = minCatalogVersion
-					}
-					var berr error
-					_, ver, _, berr = c.sendOp(ctx, life, w, step, bm, rec)
-					if berr != nil {
-						return berr
-					}
-				}
-				return nil
+				skipped = opt.None[workload.TxBetween]()
+				var berr error
+				ver, berr = c.sendBetween(ctx, life, w, b, minCatalogVersion, rec)
+				return berr
 			}
 		}
 		end, terr := c.sendTransaction(ctx, op, w, spec, rec, between)
-		return sendOut{end: end, ver: ver, err: terr}
+		return sendOut{end: end, ver: ver, skipped: skipped, err: terr}
 	}
 	res := p.Match(workload.TxOpBodyCases[sendOut]{
 		ExecuteTx: func(b workload.ExecuteTxBody) sendOut {
@@ -917,7 +912,54 @@ func (c *serverClient) sendOpEndCausal(ctx context.Context, life, w int, p workl
 	if resp, ok := res.end.Response.Get(); ok && resp.CatalogVersion != "" {
 		ver = resp.CatalogVersion
 	}
+	// The requests that the worker plans after a Transaction need the changes
+	// of its between-sequence, also when the server refused the Transaction
+	// before its client sent them. They go after the end of the Transaction is
+	// recorded, so that no check takes them to run across it. An unknown
+	// outcome, a cut, or no answer of the server sends nothing.
+	reason, _ := res.end.Reason.Get()
+	if b, ok := res.skipped.Get(); ok && res.end.Outcome == history.Fail && !res.end.Cut &&
+		!workload.NoAnswer(reason) && sentAfterRefusal(b) {
+		if ver, err = c.sendBetween(ctx, life, w, b, minCatalogVersion, rec); err != nil {
+			return history.EndRequestEvent{}, "", fmt.Errorf("worker %d, operation %d: %w", w, op, err)
+		}
+	}
 	return res.end, ver, nil
+}
+
+// sendBetween sends the requests of the between-sequence b, and returns the
+// last catalog version that one of them returned, or "" when none did. A
+// request that needs the latest catalog asks for that version, or for
+// minCatalogVersion before the first one.
+func (c *serverClient) sendBetween(ctx context.Context, life, w int, b workload.TxBetween, minCatalogVersion string, rec *recorder) (string, error) {
+	latest, ver := minCatalogVersion, ""
+	for _, step := range b.Ops() {
+		bm := ""
+		if step.MinLatestCatalog {
+			bm = latest
+		}
+		_, stepVer, _, err := c.sendOp(ctx, life, w, step, bm, rec)
+		if err != nil {
+			return "", err
+		}
+		if stepVer != "" {
+			latest, ver = stepVer, stepVer
+		}
+	}
+	return ver, nil
+}
+
+// sentAfterRefusal reports whether the client still sends the between-sequence
+// b when the server refused its Transaction before the client sent it. The
+// changes of a straddle or plain sequence are part of the plan of the worker.
+// A forced or fence-race sequence only makes that Transaction fail.
+func sentAfterRefusal(b workload.TxBetween) bool {
+	return b.Match(workload.TxBetweenCases[bool]{
+		FenceRace: func(workload.BetweenFenceRace) bool { return false },
+		Forced:    func(workload.BetweenForced) bool { return false },
+		Straddle:  func(workload.BetweenStraddle) bool { return true },
+		Plain:     func(workload.BetweenPlain) bool { return true },
+	})
 }
 
 // sendRequest sends the batch or the Query req, and returns the end of its

@@ -261,7 +261,7 @@ func TestCloseTimeAtStopWaitsForTheJournalAfterStopWaiting(t *testing.T) {
 	})
 }
 
-func TestMarkCommitPosAndFinalizedAfterPromoteDueAndDataShardStamping(t *testing.T) {
+func TestMarkCommitPosAndEmitCompletionAfterPromoteDueAndDataShardStamping(t *testing.T) {
 	e := newStreamEnv(0)
 	e.a = Start(Config{
 		Journal:         e.j,
@@ -302,10 +302,10 @@ func TestMarkCommitPosAndFinalizedAfterPromoteDueAndDataShardStamping(t *testing
 		SharedSnapshot:     opt.Some(logentry.LSN(5)),
 		Marks:              []commitrequest.Mark{mark},
 		StreamOps:          []commitrequest.StreamOp{e.emit(sid, "", 16, lim)},
-		Finalize: func(f commitrequest.Finalized) ([]logentry.Mutation, error) {
-			finPos = f.CommitPos
-			return nil, nil
-		},
+		EmitCompletion: opt.Some(commitrequest.CompleteEmitResults(func(_ context.Context, ae commitrequest.AssignedEmits) error {
+			finPos = ae.CommitPos
+			return nil
+		})),
 	}
 	ans := commit(t, e.a, req)
 	if ans.Kind != Committed || ans.LSN != 3 {
@@ -328,7 +328,7 @@ func TestMarkCommitPosAndFinalizedAfterPromoteDueAndDataShardStamping(t *testing
 		ShardMapEpoch:  7,
 	}
 	if finPos != wantPos {
-		t.Fatalf("Finalized.CommitPos = %+v, want %+v", finPos, wantPos)
+		t.Fatalf("EmitCompletion CommitPos = %+v, want %+v", finPos, wantPos)
 	}
 	var gotMarkVal []byte
 	for _, m := range e3.Mutations {

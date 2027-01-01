@@ -1177,46 +1177,55 @@ func TestTruncateAndPurgeKeepTheOrderOfTheRequest(t *testing.T) {
 	}
 }
 
-// Finalize gets the sequence numbers and the times of the events before the
-// entry, and the entry ends with its mutations. When it fails, the request
-// writes no entry and gives no number away.
-func TestFinalizeSeesTheEventsBeforeTheEntry(t *testing.T) {
+// EmitCompletion gets the sequence numbers, times, and commit position of the
+// events before the entry, and the entry ends with its record put. When it
+// fails, the request writes no entry and gives no number away.
+func TestEmitCompletionSeesTheEventsBeforeTheEntry(t *testing.T) {
 	e := newStreamEnv(0)
 	e.clk.add(1500 * time.Nanosecond)
-	var got commitrequest.Finalized
-	record := logentry.TablePut{Key: []byte("idempotency"), Value: []byte("response")}
+	var got commitrequest.AssignedEmits
+	recMark := Mark{Key: []byte("idempotency"), Value: commitrequest.MarkCommitPos}
+	suffix := []byte("response")
 	ops := []commitrequest.StreamOp{e.emit(1, "a", 10, commitrequest.StreamLimits{}), e.emit(1, "", 10, commitrequest.StreamLimits{})}
-	ans, err := e.a.Commit(t.Context(), Request{StreamOps: ops, Finalize: func(f commitrequest.Finalized) ([]logentry.Mutation, error) {
-		got = f
-		return []logentry.Mutation{record}, nil
-	}})
+	ans, err := e.a.Commit(t.Context(), Request{
+		StreamOps: ops,
+		EmitCompletion: opt.Some(commitrequest.CompleteEmitRecord(recMark, func(_ context.Context, ae commitrequest.AssignedEmits) ([]byte, error) {
+			got = ae
+			return suffix, nil
+		})),
+	})
 	if err != nil || ans.Kind != Committed {
 		t.Fatalf("Commit = %+v, %v", ans, err)
 	}
 	e.a.Release(ans.Ticket)
 	at := t0.Add(time.Microsecond)
+	wantPos := commitrequest.CommitPos{LSN: ans.LSN}
 	want := []commitrequest.AssignedEmit{
 		{EventID: ops[0].(commitrequest.StreamEmit).Event.EventID, Seq: 1, EmittedAt: at, VisibleAt: at},
 		{EventID: ops[1].(commitrequest.StreamEmit).Event.EventID, Seq: 2, EmittedAt: at, VisibleAt: at},
 	}
-	if !slices.Equal(got.Emits, want) || !slices.Equal(ans.Emits, want) || !got.CommitTime.Equal(at) {
-		t.Fatalf("Finalize got %+v and the answer has %+v, want %+v", got, ans.Emits, want)
+	if !slices.Equal(got.Emits, want) || !slices.Equal(ans.Emits, want) || got.CommitPos != wantPos || ans.CommitPos != opt.Some(wantPos) || !ans.CommitTime.Equal(at) {
+		t.Fatalf("EmitCompletion got %+v and answer has (emits=%+v pos=%+v time=%v), want (emits=%+v pos=%+v time=%v)", got, ans.Emits, ans.CommitPos, ans.CommitTime, want, wantPos, at)
 	}
+	wantVal := recMark.FillCommitPos(at, wantPos, opt.Some(suffix))
 	ms := e.j.entry(t, ans.LSN).Mutations
-	if last, ok := ms[len(ms)-1].(logentry.TablePut); !ok || !bytes.Equal(last.Key, record.Key) {
-		t.Fatalf("the entry ends with %+v, want the mutation of Finalize", ms[len(ms)-1])
+	if last, ok := ms[len(ms)-1].(logentry.TablePut); !ok || !bytes.Equal(last.Key, recMark.Key) || !bytes.Equal(last.Value, wantVal) {
+		t.Fatalf("the entry ends with %+v, want TablePut{%q, %x}", ms[len(ms)-1], recMark.Key, wantVal)
 	}
 
 	before := e.j.count()
 	tooLarge := dberr.New(reasons.SizeLimitExceeded, "the response is too large")
-	_, err = e.a.Commit(t.Context(), Request{StreamOps: []commitrequest.StreamOp{e.emit(1, "a", 10, commitrequest.StreamLimits{})}, Finalize: func(commitrequest.Finalized) ([]logentry.Mutation, error) {
-		return nil, tooLarge
-	}})
+	_, err = e.a.Commit(t.Context(), Request{
+		StreamOps: []commitrequest.StreamOp{e.emit(1, "a", 10, commitrequest.StreamLimits{})},
+		EmitCompletion: opt.Some(commitrequest.CompleteEmitRecord(recMark, func(context.Context, commitrequest.AssignedEmits) ([]byte, error) {
+			return nil, tooLarge
+		})),
+	})
 	if !errors.Is(err, tooLarge) || e.j.count() != before {
-		t.Fatalf("a failed Finalize gave %v and %d entries, want its error and no entry", err, e.j.count()-before)
+		t.Fatalf("a failed EmitCompletion gave %v and %d entries, want its error and no entry", err, e.j.count()-before)
 	}
 	if ans := e.mustCommit(t, e.emit(1, "a", 10, commitrequest.StreamLimits{})); ans.Emits[0].Seq != 3 {
-		t.Fatalf("the event after the failed Finalize got the sequence number %d, want 3", ans.Emits[0].Seq)
+		t.Fatalf("the event after the failed EmitCompletion got the sequence number %d, want 3", ans.Emits[0].Seq)
 	}
 }
 

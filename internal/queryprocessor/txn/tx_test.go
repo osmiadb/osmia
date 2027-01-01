@@ -961,8 +961,8 @@ func TestAPutOnCommitWritesTheValueOfTheCommitTime(t *testing.T) {
 	if err != nil || failure != nil {
 		t.Fatalf("Request = %v, %v, want nil", failure, err)
 	}
-	if req.Finalize != nil || req.EmitCompletion.IsSome() {
-		t.Fatal("Request with PutOnCommit set Finalize or EmitCompletion, want declarative CommitFills")
+	if req.EmitCompletion.IsSome() {
+		t.Fatal("Request with PutOnCommit set EmitCompletion, want declarative CommitFills")
 	}
 	if !req.CatalogChange.IsSome() {
 		t.Error("the request of a put of a descriptor does not change the catalog")
@@ -1000,8 +1000,8 @@ func TestAPutOnCommitKeepsItsSize(t *testing.T) {
 	if err := tx.Put(key, []byte("v")); err != nil {
 		t.Fatal(err)
 	}
-	if req, _, err := tx.Request(); err != nil || len(req.CommitFills) != 0 || req.Finalize != nil || req.EmitCompletion.IsSome() {
-		t.Fatalf("Request after a put over the put on the commit = %v, fills=%d, finalize=%v, emitCompletion=%v, want none", err, len(req.CommitFills), req.Finalize != nil, req.EmitCompletion.IsSome())
+	if req, _, err := tx.Request(); err != nil || len(req.CommitFills) != 0 || req.EmitCompletion.IsSome() {
+		t.Fatalf("Request after a put over the put on the commit = %v, fills=%d, emitCompletion=%v, want none", err, len(req.CommitFills), req.EmitCompletion.IsSome())
 	}
 
 	tx = New(newSnapshot(1), &counter{}, request(t))
@@ -1034,8 +1034,8 @@ func TestAPutOnCommitFillsTheMutationsBuiltAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	req, _, err := tx.Request()
-	if err != nil || len(req.CommitFills) != 1 || req.Finalize != nil || req.EmitCompletion.IsSome() {
-		t.Fatalf("Request = %v, fills=%d, finalize=%v, emitCompletion=%v", err, len(req.CommitFills), req.Finalize != nil, req.EmitCompletion.IsSome())
+	if err != nil || len(req.CommitFills) != 1 || req.EmitCompletion.IsSome() {
+		t.Fatalf("Request = %v, fills=%d, emitCompletion=%v", err, len(req.CommitFills), req.EmitCompletion.IsSome())
 	}
 	if req.CatalogChange.IsSome() {
 		t.Fatalf("non-catalog CommitFill key %x set req.CatalogChange", dataKey)

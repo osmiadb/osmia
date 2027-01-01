@@ -12,12 +12,12 @@
 // order.
 //
 // The ranges are opaque bytes. The Adjudicator compares them, and reads no
-// key of them. It knows no SQL and no catalog, and no code of the Query
-// Processor runs while it decides a request, except the Finalize and
-// EmitCompletion callbacks of the request. Finalize builds the final
-// mutations that hold the results of the events. EmitCompletion receives the
-// assigned event results and, for CompleteEmitRecord, returns the suffix of
-// one record put. Both do a bounded amount of work and read no state.
+// key of them. It knows no SQL and no catalog, and no arbitrary closure of the
+// Query Processor returning storage mutations runs while it decides a commit.
+// Only declarative Marks and CommitFills, and a bounded request-local
+// EmitCompletion callback, execute. EmitCompletion receives the assigned event
+// results and, for CompleteEmitRecord, returns the suffix of one record put.
+// It does a bounded amount of work and reads no state.
 //
 // Its state lives for one term. A new leader starts a new Adjudicator. Its
 // history starts empty, with its floor at the last entry before the term.
@@ -1224,14 +1224,6 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 			mutations = append(slices.Clip(mutations), put)
 			baseMutations = append(slices.Clip(baseMutations), put)
 		}
-	}
-	if req.Finalize != nil {
-		usedCommitPos = true
-		more, err := req.Finalize(commitrequest.Finalized{CommitTime: now, CommitPos: pos, Emits: run.emits()})
-		if err != nil {
-			return commitrequest.Answer{}, false, err
-		}
-		mutations = append(mutations, more...)
 	}
 	ticket, err := a.appender.appendEntry(ctx, stamp, date, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, req.TTLOrigin, policy, mutations)
 	if err != nil {

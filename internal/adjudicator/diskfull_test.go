@@ -90,22 +90,11 @@ func TestDiskFullGatePoliciesStrictModeAndDefects(t *testing.T) {
 	}
 }
 
-func TestIsPureStreamOpRejectsFinalizeAndCatalogChange(t *testing.T) {
+func TestIsPureStreamOpRejectsCatalogChange(t *testing.T) {
 	e := newStreamEnv(0)
 	e.a.appender.disk.strict = true
 	e.a.appender.disk.isDiskFull = func() bool { return false }
 	trunc := commitrequest.StreamTruncate{Stream: 1, Tenant: keyspace.ForTenant(testTenantType, "a")}
-
-	withFinalize := Request{
-		Snapshot:  0,
-		StreamOps: []commitrequest.StreamOp{trunc},
-		Finalize: func(commitrequest.Finalized) ([]logentry.Mutation, error) {
-			return nil, nil
-		},
-	}
-	if _, err := e.a.Commit(t.Context(), withFinalize); err == nil || !strings.Contains(err.Error(), "unset disk full policy") {
-		t.Fatalf("unstamped StreamOp request with Finalize = %v, want unset disk full policy error", err)
-	}
 
 	withCatalog := Request{
 		Snapshot:      0,

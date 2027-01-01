@@ -133,18 +133,9 @@ type Request struct {
 	// after Mutations, the marks, the commit fills, and the bitmap chunks.
 	StreamOps []StreamOp
 	// EmitCompletion, when Some, runs after StreamOps assign event results and
-	// before the entry is appended. Unlike Finalize, it cannot return
-	// arbitrary storage mutations.
+	// before the entry is appended. It cannot return arbitrary storage
+	// mutations.
 	EmitCompletion opt.Val[EmitCompletion]
-	// Finalize, when it is not nil, runs when the Adjudicator has decided
-	// that the request commits, and has given the events of StreamOps their
-	// sequence numbers and times, before it appends the entry. It returns
-	// the mutations that the entry has after every other mutation, such as
-	// the record of an idempotency key, which holds the results of the
-	// events. When it fails, the request does not run, and Commit returns
-	// its error. It runs while the Adjudicator decides no other request, so
-	// it does a bounded amount of work, and reads no state.
-	Finalize func(Finalized) ([]logentry.Mutation, error)
 	// BaseCatalogVersion is the catalog version that the mutations were
 	// built with: the LSN of the state whose catalog built them. A request
 	// whose catalog is older than the last catalog that the Adjudicator
@@ -230,7 +221,7 @@ type StreamOp interface {
 	// StreamEmit, and an OutboxDeliver. ok is false for another operation.
 	PreEmitExpiry() (limits StreamLimits, ok bool)
 	// AssignsEmit reports whether the Adjudicator gives the operation an
-	// event, which Finalized.Emits and Answer.Emits hold: a StreamEmit, a
+	// event, which AssignedEmits.Emits and Answer.Emits hold: a StreamEmit, a
 	// ConsumerInsertDLQ, and an OutboxEmit.
 	AssignsEmit() bool
 	// DefaultDiskFullPolicy returns the compile-time DISK_FULL admission
@@ -639,16 +630,6 @@ type Delivery struct {
 	AckWaitMicros ids.DurationMicros
 	MaxDeliver    uint64
 	Receipt       string
-}
-
-// Finalized is what Finalize gets: the commit time and causal commit position
-// of the entry, and what the Adjudicator gave each StreamEmit,
-// ConsumerInsertDLQ, and OutboxEmit of the request, in the order of the
-// StreamOps.
-type Finalized struct {
-	CommitTime time.Time
-	CommitPos  CommitPos
-	Emits      []AssignedEmit
 }
 
 // AssignedEmit is what the Adjudicator gave the event of a StreamEmit, of a

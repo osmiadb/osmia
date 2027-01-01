@@ -1002,19 +1002,19 @@ func TestACommitRaisesMoreCountersThanTheAdjudicatorHolds(t *testing.T) {
 }
 
 // A request that raises a counter and fails before the Journal takes its
-// entry raises nothing: its Finalize fails, the Journal fails the append, or
-// its context ends before the append. The counter gives the number after its
+// entry raises nothing: its EmitCompletion fails, the Journal fails the append,
+// or its context ends before the append. The counter gives the number after its
 // value, through Commit and through a run alone, whether the Adjudicator
 // held it or read it for the raise.
 func TestARaiseThatFailsBeforeTheAppendRaisesNothing(t *testing.T) {
-	for _, failure := range []string{"Finalize", "append", "context"} {
+	for _, failure := range []string{"EmitCompletion", "append", "context"} {
 		for _, alone := range []bool{false, true} {
 			for _, held := range []bool{false, true} {
 				name := failure + map[bool]string{false: "/Commit", true: "/Alone"}[alone] + map[bool]string{false: "/read", true: "/held"}[held]
 				t.Run(name, func(t *testing.T) {
 					j := newJournal(0)
 					s := &appliedState{j: j, kv: map[string][]byte{}}
-					a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: s.readChunk(t), DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
+					a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: s.readChunk(t), ReadState: newChunkStore(j).readState, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 					key := autoIncrementKey(t, 1)
 					mark := Mark{Key: key, Prefix: []byte{8}, Value: commitrequest.Counter}
 					var want uint64 = 1
@@ -1026,18 +1026,23 @@ func TestARaiseThatFailsBeforeTheAppendRaisesNothing(t *testing.T) {
 					}
 					ctx, cancel := context.WithCancel(t.Context())
 					defer cancel()
-					errFinalize := errors.New("the response is too large")
+					errCompletion := errors.New("the response is too large")
+					emit := commitrequest.StreamEmit{Stream: 1, Event: logentry.StreamEvent{EventID: emitID(1), Payload: logentry.NewEventBytes([]byte("p"))}}
 					req := Request{Marks: []Mark{mark}, CounterRaises: []commitrequest.CounterRaise{{Key: key, Limit: 100, Floor: 40}}}
 					switch failure {
-					case "Finalize":
-						req.Finalize = func(commitrequest.Finalized) ([]logentry.Mutation, error) { return nil, errFinalize }
+					case "EmitCompletion":
+						req.StreamOps = []commitrequest.StreamOp{emit}
+						req.EmitCompletion = opt.Some(commitrequest.CompleteEmitResults(func(context.Context, commitrequest.AssignedEmits) error {
+							return errCompletion
+						}))
 					case "append":
 						j.appendErr = errors.New("the disk failed")
 					case "context":
-						req.Finalize = func(commitrequest.Finalized) ([]logentry.Mutation, error) {
+						req.StreamOps = []commitrequest.StreamOp{emit}
+						req.EmitCompletion = opt.Some(commitrequest.CompleteEmitResults(func(context.Context, commitrequest.AssignedEmits) error {
 							cancel()
-							return nil, nil
-						}
+							return nil
+						}))
 					}
 					var err error
 					if alone {
@@ -1049,8 +1054,19 @@ func TestARaiseThatFailsBeforeTheAppendRaisesNothing(t *testing.T) {
 					} else {
 						_, err = a.Commit(ctx, req)
 					}
-					if err == nil {
-						t.Fatalf("the commit of the raise succeeded, want the failure of %s", failure)
+					switch failure {
+					case "EmitCompletion":
+						if !errors.Is(err, errCompletion) {
+							t.Fatalf("the commit of the raise returned %v, want %v", err, errCompletion)
+						}
+					case "context":
+						if !errors.Is(err, context.Canceled) {
+							t.Fatalf("the commit of the raise returned %v, want context.Canceled", err)
+						}
+					default:
+						if err == nil {
+							t.Fatalf("the commit of the raise succeeded, want the failure of %s", failure)
+						}
 					}
 					j.appendErr = nil
 					if n := j.count(); n != 0 {
@@ -1072,21 +1088,23 @@ func TestARaiseThatFailsBeforeTheAppendRaisesNothing(t *testing.T) {
 func TestATakeBeforeTheEntryOfARaiseGivesTheNumberBeforeTheRaise(t *testing.T) {
 	j := newJournal(0)
 	s := &appliedState{j: j, kv: map[string][]byte{}}
-	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: s.readChunk(t), DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: s.readChunk(t), ReadState: newChunkStore(j).readState, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 	key := autoIncrementKey(t, 1)
 	mark := Mark{Key: key, Prefix: []byte{8}, Value: commitrequest.Counter}
 	if n, err := a.TakeNumber(t.Context(), mark, 100, 0, fresh, s.readCounter(t, key)); err != nil || n != 1 {
 		t.Fatalf("TakeNumber before the raise = %d, %v, want 1", n, err)
 	}
 	var during uint64
+	emit := commitrequest.StreamEmit{Stream: 1, Event: logentry.StreamEvent{EventID: emitID(1), Payload: logentry.NewEventBytes([]byte("p"))}}
 	ans := commit(t, a, Request{
 		Marks:         []Mark{mark},
 		CounterRaises: []commitrequest.CounterRaise{{Key: key, Limit: 100, Floor: 40}},
-		Finalize: func(commitrequest.Finalized) ([]logentry.Mutation, error) {
+		StreamOps:     []commitrequest.StreamOp{emit},
+		EmitCompletion: opt.Some(commitrequest.CompleteEmitResults(func(context.Context, commitrequest.AssignedEmits) error {
 			var err error
 			during, err = a.TakeNumber(t.Context(), mark, 100, 0, fresh, s.readCounter(t, key))
-			return nil, err
-		},
+			return err
+		})),
 	})
 	if during != 2 {
 		t.Fatalf("TakeNumber before the entry of the raise = %d, want 2", during)
@@ -1109,7 +1127,7 @@ func TestARaiseHoldsACounterThatTheAdjudicatorLetGoAfterTheFill(t *testing.T) {
 	t.Run("evicts clean non-raised counter to keep raised counter held", func(t *testing.T) {
 		j := newJournal(0)
 		s := &appliedState{j: j, kv: map[string][]byte{}}
-		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: s.readChunk(t), MaxHeldCounters: 1, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
+		a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: s.readChunk(t), ReadState: newChunkStore(j).readState, MaxHeldCounters: 1, DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(fixedClock{}.WallNow().Time()) }})
 		key, other := autoIncrementKey(t, 1), autoIncrementKey(t, 2)
 		mark := Mark{Key: key, Prefix: []byte{8}, Value: commitrequest.Counter}
 		otherMark := Mark{Key: other, Prefix: []byte{8}, Value: commitrequest.Counter}
@@ -1122,22 +1140,24 @@ func TestARaiseHoldsACounterThatTheAdjudicatorLetGoAfterTheFill(t *testing.T) {
 			}
 			return 10, first.LSN, nil
 		}
+		emit := commitrequest.StreamEmit{Stream: 1, Event: logentry.StreamEvent{EventID: emitID(1), Payload: logentry.NewEventBytes([]byte("p"))}}
 		ans := commit(t, a, Request{
 			Marks:         []Mark{mark},
 			CounterRaises: []commitrequest.CounterRaise{{Key: key, Limit: 100, Floor: 40}},
-			Finalize: func(commitrequest.Finalized) ([]logentry.Mutation, error) {
+			StreamOps:     []commitrequest.StreamOp{emit},
+			EmitCompletion: opt.Some(commitrequest.CompleteEmitResults(func(context.Context, commitrequest.AssignedEmits) error {
 				// Load other (evicting clean key) and mark it clean without appending
-				// an extra entry inside Finalize (which must not shift CommitPos.LSN).
+				// an extra entry inside EmitCompletion (which must not shift CommitPos.LSN).
 				takenOther, err := a.TakeNumber(t.Context(), otherMark, 100, 0, fresh, func(logentry.LSN) (uint64, logentry.LSN, error) { return 5, first.LSN, nil })
 				if err != nil {
-					return nil, err
+					return err
 				}
 				a.counters.mu.Lock()
 				c := a.counters.held[string(other)]
 				a.counters.mu.Unlock()
 				a.counters.appended(logentry.NewTicket(1, first.LSN), []filled{{c: c, value: takenOther}}, nil)
-				return nil, nil
-			},
+				return nil
+			})),
 		})
 		a.counters.mu.Lock()
 		held := len(a.counters.held)

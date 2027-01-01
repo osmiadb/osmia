@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/format/stamp"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -93,7 +94,7 @@ func TestApplyPreStartFixupPausesRunningJobs(t *testing.T) {
 			var muts []logentry.Mutation
 			var catVer logentry.LSN
 			if isMeta {
-				sk, serr := NewDistinctSigningKey(nil)
+				sk, serr := NewDistinctSigningKey(opt.None[stamp.SigningKey]())
 				if serr != nil {
 					t.Fatal(serr)
 				}

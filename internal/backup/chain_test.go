@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/format/stamp"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
@@ -88,7 +89,7 @@ func realHost(t *testing.T) *fakeHost {
 		t.Fatal(err)
 	}
 	raw := h.history.Bytes()
-	sk, err := NewDistinctSigningKey(nil)
+	sk, err := NewDistinctSigningKey(opt.None[stamp.SigningKey]())
 	if err != nil {
 		t.Fatal(err)
 	}

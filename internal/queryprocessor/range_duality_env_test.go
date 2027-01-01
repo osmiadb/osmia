@@ -365,11 +365,15 @@ func newRDHarness(t *testing.T, mode rdMode, seed uint64) *rdHarness {
 	}
 	serial := openRDNodeEnv(t, c)
 	// Share main's DatabaseHistory on serial so page_token values issued by main validate on serial.
-	serialKey, err := randomStampSigningKey()
-	if err != nil {
-		t.Fatalf("randomStampSigningKey: %v", err)
+	mainHist, ok := main.p.router.DatabaseHistory().Get()
+	if !ok {
+		t.Fatal("main router has no database history")
 	}
-	serial.p.router = rdSharedHistoryRouter{ShardRouter: serial.p.router, dbHistory: main.p.router.DatabaseHistory(), stampKey: opt.Some(serialKey)}
+	serialIdent, err := randomStampIdentity(mainHist)
+	if err != nil {
+		t.Fatalf("randomStampIdentity: %v", err)
+	}
+	serial.p.router = rdSharedHistoryRouter{ShardRouter: serial.p.router, identity: opt.Some(serialIdent)}
 	h := &rdHarness{cluster: c, main: main, serial: serial, idToName: map[ids.ObjectID]string{}, tablesByID: map[ids.ObjectID]*catalog.Table{}}
 	h.buildModelState(t)
 	return h

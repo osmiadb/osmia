@@ -986,7 +986,7 @@ func makeOfflineSourceDir(t *testing.T, fsys vfs.FS, dir string, dbID ids.Databa
 			issKey := append(slices.Clone(catalog.IssuerSpan().Start), 1)
 			hashKey := append(slices.Clone(catalog.TokenHashSpan().Start), 1)
 			roleKey := append(slices.Clone(catalog.RoleSpan().Start), 1)
-			sk, serr := NewDistinctSigningKey(nil)
+			sk, serr := NewDistinctSigningKey(opt.None[stamp.SigningKey]())
 			if serr != nil {
 				t.Fatal(serr)
 			}
@@ -1108,7 +1108,7 @@ func makeOfflineSourceDirWithShards(t *testing.T, fsys vfs.FS, dir string, dbID 
 		var muts []logentry.Mutation
 		if sid == shardmap.MetaID {
 			tokKey := append(slices.Clone(catalog.TokenSpan().Start), 1)
-			sk, serr := NewDistinctSigningKey(nil)
+			sk, serr := NewDistinctSigningKey(opt.None[stamp.SigningKey]())
 			if serr != nil {
 				t.Fatal(serr)
 			}
@@ -1188,6 +1188,7 @@ func TestCloneLocalOfflineSafetyAndFixup(t *testing.T) {
 	}
 	_ = kvLock.Close()
 
+	srcKey := readMetaSigningKeyBytes(t, mem, "/src/shards/meta")
 	srcHist := testHistoryFromDBID(t, srcDB, 1)
 	// Valid offline clone.
 	res, err := CloneLocal(t.Context(), CloneLocalOptions{FS: mem, FromDir: "/src", DataDir: "/dst", Clock: clk})
@@ -1233,6 +1234,9 @@ func TestCloneLocalOfflineSafetyAndFixup(t *testing.T) {
 	}
 	if _, derr := stamp.DecodeSigningKey(rawMetaKey); derr != nil {
 		t.Fatalf("cloned meta stamp_signing_key invalid: %v", derr)
+	}
+	if bytes.Equal(rawMetaKey, srcKey[:]) {
+		t.Fatal("CloneLocal did not rotate meta stamp_signing_key")
 	}
 	ctrl, err := catalog.Get(v.Get).ControlState()
 	if err != nil || !ctrl.BackgroundPaused {
@@ -1715,9 +1719,10 @@ func TestValidateClonedShardSetAndBounds(t *testing.T) {
 	}
 }
 
-// captureValidCloneStream returns the clone stream of a small source. The
-// mutations metaTail, if any, are in the WAL tail of the Meta shard.
-func captureValidCloneStream(t *testing.T, clk clock.Clock, metaTail ...logentry.Mutation) []*osmiav1.CloneResponse {
+// captureValidCloneStream returns the clone stream of a small source together
+// with the source Meta stamp signing key. The mutations metaTail, if any, are
+// in the WAL tail of the Meta shard.
+func captureValidCloneStream(t *testing.T, clk clock.Clock, metaTail ...logentry.Mutation) ([]*osmiav1.CloneResponse, [stamp.SigningKeySize]byte) {
 	t.Helper()
 	mem := vfs.NewMem()
 	srcDB, err := ids.DatabaseIDFromBytes([]byte{5, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16})
@@ -1725,6 +1730,7 @@ func captureValidCloneStream(t *testing.T, clk clock.Clock, metaTail ...logentry
 		t.Fatal(err)
 	}
 	makeOfflineSourceDirWithShards(t, mem, "/cap", srcDB, 1, clk)
+	srcKey := readMetaSigningKeyBytes(t, mem, "/cap/shards/meta")
 	ex := background.New(background.Options{Clock: clk, Stepped: true})
 	defer func() { _ = ex.Close() }()
 	shards := []ids.ShardID{shardmap.MetaID, shardmap.GlobalID, "shard_1"}
@@ -1789,12 +1795,12 @@ func captureValidCloneStream(t *testing.T, clk clock.Clock, metaTail ...logentry
 	}); err != nil {
 		t.Fatalf("capture StreamClone: %v", err)
 	}
-	return out
+	return out, srcKey
 }
 
 func TestCloneRemoteIntegrityMutationsAndDurabilityFaults(t *testing.T) {
 	clk := clock.NewVirtual(clock.Real{})
-	valid := captureValidCloneStream(t, clk)
+	valid, srcKey := captureValidCloneStream(t, clk)
 
 	cloneStream := func(in []*osmiav1.CloneResponse) []*osmiav1.CloneResponse {
 		out := make([]*osmiav1.CloneResponse, len(in))
@@ -1852,7 +1858,7 @@ func TestCloneRemoteIntegrityMutationsAndDurabilityFaults(t *testing.T) {
 			}
 		})
 		t.Run("remote_"+tc.name+"_database_id", func(t *testing.T) {
-			stream := captureValidCloneStream(t, clk, tc.mut)
+			stream, _ := captureValidCloneStream(t, clk, tc.mut)
 			_, err := CloneRemote(t.Context(), CloneRemoteOptions{
 				FS:      vfs.NewMem(),
 				DataDir: "/dst",
@@ -1928,6 +1934,9 @@ func TestCloneRemoteIntegrityMutationsAndDurabilityFaults(t *testing.T) {
 		}
 		if _, derr := stamp.DecodeSigningKey(rawMetaKey); derr != nil {
 			t.Fatalf("cloned remote meta stamp_signing_key invalid: %v", derr)
+		}
+		if bytes.Equal(rawMetaKey, srcKey[:]) {
+			t.Fatal("CloneRemote did not rotate meta stamp_signing_key")
 		}
 	}
 
@@ -2438,7 +2447,7 @@ func TestCloneRemoteBackgroundPausedAtUsesWallClock(t *testing.T) {
 	day0 := time.Date(2026, time.December, 1, 8, 50, 0, 0, time.UTC)
 	day20 := day0.Add(20 * 24 * time.Hour)
 	streamClk := clock.NewVirtual(fixupFixedClock{now: day20})
-	stream := captureValidCloneStream(t, streamClk)
+	stream, _ := captureValidCloneStream(t, streamClk)
 
 	cloneClk := clock.NewVirtual(fixupFixedClock{now: day0})
 	mem := vfs.NewMem()

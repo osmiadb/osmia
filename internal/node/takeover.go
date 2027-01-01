@@ -342,16 +342,23 @@ func planTakeoverIdentity(v *statemachine.View, identity ids.DatabaseHistory) ([
 		return nil, false, err
 	}
 	wantID := identity.Bytes()
-	if idFound && bytes.Equal(idRaw, wantID[:]) {
-		if !sigFound {
-			return nil, false, diskerr.Corrupted(errors.New("takeover meta has database_id without stamp_signing_key"))
-		}
-		if _, err := stamp.DecodeSigningKey(sigRaw); err != nil {
+	var prev opt.Val[stamp.SigningKey]
+	switch {
+	case idFound && sigFound:
+		prevKey, err := stamp.DecodeSigningKey(sigRaw)
+		if err != nil {
 			return nil, false, diskerr.Corrupted(fmt.Errorf("decode stamp signing key from meta: %w", err))
 		}
-		return nil, true, nil
+		if bytes.Equal(idRaw, wantID[:]) {
+			return nil, true, nil
+		}
+		prev = opt.Some(prevKey)
+	case idFound:
+		return nil, false, diskerr.Corrupted(errors.New("takeover meta has database_id without stamp_signing_key"))
+	case sigFound:
+		return nil, false, diskerr.Corrupted(errors.New("takeover meta has stamp_signing_key without database_id"))
 	}
-	newKey, err := backup.NewDistinctSigningKey(sigRaw)
+	newKey, err := backup.NewDistinctSigningKey(prev)
 	if err != nil {
 		return nil, false, err
 	}

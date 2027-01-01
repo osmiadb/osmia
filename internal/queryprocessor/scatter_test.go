@@ -196,8 +196,7 @@ type multiRouter struct {
 	dataShards   []*instrumentedShard
 	byID         map[ids.ShardID]*instrumentedShard
 	placement    shardmap.Map
-	dbHistory    opt.Val[ids.DatabaseHistory]
-	stampKey     opt.Val[stamp.SigningKey]
+	identity     opt.Val[stamp.Identity]
 	catchUpErr   error
 	catchUpCalls []catchUpCall
 	onCatchUp    func(ctx context.Context) error
@@ -208,14 +207,16 @@ type multiRouter struct {
 	dropErr error
 }
 
-func (r *multiRouter) Meta() Shard                                   { return r.meta }
-func (r *multiRouter) Global() Shard                                 { return r.global }
-func (r *multiRouter) DatabaseHistory() opt.Val[ids.DatabaseHistory] { return r.dbHistory }
+func (r *multiRouter) Meta() Shard   { return r.meta }
+func (r *multiRouter) Global() Shard { return r.global }
+func (r *multiRouter) DatabaseHistory() opt.Val[ids.DatabaseHistory] {
+	return identityHistory(r.identity)
+}
 func (r *multiRouter) SignStamp(st ids.Stamp) (string, error) {
-	return signStampWith(r.dbHistory, r.stampKey, st)
+	return signStampWith(r.identity, st)
 }
 func (r *multiRouter) VerifyStamp(p stamp.Parsed) (ids.Stamp, error) {
-	return verifyStampWith(r.dbHistory, r.stampKey, p)
+	return verifyStampWith(r.identity, p)
 }
 func (r *multiRouter) ShardMapEpoch() ids.ShardMapEpoch { return r.placement.Epoch }
 func (r *multiRouter) Watches() (WatchRegistry, bool)   { return nil, false }
@@ -416,9 +417,9 @@ func newMultiEnvClocks(t testing.TB, clocks map[string]clock.Clock) *multiEnv {
 	if err != nil {
 		t.Fatalf("NewDatabaseHistory: %v", err)
 	}
-	testKey, err := randomStampSigningKey()
+	testIdent, err := randomStampIdentity(testDBHist)
 	if err != nil {
-		t.Fatalf("randomStampSigningKey: %v", err)
+		t.Fatalf("randomStampIdentity: %v", err)
 	}
 	router := &multiRouter{
 		meta:       meta,
@@ -426,8 +427,7 @@ func newMultiEnvClocks(t testing.TB, clocks map[string]clock.Clock) *multiEnv {
 		dataShards: dataShards,
 		byID:       byID,
 		placement:  shardmap.Default(),
-		dbHistory:  opt.Some(testDBHist),
-		stampKey:   opt.Some(testKey),
+		identity:   opt.Some(testIdent),
 	}
 
 	refEnv := newEnv(t, true)

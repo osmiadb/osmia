@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"math/rand/v2"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -257,8 +260,12 @@ func TestStampOrderIsomorphismAndPrefix(t *testing.T) {
 		samples = append(samples, ids.Stamp(rng.Uint64()))
 	}
 
+	type sampleEntry struct {
+		s   ids.Stamp
+		enc string
+	}
 	var refPrefix string
-	enc := make([]string, len(samples))
+	entries := make([]sampleEntry, len(samples))
 	for i, s := range samples {
 		tok, err := Encode(dh, key, s)
 		if err != nil {
@@ -277,15 +284,24 @@ func TestStampOrderIsomorphismAndPrefix(t *testing.T) {
 		if err != nil || got != s {
 			t.Fatalf("Verify(%d) = (%d, %v)", s, got, err)
 		}
-		enc[i] = tok
+		entries[i] = sampleEntry{s: s, enc: tok}
 	}
 
-	// Verify exact order isomorphism across all adjacent pairs after sorting by
-	// stamp, plus 10,000+ pseudo-random pairs.
-	for i := range len(samples) - 1 {
-		a, b := samples[i], samples[i+1]
-		if got, want := cmp.Compare(enc[i], enc[i+1]), cmp.Compare(a, b); got != want {
-			t.Fatalf("order mismatch for (%d, %d): ascii cmp=%d, stamp cmp=%d", a, b, got, want)
+	// Verify exact order isomorphism across 10,000+ unsorted pairs and across
+	// every adjacent pair after sorting by stamp.
+	for i := range len(entries) - 1 {
+		a, b := entries[i], entries[i+1]
+		if got, want := cmp.Compare(a.enc, b.enc), cmp.Compare(a.s, b.s); got != want {
+			t.Fatalf("random pair order mismatch for (%d, %d): ascii cmp=%d, stamp cmp=%d", a.s, b.s, got, want)
+		}
+	}
+	slices.SortFunc(entries, func(a, b sampleEntry) int {
+		return cmp.Compare(a.s, b.s)
+	})
+	for i := range len(entries) - 1 {
+		a, b := entries[i], entries[i+1]
+		if got, want := cmp.Compare(a.enc, b.enc), cmp.Compare(a.s, b.s); got != want {
+			t.Fatalf("adjacent order mismatch for (%d, %d): ascii cmp=%d, stamp cmp=%d", a.s, b.s, got, want)
 		}
 	}
 }
@@ -330,6 +346,187 @@ func TestSigningKeyRedaction(t *testing.T) {
 			out := fmt.Sprintf(verb, target.val)
 			if target.name == "direct" && out != "[REDACTED]" {
 				t.Errorf("fmt.Sprintf(%q, direct SigningKey) = %q, want [REDACTED]", verb, out)
+			}
+			for _, secret := range forbidden {
+				if bytes.Contains([]byte(out), []byte(secret)) {
+					t.Errorf("fmt.Sprintf(%q, %s) leaked key fragment %q in %q", verb, target.name, secret, out)
+				}
+			}
+		}
+	}
+}
+
+func TestGenerateSigningKey(t *testing.T) {
+	var zero [SigningKeySize]byte
+	prevBytes := testKeyBytes(0x11)
+	nextBytes := testKeyBytes(0x22)
+	prevKey := mustKey(t, prevBytes)
+
+	joinChunks := func(chunks ...[SigningKeySize]byte) io.Reader {
+		var buf bytes.Buffer
+		for _, c := range chunks {
+			buf.Write(c[:])
+		}
+		return &buf
+	}
+
+	if _, err := GenerateSigningKey(nil, opt.None[SigningKey]()); err == nil {
+		t.Fatal("GenerateSigningKey(nil) succeeded")
+	}
+	if _, err := GenerateSigningKey(joinChunks(nextBytes), opt.Some(SigningKey{})); err == nil {
+		t.Fatal("GenerateSigningKey with zero exclude succeeded")
+	}
+	if _, err := GenerateSigningKey(bytes.NewReader(nextBytes[:SigningKeySize-1]), opt.None[SigningKey]()); err == nil {
+		t.Fatal("GenerateSigningKey with short read succeeded")
+	}
+	if _, err := GenerateSigningKey(joinChunks(zero, zero, zero, zero), opt.None[SigningKey]()); err == nil {
+		t.Fatal("GenerateSigningKey with 4 zero chunks succeeded")
+	}
+	if _, err := GenerateSigningKey(joinChunks(prevBytes, prevBytes, prevBytes, prevBytes), opt.Some(prevKey)); err == nil {
+		t.Fatal("GenerateSigningKey with 4 excluded chunks succeeded")
+	}
+
+	for _, tc := range []struct {
+		name    string
+		r       io.Reader
+		exclude opt.Val[SigningKey]
+		want    [SigningKeySize]byte
+	}{
+		{"first_valid", joinChunks(nextBytes), opt.None[SigningKey](), nextBytes},
+		{"retry_after_zeros", joinChunks(zero, zero, zero, nextBytes), opt.None[SigningKey](), nextBytes},
+		{"retry_after_excluded", joinChunks(prevBytes, nextBytes), opt.Some(prevKey), nextBytes},
+		{"retry_after_excluded_three_times", joinChunks(prevBytes, prevBytes, prevBytes, nextBytes), opt.Some(prevKey), nextBytes},
+		{"retry_mixed_zero_and_excluded", joinChunks(zero, prevBytes, zero, nextBytes), opt.Some(prevKey), nextBytes},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := GenerateSigningKey(tc.r, tc.exclude)
+			if err != nil {
+				t.Fatalf("GenerateSigningKey(%s): %v", tc.name, err)
+			}
+			if got.Bytes() != tc.want {
+				t.Fatalf("GenerateSigningKey(%s) = %x, want %x", tc.name, got.Bytes(), tc.want)
+			}
+		})
+	}
+}
+
+func TestIdentitySignVerifyAndRedaction(t *testing.T) {
+	dh1 := testHistory(t, 1, 1)
+	dh2 := testHistory(t, 1, 2)
+	rawKey := [SigningKeySize]byte{
+		0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xba, 0xbe,
+		0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+		0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x10,
+		0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98,
+	}
+	key1 := mustKey(t, rawKey)
+	key2 := mustKey(t, testKeyBytes(99))
+
+	// Zero and half-set constructions are rejected.
+	if _, err := NewIdentity(ids.DatabaseHistory{}, key1); err == nil {
+		t.Fatal("NewIdentity accepted zero DatabaseHistory")
+	}
+	if _, err := NewIdentity(dh1, SigningKey{}); err == nil {
+		t.Fatal("NewIdentity accepted zero SigningKey")
+	}
+	var zeroID Identity
+	if zeroID.Valid() || zeroID.History() != (ids.DatabaseHistory{}) || zeroID.SigningKey().Bytes() != ([SigningKeySize]byte{}) {
+		t.Fatalf("zero Identity exposed non-zero state: valid=%v hist=%v", zeroID.Valid(), zeroID.History())
+	}
+	if _, err := zeroID.Sign(1); err == nil {
+		t.Fatal("zero Identity.Sign succeeded")
+	}
+	if _, err := zeroID.Verify(Parsed{}); err == nil {
+		t.Fatal("zero Identity.Verify succeeded")
+	}
+
+	id, err := NewIdentity(dh1, key1)
+	if err != nil {
+		t.Fatalf("NewIdentity: %v", err)
+	}
+	if !id.Valid() || id.History() != dh1 || id.SigningKey().Bytes() != rawKey {
+		t.Fatalf("NewIdentity accessors mismatch")
+	}
+
+	tok, err := id.Sign(12345)
+	if err != nil {
+		t.Fatalf("id.Sign: %v", err)
+	}
+	parsed, err := Parse(tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := id.Verify(parsed); err != nil || got != 12345 {
+		t.Fatalf("id.Verify(valid) = (%d, %v), want (12345, nil)", got, err)
+	}
+	if _, err := id.Verify(Parsed{}); !errors.Is(err, ErrInvalidStamp) {
+		t.Fatalf("id.Verify(zero) = %v, want ErrInvalidStamp", err)
+	}
+	// History mismatch takes precedence over signature mismatch even when signed
+	// with a different key.
+	wrongHistOtherKeyTok, err := Encode(dh2, key2, 12345)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongHistOtherKeyParsed, err := Parse(wrongHistOtherKeyTok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := id.Verify(wrongHistOtherKeyParsed); !errors.Is(err, ErrHistoryMismatch) {
+		t.Fatalf("id.Verify(wrong history + wrong key) = %v, want ErrHistoryMismatch", err)
+	}
+	wrongHistActiveKeyTok, err := Encode(dh2, key1, 12345)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongHistActiveKeyParsed, err := Parse(wrongHistActiveKeyTok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := id.Verify(wrongHistActiveKeyParsed); !errors.Is(err, ErrHistoryMismatch) {
+		t.Fatalf("id.Verify(wrong history + active key) = %v, want ErrHistoryMismatch", err)
+	}
+	badSigTok, err := Encode(dh1, key2, 12345)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badSigParsed, err := Parse(badSigTok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := id.Verify(badSigParsed); !errors.Is(err, ErrSignatureMismatch) {
+		t.Fatalf("id.Verify(bad signature) = %v, want ErrSignatureMismatch", err)
+	}
+
+	// Formatting Identity directly, inside structs, or inside opt.Val never
+	// leaks secret bytes.
+	type exportedWrap struct {
+		ID Identity
+	}
+	type unexportedWrap struct {
+		id Identity
+	}
+	forbidden := []string{
+		hex.EncodeToString(rawKey[:]),
+		hex.EncodeToString(rawKey[:4]),
+		hex.EncodeToString(rawKey[SigningKeySize-4:]),
+		strconv.Itoa(int(rawKey[0])) + " " + strconv.Itoa(int(rawKey[1])) + " " + strconv.Itoa(int(rawKey[2])),
+		string(rawKey[:8]),
+	}
+	verbs := []string{"%v", "%+v", "%#v", "%s", "%x", "%d"}
+	for _, target := range []struct {
+		name string
+		val  any
+	}{
+		{"direct", id},
+		{"exported_field", exportedWrap{ID: id}},
+		{"unexported_field", unexportedWrap{id: id}},
+		{"opt_val", opt.Some(id)},
+	} {
+		for _, verb := range verbs {
+			out := fmt.Sprintf(verb, target.val)
+			if target.name == "direct" && out != "[REDACTED]" {
+				t.Errorf("fmt.Sprintf(%q, direct Identity) = %q, want [REDACTED]", verb, out)
 			}
 			for _, secret := range forbidden {
 				if bytes.Contains([]byte(out), []byte(secret)) {

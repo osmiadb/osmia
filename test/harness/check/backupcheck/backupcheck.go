@@ -452,19 +452,19 @@ func CheckRestore(in Input) (retErr error) {
 		return nil
 	}
 	gotKeyRaw, gotKeyFound, gotKeyErr := readKey(gotMeta, keyspace.StampSigningKeyKey())
+	if cerr := gotMeta.Close(); cerr != nil {
+		return fmt.Errorf("backupcheck: close restored shard %q: %w", shardmap.MetaID, cerr)
+	}
 	if gotKeyErr != nil {
-		_ = gotMeta.Close()
 		in.Findings.AddViolation("OP-2", "read restored stamp_signing_key from meta: %v", gotKeyErr)
 		return nil
 	}
 	if !gotKeyFound {
-		_ = gotMeta.Close()
 		in.Findings.AddViolation("OP-2", "restored meta missing stamp_signing_key")
 		return nil
 	}
 	restoredKey, kerr := stamp.DecodeSigningKey(gotKeyRaw)
 	if kerr != nil {
-		_ = gotMeta.Close()
 		in.Findings.AddViolation("OP-2", "decode restored stamp_signing_key from meta: %v", kerr)
 		return nil
 	}
@@ -473,7 +473,6 @@ func CheckRestore(in Input) (retErr error) {
 	}
 
 	if err := applyModelFixup(refMachines, finalShards, in.NewHistory, restoredKey, in.Mode, in.FixupFinishedAt); err != nil {
-		_ = gotMeta.Close()
 		in.Findings.AddViolation("OP-2", "apply independent fixup model: %v", err)
 		return nil
 	}
@@ -514,21 +513,16 @@ func CheckRestore(in Input) (retErr error) {
 			continue
 		}
 		dst := filepath.Join("restored", "shards", string(sid))
-		var gotM *statemachine.Machine
-		if sid == shardmap.MetaID {
-			gotM = gotMeta
-		} else {
+		if sid != shardmap.MetaID {
 			src := filepath.Join(restoredShardsDir, string(sid))
 			if err := copyDirToMem(in.RestoredFS, src, restoredMem, dst); err != nil {
-				_ = gotMeta.Close()
 				return fmt.Errorf("backupcheck: copy shard %q to mem: %w", sid, err)
 			}
-			var oerr error
-			gotM, oerr = openInspectMachine(restoredMem, dst, false)
-			if oerr != nil {
-				in.Findings.AddViolation("OP-2", "open restored shard %q: %v", sid, oerr)
-				continue
-			}
+		}
+		gotM, oerr := openInspectMachine(restoredMem, dst, sid == shardmap.MetaID)
+		if oerr != nil {
+			in.Findings.AddViolation("OP-2", "open restored shard %q: %v", sid, oerr)
+			continue
 		}
 		compareShard(in.Findings, sid, refMachines[sid], gotM, restoredMem, dst)
 		if sid == shardmap.MetaID {

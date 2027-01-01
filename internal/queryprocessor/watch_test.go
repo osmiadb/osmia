@@ -207,18 +207,21 @@ func (r *fakeWatchRegistry) Kill(id ids.WatchID) bool {
 
 type watchRouterWrapper struct {
 	ShardRouter
-	reg       WatchRegistry
-	epoch     atomic.Uint64
-	dbHistory opt.Val[ids.DatabaseHistory]
-	stampKey  opt.Val[stamp.SigningKey]
+	reg      WatchRegistry
+	epoch    atomic.Uint64
+	identity opt.Val[stamp.Identity]
 }
 
 func newWatchRouterWrapper(base ShardRouter, reg WatchRegistry) *watchRouterWrapper {
-	sk, err := randomStampSigningKey()
-	if err != nil {
-		panic(err)
+	ident := opt.None[stamp.Identity]()
+	if dh, ok := base.DatabaseHistory().Get(); ok {
+		id, err := randomStampIdentity(dh)
+		if err != nil {
+			panic(err)
+		}
+		ident = opt.Some(id)
 	}
-	w := &watchRouterWrapper{ShardRouter: base, reg: reg, dbHistory: base.DatabaseHistory(), stampKey: opt.Some(sk)}
+	w := &watchRouterWrapper{ShardRouter: base, reg: reg, identity: ident}
 	w.epoch.Store(uint64(base.ShardMapEpoch()))
 	return w
 }
@@ -227,12 +230,14 @@ func (w *watchRouterWrapper) Watches() (WatchRegistry, bool) { return w.reg, w.r
 func (w *watchRouterWrapper) ShardMapEpoch() ids.ShardMapEpoch {
 	return ids.ShardMapEpoch(w.epoch.Load())
 }
-func (w *watchRouterWrapper) DatabaseHistory() opt.Val[ids.DatabaseHistory] { return w.dbHistory }
+func (w *watchRouterWrapper) DatabaseHistory() opt.Val[ids.DatabaseHistory] {
+	return identityHistory(w.identity)
+}
 func (w *watchRouterWrapper) SignStamp(st ids.Stamp) (string, error) {
-	return signStampWith(w.dbHistory, w.stampKey, st)
+	return signStampWith(w.identity, st)
 }
 func (w *watchRouterWrapper) VerifyStamp(p stamp.Parsed) (ids.Stamp, error) {
-	return verifyStampWith(w.dbHistory, w.stampKey, p)
+	return verifyStampWith(w.identity, p)
 }
 
 func readAuthSnapshot(t *testing.T, p *Processor) authz.Snapshot {

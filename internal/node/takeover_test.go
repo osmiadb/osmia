@@ -1228,30 +1228,58 @@ func readMetaSigningKey(t *testing.T, n *Node) [stamp.SigningKeySize]byte {
 }
 
 func TestTakeoverRetryMissingSigningKeyCorrupted(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "data")
-	n1, oldDH := seedTakeoverTestDir(t, dir, nil, "")
-	newDH, recEnv := makeWonRecordFile(t, nil, oldDH, `file dir="/tmp/b"`, false)
-	rawNew := newDH.Bytes()
-	if err := commitMutationsOnShard(t.Context(), n1, n1.meta, []logentry.Mutation{
-		logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: rawNew[:]},
-		logentry.TableDelete{Key: keyspace.StampSigningKeyKey()},
-	}, false); err != nil {
-		_ = n1.Close(context.Background(), false)
-		t.Fatal(err)
+	var zeroKey [stamp.SigningKeySize]byte
+	var shortKey [stamp.SigningKeySize - 1]byte
+	for i := range shortKey {
+		shortKey[i] = byte(i + 1)
 	}
-	if err := n1.Close(context.Background(), true); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, backup.RecordFile), recEnv, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	h2, _, _ := testHalter()
-	n2, err := Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h2.Stop}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = n2.Close(context.Background(), false) }()
-	if _, err := n2.Lead(t.Context()); !errors.Is(err, diskerr.ErrDataCorrupted) {
-		t.Fatalf("Lead with won 0x24 and missing 0x2d = %v, want ErrDataCorrupted", err)
+	for _, tc := range []struct {
+		name  string
+		wonID bool
+		mut   logentry.Mutation
+	}{
+		{"won_id_missing_key", true, logentry.TableDelete{Key: keyspace.StampSigningKeyKey()}},
+		{"won_id_zero_key", true, logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: zeroKey[:]}},
+		{"won_id_short_key", true, logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: shortKey[:]}},
+		{"old_id_missing_key", false, logentry.TableDelete{Key: keyspace.StampSigningKeyKey()}},
+		{"old_id_zero_key", false, logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: zeroKey[:]}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "data")
+			n1, oldDH := seedTakeoverTestDir(t, dir, nil, "")
+			newDH, recEnv := makeWonRecordFile(t, nil, oldDH, `file dir="/tmp/b"`, false)
+			var muts []logentry.Mutation
+			if tc.wonID {
+				rawNew := newDH.Bytes()
+				muts = append(muts, logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: rawNew[:]})
+			}
+			muts = append(muts, tc.mut)
+			if err := commitMutationsOnShard(t.Context(), n1, n1.meta, muts, false); err != nil {
+				_ = n1.Close(context.Background(), false)
+				t.Fatal(err)
+			}
+			if err := n1.Close(context.Background(), true); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, backup.RecordFile), recEnv, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			h2, _, _ := testHalter()
+			n2, err := Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h2.Stop}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = n2.Close(context.Background(), false) }()
+			if _, err := n2.Lead(t.Context()); !errors.Is(err, diskerr.ErrDataCorrupted) {
+				t.Fatalf("Lead(%s) = %v, want ErrDataCorrupted", tc.name, err)
+			}
+			wonOpt, werr := backup.LoadWonTakeover(n2.records)
+			if werr != nil {
+				t.Fatalf("LoadWonTakeover(%s): %v", tc.name, werr)
+			}
+			if !wonOpt.IsSome() {
+				t.Fatalf("LoadWonTakeover(%s) returned None; corrupt takeover consumed the won record", tc.name)
+			}
+		})
 	}
 }

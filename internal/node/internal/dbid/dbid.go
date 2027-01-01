@@ -3,7 +3,7 @@
 // stamp_signing_key keys.
 //
 // Invariants:
-//   - All fields of Store are unexported; mu guards id and key across
+//   - All fields of Store are unexported; mu guards identity across
 //     LoadOrInit, Get, SignStamp, and VerifyStamp.
 //   - Store holds no View field and SignStamp/VerifyStamp accept no View
 //     parameter, guaranteeing zero Meta KV reads when signing or verifying.
@@ -19,7 +19,6 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
-	"io"
 	"sync"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -63,36 +62,14 @@ func Random(context.Context) (ids.DatabaseHistory, error) {
 
 // RandomSigningKey returns a new non-zero 32-byte SigningKey from crypto/rand.
 func RandomSigningKey(context.Context) (stamp.SigningKey, error) {
-	return GenerateSigningKey(rand.Reader)
+	return stamp.GenerateSigningKey(rand.Reader, opt.None[stamp.SigningKey]())
 }
 
-// GenerateSigningKey reads 32 bytes from r and returns a non-zero SigningKey,
-// retrying up to 4 times if r yields all zeros.
-func GenerateSigningKey(r io.Reader) (stamp.SigningKey, error) {
-	if r == nil {
-		return stamp.SigningKey{}, errors.New("generate stamp signing key: reader is nil")
-	}
-	var raw [stamp.SigningKeySize]byte
-	var lastErr error
-	for range 4 {
-		if _, err := io.ReadFull(r, raw[:]); err != nil {
-			return stamp.SigningKey{}, fmt.Errorf("generate stamp signing key: %w", err)
-		}
-		sk, err := stamp.DecodeSigningKey(raw[:])
-		if err == nil {
-			return sk, nil
-		}
-		lastErr = err
-	}
-	return stamp.SigningKey{}, fmt.Errorf("generate stamp signing key: %w", lastErr)
-}
-
-// Store holds the DatabaseHistory and stamp SigningKey once loaded or
+// Store holds the bound DatabaseHistory and stamp SigningKey once loaded or
 // initialized on Meta. Every field is unexported and no View is retained.
 type Store struct {
-	mu  sync.Mutex
-	id  opt.Val[ids.DatabaseHistory]
-	key opt.Val[stamp.SigningKey]
+	mu       sync.Mutex
+	identity opt.Val[stamp.Identity]
 }
 
 // New returns an empty Store with no DatabaseHistory or SigningKey loaded yet.
@@ -103,46 +80,49 @@ func New() *Store { return &Store{} }
 func (s *Store) Get() opt.Val[ids.DatabaseHistory] {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.id
+	if id, ok := s.identity.Get(); ok {
+		return opt.Some(id.History())
+	}
+	return opt.None[ids.DatabaseHistory]()
 }
 
-// SignStamp encodes and signs st under the cached DatabaseHistory and
-// SigningKey without reading Meta KV.
+// SignStamp encodes and signs st under the cached Identity without reading
+// Meta KV.
 func (s *Store) SignStamp(st ids.Stamp) (string, error) {
 	s.mu.Lock()
-	idOpt, keyOpt := s.id, s.key
+	idOpt := s.identity
 	s.mu.Unlock()
-	id, hasID := idOpt.Get()
-	sk, hasKey := keyOpt.Get()
-	if !hasID || !hasKey {
+	id, ok := idOpt.Get()
+	if !ok {
 		return "", errors.New("sign stamp: database identity and signing key are not loaded")
 	}
-	return stamp.Encode(id, sk, st)
+	return id.Sign(st)
 }
 
-// VerifyStamp verifies p against the cached DatabaseHistory (returning
-// WATERMARK_INVALID on mismatch) and SigningKey (returning INVALID_VALUE on
-// invalid format or signature mismatch) without reading Meta KV.
+// VerifyStamp verifies p against the cached Identity (returning
+// WATERMARK_INVALID on history mismatch and INVALID_VALUE on invalid format or
+// signature mismatch) without reading Meta KV.
 func (s *Store) VerifyStamp(p stamp.Parsed) (ids.Stamp, error) {
 	s.mu.Lock()
-	idOpt, keyOpt := s.id, s.key
+	idOpt := s.identity
 	s.mu.Unlock()
-	id, hasID := idOpt.Get()
-	sk, hasKey := keyOpt.Get()
-	if !hasID || !hasKey {
+	id, ok := idOpt.Get()
+	if !ok {
 		return 0, errors.New("verify stamp: database identity and signing key are not loaded")
 	}
-	if !p.Valid() {
-		return 0, dberr.New(reasons.InvalidValue, "stamp token is invalid")
-	}
-	if p.DatabaseHistory() != id {
+	st, err := id.Verify(p)
+	switch {
+	case err == nil:
+		return st, nil
+	case errors.Is(err, stamp.ErrHistoryMismatch):
 		return 0, dberr.New(reasons.WatermarkInvalid, "stamp database history does not match this database")
-	}
-	st, err := p.Verify(sk)
-	if err != nil {
+	case errors.Is(err, stamp.ErrInvalidStamp):
+		return 0, dberr.New(reasons.InvalidValue, "stamp token is invalid")
+	case errors.Is(err, stamp.ErrSignatureMismatch):
 		return 0, dberr.New(reasons.InvalidValue, "stamp signature is invalid")
+	default:
+		return 0, err
 	}
-	return st, nil
 }
 
 // LoadOrInit reads keyspace.DatabaseIdKey and keyspace.StampSigningKeyKey from
@@ -161,8 +141,9 @@ func (s *Store) LoadOrInit(ctx context.Context, view View, committer Committer) 
 		return ids.DatabaseHistory{}, gerr
 	}
 	var (
-		id ids.DatabaseHistory
-		sk stamp.SigningKey
+		id    ids.DatabaseHistory
+		sk    stamp.SigningKey
+		ident stamp.Identity
 	)
 	switch {
 	case idFound && sigFound:
@@ -174,6 +155,10 @@ func (s *Store) LoadOrInit(ctx context.Context, view View, committer Committer) 
 		sk, err = stamp.DecodeSigningKey(sigVal)
 		if err != nil {
 			return ids.DatabaseHistory{}, diskerr.Corrupted(fmt.Errorf("decode stamp signing key from meta: %w", err))
+		}
+		ident, err = stamp.NewIdentity(id, sk)
+		if err != nil {
+			return ids.DatabaseHistory{}, diskerr.Corrupted(fmt.Errorf("build stamp identity from meta: %w", err))
 		}
 	case idFound:
 		return ids.DatabaseHistory{}, diskerr.Corrupted(errors.New("meta has database_id without stamp_signing_key"))
@@ -191,17 +176,15 @@ func (s *Store) LoadOrInit(ctx context.Context, view View, committer Committer) 
 		if err != nil {
 			return ids.DatabaseHistory{}, err
 		}
-		if err := id.Validate(); err != nil {
-			return ids.DatabaseHistory{}, fmt.Errorf("create initial database history: %w", err)
-		}
 		sk, err = committer.NewSigningKey(ctx)
 		if err != nil {
 			return ids.DatabaseHistory{}, err
 		}
-		rawKey := sk.Bytes()
-		if rawKey == ([stamp.SigningKeySize]byte{}) {
-			return ids.DatabaseHistory{}, errors.New("create initial database history: signing key is invalid")
+		ident, err = stamp.NewIdentity(id, sk)
+		if err != nil {
+			return ids.DatabaseHistory{}, fmt.Errorf("create initial database history: %w", err)
 		}
+		rawKey := sk.Bytes()
 		rawID := id.Bytes()
 		unexpected := func(ans commitrequest.Answer) error {
 			if ans.Err != nil {
@@ -235,8 +218,7 @@ func (s *Store) LoadOrInit(ctx context.Context, view View, committer Committer) 
 		}
 	}
 	s.mu.Lock()
-	s.id = opt.Some(id)
-	s.key = opt.Some(sk)
+	s.identity = opt.Some(ident)
 	s.mu.Unlock()
 	return id, nil
 }

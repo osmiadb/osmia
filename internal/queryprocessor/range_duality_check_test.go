@@ -998,16 +998,17 @@ func rdErrorMetadata(t *testing.T, e *dberr.Error) map[string]string {
 
 type rdSharedHistoryRouter struct {
 	ShardRouter
-	dbHistory opt.Val[ids.DatabaseHistory]
-	stampKey  opt.Val[stamp.SigningKey]
+	identity opt.Val[stamp.Identity]
 }
 
-func (r rdSharedHistoryRouter) DatabaseHistory() opt.Val[ids.DatabaseHistory] { return r.dbHistory }
+func (r rdSharedHistoryRouter) DatabaseHistory() opt.Val[ids.DatabaseHistory] {
+	return identityHistory(r.identity)
+}
 func (r rdSharedHistoryRouter) SignStamp(st ids.Stamp) (string, error) {
-	return signStampWith(r.dbHistory, r.stampKey, st)
+	return signStampWith(r.identity, st)
 }
 func (r rdSharedHistoryRouter) VerifyStamp(p stamp.Parsed) (ids.Stamp, error) {
-	return verifyStampWith(r.dbHistory, r.stampKey, p)
+	return verifyStampWith(r.identity, p)
 }
 
 type rdDirectSnapshot struct {

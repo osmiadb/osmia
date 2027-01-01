@@ -139,6 +139,7 @@ func TestApplyPreStartFixupAuthClearingByMode(t *testing.T) {
 	for _, tc := range modes {
 		t.Run(tc.name, func(t *testing.T) {
 			mem, _ := stageFourShardDB(t, oldID, tBase, byShard)
+			srcKey := readMetaSigningKeyBytes(t, mem, "/stage/shards/meta")
 			if _, err := ApplyPreStartFixup(mem, "/stage", allShards, newHistory, tc.mode, fixed); err != nil {
 				t.Fatalf("ApplyPreStartFixup: %v", err)
 			}
@@ -194,6 +195,8 @@ func TestApplyPreStartFixupAuthClearingByMode(t *testing.T) {
 						t.Errorf("meta stamp_signing_key = (found=%v, err=%v), want present", foundSig, sigErr)
 					} else if _, derr := stamp.DecodeSigningKey(rawSig); derr != nil {
 						t.Errorf("meta stamp_signing_key invalid: %v", derr)
+					} else if bytes.Equal(rawSig, srcKey[:]) {
+						t.Error("meta stamp_signing_key was not rotated")
 					}
 					ctrl, cerr := catalog.Get(v.Get).ControlState()
 					if cerr != nil {

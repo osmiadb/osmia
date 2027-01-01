@@ -135,7 +135,7 @@ func TestRestoreAndCloneOnMountPointAndIncompleteSource(t *testing.T) {
 
 	t.Run("clone_remote_into_mount_with_lost_found", func(t *testing.T) {
 		clk := h.clk
-		frames := captureValidCloneStream(t, clk)
+		frames, _ := captureValidCloneStream(t, clk)
 		dstFS := vfs.NewMem()
 		dst := "/mnt/remote-cloned"
 		if err := vfs.MkdirAll(dstFS, filepath.Join(dst, "lost+found")); err != nil {

@@ -145,20 +145,30 @@ func TestStoreLoadOrInitPersistsLoadsAndRejectsCorruption(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	otherTok, err := stamp.Encode(otherDH, wantKey, 12345)
-	if err != nil {
-		t.Fatal(err)
-	}
-	otherParsed, err := stamp.Parse(otherTok)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.VerifyStamp(otherParsed); err == nil {
-		t.Fatal("VerifyStamp(wrong history) unexpectedly succeeded")
-	} else if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() != reasons.WatermarkInvalid {
-		t.Fatalf("VerifyStamp(wrong history) = %v, want WATERMARK_INVALID", err)
-	}
 	otherKey := testKey(t, 77)
+	// Wrong history signed with a rotated (different) key must still return
+	// WATERMARK_INVALID rather than INVALID_VALUE.
+	for _, tc := range []struct {
+		name string
+		key  stamp.SigningKey
+	}{
+		{"rotated_key", otherKey},
+		{"active_key", wantKey},
+	} {
+		otherTok, err := stamp.Encode(otherDH, tc.key, 12345)
+		if err != nil {
+			t.Fatal(err)
+		}
+		otherParsed, err := stamp.Parse(otherTok)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.VerifyStamp(otherParsed); err == nil {
+			t.Fatalf("VerifyStamp(wrong history, %s) unexpectedly succeeded", tc.name)
+		} else if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() != reasons.WatermarkInvalid {
+			t.Fatalf("VerifyStamp(wrong history, %s) = %v, want WATERMARK_INVALID", tc.name, err)
+		}
+	}
 	badSigTok, err := stamp.Encode(dh1, otherKey, 12345)
 	if err != nil {
 		t.Fatal(err)
@@ -333,11 +343,12 @@ func TestStoreLoadOrInitPersistsLoadsAndRejectsCorruption(t *testing.T) {
 		t.Fatalf("LoadOrInit existing with NewID/NewSigningKey = (%v, %v, called=%v), want (%v, nil, false)", got, err, called, dhExisting)
 	}
 
-	// GenerateSigningKey rejects nil reader and persistent all-zero reader.
-	if _, err := GenerateSigningKey(nil); err == nil {
-		t.Fatal("GenerateSigningKey(nil) succeeded")
+	// RandomSigningKey returns a valid non-zero key from crypto/rand.
+	rk, err := RandomSigningKey(t.Context())
+	if err != nil {
+		t.Fatalf("RandomSigningKey: %v", err)
 	}
-	if _, err := GenerateSigningKey(bytes.NewReader(make([]byte, 256))); err == nil {
-		t.Fatal("GenerateSigningKey(all zeros) succeeded")
+	if rk.Bytes() == ([stamp.SigningKeySize]byte{}) {
+		t.Fatal("RandomSigningKey returned all zeros")
 	}
 }

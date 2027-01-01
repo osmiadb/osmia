@@ -72,32 +72,35 @@ func (a *noCommitPosAdjudicator) Commit(ctx context.Context, req commitrequest.R
 
 type mutableDBRouter struct {
 	ShardRouter
-	dbHistory atomic.Pointer[opt.Val[ids.DatabaseHistory]]
-	stampKey  opt.Val[stamp.SigningKey]
-	epoch     atomic.Uint64
+	identity atomic.Pointer[opt.Val[stamp.Identity]]
+	epoch    atomic.Uint64
 }
 
 func newMutableDBRouter(base ShardRouter, dbHistory opt.Val[ids.DatabaseHistory], epoch ids.ShardMapEpoch) *mutableDBRouter {
-	sk, err := randomStampSigningKey()
-	if err != nil {
-		panic(err)
+	ident := opt.None[stamp.Identity]()
+	if dh, ok := dbHistory.Get(); ok {
+		id, err := randomStampIdentity(dh)
+		if err != nil {
+			panic(err)
+		}
+		ident = opt.Some(id)
 	}
-	r := &mutableDBRouter{ShardRouter: base, stampKey: opt.Some(sk)}
-	r.dbHistory.Store(&dbHistory)
+	r := &mutableDBRouter{ShardRouter: base}
+	r.identity.Store(&ident)
 	r.epoch.Store(uint64(epoch))
 	return r
 }
 
 func (r *mutableDBRouter) DatabaseHistory() opt.Val[ids.DatabaseHistory] {
-	return *r.dbHistory.Load()
+	return identityHistory(*r.identity.Load())
 }
 
 func (r *mutableDBRouter) SignStamp(st ids.Stamp) (string, error) {
-	return signStampWith(*r.dbHistory.Load(), r.stampKey, st)
+	return signStampWith(*r.identity.Load(), st)
 }
 
 func (r *mutableDBRouter) VerifyStamp(p stamp.Parsed) (ids.Stamp, error) {
-	return verifyStampWith(*r.dbHistory.Load(), r.stampKey, p)
+	return verifyStampWith(*r.identity.Load(), p)
 }
 
 func (r *mutableDBRouter) ShardMapEpoch() ids.ShardMapEpoch {

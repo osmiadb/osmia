@@ -15,12 +15,15 @@
 //   - SigningKey stores its secret bytes inside an unexported closure so fmt
 //     verbs never expose raw key bytes (even inside unexported struct fields or
 //     opt.Val[SigningKey]) and == comparison is rejected at compile time.
+//   - Identity binds a validated ids.DatabaseHistory and SigningKey as one
+//     value so callers cannot hold a half-set pair, and redacts formatting.
 //   - Parsed keeps ids.Stamp unexported and only returns it from Verify after
 //     constant-time HMAC-SHA256 verification under a valid SigningKey.
-//   - Zero-value SigningKey{} and Parsed{} are rejected by Encode, Verify, and
-//     CheckAfterStampRange does not accept stamps whose +1 microsecond
-//     successor overflows signed int64 nanoseconds.
-//   - This package never reads crypto/rand; callers generate secret keys.
+//   - Zero-value SigningKey{}, Identity{}, and Parsed{} are rejected by Encode,
+//     Sign, and Verify. CheckAfterStampRange does not accept stamps whose +1
+//     microsecond successor overflows signed int64 nanoseconds.
+//   - This package never reads crypto/rand; callers pass an io.Reader (such as
+//     crypto/rand.Reader) to GenerateSigningKey.
 package stamp
 
 import (
@@ -33,6 +36,7 @@ import (
 	"math"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 const (
@@ -67,14 +71,22 @@ const (
 )
 
 var (
+	// ErrInvalidStamp reports that a stamp token was not produced by Parse or
+	// carries an invalid database history.
+	ErrInvalidStamp = errors.New("stamp token is invalid")
+	// ErrHistoryMismatch reports that a parsed stamp belongs to a different
+	// database history than the active Identity.
+	ErrHistoryMismatch = errors.New("stamp database history does not match")
+	// ErrSignatureMismatch reports that a parsed stamp failed HMAC-SHA256
+	// verification under the active signing key.
+	ErrSignatureMismatch = errors.New("stamp signature is invalid")
+
 	errSigningKeyLen   = errors.New("decode stamp signing key: invalid length, want 32 bytes")
 	errSigningKeyZero  = errors.New("decode stamp signing key: key must not be all zeros")
 	errSigningKeyUnset = errors.New("stamp signing key is invalid")
 	errStampLen        = errors.New("parse stamp: invalid length")
 	errStampPrefix     = errors.New("parse stamp: invalid version prefix")
 	errStampHex        = errors.New("parse stamp: invalid lowercase hex character")
-	errStampInvalid    = errors.New("stamp is invalid")
-	errStampBadSig     = errors.New("verify stamp: signature mismatch")
 )
 
 // SigningKey holds a validated non-zero 32-byte HMAC-SHA256 secret key inside
@@ -126,6 +138,118 @@ func (SigningKey) GoString() string { return "[REDACTED]" }
 // Format redacts the key material for all fmt verbs.
 func (SigningKey) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, "[REDACTED]") }
 
+// GenerateSigningKey reads SigningKeySize bytes from r and returns a validated
+// non-zero SigningKey, retrying up to 4 times if r yields all zeros or a key
+// equal to exclude when exclude is present.
+func GenerateSigningKey(r io.Reader, exclude opt.Val[SigningKey]) (SigningKey, error) {
+	if r == nil {
+		return SigningKey{}, errors.New("generate stamp signing key: reader is nil")
+	}
+	var excluded [SigningKeySize]byte
+	hasExclude := false
+	if prev, ok := exclude.Get(); ok {
+		var err error
+		excluded, err = prev.validBytes()
+		if err != nil {
+			return SigningKey{}, fmt.Errorf("generate stamp signing key: excluded key: %w", err)
+		}
+		hasExclude = true
+	}
+	var raw [SigningKeySize]byte
+	var lastErr error
+	for range 4 {
+		if _, err := io.ReadFull(r, raw[:]); err != nil {
+			return SigningKey{}, fmt.Errorf("generate stamp signing key: %w", err)
+		}
+		sk, err := DecodeSigningKey(raw[:])
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if hasExclude && raw == excluded {
+			lastErr = errors.New("generated key matched excluded signing key")
+			continue
+		}
+		return sk, nil
+	}
+	return SigningKey{}, fmt.Errorf("generate stamp signing key: %w", lastErr)
+}
+
+// Identity binds a validated ids.DatabaseHistory with its active SigningKey.
+// A zero Identity{} is invalid and rejected by Sign and Verify. Formatting
+// verbs always print "[REDACTED]".
+type Identity struct {
+	history ids.DatabaseHistory
+	key     SigningKey
+	valid   bool
+}
+
+// NewIdentity validates history and key and returns their bound Identity.
+func NewIdentity(history ids.DatabaseHistory, key SigningKey) (Identity, error) {
+	if err := history.Validate(); err != nil {
+		return Identity{}, fmt.Errorf("stamp identity: %w", err)
+	}
+	if _, err := key.validBytes(); err != nil {
+		return Identity{}, fmt.Errorf("stamp identity: %w", err)
+	}
+	return Identity{history: history, key: key, valid: true}, nil
+}
+
+// Valid reports whether id was constructed by NewIdentity rather than a zero
+// value.
+func (id Identity) Valid() bool { return id.valid }
+
+// History returns the bound ids.DatabaseHistory, or the zero value when id is
+// invalid.
+func (id Identity) History() ids.DatabaseHistory {
+	if !id.valid {
+		return ids.DatabaseHistory{}
+	}
+	return id.history
+}
+
+// SigningKey returns the bound SigningKey, or the zero value when id is
+// invalid.
+func (id Identity) SigningKey() SigningKey {
+	if !id.valid {
+		return SigningKey{}
+	}
+	return id.key
+}
+
+// Sign encodes and signs st under id.
+func (id Identity) Sign(st ids.Stamp) (string, error) {
+	if !id.valid {
+		return "", errors.New("sign stamp: stamp identity is invalid")
+	}
+	return Encode(id.history, id.key, st)
+}
+
+// Verify checks p's validity, database history, and HMAC-SHA256 signature in
+// that order against id, returning ErrInvalidStamp, ErrHistoryMismatch, or
+// ErrSignatureMismatch on failure.
+func (id Identity) Verify(p Parsed) (ids.Stamp, error) {
+	if !id.valid {
+		return 0, errors.New("verify stamp: stamp identity is invalid")
+	}
+	if !p.Valid() {
+		return 0, ErrInvalidStamp
+	}
+	if p.DatabaseHistory() != id.history {
+		return 0, ErrHistoryMismatch
+	}
+	return p.Verify(id.key)
+}
+
+// String redacts the identity.
+func (Identity) String() string { return "[REDACTED]" }
+
+// GoString redacts the identity.
+func (Identity) GoString() string { return "[REDACTED]" }
+
+// Format redacts the identity for all fmt verbs.
+func (Identity) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, "[REDACTED]") }
+
 // Parsed holds a lexically valid stamp whose signature has not been verified.
 // Call Verify with the active SigningKey to obtain the ids.Stamp value.
 type Parsed struct {
@@ -152,19 +276,19 @@ func (p Parsed) DatabaseHistory() ids.DatabaseHistory {
 // returns the authenticated ids.Stamp.
 func (p Parsed) Verify(key SigningKey) (ids.Stamp, error) {
 	if !p.valid {
-		return 0, errStampInvalid
+		return 0, ErrInvalidStamp
 	}
 	secret, err := key.validBytes()
 	if err != nil {
 		return 0, err
 	}
 	if err := p.history.Validate(); err != nil {
-		return 0, errStampInvalid
+		return 0, ErrInvalidStamp
 	}
 	var expected [sha256.Size]byte
 	computeMAC(&expected, secret, p.history.Bytes(), p.ordered)
 	if !hmac.Equal(expected[:], p.sig[:]) {
-		return 0, errStampBadSig
+		return 0, ErrSignatureMismatch
 	}
 	return p.stamp, nil
 }

@@ -93,12 +93,11 @@ func (a *sharedConflictAlone) Commit(ctx context.Context, req commitrequest.Requ
 }
 
 type twoShardRouter struct {
-	global    twoShardEntry
-	tenant    twoShardEntry
-	dbHistory opt.Val[ids.DatabaseHistory]
-	stampKey  opt.Val[stamp.SigningKey]
-	epoch     ids.ShardMapEpoch
-	catchUp   func(ctx context.Context, minVer logentry.LSN, shardIDs ...ids.ShardID) error
+	global   twoShardEntry
+	tenant   twoShardEntry
+	identity opt.Val[stamp.Identity]
+	epoch    ids.ShardMapEpoch
+	catchUp  func(ctx context.Context, minVer logentry.LSN, shardIDs ...ids.ShardID) error
 }
 
 type twoShardEntry struct {
@@ -116,15 +115,17 @@ func (e twoShardEntry) BeginInFlight(mode SlotAdmission) (func(), error) {
 	return e.proc.BeginSlot(mode)
 }
 
-func (r *twoShardRouter) Meta() Shard                                   { return r.global }
-func (r *twoShardRouter) Global() Shard                                 { return r.global }
-func (r *twoShardRouter) DataShards() []Shard                           { return []Shard{r.tenant} }
-func (r *twoShardRouter) DatabaseHistory() opt.Val[ids.DatabaseHistory] { return r.dbHistory }
+func (r *twoShardRouter) Meta() Shard         { return r.global }
+func (r *twoShardRouter) Global() Shard       { return r.global }
+func (r *twoShardRouter) DataShards() []Shard { return []Shard{r.tenant} }
+func (r *twoShardRouter) DatabaseHistory() opt.Val[ids.DatabaseHistory] {
+	return identityHistory(r.identity)
+}
 func (r *twoShardRouter) SignStamp(st ids.Stamp) (string, error) {
-	return signStampWith(r.dbHistory, r.stampKey, st)
+	return signStampWith(r.identity, st)
 }
 func (r *twoShardRouter) VerifyStamp(p stamp.Parsed) (ids.Stamp, error) {
-	return verifyStampWith(r.dbHistory, r.stampKey, p)
+	return verifyStampWith(r.identity, p)
 }
 func (r *twoShardRouter) ShardMapEpoch() ids.ShardMapEpoch {
 	if r.epoch == 0 {
@@ -290,11 +291,11 @@ func startTwoShards(t *testing.T, c twoShards) (*Processor, *Processor, *twoShar
 	if err != nil {
 		t.Fatalf("NewDatabaseHistory: %v", err)
 	}
-	sk, err := randomStampSigningKey()
+	ident, err := randomStampIdentity(dbHist)
 	if err != nil {
-		t.Fatalf("randomStampSigningKey: %v", err)
+		t.Fatalf("randomStampIdentity: %v", err)
 	}
-	router := &twoShardRouter{dbHistory: opt.Some(dbHist), stampKey: opt.Some(sk), epoch: shardmap.Default().Epoch}
+	router := &twoShardRouter{identity: opt.Some(ident), epoch: shardmap.Default().Epoch}
 
 	makeShard := func(id string, c twoShards, ref Ref) *Processor {
 		var e *env

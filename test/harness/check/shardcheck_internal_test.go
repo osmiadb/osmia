@@ -357,6 +357,57 @@ func TestCheckShardPlacementReportsMisplacedTenantFence(t *testing.T) {
 	}
 }
 
+func TestCheckShardPlacementReportsMisplacedStampSigningKey(t *testing.T) {
+	smBytes, err := shardmap.Marshal(shardmap.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sigKey := keyspace.StampSigningKeyKey()
+	sigVal := make([]byte, 32)
+	for i := range sigVal {
+		sigVal[i] = byte(i + 1)
+	}
+	tenantShard := shardmap.DataShardID(1)
+	layers := func() map[ids.ShardID]history.Model {
+		return map[ids.ShardID]history.Model{
+			shardmap.MetaID:   {Tables: map[string]string{string(keyspace.ShardMapKey()): string(smBytes)}},
+			shardmap.GlobalID: {Tables: map[string]string{}},
+			tenantShard:       {Tables: map[string]string{}},
+		}
+	}
+
+	honest := layers()
+	honest[shardmap.MetaID].Tables[string(sigKey)] = string(sigVal)
+	if vs := CheckShardPlacement(honest, nil); len(vs) != 0 {
+		t.Fatalf("CheckShardPlacement with stamp_signing_key on meta reported %v, want none", vs)
+	}
+
+	metaEntry, err := logentry.EncodeEntry(logentry.Entry{
+		LSN:        1,
+		LeaderTime: ids.StampOf(time.Unix(1, 0)),
+		Mutations:  []logentry.Mutation{logentry.TablePut{Key: sigKey, Value: sigVal}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vs := CheckShardPlacement(layers(), map[ids.ShardID][]history.Commit{shardmap.MetaID: {{LSN: 1, Data: metaEntry}}}); len(vs) != 0 {
+		t.Fatalf("CheckShardPlacement with stamp_signing_key commit on meta reported %v, want none", vs)
+	}
+
+	for _, sid := range []ids.ShardID{shardmap.GlobalID, tenantShard} {
+		l := layers()
+		l[sid].Tables[string(sigKey)] = string(sigVal)
+		vs := CheckShardPlacement(l, nil)
+		if len(vs) != 1 || vs[0].Invariant != "SH-1" || !strings.Contains(vs[0].Message, "stamp_signing_key") {
+			t.Errorf("CheckShardPlacement state on %q reported %v, want 1 SH-1 stamp_signing_key violation", sid, vs)
+		}
+		vs = CheckShardPlacement(layers(), map[ids.ShardID][]history.Commit{sid: {{LSN: 1, Data: metaEntry}}})
+		if len(vs) != 1 || vs[0].Invariant != "SH-1" || !strings.Contains(vs[0].Message, "stamp_signing_key") {
+			t.Errorf("CheckShardPlacement commit on %q reported %v, want 1 SH-1 stamp_signing_key violation", sid, vs)
+		}
+	}
+}
+
 // The keys of EMIT ASYNC INTO are on the shard of their party: the keys of a
 // sender tenant and of a receiver tenant on the Data Shard of the tenant,
 // and the keys with no tenant on the Global Shard. The keys of a group by

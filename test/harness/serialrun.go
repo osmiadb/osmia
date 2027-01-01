@@ -52,7 +52,7 @@ func checkSerial(ctx context.Context, dir string, c *check.TxChecker, state hist
 	if err != nil {
 		return nil, fmt.Errorf("plan the serial run: %w", err)
 	}
-	dbHistory, sigKey, err := databaseIdentityFromModel(state)
+	dbIdentity, err := databaseIdentityFromModel(state)
 	if err != nil {
 		return nil, err
 	}
@@ -60,9 +60,8 @@ func checkSerial(ctx context.Context, dir string, c *check.TxChecker, state hist
 		return nil, fmt.Errorf("make the directory of the serial run: %w", err)
 	}
 	dataDir := filepath.Join(dir, "data")
-	if dh, ok := dbHistory.Get(); ok {
-		sk, _ := sigKey.Get()
-		if err := seedDatabaseHistory(dataDir, dh, sk); err != nil {
+	if ident, ok := dbIdentity.Get(); ok {
+		if err := seedDatabaseHistory(dataDir, ident); err != nil {
 			return nil, fmt.Errorf("give the serial run the database history: %w", err)
 		}
 	}
@@ -105,34 +104,41 @@ func checkSerial(ctx context.Context, dir string, c *check.TxChecker, state hist
 }
 
 // databaseIdentityFromModel decodes the run's persisted DatabaseHistory and
-// stamp SigningKey from state when present.
-func databaseIdentityFromModel(m history.Model) (opt.Val[ids.DatabaseHistory], opt.Val[stamp.SigningKey], error) {
+// stamp SigningKey from state as one validated stamp.Identity when present.
+func databaseIdentityFromModel(m history.Model) (opt.Val[stamp.Identity], error) {
 	rawID, hasID := m.Tables[string(keyspace.DatabaseIdKey())]
 	rawKey, hasKey := m.Tables[string(keyspace.StampSigningKeyKey())]
 	if !hasID && !hasKey {
-		return opt.None[ids.DatabaseHistory](), opt.None[stamp.SigningKey](), nil
+		return opt.None[stamp.Identity](), nil
 	}
 	if hasID != hasKey {
-		return opt.None[ids.DatabaseHistory](), opt.None[stamp.SigningKey](), fmt.Errorf("run state has inconsistent database_id (%v) and stamp_signing_key (%v)", hasID, hasKey)
+		return opt.None[stamp.Identity](), fmt.Errorf("run state has inconsistent database_id (%v) and stamp_signing_key (%v)", hasID, hasKey)
 	}
 	dh, err := ids.DatabaseHistoryFromBytes([]byte(rawID))
 	if err != nil {
-		return opt.None[ids.DatabaseHistory](), opt.None[stamp.SigningKey](), fmt.Errorf("decode database history from run state: %w", err)
+		return opt.None[stamp.Identity](), fmt.Errorf("decode database history from run state: %w", err)
 	}
 	sk, err := stamp.DecodeSigningKey([]byte(rawKey))
 	if err != nil {
-		return opt.None[ids.DatabaseHistory](), opt.None[stamp.SigningKey](), fmt.Errorf("decode stamp signing key from run state: %w", err)
+		return opt.None[stamp.Identity](), fmt.Errorf("decode stamp signing key from run state: %w", err)
 	}
-	return opt.Some(dh), opt.Some(sk), nil
+	ident, err := stamp.NewIdentity(dh, sk)
+	if err != nil {
+		return opt.None[stamp.Identity](), fmt.Errorf("build stamp identity from run state: %w", err)
+	}
+	return opt.Some(ident), nil
 }
 
-// seedDatabaseHistory makes the new data directory dataDir hold history and
-// sigKey as the identity and stamp signing key of its database, so that a
-// server that starts on it keeps both and does not make new ones. A page token
-// is valid only under the database history that made it. The directory gets
-// the state of a restore: the state of Meta holds the entry that writes both
-// keys, and the CommitLog starts after that entry.
-func seedDatabaseHistory(dataDir string, history ids.DatabaseHistory, sigKey stamp.SigningKey) error {
+// seedDatabaseHistory makes the new data directory dataDir hold identity as
+// the database history and stamp signing key of its database, so that a server
+// that starts on it keeps both and does not make new ones. A page token is
+// valid only under the database history that made it. The directory gets the
+// state of a restore: the state of Meta holds the entry that writes both keys,
+// and the CommitLog starts after that entry.
+func seedDatabaseHistory(dataDir string, identity stamp.Identity) error {
+	if !identity.Valid() {
+		return errors.New("seed database history: stamp identity is invalid")
+	}
 	// A data directory whose CommitLog has a shard must have the directory of
 	// every shard.
 	for _, sid := range node.AllShardIDs() {
@@ -140,8 +146,8 @@ func seedDatabaseHistory(dataDir string, history ids.DatabaseHistory, sigKey sta
 			return fmt.Errorf("make the directory of the shard %q: %w", sid, err)
 		}
 	}
-	raw := history.Bytes()
-	rawKey := sigKey.Bytes()
+	raw := identity.History().Bytes()
+	rawKey := identity.SigningKey().Bytes()
 	const lsn = logentry.LSN(1)
 	entry, err := logentry.EncodeEntry(logentry.Entry{
 		LSN: lsn,

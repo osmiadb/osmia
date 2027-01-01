@@ -22,6 +22,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/node/internal/chunkrunner"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
@@ -30,14 +31,17 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/workmeter"
 )
 
-func countJobBackoffEntries(b *backoffState) int {
-	n := 0
-	for k := range b.entries {
-		if _, ok := k.(jobBackoff); ok {
-			n++
+func countJobBackoffEntries(b *chunkrunner.KeyedBackoff[backoffKey]) int {
+	return b.Count(func(k backoffKey) bool {
+		switch k.(type) {
+		case pauseBackoff, listBackoff, sweepBackoff, catSyncBackoff, settlementBackoff:
+			return false
+		case jobBackoff:
+			return true
+		default:
+			return false
 		}
-	}
-	return n
+	})
 }
 
 func TestClassifyAllReasonsExhaustive(t *testing.T) {
@@ -404,20 +408,20 @@ func TestAllStepsPropagateDefectAndNonRecursiveFailDDLJob(t *testing.T) {
 
 func TestIndependentBackoffScopesAndSettlementKey(t *testing.T) {
 	t.Run("settlementBackoff_record_block_and_reset", func(t *testing.T) {
-		b := newBackoffState()
-		gen := b.gen
-		delay, ok := b.recordExp(gen, settlementBackoff{}, 0)
+		b := chunkrunner.NewKeyedBackoff[backoffKey](backoffBase, backoffMax)
+		gen := b.Gen()
+		delay, ok := b.RecordExp(gen, settlementBackoff{}, 0)
 		if !ok || delay != retryInterval {
 			t.Fatalf("recordExp(settlementBackoff) = (%v, %t), want (%v, true)", delay, ok, retryInterval)
 		}
-		if b.due(settlementBackoff{}, retryInterval/2) {
+		if b.Due(settlementBackoff{}, retryInterval/2) {
 			t.Fatal("settlementBackoff reported due before deadline")
 		}
-		if at, found := b.earliestAfter(0); !found || at != retryInterval {
+		if at, found := b.EarliestAfter(0); !found || at != retryInterval {
 			t.Fatalf("earliestAfter(0) = (%v, %t), want (%v, true)", at, found, retryInterval)
 		}
-		b.resetTerm()
-		if !b.due(settlementBackoff{}, 0) {
+		b.ResetTerm()
+		if !b.Due(settlementBackoff{}, 0) {
 			t.Fatal("settlementBackoff remained blocked after resetTerm")
 		}
 	})
@@ -605,7 +609,7 @@ func TestIndependentBackoffScopesAndSettlementKey(t *testing.T) {
 				t.Fatalf("syncAttempts = %v, want [10 %d %d]", syncAttempts, finVer, finVer)
 			}
 			r.metaScope.mu.Lock()
-			pending := r.metaScope.backoff.pendingCatSyncVer
+			pending := r.metaScope.pendingCatSyncVer
 			r.metaScope.mu.Unlock()
 			if pending != 0 {
 				t.Fatalf("pendingCatSyncVer = %d, want 0 after sync succeeded", pending)
@@ -1510,8 +1514,10 @@ func TestChunkFenceChangedAndChunkFailedGrowBackoff(t *testing.T) {
 				bind(r, cfg)
 				w := r.byID[shardmap.GlobalID]
 				w.mu.Lock()
-				w.chunkSizes[jid] = 32
-				w.singleConflicts[jid] = 2
+				b := chunkrunner.NewAdaptiveBudget(1)
+				b.OnConflict(1, 2)
+				b.OnConflict(1, 2)
+				w.ddlBudgets[jid] = b
 				w.mu.Unlock()
 
 				wantDelays := []time.Duration{retryInterval, 2 * retryInterval, 4 * retryInterval}
@@ -1526,11 +1532,10 @@ func TestChunkFenceChangedAndChunkFailedGrowBackoff(t *testing.T) {
 						t.Fatalf("attempt %d next = %+v, want %+v", i+1, next, wantNext)
 					}
 					w.mu.Lock()
-					_, hasSize := w.chunkSizes[jid]
-					_, hasConf := w.singleConflicts[jid]
+					_, hasBudget := w.ddlBudgets[jid]
 					w.mu.Unlock()
-					if hasSize || hasConf {
-						t.Fatalf("attempt %d sizing state not cleared: hasSize=%v hasConf=%v", i+1, hasSize, hasConf)
+					if hasBudget {
+						t.Fatalf("attempt %d sizing state not cleared: hasBudget=%v", i+1, hasBudget)
 					}
 					if _, err := v.Advance(want); err != nil {
 						t.Fatal(err)

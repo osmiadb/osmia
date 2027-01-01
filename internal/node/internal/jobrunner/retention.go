@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/node/internal/chunkrunner"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 )
@@ -196,7 +197,7 @@ func (rw *retentionWorker) recordError() time.Duration {
 	rw.mu.Lock()
 	defer rw.mu.Unlock()
 	rw.errStreak++
-	return backoffDelay(rw.errStreak)
+	return chunkrunner.ExpDelay(backoffBase, backoffMax, rw.errStreak)
 }
 
 func (rw *retentionWorker) resetErrors() {

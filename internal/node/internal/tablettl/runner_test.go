@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
+	"github.com/osmiadb/osmia/internal/testkit/workmeter"
 )
 
 type skipLog struct {
@@ -1387,5 +1388,459 @@ func TestShardStepReturnsUntilCoalesceDeadline(t *testing.T) {
 		if next != background.Until(want) {
 			t.Fatalf("shardStep() = %+v, want Until(%s)", next, want)
 		}
+	})
+}
+
+func TestWorkKeyedBackoffAndTableTTLFlatIdle(t *testing.T) {
+	sizes := workmeter.Sizes{Small: 4, Large: 40}
+	for _, mode := range []string{"cold", "warm"} {
+		t.Run(mode, func(t *testing.T) {
+			var postDeadlineCalls int
+			workmeter.Check(t, "tablettl_premature_chunk_calls_"+mode, sizes, workmeter.Flat{Slack: 0}, func(n int) uint64 {
+				var premature uint64
+				synctest.Test(t, func(t *testing.T) {
+					clk := clock.NewVirtual(clock.Real{})
+					ex := backgroundtest.New(t, clk)
+					if mode == "warm" {
+						if _, err := clk.Advance(10 * time.Minute); err != nil {
+							t.Fatal(err)
+						}
+					}
+					const badID = ids.ObjectID(9000)
+					tables := make([]queryprocessor.TTLTableTarget, 0, n+1)
+					for i := range n {
+						tables = append(tables, makeTestTable(ids.ObjectID(i+1), "healthy", false))
+					}
+					tables = append(tables, makeTestTable(badID, "backed_off", false))
+
+					r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("unexpected stop: %v", err) })
+					w := r.byID[shardmap.GlobalID]
+					var (
+						badBackedOff bool
+						badConflicts int
+						backoffAt    time.Duration
+						badHealthy   bool
+					)
+					cfg := Config{
+						Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
+						WaitFor:                 func(d ids.EpochMicros) time.Duration { return max(0, d.Time().Sub(clk.WallNow().Time())) },
+						ShardLeading:            func(ids.ShardID) bool { return true },
+						IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+						IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+						IsDiskFull:              func() bool { return false },
+						ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
+							return tables, nil
+						},
+						ListTTLTableTenants: func(context.Context, ids.ShardID, ids.ObjectID, ids.TenantTypeID) ([]keyspace.Tenant, error) {
+							return nil, nil
+						},
+						IsTTLTenantFenced: func(context.Context, ids.ShardID, keyspace.Tenant) (bool, error) { return false, nil },
+						ExecuteTTLChunk: func(_ context.Context, _ ids.ShardID, req queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
+							if req.TableID != badID {
+								return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.WallNow().Time(), ReachedEnd: true}, nil
+							}
+							if !badBackedOff {
+								if mode == "warm" {
+									badConflicts++
+									if badConflicts >= maxChunkConflicts {
+										badBackedOff = true
+										backoffAt = ex.Elapsed() + conflictBackoffInterval
+									}
+									return queryprocessor.TTLChunkConflict{}, nil
+								}
+								badBackedOff = true
+								backoffAt = ex.Elapsed() + retryInterval
+								return nil, context.Canceled
+							}
+							if ex.Elapsed() < backoffAt {
+								premature++
+								return nil, context.Canceled
+							}
+							if badHealthy {
+								postDeadlineCalls++
+							}
+							return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.WallNow().Time(), ReachedEnd: true}, nil
+						},
+						ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
+						ReportError:      func(context.Context, ids.ShardID, ids.ObjectID, error) {},
+					}
+					// Bind without calling Start so shardStep runs deterministically in -background-free mode.
+					r.cfg.Store(&cfg)
+					next, err := r.shardStep(t.Context(), w)
+					if err != nil {
+						t.Fatalf("initial shardStep: %v", err)
+					}
+					if next != background.Until(backoffAt) {
+						t.Errorf("initial next = %+v, want absolute Until(%v)", next, backoffAt)
+					}
+					// Step halfway through backoff; badID must not run again before backoffAt.
+					half := (backoffAt - ex.Elapsed()) / 2
+					if _, err := clk.Advance(half); err != nil {
+						t.Fatal(err)
+					}
+					next, err = r.shardStep(t.Context(), w)
+					if err != nil {
+						t.Fatalf("mid-backoff shardStep: %v", err)
+					}
+					if next != background.Until(backoffAt) {
+						t.Errorf("mid-backoff next = %+v, want absolute Until(%v)", next, backoffAt)
+					}
+					// Positive post-deadline control so zero premature count cannot pass vacuously.
+					badHealthy = true
+					if _, err := clk.Advance(backoffAt - ex.Elapsed()); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := r.shardStep(t.Context(), w); err != nil {
+						t.Fatalf("post-deadline shardStep: %v", err)
+					}
+				})
+				return premature
+			})
+			if postDeadlineCalls != 2 {
+				t.Fatalf("postDeadlineCalls = %d, want 2 (small and large)", postDeadlineCalls)
+			}
+		})
+	}
+}
+
+func TestTableTTLResetTermAndBackoffScopes(t *testing.T) {
+	baseCfg := func(clk *clock.Virtual) Config {
+		return Config{
+			Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
+			WaitFor:                 func(d ids.EpochMicros) time.Duration { return max(0, d.Time().Sub(clk.WallNow().Time())) },
+			ShardLeading:            func(ids.ShardID) bool { return true },
+			IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+			IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+			IsDiskFull:              func() bool { return false },
+			ListShardTTLTables:      func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) { return nil, nil },
+			ListTTLTableTenants: func(context.Context, ids.ShardID, ids.ObjectID, ids.TenantTypeID) ([]keyspace.Tenant, error) {
+				return nil, nil
+			},
+			IsTTLTenantFenced: func(context.Context, ids.ShardID, keyspace.Tenant) (bool, error) { return false, nil },
+			ExecuteTTLChunk: func(context.Context, ids.ShardID, queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
+				return queryprocessor.TTLChunkCommitted{ReachedEnd: true}, nil
+			},
+			ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
+			ReportError:      func(context.Context, ids.ShardID, ids.ObjectID, error) {},
+		}
+	}
+
+	t.Run("stale_errors_fenced_after_ResetTerm", func(t *testing.T) {
+		for _, scope := range []string{"pause", "list", "tenant_list", "table_chunk"} {
+			t.Run(scope, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					clk := clock.NewVirtual(clock.Real{})
+					ex := backgroundtest.New(t, clk)
+					const (
+						sh1 = ids.ShardID("shard_1")
+						sh2 = ids.ShardID("shard_2")
+					)
+					r := New(ex, []ids.ShardID{sh1, sh2}, func(err error) { t.Errorf("stop: %v", err) })
+					cfg := baseCfg(clk)
+					w1 := r.byID[sh1]
+					w2 := r.byID[sh2]
+
+					// Arm a backoff on shard_2 to prove ResetTerm(shard_1) leaves it untouched.
+					w2.mu.Lock()
+					w2.backoff.RecordFixed(w2.backoff.Gen(), listBackoff{}, ex.Elapsed(), time.Second)
+					w2.mu.Unlock()
+
+					tbl := makeTestTable(10, "t", scope == "tenant_list")
+					cfg.ListShardTTLTables = func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
+						if scope == "list" {
+							r.ResetTerm(sh1)
+							return nil, context.Canceled
+						}
+						return []queryprocessor.TTLTableTarget{tbl}, nil
+					}
+					switch scope {
+					case "pause":
+						cfg.IsBackgroundPaused = func(context.Context) (bool, error) {
+							r.ResetTerm(sh1)
+							return false, context.Canceled
+						}
+					case "tenant_list":
+						cfg.ListTTLTableTenants = func(context.Context, ids.ShardID, ids.ObjectID, ids.TenantTypeID) ([]keyspace.Tenant, error) {
+							r.ResetTerm(sh1)
+							return nil, context.Canceled
+						}
+					case "table_chunk":
+						cfg.ExecuteTTLChunk = func(context.Context, ids.ShardID, queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
+							r.ResetTerm(sh1)
+							return nil, context.Canceled
+						}
+					}
+					r.cfg.Store(&cfg)
+					next, err := r.shardStep(t.Context(), w1)
+					if err != nil || next != background.Now() {
+						t.Fatalf("stale %s step = (%+v, %v), want (Now, nil)", scope, next, err)
+					}
+					w1.mu.Lock()
+					keys := []ttlBackoffKey{pauseBackoff{}, listBackoff{}, tenantListBackoff{ID: tbl.TableID}, tableBackoff{ID: tbl.TableID}}
+					for _, k := range keys {
+						if !w1.backoff.Due(k, ex.Elapsed()) {
+							t.Errorf("stale %s error installed backoff for %T after ResetTerm", scope, k)
+						}
+					}
+					w1.mu.Unlock()
+					w2.mu.Lock()
+					if w2.backoff.Due(listBackoff{}, ex.Elapsed()) {
+						t.Error("ResetTerm(shard_1) cleared shard_2 backoff")
+					}
+					w2.mu.Unlock()
+
+					// ResetTerm(MetaID) clears every data shard worker.
+					r.ResetTerm(shardmap.MetaID)
+					w2.mu.Lock()
+					if !w2.backoff.Due(listBackoff{}, ex.Elapsed()) {
+						t.Error("ResetTerm(MetaID) did not clear shard_2 backoff")
+					}
+					w2.mu.Unlock()
+
+					// Nil receiver ResetTerm is a safe no-op.
+					var nilRunner *Runner
+					nilRunner.ResetTerm(shardmap.MetaID)
+					nilRunner.ResetTerm(sh1)
+				})
+			})
+		}
+	})
+
+	t.Run("independent_backoff_scopes_and_metrics_preserved", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clk := clock.NewVirtual(clock.Real{})
+			base := clk.WallNow().Time()
+			ex := backgroundtest.New(t, clk)
+			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
+			cfg := baseCfg(clk)
+			t1 := makeTestTable(1, "tenant_err", true)
+			t2 := makeTestTable(2, "healthy", false)
+			var (
+				pauseCalls  int
+				listCalls   int
+				tenantCalls int
+				chunkT2     int
+			)
+			failPause := true
+			failList := false
+			cfg.IsBackgroundPaused = func(context.Context) (bool, error) {
+				pauseCalls++
+				if failPause {
+					return false, context.Canceled
+				}
+				return false, nil
+			}
+			cfg.ListShardTTLTables = func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
+				listCalls++
+				if failList {
+					return nil, context.Canceled
+				}
+				return []queryprocessor.TTLTableTarget{t1, t2}, nil
+			}
+			cfg.ListTTLTableTenants = func(context.Context, ids.ShardID, ids.ObjectID, ids.TenantTypeID) ([]keyspace.Tenant, error) {
+				tenantCalls++
+				return nil, context.Canceled
+			}
+			cfg.ExecuteTTLChunk = func(_ context.Context, _ ids.ShardID, req queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
+				if req.TableID == t2.TableID {
+					chunkT2++
+					return queryprocessor.TTLChunkCommitted{
+						DeletableUpTo: base,
+						DeletedRows:   3,
+						OldestOverdue: opt.Some(base.Add(-5 * time.Second)),
+						ReachedEnd:    true,
+					}, nil
+				}
+				return nil, context.Canceled
+			}
+			r.cfg.Store(&cfg)
+			w := r.byID[shardmap.GlobalID]
+
+			// pauseBackoff gates pause probes and table listing on early retry.
+			if _, err := r.shardStep(t.Context(), w); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.shardStep(t.Context(), w); err != nil {
+				t.Fatal(err)
+			}
+			if pauseCalls != 1 || listCalls != 0 {
+				t.Fatalf("pauseBackoff calls = (pause=%d, list=%d), want (1, 0)", pauseCalls, listCalls)
+			}
+
+			// Clear pause via ResetTerm; listBackoff gates ListShardTTLTables on early retry.
+			failPause = false
+			failList = true
+			r.ResetTerm(shardmap.GlobalID)
+			if _, err := r.shardStep(t.Context(), w); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.shardStep(t.Context(), w); err != nil {
+				t.Fatal(err)
+			}
+			if listCalls != 1 || tenantCalls != 0 {
+				t.Fatalf("listBackoff calls = (list=%d, tenant=%d), want (1, 0)", listCalls, tenantCalls)
+			}
+
+			// Clear listBackoff; t1's tenantListBackoff must not starve t2, and ResetTerm preserves metrics.
+			failList = false
+			r.ResetTerm(shardmap.GlobalID)
+			next, err := r.shardStep(t.Context(), w)
+			if err != nil || next != background.Until(ex.Elapsed()+retryInterval) {
+				t.Fatalf("tenantListBackoff step = (%+v, %v), want Until(%v)", next, err, ex.Elapsed()+retryInterval)
+			}
+			if tenantCalls != 1 || chunkT2 != 1 {
+				t.Fatalf("calls = (tenant=%d, chunkT2=%d), want (1, 1)", tenantCalls, chunkT2)
+			}
+			// Early retry must skip t1's tenant list while still running t2.
+			if _, err := r.shardStep(t.Context(), w); err != nil {
+				t.Fatal(err)
+			}
+			if tenantCalls != 1 || chunkT2 != 2 {
+				t.Fatalf("early retry calls = (tenant=%d, chunkT2=%d), want (1, 2)", tenantCalls, chunkT2)
+			}
+			r.ResetTerm(shardmap.GlobalID)
+			ms := r.Metrics()
+			var gotT2 metrics.TableTTLStats
+			for _, m := range ms {
+				if m.TableName == "healthy" {
+					gotT2 = m
+				}
+			}
+			if gotT2.DeletedRows != 6 || gotT2.OldestOverdue != 5*time.Second {
+				t.Fatalf("ResetTerm lost table metrics: %+v", gotT2)
+			}
+		})
+	})
+}
+
+func TestTableTTLAllFiveSkipReasonsAndScanCapHalving(t *testing.T) {
+	t.Run("all_five_skip_reasons_deduplicated_per_episode", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clk := clock.NewVirtual(clock.Real{})
+			ex := backgroundtest.New(t, clk)
+			allReasons := []metrics.TableTTLSkipReason{
+				metrics.TableTTLSkipValueOutOfRange,
+				metrics.TableTTLSkipDivisionByZero,
+				metrics.TableTTLSkipInvalidValue,
+				metrics.TableTTLSkipNotNullViolation,
+				metrics.TableTTLSkipSizeLimit,
+			}
+			var (
+				pass int
+				mu   sync.Mutex
+				logs []metrics.TableTTLSkipReason
+			)
+			tbl := makeTestTable(55, "skips", false)
+			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
+			defer func() { _ = r.Close() }()
+			r.Start(Config{
+				Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
+				WaitFor:                 func(d ids.EpochMicros) time.Duration { return max(0, d.Time().Sub(clk.WallNow().Time())) },
+				ShardLeading:            func(ids.ShardID) bool { return true },
+				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+				IsDiskFull:              func() bool { return false },
+				ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
+					return []queryprocessor.TTLTableTarget{tbl}, nil
+				},
+				ListTTLTableTenants: func(context.Context, ids.ShardID, ids.ObjectID, ids.TenantTypeID) ([]keyspace.Tenant, error) {
+					return nil, nil
+				},
+				IsTTLTenantFenced: func(context.Context, ids.ShardID, keyspace.Tenant) (bool, error) { return false, nil },
+				ExecuteTTLChunk: func(context.Context, ids.ShardID, queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
+					pass++
+					if pass == 3 {
+						return queryprocessor.TTLChunkCommitted{DeletableUpTo: clk.WallNow().Time(), ReachedEnd: true}, nil
+					}
+					skipped := make([]queryprocessor.TTLSkippedRow, len(allReasons))
+					for i, reason := range allReasons {
+						skipped[i] = queryprocessor.TTLSkippedRow{PK: []byte{byte(i)}, Reason: reason}
+					}
+					return queryprocessor.TTLChunkCommitted{
+						DeletableUpTo: clk.WallNow().Time(),
+						Skipped:       skipped,
+						ReachedEnd:    true,
+					}, nil
+				},
+				ReportRowSkipped: func(_ context.Context, _ ids.ShardID, _, _ dberr.Ident, reason metrics.TableTTLSkipReason) {
+					mu.Lock()
+					logs = append(logs, reason)
+					mu.Unlock()
+				},
+				ReportError: func(_ context.Context, _ ids.ShardID, _ ids.ObjectID, err error) { t.Errorf("err: %v", err) },
+			})
+			ex.RunUntilQuiet() // pass 1: logs all 5
+			r.WakeAll()
+			ex.RunUntilQuiet() // pass 2: still active, no new logs
+			if len(logs) != len(allReasons) {
+				t.Fatalf("logs after pass 2 = %v, want %d deduplicated entries", logs, len(allReasons))
+			}
+			r.WakeAll()
+			ex.RunUntilQuiet() // pass 3: clean pass clears active episodes
+			r.WakeAll()
+			ex.RunUntilQuiet() // pass 4: new episode logs all 5 again
+			if len(logs) != 2*len(allReasons) {
+				t.Fatalf("logs after pass 4 = %v, want %d entries", logs, 2*len(allReasons))
+			}
+			ms := r.Metrics()
+			if len(ms) != 1 {
+				t.Fatalf("metrics len = %d, want 1", len(ms))
+			}
+			for _, reason := range allReasons {
+				if got := ms[0].SkippedRows[reason]; got != 3 {
+					t.Errorf("SkippedRows[%s] = %d, want 3", reason, got)
+				}
+			}
+		})
+	})
+
+	t.Run("scan_cap_halves_and_terminates_at_one_even_with_large_scanned_rows", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clk := clock.NewVirtual(clock.Real{})
+			ex := backgroundtest.New(t, clk)
+			var gotCaps []int
+			var errs int
+			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
+			defer func() { _ = r.Close() }()
+			r.Start(Config{
+				Now:                     func() ids.EpochMicros { return clk.WallNow().EpochMicros() },
+				WaitFor:                 func(d ids.EpochMicros) time.Duration { return max(0, d.Time().Sub(clk.WallNow().Time())) },
+				ShardLeading:            func(ids.ShardID) bool { return true },
+				IsBackgroundPaused:      func(context.Context) (bool, error) { return false, nil },
+				IsShardBackgroundPaused: func(context.Context, ids.ShardID) (bool, error) { return false, nil },
+				IsDiskFull:              func() bool { return false },
+				ListShardTTLTables: func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
+					return []queryprocessor.TTLTableTarget{makeTestTable(56, "scancap", false)}, nil
+				},
+				ListTTLTableTenants: func(context.Context, ids.ShardID, ids.ObjectID, ids.TenantTypeID) ([]keyspace.Tenant, error) {
+					return nil, nil
+				},
+				IsTTLTenantFenced: func(context.Context, ids.ShardID, keyspace.Tenant) (bool, error) { return false, nil },
+				ExecuteTTLChunk: func(_ context.Context, _ ids.ShardID, q queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
+					c, _ := q.MaxScanRows.Get()
+					gotCaps = append(gotCaps, c)
+					if len(gotCaps) > 5 {
+						return queryprocessor.TTLChunkTableGone{}, nil
+					}
+					switch c {
+					case 0:
+						return queryprocessor.TTLChunkTooLarge{ScannedRows: 10}, nil
+					case 5:
+						return queryprocessor.TTLChunkTooLarge{ScannedRows: 5}, nil
+					case 2:
+						return queryprocessor.TTLChunkTooLarge{ScannedRows: 2}, nil
+					default:
+						// At cap 1, ScannedRows=100 must NOT keep retrying.
+						return queryprocessor.TTLChunkTooLarge{ScannedRows: 100}, nil
+					}
+				},
+				ReportRowSkipped: func(context.Context, ids.ShardID, dberr.Ident, dberr.Ident, metrics.TableTTLSkipReason) {},
+				ReportError:      func(context.Context, ids.ShardID, ids.ObjectID, error) { errs++ },
+			})
+			ex.RunUntilQuiet()
+			if !slices.Equal(gotCaps, []int{0, 5, 2, 1}) || errs != 1 {
+				t.Fatalf("gotCaps=%v errs=%d, want [0 5 2 1] and 1 error", gotCaps, errs)
+			}
+		})
 	})
 }

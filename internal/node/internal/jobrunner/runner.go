@@ -86,6 +86,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/node/internal/chunkrunner"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -161,18 +162,15 @@ type shardWorker struct {
 	sweepNeeded atomic.Bool
 	scope       retryScope
 
-	mu                      sync.Mutex
-	last                    taskCursor
-	lastDML                 taskCursor
-	lastCrossDML            taskCursor
-	turnKind                uint8
-	chunkSizes              map[ids.JobID]int
-	dmlChunkSizes           map[ids.JobID]int
-	crossDMLChunkSizes      map[ids.JobID]int
-	singleConflicts         map[ids.JobID]int
-	dmlSingleConflicts      map[ids.JobID]int
-	crossDMLSingleConflicts map[ids.JobID]int
-	consecutiveYields       int
+	mu                sync.Mutex
+	last              taskCursor
+	lastDML           taskCursor
+	lastCrossDML      taskCursor
+	turnKind          uint8
+	ddlBudgets        map[ids.JobID]chunkrunner.AdaptiveBudget
+	dmlBudgets        map[ids.JobID]chunkrunner.AdaptiveBudget
+	crossDMLBudgets   map[ids.JobID]chunkrunner.AdaptiveBudget
+	consecutiveYields int
 }
 
 // Runner owns the Meta DDL stage driver, per-shard single-worker round-robin
@@ -200,15 +198,12 @@ func New(executor *background.Executor, dataShardIDs []ids.ShardID, stopOnFailur
 	byID := make(map[ids.ShardID]*shardWorker, len(idsCopy))
 	for i, sid := range idsCopy {
 		w := &shardWorker{
-			shardID:                 sid,
-			retention:               newRetentionWorker(sid),
-			scope:                   newRetryScope(sid, executor),
-			chunkSizes:              map[ids.JobID]int{},
-			dmlChunkSizes:           map[ids.JobID]int{},
-			crossDMLChunkSizes:      map[ids.JobID]int{},
-			singleConflicts:         map[ids.JobID]int{},
-			dmlSingleConflicts:      map[ids.JobID]int{},
-			crossDMLSingleConflicts: map[ids.JobID]int{},
+			shardID:         sid,
+			retention:       newRetentionWorker(sid),
+			scope:           newRetryScope(sid, executor),
+			ddlBudgets:      map[ids.JobID]chunkrunner.AdaptiveBudget{},
+			dmlBudgets:      map[ids.JobID]chunkrunner.AdaptiveBudget{},
+			crossDMLBudgets: map[ids.JobID]chunkrunner.AdaptiveBudget{},
 		}
 		w.sweepNeeded.Store(true)
 		workers[i] = w

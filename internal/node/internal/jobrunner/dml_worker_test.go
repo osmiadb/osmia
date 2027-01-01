@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/node/internal/chunkrunner"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -331,8 +332,8 @@ func TestDMLWorkerFairnessOnConflictTooLargeAndGradualGrowth(t *testing.T) {
 			t.Fatalf("j1 maxRows = %v, want %v", j1Sizes, wantSizes)
 		}
 		w.mu.Lock()
-		gotAfterTooLarge := w.dmlChunkSizes[j1]
-		w.dmlChunkSizes[j1] = 256
+		gotAfterTooLarge := w.dmlBudgets[j1].MaxRows(queryprocessor.DMLChunkMaxRows)
+		w.dmlBudgets[j1] = chunkrunner.NewAdaptiveBudget(256)
 		w.mu.Unlock()
 		if gotAfterTooLarge != 1024 {
 			t.Fatalf("j1 chunk size after TooLarge = %d, want 1024", gotAfterTooLarge)
@@ -345,7 +346,7 @@ func TestDMLWorkerFairnessOnConflictTooLargeAndGradualGrowth(t *testing.T) {
 			t.Fatalf("runDMLTask(Advanced): %v", err)
 		}
 		w.mu.Lock()
-		grown := w.dmlChunkSizes[j1]
+		grown := w.dmlBudgets[j1].MaxRows(queryprocessor.DMLChunkMaxRows)
 		w.mu.Unlock()
 		if grown <= 256 || grown >= queryprocessor.DMLChunkMaxRows {
 			t.Fatalf("j1 chunk size after 1 success from 256 = %d, want gradual growth strictly between 256 and %d", grown, queryprocessor.DMLChunkMaxRows)

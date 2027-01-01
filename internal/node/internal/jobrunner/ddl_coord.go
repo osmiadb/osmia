@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/node/internal/chunkrunner"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -22,24 +23,19 @@ import (
 func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 	now := r.executor.Elapsed()
 	cfg := r.cfg.Load()
-	if cfg == nil || !cfg.MetaLeading() {
+	if cfg == nil {
 		return background.Idle(), nil
 	}
 	gen := r.metaScope.gen()
-	if !r.metaScope.due(pauseBackoff{}, now) {
-		return r.metaScope.nextIdle(now), nil
-	}
-	paused, err := cfg.IsBackgroundPaused(ctx)
-	if err != nil {
-		_, action, next, stopErr := r.metaScope.handleErr(ctx, cfg, gen, pauseBackoff{}, "IsBackgroundPaused", opt.None[ids.JobID](), err, false, true)
-		if action == errStop {
-			return next, stopErr
-		}
-		return r.metaScope.nextIdle(now), nil
-	}
-	r.metaScope.clear(gen, pauseBackoff{})
-	if paused && (!testport.Enabled || !testport.Defect(testport.DefectJobRunsWhileBackgroundPaused)) {
-		return background.Idle(), nil
+	proceed, holdNext, stopErr := r.metaScope.checkYieldGate(ctx, cfg, gen, now, chunkrunner.YieldGate{
+		Leading:       cfg.MetaLeading,
+		IsPaused:      cfg.IsBackgroundPaused,
+		IsShardPaused: nil,
+		IsDiskFull:    nil,
+		IgnorePause:   testport.Enabled && testport.Defect(testport.DefectJobRunsWhileBackgroundPaused),
+	})
+	if !proceed {
+		return holdNext, stopErr
 	}
 
 	var (
@@ -53,6 +49,7 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 	var anyDiskFull, anyActive bool
 	var jobs []queryprocessor.MetaDDLJob
 	if r.metaScope.due(listBackoff{kind: listMetaDDL}, now) {
+		var err error
 		jobs, err = cfg.ListActiveMetaDDLJobs(ctx)
 		if err != nil {
 			_, action, next, stopErr := r.metaScope.handleErr(ctx, cfg, gen, listBackoff{kind: listMetaDDL}, "ListActiveMetaDDLJobs", opt.None[ids.JobID](), err, false, true)

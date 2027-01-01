@@ -8,10 +8,18 @@
 //   - Deadlines are evaluated exclusively against the DeletableUpTo cutoff
 //     returned by ExecuteTTLChunk, never Machine.LeaderTime(). Wake waits
 //     delegate to Config.WaitFor while metrics overdue stays on Config.Now.
-//   - While BackgroundPaused or DISK_FULL holds, no chunk commits, no skip is
-//     counted or logged, and the last known oldest overdue deadline stays
-//     preserved so osmia_table_ttl_oldest_overdue_seconds keeps growing with
-//     the clock.
+//   - Pre-step leadership, pause backoff and pause state, and disk-full gating
+//     run through chunkrunner.YieldGate. While BackgroundPaused or DISK_FULL
+//     holds, no chunk commits, no skip is counted or logged, and the last
+//     known oldest overdue deadline stays preserved so
+//     osmia_table_ttl_oldest_overdue_seconds keeps growing with the clock.
+//   - Backoff is isolated across pauseBackoff, listBackoff, tableBackoff, and
+//     tenantListBackoff inside a chunkrunner.KeyedBackoff using monotonic
+//     background.Executor.Elapsed timestamps and absolute background.Until(at)
+//     wakeups. ResetTerm increments the generation fence and clears backoff
+//     deadlines while preserving per-table metrics and skip episodes; stale
+//     in-flight completions drop their backoff update and return
+//     background.Now().
 //   - Fenced tenants are held before scanning and on FenceRejected without
 //     counting skips, logging table_ttl_row_skipped, or contributing to
 //     oldest_overdue_seconds.
@@ -28,8 +36,9 @@
 //     wakes (catalog changes, control state, snapshot installs) bypass
 //     coalescing immediately.
 //   - On TTLChunkTooLarge, scan-phase failures and first-row Phase 2 failures
-//     shrink via MaxScanRows down to one row. A single oversized row reports
-//     an error and advances past its FailedPK without ending the partition.
+//     shrink via chunkrunner.ScanCap down to one row. A single oversized row
+//     reports an error and advances past its FailedPK without ending the
+//     partition.
 //   - When a committed chunk reports PeekIncomplete or PeekErr, its committed
 //     counters are still folded, PeekErr is reported when non-nil, and the pass
 //     is marked incomplete so it retries after retryInterval without clearing
@@ -56,7 +65,9 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/node/internal/chunkrunner"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -66,8 +77,23 @@ const (
 	conflictBackoffInterval  = 10 * time.Millisecond
 	dataWakeCoalesceInterval = 100 * time.Millisecond
 	retryInterval            = 100 * time.Millisecond
+	backoffBase              = retryInterval
+	backoffMax               = time.Minute
 	maxChunkConflicts        = 2
 )
+
+//sumtype:decl
+type ttlBackoffKey interface{ ttlBackoffKey() }
+
+type pauseBackoff struct{}
+type listBackoff struct{}
+type tableBackoff struct{ ID ids.ObjectID }
+type tenantListBackoff struct{ ID ids.ObjectID }
+
+func (pauseBackoff) ttlBackoffKey()      {}
+func (listBackoff) ttlBackoffKey()       {}
+func (tableBackoff) ttlBackoffKey()      {}
+func (tenantListBackoff) ttlBackoffKey() {}
 
 // Config supplies narrow shard and queryprocessor callbacks for Runner.
 // Every field is required.
@@ -89,14 +115,13 @@ type Config struct {
 }
 
 type tableState struct {
-	schemaName          string
-	tableName           string
-	deletedRows         uint64
-	skippedRows         map[metrics.TableTTLSkipReason]uint64
-	activeSkips         map[metrics.TableTTLSkipReason]struct{}
-	oldestDeadline      opt.Val[time.Time]
-	knownNextDeadline   opt.Val[time.Time]
-	backoffUntilElapsed opt.Val[time.Duration]
+	schemaName        string
+	tableName         string
+	deletedRows       uint64
+	skippedRows       map[metrics.TableTTLSkipReason]uint64
+	activeSkips       map[metrics.TableTTLSkipReason]struct{}
+	oldestDeadline    opt.Val[time.Time]
+	knownNextDeadline opt.Val[time.Time]
 }
 
 type shardWorker struct {
@@ -107,6 +132,7 @@ type shardWorker struct {
 	urgentWake   atomic.Bool
 
 	mu                       sync.Mutex
+	backoff                  chunkrunner.KeyedBackoff[ttlBackoffKey]
 	tables                   map[ids.ObjectID]*tableState
 	nextTableID              opt.Val[ids.ObjectID]
 	lastDataElapsed          opt.Val[time.Duration]
@@ -126,7 +152,8 @@ type Runner struct {
 }
 
 // New constructs a Runner shell without registering background tasks.
-// WakeShard, WakeAll, Metrics, and Close are safe no-ops before Start.
+// WakeShard, WakeAll, ResetTerm, Metrics, and Close are safe no-ops before
+// Start.
 func New(executor *background.Executor, dataShardIDs []ids.ShardID, stopOnFailure func(error)) *Runner {
 	idsCopy := slices.Clone(dataShardIDs)
 	workers := make([]*shardWorker, len(idsCopy))
@@ -134,6 +161,7 @@ func New(executor *background.Executor, dataShardIDs []ids.ShardID, stopOnFailur
 	for i, sid := range idsCopy {
 		w := &shardWorker{
 			shardID: sid,
+			backoff: chunkrunner.NewKeyedBackoff[ttlBackoffKey](backoffBase, backoffMax),
 			tables:  map[ids.ObjectID]*tableState{},
 		}
 		w.catalogDirty.Store(true)
@@ -158,6 +186,43 @@ func (r *Runner) Start(cfg Config) {
 		}, r.stopOnFailure))
 	}
 	r.WakeAll()
+}
+
+// ResetTerm increments the backoff generation and clears backoff deadlines for
+// shardID (every Data Shard worker for shardmap.MetaID, or that Data Shard
+// worker alone) while preserving per-table metrics and skip episodes. It is a
+// no-op on a nil Runner.
+func (r *Runner) ResetTerm(shardID ids.ShardID) {
+	if r == nil {
+		return
+	}
+	if shardID == shardmap.MetaID {
+		for _, w := range r.workers {
+			w.resetTerm()
+		}
+		return
+	}
+	if w, ok := r.byID[shardID]; ok {
+		w.resetTerm()
+	}
+}
+
+func (w *shardWorker) resetTerm() {
+	w.mu.Lock()
+	w.backoff.ResetTerm()
+	w.dataDeferredUntilElapsed = opt.None[time.Duration]()
+	w.mu.Unlock()
+}
+
+func (w *shardWorker) recordExpNext(gen uint64, key ttlBackoffKey, at, now time.Duration) background.Next {
+	w.mu.Lock()
+	_, applied := w.backoff.RecordExp(gen, key, at)
+	next := w.backoff.NextIdle(now)
+	w.mu.Unlock()
+	if !applied {
+		return background.Now()
+	}
+	return next
 }
 
 // WakeShard wakes the TTL worker of shardID if known. When catalogChanged is
@@ -338,22 +403,39 @@ func (r *Runner) ensureTable(w *shardWorker, tbl queryprocessor.TTLTableTarget) 
 	return ts
 }
 
-func (r *Runner) pruneTables(w *shardWorker, live []queryprocessor.TTLTableTarget) {
+func (r *Runner) pruneTables(w *shardWorker, gen uint64, live []queryprocessor.TTLTableTarget) {
 	keep := make(map[ids.ObjectID]struct{}, len(live))
 	for _, t := range live {
 		keep[t.TableID] = struct{}{}
 	}
 	w.mu.Lock()
+	w.backoff.Clear(gen, listBackoff{})
 	maps.DeleteFunc(w.tables, func(id ids.ObjectID, _ *tableState) bool {
 		_, ok := keep[id]
 		return !ok
 	})
+	w.backoff.DeleteFunc(gen, func(k ttlBackoffKey) bool {
+		switch k := k.(type) {
+		case pauseBackoff, listBackoff:
+			return false
+		case tableBackoff:
+			_, ok := keep[k.ID]
+			return !ok
+		case tenantListBackoff:
+			_, ok := keep[k.ID]
+			return !ok
+		default:
+			return false
+		}
+	})
 	w.mu.Unlock()
 }
 
-func (r *Runner) deleteTable(w *shardWorker, tableID ids.ObjectID) {
+func (r *Runner) deleteTable(w *shardWorker, gen uint64, tableID ids.ObjectID) {
 	w.mu.Lock()
 	delete(w.tables, tableID)
+	w.backoff.Clear(gen, tableBackoff{ID: tableID})
+	w.backoff.Clear(gen, tenantListBackoff{ID: tableID})
 	w.mu.Unlock()
 }
 
@@ -374,23 +456,6 @@ func (r *Runner) recordSkip(ctx context.Context, cfg *Config, w *shardWorker, tb
 	if !alreadyActive && cfg.ReportRowSkipped != nil {
 		cfg.ReportRowSkipped(ctx, w.shardID, tbl.SchemaIdent, tbl.TableIdent, reason)
 	}
-}
-
-func (r *Runner) setTableBackoff(w *shardWorker, tableID ids.ObjectID, until opt.Val[time.Duration]) {
-	w.mu.Lock()
-	if ts := w.tables[tableID]; ts != nil {
-		ts.backoffUntilElapsed = until
-	}
-	w.mu.Unlock()
-}
-
-func (r *Runner) tableBackoff(w *shardWorker, tableID ids.ObjectID) (time.Duration, bool) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if ts := w.tables[tableID]; ts != nil {
-		return ts.backoffUntilElapsed.Get()
-	}
-	return 0, false
 }
 
 func (r *Runner) recordCommitted(ctx context.Context, cfg *Config, w *shardWorker, tbl queryprocessor.TTLTableTarget, out queryprocessor.TTLChunkCommitted, seen map[metrics.TableTTLSkipReason]struct{}) {
@@ -426,27 +491,47 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 	if !w.catalogDirty.Load() && !w.hasTables.Load() {
 		return background.Idle(), nil
 	}
-	if !testport.Enabled || !testport.Defect(testport.DefectTableTTLIgnoreBackgroundPaused) {
-		paused, err := cfg.IsBackgroundPaused(ctx)
-		if err == nil && !paused {
-			paused, err = cfg.IsShardBackgroundPaused(ctx, w.shardID)
-		}
-		if err != nil {
-			if ctx.Err() != nil {
-				return background.Idle(), nil
+	el := r.executor.Elapsed()
+	w.mu.Lock()
+	gen := w.backoff.Gen()
+	w.mu.Unlock()
+
+	gate := chunkrunner.YieldGate{
+		Leading:       func() bool { return cfg.ShardLeading(w.shardID) },
+		IsPaused:      cfg.IsBackgroundPaused,
+		IsShardPaused: func(ctx context.Context) (bool, error) { return cfg.IsShardBackgroundPaused(ctx, w.shardID) },
+		IsDiskFull:    cfg.IsDiskFull,
+		IgnorePause:   testport.Enabled && testport.Defect(testport.DefectTableTTLIgnoreBackgroundPaused),
+	}
+	gateOut := gate.Check(ctx,
+		func() (bool, background.Next) {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			if !w.backoff.Due(pauseBackoff{}, el) {
+				return false, w.backoff.NextIdle(el)
 			}
-			cfg.ReportError(ctx, w.shardID, 0, err)
-			return background.After(retryInterval), nil
-		}
-		if paused {
+			return true, background.Next{}
+		},
+		func() {
+			w.mu.Lock()
+			w.backoff.Clear(gen, pauseBackoff{})
+			w.mu.Unlock()
+		},
+	)
+	switch out := gateOut.(type) {
+	case chunkrunner.YieldProceed:
+	case chunkrunner.YieldHold:
+		return out.Next, nil
+	case chunkrunner.YieldPauseError:
+		if ctx.Err() != nil || !cfg.ShardLeading(w.shardID) {
 			return background.Idle(), nil
 		}
-	}
-	if cfg.IsDiskFull() {
+		cfg.ReportError(ctx, w.shardID, 0, out.Err)
+		return w.recordExpNext(gen, pauseBackoff{}, r.executor.Elapsed(), el), nil
+	default:
 		return background.Idle(), nil
 	}
 
-	el := r.executor.Elapsed()
 	urgent := w.urgentWake.Swap(false)
 	w.mu.Lock()
 	idleDeadline := opt.None[time.Time]()
@@ -464,26 +549,22 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 	if lastData, ok := w.lastDataElapsed.Get(); !urgent && w.dataWakePending && ok {
 		since := el - lastData
 		if since >= 0 && since < dataWakeCoalesceInterval {
-			hasDue := false
+			hasDue := w.backoff.HasDue(el)
 			deferUntil := lastData + dataWakeCoalesceInterval
-			for _, ts := range w.tables {
-				if bu, has := ts.backoffUntilElapsed.Get(); has {
-					if bu <= el {
-						hasDue = true
-						break
-					}
-					if bu < deferUntil {
-						deferUntil = bu
-					}
+			if !hasDue {
+				if bu, has := w.backoff.EarliestAfter(el); has && bu < deferUntil {
+					deferUntil = bu
 				}
-				if d, ok := ts.knownNextDeadline.Get(); ok {
-					rem := cfg.WaitFor(ids.EpochMicrosOf(d))
-					if rem <= 0 {
-						hasDue = true
-						break
-					}
-					if rem < deferUntil-el {
-						deferUntil = el + rem
+				for _, ts := range w.tables {
+					if d, ok := ts.knownNextDeadline.Get(); ok {
+						rem := cfg.WaitFor(ids.EpochMicrosOf(d))
+						if rem <= 0 {
+							hasDue = true
+							break
+						}
+						if rem < deferUntil-el {
+							deferUntil = el + rem
+						}
 					}
 				}
 			}
@@ -500,20 +581,25 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 		w.lastDataElapsed = opt.Some(el)
 	}
 	startAfterID := w.nextTableID
+	listDue := w.backoff.Due(listBackoff{}, el)
+	listNext := w.backoff.NextIdle(el)
 	w.mu.Unlock()
+	if !listDue {
+		return listNext, nil
+	}
 
 	w.catalogDirty.Store(false)
 	tables, err := cfg.ListShardTTLTables(ctx, w.shardID)
 	if err != nil {
 		w.catalogDirty.Store(true)
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || !cfg.ShardLeading(w.shardID) {
 			return background.Idle(), nil
 		}
 		cfg.ReportError(ctx, w.shardID, 0, err)
-		return background.After(retryInterval), nil
+		return w.recordExpNext(gen, listBackoff{}, r.executor.Elapsed(), el), nil
 	}
 	w.hasTables.Store(len(tables) > 0)
-	r.pruneTables(w, tables)
+	r.pruneTables(w, gen, tables)
 	if len(tables) == 0 {
 		return background.Idle(), nil
 	}
@@ -529,17 +615,10 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 	}
 
 	var (
-		shardNextWake     opt.Val[time.Time]
-		shardBackoffUntil opt.Val[time.Duration]
-		shardIncomplete   bool
-		nextStartID       opt.Val[ids.ObjectID]
+		shardNextWake   opt.Val[time.Time]
+		shardNeedsRetry bool
+		nextStartID     opt.Val[ids.ObjectID]
 	)
-	minDur := func(cur opt.Val[time.Duration], next time.Duration) opt.Val[time.Duration] {
-		if prev, ok := cur.Get(); ok && prev <= next {
-			return cur
-		}
-		return opt.Some(next)
-	}
 	for offset := range len(tables) {
 		if ctx.Err() != nil {
 			return background.Idle(), nil
@@ -547,42 +626,60 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 		idx := (startIdx + offset) % len(tables)
 		tbl := tables[idx]
 		r.ensureTable(w, tbl)
-		if bu, has := r.tableBackoff(w, tbl.TableID); has && el < bu && bu-el <= conflictBackoffInterval {
-			shardBackoffUntil = minDur(shardBackoffUntil, bu)
+		w.mu.Lock()
+		tableDue := w.backoff.Due(tableBackoff{ID: tbl.TableID}, el) && w.backoff.Due(tenantListBackoff{ID: tbl.TableID}, el)
+		w.mu.Unlock()
+		if !tableDue {
 			continue
 		}
-		next, held, conflict, incomplete, nextFuture := r.runTablePass(ctx, cfg, w, tbl)
-		shardNextWake = mergeMinTime(shardNextWake, nextFuture)
-		if held {
-			return next, nil
+		tRes := r.runTablePass(ctx, cfg, w, gen, tbl)
+		shardNextWake = mergeMinTime(shardNextWake, tRes.nextFuture)
+		if tRes.held {
+			return tRes.holdNext, nil
 		}
-		if conflict {
-			until := r.executor.Elapsed() + conflictBackoffInterval
-			r.setTableBackoff(w, tbl.TableID, opt.Some(until))
-			shardBackoffUntil = minDur(shardBackoffUntil, until)
+		if tRes.conflict {
+			if !tRes.errBackedOff {
+				curEl := r.executor.Elapsed()
+				w.mu.Lock()
+				applied := w.backoff.RecordFixed(gen, tableBackoff{ID: tbl.TableID}, curEl, conflictBackoffInterval)
+				w.mu.Unlock()
+				if !applied {
+					return background.Now(), nil
+				}
+			}
 			if !nextStartID.IsSome() {
 				nextStartID = opt.Some(tables[(idx+1)%len(tables)].TableID)
 			}
 			continue
 		}
-		r.setTableBackoff(w, tbl.TableID, opt.None[time.Duration]())
-		if incomplete {
-			shardIncomplete = true
+		if !tRes.incomplete {
+			w.mu.Lock()
+			w.backoff.Clear(gen, tableBackoff{ID: tbl.TableID})
+			w.mu.Unlock()
+		}
+		if tRes.needsRetry {
+			shardNeedsRetry = true
 		}
 	}
+	curEl := r.executor.Elapsed()
 	w.mu.Lock()
 	w.nextTableID = nextStartID
+	until, hasUntil := w.backoff.EarliestAfter(el)
 	w.mu.Unlock()
-	if shardIncomplete {
-		shardBackoffUntil = minDur(shardBackoffUntil, r.executor.Elapsed()+retryInterval)
+	if shardNeedsRetry {
+		retryAt := curEl + retryInterval
+		if !hasUntil || retryAt < until {
+			until = retryAt
+			hasUntil = true
+		}
 	}
-	if until, has := shardBackoffUntil.Get(); has {
+	if hasUntil {
 		if at, hasAt := shardNextWake.Get(); hasAt {
 			rem := cfg.WaitFor(ids.EpochMicrosOf(at))
 			if rem <= 0 {
 				rem = retryInterval
 			}
-			if rem < until-r.executor.Elapsed() {
+			if rem < until-curEl {
 				return background.After(rem), nil
 			}
 		}
@@ -604,70 +701,111 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 	return background.Idle(), nil
 }
 
-func (r *Runner) runTablePass(ctx context.Context, cfg *Config, w *shardWorker, tbl queryprocessor.TTLTableTarget) (holdNext background.Next, held bool, conflict bool, incomplete bool, nextFuture opt.Val[time.Time]) {
+type tablePassResult struct {
+	holdNext     background.Next
+	held         bool
+	conflict     bool
+	incomplete   bool
+	needsRetry   bool
+	errBackedOff bool
+	nextFuture   opt.Val[time.Time]
+}
+
+func (r *Runner) runTablePass(ctx context.Context, cfg *Config, w *shardWorker, gen uint64, tbl queryprocessor.TTLTableTarget) tablePassResult {
 	var partitions []opt.Val[keyspace.Tenant]
 	if !tbl.HasTenant {
 		partitions = []opt.Val[keyspace.Tenant]{opt.None[keyspace.Tenant]()}
 	} else {
 		tenants, err := cfg.ListTTLTableTenants(ctx, w.shardID, tbl.TableID, tbl.TenantTypeID)
 		if err != nil {
-			if ctx.Err() == nil {
-				cfg.ReportError(ctx, w.shardID, tbl.TableID, err)
+			if ctx.Err() != nil || !cfg.ShardLeading(w.shardID) {
+				return tablePassResult{holdNext: background.Idle(), held: true, incomplete: true}
 			}
-			return background.After(retryInterval), true, false, true, opt.None[time.Time]()
+			cfg.ReportError(ctx, w.shardID, tbl.TableID, err)
+			curEl := r.executor.Elapsed()
+			w.mu.Lock()
+			_, applied := w.backoff.RecordExp(gen, tenantListBackoff{ID: tbl.TableID}, curEl)
+			w.mu.Unlock()
+			if !applied {
+				return tablePassResult{holdNext: background.Now(), held: true, incomplete: true}
+			}
+			return tablePassResult{incomplete: true}
 		}
+		w.mu.Lock()
+		w.backoff.Clear(gen, tenantListBackoff{ID: tbl.TableID})
+		w.mu.Unlock()
 		partitions = make([]opt.Val[keyspace.Tenant], len(tenants))
 		for i, kt := range tenants {
 			partitions[i] = opt.Some(kt)
 		}
 	}
 
+	var out tablePassResult
 	passOldest := opt.None[time.Time]()
 	passSkips := map[metrics.TableTTLSkipReason]struct{}{}
 	skipFenceDefect := testport.Enabled && testport.Defect(testport.DefectTableTTLSkipFenceCheck)
-	passIncomplete := false
-	passConflict := false
 
 	for _, tnOpt := range partitions {
 		if ctx.Err() != nil {
-			return background.Idle(), true, false, true, nextFuture
+			out.holdNext = background.Idle()
+			out.held = true
+			out.incomplete = true
+			return out
 		}
 		if kt, has := tnOpt.Get(); has && !skipFenceDefect {
 			fenced, err := cfg.IsTTLTenantFenced(ctx, w.shardID, kt)
 			if err != nil {
-				if ctx.Err() == nil {
-					cfg.ReportError(ctx, w.shardID, tbl.TableID, err)
+				if ctx.Err() != nil || !cfg.ShardLeading(w.shardID) {
+					out.holdNext = background.Idle()
+					out.held = true
+					out.incomplete = true
+					return out
 				}
-				return background.After(retryInterval), true, false, true, nextFuture
+				cfg.ReportError(ctx, w.shardID, tbl.TableID, err)
+				curEl := r.executor.Elapsed()
+				w.mu.Lock()
+				_, applied := w.backoff.RecordExp(gen, tableBackoff{ID: tbl.TableID}, curEl)
+				w.mu.Unlock()
+				if !applied {
+					out.holdNext = background.Now()
+					out.held = true
+					out.incomplete = true
+					return out
+				}
+				out.incomplete = true
+				out.errBackedOff = true
+				return out
 			}
 			if fenced {
 				continue
 			}
 		}
-		pRes := r.runPartitionPass(ctx, cfg, w, tbl, tnOpt, passSkips)
+		pRes := r.runPartitionPass(ctx, cfg, w, gen, tbl, tnOpt, passSkips)
 		passOldest = mergeMinTime(passOldest, pRes.oldestOverdue)
-		nextFuture = mergeMinTime(nextFuture, pRes.nextFuture)
+		out.nextFuture = mergeMinTime(out.nextFuture, pRes.nextFuture)
 		switch pRes.status {
 		case partDone, partFenced:
 		case partTableGone:
-			r.deleteTable(w, tbl.TableID)
-			return background.Idle(), false, false, false, nextFuture
+			r.deleteTable(w, gen, tbl.TableID)
+			return tablePassResult{nextFuture: out.nextFuture}
 		case partHeld:
-			return pRes.holdNext, true, false, true, nextFuture
+			out.holdNext = pRes.holdNext
+			out.held = true
+			out.incomplete = true
+			return out
 		case partConflict:
-			passConflict = true
-			passIncomplete = true
+			out.conflict = true
+			out.incomplete = true
 		case partError:
-			passIncomplete = true
+			out.incomplete = true
+			out.needsRetry = out.needsRetry || pRes.needsRetry
+			out.errBackedOff = out.errBackedOff || pRes.errBackedOff
 		}
 	}
-	if !passIncomplete {
-		r.finishTablePass(w, tbl.TableID, passOldest, nextFuture, passSkips)
+	if !out.incomplete {
+		r.finishTablePass(w, tbl.TableID, passOldest, out.nextFuture, passSkips)
 	}
-	if passConflict {
-		return background.After(conflictBackoffInterval), false, true, true, nextFuture
-	}
-	return background.Idle(), false, false, passIncomplete, nextFuture
+	return out
 }
 
 type partStatus uint8
@@ -684,6 +822,8 @@ const (
 type partitionPassResult struct {
 	status        partStatus
 	holdNext      background.Next
+	needsRetry    bool
+	errBackedOff  bool
 	oldestOverdue opt.Val[time.Time]
 	nextFuture    opt.Val[time.Time]
 }
@@ -692,6 +832,7 @@ func (r *Runner) runPartitionPass(
 	ctx context.Context,
 	cfg *Config,
 	w *shardWorker,
+	gen uint64,
 	tbl queryprocessor.TTLTableTarget,
 	tnOpt opt.Val[keyspace.Tenant],
 	passSkips map[metrics.TableTTLSkipReason]struct{},
@@ -699,7 +840,7 @@ func (r *Runner) runPartitionPass(
 	var (
 		res            partitionPassResult
 		afterPK        opt.Val[[]byte]
-		scanRowCap     opt.Val[int]
+		scanCap        chunkrunner.ScanCap
 		partIncomplete bool
 		conflicts      int
 	)
@@ -712,22 +853,34 @@ func (r *Runner) runPartitionPass(
 	for {
 		if ctx.Err() != nil {
 			res.status = partHeld
+			res.holdNext = background.Idle()
 			return res
 		}
 		req := queryprocessor.TTLChunkRequest{
 			TableID:     tbl.TableID,
 			Tenant:      tnOpt,
 			AfterPK:     afterPK,
-			MaxScanRows: scanRowCap,
+			MaxScanRows: scanCap.Current(),
 		}
 		outcome, err := cfg.ExecuteTTLChunk(ctx, w.shardID, req)
 		if err != nil {
-			if ctx.Err() != nil {
+			if ctx.Err() != nil || !cfg.ShardLeading(w.shardID) {
 				res.status = partHeld
+				res.holdNext = background.Idle()
 				return res
 			}
 			cfg.ReportError(ctx, w.shardID, tbl.TableID, err)
+			curEl := r.executor.Elapsed()
+			w.mu.Lock()
+			_, applied := w.backoff.RecordExp(gen, tableBackoff{ID: tbl.TableID}, curEl)
+			w.mu.Unlock()
+			if !applied {
+				res.status = partHeld
+				res.holdNext = background.Now()
+				return res
+			}
 			res.status = partError
+			res.errBackedOff = true
 			return res
 		}
 		switch out := outcome.(type) {
@@ -741,8 +894,9 @@ func (r *Runner) runPartitionPass(
 			}
 			if out.PeekIncomplete || out.PeekErr != nil {
 				partIncomplete = true
+				res.needsRetry = true
 			}
-			scanRowCap = opt.None[int]()
+			scanCap.Reset()
 			if !out.ReachedEnd && out.LastPK.IsSome() {
 				afterPK = out.LastPK
 				continue
@@ -752,28 +906,15 @@ func (r *Runner) runPartitionPass(
 
 		case queryprocessor.TTLChunkTooLarge:
 			conflicts = 0
-			curCap, hasCap := scanRowCap.Get()
-			if out.ScannedRows >= 2 && (!hasCap || curCap > 1) {
-				nextCap := max(1, out.ScannedRows/2)
-				if hasCap && curCap <= nextCap {
-					nextCap = max(1, curCap/2)
-				}
-				scanRowCap = opt.Some(nextCap)
-				continue
-			}
-			if hasCap && curCap > 1 {
-				scanRowCap = opt.Some(max(1, curCap/2))
-				continue
-			}
-			if !hasCap {
-				scanRowCap = opt.Some(1)
+			if scanCap.ShrinkOnTooLarge(out.ScannedRows) {
 				continue
 			}
 			cfg.ReportError(ctx, w.shardID, tbl.TableID, errors.New("table TTL single row exceeds transaction size or statement memory limit"))
+			res.needsRetry = true
 			if out.FailedPK.IsSome() {
 				partIncomplete = true
 				afterPK = out.FailedPK
-				scanRowCap = opt.None[int]()
+				scanCap.Reset()
 				continue
 			}
 			res.status = partError
@@ -807,6 +948,7 @@ func (r *Runner) runPartitionPass(
 
 		default:
 			res.status = partError
+			res.needsRetry = true
 			return res
 		}
 	}

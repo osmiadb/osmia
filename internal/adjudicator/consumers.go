@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvcache"
-	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvstage"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -17,6 +15,8 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/kvstage"
+	"github.com/osmiadb/osmia/internal/kvstage/kvcache"
 	"github.com/osmiadb/osmia/internal/opt"
 )
 

@@ -561,7 +561,7 @@ func emitTestConsumerSource(state stateViews) adjudicator.ConsumerSource {
 					ID:     d.ID,
 					Stream: sid,
 				}
-			case *catalog.Namespace, *catalog.NominalType, *catalog.Schedule, *catalog.Table:
+			case *catalog.Namespace, *catalog.NominalType, *catalog.Schedule, *catalog.Table, *catalog.Event:
 			}
 			return nil
 		})

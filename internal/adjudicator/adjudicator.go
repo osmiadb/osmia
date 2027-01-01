@@ -487,6 +487,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/kvstage"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -578,6 +579,7 @@ type Adjudicator struct {
 	bitmaps bitmapCache
 	// streams holds the bounded LRU cache of the state of the Streams.
 	streams       streamCache
+	extensions    domainExtensions
 	readChunk     commitrequest.ReadChunk
 	readState     commitrequest.ReadState
 	deletableUpTo func() ids.EpochMicros
@@ -644,6 +646,7 @@ func Start(c Config) *Adjudicator {
 		counters:        counters{held: map[string]*counter{}, max: heldMax, flush: flushMax, floor: c.Floor, deleteBudget: delBudget, deletesFrom: c.Floor},
 		bitmaps:         newBitmapCache(c.Floor, bmMax),
 		streams:         newStreamCache(c.Floor, streamMax, lc.NewV7, c.IsDiskFull),
+		extensions:      newDomainExtensions(c.Extensions),
 		readChunk:       c.ReadChunk,
 		readState:       c.ReadState,
 		deletableUpTo:   c.DeletableUpTo,
@@ -764,13 +767,17 @@ func (a *Adjudicator) Commit(ctx context.Context, req commitrequest.Request) (co
 	if err != nil {
 		return commitrequest.Answer{}, err
 	}
+	domainGroups, err := a.extensions.check(req, a.readState)
+	if err != nil {
+		return commitrequest.Answer{}, err
+	}
 	if err := checkCommitFills(req); err != nil {
 		return commitrequest.Answer{}, err
 	}
 	if err := checkEmitCompletion(req); err != nil {
 		return commitrequest.Answer{}, err
 	}
-	pre := preloaded{streams: initialWants(req, streams)}
+	pre := preloaded{streams: a.extensions.initWants(initialWants(req, streams), domainGroups), domainGroups: domainGroups}
 	for {
 		if err := a.preload(ctx, req, &pre); err != nil {
 			a.endUnlocked(ctx, &pre)
@@ -919,6 +926,10 @@ func (r *Alone) decide(ctx context.Context, req commitrequest.Request) (commitre
 	if err != nil {
 		return commitrequest.Answer{}, err
 	}
+	domainGroups, err := r.a.extensions.check(req, r.a.readState)
+	if err != nil {
+		return commitrequest.Answer{}, err
+	}
 	if err := checkCommitFills(req); err != nil {
 		return commitrequest.Answer{}, err
 	}
@@ -932,7 +943,7 @@ func (r *Alone) decide(ctx context.Context, req commitrequest.Request) (commitre
 	if ans, ok := r.a.conflict(req); ok {
 		return ans, nil
 	}
-	pre := preloaded{streams: initialWants(req, streams)}
+	pre := preloaded{streams: r.a.extensions.initWants(initialWants(req, streams), domainGroups), domainGroups: domainGroups}
 	for {
 		if err := r.a.preload(ctx, req, &pre); err != nil {
 			r.a.end(&pre, commitrequest.Answer{})
@@ -967,12 +978,13 @@ func (r *Alone) End() {
 // Ticket, and drops holds the drop fence leases acquired by detachDropped
 // for the request.
 type preloaded struct {
-	chunks   map[string]loadedChunk
-	counters map[string]loadedChunk
-	raised   map[string]loadedCounter
-	streams  *streamLoads
-	promoted logentry.Ticket
-	drops    []dropLease
+	chunks       map[string]loadedChunk
+	counters     map[string]loadedChunk
+	raised       map[string]loadedCounter
+	streams      *streamLoads
+	domainGroups []domainOpGroup
+	promoted     logentry.Ticket
+	drops        []dropLease
 }
 
 // end ends what the tries of the request left once the request has its
@@ -1136,13 +1148,27 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if err != nil || run == nil {
 		return commitrequest.Answer{}, run == nil && err == nil, err
 	}
+	var extDecision kvstage.DomainDecision
+	if len(pre.domainGroups) > 0 {
+		var retryExt bool
+		extDecision, retryExt, err = a.extensions.decide(a.streams.cache, pre.streams.kv, kvstage.DecisionContext{
+			CommitTime:     stamp,
+			CommitDate:     date,
+			At:             now,
+			DeletableUpTo:  deletable,
+			CatalogVersion: ids.CatalogVersion(a.catalog),
+		}, pre.domainGroups)
+		if err != nil || retryExt {
+			return commitrequest.Answer{}, retryExt, err
+		}
+	}
 	deleted, retryCounters := a.counters.prepareDeleted(req.Marks, req.Mutations, pre.counters, a.readChunk != nil)
 	if retryCounters {
 		return commitrequest.Answer{}, true, nil
 	}
-	if len(run.mutations()) == 0 && !fence.Writes() && transitionOnly(req) {
+	if len(run.mutations()) == 0 && len(extDecision.Mutations) == 0 && !fence.Writes() && transitionOnly(req) {
 		a.streams.applyConsumers(run)
-		return commitrequest.Answer{Kind: commitrequest.Committed, LSN: pre.promoted.LSN(), Ticket: pre.promoted, CommitPos: opt.None[commitrequest.CommitPos](), More: run.more(), NextDue: run.nextDue(), TickLeft: run.tickGone(),
+		return commitrequest.Answer{Kind: commitrequest.Committed, LSN: pre.promoted.LSN(), Ticket: pre.promoted, CommitPos: opt.None[commitrequest.CommitPos](), More: run.more() || extDecision.More, NextDue: run.nextDue().Merge(extDecision.NextDue), TickLeft: run.tickGone(),
 			OutboxDeliver: run.outboxDeliver(), OutboxDiscarded: run.outboxDiscarded(), OutboxSweepNext: run.outboxSweepNext()}, false, nil
 	}
 	var token [32]byte
@@ -1169,8 +1195,8 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		mutations = append(slices.Clip(mutations), fenceMutation)
 	}
 	streams := run.mutations()
-	if len(updates) > 0 || len(streams) > 0 {
-		out := make([]logentry.Mutation, 0, len(mutations)+len(updates)+len(streams))
+	if len(updates) > 0 || len(streams) > 0 || len(extDecision.Mutations) > 0 {
+		out := make([]logentry.Mutation, 0, len(mutations)+len(updates)+len(streams)+len(extDecision.Mutations))
 		out = append(out, mutations...)
 		for _, u := range updates {
 			if len(u.data) == 0 {
@@ -1179,11 +1205,16 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 				out = append(out, logentry.TablePut{Key: u.key, Value: u.data})
 			}
 		}
-		mutations = append(out, streams...)
+		out = append(out, streams...)
+		mutations = append(out, extDecision.Mutations...)
+	}
+	mergedEmits, err := mergeAssignedEmits(run.emits(), extDecision.AssignedEmits, req.EmitOrder)
+	if err != nil {
+		return commitrequest.Answer{}, false, err
 	}
 	if ec, ok := req.EmitCompletion.Get(); ok {
 		usedCommitPos = true
-		emits := commitrequest.AssignedEmits{CommitPos: pos, Emits: run.emits()}
+		emits := commitrequest.AssignedEmits{CommitPos: pos, Emits: mergedEmits}
 		type completionResult struct {
 			put opt.Val[logentry.TablePut]
 			err error
@@ -1259,8 +1290,8 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if fenceWrites {
 		a.fences.commit(change)
 	}
-	a.streams.commit(lsn, baseMutations, run)
-	a.recordPending(ticket, req, updates, run.writes(), fenceWrites, change.key)
+	a.streams.commit(lsn, baseMutations, run, extDecision)
+	a.recordPending(ticket, req, updates, run.writes(), extDecision.ConflictWrites, fenceWrites, change.key)
 	if fenceWrites {
 		if a.fenceChanged != nil {
 			a.fenceChanged(change.tenant, !change.unfence)
@@ -1273,7 +1304,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 			a.catalog = logentry.LSN(target)
 		}
 	}
-	return commitrequest.Answer{Kind: commitrequest.Committed, LSN: lsn, Ticket: ticket, CommitTime: now, CommitStamp: stamp, CommitPos: opt.Some(pos), Emits: run.emits(), Deliveries: run.deliveries(), More: run.more(), NextDue: run.nextDue(), TickLeft: run.tickGone(),
+	return commitrequest.Answer{Kind: commitrequest.Committed, LSN: lsn, Ticket: ticket, CommitTime: now, CommitStamp: stamp, CommitPos: opt.Some(pos), Emits: mergedEmits, Deliveries: run.deliveries(), More: run.more() || extDecision.More, NextDue: run.nextDue().Merge(extDecision.NextDue), TickLeft: run.tickGone(),
 		OutboxDeliver: run.outboxDeliver(), OutboxDiscarded: run.outboxDiscarded(), OutboxSweepNext: run.outboxSweepNext()}, false, nil
 }
 

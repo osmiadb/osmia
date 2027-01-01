@@ -62,7 +62,7 @@ func EncodeDescriptorCommitFill(d Descriptor) (commitrequest.ValueTemplate, bool
 			return commitrequest.ValueTemplate{}, false, err
 		}
 		return tmpl, true, nil
-	case *Namespace, *NominalType, *Table, *Stream, *Queue:
+	case *Namespace, *NominalType, *Table, *Stream, *Queue, *Event:
 		return commitrequest.ValueTemplate{}, false, nil
 	}
 	return commitrequest.ValueTemplate{}, false, nil
@@ -110,7 +110,7 @@ func EncodePausedDescriptorCommitFill(d Descriptor) (commitrequest.ValueTemplate
 		s := v.Clone()
 		s.PausedAt = opt.Some(ids.EpochMicros(atCommitMicros))
 		clone, kindField, targetField = s, descriptorScheduleField, schedulePausedAtField
-	case *Namespace, *NominalType, *Table, *Stream:
+	case *Namespace, *NominalType, *Table, *Stream, *Event:
 		return commitrequest.ValueTemplate{}, fmt.Errorf("encode paused descriptor commit fill: descriptor %T cannot be paused", d)
 	}
 	raw, err := EncodeDescriptor(clone)

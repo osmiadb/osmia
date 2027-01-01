@@ -66,7 +66,7 @@ func (g diskGate) resolvePolicy(req commitrequest.Request, fenceWrites bool) (co
 		return req.DiskFullPolicy, nil
 	case commitrequest.DiskFullPolicyUnset:
 		if isPureStreamOp(req, fenceWrites) {
-			return commitrequest.DefaultDiskFullPolicy(req.StreamOps), nil
+			return defaultPureOpDiskFullPolicy(req), nil
 		}
 		if g.strict {
 			return commitrequest.DiskFullPolicyUnset, fmt.Errorf("commit request has unset disk full policy")
@@ -77,8 +77,21 @@ func (g diskGate) resolvePolicy(req commitrequest.Request, fenceWrites bool) (co
 	}
 }
 
+func defaultPureOpDiskFullPolicy(req commitrequest.Request) commitrequest.DiskFullPolicy {
+	sp := commitrequest.DefaultDiskFullPolicy(req.StreamOps)
+	dp := commitrequest.DefaultDomainDiskFullPolicy(req.DomainOps)
+	switch {
+	case len(req.DomainOps) == 0:
+		return sp
+	case len(req.StreamOps) == 0:
+		return dp
+	default:
+		return commitrequest.StrictestDiskFullPolicy(sp, dp)
+	}
+}
+
 func isPureStreamOp(req commitrequest.Request, fenceWrites bool) bool {
-	return len(req.StreamOps) > 0 &&
+	return (len(req.StreamOps) > 0 || len(req.DomainOps) > 0) &&
 		len(req.Mutations) == 0 &&
 		len(req.Marks) == 0 &&
 		len(req.CommitFills) == 0 &&

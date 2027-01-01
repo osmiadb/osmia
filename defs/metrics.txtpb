@@ -370,7 +370,7 @@ metrics {
   labels: "object_type"
   labels: "schema_name"
   labels: "object_name"
-  description: "The number of the events that the Stream, the Queue, or the Schedule keeps, visible and scheduled. For a Schedule, the ticks that are not settled. `object_type` is `STREAM`, `QUEUE`, or `SCHEDULE`"
+  description: "The number of the events that the Stream, the Event, the Queue, or the Schedule keeps, visible and scheduled. For a Schedule, the ticks that are not settled. `object_type` is `STREAM`, `EVENT`, `QUEUE`, or `SCHEDULE`"
   nodes: METRIC_NODES_LEADER
 }
 metrics {
@@ -379,7 +379,7 @@ metrics {
   labels: "object_type"
   labels: "schema_name"
   labels: "object_name"
-  description: "The size of the events that the Stream, the Queue, or the Schedule keeps"
+  description: "The size of the events that the Stream, the Event, the Queue, or the Schedule keeps"
   nodes: METRIC_NODES_LEADER
 }
 metrics {
@@ -388,7 +388,7 @@ metrics {
   labels: "object_type"
   labels: "schema_name"
   labels: "object_name"
-  description: "The value of the `max_bytes` setting of the Stream, the Queue, or the Schedule"
+  description: "The value of the `max_bytes` setting of the Stream, the Event, the Queue, or the Schedule"
   nodes: METRIC_NODES_LEADER
 }
 metrics {
@@ -397,7 +397,7 @@ metrics {
   labels: "object_type"
   labels: "schema_name"
   labels: "object_name"
-  description: "The number of the events that commits added to the Stream or the Queue, and of the ticks that the Schedule added"
+  description: "The number of the events that commits added to the Stream, the Event, or the Queue, and of the ticks that the Schedule added"
   nodes: METRIC_NODES_LEADER
 }
 metrics {

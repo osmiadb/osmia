@@ -447,8 +447,18 @@ func (m *cacheModel) check() error {
 	if recentTotal != c.recentBytes || c.recentBytes > c.maxRecentBytes() {
 		return fmt.Errorf("recent log counts %d bytes, has %d, limit %d", c.recentBytes, recentTotal, c.maxRecentBytes())
 	}
-	if total+recentTotal != c.bytes || c.bytes > m.max {
-		return fmt.Errorf("cache counts %d bytes, holds %d items + %d log = %d, budget %d", c.bytes, total, recentTotal, total+recentTotal, m.max)
+	var windowTotal int64
+	for i, op := range c.windowLog {
+		if wantSz := windowLogEntrySize(op); op.size != wantSz {
+			return fmt.Errorf("windowLog entry %d counts %d bytes, want %d", i, op.size, wantSz)
+		}
+		windowTotal += op.size
+	}
+	if windowTotal != c.windowLogBytes || c.windowLogBytes > c.maxWindowLogBytes() {
+		return fmt.Errorf("windowLog counts %d bytes, has %d, limit %d", c.windowLogBytes, windowTotal, c.maxWindowLogBytes())
+	}
+	if total+recentTotal+windowTotal != c.bytes || c.bytes > m.max {
+		return fmt.Errorf("cache counts %d bytes, holds %d items + %d recent + %d windowLog = %d, budget %d", c.bytes, total, recentTotal, windowTotal, total+recentTotal+windowTotal, m.max)
 	}
 	var wants []want
 	for _, k := range modelKeys {

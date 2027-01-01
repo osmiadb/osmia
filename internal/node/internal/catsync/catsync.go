@@ -1028,7 +1028,7 @@ func unpausedDeliveries(mutations []logentry.Mutation) (consumers []ids.ObjectID
 		}
 		switch kind {
 		case catalog.KindConsumer, catalog.KindQueue, catalog.KindSchedule:
-		case catalog.KindNamespace, catalog.KindType, catalog.KindTable, catalog.KindStream:
+		case catalog.KindNamespace, catalog.KindType, catalog.KindTable, catalog.KindStream, catalog.KindEvent:
 			continue
 		default:
 			return nil, false, fmt.Errorf("the descriptor of the object %d has a kind that this build does not know", id)
@@ -1068,7 +1068,7 @@ func deliveryPaused(d catalog.Descriptor) (paused, ok bool) {
 		return d.PausedAt.IsSome(), true
 	case *catalog.Schedule:
 		return false, true
-	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Stream:
+	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Stream, *catalog.Event:
 		return false, false
 	}
 	return false, false
@@ -1090,7 +1090,7 @@ func isDefinition(m logentry.TablePut) (bool, error) {
 		return false, fmt.Errorf("decode the descriptor of the object %d: %w", id, err)
 	}
 	switch kind {
-	case catalog.KindTable, catalog.KindStream, catalog.KindQueue, catalog.KindConsumer, catalog.KindSchedule, catalog.KindType:
+	case catalog.KindTable, catalog.KindStream, catalog.KindQueue, catalog.KindConsumer, catalog.KindSchedule, catalog.KindType, catalog.KindEvent:
 		return true, nil
 	case catalog.KindNamespace:
 		return false, nil

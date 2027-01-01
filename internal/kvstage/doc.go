@@ -18,7 +18,17 @@
 // Cache wraps a kvcache.Cache under a mutex and keeps the freshness invariant
 // of kvcache across concurrent Preload calls and ApplyCommit calls. Preload
 // fetches every missing item of a Loads from a single ReadState snapshot per
-// round and retries only items invalidated by a concurrent commit.
+// round and retries only items invalidated by a concurrent commit. Window
+// wants separate need (minimum cached count) from fill (lookahead scan limit),
+// and strict windows insert through kvcache.Cache.PutWindowAt so tail appends
+// replay without reloading the prefix.
+//
+// # Domain extensions
+//
+// DomainExtension lets commit-point domains outside internal/adjudicator run
+// validation, initial preload hinting, and deterministic staged decisions
+// against the Adjudicator's shared Cache and Stage without creating package
+// cycles.
 //
 // # Staged writes
 //

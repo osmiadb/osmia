@@ -396,7 +396,7 @@ func bareEvents(name *syntax.TableName, kind catalog.ObjectKind, c catalog.Reade
 		objectType = objConsumer
 	case catalog.KindSchedule:
 		objectType = objSchedule
-	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindType, catalog.KindQueue:
+	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindType, catalog.KindQueue, catalog.KindEvent:
 	}
 	fullID := qualifiedIdent(full)
 	shortID := dberr.IdentOf(name.Name.Name)

@@ -139,3 +139,68 @@ func TestRunRejectsInvalidRules(t *testing.T) {
 		t.Errorf("run error = %v, want invalid architecture rules", err)
 	}
 }
+
+func TestCheckTopologyDomainIsolation(t *testing.T) {
+	cases := []struct {
+		name string
+		pkgs []Package
+		want string
+	}{
+		{
+			name: "adjudicator imports eventlog",
+			pkgs: []Package{
+				{ImportPath: prefix + "adjudicator", Imports: []string{prefix + "eventlog"}},
+				{ImportPath: prefix + "eventlog"},
+			},
+			want: "internal/adjudicator reaches internal/eventlog",
+		},
+		{
+			name: "adjudicator subpackage test imports taskledger",
+			pkgs: []Package{
+				{ImportPath: prefix + "adjudicator/internal/sub", TestImports: []string{prefix + "taskledger"}},
+				{ImportPath: prefix + "taskledger"},
+			},
+			want: "internal/adjudicator reaches internal/taskledger",
+		},
+		{
+			name: "eventlog imports taskledger",
+			pkgs: []Package{
+				{ImportPath: prefix + "eventlog", Imports: []string{prefix + "taskledger"}},
+				{ImportPath: prefix + "taskledger"},
+			},
+			want: "internal/eventlog reaches internal/taskledger",
+		},
+		{
+			name: "taskledger imports eventlog",
+			pkgs: []Package{
+				{ImportPath: prefix + "taskledger", Imports: []string{prefix + "eventlog"}},
+				{ImportPath: prefix + "eventlog"},
+			},
+			want: "internal/taskledger reaches internal/eventlog",
+		},
+		{
+			name: "eventlog imports adjudicator",
+			pkgs: []Package{
+				{ImportPath: prefix + "eventlog", Imports: []string{prefix + "adjudicator"}},
+				{ImportPath: prefix + "adjudicator"},
+			},
+			want: "internal/eventlog reaches internal/adjudicator",
+		},
+		{
+			name: "taskledger imports adjudicator",
+			pkgs: []Package{
+				{ImportPath: prefix + "taskledger", Imports: []string{prefix + "adjudicator"}},
+				{ImportPath: prefix + "adjudicator"},
+			},
+			want: "internal/taskledger reaches internal/adjudicator",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			findings := checkTopology(tc.pkgs)
+			if !slices.ContainsFunc(findings, func(f string) bool { return strings.Contains(f, tc.want) }) {
+				t.Fatalf("checkTopology findings = %v, want substring %q", findings, tc.want)
+			}
+		})
+	}
+}

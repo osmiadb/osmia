@@ -185,7 +185,7 @@ func (c *preSendCatalog) putKV(key, val []byte) error {
 			c.streamByID[id] = d
 		case *catalog.Schedule:
 			c.scheduleByID[id] = d
-		case *catalog.Namespace, *catalog.NominalType, *catalog.Queue, *catalog.Consumer:
+		case *catalog.Namespace, *catalog.NominalType, *catalog.Queue, *catalog.Consumer, *catalog.Event:
 		}
 		for _, name := range slices.Sorted(maps.Keys(c.names)) {
 			target := c.names[name]
@@ -211,7 +211,7 @@ func (c *preSendCatalog) link(name string, target catalog.NameTarget) {
 		if d := c.scheduleByID[target.ID]; d != nil {
 			c.scheduleByName[name] = d
 		}
-	case catalog.KindNamespace, catalog.KindConsumer, catalog.KindType, catalog.KindQueue:
+	case catalog.KindNamespace, catalog.KindConsumer, catalog.KindType, catalog.KindQueue, catalog.KindEvent:
 	}
 }
 

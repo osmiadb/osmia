@@ -186,8 +186,8 @@ func checkEmitCompletion(req commitrequest.Request) error {
 	if !ec.Valid() {
 		return errors.New("commit request has an invalid emit completion")
 	}
-	if !slices.ContainsFunc(req.StreamOps, commitrequest.StreamOp.AssignsEmit) {
-		return errors.New("commit request has an emit completion without any stream operation that assigns an emit")
+	if !slices.ContainsFunc(req.StreamOps, commitrequest.StreamOp.AssignsEmit) && !hasDomainEmitOp(req.DomainOps) {
+		return errors.New("commit request has an emit completion without any stream or domain operation that assigns an emit")
 	}
 	err, matched := ec.Match(commitrequest.EmitCompletionCases[error]{
 		Results: func(func(context.Context, commitrequest.AssignedEmits) error) error {

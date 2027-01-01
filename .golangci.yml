@@ -77,7 +77,7 @@ linters:
             - "!**/internal/format/keyspace/bitmap/roaring.go"
             - "!**/internal/adjudicator/bitmaps.go"
             - "!**/internal/adjudicator/consumer_sched.go"
-            - "!**/internal/adjudicator/internal/kvcache/kvcache.go"
+            - "!**/internal/kvstage/kvcache/kvcache.go"
             - "!**/internal/adjudicator/internal/ring/ring.go"
             - "!**/internal/commithistory/*.go"
             - "!**/internal/keyrange/*.go"

@@ -21,6 +21,7 @@ const (
 	ObjectNominalType = "TYPE"
 	ObjectTable       = "TABLE"
 	ObjectStream      = "STREAM"
+	ObjectEvent       = "EVENT"
 	ObjectQueue       = "QUEUE"
 	ObjectConsumer    = "CONSUMER"
 	ObjectSchedule    = "SCHEDULE"

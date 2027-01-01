@@ -104,6 +104,7 @@ var keyUintTypes = map[string]KeyUintType{
 	"token ID":       KeyObjectID,
 	"issuer ID":      KeyObjectID,
 	"stream ID":      KeyObjectID,
+	"event ID":       KeyObjectID,
 	"schedule ID":    KeyObjectID,
 	"tenant type ID": KeyTenantTypeID,
 	"index ID":       KeyIndexID,

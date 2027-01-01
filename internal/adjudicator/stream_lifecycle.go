@@ -4,9 +4,9 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvstage"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
+	"github.com/osmiadb/osmia/internal/kvstage"
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
@@ -232,7 +232,7 @@ func (d *streamDecider) prefetchPromotion(s *runStream, n int) {
 			d.kv.WantPoint(key)
 		}
 		if span, err := streamkey.StreamSchedByTimeSpan(st, tenant); err == nil {
-			d.kv.WantWindow(span, streamWindow)
+			d.kv.WantWindowFill(span, 1, streamWindow)
 		}
 		t, found := s.byPart[string(kv.Value)]
 		if !found {

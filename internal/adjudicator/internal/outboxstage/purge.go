@@ -3,11 +3,11 @@ package outboxstage
 import (
 	"fmt"
 
-	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvstage"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/kvstage"
 )
 
 // CheckTenantPurge fails when p names a tenant that an outbox key cannot hold.

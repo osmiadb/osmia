@@ -510,10 +510,21 @@ func (s stmtStats) record(req *account.Request, parsed *syntax.Parsed, err error
 	s.emit(s.build(req, parsed, err, elapsed, matched, changed, rowErrors, st, paginated, readOnly, tx))
 }
 
-func streamOpStats(ops []commitrequest.StreamOp) (emitted, settled uint64, purged bool) {
+func streamOpStats(ops []commitrequest.StreamOp, domainOps []commitrequest.DomainOp) (emitted, settled uint64, purged bool) {
 	v := &streamOpStatsVisitor{}
 	for _, op := range ops {
 		_ = op.AcceptStreamOp(v)
+	}
+	for _, op := range domainOps {
+		switch op.(type) {
+		case commitrequest.EventEmit:
+			v.emitted++
+		case commitrequest.EventPurgeTenant:
+			v.purged = true
+		case commitrequest.EventTruncate, commitrequest.EventExpire:
+		default:
+			// Ignore unexpected or typed-nil pointer values.
+		}
 	}
 	return v.emitted, v.settled, v.purged
 }

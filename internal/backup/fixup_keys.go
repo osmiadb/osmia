@@ -55,6 +55,8 @@ var clearedOnClone = keys.NewTable(keys.Cases[bool]{
 	JobData:           false,
 	RowCell:           false,
 	StampSigningKey:   false,
+	EventEntry:        false,
+	EventMeta:         false,
 })
 
 // authClearMutations returns one TableDeleteRange per key kind marked true in

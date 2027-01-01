@@ -20,6 +20,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/eventkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -894,6 +895,14 @@ var singleTenantDecoders = keys.NewTable(keys.Cases[singleTenantDecoder]{
 		span, err := streamkey.StreamEventSpan(streamID, kt.Scope())
 		return kt, span, err == nil
 	},
+	EventEntry: func(lower []byte, _ ids.TenantTypeID) (keyspace.Tenant, keyspace.Span, bool) {
+		eventID, kt, _, err := eventkey.DecodeEventEntryPrefix(lower)
+		if err != nil || !kt.HasTenant() {
+			return keyspace.Tenant{}, keyspace.Span{}, false
+		}
+		span, err := eventkey.EventEntrySpan(eventID, kt.Scope())
+		return kt, span, err == nil
+	},
 	ConsumerState: func(lower []byte, _ ids.TenantTypeID) (keyspace.Tenant, keyspace.Span, bool) {
 		consumerID, kt, _, err := consumerkey.DecodeConsumerStatePrefix(lower)
 		if err != nil || !kt.HasTenant() {
@@ -942,6 +951,7 @@ var singleTenantDecoders = keys.NewTable(keys.Cases[singleTenantDecoder]{
 	ControlState:    noSingleTenant,
 	DatabaseId:      noSingleTenant,
 	StampSigningKey: noSingleTenant,
+	EventMeta:       noSingleTenant,
 	TenantJob: func(lower []byte, _ ids.TenantTypeID) (keyspace.Tenant, keyspace.Span, bool) {
 		kt, _, err := keyspace.DecodeTenantJobPrefix(lower)
 		if err != nil || !kt.HasTenant() {

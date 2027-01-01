@@ -8,8 +8,6 @@ import (
 	"unsafe"
 
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/dropfence"
-	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvcache"
-	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvstage"
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/ring"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -18,6 +16,8 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/heapx"
+	"github.com/osmiadb/osmia/internal/kvstage"
+	"github.com/osmiadb/osmia/internal/kvstage/kvcache"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/testkit/testport"

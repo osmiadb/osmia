@@ -200,7 +200,7 @@ func testGrantRecord(t *testing.T, role string, priv authz.Privilege, kind catal
 	case catalog.GrantTargetSchema:
 		target = catalog.SchemaGrantTarget(sn)
 	case catalog.GrantTargetUnspecified, catalog.GrantTargetTenantType, catalog.GrantTargetTable,
-		catalog.GrantTargetStream, catalog.GrantTargetQueue, catalog.GrantTargetConsumer, catalog.GrantTargetSchedule:
+		catalog.GrantTargetStream, catalog.GrantTargetQueue, catalog.GrantTargetConsumer, catalog.GrantTargetSchedule, catalog.GrantTargetEvent:
 		on, err := types.ParseName("object", obj)
 		if err != nil {
 			t.Fatal(err)

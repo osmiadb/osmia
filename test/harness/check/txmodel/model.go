@@ -523,7 +523,7 @@ func (m *Model) Decode(e logentry.Entry) (*EntryChanges, error) {
 					ch.Consumers[id] = d
 				case *catalog.Schedule:
 					ch.Schedules[id] = d
-				case *catalog.Namespace:
+				case *catalog.Namespace, *catalog.Event:
 					ch.System = true
 				default:
 					ch.System = true

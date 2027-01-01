@@ -794,7 +794,7 @@ func (w *privilegeWalker) loadRelSchema(target catalog.NameTarget, evKind eventT
 			}
 		case *catalog.Schedule:
 			ev = def.Events()
-		case *catalog.Namespace, *catalog.NominalType:
+		case *catalog.Namespace, *catalog.NominalType, *catalog.Event:
 		}
 	}
 	if ev != nil {

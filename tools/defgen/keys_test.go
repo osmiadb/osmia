@@ -20,7 +20,7 @@ func TestGeneratesTheTagAndTheEndOfEachKind(t *testing.T) {
 		`{name: "table_row", tag: "\x01", end: "\x02", catalog: false},`,
 		`{name: "index_entry", tag: "\x02\xff", end: "\x03", catalog: false},`,
 		`{name: "descriptor", tag: "\b", end: "\t", catalog: true},`,
-		"var kinds = []Kind{TableRow, IndexEntry, UniqueEntry, AutoIncrement, IdempotencyKey, Job, StatementStats, Descriptor, Name, IdCounter, ConsumerState, Role, Grant, Token, Issuer, TokenHash, ClusterState, StreamEnd, ColumnarPart, ColumnarWatermark, ShardMap, RowIdCounter, RowIdMap, ColumnarMark, StreamEvent, StreamMeta, ScheduleState, TenantFence, OutboxMeta, OutboxPayload, InboxDedup, RetiredDedup, ControlState, DatabaseId, TenantStats, JobProgress, TenantJob, TableJobLease, ActiveDmlJob, JobData, RowCell, StampSigningKey}",
+		"var kinds = []Kind{TableRow, IndexEntry, UniqueEntry, AutoIncrement, IdempotencyKey, Job, StatementStats, Descriptor, Name, IdCounter, ConsumerState, Role, Grant, Token, Issuer, TokenHash, ClusterState, StreamEnd, ColumnarPart, ColumnarWatermark, ShardMap, RowIdCounter, RowIdMap, ColumnarMark, StreamEvent, StreamMeta, ScheduleState, TenantFence, OutboxMeta, OutboxPayload, InboxDedup, RetiredDedup, ControlState, DatabaseId, TenantStats, JobProgress, TenantJob, TableJobLease, ActiveDmlJob, JobData, RowCell, StampSigningKey, EventEntry, EventMeta}",
 	} {
 		if !strings.Contains(src, line) {
 			t.Errorf("the generated Go code does not contain %q:\n%s", line, src)
@@ -233,6 +233,13 @@ func TestGeneratesTheCodecsOfEachKind(t *testing.T) {
 		"internal/format/keyspace/outboxkey/zz_generated.go": {
 			"package outboxkey\n",
 			"func OutboxPayloadPrefix(emitHour uint64, tenant keyspace.Tenant) ([]byte, error) {",
+		},
+		"internal/format/keyspace/eventkey/zz_generated.go": {
+			"package eventkey\n",
+			"func EventEntryPrefix(eventID ids.ObjectID, tenant keyspace.Tenant) ([]byte, error) {",
+			"func DecodeEventEntryPrefix(key []byte) (eventID ids.ObjectID, tenant keyspace.Tenant, rest []byte, err error) {",
+			"func EventMetaPrefix(eventID ids.ObjectID) []byte {",
+			"func DecodeEventMetaPrefix(key []byte) (eventID ids.ObjectID, rest []byte, err error) {",
 		},
 	} {
 		src, ok := want[file]

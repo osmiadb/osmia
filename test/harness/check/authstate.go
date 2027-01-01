@@ -159,6 +159,8 @@ func decodeAuthState(m history.Model, violate func(string, ...any) history.Viola
 				descriptors[id] = authDescriptorInfo{kind: catalog.KindConsumer}
 			case *catalog.Schedule:
 				descriptors[id] = authDescriptorInfo{kind: catalog.KindSchedule}
+			case *catalog.Event:
+				descriptors[id] = authDescriptorInfo{kind: catalog.KindEvent}
 			}
 		case bytes.HasPrefix(kb, keys.Name.Tag()):
 			ns, name, err := catalog.DecodeNameKey(kb)
@@ -545,6 +547,7 @@ func checkGrantTargetCatalog(
 		Queue:      checkObj(catalog.GrantTargetQueue, catalog.KindQueue, false),
 		Consumer:   checkObj(catalog.GrantTargetConsumer, catalog.KindConsumer, false),
 		Schedule:   checkObj(catalog.GrantTargetSchedule, catalog.KindSchedule, false),
+		Event:      checkObj(catalog.GrantTargetEvent, catalog.KindEvent, false),
 	})
 }
 

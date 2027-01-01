@@ -50,7 +50,7 @@ func CheckDefinition(d Descriptor, name dberr.Ident, value []byte) error {
 		events = &d.Schema
 	case *Queue:
 		events = &d.Schema
-	case *Namespace, *NominalType, *Table, *Consumer, *Schedule:
+	case *Namespace, *NominalType, *Table, *Consumer, *Schedule, *Event:
 	}
 	if events != nil {
 		for _, l := range []struct {

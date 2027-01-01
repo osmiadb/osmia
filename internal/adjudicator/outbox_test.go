@@ -208,6 +208,8 @@ var outboxCheckKinds = keys.NewTable(keys.Cases[outboxCheckKind]{
 	JobData:           outboxCheckIgnore,
 	RowCell:           outboxCheckIgnore,
 	StampSigningKey:   outboxCheckIgnore,
+	EventEntry:        outboxCheckIgnore,
+	EventMeta:         outboxCheckIgnore,
 })
 
 // checkOutbox checks that the keys of the outbox of the shard agree: every

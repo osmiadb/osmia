@@ -6,6 +6,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/kvstage"
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
@@ -39,7 +40,7 @@ func (a *Adjudicator) detachDropped(ctx context.Context, req commitrequest.Reque
 					return et, false, err
 				}
 				a.appender.waits.done(ticket)
-				a.streams.commit(ticket.LSN(), nil, run)
+				a.streams.commit(ticket.LSN(), nil, run, kvstage.DomainDecision{})
 				a.hist.RecordPending(ticket, run.writes())
 				if yield && !done {
 					return et, true, nil
@@ -101,7 +102,7 @@ func (a *Adjudicator) promoteDue(ctx context.Context, pre *preloaded, et entryTi
 				a.appender.waits.done(pre.promoted)
 			}
 			pre.promoted = ticket
-			a.streams.commit(ticket.LSN(), nil, run)
+			a.streams.commit(ticket.LSN(), nil, run, kvstage.DomainDecision{})
 			a.hist.RecordPending(ticket, run.writes())
 			if yield && run.more() {
 				return et, opt.None[ids.EpochMicros](), true, nil

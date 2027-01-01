@@ -313,7 +313,7 @@ func (p *Processor) commitWithOutcome(ctx context.Context, tx *txn.Tx, send send
 	if err != nil {
 		return commitResult{}, commitrequest.OutcomeAborted{}, abort(tx, err)
 	}
-	emitted, settled, purged := streamOpStats(req.StreamOps)
+	emitted, settled, purged := streamOpStats(req.StreamOps, req.DomainOps)
 	req.Tenant = sharedrefs.RefTenant(tx.Tenant())
 	req.DiskFullPolicy = diskFullPolicy
 	if p.holdsShared() {
@@ -393,7 +393,7 @@ func (p *Processor) commitWithOutcome(ctx context.Context, tx *txn.Tx, send send
 			if req, err = p.buildAgain(ctx, tx, req, ans.Catalog); err != nil {
 				return commitResult{}, commitrequest.OutcomeAborted{}, wrapMetaCommitErr(ca != nil && ca.isCatalog, err)
 			}
-			emitted, settled, purged = streamOpStats(req.StreamOps)
+			emitted, settled, purged = streamOpStats(req.StreamOps, req.DomainOps)
 			continue
 		case commitrequest.Unknown:
 			hasAudits := ca != nil && len(ca.audits) > 0

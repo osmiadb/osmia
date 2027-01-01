@@ -201,6 +201,47 @@ func checkTopology(pkgs []Package) []string {
 		findings = append(findings, fmt.Sprintf("internal/cli reaches internal/queryprocessor (%s); CLI may use queryprocessor subpackages but not the root package", witnessChain(cliReached, queryProcessorRoot)))
 	}
 
+	// Adjudicator, eventlog, and taskledger stay mutually isolated across both
+	// production and test imports.
+	domainIsolation := []struct {
+		from      string
+		forbidden []string
+		why       string
+	}{
+		{
+			from:      "adjudicator",
+			forbidden: []string{"eventlog", "taskledger"},
+			why:       "adjudicator coordinates domain extensions through internal/kvstage and may not import eventlog or taskledger",
+		},
+		{
+			from:      "eventlog",
+			forbidden: []string{"adjudicator", "taskledger"},
+			why:       "eventlog may not import adjudicator or taskledger",
+		},
+		{
+			from:      "taskledger",
+			forbidden: []string{"adjudicator", "eventlog"},
+			why:       "taskledger may not import adjudicator or eventlog",
+		},
+	}
+	for _, rule := range domainIsolation {
+		sources := g.selectSources(func(ip string) bool {
+			rel, ok := cutInternal(ip)
+			return ok && under(rel, []string{rule.from})
+		})
+		if len(sources) == 0 {
+			continue
+		}
+		reached := g.reachFrom(sources, true)
+		for _, ip := range slices.Sorted(maps.Keys(reached)) {
+			rel, ok := cutInternal(ip)
+			if !ok || !under(rel, rule.forbidden) {
+				continue
+			}
+			findings = append(findings, fmt.Sprintf("internal/%s reaches internal/%s (%s); %s", rule.from, rel, witnessChain(reached, ip), rule.why))
+		}
+	}
+
 	return findings
 }
 

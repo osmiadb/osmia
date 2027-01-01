@@ -7,13 +7,13 @@ import (
 	"slices"
 	"uuid"
 
-	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvcache"
-	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvstage"
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/outboxstage"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/kvstage"
+	"github.com/osmiadb/osmia/internal/kvstage/kvcache"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
@@ -106,11 +106,16 @@ type TransitionSchedule struct {
 // ScheduleFire, or an operation of EMIT ASYNC INTO that runs alone. Its
 // entry is empty when nothing changes, and then it makes no entry.
 func transitionOnly(req commitrequest.Request) bool {
-	if len(req.StreamOps) == 0 || len(req.Mutations) > 0 || len(req.Marks) > 0 || len(req.CommitFills) > 0 ||
+	if (len(req.StreamOps) == 0 && len(req.DomainOps) == 0) || len(req.Mutations) > 0 || len(req.Marks) > 0 || len(req.CommitFills) > 0 ||
 		len(req.BitmapEdits) > 0 || req.EmitCompletion.IsSome() || req.CatalogChange.IsSome() {
 		return false
 	}
 	for _, op := range req.StreamOps {
+		if !op.IsTransitionOnly() {
+			return false
+		}
+	}
+	for _, op := range req.DomainOps {
 		if !op.IsTransitionOnly() {
 			return false
 		}
@@ -138,7 +143,7 @@ func positionRanges(positions []uint64) []logentry.StreamPosRange {
 // commit records the entry at lsn, which the Journal took: it drops each
 // item that a mutation of mutations writes and each item in a range that
 // the run r truncated, and then holds the state that r wrote.
-func (c *streamCache) commit(lsn logentry.LSN, mutations []logentry.Mutation, r *runCoord) {
+func (c *streamCache) commit(lsn logentry.LSN, mutations []logentry.Mutation, r *runCoord, ext kvstage.DomainDecision) {
 	if r.str != nil {
 		if r.str.dropped {
 			testport.Scene(sceneDropOldest)
@@ -150,6 +155,11 @@ func (c *streamCache) commit(lsn logentry.LSN, mutations []logentry.Mutation, r 
 			if s.emitted > 0 {
 				c.cons.metrics.StreamEmitted(s.id, s.emitted)
 			}
+		}
+	}
+	for _, em := range ext.Emitted {
+		if em.Count > 0 {
+			c.cons.metrics.StreamEmitted(em.ObjectID, em.Count)
 		}
 	}
 	for _, id := range slices.Sorted(maps.Keys(r.skipped())) {
@@ -164,7 +174,8 @@ func (c *streamCache) commit(lsn logentry.LSN, mutations []logentry.Mutation, r 
 	written := writtenRanges(mutations)
 	hasStreams := r.str != nil && len(r.str.streams) > 0
 	hasWrites := r.kv != nil && r.kv.WritesState()
-	if !hasStreams && !hasWrites && len(written) == 0 {
+	hasExt := len(ext.CachePoints) > 0 || len(ext.CacheWindows) > 0 || len(ext.CacheRanges) > 0
+	if !hasStreams && !hasWrites && !hasExt && len(written) == 0 {
 		c.applyConsumers(r)
 		return
 	}
@@ -173,6 +184,15 @@ func (c *streamCache) commit(lsn logentry.LSN, mutations []logentry.Mutation, r 
 		e = r.kv.Commit(lsn, written)
 	} else {
 		e = kvcache.Commit{LSN: lsn, Ranges: written[:len(written):len(written)]}
+	}
+	if len(ext.CacheRanges) > 0 {
+		e.Ranges = append(e.Ranges, ext.CacheRanges...)
+	}
+	if len(ext.CachePoints) > 0 {
+		e.Points = append(e.Points, ext.CachePoints...)
+	}
+	if len(ext.CacheWindows) > 0 {
+		e.Windows = append(e.Windows, ext.CacheWindows...)
 	}
 	if r.str != nil {
 		for _, s := range r.str.streams {

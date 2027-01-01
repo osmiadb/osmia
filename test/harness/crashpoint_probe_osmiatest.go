@@ -26,6 +26,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/eventkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -340,6 +341,25 @@ func checkDroppedObjectAbsent(v *statemachine.View, sid ids.ShardID, d catalog.D
 			vs = append(vs, check.ShardViolation("SH-3", "scan dropped consumer %d span on shard %q: %v", obj.ID, sid, err))
 		} else if has {
 			vs = append(vs, check.ShardViolation("SH-3", "shard %q still holds state for dropped consumer %d after node.Lead", sid, obj.ID))
+		}
+	case *catalog.Event:
+		spans := []keyspace.Span{
+			eventkey.EventEntryGroupSpan(obj.ID),
+			eventkey.EventMetaGroupSpan(obj.ID),
+		}
+		for _, sp := range spans {
+			has, err := viewHasKeyInSpan(v, sp)
+			if err != nil {
+				vs = append(vs, check.ShardViolation("SH-3", "scan dropped event %d span on shard %q: %v", obj.ID, sid, err))
+			} else if has {
+				vs = append(vs, check.ShardViolation("SH-3", "shard %q still holds KV keys for dropped event %d after node.Lead", sid, obj.ID))
+				break
+			}
+		}
+		if _, ok, err := v.StreamRoot(logentry.StreamID(obj.ID)); err != nil {
+			vs = append(vs, check.ShardViolation("SH-3", "read StreamRoot for dropped event %d on shard %q: %v", obj.ID, sid, err))
+		} else if ok {
+			vs = append(vs, check.ShardViolation("SH-3", "shard %q still holds Stream Store root for dropped event %d after node.Lead", sid, obj.ID))
 		}
 	case *catalog.Namespace, *catalog.NominalType, *catalog.Queue, *catalog.Schedule:
 	}

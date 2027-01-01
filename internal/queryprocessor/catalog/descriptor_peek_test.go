@@ -28,6 +28,7 @@ func TestPeekDescriptorFieldNumbersMatchProto(t *testing.T) {
 		"nominal_type": KindType,
 		"queue":        KindQueue,
 		"schedule":     KindSchedule,
+		"event":        KindEvent,
 	}
 	fields := oneof.Fields()
 	if fields.Len() != len(wantKinds) {
@@ -90,6 +91,7 @@ func allKindsDescriptors(t testing.TB) []Descriptor {
 		newQueue(41),
 		newConsumer(42),
 		newSchedule(43),
+		NewEvent(44),
 	)
 }
 
@@ -269,6 +271,8 @@ func protoDescriptorKind(msg *internalv1.Descriptor) (ObjectKind, bool) {
 		return KindQueue, true
 	case *internalv1.Descriptor_Schedule:
 		return KindSchedule, true
+	case *internalv1.Descriptor_Event:
+		return KindEvent, true
 	default:
 		return 0, false
 	}
@@ -511,7 +515,7 @@ func hasWrongKnownWireType(raw []byte) bool {
 			if hasWrongBoolWireType(payload, typeDescriptorFieldIsTenant) {
 				return true
 			}
-		case KindNamespace, KindStream, KindConsumer, KindQueue, KindSchedule:
+		case KindNamespace, KindStream, KindConsumer, KindQueue, KindSchedule, KindEvent:
 		}
 		b = b[valLen:]
 	}
@@ -558,7 +562,7 @@ func FuzzPeekDescriptor(f *testing.F) {
 		gotShared, sharedErr := IsSharedTableDescriptor(raw)
 		gotTenant, tenantErr := IsTenantTypeDescriptor(raw)
 
-		if kindErr == nil && (gotKind < KindNamespace || gotKind > KindSchedule) {
+		if kindErr == nil && (gotKind < KindNamespace || gotKind > KindEvent) {
 			t.Errorf("PeekDescriptorKind returned out-of-range kind %v", gotKind)
 		}
 		if sharedErr == nil && gotShared && (kindErr != nil || gotKind != KindTable) {

@@ -385,6 +385,7 @@ var forbiddenLiveServer = []string{
 	"queryprocessor/sql/sysview",
 	"queryprocessor/ddl",
 	"adjudicator",
+	"eventlog",
 	"backup",
 	"node",
 	"outbox",

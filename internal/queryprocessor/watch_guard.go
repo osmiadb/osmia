@@ -155,6 +155,9 @@ func resolveWatchTargets(cat catalog.Reader, reqs []authz.RequiredPrivilege) (Wa
 			Schedule: func(s, n types.ValidName) resolvedObj {
 				return resolvedObj{schema: s.String(), name: n.String(), kind: catalog.KindSchedule, ok: true}
 			},
+			Event: func(s, n types.ValidName) resolvedObj {
+				return resolvedObj{schema: s.String(), name: n.String(), kind: catalog.KindEvent, ok: true}
+			},
 			SystemView: func(types.ValidName) resolvedObj { return resolvedObj{} },
 		})
 		if !ro.ok {

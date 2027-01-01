@@ -558,7 +558,7 @@ func (r *refs) object(id catalog.ObjectID) (sharedObject, error) {
 			o.links = d.Schema.Links
 		case *catalog.Queue:
 			o.links = d.Schema.Links
-		case *catalog.Namespace, *catalog.NominalType, *catalog.Consumer, *catalog.Schedule:
+		case *catalog.Namespace, *catalog.NominalType, *catalog.Consumer, *catalog.Schedule, *catalog.Event:
 		}
 	}
 	r.objects[id] = o
@@ -624,7 +624,7 @@ func (r *refs) target(target catalog.NameTarget) error {
 		if c, ok := desc.(*catalog.Consumer); found && ok {
 			return r.origin(c.Stream)
 		}
-	case catalog.KindNamespace, catalog.KindType, catalog.KindSchedule:
+	case catalog.KindNamespace, catalog.KindType, catalog.KindSchedule, catalog.KindEvent:
 	}
 	return nil
 }

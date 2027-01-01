@@ -653,7 +653,7 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, class bind
 			}
 		}
 		next = s
-	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Stream:
+	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Stream, *catalog.Event:
 		kind := controlObjectKind(t.object)
 		return ControlResult{}, nil, 0, abort(tx, fmt.Errorf("the name of the %s %d names no definition of a %s", kind, d.Object().ID, kind))
 	}
@@ -689,7 +689,7 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, class bind
 		tk = idempotency.PrivTargetQueue
 	case catalog.KindSchedule:
 		tk = idempotency.PrivTargetSchedule
-	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindType:
+	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindType, catalog.KindEvent:
 		return ControlResult{}, nil, 0, abort(tx, dberr.Internal(errors.New("control target has an unsupported object kind")))
 	}
 	privs := []idempotency.PrivilegeEntry{idempotency.ObjectPrivilege(tk, authz.PrivPause, nsTarget.ID, d.Object().ID)}
@@ -841,7 +841,7 @@ func controlTarget(get catalog.Get, t pauseTarget) (catalog.Descriptor, dberr.Id
 	}
 	switch d.(type) {
 	case *catalog.Consumer, *catalog.Queue, *catalog.Schedule:
-	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Stream:
+	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Stream, *catalog.Event:
 		return nil, dberr.Ident{}, fmt.Errorf("the name of the %s %d names no definition of a %s", kind, target.ID, kind)
 	default:
 		return nil, dberr.Ident{}, fmt.Errorf("the name of the %s %d names no definition of a %s", kind, target.ID, kind)

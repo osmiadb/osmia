@@ -82,6 +82,8 @@ var droppedKindOf = keys.NewTable(keys.Cases[droppedKind]{
 	JobData:           droppedNone,
 	RowCell:           droppedNone,
 	StampSigningKey:   droppedNone,
+	EventEntry:        droppedNone,
+	EventMeta:         droppedNone,
 })
 
 func droppedTargetFor(kind keys.Kind, id ids.ObjectID) (droppedTarget, bool) {

@@ -22,6 +22,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/eventkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -31,6 +32,10 @@ func trackAll([]byte) bool { return true }
 
 func isTrackedStreamEvent(key []byte) bool {
 	return !streamkey.IsTenantStatsKey(key)
+}
+
+func isTrackedEventEntry(key []byte) bool {
+	return !eventkey.IsEventTenantStatsKey(key)
 }
 
 func isTrackedConsumerState(key []byte) bool {
@@ -84,6 +89,8 @@ var tracksHistoryKind = keys.NewTable(keys.Cases[func([]byte) bool]{
 	JobData:           nil,
 	RowCell:           trackAll,
 	StampSigningKey:   nil,
+	EventEntry:        isTrackedEventEntry,
+	EventMeta:         nil,
 })
 
 // Derive returns the tracked write ranges of mutations.

@@ -636,7 +636,7 @@ func (d *deletionChecker) recordDescriptor(sid ids.ShardID, st *shardDeletionSta
 		if sid == shardmap.MetaID {
 			d.consumers[oid] = cfg
 		}
-	case *catalog.Table, *catalog.Namespace, *catalog.NominalType:
+	case *catalog.Table, *catalog.Namespace, *catalog.NominalType, *catalog.Event:
 	}
 }
 

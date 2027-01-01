@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/eventkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
@@ -286,6 +287,8 @@ var tableKeyTenantDecoders = keys.NewTable(keys.Cases[tableKeyTenantDecoder]{
 	TableJobLease:   notTableTenant,
 	ActiveDmlJob:    notTableTenant,
 	JobData:         notTableTenant,
+	EventEntry:      notTableTenant,
+	EventMeta:       notTableTenant,
 	RowCell: func(_ keys.Kind, key []byte, typ ids.TenantTypeID) (keyspace.Tenant, error) {
 		_, kt, _, err := tablekey.DecodeRowCellPrefix(key, typ)
 		return kt, err
@@ -401,6 +404,8 @@ var tenantOrGlobalDecoders = keys.NewTable(keys.Cases[func(k keys.Kind, key []by
 	TenantJob:         notTenantOrGlobalKey,
 	TableJobLease:     notTenantOrGlobalKey,
 	RowCell:           notTenantOrGlobalKey,
+	EventEntry:        notTenantOrGlobalKey,
+	EventMeta:         notTenantOrGlobalKey,
 })
 
 // exhaustruct in golangci-lint (not the Go compiler) checks keys.Cases.
@@ -447,6 +452,8 @@ var noTenantTenantOrGlobalRangeChecks = keys.NewTable(keys.Cases[func(lower, upp
 	TenantJob:         noNoTenantRange,
 	TableJobLease:     noNoTenantRange,
 	RowCell:           noNoTenantRange,
+	EventEntry:        noNoTenantRange,
+	EventMeta:         noNoTenantRange,
 })
 
 func noTenantActiveDmlJobRange(lower, upper []byte) bool {
@@ -518,6 +525,13 @@ var streamTenantDecoders = keys.NewTable(keys.Cases[func(k keys.Kind, key []byte
 	StreamEvent: func(_ keys.Kind, key []byte) (keyspace.Tenant, error) {
 		_, kt, _, err := streamkey.DecodeStreamEventPrefix(key)
 		return kt, err
+	},
+	EventEntry: func(_ keys.Kind, key []byte) (keyspace.Tenant, error) {
+		_, kt, _, err := eventkey.DecodeEventEntryPrefix(key)
+		return kt, err
+	},
+	EventMeta: func(keys.Kind, []byte) (keyspace.Tenant, error) {
+		return keyspace.Tenant{}, shardLocalKeyError(keys.EventMeta)
 	},
 	ConsumerState: func(_ keys.Kind, key []byte) (keyspace.Tenant, error) {
 		_, kt, _, err := consumerkey.DecodeConsumerStatePrefix(key)
@@ -593,6 +607,8 @@ func noNoTenantRange([]byte, []byte) bool { return false }
 // exhaustruct in golangci-lint (not the Go compiler) checks keys.Cases.
 var noTenantStreamRangeChecks = keys.NewTable(keys.Cases[func(lower, upper []byte) bool]{
 	StreamEvent:       noTenantStreamRange,
+	EventEntry:        noTenantEventRange,
+	EventMeta:         noNoTenantRange,
 	ConsumerState:     noTenantConsumerRange,
 	TableRow:          noNoTenantRange,
 	IndexEntry:        noNoTenantRange,
@@ -635,6 +651,18 @@ var noTenantStreamRangeChecks = keys.NewTable(keys.Cases[func(lower, upper []byt
 	JobData:           noNoTenantRange,
 	RowCell:           noNoTenantRange,
 })
+
+func noTenantEventRange(lower, upper []byte) bool {
+	if upper == nil {
+		return false
+	}
+	eventID, kt, _, err := eventkey.DecodeEventEntryPrefix(lower)
+	if err != nil || kt.HasTenant() {
+		return false
+	}
+	span, err := eventkey.EventEntrySpan(eventID, kt.Scope())
+	return err == nil && bytes.Compare(upper, span.End) <= 0
+}
 
 // streamShards returns the shards that hold the keys of [lower, upper) of a
 // Stream or of a Consumer: one tenant's Data Shard, the Global Shard for a
@@ -776,6 +804,8 @@ var outboxPartyDecoders = keys.NewTable(keys.Cases[func(k keys.Kind, key []byte)
 	ActiveDmlJob:      notOutboxKey,
 	JobData:           notOutboxKey,
 	RowCell:           notOutboxKey,
+	EventEntry:        notOutboxKey,
+	EventMeta:         notOutboxKey,
 })
 
 func outboxParty(k keys.Kind, key []byte) (keyspace.Tenant, keyspace.Span, error) {

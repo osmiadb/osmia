@@ -132,9 +132,15 @@ type Request struct {
 	// the Streams on the state of the commit. The entry has their writes
 	// after Mutations, the marks, the commit fills, and the bitmap chunks.
 	StreamOps []StreamOp
-	// EmitCompletion, when Some, runs after StreamOps assign event results and
-	// before the entry is appended. It cannot return arbitrary storage
-	// mutations.
+	// DomainOps are the operations routed to registered kvstage.DomainExtension
+	// implementations outside internal/adjudicator.
+	DomainOps []DomainOp
+	// EmitOrder orders assigned emits across StreamOps and DomainOps when
+	// both produce emits. Empty is allowed when at most one domain emits.
+	EmitOrder []DomainKind
+	// EmitCompletion, when Some, runs after StreamOps and DomainOps assign
+	// event results and before the entry is appended. It cannot return
+	// arbitrary storage mutations.
 	EmitCompletion opt.Val[EmitCompletion]
 	// BaseCatalogVersion is the catalog version that the mutations were
 	// built with: the LSN of the state whose catalog built them. A request
@@ -177,7 +183,7 @@ type CatalogChange struct {
 // read is still current.
 func (r Request) NoWrite() bool {
 	return len(r.Mutations) == 0 && len(r.Marks) == 0 && len(r.CommitFills) == 0 &&
-		len(r.BitmapEdits) == 0 && len(r.StreamOps) == 0
+		len(r.BitmapEdits) == 0 && len(r.StreamOps) == 0 && len(r.DomainOps) == 0
 }
 
 // StreamOp is an operation on a Stream of a commit request: a StreamEmit, a

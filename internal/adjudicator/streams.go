@@ -8,8 +8,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvcache"
-	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvstage"
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/outboxstage"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -20,6 +18,8 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/kvstage"
+	"github.com/osmiadb/osmia/internal/kvstage/kvcache"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
@@ -74,7 +74,9 @@ func decodeStreamEnd(v opt.Val[[]byte]) (uint64, error) {
 // streamKinds are the kinds of the keys of the state of the Streams that the
 // Adjudicator keeps.
 var streamKinds = []keys.Kind{keys.StreamEvent, keys.StreamMeta, keys.StreamEnd, keys.ConsumerState, keys.ScheduleState,
-	keys.OutboxMeta, keys.OutboxPayload, keys.InboxDedup, keys.RetiredDedup}
+	keys.OutboxMeta, keys.OutboxPayload, keys.InboxDedup, keys.RetiredDedup, keys.EventEntry, keys.EventMeta}
+
+func logentryPutKey(key []byte) logentry.Mutation { return logentry.TablePut{Key: key} }
 
 // touchesStreams reports whether m writes the state of the Streams that the
 // Adjudicator keeps: a key of the kinds of streamKinds, or a stream of the
@@ -186,7 +188,7 @@ func (c *opCheck) onStream(op commitrequest.StreamOp, tenant keyspace.Tenant) er
 
 // alone fails when op runs alone and its request has more.
 func (c *opCheck) alone(op commitrequest.StreamOp) error {
-	if op.RunsAlone() && (c.n > 1 || len(c.req.Mutations) > 0 || len(c.req.Marks) > 0 || len(c.req.CommitFills) > 0 || c.req.EmitCompletion.IsSome()) {
+	if op.RunsAlone() && (c.n > 1 || len(c.req.DomainOps) > 0 || len(c.req.Mutations) > 0 || len(c.req.Marks) > 0 || len(c.req.CommitFills) > 0 || c.req.EmitCompletion.IsSome()) {
 		return fmt.Errorf("stream operation %d of %d is a %T, which runs alone in its request", c.i, c.n, op)
 	}
 	return nil
@@ -404,7 +406,7 @@ func initialWants(req commitrequest.Request, streams []logentry.StreamID) *strea
 	l := newStreamLoads()
 	l.streams = streams
 	for _, id := range streams {
-		l.kv.WantWindow(streamkey.StreamShardSchedSpan(id), streamWindow)
+		l.kv.WantWindowFill(streamkey.StreamShardSchedSpan(id), 1, streamWindow)
 	}
 	w := opWants{l: l.kv}
 	for _, op := range req.StreamOps {
@@ -442,11 +444,11 @@ func (w opWants) VisitStreamEmit(op commitrequest.StreamEmit) error {
 	l.WantPoint(streamkey.StreamEndKey(s))
 	lim := op.Limits
 	if lim.MaxAge.IsSome() || (lim.DropOldest && lim.MaxSize.IsSome()) {
-		l.WantWindow(streamkey.StreamShardAgeSpan(s), streamWindow)
+		l.WantWindowFill(streamkey.StreamShardAgeSpan(s), 1, streamWindow)
 	}
 	if lim.DropOldest && lim.MaxSizePerTenant.IsSome() && tenant.HasTenant() {
 		if span, err := streamkey.StreamByVisibleAtSpan(s, tenant); err == nil {
-			l.WantWindow(span, streamWindow)
+			l.WantWindowFill(span, 1, streamWindow)
 		}
 	}
 	if op.Event.HasName {
@@ -469,7 +471,7 @@ func (w opWants) VisitStreamPurgeTenant(op commitrequest.StreamPurgeTenant) erro
 
 func (w opWants) VisitStreamExpire(op commitrequest.StreamExpire) error {
 	w.l.WantPoint(streamkey.StreamShardStatsKey(op.Stream))
-	w.l.WantWindow(streamkey.StreamShardAgeSpan(op.Stream), streamWindow)
+	w.l.WantWindowFill(streamkey.StreamShardAgeSpan(op.Stream), 1, streamWindow)
 	return nil
 }
 
@@ -550,7 +552,7 @@ func (w opWants) VisitOutboxEmit(commitrequest.OutboxEmit) error { return nil }
 func (w opWants) VisitOutboxDeliver(op commitrequest.OutboxDeliver) error {
 	outboxstage.WantDeliver(w.l, op, (*streamOutboxTarget)(nil))
 	if op.Limits.MaxAge.IsSome() || (op.Limits.DropOldest && op.Limits.MaxSize.IsSome()) {
-		w.l.WantWindow(streamkey.StreamShardAgeSpan(logentry.StreamID(op.Group.Target)), streamWindow)
+		w.l.WantWindowFill(streamkey.StreamShardAgeSpan(logentry.StreamID(op.Group.Target)), 1, streamWindow)
 	}
 	return nil
 }

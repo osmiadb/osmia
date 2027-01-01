@@ -84,10 +84,12 @@ var (
 	JobData           = Kind{40} // job_data
 	RowCell           = Kind{41} // row_cell
 	StampSigningKey   = Kind{42} // stamp_signing_key
+	EventEntry        = Kind{43} // event_entry
+	EventMeta         = Kind{44} // event_meta
 )
 
 // kinds are the kinds of the list, in its order.
-var kinds = []Kind{TableRow, IndexEntry, UniqueEntry, AutoIncrement, IdempotencyKey, Job, StatementStats, Descriptor, Name, IdCounter, ConsumerState, Role, Grant, Token, Issuer, TokenHash, ClusterState, StreamEnd, ColumnarPart, ColumnarWatermark, ShardMap, RowIdCounter, RowIdMap, ColumnarMark, StreamEvent, StreamMeta, ScheduleState, TenantFence, OutboxMeta, OutboxPayload, InboxDedup, RetiredDedup, ControlState, DatabaseId, TenantStats, JobProgress, TenantJob, TableJobLease, ActiveDmlJob, JobData, RowCell, StampSigningKey}
+var kinds = []Kind{TableRow, IndexEntry, UniqueEntry, AutoIncrement, IdempotencyKey, Job, StatementStats, Descriptor, Name, IdCounter, ConsumerState, Role, Grant, Token, Issuer, TokenHash, ClusterState, StreamEnd, ColumnarPart, ColumnarWatermark, ShardMap, RowIdCounter, RowIdMap, ColumnarMark, StreamEvent, StreamMeta, ScheduleState, TenantFence, OutboxMeta, OutboxPayload, InboxDedup, RetiredDedup, ControlState, DatabaseId, TenantStats, JobProgress, TenantJob, TableJobLease, ActiveDmlJob, JobData, RowCell, StampSigningKey, EventEntry, EventMeta}
 
 type kindEntry struct {
 	name, tag, end string
@@ -139,10 +141,12 @@ var kindTable = [...]kindEntry{
 	{name: "job_data", tag: "+", end: ",", catalog: false},
 	{name: "row_cell", tag: ",", end: "-", catalog: false},
 	{name: "stamp_signing_key", tag: "-", end: ".", catalog: false},
+	{name: "event_entry", tag: ".", end: "/", catalog: false},
+	{name: "event_meta", tag: "/", end: "0", catalog: false},
 }
 
 // Count is the number of the kinds of the list.
-const Count = 42
+const Count = 44
 
 // kindTable has one entry for each kind, after the entry of the zero Kind.
 var _ *[Count + 1]kindEntry = &kindTable
@@ -199,6 +203,8 @@ type Cases[V any] struct {
 	JobData           V
 	RowCell           V
 	StampSigningKey   V
+	EventEntry        V
+	EventMeta         V
 }
 
 // Table holds one value of V for each kind of the list.
@@ -251,6 +257,8 @@ func NewTable[V any](c Cases[V]) Table[V] {
 		40: c.JobData,
 		41: c.RowCell,
 		42: c.StampSigningKey,
+		43: c.EventEntry,
+		44: c.EventMeta,
 	}}
 }
 
@@ -345,6 +353,10 @@ func (k Kind) Match[R any](c Cases[R]) R {
 		return c.RowCell
 	case 42:
 		return c.StampSigningKey
+	case 43:
+		return c.EventEntry
+	case 44:
+		return c.EventMeta
 	}
 	var zero R
 	return zero

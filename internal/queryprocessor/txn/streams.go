@@ -969,6 +969,7 @@ func eventLimits(c catalog.Reader, id catalog.ObjectID, kind catalog.ObjectKind,
 		Queue:       func(q *catalog.Queue) limited { return limited{&q.Schema, adjudicatorLimits(q.Limits())} },
 		Consumer:    func(*catalog.Consumer) limited { return none() },
 		Schedule:    func(s *catalog.Schedule) limited { return limited{s.Events(), adjudicatorLimits(s.Limits())} },
+		Event:       func(*catalog.Event) limited { return none() },
 	})
 	if l.events == nil {
 		return eventDef{}, catalog.NotFoundKind(kind, nameIdent)
@@ -1084,6 +1085,12 @@ func hasEmit(ops []commitrequest.StreamOp) bool {
 	return slices.ContainsFunc(ops, commitrequest.StreamOp.AssignsEmit)
 }
 
+func hasDomainEmit(ops []commitrequest.DomainOp) bool {
+	return slices.ContainsFunc(ops, func(op commitrequest.DomainOp) bool {
+		return op != nil && op.AssignsEmit()
+	})
+}
+
 // catalogObjects is the definitions of the tables, the Streams, the Queues,
 // and the Consumers of a catalog, each in the order of their IDs.
 type catalogObjects struct {
@@ -1127,7 +1134,7 @@ func objects(view State, c catalog.Reader) (catalogObjects, error) {
 			o.queues = append(o.queues, d)
 		case *catalog.Consumer:
 			o.consumers = append(o.consumers, d)
-		case *catalog.Namespace, *catalog.NominalType, *catalog.Schedule:
+		case *catalog.Namespace, *catalog.NominalType, *catalog.Schedule, *catalog.Event:
 		}
 	}
 	return o, nil

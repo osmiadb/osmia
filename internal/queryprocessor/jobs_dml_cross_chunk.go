@@ -825,7 +825,7 @@ func executeCrossTenantRowChunk(
 		accum.finishOutcome(p.stats, tn, TenantTxRetry)
 		return DMLChunkConflict{LastLSN: ans.LSN}, nil
 	case commitrequest.Committed:
-		emitted, settled, purged := streamOpStats(req.StreamOps)
+		emitted, settled, purged := streamOpStats(req.StreamOps, req.DomainOps)
 		accum.setCommitted(commitResult{
 			commitTime: ans.CommitTime,
 			writeBytes: uint64(max(0, txAcct.Writes())),

@@ -7,7 +7,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -183,73 +182,20 @@ func TestHandleCloseReleasesRegistryCatalogAndViewOnce(t *testing.T) {
 	}
 }
 
-type errJournal struct {
-	err func(context.Context) error
+type canceledJournal struct{}
+
+func (canceledJournal) ReadLSN(ctx context.Context) (logentry.LSN, error) {
+	return 0, fmt.Errorf("confirm leadership: %w", ctx.Err())
 }
 
-func (j errJournal) ReadLSN(ctx context.Context) (logentry.LSN, error) {
-	return 0, j.err(ctx)
-}
-
-func TestReadLSNPropagatesCancelCause(t *testing.T) {
-	expired := ExpiredError(HolderQuery, HoldMax+time.Second)
-
-	t.Run("WithCancelCause returns custom cause", func(t *testing.T) {
-		ctx, cancel := context.WithCancelCause(t.Context())
-		cancel(expired)
-		_, err := ReadLSN(ctx, errJournal{err: func(ctx context.Context) error {
-			return fmt.Errorf("confirm leadership: %w", ctx.Err())
-		}})
-		e, ok := errors.AsType[*dberr.Error](err)
-		if !ok || e.Reason() != reasons.SnapshotExpired || !errors.Is(err, expired) {
-			t.Fatalf("ReadLSN = %v, want SNAPSHOT_EXPIRED cause %v", err, expired)
-		}
-	})
-
-	t.Run("WithCancelCause nil returns context.Canceled", func(t *testing.T) {
-		ctx, cancel := context.WithCancelCause(t.Context())
-		cancel(nil)
-		_, err := ReadLSN(ctx, errJournal{err: func(ctx context.Context) error {
-			return fmt.Errorf("confirm leadership: %w", ctx.Err())
-		}})
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("ReadLSN = %v, want context.Canceled", err)
-		}
-	})
-
-	t.Run("plain WithCancel returns context.Canceled", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
-		cancel()
-		_, err := ReadLSN(ctx, errJournal{err: func(ctx context.Context) error {
-			return fmt.Errorf("confirm leadership: %w", ctx.Err())
-		}})
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("ReadLSN = %v, want context.Canceled", err)
-		}
-	})
-
-	t.Run("WithDeadline returns context.DeadlineExceeded", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-			defer cancel()
-			<-ctx.Done()
-			_, err := ReadLSN(ctx, errJournal{err: func(ctx context.Context) error {
-				return fmt.Errorf("confirm leadership: %w", ctx.Err())
-			}})
-			if !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("ReadLSN = %v, want context.DeadlineExceeded", err)
-			}
-		})
-	})
-
-	t.Run("non-matching error while canceled returns LEADER_UNAVAILABLE", func(t *testing.T) {
-		ctx, cancel := context.WithCancelCause(t.Context())
-		cancel(expired)
-		_, err := ReadLSN(ctx, errJournal{err: func(context.Context) error {
-			return errors.New("quorum unreachable")
-		}})
-		if !isLeaderUnavailable(err) {
-			t.Fatalf("ReadLSN = %v, want LEADER_UNAVAILABLE", err)
-		}
-	})
+// A caller that cancels with its own cause still finds context.Canceled in the
+// error, so that it does not take the cancellation for a failure.
+func TestReadLSNKeepsTheErrorOfACanceledContext(t *testing.T) {
+	stopped := errors.New("stopped by the caller")
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cancel(stopped)
+	_, err := ReadLSN(ctx, canceledJournal{})
+	if !errors.Is(err, context.Canceled) || errors.Is(err, stopped) {
+		t.Fatalf("ReadLSN = %v, want context.Canceled and not the cause", err)
+	}
 }

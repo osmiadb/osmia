@@ -97,6 +97,7 @@ type shardSnap struct {
 	monoNow         func() clock.Mono
 	view            snapshots.View
 	lsn             logentry.LSN
+	catVer          logentry.LSN
 	taken           time.Time
 	takenMono       clock.Mono
 	releaseInFlight func()
@@ -193,7 +194,7 @@ func openShardSnapshot(ctx context.Context, sh Shard, minLSN logentry.LSN) (*sha
 	if err != nil {
 		return nil, err
 	}
-	lsn, err := snapshots.ReadLSN(ctx, sh.Journal())
+	lsn, err := readLSN(ctx, sh.Journal())
 	if err != nil {
 		release()
 		return nil, err
@@ -224,6 +225,7 @@ func openShardSnapshot(ctx context.Context, sh Shard, minLSN logentry.LSN) (*sha
 		monoNow:         sh.MonoNow,
 		view:            view,
 		lsn:             view.LSN(),
+		catVer:          view.CatalogVersion(),
 		taken:           sh.LeaderTime(),
 		takenMono:       sh.MonoNow(),
 		releaseInFlight: release,
@@ -370,7 +372,7 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 		if err != nil {
 			return exec.PageTokens{}, err
 		}
-		metaCatVer := metaSnap.view.CatalogVersion()
+		metaCatVer := metaSnap.catVer
 		deps.ReportCatalogVersion(ctx, metaCatVer)
 		catVer := deps.Catalogs.Take(metaCatVer)
 		releaseMeta := func() {
@@ -500,7 +502,7 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 		}
 		advanced := false
 		for _, snap := range opened {
-			if snap.view.CatalogVersion() > metaCatVer {
+			if snap.catVer > metaCatVer {
 				advanced = true
 				break
 			}
@@ -563,7 +565,7 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 			tokens, err = ps.Stream(mv, st, viewLeader{Leader: deps.Lead, mv: mv})
 		}
 		if err == nil && ps.OnGlobal != nil && mv.global != nil {
-			err = ps.OnGlobal(mv.global.lsn, mv.global.view.CatalogVersion())
+			err = ps.OnGlobal(mv.global.lsn, mv.global.catVer)
 		}
 		if cerr := mv.Close(); cerr != nil {
 			return exec.PageTokens{}, errors.Join(err, cerr)
@@ -603,7 +605,7 @@ func openCrossShards(ctx context.Context, ref sharedrefs.RefAccess, monoNow func
 			return nil, nil, errors.Join(err, g1.Close())
 		}
 		if _, _, moved := ref.Ref().Check(g1.LSN(), reads); !moved {
-			snap := &shardSnap{id: "ref", monoNow: monoNow, view: snapshots.HandleView{Handle: g1}, lsn: g1.LSN(), taken: g1.Taken(), takenMono: g1.TakenMono()}
+			snap := &shardSnap{id: "ref", monoNow: monoNow, view: snapshots.HandleView{Handle: g1}, lsn: g1.LSN(), catVer: g1.CatalogVersion(), taken: g1.Taken(), takenMono: g1.TakenMono()}
 			return snap, opened, nil
 		}
 		for _, sn := range opened {
@@ -696,7 +698,7 @@ func (b *MetaBindView) AdmitBeforeOpen(ctx context.Context, needGlobal bool, bef
 	}
 	b.minGlobalLSN = minGlobalLSN
 	b.minWMCatVer = minCatVer
-	if b.mv.meta.view.CatalogVersion() < minCatVer || (needGlobal && b.globalIsMeta && b.mv.meta.lsn < minGlobalLSN) {
+	if b.mv.meta.catVer < minCatVer || (needGlobal && b.globalIsMeta && b.mv.meta.lsn < minGlobalLSN) {
 		b.reopen = true
 		return true, nil
 	}

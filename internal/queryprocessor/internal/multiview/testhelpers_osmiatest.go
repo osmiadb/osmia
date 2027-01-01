@@ -79,7 +79,7 @@ func Open(ctx context.Context, cfg OpenConfig) *MultiView {
 	}
 	var catVer *catalog.Version
 	if cfg.Catalogs != nil && cfg.Meta != nil {
-		catVer = cfg.Catalogs.Take(cfg.Meta.view.CatalogVersion())
+		catVer = cfg.Catalogs.Take(cfg.Meta.catVer)
 	}
 	mv := &MultiView{
 		router:     cfg.Router,

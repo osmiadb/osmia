@@ -374,7 +374,8 @@ func (s *jobTempStorage) View() (snapshots.View, error) {
 	return &jobScanView{id: s.id, val: string(s.id)}, nil
 }
 
-func (v *jobScanView) Close() error { return nil }
+func (v *jobScanView) Close() error                 { return nil }
+func (v *jobScanView) CatalogVersion() logentry.LSN { return 1 }
 
 type jobScanView struct {
 	snapshots.View

@@ -280,6 +280,20 @@ func TestScanTempShardPropagatesExpiryCause(t *testing.T) {
 		assertSnapshotExpired(t, "scanTempShard(ReadLSN)", err, expired)
 	})
 
+	t.Run("expired during Journal.ReadLSN of openShardSnapshot", func(t *testing.T) {
+		mv := newExpiryMultiView(t, t.Context())
+		sh := openTestShard{
+			id: shardmap.DataShardID(2),
+			journal: hookJournal{readLSN: func(ctx context.Context) (logentry.LSN, error) {
+				mv.expire(expired)
+				return 0, fmt.Errorf("confirm leadership: %w", ctx.Err())
+			}},
+			storage: &hookStorage{},
+		}
+		_, err := openShardSnapshot(mv.ctx, sh, 0)
+		assertSnapshotExpired(t, "openShardSnapshot(ReadLSN)", err, expired)
+	})
+
 	t.Run("expired during Storage.Wait blocking channel", func(t *testing.T) {
 		mv := newExpiryMultiView(t, t.Context())
 		sh := openTestShard{
@@ -405,115 +419,131 @@ func TestScanMergedExpiryAndErrorPriority(t *testing.T) {
 		}
 	})
 
-	t.Run("fatal storage errors in initChunks are not masked by sibling error or expiry", func(t *testing.T) {
+	t.Run("shard and callback errors survive a concurrent expiry", func(t *testing.T) {
+		largeVal := bytes.Repeat([]byte("x"), chunkBytes+1)
 		for _, tc := range []struct {
-			name  string
-			fatal error
+			name string
+			err  error
 		}{
-			{name: "data corrupted", fatal: diskerr.Corrupted(errors.New("bad checksum"))},
-			{name: "write failed", fatal: diskerr.WriteFailed(errors.New("sync failed"))},
-			{name: "defect", fatal: diskerr.Defect(errors.New("invariant broken"))},
-			{name: "stalled", fatal: vfs.ErrStalled},
+			{name: "data corrupted", err: diskerr.Corrupted(errors.New("bad checksum"))},
+			{name: "write failed", err: diskerr.WriteFailed(errors.New("sync failed"))},
+			{name: "defect", err: diskerr.Defect(errors.New("invariant broken"))},
+			{name: "stalled", err: vfs.ErrStalled},
+			{name: "unmarked", err: errors.New("the key has a wrong form")},
+			{name: "unknown mutation", err: &logentry.UnknownMutationError{}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				var mv *MultiView
-				sn1Entered := make(chan struct{})
-				sn0 := &shardSnap{
-					id: shardmap.DataShardID(1),
-					view: &hookView{scan: func(_, _ []byte, _ func(key, value []byte) error) error {
-						<-sn1Entered
+				t.Run("initChunks behind a canceled sibling", func(t *testing.T) {
+					var mv *MultiView
+					sn1Entered := make(chan struct{})
+					didExpire := make(chan struct{})
+					sn0 := &shardSnap{
+						id: shardmap.DataShardID(1),
+						view: &hookView{scan: func(_, _ []byte, fn func(key, value []byte) error) error {
+							<-sn1Entered
+							mv.expire(expired)
+							close(didExpire)
+							return fn([]byte("a"), []byte("1"))
+						}},
+					}
+					sn1 := &shardSnap{
+						id: shardmap.DataShardID(2),
+						view: &hookView{scan: func(_, _ []byte, _ func(key, value []byte) error) error {
+							close(sn1Entered)
+							<-didExpire
+							return tc.err
+						}},
+					}
+					mv = newExpiryMultiView(t, t.Context(), sn0, sn1)
+					err := mv.scanMerged([]*shardSnap{sn0, sn1}, nil, nil, noop, getView)
+					if !errors.Is(err, tc.err) || errors.Is(err, expired) {
+						t.Fatalf("scanMerged = %v, want %v", err, tc.err)
+					}
+				})
+
+				t.Run("lazy Get", func(t *testing.T) {
+					var mv *MultiView
+					sn0 := &shardSnap{
+						id: shardmap.DataShardID(1),
+						view: &hookView{
+							scan: func(_, _ []byte, fn func(key, value []byte) error) error {
+								return fn([]byte("big"), largeVal)
+							},
+							get: func([]byte) ([]byte, bool, error) {
+								mv.expire(expired)
+								return nil, false, tc.err
+							},
+						},
+					}
+					sn1 := &shardSnap{id: shardmap.DataShardID(2), view: &hookView{}}
+					mv = newExpiryMultiView(t, t.Context(), sn0, sn1)
+					err := mv.scanMerged([]*shardSnap{sn0, sn1}, nil, nil, noop, getView)
+					if !errors.Is(err, tc.err) || errors.Is(err, expired) {
+						t.Fatalf("scanMerged = %v, want %v", err, tc.err)
+					}
+				})
+
+				t.Run("emit callback", func(t *testing.T) {
+					sn0 := &shardSnap{
+						id: shardmap.DataShardID(1),
+						view: &hookView{scan: func(_, _ []byte, fn func(key, value []byte) error) error {
+							return fn([]byte("a"), []byte("1"))
+						}},
+					}
+					sn1 := &shardSnap{id: shardmap.DataShardID(2), view: &hookView{}}
+					mv := newExpiryMultiView(t, t.Context(), sn0, sn1)
+					err := mv.scanMerged([]*shardSnap{sn0, sn1}, nil, nil, func([]byte, []byte) error {
 						mv.expire(expired)
-						return errors.New("non-fatal shard 1 error")
-					}},
-				}
-				sn1 := &shardSnap{
-					id: shardmap.DataShardID(2),
-					view: &hookView{scan: func(_, _ []byte, _ func(key, value []byte) error) error {
-						close(sn1Entered)
-						return tc.fatal
-					}},
-				}
-				mv = newExpiryMultiView(t, t.Context(), sn0, sn1)
-				err := mv.scanMerged([]*shardSnap{sn0, sn1}, nil, nil, noop, getView)
-				if !errors.Is(err, tc.fatal) {
-					t.Fatalf("scanMerged = %v, want fatal %v", err, tc.fatal)
-				}
+						return tc.err
+					}, getView)
+					if !errors.Is(err, tc.err) || errors.Is(err, expired) {
+						t.Fatalf("scanMerged = %v, want %v", err, tc.err)
+					}
+				})
+
+				t.Run("advance", func(t *testing.T) {
+					var mv *MultiView
+					calls := 0
+					sn0 := &shardSnap{
+						id: shardmap.DataShardID(1),
+						view: &hookView{scan: func(_, _ []byte, fn func(key, value []byte) error) error {
+							calls++
+							if calls == 1 {
+								for i := range chunkKeys + 1 {
+									if err := fn(fmt.Appendf(nil, "a%05d", i), []byte("v")); err != nil {
+										return err
+									}
+								}
+								return nil
+							}
+							mv.expire(expired)
+							return tc.err
+						}},
+					}
+					sn1 := &shardSnap{id: shardmap.DataShardID(2), view: &hookView{}}
+					mv = newExpiryMultiView(t, t.Context(), sn0, sn1)
+					err := mv.scanMerged([]*shardSnap{sn0, sn1}, nil, nil, noop, getView)
+					if !errors.Is(err, tc.err) || errors.Is(err, expired) {
+						t.Fatalf("scanMerged = %v, want %v", err, tc.err)
+					}
+				})
 			})
 		}
 	})
+}
 
-	t.Run("fatal storage errors in lazy Get, emit callback, and advance survive expiry", func(t *testing.T) {
-		corrupt := diskerr.Corrupted(errors.New("corrupt read"))
-		writeFail := diskerr.WriteFailed(errors.New("write failed"))
-		largeVal := bytes.Repeat([]byte("x"), chunkBytes+1)
+func TestFirstExpiryCauseClosesAShardThatWasLocked(t *testing.T) {
+	first := snapshots.ExpiredError(snapshots.HolderQuery, snapshots.HoldMax+time.Second)
+	sn := &shardSnap{id: shardmap.DataShardID(1), view: &hookView{}}
+	mv := newExpiryMultiView(t, t.Context(), sn)
 
-		t.Run("lazy Get", func(t *testing.T) {
-			var mv *MultiView
-			sn0 := &shardSnap{
-				id: shardmap.DataShardID(1),
-				view: &hookView{
-					scan: func(_, _ []byte, fn func(key, value []byte) error) error {
-						return fn([]byte("big"), largeVal)
-					},
-					get: func([]byte) ([]byte, bool, error) {
-						mv.expire(expired)
-						return nil, false, corrupt
-					},
-				},
-			}
-			sn1 := &shardSnap{id: shardmap.DataShardID(2), view: &hookView{}}
-			mv = newExpiryMultiView(t, t.Context(), sn0, sn1)
-			err := mv.scanMerged([]*shardSnap{sn0, sn1}, nil, nil, noop, getView)
-			if !errors.Is(err, corrupt) {
-				t.Fatalf("scanMerged(lazy Get) = %v, want %v", err, corrupt)
-			}
-		})
+	sn.mu.Lock()
+	mv.expire(first)
+	sn.mu.Unlock()
+	mv.expire(errors.New("second expiry"))
 
-		t.Run("emit callback", func(t *testing.T) {
-			sn0 := &shardSnap{
-				id: shardmap.DataShardID(1),
-				view: &hookView{scan: func(_, _ []byte, fn func(key, value []byte) error) error {
-					return fn([]byte("a"), []byte("1"))
-				}},
-			}
-			sn1 := &shardSnap{id: shardmap.DataShardID(2), view: &hookView{}}
-			mv := newExpiryMultiView(t, t.Context(), sn0, sn1)
-			err := mv.scanMerged([]*shardSnap{sn0, sn1}, nil, nil, func([]byte, []byte) error {
-				mv.expire(expired)
-				return writeFail
-			}, getView)
-			if !errors.Is(err, writeFail) {
-				t.Fatalf("scanMerged(emit) = %v, want %v", err, writeFail)
-			}
-		})
-
-		t.Run("advance", func(t *testing.T) {
-			var mv *MultiView
-			calls := 0
-			sn0 := &shardSnap{
-				id: shardmap.DataShardID(1),
-				view: &hookView{scan: func(_, _ []byte, fn func(key, value []byte) error) error {
-					calls++
-					if calls == 1 {
-						for i := range chunkKeys + 1 {
-							if err := fn(fmt.Appendf(nil, "a%05d", i), []byte("v")); err != nil {
-								return err
-							}
-						}
-						return nil
-					}
-					mv.expire(expired)
-					return corrupt
-				}},
-			}
-			sn1 := &shardSnap{id: shardmap.DataShardID(2), view: &hookView{}}
-			mv = newExpiryMultiView(t, t.Context(), sn0, sn1)
-			err := mv.scanMerged([]*shardSnap{sn0, sn1}, nil, nil, noop, getView)
-			if !errors.Is(err, corrupt) {
-				t.Fatalf("scanMerged(advance) = %v, want %v", err, corrupt)
-			}
-		})
-	})
+	err := sn.read(func(snapshots.View) error { return nil })
+	assertSnapshotExpired(t, "sn.read after two expiries", err, first)
 }
 
 func TestParentContextCancellationPreserved(t *testing.T) {

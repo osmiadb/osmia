@@ -2,15 +2,15 @@ package multiview
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"sync"
 
 	"github.com/osmiadb/osmia/internal/background"
-	"github.com/osmiadb/osmia/internal/environment/diskerr"
-	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
@@ -215,23 +215,6 @@ func siftDown(h []*shardStream, i int) {
 	}
 }
 
-func isFatalStorageErr(err error) bool {
-	return errors.Is(err, diskerr.ErrDataCorrupted) ||
-		errors.Is(err, diskerr.ErrWriteFailed) ||
-		errors.Is(err, diskerr.ErrDefect) ||
-		errors.Is(err, vfs.ErrStalled)
-}
-
-func (mv *MultiView) checkUnlessFatal(err error) error {
-	if isFatalStorageErr(err) {
-		return err
-	}
-	if aerr := mv.acct.Check(); aerr != nil {
-		return aerr
-	}
-	return err
-}
-
 func (mv *MultiView) scanMerged(shards []*shardSnap, lower, upper []byte, fn func(key, value []byte) error, getScanner func(*shardSnap) (scanner, error)) error {
 	if len(shards) == 0 {
 		return nil
@@ -253,36 +236,18 @@ func (mv *MultiView) scanMerged(shards []*shardSnap, lower, upper []byte, fn fun
 		initChunks[i] = c
 	})
 
-	var fatalErr, firstErr, cancelErr error
+	var firstErr, cancelErr error
 	for _, c := range initChunks {
-		if c.Err == nil {
-			continue
-		}
-		if isFatalStorageErr(c.Err) {
-			if fatalErr == nil {
-				fatalErr = c.Err
-			}
-			continue
-		}
-		if errors.Is(c.Err, context.Canceled) && mv.ctx.Err() == nil {
-			if cancelErr == nil {
-				cancelErr = c.Err
-			}
-			continue
-		}
-		if firstErr == nil {
-			firstErr = c.Err
+		switch {
+		case c.Err == nil:
+		case errors.Is(c.Err, context.Canceled), mv.ctx.Err() != nil && errors.Is(c.Err, context.Cause(mv.ctx)):
+			cancelErr = cmp.Or(cancelErr, c.Err)
+		default:
+			firstErr = cmp.Or(firstErr, c.Err)
 		}
 	}
-	if fatalErr != nil {
-		return fatalErr
-	}
-	initErr := firstErr
-	if initErr == nil {
-		initErr = cancelErr
-	}
-	if initErr != nil {
-		return mv.checkUnlessFatal(initErr)
+	if err := cmp.Or(firstErr, cancelErr); err != nil {
+		return err
 	}
 	if err := mv.acct.Check(); err != nil {
 		return err
@@ -313,7 +278,7 @@ func (mv *MultiView) scanMerged(shards []*shardSnap, lower, upper []byte, fn fun
 				val, found, gerr = v.Get(key)
 				return gerr
 			}); err != nil {
-				return mv.checkUnlessFatal(err)
+				return err
 			}
 			if !found {
 				return fmt.Errorf("merged scan key disappeared from snapshot of shard %q", top.sn.id)
@@ -322,11 +287,11 @@ func (mv *MultiView) scanMerged(shards []*shardSnap, lower, upper []byte, fn fun
 			val = top.value()
 		}
 		if err := fn(key, val); err != nil {
-			return mv.checkUnlessFatal(err)
+			return err
 		}
 		ok, err := top.advance(scanCtx, upper, getScanner)
 		if err != nil {
-			return mv.checkUnlessFatal(err)
+			return err
 		}
 		if ok {
 			siftDown(heap, 0)
@@ -587,8 +552,18 @@ func scanTempShard(ctx context.Context, acct *account.Transaction, yield func(),
 	}, fn)
 }
 
+// readLSN is snapshots.ReadLSN for a ctx whose cancellation cause is an error
+// of the query: it reports the cancellation of ctx as that cause.
+func readLSN(ctx context.Context, j snapshots.Journal) (logentry.LSN, error) {
+	lsn, err := snapshots.ReadLSN(ctx, j)
+	if err != nil && ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+		return 0, context.Cause(ctx)
+	}
+	return lsn, err
+}
+
 func openTempShardSnapshot(ctx context.Context, sh Shard) (*shardSnap, error) {
-	lsn, err := snapshots.ReadLSN(ctx, sh.Journal())
+	lsn, err := readLSN(ctx, sh.Journal())
 	if err != nil {
 		return nil, err
 	}
@@ -607,7 +582,7 @@ func openTempShardSnapshot(ctx context.Context, sh Shard) (*shardSnap, error) {
 	if err != nil {
 		return nil, snapshots.StateStopped()
 	}
-	return &shardSnap{shard: sh, view: view, taken: sh.LeaderTime(), takenMono: sh.MonoNow()}, nil
+	return &shardSnap{shard: sh, view: view, catVer: view.CatalogVersion(), taken: sh.LeaderTime(), takenMono: sh.MonoNow()}, nil
 }
 
 // SystemShardLookupFunc builds a sysview.ShardLookupFunc reading tn's local

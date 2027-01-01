@@ -24,6 +24,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/journal/mem"
@@ -31,10 +32,12 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/multiview"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -1755,5 +1758,54 @@ func TestScatterCrossScopeDeduplicatesGlobalShard(t *testing.T) {
 	}
 	if globalCount != 1 {
 		t.Fatalf("CatchUpCatalog shardIDs = %v, want GlobalID once (got %d)", e.router.catchUpCalls[0].shardIDs, globalCount)
+	}
+}
+
+// The snapshot expires after the last row and before OnGlobal, which closes the
+// view of the Global Shard.
+func TestScatterExpiryBeforeOnGlobalReportsTheOpenedVersions(t *testing.T) {
+	g := newMultiEnv(t)
+	expired := snapshots.ExpiredError(snapshots.HolderQuery, snapshots.HoldMax+time.Second)
+	var lsn, catVer logentry.LSN
+	_, err := multiview.Scatter(t.Context(), multiview.ScatterDeps{
+		Cap:       internalcap.MintLoopbackQuery(),
+		Router:    mvRouterAdapter{r: g.router, admission: slotgate.Bypass},
+		Snapshots: g.query.snapshots,
+		Catalogs:  g.query.catalogs,
+		MonoNow:   g.query.monoNow,
+		Lead:      g.query.lead,
+		Prepare: func(*multiview.MetaBindView) (multiview.PreparedScatter, error) {
+			return multiview.PreparedScatter{
+				Plan:       &plan.Select{Root: &plan.SystemView{View: systemviews.StreamStats, Mode: catalog.ModeNoTenant}},
+				NeedGlobal: true,
+				OnGlobal: func(l, c logentry.LSN) error {
+					lsn, catVer = l, c
+					return nil
+				},
+				Stream: func(*multiview.MultiView, *account.Statement, exec.Leader) (exec.PageTokens, error) {
+					g.query.snapshots.EndAll(expired)
+					return exec.PageTokens{}, nil
+				},
+			}, nil
+		},
+		NewStatement:         g.query.statement,
+		EnableSeats:          nil,
+		MinCatalogVersion:    minCatalogVersion,
+		ReportCatalogVersion: reportCatalogVersion,
+	}, newRequest(t.Context(), tenant.Key{}), multiview.GlobalScope())
+	if err != nil {
+		t.Fatalf("Scatter = %v, want nil", err)
+	}
+	view, err := g.router.global.Storage().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := view.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if lsn != view.LSN() || catVer != view.CatalogVersion() {
+		t.Fatalf("OnGlobal(%d, %d), want %d, %d", lsn, catVer, view.LSN(), view.CatalogVersion())
 	}
 }

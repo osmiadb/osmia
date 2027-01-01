@@ -16,14 +16,15 @@
 //   - Scatter registers its root and per-shard expiry watches atomically via
 //     snapshots.Registry.Track and closes every opened view and registry entry
 //     in MultiView.Close.
-//   - MultiView cancels its internal query context via context.WithCancelCause
-//     so expiry, query-end, and parent cancellation causes propagate through
-//     chunked scans, temporary shard opens, and snapshots.ReadLSN instead of
-//     bare context.Canceled.
+//   - MultiView cancels its internal query context via context.WithCancelCause,
+//     and its chunked scans and shard opens report a cancellation as that
+//     cause. The first expiry cause is the one that closes the shards.
 //   - openShardsParallel and scanMerged cancel sibling operations via
-//     context.WithCancelCause and return fatal storage errors (in scanMerged)
-//     or the first non-cancellation error before any sibling cancellation
-//     error.
+//     context.WithCancelCause and return the first non-cancellation error
+//     before any cancellation error. A scan returns the error of a shard or a
+//     callback as it is, also when the snapshot expired meanwhile.
+//   - The view of a shard is read only under the lock of the shard once the
+//     expiry watch of the query is registered, because expiry closes it.
 //   - Each restricted view returned by MultiView.ShardViews reads only keys
 //     belonging to its single assigned Data Shard.
 //   - Key-routed reads (SnapshotLookup* and SnapshotCursor), of MultiView and

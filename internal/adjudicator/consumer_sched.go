@@ -625,12 +625,10 @@ func (cs *consumers) removeTimer(s *consumerSched, id [16]byte) {
 	s.expired = slices.DeleteFunc(s.expired, func(x *timer) bool { return x == t })
 }
 
-// removeTenantTimers lets go of the timers of the tenant part of s, limited
-// to band when it holds a value.
-func (cs *consumers) removeTenantTimers(s *consumerSched, part string, band opt.Val[consumerkey.ConsumerBand]) {
-	wantBand, filterBand := band.Get()
+// removeTenantTimers lets go of the timers of the tenant part of s.
+func (cs *consumers) removeTenantTimers(s *consumerSched, part string) {
 	for _, id := range slices.SortedFunc(maps.Keys(s.timers), func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) }) {
-		if t := s.timers[id]; t.part == part && (!filterBand || t.band == wantBand) {
+		if s.timers[id].part == part {
 			cs.removeTimer(s, id)
 		}
 	}
@@ -786,7 +784,7 @@ func (c *streamCache) applyConsumers(r *runCoord) {
 		}
 		if w := rc.delivery.walk; w != nil {
 			for _, obs := range w.tenants {
-				cs.removeTenantTimers(s, obs.part, opt.None[consumerkey.ConsumerBand]())
+				cs.removeTenantTimers(s, obs.part)
 				for _, t := range obs.timers {
 					cs.addTimer(s, t)
 				}
@@ -806,10 +804,6 @@ func (c *streamCache) applyConsumers(r *runCoord) {
 				cs.leave(s, st)
 			}
 			cs.truncateCursor(s, part)
-		}
-		for _, part := range slices.Sorted(maps.Keys(rc.changes.forgotten)) {
-			cs.truncateCursor(s, part)
-			cs.resetSkip(s, part, nil)
 		}
 		for _, part := range slices.Sorted(maps.Keys(rc.delivery.released)) {
 			cs.resetSkip(s, part, nil)
@@ -835,7 +829,7 @@ func (c *streamCache) applyConsumers(r *runCoord) {
 				cs.setIdle(s, p.idle)
 			} else {
 				for _, part := range slices.Sorted(maps.Keys(rc.delivery.skips)) {
-					if rc.delivery.released[part] || rc.changes.truncated[part] || rc.changes.forgotten[part] {
+					if rc.delivery.released[part] || rc.changes.truncated[part] {
 						continue
 					}
 					st := s.members[part]

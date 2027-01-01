@@ -318,6 +318,7 @@ type tenantState struct {
 	dlqByOrd  map[string]bool
 	// held and outHeld are the positions that the DLQ and the band out of
 	// the Stream hold, and redrivePos the positions of the events that came
+	// back from the DLQ while the Stream has them.
 	held       map[uint64]uint64
 	outHeld    map[uint64]uint64
 	redrivePos map[uint64]bool
@@ -2688,6 +2689,10 @@ func emitIDs(ops ...commitrequest.StreamOp) [][16]byte {
 	return out
 }
 
+// An extension fails with VALUE_OUT_OF_RANGE when its time plus the ack_wait
+// of the delivery is after LatestMicros, the end of the range of TIMESTAMP,
+// and leaves the delivery as it was. An extension up to LatestMicros moves
+// the deadline there.
 func TestAnExtensionPastTheEndOfTimestampFails(t *testing.T) {
 	c := testConsumer(10, 1)
 	e := newConsumerEnv(newTestSet().add(c))
@@ -2729,6 +2734,8 @@ func TestAnExtensionPastTheEndOfTimestampFails(t *testing.T) {
 	}
 }
 
+// lowestLivePos returns the lowest position that a key among the lowest
+// positions of the live events of the stream holds, or false when none does.
 func (e *consumerEnv) lowestLivePos(t *testing.T, stream logentry.StreamID) (uint64, bool) {
 	t.Helper()
 	e.cs.mu.Lock()
@@ -2748,6 +2755,10 @@ func (e *consumerEnv) lowestLivePos(t *testing.T, stream logentry.StreamID) (uin
 	return 0, false
 }
 
+// neededPositions returns the positions of the events of the stream that
+// the state needs: the events in the DLQs of the Consumers cs, the events
+// that wait for a delivery by them or are in process, and the visible
+// events of the Stream.
 func (e *consumerEnv) neededPositions(t *testing.T, stream logentry.StreamID, cs []Consumer) map[uint64]bool {
 	t.Helper()
 	need := map[uint64]bool{}
@@ -2786,9 +2797,9 @@ func (e *consumerEnv) neededPositions(t *testing.T, stream logentry.StreamID, cs
 }
 
 // A seeded random run of EMITs, deliveries, ACKs, NAKs, TERMs, EXTENDs,
-// REDRIVEs, deletions from the DLQ, backfills, the expiry of the DLQs and
-// of the Stream, TRUNCATE STREAM, PURGE TENANT, and the drop of a Consumer keeps the positions that the
-// state needs: after each step, no position of an event in a DLQ, waiting
+// REDRIVEs, deletions from the DLQ, backfills, the expiry of the DLQs and of
+// the Stream, TRUNCATE STREAM, PURGE TENANT, and the drop of a Consumer
+// keeps the positions that the state needs: after each step, no position of an event in a DLQ, waiting
 // for a delivery, in process, or visible in the Stream is deleted, and each
 // is at or above the lowest key among the lowest positions of the live
 // events of the Stream, below which the node retires the positions. The
@@ -2846,7 +2857,7 @@ func TestTheDLQsKeepTheNeededPositions(t *testing.T) {
 			return with[pick(len(with))], true
 		}
 		for step := range 400 {
-			switch k := pick(14); {
+			switch k := pick(13); {
 			case k < 3:
 				var ops []commitrequest.StreamOp
 				for range 1 + pick(4) {
@@ -2893,26 +2904,25 @@ func TestTheDLQsKeepTheNeededPositions(t *testing.T) {
 					}
 				}
 			case k == 9:
-			case k == 10:
 				c := consumer()
 				if pick(2) == 0 {
 					e.run(t, commitrequest.ConsumerBackfill{Stream: 1, Consumer: c.ID})
 				} else if _, err := e.commitOps(t, commitrequest.ConsumerBackfill{Stream: 1, Consumer: c.ID}); err != nil {
 					t.Fatal(err)
 				}
-			case k == 11:
+			case k == 10:
 				e.clk.add(time.Duration(pick(8)) * time.Second)
 				for _, c := range live {
 					e.run(t, commitrequest.ConsumerExpire{Stream: 1, Consumer: c.ID})
 				}
 				e.mustCommit(t, commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: ids.DurationMicros((10 * time.Second).Microseconds())})
-			case k == 12:
+			case k == 11:
 				if tenant := tenants[pick(3)]; tenant == "" || pick(2) == 0 {
 					e.mustCommit(t, commitrequest.StreamTruncate{Stream: 1, Tenant: tenantOfParts(tenant != "", testTenantType, tenant)})
 				} else {
 					e.mustCommit(t, commitrequest.StreamPurgeTenant{Stream: 1, TenantTypeID: testTenantType, Tenant: tenant})
 				}
-			case k == 13 && len(live) == 2 && step > 300:
+			case k == 12 && len(live) == 2 && step > 300:
 				span := consumerkey.ConsumerStateGroupSpan(c2.ID)
 				e.changeCatalog(t, newTestSet().add(c1), logentry.TableDeleteRange{Lower: span.Start, Upper: span.End})
 				live = live[:1]

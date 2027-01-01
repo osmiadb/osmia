@@ -11,7 +11,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
-	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // consumerRouter routes visible Stream events, purges/truncates Consumer
@@ -411,7 +410,7 @@ func (rt *consumerRouter) deleteCTenant(c *runConsumer, t *runCTenant) kvstage.S
 	rt.core.kv.ClearRange(span)
 	part := string(t.part)
 	c.changes.truncated[part], c.delivery.skips[part], c.changes.touched[part], c.delivery.notify = true, nil, true, true
-	c.changes.timers = append(c.changes.timers, timerRemoveTenant{part: part, band: opt.None[consumerkey.ConsumerBand]()})
+	c.changes.timers = append(c.changes.timers, timerRemoveTenant{part: part})
 	return kvstage.Ready(struct{}{})
 }
 

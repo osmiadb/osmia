@@ -24,9 +24,8 @@
 // DELETE FROM dead_letters() and REDRIVE take the events that they name
 // from a DLQ, REDRIVE gives them back to their Consumer, an ACK finishes
 // its event, a TERM moves a waiting event to the DLQ, and a CANCEL removes
-// its event. An EMIT and an INSERT INTO dead_letters() each take the next
-// sequence number of their Stream. The receipts of an ACK, a TERM, and a
-// CANCEL count as valid: a commit with a receipt that is not fails anyway.
+// its event. The receipts of an ACK, a TERM, and a CANCEL count as valid: a
+// commit with a receipt that is not fails anyway.
 //
 // A NAK and a DEFER of the tenant have an effect that Check does not know:
 // they move their event to the DLQ or not by the counts of its deliveries.

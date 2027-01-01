@@ -230,28 +230,36 @@ func TestPurgeTenantCountsNoDeadLetterForATermOfAFinishedEvent(t *testing.T) {
 }
 
 // An INSERT INTO dead_letters() takes a sequence number of its Stream, so an
-// EMIT after it gets the next one.
+// EMIT after it gets the next one. A PURGE TENANT after both in the same
+// transaction fails on the emitted event.
 func TestPurgeTenantCountsTheSequenceNumberOfAnInsertedDeadLetter(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
 		entry:  AllEntryPoints(),
 		config: AllConfigs(),
-		send:   BatchOnly("RETURNING _seq from INSERT INTO dead_letters requires ExecuteTx"),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, drainTargets...)
-			res := cl.emitIn(t, "acme",
-				sqlStep("INSERT INTO dead_letters(w) (type) VALUES ('d1') RETURNING _seq"),
-				sqlStep("EMIT INTO events (type) VALUES ('x') RETURNING _seq"),
-			)
-			dSeq := res[0].GetRows().GetRows()[0].GetValues()[0].GetUint64Value()
-			eSeq := res[1].GetRows().GetRows()[0].GetValues()[0].GetUint64Value()
-			if eSeq != dSeq+1 {
-				t.Errorf("EMIT after INSERT INTO dead_letters got _seq=%d, want %d", eSeq, dSeq+1)
+			insert := sqlStep("INSERT INTO dead_letters(w) (type) VALUES ('d1')")
+			emit := sqlStep("EMIT INTO events (type) VALUES ('x')")
+			got := cl.executeTx(t, inTenant("acme", insert, emit, sqlStep("PURGE TENANT")))
+			notDrained(t, "an INSERT INTO dead_letters(), an EMIT, and PURGE TENANT", got, "pending", 1)
+
+			cl.emitIn(t, "acme", insert, emit)
+			seqOf := func(sql string) uint64 {
+				t.Helper()
+				rows := cl.batchIn(t, "acme", sqlStep(sql))[0].GetRows().GetRows()
+				if len(rows) != 1 {
+					t.Fatalf("%s returned %d rows, want 1", sql, len(rows))
+				}
+				return rows[0].GetValues()[0].GetUint64Value()
 			}
-			got := cl.executeTx(t, inTenant("acme", sqlStep("PURGE TENANT")))
-			notDrained(t, "PURGE TENANT after INSERT INTO dead_letters and EMIT", got, "pending", 1)
+			dSeq, eSeq := seqOf("SELECT _seq FROM dead_letters(w)"), seqOf("SELECT _seq FROM events")
+			if eSeq != dSeq+1 {
+				t.Errorf("EMIT after INSERT INTO dead_letters() got _seq %d, want %d", eSeq, dSeq+1)
+			}
 		},
 	})
 }

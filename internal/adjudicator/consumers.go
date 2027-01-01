@@ -235,7 +235,6 @@ type consumerDecider struct {
 type runTenantChanges struct {
 	touched   map[string]bool
 	truncated map[string]bool
-	forgotten map[string]bool
 	timers    []timerOp
 }
 
@@ -358,15 +357,13 @@ func (op timerRemove) apply(cs *consumers, s *consumerSched) {
 	}
 }
 
-// timerRemoveTenant removes every delivery timer of part, restricted to band
-// when it holds a value.
+// timerRemoveTenant removes every delivery timer of part.
 type timerRemoveTenant struct {
 	part string
-	band opt.Val[consumerkey.ConsumerBand]
 }
 
 func (op timerRemoveTenant) apply(cs *consumers, s *consumerSched) {
-	cs.removeTenantTimers(s, op.part, op.band)
+	cs.removeTenantTimers(s, op.part)
 }
 
 // activeTimerAction specifies how putActive updates the in-memory delivery timer.
@@ -407,7 +404,6 @@ func (r *consumerDecider) consumerOf(id ids.ObjectID, stream logentry.StreamID) 
 		changes: runTenantChanges{
 			touched:   map[string]bool{},
 			truncated: map[string]bool{},
-			forgotten: map[string]bool{},
 			timers:    nil,
 		},
 		delivery: runDeliveryState{

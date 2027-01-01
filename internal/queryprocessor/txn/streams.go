@@ -273,7 +273,6 @@ type DrainEmit struct {
 
 // DrainInsertDLQ projects an INSERT INTO dead_letters() operation.
 type DrainInsertDLQ struct {
-	Stream   catalog.ObjectID
 	Consumer catalog.ObjectID
 	Tenant   keyspace.Tenant
 }
@@ -420,7 +419,6 @@ func (t *Tx) UncommittedDrainOps() []DrainOp {
 		insertDLQ: func(op *opInsertDLQ) DrainOp {
 			e := op.insertDLQ.Event
 			return DrainInsertDLQ{
-				Stream:   op.stream,
 				Consumer: catalog.ObjectID(op.insertDLQ.Consumer),
 				Tenant:   eventTenant(eventTenantOpt(e)),
 			}

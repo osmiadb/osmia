@@ -295,8 +295,8 @@ func TestCheckAppliesUncommittedOpsInOrder(t *testing.T) {
 		txn.DrainSettle{Consumer: 20, Tenant: kt, Action: commitrequest.SettleTerm},
 		txn.DrainSettle{Consumer: 20, Tenant: kt, Action: commitrequest.SettleTerm},
 		// Insert 2 into DLQ (dlq=3), delete 1 (dlq=2), redrive 2 (pending=2, dlq=0).
-		txn.DrainInsertDLQ{Stream: 10, Consumer: 20, Tenant: kt},
-		txn.DrainInsertDLQ{Stream: 10, Consumer: 20, Tenant: kt},
+		txn.DrainInsertDLQ{Consumer: 20, Tenant: kt},
+		txn.DrainInsertDLQ{Consumer: 20, Tenant: kt},
 		txn.DrainDeleteDLQ{Consumer: 20, Tenant: kt, Count: 1},
 		txn.DrainRedrive{Consumer: 20, Tenant: kt, Count: 2},
 		// ACK 1 event on consumer 20 (pending=1, dlq=0).

@@ -633,9 +633,6 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 		w.mu.Lock()
 		tableDue := w.backoff.Due(tableBackoff{ID: tbl.TableID}, el)
 		tenantListDue := w.backoff.Due(tenantListBackoff{ID: tbl.TableID}, el)
-		if tableDue && !tenantListDue {
-			w.backoff.Clear(gen, tableBackoff{ID: tbl.TableID})
-		}
 		w.mu.Unlock()
 		if !tableDue || !tenantListDue {
 			continue

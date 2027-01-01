@@ -1950,6 +1950,15 @@ func TestRunnerIncompletePassClearsExpiredBackoff(t *testing.T) {
 				}
 			},
 		},
+		{
+			name: "held",
+			setupPass: func(passes *int) func(context.Context, ids.ShardID, queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
+				return func(context.Context, ids.ShardID, queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
+					*passes++
+					return queryprocessor.TTLChunkHeld{}, nil
+				}
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -1995,7 +2004,7 @@ func TestRunnerIncompletePassClearsExpiredBackoff(t *testing.T) {
 				hasDue := w.backoff.HasDue(ex.Elapsed())
 				w.mu.Unlock()
 				if hasDue {
-					t.Fatal("expired tableBackoff remained after incomplete pass")
+					t.Fatalf("expired tableBackoff remained after %s pass", tc.name)
 				}
 
 				passes = 0
@@ -2005,7 +2014,7 @@ func TestRunnerIncompletePassClearsExpiredBackoff(t *testing.T) {
 					step()
 				}
 				if passes != 0 {
-					t.Fatalf("%d passes ran inside coalesce window after incomplete pass, want 0", passes)
+					t.Fatalf("%d passes ran inside coalesce window after %s pass, want 0", passes, tc.name)
 				}
 
 				for range 5 {
@@ -2041,9 +2050,7 @@ func TestRunnerIncompletePassClearsExpiredBackoff(t *testing.T) {
 				return []queryprocessor.TTLTableTarget{tbl}, nil
 			}
 			failList := false
-			listCalls := 0
 			cfg.ListTTLTableTenants = func(context.Context, ids.ShardID, ids.ObjectID, ids.TenantTypeID) ([]keyspace.Tenant, error) {
-				listCalls++
 				if failList {
 					return nil, errors.New("list tenants failed")
 				}
@@ -2070,24 +2077,6 @@ func TestRunnerIncompletePassClearsExpiredBackoff(t *testing.T) {
 			w.mu.Unlock()
 			if hasDue {
 				t.Fatal("expired tableBackoff remained after ListTTLTableTenants error")
-			}
-
-			// Also clear an expired tableBackoff when tenantListBackoff blocks the table.
-			listCalls = 0
-			w.mu.Lock()
-			w.backoff.RecordFixed(w.backoff.Gen(), tableBackoff{ID: tbl.TableID}, ex.Elapsed(), 0)
-			w.mu.Unlock()
-			if _, err := r.shardStep(t.Context(), w); err != nil {
-				t.Fatal(err)
-			}
-			if listCalls != 0 {
-				t.Fatalf("listCalls = %d while tenantListBackoff active, want 0", listCalls)
-			}
-			w.mu.Lock()
-			hasDue = w.backoff.HasDue(ex.Elapsed())
-			w.mu.Unlock()
-			if hasDue {
-				t.Fatal("expired tableBackoff remained while tenantListBackoff blocked table")
 			}
 		})
 	})
@@ -2420,5 +2409,144 @@ func TestRunnerBackoffMutationGuards(t *testing.T) {
 				})
 			})
 		}
+	})
+
+	t.Run("tenant_fence_error_exponential_backoff", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clk := clock.NewVirtual(clock.Real{})
+			ex := backgroundtest.New(t, clk)
+			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
+			tbl := makeTestTable(1, "fence_err", true)
+			cfg := newTestStepCfg(clk)
+			cfg.ListShardTTLTables = func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
+				return []queryprocessor.TTLTableTarget{tbl}, nil
+			}
+			cfg.ListTTLTableTenants = func(context.Context, ids.ShardID, ids.ObjectID, ids.TenantTypeID) ([]keyspace.Tenant, error) {
+				return []keyspace.Tenant{keyspace.ForTenant(1, "a")}, nil
+			}
+			cfg.IsTTLTenantFenced = func(context.Context, ids.ShardID, keyspace.Tenant) (bool, error) {
+				return false, errors.New("fence check failed")
+			}
+			r.cfg.Store(&cfg)
+			w := r.byID[shardmap.GlobalID]
+
+			for i, wantDelay := range []time.Duration{backoffBase, 2 * backoffBase} {
+				now := ex.Elapsed()
+				next, err := r.shardStep(t.Context(), w)
+				if err != nil {
+					t.Fatalf("pass %d: %v", i+1, err)
+				}
+				if next != background.Until(now+wantDelay) {
+					t.Fatalf("pass %d next = %+v, want Until(%v)", i+1, next, now+wantDelay)
+				}
+				if _, err := clk.Advance(wantDelay); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	})
+
+	t.Run("prune_tables_clears_list_backoff", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clk := clock.NewVirtual(clock.Real{})
+			ex := backgroundtest.New(t, clk)
+			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
+			tbl := makeTestTable(1, "list_clear", false)
+			cfg := newTestStepCfg(clk)
+			failList := true
+			listCalls := 0
+			cfg.ListShardTTLTables = func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
+				listCalls++
+				if failList {
+					return nil, errors.New("list failed")
+				}
+				return []queryprocessor.TTLTableTarget{tbl}, nil
+			}
+			r.cfg.Store(&cfg)
+			w := r.byID[shardmap.GlobalID]
+
+			if _, err := r.shardStep(t.Context(), w); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := clk.Advance(backoffBase); err != nil {
+				t.Fatal(err)
+			}
+			failList = false
+			if _, err := r.shardStep(t.Context(), w); err != nil {
+				t.Fatal(err)
+			}
+			w.mu.Lock()
+			hasAny := w.backoff.HasDue(time.Duration(math.MaxInt64))
+			w.mu.Unlock()
+			if hasAny {
+				t.Fatal("successful ListShardTTLTables left listBackoff entry")
+			}
+
+			listCalls = 0
+			if _, err := clk.Advance(time.Millisecond); err != nil {
+				t.Fatal(err)
+			}
+			r.WakeShard(shardmap.GlobalID, false)
+			if _, err := r.shardStep(t.Context(), w); err != nil {
+				t.Fatal(err)
+			}
+			if listCalls != 0 {
+				t.Fatalf("listCalls inside coalesce window = %d, want 0", listCalls)
+			}
+
+			if _, err := clk.Advance(time.Hour); err != nil {
+				t.Fatal(err)
+			}
+			failList = true
+			now := ex.Elapsed()
+			next, err := r.shardStep(t.Context(), w)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if next != background.Until(now+backoffBase) {
+				t.Fatalf("next after isolated list error = %+v, want Until(%v)", next, now+backoffBase)
+			}
+		})
+	})
+
+	t.Run("table_failed_rotates_next_table_id", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clk := clock.NewVirtual(clock.Real{})
+			ex := backgroundtest.New(t, clk)
+			r := New(ex, []ids.ShardID{shardmap.GlobalID}, func(err error) { t.Errorf("stop: %v", err) })
+			failing := makeTestTable(10, "failing", false)
+			healthy := makeTestTable(20, "healthy", false)
+			cfg := newTestStepCfg(clk)
+			cfg.ListShardTTLTables = func(context.Context, ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
+				return []queryprocessor.TTLTableTarget{failing, healthy}, nil
+			}
+			var order []ids.ObjectID
+			cfg.ExecuteTTLChunk = func(_ context.Context, _ ids.ShardID, req queryprocessor.TTLChunkRequest) (queryprocessor.TTLChunkOutcome, error) {
+				order = append(order, req.TableID)
+				if req.TableID == failing.TableID {
+					return nil, errors.New("chunk failed")
+				}
+				return queryprocessor.TTLChunkCommitted{ReachedEnd: true}, nil
+			}
+			r.cfg.Store(&cfg)
+			w := r.byID[shardmap.GlobalID]
+
+			if _, err := r.shardStep(t.Context(), w); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(order, []ids.ObjectID{failing.TableID, healthy.TableID}) {
+				t.Fatalf("pass 1 order = %v, want [%d %d]", order, failing.TableID, healthy.TableID)
+			}
+			if _, err := clk.Advance(backoffBase); err != nil {
+				t.Fatal(err)
+			}
+			order = nil
+			if _, err := r.shardStep(t.Context(), w); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(order, []ids.ObjectID{healthy.TableID, failing.TableID}) {
+				t.Fatalf("pass 2 order = %v, want [%d %d]", order, healthy.TableID, failing.TableID)
+			}
+		})
 	})
 }

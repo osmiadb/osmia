@@ -33,9 +33,9 @@
 
 | 種類 | 枠 | 未完了とする状態 |
 | --- | --- | --- |
-| DDL のジョブ | 同じテーブルに 1 件（Meta Shard で管理） | `RUNNING`、`PAUSED` |
-| DML のジョブ（単一テナント・非テナント） | 同じ対象（テーブル）と、同じテナント ID（または非テナント対象）の組に 1 件（担当データシャードで管理し、シャード単位のオブジェクト枠リースを Meta Shard と連携する） | `RUNNING`、`PAUSED`、`FAILED` |
-| DML のジョブ（全テナント横断） | 同じ対象（テーブル）の全テナント枠に 1 件（Meta Shard で管理。同じ対象のどの単一テナント DML のジョブとも排他） | `RUNNING`、`PAUSED`、`FAILED` |
+| DDL のジョブ | 同じテーブル（または [`TASK`](tasks.ja.md)）に 1 件（Meta Shard で管理） | `RUNNING`、`PAUSED` |
+| DML のジョブ（単一テナント・非テナント） | 同じ対象（テーブルまたは `TASK`）と、同じテナント ID（または非テナント対象）の組に 1 件（担当データシャードで管理し、シャード単位のオブジェクト枠リースを Meta Shard と連携する） | `RUNNING`、`PAUSED`、`FAILED` |
+| DML のジョブ（全テナント横断） | 同じ対象（テーブルまたは `TASK`）の全テナント枠に 1 件（Meta Shard で管理。同じ対象のどの単一テナント DML のジョブとも排他） | `RUNNING`、`PAUSED`、`FAILED` |
 
 * 枠が埋まっているときの登録は、エラー（`JOB_IN_PROGRESS`）とする。
 * 全テナント横断の DML のジョブが未完了の間は、同じ対象に対する単一テナントの DML のジョブも登録できない（`JOB_IN_PROGRESS`）。同じ対象のいずれかのテナントに未完了の単一テナント DML のジョブがある間も、全テナント横断の DML のジョブは登録できない（`JOB_IN_PROGRESS`）。
@@ -68,7 +68,10 @@ START JOB DELETE FROM audit_logs WHERE created_at < NOW() - 90d;
 
 ### 書ける文
 
-* 対象は、1 つのテーブルである。Stream、Consumer、Queue、Schedule、および `dead_letters()` には使えない。
+* 対象は、1 つのテーブル、または 1 つの [`TASK`](tasks.ja.md#利用者の文) である。Stream、[`EVENT`](events.ja.md)、Consumer、Queue、Schedule、および `dead_letters()` には使えない。
+* **`TASK` を対象とするジョブ：**
+  * DDL ジョブとして `START JOB ALTER TASK <task> <操作>`（Meta Shard 宛て、`tenant` 省略）を、DML ジョブとして `START JOB [CROSS TENANT]` を付けた `UPDATE <task>`・終結済み行の `DELETE FROM <task>`・`INSERT INTO <task> ... SELECT ...`・および専用 3 文 `CANCEL TASK` / `REDRIVE TASK` / `DISMISS TASK` を登録できる（枠の排他と `system.jobs` の `object_type = 'TASK'` はテーブルと同じ規則に従い、必要な権限は各文の権限＋対象 `TASK` の `JOB` 権限である）。
+  * `TASK` を対象とする DML ジョブの塊が稼働枠の上限（`BUFFER_FULL` または `TENANT_QUOTA_EXCEEDED`）または行状態の不整合（`DELETE` や `DISMISS TASK` での `INVALID_STATE` など）に当たった場合は、自動再試行で回し続けず、**その塊を適用しないままジョブを `'FAILED'` で止める**。容量や対象行を整理した後に `RESUME JOB` を送ると、止まった塊から再開する。
 * `WHERE` と `SET` の中に、他のテーブルを読むサブクエリ、パラメータ（`$<名前>`）、および [`OPTIONAL`](sql.ja.md#オプショナルな条件と代入optional) を書ける（ただし `START JOB [CROSS TENANT] UPDATE ...` で登録時にすべての `SET` 代入項が省略された場合は、何も書き換えないジョブを作らないため `INVALID_REQUEST` とする）。`WHERE` は省略できる。
 * 次のものは、書けない。
   * 主キーの列および `TENANT KEY` の列への代入（通常の `UPDATE` と同じく `INVALID_REQUEST`。[主キー](tables.ja.md#主キー)）。
@@ -178,6 +181,7 @@ FROM customers;
 
 * ジョブは、読む元の枠と、入れる先の枠の、両方を使う（[枠](#枠)）。どちらかが埋まっているときの登録は、エラー（`JOB_IN_PROGRESS`）とする。
   * そのため、ジョブが未完了の間は、読む元にも、入れる先にも、別の DML のジョブを登録できず、どちらの対象も `CASCADE` なしでは `DROP TABLE` できない（`JOB_IN_PROGRESS`）。一方の対象に `DROP TABLE ... CASCADE` を実行すると、そのジョブは `KILLED` となり、残った相手側の枠も解放される。
+* 入れる先には [`TASK`](tasks.ja.md) も書ける（`TENANT KEY` の組み合わせは下のテーブルと同じ規則に従う）。読む元はテーブルだけであり、[`EVENT`](events.ja.md) から入れるときは普通のトランザクションで分けて実行する。
 * 読む元と入れる先の組み合わせは、1 つの塊が単一シャードへの書き込みに閉じる次の 2 通りのどれかでなければならない（それ以外は `INVALID_REQUEST`）。
   1. 読む元と入れる先がどちらも**同じテナント型**を `TENANT KEY` に宣言したテーブルである（各 Tenant Shard 内で動く）。
   2. 読む元と入れる先がどちらも非テナントテーブル（`GLOBAL` テーブルまたは `SHARED` テーブル）である（単一の Global Shard 内で動くため、`GLOBAL` と `SHARED` の間の写し替えもそのまま行える）。

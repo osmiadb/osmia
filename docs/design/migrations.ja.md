@@ -78,6 +78,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE billing.invoices TO billing_module
 * コメントは書ける。コメントは、意味を持たない。
 * トークン（`CREATE TOKEN` / `ALTER TOKEN` / `DROP TOKEN`）とトークン発行元（`CREATE TOKEN ISSUER` / `ALTER TOKEN ISSUER` / `DROP TOKEN ISSUER`）は、宣言にも共有のマイグレーションファイルにも書けない（[マイグレーションのファイル](#マイグレーションのファイル)）。トークンの検証子（`sha256`）と有効期限、およびトークン発行元の URL や `audience`・`subject` は環境（開発・ステージング・本番・複製環境）ごとに異なるためである。ロール・権限・オブジェクト設定の正本は全環境共通の `schema.sql` に一本化し、静的トークン（初期管理者の予約名 `admin` を除く）とトークン発行元は専用マニフェスト `auth.toml` で管理して CI の [`osmia auth check`](cli.ja.md#osmia-auth) で `schema.sql` との整合を検査し、各環境で [`osmia auth sync`](cli.ja.md#osmia-auth) によって同期する。
 * Consumer の初期位置 `START AT` 句は、宣言に書ける。`diff` は、`CREATE CONSUMER` を書くときにだけその句を使う。作成の後は比べない。`START AT` は作成のときにだけ働くためである（[`CREATE CONSUMER`](consumers.ja.md#create-consumer)）。
+* **計画中の [`EVENT`](events.ja.md)・[`TASK`](tasks.ja.md)・[`SCHEDULE`](types.ja.md#schedule) 値型の扱い（[ロードマップ](../roadmap.ja.md#milestone-37マイグレーション)）：** 宣言（`schema.sql`）、定義の比較、`osmia migrate diff`（`--rename` / `--drop` と `START JOB ALTER TASK` の分割出力を含む）、および `osmia schema inspect` は、`CREATE EVENT`、`CREATE TASK`（作成時専用の `ON EVENT ... START AT` は作成文の出力にのみ使い作成後の比較と `schema inspect` 出力からは除く）、それらの `GRANT`、および `SCHEDULE` 型の列・`SET schedule = ...`（正規形文字列に基づく意味比較）を同じ規則で扱う。
 
 ### 定義の比べ方
 

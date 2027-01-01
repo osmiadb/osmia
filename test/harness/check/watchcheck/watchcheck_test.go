@@ -1878,3 +1878,20 @@ func TestEventEntryTimelineDecodingAndDeleteRange(t *testing.T) {
 		t.Fatal("EventEntry TableDeleteRange did not set HasStreamMutation")
 	}
 }
+
+// With no earlier put in the WAL, the range delete removes no key, so only
+// the range itself can mark the Stream mutation.
+func TestEventEntryDeleteRangeWithoutPutsMarksStreamMutation(t *testing.T) {
+	sp := eventkey.EventEntryGroupSpan(77)
+	tl, err := BuildRawTimeline([]commitlog.FrameEntry{
+		mustEncodeEntry(t, shardmap.GlobalID, 1, 0, time.Unix(1, 0),
+			logentry.TableDeleteRange{Lower: sp.Start, Upper: sp.End},
+		),
+	})
+	if err != nil {
+		t.Fatalf("BuildRawTimeline: %v", err)
+	}
+	if !tl.ByShard[shardmap.GlobalID][0].HasStreamMutation {
+		t.Fatal("EventEntry TableDeleteRange did not set HasStreamMutation")
+	}
+}

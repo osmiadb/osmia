@@ -3,6 +3,7 @@ package kvcache
 import (
 	"bytes"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -203,8 +204,8 @@ func TestSharedPoolPressureTrimsWindowLogAndRaisesWindowFloor(t *testing.T) {
 		t.Fatalf("len(windowLog) before pressure = %d, want 10", beforeOps)
 	}
 
-	// Step 1: pool pressure trims windowLog down to <= part (2 MiB) via the
-	// part/4 loop and raises windowFloor past 10.
+	// Step 1: pool pressure trims windowLog to <= part/4 and raises windowFloor
+	// past 10.
 	filler.Add(pool.Limit())
 	c.PutPoint([]byte("trigger"), bytes.Repeat([]byte("y"), 1024), 20)
 	if len(c.windowLog) >= beforeOps || len(c.windowLog) == 0 {
@@ -218,14 +219,98 @@ func TestSharedPoolPressureTrimsWindowLogAndRaisesWindowFloor(t *testing.T) {
 		t.Fatal("PutWindowAt accepted snapshot behind windowFloor after shared pool trim")
 	}
 
-	// Step 2: a protected item larger than part forces the post-eviction loop
-	// to drain the remaining windowLog entries and advance windowFloor further.
+	// Step 2: a protected item larger than part evicts the window item, whose
+	// LSN raises the strict floor and so clears the remaining windowLog entries.
 	c.PutPoint([]byte("big"), bytes.Repeat([]byte("z"), 2<<20), 20)
 	if len(c.windowLog) != 0 {
 		t.Fatalf("after post-eviction trim: len(windowLog) = %d, want 0", len(c.windowLog))
 	}
 	if c.windowFloor <= firstFloor {
 		t.Fatalf("windowFloor = %d, want > %d after draining remaining windowLog", c.windowFloor, firstFloor)
+	}
+}
+
+// fullPoolCache returns a cache over its part of an over-limit shared pool.
+// With 4 open accounts on an 8 MiB pool, part = 2 MiB and part/4 = 512 KiB.
+func fullPoolCache(t *testing.T, applied func(logentry.LSN) bool) *Cache {
+	b := memlimit.NewBudget(64 << 20)
+	pool := b.Caches()
+	acct := b.Account(memlimit.AdjudicatorCaches)
+	t.Cleanup(acct.Close)
+	for range 2 {
+		idle := b.Account(memlimit.AdjudicatorCaches)
+		t.Cleanup(idle.Close)
+	}
+	filler := b.Account(memlimit.AdjudicatorCaches)
+	t.Cleanup(filler.Close)
+	c := New(10, 16<<20)
+	c.Share(pool, acct, applied)
+	filler.Add(pool.Limit())
+	return c
+}
+
+// commitWindowPuts applies ten commits at LSN 11 to 20, each putting one
+// 300 KiB value into the window over sp.
+func commitWindowPuts(c *Cache, sp keyspace.Span) {
+	for i := range 10 {
+		w := NewWindow(sp)
+		w.Insert([]byte(fmt.Sprintf("k%02d", i)), bytes.Repeat([]byte("x"), 300<<10))
+		c.ApplyCommit(Commit{LSN: logentry.LSN(11 + i), Windows: []*Window{w}})
+	}
+}
+
+// The protected item of each put is the window itself, so no eviction raises
+// the strict floor, and only the trim of the windowLog after the evictions
+// can remove the entry that alone exceeds the part.
+func TestSharedPoolPressureDrainsWindowLogOfProtectedWindow(t *testing.T) {
+	sp := span("a", "z")
+	c := fullPoolCache(t, func(logentry.LSN) bool { return true })
+	c.PutWindow(sp, nil, true, 10, false)
+	commitWindowPuts(c, sp)
+	if held := c.Get(WindowID(sp)) != nil; !held || c.Floor() != 10 {
+		t.Fatalf("window item held = %v, floor = %d, want true and 10", held, c.Floor())
+	}
+	if len(c.windowLog) != 0 || c.windowFloor != 20 {
+		t.Fatalf("len(windowLog) = %d, windowFloor = %d, want 0 and 20", len(c.windowLog), c.windowFloor)
+	}
+}
+
+func TestSharedPoolPressureKeepsUnappliedWindowLog(t *testing.T) {
+	sp := span("a", "z")
+	c := fullPoolCache(t, func(l logentry.LSN) bool { return l <= 10 })
+	commitWindowPuts(c, sp)
+	if len(c.windowLog) != 10 || c.windowFloor != 10 {
+		t.Fatalf("len(windowLog) = %d, windowFloor = %d, want 10 and 10", len(c.windowLog), c.windowFloor)
+	}
+}
+
+// A single put inside a complete window keeps the later keys and complete.
+func TestPutWindowAtReplaysSinglePutInsideWindow(t *testing.T) {
+	sp := span("a", "z")
+	for _, tc := range []struct {
+		name string
+		key  string
+		want []commitrequest.KeyValue
+	}{
+		{"insert", "c", []commitrequest.KeyValue{kvEntry("b", "1"), kvEntry("c", "new"), kvEntry("d", "2")}},
+		{"overwrite", "b", []commitrequest.KeyValue{kvEntry("b", "new"), kvEntry("d", "2")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := New(10, 1<<20)
+			w := NewWindow(sp)
+			w.Insert([]byte(tc.key), []byte("new"))
+			c.ApplyCommit(Commit{LSN: 11, Windows: []*Window{w}})
+			base := []commitrequest.KeyValue{kvEntry("b", "1"), kvEntry("d", "2")}
+			got, complete, lsn, ok := c.PutWindowAt(sp, base, true, 10)
+			if !ok || !complete || lsn != 11 {
+				t.Fatalf("PutWindowAt = (complete=%v, lsn=%d, ok=%v), want (true, 11, true)", complete, lsn, ok)
+			}
+			if !slices.EqualFunc(got, tc.want, func(a, b commitrequest.KeyValue) bool {
+				return bytes.Equal(a.Key, b.Key) && bytes.Equal(a.Value, b.Value)
+			}) {
+				t.Fatalf("PutWindowAt entries = %+v, want %+v", got, tc.want)
+			}
+		})
 	}
 }
 

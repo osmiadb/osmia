@@ -409,8 +409,8 @@ func (ObjectKind) EnumDescriptor() ([]byte, []int) {
 // only where a link between two tables is: a table-level LINK holds the
 // target table name, and the target table holds the incoming table links.
 // A Consumer has the name of its Stream, and a Stream has the names of its
-// Consumers. A nominal type has the names of the tables, Streams, and Queues
-// that use it.
+// Consumers. A nominal type has the names of the tables, Streams, Queues, and
+// Events that use it.
 //
 // A build that finds a kind that it does not know refuses the value.
 type Descriptor struct {
@@ -604,9 +604,10 @@ type TypeDescriptor struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// The underlying ordered scalar type (never Nullable, never nominal).
 	BaseType *ColumnType `protobuf:"bytes,1,opt,name=base_type,json=baseType,proto3" json:"base_type,omitempty"`
-	// The columns of tables, Streams, and Queues that use this nominal type
-	// (including inside Nullable, Array, Struct, or Map), in the order of the
-	// kinds of their objects, then their object IDs, and then their column IDs.
+	// The columns of tables, Streams, Queues, and Events that use this nominal
+	// type (including inside Nullable, Array, Struct, or Map), in the order of
+	// the kinds of their objects, then their object IDs, and then their column
+	// IDs.
 	Users []*TypeUser `protobuf:"bytes,2,rep,name=users,proto3" json:"users,omitempty"`
 	// Whether the type is a tenant type.
 	//
@@ -668,17 +669,18 @@ func (x *TypeDescriptor) GetIsTenant() bool {
 	return false
 }
 
-// TypeUser is a column of a table, a Stream, or a Queue that uses a nominal
-// type.
+// TypeUser is a column of a table, a Stream, a Queue, or an Event that uses a
+// nominal type.
 type TypeUser struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// The object ID of the table, the Stream, or the Queue.
+	// The object ID of the table, the Stream, the Queue, or the Event.
 	TableId  uint64 `protobuf:"varint,1,opt,name=table_id,json=tableId,proto3" json:"table_id,omitempty"`
 	ColumnId uint32 `protobuf:"varint,2,opt,name=column_id,json=columnId,proto3" json:"column_id,omitempty"`
 	// The name of the object with its namespace, such as "public.tasks".
 	TableName string `protobuf:"bytes,3,opt,name=table_name,json=tableName,proto3" json:"table_name,omitempty"`
-	// The kind of the object: OBJECT_KIND_TABLE, OBJECT_KIND_STREAM, or
-	// OBJECT_KIND_QUEUE. OBJECT_KIND_UNSPECIFIED is a table.
+	// The kind of the object: OBJECT_KIND_TABLE, OBJECT_KIND_STREAM,
+	// OBJECT_KIND_QUEUE, or OBJECT_KIND_EVENT. OBJECT_KIND_UNSPECIFIED is a
+	// table.
 	//
 	// Skip: an old binary that skips this field applies each entry as a new
 	// binary does, because the State Machine never reads a descriptor.

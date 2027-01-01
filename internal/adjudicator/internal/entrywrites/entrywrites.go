@@ -5,9 +5,10 @@
 //   - Every key kind in defs/keys is explicitly classified in tracksHistoryKind
 //     through keys.NewTable; exhaustruct in golangci-lint (not the Go compiler)
 //     fails on a new key kind until classified.
-//   - TableRow, IndexEntry, UniqueEntry, Descriptor, Name, and RowIdMap are
-//     always tracked. StreamEvent is tracked except tenant-stats keys
-//     (streamkey.IsTenantStatsKey). ConsumerState is tracked only for DLQ
+//   - TableRow, IndexEntry, UniqueEntry, Descriptor, Name, RowIdMap,
+//     and RowCell are always tracked. StreamEvent and EventEntry are tracked
+//     except tenant-stats keys (streamkey.IsTenantStatsKey and
+//     eventkey.IsEventTenantStatsKey). ConsumerState is tracked only for DLQ
 //     index keys (consumerkey.IsDeadLetterIndexKey).
 //   - A TableDeleteRange whose span overlaps only untracked key kinds is
 //     omitted; a span that overlaps a tracked kind or no registered kind tag is

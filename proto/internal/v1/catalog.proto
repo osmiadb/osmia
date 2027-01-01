@@ -13,8 +13,8 @@ package internal.v1;
 // only where a link between two tables is: a table-level LINK holds the
 // target table name, and the target table holds the incoming table links.
 // A Consumer has the name of its Stream, and a Stream has the names of its
-// Consumers. A nominal type has the names of the tables, Streams, and Queues
-// that use it.
+// Consumers. A nominal type has the names of the tables, Streams, Queues, and
+// Events that use it.
 //
 // A build that finds a kind that it does not know refuses the value.
 message Descriptor {
@@ -42,9 +42,10 @@ message Descriptor {
 message TypeDescriptor {
   // The underlying ordered scalar type (never Nullable, never nominal).
   ColumnType base_type = 1;
-  // The columns of tables, Streams, and Queues that use this nominal type
-  // (including inside Nullable, Array, Struct, or Map), in the order of the
-  // kinds of their objects, then their object IDs, and then their column IDs.
+  // The columns of tables, Streams, Queues, and Events that use this nominal
+  // type (including inside Nullable, Array, Struct, or Map), in the order of
+  // the kinds of their objects, then their object IDs, and then their column
+  // IDs.
   repeated TypeUser users = 2;
   // Whether the type is a tenant type.
   //
@@ -53,16 +54,17 @@ message TypeDescriptor {
   bool is_tenant = 3;
 }
 
-// TypeUser is a column of a table, a Stream, or a Queue that uses a nominal
-// type.
+// TypeUser is a column of a table, a Stream, a Queue, or an Event that uses a
+// nominal type.
 message TypeUser {
-  // The object ID of the table, the Stream, or the Queue.
+  // The object ID of the table, the Stream, the Queue, or the Event.
   uint64 table_id = 1;
   uint32 column_id = 2;
   // The name of the object with its namespace, such as "public.tasks".
   string table_name = 3;
-  // The kind of the object: OBJECT_KIND_TABLE, OBJECT_KIND_STREAM, or
-  // OBJECT_KIND_QUEUE. OBJECT_KIND_UNSPECIFIED is a table.
+  // The kind of the object: OBJECT_KIND_TABLE, OBJECT_KIND_STREAM,
+  // OBJECT_KIND_QUEUE, or OBJECT_KIND_EVENT. OBJECT_KIND_UNSPECIFIED is a
+  // table.
   //
   // Skip: an old binary that skips this field applies each entry as a new
   // binary does, because the State Machine never reads a descriptor.

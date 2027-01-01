@@ -307,8 +307,8 @@ func typeDef(tx Txn, id catalog.ObjectID) (*catalog.NominalType, error) {
 	return nt, nil
 }
 
-// dropType removes dt when no column of a table, a Stream, or a Queue uses
-// it, or fails with DEPENDENTS_EXIST naming the first column that still uses
+// dropType removes dt when no column of a table, a Stream, a Queue, or an
+// Event uses it, or fails with DEPENDENTS_EXIST naming the first column that still uses
 // it.
 func dropType(tx Txn, dt droppedType, what dberr.ConstMsg) error {
 	nt, err := typeDef(tx, dt.id)

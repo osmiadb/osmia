@@ -256,8 +256,8 @@ func TestBuildStreamOpsTranslatesNameConflictIgnoreToInvariant(t *testing.T) {
 			t.Errorf("StreamOps[%d].Schedule.NameConflict = %d, want %d", i, em.Schedule.NameConflict, want)
 		}
 	}
-	if req.EmitCompletion.IsSome() || req.Finalize != nil {
-		t.Fatalf("plain EMIT without CompleteEmits set EmitCompletion=%v Finalize=%v, want none", req.EmitCompletion.IsSome(), req.Finalize != nil)
+	if req.EmitCompletion.IsSome() {
+		t.Fatalf("plain EMIT without CompleteEmits set EmitCompletion=%v, want none", req.EmitCompletion.IsSome())
 	}
 	again, err := tx.BuildAgain(req, newSnapshot(8, string(catalog.DescriptorKey(1)), string(raw)), catalog.NewVersions().Take(2), noopEventBuilder{})
 	if err != nil {
@@ -291,8 +291,8 @@ func TestEmitCompletionAttachmentRules(t *testing.T) {
 		if err != nil || failure != nil {
 			t.Fatalf("Request = (%v, %v)", failure, err)
 		}
-		if req.EmitCompletion.IsSome() || req.Finalize != nil {
-			t.Fatalf("EmitCompletion=%v Finalize=%v, want none", req.EmitCompletion.IsSome(), req.Finalize != nil)
+		if req.EmitCompletion.IsSome() {
+			t.Fatalf("EmitCompletion=%v, want none", req.EmitCompletion.IsSome())
 		}
 		if len(req.Marks) != 1 || string(req.Marks[0].Key) != string(recMark.Key) {
 			t.Fatalf("Marks = %+v, want [%+v]", req.Marks, recMark)

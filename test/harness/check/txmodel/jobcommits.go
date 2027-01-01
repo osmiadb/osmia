@@ -234,9 +234,8 @@ func (m *Model) tableFullName(id ids.ObjectID) (string, bool) {
 	return "", false
 }
 
-// CollapseJobMutations collapses repeated TablePut writes to the same job key
-// (such as stampJobSend placeholder + finalized timestamp writes) into the
-// last write per job ID, plus deleted job IDs.
+// collapseJobMutations collapses repeated TablePut writes to the same job key
+// into the last write per job ID, plus deleted job IDs.
 func collapseJobMutations(muts []logentry.Mutation) (puts map[ids.JobID]jobfmt.JobRecord, dels []ids.JobID, err error) {
 	puts = map[ids.JobID]jobfmt.JobRecord{}
 	for _, mut := range muts {

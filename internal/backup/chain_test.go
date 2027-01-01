@@ -88,8 +88,13 @@ func realHost(t *testing.T) *fakeHost {
 		t.Fatal(err)
 	}
 	raw := h.history.Bytes()
+	sk, err := NewDistinctSigningKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawKey := sk.Bytes()
 	h.clk.Advance(time.Millisecond)
-	h.commit(t, shardmap.MetaID, logentry.TablePut{Key: keyspace.ShardMapKey(), Value: sm}, logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: raw[:]})
+	h.commit(t, shardmap.MetaID, logentry.TablePut{Key: keyspace.ShardMapKey(), Value: sm}, logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: raw[:]}, logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: rawKey[:]})
 	h.checkpoint(t, h.shards...)
 	return h
 }

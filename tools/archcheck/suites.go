@@ -147,6 +147,7 @@ var checkInternal = []string{
 	"format/logentry",
 	"format/rowvalue",
 	"format/shardmap",
+	"format/stamp",
 	"gen/defs/events",
 	"gen/defs/keys",
 	"gen/defs/reasons",

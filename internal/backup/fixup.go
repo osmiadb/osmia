@@ -3,8 +3,10 @@ package backup
 import (
 	"bytes"
 	"cmp"
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"path/filepath"
 	"slices"
@@ -17,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/format/stamp"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -91,6 +94,36 @@ type MetaJobSnapshot struct {
 	cutTime     ids.EpochMicros
 	liveTables  map[ids.ObjectID]bool
 	dmlReserved map[ids.ObjectID]bool
+}
+
+// NewDistinctSigningKey generates a fresh non-zero 32-byte stamp.SigningKey
+// from crypto/rand that differs from prev when prev is non-empty.
+func NewDistinctSigningKey(prev []byte) (stamp.SigningKey, error) {
+	return newDistinctSigningKey(rand.Reader, prev)
+}
+
+func newDistinctSigningKey(r io.Reader, prev []byte) (stamp.SigningKey, error) {
+	if r == nil {
+		return stamp.SigningKey{}, errors.New("generate stamp signing key: reader is nil")
+	}
+	var raw [stamp.SigningKeySize]byte
+	var lastErr error
+	for range 4 {
+		if _, err := io.ReadFull(r, raw[:]); err != nil {
+			return stamp.SigningKey{}, fmt.Errorf("generate stamp signing key: %w", err)
+		}
+		sk, err := stamp.DecodeSigningKey(raw[:])
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if len(prev) > 0 && bytes.Equal(raw[:], prev) {
+			lastErr = errors.New("generated key matched previous signing key")
+			continue
+		}
+		return sk, nil
+	}
+	return stamp.SigningKey{}, fmt.Errorf("generate stamp signing key: %w", lastErr)
 }
 
 // ApplyPreStartFixup applies mode to the replayed State Machines under
@@ -196,16 +229,33 @@ func ApplyPreStartFixup(
 		}
 	}
 
-	// Pass 2: apply one Meta entry covering identity, control_state, auth, 0x06/0x08 jobs, and 0x29 leases.
+	// Pass 2: apply one Meta entry covering identity, signing key, control_state, auth, 0x06/0x08 jobs, and 0x29 leases.
 	mm, err := openShard(shardmap.MetaID)
 	if err != nil {
 		return nil, err
 	}
+	prevKeyView, err := mm.Views().View()
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("apply pre-start fixup: open meta view for signing key: %w", err), mm.Close())
+	}
+	prevSigRaw, _, prevSigErr := prevKeyView.Get(keyspace.StampSigningKeyKey())
+	if err := errors.Join(prevSigErr, prevKeyView.Close()); err != nil {
+		return nil, errors.Join(fmt.Errorf("apply pre-start fixup: read previous signing key: %w", err), mm.Close())
+	}
+	newKey, err := NewDistinctSigningKey(prevSigRaw)
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("apply pre-start fixup: %w", err), mm.Close())
+	}
 	rawID := newHistory.Bytes()
+	rawKey := newKey.Bytes()
 	metaMuts := []logentry.Mutation{
 		logentry.TablePut{
 			Key:   keyspace.DatabaseIdKey(),
 			Value: rawID[:],
+		},
+		logentry.TablePut{
+			Key:   keyspace.StampSigningKeyKey(),
+			Value: rawKey[:],
 		},
 	}
 	if pat, ok := pauseAt.Get(); ok {

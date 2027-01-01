@@ -782,8 +782,8 @@ const (
 const LeaderTimeBytes = 8
 
 // CommitPosBytes is the fixed encoded byte size of a CommitPos:
-// LSN (8) + has_ref (1) + RefLSN (8) + CatalogVersion (8) + ShardMapEpoch (8).
-const CommitPosBytes = 8 + 1 + 8 + 8 + 8
+// LSN (8) + has_ref (1) + RefLSN (8) + CatalogVersion (8) + ShardMapEpoch (8) + Stamp (8).
+const CommitPosBytes = 8 + 1 + 8 + 8 + 8 + 8
 
 // CommitPos identifies the causal position of a committed entry on its shard.
 type CommitPos struct {
@@ -791,6 +791,7 @@ type CommitPos struct {
 	RefLSN         opt.Val[logentry.LSN]
 	CatalogVersion ids.CatalogVersion
 	ShardMapEpoch  ids.ShardMapEpoch
+	Stamp          ids.Stamp
 }
 
 // AppendCommitPos appends p in big-endian fixed format (CommitPosBytes bytes)
@@ -805,7 +806,8 @@ func AppendCommitPos(dst []byte, p CommitPos) []byte {
 		dst = binary.BigEndian.AppendUint64(dst, 0)
 	}
 	dst = binary.BigEndian.AppendUint64(dst, uint64(p.CatalogVersion))
-	return binary.BigEndian.AppendUint64(dst, uint64(p.ShardMapEpoch))
+	dst = binary.BigEndian.AppendUint64(dst, uint64(p.ShardMapEpoch))
+	return binary.BigEndian.AppendUint64(dst, uint64(p.Stamp))
 }
 
 // EncodeCommitPos encodes p in big-endian fixed format (CommitPosBytes bytes).
@@ -819,6 +821,7 @@ func DecodeCommitPos(b [CommitPosBytes]byte) (CommitPos, error) {
 		LSN:            logentry.LSN(binary.BigEndian.Uint64(b[0:8])),
 		CatalogVersion: ids.CatalogVersion(binary.BigEndian.Uint64(b[17:25])),
 		ShardMapEpoch:  ids.ShardMapEpoch(binary.BigEndian.Uint64(b[25:33])),
+		Stamp:          ids.Stamp(binary.BigEndian.Uint64(b[33:41])),
 	}
 	refRaw := logentry.LSN(binary.BigEndian.Uint64(b[9:17]))
 	switch b[8] {

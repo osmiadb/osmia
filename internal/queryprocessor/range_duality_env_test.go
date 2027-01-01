@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -364,7 +365,11 @@ func newRDHarness(t *testing.T, mode rdMode, seed uint64) *rdHarness {
 	}
 	serial := openRDNodeEnv(t, c)
 	// Share main's DatabaseHistory on serial so page_token values issued by main validate on serial.
-	serial.p.router = rdSharedHistoryRouter{ShardRouter: serial.p.router, dbHistory: main.p.router.DatabaseHistory()}
+	serialKey, err := randomStampSigningKey()
+	if err != nil {
+		t.Fatalf("randomStampSigningKey: %v", err)
+	}
+	serial.p.router = rdSharedHistoryRouter{ShardRouter: serial.p.router, dbHistory: main.p.router.DatabaseHistory(), stampKey: opt.Some(serialKey)}
 	h := &rdHarness{cluster: c, main: main, serial: serial, idToName: map[ids.ObjectID]string{}, tablesByID: map[ids.ObjectID]*catalog.Table{}}
 	h.buildModelState(t)
 	return h

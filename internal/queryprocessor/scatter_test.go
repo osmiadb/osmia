@@ -23,6 +23,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/format/stamp"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/journal"
@@ -196,6 +197,7 @@ type multiRouter struct {
 	byID         map[ids.ShardID]*instrumentedShard
 	placement    shardmap.Map
 	dbHistory    opt.Val[ids.DatabaseHistory]
+	stampKey     opt.Val[stamp.SigningKey]
 	catchUpErr   error
 	catchUpCalls []catchUpCall
 	onCatchUp    func(ctx context.Context) error
@@ -209,8 +211,14 @@ type multiRouter struct {
 func (r *multiRouter) Meta() Shard                                   { return r.meta }
 func (r *multiRouter) Global() Shard                                 { return r.global }
 func (r *multiRouter) DatabaseHistory() opt.Val[ids.DatabaseHistory] { return r.dbHistory }
-func (r *multiRouter) ShardMapEpoch() ids.ShardMapEpoch              { return r.placement.Epoch }
-func (r *multiRouter) Watches() (WatchRegistry, bool)                { return nil, false }
+func (r *multiRouter) SignStamp(st ids.Stamp) (string, error) {
+	return signStampWith(r.dbHistory, r.stampKey, st)
+}
+func (r *multiRouter) VerifyStamp(p stamp.Parsed) (ids.Stamp, error) {
+	return verifyStampWith(r.dbHistory, r.stampKey, p)
+}
+func (r *multiRouter) ShardMapEpoch() ids.ShardMapEpoch { return r.placement.Epoch }
+func (r *multiRouter) Watches() (WatchRegistry, bool)   { return nil, false }
 
 func (r *multiRouter) DataShards() []Shard {
 	out := make([]Shard, len(r.dataShards))
@@ -408,6 +416,10 @@ func newMultiEnvClocks(t testing.TB, clocks map[string]clock.Clock) *multiEnv {
 	if err != nil {
 		t.Fatalf("NewDatabaseHistory: %v", err)
 	}
+	testKey, err := randomStampSigningKey()
+	if err != nil {
+		t.Fatalf("randomStampSigningKey: %v", err)
+	}
 	router := &multiRouter{
 		meta:       meta,
 		global:     global,
@@ -415,6 +427,7 @@ func newMultiEnvClocks(t testing.TB, clocks map[string]clock.Clock) *multiEnv {
 		byID:       byID,
 		placement:  shardmap.Default(),
 		dbHistory:  opt.Some(testDBHist),
+		stampKey:   opt.Some(testKey),
 	}
 
 	refEnv := newEnv(t, true)

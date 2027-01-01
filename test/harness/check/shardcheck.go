@@ -124,7 +124,7 @@ func MergeShardLayers(byShard map[ids.ShardID]history.Model) (history.Model, []h
 	if hasMeta {
 		for _, k := range slices.Sorted(maps.Keys(meta.Tables)) {
 			kb := []byte(k)
-			if IsCatalogKey(kb) || bytes.HasPrefix(kb, keys.DatabaseId.Tag()) || bytes.HasPrefix(kb, keys.ShardMap.Tag()) || bytes.HasPrefix(kb, keys.IdempotencyKey.Tag()) || bytes.HasPrefix(kb, keys.Job.Tag()) || bytes.HasPrefix(kb, keys.TableJobLease.Tag()) || isMetaJobDataKey(kb) {
+			if IsCatalogKey(kb) || bytes.HasPrefix(kb, keys.DatabaseId.Tag()) || bytes.HasPrefix(kb, keys.StampSigningKey.Tag()) || bytes.HasPrefix(kb, keys.ShardMap.Tag()) || bytes.HasPrefix(kb, keys.IdempotencyKey.Tag()) || bytes.HasPrefix(kb, keys.Job.Tag()) || bytes.HasPrefix(kb, keys.TableJobLease.Tag()) || isMetaJobDataKey(kb) {
 				out.Tables[k] = meta.Tables[k]
 			}
 		}
@@ -379,6 +379,10 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 		case bytes.HasPrefix(key, keys.ShardMap.Tag()):
 			if shardID != shardmap.MetaID {
 				vs = append(vs, ShardViolation("SH-1", "ShardMap key found on non-meta shard %q (%s)", shardID, where))
+			}
+		case bytes.HasPrefix(key, keys.StampSigningKey.Tag()):
+			if shardID != shardmap.MetaID {
+				vs = append(vs, ShardViolation("SH-1", "stamp_signing_key found on non-meta shard %q (%s)", shardID, where))
 			}
 		case IsCatalogKey(key):
 			// Catalog keys live on meta and are replicated to Data Shards.

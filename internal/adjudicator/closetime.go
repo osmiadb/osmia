@@ -237,7 +237,7 @@ func (a *Adjudicator) currentEpoch() ids.ShardMapEpoch {
 
 // entryMeta computes the Entry.CatalogVersion value to encode and the causal
 // CommitPos for the next entry appended while serial is held.
-func (a *Adjudicator) entryMeta(changesCatalog, hasTarget bool, target logentry.LSN, refLSN opt.Val[logentry.LSN]) (entryCatalog logentry.LSN, pos commitrequest.CommitPos) {
+func (a *Adjudicator) entryMeta(changesCatalog, hasTarget bool, target logentry.LSN, refLSN opt.Val[logentry.LSN], stamp ids.Stamp) (entryCatalog logentry.LSN, pos commitrequest.CommitPos) {
 	switch {
 	case hasTarget:
 		entryCatalog = target
@@ -255,6 +255,7 @@ func (a *Adjudicator) entryMeta(changesCatalog, hasTarget bool, target logentry.
 		RefLSN:         refLSN,
 		CatalogVersion: ids.CatalogVersion(posCat),
 		ShardMapEpoch:  a.currentEpoch(),
+		Stamp:          stamp,
 	}
 	return entryCatalog, pos
 }

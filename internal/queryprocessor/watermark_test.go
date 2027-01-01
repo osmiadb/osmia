@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/format/stamp"
 	"github.com/osmiadb/osmia/internal/format/watermark"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -72,11 +73,16 @@ func (a *noCommitPosAdjudicator) Commit(ctx context.Context, req commitrequest.R
 type mutableDBRouter struct {
 	ShardRouter
 	dbHistory atomic.Pointer[opt.Val[ids.DatabaseHistory]]
+	stampKey  opt.Val[stamp.SigningKey]
 	epoch     atomic.Uint64
 }
 
 func newMutableDBRouter(base ShardRouter, dbHistory opt.Val[ids.DatabaseHistory], epoch ids.ShardMapEpoch) *mutableDBRouter {
-	r := &mutableDBRouter{ShardRouter: base}
+	sk, err := randomStampSigningKey()
+	if err != nil {
+		panic(err)
+	}
+	r := &mutableDBRouter{ShardRouter: base, stampKey: opt.Some(sk)}
 	r.dbHistory.Store(&dbHistory)
 	r.epoch.Store(uint64(epoch))
 	return r
@@ -84,6 +90,14 @@ func newMutableDBRouter(base ShardRouter, dbHistory opt.Val[ids.DatabaseHistory]
 
 func (r *mutableDBRouter) DatabaseHistory() opt.Val[ids.DatabaseHistory] {
 	return *r.dbHistory.Load()
+}
+
+func (r *mutableDBRouter) SignStamp(st ids.Stamp) (string, error) {
+	return signStampWith(*r.dbHistory.Load(), r.stampKey, st)
+}
+
+func (r *mutableDBRouter) VerifyStamp(p stamp.Parsed) (ids.Stamp, error) {
+	return verifyStampWith(*r.dbHistory.Load(), r.stampKey, p)
 }
 
 func (r *mutableDBRouter) ShardMapEpoch() ids.ShardMapEpoch {

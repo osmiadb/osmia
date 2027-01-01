@@ -33,7 +33,7 @@ func (a *Adjudicator) detachDropped(ctx context.Context, req commitrequest.Reque
 				return et, run == nil && err == nil, err
 			}
 			if mutations := run.mutations(); len(mutations) > 0 {
-				entryCatalog, pos := a.entryMeta(false, false, 0, opt.None[logentry.LSN]())
+				entryCatalog, pos := a.entryMeta(false, false, 0, opt.None[logentry.LSN](), et.stamp)
 				ticket, err := a.appender.append(ctx, et.stamp, et.date, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, policy, mutations)
 				if err != nil {
 					return et, false, err
@@ -92,7 +92,7 @@ func (a *Adjudicator) promoteDue(ctx context.Context, pre *preloaded, et entryTi
 				}
 				break
 			}
-			entryCatalog, pos := a.entryMeta(false, false, 0, opt.None[logentry.LSN]())
+			entryCatalog, pos := a.entryMeta(false, false, 0, opt.None[logentry.LSN](), et.stamp)
 			ticket, err := a.appender.append(ctx, et.stamp, et.date, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, policy, mutations)
 			if err != nil {
 				return et, opt.None[ids.EpochMicros](), false, err

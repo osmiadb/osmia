@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/format/stamp"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
@@ -95,6 +96,7 @@ type twoShardRouter struct {
 	global    twoShardEntry
 	tenant    twoShardEntry
 	dbHistory opt.Val[ids.DatabaseHistory]
+	stampKey  opt.Val[stamp.SigningKey]
 	epoch     ids.ShardMapEpoch
 	catchUp   func(ctx context.Context, minVer logentry.LSN, shardIDs ...ids.ShardID) error
 }
@@ -118,6 +120,12 @@ func (r *twoShardRouter) Meta() Shard                                   { return
 func (r *twoShardRouter) Global() Shard                                 { return r.global }
 func (r *twoShardRouter) DataShards() []Shard                           { return []Shard{r.tenant} }
 func (r *twoShardRouter) DatabaseHistory() opt.Val[ids.DatabaseHistory] { return r.dbHistory }
+func (r *twoShardRouter) SignStamp(st ids.Stamp) (string, error) {
+	return signStampWith(r.dbHistory, r.stampKey, st)
+}
+func (r *twoShardRouter) VerifyStamp(p stamp.Parsed) (ids.Stamp, error) {
+	return verifyStampWith(r.dbHistory, r.stampKey, p)
+}
 func (r *twoShardRouter) ShardMapEpoch() ids.ShardMapEpoch {
 	if r.epoch == 0 {
 		return shardmap.Default().Epoch
@@ -282,7 +290,11 @@ func startTwoShards(t *testing.T, c twoShards) (*Processor, *Processor, *twoShar
 	if err != nil {
 		t.Fatalf("NewDatabaseHistory: %v", err)
 	}
-	router := &twoShardRouter{dbHistory: opt.Some(dbHist), epoch: shardmap.Default().Epoch}
+	sk, err := randomStampSigningKey()
+	if err != nil {
+		t.Fatalf("randomStampSigningKey: %v", err)
+	}
+	router := &twoShardRouter{dbHistory: opt.Some(dbHist), stampKey: opt.Some(sk), epoch: shardmap.Default().Epoch}
 
 	makeShard := func(id string, c twoShards, ref Ref) *Processor {
 		var e *env

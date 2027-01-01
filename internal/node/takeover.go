@@ -20,6 +20,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/format/stamp"
 	"github.com/osmiadb/osmia/internal/gen/defs/serverexitcodes"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
@@ -332,12 +333,48 @@ func applyWonTakeover(ctx context.Context, n *Node) error {
 	return backup.FinishTakeover(n.records)
 }
 
+func planTakeoverIdentity(v *statemachine.View, identity ids.DatabaseHistory) ([]logentry.Mutation, bool, error) {
+	idKey := keyspace.DatabaseIdKey()
+	idRaw, idFound, idErr := v.Get(idKey)
+	sigKey := keyspace.StampSigningKeyKey()
+	sigRaw, sigFound, sigErr := v.Get(sigKey)
+	if err := errors.Join(idErr, sigErr); err != nil {
+		return nil, false, err
+	}
+	wantID := identity.Bytes()
+	if idFound && bytes.Equal(idRaw, wantID[:]) {
+		if !sigFound {
+			return nil, false, diskerr.Corrupted(errors.New("takeover meta has database_id without stamp_signing_key"))
+		}
+		if _, err := stamp.DecodeSigningKey(sigRaw); err != nil {
+			return nil, false, diskerr.Corrupted(fmt.Errorf("decode stamp signing key from meta: %w", err))
+		}
+		return nil, true, nil
+	}
+	newKey, err := backup.NewDistinctSigningKey(sigRaw)
+	if err != nil {
+		return nil, false, err
+	}
+	rawKey := newKey.Bytes()
+	return []logentry.Mutation{
+		logentry.TablePut{Key: idKey, Value: wantID[:]},
+		logentry.TablePut{Key: sigKey, Value: rawKey[:]},
+	}, false, nil
+}
+
 func commitMetaIdentity(ctx context.Context, n *Node, identity ids.DatabaseHistory) error {
-	key := keyspace.DatabaseIdKey()
-	raw := identity.Bytes()
-	return commitMutationsOnShard(ctx, n, n.meta, []logentry.Mutation{
-		logentry.TablePut{Key: key, Value: raw[:]},
-	}, false)
+	mv, err := n.meta.machine.Views().View()
+	if err != nil {
+		return err
+	}
+	idMuts, already, perr := planTakeoverIdentity(mv, identity)
+	if err := errors.Join(perr, mv.Close()); err != nil {
+		return err
+	}
+	if already {
+		return nil
+	}
+	return commitMutationsOnShard(ctx, n, n.meta, idMuts, false)
 }
 
 func applyRestoredTakeoverJobs(ctx context.Context, n *Node, identity ids.DatabaseHistory) error {
@@ -374,13 +411,20 @@ func applyRestoredTakeoverJobs(ctx context.Context, n *Node, identity ids.Databa
 	if err != nil {
 		return err
 	}
-	jobMuts, perr := backup.PlanMetaJobFixup(mv2, metaSnap, activeLeases)
-	if err := errors.Join(perr, mv2.Close()); err != nil {
+	idMuts, already, ierr := planTakeoverIdentity(mv2, identity)
+	var jobMuts []logentry.Mutation
+	var perr error
+	if ierr == nil {
+		jobMuts, perr = backup.PlanMetaJobFixup(mv2, metaSnap, activeLeases)
+	}
+	if err := errors.Join(ierr, perr, mv2.Close()); err != nil {
 		return err
 	}
-	raw := identity.Bytes()
-	metaMuts := make([]logentry.Mutation, 0, 1+len(jobMuts))
-	metaMuts = append(metaMuts, logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: raw[:]})
+	if already && len(jobMuts) == 0 {
+		return nil
+	}
+	metaMuts := make([]logentry.Mutation, 0, len(idMuts)+len(jobMuts))
+	metaMuts = append(metaMuts, idMuts...)
 	metaMuts = append(metaMuts, jobMuts...)
 	if err := n.hooks.onTakeoverStep(takeoverBeforeIdentity); err != nil {
 		return err

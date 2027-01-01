@@ -93,9 +93,15 @@ func TestApplyPreStartFixupPausesRunningJobs(t *testing.T) {
 			var muts []logentry.Mutation
 			var catVer logentry.LSN
 			if isMeta {
+				sk, serr := NewDistinctSigningKey(nil)
+				if serr != nil {
+					t.Fatal(serr)
+				}
+				rawKey := sk.Bytes()
 				muts = append(muts,
 					logentry.TablePut{Key: keyspace.ShardMapKey(), Value: rawSM},
 					logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: rawOld[:]},
+					logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: rawKey[:]},
 				)
 				muts = append(muts, metaMuts...)
 			} else {

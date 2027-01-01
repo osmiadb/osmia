@@ -1199,7 +1199,7 @@ func TestEmitCompletionSeesTheEventsBeforeTheEntry(t *testing.T) {
 	}
 	e.a.Release(ans.Ticket)
 	at := t0.Add(time.Microsecond)
-	wantPos := commitrequest.CommitPos{LSN: ans.LSN}
+	wantPos := commitrequest.CommitPos{LSN: ans.LSN, Stamp: ids.StampOf(at)}
 	want := []commitrequest.AssignedEmit{
 		{EventID: ops[0].(commitrequest.StreamEmit).Event.EventID, Seq: 1, EmittedAt: at, VisibleAt: at},
 		{EventID: ops[1].(commitrequest.StreamEmit).Event.EventID, Seq: 2, EmittedAt: at, VisibleAt: at},

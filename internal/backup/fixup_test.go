@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/format/stamp"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
@@ -196,9 +197,15 @@ func stageFourShardDB(t *testing.T, oldID ids.DatabaseID, tBase time.Time, bySha
 		var muts []logentry.Mutation
 		var catVer logentry.LSN
 		if isMeta {
+			sk, serr := NewDistinctSigningKey(nil)
+			if serr != nil {
+				t.Fatal(serr)
+			}
+			rawKey := sk.Bytes()
 			muts = append(muts,
 				logentry.TablePut{Key: keyspace.ShardMapKey(), Value: rawSM},
 				logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: rawOld[:]},
+				logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: rawKey[:]},
 			)
 		} else {
 			catVer = 1
@@ -501,6 +508,13 @@ func TestApplyPreStartFixupTwoPassDMLAndLeases(t *testing.T) {
 			wantMetaDB := newHistory.Bytes()
 			if dbErr != nil || !foundDB || !bytes.Equal(rawMetaDB, wantMetaDB[:]) {
 				t.Fatalf("meta database_id = (%x, %v, %v), want %x", rawMetaDB, foundDB, dbErr, wantMetaDB)
+			}
+			rawMetaKey, foundKey, keyErr := metaCheckV.Get(keyspace.StampSigningKeyKey())
+			if keyErr != nil || !foundKey {
+				t.Fatalf("meta stamp_signing_key missing (found=%v err=%v)", foundKey, keyErr)
+			}
+			if _, derr := stamp.DecodeSigningKey(rawMetaKey); derr != nil {
+				t.Fatalf("meta stamp_signing_key invalid: %v", derr)
 			}
 			if err := errorsJoinClose(metaCheckV, metaCheckM); err != nil {
 				t.Fatal(err)

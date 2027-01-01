@@ -1137,6 +1137,10 @@ func newCowMultiFuzzBase(tb testing.TB) *cowMultiFuzzBase {
 	if err != nil {
 		tb.Fatalf("NewDatabaseHistory: %v", err)
 	}
+	testKey, err := randomStampSigningKey()
+	if err != nil {
+		tb.Fatalf("randomStampSigningKey: %v", err)
+	}
 	router := &multiRouter{
 		meta:       byID[ids.ShardID(string(shardmap.MetaID))],
 		global:     byID[ids.ShardID(string(shardmap.GlobalID))],
@@ -1144,6 +1148,7 @@ func newCowMultiFuzzBase(tb testing.TB) *cowMultiFuzzBase {
 		byID:       byID,
 		placement:  placement,
 		dbHistory:  opt.Some(testDBHist),
+		stampKey:   opt.Some(testKey),
 	}
 	qProc, err := Start(context.Background(), Config{
 		Storage:       instrumentedStorage{byID[ids.ShardID(string(shardmap.MetaID))]},
@@ -1265,6 +1270,10 @@ func (b *cowMultiFuzzBase) clone(tb testing.TB) *cowMultiFuzzCluster {
 	if err != nil {
 		tb.Fatalf("NewDatabaseHistory: %v", err)
 	}
+	testKey, err := randomStampSigningKey()
+	if err != nil {
+		tb.Fatalf("randomStampSigningKey: %v", err)
+	}
 	router := &multiRouter{
 		meta:       byID[ids.ShardID(string(shardmap.MetaID))],
 		global:     byID[ids.ShardID(string(shardmap.GlobalID))],
@@ -1272,6 +1281,7 @@ func (b *cowMultiFuzzBase) clone(tb testing.TB) *cowMultiFuzzCluster {
 		byID:       byID,
 		placement:  b.placement,
 		dbHistory:  opt.Some(testDBHist),
+		stampKey:   opt.Some(testKey),
 	}
 	qProc, err := Start(context.Background(), Config{
 		Storage:       instrumentedStorage{byID[ids.ShardID(string(shardmap.MetaID))]},

@@ -121,6 +121,7 @@ var purgeNonTableKindSpans = keys.NewTable(keys.Cases[func(keyspace.Scope) (opt.
 	JobProgress:       noPurgeNonTableSpan,
 	TableJobLease:     noPurgeNonTableSpan,
 	RowCell:           noPurgeNonTableSpan,
+	StampSigningKey:   noPurgeNonTableSpan,
 })
 
 // purgeTenantSpans returns the key spans deleted by PURGE TENANT for tenant

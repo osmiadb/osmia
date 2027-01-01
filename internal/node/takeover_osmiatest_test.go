@@ -3,6 +3,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -14,12 +15,15 @@ import (
 
 	"github.com/osmiadb/osmia/internal/backup"
 	"github.com/osmiadb/osmia/internal/backup/objstore"
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/format/stamp"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
@@ -131,6 +135,111 @@ func TestFirstStartStoppedBetweenEntriesFinishesOnTheNextStart(t *testing.T) {
 func isWonTakeover(s backupfmt.TakeoverState) bool {
 	_, ok := s.(backupfmt.TakeoverWon)
 	return ok
+}
+
+func TestTakeoverRotatesSigningKeyAndIsIdempotentAcrossCrashRetry(t *testing.T) {
+	for _, restored := range []bool{false, true} {
+		name := "non_restored"
+		if restored {
+			name = "restored"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "data")
+			n1, oldDH := seedTakeoverTestDir(t, dir, nil, "")
+			oldKeyBytes := readMetaSigningKey(t, n1)
+			oldKey, err := stamp.DecodeSigningKey(oldKeyBytes[:])
+			if err != nil {
+				t.Fatal(err)
+			}
+			oldStampTok, err := n1.router.SignStamp(100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := n1.Close(context.Background(), true); err != nil {
+				t.Fatal(err)
+			}
+			newDH, recEnv := makeWonRecordFile(t, nil, oldDH, `file dir="/tmp/b"`, restored)
+			if err := os.WriteFile(filepath.Join(dir, backup.RecordFile), recEnv, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			// First start stops right before FinishTakeover after committing 0x24 + 0x2d.
+			stopErr := errors.New("crash before FinishTakeover")
+			h2, _, _ := testHalter()
+			n2, err := Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h2.Stop}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			hook := func(step takeoverStep) error {
+				if step == takeoverBeforeFinish {
+					return stopErr
+				}
+				return nil
+			}
+			n2.hooks.takeoverStep.Store(&hook)
+			if _, err := n2.Lead(t.Context()); !errors.Is(err, stopErr) {
+				_ = n2.Close(context.Background(), false)
+				t.Fatalf("first Lead = %v, want %v", err, stopErr)
+			}
+			lsnBeforeRetry := n2.meta.log.CommittedLSN()
+			rotatedKeyBytes := readMetaSigningKey(t, n2)
+			if bytes.Equal(rotatedKeyBytes[:], oldKeyBytes[:]) {
+				_ = n2.Close(context.Background(), false)
+				t.Fatal("takeover did not rotate stamp_signing_key")
+			}
+			if err := n2.Close(context.Background(), false); err != nil {
+				t.Fatal(err)
+			}
+
+			// Retry start must preserve rotatedKeyBytes and finish takeover.
+			n3, gotDH := seedTakeoverTestDir(t, dir, nil, "")
+			defer func() { _ = n3.Close(context.Background(), true) }()
+			if gotDH != newDH {
+				t.Fatalf("DatabaseHistory after retry = %v, want %v", gotDH, newDH)
+			}
+			if gotKey := readMetaSigningKey(t, n3); gotKey != rotatedKeyBytes {
+				t.Fatal("takeover retry overwrote already-rotated stamp_signing_key")
+			}
+			if gotLSN := n3.meta.log.CommittedLSN(); gotLSN != lsnBeforeRetry {
+				t.Fatalf("takeover retry appended extra Meta entry: lsn=%d, want %d", gotLSN, lsnBeforeRetry)
+			}
+
+			// Router signs and verifies under (newDH, rotatedKey), rejecting old history and old key.
+			newTok, err := n3.router.SignStamp(200)
+			if err != nil {
+				t.Fatal(err)
+			}
+			newParsed, err := stamp.Parse(newTok)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, err := n3.router.VerifyStamp(newParsed); err != nil || got != 200 {
+				t.Fatalf("VerifyStamp(new) = (%d, %v), want (200, nil)", got, err)
+			}
+			oldParsed, err := stamp.Parse(oldStampTok)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := n3.router.VerifyStamp(oldParsed); err == nil {
+				t.Fatal("VerifyStamp(old history) unexpectedly succeeded")
+			} else if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() != reasons.WatermarkInvalid {
+				t.Fatalf("VerifyStamp(old history) = %v, want WATERMARK_INVALID", err)
+			}
+			forgedTok, err := stamp.Encode(newDH, oldKey, 200)
+			if err != nil {
+				t.Fatal(err)
+			}
+			forgedParsed, err := stamp.Parse(forgedTok)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := n3.router.VerifyStamp(forgedParsed); err == nil {
+				t.Fatal("VerifyStamp(old key) unexpectedly succeeded")
+			} else if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() != reasons.InvalidValue {
+				t.Fatalf("VerifyStamp(old key) = %v, want INVALID_VALUE", err)
+			}
+		})
+	}
 }
 
 func TestFirstStartInterruptedWonSupersededRefusesUnreachableStart(t *testing.T) {

@@ -66,6 +66,7 @@ var keyPackages = map[string]string{
 	"active_dml_job":     sharedKeys,
 	"job_data":           sharedKeys,
 	"row_cell":           tableKeys,
+	"stamp_signing_key":  sharedKeys,
 }
 
 func checkKeyPackagesFor(k model.KeyList, packages map[string]string) error {

@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/format/stamp"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -187,6 +188,12 @@ func TestApplyPreStartFixupAuthClearingByMode(t *testing.T) {
 					rawDB, found, gerr := v.Get(keyspace.DatabaseIdKey())
 					if gerr != nil || !found || !bytes.Equal(rawDB, wantNewDBID[:]) {
 						t.Errorf("meta database_id = (%x, %v, %v), want %x", rawDB, found, gerr, wantNewDBID)
+					}
+					rawSig, foundSig, sigErr := v.Get(keyspace.StampSigningKeyKey())
+					if sigErr != nil || !foundSig {
+						t.Errorf("meta stamp_signing_key = (found=%v, err=%v), want present", foundSig, sigErr)
+					} else if _, derr := stamp.DecodeSigningKey(rawSig); derr != nil {
+						t.Errorf("meta stamp_signing_key invalid: %v", derr)
 					}
 					ctrl, cerr := catalog.Get(v.Get).ControlState()
 					if cerr != nil {

@@ -486,6 +486,7 @@ var catalogKeyBuilders = keys.NewTable(keys.Cases[func(uint64) []byte]{
 	ActiveDmlJob:      nil,
 	JobData:           nil,
 	RowCell:           nil,
+	StampSigningKey:   nil,
 })
 
 func catalogKeyFor(k keys.Kind, id uint64) []byte {

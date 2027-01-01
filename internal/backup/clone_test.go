@@ -31,6 +31,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/format/stamp"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
@@ -985,8 +986,14 @@ func makeOfflineSourceDir(t *testing.T, fsys vfs.FS, dir string, dbID ids.Databa
 			issKey := append(slices.Clone(catalog.IssuerSpan().Start), 1)
 			hashKey := append(slices.Clone(catalog.TokenHashSpan().Start), 1)
 			roleKey := append(slices.Clone(catalog.RoleSpan().Start), 1)
+			sk, serr := NewDistinctSigningKey(nil)
+			if serr != nil {
+				t.Fatal(serr)
+			}
+			rawKey := sk.Bytes()
 			muts = []logentry.Mutation{
 				logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: rawDB[:]},
+				logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: rawKey[:]},
 				logentry.TablePut{Key: keyspace.ShardMapKey(), Value: smBytes},
 				logentry.TablePut{Key: tokKey, Value: []byte("tok")},
 				logentry.TablePut{Key: issKey, Value: []byte("iss")},
@@ -1101,8 +1108,14 @@ func makeOfflineSourceDirWithShards(t *testing.T, fsys vfs.FS, dir string, dbID 
 		var muts []logentry.Mutation
 		if sid == shardmap.MetaID {
 			tokKey := append(slices.Clone(catalog.TokenSpan().Start), 1)
+			sk, serr := NewDistinctSigningKey(nil)
+			if serr != nil {
+				t.Fatal(serr)
+			}
+			rawKey := sk.Bytes()
 			muts = []logentry.Mutation{
 				logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: rawDB[:]},
+				logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: rawKey[:]},
 				logentry.TablePut{Key: keyspace.ShardMapKey(), Value: smBytes},
 				logentry.TablePut{Key: tokKey, Value: []byte("tok")},
 			}
@@ -1213,6 +1226,13 @@ func TestCloneLocalOfflineSafetyAndFixup(t *testing.T) {
 	wantMetaDB := res.DatabaseHistory.Bytes()
 	if gerr != nil || !ok || !bytes.Equal(rawMetaDB, wantMetaDB[:]) {
 		t.Fatalf("cloned meta database_id = (%x, %v, %v), want %x", rawMetaDB, ok, gerr, wantMetaDB)
+	}
+	rawMetaKey, okKey, kerr := v.Get(keyspace.StampSigningKeyKey())
+	if kerr != nil || !okKey {
+		t.Fatalf("cloned meta stamp_signing_key missing (ok=%v err=%v)", okKey, kerr)
+	}
+	if _, derr := stamp.DecodeSigningKey(rawMetaKey); derr != nil {
+		t.Fatalf("cloned meta stamp_signing_key invalid: %v", derr)
 	}
 	ctrl, err := catalog.Get(v.Get).ControlState()
 	if err != nil || !ctrl.BackgroundPaused {
@@ -1901,6 +1921,13 @@ func TestCloneRemoteIntegrityMutationsAndDurabilityFaults(t *testing.T) {
 		wantMetaDB := res.DatabaseHistory.Bytes()
 		if gerr != nil || !ok || !bytes.Equal(rawMetaDB, wantMetaDB[:]) {
 			t.Fatalf("cloned remote meta database_id = (%x, %v, %v), want %x", rawMetaDB, ok, gerr, wantMetaDB)
+		}
+		rawMetaKey, okKey, kerr := v.Get(keyspace.StampSigningKeyKey())
+		if kerr != nil || !okKey {
+			t.Fatalf("cloned remote meta stamp_signing_key missing (ok=%v err=%v)", okKey, kerr)
+		}
+		if _, derr := stamp.DecodeSigningKey(rawMetaKey); derr != nil {
+			t.Fatalf("cloned remote meta stamp_signing_key invalid: %v", derr)
 		}
 	}
 

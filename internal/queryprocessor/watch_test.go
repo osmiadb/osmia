@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/format/stamp"
 	"github.com/osmiadb/osmia/internal/format/watermark"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -209,10 +210,15 @@ type watchRouterWrapper struct {
 	reg       WatchRegistry
 	epoch     atomic.Uint64
 	dbHistory opt.Val[ids.DatabaseHistory]
+	stampKey  opt.Val[stamp.SigningKey]
 }
 
 func newWatchRouterWrapper(base ShardRouter, reg WatchRegistry) *watchRouterWrapper {
-	w := &watchRouterWrapper{ShardRouter: base, reg: reg, dbHistory: base.DatabaseHistory()}
+	sk, err := randomStampSigningKey()
+	if err != nil {
+		panic(err)
+	}
+	w := &watchRouterWrapper{ShardRouter: base, reg: reg, dbHistory: base.DatabaseHistory(), stampKey: opt.Some(sk)}
 	w.epoch.Store(uint64(base.ShardMapEpoch()))
 	return w
 }
@@ -222,6 +228,12 @@ func (w *watchRouterWrapper) ShardMapEpoch() ids.ShardMapEpoch {
 	return ids.ShardMapEpoch(w.epoch.Load())
 }
 func (w *watchRouterWrapper) DatabaseHistory() opt.Val[ids.DatabaseHistory] { return w.dbHistory }
+func (w *watchRouterWrapper) SignStamp(st ids.Stamp) (string, error) {
+	return signStampWith(w.dbHistory, w.stampKey, st)
+}
+func (w *watchRouterWrapper) VerifyStamp(p stamp.Parsed) (ids.Stamp, error) {
+	return verifyStampWith(w.dbHistory, w.stampKey, p)
+}
 
 func readAuthSnapshot(t *testing.T, p *Processor) authz.Snapshot {
 	t.Helper()

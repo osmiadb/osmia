@@ -21,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/stamp"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
@@ -998,9 +999,16 @@ func rdErrorMetadata(t *testing.T, e *dberr.Error) map[string]string {
 type rdSharedHistoryRouter struct {
 	ShardRouter
 	dbHistory opt.Val[ids.DatabaseHistory]
+	stampKey  opt.Val[stamp.SigningKey]
 }
 
 func (r rdSharedHistoryRouter) DatabaseHistory() opt.Val[ids.DatabaseHistory] { return r.dbHistory }
+func (r rdSharedHistoryRouter) SignStamp(st ids.Stamp) (string, error) {
+	return signStampWith(r.dbHistory, r.stampKey, st)
+}
+func (r rdSharedHistoryRouter) VerifyStamp(p stamp.Parsed) (ids.Stamp, error) {
+	return verifyStampWith(r.dbHistory, r.stampKey, p)
+}
 
 type rdDirectSnapshot struct {
 	*statemachine.View

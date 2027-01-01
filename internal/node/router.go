@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/format/stamp"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -138,6 +139,14 @@ func (r *nodeRouter) shardForTenantIn(m shardmap.Map, typeID ids.TenantTypeID, t
 
 func (r *nodeRouter) DatabaseHistory() opt.Val[ids.DatabaseHistory] {
 	return r.node.DatabaseHistory()
+}
+
+func (r *nodeRouter) SignStamp(st ids.Stamp) (string, error) {
+	return r.node.dbID.SignStamp(st)
+}
+
+func (r *nodeRouter) VerifyStamp(p stamp.Parsed) (ids.Stamp, error) {
+	return r.node.dbID.VerifyStamp(p)
 }
 
 func (r *nodeRouter) ShardMapEpoch() ids.ShardMapEpoch {

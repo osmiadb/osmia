@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/backup"
 	"github.com/osmiadb/osmia/internal/backup/objstore"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -21,6 +22,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/format/stamp"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -372,6 +374,7 @@ func TestHoldForTakeoverRevertsSendingAndEstimatesFilesReadOnly(t *testing.T) {
 func TestFirstStartAfterWonTakeoverWithoutBackupURL(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "data")
 	n, dh := seedTakeoverTestDir(t, dir, nil, "")
+	oldKey := readMetaSigningKey(t, n)
 	if err := n.Close(context.Background(), true); err != nil {
 		t.Fatal(err)
 	}
@@ -385,6 +388,10 @@ func TestFirstStartAfterWonTakeoverWithoutBackupURL(t *testing.T) {
 	defer func() { _ = n2.Close(context.Background(), true) }()
 	if gotDH != newDH {
 		t.Fatalf("DatabaseHistory after first start = %v, want %v", gotDH, newDH)
+	}
+	rotatedKey := readMetaSigningKey(t, n2)
+	if rotatedKey == oldKey {
+		t.Fatal("takeover did not rotate stamp_signing_key")
 	}
 	rec, err := n2.records.Get()
 	if err != nil {
@@ -402,7 +409,7 @@ func TestFirstStartAfterWonTakeoverWithoutBackupURL(t *testing.T) {
 	if len(rec.Histories) != 1 || rec.Histories[0].URL != `file dir="/tmp/b"` {
 		t.Fatalf("Histories after first start = %+v, want only won destination (old open-start removed)", rec.Histories)
 	}
-	// Verify Meta shard itself carries newDH across restart.
+	// Verify Meta shard itself carries newDH and rotatedKey across restart.
 	if err := n2.Close(context.Background(), true); err != nil {
 		t.Fatal(err)
 	}
@@ -410,6 +417,9 @@ func TestFirstStartAfterWonTakeoverWithoutBackupURL(t *testing.T) {
 	defer func() { _ = n3.Close(context.Background(), true) }()
 	if gotDH3 != newDH {
 		t.Fatalf("DatabaseHistory after restart = %v, want %v", gotDH3, newDH)
+	}
+	if gotKey3 := readMetaSigningKey(t, n3); gotKey3 != rotatedKey {
+		t.Fatal("stamp_signing_key changed across restart after takeover")
 	}
 	_ = shardmap.MetaID
 }
@@ -1197,5 +1207,51 @@ func TestRestoredTakeoverKilledJobFinishedAtUsesWallClock(t *testing.T) {
 	}
 	if killed.FinishedAt != ids.EpochMicrosOf(day0) {
 		t.Fatalf("killed job FinishedAt = %d (%s), want wall clock %d (%s)", killed.FinishedAt, killed.FinishedAt.Time(), ids.EpochMicrosOf(day0), day0)
+	}
+}
+
+func readMetaSigningKey(t *testing.T, n *Node) [stamp.SigningKeySize]byte {
+	t.Helper()
+	mv, err := n.meta.machine.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, found, gerr := mv.Get(keyspace.StampSigningKeyKey())
+	if err := errors.Join(gerr, mv.Close()); err != nil || !found {
+		t.Fatalf("read meta stamp_signing_key: found=%v err=%v", found, err)
+	}
+	sk, err := stamp.DecodeSigningKey(raw)
+	if err != nil {
+		t.Fatalf("decode meta stamp_signing_key: %v", err)
+	}
+	return sk.Bytes()
+}
+
+func TestTakeoverRetryMissingSigningKeyCorrupted(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	n1, oldDH := seedTakeoverTestDir(t, dir, nil, "")
+	newDH, recEnv := makeWonRecordFile(t, nil, oldDH, `file dir="/tmp/b"`, false)
+	rawNew := newDH.Bytes()
+	if err := commitMutationsOnShard(t.Context(), n1, n1.meta, []logentry.Mutation{
+		logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: rawNew[:]},
+		logentry.TableDelete{Key: keyspace.StampSigningKeyKey()},
+	}, false); err != nil {
+		_ = n1.Close(context.Background(), false)
+		t.Fatal(err)
+	}
+	if err := n1.Close(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, backup.RecordFile), recEnv, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h2, _, _ := testHalter()
+	n2, err := Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h2.Stop}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = n2.Close(context.Background(), false) }()
+	if _, err := n2.Lead(t.Context()); !errors.Is(err, diskerr.ErrDataCorrupted) {
+		t.Fatalf("Lead with won 0x24 and missing 0x2d = %v, want ErrDataCorrupted", err)
 	}
 }

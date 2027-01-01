@@ -33,6 +33,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/format/stamp"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -387,17 +388,26 @@ func CheckRestore(in Input) (retErr error) {
 			}
 		}
 	}
+	srcKeyRaw, srcKeyFound, srcKeyErr := readKey(refMachines[shardmap.MetaID], keyspace.StampSigningKeyKey())
+	srcKeyValid := false
+	if srcKeyErr != nil {
+		in.Findings.AddViolation("OP-2", "read source stamp_signing_key from archive meta: %v", srcKeyErr)
+		return nil
+	}
+	if !srcKeyFound {
+		in.Findings.AddViolation("OP-2", "archive meta missing stamp_signing_key")
+	} else if _, derr := stamp.DecodeSigningKey(srcKeyRaw); derr != nil {
+		in.Findings.AddViolation("OP-2", "decode source stamp_signing_key from archive meta: %v", derr)
+	} else {
+		srcKeyValid = true
+	}
+
 	if err := in.NewHistory.Validate(); err != nil {
 		in.Findings.AddViolation("OP-2", "invalid restored database history: %v", err)
 		return nil
 	}
 	if in.NewHistory.Number() != 1 {
 		in.Findings.AddViolation("OP-2", "restored history number = %d, want 1", in.NewHistory.Number())
-	}
-
-	if err := applyModelFixup(refMachines, finalShards, in.NewHistory, in.Mode, in.FixupFinishedAt); err != nil {
-		in.Findings.AddViolation("OP-2", "apply independent fixup model: %v", err)
-		return nil
 	}
 
 	restoredShardsDir := filepath.Join(in.RestoredDir, "shards")
@@ -427,6 +437,46 @@ func CheckRestore(in Input) (retErr error) {
 	restoredMem := vfs.NewMem()
 	wantSeed := make(map[ids.ShardID]logentry.LSN, len(finalShards))
 	restoredOutbox := newRestoredOutboxState()
+
+	if !gotSet[shardmap.MetaID] {
+		return nil
+	}
+	metaSrc := filepath.Join(restoredShardsDir, string(shardmap.MetaID))
+	metaDst := filepath.Join("restored", "shards", string(shardmap.MetaID))
+	if err := copyDirToMem(in.RestoredFS, metaSrc, restoredMem, metaDst); err != nil {
+		return fmt.Errorf("backupcheck: copy shard %q to mem: %w", shardmap.MetaID, err)
+	}
+	gotMeta, err := openInspectMachine(restoredMem, metaDst, true)
+	if err != nil {
+		in.Findings.AddViolation("OP-2", "open restored shard %q: %v", shardmap.MetaID, err)
+		return nil
+	}
+	gotKeyRaw, gotKeyFound, gotKeyErr := readKey(gotMeta, keyspace.StampSigningKeyKey())
+	if gotKeyErr != nil {
+		_ = gotMeta.Close()
+		in.Findings.AddViolation("OP-2", "read restored stamp_signing_key from meta: %v", gotKeyErr)
+		return nil
+	}
+	if !gotKeyFound {
+		_ = gotMeta.Close()
+		in.Findings.AddViolation("OP-2", "restored meta missing stamp_signing_key")
+		return nil
+	}
+	restoredKey, kerr := stamp.DecodeSigningKey(gotKeyRaw)
+	if kerr != nil {
+		_ = gotMeta.Close()
+		in.Findings.AddViolation("OP-2", "decode restored stamp_signing_key from meta: %v", kerr)
+		return nil
+	}
+	if srcKeyValid && bytes.Equal(gotKeyRaw, srcKeyRaw) {
+		in.Findings.AddViolation("OP-2", "restored stamp_signing_key matches source stamp_signing_key")
+	}
+
+	if err := applyModelFixup(refMachines, finalShards, in.NewHistory, restoredKey, in.Mode, in.FixupFinishedAt); err != nil {
+		_ = gotMeta.Close()
+		in.Findings.AddViolation("OP-2", "apply independent fixup model: %v", err)
+		return nil
+	}
 
 	prefix, hasPrefix := in.Prefix.Get()
 	var preSend *preSendVerifier
@@ -463,15 +513,22 @@ func CheckRestore(in Input) (retErr error) {
 		if !gotSet[sid] {
 			continue
 		}
-		src := filepath.Join(restoredShardsDir, string(sid))
 		dst := filepath.Join("restored", "shards", string(sid))
-		if err := copyDirToMem(in.RestoredFS, src, restoredMem, dst); err != nil {
-			return fmt.Errorf("backupcheck: copy shard %q to mem: %w", sid, err)
-		}
-		gotM, err := openInspectMachine(restoredMem, dst, sid == shardmap.MetaID)
-		if err != nil {
-			in.Findings.AddViolation("OP-2", "open restored shard %q: %v", sid, err)
-			continue
+		var gotM *statemachine.Machine
+		if sid == shardmap.MetaID {
+			gotM = gotMeta
+		} else {
+			src := filepath.Join(restoredShardsDir, string(sid))
+			if err := copyDirToMem(in.RestoredFS, src, restoredMem, dst); err != nil {
+				_ = gotMeta.Close()
+				return fmt.Errorf("backupcheck: copy shard %q to mem: %w", sid, err)
+			}
+			var oerr error
+			gotM, oerr = openInspectMachine(restoredMem, dst, false)
+			if oerr != nil {
+				in.Findings.AddViolation("OP-2", "open restored shard %q: %v", sid, oerr)
+				continue
+			}
 		}
 		compareShard(in.Findings, sid, refMachines[sid], gotM, restoredMem, dst)
 		if sid == shardmap.MetaID {

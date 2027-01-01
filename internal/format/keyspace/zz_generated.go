@@ -589,6 +589,12 @@ func JobDataSpan(scope Scope) (Span, error) {
 	return span, nil
 }
 
+// StampSigningKeyKey returns the key of the kind stamp_signing_key.
+func StampSigningKeyKey() []byte {
+	key := keys.StampSigningKey.Tag()
+	return key
+}
+
 // Group returns the length of the prefix of key that names the group of key
 // in the storage engine: the tag of the kind of key and the first part after
 // the tag. So the rows of one table are one group, and the entries of the

@@ -22,8 +22,6 @@ var scheduleSettingSpecs = systemviews.SchedulesSettings[Setting]{
 	RetryDelayMax:      Setting{Name: "retry_delay_max", Kind: Interval, NullIsInvalidValue: true, Mutable: true, Min: catalog.ConsumerRetryDelayMinMicros, Max: catalog.ConsumerRetryDelayMaxMicros, Default: seconds(5 * 60)},
 	DeadLetterMaxAge:   Setting{Name: "dead_letter_max_age", Kind: Interval, Nullable: true, Mutable: true, Min: catalog.DeadLetterMaxAgeMinMicros, Default: Value{Null: true}},
 	DeadLetterMaxBytes: Setting{Name: "dead_letter_max_bytes", Kind: ByteSize, Nullable: true, Mutable: true, Min: catalog.DeadLetterMaxSizeMinBytes, Default: Value{Null: true}},
-	CompletedMaxAge:    Setting{Name: "completed_max_age", Kind: Interval, NullIsInvalidValue: true, Mutable: true, Default: seconds(int64(catalog.ScheduleCompletedMaxAgeDefaultMicros / 1_000_000))},
-	CompletedMaxBytes:  Setting{Name: "completed_max_bytes", Kind: ByteSize, NullIsInvalidValue: true, Mutable: true, Min: int64(catalog.CompletedMaxSizeMinBytes), Default: Value{Size: catalog.CompletedMaxSizeDefaultBytes}},
 }
 
 // Schedule is the settings of a Schedule written by CREATE SCHEDULE and ALTER
@@ -42,8 +40,6 @@ var Schedule = Schema{
 		scheduleSettingSpecs.RetryDelayMax,
 		scheduleSettingSpecs.DeadLetterMaxAge,
 		scheduleSettingSpecs.DeadLetterMaxBytes,
-		scheduleSettingSpecs.CompletedMaxAge,
-		scheduleSettingSpecs.CompletedMaxBytes,
 	},
 }
 

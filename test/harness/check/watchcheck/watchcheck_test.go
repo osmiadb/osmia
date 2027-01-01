@@ -164,7 +164,6 @@ func TestRawTimelineRetainsCatSyncAndNoCrossShardEpochLeak(t *testing.T) {
 	tbl := testTable(42, false, catalog.Column{ID: 1, Name: "id", Type: types.Of(types.Int64)})
 	statKey := append(bytes.Clone(keys.StatementStats.Tag()), "s1"...)
 	tenantStatKey := append(bytes.Clone(keys.TenantStats.Tag()), "t1"...)
-	compKey := append(bytes.Clone(keys.CompletedEvent.Tag()), "c1"...)
 	jobProgKey := append(bytes.Clone(keys.JobProgress.Tag()), "j1"...)
 	sm := shardmap.Default()
 	sm.Epoch = 9
@@ -178,7 +177,6 @@ func TestRawTimelineRetainsCatSyncAndNoCrossShardEpochLeak(t *testing.T) {
 		mustEncodeEntry(t, shardmap.GlobalID, 2, 1, t0.Add(time.Second),
 			logentry.TablePut{Key: statKey, Value: []byte{1}},
 			logentry.TablePut{Key: tenantStatKey, Value: []byte{2}},
-			logentry.TablePut{Key: compKey, Value: []byte{3}},
 			logentry.TablePut{Key: jobProgKey, Value: []byte{4}},
 		),
 		mustEncodeEntry(t, shardmap.GlobalID, 3, 1, t0.Add(2*time.Second), encodeRowPut(t, tbl, 1, types.Int64Value(1))),

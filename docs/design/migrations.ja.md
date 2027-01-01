@@ -243,7 +243,7 @@ osmia migrate diff drop_balance --drop accounts.balance    # リリース 2
 
 | 注意 | 対象の文 |
 | --- | --- |
-| `data_loss`（データが消える） | `DROP TABLE`、`DROP COLUMN`、`DROP STREAM`、`DROP QUEUE`、`DROP CONSUMER`、`DROP SCHEDULE`、`TRUNCATE`、`DELETE`、`PURGE TENANT`、テーブルの行・列の `TTL` の新規設定または変更、Stream・Queue・Schedule・DLQ・完了記録の保持期間や容量上限を短くする変更（無期限 `NULL` から上限ありへの変更を含む） |
+| `data_loss`（データが消える） | `DROP TABLE`、`DROP COLUMN`、`DROP STREAM`、`DROP QUEUE`、`DROP CONSUMER`、`DROP SCHEDULE`、`TRUNCATE`、`DELETE`、`PURGE TENANT`、テーブルの行・列の `TTL` の新規設定または変更、Stream・Queue・Schedule・DLQ の保持期間や容量上限を短くする変更（無期限 `NULL` から上限ありへの変更を含む） |
 | `data_dependent`（既存の行によって失敗する） | 強制リンク（`LINK ... ENFORCED`）・ユニーク制約・`CHECK` 制約・既存のテーブルへの削除フックの追加、`NULL` を許さないようにする変更、`STRING` から `STRING` 基底のテナント型への変更、DML のジョブ |
 | `incompatible`（古い版のアプリの文が失敗する） | `DROP`、`RENAME`、リンクと制約の追加、`REVOKE`、`DROP EXPRESSION` |
 

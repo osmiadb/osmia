@@ -30,14 +30,12 @@ func setupDeleteHookTarget(t *testing.T, tx *memTxn, nsID catalog.ObjectID, nsNa
 	q = &catalog.Queue{
 		ID: 201,
 		DeliveryPolicy: catalog.DeliveryPolicy{
-			MaxInflight:      opt.Some[uint64](16),
-			AckWait:          30_000_000,
-			MaxDeliver:       20,
-			MaxDefer:         100,
-			RetryDelayMin:    1_000_000,
-			RetryDelayMax:    300_000_000,
-			CompletedMaxAge:  opt.Some(catalog.ConsumerCompletedMaxAgeDefaultMicros),
-			CompletedMaxSize: opt.Some(catalog.CompletedMaxSizeDefaultBytes),
+			MaxInflight:   opt.Some[uint64](16),
+			AckWait:       30_000_000,
+			MaxDeliver:    20,
+			MaxDefer:      100,
+			RetryDelayMin: 1_000_000,
+			RetryDelayMax: 300_000_000,
 		},
 	}
 	if err := CreateQueue(tx, nsID, qName, nsName+"."+qName, q); err != nil {

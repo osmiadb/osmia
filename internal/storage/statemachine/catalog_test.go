@@ -480,7 +480,6 @@ var catalogKeyBuilders = keys.NewTable(keys.Cases[func(uint64) []byte]{
 	ControlState:      func(uint64) []byte { return keyspace.ControlStateKey() },
 	DatabaseId:        nil,
 	TenantStats:       nil,
-	CompletedEvent:    nil,
 	JobProgress:       nil,
 	TenantJob:         nil,
 	TableJobLease:     nil,

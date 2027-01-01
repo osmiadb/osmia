@@ -44,12 +44,6 @@ type Queue struct {
 // Object returns the kind and the ID of the Queue.
 func (q *Queue) Object() NameTarget { return NameTarget{Kind: KindQueue, ID: q.ID} }
 
-// EffectiveCompletedMaxAge returns the completed_max_age of q, falling back
-// to ConsumerCompletedMaxAgeDefaultMicros when unset.
-func (q *Queue) EffectiveCompletedMaxAge() ids.DurationMicros {
-	return q.CompletedMaxAgeOr(ConsumerCompletedMaxAgeDefaultMicros)
-}
-
 // Limits returns the limits of the events of q: a Queue rejects an event
 // that a size limit has no room for.
 func (q *Queue) Limits() Limits {
@@ -138,8 +132,6 @@ func queueMessage(q *Queue) (*internalv1.QueueDescriptor, error) {
 
 		HasDeadLetterMaxSizePerTenant:   q.DeadLetterMaxSizePerTenant.IsSome(),
 		DeadLetterMaxSizePerTenantBytes: orZero(q.DeadLetterMaxSizePerTenant),
-		CompletedMaxAgeMicros:           new(int64(q.EffectiveCompletedMaxAge())),
-		CompletedMaxSizeBytes:           new(q.EffectiveCompletedMaxSize()),
 		IncomingDeleteHooks:             incomingDeleteHookMessages(q.IncomingDeleteHooks),
 	}, nil
 }
@@ -165,7 +157,7 @@ func queue(id ObjectID, msg *internalv1.QueueDescriptor) (*Queue, error) {
 	if err != nil {
 		return nil, err
 	}
-	policy, err := deliveryPolicy(owner, msg, ConsumerCompletedMaxAgeDefaultMicros, msg.CompletedMaxAgeMicros, msg.CompletedMaxSizeBytes)
+	policy, err := deliveryPolicy(owner, msg)
 	if err != nil {
 		return nil, err
 	}

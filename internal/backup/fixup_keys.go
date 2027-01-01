@@ -48,7 +48,6 @@ var clearedOnClone = keys.NewTable(keys.Cases[bool]{
 	ControlState:      false,
 	DatabaseId:        false,
 	TenantStats:       false,
-	CompletedEvent:    false,
 	JobProgress:       false,
 	TenantJob:         false,
 	TableJobLease:     false,

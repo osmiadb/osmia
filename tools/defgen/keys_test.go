@@ -20,7 +20,7 @@ func TestGeneratesTheTagAndTheEndOfEachKind(t *testing.T) {
 		`{name: "table_row", tag: "\x01", end: "\x02", catalog: false},`,
 		`{name: "index_entry", tag: "\x02\xff", end: "\x03", catalog: false},`,
 		`{name: "descriptor", tag: "\b", end: "\t", catalog: true},`,
-		"var kinds = []Kind{TableRow, IndexEntry, UniqueEntry, AutoIncrement, IdempotencyKey, Job, StatementStats, Descriptor, Name, IdCounter, ConsumerState, Role, Grant, Token, Issuer, TokenHash, ClusterState, StreamEnd, ColumnarPart, ColumnarWatermark, ShardMap, RowIdCounter, RowIdMap, ColumnarMark, StreamEvent, StreamMeta, ScheduleState, TenantFence, OutboxMeta, OutboxPayload, InboxDedup, RetiredDedup, ControlState, DatabaseId, TenantStats, CompletedEvent, JobProgress, TenantJob, TableJobLease, ActiveDmlJob, JobData, RowCell}",
+		"var kinds = []Kind{TableRow, IndexEntry, UniqueEntry, AutoIncrement, IdempotencyKey, Job, StatementStats, Descriptor, Name, IdCounter, ConsumerState, Role, Grant, Token, Issuer, TokenHash, ClusterState, StreamEnd, ColumnarPart, ColumnarWatermark, ShardMap, RowIdCounter, RowIdMap, ColumnarMark, StreamEvent, StreamMeta, ScheduleState, TenantFence, OutboxMeta, OutboxPayload, InboxDedup, RetiredDedup, ControlState, DatabaseId, TenantStats, JobProgress, TenantJob, TableJobLease, ActiveDmlJob, JobData, RowCell}",
 	} {
 		if !strings.Contains(src, line) {
 			t.Errorf("the generated Go code does not contain %q:\n%s", line, src)
@@ -112,7 +112,7 @@ func TestRejectsABrokenListOfKeys(t *testing.T) {
 		{
 			name: "a uint16 part whose name gives no Go type",
 			edit: edit(`parts: "bucket ID"`, `parts: "slot ID"`),
-			want: `defs/keys.txtpb: item 37: the part "slot ID" of the kind "job_progress" has the encoding uint16, and its name gives no Go type; name a field that the generator knows, or add the name to the generator`,
+			want: `defs/keys.txtpb: item 36: the part "slot ID" of the kind "job_progress" has the encoding uint16, and its name gives no Go type; name a field that the generator knows, or add the name to the generator`,
 		},
 		{
 			name: "a uuid part whose name gives no Go type",

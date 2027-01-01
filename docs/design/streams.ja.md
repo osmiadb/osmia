@@ -147,7 +147,7 @@ EMIT [ASYNC] INTO <stream|queue> [ (<列>, ...) VALUES (<式>, ...), ... ]
   * 句の値はすべて式であり、パラメータも関数も使える。`FROM` があるときは、`VALUES`、`ORDERING KEY`、`HEADERS`、`VISIBLE AT` / `VISIBLE AFTER`、`NAMED` のすべての式から `FROM` の列を参照できる。
 * 書いた `HEADERS`、`VISIBLE AT`、`VISIBLE AFTER` の値に `NULL` が渡った場合はエラー（`INVALID_VALUE`）とする。任意句の `ORDERING KEY` または `NAMED` に `NULL` が渡った場合は、そのイベントでは指定なし（名前なし、`ON CONFLICT` も働かない）として扱う。
 * `EMIT` は、出したイベントの件数を返す（[文の結果](sql.ja.md#文の結果)）。
-* 同期 `EMIT INTO` の `RETURNING` には、[Stream を読む](#stream-を読む)のシステム列 8 列、`_receipt`（`Nullable(STRING)`）、およびその対象の定義列を書ける（`RETURNING *` はこの順に並べる）。出したイベントごとに 1 行を返す。`ON CONFLICT IGNORE` または [`ON ROW ERROR SKIP`](sql.ja.md#行単位エラーの捕捉とスキップon-row-error-skip) で出さなかったイベントの行は返さない（返した各行と元の入力位置の対応は `StepResult.returned_row_indices` で返す。[文の結果](sql.ja.md#文の結果)）。`_receipt` は、`VISIBLE AT` または `VISIBLE AFTER` を指定したときに発行した文字列を返し、どちらも指定しないときは `NULL` を返す。`_caused_by` には同じトランザクションの中で決着（`ACK`・`NAK`・`DEFER`・`TERM`）した Consumer または Queue の配信の重複のない `_event_id` が決着順に自動で入る（[完了したイベントの記録と因果リンク](consumers.ja.md#完了したイベントの記録と因果リンク)）。
+* 同期 `EMIT INTO` の `RETURNING` には、[Stream を読む](#stream-を読む)のシステム列 8 列、`_receipt`（`Nullable(STRING)`）、およびその対象の定義列を書ける（`RETURNING *` はこの順に並べる）。出したイベントごとに 1 行を返す。`ON CONFLICT IGNORE` または [`ON ROW ERROR SKIP`](sql.ja.md#行単位エラーの捕捉とスキップon-row-error-skip) で出さなかったイベントの行は返さない（返した各行と元の入力位置の対応は `StepResult.returned_row_indices` で返す。[文の結果](sql.ja.md#文の結果)）。`_receipt` は、`VISIBLE AT` または `VISIBLE AFTER` を指定したときに発行した文字列を返し、どちらも指定しないときは `NULL` を返す。`_caused_by` には同じトランザクションの中で決着（`ACK`・`NAK`・`DEFER`・`TERM`）した Consumer または Queue の配信の重複のない `_event_id` が決着順に自動で入る（[因果リンク](consumers.ja.md#因果リンク)）。
 * 同期 `EMIT INTO` の `_seq`、`_emitted_at`、`_visible_at`、および `_caused_by` は、コミットのときに決まる。一括トランザクション（`ExecuteTx`）では、`RETURNING` はコミットのときの確定値を返す。対話型トランザクション（`TransactionRequest.execute`）では、この 4 つの列（およびそれらを含む `RETURNING *`）を `RETURNING` に書けない（`INVALID_REQUEST`。[対話型トランザクションの結果](transactions.ja.md#対話型トランザクションの結果)）。`_event_id`、`_ordering_key`、`_name`、`_headers`、`_receipt`、および定義列は、対話型トランザクションでも `RETURNING` に書ける。
 * `FROM` で複数のイベントを出す場合の順序は `ORDER BY` で決める。`ORDER BY` がなければ順序は不定とする。
 * テーブルの[削除フック](tables.ja.md#行の削除で発行するイベントon-delete-emit-into)が発行するイベントは、行を削除したトランザクションの同期 `EMIT INTO` と同じ規則で格納する。`_caused_by` も同じ規則で決まり、行の TTL による削除で発行したイベントでは空配列 `[]` とする。
@@ -296,11 +296,9 @@ ORDER BY e._seq;
 | Stream または Queue のまだ見えていない、時刻指定のイベント | `FROM scheduled_events(<stream\|queue>)` | `Query`、`ExecuteTx`、`Transaction`、`Watch` |
 | Consumer または Queue の未決着の可視イベント（待機・配信中・再配信待ち・先送り待ち） | `FROM unsettled_events(<consumer\|queue>)`（[未決着イベントを読む](consumers.ja.md#未決着イベントを読む)、[Queue を読む](queues.ja.md#queue-を読む)） | `Query`、読み取り専用の `ExecuteTx` / `Transaction` |
 | Consumer または Queue の DLQ | `FROM dead_letters(<consumer\|queue>)`（[DLQ](consumers.ja.md#dlq)） | `Query`、`ExecuteTx`、`Transaction`、`Watch` |
-| Consumer または Queue が完了・DLQ 隔離したイベントの終結記録（ペイロードなし） | `FROM completed_events(<consumer\|queue>)`（[完了したイベントの記録と因果リンク](consumers.ja.md#完了したイベントの記録と因果リンク)） | `Query`、読み取り専用の `ExecuteTx` / `Transaction` |
+Schedule のティックも、`unsettled_events(<schedule>)` と `dead_letters(<schedule>)` で同じ RPC から読める。列の並びは [Schedule の受け取りと決着](schedules.ja.md#受け取りと決着)にある。
 
-Schedule のティックも、`unsettled_events(<schedule>)`、`dead_letters(<schedule>)`、`completed_events(<schedule>)` で同じ RPC から読める。列の並びは [Schedule の受け取りと決着](schedules.ja.md#受け取りと決着)にある。
-
-すべてのイベント読み取り面は、**`_` で始まるシステム列を固定の順で先頭に並べ、保持している利用者定義の列（`TENANT KEY` の列を含む）を DDL の定義順でその後ろに並べる**という単一の列順規則に従う。ペイロードを持つ 4 つの読み取り面（`FROM <stream>`、`scheduled_events(<stream|queue>)`、`unsettled_events(<consumer|queue>)`、`dead_letters(<consumer|queue>)`）は、次の共通の基本システム列 8 列（面ごとに固有の追加システム列がある場合はその直後）の後ろに対象 Stream または Queue のすべての定義列を返し、ペイロードを持たない `completed_events(<consumer|queue>)` は 8 個の終結システム列の後ろに `TENANT KEY` の列（宣言している場合のみ）を返す。暗黙の `_tenant` システム列は持たず、`_` で始まる列名は DB が予約しているため（[名前の規則](limits.ja.md#名前の規則)）、利用者が定義する列名とは決して衝突しない。
+すべてのイベント読み取り面は、**`_` で始まるシステム列を固定の順で先頭に並べ、保持している利用者定義の列（`TENANT KEY` の列を含む）を DDL の定義順でその後ろに並べる**という単一の列順規則に従う。4 つの読み取り面（`FROM <stream>`、`scheduled_events(<stream|queue>)`、`unsettled_events(<consumer|queue>)`、`dead_letters(<consumer|queue>)`）は、次の共通の基本システム列 8 列（面ごとに固有の追加システム列がある場合はその直後）の後ろに対象 Stream または Queue のすべての定義列を返す。暗黙の `_tenant` システム列は持たず、`_` で始まる列名は DB が予約しているため（[名前の規則](limits.ja.md#名前の規則)）、利用者が定義する列名とは決して衝突しない。
 
 | システム列 | 型 | 内容 |
 | --- | --- | --- |
@@ -311,10 +309,10 @@ Schedule のティックも、`unsettled_events(<schedule>)`、`dead_letters(<sc
 | `_ordering_key` | `Nullable(STRING)` | 順序キー。付けていなければ `NULL` |
 | `_name` | `Nullable(STRING)` | `NAMED` で付けた名前（`EMIT ASYNC INTO` では常に `NULL`） |
 | `_headers` | `Map(STRING, STRING)` | 利用者が付与した[ヘッダ](#ヘッダ) |
-| `_caused_by` | `Array(UUID)` | 送信元トランザクションの中で決着した Consumer または Queue の配信の重複のない `_event_id` の並び（決着順、なければ空配列 `[]`。[完了したイベントの記録と因果リンク](consumers.ja.md#完了したイベントの記録と因果リンク)） |
+| `_caused_by` | `Array(UUID)` | 送信元トランザクションの中で決着した Consumer または Queue の配信の重複のない `_event_id` の並び（決着順、なければ空配列 `[]`。[因果リンク](consumers.ja.md#因果リンク)） |
 
 * `SELECT` は読むだけで、配信や決着の状態には影響しない。
-* **書き込みトランザクションで読める面と読み取り専用の観測面：** `FROM <stream>`、`scheduled_events(<stream|queue>)`、`dead_letters(<consumer|queue>)` は、並行ワーカーの通常の配信・`EXTEND`・`ACK` で変化せず、予約の取り消しや DLQ の再投入・順序キー検査など書き込みトランザクション内で原子的に参照する用途を持つため、`Query`・`ExecuteTx`・`Transaction`・`Watch` のいずれからも読める。一方、並行ワーカーの稼働やリングバッファ回収によって絶えず変化する消費進行の観測面（`unsettled_events(<consumer|queue>)`、`completed_events(<consumer|queue>)`）は、読み書きトランザクションとの `TX_CONFLICT` や有界リングバッファを用いた誤った冪等判定を構造的に防ぐため、**読み取り専用の `Query` RPC および `read_only = true` の[読み取り専用のトランザクション](transactions.ja.md#読み取り専用のトランザクション)（`ExecuteTx` および `Transaction`）専用**とする（`read_only = false` の `ExecuteTx` / `Transaction` または `Watch` の文の中で参照した場合はサブクエリや `WITH` 内を含め `INVALID_REQUEST` とする。[未決着イベントを読む](consumers.ja.md#未決着イベントを読む)）。
+* **書き込みトランザクションで読める面と読み取り専用の観測面：** `FROM <stream>`、`scheduled_events(<stream|queue>)`、`dead_letters(<consumer|queue>)` は、並行ワーカーの通常の配信・`EXTEND`・`ACK` で変化せず、予約の取り消しや DLQ の再投入・順序キー検査など書き込みトランザクション内で原子的に参照する用途を持つため、`Query`・`ExecuteTx`・`Transaction`・`Watch` のいずれからも読める。一方、並行ワーカーの稼働によって絶えず変化する消費進行の観測面（`unsettled_events(<consumer|queue>)`）は、読み書きトランザクションとの `TX_CONFLICT` を構造的に防ぐため、**読み取り専用の `Query` RPC および `read_only = true` の[読み取り専用のトランザクション](transactions.ja.md#読み取り専用のトランザクション)（`ExecuteTx` および `Transaction`）専用**とする（`read_only = false` の `ExecuteTx` / `Transaction` または `Watch` の文の中で参照した場合はサブクエリや `WITH` 内を含め `INVALID_REQUEST` とする。[未決着イベントを読む](consumers.ja.md#未決着イベントを読む)）。
 * トランザクションの中の `FROM <stream>`、`scheduled_events()`、`dead_letters()`（ならびに `Query` および読み取り専用トランザクションのすべての読み取り面）は、スナップショットの時点の状態（およびそのスナップショットのカタログ版の列定義）を読む。スナップショットの後に見えるようになったイベント（スナップショット後に Outbox から到着したイベントを含む）は、その読み取りには現れない。
 * イベントと消費窓口への操作（`EMIT`、`CANCEL`、決着、`INSERT INTO dead_letters()`、`REDRIVE`、`DELETE FROM dead_letters()`、`TRUNCATE STREAM`、`TRUNCATE QUEUE`、`PURGE TENANT`）の結果は、コミットのときに効く。同じトランザクションの中の読み取りには現れない。イベントの `_seq`、`_emitted_at`、`_visible_at`、`_dead_lettered_at` が、コミット（または Outbox 配送確定）のときに決まるためである。
 * ただし、`NAMED` の衝突の判定と `CANCEL` の対象には、同じトランザクションで同期 `EMIT INTO` したイベントを含める。

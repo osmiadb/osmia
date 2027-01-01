@@ -15,7 +15,6 @@ import (
 	"github.com/osmiadb/osmia/test/harness"
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/check/authcheck"
-	"github.com/osmiadb/osmia/test/harness/check/completedcheck"
 	"github.com/osmiadb/osmia/test/harness/check/fencecheck"
 	"github.com/osmiadb/osmia/test/harness/check/statscheck"
 	"github.com/osmiadb/osmia/test/harness/check/watchcheck"
@@ -376,9 +375,6 @@ func TestShortRun(t *testing.T) {
 	all.Add(faults.Scenes)
 	if all[statscheck.SceneStatsReadOK] == 0 {
 		t.Errorf("stats_read_ok scene count is 0; statscheck read verification did not run")
-	}
-	if all[completedcheck.SceneCompletedEventsReadOK] == 0 {
-		t.Errorf("completed_events_read_ok scene count is 0; completedcheck read verification did not run")
 	}
 	if all[watchcheck.SceneCausalReadChecked] == 0 {
 		t.Errorf("watch_causal_read_checked scene count is 0; watchcheck WT-1 verification did not run")

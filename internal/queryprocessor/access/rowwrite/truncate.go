@@ -118,7 +118,6 @@ var purgeNonTableKindSpans = keys.NewTable(keys.Cases[func(keyspace.Scope) (opt.
 	RetiredDedup:      noPurgeNonTableSpan,
 	ControlState:      noPurgeNonTableSpan,
 	DatabaseId:        noPurgeNonTableSpan,
-	CompletedEvent:    noPurgeNonTableSpan,
 	JobProgress:       noPurgeNonTableSpan,
 	TableJobLease:     noPurgeNonTableSpan,
 	RowCell:           noPurgeNonTableSpan,

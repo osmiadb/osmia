@@ -76,7 +76,6 @@ var authKeyKinds = keys.NewTable(keys.Cases[authKeyKind]{
 	ControlState:      authKeyOther,
 	DatabaseId:        authKeyOther,
 	TenantStats:       authKeyOther,
-	CompletedEvent:    authKeyOther,
 	JobProgress:       authKeyOther,
 	TenantJob:         authKeyOther,
 	TableJobLease:     authKeyOther,

@@ -494,7 +494,6 @@ func (w opWants) VisitConsumerSettle(op commitrequest.ConsumerSettle) error {
 			w.l.WantPoint(key)
 		}
 	}
-	wantCompletedSettle(w.l, op)
 	return nil
 }
 

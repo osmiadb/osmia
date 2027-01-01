@@ -551,7 +551,6 @@ const (
 	eventTableScheduled
 	eventTableDeadLetters
 	eventTableUnsettled
-	eventTableCompleted
 )
 
 type eventTableClassifier struct{}
@@ -565,9 +564,6 @@ func (eventTableClassifier) DeadLetters(functions.Signature) eventTableKind {
 }
 func (eventTableClassifier) UnsettledEvents(functions.Signature) eventTableKind {
 	return eventTableUnsettled
-}
-func (eventTableClassifier) CompletedEvents(functions.Signature) eventTableKind {
-	return eventTableCompleted
 }
 
 var eventTableKinds = functions.TableKernels[eventTableKind](eventTableClassifier{})
@@ -640,7 +636,7 @@ func (w *privilegeWalker) walkTableRef(ref syntax.TableRef, rels []survivingRel,
 							if found {
 								return rel, true, nil
 							}
-						case eventTableDeadLetters, eventTableUnsettled, eventTableCompleted:
+						case eventTableDeadLetters, eventTableUnsettled:
 							eventArg = name
 							rel, found, err := w.resolveObject(name, r.Alias, evKind, catalog.KindConsumer, catalog.KindQueue, catalog.KindSchedule)
 							if err != nil {
@@ -767,8 +763,6 @@ func (w *privilegeWalker) loadRelSchema(target catalog.NameTarget, evKind eventT
 		sysCols = (catalog.DeadLetters{Kind: target.Kind}).DeadLetterColumns()
 	case eventTableUnsettled:
 		sysCols = (catalog.DeadLetters{Kind: target.Kind}).UnsettledColumns()
-	case eventTableCompleted:
-		sysCols = catalog.CompletedSystemColumns()
 	case eventTableNone:
 	}
 
@@ -803,19 +797,11 @@ func (w *privilegeWalker) loadRelSchema(target catalog.NameTarget, evKind eventT
 		}
 	}
 	if ev != nil {
-		if evKind == eventTableCompleted {
-			if ev.HasTenant() {
-				if pos, ok := ev.ColumnIndex(ev.TenantColumn); ok {
-					userCols = []catalog.Column{ev.Columns[pos]}
-				}
-			}
-		} else {
-			if sysCols == nil {
-				sysCols = catalog.EventSystemColumns()
-			}
-			userCols = ev.Columns
-			list = ev.Links
+		if sysCols == nil {
+			sysCols = catalog.EventSystemColumns()
 		}
+		userCols = ev.Columns
+		list = ev.Links
 	}
 	if n := len(sysCols) + len(userCols); n > 0 {
 		cols = make(map[string]struct{}, n)

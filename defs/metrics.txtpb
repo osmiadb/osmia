@@ -582,26 +582,6 @@ metrics {
   nodes: METRIC_NODES_LEADER
 }
 metrics {
-  name: "osmia_completed_events"
-  type: METRIC_TYPE_GAUGE
-  labels: "shard_id"
-  labels: "object_type"
-  labels: "schema_name"
-  labels: "object_name"
-  description: "The number of the completed-event records kept now"
-  nodes: METRIC_NODES_LEADER
-}
-metrics {
-  name: "osmia_completed_size_bytes"
-  type: METRIC_TYPE_GAUGE
-  labels: "shard_id"
-  labels: "object_type"
-  labels: "schema_name"
-  labels: "object_name"
-  description: "The size of the completed-event records kept now, in bytes"
-  nodes: METRIC_NODES_LEADER
-}
-metrics {
   name: "osmia_dead_letter_dropped_events_total"
   type: METRIC_TYPE_COUNTER
   labels: "object_type"
@@ -855,3 +835,5 @@ retired: "osmia_consumer_paused"
 retired: "osmia_stream_cron_overdue_seconds"
 retired: "osmia_stream_cron_skipped_total"
 retired: "osmia_jobs_active"
+retired: "osmia_completed_events"
+retired: "osmia_completed_size_bytes"

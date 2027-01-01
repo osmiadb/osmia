@@ -21,8 +21,6 @@ var queueSettingSpecs = systemviews.QueuesSettings[Setting]{
 	DeadLetterMaxAge:            Setting{Name: "dead_letter_max_age", Kind: Interval, Nullable: true, Mutable: true, Min: catalog.DeadLetterMaxAgeMinMicros, Default: Value{Null: true}},
 	DeadLetterMaxBytes:          Setting{Name: "dead_letter_max_bytes", Kind: ByteSize, Nullable: true, Mutable: true, Min: catalog.DeadLetterMaxSizeMinBytes, Default: Value{Null: true}},
 	DeadLetterMaxBytesPerTenant: Setting{Name: "dead_letter_max_bytes_per_tenant", Kind: ByteSize, Nullable: true, Mutable: true, Min: catalog.DeadLetterMaxSizeMinBytes, Default: Value{Null: true}},
-	CompletedMaxAge:             Setting{Name: "completed_max_age", Kind: Interval, NullIsInvalidValue: true, Mutable: true, Default: seconds(int64(catalog.ConsumerCompletedMaxAgeDefaultMicros / 1_000_000))},
-	CompletedMaxBytes:           Setting{Name: "completed_max_bytes", Kind: ByteSize, NullIsInvalidValue: true, Mutable: true, Min: int64(catalog.CompletedMaxSizeMinBytes), Default: Value{Size: catalog.CompletedMaxSizeDefaultBytes}},
 }
 
 // Queue is the settings of a Queue written by CREATE QUEUE and ALTER QUEUE.
@@ -42,8 +40,6 @@ var Queue = Schema{
 		queueSettingSpecs.DeadLetterMaxAge,
 		queueSettingSpecs.DeadLetterMaxBytes,
 		queueSettingSpecs.DeadLetterMaxBytesPerTenant,
-		queueSettingSpecs.CompletedMaxAge,
-		queueSettingSpecs.CompletedMaxBytes,
 	},
 }
 

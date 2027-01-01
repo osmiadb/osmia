@@ -221,10 +221,8 @@ func TestChangedTableSpansDeletesWhatTheChangeTookAway(t *testing.T) {
 func TestDropMutations(t *testing.T) {
 	state := func(id ObjectID) []logentry.Mutation {
 		span := consumerkey.ConsumerStateGroupSpan(id)
-		completed := consumerkey.CompletedEventGroupSpan(id)
 		return []logentry.Mutation{
 			logentry.TableDeleteRange{Lower: span.Start, Upper: span.End},
-			logentry.TableDeleteRange{Lower: completed.Start, Upper: completed.End},
 		}
 	}
 	stream := func(id ObjectID) []logentry.Mutation {

@@ -278,8 +278,6 @@ func TestWatchabilityRulesAllCategories(t *testing.T) {
 		{"unsettled_events readonly", "SELECT * FROM unsettled_events(c)", ro, false},
 		{"unsettled_events rw", "SELECT * FROM unsettled_events(c)", Request{}, false},
 		{"unused cte unsettled_events", "WITH x AS (SELECT * FROM unsettled_events(c)) SELECT id FROM t", ro, false},
-		{"completed_events", "SELECT * FROM completed_events(c)", ro, false},
-		{"unused cte completed_events", "WITH x AS (SELECT * FROM completed_events(c)) SELECT id FROM t", ro, false},
 		{"stream allowed", "SELECT _seq FROM s", ro, true},
 		{"scheduled_events allowed", "SELECT _seq FROM scheduled_events(s)", ro, true},
 		{"dead_letters allowed", "SELECT _event_id FROM dead_letters(c)", ro, true},

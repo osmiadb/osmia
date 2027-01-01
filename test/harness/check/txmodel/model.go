@@ -413,9 +413,6 @@ type EntryChanges struct {
 	// Stats holds mutations on statement_stats (0x07) and tenant_stats (0x25)
 	// keys, in the order of the entry.
 	Stats []logentry.Mutation
-	// Completed holds mutations on completed_event (0x26) keys, in the order
-	// of the entry.
-	Completed []logentry.Mutation
 	// JobProgress holds mutations on job_progress (0x27) keys, in the order
 	// of the entry.
 	JobProgress []logentry.Mutation
@@ -486,7 +483,6 @@ func NewEntryChanges() *EntryChanges {
 		SchedState:     nil,
 		Outbox:         nil,
 		Stats:          nil,
-		Completed:      nil,
 		JobProgress:    nil,
 		Jobs:           nil,
 		TenantJobs:     nil,
@@ -587,8 +583,6 @@ func (m *Model) Decode(e logentry.Entry) (*EntryChanges, error) {
 				ch.Outbox = append(ch.Outbox, eff)
 			case checkcore.IsStatsKey(eff.Key):
 				ch.Stats = append(ch.Stats, eff)
-			case checkcore.IsCompletedKey(eff.Key):
-				ch.Completed = append(ch.Completed, eff)
 			case checkcore.IsJobProgressKey(eff.Key):
 				ch.JobProgress = append(ch.JobProgress, eff)
 			case checkcore.IsJobKey(eff.Key):
@@ -629,9 +623,6 @@ func (m *Model) Decode(e logentry.Entry) (*EntryChanges, error) {
 			case checkcore.IsStatsKey(eff.Key):
 				ch.Stats = append(ch.Stats, eff)
 				continue
-			case checkcore.IsCompletedKey(eff.Key):
-				ch.Completed = append(ch.Completed, eff)
-				continue
 			case checkcore.IsJobProgressKey(eff.Key):
 				ch.JobProgress = append(ch.JobProgress, eff)
 				continue
@@ -669,12 +660,6 @@ func (m *Model) Decode(e logentry.Entry) (*EntryChanges, error) {
 			if checkcore.IsStatsRange(eff) {
 				ch.Stats = append(ch.Stats, eff)
 				if checkcore.IsStatsRangeOnly(eff) {
-					continue
-				}
-			}
-			if checkcore.IsCompletedRange(eff) {
-				ch.Completed = append(ch.Completed, eff)
-				if checkcore.IsCompletedRangeOnly(eff) {
 					continue
 				}
 			}
@@ -830,7 +815,7 @@ func (ch *EntryChanges) NoDataOrCatalogEffects() bool {
 		len(ch.Ranges) == 0 && len(ch.Entries) == 0 && len(ch.Cells) == 0 &&
 		len(ch.Counters) == 0 && len(ch.RowIDCounters) == 0 && len(ch.Other) == 0 &&
 		len(ch.Streams) == 0 && len(ch.StreamNames) == 0 && len(ch.Queues) == 0 && len(ch.Events) == 0 && len(ch.Fences) == 0 &&
-		len(ch.Outbox) == 0 && len(ch.Stats) == 0 && len(ch.Completed) == 0 && len(ch.JobProgress) == 0 && len(ch.Jobs) == 0 && len(ch.TenantJobs) == 0 && len(ch.JobLeases) == 0 && len(ch.ActiveDMLJobs) == 0 && len(ch.JobData) == 0 && len(ch.Auth) == 0
+		len(ch.Outbox) == 0 && len(ch.Stats) == 0 && len(ch.JobProgress) == 0 && len(ch.Jobs) == 0 && len(ch.TenantJobs) == 0 && len(ch.JobLeases) == 0 && len(ch.ActiveDMLJobs) == 0 && len(ch.JobData) == 0 && len(ch.Auth) == 0
 }
 
 // HasNonStatsEffects reports whether ch mutated any key or stream outside
@@ -843,14 +828,13 @@ func (ch *EntryChanges) HasNonStatsEffects() bool {
 		len(ch.Streams) > 0 || len(ch.StreamNames) > 0 || len(ch.Queues) > 0 || len(ch.Events) > 0 ||
 		len(ch.Consumers) > 0 || len(ch.ConsumerNames) > 0 || len(ch.CState) > 0 || len(ch.Fences) > 0 ||
 		len(ch.Schedules) > 0 || len(ch.ScheduleNames) > 0 || len(ch.SchedState) > 0 ||
-		len(ch.Outbox) > 0 || len(ch.Completed) > 0 || len(ch.JobProgress) > 0 || len(ch.Jobs) > 0 || len(ch.TenantJobs) > 0 || len(ch.JobLeases) > 0 || len(ch.ActiveDMLJobs) > 0 || len(ch.JobData) > 0 || len(ch.Auth) > 0 ||
+		len(ch.Outbox) > 0 || len(ch.JobProgress) > 0 || len(ch.Jobs) > 0 || len(ch.TenantJobs) > 0 || len(ch.JobLeases) > 0 || len(ch.ActiveDMLJobs) > 0 || len(ch.JobData) > 0 || len(ch.Auth) > 0 ||
 		len(ch.Records) > 0 || len(ch.RecordDeletes) > 0
 }
 
 // HasNonConsumerUpkeepEffects reports whether ch mutated any key or stream
-// outside completed_event (0x26), consumer_state (0x0b), schedule_state (0x1d),
-// and non-append, non-drop stream mutations (such as freeing positions during
-// DLQ expiry).
+// outside consumer_state (0x0b), schedule_state (0x1d), and non-append,
+// non-drop stream mutations (such as freeing positions during DLQ expiry).
 func (ch *EntryChanges) HasNonConsumerUpkeepEffects() bool {
 	if len(ch.Names) > 0 || len(ch.Tables) > 0 || len(ch.Types) > 0 || len(ch.TypeNames) > 0 || ch.Counter || ch.System ||
 		len(ch.Puts) > 0 || len(ch.Orphans) > 0 || len(ch.Deletes) > 0 || len(ch.DroppedObjects) > 0 ||

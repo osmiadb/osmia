@@ -1,7 +1,6 @@
 package plan
 
 import (
-	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -31,9 +30,6 @@ func tenantRangesOf(t *testing.T, sql string) []*TenantRange {
 		out = append(out, s.Keys.Tenants)
 	}
 	for _, s := range UnsettledScans(pl) {
-		out = append(out, s.Keys.Tenants)
-	}
-	for _, s := range CompletedScans(pl) {
 		out = append(out, s.Keys.Tenants)
 	}
 	return out
@@ -68,13 +64,8 @@ func TestTheTenantRangeOfAReadHoldsTheTermsOnItsTenantColumn(t *testing.T) {
 		{where: "tn IN (SELECT e.tn FROM ev AS e)", none: true},
 		{where: "typ = 'a'", none: true},
 	} {
-		for _, from := range []string{"ev", "dead_letters(w)", "unsettled_events(w)", "completed_events(w)"} {
+		for _, from := range []string{"ev", "dead_letters(w)", "unsettled_events(w)"} {
 			where := c.where
-			if from == "completed_events(w)" {
-				where = strings.ReplaceAll(where, "typ = 'x'", "_outcome = 'ACK'")
-				where = strings.ReplaceAll(where, "typ = 'a'", "_outcome = 'ACK'")
-				where = strings.ReplaceAll(where, "= typ", "= _outcome")
-			}
 			rs := tenantRangesOf(t, "SELECT * FROM "+from+" WHERE "+where)
 			if len(rs) == 0 {
 				t.Fatalf("%s WHERE %s has no read of events", from, c.where)

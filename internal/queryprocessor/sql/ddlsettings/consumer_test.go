@@ -62,8 +62,6 @@ func TestConsumerDefaults(t *testing.T) {
 			"dead_letter_max_age":              {Null: true},
 			"dead_letter_max_bytes":            {Null: true},
 			"dead_letter_max_bytes_per_tenant": {Null: true},
-			"completed_max_age":                {Interval: interval(t, int64(catalog.ConsumerCompletedMaxAgeDefaultMicros))},
-			"completed_max_bytes":              {Size: catalog.CompletedMaxSizeDefaultBytes},
 		}
 		if perTenant {
 			want["max_delivering_per_tenant"] = Value{Int: 16}
@@ -137,8 +135,6 @@ func TestDeliverySettings(t *testing.T) {
 				"dead_letter_max_age":              {Null: true},
 				"dead_letter_max_bytes":            {Null: true},
 				"dead_letter_max_bytes_per_tenant": {Null: true},
-				"completed_max_age":                {Interval: interval(t, int64(catalog.ConsumerCompletedMaxAgeDefaultMicros))},
-				"completed_max_bytes":              {Size: catalog.CompletedMaxSizeDefaultBytes},
 			}
 			if tenant {
 				want["max_delivering_per_tenant"] = Value{Int: 16}
@@ -188,17 +184,10 @@ func TestDeliverySettings(t *testing.T) {
 			{create + "dead_letter_max_bytes_per_tenant = 1MiB", false, reasons.InvalidRequest},
 			{create + "dead_letter_max_bytes_per_tenant = NULL", false, reasons.Error{}},
 			{alter + "dead_letter_max_bytes_per_tenant = 1MiB", false, reasons.InvalidRequest},
-			{create + "completed_max_age = 0s", true, reasons.Error{}},
-			{create + "completed_max_age = 1h", true, reasons.Error{}},
-			{create + "completed_max_age = '1 hour'", true, reasons.TypeMismatch},
-			{create + "completed_max_age = NULL", true, reasons.InvalidValue},
-			{create + "completed_max_bytes = 1MiB", false, reasons.Error{}},
-			{create + "completed_max_bytes = 16TiB", false, reasons.Error{}},
-			{create + "completed_max_bytes = 1023KiB", false, reasons.InvalidValue},
-			{create + "completed_max_bytes = NULL", false, reasons.InvalidValue},
-			{alter + "completed_max_age = 0s, completed_max_bytes = 2MiB", true, reasons.Error{}},
-			{alter + "completed_max_age = NULL", false, reasons.InvalidValue},
-			{alter + "completed_max_bytes = NULL", true, reasons.InvalidValue},
+			{create + "completed_max_age = 1h", true, reasons.InvalidRequest},
+			{create + "completed_max_bytes = 1MiB", false, reasons.InvalidRequest},
+			{alter + "completed_max_age = 0s", true, reasons.InvalidRequest},
+			{alter + "completed_max_bytes = 2MiB", false, reasons.InvalidRequest},
 			{create + "filter = '#'", true, reasons.InvalidRequest},
 			{create + "start_at = 'EARLIEST'", true, reasons.InvalidRequest},
 			{alter + "max_delivering = 5", false, reasons.Error{}},

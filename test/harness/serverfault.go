@@ -136,7 +136,7 @@ type scriptServer struct {
 	// run, and setClock moves the OS clock through the harness helper so the
 	// life is recorded as having moved the wall clock alone before Set is
 	// sent. scenes holds the scenes that the drive counts. lightOps runs
-	// light stats/completed-event traffic, and probe runs the post-drain
+	// light stats/causal settle-emit traffic, and probe runs the post-drain
 	// system.queries leak probe against the live server before a kill.
 	kill     func() error
 	jumped   func()

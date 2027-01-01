@@ -61,8 +61,8 @@ enum SettingGroup {
   SETTING_GROUP_RETRY = 6;
   // Dead-letter queue retention settings.
   SETTING_GROUP_DEAD_LETTER = 7;
-  // Completed-event retention settings.
-  SETTING_GROUP_COMPLETED = 8;
+  reserved 8;
+  reserved "SETTING_GROUP_COMPLETED";
 }
 
 // Column is one column of a view or of the rows of a statement.

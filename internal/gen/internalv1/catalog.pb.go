@@ -2894,15 +2894,6 @@ type QueueDescriptor struct {
 	HasDeadLetterMaxSizePerTenant bool `protobuf:"varint,19,opt,name=has_dead_letter_max_size_per_tenant,json=hasDeadLetterMaxSizePerTenant,proto3" json:"has_dead_letter_max_size_per_tenant,omitempty"`
 	// Skip: as paused.
 	DeadLetterMaxSizePerTenantBytes uint64 `protobuf:"varint,20,opt,name=dead_letter_max_size_per_tenant_bytes,json=deadLetterMaxSizePerTenantBytes,proto3" json:"dead_letter_max_size_per_tenant_bytes,omitempty"`
-	// How long completed_events() keeps a terminal record, in microseconds.
-	//
-	// Skip: as paused.
-	CompletedMaxAgeMicros *int64 `protobuf:"varint,21,opt,name=completed_max_age_micros,json=completedMaxAgeMicros,proto3,oneof" json:"completed_max_age_micros,omitempty"`
-	// The most bytes of terminal records that completed_events() keeps on one
-	// shard.
-	//
-	// Skip: as paused.
-	CompletedMaxSizeBytes *uint64 `protobuf:"varint,22,opt,name=completed_max_size_bytes,json=completedMaxSizeBytes,proto3,oneof" json:"completed_max_size_bytes,omitempty"`
 	// ID-only ON DELETE EMIT INTO hooks targeting this Queue.
 	//
 	// Skip: as paused.
@@ -3081,20 +3072,6 @@ func (x *QueueDescriptor) GetDeadLetterMaxSizePerTenantBytes() uint64 {
 	return 0
 }
 
-func (x *QueueDescriptor) GetCompletedMaxAgeMicros() int64 {
-	if x != nil && x.CompletedMaxAgeMicros != nil {
-		return *x.CompletedMaxAgeMicros
-	}
-	return 0
-}
-
-func (x *QueueDescriptor) GetCompletedMaxSizeBytes() uint64 {
-	if x != nil && x.CompletedMaxSizeBytes != nil {
-		return *x.CompletedMaxSizeBytes
-	}
-	return 0
-}
-
 func (x *QueueDescriptor) GetIncomingDeleteHooks() []*IncomingDeleteHook {
 	if x != nil {
 		return x.IncomingDeleteHooks
@@ -3226,15 +3203,6 @@ type ConsumerDescriptor struct {
 	HasDeadLetterMaxSizePerTenant bool `protobuf:"varint,20,opt,name=has_dead_letter_max_size_per_tenant,json=hasDeadLetterMaxSizePerTenant,proto3" json:"has_dead_letter_max_size_per_tenant,omitempty"`
 	// Skip: as max_inflight.
 	DeadLetterMaxSizePerTenantBytes uint64 `protobuf:"varint,21,opt,name=dead_letter_max_size_per_tenant_bytes,json=deadLetterMaxSizePerTenantBytes,proto3" json:"dead_letter_max_size_per_tenant_bytes,omitempty"`
-	// How long completed_events() keeps a terminal record, in microseconds.
-	//
-	// Skip: as max_inflight.
-	CompletedMaxAgeMicros *int64 `protobuf:"varint,22,opt,name=completed_max_age_micros,json=completedMaxAgeMicros,proto3,oneof" json:"completed_max_age_micros,omitempty"`
-	// The most bytes of terminal records that completed_events() keeps on one
-	// shard.
-	//
-	// Skip: as max_inflight.
-	CompletedMaxSizeBytes *uint64 `protobuf:"varint,23,opt,name=completed_max_size_bytes,json=completedMaxSizeBytes,proto3,oneof" json:"completed_max_size_bytes,omitempty"`
 	// For CONSUMER_START_AT_TIME, records whether start_at_micros was at or
 	// before the commit time of CREATE CONSUMER (TAKES_LATER), after it
 	// (COMPARES), or pending commit (PENDING inside an uncommitted transaction
@@ -3416,20 +3384,6 @@ func (x *ConsumerDescriptor) GetDeadLetterMaxSizePerTenantBytes() uint64 {
 	return 0
 }
 
-func (x *ConsumerDescriptor) GetCompletedMaxAgeMicros() int64 {
-	if x != nil && x.CompletedMaxAgeMicros != nil {
-		return *x.CompletedMaxAgeMicros
-	}
-	return 0
-}
-
-func (x *ConsumerDescriptor) GetCompletedMaxSizeBytes() uint64 {
-	if x != nil && x.CompletedMaxSizeBytes != nil {
-		return *x.CompletedMaxSizeBytes
-	}
-	return 0
-}
-
 func (x *ConsumerDescriptor) GetStartAtDecision() ConsumerStartAtDecision {
 	if x != nil {
 		return x.StartAtDecision
@@ -3468,18 +3422,9 @@ type ScheduleDescriptor struct {
 	// The commit time of the CREATE SCHEDULE, of the last ALTER SCHEDULE that
 	// changed cron or time_zone, or of the last RESUME SCHEDULE, since the
 	// Unix epoch. The automatic firing counts the scheduled times after it.
-	AnchorMicros int64 `protobuf:"fixed64,16,opt,name=anchor_micros,json=anchorMicros,proto3" json:"anchor_micros,omitempty"`
-	// How long completed_events() keeps a terminal record, in microseconds.
-	//
-	// Skip: an old binary that skips this field applies each entry as a new
-	// binary does, because the State Machine never reads a descriptor.
-	CompletedMaxAgeMicros *int64 `protobuf:"varint,17,opt,name=completed_max_age_micros,json=completedMaxAgeMicros,proto3,oneof" json:"completed_max_age_micros,omitempty"`
-	// The most bytes of terminal records that completed_events() keeps.
-	//
-	// Skip: as completed_max_age_micros.
-	CompletedMaxSizeBytes *uint64 `protobuf:"varint,18,opt,name=completed_max_size_bytes,json=completedMaxSizeBytes,proto3,oneof" json:"completed_max_size_bytes,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	AnchorMicros  int64 `protobuf:"fixed64,16,opt,name=anchor_micros,json=anchorMicros,proto3" json:"anchor_micros,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ScheduleDescriptor) Reset() {
@@ -3620,20 +3565,6 @@ func (x *ScheduleDescriptor) GetPausedAtMicros() int64 {
 func (x *ScheduleDescriptor) GetAnchorMicros() int64 {
 	if x != nil {
 		return x.AnchorMicros
-	}
-	return 0
-}
-
-func (x *ScheduleDescriptor) GetCompletedMaxAgeMicros() int64 {
-	if x != nil && x.CompletedMaxAgeMicros != nil {
-		return *x.CompletedMaxAgeMicros
-	}
-	return 0
-}
-
-func (x *ScheduleDescriptor) GetCompletedMaxSizeBytes() uint64 {
-	if x != nil && x.CompletedMaxSizeBytes != nil {
-		return *x.CompletedMaxSizeBytes
 	}
 	return 0
 }
@@ -4758,7 +4689,7 @@ const file_internal_v1_catalog_proto_rawDesc = "" +
 	"\x10tenant_column_id\x18\x05 \x01(\rR\x0etenantColumnId\x12$\n" +
 	"\x0etenant_type_id\x18\x06 \x01(\x04R\ftenantTypeId\x124\n" +
 	"\x06checks\x18\a \x03(\v2\x1c.internal.v1.CheckDescriptorR\x06checks\x121\n" +
-	"\x05links\x18\b \x03(\v2\x1b.internal.v1.LinkDescriptorR\x05links\"\xfe\t\n" +
+	"\x05links\x18\b \x03(\v2\x1b.internal.v1.LinkDescriptorR\x05links\"\x88\t\n" +
 	"\x0fQueueDescriptor\x12:\n" +
 	"\x06schema\x18\x01 \x01(\v2\".internal.v1.EventSchemaDescriptorR\x06schema\x12 \n" +
 	"\fhas_max_size\x18\x02 \x01(\bR\n" +
@@ -4782,19 +4713,15 @@ const file_internal_v1_catalog_proto_rawDesc = "" +
 	"\x06paused\x18\x11 \x01(\bR\x06paused\x12(\n" +
 	"\x10paused_at_micros\x18\x12 \x01(\x10R\x0epausedAtMicros\x12J\n" +
 	"#has_dead_letter_max_size_per_tenant\x18\x13 \x01(\bR\x1dhasDeadLetterMaxSizePerTenant\x12N\n" +
-	"%dead_letter_max_size_per_tenant_bytes\x18\x14 \x01(\x04R\x1fdeadLetterMaxSizePerTenantBytes\x12<\n" +
-	"\x18completed_max_age_micros\x18\x15 \x01(\x03H\x00R\x15completedMaxAgeMicros\x88\x01\x01\x12<\n" +
-	"\x18completed_max_size_bytes\x18\x16 \x01(\x04H\x01R\x15completedMaxSizeBytes\x88\x01\x01\x12S\n" +
-	"\x15incoming_delete_hooks\x18\x17 \x03(\v2\x1f.internal.v1.IncomingDeleteHookR\x13incomingDeleteHooksB\x1b\n" +
-	"\x19_completed_max_age_microsB\x1b\n" +
-	"\x19_completed_max_size_bytes\"\xaa\x01\n" +
+	"%dead_letter_max_size_per_tenant_bytes\x18\x14 \x01(\x04R\x1fdeadLetterMaxSizePerTenantBytes\x12S\n" +
+	"\x15incoming_delete_hooks\x18\x17 \x03(\v2\x1f.internal.v1.IncomingDeleteHookR\x13incomingDeleteHooksJ\x04\b\x15\x10\x16J\x04\b\x16\x10\x17R\x18completed_max_age_microsR\x18completed_max_size_bytes\"\xaa\x01\n" +
 	"\x10AttachedConsumer\x12\x1f\n" +
 	"\vconsumer_id\x18\x01 \x01(\x04R\n" +
 	"consumerId\x12!\n" +
 	"\fnamespace_id\x18\x02 \x01(\x04R\vnamespaceId\x12\x1f\n" +
 	"\vschema_name\x18\x03 \x01(\tR\n" +
 	"schemaName\x12#\n" +
-	"\rconsumer_name\x18\x04 \x01(\tR\fconsumerNameJ\x04\b\x05\x10\x06R\x06filter\"\xe5\t\n" +
+	"\rconsumer_name\x18\x04 \x01(\tR\fconsumerNameJ\x04\b\x05\x10\x06R\x06filter\"\xef\b\n" +
 	"\x12ConsumerDescriptor\x12\x1b\n" +
 	"\tstream_id\x18\x01 \x01(\x04R\bstreamId\x12#\n" +
 	"\rstream_schema\x18\x02 \x01(\tR\fstreamSchema\x12\x1f\n" +
@@ -4818,12 +4745,8 @@ const file_internal_v1_catalog_proto_rawDesc = "" +
 	"\x06paused\x18\x12 \x01(\bR\x06paused\x12(\n" +
 	"\x10paused_at_micros\x18\x13 \x01(\x10R\x0epausedAtMicros\x12J\n" +
 	"#has_dead_letter_max_size_per_tenant\x18\x14 \x01(\bR\x1dhasDeadLetterMaxSizePerTenant\x12N\n" +
-	"%dead_letter_max_size_per_tenant_bytes\x18\x15 \x01(\x04R\x1fdeadLetterMaxSizePerTenantBytes\x12<\n" +
-	"\x18completed_max_age_micros\x18\x16 \x01(\x03H\x00R\x15completedMaxAgeMicros\x88\x01\x01\x12<\n" +
-	"\x18completed_max_size_bytes\x18\x17 \x01(\x04H\x01R\x15completedMaxSizeBytes\x88\x01\x01\x12P\n" +
-	"\x11start_at_decision\x18\x18 \x01(\x0e2$.internal.v1.ConsumerStartAtDecisionR\x0fstartAtDecisionB\x1b\n" +
-	"\x19_completed_max_age_microsB\x1b\n" +
-	"\x19_completed_max_size_bytesJ\x04\b\x04\x10\x05R\x06filter\"\xe1\x06\n" +
+	"%dead_letter_max_size_per_tenant_bytes\x18\x15 \x01(\x04R\x1fdeadLetterMaxSizePerTenantBytes\x12P\n" +
+	"\x11start_at_decision\x18\x18 \x01(\x0e2$.internal.v1.ConsumerStartAtDecisionR\x0fstartAtDecisionJ\x04\b\x04\x10\x05J\x04\b\x16\x10\x17J\x04\b\x17\x10\x18R\x06filterR\x18completed_max_age_microsR\x18completed_max_size_bytes\"\xeb\x05\n" +
 	"\x12ScheduleDescriptor\x12\x12\n" +
 	"\x04cron\x18\x01 \x01(\tR\x04cron\x12\x1b\n" +
 	"\ttime_zone\x18\x02 \x01(\tR\btimeZone\x12$\n" +
@@ -4842,11 +4765,7 @@ const file_internal_v1_catalog_proto_rawDesc = "" +
 	"\x1adead_letter_max_size_bytes\x18\r \x01(\x04R\x16deadLetterMaxSizeBytes\x12\x16\n" +
 	"\x06paused\x18\x0e \x01(\bR\x06paused\x12(\n" +
 	"\x10paused_at_micros\x18\x0f \x01(\x10R\x0epausedAtMicros\x12#\n" +
-	"\ranchor_micros\x18\x10 \x01(\x10R\fanchorMicros\x12<\n" +
-	"\x18completed_max_age_micros\x18\x11 \x01(\x03H\x00R\x15completedMaxAgeMicros\x88\x01\x01\x12<\n" +
-	"\x18completed_max_size_bytes\x18\x12 \x01(\x04H\x01R\x15completedMaxSizeBytes\x88\x01\x01B\x1b\n" +
-	"\x19_completed_max_age_microsB\x1b\n" +
-	"\x19_completed_max_size_bytes\"\xf0\x03\n" +
+	"\ranchor_micros\x18\x10 \x01(\x10R\fanchorMicrosJ\x04\b\x11\x10\x12J\x04\b\x12\x10\x13R\x18completed_max_age_microsR\x18completed_max_size_bytes\"\xf0\x03\n" +
 	"\x10ColumnDescriptor\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\rR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12+\n" +
@@ -5160,9 +5079,6 @@ func file_internal_v1_catalog_proto_init() {
 		(*PendingRebuildKey_IndexId)(nil),
 		(*PendingRebuildKey_ConstraintId)(nil),
 	}
-	file_internal_v1_catalog_proto_msgTypes[25].OneofWrappers = []any{}
-	file_internal_v1_catalog_proto_msgTypes[27].OneofWrappers = []any{}
-	file_internal_v1_catalog_proto_msgTypes[28].OneofWrappers = []any{}
 	file_internal_v1_catalog_proto_msgTypes[29].OneofWrappers = []any{}
 	file_internal_v1_catalog_proto_msgTypes[39].OneofWrappers = []any{}
 	type x struct{}

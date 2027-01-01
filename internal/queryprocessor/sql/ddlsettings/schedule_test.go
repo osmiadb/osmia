@@ -43,8 +43,6 @@ func TestScheduleDefaults(t *testing.T) {
 		"retry_delay_max":       {Interval: interval(t, 300_000_000)},
 		"dead_letter_max_age":   {Null: true},
 		"dead_letter_max_bytes": {Null: true},
-		"completed_max_age":     {Interval: interval(t, int64(catalog.ScheduleCompletedMaxAgeDefaultMicros))},
-		"completed_max_bytes":   {Size: catalog.CompletedMaxSizeDefaultBytes},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("CheckSchedule = %+v, want %+v", got, want)
@@ -79,10 +77,6 @@ func TestAScheduleSettingIsInItsBounds(t *testing.T) {
 		"dead_letter_max_age = NULL",
 		"dead_letter_max_bytes = 1MiB",
 		"dead_letter_max_bytes = NULL",
-		"completed_max_age = 0s",
-		"completed_max_age = 3650d",
-		"completed_max_bytes = 1MiB",
-		"completed_max_bytes = 16TiB",
 		"cron = '*/15 0-6,22-23 * 1-12/3 1-5'",
 		"time_zone = 'America/New_York'",
 	} {
@@ -104,7 +98,6 @@ func TestAScheduleSettingIsInItsBounds(t *testing.T) {
 		"retry_delay_max = 86401s",
 		"dead_letter_max_age = 999ms",
 		"dead_letter_max_bytes = 1048575B",
-		"completed_max_bytes = 1048575B",
 		"cron = '0 9 * *'",
 		"cron = '0 9 * * * *'",
 		"cron = '60 9 * * *'",

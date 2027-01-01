@@ -379,19 +379,6 @@ kinds {
   class: KEY_CLASS_DATA
 }
 kinds {
-  name: "completed_event"
-  tag: "26"
-  parts: "object ID"
-  parts: "tenant ID (empty for global objects and shard metadata)"
-  parts: "unspecified parts"
-  value: "A terminal event record, or the counts and oldest completion time of the object, tenant, or bucket"
-  description: "The bounded completed-event records and shard metadata of one Consumer, Queue, or Schedule on the shard"
-  encodings: "uint"
-  encodings: "tenant"
-  encodings: "opaque"
-  class: KEY_CLASS_DATA
-}
-kinds {
   name: "job_progress"
   tag: "27"
   parts: "tenant type ID"
@@ -468,3 +455,4 @@ retired: "columnar_tombstone"
 retired: "columnar_seq"
 retired: "columnar_table"
 retired: "stream_state"
+retired: "completed_event"

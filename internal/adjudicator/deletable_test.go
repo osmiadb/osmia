@@ -75,14 +75,12 @@ func TestAdjudicatorAgeUsesDeletableUpToOnceAndSizeIgnoresIt(t *testing.T) {
 		}
 	})
 
-	t.Run("dlq_and_completed_age_wait_for_deletable_while_size_evicts_immediately", func(t *testing.T) {
+	t.Run("dlq_age_waits_for_deletable_while_size_evicts_immediately", func(t *testing.T) {
 		deletable := ids.EpochMicrosOf(t0)
 		c := testConsumer(10, 1)
 		c.Start = ConsumerStartEarliest
 		c.MaxDeliver = 1
 		c.DeadLetterMaxAge = opt.Some(ids.DurationMicrosOf(time.Hour))
-		c.CompletedMaxAgeMicros = ids.DurationMicrosOf(time.Hour)
-		c.CompletedMaxSizeBytes = 1 << 20
 		set := newTestSet().add(c)
 
 		j := newJournal(0)
@@ -103,7 +101,7 @@ func TestAdjudicatorAgeUsesDeletableUpToOnceAndSizeIgnoresIt(t *testing.T) {
 		})
 		e = &consumerEnv{streamEnv: &streamEnv{j: j, clk: clk, cs: cs, a: a}, set: set, ready: map[ids.ObjectID]int{}}
 
-		// Emit one event and term it into DLQ (which also records a completed_event at t0).
+		// Emit one event and term it into DLQ at t0.
 		e.commitMany(t, []commitrequest.StreamOp{e.event(1, "acme", "k1")})
 		e.backfillAll(t, c)
 		ds := e.deliverAll(t, c, 1, 10)
@@ -112,7 +110,7 @@ func TestAdjudicatorAgeUsesDeletableUpToOnceAndSizeIgnoresIt(t *testing.T) {
 		}
 		termAns := e.mustCommit(t, settleOf(t, c, ds[0], commitrequest.SettleTerm, "bad"))
 
-		// W jumps 24h ahead while D stays at t0: neither DLQ nor completed evicts.
+		// W jumps 24h ahead while D stays at t0: DLQ does not evict.
 		clk.add(24 * time.Hour)
 		ans, err := e.commitOps(t, commitrequest.ConsumerExpire{Stream: 1, Consumer: c.ID})
 		if err != nil || ans.Kind != Committed {
@@ -120,9 +118,6 @@ func TestAdjudicatorAgeUsesDeletableUpToOnceAndSizeIgnoresIt(t *testing.T) {
 		}
 		if st := e.checkConsumer(t, c); st.meta.ShardDLQCount != 1 {
 			t.Fatalf("DLQ evicted while D behind W: count=%d", st.meta.ShardDLQCount)
-		}
-		if comp := e.readCompleted(t, c, "acme"); comp.shard.Count != 1 {
-			t.Fatalf("completed evicted while D behind W: count=%d", comp.shard.Count)
 		}
 		if ans.NextDue.Date.IsSome() {
 			t.Fatalf("ConsumerExpire age wait set NextDue.Date=%v instead of DeleteDate", ans.NextDue.Date)
@@ -142,14 +137,6 @@ func TestAdjudicatorAgeUsesDeletableUpToOnceAndSizeIgnoresIt(t *testing.T) {
 		if st := e.checkConsumer(t, small); st.meta.ShardDLQCount != 0 {
 			t.Fatalf("DLQ size limit waited for D: count=%d", st.meta.ShardDLQCount)
 		}
-		small.CompletedMaxSizeBytes = 1
-		e.alter(t, small)
-		if _, err := e.commitOps(t, commitrequest.ConsumerExpire{Stream: 1, Consumer: small.ID}); err != nil {
-			t.Fatal(err)
-		}
-		if comp := e.readCompleted(t, small, "acme"); comp.shard.Count != 0 {
-			t.Fatalf("completed size limit waited for D: count=%d", comp.shard.Count)
-		}
 	})
 }
 
@@ -164,19 +151,17 @@ func TestAdjudicatorStartRequiresDeletableUpTo(t *testing.T) {
 
 func TestAdjudicatorDeletableReadOrderAndClampToLeaderTime(t *testing.T) {
 	var order []string
-	// Event emitted at t0 with max_age / DLQ max_age / completed max_age = 1h
+	// Event emitted at t0 with max_age / DLQ max_age = 1h
 	// has deadline t0 + 1h. LeaderTime advances only to t0 + 30m (during the
 	// DeletableUpTo callback itself), while DeletableUpTo returns t0 + 2h.
 	// Reading DeletableUpTo before NowAtLeast and clamping to entry.LeaderTime
-	// must keep all three records alive.
+	// must keep both records alive.
 	clk := &streamClock{now: t0}
 	var deletable ids.EpochMicros
 	c := testConsumer(10, 1)
 	c.Start = ConsumerStartEarliest
 	c.MaxDeliver = 1
 	c.DeadLetterMaxAge = opt.Some(ids.DurationMicrosOf(time.Hour))
-	c.CompletedMaxAgeMicros = ids.DurationMicrosOf(time.Hour)
-	c.CompletedMaxSizeBytes = 1 << 20
 	set := newTestSet().add(c)
 
 	j := newJournal(0)
@@ -236,9 +221,6 @@ func TestAdjudicatorDeletableReadOrderAndClampToLeaderTime(t *testing.T) {
 	}
 	if st := e.checkConsumer(t, c); st.meta.ShardDLQCount != 1 {
 		t.Fatalf("DLQ event deleted before entry.LeaderTime: count=%d", st.meta.ShardDLQCount)
-	}
-	if comp := e.readCompleted(t, c, "acme"); comp.shard.Count != 1 {
-		t.Fatalf("completed event deleted before entry.LeaderTime: count=%d", comp.shard.Count)
 	}
 }
 

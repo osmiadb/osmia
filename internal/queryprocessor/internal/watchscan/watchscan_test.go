@@ -746,57 +746,6 @@ func TestSurvivingSelectPrivileges(t *testing.T) {
 			},
 		},
 		{
-			name: "completed_events consumer payload column does not shadow outer link",
-			sql:  "SELECT 1 FROM local WHERE EXISTS (SELECT 1 FROM completed_events(c) WHERE ev_col = 1)",
-			want: []string{
-				mustTarget(authz.TableTarget, pub, "local"),
-				mustTarget(authz.TableTarget, pub, "shared"),
-				mustTarget(authz.ConsumerTarget, pub, "c"),
-			},
-		},
-		{
-			name: "completed_events queue payload column does not shadow outer link",
-			sql:  "SELECT 1 FROM local WHERE EXISTS (SELECT 1 FROM completed_events(q) WHERE msg = 'a')",
-			want: []string{
-				mustTarget(authz.TableTarget, pub, "local"),
-				mustTarget(authz.TableTarget, pub, "shared"),
-				mustTarget(authz.QueueTarget, pub, "q"),
-			},
-		},
-		{
-			name: "completed_events system column shadows outer link",
-			sql:  "SELECT 1 FROM local WHERE EXISTS (SELECT 1 FROM completed_events(c) WHERE _outcome = 'ACK')",
-			want: []string{
-				mustTarget(authz.TableTarget, pub, "local"),
-				mustTarget(authz.ConsumerTarget, pub, "c"),
-			},
-		},
-		{
-			name: "completed_events schedule system column shadows outer link",
-			sql:  "SELECT 1 FROM local WHERE EXISTS (SELECT 1 FROM completed_events(sched) WHERE _outcome = 'ACK')",
-			want: []string{
-				mustTarget(authz.TableTarget, pub, "local"),
-				mustTarget(authz.ScheduleTarget, pub, "sched"),
-			},
-		},
-		{
-			name: "completed_events tenant key shadows outer link while payload does not",
-			sql:  "SELECT 1 FROM local WHERE EXISTS (SELECT 1 FROM completed_events(tc) WHERE ws = 'acme' AND ev_col = 1)",
-			want: []string{
-				mustTarget(authz.TableTarget, pub, "local"),
-				mustTarget(authz.TableTarget, pub, "shared"),
-				mustTarget(authz.ConsumerTarget, pub, "tc"),
-			},
-		},
-		{
-			name: "completed_events tenant key alone shadows outer link",
-			sql:  "SELECT 1 FROM local WHERE EXISTS (SELECT 1 FROM completed_events(tc) WHERE ws = 'acme')",
-			want: []string{
-				mustTarget(authz.TableTarget, pub, "local"),
-				mustTarget(authz.ConsumerTarget, pub, "tc"),
-			},
-		},
-		{
 			name: "unaliased unnest default name shadows outer link",
 			sql:  "SELECT 1 FROM local WHERE EXISTS (SELECT 1 FROM unnest(ARRAY[1]) WHERE unnest = 1)",
 			want: []string{

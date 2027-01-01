@@ -4,9 +4,7 @@ import (
 	"fmt"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
-	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
@@ -176,10 +174,6 @@ func readConsumers(c *Context, yield func(row systemviews.ConsumersRow[types.Val
 		if err != nil {
 			return err
 		}
-		completedMaxAge, err := interval(d.ID, "completed_max_age", d.EffectiveCompletedMaxAge())
-		if err != nil {
-			return err
-		}
 		return yield(systemviews.ConsumersRow[types.Value]{
 			SchemaName:                  types.StringValue(schema),
 			ConsumerName:                types.StringValue(name),
@@ -195,8 +189,6 @@ func readConsumers(c *Context, yield func(row systemviews.ConsumersRow[types.Val
 			DeadLetterMaxAge:            v.DeadLetterMaxAge,
 			DeadLetterMaxBytes:          v.DeadLetterMaxSize,
 			DeadLetterMaxBytesPerTenant: v.DeadLetterMaxSizePerTenant,
-			CompletedMaxAge:             completedMaxAge,
-			CompletedMaxBytes:           types.Uint64Value(d.EffectiveCompletedMaxSize()),
 		})
 	})
 }
@@ -246,14 +238,12 @@ func readConsumerStats(c *Context, yield func(row systemviews.ConsumerStatsRow[t
 			DeadLetterSizeBytes:     types.Uint64Value(t.DLQBytes),
 			DeadLetterHeldBytes:     types.Uint64Value(t.HeldBytes),
 			DeadLetterDroppedCount:  types.Uint64Value(t.DLQDroppedCount),
-			CompletedCount:          types.Uint64Value(t.CompletedCount),
-			CompletedSizeBytes:      types.Uint64Value(t.CompletedSizeBytes),
 		})
 	})
 }
 
 // readConsumerTenants reads system.consumer_tenants: each tenant of each
-// Consumer with unfinished events or kept completed_event records, with their
+// Consumer with unfinished events, with their
 // counts. In the mode 1, it reads the tenant of the Query alone.
 func readConsumerTenants(c *Context, yield func(row systemviews.ConsumerTenantsRow[types.Value]) error) error {
 	var only tenant.Key
@@ -261,40 +251,6 @@ func readConsumerTenants(c *Context, yield func(row systemviews.ConsumerTenantsR
 		only = c.Tenant
 	}
 	look := access.Look(c.Look)
-	emit := func(schema, name string, d *catalog.Consumer, kt keyspace.Tenant, stats consumerkey.ConsumerTenantStats, comp consumerkey.CompletedCounts) error {
-		id, ok := kt.ID()
-		if !ok {
-			return nil
-		}
-		typeName, err := c.tenantTypeName(kt.TypeID())
-		if err != nil {
-			return err
-		}
-		var counts deliveryCounts
-		counts.add(stats)
-		oldest, err := counts.oldestPendingAge(c, d.ID)
-		if err != nil {
-			return err
-		}
-		return yield(systemviews.ConsumerTenantsRow[types.Value]{
-			SchemaName:              types.StringValue(schema),
-			ConsumerName:            types.StringValue(name),
-			TenantType:              types.StringValue(typeName),
-			Tenant:                  types.StringValue(id),
-			PendingCount:            types.Uint64Value(counts.pending),
-			InflightCount:           types.Uint64Value(counts.inflight()),
-			DeliveringCount:         types.Uint64Value(counts.delivering),
-			RetryWaitingCount:       types.Uint64Value(counts.retryWaiting),
-			DeferredCount:           types.Uint64Value(counts.deferred),
-			OldestPendingAge:        oldest,
-			BlockedOrderingKeyCount: types.Uint64Value(counts.blocked),
-			DeadLetterCount:         types.Uint64Value(stats.DLQCount),
-			DeadLetterSizeBytes:     types.Uint64Value(stats.DLQBytes),
-			DeadLetterHeldBytes:     types.Uint64Value(stats.HeldBytes()),
-			CompletedCount:          types.Uint64Value(comp.Count),
-			CompletedSizeBytes:      types.Uint64Value(comp.SizeBytes),
-		})
-	}
 	return eachConsumer(c, func(schema, name string, d *catalog.Consumer) error {
 		if !c.all() {
 			sd, found, err := c.Catalog.Descriptor(d.Stream)
@@ -309,49 +265,37 @@ func readConsumerTenants(c *Context, yield func(row systemviews.ConsumerTenantsR
 				return nil
 			}
 		}
-		emitted := false
-		var seen map[string]bool
-		if c.all() {
-			seen = make(map[string]bool)
-		}
-		err := access.ReadConsumerTenants(look, c.Acct, d.ID, d.Stream, only, func(ct access.ConsumerTenant) error {
-			if !ct.Tenant.HasTenant() {
-				return nil
-			}
-			if seen != nil {
-				part, err := streamkey.EncodeStreamTenantPart(ct.Tenant)
-				if err != nil {
-					return err
-				}
-				seen[string(part)] = true
-			}
-			comp, err := access.ReadCompletedCounts(look, c.Acct, d.ID, ct.Tenant)
-			if err != nil {
-				return err
-			}
-			emitted = true
-			return emit(schema, name, d, ct.Tenant, ct.Stats, comp)
-		})
-		if err != nil {
-			return err
-		}
-		if !c.all() {
-			if emitted {
-				return nil
-			}
-			s, ok := only.Get()
+		return access.ReadConsumerTenants(look, c.Acct, d.ID, d.Stream, only, func(ct access.ConsumerTenant) error {
+			id, ok := ct.Tenant.ID()
 			if !ok {
 				return nil
 			}
-			kt := keyspace.ForTenant(only.TypeID(), s)
-			comp, err := access.ReadCompletedCounts(look, c.Acct, d.ID, kt)
-			if err != nil || comp.Count == 0 {
+			typeName, err := c.tenantTypeName(ct.Tenant.TypeID())
+			if err != nil {
 				return err
 			}
-			return emit(schema, name, d, kt, consumerkey.ConsumerTenantStats{}, comp)
-		}
-		return access.ForEachCompletedTenant(look, c.Acct, d.ID, seen, func(kt keyspace.Tenant, comp consumerkey.CompletedCounts) error {
-			return emit(schema, name, d, kt, consumerkey.ConsumerTenantStats{}, comp)
+			var counts deliveryCounts
+			counts.add(ct.Stats)
+			oldest, err := counts.oldestPendingAge(c, d.ID)
+			if err != nil {
+				return err
+			}
+			return yield(systemviews.ConsumerTenantsRow[types.Value]{
+				SchemaName:              types.StringValue(schema),
+				ConsumerName:            types.StringValue(name),
+				TenantType:              types.StringValue(typeName),
+				Tenant:                  types.StringValue(id),
+				PendingCount:            types.Uint64Value(counts.pending),
+				InflightCount:           types.Uint64Value(counts.inflight()),
+				DeliveringCount:         types.Uint64Value(counts.delivering),
+				RetryWaitingCount:       types.Uint64Value(counts.retryWaiting),
+				DeferredCount:           types.Uint64Value(counts.deferred),
+				OldestPendingAge:        oldest,
+				BlockedOrderingKeyCount: types.Uint64Value(counts.blocked),
+				DeadLetterCount:         types.Uint64Value(ct.Stats.DLQCount),
+				DeadLetterSizeBytes:     types.Uint64Value(ct.Stats.DLQBytes),
+				DeadLetterHeldBytes:     types.Uint64Value(ct.Stats.HeldBytes()),
+			})
 		})
 	})
 }

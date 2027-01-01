@@ -67,7 +67,6 @@ func TestCreateScheduleBindsItsSettings(t *testing.T) {
 		DeliveryPolicy: catalog.DeliveryPolicy{
 			MaxInflight: opt.Some[uint64](1), AckWait: 120_000_000, MaxDeliver: 5, MaxDefer: catalog.ConsumerMaxDeferDefault,
 			RetryDelayMin: 5_000_000, RetryDelayMax: 300_000_000, DeadLetterMaxSize: opt.Some[uint64](1 << 20),
-			CompletedMaxAge: opt.Some(catalog.ScheduleCompletedMaxAgeDefaultMicros), CompletedMaxSize: opt.Some(catalog.CompletedMaxSizeDefaultBytes),
 		},
 	}
 	if got.Namespace != catalog.PublicID || got.Name != "billing_report" || got.Full != "public.billing_report" || *got.Def != *want {

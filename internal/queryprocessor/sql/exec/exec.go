@@ -1154,3 +1154,12 @@ func execute(tx Txn, r *run, p plan.Plan, env *bind.Env) (Result, error) {
 	}
 	return ddlExecutor{tx: tx}.execAuth(p, tx.Time())
 }
+
+func useOwnerScans(tx SchemaUseRecorder, p plan.Plan) {
+	for _, d := range plan.DeadLetterScans(p) {
+		useDeadLetterColumns(tx, &d.Source.EventOwner, txn.ColumnUse{})
+	}
+	for _, u := range plan.UnsettledScans(p) {
+		useDeadLetterColumns(tx, &u.Source.EventOwner, txn.ColumnUse{})
+	}
+}

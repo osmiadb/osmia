@@ -39,8 +39,8 @@ func TestM33OracleSceneNamesAreUniqueDisjointAndCopied(t *testing.T) {
 	}
 
 	m33 := check.M33SceneNames()
-	if len(m33) != 9 {
-		t.Fatalf("check.M33SceneNames() len = %d, want 9: %v", len(m33), m33)
+	if len(m33) != 6 {
+		t.Fatalf("check.M33SceneNames() len = %d, want 6: %v", len(m33), m33)
 	}
 	m33Seen := map[string]bool{}
 	all := slices.Concat(completedcheck.SceneNames(), statscheck.SceneNames())

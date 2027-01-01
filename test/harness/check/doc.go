@@ -144,7 +144,7 @@
 //   - CheckClock invokes package clockcheck to independently validate
 //     stamp/date ordering and harness clock bounds (TX-7), bounded age
 //     deletion against min(W, D) for table TTL (JB-5), Stream max_age (EV-9),
-//     DLQ dead_letter_max_age (EV-2), completed_max_age (EV-12), and
+//     DLQ dead_letter_max_age (EV-2), and
 //     idempotency expiry and second execution (TX-6), plus monotonic
 //     running-time rules for Consumer ack_wait (EV-4) and interactive
 //     transaction snapshot lifetime and SNAPSHOT_EXPIRED (TX-4).

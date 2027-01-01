@@ -299,7 +299,6 @@ var pathMembershipChecks = functions.NewFunctionTable(functions.Cases[func(e *sy
 	DeadLetters:         notPathMembership,
 	ScheduledEvents:     notPathMembership,
 	UnsettledEvents:     notPathMembership,
-	CompletedEvents:     notPathMembership,
 })
 
 // lookupCall2 returns the built-in function of a plain two-argument call.

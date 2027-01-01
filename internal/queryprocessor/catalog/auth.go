@@ -63,7 +63,6 @@ var countsTowardCatalogMaxBytes = keys.NewTable(keys.Cases[bool]{
 	RetiredDedup:      false,
 	DatabaseId:        false,
 	TenantStats:       false,
-	CompletedEvent:    false,
 	JobProgress:       false,
 	TenantJob:         false,
 	TableJobLease:     false,

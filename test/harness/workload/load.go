@@ -730,7 +730,7 @@ var ConsumerSpecs = []ConsumerSpec{
 			DeliveryPolicy: catalog.DeliveryPolicy{
 				AckWait: Micros(time.Second), MaxDeliver: 3, MaxDefer: catalog.ConsumerMaxDeferDefault,
 				RetryDelayMin: Micros(5 * time.Millisecond), RetryDelayMax: Micros(20 * time.Millisecond),
-				DeadLetterMaxAge: opt.Some(Micros(time.Second)), DeadLetterMaxSize: opt.Some[uint64](1 << 20), CompletedMaxAge: opt.Some(catalog.ConsumerCompletedMaxAgeDefaultMicros), CompletedMaxSize: opt.Some(catalog.CompletedMaxSizeDefaultBytes),
+				DeadLetterMaxAge: opt.Some(Micros(time.Second)), DeadLetterMaxSize: opt.Some[uint64](1 << 20),
 			},
 			TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](2)},
 		},
@@ -743,7 +743,7 @@ var ConsumerSpecs = []ConsumerSpec{
 			DeliveryPolicy: catalog.DeliveryPolicy{
 				AckWait: Micros(time.Second), MaxDeliver: 2, MaxDefer: catalog.ConsumerMaxDeferDefault,
 				RetryDelayMin: Micros(5 * time.Millisecond), RetryDelayMax: Micros(20 * time.Millisecond),
-				DeadLetterMaxSize: opt.Some[uint64](2 << 20), CompletedMaxAge: opt.Some(catalog.ConsumerCompletedMaxAgeDefaultMicros), CompletedMaxSize: opt.Some(catalog.CompletedMaxSizeDefaultBytes),
+				DeadLetterMaxSize: opt.Some[uint64](2 << 20),
 			},
 			TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](6), DeadLetterMaxSizePerTenant: opt.Some[uint64](1 << 20)},
 		},
@@ -754,7 +754,7 @@ var ConsumerSpecs = []ConsumerSpec{
 			Start: catalog.StartLatest{},
 			DeliveryPolicy: catalog.DeliveryPolicy{
 				AckWait: Micros(30 * time.Second), MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault,
-				RetryDelayMin: Micros(time.Second), RetryDelayMax: Micros(5 * time.Minute), CompletedMaxAge: opt.Some(catalog.ConsumerCompletedMaxAgeDefaultMicros), CompletedMaxSize: opt.Some(catalog.CompletedMaxSizeDefaultBytes),
+				RetryDelayMin: Micros(time.Second), RetryDelayMax: Micros(5 * time.Minute),
 			},
 			TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](16)},
 		},
@@ -959,7 +959,7 @@ func queueDef(perTenant, global, size uint64) catalog.Queue {
 		DeliveryPolicy: catalog.DeliveryPolicy{
 			MaxInflight: countOf(global), AckWait: Micros(time.Second), MaxDeliver: 3, MaxDefer: 2,
 			RetryDelayMin: Micros(5 * time.Millisecond), RetryDelayMax: Micros(20 * time.Millisecond),
-			DeadLetterMaxSize: opt.Some[uint64](1 << 20), CompletedMaxAge: opt.Some(catalog.ConsumerCompletedMaxAgeDefaultMicros), CompletedMaxSize: opt.Some(catalog.CompletedMaxSizeDefaultBytes),
+			DeadLetterMaxSize: opt.Some[uint64](1 << 20),
 		},
 		TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: countOf(perTenant)},
 	}

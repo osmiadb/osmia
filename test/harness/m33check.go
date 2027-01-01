@@ -41,22 +41,18 @@ func checkM33ServerRun(
 	f := checkcore.NewFindings(nil, nil)
 	sm := shardmap.Default()
 	purges := findTenantPurges(commitsByShard)
-	statsPurged, compPurged := buildM33PurgedTenants(purges, commitOpID)
-	nameToObjID := buildM33ObjectNames(layers, commitsByShard)
-	statsReads, compReads := buildM33Reads(ops, layout, nameToObjID)
+	statsPurged := buildM33PurgedTenants(purges, commitOpID)
+	objects := buildM33ObjectConfigs(layers, commitsByShard)
+	statsReads := buildM33Reads(ops, layout)
 	tenantTypes := make(map[string]ids.TenantTypeID, len(sqlmodel.TenantTypes))
 	for i, td := range sqlmodel.TenantTypes {
 		tenantTypes["public."+td.Name] = layout.Base() + ids.TenantTypeID(i)
 	}
 	if err := completedcheck.Check(completedcheck.Input{
-		ShardMap:       sm,
-		LayersByShard:  layers,
 		CommitsByShard: commitsByShard,
 		Ops:            ops,
 		CommitOps:      commitOpIdx,
-		PurgedTenants:  compPurged,
-		SpaceWindows:   spaceWindows,
-		Reads:          compReads,
+		Objects:        objects,
 		Findings:       f,
 	}); err != nil {
 		return nil, nil, fmt.Errorf("completedcheck: %w", err)
@@ -93,7 +89,7 @@ func checkM33ServerRun(
 	}); err != nil {
 		return nil, nil, fmt.Errorf("statscheck: %w", err)
 	}
-	// Strip the 9 child-exported M33 testport scenes so lifeSceneSnapshots
+	// Strip the 6 child-exported M33 testport scenes so lifeSceneSnapshots
 	// stays the sole authoritative observer on server runs.
 	scenes := f.Scenes()
 	for _, name := range check.M33SceneNames() {
@@ -214,12 +210,11 @@ func findTenantPurges(commitsByShard map[ids.ShardID][]history.Commit) []tenantP
 	return out
 }
 
-func buildM33PurgedTenants(purges []tenantPurgeCommit, commitOpID map[checkcore.CommitRef]int) ([]statscheck.PurgedTenant, []completedcheck.PurgedTenantSpec) {
+func buildM33PurgedTenants(purges []tenantPurgeCommit, commitOpID map[checkcore.CommitRef]int) []statscheck.PurgedTenant {
 	if len(purges) == 0 {
-		return nil, nil
+		return nil
 	}
 	statsOut := make([]statscheck.PurgedTenant, 0, len(purges))
-	compOut := make([]completedcheck.PurgedTenantSpec, 0, len(purges))
 	for _, p := range purges {
 		tid, _ := p.tenant.ID()
 		var opOpt opt.Val[int]
@@ -233,15 +228,8 @@ func buildM33PurgedTenants(purges []tenantPurgeCommit, commitOpID map[checkcore.
 			PurgeLSN: opt.Some(p.lsn),
 			PurgeOp:  opOpt,
 		})
-		compOut = append(compOut, completedcheck.PurgedTenantSpec{
-			Tenant:   p.tenant,
-			TenantID: tid,
-			ShardID:  p.shard,
-			PurgeLSN: opt.Some(p.lsn),
-			PurgeOp:  opOpt,
-		})
 	}
-	return statsOut, compOut
+	return statsOut
 }
 
 // buildPostPurgeActivity finds exact TenantStatsSpan purge commits and records
@@ -315,8 +303,8 @@ func buildPostPurgeActivity(
 	return out
 }
 
-func buildM33ObjectNames(layers map[ids.ShardID]history.Model, commitsByShard map[ids.ShardID][]history.Commit) map[string]ids.ObjectID {
-	out := map[string]ids.ObjectID{}
+func buildM33ObjectConfigs(layers map[ids.ShardID]history.Model, commitsByShard map[ids.ShardID][]history.Commit) []completedcheck.ObjectConfig {
+	byName := map[string]ids.ObjectID{}
 	record := func(k, v []byte) {
 		if !bytes.HasPrefix(k, keys.Name.Tag()) {
 			return
@@ -325,7 +313,7 @@ func buildM33ObjectNames(layers map[ids.ShardID]history.Model, commitsByShard ma
 			if target, terr := catalog.DecodeNameTarget(v); terr == nil {
 				switch target.Kind {
 				case catalog.KindConsumer, catalog.KindQueue, catalog.KindSchedule:
-					out[name] = ids.ObjectID(target.ID)
+					byName[name] = ids.ObjectID(target.ID)
 				case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindType:
 				}
 			}
@@ -347,14 +335,15 @@ func buildM33ObjectNames(layers map[ids.ShardID]history.Model, commitsByShard ma
 			record([]byte(ks), []byte(m.Tables[ks]))
 		}
 	}
+	out := make([]completedcheck.ObjectConfig, 0, len(byName))
+	for _, name := range slices.Sorted(maps.Keys(byName)) {
+		out = append(out, completedcheck.ObjectConfig{ID: byName[name], Name: name})
+	}
 	return out
 }
 
-func buildM33Reads(ops []history.Op, layout sqlmodel.TenantLayout, nameToObjID map[string]ids.ObjectID) ([]statscheck.StatsReadCheck, []completedcheck.CompletedReadCheck) {
-	var (
-		statsReads []statscheck.StatsReadCheck
-		compReads  []completedcheck.CompletedReadCheck
-	)
+func buildM33Reads(ops []history.Op, layout sqlmodel.TenantLayout) []statscheck.StatsReadCheck {
+	var statsReads []statscheck.StatsReadCheck
 	for _, op := range ops {
 		if op.Request == nil {
 			continue
@@ -387,45 +376,28 @@ func buildM33Reads(ops []history.Op, layout sqlmodel.TenantLayout, nameToObjID m
 		if !ok || len(pq.Selects) != 1 || pq.Selects[0].From == nil {
 			continue
 		}
-		switch src := pq.Selects[0].From.First.(type) {
-		case *syntax.TableName:
-			if src.Name.Schema == nil || src.Name.Schema.Name != "system" {
-				continue
-			}
-			var view statscheck.StatsViewKind
-			switch src.Name.Name.Name {
-			case "queries":
-				view = statscheck.StatsViewQueries
-			case "statement_stats":
-				view = statscheck.StatsViewStatementStats
-			case "tenant_stats":
-				view = statscheck.StatsViewTenantStats
-			default:
-				continue
-			}
-			statsReads = append(statsReads, statscheck.StatsReadCheck{
-				Op:          op,
-				View:        view,
-				HasTenant:   hasTn && ref != "",
-				Tenant:      tn,
-				CrossTenant: pq.CrossTenant,
-			})
-		case *syntax.TableFunc:
-			if src.Name.Name != "completed_events" || len(src.Args) != 1 {
-				continue
-			}
-			col, isCol := src.Args[0].(*syntax.ColumnRef)
-			if !isCol || len(col.Parts) == 0 {
-				continue
-			}
-			objName := col.Parts[len(col.Parts)-1].Name
-			compReads = append(compReads, completedcheck.CompletedReadCheck{
-				Op:          op,
-				ObjectID:    nameToObjID[objName],
-				Tenant:      tn,
-				CrossTenant: pq.CrossTenant,
-			})
+		src, ok := pq.Selects[0].From.First.(*syntax.TableName)
+		if !ok || src.Name.Schema == nil || src.Name.Schema.Name != "system" {
+			continue
 		}
+		var view statscheck.StatsViewKind
+		switch src.Name.Name.Name {
+		case "queries":
+			view = statscheck.StatsViewQueries
+		case "statement_stats":
+			view = statscheck.StatsViewStatementStats
+		case "tenant_stats":
+			view = statscheck.StatsViewTenantStats
+		default:
+			continue
+		}
+		statsReads = append(statsReads, statscheck.StatsReadCheck{
+			Op:          op,
+			View:        view,
+			HasTenant:   hasTn && ref != "",
+			Tenant:      tn,
+			CrossTenant: pq.CrossTenant,
+		})
 	}
-	return statsReads, compReads
+	return statsReads
 }

@@ -202,10 +202,6 @@ func setDelivery(p *catalog.DeliveryPolicy, name string, v ddlsettings.Value) bo
 		}
 	case "dead_letter_max_bytes":
 		p.DeadLetterMaxSize = sizeSetting(v)
-	case "completed_max_age":
-		p.CompletedMaxAge = opt.Some(ids.DurationMicros(v.Interval.Micros()))
-	case "completed_max_bytes":
-		p.CompletedMaxSize = opt.Some(v.Size)
 	default:
 		return false
 	}

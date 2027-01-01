@@ -370,23 +370,20 @@ func checkCatalogVersionStability(commitsByShard map[ids.ShardID][]history.Commi
 				continue
 			}
 			hasCatalogChange := cm.CatalogSync || slices.ContainsFunc(e.Mutations, logentry.ChangesCatalog)
-			var hasStats, hasCompleted, hasStatsOrCompletedPut bool
+			var hasStats, hasStatsPut bool
 			for _, m := range e.Mutations {
 				var key []byte
 				switch mut := m.(type) {
 				case logentry.TablePut:
 					key = mut.Key
-					if checkcore.IsStatsKey(key) || checkcore.IsCompletedKey(key) {
-						hasStatsOrCompletedPut = true
+					if checkcore.IsStatsKey(key) {
+						hasStatsPut = true
 					}
 				case logentry.TableDelete:
 					key = mut.Key
 				case logentry.TableDeleteRange:
 					if checkcore.IsStatsRange(mut) {
 						hasStats = true
-					}
-					if checkcore.IsCompletedRange(mut) {
-						hasCompleted = true
 					}
 					continue
 				default:
@@ -395,15 +392,12 @@ func checkCatalogVersionStability(commitsByShard map[ids.ShardID][]history.Commi
 				if checkcore.IsStatsKey(key) {
 					hasStats = true
 				}
-				if checkcore.IsCompletedKey(key) {
-					hasCompleted = true
-				}
 			}
-			if hasCatalogChange && hasStatsOrCompletedPut {
-				findings.AddViolation("C-H7", "shard %q commit LSN %d mixed catalog change with stats/completed_event put", sid, cm.LSN)
+			if hasCatalogChange && hasStatsPut {
+				findings.AddViolation("C-H7", "shard %q commit LSN %d mixed catalog change with stats put", sid, cm.LSN)
 			}
-			if !hasCatalogChange && (hasStats || hasCompleted) && hasPrev && e.CatalogVersion != prevVer {
-				findings.AddViolation("C-H7", "shard %q commit LSN %d advanced CatalogVersion from %d to %d on stats/settlement commit", sid, cm.LSN, prevVer, e.CatalogVersion)
+			if !hasCatalogChange && hasStats && hasPrev && e.CatalogVersion != prevVer {
+				findings.AddViolation("C-H7", "shard %q commit LSN %d advanced CatalogVersion from %d to %d on stats commit", sid, cm.LSN, prevVer, e.CatalogVersion)
 			}
 			prevVer = e.CatalogVersion
 			hasPrev = true

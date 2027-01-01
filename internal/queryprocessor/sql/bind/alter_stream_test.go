@@ -383,12 +383,12 @@ func TestParentheslessEventSettingsBind(t *testing.T) {
 		t.Fatalf("unexpected altered stream: %+v", altSt)
 	}
 
-	cq, err := bindIn(t, "CREATE QUEUE nq (ws tk_string) TENANT KEY (ws) SET max_bytes = 4MiB, max_bytes_per_tenant = 1MiB, max_delivering_per_tenant = 8, dead_letter_max_bytes_per_tenant = 2MiB, completed_max_bytes = 8MiB", c, c)
+	cq, err := bindIn(t, "CREATE QUEUE nq (ws tk_string) TENANT KEY (ws) SET max_bytes = 4MiB, max_bytes_per_tenant = 1MiB, max_delivering_per_tenant = 8, dead_letter_max_bytes_per_tenant = 2MiB", c, c)
 	if err != nil {
 		t.Fatalf("CREATE QUEUE SET: %v", err)
 	}
 	q := cq.(*CreateQueue).Def
-	if q.MaxSize != opt.Some[uint64](4<<20) || q.MaxSizePerTenant != opt.Some[uint64](1<<20) || q.MaxInflightPerTenant != opt.Some[uint64](8) || q.DeadLetterMaxSizePerTenant != opt.Some[uint64](2<<20) || q.CompletedMaxSize != opt.Some[uint64](8<<20) {
+	if q.MaxSize != opt.Some[uint64](4<<20) || q.MaxSizePerTenant != opt.Some[uint64](1<<20) || q.MaxInflightPerTenant != opt.Some[uint64](8) || q.DeadLetterMaxSizePerTenant != opt.Some[uint64](2<<20) {
 		t.Fatalf("unexpected queue settings: %+v", q)
 	}
 

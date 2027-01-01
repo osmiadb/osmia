@@ -197,9 +197,6 @@ func checkCrossDMLQueryTables(q *Query, targetTypeID ids.TenantTypeID, kind, job
 				UnsettledEvents: func(src *UnsettledEvents) error {
 					return rejectNonTable("unsettled_events", src.NameIdent)
 				},
-				CompletedEvents: func(src *CompletedEvents) error {
-					return rejectNonTable("completed_events", src.NameIdent)
-				},
 				SystemView: func(*SystemView) error {
 					return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s %s cannot read a system view in a subquery or WITH; only SHARED tables and TENANT KEY tables of the target tenant type are allowed", dberr.Const(jobPrefix), dberr.Const(kind)))
 				},

@@ -1,8 +1,8 @@
 # Schedule
 
-`Schedule` は、外部 API の定期ポーリングや、カレンダーの時刻を基準にした定時バッチ（毎朝 9 時のレポート、月初の利用枠の付与など）を実行させるためのオブジェクトである。cron 式が表す時刻ごとに**ティック**を 1 件積む発火器と、[Queue](queues.ja.md) と同じ単一の競合消費状態（待機・配信中・再配信待ち・先送り待ち）・専用 DLQ・完了記録を、Global Shard 上の 1 つのオブジェクト・1 つの名前で一体として持つ。ワーカーは Schedule に直接つないでティックを受け取り、`ACK` で完了させる。
+`Schedule` は、外部 API の定期ポーリングや、カレンダーの時刻を基準にした定時バッチ（毎朝 9 時のレポート、月初の利用枠の付与など）を実行させるためのオブジェクトである。cron 式が表す時刻ごとに**ティック**を 1 件積む発火器と、[Queue](queues.ja.md) と同じ単一の競合消費状態（待機・配信中・再配信待ち・先送り待ち）と専用 DLQ を、Global Shard 上の 1 つのオブジェクト・1 つの名前で一体として持つ。ワーカーは Schedule に直接つないでティックを受け取り、`ACK` で完了させる。
 
-Stream・Queue・Consumer との関係と名前の一意性は[オブジェクトと名前空間](objects.ja.md)に、配信状態・`receipt`・決着・DLQ・完了記録は[Consumer](consumers.ja.md)に、DDL の設定項目の書き方は[スキーマの変更](schema-changes.ja.md#ddl-の設定項目の書き方)にある。
+Stream・Queue・Consumer との関係と名前の一意性は[オブジェクトと名前空間](objects.ja.md)に、配信状態・`receipt`・決着・DLQ は[Consumer](consumers.ja.md)に、DDL の設定項目の書き方は[スキーマの変更](schema-changes.ja.md#ddl-の設定項目の書き方)にある。
 
 ## `CREATE SCHEDULE`
 
@@ -37,8 +37,6 @@ CREATE SCHEDULE sync_exchange_rates SET
 | `retry_delay_max` | `5m` | 遅延未指定の `NAK` または `ack_wait` 期限切れの後の待ち時間の上限 |
 | `dead_letter_max_age` | `NULL`（上限なし） | DLQ に移したティックを保持する期間 |
 | `dead_letter_max_bytes` | `NULL`（上限なし） | DLQ に保持する容量の上限。超えたら古いティックから削除する |
-| `completed_max_age` | `7d` | [`completed_events(<schedule>)`](consumers.ja.md#完了したイベントの記録と因果リンク) に完了・隔離の記録を保持する期間。`0s` で無効化できる |
-| `completed_max_bytes` | `64MiB` | `completed_events(<schedule>)` に保持する完了記録の容量の上限。超えたら古い記録から削除する |
 
 * DB がするのは、ティックを積んで配信することまでである。処理は、ティックを受け取るワーカーが行う（[データベース内での業務ロジックの実行](../non-goals.ja.md#データベース内での業務ロジックの実行)）。
 * `cron` は必須である。書かなかった場合はエラー（`INVALID_REQUEST`）とする。`dead_letter_max_age` と `dead_letter_max_bytes` を除き、どの項目にも `NULL` は書けない（`INVALID_VALUE`）。
@@ -47,7 +45,7 @@ CREATE SCHEDULE sync_exchange_rates SET
 * Schedule は常に Global Shard に置かれ、`TENANT KEY` を持たない。DDL のスキーマ定義はどのテナントにも属さず、特定のテナント ID を埋め込まないためである（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)）。テナントごとの処理は、ティックを受けたワーカーがテナントの Queue へ振り分ける（[使うときの指針](#使うときの指針)）。
 * ティックは定義列を持たない。発行先の Stream や Queue は指定しない。Schedule は Stream と Queue にイベントを流し込まないため、Stream と Queue の列の変更は Schedule に縛られない。
 * `CREATE SCHEDULE` には、Schedule を置く名前空間の `CREATE` 権限が要る（[権限](security.ja.md#権限)）。
-* `DROP SCHEDULE` は、未決着のティック、DLQ、および完了記録もまとめて削除する（[削除](schema-changes.ja.md#削除)）。
+* `DROP SCHEDULE` は、未決着のティックおよび DLQ もまとめて削除する（[削除](schema-changes.ja.md#削除)）。
 
 ## ティックの中身
 
@@ -58,7 +56,7 @@ CREATE SCHEDULE sync_exchange_rates SET
 | `_scheduled_at` | 予定の時刻（`TIMESTAMP`、`NULL` にならない）。`TRIGGER SCHEDULE ... AT` では指定した時刻 |
 | `_trigger` | 自動発火では `'cron'`、`TRIGGER SCHEDULE` では `'manual'`（`STRING`） |
 
-* 基本システム列のうち、`_ordering_key` と `_name` は `NULL`、`_headers` は空のマップ `MAP[]` とする。`_caused_by` は、自動発火では空配列 `[]`、`TRIGGER SCHEDULE` では同じトランザクション内で決着した配信があればその重複のない `_event_id` の並びとする（[完了したイベントの記録と因果リンク](consumers.ja.md#完了したイベントの記録と因果リンク)）。`_emitted_at` と `_visible_at` は、ティックを積んだ時刻とする。
+* 基本システム列のうち、`_ordering_key` と `_name` は `NULL`、`_headers` は空のマップ `MAP[]` とする。`_caused_by` は、自動発火では空配列 `[]`、`TRIGGER SCHEDULE` では同じトランザクション内で決着した配信があればその重複のない `_event_id` の並びとする（[因果リンク](consumers.ja.md#因果リンク)）。`_emitted_at` と `_visible_at` は、ティックを積んだ時刻とする。
 * 同時に処理されるティックの数は、`max_delivering` で決まる。
 
 ## 受け取りと決着
@@ -66,7 +64,7 @@ CREATE SCHEDULE sync_exchange_rates SET
 * ワーカーは `Consume` RPC で Schedule に直接つなぐ（`SubscribeInit.target` に Schedule の名前を指定し、`tenant` は指定しない。[API](api.ja.md#grpc-サービス定義)）。1 つの Schedule に複数のワーカーをつなぐと、ティックを競合消費する。
 * 決着は `ACK / NAK / DEFER / TERM ON <schedule> <receipt>` で行い、期限の延長は `Extend` RPC（`delivery`）で行う（[`ACK` / `NAK` / `DEFER` / `TERM`](consumers.ja.md#ack--nak--defer--term)）。決着はテナントを指定しない Global Shard のトランザクションで送る。同じトランザクションで、グローバルテーブルの更新や、テナントの Queue への [`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) とあわせて確定できる。
 * `EMIT INTO <schedule>` と `CANCEL ON <schedule>` は書けない（`INVALID_REQUEST`）。ティックを積めるのは、自動発火と `TRIGGER SCHEDULE` だけである。
-* 未決着のティックの読み取り（`FROM unsettled_events(<schedule>)`）、DLQ の読み取り・再投入・削除（`FROM dead_letters(<schedule>)`、`REDRIVE FROM dead_letters(<schedule>)`、`DELETE FROM dead_letters(<schedule>)`）、および完了記録の読み取り（`FROM completed_events(<schedule>)`）は、[Queue を読む](queues.ja.md#queue-を読む)と同じ規則で働く。`unsettled_events(<schedule>)` と `dead_letters(<schedule>)` の列は、基本システム列、`_scheduled_at`、`_trigger` の後ろに、それぞれの関数の状態列が並ぶ。`completed_events(<schedule>)` の列は、グローバル Queue の場合と同じである。`scheduled_events(<schedule>)` は持たない（ティックは積んだ時点で見える）。
+* 未決着のティックの読み取り（`FROM unsettled_events(<schedule>)`）および DLQ の読み取り・再投入・削除（`FROM dead_letters(<schedule>)`、`REDRIVE FROM dead_letters(<schedule>)`、`DELETE FROM dead_letters(<schedule>)`）は、[Queue を読む](queues.ja.md#queue-を読む)と同じ規則で働く。`unsettled_events(<schedule>)` と `dead_letters(<schedule>)` の列は、基本システム列、`_scheduled_at`、`_trigger` の後ろに、それぞれの関数の状態列が並ぶ。`scheduled_events(<schedule>)` は持たない（ティックは積んだ時点で見える）。
 * 再投入（`REDRIVE`）は `max_bytes` の上限を検査し、超える場合は `BUFFER_FULL` とする。
 * 必要な権限は、受け取りと決着が `CONSUME` 権限、読み取りが `SELECT` 権限、DLQ の再投入と削除が Queue と同じ権限である（[権限](security.ja.md#権限)）。
 

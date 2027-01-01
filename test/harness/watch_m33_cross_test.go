@@ -1042,7 +1042,7 @@ func TestWatchM33Phase1StatsAcrossCrashRestoreCloneAndPurge(t *testing.T) {
 // TestWatchM33JWTIssuerRotationAndStreamInvalidation verifies tenant-bound JWT
 // Watch eviction on TOKEN ISSUER rotation with JWKS faults, EMIT ASYNC INTO +
 // _caused_by Stream invalidation waking Watch(FROM <stream>) under WT-1/WT-2,
-// and Watch(FROM completed_events(...)) returning INVALID_REQUEST with
+// and Watch(FROM unsettled_events(...)) returning INVALID_REQUEST with
 // auth-before-watchability precedence.
 func TestWatchM33JWTIssuerRotationAndStreamInvalidation(t *testing.T) {
 	NeedProcesses(t)
@@ -1327,31 +1327,31 @@ func TestWatchM33JWTIssuerRotationAndStreamInvalidation(t *testing.T) {
 		t.Fatalf("delivered async event _caused_by = %+v, want to contain %s", cbRows, seedEventID)
 	}
 
-	// 3. Watch(FROM completed_events(...)) returns INVALID_REQUEST with auth-before-watchability precedence.
-	ceSQL := "SELECT _event_id FROM completed_events(" + watchConsumerName + ")"
-	checkCERefused := func(label string, caller *serverClient, wantCode, wantReason string) {
+	// 3. Watch(FROM unsettled_events(...)) returns INVALID_REQUEST with auth-before-watchability precedence.
+	ueSQL := "SELECT _event_id FROM unsettled_events(" + watchConsumerName + ")"
+	checkUERefused := func(label string, caller *serverClient, wantCode, wantReason string) {
 		t.Helper()
 		st, err := caller.db.Watch(ctx, &osmiav1.WatchRequest{
 			Tenant: check.RequestTenant(tn),
-			Tag:    "wm33.ce." + label,
-			Sql:    ceSQL,
+			Tag:    "wm33.ue." + label,
+			Sql:    ueSQL,
 		})
 		if err == nil {
 			_, err = st.Receive()
 			_ = st.Close()
 		}
 		if err == nil {
-			t.Fatalf("%s Watch(completed_events) succeeded, want code=%s reason=%s", label, wantCode, wantReason)
+			t.Fatalf("%s Watch(unsettled_events) succeeded, want code=%s reason=%s", label, wantCode, wantReason)
 		}
 		gotCode, gotReason := watchRPCReasonAndCode(err)
 		if wantReason != "" && gotReason != wantReason {
-			t.Fatalf("%s Watch(completed_events) reason=%q code=%q (err=%v), want reason=%s", label, gotReason, gotCode, err, wantReason)
+			t.Fatalf("%s Watch(unsettled_events) reason=%q code=%q (err=%v), want reason=%s", label, gotReason, gotCode, err, wantReason)
 		}
 		if wantReason == "" && gotCode != wantCode {
-			t.Fatalf("%s Watch(completed_events) code=%q reason=%q (err=%v), want code=%s", label, gotCode, gotReason, err, wantCode)
+			t.Fatalf("%s Watch(unsettled_events) code=%q reason=%q (err=%v), want code=%s", label, gotCode, gotReason, err, wantCode)
 		}
 	}
-	checkCERefused("admin", cl, "invalid_argument", reasons.InvalidRequest.Reason())
+	checkUERefused("admin", cl, "invalid_argument", reasons.InvalidRequest.Reason())
 
 	unauthClient, err := newServerClient(proc.addr, history.EntryGRPC, authIdentity{})
 	if err != nil {
@@ -1359,7 +1359,7 @@ func TestWatchM33JWTIssuerRotationAndStreamInvalidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer unauthClient.close()
-	checkCERefused("unauth", unauthClient, "unauthenticated", "")
+	checkUERefused("unauth", unauthClient, "unauthenticated", "")
 
 	noPrivTok, noPrivHex, err := newWatchStaticToken()
 	if err != nil {
@@ -1378,7 +1378,7 @@ func TestWatchM33JWTIssuerRotationAndStreamInvalidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer noPrivClient.close()
-	checkCERefused("nopriv", noPrivClient, "permission_denied", "")
+	checkUERefused("nopriv", noPrivClient, "permission_denied", "")
 
 	watchM33StopClean(t, proc, cl, sock)
 

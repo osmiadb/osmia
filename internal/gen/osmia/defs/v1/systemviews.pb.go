@@ -42,8 +42,6 @@ const (
 	SettingGroup_SETTING_GROUP_RETRY SettingGroup = 6
 	// Dead-letter queue retention settings.
 	SettingGroup_SETTING_GROUP_DEAD_LETTER SettingGroup = 7
-	// Completed-event retention settings.
-	SettingGroup_SETTING_GROUP_COMPLETED SettingGroup = 8
 )
 
 // Enum value maps for SettingGroup.
@@ -57,7 +55,6 @@ var (
 		5: "SETTING_GROUP_DELIVERY",
 		6: "SETTING_GROUP_RETRY",
 		7: "SETTING_GROUP_DEAD_LETTER",
-		8: "SETTING_GROUP_COMPLETED",
 	}
 	SettingGroup_value = map[string]int32{
 		"SETTING_GROUP_UNSPECIFIED": 0,
@@ -68,7 +65,6 @@ var (
 		"SETTING_GROUP_DELIVERY":    5,
 		"SETTING_GROUP_RETRY":       6,
 		"SETTING_GROUP_DEAD_LETTER": 7,
-		"SETTING_GROUP_COMPLETED":   8,
 	}
 )
 
@@ -413,7 +409,7 @@ const file_osmia_defs_v1_systemviews_proto_rawDesc = "" +
 	"\bnullable\x18\x04 \x01(\bR\bnullable\x12 \n" +
 	"\vdescription\x18\x05 \x01(\tR\vdescription\x12@\n" +
 	"\rsetting_group\x18\x06 \x01(\x0e2\x1b.osmia.defs.v1.SettingGroupR\fsettingGroup\x12\x1b\n" +
-	"\tbyte_size\x18\a \x01(\bR\bbyteSize*\x89\x02\n" +
+	"\tbyte_size\x18\a \x01(\bR\bbyteSize*\x8b\x02\n" +
 	"\fSettingGroup\x12\x1d\n" +
 	"\x19SETTING_GROUP_UNSPECIFIED\x10\x00\x12\x16\n" +
 	"\x12SETTING_GROUP_RATE\x10\x01\x12\x1b\n" +
@@ -422,8 +418,7 @@ const file_osmia_defs_v1_systemviews_proto_rawDesc = "" +
 	"\x16SETTING_GROUP_CAPACITY\x10\x04\x12\x1a\n" +
 	"\x16SETTING_GROUP_DELIVERY\x10\x05\x12\x17\n" +
 	"\x13SETTING_GROUP_RETRY\x10\x06\x12\x1d\n" +
-	"\x19SETTING_GROUP_DEAD_LETTER\x10\a\x12\x1b\n" +
-	"\x17SETTING_GROUP_COMPLETED\x10\bB\xb7\x01\n" +
+	"\x19SETTING_GROUP_DEAD_LETTER\x10\a\"\x04\b\b\x10\b*\x17SETTING_GROUP_COMPLETEDB\xb7\x01\n" +
 	"\x11com.osmia.defs.v1B\x10SystemviewsProtoP\x01Z:github.com/osmiadb/osmia/internal/gen/osmia/defs/v1;defsv1\xa2\x02\x03ODX\xaa\x02\rOsmia.Defs.V1\xca\x02\rOsmia\\Defs\\V1\xe2\x02\x19Osmia\\Defs\\V1\\GPBMetadata\xea\x02\x0fOsmia::Defs::V1b\x06proto3"
 
 var (

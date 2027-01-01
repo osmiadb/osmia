@@ -51,8 +51,6 @@ const (
 	SettingGroupRetry SettingGroup = 6
 	// Dead-letter queue retention settings.
 	SettingGroupDeadLetter SettingGroup = 7
-	// Completed-event retention settings.
-	SettingGroupCompleted SettingGroup = 8
 )
 
 // String returns the name of the setting group in lower case, or "" for a
@@ -75,8 +73,6 @@ func (g SettingGroup) String() string {
 		return "retry"
 	case SettingGroupDeadLetter:
 		return "dead_letter"
-	case SettingGroupCompleted:
-		return "completed"
 	}
 	return ""
 }
@@ -234,10 +230,6 @@ func SettingGroupByName(col string) (SettingGroup, bool) {
 		return SettingGroupDeadLetter, true
 	case "dead_letter_max_bytes_per_tenant":
 		return SettingGroupDeadLetter, true
-	case "completed_max_age":
-		return SettingGroupCompleted, true
-	case "completed_max_bytes":
-		return SettingGroupCompleted, true
 	case "cron":
 		return SettingGroupFiring, true
 	case "time_zone":
@@ -853,13 +845,11 @@ type QueuesRow[V any] struct {
 	DeadLetterMaxAge            V // dead_letter_max_age Nullable(INTERVAL)
 	DeadLetterMaxBytes          V // dead_letter_max_bytes Nullable(UINT64)
 	DeadLetterMaxBytesPerTenant V // dead_letter_max_bytes_per_tenant Nullable(UINT64)
-	CompletedMaxAge             V // completed_max_age INTERVAL
-	CompletedMaxBytes           V // completed_max_bytes UINT64
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r QueuesRow[V]) Values() []V {
-	return []V{r.SchemaName, r.QueueName, r.Scope, r.TenantType, r.TenantKeyColumn, r.MaxBytes, r.MaxBytesPerTenant, r.MaxDeliveringPerTenant, r.MaxDelivering, r.AckWait, r.MaxDeliver, r.MaxDefer, r.RetryDelayMin, r.RetryDelayMax, r.DeadLetterMaxAge, r.DeadLetterMaxBytes, r.DeadLetterMaxBytesPerTenant, r.CompletedMaxAge, r.CompletedMaxBytes}
+	return []V{r.SchemaName, r.QueueName, r.Scope, r.TenantType, r.TenantKeyColumn, r.MaxBytes, r.MaxBytesPerTenant, r.MaxDeliveringPerTenant, r.MaxDelivering, r.AckWait, r.MaxDeliver, r.MaxDefer, r.RetryDelayMin, r.RetryDelayMax, r.DeadLetterMaxAge, r.DeadLetterMaxBytes, r.DeadLetterMaxBytesPerTenant}
 }
 
 // QueuesSettings holds one value of V for each setting column of
@@ -880,8 +870,6 @@ type QueuesSettings[V any] struct {
 	DeadLetterMaxAge            V // dead_letter_max_age Nullable(INTERVAL)
 	DeadLetterMaxBytes          V // dead_letter_max_bytes Nullable(UINT64)
 	DeadLetterMaxBytesPerTenant V // dead_letter_max_bytes_per_tenant Nullable(UINT64)
-	CompletedMaxAge             V // completed_max_age INTERVAL
-	CompletedMaxBytes           V // completed_max_bytes UINT64
 }
 
 // QueueStatsRow is a row of system.queue_stats, with one field for each column. The linter
@@ -910,13 +898,11 @@ type QueueStatsRow[V any] struct {
 	DeadLetterSizeBytes     V // dead_letter_size_bytes UINT64
 	DeadLetterHeldBytes     V // dead_letter_held_bytes UINT64
 	DeadLetterDroppedCount  V // dead_letter_dropped_count UINT64
-	CompletedCount          V // completed_count UINT64
-	CompletedSizeBytes      V // completed_size_bytes UINT64
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r QueueStatsRow[V]) Values() []V {
-	return []V{r.SchemaName, r.QueueName, r.Scope, r.State, r.PausedAt, r.WorkerCount, r.PendingCount, r.InflightCount, r.DeliveringCount, r.RetryWaitingCount, r.DeferredCount, r.SizeBytes, r.UtilizationPct, r.OldestPendingAge, r.BlockedOrderingKeyCount, r.ScheduledEventCount, r.NextScheduledAt, r.DeadLetterCount, r.DeadLetterSizeBytes, r.DeadLetterHeldBytes, r.DeadLetterDroppedCount, r.CompletedCount, r.CompletedSizeBytes}
+	return []V{r.SchemaName, r.QueueName, r.Scope, r.State, r.PausedAt, r.WorkerCount, r.PendingCount, r.InflightCount, r.DeliveringCount, r.RetryWaitingCount, r.DeferredCount, r.SizeBytes, r.UtilizationPct, r.OldestPendingAge, r.BlockedOrderingKeyCount, r.ScheduledEventCount, r.NextScheduledAt, r.DeadLetterCount, r.DeadLetterSizeBytes, r.DeadLetterHeldBytes, r.DeadLetterDroppedCount}
 }
 
 // QueueTenantsRow is a row of system.queue_tenants, with one field for each column. The linter
@@ -942,13 +928,11 @@ type QueueTenantsRow[V any] struct {
 	DeadLetterCount         V // dead_letter_count UINT64
 	DeadLetterSizeBytes     V // dead_letter_size_bytes UINT64
 	DeadLetterHeldBytes     V // dead_letter_held_bytes UINT64
-	CompletedCount          V // completed_count UINT64
-	CompletedSizeBytes      V // completed_size_bytes UINT64
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r QueueTenantsRow[V]) Values() []V {
-	return []V{r.SchemaName, r.QueueName, r.TenantType, r.Tenant, r.PendingCount, r.InflightCount, r.DeliveringCount, r.RetryWaitingCount, r.DeferredCount, r.SizeBytes, r.UtilizationPct, r.OldestPendingAge, r.BlockedOrderingKeyCount, r.ScheduledEventCount, r.NextScheduledAt, r.DeadLetterCount, r.DeadLetterSizeBytes, r.DeadLetterHeldBytes, r.CompletedCount, r.CompletedSizeBytes}
+	return []V{r.SchemaName, r.QueueName, r.TenantType, r.Tenant, r.PendingCount, r.InflightCount, r.DeliveringCount, r.RetryWaitingCount, r.DeferredCount, r.SizeBytes, r.UtilizationPct, r.OldestPendingAge, r.BlockedOrderingKeyCount, r.ScheduledEventCount, r.NextScheduledAt, r.DeadLetterCount, r.DeadLetterSizeBytes, r.DeadLetterHeldBytes}
 }
 
 // ConsumersRow is a row of system.consumers, with one field for each column. The linter
@@ -970,13 +954,11 @@ type ConsumersRow[V any] struct {
 	DeadLetterMaxAge            V // dead_letter_max_age Nullable(INTERVAL)
 	DeadLetterMaxBytes          V // dead_letter_max_bytes Nullable(UINT64)
 	DeadLetterMaxBytesPerTenant V // dead_letter_max_bytes_per_tenant Nullable(UINT64)
-	CompletedMaxAge             V // completed_max_age INTERVAL
-	CompletedMaxBytes           V // completed_max_bytes UINT64
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r ConsumersRow[V]) Values() []V {
-	return []V{r.SchemaName, r.ConsumerName, r.StreamSchema, r.StreamName, r.MaxDeliveringPerTenant, r.MaxDelivering, r.AckWait, r.MaxDeliver, r.MaxDefer, r.RetryDelayMin, r.RetryDelayMax, r.DeadLetterMaxAge, r.DeadLetterMaxBytes, r.DeadLetterMaxBytesPerTenant, r.CompletedMaxAge, r.CompletedMaxBytes}
+	return []V{r.SchemaName, r.ConsumerName, r.StreamSchema, r.StreamName, r.MaxDeliveringPerTenant, r.MaxDelivering, r.AckWait, r.MaxDeliver, r.MaxDefer, r.RetryDelayMin, r.RetryDelayMax, r.DeadLetterMaxAge, r.DeadLetterMaxBytes, r.DeadLetterMaxBytesPerTenant}
 }
 
 // ConsumersSettings holds one value of V for each setting column of
@@ -995,8 +977,6 @@ type ConsumersSettings[V any] struct {
 	DeadLetterMaxAge            V // dead_letter_max_age Nullable(INTERVAL)
 	DeadLetterMaxBytes          V // dead_letter_max_bytes Nullable(UINT64)
 	DeadLetterMaxBytesPerTenant V // dead_letter_max_bytes_per_tenant Nullable(UINT64)
-	CompletedMaxAge             V // completed_max_age INTERVAL
-	CompletedMaxBytes           V // completed_max_bytes UINT64
 }
 
 // ConsumerStatsRow is a row of system.consumer_stats, with one field for each column. The linter
@@ -1023,13 +1003,11 @@ type ConsumerStatsRow[V any] struct {
 	DeadLetterSizeBytes     V // dead_letter_size_bytes UINT64
 	DeadLetterHeldBytes     V // dead_letter_held_bytes UINT64
 	DeadLetterDroppedCount  V // dead_letter_dropped_count UINT64
-	CompletedCount          V // completed_count UINT64
-	CompletedSizeBytes      V // completed_size_bytes UINT64
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r ConsumerStatsRow[V]) Values() []V {
-	return []V{r.SchemaName, r.ConsumerName, r.StreamSchema, r.StreamName, r.State, r.PausedAt, r.WorkerCount, r.PendingCount, r.InflightCount, r.DeliveringCount, r.RetryWaitingCount, r.DeferredCount, r.OldestPendingAge, r.BlockedOrderingKeyCount, r.DroppedUnconsumedCount, r.DeadLetterCount, r.DeadLetterSizeBytes, r.DeadLetterHeldBytes, r.DeadLetterDroppedCount, r.CompletedCount, r.CompletedSizeBytes}
+	return []V{r.SchemaName, r.ConsumerName, r.StreamSchema, r.StreamName, r.State, r.PausedAt, r.WorkerCount, r.PendingCount, r.InflightCount, r.DeliveringCount, r.RetryWaitingCount, r.DeferredCount, r.OldestPendingAge, r.BlockedOrderingKeyCount, r.DroppedUnconsumedCount, r.DeadLetterCount, r.DeadLetterSizeBytes, r.DeadLetterHeldBytes, r.DeadLetterDroppedCount}
 }
 
 // ConsumerTenantsRow is a row of system.consumer_tenants, with one field for each column. The linter
@@ -1051,13 +1029,11 @@ type ConsumerTenantsRow[V any] struct {
 	DeadLetterCount         V // dead_letter_count UINT64
 	DeadLetterSizeBytes     V // dead_letter_size_bytes UINT64
 	DeadLetterHeldBytes     V // dead_letter_held_bytes UINT64
-	CompletedCount          V // completed_count UINT64
-	CompletedSizeBytes      V // completed_size_bytes UINT64
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r ConsumerTenantsRow[V]) Values() []V {
-	return []V{r.SchemaName, r.ConsumerName, r.TenantType, r.Tenant, r.PendingCount, r.InflightCount, r.DeliveringCount, r.RetryWaitingCount, r.DeferredCount, r.OldestPendingAge, r.BlockedOrderingKeyCount, r.DeadLetterCount, r.DeadLetterSizeBytes, r.DeadLetterHeldBytes, r.CompletedCount, r.CompletedSizeBytes}
+	return []V{r.SchemaName, r.ConsumerName, r.TenantType, r.Tenant, r.PendingCount, r.InflightCount, r.DeliveringCount, r.RetryWaitingCount, r.DeferredCount, r.OldestPendingAge, r.BlockedOrderingKeyCount, r.DeadLetterCount, r.DeadLetterSizeBytes, r.DeadLetterHeldBytes}
 }
 
 // OutboxRow is a row of system.outbox, with one field for each column. The linter
@@ -1102,13 +1078,11 @@ type SchedulesRow[V any] struct {
 	RetryDelayMax      V // retry_delay_max INTERVAL
 	DeadLetterMaxAge   V // dead_letter_max_age Nullable(INTERVAL)
 	DeadLetterMaxBytes V // dead_letter_max_bytes Nullable(UINT64)
-	CompletedMaxAge    V // completed_max_age INTERVAL
-	CompletedMaxBytes  V // completed_max_bytes UINT64
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r SchedulesRow[V]) Values() []V {
-	return []V{r.SchemaName, r.ScheduleName, r.Cron, r.TimeZone, r.MaxBytes, r.MaxDelivering, r.AckWait, r.MaxDeliver, r.MaxDefer, r.RetryDelayMin, r.RetryDelayMax, r.DeadLetterMaxAge, r.DeadLetterMaxBytes, r.CompletedMaxAge, r.CompletedMaxBytes}
+	return []V{r.SchemaName, r.ScheduleName, r.Cron, r.TimeZone, r.MaxBytes, r.MaxDelivering, r.AckWait, r.MaxDeliver, r.MaxDefer, r.RetryDelayMin, r.RetryDelayMax, r.DeadLetterMaxAge, r.DeadLetterMaxBytes}
 }
 
 // SchedulesSettings holds one value of V for each setting column of
@@ -1128,8 +1102,6 @@ type SchedulesSettings[V any] struct {
 	RetryDelayMax      V // retry_delay_max INTERVAL
 	DeadLetterMaxAge   V // dead_letter_max_age Nullable(INTERVAL)
 	DeadLetterMaxBytes V // dead_letter_max_bytes Nullable(UINT64)
-	CompletedMaxAge    V // completed_max_age INTERVAL
-	CompletedMaxBytes  V // completed_max_bytes UINT64
 }
 
 // ScheduleStatsRow is a row of system.schedule_stats, with one field for each column. The linter
@@ -1158,13 +1130,11 @@ type ScheduleStatsRow[V any] struct {
 	DeadLetterCount        V // dead_letter_count UINT64
 	DeadLetterSizeBytes    V // dead_letter_size_bytes UINT64
 	DeadLetterDroppedCount V // dead_letter_dropped_count UINT64
-	CompletedCount         V // completed_count UINT64
-	CompletedSizeBytes     V // completed_size_bytes UINT64
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r ScheduleStatsRow[V]) Values() []V {
-	return []V{r.SchemaName, r.ScheduleName, r.State, r.PausedAt, r.NextAt, r.BlockedReason, r.LastScheduledAt, r.SkippedCount, r.LastSkipReason, r.WorkerCount, r.PendingCount, r.InflightCount, r.DeliveringCount, r.RetryWaitingCount, r.DeferredCount, r.SizeBytes, r.UtilizationPct, r.OldestPendingAge, r.DeadLetterCount, r.DeadLetterSizeBytes, r.DeadLetterDroppedCount, r.CompletedCount, r.CompletedSizeBytes}
+	return []V{r.SchemaName, r.ScheduleName, r.State, r.PausedAt, r.NextAt, r.BlockedReason, r.LastScheduledAt, r.SkippedCount, r.LastSkipReason, r.WorkerCount, r.PendingCount, r.InflightCount, r.DeliveringCount, r.RetryWaitingCount, r.DeferredCount, r.SizeBytes, r.UtilizationPct, r.OldestPendingAge, r.DeadLetterCount, r.DeadLetterSizeBytes, r.DeadLetterDroppedCount}
 }
 
 // JobsRow is a row of system.jobs, with one field for each column. The linter
@@ -1660,8 +1630,6 @@ var viewTable = [...]viewEntry{
 		{name: "dead_letter_max_age", typeName: "Nullable(INTERVAL)", typ: sqltypes.Interval, nullable: true, settingGroup: SettingGroupDeadLetter, description: "The setting `dead_letter_max_age`. `NULL` when there is no limit"},
 		{name: "dead_letter_max_bytes", typeName: "Nullable(UINT64)", typ: sqltypes.Uint64, nullable: true, settingGroup: SettingGroupDeadLetter, byteSize: true, description: "The setting `dead_letter_max_bytes`, in bytes. `NULL` when there is no limit"},
 		{name: "dead_letter_max_bytes_per_tenant", typeName: "Nullable(UINT64)", typ: sqltypes.Uint64, nullable: true, settingGroup: SettingGroupDeadLetter, byteSize: true, description: "The setting `dead_letter_max_bytes_per_tenant`, in bytes. `NULL` when there is no limit"},
-		{name: "completed_max_age", typeName: "INTERVAL", typ: sqltypes.Interval, settingGroup: SettingGroupCompleted, description: "The setting `completed_max_age`"},
-		{name: "completed_max_bytes", typeName: "UINT64", typ: sqltypes.Uint64, settingGroup: SettingGroupCompleted, byteSize: true, description: "The setting `completed_max_bytes`, in bytes"},
 	}},
 	{name: "queue_stats", columns: []Column{
 		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
@@ -1685,8 +1653,6 @@ var viewTable = [...]viewEntry{
 		{name: "dead_letter_size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The size of the DLQ now, in bytes"},
 		{name: "dead_letter_held_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The bytes that the limits of the DLQ count now: the size of the DLQ, in bytes"},
 		{name: "dead_letter_dropped_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The total number of the events that `dead_letter_max_age`, `dead_letter_max_bytes_per_tenant`, or `dead_letter_max_bytes` removed from the DLQ"},
-		{name: "completed_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the completed-event records kept now"},
-		{name: "completed_size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The size of the completed-event records kept now, in bytes"},
 	}},
 	{name: "queue_tenants", columns: []Column{
 		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
@@ -1707,8 +1673,6 @@ var viewTable = [...]viewEntry{
 		{name: "dead_letter_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the events in the DLQ now"},
 		{name: "dead_letter_size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The size of the DLQ now, in bytes"},
 		{name: "dead_letter_held_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The bytes that the limits of the DLQ count for the tenant now: the size of the DLQ, in bytes"},
-		{name: "completed_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the completed-event records of the tenant kept now"},
-		{name: "completed_size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The size of the completed-event records of the tenant kept now, in bytes"},
 	}},
 	{name: "consumers", columns: []Column{
 		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
@@ -1725,8 +1689,6 @@ var viewTable = [...]viewEntry{
 		{name: "dead_letter_max_age", typeName: "Nullable(INTERVAL)", typ: sqltypes.Interval, nullable: true, settingGroup: SettingGroupDeadLetter, description: "The setting `dead_letter_max_age`. `NULL` when there is no limit"},
 		{name: "dead_letter_max_bytes", typeName: "Nullable(UINT64)", typ: sqltypes.Uint64, nullable: true, settingGroup: SettingGroupDeadLetter, byteSize: true, description: "The setting `dead_letter_max_bytes`, in bytes. `NULL` when there is no limit"},
 		{name: "dead_letter_max_bytes_per_tenant", typeName: "Nullable(UINT64)", typ: sqltypes.Uint64, nullable: true, settingGroup: SettingGroupDeadLetter, byteSize: true, description: "The setting `dead_letter_max_bytes_per_tenant`, in bytes. `NULL` when there is no limit"},
-		{name: "completed_max_age", typeName: "INTERVAL", typ: sqltypes.Interval, settingGroup: SettingGroupCompleted, description: "The setting `completed_max_age`"},
-		{name: "completed_max_bytes", typeName: "UINT64", typ: sqltypes.Uint64, settingGroup: SettingGroupCompleted, byteSize: true, description: "The setting `completed_max_bytes`, in bytes"},
 	}},
 	{name: "consumer_stats", columns: []Column{
 		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
@@ -1748,8 +1710,6 @@ var viewTable = [...]viewEntry{
 		{name: "dead_letter_size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The size of the DLQ now, in bytes"},
 		{name: "dead_letter_held_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The bytes that the limits of the DLQ count now: the size of the DLQ, and of the events that `REDRIVE` moved back and that are not settled, in bytes"},
 		{name: "dead_letter_dropped_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The total number of the events that `dead_letter_max_age`, `dead_letter_max_bytes_per_tenant`, or `dead_letter_max_bytes` removed from the DLQ"},
-		{name: "completed_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the completed-event records kept now"},
-		{name: "completed_size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The size of the completed-event records kept now, in bytes"},
 	}},
 	{name: "consumer_tenants", columns: []Column{
 		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
@@ -1766,8 +1726,6 @@ var viewTable = [...]viewEntry{
 		{name: "dead_letter_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the events in the DLQ now"},
 		{name: "dead_letter_size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The size of the DLQ now, in bytes"},
 		{name: "dead_letter_held_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The bytes that the limits of the DLQ count for the tenant now: the size of the DLQ, and of the events that `REDRIVE` moved back and that are not settled, in bytes"},
-		{name: "completed_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the completed-event records of the tenant kept now"},
-		{name: "completed_size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The size of the completed-event records of the tenant kept now, in bytes"},
 	}},
 	{name: "outbox", columns: []Column{
 		{name: "shard_id", typeName: "STRING", typ: sqltypes.String, description: "The ID of the shard that holds the events (`'global'`, `'shard_1'`, and so on)"},
@@ -1797,8 +1755,6 @@ var viewTable = [...]viewEntry{
 		{name: "retry_delay_max", typeName: "INTERVAL", typ: sqltypes.Interval, settingGroup: SettingGroupRetry, description: "The setting `retry_delay_max`"},
 		{name: "dead_letter_max_age", typeName: "Nullable(INTERVAL)", typ: sqltypes.Interval, nullable: true, settingGroup: SettingGroupDeadLetter, description: "The setting `dead_letter_max_age`. `NULL` when there is no limit"},
 		{name: "dead_letter_max_bytes", typeName: "Nullable(UINT64)", typ: sqltypes.Uint64, nullable: true, settingGroup: SettingGroupDeadLetter, byteSize: true, description: "The setting `dead_letter_max_bytes`, in bytes. `NULL` when there is no limit"},
-		{name: "completed_max_age", typeName: "INTERVAL", typ: sqltypes.Interval, settingGroup: SettingGroupCompleted, description: "The setting `completed_max_age`"},
-		{name: "completed_max_bytes", typeName: "UINT64", typ: sqltypes.Uint64, settingGroup: SettingGroupCompleted, byteSize: true, description: "The setting `completed_max_bytes`, in bytes"},
 	}},
 	{name: "schedule_stats", columns: []Column{
 		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
@@ -1822,8 +1778,6 @@ var viewTable = [...]viewEntry{
 		{name: "dead_letter_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the ticks in the DLQ now"},
 		{name: "dead_letter_size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The size of the DLQ now, in bytes"},
 		{name: "dead_letter_dropped_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The total number of the ticks that `dead_letter_max_age` or `dead_letter_max_bytes` removed from the DLQ"},
-		{name: "completed_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the completed-event records kept now"},
-		{name: "completed_size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The size of the completed-event records kept now, in bytes"},
 	}},
 	{name: "jobs", columns: []Column{
 		{name: "id", typeName: "UUID", typ: sqltypes.Uuid, description: "The ID of the job"},
@@ -2154,7 +2108,7 @@ var explainColumns = []Column{
 	{name: "object_type", typeName: "STRING", typ: sqltypes.String, description: "The kind of the object that it reads: `'TABLE'`, `'STREAM'`, `'QUEUE'`, `'CONSUMER'`, or `'SCHEDULE'`"},
 	{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace of the object"},
 	{name: "object_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the object"},
-	{name: "key_type", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The kind of the key that it reads with: `'PRIMARY_KEY'`, `'UNIQUE'` (a unique constraint), or `'INDEX'` (an index) for a table, `'EVENT_SEQ'` for the events of a Stream, `'VISIBLE_AT'` for the scheduled events of a Stream or a Queue, `'DEAD_LETTERED_AT'` for the DLQ of a Consumer or a Queue, `'COMPLETED_AT'` for the completed events of a Consumer, a Queue, or a Schedule, and `'ORDERING_KEY'`, `'DELIVERY_STATE'`, or `'EVENT_SEQ'` for the unsettled events of a Consumer or a Queue"},
+	{name: "key_type", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The kind of the key that it reads with: `'PRIMARY_KEY'`, `'UNIQUE'` (a unique constraint), or `'INDEX'` (an index) for a table, `'EVENT_SEQ'` for the events of a Stream, `'VISIBLE_AT'` for the scheduled events of a Stream or a Queue, `'DEAD_LETTERED_AT'` for the DLQ of a Consumer or a Queue, and `'ORDERING_KEY'`, `'DELIVERY_STATE'`, or `'EVENT_SEQ'` for the unsettled events of a Consumer or a Queue"},
 	{name: "key_name", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The name of the unique constraint or the indexed column whose key it reads with. `NULL` for the other keys"},
 	{name: "range_columns", typeName: "Array(STRING)", typ: sqltypes.Array, element: sqltypes.String, description: "The columns that narrow the range that it reads, in order. An empty array means that no condition narrows the range"},
 	{name: "path", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "Which read of the statement the row shows. For an object that the statement names, its alias, or its name when it has no alias. For a path, the path, such as `e.manager.manager`. `NULL` for a read of a check of a `LINK`, and for the read of the DLQ by `REDRIVE` and `DELETE FROM dead_letters()`"},

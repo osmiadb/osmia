@@ -962,11 +962,10 @@ func decodeStateWithProgress(m history.Model, layout sqlmodel.TenantLayout, prog
 			// Consumers, and of the Schedules follow them through the
 			// entries.
 			continue
-		case checkcore.IsStatsKey(k), checkcore.IsCompletedKey(k), isShardLocalJobProgressKey(k):
-			// Statement stats, tenant stats, completed event records, and
-			// job_progress records hold per-run timestamps, operational
-			// aggregates, or random job UUIDs that differ across independent
-			// runs.
+		case checkcore.IsStatsKey(k), isShardLocalJobProgressKey(k):
+			// Statement stats, tenant stats, and job_progress records hold
+			// per-run timestamps, operational aggregates, or random job UUIDs
+			// that differ across independent runs.
 			continue
 		case checkcore.IsJobKey(k):
 			jid, kerr := keyspace.DecodeJobKey(k)

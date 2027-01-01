@@ -132,6 +132,11 @@ func checkStreamOps(req commitrequest.Request, read commitrequest.ReadState) ([]
 			return nil, fmt.Errorf("commit request has %d stream operations, and its mutation %d writes the state of the streams too", len(req.StreamOps), i)
 		}
 	}
+	for i, cf := range req.CommitFills {
+		if touchesStreams(logentry.TablePut{Key: cf.Key}) {
+			return nil, fmt.Errorf("commit request has %d stream operations, and its commit fill %d writes the state of the streams too", len(req.StreamOps), i)
+		}
+	}
 	c := &opCheck{req: req, n: len(req.StreamOps)}
 	for i, op := range req.StreamOps {
 		c.i = i
@@ -179,7 +184,7 @@ func (c *opCheck) onStream(op commitrequest.StreamOp, tenant keyspace.Tenant) er
 
 // alone fails when op runs alone and its request has more.
 func (c *opCheck) alone(op commitrequest.StreamOp) error {
-	if op.RunsAlone() && (c.n > 1 || len(c.req.Mutations) > 0 || len(c.req.Marks) > 0) {
+	if op.RunsAlone() && (c.n > 1 || len(c.req.Mutations) > 0 || len(c.req.Marks) > 0 || len(c.req.CommitFills) > 0 || c.req.EmitCompletion.IsSome()) {
 		return fmt.Errorf("stream operation %d of %d is a %T, which runs alone in its request", c.i, c.n, op)
 	}
 	return nil
@@ -376,8 +381,10 @@ func checkEmit(e commitrequest.StreamEmit) error {
 		return errors.New("an event with a name and no schedule")
 	case e.Event.HasName && e.Event.Name.IsEmpty():
 		return errors.New("an event with an empty name")
-	case s.IgnoreConflict && !e.Event.HasName:
-		return errors.New("an event that ignores a conflict of names and has no name")
+	case s.NameConflict > commitrequest.NameConflictInvariant:
+		return fmt.Errorf("an event with a name conflict policy %d, which has no meaning", s.NameConflict)
+	case s.NameConflict != commitrequest.NameConflictFail && !e.Event.HasName:
+		return errors.New("an event with a name conflict policy and no name")
 	}
 	return nil
 }

@@ -781,7 +781,11 @@ const eventNameMaxBytes = commitrequest.MaxEventNameBytes
 // from lead. The commit fails with VALUE_OUT_OF_RANGE when the commit time
 // plus the period is after the last instant of TIMESTAMP.
 func emitEvent(tx StreamStager, lead Leader, s catalog.StreamRef, e logentry.StreamEvent, v Visibility) (txn.Emitted, error) {
-	sch := commitrequest.Schedule{LatestMicros: timeval.MaxTimestampMicros, IgnoreConflict: v.IgnoreConflict}
+	conflict := commitrequest.NameConflictFail
+	if v.IgnoreConflict {
+		conflict = commitrequest.NameConflictIgnore
+	}
+	sch := commitrequest.Schedule{LatestMicros: timeval.MaxTimestampMicros, NameConflict: conflict}
 	switch v.Kind {
 	case bind.VisibleAtCommit:
 		if e.HasName {

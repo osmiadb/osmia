@@ -103,6 +103,11 @@ type Request struct {
 	// Marks are the writes of the values that the commit order fixes. The
 	// entry has them after Mutations.
 	Marks []Mark
+	// CommitFills are immutable multi-span templates materialized after Marks
+	// with the commit wall-clock date and causal commit position, without
+	// reading state. Each key must be distinct and must not collide with any
+	// Mark key or TablePut/TableDelete key in Mutations.
+	CommitFills []CommitFill
 	// CounterRaises are the raises of the counters of AUTO_INCREMENT
 	// columns that the commit makes, such as those of SET AUTO_INCREMENT.
 	// The mark of each counter is among Marks.
@@ -127,6 +132,10 @@ type Request struct {
 	// the Streams on the state of the commit. The entry has their writes
 	// after Mutations, the marks, and the bitmap chunks.
 	StreamOps []StreamOp
+	// EmitCompletion, when Some, runs after StreamOps assign event results and
+	// before the entry is appended. Unlike Finalize, it cannot return
+	// arbitrary storage mutations.
+	EmitCompletion opt.Val[EmitCompletion]
 	// Finalize, when it is not nil, runs when the Adjudicator has decided
 	// that the request commits, and has given the events of StreamOps their
 	// sequence numbers and times, before it appends the entry. It returns
@@ -166,7 +175,7 @@ type CatalogChange struct {
 }
 
 // NoWrite reports whether the outcome of r is no write: r has no mutation,
-// no mark, no bitmap edit, and no operation on a Stream. Such a request gets
+// no mark, no commit fill, no bitmap edit, and no operation on a Stream. Such a request gets
 // the conflict check only, and makes no entry. There are two exceptions, each
 // of which makes an entry: a request whose fence writes, and a request whose
 // CatalogChange has a Target. The entry of the latter carries the Target as
@@ -176,8 +185,8 @@ type CatalogChange struct {
 // is no write, so that the failure is returned only when what the transaction
 // read is still current.
 func (r Request) NoWrite() bool {
-	return len(r.Mutations) == 0 && len(r.Marks) == 0 && len(r.BitmapEdits) == 0 &&
-		len(r.StreamOps) == 0
+	return len(r.Mutations) == 0 && len(r.Marks) == 0 && len(r.CommitFills) == 0 &&
+		len(r.BitmapEdits) == 0 && len(r.StreamOps) == 0
 }
 
 // StreamOp is an operation on a Stream of a commit request: a StreamEmit, a
@@ -245,8 +254,7 @@ type StreamOp interface {
 // committed, and not visible until visible_at. An event with a name
 // (Event.HasName) has a Schedule. When the tenant of the event has a
 // scheduled event with the same name in the Stream, the request fails with
-// NAMED_EVENT_EXISTS, or the event is not emitted with
-// Schedule.IgnoreConflict.
+// NAMED_EVENT_EXISTS, or follows Schedule.NameConflict.
 type StreamEmit struct {
 	Stream logentry.StreamID
 	// Name is the validated name of the Stream or the Queue with its
@@ -284,10 +292,9 @@ type Schedule struct {
 	LatestMicros ids.EpochMicros
 	// Token is the token of the receipt of the event.
 	Token uint64
-	// IgnoreConflict says what an EMIT with a name does when the tenant has
-	// a scheduled event with the same name: emit no event when it is true,
-	// and fail the request otherwise.
-	IgnoreConflict bool
+	// NameConflict says what an EMIT with a name does when the tenant has
+	// a scheduled event with the same name. The zero value fails closed.
+	NameConflict NameConflict
 }
 
 // ScheduleKind is the kind of a Schedule.

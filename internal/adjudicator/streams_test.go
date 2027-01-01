@@ -194,7 +194,12 @@ func after(e commitrequest.StreamEmit, d time.Duration, token uint64) commitrequ
 // named returns e with the name name, which ignores a conflict when ignore
 // is true.
 func named(e commitrequest.StreamEmit, name string, ignore bool) commitrequest.StreamEmit {
-	e.Event.HasName, e.Event.Name, e.Schedule.IgnoreConflict = true, logentry.NewEventText(name), ignore
+	e.Event.HasName, e.Event.Name = true, logentry.NewEventText(name)
+	if ignore {
+		e.Schedule.NameConflict = commitrequest.NameConflictIgnore
+	} else {
+		e.Schedule.NameConflict = commitrequest.NameConflictFail
+	}
 	return e
 }
 
@@ -493,7 +498,7 @@ func (m streamModel) applyWithStamp(ops []commitrequest.StreamOp, promStamps []i
 			if op.Event.HasName && slices.ContainsFunc(s.events, func(ev modelEvent) bool {
 				return ev.scheduled && ev.tenant == tenant && ev.hasName && ev.name == op.Event.Name.Raw()
 			}) {
-				if !op.Schedule.IgnoreConflict {
+				if op.Schedule.NameConflict != commitrequest.NameConflictIgnore {
 					return reject(reasons.NamedEventExists)
 				}
 				fx.ignored = append(fx.ignored, true)

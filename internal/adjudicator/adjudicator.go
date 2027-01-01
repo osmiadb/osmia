@@ -761,6 +761,12 @@ func (a *Adjudicator) Commit(ctx context.Context, req commitrequest.Request) (co
 	if err != nil {
 		return commitrequest.Answer{}, err
 	}
+	if err := checkCommitFills(req); err != nil {
+		return commitrequest.Answer{}, err
+	}
+	if err := checkEmitCompletion(req); err != nil {
+		return commitrequest.Answer{}, err
+	}
 	pre := preloaded{streams: initialWants(req, streams)}
 	for {
 		if err := a.preload(ctx, req, &pre); err != nil {
@@ -908,6 +914,12 @@ func (r *Alone) decide(ctx context.Context, req commitrequest.Request) (commitre
 	}
 	streams, err := checkStreamOps(req, r.a.readState)
 	if err != nil {
+		return commitrequest.Answer{}, err
+	}
+	if err := checkCommitFills(req); err != nil {
+		return commitrequest.Answer{}, err
+	}
+	if err := checkEmitCompletion(req); err != nil {
 		return commitrequest.Answer{}, err
 	}
 	// The reads of the run are checked once, against the entries after its
@@ -1146,7 +1158,10 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		a.beforeFill()
 	}
 	entryCatalog, pos := a.entryMeta(changesCatalog, hasTarget, logentry.LSN(target), req.SharedSnapshot)
-	mutations, filled, usedCommitPos := a.fill(req.Mutations, req.Marks, now, pos, deleted, raises)
+	mutations, baseMutations, filled, usedCommitPos, err := a.fill(req.Mutations, req.Marks, req.CommitFills, now, date, pos, deleted, raises)
+	if err != nil {
+		return commitrequest.Answer{}, false, err
+	}
 	if fenceWrites {
 		mutations = append(slices.Clip(mutations), fenceMutation)
 	}
@@ -1162,6 +1177,50 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 			}
 		}
 		mutations = append(out, streams...)
+	}
+	if ec, ok := req.EmitCompletion.Get(); ok {
+		usedCommitPos = true
+		emits := commitrequest.AssignedEmits{CommitPos: pos, Emits: run.emits()}
+		type completionResult struct {
+			hasPut bool
+			put    logentry.TablePut
+			err    error
+		}
+		res, matched := ec.Match(commitrequest.EmitCompletionCases[completionResult]{
+			Results: func(fn func(context.Context, commitrequest.AssignedEmits) error) completionResult {
+				return completionResult{err: fn(ctx, emits)}
+			},
+			Record: func(record commitrequest.Mark, fn func(context.Context, commitrequest.AssignedEmits) ([]byte, error)) completionResult {
+				suffix, cerr := fn(ctx, emits)
+				if cerr != nil {
+					return completionResult{err: cerr}
+				}
+				if len(suffix) == 0 {
+					return completionResult{err: errors.New("emit completion record callback returned an empty suffix")}
+				}
+				var val []byte
+				switch record.Value {
+				case commitrequest.LeaderTime:
+					val = record.FillLeaderTime(now, opt.Some(suffix))
+				case commitrequest.MarkCommitPos:
+					val = record.FillCommitPos(now, pos, opt.Some(suffix))
+				case commitrequest.HighestObjectID, commitrequest.Counter:
+					return completionResult{err: fmt.Errorf("emit completion record mark has value %d, which cannot hold a record", record.Value)}
+				default:
+					return completionResult{err: fmt.Errorf("emit completion record mark has value %d, which cannot hold a record", record.Value)}
+				}
+				return completionResult{hasPut: true, put: logentry.TablePut{Key: record.Key, Value: val}}
+			},
+		})
+		if !matched {
+			return commitrequest.Answer{}, false, errors.New("emit completion is uninitialized")
+		}
+		if res.err != nil {
+			return commitrequest.Answer{}, false, res.err
+		}
+		if res.hasPut {
+			mutations = append(slices.Clip(mutations), res.put)
+		}
 	}
 	if req.Finalize != nil {
 		usedCommitPos = true
@@ -1200,12 +1259,12 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		a.refTickets.appended(req.Tenant, req.RefTicket, lsn)
 	}
 	a.shared.appended(lsn, sharedDelta)
-	a.counters.appended(ticket, filled, req.Mutations)
-	a.bitmaps.commit(lsn, req.Mutations, updates)
+	a.counters.appended(ticket, filled, baseMutations)
+	a.bitmaps.commit(lsn, baseMutations, updates)
 	if fenceWrites {
 		a.fences.commit(change)
 	}
-	a.streams.commit(lsn, req.Mutations, run)
+	a.streams.commit(lsn, baseMutations, run)
 	a.recordPending(ticket, req, updates, run.writes(), fenceWrites, change.key)
 	if fenceWrites {
 		if a.fenceChanged != nil {
@@ -1230,23 +1289,23 @@ func (a *Adjudicator) conflict(req commitrequest.Request) (commitrequest.Answer,
 	return a.hist.DecideConflict(a.floor, a.appender.appended, a.CatalogLSN(), req)
 }
 
-// fill returns the mutations of an entry: mutations, and then the write of
-// each mark of marks. now is the leader time of the entry. A mark of a
-// counter that the Adjudicator no longer holds writes nothing, unless the
-// entry deletes the counter: then it writes the counter of deleted, as
-// prepareDeleted returned it. fill also returns the value that each other
-// mark of a counter writes. The caller
-// holds the token of serial, so the values of the marks follow the order of
-// the LSNs. A mark of a counter of raises writes the value raised, also when
-// the Adjudicator does not hold the counter.
-func (a *Adjudicator) fill(mutations []logentry.Mutation, marks []commitrequest.Mark, now time.Time, pos commitrequest.CommitPos, deleted map[string]deletedCounter, raises map[string]raising) ([]logentry.Mutation, []filled, bool) {
-	if len(marks) == 0 {
-		return mutations, nil, false
+// fill returns the mutations of an entry: mutations, then the write of each
+// mark of marks, and then the materialized TablePut of each CommitFill of
+// fills. base holds mutations plus the materialized CommitFill TablePuts
+// (excluding marks) for cache invalidation. now and date are the leader time
+// of the entry. A mark of a counter that the Adjudicator no longer holds
+// writes nothing, unless the entry deletes the counter: then it writes the
+// counter of deleted, as prepareDeleted returned it. fill also returns the
+// value that each other mark of a counter writes. The caller holds the token
+// of serial, so the values of the marks follow the order of the LSNs. A mark
+// of a counter of raises writes the value raised, also when the Adjudicator
+// does not hold the counter.
+func (a *Adjudicator) fill(mutations []logentry.Mutation, marks []commitrequest.Mark, fills []commitrequest.CommitFill, now time.Time, date ids.EpochMicros, pos commitrequest.CommitPos, deleted map[string]deletedCounter, raises map[string]raising) (entry, base []logentry.Mutation, counters []filled, usedCommitPos bool, err error) {
+	if len(marks) == 0 && len(fills) == 0 {
+		return mutations, mutations, nil, false, nil
 	}
-	out := make([]logentry.Mutation, 0, len(mutations)+len(marks))
+	out := make([]logentry.Mutation, 0, len(mutations)+len(marks)+len(fills))
 	out = append(out, mutations...)
-	var counters []filled
-	usedCommitPos := false
 	for _, m := range marks {
 		var v uint64
 		switch m.Value {
@@ -1286,7 +1345,28 @@ func (a *Adjudicator) fill(mutations []logentry.Mutation, marks []commitrequest.
 		}
 		out = append(out, logentry.TablePut{Key: m.Key, Value: m.EncodeCounter(v)})
 	}
-	return out, counters, usedCommitPos
+	fillStart := len(out)
+	for i, cf := range fills {
+		if cf.Template.UsesCommitPos() {
+			usedCommitPos = true
+		}
+		val, merr := cf.Template.Materialize(date, pos)
+		if merr != nil {
+			return nil, nil, nil, false, fmt.Errorf("materialize commit fill %d: %w", i, merr)
+		}
+		out = append(out, logentry.TablePut{Key: cf.Key, Value: val})
+	}
+	base = mutations
+	if len(fills) > 0 {
+		if len(marks) == 0 {
+			base = out
+		} else {
+			base = make([]logentry.Mutation, 0, len(mutations)+len(fills))
+			base = append(base, mutations...)
+			base = append(base, out[fillStart:]...)
+		}
+	}
+	return out, base, counters, usedCommitPos, nil
 }
 
 // await waits until the Journal committed the entry of the answer ans, when

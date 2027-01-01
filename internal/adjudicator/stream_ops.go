@@ -1,6 +1,7 @@
 package adjudicator
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"math/bits"
@@ -103,12 +104,18 @@ func (d *streamDecider) emit(e commitrequest.StreamEmit) kvstage.Step[struct{}] 
 		if !ok {
 			return ab.Into[struct{}]()
 		}
-		switch {
-		case v.IsSome() && e.Schedule.IgnoreConflict:
-			d.emits = append(d.emits, commitrequest.AssignedEmit{EventID: ev.EventID, Ignored: true})
-			return kvstage.Ready(struct{}{})
-		case v.IsSome():
-			return kvstage.Fault[struct{}](dberr.NewMsg(reasons.NamedEventExists, dberr.Sprintf("the tenant has a scheduled event with the same name in the %s %s, so the event is not emitted; write ON CONFLICT IGNORE to emit no event then", kind, e.Name), meta...))
+		if v.IsSome() {
+			switch e.Schedule.NameConflict {
+			case commitrequest.NameConflictIgnore:
+				d.emits = append(d.emits, commitrequest.AssignedEmit{EventID: ev.EventID, Ignored: true})
+				return kvstage.Ready(struct{}{})
+			case commitrequest.NameConflictInvariant:
+				return kvstage.Fault[struct{}](dberr.Internal(errors.New("the commit found a scheduled event with the name of an event of the transaction, whose name the transaction found free")))
+			case commitrequest.NameConflictFail:
+				return kvstage.Fault[struct{}](dberr.NewMsg(reasons.NamedEventExists, dberr.Sprintf("the tenant has a scheduled event with the same name in the %s %s, so the event is not emitted; write ON CONFLICT IGNORE to emit no event then", kind, e.Name), meta...))
+			default:
+				return kvstage.Fault[struct{}](fmt.Errorf("an event with a name conflict policy %d, which has no meaning", e.Schedule.NameConflict))
+			}
 		}
 	}
 	visibleAt, scheduled, err := d.visibleAt(e.Schedule)

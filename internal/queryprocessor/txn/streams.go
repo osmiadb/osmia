@@ -816,16 +816,13 @@ func (t *Tx) StreamEventAt(streamID logentry.StreamID, _ []byte, pos uint64) ([]
 }
 
 // CompleteEmits registers commit-time event completion for t when the commit
-// request emits events. complete receives the commit-assigned event results
-// and derived caused_by IDs before the Journal append; when t also carries an
-// idempotency record, response computes the post-completion record suffix (or
-// nil to retain the record mark's Suffix). Passing a nil complete clears any
-// registered hook.
+// request emits events. complete must be non-nil; it receives the
+// commit-assigned event results and derived caused_by IDs before the Journal
+// append. When t also carries an idempotency record and emits events, response
+// must be non-nil and computes the post-completion record suffix. Request
+// rejects a nil complete callback, or a nil response callback on a keyed
+// emitting request.
 func (t *Tx) CompleteEmits(complete func(context.Context, commitrequest.AssignedEmits, [][16]byte) error, response func() ([]byte, error)) {
-	if complete == nil {
-		t.events.complete = opt.None[emitCompletionHook]()
-		return
-	}
 	t.events.complete = opt.Some(emitCompletionHook{complete: complete, response: response})
 }
 

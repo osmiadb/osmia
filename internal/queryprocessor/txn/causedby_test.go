@@ -173,7 +173,9 @@ func TestCausedByOrderIndependenceActionFilterAndDedup(t *testing.T) {
 			t.Fatalf("derived caused_by = %x, want %x", derived, want)
 		}
 		req := commitrequest.Request{StreamOps: ops}
-		tx.addRecord(&req, derived)
+		if err := tx.addRecord(&req, derived); err != nil {
+			t.Fatal(err)
+		}
 		ec, hasEC := req.EmitCompletion.Get()
 		if !hasEC {
 			t.Fatal("addRecord did not set EmitCompletion for CompleteEmits with emitting ops")

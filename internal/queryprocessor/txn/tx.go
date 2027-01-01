@@ -398,10 +398,10 @@ func (t *Tx) WroteNothing() bool {
 // and Record returns the failure. A transaction has one record, so a second
 // Record fails.
 //
-// When t attaches a commit-time event completion via CompleteEmits, the commit
-// writes the record through EmitCompletion using the response returned by
-// CompleteEmits (or m.Suffix when that response callback is nil). Otherwise
-// the request declares m in Marks directly.
+// When t attaches a commit-time event completion via CompleteEmits and emits
+// events, the commit writes the record through EmitCompletion using the
+// response callback passed to CompleteEmits. Otherwise the request declares m
+// in Marks directly.
 func (t *Tx) Record(m commitrequest.Mark) error {
 	_, hasRecord := t.idem.mark.Get()
 	switch {

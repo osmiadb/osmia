@@ -453,13 +453,13 @@ func TestBoundaryRulesTxConflictAndCommitUnknown(t *testing.T) {
 			}
 			cl.checkQueryIn(t, "", "SELECT id, v FROM items WHERE id = 2", []*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "v", Type: "STRING"}}, []*osmiav1.Row{values(int64Value(2), stringValue("after"))}, true)
 
-			// A batch with EMIT verifies PreCommitOnce ensures a skip=1 rule
-			// consumes only one match for the RPC across retries.
+			// A batch with deferred RETURNING verifies a skip=1 pre-commit rule
+			// is skipped once for the RPC and does not fire again during completion.
 			if _, err := cl.test.ClearBoundaryRules(t.Context(), &osmiav1.ClearBoundaryRulesRequest{}); err != nil {
 				t.Fatalf("ClearBoundaryRules: %v", err)
 			}
 			emitRule := addBoundaryRule(t, cl, txConflictSpec(osmiav1.TxTarget_TX_TARGET_BATCH, "", onceCount(), nil, 1))
-			if got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: sqlSteps("EMIT INTO q (type, payload) VALUES ('x', X'01')")}); got.code != 0 {
+			if got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: sqlSteps("EMIT INTO q (type, payload) VALUES ('x', X'01') RETURNING _seq")}); got.code != 0 {
 				t.Fatalf("EMIT batch under skip=1 = %+v, want OK", got)
 			}
 			if g := getBoundaryRule(t, cl, emitRule.GetRuleId()); g.GetSkippedCount() != 1 || g.GetMatchedCount() != 0 {

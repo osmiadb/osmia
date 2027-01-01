@@ -376,6 +376,106 @@ func TestEmitCompletionAttachmentRules(t *testing.T) {
 			t.Fatalf("matched=%v called=%v got=%q, want true/true/post", matched, called, got)
 		}
 	})
+
+	t.Run("non_emitting_op_with_CompleteEmits_leaves_EmitCompletion_none", func(t *testing.T) {
+		target, err := commitrequest.NewReceiptTarget(commitrequest.ReceiptObjectStream, qualifiedIdent("public.s"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cancelReceipt := streamkey.Receipt{
+			Kind:     streamkey.ReceiptScheduled,
+			ObjectID: 1,
+			EventID:  [16]byte{7},
+			Token:    streamkey.NewReceiptToken(1),
+		}
+		for _, tc := range []struct {
+			name  string
+			keyed bool
+		}{
+			{name: "unkeyed", keyed: false},
+			{name: "keyed", keyed: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tx := New(newSnapshot(7, string(catalog.DescriptorKey(1)), string(raw)), &counter{}, request(t))
+				if err := tx.Cancel(cancelReceipt, target); err != nil {
+					t.Fatal(err)
+				}
+				if tc.keyed {
+					if err := tx.Record(recMark); err != nil {
+						t.Fatal(err)
+					}
+				}
+				tx.CompleteEmits(func(context.Context, commitrequest.AssignedEmits, [][16]byte) error {
+					return errors.New("unexpected completion call")
+				}, nil)
+				req, failure, err := tx.Request()
+				if err != nil || failure != nil {
+					t.Fatalf("Request = (%v, %v)", failure, err)
+				}
+				if req.EmitCompletion.IsSome() {
+					t.Fatalf("EmitCompletion = Some, want None when no StreamOp assigns an emit (ops=%+v)", req.StreamOps)
+				}
+				if tc.keyed {
+					if len(req.Marks) != 1 || string(req.Marks[0].Key) != string(recMark.Key) {
+						t.Fatalf("Marks = %+v, want [%+v]", req.Marks, recMark)
+					}
+					if len(req.Writes) != 1 || string(req.Writes[0].Lower) != string(recMark.Key) {
+						t.Fatalf("Writes = %+v, want point(%q)", req.Writes, recMark.Key)
+					}
+				} else if len(req.Marks) != 0 {
+					t.Fatalf("Marks = %+v, want empty", req.Marks)
+				}
+			})
+		}
+	})
+
+	t.Run("missing_complete_callback_rejected_by_Request", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			emit  bool
+			keyed bool
+		}{
+			{name: "record_only", emit: false, keyed: true},
+			{name: "unkeyed_emit", emit: true, keyed: false},
+			{name: "keyed_emit", emit: true, keyed: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tx := New(newSnapshot(7, string(catalog.DescriptorKey(1)), string(raw)), &counter{}, request(t))
+				if tc.emit {
+					if _, err := tx.Emit(1, catalog.KindStream, "public.s", qualifiedIdent("public.s"), logentry.StreamEvent{EventID: [16]byte{1}}, commitrequest.Schedule{}, 10); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.keyed {
+					if err := tx.Record(recMark); err != nil {
+						t.Fatal(err)
+					}
+				}
+				tx.CompleteEmits(nil, nil)
+				_, _, err := tx.Request()
+				if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() != reasons.Internal {
+					t.Fatalf("Request() err = %v, want INTERNAL *dberr.Error", err)
+				}
+			})
+		}
+	})
+
+	t.Run("keyed_emit_with_missing_response_callback_rejected_by_Request", func(t *testing.T) {
+		tx := New(newSnapshot(7, string(catalog.DescriptorKey(1)), string(raw)), &counter{}, request(t))
+		if _, err := tx.Emit(1, catalog.KindStream, "public.s", qualifiedIdent("public.s"), logentry.StreamEvent{EventID: [16]byte{1}}, commitrequest.Schedule{}, 10); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Record(recMark); err != nil {
+			t.Fatal(err)
+		}
+		tx.CompleteEmits(func(context.Context, commitrequest.AssignedEmits, [][16]byte) error {
+			return nil
+		}, nil)
+		_, _, err := tx.Request()
+		if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() != reasons.Internal {
+			t.Fatalf("Request() err = %v, want INTERNAL *dberr.Error", err)
+		}
+	})
 }
 
 // An event of the transaction holds its name only when it can still be

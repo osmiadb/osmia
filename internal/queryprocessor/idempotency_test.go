@@ -858,11 +858,11 @@ func (v snapshotsAtReadsView) Get(key []byte) ([]byte, bool, error) {
 	return v.View.Get(key)
 }
 
-// When a transaction emits events, the final serialized response of its
-// idempotency record is larger than the pre-commit placeholder. Both
-// Interactive and Batch charge that final response against account.WritesMax:
-// one byte over fails with TX_TOO_LARGE (limit="writes") and commits nothing,
-// while the exact limit commits.
+// When a batch emits events with deferred RETURNING, the final serialized
+// response of its idempotency record is larger than the pre-commit
+// placeholder. ExecuteBatch charges that final response against
+// account.WritesMax: one byte over fails with TX_TOO_LARGE (limit="writes")
+// and commits nothing, while the exact limit commits.
 func TestFinalizedIdempotencyRecordEnforcesWritesMaxOnEmit(t *testing.T) {
 	e := newEnv(t, true)
 	l := e.start(t, &fixedClock{t0})

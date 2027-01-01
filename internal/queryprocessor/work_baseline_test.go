@@ -403,12 +403,13 @@ func TestWorkCatalogCommitFillsSinglePutPerKey(t *testing.T) {
 
 type emitCompletionSpy struct {
 	*testAdjudicator
-	inEmitCompletion atomic.Bool
-	emitCompletions  atomic.Int64
-	stateReads       atomic.Int64
-	chunkReads       atomic.Int64
-	dbHistCalls      atomic.Int64
-	onEnter          func()
+	inEmitCompletion  atomic.Bool
+	emitCompletions   atomic.Int64
+	stateReads        atomic.Int64
+	chunkReads        atomic.Int64
+	dbHistCalls       atomic.Int64
+	lastCompletionErr atomic.Pointer[error]
+	onEnter           func()
 }
 
 type emitCompletionRouterSpy struct {
@@ -428,6 +429,19 @@ func (s *emitCompletionSpy) reset() {
 	s.stateReads.Store(0)
 	s.chunkReads.Store(0)
 	s.dbHistCalls.Store(0)
+	s.lastCompletionErr.Store(nil)
+}
+
+func (s *emitCompletionSpy) recordCompletionErr(err error) {
+	s.lastCompletionErr.Store(&err)
+}
+
+func (s *emitCompletionSpy) completionErr() (error, bool) {
+	p := s.lastCompletionErr.Load()
+	if p == nil {
+		return nil, false
+	}
+	return *p, true
 }
 
 func (s *emitCompletionSpy) wrapEmitCompletion(ec commitrequest.EmitCompletion) commitrequest.EmitCompletion {
@@ -439,7 +453,9 @@ func (s *emitCompletionSpy) wrapEmitCompletion(ec commitrequest.EmitCompletion) 
 				if s.onEnter != nil {
 					s.onEnter()
 				}
-				return fn(ctx, ae)
+				err := fn(ctx, ae)
+				s.recordCompletionErr(err)
+				return err
 			})
 		},
 		Record: func(mark commitrequest.Mark, fn func(context.Context, commitrequest.AssignedEmits) ([]byte, error)) commitrequest.EmitCompletion {
@@ -449,7 +465,9 @@ func (s *emitCompletionSpy) wrapEmitCompletion(ec commitrequest.EmitCompletion) 
 				if s.onEnter != nil {
 					s.onEnter()
 				}
-				return fn(ctx, ae)
+				b, err := fn(ctx, ae)
+				s.recordCompletionErr(err)
+				return b, err
 			})
 		},
 	})
@@ -733,12 +751,16 @@ func TestWorkEmitTransactionsCompletionScaling(t *testing.T) {
 				e, p, spy := startWithEmitReadSpy(t, &fixedClock{t0})
 				batch(t, p, step("CREATE STREAM s (k INT64, payload STRING)"))
 				entriesBefore := len(e.log.entries)
+				spy.reset()
 				ctx, cancel := context.WithCancel(t.Context())
 				spy.onEnter = cancel
 				_, err := p.ExecuteTx(ctx, tenant.Key{}, []Step{
 					step("EMIT INTO s (k, payload) VALUES (u.k, u.p) FROM unnest($p1) AS u(k INT64, p STRING) RETURNING lower(payload || CAST(_seq AS STRING)), _visible_at", emitPayloadRows(n, payload)),
 				}, nil, nil)
 				spy.onEnter = nil
+				if gotErr, called := spy.completionErr(); !called || !errors.Is(gotErr, context.Canceled) {
+					t.Fatalf("n=%d: EmitCompletion returned (%v, called=%v), want context.Canceled", n, gotErr, called)
+				}
 				if !errors.Is(err, context.Canceled) {
 					t.Fatalf("n=%d: err=%v, want context.Canceled", n, err)
 				}
@@ -851,16 +873,18 @@ func TestEmitCompletionSnapshotExpiryAndCancelBubble(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			clk := clock.NewVirtual(clock.Real{})
 			_, p, spy := startWithEmitReadSpy(t, clk)
-			batch(t, p, step("CREATE STREAM s (k INT64)"))
+			batch(t, p, step("CREATE STREAM s (k INT64, payload STRING)"))
+			var advanceErr error
 			spy.onEnter = func() {
-				if _, err := clk.Advance(snapshots.HoldMax + time.Second); err != nil {
-					panic(err)
-				}
+				_, advanceErr = clk.Advance(snapshots.HoldMax + time.Second)
 			}
-			res := batch(t, p, step("EMIT INTO s (k) VALUES (1) RETURNING _seq, _emitted_at"))
+			res := batch(t, p, step("EMIT INTO s (k, payload) VALUES (u.k, u.p) FROM unnest($p1) AS u(k INT64, p STRING) RETURNING _seq, _emitted_at, lower(payload || CAST(_seq AS STRING))", emitPayloadRows(100, strings.Repeat("a", 16<<10))))
 			spy.onEnter = nil
-			if res[0].Rows[0][0].AsUint64() != 1 || res[0].Rows[0][1].IsNull() {
-				t.Fatalf("row after HoldMax advance in EmitCompletion = %v, want _seq=1 and non-null _emitted_at", res[0].Rows[0])
+			if advanceErr != nil {
+				t.Fatalf("clk.Advance: %v", advanceErr)
+			}
+			if len(res[0].Rows) != 100 || res[0].Rows[0][0].AsUint64() != 1 || res[0].Rows[0][1].IsNull() || res[0].Rows[0][2].AsString() == "" {
+				t.Fatalf("rows after HoldMax advance in EmitCompletion: len=%d first=%v, want 100 rows with _seq=1 and non-null _emitted_at/expression", len(res[0].Rows), res[0].Rows[0])
 			}
 		})
 	})
@@ -872,12 +896,16 @@ func TestEmitCompletionSnapshotExpiryAndCancelBubble(t *testing.T) {
 			batch(t, p, step("CREATE STREAM s (k INT64, payload STRING)"))
 			payload := strings.Repeat("a", 16<<10)
 			entriesBefore := len(e.log.entries)
+			spy.reset()
 			ctx, cancel := context.WithCancel(t.Context())
 			spy.onEnter = cancel
 			_, err := p.ExecuteTx(ctx, tenant.Key{}, []Step{
 				step("EMIT INTO s (k, payload) VALUES (u.k, u.p) FROM unnest($p1) AS u(k INT64, p STRING) RETURNING lower(payload || CAST(_seq AS STRING)), _visible_at", emitPayloadRows(100, payload)),
 			}, nil, nil)
 			spy.onEnter = nil
+			if gotErr, called := spy.completionErr(); !called || !errors.Is(gotErr, context.Canceled) {
+				t.Fatalf("EmitCompletion returned (%v, called=%v), want context.Canceled", gotErr, called)
+			}
 			if !errors.Is(err, context.Canceled) {
 				t.Fatalf("err=%v, want context.Canceled", err)
 			}
@@ -908,5 +936,76 @@ func TestEmitCompletionAtStepErrorAttribution(t *testing.T) {
 	}
 	if !slices.Contains([]reasons.Error{reasons.InvalidValue, reasons.DivisionByZero}, de.Reason()) {
 		t.Fatalf("reason = %s, want DIVISION_BY_ZERO or INVALID_VALUE (err=%v)", de.Reason().Reason(), err)
+	}
+}
+
+func TestKillInsideEmitCompletionDoesNotStopCommit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		_, p, spy := startWithEmitReadSpy(t, &fixedClock{t0})
+		batch(t, p, step("CREATE STREAM s (k INT64, payload STRING)"))
+		type killResult struct {
+			changed bool
+			err     error
+		}
+		done := make(chan killResult, 1)
+		spy.onEnter = func() {
+			running := p.inFlight.List()
+			if len(running) != 1 {
+				t.Errorf("in flight = %d, want 1", len(running))
+				done <- killResult{}
+				return
+			}
+			go func() {
+				changed, err := p.inFlight.Kill(t.Context(), running[0].ID, nil)
+				done <- killResult{changed: changed, err: err}
+			}()
+			synctest.Wait()
+		}
+		res := batch(t, p, step("EMIT INTO s (k, payload) VALUES (u.k, u.p) FROM unnest($p1) AS u(k INT64, p STRING) RETURNING lower(payload || CAST(_seq AS STRING))", emitPayloadRows(100, strings.Repeat("a", 16<<10))))
+		spy.onEnter = nil
+		got := <-done
+		if got.err != nil || got.changed {
+			t.Fatalf("Kill = (%v, %v), want (false, nil)", got.changed, got.err)
+		}
+		if len(res[0].Rows) != 100 {
+			t.Fatalf("rows = %d, want 100", len(res[0].Rows))
+		}
+	})
+}
+
+type conflictFirstAdj struct {
+	*emitCompletionSpy
+	left int
+	sent int
+}
+
+func (a *conflictFirstAdj) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+	a.sent++
+	if a.left > 0 {
+		a.left--
+		return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: commitrequest.Conflict, LSN: req.Snapshot}, nil
+	}
+	return a.emitCompletionSpy.Commit(ctx, req)
+}
+
+func TestPreCommitOnceReachesSerialRetry(t *testing.T) {
+	_, p, spy := startWithEmitReadSpy(t, &fixedClock{t0})
+	batch(t, p, step("CREATE STREAM s (k INT64)"))
+	a := &conflictFirstAdj{emitCompletionSpy: spy, left: concurrentRuns}
+	p.adj = a
+	calls := 0
+	_, _, err := p.ExecuteBatch(t.Context(), Batch{
+		Steps:         []Step{step("EMIT INTO s (k) VALUES (1)")},
+		PreCommitOnce: func() error { calls++; return nil },
+		Auth:          DataBatch(internalcap.MintLoopbackDataTx()),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.sent != concurrentRuns {
+		t.Fatalf("concurrent commits = %d, want %d", a.sent, concurrentRuns)
+	}
+	if calls != 1 {
+		t.Fatalf("PreCommitOnce calls = %d, want 1", calls)
 	}
 }

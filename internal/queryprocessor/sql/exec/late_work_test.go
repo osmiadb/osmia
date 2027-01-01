@@ -18,11 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/workmeter"
 )
 
-const (
-	lateWorkPayloadBytes = 16 << 10
-	// A 16 KiB payload yields 1 + 16384/1024 = 17 units in one Pass call.
-	lateWorkMaxSingleStepUnits = 1 + lateWorkPayloadBytes/latePassUnitBytes
-)
+const lateWorkPayloadBytes = 16 << 10
 
 func newLateWorkQueueTxn(t *testing.T) *stagedEvents {
 	t.Helper()
@@ -162,7 +158,8 @@ func TestWorkLateReturningScaling(t *testing.T) {
 			if !errors.Is(err, context.Canceled) {
 				t.Fatalf("n=%d: Complete err = %v, want context.Canceled", n, err)
 			}
-			const limit = latePassWork + lateWorkMaxSingleStepUnits
+			// Explicit bound: 1024-unit check quantum plus 1 + 16384/1024 = 17 units for one 16 KiB Pass call.
+			const limit = 1041
 			if units <= 0 || units >= limit {
 				t.Fatalf("n=%d: canceled lateUnits=%d, want 0 < units < %d", n, units, limit)
 			}

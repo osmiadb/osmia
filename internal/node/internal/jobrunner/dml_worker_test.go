@@ -16,7 +16,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/node/internal/chunkrunner"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -332,8 +331,11 @@ func TestDMLWorkerFairnessOnConflictTooLargeAndGradualGrowth(t *testing.T) {
 			t.Fatalf("j1 maxRows = %v, want %v", j1Sizes, wantSizes)
 		}
 		w.mu.Lock()
-		gotAfterTooLarge := w.dmlBudgets[j1].MaxRows(queryprocessor.DMLChunkMaxRows)
-		w.dmlBudgets[j1] = chunkrunner.NewAdaptiveBudget(256)
+		b := w.dmlBudgets[j1]
+		gotAfterTooLarge := b.MaxRows(queryprocessor.DMLChunkMaxRows)
+		b.OnTooLarge(queryprocessor.DMLChunkMaxRows)
+		b.OnTooLarge(queryprocessor.DMLChunkMaxRows)
+		w.dmlBudgets[j1] = b
 		w.mu.Unlock()
 		if gotAfterTooLarge != 1024 {
 			t.Fatalf("j1 chunk size after TooLarge = %d, want 1024", gotAfterTooLarge)

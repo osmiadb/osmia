@@ -16,10 +16,14 @@
 //   - Backoff is isolated across pauseBackoff, listBackoff, tableBackoff, and
 //     tenantListBackoff inside a chunkrunner.KeyedBackoff using monotonic
 //     background.Executor.Elapsed timestamps and absolute background.Until(at)
-//     wakeups. ResetTerm increments the generation fence and clears backoff
-//     deadlines while preserving per-table metrics and skip episodes; stale
-//     in-flight completions drop their backoff update and return
-//     background.Now().
+//     wakeups. Each table pass writes or clears tableBackoff in one switch in
+//     shardStep, stopping immediately on a transient error so a multi-tenant
+//     pass advances the streak once and clearing any expired tableBackoff when
+//     no new tableBackoff is recorded (including incomplete passes, tenant-list
+//     backoffs, and holds). ResetTerm increments the generation fence and
+//     clears backoff deadlines while preserving per-table metrics and skip
+//     episodes; stale in-flight completions drop their backoff update and
+//     return background.Now().
 //   - Fenced tenants are held before scanning and on FenceRejected without
 //     counting skips, logging table_ttl_row_skipped, or contributing to
 //     oldest_overdue_seconds.
@@ -496,15 +500,15 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 	gen := w.backoff.Gen()
 	w.mu.Unlock()
 
-	gate := chunkrunner.YieldGate{
-		Leading:       func() bool { return cfg.ShardLeading(w.shardID) },
-		IsPaused:      cfg.IsBackgroundPaused,
-		IsShardPaused: func(ctx context.Context) (bool, error) { return cfg.IsShardBackgroundPaused(ctx, w.shardID) },
-		IsDiskFull:    cfg.IsDiskFull,
-		IgnorePause:   testport.Enabled && testport.Defect(testport.DefectTableTTLIgnoreBackgroundPaused),
-	}
-	gateOut := gate.Check(ctx,
-		func() (bool, background.Next) {
+	gate := chunkrunner.NewYieldGate(
+		func() bool { return cfg.ShardLeading(w.shardID) },
+		cfg.IsBackgroundPaused,
+	).WithShardPause(func(ctx context.Context) (bool, error) {
+		return cfg.IsShardBackgroundPaused(ctx, w.shardID)
+	}).WithDiskFull(cfg.IsDiskFull).
+		WithIgnorePause(testport.Enabled && testport.Defect(testport.DefectTableTTLIgnoreBackgroundPaused))
+	gateOut := gate.Check(ctx, chunkrunner.PauseGate{
+		Due: func() (bool, background.Next) {
 			w.mu.Lock()
 			defer w.mu.Unlock()
 			if !w.backoff.Due(pauseBackoff{}, el) {
@@ -512,12 +516,12 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 			}
 			return true, background.Next{}
 		},
-		func() {
+		Clear: func() {
 			w.mu.Lock()
 			w.backoff.Clear(gen, pauseBackoff{})
 			w.mu.Unlock()
 		},
-	)
+	})
 	switch out := gateOut.(type) {
 	case chunkrunner.YieldProceed:
 	case chunkrunner.YieldHold:
@@ -627,37 +631,71 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 		tbl := tables[idx]
 		r.ensureTable(w, tbl)
 		w.mu.Lock()
-		tableDue := w.backoff.Due(tableBackoff{ID: tbl.TableID}, el) && w.backoff.Due(tenantListBackoff{ID: tbl.TableID}, el)
+		tableDue := w.backoff.Due(tableBackoff{ID: tbl.TableID}, el)
+		tenantListDue := w.backoff.Due(tenantListBackoff{ID: tbl.TableID}, el)
+		if tableDue && !tenantListDue {
+			w.backoff.Clear(gen, tableBackoff{ID: tbl.TableID})
+		}
 		w.mu.Unlock()
-		if !tableDue {
+		if !tableDue || !tenantListDue {
 			continue
 		}
-		tRes := r.runTablePass(ctx, cfg, w, gen, tbl)
-		shardNextWake = mergeMinTime(shardNextWake, tRes.nextFuture)
-		if tRes.held {
-			return tRes.holdNext, nil
-		}
-		if tRes.conflict {
-			if !tRes.errBackedOff {
-				curEl := r.executor.Elapsed()
-				w.mu.Lock()
-				applied := w.backoff.RecordFixed(gen, tableBackoff{ID: tbl.TableID}, curEl, conflictBackoffInterval)
-				w.mu.Unlock()
-				if !applied {
-					return background.Now(), nil
-				}
+		switch out := r.runTablePass(ctx, cfg, w, gen, tbl).(type) {
+		case tableComplete:
+			shardNextWake = mergeMinTime(shardNextWake, out.nextFuture)
+			w.mu.Lock()
+			w.backoff.Clear(gen, tableBackoff{ID: tbl.TableID})
+			w.mu.Unlock()
+		case tableRetrySoon:
+			shardNextWake = mergeMinTime(shardNextWake, out.nextFuture)
+			w.mu.Lock()
+			w.backoff.Clear(gen, tableBackoff{ID: tbl.TableID})
+			w.mu.Unlock()
+			shardNeedsRetry = true
+		case tableConflict:
+			shardNextWake = mergeMinTime(shardNextWake, out.nextFuture)
+			curEl := r.executor.Elapsed()
+			w.mu.Lock()
+			applied := w.backoff.RecordFixed(gen, tableBackoff{ID: tbl.TableID}, curEl, conflictBackoffInterval)
+			w.mu.Unlock()
+			if !applied {
+				return background.Now(), nil
 			}
 			if !nextStartID.IsSome() {
 				nextStartID = opt.Some(tables[(idx+1)%len(tables)].TableID)
 			}
-			continue
-		}
-		if !tRes.incomplete {
+		case tableFailed:
+			shardNextWake = mergeMinTime(shardNextWake, out.nextFuture)
+			curEl := r.executor.Elapsed()
+			w.mu.Lock()
+			_, applied := w.backoff.RecordExp(gen, tableBackoff{ID: tbl.TableID}, curEl)
+			w.mu.Unlock()
+			if !applied {
+				return background.Now(), nil
+			}
+			if !nextStartID.IsSome() {
+				nextStartID = opt.Some(tables[(idx+1)%len(tables)].TableID)
+			}
+		case tableTenantListFailed:
+			curEl := r.executor.Elapsed()
+			w.mu.Lock()
+			w.backoff.Clear(gen, tableBackoff{ID: tbl.TableID})
+			_, applied := w.backoff.RecordExp(gen, tenantListBackoff{ID: tbl.TableID}, curEl)
+			w.mu.Unlock()
+			if !applied {
+				return background.Now(), nil
+			}
+		case tableHeld:
 			w.mu.Lock()
 			w.backoff.Clear(gen, tableBackoff{ID: tbl.TableID})
 			w.mu.Unlock()
-		}
-		if tRes.needsRetry {
+			return out.next, nil
+		case tableGone:
+			r.deleteTable(w, gen, tbl.TableID)
+		default:
+			w.mu.Lock()
+			w.backoff.Clear(gen, tableBackoff{ID: tbl.TableID})
+			w.mu.Unlock()
 			shardNeedsRetry = true
 		}
 	}
@@ -701,17 +739,36 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 	return background.Idle(), nil
 }
 
-type tablePassResult struct {
-	holdNext     background.Next
-	held         bool
-	conflict     bool
-	incomplete   bool
-	needsRetry   bool
-	errBackedOff bool
-	nextFuture   opt.Val[time.Time]
-}
+//sumtype:decl
+type tablePassOutcome interface{ tablePassOutcome() }
 
-func (r *Runner) runTablePass(ctx context.Context, cfg *Config, w *shardWorker, gen uint64, tbl queryprocessor.TTLTableTarget) tablePassResult {
+type tableComplete struct {
+	nextFuture opt.Val[time.Time]
+}
+type tableRetrySoon struct {
+	nextFuture opt.Val[time.Time]
+}
+type tableConflict struct {
+	nextFuture opt.Val[time.Time]
+}
+type tableFailed struct {
+	nextFuture opt.Val[time.Time]
+}
+type tableTenantListFailed struct{}
+type tableHeld struct {
+	next background.Next
+}
+type tableGone struct{}
+
+func (tableComplete) tablePassOutcome()         {}
+func (tableRetrySoon) tablePassOutcome()        {}
+func (tableConflict) tablePassOutcome()         {}
+func (tableFailed) tablePassOutcome()           {}
+func (tableTenantListFailed) tablePassOutcome() {}
+func (tableHeld) tablePassOutcome()             {}
+func (tableGone) tablePassOutcome()             {}
+
+func (r *Runner) runTablePass(ctx context.Context, cfg *Config, w *shardWorker, gen uint64, tbl queryprocessor.TTLTableTarget) tablePassOutcome {
 	var partitions []opt.Val[keyspace.Tenant]
 	if !tbl.HasTenant {
 		partitions = []opt.Val[keyspace.Tenant]{opt.None[keyspace.Tenant]()}
@@ -719,17 +776,10 @@ func (r *Runner) runTablePass(ctx context.Context, cfg *Config, w *shardWorker, 
 		tenants, err := cfg.ListTTLTableTenants(ctx, w.shardID, tbl.TableID, tbl.TenantTypeID)
 		if err != nil {
 			if ctx.Err() != nil || !cfg.ShardLeading(w.shardID) {
-				return tablePassResult{holdNext: background.Idle(), held: true, incomplete: true}
+				return tableHeld{next: background.Idle()}
 			}
 			cfg.ReportError(ctx, w.shardID, tbl.TableID, err)
-			curEl := r.executor.Elapsed()
-			w.mu.Lock()
-			_, applied := w.backoff.RecordExp(gen, tenantListBackoff{ID: tbl.TableID}, curEl)
-			w.mu.Unlock()
-			if !applied {
-				return tablePassResult{holdNext: background.Now(), held: true, incomplete: true}
-			}
-			return tablePassResult{incomplete: true}
+			return tableTenantListFailed{}
 		}
 		w.mu.Lock()
 		w.backoff.Clear(gen, tenantListBackoff{ID: tbl.TableID})
@@ -740,121 +790,113 @@ func (r *Runner) runTablePass(ctx context.Context, cfg *Config, w *shardWorker, 
 		}
 	}
 
-	var out tablePassResult
+	var (
+		sawConflict   bool
+		sawIncomplete bool
+		nextFuture    opt.Val[time.Time]
+	)
 	passOldest := opt.None[time.Time]()
 	passSkips := map[metrics.TableTTLSkipReason]struct{}{}
 	skipFenceDefect := testport.Enabled && testport.Defect(testport.DefectTableTTLSkipFenceCheck)
 
 	for _, tnOpt := range partitions {
 		if ctx.Err() != nil {
-			out.holdNext = background.Idle()
-			out.held = true
-			out.incomplete = true
-			return out
+			return tableHeld{next: background.Idle()}
 		}
 		if kt, has := tnOpt.Get(); has && !skipFenceDefect {
 			fenced, err := cfg.IsTTLTenantFenced(ctx, w.shardID, kt)
 			if err != nil {
 				if ctx.Err() != nil || !cfg.ShardLeading(w.shardID) {
-					out.holdNext = background.Idle()
-					out.held = true
-					out.incomplete = true
-					return out
+					return tableHeld{next: background.Idle()}
 				}
 				cfg.ReportError(ctx, w.shardID, tbl.TableID, err)
-				curEl := r.executor.Elapsed()
-				w.mu.Lock()
-				_, applied := w.backoff.RecordExp(gen, tableBackoff{ID: tbl.TableID}, curEl)
-				w.mu.Unlock()
-				if !applied {
-					out.holdNext = background.Now()
-					out.held = true
-					out.incomplete = true
-					return out
-				}
-				out.incomplete = true
-				out.errBackedOff = true
-				return out
+				return tableFailed{nextFuture: nextFuture}
 			}
 			if fenced {
 				continue
 			}
 		}
-		pRes := r.runPartitionPass(ctx, cfg, w, gen, tbl, tnOpt, passSkips)
-		passOldest = mergeMinTime(passOldest, pRes.oldestOverdue)
-		out.nextFuture = mergeMinTime(out.nextFuture, pRes.nextFuture)
-		switch pRes.status {
-		case partDone, partFenced:
+		switch pOut := r.runPartitionPass(ctx, cfg, w, tbl, tnOpt, passSkips).(type) {
+		case partComplete:
+			passOldest = mergeMinTime(passOldest, pOut.oldestOverdue)
+			nextFuture = mergeMinTime(nextFuture, pOut.nextFuture)
+		case partFenced:
 		case partTableGone:
-			r.deleteTable(w, gen, tbl.TableID)
-			return tablePassResult{nextFuture: out.nextFuture}
+			return tableGone{}
 		case partHeld:
-			out.holdNext = pRes.holdNext
-			out.held = true
-			out.incomplete = true
-			return out
+			return tableHeld(pOut)
 		case partConflict:
-			out.conflict = true
-			out.incomplete = true
-		case partError:
-			out.incomplete = true
-			out.needsRetry = out.needsRetry || pRes.needsRetry
-			out.errBackedOff = out.errBackedOff || pRes.errBackedOff
+			nextFuture = mergeMinTime(nextFuture, pOut.nextFuture)
+			sawConflict = true
+		case partIncomplete:
+			nextFuture = mergeMinTime(nextFuture, pOut.nextFuture)
+			sawIncomplete = true
+		case partTransientError:
+			nextFuture = mergeMinTime(nextFuture, pOut.nextFuture)
+			return tableFailed{nextFuture: nextFuture}
+		default:
+			sawIncomplete = true
 		}
 	}
-	if !out.incomplete {
-		r.finishTablePass(w, tbl.TableID, passOldest, out.nextFuture, passSkips)
+	if sawConflict {
+		return tableConflict{nextFuture: nextFuture}
 	}
-	return out
+	if sawIncomplete {
+		return tableRetrySoon{nextFuture: nextFuture}
+	}
+	r.finishTablePass(w, tbl.TableID, passOldest, nextFuture, passSkips)
+	return tableComplete{nextFuture: nextFuture}
 }
 
-type partStatus uint8
+//sumtype:decl
+type partitionPassOutcome interface{ partitionPassOutcome() }
 
-const (
-	partDone partStatus = iota
-	partFenced
-	partTableGone
-	partHeld
-	partConflict
-	partError
-)
-
-type partitionPassResult struct {
-	status        partStatus
-	holdNext      background.Next
-	needsRetry    bool
-	errBackedOff  bool
+type partComplete struct {
 	oldestOverdue opt.Val[time.Time]
 	nextFuture    opt.Val[time.Time]
 }
+type partIncomplete struct {
+	nextFuture opt.Val[time.Time]
+}
+type partFenced struct{}
+type partTableGone struct{}
+type partHeld struct {
+	next background.Next
+}
+type partConflict struct {
+	nextFuture opt.Val[time.Time]
+}
+type partTransientError struct {
+	nextFuture opt.Val[time.Time]
+}
+
+func (partComplete) partitionPassOutcome()       {}
+func (partIncomplete) partitionPassOutcome()     {}
+func (partFenced) partitionPassOutcome()         {}
+func (partTableGone) partitionPassOutcome()      {}
+func (partHeld) partitionPassOutcome()           {}
+func (partConflict) partitionPassOutcome()       {}
+func (partTransientError) partitionPassOutcome() {}
 
 func (r *Runner) runPartitionPass(
 	ctx context.Context,
 	cfg *Config,
 	w *shardWorker,
-	gen uint64,
 	tbl queryprocessor.TTLTableTarget,
 	tnOpt opt.Val[keyspace.Tenant],
 	passSkips map[metrics.TableTTLSkipReason]struct{},
-) partitionPassResult {
+) partitionPassOutcome {
 	var (
-		res            partitionPassResult
-		afterPK        opt.Val[[]byte]
-		scanCap        chunkrunner.ScanCap
-		partIncomplete bool
-		conflicts      int
+		oldestOverdue opt.Val[time.Time]
+		nextFuture    opt.Val[time.Time]
+		afterPK       opt.Val[[]byte]
+		scanCap       chunkrunner.ScanCap
+		sawIncomplete bool
+		conflicts     int
 	)
-	completeStatus := func() partStatus {
-		if partIncomplete {
-			return partError
-		}
-		return partDone
-	}
 	for {
 		if ctx.Err() != nil {
-			res.status = partHeld
-			res.holdNext = background.Idle()
-			return res
+			return partHeld{next: background.Idle()}
 		}
 		req := queryprocessor.TTLChunkRequest{
 			TableID:     tbl.TableID,
@@ -865,44 +907,32 @@ func (r *Runner) runPartitionPass(
 		outcome, err := cfg.ExecuteTTLChunk(ctx, w.shardID, req)
 		if err != nil {
 			if ctx.Err() != nil || !cfg.ShardLeading(w.shardID) {
-				res.status = partHeld
-				res.holdNext = background.Idle()
-				return res
+				return partHeld{next: background.Idle()}
 			}
 			cfg.ReportError(ctx, w.shardID, tbl.TableID, err)
-			curEl := r.executor.Elapsed()
-			w.mu.Lock()
-			_, applied := w.backoff.RecordExp(gen, tableBackoff{ID: tbl.TableID}, curEl)
-			w.mu.Unlock()
-			if !applied {
-				res.status = partHeld
-				res.holdNext = background.Now()
-				return res
-			}
-			res.status = partError
-			res.errBackedOff = true
-			return res
+			return partTransientError{nextFuture: nextFuture}
 		}
 		switch out := outcome.(type) {
 		case queryprocessor.TTLChunkCommitted:
 			conflicts = 0
 			r.recordCommitted(ctx, cfg, w, tbl, out, passSkips)
-			res.oldestOverdue = mergeMinTime(res.oldestOverdue, out.OldestOverdue)
-			res.nextFuture = mergeMinTime(res.nextFuture, out.NextFutureDeadline)
+			oldestOverdue = mergeMinTime(oldestOverdue, out.OldestOverdue)
+			nextFuture = mergeMinTime(nextFuture, out.NextFutureDeadline)
 			if out.PeekErr != nil {
 				cfg.ReportError(ctx, w.shardID, tbl.TableID, out.PeekErr)
 			}
 			if out.PeekIncomplete || out.PeekErr != nil {
-				partIncomplete = true
-				res.needsRetry = true
+				sawIncomplete = true
 			}
 			scanCap.Reset()
 			if !out.ReachedEnd && out.LastPK.IsSome() {
 				afterPK = out.LastPK
 				continue
 			}
-			res.status = completeStatus()
-			return res
+			if sawIncomplete {
+				return partIncomplete{nextFuture: nextFuture}
+			}
+			return partComplete{oldestOverdue: oldestOverdue, nextFuture: nextFuture}
 
 		case queryprocessor.TTLChunkTooLarge:
 			conflicts = 0
@@ -910,46 +940,35 @@ func (r *Runner) runPartitionPass(
 				continue
 			}
 			cfg.ReportError(ctx, w.shardID, tbl.TableID, errors.New("table TTL single row exceeds transaction size or statement memory limit"))
-			res.needsRetry = true
 			if out.FailedPK.IsSome() {
-				partIncomplete = true
+				sawIncomplete = true
 				afterPK = out.FailedPK
 				scanCap.Reset()
 				continue
 			}
-			res.status = partError
-			return res
+			return partIncomplete{nextFuture: nextFuture}
 
 		case queryprocessor.TTLChunkConflict:
 			conflicts++
 			if conflicts >= maxChunkConflicts {
-				res.status = partConflict
-				return res
+				return partConflict{nextFuture: nextFuture}
 			}
 			continue
 
 		case queryprocessor.TTLChunkFenced:
-			res.status = partFenced
-			return res
+			return partFenced{}
 
 		case queryprocessor.TTLChunkHeld:
-			res.status = partHeld
-			res.holdNext = background.Idle()
-			return res
+			return partHeld{next: background.Idle()}
 
 		case queryprocessor.TTLChunkTableGone:
-			res.status = partTableGone
-			return res
+			return partTableGone{}
 
 		case queryprocessor.TTLChunkNotLeader:
-			res.status = partHeld
-			res.holdNext = background.Idle()
-			return res
+			return partHeld{next: background.Idle()}
 
 		default:
-			res.status = partError
-			res.needsRetry = true
-			return res
+			return partIncomplete{nextFuture: nextFuture}
 		}
 	}
 }

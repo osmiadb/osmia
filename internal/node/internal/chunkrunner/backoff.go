@@ -146,17 +146,6 @@ func (b *KeyedBackoff[K]) HasDue(now time.Duration) bool {
 	return false
 }
 
-// Count returns the number of recorded backoff entries matching fn.
-func (b *KeyedBackoff[K]) Count(fn func(K) bool) int {
-	n := 0
-	for k := range b.entries {
-		if fn(k) {
-			n++
-		}
-	}
-	return n
-}
-
 // NextIdle returns background.Until(at) for the earliest backoff deadline
 // strictly after now using the absolute elapsed timestamp at, or
 // background.Idle() when none exists.

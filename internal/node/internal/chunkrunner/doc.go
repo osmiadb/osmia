@@ -12,7 +12,7 @@
 //     change. ResetTerm increments gen and clears all entries.
 //   - Per-key KeyedBackoff operations (Gen, Due, RecordExp, RecordFixed, Clear)
 //     run in O(1) time and O(1) memory per backed-off key; EarliestAfter,
-//     HasDue, NextIdle, NextAfter, Count, DeleteFunc, and ResetTerm iterate
+//     HasDue, NextIdle, NextAfter, DeleteFunc, and ResetTerm iterate
 //     only over currently backed-off keys in O(K) time, independent of healthy
 //     items that hold no entry.
 //   - KeyedBackoff is not safe for concurrent use without external
@@ -21,7 +21,8 @@
 //     ScanCap.ShrinkOnTooLarge returns false whenever the active cap is already
 //     at or below 1, regardless of scannedRows, so a single oversized row
 //     cannot retry indefinitely.
-//   - YieldGate evaluates leadership, pause backoff and pause state (without
-//     holding caller locks during pause checks), and optional disk-full state
-//     in a fixed order, returning a closed YieldOutcome sum type.
+//   - YieldGate (constructed via NewYieldGate and checked with PauseGate)
+//     evaluates leadership, pause backoff and pause state (without holding
+//     caller locks during pause checks), and optional disk-full state in a
+//     fixed order, returning a closed YieldOutcome sum type.
 package chunkrunner

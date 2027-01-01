@@ -9,12 +9,6 @@ type AdaptiveBudget struct {
 	singleConflicts int
 }
 
-// NewAdaptiveBudget returns an AdaptiveBudget initialized to maxRows with zero
-// single-row conflicts.
-func NewAdaptiveBudget(maxRows int) AdaptiveBudget {
-	return AdaptiveBudget{maxRows: maxRows}
-}
-
 // MaxRows returns the active row budget, or defaultMax when unset or
 // non-positive.
 func (b AdaptiveBudget) MaxRows(defaultMax int) int {

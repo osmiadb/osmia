@@ -24,13 +24,12 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 		return background.Idle(), nil
 	}
 	gen := w.scope.gen()
-	proceed, holdNext, stopErr := w.scope.checkYieldGate(ctx, cfg, gen, now, chunkrunner.YieldGate{
-		Leading:       func() bool { return cfg.ShardLeading(w.shardID) },
-		IsPaused:      cfg.IsBackgroundPaused,
-		IsShardPaused: func(ctx context.Context) (bool, error) { return cfg.IsShardBackgroundPaused(ctx, w.shardID) },
-		IsDiskFull:    nil,
-		IgnorePause:   testport.Enabled && testport.Defect(testport.DefectJobRunsWhileBackgroundPaused),
-	})
+	proceed, holdNext, stopErr := w.scope.checkYieldGate(ctx, cfg, gen, now, chunkrunner.NewYieldGate(
+		func() bool { return cfg.ShardLeading(w.shardID) },
+		cfg.IsBackgroundPaused,
+	).WithShardPause(func(ctx context.Context) (bool, error) {
+		return cfg.IsShardBackgroundPaused(ctx, w.shardID)
+	}).WithIgnorePause(testport.Enabled && testport.Defect(testport.DefectJobRunsWhileBackgroundPaused)))
 	if !proceed {
 		return holdNext, stopErr
 	}

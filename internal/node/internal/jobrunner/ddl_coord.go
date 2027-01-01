@@ -27,13 +27,10 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 		return background.Idle(), nil
 	}
 	gen := r.metaScope.gen()
-	proceed, holdNext, stopErr := r.metaScope.checkYieldGate(ctx, cfg, gen, now, chunkrunner.YieldGate{
-		Leading:       cfg.MetaLeading,
-		IsPaused:      cfg.IsBackgroundPaused,
-		IsShardPaused: nil,
-		IsDiskFull:    nil,
-		IgnorePause:   testport.Enabled && testport.Defect(testport.DefectJobRunsWhileBackgroundPaused),
-	})
+	proceed, holdNext, stopErr := r.metaScope.checkYieldGate(ctx, cfg, gen, now, chunkrunner.NewYieldGate(
+		cfg.MetaLeading,
+		cfg.IsBackgroundPaused,
+	).WithIgnorePause(testport.Enabled && testport.Defect(testport.DefectJobRunsWhileBackgroundPaused)))
 	if !proceed {
 		return holdNext, stopErr
 	}

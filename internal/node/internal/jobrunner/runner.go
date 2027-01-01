@@ -26,9 +26,10 @@
 //   - Retries are isolated across pauseBackoff, listBackoff, sweepBackoff,
 //     catSyncBackoff (paired with monotonic pendingCatSyncVer),
 //     settlementBackoff, and jobBackoff, using monotonic executor time.
-//     ResetTerm increments backoffGen and clears backoff deadlines without
-//     zeroing pendingCatSyncVer; stale in-flight completions drop their
-//     backoff update and return background.Now().
+//     ResetTerm increments the generation fence in chunkrunner.KeyedBackoff and
+//     clears backoff deadlines without zeroing pendingCatSyncVer; stale
+//     in-flight completions drop their backoff update and return
+//     background.Now().
 //   - Intentional chunk stop cancellation uses context.WithCancelCause with
 //     errChunkStopped; bare remote context.Canceled backs off.
 //   - While ControlState.BackgroundPaused is true, both the Meta stage driver
@@ -249,7 +250,8 @@ func (r *Runner) seedMetaCatSync(cfg *Config, gen uint64) {
 	r.metaScope.raiseCatSyncIfGen(gen, ver)
 }
 
-// ResetTerm increments backoffGen and clears backoff deadlines for shardID
+// ResetTerm increments the generation fence in chunkrunner.KeyedBackoff and
+// clears backoff deadlines for shardID
 // (Meta plus every Data Shard worker for shardmap.MetaID, or that Data Shard
 // worker alone) while preserving pendingCatSyncVer, and synchronously re-seeds
 // Meta's pendingCatSyncVer from cfg.MetaCatalogVersion outside locks. It is a

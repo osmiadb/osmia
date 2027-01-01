@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -30,19 +31,6 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/workmeter"
 )
-
-func countJobBackoffEntries(b *chunkrunner.KeyedBackoff[backoffKey]) int {
-	return b.Count(func(k backoffKey) bool {
-		switch k.(type) {
-		case pauseBackoff, listBackoff, sweepBackoff, catSyncBackoff, settlementBackoff:
-			return false
-		case jobBackoff:
-			return true
-		default:
-			return false
-		}
-	})
-}
 
 func TestClassifyAllReasonsExhaustive(t *testing.T) {
 	want := map[reasons.Error]reasonClass{
@@ -1374,10 +1362,10 @@ func TestWorkMeterFlatBackoffAcross4Vs40Jobs(t *testing.T) {
 
 					w := r.byID[sh]
 					w.scope.mu.Lock()
-					leftover := countJobBackoffEntries(&w.scope.backoff)
+					hasLeftover := w.scope.backoff.HasDue(time.Duration(math.MaxInt64))
 					w.scope.mu.Unlock()
-					if leftover != 0 {
-						t.Errorf("leftover jobBackoff entries after prune (no ResetTerm) = %d, want 0", leftover)
+					if hasLeftover {
+						t.Errorf("leftover backoff entries after prune (no ResetTerm)")
 					}
 
 					// Separately verify ResetTerm clears live backoff so all 3 job kinds finish upon recovery.
@@ -1514,7 +1502,7 @@ func TestChunkFenceChangedAndChunkFailedGrowBackoff(t *testing.T) {
 				bind(r, cfg)
 				w := r.byID[shardmap.GlobalID]
 				w.mu.Lock()
-				b := chunkrunner.NewAdaptiveBudget(1)
+				var b chunkrunner.AdaptiveBudget
 				b.OnConflict(1, 2)
 				b.OnConflict(1, 2)
 				w.ddlBudgets[jid] = b

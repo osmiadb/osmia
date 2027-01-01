@@ -170,8 +170,8 @@ func (s *retryScope) checkYieldGate(
 	now time.Duration,
 	gate chunkrunner.YieldGate,
 ) (proceed bool, next background.Next, stopErr error) {
-	out := gate.Check(ctx,
-		func() (bool, background.Next) {
+	out := gate.Check(ctx, chunkrunner.PauseGate{
+		Due: func() (bool, background.Next) {
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			if !s.backoff.Due(pauseBackoff{}, now) {
@@ -179,10 +179,10 @@ func (s *retryScope) checkYieldGate(
 			}
 			return true, background.Next{}
 		},
-		func() {
+		Clear: func() {
 			s.clear(gen, pauseBackoff{})
 		},
-	)
+	})
 	switch out := out.(type) {
 	case chunkrunner.YieldProceed:
 		return true, background.Next{}, nil

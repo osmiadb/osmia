@@ -3,6 +3,7 @@ package backup
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -986,7 +987,7 @@ func makeOfflineSourceDir(t *testing.T, fsys vfs.FS, dir string, dbID ids.Databa
 			issKey := append(slices.Clone(catalog.IssuerSpan().Start), 1)
 			hashKey := append(slices.Clone(catalog.TokenHashSpan().Start), 1)
 			roleKey := append(slices.Clone(catalog.RoleSpan().Start), 1)
-			sk, serr := NewDistinctSigningKey(opt.None[stamp.SigningKey]())
+			sk, serr := stamp.GenerateSigningKey(rand.Reader, opt.None[stamp.SigningKey]())
 			if serr != nil {
 				t.Fatal(serr)
 			}
@@ -1108,7 +1109,7 @@ func makeOfflineSourceDirWithShards(t *testing.T, fsys vfs.FS, dir string, dbID 
 		var muts []logentry.Mutation
 		if sid == shardmap.MetaID {
 			tokKey := append(slices.Clone(catalog.TokenSpan().Start), 1)
-			sk, serr := NewDistinctSigningKey(opt.None[stamp.SigningKey]())
+			sk, serr := stamp.GenerateSigningKey(rand.Reader, opt.None[stamp.SigningKey]())
 			if serr != nil {
 				t.Fatal(serr)
 			}

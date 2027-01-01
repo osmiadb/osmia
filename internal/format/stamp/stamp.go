@@ -217,6 +217,34 @@ func (id Identity) SigningKey() SigningKey {
 	return id.key
 }
 
+// DecodeIdentityPair decodes the persisted database history and signing key of
+// one database. Each found flag says whether its value exists. It returns None
+// when neither exists, and an error when only one of them exists or when either
+// does not decode.
+func DecodeIdentityPair(idRaw []byte, idFound bool, sigRaw []byte, sigFound bool) (opt.Val[Identity], error) {
+	switch {
+	case !idFound && !sigFound:
+		return opt.None[Identity](), nil
+	case !sigFound:
+		return opt.None[Identity](), errors.New("decode stamp identity: database_id exists without stamp_signing_key")
+	case !idFound:
+		return opt.None[Identity](), errors.New("decode stamp identity: stamp_signing_key exists without database_id")
+	}
+	history, err := ids.DatabaseHistoryFromBytes(idRaw)
+	if err != nil {
+		return opt.None[Identity](), fmt.Errorf("decode stamp identity: database_id: %w", err)
+	}
+	key, err := DecodeSigningKey(sigRaw)
+	if err != nil {
+		return opt.None[Identity](), fmt.Errorf("decode stamp identity: stamp_signing_key: %w", err)
+	}
+	id, err := NewIdentity(history, key)
+	if err != nil {
+		return opt.None[Identity](), err
+	}
+	return opt.Some(id), nil
+}
+
 // Sign encodes and signs st under id.
 func (id Identity) Sign(st ids.Stamp) (string, error) {
 	if !id.valid {

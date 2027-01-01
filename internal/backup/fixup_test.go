@@ -2,6 +2,7 @@ package backup
 
 import (
 	"bytes"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"math"
@@ -199,7 +200,7 @@ func stageFourShardDB(t *testing.T, oldID ids.DatabaseID, tBase time.Time, bySha
 		var muts []logentry.Mutation
 		var catVer logentry.LSN
 		if isMeta {
-			sk, serr := NewDistinctSigningKey(opt.None[stamp.SigningKey]())
+			sk, serr := stamp.GenerateSigningKey(rand.Reader, opt.None[stamp.SigningKey]())
 			if serr != nil {
 				t.Fatal(serr)
 			}
@@ -1284,12 +1285,34 @@ func TestPlanFixupSigningKey(t *testing.T) {
 		var stream bytes.Buffer
 		stream.Write(prevRaw[:])
 		stream.Write(nextRaw[:])
-		got, err := planFixupSigningKey(v, &stream)
+		plan, err := PlanIdentityRotation(v, &stream, opt.None[ids.DatabaseHistory]())
 		if err != nil {
-			t.Fatalf("planFixupSigningKey: %v", err)
+			t.Fatalf("PlanIdentityRotation: %v", err)
+		}
+		got, ok := plan.Get()
+		if !ok {
+			t.Fatal("PlanIdentityRotation = None, want a new key")
 		}
 		if got.Bytes() != nextRaw {
-			t.Fatalf("planFixupSigningKey = %x, want %x", got.Bytes(), nextRaw)
+			t.Fatalf("PlanIdentityRotation = %x, want %x", got.Bytes(), nextRaw)
+		}
+	})
+
+	// A target equal to the persisted history needs no rotation and no key.
+	t.Run("target_already_persisted", func(t *testing.T) {
+		_, m, cleanup := openMetaWith(t,
+			logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: rawOld[:]},
+			logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: prevRaw[:]},
+		)
+		defer cleanup()
+		v, err := m.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = v.Close() }()
+		plan, err := PlanIdentityRotation(v, bytes.NewReader(nil), opt.Some(testHistoryFromDBID(t, oldID, 1)))
+		if err != nil || plan.IsSome() {
+			t.Fatalf("PlanIdentityRotation = (some=%v, %v), want (None, nil)", plan.IsSome(), err)
 		}
 	})
 
@@ -1302,12 +1325,16 @@ func TestPlanFixupSigningKey(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { _ = v.Close() }()
-		got, err := planFixupSigningKey(v, bytes.NewReader(nextRaw[:]))
+		plan, err := PlanIdentityRotation(v, bytes.NewReader(nextRaw[:]), opt.None[ids.DatabaseHistory]())
 		if err != nil {
-			t.Fatalf("planFixupSigningKey: %v", err)
+			t.Fatalf("PlanIdentityRotation: %v", err)
+		}
+		got, ok := plan.Get()
+		if !ok {
+			t.Fatal("PlanIdentityRotation = None, want a new key")
 		}
 		if got.Bytes() != nextRaw {
-			t.Fatalf("planFixupSigningKey = %x, want %x", got.Bytes(), nextRaw)
+			t.Fatalf("PlanIdentityRotation = %x, want %x", got.Bytes(), nextRaw)
 		}
 	})
 
@@ -1327,6 +1354,14 @@ func TestPlanFixupSigningKey(t *testing.T) {
 			logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: rawOld[:]},
 			logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: prevRaw[:31]},
 		}},
+		{"zero_id_with_key", []logentry.Mutation{
+			logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: make([]byte, ids.DatabaseHistorySize)},
+			logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: prevRaw[:]},
+		}},
+		{"short_id_with_key", []logentry.Mutation{
+			logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: rawOld[:3]},
+			logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: prevRaw[:]},
+		}},
 		{"key_without_id", []logentry.Mutation{
 			logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: prevRaw[:]},
 		}},
@@ -1339,19 +1374,21 @@ func TestPlanFixupSigningKey(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { _ = v.Close() }()
-			if _, err := planFixupSigningKey(v, bytes.NewReader(nextRaw[:])); !errors.Is(err, diskerr.ErrDataCorrupted) {
-				t.Fatalf("planFixupSigningKey(%s) = %v, want ErrDataCorrupted", tc.name, err)
+			if _, err := PlanIdentityRotation(v, bytes.NewReader(nextRaw[:]), opt.None[ids.DatabaseHistory]()); !errors.Is(err, diskerr.ErrDataCorrupted) {
+				t.Fatalf("PlanIdentityRotation(%s) = %v, want ErrDataCorrupted", tc.name, err)
 			}
 		})
 	}
 
-	// ApplyPreStartFixup also rejects 0x24 without 0x2d and zeroed 0x2d.
+	// ApplyPreStartFixup also rejects a half or malformed pair.
 	for _, tc := range []struct {
 		name string
 		mut  logentry.Mutation
 	}{
 		{"missing_key", logentry.TableDelete{Key: keyspace.StampSigningKeyKey()}},
 		{"zero_key", logentry.TablePut{Key: keyspace.StampSigningKeyKey(), Value: zeroRaw[:]}},
+		{"zero_id", logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: make([]byte, ids.DatabaseHistorySize)}},
+		{"short_id", logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: rawOld[:3]}},
 	} {
 		t.Run("apply_fixup_"+tc.name, func(t *testing.T) {
 			mem, allShards := stageFourShardDB(t, oldID, tBase, map[ids.ShardID][]logentry.Mutation{

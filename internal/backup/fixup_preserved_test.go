@@ -2,6 +2,7 @@ package backup
 
 import (
 	"bytes"
+	"crypto/rand"
 	"math"
 	"path/filepath"
 	"strings"
@@ -94,7 +95,7 @@ func TestApplyPreStartFixupPausesRunningJobs(t *testing.T) {
 			var muts []logentry.Mutation
 			var catVer logentry.LSN
 			if isMeta {
-				sk, serr := NewDistinctSigningKey(opt.None[stamp.SigningKey]())
+				sk, serr := stamp.GenerateSigningKey(rand.Reader, opt.None[stamp.SigningKey]())
 				if serr != nil {
 					t.Fatal(serr)
 				}

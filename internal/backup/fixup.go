@@ -97,32 +97,33 @@ type MetaJobSnapshot struct {
 	dmlReserved map[ids.ObjectID]bool
 }
 
-// NewDistinctSigningKey generates a fresh non-zero 32-byte stamp.SigningKey
-// from crypto/rand that differs from prev when prev is present.
-func NewDistinctSigningKey(prev opt.Val[stamp.SigningKey]) (stamp.SigningKey, error) {
-	return stamp.GenerateSigningKey(rand.Reader, prev)
-}
-
-func planFixupSigningKey(v *statemachine.View, r io.Reader) (stamp.SigningKey, error) {
-	_, idFound, idErr := v.Get(keyspace.DatabaseIdKey())
-	prevSigRaw, sigFound, sigErr := v.Get(keyspace.StampSigningKeyKey())
+// PlanIdentityRotation reads the persisted database_id and stamp_signing_key of
+// Meta and returns the signing key to write with the next database_id, which
+// differs from the persisted key. It returns None, and reads nothing from r,
+// when the persisted database history already equals target. A half or
+// malformed persisted pair fails with diskerr.ErrDataCorrupted.
+func PlanIdentityRotation(v *statemachine.View, r io.Reader, target opt.Val[ids.DatabaseHistory]) (opt.Val[stamp.SigningKey], error) {
+	idRaw, idFound, idErr := v.Get(keyspace.DatabaseIdKey())
+	sigRaw, sigFound, sigErr := v.Get(keyspace.StampSigningKeyKey())
 	if err := errors.Join(idErr, sigErr); err != nil {
-		return stamp.SigningKey{}, fmt.Errorf("read previous signing key: %w", err)
+		return opt.None[stamp.SigningKey](), fmt.Errorf("read persisted identity from meta: %w", err)
+	}
+	pair, err := stamp.DecodeIdentityPair(idRaw, idFound, sigRaw, sigFound)
+	if err != nil {
+		return opt.None[stamp.SigningKey](), diskerr.Corrupted(fmt.Errorf("read persisted identity from meta: %w", err))
 	}
 	var prev opt.Val[stamp.SigningKey]
-	switch {
-	case idFound && sigFound:
-		prevKey, err := stamp.DecodeSigningKey(prevSigRaw)
-		if err != nil {
-			return stamp.SigningKey{}, diskerr.Corrupted(fmt.Errorf("decode previous stamp signing key from meta: %w", err))
+	if current, ok := pair.Get(); ok {
+		if want, has := target.Get(); has && current.History() == want {
+			return opt.None[stamp.SigningKey](), nil
 		}
-		prev = opt.Some(prevKey)
-	case idFound:
-		return stamp.SigningKey{}, diskerr.Corrupted(errors.New("meta has database_id without stamp_signing_key"))
-	case sigFound:
-		return stamp.SigningKey{}, diskerr.Corrupted(errors.New("meta has stamp_signing_key without database_id"))
+		prev = opt.Some(current.SigningKey())
 	}
-	return stamp.GenerateSigningKey(r, prev)
+	next, err := stamp.GenerateSigningKey(r, prev)
+	if err != nil {
+		return opt.None[stamp.SigningKey](), err
+	}
+	return opt.Some(next), nil
 }
 
 // ApplyPreStartFixup applies mode to the replayed State Machines under
@@ -237,9 +238,14 @@ func ApplyPreStartFixup(
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("apply pre-start fixup: open meta view for signing key: %w", err), mm.Close())
 	}
-	newKey, keyErr := planFixupSigningKey(prevKeyView, rand.Reader)
+	// A fixup has no target history, so the plan always has a new key.
+	rotation, keyErr := PlanIdentityRotation(prevKeyView, rand.Reader, opt.None[ids.DatabaseHistory]())
 	if err := errors.Join(keyErr, prevKeyView.Close()); err != nil {
 		return nil, errors.Join(fmt.Errorf("apply pre-start fixup: %w", err), mm.Close())
+	}
+	newKey, ok := rotation.Get()
+	if !ok {
+		return nil, errors.Join(errors.New("apply pre-start fixup: no new signing key"), mm.Close())
 	}
 	rawID := newHistory.Bytes()
 	rawKey := newKey.Bytes()

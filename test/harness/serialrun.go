@@ -13,7 +13,6 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -108,25 +107,11 @@ func checkSerial(ctx context.Context, dir string, c *check.TxChecker, state hist
 func databaseIdentityFromModel(m history.Model) (opt.Val[stamp.Identity], error) {
 	rawID, hasID := m.Tables[string(keyspace.DatabaseIdKey())]
 	rawKey, hasKey := m.Tables[string(keyspace.StampSigningKeyKey())]
-	if !hasID && !hasKey {
-		return opt.None[stamp.Identity](), nil
-	}
-	if hasID != hasKey {
-		return opt.None[stamp.Identity](), fmt.Errorf("run state has inconsistent database_id (%v) and stamp_signing_key (%v)", hasID, hasKey)
-	}
-	dh, err := ids.DatabaseHistoryFromBytes([]byte(rawID))
+	pair, err := stamp.DecodeIdentityPair([]byte(rawID), hasID, []byte(rawKey), hasKey)
 	if err != nil {
-		return opt.None[stamp.Identity](), fmt.Errorf("decode database history from run state: %w", err)
+		return opt.None[stamp.Identity](), fmt.Errorf("decode database identity from run state: %w", err)
 	}
-	sk, err := stamp.DecodeSigningKey([]byte(rawKey))
-	if err != nil {
-		return opt.None[stamp.Identity](), fmt.Errorf("decode stamp signing key from run state: %w", err)
-	}
-	ident, err := stamp.NewIdentity(dh, sk)
-	if err != nil {
-		return opt.None[stamp.Identity](), fmt.Errorf("build stamp identity from run state: %w", err)
-	}
-	return opt.Some(ident), nil
+	return pair, nil
 }
 
 // seedDatabaseHistory makes the new data directory dataDir hold identity as

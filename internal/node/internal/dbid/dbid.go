@@ -140,43 +140,24 @@ func (s *Store) LoadOrInit(ctx context.Context, view View, committer Committer) 
 	if gerr != nil {
 		return ids.DatabaseHistory{}, gerr
 	}
-	var (
-		id    ids.DatabaseHistory
-		sk    stamp.SigningKey
-		ident stamp.Identity
-	)
-	switch {
-	case idFound && sigFound:
-		var err error
-		id, err = ids.DatabaseHistoryFromBytes(idVal)
-		if err != nil {
-			return ids.DatabaseHistory{}, diskerr.Corrupted(fmt.Errorf("decode database history from meta: %w", err))
-		}
-		sk, err = stamp.DecodeSigningKey(sigVal)
-		if err != nil {
-			return ids.DatabaseHistory{}, diskerr.Corrupted(fmt.Errorf("decode stamp signing key from meta: %w", err))
-		}
-		ident, err = stamp.NewIdentity(id, sk)
-		if err != nil {
-			return ids.DatabaseHistory{}, diskerr.Corrupted(fmt.Errorf("build stamp identity from meta: %w", err))
-		}
-	case idFound:
-		return ids.DatabaseHistory{}, diskerr.Corrupted(errors.New("meta has database_id without stamp_signing_key"))
-	case sigFound:
-		return ids.DatabaseHistory{}, diskerr.Corrupted(errors.New("meta has stamp_signing_key without database_id"))
-	default:
+	pair, err := stamp.DecodeIdentityPair(idVal, idFound, sigVal, sigFound)
+	if err != nil {
+		return ids.DatabaseHistory{}, diskerr.Corrupted(fmt.Errorf("load database identity from meta: %w", err))
+	}
+	ident, loaded := pair.Get()
+	id := ident.History()
+	if !loaded {
 		if committer.NewID == nil {
 			return ids.DatabaseHistory{}, errors.New("create initial database history: identity source is nil")
 		}
 		if committer.NewSigningKey == nil {
 			return ids.DatabaseHistory{}, errors.New("create initial database history: signing key source is nil")
 		}
-		var err error
 		id, err = committer.NewID(ctx)
 		if err != nil {
 			return ids.DatabaseHistory{}, err
 		}
-		sk, err = committer.NewSigningKey(ctx)
+		sk, err := committer.NewSigningKey(ctx)
 		if err != nil {
 			return ids.DatabaseHistory{}, err
 		}

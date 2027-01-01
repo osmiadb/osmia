@@ -81,3 +81,40 @@ func FuzzDecodeSigningKey(f *testing.F) {
 		})
 	})
 }
+
+func FuzzDecodeIdentityPair(f *testing.F) {
+	var history [ids.DatabaseHistorySize]byte
+	var key [SigningKeySize]byte
+	for i := range history {
+		history[i] = byte(i + 1)
+	}
+	for i := range key {
+		key[i] = byte(i + 1)
+	}
+	f.Add(history[:], true, key[:], true)
+	f.Add(make([]byte, ids.DatabaseHistorySize), true, key[:], true)
+	f.Add(history[:3], true, key[:], true)
+	f.Add(history[:], true, []byte(nil), false)
+	f.Add([]byte(nil), false, key[:], true)
+	f.Add([]byte(nil), false, []byte(nil), false)
+
+	f.Fuzz(func(t *testing.T, idRaw []byte, idFound bool, sigRaw []byte, sigFound bool) {
+		fuzzcheck.Alloc(t, len(idRaw)+len(sigRaw), func() {
+			pair, err := DecodeIdentityPair(idRaw, idFound, sigRaw, sigFound)
+			if err != nil {
+				return
+			}
+			id, ok := pair.Get()
+			if ok != (idFound && sigFound) {
+				t.Fatalf("decoded identity = %v with found flags %v and %v", ok, idFound, sigFound)
+			}
+			if !ok {
+				return
+			}
+			gotID := id.History().Bytes()
+			gotKey := id.SigningKey().Bytes()
+			fuzzcheck.SameBytes(t, "database history", idRaw, gotID[:])
+			fuzzcheck.SameBytes(t, "stamp signing key", sigRaw, gotKey[:])
+		})
+	})
+}

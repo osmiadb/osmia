@@ -116,6 +116,8 @@ Meta Shard のカタログに定義されたテーブルごとに 1 行を返す
 
 * 列は、`schema_name`（`STRING`）、`object_type`（`STRING`：`'TABLE'`、`'STREAM'`、または `'QUEUE'`）、`object_name`（`STRING`）、`constraint_name`（`STRING`）、`constraint_type`（`STRING`：`'PRIMARY_KEY'`、`'UNIQUE'`、または `'CHECK'`）、`column_names`（`Array(STRING)`：`'PRIMARY_KEY'` と `'UNIQUE'` では構成列の定義順の配列、`'CHECK'` では空配列 `[]`）、`check_expr`（`Nullable(STRING)`：`'CHECK'` では条件式、`'PRIMARY_KEY'` と `'UNIQUE'` では `NULL`）、`key_encoding_version`（`Nullable(UINT64)`：`'PRIMARY_KEY'` と `'UNIQUE'` の[キーの符号化の版](architecture.ja.md#キーの符号化の版)、`'CHECK'` では `NULL`）である（旧 `table_name`・`definition` の廃止と `object_type`・`object_name`・`column_names`・`check_expr` の追加は、実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に反映する）。
 
+* [`EVENT`](events.ja.md) と [`TASK`](tasks.ja.md) を実装する各 Milestone 以降、`system.columns`・`system.links`・`system.constraints` は `object_type` が `'EVENT'`・`'TASK'` の行も返し、`system.indexes` と `system.auto_increments` は `TASK` の行も返す（`system.auto_increments` では `table_name` に `TASK` の名前が入る）。
+
 ## EVENT・TASK・Stream・Queue・Consumer・Schedule
 
 ### `system.events`
@@ -235,7 +237,7 @@ Schedule ごとの一時停止状態、発火の進み具合、および全体�
   * **モード ②（`tenant` 省略の通常 `Query`）：** Meta Shard（DDL のジョブ、全テナント横断の DML のジョブ、およびマイグレーションとして登録された非テナント DML のジョブ）および Global Shard（通常の `StartJob` で登録された非テナントのテーブルの DML のジョブ）にだけ問い合わせ、`tenant IS NULL` の非テナントジョブを重複なくすべて返す（Tenant Shard へのファンアウトは行わない）。
   * **モード ③（`tenant` 省略・`Query` RPC の `CROSS TENANT <query>`）：** Meta Shard・Global Shard・全 Tenant Shard へ並列に問い合わせて集約し、クラスタ内のすべてのジョブを返す。
 * DML のジョブの `statement` の形は、[文の形](#文の形)にある。
-* DML のジョブの `object_type` は `'TABLE'` である。`tenant_type`（`Nullable(STRING)`、`<schema>.<type>`）と `tenant`（`Nullable(STRING)`）は、登録した `StartJob` リクエストに指定されたテナントの型と ID である。DDL のジョブ、非テナントの DML のジョブ、および全テナント横断の DML のジョブではどちらも `NULL` となる。
+* DML のジョブ（および `START JOB ALTER` による DDL のジョブ）の `object_type` は `'TABLE'`（[`TASK`](tasks.ja.md) のジョブを実装する Milestone 以降は `'TABLE'` または `'TASK'`）である。`tenant_type`（`Nullable(STRING)`、`<schema>.<type>`）と `tenant`（`Nullable(STRING)`）は、登録した `StartJob` リクエストに指定されたテナントの型と ID である。DDL のジョブ、非テナントの DML のジョブ、および全テナント横断の DML のジョブではどちらも `NULL` となる。
 * `failed_tenant_type`（`Nullable(STRING)`）と `failed_tenant`（`Nullable(STRING)`）は、DML のジョブがテナントごとの塊の実行中にエラーで `FAILED` になったときの、その塊のテナントの型と ID である。`state` が `'FAILED'` でないとき、DDL のジョブ、非テナントの DML のジョブ、およびテナントの塊に入る前のエラー（オブジェクトや列の削除、権限の取り消し、ディスクの空き不足）ではどちらも `NULL` となる（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
 
 ### `system.queries` と `KILL QUERY`
@@ -413,6 +415,7 @@ LIMIT 20;
 * `scan_bytes` は、ページングの有無にかかわらず、`Query` とトランザクションの文がストレージから読んだ量を、[大きさと時間の上限](limits.ja.md#大きさと時間の上限)の走査量と同じ対象と単位で足し合わせた値である。テナント ID を指定したリクエストが `SHARED` テーブルを読んだ分もそのテナントに数え、システムビューの読み取りは `0` とする。
 * `write_bytes` は、コミットしたトランザクション（DML のジョブの塊を含む）について、[大きさと時間の上限](limits.ja.md#大きさと時間の上限)のトランザクションの書き込みと同じ数え方で数える（`TRUNCATE` と `PURGE TENANT` が消す量は含めない）。コミットしたトランザクションの中で適用した `ACK`・`NAK`・`DEFER`・`TERM` の件数は、そのトランザクションの対象テナント（テナントなしの Global Shard トランザクションでは `tenant` が `NULL`、`is_other` が `FALSE`）の `settled_event_count` に数える。
 * Schedule の自動発火は、`tenant` が `NULL`、`is_other` が `FALSE` の行の `emitted_event_count` にだけ数える（`TRIGGER SCHEDULE` は Global Shard のトランザクションとして数える）。Consumer・Queue・Schedule の配信は、配信したイベントが属するテナント（テナントなしのイベントは `tenant` が `NULL`、`is_other` が `FALSE`）の `delivered_event_count` に数える。
+* **[`EVENT`](events.ja.md) と [`TASK`](tasks.ja.md) の計上と休止テナント保護：** `EMIT INTO <event>` で確定したイベント件数は `emitted_event_count` に、`TASK` のワーカーへの貸出件数（本処理・補償・再配信を含む）は `delivered_event_count` に、コミットしたトランザクションで適用した `TASK` の決着（`ACK`・`NAK`・`DEFER`・`TERM`）は `settled_event_count` に数え、`TASK` を対象とする DML ジョブの塊は該当テナント（Global では `tenant IS NULL`）のトランザクションとして数える。一方、`TASK` の `ON EVENT` 背景写しと定期自動発火、WAL を書かない `Renew`、ならびに `EVENT` の背景 `max_age` 削除と `TASK` の `dead_max_age` / `settled_max_*` 背景削除は、休止しているテナントが背景処理や期限切れ削除だけで行を持たないよう `system.tenant_stats` に数えない。
 * `CROSS TENANT` クエリは、Global Shard の `tenant` が `NULL`、`is_other` が `FALSE` の行に、`query_count` をリクエスト全体で 1 回、`execution_time_us` と `scan_bytes` を実行したすべてのシャードの合計で数える。システムビューを読むために入口ノードが他のノードへ送る内部の転送は、`query_count` に数えない。
 
 ### テナントの統計の区切りと上限

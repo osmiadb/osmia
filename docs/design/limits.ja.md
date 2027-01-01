@@ -146,7 +146,7 @@
 * トランザクションの上限を超える量の更新と削除は、DML のジョブで行う（[バックグラウンドの `UPDATE` と `DELETE`](jobs.ja.md#バックグラウンドの-update-と-delete)）。既存の行から、上限を超える量の行を作る場合も、DML のジョブで行う（[バックグラウンドの `INSERT ... SELECT`](jobs.ja.md#バックグラウンドの-insert--select)）。
 * 対話型トランザクションは、クライアントとの接続が切れたら、すぐにアボートする。無操作の時間の上限は設けない。
 * チェックポイントに入っていないエントリの量は、ノードの Journal が受け取り、まだチェックポイントに入っていないエントリの大きさの合計で数える。適用する前のエントリと、起動のときに WAL から読んだエントリも数える。エントリの大きさは、Journal で符号化したバイト数である。
-* 量が 64 MiB に達したら、サーバーは、書き込みを止めずに、チェックポイントを始める。量が上限に達したら、新しいエントリは、Journal に入る前に、チェックポイントで量が上限を下回るまで待つ。イベントの決着と、期限の延長も待つ。そのため、待つ間に `ack_wait` が過ぎて、再配信が起きることがある。待ちは、リクエストの期限か取り消し、リーダーの交代（`LEADER_UNAVAILABLE`）、ディスクの空きの不足（`DISK_FULL`）で終わり、その場合、書き込みは確定していない。すでに Journal に入ったエントリの適用は、待たない。量が上限を下回っていれば、大きさによらず 1 つのエントリを受け取るので、量は、上限をエントリ 1 つ分まで超えることがある。起動のときにエントリを適用し直す間は、量が増えないので、上限に達していても待たない。Journal は、その後、エントリがすべてチェックポイントに入ったセグメントを捨てる。WAL の上限の時間（[消したデータが残る時間](operations.ja.md#消したデータが残る時間)）も、そのまま、チェックポイントを取るきっかけである。量だけでは書き込みの少ないときの時間を抑えられず、時間だけでは 1 時間の間の書き込みが多いときのディスクを抑えられないためである。
+* 量が 64 MiB に達したら、サーバーは、書き込みを止めずに、チェックポイントを始める。量が上限に達したら、新しいエントリは、Journal に入る前に、チェックポイントで量が上限を下回るまで待つ。イベントの決着と、`Extend` による期限の延長も待つ（WAL に書かない [`TASK`](tasks.ja.md#pullconsumerenew) の `Renew` は待たない）。そのため、待つ間に `ack_wait` が過ぎて、再配信が起きることがある。待ちは、リクエストの期限か取り消し、リーダーの交代（`LEADER_UNAVAILABLE`）、ディスクの空きの不足（`DISK_FULL`）で終わり、その場合、書き込みは確定していない。すでに Journal に入ったエントリの適用は、待たない。量が上限を下回っていれば、大きさによらず 1 つのエントリを受け取るので、量は、上限をエントリ 1 つ分まで超えることがある。起動のときにエントリを適用し直す間は、量が増えないので、上限に達していても待たない。Journal は、その後、エントリがすべてチェックポイントに入ったセグメントを捨てる。WAL の上限の時間（[消したデータが残る時間](operations.ja.md#消したデータが残る時間)）も、そのまま、チェックポイントを取るきっかけである。量だけでは書き込みの少ないときの時間を抑えられず、時間だけでは 1 時間の間の書き込みが多いときのディスクを抑えられないためである。
 * チェックポイントに入っていないエントリの上限は、インスタンス全体の上限である。ノードごとに、そのノードの Journal が受け取ったエントリを数える。
 * この上限に達しても、エラーは返さず、`reason` もない。サーバーが自分で量を減らすので、断るものがないためである。エラーにすると、安全な書き込みを止めることになる。チェックポイントの失敗は、ディスクへの書き込みの失敗の規則に従う（[ディスクの空きと書き込みの失敗](operations.ja.md#ディスクの空きと書き込みの失敗)）。
 * 上限を、メモリやディスクに対する割合ではなく、決まった量にするのは、どのマシンでも、テストが上限を起こせるようにするためである。
@@ -231,12 +231,16 @@ Stream、Queue、Consumer、Schedule の `SET` 設定項目と、時間を指定
 | `retry_delay_max` | `retry_delay_min` 以上、24 時間以下 | 再配信待ちと先送り待ちのイベントは、`max_delivering_per_tenant` の枠と、順序キーを占め続ける。「翌日にやり直す」までを収める。それより先に延ばす処理は、時刻指定のイベントで書く |
 | `NAK` と `DEFER` の `DELAY` | 0 以上、24 時間以下 | 0 は、すぐに再配信することを表す。上限は、`retry_delay_max` と同じ理由による |
 | `VISIBLE AT`、`VISIBLE AFTER` | `VISIBLE AFTER` は 365 日以下、`VISIBLE AT` は `NOW() + 365d` 以下 | 過去の時刻と 0 以下の期間は、コミットと同時に見える。まだ見えていない時刻指定のイベントは `max_bytes`・`max_bytes_per_tenant` と `NAMED` の名前を占め続け、`max_age` や `'DROP_OLDEST'` では消えないため、年次の更新通知までを収めつつ誤った長期指定が容量を塞ぎ続けるのを防ぐ。トランザクション時刻 `NOW()` と期間だけで文の実行時に判定できるため、[`ON ROW ERROR SKIP`](sql.ja.md#行単位エラーの捕捉とスキップon-row-error-skip) でも行ごとに捕捉できる（なお、計算した可視時刻が `TIMESTAMP` の値域を超える場合は `VALUE_OUT_OF_RANGE`） |
-| `cron` | 5 つの欄の cron 式 | 書ける式は、[cron 式](schedules.ja.md#cron-式)にある。最も短い間隔は、1 分である |
+| `cron` | 5 つの欄の cron 式 | 書ける式は、[cron 式](types.ja.md#cron-式)にある。最も短い間隔は、1 分である |
 | `time_zone` | IANA Time Zone Database の名前 | バイナリに含めたタイムゾーンの規則（[組み込みのデータ](operations.ja.md#組み込みのデータ)）に含まれる名前を受け付ける |
 
 * `retry_delay_min` と `retry_delay_max` の大小は、`CREATE` または `ALTER` を適用した後の値で確かめる。
 * Schedule の `max_bytes`、`max_delivering`、`ack_wait`、`max_deliver`、`max_defer`、`retry_delay_min`、`retry_delay_max`、`dead_letter_max_age`、`dead_letter_max_bytes` は、Queue の同じ名前の項目と同じ範囲を取る。`NULL` を書ける項目は、[`CREATE SCHEDULE`](schedules.ja.md#create-schedule) にある。
 * 設定項目の意味は、[`CREATE STREAM`](streams.ja.md#create-stream)、[`CREATE QUEUE`](queues.ja.md#create-queue)、[`CREATE CONSUMER`](consumers.ja.md#create-consumer)、[`CREATE SCHEDULE`](schedules.ja.md#create-schedule)にある。
+* **[`EVENT`](events.ja.md)・[`TASK`](tasks.ja.md)・[`SCHEDULE`](types.ja.md#schedule) 値型の上限と設定範囲（詳細は各設計書を参照）：**
+  * **行・イベント・キーの大きさ：** `EVENT` の 1 件および `TASK` の 1 行（利用者定義列と `_headers` の符号化値の合計）の上限はいずれも **`1 MiB`**（`SIZE_LIMIT_EXCEEDED`、定期発火で超えた場合はスキップ理由 `'TOO_LARGE'`）、`TASK` の主キー・`ORDERING KEY`・`DELIVERING KEY` は各 **`4 KiB`**（`INVALID_VALUE`。`ON EVENT` の写しと定期発火で超えた場合は `'TOO_LARGE'` として飛ばす）とする。
+  * **貸出・証明・RPC の上限：** 1 つの `TASK` が 1 シャードで同時に貸出中にできる行数は本処理（`WORK`）と補償（`COMPENSATE`）のそれぞれで **`10,000` 件**、1 トランザクションの `guards` は **`100` 件**（超過は `SIZE_LIMIT_EXCEEDED`）、`Pull` の `max_tasks` は **`1`〜`100`**・`max_wait` は **`0s`〜`30s`**（1 回の貸出コミットの書き込みと応答はいずれも **`64 MiB`** 以内、`Consume` の 1 回の貸出コミット書き込みも **`64 MiB`** 以内）、`Renew` の 1 リクエスト件数は **`1`〜`1,000` 件**とする（待機中の `Pull` のノード同時待機上限は `TASK` の基礎 Milestone の着手前に `SERVER_BUSY` の枠として確定する）。
+  * **期間と `SET` 設定値の範囲：** `SCHEDULE` 値型の最小発火間隔は `cron`・`every` とも **`1 分`**、`every` の最大間隔は **`365 日`**、`TASK` の `DELIVER AT (<列>)` の上限は **`NOW() + 365d`**（超過は `INVALID_VALUE`）、`EVENT` の 3 設定（`max_age`・`max_bytes`・`max_bytes_per_tenant`）は[容量と保持期間](events.ja.md#容量と保持期間)、`TASK` の全設定（`max_delivering*`・`ack_wait`・`max_deliver`・`max_defer`・`max_compensate`・`retry_delay_*`・`pace_*`・`max_bytes*`・`failed_max_bytes*`・`dead_max_age`・`settled_max_*`）は[`TASK` — 設定と容量](tasks.ja.md#設定と容量)の表に従う。
 
 ## 型の上限
 

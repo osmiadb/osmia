@@ -78,6 +78,8 @@
 * `--fence-token <値>`（環境変数 `OSMIA_FENCE_TOKEN`）は、[`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) で遮断した単一テナントを操作するリクエスト（`Query`・`ExecuteTx`・`Transaction`・`StartJob`・`ControlJob`）の `fence_token` を指定する。空でない値が正規形式（`osmia_fence_<43文字>`）を満たさない場合は、送信前に終了コード `3` のエラーとする。単一テナントのリクエストを送らないコマンド（`--tenant` を指定しない `osmia jobs` / `osmia jobs wait` や `--cross-tenant` 指定時を含む）、および自身で遮断トークンを生成して管理するコマンド（[`osmia export` と `osmia import`](#osmia-export-と-osmia-import)）に指定した場合も、終了コード `3` のエラーとする（実装する Milestone で [`defs/cli.txtpb`](../../defs/cli.txtpb) に加える）。
 * `--tag` が付ける `tag` は、[`tag`](api.ja.md#tag)にある。
 
+* **`osmia restore` の既定静止と `osmia takeover` の `stamp` / `TASK` `receipt` 無効化（計画：[ロードマップ](../roadmap.ja.md)）：** `stamp` と安全な復元既定を実装する Milestone で、`osmia restore` は既定で `background_paused = TRUE` のデータディレクトリを作成し `osmia restore` の `--quiesce` フラグを廃止する（サーバー起動の `osmia --quiesce` は維持する）。また `osmia takeover` は既定では静止起動にしないが、歴史の切り替えに伴い前の歴史の `stamp` と `TASK` の `receipt` をすべて無効化する（[バックアップと復元](operations.ja.md#バックアップと復元)、[引き継ぎ](operations.ja.md#引き継ぎ)）。
+
 ### ローカル操作コマンド共通
 
 一覧は [`defs/cli.txtpb`](../../defs/cli.txtpb)（`local_options`）にある。
@@ -150,6 +152,8 @@ osmia ui --listen 127.0.0.1:0 --format json
   * **イベント・定期実行：** Schedule の設定・状態・前回と次回の予定時刻・スキップ数とその理由・未決着のティック・DLQ 件数（[`system.schedules`](system-views.ja.md#systemschedules)、[`system.schedule_stats`](system-views.ja.md#systemschedule_stats)）、Queue および Consumer の設定・状態・接続ワーカー数・未処理数・最古の待ち時間・順序キー待ち・DLQ 件数と大きさ（[`system.queues`](system-views.ja.md#systemqueues)、[`system.queue_stats`](system-views.ja.md#systemqueue_stats)、[`system.consumers`](system-views.ja.md#systemconsumers)、[`system.consumer_stats`](system-views.ja.md#systemconsumer_stats)）、Stream の設定・使用率・時刻指定の予約イベント・パーティション横断の非同期 Outbox の滞留（[`system.streams`](system-views.ja.md#systemstreams)、[`system.stream_stats`](system-views.ja.md#systemstream_stats)、`CROSS TENANT` で読む [`system.outbox`](system-views.ja.md#systemoutbox)）。
   * **データ・テナント・ジョブ：** テーブルごとのスコープ・`TTL` 設定と行数・大きさ（[`system.tables`](system-views.ja.md#systemtables)、[`system.table_stats`](system-views.ja.md#systemtable_stats)）、`CROSS TENANT` で読むテナントごとの遮断状態・テーブルの容量・Queue と Consumer の待ちと DLQ・稼働量と負荷の統計（[`system.tenant_fences`](system-views.ja.md#systemtenant_fences)、[`system.table_tenants`](system-views.ja.md#systemtable_tenants)、[`system.queue_tenants`](system-views.ja.md#systemqueue_tenants)、[`system.consumer_tenants`](system-views.ja.md#systemconsumer_tenants)、[`system.tenant_stats`](system-views.ja.md#systemtenant_stats)）、および全パーティションのバックグラウンドのジョブの進捗（`CROSS TENANT` で読む [`system.jobs`](system-views.ja.md#systemjobs)）。
 
+* **`osmia ui` と `osmia sql` における [`EVENT`](events.ja.md)・[`TASK`](tasks.ja.md) 対応：** 各システムビューと構文が加わる Milestone で、`osmia sql` の対話補完および `osmia ui` の「イベント・定期実行」「データ・テナント・ジョブ」領域は `system.events*`・`system.tasks*`（`'FAILED'` / `'DEAD'` の滞留、失敗保護枠の使用率、最も古い待機・`'FAILED'` の経過時間、`ON EVENT` の遅れと欠け、`ON SCHEDULE` / `ON TABLE ... SCHEDULE` のスキップ数を含む）を対象に含める（`EVENT`・`TASK` の行データの値は取得・表示しない）。
+
 ## `osmia export` と `osmia import`
 
 ```sh
@@ -188,6 +192,8 @@ osmia import --addr 10.0.0.11:7600 --tenant workspace_id:tenant_42 --replace -f 
   * 組み込みのロール、`system` の名前空間
   * Consumer の `START AT`
   * Stream に保持されている可視イベントログ（`FROM <stream>`。長期事実の保持・復元にはテーブルを使う）、Consumer および Queue の配信途上の未決着可視イベント（`unsettled_events(<consumer|queue>)`。時間差の単一テナント置換で過去の処理中ジョブを再実行して外部 API 呼び出しや他テナントへの `EMIT ASYNC INTO` を二重発火させないため論理移送の対象外とし、完全複製には [`osmia clone`](#osmia-clone) / `osmia restore` を使う。なお `--include-events` を指定しない場合は、未可視の時刻指定イベントと DLQ イベントも写さない）、パーティション横断の非同期 Outbox（[`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into)）の未排出・未確定イベントと重複排除記録、有効な配信 `receipt`、Schedule の未決着のティック・DLQ・最後に数えた予定の時刻、冪等キー、ジョブの記録、文の統計、テナントの統計、ノードの指標の履歴
+
+* **[`EVENT`](events.ja.md)・[`TASK`](tasks.ja.md)・[`SCHEDULE`](types.ja.md#schedule) 値型の扱い（[ロードマップ](../roadmap.ja.md#milestone-37マイグレーション)）：** `osmia export` と `osmia import` を実装する Milestone 37 は旧配信の最終撤去後に開始し、定義の対象を `TABLE`・`EVENT`・`TASK`（`SCHEDULE` 型の列を含む）に揃える。`EVENT` および `TASK` の行データを論理書き出し・単一テナント上書き置換でどう扱うかの細目は、Milestone 37 を計画するときに仕様に定める。
 
 ### `osmia export`
 
@@ -460,6 +466,8 @@ osmia query check --schema schema.sql --queries queries/ --format json > queries
   * カタログ全体は `64 MiB`、1 つの `.toml` ファイルは `16 MiB`、マニフェストと参照 SQL ファイルの合計は `64 MiB`、操作数は `10,000` 個、1 トランザクションのステップ数（`steps`）は `1,000` 個までとし、超過は `SIZE_LIMIT_EXCEEDED` とする。
   * 警告は持たない（[警告を返さない](errors-and-logs.ja.md#警告を返さない)）。違反が 1 つでもあればすべての対象を検査したうえでエラー（リテラルなどのデータの値は一切含めない。[エラーとログに書かないもの](errors-and-logs.ja.md#エラーとログに書かないもの)）を出力して終了コード `1` で終了する（`--format json` では `path`・`line`・`column`・`operation`・`step`・`reason`・`check_code`・`message` を持つ JSON Lines を標準出力へ書く）。
   * すべての証明を通過した場合は終了コード `0` で終了し、`--format json` では `name` の UTF-8 バイト順に正規化された決定論的な正規 JSON IR（`schema_version: 1`。各操作の `tag`、`tenant`（`"<名前空間>.<型名>"` または `"none"`）・`tenant_scoped`・`watchable`・統合済み外部入力 `params`、順序付き `steps`、各ステップの `fingerprint`・3 値状態の `params`・解決済みパラメータ結線（`arg` または `step_ref`）・`optional_groups`・`assert`（`matched` / `changed` ごとの `{ "op": "eq" | "min" | "max", "count": <n> | "param": "<name>" | "param_len": "<name>" }`）・`has_matched_count`（`bool`）・`has_changed_count`（`bool`）・`sort_switch` 分岐一覧と分岐別 `key_ordered`・再帰的型記述子を持つ `columns`・[`has_row_errors`](sql.ja.md#行単位エラーの捕捉とスキップon-row-error-skip)（`bool`：`ON ROW ERROR SKIP` の有無）・[`returns_row_indices`](sql.ja.md#文の結果)（`bool`：`ON ROW ERROR SKIP`・`ON CONFLICT DO NOTHING`・`ON CONFLICT ... DO UPDATE WHERE ...`・`EMIT ... ON CONFLICT IGNORE` のいずれかを持ち途中行スキップが起こりうる Row-Indexed な `INSERT` / `EMIT ... RETURNING` のとき `true`）・`reads`、`subscribed_consumers`、`required_privileges`、`opt_ins`、ならびに対象テーブル・Stream・Queue のスコープ・`TENANT KEY` 列・`TENANT TYPE`・制約・リンク一覧と Stream・Queue 列スキーマを含む）を標準出力へ書き出す（[静的クエリ検証と型付きコード生成](sdk.ja.md#静的クエリ検証と型付きコード生成)、[互換性](operations.ja.md#互換性)）。
+
+* **[`EVENT`](events.ja.md)・[`TASK`](tasks.ja.md)・[`SCHEDULE`](types.ja.md#schedule) 値型の静的検査（`osmia fmt`・`osmia lint`・`osmia query check`）：** `osmia fmt` と `osmia lint` は `EVENT`・`TASK` の DDL / DML と `SCHEDULE` 型関数を整形・検査し、`osmia query check`（[Milestone 40](../roadmap.ja.md#milestone-40静的クエリ検証と型付きコード生成)）は `FROM <event>`・`FROM <task>`（`Watch` での貸出列参照禁止、書き込みトランザクションでの貸出列参照禁止、主キー 1 件の節目列読取と未終結状態索引の競合範囲検査を含む）、`EMIT INTO <event>`（購読 `TASK` が 0 個の `EVENT` に対する未購読 `EMIT` 検査を含む）、`TASK` の専用 3 文と決着 `<receipt>` 単独パラメータ規則、および `EVENT` / `TASK` の権限・`START JOB` `JOB` 権限を 5 つの静的証明に含める。
 
 ## `osmia auth`
 

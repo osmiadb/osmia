@@ -169,7 +169,7 @@ CREATE TABLE employees (
 
 ### リンクの検査
 
-以下の書き込み時・削除時の検査は、**強制リンク（`LINK ... ENFORCED`）にのみ適用**する（`ENFORCED` を付けない既定の `LINK` は書き込み・削除の検査を行わない）。
+以下の書き込み時・削除時の検査は、**`TABLE` どうしの強制リンク（`LINK ... ENFORCED`）にのみ適用**する（`ENFORCED` を付けない既定の `LINK` は書き込み・削除の検査を行わない。また、[`EVENT`](events.ja.md) と [`TASK`](tasks.ja.md) は既定の `LINK` のみを宣言でき、`ENFORCED` を付けると台帳に行が残る間親を消せなくなるため `INVALID_REQUEST` とする。親が消えたら仕事を打ち切る指定は [`TASK` の `CANCEL IF ABSENT`](tasks.ja.md#親がないときcancel-if-absent) で書く）。
 
 * **部分 `NULL` と存在強制：**
   * リンクの構成列のうち **1 つでも `NULL` があれば**、そのリンクは未設定とみなし、対象テーブルの存在検査を行わない。
@@ -185,6 +185,24 @@ CREATE TABLE employees (
   * 例：トランザクションは、親を、子より前の文で挿入し、子を、親より前の文で削除する。
 * 検査が読むキーは、トランザクションの読んだ範囲に入る。リンクの種類ごとに記録するキーと、親の削除・`TRUNCATE TABLE`・`DROP TABLE`・`PURGE TENANT` を子の挿入・更新と並行に実行した場合の結果は、[競合の条件](transactions.ja.md#競合の条件)にある。どの場合も、コミットした状態では、親を欠く子の行は残らず、すべての非 `NULL` リンクが実在する行を指す。
 * 検査には、対象のテーブルの権限は要らない（[リンクと権限](security.ja.md#リンクと権限)）。
+
+### 親と大量の子の削除と外部実体の後始末
+
+* 大量の子を持つ親を消す場合は、[`TASK`](tasks.ja.md) に後始末の仕事を先に入れて親を論理的に閉じ、ワーカーが子のテーブルから親のテーブルへ塊ごとに順に削除する（`TASK` から親テーブルへは既定の非強制 `LINK` を使い、`CANCEL IF ABSENT` は付けない）。
+
+```sql
+-- 1 つのトランザクション：親を閉じ、後始末の仕事を TASK に入れる
+UPDATE app.projects SET status = 'DELETING' WHERE id = $id;
+INSERT INTO app.delete_project (project_id) VALUES ($id);
+
+-- ワーカー：子を塊ごとに消す（0 行になるまで繰り返す）
+DELETE FROM app.tickets WHERE project_id = $id LIMIT 1000;
+
+-- 最後に親を消す（消し忘れた強制リンクの子テーブルがあれば DEPENDENTS_EXIST で止まる）
+DELETE FROM app.projects WHERE id = $id;
+```
+
+* **オブジェクトストレージ（S3 など）の外部実体を持つ行には、行の `TTL` を使わない：** 行の `TTL` で行が先に消えると、外部実体のキーを知る記録が失われて孤児ファイルが残るためである。`DELIVER AT` に期限列を指定した [`TASK`](tasks.ja.md#配り方と親の不在確認) で、ワーカーは期限が来た後、[`system.server`](system-views.ja.md#systemserver) の `backup_restorable_from` が期限より後になるまで `DEFER` し、外部実体を削除してから行を `DELETE` する（待ち方は[退会：Global で決め、引き継いでから消す](tasks.ja.md#退会global-で決め引き継いでから消す)の `ops.erase_files` と同じ）。
 
 ### リンクと索引
 

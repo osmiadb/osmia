@@ -820,8 +820,6 @@ type DMLJobSpec struct {
 	//
 	// Skip: new message unread by old binaries.
 	BoundFenceTokenSha256 []byte `protobuf:"bytes,7,opt,name=bound_fence_token_sha256,json=boundFenceTokenSha256,proto3,oneof" json:"bound_fence_token_sha256,omitempty"`
-	// Skip: new message unread by old binaries.
-	FrozenNowUnixMicros int64 `protobuf:"varint,8,opt,name=frozen_now_unix_micros,json=frozenNowUnixMicros,proto3" json:"frozen_now_unix_micros,omitempty"`
 	// Meta table_job_lease epoch for single-partition DML jobs (non-zero); 0 for
 	// cross-tenant DML jobs.
 	//
@@ -848,8 +846,15 @@ type DMLJobSpec struct {
 	//
 	// Skip: new message unread by old binaries.
 	HasConflictUpdate bool `protobuf:"varint,13,opt,name=has_conflict_update,json=hasConflictUpdate,proto3" json:"has_conflict_update,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// Fixed-width registration commit timestamp in microseconds since the Unix
+	// epoch so CommitTime filling never alters DMLJobSpec's submessage byte
+	// length.
+	//
+	// Skip: the State Machine never decodes job records; an older Query
+	// Processor skips field 14 while applying identical KV mutations.
+	FrozenNowMicros *int64 `protobuf:"fixed64,14,opt,name=frozen_now_micros,json=frozenNowMicros,proto3,oneof" json:"frozen_now_micros,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *DMLJobSpec) Reset() {
@@ -931,13 +936,6 @@ func (x *DMLJobSpec) GetBoundFenceTokenSha256() []byte {
 	return nil
 }
 
-func (x *DMLJobSpec) GetFrozenNowUnixMicros() int64 {
-	if x != nil {
-		return x.FrozenNowUnixMicros
-	}
-	return 0
-}
-
 func (x *DMLJobSpec) GetLeaseEpoch() uint64 {
 	if x != nil {
 		return x.LeaseEpoch
@@ -971,6 +969,13 @@ func (x *DMLJobSpec) GetHasConflictUpdate() bool {
 		return x.HasConflictUpdate
 	}
 	return false
+}
+
+func (x *DMLJobSpec) GetFrozenNowMicros() int64 {
+	if x != nil && x.FrozenNowMicros != nil {
+		return *x.FrozenNowMicros
+	}
+	return 0
 }
 
 // NamedParamValue stores one named parameter bound to a DML job.
@@ -1743,7 +1748,7 @@ const file_internal_v1_job_proto_rawDesc = "" +
 	"\x0etenant_type_id\x18\x01 \x01(\x04R\ftenantTypeId\x12\x1b\n" +
 	"\ttenant_id\x18\x02 \x01(\tR\btenantId\x12-\n" +
 	"\x10tenant_type_name\x18\x03 \x01(\tH\x00R\x0etenantTypeName\x88\x01\x01B\x13\n" +
-	"\x11_tenant_type_name\"\xf2\x05\n" +
+	"\x11_tenant_type_name\"\xa2\x06\n" +
 	"\n" +
 	"DMLJobSpec\x12.\n" +
 	"\x05scope\x18\x01 \x01(\x0e2\x18.internal.v1.DMLJobScopeR\x05scope\x12P\n" +
@@ -1752,18 +1757,19 @@ const file_internal_v1_job_proto_rawDesc = "" +
 	"\x0ftarget_table_id\x18\x04 \x01(\x04R\rtargetTableId\x12+\n" +
 	"\x0fsource_table_id\x18\x05 \x01(\x04H\x00R\rsourceTableId\x88\x01\x01\x120\n" +
 	"\x06tenant\x18\x06 \x01(\v2\x18.internal.v1.TenantScopeR\x06tenant\x12<\n" +
-	"\x18bound_fence_token_sha256\x18\a \x01(\fH\x01R\x15boundFenceTokenSha256\x88\x01\x01\x123\n" +
-	"\x16frozen_now_unix_micros\x18\b \x01(\x03R\x13frozenNowUnixMicros\x12\x1f\n" +
+	"\x18bound_fence_token_sha256\x18\a \x01(\fH\x01R\x15boundFenceTokenSha256\x88\x01\x01\x12\x1f\n" +
 	"\vlease_epoch\x18\t \x01(\x04R\n" +
 	"leaseEpoch\x126\n" +
 	"\x17credential_tenant_bound\x18\n" +
 	" \x01(\bR\x15credentialTenantBound\x12.\n" +
 	"\x13target_namespace_id\x18\v \x01(\x04R\x11targetNamespaceId\x123\n" +
 	"\x13source_namespace_id\x18\f \x01(\x04H\x02R\x11sourceNamespaceId\x88\x01\x01\x12.\n" +
-	"\x13has_conflict_update\x18\r \x01(\bR\x11hasConflictUpdateB\x12\n" +
+	"\x13has_conflict_update\x18\r \x01(\bR\x11hasConflictUpdate\x12/\n" +
+	"\x11frozen_now_micros\x18\x0e \x01(\x10H\x03R\x0ffrozenNowMicros\x88\x01\x01B\x12\n" +
 	"\x10_source_table_idB\x1b\n" +
 	"\x19_bound_fence_token_sha256B\x16\n" +
-	"\x14_source_namespace_id\"F\n" +
+	"\x14_source_namespace_idB\x14\n" +
+	"\x12_frozen_now_microsJ\x04\b\b\x10\tR\x16frozen_now_unix_micros\"F\n" +
 	"\x0fNamedParamValue\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1f\n" +
 	"\vvalue_bytes\x18\x02 \x01(\fR\n" +

@@ -675,17 +675,28 @@ func TestDMLChunkTerminalUnknownInternalReturnsErrWithoutFailingJob(t *testing.T
 	if err != nil || len(tasks) != 1 {
 		t.Fatalf("tasks = (%+v, %v), want 1", tasks, err)
 	}
+	termKey := keyspace.JobKey(tasks[0].JobID)
 	cause := errors.New("the entry got the LSN 9, and its commit position holds the LSN 8")
 	origAdj := l.adj
 	tk := logentry.NewTicket(1, 9)
-	sawFinalize := false
+	sawCommitFill := false
+	sawTermPut := false
 	commitCalls := 0
 	stopped := make(chan struct{})
 	l.adj = &interceptCommitAdj{
 		Adjudicator: origAdj,
 		commitFn: func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
 			commitCalls++
-			sawFinalize = sawFinalize || req.Finalize != nil
+			for _, cf := range req.CommitFills {
+				if bytes.Equal(cf.Key, termKey) && !cf.Template.UsesCommitPos() {
+					sawCommitFill = true
+				}
+			}
+			for _, m := range req.Mutations {
+				if put, ok := m.(logentry.TablePut); ok && bytes.Equal(put.Key, termKey) {
+					sawTermPut = true
+				}
+			}
 			if commitCalls > 1 {
 				return origAdj.Commit(ctx, req)
 			}
@@ -701,8 +712,8 @@ func TestDMLChunkTerminalUnknownInternalReturnsErrWithoutFailingJob(t *testing.T
 	logBuf.Reset()
 	out, cerr := coord.ExecuteDMLChunk(t.Context(), shardmap.GlobalID, tasks[0], 10)
 	l.adj = origAdj
-	if !sawFinalize {
-		t.Fatal("terminal DML chunk did not set Finalize")
+	if !sawCommitFill || sawTermPut {
+		t.Fatalf("terminal DML chunk CommitFill=%t TablePut=%t, want true and false", sawCommitFill, sawTermPut)
 	}
 	if commitCalls != 1 {
 		t.Fatalf("ExecuteDMLChunk commitCalls = %d, want 1 (out=%#v err=%v)", commitCalls, out, cerr)

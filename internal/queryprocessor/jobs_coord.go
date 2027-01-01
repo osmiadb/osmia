@@ -682,11 +682,7 @@ func (c *JobCoordinator) finalizeDDLJobOnce(ctx context.Context, jobID ids.JobID
 		return StageTransitionResult{}, dberr.Internal(err)
 	}
 	jobKey := keyspace.JobKey(jobID)
-	placeholder, err := jobfmt.EncodeJobRecord(nextRec)
-	if err != nil {
-		return StageTransitionResult{}, dberr.Internal(err)
-	}
-	if err := tx.Put(jobKey, placeholder); err != nil {
+	if err := putJobRecord(tx, jobKey, nextRec, eff.CommitTimeFill); err != nil {
 		return StageTransitionResult{}, err
 	}
 	evs, err := mapJobEvent(eff.Event)
@@ -694,7 +690,7 @@ func (c *JobCoordinator) finalizeDDLJobOnce(ctx context.Context, jobID ids.JobID
 		return StageTransitionResult{}, err
 	}
 	txOpen = false
-	cr, err := c.meta.commitCatalog(ctx, tx, withJobCommitTime(c.meta.adj.Commit, jobKey, nextRec, eff.CommitTimeFill), commitrequest.DiskFullAllowInternal, nil, commitEffects{events: evs})
+	cr, err := c.meta.commitCatalog(ctx, tx, c.meta.adj.Commit, commitrequest.DiskFullAllowInternal, nil, commitEffects{events: evs})
 	if err != nil {
 		return StageTransitionResult{}, err
 	}
@@ -773,11 +769,7 @@ func (c *JobCoordinator) failDDLJobOnce(ctx context.Context, jobID ids.JobID, ta
 		return StageTransitionResult{}, dberr.Internal(err)
 	}
 	jobKey := keyspace.JobKey(jobID)
-	placeholder, err := jobfmt.EncodeJobRecord(nextRec)
-	if err != nil {
-		return StageTransitionResult{}, dberr.Internal(err)
-	}
-	if err := tx.Put(jobKey, placeholder); err != nil {
+	if err := putJobRecord(tx, jobKey, nextRec, eff.CommitTimeFill); err != nil {
 		return StageTransitionResult{}, err
 	}
 	evs, err := mapJobEvent(eff.Event)
@@ -785,7 +777,7 @@ func (c *JobCoordinator) failDDLJobOnce(ctx context.Context, jobID ids.JobID, ta
 		return StageTransitionResult{}, err
 	}
 	txOpen = false
-	cr, err := c.meta.commitCatalog(ctx, tx, withJobCommitTime(c.meta.adj.Commit, jobKey, nextRec, eff.CommitTimeFill), commitrequest.DiskFullAllowInternal, nil, commitEffects{events: evs})
+	cr, err := c.meta.commitCatalog(ctx, tx, c.meta.adj.Commit, commitrequest.DiskFullAllowInternal, nil, commitEffects{events: evs})
 	if err != nil {
 		return StageTransitionResult{}, err
 	}

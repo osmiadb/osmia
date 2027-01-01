@@ -443,7 +443,8 @@ func TestLegacyDDLCursorAtBucketZero(t *testing.T) {
 }
 
 func TestCrossTenantDMLKillPausesFirstFoldsAndLogsStateChange(t *testing.T) {
-	l := setupCrossR1Tables(t, clock.NewVirtual(clock.Real{}), "a")
+	clk := clock.NewVirtual(clock.Real{})
+	l := setupCrossR1Tables(t, clk, "a")
 	var logBuf bytes.Buffer
 	l.logger = logging.New(&logBuf, slog.LevelInfo)
 	j := startCrossUpdate(t, l, "a")
@@ -465,6 +466,10 @@ func TestCrossTenantDMLKillPausesFirstFoldsAndLogsStateChange(t *testing.T) {
 			break
 		}
 	}
+	if _, err := clk.Advance(2 * time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	wantFinished := ids.EpochMicrosOf(clk.Freeze().Now.Time())
 	recRouter := &recordingBarrierRouter{ShardRouter: l.router}
 	l.router = recRouter
 	if _, err := l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, fmt.Sprintf("KILL JOB '%s'", j), nil, internalcap.MintLoopbackJob()); err != nil {
@@ -482,6 +487,9 @@ func TestCrossTenantDMLKillPausesFirstFoldsAndLogsStateChange(t *testing.T) {
 	rec := readJobRecordTest(t, l, j)
 	if rec.State() != jobfmt.JobStateKilled || rec.ProcessedRows != 2 {
 		t.Fatalf("after KILL: state=%s processed_rows=%d, want KILLED processed_rows=2", rec.State(), rec.ProcessedRows)
+	}
+	if st, ok := rec.Status.(jobfmt.StatusKilled); !ok || st.FinishedAt != wantFinished || st.FinishedAt == jobfmt.PlaceholderCommitTime || st.FinishedAt == rec.StartedAt {
+		t.Fatalf("after KILL: status = %#v (started_at=%d), want StatusKilled with commit time %d", rec.Status, rec.StartedAt, wantFinished)
 	}
 	logs := logBuf.String()
 	if !strings.Contains(logs, `"event":"job_state_changed"`) || !strings.Contains(logs, `"state":"PAUSED"`) {

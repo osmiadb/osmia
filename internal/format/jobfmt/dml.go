@@ -315,7 +315,7 @@ func dmlSpecToProto(sp DMLJobSpec) (*internalv1.DMLJobSpec, error) {
 		SourceTableId:         pbSource,
 		Tenant:                pbTenant,
 		BoundFenceTokenSha256: pbDigest,
-		FrozenNowUnixMicros:   int64(sp.FrozenNow),
+		FrozenNowMicros:       new(int64(sp.FrozenNow)),
 		LeaseEpoch:            leaseEpoch,
 		CredentialTenantBound: credTenantBound,
 		TargetNamespaceId:     targetNS,
@@ -464,6 +464,9 @@ func dmlSpecFromProto(msg *internalv1.DMLJobSpec) (DMLJobSpec, error) {
 		return DMLJobSpec{}, fmt.Errorf("invalid DML job scope %d", msg.GetScope())
 	}
 
+	if msg.FrozenNowMicros == nil {
+		return DMLJobSpec{}, errors.New("DML spec is missing frozen_now_micros")
+	}
 	targetNS := opt.None[ids.ObjectID]()
 	if v := msg.GetTargetNamespaceId(); v != 0 {
 		targetNS = opt.Some(ids.ObjectID(v))
@@ -473,7 +476,7 @@ func dmlSpecFromProto(msg *internalv1.DMLJobSpec) (DMLJobSpec, error) {
 		Statement:         stmt,
 		TargetNamespaceID: targetNS,
 		TargetTableID:     targetID,
-		FrozenNow:         ids.EpochMicros(msg.GetFrozenNowUnixMicros()),
+		FrozenNow:         ids.EpochMicros(msg.GetFrozenNowMicros()),
 	}, nil
 }
 

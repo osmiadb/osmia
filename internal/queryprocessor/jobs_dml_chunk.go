@@ -25,6 +25,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/joblease"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -458,7 +459,6 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 	var (
 		termKey   []byte
 		finished  = chunkRes.ReachedEnd
-		finishRec jobfmt.JobRecord
 		finishEff jobfmt.Effects
 		finishEvs []jobEvent
 	)
@@ -482,6 +482,7 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 		if err != nil {
 			return nil, err
 		}
+		var finishRec jobfmt.JobRecord
 		var nerr error
 		finishRec, finishEff, nerr = jobfmt.Next(rec, jobfmt.Succeed{
 			FinishedAt:    jobfmt.PlaceholderCommitTime,
@@ -495,11 +496,11 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 		if evErr != nil {
 			return nil, evErr
 		}
-		placeholder, eerr := jobfmt.EncodeJobRecord(finishRec)
+		rawFinish, finishTmpl, eerr := joblease.EncodeJobRecordCommitFill(finishRec, finishEff.CommitTimeFill)
 		if eerr != nil {
-			return nil, eerr
+			return nil, dberr.Internal(eerr)
 		}
-		if err := tx.Put(termKey, placeholder); err != nil {
+		if err := putEncodedJobRecord(tx, termKey, rawFinish, finishTmpl); err != nil {
 			return failErr(err)
 		}
 	} else {
@@ -543,11 +544,7 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 		return nil, err
 	}
 
-	sendFn := p.adj.Commit
-	if finished {
-		sendFn = withJobCommitTime(sendFn, termKey, finishRec, finishEff.CommitTimeFill)
-	}
-	ans, err := sendFn(ctx, req)
+	ans, err := p.adj.Commit(ctx, req)
 	if err != nil {
 		if _, isFence := errors.AsType[*commitrequest.FenceRejected](err); isFence {
 			fe := p.fenceError(tn, err)

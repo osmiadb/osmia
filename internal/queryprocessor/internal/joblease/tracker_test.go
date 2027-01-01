@@ -507,7 +507,7 @@ func TestPlanDropTableKillsReadsRangeCursorAndPreservesSubkey03(t *testing.T) {
 		if len(plan.Reads) != 1 || !bytes.Equal(plan.Reads[0].Lower, keys.ActiveDmlJob.Tag()) || !bytes.Equal(plan.Reads[0].Upper, keys.ActiveDmlJob.End()) {
 			t.Fatalf("Reads = %+v, want [[0x2a, 0x2b)]", plan.Reads)
 		}
-		if len(plan.Mutations) != 0 || plan.Finalize != nil || len(plan.Killed) != 0 {
+		if len(plan.Mutations) != 0 || len(plan.CommitFills) != 0 || len(plan.Killed) != 0 {
 			t.Fatalf("empty plan unexpected fields: %+v", plan)
 		}
 	})
@@ -554,18 +554,17 @@ func TestPlanDropTableKillsReadsRangeCursorAndPreservesSubkey03(t *testing.T) {
 			}
 		}
 		commitAt := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
-		finMuts, err := plan.Finalize(commitrequest.Finalized{CommitTime: commitAt})
+		if len(plan.CommitFills) != 1 || !bytes.Equal(plan.CommitFills[0].Key, termHit) {
+			t.Fatalf("CommitFills = %+v, want single fill for 0x28", plan.CommitFills)
+		}
+		if plan.CommitFills[0].Template.UsesCommitPos() {
+			t.Fatal("drop-kill job record template unexpectedly set UsesCommitPos")
+		}
+		val, err := plan.CommitFills[0].Template.Materialize(ids.EpochMicrosOf(commitAt), commitrequest.CommitPos{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(finMuts) != 1 {
-			t.Fatalf("len(finMuts) = %d, want 1", len(finMuts))
-		}
-		put, ok := finMuts[0].(logentry.TablePut)
-		if !ok || !bytes.Equal(put.Key, termHit) {
-			t.Fatalf("finMuts[0] = %+v, want TablePut of 0x28", finMuts[0])
-		}
-		rec, err := jobfmt.DecodeJobRecord(put.Value)
+		rec, err := jobfmt.DecodeJobRecord(val)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -593,13 +592,19 @@ func TestPlanDropTableKillsReadsRangeCursorAndPreservesSubkey03(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		finMuts, err := plan.Finalize(commitrequest.Finalized{CommitTime: time.Unix(55, 0).UTC()})
+		if len(plan.CommitFills) != 1 || !bytes.Equal(plan.CommitFills[0].Key, termHit) {
+			t.Fatalf("global CommitFills = %+v, want single fill for 0x06", plan.CommitFills)
+		}
+		val, err := plan.CommitFills[0].Template.Materialize(ids.EpochMicrosOf(time.Unix(55, 0).UTC()), commitrequest.CommitPos{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		put, ok := finMuts[0].(logentry.TablePut)
-		if !ok || !bytes.Equal(put.Key, termHit) {
-			t.Fatalf("global finMuts[0] = %+v, want TablePut of 0x06", finMuts[0])
+		rec, err := jobfmt.DecodeJobRecord(val)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := rec.Status.(jobfmt.StatusKilled); !ok {
+			t.Fatalf("global terminal status = %T, want StatusKilled", rec.Status)
 		}
 	})
 }

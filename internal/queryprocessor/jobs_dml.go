@@ -444,11 +444,11 @@ func startDMLJobOnce(
 	if err != nil {
 		return StartJobResult{}, TxMeta{}, dberr.Internal(err)
 	}
-	placeholder, err := jobfmt.EncodeJobRecord(rec)
+	rawRec, tmplOpt, err := joblease.EncodeJobRecordCommitFill(rec, eff.CommitTimeFill)
 	if err != nil {
 		return StartJobResult{}, TxMeta{}, dberr.Internal(err)
 	}
-	if err := tx.Put(activeKey, placeholder); err != nil {
+	if err := putEncodedJobRecord(tx, activeKey, rawRec, tmplOpt); err != nil {
 		recordOutcome(err, tx.Account())
 		return StartJobResult{}, TxMeta{}, err
 	}
@@ -504,7 +504,7 @@ func startDMLJobOnce(
 	}
 	txAcct := tx.Account()
 	txOpen = false
-	sendFn := withJobCommitTime(p.adj.Commit, activeKey, rec, eff.CommitTimeFill)
+	sendFn := p.adj.Commit
 	if _, hasTenant := req.Tenant.Get(); hasTenant {
 		fence := req.Fence
 		base := sendFn

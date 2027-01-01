@@ -432,12 +432,12 @@ func startNode(cl clusterLog, walGate *gate.Gate, pool *kv.Pool, memory *memlimi
 				}
 			}
 			return catsync.DropJobKillPlan{
-				Reads:     plan.Reads,
-				Writes:    plan.Writes,
-				Mutations: plan.Mutations,
-				Finalize:  plan.Finalize,
-				Killed:    plan.Killed,
-				Committed: committed,
+				Reads:       plan.Reads,
+				Writes:      plan.Writes,
+				Mutations:   plan.Mutations,
+				CommitFills: plan.CommitFills,
+				Killed:      plan.Killed,
+				Committed:   committed,
 			}, nil
 		},
 	})

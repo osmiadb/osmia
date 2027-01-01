@@ -58,19 +58,19 @@ type catalogDelta struct {
 }
 
 // DropJobKillPlan carries the conflict reads, write ranges, staged mutations,
-// CommitTime finalizer, killed-job metadata, and post-commit hook returned by
-// Config.OnDroppedTables. Committed runs after both the Adjudicator entry
-// Ticket and the per-shard sync gate are released and cannot fail the
-// committed catalog sync.
+// CommitTime fill templates, killed-job metadata, and post-commit hook
+// returned by Config.OnDroppedTables. Committed runs after both the
+// Adjudicator entry Ticket and the per-shard sync gate are released and cannot
+// fail the committed catalog sync.
 //
 //exhaustruct:enforce
 type DropJobKillPlan struct {
-	Reads     []commitrequest.Range
-	Writes    []commitrequest.Range
-	Mutations []logentry.Mutation
-	Finalize  func(fin commitrequest.Finalized) ([]logentry.Mutation, error)
-	Killed    []queryprocessor.KilledJob
-	Committed func(ctx context.Context)
+	Reads       []commitrequest.Range
+	Writes      []commitrequest.Range
+	Mutations   []logentry.Mutation
+	CommitFills []commitrequest.CommitFill
+	Killed      []queryprocessor.KilledJob
+	Committed   func(ctx context.Context)
 }
 
 // Shard exposes the Data Shard operations that Syncer needs without importing
@@ -719,14 +719,14 @@ func (s *Syncer) commitCatalog(ctx context.Context, sh Shard, snapshot, version 
 			req.Reads = slices.Concat(baseReads, plan.Reads)
 			req.Writes = slices.Concat(baseWrites, plan.Writes)
 			req.Mutations = slices.Concat(baseMutations, plan.Mutations)
-			req.Finalize = plan.Finalize
+			req.CommitFills = plan.CommitFills
 			lastKilled = slices.Clone(plan.Killed)
 			dropCommitted = plan.Committed
 		} else {
 			req.Reads = baseReads
 			req.Writes = baseWrites
 			req.Mutations = baseMutations
-			req.Finalize = nil
+			req.CommitFills = nil
 			lastKilled = nil
 			dropCommitted = nil
 		}

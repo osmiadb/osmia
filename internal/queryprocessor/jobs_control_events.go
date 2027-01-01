@@ -24,9 +24,8 @@ import (
 )
 
 type killedJobEntry struct {
-	id  ids.JobID
-	rec jobfmt.JobRecord
-	eff jobfmt.Effects
+	id    ids.JobID
+	event jobfmt.JobEvent
 }
 
 func killJobsOnDrop(
@@ -115,23 +114,12 @@ func killJobsOnDrop(
 		if !eff.WriteRecord {
 			continue
 		}
-		encoded, err := jobfmt.EncodeJobRecord(nextRec)
-		if err != nil {
-			return dberr.Internal(err)
-		}
-		if err := tx.Put(keyspace.JobKey(jid), encoded); err != nil {
+		if err := putJobRecord(tx, keyspace.JobKey(jid), nextRec, eff.CommitTimeFill); err != nil {
 			return err
 		}
-		b.killedJobs = append(b.killedJobs, killedJobEntry{id: jid, rec: nextRec, eff: eff})
+		b.killedJobs = append(b.killedJobs, killedJobEntry{id: jid, event: eff.Event})
 	}
 	return nil
-}
-
-func stampKilledJobs(next send, killed []killedJobEntry) send {
-	for _, k := range killed {
-		next = withJobCommitTime(next, keyspace.JobKey(k.id), k.rec, k.eff.CommitTimeFill)
-	}
-	return next
 }
 
 type jobEvent interface {
@@ -187,7 +175,7 @@ func killedJobEvents(killed []killedJobEntry) ([]jobEvent, error) {
 	}
 	evs := make([]jobEvent, 0, len(killed))
 	for _, k := range killed {
-		ev, err := mapJobEvent(k.eff.Event)
+		ev, err := mapJobEvent(k.event)
 		if err != nil {
 			return nil, err
 		}

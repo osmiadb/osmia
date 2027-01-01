@@ -168,11 +168,11 @@ func TestDropSyncInvokesOnDroppedTablesOnBuildAbortedAndBuildAgain(t *testing.T)
 				callbackCalls++
 				callbackLSNs = append(callbackLSNs, v.LSN())
 				return DropJobKillPlan{
-					Reads:     []commitrequest.Range{activeRange},
-					Writes:    nil,
-					Mutations: []logentry.Mutation{logentry.TableDelete{Key: append(keys.ActiveDmlJob.Tag(), byte(callbackCalls))}},
-					Finalize:  nil,
-					Killed:    nil,
+					Reads:       []commitrequest.Range{activeRange},
+					Writes:      nil,
+					Mutations:   []logentry.Mutation{logentry.TableDelete{Key: append(keys.ActiveDmlJob.Tag(), byte(callbackCalls))}},
+					CommitFills: nil,
+					Killed:      nil,
 					Committed: func(context.Context) {
 						committedCalls++
 					},
@@ -292,12 +292,12 @@ func TestDropSyncAntiStarvationEscalatesToAlone(t *testing.T) {
 			OnDroppedTables: func(v *statemachine.View, _ ids.ShardID, _ []ids.ObjectID) (DropJobKillPlan, error) {
 				killedLSNs = append(killedLSNs, v.LSN())
 				return DropJobKillPlan{
-					Reads:     []commitrequest.Range{activeRange},
-					Writes:    nil,
-					Mutations: nil,
-					Finalize:  nil,
-					Killed:    nil,
-					Committed: nil,
+					Reads:       []commitrequest.Range{activeRange},
+					Writes:      nil,
+					Mutations:   nil,
+					CommitFills: nil,
+					Killed:      nil,
+					Committed:   nil,
 				}, nil
 			},
 		})
@@ -362,7 +362,7 @@ func TestDropPlanRebuildsDiffPendingFromSameView(t *testing.T) {
 		WakeOutboxRetry: func() {},
 		ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
 		OnDroppedTables: func(*statemachine.View, ids.ShardID, []ids.ObjectID) (DropJobKillPlan, error) {
-			return DropJobKillPlan{Reads: nil, Writes: nil, Mutations: nil, Finalize: nil, Killed: nil, Committed: nil}, nil
+			return DropJobKillPlan{Reads: nil, Writes: nil, Mutations: nil, CommitFills: nil, Killed: nil, Committed: nil}, nil
 		},
 	})
 	post, err := s.applyDiff(t.Context(), s.byID["shard_1"], 1, 5, opt.None[ids.Stamp](), []logentry.Mutation{
@@ -433,11 +433,11 @@ func TestDropSyncReleasesTicketAndGateBeforePartnerRelease(t *testing.T) {
 			ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
 			OnDroppedTables: func(*statemachine.View, ids.ShardID, []ids.ObjectID) (DropJobKillPlan, error) {
 				return DropJobKillPlan{
-					Reads:     nil,
-					Writes:    nil,
-					Mutations: nil,
-					Finalize:  nil,
-					Killed:    nil,
+					Reads:       nil,
+					Writes:      nil,
+					Mutations:   nil,
+					CommitFills: nil,
+					Killed:      nil,
 					Committed: func(context.Context) {
 						close(entered)
 						<-proceed
@@ -541,9 +541,9 @@ func TestDropSyncEndsAloneOnEveryExitPath(t *testing.T) {
 					OnDroppedTables: func(*statemachine.View, ids.ShardID, []ids.ObjectID) (DropJobKillPlan, error) {
 						attempts++
 						if mode == "dropped" && aloneObj != nil {
-							return DropJobKillPlan{Reads: nil, Writes: nil, Mutations: nil, Finalize: nil, Killed: nil, Committed: nil}, dropErr
+							return DropJobKillPlan{Reads: nil, Writes: nil, Mutations: nil, CommitFills: nil, Killed: nil, Committed: nil}, dropErr
 						}
-						return DropJobKillPlan{Reads: nil, Writes: nil, Mutations: nil, Finalize: nil, Killed: nil, Committed: nil}, nil
+						return DropJobKillPlan{Reads: nil, Writes: nil, Mutations: nil, CommitFills: nil, Killed: nil, Committed: nil}, nil
 					},
 				})
 				err := s.ApplyDelta(ctx, "shard_1", 5, []logentry.Mutation{
@@ -728,12 +728,12 @@ func TestDropSyncReplacesKilledSliceHandlesWaitFailureAndUnknownTicket(t *testin
 						jid = j2
 					}
 					return DropJobKillPlan{
-						Reads:     nil,
-						Writes:    nil,
-						Mutations: nil,
-						Finalize:  nil,
-						Killed:    []queryprocessor.KilledJob{{JobID: jid, TableIDs: []ids.ObjectID{10, 20}}},
-						Committed: func(context.Context) { committed++ },
+						Reads:       nil,
+						Writes:      nil,
+						Mutations:   nil,
+						CommitFills: nil,
+						Killed:      []queryprocessor.KilledJob{{JobID: jid, TableIDs: []ids.ObjectID{10, 20}}},
+						Committed:   func(context.Context) { committed++ },
 					}, nil
 				},
 			})
@@ -816,12 +816,12 @@ func TestDropSyncReplacesKilledSliceHandlesWaitFailureAndUnknownTicket(t *testin
 						ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
 						OnDroppedTables: func(*statemachine.View, ids.ShardID, []ids.ObjectID) (DropJobKillPlan, error) {
 							return DropJobKillPlan{
-								Reads:     nil,
-								Writes:    nil,
-								Mutations: nil,
-								Finalize:  nil,
-								Killed:    []queryprocessor.KilledJob{{JobID: j1, TableIDs: []ids.ObjectID{10, 20}}},
-								Committed: nil,
+								Reads:       nil,
+								Writes:      nil,
+								Mutations:   nil,
+								CommitFills: nil,
+								Killed:      []queryprocessor.KilledJob{{JobID: j1, TableIDs: []ids.ObjectID{10, 20}}},
+								Committed:   nil,
 							}, nil
 						},
 					})

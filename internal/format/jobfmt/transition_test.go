@@ -3,6 +3,7 @@ package jobfmt_test
 import (
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"math"
 	"reflect"
 	"strings"
@@ -701,7 +702,7 @@ func TestTransitionMatrix(t *testing.T) {
 						}
 						assertRecordRoundTrips(t, got)
 						if fx.CommitTimeFill != (jobfmt.NoCommitTimeFill{}) {
-							filled, ferr := jobfmt.FillCommitTime(got, fx.CommitTimeFill, testCommitTime)
+							filled, ferr := fillCommitTime(got, fx.CommitTimeFill, testCommitTime)
 							if ferr != nil {
 								t.Fatalf("%s/%s/seq=%d/%s FillCommitTime failed: %v", shape, state, stopSeq, mc.name, ferr)
 							}
@@ -735,6 +736,56 @@ func TestTransitionMatrix(t *testing.T) {
 	}
 }
 
+func fillCommitTime(rec jobfmt.JobRecord, fill jobfmt.CommitTimeFill, commitTime ids.EpochMicros) (jobfmt.JobRecord, error) {
+	if _, err := jobfmt.EncodeJobRecord(rec); err != nil {
+		return jobfmt.JobRecord{}, fmt.Errorf("fill commit time: %w", err)
+	}
+	out := rec
+	switch f := fill.(type) {
+	case jobfmt.NoCommitTimeFill:
+		return out, nil
+	case jobfmt.FillStartedAt:
+		out.StartedAt = commitTime
+		if f.AlsoFrozenNow {
+			dml, ok := out.Spec.(jobfmt.DMLJobSpec)
+			if !ok {
+				return jobfmt.JobRecord{}, errors.New("fill commit time: AlsoFrozenNow requires DML job spec")
+			}
+			dml.FrozenNow = commitTime
+			out.Spec = dml
+		}
+	case jobfmt.FillFinishedAt:
+		switch st := out.Status.(type) {
+		case jobfmt.StatusSucceeded:
+			st.FinishedAt = commitTime
+			out.Status = st
+		case jobfmt.StatusFailed:
+			if out.Spec.Kind() != jobfmt.JobKindDDL {
+				return jobfmt.JobRecord{}, errors.New("fill commit time: DML FAILED status has no finished_at")
+			}
+			st.FinishedAt = opt.Some(commitTime)
+			out.Status = st
+		case jobfmt.StatusKilled:
+			st.FinishedAt = commitTime
+			out.Status = st
+		case jobfmt.StatusRunning, jobfmt.StatusPaused:
+			return jobfmt.JobRecord{}, fmt.Errorf("fill commit time: state %s has no finished_at", out.State())
+		case nil:
+			return jobfmt.JobRecord{}, errors.New("fill commit time: status is nil")
+		default:
+			return jobfmt.JobRecord{}, fmt.Errorf("fill commit time: unsupported status %T", out.Status)
+		}
+	case nil:
+		return jobfmt.JobRecord{}, errors.New("fill commit time: fill descriptor is nil")
+	default:
+		return jobfmt.JobRecord{}, fmt.Errorf("fill commit time: unsupported fill descriptor %T", fill)
+	}
+	if _, err := jobfmt.EncodeJobRecord(out); err != nil {
+		return jobfmt.JobRecord{}, fmt.Errorf("fill commit time: %w", err)
+	}
+	return out, nil
+}
+
 func TestStartConstructorsAndFillCommitTime(t *testing.T) {
 	id := mustJobID(t, "019512ef-0000-7000-8000-000000000101")
 	t.Run("StartDDL", func(t *testing.T) {
@@ -762,7 +813,7 @@ func TestStartConstructorsAndFillCommitTime(t *testing.T) {
 			t.Fatalf("StartDDL fx = %#v, want %#v", fx, wantFx)
 		}
 		assertRecordRoundTrips(t, rec)
-		filled, err := jobfmt.FillCommitTime(rec, fx.CommitTimeFill, testCommitTime)
+		filled, err := fillCommitTime(rec, fx.CommitTimeFill, testCommitTime)
 		if err != nil {
 			t.Fatalf("FillCommitTime failed: %v", err)
 		}
@@ -835,7 +886,7 @@ func TestStartConstructorsAndFillCommitTime(t *testing.T) {
 				t.Fatalf("StartDML fx = %#v, want %#v", fx, wantFx)
 			}
 			assertRecordRoundTrips(t, rec)
-			filled, err := jobfmt.FillCommitTime(rec, fx.CommitTimeFill, testCommitTime)
+			filled, err := fillCommitTime(rec, fx.CommitTimeFill, testCommitTime)
 			if err != nil {
 				t.Fatalf("FillCommitTime failed: %v", err)
 			}
@@ -856,12 +907,12 @@ func TestStartConstructorsAndFillCommitTime(t *testing.T) {
 		dmlFailed := makeMatrixRecord(t, shapeGlobal, jobfmt.JobStateFailed, 1)
 		dmlPaused := makeMatrixRecord(t, shapeGlobal, jobfmt.JobStatePaused, 1)
 
-		copied, err := jobfmt.FillCommitTime(ddl, jobfmt.NoCommitTimeFill{}, testCommitTime)
+		copied, err := fillCommitTime(ddl, jobfmt.NoCommitTimeFill{}, testCommitTime)
 		if err != nil || !reflect.DeepEqual(copied, ddl) {
 			t.Fatalf("NoCommitTimeFill = (%#v, %v), want copy unchanged", copied, err)
 		}
 		origFrozen := dml.Spec.(jobfmt.DMLJobSpec).FrozenNow
-		startedOnly, err := jobfmt.FillCommitTime(dml, jobfmt.FillStartedAt{AlsoFrozenNow: false}, testCommitTime)
+		startedOnly, err := fillCommitTime(dml, jobfmt.FillStartedAt{AlsoFrozenNow: false}, testCommitTime)
 		if err != nil {
 			t.Fatalf("FillStartedAt{false} on DML failed: %v", err)
 		}
@@ -881,7 +932,7 @@ func TestStartConstructorsAndFillCommitTime(t *testing.T) {
 			{name: "nil fill", rec: ddl, fill: nil},
 			{name: "zero record with NoCommitTimeFill", rec: zeroRec, fill: jobfmt.NoCommitTimeFill{}},
 		} {
-			if _, err := jobfmt.FillCommitTime(tc.rec, tc.fill, testCommitTime); err == nil {
+			if _, err := fillCommitTime(tc.rec, tc.fill, testCommitTime); err == nil {
 				t.Fatalf("%s succeeded, want structural error", tc.name)
 			}
 		}

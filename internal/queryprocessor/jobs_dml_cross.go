@@ -22,6 +22,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/joblease"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -390,11 +391,11 @@ func startCrossTenantDMLJobOnce(
 	if err != nil {
 		return StartJobResult{}, TxMeta{}, dberr.Internal(err)
 	}
-	placeholder, err := jobfmt.EncodeJobRecord(rec)
+	rawRec, tmplOpt, err := joblease.EncodeJobRecordCommitFill(rec, eff.CommitTimeFill)
 	if err != nil {
 		return StartJobResult{}, TxMeta{}, dberr.Internal(err)
 	}
-	if err := tx.Put(jobKey, placeholder); err != nil {
+	if err := putEncodedJobRecord(tx, jobKey, rawRec, tmplOpt); err != nil {
 		recordOutcome(err, tx.Account())
 		return StartJobResult{}, TxMeta{}, err
 	}
@@ -474,7 +475,7 @@ func startCrossTenantDMLJobOnce(
 	}
 	txAcct := tx.Account()
 	txOpen = false
-	cr, err := p.commitCatalog(ctx, tx, withJobCommitTime(p.adj.Commit, jobKey, rec, eff.CommitTimeFill), commitrequest.DiskFullRejectClient, ca, commitEffects{events: evs})
+	cr, err := p.commitCatalog(ctx, tx, p.adj.Commit, commitrequest.DiskFullRejectClient, ca, commitEffects{events: evs})
 	if err != nil {
 		if _, isConflict := errors.AsType[conflictError](err); !isConflict {
 			recordOutcome(err, txAcct)

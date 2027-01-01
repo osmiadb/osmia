@@ -262,7 +262,7 @@
 // cursor, resets it. On an ordering-key lock miss, the scan only adds wants
 // for the ordering-key locks of at most
 // min(lockLookahead*max(1, lockReads), walkWindow) already-loaded pending
-// entries per band, stopping at the SEEK gate and the place bound, and faults
+// entries per band, stopping at the place bound, and faults
 // if an entry in that range is corrupt. A ConsumerDeliver for one tenant
 // visits that tenant alone, and leaves the cursor of the other tenants.
 // While the active tenants of the schedulers of the shard fit within their
@@ -290,7 +290,7 @@
 //     within the bound.
 //
 // A ConsumerSettle takes a delivery that is still in process at the leader
-// time of the entry: its receipt has the token and the seek epoch of the
+// time of the entry: its receipt has the token of the
 // record of the event, and its deadline has not passed. An ACK completes the
 // event, a NAK and the end of an ack_wait make it wait for a redelivery,
 // after the delay of the NAK or after a backoff that doubles from
@@ -308,7 +308,7 @@
 // dead_letter_max_bytes, in bounded entries. A
 // ConsumerInsertDLQ puts an event in the DLQ of one Consumer with a new
 // sequence number and position, which no index of the Stream has: the DLQ
-// alone holds it, so no other Consumer and no SEEK gives it.
+// alone holds it, so no other Consumer gives it.
 // A delivery records its leader time, which the views of the events in
 // process show. The decision of an entry counts its deliveries, its
 // settlements, its expiries, and its moves to the DLQ for each Consumer, and
@@ -332,35 +332,6 @@
 // tenant count the events that hold positions (HeldCount): the events in the
 // DLQ and in the band out of the Stream. A ConsumerDeleteDLQ deletes events
 // from the DLQ, and their positions when nothing else holds them.
-//
-// A ConsumerSeek moves a Consumer for one tenant. It deletes with one range
-// the band in the Stream of the tenant (keyspace.ConsumerTransientSpan): the
-// events that wait for a delivery, the events in process with their
-// deadlines and ordering keys, and the keys of the events that came back
-// from the DLQ while the Stream has them. It counts one more SEEK of the
-// tenant (SeekEpoch), which each delivery in the band in the Stream names,
-// so a settlement of a receipt from before it fails. The DLQ and the band
-// out of the Stream stay, with their positions, their states, and the
-// receipts of their deliveries, which name the epoch of their delivery. So
-// the entry of a SEEK writes a bounded number of keys, whatever the state
-// of the tenant. Then the visible events of
-// the tenant from the place of the SEEK, and not in its DLQ, wait for a delivery: at most commitrequest.MaxSeekEvents
-// in the entry of the SEEK, and the rest in the entries of the
-// ConsumerBackfills of the Consumer, from a cursor in the counts of the
-// tenant up to the events that were visible at the commit of the SEEK. An
-// event that becomes visible ahead of the cursor waits for the backfill, so
-// no event waits twice. While the backfill goes on, the tenant delivers only
-// the events in the Stream that wait at the place of the cursor or before
-// it: an event that became visible later, or that a REDRIVE moved back after
-// the SEEK, has a later place and waits until the backfill ends, so the
-// tenant and each ordering key deliver in the order of the places. A
-// redelivery does not wait. Each step of the backfill says that the
-// Consumer can deliver more. An event that leaves the DLQ ahead of the
-// cursor (REDRIVE, deletion, or a limit of the DLQ) leaves a key that the
-// backfill skips, so that the backfill does not give an event that was in
-// the DLQ at the SEEK. The counts of the tenant keep the place of the SEEK:
-// the events that become visible later wait only from it, and the backfill
-// of the start_at of the Consumer skips a tenant that had a SEEK.
 //
 // The queue of the events of a tenant that wait for a delivery is in the
 // order of their places (keyspace.ConsumerQueuePos): their effective visible

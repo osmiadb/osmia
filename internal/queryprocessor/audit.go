@@ -51,7 +51,6 @@ var statementAuditModes = statements.NewTable(statements.Cases[auditMode]{
 	InsertIntoDeadLetters:  auditNone,
 	RedriveFromDeadLetters: auditNone,
 	DeleteFromDeadLetters:  auditNone,
-	SeekConsumer:           auditNone,
 	TruncateStream:         auditNone,
 	TruncateQueue:          auditNone,
 	TriggerSchedule:        auditNone,

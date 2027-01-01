@@ -41,7 +41,7 @@ import (
 // The defects of the Consumers run on a server whose life with the load
 // runs the setup of the load, and then one worker of c_fan that a test
 // drives one step at a time (consumerRun): it emits events after the setup,
-// takes their deliveries, settles them, SEEKs, REDRIVEs, and purges, and
+// takes their deliveries, settles them, REDRIVEs, and purges, and
 // moves the clock of the server. The wall clock of the operating system, as
 // the server reads it, stands still from the start of that life while the
 // monotonic clock keeps running in real time, so an ack_wait passes either in
@@ -470,61 +470,6 @@ func TestRunFaultsReportsAPurgeThatKeepsTheStateOfTheConsumers(t *testing.T) {
 			return err
 		}
 		return d.send(ctx, purgeFirstTenant(d.l, d.p)...)
-	}))
-}
-
-// TestRunFaultsReportsASettlementOfAReceiptFromBeforeASeek runs a SEEK of
-// c_fan TO EARLIEST for a tenant while a delivery of the tenant is in
-// process, with a defect of the Adjudicator: a SEEK keeps the events in
-// process of its tenant, and the epoch of the SEEKs that their receipts
-// name. The worker ACKs the delivery after the SEEK, and the check of the
-// Consumers reports EV-4 for the settlement of a delivery that started
-// before the SEEK. The tenant has two more events, so that the ACK leaves
-// the counts of the tenant, with which the check keeps the SEEKs of the
-// tenant. The defect is not ack_after_expiry: that settlement is before the
-// deadline of its delivery.
-func TestRunFaultsReportsASettlementOfAReceiptFromBeforeASeek(t *testing.T) {
-	checkDefect(t, "seek_accepts_stale_receipt", ofViolation("EV-4", "before the SEEK of its tenant at LSN"), consumerRun(func(ctx context.Context, d *consumerDrive) error {
-		tn := d.l.Tenants[0]
-		if err := d.send(ctx, d.events(tn, workload.CwJobType, 3, 8, "")); err != nil {
-			return err
-		}
-		if err := d.open(ctx); err != nil {
-			return err
-		}
-		got, err := d.take(1)
-		if err != nil {
-			return err
-		}
-		if err := d.send(ctx, d.p.SeekOpTo(tn, "EARLIEST")); err != nil {
-			return err
-		}
-		return d.settle(ctx, history.SettleAck, got...)
-	}))
-}
-
-// TestRunFaultsReportsASeekThatGivesTheEventsOfTheDLQ runs a SEEK of c_fan
-// TO EARLIEST for a tenant with an event in the DLQ, with a defect of the
-// Adjudicator: a SEEK gives the events in the DLQ again. The worker TERMs
-// the delivery of the event before the SEEK, and the check of the Consumers
-// reports EV-3 for an event in the DLQ that waits for a delivery too.
-func TestRunFaultsReportsASeekThatGivesTheEventsOfTheDLQ(t *testing.T) {
-	checkDefect(t, "seek_requeues_dlq_events", ofViolation("EV-3", "too, with no REDRIVE"), consumerRun(func(ctx context.Context, d *consumerDrive) error {
-		tn := d.l.Tenants[0]
-		if err := d.send(ctx, d.events(tn, workload.CwTermType, 1, 8, "")); err != nil {
-			return err
-		}
-		if err := d.open(ctx); err != nil {
-			return err
-		}
-		got, err := d.take(1)
-		if err != nil {
-			return err
-		}
-		if err := d.settle(ctx, history.SettleTerm, got...); err != nil {
-			return err
-		}
-		return d.send(ctx, d.p.SeekOpTo(tn, "EARLIEST"))
 	}))
 }
 

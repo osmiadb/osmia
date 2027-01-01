@@ -411,8 +411,6 @@ func (r *Runner) WakeForCommit(shardID ids.ShardID, req commitrequest.Request, a
 			r.wakeRoom(room)
 		}
 		switch op.(type) {
-		case commitrequest.ConsumerSeek:
-			r.transitions.wake()
 		case commitrequest.StreamTruncate, commitrequest.StreamPurgeTenant, commitrequest.TenantPurge:
 			r.retirement.wake()
 			r.wakeUpkeep()

@@ -539,21 +539,21 @@ func TestARedriveOfAQueueChecksItsLimits(t *testing.T) {
 
 // An event that a REDRIVE moved back from the DLQ of a Consumer and that
 // the Stream does not hold, such as an event that INSERT INTO dead_letters()
-// put in the DLQ, stays after a SEEK CONSUMER, and is delivered.
-func TestARedrivenEventOutOfTheStreamStaysAfterASeek(t *testing.T) {
+// put in the DLQ, is delivered with later Stream events.
+func TestARedrivenEventOutOfTheStreamIsDelivered(t *testing.T) {
 	parallel(t)
 	runScenario(t, dlqScenario(EachSendMode(), func(t *testing.T, c combination) {
 		_, cl, g, _ := dlqOpsServer(t, c)
 		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs"))
 		cl.emitIn(t, "", sqlStep("INSERT INTO dead_letters(w) (type) VALUES ('out')"))
-		counted(t, "the REDRIVE and the SEEK", cl.emitIn(t, "", sqlStep("REDRIVE FROM dead_letters(w)"), sqlStep("SEEK CONSUMER w TO LATEST")), 1, 0)
+		counted(t, "the REDRIVE", cl.emitIn(t, "", sqlStep("REDRIVE FROM dead_letters(w)")), 1)
 		cl.emitIn(t, "", sqlStep("EMIT INTO jobs (type) VALUES ('after')"))
 		cs := g.consume(t, "w")
 		cs.credit(t, 2)
 		types := eventTypes(cs.take(t, 2))
 		slices.Sort(types)
 		if !slices.Equal(types, []string{"after", "out"}) {
-			t.Errorf("the deliveries after the SEEK are %v, want the redriven event out and the event after", types)
+			t.Errorf("the deliveries are %v, want the redriven event out and the event after", types)
 		}
 	}))
 }

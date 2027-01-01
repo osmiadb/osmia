@@ -87,8 +87,6 @@ func FuzzParse(f *testing.F) {
 		"START JOB UPDATE t SET a = a + 1 WHERE b IS NULL",
 		"DELETE FROM dead_letters(w) WHERE t < NOW() - 1d RETURNING id;",
 		"REDRIVE FROM dead_letters(s.w) WHERE _ordering_key = $p1 AND _dead_lettered_at > $p2 LIMIT 10;",
-		"SEEK CONSUMER s.w TO TIMESTAMP NOW() - 2h;",
-		"SEEK CONSUMER w TO SEQ $p1",
 		"CREATE TABLE IF NOT EXISTS t (id UUID DEFAULT uuidv7(), n INT64 AUTO_INCREMENT, c STRING AS (b->>'c') STORED, TENANT KEY (c), CONSTRAINT pk PRIMARY KEY (id), UNIQUE (n), CHECK (n >= 0))",
 		"DROP TABLE IF EXISTS s.t CASCADE",
 		"TRUNCATE TABLE s.t",

@@ -53,7 +53,7 @@ func TestADelayedSettlementWakesTheConsumerOnlyAtTheShardCap(t *testing.T) {
 					t.Fatal(err)
 				}
 				ans := e.mustCommit(t, commitrequest.ConsumerSettle{
-					Stream: c.Stream, Consumer: c.ID, Tenant: ds[0].Tenant, EventID: r.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(),
+					Stream: c.Stream, Consumer: c.ID, Tenant: ds[0].Tenant, EventID: r.EventID, Token: r.Token.Raw(),
 					Action: action, Delay: opt.Some[ids.DurationMicros](ids.DurationMicros(delay.Microseconds())), LatestMicros: latestMicros,
 				})
 				if want := ans.CommitTime.Add(delay).UnixMicro(); !ans.NextDue.Date.IsSome() || ans.NextDue.Date != opt.Some(ids.EpochMicros(want)) {
@@ -221,10 +221,10 @@ func TestTheDropOfAConsumerYieldsBetweenItsEntries(t *testing.T) {
 	}
 }
 
-// A SEEK, a REDRIVE, a DELETE FROM dead_letters(), and an INSERT INTO
-// dead_letters() of a Consumer between the entries of its drop abort on a
-// conflict, also in a run alone, so that they run again once the drop has
-// its answer. They fail with no defect, and write nothing.
+// A REDRIVE, a DELETE FROM dead_letters(), and an INSERT INTO dead_letters()
+// of a Consumer between the entries of its drop abort on a conflict, also in
+// a run alone, so that they run again once the drop has its answer. They fail
+// with no defect, and write nothing.
 func TestTheOperationsOfAConsumerBetweenTheEntriesOfItsDropAbort(t *testing.T) {
 	keep, drop := testConsumer(10, 1), testConsumer(11, 1)
 	drop.MaxInflight = 10 * maxConsumerChanges
@@ -242,7 +242,6 @@ func TestTheOperationsOfAConsumerBetweenTheEntriesOfItsDropAbort(t *testing.T) {
 	}
 	d := ds[0]
 	ops := map[string]commitrequest.StreamOp{
-		"SEEK": seekOf(drop, tenantID(d.Tenant), commitrequest.SeekEarliest, 0, 0),
 		"REDRIVE": commitrequest.ConsumerRedrive{Stream: drop.Stream, Consumer: drop.ID, Tenant: d.Tenant,
 			Items: []commitrequest.DeadLetter{{EventID: d.EventID}}},
 		"DELETE FROM dead_letters()": commitrequest.ConsumerDeleteDLQ{Stream: drop.Stream, Consumer: drop.ID, Tenant: d.Tenant,

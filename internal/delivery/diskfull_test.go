@@ -170,11 +170,10 @@ func TestExtendPassesAdmitClientPolicyAndEmitsScene(t *testing.T) {
 		})
 		tok := streamkey.NewReceiptToken(123)
 		rec, err := streamkey.EncodeReceipt(streamkey.Receipt{
-			Kind:      streamkey.ReceiptDelivery,
-			ObjectID:  fakeConsumerID,
-			EventID:   [16]byte{9},
-			SeekEpoch: 1,
-			Token:     tok,
+			Kind:     streamkey.ReceiptDelivery,
+			ObjectID: fakeConsumerID,
+			EventID:  [16]byte{9},
+			Token:    tok,
 		})
 		if err != nil {
 			t.Fatal(err)

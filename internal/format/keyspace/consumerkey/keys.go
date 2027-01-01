@@ -14,7 +14,7 @@ import (
 // one Queue, on one shard. After its prefix, the consumer ID and the tenant
 // part, a key has one byte that says what it is.
 //
-// Four of them hold the state of the whole shard, and have the prefix of no
+// Three of them hold the state of the whole shard, and have the prefix of no
 // tenant:
 //
 //   - 0x00, the state of the Consumer on the shard: prefix || 0x00. The
@@ -22,13 +22,13 @@ import (
 //   - 0x17, the oldest event in the DLQ of each tenant with events in the
 //     DLQ: prefix || 0x17 || oldest_dlq_at || tenant part. The value is
 //     empty.
-//   - 0x18, the tenants whose last SEEK still gives them events in later
-//     entries: prefix || 0x18 || tenant part. The value is empty.
 //   - 0x19, the earliest time at which an event of each tenant that waits
 //     for a redelivery or is deferred is due: prefix || 0x19 || due_at ||
 //     tenant part. The value is empty.
 //
-// The keys 0x17 to 0x19 are the only keys under the prefix of no tenant
+// Sub-mark 0x18 is retired and unused.
+//
+// The keys 0x17 and 0x19 are the only keys under the prefix of no tenant
 // that name another tenant, so the removal of the state of a tenant removes
 // such keys with the range of the tenant. They come after every key of the
 // tenants (ConsumerShardTailSpan).
@@ -57,18 +57,15 @@ import (
 //     ordering key and then by sequence number: prefix || mark ||
 //     ordering_key || seq. The value is the event ID.
 //
-// The band in the Stream (BandInStream) starts at 0x02, and has two more
-// kinds of keys:
+// The band in the Stream (BandInStream) starts at 0x02, and has one more
+// kind of key:
 //
 //   - 0x08, the positions of the events that came back from the DLQ while
 //     the Stream still has them: prefix || 0x08 || pos. The value is empty.
-//   - 0x09, the events that left the DLQ while the last SEEK still gives
-//     events in later entries, which it does not give: prefix || 0x09 ||
-//     stamp || visible_at || seq. The value is empty.
 //
-// The keys 0x02 to 0x09 are the state that a SEEK replaces
-// (ConsumerTransientSpan). The DLQ has the keys 0x0A to 0x0D, which a SEEK
-// keeps:
+// Sub-mark 0x09 is retired and unused.
+//
+// The DLQ has the keys 0x0A to 0x0D:
 //
 //   - 0x0A, the events in the DLQ, in the order of the time at which they
 //     moved there: prefix || 0x0A || dead_lettered_at || event_id. The value
@@ -82,8 +79,8 @@ import (
 //     hold: prefix || 0x0D || pos. The value is the number of such events at
 //     the position, more than 0.
 //
-// The band out of the Stream (BandOutOfStream) starts at 0x10, and a SEEK
-// keeps it too. It has one more kind of key:
+// The band out of the Stream (BandOutOfStream) starts at 0x10. It has one
+// more kind of key:
 //
 //   - 0x16, the positions of the Stream layer that its events hold: prefix
 //     || 0x16 || pos. The value is the number of such events at the
@@ -97,12 +94,12 @@ import (
 // values have the encodings of the values of the kind stream_event.
 
 // The bytes after the prefix of a key of the kind consumer_state.
+// Sub-marks 0x09 and 0x18 are retired and unused.
 const (
 	consumerShardMetaMark   byte = 0x00
 	consumerTenantStatsMark byte = 0x01
 	consumerInStreamMark    byte = 0x02
 	consumerRedrivePosMark  byte = 0x08
-	consumerSeekSkipMark    byte = 0x09
 	consumerDLQMark         byte = 0x0A
 	consumerDLQByIDMark     byte = 0x0B
 	consumerDLQByOrdMark    byte = 0x0C
@@ -110,7 +107,6 @@ const (
 	consumerOutOfStreamMark byte = 0x10
 	consumerOutOfStreamPos  byte = 0x16
 	consumerDLQAgeMark      byte = 0x17
-	consumerSeekMark        byte = 0x18
 	consumerWaitDueMark     byte = 0x19
 )
 
@@ -260,34 +256,6 @@ func DecodeConsumerDLQAgeKey(key []byte) (consumerID ids.ObjectID, deadLetteredA
 		return 0, 0, keyspace.Tenant{}, fmt.Errorf("decode a consumer_state key %s: the key has %d bytes after the tenant", what, len(rest))
 	}
 	return consumerID, deadLetteredAt, tenant, nil
-}
-
-// ConsumerSeekKey returns the key that says that the last SEEK of the
-// Consumer for the tenant gives events in later entries. It fails when the
-// tenant ID has the byte that ends a tenant ID in a key.
-func ConsumerSeekKey(consumerID ids.ObjectID, tenant keyspace.Tenant) ([]byte, error) {
-	key, err := keyenc.AppendTenant(consumerShardKey(consumerID, consumerSeekMark), tenant)
-	if err != nil {
-		return nil, fmt.Errorf("encode a key of the kind %s: %w", keys.ConsumerState.Name(), err)
-	}
-	return key, nil
-}
-
-// DecodeConsumerSeekKey reads a key that ConsumerSeekKey made.
-func DecodeConsumerSeekKey(key []byte) (consumerID ids.ObjectID, tenant keyspace.Tenant, err error) {
-	const what = "of a tenant whose SEEK goes on"
-	consumerID, prefixTenant, rest, err := cutConsumerKey(key, consumerSeekMark, what)
-	if err := cutShardKey(prefixTenant, err, what); err != nil {
-		return 0, keyspace.Tenant{}, err
-	}
-	tenant, rest, err = keyenc.DecodeTenant(rest)
-	if err != nil {
-		return 0, keyspace.Tenant{}, fmt.Errorf("decode a consumer_state key %s: %w", what, err)
-	}
-	if len(rest) != 0 {
-		return 0, keyspace.Tenant{}, fmt.Errorf("decode a consumer_state key %s: the key has %d bytes after the tenant", what, len(rest))
-	}
-	return consumerID, tenant, nil
 }
 
 // ConsumerWaitDueKey returns the key of the earliest time dueAt, in
@@ -616,25 +584,4 @@ func DecodeConsumerRedrivePosKey(key []byte) (consumerID ids.ObjectID, tenant ke
 		return 0, keyspace.Tenant{}, 0, err
 	}
 	return consumerID, tenant, ids.StreamPos(binary.BigEndian.Uint64(rest)), nil
-}
-
-// ConsumerSeekSkipKey returns the key of the event of the tenant at the place
-// (stamp, visibleAt, seq), which left the DLQ of the Consumer while its last
-// SEEK gives events in later entries, so that the SEEK does not give it.
-func ConsumerSeekSkipKey(consumerID ids.ObjectID, tenant keyspace.Tenant, stamp ids.Stamp, visibleAt ids.EpochMicros, seq ids.StreamSeq) ([]byte, error) {
-	key, err := consumerKey(consumerID, tenant, consumerSeekSkipMark)
-	if err != nil {
-		return nil, err
-	}
-	return keyenc.AppendPlaceSeq(key, stamp, visibleAt, seq), nil
-}
-
-// DecodeConsumerSeekSkipKey reads a key that ConsumerSeekSkipKey made.
-func DecodeConsumerSeekSkipKey(key []byte) (consumerID ids.ObjectID, tenant keyspace.Tenant, stamp ids.Stamp, visibleAt ids.EpochMicros, seq ids.StreamSeq, err error) {
-	consumerID, tenant, rest, err := cutConsumerKeySize(key, consumerSeekSkipMark, 8+8+8, "of an event that a SEEK does not give")
-	if err != nil {
-		return 0, keyspace.Tenant{}, 0, 0, 0, err
-	}
-	stamp, visibleAt, seq, _ = keyenc.DecodePlaceSeq(rest, "of the events that a SEEK does not give")
-	return consumerID, tenant, stamp, visibleAt, seq, nil
 }

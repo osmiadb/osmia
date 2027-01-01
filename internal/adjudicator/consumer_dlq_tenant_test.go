@@ -98,7 +98,7 @@ func TestTheTenantLimitOfTheDLQDeletesTheOldestEventsOfItsTenant(t *testing.T) {
 // the DLQ until they are settled: a REDRIVE, a move out of the Stream when
 // the Stream deletes them, and a move back to the DLQ change no bytes that
 // the limits count; a new event in the DLQ deletes events of the DLQ so that
-// the limits hold; an ACK, a SEEK, and a TRUNCATE take the bytes out.
+// the limits hold; an ACK and a TRUNCATE take the bytes out.
 func TestTheRedrivenEventsCountInTheLimitsOfTheDLQ(t *testing.T) {
 	c := testConsumer(10, 1)
 	c.AckWaitMicros = ids.DurationMicros((2 * time.Hour).Microseconds())
@@ -165,16 +165,6 @@ func TestTheRedrivenEventsCountInTheLimitsOfTheDLQ(t *testing.T) {
 	check("after a TERM", 1, 1)
 	e.mustCommit(t, commitrequest.StreamTruncate{Stream: 1, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "b")})
 	check("after the TRUNCATE", 1, 0)
-
-	e.mustCommit(t, e.event(1, "c", ""))
-	dc := e.deliver(t, c, 1)
-	e.settleAll(t, c, commitrequest.SettleTerm, dc...)
-	e.mustCommit(t, e.redriveOf(t, c, dc...))
-	if st := e.checkConsumer(t, c); st.tenantOf(t, "c").stats.InStreamRedrivenBytes != size {
-		t.Fatalf("after the REDRIVE of the tenant c its counts are %+v, want the event in the Stream that came back", st.tenantOf(t, "c").stats)
-	}
-	e.mustCommit(t, seekOf(c, "c", commitrequest.SeekLatest, 0, 0))
-	check("after the SEEK", 1, 0)
 }
 
 // An ALTER that lowers dead_letter_max_bytes_per_tenant leaves the bound of

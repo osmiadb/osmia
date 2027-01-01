@@ -313,7 +313,6 @@ var parseBindPlanSeeds = []parseBindPlanSeed{
 	{sql: "ACK ON w $receipt", mode: 2},
 	{sql: "DEFER ON w $receipt DELAY 30s REASON 'retry'", mode: 2},
 	{sql: "CANCEL ON ev NAMED 'n'", mode: 2},
-	{sql: "SEEK CONSUMER w TO SEQ $seq", mode: 2},
 	{sql: "TRIGGER SCHEDULE sched AT $at RETURNING _event_id, _scheduled_at", mode: 5},
 	{sql: "CROSS TENANT SELECT id, code FROM items WHERE org_id = $org_id ORDER BY id", mode: 3},
 	{sql: "CROSS TENANT EXCLUDING FENCED SELECT id, score FROM items ORDER BY id", mode: 3},

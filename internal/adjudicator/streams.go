@@ -276,13 +276,6 @@ func (c *opCheck) VisitConsumerDeleteDLQ(op commitrequest.ConsumerDeleteDLQ) err
 	return c.onStream(op, op.Tenant)
 }
 
-func (c *opCheck) VisitConsumerSeek(op commitrequest.ConsumerSeek) error {
-	if op.To < commitrequest.SeekEarliest || op.To > commitrequest.SeekSeq {
-		return fmt.Errorf("stream operation %d of %d seeks to the place %d, which has no meaning", c.i, c.n, op.To)
-	}
-	return c.onStream(op, op.Tenant)
-}
-
 func (c *opCheck) VisitConsumerInsertDLQ(op commitrequest.ConsumerInsertDLQ) error {
 	switch {
 	case op.Reason < consumerkey.DeadLetterMaxDeliver || op.Reason > consumerkey.DeadLetterMaxDefer:
@@ -522,12 +515,6 @@ func (w opWants) VisitConsumerRedrive(op commitrequest.ConsumerRedrive) error {
 
 func (w opWants) VisitConsumerDeleteDLQ(op commitrequest.ConsumerDeleteDLQ) error {
 	wantDLQ(w.l, op.Consumer, op.Tenant, op.Items)
-	return nil
-}
-
-func (w opWants) VisitConsumerSeek(op commitrequest.ConsumerSeek) error {
-	w.tenant(op.Stream, op.Tenant)
-	wantDLQ(w.l, op.Consumer, op.Tenant, nil)
 	return nil
 }
 

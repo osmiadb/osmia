@@ -99,21 +99,10 @@ func ConsumerTenantStateSpan(consumerID ids.ObjectID, tenant keyspace.Tenant) (k
 // a higher one.
 const ConsumerTenantEndMark = consumerDLQAgeMark
 
-// ConsumerTransientSpan returns the range of the keys of the state of the
-// Consumer for the tenant that a SEEK replaces: the band in the Stream. The
-// DLQ and the band out of the Stream are not in it.
-func ConsumerTransientSpan(consumerID ids.ObjectID, tenant keyspace.Tenant) (keyspace.Span, error) {
-	prefix, err := ConsumerStatePrefix(consumerID, tenant)
-	if err != nil {
-		return keyspace.Span{}, err
-	}
-	return keyenc.MarkSpan(prefix, consumerInStreamMark, consumerDLQMark), nil
-}
-
 // ConsumerShardTailSpan returns the range of the keys of the state of the
 // shard that come after the keys of every tenant of the Consumer: the keys
-// of the oldest events of the DLQs of the tenants, and of the tenants whose
-// SEEK gives events in later entries.
+// of the oldest events of the DLQs of the tenants, and of the earliest
+// waiting events of the tenants.
 func ConsumerShardTailSpan(consumerID ids.ObjectID) keyspace.Span {
 	start := consumerShardKey(consumerID, consumerDLQAgeMark)
 	return keyspace.Span{Start: start, End: keyenc.PrefixSpan(start[:len(start)-1]).End}
@@ -123,12 +112,6 @@ func ConsumerShardTailSpan(consumerID ids.ObjectID) keyspace.Span {
 // the DLQ of the tenants of the Consumer.
 func ConsumerDLQAgeSpan(consumerID ids.ObjectID) keyspace.Span {
 	return keyenc.PrefixSpan(consumerShardKey(consumerID, consumerDLQAgeMark))
-}
-
-// ConsumerSeekSpan returns the range of the keys of the tenants of the
-// Consumer whose SEEK gives events in later entries.
-func ConsumerSeekSpan(consumerID ids.ObjectID) keyspace.Span {
-	return keyenc.PrefixSpan(consumerShardKey(consumerID, consumerSeekMark))
 }
 
 // ConsumerWaitDueSpan returns the range of the keys of the earliest waiting
@@ -234,10 +217,4 @@ func ConsumerHeldPosSpan(consumerID ids.ObjectID, tenant keyspace.Tenant, h Cons
 		return keyspace.Span{}, err
 	}
 	return k.HeldPosSpan(h)
-}
-
-// ConsumerSeekSkipSpan returns the range of the keys of the events of the
-// tenant that the last SEEK of the Consumer does not give.
-func ConsumerSeekSkipSpan(consumerID ids.ObjectID, tenant keyspace.Tenant) (keyspace.Span, error) {
-	return consumerSpan(consumerID, tenant, consumerSeekSkipMark)
 }

@@ -140,7 +140,7 @@ func TestReceiptInvalidMetadataAcrossObjectKinds(t *testing.T) {
 		}
 		ack := commitrequest.ConsumerSettle{
 			Stream: c.Stream, Consumer: c.ID, Tenant: d.Tenant,
-			EventID: r.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(),
+			EventID: r.EventID, Token: r.Token.Raw(),
 			Action: commitrequest.SettleAck,
 		}
 		if _, err := e.commitOps(t, ack); err != nil {

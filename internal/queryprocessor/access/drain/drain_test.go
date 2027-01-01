@@ -19,16 +19,18 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/testkit/workmeter"
 )
 
 const testTenantTypeID = ids.TenantTypeID(7)
 
 type memReader struct {
-	now     time.Time
-	liveErr error
-	kv      map[string][]byte
-	lookups int
-	scans   int
+	now          time.Time
+	liveErr      error
+	kv           map[string][]byte
+	lookups      int
+	scans        int
+	rangeEntries int
 }
 
 func newMemReader(now time.Time) *memReader {
@@ -57,6 +59,7 @@ func (r *memReader) LookupRange(lower, upper []byte, fn func(key, value []byte) 
 		if err := fn([]byte(k), r.kv[k]); err != nil {
 			return err
 		}
+		r.rangeEntries++
 	}
 	return nil
 }
@@ -292,8 +295,8 @@ func TestCheckAppliesUncommittedOpsInOrder(t *testing.T) {
 		txn.DrainSettle{Consumer: 20, Tenant: kt, Action: commitrequest.SettleTerm},
 		txn.DrainSettle{Consumer: 20, Tenant: kt, Action: commitrequest.SettleTerm},
 		// Insert 2 into DLQ (dlq=3), delete 1 (dlq=2), redrive 2 (pending=2, dlq=0).
-		txn.DrainInsertDLQ{Stream: 10, Consumer: 20, Tenant: kt},
-		txn.DrainInsertDLQ{Stream: 10, Consumer: 20, Tenant: kt},
+		txn.DrainInsertDLQ{Consumer: 20, Tenant: kt},
+		txn.DrainInsertDLQ{Consumer: 20, Tenant: kt},
 		txn.DrainDeleteDLQ{Consumer: 20, Tenant: kt, Count: 1},
 		txn.DrainRedrive{Consumer: 20, Tenant: kt, Count: 2},
 		// ACK 1 event on consumer 20 (pending=1, dlq=0).
@@ -327,7 +330,6 @@ func TestCheckSkipsFailureAfterUncertainOpUntilPurgeForce(t *testing.T) {
 	}{
 		{"nak", txn.DrainSettle{Consumer: 20, Tenant: kt, Action: commitrequest.SettleNak}},
 		{"defer", txn.DrainSettle{Consumer: 20, Tenant: kt, Action: commitrequest.SettleDefer}},
-		{"seek", txn.DrainSeek{Tenant: kt}},
 	}
 	for _, tc := range uncertainOps {
 		t.Run(tc.name, func(t *testing.T) {
@@ -375,4 +377,32 @@ func TestCheckReturnsCheckLiveErrorImmediately(t *testing.T) {
 	if r.lookups != 0 || r.scans != 0 {
 		t.Fatalf("Check performed %d lookups and %d scans after CheckLive error", r.lookups, r.scans)
 	}
+}
+
+func TestCheckFlatInSettledStreamHistory(t *testing.T) {
+	now := time.UnixMicro(6_000_000)
+	tn, kt := mustTenant(t, testTenantTypeID, "acme")
+	workmeter.Check(t, "drain check visits", workmeter.Sizes{Small: 10, Large: 100}, workmeter.Flat{Slack: 0}, func(n int) uint64 {
+		r := newMemReader(now)
+		c := memCatalog{descs: map[catalog.ObjectID]catalog.Descriptor{}}
+		streamWithConsumer(r, c, 10, 20, catalog.StartEarliest{})
+		for i := range n {
+			seq := ids.StreamSeq(i + 1)
+			stamp := ids.Stamp(100 + i)
+			at := ids.EpochMicros(100 + i)
+			key, err := streamkey.StreamByVisibleAtKey(10, kt, stamp, at, seq)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.kv[string(key)] = nil
+		}
+		r.kv[string(streamkey.StreamShardStatsKey(10))] = streamkey.EncodeStreamShardStats(streamkey.StreamShardStats{
+			NextSeq: ids.StreamSeq(n + 1),
+		})
+		putStreamStats(t, r, 10, kt, streamkey.StreamTenantStats{VisibleCount: uint64(n)})
+		if err := Check(r, c, nil, tn); err != nil {
+			t.Fatalf("Check after %d settled events failed: %v", n, err)
+		}
+		return uint64(r.lookups + r.rangeEntries)
+	})
 }

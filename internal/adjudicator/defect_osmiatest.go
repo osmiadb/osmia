@@ -16,40 +16,6 @@ import (
 // The breaks of the defect switches that take more than one line. The caller
 // checks the switch, and the release build has a stub of each function.
 
-// forgetQueue deletes only the events of t, a tenant of c, that wait for a
-// delivery in the band in the Stream, as a SEEK with defectSeekKeepsReceipts
-// does: the events in process keep their state and their deadlines.
-func (s *consumerSeeker) forgetQueue(c *runConsumer, t *runCTenant) kvstage.Step[struct{}] {
-	span, err := consumerkey.ConsumerPendingSpan(c.id, t.tenant, consumerkey.BandInStream)
-	if err != nil {
-		return kvstage.Fault[struct{}](err)
-	}
-	t.pending(consumerkey.BandInStream).Truncate()
-	t.scans[pendingWindow] = nil
-	s.core.kv.ClearRange(span)
-	t.stats.InStream.PendingCount, t.stats.InStream.OldestPendingAt = 0, 0
-	part := string(t.part)
-	c.delivery.skips[part], c.changes.touched[part], c.delivery.notify = nil, true, true
-	return kvstage.Ready(struct{}{})
-}
-
-// keptInProcess reports whether the event id of t, a tenant of c, is in
-// process, for the backfill of a SEEK with defectSeekKeepsReceipts: the SEEK
-// kept the state of the events in process, so the backfill does not give
-// them again. It returns Missing when the run does not have the state of
-// the event.
-func (s *consumerSeeker) keptInProcess(c *runConsumer, t *runCTenant, id [16]byte) kvstage.Step[bool] {
-	inflight, err := consumerkey.ConsumerInflightKey(c.id, t.tenant, id)
-	if err != nil {
-		return kvstage.Fault[bool](err)
-	}
-	v, ab, ok := s.core.kv.Lookup(inflight).Unwrap()
-	if !ok {
-		return ab.Into[bool]()
-	}
-	return kvstage.Ready(v.IsSome())
-}
-
 // redeliverAcked makes the event id of t, a tenant of c, in process in the
 // band b with the record f, wait for a redelivery that is due at once, in
 // place of the ACK that ends its delivery, with defectRedeliversAcked. old

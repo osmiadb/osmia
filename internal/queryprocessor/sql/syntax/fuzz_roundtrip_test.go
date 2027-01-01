@@ -36,7 +36,6 @@ var roundTripSeeds = []string{
 	"DEFER ON w $receipt DELAY 30s REASON 'retry'",
 	"CANCEL ON ev NAMED 'n'",
 	"TRIGGER SCHEDULE sched AT $at RETURNING _event_id, _scheduled_at",
-	"SEEK CONSUMER w TO SEQ $seq",
 	"DROP OUTBOX TO TENANT tk_string $tenant ON ev",
 	"DROP OUTBOX FROM GLOBAL",
 	"ALTER TABLE items ALTER COLUMN meta ADD FIELD extra Nullable(INT64)",

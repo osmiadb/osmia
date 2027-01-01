@@ -634,7 +634,6 @@ var privilegeSpecs = []privilegeSpec{
 	{authz.PrivEmitAsync, targetMask(GrantTargetStream, GrantTargetQueue)},
 	{authz.PrivSubscribe, targetMask(GrantTargetStream)},
 	{authz.PrivConsume, targetMask(GrantTargetQueue, GrantTargetConsumer, GrantTargetSchedule)},
-	{authz.PrivSeek, targetMask(GrantTargetConsumer)},
 	{authz.PrivRedrive, targetMask(GrantTargetQueue, GrantTargetConsumer, GrantTargetSchedule)},
 	{authz.PrivPause, targetMask(GrantTargetQueue, GrantTargetConsumer, GrantTargetSchedule)},
 	{authz.PrivTrigger, targetMask(GrantTargetSchedule)},

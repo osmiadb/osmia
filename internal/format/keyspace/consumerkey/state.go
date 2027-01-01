@@ -15,8 +15,8 @@ import (
 // the events that became visible, and the events that came back from the DLQ
 // while the Stream still had them. BandOutOfStream holds the events that came
 // back from the DLQ after the Stream no longer had them, or that the DLQ took
-// with no delivery: they hold their positions themselves, and a SEEK keeps
-// them. A Queue has only BandInStream.
+// with no delivery: they hold their positions themselves. A Queue has only
+// BandInStream.
 type ConsumerBand uint8
 
 // The bands.
@@ -118,21 +118,6 @@ func (h ConsumerHolder) mark() (byte, error) {
 	return 0, fmt.Errorf("encode a key of the kind %s: the holder %d has no meaning", keys.ConsumerState.Name(), h)
 }
 
-// ConsumerSeekFloor is the kind of the bound below which the last SEEK of a
-// tenant takes no event.
-type ConsumerSeekFloor byte
-
-// The kinds of the bounds of a SEEK.
-const (
-	SeekFloorNone ConsumerSeekFloor = iota
-	SeekFloorTime
-	SeekFloorSeq
-	// SeekFloorTimePast records a SEEK TO TIMESTAMP whose target time was at
-	// or before the SEEK commit time: later events are always taken, while
-	// backfill still filters by SeekFloorAt.
-	SeekFloorTimePast
-)
-
 // DeadLetterReason is why an event moved to the DLQ.
 type DeadLetterReason byte
 
@@ -167,8 +152,7 @@ func (m ConsumerShardMeta) HeldBytes() uint64 {
 }
 
 // Takes reports whether a Consumer of a Stream with the state m on the
-// shard takes an event that becomes visible at visibleAt, when no SEEK
-// decides it.
+// shard takes an event that becomes visible at visibleAt.
 func (m ConsumerShardMeta) Takes(visibleAt ids.EpochMicros) bool {
 	return m.LatestMode || visibleAt >= m.StartVisibleAt
 }
@@ -262,60 +246,6 @@ func (s ConsumerTenantStats) OldestPendingAt() ids.EpochMicros {
 		return s.InStream.OldestPendingAt
 	}
 	return s.OutOfStream.OldestPendingAt
-}
-
-// SeekAhead reports whether the last SEEK of a tenant with the counts s
-// gives in a later entry the visible event at the place (stamp, at, seq): an
-// event after the cursor of its backfill, and with a stamp at or before the
-// stamp of the SEEK.
-func (s ConsumerTenantStats) SeekAhead(stamp ids.Stamp, at ids.EpochMicros, seq ids.StreamSeq) bool {
-	b, ok := s.SeekBackfill.Get()
-	if !ok || stamp > b.Until {
-		return false
-	}
-	switch {
-	case stamp != b.Stamp:
-		return stamp > b.Stamp
-	case at != b.At:
-		return at > b.At
-	default:
-		return seq > b.Seq
-	}
-}
-
-// SeekTakes reports whether the last SEEK of a tenant with the counts s
-// takes an event that becomes visible later with visible_at at and sequence
-// number seq.
-func (s ConsumerTenantStats) SeekTakes(at ids.EpochMicros, seq ids.StreamSeq) bool {
-	switch s.SeekFloor {
-	case SeekFloorTime:
-		return at >= s.SeekFloorAt
-	case SeekFloorSeq:
-		return seq >= s.SeekFloorSeq
-	case SeekFloorNone, SeekFloorTimePast:
-	}
-	return true
-}
-
-// SeekBackfillTakes reports whether the backfill of the last SEEK of a tenant
-// with the counts s takes an event with visible_at at and sequence number seq.
-func (s ConsumerTenantStats) SeekBackfillTakes(at ids.EpochMicros, seq ids.StreamSeq) bool {
-	if s.SeekFloor == SeekFloorTimePast {
-		return at >= s.SeekFloorAt
-	}
-	return s.SeekTakes(at, seq)
-}
-
-// TakesVisible reports whether a Consumer of a Stream with the state m on
-// the shard takes for a tenant with the counts s the event at the place
-// (stamp, at, seq) that becomes visible: from the place of the last SEEK of
-// the tenant when it had one, and else from the start of the Consumer. An
-// event that the SEEK gives in a later entry waits for that entry instead.
-func (s ConsumerTenantStats) TakesVisible(m ConsumerShardMeta, stamp ids.Stamp, at ids.EpochMicros, seq ids.StreamSeq) bool {
-	if s.SeekEpoch == 0 {
-		return m.Takes(at)
-	}
-	return s.SeekTakes(at, seq) && !s.SeekAhead(stamp, at, seq)
 }
 
 // Delivering reports whether the event of f is in delivery.

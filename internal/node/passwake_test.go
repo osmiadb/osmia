@@ -15,7 +15,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/node/internal/consumerupkeep"
-	"github.com/osmiadb/osmia/internal/node/internal/streamupkeep"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
@@ -83,31 +82,6 @@ func TestANewConsumerWakesItsBackfill(t *testing.T) {
 		})
 		if !meta.BackfillDone {
 			t.Errorf("the state of the Consumer on the shard is %+v, want the backfill done", meta)
-		}
-	})
-}
-
-// A SEEK with more events than its entry gives wakes the pass, which
-// backfills the rest, and then ends the SEEK.
-func TestASeekWakesItsBackfill(t *testing.T) {
-	useSmallThresholds(t)
-	synctest.Test(t, func(t *testing.T) {
-		n := standingNode(t)
-		def := testStream()
-		def.ID = createStream(t, n, "jobs", *def)
-		id := createConsumer(t, n, "w", def, "jobs", consumerDef())
-		emitEvents(t, n, def.ID, *def, "tenant-a", commitrequest.MaxSeekEvents()+1)
-		sh := shardOf(n, "tenant-a")
-		commitAsProcessor(t, n, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()), StreamOps: []commitrequest.StreamOp{
-			commitrequest.ConsumerSeek{Stream: def.ID, Consumer: id, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), "tenant-a"), To: commitrequest.SeekEarliest},
-		}})
-		n.o.Executor.RunUntilQuiet()
-		seeking := readState(t, sh, func(v *statemachine.View) (bool, error) {
-			key, err := streamupkeep.FirstKey(v, consumerkey.ConsumerSeekSpan(id))
-			return key.IsSome(), err
-		})
-		if seeking {
-			t.Error("the SEEK still goes on: no pass backfilled the rest of its events")
 		}
 	})
 }
@@ -245,7 +219,7 @@ func TestAMoveToTheDLQThatStopsWakesThePass(t *testing.T) {
 }
 
 // useSmallThresholds turns on the small thresholds of the test-only build
-// for the test t, so that a SEEK and a backfill of tens of events take
+// for the test t, so that a backfill of tens of events takes
 // several entries, and at the end of t turns them back to what they were.
 func useSmallThresholds(t *testing.T) {
 	t.Helper()

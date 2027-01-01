@@ -134,10 +134,10 @@
 // deadline that no commit gave.
 //
 // A write that leaves work for a pass that no time drives wakes it too: a
-// SEEK that the Query Processor of a Data Shard commits, and a change of the
-// catalog that a Data Shard applies, which can add a Consumer or change
-// where it starts, wake the pass of the transitions, and a TRUNCATE STREAM
-// or a PURGE TENANT wakes the retirement. The retirement runs only on such
+// change of the catalog that a Data Shard applies, which can add a Consumer
+// or change where it starts, wakes the pass of the transitions, and a
+// TRUNCATE STREAM or a PURGE TENANT wakes the retirement. The retirement runs
+// only on such
 // wakes, at the start of the leader, and after the retry interval of
 // internal/node/internal/streamupkeep following an entry that did not commit.
 // A commit wakes a pass once the Journal committed its entry, which the shard

@@ -175,7 +175,7 @@ GRANT CREATE, ALTER, DROP ON SCHEMA billing TO billing_module;
 
 GRANT EMIT ON STREAM billing.invoice_paid TO billing_module;
 GRANT SUBSCRIBE ON STREAM billing.invoice_paid TO shipping_module;
-GRANT CONSUME, SEEK ON CONSUMER shipping.billing_listener TO shipping_worker;
+GRANT CONSUME ON CONSUMER shipping.billing_listener TO shipping_worker;
 GRANT SELECT, REDRIVE ON CONSUMER shipping.billing_listener TO shipping_oncall;
 GRANT EMIT, CONSUME ON QUEUE billing.payment_retries TO billing_module;
 GRANT EMIT ASYNC ON QUEUE audit.security_events TO billing_module;
@@ -186,7 +186,7 @@ GRANT ANY TENANT ON TENANT TYPE billing.workspace_id TO app_server;
 GRANT CROSS TENANT SELECT ON TENANT TYPE billing.workspace_id TO analyst;
 GRANT FENCE, PURGE ON TENANT TYPE billing.workspace_id TO tenant_ops;
 
-REVOKE SEEK ON CONSUMER shipping.billing_listener FROM shipping_worker;
+REVOKE CONSUME ON CONSUMER shipping.billing_listener FROM shipping_worker;
 ```
 
 * `REVOKE` は、`GRANT` と同じ形で、`TO` の代わりに `FROM` と書く。
@@ -208,7 +208,7 @@ REVOKE SEEK ON CONSUMER shipping.billing_listener FROM shipping_worker;
 | テーブル | `SELECT`、`INSERT`（`SET AUTO_INCREMENT` を含む）、`UPDATE`、`DELETE`、`TRUNCATE`、`JOB`（そのテーブルの DML ジョブ枠を使うバックグラウンド DML ジョブ `START JOB` — `UPDATE` / `DELETE` の対象、および `INSERT ... SELECT` の入れる先と `FROM` 先頭の読む元の両方 — の登録・実行・非 `admin` による `ControlJob` に通常の DML 権限とあわせて要る） |
 | Stream | `EMIT`（同一パーティションへの同期 `EMIT INTO`、まだ見えていないイベントの `CANCEL` および `EXTEND`、ならびにテーブルの削除フックの宛先にすること）、`EMIT ASYNC`（パーティションをまたぐ非同期 `EMIT ASYNC INTO`。宛先 Stream が `TENANT KEY` 付きであっても宛先テナント型の `ANY TENANT` は要らない）、`SUBSCRIBE`（その Stream に `CREATE CONSUMER` で Consumer を作れる。Consumer を置く名前空間の `CREATE` も必要）、`SELECT`（`FROM <stream>` および `scheduled_events(<stream>)` で読む）、`TRUNCATE` |
 | Queue | `EMIT`（同一パーティションへの同期 `EMIT INTO`、まだ見えていないイベントの `CANCEL` および `EXTEND`、ならびにテーブルの削除フックの宛先にすること）、`EMIT ASYNC`（非同期 `EMIT ASYNC INTO`。規則は Stream と同じ）、`CONSUME`（`Consume` で購読し、配信されたイベントの `ACK` / `NAK` / `DEFER` / `TERM` / `EXTEND` を行う。トランザクション内の決着もこの権限で判断する）、`SELECT`（`unsettled_events(<queue>)`、`scheduled_events(<queue>)`、`dead_letters(<queue>)`、および `completed_events(<queue>)` で読む）、`INSERT`（`INSERT INTO dead_letters(<queue>)` で DLQ へイベントを直接格納する）、`REDRIVE`（`REDRIVE FROM dead_letters(<queue>)` で再投入する。`WHERE` と `RETURNING` の DLQ 読み取りもこの権限で判断する）、`DELETE`（`DELETE FROM dead_letters(<queue>)` で DLQ イベントを消す）、`TRUNCATE`（`TRUNCATE QUEUE`）、`PAUSE`（`PAUSE QUEUE` と `RESUME QUEUE`） |
-| Consumer | `CONSUME`（`Consume` で購読し、配信されたイベントの `ACK` / `NAK` / `DEFER` / `TERM` / `EXTEND` を行う。トランザクション内の決着もこの権限で判断する）、`SEEK`（`SEEK CONSUMER`）、`SELECT`（`unsettled_events(<consumer>)`、`dead_letters(<consumer>)`、および `completed_events(<consumer>)` で未決着イベント・DLQ・終結記録を読む）、`INSERT`（`INSERT INTO dead_letters(<consumer>)` で DLQ へイベントを直接格納する）、`REDRIVE`（`REDRIVE FROM dead_letters(<consumer>)` で再投入する。`WHERE` と `RETURNING` の DLQ 読み取りもこの権限で判断する）、`DELETE`（`DELETE FROM dead_letters(<consumer>)` で DLQ のイベントを消す）、`PAUSE`（`PAUSE CONSUMER` と `RESUME CONSUMER` で、配信を止め、再開する） |
+| Consumer | `CONSUME`（`Consume` で購読し、配信されたイベントの `ACK` / `NAK` / `DEFER` / `TERM` / `EXTEND` を行う。トランザクション内の決着もこの権限で判断する）、`SELECT`（`unsettled_events(<consumer>)`、`dead_letters(<consumer>)`、および `completed_events(<consumer>)` で未決着イベント・DLQ・終結記録を読む）、`INSERT`（`INSERT INTO dead_letters(<consumer>)` で DLQ へイベントを直接格納する）、`REDRIVE`（`REDRIVE FROM dead_letters(<consumer>)` で再投入する。`WHERE` と `RETURNING` の DLQ 読み取りもこの権限で判断する）、`DELETE`（`DELETE FROM dead_letters(<consumer>)` で DLQ のイベントを消す）、`PAUSE`（`PAUSE CONSUMER` と `RESUME CONSUMER` で、配信を止め、再開する） |
 | Schedule | `CONSUME`（`Consume` で購読し、配信されたティックの `ACK` / `NAK` / `DEFER` / `TERM` / `EXTEND` を行う。トランザクション内の決着もこの権限で判断する）、`SELECT`（`unsettled_events(<schedule>)`、`dead_letters(<schedule>)`、および `completed_events(<schedule>)` で読む）、`REDRIVE`（`REDRIVE FROM dead_letters(<schedule>)` で再投入する。`WHERE` と `RETURNING` の DLQ 読み取りもこの権限で判断する）、`DELETE`（`DELETE FROM dead_letters(<schedule>)` で DLQ のティックを消す）、`TRIGGER`（`TRIGGER SCHEDULE` で手動発火する）、`PAUSE`（`PAUSE SCHEDULE` と `RESUME SCHEDULE` で自動発火を止め、再開する） |
 
 | テナント型（`ON TENANT TYPE <型名>`）に対する権限 | 意味 |

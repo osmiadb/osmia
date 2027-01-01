@@ -69,13 +69,6 @@ const (
 	// defectIgnoresDLQMaxSize makes the DLQ delete no event for its
 	// dead_letter_max_bytes (EV-9).
 	defectIgnoresDLQMaxSize = "consumer_ignores_dlq_max_size"
-	// defectSeekKeepsReceipts makes a SEEK forget only the events of its
-	// tenant that wait for a delivery: the events in process keep their
-	// state, and the tenant keeps the epoch that their receipts name (EV-4).
-	defectSeekKeepsReceipts = "seek_accepts_stale_receipt"
-	// defectSeekRequeuesDLQ makes a SEEK give the events in the DLQ again
-	// (EV-3).
-	defectSeekRequeuesDLQ = "seek_requeues_dlq_events"
 	// defectRedriveKeepsCount makes a REDRIVE move an event back with the
 	// redrive_count that it had in the DLQ (EV-1).
 	defectRedriveKeepsCount = "redrive_keeps_redrive_count"

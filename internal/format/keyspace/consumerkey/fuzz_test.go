@@ -57,9 +57,7 @@ func FuzzDecodeConsumerKeys(f *testing.F) {
 		return consumerkey.ConsumerHeldPosKey(4, tenant, consumerkey.HeldByOutOfStream, 7)
 	})
 	addErr(func() ([]byte, error) { return consumerkey.ConsumerRedrivePosKey(4, tenant, 7) })
-	addErr(func() ([]byte, error) { return consumerkey.ConsumerSeekSkipKey(4, tenant, 10, 10, 2) })
 	addErr(func() ([]byte, error) { return consumerkey.ConsumerWaitDueKey(4, 10, tenant) })
-	addErr(func() ([]byte, error) { return consumerkey.ConsumerSeekKey(4, tenant) })
 	f.Add([]byte{})
 	f.Add([]byte{0xff, 0xff})
 
@@ -237,29 +235,6 @@ func fuzzConsumerKeyDecoders(t *testing.T, data []byte) {
 		}
 	}
 	{
-		var seq ids.StreamSeq
-		var cid ids.ObjectID
-		var stamp ids.Stamp
-		var at ids.EpochMicros
-		var tn keyspace.Tenant
-		var err error
-		fuzzcheck.Alloc(t, n, func() { cid, tn, stamp, at, seq, err = consumerkey.DecodeConsumerSeekSkipKey(data) })
-		if err == nil {
-			checkCanonicalKey(t, "consumer seek skip key", data, func() ([]byte, error) {
-				return consumerkey.ConsumerSeekSkipKey(cid, tn, stamp, at, seq)
-			})
-		}
-	}
-	{
-		var cid ids.ObjectID
-		var tn keyspace.Tenant
-		var err error
-		fuzzcheck.Alloc(t, n, func() { cid, tn, err = consumerkey.DecodeConsumerSeekKey(data) })
-		if err == nil {
-			checkCanonicalKey(t, "consumer seek key", data, func() ([]byte, error) { return consumerkey.ConsumerSeekKey(cid, tn) })
-		}
-	}
-	{
 		var cid ids.ObjectID
 		var tn keyspace.Tenant
 		var rest []byte
@@ -281,8 +256,7 @@ func FuzzDecodeConsumerValues(f *testing.F) {
 	f.Add(consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{StartVisibleAt: 1, LatestMode: true, BackfillDone: true}))
 	f.Add(consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{ShardDLQBytes: 3, ShardInStreamRedrivenBytes: 4, ShardOutOfStreamBytes: 5, ConvergedPerTenantBytes: math.MaxUint64}))
 	f.Add(consumerkey.EncodeConsumerTenantStats(consumerkey.ConsumerTenantStats{DLQBytes: 1, InStreamRedrivenBytes: math.MaxUint64, OutOfStreamBytes: 2}))
-	f.Add(consumerkey.EncodeConsumerTenantStats(consumerkey.ConsumerTenantStats{SeekEpoch: 1, InStream: consumerkey.ConsumerBandCounts{PendingCount: 2}}))
-	f.Add(consumerkey.EncodeConsumerTenantStats(consumerkey.ConsumerTenantStats{SeekEpoch: 1, SeekFloor: consumerkey.SeekFloorTime, SeekFloorAt: -3, SeekBackfill: opt.Some(consumerkey.ConsumerSeekBackfill{Seq: 4})}))
+	f.Add(consumerkey.EncodeConsumerTenantStats(consumerkey.ConsumerTenantStats{InStream: consumerkey.ConsumerBandCounts{PendingCount: 2}}))
 	f.Add(consumerkey.EncodeConsumerPending(consumerkey.ConsumerPending{Event: ev, RedriveCount: 1, FromRedrive: true}))
 	f.Add(consumerkey.EncodeConsumerPending(consumerkey.ConsumerPending{Event: ev, DeliverCount: 2, DeferCount: 3, LastError: opt.Some("err")}))
 	f.Add(consumerkey.EncodeConsumerPending(consumerkey.ConsumerPending{Event: ev, DeferCount: 1}))

@@ -28,7 +28,6 @@ ACK ON w $p3;
 NAK ON w $p4 DELAY 10m REASON 'timeout';
 DEFER ON w $p6 DELAY 30s;
 TERM ON w $p5 REASON 'invalid order';
-SEEK CONSUMER w TO TIMESTAMP NOW() - 2h;
 DROP TABLE invoices
 ` + "```\n\n" + "```sql\n" + `-- The syntax of a statement is not an example.
 SELECT <列> FROM <テーブル> [WHERE <条件>];
@@ -140,7 +139,6 @@ func TestParsedInFull(t *testing.T) {
 		statements.Term:                   true,
 		statements.RedriveFromDeadLetters: true,
 		statements.InsertIntoDeadLetters:  true,
-		statements.SeekConsumer:           true,
 		statements.TruncateStream:         true,
 		statements.TruncateQueue:          true,
 		statements.CreateStream:           true,

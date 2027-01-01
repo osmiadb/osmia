@@ -55,7 +55,7 @@ OsmiaDB organizes everything into five first-class objects inside SQL namespaces
 | **Table** (`CREATE TABLE`) | State and records | App data, activity history, audit logs, and usage records with primary keys, `LINK` relationships, constraints, `SHARED` lookup tables, row/column `TTL`, and `ON DELETE EMIT INTO` hooks. Large tables get an automatic columnar projection for fast range aggregates |
 | **Stream** (`CREATE STREAM`) | Domain event log | Durable 1-to-many event logs for domain facts and replayable projections (`EMIT`, `VISIBLE AFTER` / `AT`) |
 | **Queue** (`CREATE QUEUE`) | Competing work queue | Single-object 1-to-1 job queues with built-in retries, `ORDERING KEY`, per-tenant fairness, DLQ, and immediate cleanup on `ACK` |
-| **Consumer** (`CREATE CONSUMER`) | Stream subscriber group | Subscribes independently to a Stream (`START AT`, `SEEK CONSUMER`) with retries, fairness, and its own DLQ |
+| **Consumer** (`CREATE CONSUMER`) | Stream subscriber group | Subscribes independently to a Stream (`START AT`) with retries, fairness, and its own DLQ |
 | **Schedule** (`CREATE SCHEDULE`) | Recurring job | Fires cron-based ticks that workers consume directly, with retries, DLQ, no overlapping runs, `PAUSE` / `RESUME`, and manual `TRIGGER SCHEDULE` |
 
 A `SCHEMA` groups objects by domain (such as `app`), while a **tenant** is any boundary you want to isolate — a user account, a game player, a workspace, a shop, a project, an AI agent, or an organization (one app can also define multiple tenant axes with `CREATE TENANT TYPE`, such as shops and customers, and connect them with `EMIT ASYNC INTO`). `TENANT KEY` isolates every table, stream, and queue in that tenant, and millions of idle tenants cost nothing.
@@ -265,7 +265,7 @@ Reserve the row before uploading so an unfinished upload expires and queues clea
 
 * **Serial when order matters, parallel otherwise.** Attach an `ORDERING KEY` (such as an order ID) to process events for the same entity one at a time while keeping other entities running in parallel. You do not need external distributed locks.
 * **Built-in deadline protection against duplicate runs.** Each delivery carries a deadline that a client can extend with the `Extend` RPC while the handler is running (official SDKs are not publicly available). If a worker stalls and its deadline expires, a transaction that includes its late `ACK` is rejected, so those writes cannot overwrite or duplicate work redelivered to another worker.
-* **Retries, DLQ management, and replay out of the box.** Failed events retry automatically with backoff and move to a dead letter queue after the retry limit. Inspect failures with standard SQL (`dead_letters()`), re-queue them with `REDRIVE` or `osmia dlq`, or replay a tenant's events from an earlier point with `SEEK`.
+* **Retries, DLQ management, and replay out of the box.** Failed events retry automatically with backoff and move to a dead letter queue after the retry limit. Inspect failures with standard SQL (`dead_letters()`), re-queue them with `REDRIVE` or `osmia dlq`, or replay retained events with a new `CREATE CONSUMER ... START AT EARLIEST`.
 
 ### Multi-tenancy built in from day one
 

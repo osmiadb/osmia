@@ -199,9 +199,6 @@ func (m *pageTestTxn) TakeDeadLetters(txn.DeadLetterOwner, bool) (*txn.DeadLette
 func (m *pageTestTxn) InsertDeadLetter(txn.DeadLetterOwner, commitrequest.ConsumerInsertDLQ) (int, error) {
 	return 0, errors.New("the transaction of the test puts no event in a DLQ")
 }
-func (m *pageTestTxn) Seek(commitrequest.ConsumerSeek, string, dberr.Ident) error {
-	return errors.New("the transaction of the test moves no consumer")
-}
 func (m *pageTestTxn) Emits() int                                                       { return 0 }
 func (m *pageTestTxn) TruncateStream(catalog.ObjectID, string, dberr.Ident, tenant.Key) {}
 func (m *pageTestTxn) TruncateQueue(catalog.ObjectID, string, dberr.Ident, tenant.Key)  {}

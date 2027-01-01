@@ -38,7 +38,7 @@ func causedByStrings(v *osmiav1.Value) []string {
 // TestCausedBySettlementActionsOrderAndExclusions verifies:
 //   - ACK, NAK, DEFER, and TERM contribute their _event_id in first-settlement order.
 //   - Duplicate settlements of the same _event_id across consumers are deduplicated.
-//   - CANCEL, REDRIVE, and SEEK CONSUMER are excluded from _caused_by.
+//   - CANCEL and REDRIVE are excluded from _caused_by.
 //   - EMIT before ACK and ACK before EMIT yield identical _caused_by.
 //   - DeliveredMessage.caused_by matches stored _caused_by and RETURNING _caused_by.
 //   - dry_run and interactive Transaction reject RETURNING _caused_by with INVALID_REQUEST,
@@ -89,7 +89,7 @@ func TestCausedBySettlementActionsOrderAndExclusions(t *testing.T) {
 			// Move event 5 to DLQ first so the causal batch can run REDRIVE (excluded).
 			cl.settleOK(t, termAction(m1[5].GetReceipt(), "prep-dlq"))
 
-			// Batch A: EMIT before settlements (ACK 2, NAK 1, dup ACK 2 on w2, DEFER 4, TERM 3, plus CANCEL, REDRIVE, SEEK excluded).
+			// Batch A: EMIT before settlements (ACK 2, NAK 1, dup ACK 2 on w2, DEFER 4, TERM 3, plus CANCEL and REDRIVE excluded).
 			wantA := []string{m1[2].GetEventId(), m1[1].GetEventId(), m1[4].GetEventId(), m1[3].GetEventId()}
 			resA := cl.batch(t,
 				sqlStep("EMIT INTO dst (tag) VALUES ('emit-first') RETURNING tag, _caused_by, has(_caused_by, $p1) AS has_first", uuidValue(wantA[0])),
@@ -100,7 +100,6 @@ func TestCausedBySettlementActionsOrderAndExclusions(t *testing.T) {
 				sqlStep("ACK ON w2 $p1", stringValue(m2[2].GetReceipt())),
 				sqlStep("DEFER ON w1 $p1 DELAY 1s", stringValue(m1[4].GetReceipt())),
 				sqlStep("TERM ON w1 $p1 REASON 'done'", stringValue(m1[3].GetReceipt())),
-				sqlStep("SEEK CONSUMER w2 TO LATEST"),
 			)
 			checkResult(t, "EMIT before settlements RETURNING _caused_by", resA[0], []*osmiav1.Column{
 				{Name: "tag", Type: "STRING"},
@@ -110,7 +109,7 @@ func TestCausedBySettlementActionsOrderAndExclusions(t *testing.T) {
 				values(stringValue("emit-first"), causedByArray(wantA...), boolValue(true)),
 			}, true)
 
-			// Batch B: settlements before EMIT using w2 deliveries after SEEK TO LATEST (emit two new events).
+			// Batch B: settlements before EMIT using newly emitted events delivered to w2.
 			cl.batch(t, sqlStep("EMIT INTO src (n) VALUES (10), (11)"))
 			cs2.credit(t, 2)
 			fresh := byNum(cs2.take(t, 2))

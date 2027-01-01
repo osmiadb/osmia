@@ -232,7 +232,6 @@ var singlePrivilegeWords = map[string]bool{
 	"EMIT":      true,
 	"SUBSCRIBE": true,
 	"CONSUME":   true,
-	"SEEK":      true,
 	"REDRIVE":   true,
 	"PAUSE":     true,
 	"TRIGGER":   true,

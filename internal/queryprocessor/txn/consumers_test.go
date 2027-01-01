@@ -19,17 +19,16 @@ import (
 
 // A transaction names each receipt once, whatever its kind and whatever the
 // statement: a second name of a receipt fails with INVALID_REQUEST and adds
-// nothing. Another token, another seek epoch, or another kind with the same
-// parts is another receipt.
+// nothing. Another token or another kind with the same parts is another
+// receipt.
 func TestATransactionNamesEachReceiptOnce(t *testing.T) {
 	tx := New(newSnapshot(7), &counter{}, request(t))
-	delivery := streamkey.Receipt{Kind: streamkey.ReceiptDelivery, ObjectID: 9, EventID: [16]byte{1}, SeekEpoch: 2, Token: streamkey.NewReceiptToken(5), Tenant: keyspace.ForTenant(typestest.TenantTypeID, "acme")}
+	delivery := streamkey.Receipt{Kind: streamkey.ReceiptDelivery, ObjectID: 9, EventID: [16]byte{1}, Token: streamkey.NewReceiptToken(5), Tenant: keyspace.ForTenant(typestest.TenantTypeID, "acme")}
 	scheduled := delivery
-	scheduled.Kind, scheduled.SeekEpoch = streamkey.ReceiptScheduled, 0
-	token, epoch := delivery, delivery
+	scheduled.Kind = streamkey.ReceiptScheduled
+	token := delivery
 	token.Token = streamkey.NewReceiptToken(token.Token.Raw() + 1)
-	epoch.SeekEpoch++
-	for _, r := range []streamkey.Receipt{delivery, scheduled, token, epoch} {
+	for _, r := range []streamkey.Receipt{delivery, scheduled, token} {
 		if err := tx.NameReceipt(r); err != nil {
 			t.Fatalf("the first name of the receipt %+v = %v", r, err)
 		}
@@ -37,8 +36,8 @@ func TestATransactionNamesEachReceiptOnce(t *testing.T) {
 	for _, r := range []streamkey.Receipt{delivery, scheduled} {
 		wantReason(t, "a second name of a receipt", tx.NameReceipt(r), reasons.InvalidRequest)
 	}
-	if len(tx.events.receipts) != 4 {
-		t.Errorf("the transaction holds %d receipts, want 4", len(tx.events.receipts))
+	if len(tx.events.receipts) != 3 {
+		t.Errorf("the transaction holds %d receipts, want 3", len(tx.events.receipts))
 	}
 }
 
@@ -46,7 +45,7 @@ func TestATransactionNamesEachReceiptOnce(t *testing.T) {
 // in the order of its statements, with no definition of their Streams.
 func TestTheSettlementsOfATransaction(t *testing.T) {
 	tx := New(newSnapshot(7), &counter{}, request(t))
-	ack := commitrequest.ConsumerSettle{Stream: 3, Consumer: 9, Tenant: keyspace.ForTenant(ids.TenantTypeID(typestest.TenantTypeID), "acme"), EventID: [16]byte{1}, SeekEpoch: 2, Token: 5, Action: commitrequest.SettleAck}
+	ack := commitrequest.ConsumerSettle{Stream: 3, Consumer: 9, Tenant: keyspace.ForTenant(ids.TenantTypeID(typestest.TenantTypeID), "acme"), EventID: [16]byte{1}, Token: 5, Action: commitrequest.SettleAck}
 	cancel := streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: 3, EventID: [16]byte{1}, Token: streamkey.NewReceiptToken(5), Tenant: keyspace.ForTenant(typestest.TenantTypeID, "acme")}
 	if _, err := tx.Emit(3, catalog.KindStream, "public.s", qualifiedIdent("public.s"), logentry.StreamEvent{}, commitrequest.Schedule{}, 10); err != nil {
 		t.Fatal(err)
@@ -67,11 +66,6 @@ func TestTheSettlementsOfATransaction(t *testing.T) {
 	if err := tx.Settle(term); err != nil {
 		t.Fatal(err)
 	}
-	epoch := ack
-	epoch.SeekEpoch++
-	if err := tx.Settle(epoch); err != nil {
-		t.Fatal(err)
-	}
 	if err := tx.Recount(); err != nil {
 		t.Error(err)
 	}
@@ -84,7 +78,6 @@ func TestTheSettlementsOfATransaction(t *testing.T) {
 		ack,
 		commitrequest.StreamCancel{Stream: 3, Tenant: keyspace.ForTenant(ids.TenantTypeID(typestest.TenantTypeID), "acme"), EventID: [16]byte{1}, Token: 5, Target: target},
 		term,
-		epoch,
 	}
 	if !reflect.DeepEqual(ops, want) {
 		t.Errorf("the operations are %+v, want %+v", ops, want)
@@ -147,61 +140,4 @@ func (c singleStream) Descriptor(id catalog.ObjectID) (catalog.Descriptor, bool,
 		return c.s, true, nil
 	}
 	return nil, false, nil
-}
-
-// A SEEK counts in the writes of its transaction what MaxWrites counts for
-// it, and one that takes the writes over their limit fails with
-// TX_TOO_LARGE and leaves no operation. The commit builds a SEEK of a
-// Consumer that the catalog of the commit has, among the operations in the
-// order of the statements, and fails with OBJECT_NOT_FOUND for a Consumer
-// that it does not have.
-func TestASeekCountsInTheWritesOfItsTransaction(t *testing.T) {
-	seek := commitrequest.ConsumerSeek{Stream: 3, Consumer: 9, Tenant: keyspace.ForTenant(ids.TenantTypeID(typestest.TenantTypeID), "acme"), To: commitrequest.SeekSeq, Seq: 7}
-	size, err := seek.MaxWrites()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, room := range []int{size, size - 1} {
-		tx := New(newSnapshot(7), &counter{}, request(t))
-		if _, err := tx.Emit(3, catalog.KindStream, "public.s", qualifiedIdent("public.s"), logentry.StreamEvent{}, commitrequest.Schedule{}, account.WritesMax-room); err != nil {
-			t.Fatal(err)
-		}
-		err := tx.Seek(seek, "public.c", qualifiedIdent("public.c"))
-		if room < size {
-			wantReason(t, "a SEEK over the writes", err, reasons.TxTooLarge)
-			if len(tx.events.ops) != 1 {
-				t.Errorf("a SEEK over the writes kept %d operations, want the event alone", len(tx.events.ops))
-			}
-			continue
-		}
-		if err != nil || tx.acct.Writes() != account.WritesMax {
-			t.Fatalf("a SEEK with %d bytes of room = %v with %d bytes of writes, want no error and %d bytes", room, err, tx.acct.Writes(), account.WritesMax)
-		}
-		if err := tx.Recount(); err != nil {
-			t.Error(err)
-		}
-		consumer := &catalog.Consumer{ID: 9, Stream: 3}
-		ops, _, err := tx.buildStreamOps(tx.snaps.PostStep(), withConsumer{singleStream{catalog.NewStream(3)}, consumer}, 0, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if want := []commitrequest.StreamOp{commitrequest.StreamEmit{Stream: 3, Name: qualifiedIdent("public.s"), Event: logentry.StreamEvent{}}, seek}; !reflect.DeepEqual(ops, want) {
-			t.Errorf("the operations are %+v, want %+v", ops, want)
-		}
-		_, _, err = tx.buildStreamOps(tx.snaps.PostStep(), singleStream{catalog.NewStream(3)}, 0, nil)
-		wantReason(t, "a SEEK of a dropped Consumer", err, reasons.ObjectNotFound)
-	}
-}
-
-// withConsumer is the catalog c with the Consumer d too.
-type withConsumer struct {
-	singleStream
-	d *catalog.Consumer
-}
-
-func (c withConsumer) Descriptor(id catalog.ObjectID) (catalog.Descriptor, bool, error) {
-	if id == c.d.ID {
-		return c.d, true, nil
-	}
-	return c.singleStream.Descriptor(id)
 }

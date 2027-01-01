@@ -398,7 +398,6 @@ func TestScheduleTicksRefuseWhatAScheduleDoesNotTake(t *testing.T) {
 			{"", "SELECT * FROM s", invalidRequest},
 			{"", "INSERT INTO dead_letters(s) (_last_error) VALUES ('x')", notFoundOf("CONSUMER", "public.s")},
 			{"", "SELECT * FROM scheduled_events(s)", notFoundOf("STREAM", "public.s")},
-			{"", "SEEK CONSUMER s TO LATEST", notFoundOf("CONSUMER", "public.s")},
 			{"", "TRUNCATE STREAM s", notFoundOf("STREAM", "public.s")},
 			{"", "TRUNCATE QUEUE s", notFoundOf("QUEUE", "public.s")},
 			{"x", "TRIGGER SCHEDULE s", invalidRequest},

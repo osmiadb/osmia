@@ -68,7 +68,7 @@ func TestAuthKeysAndRecordsRoundTrip(t *testing.T) {
 		{Role: role, Privilege: authz.PrivSelect, Target: TableGrantTarget(mustValidName(t, "billing"), mustValidName(t, "invoices"))},
 		{Role: role, Privilege: authz.PrivEmitAsync, Target: StreamGrantTarget(mustValidName(t, "billing"), mustValidName(t, "events"))},
 		{Role: role, Privilege: authz.PrivRedrive, Target: QueueGrantTarget(mustValidName(t, "billing"), mustValidName(t, "jobs"))},
-		{Role: role, Privilege: authz.PrivSeek, Target: ConsumerGrantTarget(mustValidName(t, "billing"), mustValidName(t, "worker"))},
+		{Role: role, Privilege: authz.PrivConsume, Target: ConsumerGrantTarget(mustValidName(t, "billing"), mustValidName(t, "worker"))},
 		{Role: role, Privilege: authz.PrivTrigger, Target: ScheduleGrantTarget(mustValidName(t, "billing"), mustValidName(t, "daily"))},
 	}
 	for _, g := range grants {

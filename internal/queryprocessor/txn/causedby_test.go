@@ -58,13 +58,12 @@ func newCausedByFixture(t *testing.T) (*Tx, causedByCatalog, keyspace.Tenant, De
 
 func settleOf(id byte, consumer uint64, kt keyspace.Tenant, action commitrequest.SettleAction, token uint64) commitrequest.ConsumerSettle {
 	return commitrequest.ConsumerSettle{
-		Stream:    3,
-		Consumer:  catalog.ObjectID(consumer),
-		Tenant:    kt,
-		EventID:   [16]byte{id},
-		SeekEpoch: 1,
-		Token:     token,
-		Action:    action,
+		Stream:   3,
+		Consumer: catalog.ObjectID(consumer),
+		Tenant:   kt,
+		EventID:  [16]byte{id},
+		Token:    token,
+		Action:   action,
 	}
 }
 
@@ -130,9 +129,6 @@ func TestCausedByOrderIndependenceActionFilterAndDedup(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err := take.Take(commitrequest.DeadLetter{EventID: [16]byte{0x92}}); err != nil {
-				t.Fatal(err)
-			}
-			if err := tx.Seek(commitrequest.ConsumerSeek{Stream: 3, Consumer: 9, Tenant: kt, To: commitrequest.SeekSeq, Seq: 1}, "public.c", qualifiedIdent("public.c")); err != nil {
 				t.Fatal(err)
 			}
 			if err := tx.Settle(settleOf(0x93, 9, kt, commitrequest.SettleExtend, 1)); err != nil {

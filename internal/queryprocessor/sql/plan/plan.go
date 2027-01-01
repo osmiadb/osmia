@@ -14,7 +14,7 @@ import (
 // *Delete, *TruncateTable, *SetAutoIncrement, *PurgeTenant, *FenceTenant, *UnfenceTenant,
 // *CreateSchema, *DropSchema, *CreateTable, *AlterTable, *DropTable, *CreateStream, *AlterStream,
 // *DropStream, *TruncateStream, *Emit, *Cancel, *TriggerSchedule, *Settle,
-// *InsertDeadLetters, *Redrive, *DeleteDeadLetters, *SeekConsumer,
+// *InsertDeadLetters, *Redrive, *DeleteDeadLetters,
 // *CreateConsumer, *AlterConsumer, *DropConsumer, *CreateSchedule,
 // *AlterSchedule, *DropSchedule, or *Nothing.
 type Plan interface {
@@ -504,9 +504,6 @@ func build(s bind.Statement, b *builder) Plan {
 		},
 		DeleteDeadLetters: func(s *bind.DeleteDeadLetters) Plan {
 			return &DeleteDeadLetters{Subplans: b.nested(s.Nested), DeadLetterMatch: deadLetterMatch(s.DeadLetterMatch), Returning: returningOf(s.Returning)}
-		},
-		SeekConsumer: func(s *bind.SeekConsumer) Plan {
-			return &SeekConsumer{Subplans: b.nested(s.Nested), Consumer: s.Consumer, Schema: s.Schema, Object: s.Object, NameIdent: s.NameIdent, To: s.To, Value: s.Value.AsOptEval()}
 		},
 		CreateConsumer:    func(s *bind.CreateConsumer) Plan { return &CreateConsumer{*s} },
 		AlterConsumer:     func(s *bind.AlterConsumer) Plan { return &AlterConsumer{*s} },

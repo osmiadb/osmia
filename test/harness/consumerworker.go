@@ -56,9 +56,7 @@ import (
 //     event of cw.job, whatever its type: the cause of its failure was
 //     fixed before the REDRIVE.
 //
-// A worker counts its ACKs of each event for each SEEK of the tenant of the
-// event, by the epoch that the receipt names: after the SEEK, the worker
-// processes the event again.
+// A worker tracks its ACKs of each event by event ID (ackKey).
 //
 // In one run on a server in redriveProbeOneIn, one worker of c_fan
 // (consumerProbeWorker), in the first life, REDRIVEs the DLQ of a tenant
@@ -253,17 +251,11 @@ type consumeConn struct {
 	term         consumeTerm
 }
 
-// openConsume opens the stream number n of a worker of the Consumer or the
+// openConsumeWith opens the stream number n of a worker of the Consumer or the
 // Queue consumer through db, for the tenant ref oneTenant alone, or for
-// every tenant for "", with consumerWindow credits, and starts its reader.
-// The stream ends at once when the server does not answer.
-func openConsume(ctx context.Context, db osmiav1connect.DatabaseServiceClient, consumer, oneTenant string, n int) (*consumeConn, error) {
-	return openConsumeWith(ctx, db, consumer, oneTenant, n, workload.ConsumerWindow, nil)
-}
-
-// openConsumeWith opens a stream of Consume as openConsume does, with
-// credits credits in place of consumerWindow, validates SubscribeResult
+// every tenant for "", with credits credits, validates SubscribeResult
 // framing strictly, and invokes onSub once when SubscribeResult arrives.
+// The stream ends at once when the server does not answer.
 func openConsumeWith(ctx context.Context, db osmiav1connect.DatabaseServiceClient, consumer, oneTenant string, n int, credits uint32, onSub func(*osmiav1.SubscribeResult)) (*consumeConn, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	stream, err := db.Consume(ctx)
@@ -455,9 +447,8 @@ type consumerWorker struct {
 	markers   int64
 	kept      []keptDelivery
 	// acked holds the number of the times that the worker processed each
-	// event with an ACK, for each SEEK of its tenant (ackKey), so that a
-	// worker that gets an event again after its ACK processes it once more,
-	// and not without end.
+	// event with an ACK (ackKey), so that a worker that gets an event again
+	// after its ACK processes it once more, and not without end.
 	acked map[string]int
 	taken int
 	// termed holds the number of the TERMs of the worker that succeeded, by

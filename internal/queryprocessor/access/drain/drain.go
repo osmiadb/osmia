@@ -24,18 +24,15 @@
 // DELETE FROM dead_letters() and REDRIVE take the events that they name
 // from a DLQ, REDRIVE gives them back to their Consumer, an ACK finishes
 // its event, a TERM moves a waiting event to the DLQ, and a CANCEL removes
-// its event. An EMIT and an INSERT INTO dead_letters() each take the next
-// sequence number of their Stream. The receipts of an ACK, a TERM, and a
-// CANCEL count as valid: a commit with a receipt that is not fails anyway.
+// its event. The receipts of an ACK, a TERM, and a CANCEL count as valid: a
+// commit with a receipt that is not fails anyway.
 //
-// A NAK, a DEFER, and a SEEK of the tenant have an effect that Check does
-// not know: a NAK or a DEFER moves its event to the DLQ or not by the
-// counts of its deliveries, and a SEEK gives the Consumer the events after
-// its place. After one of them, Check skips the failure and the commit
-// decides, until a later PURGE TENANT FORCE of the tenant removes its
-// effect. A PURGE TENANT without FORCE does not: the commit can fail at it.
-// The reads of the counts are no reads of the transaction: PURGE TENANT
-// reads no range.
+// A NAK and a DEFER of the tenant have an effect that Check does not know:
+// they move their event to the DLQ or not by the counts of its deliveries.
+// After one of them, Check skips the failure and the commit decides, until a
+// later PURGE TENANT FORCE of the tenant removes its effect. A PURGE TENANT
+// without FORCE does not: the commit can fail at it. The reads of the counts
+// are no reads of the transaction: PURGE TENANT reads no range.
 package drain
 
 import (
@@ -67,26 +64,23 @@ type Reader interface {
 
 // drainConsumer is a Consumer or a Queue whose events have the tenant type
 // that a PURGE TENANT checks, with its Stream: the Queue itself for a
-// Queue. meta is its state on the shard, and stats the counts of the
-// tenant in it, which decide whether it takes an event that becomes
-// visible.
+// Queue. meta is its state on the shard, which decides whether it takes an
+// event that becomes visible.
 type drainConsumer struct {
 	id, stream catalog.ObjectID
 	queue      bool
 	meta       consumerkey.ConsumerShardMeta
-	stats      consumerkey.ConsumerTenantStats
 }
 
 // takes reports whether c takes the event of the tenant with the
-// visible_at at and the sequence number seq that becomes visible.
-func (c *drainConsumer) takes(at ids.EpochMicros, seq uint64) bool {
-	return c.queue || c.stats.TakesVisible(c.meta, math.MaxInt64, at, ids.StreamSeq(seq))
+// visible_at at that becomes visible.
+func (c *drainConsumer) takes(at ids.EpochMicros) bool {
+	return c.queue || c.meta.Takes(at)
 }
 
 // drainState is the events of a tenant that are not finished, as the
 // statement of a PURGE TENANT counts them: by Consumer or Queue, by Stream
-// or Queue, and in the outbox. A count does not go below 0. nextSeq is the
-// sequence number of the next event of each Stream, and unsure is true
+// or Queue, and in the outbox. A count does not go below 0. unsure is true
 // after an operation whose effect Check does not know.
 type drainState struct {
 	consumers []*drainConsumer
@@ -94,41 +88,34 @@ type drainState struct {
 	dlq       map[catalog.ObjectID]uint64
 	scheduled map[catalog.ObjectID]uint64
 	outbox    uint64
-	nextSeq   map[catalog.ObjectID]uint64
 	unsure    bool
 }
 
-// clear removes every event of the tenant, with the state of the tenant in
-// each Consumer. It leaves unsure as it is.
+// clear removes every event of the tenant. It leaves unsure as it is.
 func (d *drainState) clear() {
 	clear(d.pending)
 	clear(d.dlq)
 	clear(d.scheduled)
 	d.outbox = 0
-	for _, c := range d.consumers {
-		c.stats = consumerkey.ConsumerTenantStats{}
-	}
 }
 
-// truncate removes the events of the Stream or the Queue s, with the state
-// of the tenant in its Consumers.
+// truncate removes the events of the Stream or the Queue s.
 func (d *drainState) truncate(s catalog.ObjectID) {
 	delete(d.scheduled, s)
 	for _, c := range d.consumers {
 		if c.stream == s {
 			delete(d.pending, c.id)
 			delete(d.dlq, c.id)
-			c.stats = consumerkey.ConsumerTenantStats{}
 		}
 	}
 }
 
 // becomeVisible makes the event of the tenant in the Stream or the Queue s
-// with the visible_at at and the sequence number seq wait for each
-// Consumer of s that takes it, or for the Queue s.
-func (d *drainState) becomeVisible(s catalog.ObjectID, at ids.EpochMicros, seq uint64) {
+// with the visible_at at wait for each Consumer of s that takes it, or for
+// the Queue s.
+func (d *drainState) becomeVisible(s catalog.ObjectID, at ids.EpochMicros) {
 	for _, c := range d.consumers {
-		if c.stream == s && c.takes(at, seq) {
+		if c.stream == s && c.takes(at) {
 			d.pending[c.id]++
 		}
 	}
@@ -207,8 +194,6 @@ func Check(r Reader, c catalog.Reader, ops []txn.DrainOp, tn tenant.Key) error {
 			return struct{}{}
 		},
 		Emit: func(op txn.DrainEmit) struct{} {
-			seq := d.nextSeq[op.Stream]
-			d.nextSeq[op.Stream]++
 			if op.Tenant != kt {
 				return struct{}{}
 			}
@@ -216,11 +201,10 @@ func Check(r Reader, c catalog.Reader, ops []txn.DrainOp, tn tenant.Key) error {
 				d.scheduled[op.Stream]++
 				return struct{}{}
 			}
-			d.becomeVisible(op.Stream, now, seq)
+			d.becomeVisible(op.Stream, now)
 			return struct{}{}
 		},
 		InsertDLQ: func(op txn.DrainInsertDLQ) struct{} {
-			d.nextSeq[op.Stream]++
 			if op.Tenant == kt {
 				d.dlq[op.Consumer]++
 			}
@@ -262,12 +246,6 @@ func Check(r Reader, c catalog.Reader, ops []txn.DrainOp, tn tenant.Key) error {
 				}
 			case commitrequest.SettleExtend:
 			case commitrequest.SettleNak, commitrequest.SettleDefer:
-				d.unsure = true
-			}
-			return struct{}{}
-		},
-		Seek: func(op txn.DrainSeek) struct{} {
-			if op.Tenant == kt {
 				d.unsure = true
 			}
 			return struct{}{}
@@ -326,7 +304,6 @@ func snapshotDrain(r Reader, c catalog.Reader, tn tenant.Key, now ids.EpochMicro
 		pending:   map[catalog.ObjectID]uint64{},
 		dlq:       map[catalog.ObjectID]uint64{},
 		scheduled: map[catalog.ObjectID]uint64{},
-		nextSeq:   map[catalog.ObjectID]uint64{},
 	}
 	var events []catalog.ObjectID
 	for _, s := range streams {
@@ -366,30 +343,19 @@ func snapshotDrain(r Reader, c catalog.Reader, tn tenant.Key, now ids.EpochMicro
 		if !found {
 			continue
 		}
-		if cons.stats, err = consumerkey.DecodeConsumerTenantStats(v); err != nil {
-			return nil, err
-		}
-		d.pending[cons.id] = cons.stats.PendingCount() + cons.stats.InProcess()
-		d.dlq[cons.id] = cons.stats.DLQCount
-	}
-	for _, s := range events {
-		v, found, err := r.Lookup(streamkey.StreamShardStatsKey(s))
+		stats, err := consumerkey.DecodeConsumerTenantStats(v)
 		if err != nil {
 			return nil, err
 		}
-		d.nextSeq[s] = 1
-		if found {
-			shard, err := streamkey.DecodeStreamShardStats(v)
-			if err != nil {
-				return nil, err
-			}
-			d.nextSeq[s] = uint64(shard.NextSeq)
-		}
+		d.pending[cons.id] = stats.PendingCount() + stats.InProcess()
+		d.dlq[cons.id] = stats.DLQCount
+	}
+	for _, s := range events {
 		key, err := streamkey.StreamTenantStatsKey(s, kt)
 		if err != nil {
 			return nil, err
 		}
-		v, found, err = r.Lookup(key)
+		v, found, err := r.Lookup(key)
 		if err != nil {
 			return nil, err
 		}
@@ -474,12 +440,12 @@ func promoteDue(r Reader, d *drainState, s catalog.ObjectID, kt keyspace.Tenant,
 		return err
 	}
 	return r.LookupRange(span.Start, end, func(key, _ []byte) error {
-		_, _, at, seq, err := streamkey.DecodeStreamSchedByTimeKey(key)
+		_, _, at, _, err := streamkey.DecodeStreamSchedByTimeKey(key)
 		if err != nil {
 			return err
 		}
 		take(d.scheduled, s, 1)
-		d.becomeVisible(s, at, uint64(seq))
+		d.becomeVisible(s, at)
 		return nil
 	})
 }

@@ -82,7 +82,7 @@ func TestReadConsumerTenantsFindsEachTenantOnce(t *testing.T) {
 	s.owner(both, 1, streamkey.StreamOwnerConsumer(id))
 	s.stats(id, both, consumerkey.ConsumerTenantStats{OutOfStream: consumerkey.ConsumerBandCounts{DeferredCount: 1}})
 	s.live(done, 30)
-	s.stats(id, done, consumerkey.ConsumerTenantStats{SeekEpoch: 4})
+	s.stats(id, done, consumerkey.ConsumerTenantStats{})
 	s.owner(others, 2, streamkey.StreamOwnerConsumer(other))
 	s.stats(other, others, consumerkey.ConsumerTenantStats{DLQCount: 1})
 
@@ -162,7 +162,7 @@ func TestReadQueueTenantsFindsEachTenantOnce(t *testing.T) {
 	s.owner(both, 1, streamkey.StreamOwnerConsumer(id))
 	s.stats(id, both, consumerkey.ConsumerTenantStats{InStream: consumerkey.ConsumerBandCounts{DeliveringCount: 1}, DLQCount: 1})
 	s.owner(done, 30, streamkey.StreamOwnerConsumer(id))
-	s.stats(id, done, consumerkey.ConsumerTenantStats{SeekEpoch: 4})
+	s.stats(id, done, consumerkey.ConsumerTenantStats{})
 
 	read := func(tn tenant.Key) map[string]QueueTenant {
 		t.Helper()

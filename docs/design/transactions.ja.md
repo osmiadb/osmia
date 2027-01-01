@@ -43,7 +43,7 @@
 | `REDRIVE`、`DELETE FROM dead_letters()` | `WHERE` で読んだ DLQ の範囲 |
 | 決着、`RECEIPT` を指定した `CANCEL` | 含めない。`receipt` が有効であることを、コミットのときに確かめる |
 | `NAMED` を指定した `CANCEL` | その名前。その名前の、まだ見えていないイベントを読んだとみなす。その名前のイベントが、足される、取り消される、見えるようになる、`Extend` で延ばされることを、書き込みとして数える |
-| `SEEK`、`TRUNCATE`、`PURGE TENANT` | 含めない。コミットの時点の状態に対して働く |
+| `TRUNCATE`、`PURGE TENANT` | 含めない。コミットの時点の状態に対して働く |
 | `FENCE TENANT`、`UNFENCE TENANT` | そのテナントの Fence 状態のキー |
 | DDL、認証・権限の文 | 変える定義と、実行のときに確かめた条件。条件とは、名前が使われていないこと、依存するものが残っていないこと、`DROP` 対象のテーブルに未完了のジョブがないこと（[削除](schema-changes.ja.md#削除)）、などである |
 

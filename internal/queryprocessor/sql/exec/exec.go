@@ -215,8 +215,8 @@ type StreamStager interface {
 	TruncateQueue(id catalog.ObjectID, name string, nameIdent dberr.Ident, tn tenant.Key)
 }
 
-// ConsumerDMLContext is the write capability for Consumer settlement, DLQ, and
-// seek statements.
+// ConsumerDMLContext is the write capability for Consumer settlement and DLQ
+// statements.
 type ConsumerDMLContext interface {
 	// Settle settles the delivery that s names at the commit, where the
 	// Adjudicator checks that the delivery is still in progress.
@@ -231,9 +231,6 @@ type ConsumerDMLContext interface {
 	// does, and counts it in the writes of the transaction. It returns the
 	// index of the event among the events of the transaction, as Emit does.
 	InsertDeadLetter(o txn.DeadLetterOwner, op commitrequest.ConsumerInsertDLQ) (int, error)
-	// Seek moves the Consumer of s, whose name with its namespace is name,
-	// for the tenant of the transaction, as s says, at the commit.
-	Seek(s commitrequest.ConsumerSeek, name string, nameIdent dberr.Ident) error
 }
 
 // CatalogDDLContext is the write capability for catalog DDL statements.
@@ -1140,8 +1137,6 @@ func execute(tx Txn, r *run, p plan.Plan, env *bind.Env) (Result, error) {
 			return Result{}, err
 		}
 		return returnedRows(acct, p.Returning, Result{MatchedCount: opt.Some(n), ChangedCount: opt.Some(n)}, rows, env)
-	case *plan.SeekConsumer:
-		return Result{}, newConsumerDML(tx, r).seek(p, env)
 	case *plan.CreateConsumer:
 		return ddlExecutor{tx: tx}.createConsumer(p)
 	case *plan.AlterConsumer:

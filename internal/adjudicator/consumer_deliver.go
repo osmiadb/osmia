@@ -79,7 +79,7 @@ func (d *consumerDeliverer) redeliver(c *runConsumer, t *runCTenant, b consumerk
 		f.DeliverCount++
 	}
 	f.State, f.DueAt, f.AckWaitMicros, f.DeliveredAt = consumerkey.StateDelivering, d.core.now.Add(c.def.AckWaitMicros), c.def.AckWaitMicros, d.core.now
-	f.Token, f.ReceiptSeekEpoch = randomUint64(), t.stats.SeekEpoch
+	f.Token = randomUint64()
 	if _, ab, ok := d.core.putActive(c, t, b, id, f, &old, activeTimerStart).Unwrap(); !ok {
 		return ab.Into[struct{}]()
 	}
@@ -102,7 +102,7 @@ func (d *consumerDeliverer) deliverPending(c *runConsumer, t *runCTenant, b cons
 	}
 	f := consumerkey.ConsumerInflight{
 		Event: p.Event, State: consumerkey.StateDelivering, DueAt: d.core.now.Add(c.def.AckWaitMicros), Place: pos,
-		AckWaitMicros: c.def.AckWaitMicros, DeliveredAt: d.core.now, Token: randomUint64(), ReceiptSeekEpoch: t.stats.SeekEpoch,
+		AckWaitMicros: c.def.AckWaitMicros, DeliveredAt: d.core.now, Token: randomUint64(),
 		DeliverCount: p.DeliverCount + 1, DeferCount: p.DeferCount, RedriveCount: p.RedriveCount, FromRedrive: p.FromRedrive, LastError: p.LastError,
 	}
 	if orderingKey, ok := f.Event.OrderingKey.Get(); ok {
@@ -129,7 +129,7 @@ func (d *consumerDeliverer) deliverPending(c *runConsumer, t *runCTenant, b cons
 // the record f, for the answer.
 func (d *consumerDeliverer) delivered(c *runConsumer, t *runCTenant, id [16]byte, f consumerkey.ConsumerInflight) error {
 	receipt, err := streamkey.EncodeReceipt(streamkey.Receipt{
-		Kind: streamkey.ReceiptDelivery, ObjectID: c.id, EventID: id, SeekEpoch: f.ReceiptSeekEpoch, Token: streamkey.NewReceiptToken(f.Token), Tenant: t.tenant,
+		Kind: streamkey.ReceiptDelivery, ObjectID: c.id, EventID: id, Token: streamkey.NewReceiptToken(f.Token), Tenant: t.tenant,
 	})
 	if err != nil {
 		return err
@@ -174,12 +174,10 @@ func (c *runConsumer) skipOf(part string) []byte {
 // bandScan is the scan of the events of one band of a tenant that wait for
 // a delivery: the keys that it read and did not pass yet, and the key from
 // which the range goes on after them, or nil at its end. from is where the
-// scan starts, before its first read. gate is the seekGate of the band, or
-// nil.
+// scan starts, before its first read.
 type bandScan struct {
 	band    consumerkey.ConsumerBand
 	from    []byte
-	gate    []byte
 	loaded  bool
 	entries []commitrequest.KeyValue
 	next    []byte
@@ -192,8 +190,7 @@ func (s *bandScan) unread() bool {
 
 // scanHead returns the first key of s that the scan did not pass, which it
 // reads from the range of the band of t when it passed every key that it
-// read. The returned kvstage.Step[bool] is false at the end of the range, or after
-// the gate of s.
+// read. The returned kvstage.Step[bool] is false at the end of the range.
 func (d *consumerDeliverer) scanHead(t *runCTenant, s *bandScan) (commitrequest.KeyValue, kvstage.Step[bool]) {
 	var kv commitrequest.KeyValue
 	for s.unread() {
@@ -210,10 +207,7 @@ func (d *consumerDeliverer) scanHead(t *runCTenant, s *bandScan) (commitrequest.
 	if len(s.entries) == 0 {
 		return kv, kvstage.Ready(false)
 	}
-	if e := s.entries[0]; s.gate == nil || bytes.Compare(e.Key, s.gate) <= 0 {
-		return e, kvstage.Ready(true)
-	}
-	return kv, kvstage.Ready(false)
+	return s.entries[0], kvstage.Ready(true)
 }
 
 // atBand returns key, a key of the events of t that wait for a delivery in
@@ -239,34 +233,23 @@ const lockLookahead = 4
 // ordering key no event in process holds, with its band. It scans the two
 // bands together in the order of the places, from the place of start, and
 // stops at the first event with a later place than bound when bound is not
-// nil. While the SEEK of t gives events in later entries, an event of
-// either band after the place of the cursor of its backfill waits for them:
-// the scan of each band stops there (seekGate), so that its cursor never
-// passes an event that waits. On an ordering-key lock miss, it inspects at
-// most min(lockLookahead*max(1, t.lockReads), walkWindow) already-loaded
-// pending entries per band, stopping at s.gate and bound, only to add wants
-// for their ordering-key locks without advancing the scan or counters; a
-// corrupt entry key (when bound is not nil) or value in that range, or a
-// lock-key fault, faults the decision. nextSkip is the cursor of the scan, a
-// key of the band in the Stream: every event of either band whose place is
-// before it has an ordering key that an event in process holds. A scan that
-// reached the keys of the decision pauses once it read one key, so that each
-// decision moves the cursor.
+// nil. On an ordering-key lock miss, it inspects at most
+// min(lockLookahead*max(1, t.lockReads), walkWindow) already-loaded pending
+// entries per band, stopping at bound, only to add wants for their
+// ordering-key locks without advancing the scan or counters; a corrupt entry
+// key (when bound is not nil) or value in that range, or a lock-key fault,
+// faults the decision. nextSkip is the cursor of the scan, a key of the band
+// in the Stream: every event of either band whose place is before it has an
+// ordering key that an event in process holds. A scan that reached the keys of
+// the decision pauses once it read one key, so that each decision moves the
+// cursor.
 func (d *consumerDeliverer) unlockedHead(c *runConsumer, t *runCTenant, start []byte, bound *consumerkey.ConsumerQueuePos) (b consumerkey.ConsumerBand, kv commitrequest.KeyValue, nextSkip []byte, step kvstage.Step[scanResult]) {
-	gate, err := seekGate(c, t)
-	if err != nil {
-		return 0, kv, nil, kvstage.Fault[scanResult](err)
-	}
 	var scans []*bandScan
 	for _, b := range bands {
 		if t.stats.Band(b).PendingCount == 0 {
 			continue
 		}
-		s := &bandScan{band: b, from: t.atBand(b, start)}
-		if gate != nil {
-			s.gate = t.atBand(b, gate)
-		}
-		scans = append(scans, s)
+		scans = append(scans, &bandScan{band: b, from: t.atBand(b, start)})
 	}
 	skip := start
 	n := len(t.keys.PendingSpan(consumerkey.BandInStream).Start)
@@ -322,9 +305,6 @@ func (d *consumerDeliverer) unlockedHead(c *runConsumer, t *runCTenant, start []
 				ahead := min(lockLookahead*max(1, t.lockReads), walkWindow)
 				for _, s := range scans {
 					for _, e := range s.entries[:min(len(s.entries), ahead)] {
-						if s.gate != nil && bytes.Compare(e.Key, s.gate) > 0 {
-							break
-						}
 						if bound != nil {
 							_, _, _, place, _, err := consumerkey.DecodeConsumerPendingKey(e.Key)
 							if err != nil {
@@ -363,23 +343,6 @@ func (d *consumerDeliverer) unlockedHead(c *runConsumer, t *runCTenant, start []
 		return foundBand, *found, t.atBand(consumerkey.BandInStream, found.Key), kvstage.Ready(scanFound)
 	}
 	return 0, kv, skip, kvstage.Ready(scanNone)
-}
-
-// seekGate returns, as a key of the band in the Stream, the last place of
-// the events of t, a tenant of c, that wait for a delivery in either band
-// and that a delivery can take while the SEEK of t gives events in later
-// entries: the events at the place of the cursor of its backfill or before
-// it. The events after it, which became visible or came back from the DLQ
-// after the SEEK, have later places, and wait until the backfill ends, so
-// that the tenant and each ordering key deliver in the order of the places.
-// It returns nil when t has no such backfill.
-func seekGate(c *runConsumer, t *runCTenant) ([]byte, error) {
-	backfill, ok := t.stats.SeekBackfill.Get()
-	if !ok {
-		return nil, nil
-	}
-	pos := consumerkey.ConsumerQueuePos{Stamp: backfill.Stamp, QueuedAt: backfill.At, EnqueueSeq: consumerkey.EnqueueSeq(backfill.Seq)}
-	return consumerkey.ConsumerPendingKey(c.id, t.tenant, consumerkey.BandInStream, pos, [16]byte(bytes.Repeat([]byte{0xff}, 16)))
 }
 
 // fromWindow returns the keys of the range of the kind k of t from the key

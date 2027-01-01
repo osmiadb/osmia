@@ -147,7 +147,7 @@ func TestQueueStreamDDLCreate(t *testing.T) {
 }
 
 // A Consumer receives the events of a Stream: CREATE CONSUMER ... ON a
-// Queue and SEEK CONSUMER of a Queue fail with OBJECT_NOT_FOUND. START AT
+// Queue fails with OBJECT_NOT_FOUND. START AT
 // comes before SET, which takes neither filter nor start_at, and
 // takes no settings without SET. A Consumer of a Stream with TENANT KEY
 // takes max_delivering_per_tenant from 1 to 1,000, and a Consumer of a Stream
@@ -214,7 +214,13 @@ func TestQueueStreamDDLConsumers(t *testing.T) {
 			} {
 				cl.execDDLFails(t, sqlSyntaxAt(sql, "("), sqlStep(sql))
 			}
-			cl.fails(t, notFoundOf("CONSUMER", "public.jobs"), sqlStep("SEEK CONSUMER jobs TO EARLIEST"))
+			for _, sql := range []string{
+				"SEEK CONSUMER jobs TO EARLIEST",
+				"GRANT SEEK ON CONSUMER public.jobs TO r",
+				"REVOKE SEEK ON CONSUMER public.jobs FROM r",
+			} {
+				cl.fails(t, sqlSyntaxAt(sql, "SEEK"), sqlStep(sql))
+			}
 		},
 	})
 }

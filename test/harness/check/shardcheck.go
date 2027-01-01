@@ -65,15 +65,11 @@ func isShardStreamKey(key []byte) bool {
 // consumerShardKeyTenant returns the tenant that key names after its mark,
 // when key is a key of the state of a Consumer with the prefix of no tenant
 // that belongs to a tenant: the key of the oldest event of the DLQ of the
-// tenant, the key of the tenant among the tenants whose SEEK goes on, or the
-// key of the earliest waiting event of the tenant. what names the key for a
-// message.
+// tenant, or the key of the earliest waiting event of the tenant. what names
+// the key for a message.
 func consumerShardKeyTenant(key []byte) (tn keyspace.Tenant, what string, ok bool) {
 	if _, _, tn, err := consumerkey.DecodeConsumerDLQAgeKey(key); err == nil {
 		return tn, "DLQ age", true
-	}
-	if _, tn, err := consumerkey.DecodeConsumerSeekKey(key); err == nil {
-		return tn, "SEEK backfill", true
 	}
 	if _, _, tn, err := consumerkey.DecodeConsumerWaitDueKey(key); err == nil {
 		return tn, "earliest waiting event", true

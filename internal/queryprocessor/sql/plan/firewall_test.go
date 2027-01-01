@@ -123,7 +123,6 @@ func TestExportedPlanStructsCarryNoBoundASTOrNested(t *testing.T) {
 		reflect.TypeFor[DropConsumer](),
 		// consumer_dml.go
 		reflect.TypeFor[Settle](),
-		reflect.TypeFor[SeekConsumer](),
 		// deadletters.go
 		reflect.TypeFor[DeadLetterKeys](),
 		reflect.TypeFor[DeadLetterScan](),

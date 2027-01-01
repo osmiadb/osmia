@@ -321,29 +321,3 @@ func TestLookaheadStopsAtTheRedelivery(t *testing.T) {
 		t.Fatalf("deliveries=%+v, want redelivery of %x", ans.Deliveries, ds[2].EventID)
 	}
 }
-
-func TestLookaheadStopsAtTheGate(t *testing.T) {
-	c := testConsumer(1, 1)
-	n := commitrequest.MaxSeekEvents() + 10
-	c.MaxInflight = uint64(n)
-	c.MaxInflightPerTenant = uint64(n)
-	c.AckWaitMicros = ids.DurationMicros((2 * time.Hour).Microseconds())
-	e := newConsumerEnvWithCache(newTestSet().add(c), maxStreamCacheBytes)
-	emitPrefixedKeys(t, e, c, "t1", "k", n)
-	ds := deliverAll(e, t, c, n)
-	e.settleAll(t, c, commitrequest.SettleAck, ds...)
-	e.clk.add(time.Second)
-	e.mustCommit(t, seekOf(c, "t1", commitrequest.SeekEarliest, 0, 0))
-	e.clk.add(time.Second)
-	e.mustCommit(t, e.event(c.Stream, "t1", "newer"))
-	deliverAll(e, t, c, commitrequest.MaxSeekEvents()-1)
-	corruptPendingValue(t, e, c, "t1", "newer")
-
-	ans, err := e.commitOps(t, commitrequest.ConsumerDeliver{Stream: c.Stream, Consumer: c.ID, Max: 1})
-	if err != nil || ans.Kind != Committed || len(ans.Deliveries) != 1 {
-		t.Fatalf("ConsumerDeliver before gate = %+v, %v, want Committed with 1 delivery", ans, err)
-	}
-	if got, ok := ans.Deliveries[0].OrderingKey.Get(); ok && got == "newer" {
-		t.Fatalf("delivered event past gate with ordering key %q", got)
-	}
-}

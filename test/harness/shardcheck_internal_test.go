@@ -203,10 +203,6 @@ func TestCheckShardPlacementReportsMisplacedStreamAndScheduleState(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	consSeekKey, err := consumerkey.ConsumerSeekKey(99, keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), tn))
-	if err != nil {
-		t.Fatal(err)
-	}
 	streamEndKey := streamkey.StreamEndKey(keepID)
 	streamMetaKey := streamkey.StreamShardStatsKey(keepID)
 	scheduleStateKey := streamkey.ScheduleStateKey(77)
@@ -245,7 +241,6 @@ func TestCheckShardPlacementReportsMisplacedStreamAndScheduleState(t *testing.T)
 	honest[ids.ShardID(string(shardmap.GlobalID))].Tables[string(consShardMetaKey)] = "x"
 	honest["shard_1"].Tables[string(consShardMetaKey)] = "x"
 	honest[rightTenantShard].Tables[string(consDLQAgeKey)] = "x"
-	honest[rightTenantShard].Tables[string(consSeekKey)] = ""
 	honest[rightTenantShard].Tables[string(consWaitKey)] = ""
 	honest[ids.ShardID(string(shardmap.GlobalID))].Tables[string(streamEndKey)] = "x"
 	honest[ids.ShardID(string(shardmap.GlobalID))].Tables[string(streamMetaKey)] = "x"
@@ -286,10 +281,6 @@ func TestCheckShardPlacementReportsMisplacedStreamAndScheduleState(t *testing.T)
 		l5 := baseLayers()
 		l5[ids.ShardID(string(shardmap.MetaID))].Tables[string(consDLQAgeKey)] = "x"
 		assertSH1(t, check.CheckShardPlacement(l5, nil), "consumer_state DLQ age")
-
-		l6 := baseLayers()
-		l6[wrongTenantShard].Tables[string(consSeekKey)] = ""
-		assertSH1(t, check.CheckShardPlacement(l6, nil), "consumer_state SEEK backfill")
 
 		l7 := baseLayers()
 		l7[wrongTenantShard].Tables[string(consWaitKey)] = ""
@@ -339,7 +330,6 @@ func TestCheckShardPlacementReportsMisplacedStreamAndScheduleState(t *testing.T)
 			func() ([]byte, error) { return keyspace.IdempotencyKeyPrefix(kt) },
 			func() ([]byte, error) { return streamkey.StreamEventPrefix(keepID, kt) },
 			func() ([]byte, error) { return consumerkey.ConsumerStatePrefix(99, kt) },
-			func() ([]byte, error) { return consumerkey.ConsumerSeekKey(99, kt) },
 		} {
 			k, err := f()
 			if err != nil {
@@ -366,7 +356,7 @@ func TestCheckShardPlacementReportsMisplacedStreamAndScheduleState(t *testing.T)
 			t.Fatalf("CheckShardPlacement reported %v for the keys of the tenant type %d on its shard %q, want none", vs, otherType, right)
 		}
 		vs := check.CheckShardPlacement(place(string(wrong)), nil)
-		for _, word := range []string{"idempotency key", "stream_event key", "consumer_state key", "consumer_state SEEK backfill", "stream"} {
+		for _, word := range []string{"idempotency key", "stream_event key", "consumer_state key", "stream"} {
 			assertSH1(t, vs, word)
 		}
 	})

@@ -60,7 +60,7 @@ Stream と Queue を流れる単位はどちらも型付き**イベント**（�
 
 * **使い分けの指針：** 他のサービスや将来の別ワーカーも独立に購読しうる「業務上の状態変化・事実」（`invoice_paid`、`profile_changed` など）は最初から **Stream** で定義し、単一のワーカー群に閉じる「実行タスク・外部送信ジョブ・他テナント軸への更新指令」（`send_welcome_email`、`card_refresh` など）は **Queue** で定義する。時刻だけで起動する定期処理（`sync_exchange_rates`、`daily_report` など）は **Schedule** で定義する。
 * **Stream：** `0` 個以上の型付き列、`CHECK` 制約、および非強制 `LINK` を持ち、消費状態とは無関係に `max_age`・`max_bytes`・`max_bytes_per_tenant`・`on_full` に従ってイベントを保持する（[Stream](streams.ja.md)）。
-* **Consumer：** 1 つの Stream の全体に結び付く独立カーソル（`0` 個以上作成可）であり、すべての Consumer が初期位置 `START AT`、処理中状態、再配信、専用 DLQ、完了記録、および巻き戻し `SEEK CONSUMER` を持つ（[Consumer](consumers.ja.md)）。
+* **Consumer：** 1 つの Stream の全体に結び付く独立カーソル（`0` 個以上作成可）であり、すべての Consumer が初期位置 `START AT`、処理中状態、再配信、専用 DLQ、および完了記録を持つ（[Consumer](consumers.ja.md)）。
 * **Queue：** `0` 個以上の型付き列、`CHECK` 制約、および非強制 `LINK` に加え、単一の競合消費状態・専用 DLQ・完了記録を 1 オブジェクト・1 名前で不可分に持つワークキューである（Consumer は持たず作成できない。`ACK` または DLQ 移行で本体から破棄する。[Queue](queues.ja.md)）。
 * **Schedule：** cron 式が表す時刻ごとにティックを 1 件積む発火器と、Queue と同じ単一の競合消費状態・専用 DLQ・完了記録を、Global Shard 上の 1 オブジェクト・1 名前で不可分に持つ（[Schedule](schedules.ja.md)）。前回の自動発火のティックが未決着の間は次の自動発火を積まず、定期処理が重なって走らない。
 * **ワーカー：** アプリのプロセスが gRPC の `Consume` で Consumer、Queue、または Schedule に接続したものである。1 つの Consumer、Queue、または Schedule に複数のワーカーをつなぐと、配信を分け合って並行に処理する。

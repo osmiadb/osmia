@@ -11,7 +11,7 @@ import (
 
 func TestConsumerShardKeyMatchesNoTenantPrefix(t *testing.T) {
 	for _, cid := range []ids.ObjectID{0, 1, 0x0102030405060708, math.MaxUint64} {
-		for _, mark := range []byte{consumerShardMetaMark, consumerDLQAgeMark, consumerWaitDueMark, consumerSeekMark, 0xff} {
+		for _, mark := range []byte{consumerShardMetaMark, consumerDLQAgeMark, consumerWaitDueMark, 0xff} {
 			got := consumerShardKey(cid, mark)
 			want, err := consumerKey(cid, keyspace.NoTenant(), mark)
 			if err != nil {

@@ -588,12 +588,7 @@ func (r *Runner) RunConsumers(ctx context.Context, sh streamupkeep.Shard, v *sta
 			return false, err
 		}
 		meta, found := metaOpt.Get()
-		seekKey, err := streamupkeep.FirstKey(v, consumerkey.ConsumerSeekSpan(id))
-		if err != nil {
-			return false, err
-		}
-		seeking := seekKey.IsSome()
-		if w := (streamupkeep.Work{Kind: streamupkeep.BackfillWork, ID: id}); !p.Finished(w) && (seeking || (c.Start != adjudicator.ConsumerStartLatest && (!found || !meta.BackfillDone))) && !r.isDiskFull() {
+		if w := (streamupkeep.Work{Kind: streamupkeep.BackfillWork, ID: id}); !p.Finished(w) && c.Start != adjudicator.ConsumerStartLatest && (!found || !meta.BackfillDone) && !r.isDiskFull() {
 			return true, r.consumerOp(ctx, sh.ID, commitrequest.ConsumerBackfill{Stream: c.Stream, Consumer: id}, w, p, commitrequest.DiskFullRejectClient)
 		}
 		if !found {

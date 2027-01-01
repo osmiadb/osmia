@@ -445,8 +445,52 @@ func TestPrivilegeTargetValidationAndMatch(t *testing.T) {
 	if (PrivilegeTarget{}).Valid() {
 		t.Fatal("zero PrivilegeTarget must be invalid")
 	}
-	if PrivUnspecified.Valid() || Privilege(255).Valid() || !PrivSelect.Valid() || !PrivTrigger.Valid() {
+	if PrivUnspecified.Valid() || Privilege(20).Valid() || Privilege(24).Valid() || Privilege(255).Valid() || !PrivSelect.Valid() || !PrivTrigger.Valid() {
 		t.Fatal("Privilege.Valid classification mismatch")
+	}
+	wantPrivs := []struct {
+		priv Privilege
+		val  uint8
+	}{
+		{PrivUnspecified, 0},
+		{PrivCreateSchema, 1},
+		{PrivCreate, 2},
+		{PrivAlter, 3},
+		{PrivDrop, 4},
+		{PrivAll, 5},
+		{PrivAnyTenant, 6},
+		{PrivCrossTenantSelect, 7},
+		{PrivFence, 8},
+		{PrivPurge, 9},
+		{PrivSelect, 10},
+		{PrivInsert, 11},
+		{PrivUpdate, 12},
+		{PrivDelete, 13},
+		{PrivTruncate, 14},
+		{PrivJob, 15},
+		{PrivEmit, 16},
+		{PrivEmitAsync, 17},
+		{PrivSubscribe, 18},
+		{PrivConsume, 19},
+		{PrivRedrive, 21},
+		{PrivPause, 22},
+		{PrivTrigger, 23},
+	}
+	seen := make(map[uint8]bool, len(wantPrivs))
+	for _, tc := range wantPrivs {
+		if uint8(tc.priv) != tc.val {
+			t.Errorf("Privilege %q = %d, want %d", tc.priv.Msg().String(), tc.priv, tc.val)
+		}
+		seen[tc.val] = true
+		wantValid := tc.val != 0
+		if got := tc.priv.Valid(); got != wantValid {
+			t.Errorf("Privilege(%d).Valid() = %t, want %t", tc.val, got, wantValid)
+		}
+	}
+	for v := range 256 {
+		if !seen[uint8(v)] && Privilege(v).Valid() {
+			t.Errorf("unlisted Privilege(%d).Valid() = true, want false", v)
+		}
 	}
 	if _, err := types.ParseName("system view", "Not A View!"); err == nil {
 		t.Fatal("ParseName accepted invalid system view name")

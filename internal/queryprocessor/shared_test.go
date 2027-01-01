@@ -533,8 +533,8 @@ func TestAnUnusedLinkToASharedTableDoesNotCoupleARequestToTheGlobalShard(t *test
 	}
 }
 
-// The expression of a SET AUTO_INCREMENT, a SEEK CONSUMER, and a FENCE
-// TENANT REPLACE of a tenant reads a SHARED table from the Global Shard,
+// The expression of a SET AUTO_INCREMENT and a FENCE TENANT REPLACE of a
+// tenant reads a SHARED table from the Global Shard,
 // by a subquery or by a link, and the commit checks the read: while the
 // Global Shard is down, the statement fails with its error, and the same
 // statement without a SHARED table runs.
@@ -618,24 +618,6 @@ func TestTheExpressionOfATenantStatementReadsSharedTablesFromTheGlobalShard(t *t
 		if got := shared(none, step(w.sql)); len(got[0].Rows) != 1 || got[0].Rows[0][0].AsInt64() != w.want {
 			t.Errorf("%q returns %v, want the id %d", w.sql, got[0].Rows, w.want)
 		}
-	}
-
-	// The Adjudicator of the test has no Consumers, so a SEEK CONSUMER runs
-	// up to its commit only: the sequence number -1 fails with
-	// VALUE_OUT_OF_RANGE, and NULL with INVALID_VALUE.
-	seek := func(value string) error {
-		_, err := run(none, step("SEEK CONSUMER cl TO SEQ "+value))
-		return err
-	}
-	down.Store(true)
-	wantReason(t, "SEEK CONSUMER without a SHARED table while the Global Shard is down", seek("-1"), reasons.ValueOutOfRange)
-	for _, lim := range []string{byQuery, byLink} {
-		down.Store(true)
-		if err := seek(lim + " - 43"); !errors.Is(err, errGlobalDown) {
-			t.Errorf("SEEK CONSUMER over %s while the Global Shard is down = %v, want %v", lim, err, errGlobalDown)
-		}
-		down.Store(false)
-		wantReason(t, "SEEK CONSUMER over "+lim, seek(lim+" - 43"), reasons.ValueOutOfRange)
 	}
 
 	// fenceID returns the fence ID of the tenant, from the TENANT_FENCED of

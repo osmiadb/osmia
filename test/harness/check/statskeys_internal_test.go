@@ -571,7 +571,6 @@ func TestTxModelCompletedEventAuthorization(t *testing.T) {
 	}{
 		{"select_put", "SELECT 1", "tenant-a", logentry.TablePut{Key: consumerkey.CompletedShardCountsKey(ids.ObjectID(consID))}},
 		{"redrive_put", "REDRIVE FROM dead_letters(c_ten) LIMIT 1", "tenant-a", logentry.TablePut{Key: consumerkey.CompletedShardCountsKey(ids.ObjectID(consID))}},
-		{"seek_put", "SEEK CONSUMER c_ten TO EARLIEST", "tenant-a", logentry.TablePut{Key: consumerkey.CompletedShardCountsKey(ids.ObjectID(consID))}},
 		{"settle_wrong_object_put", "ACK ON c_ten 'r'", "tenant-a", logentry.TablePut{Key: consumerkey.CompletedShardCountsKey(ids.ObjectID(otherCons))}},
 		{"settle_wrong_object_del", "TERM ON c_ten 'r'", "tenant-a", logentry.TableDelete{Key: consumerkey.CompletedShardCountsKey(ids.ObjectID(queueID))}},
 		{"settle_other_tenant_record_put", "ACK ON c_ten 'r'", "tenant-a", logentry.TablePut{Key: mustKey(consumerkey.CompletedRecordKey(ids.ObjectID(consID), tnB, evID))}},

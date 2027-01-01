@@ -389,7 +389,6 @@ func TestStatementKinds(t *testing.T) {
 		{"REDRIVE FROM dead_letters(w)", statements.RedriveFromDeadLetters},
 		{"DELETE FROM dead_letters(w)", statements.DeleteFromDeadLetters},
 		{"DELETE FROM DEAD_LETTERS(w)", statements.DeleteFromDeadLetters},
-		{"SEEK CONSUMER w TO EARLIEST", statements.SeekConsumer},
 		{"TRUNCATE STREAM s", statements.TruncateStream},
 		{"PURGE TENANT", statements.PurgeTenant},
 		{"FENCE TENANT REPLACE $p1", statements.FenceTenant},

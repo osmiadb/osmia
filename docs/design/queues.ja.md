@@ -66,7 +66,7 @@ CREATE QUEUE email.welcome_jobs (
 | `completed_max_bytes` | `64MiB` | 1 シャードあたり `completed_events(<queue>)` に保持する完了記録の容量の上限。超えたら古い記録から削除する（`NULL` は指定できない） |
 
 * **単一オブジェクトによる競合消費モデル：**
-  * Queue はそれ自身が単一の消費窓口であり、`CREATE CONSUMER ... ON <queue>` および `SEEK CONSUMER <queue>` は実行できない（対象種別が違うため `OBJECT_NOT_FOUND` とする）。1 つの Queue に複数の `Consume` ストリーム（ワーカー）をつなぐと、ワーカー間でイベントを競合消費して負荷分散する。
+  * Queue はそれ自身が単一の消費窓口であり、`CREATE CONSUMER ... ON <queue>` は実行できない（対象種別が違うため `OBJECT_NOT_FOUND` とする）。1 つの Queue に複数の `Consume` ストリーム（ワーカー）をつなぐと、ワーカー間でイベントを競合消費して負荷分散する。
   * Queue は未処理の仕事を時間経過や満杯で黙って捨てないため、`max_age` と `on_full`（`'DROP_OLDEST'`）を持たず、初期位置 `START AT` も持たない（`SET` の 14 項目はすべて永続属性であり、すべて `ALTER QUEUE <queue> SET <項目> = <値>, ...` でオンライン変更でき、[`system.queues`](system-views.ja.md#systemqueues) の列と 1 対 1 に対応する）。
   * イベントが `ACK` で完了するか、`TERM`・`max_deliver` 到達・`max_defer` 到達によって DLQ へ移った時点で、そのイベントは Queue 本体（および `max_bytes` / `max_bytes_per_tenant` の計算対象）から即座に除かれる。DLQ の容量は `dead_letter_max_bytes_per_tenant` と `dead_letter_max_bytes` で、完了記録の容量は `completed_max_bytes` でそれぞれ独立に管理する（Queue で `REDRIVE` により戻したイベントは Queue 本体に数え、DLQ の容量には数えない）。
 * **列・スコープ・リンク・オンライン変更：**

@@ -179,12 +179,6 @@ type opInsertDLQ struct {
 	insertDLQ  commitrequest.ConsumerInsertDLQ
 }
 
-type opSeek struct {
-	name      string
-	nameIdent dberr.Ident
-	seek      commitrequest.ConsumerSeek
-}
-
 // eventOpCases holds one handler for each eventOp variant.
 //
 //exhaustruct:enforce
@@ -198,7 +192,6 @@ type eventOpCases[R any] struct {
 	redrive   func(*opRedrive) R
 	deleteDLQ func(*opDeleteDLQ) R
 	insertDLQ func(*opInsertDLQ) R
-	seek      func(opSeek) R
 }
 
 // matchEventOp runs the handler in c matching the concrete eventOp variant.
@@ -218,7 +211,6 @@ type eventOpVisitor interface {
 	redrive(*opRedrive)
 	deleteDLQ(*opDeleteDLQ)
 	insertDLQ(*opInsertDLQ)
-	seek(opSeek)
 }
 
 type eventOpMatcher[R any] struct {
@@ -235,7 +227,6 @@ func (m *eventOpMatcher[R]) purge(op opPurge)          { m.out = m.cases.purge(o
 func (m *eventOpMatcher[R]) redrive(op *opRedrive)     { m.out = m.cases.redrive(op) }
 func (m *eventOpMatcher[R]) deleteDLQ(op *opDeleteDLQ) { m.out = m.cases.deleteDLQ(op) }
 func (m *eventOpMatcher[R]) insertDLQ(op *opInsertDLQ) { m.out = m.cases.insertDLQ(op) }
-func (m *eventOpMatcher[R]) seek(op opSeek)            { m.out = m.cases.seek(op) }
 
 func (op *opEmit) acceptEvent(v eventOpVisitor)      { v.emit(op) }
 func (op *opEmitAsync) acceptEvent(v eventOpVisitor) { v.emitAsync(op) }
@@ -246,7 +237,6 @@ func (op opPurge) acceptEvent(v eventOpVisitor)      { v.purge(op) }
 func (op *opRedrive) acceptEvent(v eventOpVisitor)   { v.redrive(op) }
 func (op *opDeleteDLQ) acceptEvent(v eventOpVisitor) { v.deleteDLQ(op) }
 func (op *opInsertDLQ) acceptEvent(v eventOpVisitor) { v.insertDLQ(op) }
-func (op opSeek) acceptEvent(v eventOpVisitor)       { v.seek(op) }
 
 // DrainOp is a read-only value projection of an uncommitted event operation
 // used to check whether a tenant is drained before PURGE TENANT.
@@ -283,7 +273,6 @@ type DrainEmit struct {
 
 // DrainInsertDLQ projects an INSERT INTO dead_letters() operation.
 type DrainInsertDLQ struct {
-	Stream   catalog.ObjectID
 	Consumer catalog.ObjectID
 	Tenant   keyspace.Tenant
 }
@@ -315,11 +304,6 @@ type DrainSettle struct {
 	Action   commitrequest.SettleAction
 }
 
-// DrainSeek projects a SEEK CONSUMER operation.
-type DrainSeek struct {
-	Tenant keyspace.Tenant
-}
-
 func (DrainPurge) drainOp()     {}
 func (DrainTruncate) drainOp()  {}
 func (DrainEmitAsync) drainOp() {}
@@ -329,7 +313,6 @@ func (DrainDeleteDLQ) drainOp() {}
 func (DrainRedrive) drainOp()   {}
 func (DrainCancel) drainOp()    {}
 func (DrainSettle) drainOp()    {}
-func (DrainSeek) drainOp()      {}
 
 // DrainOpCases holds one handler for each DrainOp variant.
 //
@@ -344,7 +327,6 @@ type DrainOpCases[R any] struct {
 	Redrive   func(DrainRedrive) R
 	Cancel    func(DrainCancel) R
 	Settle    func(DrainSettle) R
-	Seek      func(DrainSeek) R
 }
 
 // MatchDrainOp runs the handler in c matching the concrete DrainOp variant.
@@ -364,7 +346,6 @@ type drainOpVisitor interface {
 	redrive(DrainRedrive)
 	cancel(DrainCancel)
 	settle(DrainSettle)
-	seek(DrainSeek)
 }
 
 type drainMatcher[R any] struct {
@@ -381,7 +362,6 @@ func (m *drainMatcher[R]) deleteDLQ(op DrainDeleteDLQ) { m.out = m.cases.DeleteD
 func (m *drainMatcher[R]) redrive(op DrainRedrive)     { m.out = m.cases.Redrive(op) }
 func (m *drainMatcher[R]) cancel(op DrainCancel)       { m.out = m.cases.Cancel(op) }
 func (m *drainMatcher[R]) settle(op DrainSettle)       { m.out = m.cases.Settle(op) }
-func (m *drainMatcher[R]) seek(op DrainSeek)           { m.out = m.cases.Seek(op) }
 
 func (op DrainPurge) acceptDrain(v drainOpVisitor)     { v.purge(op) }
 func (op DrainTruncate) acceptDrain(v drainOpVisitor)  { v.truncate(op) }
@@ -392,7 +372,6 @@ func (op DrainDeleteDLQ) acceptDrain(v drainOpVisitor) { v.deleteDLQ(op) }
 func (op DrainRedrive) acceptDrain(v drainOpVisitor)   { v.redrive(op) }
 func (op DrainCancel) acceptDrain(v drainOpVisitor)    { v.cancel(op) }
 func (op DrainSettle) acceptDrain(v drainOpVisitor)    { v.settle(op) }
-func (op DrainSeek) acceptDrain(v drainOpVisitor)      { v.seek(op) }
 
 // UncommittedDrainOps returns read-only DrainOp projections of the
 // uncommitted event operations of t in statement order.
@@ -440,13 +419,9 @@ func (t *Tx) UncommittedDrainOps() []DrainOp {
 		insertDLQ: func(op *opInsertDLQ) DrainOp {
 			e := op.insertDLQ.Event
 			return DrainInsertDLQ{
-				Stream:   op.stream,
 				Consumer: catalog.ObjectID(op.insertDLQ.Consumer),
 				Tenant:   eventTenant(eventTenantOpt(e)),
 			}
-		},
-		seek: func(op opSeek) DrainOp {
-			return DrainSeek{Tenant: op.seek.Tenant}
 		},
 	}
 	out := make([]DrainOp, len(t.events.ops))
@@ -926,13 +901,6 @@ func (t *Tx) buildStreamOps(view State, c catalog.Reader, version logentry.LSN, 
 				return err
 			}
 			ops = append(ops, withDLQCausedBy(op.insertDLQ, causedBy))
-			return nil
-		},
-		seek: func(op opSeek) error {
-			if err := objectExists(c, catalog.ObjectID(op.seek.Consumer), catalog.KindConsumer, op.nameIdent); err != nil {
-				return err
-			}
-			ops = append(ops, op.seek)
 			return nil
 		},
 	}

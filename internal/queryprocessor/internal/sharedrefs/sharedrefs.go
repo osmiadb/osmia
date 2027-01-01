@@ -676,7 +676,7 @@ func (r *refs) visit(n syntax.Node) (syntax.WalkAction, error) {
 	case syntax.Statement:
 		switch s := n.(type) {
 		case *syntax.Query, *syntax.Cancel, *syntax.Settle, *syntax.SetAutoIncrement,
-			*syntax.SeekConsumer, *syntax.FenceTenant, *syntax.TriggerSchedule, *syntax.DropOutbox:
+			*syntax.FenceTenant, *syntax.TriggerSchedule, *syntax.DropOutbox:
 		case *syntax.Insert:
 			if err := r.written(s.Table); err != nil {
 				return syntax.WalkStop, err

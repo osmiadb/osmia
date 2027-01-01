@@ -181,11 +181,6 @@ statements {
   }
 }
 statements {
-  name: "SEEK CONSUMER"
-  class: "stream_dml"
-  result {}
-}
-statements {
   name: "TRUNCATE STREAM"
   class: "stream_dml"
   result {}
@@ -477,3 +472,4 @@ retired: "CREATE APPEND ONLY TABLE"
 retired: "REDRIVE CONSUMER"
 retired: "lease_control"
 retired: "EXTEND ON"
+retired: "SEEK CONSUMER"

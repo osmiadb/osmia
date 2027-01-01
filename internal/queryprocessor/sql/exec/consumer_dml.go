@@ -17,7 +17,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
-	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -30,7 +29,7 @@ type receiptNamer interface {
 	NameReceipt(r streamkey.Receipt) error
 }
 
-// consumerDML executes Consumer settlement, DLQ, and seek statements using
+// consumerDML executes Consumer settlement and DLQ statements using
 // only ConsumerDMLContext, receiptNamer, PreconditionRecorder, and event-scan
 // capabilities.
 //
@@ -160,7 +159,7 @@ func settleReceipt(tx ConsumerDMLContext, receipts receiptNamer, txTenant tenant
 	}
 	op := commitrequest.ConsumerSettle{
 		Stream: s.Target.Stream, Consumer: rc.ObjectID, Tenant: rc.Tenant,
-		EventID: rc.EventID, SeekEpoch: uint64(rc.SeekEpoch), Token: rc.Token.Raw(),
+		EventID: rc.EventID, Token: rc.Token.Raw(),
 		Reason: s.Reason, Target: target,
 	}
 	if delay, ok := s.Delay.Get(); ok {
@@ -191,7 +190,6 @@ var settleActions = statements.NewTable(statements.Cases[opt.Val[commitrequest.S
 	InsertIntoDeadLetters:  opt.None[commitrequest.SettleAction](),
 	RedriveFromDeadLetters: opt.None[commitrequest.SettleAction](),
 	DeleteFromDeadLetters:  opt.None[commitrequest.SettleAction](),
-	SeekConsumer:           opt.None[commitrequest.SettleAction](),
 	TruncateStream:         opt.None[commitrequest.SettleAction](),
 	TruncateQueue:          opt.None[commitrequest.SettleAction](),
 	TriggerSchedule:        opt.None[commitrequest.SettleAction](),
@@ -360,45 +358,4 @@ func deadLetterRange(k plan.DeadLetterKeys, left []types.Value, env *bind.Env) (
 		}
 	}
 	return rng, true
-}
-
-// seek runs the plan p of a SEEK CONSUMER: it evaluates the place, and
-// gives the transaction the SEEK, which takes effect at the commit for the
-// tenant of the transaction. A NULL place fails with INVALID_VALUE, and a
-// negative SEQ with VALUE_OUT_OF_RANGE.
-func (d *consumerDML) seek(p *plan.SeekConsumer, env *bind.Env) error {
-	op := commitrequest.ConsumerSeek{Stream: p.Consumer.Stream, Consumer: p.Consumer.ID, Tenant: txn.KeyTenant(d.tenant)}
-	switch p.To {
-	case syntax.SeekEarliest:
-		op.To = commitrequest.SeekEarliest
-	case syntax.SeekLatest:
-		op.To = commitrequest.SeekLatest
-	case syntax.SeekTimestamp, syntax.SeekSeq:
-		valExpr, _ := p.Value.Get()
-		v, err := valExpr.Eval(nil, env)
-		if err != nil {
-			return err
-		}
-		if p.To == syntax.SeekTimestamp {
-			if v.IsNull() {
-				return dberr.New(reasons.InvalidValue, "the time of SEEK CONSUMER TO TIMESTAMP is NULL; write a TIMESTAMP")
-			}
-			op.To, op.TimeMicros = commitrequest.SeekTime, ids.EpochMicros(v.AsTimestamp().Micros())
-			break
-		}
-		op.To = commitrequest.SeekSeq
-		switch {
-		case v.IsNull():
-			return dberr.New(reasons.InvalidValue, "the sequence number of SEEK CONSUMER TO SEQ is NULL; write a sequence number")
-		case v.Kind() == types.Int64 && v.AsInt64() < 0:
-			return dberr.New(reasons.ValueOutOfRange, "the sequence number of SEEK CONSUMER TO SEQ is negative; a sequence number is 0 or more")
-		case v.Kind() == types.Int64:
-			op.Seq = ids.StreamSeq(v.AsInt64())
-		default:
-			op.Seq = ids.StreamSeq(v.AsUint64())
-		}
-	default:
-		return fmt.Errorf("a SEEK CONSUMER has the place %d, which has no meaning", p.To)
-	}
-	return d.tx.Seek(op, p.Schema+"."+p.Object, p.NameIdent)
 }

@@ -41,7 +41,7 @@ func settleOn(t *testing.T, n *Node, sh *shardUnit, stream catalog.ObjectID, id 
 		t.Fatal(err)
 	}
 	op := commitrequest.ConsumerSettle{
-		Stream: stream, Consumer: ids.ObjectID(id), Tenant: r.Tenant, EventID: r.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(),
+		Stream: stream, Consumer: ids.ObjectID(id), Tenant: r.Tenant, EventID: r.EventID, Token: r.Token.Raw(),
 		Action: action, Delay: delayOf(delay), LatestMicros: testLatestTimestampMicros,
 	}
 	if _, err := n.consumerUpkeep.CommitOf(t.Context(), sh.id, op, keyspace.NoTenant(), commitrequest.DiskFullAdmitClient); err != nil {

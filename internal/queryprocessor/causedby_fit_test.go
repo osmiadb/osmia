@@ -278,12 +278,11 @@ func TestExecuteBatchPopulatesReturnedCausedBy(t *testing.T) {
 	id2 := [16]byte{0x22, 15: 0xbb}
 	encode := func(id [16]byte, tok uint64) string {
 		r, err := streamkey.EncodeReceipt(streamkey.Receipt{
-			Kind:      streamkey.ReceiptDelivery,
-			ObjectID:  wID,
-			EventID:   id,
-			SeekEpoch: 1,
-			Token:     streamkey.NewReceiptToken(tok),
-			Tenant:    keyspace.NoTenant(),
+			Kind:     streamkey.ReceiptDelivery,
+			ObjectID: wID,
+			EventID:  id,
+			Token:    streamkey.NewReceiptToken(tok),
+			Tenant:   keyspace.NoTenant(),
 		})
 		if err != nil {
 			t.Fatal(err)

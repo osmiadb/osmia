@@ -157,11 +157,10 @@ func TestUnsettledEventsReadsTheStateOfEachEvent(t *testing.T) {
 }
 
 // unsettled_events(<consumer>) gives the events that a REDRIVE moved back
-// from the DLQ, with their number of redrives and their last reason. A
-// SEEK CONSUMER gives again the events of the Stream with no redrive, and
-// keeps an event that the DLQ took with no delivery and that a REDRIVE
-// moved back: its delivery, its state, and its counts are those of an event
-// of the Consumer. An ACK settles it.
+// from the DLQ, with their number of redrives and their last reason, including
+// an event that the DLQ took with no delivery and that a REDRIVE moved back:
+// its delivery, its state, and its counts are those of an event of the
+// Consumer. An ACK settles it.
 func TestUnsettledEventsKeepsTheRedrivenEventsOutOfTheStream(t *testing.T) {
 	parallel(t)
 	runScenario(t, unsettledScenario(BatchOnly("the test reads with Query and read-only batches"), func(t *testing.T, c combination) {
@@ -184,13 +183,22 @@ func TestUnsettledEventsKeepsTheRedrivenEventsOutOfTheStream(t *testing.T) {
 		cl.checkUnsettledIn(t, "", sql, cols, []*osmiav1.Row{
 			fact("inserted", "PENDING", 0, 1, "imported"), fact("e1", "PENDING", 0, 1, "bad"), fact("e2", "PENDING", 0, 1, "bad"),
 		})
-		cl.emitIn(t, "", sqlStep("SEEK CONSUMER w TO LATEST"))
-		cl.checkUnsettledIn(t, "", sql, cols, []*osmiav1.Row{fact("inserted", "PENDING", 0, 1, "imported")})
-		cs.credit(t, 1)
-		m := cs.next(t)
+		cs.credit(t, 3)
+		var inserted *osmiav1.DeliveredMessage
+		for range 3 {
+			m := cs.next(t)
+			if deliveredValue(m, "type").GetStringValue() == "inserted" {
+				inserted = m
+			} else {
+				g.settleOK(t, ackAction(m.GetReceipt()))
+			}
+		}
+		if inserted == nil {
+			t.Fatal("missing delivery for inserted event")
+		}
 		cl.checkUnsettledIn(t, "", sql, cols, []*osmiav1.Row{fact("inserted", "INFLIGHT", 1, 1, "imported")})
 		cl.checkUnsettledIn(t, "", "SELECT type, _state, _deliver_count, _redrive_count, _last_error FROM unsettled_events(w) WHERE _state = 'INFLIGHT' ORDER BY _due_at", cols, []*osmiav1.Row{fact("inserted", "INFLIGHT", 1, 1, "imported")})
-		g.settleOK(t, ackAction(m.GetReceipt()))
+		g.settleOK(t, ackAction(inserted.GetReceipt()))
 		cl.checkUnsettledIn(t, "", sql, cols, nil)
 	}))
 }

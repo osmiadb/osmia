@@ -678,34 +678,47 @@ func (t PrivilegeTarget) Match[R any](cases PrivilegeTargetCases[R]) R {
 type Privilege uint8
 
 const (
-	PrivUnspecified Privilege = iota
-	PrivCreateSchema
-	PrivCreate
-	PrivAlter
-	PrivDrop
-	PrivAll
-	PrivAnyTenant
-	PrivCrossTenantSelect
-	PrivFence
-	PrivPurge
-	PrivSelect
-	PrivInsert
-	PrivUpdate
-	PrivDelete
-	PrivTruncate
-	PrivJob
-	PrivEmit
-	PrivEmitAsync
-	PrivSubscribe
-	PrivConsume
-	PrivSeek
-	PrivRedrive
-	PrivPause
-	PrivTrigger
+	PrivUnspecified       Privilege = 0
+	PrivCreateSchema      Privilege = 1
+	PrivCreate            Privilege = 2
+	PrivAlter             Privilege = 3
+	PrivDrop              Privilege = 4
+	PrivAll               Privilege = 5
+	PrivAnyTenant         Privilege = 6
+	PrivCrossTenantSelect Privilege = 7
+	PrivFence             Privilege = 8
+	PrivPurge             Privilege = 9
+	PrivSelect            Privilege = 10
+	PrivInsert            Privilege = 11
+	PrivUpdate            Privilege = 12
+	PrivDelete            Privilege = 13
+	PrivTruncate          Privilege = 14
+	PrivJob               Privilege = 15
+	PrivEmit              Privilege = 16
+	PrivEmitAsync         Privilege = 17
+	PrivSubscribe         Privilege = 18
+	PrivConsume           Privilege = 19
+	// 20 is unused; persisted records reserve it.
+	PrivRedrive Privilege = 21
+	PrivPause   Privilege = 22
+	PrivTrigger Privilege = 23
 )
 
 // Valid reports whether p is a defined privilege constant.
-func (p Privilege) Valid() bool { return p >= PrivCreateSchema && p <= PrivTrigger }
+func (p Privilege) Valid() bool {
+	switch p {
+	case PrivUnspecified:
+		return false
+	case PrivCreateSchema, PrivCreate, PrivAlter, PrivDrop, PrivAll,
+		PrivAnyTenant, PrivCrossTenantSelect, PrivFence, PrivPurge,
+		PrivSelect, PrivInsert, PrivUpdate, PrivDelete, PrivTruncate,
+		PrivJob, PrivEmit, PrivEmitAsync, PrivSubscribe, PrivConsume,
+		PrivRedrive, PrivPause, PrivTrigger:
+		return true
+	default:
+		return false
+	}
+}
 
 // String returns the canonical SQL name of p, or "" if invalid.
 func (p Privilege) String() string {
@@ -756,8 +769,6 @@ func (p Privilege) Msg() dberr.Msg {
 		return dberr.Const("SUBSCRIBE")
 	case PrivConsume:
 		return dberr.Const("CONSUME")
-	case PrivSeek:
-		return dberr.Const("SEEK")
 	case PrivRedrive:
 		return dberr.Const("REDRIVE")
 	case PrivPause:

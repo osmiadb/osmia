@@ -808,7 +808,7 @@ func TestAuthorizePrivilegeValidatesBeforeAdminShortcut(t *testing.T) {
 		{Privilege: authz.PrivSelect, Target: authz.TableTarget(publicName, ordersName)},
 		{Privilege: authz.PrivEmit, Target: authz.StreamTarget(publicName, eventsName)},
 		{Privilege: authz.PrivConsume, Target: authz.QueueTarget(publicName, jobsName)},
-		{Privilege: authz.PrivSeek, Target: authz.ConsumerTarget(publicName, c1Name)},
+		{Privilege: authz.PrivConsume, Target: authz.ConsumerTarget(publicName, c1Name)},
 		{Privilege: authz.PrivPause, Target: authz.ScheduleTarget(publicName, s1Name)},
 		{Privilege: authz.PrivSelect, Target: authz.SystemViewTarget(tablesView)},
 	}

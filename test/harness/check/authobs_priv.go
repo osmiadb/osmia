@@ -42,7 +42,6 @@ var statementPrivModes = statements.NewTable(statements.Cases[stmtPrivMode]{
 	InsertIntoDeadLetters:  stmtPrivUnmodelled,
 	RedriveFromDeadLetters: stmtPrivUnmodelled,
 	DeleteFromDeadLetters:  stmtPrivUnmodelled,
-	SeekConsumer:           stmtPrivUnmodelled,
 	TruncateStream:         stmtPrivUnmodelled,
 	TruncateQueue:          stmtPrivUnmodelled,
 	TriggerSchedule:        stmtPrivUnmodelled,

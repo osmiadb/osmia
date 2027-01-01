@@ -191,53 +191,28 @@ func TestRedriveStatementErrors(t *testing.T) {
 	}
 }
 
-func TestSeekConsumerStatements(t *testing.T) {
-	for _, tt := range []struct {
-		sql, want string
-	}{
-		{"SEEK CONSUMER w TO EARLIEST", "(seek-consumer w earliest)"},
-		{"seek consumer billing.w to latest;", "(seek-consumer billing.w latest)"},
-		{"SEEK CONSUMER w TO TIMESTAMP NOW() - 2h", "(seek-consumer w (timestamp (- (call NOW) 2h)))"},
-		{"SEEK CONSUMER w TO TIMESTAMP $p1", "(seek-consumer w (timestamp $p1))"},
-		{"SEEK CONSUMER w TO SEQ 12345", "(seek-consumer w (seq 12345))"},
-		{"SEEK CONSUMER w TO SEQ (SELECT max(n) FROM t)", "(seek-consumer w (seq (subquery (query (select [(call max n)] (from t))))))"},
-		{"EXPLAIN SEEK CONSUMER w TO LATEST", "(explain (seek-consumer w latest))"},
-		// In TIMESTAMP '<string>', the word starts a TIMESTAMP literal.
-		{"SEEK CONSUMER w TO TIMESTAMP '2026-01-02T03:04:05Z'", "(seek-consumer w (timestamp (TIMESTAMP '2026-01-02T03:04:05Z')))"},
-		{"SEEK CONSUMER w TO TIMESTAMP TIMESTAMP '2026-01-02T03:04:05Z'", "(seek-consumer w (timestamp (TIMESTAMP '2026-01-02T03:04:05Z')))"},
-		// SEEK, EARLIEST, LATEST, and SEQ are not reserved: they are names
-		// where the grammar does not expect them.
-		{"SELECT seek, earliest, latest, seq FROM seek", "(query (select [seek, earliest, latest, seq] (from seek)))"},
-		{"SEEK CONSUMER seek TO SEQ seq", "(seek-consumer seek (seq seq))"},
+func TestSeekStatementsAreRejected(t *testing.T) {
+	for _, sql := range []string{
+		"SEEK CONSUMER w TO EARLIEST",
+		"SEEK CONSUMER w TO LATEST",
+		"SEEK CONSUMER w TO TIMESTAMP NOW()",
+		"SEEK CONSUMER w TO SEQ 0",
+		"EXPLAIN SEEK CONSUMER w TO LATEST",
+		"GRANT SEEK ON CONSUMER s.w TO r",
+		"REVOKE SEEK ON CONSUMER s.w FROM r",
 	} {
-		parsed, err := Parse(tt.sql)
-		if err != nil {
-			t.Errorf("Parse(%q): %v", tt.sql, err)
-			continue
-		}
-		if got := dump(parsed.Statement); got != tt.want {
-			t.Errorf("%s:\n got %s\nwant %s", tt.sql, got, tt.want)
+		if _, err := Parse(sql); err == nil {
+			t.Errorf("Parse(%q) succeeded, want SQL_SYNTAX", sql)
+		} else if err.Reason().Reason() != "SQL_SYNTAX" {
+			t.Errorf("Parse(%q) error = %s (%v), want SQL_SYNTAX", sql, err.Reason().Reason(), err)
 		}
 	}
-}
-
-// SEEK takes TO and one place, and nothing after it.
-func TestSeekConsumerStatementErrors(t *testing.T) {
-	for _, tt := range []struct {
-		sql, at, message string
-	}{
-		{"SEEK CONSUMER", "", "expected the name of a consumer, found the end of the statement"},
-		{"SEEK CONSUMER w", "", "expected TO, found the end of the statement"},
-		{"SEEK CONSUMER w TO", "", "expected EARLIEST, LATEST, TIMESTAMP, or SEQ, found the end of the statement"},
-		{"SEEK CONSUMER w TO 1", "1", "expected EARLIEST, LATEST, TIMESTAMP, or SEQ, found an integer literal"},
-		{"SEEK CONSUMER w TO SEQ", "", "expected an expression, found the end of the statement"},
-		{"SEEK CONSUMER w TO EARLIEST WHERE a", "WHERE", "expected the end of the statement, found a reserved word"},
-		{"SEEK CONSUMER w TO LATEST FOR TENANT 'a'", "FOR", "expected the end of the statement, found a reserved word"},
-	} {
-		off := len(tt.sql)
-		if tt.at != "" {
-			off = strings.LastIndex(tt.sql, tt.at)
-		}
-		checkError(t, tt.sql, "SQL_SYNTAX", off, tt.message)
+	// EARLIEST, LATEST, SEQ, and SEEK are not reserved words.
+	parsed, err := Parse("SELECT seek, earliest, latest, seq FROM seek")
+	if err != nil {
+		t.Fatalf("Parse unreserved names: %v", err)
+	}
+	if got, want := dump(parsed.Statement), "(query (select [seek, earliest, latest, seq] (from seek)))"; got != want {
+		t.Errorf("got %s, want %s", got, want)
 	}
 }

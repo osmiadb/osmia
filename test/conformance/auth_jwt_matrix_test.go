@@ -413,16 +413,6 @@ func TestAuthJWTScopeMatrixSingleTenantDMLSharedAndAsync(t *testing.T) {
 				assertConsumeTenantDenied(t, "consumer CONSUME without CONSUME", c, "app.c_ten", t0)
 			},
 		},
-		{
-			name:  "consumer SEEK",
-			grant: "GRANT SEEK ON CONSUMER app.c_ten TO %s",
-			allow: func(t *testing.T, c *client) {
-				assertOK(t, "SEEK consumer", execTxErrTenant(t, c, t0, "", "SEEK CONSUMER app.c_ten TO EARLIEST"))
-			},
-			denied: func(t *testing.T, c *client) {
-				assertPermDenied(t, "consumer SEEK without SEEK", execTxErrTenant(t, c, t0, "", "SEEK CONSUMER app.c_ten TO EARLIEST"))
-			},
-		},
 	}
 	evGrants := make([]string, len(evCases))
 	for i, gc := range evCases {

@@ -152,7 +152,7 @@ func (s *Service) Extend(ctx context.Context, l Extension, minCatalog LSN, cap a
 			return receiptInvalid(target)
 		}
 		op = commitrequest.ConsumerSettle{
-			Stream: stream, Consumer: r.ObjectID, Tenant: r.Tenant, EventID: r.EventID, SeekEpoch: uint64(r.SeekEpoch), Token: r.Token.Raw(),
+			Stream: stream, Consumer: r.ObjectID, Tenant: r.Tenant, EventID: r.EventID, Token: r.Token.Raw(),
 			Action: commitrequest.SettleExtend, LatestMicros: latestTimestampMicros, Target: target,
 		}
 	default:

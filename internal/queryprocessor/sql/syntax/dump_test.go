@@ -597,19 +597,6 @@ func dumpTo(b *strings.Builder, n any) {
 		}
 		items = appendTail(items, n.Returning)
 		list("redrive", items...)
-	case *SeekConsumer:
-		var to string
-		switch n.To {
-		case SeekEarliest:
-			to = "earliest"
-		case SeekLatest:
-			to = "latest"
-		case SeekTimestamp:
-			to = "(timestamp " + dump(n.Value) + ")"
-		case SeekSeq:
-			to = "(seq " + dump(n.Value) + ")"
-		}
-		list("seek-consumer", n.Consumer, to)
 	case *Explain:
 		list("explain", n.Statement)
 	case *StartJob:

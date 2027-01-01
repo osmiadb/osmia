@@ -135,9 +135,14 @@ func runBothCommitModes(t *testing.T, fn func(t *testing.T, e *streamEnv, submit
 
 func TestCommitFillValidationRejections(t *testing.T) {
 	tmpl := mustTemplate(t, make([]byte, 8), commitrequest.FillSpan{Offset: 0, Len: 8, Value: commitrequest.FillCommitTimeMicrosLE64})
+	bmKey, err := tablekey.BitmapForwardKey(7, 2, keyspace.NoTenant(), tablekey.BitmapOf(tablekey.Int64(1)), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 	cases := []struct {
-		name string
-		req  Request
+		name    string
+		req     Request
+		wantErr string
 	}{
 		{
 			name: "empty key",
@@ -162,6 +167,14 @@ func TestCommitFillValidationRejections(t *testing.T) {
 			},
 		},
 		{
+			name: "collides with bitmap edit key",
+			req: Request{
+				BitmapEdits: []commitrequest.BitmapEdit{{Key: bmKey, Set: []uint16{3}}},
+				CommitFills: []commitrequest.CommitFill{{Key: bmKey, Template: tmpl}},
+			},
+			wantErr: "bitmap edit",
+		},
+		{
 			name: "collides with table put key",
 			req: Request{
 				Mutations:   []logentry.Mutation{logentry.TablePut{Key: []byte("p"), Value: []byte("v")}},
@@ -181,8 +194,11 @@ func TestCommitFillValidationRejections(t *testing.T) {
 		for _, tc := range cases {
 			req := tc.req
 			req.Snapshot = e.j.last
-			if _, err := submit(req); err == nil {
+			_, err := submit(req)
+			if err == nil {
 				t.Errorf("%s: succeeded, want validation error", tc.name)
+			} else if tc.wantErr != "" && !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("%s: err = %q, want substring %q", tc.name, err.Error(), tc.wantErr)
 			}
 			if e.j.last != before {
 				t.Fatalf("%s: journal appended entry (%d -> %d)", tc.name, before, e.j.last)
@@ -193,6 +209,10 @@ func TestCommitFillValidationRejections(t *testing.T) {
 
 func TestEmitCompletionValidationRejections(t *testing.T) {
 	tmpl := mustTemplate(t, make([]byte, 8), commitrequest.FillSpan{Offset: 0, Len: 8, Value: commitrequest.FillCommitTimeMicrosLE64})
+	bmKey, err := tablekey.BitmapForwardKey(7, 2, keyspace.NoTenant(), tablekey.BitmapOf(tablekey.Int64(1)), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 	resFn := func(context.Context, commitrequest.AssignedEmits) error { return nil }
 	recFn := func(context.Context, commitrequest.AssignedEmits) ([]byte, error) { return []byte("ok"), nil }
 	recMark := func(k string, v commitrequest.Value) Mark {
@@ -201,8 +221,9 @@ func TestEmitCompletionValidationRejections(t *testing.T) {
 	runBothCommitModes(t, func(t *testing.T, e *streamEnv, submit func(Request) (Answer, error)) {
 		emitOp := []commitrequest.StreamOp{e.emit(1, "a", 10, commitrequest.StreamLimits{})}
 		cases := []struct {
-			name string
-			req  Request
+			name    string
+			req     Request
+			wantErr string
 		}{
 			{
 				name: "zero EmitCompletion",
@@ -236,6 +257,14 @@ func TestEmitCompletionValidationRejections(t *testing.T) {
 				},
 			},
 			{
+				name: "Record writes Stream state key",
+				req: Request{
+					StreamOps:      emitOp,
+					EmitCompletion: opt.Some(commitrequest.CompleteEmitRecord(Mark{Key: streamkey.StreamShardStatsKey(1), Value: commitrequest.LeaderTime}, recFn)),
+				},
+				wantErr: "state of the streams",
+			},
+			{
 				name: "Record collides with Mark",
 				req: Request{
 					StreamOps:      emitOp,
@@ -250,6 +279,15 @@ func TestEmitCompletionValidationRejections(t *testing.T) {
 					CommitFills:    []commitrequest.CommitFill{{Key: []byte("cf"), Template: tmpl}},
 					EmitCompletion: opt.Some(commitrequest.CompleteEmitRecord(recMark("cf", commitrequest.LeaderTime), recFn)),
 				},
+			},
+			{
+				name: "Record collides with BitmapEdit",
+				req: Request{
+					StreamOps:      emitOp,
+					BitmapEdits:    []commitrequest.BitmapEdit{{Key: bmKey, Set: []uint16{3}}},
+					EmitCompletion: opt.Some(commitrequest.CompleteEmitRecord(Mark{Key: bmKey, Value: commitrequest.LeaderTime}, recFn)),
+				},
+				wantErr: "bitmap edit",
 			},
 			{
 				name: "Record collides with TablePut",
@@ -272,8 +310,11 @@ func TestEmitCompletionValidationRejections(t *testing.T) {
 		for _, tc := range cases {
 			req := tc.req
 			req.Snapshot = e.j.last
-			if _, err := submit(req); err == nil {
+			_, err := submit(req)
+			if err == nil {
 				t.Errorf("%s: succeeded, want validation error", tc.name)
+			} else if tc.wantErr != "" && !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("%s: err = %q, want substring %q", tc.name, err.Error(), tc.wantErr)
 			}
 			if e.j.last != before {
 				t.Fatalf("%s: journal appended entry (%d -> %d)", tc.name, before, e.j.last)
@@ -423,7 +464,108 @@ func TestCommitFillsCoexistWithMarksEmitCompletionAndPromoteDue(t *testing.T) {
 	}
 }
 
-func TestCommitFillBaseMutationsExcludeMarksAndInvalidateBitmapCache(t *testing.T) {
+func TestCompleteEmitRecordLeaderTimeValue(t *testing.T) {
+	e := newStreamEnv(0)
+	recMark := Mark{
+		Key:    []byte("rec-lt"),
+		Prefix: []byte("P"),
+		Value:  commitrequest.LeaderTime,
+		Suffix: []byte("-orig"),
+	}
+	suffix := []byte("-suffix")
+	ans, err := e.a.Commit(t.Context(), Request{
+		Snapshot:  e.j.last,
+		StreamOps: []commitrequest.StreamOp{e.emit(1, "a", 10, commitrequest.StreamLimits{})},
+		EmitCompletion: opt.Some(commitrequest.CompleteEmitRecord(recMark, func(context.Context, commitrequest.AssignedEmits) ([]byte, error) {
+			return suffix, nil
+		})),
+	})
+	if err != nil || ans.Kind != Committed {
+		t.Fatalf("Commit = (%+v, %v), want Committed", ans, err)
+	}
+	e.a.Release(ans.Ticket)
+	aPos, ok := ans.CommitPos.Get()
+	if !ok {
+		t.Fatal("missing CommitPos on Committed answer")
+	}
+	muts := decodeEntryMutations(t, e.j, ans.LSN)
+	last, ok := muts[len(muts)-1].(logentry.TablePut)
+	if !ok || string(last.Key) != "rec-lt" {
+		t.Fatalf("last mutation = %#v, want TablePut for rec-lt", muts[len(muts)-1])
+	}
+	want := recMark.FillLeaderTime(ans.CommitTime, opt.Some(suffix))
+	wrongPos := recMark.FillCommitPos(ans.CommitTime, aPos, opt.Some(suffix))
+	if bytes.Equal(last.Value, wrongPos) {
+		t.Fatalf("last put value unexpectedly matched FillCommitPos: %x", last.Value)
+	}
+	if !bytes.Equal(last.Value, want) {
+		t.Fatalf("last put value = %x, want %x", last.Value, want)
+	}
+}
+
+func TestCompleteEmitRecordInvalidatesBitmapCache(t *testing.T) {
+	e := newStreamEnv(0)
+	bmKey, err := tablekey.BitmapForwardKey(7, 2, keyspace.NoTenant(), tablekey.BitmapOf(tablekey.Int64(1)), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ans1 := commit(t, e.a, Request{
+		Snapshot:    e.j.last,
+		BitmapEdits: []commitrequest.BitmapEdit{{Key: bmKey, Set: []uint16{3}}},
+	})
+	e.a.Release(ans1.Ticket)
+	e.a.bitmaps.mu.Lock()
+	liveBefore := e.a.bitmaps.liveLocked(bmKey)
+	e.a.bitmaps.mu.Unlock()
+	if liveBefore == nil {
+		t.Fatal("bitmap chunk not cached after initial BitmapEdit commit")
+	}
+
+	ans2, err := e.a.Commit(t.Context(), Request{
+		Snapshot:  e.j.last,
+		StreamOps: []commitrequest.StreamOp{e.emit(1, "a", 10, commitrequest.StreamLimits{})},
+		EmitCompletion: opt.Some(commitrequest.CompleteEmitRecord(
+			Mark{Key: bmKey, Value: commitrequest.LeaderTime},
+			func(context.Context, commitrequest.AssignedEmits) ([]byte, error) { return []byte("s"), nil },
+		)),
+	})
+	if err != nil || ans2.Kind != Committed {
+		t.Fatalf("Commit = (%+v, %v), want Committed", ans2, err)
+	}
+	e.a.Release(ans2.Ticket)
+	e.a.bitmaps.mu.Lock()
+	liveAfter := e.a.bitmaps.liveLocked(bmKey)
+	floor := e.a.bitmaps.floor
+	e.a.bitmaps.mu.Unlock()
+	if liveAfter != nil {
+		t.Fatalf("bitmap cache still holds chunk of LSN %d after CompleteEmitRecord at LSN %d", liveAfter.lsn, ans2.LSN)
+	}
+	if floor < ans2.LSN {
+		t.Fatalf("bitmap floor = %d, want >= %d", floor, ans2.LSN)
+	}
+}
+
+func TestCommitFillInvalidatesCachedStreamState(t *testing.T) {
+	e := newStreamEnv(0)
+	lim := commitrequest.StreamLimits{}
+	e.mustCommit(t, e.emit(1, "a", 10, lim))
+	tmpl := mustTemplate(t, make([]byte, 8), commitrequest.FillSpan{Offset: 0, Len: 8, Value: commitrequest.FillCommitTimeMicrosLE64})
+	ans, err := e.a.Commit(t.Context(), Request{
+		Snapshot:    e.j.last,
+		CommitFills: []commitrequest.CommitFill{{Key: streamkey.StreamShardStatsKey(1), Template: tmpl}},
+	})
+	if err != nil || ans.Kind != Committed {
+		t.Fatalf("Commit = (%+v, %v), want Committed", ans, err)
+	}
+	e.a.Release(ans.Ticket)
+	// The fill wrote 8 bytes that do not decode as stats, so an EMIT that
+	// reloads state fails, while an EMIT reading stale cached stats commits.
+	if next, err := e.commitOps(t, e.emit(1, "a", 10, lim)); err == nil {
+		t.Fatalf("emit = %+v on stale cached stats, want error reading fill value", next)
+	}
+}
+
+func TestCommitFillInvalidatesBitmapCacheAndKeepsCounter(t *testing.T) {
 	e := newStreamEnv(0)
 	bmKey, err := tablekey.BitmapForwardKey(7, 2, keyspace.NoTenant(), tablekey.BitmapOf(tablekey.Int64(1)), 0)
 	if err != nil {
@@ -603,6 +745,18 @@ func TestNameConflictInvariantAndEmitCompletionFailureRollback(t *testing.T) {
 				func(context.Context, commitrequest.AssignedEmits) ([]byte, error) { return []byte{}, nil },
 			)),
 			wantErrText: "empty suffix",
+		},
+		{
+			name:      "CompleteEmitRecord error with non-empty suffix",
+			conflict:  commitrequest.NameConflictFail,
+			eventName: "free",
+			completion: opt.Some(commitrequest.CompleteEmitRecord(
+				Mark{Key: []byte("rec"), Value: commitrequest.MarkCommitPos},
+				func(context.Context, commitrequest.AssignedEmits) ([]byte, error) {
+					return []byte("partial"), callbackErr
+				},
+			)),
+			wantErrText: callbackErr.Error(),
 		},
 	}
 

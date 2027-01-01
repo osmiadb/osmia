@@ -110,7 +110,9 @@ func referencedStreams(req commitrequest.Request) []logentry.StreamID {
 // event or a tenant has a tenant ID that a key cannot hold, two events of
 // one stream have different limits, a limit is not more than 0, an event has
 // a name with no Schedule or an empty name, a Schedule has a kind with no
-// meaning, or a mutation of the request also writes the state of the
+// meaning, an operation that runs alone shares its request with other
+// operations, mutations, marks, commit fills, or EmitCompletion, or a
+// mutation or commit fill of the request also writes the state of the
 // Streams.
 func checkStreamOps(req commitrequest.Request, read commitrequest.ReadState) ([]logentry.StreamID, error) {
 	if i := slices.Index(req.StreamOps, nil); i >= 0 {

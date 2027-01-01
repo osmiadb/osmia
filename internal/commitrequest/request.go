@@ -106,7 +106,7 @@ type Request struct {
 	// CommitFills are immutable multi-span templates materialized after Marks
 	// with the commit wall-clock date and causal commit position, without
 	// reading state. Each key must be distinct and must not collide with any
-	// Mark key or TablePut/TableDelete key in Mutations.
+	// Mark key, BitmapEdit key, or TablePut/TableDelete key in Mutations.
 	CommitFills []CommitFill
 	// CounterRaises are the raises of the counters of AUTO_INCREMENT
 	// columns that the commit makes, such as those of SET AUTO_INCREMENT.
@@ -130,7 +130,7 @@ type Request struct {
 	// when it decides the commit, so it gives the events their sequence
 	// numbers and times in the order of the LSNs, and checks the limits of
 	// the Streams on the state of the commit. The entry has their writes
-	// after Mutations, the marks, and the bitmap chunks.
+	// after Mutations, the marks, the commit fills, and the bitmap chunks.
 	StreamOps []StreamOp
 	// EmitCompletion, when Some, runs after StreamOps assign event results and
 	// before the entry is appended. Unlike Finalize, it cannot return
@@ -215,9 +215,10 @@ type StreamOp interface {
 	// INTO.
 	IsOutbox() bool
 	// RunsAlone reports whether the operation is the one operation of its
-	// request, which has no mutation and no mark either: a ConsumerDeliver,
-	// a ConsumerExpire, a ConsumerBackfill, a ScheduleFire, and each
-	// operation of EMIT ASYNC INTO but OutboxEmit.
+	// request, which has no mutation, no mark, no commit fill, and no
+	// EmitCompletion either: a ConsumerDeliver, a ConsumerExpire, a
+	// ConsumerBackfill, a ScheduleFire, and each operation of EMIT ASYNC INTO
+	// but OutboxEmit.
 	RunsAlone() bool
 	// IsTransitionOnly reports whether the operation is a change over time
 	// of the Streams, the Consumers, the Schedules, or the outbox, which

@@ -137,15 +137,18 @@ func (*keyMatcher) VisitStreamAppend(logentry.StreamAppend)         {}
 func (*keyMatcher) VisitStreamDelete(logentry.StreamDelete)         {}
 
 // checkCommitFills fails when any CommitFill has an empty key, an invalid
-// template, duplicates another CommitFill key, or collides with a Mark key or
-// a TablePut/TableDelete key in req.Mutations.
+// template, duplicates another CommitFill key, or collides with a Mark key, a
+// BitmapEdit key, or a TablePut/TableDelete key in req.Mutations.
 func checkCommitFills(req commitrequest.Request) error {
 	if len(req.CommitFills) == 0 {
 		return nil
 	}
-	taken := keyCollector{keys: make(map[string]struct{}, len(req.Marks)+len(req.Mutations))}
+	taken := keyCollector{keys: make(map[string]struct{}, len(req.Marks)+len(req.BitmapEdits)+len(req.Mutations))}
 	for _, m := range req.Marks {
 		taken.keys[string(m.Key)] = struct{}{}
+	}
+	for _, e := range req.BitmapEdits {
+		taken.keys[string(e.Key)] = struct{}{}
 	}
 	for _, m := range req.Mutations {
 		m.AcceptMutation(&taken)
@@ -163,7 +166,7 @@ func checkCommitFills(req commitrequest.Request) error {
 			return fmt.Errorf("commit fill %d duplicates an earlier commit fill key", i)
 		}
 		if _, hit := taken.keys[k]; hit {
-			return fmt.Errorf("commit fill %d collides with a mark or mutation key", i)
+			return fmt.Errorf("commit fill %d collides with a mark, bitmap edit, or mutation key", i)
 		}
 		seen[k] = struct{}{}
 	}
@@ -171,9 +174,10 @@ func checkCommitFills(req commitrequest.Request) error {
 }
 
 // checkEmitCompletion validates req.EmitCompletion and enforces the
-// single-put-per-key rule for CompleteEmitRecord against Marks, CommitFills,
-// and TablePut/TableDelete keys in req.Mutations. Callers must run
-// checkStreamOps first so req.StreamOps contains no nil element.
+// single-put-per-key rule for CompleteEmitRecord against Stream state keys,
+// Marks, CommitFills, BitmapEdits, and TablePut/TableDelete keys in
+// req.Mutations. Callers must run checkStreamOps first so req.StreamOps
+// contains no nil element.
 func checkEmitCompletion(req commitrequest.Request) error {
 	ec, ok := req.EmitCompletion.Get()
 	if !ok {
@@ -190,6 +194,9 @@ func checkEmitCompletion(req commitrequest.Request) error {
 			return nil
 		},
 		Record: func(record commitrequest.Mark, _ func(context.Context, commitrequest.AssignedEmits) ([]byte, error)) error {
+			if touchesStreams(logentry.TablePut{Key: record.Key}) {
+				return errors.New("emit completion record key writes the state of the streams")
+			}
 			for _, m := range req.Marks {
 				if bytes.Equal(record.Key, m.Key) {
 					return errors.New("emit completion record key collides with a mark key")
@@ -198,6 +205,11 @@ func checkEmitCompletion(req commitrequest.Request) error {
 			for _, cf := range req.CommitFills {
 				if bytes.Equal(record.Key, cf.Key) {
 					return errors.New("emit completion record key collides with a commit fill key")
+				}
+			}
+			for _, e := range req.BitmapEdits {
+				if bytes.Equal(record.Key, e.Key) {
+					return errors.New("emit completion record key collides with a bitmap edit key")
 				}
 			}
 			matcher := keyMatcher{target: record.Key}

@@ -13,8 +13,11 @@
 //
 // The ranges are opaque bytes. The Adjudicator compares them, and reads no
 // key of them. It knows no SQL and no catalog, and no code of the Query
-// Processor runs while it decides a request, except the Finalize of the
-// request, which builds the mutations that hold the results of its events.
+// Processor runs while it decides a request, except the Finalize and
+// EmitCompletion callbacks of the request. Finalize builds the final
+// mutations that hold the results of the events. EmitCompletion receives the
+// assigned event results and, for CompleteEmitRecord, returns the suffix of
+// one record put. Both do a bounded amount of work and read no state.
 //
 // Its state lives for one term. A new leader starts a new Adjudicator. Its
 // history starts empty, with its floor at the last entry before the term.
@@ -1182,9 +1185,8 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		usedCommitPos = true
 		emits := commitrequest.AssignedEmits{CommitPos: pos, Emits: run.emits()}
 		type completionResult struct {
-			hasPut bool
-			put    logentry.TablePut
-			err    error
+			put opt.Val[logentry.TablePut]
+			err error
 		}
 		res, matched := ec.Match(commitrequest.EmitCompletionCases[completionResult]{
 			Results: func(fn func(context.Context, commitrequest.AssignedEmits) error) completionResult {
@@ -1209,7 +1211,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 				default:
 					return completionResult{err: fmt.Errorf("emit completion record mark has value %d, which cannot hold a record", record.Value)}
 				}
-				return completionResult{hasPut: true, put: logentry.TablePut{Key: record.Key, Value: val}}
+				return completionResult{put: opt.Some(logentry.TablePut{Key: record.Key, Value: val})}
 			},
 		})
 		if !matched {
@@ -1218,8 +1220,9 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		if res.err != nil {
 			return commitrequest.Answer{}, false, res.err
 		}
-		if res.hasPut {
-			mutations = append(slices.Clip(mutations), res.put)
+		if put, ok := res.put.Get(); ok {
+			mutations = append(slices.Clip(mutations), put)
+			baseMutations = append(slices.Clip(baseMutations), put)
 		}
 	}
 	if req.Finalize != nil {

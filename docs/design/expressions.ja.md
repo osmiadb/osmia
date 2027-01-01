@@ -231,7 +231,7 @@ WHERE created_at >= to_timestamp($target_date, $tz)
 * DML のジョブの中の `NOW()` は、[処理のしかた](jobs.ja.md#処理のしかた)にある。
 * 評価した瞬間の時刻を返す関数と、コミットした時刻を行に書き込む機能は持たない。変更をコミット順に追いかける場合は Stream を使う。
 * 名目型の引数と結果の型は、[名目型](types.ja.md#名目型)にある。
-* タイムゾーンを引数 `tz` に取る関数（`to_date`、`to_timestamp`、`parse_timestamp`、および `TIMESTAMP` に対する `date_trunc`・`date_part`。実装する Milestone で [`defs/functions.txtpb`](../../defs/functions.txtpb) と [`defs/operators.txtpb`](../../defs/operators.txtpb) に反映する）では、`tz` に任意の `STRING` の式（文字列リテラル、パラメータ `$<名前>`、列参照など）を書ける。`tz` にはバイナリに含めたタイムゾーンの規則（[組み込みのデータ](operations.ja.md#組み込みのデータ)）にある IANA Time Zone Database の名前（例：`'Asia/Tokyo'`、`'UTC'`）を指定し、`'+09:00'` のような固定オフセット表記は受け付けない（[`CREATE SCHEDULE`](schedules.ja.md#cron-式) の `time_zone` と指定方法を 1 つに揃える。[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。知らない名前はエラー（`INVALID_VALUE`）とする（文字列リテラルの場合は文の検査時に、それ以外の式の場合は評価時に判定する）。
+* タイムゾーンを引数 `tz` に取る関数（`to_date`、`to_timestamp`、`parse_timestamp`、および `TIMESTAMP` に対する `date_trunc`・`date_part`。実装する Milestone で [`defs/functions.txtpb`](../../defs/functions.txtpb) と [`defs/operators.txtpb`](../../defs/operators.txtpb) に反映する）では、`tz` に任意の `STRING` の式（文字列リテラル、パラメータ `$<名前>`、列参照など）を書ける。`tz` にはバイナリに含めたタイムゾーンの規則（[組み込みのデータ](operations.ja.md#組み込みのデータ)）にある IANA Time Zone Database の名前（例：`'Asia/Tokyo'`、`'UTC'`）を指定し、`'+09:00'` のような固定オフセット表記は受け付けない（[cron 式](types.ja.md#cron-式)のタイムゾーンと指定方法を 1 つに揃える。[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。知らない名前はエラー（`INVALID_VALUE`）とする（文字列リテラルの場合は文の検査時に、それ以外の式の場合は評価時に判定する）。
 * **`to_date(ts, tz)`（`TIMESTAMP, STRING` → `DATE`）：** 瞬間 `ts` がタイムゾーン `tz` のグレゴリオ暦で属する日付を返す。現地暦の年が `9999` を超える場合（例：`TIMESTAMP '9999-12-31T23:59:59.999999Z'` を `'Asia/Tokyo'` で変換した場合）はエラー（`VALUE_OUT_OF_RANGE`）とする。
 * **`to_timestamp(d, tz)`（`DATE, STRING` → `TIMESTAMP`）：** タイムゾーン `tz` で暦日 `d` が始まる瞬間（`00:00:00`。夏時間の切り替えで `00:00:00` が存在しない日は、その日の最初に存在する瞬間）を返す。結果が `TIMESTAMP` の値域を超える場合（例：`DATE '0001-01-01'` を `'Asia/Tokyo'` で変換した場合）はエラー（`VALUE_OUT_OF_RANGE`）とする。第 1 引数の型が `DATE` に 1 つに定まるため、`to_timestamp('2026-12-11', 'Asia/Tokyo')` の文字列リテラルは `DATE` リテラルとして扱われ、`$<名前>` も `DATE` に推論される（[定数リテラルの型](types.ja.md#定数リテラルの型)）。
 * **`parse_timestamp(s, tz)`（`STRING, STRING` → `TIMESTAMP`）：** 曖昧さのない表記揺れを許容して日時文字列 `s` を解釈し、瞬間を返す。
@@ -248,6 +248,16 @@ WHERE created_at >= to_timestamp($target_date, $tz)
 * **`add_months(d, months)`（`DATE, INT64` → `DATE`）：** 暦日 `d` を `months` か月（負数も可）ずらした日付を返す。移動先の月に同じ日が存在しない場合は、その月の末日に丸める（例：`add_months(DATE '2026-01-31', 1)` は `DATE '2026-02-28'`）。結果が `DATE` の値域を超える場合はエラー（`VALUE_OUT_OF_RANGE`）とする。
 * **`time_bucket(width, ts [, origin])`：** `width` が 0 以下の場合はエラー（`INVALID_VALUE`）とする。結果が `TIMESTAMP` の値域を超える場合はエラー（`VALUE_OUT_OF_RANGE`）とする。
 * **索引の範囲条件：** `WHERE to_date(col, 'Asia/Tokyo') = DATE '2026-12-11'` のように列を関数で包んだ条件を、エンジンが裏で範囲条件へ書き換えて索引に当てることはしない（[索引の選び方](sql.ja.md#索引の選び方)）。上の例のように列を裸のまま左辺に置き、右辺の境界値を `parse_timestamp` または `to_timestamp` で表すことで、走査範囲・[`EXPLAIN`](sql.ja.md#explain)・競合範囲が文面と 1 対 1 に一致する。
+
+### `SCHEDULE`
+
+[`SCHEDULE`](types.ja.md#schedule) 型の値を組み立て、切り替え、検査する純粋関数を提供する（実装する Milestone で [`defs/functions.txtpb`](../../defs/functions.txtpb) に加える）。いずれの関数も引数のどれかが `NULL` なら `NULL` を返す。
+
+* **`cron(expr, tz)`（`STRING, STRING` → `SCHEDULE`）：** 5 欄の [cron 式](types.ja.md#cron-式) `expr` と IANA タイムゾーン名 `tz` から稼働中の `SCHEDULE` 値を返す（最小間隔 1 分未満、書けない式、未知のタイムゾーンは `INVALID_VALUE`）。
+* **`every(interval)`（`INTERVAL` → `SCHEDULE`）：** `1m` 以上 `365d` 以下の期間 `interval` から稼働中の `SCHEDULE` 値を返す（範囲外は `INVALID_VALUE`）。
+* **`schedule_pause(s)` / `schedule_resume(s)`（`SCHEDULE` → `SCHEDULE`）：** 規則を保ったまま停止状態（`PAUSED `）へ切り替える、または稼働状態へ戻す。
+* **`schedule_is_paused(s)`（`SCHEDULE` → `BOOL`） / `schedule_kind(s)`（`SCHEDULE` → `STRING`）：** 停止中かどうか、および種類（`'CRON'` または `'EVERY'`）を返す。
+* **`schedule_next(s, ts)`（`SCHEDULE, TIMESTAMP` → `Nullable(TIMESTAMP)`）：** 稼働中の `'CRON'` 値について瞬間 `ts` より後の最初の予定時刻を返す。停止中の値および `'EVERY'` 値では `NULL` を返す（[`SCHEDULE`](types.ja.md#schedule)）。
 
 ### `JSON`
 

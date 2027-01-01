@@ -45,7 +45,7 @@ func TestDMLJobPlanParsesAndCoversLifecycle(t *testing.T) {
 	for _, want := range []workload.DMLJobOpKind{
 		workload.DMLJobOpGlobalUpdate,
 		workload.DMLJobOpGlobalInsertSelect,
-		workload.DMLJobOpGlobalDeleteWithHook,
+		workload.DMLJobOpGlobalDelete,
 		workload.DMLJobOpSingleTenantUpdate,
 		workload.DMLJobOpCrossTenantUpdate,
 		workload.DMLJobOpPause,
@@ -70,8 +70,5 @@ func TestDMLJobPlanParsesAndCoversLifecycle(t *testing.T) {
 		if _, err := syntax.Parse(sql); err != nil {
 			t.Fatalf("DMLJobDropCascadeWitness SQL %q failed to parse: %v", sql, err)
 		}
-	}
-	if _, ok := workload.StreamSpecOf(workload.DMLJobDeleteStream); !ok {
-		t.Fatalf("StreamSpecOf(%q) missing", workload.DMLJobDeleteStream)
 	}
 }

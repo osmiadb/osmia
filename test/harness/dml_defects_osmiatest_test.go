@@ -225,9 +225,8 @@ func TestRunFaultsDMLJobDropCascadeSkipPausedKill(t *testing.T) {
 }
 
 // Clean end-to-end run of DMLJobPlan covering global UPDATE (> 512 B external
-// cell + 0-match row), INSERT ... SELECT ON CONFLICT DO NOTHING, DELETE with
-// ON DELETE EMIT INTO hook, single-tenant PAUSE/RESUME and KILL, and
-// cross-tenant UPDATE.
+// cell + 0-match row), INSERT ... SELECT ON CONFLICT DO NOTHING, global DELETE,
+// single-tenant PAUSE/RESUME and KILL, and cross-tenant UPDATE.
 func TestDMLJobWorkloadEndToEnd(t *testing.T) {
 	NeedProcesses(t)
 	res, _, err := runJobScenario(Context(t), t.TempDir(), Seed(1), nil, func(ctx context.Context, e *jobEnv) error {

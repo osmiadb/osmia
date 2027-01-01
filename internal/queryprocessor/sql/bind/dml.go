@@ -53,9 +53,6 @@ func (b binder) bindInsert(s *syntax.Insert) (Statement, error) {
 	if t.Checks, err = b.rowChecks(t.row()); err != nil {
 		return nil, err
 	}
-	if t.DeleteHooks, err = b.deleteHooks(t, false); err != nil {
-		return nil, err
-	}
 	targets, err := insertColumns(s.Columns, t.row())
 	if err != nil {
 		return nil, err
@@ -204,9 +201,6 @@ func (b binder) bindUpdate(s *syntax.Update) (Statement, error) {
 	if t.Checks, err = b.rowChecks(t.row()); err != nil {
 		return nil, err
 	}
-	if t.DeleteHooks, err = b.deleteHooks(t, false); err != nil {
-		return nil, err
-	}
 	if s.Alias != nil {
 		t.As = s.Alias.Name
 		t.AsIdent = dberr.IdentOf(s.Alias)
@@ -324,9 +318,6 @@ func (b binder) bindDelete(s *syntax.Delete) (Statement, error) {
 				return nil, err
 			}
 		}
-	}
-	if t.DeleteHooks, err = b.deleteHooks(t, true); err != nil {
-		return nil, err
 	}
 	if s.Alias != nil {
 		t.As = s.Alias.Name

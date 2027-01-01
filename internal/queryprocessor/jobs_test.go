@@ -161,8 +161,8 @@ func TestStartJobGoesToOneShardByItsFirstKeywordsAndTenant(t *testing.T) {
 	e := newMultiEnv(t)
 	e.ddl(step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"), step("CREATE TABLE jt (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"))
 	e.ddl(step("CREATE TABLE g (id INT64, PRIMARY KEY (id))"))
-	e.ddl(step("CREATE QUEUE jhq (tn tk_string, id INT64) TENANT KEY (tn)"), step("CREATE TABLE jht (tn tk_string, id INT64, PRIMARY KEY (id), ON DELETE EMIT INTO jhq (id) VALUES (id)) TENANT KEY (tn)"))
-	e.ddl(step("CREATE QUEUE jgq (id INT64)"), step("CREATE TABLE jgh (id INT64, PRIMARY KEY (id), ON DELETE EMIT INTO jgq (id) VALUES (id))"))
+	e.ddl(step("CREATE TABLE jht (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"))
+	e.ddl(step("CREATE TABLE jgh (id INT64, PRIMARY KEY (id))"))
 	tnStr := tenantsAcrossAllDataShards(e.router.placement, tkStringID(t, e.query), 1)["shard_2"][0]
 	tn, err := tkString(e.query, tnStr)
 	if err != nil {

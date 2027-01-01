@@ -265,9 +265,6 @@ func (d *tableDML) insertRow(p *plan.Insert, fill opt.Val[types.Value], values [
 	if err := checkRow(p.Table, next.Values, env); err != nil {
 		return codec.Row{}, err
 	}
-	if err := d.validateDeleteHooks(p.Table, t, next, env); err != nil {
-		return codec.Row{}, err
-	}
 	return next, nil
 }
 
@@ -528,9 +525,6 @@ func (d *tableDML) update(p *plan.Update, env *bind.Env) (Result, error) {
 			return err
 		}
 		next, publicChanged := rw.next, rw.publicChanged
-		if err := d.validateDeleteHooks(p.Scan.Table, t, next, env); err != nil {
-			return err
-		}
 		matched++
 		if !rw.write {
 			if p.Items == nil {
@@ -675,12 +669,6 @@ func (d *tableDML) delete(p *plan.Delete, env *bind.Env) (Result, error) {
 	}
 	if err := rowwrite.Apply(d.tx, d.acct, &t, "the rows that the statement removes", removed...); err != nil {
 		return Result{}, err
-	}
-	if len(p.Scan.Table.DeleteHooks) > 0 && len(removed) > 0 {
-		recordDeleteHookUses(d.uses, p.Scan.Table)
-		if err := d.emitDeleteHooks(p.Scan.Table, t, removed, env); err != nil {
-			return Result{}, err
-		}
 	}
 	d.paths.forget()
 	if len(removed) > 0 {

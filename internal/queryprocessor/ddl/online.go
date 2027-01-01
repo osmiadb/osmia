@@ -2,7 +2,6 @@ package ddl
 
 import (
 	"fmt"
-	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -52,10 +51,6 @@ func StageOnline(tx Txn, id catalog.ObjectID, full string, jobID ids.JobID, spec
 			if err := addPendingIncomingLink(tx, def, id, full, op.LinkID); err != nil {
 				return err
 			}
-		case catalog.PendingAddOnDelete:
-			if err := addPendingIncomingDeleteHook(tx, def, id, op.HookID); err != nil {
-				return err
-			}
 		}
 	}
 	return nil
@@ -90,35 +85,6 @@ func addPendingIncomingLink(tx Txn, def *catalog.Table, childID catalog.ObjectID
 		Stage:        catalog.StageWriteOnly,
 	})
 	return putDefinition(tx, cp, l.TargetSchema+"."+l.TargetName)
-}
-
-// addPendingIncomingDeleteHook records a StageWriteOnly IncomingDeleteHook on
-// the target Stream or Queue descriptor of an online ADD ON DELETE.
-func addPendingIncomingDeleteHook(tx Txn, def *catalog.Table, tableID catalog.ObjectID, hookID ids.DeleteHookID) error {
-	i := slices.IndexFunc(def.OnDeleteEmits, func(h catalog.OnDeleteEmit) bool { return h.ID == hookID })
-	if i < 0 {
-		return dberr.Internal(fmt.Errorf("pending delete hook %d missing on table %d", hookID, tableID))
-	}
-	tk, err := hookTargetKeyOf(def.OnDeleteEmits[i])
-	if err != nil {
-		return err
-	}
-	cur, err := loadHookTarget(tx, tk)
-	if err != nil {
-		return err
-	}
-	next, added, err := catalog.AddIncomingDeleteHook(cur, catalog.IncomingDeleteHook{
-		Table: tableID,
-		Hook:  hookID,
-		Stage: catalog.StageWriteOnly,
-	})
-	if err != nil {
-		return err
-	}
-	if !added {
-		return nil
-	}
-	return putEventHookTarget(tx, next)
 }
 
 // OnlineTable returns the definition of the table id, and false when the

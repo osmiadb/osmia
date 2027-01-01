@@ -651,41 +651,19 @@ func CheckJobCommit(m *Model, shard opt.Val[ids.ShardID], jc JobCommit, ch *Entr
 			if len(newTbl.PendingDDL) != len(oldTbl.PendingDDL)+1 {
 				add("TX-2", "%s changed PendingDDL count from %d to %d", what, len(oldTbl.PendingDDL), len(newTbl.PendingDDL))
 			}
-			// Collect the parent peer for a non-self PendingAddLink or the
-			// target Stream/Queue peer for PendingAddOnDelete; other Register
+			// Collect the parent peer for a non-self PendingAddLink; other Register
 			// operations never touch peer descriptors.
 			var regPeers []catalog.Descriptor
 			wantTables := map[ids.ObjectID]*catalog.Table{c.TableID: newTbl}
 			wantStreams := map[ids.ObjectID]*catalog.Stream{}
 			wantQueues := map[ids.ObjectID]*catalog.Queue{}
 			var wantParentID opt.Val[ids.ObjectID]
-			var wantHookTarget opt.Val[catalog.NameTarget]
 			if op, ok := added.(catalog.PendingAddLink); ok {
 				if l, found := newTbl.LinkByID(op.LinkID); found && l.TargetTable != c.TableID {
 					wantParentID = opt.Some(l.TargetTable)
 					if newParent, has := ch.Tables[l.TargetTable]; has {
 						regPeers = append(regPeers, newParent)
 						wantTables[l.TargetTable] = newParent
-					}
-				}
-			} else if op, ok := added.(catalog.PendingAddOnDelete); ok {
-				if idx := slices.IndexFunc(newTbl.OnDeleteEmits, func(h catalog.OnDeleteEmit) bool { return h.ID == op.HookID }); idx >= 0 {
-					kind, targetID, valid := catalog.OnDeleteEmitTargetID(newTbl.OnDeleteEmits[idx].Target)
-					if valid {
-						wantHookTarget = opt.Some(catalog.NameTarget{Kind: kind, ID: targetID})
-						switch kind {
-						case catalog.KindStream:
-							if ns, has := ch.Streams[targetID]; has {
-								regPeers = append(regPeers, ns)
-								wantStreams[targetID] = ns
-							}
-						case catalog.KindQueue:
-							if nq, has := ch.Queues[targetID]; has {
-								regPeers = append(regPeers, nq)
-								wantQueues[targetID] = nq
-							}
-						case catalog.KindNamespace, catalog.KindTable, catalog.KindConsumer, catalog.KindType, catalog.KindSchedule:
-						}
 					}
 				}
 			}
@@ -699,7 +677,6 @@ func CheckJobCommit(m *Model, shard opt.Val[ids.ShardID], jc JobCommit, ch *Entr
 				norm.MaxIndexID = oldTbl.MaxIndexID
 				norm.MaxConstraintID = oldTbl.MaxConstraintID
 				norm.MaxLinkID = oldTbl.MaxLinkID
-				norm.MaxDeleteHookID = oldTbl.MaxDeleteHookID
 				eq, eerr := descriptorBytesEqual(norm, oldTbl)
 				if eerr != nil || !eq {
 					add("TX-2", "%s modified existing fields of table %d beyond attaching PendingDDL (err=%v)", what, c.TableID, eerr)
@@ -710,25 +687,6 @@ func CheckJobCommit(m *Model, shard opt.Val[ids.ShardID], jc JobCommit, ch *Entr
 						add("TX-2", "%s missing or invalid parent peer descriptor %d", what, pid)
 					} else if peq, perr := descriptorBytesEqual(undonePeers[0], oldParent); perr != nil || !peq {
 						add("TX-2", "%s modified parent peer descriptor %d beyond adding incoming link (err=%v)", what, pid, perr)
-					}
-				}
-				if tgt, hasHook := wantHookTarget.Get(); hasHook {
-					var oldPeer catalog.Descriptor
-					switch tgt.Kind {
-					case catalog.KindStream:
-						if s := m.streamDefs[tgt.ID]; s != nil {
-							oldPeer = s
-						}
-					case catalog.KindQueue:
-						if q := m.queues[tgt.ID]; q != nil {
-							oldPeer = q
-						}
-					case catalog.KindNamespace, catalog.KindTable, catalog.KindConsumer, catalog.KindType, catalog.KindSchedule:
-					}
-					if oldPeer == nil || len(undonePeers) != 1 {
-						add("TX-2", "%s missing or invalid delete hook target peer descriptor %d", what, tgt.ID)
-					} else if peq, perr := descriptorBytesEqual(undonePeers[0], oldPeer); perr != nil || !peq {
-						add("TX-2", "%s modified delete hook target peer descriptor %d beyond adding incoming delete hook (err=%v)", what, tgt.ID, perr)
 					}
 				}
 			}

@@ -95,21 +95,6 @@ func newInsertSelectJobCatalog(t *testing.T) (*privCatalog, tenant.Key) {
 	_, _ = q.Schema.AddColumn("id", types.Of(types.Int64))
 	pc.add(catalog.PublicID, "hook_q", q)
 
-	gHook := catalog.NewTable(69)
-	ghID, _ := gHook.AddColumn("id", types.Of(types.Int64))
-	_, _ = gHook.AddColumn("val", types.Of(types.String))
-	_ = gHook.SetPrimaryKey("_pkey", []catalog.ColumnID{ghID})
-	if _, err := catalog.AddOnDeleteEmit(gHook, catalog.OnDeleteEmit{
-		Name:            "h",
-		Target:          catalog.QueueTarget{ID: q.ID},
-		TargetColumnIDs: []catalog.ColumnID{q.Schema.Columns[0].ID},
-		Values:          []catalog.Expression{{SQL: "id"}},
-		Stage:           catalog.StagePublic,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	pc.add(catalog.PublicID, "g_hook", gHook)
-
 	// Stream sources (invalid in subqueries/WITH of TENANT KEY DML jobs).
 	tk1Stream := catalog.NewStream(70)
 	s1Tn, _ := tk1Stream.Schema.AddColumn("tn", tkType)
@@ -172,7 +157,6 @@ func TestInsertSelectJobValidationMatrix(t *testing.T) {
 		{"global with cte and subquery", "START JOB INSERT INTO public.g_dst (id, val) WITH c AS (SELECT id FROM public.sh_src) SELECT s.id, (SELECT min(val) FROM public.sh_src WHERE id = s.id) FROM public.g_src AS s WHERE s.id IN (SELECT id FROM c)", globalReq, reasons.Error{}},
 		{"global with on conflict do nothing", "START JOB INSERT INTO public.g_dst (id, val) SELECT id, val FROM public.g_src ON CONFLICT (id) DO NOTHING", globalReq, reasons.Error{}},
 		{"global with on conflict do update", "START JOB INSERT INTO public.g_dst (id, val) SELECT id, val FROM public.g_src ON CONFLICT (id) DO UPDATE SET val = excluded.val", globalReq, reasons.Error{}},
-		{"hooked source allowed", "START JOB INSERT INTO public.g_dst (id, val) SELECT id, val FROM public.g_hook", globalReq, reasons.Error{}},
 		{"single tenant copy", "START JOB INSERT INTO public.tk_dst (id, val) SELECT id, val FROM public.tk_src", tenantReq, reasons.Error{}},
 		{"single tenant shared subquery", "START JOB INSERT INTO public.tk_dst (id, val) SELECT id, val FROM public.tk_src WHERE id IN (SELECT id FROM public.sh_src)", tenantReq, reasons.Error{}},
 		{"cross tenant omitted tn", "START JOB CROSS TENANT INSERT INTO public.tk_dst (id, val) SELECT id, val FROM public.tk_src", globalReq, reasons.Error{}},
@@ -228,9 +212,6 @@ func TestInsertSelectJobValidationMatrix(t *testing.T) {
 		{"cross tenant expr tn rejected", "START JOB CROSS TENANT INSERT INTO public.tk_dst (tn, id, val) SELECT COALESCE(tn, 't1'), id, val FROM public.tk_src", globalReq, reasons.InvalidRequest},
 		{"cross tenant wrong col tn rejected", "START JOB CROSS TENANT INSERT INTO public.tk_dst (tn, id, val) SELECT tn2, id, val FROM public.tk_src", globalReq, reasons.InvalidRequest},
 		{"cross tenant missing tenant scope rejected", "START JOB INSERT INTO public.tk_dst (id, val) SELECT id, val FROM public.tk_src", globalReq, reasons.InvalidRequest},
-
-		// Hooked destination tables are allowed.
-		{"hooked destination allowed", "START JOB INSERT INTO public.g_hook (id, val) SELECT id, val FROM public.g_src", globalReq, reasons.Error{}},
 	}
 
 	for _, tc := range cases {

@@ -2,7 +2,6 @@ package catalog
 
 import (
 	"fmt"
-	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
@@ -36,9 +35,6 @@ type Queue struct {
 	// deliveries of the Queue, in microseconds since the Unix epoch. It is
 	// missing when the Queue is not paused.
 	PausedAt opt.Val[ids.EpochMicros]
-	// IncomingDeleteHooks lists ID-only ON DELETE EMIT INTO hooks targeting q,
-	// sorted strictly by (Table, Hook).
-	IncomingDeleteHooks []IncomingDeleteHook
 }
 
 // Object returns the kind and the ID of the Queue.
@@ -58,7 +54,6 @@ func (q *Queue) Limits() Limits {
 func (q *Queue) Clone() *Queue {
 	c := *q
 	c.Schema = q.Schema.Clone()
-	c.IncomingDeleteHooks = slices.Clone(q.IncomingDeleteHooks)
 	return &c
 }
 
@@ -98,9 +93,6 @@ func (q *Queue) validate() error {
 	if err := q.DeliveryPolicy.validate(owner); err != nil {
 		return err
 	}
-	if err := validateIncomingDeleteHooks(owner, q.IncomingDeleteHooks); err != nil {
-		return err
-	}
 	return q.TenantDeliveryLimits.validate(owner)
 }
 
@@ -132,7 +124,6 @@ func queueMessage(q *Queue) (*internalv1.QueueDescriptor, error) {
 
 		HasDeadLetterMaxSizePerTenant:   q.DeadLetterMaxSizePerTenant.IsSome(),
 		DeadLetterMaxSizePerTenantBytes: orZero(q.DeadLetterMaxSizePerTenant),
-		IncomingDeleteHooks:             incomingDeleteHookMessages(q.IncomingDeleteHooks),
 	}, nil
 }
 
@@ -165,10 +156,6 @@ func queue(id ObjectID, msg *internalv1.QueueDescriptor) (*Queue, error) {
 	if err != nil {
 		return nil, err
 	}
-	incomingHooks, err := incomingDeleteHooksOf(msg.GetIncomingDeleteHooks())
-	if err != nil {
-		return nil, err
-	}
 	return &Queue{
 		ID:                   id,
 		Schema:               schema,
@@ -177,6 +164,5 @@ func queue(id ObjectID, msg *internalv1.QueueDescriptor) (*Queue, error) {
 		DeliveryPolicy:       policy,
 		TenantDeliveryLimits: limits,
 		PausedAt:             pausedAt,
-		IncomingDeleteHooks:  incomingHooks,
 	}, nil
 }

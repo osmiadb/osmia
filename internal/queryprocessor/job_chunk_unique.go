@@ -75,8 +75,6 @@ func prepareBackfillTarget(cat catalog.Reader, scan catalog.Scan, tbl *catalog.T
 		return prepareColumnBackfill(cat, tbl, tableName, t.ColumnID)
 	case ValidateLinkTarget:
 		return prepareLinkValidation(cat, tbl, t.LinkID)
-	case ValidateOnDeleteTarget:
-		return prepareOnDeleteValidation(cat, scan, tbl, tableName, tableIdent, t.HookID)
 	default:
 		return nil, fmt.Errorf("unknown backfill target %T", target)
 	}

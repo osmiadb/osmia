@@ -33,9 +33,6 @@ func pendingTargetForJob(t *testing.T, tbl *catalog.Table, jid ids.JobID) (Pendi
 				return ValidateCheckTarget{ConstraintID: op.ConstraintID}
 			},
 			AddLink: func(catalog.PendingAddLink) PendingDDLTarget { return nil },
-			AddOnDelete: func(op catalog.PendingAddOnDelete) PendingDDLTarget {
-				return ValidateOnDeleteTarget{HookID: op.HookID}
-			},
 			SetNotNull: func(op catalog.PendingSetNotNull) PendingDDLTarget {
 				return ValidateNotNullTarget{ColumnID: op.ColumnID}
 			},

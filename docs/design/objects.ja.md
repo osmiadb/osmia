@@ -49,10 +49,7 @@ CREATE QUEUE billing.payment_retries ( ... );
 
 同じテナント（同じテナント型かつ同じテナント ID）のテーブル・Stream・Queue はすべて同じ Tenant Shard に配置され、1 つのトランザクションで原子的に更新・`EMIT`・決着できる（[シャードとテナント配置](high-availability.ja.md#シャードとテナント配置)）。同様に、テナントなしのテーブル（`SHARED` を含む）・グローバル Stream・グローバル Queue・Schedule はすべて単一の Global Shard に配置され、1 つのグローバルトランザクションで原子的に扱える。異なるパーティション間のイベント連携には、送信元シャードの Outbox を経由する非同期発行 [`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) を使う。
 
-イベントは、業務の意図として、状態を更新するトランザクションの中で明示的に `EMIT` する。テーブルへの書き込みを自動でイベントに変換する仕組み（CDC や、挿入・更新のトリガー）は持たない。DB が自分でイベントやティックを出すのは、次の 2 つだけである。
-
-* **Schedule の自動発火：** cron 式が表す時刻ごとに、Schedule 自身にティックを 1 件積む（[Schedule](schedules.ja.md)）。
-* **テーブルの削除フック（`ON DELETE EMIT INTO`）：** 行単位の削除（`DELETE`、DML のジョブの `DELETE`、行の `TTL`）で消える行ごとに、その行の列の値から宣言どおりのイベントを同じトランザクションで発行する（[行の削除で発行するイベント](tables.ja.md#行の削除で発行するイベントon-delete-emit-into)）。手動の削除と期限切れの削除のどちらでも、S3 の実体や従属テーブルの後始末を取りこぼさないためである。挿入と更新のフックは持たない。
+イベントは、業務の意図として、状態を更新するトランザクションの中で明示的に `EMIT` する。テーブルへの書き込みを自動でイベントに変換する仕組み（CDC やトリガー）は持たない。DB が自分でティックを出すのは、Schedule の自動発火だけである（[Schedule](schedules.ja.md)）。
 
 ## Stream・Consumer・Queue・Schedule
 
@@ -73,7 +70,7 @@ Stream と Queue を流れる単位はどちらも型付き**イベント**（�
 | オブジェクト | 一意性の範囲 |
 | --- | --- |
 | 名目型（`CREATE [TENANT] TYPE`）、テーブル、Stream、Queue、Consumer、Schedule | 名前空間の中で一意。種類が違っても、同じ名前は使えない。名目型には組み込みの型の名前（[`defs/sqltypes.txtpb`](../../defs/sqltypes.txtpb) の型名および `Nullable`。大文字と小文字を区別しない）も使えない（`INVALID_REQUEST`） |
-| 列、リンク、制約 | 列とリンクはテーブル・Stream・Queue の中で同じ範囲で一意。制約と[削除フック](tables.ja.md#行の削除で発行するイベントon-delete-emit-into)もそれぞれテーブル・Stream・Queue の中で一意（単一列の索引は独立した名前を持たず、対象の列で一意に決まる） |
+| 列、リンク、制約 | 列とリンクはテーブル・Stream・Queue の中で同じ範囲で一意。制約もテーブル・Stream・Queue の中で一意（単一列の索引は独立した名前を持たず、対象の列で一意に決まる） |
 | ロール、トークン、トークン発行元 | インスタンスの中で一意。名前空間には属さない |
 
 * `CREATE TABLE`、`CREATE STREAM`、`CREATE QUEUE` に同じ名前の列やリンクを 2 つ書いた場合は、エラー（`OBJECT_ALREADY_EXISTS`、`objectType` は `"COLUMN"` または `"LINK"`）とする。同じ名前のオブジェクトがすでにあるという点で、テーブルや制約の名前の重複と同じだからである。列とリンクの名前を同じ範囲で一意にするのは、`t.<名前>` が列（`Struct` を含む）とリンクのどちらを指すか曖昧にならないようにするためである。

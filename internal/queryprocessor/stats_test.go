@@ -91,7 +91,7 @@ func TestStatsRecorderMappingAndExclusions(t *testing.T) {
 	l := e.startWithStats(t, clock.Real{}, spy)
 
 	batch(t, l, step("CREATE TABLE stats_t (id INT64, note STRING, PRIMARY KEY (id))"))
-	batch(t, l, step("CREATE QUEUE stats_q (id INT64)"), step("CREATE TABLE stats_hook (id INT64, PRIMARY KEY (id), ON DELETE EMIT INTO stats_q (id) VALUES (id))"))
+	batch(t, l, step("CREATE TABLE stats_hook (id INT64, PRIMARY KEY (id))"))
 	batch(t, l, step("INSERT INTO stats_t (id, note) VALUES (1, 'a'), (2, 'b'), (3, 'c')"))
 	tagSkip, _ := ids.ParseTag("skip.dup")
 	resSkip, _, err := l.ExecuteBatch(WithRequestTag(t.Context(), opt.Some(tagSkip)), Batch{

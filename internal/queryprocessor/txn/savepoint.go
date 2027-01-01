@@ -57,18 +57,17 @@ type Savepoint struct {
 	hasShared        bool
 	preconditionsLen int
 
-	addedUsed          []catalog.ObjectID
-	definitionsLen     int
-	truncated          map[catalog.ObjectID]truncUndo
-	truncatedDefsLen   int
-	wroteCatalog       bool
-	columnUsesLen      int
-	addedUsedParts     []usedPart
-	written            map[catalog.ObjectID]writtenUndo
-	linkUsesLen        int
-	addedUsedLinks     []usedLink
-	ddlChecksLen       int
-	addedDeletedTables []catalog.ObjectID
+	addedUsed        []catalog.ObjectID
+	definitionsLen   int
+	truncated        map[catalog.ObjectID]truncUndo
+	truncatedDefsLen int
+	wroteCatalog     bool
+	columnUsesLen    int
+	addedUsedParts   []usedPart
+	written          map[catalog.ObjectID]writtenUndo
+	linkUsesLen      int
+	addedUsedLinks   []usedLink
+	ddlChecksLen     int
 
 	eventsOpsLen   int
 	eventsEmits    int
@@ -369,9 +368,6 @@ func (s *Savepoint) rollbackSchema(t *Tx) {
 	}
 	clear(sc.ddlChecks[s.ddlChecksLen:])
 	sc.ddlChecks = sc.ddlChecks[:s.ddlChecksLen]
-	for _, id := range s.addedDeletedTables {
-		delete(sc.deletedTables, id)
-	}
 }
 
 func (s *Savepoint) rollbackEvents(t *Tx) {
@@ -607,13 +603,6 @@ func (s *Savepoint) recordAddedUsedLink(k usedLink) {
 		return
 	}
 	s.addedUsedLinks = append(s.addedUsedLinks, k)
-}
-
-func (s *Savepoint) recordAddedDeletedTable(id catalog.ObjectID) {
-	if s == nil {
-		return
-	}
-	s.addedDeletedTables = append(s.addedDeletedTables, id)
 }
 
 func (s *Savepoint) beforeOutbox(ev *eventTxBuffer, k string) {

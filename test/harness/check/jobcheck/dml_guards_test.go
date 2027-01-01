@@ -1062,32 +1062,13 @@ func TestDMLCheckIntervalRowsAuxKeysAndStreamEmits(t *testing.T) {
 		}
 	}
 
-	// JB-2 rows, index/unique/row_id_map, and ON DELETE EMIT INTO stream emits.
-	stream := &catalog.Stream{
-		ID:     151,
-		OnFull: catalog.OnFullReject,
-		Schema: catalog.EventSchema{
-			ColumnSchema: catalog.ColumnSchema{
-				MaxColumnID: 1,
-				Columns:     []catalog.Column{{ID: 1, Name: "id", Type: types.Of(types.Int64)}},
-			},
-		},
-	}
+	// JB-2 rows and index/unique/row_id_map deltas.
 	tbl := &catalog.Table{
-		ID: 150, KeyVersion: catalog.KeyVersion1, MaxColumnID: 2, MaxIndexID: 1, MaxConstraintID: 2, MaxDeleteHookID: 1,
+		ID: 150, KeyVersion: catalog.KeyVersion1, MaxColumnID: 2, MaxIndexID: 1, MaxConstraintID: 2,
 		Columns:    []catalog.Column{{ID: 1, Name: "id", Type: types.Of(types.Int64)}, {ID: 2, Name: "v", Type: types.Of(types.Int64)}},
 		PrimaryKey: catalog.PrimaryKey{ID: 1, Name: "pk", Columns: []catalog.ColumnID{1}},
 		Indexes:    []catalog.Index{{ID: 1, Column: 2, KeyVersion: catalog.NewEntryKeyVersion, Stage: catalog.StagePublic}},
 		Uniques:    []catalog.Unique{{ID: 2, Name: "uq_v", Columns: []catalog.ColumnID{2}, KeyVersion: catalog.NewEntryKeyVersion, Stage: catalog.StagePublic}},
-		OnDeleteEmits: []catalog.OnDeleteEmit{{
-			ID:                  1,
-			Name:                "hk_del",
-			Stage:               catalog.StagePublic,
-			Target:              catalog.StreamTarget{ID: stream.ID},
-			TargetColumnIDs:     []catalog.ColumnID{1},
-			Values:              []catalog.Expression{{SQL: "id"}},
-			ReferencedColumnIDs: []catalog.ColumnID{1},
-		}},
 	}
 	noTn := keyspace.NoTenant()
 	ct := codec.Table{TableRef: catalog.TableRef{Def: tbl}}
@@ -1125,30 +1106,6 @@ func TestDMLCheckIntervalRowsAuxKeysAndStreamEmits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	streamRaw, err := catalog.EncodeDescriptor(stream)
-	if err != nil {
-		t.Fatal(err)
-	}
-	streamNameVal, err := catalog.EncodeNameTarget(catalog.NameTarget{Kind: catalog.KindStream, ID: stream.ID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	evPayload, err := codec.EncodeEventColumns(stream.Schema.Columns, []types.Value{types.Int64Value(1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	goodEv, err := logentry.EncodeStreamEvent(logentry.StreamEvent{Payload: logentry.NewEventBytes(evPayload)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	badEvPayload, err := codec.EncodeEventColumns(stream.Schema.Columns, []types.Value{types.Int64Value(99)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	badEv, err := logentry.EncodeStreamEvent(logentry.StreamEvent{Payload: logentry.NewEventBytes(badEvPayload)})
-	if err != nil {
-		t.Fatal(err)
-	}
 	jidDel := dmlTestJobID(0x2a)
 	specDel := jobfmt.DMLJobSpec{Scope: jobfmt.DMLGlobal{LeaseEpoch: 1}, Statement: jobfmt.DMLDelete{}, TargetNamespaceID: opt.Some(ids.ObjectID(catalog.PublicID)), TargetTableID: tbl.ID, FrozenNow: 100}
 	dAK := mustKey(t, func() ([]byte, error) { return keyspace.ActiveDmlJobKey(noTn, jidDel) })
@@ -1163,8 +1120,6 @@ func TestDMLCheckIntervalRowsAuxKeysAndStreamEmits(t *testing.T) {
 		frames := []RawFrame{
 			{ShardID: shardmap.GlobalID, LSN: 1, IsSync: true, Entry: logentry.Entry{LSN: 1, CatalogVersion: 1, Mutations: []logentry.Mutation{
 				makeDescPut(t, tbl), encodeNamePut(t, "del_t", tbl.ID),
-				logentry.TablePut{Key: catalog.DescriptorKey(stream.ID), Value: streamRaw},
-				logentry.TablePut{Key: keyspace.NameKey(catalog.PublicID, "ev_d"), Value: streamNameVal},
 			}}},
 			{ShardID: shardmap.GlobalID, LSN: 2, Entry: logentry.Entry{LSN: 2, CatalogVersion: 1, Mutations: []logentry.Mutation{
 				logentry.TablePut{Key: r1.Key(), Value: r1Val},
@@ -1195,17 +1150,15 @@ func TestDMLCheckIntervalRowsAuxKeysAndStreamEmits(t *testing.T) {
 		logentry.TableDelete{Key: revKey},
 		logentry.TableDelete{Key: mapKey},
 		logentry.TableDelete{Key: uks[0]},
-		logentry.StreamAppend{Stream: logentry.StreamID(stream.ID), Events: [][]byte{goodEv}},
 	}
 	if vs := runDel(fullDel).Violations(); len(vs) != 0 {
-		t.Fatalf("clean DELETE with index/unique/row_id_map/stream violations = %+v, want none", vs)
+		t.Fatalf("clean DELETE with index/unique/row_id_map violations = %+v, want none", vs)
 	}
 	if vs := runDel([]logentry.Mutation{
 		logentry.TableDelete{Key: fwdKey},
 		logentry.TableDelete{Key: revKey},
 		logentry.TableDelete{Key: mapKey},
 		logentry.TableDelete{Key: uks[0]},
-		logentry.StreamAppend{Stream: logentry.StreamID(stream.ID), Events: [][]byte{goodEv}},
 	}).Violations(); !hasInvariant(vs, "JB-2", "omitted DELETE") {
 		t.Fatalf("omitted DELETE violations = %+v, want JB-2 omitted DELETE", vs)
 	}
@@ -1214,18 +1167,8 @@ func TestDMLCheckIntervalRowsAuxKeysAndStreamEmits(t *testing.T) {
 		logentry.TableDelete{Key: fwdKey},
 		logentry.TableDelete{Key: revKey},
 		logentry.TableDelete{Key: mapKey},
-	}).Violations(); !hasInvariant(vs, "JB-2", "omitted auxiliary key") || !hasInvariant(vs, "JB-2", "emitted 0 StreamAppend events") {
-		t.Fatalf("omitted aux + stream violations = %+v", vs)
-	}
-	if vs := runDel([]logentry.Mutation{
-		logentry.TableDelete{Key: r1.Key()},
-		logentry.TableDelete{Key: fwdKey},
-		logentry.TableDelete{Key: revKey},
-		logentry.TableDelete{Key: mapKey},
-		logentry.TableDelete{Key: uks[0]},
-		logentry.StreamAppend{Stream: logentry.StreamID(stream.ID), Events: [][]byte{badEv}},
-	}).Violations(); !hasInvariant(vs, "JB-2", "StreamAppend[0] mismatch") {
-		t.Fatalf("wrong stream payload violations = %+v, want JB-2 StreamAppend mismatch", vs)
+	}).Violations(); !hasInvariant(vs, "JB-2", "omitted auxiliary key") {
+		t.Fatalf("omitted aux violations = %+v", vs)
 	}
 	extraUks, err := ct.UniqueKeys([]types.Value{types.Int64Value(1), types.Int64Value(99)})
 	if err != nil {
@@ -1248,8 +1191,6 @@ func TestDMLCheckIntervalRowsAuxKeysAndStreamEmits(t *testing.T) {
 	updRIDFrames := []RawFrame{
 		{ShardID: shardmap.GlobalID, LSN: 1, IsSync: true, Entry: logentry.Entry{LSN: 1, CatalogVersion: 1, Mutations: []logentry.Mutation{
 			makeDescPut(t, tbl), encodeNamePut(t, "del_t", tbl.ID),
-			logentry.TablePut{Key: catalog.DescriptorKey(stream.ID), Value: streamRaw},
-			logentry.TablePut{Key: keyspace.NameKey(catalog.PublicID, "ev_d"), Value: streamNameVal},
 		}}},
 		{ShardID: shardmap.GlobalID, LSN: 2, Entry: logentry.Entry{LSN: 2, CatalogVersion: 1, Mutations: []logentry.Mutation{
 			logentry.TablePut{Key: r1.Key(), Value: r1Val},
@@ -2023,60 +1964,6 @@ func TestDMLCheckSingleLifecycleStreamAndGlobalGuards(t *testing.T) {
 	}
 	if !hasInvariant(fGap.Violations(), "JB-1", "uncovered gap") {
 		t.Fatalf("checkCompleteness gap violations = %+v, want JB-1 uncovered gap", fGap.Violations())
-	}
-
-	// Stream event decode failures and wrong tenant.
-	stream := &catalog.Stream{ID: 182, OnFull: catalog.OnFullReject, Schema: catalog.EventSchema{ColumnSchema: catalog.ColumnSchema{MaxColumnID: 1, Columns: []catalog.Column{{ID: 1, Name: "id", Type: types.Of(types.Int64)}}}}}
-	stRaw, err := catalog.EncodeDescriptor(stream)
-	if err != nil {
-		t.Fatal(err)
-	}
-	stName, err := catalog.EncodeNameTarget(catalog.NameTarget{Kind: catalog.KindStream, ID: stream.ID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	td := makeDMLTenantTable(183, tt)
-	td.MaxDeleteHookID = 1
-	td.OnDeleteEmits = []catalog.OnDeleteEmit{{ID: 1, Name: "hk", Stage: catalog.StagePublic, Target: catalog.StreamTarget{ID: stream.ID}, TargetColumnIDs: []catalog.ColumnID{1}, Values: []catalog.Expression{{SQL: "id"}}, ReferencedColumnIDs: []catalog.ColumnID{2}}}
-	tK, tV, _ := encodeRowKV(t, td, []types.Value{types.StringValue("t1"), types.Int64Value(1), types.Int64Value(1), types.BytesValue("a")})
-	specTD := jobfmt.DMLJobSpec{Scope: jobfmt.DMLSingleTenant{Tenant: jobfmt.JobTenantRef{TypeID: tt, ID: "t1", TypeName: opt.None[string]()}, Registration: jobfmt.DMLRegistrationUnbound{}, LeaseEpoch: 1, CredentialTenantBound: false}, Statement: jobfmt.DMLDelete{}, TargetNamespaceID: opt.Some(ids.ObjectID(catalog.PublicID)), TargetTableID: td.ID, FrozenNow: 100}
-	tAK := mustKey(t, func() ([]byte, error) { return keyspace.ActiveDmlJobKey(tn, jidS) })
-	tPK := mustKey(t, func() ([]byte, error) { return keyspace.JobPayloadKey(tn, jidS) })
-	tTK := mustKey(t, func() ([]byte, error) { return keyspace.TenantJobKey(tn, jidS) })
-	wrongTnEv, err := logentry.EncodeStreamEvent(logentry.StreamEvent{HasTenant: true, TenantTypeID: tt, Tenant: "other", Payload: logentry.NewEventBytes([]byte{0xff, 0x01})})
-	if err != nil {
-		t.Fatal(err)
-	}
-	fEv := checkcore.NewFindings(nil, nil)
-	if err := Check(Input{ShardMap: smT, Findings: fEv, RawFrames: []RawFrame{
-		{ShardID: sid, LSN: 1, IsSync: true, Entry: logentry.Entry{LSN: 1, CatalogVersion: 1, Mutations: []logentry.Mutation{
-			makeDescPut(t, td), encodeNamePut(t, "td", td.ID),
-			logentry.TablePut{Key: catalog.DescriptorKey(stream.ID), Value: stRaw},
-			logentry.TablePut{Key: keyspace.NameKey(catalog.PublicID, "ev"), Value: stName},
-		}}},
-		{ShardID: sid, LSN: 2, Entry: logentry.Entry{LSN: 2, CatalogVersion: 1, Mutations: []logentry.Mutation{logentry.TablePut{Key: tK, Value: tV}}}},
-		{ShardID: sid, LSN: 3, Entry: logentry.Entry{LSN: 3, CatalogVersion: 1, Mutations: []logentry.Mutation{
-			logentry.TablePut{Key: tAK, Value: encodeDMLJobRec(t, jidS, specTD, jobfmt.StatusRunning{}, 0, 0)},
-			logentry.TablePut{Key: tPK, Value: mustEncodePayload(t, "DELETE FROM td WHERE id = 1")},
-		}}},
-		{ShardID: sid, LSN: 4, Entry: logentry.Entry{LSN: 4, CatalogVersion: 1, Mutations: []logentry.Mutation{
-			logentry.TableDelete{Key: tK},
-			logentry.StreamAppend{Stream: logentry.StreamID(stream.ID), Events: [][]byte{{0xff, 0x00}, wrongTnEv}},
-			logentry.TableDelete{Key: tAK},
-			logentry.TableDelete{Key: tPK},
-			logentry.TablePut{Key: tTK, Value: encodeDMLJobRec(t, jidS, specTD, jobfmt.StatusSucceeded{FinishedAt: 20}, 0, 1)},
-		}}},
-	}}); err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct{ inv, sub string }{
-		{"JB-2", "undecodable stream event"},
-		{"JB-4", "wrong tenant"},
-		{"JB-2", "failed to decode"},
-	} {
-		if !hasInvariant(fEv.Violations(), tc.inv, tc.sub) {
-			t.Errorf("missing %s %q in %+v", tc.inv, tc.sub, fEv.Violations())
-		}
 	}
 
 	// Global SHARED row TableDelete and TableDeleteRange history respected at RefLSN.

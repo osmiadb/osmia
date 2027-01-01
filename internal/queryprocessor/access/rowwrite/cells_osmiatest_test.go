@@ -695,58 +695,6 @@ func TestBuildAgainCellMemoryBoundReturnsErrNewRule(t *testing.T) {
 	}
 }
 
-func TestDeleteWriteSizeIncludesRowCellDeletes(t *testing.T) {
-	restore := codec.SetCellSplitForTest(int(codec.CellMinimum))
-	defer restore()
-
-	tbl := newCellTestTable(t, false)
-	big := types.BytesValue(string(bytes.Repeat([]byte("d"), int(codec.CellMinimum)+64)))
-	r, err := codec.Encode(tbl, []types.Value{types.Int64Value(1), big, types.Int64Value(7)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(r.Cells()) != 1 {
-		t.Fatalf("expected 1 external cell, got %d", len(r.Cells()))
-	}
-	ck, err := rowvalue.CellKey(r.Key(), uint32(r.Cells()[0].ColumnID))
-	if err != nil {
-		t.Fatal(err)
-	}
-	store := map[string][]byte{string(ck): r.Cells()[0].Payload}
-	st, err := tbl.DecodeStored(r.Key(), r.Value())
-	if err != nil {
-		t.Fatal(err)
-	}
-	kv, err := st.Row(&countingCellLookup{data: store}, codec.Every())
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Compare against the same row encoded inline (no cell mark).
-	restoreOff := codec.SetCellSplitForTest(0)
-	inlineRow, err := codec.Encode(tbl, []types.Value{types.Int64Value(1), big, types.Int64Value(7)})
-	restoreOff()
-	if err != nil {
-		t.Fatal(err)
-	}
-	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-	baseSize, err := DeleteWriteSize(acct, tbl, inlineRow)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := baseSize + int64(len(ck))
-	gotEncoded, err := DeleteWriteSize(acct, tbl, r)
-	if err != nil {
-		t.Fatal(err)
-	}
-	gotFromKV, err := DeleteWriteSize(acct, tbl, kv.Row())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if gotEncoded != want || gotFromKV != want {
-		t.Fatalf("DeleteWriteSize encoded=%d kv.Row=%d, want %d (base %d + cellKey %d)", gotEncoded, gotFromKV, want, baseSize, len(ck))
-	}
-}
-
 func TestWriteBackfillColumnRowDeletesRemovedCells(t *testing.T) {
 	restore := codec.SetCellSplitForTest(int(codec.CellMinimum))
 	defer restore()

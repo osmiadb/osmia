@@ -86,8 +86,6 @@ func TestCrossTenantDMLRegistrationAuthSlotsAndPayload(t *testing.T) {
 		step("CREATE TABLE other_t (tn tk_other, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),
 		step("CREATE TABLE g_t (id INT64, note STRING, PRIMARY KEY (id))"),
 		step("CREATE TABLE sh_t (id INT64, note STRING, PRIMARY KEY (id)) SHARED"),
-		step("CREATE QUEUE del_s (tn tk_string, id INT64) TENANT KEY (tn)"),
-		step("CREATE TABLE hook_t (tn tk_string, id INT64, note STRING, PRIMARY KEY (id), ON DELETE EMIT INTO del_s (id) VALUES (id)) TENANT KEY (tn)"),
 		step("CREATE ROLE r_no_any"),
 		step("GRANT SELECT, UPDATE, DELETE, JOB ON TABLE items TO r_no_any"),
 		step("GRANT SELECT ON TABLE ref TO r_no_any"),

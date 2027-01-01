@@ -21,8 +21,7 @@
 //     omitted while one common T <= Entry.LeaderTime is still required.
 //     Deadlines older than that window keep strict Row-TTL precedence in normal
 //     lives, and every actual expiry must satisfy deadline <= Entry.LeaderTime.
-//   - Deleted rows have a non-NULL expired row TTL deadline and emit every
-//     matching StagePublic ON DELETE hook event; updated rows have no expired
+//   - Deleted rows have a non-NULL expired row TTL deadline; updated rows have no expired
 //     row TTL deadline, change only expired column TTL columns (holding the
 //     evaluated replacement and obeying the no-op rule) and recomputed
 //     GENERATED columns, preserve every other StagePublic column byte-for-byte
@@ -39,11 +38,9 @@ package ttlcheck
 
 import (
 	"bytes"
-	"cmp"
 	"fmt"
 	"maps"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -63,19 +60,17 @@ import (
 // Scene names recorded by ttlcheck when verifying committed TableTTLChunk
 // entries.
 const (
-	SceneTTLRowDeleted           = "ttl_row_deleted"
-	SceneTTLRowDeleteHookEmitted = "ttl_row_delete_hook_emitted"
-	SceneTTLColumnUpdated        = "ttl_column_updated"
-	SceneTTLGeneratedRecomputed  = "ttl_generated_recomputed"
-	SceneTTLIndexDeltaChecked    = "ttl_index_delta_checked"
-	SceneTTLBigCellChecked       = "ttl_big_cell_checked"
+	SceneTTLRowDeleted          = "ttl_row_deleted"
+	SceneTTLColumnUpdated       = "ttl_column_updated"
+	SceneTTLGeneratedRecomputed = "ttl_generated_recomputed"
+	SceneTTLIndexDeltaChecked   = "ttl_index_delta_checked"
+	SceneTTLBigCellChecked      = "ttl_big_cell_checked"
 )
 
 // SceneNames returns a fresh slice of all scene names recorded by ttlcheck.
 func SceneNames() []string {
 	return []string{
 		SceneTTLRowDeleted,
-		SceneTTLRowDeleteHookEmitted,
 		SceneTTLColumnUpdated,
 		SceneTTLGeneratedRecomputed,
 		SceneTTLIndexDeltaChecked,
@@ -107,10 +102,6 @@ type Checker struct {
 	tableName      map[ids.ObjectID]string
 	types          map[ids.ObjectID]*catalog.NominalType
 	typeNames      map[string]ids.ObjectID
-	streams        map[ids.ObjectID]*catalog.Stream
-	queues         map[ids.ObjectID]*catalog.Queue
-	streamNames    map[string]ids.ObjectID
-	eventName      map[ids.ObjectID]string
 	shards         map[ids.ShardID]*shardKV
 	globalRows     map[ids.ObjectID]map[string][]kvVersion
 	globalCells    map[string][]kvVersion
@@ -142,10 +133,6 @@ func NewChecker(layout sqlmodel.TenantLayout, multiShard bool) *Checker {
 		tableName:   map[ids.ObjectID]string{},
 		types:       map[ids.ObjectID]*catalog.NominalType{},
 		typeNames:   map[string]ids.ObjectID{},
-		streams:     map[ids.ObjectID]*catalog.Stream{},
-		queues:      map[ids.ObjectID]*catalog.Queue{},
-		streamNames: map[string]ids.ObjectID{},
-		eventName:   map[ids.ObjectID]string{},
 		shards:      map[ids.ShardID]*shardKV{},
 		globalRows:  map[ids.ObjectID]map[string][]kvVersion{},
 		globalCells: map[string][]kvVersion{},
@@ -205,12 +192,6 @@ func (c *Checker) applyCatalog(e logentry.Entry) error {
 					}
 				}
 				delete(c.typeNames, name)
-				if id, ok := c.streamNames[name]; ok {
-					delete(c.streamNames, name)
-					if c.eventName[id] == name {
-						delete(c.eventName, id)
-					}
-				}
 			case bytes.HasPrefix(m.Key, keys.Descriptor.Tag()):
 				id, err := catalog.DecodeDescriptorKey(m.Key)
 				if err != nil {
@@ -218,18 +199,10 @@ func (c *Checker) applyCatalog(e logentry.Entry) error {
 				}
 				delete(c.tables, id)
 				delete(c.types, id)
-				delete(c.streams, id)
-				delete(c.queues, id)
 				if name, ok := c.tableName[id]; ok {
 					delete(c.tableName, id)
 					if c.names[name] == id {
 						delete(c.names, name)
-					}
-				}
-				if name, ok := c.eventName[id]; ok {
-					delete(c.eventName, id)
-					if c.streamNames[name] == id {
-						delete(c.streamNames, name)
 					}
 				}
 			}
@@ -249,10 +222,6 @@ func (c *Checker) applyCatalog(e logentry.Entry) error {
 					c.tables[id] = dd
 				case *catalog.NominalType:
 					c.types[id] = dd
-				case *catalog.Stream:
-					c.streams[id] = dd
-				case *catalog.Queue:
-					c.queues[id] = dd
 				}
 			case bytes.HasPrefix(m.Key, keys.Name.Tag()):
 				ns, name, err := catalog.DecodeNameKey(m.Key)
@@ -272,10 +241,7 @@ func (c *Checker) applyCatalog(e logentry.Entry) error {
 					c.tableName[target.ID] = name
 				case catalog.KindType:
 					c.typeNames[name] = target.ID
-				case catalog.KindStream, catalog.KindQueue:
-					c.streamNames[name] = target.ID
-					c.eventName[target.ID] = name
-				case catalog.KindNamespace, catalog.KindConsumer, catalog.KindSchedule:
+				case catalog.KindNamespace, catalog.KindStream, catalog.KindQueue, catalog.KindConsumer, catalog.KindSchedule:
 				}
 			}
 		}
@@ -453,19 +419,6 @@ func (c *Checker) buildCatalog() (*sqlmodel.Catalog, error) {
 	for _, name := range slices.Sorted(maps.Keys(c.names)) {
 		if t := c.tables[c.names[name]]; t != nil {
 			if err := cat.PutTable(name, t); err != nil {
-				return nil, err
-			}
-		}
-	}
-	for _, name := range slices.Sorted(maps.Keys(c.streamNames)) {
-		id := c.streamNames[name]
-		switch {
-		case c.streams[id] != nil:
-			if err := cat.PutEvents(name, sqlmodel.EventTable(id, c.streams[id].Schema)); err != nil {
-				return nil, err
-			}
-		case c.queues[id] != nil:
-			if err := cat.PutEvents(name, sqlmodel.EventTable(id, c.queues[id].Schema)); err != nil {
 				return nil, err
 			}
 		}
@@ -648,6 +601,14 @@ func (c *Checker) CheckAndApply(f *checkcore.Findings, shard ids.ShardID, lsn lo
 	if !ok {
 		return nil
 	}
+	if f != nil {
+		if len(pe.streamAppends) > 0 {
+			f.AddViolation("JB-5", "shard %s LSN %d TableTTLChunk emitted %d unexpected StreamAppend mutation(s)", shard, lsn, len(pe.streamAppends))
+		}
+		if pe.hasEventMeta {
+			f.AddViolation("JB-5", "shard %s LSN %d TableTTLChunk mutated unexpected stream or consumer metadata", shard, lsn)
+		}
+	}
 	if kt, hasTenant := ktOpt.Get(); hasTenant {
 		fk, err := keyspace.TenantFenceKey(kt)
 		if err != nil {
@@ -805,7 +766,6 @@ func (c *Checker) CheckAndApply(f *checkcore.Findings, shard ids.ShardID, lsn lo
 
 	evalEntryAt := func(evalTime time.Time, stopOnFirst bool) (checkcore.Findings, []TTLDeletion, error) {
 		var sf checkcore.Findings
-		var wantEmits []eventKey
 		var dels []TTLDeletion
 		deltas := newEntryDeltaAccum()
 		for _, r := range decodedRows {
@@ -814,7 +774,7 @@ func (c *Checker) CheckAndApply(f *checkcore.Findings, shard ids.ShardID, lsn lo
 				return checkcore.Findings{}, nil, fmt.Errorf("ttlcheck: eval TTL for table %d row %x: %w", tbl.ID, r.rk, err)
 			}
 			if !r.isPut {
-				del, ok := res.(sqlmodel.TTLDelete)
+				_, ok := res.(sqlmodel.TTLDelete)
 				if !ok {
 					addJB5On(&sf, "deleted row %x of table %d, but pre-image TTL evaluation gave %s", r.rk, tbl.ID, describeTTLResult(res))
 					if stopOnFirst {
@@ -830,13 +790,6 @@ func (c *Checker) CheckAndApply(f *checkcore.Findings, shard ids.ShardID, lsn lo
 					dels = append(dels, TTLDeletion{Shard: shard, LSN: lsn, Deadline: ids.EpochMicrosOf(dl)})
 				}
 				sf.RecordScene(SceneTTLRowDeleted, 1)
-				for _, em := range del.Emits {
-					ek, eerr := c.expectedEventKey(em, tnRefOpt)
-					if eerr != nil {
-						return checkcore.Findings{}, nil, eerr
-					}
-					wantEmits = append(wantEmits, ek)
-				}
 				if err := deltas.addRowDelta(tbl, []byte(r.rk), r.oldVals, r.oldRowID, nil, 0); err != nil {
 					return checkcore.Findings{}, nil, err
 				}
@@ -910,9 +863,6 @@ func (c *Checker) CheckAndApply(f *checkcore.Findings, shard ids.ShardID, lsn lo
 			}
 		}
 
-		if err := c.checkEmits(&sf, shard, lsn, pe, wantEmits); err != nil {
-			return checkcore.Findings{}, nil, err
-		}
 		if stopOnFirst && len(sf.Violations()) > 0 {
 			return sf, nil, nil
 		}
@@ -1020,77 +970,6 @@ func (c *Checker) CheckAndApply(f *checkcore.Findings, shard ids.ShardID, lsn lo
 			f.AddRawViolation(v)
 		}
 		f.AddScenes(primary.Scenes())
-	}
-	return nil
-}
-
-func cmpOptString(a, b opt.Val[string]) int {
-	av, aOK := a.Get()
-	bv, bOK := b.Get()
-	if aOK != bOK {
-		if !aOK {
-			return -1
-		}
-		return 1
-	}
-	return strings.Compare(av, bv)
-}
-
-func (c *Checker) checkEmits(f *checkcore.Findings, shard ids.ShardID, lsn logentry.LSN, pe parsedTTLEntry, want []eventKey) error {
-	appends := pe.streamAppends
-	if pe.hasEventMeta && len(appends) == 0 && f != nil {
-		f.AddViolation("JB-5", "shard %s LSN %d TableTTLChunk mutated stream or consumer metadata without emitting any StreamAppend event", shard, lsn)
-	}
-	wantCounts := map[eventKey]int{}
-	for _, w := range want {
-		wantCounts[w]++
-	}
-	gotCounts := map[eventKey]int{}
-	var matched int
-	for _, ap := range appends {
-		for _, raw := range ap.Events {
-			ev, err := logentry.DecodeStreamEvent(raw)
-			if err != nil {
-				if f != nil {
-					f.AddViolation("JB-5", "shard %s LSN %d TableTTLChunk appended undecodable stream event on %d: %v", shard, lsn, ap.Stream, err)
-				}
-				continue
-			}
-			ek, err := c.actualEventKey(ids.ObjectID(ap.Stream), ev)
-			if err != nil {
-				return err
-			}
-			gotCounts[ek]++
-		}
-	}
-	keysSorted := func(m map[eventKey]int) []eventKey {
-		return slices.SortedFunc(maps.Keys(m), func(a, b eventKey) int {
-			return cmp.Or(
-				cmp.Compare(a.targetID, b.targetID),
-				cmpOptString(a.tenant, b.tenant),
-				strings.Compare(a.cols, b.cols),
-				cmpOptString(a.orderKey, b.orderKey),
-				strings.Compare(a.headers, b.headers),
-			)
-		})
-	}
-	for _, ek := range keysSorted(wantCounts) {
-		w := wantCounts[ek]
-		g := gotCounts[ek]
-		matched += min(w, g)
-		if g < w && f != nil {
-			f.AddViolation("JB-5", "shard %s LSN %d TableTTLChunk is missing %d ON DELETE StreamAppend event(s) for target %d", shard, lsn, w-g, ek.targetID)
-		}
-	}
-	for _, ek := range keysSorted(gotCounts) {
-		g := gotCounts[ek]
-		w := wantCounts[ek]
-		if g > w && f != nil {
-			f.AddViolation("JB-5", "shard %s LSN %d TableTTLChunk emitted %d unexpected StreamAppend event(s) for target %d", shard, lsn, g-w, ek.targetID)
-		}
-	}
-	if matched > 0 && f != nil {
-		f.RecordScene(SceneTTLRowDeleteHookEmitted, uint64(matched))
 	}
 	return nil
 }

@@ -483,10 +483,6 @@ func (p *walkPopulator) fillValue(typ reflect.Type, path string, isRoot bool) re
 		ptr.Elem().Set(p.fillValue(elem, path, isRoot))
 		return ptr
 	case reflect.Struct:
-		if typ == reflect.TypeFor[opt.Val[ExprText]]() {
-			et := p.fillValue(reflect.TypeFor[ExprText](), path, false).Interface().(ExprText)
-			return reflect.ValueOf(opt.Some(et))
-		}
 		if typ == reflect.TypeFor[opt.Val[TTLClause]]() {
 			tc := p.fillValue(reflect.TypeFor[TTLClause](), path, false).Interface().(TTLClause)
 			return reflect.ValueOf(opt.Some(tc))

@@ -53,9 +53,6 @@ type Stream struct {
 	Consumers []AttachedConsumer
 	// Schema is the definition of the events of the Stream.
 	Schema EventSchema
-	// IncomingDeleteHooks lists ID-only ON DELETE EMIT INTO hooks targeting s,
-	// sorted strictly by (Table, Hook).
-	IncomingDeleteHooks []IncomingDeleteHook
 }
 
 // NewStream returns the definition of a new Stream with the object ID id and
@@ -100,7 +97,6 @@ func (s *Stream) Clone() *Stream {
 	c := *s
 	c.Consumers = slices.Clone(s.Consumers)
 	c.Schema = s.Schema.Clone()
-	c.IncomingDeleteHooks = slices.Clone(s.IncomingDeleteHooks)
 	return &c
 }
 
@@ -129,9 +125,6 @@ func (s *Stream) validate() error {
 	if err := s.Schema.validate(fmt.Sprintf("the stream %d", s.ID)); err != nil {
 		return err
 	}
-	if err := validateIncomingDeleteHooks(fmt.Sprintf("the stream %d", s.ID), s.IncomingDeleteHooks); err != nil {
-		return err
-	}
 	return s.validateAttached()
 }
 
@@ -151,7 +144,6 @@ func streamMessage(s *Stream) (*internalv1.StreamDescriptor, error) {
 		OnFull:                internalv1.StreamOnFull_STREAM_ON_FULL_REJECT,
 		Consumers:             attachedMessages(s.Consumers),
 		Schema:                schema,
-		IncomingDeleteHooks:   incomingDeleteHookMessages(s.IncomingDeleteHooks),
 	}
 	if s.OnFull == OnFullDropOldest {
 		msg.OnFull = internalv1.StreamOnFull_STREAM_ON_FULL_DROP_OLDEST
@@ -181,18 +173,13 @@ func stream(id ObjectID, msg *internalv1.StreamDescriptor) (*Stream, error) {
 	if err != nil {
 		return nil, err
 	}
-	incomingHooks, err := incomingDeleteHooksOf(msg.GetIncomingDeleteHooks())
-	if err != nil {
-		return nil, err
-	}
 	s := &Stream{
-		ID:                  id,
-		MaxAge:              maxAge,
-		MaxSize:             maxSize,
-		MaxSizePerTenant:    maxSizePerTenant,
-		Consumers:           attached(msg.GetConsumers()),
-		Schema:              schema,
-		IncomingDeleteHooks: incomingHooks,
+		ID:               id,
+		MaxAge:           maxAge,
+		MaxSize:          maxSize,
+		MaxSizePerTenant: maxSizePerTenant,
+		Consumers:        attached(msg.GetConsumers()),
+		Schema:           schema,
 	}
 	switch msg.GetOnFull() {
 	case internalv1.StreamOnFull_STREAM_ON_FULL_REJECT:

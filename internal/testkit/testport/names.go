@@ -33,6 +33,7 @@ const (
 	JobChunkCommitHold = "job_chunk_commit_hold"
 	JobFinalizeHold    = "job_finalize_hold"
 	DMLJobRegisterHold = "dml_job_register_hold"
+	DMLChunkHold       = "dml_chunk_hold"
 
 	// The network faults.
 	BackupDestinationUnreachable = "backup_destination_unreachable"

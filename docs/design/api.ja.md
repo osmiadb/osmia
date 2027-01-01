@@ -180,14 +180,14 @@ gRPC の標準のステータスコードに `google.rpc.ErrorInfo` を添えて
 * `WATERMARK_INVALID`：[`Watch` とウォーターマーク](#watch-とウォーターマーク)、[自動やり直しと冪等性](sdk.ja.md#自動やり直しと冪等性)
 * `IDEMPOTENCY_KEY_REUSED`：[冪等キー](transactions.ja.md#冪等キーidempotency_key)
 * `REFERENCE_VIOLATION`：[リンクの検査](tables.ja.md#リンクの検査)、[リンクとテナント](tenants.ja.md#リンクとテナント)
-* `DEPENDENTS_EXIST`：[削除](schema-changes.ja.md#削除)、[参照されている列](schema-changes.ja.md#参照されている列)、[リンクの検査](tables.ja.md#リンクの検査)、[行の TTL と列の TTL](tables.ja.md#行の-ttl-と列の-ttl)、[行の削除で発行するイベント](tables.ja.md#行の削除で発行するイベントon-delete-emit-into)、[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)、[認証情報の管理](security.ja.md#認証情報の管理)
+* `DEPENDENTS_EXIST`：[削除](schema-changes.ja.md#削除)、[参照されている列](schema-changes.ja.md#参照されている列)、[リンクの検査](tables.ja.md#リンクの検査)、[行の TTL と列の TTL](tables.ja.md#行の-ttl-と列の-ttl)、[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)、[認証情報の管理](security.ja.md#認証情報の管理)
 * `JOB_IN_PROGRESS`：[枠](jobs.ja.md#枠)
 * `TENANT_FENCED`：[`FENCE TENANT` と `UNFENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant)（`FAILED_PRECONDITION`、公式 SDK は自動でやり直さない。現在有効な遮断により拒否された場合は `metadata` に `tenantType`・`tenant`・現在の公開 `fenceId` を付け、未遮断テナントに対する空でない `fence_token` や `FENCE TENANT REPLACE` の不一致では `fenceId` を付けない。実装する PR で [`defs/reasons.txtpb`](../../defs/reasons.txtpb) に加える）
 * `TENANT_NOT_DRAINED`：[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)（`FAILED_PRECONDITION`、公式 SDK は自動でやり直さない。当該テナントに未完了イベントが残っている状態での `FORCE` なしの `PURGE TENANT` で返し、`metadata` の `pendingCategory`（`'pending'`、`'dlq'`、`'scheduled'`、`'outbox'` のいずれか）と `pendingCount` で最初に見つかった未完了分類と件数を伝える。実装する Milestone で [`defs/reasons.txtpb`](../../defs/reasons.txtpb) に加える）
 * `NAMED_EVENT_EXISTS`：[時刻指定のイベント](streams.ja.md#時刻指定のイベント)
 * `TYPE_MISMATCH`：[暗黙の型変換の禁止](types.ja.md#暗黙の型変換の禁止)
 * `TENANT_MISMATCH`：[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)
-* `BUFFER_FULL`、`TENANT_QUOTA_EXCEEDED`：[`CREATE STREAM`](streams.ja.md#create-stream)、[`CREATE QUEUE`](queues.ja.md#create-queue)、[Schedule](schedules.ja.md)、[再投入](consumers.ja.md#再投入)、[行の削除で発行するイベント](tables.ja.md#行の削除で発行するイベントon-delete-emit-into)、[パーティションをまたぐ非同期発行（`EMIT ASYNC INTO`）](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into)（旧 `STREAM_FULL` は Stream と Queue 共通の `BUFFER_FULL` に改名し、実装する Milestone で [`defs/reasons.txtpb`](../../defs/reasons.txtpb) の `retired` へ移す）
+* `BUFFER_FULL`、`TENANT_QUOTA_EXCEEDED`：[`CREATE STREAM`](streams.ja.md#create-stream)、[`CREATE QUEUE`](queues.ja.md#create-queue)、[Schedule](schedules.ja.md)、[再投入](consumers.ja.md#再投入)、[パーティションをまたぐ非同期発行（`EMIT ASYNC INTO`）](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into)（旧 `STREAM_FULL` は Stream と Queue 共通の `BUFFER_FULL` に改名し、実装する Milestone で [`defs/reasons.txtpb`](../../defs/reasons.txtpb) の `retired` へ移す）
 * `DISK_FULL`：[ディスクの空きと書き込みの失敗](operations.ja.md#ディスクの空きと書き込みの失敗)
 * `TX_TOO_LARGE`、`SNAPSHOT_EXPIRED`、`SIZE_LIMIT_EXCEEDED`：[大きさと時間の上限](limits.ja.md#大きさと時間の上限)
 * `SERVER_BUSY`：[上限を超えたときのエラー](limits.ja.md#上限を超えたときのエラー)
@@ -202,14 +202,13 @@ gRPC の標準のステータスコードに `google.rpc.ErrorInfo` を添えて
 * `objectType` の値は、`system.*` システムビューおよび [`EXPLAIN`](sql.ja.md#explain) の `object_type` と大文字・小文字の変換なしに 1 対 1 で一致する `UPPER_SNAKE_CASE`（`"SCHEMA"`、`"TYPE"`、`"TABLE"`、`"STREAM"`、`"QUEUE"`、`"CONSUMER"`、`"SCHEDULE"`、`"COLUMN"`、`"LINK"`、`"INDEX"`、`"CONSTRAINT"`、`"ROLE"`、`"TOKEN"`、`"TOKEN_ISSUER"`、`"JOB"`、`"QUERY"`、`"NODE"`、`"SHARD"`）に統一する。
 * `objectName` は、インスタンス内で一意に定まる正規の修飾形で統一する（識別子は `.` を含まないため曖昧にならない。[名前の規則](limits.ja.md#名前の規則)）。
   * インスタンス直下の対象（`SCHEMA`、`ROLE`、`TOKEN`、`TOKEN_ISSUER`、`JOB`、`QUERY`、`NODE`、`SHARD`）：`<名前>`
-  * 名前空間に属する対象（`TYPE`、`TABLE`、`STREAM`、`QUEUE`、`CONSUMER`、`SCHEDULE`）：`<名前空間>.<名前>`（たとえば削除フックの宛先の Stream・Queue を `DROP` しようとした `DEPENDENTS_EXIST` では、削除フックを持つテーブルを `objectType = "TABLE"`、`objectName = "<名前空間>.<table>"` で示す）
+  * 名前空間に属する対象（`TYPE`、`TABLE`、`STREAM`、`QUEUE`、`CONSUMER`、`SCHEDULE`）：`<名前空間>.<名前>`
   * カタログの子要素（`COLUMN`、`LINK`、`INDEX`、`CONSTRAINT`。`INDEX` は索引を張った列の名前を使う）：`<名前空間>.<親オブジェクト>.<名前>`（トランザクションや `DEPENDENTS_EXIST` の検査は複数の名前空間にまたがるため、親の名前空間も常に含める。なお、`WITH` 句などのカタログに属さないクエリ別名に対して存在しない列を参照した `OBJECT_NOT_FOUND` では、`objectName` は付けず `objectType = "COLUMN"` と `sqlOffset` で位置を示す）
 * 旧 `table` メタデータキーは廃止し（実装する Milestone で [`defs/reasons.txtpb`](../../defs/reasons.txtpb) の `retired` へ移す）、対象オブジェクトを持つすべての制約・参照・バッファ系のエラーも `objectType` と `objectName` で統一して名指しする（実装する Milestone で [`defs/reasons.txtpb`](../../defs/reasons.txtpb) に反映する）。
   * `UNIQUE_VIOLATION`：`objectType = "TABLE"`、`objectName = "<名前空間>.<テーブル>"`、`constraint`（テーブルの主キーまたは `UNIQUE` 制約の名前）。
   * `CHECK_VIOLATION`：`objectType`（`"TABLE"`、`"STREAM"`、または `"QUEUE"`）、`objectName = "<名前空間>.<名前>"`、`constraint`。
   * `NOT_NULL_VIOLATION`：`objectType`（`"TABLE"`、`"STREAM"`、または `"QUEUE"`）、`objectName = "<名前空間>.<名前>"`、`column`（[`non_null(<式>)`](expressions.ja.md#null-の剥がしnon_null) の評価結果が `NULL` になった場合は列の違反ではないため 3 つとも付けない）。
   * `REFERENCE_VIOLATION`：`objectType = "TABLE"`、`objectName = "<名前空間>.<テーブル>"`（`LINK ... ENFORCED` を持つ側のテーブル）、`link`。
-  * 削除フックのイベントを作れないことによるエラー（[書き込み時の検証](tables.ja.md#宣言の規則-1)と[イベントを作れない場合](tables.ja.md#イベントを作れない場合)。`VALUE_OUT_OF_RANGE`、`DIVISION_BY_ZERO`、`NOT_NULL_VIOLATION`、`CHECK_VIOLATION`、`INVALID_VALUE`、`SIZE_LIMIT_EXCEEDED`）：`objectType = "TABLE"`、`objectName = "<名前空間>.<テーブル>"`（削除フックを持つテーブル）、`onDelete`（削除フックの名前）、`target = "<名前空間>.<宛先>"`。宛先の制約や列の違反では、上の `constraint` または `column` も付ける（宛先の制約と列を指す）。
   * `NAMED_EVENT_EXISTS`、`BUFFER_FULL`、`TENANT_QUOTA_EXCEEDED`：対象が Stream、Queue、または Schedule の場合（Consumer での本体外 `REDRIVE` が購読先 Stream の容量上限に達した場合のその購読先 Stream、および `UNPIN TENANT` での移動先シャード上限超過を含む）は `objectType`（`"STREAM"`、`"QUEUE"`、または `"SCHEDULE"`）と `objectName`（`<名前空間>.<名前>`）を付ける。[`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) が送信元 Outbox の保持上限に達した `TENANT_QUOTA_EXCEEDED` または `BUFFER_FULL` では、特定の 1 つの Stream・Queue の上限ではないため `objectType` と `objectName` を付けず `limit = "outbox"` を付ける。
 * 対話型トランザクション（`Transaction`）および単一文 RPC（`Query`、`Watch`、`StartJob`、`ControlJob`、`Control`）では、どのエラーにも `stepIndex` を付けない。対話型トランザクションでは文を 1 つずつ送るためである（複数の `SqlStep` を配列で送る `ExecuteTxRequest.steps` および `ExecuteCatalogTxRequest.statements` では下記のとおり `stepIndex` を付ける）。
 * `stepIndex` を文の構文解析とパラメータのエラーにも付けるのは、どちらも位置が 1 つの文に決まるためである。

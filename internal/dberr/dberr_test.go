@@ -349,16 +349,16 @@ func TestReplaceReplacesFieldsInOrderWithoutDuplicatesOrMutation(t *testing.T) {
 	got := e.Replace(
 		Field(reasons.MetadataObjectType, "TABLE"),
 		Field(reasons.MetadataObjectName, "public.t"),
-		Field(reasons.MetadataOnDelete, "h1"),
-		Field(reasons.MetadataTarget, "public.s"),
-		Field(reasons.MetadataOnDelete, "h2"),
+		Field(reasons.MetadataPath, "p1"),
+		Field(reasons.MetadataKeyName, "u1"),
+		Field(reasons.MetadataPath, "p2"),
 	)
 	want := []FieldValue{
 		Field(reasons.MetadataConstraint, "c1"),
 		Field(reasons.MetadataObjectType, "TABLE"),
 		Field(reasons.MetadataObjectName, "public.t"),
-		Field(reasons.MetadataOnDelete, "h2"),
-		Field(reasons.MetadataTarget, "public.s"),
+		Field(reasons.MetadataPath, "p2"),
+		Field(reasons.MetadataKeyName, "u1"),
 	}
 	if len(got.metadata) != len(want) {
 		t.Fatalf("Replace metadata = %+v, want %+v", got.metadata, want)

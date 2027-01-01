@@ -65,13 +65,7 @@ type TTLChunkRequest struct {
 	AfterPK     opt.Val[[]byte]
 	OnlyPKs     [][]byte
 	MaxScanRows opt.Val[int]
-	// BlockedTargets holds pass-local (target, tenant) buffer_full blocks.
-	BlockedTargets []TTLBlockedTarget
 }
-
-// TTLBlockedTarget identifies a hook target (and optional tenant) that returned
-// BUFFER_FULL or TENANT_QUOTA_EXCEEDED earlier in the current TTL pass.
-type TTLBlockedTarget = exec.TTLBlockedTarget
 
 // TTLChunkOutcome is the sealed outcome of running one table TTL chunk.
 type TTLChunkOutcome interface {
@@ -138,21 +132,6 @@ type TTLChunkTooLarge struct {
 	FailedPK    opt.Val[[]byte]
 }
 
-// TTLChunkBufferFull reports that commit rejected the chunk for BUFFER_FULL or
-// TENANT_QUOTA_EXCEEDED. AppliedPKs, LastPK, and ReachedEnd let the runner
-// split multi-row chunks down to one row before marking Blocked full; Skipped,
-// OldestOverdue, and NextFutureDeadline preserve observations from the
-// rejected scan when the runner splits instead of rebuilding the same range.
-type TTLChunkBufferFull struct {
-	Blocked            TTLBlockedTarget
-	AppliedPKs         [][]byte
-	Skipped            []exec.TTLSkippedRow
-	OldestOverdue      opt.Val[time.Time]
-	NextFutureDeadline opt.Val[time.Time]
-	LastPK             opt.Val[[]byte]
-	ReachedEnd         bool
-}
-
 func (TTLChunkCommitted) ttlChunkOutcome()      {}
 func (TTLChunkConflict) ttlChunkOutcome()       {}
 func (TTLChunkFenced) ttlChunkOutcome()         {}
@@ -161,7 +140,6 @@ func (TTLChunkTableGone) ttlChunkOutcome()      {}
 func (TTLChunkNotLeader) ttlChunkOutcome()      {}
 func (TTLChunkSharedDataSize) ttlChunkOutcome() {}
 func (TTLChunkTooLarge) ttlChunkOutcome()       {}
-func (TTLChunkBufferFull) ttlChunkOutcome()     {}
 
 func tableTTLHasSharedRef(cat catalog.Reader, t *catalog.Table) (bool, error) {
 	checkRefs := func(refs []catalog.LinkedTableColumnRef) (bool, error) {
@@ -523,28 +501,6 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 						ReachedEnd:         chunkRes.ReachedEnd,
 					}, nil
 				}
-			case ttlCommitErrBufferFull, ttlCommitErrTenantQuota:
-				target, _ := de.Value(reasons.MetadataObjectName)
-				tnOpt := opt.None[keyspace.Tenant]()
-				if errClass == ttlCommitErrTenantQuota && ktn.HasTenant() {
-					tnOpt = opt.Some(ktn)
-				}
-				nf, failOut, perr := peekAfterReject()
-				if perr != nil {
-					return nil, perr
-				}
-				if failOut != nil {
-					return failOut, nil
-				}
-				return TTLChunkBufferFull{
-					Blocked:            TTLBlockedTarget{Target: target, Tenant: tnOpt},
-					AppliedPKs:         appliedPKsOf(chunkRes.Applied),
-					Skipped:            chunkRes.Skipped,
-					OldestOverdue:      chunkRes.OldestOverdue,
-					NextFutureDeadline: nf,
-					LastPK:             chunkRes.LastPK,
-					ReachedEnd:         chunkRes.ReachedEnd,
-				}, nil
 			case ttlCommitErrOther:
 			}
 		}
@@ -573,17 +529,6 @@ func (c *JobCoordinator) ExecuteTTLChunk(ctx context.Context, shardID ids.ShardI
 	default:
 		return TTLChunkConflict{}, nil
 	}
-}
-
-func appliedPKsOf(applied []exec.TTLAppliedRow) [][]byte {
-	if len(applied) == 0 {
-		return nil
-	}
-	pks := make([][]byte, len(applied))
-	for i, row := range applied {
-		pks[i] = row.PK
-	}
-	return pks
 }
 
 func formatTTLTimestampLiteral(t time.Time) string {
@@ -654,10 +599,6 @@ func buildTTLPlans(
 	}
 	cat := bind.Catalog{Uses: tx.Catalog(), Reads: tx.Catalog(), Snapshot: tx.Catalog(), Scan: scan}
 	bReq := bind.Request{Scope: bind.ScopeOf(tn)}
-	deleteHooks, err := bind.CompileDeleteHooks(cat, tbl, schemaName+"."+tableName, false)
-	if err != nil {
-		return nil, nil, exec.TTLChunkOptions{}, err
-	}
 	boundSel, err := bind.Bind(parsedSel, cat, bReq)
 	if err != nil {
 		return nil, nil, exec.TTLChunkOptions{}, err
@@ -703,8 +644,6 @@ func buildTTLPlans(
 		MaxScanRows:          req.MaxScanRows,
 		AfterPK:              req.AfterPK,
 		OnlyPKs:              onlyPKs,
-		DeleteHooks:          deleteHooks,
-		BlockedTargets:       req.BlockedTargets,
 		ExpireBeforeDeadline: testport.Enabled && testport.Defect(testport.DefectTableTTLExpireBeforeDeadline),
 	}
 	return selPlan, updPlan, opts, nil
@@ -851,15 +790,13 @@ const (
 	ttlCommitErrOther ttlCommitErrClass = iota
 	ttlCommitErrDiskFull
 	ttlCommitErrSizeLimit
-	ttlCommitErrBufferFull
-	ttlCommitErrTenantQuota
 )
 
 var ttlCommitErrClasses = reasons.NewTable(reasons.Cases[ttlCommitErrClass]{
 	DiskFull:              ttlCommitErrDiskFull,
 	SizeLimitExceeded:     ttlCommitErrSizeLimit,
-	BufferFull:            ttlCommitErrBufferFull,
-	TenantQuotaExceeded:   ttlCommitErrTenantQuota,
+	BufferFull:            ttlCommitErrOther,
+	TenantQuotaExceeded:   ttlCommitErrOther,
 	TxConflict:            ttlCommitErrOther,
 	LeaderUnavailable:     ttlCommitErrOther,
 	IssuerKeysUnavailable: ttlCommitErrOther,

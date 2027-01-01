@@ -6,7 +6,7 @@ Table・Stream・Queue・Schedule の関係および名前空間の規則は、[
 
 ```sql
 CREATE TABLE [IF NOT EXISTS] <テーブル> (
-  { <列の定義> | <制約の定義> | <リンクの定義> | <索引の定義> | <削除フック> }, ...
+  { <列の定義> | <制約の定義> | <リンクの定義> | <索引の定義> }, ...
 ) [ TENANT KEY (<列>) | SHARED ] [ SET ttl = <timestamp式> ];
 ```
 
@@ -16,7 +16,6 @@ CREATE TABLE [IF NOT EXISTS] <テーブル> (
 | `<制約の定義>` | `[CONSTRAINT <名前>] { PRIMARY KEY (<列>, ...) \| UNIQUE (<列>, ...) \| CHECK (<条件>) }` |
 | `<リンクの定義>` | `LINK <リンク名> (<列>, ...) TO <テーブル> [(<列>, ...)] [ENFORCED]` |
 | `<索引の定義>` | `INDEX (<列>)` |
-| `<削除フック>` | `ON DELETE [<名前>] EMIT INTO <queue_or_stream> [ (<宛先列>, ...) VALUES (<式>, ...) ] [ ORDERING KEY (<式>) ] [ HEADERS (<式>) ] [ WHERE (<条件>) ]`（[行の削除で発行するイベント](#行の削除で発行するイベントon-delete-emit-into)） |
 | `[ TENANT KEY (<列>) \| SHARED ]` | クラスタ上の配置と可視性スコープ（`TENANT KEY` は Tenant Shard 分割、`SHARED` は全テナント参照可能な共有マスタ、省略時は非公開の Global Shard） |
 | `SET ttl = <timestamp式>` | 行の有効期限（[行の TTL と列の TTL](#行の-ttl-と列の-ttl)） |
 
@@ -36,7 +35,7 @@ CREATE TABLE invoices (
 ) TENANT KEY (tenant_id);
 ```
 
-* DDL は、`(...)` 内の構造要素（列・主キー・制約・リンク・索引・列の `TTL`・削除フック）、`)` 直後のスコープ句（`TENANT KEY` / `SHARED`）、および括弧なしの末尾設定句 `SET <項目> = <値>, ...`（テーブルでは `SET ttl = <timestamp式>`。Stream・Queue・Consumer・Schedule・トークン・トークン発行元でも同じ 3 層構造を使う）に分離する。`(...)` の中に `TENANT KEY`、`SHARED`、または行の `TTL (...)` は書かず、`TENANT KEY` と `SHARED` の同時指定や重複指定、および `WITH (...)` は文法上成立しない（`SQL_SYNTAX`）。列を参照して保存・評価される式（`AS (<式>) STORED`、`CHECK (<条件>)`、列の `TTL (<timestamp式>) SET <式>`、削除フックの `ORDERING KEY (<式>)`・`HEADERS (<式>)`・`WHERE (<条件>)`）は、すべて外側のかっこを必須とする形に統一する。
+* DDL は、`(...)` 内の構造要素（列・主キー・制約・リンク・索引・列の `TTL`）、`)` 直後のスコープ句（`TENANT KEY` / `SHARED`）、および括弧なしの末尾設定句 `SET <項目> = <値>, ...`（テーブルでは `SET ttl = <timestamp式>`。Stream・Queue・Consumer・Schedule・トークン・トークン発行元でも同じ 3 層構造を使う）に分離する。`(...)` の中に `TENANT KEY`、`SHARED`、または行の `TTL (...)` は書かず、`TENANT KEY` と `SHARED` の同時指定や重複指定、および `WITH (...)` は文法上成立しない（`SQL_SYNTAX`）。列を参照して保存・評価される式（`AS (<式>) STORED`、`CHECK (<条件>)`、列の `TTL (<timestamp式>) SET <式>`）は、すべて外側のかっこを必須とする形に統一する。
 * 列は名前と型を持つ。列は既定で `NULL` を許さず、列の型（および列内の `Struct` のフィールドの型）に `Nullable(Array(T))` と `Nullable(Map(K, V))` は使えない（[NULL](types.ja.md#null)）。
 * `DEFAULT <式>` で、挿入時に省略された場合の既定値を宣言できる。既定値には、定数式と `uuidv7()`、`uuidv4()`、`NOW()` を使える。同じ行の他の列は参照できない。
 * 後置句 `TENANT KEY (<列>)` で、行をテナントに分けるテナントキーを宣言できる。規則は[宣言](tenants.ja.md#宣言)にある。
@@ -180,7 +179,7 @@ CREATE TABLE employees (
   * プログラムは、オブジェクトの削除と同じに扱う。指している子の行を先に消す（平坦な複合主キーを持つ多階層集約は、`WHERE root_id = $root_id` の主キー前方一致 `DELETE` で子の階層から順に消せる）。
 * 検査は `RESTRICT` の 1 種類だけとする。`CASCADE`、`SET NULL`、およびコミットまで遅らせる検査は持たない。
   * 理由：`CASCADE` は文が名指ししない別テーブルの行を暗黙に書き換え、書き込み量と OCC の読取範囲がスキーマ変更だけで予測不能に膨らむ（[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)）。子や孫が大きく育つと、親の 1 行の削除が 1 つの文の書き込みの上限（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）を超え、親を永久に消せなくなる。また、子のテーブルの `DELETE` 権限を持たないユーザーが、親の削除で子を消せてしまう。どのテーブルをどの順で消すかはアプリケーションのトランザクションに明示する。テーブル間の依存関係はスキーマ宣言の `LINK` にすべて表れるため、アプリケーションや外部の静的検査ツールで削除順を検証できる。
-  * 親と一緒に消したい子のテーブルは、既定の非強制 `LINK` で親を指し、親に[削除フック](#行の削除で発行するイベントon-delete-emit-into)を宣言して、そのワーカーで子を消す。子の行が少ないと分かっている場合は、1 つのトランザクションに子と親の `DELETE` を並べる。
+  * 親と一緒に消したい子のテーブルは、既定の非強制 `LINK` で親を指し、親を消すのと同じトランザクションで子を `DELETE` する。子の行が多い場合は、バックグラウンドの定期ジョブで子と親を順に `DELETE` する。
 * 検査は、[制約](#制約)と同じく、文ごとに、文が終わった時点の状態で行う。DML のジョブの塊ごとの検査と、1 つの文が複数の規則に違反する場合の規則も、制約と同じである。
   * 例：1 つの `DELETE` で、上司と、その上司を指す部下を、まとめて消せる。
   * 例：トランザクションは、親を、子より前の文で挿入し、子を、親より前の文で削除する。
@@ -291,7 +290,7 @@ SET AUTO_INCREMENT ON invoices (id) = 1050;
 
 ## 行の TTL と列の TTL
 
-テーブルでは、期限を過ぎた行を自動で削除する**行の TTL**と、行を残したまま特定の列の値だけを明示的な置換値で上書きする**列の TTL**を宣言できる。セッションや一時トークンの期限切れ削除、ゴミ箱に入れてから一定期間後の完全削除、料金プランごとの履歴の保持期間、および注文や利用明細の行を残したまま生の本文・IP アドレスなどの列値を一定期間後に消去・マスクする用途に使う。行の TTL で消える行の後始末（S3 の実体や従属テーブルの削除）は、[削除フック](#行の削除で発行するイベントon-delete-emit-into)で行う。
+テーブルでは、期限を過ぎた行を自動で削除する**行の TTL**と、行を残したまま特定の列の値だけを明示的な置換値で上書きする**列の TTL**を宣言できる。セッションや一時トークンの期限切れ削除、ゴミ箱に入れてから一定期間後の完全削除、料金プランごとの履歴の保持期間、および注文や利用明細の行を残したまま生の本文・IP アドレスなどの列値を一定期間後に消去・マスクする用途に使う。外部ストレージの実体を持つ行の削除と後始末は、[外部ストレージの実体を持つ行の扱い](#外部ストレージの実体を持つ行の扱い)の手順で行う。
 
 ```sql
 CREATE TABLE sessions (
@@ -381,7 +380,7 @@ CREATE TABLE usage_details (
 * **リンク先を読む期限の直列化可能性：** 期限の式がリンク先（`SHARED` テーブルを含む）を読む場合も、行の削除と列の上書きは、そのリンク先の値を読んだ通常のトランザクションと同じく直列化可能に確定する（`TX-3`）。プランの `UPDATE` と並行して走った塊は、更新前と更新後のどちらか一方の値だけで判定される。
 * **同じ行の評価と適用の順序：**
   * 同じ行の行の TTL とすべての列の TTL は、変更前の同じ行の状態で判定する。
-  * 行の TTL が期限切れであれば、列の上書きをせずに行ごと削除する。テーブルに[削除フック](#行の削除で発行するイベントon-delete-emit-into)があれば、同じトランザクションでイベントを発行する。
+  * 行の TTL が期限切れであれば、列の上書きをせずに行ごと削除する。
   * 行が残る場合は、期限を過ぎたすべての列の TTL を 1 回の更新としてまとめて置き換えてから、生成列を計算し直し、`CHECK` 制約とユニーク制約を検査する。複数の列を同時に検査する `CHECK` 制約が、列を 1 つずつ置き換える途中の状態で違反にならないようにするためである。
 * **索引・生成列・制約の維持：**
   * 行の TTL による削除は、通常の `DELETE` と同じく、その行の索引エントリとユニーク制約エントリを同じトランザクションで削除する。
@@ -389,7 +388,7 @@ CREATE TABLE usage_details (
   * すでに列の値が置換値と等しく、参照する生成列も一致している行は、再度上書きしない。
   * 他のトランザクションと競合した塊は、サーバーが自動でやり直す。
 * **処理できない行：**
-  * 次の行は、制約や上限を破らないため、その行だけを処理せずに残す。期限の式の評価がエラーになる行（`VALUE_OUT_OF_RANGE` など）。列の TTL で上書きした後の行が複数列にまたがる `CHECK` 制約や生成列の `UNIQUE` 制約に違反する行（`CHECK_VIOLATION`、`UNIQUE_VIOLATION`）。`SHARED` テーブルの列の TTL で値が大きくなり、インスタンスの `1 GiB` 上限（`shared_data_size`。[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）を超える行（同じ塊の中の縮小・同サイズ置換行はそのまま適用する）。削除フックのイベントを作れないか、発行先が満杯の行（[イベントを作れない場合](#イベントを作れない場合)）。
+  * 次の行は、制約や上限を破らないため、その行だけを処理せずに残す。期限の式の評価がエラーになる行（`VALUE_OUT_OF_RANGE` など）。列の TTL で上書きした後の行が複数列にまたがる `CHECK` 制約や生成列の `UNIQUE` 制約に違反する行（`CHECK_VIOLATION`、`UNIQUE_VIOLATION`）。`SHARED` テーブルの列の TTL で値が大きくなり、インスタンスの `1 GiB` 上限（`shared_data_size`。[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）を超える行（同じ塊の中の縮小・同サイズ置換行はそのまま適用する）。
   * 処理しなかった事実は、監視指標（`osmia_table_ttl_skipped_rows_total`。`reason` は `"value_out_of_range"`、`"check_violation"`、`"unique_violation"`、`"not_null_violation"`、`"size_limit_exceeded"`、`"shared_data_size"`、`"buffer_full"`、`"division_by_zero"`、`"invalid_value"`、`"dependents_exist"`）と `warn` ログ `table_ttl_row_skipped`（シャード・テーブル・理由の組ごとの発生期間に 1 回だけ、テーブル名と理由だけを記録し、主キーや列の値は書かない）で運用者に伝える。原因が解消されれば、その後の走査で処理される。
 * **Fence 中のテナントとディスク空き不足時：** [`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) によって遮断されているテナントの行は、処理できない行に数えずに `UNFENCE TENANT` まで処理を保留する。`DISK_FULL` の間は、単一行 tombstone の追記で予約作業領域を圧迫しないよう行の TTL と列の TTL のどちらも待機する（[ディスクの空きと書き込みの失敗](operations.ja.md#ディスクの空きと書き込みの失敗)）。
 * **古い版のバイト列の物理消去：** 行の TTL と列の TTL は単一行の `DELETE` および `UPDATE` として確定し、確定後の読み取りからは即座に消える。消した行と上書き前の列の値のバイト列は、通常の `UPDATE` と `DELETE` と同じ上限時間のうちにデータディレクトリから消える（[消したデータが残る時間](operations.ja.md#消したデータが残る時間)）。列の TTL でマスクした個人情報を、専用の消去の文なしにディスクから消すためである。
@@ -402,27 +401,9 @@ ALTER TABLE <テーブル> ALTER COLUMN <列> SET TTL (<timestamp式>) SET <定�
 ALTER TABLE <テーブル> ALTER COLUMN <列> DROP TTL;
 ```
 
-## 行の削除で発行するイベント（`ON DELETE EMIT INTO`）
+### 外部ストレージの実体を持つ行の扱い
 
-テーブルの要素 `ON DELETE EMIT INTO` は、行単位の削除で消える行ごとに、その行の列の値から Queue または Stream のイベントを同じトランザクションで発行する。手動の `DELETE` と行の TTL による削除のどちらで消えても、S3 などの外部ストレージの実体、外部の検索索引、および従属テーブルの行の後始末を取りこぼさないために使う。
-
-```sql
-<テーブルの要素> ::=
-  ON DELETE [<名前>] EMIT INTO <queue_or_stream>
-    [ ( <宛先列>, ... ) VALUES ( <式>, ... ) ]
-    [ ORDERING KEY (<式>) ]
-    [ HEADERS (<式>) ]
-    [ WHERE (<条件>) ]
-```
-
-```sql
-ALTER TABLE <テーブル> ADD ON DELETE [<名前>] EMIT INTO <queue_or_stream>
-  [ ( <宛先列>, ... ) VALUES ( <式>, ... ) ]
-  [ ORDERING KEY (<式>) ]
-  [ HEADERS (<式>) ]
-  [ WHERE (<条件>) ];
-ALTER TABLE <テーブル> DROP ON DELETE <名前>;
-```
+リンクをたどる行の `TTL` は、上の `usage_details` のように外部ストレージの実体を持たない行だけに使う。S3 などの外部ストレージに実体を持つ行では、削除と後始末イベントの発行をアプリが同じトランザクションで行う。
 
 ```sql
 CREATE QUEUE delete_blob (
@@ -450,39 +431,7 @@ CREATE QUEUE blob_gc_delete (
   )
 );
 
-CREATE QUEUE cleanup_thread (
-  workspace_id workspace_id,
-  thread_id    thread_id
-) TENANT KEY (workspace_id);
-
--- ゴミ箱から 30 日、または最終更新からプランの保持期間で消えるスレッド
-CREATE TABLE threads (
-  workspace_id   workspace_id,
-  thread_id      thread_id,
-  last_active_at TIMESTAMP DEFAULT NOW(),
-  trashed_at     Nullable(TIMESTAMP),
-  ...
-  PRIMARY KEY (thread_id),
-  LINK workspace (workspace_id) TO workspaces,
-  INDEX (last_active_at),
-  ON DELETE EMIT INTO cleanup_thread (thread_id) VALUES (thread_id)
-) TENANT KEY (workspace_id)
-  SET ttl = CASE
-    WHEN trashed_at IS NOT NULL THEN trashed_at + 30d
-    ELSE last_active_at + workspace.plan.history_for
-  END;
-
--- 従属テーブルは非強制 LINK で親を指す
-CREATE TABLE messages (
-  workspace_id workspace_id,
-  thread_id    thread_id,
-  message_id   message_id,
-  body         STRING,
-  PRIMARY KEY (thread_id, message_id),
-  LINK thread (thread_id) TO threads
-) TENANT KEY (workspace_id);
-
--- アップロード前に予約行を作り、未確定のまま期限が切れた行も削除フックで後始末する
+-- プランに応じて寿命が変わる確定済みの行に、行の TTL は付けない
 -- バケット名は行に持たせず、ワーカーの設定から読む
 -- リトライ時も含めて予約のたびに新しい file_id を割り当て、object_key を再利用しない
 CREATE TABLE attachments (
@@ -496,24 +445,26 @@ CREATE TABLE attachments (
   PRIMARY KEY (thread_id, message_id, file_id),
   UNIQUE (object_key),
   LINK message (thread_id, message_id) TO messages,
-  INDEX (created_at),
-  ON DELETE EMIT INTO delete_blob (object_key)
-    VALUES (object_key)
-) TENANT KEY (workspace_id)
-  SET ttl = CASE
-    WHEN confirmed_at IS NULL THEN created_at + 1h
-    ELSE NULL
-  END;
+  INDEX (created_at)
+) TENANT KEY (workspace_id);
 ```
 
 ```sql
--- 1. 予約行を先に作り、オブジェクトをアップロードしてから確定する
+-- 1. 予約行を先に作り、同じトランザクションで未確定用の遅延削除イベントを予約する
 --    object_key は <テナント ID>/<ファイル ID> の形にする（リトライ時も新しい file_id を割り当てる）
 BEGIN FOR TENANT workspace_id '019512ef-0000-7000-8000-000000000001';
   INSERT INTO attachments (thread_id, message_id, file_id, object_key)
     VALUES ($thread_id, $message_id, $file_id, $object_key);
+  EMIT INTO delete_blob (object_key)
+    VALUES ($object_key)
+    VISIBLE AFTER 1h
+    NAMED $object_key;
 COMMIT;
+
 -- ここでワーカー設定のバケットの object_key へアップロードする
+
+-- 2. 確定のトランザクション（UPDATE と CANCEL の両ステップで変更件数 = 1 を assert し、
+--    どちらか一方が 0 件ならトランザクション全体をロールバックする）
 BEGIN FOR TENANT workspace_id '019512ef-0000-7000-8000-000000000001';
   UPDATE attachments
     SET confirmed_at = NOW()
@@ -521,17 +472,29 @@ BEGIN FOR TENANT workspace_id '019512ef-0000-7000-8000-000000000001';
       AND message_id = $message_id
       AND file_id = $file_id
       AND confirmed_at IS NULL;
+  CANCEL ON delete_blob NAMED $object_key;
 COMMIT;
 
--- 2. delete_blob のワーカー（テナント指定トランザクション）
+-- 3. 確定済み行の定期後始末（アプリの定期ジョブで DELETE と EMIT を 1 トランザクションにまとめる）
+BEGIN FOR TENANT workspace_id '019512ef-0000-7000-8000-000000000001';
+  DELETE FROM attachments
+    WHERE thread_id = $thread_id
+      AND message_id = $message_id
+      AND file_id = $file_id;
+  EMIT INTO delete_blob (object_key)
+    VALUES ($object_key);
+COMMIT;
+
+-- 4. delete_blob のワーカー（テナント指定トランザクション）
 --    グローバルの blob_gc_intake へ非同期で渡し、テナントの Queue には待機を残さない
+--    （CANCEL を使わない設計では、ここで attachments の行がまだ残っていないか確認してもよい）
 BEGIN FOR TENANT workspace_id '019512ef-0000-7000-8000-000000000001';
   EMIT ASYNC INTO blob_gc_intake (object_key)
     VALUES ($object_key);
   ACK ON delete_blob $receipt;
 COMMIT;
 
--- 3. blob_gc_intake のワーカー（テナントなしトランザクション）
+-- 5. blob_gc_intake のワーカー（テナントなしトランザクション）
 --    VISIBLE AFTER に --backup-retention 以上の期間（既定は 14d）を指定する
 BEGIN;
   EMIT INTO blob_gc_delete (prefix, object_key)
@@ -540,13 +503,13 @@ BEGIN;
   ACK ON blob_gc_intake $receipt;
 COMMIT;
 
--- 4. blob_gc_delete のワーカー（テナントなしトランザクション）
+-- 6. blob_gc_delete のワーカー（テナントなしトランザクション）
 --    ワーカー設定のバケットから prefix 配下の全オブジェクトの全版、または object_key の全版を消してから ACK する
 BEGIN;
   ACK ON blob_gc_delete $receipt;
 COMMIT;
 
--- 5. テナントの解約（テナント指定トランザクション）
+-- 7. テナントの解約（テナント指定トランザクション）
 --    PURGE TENANT を先に、EMIT ASYNC INTO を後に並べて 1 トランザクションで確定する
 BEGIN FOR TENANT workspace_id '019512ef-0000-7000-8000-000000000001';
   PURGE TENANT;
@@ -554,7 +517,7 @@ BEGIN FOR TENANT workspace_id '019512ef-0000-7000-8000-000000000001';
     VALUES ('019512ef-0000-7000-8000-000000000001/');
 COMMIT;
 
--- 6. 復元後の照合（テナントなしトランザクション）
+-- 8. 復元後の照合（テナントなしトランザクション）
 --    どの行も指していない実体を即座には消さず、blob_gc_intake へ積む
 BEGIN;
   EMIT INTO blob_gc_intake (object_key)
@@ -562,54 +525,14 @@ BEGIN;
 COMMIT;
 ```
 
-* 例では、`threads` の行が `DELETE` または行の TTL で消えると `cleanup_thread` に仕事が積まれる。そのワーカーは、同じテナントのトランザクションで `attachments` と `messages` の該当行を `DELETE` して `ACK` する。`attachments` の各行の削除（手動の `DELETE` でも未確定のまま期限切れになった行の TTL でも）は、同じトランザクションで `delete_blob` に削除の仕事を積む。
-* **予約を先に作るアップロード手順と `object_key` の非再利用：** アップロードの前に `confirmed_at` を `NULL` にして予約行を作り、そのあと外部ストレージへアップロードしてから `confirmed_at` を更新する。失敗したアップロードのやり直しを含め、予約のたびに必ず新しい `file_id` を割り当てる。1 つの `object_key`（`<テナント ID>/<ファイル ID>`）は生涯を通じて 1 つの行だけに属させ、再利用しない。`UNIQUE (object_key)` は同じテナント内の生存している 2 行が同じ `object_key` を共有することを防ぐが、期限切れや削除で消えた行の `object_key` の再利用までは防げないため、非再利用の規則が引き続き要る（再利用すると、最初の予約の期限切れで積まれた遅延削除が、後から確定した新しい実体を消す）。アップロードが途中で終わって確定されなかった予約行は 1 時間で行の TTL により消え、削除フックが `object_key` の後始末を積む。確定の `UPDATE` の更新行数が 0 だった場合はすでに予約が切れているため、アプリはそのアップロードを失敗として扱う（アップロード済みの実体も、予約切れで積まれた遅延削除がすべての版ごと消す）。
+* **未確定のアップロードの予約と取り消し：** アップロードの前に `confirmed_at` を `NULL` にして予約行を作り、同じトランザクションで `VISIBLE AFTER 1h NAMED <オブジェクトキー>` を付けた遅延削除イベントを `delete_blob` へ積む。アップロード完了後の確定トランザクションでは、`UPDATE` と `CANCEL ON delete_blob NAMED <オブジェクトキー>` を実行し、両方のステップで変更件数が `1` でなければロールバックする（または `delete_blob` のワーカーが実体を消す前に行の有無を確認する）。確定の `UPDATE` または `CANCEL` が `0` 件だった場合はすでに予約が切れているか削除ジョブが動き出しているため、アプリはそのアップロードを失敗として扱う。失敗したアップロードのやり直しを含め、予約のたびに必ず新しい `file_id` を割り当て、`object_key`（`<テナント ID>/<ファイル ID>`）を再利用しない。
+* **`PURGE TENANT` との関係：** テナントの `delete_blob` Queue に未処理の予約イベントが残っている間、`FORCE` なしの `PURGE TENANT` は `TENANT_NOT_DRAINED` で拒否される。解約前に予約を取り消すか処理し終えてから実行するか、`PURGE TENANT FORCE` を使う（[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)）。
+* **プランに応じて寿命が変わる外部ファイル：** 確定済みの `attachments` 行には行の `TTL` を宣言しない。アプリの定期ジョブが期限切れの行を選び、1 つのトランザクションで `DELETE` と `EMIT INTO delete_blob` を実行する。`INSERT` 時に無条件の遅延削除を積まないのは、確定済みの行の実体を消したり、プラン変更後の期限切れ行の実体を取りこぼしたりするのを防ぐためである。
 * **バケット名は行に持たない：** `attachments`、`delete_blob`、`blob_gc_intake`、`blob_gc_delete` はバケット名を持たず、ワーカーが環境設定から読む。そのため、データベースのコピーを開発環境へ持ち込んでも本番バケットを指さない。
-* **`--backup-retention` 以上の遅延削除と 2 段のグローバル Queue：** 実体は行の削除と同時に消さず、`--backup-retention`（既定は `14d`。[バックアップと復元](operations.ja.md#バックアップと復元)）以上待ってから消す。`delete_blob` のワーカーは仕事を `EMIT ASYNC INTO` でテナントなしの `blob_gc_intake` へ渡して `ACK` し、`blob_gc_intake` のワーカーはそれを `VISIBLE AFTER` 付きで `blob_gc_delete` へ出し直して `ACK` する。2 段に分けるのは、`EMIT ASYNC INTO` が `VISIBLE AFTER` を取れず（[パーティションをまたぐ非同期発行（`EMIT ASYNC INTO`）](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into)）、テナントの Queue に待つイベントがあると `FORCE` なしの `PURGE TENANT` を止めるためである（[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)）。`blob_gc_delete` のワーカーは、`prefix` が非 `NULL` ならその接頭辞配下のすべてのオブジェクトのすべての版を消し、そうでなければ `object_key` のすべての版を消してから `ACK` する。1 つの `object_key` を再利用しないため、確定前にアップロードをやり直して残った古い版も含めて取りこぼしなく消せる。すでに消えている対象に対する削除は成功扱いとして `ACK` する（復元後の照合などで同じ `object_key` が重複して積まれても安全に処理できる）。
-* **解約時の原子的な削除：** 解約したテナント ID を再利用しない前提で、末尾に `/` を付けた接頭辞（`'019512ef-0000-7000-8000-000000000001/'`）を使い、`PURGE TENANT` と `EMIT ASYNC INTO blob_gc_intake (prefix)` を 1 つのトランザクションで送る。途中の停止で外部ストレージの実体だけが残ることを防ぎ、実体も遅延の間は保持される。`PURGE TENANT` は実行時点のトランザクション内状態を検査するため、`EMIT ASYNC INTO` を先に書くと未配送の Outbox として `TENANT_NOT_DRAINED` で失敗する。必ず `PURGE TENANT` を先に置く。他に未完了イベントや未配送の Outbox が残っている場合は、処理し終えてから実行するか `PURGE TENANT FORCE` を使う（[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)）。
-* **復元後の照合：** `--backup-retention` の期間内の任意の時点へ復元しても、削除した行の実体は遅延の間残っているため、復元した行は実体を失わない。復元後は、外部ストレージの実体とデータベースの行を 1 回突き合わせ、どの行も指していない実体（復元時点より後にアップロードされた実体、および復元時点より前に行が削除されて `--backup-retention` の遅延待ちになっている実体）を即座には消さず、`blob_gc_intake`（`object_key` 列）へ積む。これにより、復元直後に `--backup-retention` の期間内のより古い時点へ復元し直しても、その時点の行が指す実体を失わない。照合では、先に外部ストレージの実体を列挙し終えてからデータベースの行を読む（どのアップロードも実体のアップロード前に予約行をコミットしているため、列挙の時点ですでに存在した実体は、復元で予約行が巻き戻された場合と、その行がすでに削除された場合を除き、後続の読み込みに必ず行が現れる）。
-
-### 宣言の規則
-
-* **名前：** `<名前>` は、同じテーブルの削除フックの中で一意とする。省略した場合は、制約と同じく `_` で始まる名前を DB が付ける。名前は `_<宛先名>_emit` とし、宛先がテーブルと別の名前空間にある場合は `_<宛先の名前空間>_<宛先名>_emit` とする。その名前がすでにある場合は、名前の後に、空いている最も小さい 1 以上の数を付ける（[制約](#制約)）。1 つのテーブルに宣言できる削除フックの数には上限がある（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
-* **宛先：** 宛先は、テーブルと同じパーティションスコープの Queue または Stream に限る。
-  * `TENANT KEY (<列>)` のテーブルからは、同じテナント型の `TENANT KEY` を宣言した Queue または Stream へ発行する。宛先の `TENANT KEY` の列には削除される行のテナント ID が入るため、列の並びに書かなくてよい。
-  * `GLOBAL` と `SHARED` のテーブルからは、グローバル Queue またはグローバル Stream へ発行する。
-  * スコープが合わない宛先、および Queue と Stream 以外のオブジェクトはエラー（`INVALID_REQUEST`）とし、宛先がない場合はエラー（`OBJECT_NOT_FOUND`）とする。
-* **式：** `VALUES`、`ORDERING KEY`、`HEADERS`、`WHERE` の式には、削除される行の通常列と保存済みの生成列（`AS (...) STORED`）、定数、および決定論的な演算子と関数だけを書ける。`NOW()`、`uuidv7()`、`uuidv4()`、サブクエリ、リンクをたどるパスは書けない（`INVALID_REQUEST`）。発行されるイベントが、削除された行の値だけで決まるようにするためである。
-* **条件：** `WHERE (<条件>)` を書いた場合は、削除される行で条件が `TRUE` のときだけ発行する。`FALSE` と `UNKNOWN`（`NULL`）のときは発行しない。
-* **列の並び：** `(<宛先列>, ...) VALUES (<式>, ...)` を省いた場合は、すべての列を省いた [`EMIT INTO`](streams.ja.md#emit) と同じく評価する（宛先が `0` 列か、すべての列が省略可能な場合に限る）。省いた列の `DEFAULT`、生成列の計算、非 `NULL` と `CHECK` 制約の検査も、`EMIT INTO` と同じ規則に従う。
-* **権限：** `CREATE TABLE` と `ALTER TABLE ... ADD ON DELETE` には、テーブルを作成・変更する権限に加えて、宛先の `EMIT` 権限が要る。宣言の後に行を削除するユーザーには、テーブルの `DELETE` 権限だけを求める（[権限](security.ja.md#権限)）。
-* **依存の保護：** 削除フックが参照する列は `RENAME COLUMN` に追従する。参照する列の `DROP COLUMN` と非互換な型の変更はエラー（`DEPENDENTS_EXIST`）とする。宛先の `DROP`、宛先の参照される列の非互換な変更、および宛先への必須列の追加も、エラー（`DEPENDENTS_EXIST`、`objectType` は `"TABLE"`、`objectName` は削除フックを持つテーブル）とする（[変更できるもの](schema-changes.ja.md#変更できるもの)、[削除](schema-changes.ja.md#削除)）。
-* **書き込み時の検証：** 削除フックの式は、削除される行の値と定数だけで決まる。そのため、行を削除したときにイベントを作れるかどうかは、行を書いた時点で決まる。削除フックを持つテーブルに行を `INSERT` または `UPDATE` する文（`INSERT ... ON CONFLICT DO UPDATE` と列の TTL による上書きを含む）は、テーブルの生成列と `CHECK` 制約を検査した後に、書いた行で削除フックのイベントを作ってみる。`WHERE` の評価、`WHERE` が `TRUE` の場合の `VALUES`・`ORDERING KEY`・`HEADERS` の評価、宛先の既定値と生成列の計算、宛先の `NULL` を許さない列と `CHECK` 制約の検査、イベントの大きさの上限、および行の削除に伴う書き込みと一致するすべての削除フックのイベントの合計の大きさ（`64 MiB`、超過は `SIZE_LIMIT_EXCEEDED`、`limit = "row_delete_writes"`。`ON ROW ERROR SKIP` で行単位に捕捉できる。[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）である。作れない場合は、その書き込みをそのエラー（`VALUE_OUT_OF_RANGE`、`DIVISION_BY_ZERO`、`NOT_NULL_VIOLATION`、`CHECK_VIOLATION`、`INVALID_VALUE`、`SIZE_LIMIT_EXCEEDED`）で失敗させる。`metadata` には、テーブル（`objectType` は `"TABLE"`、`objectName`）、削除フックの名前（`onDelete`）、および宛先（`target`）を付ける（[エラー](api.ja.md#エラー)）。
-  * 理由：テーブルの行は 1 つ 32 MiB まで書けるが、イベントは 1 件 1 MiB までである。書き込みを受け付けてしまうと、削除するとイベントを作れず、決して消せない行が残る。誤りは、最初の書き込みで分かるほうがよい（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。
-  * 既存のテーブルへの `ADD ON DELETE` は、既存の行でもイベントを作れることを確かめるバックグラウンドの処理である（[変更できるもの](schema-changes.ja.md#変更できるもの)）。
-* 宣言の一覧は [`system.on_delete_emits`](system-views.ja.md#systemon_delete_emits) で見られる。
-
-### 発行する操作と発行しない操作
-
-| 操作 | 削除フック |
-| --- | --- |
-| `DELETE`（`ExecuteTx`、対話型の `Transaction`） | 発行する |
-| DML のジョブ（`START JOB [CROSS TENANT] DELETE`） | 発行する（塊ごとのトランザクションで） |
-| 行の TTL による削除 | 発行する |
-| `INSERT`、`UPDATE`、`INSERT ... ON CONFLICT DO UPDATE`、列の TTL による上書き | 発行しない |
-| `PURGE TENANT [FORCE]`、`TRUNCATE TABLE`、`DROP TABLE` | 発行しない |
-
-* 発行は、行の削除と同じシャードの同じトランザクションで確定する。1 つの文で複数の行が消える場合は、消える行ごとに、宣言した順に発行する。
-* **範囲とコンテナの削除は発行しない：** `PURGE TENANT`、`TRUNCATE TABLE`、`DROP TABLE` は、行を 1 つずつ読まずに範囲を一括で消す操作である。削除フックのあるテーブルに行が残っていても止めず、発行もしない（[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)）。
-  * 理由：解約したテナントの消去を、テーブルを列挙せずに 1 文で、行数によらない時間で終わらせるためである。行ごとに発行すれば、大口のテナントほど消去が終わらなくなる。
-  * 外部ストレージと併用する場合の手順は、[行の削除で発行するイベント（`ON DELETE EMIT INTO`）](#行の削除で発行するイベントon-delete-emit-into)の例に従う。
-* **挿入と更新のフックは持たない：** 単一テナントの復元（[`osmia import --replace`](cli.ja.md#osmia-export-と-osmia-import)）や一括更新のジョブで意図しない発行が大量に起き、業務の分岐が DDL に漏れ出すためである。挿入と更新に伴うイベントは、アプリがトランザクションの中で明示的に `EMIT` する（[データベース内での業務ロジックの実行](../non-goals.ja.md#データベース内での業務ロジックの実行)）。
-### イベントを作れない場合
-
-イベントを発行できないまま、行だけが消えることはない。発行できない原因は、宛先の満杯と、イベントを作れないことの 2 つである。後者は、書き込み時の検証で防ぐが、宛先の列の追加などで後から起きることがある。DLQ は宛先と同じ列と制約と上限を持つため、作れないイベントの退避先には使わない。
-
-| 原因 | `DELETE`（`ExecuteTx`、`Transaction`） | DML のジョブの `DELETE` | 行の TTL |
-| --- | --- | --- | --- |
-| 宛先の Queue（または `on_full = 'REJECT'` の Stream）が `max_bytes` か `max_bytes_per_tenant` に達している | トランザクション全体を `BUFFER_FULL` または `TENANT_QUOTA_EXCEEDED` で失敗させる | 塊を一時的な失敗として、サーバーがやり直す（[処理のしかた](jobs.ja.md#処理のしかた)） | 行を消さずに残し（`reason = "buffer_full"`）、空きができたら消す |
-| イベントを作れない（式の評価のエラー、宛先の `NULL` を許さない列か `CHECK` 制約の違反、イベントの大きさの上限） | トランザクション全体をそのエラーで失敗させる | 塊をそのエラーで失敗させ、ジョブは `FAILED` になる | 行を消さずに残す（`reason` はエラーの種類）。削除フックを消すか、行を直せば、その後の走査で消す |
+* **`--backup-retention` 以上の遅延削除と 2 段のグローバル Queue：** 実体は行の削除と同時に消さず、`--backup-retention`（既定は `14d`。[バックアップと復元](operations.ja.md#バックアップと復元)）以上待ってから消す。`delete_blob` のワーカーは仕事を `EMIT ASYNC INTO` でテナントなしの `blob_gc_intake` へ渡して `ACK` し、`blob_gc_intake` のワーカーはそれを `VISIBLE AFTER` 付きで `blob_gc_delete` へ出し直して `ACK` する。2 段に分けるのは、`EMIT ASYNC INTO` が `VISIBLE AFTER` を取れず（[パーティションをまたぐ非同期発行（`EMIT ASYNC INTO`）](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into)）、テナントの Queue に待つイベントがあると `FORCE` なしの `PURGE TENANT` を止めるためである。`blob_gc_delete` のワーカーは、`prefix` が非 `NULL` ならその接頭辞配下のすべてのオブジェクトのすべての版を消し、そうでなければ `object_key` のすべての版を消してから `ACK` する。すでに消えている対象に対する削除は成功扱いとして `ACK` する。
+* **解約時の原子的な削除：** 解約したテナント ID を再利用しない前提で、末尾に `/` を付けた接頭辞（`'019512ef-0000-7000-8000-000000000001/'`）を使い、`PURGE TENANT` と `EMIT ASYNC INTO blob_gc_intake (prefix)` を 1 つのトランザクションで送る。途中の停止で外部ストレージの実体だけが残ることを防ぎ、実体も遅延の間は保持される。`PURGE TENANT` は実行時点のトランザクション内状態を検査するため、必ず `PURGE TENANT` を先に置く。
+* **復元後の照合：** `--backup-retention` の期間内の任意の時点へ復元しても、削除した行の実体は遅延の間残っているため、復元した行は実体を失わない。復元後は、外部ストレージの実体とデータベースの行を 1 回突き合わせ、どの行も指していない実体を即座には消さず、`blob_gc_intake`（`object_key` 列）へ積む。照合では、先に外部ストレージの実体を列挙し終えてからデータベースの行を読む。
 
 ## テーブルのデータを消す
 
-`TRUNCATE TABLE` と `PURGE TENANT` は、[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)にある。どちらも[削除フック](#行の削除で発行するイベントon-delete-emit-into)を発行しない。テーブル自体の削除は、[削除](schema-changes.ja.md#削除)にある。
+`TRUNCATE TABLE` と `PURGE TENANT` は、[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)にある。テーブル自体の削除は、[削除](schema-changes.ja.md#削除)にある。

@@ -17,7 +17,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
-	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -328,9 +327,6 @@ func (d *tableDML) updateChunk(src source.ScanSource, lookupRange func(lower, up
 		if err != nil {
 			return 0, 0, 0, err
 		}
-		if err := d.validateDeleteHooks(p.Scan.Table, t, rw.next, env); err != nil {
-			return 0, 0, 0, err
-		}
 		if !rw.write {
 			return 0, 0, 0, nil
 		}
@@ -385,55 +381,26 @@ func (d *tableDML) deleteChunk(src source.ScanSource, lookupRange func(lower, up
 		t.Tenant = tenant.Key{}
 	}
 	writeFactor := int64(1 + len(t.Def.Indexes) + len(t.Def.Uniques))
-	var (
-		removed       []rowwrite.Change
-		stagedEmits   []stagedDeleteHookEmit
-		lastEmitStart int
-	)
+	var removed []rowwrite.Change
 	need := deleteNeed(p, t, env)
 	lastPK, reachedEnd, err := d.scanChunkRows(src, lookupRange, &p.Scan, t, need, p.Where, env, opts, writeFactor, func(old codec.KVRow, size int) (int64, int64, int64, error) {
 		held := account.RowMemorySize(size, old.Values())
 		if err := d.acct.Hold(held); err != nil {
 			return 0, 0, 0, err
 		}
-		emitStart := len(stagedEmits)
-		var emitBytes int64
-		if len(p.Scan.Table.DeleteHooks) > 0 {
-			emits, eb, _, eerr := buildRowDeleteHookEvents(d.acct, d.lead, p.Scan.Table, t, old.Row(), d.tenant, env, nil)
-			if eerr != nil {
-				return 0, 0, 0, eerr
-			}
-			emitBytes = eb
-			if len(emits) > 0 {
-				if err := d.acct.Hold(int(emitBytes)); err != nil {
-					return 0, 0, 0, err
-				}
-				stagedEmits = append(stagedEmits, emits...)
-			}
-		}
-		if testport.Enabled {
-			lastEmitStart = emitStart
-		}
 		// A removal encodes no row, so the chunk does not hold the raw fields.
 		removed = append(removed, rowwrite.Change{Old: opt.Some(old.WithoutRaw()), N: len(removed)})
-		return int64(size), emitBytes, int64(held) + emitBytes, nil
+		return int64(size), 0, int64(held), nil
 	})
 	if err != nil {
 		return DMLChunkResult{}, err
 	}
 	if len(removed) > 0 && testport.Enabled && testport.Defect(testport.DefectDMLChunkDropLastRow) {
-		stagedEmits = stagedEmits[:lastEmitStart]
 		removed = removed[:len(removed)-1]
 	}
 	if len(removed) > 0 {
 		if err := rowwrite.Apply(d.tx, d.acct, &t, "the rows that the job removes", removed...); err != nil {
 			return DMLChunkResult{}, err
-		}
-		if len(p.Scan.Table.DeleteHooks) > 0 {
-			recordDeleteHookUses(d.uses, p.Scan.Table)
-			if err := stageDeleteHookEmits(d.events, d.precond, d.lead, stagedEmits, map[catalog.ObjectID]bool{}); err != nil {
-				return DMLChunkResult{}, err
-			}
 		}
 		d.paths.forget()
 		rowwrite.Wrote(d.tx, t)

@@ -116,12 +116,6 @@ Meta Shard のカタログに定義されたテーブルごとに 1 行を返す
 
 * 列は、`schema_name`（`STRING`）、`object_type`（`STRING`：`'TABLE'`、`'STREAM'`、または `'QUEUE'`）、`object_name`（`STRING`）、`constraint_name`（`STRING`）、`constraint_type`（`STRING`：`'PRIMARY_KEY'`、`'UNIQUE'`、または `'CHECK'`）、`column_names`（`Array(STRING)`：`'PRIMARY_KEY'` と `'UNIQUE'` では構成列の定義順の配列、`'CHECK'` では空配列 `[]`）、`check_expr`（`Nullable(STRING)`：`'CHECK'` では条件式、`'PRIMARY_KEY'` と `'UNIQUE'` では `NULL`）、`key_encoding_version`（`Nullable(UINT64)`：`'PRIMARY_KEY'` と `'UNIQUE'` の[キーの符号化の版](architecture.ja.md#キーの符号化の版)、`'CHECK'` では `NULL`）である（旧 `table_name`・`definition` の廃止と `object_type`・`object_name`・`column_names`・`check_expr` の追加は、実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に反映する）。
 
-### `system.on_delete_emits`
-
-テーブルに宣言された削除フック（[`ON DELETE EMIT INTO`](tables.ja.md#行の削除で発行するイベントon-delete-emit-into)）ごとに 1 行を返す。削除フックは、`(schema_name, table_name, hook_name)` で一意に識別する。
-
-* 列は、`schema_name`（`STRING`）、`table_name`（`STRING`：削除フックを持つテーブルの名前）、`hook_name`（`STRING`：削除フックの名前。省略して DB が付けた名前を含む）、`ordinal_position`（`UINT64`：同じテーブルの削除フックの中で宣言した順に `1` から始まる番号。この順に発行する）、`target_type`（`STRING`：`'STREAM'` または `'QUEUE'`）、`target_schema`（`STRING`）、`target_name`（`STRING`：宛先の Stream または Queue の名前）、`target_columns`（`Array(STRING)`：宛先列の並び。省いた場合は空配列 `[]`）、`value_exprs`（`Array(STRING)`：`VALUES` の式の並び。`target_columns` と同じ順で、省いた場合は空配列 `[]`）、`ordering_key_expr`（`Nullable(STRING)`：`ORDERING KEY` の式。省いた場合は `NULL`）、`headers_expr`（`Nullable(STRING)`：`HEADERS` の式。省いた場合は `NULL`）、`where_expr`（`Nullable(STRING)`：`WHERE` の条件。省いた場合は `NULL`）である（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
-
 ## Stream・Queue・Consumer・Schedule
 
 ### `system.streams`
@@ -352,7 +346,7 @@ GROUP BY fingerprint, statement, reason;
   * `execution_time_us`（`UINT64`）：`Query` とトランザクション（やり直した試行と DML のジョブの塊を含む）の実行時間の合計（マイクロ秒）。
   * `scan_bytes`（`UINT64`）：`Query` とトランザクション（やり直した試行と DML のジョブの塊を含む）が走査したバイト数の合計（バイト）。
   * `write_bytes`（`UINT64`）：コミットしたトランザクション（コミットした DML のジョブの塊を含む）が書き込んだバイト数の合計（バイト）。
-  * `emitted_event_count`（`UINT64`）：送信元のコミットで確定した `EMIT` イベント（`EMIT ASYNC INTO`、[削除フック](tables.ja.md#行の削除で発行するイベントon-delete-emit-into)による発行、`TRIGGER SCHEDULE`、および Schedule の自動発火を含む）の件数。
+  * `emitted_event_count`（`UINT64`）：送信元のコミットで確定した `EMIT` イベント（`EMIT ASYNC INTO`、`TRIGGER SCHEDULE`、および Schedule の自動発火を含む）の件数。
   * `delivered_event_count`（`UINT64`）：Consumer、Queue、および Schedule が配信したイベント（再配信を含む）の件数。
   * `settled_event_count`（`UINT64`）：コミットしたトランザクションで適用した決着（`ACK`、`NAK`、`DEFER`、`TERM`）の件数。
 
@@ -374,7 +368,7 @@ LIMIT 20;
 ### テナントの統計の数え方
 
 * 対象は、Global Shard・各 Tenant Shard で実行した読み取り専用 `Query`、`Watch` の初回評価（`execution_time_us` と `scan_bytes` に初回評価分だけを計上し、`query_count` と変更待機時間は含めない）、一括トランザクション、対話型トランザクション、DML のジョブの塊、Schedule の自動発火、および Consumer・Queue・Schedule の配信である。DML のジョブの塊（全テナント横断の DML のジョブが各シャードで実行するテナントごとの塊を含む）は、その塊が対象とするテナント（非テナントオブジェクトの DML のジョブの塊は `tenant` が `NULL`、`is_other` が `FALSE`）に数える。
-* Meta Shard で実行する DDL・認証・権限のトランザクションと全テナント横断の DML のジョブの登録・進行管理、`Control` および `ControlJob` で送った文、`Extend` で送った期限延長、およびテーブル・Stream・DLQ のバックグラウンドの期限切れ削除（行の TTL の削除フックによる発行を含む）は、数えない。休止しているテナントがバックグラウンドの期限切れ削除だけで行を持たないようにするためである。
+* Meta Shard で実行する DDL・認証・権限のトランザクションと全テナント横断の DML のジョブの登録・進行管理、`Control` および `ControlJob` で送った文、`Extend` で送った期限延長、およびテーブル・Stream・DLQ のバックグラウンドの期限切れ削除は、数えない。休止しているテナントがバックグラウンドの期限切れ削除だけで行を持たないようにするためである。
 * 認証の失敗、リクエスト開始時の権限不足（`PERMISSION_DENIED`）、スナップショットを取る前の `SERVER_BUSY`、`LEADER_UNAVAILABLE`、`TENANT_FENCED`、リクエストの形式やテナント ID の規則違反、および冪等キーの記録済みの応答を返した再生（[冪等キー](transactions.ja.md#冪等キーidempotency_key)）は、数えない。権限のない呼び出しが偽のテナント ID を送って区切りの記録枠を埋めるのを防ぐためである。
 * `PURGE TENANT` をコミットしたトランザクション自身と、そのコミットより前のスナップショットで開始していたそのテナントの操作は、コミットの後に終わっても数えない。消したテナントの行が、進行中だった操作の完了で再び現れないようにするためである。
 * どの区切り（`period_start`）に数えるかは、担当シャードのリーダーの OS の時計で決める（[時刻](transactions.ja.md#時刻)の 2）。コミットしたトランザクション（DML のジョブの塊と決着を含む）、Schedule の自動発火、および Consumer・Queue・Schedule の配信は、確定エントリのコミット時刻が属する区切りに一括で数える。読み取り専用 `Query`（スナップショットを取った後に途中で失敗したものを含む）とコミットせずに終わったトランザクションは、スナップショットを取得した時刻に実行の経過時間を足した完了時刻が属する区切りに一括で数える。

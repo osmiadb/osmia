@@ -199,8 +199,8 @@ func checkInv(f *checkcore.Findings, inv, substr string) bool {
 
 func TestSceneNamesReturnsFreshSlice(t *testing.T) {
 	a := SceneNames()
-	if len(a) != 6 {
-		t.Fatalf("SceneNames len = %d, want 6", len(a))
+	if len(a) != 5 {
+		t.Fatalf("SceneNames len = %d, want 5", len(a))
 	}
 	orig := a[0]
 	a[0] = "mutated"
@@ -209,24 +209,11 @@ func TestSceneNamesReturnsFreshSlice(t *testing.T) {
 	}
 }
 
-func TestTTLCheckRowDeleteHooksAndBigCell(t *testing.T) {
+func TestTTLCheckRowDeleteAndBigCell(t *testing.T) {
 	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	past := base.Add(-time.Hour)
 	future := base.Add(24 * time.Hour)
 
-	hookStream := &catalog.Stream{
-		ID:     20,
-		OnFull: catalog.OnFullReject,
-		Schema: catalog.EventSchema{
-			ColumnSchema: catalog.ColumnSchema{
-				Columns: []catalog.Column{
-					catalog.NewColumn(1, mustColName(t, "type"), types.Of(types.String)),
-					catalog.NewColumn(2, mustColName(t, "payload"), types.Of(types.Bytes)),
-				},
-				MaxColumnID: 2,
-			},
-		},
-	}
 	tbl := catalog.NewTable(10)
 	idCol := mustCol(t, tbl, "id", types.Of(types.Int64))
 	mustCol(t, tbl, "exp", types.Of(types.Timestamp))
@@ -238,60 +225,8 @@ func TestTTLCheckRowDeleteHooksAndBigCell(t *testing.T) {
 	tbl.RowTTL = opt.Some(catalog.TableTTLSpec{Expr: catalog.Expression{SQL: "exp"}})
 	tbl.Indexes = []catalog.Index{{ID: 1, Column: kindCol, Stage: catalog.StagePublic, KeyVersion: catalog.NewEntryKeyVersion}}
 	tbl.MaxIndexID = 1
-	tbl.OnDeleteEmits = []catalog.OnDeleteEmit{
-		{
-			ID:              1,
-			Name:            "h_pub",
-			Stage:           catalog.StagePublic,
-			Target:          catalog.StreamTarget{ID: hookStream.ID},
-			TargetColumnIDs: []catalog.ColumnID{1, 2},
-			Values:          []catalog.Expression{{SQL: "kind"}, {SQL: "big"}},
-			Where:           opt.Some(catalog.Expression{SQL: "kind = 'emit'"}),
-		},
-		{
-			ID:              2,
-			Name:            "h_wo",
-			Stage:           catalog.StageWriteOnly,
-			Target:          catalog.StreamTarget{ID: hookStream.ID},
-			TargetColumnIDs: []catalog.ColumnID{1, 2},
-			Values:          []catalog.Expression{{SQL: "kind"}, {SQL: "big"}},
-		},
-	}
-	woJobID, err := ids.ParseJobID("01960000-0000-7000-8000-000000000001")
-	if err != nil {
-		t.Fatal(err)
-	}
-	tbl.MaxDeleteHookID = 2
-	tbl.PendingDDL = []catalog.PendingDDL{
-		catalog.PendingAddOnDelete{
-			Header: catalog.PendingDDLHeader{
-				JobID: woJobID,
-				Stage: catalog.StageWriteOnly,
-			},
-			HookID: 2,
-		},
-	}
 
 	bigPayload := bytes.Repeat([]byte("z"), 700)
-	encEv := func(kind string, payload []byte, idByte byte) []byte {
-		t.Helper()
-		b, err := codec.EncodeEventColumns(hookStream.Schema.Columns, []types.Value{types.StringValue(kind), types.BytesValue(string(payload))})
-		if err != nil {
-			t.Fatal(err)
-		}
-		ev := logentry.StreamEvent{
-			EventID:   [16]byte{idByte},
-			Seq:       1,
-			EmittedAt: ids.EpochMicrosOf(base),
-			VisibleAt: ids.EpochMicrosOf(base),
-			Payload:   logentry.NewEventBytes(b),
-		}
-		raw, err := logentry.EncodeStreamEvent(ev)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return raw
-	}
 
 	setup := func(t *testing.T, ts time.Time, kind string) (*Checker, []byte, []byte, []byte, []byte) {
 		t.Helper()
@@ -299,8 +234,6 @@ func TestTTLCheckRowDeleteHooksAndBigCell(t *testing.T) {
 		if err := c.Observe(shardmap.MetaID, logentry.Entry{
 			LSN: 1,
 			Mutations: []logentry.Mutation{
-				mustDescPut(t, hookStream),
-				mustNamePut(t, catalog.PublicID, "ev_del", catalog.KindStream, hookStream.ID),
 				mustDescPut(t, tbl),
 				mustNamePut(t, catalog.PublicID, "t_row", catalog.KindTable, tbl.ID),
 			},
@@ -316,7 +249,7 @@ func TestTTLCheckRowDeleteHooksAndBigCell(t *testing.T) {
 		return c, rk, idxFwd, idxRev, mapKey
 	}
 
-	t.Run("valid expired delete with hook and big cell", func(t *testing.T) {
+	t.Run("valid expired delete with big cell", func(t *testing.T) {
 		c, rk, idxFwd, idxRev, mapKey := setup(t, past, "emit")
 		ck, err := rowvalue.CellKey(rk, uint32(bigCol))
 		if err != nil {
@@ -332,7 +265,6 @@ func TestTTLCheckRowDeleteHooksAndBigCell(t *testing.T) {
 				logentry.TableDelete{Key: mapKey},
 				logentry.TableDelete{Key: idxRev},
 				logentry.TableDelete{Key: idxFwd},
-				logentry.StreamAppend{Stream: logentry.StreamID(hookStream.ID), Position: 1, Events: [][]byte{encEv("emit", bigPayload, 1)}},
 			},
 		}); err != nil {
 			t.Fatal(err)
@@ -340,7 +272,7 @@ func TestTTLCheckRowDeleteHooksAndBigCell(t *testing.T) {
 		if len(f.Violations()) != 0 {
 			t.Fatalf("unexpected violations: %+v", f.Violations())
 		}
-		for _, sc := range []string{SceneTTLRowDeleted, SceneTTLRowDeleteHookEmitted, SceneTTLIndexDeltaChecked, SceneTTLBigCellChecked} {
+		for _, sc := range []string{SceneTTLRowDeleted, SceneTTLIndexDeltaChecked, SceneTTLBigCellChecked} {
 			if f.Scenes()[sc] == 0 {
 				t.Errorf("scene %q = 0, want > 0", sc)
 			}
@@ -367,46 +299,6 @@ func TestTTLCheckRowDeleteHooksAndBigCell(t *testing.T) {
 		}
 	})
 
-	t.Run("missing ON DELETE hook emit rejected", func(t *testing.T) {
-		c, rk, idxFwd, idxRev, mapKey := setup(t, past, "emit")
-		var f checkcore.Findings
-		if err := c.CheckAndApply(&f, shardmap.GlobalID, 2, logentry.Entry{
-			LeaderTime: ids.StampOf(base),
-			TTLOrigin:  true,
-			Mutations: []logentry.Mutation{
-				logentry.TableDelete{Key: rk},
-				logentry.TableDelete{Key: mapKey},
-				logentry.TableDelete{Key: idxRev},
-				logentry.TableDelete{Key: idxFwd},
-			},
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if !checkInv(&f, "JB-5", "missing 1 ON DELETE StreamAppend") {
-			t.Fatalf("violations = %+v, want JB-5 missing hook emit", f.Violations())
-		}
-	})
-
-	t.Run("WHERE false emits zero events", func(t *testing.T) {
-		c, rk, idxFwd, idxRev, mapKey := setup(t, past, "skip")
-		var f checkcore.Findings
-		if err := c.CheckAndApply(&f, shardmap.GlobalID, 2, logentry.Entry{
-			LeaderTime: ids.StampOf(base),
-			TTLOrigin:  true,
-			Mutations: []logentry.Mutation{
-				logentry.TableDelete{Key: rk},
-				logentry.TableDelete{Key: mapKey},
-				logentry.TableDelete{Key: idxRev},
-				logentry.TableDelete{Key: idxFwd},
-			},
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if len(f.Violations()) != 0 {
-			t.Fatalf("unexpected violations: %+v", f.Violations())
-		}
-	})
-
 	t.Run("extra StreamAppend rejected", func(t *testing.T) {
 		c, rk, idxFwd, idxRev, mapKey := setup(t, past, "skip")
 		var f checkcore.Findings
@@ -418,7 +310,7 @@ func TestTTLCheckRowDeleteHooksAndBigCell(t *testing.T) {
 				logentry.TableDelete{Key: mapKey},
 				logentry.TableDelete{Key: idxRev},
 				logentry.TableDelete{Key: idxFwd},
-				logentry.StreamAppend{Stream: logentry.StreamID(hookStream.ID), Position: 1, Events: [][]byte{encEv("skip", bigPayload, 2)}},
+				logentry.StreamAppend{Stream: logentry.StreamID(20), Position: 1, Events: [][]byte{{1, 2, 3}}},
 			},
 		}); err != nil {
 			t.Fatal(err)
@@ -835,15 +727,6 @@ func TestTTLCheckUniqueConstraintWithPrimaryAndTenantKey(t *testing.T) {
 			t.Fatalf("unexpected violations: %+v", f.Violations())
 		}
 	})
-}
-
-func mustColName(t *testing.T, s string) types.ValidName {
-	t.Helper()
-	n, err := types.ParseName("column", s)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return n
 }
 
 func TestTTLCheckPostChunkUniqueCollisionsAndHandoff(t *testing.T) {
@@ -1997,15 +1880,15 @@ func TestTTLCheckStructuralAndEntryDeltaGuards(t *testing.T) {
 		}
 	})
 
-	t.Run("stream metadata without StreamAppend", func(t *testing.T) {
+	t.Run("unexpected stream metadata", func(t *testing.T) {
 		_, _, rk2, _, _, _, _, _, _, _ := setup(t)
 		metaKey := append(slices.Clone(keys.StreamMeta.Tag()), 1)
 		f := run(t, []logentry.Mutation{
 			logentry.TableDelete{Key: rk2},
 			logentry.TablePut{Key: metaKey, Value: []byte{1}},
 		})
-		if !checkInv(f, "JB-5", "without emitting any StreamAppend") {
-			t.Fatalf("violations = %+v, want JB-5 stream metadata without StreamAppend", f.Violations())
+		if !checkInv(f, "JB-5", "mutated unexpected stream or consumer metadata") {
+			t.Fatalf("violations = %+v, want JB-5 unexpected stream metadata", f.Violations())
 		}
 	})
 
@@ -2070,64 +1953,4 @@ func TestTTLCheckStructuralAndEntryDeltaGuards(t *testing.T) {
 			t.Fatalf("violations = %+v, want JB-5 deletes unexpected entry key", f.Violations())
 		}
 	})
-}
-
-func TestTTLCheckEventKeyDeterministicOrder(t *testing.T) {
-	c := NewChecker(sqlmodel.DefaultTenantLayout(), false)
-	stream := &catalog.Stream{
-		ID:     90,
-		OnFull: catalog.OnFullReject,
-		Schema: catalog.EventSchema{
-			ColumnSchema: catalog.ColumnSchema{
-				Columns:     []catalog.Column{catalog.NewColumn(1, mustColName(t, "k"), types.Of(types.String))},
-				MaxColumnID: 1,
-			},
-		},
-	}
-	c.streams[stream.ID] = stream
-	mkEv := func(hasOrd bool, ord string) []byte {
-		t.Helper()
-		b, err := codec.EncodeEventColumns(stream.Schema.Columns, []types.Value{types.StringValue("x")})
-		if err != nil {
-			t.Fatal(err)
-		}
-		ev := logentry.StreamEvent{
-			EventID:        [16]byte{1},
-			Seq:            1,
-			Payload:        logentry.NewEventBytes(b),
-			HasOrderingKey: hasOrd,
-			OrderingKey:    logentry.NewEventText(ord),
-		}
-		raw, err := logentry.EncodeStreamEvent(ev)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return raw
-	}
-	if got := cmpOptString(opt.None[string](), opt.Some("")); got >= 0 {
-		t.Fatalf("cmpOptString(None, Some(\"\")) = %d, want < 0", got)
-	}
-	if got := cmpOptString(opt.Some(""), opt.None[string]()); got <= 0 {
-		t.Fatalf("cmpOptString(Some(\"\"), None) = %d, want > 0", got)
-	}
-	if got := cmpOptString(opt.Some(""), opt.Some("")); got != 0 {
-		t.Fatalf("cmpOptString(Some(\"\"), Some(\"\")) = %d, want 0", got)
-	}
-	// None and Some("") are distinct event keys.
-	want := []eventKey{{targetID: stream.ID, cols: "k=\"x\""}}
-	pe := parsedTTLEntry{
-		streamAppends: []logentry.StreamAppend{{
-			Stream:   logentry.StreamID(stream.ID),
-			Position: 1,
-			Events:   [][]byte{mkEv(true, "")},
-		}},
-	}
-	var f checkcore.Findings
-	if err := c.checkEmits(&f, shardmap.GlobalID, 1, pe, want); err != nil {
-		t.Fatal(err)
-	}
-	vs := f.Violations()
-	if len(vs) != 2 || !strings.Contains(vs[0].Message, "missing 1") || !strings.Contains(vs[1].Message, "unexpected") {
-		t.Fatalf("violations = %+v, want [missing, unexpected] distinguishing None from Some(\"\")", vs)
-	}
 }

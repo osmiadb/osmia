@@ -128,8 +128,8 @@ func SameStream(s *syntax.CreateStream, d *catalog.Stream) error {
 	if spec.MaxSizePerTenant > 0 {
 		want.MaxSizePerTenant = opt.Some(spec.MaxSizePerTenant)
 	}
-	// CREATE CONSUMER owns Consumers; ON DELETE EMIT INTO owns IncomingDeleteHooks.
-	want.Consumers, want.IncomingDeleteHooks = d.Consumers, d.IncomingDeleteHooks
+	// CREATE CONSUMER owns Consumers.
+	want.Consumers = d.Consumers
 	if !reflect.DeepEqual(*d, want) {
 		return fmt.Errorf("the definition has the settings %+v, and the statement gives %+v", *d, want)
 	}
@@ -165,7 +165,7 @@ func SameQueue(s *syntax.CreateQueue, d *catalog.Queue) error {
 		return err
 	}
 	want := spec.QDef
-	want.ID, want.Schema, want.IncomingDeleteHooks = d.ID, d.Schema, d.IncomingDeleteHooks
+	want.ID, want.Schema = d.ID, d.Schema
 	if !reflect.DeepEqual(*d, want) {
 		return fmt.Errorf("the definition has the settings %+v, and the statement gives %+v", *d, want)
 	}

@@ -3,7 +3,6 @@ package conformance
 import (
 	"fmt"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -50,16 +49,6 @@ func tenantPairCommits(t *testing.T, cl *client, tnA, tnB string) uint64 {
 	a, _ := tenantStatsFor(t, cl, matchTenantRow("public.tk_string", tnA))
 	b, _ := tenantStatsFor(t, cl, matchTenantRow("public.tk_string", tnB))
 	return a["tx_commit_count"] + b["tx_commit_count"]
-}
-
-func emittedEventsSum(t *testing.T, s *osmiaServer, objName string) float64 {
-	t.Helper()
-	fams := endpointsScrape(t, s)
-	var sum float64
-	for _, v := range consumerSeries(fams, "osmia_emitted_events_total", map[string]string{"object_name": objName}) {
-		sum += v
-	}
-	return sum
 }
 
 func ttlShardMetric(t *testing.T, s *osmiaServer, metricName, shardID, table string, extra map[string]string) float64 {
@@ -150,33 +139,6 @@ func queryCountInt64(t *testing.T, cl *client, tn, sql string) int64 {
 	return res.GetRows()[0].GetValues()[0].GetInt64Value()
 }
 
-func assertQueueExactIDs(t *testing.T, cl *client, tn, queueName string, want []int64) {
-	t.Helper()
-	req := &osmiav1.QueryRequest{
-		Sql: fmt.Sprintf("SELECT id FROM unsettled_events(%s) ORDER BY id", queueName),
-	}
-	if tn != "" {
-		req.Tenant = tenantKey(tn)
-	}
-	out, res := cl.query(t, req)
-	if out.code != 0 {
-		t.Fatalf("query unsettled_events(%s) tenant=%q: %+v", queueName, tn, out)
-	}
-	got := rowInt64s(res.GetRows(), 0)
-	if !slices.Equal(got, want) {
-		t.Fatalf("unsettled_events(%s) tenant=%q got %d ids (first=%v), want %d ids (first=%v)",
-			queueName, tn, len(got), got[:min(len(got), 5)], len(want), want[:min(len(want), 5)])
-	}
-}
-
-func seqInt64(lo, hi int64) []int64 {
-	out := make([]int64, 0, hi-lo+1)
-	for i := lo; i <= hi; i++ {
-		out = append(out, i)
-	}
-	return out
-}
-
 func seedLargeScaleRows(t *testing.T, cl *client, table, tn string, total int, colExp, rowExp time.Time, padPrefix string) {
 	t.Helper()
 	basePad := strings.Repeat(padPrefix, scaleDMLPadBytes)
@@ -216,12 +178,10 @@ func TestDMLAndTTLMultiChunkScaleMatrix(t *testing.T) {
 
 			cl.execDDL(t,
 				sqlStep(createTKString),
-				sqlStep("CREATE QUEUE sc_g_del_q (id INT64, note STRING)"),
 				sqlStep("CREATE TABLE sc_g (id INT64, note STRING, secret STRING TTL (col_exp) SET 'CLEARED', col_exp TIMESTAMP, row_exp TIMESTAMP, pad STRING, PRIMARY KEY (id), INDEX (col_exp), INDEX (row_exp)) SET ttl = row_exp"),
-				sqlStep("CREATE TABLE sc_g_dst (id INT64, note STRING, pad STRING, PRIMARY KEY (id), ON DELETE EMIT INTO sc_g_del_q (id, note) VALUES (id, note))"),
-				sqlStep("CREATE QUEUE sc_t_del_q (tn tk_string, id INT64, note STRING) TENANT KEY (tn)"),
+				sqlStep("CREATE TABLE sc_g_dst (id INT64, note STRING, pad STRING, PRIMARY KEY (id))"),
 				sqlStep("CREATE TABLE sc_t (tn tk_string, id INT64, note STRING, secret STRING TTL (col_exp) SET 'CLEARED', col_exp TIMESTAMP, row_exp TIMESTAMP, pad STRING, PRIMARY KEY (id), INDEX (col_exp), INDEX (row_exp)) TENANT KEY (tn) SET ttl = row_exp"),
-				sqlStep("CREATE TABLE sc_t_dst (tn tk_string, id INT64, note STRING, pad STRING, PRIMARY KEY (id), ON DELETE EMIT INTO sc_t_del_q (id, note) VALUES (id, note)) TENANT KEY (tn)"),
+				sqlStep("CREATE TABLE sc_t_dst (tn tk_string, id INT64, note STRING, pad STRING, PRIMARY KEY (id)) TENANT KEY (tn)"),
 			)
 
 			tnA, shardA, tnB, shardB := findTwoDistinctShardTenants(t, cl, s, "sc")
@@ -274,7 +234,7 @@ func TestDMLAndTTLMultiChunkScaleMatrix(t *testing.T) {
 					tenantlessCommits(t, cl)-commitsBefore)
 			}
 
-			// Global >64 MiB DELETE emits exact ON DELETE events for every row.
+			// Global >64 MiB DELETE spans multiple chunks and removes every row.
 			commitsBefore = tenantlessCommits(t, cl)
 			out, sj, _ = startJobWithHeaders(t, cl, &osmiav1.StartJobRequest{
 				Sql: "START JOB DELETE FROM sc_g_dst",
@@ -295,12 +255,8 @@ func TestDMLAndTTLMultiChunkScaleMatrix(t *testing.T) {
 			if got := queryCountInt64(t, cl, "", "SELECT count(*) FROM sc_g_dst"); got != 0 {
 				t.Fatalf("sc_g_dst remaining rows = %d, want 0", got)
 			}
-			if got := emittedEventsSum(t, s, "sc_g_del_q"); got != scaleGlobalRows {
-				t.Fatalf("sc_g_del_q emitted = %v, want %d", got, scaleGlobalRows)
-			}
-			assertQueueExactIDs(t, cl, "", "sc_g_del_q", seqInt64(1, scaleGlobalRows))
 
-			// Cross-tenant >64 MiB UPDATE, INSERT ... SELECT, and DELETE + ON DELETE across meta, shardA, and shardB.
+			// Cross-tenant >64 MiB UPDATE, INSERT ... SELECT, and DELETE across meta, shardA, and shardB.
 			tCommitsBefore := tenantPairCommits(t, cl, tnA, tnB)
 			out, sj, _ = startJobWithHeaders(t, cl, &osmiav1.StartJobRequest{
 				Sql: "START JOB CROSS TENANT UPDATE sc_t SET note = 'ct-upd'",
@@ -354,11 +310,12 @@ func TestDMLAndTTLMultiChunkScaleMatrix(t *testing.T) {
 				t.Fatalf("cross-tenant DELETE tenant_stats tx_commit_count delta = %d, want >= 10 chunks",
 					tenantPairCommits(t, cl, tnA, tnB)-tCommitsBefore)
 			}
-			if got := emittedEventsSum(t, s, "sc_t_del_q"); got != 2*scaleTenantRowsEach {
-				t.Fatalf("sc_t_del_q emitted = %v, want %d", got, 2*scaleTenantRowsEach)
+			if got := queryCountInt64(t, cl, tnA, "SELECT count(*) FROM sc_t_dst"); got != 0 {
+				t.Fatalf("sc_t_dst remaining rows for %s = %d, want 0", tnA, got)
 			}
-			assertQueueExactIDs(t, cl, tnA, "sc_t_del_q", seqInt64(1, scaleTenantRowsEach))
-			assertQueueExactIDs(t, cl, tnB, "sc_t_del_q", seqInt64(1, scaleTenantRowsEach))
+			if got := queryCountInt64(t, cl, tnB, "SELECT count(*) FROM sc_t_dst"); got != 0 {
+				t.Fatalf("sc_t_dst remaining rows for %s = %d, want 0", tnB, got)
+			}
 
 			// Verify meta coordinated all 3 cross-tenant jobs.
 			if got := consumerSeries(endpointsScrape(t, s), "osmia_jobs", map[string]string{"shard_id": "meta", "state": "SUCCEEDED"})[""]; got < 3 {
@@ -711,7 +668,7 @@ func TestDMLAndTTLMultiChunkScaleBackupRestoreClone(t *testing.T) {
 	}
 }
 
-func TestDMLAndTTLMultiChunkScaleReplaceNoOnDeleteEmit(t *testing.T) {
+func TestDMLAndTTLMultiChunkScaleReplace(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
 		entry:  AllEntryPoints(),
@@ -722,8 +679,7 @@ func TestDMLAndTTLMultiChunkScaleReplaceNoOnDeleteEmit(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t,
 				sqlStep(createTKString),
-				sqlStep("CREATE QUEUE rep_del_q (tn tk_string, id INT64, note STRING) TENANT KEY (tn)"),
-				sqlStep("CREATE TABLE rep_t (tn tk_string, id INT64, note STRING, PRIMARY KEY (id), ON DELETE EMIT INTO rep_del_q (id, note) VALUES (id, note)) TENANT KEY (tn)"),
+				sqlStep("CREATE TABLE rep_t (tn tk_string, id INT64, note STRING, PRIMARY KEY (id)) TENANT KEY (tn)"),
 			)
 			cl.batchIn(t, "a",
 				sqlStep("INSERT INTO rep_t (id, note) VALUES (1, 'old1'), (2, 'old2'), (3, 'old3')"),
@@ -732,16 +688,7 @@ func TestDMLAndTTLMultiChunkScaleReplaceNoOnDeleteEmit(t *testing.T) {
 				sqlStep("INSERT INTO rep_t (id, note) VALUES (1, 'b1'), (2, 'b2')"),
 			)
 
-			// Non-vacuous control: ordinary DELETE emits one ON DELETE event.
-			beforeDel := emittedEventsSum(t, s, "rep_del_q")
-			cl.batchIn(t, "a", sqlStep("DELETE FROM rep_t WHERE id = 1"))
-			if got := emittedEventsSum(t, s, "rep_del_q") - beforeDel; got != 1 {
-				t.Fatalf("ordinary DELETE emitted %v events, want 1", got)
-			}
-			assertQueueExactIDs(t, cl, "a", "rep_del_q", []int64{1})
-
 			// Server-side tenant replacement sequence: FENCE + PURGE FORCE, INSERT/UPDATE, UNFENCE.
-			beforeReplace := emittedEventsSum(t, s, "rep_del_q")
 			tok := fenceToken("rep-a")
 			if got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{
 				Tenant:     tenantKey("a"),
@@ -768,14 +715,6 @@ func TestDMLAndTTLMultiChunkScaleReplaceNoOnDeleteEmit(t *testing.T) {
 				t.Fatalf("UNFENCE TENANT: %+v", got)
 			}
 
-			if got := emittedEventsSum(t, s, "rep_del_q") - beforeReplace; got != 0 {
-				t.Fatalf("tenant replacement emitted %v ON DELETE events, want 0", got)
-			}
-			for _, view := range []string{"unsettled_events(rep_del_q)", "scheduled_events(rep_del_q)", "dead_letters(rep_del_q)"} {
-				if got := queryCountInt64(t, cl, "a", "SELECT count(*) FROM "+view); got != 0 {
-					t.Fatalf("%s for tenant a = %d, want 0", view, got)
-				}
-			}
 			_, rowsA := queryRowsMapReq(t, cl, &osmiav1.QueryRequest{
 				Tenant: tenantKey("a"),
 				Sql:    "SELECT id, note FROM rep_t ORDER BY id",

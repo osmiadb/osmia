@@ -11,16 +11,13 @@ import (
 
 func TestTTLLoadParsesAndUsesExternalCells(t *testing.T) {
 	steps := workload.TTLCreateSteps()
-	if len(steps) != 4 {
-		t.Fatalf("TTLCreateSteps len = %d, want 4", len(steps))
+	if len(steps) != 3 {
+		t.Fatalf("TTLCreateSteps len = %d, want 3", len(steps))
 	}
 	for _, st := range steps {
 		if _, err := syntax.Parse(st.SQL); err != nil {
 			t.Fatalf("syntax.Parse(%q): %v", st.SQL, err)
 		}
-	}
-	if _, ok := workload.StreamSpecOf(workload.TTLHookStream); !ok {
-		t.Fatalf("StreamSpecOf(%q) missing", workload.TTLHookStream)
 	}
 	big := workload.TTLBigBytes('a')
 	if big.Bytes == nil {
@@ -41,7 +38,7 @@ func TestTTLLoadParsesAndUsesExternalCells(t *testing.T) {
 	defaultLoad := workload.NewTxLoad(1, sqlmodel.DefaultTenantLayout())
 	for _, op := range defaultLoad.Setup {
 		for _, st := range op.Steps() {
-			if st.SQL == steps[1].SQL || st.SQL == steps[2].SQL || st.SQL == steps[3].SQL {
+			if st.SQL == steps[0].SQL || st.SQL == steps[1].SQL || st.SQL == steps[2].SQL {
 				t.Fatalf("NewTxLoad unexpectedly includes TTL DDL %q", st.SQL)
 			}
 		}

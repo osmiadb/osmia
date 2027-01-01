@@ -5,7 +5,6 @@ import (
 	"cmp"
 	"maps"
 	"slices"
-	"strings"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
@@ -17,9 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
-	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
 
 type auxRowDelta struct {
@@ -212,106 +209,6 @@ func computeExpectedAuxDeltas(preKV map[string][]byte, tbl *catalog.Table, delta
 		}
 	}
 	return out, nil
-}
-
-func (dt *dmlTracker) compareStreamEmits(st *dmlShardState, lsn logentry.LSN, jid ids.JobID, kt keyspace.Tenant, wantEmits []sqlmodel.TTLEmittedEvent, actual []logentry.StreamAppend) {
-	type normEmit struct {
-		targetID ids.ObjectID
-		cols     string
-		ordKey   string
-		hasOrd   bool
-		headers  string
-	}
-	var want []normEmit
-	for _, em := range wantEmits {
-		_, tid, ok := catalog.OnDeleteEmitTargetID(em.Target)
-		if !ok {
-			continue
-		}
-		var cols []catalog.Column
-		if s := st.streams[tid]; s != nil {
-			cols = s.Schema.Columns
-		} else if q := st.queues[tid]; q != nil {
-			cols = q.Schema.Columns
-		}
-		var ord string
-		hasOrd := false
-		if ov, has := em.OrderingKey.Get(); has && ov.String != nil {
-			ord, hasOrd = *ov.String, true
-		}
-		var hdrs string
-		if hv, has := em.Headers.Get(); has && hv.Map != nil {
-			hdrs, _ = checkcore.MapHeaders(*hv.Map)
-		}
-		want = append(want, normEmit{
-			targetID: tid,
-			cols:     checkcore.EventValuesText(cols, em.Row),
-			ordKey:   ord,
-			hasOrd:   hasOrd,
-			headers:  hdrs,
-		})
-	}
-	var got []normEmit
-	for _, sa := range actual {
-		tid := ids.ObjectID(sa.Stream)
-		var cols []catalog.Column
-		if s := st.streams[tid]; s != nil {
-			cols = s.Schema.Columns
-		} else if q := st.queues[tid]; q != nil {
-			cols = q.Schema.Columns
-		}
-		for _, rawEv := range sa.Events {
-			ev, err := logentry.DecodeStreamEvent(rawEv)
-			if err != nil {
-				dt.addViolation("JB-2", "shard %s LSN %d DML job %s wrote undecodable stream event on %d: %v", st.shard, lsn, jid, sa.Stream, err)
-				continue
-			}
-			if kt.HasTenant() {
-				evTnID, _ := kt.ID()
-				if !ev.HasTenant || ev.TenantTypeID != kt.TypeID() || ev.Tenant != evTnID {
-					dt.addViolation("JB-4", "shard %s LSN %d DML job %s emitted event on stream %d for wrong tenant", st.shard, lsn, jid, sa.Stream)
-				}
-			}
-			vals, derr := checkcore.DecodeEventValues(cols, ev.Payload.Bytes())
-			if derr != nil {
-				dt.addViolation("JB-2", "shard %s LSN %d DML job %s event payload on stream %d failed to decode: %v", st.shard, lsn, jid, sa.Stream, derr)
-				continue
-			}
-			hm := make(map[string]string, len(ev.Headers))
-			for _, h := range ev.Headers {
-				hm[h.Name] = h.Value.Raw()
-			}
-			got = append(got, normEmit{
-				targetID: tid,
-				cols:     checkcore.EventValuesText(cols, vals),
-				ordKey:   ev.OrderingKey.Raw(),
-				hasOrd:   ev.HasOrderingKey,
-				headers:  checkcore.HeadersText(hm),
-			})
-		}
-	}
-	cmpEmit := func(a, b normEmit) int {
-		return cmp.Or(
-			cmp.Compare(a.targetID, b.targetID),
-			strings.Compare(a.cols, b.cols),
-			strings.Compare(a.ordKey, b.ordKey),
-			strings.Compare(a.headers, b.headers),
-		)
-	}
-	slices.SortFunc(want, cmpEmit)
-	slices.SortFunc(got, cmpEmit)
-	if len(want) != len(got) {
-		dt.addViolation("JB-2", "shard %s LSN %d DML job %s emitted %d StreamAppend events, want %d", st.shard, lsn, jid, len(got), len(want))
-		return
-	}
-	for i := range want {
-		if want[i] != got[i] {
-			dt.addViolation("JB-2", "shard %s LSN %d DML job %s StreamAppend[%d] mismatch: got stream=%d cols=%s ord=%q hdr=%q, want stream=%d cols=%s ord=%q hdr=%q",
-				st.shard, lsn, jid, i,
-				got[i].targetID, got[i].cols, got[i].ordKey, got[i].headers,
-				want[i].targetID, want[i].cols, want[i].ordKey, want[i].headers)
-		}
-	}
 }
 
 func latestGlobalVersion(list []globalValVersion, refLSN opt.Val[logentry.LSN]) ([]byte, bool) {

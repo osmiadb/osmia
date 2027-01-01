@@ -16,7 +16,6 @@
 //     is a table with no tenant type.
 //   - ColumnID, IndexID, ConstraintID, LinkID: a column, an index, a
 //     constraint, and a table-level LINK, each in its table.
-//   - DeleteHookID: an ON DELETE EMIT INTO hook in its table.
 //   - RowID: the internal ID of a row in its table. ChunkID: the bitmap
 //     chunk that holds a row ID.
 //   - StreamPos: the position of an event in a stream of the Stream layer.
@@ -74,10 +73,6 @@ type ConstraintID uint32
 // LinkID is the ID of a table-level LINK in its table, given like a
 // ColumnID.
 type LinkID uint32
-
-// DeleteHookID is the ID of an ON DELETE EMIT INTO hook in its table, given
-// like a ColumnID.
-type DeleteHookID uint32
 
 // RowID is the internal ID of a row in its table.
 type RowID uint64

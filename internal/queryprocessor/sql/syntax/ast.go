@@ -850,8 +850,6 @@ type SchemaElements struct {
 	Constraints []*Constraint
 	Indexes     []*IndexDef
 	Links       []*LinkDef
-	// OnDeleteEmits holds the ON DELETE EMIT INTO elements, in declaration order.
-	OnDeleteEmits []*OnDeleteEmitDef
 }
 
 // ObjectScope is the scope clause that follows the elements of CREATE

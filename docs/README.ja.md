@@ -37,7 +37,7 @@
 | 文書 | 内容 |
 | --- | --- |
 | [オブジェクトと名前空間](design/objects.ja.md) | インスタンス、名前空間とテナント、名目型・Table・Stream・Queue・Consumer・Schedule、DB が自分で出すイベント、名前の一意性 |
-| [テーブル](design/tables.ja.md) | `CREATE TABLE`、後置 `TENANT KEY` と `SHARED` スコープ、主キー、制約、テーブルの間のリンク（`LINK ... [ENFORCED]`）、索引、生成列、自動採番、行と列の `TTL`（リンクをたどる期限を含む）、`ON DELETE EMIT INTO`、テーブルのデータを消す操作 |
+| [テーブル](design/tables.ja.md) | `CREATE TABLE`、後置 `TENANT KEY` と `SHARED` スコープ、主キー、制約、テーブルの間のリンク（`LINK ... [ENFORCED]`）、索引、生成列、自動採番、行と列の `TTL`（リンクをたどる期限を含む）、テーブルのデータを消す操作 |
 | [Stream](design/streams.ja.md) | `CREATE STREAM`、`ALTER STREAM`、イベントの構造、`EMIT` と `EMIT ASYNC INTO`、時刻指定イベント、`CANCEL`、Stream を読む |
 | [Queue](design/queues.ja.md) | `CREATE QUEUE`、`ALTER QUEUE`、1 オブジェクト完結の競合ワークキュー、未決着タスクの読み取り（`unsettled_events(<queue>)`）、一時停止、Queue から Stream への移行 |
 | [Consumer](design/consumers.ja.md) | `CREATE CONSUMER`（`START AT`）、イベントの状態と `receipt`、配信と順序、`ACK` / `NAK` / `DEFER` / `TERM`、未決着イベントの読み取り（`unsettled_events(<consumer>)`）、DLQ、再投入と削除、因果リンク（`_caused_by`）、一時停止 |

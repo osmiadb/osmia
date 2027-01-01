@@ -49,17 +49,15 @@ import (
 // txn.ErrNewRule: the commit finalized the column, and only a run of the
 // transaction with the new definition writes the row.
 type Builder struct {
-	Default          func(def *catalog.Table, c catalog.Column) (types.Value, error)
-	Generated        func(def *catalog.Table, name string, nameIdent dberr.Ident, c catalog.Column, row []types.Value) (types.Value, error)
-	GeneratedReads   func(def *catalog.Table, name string, c catalog.Column) ([]int, error)
-	AllocAuto        func(def *catalog.Table, nameIdent dberr.Ident, c catalog.Column, row []types.Value) (types.Value, error)
-	Check            func(def *catalog.Table, name string, nameIdent dberr.Ident, ck catalog.Check, row []types.Value) error
-	CheckReads       func(def *catalog.Table, name string, ck catalog.Check) ([]int, error)
-	CheckDeleteHooks func(ct codec.Table, row codec.Row) error
-	DeleteHookReads  func(def *catalog.Table, name string, nameIdent dberr.Ident) ([]int, error)
-	AllocRowID       func(tableID catalog.ObjectID, kt keyspace.Tenant) (ids.RowID, error)
-	Catalog          catalog.Reader
-	Scan             func(lower, upper []byte, fn func(key, value []byte) error) error
+	Default        func(def *catalog.Table, c catalog.Column) (types.Value, error)
+	Generated      func(def *catalog.Table, name string, nameIdent dberr.Ident, c catalog.Column, row []types.Value) (types.Value, error)
+	GeneratedReads func(def *catalog.Table, name string, c catalog.Column) ([]int, error)
+	AllocAuto      func(def *catalog.Table, nameIdent dberr.Ident, c catalog.Column, row []types.Value) (types.Value, error)
+	Check          func(def *catalog.Table, name string, nameIdent dberr.Ident, ck catalog.Check, row []types.Value) error
+	CheckReads     func(def *catalog.Table, name string, ck catalog.Check) ([]int, error)
+	AllocRowID     func(tableID catalog.ObjectID, kt keyspace.Tenant) (ids.RowID, error)
+	Catalog        catalog.Reader
+	Scan           func(lower, upper []byte, fn func(key, value []byte) error) error
 }
 
 var _ txn.Builder = Builder{}
@@ -124,16 +122,6 @@ func rebuildNeed(old, def *catalog.Table, name string, nameIdent dberr.Ident, b 
 				return codec.Need{}, txn.ErrNewRule
 			}
 			cols, err := b.CheckReads(def, name, ck)
-			if err != nil {
-				return codec.Need{}, err
-			}
-			nb.Values(cols)
-		}
-		if hasAddedDeleteHooks(old, def) {
-			if b.DeleteHookReads == nil {
-				return codec.Need{}, txn.ErrNewRule
-			}
-			cols, err := b.DeleteHookReads(def, name, nameIdent)
 			if err != nil {
 				return codec.Need{}, err
 			}

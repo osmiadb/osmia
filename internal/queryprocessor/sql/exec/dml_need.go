@@ -22,19 +22,6 @@ func readNeed(s *plan.Scan, env *bind.Env) codec.Need {
 	return codec.NewNeed(len(s.Table.Def.Columns)).Values(cols).Build()
 }
 
-func addDeleteHookReads(nb *codec.NeedBuilder, def *catalog.Table, hooks []bind.DeleteHook) {
-	for _, h := range hooks {
-		if tf, ok := h.TenantFill.Get(); ok {
-			nb.Value(int(tf.Src))
-		}
-		for _, cid := range h.SourceReads {
-			if pos, ok := def.ColumnIndex(cid); ok {
-				nb.Value(int(pos))
-			}
-		}
-	}
-}
-
 func updateNeed(p *plan.Update, set []int, t codec.Table, env *bind.Env) codec.Need {
 	if p.Scan.Table.Reads == nil {
 		return codec.Every()
@@ -42,7 +29,6 @@ func updateNeed(p *plan.Update, set []int, t codec.Table, env *bind.Env) codec.N
 	cols := p.Scan.ReadColumnsIn(env)
 	nb := codec.NewNeed(len(t.Def.Columns)).Values(cols)
 	rowwrite.AddWriteOldColumns(nb, t)
-	addDeleteHookReads(nb, t.Def, p.Scan.Table.DeleteHooks)
 	for _, i := range set {
 		nb.Compare(p.Targets[i])
 	}
@@ -59,7 +45,6 @@ func deleteNeed(p *plan.Delete, t codec.Table, env *bind.Env) codec.Need {
 	cols := p.Scan.ReadColumnsIn(env)
 	nb := codec.NewNeed(len(t.Def.Columns)).Values(cols)
 	rowwrite.AddWriteOldColumns(nb, t)
-	addDeleteHookReads(nb, t.Def, p.Scan.Table.DeleteHooks)
 	return nb.Build()
 }
 
@@ -76,7 +61,6 @@ func upsertOldNeed(p *plan.Insert, used []int, t codec.Table, env *bind.Env) cod
 	}
 	nb := codec.NewNeed(len(t.Def.Columns)).Values(cols)
 	rowwrite.AddWriteOldColumns(nb, t)
-	addDeleteHookReads(nb, t.Def, p.Table.DeleteHooks)
 	for _, i := range used {
 		nb.Compare(p.OnConflict.Update.Targets[i])
 	}

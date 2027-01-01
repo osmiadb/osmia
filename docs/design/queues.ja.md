@@ -112,5 +112,5 @@ RESUME QUEUE email.welcome_jobs;
 
 最初は単一ワーカー向けの `Queue` として作った処理を、後から複数サービスの独立購読やリプレイが必要なドメインイベント `Stream` へ発展させる場合は、次の 2 段階で無停止に移行する。
 
-1. **並走期間（発行先の切り替え）：** 新しい `CREATE STREAM <新名> (...)` と `CREATE CONSUMER <ワーカー1> ON <新名>`（および追加の購読 Consumer）をマイグレーションで追加する。ワーカー側で旧 Queue と新 Consumer の両方を購読した状態で、発行側を `EMIT [ASYNC] INTO <新名>`（テーブルの[削除フック](tables.ja.md#行の削除で発行するイベントon-delete-emit-into)が旧 Queue へ発行している場合は、`ALTER TABLE` で新 Stream へ発行する削除フックを加えてから旧 Queue への削除フックを外す）へ切り替える。
+1. **並走期間（発行先の切り替え）：** 新しい `CREATE STREAM <新名> (...)` と `CREATE CONSUMER <ワーカー1> ON <新名>`（および追加の購読 Consumer）をマイグレーションで追加する。ワーカー側で旧 Queue と新 Consumer の両方を購読した状態で、発行側を `EMIT [ASYNC] INTO <新名>` へ切り替える。
 2. **ドレイン確認と旧 Queue の削除：** [`system.queue_stats`](system-views.ja.md#systemqueue_stats) で旧 Queue の `pending_count`・`inflight_count`・`scheduled_event_count`・`dead_letter_count` がすべて `0` になり、かつ `CROSS TENANT` で読む [`system.outbox`](system-views.ja.md#systemoutbox) に旧 Queue 宛ての未配送イベントが残っていないことを確かめたうえで、ワーカーから旧 Queue の購読を外し、`DROP QUEUE <旧名>`（`osmia migrate diff --drop <旧名>`）で削除する。

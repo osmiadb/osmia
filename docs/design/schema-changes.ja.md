@@ -439,9 +439,9 @@ DROP { SCHEMA | TYPE | TABLE | STREAM | QUEUE | CONSUMER | SCHEDULE } [IF EXISTS
 | `DROP TYPE` | いずれかのテーブル・Stream・Queue の列（`Nullable`・`Array`・`Struct`・`Map` の内側を含む）、トークン発行元（`tenant_type`）、またはテナントのピン留め（`PIN TENANT`）がその型を使っていればエラーとする。使われていなければ削除し、そのテナント型に付与されていた `GRANT ... ON TENANT TYPE` も自動で削除する | 既定と同じ（他のオブジェクトの列を削除しない） |
 | `DROP TABLE` | テーブルと、そのテーブルのリンク、索引、`TTL`、および削除フックを削除する。削除フックは発行しない（[発行する操作と発行しない操作](tables.ja.md#発行する操作と発行しない操作)） | 既定と同じ。未完了のジョブがある場合だけ異なる（下記） |
 | `DROP STREAM` | その Stream に Consumer が残っていればエラーとする。なければ削除し、まだ見えていないイベントの `receipt` は無効になる（送信元シャードの Outbox に残っていたその Stream 宛ての未配送 `EMIT ASYNC INTO` イベントは配送試行時に破棄される） | その Stream の Consumer（その DLQ を含む）も削除する（別の名前空間にあっても削除する） |
-| `DROP QUEUE` | Queue とその未決着イベント・未可視イベント・DLQ・完了記録を削除し、有効だった `receipt` はすべて無効になる（送信元シャードの Outbox に残っていたその Queue 宛ての未配送 `EMIT ASYNC INTO` イベントは配送試行時に破棄される） | 既定と同じ |
-| `DROP CONSUMER` | Consumer と、その消費状態・DLQ・完了記録を削除する。処理中のイベントの `receipt` は無効になる（購読先 Stream のイベント自体は変わらない） | 既定と同じ |
-| `DROP SCHEDULE` | Schedule と、その未決着のティック・DLQ・完了記録を削除し、有効だった `receipt` はすべて無効になる | 既定と同じ |
+| `DROP QUEUE` | Queue とその未決着イベント・未可視イベント・DLQ を削除し、有効だった `receipt` はすべて無効になる（送信元シャードの Outbox に残っていたその Queue 宛ての未配送 `EMIT ASYNC INTO` イベントは配送試行時に破棄される） | 既定と同じ |
+| `DROP CONSUMER` | Consumer と、その消費状態・DLQ を削除する。処理中のイベントの `receipt` は無効になる（購読先 Stream のイベント自体は変わらない） | 既定と同じ |
+| `DROP SCHEDULE` | Schedule と、その未決着のティック・DLQ を削除し、有効だった `receipt` はすべて無効になる | 既定と同じ |
 | `DROP SCHEMA` | 中に名目型、テーブル、Stream、Queue、Consumer、Schedule が残っていればエラーとする。空であれば削除する | 中の名目型、テーブル、Stream、Queue、Consumer、Schedule のすべてを削除する |
 
 * Consumer、Queue、または Schedule を削除すると（`DROP STREAM ... CASCADE` や `DROP SCHEMA ... CASCADE` で一緒に削除された場合も含む）、その対象を購読している `Consume` ストリームをエラー（`OBJECT_NOT_FOUND`、`objectType` はそれぞれ `"CONSUMER"`・`"QUEUE"`・`"SCHEDULE"`、`objectName` は `"<namespace>.<name>"`）で終了する。
@@ -457,7 +457,7 @@ DROP { SCHEMA | TYPE | TABLE | STREAM | QUEUE | CONSUMER | SCHEDULE } [IF EXISTS
 DDL によって削除されたオブジェクトや索引のデータは、Schema Lease の遷移が `ABSENT` に到達したカタログ版を各データシャードが適用するエントリで、ストレージの範囲の削除により回収する。消し方と、それより前のスナップショットからの読み取りは、[スナップショットと範囲の削除](architecture.ja.md#スナップショットと範囲の削除)にある。
 
 * 消す範囲と、消す時点は、次のとおりである。範囲は、[キーの種類](architecture.ja.md#キーの種類)にある。
-  * オブジェクトや要素の削除で消えるキーの範囲（テーブルの行、大きな列の値、Row ID 対応表、`ALTER TABLE ... DROP INDEX`・`DROP COLUMN` で一緒に消える単一列索引を含む索引のエントリ、ユニーク制約の削除を含むユニーク制約のエントリ、`DROP COLUMN` を含む `AUTO_INCREMENT` の列のカウンタ、Stream と Queue のセグメントおよび索引、Consumer と Queue の消費状態、Schedule の状態（未決着のティック・DLQ・完了記録を含む）、およびテーブルの列投影（[列指向ストレージ](columnar-storage.ja.md)の `.cpart` と、その削除と変更の印））。Meta Shard で削除が確定し、Schema Lease の満了を経て `ABSENT` になったカタログ版を各データシャードが適用するエントリで消す。
+  * オブジェクトや要素の削除で消えるキーの範囲（テーブルの行、大きな列の値、Row ID 対応表、`ALTER TABLE ... DROP INDEX`・`DROP COLUMN` で一緒に消える単一列索引を含む索引のエントリ、ユニーク制約の削除を含むユニーク制約のエントリ、`DROP COLUMN` を含む `AUTO_INCREMENT` の列のカウンタ、Stream と Queue のセグメントおよび索引、Consumer と Queue の消費状態、Schedule の状態（未決着のティック・DLQ を含む）、およびテーブルの列投影（[列指向ストレージ](columnar-storage.ja.md)の `.cpart` と、その削除と変更の印））。Meta Shard で削除が確定し、Schema Lease の満了を経て `ABSENT` になったカタログ版を各データシャードが適用するエントリで消す。
   * 作り直しが入れ替えた古い索引と古いユニーク制約のエントリ（[キーの符号化の版](architecture.ja.md#キーの符号化の版)）、および失敗または強制終了した DDL ジョブが作っていた途中の索引・制約のエントリ（[ジョブの種類](jobs.ja.md#ジョブの種類)）。同様に、不要化が確定したカタログ版を各データシャードが適用するエントリで消す。
 * 各データシャードの範囲削除を「`ABSENT` 遷移の適用エントリ」で決定論的に実行することで、シャード内の全レプリカと復元後の状態が完全に一致し（OP-3）、2 相コミットなしで領域回収を完結できる。
 * `TRUNCATE { TABLE | STREAM | QUEUE }` と `PURGE TENANT` は単一シャード内の DML であるため、そのコミットのエントリで即座に範囲を消す（[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)）。消したデータが、ディスク、WAL、バックアップから消えるまでの上限は、[消したデータが残る時間](operations.ja.md#消したデータが残る時間)にある。

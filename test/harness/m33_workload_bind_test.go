@@ -146,16 +146,13 @@ func TestWorkloadM33BindValidation(t *testing.T) {
 		if len(step.Steps) == 0 {
 			t.Fatalf("completed step %d has no steps", i)
 		}
-		readOnly := step.Kind == workload.CompletedOpRead
 		for j, s := range step.Steps {
 			p, err := syntax.Parse(s.SQL)
 			if err != nil {
 				t.Fatalf("completed step %d.%d parse %q: %v", i, j, s.SQL, err)
 			}
 			bReq := bind.Request{
-				Scope:    scopeFor(step.Tenant),
-				Query:    readOnly,
-				ReadOnly: readOnly,
+				Scope: scopeFor(step.Tenant),
 			}
 			if _, berr := bind.Bind(p, bc, bReq); berr != nil {
 				t.Fatalf("completed step %d.%d (%q, tenant=%q) failed bind: %v", i, j, s.SQL, step.Tenant, berr)

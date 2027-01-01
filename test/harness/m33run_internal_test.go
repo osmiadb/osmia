@@ -11,17 +11,15 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/journal/gate"
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
-	"github.com/osmiadb/osmia/test/harness/check/completedcheck"
 	"github.com/osmiadb/osmia/test/harness/check/statscheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
@@ -30,7 +28,6 @@ import (
 
 func TestCheckM33ServerRunRunsCompletedCheckAndStripsChildScenes(t *testing.T) {
 	const (
-		objID    ids.ObjectID = 900
 		streamID ids.ObjectID = 901
 		sid                   = shardmap.GlobalID
 	)
@@ -38,30 +35,19 @@ func TestCheckM33ServerRunRunsCompletedCheckAndStripsChildScenes(t *testing.T) {
 	evID[0] = 0x01
 	evID[15] = 0xaa
 
-	c := catalog.NewConsumer(streamID, catalog.PublicName, "s")
-	c.ID = objID
-	c.Start = catalog.StartEarliest{}
-	c.MaxInflight = opt.Some[uint64](4)
-	c.AckWait = 30_000_000
-	c.MaxDeliver = 3
-	c.RetryDelayMin = 1_000_000
-	c.RetryDelayMax = 2_000_000
-	c.CompletedMaxAge = opt.Some[ids.DurationMicros](60_000_000)
-	c.CompletedMaxSize = opt.Some[uint64](1 << 20)
-	descBytes, err := catalog.EncodeDescriptor(c)
-	if err != nil {
-		t.Fatal(err)
-	}
-	actKey, err := consumerkey.ConsumerActiveKey(objID, keyspace.NoTenant(), 0, evID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	actVal := consumerkey.EncodeConsumerInflight(consumerkey.ConsumerInflight{
-		State:        consumerkey.StateDelivering,
-		Token:        1,
-		DeliverCount: 1,
-		Event:        consumerkey.ConsumerEvent{Seq: 1},
+	badEv, err := logentry.EncodeStreamEvent(logentry.StreamEvent{
+		EventID:  evID,
+		CausedBy: [][16]byte{evID},
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	goodEv, err := logentry.EncodeStreamEvent(logentry.StreamEvent{
+		EventID: evID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	enc := func(lsn logentry.LSN, muts ...logentry.Mutation) history.Commit {
 		t.Helper()
 		b, eerr := logentry.EncodeEntry(logentry.Entry{
@@ -74,52 +60,29 @@ func TestCheckM33ServerRunRunsCompletedCheckAndStripsChildScenes(t *testing.T) {
 		}
 		return history.Commit{LSN: lsn, Data: b}
 	}
-	// Commit 1 writes the consumer descriptor, commit 2 marks event in-flight,
-	// commit 3 deletes the in-flight key (terminal ACK) without writing 0x02.
-	commitsMissing := map[ids.ShardID][]history.Commit{
-		sid: {
-			enc(1, logentry.TablePut{Key: catalog.DescriptorKey(objID), Value: descBytes}),
-			enc(2, logentry.TablePut{Key: actKey, Value: actVal}),
-			enc(3, logentry.TableDelete{Key: actKey}),
-		},
-	}
-	vs, _, err := checkM33ServerRun(nil, map[ids.ShardID]history.Model{}, commitsMissing, nil, nil, nil, nil, sqlmodel.DefaultTenantLayout(), nil)
+	ops, err := history.Ops([]history.Event{
+		{Index: 0, Op: 0, Kind: history.InvokeRequestEvent{Request: history.Request{EntryPoint: history.EntryGRPC, Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "EMIT INTO s (type, payload) VALUES ('a', x'01')"}}}}}},
+		{Index: 1, Op: 0, Kind: history.EndRequestEvent{Outcome: history.OK}},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	foundEV12 := slices.ContainsFunc(vs, func(v history.Violation) bool {
-		return v.Invariant == "EV-12"
-	})
-	if !foundEV12 {
-		t.Fatalf("checkM33ServerRun missed seeded EV-12 violation: %+v", vs)
+	commitOps := map[checkcore.CommitRef]int{{Shard: sid, LSN: 1}: 0}
+	commitsBad := map[ids.ShardID][]history.Commit{
+		sid: {enc(1, logentry.StreamAppend{Stream: streamID, Position: 1, Events: [][]byte{badEv}})},
+	}
+	vs, _, err := checkM33ServerRun(ops, map[ids.ShardID]history.Model{}, commitsBad, commitOps, commitOps, nil, nil, sqlmodel.DefaultTenantLayout(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(vs, func(v history.Violation) bool { return v.Invariant == "EV-11" }) {
+		t.Fatalf("checkM33ServerRun missed seeded EV-11 violation: %+v", vs)
 	}
 
-	// Verify child-exported M33 scene names are stripped even when
-	// completedcheck records CompletedEventRecorded internally.
-	recKey, err := consumerkey.CompletedRecordKey(objID, keyspace.NoTenant(), evID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	recVal, err := consumerkey.EncodeCompletedRecord(consumerkey.CompletedRecord{
-		Seq:          1,
-		CompletedAt:  ids.EpochMicros(1_700_000_000_000_000),
-		Outcome:      consumerkey.CompletedOutcomeAck,
-		DeliverCount: 1,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	commitsValid := map[ids.ShardID][]history.Commit{
-		sid: {
-			enc(1, logentry.TablePut{Key: catalog.DescriptorKey(objID), Value: descBytes}),
-			enc(2, logentry.TablePut{Key: actKey, Value: actVal}),
-			enc(3,
-				logentry.TableDelete{Key: actKey},
-				logentry.TablePut{Key: recKey, Value: recVal},
-			),
-		},
+		sid: {enc(1, logentry.StreamAppend{Stream: streamID, Position: 1, Events: [][]byte{goodEv}})},
 	}
-	_, scenes, err := checkM33ServerRun(nil, map[ids.ShardID]history.Model{}, commitsValid, nil, nil, nil, nil, sqlmodel.DefaultTenantLayout(), nil)
+	_, scenes, err := checkM33ServerRun(ops, map[ids.ShardID]history.Model{}, commitsValid, commitOps, commitOps, nil, nil, sqlmodel.DefaultTenantLayout(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -253,34 +216,12 @@ func TestCheckM33ServerRunRunsStatsCheck(t *testing.T) {
 }
 
 func TestCheckM33ServerRunWiresReadsAndPurgedTenants(t *testing.T) {
-	const (
-		qID   ids.ObjectID = 950
-		evStr              = "019512ef-0000-7000-8000-000000000099"
-	)
-	evID := [16]byte{0x01, 0x95, 0x12, 0xef, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 0x99}
 	layout := sqlmodel.DefaultTenantLayout()
 	ref := layout.Ref(layout.Base(), "t0")
 	tn := layout.Keyspace(ref)
 	tid, _ := tn.ID()
 	sid := shardmap.Default().ShardForTenant(tn.TypeID(), tid)
 	sp, err := keyspace.TenantStatsSpan(tn.Scope())
-	if err != nil {
-		t.Fatal(err)
-	}
-	nameVal, err := catalog.EncodeNameTarget(catalog.NameTarget{Kind: catalog.KindQueue, ID: catalog.ObjectID(qID)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	recKey, err := consumerkey.CompletedRecordKey(qID, tn, evID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	recVal, err := consumerkey.EncodeCompletedRecord(consumerkey.CompletedRecord{
-		Seq:          1,
-		CompletedAt:  ids.EpochMicros(1_700_000_000_000_000),
-		Outcome:      consumerkey.CompletedOutcomeAck,
-		DeliverCount: 1,
-	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,14 +234,10 @@ func TestCheckM33ServerRunWiresReadsAndPurgedTenants(t *testing.T) {
 		return history.Commit{LSN: lsn, Data: b}
 	}
 	commits := map[ids.ShardID][]history.Commit{
-		shardmap.MetaID: {enc(1, logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "alt_ev_m33_lq"), Value: nameVal})},
-		sid: {
-			enc(1, logentry.TablePut{Key: recKey, Value: recVal}),
-			enc(2, logentry.TableDeleteRange{Lower: sp.Start, Upper: sp.End}),
-		},
+		sid: {enc(2, logentry.TableDeleteRange{Lower: sp.Start, Upper: sp.End})},
 	}
 	prePurgeTS := time.Unix(1_700_000_000-3600, 0).UTC().Format(time.RFC3339Nano)
-	mkOps := func(tnRows [][]history.Value, evRows [][]history.Value) []history.Op {
+	mkOps := func(tnRows [][]history.Value) []history.Op {
 		t.Helper()
 		ops, oerr := history.Ops([]history.Event{
 			{Index: 0, Op: 0, Kind: history.InvokeRequestEvent{Request: history.Request{EntryPoint: history.EntryGRPC, Tenant: opt.Some(ref), Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "PURGE TENANT FORCE"}}}}}},
@@ -309,8 +246,6 @@ func TestCheckM33ServerRunWiresReadsAndPurgedTenants(t *testing.T) {
 			{Index: 3, Op: 1, Kind: history.EndRequestEvent{Outcome: history.OK, Response: opt.Some(history.Response{Results: []history.StepResult{{Columns: []history.Column{{Name: "period_start"}}}}})}},
 			{Index: 4, Op: 2, Kind: history.InvokeRequestEvent{Request: history.Request{EntryPoint: history.EntryGRPC, Body: history.QueryRequest{Step: history.Step{SQL: "CROSS TENANT SELECT * FROM system.tenant_stats"}}}}},
 			{Index: 5, Op: 2, Kind: history.EndRequestEvent{Outcome: history.OK, Response: opt.Some(history.Response{Results: []history.StepResult{{Columns: []history.Column{{Name: "period_start"}, {Name: "tenant_type"}, {Name: "tenant"}}, Rows: tnRows}}})}},
-			{Index: 6, Op: 3, Kind: history.InvokeRequestEvent{Request: history.Request{EntryPoint: history.EntryGRPC, Tenant: opt.Some(ref), Body: history.QueryRequest{Step: history.Step{SQL: "SELECT _event_id, _outcome FROM completed_events(alt_ev_m33_lq)"}}}}},
-			{Index: 7, Op: 3, Kind: history.EndRequestEvent{Outcome: history.OK, Response: opt.Some(history.Response{Results: []history.StepResult{{Columns: []history.Column{{Name: "_event_id"}, {Name: "_outcome"}}, Rows: evRows}}})}},
 		})
 		if oerr != nil {
 			t.Fatal(oerr)
@@ -318,7 +253,7 @@ func TestCheckM33ServerRunWiresReadsAndPurgedTenants(t *testing.T) {
 		return ops
 	}
 	purgeRef := checkcore.CommitRef{Shard: sid, LSN: 2}
-	validVs, validScenes, err := checkM33ServerRun(mkOps(nil, nil), map[ids.ShardID]history.Model{}, commits, map[checkcore.CommitRef]int{purgeRef: 0}, map[checkcore.CommitRef]int{purgeRef: 0}, nil, nil, layout, nil)
+	validVs, validScenes, err := checkM33ServerRun(mkOps(nil), map[ids.ShardID]history.Model{}, commits, map[checkcore.CommitRef]int{purgeRef: 0}, map[checkcore.CommitRef]int{purgeRef: 0}, nil, nil, layout, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -328,15 +263,9 @@ func TestCheckM33ServerRunWiresReadsAndPurgedTenants(t *testing.T) {
 	if validScenes[statscheck.SceneStatsReadOK] < 2 {
 		t.Fatalf("stats_read_ok = %d, want >= 2", validScenes[statscheck.SceneStatsReadOK])
 	}
-	if validScenes[completedcheck.SceneCompletedEventsReadOK] < 1 {
-		t.Fatalf("completed_events_read_ok = %d, want >= 1", validScenes[completedcheck.SceneCompletedEventsReadOK])
-	}
 
 	badVs, _, err := checkM33ServerRun(
-		mkOps(
-			[][]history.Value{{{Timestamp: &prePurgeTS}, history.StringValue("public.h_tenant"), history.StringValue("t0")}},
-			[][]history.Value{{history.UUIDValue(evStr), history.StringValue("ACK")}},
-		),
+		mkOps([][]history.Value{{{Timestamp: &prePurgeTS}, history.StringValue("public.h_tenant"), history.StringValue("t0")}}),
 		map[ids.ShardID]history.Model{}, commits,
 		map[checkcore.CommitRef]int{purgeRef: 0},
 		map[checkcore.CommitRef]int{purgeRef: 0},
@@ -350,56 +279,9 @@ func TestCheckM33ServerRunWiresReadsAndPurgedTenants(t *testing.T) {
 	}) {
 		t.Fatalf("purged tenant returned by system.tenant_stats missed TN-2: %+v", badVs)
 	}
-	if !slices.ContainsFunc(badVs, func(v history.Violation) bool {
-		return v.Invariant == "SE-8" && strings.Contains(v.Message, "purged tenant event")
-	}) {
-		t.Fatalf("purged event returned by completed_events missed SE-8: %+v", badVs)
-	}
-
-	// The purge of commits leaves the completed event record in the layer.
-	liveLayers := map[ids.ShardID]history.Model{sid: {Tables: map[string]string{string(recKey): string(recVal)}}}
-	liveVs, _, err := checkM33ServerRun(mkOps(nil, nil), liveLayers, commits, map[checkcore.CommitRef]int{purgeRef: 0}, map[checkcore.CommitRef]int{purgeRef: 0}, nil, nil, layout, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !slices.ContainsFunc(liveVs, func(v history.Violation) bool {
-		return v.Invariant == "SE-8" && strings.Contains(v.Message, "still has live completed_event key")
-	}) {
-		t.Fatalf("live completed event of a purged tenant missed SE-8: %+v", liveVs)
-	}
 }
 
 func TestCheckServerRunWithProbesPropagatesM33Violations(t *testing.T) {
-	const (
-		objID    ids.ObjectID = 960
-		streamID ids.ObjectID = 961
-	)
-	var evID [16]byte
-	evID[0] = 0x09
-	c := catalog.NewConsumer(streamID, catalog.PublicName, "s")
-	c.ID = objID
-	c.Start = catalog.StartEarliest{}
-	c.MaxInflight = opt.Some[uint64](4)
-	c.AckWait = 30_000_000
-	c.MaxDeliver = 3
-	c.RetryDelayMin = 1_000_000
-	c.RetryDelayMax = 2_000_000
-	c.CompletedMaxAge = opt.Some[ids.DurationMicros](60_000_000)
-	c.CompletedMaxSize = opt.Some[uint64](1 << 20)
-	descBytes, err := catalog.EncodeDescriptor(c)
-	if err != nil {
-		t.Fatal(err)
-	}
-	actKey, err := consumerkey.ConsumerActiveKey(objID, keyspace.NoTenant(), 0, evID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	actVal := consumerkey.EncodeConsumerInflight(consumerkey.ConsumerInflight{
-		State:        consumerkey.StateDelivering,
-		Token:        1,
-		DeliverCount: 1,
-		Event:        consumerkey.ConsumerEvent{Seq: 1},
-	})
 	dir := t.TempDir()
 	walDir := filepath.Join(dir, "data", serverWALDir)
 	if err := os.MkdirAll(walDir, 0o755); err != nil {
@@ -414,10 +296,30 @@ func TestCheckServerRunWithProbesPropagatesM33Violations(t *testing.T) {
 		_ = cl.Close()
 		t.Fatal(err)
 	}
+	const streamID ids.ObjectID = 961
+	var evID [16]byte
+	evID[0] = 0x09
+	tn := keyspace.NoTenant()
+	pk, err := outboxkey.OutboxPayloadKey(1, outboxkey.OutboxGroup{Src: tn, Dst: tn, Target: streamID}, outboxkey.OutboxPos{OriginShardMapEpoch: 1, SourceLSN: 1})
+	if err != nil {
+		_ = cl.Close()
+		t.Fatal(err)
+	}
+	pv, err := outboxkey.EncodeOutboxPayload(outboxkey.OutboxPayload{
+		EventID: evID, EmittedAtMicros: 100, CatalogVersion: 1, OriginShardID: shardmap.GlobalID, Columns: []byte{1}, CausedBy: [][16]byte{evID},
+	})
+	if err != nil {
+		_ = cl.Close()
+		t.Fatal(err)
+	}
+	rawEv, err := logentry.EncodeStreamEvent(logentry.StreamEvent{EventID: evID})
+	if err != nil {
+		_ = cl.Close()
+		t.Fatal(err)
+	}
 	for i, muts := range [][]logentry.Mutation{
-		{logentry.TablePut{Key: catalog.DescriptorKey(objID), Value: descBytes}},
-		{logentry.TablePut{Key: actKey, Value: actVal}},
-		{logentry.TableDelete{Key: actKey}},
+		{logentry.TablePut{Key: pk, Value: pv}},
+		{logentry.StreamAppend{Stream: streamID, Position: 1, Events: [][]byte{rawEv}}},
 	} {
 		data, eerr := logentry.EncodeEntry(logentry.Entry{
 			LSN:        logentry.LSN(i + 1),
@@ -457,8 +359,8 @@ func TestCheckServerRunWithProbesPropagatesM33Violations(t *testing.T) {
 	if err := checkServerRunWithProbes(t.Context(), dir, filepath.Join(dir, "data"), res, false, false, workload.LifeEnds{}, nil, opt.None[uint64](), authIdentity{}, sqlmodel.DefaultTenantLayout(), check.SecretWatch{}, probes); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.ContainsFunc(res.Violations, func(v history.Violation) bool { return v.Invariant == "EV-12" }) {
-		t.Fatalf("checkServerRunWithProbes dropped EV-12 violation: %+v", res.Violations)
+	if !slices.ContainsFunc(res.Violations, func(v history.Violation) bool { return v.Invariant == "EV-11" }) {
+		t.Fatalf("checkServerRunWithProbes dropped EV-11 violation: %+v", res.Violations)
 	}
 	if !slices.ContainsFunc(res.Violations, func(v history.Violation) bool { return v.Invariant == "OP-3" && strings.Contains(v.Message, "77") }) {
 		t.Fatalf("checkServerRunWithProbes dropped OP-3 probe violation: %+v", res.Violations)

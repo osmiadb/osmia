@@ -411,7 +411,7 @@ CREATE TABLE orders (
 
 `FROM` 句でテーブルのように読める関数である。一覧は [`defs/functions.txtpb`](../../defs/functions.txtpb)（`table`）にある。
 
-* `unsettled_events` が返す未決着可視イベントの列は [未決着イベントを読む](consumers.ja.md#未決着イベントを読む) に、`dead_letters` が返す列は [DLQ のイベントの列](consumers.ja.md#dlq-のイベントの列) に、`scheduled_events` が読むイベントは [Stream を読む](streams.ja.md#stream-を読む) に、`completed_events` が返す完了記録の列は [完了したイベントの記録と因果リンク](consumers.ja.md#完了したイベントの記録と因果リンク) にある。
+* `unsettled_events` が返す未決着可視イベントの列は [未決着イベントを読む](consumers.ja.md#未決着イベントを読む) に、`dead_letters` が返す列は [DLQ のイベントの列](consumers.ja.md#dlq-のイベントの列) に、`scheduled_events` が読むイベントは [Stream を読む](streams.ja.md#stream-を読む) にある。
 
 ### 配列を行に展開する
 

@@ -215,7 +215,7 @@ func completionOutcomeProblems(size harness.Size, rep *harness.FaultReport) []st
 		{check.BackupCompletionSceneNames(), "the backup and PITR restore checks"},
 		{check.QuiesceSceneNames(), "background quiesce and resume"},
 		{authcheck.JWTSceneNames, "the external JWT and JWKS faults"},
-		{check.M33SceneNames(), "the M33 queries, completed events, and statistics"},
+		{check.M33SceneNames(), "the M33 queries and statistics"},
 		{check.WatchServerSceneNames(), "the M34 Watch server hooks"},
 		{check.WatchCompletionSceneNames(), "the M34 Watch oracle checks"},
 		{check.JobServerSceneNames(), "the M35 Job server hooks"},

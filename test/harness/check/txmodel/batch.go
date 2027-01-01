@@ -168,9 +168,6 @@ type BatchRun struct {
 	// alteredConsumers the ALTER CONSUMER statements, in their order.
 	createdConsumers map[string]*syntax.CreateConsumer
 	alteredConsumers []*syntax.AlterConsumer
-	// completed tracks completed_event (0x26) point keys and delete ranges
-	// authorized by statements executed in this batch.
-	completed completedExpect
 	// jobs tracks the job (0x06) mutations of DROP ... CASCADE.
 	jobs jobExpect
 	// wrong holds what the entry lacks for the statements to run.
@@ -264,7 +261,6 @@ func NewBatchRun(cfg BatchRunConfig) *BatchRun {
 		dlqFails:         cfg.DLQFails,
 		createdConsumers: map[string]*syntax.CreateConsumer{},
 		alteredConsumers: nil,
-		completed:        newCompletedExpect(),
 		jobs:             newJobExpect(),
 		wrong:            nil,
 		ids:              vol,
@@ -698,9 +694,6 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		b.auth.expectObjectGrantDelete(catalog.GrantTargetStream, schemaOf(s.Name), s.Name.Name.Name)
 		if s.Cascade {
 			b.auth.expectStreamCascadeGrantDelete(id, s.Name.Name.Name, b.createdConsumers)
-			for _, cid := range streamConsumersInBatch(b, id) {
-				b.completed.allowGroupRange(cid)
-			}
 		}
 		return nil, nil
 	case *syntax.DropQueue:
@@ -715,7 +708,6 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, name))] = true
 		b.keyDeletes[string(catalog.DescriptorKey(id))] = true
 		b.auth.expectObjectGrantDelete(catalog.GrantTargetQueue, schemaOf(s.Name), name)
-		b.completed.allowGroupRange(id)
 		return nil, nil
 	case *syntax.DropConsumer:
 		name := s.Name.Name.Name
@@ -729,7 +721,6 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, name))] = true
 		b.keyDeletes[string(catalog.DescriptorKey(id))] = true
 		b.auth.expectObjectGrantDelete(catalog.GrantTargetConsumer, schemaOf(s.Name), name)
-		b.completed.allowGroupRange(id)
 		return nil, nil
 	case *syntax.AlterTable:
 		return nil, b.alterTable(s)
@@ -749,10 +740,8 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		return nil, b.alterEvents(catalog.KindStream, &s.AlterEvents)
 	case *syntax.AlterQueue:
 		return nil, b.alterEvents(catalog.KindQueue, &s.AlterEvents)
-	case *syntax.TruncateStream:
-		return nil, b.completed.allowTruncateStream(b, s.Stream.Name.Name)
-	case *syntax.TruncateQueue:
-		return nil, b.completed.allowTruncateQueue(b, s.Queue.Name.Name)
+	case *syntax.TruncateStream, *syntax.TruncateQueue:
+		return nil, nil
 	case *syntax.Emit, *syntax.Cancel:
 		e, ok := s.(*syntax.Emit)
 		if !ok {
@@ -794,7 +783,6 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 	case *syntax.SetAutoIncrement:
 		return nil, b.setAutoIncrement(s, params)
 	case *syntax.Settle:
-		b.completed.recordSettle(b, s)
 		return nil, nil
 	case *syntax.Redrive:
 		// The checks of the Consumers compare the moves of the events of the
@@ -853,9 +841,6 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 			t := b.model.tables[ref.Table]
 			return t != nil && t.HasTenant() && rowTenantIs(b.model.layout, t, row, tn)
 		})
-		if err := b.completed.allowPurge(b, tn); err != nil {
-			return nil, err
-		}
 		return nil, nil
 	case *syntax.Insert:
 		if s.Table == nil {
@@ -955,7 +940,6 @@ func (b *BatchRun) schedule(s syntax.Statement) error {
 		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, name))] = true
 		b.keyDeletes[string(catalog.DescriptorKey(id))] = true
 		b.auth.expectObjectGrantDelete(catalog.GrantTargetSchedule, schemaOf(s.Name), name)
-		b.completed.allowGroupRange(id)
 	case *syntax.AlterSchedule:
 		if !exists(s.Name.Name.Name) {
 			return fmt.Errorf("no Schedule has the name %s", s.Name.Name.Name)

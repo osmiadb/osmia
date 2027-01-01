@@ -113,7 +113,6 @@ func (watchableTables) Unnest(functions.Signature) bool          { return true }
 func (watchableTables) ScheduledEvents(functions.Signature) bool { return true }
 func (watchableTables) DeadLetters(functions.Signature) bool     { return true }
 func (watchableTables) UnsettledEvents(functions.Signature) bool { return false }
-func (watchableTables) CompletedEvents(functions.Signature) bool { return false }
 
 var watchableTableAllowed = functions.TableKernels[bool](watchableTables{})
 
@@ -472,9 +471,6 @@ func nonWatchableSourceMsg(src Source) (dberr.Msg, bool) {
 		UnsettledEvents: func(*UnsettledEvents) res {
 			return res{msg: dberr.Const("Watch does not allow unsettled_events()"), bad: true}
 		},
-		CompletedEvents: func(*CompletedEvents) res {
-			return res{msg: dberr.Const("Watch does not allow completed_events()"), bad: true}
-		},
 		SystemView: func(sv *SystemView) res {
 			return res{
 				msg: dberr.Sprintf("Watch does not allow system view %s", dberr.Qualified(nameIdent("schema", catalog.SystemName), dberr.IdentOf(sv.View))),
@@ -623,7 +619,6 @@ func (c *watchChecker) sourceUniqueKeys(src Source) (atMostOne bool, keys []watc
 			}}
 		},
 		UnsettledEvents: func(*UnsettledEvents) res { return res{} },
-		CompletedEvents: func(*CompletedEvents) res { return res{} },
 		SystemView:      func(*SystemView) res { return res{} },
 		Unnest:          func(*Unnest) res { return res{} },
 		WithRef: func(w *WithRef) res {

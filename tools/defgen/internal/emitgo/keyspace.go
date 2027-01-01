@@ -60,7 +60,6 @@ var keyPackages = map[string]string{
 	"control_state":      sharedKeys,
 	"database_id":        sharedKeys,
 	"tenant_stats":       sharedKeys,
-	"completed_event":    consumerKeys,
 	"job_progress":       sharedKeys,
 	"tenant_job":         sharedKeys,
 	"table_job_lease":    sharedKeys,

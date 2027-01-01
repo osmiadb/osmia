@@ -444,10 +444,8 @@ func (b binder) bindPaginatedSelect(q *syntax.Query) (Statement, error) {
 		unique = []int{catalog.SeqColumn}
 	case *DeadLetters:
 		unique = []int{catalog.EventIDColumn}
-	case *CompletedEvents:
-		unique = []int{catalog.CompletedAtColumn, catalog.EventIDColumn}
 	default:
-		return nil, dberr.New(reasons.InvalidRequest, "a paginated SELECT requires a standard base table, a stream, scheduled_events(), dead_letters(), unsettled_events(), or completed_events() in FROM")
+		return nil, dberr.New(reasons.InvalidRequest, "a paginated SELECT requires a standard base table, a stream, scheduled_events(), dead_letters(), or unsettled_events() in FROM")
 	}
 	baseRel := sel.sc.relations[0]
 	complete := func(order []SortKey) ([]SortKey, error) { return completeOrder(order, unique, baseRel) }
@@ -511,7 +509,6 @@ func (pageShapeTables) Unnest(functions.Signature) bool          { return false 
 func (pageShapeTables) ScheduledEvents(functions.Signature) bool { return true }
 func (pageShapeTables) DeadLetters(functions.Signature) bool     { return true }
 func (pageShapeTables) UnsettledEvents(functions.Signature) bool { return true }
-func (pageShapeTables) CompletedEvents(functions.Signature) bool { return true }
 
 var pageShapeTableAllowed = functions.TableKernels[bool](pageShapeTables{})
 

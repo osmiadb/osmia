@@ -178,7 +178,7 @@ func (r *runCoord) leave(kind DeadlineKind, at ids.EpochMicros) {
 	switch kind {
 	case DeadlineScheduled, DeadlineRedelivery, DeadlineScheduleFire:
 		r.sched.NextDue = r.sched.NextDue.Merge(commitrequest.NextDue{Date: opt.Some(at)})
-	case DeadlineMaxAge, DeadlineDLQAge, DeadlineCompletedAge:
+	case DeadlineMaxAge, DeadlineDLQAge:
 		r.sched.NextDue = r.sched.NextDue.Merge(commitrequest.NextDue{DeleteDate: opt.Some(at)})
 	case DeadlineAckWait, deadlineKinds:
 		panic(fmt.Sprintf("adjudicator: leave called with unexpected deadline kind %s", kind))
@@ -414,12 +414,11 @@ func (c *streamCache) newRun(loads *streamLoads, et entryTime, deletable ids.Epo
 		scanned:      0,
 	}
 	holds := &consumerHolds{core: con}
-	comp := &consumerCompleted{core: con, diskFull: c.diskFull}
-	dlq := &consumerDLQ{core: con, holds: holds, comp: comp}
+	dlq := &consumerDLQ{core: con, holds: holds}
 	fence := &consumerFencer{core: con, state: fenceState}
 	backfill := &consumerBackfiller{core: con}
-	route := &consumerRouter{core: con, holds: holds, comp: comp}
-	settle := &consumerSettler{core: con, holds: holds, dlq: dlq, comp: comp}
+	route := &consumerRouter{core: con, holds: holds}
+	settle := &consumerSettler{core: con, holds: holds, dlq: dlq}
 	deliver := &consumerDeliverer{
 		core:       con,
 		settle:     settle,

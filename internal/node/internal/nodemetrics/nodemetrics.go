@@ -808,9 +808,7 @@ func (c *Collector) Deliveries() ([]metrics.Delivery, error) {
 			m.DeadLetterDropped += t.DLQDroppedCount
 			m.Redriven += t.RedrivenCount
 			inflight := metrics.ShardInflight{
-				ShardID:            sh.ID,
-				CompletedEvents:    t.CompletedCount,
-				CompletedSizeBytes: t.CompletedSizeBytes,
+				ShardID: sh.ID,
 			}
 			err = access.ReadConsumerTenants(look, nil, d.id, d.stream, tenant.Key{}, func(ct access.ConsumerTenant) error {
 				m.PendingEvents += ct.Stats.PendingCount()

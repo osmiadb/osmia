@@ -77,7 +77,6 @@ var tracksHistoryKind = keys.NewTable(keys.Cases[func([]byte) bool]{
 	ControlState:      nil,
 	DatabaseId:        nil,
 	TenantStats:       nil,
-	CompletedEvent:    nil,
 	JobProgress:       nil,
 	TenantJob:         nil,
 	TableJobLease:     nil,

@@ -43,7 +43,6 @@ views {
 		"\tSettingGroupDelivery SettingGroup = 5\n",
 		"\tSettingGroupRetry SettingGroup = 6\n",
 		"\tSettingGroupDeadLetter SettingGroup = 7\n",
-		"\tSettingGroupCompleted SettingGroup = 8\n",
 		"func SettingGroupByName(col string) (SettingGroup, bool) {\n",
 		"func IsByteSizeSetting(v View, col string) bool {\n",
 		"//exhaustruct:enforce\ntype TablesSettings[V any] struct {\n\tTtl V // ttl Nullable(STRING)\n}\n",

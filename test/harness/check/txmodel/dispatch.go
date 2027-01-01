@@ -435,8 +435,7 @@ var tenantRangeChecks = keys.NewTable(keys.Cases[tenantRangeCheck]{
 		tn, rest, err := keyspace.DecodeTenantStatsPrefix(lower)
 		return err == nil && tn.HasTenant() && len(rest) == 0
 	}),
-	CompletedEvent: notTenantRange,
-	JobProgress:    notTenantRange,
+	JobProgress: notTenantRange,
 	TenantJob: statelessTenantRange(func(lower []byte) bool {
 		tn, rest, err := keyspace.DecodeTenantJobPrefix(lower)
 		return err == nil && tn.HasTenant() && len(rest) == 0

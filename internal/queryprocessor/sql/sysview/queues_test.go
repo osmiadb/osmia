@@ -112,7 +112,7 @@ func TestTheViewsOfTheDefinitionsListTheStreamsAndTheQueues(t *testing.T) {
 			"'public' | 'audit' | 'GLOBAL' | NULL | NULL | INTERVAL 3600000000 µs | NULL | NULL | 'REJECT'",
 		}},
 		{systemviews.Queues, []string{
-			"'public' | 'jobs' | 'TENANT' | 'public.tk_string' | 'tn' | 2097152 | 1048576 | 4 | NULL | INTERVAL 30000000 µs | 20 | 100 | INTERVAL 1000000 µs | INTERVAL 300000000 µs | INTERVAL 86400000000 µs | NULL | NULL | INTERVAL 86400000000 µs | 67108864",
+			"'public' | 'jobs' | 'TENANT' | 'public.tk_string' | 'tn' | 2097152 | 1048576 | 4 | NULL | INTERVAL 30000000 µs | 20 | 100 | INTERVAL 1000000 µs | INTERVAL 300000000 µs | INTERVAL 86400000000 µs | NULL | NULL",
 		}},
 	} {
 		if got := read(t, tc.view, c); !slices.Equal(got, tc.want) {
@@ -195,58 +195,19 @@ func TestTheQueueViewsReadTheStateOfEachShard(t *testing.T) {
 		}
 		return c
 	}
-	stat := "'public' | 'jobs' | 'TENANT' | 'ACTIVE' | NULL | 2 | 1 | 4 | 1 | 1 | 2 | 525312 | 25 | INTERVAL 3000000 µs | 1 | 3 | TIMESTAMP 1002000000 µs | 2 | 30 | 30 | 4 | 0 | 0"
+	stat := "'public' | 'jobs' | 'TENANT' | 'ACTIVE' | NULL | 2 | 1 | 4 | 1 | 1 | 2 | 525312 | 25 | INTERVAL 3000000 µs | 1 | 3 | TIMESTAMP 1002000000 µs | 2 | 30 | 30 | 4"
 	if got := read(t, systemviews.QueueStats, ctx("")); !slices.Equal(got, []string{stat}) {
 		t.Errorf("system.queue_stats = %q, want %q", got, stat)
 	}
 	tenants := []string{
-		"'public' | 'jobs' | 'public.tk_string' | 'acme' | 1 | 1 | 1 | 0 | 0 | 524288 | 50 | INTERVAL 3000000 µs | 1 | 1 | TIMESTAMP 1005000000 µs | 0 | 0 | 0 | 0 | 0",
-		"'public' | 'jobs' | 'public.tk_string' | 'beta' | 0 | 3 | 0 | 1 | 2 | 0 | 0 | NULL | 0 | 0 | NULL | 2 | 30 | 39 | 0 | 0",
-		"'public' | 'jobs' | 'public.tk_string' | 'later' | 0 | 0 | 0 | 0 | 0 | 1024 | 0.09765625 | NULL | 0 | 2 | TIMESTAMP 1002000000 µs | 0 | 0 | 0 | 0 | 0",
+		"'public' | 'jobs' | 'public.tk_string' | 'acme' | 1 | 1 | 1 | 0 | 0 | 524288 | 50 | INTERVAL 3000000 µs | 1 | 1 | TIMESTAMP 1005000000 µs | 0 | 0 | 0",
+		"'public' | 'jobs' | 'public.tk_string' | 'beta' | 0 | 3 | 0 | 1 | 2 | 0 | 0 | NULL | 0 | 0 | NULL | 2 | 30 | 39",
+		"'public' | 'jobs' | 'public.tk_string' | 'later' | 0 | 0 | 0 | 0 | 0 | 1024 | 0.09765625 | NULL | 0 | 2 | TIMESTAMP 1002000000 µs | 0 | 0 | 0",
 	}
 	if got := read(t, systemviews.QueueTenants, ctx("*")); !slices.Equal(got, tenants) {
 		t.Errorf("system.queue_tenants has the rows\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(tenants, "\n"))
 	}
 	if got := read(t, systemviews.QueueTenants, ctx("beta")); !slices.Equal(got, tenants[1:2]) {
 		t.Errorf("system.queue_tenants of beta = %q, want %q", got, tenants[1:2])
-	}
-}
-
-func TestQueueViewsShowLiveCompletedSettingsAndCompletedOnlyTenants(t *testing.T) {
-	s := newState()
-	q := eventCatalog(t, s)
-	q.CompletedMaxAge = opt.Some[ids.DurationMicros](3600_000_000)
-	q.CompletedMaxSize = opt.Some[uint64](4 << 20)
-	s.object(t, catalog.PublicID, "jobs", q)
-	done := keyspace.ForTenant(typestest.TenantTypeID, "done")
-	putCompleted(t, s, q.ID, keyspace.NoTenant(), 4, 600, 100)
-	putCompleted(t, s, q.ID, done, 4, 600, 100)
-	ctx := func(tn string) *Context {
-		var c *Context
-		if tn == "*" {
-			c = s.crossContext(t)
-		} else {
-			c = s.context(t, tn)
-		}
-		c.Now = time.Unix(1000, 0)
-		c.SystemLookup = func(_ *catalog.Table, lower, upper []byte, fn func(key, value []byte) error) error {
-			return s.scan(lower, upper, fn)
-		}
-		return c
-	}
-	if got := read(t, systemviews.Queues, ctx("")); len(got) != 1 || !strings.HasSuffix(got[0], " | INTERVAL 3600000000 µs | 4194304") {
-		t.Errorf("system.queues = %q, want 1h and 4194304", got)
-	}
-	if got := read(t, systemviews.QueueStats, ctx("")); len(got) != 1 || !strings.HasSuffix(got[0], " | 4 | 600") {
-		t.Errorf("system.queue_stats = %q, want completed 4 | 600", got)
-	}
-	wantDone := []string{
-		"'public' | 'jobs' | 'public.tk_string' | 'done' | 0 | 0 | 0 | 0 | 0 | 0 | 0 | NULL | 0 | 0 | NULL | 0 | 0 | 0 | 4 | 600",
-	}
-	if got := read(t, systemviews.QueueTenants, ctx("*")); !slices.Equal(got, wantDone) {
-		t.Errorf("system.queue_tenants(*) = %v, want %v", got, wantDone)
-	}
-	if got := read(t, systemviews.QueueTenants, ctx("done")); !slices.Equal(got, wantDone) {
-		t.Errorf("system.queue_tenants(done) = %v, want %v", got, wantDone)
 	}
 }

@@ -125,16 +125,16 @@ func TestTheConsumerViewsReadTheStateOfEachShard(t *testing.T) {
 		c.Server.ConsumerWorkers = func(id catalog.ObjectID) uint64 { return uint64(id) - 9 }
 		return c
 	}
-	want := "'public' | 'w' | 'public' | 'jobs' | 4 | NULL | INTERVAL 10000000 µs | 3 | 100 | INTERVAL 1000000 µs | INTERVAL 60000000 µs | NULL | 1048576 | 2097152 | INTERVAL 86400000000 µs | 67108864"
+	want := "'public' | 'w' | 'public' | 'jobs' | 4 | NULL | INTERVAL 10000000 µs | 3 | 100 | INTERVAL 1000000 µs | INTERVAL 60000000 µs | NULL | 1048576 | 2097152"
 	if got := read(t, systemviews.Consumers, ctx("")); !slices.Equal(got, []string{want}) {
 		t.Errorf("system.consumers = %q, want %q", got, want)
 	}
-	stats := "'public' | 'w' | 'public' | 'jobs' | 'ACTIVE' | NULL | 2 | 1 | 4 | 2 | 1 | 1 | INTERVAL 3000000 µs | 1 | 1 | 1 | 7 | 15 | 2 | 0 | 0"
+	stats := "'public' | 'w' | 'public' | 'jobs' | 'ACTIVE' | NULL | 2 | 1 | 4 | 2 | 1 | 1 | INTERVAL 3000000 µs | 1 | 1 | 1 | 7 | 15 | 2"
 	if got := read(t, systemviews.ConsumerStats, ctx("")); !slices.Equal(got, []string{stats}) {
 		t.Errorf("system.consumer_stats = %q, want %q", got, stats)
 	}
 	tenants := []string{
-		"'public' | 'w' | 'public.tk_string' | 'acme' | 0 | 2 | 1 | 0 | 1 | NULL | 0 | 1 | 7 | 15 | 0 | 0",
+		"'public' | 'w' | 'public.tk_string' | 'acme' | 0 | 2 | 1 | 0 | 1 | NULL | 0 | 1 | 7 | 15",
 	}
 	if got := read(t, systemviews.ConsumerTenants, ctx("*")); !slices.Equal(got, tenants) {
 		t.Errorf("system.consumer_tenants = %q, want %q", got, tenants)
@@ -175,103 +175,5 @@ func TestTheStatsOfAPausedConsumerHaveItsPausedTime(t *testing.T) {
 	s.object(t, catalog.PublicID, "w", w)
 	if err := Read(systemviews.ConsumerStats, s.context(t, ""), func([]types.Value) error { return nil }); err == nil {
 		t.Error("system.consumer_stats of a consumer paused outside the range of TIMESTAMP has no error")
-	}
-}
-
-func putCompleted(t *testing.T, s *state, id catalog.ObjectID, kt keyspace.Tenant, count, size uint64, oldest ids.EpochMicros) {
-	t.Helper()
-	val, err := consumerkey.EncodeCompletedCounts(consumerkey.CompletedCounts{
-		Count:             count,
-		SizeBytes:         size,
-		OldestCompletedAt: opt.Some(oldest),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !kt.HasTenant() {
-		if err := s.Put(consumerkey.CompletedShardCountsKey(id), val); err != nil {
-			t.Fatal(err)
-		}
-		return
-	}
-	key, err := consumerkey.CompletedCountsKey(id, kt)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Put(key, val); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// Live completed_max_age, completed_max_bytes, completed_count, and
-// completed_size_bytes show up across system.consumers, system.consumer_stats,
-// and system.consumer_tenants, including tenants whose only remaining state is
-// 0x26 completed_event records (both mode 1 and CROSS TENANT).
-func TestConsumerViewsShowLiveCompletedSettingsAndCompletedOnlyTenants(t *testing.T) {
-	s, shard := newState(), newState()
-	now := time.Unix(1000, 0)
-	consumerViews(t, s, shard, now)
-	w := &catalog.Consumer{
-		ID: 11, Stream: 10, StreamSchema: "public", StreamName: "jobs", Start: catalog.StartLatest{},
-		DeliveryPolicy: catalog.DeliveryPolicy{
-			AckWait: 10_000_000, MaxDeliver: 3, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 60_000_000,
-			CompletedMaxAge: opt.Some[ids.DurationMicros](0), CompletedMaxSize: opt.Some[uint64](2 << 20),
-		},
-		TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](4)},
-	}
-	s.object(t, catalog.PublicID, "w", w)
-	acme := keyspace.ForTenant(typestest.TenantTypeID, "acme")
-	done := keyspace.ForTenant(typestest.TenantTypeID, "done")
-	putCompleted(t, s, 11, keyspace.NoTenant(), 3, 300, 100)
-	putCompleted(t, shard, 11, keyspace.NoTenant(), 2, 250, 200)
-	putCompleted(t, s, 11, acme, 1, 100, 100)
-	putCompleted(t, s, 11, done, 2, 200, 150)
-	// Add a 0x02 record for done so ForEachCompletedTenant jumps past 0x02/0x03.
-	recKey, err := consumerkey.CompletedRecordKey(11, done, [16]byte{1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Put(recKey, []byte{}); err != nil {
-		t.Fatal(err)
-	}
-	// Add shard-local 0x10/0x11 keys to ensure CROSS TENANT stops before NoTenantMarker.
-	ageKey, err := consumerkey.CompletedBucketAgeKey(11, 100, acme.Bucket())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Put(ageKey, []byte{}); err != nil {
-		t.Fatal(err)
-	}
-	ctx := func(tn string) *Context {
-		var c *Context
-		if tn == "*" {
-			c = s.crossContext(t)
-		} else {
-			c = s.context(t, tn)
-		}
-		c.Now = now
-		c.SystemLookup = func(_ *catalog.Table, lower, upper []byte, fn func(key, value []byte) error) error {
-			if err := s.scan(lower, upper, fn); err != nil {
-				return err
-			}
-			return shard.scan(lower, upper, fn)
-		}
-		return c
-	}
-	if got := read(t, systemviews.Consumers, ctx("")); len(got) != 1 || !strings.HasSuffix(got[0], " | INTERVAL 0 µs | 2097152") {
-		t.Errorf("system.consumers = %q, want 0s and 2097152", got)
-	}
-	if got := read(t, systemviews.ConsumerStats, ctx("")); len(got) != 1 || !strings.HasSuffix(got[0], " | 5 | 550") {
-		t.Errorf("system.consumer_stats = %q, want completed 5 | 550", got)
-	}
-	wantAll := []string{
-		"'public' | 'w' | 'public.tk_string' | 'acme' | 0 | 2 | 1 | 0 | 1 | NULL | 0 | 1 | 7 | 15 | 1 | 100",
-		"'public' | 'w' | 'public.tk_string' | 'done' | 0 | 0 | 0 | 0 | 0 | NULL | 0 | 0 | 0 | 0 | 2 | 200",
-	}
-	if got := read(t, systemviews.ConsumerTenants, ctx("*")); !slices.Equal(got, wantAll) {
-		t.Errorf("system.consumer_tenants(*) = %v, want %v", got, wantAll)
-	}
-	if got := read(t, systemviews.ConsumerTenants, ctx("done")); !slices.Equal(got, wantAll[1:2]) {
-		t.Errorf("system.consumer_tenants(done) = %v, want %v", got, wantAll[1:2])
 	}
 }

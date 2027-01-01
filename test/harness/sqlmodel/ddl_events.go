@@ -531,16 +531,6 @@ func ApplyEventSettings(d EventDef, settings []*syntax.Setting) error {
 			q.RetryDelayMax = ids.DurationMicros(delay)
 		case name == "dead_letter_max_bytes" && q != nil:
 			q.DeadLetterMaxSize, err = size()
-		case name == "completed_max_age" && q != nil && isNull:
-			q.CompletedMaxAge = opt.None[ids.DurationMicros]()
-		case name == "completed_max_age" && q != nil:
-			var age int64
-			age, err = micros()
-			if err == nil {
-				q.CompletedMaxAge = opt.Some(ids.DurationMicros(age))
-			}
-		case name == "completed_max_bytes" && q != nil:
-			q.CompletedMaxSize, err = size()
 		default:
 			return NotRunForm("the setting %s = %s of a %s", name, raw, d.Kind())
 		}

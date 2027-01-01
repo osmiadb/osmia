@@ -15,8 +15,6 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/node/internal/uptime"
@@ -221,12 +219,12 @@ func TestNodeDeletableEndToEndClockAheadAndCorrection(t *testing.T) {
 		ex := n.o.Executor
 		ex.RunUntilQuiet()
 
-		// 1. Row TTL (7d), job table, stream (max_age 7d), consumer (DLQ 7d, completed 7d).
+		// 1. Row TTL (7d), job table, stream (max_age 7d), consumer (DLQ 7d).
 		if _, _, err := metaProc.ExecuteCatalogTx(t.Context(), []queryprocessor.Step{
 			{SQL: "CREATE TABLE ttl_items (id INT64, exp TIMESTAMP, PRIMARY KEY (id)) SET ttl = exp"},
 			{SQL: "CREATE TABLE j_tbl (id INT64, v INT64, PRIMARY KEY (id))"},
 			{SQL: "CREATE STREAM s_age (type Nullable(STRING), payload Nullable(BYTES)) SET max_age = 7d"},
-			{SQL: "CREATE CONSUMER c_age ON s_age SET max_deliver = 1, dead_letter_max_age = 7d, completed_max_age = 7d"},
+			{SQL: "CREATE CONSUMER c_age ON s_age SET max_deliver = 1, dead_letter_max_age = 7d"},
 		}, nil, nil); err != nil {
 			t.Fatalf("create schema: %v", err)
 		}
@@ -257,7 +255,7 @@ func TestNodeDeletableEndToEndClockAheadAndCorrection(t *testing.T) {
 			t.Fatalf("insert k24: %v", err)
 		}
 
-		// 3. Stream event + dead letter + completed event.
+		// 3. Stream event + dead letter.
 		sDef := testStream()
 		sDef.MaxAge = opt.Some(ids.DurationMicrosOf(7 * 24 * time.Hour))
 		streamID, consumerID := lookupObjectID(t, n.global, catalog.KindStream, "s_age"), lookupObjectID(t, n.global, catalog.KindConsumer, "c_age")
@@ -266,10 +264,6 @@ func TestNodeDeletableEndToEndClockAheadAndCorrection(t *testing.T) {
 		settleOn(t, n, n.global, streamID, uint64(consumerID), ds[0].Receipt, commitrequest.SettleTerm, 0)
 		if deadLetters(t, n, uint64(consumerID)) != 1 {
 			t.Fatal("setup: expected 1 dead letter")
-		}
-		completed := keyNamesOf(t, n, consumerkey.CompletedEventGroupSpan(consumerID))
-		if len(completed) == 0 {
-			t.Fatal("setup: expected completed event")
 		}
 
 		// 4. Finished job.
@@ -341,15 +335,6 @@ func TestNodeDeletableEndToEndClockAheadAndCorrection(t *testing.T) {
 		}
 		if got := deadLetters(t, n, uint64(consumerID)); got != 2 {
 			t.Fatalf("after +20d/30m and correction: DLQ count = %d, want 2", got)
-		}
-		kept := keyNamesOf(t, n, consumerkey.CompletedEventGroupSpan(consumerID))
-		for _, key := range completed {
-			if !slices.Contains(kept, key) {
-				t.Fatalf("after +20d/30m and correction: completed event key %q disappeared", key)
-			}
-		}
-		if len(kept) <= len(completed) {
-			t.Fatalf("after +20d/30m and correction: completed event keys = %d, want those of the second event beside the %d of the first", len(kept), len(completed))
 		}
 		snap1, err := jc.ReadShardJobSnapshot(t.Context(), shardmap.MetaID)
 		if err != nil {
@@ -525,19 +510,5 @@ func lookupObjectID(t *testing.T, sh *shardUnit, kind catalog.ObjectKind, name s
 			return 0, fmt.Errorf("object %s (kind %v) not found", name, kind)
 		}
 		return target.ID, nil
-	})
-}
-
-// keyNamesOf returns the keys of the Global Shard in span.
-func keyNamesOf(t *testing.T, n *Node, span keyspace.Span) []string {
-	t.Helper()
-	waitTestShardApplied(t, n.global, n.global.log.CommittedLSN())
-	return readState(t, n.global, func(v *statemachine.View) ([]string, error) {
-		var keys []string
-		err := v.Scan(span.Start, span.End, func(key, _ []byte) error {
-			keys = append(keys, string(key))
-			return nil
-		})
-		return keys, err
 	})
 }

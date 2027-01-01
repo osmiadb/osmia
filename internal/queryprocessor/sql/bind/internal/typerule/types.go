@@ -550,7 +550,6 @@ var NominalArgs = functions.NewFunctionTable(functions.Cases[bool]{
 	DeadLetters:         false,
 	ScheduledEvents:     false,
 	UnsettledEvents:     false,
-	CompletedEvents:     false,
 })
 
 // quotientScale is the least scale of a DECIMAL quotient, of / and of avg.

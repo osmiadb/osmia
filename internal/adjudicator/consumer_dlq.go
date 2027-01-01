@@ -20,7 +20,6 @@ import (
 type consumerDLQ struct {
 	core  *consumerDecider
 	holds *consumerHolds
-	comp  *consumerCompleted
 }
 
 // dlqEvictPrefetch says whether the caller already ran shard-wide eviction
@@ -74,14 +73,7 @@ func (d *consumerDLQ) toDLQ(c *runConsumer, t *runCTenant, b consumerkey.Consume
 		return kvstage.Fault[struct{}](err)
 	}
 	c.counts.deadLettered(reason)
-	if _, ab, ok := d.enforceDLQLimits(c, t, prefetch).Unwrap(); !ok {
-		return ab.Into[struct{}]()
-	}
-	outcome, err := completedOutcomeOf(reason)
-	if err != nil {
-		return kvstage.Fault[struct{}](err)
-	}
-	return d.comp.record(c, t, id, f, outcome)
+	return d.enforceDLQLimits(c, t, prefetch)
 }
 
 // deadLettered counts one more event that moved to the DLQ for reason.

@@ -13,8 +13,8 @@
 //     the raw protobuf date_micros field is present only when it differs from
 //     leader_time.
 //   - Bounded age deletion: every age-based deletion (table TTL via
-//     TTLDeletions, Stream max_age, DLQ dead_letter_max_age, completed_event
-//     completed_max_age, and idempotency record deletion or second execution)
+//     TTLDeletions, Stream max_age, DLQ dead_letter_max_age, and idempotency
+//     record deletion or second execution)
 //     occurs only after its deadline on both W and the largest D allowed by the
 //     model (D starts at W when no uptime file exists on boot, persists across
 //     clean and killed restarts whenever <data-dir>/uptime exists, and grows by
@@ -47,7 +47,6 @@ const (
 	SceneTTLChecked           = "clockcheck_ttl_checked"
 	SceneStreamMaxAgeChecked  = "clockcheck_stream_max_age_checked"
 	SceneDLQAgeChecked        = "clockcheck_dlq_age_checked"
-	SceneCompletedAgeChecked  = "clockcheck_completed_age_checked"
 	SceneIdemSecondRunChecked = "clockcheck_idem_second_run_checked"
 )
 
@@ -57,7 +56,6 @@ func SceneNames() []string {
 		SceneTTLChecked,
 		SceneStreamMaxAgeChecked,
 		SceneDLQAgeChecked,
-		SceneCompletedAgeChecked,
 		SceneIdemSecondRunChecked,
 	}
 }
@@ -71,7 +69,6 @@ func CompletionSceneNames() []string {
 		SceneTTLChecked,
 		SceneStreamMaxAgeChecked,
 		SceneDLQAgeChecked,
-		SceneCompletedAgeChecked,
 	}
 }
 

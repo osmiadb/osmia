@@ -50,7 +50,6 @@ func TestDeriveTracksAlwaysTrackedAndSkipsUntrackedKinds(t *testing.T) {
 		ControlState:      false,
 		DatabaseId:        false,
 		TenantStats:       false,
-		CompletedEvent:    false,
 		JobProgress:       false,
 		TenantJob:         false,
 		TableJobLease:     false,
@@ -168,7 +167,7 @@ func TestDeriveRangeEdgeCasesAndUnprefixedKeys(t *testing.T) {
 		t.Fatalf("pure untracked range [0x06, 0x08) tracked %+v, want empty", skipped)
 	}
 
-	// Pure untracked range over TenantStats, CompletedEvent, JobProgress is skipped.
+	// Pure untracked range over TenantStats and JobProgress is skipped.
 	if skipped := Derive([]logentry.Mutation{
 		logentry.TableDeleteRange{Lower: keys.TenantStats.Tag(), Upper: []byte{0x28}},
 	}); len(skipped) != 0 {

@@ -314,7 +314,7 @@ func TestCrashScenarioSaveLoadKeepsAnsweredProbe(t *testing.T) {
 	}
 }
 
-// The load of a crash scenario runs the light operations of completed events
+// The load of a crash scenario runs the light causal settle-and-emit operation
 // and then the post-drain probe, and the saved scenario keeps the probe.
 func TestCrashScenarioSaveKeepsRecordedLightOpsAndProbe(t *testing.T) {
 	NeedProcesses(t)
@@ -330,7 +330,7 @@ func TestCrashScenarioSaveKeepsRecordedLightOpsAndProbe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, pfx := range []string{"m33.completed.alter.", "m33.completed.settle_emit.", "m33.completed.read."} {
+	for _, pfx := range []string{"m33.completed.settle_emit."} {
 		if !slices.ContainsFunc(ops, func(op history.Op) bool {
 			if op.Request == nil {
 				return false

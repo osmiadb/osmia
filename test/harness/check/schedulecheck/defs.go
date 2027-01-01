@@ -51,13 +51,7 @@ func scheduleSettings(d *catalog.Schedule, settings []*syntax.Setting) error {
 			}
 		case "max_bytes":
 			d.MaxSizeBytes, err = size()
-		case "completed_max_bytes":
-			var sz uint64
-			sz, err = size()
-			if err == nil {
-				d.CompletedMaxSize = opt.Some(sz)
-			}
-		case "ack_wait", "retry_delay_min", "retry_delay_max", "completed_max_age":
+		case "ack_wait", "retry_delay_min", "retry_delay_max":
 			var iv timeval.Interval
 			iv, err = interval()
 			if err == nil {
@@ -66,10 +60,8 @@ func scheduleSettings(d *catalog.Schedule, settings []*syntax.Setting) error {
 					d.AckWait = ids.DurationMicros(iv.Micros())
 				case "retry_delay_min":
 					d.RetryDelayMin = ids.DurationMicros(iv.Micros())
-				case "retry_delay_max":
-					d.RetryDelayMax = ids.DurationMicros(iv.Micros())
 				default:
-					d.CompletedMaxAge = opt.Some(ids.DurationMicros(iv.Micros()))
+					d.RetryDelayMax = ids.DurationMicros(iv.Micros())
 				}
 			}
 		case "max_delivering", "max_deliver", "max_defer":
@@ -103,7 +95,6 @@ func defaultSchedule(id catalog.ObjectID) *catalog.Schedule {
 		DeliveryPolicy: catalog.DeliveryPolicy{
 			MaxInflight: opt.Some[uint64](1), AckWait: workload.Micros(5 * time.Minute), MaxDeliver: 5, MaxDefer: 100,
 			RetryDelayMin: workload.Micros(5 * time.Second), RetryDelayMax: workload.Micros(5 * time.Minute),
-			CompletedMaxAge: opt.Some(catalog.ScheduleCompletedMaxAgeDefaultMicros), CompletedMaxSize: opt.Some(catalog.CompletedMaxSizeDefaultBytes),
 		},
 	}
 }

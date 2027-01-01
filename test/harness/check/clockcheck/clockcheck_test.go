@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"math"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -864,19 +865,10 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 			Event:  consumerkey.ConsumerEvent{StreamEventRef: streamkey.StreamEventRef{Pos: 1, Size: 64}, Seq: 1, Stamp: ids.StampOf(baseTime), EmittedAt: at, VisibleAt: at},
 			Reason: consumerkey.DeadLetterMaxDeliver,
 		})
-		compKey, err := consumerkey.CompletedRecordKey(consumerID, keyspace.NoTenant(), evID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		compVal, err := consumerkey.EncodeCompletedRecord(consumerkey.CompletedRecord{Seq: 1, CompletedAt: at, Outcome: consumerkey.CompletedOutcomeAck, DeliverCount: 1})
-		if err != nil {
-			t.Fatal(err)
-		}
 		st := catalog.NewStream(streamID)
 		st.MaxAge = opt.Some(ids.DurationMicros((2 * time.Hour).Microseconds()))
 		cs := mustNewConsumer(streamID, consumerID)
 		cs.DeadLetterMaxAge = opt.Some(ids.DurationMicros((2 * time.Hour).Microseconds()))
-		cs.CompletedMaxAge = opt.Some(ids.DurationMicros((2 * time.Hour).Microseconds()))
 		lives, ops := makeLives(0)
 		vs, err := clockcheck.Check(clockcheck.Input{
 			CommitsByShard: map[ids.ShardID][]history.Commit{
@@ -891,12 +883,10 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 						logentry.StreamAppend{Stream: streamID, Position: 1, Events: [][]byte{mustStreamEvent(t, evID, 1, at)}},
 						logentry.TablePut{Key: visKey, Value: visVal},
 						logentry.TablePut{Key: dlqKey, Value: dlqVal},
-						logentry.TablePut{Key: compKey, Value: compVal},
 					)},
 					{LSN: 2, Data: mustEncodeEntry(t, baseTime.Add(48*time.Hour), baseTime.Add(48*time.Hour),
 						logentry.TableDelete{Key: visKey},
 						logentry.TableDelete{Key: dlqKey},
-						logentry.TableDelete{Key: compKey},
 					)},
 				},
 			},
@@ -909,7 +899,6 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 		}
 		requireViolation(t, vs, "EV-9", "stream 21")
 		requireViolation(t, vs, "EV-2", "consumer 22")
-		requireViolation(t, vs, "EV-12", "object 22")
 	})
 
 	t.Run("DLQ dead_letter_max_age deletion checked and size/delete/redrive exempted", func(t *testing.T) {
@@ -1063,6 +1052,11 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 		}
 		dlq1Key, dlq1Val := mkDLQ(ev1, 1, 600<<10)
 		dlq2Key, dlq2Val := mkDLQ(ev2, 2, 600<<10)
+		dlqInfKey, err := consumerkey.ConsumerDLQKey(consumerID, keyspace.NoTenant(), at, evInflight)
+		if err != nil {
+			t.Fatal(err)
+		}
+		metaKey := consumerkey.ConsumerShardMetaKey(consumerID)
 		infKey, err := consumerkey.ConsumerInflightKey(consumerID, keyspace.NoTenant(), evInflight)
 		if err != nil {
 			t.Fatal(err)
@@ -1098,13 +1092,20 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 			if delSecond {
 				initMuts = append(initMuts, logentry.TablePut{Key: dlq2Key, Value: dlq2Val})
 			}
+			dropped := uint64(2)
 			delMuts := []logentry.Mutation{
 				logentry.TableDelete{Key: infKey},
 				logentry.TableDelete{Key: dlq1Key},
+				logentry.TableDelete{Key: dlqInfKey},
 			}
 			if delSecond {
+				dropped = 3
 				delMuts = append(delMuts, logentry.TableDelete{Key: dlq2Key})
 			}
+			delMuts = append(delMuts, logentry.TablePut{
+				Key:   metaKey,
+				Value: consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{DLQDroppedCount: dropped}),
+			})
 			lives, ops := makeLives(0)
 			vs, err := clockcheck.Check(clockcheck.Input{
 				CommitsByShard: map[ids.ShardID][]history.Commit{
@@ -1133,53 +1134,89 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 		requireViolation(t, runCase(opt.Some(uint64(1<<20)), 300<<10, true), "EV-2", "consumer 16")
 	})
 
-	t.Run("completed event completed_max_age eviction checked and size exempted", func(t *testing.T) {
-		const streamID = ids.ObjectID(13)
-		const consumerID = ids.ObjectID(14)
-		evID := [16]byte{7, 8, 9}
-		compAt := ids.EpochMicrosOf(baseTime)
-		compKey, err := consumerkey.CompletedRecordKey(consumerID, keyspace.NoTenant(), evID)
+	t.Run("ACK bytes do not excuse premature DLQ deletion", func(t *testing.T) {
+		const streamID, consumerID = ids.ObjectID(15), ids.ObjectID(16)
+		dead, acked, small, older := [16]byte{0x31}, [16]byte{0x33}, [16]byte{0x34}, [16]byte{0x35}
+		at := ids.EpochMicrosOf(baseTime)
+		ev := func(pos ids.StreamPos, sz uint32) consumerkey.ConsumerEvent {
+			return consumerkey.ConsumerEvent{StreamEventRef: streamkey.StreamEventRef{Pos: pos, Size: sz}, Seq: ids.StreamSeq(pos), Stamp: ids.StampOf(baseTime), EmittedAt: at, VisibleAt: at}
+		}
+		dlqKey, err := consumerkey.ConsumerDLQKey(consumerID, keyspace.NoTenant(), at, dead)
 		if err != nil {
 			t.Fatal(err)
 		}
-		compVal, err := consumerkey.EncodeCompletedRecord(consumerkey.CompletedRecord{Seq: 1, CompletedAt: compAt, Outcome: consumerkey.CompletedOutcomeAck, DeliverCount: 1})
+		infKey, err := consumerkey.ConsumerInflightKey(consumerID, keyspace.NoTenant(), acked)
 		if err != nil {
 			t.Fatal(err)
 		}
-		run := func(maxSize opt.Val[uint64], advance time.Duration) []history.Violation {
-			cs := mustNewConsumer(streamID, consumerID)
-			cs.CompletedMaxAge = opt.Some(ids.DurationMicros((2 * time.Hour).Microseconds()))
-			cs.CompletedMaxSize = maxSize
-			muts := []logentry.Mutation{
+		smallInfKey, err := consumerkey.ConsumerInflightKey(consumerID, keyspace.NoTenant(), small)
+		if err != nil {
+			t.Fatal(err)
+		}
+		smallDLQKey, err := consumerkey.ConsumerDLQKey(consumerID, keyspace.NoTenant(), at, small)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ackedDLQKey, err := consumerkey.ConsumerDLQKey(consumerID, keyspace.NoTenant(), at, acked)
+		if err != nil {
+			t.Fatal(err)
+		}
+		otherTenantDLQKey, err := consumerkey.ConsumerDLQKey(consumerID, keyspace.ForTenant(ids.TenantTypeID(1), "t"), at, acked)
+		if err != nil {
+			t.Fatal(err)
+		}
+		olderInfKey, err := consumerkey.ConsumerInflightKey(consumerID, keyspace.NoTenant(), older)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Dead-lettered long enough ago that deleting it by age is allowed.
+		olderDLQKey, err := consumerkey.ConsumerDLQKey(consumerID, keyspace.NoTenant(), ids.EpochMicrosOf(baseTime.Add(-100*time.Hour)), older)
+		if err != nil {
+			t.Fatal(err)
+		}
+		olderAbsentDLQKey, err := consumerkey.ConsumerDLQKey(consumerID, keyspace.NoTenant(), at, older)
+		if err != nil {
+			t.Fatal(err)
+		}
+		metaKey := consumerkey.ConsumerShardMetaKey(consumerID)
+		metaPut := func(dropped uint64) logentry.TablePut {
+			return logentry.TablePut{Key: metaKey, Value: consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{DLQDroppedCount: dropped})}
+		}
+		cs := mustNewConsumer(streamID, consumerID)
+		cs.DeadLetterMaxAge = opt.Some(ids.DurationMicros((2 * time.Hour).Microseconds()))
+		cs.DeadLetterMaxSize = opt.Some(uint64(1 << 20))
+		lives := []workload.LifeClock{{
+			WallStart: baseTime, WallEnd: baseTime.Add(time.Minute), MonoElapsed: time.Minute,
+			Moves: []workload.ClockMove{
+				{Kind: workload.ClockSet{Target: baseTime}, AfterEvents: opt.Some(0), WallAfter: opt.Some(baseTime)},
+				{Kind: workload.ClockSet{Target: baseTime.Add(48 * time.Hour)}, BeforeEvents: 2, AfterEvents: opt.Some(2), BeforeMono: 10 * time.Second, AfterMono: 10 * time.Second, WallAfter: opt.Some(baseTime.Add(48 * time.Hour))},
+			},
+		}}
+		ops := []history.Op{
+			{ID: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}},
+			{ID: 1, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{
+				Steps:             []history.Step{{SQL: "ACK ON c 'r'"}},
+				CausalSettlements: []history.CausalSettlement{{EventID: "33000000-0000-0000-0000-000000000000", Action: history.SettleAck, Target: "c"}},
+			}}},
+		}
+		runAck := func(extraInit, extraSettle []logentry.Mutation) []history.Violation {
+			initMuts := append([]logentry.Mutation{
 				mustDescPut(t, cs),
-				logentry.TablePut{Key: compKey, Value: compVal},
-			}
-			if maxSize.IsSome() {
-				bigErr := opt.Some(strings.Repeat("e", 1000))
-				bigVal, err := consumerkey.EncodeCompletedRecord(consumerkey.CompletedRecord{Seq: 1, CompletedAt: compAt, Outcome: consumerkey.CompletedOutcomeAck, DeliverCount: 1, LastError: bigErr})
-				if err != nil {
-					t.Fatal(err)
-				}
-				for i := range 1100 {
-					var id [16]byte
-					binary.BigEndian.PutUint64(id[8:], uint64(i+100))
-					k, err := consumerkey.CompletedRecordKey(consumerID, keyspace.NoTenant(), id)
-					if err != nil {
-						t.Fatal(err)
-					}
-					muts = append(muts, logentry.TablePut{Key: k, Value: bigVal})
-				}
-			}
-			lives, ops := makeLives(advance)
+				logentry.StreamAppend{Stream: streamID, Position: 1, Events: [][]byte{
+					mustStreamEventSized(t, dead, 1, at, 600<<10),
+					mustStreamEventSized(t, acked, 2, at, 600<<10),
+					mustStreamEventSized(t, small, 3, at, 100<<10),
+					mustStreamEventSized(t, older, 4, at, 300<<10),
+				}},
+				logentry.TablePut{Key: dlqKey, Value: consumerkey.EncodeConsumerDeadLetter(consumerkey.ConsumerDeadLetter{Event: ev(1, 600<<10), Reason: consumerkey.DeadLetterTerm})},
+				logentry.TablePut{Key: infKey, Value: consumerkey.EncodeConsumerInflight(consumerkey.ConsumerInflight{Event: ev(2, 600<<10), State: consumerkey.StateDelivering, DueAt: at, DeliveredAt: at, AckWaitMicros: 30_000_000, Token: 1, DeliverCount: 1})},
+			}, extraInit...)
+			settle := append([]logentry.Mutation{logentry.TableDelete{Key: infKey}, logentry.TableDelete{Key: dlqKey}}, extraSettle...)
 			vs, err := clockcheck.Check(clockcheck.Input{
-				CommitsByShard: map[ids.ShardID][]history.Commit{
-					shard0: {
-						{LSN: 1, Data: mustEncodeEntry(t, baseTime, baseTime, muts...)},
-						{LSN: 2, Data: mustEncodeEntry(t, baseTime.Add(48*time.Hour+advance), baseTime.Add(48*time.Hour+advance),
-							logentry.TableDelete{Key: compKey},
-						)},
-					},
-				},
+				CommitsByShard: map[ids.ShardID][]history.Commit{shard0: {
+					{LSN: 1, Data: mustEncodeEntry(t, baseTime, baseTime, initMuts...)},
+					{LSN: 2, Data: mustEncodeEntry(t, baseTime.Add(48*time.Hour), baseTime.Add(48*time.Hour), settle...)},
+				}},
 				Ops:       ops,
 				CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1}),
 				Lives:     lives,
@@ -1189,31 +1226,53 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 			}
 			return vs
 		}
-		cfComp := checkcore.NewFindings(nil, nil)
-		livesComp, opsComp := makeLives(0)
-		csComp := mustNewConsumer(streamID, consumerID)
-		csComp.CompletedMaxAge = opt.Some(ids.DurationMicros((2 * time.Hour).Microseconds()))
-		vsCompScene, err := clockcheck.Check(clockcheck.Input{
-			CommitsByShard: map[ids.ShardID][]history.Commit{
-				shard0: {
-					{LSN: 1, Data: mustEncodeEntry(t, baseTime, baseTime, mustDescPut(t, csComp), logentry.TablePut{Key: compKey, Value: compVal})},
-					{LSN: 2, Data: mustEncodeEntry(t, baseTime.Add(48*time.Hour), baseTime.Add(48*time.Hour), logentry.TableDelete{Key: compKey})},
-				},
+		// Plain ACK of 600 KiB + premature delete of 600 KiB dead letter with 1 MiB limit.
+		requireViolation(t, runAck(nil, nil), "EV-2", "consumer 16")
+		// An absent DLQ key deletion without a DLQDroppedCount increase is not a size eviction.
+		requireViolation(t, runAck(nil, []logentry.Mutation{logentry.TableDelete{Key: ackedDLQKey}}), "EV-2", "consumer 16")
+		requireViolation(t, runAck(nil, []logentry.Mutation{logentry.TableDelete{Key: ackedDLQKey}, metaPut(0)}), "EV-2", "consumer 16")
+		// A DLQ key covered by a range delete, or of another tenant, is not this event's size eviction.
+		requireViolation(t, runAck(nil, []logentry.Mutation{
+			logentry.TableDelete{Key: ackedDLQKey},
+			logentry.TableDeleteRange{Lower: ackedDLQKey, Upper: append(slices.Clone(ackedDLQKey), 0)},
+			metaPut(1),
+		}), "EV-2", "consumer 16")
+		requireViolation(t, runAck(nil, []logentry.Mutation{logentry.TableDelete{Key: otherTenantDLQKey}, metaPut(1)}), "EV-2", "consumer 16")
+		// Deleting a dead letter that already existed is not a same-commit dead-lettering.
+		requireViolation(t, runAck(
+			[]logentry.Mutation{
+				logentry.TablePut{Key: olderInfKey, Value: consumerkey.EncodeConsumerInflight(consumerkey.ConsumerInflight{Event: ev(4, 300<<10), State: consumerkey.StateDelivering, DueAt: at, DeliveredAt: at, AckWaitMicros: 30_000_000, Token: 3, DeliverCount: 1})},
+				logentry.TablePut{Key: olderDLQKey, Value: consumerkey.EncodeConsumerDeadLetter(consumerkey.ConsumerDeadLetter{Event: ev(4, 300<<10), Reason: consumerkey.DeadLetterTerm})},
 			},
-			Ops:       opsComp,
-			CommitOps: oneSend(map[checkcore.CommitRef]int{{Shard: shard0, LSN: 1}: 0, {Shard: shard0, LSN: 2}: 1}),
-			Lives:     livesComp,
-			Findings:  cfComp,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		requireViolation(t, vsCompScene, "EV-12", "object 14")
-		if cfComp.Scenes()[clockcheck.SceneCompletedAgeChecked] != 1 {
-			t.Fatalf("SceneCompletedAgeChecked = %d, want 1", cfComp.Scenes()[clockcheck.SceneCompletedAgeChecked])
-		}
-		requireNoViolations(t, run(opt.None[uint64](), 10*time.Minute))
-		requireNoViolations(t, run(opt.Some(uint64(1<<20)), 0))
+			[]logentry.Mutation{logentry.TableDelete{Key: olderInfKey}, logentry.TableDelete{Key: olderDLQKey}, metaPut(1)},
+		), "EV-2", "consumer 16")
+		// An event that this commit keeps in the DLQ was not evicted from it.
+		requireViolation(t, runAck(
+			[]logentry.Mutation{
+				logentry.TablePut{Key: olderInfKey, Value: consumerkey.EncodeConsumerInflight(consumerkey.ConsumerInflight{Event: ev(4, 300<<10), State: consumerkey.StateDelivering, DueAt: at, DeliveredAt: at, AckWaitMicros: 30_000_000, Token: 3, DeliverCount: 1})},
+			},
+			[]logentry.Mutation{
+				logentry.TableDelete{Key: olderInfKey},
+				logentry.TablePut{Key: olderDLQKey, Value: consumerkey.EncodeConsumerDeadLetter(consumerkey.ConsumerDeadLetter{Event: ev(4, 300<<10), Reason: consumerkey.DeadLetterTerm})},
+				logentry.TableDelete{Key: olderAbsentDLQKey},
+				metaPut(1),
+			},
+		), "EV-2", "consumer 16")
+		// ACK + DLQDroppedCount bump from an age eviction still cannot excuse deletion.
+		requireViolation(t, runAck(nil, []logentry.Mutation{
+			logentry.TablePut{Key: metaKey, Value: consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{DLQDroppedCount: 1})},
+		}), "EV-2", "consumer 16")
+		// ACK of 600 KiB alongside a same-commit 100 KiB DLQ eviction counts only 100 KiB (600+100 <= 1024).
+		requireViolation(t, runAck(
+			[]logentry.Mutation{
+				logentry.TablePut{Key: smallInfKey, Value: consumerkey.EncodeConsumerInflight(consumerkey.ConsumerInflight{Event: ev(3, 100<<10), State: consumerkey.StateDelivering, DueAt: at, DeliveredAt: at, AckWaitMicros: 30_000_000, Token: 2, DeliverCount: 1})},
+			},
+			[]logentry.Mutation{
+				logentry.TableDelete{Key: smallInfKey},
+				logentry.TableDelete{Key: smallDLQKey},
+				logentry.TablePut{Key: metaKey, Value: consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{DLQDroppedCount: 2})},
+			},
+		), "EV-2", "consumer 16")
 	})
 
 	t.Run("idempotency deletion, committing second run, non-committing second run, and purge", func(t *testing.T) {
@@ -2185,19 +2244,10 @@ func TestClockcheckMutantGuards(t *testing.T) {
 		dlqVal := consumerkey.EncodeConsumerDeadLetter(consumerkey.ConsumerDeadLetter{
 			Event: consumerkey.ConsumerEvent{StreamEventRef: streamkey.StreamEventRef{Pos: 1, Size: 64}, Seq: 1, Stamp: ids.StampOf(baseTime), EmittedAt: at, VisibleAt: at}, Reason: consumerkey.DeadLetterMaxDeliver,
 		})
-		compKey, err := consumerkey.CompletedRecordKey(consumerID, keyspace.NoTenant(), evID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		compVal, err := consumerkey.EncodeCompletedRecord(consumerkey.CompletedRecord{Seq: 1, CompletedAt: at, Outcome: consumerkey.CompletedOutcomeAck, DeliverCount: 1})
-		if err != nil {
-			t.Fatal(err)
-		}
 		st := catalog.NewStream(streamID)
 		st.MaxAge = opt.Some(ids.DurationMicros((2 * time.Hour).Microseconds()))
 		cs := mustNewConsumer(streamID, consumerID)
 		cs.DeadLetterMaxAge = opt.Some(ids.DurationMicros((2 * time.Hour).Microseconds()))
-		cs.CompletedMaxAge = opt.Some(ids.DurationMicros((2 * time.Hour).Microseconds()))
 		lives, ops := makeLives(0)
 		// Same-entry drop (droppedNow).
 		vsNow, err := clockcheck.Check(clockcheck.Input{
@@ -2208,12 +2258,10 @@ func TestClockcheckMutantGuards(t *testing.T) {
 						logentry.StreamAppend{Stream: streamID, Position: 1, Events: [][]byte{mustStreamEvent(t, evID, 1, at)}},
 						logentry.TablePut{Key: visKey, Value: visVal},
 						logentry.TablePut{Key: dlqKey, Value: dlqVal},
-						logentry.TablePut{Key: compKey, Value: compVal},
 					)},
 					{LSN: 2, Data: mustEncodeEntry(t, baseTime.Add(48*time.Hour), baseTime.Add(48*time.Hour),
 						logentry.TableDelete{Key: visKey},
 						logentry.TableDelete{Key: dlqKey},
-						logentry.TableDelete{Key: compKey},
 						logentry.TableDelete{Key: catalog.DescriptorKey(streamID)},
 						logentry.TableDelete{Key: catalog.DescriptorKey(consumerID)},
 					)},
@@ -2238,7 +2286,6 @@ func TestClockcheckMutantGuards(t *testing.T) {
 						logentry.StreamAppend{Stream: streamID, Position: 1, Events: [][]byte{mustStreamEvent(t, evID, 1, at)}},
 						logentry.TablePut{Key: visKey, Value: visVal},
 						logentry.TablePut{Key: dlqKey, Value: dlqVal},
-						logentry.TablePut{Key: compKey, Value: compVal},
 					)},
 					{LSN: 2, Data: mustEncodeEntry(t, baseTime.Add(48*time.Hour), baseTime.Add(48*time.Hour),
 						logentry.TableDelete{Key: catalog.DescriptorKey(streamID)},
@@ -2247,7 +2294,6 @@ func TestClockcheckMutantGuards(t *testing.T) {
 					{LSN: 3, Data: mustEncodeEntry(t, baseTime.Add(48*time.Hour+time.Microsecond), baseTime.Add(48*time.Hour),
 						logentry.TableDelete{Key: visKey},
 						logentry.TableDelete{Key: dlqKey},
-						logentry.TableDelete{Key: compKey},
 					)},
 				},
 			},

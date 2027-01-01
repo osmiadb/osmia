@@ -74,7 +74,7 @@ func m33DiscoverShardedTenants(t *testing.T, s *osmiaServer, cl *client, bearer 
 	return
 }
 
-func m33EmitAndAck(t *testing.T, cl *client, consumer, stream, tenant, kind string) string {
+func m33EmitAndTerm(t *testing.T, cl *client, consumer, stream, tenant, kind string) string {
 	t.Helper()
 	var tk *osmiav1.TenantKey
 	if tenant != "" {
@@ -116,9 +116,9 @@ func m33EmitAndAck(t *testing.T, cl *client, consumer, stream, tenant, kind stri
 	}
 	if _, err := cl.db.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{
 		Tenant: tk,
-		Steps:  []*osmiav1.SqlStep{sqlStep("ACK ON "+consumer+" $p1", stringValue(msg.GetReceipt()))},
+		Steps:  []*osmiav1.SqlStep{sqlStep("TERM ON "+consumer+" $p1 REASON 'm33-dlq'", stringValue(msg.GetReceipt()))},
 	}); err != nil {
-		t.Fatalf("ack %s on %s (tenant=%q): %v", evID, consumer, tenant, err)
+		t.Fatalf("term %s on %s (tenant=%q): %v", evID, consumer, tenant, err)
 	}
 	return evID
 }
@@ -216,15 +216,15 @@ func m33VerifyRetained(
 		t.Errorf("%s: system.tenant_stats missing expected rows (global=%t keepA=%t keepB=%t wantPeriod=%s)", label, hasGlobal, hasKeepA, hasKeepB, wantPeriodStart)
 	}
 
-	// 3. completed_events() (0x26) retains Global, keepA, keepB and omits purgeA.
+	// 3. dead_letters() retains Global, keepA, keepB and omits purgeA.
 	hasEvent := func(consumer, tenant, wantID string) bool {
-		req := &osmiav1.QueryRequest{Sql: "SELECT _event_id FROM completed_events(" + consumer + ")"}
+		req := &osmiav1.QueryRequest{Sql: "SELECT _event_id FROM dead_letters(" + consumer + ")"}
 		if tenant != "" {
 			req.Tenant = &osmiav1.TenantKey{Type: "public.m33_org", Id: tenant}
 		}
 		got, rows := cl.query(t, req)
 		if got.code != 0 {
-			t.Fatalf("%s: completed_events(%s) tenant=%q failed: %s", label, consumer, tenant, got)
+			t.Fatalf("%s: dead_letters(%s) tenant=%q failed: %s", label, consumer, tenant, got)
 		}
 		for _, r := range rows.GetRows() {
 			if r.GetValues()[0].GetUuidValue() == wantID {
@@ -234,16 +234,16 @@ func m33VerifyRetained(
 		return false
 	}
 	if !hasEvent("m33_gc", "", evGlobal) {
-		t.Errorf("%s: global completed_events(m33_gc) missing %s", label, evGlobal)
+		t.Errorf("%s: global dead_letters(m33_gc) missing %s", label, evGlobal)
 	}
 	if !hasEvent("m33_c", keepA, evKeepA) {
-		t.Errorf("%s: tenant %s completed_events(m33_c) missing %s", label, keepA, evKeepA)
+		t.Errorf("%s: tenant %s dead_letters(m33_c) missing %s", label, keepA, evKeepA)
 	}
 	if !hasEvent("m33_c", keepB, evKeepB) {
-		t.Errorf("%s: tenant %s completed_events(m33_c) missing %s", label, keepB, evKeepB)
+		t.Errorf("%s: tenant %s dead_letters(m33_c) missing %s", label, keepB, evKeepB)
 	}
 	if hasEvent("m33_c", purgeA, evPurgeA) {
-		t.Errorf("%s: purged tenant %s completed_events(m33_c) retained %s", label, purgeA, evPurgeA)
+		t.Errorf("%s: purged tenant %s dead_letters(m33_c) retained %s", label, purgeA, evPurgeA)
 	}
 
 	// 4. system.queries starts empty (only the self-tagged probe row may appear).
@@ -292,9 +292,9 @@ func TestM33BackupRestoreAndCloneRetention(t *testing.T) {
 			sqlStep("CREATE TABLE m33_items (g m33_org, id INT64, note STRING, PRIMARY KEY (id)) TENANT KEY (g)"),
 			sqlStep("CREATE TABLE m33_g_items (id INT64, note STRING, PRIMARY KEY (id))"),
 			sqlStep("CREATE STREAM m33_ev (g m33_org, kind STRING) TENANT KEY (g)"),
-			sqlStep("CREATE CONSUMER m33_c ON m33_ev SET completed_max_age = 1d, completed_max_bytes = 1MiB"),
+			sqlStep("CREATE CONSUMER m33_c ON m33_ev"),
 			sqlStep("CREATE STREAM m33_gev (kind STRING)"),
-			sqlStep("CREATE CONSUMER m33_gc ON m33_gev SET completed_max_age = 1d, completed_max_bytes = 1MiB"),
+			sqlStep("CREATE CONSUMER m33_gc ON m33_gev"),
 		},
 	}); err != nil {
 		t.Fatalf("source DDL: %v", err)
@@ -329,15 +329,15 @@ func TestM33BackupRestoreAndCloneRetention(t *testing.T) {
 		}
 	}
 
-	// Write 0x26 completed_event records on Global, keepA, keepB, and purgeA.
-	evGlobal := m33EmitAndAck(t, cl, "m33_gc", "m33_gev", "", "glob")
-	evKeepA := m33EmitAndAck(t, cl, "m33_c", "m33_ev", keepA, "keep-a")
-	evKeepB := m33EmitAndAck(t, cl, "m33_c", "m33_ev", keepB, "keep-b")
-	evPurgeA := m33EmitAndAck(t, cl, "m33_c", "m33_ev", purgeA, "purge-a")
+	// Record DLQ state on Global, keepA, keepB, and purgeA.
+	evGlobal := m33EmitAndTerm(t, cl, "m33_gc", "m33_gev", "", "glob")
+	evKeepA := m33EmitAndTerm(t, cl, "m33_c", "m33_ev", keepA, "keep-a")
+	evKeepB := m33EmitAndTerm(t, cl, "m33_c", "m33_ev", keepB, "keep-b")
+	evPurgeA := m33EmitAndTerm(t, cl, "m33_c", "m33_ev", purgeA, "purge-a")
 
 	// Flush 0x07 on Meta, Global, and every touched tenant shard, and 0x25 on
 	// Global and every touched tenant shard BEFORE purging purgeA so purgeA has
-	// persisted 0x25 and 0x26 state that PURGE TENANT FORCE must delete.
+	// persisted 0x25 and DLQ state that PURGE TENANT FORCE must delete.
 	touchedTenantShards := 0
 	for sid, count := range m33TenantStatsPeriodTenants(t, s, srcAdmin) {
 		if sid != "meta" && sid != "global" && count > 0 {
@@ -370,7 +370,7 @@ func TestM33BackupRestoreAndCloneRetention(t *testing.T) {
 	m33ShardGaugePositive(t, s, srcAdmin, "osmia_statement_stats_bytes", "meta", "global", shardA, shardB)
 	m33ShardGaugePositive(t, s, srcAdmin, "osmia_tenant_stats_bytes", "global", shardA, shardB)
 
-	// Positive pre-purge control: confirm purgeA's flushed 0x25 row and 0x26
+	// Positive pre-purge control: confirm purgeA's flushed 0x25 row and DLQ
 	// record are visible before PURGE TENANT FORCE removes them.
 	_, preTnRows := queryRowsMap(t, cl, "CROSS TENANT SELECT * FROM system.tenant_stats")
 	sawPrePurgeTn := false
@@ -385,10 +385,10 @@ func TestM33BackupRestoreAndCloneRetention(t *testing.T) {
 	}
 	preEvOut, preEvRows := cl.query(t, &osmiav1.QueryRequest{
 		Tenant: &osmiav1.TenantKey{Type: "public.m33_org", Id: purgeA},
-		Sql:    "SELECT _event_id FROM completed_events(m33_c)",
+		Sql:    "SELECT _event_id FROM dead_letters(m33_c)",
 	})
 	if preEvOut.code != 0 {
-		t.Fatalf("pre-purge control completed_events(m33_c) failed: %s", preEvOut)
+		t.Fatalf("pre-purge control dead_letters(m33_c) failed: %s", preEvOut)
 	}
 	sawPrePurgeEv := false
 	for _, r := range preEvRows.GetRows() {
@@ -398,10 +398,10 @@ func TestM33BackupRestoreAndCloneRetention(t *testing.T) {
 		}
 	}
 	if !sawPrePurgeEv {
-		t.Fatalf("pre-purge control: purgeA event %s missing from completed_events(m33_c)", evPurgeA)
+		t.Fatalf("pre-purge control: purgeA event %s missing from dead_letters(m33_c)", evPurgeA)
 	}
 
-	// Purge purgeA on the same shard as keepA after its 0x25/0x26 rows are persisted.
+	// Purge purgeA on the same shard as keepA after its 0x25 rows are persisted.
 	if _, err := cl.db.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{
 		Tenant: &osmiav1.TenantKey{Type: "public.m33_org", Id: purgeA},
 		Steps:  []*osmiav1.SqlStep{sqlStep("PURGE TENANT FORCE")},
@@ -421,7 +421,7 @@ func TestM33BackupRestoreAndCloneRetention(t *testing.T) {
 	wantTags := slices.Clone([]string{metaTag, globalTag, keepATag, keepBTag})
 	wantPeriodStart := t0.UTC().Truncate(10 * time.Minute)
 
-	// 1. PITR osmia restore from untouched bdir preserves flushed 0x07, 0x25, 0x26 and keeps purgeA absent.
+	// 1. PITR osmia restore from untouched bdir preserves flushed 0x07 and 0x25 and keeps purgeA absent.
 	t.Run("pitr_restore", func(t *testing.T) {
 		rdir := filepath.Join(t.TempDir(), "restored")
 		r := runCLI(t, []string{"restore", "--from", "file://" + bdir, "--data-dir", rdir}, nil, "")
@@ -437,7 +437,7 @@ func TestM33BackupRestoreAndCloneRetention(t *testing.T) {
 	})
 
 	// 2. Offline osmia clone from untouched srcDir clears source credentials,
-	//    pauses background work, preserves flushed 0x07, 0x25, 0x26, and keeps purgeA absent.
+	//    pauses background work, preserves flushed 0x07 and 0x25, and keeps purgeA absent.
 	t.Run("clone", func(t *testing.T) {
 		cloneDir := filepath.Join(t.TempDir(), "clone")
 		r := runCLI(t, []string{"clone", "--from", srcDir, "--data-dir", cloneDir}, nil, "")

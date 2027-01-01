@@ -183,7 +183,7 @@ func MergeShardLayers(byShard map[ids.ShardID]history.Model) (history.Model, []h
 		}
 		for _, k := range slices.Sorted(maps.Keys(m.Tables)) {
 			kb := []byte(k)
-			if IsCatalogKey(kb) || bytes.HasPrefix(kb, keys.ShardMap.Tag()) || isShardStreamKey(kb) || isShardLocalStatsOrCompletedKey(kb) || isShardLocalJobProgressKey(kb) {
+			if IsCatalogKey(kb) || bytes.HasPrefix(kb, keys.ShardMap.Tag()) || isShardStreamKey(kb) || isShardLocalStatsKey(kb) || isShardLocalJobProgressKey(kb) {
 				continue
 			}
 			if slices.ContainsFunc(pendingDropSpans, func(sp keyspace.Span) bool { return sp.Contains(kb) }) {
@@ -652,8 +652,8 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 			vs = append(vs, checkColumnarPlacement(sm, tables, shardID, key, where)...)
 		case outboxcheck.IsOutboxKey(key):
 			vs = append(vs, checkOutboxPlacement(sm, shardID, key, where)...)
-		case checkcore.IsStatsKey(key), checkcore.IsCompletedKey(key):
-			vs = append(vs, checkStatsOrCompletedPlacement(sm, shardID, key, value, where)...)
+		case checkcore.IsStatsKey(key):
+			vs = append(vs, checkStatsPlacement(sm, shardID, key, value, where)...)
 		case checkcore.IsJobProgressKey(key):
 			vs = append(vs, checkJobProgressPlacement(sm, shardID, key, value, where)...)
 		default:

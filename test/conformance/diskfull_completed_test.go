@@ -13,10 +13,9 @@ import (
 
 // TestDiskFullCompletedSettlementsCancelExtend verifies DISK_FULL admission
 // for standalone CANCEL (RECEIPT and NAMED on stream and queue), standalone
-// ACK/NAK/DEFER/TERM (recording completed_events() deterministically and
-// enforcing idempotency_ttl <= 1h), DatabaseService.Extend (delivery and
-// scheduled), and ack_wait expiration (MAX_DELIVER recording), while
-// space-growing writes and point DELETE fail with DISK_FULL.
+// ACK/NAK/DEFER/TERM (enforcing idempotency_ttl <= 1h), DatabaseService.Extend
+// (delivery and scheduled), and ack_wait expiration (MAX_DELIVER into the DLQ),
+// while space-growing writes and point DELETE fail with DISK_FULL.
 func TestDiskFullCompletedSettlementsCancelExtend(t *testing.T) {
 	parallel(t)
 	dir := t.TempDir()
@@ -178,7 +177,7 @@ func TestDiskFullCompletedSettlementsCancelExtend(t *testing.T) {
 	}
 
 	// Advance past ack_wait while still in DISK_FULL so 'expire' transitions to MAX_DELIVER
-	// and records completed_events(), while 'ext' (extended at t=0s and t=6s) stays inflight past t=12s.
+	// in dead_letters(c_exp), while 'ext' (extended at t=0s and t=6s) stays inflight past t=12s.
 	advanceClock(control, 6*time.Second)
 	if out := cl.extend(t, &osmiav1.ExtendRequest{
 		Target:  &osmiav1.ExtendRequest_Delivery{Delivery: "c"},
@@ -188,43 +187,50 @@ func TestDiskFullCompletedSettlementsCancelExtend(t *testing.T) {
 	}
 	advanceClock(control, 6*time.Second)
 
-	wantRows := []*osmiav1.Row{
-		values(uint64Value(1), stringValue("ACK"), uint64Value(1), uint64Value(0), uint64Value(0), nullValue()),
-		values(uint64Value(4), stringValue("TERM"), uint64Value(1), uint64Value(0), uint64Value(0), stringValue("term-err")),
-	}
-	wantExpRows := []*osmiav1.Row{
-		values(uint64Value(5), stringValue("MAX_DELIVER"), uint64Value(1), uint64Value(0), uint64Value(0), nullValue()),
-	}
-	wantCols := []*osmiav1.Column{
+	dlqCols := []*osmiav1.Column{
 		{Name: "_seq", Type: "UINT64"},
-		{Name: "_outcome", Type: "STRING"},
+		{Name: "_dead_letter_reason", Type: "STRING"},
 		{Name: "_deliver_count", Type: "UINT64"},
 		{Name: "_defer_count", Type: "UINT64"},
 		{Name: "_redrive_count", Type: "UINT64"},
 		{Name: "_last_error", Type: "Nullable(STRING)"},
 	}
-	const verifySQL = "SELECT _seq, _outcome, _deliver_count, _defer_count, _redrive_count, _last_error FROM completed_events(c) ORDER BY _seq"
-	const verifyExpSQL = "SELECT _seq, _outcome, _deliver_count, _defer_count, _redrive_count, _last_error FROM completed_events(c_exp) WHERE _seq = 5"
+	wantDLQRows := []*osmiav1.Row{
+		values(uint64Value(4), stringValue("TERM"), uint64Value(1), uint64Value(0), uint64Value(0), stringValue("term-err")),
+	}
+	wantExpDLQRows := []*osmiav1.Row{
+		values(uint64Value(5), stringValue("MAX_DELIVER"), uint64Value(1), uint64Value(0), uint64Value(0), nullValue()),
+	}
+	unsettledCols := []*osmiav1.Column{
+		{Name: "_seq", Type: "UINT64"},
+		{Name: "_state", Type: "STRING"},
+		{Name: "_deliver_count", Type: "UINT64"},
+		{Name: "_defer_count", Type: "UINT64"},
+		{Name: "_last_error", Type: "Nullable(STRING)"},
+	}
+	wantUnsettledRows := []*osmiav1.Row{
+		values(uint64Value(2), stringValue("RETRY_WAITING"), uint64Value(1), uint64Value(0), stringValue("nak-err")),
+		values(uint64Value(3), stringValue("DEFERRED"), uint64Value(1), uint64Value(1), stringValue("defer-err")),
+		values(uint64Value(5), stringValue("RETRY_WAITING"), uint64Value(1), uint64Value(0), nullValue()),
+		values(uint64Value(6), stringValue("INFLIGHT"), uint64Value(1), uint64Value(0), nullValue()),
+	}
+	const dlqSQL = "SELECT _seq, _dead_letter_reason, _deliver_count, _defer_count, _redrive_count, _last_error FROM dead_letters(c) ORDER BY _seq"
+	const dlqExpSQL = "SELECT _seq, _dead_letter_reason, _deliver_count, _defer_count, _redrive_count, _last_error FROM dead_letters(c_exp) WHERE _seq = 5"
+	const unsettledSQL = "SELECT _seq, _state, _deliver_count, _defer_count, _last_error FROM unsettled_events(c) ORDER BY _seq"
 	if !procrunner.Until(processLimit, func() bool {
-		rows := cl.queryNotRecorded(t, "", verifySQL)
-		expRows := cl.queryNotRecorded(t, "", verifyExpSQL)
-		if len(rows) == 2 && len(expRows) == 1 {
+		rows := cl.queryNotRecorded(t, "", dlqSQL)
+		expRows := cl.queryNotRecorded(t, "", dlqExpSQL)
+		if len(rows) == 1 && len(expRows) == 1 {
 			return true
 		}
 		procrunner.WaitWallClockAdvance(t, 50*time.Millisecond)
 		return false
 	}) {
-		t.Fatalf("completed_events during DISK_FULL: c=%v c_exp=%v", cl.queryNotRecorded(t, "", verifySQL), cl.queryNotRecorded(t, "", verifyExpSQL))
+		t.Fatalf("dead_letters during DISK_FULL: c=%v c_exp=%v", cl.queryNotRecorded(t, "", dlqSQL), cl.queryNotRecorded(t, "", dlqExpSQL))
 	}
-	cl.checkQueryIn(t, "", verifySQL, wantCols, wantRows, true)
-	cl.checkQueryIn(t, "", verifyExpSQL, wantCols, wantExpRows, true)
-	cl.checkQueryIn(t, "", "SELECT _seq, _state, _deliver_count FROM unsettled_events(c) WHERE _seq = 6", []*osmiav1.Column{
-		{Name: "_seq", Type: "UINT64"},
-		{Name: "_state", Type: "STRING"},
-		{Name: "_deliver_count", Type: "UINT64"},
-	}, []*osmiav1.Row{
-		values(uint64Value(6), stringValue("INFLIGHT"), uint64Value(1)),
-	}, true)
+	cl.checkQueryIn(t, "", dlqSQL, dlqCols, wantDLQRows, true)
+	cl.checkQueryIn(t, "", dlqExpSQL, dlqCols, wantExpDLQRows, true)
+	cl.checkQueryIn(t, "", unsettledSQL, unsettledCols, wantUnsettledRows, true)
 
 	// Re-check replay of the admitted idempotency_key <= 1h during DISK_FULL.
 	if out, res := cl.executeTxResponse(t, ackReq); out.code != 0 || !res.GetReplayed() {
@@ -246,14 +252,15 @@ func TestDiskFullCompletedSettlementsCancelExtend(t *testing.T) {
 		t.Fatalf("server exited with %d, want 0", code)
 	}
 
-	// Restart from disk and verify completed_events(c) and completed_events(c_exp) survived deterministically.
+	// Restart from disk and verify dead_letters and unsettled_events survived deterministically.
 	p2, control2 := startControlled(t, []string{"--listen", listenAnyPort, "--data-dir", dir})
 	control2(`{"op":"clock","name":"` + faultOSClock + `","set":"` + clockStart + `"}`)
 	control2(`{"op":"resume"}`)
 	s2 := awaitServer(t, p2)
 	cl2 := newClient(t, s2, entryGRPC)
-	cl2.checkQueryIn(t, "", verifySQL, wantCols, wantRows, true)
-	cl2.checkQueryIn(t, "", verifyExpSQL, wantCols, wantExpRows, true)
+	cl2.checkQueryIn(t, "", dlqSQL, dlqCols, wantDLQRows, true)
+	cl2.checkQueryIn(t, "", dlqExpSQL, dlqCols, wantExpDLQRows, true)
+	cl2.checkQueryIn(t, "", unsettledSQL, unsettledCols, wantUnsettledRows, true)
 	if code := s2.stop(t); code != 0 {
 		t.Fatalf("restarted server exited with %d, want 0", code)
 	}

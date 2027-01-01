@@ -279,7 +279,6 @@ func TestNoteExplicitAutoRaisesChecksCounterWrites(t *testing.T) {
 				SchedState:     nil,
 				Outbox:         nil,
 				Stats:          nil,
-				Completed:      nil,
 				JobProgress:    nil,
 				Jobs:           nil,
 				TenantJobs:     nil,

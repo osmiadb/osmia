@@ -49,12 +49,6 @@ type dlqEntry struct {
 	size     uint64
 }
 
-type completedEntry struct {
-	objID       ids.ObjectID
-	completedAt ids.EpochMicros
-	size        uint64
-}
-
 type idemActive struct {
 	epochIdx int
 	lsn      logentry.LSN
@@ -72,6 +66,7 @@ type idemEpoch struct {
 
 type consumerEventKey struct {
 	consumer ids.ObjectID
+	tenant   keyspace.Tenant
 	eventID  [16]byte
 }
 
@@ -101,8 +96,6 @@ type shardDeletionState struct {
 	dlqTenantStats  map[consumerTenantKey]consumerkey.ConsumerTenantStats
 	dlqConvergedTen map[ids.ObjectID]uint64
 	inflight        map[string]uint64
-	completed       map[string]completedEntry
-	completedBytes  map[ids.ObjectID]uint64
 	activeIdem      map[string]idemActive
 	dropped         map[ids.ObjectID]bool
 }
@@ -122,8 +115,6 @@ type consumerConfig struct {
 	deadLetterMaxAge           opt.Val[ids.DurationMicros]
 	deadLetterMaxSize          opt.Val[uint64]
 	deadLetterMaxSizePerTenant opt.Val[uint64]
-	completedMaxAge            opt.Val[ids.DurationMicros]
-	completedMaxSize           opt.Val[uint64]
 }
 
 type deletionChecker struct {
@@ -179,8 +170,6 @@ func (d *deletionChecker) shardState(sid ids.ShardID) *shardDeletionState {
 			dlqTenantStats:  map[consumerTenantKey]consumerkey.ConsumerTenantStats{},
 			dlqConvergedTen: map[ids.ObjectID]uint64{},
 			inflight:        map[string]uint64{},
-			completed:       map[string]completedEntry{},
-			completedBytes:  map[ids.ObjectID]uint64{},
 			activeIdem:      map[string]idemActive{},
 			dropped:         map[ids.ObjectID]bool{},
 		}
@@ -201,8 +190,9 @@ func (d *deletionChecker) observe(de decodedShardEntry) {
 	appendedStreamTenBytes := map[streamTenantKey]uint64{}
 	newDLQPutBytes := map[ids.ObjectID]uint64{}
 	newDLQPutTenBytes := map[consumerTenantKey]uint64{}
-	newCompletedBytes := map[ids.ObjectID]uint64{}
-	putInDLQOrCompleted := map[consumerEventKey]bool{}
+	putInDLQ := map[consumerEventKey]bool{}
+	evictedNewDLQ := map[consumerEventKey]bool{}
+	dlqDroppedIncreased := map[ids.ObjectID]bool{}
 	replacedKeys := map[string]bool{}
 	droppedNow := map[ids.ObjectID]bool{}
 	inflightOmittedBytes := map[ids.ObjectID]uint64{}
@@ -231,7 +221,7 @@ func (d *deletionChecker) observe(de decodedShardEntry) {
 			ranges = append(ranges, mut)
 		case logentry.TablePut:
 			replacedKeys[string(mut.Key)] = true
-			d.applyPutPreScan(st, mut.Key, mut.Value, newDLQPutBytes, newDLQPutTenBytes, newCompletedBytes, putInDLQOrCompleted)
+			d.applyPutPreScan(st, mut.Key, mut.Value, newDLQPutBytes, newDLQPutTenBytes, putInDLQ, dlqDroppedIncreased)
 		case logentry.TableDelete:
 			if oid, ok := checkcore.DroppedObject(mut.Key); ok {
 				droppedNow[oid] = true
@@ -241,15 +231,32 @@ func (d *deletionChecker) observe(de decodedShardEntry) {
 	}
 	for _, mut := range e.Mutations {
 		del, ok := mut.(logentry.TableDelete)
-		if !ok {
+		if !ok || replacedKeys[string(del.Key)] || coveredByAny(ranges, del.Key) {
 			continue
 		}
-		sz, ok := st.inflight[string(del.Key)]
+		if _, existed := st.dlq[string(del.Key)]; existed {
+			continue
+		}
+		if cid, tn, _, evID, err := consumerkey.DecodeConsumerDLQKey(del.Key); err == nil {
+			evictedNewDLQ[consumerEventKey{consumer: cid, tenant: tn, eventID: evID}] = true
+		}
+	}
+	for _, mut := range e.Mutations {
+		del, ok := mut.(logentry.TableDelete)
 		if !ok || replacedKeys[string(del.Key)] {
 			continue
 		}
+		sz, ok := st.inflight[string(del.Key)]
+		if !ok {
+			continue
+		}
 		cid, tn, _, evID, err := consumerkey.DecodeConsumerInflightKey(del.Key)
-		if err != nil || putInDLQOrCompleted[consumerEventKey{consumer: cid, eventID: evID}] {
+		// Count an omitted in-flight event only when this entry both deleted a
+		// previously absent DLQ key for the same event and incremented
+		// DLQDroppedCount, matching a same-commit toDLQ + size eviction. ACKs
+		// never write or delete a DLQ key.
+		evKey := consumerEventKey{consumer: cid, tenant: tn, eventID: evID}
+		if err != nil || putInDLQ[evKey] || !evictedNewDLQ[evKey] || !dlqDroppedIncreased[cid] {
 			continue
 		}
 		inflightOmittedBytes[cid] += sz
@@ -290,11 +297,6 @@ func (d *deletionChecker) observe(de decodedShardEntry) {
 	}
 	dlqConvergedTen := maps.Clone(st.dlqConvergedTen)
 
-	compPreBytes := maps.Clone(st.completedBytes)
-	for oid, add := range newCompletedBytes {
-		compPreBytes[oid] += add
-	}
-
 	// Track mutations in order so intra-entry range deletes followed by puts
 	// behave accurately (e.g., PURGE TENANT followed by fresh insert).
 	var seenRanges []logentry.TableDeleteRange
@@ -316,7 +318,7 @@ func (d *deletionChecker) observe(de decodedShardEntry) {
 				st.dropped[oid] = true
 				continue
 			}
-			d.checkPointDelete(sid, lsn, st, mut.Key, hasDL, dlMax, droppedNow, batchDeletesDLQ, inflightOmittedBytes, inflightOmittedTenBytes, streamPreBytes, streamPreTenBytes, dlqPreBytes, dlqPreTenBytes, dlqConvergedTen, compPreBytes)
+			d.checkPointDelete(sid, lsn, st, mut.Key, hasDL, dlMax, droppedNow, batchDeletesDLQ, inflightOmittedBytes, inflightOmittedTenBytes, streamPreBytes, streamPreTenBytes, dlqPreBytes, dlqPreTenBytes, dlqConvergedTen)
 			d.removeDeletedState(sid, lsn, de.opCands, de.win, st, ks)
 		case logentry.TablePut:
 			d.applyPut(sid, lsn, de.opCands, de.win, st, mut.Key, mut.Value, hasDL, dlMax, seenRanges)
@@ -330,28 +332,24 @@ func (d *deletionChecker) applyPutPreScan(
 	key, val []byte,
 	newDLQPutBytes map[ids.ObjectID]uint64,
 	newDLQPutTenBytes map[consumerTenantKey]uint64,
-	newCompletedBytes map[ids.ObjectID]uint64,
-	putInDLQOrCompleted map[consumerEventKey]bool,
+	putInDLQ map[consumerEventKey]bool,
+	dlqDroppedIncreased map[ids.ObjectID]bool,
 ) {
-	switch {
-	case bytes.HasPrefix(key, keys.ConsumerState.Tag()):
-		if cid, tn, _, evID, err := consumerkey.DecodeConsumerDLQKey(key); err == nil {
-			putInDLQOrCompleted[consumerEventKey{consumer: cid, eventID: evID}] = true
-			if _, existed := st.dlq[string(key)]; !existed {
-				sz := st.eventSizeByID[evID]
-				newDLQPutBytes[cid] += sz
-				newDLQPutTenBytes[consumerTenantKey{consumer: cid, tenant: tn}] += sz
-			}
+	if !bytes.HasPrefix(key, keys.ConsumerState.Tag()) {
+		return
+	}
+	if cid, tn, _, evID, err := consumerkey.DecodeConsumerDLQKey(key); err == nil {
+		putInDLQ[consumerEventKey{consumer: cid, tenant: tn, eventID: evID}] = true
+		if _, existed := st.dlq[string(key)]; !existed {
+			sz := st.eventSizeByID[evID]
+			newDLQPutBytes[cid] += sz
+			newDLQPutTenBytes[consumerTenantKey{consumer: cid, tenant: tn}] += sz
 		}
-	case bytes.HasPrefix(key, keys.CompletedEvent.Tag()):
-		if oid, _, evID, err := consumerkey.DecodeCompletedRecordKey(key); err == nil {
-			putInDLQOrCompleted[consumerEventKey{consumer: oid, eventID: evID}] = true
-			if sz, err := consumerkey.CompletedRecordBytes(key, val); err == nil {
-				oldSz := st.completed[string(key)].size
-				if sz > oldSz {
-					newCompletedBytes[oid] += sz - oldSz
-				}
-			}
+		return
+	}
+	if cid, err := consumerkey.DecodeConsumerShardMetaKey(key); err == nil {
+		if meta, merr := consumerkey.DecodeConsumerShardMeta(val); merr == nil && meta.DLQDroppedCount > st.dlqShardMeta[cid].DLQDroppedCount {
+			dlqDroppedIncreased[cid] = true
 		}
 	}
 }
@@ -382,7 +380,6 @@ func (d *deletionChecker) checkPointDelete(
 	dlqPreBytes map[ids.ObjectID]uint64,
 	dlqPreTenBytes map[consumerTenantKey]uint64,
 	dlqConvergedTen map[ids.ObjectID]uint64,
-	compPreBytes map[ids.ObjectID]uint64,
 ) {
 	switch {
 	case bytes.HasPrefix(key, keys.StreamEvent.Tag()):
@@ -464,31 +461,6 @@ func (d *deletionChecker) checkPointDelete(
 		d.findings.RecordScene(SceneDLQAgeChecked, 1)
 		if !deadlineReached(dlMax, ev.deadAt, maxAge) {
 			d.findings.AddViolation("EV-2", "shard %q entry at LSN %d deletes DLQ event of consumer %d (dead_lettered_at %d, dead_letter_max_age %d) before bounded deletion clock %d", sid, lsn, ev.consumer, ev.deadAt, maxAge, dlMax)
-		}
-
-	case bytes.HasPrefix(key, keys.CompletedEvent.Tag()):
-		rec, ok := st.completed[string(key)]
-		if !ok || !hasDL || st.dropped[rec.objID] || droppedNow[rec.objID] {
-			return
-		}
-		cfg, hasCfg := st.consumers[rec.objID]
-		if !hasCfg {
-			cfg, hasCfg = d.consumers[rec.objID]
-		}
-		if !hasCfg {
-			return
-		}
-		maxAge, hasAge := cfg.completedMaxAge.Get()
-		if !hasAge || maxAge <= 0 {
-			return
-		}
-		if ms, ok := cfg.completedMaxSize.Get(); ok && ms > 0 && compPreBytes[rec.objID] > ms {
-			compPreBytes[rec.objID] -= rec.size
-			return
-		}
-		d.findings.RecordScene(SceneCompletedAgeChecked, 1)
-		if !deadlineReached(dlMax, rec.completedAt, maxAge) {
-			d.findings.AddViolation("EV-12", "shard %q entry at LSN %d evicts completed event of object %d (completed_at %d, completed_max_age %d) before bounded deletion clock %d", sid, lsn, rec.objID, rec.completedAt, maxAge, dlMax)
 		}
 
 	case bytes.HasPrefix(key, keys.IdempotencyKey.Tag()):
@@ -593,18 +565,6 @@ func (d *deletionChecker) applyPut(
 			}
 			st.inflight[ks] = sz
 		}
-	case bytes.HasPrefix(key, keys.CompletedEvent.Tag()):
-		if oid, _, _, err := consumerkey.DecodeCompletedRecordKey(key); err == nil {
-			rec, rerr := consumerkey.DecodeCompletedRecord(val)
-			sz, serr := consumerkey.CompletedRecordBytes(key, val)
-			if rerr == nil && serr == nil {
-				if old, existed := st.completed[ks]; existed {
-					st.completedBytes[old.objID] -= old.size
-				}
-				st.completed[ks] = completedEntry{objID: oid, completedAt: rec.CompletedAt, size: sz}
-				st.completedBytes[oid] += sz
-			}
-		}
 	case bytes.HasPrefix(key, keys.IdempotencyKey.Tag()):
 		expires, ok := decodeIdempotencyExpiry(val)
 		if !ok {
@@ -652,8 +612,6 @@ func (d *deletionChecker) recordDescriptor(sid ids.ShardID, st *shardDeletionSta
 			deadLetterMaxAge:           x.DeadLetterMaxAge,
 			deadLetterMaxSize:          x.DeadLetterMaxSize,
 			deadLetterMaxSizePerTenant: x.DeadLetterMaxSizePerTenant,
-			completedMaxAge:            opt.Some(x.EffectiveCompletedMaxAge()),
-			completedMaxSize:           opt.Some(x.EffectiveCompletedMaxSize()),
 		}
 		st.consumers[oid] = cfg
 		if sid == shardmap.MetaID {
@@ -664,8 +622,6 @@ func (d *deletionChecker) recordDescriptor(sid ids.ShardID, st *shardDeletionSta
 			deadLetterMaxAge:           x.DeadLetterMaxAge,
 			deadLetterMaxSize:          x.DeadLetterMaxSize,
 			deadLetterMaxSizePerTenant: x.DeadLetterMaxSizePerTenant,
-			completedMaxAge:            opt.Some(x.EffectiveCompletedMaxAge()),
-			completedMaxSize:           opt.Some(x.EffectiveCompletedMaxSize()),
 		}
 		st.consumers[oid] = cfg
 		if sid == shardmap.MetaID {
@@ -675,8 +631,6 @@ func (d *deletionChecker) recordDescriptor(sid ids.ShardID, st *shardDeletionSta
 		cfg := consumerConfig{
 			deadLetterMaxAge:  x.DeadLetterMaxAge,
 			deadLetterMaxSize: x.DeadLetterMaxSize,
-			completedMaxAge:   opt.Some(x.EffectiveCompletedMaxAge()),
-			completedMaxSize:  opt.Some(x.EffectiveCompletedMaxSize()),
 		}
 		st.consumers[oid] = cfg
 		if sid == shardmap.MetaID {
@@ -706,12 +660,6 @@ func (d *deletionChecker) applyRangeDelete(sid ids.ShardID, lsn logentry.LSN, op
 			st.dlqBytes[ev.consumer] -= ev.size
 			st.dlqTenBytes[consumerTenantKey{consumer: ev.consumer, tenant: ev.tenant}] -= ev.size
 			delete(st.dlq, ks)
-		}
-	}
-	for ks, rec := range st.completed {
-		if inRange(r, []byte(ks)) {
-			st.completedBytes[rec.objID] -= rec.size
-			delete(st.completed, ks)
 		}
 	}
 	for cid := range st.dlqShardMeta {
@@ -748,10 +696,6 @@ func (d *deletionChecker) removeDeletedState(sid ids.ShardID, lsn logentry.LSN, 
 		st.dlqBytes[ev.consumer] -= ev.size
 		st.dlqTenBytes[consumerTenantKey{consumer: ev.consumer, tenant: ev.tenant}] -= ev.size
 		delete(st.dlq, ks)
-	}
-	if rec, ok := st.completed[ks]; ok {
-		st.completedBytes[rec.objID] -= rec.size
-		delete(st.completed, ks)
 	}
 	delete(st.inflight, ks)
 	if cid, err := consumerkey.DecodeConsumerShardMetaKey([]byte(ks)); err == nil {

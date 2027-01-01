@@ -537,15 +537,8 @@ message QueueDescriptor {
   bool has_dead_letter_max_size_per_tenant = 19;
   // Skip: as paused.
   uint64 dead_letter_max_size_per_tenant_bytes = 20;
-  // How long completed_events() keeps a terminal record, in microseconds.
-  //
-  // Skip: as paused.
-  optional int64 completed_max_age_micros = 21;
-  // The most bytes of terminal records that completed_events() keeps on one
-  // shard.
-  //
-  // Skip: as paused.
-  optional uint64 completed_max_size_bytes = 22;
+  reserved 21, 22;
+  reserved "completed_max_age_micros", "completed_max_size_bytes";
   // ID-only ON DELETE EMIT INTO hooks targeting this Queue.
   //
   // Skip: as paused.
@@ -575,8 +568,8 @@ message ConsumerDescriptor {
   uint64 stream_id = 1;
   string stream_schema = 2;
   string stream_name = 3;
-  reserved 4;
-  reserved "filter";
+  reserved 4, 22, 23;
+  reserved "filter", "completed_max_age_micros", "completed_max_size_bytes";
   // Where the Consumer starts to receive the events. start_at_micros is the
   // time of CONSUMER_START_AT_TIME, in microseconds since the Unix epoch,
   // and 0 for another kind.
@@ -619,15 +612,6 @@ message ConsumerDescriptor {
   bool has_dead_letter_max_size_per_tenant = 20;
   // Skip: as max_inflight.
   uint64 dead_letter_max_size_per_tenant_bytes = 21;
-  // How long completed_events() keeps a terminal record, in microseconds.
-  //
-  // Skip: as max_inflight.
-  optional int64 completed_max_age_micros = 22;
-  // The most bytes of terminal records that completed_events() keeps on one
-  // shard.
-  //
-  // Skip: as max_inflight.
-  optional uint64 completed_max_size_bytes = 23;
   // For CONSUMER_START_AT_TIME, records whether start_at_micros was at or
   // before the commit time of CREATE CONSUMER (TAKES_LATER), after it
   // (COMPARES), or pending commit (PENDING inside an uncommitted transaction
@@ -678,15 +662,8 @@ message ScheduleDescriptor {
   // changed cron or time_zone, or of the last RESUME SCHEDULE, since the
   // Unix epoch. The automatic firing counts the scheduled times after it.
   sfixed64 anchor_micros = 16;
-  // How long completed_events() keeps a terminal record, in microseconds.
-  //
-  // Skip: an old binary that skips this field applies each entry as a new
-  // binary does, because the State Machine never reads a descriptor.
-  optional int64 completed_max_age_micros = 17;
-  // The most bytes of terminal records that completed_events() keeps.
-  //
-  // Skip: as completed_max_age_micros.
-  optional uint64 completed_max_size_bytes = 18;
+  reserved 17, 18;
+  reserved "completed_max_age_micros", "completed_max_size_bytes";
 }
 
 // ConsumerStartAt is where a Consumer starts to receive the events. A build

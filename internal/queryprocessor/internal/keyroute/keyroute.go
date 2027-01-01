@@ -139,7 +139,6 @@ var routes = keys.NewTable(keys.Cases[Route]{
 	ControlState:      meta,
 	DatabaseId:        meta,
 	TenantStats:       stream,
-	CompletedEvent:    stream,
 	JobProgress:       shardOwned,
 	TenantJob:         tenantOnly,
 	TableJobLease:     meta,

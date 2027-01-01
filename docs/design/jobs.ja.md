@@ -146,7 +146,7 @@ FROM customers;
 
 ### 文の形
 
-* `FROM` の最初の要素は、テーブルとする。単独の `unnest`、Stream、Queue、Consumer、`unsettled_events()`、`scheduled_events()`、`dead_letters()`、`completed_events()`、システムビューは、書けない。
+* `FROM` の最初の要素は、テーブルとする。単独の `unnest`、Stream、Queue、Consumer、`unsettled_events()`、`scheduled_events()`、`dead_letters()`、システムビューは、書けない。
 * 他のテーブルを読むサブクエリと `WITH`、パラメータ、`ON CONFLICT` を書ける。`WHERE` は省略できる。
 * 次のものは、書けない。
   * 入れる先のテーブルを読むこと。読む元と入れる先が同じオブジェクトである文を含む。入れた行を、後の塊が読むためである。

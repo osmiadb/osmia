@@ -25,7 +25,6 @@ func TestApplyEventSettings(t *testing.T) {
 	const (
 		sec  = ids.DurationMicros(time.Second / time.Microsecond)
 		mins = ids.DurationMicros(time.Minute / time.Microsecond)
-		hour = ids.DurationMicros(time.Hour / time.Microsecond)
 		ms   = ids.DurationMicros(time.Millisecond / time.Microsecond)
 	)
 
@@ -43,8 +42,6 @@ func TestApplyEventSettings(t *testing.T) {
 			MaxSizePerTenant: opt.Some[uint64](1 << 20),
 			DeliveryPolicy: catalog.DeliveryPolicy{
 				DeadLetterMaxSize: opt.Some[uint64](1 << 20),
-				CompletedMaxSize:  opt.Some[uint64](1 << 20),
-				CompletedMaxAge:   opt.Some(5 * sec),
 			},
 		}}
 	}
@@ -157,16 +154,6 @@ func TestApplyEventSettings(t *testing.T) {
 			},
 		},
 		{
-			name:    "queue completed_max_bytes size literal",
-			base:    newSeededQueue,
-			setting: eventSetting("completed_max_bytes", syntax.LiteralSize, "2MiB"),
-			check: func(t *testing.T, d sqlmodel.EventDef) {
-				if got, want := d.Queue.CompletedMaxSize, opt.Some[uint64](2<<20); got != want {
-					t.Errorf("CompletedMaxSize = %v, want %v", got, want)
-				}
-			},
-		},
-		{
 			name:    "queue max_delivering integer literal",
 			base:    newSeededQueue,
 			setting: eventSetting("max_delivering", syntax.LiteralInt, "8"),
@@ -227,42 +214,12 @@ func TestApplyEventSettings(t *testing.T) {
 			},
 		},
 		{
-			name:    "queue completed_max_age interval literal",
-			base:    newSeededQueue,
-			setting: eventSetting("completed_max_age", syntax.LiteralInterval, "2h"),
-			check: func(t *testing.T, d sqlmodel.EventDef) {
-				if got, want := d.Queue.CompletedMaxAge, opt.Some(2*hour); got != want {
-					t.Errorf("CompletedMaxAge = %v, want %v", got, want)
-				}
-			},
-		},
-		{
-			name:    "queue completed_max_age NULL clears",
-			base:    newSeededQueue,
-			setting: eventSetting("completed_max_age", syntax.LiteralNull, ""),
-			check: func(t *testing.T, d sqlmodel.EventDef) {
-				if d.Queue.CompletedMaxAge.IsSome() {
-					t.Errorf("CompletedMaxAge = %v, want none", d.Queue.CompletedMaxAge)
-				}
-			},
-		},
-		{
 			name:    "queue dead_letter_max_bytes NULL clears",
 			base:    newSeededQueue,
 			setting: eventSetting("dead_letter_max_bytes", syntax.LiteralNull, ""),
 			check: func(t *testing.T, d sqlmodel.EventDef) {
 				if d.Queue.DeadLetterMaxSize.IsSome() {
 					t.Errorf("DeadLetterMaxSize = %v, want none", d.Queue.DeadLetterMaxSize)
-				}
-			},
-		},
-		{
-			name:    "queue completed_max_bytes NULL clears",
-			base:    newSeededQueue,
-			setting: eventSetting("completed_max_bytes", syntax.LiteralNull, ""),
-			check: func(t *testing.T, d sqlmodel.EventDef) {
-				if d.Queue.CompletedMaxSize.IsSome() {
-					t.Errorf("CompletedMaxSize = %v, want none", d.Queue.CompletedMaxSize)
 				}
 			},
 		},
@@ -282,12 +239,6 @@ func TestApplyEventSettings(t *testing.T) {
 			name:      "queue dead_letter_max_bytes rejects quoted string",
 			base:      newSeededQueue,
 			setting:   eventSetting("dead_letter_max_bytes", syntax.LiteralString, "4 MiB"),
-			errSubstr: "not a size literal",
-		},
-		{
-			name:      "queue completed_max_bytes rejects quoted string",
-			base:      newSeededQueue,
-			setting:   eventSetting("completed_max_bytes", syntax.LiteralString, "2 MiB"),
 			errSubstr: "not a size literal",
 		},
 		{

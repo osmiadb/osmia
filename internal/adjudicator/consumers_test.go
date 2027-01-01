@@ -215,7 +215,6 @@ func testConsumer(id uint64, stream logentry.StreamID) Consumer {
 	return Consumer{
 		ID: ids.ObjectID(id), Stream: stream, TenantType: testTenantType, Start: ConsumerStartLatest, MaxInflightPerTenant: 16, MaxInflight: 16, MaxDefer: 3, AckWaitMicros: 10_000_000, MaxDeliver: 5,
 		RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 8_000_000,
-		CompletedMaxAgeMicros: 24 * 3600 * 1_000_000, CompletedMaxSizeBytes: 64 << 20,
 	}
 }
 

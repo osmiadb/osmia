@@ -43,14 +43,6 @@ func TestConsumerUpkeepAgeUsesDeletableWhileSizeEvictsImmediately(t *testing.T) 
 		if err != nil {
 			t.Fatal(err)
 		}
-		compRaw, err := consumerkey.EncodeCompletedCounts(consumerkey.CompletedCounts{
-			Count:             1,
-			SizeBytes:         200,
-			OldestCompletedAt: opt.Some(base),
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
 		streamDef := catalog.NewStream(streamID)
 		streamDef.Consumers = []catalog.AttachedConsumer{{ID: consumerID, Namespace: catalog.PublicID, Schema: catalog.PublicName, Name: "c"}}
 		streamRaw, err := catalog.EncodeDescriptor(streamDef)
@@ -63,7 +55,7 @@ func TestConsumerUpkeepAgeUsesDeletableWhileSizeEvictsImmediately(t *testing.T) 
 			StreamSchema:         catalog.PublicName,
 			StreamName:           "s",
 			Start:                catalog.StartEarliest{},
-			DeliveryPolicy:       catalog.DeliveryPolicy{AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000, DeadLetterMaxAge: opt.Some(ids.DurationMicrosOf(time.Hour)), CompletedMaxAge: opt.Some(ids.DurationMicrosOf(time.Hour)), CompletedMaxSize: opt.Some[uint64](2 << 20)},
+			DeliveryPolicy:       catalog.DeliveryPolicy{AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000, DeadLetterMaxAge: opt.Some(ids.DurationMicrosOf(time.Hour))},
 			TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](16)},
 		}
 		consRaw, err := catalog.EncodeDescriptor(consDef)
@@ -78,7 +70,6 @@ func TestConsumerUpkeepAgeUsesDeletableWhileSizeEvictsImmediately(t *testing.T) 
 				logentry.TablePut{Key: catalog.DescriptorKey(consumerID), Value: consRaw},
 				logentry.TablePut{Key: consumerkey.ConsumerShardMetaKey(consumerID), Value: metaRaw},
 				logentry.TablePut{Key: dlqAgeKey, Value: nil},
-				logentry.TablePut{Key: consumerkey.CompletedShardCountsKey(consumerID), Value: compRaw},
 			},
 		})
 		if err != nil {
@@ -117,23 +108,6 @@ func TestConsumerUpkeepAgeUsesDeletableWhileSizeEvictsImmediately(t *testing.T) 
 		dlqC.DeadLetterMaxSize = opt.Some[uint64](50)
 		if _, sizeDue, err := dlqDue(v, dlqC, dlqMeta, deletable); err != nil || !sizeDue {
 			t.Fatalf("dlqDue size = (%v, %v), want (true, nil)", sizeDue, err)
-		}
-
-		compC := adjudicator.Consumer{ID: consumerID, CompletedMaxAgeMicros: ids.DurationMicrosOf(time.Hour), CompletedMaxSizeBytes: 500}
-		compAt, compDue, err := completedDue(v, compC, deletable)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if compDue {
-			t.Fatalf("completedDue age fired while D behind W: at=%v", compAt)
-		}
-		if got, ok := compAt.Get(); !ok || got != base.Add(ids.DurationMicrosOf(time.Hour)) {
-			t.Fatalf("completedDue at = (%v, %v), want %v", got, ok, base.Add(ids.DurationMicrosOf(time.Hour)))
-		}
-		// Size limit fires immediately even while D is behind.
-		compC.CompletedMaxSizeBytes = 100
-		if _, sizeDue, err := completedDue(v, compC, deletable); err != nil || !sizeDue {
-			t.Fatalf("completedDue size = (%v, %v), want (true, nil)", sizeDue, err)
 		}
 
 		// RunConsumers with W=+24h and D=base must NOT commit ConsumerExpire.

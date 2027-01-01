@@ -662,12 +662,12 @@ func watchDisconnectFaultRun(ctx context.Context, root string, s Seed, defects [
 			return nil, err
 		}
 
-		// 4. Refused Watch on unwatchable completed_events must fail cleanly.
+		// 4. Refused Watch on unwatchable unsettled_events must fail cleanly.
 		wsBad, err := e.openWatchStream(ctx, watchOpenReq{
 			Client: cl,
 			Proto:  proto,
 			Tenant: tn,
-			SQL:    "SELECT _event_id FROM completed_events(" + watchConsumerName + ")",
+			SQL:    "SELECT _event_id FROM unsettled_events(" + watchConsumerName + ")",
 			Tag:    "m34.disc.refused",
 		})
 		if err != nil {
@@ -676,10 +676,10 @@ func watchDisconnectFaultRun(ctx context.Context, root string, s Seed, defects [
 		badRes, ok := waitWatchResult(wsBad, watchWaitLimit)
 		if !ok {
 			wsBad.close()
-			return nil, errors.New("refused completed_events Watch did not terminate")
+			return nil, errors.New("refused unsettled_events Watch did not terminate")
 		}
 		if r, has := badRes.end.Reason.Get(); !has || r != reasons.InvalidRequest.Reason() {
-			return nil, fmt.Errorf("refused completed_events Watch ended with reason=(%q, %t) err=%w, want %s", r, has, badRes.err, reasons.InvalidRequest.Reason())
+			return nil, fmt.Errorf("refused unsettled_events Watch ended with reason=(%q, %t) err=%w, want %s", r, has, badRes.err, reasons.InvalidRequest.Reason())
 		}
 
 		return func(rawFrames []commitlog.FrameEntry, recs []history.WatchRecord, f *checkcore.Findings) error {

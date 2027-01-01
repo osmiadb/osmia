@@ -74,7 +74,6 @@ var droppedKindOf = keys.NewTable(keys.Cases[droppedKind]{
 	ControlState:      droppedNone,
 	DatabaseId:        droppedNone,
 	TenantStats:       droppedNone,
-	CompletedEvent:    droppedNone,
 	JobProgress:       droppedNone,
 	TenantJob:         droppedNone,
 	TableJobLease:     droppedNone,

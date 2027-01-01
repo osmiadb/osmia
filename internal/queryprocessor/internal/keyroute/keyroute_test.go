@@ -53,9 +53,6 @@ func TestEachKindHasAPlacementThatAgreesWithItsFacts(t *testing.T) {
 	if r := keyroute.Of(keys.TenantStats); r.Placement != keyroute.Stream {
 		t.Errorf("TenantStats placement = %d, want Stream (%d)", r.Placement, keyroute.Stream)
 	}
-	if r := keyroute.Of(keys.CompletedEvent); r.Placement != keyroute.Stream {
-		t.Errorf("CompletedEvent placement = %d, want Stream (%d)", r.Placement, keyroute.Stream)
-	}
 	if r := keyroute.Of(keys.TableJobLease); r.Placement != keyroute.Meta {
 		t.Errorf("TableJobLease placement = %d, want Meta (%d)", r.Placement, keyroute.Meta)
 	}

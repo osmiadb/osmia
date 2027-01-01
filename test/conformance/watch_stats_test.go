@@ -65,7 +65,7 @@ func findStatementStatsRow(t *testing.T, cl *client, tag string) (map[string]*os
 	return nil, false
 }
 
-func TestWatchStatsTagInFlightKillQueryAndCompletedEvents(t *testing.T) {
+func TestWatchStatsTagInFlightAndKillQuery(t *testing.T) {
 	parallel(t)
 	for _, ep := range entryPoints {
 		t.Run(string(ep), func(t *testing.T) {
@@ -134,11 +134,6 @@ func TestWatchStatsTagInFlightKillQueryAndCompletedEvents(t *testing.T) {
 			noCE := createRole("ws_no_ce", "tok_ws_no_ce",
 				"GRANT SELECT ON TABLE ws.g_items TO ws_no_ce",
 				"GRANT ANY TENANT ON TENANT TYPE ws.org_id TO ws_no_ce",
-			)
-			withCE := createRole("ws_with_ce", "tok_ws_with_ce",
-				"GRANT SELECT ON CONSUMER ws.ev_c TO ws_with_ce",
-				"GRANT SELECT ON QUEUE ws.q TO ws_with_ce",
-				"GRANT SELECT ON SCHEDULE ws.sc TO ws_with_ce",
 			)
 			revClient := createRole("ws_rev", "tok_ws_rev", "GRANT SELECT ON TABLE ws.g_items TO ws_rev")
 
@@ -497,18 +492,6 @@ func TestWatchStatsTagInFlightKillQueryAndCompletedEvents(t *testing.T) {
 				if r["tenant"].GetStringValue() == "org-purge" {
 					t.Fatalf("pre-purge Watch Phase 1 revived purged tenant org-purge: %v", r)
 				}
-			}
-
-			// 8. Live completed_events() Watch rejection: PERMISSION_DENIED wins over INVALID_REQUEST.
-			for name, sql := range map[string]string{
-				"consumer": "SELECT _event_id FROM completed_events(ws.ev_c)",
-				"queue":    "SELECT _event_id FROM completed_events(ws.q)",
-				"schedule": "SELECT _event_id FROM completed_events(ws.sc)",
-			} {
-				unauth := watchOutcome(t, noCE, &osmiav1.WatchRequest{Sql: sql})
-				wantError(t, "unauthorized completed_events "+name, unauth, connect.CodePermissionDenied, "", nil)
-				authOut := watchOutcome(t, withCE, &osmiav1.WatchRequest{Sql: sql})
-				wantError(t, "authorized completed_events "+name, authOut, connect.CodeInvalidArgument, "INVALID_REQUEST", nil)
 			}
 		})
 	}

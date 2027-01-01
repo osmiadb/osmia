@@ -29,7 +29,6 @@ func newStreamsCatalog() streamsCatalog {
 		DeliveryPolicy: catalog.DeliveryPolicy{
 			MaxInflight: opt.Some[uint64](16), AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault,
 			RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000,
-			CompletedMaxAge: opt.Some(catalog.ConsumerCompletedMaxAgeDefaultMicros), CompletedMaxSize: opt.Some(catalog.CompletedMaxSizeDefaultBytes),
 		},
 	}
 	orders := catalog.NewStream(6)
@@ -114,7 +113,6 @@ func TestTheDefinitionOfAConsumer(t *testing.T) {
 		DeliveryPolicy: catalog.DeliveryPolicy{
 			MaxInflight: opt.Some[uint64](16), AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault,
 			RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000,
-			CompletedMaxAge: opt.Some(catalog.ConsumerCompletedMaxAgeDefaultMicros), CompletedMaxSize: opt.Some(catalog.CompletedMaxSizeDefaultBytes),
 		},
 	}
 	if got := *s.(*CreateConsumer).Def; got != want {
@@ -173,12 +171,12 @@ func TestConsumerDDLWithIf(t *testing.T) {
 
 func TestConsumerParentheslessSet(t *testing.T) {
 	c := newStreamsCatalog()
-	s, err := bindIn(t, "CREATE CONSUMER c ON orders SET max_delivering_per_tenant = 8, dead_letter_max_bytes_per_tenant = 2MiB, completed_max_bytes = 4MiB, ack_wait = 1m", c, c)
+	s, err := bindIn(t, "CREATE CONSUMER c ON orders SET max_delivering_per_tenant = 8, dead_letter_max_bytes_per_tenant = 2MiB, ack_wait = 1m", c, c)
 	if err != nil {
 		t.Fatalf("CREATE CONSUMER SET: %v", err)
 	}
 	d := s.(*CreateConsumer).Def
-	if d.MaxInflightPerTenant != opt.Some[uint64](8) || d.DeadLetterMaxSizePerTenant != opt.Some[uint64](2<<20) || d.CompletedMaxSize != opt.Some[uint64](4<<20) || d.AckWait != 60_000_000 {
+	if d.MaxInflightPerTenant != opt.Some[uint64](8) || d.DeadLetterMaxSizePerTenant != opt.Some[uint64](2<<20) || d.AckWait != 60_000_000 {
 		t.Fatalf("unexpected consumer def: %+v", d)
 	}
 	s, err = bindIn(t, "ALTER CONSUMER mail SET max_delivering = 4, retry_delay_max = 10s", c, c)

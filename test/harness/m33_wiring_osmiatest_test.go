@@ -12,14 +12,12 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/test/harness/check"
-	"github.com/osmiadb/osmia/test/harness/check/completedcheck"
 	"github.com/osmiadb/osmia/test/harness/check/statscheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -79,36 +77,26 @@ func TestCrashProbeAnsweredUnknownFailsOP3(t *testing.T) {
 }
 
 func TestEvalHistAndEvalShardStatePropagateM33Violations(t *testing.T) {
-	const (
-		objID    ids.ObjectID = 970
-		streamID ids.ObjectID = 971
-	)
+	const streamID ids.ObjectID = 971
 	var evID [16]byte
 	evID[0] = 0x11
-	c := catalog.NewConsumer(streamID, catalog.PublicName, "s")
-	c.ID = objID
-	c.Start = catalog.StartEarliest{}
-	c.MaxInflight = opt.Some[uint64](4)
-	c.AckWait = 30_000_000
-	c.MaxDeliver = 3
-	c.RetryDelayMin = 1_000_000
-	c.RetryDelayMax = 2_000_000
-	c.CompletedMaxAge = opt.Some[ids.DurationMicros](60_000_000)
-	c.CompletedMaxSize = opt.Some[uint64](1 << 20)
-	descBytes, err := catalog.EncodeDescriptor(c)
+	tn := keyspace.NoTenant()
+	pk, err := outboxkey.OutboxPayloadKey(1, outboxkey.OutboxGroup{Src: tn, Dst: tn, Target: streamID}, outboxkey.OutboxPos{OriginShardMapEpoch: 1, SourceLSN: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
-	actKey, err := consumerkey.ConsumerActiveKey(objID, keyspace.NoTenant(), 0, evID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	actVal := consumerkey.EncodeConsumerInflight(consumerkey.ConsumerInflight{
-		State:        consumerkey.StateDelivering,
-		Token:        1,
-		DeliverCount: 1,
-		Event:        consumerkey.ConsumerEvent{Seq: 1},
+	pv, err := outboxkey.EncodeOutboxPayload(outboxkey.OutboxPayload{
+		EventID: evID, EmittedAtMicros: 100, CatalogVersion: 1, OriginShardID: shardmap.GlobalID, Columns: []byte{1}, CausedBy: [][16]byte{evID},
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawEv, err := logentry.EncodeStreamEvent(logentry.StreamEvent{
+		EventID: evID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	enc := func(lsn logentry.LSN, muts ...logentry.Mutation) history.Commit {
 		t.Helper()
 		b, eerr := logentry.EncodeEntry(logentry.Entry{LSN: lsn, LeaderTime: ids.StampOf(time.Unix(1_700_000_000+int64(lsn), 0).UTC()), Mutations: muts})
@@ -119,9 +107,8 @@ func TestEvalHistAndEvalShardStatePropagateM33Violations(t *testing.T) {
 	}
 	commitsByShard := map[ids.ShardID][]history.Commit{
 		shardmap.GlobalID: {
-			enc(1, logentry.TablePut{Key: catalog.DescriptorKey(objID), Value: descBytes}),
-			enc(2, logentry.TablePut{Key: actKey, Value: actVal}),
-			enc(3, logentry.TableDelete{Key: actKey}),
+			enc(1, logentry.TablePut{Key: pk, Value: pv}),
+			enc(2, logentry.StreamAppend{Stream: streamID, Position: 1, Events: [][]byte{rawEv}}),
 		},
 	}
 	shardIDs := node.AllShardIDs()
@@ -150,8 +137,8 @@ func TestEvalHistAndEvalShardStatePropagateM33Violations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.ContainsFunc(vs, func(v history.Violation) bool { return v.Invariant == "EV-12" }) {
-		t.Fatalf("evalHist dropped EV-12 violation: %+v", vs)
+	if !slices.ContainsFunc(vs, func(v history.Violation) bool { return v.Invariant == "EV-11" }) {
+		t.Fatalf("evalHist dropped EV-11 violation: %+v", vs)
 	}
 	if !slices.ContainsFunc(vs, func(v history.Violation) bool { return v.Invariant == "OP-3" && strings.Contains(v.Message, "probe") }) {
 		t.Fatalf("evalHist dropped OP-3 violation: %+v", vs)
@@ -211,16 +198,13 @@ func TestCleanLifeAndDiskFullRunM33LightOpsAndProbe(t *testing.T) {
 				return ok && strings.HasPrefix(tg, prefix) && op.Outcome == history.OK
 			})
 		}
-		for _, pfx := range []string{postDrainProbeTag, "m33.completed.alter.", "m33.completed.settle_emit.", "m33.completed.read."} {
+		for _, pfx := range []string{postDrainProbeTag, "m33.completed.settle_emit."} {
 			if !hasTag(pfx) {
 				t.Errorf("clean load life did not execute OK op with tag prefix %q", pfx)
 			}
 		}
 		if res.Scenes[statscheck.SceneStatsReadOK] == 0 {
 			t.Errorf("stats_read_ok = 0 on clean load life")
-		}
-		if res.Scenes[completedcheck.SceneCompletedEventsReadOK] == 0 {
-			t.Errorf("completed_events_read_ok = 0 on clean load life")
 		}
 	})
 
@@ -246,9 +230,8 @@ func TestCleanLifeAndDiskFullRunM33LightOpsAndProbe(t *testing.T) {
 		if !sawPreKillProbe {
 			t.Fatal("planDiskFullMidLoad missed pre-kill post-drain system.queries probe on life 0")
 		}
-		if res.Scenes[statscheck.SceneStatsReadOK] == 0 || res.Scenes[completedcheck.SceneCompletedEventsReadOK] == 0 {
-			t.Fatalf("diskfull mid load read checks missing: stats_read_ok=%d completed_events_read_ok=%d",
-				res.Scenes[statscheck.SceneStatsReadOK], res.Scenes[completedcheck.SceneCompletedEventsReadOK])
+		if res.Scenes[statscheck.SceneStatsReadOK] == 0 {
+			t.Fatalf("diskfull mid load read checks missing: stats_read_ok=%d", res.Scenes[statscheck.SceneStatsReadOK])
 		}
 	})
 }

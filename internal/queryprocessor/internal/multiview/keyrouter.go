@@ -280,7 +280,6 @@ var tableKeyTenantDecoders = keys.NewTable(keys.Cases[tableKeyTenantDecoder]{
 	ControlState:   notTableTenant,
 	DatabaseId:     notTableTenant,
 	TenantStats:    notTableTenant,
-	CompletedEvent: notTableTenant,
 	JobProgress:    notTableTenant,
 	TenantJob:      notTableTenant,
 	TableJobLease:  notTableTenant,
@@ -396,7 +395,6 @@ var tenantOrGlobalDecoders = keys.NewTable(keys.Cases[func(k keys.Kind, key []by
 	ControlState:      notTenantOrGlobalKey,
 	DatabaseId:        notTenantOrGlobalKey,
 	TenantStats:       notTenantOrGlobalKey,
-	CompletedEvent:    notTenantOrGlobalKey,
 	JobProgress:       notTenantOrGlobalKey,
 	TenantJob:         notTenantOrGlobalKey,
 	TableJobLease:     notTenantOrGlobalKey,
@@ -442,7 +440,6 @@ var noTenantTenantOrGlobalRangeChecks = keys.NewTable(keys.Cases[func(lower, upp
 	ControlState:      noNoTenantRange,
 	DatabaseId:        noNoTenantRange,
 	TenantStats:       noNoTenantRange,
-	CompletedEvent:    noNoTenantRange,
 	JobProgress:       noNoTenantRange,
 	TenantJob:         noNoTenantRange,
 	TableJobLease:     noNoTenantRange,
@@ -541,27 +538,6 @@ var streamTenantDecoders = keys.NewTable(keys.Cases[func(k keys.Kind, key []byte
 		}
 		return keyspace.Tenant{}, fmt.Errorf("cannot route unexpected tenant_stats row %T", row)
 	},
-	CompletedEvent: func(_ keys.Kind, key []byte) (keyspace.Tenant, error) {
-		if _, err := consumerkey.DecodeCompletedShardCountsKey(key); err == nil {
-			return keyspace.Tenant{}, shardLocalKeyError(keys.CompletedEvent)
-		}
-		if _, _, _, err := consumerkey.DecodeCompletedBucketAgeKey(key); err == nil {
-			return keyspace.Tenant{}, shardLocalKeyError(keys.CompletedEvent)
-		}
-		if _, _, err := consumerkey.DecodeCompletedBucketByIDKey(key); err == nil {
-			return keyspace.Tenant{}, shardLocalKeyError(keys.CompletedEvent)
-		}
-		if _, tn, err := consumerkey.DecodeCompletedCountsKey(key); err == nil {
-			return tn, nil
-		}
-		if _, tn, _, err := consumerkey.DecodeCompletedRecordKey(key); err == nil {
-			return tn, nil
-		}
-		if _, tn, _, _, err := consumerkey.DecodeCompletedByTimeKey(key); err == nil {
-			return tn, nil
-		}
-		return keyspace.Tenant{}, fmt.Errorf("cannot route malformed key of kind %s", keys.CompletedEvent.Name())
-	},
 	StreamMeta: func(keys.Kind, []byte) (keyspace.Tenant, error) {
 		return keyspace.Tenant{}, shardLocalKeyError(keys.StreamMeta)
 	},
@@ -614,7 +590,6 @@ func noNoTenantRange([]byte, []byte) bool { return false }
 var noTenantStreamRangeChecks = keys.NewTable(keys.Cases[func(lower, upper []byte) bool]{
 	StreamEvent:       noTenantStreamRange,
 	ConsumerState:     noTenantConsumerRange,
-	CompletedEvent:    noTenantCompletedRange,
 	TableRow:          noNoTenantRange,
 	IndexEntry:        noNoTenantRange,
 	UniqueEntry:       noNoTenantRange,
@@ -717,18 +692,6 @@ func noTenantConsumerRange(lower, upper []byte) bool {
 	return err == nil && bytes.Compare(lower, span.Start) >= 0 && bytes.Compare(upper, span.End) <= 0
 }
 
-func noTenantCompletedRange(lower, upper []byte) bool {
-	if upper == nil {
-		return false
-	}
-	objectID, kt, _, err := consumerkey.DecodeCompletedEventPrefix(lower)
-	if err != nil || kt.HasTenant() {
-		return false
-	}
-	span, err := consumerkey.CompletedTenantStateSpan(objectID, kt)
-	return err == nil && bytes.Compare(lower, span.Start) >= 0 && bytes.Compare(upper, span.End) <= 0
-}
-
 func notOutboxKey(k keys.Kind, _ []byte) (keyspace.Tenant, keyspace.Span, error) {
 	return keyspace.Tenant{}, keyspace.Span{}, fmt.Errorf("a key of the kind %s is not a key of EMIT ASYNC INTO", k.Name())
 }
@@ -801,7 +764,6 @@ var outboxPartyDecoders = keys.NewTable(keys.Cases[func(k keys.Kind, key []byte)
 	ControlState:      notOutboxKey,
 	DatabaseId:        notOutboxKey,
 	TenantStats:       notOutboxKey,
-	CompletedEvent:    notOutboxKey,
 	JobProgress:       notOutboxKey,
 	TenantJob:         notOutboxKey,
 	TableJobLease:     notOutboxKey,

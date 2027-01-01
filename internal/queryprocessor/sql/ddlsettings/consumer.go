@@ -22,8 +22,6 @@ var consumerSettingSpecs = systemviews.ConsumersSettings[Setting]{
 	DeadLetterMaxAge:            queueSettingSpecs.DeadLetterMaxAge,
 	DeadLetterMaxBytes:          queueSettingSpecs.DeadLetterMaxBytes,
 	DeadLetterMaxBytesPerTenant: queueSettingSpecs.DeadLetterMaxBytesPerTenant,
-	CompletedMaxAge:             queueSettingSpecs.CompletedMaxAge,
-	CompletedMaxBytes:           queueSettingSpecs.CompletedMaxBytes,
 }
 
 // Consumer is the settings of a Consumer written by CREATE CONSUMER and ALTER
@@ -42,8 +40,6 @@ var Consumer = Schema{
 		consumerSettingSpecs.DeadLetterMaxAge,
 		consumerSettingSpecs.DeadLetterMaxBytes,
 		consumerSettingSpecs.DeadLetterMaxBytesPerTenant,
-		consumerSettingSpecs.CompletedMaxAge,
-		consumerSettingSpecs.CompletedMaxBytes,
 	},
 }
 

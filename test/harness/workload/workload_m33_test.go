@@ -18,7 +18,7 @@ func TestM33CompletedAndStatsLoadsDeterminismAndStructure(t *testing.T) {
 	if !reflect.DeepEqual(c1, c2) {
 		t.Fatal("NewCompletedLoad is not deterministic for identical seeds")
 	}
-	var sawAlter, sawSettle, sawRead, sawAsync, sawSchedule bool
+	var sawSettle, sawAsync, sawSchedule bool
 	for i, step := range c1 {
 		if len(step.Steps) == 0 {
 			t.Fatalf("completed step %d has no SQL steps", i)
@@ -32,55 +32,45 @@ func TestM33CompletedAndStatsLoadsDeterminismAndStructure(t *testing.T) {
 		if tag, ok := req.Tag.Get(); !ok || tag == "" {
 			t.Fatalf("completed step %d missing pre-send Tag", i)
 		}
-		switch step.Kind {
-		case CompletedOpAlter:
-			sawAlter = true
-			if len(step.Steps) != 1 {
-				t.Fatalf("alter step %d has %d steps, want 1", i, len(step.Steps))
+		sawSettle = true
+		if len(step.CausalSettlements) < 2 || len(step.CausalEmits) != 1 {
+			t.Fatalf("completed step %d missing causal metadata: %+v", i, step)
+		}
+		// Every causal settlement must correspond 1-to-1 to a real SQL
+		// settlement step (never fabricated, never SettleExtend).
+		if len(step.Steps) != len(step.CausalSettlements)+1 {
+			t.Fatalf("completed step %d has %d SQL steps for %d settlements", i, len(step.Steps), len(step.CausalSettlements))
+		}
+		for j, cs := range step.CausalSettlements {
+			if cs.Action == history.SettleExtend || cs.Action == history.SettleExtendScheduled {
+				t.Fatalf("completed step %d settlement %d uses non-causal action %q", i, j, cs.Action)
 			}
-		case CompletedOpSettleAndEmit:
-			sawSettle = true
-			if len(step.CausalSettlements) < 2 || len(step.CausalEmits) != 1 {
-				t.Fatalf("completed step %d missing causal metadata: %+v", i, step)
+			wantPrefix := strings.ToUpper(cs.Action) + " ON " + cs.Target + " '"
+			if !strings.HasPrefix(step.Steps[j].SQL, wantPrefix) {
+				t.Fatalf("completed step %d.%d SQL %q does not match settlement %+v", i, j, step.Steps[j].SQL, cs)
 			}
-			// Every causal settlement must correspond 1-to-1 to a real SQL
-			// settlement step (never fabricated, never SettleExtend).
-			if len(step.Steps) != len(step.CausalSettlements)+1 {
-				t.Fatalf("completed step %d has %d SQL steps for %d settlements", i, len(step.Steps), len(step.CausalSettlements))
-			}
-			for j, cs := range step.CausalSettlements {
-				if cs.Action == history.SettleExtend || cs.Action == history.SettleExtendScheduled {
-					t.Fatalf("completed step %d settlement %d uses non-causal action %q", i, j, cs.Action)
-				}
-				wantPrefix := strings.ToUpper(cs.Action) + " ON " + cs.Target + " '"
-				if !strings.HasPrefix(step.Steps[j].SQL, wantPrefix) {
-					t.Fatalf("completed step %d.%d SQL %q does not match settlement %+v", i, j, step.Steps[j].SQL, cs)
-				}
-				if cs.Target == "m33_sched" {
-					sawSchedule = true
-					if cs.Tenant != "" || step.Tenant != "" {
-						t.Fatalf("schedule step %d carried tenant %q / %q, want empty", i, step.Tenant, cs.Tenant)
-					}
+			if cs.Target == "m33_sched" {
+				sawSchedule = true
+				if cs.Tenant != "" || step.Tenant != "" {
+					t.Fatalf("schedule step %d carried tenant %q / %q, want empty", i, step.Tenant, cs.Tenant)
 				}
 			}
-			emitSQL := step.Steps[len(step.Steps)-1].SQL
-			em := step.CausalEmits[0]
-			if !em.Kind.Valid() {
-				t.Fatalf("completed step %d has invalid emit kind %q", i, em.Kind)
+		}
+		emitSQL := step.Steps[len(step.Steps)-1].SQL
+		em := step.CausalEmits[0]
+		if !em.Kind.Valid() {
+			t.Fatalf("completed step %d has invalid emit kind %q", i, em.Kind)
+		}
+		if em.Kind == history.CausalEmitOutbox {
+			sawAsync = true
+			wantSub := "VALUES ('" + em.Tenant + "', 'm33'"
+			if !strings.HasPrefix(emitSQL, "EMIT ASYNC INTO ") || !strings.Contains(emitSQL, wantSub) {
+				t.Fatalf("EMIT ASYNC step %d SQL %q does not match emit destination %+v", i, emitSQL, em)
 			}
-			if em.Kind == history.CausalEmitOutbox {
-				sawAsync = true
-				wantSub := "VALUES ('" + em.Tenant + "', 'm33'"
-				if !strings.HasPrefix(emitSQL, "EMIT ASYNC INTO ") || !strings.Contains(emitSQL, wantSub) {
-					t.Fatalf("EMIT ASYNC step %d SQL %q does not match emit destination %+v", i, emitSQL, em)
-				}
-			}
-		case CompletedOpRead:
-			sawRead = true
 		}
 	}
-	if !sawAlter || !sawSettle || !sawRead || !sawAsync || !sawSchedule {
-		t.Fatalf("completed load coverage: alter=%t settle=%t read=%t async=%t schedule=%t", sawAlter, sawSettle, sawRead, sawAsync, sawSchedule)
+	if !sawSettle || !sawAsync || !sawSchedule {
+		t.Fatalf("completed load coverage: settle=%t async=%t schedule=%t", sawSettle, sawAsync, sawSchedule)
 	}
 
 	// Verify custom real deliveries are consumed verbatim without fabrication.
@@ -94,9 +84,6 @@ func TestM33CompletedAndStatsLoadsDeterminismAndStructure(t *testing.T) {
 		gotIDs   []string
 	)
 	for _, step := range withReal {
-		if step.Kind != CompletedOpSettleAndEmit {
-			continue
-		}
 		var stepIDs []string
 		for _, cs := range step.CausalSettlements {
 			if cs.Target == CwFanName {

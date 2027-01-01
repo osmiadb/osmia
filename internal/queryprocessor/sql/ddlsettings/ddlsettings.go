@@ -469,10 +469,6 @@ func settingMsg(name string) dberr.Msg {
 		return dberr.Sprintf("dead_letter_max_bytes")
 	case "dead_letter_max_bytes_per_tenant":
 		return dberr.Sprintf("dead_letter_max_bytes_per_tenant")
-	case "completed_max_age":
-		return dberr.Sprintf("completed_max_age")
-	case "completed_max_bytes":
-		return dberr.Sprintf("completed_max_bytes")
 	case "cron":
 		return dberr.Sprintf("cron")
 	case "time_zone":

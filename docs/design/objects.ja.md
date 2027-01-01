@@ -38,7 +38,7 @@ CREATE QUEUE billing.payment_retries ( ... );
 | 観点 | Table（業務の状態と記録） | Stream（出来事の配信） | Queue（依頼する仕事） | Schedule（定期実行） |
 | --- | --- | --- | --- | --- |
 | **役割** | 現在の業務状態、進行中から完了へ遷移するジョブ、完了履歴、監査ログ、利用明細のすべて | 起きた出来事の 1 対多不変配信ストリーム（発行と購読の分離） | 単発・遅延の仕事を 1 回実行させる 1 対 1 の競合キュー | 外部 API のポーリングやカレンダー基準の定時バッチを 1 対 1 で実行させる定期実行の単位 |
-| **定義** | `CREATE TABLE`（`PRIMARY KEY` 必須） | `CREATE STREAM` ＋ `CREATE CONSUMER`（`0` 個以上） | `CREATE QUEUE`（単一消費状態・DLQ・完了記録を一体内包） | `CREATE SCHEDULE`（cron 発火器・単一消費状態・DLQ・完了記録を一体内包） |
+| **定義** | `CREATE TABLE`（`PRIMARY KEY` 必須） | `CREATE STREAM` ＋ `CREATE CONSUMER`（`0` 個以上） | `CREATE QUEUE`（単一消費状態・DLQ を一体内包） | `CREATE SCHEDULE`（cron 発火器・単一消費状態・DLQ を一体内包） |
 | **書き込み・起動** | `INSERT` / `UPDATE` / `DELETE` | `EMIT [ASYNC] INTO <stream>`、`CANCEL` | `EMIT [ASYNC] INTO <queue>`（`VISIBLE AT / AFTER` を含む）、`CANCEL` | cron による自動発火、`TRIGGER SCHEDULE`（`EMIT` は書けない） |
 | **読み出し・消費** | `SELECT`（主キー・単一列ビットマップ索引・列投影による範囲集計）、`Watch` | 配信は Consumer。履歴参照は `SELECT ... FROM <stream>`、購読別の未決着調査は `unsettled_events(<consumer>)` | 配信は Queue 自身。未決着調査は `unsettled_events(<queue>)` | 配信は Schedule 自身。未決着調査は `unsettled_events(<schedule>)` |
 | **寿命・回収** | 業務が続く限り（行と列の `TTL` も可） | 消費状態とは無関係に `max_age`・`max_bytes`・`on_full` で回収 | `ACK` または DLQ 隔離の時点で本体から即時破棄 | `ACK` または DLQ 隔離の時点で本体から即時破棄 |
@@ -60,9 +60,9 @@ Stream と Queue を流れる単位はどちらも型付き**イベント**（�
 
 * **使い分けの指針：** 他のサービスや将来の別ワーカーも独立に購読しうる「業務上の状態変化・事実」（`invoice_paid`、`profile_changed` など）は最初から **Stream** で定義し、単一のワーカー群に閉じる「実行タスク・外部送信ジョブ・他テナント軸への更新指令」（`send_welcome_email`、`card_refresh` など）は **Queue** で定義する。時刻だけで起動する定期処理（`sync_exchange_rates`、`daily_report` など）は **Schedule** で定義する。
 * **Stream：** `0` 個以上の型付き列、`CHECK` 制約、および非強制 `LINK` を持ち、消費状態とは無関係に `max_age`・`max_bytes`・`max_bytes_per_tenant`・`on_full` に従ってイベントを保持する（[Stream](streams.ja.md)）。
-* **Consumer：** 1 つの Stream の全体に結び付く独立カーソル（`0` 個以上作成可）であり、すべての Consumer が初期位置 `START AT`、処理中状態、再配信、専用 DLQ、および完了記録を持つ（[Consumer](consumers.ja.md)）。
-* **Queue：** `0` 個以上の型付き列、`CHECK` 制約、および非強制 `LINK` に加え、単一の競合消費状態・専用 DLQ・完了記録を 1 オブジェクト・1 名前で不可分に持つワークキューである（Consumer は持たず作成できない。`ACK` または DLQ 移行で本体から破棄する。[Queue](queues.ja.md)）。
-* **Schedule：** cron 式が表す時刻ごとにティックを 1 件積む発火器と、Queue と同じ単一の競合消費状態・専用 DLQ・完了記録を、Global Shard 上の 1 オブジェクト・1 名前で不可分に持つ（[Schedule](schedules.ja.md)）。前回の自動発火のティックが未決着の間は次の自動発火を積まず、定期処理が重なって走らない。
+* **Consumer：** 1 つの Stream の全体に結び付く独立カーソル（`0` 個以上作成可）であり、すべての Consumer が初期位置 `START AT`、処理中状態、再配信、および専用 DLQ を持つ（[Consumer](consumers.ja.md)）。
+* **Queue：** `0` 個以上の型付き列、`CHECK` 制約、および非強制 `LINK` に加え、単一の競合消費状態と専用 DLQ を 1 オブジェクト・1 名前で不可分に持つワークキューである（Consumer は持たず作成できない。`ACK` または DLQ 移行で本体から破棄する。[Queue](queues.ja.md)）。
+* **Schedule：** cron 式が表す時刻ごとにティックを 1 件積む発火器と、Queue と同じ単一の競合消費状態と専用 DLQ を、Global Shard 上の 1 オブジェクト・1 名前で不可分に持つ（[Schedule](schedules.ja.md)）。前回の自動発火のティックが未決着の間は次の自動発火を積まず、定期処理が重なって走らない。
 * **ワーカー：** アプリのプロセスが gRPC の `Consume` で Consumer、Queue、または Schedule に接続したものである。1 つの Consumer、Queue、または Schedule に複数のワーカーをつなぐと、配信を分け合って並行に処理する。
 * **DLQ（Dead Letter Queue）：** Consumer ごと、Queue ごと、および Schedule ごとに自動で用意される毒イベントの隔離領域である。再配信・先送りの上限を超えたイベントや `TERM` されたイベントが元の型付き列のまま移され、順序キーと処理中枠の詰まりを解きつつ SQL（`dead_letters()`）での調査と `REDRIVE FROM dead_letters()` による再投入を可能にする（[DLQ](consumers.ja.md#dlq)）。
 
@@ -77,5 +77,5 @@ Stream と Queue を流れる単位はどちらも型付き**イベント**（�
 | ロール、トークン、トークン発行元 | インスタンスの中で一意。名前空間には属さない |
 
 * `CREATE TABLE`、`CREATE STREAM`、`CREATE QUEUE` に同じ名前の列やリンクを 2 つ書いた場合は、エラー（`OBJECT_ALREADY_EXISTS`、`objectType` は `"COLUMN"` または `"LINK"`）とする。同じ名前のオブジェクトがすでにあるという点で、テーブルや制約の名前の重複と同じだからである。列とリンクの名前を同じ範囲で一意にするのは、`t.<名前>` が列（`Struct` を含む）とリンクのどちらを指すか曖昧にならないようにするためである。
-* 名前空間内一意性により、`FROM <target>` の確定データ読み取り対象（テーブルまたは Stream）、`EMIT`・`CANCEL`・`scheduled_events()` の対象（Stream または Queue）、および `Consume`・決着・`unsettled_events()`・`dead_letters()`・`completed_events()` の対象（Consumer、Queue、または Schedule）は、オブジェクト種別キーワードなしに名前だけで一意に定まる。
+* 名前空間内一意性により、`FROM <target>` の確定データ読み取り対象（テーブルまたは Stream）、`EMIT`・`CANCEL`・`scheduled_events()` の対象（Stream または Queue）、および `Consume`・決着・`unsettled_events()`・`dead_letters()` の対象（Consumer、Queue、または Schedule）は、オブジェクト種別キーワードなしに名前だけで一意に定まる。
 * Consumer は、対象の Stream とは別の名前空間に置ける。その場合も、名前は、自分が置かれた名前空間の中で一意であればよい。

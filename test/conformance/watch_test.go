@@ -181,12 +181,13 @@ func TestWatchLifecycleAndValidationDualEntryPoints(t *testing.T) {
 				"system_view":      {Sql: "SELECT table_name FROM system.tables"},
 				"now":              {Sql: "SELECT id, NOW() FROM items"},
 				"unsettled_events": {Sql: "SELECT _event_id FROM unsettled_events(c)"},
-				"completed_events": {Sql: "SELECT _event_id FROM completed_events(c)"},
 				"non_unique_limit": {Sql: "SELECT id FROM items LIMIT 1"},
 			} {
 				got := watchOutcome(t, cl, req)
 				wantError(t, "non-watchable "+name, got, connect.CodeInvalidArgument, "INVALID_REQUEST", nil)
 			}
+			removedCE := watchOutcome(t, cl, &osmiav1.WatchRequest{Sql: "SELECT _event_id FROM completed_events(c)"})
+			wantError(t, "removed completed_events", removedCE, connect.CodeInvalidArgument, "SQL_SYNTAX", map[string]string{"sqlOffset": "22"})
 			badWM := watchOutcome(t, cl, &osmiav1.WatchRequest{Sql: "SELECT id FROM items", AfterWatermark: "bad"})
 			wantError(t, "malformed after_watermark", badWM, connect.CodeInvalidArgument, "INVALID_VALUE", nil)
 			wrongPart := watchOutcome(t, cl, &osmiav1.WatchRequest{Tenant: tenantKey("t1"), Sql: "SELECT id FROM t_items", AfterWatermark: qRes.GetWatermark()})

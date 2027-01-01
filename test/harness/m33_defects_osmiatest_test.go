@@ -306,7 +306,7 @@ func m33SetupConsumer(ctx context.Context, e *m33Env) error {
 	return e.execCatalog(ctx,
 		"CREATE TENANT TYPE "+m33TenantType+" AS STRING",
 		"CREATE STREAM "+m33Stream+" (g "+m33TenantType+", type STRING, payload BYTES) TENANT KEY (g) SET max_bytes = 4MiB",
-		"CREATE CONSUMER "+m33Consumer+" ON "+m33Stream+" SET max_delivering_per_tenant = 8, ack_wait = 30s, max_deliver = 3, retry_delay_min = 1s, retry_delay_max = 2s, completed_max_age = 60s, completed_max_bytes = 1MiB",
+		"CREATE CONSUMER "+m33Consumer+" ON "+m33Stream+" SET max_delivering_per_tenant = 8, ack_wait = 30s, max_deliver = 3, retry_delay_min = 1s, retry_delay_max = 2s",
 	)
 }
 
@@ -341,227 +341,6 @@ func m33ParseUUID16(s string) ([16]byte, error) {
 		return [16]byte{}, fmt.Errorf("invalid UUID %q", s)
 	}
 	return [16]byte(b), nil
-}
-
-func TestRunFaultsCompletedSkipsUnderDiskFull(t *testing.T) {
-	checkDefect(t, testport.CompletedSkipsUnderDiskFull, ofViolation("EV-12", "without writing a 0x02"), func(ctx context.Context, root string, s Seed, defects []string) (*Result, int, error) {
-		return runM33Scenario(ctx, root, s, defects, func(ctx context.Context, e *m33Env) (func([]history.Op, map[ids.ShardID]history.Model, map[ids.ShardID][]history.Commit, *checkcore.Findings) error, error) {
-			if err := m33SetupConsumer(ctx, e); err != nil {
-				return nil, err
-			}
-			const tenant = "m33-df-t0"
-			if _, err := m33Emit(ctx, e, tenant, "ev-df"); err != nil {
-				return nil, err
-			}
-			msgs, cw, err := e.openConsumerAndTake(ctx, m33Consumer, tenant, 1)
-			if err != nil {
-				return nil, err
-			}
-			defer func() { _ = cw.closeConn() }()
-
-			stop, err := readDiskWriteStopBytes(ctx, e.proc.addr, authIdentity{})
-			if err != nil {
-				return nil, err
-			}
-			var ds diskSpaceController
-			winIdx, err := ds.setFull(e.ctl, e.rec, 0, stop/2, stop)
-			if err != nil {
-				return nil, err
-			}
-			ackSQL := fmt.Sprintf("ACK ON %s '%s'", m33Consumer, msgs[0].GetReceipt())
-			if _, _, err := e.execSQL(ctx, 0, tenant, "m33.df.ack", nil, ackSQL); err != nil {
-				return nil, err
-			}
-			if err := ds.clearToHigh(e.ctl, e.rec, winIdx, stop); err != nil {
-				return nil, err
-			}
-			return func(ops []history.Op, layers map[ids.ShardID]history.Model, commits map[ids.ShardID][]history.Commit, f *checkcore.Findings) error {
-				return completedcheck.Check(completedcheck.Input{
-					ShardMap:       e.sm,
-					LayersByShard:  layers,
-					CommitsByShard: commits,
-					Ops:            ops,
-					Findings:       f,
-				})
-			}, nil
-		})
-	})
-}
-
-func m33SetupQueue(ctx context.Context, e *m33Env) error {
-	return e.execCatalog(ctx,
-		"CREATE TENANT TYPE "+m33TenantType+" AS STRING",
-		"CREATE QUEUE "+m33Consumer+" (g "+m33TenantType+", type STRING, payload BYTES) TENANT KEY (g) SET max_bytes = 4MiB, max_delivering_per_tenant = 8, ack_wait = 30s, max_deliver = 3, retry_delay_min = 1s, retry_delay_max = 2s, completed_max_age = 60s, completed_max_bytes = 1MiB",
-	)
-}
-
-func TestRunFaultsCompletedSkipsUnderDiskFullQueue(t *testing.T) {
-	checkDefect(t, testport.CompletedSkipsUnderDiskFull, ofViolation("EV-12", "without writing a 0x02"), func(ctx context.Context, root string, s Seed, defects []string) (*Result, int, error) {
-		return runM33Scenario(ctx, root, s, defects, func(ctx context.Context, e *m33Env) (func([]history.Op, map[ids.ShardID]history.Model, map[ids.ShardID][]history.Commit, *checkcore.Findings) error, error) {
-			if err := m33SetupQueue(ctx, e); err != nil {
-				return nil, err
-			}
-			const tenant = "m33-df-q0"
-			if _, err := m33EmitTo(ctx, e, m33Consumer, tenant, "ev-df-q"); err != nil {
-				return nil, err
-			}
-			msgs, cw, err := e.openConsumerAndTake(ctx, m33Consumer, tenant, 1)
-			if err != nil {
-				return nil, err
-			}
-			defer func() { _ = cw.closeConn() }()
-
-			stop, err := readDiskWriteStopBytes(ctx, e.proc.addr, authIdentity{})
-			if err != nil {
-				return nil, err
-			}
-			var ds diskSpaceController
-			winIdx, err := ds.setFull(e.ctl, e.rec, 0, stop/2, stop)
-			if err != nil {
-				return nil, err
-			}
-			ackSQL := fmt.Sprintf("ACK ON %s '%s'", m33Consumer, msgs[0].GetReceipt())
-			if _, _, err := e.execSQL(ctx, 0, tenant, "m33.df.q.ack", nil, ackSQL); err != nil {
-				return nil, err
-			}
-			if err := ds.clearToHigh(e.ctl, e.rec, winIdx, stop); err != nil {
-				return nil, err
-			}
-			return func(ops []history.Op, layers map[ids.ShardID]history.Model, commits map[ids.ShardID][]history.Commit, f *checkcore.Findings) error {
-				return completedcheck.Check(completedcheck.Input{
-					ShardMap:       e.sm,
-					LayersByShard:  layers,
-					CommitsByShard: commits,
-					Ops:            ops,
-					Findings:       f,
-				})
-			}, nil
-		})
-	})
-}
-
-// Stream retention removes the active state of each Consumer of a Stream.
-// It deletes the visibility indexes of an event once, and keeps the position
-// of an event that another Consumer holds in its dead letters. None of these
-// removals settles a delivery.
-func TestCompletedCheckRetention(t *testing.T) {
-	NeedProcesses(t)
-	seed, err := ResolveDefectSeed(*SeedFlag, NewSeed)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct {
-		name string
-		term bool
-	}{
-		{name: "two_consumers_in_flight"},
-		{name: "one_dead_letter_one_in_flight", term: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			res, _, err := runM33Scenario(Context(t), t.TempDir(), seed, nil, func(ctx context.Context, e *m33Env) (func([]history.Op, map[ids.ShardID]history.Model, map[ids.ShardID][]history.Commit, *checkcore.Findings) error, error) {
-				consumers := []string{m33Consumer, m33Consumer + "2"}
-				sqls := []string{
-					"CREATE TENANT TYPE " + m33TenantType + " AS STRING",
-					"CREATE STREAM " + m33Stream + " (g " + m33TenantType + ", type STRING, payload BYTES) TENANT KEY (g) SET max_bytes = 4MiB, max_age = 1m",
-				}
-				for _, c := range consumers {
-					sqls = append(sqls, "CREATE CONSUMER "+c+" ON "+m33Stream+" SET max_delivering_per_tenant = 8, ack_wait = 1h, max_deliver = 3")
-				}
-				if err := e.execCatalog(ctx, sqls...); err != nil {
-					return nil, err
-				}
-				const tenant = "m33-ret-t0"
-				if _, err := m33Emit(ctx, e, tenant, "ev-ret"); err != nil {
-					return nil, err
-				}
-				var receipts []string
-				for _, c := range consumers {
-					msgs, cw, err := e.openConsumerAndTake(ctx, c, tenant, 1)
-					if err != nil {
-						return nil, err
-					}
-					t.Cleanup(func() { _ = cw.closeConn() })
-					receipts = append(receipts, msgs[0].GetReceipt())
-				}
-				want := uint64(len(consumers))
-				if tc.term {
-					if _, _, err := e.execSQL(ctx, 0, tenant, "m33.ret.term", nil, fmt.Sprintf("TERM ON %s '%s'", consumers[0], receipts[0])); err != nil {
-						return nil, err
-					}
-					want--
-				}
-				if _, err := e.ctl.do(controlRequest{Op: "clock", Name: testport.OsClock, Advance: (10 * time.Minute).String()}); err != nil {
-					return nil, err
-				}
-				for i := 0; ; i++ {
-					rows, err := e.queryRows(ctx, "SELECT * FROM system.consumer_stats")
-					if err != nil {
-						return nil, err
-					}
-					var dropped uint64
-					for _, r := range rows {
-						if v := r["dropped_unconsumed_count"].Uint64; v != nil {
-							dropped += *v
-						}
-					}
-					if dropped >= want {
-						break
-					}
-					if i == m33PollTries {
-						return nil, fmt.Errorf("retention dropped %d of %d events after %d polls", dropped, want, m33PollTries)
-					}
-					<-clock.NewTimer(clock.Real{}, m33PollInterval).C()
-				}
-				return func(ops []history.Op, layers map[ids.ShardID]history.Model, commits map[ids.ShardID][]history.Commit, f *checkcore.Findings) error {
-					return completedcheck.Check(completedcheck.Input{
-						ShardMap:       e.sm,
-						LayersByShard:  layers,
-						CommitsByShard: commits,
-						Ops:            ops,
-						Findings:       f,
-					})
-				}, nil
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, v := range res.Violations {
-				t.Errorf("check=%q invariant=%q msg=%q", v.Check, v.Invariant, v.Message)
-			}
-		})
-	}
-}
-
-func TestRunFaultsCompletedWrongSizeBytes(t *testing.T) {
-	checkDefect(t, testport.CompletedWrongSizeBytes, ofViolation("EV-9", "counts mismatch"), func(ctx context.Context, root string, s Seed, defects []string) (*Result, int, error) {
-		return runM33Scenario(ctx, root, s, defects, func(ctx context.Context, e *m33Env) (func([]history.Op, map[ids.ShardID]history.Model, map[ids.ShardID][]history.Commit, *checkcore.Findings) error, error) {
-			if err := m33SetupConsumer(ctx, e); err != nil {
-				return nil, err
-			}
-			const tenant = "m33-sz-t0"
-			if _, err := m33Emit(ctx, e, tenant, "ev-sz"); err != nil {
-				return nil, err
-			}
-			msgs, cw, err := e.openConsumerAndTake(ctx, m33Consumer, tenant, 1)
-			if err != nil {
-				return nil, err
-			}
-			defer func() { _ = cw.closeConn() }()
-			ackSQL := fmt.Sprintf("ACK ON %s '%s'", m33Consumer, msgs[0].GetReceipt())
-			if _, _, err := e.execSQL(ctx, 0, tenant, "m33.sz.ack", nil, ackSQL); err != nil {
-				return nil, err
-			}
-			return func(ops []history.Op, layers map[ids.ShardID]history.Model, commits map[ids.ShardID][]history.Commit, f *checkcore.Findings) error {
-				return completedcheck.Check(completedcheck.Input{
-					ShardMap:       e.sm,
-					LayersByShard:  layers,
-					CommitsByShard: commits,
-					Ops:            ops,
-					Findings:       f,
-				})
-			}, nil
-		})
-	})
 }
 
 func TestRunFaultsCausedByDropsFirstSettlement(t *testing.T) {
@@ -599,7 +378,7 @@ func TestRunFaultsCausedByDropsFirstSettlement(t *testing.T) {
 			if err != nil {
 				return nil, err
 			}
-			return func(ops []history.Op, layers map[ids.ShardID]history.Model, commits map[ids.ShardID][]history.Commit, f *checkcore.Findings) error {
+			return func(ops []history.Op, _ map[ids.ShardID]history.Model, commits map[ids.ShardID][]history.Commit, f *checkcore.Findings) error {
 				commitOps := map[checkcore.CommitRef]int{}
 				for sid, cs := range commits {
 					for _, cm := range cs {
@@ -625,8 +404,6 @@ func TestRunFaultsCausedByDropsFirstSettlement(t *testing.T) {
 					return fmt.Errorf("could not locate committed StreamAppend for emitted event %s", emittedStr)
 				}
 				return completedcheck.Check(completedcheck.Input{
-					ShardMap:       e.sm,
-					LayersByShard:  layers,
 					CommitsByShard: commits,
 					Ops:            ops,
 					CommitOps:      commitOps,

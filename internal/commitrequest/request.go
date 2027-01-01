@@ -1170,7 +1170,7 @@ type Answer struct {
 	// NextDue is, for Committed, the earliest deadlines that the request left:
 	// Date is the earliest wall-clock deadline (the time at which the oldest
 	// event left in the DLQ of the Consumer passes its dead_letter_max_age,
-	// the oldest completed record passes completed_max_age, a waiting event
+	// a waiting event
 	// becomes due again, the visible_at of the next scheduled event of the
 	// Stream, the time at which its oldest visible event passes max_age, or
 	// the next scheduled time of the Schedule), and Mono is the earliest end

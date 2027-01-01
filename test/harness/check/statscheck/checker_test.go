@@ -8,7 +8,6 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -220,13 +219,6 @@ func TestDrainedQueriesAndCatalogVersionStability(t *testing.T) {
 	}
 	sv := keyspace.EncodeTenantStatsValue(keyspace.TenantStatsValue{QueryCount: 1})
 
-	// 0x26 completed_event only commit advancing CatalogVersion fails C-H7.
-	evID := [16]byte{1}
-	ck, err := consumerkey.CompletedRecordKey(10, keyspace.NoTenant(), evID)
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	// S8: catalog descriptor put + stats put in same entry fails C-H7.
 	c := catalog.NewConsumer(9, "public", "c")
 	c.ID = 10
@@ -247,7 +239,6 @@ func TestDrainedQueriesAndCatalogVersionStability(t *testing.T) {
 			shardmap.GlobalID: {
 				mustEncodeEntry(t, 1, 1),
 				mustEncodeEntry(t, 2, 2, logentry.TablePut{Key: sk, Value: sv}),
-				mustEncodeEntry(t, 3, 3, logentry.TablePut{Key: ck, Value: []byte{1}}),
 			},
 			sA: {
 				mustEncodeEntry(t, 1, 1),
@@ -281,10 +272,7 @@ func TestDrainedQueriesAndCatalogVersionStability(t *testing.T) {
 	if !hasViolation(f.Violations(), "C-H7", "LSN 2 advanced CatalogVersion") {
 		t.Errorf("got violations %+v, want C-H7 stats advancement", f.Violations())
 	}
-	if !hasViolation(f.Violations(), "C-H7", "LSN 3 advanced CatalogVersion") {
-		t.Errorf("got violations %+v, want C-H7 0x26-only advancement", f.Violations())
-	}
-	if !hasViolation(f.Violations(), "C-H7", "mixed catalog change with stats/completed_event put") {
+	if !hasViolation(f.Violations(), "C-H7", "mixed catalog change with stats put") {
 		t.Errorf("S8 missed mixed catalog+stats put: %+v", f.Violations())
 	}
 
@@ -297,7 +285,7 @@ func TestDrainedQueriesAndCatalogVersionStability(t *testing.T) {
 			sA: {mustEncodeEntry(t, 1, 1), syncMix},
 		},
 	})
-	if !hasViolation(csF.Violations(), "C-H7", "mixed catalog change with stats/completed_event put") {
+	if !hasViolation(csF.Violations(), "C-H7", "mixed catalog change with stats put") {
 		t.Fatalf("CatalogSync mixed stats put missed C-H7: %+v", csF.Violations())
 	}
 }

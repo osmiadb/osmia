@@ -113,10 +113,8 @@ func TestQueueStreamDDLCreate(t *testing.T) {
 				{"CREATE QUEUE q SET max_age = 1d", invalidRequest},
 				{"CREATE QUEUE q SET on_full = 'REJECT'", invalidRequest},
 				{"CREATE QUEUE q SET retry_delay_min = 2s, retry_delay_max = 1s", invalidValue},
-				{"CREATE QUEUE q SET completed_max_age = -1s", invalidValue},
-				{"CREATE QUEUE q SET completed_max_age = NULL", invalidValue},
-				{"CREATE QUEUE q SET completed_max_bytes = 1023KiB", invalidValue},
-				{"CREATE QUEUE q SET completed_max_bytes = NULL", invalidValue},
+				{"CREATE QUEUE q SET completed_max_age = 1h", invalidRequest},
+				{"CREATE QUEUE q SET completed_max_bytes = 1MiB", invalidRequest},
 			} {
 				cl.execDDLFails(t, f.want, sqlStep(f.sql))
 			}
@@ -139,8 +137,6 @@ func TestQueueStreamDDLCreate(t *testing.T) {
 			cl.execDDL(t,
 				sqlStep("ALTER QUEUE payment_retries SET dead_letter_max_bytes_per_tenant = 2MiB"),
 				sqlStep("ALTER QUEUE payment_retries SET dead_letter_max_bytes_per_tenant = NULL"),
-				sqlStep("CREATE QUEUE qc (a INT64) SET completed_max_age = 0s, completed_max_bytes = 1MiB"),
-				sqlStep("ALTER QUEUE qc SET completed_max_age = 3650d, completed_max_bytes = 16TiB"),
 			)
 		},
 	})
@@ -177,8 +173,6 @@ func TestQueueStreamDDLConsumers(t *testing.T) {
 			cl.execDDL(t,
 				sqlStep("ALTER CONSUMER billing SET max_delivering_per_tenant = 1, max_defer = 1000, dead_letter_max_age = NULL"),
 				sqlStep("ALTER CONSUMER listener SET max_delivering = 1"),
-				sqlStep("CREATE CONSUMER comp ON changed SET completed_max_age = 0s, completed_max_bytes = 1MiB"),
-				sqlStep("ALTER CONSUMER comp SET completed_max_age = 3650d, completed_max_bytes = 16TiB"),
 			)
 			for _, f := range []struct {
 				sql  string
@@ -194,10 +188,8 @@ func TestQueueStreamDDLConsumers(t *testing.T) {
 				{"CREATE CONSUMER c ON changed SET max_delivering = 10001", invalidValue},
 				{"CREATE CONSUMER c ON changed SET max_defer = 1001", invalidValue},
 				{"CREATE CONSUMER c ON changed START AT TIMESTAMP '2026-04-01 00:00:00'", invalidValue},
-				{"CREATE CONSUMER c ON changed SET completed_max_age = -1s", invalidValue},
-				{"CREATE CONSUMER c ON changed SET completed_max_age = NULL", invalidValue},
-				{"CREATE CONSUMER c ON changed SET completed_max_bytes = 1023KiB", invalidValue},
-				{"CREATE CONSUMER c ON changed SET completed_max_bytes = NULL", invalidValue},
+				{"CREATE CONSUMER c ON changed SET completed_max_age = 1h", invalidRequest},
+				{"CREATE CONSUMER c ON changed SET completed_max_bytes = 1MiB", invalidRequest},
 				{"ALTER CONSUMER billing SET max_delivering = 4", invalidRequest},
 				{"ALTER CONSUMER listener SET max_delivering_per_tenant = 4", invalidRequest},
 				{"ALTER CONSUMER listener SET start_at = 'EARLIEST'", invalidRequest},

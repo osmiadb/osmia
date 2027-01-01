@@ -201,7 +201,6 @@ var outboxCheckKinds = keys.NewTable(keys.Cases[outboxCheckKind]{
 	ControlState:      outboxCheckIgnore,
 	DatabaseId:        outboxCheckIgnore,
 	TenantStats:       outboxCheckIgnore,
-	CompletedEvent:    outboxCheckIgnore,
 	JobProgress:       outboxCheckIgnore,
 	TenantJob:         outboxCheckIgnore,
 	TableJobLease:     outboxCheckIgnore,

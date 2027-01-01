@@ -36,16 +36,18 @@ The specification is what a user or an operator can depend on. It exists because
 
 | Document | Contents |
 | --- | --- |
-| [Objects and namespaces](design/objects.ja.md) | Instances, namespaces and tenants, nominal types, Table, Stream, Queue, Consumer, and Schedule, the events that the DB emits by itself, and name uniqueness |
-| [Tables](design/tables.ja.md) | `CREATE TABLE`, trailing `TENANT KEY` and `SHARED` scopes, primary keys, constraints, links (`LINK ... [ENFORCED]`), indexes, generated columns, auto-increment, row `TTL` (including deadlines that follow links), and deleting the data of a table |
+| [Objects and namespaces](design/objects.ja.md) | Instances, namespaces and tenants, nominal types, `TABLE`, `EVENT`, `TASK`, `SCHEDULE` value type, Stream, Queue, Consumer, and Schedule, the events that the DB emits by itself, and name uniqueness |
+| [Tables](design/tables.ja.md) | `CREATE TABLE`, trailing `TENANT KEY` and `SHARED` scopes, primary keys, constraints, links (`LINK ... [ENFORCED]`), indexes, generated columns, auto-increment, row `TTL` (including deadlines that follow links), deleting a parent with many children, and deleting the data of a table |
+| [Events](design/events.ja.md) | `CREATE EVENT`, `ALTER EVENT`, immediately visible append-only logs, `EMIT INTO ... VALUES` and `EMIT INTO ... <query>`, the five system columns, `FROM <event>` range reads, and retention and capacity limits |
+| [Tasks](design/tasks.ja.md) | `CREATE TASK`, the task ledger and state machine, compensation and first-delivery snapshots, `CANCEL TASK` / `REDRIVE TASK` / `DISMISS TASK`, `ON EVENT` and `ON SCHEDULE` / `ON TABLE ... SCHEDULE`, the three capacity budgets, three-layer KV conflict rules, `receipt` and `guards`, `Pull` / `Consume` / `Renew`, fencing and purging, and cross-shard work patterns |
 | [Streams](design/streams.ja.md) | `CREATE STREAM`, `ALTER STREAM`, event structure, `EMIT` and `EMIT ASYNC INTO`, scheduled events, `CANCEL`, and reading streams |
 | [Queues](design/queues.ja.md) | `CREATE QUEUE`, `ALTER QUEUE`, single-object competing work queues, reading unsettled queue tasks (`unsettled_events(<queue>)`), pausing, and migrating a Queue to a Stream |
 | [Consumers](design/consumers.ja.md) | `CREATE CONSUMER` (`START AT`), event states and `receipt`, delivery and ordering, `ACK` / `NAK` / `DEFER` / `TERM`, reading unsettled events (`unsettled_events(<consumer>)`), the DLQ, `REDRIVE` and deletion, causal links (`_caused_by`), and pausing |
 | [Schedules](design/schedules.ja.md) | `CREATE SCHEDULE`, the contents of a tick, receiving and settling ticks, the rules of automatic firing (including skipping while the previous tick runs), `TRIGGER SCHEDULE`, pausing, cron expressions, and choosing the right mechanism |
-| [Types](design/types.ja.md) | The type system, `NULL`, literals, `CAST`, rules for each type, and nominal types (`CREATE TYPE`) and tenant types (`CREATE TENANT TYPE`) |
+| [Types](design/types.ja.md) | The type system, `NULL`, literals, `CAST`, rules for each type (including the `SCHEDULE` value type, cron expressions, and daylight saving time), and nominal types (`CREATE TYPE`) and tenant types (`CREATE TENANT TYPE`) |
 | [Expressions and functions](design/expressions.ja.md) | Operators, following links and multi-field projections, conditional expressions, nested results, parameter type inference, evaluation order, and built-in scalar, aggregate, and table-valued functions |
 | [SQL](design/sql.ja.md) | Syntax notation, lexical rules, list of SQL statements (including extensions) and how to send them, SQL scope, execution rules including named parameters, `OPTIONAL`, and `ORDER BY SWITCH`, `EXPLAIN`, statement results and `assert`, and upsert |
-| [Transactions](design/transactions.ja.md) | Serializable isolation, batch and interactive transactions (including read-only snapshots), conflicts, results, time, and idempotency keys |
+| [Transactions](design/transactions.ja.md) | Serializable isolation, batch and interactive transactions (including read-only snapshots), conflicts, results, time, cross-shard ordering (`stamp` and `after_stamp`), and idempotency keys |
 | [Tenants](design/tenants.ja.md) | Tenant types, `TENANT KEY`, and tenant IDs, design patterns for multiple tenant axes, data with no tenant, rules for transactions and credentials, and `TRUNCATE`, `PURGE`, and `FENCE` |
 | [Schema changes](design/schema-changes.ja.md) | DDL and transactions, online changes, converting column values, and drops |
 | [Jobs](design/jobs.ja.md) | Kinds of jobs, registration, background `UPDATE`, `DELETE`, and `INSERT ... SELECT`, states, and operations |
@@ -71,6 +73,6 @@ The specification is what a user or an operator can depend on. It exists because
 
 ## Reading order by reader
 
-* **If you want to use OsmiaDB:** Guarantees → Objects and namespaces → Tables → Streams → Queues → Consumers → Schedules → Types → Transactions → Tenants
+* **If you want to use OsmiaDB:** Guarantees → Objects and namespaces → Tables → Events → Tasks → Streams → Queues → Consumers → Schedules → Types → Transactions → Tenants
 * **If you want to operate OsmiaDB:** Guarantees → Operations → System views → High availability → Authentication and authorization → Limits and naming rules
 * **If you implement OsmiaDB:** Guarantees → Design principles → Internal architecture → each design document

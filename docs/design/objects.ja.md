@@ -63,13 +63,22 @@ Stream と Queue を流れる単位はどちらも型付き**イベント**（�
 * **ワーカー：** アプリのプロセスが gRPC の `Consume` で Consumer、Queue、または Schedule に接続したものである。1 つの Consumer、Queue、または Schedule に複数のワーカーをつなぐと、配信を分け合って並行に処理する。
 * **DLQ（Dead Letter Queue）：** Consumer ごと、Queue ごと、および Schedule ごとに自動で用意される毒イベントの隔離領域である。再配信・先送りの上限を超えたイベントや `TERM` されたイベントが元の型付き列のまま移され、順序キーと処理中枠の詰まりを解きつつ SQL（`dead_letters()`）での調査と `REDRIVE FROM dead_letters()` による再投入を可能にする（[DLQ](consumers.ja.md#dlq)）。
 
+## `TABLE`・`EVENT`・`TASK` と `SCHEDULE` 値型
+
+`EVENT` と `TASK` が使えるようになった後に新しく作るものには、この節のモデルを使う。Stream・Queue・Consumer・Schedule は移行の間だけ残り、[ロードマップ](../roadmap.ja.md)の Milestone 52 と 56 で撤去する。
+
+新しい非同期・定期実行モデルでは、名前空間に置くデータ・処理オブジェクトを **[`TABLE`](tables.ja.md)**（現在の業務状態と長期保存する業務事実）、**[`EVENT`](events.ja.md)**（起きた出来事を即座に可視化する追記専用ログ）、**[`TASK`](tasks.ja.md)**（1 行が 1 つの仕事と結果を表す台帳・状態機械）の 3 種と名目型（`TYPE`）に整理し、繰り返し時刻の規則は独立オブジェクトではなく通常の列に格納できる組み込みの値型 **[`SCHEDULE`](types.ja.md#schedule)**（`cron(...)` / `every(...)`）で表す。
+
+* `EVENT` と `TASK` はカタログ上で `TABLE` とは独立したオブジェクト種別を持ち、宣言した `TENANT KEY (<列>)` の Tenant Shard（省略時は Global Shard）の単一区画に配置される。
+* `TASK` は直接の `INSERT INTO`、`ON EVENT` による背景の列写し、`ON TABLE ... SCHEDULE (<列>)` または Global の `ON SCHEDULE` による定期発火の 4 つの投入経路を 1 つの台帳モデルで扱い、進行中・失敗・補償・終結済みのすべてを通常の `SELECT ... FROM <task>` で参照できる。
+
 ## 名前の一意性
 
 オブジェクトの名前は、次の範囲で一意とする。名前に使える文字と長さの規則は、[名前の規則](limits.ja.md#名前の規則)にある。
 
 | オブジェクト | 一意性の範囲 |
 | --- | --- |
-| 名目型（`CREATE [TENANT] TYPE`）、テーブル、Stream、Queue、Consumer、Schedule | 名前空間の中で一意。種類が違っても、同じ名前は使えない。名目型には組み込みの型の名前（[`defs/sqltypes.txtpb`](../../defs/sqltypes.txtpb) の型名および `Nullable`。大文字と小文字を区別しない）も使えない（`INVALID_REQUEST`） |
+| 名目型（`CREATE [TENANT] TYPE`）、テーブル、[`EVENT`](events.ja.md)、[`TASK`](tasks.ja.md)、Stream、Queue、Consumer、Schedule | 名前空間の中で一意。種類が違っても、同じ名前は使えない。名目型には組み込みの型の名前（[`SCHEDULE`](types.ja.md#schedule) を含む [`defs/sqltypes.txtpb`](../../defs/sqltypes.txtpb) の型名および `Nullable`。大文字と小文字を区別しない）も使えない（`INVALID_REQUEST`） |
 | 列、リンク、制約 | 列とリンクはテーブル・Stream・Queue の中で同じ範囲で一意。制約もテーブル・Stream・Queue の中で一意（単一列の索引は独立した名前を持たず、対象の列で一意に決まる） |
 | ロール、トークン、トークン発行元 | インスタンスの中で一意。名前空間には属さない |
 

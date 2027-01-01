@@ -55,6 +55,8 @@ ALTER TOKEN ISSUER <発行元> SET <項目> = <値>, ...;
 
 ## 変更できるもの
 
+[`EVENT`](events.ja.md#変更削除権限観測) の即時変更（`ALTER EVENT <event> ...`：`SET` の 3 項目、および下の Stream と同じ範囲の即時オンライン変更）と、[`TASK`](tasks.ja.md#create-task) の即時変更（`ALTER TASK <task> ...`）および既存行の走査・バックフィルを伴うバックグラウンド変更（`START JOB ALTER TASK <task> <操作>`：主キーと中間句を除く列・索引・一意制約・`CHECK` 制約の追加や型変換で、`TABLE` と同じ基準で即時かジョブかが決まる。ただし `TASK` が `ON EVENT` で写している `EVENT` の列の削除・改名・型変更は `DEPENDENTS_EXIST` で拒否する）も、以下の規則に従う。
+
 ```sql
 ALTER TABLE <テーブル> <操作>;
 START JOB ALTER TABLE <テーブル> <操作>;
@@ -435,9 +437,13 @@ DROP { SCHEMA | TYPE | TABLE | STREAM | QUEUE | CONSUMER | SCHEDULE } [IF EXISTS
 
 * Consumer、Queue、または Schedule を削除すると（`DROP STREAM ... CASCADE` や `DROP SCHEMA ... CASCADE` で一緒に削除された場合も含む）、その対象を購読している `Consume` ストリームをエラー（`OBJECT_NOT_FOUND`、`objectType` はそれぞれ `"CONSUMER"`・`"QUEUE"`・`"SCHEDULE"`、`objectName` は `"<namespace>.<name>"`）で終了する。
 * 既定の名前空間 `public` と予約名前空間 `system` は削除できない。
-* 他のテーブル・Stream・Queue のリンク（既定の `LINK` および `LINK ... ENFORCED`）が指すテーブルの `DROP TABLE` と `DROP SCHEMA` は、カタログ内に存在しない対象テーブルを指す壊れた定義を残さないため、エラー（`DEPENDENTS_EXIST`）とする。`metadata` は、指しているリンクを `<名前空間>.<オブジェクト>.<リンク名>` で示す（[リンクの検査](tables.ja.md#リンクの検査)）。そのリンクを持つオブジェクトを同じ文（`DROP SCHEMA ... CASCADE`）が一緒に削除する場合は、成功する。それ以外では `CASCADE` を付けても同じであり、`CASCADE` は削除対象外のオブジェクトのリンクを勝手に削除しない。他の名前空間のテーブル・Stream・Queue の列が使っている名目型を含む名前空間の `DROP SCHEMA ... CASCADE` も、同様にエラー（`DEPENDENTS_EXIST`、`metadata` はその列を示す）とする。
-  * 理由：オブジェクトを削除する文が、削除対象の外にある別のオブジェクトの定義を黙って変えないようにするためである（[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)）。指しているリンク（`ALTER { TABLE | STREAM | QUEUE } ... DROP LINK`）またはそのオブジェクト・列を先に削除すれば、同じ `ExecuteCatalogTx` で削除できる。
+* 他のテーブル・[`EVENT`](events.ja.md)・[`TASK`](tasks.ja.md)・Stream・Queue のリンク（既定の `LINK` および `LINK ... ENFORCED`）が指すテーブルの `DROP TABLE` と `DROP SCHEMA` は、カタログ内に存在しない対象テーブルを指す壊れた定義を残さないため、エラー（`DEPENDENTS_EXIST`）とする。`metadata` は、指しているリンクを `<名前空間>.<オブジェクト>.<リンク名>` で示す（[リンクの検査](tables.ja.md#リンクの検査)）。そのリンクを持つオブジェクトを同じ文（`DROP SCHEMA ... CASCADE`）が一緒に削除する場合は、成功する。それ以外では `CASCADE` を付けても同じであり、`CASCADE` は削除対象外のオブジェクトのリンクを勝手に削除しない。他の名前空間のテーブル・`EVENT`・`TASK`・Stream・Queue の列が使っている名目型を含む名前空間の `DROP SCHEMA ... CASCADE` も、同様にエラー（`DEPENDENTS_EXIST`、`metadata` はその列を示す）とする。
+  * 理由：オブジェクトを削除する文が、削除対象の外にある別のオブジェクトの定義を黙って変えないようにするためである（[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)）。指しているリンク（`ALTER { TABLE | EVENT | TASK | STREAM | QUEUE } ... DROP LINK`）またはそのオブジェクト・列を先に削除すれば、同じ `ExecuteCatalogTx` で削除できる。
 * 未完了のジョブ（**DDL ジョブ、全テナント横断の DML ジョブ、非テナントの DML ジョブ、およびいずれかの Tenant Shard 上の単一テナント DML ジョブのすべて**。[枠](jobs.ja.md#枠)）が枠を使っているテーブル（`INSERT ... SELECT` の読む元と入れる先の両方を含む）や、そのようなオブジェクトを含む名前空間に対する `DROP` は、Meta Shard 上のジョブ記録およびデータシャード単位のテーブル枠リース（[整合性・性能・運用を支える内部設計と周辺部品](architecture.ja.md#整合性性能運用を支える内部設計と周辺部品)）によって検査し、既定でエラー（`JOB_IN_PROGRESS`）とする。`CASCADE` を付けた場合は（[`system.migrations`](migrations.ja.md#記録)に紐付くマイグレーションジョブが枠を使用中のときは `admin` ロールを必須とし）、Meta Shard 上の該当する未完了ジョブ（横断 DML ジョブでは `fence_seq` 停止確認バリアを含む）と各データシャード上の該当する未完了の単一パーティション DML ジョブ（`RUNNING`、`PAUSED`、`FAILED` のすべて）を `KILLED` に遷移させてそのジョブが保持していたすべての枠（削除されない相手側の枠を含む）を解放し、コミット時点で `table_job_lease` を保持していたすべての健全なデータシャードで削除カタログ版の Raft 適用（応答しないシャードがある場合は Schema Lease の満了）を確認してから成功を返す（`JB-3`、[状態と操作](jobs.ja.md#状態と操作)）。
+* **[`DROP EVENT`](events.ja.md#変更削除権限観測) と [`DROP TASK`](tasks.ja.md#利用者の文)：**
+  * `DROP EVENT [IF EXISTS] <event>` は、`CASCADE` 句を持たず、その `EVENT` を `ON EVENT` で購読している `TASK` が残っていれば `DEPENDENTS_EXIST` で拒否する（同じ `DROP SCHEMA ... CASCADE` で一緒に削除する場合を除く）。
+  * `DROP TASK [IF EXISTS] <task> [CASCADE]` は、`TASK` とその行・控え・写し位置・定期発火の記録を削除して有効な `receipt` を失効させ、接続中の `Consume` ストリームを `OBJECT_NOT_FOUND`（`objectType = "TASK"`）で終了する。未完了のジョブが枠を使っている `TASK` は `DROP TABLE` と同じく既定で `JOB_IN_PROGRESS`、`CASCADE` で強制終了して削除する。
+  * `ON TABLE <table> SCHEDULE (<列>)` または `CANCEL IF ABSENT (<リンク>)` を持つ `TASK` が参照している親テーブルの `DROP TABLE` と、その対象の列の削除・改名・型の変更は、その `TASK` が残っている間 `DEPENDENTS_EXIST` で拒否する（同じ `DROP SCHEMA ... CASCADE` で一緒に削除する場合を除く）。`EVENT` と `TASK` のそれ以外の既定の `LINK` が指すテーブルと列には、上の `TABLE` のリンクと同じ規則を当てる（改名はできる）。
 * 削除したものを取り消す仕組みは持たない。
 
 ### 領域の回収

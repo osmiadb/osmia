@@ -159,7 +159,7 @@ func TestSavepointRestoresWritesDeletesReadsSchemaEventsCountersAndAccounts(t *t
 	if err := tx.Put([]byte("k2"), []byte("v2")); err != nil {
 		t.Fatal(err)
 	}
-	if err := tx.PutOnCommit([]byte("k3"), []byte("1234"), func(time.Time) ([]byte, error) { return []byte("5678"), nil }); err != nil {
+	if err := tx.PutOnCommit([]byte("k3"), fixedTimeTemplate(t, []byte("12345678"), 0)); err != nil {
 		t.Fatal(err)
 	}
 	deleteRange(t, tx, []byte("r0"), []byte("r9"))
@@ -211,7 +211,6 @@ func TestSavepointRestoresWritesDeletesReadsSchemaEventsCountersAndAccounts(t *t
 	preReadsList := slices.Clone(tx.Reads())
 	preRevEncoded := preReadsList[2].ReverseRows().EncodedLen()
 	preDeletes := len(tx.writes.deletes)
-	prePutsOnCommit := tx.writes.putsOnCommit
 	preWroteCatalog := tx.WroteCatalog()
 	preEmits := tx.Emits()
 	preEventsBytes := tx.events.bytes
@@ -240,7 +239,7 @@ func TestSavepointRestoresWritesDeletesReadsSchemaEventsCountersAndAccounts(t *t
 	if err := tx.Put([]byte("kNew"), []byte("new-value")); err != nil {
 		t.Fatal(err)
 	}
-	if err := tx.PutOnCommit([]byte("k4"), []byte("abcd"), func(time.Time) ([]byte, error) { return []byte("efgh"), nil }); err != nil {
+	if err := tx.PutOnCommit([]byte("k4"), fixedTimeTemplate(t, []byte("abcdefgh"), 0)); err != nil {
 		t.Fatal(err)
 	}
 	deleteRange(t, tx, []byte("r0"), []byte("rz")) // subsumes prior [r0, r9)
@@ -303,15 +302,15 @@ func TestSavepointRestoresWritesDeletesReadsSchemaEventsCountersAndAccounts(t *t
 
 	sp.Rollback()
 
-	// Writes, deletes, stamps, putsOnCommit.
+	// Writes and deletes (including write.template restore).
 	if got := tx.Writes(); fmt.Sprint(got) != fmt.Sprint(preMuts) {
 		t.Fatalf("Writes() after Rollback = %v, want %v", got, preMuts)
 	}
 	if len(tx.writes.deletes) != preDeletes {
 		t.Fatalf("len(deletes) = %d, want %d", len(tx.writes.deletes), preDeletes)
 	}
-	if tx.writes.putsOnCommit != prePutsOnCommit {
-		t.Fatalf("putsOnCommit = %v, want %v", tx.writes.putsOnCommit, prePutsOnCommit)
+	if !tx.writes.writes["k3"].template.IsSome() {
+		t.Fatal("k3 write.template lost after Rollback")
 	}
 	if tx.Wrote([]byte("kNew")) || tx.Wrote([]byte("k4")) {
 		t.Fatal("new writes survived Rollback")
@@ -578,7 +577,7 @@ func TestSavepointDifferentialReplayMatchesDirectRun(t *testing.T) {
 			MaxInflight: opt.Some[uint64](1), AckWait: 300_000_000, MaxDeliver: 5, MaxDefer: catalog.ConsumerMaxDeferDefault,
 			RetryDelayMin: 5_000_000, RetryDelayMax: 300_000_000,
 		},
-		Anchor: catalog.StampAt(ids.EpochMicrosOf(time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC))),
+		Anchor: catalog.CommitTimeAt(ids.EpochMicrosOf(time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC))),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -658,7 +657,7 @@ func TestSavepointDifferentialReplayMatchesDirectRun(t *testing.T) {
 		if err := tx.Put([]byte("kDel"), []byte("gone-in-x")); err != nil {
 			t.Fatal(err)
 		}
-		if err := tx.PutOnCommit([]byte("kStamp"), []byte("1234"), func(time.Time) ([]byte, error) { return []byte("5678"), nil }); err != nil {
+		if err := tx.PutOnCommit([]byte("kStamp"), fixedTimeTemplate(t, []byte("12345678"), 0)); err != nil {
 			t.Fatal(err)
 		}
 		if err := tx.PutRow(rowKeyPrior, []byte("r1"), fromRows{def: def1}); err != nil {
@@ -741,7 +740,7 @@ func TestSavepointDifferentialReplayMatchesDirectRun(t *testing.T) {
 			if err := tx.Delete([]byte("k2")); err != nil {
 				t.Fatal(err)
 			}
-			if err := tx.PutOnCommit([]byte("kStamp2"), []byte("abcd"), func(time.Time) ([]byte, error) { return []byte("efgh"), nil }); err != nil {
+			if err := tx.PutOnCommit([]byte("kStamp2"), fixedTimeTemplate(t, []byte("abcdefgh"), 0)); err != nil {
 				t.Fatal(err)
 			}
 			if err := tx.PutRow(rowKeyNew, []byte("r2"), fromRows{def: def1}); err != nil {

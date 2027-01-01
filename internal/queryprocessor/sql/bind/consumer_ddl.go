@@ -134,7 +134,7 @@ func (b ddlBinder) bindCreateConsumer(s *syntax.CreateConsumer) (Statement, erro
 		if err != nil {
 			return nil, err
 		}
-		def.Start = catalog.StartTime{At: ids.EpochMicros(ts.Micros())}
+		def.Start = catalog.StartTime{At: ids.EpochMicros(ts.Micros()), CommittedAt: catalog.PendingCommitTime()}
 	}
 	if err := setConsumer(def, values); err != nil {
 		return nil, err

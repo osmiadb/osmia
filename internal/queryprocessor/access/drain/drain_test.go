@@ -254,7 +254,7 @@ func TestCheckPromotesDueScheduledEvents(t *testing.T) {
 	// not take the due event, even when the current clock is before At.
 	rStart := newMemReader(now)
 	cStart := memCatalog{descs: map[catalog.ObjectID]catalog.Descriptor{}}
-	streamWithConsumer(rStart, cStart, 10, 21, catalog.StartTime{At: nowMicros + 10, Decision: catalog.StartDecisionCompares})
+	streamWithConsumer(rStart, cStart, 10, 21, catalog.StartTime{At: nowMicros + 10, CommittedAt: catalog.CommitTimeAt(nowMicros + 9)})
 	rStart.kv[string(dueKey)] = nil
 	putStreamStats(t, rStart, 10, kt, streamkey.StreamTenantStats{ScheduledCount: 1, NextScheduledAt: nowMicros})
 	if err := Check(rStart, cStart, nil, tn); err != nil {
@@ -265,7 +265,7 @@ func TestCheckPromotesDueScheduledEvents(t *testing.T) {
 	// event even when the current clock is before At.
 	rPast := newMemReader(now)
 	cPast := memCatalog{descs: map[catalog.ObjectID]catalog.Descriptor{}}
-	streamWithConsumer(rPast, cPast, 10, 22, catalog.StartTime{At: nowMicros + 10, Decision: catalog.StartDecisionTakesLater})
+	streamWithConsumer(rPast, cPast, 10, 22, catalog.StartTime{At: nowMicros + 10, CommittedAt: catalog.CommitTimeAt(nowMicros + 10)})
 	rPast.kv[string(dueKey)] = nil
 	putStreamStats(t, rPast, 10, kt, streamkey.StreamTenantStats{ScheduledCount: 1, NextScheduledAt: nowMicros})
 	wantNotDrained(t, "saved TakesLater=true ignores current clock", Check(rPast, cPast, nil, tn), "pending", 1)

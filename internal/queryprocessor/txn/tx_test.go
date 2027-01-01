@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -922,17 +923,28 @@ func TestScanReverseMergesBufferedWritesAndRecordsReads(t *testing.T) {
 	}
 }
 
+func fixedTimeTemplate(t *testing.T, placeholder []byte, off int) commitrequest.ValueTemplate {
+	t.Helper()
+	tmpl, err := commitrequest.NewValueTemplate(placeholder, commitrequest.FillSpan{
+		Offset: off,
+		Len:    8,
+		Value:  commitrequest.FillCommitTimeMicrosLE64,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tmpl
+}
+
 // A put of PutOnCommit reads as its placeholder in the transaction, counts
-// the size of its placeholder, and gives the entry one put of the key whose
-// value the Finalize of the request fills with the value of the commit time.
+// the size of its placeholder, and emits one CommitFill for the key without a
+// duplicate TablePut in req.Mutations.
 func TestAPutOnCommitWritesTheValueOfTheCommitTime(t *testing.T) {
 	key, other := catalog.DescriptorKey(9), catalog.DescriptorKey(10)
 	placeholder := []byte("12345678")
-	encode := func(at time.Time) ([]byte, error) {
-		return binary.BigEndian.AppendUint64(nil, uint64(at.UnixMicro())), nil
-	}
+	tmpl := fixedTimeTemplate(t, placeholder, 0)
 	tx := New(newSnapshot(1), &counter{}, request(t))
-	if err := tx.PutOnCommit(key, placeholder, encode); err != nil {
+	if err := tx.PutOnCommit(key, tmpl); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Put(other, []byte("v")); err != nil {
@@ -946,84 +958,116 @@ func TestAPutOnCommitWritesTheValueOfTheCommitTime(t *testing.T) {
 	}
 	recount(t, "a put on the commit", tx)
 	req, failure, err := tx.Request()
-	if err != nil || failure != nil || req.Finalize == nil {
-		t.Fatalf("Request = %v, %v, with Finalize %v, want a Finalize", failure, err, req.Finalize != nil)
+	if err != nil || failure != nil {
+		t.Fatalf("Request = %v, %v, want nil", failure, err)
+	}
+	if req.Finalize != nil {
+		t.Fatal("Request with PutOnCommit set Finalize, want declarative CommitFills")
 	}
 	if !req.CatalogChange.IsSome() {
 		t.Error("the request of a put of a descriptor does not change the catalog")
 	}
-	at := time.UnixMicro(1_700_000_000_123_456)
-	more, err := req.Finalize(commitrequest.Finalized{CommitTime: at})
-	if err != nil || len(more) != 0 {
-		t.Fatalf("Finalize = %v, %v, want no mutation", more, err)
+	if len(req.CommitFills) != 1 || !bytes.Equal(req.CommitFills[0].Key, key) {
+		t.Fatalf("req.CommitFills = %+v, want single fill for %x", req.CommitFills, key)
 	}
-	want, _ := encode(at)
-	var puts int
 	for _, m := range req.Mutations {
 		if p, ok := m.(logentry.TablePut); ok && bytes.Equal(p.Key, key) {
-			puts++
-			if !bytes.Equal(p.Value, want) {
-				t.Errorf("the put of the key has %x after Finalize, want %x", p.Value, want)
-			}
+			t.Errorf("req.Mutations also contains TablePut for CommitFill key %x", key)
 		}
 	}
-	if puts != 1 {
-		t.Errorf("the request has %d puts of the key, want 1", puts)
+	at := ids.EpochMicros(1_700_000_000_123_456)
+	got, err := req.CommitFills[0].Template.Materialize(at, commitrequest.CommitPos{})
+	if err != nil {
+		t.Fatalf("Materialize: %v", err)
+	}
+	want := binary.LittleEndian.AppendUint64(nil, uint64(at))
+	if !bytes.Equal(got, want) {
+		t.Errorf("Materialize = %x, want %x", got, want)
 	}
 	if v, _, _ := tx.Lookup(key); !bytes.Equal(v, placeholder) {
-		t.Errorf("Finalize changed the write of the transaction to %q", v)
+		t.Errorf("Materialize changed the write of the transaction to %q", v)
 	}
 }
 
-// A later write of the key replaces a put of PutOnCommit, and a value of
-// another length at the commit fails the commit.
+// A later write of the key replaces a put of PutOnCommit, and PutOnCommit
+// rejects uninitialized or variable-length templates before mutating tx.
 func TestAPutOnCommitKeepsItsSize(t *testing.T) {
 	key := catalog.DescriptorKey(9)
 	tx := New(newSnapshot(1), &counter{}, request(t))
-	if err := tx.PutOnCommit(key, []byte("1234"), func(time.Time) ([]byte, error) { return []byte("x"), nil }); err != nil {
+	if err := tx.PutOnCommit(key, fixedTimeTemplate(t, []byte("12345678"), 0)); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Put(key, []byte("v")); err != nil {
 		t.Fatal(err)
 	}
-	if req, _, err := tx.Request(); err != nil || req.Finalize != nil {
-		t.Fatalf("Request after a put over the put on the commit = %v, with Finalize %v, want none", err, req.Finalize != nil)
+	if req, _, err := tx.Request(); err != nil || len(req.CommitFills) != 0 || req.Finalize != nil {
+		t.Fatalf("Request after a put over the put on the commit = %v, fills=%d, finalize=%v, want none", err, len(req.CommitFills), req.Finalize != nil)
 	}
 
 	tx = New(newSnapshot(1), &counter{}, request(t))
-	if err := tx.PutOnCommit(key, []byte("1234"), func(time.Time) ([]byte, error) { return []byte("12345"), nil }); err != nil {
+	if err := tx.PutOnCommit(key, commitrequest.ValueTemplate{}); err == nil {
+		t.Error("PutOnCommit accepted zero ValueTemplate")
+	}
+	varLenTmpl, err := commitrequest.NewValueTemplate([]byte{1}, commitrequest.FillSpan{
+		Offset: 0,
+		Len:    1,
+		Value:  commitrequest.FillCommitTimeProtoInt64,
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
-	req, _, err := tx.Request()
-	if err != nil || req.Finalize == nil {
-		t.Fatalf("Request = %v, with Finalize %v", err, req.Finalize != nil)
+	if err := tx.PutOnCommit(key, varLenTmpl); err == nil {
+		t.Error("PutOnCommit accepted variable-length ValueTemplate (PlaceholderLen != MaxEncodedLen)")
 	}
-	if _, err := req.Finalize(commitrequest.Finalized{CommitTime: time.Unix(1, 0)}); err == nil {
-		t.Error("Finalize took a value longer than its placeholder")
+	if !tx.WroteNothing() || tx.acct.Writes() != 0 {
+		t.Errorf("rejected PutOnCommit mutated tx: wrote=%v bytes=%d", !tx.WroteNothing(), tx.acct.Writes())
 	}
 }
 
-// The Finalize of a request fills the puts of PutOnCommit of the mutations
-// that BuildAgain built again.
+// BuildAgain emits the CommitFill template of PutOnCommit cleanly and
+// CatalogChange distinguishes catalog-key fills from non-catalog data fills.
 func TestAPutOnCommitFillsTheMutationsBuiltAgain(t *testing.T) {
-	key := []byte("\x7fk")
+	dataKey := []byte("\x00data-fill")
+	tmpl := fixedTimeTemplate(t, []byte("........"), 0)
 	tx := New(newSnapshot(3), &counter{}, request(t))
-	if err := tx.PutOnCommit(key, []byte("....."), func(at time.Time) ([]byte, error) { return []byte(at.UTC().Format("05.00")), nil }); err != nil {
+	if err := tx.PutOnCommit(dataKey, tmpl); err != nil {
 		t.Fatal(err)
 	}
 	req, _, err := tx.Request()
-	if err != nil || req.Finalize == nil {
-		t.Fatalf("Request = %v, with Finalize %v", err, req.Finalize != nil)
+	if err != nil || len(req.CommitFills) != 1 || req.Finalize != nil {
+		t.Fatalf("Request = %v, fills=%d, finalize=%v", err, len(req.CommitFills), req.Finalize != nil)
+	}
+	if req.CatalogChange.IsSome() {
+		t.Fatalf("non-catalog CommitFill key %x set req.CatalogChange", dataKey)
 	}
 	again, err := tx.BuildAgain(req, newSnapshot(9), catalog.NewVersions().Take(6), shapes{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := again.Finalize(commitrequest.Finalized{CommitTime: time.Unix(7, 0)}); err != nil {
+	if len(again.Mutations) != 0 || len(again.CommitFills) != 1 || !bytes.Equal(again.CommitFills[0].Key, dataKey) {
+		t.Fatalf("BuildAgain mutations=%+v fills=%+v, want 0 mutations and 1 fill", again.Mutations, again.CommitFills)
+	}
+	at := ids.EpochMicros(7_000_000)
+	got, err := again.CommitFills[0].Template.Materialize(at, commitrequest.CommitPos{})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if len(again.Mutations) != 1 || !bytes.Equal(again.Mutations[0].(logentry.TablePut).Value, []byte("07.00")) {
-		t.Errorf("the mutations built again are %+v after Finalize, want the put of 07.00", again.Mutations)
+	want := binary.LittleEndian.AppendUint64(nil, uint64(at))
+	if !bytes.Equal(got, want) {
+		t.Errorf("Materialize after BuildAgain = %x, want %x", got, want)
+	}
+
+	catKey := catalog.DescriptorKey(42)
+	catTx := New(newSnapshot(3), &counter{}, request(t))
+	if err := catTx.PutOnCommit(catKey, tmpl); err != nil {
+		t.Fatal(err)
+	}
+	catReq, _, err := catTx.Request()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !catReq.CatalogChange.IsSome() {
+		t.Fatalf("catalog CommitFill key %x did not set req.CatalogChange", catKey)
 	}
 }
 

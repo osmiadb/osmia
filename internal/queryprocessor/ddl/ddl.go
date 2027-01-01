@@ -32,8 +32,8 @@ package ddl
 
 import (
 	"strings"
-	"time"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -63,13 +63,12 @@ type Txn interface {
 	// caller does not change them after the call. It fails with TX_TOO_LARGE
 	// when the writes of the transaction would grow over their limit.
 	Put(key, value []byte) error
-	// PutOnCommit writes placeholder at key, as Put does, and makes the
-	// commit write the value that encode gives from the commit time in its
-	// place. encode gives a value of the length of placeholder. The
-	// statements of the transaction read placeholder. It fails with
-	// TX_TOO_LARGE when the writes of the transaction would grow over their
-	// limit.
-	PutOnCommit(key, placeholder []byte, encode func(commitTime time.Time) ([]byte, error)) error
+	// PutOnCommit writes tmpl.Placeholder() at key, as Put does, and emits
+	// tmpl as a CommitFill at commit time in place of a TablePut. tmpl must
+	// be valid and fixed-size. The statements of the transaction read the
+	// placeholder. It fails with TX_TOO_LARGE when the writes of the
+	// transaction would grow over their limit.
+	PutOnCommit(key []byte, tmpl commitrequest.ValueTemplate) error
 	// Delete removes key. It fails with TX_TOO_LARGE when the writes of the
 	// transaction would grow over their limit.
 	Delete(key []byte) error
@@ -187,10 +186,10 @@ func checkColumnTypes(t *catalog.Table) error {
 // the change of the size of the definition, as catalog.CheckGrowth checks.
 // Nothing is written when a limit fails.
 //
-// A Schedule with an anchor at the commit, or a Consumer with a START AT
-// TIMESTAMP decision at the commit, goes through PutOnCommit: the commit
-// writes the definition with its commit-time value in that fixed-size field,
-// so the definition has the size that the limits checked.
+// A Schedule with a pending anchor, or a Consumer with a pending START AT
+// TIMESTAMP commit time, goes through PutOnCommit: the commit writes the
+// definition with its commit-time value in that fixed-size field, so the
+// definition has the size that the limits checked.
 func putDefinition(tx Txn, d catalog.Descriptor, name string) error {
 	return putNamed(tx, d, qualifiedIdent(name))
 }
@@ -204,9 +203,18 @@ func putNamed(tx Txn, d catalog.Descriptor, name dberr.Ident) error {
 // catalog.CheckDefinition fails so callers that do not already hold the name
 // avoid scanning catalog names on the common path.
 func putWithLazyName(tx Txn, d catalog.Descriptor, resolveName func() (dberr.Ident, error)) error {
-	descriptor, err := catalog.EncodeDescriptor(d)
+	tmpl, fills, err := catalog.EncodeDescriptorCommitFill(d)
 	if err != nil {
 		return err
+	}
+	var descriptor []byte
+	if fills {
+		descriptor = tmpl.Placeholder()
+	} else {
+		descriptor, err = catalog.EncodeDescriptor(d)
+		if err != nil {
+			return err
+		}
 	}
 	if err := catalog.CheckDefinition(d, dberr.Ident{}, descriptor); err != nil {
 		name, rerr := resolveName()
@@ -234,17 +242,8 @@ func putWithLazyName(tx Txn, d catalog.Descriptor, resolveName func() (dberr.Ide
 	if err := catalog.CheckGrowth(before, after); err != nil {
 		return err
 	}
-	if c, ok := d.(*catalog.Consumer); ok && c.StampsAtCommit() {
-		c = c.Clone()
-		return tx.PutOnCommit(key, descriptor, func(commitTime time.Time) ([]byte, error) {
-			return catalog.EncodeDescriptor(c.AtCommit(commitTime))
-		})
-	}
-	if s, ok := d.(*catalog.Schedule); ok && s.StampsAtCommit() {
-		s = s.Clone()
-		return tx.PutOnCommit(key, descriptor, func(commitTime time.Time) ([]byte, error) {
-			return catalog.EncodeDescriptor(s.AtCommit(commitTime))
-		})
+	if fills {
+		return tx.PutOnCommit(key, tmpl)
 	}
 	return tx.Put(key, descriptor)
 }

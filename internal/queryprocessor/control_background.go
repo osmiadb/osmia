@@ -4,13 +4,10 @@ import (
 	"context"
 	"errors"
 
-	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
-	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
@@ -76,23 +73,11 @@ func setBackgroundPausedOnce(p *Processor, ctx context.Context, pause bool, clas
 			return ControlResult{}, 0, abort(tx, err)
 		}
 	}
-	provisional := state
-	if pause {
-		// EncodeControlState requires BackgroundPausedAtMicros whenever
-		// BackgroundPaused is true; stampControlSend overwrites this put with
-		// the commit time inside req.Finalize.
-		provisional.BackgroundPaused = true
-		provisional.BackgroundPausedAtMicros = opt.Some(ids.EpochMicros(0))
-	} else {
-		provisional.BackgroundPaused = false
-		provisional.BackgroundPausedAtMicros = opt.None[ids.EpochMicros]()
-		provisional.ScheduleResumeMicros = opt.Some(ids.EpochMicros(0))
-	}
-	value, err := catalog.EncodeControlState(provisional)
+	tmpl, err := catalog.EncodeControlStateCommitFill(state, pause)
 	if err != nil {
 		return ControlResult{}, 0, abort(tx, err)
 	}
-	if err := tx.Put(keyspace.ControlStateKey(), value); err != nil {
+	if err := tx.PutOnCommit(keyspace.ControlStateKey(), tmpl); err != nil {
 		return ControlResult{}, 0, abort(tx, err)
 	}
 	audits, err := buildBatchAudit(p, []*syntax.Parsed{parsed}, tenant.Key{})
@@ -105,42 +90,9 @@ func setBackgroundPausedOnce(p *Processor, ctx context.Context, pause bool, clas
 		privileges: []idempotency.PrivilegeEntry{idempotency.AdminPrivilege()},
 		audits:     audits,
 	}
-	cr, err := p.commitCatalog(ctx, tx, stampControlSend(p.adj.Commit, state, pause), controlDiskFullPolicy(class), ca, commitEffects{})
+	cr, err := p.commitCatalog(ctx, tx, p.adj.Commit, controlDiskFullPolicy(class), ca, commitEffects{})
 	if err != nil {
 		return ControlResult{}, 0, err
 	}
 	return ControlResult{Changed: true}, cr.catalogVersion, nil
-}
-
-// stampControlSend wraps next so req.Finalize appends a second put of
-// control_state stamped with the commit time of the entry.
-func stampControlSend(next send, base catalog.ControlState, pause bool) send {
-	return func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
-		prev := req.Finalize
-		req.Finalize = func(f commitrequest.Finalized) ([]logentry.Mutation, error) {
-			var more []logentry.Mutation
-			if prev != nil {
-				var err error
-				if more, err = prev(f); err != nil {
-					return nil, err
-				}
-			}
-			stamped := base
-			at := ids.EpochMicrosOf(f.CommitTime)
-			if pause {
-				stamped.BackgroundPaused = true
-				stamped.BackgroundPausedAtMicros = opt.Some(at)
-			} else {
-				stamped.BackgroundPaused = false
-				stamped.BackgroundPausedAtMicros = opt.None[ids.EpochMicros]()
-				stamped.ScheduleResumeMicros = opt.Some(at)
-			}
-			value, err := catalog.EncodeControlState(stamped)
-			if err != nil {
-				return nil, err
-			}
-			return append(more, logentry.TablePut{Key: keyspace.ControlStateKey(), Value: value}), nil
-		}
-		return next(ctx, req)
-	}
 }

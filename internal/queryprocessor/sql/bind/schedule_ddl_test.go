@@ -25,7 +25,7 @@ func newSchedulesCatalog() schedulesCatalog {
 			TimeZone:       "Asia/Tokyo",
 			MaxSizeBytes:   64 << 20,
 			PausedAt:       opt.Some[ids.EpochMicros](20),
-			Anchor:         catalog.StampAt(ids.EpochMicros(10)),
+			Anchor:         catalog.CommitTimeAt(ids.EpochMicros(10)),
 			DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](1), AckWait: 300_000_000, MaxDeliver: 5, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 5_000_000, RetryDelayMax: 60_000_000},
 		},
 	}

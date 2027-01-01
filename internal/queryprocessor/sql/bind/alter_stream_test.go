@@ -297,7 +297,7 @@ func TestCreateConsumerFormsDecideTheInflightSetting(t *testing.T) {
 		{"CREATE CONSUMER c ON paid START AT EARLIEST", opt.Some[uint64](16), opt.None[uint64](), catalog.StartEarliest{}, 100},
 		{"CREATE CONSUMER c ON changed START AT LATEST", opt.None[uint64](), opt.Some[uint64](16), catalog.StartLatest{}, 100},
 		{"CREATE CONSUMER c ON changed SET max_delivering = 9, max_defer = 3", opt.None[uint64](), opt.Some[uint64](9), catalog.StartLatest{}, 3},
-		{"CREATE CONSUMER c ON changed START AT TIMESTAMP '1970-01-01T00:00:02Z'", opt.None[uint64](), opt.Some[uint64](16), catalog.StartTime{At: 2_000_000}, 100},
+		{"CREATE CONSUMER c ON changed START AT TIMESTAMP '1970-01-01T00:00:02Z'", opt.None[uint64](), opt.Some[uint64](16), catalog.StartTime{At: 2_000_000, CommittedAt: catalog.PendingCommitTime()}, 100},
 	} {
 		s, err := bindIn(t, tc.sql, c, c)
 		if err != nil {

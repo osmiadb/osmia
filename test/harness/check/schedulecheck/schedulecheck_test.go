@@ -221,7 +221,7 @@ func (h *schedHist) commitDef(at time.Time, d catalog.Schedule, st *streamkey.Sc
 // create creates the Schedule at the time at.
 func (h *schedHist) create(at time.Time) {
 	d := h.def
-	d.Anchor = catalog.StampAt(ids.EpochMicrosOf(at))
+	d.Anchor = catalog.CommitTimeAt(ids.EpochMicrosOf(at))
 	h.commitDef(at, d, nil)
 }
 
@@ -366,7 +366,7 @@ func (h *schedHist) ends() {
 // resume resumes the Schedule at the time at, with the anchor anchor.
 func (h *schedHist) resume(at, anchor time.Time) {
 	d := h.def
-	d.PausedAt, d.Anchor = opt.None[ids.EpochMicros](), catalog.StampAt(ids.EpochMicrosOf(anchor))
+	d.PausedAt, d.Anchor = opt.None[ids.EpochMicros](), catalog.CommitTimeAt(ids.EpochMicrosOf(anchor))
 	h.commitDef(at, d, nil)
 }
 
@@ -852,7 +852,7 @@ func TestScheduleCheckBackgroundPauseLiquidationAndResumeBaseline(t *testing.T) 
 		})
 		alt := h.def
 		alt.Cron = "*/2 * * * *"
-		alt.Anchor = catalog.StampAt(ids.EpochMicrosOf(h.at(4, 30)))
+		alt.Anchor = catalog.CommitTimeAt(ids.EpochMicrosOf(h.at(4, 30)))
 		h.commitDef(h.at(4, 30), alt, nil)
 		if vs := h.violations(""); len(vs) != 0 {
 			t.Fatalf("unexpected violations on ALTER SCHEDULE while background paused: %v", vs)
@@ -875,7 +875,7 @@ func TestScheduleCheckBackgroundPauseLiquidationAndResumeBaseline(t *testing.T) 
 		})
 		alt := h.def
 		alt.Cron = "*/2 * * * *"
-		alt.Anchor = catalog.StampAt(ids.EpochMicrosOf(h.at(4, 30)))
+		alt.Anchor = catalog.CommitTimeAt(ids.EpochMicrosOf(h.at(4, 30)))
 		bad := st
 		bad.LastScheduledMicros = ids.EpochMicros(h.at(4, 0).UnixMicro())
 		bad.SkippedMissedCount = 4
@@ -894,7 +894,7 @@ func TestScheduleCheckBackgroundPauseLiquidationAndResumeBaseline(t *testing.T) 
 			t.Run(name, func(t *testing.T) {
 				h := newSchedHist(t)
 				d := h.def
-				d.Anchor = catalog.StampAt(ids.EpochMicrosOf(h.at(0, 10)))
+				d.Anchor = catalog.CommitTimeAt(ids.EpochMicrosOf(h.at(0, 10)))
 				h.def = d
 				h.entry(string(shardmap.MetaID), h.at(0, 10), -1, ApplyChanges{
 					ScheduleNames: map[string]catalog.ObjectID{"s": cronSchedID},
@@ -940,7 +940,7 @@ func TestScheduleCheckBackgroundPauseLiquidationAndResumeBaseline(t *testing.T) 
 				h.settle(first[0], false)
 				alt := h.def
 				alt.Cron = "*/2 * * * *"
-				alt.Anchor = catalog.StampAt(ids.EpochMicrosOf(h.at(2, 30)))
+				alt.Anchor = catalog.CommitTimeAt(ids.EpochMicrosOf(h.at(2, 30)))
 				h.entry(string(shardmap.MetaID), h.at(2, 30), -1, ApplyChanges{
 					Schedules: map[catalog.ObjectID]*catalog.Schedule{cronSchedID: &alt},
 				})
@@ -983,7 +983,7 @@ func TestScheduleCheckBackgroundPauseLiquidationAndResumeBaseline(t *testing.T) 
 				h.pause(h.at(0, 30), -1, 0)
 				res := h.def
 				res.PausedAt = opt.None[ids.EpochMicros]()
-				res.Anchor = catalog.StampAt(ids.EpochMicrosOf(h.at(2, 10)))
+				res.Anchor = catalog.CommitTimeAt(ids.EpochMicrosOf(h.at(2, 10)))
 				h.entry(string(shardmap.MetaID), h.at(2, 10), -1, ApplyChanges{
 					Schedules: map[catalog.ObjectID]*catalog.Schedule{cronSchedID: &res},
 				})
@@ -1017,7 +1017,7 @@ func TestScheduleCheckBackgroundPauseLiquidationAndResumeBaseline(t *testing.T) 
 	t.Run("create sync moving last_scheduled with 0 due times reports CR-3", func(t *testing.T) {
 		h := newSchedHist(t)
 		d := h.def
-		d.Anchor = catalog.StampAt(ids.EpochMicrosOf(h.at(0, 10)))
+		d.Anchor = catalog.CommitTimeAt(ids.EpochMicrosOf(h.at(0, 10)))
 		h.def = d
 		h.entry(string(shardmap.MetaID), h.at(0, 10), -1, ApplyChanges{
 			ScheduleNames: map[string]catalog.ObjectID{"s": cronSchedID},

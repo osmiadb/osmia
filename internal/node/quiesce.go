@@ -7,7 +7,6 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -33,10 +32,7 @@ func ensureQuiesced(ctx context.Context, n *Node) error {
 		if state.BackgroundPaused {
 			return nil
 		}
-		provisional := state
-		provisional.BackgroundPaused = true
-		provisional.BackgroundPausedAtMicros = opt.Some(ids.EpochMicros(0))
-		provisionalVal, err := catalog.EncodeControlState(provisional)
+		tmpl, err := catalog.EncodeControlStateCommitFill(state, true)
 		if err != nil {
 			return err
 		}
@@ -44,20 +40,10 @@ func ensureQuiesced(ctx context.Context, n *Node) error {
 			Snapshot:           lsn,
 			Reads:              []commitrequest.Range{commitrequest.Point(key)},
 			Writes:             []commitrequest.Range{commitrequest.Point(key)},
-			Mutations:          []logentry.Mutation{logentry.TablePut{Key: key, Value: provisionalVal}},
+			CommitFills:        []commitrequest.CommitFill{{Key: key, Template: tmpl}},
 			BaseCatalogVersion: ids.CatalogVersion(catVer),
 			CatalogChange:      opt.Some(commitrequest.CatalogChange{}),
 			DiskFullPolicy:     commitrequest.DiskFullAllowInternal,
-			Finalize: func(f commitrequest.Finalized) ([]logentry.Mutation, error) {
-				stamped := state
-				stamped.BackgroundPaused = true
-				stamped.BackgroundPausedAtMicros = opt.Some(ids.EpochMicrosOf(f.CommitTime))
-				value, err := catalog.EncodeControlState(stamped)
-				if err != nil {
-					return nil, err
-				}
-				return []logentry.Mutation{logentry.TablePut{Key: key, Value: value}}, nil
-			},
 		}
 		var retry bool
 		_, err = (shardcommit.Committer{

@@ -165,55 +165,55 @@ func orZero[T any](v opt.Val[T]) T {
 	return x
 }
 
-// CommitStamp is a time of a definition that a transaction writes: a time
-// that is known, or the commit time of the transaction, which the commit
-// sets. The statements of the transaction read the stamp at the commit, so a
+// CommitTime is a time of a definition that a transaction writes: a known
+// commit time, or a pending commit time that the commit sets. Its zero value
+// is PendingCommitTime, so an unset CommitTime never silently means the Unix
+// epoch. The statements of the transaction read the pending CommitTime, so a
 // later statement of the same transaction that keeps the time also keeps the
-// time of the commit. No committed definition has a stamp at the commit.
-type CommitStamp struct {
-	at       ids.EpochMicros
-	atCommit bool
+// time of the commit. No committed definition has a pending CommitTime.
+type CommitTime struct {
+	known opt.Val[ids.EpochMicros]
 }
 
-// StampAt returns the stamp of the known time t.
-func StampAt(t ids.EpochMicros) CommitStamp { return CommitStamp{at: t} }
+// CommitTimeAt returns the known commit time t.
+func CommitTimeAt(t ids.EpochMicros) CommitTime { return CommitTime{known: opt.Some(t)} }
 
-// StampAtCommit returns the stamp that the commit of the transaction sets
-// to its commit time.
-func StampAtCommit() CommitStamp { return CommitStamp{atCommit: true} }
+// PendingCommitTime returns the pending commit time that the commit sets to
+// its commit time.
+func PendingCommitTime() CommitTime { return CommitTime{} }
 
-// Time returns the time of c. It returns false for a stamp at the commit.
-func (c CommitStamp) Time() (ids.EpochMicros, bool) { return c.at, !c.atCommit }
+// Time returns the known time of c, and false when c is pending.
+func (c CommitTime) Time() (ids.EpochMicros, bool) { return c.known.Get() }
 
-// AtCommit reports whether the commit sets the time of c.
-func (c CommitStamp) AtCommit() bool { return c.atCommit }
+// IsPending reports whether the commit sets the time of c.
+func (c CommitTime) IsPending() bool { return !c.known.IsSome() }
 
-// commit returns c with the commit time commitTime in the place of a stamp
-// at the commit.
-func (c CommitStamp) commit(commitTime time.Time) CommitStamp {
-	if c.atCommit {
-		return StampAt(ids.EpochMicrosOf(commitTime))
+// commit returns c with the commit time commitTime in place of a pending
+// commit time.
+func (c CommitTime) commit(commitTime time.Time) CommitTime {
+	if c.IsPending() {
+		return CommitTimeAt(ids.EpochMicrosOf(commitTime))
 	}
 	return c
 }
 
-// atCommitMicros is the time of a stamp at the commit in a message. A time
+// atCommitMicros is the wire placeholder of a pending commit time. A time
 // field of a message is fixed-size, so the definition with the commit time
-// has the size of the definition with the stamp at the commit.
+// has the same size as the definition with the pending placeholder.
 const atCommitMicros int64 = math.MinInt64
 
 // micros returns c as a message holds it.
-func (c CommitStamp) micros() int64 {
-	if c.atCommit {
-		return atCommitMicros
+func (c CommitTime) micros() int64 {
+	if t, ok := c.known.Get(); ok {
+		return int64(t)
 	}
-	return int64(c.at)
+	return atCommitMicros
 }
 
-// commitStamp returns the stamp that a message holds as micros.
-func commitStamp(micros int64) CommitStamp {
+// commitTimeFromMicros returns the CommitTime that a message holds as micros.
+func commitTimeFromMicros(micros int64) CommitTime {
 	if micros == atCommitMicros {
-		return StampAtCommit()
+		return PendingCommitTime()
 	}
-	return StampAt(ids.EpochMicros(micros))
+	return CommitTimeAt(ids.EpochMicros(micros))
 }

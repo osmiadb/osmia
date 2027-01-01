@@ -109,7 +109,7 @@ func TestTheDefinitionOfAConsumer(t *testing.T) {
 		Stream:       3,
 		StreamSchema: "public",
 		StreamName:   "log",
-		Start:        catalog.StartTime{At: 2_000_000},
+		Start:        catalog.StartTime{At: 2_000_000, CommittedAt: catalog.PendingCommitTime()},
 		DeliveryPolicy: catalog.DeliveryPolicy{
 			MaxInflight: opt.Some[uint64](16), AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault,
 			RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000,

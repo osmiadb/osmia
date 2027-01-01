@@ -617,16 +617,11 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, class bind
 	var (
 		paused   bool
 		tenanted bool
-		next     func(at ids.EpochMicros) catalog.Descriptor
-		// stamped is true when the definition takes the commit time: the
-		// paused time of a pause, and the anchor of a RESUME SCHEDULE.
-		stamped = pause
+		next     catalog.Descriptor
 	)
-	pausedAt := func(at ids.EpochMicros) opt.Val[ids.EpochMicros] {
-		if pause {
-			return opt.Some(at)
-		}
-		return opt.None[ids.EpochMicros]()
+	pausedAt := opt.None[ids.EpochMicros]()
+	if pause {
+		pausedAt = opt.Some(ids.EpochMicros(0))
 	}
 	switch d := d.(type) {
 	case *catalog.Consumer:
@@ -640,29 +635,22 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, class bind
 			return ControlResult{}, nil, 0, abort(tx, fmt.Errorf("the consumer %d reads the stream %d, which has no definition of a stream", d.ID, d.Stream))
 		}
 		tenanted = stream.Schema.HasTenant()
-		next = func(at ids.EpochMicros) catalog.Descriptor {
-			c := d.Clone()
-			c.PausedAt = pausedAt(at)
-			return c
-		}
+		c := d.Clone()
+		c.PausedAt = pausedAt
+		next = c
 	case *catalog.Queue:
 		paused, tenanted = d.PausedAt.IsSome(), d.Schema.HasTenant()
-		next = func(at ids.EpochMicros) catalog.Descriptor {
-			q := d.Clone()
-			q.PausedAt = pausedAt(at)
-			return q
-		}
+		q := d.Clone()
+		q.PausedAt = pausedAt
+		next = q
 	case *catalog.Schedule:
-		paused, stamped = d.PausedAt.IsSome(), true
-		keepAnchor := defectOn(defectResumeKeepsAnchor)
-		next = func(at ids.EpochMicros) catalog.Descriptor {
-			s := d.Clone()
-			s.PausedAt = pausedAt(at)
-			if !pause && !keepAnchor {
-				s.Anchor = catalog.StampAt(at)
-			}
-			return s
+		paused = d.PausedAt.IsSome()
+		s := d.Clone()
+		s.PausedAt = pausedAt
+		if !pause && !defectOn(defectResumeKeepsAnchor) {
+			s.Anchor = catalog.PendingCommitTime()
 		}
+		next = s
 	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Stream:
 		kind := controlObjectKind(t.object)
 		return ControlResult{}, nil, 0, abort(tx, fmt.Errorf("the name of the %s %d names no definition of a %s", kind, d.Object().ID, kind))
@@ -677,7 +665,7 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, class bind
 	if paused == pause {
 		return ControlResult{}, shards, snapCatalog, tx.Close()
 	}
-	if err := putPaused(tx, next, full, stamped); err != nil {
+	if err := putPaused(tx, next, full, pause); err != nil {
 		return ControlResult{}, nil, 0, abort(tx, err)
 	}
 	audits, err := buildBatchAudit(p, []*syntax.Parsed{parsed}, tenant.Key{})
@@ -719,29 +707,44 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, class bind
 // catalogMutator is the subset of a transaction used by putPaused to read,
 // size-check, and write catalog descriptors.
 type catalogMutator interface {
-	Time() time.Time
 	Lookup(key []byte) (value []byte, found bool, err error)
 	CatalogBytes() (int64, error)
 	Put(key, value []byte) error
-	PutOnCommit(key, placeholder []byte, encode func(commitTime time.Time) ([]byte, error)) error
+	PutOnCommit(key []byte, tmpl commitrequest.ValueTemplate) error
 }
 
-// putPaused writes the definition that next gives in tx, after it checks the
-// limits of one definition and of the catalog on it, as a DDL statement
-// checks a definition that it changes. next gives the definition with the
-// time at, in microseconds since the Unix epoch: the paused time of a
-// pause, or the anchor of a RESUME SCHEDULE. When stamped is true, the
-// definition gets the commit time: until the commit, the transaction holds
-// the definition with its own time, which encodes to the same length.
-func putPaused(tx catalogMutator, next func(at ids.EpochMicros) catalog.Descriptor, full dberr.Ident, stamped bool) error {
-	var at ids.EpochMicros
-	if stamped {
-		at = ids.EpochMicrosOf(tx.Time())
-	}
-	def := next(at)
-	value, err := catalog.EncodeDescriptor(def)
-	if err != nil {
-		return err
+// putPaused writes def in tx after checking the limits of one definition and
+// of the catalog on it, as a DDL statement checks a definition that it
+// changes. When pause is true, paused_at_micros is filled at commit time; when
+// pause is false, any pending commit time on def (such as Schedule.Anchor on
+// RESUME SCHEDULE) is filled at commit time.
+func putPaused(tx catalogMutator, def catalog.Descriptor, full dberr.Ident, pause bool) error {
+	var (
+		tmpl  commitrequest.ValueTemplate
+		fills bool
+		value []byte
+		err   error
+	)
+	if pause {
+		tmpl, err = catalog.EncodePausedDescriptorCommitFill(def)
+		if err != nil {
+			return err
+		}
+		fills = true
+		value = tmpl.Placeholder()
+	} else {
+		tmpl, fills, err = catalog.EncodeDescriptorCommitFill(def)
+		if err != nil {
+			return err
+		}
+		if fills {
+			value = tmpl.Placeholder()
+		} else {
+			value, err = catalog.EncodeDescriptor(def)
+			if err != nil {
+				return err
+			}
+		}
 	}
 	if err := catalog.CheckDefinition(def, full, value); err != nil {
 		return err
@@ -758,12 +761,10 @@ func putPaused(tx catalogMutator, next func(at ids.EpochMicros) catalog.Descript
 	if err := catalog.CheckGrowth(before, before+int64(len(value)-len(old))); err != nil {
 		return err
 	}
-	if !stamped {
-		return tx.Put(key, value)
+	if fills {
+		return tx.PutOnCommit(key, tmpl)
 	}
-	return tx.PutOnCommit(key, value, func(commitTime time.Time) ([]byte, error) {
-		return catalog.EncodeDescriptor(next(ids.EpochMicrosOf(commitTime)))
-	})
+	return tx.Put(key, value)
 }
 
 func controlPauseWord(pause bool) dberr.Msg {

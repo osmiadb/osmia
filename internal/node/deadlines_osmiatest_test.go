@@ -98,7 +98,7 @@ var deadlineCases = map[adjudicator.DeadlineKind]deadlineCase{
 	},
 	adjudicator.DeadlineScheduleFire: func(t *testing.T, n *Node, _ *background.Executor, clk *clock.Virtual) (time.Time, func() bool) {
 		s := pausedScheduleDef()
-		s.Cron, s.PausedAt, s.Anchor = "* * * * *", opt.None[ids.EpochMicros](), catalog.StampAt(ids.EpochMicrosOf(clk.WallNow().Time()))
+		s.Cron, s.PausedAt, s.Anchor = "* * * * *", opt.None[ids.EpochMicros](), catalog.CommitTimeAt(ids.EpochMicrosOf(clk.WallNow().Time()))
 		id := createSchedule(t, n, "tick", s)
 		at := clk.WallNow().Time().Truncate(time.Minute).Add(time.Minute)
 		return at, func() bool {

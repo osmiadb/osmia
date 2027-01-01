@@ -40,7 +40,7 @@ func TestCheckRunTransactionsChecksScheduleEnds(t *testing.T) {
 		ID:           schedID,
 		Cron:         "* * * * *",
 		TimeZone:     "UTC",
-		Anchor:       catalog.StampAt(ids.EpochMicrosOf(base)),
+		Anchor:       catalog.CommitTimeAt(ids.EpochMicrosOf(base)),
 		MaxSizeBytes: 64 << 20,
 		DeliveryPolicy: catalog.DeliveryPolicy{
 			MaxInflight:   opt.Some[uint64](1),
@@ -193,7 +193,7 @@ func TestBuildEpochCommitsAndCheckRunTransactionsQuiescePipeline(t *testing.T) {
 			ID:           schedID,
 			Cron:         "* * * * *",
 			TimeZone:     "UTC",
-			Anchor:       catalog.StampAt(ids.EpochMicrosOf(base)),
+			Anchor:       catalog.CommitTimeAt(ids.EpochMicrosOf(base)),
 			MaxSizeBytes: 64 << 20,
 			DeliveryPolicy: catalog.DeliveryPolicy{
 				MaxInflight:   opt.Some[uint64](1),

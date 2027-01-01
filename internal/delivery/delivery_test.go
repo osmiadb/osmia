@@ -140,7 +140,7 @@ func newFakeShards(t *testing.T) *fakeShards {
 	c := &catalog.Consumer{ID: fakeConsumerID, Stream: fakeStreamID, StreamSchema: catalog.PublicName, StreamName: "s", Start: catalog.StartLatest{}, DeliveryPolicy: policy, TenantDeliveryLimits: tenLimits}
 	schedPolicy := policy
 	schedPolicy.MaxInflight = opt.Some[uint64](1)
-	sc := &catalog.Schedule{ID: fakeSchedID, Cron: "* * * * *", TimeZone: "UTC", MaxSizeBytes: 64 << 20, Anchor: catalog.StampAt(ids.EpochMicros(1)), DeliveryPolicy: schedPolicy}
+	sc := &catalog.Schedule{ID: fakeSchedID, Cron: "* * * * *", TimeZone: "UTC", MaxSizeBytes: 64 << 20, Anchor: catalog.CommitTimeAt(ids.EpochMicros(1)), DeliveryPolicy: schedPolicy}
 	f.putObject(t, fakeStreamID, "s", s)
 	f.putObject(t, fakeConsumerID, "c", c)
 	f.putObject(t, fakeSchedID, "sc", sc)

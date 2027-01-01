@@ -130,61 +130,6 @@ func (PendingNullChange) EnumDescriptor() ([]byte, []int) {
 	return file_internal_v1_catalog_proto_rawDescGZIP(), []int{1}
 }
 
-// ConsumerStartAtDecision records the commit-time comparison for
-// CONSUMER_START_AT_TIME. PENDING is only valid inside an uncommitted
-// transaction placeholder and is replaced at commit time.
-type ConsumerStartAtDecision int32
-
-const (
-	ConsumerStartAtDecision_CONSUMER_START_AT_DECISION_UNSPECIFIED ConsumerStartAtDecision = 0
-	ConsumerStartAtDecision_CONSUMER_START_AT_DECISION_PENDING     ConsumerStartAtDecision = 1
-	ConsumerStartAtDecision_CONSUMER_START_AT_DECISION_TAKES_LATER ConsumerStartAtDecision = 2
-	ConsumerStartAtDecision_CONSUMER_START_AT_DECISION_COMPARES    ConsumerStartAtDecision = 3
-)
-
-// Enum value maps for ConsumerStartAtDecision.
-var (
-	ConsumerStartAtDecision_name = map[int32]string{
-		0: "CONSUMER_START_AT_DECISION_UNSPECIFIED",
-		1: "CONSUMER_START_AT_DECISION_PENDING",
-		2: "CONSUMER_START_AT_DECISION_TAKES_LATER",
-		3: "CONSUMER_START_AT_DECISION_COMPARES",
-	}
-	ConsumerStartAtDecision_value = map[string]int32{
-		"CONSUMER_START_AT_DECISION_UNSPECIFIED": 0,
-		"CONSUMER_START_AT_DECISION_PENDING":     1,
-		"CONSUMER_START_AT_DECISION_TAKES_LATER": 2,
-		"CONSUMER_START_AT_DECISION_COMPARES":    3,
-	}
-)
-
-func (x ConsumerStartAtDecision) Enum() *ConsumerStartAtDecision {
-	p := new(ConsumerStartAtDecision)
-	*p = x
-	return p
-}
-
-func (x ConsumerStartAtDecision) String() string {
-	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
-}
-
-func (ConsumerStartAtDecision) Descriptor() protoreflect.EnumDescriptor {
-	return file_internal_v1_catalog_proto_enumTypes[2].Descriptor()
-}
-
-func (ConsumerStartAtDecision) Type() protoreflect.EnumType {
-	return &file_internal_v1_catalog_proto_enumTypes[2]
-}
-
-func (x ConsumerStartAtDecision) Number() protoreflect.EnumNumber {
-	return protoreflect.EnumNumber(x)
-}
-
-// Deprecated: Use ConsumerStartAtDecision.Descriptor instead.
-func (ConsumerStartAtDecision) EnumDescriptor() ([]byte, []int) {
-	return file_internal_v1_catalog_proto_rawDescGZIP(), []int{2}
-}
-
 // ConsumerStartAt is where a Consumer starts to receive the events. A build
 // that finds a value that it does not know refuses the descriptor.
 type ConsumerStartAt int32
@@ -226,11 +171,11 @@ func (x ConsumerStartAt) String() string {
 }
 
 func (ConsumerStartAt) Descriptor() protoreflect.EnumDescriptor {
-	return file_internal_v1_catalog_proto_enumTypes[3].Descriptor()
+	return file_internal_v1_catalog_proto_enumTypes[2].Descriptor()
 }
 
 func (ConsumerStartAt) Type() protoreflect.EnumType {
-	return &file_internal_v1_catalog_proto_enumTypes[3]
+	return &file_internal_v1_catalog_proto_enumTypes[2]
 }
 
 func (x ConsumerStartAt) Number() protoreflect.EnumNumber {
@@ -239,7 +184,7 @@ func (x ConsumerStartAt) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ConsumerStartAt.Descriptor instead.
 func (ConsumerStartAt) EnumDescriptor() ([]byte, []int) {
-	return file_internal_v1_catalog_proto_rawDescGZIP(), []int{3}
+	return file_internal_v1_catalog_proto_rawDescGZIP(), []int{2}
 }
 
 // StreamOnFull is what an EMIT does when a size limit of its Stream has no
@@ -280,11 +225,11 @@ func (x StreamOnFull) String() string {
 }
 
 func (StreamOnFull) Descriptor() protoreflect.EnumDescriptor {
-	return file_internal_v1_catalog_proto_enumTypes[4].Descriptor()
+	return file_internal_v1_catalog_proto_enumTypes[3].Descriptor()
 }
 
 func (StreamOnFull) Type() protoreflect.EnumType {
-	return &file_internal_v1_catalog_proto_enumTypes[4]
+	return &file_internal_v1_catalog_proto_enumTypes[3]
 }
 
 func (x StreamOnFull) Number() protoreflect.EnumNumber {
@@ -293,7 +238,7 @@ func (x StreamOnFull) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use StreamOnFull.Descriptor instead.
 func (StreamOnFull) EnumDescriptor() ([]byte, []int) {
-	return file_internal_v1_catalog_proto_rawDescGZIP(), []int{4}
+	return file_internal_v1_catalog_proto_rawDescGZIP(), []int{3}
 }
 
 // TypeKind is a type without its arguments and without Nullable. A build
@@ -373,11 +318,11 @@ func (x TypeKind) String() string {
 }
 
 func (TypeKind) Descriptor() protoreflect.EnumDescriptor {
-	return file_internal_v1_catalog_proto_enumTypes[5].Descriptor()
+	return file_internal_v1_catalog_proto_enumTypes[4].Descriptor()
 }
 
 func (TypeKind) Type() protoreflect.EnumType {
-	return &file_internal_v1_catalog_proto_enumTypes[5]
+	return &file_internal_v1_catalog_proto_enumTypes[4]
 }
 
 func (x TypeKind) Number() protoreflect.EnumNumber {
@@ -386,7 +331,7 @@ func (x TypeKind) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use TypeKind.Descriptor instead.
 func (TypeKind) EnumDescriptor() ([]byte, []int) {
-	return file_internal_v1_catalog_proto_rawDescGZIP(), []int{5}
+	return file_internal_v1_catalog_proto_rawDescGZIP(), []int{4}
 }
 
 // ObjectKind is the kind of an object that has a name. A build that finds a
@@ -439,11 +384,11 @@ func (x ObjectKind) String() string {
 }
 
 func (ObjectKind) Descriptor() protoreflect.EnumDescriptor {
-	return file_internal_v1_catalog_proto_enumTypes[6].Descriptor()
+	return file_internal_v1_catalog_proto_enumTypes[5].Descriptor()
 }
 
 func (ObjectKind) Type() protoreflect.EnumType {
-	return &file_internal_v1_catalog_proto_enumTypes[6]
+	return &file_internal_v1_catalog_proto_enumTypes[5]
 }
 
 func (x ObjectKind) Number() protoreflect.EnumNumber {
@@ -452,7 +397,7 @@ func (x ObjectKind) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ObjectKind.Descriptor instead.
 func (ObjectKind) EnumDescriptor() ([]byte, []int) {
-	return file_internal_v1_catalog_proto_rawDescGZIP(), []int{6}
+	return file_internal_v1_catalog_proto_rawDescGZIP(), []int{5}
 }
 
 // Descriptor is the value of a descriptor key: the definition of one object.
@@ -2764,15 +2709,14 @@ type ConsumerDescriptor struct {
 	HasDeadLetterMaxSizePerTenant bool `protobuf:"varint,20,opt,name=has_dead_letter_max_size_per_tenant,json=hasDeadLetterMaxSizePerTenant,proto3" json:"has_dead_letter_max_size_per_tenant,omitempty"`
 	// Skip: as max_inflight.
 	DeadLetterMaxSizePerTenantBytes uint64 `protobuf:"varint,21,opt,name=dead_letter_max_size_per_tenant_bytes,json=deadLetterMaxSizePerTenantBytes,proto3" json:"dead_letter_max_size_per_tenant_bytes,omitempty"`
-	// For CONSUMER_START_AT_TIME, records whether start_at_micros was at or
-	// before the commit time of CREATE CONSUMER (TAKES_LATER), after it
-	// (COMPARES), or pending commit (PENDING inside an uncommitted transaction
-	// placeholder). UNSPECIFIED for other start kinds.
+	// For CONSUMER_START_AT_TIME, the commit time of CREATE CONSUMER in
+	// microseconds since the Unix epoch (or MinInt64 inside an uncommitted
+	// transaction placeholder). Absent for other start kinds.
 	//
 	// Skip: as max_inflight.
-	StartAtDecision ConsumerStartAtDecision `protobuf:"varint,24,opt,name=start_at_decision,json=startAtDecision,proto3,enum=internal.v1.ConsumerStartAtDecision" json:"start_at_decision,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	StartCommittedAtMicros *int64 `protobuf:"fixed64,25,opt,name=start_committed_at_micros,json=startCommittedAtMicros,proto3,oneof" json:"start_committed_at_micros,omitempty"`
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
 }
 
 func (x *ConsumerDescriptor) Reset() {
@@ -2945,11 +2889,11 @@ func (x *ConsumerDescriptor) GetDeadLetterMaxSizePerTenantBytes() uint64 {
 	return 0
 }
 
-func (x *ConsumerDescriptor) GetStartAtDecision() ConsumerStartAtDecision {
-	if x != nil {
-		return x.StartAtDecision
+func (x *ConsumerDescriptor) GetStartCommittedAtMicros() int64 {
+	if x != nil && x.StartCommittedAtMicros != nil {
+		return *x.StartCommittedAtMicros
 	}
-	return ConsumerStartAtDecision_CONSUMER_START_AT_DECISION_UNSPECIFIED
+	return 0
 }
 
 // ScheduleDescriptor is the definition of a Schedule. A limit that the
@@ -4235,7 +4179,7 @@ const file_internal_v1_catalog_proto_rawDesc = "" +
 	"\fnamespace_id\x18\x02 \x01(\x04R\vnamespaceId\x12\x1f\n" +
 	"\vschema_name\x18\x03 \x01(\tR\n" +
 	"schemaName\x12#\n" +
-	"\rconsumer_name\x18\x04 \x01(\tR\fconsumerNameJ\x04\b\x05\x10\x06R\x06filter\"\xef\b\n" +
+	"\rconsumer_name\x18\x04 \x01(\tR\fconsumerNameJ\x04\b\x05\x10\x06R\x06filter\"\x94\t\n" +
 	"\x12ConsumerDescriptor\x12\x1b\n" +
 	"\tstream_id\x18\x01 \x01(\x04R\bstreamId\x12#\n" +
 	"\rstream_schema\x18\x02 \x01(\tR\fstreamSchema\x12\x1f\n" +
@@ -4259,8 +4203,9 @@ const file_internal_v1_catalog_proto_rawDesc = "" +
 	"\x06paused\x18\x12 \x01(\bR\x06paused\x12(\n" +
 	"\x10paused_at_micros\x18\x13 \x01(\x10R\x0epausedAtMicros\x12J\n" +
 	"#has_dead_letter_max_size_per_tenant\x18\x14 \x01(\bR\x1dhasDeadLetterMaxSizePerTenant\x12N\n" +
-	"%dead_letter_max_size_per_tenant_bytes\x18\x15 \x01(\x04R\x1fdeadLetterMaxSizePerTenantBytes\x12P\n" +
-	"\x11start_at_decision\x18\x18 \x01(\x0e2$.internal.v1.ConsumerStartAtDecisionR\x0fstartAtDecisionJ\x04\b\x04\x10\x05J\x04\b\x16\x10\x17J\x04\b\x17\x10\x18R\x06filterR\x18completed_max_age_microsR\x18completed_max_size_bytes\"\xeb\x05\n" +
+	"%dead_letter_max_size_per_tenant_bytes\x18\x15 \x01(\x04R\x1fdeadLetterMaxSizePerTenantBytes\x12>\n" +
+	"\x19start_committed_at_micros\x18\x19 \x01(\x10H\x00R\x16startCommittedAtMicros\x88\x01\x01B\x1c\n" +
+	"\x1a_start_committed_at_microsJ\x04\b\x04\x10\x05J\x04\b\x16\x10\x17J\x04\b\x17\x10\x18J\x04\b\x18\x10\x19R\x06filterR\x18completed_max_age_microsR\x18completed_max_size_bytesR\x11start_at_decision\"\xeb\x05\n" +
 	"\x12ScheduleDescriptor\x12\x12\n" +
 	"\x04cron\x18\x01 \x01(\tR\x04cron\x12\x1b\n" +
 	"\ttime_zone\x18\x02 \x01(\tR\btimeZone\x12$\n" +
@@ -4364,12 +4309,7 @@ const file_internal_v1_catalog_proto_rawDesc = "" +
 	"\x11PendingNullChange\x12#\n" +
 	"\x1fPENDING_NULL_CHANGE_UNSPECIFIED\x10\x00\x12 \n" +
 	"\x1cPENDING_NULL_CHANGE_NOT_NULL\x10\x01\x12\"\n" +
-	"\x1ePENDING_NULL_CHANGE_ALLOW_NULL\x10\x02*\xc2\x01\n" +
-	"\x17ConsumerStartAtDecision\x12*\n" +
-	"&CONSUMER_START_AT_DECISION_UNSPECIFIED\x10\x00\x12&\n" +
-	"\"CONSUMER_START_AT_DECISION_PENDING\x10\x01\x12*\n" +
-	"&CONSUMER_START_AT_DECISION_TAKES_LATER\x10\x02\x12'\n" +
-	"#CONSUMER_START_AT_DECISION_COMPARES\x10\x03*\x8e\x01\n" +
+	"\x1ePENDING_NULL_CHANGE_ALLOW_NULL\x10\x02*\x8e\x01\n" +
 	"\x0fConsumerStartAt\x12!\n" +
 	"\x1dCONSUMER_START_AT_UNSPECIFIED\x10\x00\x12\x1e\n" +
 	"\x1aCONSUMER_START_AT_EARLIEST\x10\x01\x12\x1c\n" +
@@ -4422,117 +4362,115 @@ func file_internal_v1_catalog_proto_rawDescGZIP() []byte {
 	return file_internal_v1_catalog_proto_rawDescData
 }
 
-var file_internal_v1_catalog_proto_enumTypes = make([]protoimpl.EnumInfo, 7)
+var file_internal_v1_catalog_proto_enumTypes = make([]protoimpl.EnumInfo, 6)
 var file_internal_v1_catalog_proto_msgTypes = make([]protoimpl.MessageInfo, 36)
 var file_internal_v1_catalog_proto_goTypes = []any{
 	(SchemaStage)(0),                   // 0: internal.v1.SchemaStage
 	(PendingNullChange)(0),             // 1: internal.v1.PendingNullChange
-	(ConsumerStartAtDecision)(0),       // 2: internal.v1.ConsumerStartAtDecision
-	(ConsumerStartAt)(0),               // 3: internal.v1.ConsumerStartAt
-	(StreamOnFull)(0),                  // 4: internal.v1.StreamOnFull
-	(TypeKind)(0),                      // 5: internal.v1.TypeKind
-	(ObjectKind)(0),                    // 6: internal.v1.ObjectKind
-	(*Descriptor)(nil),                 // 7: internal.v1.Descriptor
-	(*TypeDescriptor)(nil),             // 8: internal.v1.TypeDescriptor
-	(*TypeUser)(nil),                   // 9: internal.v1.TypeUser
-	(*NamespaceDescriptor)(nil),        // 10: internal.v1.NamespaceDescriptor
-	(*TableDescriptor)(nil),            // 11: internal.v1.TableDescriptor
-	(*LinkedTableColumnRef)(nil),       // 12: internal.v1.LinkedTableColumnRef
-	(*TableTtlSpec)(nil),               // 13: internal.v1.TableTtlSpec
-	(*DmlSlotReservation)(nil),         // 14: internal.v1.DmlSlotReservation
-	(*PendingDdl)(nil),                 // 15: internal.v1.PendingDdl
-	(*PendingAddIndex)(nil),            // 16: internal.v1.PendingAddIndex
-	(*PendingAddUnique)(nil),           // 17: internal.v1.PendingAddUnique
-	(*PendingAddCheck)(nil),            // 18: internal.v1.PendingAddCheck
-	(*PendingAddLink)(nil),             // 19: internal.v1.PendingAddLink
-	(*PendingSetNotNull)(nil),          // 20: internal.v1.PendingSetNotNull
-	(*PendingSetColumnTenantType)(nil), // 21: internal.v1.PendingSetColumnTenantType
-	(*PendingBackfillColumn)(nil),      // 22: internal.v1.PendingBackfillColumn
-	(*PendingRebuildKey)(nil),          // 23: internal.v1.PendingRebuildKey
-	(*LinkDescriptor)(nil),             // 24: internal.v1.LinkDescriptor
-	(*IncomingTableLink)(nil),          // 25: internal.v1.IncomingTableLink
-	(*StreamDescriptor)(nil),           // 26: internal.v1.StreamDescriptor
-	(*EventSchemaDescriptor)(nil),      // 27: internal.v1.EventSchemaDescriptor
-	(*QueueDescriptor)(nil),            // 28: internal.v1.QueueDescriptor
-	(*AttachedConsumer)(nil),           // 29: internal.v1.AttachedConsumer
-	(*ConsumerDescriptor)(nil),         // 30: internal.v1.ConsumerDescriptor
-	(*ScheduleDescriptor)(nil),         // 31: internal.v1.ScheduleDescriptor
-	(*ColumnDescriptor)(nil),           // 32: internal.v1.ColumnDescriptor
-	(*Expression)(nil),                 // 33: internal.v1.Expression
-	(*IndexDescriptor)(nil),            // 34: internal.v1.IndexDescriptor
-	(*UniqueDescriptor)(nil),           // 35: internal.v1.UniqueDescriptor
-	(*CheckDescriptor)(nil),            // 36: internal.v1.CheckDescriptor
-	(*ColumnType)(nil),                 // 37: internal.v1.ColumnType
-	(*StructField)(nil),                // 38: internal.v1.StructField
-	(*PrimaryKeyDescriptor)(nil),       // 39: internal.v1.PrimaryKeyDescriptor
-	(*NameTarget)(nil),                 // 40: internal.v1.NameTarget
-	(*IdCounter)(nil),                  // 41: internal.v1.IdCounter
-	(*ControlState)(nil),               // 42: internal.v1.ControlState
+	(ConsumerStartAt)(0),               // 2: internal.v1.ConsumerStartAt
+	(StreamOnFull)(0),                  // 3: internal.v1.StreamOnFull
+	(TypeKind)(0),                      // 4: internal.v1.TypeKind
+	(ObjectKind)(0),                    // 5: internal.v1.ObjectKind
+	(*Descriptor)(nil),                 // 6: internal.v1.Descriptor
+	(*TypeDescriptor)(nil),             // 7: internal.v1.TypeDescriptor
+	(*TypeUser)(nil),                   // 8: internal.v1.TypeUser
+	(*NamespaceDescriptor)(nil),        // 9: internal.v1.NamespaceDescriptor
+	(*TableDescriptor)(nil),            // 10: internal.v1.TableDescriptor
+	(*LinkedTableColumnRef)(nil),       // 11: internal.v1.LinkedTableColumnRef
+	(*TableTtlSpec)(nil),               // 12: internal.v1.TableTtlSpec
+	(*DmlSlotReservation)(nil),         // 13: internal.v1.DmlSlotReservation
+	(*PendingDdl)(nil),                 // 14: internal.v1.PendingDdl
+	(*PendingAddIndex)(nil),            // 15: internal.v1.PendingAddIndex
+	(*PendingAddUnique)(nil),           // 16: internal.v1.PendingAddUnique
+	(*PendingAddCheck)(nil),            // 17: internal.v1.PendingAddCheck
+	(*PendingAddLink)(nil),             // 18: internal.v1.PendingAddLink
+	(*PendingSetNotNull)(nil),          // 19: internal.v1.PendingSetNotNull
+	(*PendingSetColumnTenantType)(nil), // 20: internal.v1.PendingSetColumnTenantType
+	(*PendingBackfillColumn)(nil),      // 21: internal.v1.PendingBackfillColumn
+	(*PendingRebuildKey)(nil),          // 22: internal.v1.PendingRebuildKey
+	(*LinkDescriptor)(nil),             // 23: internal.v1.LinkDescriptor
+	(*IncomingTableLink)(nil),          // 24: internal.v1.IncomingTableLink
+	(*StreamDescriptor)(nil),           // 25: internal.v1.StreamDescriptor
+	(*EventSchemaDescriptor)(nil),      // 26: internal.v1.EventSchemaDescriptor
+	(*QueueDescriptor)(nil),            // 27: internal.v1.QueueDescriptor
+	(*AttachedConsumer)(nil),           // 28: internal.v1.AttachedConsumer
+	(*ConsumerDescriptor)(nil),         // 29: internal.v1.ConsumerDescriptor
+	(*ScheduleDescriptor)(nil),         // 30: internal.v1.ScheduleDescriptor
+	(*ColumnDescriptor)(nil),           // 31: internal.v1.ColumnDescriptor
+	(*Expression)(nil),                 // 32: internal.v1.Expression
+	(*IndexDescriptor)(nil),            // 33: internal.v1.IndexDescriptor
+	(*UniqueDescriptor)(nil),           // 34: internal.v1.UniqueDescriptor
+	(*CheckDescriptor)(nil),            // 35: internal.v1.CheckDescriptor
+	(*ColumnType)(nil),                 // 36: internal.v1.ColumnType
+	(*StructField)(nil),                // 37: internal.v1.StructField
+	(*PrimaryKeyDescriptor)(nil),       // 38: internal.v1.PrimaryKeyDescriptor
+	(*NameTarget)(nil),                 // 39: internal.v1.NameTarget
+	(*IdCounter)(nil),                  // 40: internal.v1.IdCounter
+	(*ControlState)(nil),               // 41: internal.v1.ControlState
 }
 var file_internal_v1_catalog_proto_depIdxs = []int32{
-	10, // 0: internal.v1.Descriptor.namespace:type_name -> internal.v1.NamespaceDescriptor
-	11, // 1: internal.v1.Descriptor.table:type_name -> internal.v1.TableDescriptor
-	26, // 2: internal.v1.Descriptor.stream:type_name -> internal.v1.StreamDescriptor
-	30, // 3: internal.v1.Descriptor.consumer:type_name -> internal.v1.ConsumerDescriptor
-	8,  // 4: internal.v1.Descriptor.nominal_type:type_name -> internal.v1.TypeDescriptor
-	28, // 5: internal.v1.Descriptor.queue:type_name -> internal.v1.QueueDescriptor
-	31, // 6: internal.v1.Descriptor.schedule:type_name -> internal.v1.ScheduleDescriptor
-	37, // 7: internal.v1.TypeDescriptor.base_type:type_name -> internal.v1.ColumnType
-	9,  // 8: internal.v1.TypeDescriptor.users:type_name -> internal.v1.TypeUser
-	6,  // 9: internal.v1.TypeUser.user_kind:type_name -> internal.v1.ObjectKind
-	32, // 10: internal.v1.TableDescriptor.columns:type_name -> internal.v1.ColumnDescriptor
-	39, // 11: internal.v1.TableDescriptor.primary_key:type_name -> internal.v1.PrimaryKeyDescriptor
-	34, // 12: internal.v1.TableDescriptor.indexes:type_name -> internal.v1.IndexDescriptor
-	35, // 13: internal.v1.TableDescriptor.uniques:type_name -> internal.v1.UniqueDescriptor
-	36, // 14: internal.v1.TableDescriptor.checks:type_name -> internal.v1.CheckDescriptor
-	24, // 15: internal.v1.TableDescriptor.links:type_name -> internal.v1.LinkDescriptor
-	25, // 16: internal.v1.TableDescriptor.incoming_table_links:type_name -> internal.v1.IncomingTableLink
-	15, // 17: internal.v1.TableDescriptor.pending_ddl:type_name -> internal.v1.PendingDdl
-	13, // 18: internal.v1.TableDescriptor.row_ttl:type_name -> internal.v1.TableTtlSpec
-	14, // 19: internal.v1.TableDescriptor.dml_reservation:type_name -> internal.v1.DmlSlotReservation
-	33, // 20: internal.v1.TableTtlSpec.expr:type_name -> internal.v1.Expression
-	12, // 21: internal.v1.TableTtlSpec.linked_refs:type_name -> internal.v1.LinkedTableColumnRef
+	9,  // 0: internal.v1.Descriptor.namespace:type_name -> internal.v1.NamespaceDescriptor
+	10, // 1: internal.v1.Descriptor.table:type_name -> internal.v1.TableDescriptor
+	25, // 2: internal.v1.Descriptor.stream:type_name -> internal.v1.StreamDescriptor
+	29, // 3: internal.v1.Descriptor.consumer:type_name -> internal.v1.ConsumerDescriptor
+	7,  // 4: internal.v1.Descriptor.nominal_type:type_name -> internal.v1.TypeDescriptor
+	27, // 5: internal.v1.Descriptor.queue:type_name -> internal.v1.QueueDescriptor
+	30, // 6: internal.v1.Descriptor.schedule:type_name -> internal.v1.ScheduleDescriptor
+	36, // 7: internal.v1.TypeDescriptor.base_type:type_name -> internal.v1.ColumnType
+	8,  // 8: internal.v1.TypeDescriptor.users:type_name -> internal.v1.TypeUser
+	5,  // 9: internal.v1.TypeUser.user_kind:type_name -> internal.v1.ObjectKind
+	31, // 10: internal.v1.TableDescriptor.columns:type_name -> internal.v1.ColumnDescriptor
+	38, // 11: internal.v1.TableDescriptor.primary_key:type_name -> internal.v1.PrimaryKeyDescriptor
+	33, // 12: internal.v1.TableDescriptor.indexes:type_name -> internal.v1.IndexDescriptor
+	34, // 13: internal.v1.TableDescriptor.uniques:type_name -> internal.v1.UniqueDescriptor
+	35, // 14: internal.v1.TableDescriptor.checks:type_name -> internal.v1.CheckDescriptor
+	23, // 15: internal.v1.TableDescriptor.links:type_name -> internal.v1.LinkDescriptor
+	24, // 16: internal.v1.TableDescriptor.incoming_table_links:type_name -> internal.v1.IncomingTableLink
+	14, // 17: internal.v1.TableDescriptor.pending_ddl:type_name -> internal.v1.PendingDdl
+	12, // 18: internal.v1.TableDescriptor.row_ttl:type_name -> internal.v1.TableTtlSpec
+	13, // 19: internal.v1.TableDescriptor.dml_reservation:type_name -> internal.v1.DmlSlotReservation
+	32, // 20: internal.v1.TableTtlSpec.expr:type_name -> internal.v1.Expression
+	11, // 21: internal.v1.TableTtlSpec.linked_refs:type_name -> internal.v1.LinkedTableColumnRef
 	0,  // 22: internal.v1.PendingDdl.stage:type_name -> internal.v1.SchemaStage
-	16, // 23: internal.v1.PendingDdl.add_index:type_name -> internal.v1.PendingAddIndex
-	17, // 24: internal.v1.PendingDdl.add_unique:type_name -> internal.v1.PendingAddUnique
-	18, // 25: internal.v1.PendingDdl.add_check:type_name -> internal.v1.PendingAddCheck
-	19, // 26: internal.v1.PendingDdl.add_link:type_name -> internal.v1.PendingAddLink
-	20, // 27: internal.v1.PendingDdl.set_not_null:type_name -> internal.v1.PendingSetNotNull
-	21, // 28: internal.v1.PendingDdl.set_column_tenant_type:type_name -> internal.v1.PendingSetColumnTenantType
-	22, // 29: internal.v1.PendingDdl.backfill_column:type_name -> internal.v1.PendingBackfillColumn
-	23, // 30: internal.v1.PendingDdl.rebuild_key:type_name -> internal.v1.PendingRebuildKey
+	15, // 23: internal.v1.PendingDdl.add_index:type_name -> internal.v1.PendingAddIndex
+	16, // 24: internal.v1.PendingDdl.add_unique:type_name -> internal.v1.PendingAddUnique
+	17, // 25: internal.v1.PendingDdl.add_check:type_name -> internal.v1.PendingAddCheck
+	18, // 26: internal.v1.PendingDdl.add_link:type_name -> internal.v1.PendingAddLink
+	19, // 27: internal.v1.PendingDdl.set_not_null:type_name -> internal.v1.PendingSetNotNull
+	20, // 28: internal.v1.PendingDdl.set_column_tenant_type:type_name -> internal.v1.PendingSetColumnTenantType
+	21, // 29: internal.v1.PendingDdl.backfill_column:type_name -> internal.v1.PendingBackfillColumn
+	22, // 30: internal.v1.PendingDdl.rebuild_key:type_name -> internal.v1.PendingRebuildKey
 	1,  // 31: internal.v1.PendingSetColumnTenantType.null_change:type_name -> internal.v1.PendingNullChange
 	0,  // 32: internal.v1.LinkDescriptor.stage:type_name -> internal.v1.SchemaStage
-	6,  // 33: internal.v1.IncomingTableLink.child_kind:type_name -> internal.v1.ObjectKind
+	5,  // 33: internal.v1.IncomingTableLink.child_kind:type_name -> internal.v1.ObjectKind
 	0,  // 34: internal.v1.IncomingTableLink.stage:type_name -> internal.v1.SchemaStage
-	4,  // 35: internal.v1.StreamDescriptor.on_full:type_name -> internal.v1.StreamOnFull
-	29, // 36: internal.v1.StreamDescriptor.consumers:type_name -> internal.v1.AttachedConsumer
-	27, // 37: internal.v1.StreamDescriptor.schema:type_name -> internal.v1.EventSchemaDescriptor
-	32, // 38: internal.v1.EventSchemaDescriptor.columns:type_name -> internal.v1.ColumnDescriptor
-	36, // 39: internal.v1.EventSchemaDescriptor.checks:type_name -> internal.v1.CheckDescriptor
-	24, // 40: internal.v1.EventSchemaDescriptor.links:type_name -> internal.v1.LinkDescriptor
-	27, // 41: internal.v1.QueueDescriptor.schema:type_name -> internal.v1.EventSchemaDescriptor
-	3,  // 42: internal.v1.ConsumerDescriptor.start_at_kind:type_name -> internal.v1.ConsumerStartAt
-	2,  // 43: internal.v1.ConsumerDescriptor.start_at_decision:type_name -> internal.v1.ConsumerStartAtDecision
-	37, // 44: internal.v1.ColumnDescriptor.type:type_name -> internal.v1.ColumnType
-	33, // 45: internal.v1.ColumnDescriptor.default_value:type_name -> internal.v1.Expression
-	33, // 46: internal.v1.ColumnDescriptor.generated:type_name -> internal.v1.Expression
-	0,  // 47: internal.v1.ColumnDescriptor.stage:type_name -> internal.v1.SchemaStage
-	0,  // 48: internal.v1.IndexDescriptor.stage:type_name -> internal.v1.SchemaStage
-	0,  // 49: internal.v1.UniqueDescriptor.stage:type_name -> internal.v1.SchemaStage
-	33, // 50: internal.v1.CheckDescriptor.condition:type_name -> internal.v1.Expression
-	0,  // 51: internal.v1.CheckDescriptor.stage:type_name -> internal.v1.SchemaStage
-	5,  // 52: internal.v1.ColumnType.kind:type_name -> internal.v1.TypeKind
-	37, // 53: internal.v1.ColumnType.element:type_name -> internal.v1.ColumnType
-	37, // 54: internal.v1.ColumnType.key:type_name -> internal.v1.ColumnType
-	38, // 55: internal.v1.ColumnType.fields:type_name -> internal.v1.StructField
-	37, // 56: internal.v1.StructField.type:type_name -> internal.v1.ColumnType
-	6,  // 57: internal.v1.NameTarget.kind:type_name -> internal.v1.ObjectKind
-	58, // [58:58] is the sub-list for method output_type
-	58, // [58:58] is the sub-list for method input_type
-	58, // [58:58] is the sub-list for extension type_name
-	58, // [58:58] is the sub-list for extension extendee
-	0,  // [0:58] is the sub-list for field type_name
+	3,  // 35: internal.v1.StreamDescriptor.on_full:type_name -> internal.v1.StreamOnFull
+	28, // 36: internal.v1.StreamDescriptor.consumers:type_name -> internal.v1.AttachedConsumer
+	26, // 37: internal.v1.StreamDescriptor.schema:type_name -> internal.v1.EventSchemaDescriptor
+	31, // 38: internal.v1.EventSchemaDescriptor.columns:type_name -> internal.v1.ColumnDescriptor
+	35, // 39: internal.v1.EventSchemaDescriptor.checks:type_name -> internal.v1.CheckDescriptor
+	23, // 40: internal.v1.EventSchemaDescriptor.links:type_name -> internal.v1.LinkDescriptor
+	26, // 41: internal.v1.QueueDescriptor.schema:type_name -> internal.v1.EventSchemaDescriptor
+	2,  // 42: internal.v1.ConsumerDescriptor.start_at_kind:type_name -> internal.v1.ConsumerStartAt
+	36, // 43: internal.v1.ColumnDescriptor.type:type_name -> internal.v1.ColumnType
+	32, // 44: internal.v1.ColumnDescriptor.default_value:type_name -> internal.v1.Expression
+	32, // 45: internal.v1.ColumnDescriptor.generated:type_name -> internal.v1.Expression
+	0,  // 46: internal.v1.ColumnDescriptor.stage:type_name -> internal.v1.SchemaStage
+	0,  // 47: internal.v1.IndexDescriptor.stage:type_name -> internal.v1.SchemaStage
+	0,  // 48: internal.v1.UniqueDescriptor.stage:type_name -> internal.v1.SchemaStage
+	32, // 49: internal.v1.CheckDescriptor.condition:type_name -> internal.v1.Expression
+	0,  // 50: internal.v1.CheckDescriptor.stage:type_name -> internal.v1.SchemaStage
+	4,  // 51: internal.v1.ColumnType.kind:type_name -> internal.v1.TypeKind
+	36, // 52: internal.v1.ColumnType.element:type_name -> internal.v1.ColumnType
+	36, // 53: internal.v1.ColumnType.key:type_name -> internal.v1.ColumnType
+	37, // 54: internal.v1.ColumnType.fields:type_name -> internal.v1.StructField
+	36, // 55: internal.v1.StructField.type:type_name -> internal.v1.ColumnType
+	5,  // 56: internal.v1.NameTarget.kind:type_name -> internal.v1.ObjectKind
+	57, // [57:57] is the sub-list for method output_type
+	57, // [57:57] is the sub-list for method input_type
+	57, // [57:57] is the sub-list for extension type_name
+	57, // [57:57] is the sub-list for extension extendee
+	0,  // [0:57] is the sub-list for field type_name
 }
 
 func init() { file_internal_v1_catalog_proto_init() }
@@ -4565,13 +4503,14 @@ func file_internal_v1_catalog_proto_init() {
 		(*PendingRebuildKey_IndexId)(nil),
 		(*PendingRebuildKey_ConstraintId)(nil),
 	}
+	file_internal_v1_catalog_proto_msgTypes[23].OneofWrappers = []any{}
 	file_internal_v1_catalog_proto_msgTypes[35].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_internal_v1_catalog_proto_rawDesc), len(file_internal_v1_catalog_proto_rawDesc)),
-			NumEnums:      7,
+			NumEnums:      6,
 			NumMessages:   36,
 			NumExtensions: 0,
 			NumServices:   0,

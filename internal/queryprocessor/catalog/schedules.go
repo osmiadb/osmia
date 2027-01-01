@@ -34,9 +34,9 @@ type Schedule struct {
 	// Anchor is the commit time of the CREATE SCHEDULE, of the last ALTER
 	// SCHEDULE that changed Cron or TimeZone, or of the last RESUME
 	// SCHEDULE. The automatic firing counts the instants after it. A
-	// transaction that writes the Schedule holds it at the commit until the
-	// commit sets it.
-	Anchor CommitStamp
+	// transaction that writes the Schedule holds it pending until the commit
+	// sets it.
+	Anchor CommitTime
 }
 
 // noEvents is the definition of the events of every Schedule: its ticks
@@ -62,12 +62,12 @@ func (s *Schedule) Clone() *Schedule {
 	return &c
 }
 
-// StampsAtCommit reports whether the anchor of s is at the commit of the
-// transaction that writes s.
-func (s *Schedule) StampsAtCommit() bool { return s.Anchor.AtCommit() }
+// FillsCommitTime reports whether the anchor of s is pending the commit of
+// the transaction that writes s.
+func (s *Schedule) FillsCommitTime() bool { return s.Anchor.IsPending() }
 
 // AtCommit returns a copy of s with the anchor commitTime when the anchor
-// of s is at the commit.
+// of s is pending.
 func (s *Schedule) AtCommit(commitTime time.Time) *Schedule {
 	c := s.Clone()
 	c.Anchor = c.Anchor.commit(commitTime)
@@ -147,6 +147,6 @@ func schedule(id ObjectID, msg *internalv1.ScheduleDescriptor) (*Schedule, error
 		MaxSizeBytes:   msg.GetMaxSizeBytes(),
 		DeliveryPolicy: policy,
 		PausedAt:       pausedAt,
-		Anchor:         commitStamp(msg.GetAnchorMicros()),
+		Anchor:         commitTimeFromMicros(msg.GetAnchorMicros()),
 	}, nil
 }

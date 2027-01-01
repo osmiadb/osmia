@@ -7,7 +7,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -25,10 +27,11 @@ var (
 )
 
 // memTxn is a Txn over a map of keys. Its writes go to the map at once. A
-// put of PutOnCommit writes its placeholder, and commit writes its value.
+// put of PutOnCommit writes its placeholder, and commit materializes its
+// template.
 type memTxn struct {
 	keys   map[string][]byte
-	stamps map[string]func(time.Time) ([]byte, error)
+	fills  map[string]commitrequest.ValueTemplate
 	nextID catalog.ObjectID
 }
 
@@ -63,32 +66,35 @@ func (m *memTxn) scan(lower, upper []byte, fn func(key, value []byte) error) err
 
 func (m *memTxn) Put(key, value []byte) error {
 	m.keys[string(key)] = value
-	delete(m.stamps, string(key))
+	delete(m.fills, string(key))
 	return nil
 }
 
 func (m *memTxn) Delete(key []byte) error {
 	delete(m.keys, string(key))
-	delete(m.stamps, string(key))
+	delete(m.fills, string(key))
 	return nil
 }
 
-func (m *memTxn) PutOnCommit(key, placeholder []byte, encode func(time.Time) ([]byte, error)) error {
-	m.keys[string(key)] = placeholder
-	if m.stamps == nil {
-		m.stamps = map[string]func(time.Time) ([]byte, error){}
+func (m *memTxn) PutOnCommit(key []byte, tmpl commitrequest.ValueTemplate) error {
+	if !tmpl.Valid() || tmpl.PlaceholderLen() != tmpl.MaxEncodedLen() {
+		return errors.New("invalid or variable-length value template")
 	}
-	m.stamps[string(key)] = encode
+	m.keys[string(key)] = tmpl.Placeholder()
+	if m.fills == nil {
+		m.fills = map[string]commitrequest.ValueTemplate{}
+	}
+	m.fills[string(key)] = tmpl
 	return nil
 }
 
-// commit writes the value of each put of PutOnCommit at the commit time at,
-// as the commit of a transaction does. It fails the test when a value does
-// not have the length of its placeholder.
+// commit materializes each put of PutOnCommit at commit time at, as the
+// commit of a transaction does. It fails the test when a value does not have
+// the length of its placeholder.
 func (m *memTxn) commit(t *testing.T, at time.Time) {
 	t.Helper()
-	for k, encode := range m.stamps {
-		v, err := encode(at)
+	for k, tmpl := range m.fills {
+		v, err := tmpl.Materialize(ids.EpochMicrosOf(at), commitrequest.CommitPos{})
 		if err != nil {
 			t.Fatalf("the value of %q at the commit: %v", k, err)
 		}
@@ -97,7 +103,7 @@ func (m *memTxn) commit(t *testing.T, at time.Time) {
 		}
 		m.keys[k] = v
 	}
-	m.stamps = nil
+	m.fills = nil
 }
 func (m *memTxn) DeleteRange([]byte, opt.Val[[]byte]) error { return nil }
 func (m *memTxn) CatalogBytes() (int64, error)              { return catalog.Scan(m.scan).Bytes() }

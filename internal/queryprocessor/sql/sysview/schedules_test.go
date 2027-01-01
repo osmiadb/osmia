@@ -30,7 +30,7 @@ func TestSystemSchedulesListsTheSchedulesWithTheirSettings(t *testing.T) {
 		TimeZone:       "Asia/Tokyo",
 		MaxSizeBytes:   64 << 20,
 		PausedAt:       opt.Some[ids.EpochMicros](2),
-		Anchor:         catalog.StampAt(ids.EpochMicros(1)),
+		Anchor:         catalog.CommitTimeAt(ids.EpochMicros(1)),
 		DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](1), AckWait: 300_000_000, MaxDeliver: 5, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 5_000_000, RetryDelayMax: 300_000_000},
 	})
 	s.object(t, catalog.PublicID, "sync_rates", &catalog.Schedule{
@@ -38,7 +38,7 @@ func TestSystemSchedulesListsTheSchedulesWithTheirSettings(t *testing.T) {
 		Cron:           "0 * * * *",
 		TimeZone:       "UTC",
 		MaxSizeBytes:   1 << 20,
-		Anchor:         catalog.StampAt(ids.EpochMicros(1)),
+		Anchor:         catalog.CommitTimeAt(ids.EpochMicros(1)),
 		DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](10_000), AckWait: 120_000_000, MaxDeliver: 1000, MaxDefer: 1, RetryDelayMin: 1_000, RetryDelayMax: 86_400_000_000, DeadLetterMaxAge: opt.Some[ids.DurationMicros](1_000_000), DeadLetterMaxSize: opt.Some[uint64](1 << 20)},
 	})
 	s.object(t, catalog.PublicID, "a_report", &catalog.Schedule{
@@ -46,7 +46,7 @@ func TestSystemSchedulesListsTheSchedulesWithTheirSettings(t *testing.T) {
 		Cron:           "30 18 1 * *",
 		TimeZone:       "UTC",
 		MaxSizeBytes:   1 << 20,
-		Anchor:         catalog.StampAt(ids.EpochMicros(1)),
+		Anchor:         catalog.CommitTimeAt(ids.EpochMicros(1)),
 		DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](1), AckWait: 1_000_000, MaxDeliver: 1, MaxDefer: 1, RetryDelayMin: 1_000, RetryDelayMax: 1_000},
 	})
 	want := []string{
@@ -75,7 +75,7 @@ func TestSystemScheduleStatsShowsTheFiringAndTheTicks(t *testing.T) {
 			Cron:           "* * * * *",
 			TimeZone:       "UTC",
 			MaxSizeBytes:   1 << 20,
-			Anchor:         catalog.StampAt(ids.EpochMicros(start.UnixMicro())),
+			Anchor:         catalog.CommitTimeAt(ids.EpochMicros(start.UnixMicro())),
 			DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](1), AckWait: 1_000_000, MaxDeliver: 1, MaxDefer: 1, RetryDelayMin: 1_000, RetryDelayMax: 1_000},
 		}
 		if paused {
@@ -139,7 +139,7 @@ func TestSystemScheduleStatsUsesScheduleResumeMicrosBaseline(t *testing.T) {
 		Cron:           "* * * * *",
 		TimeZone:       "UTC",
 		MaxSizeBytes:   1 << 20,
-		Anchor:         catalog.StampAt(ids.EpochMicros(base.UnixMicro())),
+		Anchor:         catalog.CommitTimeAt(ids.EpochMicros(base.UnixMicro())),
 		DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](1), AckWait: 1_000_000, MaxDeliver: 1, MaxDefer: 1, RetryDelayMin: 1_000, RetryDelayMax: 1_000},
 	})
 	ctrl, err := catalog.EncodeControlState(catalog.ControlState{
@@ -170,7 +170,7 @@ func TestSystemScheduleStatsNextAtReflectsClockJumpReset(t *testing.T) {
 		Cron:           "0 9 * * *",
 		TimeZone:       "UTC",
 		MaxSizeBytes:   1 << 20,
-		Anchor:         catalog.StampAt(ids.EpochMicrosOf(day20.Add(8*time.Hour + 10*time.Minute))),
+		Anchor:         catalog.CommitTimeAt(ids.EpochMicrosOf(day20.Add(8*time.Hour + 10*time.Minute))),
 		DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](1), AckWait: 1_000_000, MaxDeliver: 1, MaxDefer: 1, RetryDelayMin: 1_000, RetryDelayMax: 1_000},
 	})
 	st := streamkey.ScheduleState{

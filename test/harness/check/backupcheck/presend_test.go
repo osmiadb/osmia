@@ -172,7 +172,7 @@ func newPreSendFixture(t *testing.T) preSendFixture {
 		ID:           16,
 		Cron:         "* * * * *",
 		TimeZone:     "UTC",
-		Anchor:       catalog.StampAt(ids.EpochMicrosOf(t0)),
+		Anchor:       catalog.CommitTimeAt(ids.EpochMicrosOf(t0)),
 		MaxSizeBytes: 64 << 20,
 		DeliveryPolicy: catalog.DeliveryPolicy{
 			MaxInflight:   opt.Some[uint64](1),

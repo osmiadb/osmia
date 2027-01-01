@@ -32,12 +32,10 @@ type Savepoint struct {
 	acctWrites int64
 	acctReads  int64
 
-	writes       map[string]writeUndo
-	bitmaps      map[string]bitmapUndo
-	hasDeletes   bool
-	deletes      []deletion
-	putsOnCommit bool
-	stampsLen    int
+	writes     map[string]writeUndo
+	bitmaps    map[string]bitmapUndo
+	hasDeletes bool
+	deletes    []deletion
 
 	readsLen         int
 	readsOverwrite   map[int]Read
@@ -133,8 +131,6 @@ func (t *Tx) Savepoint() (*Savepoint, error) {
 		tx:               t,
 		acctWrites:       t.acct.Writes(),
 		acctReads:        t.acct.ReadRecord(),
-		putsOnCommit:     t.writes.putsOnCommit,
-		stampsLen:        len(t.writes.stamps),
 		readsLen:         len(t.occ.reads.reads),
 		namesLen:         len(t.occ.reads.names),
 		first:            t.occ.reads.first,
@@ -285,9 +281,6 @@ func (s *Savepoint) rollbackWrites(t *Tx) {
 	if s.hasDeletes {
 		t.writes.deletes = s.deletes
 	}
-	t.writes.putsOnCommit = s.putsOnCommit
-	clear(t.writes.stamps[s.stampsLen:])
-	t.writes.stamps = t.writes.stamps[:s.stampsLen]
 }
 
 func (s *Savepoint) rollbackReads(t *Tx) {

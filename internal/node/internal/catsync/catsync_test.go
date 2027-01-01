@@ -70,7 +70,7 @@ func testSchedule(id catalog.ObjectID) *catalog.Schedule {
 		TimeZone:       "UTC",
 		MaxSizeBytes:   64 << 20,
 		PausedAt:       opt.Some[ids.EpochMicros](1),
-		Anchor:         catalog.StampAt(ids.EpochMicros(1)),
+		Anchor:         catalog.CommitTimeAt(ids.EpochMicros(1)),
 		DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](1), AckWait: 300_000_000, MaxDeliver: 5, MaxDefer: 100, RetryDelayMin: 5_000_000, RetryDelayMax: 300_000_000},
 	}
 }

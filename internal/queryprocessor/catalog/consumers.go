@@ -65,27 +65,14 @@ type StartEarliest struct{}
 // Consumer is created.
 type StartLatest struct{}
 
-// StartDecision records how a StartTime consumer compared against its
-// CREATE CONSUMER commit time.
-type StartDecision uint8
-
-const (
-	// StartDecisionPending means the decision awaits commit-time stamping
-	// inside the transaction that writes the Consumer.
-	StartDecisionPending StartDecision = iota
-	// StartDecisionTakesLater means At was at or before commit time, so
-	// every event that becomes visible later is taken.
-	StartDecisionTakesLater
-	// StartDecisionCompares means At was after commit time, so events are
-	// compared against At.
-	StartDecisionCompares
-)
-
 // StartTime starts at the first event whose visible_at is at At or after it.
-// Decision records the decision made at CREATE CONSUMER commit time.
+// CommittedAt holds the commit time of CREATE CONSUMER, or PendingCommitTime
+// inside an uncommitted transaction placeholder.
+//
+//exhaustruct:enforce
 type StartTime struct {
-	At       ids.EpochMicros
-	Decision StartDecision
+	At          ids.EpochMicros
+	CommittedAt CommitTime
 }
 
 func (StartEarliest) consumerStart() {}
@@ -190,48 +177,39 @@ func (c *Consumer) Clone() *Consumer {
 	return &d
 }
 
-// StampsAtCommit reports whether c's START AT TIMESTAMP decision must be
-// stamped at transaction commit.
-func (c *Consumer) StampsAtCommit() bool {
+// FillsCommitTime reports whether c's START AT TIMESTAMP commit time must be
+// filled at transaction commit.
+func (c *Consumer) FillsCommitTime() bool {
 	s, ok := c.Start.(StartTime)
-	return ok && s.Decision == StartDecisionPending
+	return ok && s.CommittedAt.IsPending()
 }
 
-// AtCommit returns a copy of c with its START AT TIMESTAMP decision fixed at
-// commitTime when StampsAtCommit is true, and c itself otherwise.
+// AtCommit returns a copy of c with its START AT TIMESTAMP commit time set to
+// commitTime when FillsCommitTime is true, and c itself otherwise.
 func (c *Consumer) AtCommit(commitTime time.Time) *Consumer {
-	if !c.StampsAtCommit() {
+	if !c.FillsCommitTime() {
 		return c
 	}
 	d := c.Clone()
 	s := d.Start.(StartTime)
-	if s.At <= ids.EpochMicrosOf(commitTime) {
-		s.Decision = StartDecisionTakesLater
-	} else {
-		s.Decision = StartDecisionCompares
-	}
+	s.CommittedAt = CommitTimeAt(ids.EpochMicrosOf(commitTime))
 	d.Start = s
 	return d
 }
 
 // CommittedStartTime returns the committed START AT TIMESTAMP value and
-// whether later events are always taken. It fails when c does not use
-// StartTime or its commit-time decision is still pending.
+// whether later events are always taken (At <= CommittedAt). It fails when c
+// does not use StartTime or its commit time is still pending.
 func (c *Consumer) CommittedStartTime() (at ids.EpochMicros, takesLater bool, err error) {
 	s, ok := c.Start.(StartTime)
 	if !ok {
 		return 0, false, fmt.Errorf("the consumer %d does not start at a timestamp", c.ID)
 	}
-	switch s.Decision {
-	case StartDecisionTakesLater:
-		return s.At, true, nil
-	case StartDecisionCompares:
-		return s.At, false, nil
-	case StartDecisionPending:
-		return 0, false, fmt.Errorf("the consumer %d has a start_at decision at a commit, which no committed definition has", c.ID)
-	default:
-		return 0, false, fmt.Errorf("the consumer %d has a start_at_decision %d that this build does not know", c.ID, s.Decision)
+	committedAt, ok := s.CommittedAt.Time()
+	if !ok {
+		return 0, false, fmt.Errorf("the consumer %d has a start_committed_at_micros at a commit, which no committed definition has", c.ID)
 	}
+	return s.At, s.At <= committedAt, nil
 }
 
 // StreamFull returns the name of the Stream of c with its namespace.
@@ -252,9 +230,6 @@ func (c *Consumer) validate() error {
 		return fmt.Errorf("the consumer %d has a max_delivering_per_tenant of %d and a max_delivering of %d, and has one of them", c.ID, orZero(c.MaxInflightPerTenant), orZero(c.MaxInflight))
 	case c.DeadLetterMaxSizePerTenant.IsSome() && !c.MaxInflightPerTenant.IsSome():
 		return fmt.Errorf("the consumer %d has a dead_letter_max_bytes_per_tenant and a stream without TENANT KEY", c.ID)
-	}
-	if s, ok := c.Start.(StartTime); ok && s.Decision > StartDecisionCompares {
-		return fmt.Errorf("the consumer %d has a start_at_decision %d that this build does not know", c.ID, s.Decision)
 	}
 	owner := fmt.Sprintf("the consumer %d", c.ID)
 	if err := c.DeliveryPolicy.validate(owner); err != nil {
@@ -314,14 +289,7 @@ func consumerMessage(c *Consumer) *internalv1.ConsumerDescriptor {
 		Time: func(s StartTime) struct{} {
 			msg.StartAtKind = internalv1.ConsumerStartAt_CONSUMER_START_AT_TIME
 			msg.StartAtMicros = int64(s.At)
-			switch s.Decision {
-			case StartDecisionTakesLater:
-				msg.StartAtDecision = internalv1.ConsumerStartAtDecision_CONSUMER_START_AT_DECISION_TAKES_LATER
-			case StartDecisionCompares:
-				msg.StartAtDecision = internalv1.ConsumerStartAtDecision_CONSUMER_START_AT_DECISION_COMPARES
-			case StartDecisionPending:
-				msg.StartAtDecision = internalv1.ConsumerStartAtDecision_CONSUMER_START_AT_DECISION_PENDING
-			}
+			msg.StartCommittedAtMicros = new(s.CommittedAt.micros())
 			return struct{}{}
 		},
 	})
@@ -359,8 +327,8 @@ func consumer(id ObjectID, msg *internalv1.ConsumerDescriptor) (*Consumer, error
 		if msg.GetStartAtMicros() != 0 {
 			return nil, fmt.Errorf("%s starts at no time and has the time %d", owner, msg.GetStartAtMicros())
 		}
-		if msg.GetStartAtDecision() != internalv1.ConsumerStartAtDecision_CONSUMER_START_AT_DECISION_UNSPECIFIED {
-			return nil, fmt.Errorf("%s starts at no time and has start_at_decision %d", owner, msg.GetStartAtDecision())
+		if msg.StartCommittedAtMicros != nil {
+			return nil, fmt.Errorf("%s starts at no time and has start_committed_at_micros %d", owner, *msg.StartCommittedAtMicros)
 		}
 		if msg.GetStartAtKind() == internalv1.ConsumerStartAt_CONSUMER_START_AT_EARLIEST {
 			c.Start = StartEarliest{}
@@ -368,23 +336,16 @@ func consumer(id ObjectID, msg *internalv1.ConsumerDescriptor) (*Consumer, error
 			c.Start = StartLatest{}
 		}
 	case internalv1.ConsumerStartAt_CONSUMER_START_AT_TIME:
-		var decision StartDecision
-		switch msg.GetStartAtDecision() {
-		case internalv1.ConsumerStartAtDecision_CONSUMER_START_AT_DECISION_PENDING:
-			decision = StartDecisionPending
-		case internalv1.ConsumerStartAtDecision_CONSUMER_START_AT_DECISION_TAKES_LATER:
-			decision = StartDecisionTakesLater
-		case internalv1.ConsumerStartAtDecision_CONSUMER_START_AT_DECISION_COMPARES:
-			decision = StartDecisionCompares
-		case internalv1.ConsumerStartAtDecision_CONSUMER_START_AT_DECISION_UNSPECIFIED:
-			return nil, fmt.Errorf("%s has an unspecified start_at_decision", owner)
-		default:
-			return nil, fmt.Errorf("%s has an invalid start_at_decision %d", owner, msg.GetStartAtDecision())
+		if msg.StartCommittedAtMicros == nil {
+			return nil, fmt.Errorf("%s starts at a time and has no start_committed_at_micros", owner)
 		}
-		c.Start = StartTime{At: ids.EpochMicros(msg.GetStartAtMicros()), Decision: decision}
+		c.Start = StartTime{
+			At:          ids.EpochMicros(msg.GetStartAtMicros()),
+			CommittedAt: commitTimeFromMicros(*msg.StartCommittedAtMicros),
+		}
 	case internalv1.ConsumerStartAt_CONSUMER_START_AT_UNSPECIFIED:
-		if msg.GetStartAtDecision() != internalv1.ConsumerStartAtDecision_CONSUMER_START_AT_DECISION_UNSPECIFIED {
-			return nil, fmt.Errorf("%s has an unspecified start kind with start_at_decision %d", owner, msg.GetStartAtDecision())
+		if msg.StartCommittedAtMicros != nil {
+			return nil, fmt.Errorf("%s has an unspecified start kind with start_committed_at_micros %d", owner, *msg.StartCommittedAtMicros)
 		}
 	}
 	return c, nil

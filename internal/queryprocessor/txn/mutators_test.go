@@ -3,7 +3,6 @@ package txn
 import (
 	"math"
 	"testing"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -81,8 +80,8 @@ func TestEveryTxMutatorReturnsTxTooLargeImmediately(t *testing.T) {
 		{"DeleteRow", func(_ *testing.T, tx *Tx) error {
 			return tx.DeleteRow([]byte("\x7fr"), fromRows{def: def})
 		}},
-		{"PutOnCommit", func(_ *testing.T, tx *Tx) error {
-			return tx.PutOnCommit([]byte("\x7fk"), []byte("1234"), func(time.Time) ([]byte, error) { return []byte("5678"), nil })
+		{"PutOnCommit", func(t *testing.T, tx *Tx) error {
+			return tx.PutOnCommit([]byte("\x7fk"), fixedTimeTemplate(t, []byte("12345678"), 0))
 		}},
 		{"SetBitmapBit", func(_ *testing.T, tx *Tx) error { return tx.SetBitmapBit(chunkKey, 1) }},
 		{"ClearBitmapBit", func(_ *testing.T, tx *Tx) error { return tx.ClearBitmapBit(chunkKey, 1) }},
@@ -145,8 +144,8 @@ func TestEveryTxMutatorReturnsTxTooLargeImmediately(t *testing.T) {
 			if len(tx.events.ops) != 0 || len(tx.events.outbox) != 0 || len(tx.events.names.named) != 0 || len(tx.events.names.canceled) != 0 || len(tx.events.dlq.events) != 0 {
 				t.Errorf("%s buffered partial event state: %+v", tc.name, tx.events)
 			}
-			if len(tx.writes.writes) != 1 || len(tx.writes.bitmaps) != 0 || len(tx.writes.deletes) != 0 || len(tx.writes.stamps) != 0 {
-				t.Errorf("%s buffered partial kv state: writes=%d bitmaps=%d deletes=%d stamps=%d", tc.name, len(tx.writes.writes), len(tx.writes.bitmaps), len(tx.writes.deletes), len(tx.writes.stamps))
+			if len(tx.writes.writes) != 1 || len(tx.writes.bitmaps) != 0 || len(tx.writes.deletes) != 0 {
+				t.Errorf("%s buffered partial kv state: writes=%d bitmaps=%d deletes=%d", tc.name, len(tx.writes.writes), len(tx.writes.bitmaps), len(tx.writes.deletes))
 			}
 			if len(tx.alloc.counterOrder) != 0 {
 				t.Errorf("%s buffered %d counters", tc.name, len(tx.alloc.counterOrder))

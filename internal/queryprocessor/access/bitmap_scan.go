@@ -100,21 +100,22 @@ type pkOrderOpts struct {
 const pkOrderBitmapSortLimit uint64 = 4096
 
 // afterPKClipLower returns the exclusive KV lower bound strictly past afterPK
-// for an ascending primary-key scan, or nil when no clipping applies.
-func afterPKClipLower(t codec.Table, keyRange Selection, reverse bool, afterPKOpt opt.Val[[]byte]) ([]byte, error) {
+// for an ascending primary-key scan, or no value when no clipping applies.
+func afterPKClipLower(t codec.Table, keyRange Selection, reverse bool, afterPKOpt opt.Val[[]byte]) (opt.Val[[]byte], error) {
+	var none opt.Val[[]byte]
 	afterPK, hasAfter := afterPKOpt.Get()
 	if !hasAfter || reverse || keyRange.selectionKey().Kind() != catalog.PrimaryKeyKind {
-		return nil, nil
+		return none, nil
 	}
 	kt, err := codec.KeyTenant(t.Def, t.Tenant)
 	if err != nil {
-		return nil, err
+		return none, err
 	}
 	lastKey, err := codec.TableRowKeyFromPK(t.Def.ID, kt, afterPK)
 	if err != nil {
-		return nil, err
+		return none, err
 	}
-	return codec.KeyAfter(lastKey), nil
+	return opt.Some(codec.KeyAfter(lastKey)), nil
 }
 
 // ScanBitmap evaluates opts.Where via EvalBitmap, and maps the candidate row

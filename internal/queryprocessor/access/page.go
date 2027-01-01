@@ -292,20 +292,21 @@ func boundarySpan(t codec.Table, k catalog.Key, b *PageBoundary) (keyspace.Span,
 	return keyspace.Span{Start: key, End: codec.KeyAfter(key)}, nil
 }
 
+// pageInternalOpts carries internal fast-path state passed by sibling access
+// functions without widening PageScanOptions. When whereBM is non-nil, the
+// caller retains ownership of its bitmap and must pass no lazy links.
+type pageInternalOpts struct {
+	// clipLower raises the inclusive lower KV bound of a forward scan.
+	clipLower opt.Val[[]byte]
+	whereBM   *trackedbm.Bitmap
+}
+
 // ScanPage performs a key-ordered paginated scan over the spans of sel in t.
 // It clips spans against opts.Boundary, skips non-overlapping spans without
 // scanning or recording them, enforces the per-page scanned-byte cutoff
 // (reading the first entry unconditionally), supports 1-entry raw lookahead
 // excluded from the byte cutoff, and records only the touched half-open KV
 // range and fetched base row point reads in tx under src.
-// pageInternalOpts carries internal fast-path state passed by sibling access
-// functions without widening PageScanOptions. When whereBM is non-nil, the
-// caller retains ownership of its bitmap and must pass no lazy links.
-type pageInternalOpts struct {
-	clipLower []byte
-	whereBM   *trackedbm.Bitmap
-}
-
 func ScanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, sel Selection, need codec.Need, src catalog.ReadSource, opts PageScanOptions, fn func(row codec.Row, size int) (PageAction, error)) (PageScanResult, error) {
 	return scanPage(tx, acct, t, sel, need, src, opts, pageInternalOpts{}, anyPageSink{fn: fn})
 }
@@ -334,9 +335,9 @@ func scanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, sel 
 		}
 	}
 
-	if internal.clipLower != nil && !opts.Reverse {
-		if clipLower == nil || bytes.Compare(internal.clipLower, clipLower) > 0 {
-			clipLower = internal.clipLower
+	if lower, ok := internal.clipLower.Get(); ok && !opts.Reverse {
+		if clipLower == nil || bytes.Compare(lower, clipLower) > 0 {
+			clipLower = lower
 		}
 	}
 

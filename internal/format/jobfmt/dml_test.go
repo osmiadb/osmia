@@ -163,6 +163,7 @@ func TestDMLJobSpecSlotTableIDs(t *testing.T) {
 				Kind:              internalv1.DMLStatementKind_DML_STATEMENT_KIND_UPDATE,
 				TargetTableId:     10,
 				SourceNamespaceId: new(uint64(2)),
+				FrozenNowMicros:   new(int64(1)),
 			},
 		},
 		{
@@ -173,6 +174,7 @@ func TestDMLJobSpecSlotTableIDs(t *testing.T) {
 				Kind:              internalv1.DMLStatementKind_DML_STATEMENT_KIND_UPDATE,
 				TargetTableId:     10,
 				HasConflictUpdate: true,
+				FrozenNowMicros:   new(int64(1)),
 			},
 		},
 		{
@@ -183,6 +185,7 @@ func TestDMLJobSpecSlotTableIDs(t *testing.T) {
 				Kind:              internalv1.DMLStatementKind_DML_STATEMENT_KIND_DELETE,
 				TargetTableId:     10,
 				SourceNamespaceId: new(uint64(2)),
+				FrozenNowMicros:   new(int64(1)),
 			},
 		},
 		{
@@ -193,6 +196,7 @@ func TestDMLJobSpecSlotTableIDs(t *testing.T) {
 				Kind:              internalv1.DMLStatementKind_DML_STATEMENT_KIND_DELETE,
 				TargetTableId:     10,
 				HasConflictUpdate: true,
+				FrozenNowMicros:   new(int64(1)),
 			},
 		},
 		{
@@ -204,6 +208,17 @@ func TestDMLJobSpecSlotTableIDs(t *testing.T) {
 				TargetTableId:     10,
 				SourceTableId:     new(uint64(11)),
 				SourceNamespaceId: new(uint64(0)),
+				FrozenNowMicros:   new(int64(1)),
+			},
+		},
+		{
+			name: "missing frozen_now_micros",
+			spec: &internalv1.DMLJobSpec{
+				Scope:             internalv1.DMLJobScope_DML_JOB_SCOPE_CROSS_TENANT,
+				RegistrationScope: internalv1.DMLRegistrationScope_DML_REGISTRATION_SCOPE_UNBOUND,
+				Kind:              internalv1.DMLStatementKind_DML_STATEMENT_KIND_UPDATE,
+				TargetTableId:     10,
+				FrozenNowMicros:   nil,
 			},
 		},
 	}
@@ -478,6 +493,9 @@ func TestDMLJobRecordRejections(t *testing.T) {
 		}},
 		{"unspecified statement kind", validGlobal, func(m *internalv1.JobRecord) {
 			m.GetDmlSpec().Kind = internalv1.DMLStatementKind_DML_STATEMENT_KIND_UNSPECIFIED
+		}},
+		{"missing frozen_now_micros", validGlobal, func(m *internalv1.JobRecord) {
+			m.GetDmlSpec().FrozenNowMicros = nil
 		}},
 		{"unspecified registration scope", validGlobal, func(m *internalv1.JobRecord) {
 			m.GetDmlSpec().RegistrationScope = internalv1.DMLRegistrationScope_DML_REGISTRATION_SCOPE_UNSPECIFIED

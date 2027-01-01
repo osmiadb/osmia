@@ -34,7 +34,7 @@ import (
 type KilledJob = joblease.KilledJob
 
 // DropKillPlan carries the conflict reads, write ranges, staged deletions,
-// CommitTime finalizer, and killed-job metadata returned by
+// CommitTime fill templates, and killed-job metadata returned by
 // PlanDropTableKills.
 type DropKillPlan = joblease.DropKillPlan
 
@@ -235,36 +235,23 @@ func (c *JobCoordinator) acquireTableJobLeaseOnce(ctx context.Context, tableID i
 	if err != nil {
 		return 0, dberr.Internal(err)
 	}
-	if err := tx.Put(leaseKey, placeholder); err != nil {
+	tmpl, err := commitrequest.NewValueTemplate(placeholder, commitrequest.FillSpan{
+		Offset: 0,
+		Len:    8,
+		Value:  commitrequest.FillCommitLSNBE64,
+	})
+	if err != nil {
+		return 0, dberr.Internal(err)
+	}
+	if err := tx.PutOnCommit(leaseKey, tmpl); err != nil {
 		return 0, err
 	}
 	txOpen = false
-	cr, err := c.meta.commitCatalog(ctx, tx, stampLeaseSend(c.meta.adj.Commit, leaseKey), commitrequest.DiskFullRejectClient, nil, commitEffects{})
+	cr, err := c.meta.commitCatalog(ctx, tx, c.meta.adj.Commit, commitrequest.DiskFullRejectClient, nil, commitEffects{})
 	if err != nil {
 		return 0, err
 	}
 	return ids.LeaseEpoch(cr.ansLSN), nil
-}
-
-func stampLeaseSend(next send, leaseKey []byte) send {
-	return func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
-		prev := req.Finalize
-		req.Finalize = func(f commitrequest.Finalized) ([]logentry.Mutation, error) {
-			var more []logentry.Mutation
-			if prev != nil {
-				var err error
-				if more, err = prev(f); err != nil {
-					return nil, err
-				}
-			}
-			val, err := keyspace.EncodeTableJobLeaseEpoch(ids.LeaseEpoch(f.CommitPos.LSN))
-			if err != nil {
-				return nil, err
-			}
-			return append(more, logentry.TablePut{Key: leaseKey, Value: val}), nil
-		}
-		return next(ctx, req)
-	}
 }
 
 // ReleaseTableJobLease deletes table_job_lease (0x29) for (tableID, shardID)

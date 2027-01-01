@@ -27,22 +27,16 @@ type KilledJob struct {
 }
 
 // DropKillPlan holds the conflict reads, write ranges, staged deletions,
-// CommitTime finalizer, and post-commit release metadata for killing every
-// single-partition DML job referencing dropped tables on one Data Shard.
+// CommitTime fill templates, and post-commit release metadata for killing
+// every single-partition DML job referencing dropped tables on one Data Shard.
 //
 //exhaustruct:enforce
 type DropKillPlan struct {
-	Reads     []commitrequest.Range
-	Writes    []commitrequest.Range
-	Mutations []logentry.Mutation
-	Finalize  func(fin commitrequest.Finalized) ([]logentry.Mutation, error)
-	Killed    []KilledJob
-}
-
-type finalizedKill struct {
-	termKey []byte
-	rec     jobfmt.JobRecord
-	fill    jobfmt.CommitTimeFill
+	Reads       []commitrequest.Range
+	Writes      []commitrequest.Range
+	Mutations   []logentry.Mutation
+	CommitFills []commitrequest.CommitFill
+	Killed      []KilledJob
 }
 
 // PlanDropTableKills inspects v's active_dml_job (0x2a) records and builds a
@@ -50,7 +44,7 @@ type finalizedKill struct {
 // [0x2a, 0x2b) in Reads so a racing registration forces an abort and rescan.
 func PlanDropTableKills(v View, isGlobal bool, dropped []ids.ObjectID) (DropKillPlan, error) {
 	if len(dropped) == 0 {
-		return DropKillPlan{Reads: nil, Writes: nil, Mutations: nil, Finalize: nil, Killed: nil}, nil
+		return DropKillPlan{Reads: nil, Writes: nil, Mutations: nil, CommitFills: nil, Killed: nil}, nil
 	}
 	droppedSet := make(map[ids.ObjectID]bool, len(dropped))
 	for _, id := range dropped {
@@ -59,19 +53,18 @@ func PlanDropTableKills(v View, isGlobal bool, dropped []ids.ObjectID) (DropKill
 		}
 	}
 	if len(droppedSet) == 0 {
-		return DropKillPlan{Reads: nil, Writes: nil, Mutations: nil, Finalize: nil, Killed: nil}, nil
+		return DropKillPlan{Reads: nil, Writes: nil, Mutations: nil, CommitFills: nil, Killed: nil}, nil
 	}
 	plan := DropKillPlan{
 		Reads: []commitrequest.Range{{
 			Lower: keys.ActiveDmlJob.Tag(),
 			Upper: keys.ActiveDmlJob.End(),
 		}},
-		Writes:    nil,
-		Mutations: nil,
-		Finalize:  nil,
-		Killed:    nil,
+		Writes:      nil,
+		Mutations:   nil,
+		CommitFills: nil,
+		Killed:      nil,
 	}
-	var finalized []finalizedKill
 	err := v.Scan(keys.ActiveDmlJob.Tag(), keys.ActiveDmlJob.End(), func(key, value []byte) error {
 		tn, jid, derr := keyspace.DecodeActiveDmlJobKey(key)
 		if derr != nil {
@@ -155,30 +148,20 @@ func PlanDropTableKills(v View, isGlobal bool, dropped []ids.ObjectID) (DropKill
 		if nerr != nil {
 			return fmt.Errorf("active_dml_job %s: %w", jid, nerr)
 		}
-		finalized = append(finalized, finalizedKill{termKey: termKey, rec: nextRec, fill: eff.CommitTimeFill})
+		raw, tmplOpt, eerr := EncodeJobRecordCommitFill(nextRec, eff.CommitTimeFill)
+		if eerr != nil {
+			return fmt.Errorf("active_dml_job %s: %w", jid, eerr)
+		}
+		if tmpl, ok := tmplOpt.Get(); ok {
+			plan.CommitFills = append(plan.CommitFills, commitrequest.CommitFill{Key: termKey, Template: tmpl})
+		} else {
+			plan.Mutations = append(plan.Mutations, logentry.TablePut{Key: termKey, Value: raw})
+		}
 		plan.Killed = append(plan.Killed, KilledJob{JobID: jid, TableIDs: tables, Event: eff.Event})
 		return nil
 	})
 	if err != nil {
 		return DropKillPlan{}, err
-	}
-	if len(finalized) > 0 {
-		plan.Finalize = func(fin commitrequest.Finalized) ([]logentry.Mutation, error) {
-			at := ids.EpochMicrosOf(fin.CommitTime)
-			out := make([]logentry.Mutation, 0, len(finalized))
-			for _, fj := range finalized {
-				stamped, ferr := jobfmt.FillCommitTime(fj.rec, fj.fill, at)
-				if ferr != nil {
-					return nil, ferr
-				}
-				encoded, eerr := jobfmt.EncodeJobRecord(stamped)
-				if eerr != nil {
-					return nil, eerr
-				}
-				out = append(out, logentry.TablePut{Key: fj.termKey, Value: encoded})
-			}
-			return out, nil
-		}
 	}
 	return plan, nil
 }

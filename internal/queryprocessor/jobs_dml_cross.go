@@ -390,12 +390,10 @@ func startCrossTenantDMLJobOnce(
 	if err != nil {
 		return StartJobResult{}, TxMeta{}, dberr.Internal(err)
 	}
-	placeholder, err := jobfmt.EncodeJobRecord(rec)
-	if err != nil {
-		return StartJobResult{}, TxMeta{}, dberr.Internal(err)
-	}
-	if err := tx.Put(jobKey, placeholder); err != nil {
-		recordOutcome(err, tx.Account())
+	if err := putJobRecord(tx, jobKey, rec, eff.CommitTimeFill); err != nil {
+		if !isInternalErr(err) {
+			recordOutcome(err, tx.Account())
+		}
 		return StartJobResult{}, TxMeta{}, err
 	}
 	if err := tx.Put(payloadKey, payloadBytes); err != nil {
@@ -474,7 +472,7 @@ func startCrossTenantDMLJobOnce(
 	}
 	txAcct := tx.Account()
 	txOpen = false
-	cr, err := p.commitCatalog(ctx, tx, withJobCommitTime(p.adj.Commit, jobKey, rec, eff.CommitTimeFill), commitrequest.DiskFullRejectClient, ca, commitEffects{events: evs})
+	cr, err := p.commitCatalog(ctx, tx, p.adj.Commit, commitrequest.DiskFullRejectClient, ca, commitEffects{events: evs})
 	if err != nil {
 		if _, isConflict := errors.AsType[conflictError](err); !isConflict {
 			recordOutcome(err, txAcct)

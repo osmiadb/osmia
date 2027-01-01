@@ -813,11 +813,7 @@ func controlJobOnce(
 		if loc.active && eff.ReleaseShardLease {
 			dmlTablesToRelease = dmlSlotTables
 		}
-		placeholder, err := jobfmt.EncodeJobRecord(nextRec)
-		if err != nil {
-			return ControlJobResult{}, true, dberr.Internal(err)
-		}
-		if err := tx.Put(termKey, placeholder); err != nil {
+		if err := putJobRecord(tx, termKey, nextRec, eff.CommitTimeFill); err != nil {
 			return ControlJobResult{}, true, err
 		}
 		evs, err := mapJobEvent(eff.Event)
@@ -835,7 +831,7 @@ func controlJobOnce(
 			privileges: privs,
 			audits:     audits,
 		}
-		sendFn := withJobCommitTime(owner.adj.Commit, termKey, nextRec, eff.CommitTimeFill)
+		sendFn := owner.adj.Commit
 		if hasTenant && fence.Has() {
 			f := fence
 			base := sendFn

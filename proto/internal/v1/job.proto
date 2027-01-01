@@ -142,8 +142,8 @@ message DMLJobSpec {
   //
   // Skip: new message unread by old binaries.
   optional bytes bound_fence_token_sha256 = 7;
-  // Skip: new message unread by old binaries.
-  int64 frozen_now_unix_micros = 8;
+  reserved 8;
+  reserved "frozen_now_unix_micros";
   // Meta table_job_lease epoch for single-partition DML jobs (non-zero); 0 for
   // cross-tenant DML jobs.
   //
@@ -170,6 +170,13 @@ message DMLJobSpec {
   //
   // Skip: new message unread by old binaries.
   bool has_conflict_update = 13;
+  // Fixed-width registration commit timestamp in microseconds since the Unix
+  // epoch so CommitTime filling never alters DMLJobSpec's submessage byte
+  // length.
+  //
+  // Skip: the State Machine never decodes job records; an older Query
+  // Processor skips field 14 while applying identical KV mutations.
+  optional sfixed64 frozen_now_micros = 14;
 }
 
 // NamedParamValue stores one named parameter bound to a DML job.

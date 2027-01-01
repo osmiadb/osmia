@@ -13,7 +13,8 @@ import (
 )
 
 // PlaceholderCommitTime marks a commit timestamp placeholder stored before
-// FillCommitTime replaces it with the committed timestamp.
+// commit-time filling replaces the offsets returned by
+// EncodeJobRecordWithCommitTimeOffsets with the committed timestamp.
 const PlaceholderCommitTime = ids.EpochMicros(math.MaxInt64)
 
 const defaultFailureMessage = "job failed"
@@ -84,7 +85,7 @@ type ClearReservation struct{}
 func (ClearReservation) reservationEffect() {}
 
 // CommitTimeFill is the sealed set of timestamp placeholders that
-// FillCommitTime replaces with the committed timestamp.
+// EncodeJobRecordWithCommitTimeOffsets locates for commit-time replacement.
 //
 //sumtype:decl
 type CommitTimeFill interface {
@@ -360,58 +361,6 @@ func StartDML(in DMLStart) (JobRecord, Effects, error) {
 		CommitTimeFill:    FillStartedAt{AlsoFrozenNow: true},
 		ReleaseShardLease: false,
 	}, nil
-}
-
-// FillCommitTime returns a validated copy of rec with commitTime applied
-// according to fill.
-func FillCommitTime(rec JobRecord, fill CommitTimeFill, commitTime ids.EpochMicros) (JobRecord, error) {
-	if _, err := EncodeJobRecord(rec); err != nil {
-		return JobRecord{}, fmt.Errorf("fill commit time: %w", err)
-	}
-	out := rec
-	switch f := fill.(type) {
-	case NoCommitTimeFill:
-		return out, nil
-	case FillStartedAt:
-		out.StartedAt = commitTime
-		if f.AlsoFrozenNow {
-			dml, ok := out.Spec.(DMLJobSpec)
-			if !ok {
-				return JobRecord{}, errors.New("fill commit time: AlsoFrozenNow requires DML job spec")
-			}
-			dml.FrozenNow = commitTime
-			out.Spec = dml
-		}
-	case FillFinishedAt:
-		switch st := out.Status.(type) {
-		case StatusSucceeded:
-			st.FinishedAt = commitTime
-			out.Status = st
-		case StatusFailed:
-			if out.Spec.Kind() != JobKindDDL {
-				return JobRecord{}, errors.New("fill commit time: DML FAILED status has no finished_at")
-			}
-			st.FinishedAt = opt.Some(commitTime)
-			out.Status = st
-		case StatusKilled:
-			st.FinishedAt = commitTime
-			out.Status = st
-		case StatusRunning, StatusPaused:
-			return JobRecord{}, fmt.Errorf("fill commit time: state %s has no finished_at", out.State())
-		case nil:
-			return JobRecord{}, errors.New("fill commit time: status is nil")
-		default:
-			return JobRecord{}, fmt.Errorf("fill commit time: unsupported status %T", out.Status)
-		}
-	case nil:
-		return JobRecord{}, errors.New("fill commit time: fill descriptor is nil")
-	default:
-		return JobRecord{}, fmt.Errorf("fill commit time: unsupported fill descriptor %T", fill)
-	}
-	if _, err := EncodeJobRecord(out); err != nil {
-		return JobRecord{}, fmt.Errorf("fill commit time: %w", err)
-	}
-	return out, nil
 }
 
 // Next validates rec, applies cmd according to the job lifecycle transition

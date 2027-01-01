@@ -458,7 +458,6 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 	var (
 		termKey   []byte
 		finished  = chunkRes.ReachedEnd
-		finishRec jobfmt.JobRecord
 		finishEff jobfmt.Effects
 		finishEvs []jobEvent
 	)
@@ -482,6 +481,7 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 		if err != nil {
 			return nil, err
 		}
+		var finishRec jobfmt.JobRecord
 		var nerr error
 		finishRec, finishEff, nerr = jobfmt.Next(rec, jobfmt.Succeed{
 			FinishedAt:    jobfmt.PlaceholderCommitTime,
@@ -495,11 +495,10 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 		if evErr != nil {
 			return nil, evErr
 		}
-		placeholder, eerr := jobfmt.EncodeJobRecord(finishRec)
-		if eerr != nil {
-			return nil, eerr
-		}
-		if err := tx.Put(termKey, placeholder); err != nil {
+		if err := putJobRecord(tx, termKey, finishRec, finishEff.CommitTimeFill); err != nil {
+			if isInternalErr(err) {
+				return nil, err
+			}
 			return failErr(err)
 		}
 	} else {
@@ -543,11 +542,7 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 		return nil, err
 	}
 
-	sendFn := p.adj.Commit
-	if finished {
-		sendFn = withJobCommitTime(sendFn, termKey, finishRec, finishEff.CommitTimeFill)
-	}
-	ans, err := sendFn(ctx, req)
+	ans, err := p.adj.Commit(ctx, req)
 	if err != nil {
 		if _, isFence := errors.AsType[*commitrequest.FenceRejected](err); isFence {
 			fe := p.fenceError(tn, err)

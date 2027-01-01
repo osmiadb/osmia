@@ -624,7 +624,7 @@ func (p *Processor) runConcurrent(ctx context.Context, b *batchRun, targetShard 
 			nonLifecycle: b.nonLifecycle,
 			audits:       audits,
 		}
-		cr, err := p.commitCatalog(ctx, tx, stampKilledJobs(p.adj.Commit, b.killedJobs), batchDiskFullPolicy(b), ca, commitEffects{events: commitEvents})
+		cr, err := p.commitCatalog(ctx, tx, p.adj.Commit, batchDiskFullPolicy(b), ca, commitEffects{events: commitEvents})
 		if err != nil {
 			if c, ok := errors.AsType[conflictError](err); ok {
 				b.conflicted = tx.Preconditions()
@@ -795,13 +795,13 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 		// does not run alone: it checks the reads again, and a conflict
 		// runs the batch alone again.
 		sent := false
-		send := stampKilledJobs(func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+		send := func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
 			if sent {
 				return p.adj.Commit(ctx, req)
 			}
 			sent = true
 			return alone.Commit(ctx, req)
-		}, b.killedJobs)
+		}
 		ca := &commitAuth{
 			principal:    b.auth.principal(),
 			tenant:       tx.Tenant(),

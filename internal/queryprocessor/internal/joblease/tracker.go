@@ -84,7 +84,7 @@
 //     Point read of each killed job's row cursor (0x2b subkey 0x02), deletes
 //     0x2a plus 0x2b subkeys 0x01 and 0x02 while leaving subkey 0x03 intact,
 //     and emits the terminal KILLED summary (0x28 on Tenant Shards, 0x06 on
-//     the Global Shard) inside Finalize stamped with CommitTime.
+//     the Global Shard) via CommitFills stamped with CommitTime.
 package joblease
 
 import (

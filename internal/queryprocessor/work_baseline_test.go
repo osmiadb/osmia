@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -1016,4 +1017,239 @@ func TestPreCommitOnceReachesSerialRetry(t *testing.T) {
 	if calls != 1 {
 		t.Fatalf("PreCommitOnce calls = %d, want 1", calls)
 	}
+}
+
+type commitReadSpy struct {
+	*testAdjudicator
+	inCommit   atomic.Bool
+	stateReads atomic.Int64
+	chunkReads atomic.Int64
+}
+
+func (s *commitReadSpy) reset() {
+	s.stateReads.Store(0)
+	s.chunkReads.Store(0)
+}
+
+func (s *commitReadSpy) reads() uint64 {
+	return uint64(s.stateReads.Load() + s.chunkReads.Load())
+}
+
+func (s *commitReadSpy) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+	s.inCommit.Store(true)
+	defer s.inCommit.Store(false)
+	return s.testAdjudicator.Commit(ctx, req)
+}
+
+func startWithCommitReadSpy(t *testing.T, clk clock.Clock) (*env, *Processor, *commitReadSpy) {
+	t.Helper()
+	e := newEnv(t, true)
+	state := stateViews{e.machine.Views()}
+	highest, err := HighestObjectID(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseReadState := stateReader(state)
+	baseReadChunk := ReadChunk(state)
+	var spy *commitReadSpy
+	adj := adjudicator.Start(adjudicator.Config{
+		Journal:    e.log,
+		Clock:      clk,
+		LeaderTime: e.machine.Views().LeaderTime(),
+		Floor:      e.log.CommittedLSN(),
+		ObjectIDs:  uint64(highest),
+		ReadChunk: func(ctx context.Context, key []byte, from logentry.LSN) (opt.Val[[]byte], logentry.LSN, error) {
+			if spy != nil && spy.inCommit.Load() {
+				spy.chunkReads.Add(1)
+			}
+			return baseReadChunk(ctx, key, from)
+		},
+		ReadState: func(ctx context.Context, from logentry.LSN) (commitrequest.StateRead, error) {
+			if spy != nil && spy.inCommit.Load() {
+				spy.stateReads.Add(1)
+			}
+			return baseReadState(ctx, from)
+		},
+		ShardID:       "shard_1",
+		ShardMapEpoch: func() ids.ShardMapEpoch { return 1 },
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.WallNow().Time()) },
+	})
+	spy = &commitReadSpy{testAdjudicator: &testAdjudicator{Adjudicator: adj}}
+	p, err := Start(t.Context(), Config{
+		Storage:       state,
+		Journal:       e.log,
+		Adjudicator:   spy,
+		Clock:         clk,
+		PendingAudits: NewPendingAudits(),
+		DeletableUpTo: func() ids.EpochMicros { return ids.EpochMicrosOf(clk.WallNow().Time()) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e, p, spy
+}
+
+func createJobFillTables(t *testing.T, p *Processor, prefix string, n int) []ids.ObjectID {
+	t.Helper()
+	const batchSize = 20
+	for start := 0; start < n; start += batchSize {
+		end := min(start+batchSize, n)
+		steps := make([]Step, 0, end-start)
+		for i := start; i < end; i++ {
+			steps = append(steps, step(fmt.Sprintf("CREATE TABLE %s_%d (id INT64, v INT64, PRIMARY KEY (id))", prefix, i)))
+		}
+		if _, _, err := p.ExecuteCatalogTx(t.Context(), steps, nil, nil); err != nil {
+			t.Fatalf("create tables [%d,%d): %v", start, end, err)
+		}
+	}
+	tableIDs := make([]ids.ObjectID, n)
+	for i := range n {
+		tableIDs[i] = tableIDOf(t, p, fmt.Sprintf("%s_%d", prefix, i))
+	}
+	return tableIDs
+}
+
+func TestWorkJobCommitFillsSinglePutPerJob(t *testing.T) {
+	sizes := workmeter.Sizes{Small: 10, Large: 100}
+	cap := internalcap.MintLoopbackJob()
+
+	t.Run("start_and_drop_kill_single_partition_dml_jobs", func(t *testing.T) {
+		startReads := make(map[int]uint64, 2)
+		killPuts := make(map[int]uint64, 2)
+		killReads := make(map[int]uint64, 2)
+
+		workmeter.Check(t, "active_dml_job TablePuts", sizes, workmeter.Proportional{Factor: 10}, func(n int) uint64 {
+			e, p, spy := startWithCommitReadSpy(t, &fixedClock{t0})
+			tableIDs := createJobFillTables(t, p, "cf_dml", n)
+
+			startIdx := len(e.log.entries)
+			spy.reset()
+			for i := range n {
+				if _, _, err := p.StartJob(t.Context(), StartJobRequest{
+					SQL: fmt.Sprintf("START JOB UPDATE cf_dml_%d SET v = 1", i),
+					Cap: cap,
+				}, nil); err != nil {
+					t.Fatalf("StartJob(%d/%d): %v", i, n, err)
+				}
+			}
+			sReads := spy.reads()
+			startReads[n] = sReads
+			if sReads != 0 {
+				t.Fatalf("StartJob(%d): serial-section ReadState/ReadChunk = %d, want 0", n, sReads)
+			}
+			gotStartPuts := countTablePutsSince(t, e.log, startIdx, func(key, _ []byte) bool {
+				k, ok := keys.KindOf(key)
+				return ok && k == keys.ActiveDmlJob
+			})
+			if gotStartPuts != uint64(n) {
+				t.Fatalf("active_dml_job TablePuts for %d jobs = %d, want %d", n, gotStartPuts, n)
+			}
+
+			v, err := p.storage.View()
+			if err != nil {
+				t.Fatalf("View: %v", err)
+			}
+			plan, err := PlanDropTableKills(v, true, tableIDs)
+			if err != nil {
+				_ = v.Close()
+				t.Fatalf("PlanDropTableKills(%d): %v", n, err)
+			}
+			snap := v.LSN()
+			catVer := ids.CatalogVersion(v.CatalogVersion())
+			if err := v.Close(); err != nil {
+				t.Fatalf("View.Close: %v", err)
+			}
+			if len(plan.CommitFills) != n || len(plan.Killed) != n {
+				t.Fatalf("PlanDropTableKills(%d): CommitFills=%d Killed=%d, want %d/%d", n, len(plan.CommitFills), len(plan.Killed), n, n)
+			}
+
+			killIdx := len(e.log.entries)
+			spy.reset()
+			ans, err := p.adj.Commit(t.Context(), commitrequest.Request{
+				Snapshot:           snap,
+				BaseCatalogVersion: catVer,
+				Reads:              plan.Reads,
+				Writes:             plan.Writes,
+				Mutations:          plan.Mutations,
+				CommitFills:        plan.CommitFills,
+				DiskFullPolicy:     commitrequest.DiskFullAllowInternal,
+			})
+			if err != nil || ans.Kind != commitrequest.Committed {
+				t.Fatalf("drop-kill Commit(%d) = (%+v, %v), want Committed", n, ans, err)
+			}
+			p.adj.Release(ans.Ticket)
+			kReads := spy.reads()
+			killReads[n] = kReads
+			if kReads != 0 {
+				t.Fatalf("PlanDropTableKills(%d): serial-section ReadState/ReadChunk = %d, want 0", n, kReads)
+			}
+			wantFinished := ids.EpochMicrosOf(ans.CommitTime)
+			gotKillPuts := countTablePutsSince(t, e.log, killIdx, func(key, value []byte) bool {
+				k, ok := keys.KindOf(key)
+				if !ok || k != keys.Job {
+					return false
+				}
+				rec, derr := jobfmt.DecodeJobRecord(value)
+				if derr != nil {
+					t.Fatalf("DecodeJobRecord: %v", derr)
+				}
+				st, isKilled := rec.Status.(jobfmt.StatusKilled)
+				if !isKilled || st.FinishedAt != wantFinished {
+					t.Fatalf("drop-kill record status = %#v, want StatusKilled at %d", rec.Status, wantFinished)
+				}
+				return true
+			})
+			if gotKillPuts != uint64(n) {
+				t.Fatalf("job TablePuts for %d drop kills = %d, want %d", n, gotKillPuts, n)
+			}
+			killPuts[n] = gotKillPuts
+			return gotStartPuts
+		})
+		workmeter.Check(t, "drop_kill job TablePuts", sizes, workmeter.Proportional{Factor: 10}, func(n int) uint64 {
+			return killPuts[n]
+		})
+		workmeter.Check(t, "StartJob serial-section reads", sizes, workmeter.Flat{Slack: 0}, func(n int) uint64 {
+			return startReads[n]
+		})
+		workmeter.Check(t, "drop_kill serial-section reads", sizes, workmeter.Flat{Slack: 0}, func(n int) uint64 {
+			return killReads[n]
+		})
+	})
+
+	t.Run("acquire_table_job_lease", func(t *testing.T) {
+		leaseReads := make(map[int]uint64, 2)
+		workmeter.Check(t, "table_job_lease TablePuts", sizes, workmeter.Proportional{Factor: 10}, func(n int) uint64 {
+			e, p, spy := startWithCommitReadSpy(t, &fixedClock{t0})
+			tableIDs := createJobFillTables(t, p, "cf_lease", n)
+			coord := NewJobCoordinator(p)
+
+			startIdx := len(e.log.entries)
+			spy.reset()
+			for i, tblID := range tableIDs {
+				ep, err := coord.AcquireTableJobLease(t.Context(), tblID, "shard_1")
+				if err != nil {
+					t.Fatalf("AcquireTableJobLease(%d/%d): %v", i, n, err)
+				}
+				if got := readStoredLease(t, p, tblID, "shard_1"); got != ep {
+					t.Fatalf("stored lease for table %d = %d, want %d", tblID, got, ep)
+				}
+			}
+			reads := spy.reads()
+			leaseReads[n] = reads
+			if reads != 0 {
+				t.Fatalf("AcquireTableJobLease(%d): serial-section ReadState/ReadChunk = %d, want 0", n, reads)
+			}
+			got := countTablePutsSince(t, e.log, startIdx, func(key, _ []byte) bool {
+				k, ok := keys.KindOf(key)
+				return ok && k == keys.TableJobLease
+			})
+			if got != uint64(n) {
+				t.Fatalf("table_job_lease TablePuts for %d acquires = %d, want %d", n, got, n)
+			}
+			return got
+		})
+		workmeter.Check(t, "AcquireTableJobLease serial-section reads", sizes, workmeter.Flat{Slack: 0}, func(n int) uint64 {
+			return leaseReads[n]
+		})
+	})
 }

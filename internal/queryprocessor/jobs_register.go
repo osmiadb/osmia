@@ -22,6 +22,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/joblease"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -222,12 +223,10 @@ func startDDLJobOnce(p *Processor, ctx context.Context, req StartJobRequest, par
 		return StartJobResult{}, TxMeta{}, dberr.Internal(err)
 	}
 	jobKey := keyspace.JobKey(jobID)
-	placeholder, err := jobfmt.EncodeJobRecord(rec)
-	if err != nil {
-		return StartJobResult{}, TxMeta{}, dberr.Internal(err)
-	}
-	if err := tx.Put(jobKey, placeholder); err != nil {
-		recordOutcome(err, tx.Account())
+	if err := putJobRecord(tx, jobKey, rec, eff.CommitTimeFill); err != nil {
+		if !isInternalErr(err) {
+			recordOutcome(err, tx.Account())
+		}
 		return StartJobResult{}, TxMeta{}, err
 	}
 
@@ -273,7 +272,7 @@ func startDDLJobOnce(p *Processor, ctx context.Context, req StartJobRequest, par
 	}
 	txAcct := tx.Account()
 	txOpen = false
-	cr, err := p.commitCatalog(ctx, tx, withJobCommitTime(p.adj.Commit, jobKey, rec, eff.CommitTimeFill), commitrequest.DiskFullRejectClient, ca, commitEffects{events: evs})
+	cr, err := p.commitCatalog(ctx, tx, p.adj.Commit, commitrequest.DiskFullRejectClient, ca, commitEffects{events: evs})
 	if err != nil {
 		if _, isConflict := errors.AsType[conflictError](err); !isConflict {
 			recordOutcome(err, txAcct)
@@ -365,32 +364,18 @@ func buildJobOwner(p *Processor, tx *txn.Tx, s *snapshots.Handle, principal auth
 	}, nil
 }
 
-// withJobCommitTime wraps next so req.Finalize appends a second put of jobKey
-// encoded with commit-time placeholders replaced according to fill.
-func withJobCommitTime(next send, jobKey []byte, rec jobfmt.JobRecord, fill jobfmt.CommitTimeFill) send {
-	if _, none := fill.(jobfmt.NoCommitTimeFill); none {
-		return next
+func isInternalErr(err error) bool {
+	de, ok := errors.AsType[*dberr.Error](err)
+	return ok && de.Reason() == reasons.Internal
+}
+
+func putJobRecord(tx *txn.Tx, key []byte, rec jobfmt.JobRecord, fill jobfmt.CommitTimeFill) error {
+	raw, tmplOpt, err := joblease.EncodeJobRecordCommitFill(rec, fill)
+	if err != nil {
+		return dberr.Internal(err)
 	}
-	return func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
-		prev := req.Finalize
-		req.Finalize = func(f commitrequest.Finalized) ([]logentry.Mutation, error) {
-			var more []logentry.Mutation
-			if prev != nil {
-				var err error
-				if more, err = prev(f); err != nil {
-					return nil, err
-				}
-			}
-			stamped, err := jobfmt.FillCommitTime(rec, fill, ids.EpochMicrosOf(f.CommitTime))
-			if err != nil {
-				return nil, err
-			}
-			encoded, err := jobfmt.EncodeJobRecord(stamped)
-			if err != nil {
-				return nil, err
-			}
-			return append(more, logentry.TablePut{Key: jobKey, Value: encoded}), nil
-		}
-		return next(ctx, req)
+	if tmpl, ok := tmplOpt.Get(); ok {
+		return tx.PutOnCommit(key, tmpl)
 	}
+	return tx.Put(key, raw)
 }

@@ -279,11 +279,7 @@ func finalizeCrossTenantDMLJobOnce(c *JobCoordinator, ctx context.Context, jobID
 		return StageTransitionResult{}, dberr.Internal(err)
 	}
 	jobKey := keyspace.JobKey(jobID)
-	placeholder, err := jobfmt.EncodeJobRecord(nextRec)
-	if err != nil {
-		return StageTransitionResult{}, dberr.Internal(err)
-	}
-	if err := tx.Put(jobKey, placeholder); err != nil {
+	if err := putJobRecord(tx, jobKey, nextRec, eff.CommitTimeFill); err != nil {
 		return StageTransitionResult{}, err
 	}
 	evs, err := mapJobEvent(eff.Event)
@@ -291,7 +287,7 @@ func finalizeCrossTenantDMLJobOnce(c *JobCoordinator, ctx context.Context, jobID
 		return StageTransitionResult{}, err
 	}
 	txOpen = false
-	cr, err := c.meta.commitCatalog(ctx, tx, withJobCommitTime(c.meta.adj.Commit, jobKey, nextRec, eff.CommitTimeFill), commitrequest.DiskFullAllowInternal, nil, commitEffects{events: evs})
+	cr, err := c.meta.commitCatalog(ctx, tx, c.meta.adj.Commit, commitrequest.DiskFullAllowInternal, nil, commitEffects{events: evs})
 	if err != nil {
 		return StageTransitionResult{}, err
 	}
@@ -900,11 +896,7 @@ func finalizeKillCrossTenantDMLOnce(
 		return ControlJobResult{}, true, dberr.Internal(err)
 	}
 	jobKey := keyspace.JobKey(jobID)
-	placeholder, err := jobfmt.EncodeJobRecord(nextRec)
-	if err != nil {
-		return ControlJobResult{}, true, dberr.Internal(err)
-	}
-	if err := tx.Put(jobKey, placeholder); err != nil {
+	if err := putJobRecord(tx, jobKey, nextRec, eff.CommitTimeFill); err != nil {
 		return ControlJobResult{}, true, err
 	}
 	evs, err := mapJobEvent(eff.Event)
@@ -923,7 +915,7 @@ func finalizeKillCrossTenantDMLOnce(
 		audits:     audits,
 	}
 	txOpen = false
-	cr, err := owner.commitCatalog(ctx, tx, withJobCommitTime(owner.adj.Commit, jobKey, nextRec, eff.CommitTimeFill), commitrequest.DiskFullAdmitClient, ca, commitEffects{events: evs})
+	cr, err := owner.commitCatalog(ctx, tx, owner.adj.Commit, commitrequest.DiskFullAdmitClient, ca, commitEffects{events: evs})
 	if err != nil {
 		return ControlJobResult{}, true, hideRevokedJobErr(err, canSeeJobs, jobID)
 	}

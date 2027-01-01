@@ -65,9 +65,6 @@ func TestModelCellsEffectsAndRangeDelete(t *testing.T) {
 	if empty.HasNonStatsEffects() {
 		t.Fatal("empty HasNonStatsEffects = true, want false")
 	}
-	if empty.HasNonConsumerUpkeepEffects() {
-		t.Fatal("empty HasNonConsumerUpkeepEffects = true, want false")
-	}
 
 	cellOnly := NewEntryChanges()
 	cellOnly.Cells = []logentry.Mutation{logentry.TablePut{Key: ck, Value: big}}
@@ -79,9 +76,6 @@ func TestModelCellsEffectsAndRangeDelete(t *testing.T) {
 	}
 	if !cellOnly.HasNonStatsEffects() {
 		t.Fatal("cellOnly HasNonStatsEffects = false, want true")
-	}
-	if !cellOnly.HasNonConsumerUpkeepEffects() {
-		t.Fatal("cellOnly HasNonConsumerUpkeepEffects = false, want true")
 	}
 
 	m := newModelWithCellTable(t, tbl)

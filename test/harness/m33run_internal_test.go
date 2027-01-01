@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -295,15 +296,30 @@ func TestCheckServerRunWithProbesPropagatesM33Violations(t *testing.T) {
 		_ = cl.Close()
 		t.Fatal(err)
 	}
+	const streamID ids.ObjectID = 961
 	var evID [16]byte
 	evID[0] = 0x09
+	tn := keyspace.NoTenant()
+	pk, err := outboxkey.OutboxPayloadKey(1, outboxkey.OutboxGroup{Src: tn, Dst: tn, Target: streamID}, outboxkey.OutboxPos{OriginShardMapEpoch: 1, SourceLSN: 1})
+	if err != nil {
+		_ = cl.Close()
+		t.Fatal(err)
+	}
+	pv, err := outboxkey.EncodeOutboxPayload(outboxkey.OutboxPayload{
+		EventID: evID, EmittedAtMicros: 100, CatalogVersion: 1, OriginShardID: shardmap.GlobalID, Columns: []byte{1}, CausedBy: [][16]byte{evID},
+	})
+	if err != nil {
+		_ = cl.Close()
+		t.Fatal(err)
+	}
 	rawEv, err := logentry.EncodeStreamEvent(logentry.StreamEvent{EventID: evID})
 	if err != nil {
 		_ = cl.Close()
 		t.Fatal(err)
 	}
 	for i, muts := range [][]logentry.Mutation{
-		{logentry.StreamAppend{Stream: 961, Position: 1, Events: [][]byte{rawEv}}},
+		{logentry.TablePut{Key: pk, Value: pv}},
+		{logentry.StreamAppend{Stream: streamID, Position: 1, Events: [][]byte{rawEv}}},
 	} {
 		data, eerr := logentry.EncodeEntry(logentry.Entry{
 			LSN:        logentry.LSN(i + 1),
@@ -342,6 +358,9 @@ func TestCheckServerRunWithProbesPropagatesM33Violations(t *testing.T) {
 	probes := []drainedProbeRef{{opID: 77, selfTag: postDrainProbeTag}}
 	if err := checkServerRunWithProbes(t.Context(), dir, filepath.Join(dir, "data"), res, false, false, workload.LifeEnds{}, nil, opt.None[uint64](), authIdentity{}, sqlmodel.DefaultTenantLayout(), check.SecretWatch{}, probes); err != nil {
 		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(res.Violations, func(v history.Violation) bool { return v.Invariant == "EV-11" }) {
+		t.Fatalf("checkServerRunWithProbes dropped EV-11 violation: %+v", res.Violations)
 	}
 	if !slices.ContainsFunc(res.Violations, func(v history.Violation) bool { return v.Invariant == "OP-3" && strings.Contains(v.Message, "77") }) {
 		t.Fatalf("checkServerRunWithProbes dropped OP-3 probe violation: %+v", res.Violations)

@@ -200,7 +200,7 @@ func TestRawTimelineRetainsCatSyncAndNoCrossShardEpochLeak(t *testing.T) {
 	}
 	known := collectKnownNameIDs(tl)
 	if !pts[1].NonResultOnly || pts[1].TouchMatchesRefs(refs, known) {
-		t.Fatalf("pt[1] (0x07/0x25/0x26/0x27) must be NonResultOnly: %+v", pts[1])
+		t.Fatalf("pt[1] (0x07/0x25/0x27) must be NonResultOnly: %+v", pts[1])
 	}
 	if pts[2].NonResultOnly || !pts[2].TouchMatchesRefs(refs, known) {
 		t.Fatalf("pt[2] row write must match items: %+v", pts[2])

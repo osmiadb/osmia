@@ -11,7 +11,7 @@
 //     shard before BuildEpochCommits filters catalog-sync entries, retaining
 //     CatalogVersion, LeaderTime, catsync 0x08/0x09 mutations,
 //     TableDeleteRange cleanups, StreamAppend/StreamDelete object IDs, and
-//     non-conflicting 0x07/0x25/0x26/0x27 writes.
+//     non-conflicting 0x07/0x25/0x27 writes.
 //   - Names are tracked by (namespace ID, object name) and ObjectID, never by
 //     bare unqualified strings, and no ShardMap epoch variable is shared
 //     across shards.

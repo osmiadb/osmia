@@ -296,6 +296,7 @@ ORDER BY e._seq;
 | Stream または Queue のまだ見えていない、時刻指定のイベント | `FROM scheduled_events(<stream\|queue>)` | `Query`、`ExecuteTx`、`Transaction`、`Watch` |
 | Consumer または Queue の未決着の可視イベント（待機・配信中・再配信待ち・先送り待ち） | `FROM unsettled_events(<consumer\|queue>)`（[未決着イベントを読む](consumers.ja.md#未決着イベントを読む)、[Queue を読む](queues.ja.md#queue-を読む)） | `Query`、読み取り専用の `ExecuteTx` / `Transaction` |
 | Consumer または Queue の DLQ | `FROM dead_letters(<consumer\|queue>)`（[DLQ](consumers.ja.md#dlq)） | `Query`、`ExecuteTx`、`Transaction`、`Watch` |
+
 Schedule のティックも、`unsettled_events(<schedule>)` と `dead_letters(<schedule>)` で同じ RPC から読める。列の並びは [Schedule の受け取りと決着](schedules.ja.md#受け取りと決着)にある。
 
 すべてのイベント読み取り面は、**`_` で始まるシステム列を固定の順で先頭に並べ、保持している利用者定義の列（`TENANT KEY` の列を含む）を DDL の定義順でその後ろに並べる**という単一の列順規則に従う。4 つの読み取り面（`FROM <stream>`、`scheduled_events(<stream|queue>)`、`unsettled_events(<consumer|queue>)`、`dead_letters(<consumer|queue>)`）は、次の共通の基本システム列 8 列（面ごとに固有の追加システム列がある場合はその直後）の後ろに対象 Stream または Queue のすべての定義列を返す。暗黙の `_tenant` システム列は持たず、`_` で始まる列名は DB が予約しているため（[名前の規則](limits.ja.md#名前の規則)）、利用者が定義する列名とは決して衝突しない。

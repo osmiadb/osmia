@@ -215,7 +215,7 @@ func runM33LightOpsMarked(ctx context.Context, addr string, auth authIdentity, l
 		Body:       setupTx,
 	}, setupTx, rec, true); err != nil {
 		// When an earlier life was killed before setup created h_tenant, skip
-		// completed-event writes on this life while keeping stats checks above.
+		// causal-link writes on this life while keeping stats checks above.
 		if ce, ok := errors.AsType[*connect.Error](err); ok && ce.IsRemote() {
 			if reason, rerr := reasonOf(ce); rerr == nil && reason == reasons.ObjectNotFound.Reason() && strings.Contains(err.Error(), "h_tenant") {
 				return nil, nil
@@ -269,23 +269,21 @@ func runM33LightOpsMarked(ctx context.Context, addr string, auth authIdentity, l
 		Steps:      1,
 	}) {
 		req := workload.CompletedStepRequest(history.EntryGRPC, life, step)
-		if step.Kind == workload.CompletedOpSettleAndEmit {
-			txReq := req.Body.(history.ExecuteTxRequest)
-			for _, cs := range txReq.CausalSettlements {
-				d, ok := byEvent[cs.EventID]
-				if !ok {
-					return cMarks, fmt.Errorf("m33 light settle step referenced unknown event %q", cs.EventID)
-				}
-				txReq.Settlements = append(txReq.Settlements, history.Settlement{
-					Receipt: d.Receipt,
-					Action:  cs.Action,
-					Target:  cs.Target,
-				})
+		txReq := req.Body.(history.ExecuteTxRequest)
+		for _, cs := range txReq.CausalSettlements {
+			d, ok := byEvent[cs.EventID]
+			if !ok {
+				return cMarks, fmt.Errorf("m33 light settle step referenced unknown event %q", cs.EventID)
 			}
-			marker++
-			txReq.Steps = append(txReq.Steps, m33MarkerStep(stepTenant, marker))
-			req.Body = txReq
+			txReq.Settlements = append(txReq.Settlements, history.Settlement{
+				Receipt: d.Receipt,
+				Action:  cs.Action,
+				Target:  cs.Target,
+			})
 		}
+		marker++
+		txReq.Steps = append(txReq.Steps, m33MarkerStep(stepTenant, marker))
+		req.Body = txReq
 		if err := sendM33Request(ctx, cl, worker, req, rec); err != nil {
 			return cMarks, err
 		}

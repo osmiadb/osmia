@@ -83,9 +83,6 @@ func TestModelDecodeClassifiesJobKey(t *testing.T) {
 	if !putCh.HasNonStatsEffects() {
 		t.Fatal("Decode(job put): HasNonStatsEffects() = false, want true")
 	}
-	if !putCh.HasNonConsumerUpkeepEffects() {
-		t.Fatal("Decode(job put): HasNonConsumerUpkeepEffects() = false, want true")
-	}
 
 	delCh, err := m.Decode(logentry.Entry{LSN: 2, Mutations: []logentry.Mutation{logentry.TableDelete{Key: key}}})
 	if err != nil {
@@ -94,9 +91,9 @@ func TestModelDecodeClassifiesJobKey(t *testing.T) {
 	if len(delCh.Jobs) != 1 || len(delCh.Other) != 0 || len(delCh.Deletes) != 0 {
 		t.Fatalf("Decode(job delete): Jobs=%d Other=%d Deletes=%d, want 1/0/0", len(delCh.Jobs), len(delCh.Other), len(delCh.Deletes))
 	}
-	if delCh.NoDataOrCatalogEffects() || !delCh.HasNonStatsEffects() || !delCh.HasNonConsumerUpkeepEffects() {
-		t.Fatalf("Decode(job delete): unexpected effect flags no=%t nonStats=%t nonUpkeep=%t",
-			delCh.NoDataOrCatalogEffects(), delCh.HasNonStatsEffects(), delCh.HasNonConsumerUpkeepEffects())
+	if delCh.NoDataOrCatalogEffects() || !delCh.HasNonStatsEffects() {
+		t.Fatalf("Decode(job delete): unexpected effect flags no=%t nonStats=%t",
+			delCh.NoDataOrCatalogEffects(), delCh.HasNonStatsEffects())
 	}
 }
 

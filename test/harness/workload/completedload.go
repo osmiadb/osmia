@@ -10,15 +10,8 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 )
 
-// CompletedOpKind classifies one generated causal settle-and-emit workload operation.
-type CompletedOpKind uint8
-
-const (
-	CompletedOpSettleAndEmit CompletedOpKind = iota + 1
-)
-
 // CompletedDelivery describes one delivered event whose receipt and event ID
-// are settled in a CompletedOpSettleAndEmit batch.
+// are settled in a settle-and-emit batch.
 type CompletedDelivery struct {
 	EventID string
 	Receipt string
@@ -30,7 +23,6 @@ type CompletedDelivery struct {
 // NewCompletedLoad together with its SQL steps and pre-send causal history
 // metadata.
 type CompletedLoadStep struct {
-	Kind              CompletedOpKind
 	Tag               string
 	Tenant            string
 	Steps             []history.Step
@@ -39,9 +31,9 @@ type CompletedLoadStep struct {
 }
 
 // CompletedLoadConfig configures NewCompletedLoad with small thresholds.
-// When Deliveries is non-empty, CompletedOpSettleAndEmit draws real receipts
-// and event IDs from it; otherwise deterministic placeholder receipts and
-// event IDs are generated for structural, syntax, and bind validation.
+// When Deliveries is non-empty, NewCompletedLoad draws real receipts and event
+// IDs from it; otherwise deterministic placeholder receipts and event IDs are
+// generated for structural, syntax, and bind validation.
 type CompletedLoadConfig struct {
 	Seed       uint64
 	Consumer   string
@@ -159,7 +151,6 @@ func NewCompletedLoad(cfg CompletedLoadConfig) []CompletedLoadStep {
 		}
 		steps = append(steps, history.Step{SQL: emitSQL})
 		out = append(out, CompletedLoadStep{
-			Kind:              CompletedOpSettleAndEmit,
 			Tag:               fmt.Sprintf("m33.completed.settle_emit.%d", i),
 			Tenant:            stepTenant,
 			Steps:             steps,

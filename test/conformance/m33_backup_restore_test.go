@@ -401,7 +401,7 @@ func TestM33BackupRestoreAndCloneRetention(t *testing.T) {
 		t.Fatalf("pre-purge control: purgeA event %s missing from dead_letters(m33_c)", evPurgeA)
 	}
 
-	// Purge purgeA on the same shard as keepA after its 0x25/0x26 rows are persisted.
+	// Purge purgeA on the same shard as keepA after its 0x25 rows are persisted.
 	if _, err := cl.db.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{
 		Tenant: &osmiav1.TenantKey{Type: "public.m33_org", Id: purgeA},
 		Steps:  []*osmiav1.SqlStep{sqlStep("PURGE TENANT FORCE")},
@@ -421,7 +421,7 @@ func TestM33BackupRestoreAndCloneRetention(t *testing.T) {
 	wantTags := slices.Clone([]string{metaTag, globalTag, keepATag, keepBTag})
 	wantPeriodStart := t0.UTC().Truncate(10 * time.Minute)
 
-	// 1. PITR osmia restore from untouched bdir preserves flushed 0x07, 0x25, 0x26 and keeps purgeA absent.
+	// 1. PITR osmia restore from untouched bdir preserves flushed 0x07 and 0x25 and keeps purgeA absent.
 	t.Run("pitr_restore", func(t *testing.T) {
 		rdir := filepath.Join(t.TempDir(), "restored")
 		r := runCLI(t, []string{"restore", "--from", "file://" + bdir, "--data-dir", rdir}, nil, "")
@@ -437,7 +437,7 @@ func TestM33BackupRestoreAndCloneRetention(t *testing.T) {
 	})
 
 	// 2. Offline osmia clone from untouched srcDir clears source credentials,
-	//    pauses background work, preserves flushed 0x07, 0x25, 0x26, and keeps purgeA absent.
+	//    pauses background work, preserves flushed 0x07 and 0x25, and keeps purgeA absent.
 	t.Run("clone", func(t *testing.T) {
 		cloneDir := filepath.Join(t.TempDir(), "clone")
 		r := runCLI(t, []string{"clone", "--from", srcDir, "--data-dir", cloneDir}, nil, "")

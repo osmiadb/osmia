@@ -832,32 +832,6 @@ func (ch *EntryChanges) HasNonStatsEffects() bool {
 		len(ch.Records) > 0 || len(ch.RecordDeletes) > 0
 }
 
-// HasNonConsumerUpkeepEffects reports whether ch mutated any key or stream
-// outside consumer_state (0x0b), schedule_state (0x1d), and non-append,
-// non-drop stream mutations (such as freeing positions during DLQ expiry).
-func (ch *EntryChanges) HasNonConsumerUpkeepEffects() bool {
-	if len(ch.Names) > 0 || len(ch.Tables) > 0 || len(ch.Types) > 0 || len(ch.TypeNames) > 0 || ch.Counter || ch.System ||
-		len(ch.Puts) > 0 || len(ch.Orphans) > 0 || len(ch.Deletes) > 0 || len(ch.DroppedObjects) > 0 ||
-		len(ch.Ranges) > 0 || len(ch.Entries) > 0 || len(ch.Cells) > 0 ||
-		len(ch.Counters) > 0 || len(ch.RowIDCounters) > 0 || len(ch.Other) > 0 ||
-		len(ch.Streams) > 0 || len(ch.StreamNames) > 0 || len(ch.Queues) > 0 ||
-		len(ch.Consumers) > 0 || len(ch.ConsumerNames) > 0 || len(ch.Fences) > 0 ||
-		len(ch.Schedules) > 0 || len(ch.ScheduleNames) > 0 ||
-		len(ch.Outbox) > 0 || len(ch.Stats) > 0 || len(ch.Jobs) > 0 || len(ch.TenantJobs) > 0 || len(ch.JobLeases) > 0 || len(ch.ActiveDMLJobs) > 0 || len(ch.JobData) > 0 || len(ch.Auth) > 0 ||
-		len(ch.Records) > 0 || len(ch.RecordDeletes) > 0 {
-		return true
-	}
-	return slices.ContainsFunc(ch.Events, func(m logentry.Mutation) bool {
-		switch m := m.(type) {
-		case logentry.StreamAppend, logentry.TableDeleteRange:
-			return true
-		case logentry.StreamDelete:
-			return m.Drop
-		}
-		return false
-	})
-}
-
 // Apply applies the changes ch of the entry at lsn to m, records eventRenames
 // from evolved Streams/Queues, and adds a version of each name that the
 // changes change. The ranges come first, as in the entry, and then the

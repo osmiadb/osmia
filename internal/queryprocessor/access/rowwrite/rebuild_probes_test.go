@@ -449,9 +449,9 @@ func TestApplyAndApplyRowUpdateUnbackfilledSharedRowAllocatesRowID(t *testing.T)
 			acct := statementAccount(t)
 			var err error
 			if singleRow {
-				err = ApplyRow(mem, acct, &tbl, "UPDATE", Change{Old: opt.Some(kvOf(t, tbl, *oldRow)), New: newRow})
+				err = ApplyRow(mem, acct, &tbl, "UPDATE", Change{Old: opt.Some(kvOf(t, tbl, *oldRow)), New: opt.Some(CheckedRow{row: *newRow, valid: true})})
 			} else {
-				err = Apply(mem, acct, &tbl, "UPDATE", Change{Old: opt.Some(kvOf(t, tbl, *oldRow)), New: newRow})
+				err = Apply(mem, acct, &tbl, "UPDATE", Change{Old: opt.Some(kvOf(t, tbl, *oldRow)), New: opt.Some(CheckedRow{row: *newRow, valid: true})})
 			}
 			if err != nil {
 				t.Fatalf("%s failed: %v", name, err)

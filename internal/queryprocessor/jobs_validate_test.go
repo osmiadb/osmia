@@ -278,11 +278,11 @@ func TestOnlineValidationWriteOnlyGatingBuildAgainAndRollback(t *testing.T) {
 	tx, closeTx := qpOpenTx(t, l)
 	tx.UseTable(shDef.ID, "public", "sh_val", qpIdent("public", "sh_val"))
 	stmt0, _ := tx.BeginStatement(0)
-	if err := rowwrite.Apply(tx, stmt0, &shTbl, "INSERT", rowwrite.Change{New: &validRow}); err != nil {
+	if err := rowwrite.Apply(tx, stmt0, &shTbl, "INSERT", rowwrite.Change{New: qpCheckedOf(t, shTbl, validRow)}); err != nil {
 		t.Fatal(err)
 	}
 	stmt1, _ := tx.BeginStatement(1)
-	if err := rowwrite.Apply(tx, stmt1, &shTbl, "INSERT", rowwrite.Change{New: &badRow}); err != nil {
+	if err := rowwrite.Apply(tx, stmt1, &shTbl, "INSERT", rowwrite.Change{New: qpCheckedOf(t, shTbl, badRow)}); err != nil {
 		t.Fatal(err)
 	}
 	req, _, err := tx.Request()
@@ -332,11 +332,11 @@ func TestOnlineValidationBuildAgainPendingSetNotNullAndRenameKeepsTypeUser(t *te
 	txNN, closeNN := qpOpenTx(t, l)
 	txNN.UseTable(tDef.ID, "public", "t", qpIdent("public", "t"))
 	stmt0, _ := txNN.BeginStatement(0)
-	if err := rowwrite.Apply(txNN, stmt0, &tTbl, "INSERT", rowwrite.Change{New: &tValid}); err != nil {
+	if err := rowwrite.Apply(txNN, stmt0, &tTbl, "INSERT", rowwrite.Change{New: qpCheckedOf(t, tTbl, tValid)}); err != nil {
 		t.Fatal(err)
 	}
 	stmt1, _ := txNN.BeginStatement(1)
-	if err := rowwrite.Apply(txNN, stmt1, &tTbl, "INSERT", rowwrite.Change{New: &tNull}); err != nil {
+	if err := rowwrite.Apply(txNN, stmt1, &tTbl, "INSERT", rowwrite.Change{New: qpCheckedOf(t, tTbl, tNull)}); err != nil {
 		t.Fatal(err)
 	}
 	reqNN, _, err := txNN.Request()
@@ -371,11 +371,11 @@ func TestOnlineValidationBuildAgainPendingSetNotNullAndRenameKeepsTypeUser(t *te
 	txCk, closeCk := qpOpenTx(t, l)
 	txCk.UseTable(ckDef.ID, "public", "ck_tbl", qpIdent("public", "ck_tbl"))
 	ckStmt0, _ := txCk.BeginStatement(0)
-	if err := rowwrite.Apply(txCk, ckStmt0, &ckTbl, "INSERT", rowwrite.Change{New: &ckValid}); err != nil {
+	if err := rowwrite.Apply(txCk, ckStmt0, &ckTbl, "INSERT", rowwrite.Change{New: qpCheckedOf(t, ckTbl, ckValid)}); err != nil {
 		t.Fatal(err)
 	}
 	ckStmt1, _ := txCk.BeginStatement(1)
-	if err := rowwrite.Apply(txCk, ckStmt1, &ckTbl, "INSERT", rowwrite.Change{New: &ckBad}); err != nil {
+	if err := rowwrite.Apply(txCk, ckStmt1, &ckTbl, "INSERT", rowwrite.Change{New: qpCheckedOf(t, ckTbl, ckBad)}); err != nil {
 		t.Fatal(err)
 	}
 	reqCk, _, err := txCk.Request()

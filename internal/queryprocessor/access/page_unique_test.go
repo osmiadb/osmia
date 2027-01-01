@@ -63,11 +63,11 @@ func uniqueOrderTables(t *testing.T) (*bitmapMemTxn, codec.Table, BitmapPredicat
 	tx := newBitmapMemTxn()
 	acct := statement(t)
 	for i := int64(1); i <= 1030; i++ {
-		if err := rowwrite.Apply(tx, acct, &targets, "VALUES", rowwrite.Change{New: encoded(t, targets, []types.Value{types.Int64Value(i), types.Int64Value(1)})}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &targets, "VALUES", rowwrite.Change{New: checkedRow(t, targets, []types.Value{types.Int64Value(i), types.Int64Value(1)})}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := rowwrite.Apply(tx, acct, &targets, "VALUES", rowwrite.Change{New: encoded(t, targets, []types.Value{types.Int64Value(2000), types.Int64Value(0)})}); err != nil {
+	if err := rowwrite.Apply(tx, acct, &targets, "VALUES", rowwrite.Change{New: checkedRow(t, targets, []types.Value{types.Int64Value(2000), types.Int64Value(0)})}); err != nil {
 		t.Fatal(err)
 	}
 	for id := int64(1); id <= 8; id++ {
@@ -75,7 +75,7 @@ func uniqueOrderTables(t *testing.T) (*bitmapMemTxn, codec.Table, BitmapPredicat
 		if id == 7 {
 			target = 2000
 		}
-		if err := rowwrite.Apply(tx, acct, &items, "VALUES", rowwrite.Change{New: encoded(t, items, []types.Value{types.Int64Value(id), types.Int64Value(target), types.Int64Value(id % 2), types.Int64Value(10 * id)})}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &items, "VALUES", rowwrite.Change{New: checkedRow(t, items, []types.Value{types.Int64Value(id), types.Int64Value(target), types.Int64Value(id % 2), types.Int64Value(10 * id)})}); err != nil {
 			t.Fatal(err)
 		}
 	}

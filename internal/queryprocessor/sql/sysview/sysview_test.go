@@ -183,11 +183,11 @@ func (s *state) rows(t *testing.T, def *catalog.Table, rows ...[]types.Value) {
 	t.Helper()
 	tbl := codec.Table{TableRef: catalog.TableRef{Def: def, Name: "the table of the test"}}
 	for _, values := range rows {
-		row, err := codec.Encode(tbl, values)
+		row, err := rowwrite.NewCheckedRow(tbl, values, nil, func([]types.Value) error { return nil })
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := rowwrite.Apply(s, statementOf(t, nil), &tbl, "the rows", rowwrite.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(s, statementOf(t, nil), &tbl, "the rows", rowwrite.Change{New: opt.Some(row)}); err != nil {
 			t.Fatal(err)
 		}
 	}

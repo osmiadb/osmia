@@ -49,7 +49,7 @@ func execTableWithNullable(t *testing.T, rows [][]types.Value) (*catalog.Table, 
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := rowwrite.Apply(tx, acct, &atbl, "VALUES", rowwrite.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &atbl, "VALUES", rowwrite.Change{New: checkedRow(t, atbl, row.Values)}); err != nil {
 			t.Fatal(err)
 		}
 	}

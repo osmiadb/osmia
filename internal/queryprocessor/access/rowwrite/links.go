@@ -115,7 +115,7 @@ type targetKey interface {
 	findTarget(tx TableWriter, acct *account.Statement, target *catalog.TableTarget) (bool, error)
 	// ownsTuple reports whether row, a row of def, is the row named by this
 	// key with constituent tuple values vals.
-	ownsTuple(def *catalog.Table, row *codec.Row, vals []types.Value) bool
+	ownsTuple(def *catalog.Table, row codec.Row, vals []types.Value) bool
 }
 
 type pkTargetKey struct {
@@ -172,7 +172,7 @@ func (k pkTargetKey) findTarget(tx TableWriter, acct *account.Statement, target 
 	return found, nil
 }
 
-func (k pkTargetKey) ownsTuple(_ *catalog.Table, row *codec.Row, _ []types.Value) bool {
+func (k pkTargetKey) ownsTuple(_ *catalog.Table, row codec.Row, _ []types.Value) bool {
 	return bytes.Equal(k.rowKey, row.Key())
 }
 
@@ -193,7 +193,7 @@ func (k uniqueTargetKey) findTarget(tx TableWriter, acct *account.Statement, tar
 	return scanUniqueSpan(tx, acct, target, k.span)
 }
 
-func (k uniqueTargetKey) ownsTuple(def *catalog.Table, row *codec.Row, vals []types.Value) bool {
+func (k uniqueTargetKey) ownsTuple(def *catalog.Table, row codec.Row, vals []types.Value) bool {
 	key, found := def.KeyPositions(k.unique)
 	if !found {
 		return false
@@ -371,10 +371,11 @@ func changeTenant(def *catalog.Table, name dberr.Ident, ch Change) (tenant.Key, 
 	if err != nil {
 		return tenant.Key{}, false, err
 	}
-	if ch.New == nil {
+	next, ok := ch.New.Get()
+	if !ok {
 		return id, false, nil
 	}
-	newID, err := codec.RowTenant(def, name, ch.New.Values)
+	newID, err := codec.RowTenant(def, name, next.Values())
 	if err != nil {
 		return tenant.Key{}, false, err
 	}
@@ -398,14 +399,15 @@ func takesKey(def *catalog.Table, unique catalog.ConstraintID, ch Change, sameTe
 	if !found {
 		return nil, false, fmt.Errorf("a link that points to the table %d names the unique constraint %d, which the table does not have", def.ID, unique)
 	}
+	next, hasNew := ch.New.Get()
 	vals := make([]types.Value, len(positions))
-	hasNull, same := false, ch.New != nil && sameTenant
+	hasNull, same := false, hasNew && sameTenant
 	for j, pos := range positions {
 		vals[j] = oldVals[pos]
 		if vals[j].IsNull() {
 			hasNull = true
 		}
-		if same && (ch.New.Values[pos].IsNull() || !types.Equal(ch.New.Values[pos], vals[j])) {
+		if same && (next.Values()[pos].IsNull() || !types.Equal(next.Values()[pos], vals[j])) {
 			same = false
 		}
 	}
@@ -439,10 +441,11 @@ type ownedTarget struct {
 // are all non-NULL in the new row, and which names another row than the
 // old row of ch in its tenant, the row that it names.
 func ownedTargets(t codec.Table, ch Change) ([]ownedTarget, error) {
-	if ch.New == nil || t.Links == nil {
+	next, hasNew := ch.New.Get()
+	if !hasNew || t.Links == nil {
 		return nil, nil
 	}
-	id, err := codec.RowTenant(t.Def, t.NameIdent, ch.New.Values)
+	id, err := codec.RowTenant(t.Def, t.NameIdent, next.Values())
 	if err != nil {
 		return nil, err
 	}
@@ -460,7 +463,7 @@ func ownedTargets(t codec.Table, ch Change) ([]ownedTarget, error) {
 		hasNull := false
 		sameAsOld := hasOld && oldID == id
 		for j, pos := range target.Columns {
-			v := ch.New.Values[pos]
+			v := next.Values()[pos]
 			if v.IsNull() {
 				hasNull = true
 				break
@@ -490,12 +493,13 @@ func ownedTargets(t codec.Table, ch Change) ([]ownedTarget, error) {
 // not exist. The read of the key of a target is a read of the transaction,
 // with the target as its source.
 func checkTargetsNow(tx TableWriter, acct *account.Statement, t codec.Table, ch Change) error {
+	next, hasNew := ch.New.Get()
 	targets, err := ownedTargets(t, ch)
 	if err != nil {
 		return err
 	}
 	for _, o := range targets {
-		if o.target.Def.ID == t.Def.ID && o.key.ownsTuple(t.Def, ch.New, o.vals) {
+		if hasNew && o.target.Def.ID == t.Def.ID && o.key.ownsTuple(t.Def, next.row, o.vals) {
 			continue
 		}
 		found, err := o.key.findTarget(tx, acct, o.target)
@@ -596,13 +600,14 @@ func checkTakenNow(tx TableWriter, acct *account.Statement, t codec.Table, ch Ch
 	if err != nil {
 		return err
 	}
+	next, hasNew := ch.New.Get()
 	for _, r := range taken {
 		for i := range t.Links.TableIncoming {
 			in := &t.Links.TableIncoming[i]
-			if in.Link.TargetUnique != r.unique || in.Def.ID != t.Def.ID || ch.New == nil {
+			if in.Link.TargetUnique != r.unique || in.Def.ID != t.Def.ID || !hasNew {
 				continue
 			}
-			if pointsTo(ch.New.Values, in, r) {
+			if pointsTo(next.Values(), in, r) {
 				return tableLinkedRow(t.NameIdent, *in)
 			}
 		}

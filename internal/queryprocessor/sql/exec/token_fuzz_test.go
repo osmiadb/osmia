@@ -105,7 +105,7 @@ func buildFuzzPagedPlans(tb testing.TB) []fuzzPagePlan {
 		if err != nil {
 			tb.Fatal(err)
 		}
-		if err := rowwrite.Apply(stdTx, acctSetup, &atbl, "VALUES", rowwrite.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(stdTx, acctSetup, &atbl, "VALUES", rowwrite.Change{New: checkedRow(tb, atbl, row.Values)}); err != nil {
 			tb.Fatal(err)
 		}
 	}

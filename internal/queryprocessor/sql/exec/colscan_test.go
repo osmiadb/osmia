@@ -141,12 +141,12 @@ func colWorld(t *testing.T, n int, seed uint64, docBytes int, changes int) (*pag
 			t.Fatal(err)
 		}
 	}
-	encode := func(vals []types.Value) *codec.Row {
+	encode := func(vals []types.Value) opt.Val[rowwrite.CheckedRow] {
 		row, err := codec.Encode(at, vals)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return &row
+		return checkedRow(t, at, row.Values)
 	}
 	for id := range int64(n) {
 		apply(rowwrite.Change{New: encode(row(id))})
@@ -402,7 +402,7 @@ func arrWorld(t *testing.T, n, elems int) (*pageTestTxn, *colTestTxn) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := rowwrite.Apply(kv, acct, &at, "VALUES", rowwrite.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(kv, acct, &at, "VALUES", rowwrite.Change{New: checkedRow(t, at, row.Values)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -639,7 +639,7 @@ func arrivalWorld(t *testing.T, tbl *catalog.Table, vals ...[]types.Value) (*pag
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := rowwrite.Apply(kv, acct, &at, "VALUES", rowwrite.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(kv, acct, &at, "VALUES", rowwrite.Change{New: checkedRow(t, at, row.Values)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1049,7 +1049,7 @@ func sealColRows(t *testing.T, n, rowGroupRows int) *colTestTxn {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := rowwrite.Apply(kv, acct, &at, "VALUES", rowwrite.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(kv, acct, &at, "VALUES", rowwrite.Change{New: checkedRow(t, at, row.Values)}); err != nil {
 			t.Fatal(err)
 		}
 	}

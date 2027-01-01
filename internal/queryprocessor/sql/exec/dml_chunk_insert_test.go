@@ -66,7 +66,7 @@ func TestInsertSelectChunkUnnestWhereEstimateWroteAndPending(t *testing.T) {
 			if e != nil {
 				t.Fatal(e)
 			}
-			if e := rowwrite.Apply(base, acct, &srcAt, "VALUES", rowwrite.Change{New: &row}); e != nil {
+			if e := rowwrite.Apply(base, acct, &srcAt, "VALUES", rowwrite.Change{New: checkedRow(t, srcAt, row.Values)}); e != nil {
 				t.Fatal(e)
 			}
 		}
@@ -103,7 +103,7 @@ func TestInsertSelectChunkUnnestWhereEstimateWroteAndPending(t *testing.T) {
 			if e != nil {
 				t.Fatal(e)
 			}
-			if e := rowwrite.Apply(base, acct, &srcAt, "VALUES", rowwrite.Change{New: &row}); e != nil {
+			if e := rowwrite.Apply(base, acct, &srcAt, "VALUES", rowwrite.Change{New: checkedRow(t, srcAt, row.Values)}); e != nil {
 				t.Fatal(e)
 			}
 		}
@@ -136,7 +136,7 @@ func TestInsertSelectChunkUnnestWhereEstimateWroteAndPending(t *testing.T) {
 			if e != nil {
 				t.Fatal(e)
 			}
-			if e := rowwrite.Apply(base, acct, &srcAt, "VALUES", rowwrite.Change{New: &row}); e != nil {
+			if e := rowwrite.Apply(base, acct, &srcAt, "VALUES", rowwrite.Change{New: checkedRow(t, srcAt, row.Values)}); e != nil {
 				t.Fatal(e)
 			}
 		}
@@ -144,7 +144,7 @@ func TestInsertSelectChunkUnnestWhereEstimateWroteAndPending(t *testing.T) {
 		if e != nil {
 			t.Fatal(e)
 		}
-		if e := rowwrite.Apply(base, acct, &dstAt, "VALUES", rowwrite.Change{New: &existing}); e != nil {
+		if e := rowwrite.Apply(base, acct, &dstAt, "VALUES", rowwrite.Change{New: checkedRow(t, dstAt, existing.Values)}); e != nil {
 			t.Fatal(e)
 		}
 		pl := planSQL(t, base, "INSERT INTO dst (id, tag) SELECT s.id, tag FROM src AS s, unnest(s.tags) AS tag ON CONFLICT (id, tag) DO NOTHING", nil, false)
@@ -188,7 +188,7 @@ func TestInsertSelectChunkPendingApplyRaisesAutoIncrement(t *testing.T) {
 		if e != nil {
 			t.Fatal(e)
 		}
-		if e := rowwrite.Apply(base, acct, &srcAt, "VALUES", rowwrite.Change{New: &row}); e != nil {
+		if e := rowwrite.Apply(base, acct, &srcAt, "VALUES", rowwrite.Change{New: checkedRow(t, srcAt, row.Values)}); e != nil {
 			t.Fatal(e)
 		}
 	}
@@ -233,7 +233,7 @@ func TestInsertSelectChunkDoUpdateReadsOldRowRaisesAndRecordsWrite(t *testing.T)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := rowwrite.Apply(base, newMemAcct(t, nil), &at, "VALUES", rowwrite.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(base, newMemAcct(t, nil), &at, "VALUES", rowwrite.Change{New: checkedRow(t, at, row.Values)}); err != nil {
 			t.Fatal(err)
 		}
 	}

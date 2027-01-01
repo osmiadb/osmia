@@ -111,7 +111,7 @@ func (d *tableDML) insert(p *plan.Insert, env *bind.Env) (Result, error) {
 		if err != nil {
 			return err
 		}
-		ch := rowwrite.Change{New: &next, N: i}
+		ch := rowwrite.Change{New: opt.Some(next), N: i}
 		if p.OnRowErrorSkip {
 			err = rowwrite.ApplyRow(d.tx, d.acct, &t, of, ch)
 		} else {
@@ -129,10 +129,10 @@ func (d *tableDML) insert(p *plan.Insert, env *bind.Env) (Result, error) {
 		}
 		d.paths.forget()
 		if p.Items != nil {
-			if err := d.acct.Hold(account.RowMemorySize(next.Size(), next.Values)); err != nil {
+			if err := d.acct.Hold(account.RowMemorySize(next.Size(), next.Values())); err != nil {
 				return err
 			}
-			written = append(written, next)
+			written = append(written, next.Row())
 			if err := ret.add(i); err != nil {
 				return err
 			}
@@ -247,23 +247,16 @@ func atRow(err error) error {
 // RaiseOnCommit only after row checks succeed. Each generated column then
 // gets the value of its expression for the row. It fails with CHECK_VIOLATION
 // when the row breaks a CHECK constraint of the table.
-func (d *tableDML) insertRow(p *plan.Insert, fill opt.Val[types.Value], values []types.Value, env *bind.Env, raises *pendingRaises) (codec.Row, error) {
+func (d *tableDML) insertRow(p *plan.Insert, fill opt.Val[types.Value], values []types.Value, env *bind.Env, raises *pendingRaises) (rowwrite.CheckedRow, error) {
 	t := d.tables.table(p.Table.TableRef)
 	row, err := d.fillDefaults(p, fill, values, env)
 	if err != nil {
-		return codec.Row{}, err
+		return rowwrite.CheckedRow{}, err
 	}
 	if err := d.number(t, p.AutoIncrement, row, raises); err != nil {
-		return codec.Row{}, err
+		return rowwrite.CheckedRow{}, err
 	}
-	next, err := encodeRow(t, row, p.Generated, env)
-	if err != nil {
-		return codec.Row{}, err
-	}
-	if err := checkRow(p.Table, next.Values, env); err != nil {
-		return codec.Row{}, err
-	}
-	return next, nil
+	return encodeCheckedRow(t, p.Table, row, p.Generated, env)
 }
 
 // fillDefaults returns the values of the row that an INSERT writes for the
@@ -382,19 +375,21 @@ func (d *tableDML) number(t codec.Table, auto []bind.AutoColumn, row []types.Val
 	return nil
 }
 
-// encodeRow sets each generated column of generated in the row row of the
-// table t to the value of its expression for row, and returns the row as
-// codec.Encode does. The expression of a generated column reads no
-// generated column, so the order of generated does not matter.
-func encodeRow(t codec.Table, row []types.Value, generated []bind.ColumnExpr, env *bind.Env) (codec.Row, error) {
+// encodeCheckedRow sets each generated column of generated in the row row of
+// the table t to the value of its expression for row, then encodes and checks
+// the row through rowwrite.NewCheckedRow. The expression of a generated column
+// reads no generated column, so the order of generated does not matter.
+func encodeCheckedRow(t codec.Table, bt bind.Table, row []types.Value, generated []bind.ColumnExpr, env *bind.Env) (rowwrite.CheckedRow, error) {
 	for _, g := range generated {
 		v, err := g.Value.Eval(row, env)
 		if err != nil {
-			return codec.Row{}, err
+			return rowwrite.CheckedRow{}, err
 		}
 		row[g.Pos] = v
 	}
-	return codec.Encode(t, row)
+	return rowwrite.NewCheckedRow(t, row, nil, func(stored []types.Value) error {
+		return checkRow(bt, stored, env)
+	})
 }
 
 func fillWriteOnlyDefaults(row []types.Value, written []bool, def *catalog.Table, old codec.KVRow, defaults []bind.ColumnExpr, env *bind.Env) (bool, error) {
@@ -439,7 +434,7 @@ func hasMissingWriteOnlyGen(def *catalog.Table, old codec.KVRow) bool {
 // rewrittenRow is the row that the assignments of an UPDATE make from an
 // old row.
 type rewrittenRow struct {
-	next codec.Row
+	next rowwrite.CheckedRow
 	// write says that the statement must write next: a public column changed,
 	// or the row lacks a value that a write-only column needs.
 	write         bool
@@ -464,14 +459,11 @@ func rewriteRow(p *plan.Update, set []int, t codec.Table, old codec.KVRow, env *
 	if err != nil {
 		return rewrittenRow{}, err
 	}
-	next, err := encodeRowOmitFrom(t, old, row, written, p.Generated, writeOnlyOmitted(t.Def, old), env, look)
+	next, err := encodeCheckedRowOmitFrom(t, p.Scan.Table, old, row, written, p.Generated, writeOnlyOmitted(t.Def, old), env, look)
 	if err != nil {
 		return rewrittenRow{}, err
 	}
-	if err := checkRow(p.Scan.Table, next.Values, env); err != nil {
-		return rewrittenRow{}, err
-	}
-	same, err := samePublicStoredRow(old, next, t.Def.Columns, look)
+	same, err := samePublicStoredRow(old, next.Row(), t.Def.Columns, look)
 	if err != nil {
 		return rewrittenRow{}, err
 	}
@@ -536,23 +528,23 @@ func (d *tableDML) update(p *plan.Update, env *bind.Env) (Result, error) {
 		}
 		var rowRaises pendingRaises
 		if publicChanged {
-			if err := d.number(t, auto, next.Values, &rowRaises); err != nil {
+			if err := d.number(t, auto, next.Values(), &rowRaises); err != nil {
 				return err
 			}
 		}
-		if err := d.acct.Hold(account.RowMemorySize(size, oldVals) + account.RowMemorySize(next.Size(), next.Values)); err != nil {
+		if err := d.acct.Hold(account.RowMemorySize(size, oldVals) + account.RowMemorySize(next.Size(), next.Values())); err != nil {
 			return err
 		}
 		pending.merge(rowRaises)
 		// The encode of next was the last reader of the raw fields, so
 		// the statement does not hold them.
-		changes = append(changes, rowwrite.Change{Old: opt.Some(old.WithoutRaw()), New: &next, N: len(changes)})
+		changes = append(changes, rowwrite.Change{Old: opt.Some(old.WithoutRaw()), New: opt.Some(next), N: len(changes)})
 		if publicChanged {
 			changed++
 		}
 		if p.Items != nil {
 			if publicChanged {
-				returned = append(returned, next)
+				returned = append(returned, next.Row())
 			} else {
 				returned = append(returned, old.Row())
 			}
@@ -659,7 +651,7 @@ func (d *tableDML) delete(p *plan.Delete, env *bind.Env) (Result, error) {
 		if err := d.acct.Hold(account.RowMemorySize(size, old.Values())); err != nil {
 			return err
 		}
-		removed = append(removed, rowwrite.Change{Old: opt.Some(old), N: len(removed)})
+		removed = append(removed, rowwrite.Change{Old: opt.Some(old), New: opt.None[rowwrite.CheckedRow](), N: len(removed)})
 		return nil
 	})
 	if err != nil {

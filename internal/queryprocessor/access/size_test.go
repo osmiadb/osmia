@@ -92,7 +92,7 @@ func TestTheSizeOfATableCountsEachKeyOfTheTable(t *testing.T) {
 			for _, into := range []codec.Table{tbl, other} {
 				rows := written[into.Def.ID]
 				rows[id] = docRowAmong(r, into, id, rows)
-				if err := rowwrite.Apply(m, statement(t), &into, "the rows", rowwrite.Change{New: encoded(t, into, rows[id])}); err != nil {
+				if err := rowwrite.Apply(m, statement(t), &into, "the rows", rowwrite.Change{New: checkedRow(t, into, rows[id])}); err != nil {
 					t.Fatal(err)
 				}
 			}

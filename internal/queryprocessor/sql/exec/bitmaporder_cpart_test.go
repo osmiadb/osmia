@@ -122,7 +122,7 @@ func projectedTable(t *testing.T, n int, changed []int64) (*catalog.Table, *page
 	kv := newPageTestTxn(oneTable{t: tbl})
 	at := codec.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
 	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-	row := func(id, d int64) *codec.Row {
+	row := func(id, d int64) opt.Val[rowwrite.CheckedRow] {
 		p := id%7 + 2
 		if id%20 == 0 && id < int64(n)/2 {
 			p = 1
@@ -131,7 +131,7 @@ func projectedTable(t *testing.T, n int, changed []int64) (*catalog.Table, *page
 		if err != nil {
 			t.Fatal(err)
 		}
-		return &r
+		return checkedRow(t, at, r.Values)
 	}
 	for id := range int64(n) {
 		if err := rowwrite.Apply(kv, acct, &at, "VALUES", rowwrite.Change{New: row(id, id)}); err != nil {

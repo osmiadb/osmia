@@ -276,7 +276,7 @@ func TestWorkEnforcedPKLinkCheckFlatLookup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	buildFixture := func(t *testing.T, n int) (*linkProbeTxn, []byte, []byte, *codec.Row) {
+	buildFixture := func(t *testing.T, n int) (*linkProbeTxn, []byte, []byte, opt.Val[CheckedRow]) {
 		t.Helper()
 		tx := newLinkProbeTxn(parent.Def.ID)
 		var p1Key, p1Val []byte
@@ -288,11 +288,8 @@ func TestWorkEnforcedPKLinkCheckFlatLookup(t *testing.T) {
 				p1Key, p1Val = rk, rv
 			}
 		}
-		childRow, err := codec.Encode(child, []types.Value{types.Int64Value(1), types.Int64Value(1)})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return tx, p1Key, p1Val, &childRow
+		childRow := checked(t, child, []types.Value{types.Int64Value(1), types.Int64Value(1)})
+		return tx, p1Key, p1Val, childRow
 	}
 
 	assertReadShape := func(t *testing.T, label string, tx *linkProbeTxn) {
@@ -315,17 +312,17 @@ func TestWorkEnforcedPKLinkCheckFlatLookup(t *testing.T) {
 	for _, cache := range []string{"cold", "warm"} {
 		for _, mode := range []struct {
 			name string
-			run  func(tx *linkProbeTxn, acct *account.Statement, childRow *codec.Row) error
+			run  func(tx *linkProbeTxn, acct *account.Statement, childRow opt.Val[CheckedRow]) error
 		}{
 			{
 				name: "checkTargetsNow",
-				run: func(tx *linkProbeTxn, acct *account.Statement, childRow *codec.Row) error {
+				run: func(tx *linkProbeTxn, acct *account.Statement, childRow opt.Val[CheckedRow]) error {
 					return ApplyRow(tx, acct, &child, "VALUES", Change{New: childRow})
 				},
 			},
 			{
 				name: "ChecksFinish",
-				run: func(tx *linkProbeTxn, acct *account.Statement, childRow *codec.Row) error {
+				run: func(tx *linkProbeTxn, acct *account.Statement, childRow opt.Val[CheckedRow]) error {
 					var checks Checks
 					if err := checks.Apply(tx, acct, &child, "VALUES", Change{New: childRow}); err != nil {
 						return err
@@ -345,11 +342,7 @@ func TestWorkEnforcedPKLinkCheckFlatLookup(t *testing.T) {
 						if err := mode.run(tx, warmAcct, childRow); err != nil {
 							t.Fatalf("warmup failed: %v", err)
 						}
-						child2, err := codec.Encode(child, []types.Value{types.Int64Value(2), types.Int64Value(1)})
-						if err != nil {
-							t.Fatal(err)
-						}
-						childRow = &child2
+						childRow = checked(t, child, []types.Value{types.Int64Value(2), types.Int64Value(1)})
 						tx.resetCounters()
 					}
 					acct := statementAccount(t)
@@ -447,16 +440,13 @@ func TestEnforcedPKLinkCheckNarrowingAndFallback(t *testing.T) {
 					if tc.seedParent {
 						tx.keys[string(pRow.Key())] = bytes.Clone(pVal)
 					}
-					cRow, err := codec.Encode(child, cVals)
-					if err != nil {
-						t.Fatal(err)
-					}
+					cRow := checked(t, child, cVals)
 					acct := statementAccount(t)
 					if site == "checkTargetsNow" {
-						err = ApplyRow(tx, acct, &child, "VALUES", Change{New: &cRow})
+						err = ApplyRow(tx, acct, &child, "VALUES", Change{New: cRow})
 					} else {
 						var checks Checks
-						if aerr := checks.Apply(tx, acct, &child, "VALUES", Change{New: &cRow}); aerr != nil {
+						if aerr := checks.Apply(tx, acct, &child, "VALUES", Change{New: cRow}); aerr != nil {
 							t.Fatal(aerr)
 						}
 						err = checks.Finish(tx, acct)
@@ -495,12 +485,12 @@ func TestEnforcedPKLinkCheckNarrowingAndFallback(t *testing.T) {
 		tx := newLinkProbeTxn(parent.Def.ID)
 		acct := statementAccount(t)
 		pRow := encoded(t, parent, []types.Value{types.Int64Value(1), types.BytesValue("x"), types.StringValue("a")})
-		if err := Apply(tx, acct, &parent, "VALUES", Change{New: pRow}); err != nil {
+		if err := Apply(tx, acct, &parent, "VALUES", Change{New: opt.Some(CheckedRow{row: *pRow, valid: true})}); err != nil {
 			t.Fatal(err)
 		}
 		tx.resetCounters()
 		cRow := encoded(t, child, []types.Value{types.Int64Value(10), types.Int64Value(1)})
-		if err := ApplyRow(tx, acct, &child, "VALUES", Change{New: cRow}); err != nil {
+		if err := ApplyRow(tx, acct, &child, "VALUES", Change{New: opt.Some(CheckedRow{row: *cRow, valid: true})}); err != nil {
 			t.Fatal(err)
 		}
 		wantMap, err := tablekey.RowIdMapKey(parent.Def.ID, keyspace.NoTenant(), ids.RowID(1))
@@ -521,7 +511,7 @@ func TestEnforcedPKLinkCheckNarrowingAndFallback(t *testing.T) {
 			t.Fatal(err)
 		}
 		tx.resetCounters()
-		cRow2 := encoded(t, child, []types.Value{types.Int64Value(11), types.Int64Value(1)})
+		cRow2 := checked(t, child, []types.Value{types.Int64Value(11), types.Int64Value(1)})
 		err = ApplyRow(tx, acct, &child, "VALUES", Change{New: cRow2})
 		wantReason(t, "same-tx DELETE parent -> INSERT child", err, reasons.ReferenceViolation)
 		if len(tx.recordedReads) != 1 || !bytes.Equal(tx.recordedReads[0].key, pRow.Key()) {

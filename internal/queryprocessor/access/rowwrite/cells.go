@@ -80,8 +80,9 @@ func (cw *changeWriter) cells(
 		oldMarks = old.Marks()
 		oldKey = old.Key()
 	}
+	next, hasNew := c.New.Get()
 	var ops cellOps
-	if c.New == nil {
+	if !hasNew {
 		for _, om := range oldMarks {
 			ck, err := rowvalue.CellKey(oldKey, uint32(om.ColumnID))
 			if err != nil {
@@ -92,9 +93,9 @@ func (cw *changeWriter) cells(
 		return ops, nil
 	}
 	moves := c.moves()
-	newKey := c.New.Key()
+	newKey := next.Key()
 	var newMarks []codec.ColumnMark
-	if err := rowvalue.WalkMarks(c.New.Value(), func(cid uint32, m rowvalue.Mark) error {
+	if err := rowvalue.WalkMarks(next.Value(), func(cid uint32, m rowvalue.Mark) error {
 		newMarks = append(newMarks, codec.ColumnMark{ColumnID: catalog.ColumnID(cid), Mark: m})
 		return nil
 	}); err != nil {
@@ -119,7 +120,7 @@ func (cw *changeWriter) cells(
 		}
 		ops.deletes = append(ops.deletes, oldCK)
 	}
-	newCells := c.New.Cells()
+	newCells := next.row.Cells()
 	for _, nm := range newMarks {
 		om, hadOld := findMark(oldMarks, nm.ColumnID)
 		if !moves && hadOld && om.EncodedLength == nm.Mark.EncodedLength && (defectOn(testport.DefectCellComparedByLength) || om.SHA256 == nm.Mark.SHA256) {
@@ -246,22 +247,23 @@ func (cw *changeWriter) prepareOne(
 			}
 			pc.oldKt = kt
 			if old.RowID() != 0 {
-				if pc.oldEnc, err = cw.encode(&oldRow); err != nil {
+				if pc.oldEnc, err = cw.encode(oldRow.Values); err != nil {
 					return preparedChange{}, err
 				}
 			}
 		}
-		if ch.New != nil {
-			kt, pkBytes, kerr := codec.RowKeyTenantAndPK(cw.t.Def, ch.New)
+		next, hasNew := ch.New.Get()
+		if hasNew {
+			kt, pkBytes, kerr := codec.RowKeyTenantAndPK(cw.t.Def, &next.row)
 			if kerr != nil {
 				return preparedChange{}, kerr
 			}
 			pc.newKt, pc.newPK = kt, pkBytes
-			if pc.newEnc, err = cw.encode(ch.New); err != nil {
+			if pc.newEnc, err = cw.encode(next.Values()); err != nil {
 				return preparedChange{}, err
 			}
 		}
-		pc.sameTen = hasOld && ch.New != nil && pc.oldKt == pc.newKt
+		pc.sameTen = hasOld && hasNew && pc.oldKt == pc.newKt
 	}
 	pc.cells, err = cw.cells(ch, oldLook, bufferedNew, charge)
 	if err != nil {
@@ -278,9 +280,9 @@ func cloneWithoutCells(c Change, probeCols []bool) Change {
 	if old, ok := c.Old.Get(); ok {
 		out.Old = opt.Some(old.Compact(probeCols))
 	}
-	if c.New != nil {
-		vals := make([]types.Value, len(c.New.Values))
-		for i, v := range c.New.Values {
+	if next, ok := c.New.Get(); ok {
+		vals := make([]types.Value, len(next.Values()))
+		for i, v := range next.Values() {
 			if i < len(probeCols) && probeCols[i] {
 				vals[i] = v
 				continue
@@ -289,8 +291,7 @@ func cloneWithoutCells(c Change, probeCols []bool) Change {
 			// are never read by unique or link probes.
 			vals[i] = types.HoleValue(0)
 		}
-		r := codec.NewCoverRow(vals, c.New.Key(), c.New.RowID())
-		out.New = &r
+		out.New = opt.Some(CheckedRow{row: codec.NewCoverRow(vals, next.Key(), next.RowID()), valid: true})
 	}
 	return out
 }

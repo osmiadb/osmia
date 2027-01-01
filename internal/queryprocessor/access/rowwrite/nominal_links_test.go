@@ -85,30 +85,21 @@ func TestCompositeLinkWriteChecksAndBitmapIntersection(t *testing.T) {
 		{types.Int64Value(1), types.Int64Value(3)},
 		{types.Int64Value(4), types.Int64Value(2)},
 	} {
-		row, err := codec.Encode(parent, vals)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := Apply(tx, acct, &parent, "VALUES", Change{New: &row, N: 0}); err != nil {
+		row := checked(t, parent, vals)
+		if err := Apply(tx, acct, &parent, "VALUES", Change{New: row, N: 0}); err != nil {
 			t.Fatal(err)
 		}
 	}
 
 	// Partial NULL child row succeeds without matching parent.
-	partialRow, err := codec.Encode(child, []types.Value{types.Int64Value(100), types.Int64Value(999), types.Null()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := Apply(tx, acct, &child, "VALUES", Change{New: &partialRow, N: 0}); err != nil {
+	partialRow := checked(t, child, []types.Value{types.Int64Value(100), types.Int64Value(999), types.Null()})
+	if err := Apply(tx, acct, &child, "VALUES", Change{New: partialRow, N: 0}); err != nil {
 		t.Fatalf("partial NULL link insert = %v, want nil", err)
 	}
 
 	// Non-NULL missing parent fails with REFERENCE_VIOLATION (table & link metadata).
-	badRow, err := codec.Encode(child, []types.Value{types.Int64Value(101), types.Int64Value(9), types.Int64Value(9)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = Apply(tx, acct, &child, "VALUES", Change{New: &badRow, N: 0})
+	badRow := checked(t, child, []types.Value{types.Int64Value(101), types.Int64Value(9), types.Int64Value(9)})
+	err := Apply(tx, acct, &child, "VALUES", Change{New: badRow, N: 0})
 	de, ok := errors.AsType[*dberr.Error](err)
 	if !ok || de.Reason() != reasons.ReferenceViolation {
 		t.Fatalf("missing composite parent = %v, want REFERENCE_VIOLATION", err)
@@ -120,9 +111,9 @@ func TestCompositeLinkWriteChecksAndBitmapIntersection(t *testing.T) {
 
 	// Insert child referencing (1, 3) and another referencing (4, 2):
 	// Deleting parent (1, 2) MUST succeed because intersection of pa=1 ({200}) and pb=2 ({201}) is empty!
-	c1, _ := codec.Encode(child, []types.Value{types.Int64Value(200), types.Int64Value(1), types.Int64Value(3)})
-	c2, _ := codec.Encode(child, []types.Value{types.Int64Value(201), types.Int64Value(4), types.Int64Value(2)})
-	if err := Apply(tx, acct, &child, "VALUES", Change{New: &c1, N: 0}, Change{New: &c2, N: 1}); err != nil {
+	c1 := checked(t, child, []types.Value{types.Int64Value(200), types.Int64Value(1), types.Int64Value(3)})
+	c2 := checked(t, child, []types.Value{types.Int64Value(201), types.Int64Value(4), types.Int64Value(2)})
+	if err := Apply(tx, acct, &child, "VALUES", Change{New: c1, N: 0}, Change{New: c2, N: 1}); err != nil {
 		t.Fatalf("valid composite children insert = %v", err)
 	}
 	p12 := storedRow(t, tx, parent, []types.Value{types.Int64Value(1), types.Int64Value(2)})

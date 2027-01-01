@@ -157,14 +157,14 @@ func (d *tableDML) upsert(p *plan.Insert, fill opt.Val[types.Value], env *bind.E
 // its first change. With ON ROW ERROR SKIP, a row writes through
 // rowwrite.ApplyRow, so a failure of the row after SET leaves the row of t as
 // it was.
-func (d *tableDML) upsertRow(p *plan.Insert, t *codec.Table, u *upserted, row codec.Row, n int, of dberr.ConstMsg, used []int, need codec.Need, env *bind.Env, insertRaises pendingRaises, insertTarget, updateTarget *pendingRaises) error {
+func (d *tableDML) upsertRow(p *plan.Insert, t *codec.Table, u *upserted, row rowwrite.CheckedRow, n int, of dberr.ConstMsg, used []int, need codec.Need, env *bind.Env, insertRaises pendingRaises, insertTarget, updateTarget *pendingRaises) error {
 	set := p.OnConflict.Update
 	var old codec.KVRow
 	var key catalog.Key
 	found := false
 	for _, k := range p.OnConflict.Keys {
 		var err error
-		if old, found, err = rowwrite.Conflict(d.tx, d.acct, *t, k, row, need); err != nil {
+		if old, found, err = rowwrite.Conflict(d.tx, d.acct, *t, k, row.Row(), need); err != nil {
 			return err
 		}
 		if found {
@@ -173,7 +173,7 @@ func (d *tableDML) upsertRow(p *plan.Insert, t *codec.Table, u *upserted, row co
 		}
 	}
 	if !found {
-		if err := d.applyRow(p, t, u, of, rowwrite.Change{New: &row, N: n}); err != nil {
+		if err := d.applyRow(p, t, u, of, rowwrite.Change{New: opt.Some(row), N: n}); err != nil {
 			return err
 		}
 		if p.OnRowErrorSkip {
@@ -183,7 +183,7 @@ func (d *tableDML) upsertRow(p *plan.Insert, t *codec.Table, u *upserted, row co
 		} else {
 			insertTarget.merge(insertRaises)
 		}
-		return u.add(p, row, n, upsertInserted)
+		return u.add(p, row.Row(), n, upsertInserted)
 	}
 	if set == nil {
 		return nil
@@ -195,7 +195,7 @@ func (d *tableDML) upsertRow(p *plan.Insert, t *codec.Table, u *upserted, row co
 		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the row %d of %s conflicts with a row of the table %s that the statement inserted or changed; DO UPDATE changes a row once in a statement, so give the rows of the statement distinct values in the columns of ON CONFLICT", n+1, dberr.Const(of), t.NameIdent))
 	}
 	oldVals := old.Values()
-	both := append(slices.Clone(oldVals), row.Values...)
+	both := append(slices.Clone(oldVals), row.Values()...)
 	ok, err := holds(set.Where, both, env)
 	if err != nil || !ok {
 		return err
@@ -217,14 +217,11 @@ func (d *tableDML) upsertRow(p *plan.Insert, t *codec.Table, u *upserted, row co
 	}
 	omit := writeOnlyOmitted(t.Def, old)
 	look := access.CellLookup(d.src, d.acct)
-	next, err := encodeRowOmitFrom(*t, old, values, written, p.Generated, omit, env, look)
+	next, err := encodeCheckedRowOmitFrom(*t, p.Table, old, values, written, p.Generated, omit, env, look)
 	if err != nil {
 		return err
 	}
-	if err := checkRow(p.Table, next.Values, env); err != nil {
-		return err
-	}
-	same, err := samePublicStoredRow(old, next, t.Def.Columns, look)
+	same, err := samePublicStoredRow(old, next.Row(), t.Def.Columns, look)
 	if err != nil {
 		return err
 	}
@@ -234,11 +231,11 @@ func (d *tableDML) upsertRow(p *plan.Insert, t *codec.Table, u *upserted, row co
 	}
 	var updateRaises pendingRaises
 	if publicChanged {
-		if err := d.number(*t, usedAutoColumns(set.AutoIncrement, set.Targets, used), next.Values, &updateRaises); err != nil {
+		if err := d.number(*t, usedAutoColumns(set.AutoIncrement, set.Targets, used), next.Values(), &updateRaises); err != nil {
 			return err
 		}
 	}
-	if err := d.applyRow(p, t, u, of, rowwrite.Change{Old: opt.Some(old), New: &next, N: n}); err != nil {
+	if err := d.applyRow(p, t, u, of, rowwrite.Change{Old: opt.Some(old), New: opt.Some(next), N: n}); err != nil {
 		return err
 	}
 	if p.OnRowErrorSkip {
@@ -251,7 +248,7 @@ func (d *tableDML) upsertRow(p *plan.Insert, t *codec.Table, u *upserted, row co
 	if !publicChanged {
 		return u.add(p, old.Row(), n, upsertBackfillOnly)
 	}
-	return u.add(p, next, n, upsertUpdated)
+	return u.add(p, next.Row(), n, upsertUpdated)
 }
 
 // applyRow writes the change ch of the INSERT ... ON CONFLICT of the plan p

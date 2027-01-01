@@ -505,7 +505,8 @@ func (b Builder) rebuildOneRow(
 	if err := b.checkRowNewChecks(def, name, nameIdent, newChecks, next.Values, ch.Step); err != nil {
 		return Change{}, err
 	}
-	c := Change{New: next, N: -1}
+	checked := CheckedRow{row: next, valid: true}
+	c := Change{New: opt.Some(checked), N: -1}
 	if claim != rowClaimNone {
 		prevRow, ok := prev.Get()
 		if !ok || (catalog.HasRowIDs(def) && prevRow.RowID() != next.RowID() && (!def.Shared || prevRow.RowID() != 0)) {
@@ -516,7 +517,7 @@ func (b Builder) rebuildOneRow(
 	bufferedNew := rowLook.bufferedPayload
 	if claim == rowClaimNone && ch.Origin != nil && !bytes.Equal(ch.Origin, ch.Key) {
 		if prevRow, ok := prev.Get(); ok {
-			oldForCells := Change{Old: opt.Some(prevRow), New: next, N: -1}
+			oldForCells := Change{Old: opt.Some(prevRow), New: opt.Some(checked), N: -1}
 			pc, err := cw.prepareOne(oldForCells, rowLook, bufferedNew, nil)
 			if err != nil {
 				return Change{}, err
@@ -524,19 +525,19 @@ func (b Builder) rebuildOneRow(
 			pc.oldEnc = nil
 			pc.sameTen = false
 			if cw.ids {
-				kt, pkBytes, kerr := codec.RowKeyTenantAndPK(t.Def, next)
+				kt, pkBytes, kerr := codec.RowKeyTenantAndPK(t.Def, &next)
 				if kerr != nil {
 					return Change{}, kerr
 				}
 				pc.newKt, pc.newPK = kt, pkBytes
-				if pc.newEnc, err = cw.encode(next); err != nil {
+				if pc.newEnc, err = cw.encode(next.Values); err != nil {
 					return Change{}, err
 				}
 			}
 			if defectOn(testport.DefectCellLostByBuildAgain) {
 				rowLook.dropBufferedPuts(&pc.cells)
 			}
-			if err := cw.rebuilt(c, pc, written); err != nil {
+			if err := cw.rebuilt(c, checked, pc, written); err != nil {
 				return Change{}, withStepIndex(err, ch.Step)
 			}
 			return cloneWithoutCells(c, probeMask), nil
@@ -565,7 +566,7 @@ func (b Builder) rebuildOneRow(
 	if defectOn(testport.DefectCellLostByBuildAgain) {
 		rowLook.dropBufferedPuts(&pc.cells)
 	}
-	if err := cw.rebuilt(c, pc, written); err != nil {
+	if err := cw.rebuilt(c, checked, pc, written); err != nil {
 		return Change{}, withStepIndex(err, ch.Step)
 	}
 	return cloneWithoutCells(c, probeMask), nil

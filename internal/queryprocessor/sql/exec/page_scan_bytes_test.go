@@ -75,7 +75,7 @@ func pageScanBytesWorld(t *testing.T) (*pageTestTxn, codec.Table) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := rowwrite.Apply(tx, acct, &sp, "VALUES", rowwrite.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &sp, "VALUES", rowwrite.Change{New: checkedRow(t, sp, row.Values)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -84,7 +84,7 @@ func pageScanBytesWorld(t *testing.T) (*pageTestTxn, codec.Table) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := rowwrite.Apply(tx, acct, &si, "VALUES", rowwrite.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &si, "VALUES", rowwrite.Change{New: checkedRow(t, si, row.Values)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -93,7 +93,7 @@ func pageScanBytesWorld(t *testing.T) (*pageTestTxn, codec.Table) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := rowwrite.Apply(tx, acct, &so, "VALUES", rowwrite.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &so, "VALUES", rowwrite.Change{New: checkedRow(t, so, row.Values)}); err != nil {
 			t.Fatal(err)
 		}
 	}

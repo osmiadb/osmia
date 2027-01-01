@@ -332,18 +332,18 @@ func (d *tableDML) updateChunk(src source.ScanSource, lookupRange func(lower, up
 		next, publicChanged := rw.next, rw.publicChanged
 		var rowRaises pendingRaises
 		if publicChanged {
-			if err := d.number(t, auto, next.Values, &rowRaises); err != nil {
+			if err := d.number(t, auto, next.Values(), &rowRaises); err != nil {
 				return 0, 0, err
 			}
 		}
-		held := account.RowMemorySize(size, old.Values()) + account.RowMemorySize(next.Size(), next.Values)
+		held := account.RowMemorySize(size, old.Values()) + account.RowMemorySize(next.Size(), next.Values())
 		if err := d.acct.Hold(held); err != nil {
 			return 0, 0, err
 		}
 		pending.merge(rowRaises)
 		// The encode of next was the last reader of the raw fields, so
 		// the chunk does not hold them.
-		changes = append(changes, rowwrite.Change{Old: opt.Some(old.WithoutRaw()), New: &next, N: len(changes)})
+		changes = append(changes, rowwrite.Change{Old: opt.Some(old.WithoutRaw()), New: opt.Some(next), N: len(changes)})
 		if publicChanged {
 			changed++
 		}
@@ -388,7 +388,7 @@ func (d *tableDML) deleteChunk(src source.ScanSource, lookupRange func(lower, up
 			return 0, 0, err
 		}
 		// A removal encodes no row, so the chunk does not hold the raw fields.
-		removed = append(removed, rowwrite.Change{Old: opt.Some(old.WithoutRaw()), N: len(removed)})
+		removed = append(removed, rowwrite.Change{Old: opt.Some(old.WithoutRaw()), New: opt.None[rowwrite.CheckedRow](), N: len(removed)})
 		return int64(size), int64(held), nil
 	})
 	if err != nil {

@@ -59,7 +59,7 @@ func orderTable(t *testing.T, n, padBytes int) (*catalog.Table, *pageTestTxn) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := rowwrite.Apply(tx, acct, &at, "VALUES", rowwrite.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &at, "VALUES", rowwrite.Change{New: checkedRow(t, at, row.Values)}); err != nil {
 			t.Fatal(err)
 		}
 	}

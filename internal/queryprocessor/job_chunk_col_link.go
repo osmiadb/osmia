@@ -125,11 +125,11 @@ func applyColumnBackfill(tx *txn.Tx, ct *codec.Table, row codec.KVRow, colID cat
 	values[colPos] = val
 	written := make([]bool, len(ct.Def.Columns))
 	written[colPos] = true
-	encoded, err := codec.EncodeFrom(*ct, row, values, written, nil, txCellLookup{tx: tx})
+	encoded, err := rowwrite.NewBackfillCheckedRowFrom(*ct, row, values, written, nil, txCellLookup{tx: tx})
 	if err != nil {
 		return false, 0, err
 	}
-	wb, err := rowwrite.WriteBackfillColumnRow(tx, ct, row, &encoded)
+	wb, err := rowwrite.WriteBackfillColumnRow(tx, ct, row, encoded)
 	if err != nil {
 		return false, 0, err
 	}

@@ -86,10 +86,14 @@ func TestABitmapUniqueLeafMatchesItsCondition(t *testing.T) {
 	var rows []row
 	add := func(id int64, u types.Value, a int64, b types.Value) {
 		r := encoded(t, tbl, []types.Value{types.Int64Value(id), u, types.Int64Value(a), b, types.Int64Value(id % 3)})
-		if err := rowwrite.Apply(m, statement(t), &tbl, "VALUES", rowwrite.Change{New: r}); err != nil {
+		if err := rowwrite.Apply(m, statement(t), &tbl, "VALUES", rowwrite.Change{New: checkedRow(t, tbl, r.Values)}); err != nil {
 			t.Fatal(err)
 		}
-		rows = append(rows, row{id: id, rowID: uint64(r.RowID()), u: u, a: a, b: b})
+		stored, err := tbl.DecodeStored(r.Key(), m.keys[string(r.Key())])
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows = append(rows, row{id: id, rowID: uint64(stored.RowID()), u: u, a: a, b: b})
 	}
 	for id := range int64(24) {
 		u := types.Int64Value(id * 10)
@@ -376,7 +380,7 @@ func TestAnEmptyInOnAUniqueTargetIsFalseOnEveryRow(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := rowwrite.Apply(m, acct, &tbl, "VALUES", rowwrite.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(m, acct, &tbl, "VALUES", rowwrite.Change{New: checkedRow(t, tbl, row.Values)}); err != nil {
 			t.Fatal(err)
 		}
 	}

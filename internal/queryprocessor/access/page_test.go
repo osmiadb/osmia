@@ -96,7 +96,7 @@ func TestScanReversePrimaryAndUnique(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := rowwrite.Apply(tx, acct, &tbl, "VALUES", rowwrite.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &tbl, "VALUES", rowwrite.Change{New: checkedRow(t, tbl, row.Values)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -135,7 +135,7 @@ func TestScanPageCutoffLookaheadAndOCCBounds(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := rowwrite.Apply(tx, acct, &tbl, "VALUES", rowwrite.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(tx, acct, &tbl, "VALUES", rowwrite.Change{New: checkedRow(t, tbl, row.Values)}); err != nil {
 			t.Fatal(err)
 		}
 	}

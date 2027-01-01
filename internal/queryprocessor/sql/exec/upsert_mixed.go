@@ -149,11 +149,8 @@ func (m *mixedUpsert) runAttempt(attempt int, preScope *account.Statement) (Resu
 		if err := m.numberRow(sp, i, values, &rowInsertRaises); err != nil {
 			return err
 		}
-		row, err := encodeRow(m.t, values, m.p.Generated, m.env)
+		row, err := encodeCheckedRow(m.t, m.p.Table, values, m.p.Generated, m.env)
 		if err != nil {
-			return err
-		}
-		if err := checkRow(m.p.Table, row.Values, m.env); err != nil {
 			return err
 		}
 		return m.d.upsertRow(m.p, &m.t, &u, row, i, m.of, m.used, m.need, m.env, rowInsertRaises, &m.insertRaises, &m.stmtFloor)

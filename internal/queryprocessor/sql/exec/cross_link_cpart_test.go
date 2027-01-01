@@ -101,11 +101,11 @@ func TestCrossLinkPageUsesColumnarPKs(t *testing.T) {
 		{types.Int64Value(3), types.Int64Value(30)},
 		{types.Int64Value(4), types.Null()},
 	} {
-		row, err := codec.Encode(atTargets, r)
+		row, err := rowwrite.NewCheckedRow(atTargets, r, nil, allowAllCheck)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := rowwrite.Apply(kv, setupAcct, &atTargets, "VALUES", rowwrite.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(kv, setupAcct, &atTargets, "VALUES", rowwrite.Change{New: opt.Some(row)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -115,11 +115,11 @@ func TestCrossLinkPageUsesColumnarPKs(t *testing.T) {
 		if id%10 == 0 {
 			tid = types.Null()
 		}
-		row, err := codec.Encode(atOrigins, []types.Value{types.Int64Value(id), tid, types.StringValue("p")})
+		row, err := rowwrite.NewCheckedRow(atOrigins, []types.Value{types.Int64Value(id), tid, types.StringValue("p")}, nil, allowAllCheck)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := rowwrite.Apply(kv, setupAcct, &atOrigins, "VALUES", rowwrite.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(kv, setupAcct, &atOrigins, "VALUES", rowwrite.Change{New: opt.Some(row)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -393,11 +393,11 @@ func TestCrossLinkPageTenantedMixedColumnarOverlay(t *testing.T) {
 		t.Helper()
 		tx.tenant = kt
 		name, _ := kt.Get()
-		row, err := codec.Encode(atTargets, []types.Value{types.Int64Value(id), types.StringValue(name), grp})
+		row, err := rowwrite.NewCheckedRow(atTargets, []types.Value{types.Int64Value(id), types.StringValue(name), grp}, nil, allowAllCheck)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := rowwrite.Apply(tx, setupAcct, &atTargets, "VALUES", rowwrite.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(tx, setupAcct, &atTargets, "VALUES", rowwrite.Change{New: opt.Some(row)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -419,14 +419,26 @@ func TestCrossLinkPageTenantedMixedColumnarOverlay(t *testing.T) {
 		t.Helper()
 		kv.tenant = tn
 		name, _ := tn.Get()
-		row, err := codec.Encode(atOrigins, []types.Value{types.Int64Value(id), types.StringValue(name), tid, types.StringValue(pad)})
+		row, err := rowwrite.NewCheckedRow(atOrigins, []types.Value{types.Int64Value(id), types.StringValue(name), tid, types.StringValue(pad)}, nil, allowAllCheck)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := rowwrite.Apply(tx, setupAcct, &atOrigins, "VALUES", rowwrite.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(tx, setupAcct, &atOrigins, "VALUES", rowwrite.Change{New: opt.Some(row)}); err != nil {
 			t.Fatal(err)
 		}
-		return row
+		val, found, err := tx.Lookup(row.Key())
+		if err != nil || !found {
+			t.Fatalf("lookup inserted origin %d: found=%t err=%v", id, found, err)
+		}
+		st, err := atOrigins.DecodeStored(row.Key(), val)
+		if err != nil {
+			t.Fatal(err)
+		}
+		kvRow, err := st.Row(nil, codec.Every())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return kvRow.Row()
 	}
 	tidFor := func(id int64) types.Value {
 		if id%10 == 0 {
@@ -469,11 +481,11 @@ func TestCrossLinkPageTenantedMixedColumnarOverlay(t *testing.T) {
 	// Track expected non-clean alpha row IDs that must fall back to KV row_id_map.
 	nonClean := map[uint64]bool{}
 	kv.tenant = tnAlpha
-	kvOf := func(r codec.Row) codec.KVRow {
+	kvOf := func(tx rowwrite.TableWriter, r codec.Row) codec.KVRow {
 		t.Helper()
-		val := r.Value()
-		if r.RowID() != 0 {
-			val = codec.PrependRowID(val, r.RowID())
+		val, found, err := tx.Lookup(r.Key())
+		if err != nil || !found {
+			t.Fatalf("lookup origin %x: found=%t err=%v", r.Key(), found, err)
 		}
 		st, err := atOrigins.DecodeStored(r.Key(), val)
 		if err != nil {
@@ -488,15 +500,27 @@ func TestCrossLinkPageTenantedMixedColumnarOverlay(t *testing.T) {
 	updateOrigin := func(tx rowwrite.TableWriter, id int64, tid types.Value, pad string) codec.Row {
 		t.Helper()
 		old := originRows[id]
-		updated, err := codec.Encode(atOrigins, []types.Value{types.Int64Value(id), types.StringValue("alpha"), tid, types.StringValue(pad)})
+		updated, err := rowwrite.NewCheckedRow(atOrigins, []types.Value{types.Int64Value(id), types.StringValue("alpha"), tid, types.StringValue(pad)}, nil, allowAllCheck)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := rowwrite.Apply(tx, setupAcct, &atOrigins, "UPDATE", rowwrite.Change{Old: opt.Some(kvOf(old)), New: &updated}); err != nil {
+		if err := rowwrite.Apply(tx, setupAcct, &atOrigins, "UPDATE", rowwrite.Change{Old: opt.Some(kvOf(tx, old)), New: opt.Some(updated)}); err != nil {
 			t.Fatal(err)
 		}
-		originRows[id] = updated
-		return updated
+		val, found, err := tx.Lookup(updated.Key())
+		if err != nil || !found {
+			t.Fatalf("lookup updated origin %d: found=%t err=%v", id, found, err)
+		}
+		st, err := atOrigins.DecodeStored(updated.Key(), val)
+		if err != nil {
+			t.Fatal(err)
+		}
+		kvRow, err := st.Row(nil, codec.Every())
+		if err != nil {
+			t.Fatal(err)
+		}
+		originRows[id] = kvRow.Row()
+		return kvRow.Row()
 	}
 
 	// Marked row (updated after seal, marked in projection).
@@ -524,7 +548,7 @@ func TestCrossLinkPageTenantedMixedColumnarOverlay(t *testing.T) {
 	rSame := updateOrigin(ov, 14, tidFor(14), "ov-same")
 	nonClean[uint64(rSame.RowID())] = true
 	delRow := originRows[18]
-	if err := rowwrite.Apply(ov, setupAcct, &atOrigins, "DELETE", rowwrite.Change{Old: opt.Some(kvOf(delRow))}); err != nil {
+	if err := rowwrite.Apply(ov, setupAcct, &atOrigins, "DELETE", rowwrite.Change{Old: opt.Some(kvOf(ov, delRow))}); err != nil {
 		t.Fatal(err)
 	}
 	writeCounter(ktAlpha, kv.nextNum)

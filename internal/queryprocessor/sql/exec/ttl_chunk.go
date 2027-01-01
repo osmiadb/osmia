@@ -587,7 +587,7 @@ func ExecuteTTLChunk(
 			stopPhase2()
 			break
 		}
-		aerr := rowwrite.Apply(tx, rowAcct, &t, "the row that table TTL deletes", rowwrite.Change{Old: opt.Some(cand.old.WithoutRaw()), N: 0})
+		aerr := rowwrite.Apply(tx, rowAcct, &t, "the row that table TTL deletes", rowwrite.Change{Old: opt.Some(cand.old.WithoutRaw()), New: opt.None[rowwrite.CheckedRow](), N: 0})
 		rowAcct.Release()
 		if aerr != nil {
 			sp.Rollback()

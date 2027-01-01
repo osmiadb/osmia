@@ -55,7 +55,7 @@ func TestStageDeleteOnlyAndWriteOnlyUniqueMaintenance(t *testing.T) {
 	rBig := encoded(t, tblDel, []types.Value{types.Int64Value(3), types.StringValue(strings.Repeat("x", codec.KeyMaxBytes+10)), types.Int64Value(3), types.ArrayValue(nil)})
 
 	// StageDeleteOnly: INSERT skips 0x03 writes, allows duplicates, and skips KeyMaxBytes check.
-	if err := Apply(m, statement(t), &tblDel, "VALUES", Change{New: r1}, Change{New: r2}, Change{New: rBig}); err != nil {
+	if err := Apply(m, statement(t), &tblDel, "VALUES", Change{New: opt.Some(CheckedRow{row: *r1, valid: true})}, Change{New: opt.Some(CheckedRow{row: *r2, valid: true})}, Change{New: opt.Some(CheckedRow{row: *rBig, valid: true})}); err != nil {
 		t.Fatalf("StageDeleteOnly Apply = %v, want nil", err)
 	}
 	if got := uniqueSpanKeys(m, tblDel.Def.ID, uid); len(got) != 0 {
@@ -63,7 +63,7 @@ func TestStageDeleteOnlyAndWriteOnlyUniqueMaintenance(t *testing.T) {
 	}
 	// ApplyRow also skips StageDeleteOnly verification and write.
 	r4 := encoded(t, tblDel, []types.Value{types.Int64Value(4), types.StringValue("dup"), types.Int64Value(4), types.ArrayValue(nil)})
-	if err := ApplyRow(m, statement(t), &tblDel, "VALUES", Change{New: r4}); err != nil {
+	if err := ApplyRow(m, statement(t), &tblDel, "VALUES", Change{New: opt.Some(CheckedRow{row: *r4, valid: true})}); err != nil {
 		t.Fatalf("StageDeleteOnly ApplyRow = %v, want nil", err)
 	}
 	if got := uniqueSpanKeys(m, tblDel.Def.ID, uid); len(got) != 0 {
@@ -84,7 +84,7 @@ func TestStageDeleteOnlyAndWriteOnlyUniqueMaintenance(t *testing.T) {
 	m.keys[string(r2Key)] = nil
 
 	r1Same := encoded(t, tblDel, []types.Value{types.Int64Value(1), types.StringValue("dup"), types.Int64Value(9), types.ArrayValue(nil)})
-	if err := Apply(m, statement(t), &tblDel, "VALUES", Change{Old: opt.Some(storedRow(t, m, tblDel, r1.Values)), New: r1Same}); err != nil {
+	if err := Apply(m, statement(t), &tblDel, "VALUES", Change{Old: opt.Some(storedRow(t, m, tblDel, r1.Values)), New: opt.Some(CheckedRow{row: *r1Same, valid: true})}); err != nil {
 		t.Fatalf("StageDeleteOnly UPDATE non-unique col = %v", err)
 	}
 	if _, ok := m.keys[string(r1Key)]; !ok {
@@ -92,7 +92,7 @@ func TestStageDeleteOnlyAndWriteOnlyUniqueMaintenance(t *testing.T) {
 	}
 
 	r1Moved := encoded(t, tblDel, []types.Value{types.Int64Value(1), types.StringValue("moved"), types.Int64Value(9), types.ArrayValue(nil)})
-	if err := Apply(m, statement(t), &tblDel, "VALUES", Change{Old: opt.Some(storedRow(t, m, tblDel, r1Same.Values)), New: r1Moved}); err != nil {
+	if err := Apply(m, statement(t), &tblDel, "VALUES", Change{Old: opt.Some(storedRow(t, m, tblDel, r1Same.Values)), New: opt.Some(CheckedRow{row: *r1Moved, valid: true})}); err != nil {
 		t.Fatalf("StageDeleteOnly UPDATE unique col = %v", err)
 	}
 	if got := uniqueSpanKeys(m, tblDel.Def.ID, uid); len(got) != 1 || got[0] != string(r2Key) {
@@ -113,17 +113,17 @@ func TestStageDeleteOnlyAndWriteOnlyUniqueMaintenance(t *testing.T) {
 		t.Fatal(err)
 	}
 	r5 := encoded(t, tblWO, []types.Value{types.Int64Value(5), types.StringValue("wo"), types.Int64Value(5), types.ArrayValue(nil)})
-	if err := Apply(m, statement(t), &tblWO, "VALUES", Change{New: r5}); err != nil {
+	if err := Apply(m, statement(t), &tblWO, "VALUES", Change{New: opt.Some(CheckedRow{row: *r5, valid: true})}); err != nil {
 		t.Fatalf("StageWriteOnly Apply = %v", err)
 	}
 	if got := uniqueSpanKeys(m, tblWO.Def.ID, uid); len(got) != 1 {
 		t.Fatalf("StageWriteOnly INSERT wrote %d entries, want 1", len(got))
 	}
 	r6 := encoded(t, tblWO, []types.Value{types.Int64Value(6), types.StringValue("wo"), types.Int64Value(6), types.ArrayValue(nil)})
-	wantReason(t, "StageWriteOnly duplicate Apply", Apply(m, statement(t), &tblWO, "VALUES", Change{New: r6}), reasons.UniqueViolation)
-	wantReason(t, "StageWriteOnly duplicate ApplyRow", ApplyRow(m, statement(t), &tblWO, "VALUES", Change{New: r6}), reasons.UniqueViolation)
+	wantReason(t, "StageWriteOnly duplicate Apply", Apply(m, statement(t), &tblWO, "VALUES", Change{New: opt.Some(CheckedRow{row: *r6, valid: true})}), reasons.UniqueViolation)
+	wantReason(t, "StageWriteOnly duplicate ApplyRow", ApplyRow(m, statement(t), &tblWO, "VALUES", Change{New: opt.Some(CheckedRow{row: *r6, valid: true})}), reasons.UniqueViolation)
 	rTooBig := encoded(t, tblWO, []types.Value{types.Int64Value(7), types.StringValue(strings.Repeat("y", codec.KeyMaxBytes+10)), types.Int64Value(7), types.ArrayValue(nil)})
-	wantReason(t, "StageWriteOnly oversized key", Apply(m, statement(t), &tblWO, "VALUES", Change{New: rTooBig}), reasons.InvalidValue)
+	wantReason(t, "StageWriteOnly oversized key", Apply(m, statement(t), &tblWO, "VALUES", Change{New: opt.Some(CheckedRow{row: *rTooBig, valid: true})}), reasons.InvalidValue)
 }
 
 func TestWriteBackfillUniqueRowSkipSamePKDuplicateNullSizeAndTenants(t *testing.T) {

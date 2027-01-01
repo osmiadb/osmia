@@ -90,7 +90,7 @@ func TestResidualCandidateTopKGrowsItsSelections(t *testing.T) {
 	var changes []rowwrite.Change
 	for id := range int64(n) {
 		// b orders the rows in the reverse of their ids.
-		changes = append(changes, rowwrite.Change{New: encoded(t, tbl, []types.Value{types.Int64Value(id), types.Int64Value(1), types.Int64Value(n - id)}), N: int(id)})
+		changes = append(changes, rowwrite.Change{New: checkedRow(t, tbl, []types.Value{types.Int64Value(id), types.Int64Value(1), types.Int64Value(n - id)}), N: int(id)})
 		if len(changes) == 5000 || id == n-1 {
 			if err := rowwrite.Apply(m, statement(t), &tbl, "VALUES", changes...); err != nil {
 				t.Fatal(err)

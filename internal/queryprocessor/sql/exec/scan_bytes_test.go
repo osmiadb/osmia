@@ -54,7 +54,7 @@ func sealedColWorld(t *testing.T, n int) (*pageTestTxn, *colTestTxn, codec.Table
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := rowwrite.Apply(kv, acct, &at, "VALUES", rowwrite.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(kv, acct, &at, "VALUES", rowwrite.Change{New: checkedRow(t, at, row.Values)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -186,7 +186,7 @@ func TestScannedBytesWideUnsealedColumnarAndSemiJoinEvalBitmap(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := rowwrite.Apply(kv, setupAcct, &at, "VALUES", rowwrite.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(kv, setupAcct, &at, "VALUES", rowwrite.Change{New: checkedRow(t, at, row.Values)}); err != nil {
 			t.Fatal(err)
 		}
 		val, ok := kv.keys[string(row.Key())]
@@ -279,7 +279,7 @@ func TestScannedBytesWideUnsealedColumnarAndSemiJoinEvalBitmap(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := rowwrite.Apply(tx, sAcct, &tCodec, "VALUES", rowwrite.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(tx, sAcct, &tCodec, "VALUES", rowwrite.Change{New: checkedRow(t, tCodec, row.Values)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -288,7 +288,7 @@ func TestScannedBytesWideUnsealedColumnarAndSemiJoinEvalBitmap(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := rowwrite.Apply(tx, sAcct, &uCodec, "VALUES", rowwrite.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(tx, sAcct, &uCodec, "VALUES", rowwrite.Change{New: checkedRow(t, uCodec, row.Values)}); err != nil {
 			t.Fatal(err)
 		}
 	}

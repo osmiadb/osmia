@@ -50,14 +50,14 @@ func chunkNeedTable(t *testing.T) (*pageTestTxn, []string) {
 	at := codec.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
 	var rowKeys []string
 	for id := range int64(3) {
-		row, err := codec.Encode(at, []types.Value{
+		row, err := rowwrite.NewCheckedRow(at, []types.Value{
 			types.Int64Value(id), types.Int64Value(1), types.Int64Value(id * 10),
 			types.Int64Value(0), types.Int64Value(id), types.BoolValue(true),
-		})
+		}, nil, allowAllCheck)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := rowwrite.Apply(tx, newMemAcct(t, nil), &at, "VALUES", rowwrite.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(tx, newMemAcct(t, nil), &at, "VALUES", rowwrite.Change{New: opt.Some(row)}); err != nil {
 			t.Fatal(err)
 		}
 		value := tx.keys[string(row.Key())]

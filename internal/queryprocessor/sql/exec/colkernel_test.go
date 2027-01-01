@@ -81,12 +81,12 @@ func tsWorld(t *testing.T, n int, seed uint64) (*pageTestTxn, *colTestTxn) {
 			t.Fatal(err)
 		}
 	}
-	encode := func(vals []types.Value) *codec.Row {
+	encode := func(vals []types.Value) opt.Val[rowwrite.CheckedRow] {
 		row, err := codec.Encode(at, vals)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return &row
+		return checkedRow(t, at, row.Values)
 	}
 	for id := range int64(n) {
 		apply(rowwrite.Change{New: encode(row(id))})

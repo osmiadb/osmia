@@ -89,6 +89,19 @@ func docRowAmong(r *rand.Rand, tbl codec.Table, id int64, others map[int64][]typ
 	}
 }
 
+// allowAllCheck is a no-op CheckFunc for rowwrite tests that exercise non-CHECK behavior.
+func allowAllCheck([]types.Value) error { return nil }
+
+// checked encodes and validates values for tbl using a no-op CheckFunc.
+func checked(t *testing.T, tbl codec.Table, values []types.Value) opt.Val[CheckedRow] {
+	t.Helper()
+	row, err := NewCheckedRow(tbl, values, nil, allowAllCheck)
+	if err != nil {
+		t.Fatalf("NewCheckedRow(%v): %v", values, err)
+	}
+	return opt.Some(row)
+}
+
 // encoded returns the row of tbl with the values values, as Encode gives
 // it.
 func encoded(t *testing.T, tbl codec.Table, values []types.Value) *codec.Row {
@@ -216,10 +229,10 @@ func TestTheEntriesAreTheEntriesOfTheRows(t *testing.T) {
 			case len(rows) < 2 || op < 3:
 				id := free()
 				next[id] = docRowAmong(r, tbl, id, next)
-				changes = append(changes, Change{New: encoded(t, tbl, next[id])})
+				changes = append(changes, Change{New: checked(t, tbl, next[id])})
 				if id2 := free(); id2 != id && op == 0 {
 					next[id2] = docRowAmong(r, tbl, id2, next)
-					changes = append(changes, Change{New: encoded(t, tbl, next[id2]), N: 1})
+					changes = append(changes, Change{New: checked(t, tbl, next[id2]), N: 1})
 				}
 			case op < 5:
 				id := some()
@@ -235,7 +248,7 @@ func TestTheEntriesAreTheEntriesOfTheRows(t *testing.T) {
 				if tenanted {
 					next[to][4] = rows[id][4]
 				}
-				changes = append(changes, Change{Old: opt.Some(storedRow(t, m, tbl, rows[id])), New: encoded(t, tbl, next[to])})
+				changes = append(changes, Change{Old: opt.Some(storedRow(t, m, tbl, rows[id])), New: checked(t, tbl, next[to])})
 			default:
 				a, b := some(), some()
 				if a == b {
@@ -246,8 +259,8 @@ func TestTheEntriesAreTheEntriesOfTheRows(t *testing.T) {
 				next[b] = rows[b]
 				next[a] = docRowAmong(r, tbl, a, next)
 				changes = append(changes,
-					Change{Old: opt.Some(storedRow(t, m, tbl, rows[a])), New: encoded(t, tbl, rows[b])},
-					Change{Old: opt.Some(storedRow(t, m, tbl, rows[b])), New: encoded(t, tbl, next[a]), N: 1})
+					Change{Old: opt.Some(storedRow(t, m, tbl, rows[a])), New: checked(t, tbl, rows[b])},
+					Change{Old: opt.Some(storedRow(t, m, tbl, rows[b])), New: checked(t, tbl, next[a]), N: 1})
 			}
 			if err := Apply(m, statement(t), &tbl, "the rows", changes...); err != nil {
 				t.Fatalf("tenanted %v, step %d: Apply = %v", tenanted, step, err)
@@ -315,13 +328,13 @@ func TestAChangeWritesOnlyTheEntriesThatItChanges(t *testing.T) {
 	}
 	w := &writeRecorder{memTxn: memTxn{keys: map[string][]byte{}}}
 	old := []types.Value{types.Int64Value(1), types.StringValue("a"), types.Int64Value(0), types.ArrayValue([]types.Value{types.StringValue("x")})}
-	if err := Apply(w, statement(t), &tbl, "the rows", Change{New: encoded(t, tbl, old)}); err != nil {
+	if err := Apply(w, statement(t), &tbl, "the rows", Change{New: checked(t, tbl, old)}); err != nil {
 		t.Fatal(err)
 	}
 	w.wrote = nil
 	next := slices.Clone(old)
 	next[2] = types.Int64Value(1)
-	if err := Apply(w, statement(t), &tbl, "the rows", Change{Old: opt.Some(storedRow(t, w, tbl, old)), New: encoded(t, tbl, next)}); err != nil {
+	if err := Apply(w, statement(t), &tbl, "the rows", Change{Old: opt.Some(storedRow(t, w, tbl, old)), New: checked(t, tbl, next)}); err != nil {
 		t.Fatal(err)
 	}
 	byUnique := func(id uint64) keyspace.Span {
@@ -365,12 +378,12 @@ func TestAnEntryOverTheLimitOfAKeyFails(t *testing.T) {
 		return nil
 	}
 	m := &memTxn{keys: map[string][]byte{}}
-	if err := Apply(m, statement(t), &tbl, "VALUES", Change{New: encoded(t, tbl, at(codec.KeyMaxBytes))}); err != nil {
+	if err := Apply(m, statement(t), &tbl, "VALUES", Change{New: checked(t, tbl, at(codec.KeyMaxBytes))}); err != nil {
 		t.Errorf("Apply of a row with an entry of %d bytes = %v", codec.KeyMaxBytes, err)
 	}
 	over := at(codec.KeyMaxBytes + 1)
 	m = &memTxn{keys: map[string][]byte{}}
-	err := Apply(m, statement(t), &tbl, "VALUES", Change{New: encoded(t, tbl, over)})
+	err := Apply(m, statement(t), &tbl, "VALUES", Change{New: checked(t, tbl, over)})
 	wantReason(t, "Apply of a row with an entry over the limit", err, reasons.InvalidValue)
 }
 
@@ -388,37 +401,37 @@ func TestTheCheckOfASetGetsTheEntriesAfterEveryChange(t *testing.T) {
 	m := &memTxn{keys: map[string][]byte{}}
 	both := map[int64][]types.Value{1: rowsOf(1), 2: rowsOf(2)}
 	all := len(derivedKeys(t, tbl, both))
-	var checked []string
+	var checkedEntries []string
 	sets[unique].verify = func(tx TableWriter, _ *account.Statement, _ codec.Table, e writtenEntry) error {
-		checked = append(checked, string(e.key))
+		checkedEntries = append(checkedEntries, string(e.key))
 		if got := len(entryKeysIn(m, tbl)); got != all {
 			t.Errorf("the check of %x ran when the table had %d entries, want the %d entries of both rows", e.key, got, all)
 		}
 		return nil
 	}
-	changes := []Change{{New: encoded(t, tbl, rowsOf(1))}, {New: encoded(t, tbl, rowsOf(2)), N: 1}}
+	changes := []Change{{New: checked(t, tbl, rowsOf(1))}, {New: checked(t, tbl, rowsOf(2)), N: 1}}
 	if err := apply(m, statement(t), &tbl, "VALUES", sets, changes); err != nil {
 		t.Fatal(err)
 	}
 	want := derivedKeys(t, tbl, both)
-	slices.Sort(checked)
-	if !slices.Equal(checked, want) {
-		t.Errorf("the check got the entries\n%x\nwant the entries of the unique constraint of both rows\n%x", checked, want)
+	slices.Sort(checkedEntries)
+	if !slices.Equal(checkedEntries, want) {
+		t.Errorf("the check got the entries\n%x\nwant the entries of the unique constraint of both rows\n%x", checkedEntries, want)
 	}
 
-	checked = nil
+	checkedEntries = nil
 	moved := rowsOf(1)
 	moved[3] = types.ArrayValue(nil)
-	if err := apply(m, statement(t), &tbl, "the rows", sets, []Change{{Old: opt.Some(storedRow(t, m, tbl, rowsOf(1))), New: encoded(t, tbl, moved)}}); err != nil {
+	if err := apply(m, statement(t), &tbl, "the rows", sets, []Change{{Old: opt.Some(storedRow(t, m, tbl, rowsOf(1))), New: checked(t, tbl, moved)}}); err != nil {
 		t.Fatal(err)
 	}
-	if len(checked) != 0 {
-		t.Errorf("a change that keeps the entry of the unique constraint has it checked again: %x", checked)
+	if len(checkedEntries) != 0 {
+		t.Errorf("a change that keeps the entry of the unique constraint has it checked again: %x", checkedEntries)
 	}
 
 	refused := errors.New("refused")
 	sets[unique].verify = func(TableWriter, *account.Statement, codec.Table, writtenEntry) error { return refused }
-	err = apply(m, statement(t), &tbl, "VALUES", sets, []Change{{New: encoded(t, tbl, rowsOf(3))}})
+	err = apply(m, statement(t), &tbl, "VALUES", sets, []Change{{New: checked(t, tbl, rowsOf(3))}})
 	if !errors.Is(err, refused) {
 		t.Errorf("apply with a check that fails = %v, want the failure of the check", err)
 	}

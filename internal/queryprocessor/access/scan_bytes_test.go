@@ -34,7 +34,7 @@ func TestScannedBytesTablesAndLookaheadExclusion(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := rowwrite.Apply(tx, setupAcct, &tbl, "VALUES", rowwrite.Change{New: &row}); err != nil {
+		if err := rowwrite.Apply(tx, setupAcct, &tbl, "VALUES", rowwrite.Change{New: checkedRow(t, tbl, row.Values)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -323,11 +323,11 @@ func TestScannedBytesBitmapCrossLinkNoBitmapAndLazyLinks(t *testing.T) {
 		ms := codec.Table{TableRef: catalog.TableRef{Def: msDef}}
 		tx := newBitmapMemTxn()
 		setupAcct := statement(t)
-		if err := rowwrite.Apply(tx, setupAcct, &projects, "VALUES", rowwrite.Change{New: encoded(t, projects, []types.Value{types.Int64Value(1), types.StringValue("Alpha")})}); err != nil {
+		if err := rowwrite.Apply(tx, setupAcct, &projects, "VALUES", rowwrite.Change{New: checkedRow(t, projects, []types.Value{types.Int64Value(1), types.StringValue("Alpha")})}); err != nil {
 			t.Fatal(err)
 		}
 		for _, no := range []int64{1, 2} {
-			if err := rowwrite.Apply(tx, setupAcct, &ms, "VALUES", rowwrite.Change{New: encoded(t, ms, []types.Value{types.Int64Value(1), types.Int64Value(no), types.StringValue("payload-data")})}); err != nil {
+			if err := rowwrite.Apply(tx, setupAcct, &ms, "VALUES", rowwrite.Change{New: checkedRow(t, ms, []types.Value{types.Int64Value(1), types.Int64Value(no), types.StringValue("payload-data")})}); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -465,11 +465,11 @@ func TestScannedBytesBitmapCrossLinkNoBitmapAndLazyLinks(t *testing.T) {
 		// Seed 1030 matching targets (flag=1) so lazy probes trigger (|B_target| > 1024),
 		// plus 1 non-matching target (2000, flag=0).
 		for i := int64(1); i <= 1030; i++ {
-			if err := rowwrite.Apply(tx, setupAcct, &targets, "VALUES", rowwrite.Change{New: encoded(t, targets, []types.Value{types.Int64Value(i), types.Int64Value(1)})}); err != nil {
+			if err := rowwrite.Apply(tx, setupAcct, &targets, "VALUES", rowwrite.Change{New: checkedRow(t, targets, []types.Value{types.Int64Value(i), types.Int64Value(1)})}); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if err := rowwrite.Apply(tx, setupAcct, &targets, "VALUES", rowwrite.Change{New: encoded(t, targets, []types.Value{types.Int64Value(2000), types.Int64Value(0)})}); err != nil {
+		if err := rowwrite.Apply(tx, setupAcct, &targets, "VALUES", rowwrite.Change{New: checkedRow(t, targets, []types.Value{types.Int64Value(2000), types.Int64Value(0)})}); err != nil {
 			t.Fatal(err)
 		}
 		for _, r := range [][]types.Value{
@@ -477,10 +477,10 @@ func TestScannedBytesBitmapCrossLinkNoBitmapAndLazyLinks(t *testing.T) {
 			{types.Int64Value(2), types.Int64Value(1), types.Int64Value(1)},
 			{types.Int64Value(3), types.Int64Value(2), types.Int64Value(1)},
 		} {
-			if err := rowwrite.Apply(tx, setupAcct, &items, "VALUES", rowwrite.Change{New: encoded(t, items, r)}); err != nil {
+			if err := rowwrite.Apply(tx, setupAcct, &items, "VALUES", rowwrite.Change{New: checkedRow(t, items, r)}); err != nil {
 				t.Fatal(err)
 			}
-			if err := rowwrite.Apply(tx, setupAcct, &pkItems, "VALUES", rowwrite.Change{New: encoded(t, pkItems, []types.Value{r[1], r[0], r[2]})}); err != nil {
+			if err := rowwrite.Apply(tx, setupAcct, &pkItems, "VALUES", rowwrite.Change{New: checkedRow(t, pkItems, []types.Value{r[1], r[0], r[2]})}); err != nil {
 				t.Fatal(err)
 			}
 		}

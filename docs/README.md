@@ -37,7 +37,7 @@ The specification is what a user or an operator can depend on. It exists because
 | Document | Contents |
 | --- | --- |
 | [Objects and namespaces](design/objects.ja.md) | Instances, namespaces and tenants, nominal types, Table, Stream, Queue, Consumer, and Schedule, the events that the DB emits by itself, and name uniqueness |
-| [Tables](design/tables.ja.md) | `CREATE TABLE`, trailing `TENANT KEY` and `SHARED` scopes, primary keys, constraints, links (`LINK ... [ENFORCED]`), indexes, generated columns, auto-increment, row and column `TTL` (including deadlines that follow links), `ON DELETE EMIT INTO`, and deleting the data of a table |
+| [Tables](design/tables.ja.md) | `CREATE TABLE`, trailing `TENANT KEY` and `SHARED` scopes, primary keys, constraints, links (`LINK ... [ENFORCED]`), indexes, generated columns, auto-increment, row and column `TTL` (including deadlines that follow links), and deleting the data of a table |
 | [Streams](design/streams.ja.md) | `CREATE STREAM`, `ALTER STREAM`, event structure, `EMIT` and `EMIT ASYNC INTO`, scheduled events, `CANCEL`, and reading streams |
 | [Queues](design/queues.ja.md) | `CREATE QUEUE`, `ALTER QUEUE`, single-object competing work queues, reading unsettled queue tasks (`unsettled_events(<queue>)`), pausing, and migrating a Queue to a Stream |
 | [Consumers](design/consumers.ja.md) | `CREATE CONSUMER` (`START AT`), event states and `receipt`, delivery and ordering, `ACK` / `NAK` / `DEFER` / `TERM`, reading unsettled events (`unsettled_events(<consumer>)`), the DLQ, `REDRIVE` and deletion, causal links (`_caused_by`), and pausing |

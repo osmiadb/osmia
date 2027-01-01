@@ -26,7 +26,6 @@ import (
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
-	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/joblease"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -907,7 +906,7 @@ func TestDMLJobCompact600KiBSQLDoesNotReturnInternal(t *testing.T) {
 	}
 }
 
-func TestDMLJobFencePreconditionOCCStopSeqHookSharedAndStats(t *testing.T) {
+func TestDMLJobFencePreconditionOCCStopSeqSharedAndStats(t *testing.T) {
 	clk := clock.NewVirtual(clock.Real{})
 	l := newEnv(t, true).start(t, clk)
 	spy := &spyStatsRecorder{}
@@ -916,7 +915,6 @@ func TestDMLJobFencePreconditionOCCStopSeqHookSharedAndStats(t *testing.T) {
 		step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
 		step("CREATE TABLE ft (tn tk_string, id INT64, v INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),
 		step("CREATE TABLE sh (id INT64, v STRING, PRIMARY KEY (id)) SHARED"),
-		step("CREATE STREAM hq (p Nullable(BYTES))"),
 	)
 	tn, err := tkString(l, "t1")
 	if err != nil {
@@ -1163,34 +1161,7 @@ func TestDMLJobFencePreconditionOCCStopSeqHookSharedAndStats(t *testing.T) {
 		t.Fatal("SHARED DML chunk did not populate req.SharedDataDelta")
 	}
 
-	// 4. Hooked table executes DELETE hook emission cleanly at chunk time.
-	if _, _, err := l.StartJob(t.Context(), StartJobRequest{
-		SQL: "START JOB DELETE FROM sh",
-		Cap: internalcap.MintLoopbackJob(),
-	}, nil); err != nil {
-		t.Fatal(err)
-	}
-	shID := tableIDOf(t, l, "sh")
-	v, err := l.storage.View()
-	if err != nil {
-		t.Fatal(err)
-	}
-	qTarget, _, _ := catalog.Get(v.Get).Name(catalog.PublicID, "hq")
-	descRaw, _, _ := catalog.Get(v.Get).Descriptor(shID)
-	_ = v.Close()
-	tblClone := descRaw.(*catalog.Table).Clone()
-	tblClone.MaxDeleteHookID = 1
-	tblClone.OnDeleteEmits = []catalog.OnDeleteEmit{{ID: 1, Name: "h1", Target: catalog.StreamTarget{ID: qTarget.ID}, Stage: catalog.StagePublic}}
-	encTbl, err := catalog.EncodeDescriptor(tblClone)
-	if err != nil {
-		t.Fatal(err)
-	}
-	commitDirectKV(t, l, logentry.TablePut{Key: keyspace.DescriptorKey(shID), Value: encTbl})
-	if out := listAndRunOneDMLChunk(t, l, 10); out != (DMLChunkAdvanced{ProcessedRows: 2, Done: true}) {
-		t.Fatalf("chunk on newly hooked table = %#v, want DMLChunkAdvanced{2, true}", out)
-	}
-
-	// 5. KILL JOB on a RUNNING job copies processed_rows from 0x2b(0x02) onto 0x06.
+	// 4. KILL JOB on a RUNNING job copies processed_rows from 0x2b(0x02) onto 0x06.
 	batch(t, l, step("CREATE TABLE kp (id INT64, v INT64, PRIMARY KEY (id))"))
 	if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
 		step("INSERT INTO kp (id, v) VALUES (1, 10), (2, 20)"),

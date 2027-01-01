@@ -469,7 +469,7 @@ func TestLinkTraversalUnprunedCTEsAndStartJob(t *testing.T) {
 	}
 }
 
-func TestAll38SystemViewCategories(t *testing.T) {
+func TestAll37SystemViewCategories(t *testing.T) {
 	counts := map[authz.SystemViewCategory]int{}
 	for _, v := range systemviews.All() {
 		cat := catalog.SystemViewSpecOf(v).Category
@@ -479,7 +479,7 @@ func TestAll38SystemViewCategories(t *testing.T) {
 		counts[cat]++
 	}
 	want := map[authz.SystemViewCategory]int{
-		authz.Category1A: 12,
+		authz.Category1A: 11,
 		authz.Category1B: 4,
 		authz.Category2:  13,
 		authz.Category3A: 4,
@@ -491,14 +491,19 @@ func TestAll38SystemViewCategories(t *testing.T) {
 			t.Errorf("category %d has %d views, want %d", cat, counts[cat], n)
 		}
 	}
-	if len(systemviews.All()) != 38 {
-		t.Fatalf("total system views = %d, want 38", len(systemviews.All()))
+	if len(systemviews.All()) != 37 {
+		t.Fatalf("total system views = %d, want 37", len(systemviews.All()))
 	}
 	// Verify built and unbuilt system views return Sysviews requirements with their categories.
 	pc, _ := newPrivCatalog(t)
-	bo, err := bindPriv(t, pc, "SELECT * FROM system.on_delete_emits", Request{Query: true})
+	bo, err := bindPriv(t, pc, "SELECT * FROM system.tables", Request{Query: true})
 	if err != nil || len(bo.Sysviews) != 1 || bo.Sysviews[0].Category != authz.Category1A {
-		t.Fatalf("system.on_delete_emits = (%+v, %v), want Category1A + nil error", bo.Sysviews, err)
+		t.Fatalf("system.tables = (%+v, %v), want Category1A + nil error", bo.Sysviews, err)
+	}
+	if _, err := bindPriv(t, pc, "SELECT * FROM system.on_delete_emits", Request{Query: true}); err == nil {
+		t.Fatal("system.on_delete_emits succeeded, want OBJECT_NOT_FOUND")
+	} else if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() != reasons.ObjectNotFound {
+		t.Fatalf("system.on_delete_emits = %v, want OBJECT_NOT_FOUND", err)
 	}
 	b, err := bindPriv(t, pc, "SELECT * FROM system.token_issuers", Request{Query: true})
 	if err != nil || len(b.Sysviews) != 1 || b.Sysviews[0].Category != authz.Category1B {

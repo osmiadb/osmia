@@ -105,8 +105,8 @@ message TableDescriptor {
   //
   // Skip: as tenant_column_id.
   repeated CheckDescriptor checks = 10;
-  reserved 11, 12, 13, 14, 15;
-  reserved "ref_keys", "incoming_links", "append_only", "time_index_column_id", "ttl_interval_micros";
+  reserved 11, 12, 13, 14, 15, 23, 25;
+  reserved "ref_keys", "incoming_links", "append_only", "time_index_column_id", "ttl_interval_micros", "on_delete_emits", "max_delete_hook_id";
   // Whether the table is a SHARED standard table readable from tenanted
   // requests on Shard 0.
   //
@@ -140,18 +140,10 @@ message TableDescriptor {
   //
   // Skip: as tenant_column_id.
   optional TableTtlSpec row_ttl = 22;
-  // ID-only ON DELETE EMIT INTO hook definitions on this table.
-  //
-  // Skip: as tenant_column_id.
-  repeated OnDeleteEmitDescriptor on_delete_emits = 23;
   // Active cross-tenant or migration DML slot reservation on this table.
   //
   // Skip: as tenant_column_id.
   optional DmlSlotReservation dml_reservation = 24;
-  // Highest DeleteHookID ever assigned on this table. It only grows.
-  //
-  // Skip: as tenant_column_id.
-  uint32 max_delete_hook_id = 25;
 }
 
 // LinkedTableColumnRef records a link hop and optional target column ID
@@ -194,51 +186,6 @@ message ColumnTtlSpec {
   repeated LinkedTableColumnRef linked_refs = 4;
 }
 
-// EmitTargetKind identifies whether an ON DELETE EMIT INTO hook targets a
-// Stream or a Queue.
-enum EmitTargetKind {
-  EMIT_TARGET_KIND_UNSPECIFIED = 0;
-  EMIT_TARGET_KIND_STREAM = 1;
-  EMIT_TARGET_KIND_QUEUE = 2;
-}
-
-// OnDeleteEmitDescriptor defines one ID-only ON DELETE EMIT INTO hook on a
-// table. Names of schemas, tables, targets, and columns are resolved through
-// catalog.Reader.
-message OnDeleteEmitDescriptor {
-  // Skip: new message unread by old binaries.
-  uint32 hook_id = 1;
-  // Skip: new message unread by old binaries.
-  string name = 2;
-  // Skip: new message unread by old binaries.
-  bool system_named = 3;
-  // Skip: new message unread by old binaries.
-  EmitTargetKind target_kind = 4;
-  // Skip: new message unread by old binaries.
-  uint64 target_id = 5;
-  // Skip: new message unread by old binaries.
-  repeated uint32 target_column_ids = 6;
-  repeated Expression values = 7;
-  optional Expression ordering_key = 8;
-  optional Expression headers = 9;
-  optional Expression where = 10;
-  // Skip: new message unread by old binaries.
-  repeated uint32 referenced_column_ids = 11;
-  // Skip: new message unread by old binaries.
-  SchemaStage stage = 12;
-}
-
-// IncomingDeleteHook records one ID-only ON DELETE EMIT INTO hook targeting a
-// Stream or Queue.
-message IncomingDeleteHook {
-  // Skip: new message unread by old binaries.
-  uint64 table_id = 1;
-  // Skip: new message unread by old binaries.
-  uint32 hook_id = 2;
-  // Skip: new message unread by old binaries.
-  SchemaStage stage = 3;
-}
-
 // DmlSlotReservation records an active Meta-owned DML job slot reservation on
 // a table descriptor.
 message DmlSlotReservation {
@@ -272,6 +219,8 @@ message PendingDdl {
   // Monotonic stop fence sequence advanced on pause, kill, or failure.
   uint64 stop_seq = 3;
   bool paused = 4;
+  reserved 13;
+  reserved "add_on_delete";
   oneof op {
     PendingAddIndex add_index = 5;
     PendingAddUnique add_unique = 6;
@@ -281,17 +230,7 @@ message PendingDdl {
     PendingSetColumnTenantType set_column_tenant_type = 10;
     PendingBackfillColumn backfill_column = 11;
     PendingRebuildKey rebuild_key = 12;
-    // Skip: the State Machine never reads a descriptor; an old binary skips
-    // this oneof arm and refuses the pending DDL entry as an unknown op.
-    PendingAddOnDelete add_on_delete = 13;
   }
-}
-
-// PendingAddOnDelete identifies the ON DELETE EMIT INTO hook being validated
-// by a DDL job.
-message PendingAddOnDelete {
-  // Skip: new message unread by old binaries.
-  uint32 hook_id = 1;
 }
 
 // PendingAddIndex identifies the index being added by a DDL job.
@@ -438,8 +377,8 @@ message IncomingTableLink {
 // StreamDescriptor is the definition of a Stream. A limit that the Stream
 // does not have has its has_ field false and its value 0.
 message StreamDescriptor {
-  reserved 1;
-  reserved "retention";
+  reserved 1, 11;
+  reserved "retention", "incoming_delete_hooks";
   // The longest time that the Stream keeps an event after it became
   // visible, in microseconds. It is at least 1 second.
   bool has_max_age = 2;
@@ -464,10 +403,6 @@ message StreamDescriptor {
   //
   // Skip: as consumers.
   EventSchemaDescriptor schema = 10;
-  // ID-only ON DELETE EMIT INTO hooks targeting this Stream.
-  //
-  // Skip: as consumers.
-  repeated IncomingDeleteHook incoming_delete_hooks = 11;
 }
 
 // EventSchemaDescriptor is the definition of the events of a Stream or a
@@ -537,12 +472,8 @@ message QueueDescriptor {
   bool has_dead_letter_max_size_per_tenant = 19;
   // Skip: as paused.
   uint64 dead_letter_max_size_per_tenant_bytes = 20;
-  reserved 21, 22;
-  reserved "completed_max_age_micros", "completed_max_size_bytes";
-  // ID-only ON DELETE EMIT INTO hooks targeting this Queue.
-  //
-  // Skip: as paused.
-  repeated IncomingDeleteHook incoming_delete_hooks = 23;
+  reserved 21, 22, 23;
+  reserved "completed_max_age_micros", "completed_max_size_bytes", "incoming_delete_hooks";
 }
 
 // AttachedConsumer is a Consumer of a Stream, in the definition of the

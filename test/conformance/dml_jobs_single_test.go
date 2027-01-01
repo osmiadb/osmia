@@ -65,8 +65,6 @@ func TestSinglePartitionDMLJobLifecycleAndRules(t *testing.T) {
 				sqlStep("CREATE TABLE dj_t (tn tk_string, id INT64, note STRING, flag INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),
 				sqlStep("CREATE TABLE dj_g (id INT64, note STRING, PRIMARY KEY (id))"),
 				sqlStep("CREATE TABLE dj_ref (id INT64, PRIMARY KEY (id))"),
-				sqlStep("CREATE QUEUE dj_q (id INT64)"),
-				sqlStep("CREATE TABLE dj_hook (id INT64, PRIMARY KEY (id), ON DELETE EMIT INTO dj_q (id) VALUES (id))"),
 			)
 			cl.batchIn(t, "a",
 				sqlStep("INSERT INTO dj_t (id, note, flag) VALUES (1, 'old1', 0), (2, 'old2', 0), (3, 'keep', 1)"),

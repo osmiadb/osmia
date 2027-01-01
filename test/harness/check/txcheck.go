@@ -710,8 +710,6 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit, localOf map[logentry.LSN]loge
 		Queues:         ch.Queues,
 		ScheduleNames:  ch.ScheduleNames,
 		DroppedObjects: ch.DroppedObjects,
-		IsDMLJobChunk:  isDMLJobEntry,
-		TTLOrigin:      isTableTTL,
 	}); err != nil {
 		return err
 	}

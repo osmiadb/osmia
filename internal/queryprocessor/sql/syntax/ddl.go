@@ -56,8 +56,6 @@ func (p *parser) tableElements(c *SchemaElements) {
 			c.Indexes = append(c.Indexes, p.indexDef())
 		case p.startsLink():
 			c.Links = append(c.Links, p.linkDef())
-		case isKeyword(t, "ON") && isWord(p.peekAt(1), "DELETE"):
-			parseTableOnDeleteEmit(p, c)
 		default:
 			c.Columns = append(c.Columns, p.columnDef())
 		}

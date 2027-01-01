@@ -58,10 +58,6 @@ const (
 	AlterAddLink
 	// AlterDropLink is DROP LINK <name>.
 	AlterDropLink
-	// AlterAddOnDelete is ADD ON DELETE [<name>] EMIT INTO <queue_or_stream> ...
-	AlterAddOnDelete
-	// AlterDropOnDelete is DROP ON DELETE <name>.
-	AlterDropOnDelete
 )
 
 // alterActionNames holds the words of each action of ALTER TABLE.
@@ -89,8 +85,6 @@ var alterActionNames = [...]string{
 	AlterDropTTL:           "DROP TTL",
 	AlterAddLink:           "ADD LINK",
 	AlterDropLink:          "DROP LINK",
-	AlterAddOnDelete:       "ADD ON DELETE",
-	AlterDropOnDelete:      "DROP ON DELETE",
 }
 
 // String returns the words of the action a, such as "ADD COLUMN" or "ALTER
@@ -147,10 +141,6 @@ type SchemaAlteration struct {
 	// TTLSetText hold their SQL text (without the outer parentheses of TTL).
 	TTL, TTLSet         Expr
 	TTLText, TTLSetText string
-	// OnDelete is the hook definition of ADD ON DELETE, and OnDeleteName is
-	// the hook name of DROP ON DELETE.
-	OnDelete     *OnDeleteEmitDef
-	OnDeleteName *Ident
 }
 
 // Pos returns the offset of ALTER.
@@ -229,10 +219,8 @@ func (p *parser) alterAdd(a *SchemaAlteration) {
 		a.Action, a.Constraint = AlterAddConstraint, p.addedConstraint(t.pos, name)
 	case p.isKeyword("UNIQUE") || p.isKeyword("CHECK"):
 		a.Action, a.Constraint = AlterAddConstraint, p.addedConstraint(t.pos, nil)
-	case isKeyword(t, "ON") && isWord(p.peekAt(1), "DELETE"):
-		parseAlterAddOnDelete(p, a)
 	default:
-		p.unexpected("COLUMN, INDEX, LINK, CONSTRAINT, UNIQUE, CHECK, or ON DELETE")
+		p.unexpected("COLUMN, INDEX, LINK, CONSTRAINT, UNIQUE, or CHECK")
 	}
 }
 
@@ -247,7 +235,7 @@ func (p *parser) addedConstraint(at int, name *Ident) *Constraint {
 }
 
 // alterDrop parses the action after DROP: COLUMN <column>, INDEX
-// (<column>), LINK <name>, CONSTRAINT <name>, or ON DELETE <name>.
+// (<column>), LINK <name>, or CONSTRAINT <name>.
 func (p *parser) alterDrop(a *SchemaAlteration) {
 	switch {
 	case p.acceptKeyword("COLUMN"):
@@ -258,10 +246,8 @@ func (p *parser) alterDrop(a *SchemaAlteration) {
 		a.Action, a.LinkName = AlterDropLink, p.ident("the name of a link")
 	case p.acceptKeyword("CONSTRAINT"):
 		a.Action, a.ConstraintName = AlterDropConstraint, p.ident("the name of a constraint")
-	case p.acceptKeyword("ON"):
-		parseAlterDropOnDelete(p, a)
 	default:
-		p.unexpected("COLUMN, INDEX, LINK, CONSTRAINT, or ON DELETE")
+		p.unexpected("COLUMN, INDEX, LINK, or CONSTRAINT")
 	}
 }
 

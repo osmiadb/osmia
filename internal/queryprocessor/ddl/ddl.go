@@ -15,9 +15,7 @@
 // nominal types keep the columns of tables, Streams, and Queues that use
 // them, so a statement that changes one object also writes the definitions
 // of the objects on the other side (links.go, stream.go). A Stream lists its
-// Consumers in the same way (consumer.go). Each Stream or Queue lists in
-// IncomingDeleteHooks the ON DELETE EMIT INTO delete hooks of tables that
-// emit into it (on_delete.go).
+// Consumers in the same way (consumer.go).
 //
 // An online DDL job changes a table in steps, each in its own transaction.
 // This package alone writes what a step changes: the table, its peers, and
@@ -164,9 +162,6 @@ func CreateTable(tx Txn, ns catalog.ObjectID, name, full string, t *catalog.Tabl
 	if err := linkTargets(tx, catalog.KindTable, t.ID, t.Links, full); err != nil {
 		return err
 	}
-	if err := linkDeleteHookTargets(tx, t.ID, t.OnDeleteEmits); err != nil {
-		return err
-	}
 	return addTypeUsers(tx, columnsUser{kind: catalog.KindTable, id: t.ID, full: full, cols: t.Columns})
 }
 
@@ -267,7 +262,7 @@ func DropTable(tx Txn, ns catalog.ObjectID, name, full string, id catalog.Object
 	if err != nil {
 		return nil, err
 	}
-	return dropTables(tx, []droppedTable{{ns: ns, name: name, full: full, def: def}}, nil, cascade, "DROP TABLE")
+	return dropTables(tx, []droppedTable{{ns: ns, name: name, full: full, def: def}}, cascade, "DROP TABLE")
 }
 
 // nameIdent returns a validated dberr.Ident for one catalog object name, or

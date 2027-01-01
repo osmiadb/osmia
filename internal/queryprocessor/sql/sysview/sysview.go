@@ -450,10 +450,6 @@ func (handlers) Constraints(systemviews.View) systemviews.Reader[*Context, syste
 	return readConstraints
 }
 
-func (handlers) OnDeleteEmits(systemviews.View) systemviews.Reader[*Context, systemviews.OnDeleteEmitsRow[types.Value]] {
-	return readOnDeleteEmits
-}
-
 func (handlers) Cluster(systemviews.View) systemviews.Reader[*Context, systemviews.ClusterRow[types.Value]] {
 	return nil
 }

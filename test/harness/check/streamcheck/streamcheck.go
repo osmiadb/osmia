@@ -128,8 +128,8 @@ func SameStream(s *syntax.CreateStream, d *catalog.Stream) error {
 	if spec.MaxSizePerTenant > 0 {
 		want.MaxSizePerTenant = opt.Some(spec.MaxSizePerTenant)
 	}
-	// CREATE CONSUMER owns Consumers; ON DELETE EMIT INTO owns IncomingDeleteHooks.
-	want.Consumers, want.IncomingDeleteHooks = d.Consumers, d.IncomingDeleteHooks
+	// CREATE CONSUMER owns Consumers.
+	want.Consumers = d.Consumers
 	if !reflect.DeepEqual(*d, want) {
 		return fmt.Errorf("the definition has the settings %+v, and the statement gives %+v", *d, want)
 	}
@@ -165,7 +165,7 @@ func SameQueue(s *syntax.CreateQueue, d *catalog.Queue) error {
 		return err
 	}
 	want := spec.QDef
-	want.ID, want.Schema, want.IncomingDeleteHooks = d.ID, d.Schema, d.IncomingDeleteHooks
+	want.ID, want.Schema = d.ID, d.Schema
 	if !reflect.DeepEqual(*d, want) {
 		return fmt.Errorf("the definition has the settings %+v, and the statement gives %+v", *d, want)
 	}
@@ -859,9 +859,6 @@ func (sc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 	sc.checkLimits(env, lsn, touched)
 	sc.checkNames(env, lsn, names)
 	if i < 0 {
-		if ch.TTLOrigin {
-			return nil
-		}
 		// The automatic firing of a Schedule appends its cron ticks in an
 		// entry of its own (schedulecheck.go). The delivery of EMIT ASYNC
 		// INTO stores outbox events in entries of their own (outboxcheck.go),
@@ -884,7 +881,7 @@ func (sc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 			})
 		}
 		appended = slices.DeleteFunc(slices.Clone(appended), func(ce *committedEvent) bool { return checkcore.IsCronTick(streamEventView(ce).Tick) || ce.delivered })
-		if len(appended) > 0 && !ch.IsDMLJobChunk {
+		if len(appended) > 0 {
 			env.Findings.AddViolation("TX-2", "the committed entry at LSN %d has no batch, and appends %d events, such as %s, which only a batch emits", lsn, len(appended), appended[0].tag())
 		}
 		return nil

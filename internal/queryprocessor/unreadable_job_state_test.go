@@ -389,49 +389,6 @@ func TestCorruptDescriptorAtAllJobBoundaries(t *testing.T) {
 		}
 	})
 
-	t.Run("ExecuteDDLChunk_on_delete_corrupt_queue_descriptor", func(t *testing.T) {
-		l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
-		batch(t, l,
-			step("CREATE QUEUE bad_q (id INT64, body STRING)"),
-			step("CREATE TABLE od_bad_t (id INT64, body STRING, PRIMARY KEY (id))"),
-		)
-		if _, _, err := l.StartJob(t.Context(), StartJobRequest{
-			SQL: "START JOB ALTER TABLE od_bad_t ADD ON DELETE h_bad EMIT INTO bad_q (id, body) VALUES (id, body)",
-			Cap: internalcap.MintLoopbackJob(),
-		}, nil); err != nil {
-			t.Fatalf("StartJob ADD ON DELETE: %v", err)
-		}
-		c := NewJobCoordinator(l)
-		tasks, err := c.ListShardPendingDDL(t.Context(), shardmap.GlobalID)
-		if err != nil || len(tasks) != 1 {
-			t.Fatalf("ListShardPendingDDL = (%+v, %v), want 1 task", tasks, err)
-		}
-		if _, ok := tasks[0].Target.(ValidateOnDeleteTarget); !ok {
-			t.Fatalf("task target = %T, want ValidateOnDeleteTarget", tasks[0].Target)
-		}
-		v, err := l.storage.View()
-		if err != nil {
-			t.Fatal(err)
-		}
-		qTarget, found, err := catalog.Get(v.Get).Name(catalog.PublicID, "bad_q")
-		_ = v.Close()
-		if err != nil || !found {
-			t.Fatalf("lookup bad_q = (%+v, %v, %v)", qTarget, found, err)
-		}
-		qID := qTarget.ID
-		commitDirectKV(t, l, logentry.TablePut{Key: keyspace.DescriptorKey(qID), Value: []byte{0xff}})
-		owner := jobfmt.JobOwner{
-			Origin:     jobfmt.OriginUser{},
-			Roles:      []jobfmt.JobRole{{ID: opt.None[catalog.ObjectID](), Name: "admin"}},
-			Credential: jobfmt.NoCredential{},
-		}
-		_, err = c.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, tasks[0], owner, 10, false)
-		ue, ok := errors.AsType[*UnreadableJobStateError](err)
-		if !ok || !strings.Contains(ue.Error(), formatUint64(uint64(qID))) {
-			t.Fatalf("ExecuteDDLChunk(corrupt queue) = %T (%v), want *UnreadableJobStateError naming queue %d", err, err, uint64(qID))
-		}
-	})
-
 	t.Run("checkDMLSlotPrivileges_target_and_source_descriptors", func(t *testing.T) {
 		l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
 		batch(t, l,

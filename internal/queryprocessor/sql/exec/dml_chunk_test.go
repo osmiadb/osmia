@@ -693,8 +693,8 @@ func TestExecuteDMLChunkNarrowedEdgeCases(t *testing.T) {
 		defer func() { _ = r.cursors.close() }()
 		d := newTableDML(tx, r)
 		ct := codec.Prepare(catalog.TableRef{Def: main, Name: "public.t"})
-		_, _, err = d.scanKeySetRows(Transactional(tx).scanSource(), tx.LookupRange, ct, ks, codec.Every(), opt.None[bind.EvalExpr](), env, defaultOpts(opt.None[[]byte](), 10), 1, func(codec.KVRow, int) (int64, int64, int64, error) {
-			return 0, 0, 0, nil
+		_, _, err = d.scanKeySetRows(Transactional(tx).scanSource(), tx.LookupRange, ct, ks, codec.Every(), opt.None[bind.EvalExpr](), env, defaultOpts(opt.None[[]byte](), 10), 1, func(codec.KVRow, int) (int64, int64, error) {
+			return 0, 0, nil
 		})
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("scanKeySetRows over 1100 empty spans with canceled ctx err = %v, want context.Canceled", err)
@@ -1334,8 +1334,8 @@ func TestScanKeySetRowsSuffixAllocsFlat(t *testing.T) {
 				lastVisits++
 				return tx.LookupRange(lower, upper, fn)
 			}
-			_, reached, err := d.scanKeySetRows(Transactional(tx).scanSource(), lookup, ct, resolved, codec.Every(), opt.None[bind.EvalExpr](), env, opts, 1, func(codec.KVRow, int) (int64, int64, int64, error) {
-				return 0, 0, 0, nil
+			_, reached, err := d.scanKeySetRows(Transactional(tx).scanSource(), lookup, ct, resolved, codec.Every(), opt.None[bind.EvalExpr](), env, opts, 1, func(codec.KVRow, int) (int64, int64, error) {
+				return 0, 0, nil
 			})
 			if err != nil || reached {
 				t.Fatalf("n=%d: scanKeySetRows = (reached=%t, err=%v), want (false, nil)", n, reached, err)

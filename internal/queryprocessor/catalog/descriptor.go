@@ -191,11 +191,6 @@ type Table struct {
 	PendingDDL []PendingDDL
 	// RowTTL holds the row-level TTL specification of t, when declared.
 	RowTTL opt.Val[TableTTLSpec]
-	// MaxDeleteHookID is the highest ID that the table gave to a delete hook.
-	// It only grows. 0 is the value before the table gives the first ID.
-	MaxDeleteHookID ids.DeleteHookID
-	// OnDeleteEmits holds ID-only ON DELETE EMIT INTO hooks declared on t.
-	OnDeleteEmits []OnDeleteEmit
 	// DMLReservation holds an active Meta-owned DML job slot reservation on t.
 	DMLReservation opt.Val[DMLSlotReservation]
 }
@@ -385,7 +380,7 @@ func (t *Table) validate() error {
 	if err := t.validateLinks(); err != nil {
 		return err
 	}
-	if err := t.validateTTLAndHooks(); err != nil {
+	if err := t.validateTTL(); err != nil {
 		return err
 	}
 	return t.validateConstraints(own.rebuildUniques)
@@ -582,12 +577,6 @@ func tableMessage(t *Table) (*internalv1.TableDescriptor, error) {
 	}
 	msg.PendingDdl = pending
 	msg.RowTtl = tableTTLMessage(t.RowTTL)
-	emits, err := onDeleteEmitMessages(t.OnDeleteEmits)
-	if err != nil {
-		return nil, err
-	}
-	msg.MaxDeleteHookId = uint32(t.MaxDeleteHookID)
-	msg.OnDeleteEmits = emits
 	msg.DmlReservation = dmlReservationMessage(t.DMLReservation)
 	return msg, nil
 }
@@ -994,10 +983,6 @@ func table(id ObjectID, msg *internalv1.TableDescriptor) (*Table, error) {
 		return nil, err
 	}
 	if t.RowTTL, err = tableTTLOf(msg.GetRowTtl()); err != nil {
-		return nil, err
-	}
-	t.MaxDeleteHookID = ids.DeleteHookID(msg.GetMaxDeleteHookId())
-	if t.OnDeleteEmits, err = onDeleteEmitsOf(msg.GetOnDeleteEmits()); err != nil {
 		return nil, err
 	}
 	if t.DMLReservation, err = dmlReservationOf(msg.GetDmlReservation()); err != nil {

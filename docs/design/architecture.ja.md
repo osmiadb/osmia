@@ -164,8 +164,8 @@ KV Store のキーの種類の一覧は [`defs/keys.txtpb`](../../defs/keys.txtp
 
 * カタログは、名前空間、名目型、テーブル、Stream、Queue、Consumer、Schedule の定義と、ロール、権限、トークン、トークン発行元、およびマイグレーションの記録（[記録](migrations.ja.md#記録)）である。カタログのキーの種類は、[`defs/keys.txtpb`](../../defs/keys.txtpb) で `kind` が `KEY_KIND_CATALOG` のものである。どれも、テナント ID の部分を持たない。
   * 理由：カタログは、どのテナントにも属さず、Meta Shard が一元管理する（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)）。
-* 名前空間、名目型、テーブル、Stream、Queue、Consumer、Schedule の定義は、Meta Shard の KV Store の `descriptor` キーに、その ID で持つ。テーブルの定義は、列、リンク、スコープ（`TENANT` / `GLOBAL` / `SHARED`）、索引、制約、TTL、削除フック、最大の ID、キーの符号化の版を持つ。Stream の定義は、列、リンク、制約、スコープ、最大の ID、その Stream を購読する Consumer の一覧、およびその Stream へ発行する削除フックを持つテーブルの一覧を持つ。Queue の定義は、列、リンク、制約、スコープ、配信・DLQ の設定、最大の ID、およびその Queue へ発行する削除フックを持つテーブルの一覧を持つ。Schedule の定義は、`cron`、`time_zone`、および配信・DLQ の設定を持つ。
-  * 理由：定義を Meta Shard の KV Store に置くことで、同じ定義を変える 2 つの DDL トランザクション（同じ Stream や Queue 上の `CREATE CONSUMER`、`DROP CONSUMER`、その Stream や Queue へ発行する削除フックの追加と削除、`ALTER`、`DROP` を含む）は普通の競合の条件で競合する（[競合の条件](transactions.ja.md#競合の条件)）。各データシャードは Meta Shard からカタログの差分を非同期に同期してローカルキャッシュする。
+* 名前空間、名目型、テーブル、Stream、Queue、Consumer、Schedule の定義は、Meta Shard の KV Store の `descriptor` キーに、その ID で持つ。テーブルの定義は、列、リンク、スコープ（`TENANT` / `GLOBAL` / `SHARED`）、索引、制約、TTL、最大の ID、キーの符号化の版を持つ。Stream の定義は、列、リンク、制約、スコープ、最大の ID、およびその Stream を購読する Consumer の一覧を持つ。Queue の定義は、列、リンク、制約、スコープ、配信・DLQ の設定、および最大の ID を持つ。Schedule の定義は、`cron`、`time_zone`、および配信・DLQ の設定を持つ。
+  * 理由：定義を Meta Shard の KV Store に置くことで、同じ定義を変える 2 つの DDL トランザクション（同じ Stream 上の `CREATE CONSUMER`、`DROP CONSUMER`、`ALTER`、`DROP` を含む）は普通の競合の条件で競合する（[競合の条件](transactions.ja.md#競合の条件)）。各データシャードは Meta Shard からカタログの差分を非同期に同期してローカルキャッシュする。
 * 名前は、`name` のキーに持つ。キーは、名前空間の ID と名前である。値は、オブジェクトの種類と ID である。名前空間の名前は、名前空間の ID の部分が空のキーに持つ。
   * 理由：名前を定義とは別のキーにすると、名前の変更は、小さな書き込み 1 つで済む。行と索引のエントリのキーは、名前ではなく ID を持つので、変わらない。名目型、テーブル、Stream、Queue、Consumer、Schedule は、1 つの名前空間の中で、名前を共有する（[名前の一意性](objects.ja.md#名前の一意性)）。そのため、名前の種類は 1 つでよい。
 * Consumer・Queue・Schedule の定義（`RESUME SCHEDULE` 時に確定した再開起点時刻を含む）、ならびにインスタンス全体のバックグラウンド静止状態（`PAUSE / RESUME BACKGROUND`）と Outbox 配送の一時停止状態（`PAUSE / RESUME OUTBOX`）は、止めているかどうかをカタログに持つ（[一時停止](consumers.ja.md#一時停止)、[一時停止](queues.ja.md#一時停止)、[一時停止](schedules.ja.md#一時停止)、[バックグラウンドの静止と複製](operations.ja.md#バックグラウンドの静止と複製)、[Outbox の一時停止と手動破棄](streams.ja.md#outbox-の一時停止と手動破棄)）。
@@ -392,7 +392,7 @@ Table・Row ID カウンタと対応表・単一列ビットマップ索引・St
 | WT-4 | 待機中の `Watch` は、必要な読み取り権限（またはテナント非束縛認証情報での `ANY TENANT`）の `REVOKE` で `PERMISSION_DENIED`、トークン・発行元の削除・変更または有効期限切れで `UNAUTHENTICATED`、不一致の `FENCE TENANT` 適用で `TENANT_FENCED`、`KILL WATCH` で `QUERY_KILLED` によりただちに終了し、それ以後に `WATCH_STATE_CHANGED` を返さない | [`Watch` とウォーターマーク](api.ja.md#watch-とウォーターマーク)、[`system.watches` と `KILL WATCH`](system-views.ja.md#systemwatches-と-kill-watch) |
 | WT-5 | 待機中の `Watch` を上限（`10,000`）まで登録しクライアントが受信を止めていても、ストレージのスナップショットを保持し続けず、State Machine の適用・`RefKV` の投影・OLTP トランザクションの実行枠（`1,000`）を塞がない | [大きさと時間の上限](limits.ja.md#大きさと時間の上限)、[`Watch` の状態適用駆動検知と共通 `CommitHistory`](#watch-の状態適用駆動検知と共通-commithistory) |
 
-検証ハーネスは、障害を注入しながら、並行の更新・対話型トランザクション・一括トランザクション・冪等キーの再送・テナント隔離と `PURGE TENANT`・列投影を使う集計・削除フック・`EMIT`・公平消費・`REDRIVE`・Schedule の自動発火と一時停止・Consumer・Queue の一時停止・`Watch` による無効化待機と再読取・オンラインのスキーマ変更・DML のジョブとテーブルの TTL・シャードの移動と分割を回し、この表の不変条件が 1 件も破られないことを確かめ続ける。注入する障害、照合の方法、合格の基準、作る時期は、[ロードマップ](../roadmap.ja.md#検証ハーネス)にある。新しく機能を追加するときは、その機能の不変条件をこの表に足し、検証ハーネスに加える。
+検証ハーネスは、障害を注入しながら、並行の更新・対話型トランザクション・一括トランザクション・冪等キーの再送・テナント隔離と `PURGE TENANT`・列投影を使う集計・`EMIT`・公平消費・`REDRIVE`・Schedule の自動発火と一時停止・Consumer・Queue の一時停止・`Watch` による無効化待機と再読取・オンラインのスキーマ変更・DML のジョブとテーブルの TTL・シャードの移動と分割を回し、この表の不変条件が 1 件も破られないことを確かめ続ける。注入する障害、照合の方法、合格の基準、作る時期は、[ロードマップ](../roadmap.ja.md#検証ハーネス)にある。新しく機能を追加するときは、その機能の不変条件をこの表に足し、検証ハーネスに加える。
 
 ## 技術選定
 

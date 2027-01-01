@@ -12,7 +12,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
-	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -23,95 +22,6 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
-
-type eventKey struct {
-	targetID ids.ObjectID
-	tenant   opt.Val[string]
-	cols     string
-	orderKey opt.Val[string]
-	headers  string
-}
-
-func (c *Checker) expectedEventKey(ev sqlmodel.TTLEmittedEvent, tnOpt opt.Val[string]) (eventKey, error) {
-	targetID, ok := eventTargetID(ev.Target)
-	if !ok {
-		return eventKey{}, fmt.Errorf("ttlcheck: unsupported ON DELETE hook target %T", ev.Target)
-	}
-	var cols []catalog.Column
-	switch {
-	case c.streams[targetID] != nil:
-		cols = c.streams[targetID].Schema.Columns
-	case c.queues[targetID] != nil:
-		cols = c.queues[targetID].Schema.Columns
-	default:
-		return eventKey{}, fmt.Errorf("ttlcheck: missing event target descriptor %d", targetID)
-	}
-	ek := eventKey{
-		targetID: targetID,
-		tenant:   tnOpt,
-		cols:     checkcore.EventValuesText(cols, ev.Row),
-	}
-	if okVal, has := ev.OrderingKey.Get(); has && !okVal.IsNull() && okVal.String != nil {
-		ek.orderKey = opt.Some(*okVal.String)
-	}
-	hdrMap := map[string]string{}
-	if hv, has := ev.Headers.Get(); has && !hv.IsNull() && hv.Map != nil {
-		for _, pair := range *hv.Map {
-			if pair.Key.String != nil && pair.Value.String != nil {
-				hdrMap[*pair.Key.String] = *pair.Value.String
-			}
-		}
-	}
-	ek.headers = checkcore.HeadersText(hdrMap)
-	return ek, nil
-}
-
-func (c *Checker) actualEventKey(targetID ids.ObjectID, ev logentry.StreamEvent) (eventKey, error) {
-	var cols []catalog.Column
-	switch {
-	case c.streams[targetID] != nil:
-		cols = c.streams[targetID].Schema.Columns
-	case c.queues[targetID] != nil:
-		cols = c.queues[targetID].Schema.Columns
-	default:
-		return eventKey{}, fmt.Errorf("ttlcheck: missing event target descriptor %d", targetID)
-	}
-	vals, err := checkcore.DecodeEventValues(cols, ev.Payload.Bytes())
-	if err != nil {
-		return eventKey{}, err
-	}
-	var tnRef opt.Val[string]
-	if ev.HasTenant {
-		tnRef = opt.Some(c.layout.Ref(ev.TenantTypeID, ev.Tenant))
-	}
-	var orderKey opt.Val[string]
-	if ev.HasOrderingKey {
-		orderKey = opt.Some(ev.OrderingKey.Raw())
-	}
-	ek := eventKey{
-		targetID: targetID,
-		tenant:   tnRef,
-		cols:     checkcore.EventValuesText(cols, vals),
-		orderKey: orderKey,
-	}
-	hdrMap := map[string]string{}
-	for _, h := range ev.Headers {
-		hdrMap[h.Name] = h.Value.Raw()
-	}
-	ek.headers = checkcore.HeadersText(hdrMap)
-	return ek, nil
-}
-
-func eventTargetID(t catalog.EmitTarget) (ids.ObjectID, bool) {
-	switch tg := t.(type) {
-	case catalog.StreamTarget:
-		return tg.ID, true
-	case catalog.QueueTarget:
-		return tg.ID, true
-	default:
-		return 0, false
-	}
-}
 
 type bitmapDelta struct {
 	set   []uint16

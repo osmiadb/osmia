@@ -162,9 +162,7 @@ osmia migrate diff drop_legacy_code --drop invoices.legacy_code
 | `NULL` を許さないようにする変更 | 既存のテーブルでは `START JOB ALTER TABLE ...` を書く。Stream・Queue では変える文がないため止まる |
 | 宣言にだけある、索引、リンク（`LINK`）、ユニーク制約、`CHECK` 制約 | 既定の非強制リンク（`ENFORCED` なしの `LINK`）は即座に終わる `ALTER { TABLE \| STREAM \| QUEUE } ... ADD LINK ...` を書く。既存のテーブルへの索引と既存列を参照する `CHECK` 制約、および既存テーブルへの強制リンク `LINK ... ENFORCED`・ユニーク制約は `START JOB ALTER TABLE ... ADD ...` を書く（既存のテーブルで同じ `diff` で追加する列だけを参照してその追加時の既定値で満たされる `CHECK` 制約、および既存の Stream・Queue でその条件を満たす `CHECK` 制約は即座に終わる `ALTER ... ADD CHECK` を書き、既存の Stream・Queue で既存列を参照する `CHECK` 制約は止まる。既存のテーブルに構成列の索引と `LINK ... ENFORCED` の両方を足す場合は、[リンクと索引](tables.ja.md#リンクと索引)の前提条件を満たすため `START JOB ALTER TABLE ... ADD INDEX (<列>)` のファイルを `START JOB ALTER TABLE ... ADD LINK ... ENFORCED` のファイルより先に出す） |
 | Table、Stream、Queue、Consumer、Schedule の `SET` 設定項目の違い | `ALTER ... SET` を書く。`120s` と `2m`、`1.5GiB` と `1536MiB` のように意味的に等価な値は差とみなさない。宣言から外した項目には、`= DEFAULT` ではなく解決済みの既定値リテラルを書く |
-| 宣言にだけある削除フック（`ON DELETE EMIT INTO`） | 既存のテーブルには、既存の行を検証するジョブ `START JOB ALTER TABLE ... ADD ON DELETE ...` を書く（[変更できるもの](schema-changes.ja.md#変更できるもの)）。ディレクトリの側にだけある削除フックを消す文は、そのジョブより後のファイルに並べる |
-| 名前が同じで、定義が違う削除フック | 差分を作らず、エラーにする。既存のテーブルへの追加はジョブであり、同じ名前の消去と追加を 1 つの `ExecuteCatalogTx` で入れ替えられないためである。消してから足すと、その間の削除がイベントを発行しない。新しい定義を別の名前で宣言すれば、上の 2 行の規則で、新しい削除フックを足した後に古いものを消す |
-| ディレクトリの側にだけある、索引、リンク（`LINK`）、制約、削除フック、権限、ロール、名目型、空の名前空間 | 消す文を書く（索引は `ALTER TABLE ... DROP INDEX (<列>)`、リンクは `ALTER { TABLE \| STREAM \| QUEUE } ... DROP LINK <リンク名>`、制約は `ALTER { TABLE \| STREAM \| QUEUE } ... DROP CONSTRAINT <制約名>`、削除フックは `ALTER TABLE ... DROP ON DELETE <名前>`。強制リンクとその構成列の索引を一緒に消すときに `DEPENDENTS_EXIST` にならないよう、`DROP LINK` を `DROP INDEX` より先に並べる） |
+| ディレクトリの側にだけある、索引、リンク（`LINK`）、制約、権限、ロール、名目型、空の名前空間 | 消す文を書く（索引は `ALTER TABLE ... DROP INDEX (<列>)`、リンクは `ALTER { TABLE \| STREAM \| QUEUE } ... DROP LINK <リンク名>`、制約は `ALTER { TABLE \| STREAM \| QUEUE } ... DROP CONSTRAINT <制約名>`。強制リンクとその構成列の索引を一緒に消すときに `DEPENDENTS_EXIST` にならないよう、`DROP LINK` を `DROP INDEX` より先に並べる） |
 | 名目型の基底型またはテナント型かどうか（`CREATE TYPE` と `CREATE TENANT TYPE`）の違い | 古い型を消す文と、新しい定義で作る文を書く（使っている列や権限が残っていれば、検証の段階で止まる） |
 | ディレクトリの側にだけある、テーブル、列、Stream、Queue、Consumer、Schedule | 利用者の指定を求める（[名前の変更と削除](#名前の変更と削除)） |
 | 変える文がない属性の違い | 利用者の指定を求める。`--drop` で指定された場合は、消す文と、作り直す文を書く |
@@ -175,8 +173,8 @@ osmia migrate diff drop_legacy_code --drop invoices.legacy_code
 * 変える文がない属性とは、主キー、`TENANT KEY`、`SHARED`、オブジェクトの種別（`STREAM` と `QUEUE` の違いなど）、上の表にない型の変更、生成列の式、`AUTO_INCREMENT`、Consumer が購読する Stream である。
 * 名前が同じで定義が違うリンクや制約を、消して作り直す文は、書かない。作るジョブが終わるまで、リンクや制約がない状態になるためである。ジョブが失敗すると、ないまま残る。
   * 新しい名前を付けると、`diff` は、新しいものを作る文を先に、古いものを消す文を最後に書く。
-* 同じ `diff` で作るテーブルの索引、リンク、削除フックは、`CREATE TABLE` の中に直接書く（新しいテーブルどうしが互いに `LINK` で指し合う場合は、循環を切る側のリンクを同じファイルの `ALTER TABLE ... ADD LINK` で書く）。
-* 削除フックの宛先、または `TTL` の式がたどるリンク・テーブル・列を消すか変える場合は、`DEPENDENTS_EXIST` にならないよう、削除フックの削除と `TTL` の変更・解除を、同じファイルの先に並べる（[参照されている列](schema-changes.ja.md#参照されている列)）。
+* 同じ `diff` で作るテーブルの索引とリンクは、`CREATE TABLE` の中に直接書く（新しいテーブルどうしが互いに `LINK` で指し合う場合は、循環を切る側のリンクを同じファイルの `ALTER TABLE ... ADD LINK` で書く）。
+* `TTL` の式がたどるリンク・テーブル・列を消すか変える場合は、`DEPENDENTS_EXIST` にならないよう、`TTL` の変更・解除を、同じファイルの先に並べる（[参照されている列](schema-changes.ja.md#参照されている列)）。
 * `CASCADE` は、書かない。
 
 ### 名前の変更と削除
@@ -211,7 +209,7 @@ error: invoices.total is in the migrations but not in the schema.
 1 回の `diff` が、複数のファイルを書くことがある。
 
 * 最初のファイルに、すぐ終わる文をまとめる。
-* ジョブになる文は、1 つの文を 1 つのファイルにする（複数のジョブファイルが出る場合は、① 列の追加・型の変更ジョブ → ② 索引・ユニーク制約・`CHECK` 制約の追加ジョブ → ③ 強制リンク `ADD LINK ... ENFORCED` の追加ジョブ → ④ 削除フック `ADD ON DELETE` の追加ジョブ の依存順に並べる）。
+* ジョブになる文は、1 つの文を 1 つのファイルにする（複数のジョブファイルが出る場合は、① 列の追加・型の変更ジョブ → ② 索引・ユニーク制約・`CHECK` 制約の追加ジョブ → ③ 強制リンク `ADD LINK ... ENFORCED` の追加ジョブ の依存順に並べる）。
 * 最後のファイルに、消す文をまとめる。ジョブが失敗した場合に、消す操作がまだ動いていないようにするためである。
   * ただし、作り直しのために消す文は、作る文の直前に書く。
 * ジョブになる文がない場合は、すべての文を 1 つのファイルに書く。
@@ -244,7 +242,7 @@ osmia migrate diff drop_balance --drop accounts.balance    # リリース 2
 | 注意 | 対象の文 |
 | --- | --- |
 | `data_loss`（データが消える） | `DROP TABLE`、`DROP COLUMN`、`DROP STREAM`、`DROP QUEUE`、`DROP CONSUMER`、`DROP SCHEDULE`、`TRUNCATE`、`DELETE`、`PURGE TENANT`、テーブルの行・列の `TTL` の新規設定または変更、Stream・Queue・Schedule・DLQ の保持期間や容量上限を短くする変更（無期限 `NULL` から上限ありへの変更を含む） |
-| `data_dependent`（既存の行によって失敗する） | 強制リンク（`LINK ... ENFORCED`）・ユニーク制約・`CHECK` 制約・既存のテーブルへの削除フックの追加、`NULL` を許さないようにする変更、`STRING` から `STRING` 基底のテナント型への変更、DML のジョブ |
+| `data_dependent`（既存の行によって失敗する） | 強制リンク（`LINK ... ENFORCED`）・ユニーク制約・`CHECK` 制約の追加、`NULL` を許さないようにする変更、`STRING` から `STRING` 基底のテナント型への変更、DML のジョブ |
 | `incompatible`（古い版のアプリの文が失敗する） | `DROP`、`RENAME`、リンクと制約の追加、`REVOKE`、`DROP EXPRESSION` |
 
 * 注意は、表示するだけである。コマンドの成功と失敗を、変えない。

@@ -136,9 +136,7 @@ var (
 	MetadataPendingCount    = MetadataField{19} // pendingCount
 	MetadataMatchedCount    = MetadataField{20} // matchedCount
 	MetadataChangedCount    = MetadataField{21} // changedCount
-	MetadataOnDelete        = MetadataField{22} // onDelete
-	MetadataTarget          = MetadataField{23} // target
-	MetadataWatermarkCause  = MetadataField{24} // watermarkCause
+	MetadataWatermarkCause  = MetadataField{22} // watermarkCause
 )
 
 // All returns every error of the list, in the order of the list.
@@ -298,14 +296,14 @@ var errorTable = [...]errorEntry{
 		reason:   "CHECK_VIOLATION",
 		code:     9, // FAILED_PRECONDITION
 		retry:    osmiadefsv1.Retry_RETRY_NEVER,
-		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataConstraint, MetadataOnDelete, MetadataTarget},
+		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataConstraint},
 	},
 	{
 		name:     "NOT_NULL_VIOLATION",
 		reason:   "NOT_NULL_VIOLATION",
 		code:     9, // FAILED_PRECONDITION
 		retry:    osmiadefsv1.Retry_RETRY_NEVER,
-		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataColumn, MetadataOnDelete, MetadataTarget},
+		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataColumn},
 	},
 	{
 		name:     "REFERENCE_VIOLATION",
@@ -408,21 +406,21 @@ var errorTable = [...]errorEntry{
 		reason:   "INVALID_VALUE",
 		code:     3, // INVALID_ARGUMENT
 		retry:    osmiadefsv1.Retry_RETRY_NEVER,
-		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataOnDelete, MetadataTarget},
+		metadata: []MetadataField{MetadataObjectType, MetadataObjectName},
 	},
 	{
 		name:     "VALUE_OUT_OF_RANGE",
 		reason:   "VALUE_OUT_OF_RANGE",
 		code:     11, // OUT_OF_RANGE
 		retry:    osmiadefsv1.Retry_RETRY_NEVER,
-		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataOnDelete, MetadataTarget},
+		metadata: []MetadataField{MetadataObjectType, MetadataObjectName},
 	},
 	{
 		name:     "DIVISION_BY_ZERO",
 		reason:   "DIVISION_BY_ZERO",
 		code:     11, // OUT_OF_RANGE
 		retry:    osmiadefsv1.Retry_RETRY_NEVER,
-		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataOnDelete, MetadataTarget},
+		metadata: []MetadataField{MetadataObjectType, MetadataObjectName},
 	},
 	{
 		name:     "BUFFER_FULL",
@@ -462,7 +460,7 @@ var errorTable = [...]errorEntry{
 		reason:   "SIZE_LIMIT_EXCEEDED",
 		code:     8, // RESOURCE_EXHAUSTED
 		retry:    osmiadefsv1.Retry_RETRY_NEVER,
-		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataLimit, MetadataOnDelete, MetadataTarget},
+		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataLimit},
 	},
 	{
 		name:     "SERVER_BUSY",
@@ -731,7 +729,7 @@ var fieldTable = [...]fieldEntry{
 	{name: "constraint"},
 	{name: "column"},
 	{name: "link"},
-	{name: "limit", values: []string{"row", "request", "response", "event", "statement_memory", "computed_value", "fill_buckets", "page_order_key", "unfinished_jobs", "job_params", "row_delete_writes", "definition", "catalog", "shared_data_size", "writes", "read_record", "watch_read_record", "transactions_in_progress", "watches_in_progress", "consume_streams_in_progress", "outbox", "clone_streams_in_progress", "test_boundary_rules"}},
+	{name: "limit", values: []string{"row", "request", "response", "event", "statement_memory", "computed_value", "fill_buckets", "page_order_key", "unfinished_jobs", "job_params", "definition", "catalog", "shared_data_size", "writes", "read_record", "watch_read_record", "transactions_in_progress", "watches_in_progress", "consume_streams_in_progress", "outbox", "clone_streams_in_progress", "test_boundary_rules"}},
 	{name: "jobId"},
 	{name: "sqlOffset"},
 	{name: "keyType", values: []string{"PRIMARY_KEY", "UNIQUE", "INDEX", "EVENT_NAME", "EVENT_SEQ", "VISIBLE_AT", "DEAD_LETTERED_AT"}},
@@ -745,7 +743,5 @@ var fieldTable = [...]fieldEntry{
 	{name: "pendingCount"},
 	{name: "matchedCount"},
 	{name: "changedCount"},
-	{name: "onDelete"},
-	{name: "target"},
 	{name: "watermarkCause", values: []string{"different_database", "server_newer", "server_older"}},
 }

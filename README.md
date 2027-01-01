@@ -39,7 +39,7 @@ OsmiaDB replaces both sprawling external middleware and queues or history bolted
 | Plumbing you usually maintain | Built into OsmiaDB |
 | --- | --- |
 | Outbox table, CDC / Debezium, separate broker, and DLQ admin tools | `EMIT` and `ACK` in one transaction, cross-tenant `EMIT ASYNC INTO`, retries, ordering keys, and SQL-queryable DLQ |
-| Separate cron service, delayed job queue, and cleanup scripts | `SCHEDULE` (with manual `TRIGGER`), `VISIBLE AFTER`, row/column `TTL`, and `ON DELETE EMIT INTO` for cleanup outside the database |
+| Separate cron service, delayed job queue, and cleanup scripts | `SCHEDULE` (with manual `TRIGGER`), `VISIBLE AFTER`, and row/column `TTL` |
 | `WHERE tenant_id = $tenant_id`, fair event scheduling, and manual sharding | `TENANT KEY` isolation, fair delivery and Stream/Queue limits per tenant, and automatic sharding (not implemented) |
 | Separate analytics DB for in-app dashboards and audit logs | Plain tables with an automatic internal columnar projection for fast range aggregates |
 | Slow `OFFSET` queries and hand-rolled cursor pagination | Native forward and backward cursor pagination on every query |
@@ -52,7 +52,7 @@ OsmiaDB organizes everything into five first-class objects inside SQL namespaces
 
 | Object | Role | What you use it for |
 | --- | --- | --- |
-| **Table** (`CREATE TABLE`) | State and records | App data, activity history, audit logs, and usage records with primary keys, `LINK` relationships, constraints, `SHARED` lookup tables, row/column `TTL`, and `ON DELETE EMIT INTO` hooks. Large tables get an automatic columnar projection for fast range aggregates |
+| **Table** (`CREATE TABLE`) | State and records | App data, activity history, audit logs, and usage records with primary keys, `LINK` relationships, constraints, `SHARED` lookup tables, and row/column `TTL`. Large tables get an automatic columnar projection for fast range aggregates |
 | **Stream** (`CREATE STREAM`) | Domain event log | Durable 1-to-many event logs for domain facts and replayable projections (`EMIT`, `VISIBLE AFTER` / `AT`) |
 | **Queue** (`CREATE QUEUE`) | Competing work queue | Single-object 1-to-1 job queues with built-in retries, `ORDERING KEY`, per-tenant fairness, DLQ, and immediate cleanup on `ACK` |
 | **Consumer** (`CREATE CONSUMER`) | Stream subscriber group | Subscribes independently to a Stream (`START AT`) with retries, fairness, and its own DLQ |
@@ -188,7 +188,7 @@ OsmiaDB separates time-based work into three dedicated features so you always ha
 
 | What you want to do | Feature | Why it fits |
 | --- | --- | --- |
-| Delete expired rows, wipe PII columns, or age out historical records | Row/Column `TTL`, with `ON DELETE EMIT INTO` for cleanup outside the database | Expiry runs in the database with no worker code (for example, expire sessions, clear `address` 90 days after shipping while keeping the order row, or keep history as long as the tenant's plan allows). A deleted or expired row can queue a delayed deletion of its S3 object in the same transaction (after at least `--backup-retention`) |
+| Delete expired rows, wipe PII columns, or age out historical records | Row/Column `TTL` | Expiry runs in the database with no worker code (for example, expire sessions, clear `address` 90 days after shipping while keeping the order row, or keep history as long as the tenant's plan allows). For rows with external files, run `DELETE` and `EMIT` in one transaction |
 | Schedule a per-user or per-record deadline or reminder | `EMIT ... VISIBLE AFTER` / `VISIBLE AT` | Commits atomically with your tenant data and can be canceled with `CANCEL` |
 | Run a system-wide recurring job (daily digest, API polling) | `CREATE SCHEDULE` | Workers consume its ticks directly, without external cron or distributed locks. A run that is still going skips the next one instead of piling up, and `PAUSE` / `RESUME` work during maintenance |
 
@@ -199,12 +199,12 @@ TRIGGER SCHEDULE daily_digest;
 TRIGGER SCHEDULE daily_digest AT TIMESTAMP '2026-03-31 09:00:00Z';
 ```
 
-Retention can follow links, so updating one row of a pricing plan changes how long every tenant on that plan keeps its rows. Cleanup outside the database works the same for a manual `DELETE` and for an expired row:
+Retention can follow links, so updating one row of a pricing plan changes how long every tenant on that plan keeps its rows (use row `TTL` for rows that own no external file):
 
 ```sql
 CREATE TABLE plans (
-  id        STRING,
-  files_for INTERVAL,
+  id          STRING,
+  history_for INTERVAL,
   PRIMARY KEY (id)
 ) SHARED;
 
@@ -216,28 +216,18 @@ CREATE TABLE workspaces (
   LINK plan (plan_id) TO plans
 ) TENANT KEY (tenant_id);
 
-CREATE QUEUE delete_blob (
+CREATE TABLE usage_records (
   tenant_id  workspace_id,
-  object_key STRING
-) TENANT KEY (tenant_id);
-
-CREATE TABLE attachments (
-  tenant_id    workspace_id,
-  id           UUID DEFAULT uuidv7(),
-  object_key   STRING,
-  created_at   TIMESTAMP DEFAULT NOW(),
-  confirmed_at Nullable(TIMESTAMP),
+  id         UUID DEFAULT uuidv7(),
+  created_at TIMESTAMP DEFAULT NOW(),
+  endpoint   STRING,
   PRIMARY KEY (id),
-  LINK workspace (tenant_id) TO workspaces,
-  ON DELETE EMIT INTO delete_blob (object_key) VALUES (object_key)  -- tenant Queue; forward to a global Queue and delete after --backup-retention
+  LINK workspace (tenant_id) TO workspaces
 ) TENANT KEY (tenant_id)
-  SET ttl = CASE
-    WHEN confirmed_at IS NULL THEN created_at + 1h
-    ELSE confirmed_at + workspace.plan.files_for  -- retention follows the tenant's plan
-  END;
+  SET ttl = created_at + workspace.plan.history_for;  -- retention follows the tenant's plan
 ```
 
-Reserve the row before uploading so an unfinished upload expires and queues cleanup. Do not store the bucket name in the row, so a copy of the database in a development environment does not point at the production bucket. To keep files recoverable on restore, do not delete the S3 object immediately. Forward the job to a global Queue and wait at least `--backup-retention` with `VISIBLE AFTER` before deleting it (see the full pattern in [`ON DELETE EMIT INTO`](docs/design/tables.ja.md#行の削除で発行するイベントon-delete-emit-into)).
+For rows that own an external file (such as S3 objects), do not store the bucket name in the row and do not put row `TTL` on confirmed rows whose expiry moves with the plan. For an unconfirmed upload, reserve the row and emit a delayed cleanup event (`VISIBLE AFTER 1h NAMED <object key>`) in the same transaction, then run `UPDATE` and `CANCEL ON delete_blob NAMED <object key>` in the confirming transaction (rolling back unless both change 1 item). A pending reservation in a tenant's Queue makes `PURGE TENANT` without `FORCE` refuse. For confirmed rows with external files, run `DELETE` and `EMIT` in one transaction from a periodic application job, forward the deletion to a global Queue, and wait at least `--backup-retention` with `VISIBLE AFTER` before deleting the file (see [handling rows with external storage objects](docs/design/tables.ja.md#外部ストレージの実体を持つ行の扱い)).
 
 ## Built for everyday development and operations
 
@@ -327,7 +317,7 @@ Read the full contract in [Guarantees](docs/guarantees.ja.md).
 | `JOIN` and statistics-based optimizer | Data growth and value skew make query plans flip and slow down sharply on specific tenants or filters in production | Declared `LINK` relationships (`t.project.(id, name)`) and nested `(SELECT ...)` / `ARRAY(SELECT ...)` |
 | `OFFSET` pagination | Deep offsets scan and discard growing numbers of rows | Native forward/backward cursor pagination (`page_size`, `page_token`) |
 | Weak isolation levels and row locks | Multiple isolation levels hide subtle concurrency bugs | Serializable transactions everywhere, and Queues and Streams for job distribution |
-| Triggers and stored procedures | Splitting logic between app and DB makes testing and debugging harder | Application workers driven by Streams, Queues, and Schedules. A table's `ON DELETE EMIT INTO` only emits an event, and a worker does the work |
+| Triggers and stored procedures | Splitting logic between app and DB makes testing and debugging harder | Application workers driven by Streams, Queues, and Schedules |
 | Petabyte-scale company-wide BI | Massive OLAP queries compete with OLTP predictability | Automatic columnar projection of large tables for tenant dashboards; project via Streams for company-wide BI |
 
 Read the full rationale in [Design principles](docs/principles.ja.md) and [Non-goals](docs/non-goals.ja.md).

@@ -762,39 +762,7 @@ func TestCrossTenantDMLChunkGuardsStatsCleanupAndErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 6. chunk_hook_gate: adding an ON DELETE EMIT INTO hook on the descriptor fails UNIMPLEMENTED.
-	batch(t, l,
-		step("CREATE QUEUE q_hook (tn tk_string, id INT64) TENANT KEY (tn)"),
-		step("CREATE TABLE h_src (tn tk_string, id INT64, v INT64, PRIMARY KEY (id), ON DELETE EMIT INTO q_hook (id) VALUES (id)) TENANT KEY (tn)"),
-	)
-	j4 := startCrossUpdate(t, l, "a")
-	savedA := mustTable(t, l, "a")
-	hSrc := mustTable(t, l, "h_src")
-	hookTbl := savedA.Clone()
-	hookTbl.OnDeleteEmits = slices.Clone(hSrc.OnDeleteEmits)
-	hookTbl.MaxDeleteHookID = hSrc.MaxDeleteHookID
-	hookBytes, err := catalog.EncodeDescriptor(hookTbl)
-	if err != nil {
-		t.Fatal(err)
-	}
-	commitDirectKV(t, l, logentry.TablePut{Key: keyspace.DescriptorKey(hookTbl.ID), Value: hookBytes})
-	tasks, _ = coord.ListShardCrossTenantDMLJobs(t.Context(), shardmap.GlobalID)
-	if out, err := coord.ExecuteCrossTenantDMLChunk(t.Context(), shardmap.GlobalID, tasks[0], 1, CrossTenantChunkHooks{}); err != nil {
-		t.Fatalf("chunk with OnDeleteEmits unexpected error: (%#v, %v)", out, err)
-	} else if _, isFailed := out.(DMLChunkFailed); isFailed {
-		t.Fatalf("chunk with OnDeleteEmits failed unexpectedly: %#v", out)
-	}
-	// Restore clean descriptor before killing and testing target_id_check.
-	cleanBytes, err := catalog.EncodeDescriptor(savedA)
-	if err != nil {
-		t.Fatal(err)
-	}
-	commitDirectKV(t, l, logentry.TablePut{Key: keyspace.DescriptorKey(tblA.ID), Value: cleanBytes})
-	if _, err := l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, fmt.Sprintf("KILL JOB '%s'", j4), nil, internalcap.MintLoopbackJob()); err != nil {
-		t.Fatal(err)
-	}
-
-	// 7. target_id_check: renaming target table and recreating a new table with the same name fails OBJECT_NOT_FOUND.
+	// 6. target_id_check: renaming target table and recreating a new table with the same name fails OBJECT_NOT_FOUND.
 	j5 := startCrossUpdate(t, l, "a")
 	batch(t, l,
 		step("ALTER TABLE a RENAME TO a_old"),

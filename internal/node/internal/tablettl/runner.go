@@ -21,16 +21,6 @@
 //   - On shared_data_size rejection, non-growing rows (EstDelta <= 0) are
 //     retried first, then growing rows in halved groups down to one row, and
 //     a single row that still fails is skipped as shared_data_size.
-//   - On BUFFER_FULL / TENANT_QUOTA_EXCEEDED, multi-row chunks split in half
-//     via OnlyPKs down to one row before the blocked (target, tenant) pair is
-//     recorded in a pass-local set and the chunk is rebuilt; every distinct
-//     blocked target is retried without an arbitrary cap. Splitting folds the
-//     rejected chunk's Skipped, OldestOverdue, and NextFutureDeadline because
-//     the retry groups cover only AppliedPKs; the single-row branch omits that
-//     fold because it rebuilds the same range. A completed table pass that
-//     observed buffer_full skips still updates oldestOverdue and skip-episode
-//     state, and schedules a retry wake after retryInterval (bounded by any
-//     nearer deadline) so rows drain once space returns.
 //   - On conflict, a partition retries up to maxChunkConflicts times and then
 //     records a table conflict while continuing to the remaining partitions
 //     so one conflicting tenant cannot starve others; the table then backs off
@@ -51,7 +41,7 @@
 //     knownNextDeadline.
 //   - knownNextDeadline holds the earliest future deadline observed for rows
 //     left in the table (never rows deleted by row TTL). It folds during a
-//     pass on committed, shared_data_size, and split buffer_full outcomes,
+//     pass on committed and shared_data_size outcomes,
 //     replaces the prior value when a table pass completes cleanly, and
 //     combines with oldestDeadline to drive wake scheduling and
 //     osmia_table_ttl_oldest_overdue_seconds (0 when none is overdue).
@@ -670,7 +660,6 @@ func (r *Runner) runTablePass(ctx context.Context, cfg *Config, w *shardWorker, 
 
 	passOldest := opt.None[time.Time]()
 	passSkips := map[metrics.TableTTLSkipReason]struct{}{}
-	blockedTargets := map[queryprocessor.TTLBlockedTarget]struct{}{}
 	skipFenceDefect := testport.Enabled && testport.Defect(testport.DefectTableTTLSkipFenceCheck)
 	passIncomplete := false
 	passConflict := false
@@ -691,7 +680,7 @@ func (r *Runner) runTablePass(ctx context.Context, cfg *Config, w *shardWorker, 
 				continue
 			}
 		}
-		pRes := r.runPartitionPass(ctx, cfg, w, tbl, tnOpt, blockedTargets, passSkips)
+		pRes := r.runPartitionPass(ctx, cfg, w, tbl, tnOpt, passSkips)
 		passOldest = mergeMinTime(passOldest, pRes.oldestOverdue)
 		nextFuture = mergeMinTime(nextFuture, pRes.nextFuture)
 		switch pRes.status {
@@ -714,8 +703,7 @@ func (r *Runner) runTablePass(ctx context.Context, cfg *Config, w *shardWorker, 
 	if passConflict {
 		return background.After(conflictBackoffInterval), false, true, true, nextFuture
 	}
-	_, hasBufferFull := passSkips[metrics.TableTTLSkipBufferFull]
-	return background.Idle(), false, false, passIncomplete || hasBufferFull, nextFuture
+	return background.Idle(), false, false, passIncomplete, nextFuture
 }
 
 type partStatus uint8
@@ -756,7 +744,6 @@ func (r *Runner) runPartitionPass(
 	w *shardWorker,
 	tbl queryprocessor.TTLTableTarget,
 	tnOpt opt.Val[keyspace.Tenant],
-	blockedTargets map[queryprocessor.TTLBlockedTarget]struct{},
 	passSkips map[metrics.TableTTLSkipReason]struct{},
 ) partitionPassResult {
 	var (
@@ -800,20 +787,12 @@ func (r *Runner) runPartitionPass(
 			reqAfterPK = opt.None[[]byte]()
 			reqMaxScan = opt.None[int]()
 		}
-		var blockedSlice []queryprocessor.TTLBlockedTarget
-		if len(blockedTargets) > 0 {
-			blockedSlice = make([]queryprocessor.TTLBlockedTarget, 0, len(blockedTargets))
-			for b := range blockedTargets {
-				blockedSlice = append(blockedSlice, b)
-			}
-		}
 		req := queryprocessor.TTLChunkRequest{
-			TableID:        tbl.TableID,
-			Tenant:         tnOpt,
-			AfterPK:        reqAfterPK,
-			OnlyPKs:        onlyPKs,
-			MaxScanRows:    reqMaxScan,
-			BlockedTargets: blockedSlice,
+			TableID:     tbl.TableID,
+			Tenant:      tnOpt,
+			AfterPK:     reqAfterPK,
+			OnlyPKs:     onlyPKs,
+			MaxScanRows: reqMaxScan,
 		}
 		outcome, err := cfg.ExecuteTTLChunk(ctx, w.shardID, req)
 		if err != nil {
@@ -980,48 +959,6 @@ func (r *Runner) runPartitionPass(
 				scanRowCap = opt.None[int]()
 				continue
 			}
-			res.status = partError
-			return res
-
-		case queryprocessor.TTLChunkBufferFull:
-			conflicts = 0
-			if len(out.AppliedPKs) >= 2 {
-				for _, sk := range out.Skipped {
-					r.recordSkip(ctx, cfg, w, tbl, sk.Reason, passSkips)
-				}
-				res.oldestOverdue = mergeMinTime(res.oldestOverdue, out.OldestOverdue)
-				res.nextFuture = mergeMinTime(res.nextFuture, out.NextFutureDeadline)
-				r.recordOverdue(w, tbl.TableID, out.OldestOverdue)
-				r.recordNextFuture(w, tbl.TableID, out.NextFutureDeadline)
-				var tail [][]byte
-				if inRetry {
-					curOnly := retryQueue[0].pks
-					retryQueue = retryQueue[1:]
-					if !out.ReachedEnd {
-						if last, hasLast := out.LastPK.Get(); hasLast {
-							tail = remainingPKsAfter(curOnly, last)
-						}
-					}
-				} else if !out.ReachedEnd && out.LastPK.IsSome() {
-					resumeAfterPK = out.LastPK
-					scanRowCap = opt.None[int]()
-				}
-				mid := len(out.AppliedPKs) / 2
-				next := []retryGroup{
-					{pks: slices.Clone(out.AppliedPKs[:mid])},
-					{pks: slices.Clone(out.AppliedPKs[mid:])},
-				}
-				if len(tail) > 0 {
-					next = append(next, retryGroup{pks: tail})
-				}
-				retryQueue = append(next, retryQueue...)
-				continue
-			}
-			if _, seen := blockedTargets[out.Blocked]; !seen {
-				blockedTargets[out.Blocked] = struct{}{}
-				continue
-			}
-			r.recordSkip(ctx, cfg, w, tbl, metrics.TableTTLSkipBufferFull, passSkips)
 			res.status = partError
 			return res
 

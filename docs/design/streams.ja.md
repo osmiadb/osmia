@@ -150,7 +150,6 @@ EMIT [ASYNC] INTO <stream|queue> [ (<列>, ...) VALUES (<式>, ...), ... ]
 * 同期 `EMIT INTO` の `RETURNING` には、[Stream を読む](#stream-を読む)のシステム列 8 列、`_receipt`（`Nullable(STRING)`）、およびその対象の定義列を書ける（`RETURNING *` はこの順に並べる）。出したイベントごとに 1 行を返す。`ON CONFLICT IGNORE` または [`ON ROW ERROR SKIP`](sql.ja.md#行単位エラーの捕捉とスキップon-row-error-skip) で出さなかったイベントの行は返さない（返した各行と元の入力位置の対応は `StepResult.returned_row_indices` で返す。[文の結果](sql.ja.md#文の結果)）。`_receipt` は、`VISIBLE AT` または `VISIBLE AFTER` を指定したときに発行した文字列を返し、どちらも指定しないときは `NULL` を返す。`_caused_by` には同じトランザクションの中で決着（`ACK`・`NAK`・`DEFER`・`TERM`）した Consumer または Queue の配信の重複のない `_event_id` が決着順に自動で入る（[因果リンク](consumers.ja.md#因果リンク)）。
 * 同期 `EMIT INTO` の `_seq`、`_emitted_at`、`_visible_at`、および `_caused_by` は、コミットのときに決まる。一括トランザクション（`ExecuteTx`）では、`RETURNING` はコミットのときの確定値を返す。対話型トランザクション（`TransactionRequest.execute`）では、この 4 つの列（およびそれらを含む `RETURNING *`）を `RETURNING` に書けない（`INVALID_REQUEST`。[対話型トランザクションの結果](transactions.ja.md#対話型トランザクションの結果)）。`_event_id`、`_ordering_key`、`_name`、`_headers`、`_receipt`、および定義列は、対話型トランザクションでも `RETURNING` に書ける。
 * `FROM` で複数のイベントを出す場合の順序は `ORDER BY` で決める。`ORDER BY` がなければ順序は不定とする。
-* テーブルの[削除フック](tables.ja.md#行の削除で発行するイベントon-delete-emit-into)が発行するイベントは、行を削除したトランザクションの同期 `EMIT INTO` と同じ規則で格納する。`_caused_by` も同じ規則で決まり、行の TTL による削除で発行したイベントでは空配列 `[]` とする。
 
 ```sql
 -- 同一テナント内のテーブルの読み取りからの一括発行（workspace_id は自動で補われる）
@@ -305,7 +304,7 @@ Schedule のティックも、`unsettled_events(<schedule>)` と `dead_letters(<
 | --- | --- | --- |
 | `_event_id` | `UUID` | イベントの ID（[識別子](#識別子)） |
 | `_seq` | `UINT64` | Stream または Queue（およびテナント）の中の番号（[識別子](#識別子)） |
-| `_emitted_at` | `TIMESTAMP` | `EMIT`（`EMIT ASYNC INTO` と削除フックによる発行を含む）した送信元トランザクションのコミット時刻（[時刻](transactions.ja.md#時刻)） |
+| `_emitted_at` | `TIMESTAMP` | `EMIT`（`EMIT ASYNC INTO` を含む）した送信元トランザクションのコミット時刻（[時刻](transactions.ja.md#時刻)） |
 | `_visible_at` | `TIMESTAMP` | 見えるようになる時刻。同期 `EMIT INTO` では `VISIBLE AT` の時刻（`VISIBLE AFTER` ではコミット時刻にその期間を足した時刻）とコミット時刻の遅いほう（どちらもなければコミット時刻）。`EMIT ASYNC INTO` では宛先シャードで格納を確定したコミット時刻（OS の時計が後ろへ動いた場合と、ノードの時計が違う場合は、`_emitted_at` より前になることがある） |
 | `_ordering_key` | `Nullable(STRING)` | 順序キー。付けていなければ `NULL` |
 | `_name` | `Nullable(STRING)` | `NAMED` で付けた名前（`EMIT ASYNC INTO` では常に `NULL`） |

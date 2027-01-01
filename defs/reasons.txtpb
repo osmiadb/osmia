@@ -345,7 +345,6 @@ metadata_fields {
   values: "page_order_key"
   values: "unfinished_jobs"
   values: "job_params"
-  values: "row_delete_writes"
   values: "definition"
   values: "catalog"
   values: "shared_data_size"
@@ -437,26 +436,6 @@ metadata_fields {
   reasons: "ASSERTION_FAILED"
 }
 metadata_fields {
-  name: "onDelete"
-  description: "The name of the `ON DELETE EMIT INTO` hook that failed validation or emission"
-  reasons: "VALUE_OUT_OF_RANGE"
-  reasons: "DIVISION_BY_ZERO"
-  reasons: "NOT_NULL_VIOLATION"
-  reasons: "CHECK_VIOLATION"
-  reasons: "INVALID_VALUE"
-  reasons: "SIZE_LIMIT_EXCEEDED"
-}
-metadata_fields {
-  name: "target"
-  description: "The canonical name of the target Stream or Queue of an `ON DELETE EMIT INTO` hook, as `<namespace>.<name>`"
-  reasons: "VALUE_OUT_OF_RANGE"
-  reasons: "DIVISION_BY_ZERO"
-  reasons: "NOT_NULL_VIOLATION"
-  reasons: "CHECK_VIOLATION"
-  reasons: "INVALID_VALUE"
-  reasons: "SIZE_LIMIT_EXCEEDED"
-}
-metadata_fields {
   name: "watermarkCause"
   description: "Why the server does not accept the `watermark`. With `server_newer`, the history of the server has a higher number, and a new read without the `watermark` helps"
   reasons: "WATERMARK_INVALID"
@@ -486,3 +465,4 @@ retired: "appendIndex"
 retired: "emitIndex"
 retired: "settlementIndex"
 retired: "STREAM_FULL"
+retired: "onDelete"

@@ -15,26 +15,15 @@ const (
 	DMLJobSourceTable   = "dmlj_src"
 	DMLJobTargetTable   = "dmlj_dst"
 	DMLJobTenantTable   = "dmlj_tn"
-	DMLJobDeleteStream  = "ev_dmlj_del"
 	DMLJobLargeColBytes = 700
 )
-
-// DMLJobDeleteStreamSpec describes the stream receiving ON DELETE hook events
-// emitted by DMLJobGlobalTable.
-var DMLJobDeleteStreamSpec = StreamSpec{
-	Name: DMLJobDeleteStream,
-	Shape: EventShape{
-		Cols:  "(id INT64, note STRING)",
-		Names: []string{"id", "note"},
-	},
-}
 
 // DMLJobOpKind identifies one generated background DML job operation.
 type DMLJobOpKind uint8
 
 const (
 	DMLJobOpGlobalUpdate DMLJobOpKind = iota + 1
-	DMLJobOpGlobalDeleteWithHook
+	DMLJobOpGlobalDelete
 	DMLJobOpGlobalInsertSelect
 	DMLJobOpSingleTenantUpdate
 	DMLJobOpCrossTenantUpdate
@@ -58,13 +47,12 @@ type DMLJobStepSpec struct {
 
 // DMLJobConfig configures PlanDMLJobOp and DMLJobPlan.
 type DMLJobConfig struct {
-	GlobalTable  string
-	SourceTable  string
-	TargetTable  string
-	TenantTable  string
-	DeleteStream string
-	Tenant       string
-	TargetJobID  string
+	GlobalTable string
+	SourceTable string
+	TargetTable string
+	TenantTable string
+	Tenant      string
+	TargetJobID string
 }
 
 func resolveDMLJobConfig(cfg DMLJobConfig) DMLJobConfig {
@@ -80,9 +68,6 @@ func resolveDMLJobConfig(cfg DMLJobConfig) DMLJobConfig {
 	if cfg.TenantTable == "" {
 		cfg.TenantTable = DMLJobTenantTable
 	}
-	if cfg.DeleteStream == "" {
-		cfg.DeleteStream = DMLJobDeleteStream
-	}
 	if cfg.Tenant == "" {
 		cfg.Tenant = "tenant-0"
 	}
@@ -93,13 +78,12 @@ func resolveDMLJobConfig(cfg DMLJobConfig) DMLJobConfig {
 }
 
 // DMLJobCreateSteps returns the DDL steps creating global, source, target,
-// tenant, and delete-hook stream objects for DML job workloads, including a
-// BYTES column that exceeds the 512 B external row_cell threshold.
+// and tenant table objects for DML job workloads, including a BYTES column
+// that exceeds the 512 B external row_cell threshold.
 func DMLJobCreateSteps() []history.Step {
 	return []history.Step{
 		{SQL: CreateTenantType},
-		{SQL: "CREATE STREAM " + DMLJobDeleteStream + " (id INT64, note STRING)"},
-		{SQL: "CREATE TABLE " + DMLJobGlobalTable + " (id INT64, n INT64, big BYTES, note STRING, PRIMARY KEY (id), ON DELETE EMIT INTO " + DMLJobDeleteStream + " (id, note) VALUES (id, note))"},
+		{SQL: "CREATE TABLE " + DMLJobGlobalTable + " (id INT64, n INT64, big BYTES, note STRING, PRIMARY KEY (id))"},
 		{SQL: "CREATE TABLE " + DMLJobSourceTable + " (id INT64, n INT64, big BYTES, PRIMARY KEY (id))"},
 		{SQL: "CREATE TABLE " + DMLJobTargetTable + " (id INT64, n INT64, big BYTES, PRIMARY KEY (id))"},
 		{SQL: "CREATE TABLE " + DMLJobTenantTable + " (g h_tenant, id INT64, n INT64, big BYTES, PRIMARY KEY (id)) TENANT KEY (g)"},
@@ -140,7 +124,7 @@ func PlanDMLJobOp(kind DMLJobOpKind, cfg DMLJobConfig) DMLJobStepSpec {
 			SQL:      fmt.Sprintf("START JOB UPDATE %s SET n = n + 1, big = $p1 WHERE n > 0", c.GlobalTable),
 			Params:   []history.Value{history.BytesValue(bytes.Repeat([]byte("u"), DMLJobLargeColBytes))},
 		}
-	case DMLJobOpGlobalDeleteWithHook:
+	case DMLJobOpGlobalDelete:
 		return DMLJobStepSpec{
 			Kind:     kind,
 			Protocol: history.JobProtocolGRPC,
@@ -219,13 +203,13 @@ func DMLJobDropCascadeWitness(table, tenant string) (createSQL, seedSQL, startSQ
 }
 
 // DMLJobPlan returns a compact deterministic sequence exercising
-// single-tenant, global, and cross-tenant DML jobs, ON DELETE hooks,
-// INSERT ... SELECT, PAUSE/RESUME/KILL, and > 512 B columns.
+// single-tenant, global, and cross-tenant DML jobs, INSERT ... SELECT,
+// PAUSE/RESUME/KILL, and > 512 B columns.
 func DMLJobPlan(cfg DMLJobConfig) []DMLJobStepSpec {
 	return []DMLJobStepSpec{
 		PlanDMLJobOp(DMLJobOpGlobalUpdate, cfg),
 		PlanDMLJobOp(DMLJobOpGlobalInsertSelect, cfg),
-		PlanDMLJobOp(DMLJobOpGlobalDeleteWithHook, cfg),
+		PlanDMLJobOp(DMLJobOpGlobalDelete, cfg),
 		PlanDMLJobOp(DMLJobOpSingleTenantUpdate, cfg),
 		PlanDMLJobOp(DMLJobOpPause, cfg),
 		PlanDMLJobOp(DMLJobOpResume, cfg),

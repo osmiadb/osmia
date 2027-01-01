@@ -15,7 +15,7 @@ func TestTagCLIAndRPCValidationAndReplay(t *testing.T) {
 	parallel(t)
 	s := startServer(t)
 	cl := newClient(t, s, entryGRPC)
-	cl.execDDL(t, sqlStep("CREATE TABLE tag_t (id INT64, PRIMARY KEY (id))"), sqlStep("CREATE QUEUE tag_q (id INT64)"))
+	cl.execDDL(t, sqlStep("CREATE TABLE tag_t (id INT64, PRIMARY KEY (id))"))
 
 	const secret = "SECRET_RAW_TAG"
 	checkInvalid := func(what string, got outcome) {
@@ -60,7 +60,7 @@ func TestTagCLIAndRPCValidationAndReplay(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Query with valid tag receive failed: %v", err)
 	}
-	job, err = cl.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: "START JOB ALTER TABLE tag_t ADD ON DELETE EMIT INTO tag_q (id) VALUES (id)", Tag: "app.job"})
+	job, err = cl.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: "START JOB ALTER TABLE tag_t ADD CONSTRAINT tag_chk CHECK (id >= 0)", Tag: "app.job"})
 	if got := record(t, "StartJob", job, err); got.code != 0 || got.reason != "" {
 		t.Fatalf("StartJob with valid tag = %+v, want OK", got)
 	}

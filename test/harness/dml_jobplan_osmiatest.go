@@ -305,7 +305,7 @@ func (e *jobEnv) execDMLJobPlan(ctx context.Context, tn0, tn1 string) error {
 	return resumeBG()
 }
 
-// execTTLPlan creates the table TTL workload stream and tables, inserts
+// execTTLPlan creates the table TTL workload tables, inserts
 // expired and future rows anchored to now (so callers with distinct clocks
 // such as 2026-06-01 or 2100-02-01 keep future rows alive), and waits for the
 // background TTL worker to expire the past rows so all table TTL oracle scenes

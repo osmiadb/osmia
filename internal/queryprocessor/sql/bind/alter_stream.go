@@ -88,8 +88,7 @@ func (b ddlBinder) eventSchema(d *syntax.EventDef, full string, kind catalog.Obj
 // refuseEventElements fails with INVALID_REQUEST when d, the definition of
 // the events of the object full of the kind kind, has an element that
 // events do not have: a primary key, a unique constraint, an index, an
-// AUTO_INCREMENT column, an ENFORCED link, a TTL, or an ON DELETE EMIT INTO
-// delete hook.
+// AUTO_INCREMENT column, an ENFORCED link, or a TTL.
 func refuseEventElements(d *syntax.EventDef, full string, kind catalog.ObjectKind) error {
 	var what dberr.Msg
 	switch {
@@ -105,8 +104,6 @@ func refuseEventElements(d *syntax.EventDef, full string, kind catalog.ObjectKin
 		what = dberr.Sprintf("an ENFORCED link")
 	case slices.ContainsFunc(d.Columns, func(c *syntax.ColumnDef) bool { return c.TTL != nil }):
 		what = dberr.Sprintf("a TTL")
-	case len(d.OnDeleteEmits) > 0:
-		what = dberr.Sprintf("an ON DELETE EMIT INTO delete hook")
 	default:
 		return nil
 	}
@@ -279,8 +276,6 @@ func (b ddlBinder) bindAlterEvents(kind catalog.ObjectKind, s *syntax.AlterEvent
 		return nil, refuseEvent(s.Alter, full, kind, dberr.Sprintf("unique constraint"))
 	case syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterSetColumnTTL, syntax.AlterDropColumnTTL:
 		return nil, refuseEvent(s.Alter, full, kind, dberr.Sprintf("TTL"))
-	case syntax.AlterAddOnDelete, syntax.AlterDropOnDelete:
-		return nil, refuseEvent(s.Alter, full, kind, dberr.Sprintf("ON DELETE EMIT INTO delete hook"))
 	}
 	if err != nil {
 		return nil, err

@@ -50,13 +50,11 @@ func mustPut(t *testing.T, s *State, id catalog.ObjectID, row []Value) {
 	}
 }
 
-func TestTTLMultiHopLinksPrecedenceGeneratedDeltasAndHooks(t *testing.T) {
+func TestTTLMultiHopLinksPrecedenceGeneratedDeltas(t *testing.T) {
 	const (
 		idPlans      ids.ObjectID = 1
 		idWorkspaces ids.ObjectID = 2
 		idUsage      ids.ObjectID = 3
-		idAuditQ     ids.ObjectID = 4
-		idStagingQ   ids.ObjectID = 5
 	)
 	wsTenantType := ids.TenantTypeID(TenantType)
 	wsType := types.NominalOf(
@@ -89,25 +87,8 @@ func TestTTLMultiHopLinksPrecedenceGeneratedDeltasAndHooks(t *testing.T) {
 			{ID: 1, Name: "plan", Columns: []catalog.ColumnID{2}, TargetTable: idPlans, TargetSchema: "public", TargetName: "plans", Enforced: false},
 		},
 	}
-	// Queue for PUBLIC ON DELETE hook and another Queue for non-PUBLIC hook.
-	auditQ := EventTable(idAuditQ, catalog.EventSchema{
-		MaxColumnID: 3, TenantColumn: 1, TenantType: wsTenantType,
-		Columns: []catalog.Column{
-			{ID: 1, Name: "workspace_id", Type: wsType},
-			{ID: 2, Name: "charge_id", Type: types.Of(types.Int64)},
-			{ID: 3, Name: "note", Type: types.Of(types.String), Default: &catalog.Expression{SQL: "'expired'"}},
-		},
-	})
-	stagingQ := EventTable(idStagingQ, catalog.EventSchema{
-		MaxColumnID: 2, TenantColumn: 1, TenantType: wsTenantType,
-		Columns: []catalog.Column{
-			{ID: 1, Name: "workspace_id", Type: wsType},
-			{ID: 2, Name: "charge_id", Type: types.Of(types.Int64)},
-		},
-	})
 	// usage table with ENFORCED link to workspaces (2-hop to SHARED plans),
-	// row TTL, column TTL, GENERATED column, scalar index, array index, UNIQUE,
-	// and PUBLIC + non-PUBLIC ON DELETE hooks.
+	// row TTL, column TTL, GENERATED column, scalar index, array index, and UNIQUE.
 	usage := &catalog.Table{
 		ID: idUsage, KeyVersion: catalog.KeyVersion1, MaxColumnID: 7, MaxConstraintID: 2, MaxIndexID: 2, MaxLinkID: 1,
 		TenantColumn: 1, TenantType: wsTenantType,
@@ -143,21 +124,6 @@ func TestTTLMultiHopLinksPrecedenceGeneratedDeltasAndHooks(t *testing.T) {
 		RowTTL: opt.Some(catalog.TableTTLSpec{
 			Expr: catalog.Expression{SQL: "received_at + CASE WHEN ws.override_on THEN ws.custom_keep ELSE ws.plan.keep_for END"},
 		}),
-		OnDeleteEmits: []catalog.OnDeleteEmit{
-			{
-				ID: 1, Name: "pub_audit", Target: catalog.QueueTarget{ID: idAuditQ},
-				TargetColumnIDs: []catalog.ColumnID{2},
-				Values:          []catalog.Expression{{SQL: "charge_id"}},
-				Where:           opt.Some(catalog.Expression{SQL: "tag = 'emit'"}),
-				Stage:           catalog.StagePublic,
-			},
-			{
-				ID: 2, Name: "wo_staging", Target: catalog.QueueTarget{ID: idStagingQ},
-				TargetColumnIDs: []catalog.ColumnID{2},
-				Values:          []catalog.Expression{{SQL: "charge_id"}},
-				Stage:           catalog.StageWriteOnly,
-			},
-		},
 	}
 
 	cat := NewCatalog(DefaultTenantLayout())
@@ -165,12 +131,6 @@ func TestTTLMultiHopLinksPrecedenceGeneratedDeltasAndHooks(t *testing.T) {
 		if err := cat.PutTable(name, tbl); err != nil {
 			t.Fatal(err)
 		}
-	}
-	if err := cat.PutEvents("audit_q", auditQ); err != nil {
-		t.Fatal(err)
-	}
-	if err := cat.PutEvents("staging_q", stagingQ); err != nil {
-		t.Fatal(err)
 	}
 	st := NewState(cat)
 	mustPut(t, st, idPlans, []Value{history.StringValue("short"), mustInterval(t, "2h")})
@@ -185,8 +145,7 @@ func TestTTLMultiHopLinksPrecedenceGeneratedDeltasAndHooks(t *testing.T) {
 		t.Fatalf("BindTTL: %v", err)
 	}
 
-	// 1. Row expired (multi-hop ws -> SHARED plan = 2h) WINS over column TTL (1h);
-	// PUBLIC hook with WHERE true emits once (with target DEFAULT), non-PUBLIC hook does NOT emit.
+	// 1. Row expired (multi-hop ws -> SHARED plan = 2h) WINS over column TTL (1h).
 	rowExpire := []Value{
 		history.StringValue("ws1"), history.Int64Value(1), tsVal(base),
 		history.StringValue("abc"), history.Int64Value(3), history.StringValue("emit"),
@@ -200,9 +159,6 @@ func TestTTLMultiHopLinksPrecedenceGeneratedDeltasAndHooks(t *testing.T) {
 	if !ok {
 		t.Fatalf("row expire result = %T (%+v), want TTLDelete", res, res)
 	}
-	if len(del.Emits) != 1 || del.Emits[0].HookName != "pub_audit" || *del.Emits[0].Row[2].String != "expired" {
-		t.Fatalf("Emits = %+v, want 1 pub_audit emit with default 'expired'", del.Emits)
-	}
 	if len(del.IndexDeltas) != 2 || len(del.IndexDeltas[1].Removed) != 2 {
 		t.Fatalf("delete IndexDeltas = %+v, want scalar + distinct 2-elem array removal", del.IndexDeltas)
 	}
@@ -210,7 +166,7 @@ func TestTTLMultiHopLinksPrecedenceGeneratedDeltasAndHooks(t *testing.T) {
 		t.Fatalf("delete UniqueDeltas = %+v, want 1 unique removal", del.UniqueDeltas)
 	}
 
-	// 2. Row expired with WHERE false emits 0 events.
+	// 2. Row expired with empty array skips the array index delta.
 	rowNoEmit := []Value{
 		history.StringValue("ws1"), history.Int64Value(2), tsVal(base),
 		history.StringValue("xyz"), history.Int64Value(3), history.StringValue("skip"),
@@ -220,12 +176,12 @@ func TestTTLMultiHopLinksPrecedenceGeneratedDeltasAndHooks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d, ok := res.(TTLDelete); !ok || len(d.Emits) != 0 || len(d.IndexDeltas) != 1 {
-		t.Fatalf("row expire WHERE false = %T (%+v), want TTLDelete with 0 emits and 1 index delta (empty array skipped)", res, res)
+	if d, ok := res.(TTLDelete); !ok || len(d.IndexDeltas) != 1 {
+		t.Fatalf("row expire empty array = %T (%+v), want TTLDelete with 1 index delta (empty array skipped)", res, res)
 	}
 
 	// 3. Before deadline (2h - 1us): row NOT deleted, column TTL (1h) expires,
-	// GENERATED secret_len recomputed to NULL, index + unique updated, NO emits!
+	// GENERATED secret_len recomputed to NULL, index + unique updated.
 	rowColExpire := []Value{
 		history.StringValue("ws1"), history.Int64Value(3), tsVal(base),
 		history.StringValue("mask"), history.Int64Value(4), history.StringValue("emit"),
@@ -349,14 +305,13 @@ func TestTTLMultiHopLinksPrecedenceGeneratedDeltasAndHooks(t *testing.T) {
 	}
 }
 
-func TestTTLHooksDependentsEitherDeleteOnlyAndBranches(t *testing.T) {
+func TestTTLDependentsEitherDeleteOnlyAndBranches(t *testing.T) {
 	base := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
 	const (
-		tblID    ids.ObjectID = 40
-		targetID ids.ObjectID = 41
-		childID  ids.ObjectID = 42
+		tblID   ids.ObjectID = 40
+		childID ids.ObjectID = 42
 	)
-	newEnv := func(t *testing.T, editTbl func(*catalog.Table), editTarget func(*catalog.EventSchema)) (*Catalog, *State) {
+	newEnv := func(t *testing.T, editTbl func(*catalog.Table)) (*Catalog, *State) {
 		t.Helper()
 		tbl := &catalog.Table{
 			ID: tblID, Shared: true, KeyVersion: catalog.KeyVersion1, MaxColumnID: 3, MaxConstraintID: 3, MaxIndexID: 2, MaxLinkID: 2,
@@ -370,19 +325,7 @@ func TestTTLHooksDependentsEitherDeleteOnlyAndBranches(t *testing.T) {
 		if editTbl != nil {
 			editTbl(tbl)
 		}
-		es := catalog.EventSchema{
-			MaxColumnID: 2,
-			Columns: []catalog.Column{
-				{ID: 1, Name: "note", Type: types.Of(types.String)},
-			},
-		}
-		if editTarget != nil {
-			editTarget(&es)
-		}
 		cat := NewCatalog(DefaultTenantLayout())
-		if err := cat.PutEvents("ev", EventTable(targetID, es)); err != nil {
-			t.Fatal(err)
-		}
 		if err := cat.PutTable("t", tbl); err != nil {
 			t.Fatal(err)
 		}
@@ -417,7 +360,7 @@ func TestTTLHooksDependentsEitherDeleteOnlyAndBranches(t *testing.T) {
 		cat, st := newEnv(t, func(tbl *catalog.Table) {
 			colTTLNull(tbl)
 			tbl.Uniques = []catalog.Unique{{ID: 2, Name: "uq", Columns: []catalog.ColumnID{3}, KeyVersion: catalog.NewEntryKeyVersion, Stage: catalog.StagePublic}}
-		}, nil)
+		})
 		child := &catalog.Table{
 			ID: childID, Shared: true, KeyVersion: catalog.KeyVersion1, MaxColumnID: 2, MaxConstraintID: 1, MaxLinkID: 1,
 			Columns: []catalog.Column{
@@ -439,167 +382,12 @@ func TestTTLHooksDependentsEitherDeleteOnlyAndBranches(t *testing.T) {
 		requireSkip(t, res, TTLSkipDependentsExist)
 	})
 
-	t.Run("column_ttl_on_delete_hook_trial", func(t *testing.T) {
-		cat, st := newEnv(t, func(tbl *catalog.Table) {
-			colTTLNull(tbl)
-			tbl.OnDeleteEmits = []catalog.OnDeleteEmit{{
-				ID: 1, Name: "h", Target: catalog.StreamTarget{ID: targetID},
-				TargetColumnIDs: []catalog.ColumnID{1}, Values: []catalog.Expression{{SQL: "tok"}},
-				Stage: catalog.StagePublic,
-			}}
-		}, nil)
-		mustPut(t, st, tblID, stdRow())
-		res, err := EvalTTLRow(cat, st, tblID, stdRow(), base.Add(2*time.Hour), TTLOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		requireSkip(t, res, TTLSkipNotNullViolation)
-
-		// StageWriteOnly hook failing on write-time trial skips column TTL.
-		catWO, stWO := newEnv(t, func(tbl *catalog.Table) {
-			colTTLNull(tbl)
-			tbl.OnDeleteEmits = []catalog.OnDeleteEmit{{
-				ID: 1, Name: "h_wo", Target: catalog.StreamTarget{ID: targetID},
-				TargetColumnIDs: []catalog.ColumnID{1}, Values: []catalog.Expression{{SQL: "tok"}},
-				Stage: catalog.StageWriteOnly,
-			}}
-		}, nil)
-		mustPut(t, stWO, tblID, stdRow())
-		res, err = EvalTTLRow(catWO, stWO, tblID, stdRow(), base.Add(2*time.Hour), TTLOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		requireSkip(t, res, TTLSkipNotNullViolation)
-
-		// StageDeleteOnly hook is ignored by column TTL write-time trial.
-		catDO, stDO := newEnv(t, func(tbl *catalog.Table) {
-			colTTLNull(tbl)
-			tbl.OnDeleteEmits = []catalog.OnDeleteEmit{{
-				ID: 1, Name: "h_do", Target: catalog.StreamTarget{ID: targetID},
-				TargetColumnIDs: []catalog.ColumnID{1}, Values: []catalog.Expression{{SQL: "tok"}},
-				Stage: catalog.StageDeleteOnly,
-			}}
-		}, nil)
-		mustPut(t, stDO, tblID, stdRow())
-		res, err = EvalTTLRow(catDO, stDO, tblID, stdRow(), base.Add(2*time.Hour), TTLOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if u, ok := res.(TTLUpdate); !ok {
-			t.Fatalf("StageDeleteOnly hook trial = %T (%+v), want TTLUpdate", res, res)
-		} else if len(u.ExpiredColumns) != 1 || u.ExpiredColumns[0] != 3 {
-			t.Fatalf("StageDeleteOnly ExpiredColumns = %v, want [3]", u.ExpiredColumns)
-		}
-
-		// When the hook trial succeeds, column TTL updates and emits nothing.
-		catOK, stOK := newEnv(t, func(tbl *catalog.Table) {
-			colTTLNull(tbl)
-			tbl.OnDeleteEmits = []catalog.OnDeleteEmit{{
-				ID: 1, Name: "h", Target: catalog.StreamTarget{ID: targetID},
-				TargetColumnIDs: []catalog.ColumnID{1}, Values: []catalog.Expression{{SQL: "COALESCE(tok, 'cleared')"}},
-				Stage: catalog.StagePublic,
-			}}
-		}, nil)
-		mustPut(t, stOK, tblID, stdRow())
-		res, err = EvalTTLRow(catOK, stOK, tblID, stdRow(), base.Add(2*time.Hour), TTLOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, ok := res.(TTLUpdate); !ok {
-			t.Fatalf("passing hook trial = %T (%+v), want TTLUpdate", res, res)
-		}
-	})
-
-	t.Run("row_ttl_delete_hook_stages", func(t *testing.T) {
-		for _, tc := range []struct {
-			name      string
-			stage     catalog.SchemaStage
-			wantEmits int
-		}{
-			{"public_emits", catalog.StagePublic, 1},
-			{"write_only_no_emit", catalog.StageWriteOnly, 0},
-			{"delete_only_no_emit", catalog.StageDeleteOnly, 0},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				cat, st := newEnv(t, func(tbl *catalog.Table) {
-					rowTTLExpired(tbl)
-					tbl.OnDeleteEmits = []catalog.OnDeleteEmit{{
-						ID: 1, Name: "h", Target: catalog.StreamTarget{ID: targetID},
-						TargetColumnIDs: []catalog.ColumnID{1}, Values: []catalog.Expression{{SQL: "tok"}},
-						Stage: tc.stage,
-					}}
-				}, nil)
-				mustPut(t, st, tblID, stdRow())
-				res, err := EvalTTLRow(cat, st, tblID, stdRow(), base.Add(time.Hour), TTLOptions{})
-				if err != nil {
-					t.Fatal(err)
-				}
-				d, ok := res.(TTLDelete)
-				if !ok || len(d.Emits) != tc.wantEmits {
-					t.Fatalf("%s = %T (%+v), want TTLDelete with %d emits", tc.name, res, res, tc.wantEmits)
-				}
-			})
-		}
-	})
-
-	t.Run("stream_target_ordering_key_and_headers", func(t *testing.T) {
-		cat, st := newEnv(t, func(tbl *catalog.Table) {
-			rowTTLExpired(tbl)
-			tbl.OnDeleteEmits = []catalog.OnDeleteEmit{{
-				ID: 1, Name: "h", Target: catalog.StreamTarget{ID: targetID},
-				TargetColumnIDs: []catalog.ColumnID{1}, Values: []catalog.Expression{{SQL: "tok"}},
-				OrderingKey: opt.Some(catalog.Expression{SQL: "CASE WHEN id = 1 THEN tok ELSE NULL END"}),
-				Headers:     opt.Some(catalog.Expression{SQL: "MAP['src' => 'svc']"}),
-				Stage:       catalog.StagePublic,
-			}}
-		}, nil)
-		mustPut(t, st, tblID, stdRow())
-		res, err := EvalTTLRow(cat, st, tblID, stdRow(), base.Add(time.Hour), TTLOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		d, ok := res.(TTLDelete)
-		if !ok || len(d.Emits) != 1 || !d.Emits[0].OrderingKey.IsSome() || !d.Emits[0].Headers.IsSome() {
-			t.Fatalf("stream hook emit = %T (%+v), want TTLDelete with ordering key and headers", res, res)
-		}
-		if _, ok := d.Emits[0].Target.(catalog.StreamTarget); !ok {
-			t.Fatalf("target = %T, want StreamTarget", d.Emits[0].Target)
-		}
-		// NULL ORDERING KEY stays absent.
-		rowNullOrd := []Value{history.Int64Value(2), tsVal(base), history.StringValue("y")}
-		mustPut(t, st, tblID, rowNullOrd)
-		res, err = EvalTTLRow(cat, st, tblID, rowNullOrd, base.Add(time.Hour), TTLOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if d, ok := res.(TTLDelete); !ok || len(d.Emits) != 1 || d.Emits[0].OrderingKey.IsSome() || !d.Emits[0].Headers.IsSome() {
-			t.Fatalf("null ordering key = %T (%+v), want absent OrderingKey and present Headers", res, res)
-		}
-
-		// NULL HEADERS -> INVALID_VALUE skip.
-		catNullHdr, stNullHdr := newEnv(t, func(tbl *catalog.Table) {
-			rowTTLExpired(tbl)
-			tbl.OnDeleteEmits = []catalog.OnDeleteEmit{{
-				ID: 1, Name: "h", Target: catalog.QueueTarget{ID: targetID},
-				TargetColumnIDs: []catalog.ColumnID{1}, Values: []catalog.Expression{{SQL: "tok"}},
-				Headers: opt.Some(catalog.Expression{SQL: "CASE WHEN id = 1 THEN NULL ELSE MAP['a' => 'b'] END"}),
-				Stage:   catalog.StagePublic,
-			}}
-		}, nil)
-		mustPut(t, stNullHdr, tblID, stdRow())
-		res, err = EvalTTLRow(catNullHdr, stNullHdr, tblID, stdRow(), base.Add(time.Hour), TTLOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		requireSkip(t, res, TTLSkipInvalidValue)
-	})
-
 	t.Run("either_outcome_preserves_may_fail", func(t *testing.T) {
 		cat, st := newEnv(t, func(tbl *catalog.Table) {
 			tbl.RowTTL = opt.Some(catalog.TableTTLSpec{
 				Expr: catalog.Expression{SQL: "CASE WHEN id IN (1, 1 / (id - 1)) THEN at ELSE NULL END"},
 			})
-		}, nil)
+		})
 		mustPut(t, st, tblID, stdRow())
 		res, err := EvalTTLRow(cat, st, tblID, stdRow(), base.Add(time.Hour), TTLOptions{})
 		if err != nil {
@@ -619,7 +407,7 @@ func TestTTLHooksDependentsEitherDeleteOnlyAndBranches(t *testing.T) {
 			t.Fatalf("either no-change = %T (%+v), want TTLNoChange with MayFail FailZero", res, res)
 		}
 
-		// Column TTL deadline, column TTL SET, and column TTL hook trial preserve MayFail on TTLUpdate.
+		// Column TTL deadline and column TTL SET preserve MayFail on TTLUpdate.
 		updateCases := []struct {
 			name    string
 			editTbl func(*catalog.Table)
@@ -642,22 +430,10 @@ func TestTTLHooksDependentsEitherDeleteOnlyAndBranches(t *testing.T) {
 					})
 				},
 			},
-			{
-				name: "column_ttl_hook_trial",
-				editTbl: func(tbl *catalog.Table) {
-					colTTLNull(tbl)
-					tbl.OnDeleteEmits = []catalog.OnDeleteEmit{{
-						ID: 1, Name: "h_wo", Target: catalog.StreamTarget{ID: targetID},
-						TargetColumnIDs: []catalog.ColumnID{1},
-						Values:          []catalog.Expression{{SQL: "CASE WHEN 1 IN (1, 1 / (id - 1)) THEN COALESCE(tok, 'cleared') ELSE 'other' END"}},
-						Stage:           catalog.StageWriteOnly,
-					}}
-				},
-			},
 		}
 		for _, tc := range updateCases {
 			t.Run(tc.name, func(t *testing.T) {
-				uCat, uSt := newEnv(t, tc.editTbl, nil)
+				uCat, uSt := newEnv(t, tc.editTbl)
 				mustPut(t, uSt, tblID, stdRow())
 				got, uerr := EvalTTLRow(uCat, uSt, tblID, stdRow(), base.Add(2*time.Hour), TTLOptions{})
 				if uerr != nil {
@@ -669,89 +445,6 @@ func TestTTLHooksDependentsEitherDeleteOnlyAndBranches(t *testing.T) {
 				}
 			})
 		}
-
-		// Row TTL delete hook WHERE, VALUES, target DEFAULT, ORDERING KEY, and HEADERS preserve MayFail on TTLDelete.
-		deleteCases := []struct {
-			name       string
-			editTbl    func(*catalog.Table)
-			editTarget func(*catalog.EventSchema)
-		}{
-			{
-				name: "hook_where",
-				editTbl: func(tbl *catalog.Table) {
-					rowTTLExpired(tbl)
-					tbl.OnDeleteEmits = []catalog.OnDeleteEmit{{
-						ID: 1, Name: "h", Target: catalog.QueueTarget{ID: targetID},
-						TargetColumnIDs: []catalog.ColumnID{1}, Values: []catalog.Expression{{SQL: "tok"}},
-						Where: opt.Some(catalog.Expression{SQL: "1 IN (1, 1 / (id - 1))"}), Stage: catalog.StagePublic,
-					}}
-				},
-			},
-			{
-				name: "hook_values",
-				editTbl: func(tbl *catalog.Table) {
-					rowTTLExpired(tbl)
-					tbl.OnDeleteEmits = []catalog.OnDeleteEmit{{
-						ID: 1, Name: "h", Target: catalog.QueueTarget{ID: targetID},
-						TargetColumnIDs: []catalog.ColumnID{1},
-						Values:          []catalog.Expression{{SQL: "CASE WHEN 1 IN (1, 1 / (id - 1)) THEN tok ELSE tok END"}},
-						Stage:           catalog.StagePublic,
-					}}
-				},
-			},
-			{
-				name: "hook_target_default",
-				editTbl: func(tbl *catalog.Table) {
-					rowTTLExpired(tbl)
-					tbl.OnDeleteEmits = []catalog.OnDeleteEmit{{
-						ID: 1, Name: "h", Target: catalog.QueueTarget{ID: targetID},
-						TargetColumnIDs: []catalog.ColumnID{1}, Values: []catalog.Expression{{SQL: "tok"}},
-						Stage: catalog.StagePublic,
-					}}
-				},
-				editTarget: func(es *catalog.EventSchema) {
-					es.Columns = append(es.Columns, catalog.Column{ID: 2, Name: "d", Type: types.Of(types.Int64), Default: &catalog.Expression{SQL: "CASE WHEN 1 IN (1, 1 / 0) THEN 1 ELSE 0 END"}})
-				},
-			},
-			{
-				name: "hook_ordering_key",
-				editTbl: func(tbl *catalog.Table) {
-					rowTTLExpired(tbl)
-					tbl.OnDeleteEmits = []catalog.OnDeleteEmit{{
-						ID: 1, Name: "h", Target: catalog.StreamTarget{ID: targetID},
-						TargetColumnIDs: []catalog.ColumnID{1}, Values: []catalog.Expression{{SQL: "tok"}},
-						OrderingKey: opt.Some(catalog.Expression{SQL: "CASE WHEN 1 IN (1, 1 / (id - 1)) THEN tok ELSE NULL END"}),
-						Stage:       catalog.StagePublic,
-					}}
-				},
-			},
-			{
-				name: "hook_headers",
-				editTbl: func(tbl *catalog.Table) {
-					rowTTLExpired(tbl)
-					tbl.OnDeleteEmits = []catalog.OnDeleteEmit{{
-						ID: 1, Name: "h", Target: catalog.QueueTarget{ID: targetID},
-						TargetColumnIDs: []catalog.ColumnID{1}, Values: []catalog.Expression{{SQL: "tok"}},
-						Headers: opt.Some(catalog.Expression{SQL: "MAP['k' => CASE WHEN 1 IN (1, 1 / (id - 1)) THEN 'a' ELSE 'b' END]"}),
-						Stage:   catalog.StagePublic,
-					}}
-				},
-			},
-		}
-		for _, tc := range deleteCases {
-			t.Run(tc.name, func(t *testing.T) {
-				dCat, dSt := newEnv(t, tc.editTbl, tc.editTarget)
-				mustPut(t, dSt, tblID, stdRow())
-				got, derr := EvalTTLRow(dCat, dSt, tblID, stdRow(), base.Add(time.Hour), TTLOptions{})
-				if derr != nil {
-					t.Fatalf("EvalTTLRow: %v", derr)
-				}
-				del, ok := got.(TTLDelete)
-				if !ok || del.MayFail&FailZero == 0 || len(del.Emits) != 1 {
-					t.Fatalf("%s = %T (%+v), want TTLDelete with 1 emit and MayFail FailZero", tc.name, got, got)
-				}
-			})
-		}
 	})
 
 	t.Run("stage_delete_only_index_and_unique", func(t *testing.T) {
@@ -759,7 +452,7 @@ func TestTTLHooksDependentsEitherDeleteOnlyAndBranches(t *testing.T) {
 			rowTTLExpired(tbl)
 			tbl.Indexes = []catalog.Index{{ID: 1, Column: 3, KeyVersion: catalog.NewEntryKeyVersion, Stage: catalog.StageDeleteOnly}}
 			tbl.Uniques = []catalog.Unique{{ID: 2, Name: "uq", Columns: []catalog.ColumnID{3}, KeyVersion: catalog.NewEntryKeyVersion, Stage: catalog.StageDeleteOnly}}
-		}, nil)
+		})
 		mustPut(t, st, tblID, stdRow())
 		res, err := EvalTTLRow(cat, st, tblID, stdRow(), base.Add(time.Hour), TTLOptions{})
 		if err != nil {
@@ -780,7 +473,7 @@ func TestTTLHooksDependentsEitherDeleteOnlyAndBranches(t *testing.T) {
 			})
 			tbl.Indexes = []catalog.Index{{ID: 1, Column: 3, KeyVersion: catalog.NewEntryKeyVersion, Stage: catalog.StageDeleteOnly}}
 			tbl.Uniques = []catalog.Unique{{ID: 2, Name: "uq", Columns: []catalog.ColumnID{3}, KeyVersion: catalog.NewEntryKeyVersion, Stage: catalog.StageDeleteOnly}}
-		}, nil)
+		})
 		mustPut(t, stUpd, tblID, stdRow())
 		res, err = EvalTTLRow(catUpd, stUpd, tblID, stdRow(), base.Add(2*time.Hour), TTLOptions{})
 		if err != nil {
@@ -795,100 +488,13 @@ func TestTTLHooksDependentsEitherDeleteOnlyAndBranches(t *testing.T) {
 		}
 	})
 
-	t.Run("hook_failures_and_table_rule_skips", func(t *testing.T) {
+	t.Run("table_rule_skips", func(t *testing.T) {
 		cases := []struct {
-			name       string
-			editTbl    func(*catalog.Table)
-			editTarget func(*catalog.EventSchema)
-			evalAt     time.Time
-			want       TTLSkipReason
+			name    string
+			editTbl func(*catalog.Table)
+			evalAt  time.Time
+			want    TTLSkipReason
 		}{
-			{
-				name: "hook_where_div_zero", evalAt: base.Add(time.Hour), want: TTLSkipDivisionByZero,
-				editTbl: func(tbl *catalog.Table) {
-					rowTTLExpired(tbl)
-					tbl.OnDeleteEmits = []catalog.OnDeleteEmit{{
-						ID: 1, Name: "h", Target: catalog.QueueTarget{ID: targetID},
-						TargetColumnIDs: []catalog.ColumnID{1}, Values: []catalog.Expression{{SQL: "tok"}},
-						Where: opt.Some(catalog.Expression{SQL: "1 / (id - 1) = 0"}), Stage: catalog.StagePublic,
-					}}
-				},
-			},
-			{
-				name: "hook_value_div_zero", evalAt: base.Add(time.Hour), want: TTLSkipDivisionByZero,
-				editTbl: func(tbl *catalog.Table) {
-					rowTTLExpired(tbl)
-					tbl.OnDeleteEmits = []catalog.OnDeleteEmit{{
-						ID: 1, Name: "h", Target: catalog.QueueTarget{ID: targetID},
-						TargetColumnIDs: []catalog.ColumnID{1}, Values: []catalog.Expression{{SQL: "CASE WHEN 1 / (id - 1) = 0 THEN tok ELSE tok END"}},
-						Stage: catalog.StagePublic,
-					}}
-				},
-			},
-			{
-				name: "hook_target_default_div_zero", evalAt: base.Add(time.Hour), want: TTLSkipDivisionByZero,
-				editTbl: func(tbl *catalog.Table) {
-					rowTTLExpired(tbl)
-					tbl.OnDeleteEmits = []catalog.OnDeleteEmit{{
-						ID: 1, Name: "h", Target: catalog.QueueTarget{ID: targetID},
-						TargetColumnIDs: []catalog.ColumnID{1}, Values: []catalog.Expression{{SQL: "tok"}},
-						Stage: catalog.StagePublic,
-					}}
-				},
-				editTarget: func(es *catalog.EventSchema) {
-					es.Columns = append(es.Columns, catalog.Column{ID: 2, Name: "d", Type: types.Of(types.Int64), Default: &catalog.Expression{SQL: "1 / 0"}})
-				},
-			},
-			{
-				name: "hook_target_generated_div_zero", evalAt: base.Add(time.Hour), want: TTLSkipDivisionByZero,
-				editTbl: func(tbl *catalog.Table) {
-					rowTTLExpired(tbl)
-					tbl.OnDeleteEmits = []catalog.OnDeleteEmit{{
-						ID: 1, Name: "h", Target: catalog.QueueTarget{ID: targetID},
-						TargetColumnIDs: []catalog.ColumnID{1}, Values: []catalog.Expression{{SQL: "tok"}},
-						Stage: catalog.StagePublic,
-					}}
-				},
-				editTarget: func(es *catalog.EventSchema) {
-					es.Columns = append(es.Columns, catalog.Column{ID: 2, Name: "g", Type: types.Of(types.Int64), Generated: &catalog.Expression{SQL: "1 / 0"}})
-				},
-			},
-			{
-				name: "hook_target_check_violation", evalAt: base.Add(time.Hour), want: TTLSkipCheckViolation,
-				editTbl: func(tbl *catalog.Table) {
-					rowTTLExpired(tbl)
-					tbl.OnDeleteEmits = []catalog.OnDeleteEmit{{
-						ID: 1, Name: "h", Target: catalog.QueueTarget{ID: targetID},
-						TargetColumnIDs: []catalog.ColumnID{1}, Values: []catalog.Expression{{SQL: "tok"}},
-						Stage: catalog.StagePublic,
-					}}
-				},
-				editTarget: func(es *catalog.EventSchema) {
-					es.Checks = []catalog.Check{{ID: 1, Name: "ck", Condition: catalog.Expression{SQL: "note <> 'x'"}}}
-				},
-			},
-			{
-				name: "hook_ordering_key_div_zero", evalAt: base.Add(time.Hour), want: TTLSkipDivisionByZero,
-				editTbl: func(tbl *catalog.Table) {
-					rowTTLExpired(tbl)
-					tbl.OnDeleteEmits = []catalog.OnDeleteEmit{{
-						ID: 1, Name: "h", Target: catalog.QueueTarget{ID: targetID},
-						TargetColumnIDs: []catalog.ColumnID{1}, Values: []catalog.Expression{{SQL: "tok"}},
-						OrderingKey: opt.Some(catalog.Expression{SQL: "CASE WHEN 1 / (id - 1) = 0 THEN tok ELSE tok END"}), Stage: catalog.StagePublic,
-					}}
-				},
-			},
-			{
-				name: "hook_headers_div_zero", evalAt: base.Add(time.Hour), want: TTLSkipDivisionByZero,
-				editTbl: func(tbl *catalog.Table) {
-					rowTTLExpired(tbl)
-					tbl.OnDeleteEmits = []catalog.OnDeleteEmit{{
-						ID: 1, Name: "h", Target: catalog.QueueTarget{ID: targetID},
-						TargetColumnIDs: []catalog.ColumnID{1}, Values: []catalog.Expression{{SQL: "tok"}},
-						Headers: opt.Some(catalog.Expression{SQL: "MAP['k' => CASE WHEN 1 / (id - 1) = 0 THEN 'a' ELSE 'b' END]"}), Stage: catalog.StagePublic,
-					}}
-				},
-			},
 			{
 				name: "table_generated_div_zero", evalAt: base.Add(2 * time.Hour), want: TTLSkipDivisionByZero,
 				editTbl: func(tbl *catalog.Table) {
@@ -945,7 +551,7 @@ func TestTTLHooksDependentsEitherDeleteOnlyAndBranches(t *testing.T) {
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				cat, st := newEnv(t, tc.editTbl, tc.editTarget)
+				cat, st := newEnv(t, tc.editTbl)
 				tbl, _, _ := cat.TableByID(tblID)
 				row := stdRow()
 				if len(tbl.Columns) == 4 {

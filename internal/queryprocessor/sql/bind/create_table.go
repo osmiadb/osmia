@@ -40,9 +40,6 @@ func (b ddlBinder) bindCreateTable(s *syntax.CreateTable) (Statement, error) {
 	if err := recordCreateTableTTLSelects(b.s.out, b.s.cfg.catalog.Uses, s); err != nil {
 		return nil, err
 	}
-	if err := recordOnDeleteEmitPriv(b.s.out, b.s.cfg.catalog.Uses, s.OnDeleteEmits...); err != nil {
-		return nil, err
-	}
 	ns, nsName, err := namespace(s.Name.Schema, b.s.cfg.catalog.Reads)
 	if err != nil {
 		return nil, err
@@ -244,8 +241,6 @@ func (b ddlBinder) tableSteps() []tableStep {
 	}
 	steps := []tableStep{uniqueConstraints, b.links, expressions, autoIncrementColumns, indexes, linkIndexes, checks, func(t *catalog.Table, s *syntax.CreateTable, full string) error {
 		return bindCreateTableTTL(b, t, s, full)
-	}, func(t *catalog.Table, s *syntax.CreateTable, full string) error {
-		return bindCreateTableOnDeleteEmits(b, t, s, full)
 	}}
 	return steps
 }

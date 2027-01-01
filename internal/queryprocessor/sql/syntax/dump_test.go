@@ -367,9 +367,6 @@ func dumpTo(b *strings.Builder, n any) {
 		if ttl, ok := n.RowTTL.Get(); ok {
 			items = append(items, "(ttl "+dump(ttl.Expr)+")")
 		}
-		for _, h := range n.OnDeleteEmits {
-			items = append(items, dumpOnDeleteEmit(h))
-		}
 		for _, s := range n.Settings {
 			if !matchesSettingName(s.Name, "ttl") {
 				items = append(items, settings(n.Settings))
@@ -851,39 +848,10 @@ func dumpAlter(n *SchemaAlteration) string {
 		s = "(add " + dumpLink(n.Link) + ")"
 	case AlterDropLink:
 		s = "(drop-link " + dump(n.LinkName) + ")"
-	case AlterAddOnDelete:
-		s = "(add " + dumpOnDeleteEmit(n.OnDelete) + ")"
-	case AlterDropOnDelete:
-		s = "(drop-on-delete " + dump(n.OnDeleteName) + ")"
 	default:
 		panic(fmt.Sprintf("dump: unknown action %d of ALTER TABLE", n.Action))
 	}
 	return s
-}
-
-func dumpOnDeleteEmit(h *OnDeleteEmitDef) string {
-	s := "(on-delete"
-	if h.Name != nil {
-		s += " " + dump(h.Name)
-	}
-	s += " (emit-into " + dump(h.Target) + ")"
-	if h.Columns != nil {
-		vals := make([]any, len(h.Values))
-		for i, v := range h.Values {
-			vals[i] = v.Expr
-		}
-		s += " (" + dumpList(idents(h.Columns)) + ") (values " + dumpList(vals) + ")"
-	}
-	if v, ok := h.OrderingKey.Get(); ok {
-		s += " (ordering-key " + dump(v.Expr) + ")"
-	}
-	if v, ok := h.Headers.Get(); ok {
-		s += " (headers " + dump(v.Expr) + ")"
-	}
-	if v, ok := h.Where.Get(); ok {
-		s += " (where " + dump(v.Expr) + ")"
-	}
-	return s + ")"
 }
 
 var binaryNames = map[BinaryOp]string{
@@ -1047,9 +1015,6 @@ func eventItems(ifNotExists bool, name *ObjectName, n *EventDef) []any {
 	}
 	if n.TenantKey != nil {
 		items = append(items, "(tenant-key "+dump(n.TenantKey)+")")
-	}
-	for _, h := range n.OnDeleteEmits {
-		items = append(items, dumpOnDeleteEmit(h))
 	}
 	if n.Settings != nil {
 		items = append(items, "(with "+settings(n.Settings)+")")

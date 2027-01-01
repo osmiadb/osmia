@@ -34,11 +34,11 @@ const (
 	// 0x2b(0x02) PK cursor at row 1024.
 	purgeJobDDLRows     = 1030
 	purgeJobDDLPadBytes = 32
-	// 100 rows with 12 KiB emitted payloads (~1.17 MiB) into a 1 MiB REJECT
-	// stream let chunk 1 commit mid-tenant while subsequent rows retry
-	// BUFFER_FULL until PAUSE JOB runs, keeping all rows below 16 KiB so no
-	// 0x2c row_cell keys exist.
-	purgeJobCrossPauseRows = 100
+	// 360 rows of 12 KiB (~4.2 MiB) ensure chunk 1 stops on the 4 MiB read
+	// cutoff, committing a mid-table PK cursor in 0x2b(0x02) where
+	// dml_chunk_hold lets PAUSE JOB pause it deterministically. Keep all rows
+	// below 16 KiB so no 0x2c row_cell keys exist.
+	purgeJobCrossPauseRows = 360
 	purgeJobDoneRows       = 3
 	purgeJobSweptRows      = 3
 	purgeJobSmallPadBytes  = 256
@@ -273,10 +273,9 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 	s0 := startScaleServerAt(t, dir, false, scaleCapNone{}, base)
 	s0.cl.execDDL(t,
 		sqlStep(createTKString),
-		sqlStep("CREATE STREAM pj_tiny_s (tn tk_string, id STRING, body STRING) TENANT KEY (tn) SET max_bytes = 1MiB, on_full = 'REJECT'"),
 		sqlStep("CREATE TABLE pj_st (tn tk_string, id STRING, kind STRING, flag INT64, note STRING, pad STRING, PRIMARY KEY (id)) TENANT KEY (tn)"),
 		sqlStep("CREATE TABLE pj_ct (tn tk_string, id STRING, kind STRING, flag INT64, note STRING, pad STRING, PRIMARY KEY (id)) TENANT KEY (tn)"),
-		sqlStep("CREATE TABLE pj_ct_pause (tn tk_string, id STRING, kind STRING, flag INT64, note STRING, pad STRING, PRIMARY KEY (id), ON DELETE EMIT INTO pj_tiny_s (id, body) VALUES (id, pad)) TENANT KEY (tn)"),
+		sqlStep("CREATE TABLE pj_ct_pause (tn tk_string, id STRING, kind STRING, flag INT64, note STRING, pad STRING, PRIMARY KEY (id)) TENANT KEY (tn)"),
 		sqlStep("CREATE TABLE pj_ddl (tn tk_string, id STRING, kind STRING, flag INT64, note STRING, pad STRING, PRIMARY KEY (id)) TENANT KEY (tn)"),
 		sqlStep("CREATE TABLE pj_pad_nbr (tn tk_string, id STRING, note STRING, pad STRING, PRIMARY KEY (id)) TENANT KEY (tn)"),
 		sqlStep("CREATE STREAM pj_pad_out_s (body STRING)"),
@@ -340,8 +339,9 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 	seedPurgeRows(t, s1.cl, purgedTenant, "pj_ct", "swept", pkCtSwept, purgeJobSweptRows, 0, "w", purgeJobSmallPadBytes)
 	ddlPKs := seedPurgeRows(t, s1.cl, purgedTenant, "pj_ddl", "ddl", pkDDL, purgeJobDDLRows, 0, "l", purgeJobDDLPadBytes)
 
-	// Cross-tenant PAUSED mid-tenant table: 12 KiB inline emitted payload per
-	// row fills the 1 MiB REJECT stream mid-tenant without creating 0x2c cells.
+	// Cross-tenant PAUSED mid-tenant table: 360 rows of 12 KiB inline payload
+	// stop chunk 1 on the 4 MiB read cutoff without creating 0x2c cells, where
+	// dml_chunk_hold lets PAUSE JOB pause it mid-tenant deterministically.
 	evBody := strings.Repeat("e", purgeJobInlinePadBytes)
 	ctPausePKs := make([]string, 0, purgeJobCrossPauseRows)
 	for start := 1; start <= purgeJobCrossPauseRows; start += 32 {
@@ -429,8 +429,18 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 	}
 	seedKeep(purgeJobKeepBatchRows)
 
-	// 5. Cross-tenant DELETE that commits mid-tenant then stalls on
-	//    BUFFER_FULL on pj_tiny_s, where PAUSE JOB pauses it deterministically.
+	// 5. Cross-tenant DELETE held at dml_chunk_hold immediately after chunk 1
+	//    commits mid-tenant, where PAUSE JOB pauses it deterministically.
+	s1.clk.control(`{"op":"fault","kind":"disk","name":"dml_chunk_hold","on":true}`)
+	releasedDMLHold := false
+	releaseDMLHold := func() {
+		if !releasedDMLHold {
+			releasedDMLHold = true
+			s1.clk.control(`{"op":"fault","kind":"disk","name":"dml_chunk_hold","on":false}`)
+		}
+	}
+	t.Cleanup(releaseDMLHold)
+
 	out, sjCtPause, _ := startJobWithHeaders(t, s1.cl, &osmiav1.StartJobRequest{
 		Sql: "START JOB CROSS TENANT DELETE FROM pj_ct_pause",
 	})
@@ -438,25 +448,23 @@ func TestPurgeTenantJobPhysicalErasure24h(t *testing.T) {
 		t.Fatalf("start pj_ct_pause: %+v", out)
 	}
 	ctPauseID := sjCtPause.GetJobId()
-	if !procrunner.Until(consumePatience, func() bool {
-		return queryCountInt64(t, s1.cl, purgedTenant, "SELECT count(*) FROM pj_ct_pause") < purgeJobCrossPauseRows
-	}) {
-		t.Fatalf("pj_ct_pause did not commit mid-tenant before BUFFER_FULL")
-	}
-	// The coordinator folds processed_rows into a cross-tenant job after the
-	// chunks commit, and it does not update a PAUSED job. The job cannot finish
-	// while it stalls, so wait for the fold before PAUSE JOB.
+	s1.clk.ask(`{"op":"stalled","kind":"disk","name":"dml_chunk_hold","count":1}`)
+	// Wait for the coordinator to fold processed_rows into system.jobs before
+	// pausing background and releasing the hold.
 	if !procrunner.Until(consumePatience, func() bool {
 		row := queryJobIDs(t, s1.cl, "", "", "SELECT * FROM system.jobs WHERE id = '"+ctPauseID+"'")[ctPauseID]
 		return row["processed_rows"].GetUint64Value() > 0
 	}) {
 		t.Fatalf("pj_ct_pause processed_rows stayed 0 before PAUSE JOB")
 	}
+	controlled(t, s1.cl, "PAUSE BACKGROUND", true)
+	releaseDMLHold()
 	if pRes, pErr := s1.cl.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{
 		Sql: fmt.Sprintf("PAUSE JOB '%s'", ctPauseID),
 	}); outcomeOf(t, "PAUSE pj_ct_pause", pRes, pErr).code != 0 || pRes.GetState() != "PAUSED" {
 		t.Fatalf("PAUSE pj_ct_pause = (%+v, %v)", pRes, pErr)
 	}
+	controlled(t, s1.cl, "RESUME BACKGROUND", true)
 	pausedAfter := queryCountInt64(t, s1.cl, purgedTenant, "SELECT count(*) FROM pj_ct_pause")
 	if pausedAfter == 0 || pausedAfter >= purgeJobCrossPauseRows {
 		t.Fatalf("pj_ct_pause remaining purgedTenant rows = %d, want 1..%d", pausedAfter, purgeJobCrossPauseRows-1)

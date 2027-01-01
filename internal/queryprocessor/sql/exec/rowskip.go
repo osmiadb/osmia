@@ -24,7 +24,7 @@ var rowCatchableReasonChecks = reasons.NewTable(reasons.Cases[func(*dberr.Error)
 	DependentsExist:    func(*dberr.Error) bool { return true },
 	SizeLimitExceeded: func(e *dberr.Error) bool {
 		switch limit, _ := e.Value(reasons.MetadataLimit); limit {
-		case "computed_value", "row", "event", "row_delete_writes":
+		case "computed_value", "row", "event":
 			return true
 		}
 		return false

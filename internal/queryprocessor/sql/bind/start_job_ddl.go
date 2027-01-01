@@ -93,12 +93,6 @@ type AddLinkJobOp struct {
 	Link catalog.Link
 }
 
-// AddOnDeleteJobOp binds START JOB ALTER TABLE <table> ADD ON DELETE ...
-// EMIT INTO <queue_or_stream> ...
-type AddOnDeleteJobOp struct {
-	Hook catalog.OnDeleteEmit
-}
-
 func (AddIndexJobOp) ddlJobOp()            {}
 func (AddUniqueJobOp) ddlJobOp()           {}
 func (AddCheckJobOp) ddlJobOp()            {}
@@ -106,15 +100,13 @@ func (SetNotNullJobOp) ddlJobOp()          {}
 func (SetColumnTenantTypeJobOp) ddlJobOp() {}
 func (BackfillColumnJobOp) ddlJobOp()      {}
 func (AddLinkJobOp) ddlJobOp()             {}
-func (AddOnDeleteJobOp) ddlJobOp()         {}
 func (RebuildIndexJobOp) ddlJobOp()        {}
 func (RebuildUniqueJobOp) ddlJobOp()       {}
 
 func isBuiltDDLJobAction(s *syntax.SchemaAlteration) bool {
 	switch s.Action {
 	case syntax.AlterAddColumn, syntax.AlterAddIndex, syntax.AlterRebuildIndex,
-		syntax.AlterRebuildConstraint, syntax.AlterSetDataType, syntax.AlterAddLink,
-		syntax.AlterAddOnDelete:
+		syntax.AlterRebuildConstraint, syntax.AlterSetDataType, syntax.AlterAddLink:
 		return true
 	case syntax.AlterAddConstraint:
 		return s.Constraint != nil && (s.Constraint.Kind == syntax.ConstraintUnique || s.Constraint.Kind == syntax.ConstraintCheck)
@@ -122,8 +114,7 @@ func isBuiltDDLJobAction(s *syntax.SchemaAlteration) bool {
 		syntax.AlterSetDefault, syntax.AlterDropDefault, syntax.AlterDropExpression,
 		syntax.AlterAddField, syntax.AlterRenameField, syntax.AlterDropField,
 		syntax.AlterSetColumnTTL, syntax.AlterDropColumnTTL, syntax.AlterDropIndex, syntax.AlterDropConstraint,
-		syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterDropLink,
-		syntax.AlterDropOnDelete:
+		syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterDropLink:
 		return false
 	}
 	return false
@@ -179,51 +170,6 @@ func bindStartJobAddLink(b ddlBinder, s *syntax.SchemaAlteration, a *alteration)
 		Old:         oldTbl,
 		Op:          AddLinkJobOp{Link: added},
 	}, nil
-}
-
-func bindStartJobAddOnDelete(b ddlBinder, s *syntax.SchemaAlteration, a *alteration) (*DDLJobPlan, error) {
-	oldTbl, err := oldTableOf(a)
-	if err != nil {
-		return nil, err
-	}
-	if len(oldTbl.PendingDDL) > 0 {
-		return nil, slotErr(jobInProgressErr(oldTbl.PendingDDL[0].DDLHeader().JobID, a.full, dberr.Sprintf("ADD ON DELETE")))
-	}
-	ns, _, err := namespace(a.name.Schema, b.s.cfg.catalog.Reads)
-	if err != nil {
-		return nil, err
-	}
-	def, err := alteredTable(a)
-	if err != nil {
-		return nil, err
-	}
-	if err := bindOneOnDeleteEmit(b, def, a.full, s.OnDelete); err != nil {
-		return nil, err
-	}
-	added := def.OnDeleteEmits[len(def.OnDeleteEmits)-1]
-	added.ID = 0
-	added.Stage = catalog.StageWriteOnly
-	return &DDLJobPlan{
-		NamespaceID: ns,
-		TableID:     oldTbl.ID,
-		Full:        a.full,
-		FullIdent:   qualifiedIdent(a.full),
-		Old:         oldTbl,
-		Op:          AddOnDeleteJobOp{Hook: added},
-	}, nil
-}
-
-func checkPendingOnDeleteDrop(t *catalog.Table, full, name string) error {
-	for _, p := range t.PendingDDL {
-		op, ok := p.(catalog.PendingAddOnDelete)
-		if !ok {
-			continue
-		}
-		if slices.ContainsFunc(t.OnDeleteEmits, func(h catalog.OnDeleteEmit) bool { return h.ID == op.HookID && h.Name == name }) {
-			return jobInProgressErr(op.Header.JobID, full, dberr.Sprintf("DROP ON DELETE"))
-		}
-	}
-	return nil
 }
 
 func checkPendingLinkDrop(t *catalog.Table, full, name string) error {
@@ -499,7 +445,6 @@ func pendingDDLJobForConstraint(t *catalog.Table, name string) (ids.JobID, bool)
 			AddUnique:           func(op catalog.PendingAddUnique) bool { return uniqueNamed(op.ConstraintID) },
 			AddCheck:            func(op catalog.PendingAddCheck) bool { return checkNamed(op.ConstraintID) },
 			AddLink:             func(catalog.PendingAddLink) bool { return false },
-			AddOnDelete:         func(catalog.PendingAddOnDelete) bool { return false },
 			SetNotNull:          func(catalog.PendingSetNotNull) bool { return false },
 			SetColumnTenantType: func(catalog.PendingSetColumnTenantType) bool { return false },
 			BackfillColumn:      func(catalog.PendingBackfillColumn) bool { return false },
@@ -613,9 +558,6 @@ func pendingDDLJobForColumn(t *catalog.Table, colID catalog.ColumnID, dropIndexO
 			AddLink: func(op catalog.PendingAddLink) bool {
 				return !dropIndexOnly && linkOnCol(op.LinkID)
 			},
-			AddOnDelete: func(catalog.PendingAddOnDelete) bool {
-				return false
-			},
 			SetNotNull: func(op catalog.PendingSetNotNull) bool {
 				return !dropIndexOnly && op.ColumnID == colID
 			},
@@ -666,11 +608,10 @@ func checkPendingDefaultChange(t *catalog.Table, full string, colID catalog.Colu
 			continue
 		}
 		hit := catalog.MatchPendingDDL(p, catalog.PendingDDLCases[bool]{
-			AddIndex:    func(catalog.PendingAddIndex) bool { return false },
-			AddUnique:   func(catalog.PendingAddUnique) bool { return false },
-			AddCheck:    func(catalog.PendingAddCheck) bool { return false },
-			AddLink:     func(catalog.PendingAddLink) bool { return false },
-			AddOnDelete: func(catalog.PendingAddOnDelete) bool { return false },
+			AddIndex:  func(catalog.PendingAddIndex) bool { return false },
+			AddUnique: func(catalog.PendingAddUnique) bool { return false },
+			AddCheck:  func(catalog.PendingAddCheck) bool { return false },
+			AddLink:   func(catalog.PendingAddLink) bool { return false },
 			SetNotNull: func(op catalog.PendingSetNotNull) bool {
 				return op.ColumnID == colID
 			},

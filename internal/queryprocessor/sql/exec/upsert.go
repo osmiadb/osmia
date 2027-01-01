@@ -224,9 +224,6 @@ func (d *tableDML) upsertRow(p *plan.Insert, t *codec.Table, u *upserted, row co
 	if err := checkRow(p.Table, next.Values, env); err != nil {
 		return err
 	}
-	if err := d.validateDeleteHooks(p.Table, *t, next, env); err != nil {
-		return err
-	}
 	same, err := samePublicStoredRow(old, next, t.Def.Columns, look)
 	if err != nil {
 		return err

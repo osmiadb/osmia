@@ -105,7 +105,7 @@ func TestGlobalSyncedBeforeMetaPublish(t *testing.T) {
 					t.Fatal(err)
 				}
 				op4Settle(t, n, clk)
-				deleted, _, _ := tableTTLCounts(n, "g")
+				deleted := tableTTLDeleted(n, "g")
 				if deleted != 1 {
 					t.Fatalf("24h later: meta paused=%v global paused=%v deleted=%d, want deleted=1",
 						op4ShardPaused(t, n.meta), op4ShardPaused(t, n.global), deleted)
@@ -156,7 +156,7 @@ func TestTenantAfterCancelledResume(t *testing.T) {
 					t.Fatalf("RESUME BACKGROUND: %v", resumeErr)
 				}
 				op4Settle(t, n, clk)
-				deleted, _, _ := tableTTLCounts(n, "tt")
+				deleted := tableTTLDeleted(n, "tt")
 				if op4ShardPaused(t, sh) {
 					t.Fatalf("24h later: shard=%s still paused (meta paused=%v global paused=%v deleted=%d)",
 						sh.id, op4ShardPaused(t, n.meta), op4ShardPaused(t, n.global), deleted)
@@ -168,4 +168,14 @@ func TestTenantAfterCancelledResume(t *testing.T) {
 			})
 		})
 	}
+}
+
+func tableTTLDeleted(n *Node, tbl string) uint64 {
+	var deleted uint64
+	for _, m := range n.tableTTL.Metrics() {
+		if m.TableName == tbl {
+			deleted += m.DeletedRows
+		}
+	}
+	return deleted
 }

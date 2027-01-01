@@ -118,11 +118,6 @@ func (b ddlBinder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 			return nil, err
 		}
 	}
-	if s.Action == syntax.AlterAddOnDelete {
-		if err := recordOnDeleteEmitPriv(b.s.out, b.s.cfg.catalog.Uses, act.OnDelete); err != nil {
-			return nil, err
-		}
-	}
 	if class, fixed := actionClass(act); fixed {
 		if err := b.checkAlterClass(act, a, class); err != nil {
 			return nil, err
@@ -195,13 +190,6 @@ func (b ddlBinder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 			return bindStartJobAddLink(b, act, a)
 		}
 		err = b.addTableLink(a.def, act.Link, nil, a.full, map[uint64]int{}, a)
-	case syntax.AlterAddOnDelete:
-		if b.s.job {
-			return bindStartJobAddOnDelete(b, act, a)
-		}
-		err = bindAlterAddOnDelete(b, act, a)
-	case syntax.AlterDropOnDelete:
-		err = bindAlterDropOnDelete(act, a)
 	}
 	if err != nil {
 		return nil, err

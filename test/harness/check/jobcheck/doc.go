@@ -41,8 +41,8 @@
 //     sqlmodel.TenantTypes gives the object ID that Input.Layout gives that
 //     type (the base of the layout plus the position of the type).
 //     PendingExceptionsOf and PendingExceptionsWithProgress require each
-//     non-public index, unique constraint, CHECK constraint, link, column, and
-//     delete hook of a table to have a PendingDDL. When they check job records,
+//     non-public index, unique constraint, CHECK constraint, link, and column
+//     of a table to have a PendingDDL. When they check job records,
 //     each PendingDDL also has a job record that is RUNNING or PAUSED and that
 //     agrees with its header on StopSeq and on whether it is paused.
 //   - This package imports only checkcore of test/harness/check.

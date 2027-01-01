@@ -45,17 +45,6 @@ type TTLUniqueDelta struct {
 	Added        [][]Value
 }
 
-// TTLEmittedEvent is one event emitted by a StagePublic ON DELETE EMIT INTO
-// hook when a row expires via row TTL.
-type TTLEmittedEvent struct {
-	HookID      ids.DeleteHookID
-	HookName    string
-	Target      catalog.EmitTarget
-	Row         []Value
-	OrderingKey opt.Val[Value]
-	Headers     opt.Val[Value]
-}
-
 // TTLRowResult is the sealed outcome of evaluating row and column TTL rules on
 // one pre-chunk row.
 type TTLRowResult interface {
@@ -155,14 +144,13 @@ type TTLNoChange struct {
 func (r TTLNoChange) acceptTTL(v ttlResultVisitor) { v.noChange(r) }
 
 // TTLDelete reports that the row TTL deadline expired (<= leaderTime) and the
-// row should be deleted along with its PUBLIC ON DELETE hook events and index
-// removals. Row expiry always supersedes column TTL expiry. MayFail holds
-// possible evaluation failures when an expression could either succeed or fail.
+// row should be deleted along with its index removals. Row expiry always
+// supersedes column TTL expiry. MayFail holds possible evaluation failures when
+// an expression could either succeed or fail.
 type TTLDelete struct {
 	RowKey       string
 	OldRow       []Value
 	Deadline     timeval.Timestamp
-	Emits        []TTLEmittedEvent
 	IndexDeltas  []TTLIndexDelta
 	UniqueDeltas []TTLUniqueDelta
 	MayFail      Failures
@@ -172,8 +160,8 @@ func (r TTLDelete) acceptTTL(v ttlResultVisitor) { v.del(r) }
 
 // TTLUpdate reports that the row did not expire while one or more column TTL
 // deadlines expired and produced a changed row after replacement and GENERATED
-// column recomputation. No ON DELETE hook events are emitted. MayFail holds
-// possible evaluation failures when an expression could either succeed or fail.
+// column recomputation. MayFail holds possible evaluation failures when an
+// expression could either succeed or fail.
 type TTLUpdate struct {
 	RowKey            string
 	OldRow            []Value
@@ -194,7 +182,6 @@ type TTLSkip struct {
 	RowKey string
 	Fails  Failures
 	Column opt.Val[catalog.ColumnID]
-	Hook   opt.Val[string]
 }
 
 func (r TTLSkip) acceptTTL(v ttlResultVisitor) { v.skip(r) }
@@ -237,20 +224,8 @@ type boundColTTL struct {
 	setExpr syntax.Expr
 }
 
-type boundDeleteHook struct {
-	hook         catalog.OnDeleteEmit
-	targetDef    *catalog.Table
-	targetRules  *tableRules
-	targetColPos []int
-	values       []syntax.Expr
-	where        syntax.Expr
-	orderingKey  syntax.Expr
-	headers      syntax.Expr
-}
-
-// BoundTTL holds pre-bound row TTL, column TTL, table rule, and StagePublic
-// and StageWriteOnly ON DELETE hook expressions for one table descriptor at one
-// catalog version.
+// BoundTTL holds pre-bound row TTL, column TTL, and table rule expressions for
+// one table descriptor at one catalog version.
 type BoundTTL struct {
 	b       *Bound
 	cat     *Catalog
@@ -258,12 +233,10 @@ type BoundTTL struct {
 	rules   *tableRules
 	rowTTL  syntax.Expr
 	colTTLs []boundColTTL
-	hooks   []boundDeleteHook
 }
 
-// BindTTL parses and binds tableID's row TTL, column TTLs, generated/CHECK/
-// UNIQUE rules, and StagePublic and StageWriteOnly ON DELETE EMIT INTO hooks
-// against cat. StageDeleteOnly hooks are ignored.
+// BindTTL parses and binds tableID's row TTL, column TTLs, and
+// generated/CHECK/UNIQUE rules against cat.
 //
 // Pure row-level evaluation models the row/expression skip reasons in
 // TTLSkipReason. Runtime limits outside row-level sqlmodel state
@@ -329,99 +302,7 @@ func BindTTL(cat *Catalog, tableID catalog.ObjectID) (*BoundTTL, error) {
 			setExpr: setExpr,
 		})
 	}
-	for _, h := range t.OnDeleteEmits {
-		switch h.Stage {
-		case catalog.StagePublic, catalog.StageWriteOnly:
-		case catalog.StageDeleteOnly:
-			continue
-		default:
-			return nil, fmt.Errorf("bind ON DELETE hook %q on table %d: unknown stage %s", h.Name, t.ID, h.Stage)
-		}
-		bh, herr := bindDeleteHook(bd, rowScope, h)
-		if herr != nil {
-			return nil, fmt.Errorf("bind ON DELETE hook %q on table %d: %w", h.Name, t.ID, herr)
-		}
-		out.hooks = append(out.hooks, bh)
-	}
 	return out, nil
-}
-
-func bindDeleteHook(bd *binder, rowScope *scope, h catalog.OnDeleteEmit) (boundDeleteHook, error) {
-	var targetID catalog.ObjectID
-	switch tg := h.Target.(type) {
-	case catalog.StreamTarget:
-		targetID = tg.ID
-	case catalog.QueueTarget:
-		targetID = tg.ID
-	case nil:
-		return boundDeleteHook{}, errors.New("delete hook has no target")
-	default:
-		return boundDeleteHook{}, fmt.Errorf("unsupported delete hook target %T", h.Target)
-	}
-	targetDef, _, ok := bd.cat.TableByID(targetID)
-	if !ok {
-		return boundDeleteHook{}, fmt.Errorf("%w: delete hook target %d", ErrNoTable, targetID)
-	}
-	targetRules, err := bd.rulesOf(targetDef)
-	if err != nil {
-		return boundDeleteHook{}, err
-	}
-	if len(h.TargetColumnIDs) != len(h.Values) {
-		return boundDeleteHook{}, fmt.Errorf("target columns (%d) and values (%d) differ", len(h.TargetColumnIDs), len(h.Values))
-	}
-	targetColPos := make([]int, len(h.TargetColumnIDs))
-	vals := make([]syntax.Expr, len(h.Values))
-	for i, colID := range h.TargetColumnIDs {
-		pos, found := targetDef.ColumnIndex(colID)
-		if !found {
-			return boundDeleteHook{}, fmt.Errorf("%w: target column ID %d on object %d", ErrNoColumn, colID, targetID)
-		}
-		targetColPos[i] = int(pos)
-		expr, perr := syntax.ParseExpression(h.Values[i].SQL)
-		if perr != nil {
-			return boundDeleteHook{}, fmt.Errorf("parse value %d: %w", i, perr)
-		}
-		if berr := bd.bindExpr(expr, rowScope); berr != nil {
-			return boundDeleteHook{}, fmt.Errorf("bind value %d: %w", i, berr)
-		}
-		vals[i] = expr
-	}
-	parseOpt := func(name string, src opt.Val[catalog.Expression]) (syntax.Expr, error) {
-		eSpec, has := src.Get()
-		if !has {
-			return nil, nil
-		}
-		expr, perr := syntax.ParseExpression(eSpec.SQL)
-		if perr != nil {
-			return nil, fmt.Errorf("parse %s: %w", name, perr)
-		}
-		if berr := bd.bindExpr(expr, rowScope); berr != nil {
-			return nil, fmt.Errorf("bind %s: %w", name, berr)
-		}
-		return expr, nil
-	}
-	whereExpr, err := parseOpt("WHERE", h.Where)
-	if err != nil {
-		return boundDeleteHook{}, err
-	}
-	ordExpr, err := parseOpt("ORDERING KEY", h.OrderingKey)
-	if err != nil {
-		return boundDeleteHook{}, err
-	}
-	hdrExpr, err := parseOpt("HEADERS", h.Headers)
-	if err != nil {
-		return boundDeleteHook{}, err
-	}
-	return boundDeleteHook{
-		hook:         h,
-		targetDef:    targetDef,
-		targetRules:  targetRules,
-		targetColPos: targetColPos,
-		values:       vals,
-		where:        whereExpr,
-		orderingKey:  ordExpr,
-		headers:      hdrExpr,
-	}, nil
 }
 
 // EvalTTLRow binds and evaluates tableID's row and column TTL rules for row
@@ -435,12 +316,9 @@ func EvalTTLRow(cat *Catalog, src Tables, tableID catalog.ObjectID, row []Value,
 }
 
 // EvalRow evaluates b's row TTL, column TTLs, replacement expressions,
-// generated columns, CHECK/UNIQUE/ENFORCED-dependent rules, logical
-// index/unique deltas, and ON DELETE hooks (emitting only StagePublic hooks on
-// row TTL delete, and running write-time trial evaluation over both StagePublic
-// and StageWriteOnly hooks on column TTL updates) against the pre-chunk
-// snapshot src at leaderTime. A missing ENFORCED link target returns an error
-// rather than TTLSkip.
+// generated columns, CHECK/UNIQUE/ENFORCED-dependent rules, and logical
+// index/unique deltas against the pre-chunk snapshot src at leaderTime. A
+// missing ENFORCED link target returns an error rather than TTLSkip.
 func (b *BoundTTL) EvalRow(src Tables, row []Value, leaderTime time.Time, opts TTLOptions) (TTLRowResult, error) {
 	if src == nil {
 		return nil, errors.New("BoundTTL.EvalRow: snapshot state is nil")
@@ -472,15 +350,6 @@ func (b *BoundTTL) EvalRow(src Tables, row []Value, leaderTime time.Time, opts T
 		mayFail |= mf
 		if expired {
 			dl, _ := dlOpt.Get()
-			emits, hookMayFail, skip, eerr := b.evalDeleteHooks(ev, row, rk, deleteHookEmitPublic)
-			if eerr != nil {
-				return nil, eerr
-			}
-			if skip != nil {
-				skip.Fails |= mayFail
-				return *skip, nil
-			}
-			mayFail |= hookMayFail
 			idxDeltas, uqDeltas, derr := computeTTLDeltas(b.table, row, nil)
 			if derr != nil {
 				return nil, derr
@@ -489,7 +358,6 @@ func (b *BoundTTL) EvalRow(src Tables, row []Value, leaderTime time.Time, opts T
 				RowKey:       rk,
 				OldRow:       slices.Clone(row),
 				Deadline:     dl,
-				Emits:        emits,
 				IndexDeltas:  idxDeltas,
 				UniqueDeltas: uqDeltas,
 				MayFail:      mayFail,
@@ -596,21 +464,6 @@ func (b *BoundTTL) EvalRow(src Tables, row []Value, leaderTime time.Time, opts T
 	}
 	if depFails != 0 {
 		return TTLSkip{RowKey: rk, Fails: mayFail | depFails}, nil
-	}
-
-	// Write-time trial evaluation of StagePublic and StageWriteOnly ON DELETE
-	// hooks against next; events are discarded.
-	if len(b.hooks) > 0 {
-		nextEV := qr.evaluator((*frame)(nil).one(b.table, next))
-		_, hookMayFail, skip, herr := b.evalDeleteHooks(nextEV, next, rk, deleteHookTrial)
-		if herr != nil {
-			return nil, herr
-		}
-		if skip != nil {
-			skip.Fails |= mayFail
-			return *skip, nil
-		}
-		mayFail |= hookMayFail
 	}
 
 	idxDeltas, uqDeltas, err := computeTTLDeltas(b.table, row, next)
@@ -728,17 +581,6 @@ func evalTTLDeadline(ev evaluator, expr syntax.Expr, leaderTime time.Time) (dl o
 	sec, nsec := ts.Unix()
 	tsTime := time.Unix(sec, int64(nsec)).UTC()
 	return opt.Some(ts), !tsTime.After(leaderTime), 0, o.fails, nil
-}
-
-type deleteHookMode uint8
-
-const (
-	deleteHookEmitPublic deleteHookMode = iota + 1
-	deleteHookTrial
-)
-
-func (b *BoundTTL) evalDeleteHooks(ev evaluator, row []Value, rk string, mode deleteHookMode) ([]TTLEmittedEvent, Failures, *TTLSkip, error) {
-	return evalDeleteHooksFor(b.b, b.table, b.hooks, ev, row, rk, mode)
 }
 
 func (b *BoundTTL) hasUniqueCollision(src Tables, tn, selfKey string, candidate []Value) (bool, error) {

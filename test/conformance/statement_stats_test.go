@@ -37,7 +37,6 @@ func TestStatementStatsAuthAndAll20Columns(t *testing.T) {
 		"CREATE SCHEMA ss",
 		"CREATE TABLE ss.items (id INT64, val INT64, note STRING, PRIMARY KEY (id))",
 		"CREATE STREAM ss.ev (kind STRING, val INT64)",
-		"CREATE QUEUE ss.q (id INT64)",
 	))
 
 	readAll := e.newRoleClient(t, "ss_ra", "GRANT read_all TO %s")
@@ -151,7 +150,7 @@ func TestStatementStatsAuthAndAll20Columns(t *testing.T) {
 	// StartJob is recorded on its executing shard with OK and reason = NULL.
 	_, jobErr := e.admin.db.StartJob(t.Context(), &osmiav1.StartJobRequest{
 		Tag: "ss.start_job",
-		Sql: "START JOB ALTER TABLE ss.items ADD ON DELETE EMIT INTO ss.q (id) VALUES (id)",
+		Sql: "START JOB ALTER TABLE ss.items ADD CONSTRAINT ss_chk CHECK (id >= 0)",
 	})
 	if jobErr != nil {
 		t.Fatalf("StartJob err = %v, want nil", jobErr)

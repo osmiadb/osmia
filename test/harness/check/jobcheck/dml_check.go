@@ -921,9 +921,7 @@ func (dt *dmlTracker) checkDMLChunkKeyAllowlist(
 			bytes.HasPrefix(k, keys.UniqueEntry.Tag()) ||
 			bytes.HasPrefix(k, keys.RowIdMap.Tag()) ||
 			bytes.HasPrefix(k, keys.RowCell.Tag()) ||
-			bytes.HasPrefix(k, keys.ColumnarMark.Tag()) ||
-			bytes.HasPrefix(k, keys.StreamEvent.Tag()) ||
-			bytes.HasPrefix(k, keys.StreamMeta.Tag())
+			bytes.HasPrefix(k, keys.ColumnarMark.Tag())
 	}
 	sawProgPut := false
 	for _, m := range fr.Entry.Mutations {
@@ -972,6 +970,7 @@ func (dt *dmlTracker) checkDMLChunkKeyAllowlist(
 		case logentry.TableDeleteRange:
 			dt.addViolation("JB-2", "shard %s LSN %d DML job %s unexpectedly executed DeleteRange [%x, %x)", st.shard, fr.LSN, jid, mm.Lower, mm.Upper)
 		case logentry.StreamAppend:
+			dt.addViolation("JB-2", "shard %s LSN %d DML job %s emitted unexpected StreamAppend on stream %d", st.shard, fr.LSN, jid, mm.Stream)
 		}
 	}
 }
@@ -1042,7 +1041,7 @@ func (dt *dmlTracker) checkSinglePartitionChunk(
 	// Check JB-3 stop barriers (single-partition RESUME keeps StopSeq unchanged).
 	dt.checkDMLChunkBarriers(st.shard, fr.LSN, jid, stopSeq, sj.barriers, sj.resumes, true)
 
-	// Check JB-4 / TN-1 tenant isolation on ALL mutated row/index/unique/row_id_map/stream keys.
+	// Check JB-4 / TN-1 tenant isolation on ALL mutated row/index/unique/row_id_map keys.
 	var wantTenant opt.Val[keyspace.Tenant]
 	if _, isSingle := spec.Scope.(jobfmt.DMLSingleTenant); isSingle {
 		wantTenant = opt.Some(kt)

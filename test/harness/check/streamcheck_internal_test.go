@@ -289,41 +289,29 @@ func (h *streamHistory) checker() *TxChecker {
 	return c
 }
 
-func TestStreamCheckAllowsTTLOriginAppendWithoutBatch(t *testing.T) {
+func TestStreamCheckRejectsAppendWithoutBatch(t *testing.T) {
 	ev := logentry.StreamEvent{EventID: [16]byte{9}, Seq: 1, EmittedAt: 10, VisibleAt: 10}
 	raw, err := logentry.EncodeStreamEvent(ev)
 	if err != nil {
 		t.Fatal(err)
 	}
 	app := []logentry.Mutation{logentry.StreamAppend{Stream: 1, Position: 1, Events: [][]byte{raw}}}
-	newChecker := func() *TxChecker {
-		return &TxChecker{
-			model:     txmodel.NewModel(sqlmodel.DefaultTenantLayout()),
-			ddl:       ddlcheck.NewChecker(),
-			probes:    probecheck.NewChecker(0),
-			idem:      idempotency.NewTracker(0),
-			shardOf:   map[logentry.LSN]ids.ShardID{},
-			streams:   streamcheck.NewChecker(),
-			consumers: consumercheck.NewChecker(),
-			fences:    fencecheck.NewChecker(sqlmodel.DefaultTenantLayout()),
-			schedules: schedulecheck.NewChecker(),
-		}
+	c := &TxChecker{
+		model:     txmodel.NewModel(sqlmodel.DefaultTenantLayout()),
+		ddl:       ddlcheck.NewChecker(),
+		probes:    probecheck.NewChecker(0),
+		idem:      idempotency.NewTracker(0),
+		shardOf:   map[logentry.LSN]ids.ShardID{},
+		streams:   streamcheck.NewChecker(),
+		consumers: consumercheck.NewChecker(),
+		fences:    fencecheck.NewChecker(sqlmodel.DefaultTenantLayout()),
+		schedules: schedulecheck.NewChecker(),
 	}
-
-	cOK := newChecker()
-	if err := cOK.streams.Apply(cOK.streamEnv(), 1, -1, streamcheck.ApplyChanges{Events: app, TTLOrigin: true}); err != nil {
+	if err := c.streams.Apply(c.streamEnv(), 1, -1, streamcheck.ApplyChanges{Events: app}); err != nil {
 		t.Fatal(err)
 	}
-	if vs := cOK.Violations(); len(vs) != 0 {
-		t.Fatalf("TTLOrigin=true violations = %+v, want none", vs)
-	}
-
-	cBad := newChecker()
-	if err := cBad.streams.Apply(cBad.streamEnv(), 1, -1, streamcheck.ApplyChanges{Events: app}); err != nil {
-		t.Fatal(err)
-	}
-	if vs := cBad.Violations(); len(vs) != 1 || vs[0].Invariant != "TX-2" {
-		t.Fatalf("TTLOrigin=false violations = %+v, want 1 TX-2", vs)
+	if vs := c.Violations(); len(vs) != 1 || vs[0].Invariant != "TX-2" {
+		t.Fatalf("batchless StreamAppend violations = %+v, want 1 TX-2", vs)
 	}
 }
 

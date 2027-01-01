@@ -838,6 +838,9 @@ func executeCrossTenantRowChunk(
 		if err := p.applied(ctx, ans.Ticket); err != nil {
 			return nil, err
 		}
+		if !chunkRes.ReachedEnd && testport.Enabled {
+			testport.Stall(testport.Disk, testport.DMLChunkHold)
+		}
 		return DMLChunkAdvanced{ProcessedRows: nextBucketProcessed, Done: false}, nil
 	default:
 		accum.finishOutcome(p.stats, tn, TenantTxRetry)

@@ -534,7 +534,6 @@ func (dt *dmlTracker) replayAndCompareChunk(
 	actualRowDels := map[string]bool{}
 	actualEntries := map[string]opt.Val[[]byte]{} // None = deleted, Some = put bytes
 	actualCounters := map[string]uint64{}
-	var actualStreams []logentry.StreamAppend
 
 	for _, m := range fr.Entry.Mutations {
 		switch mm := m.(type) {
@@ -569,7 +568,7 @@ func (dt *dmlTracker) replayAndCompareChunk(
 				actualEntries[string(mm.Key)] = opt.None[[]byte]()
 			}
 		case logentry.StreamAppend:
-			actualStreams = append(actualStreams, mm)
+			dt.addViolation("JB-2", "shard %s LSN %d DML job %s emitted unexpected StreamAppend on stream %d", st.shard, fr.LSN, jid, mm.Stream)
 		}
 	}
 
@@ -713,7 +712,7 @@ func (dt *dmlTracker) replayAndCompareChunk(
 		Unused:          unusedFn,
 		DefaultVolatile: defaultVolatileFn,
 	})
-	res, err := tx.Run(bound)
+	_, err = tx.Run(bound)
 	if err != nil {
 		return fmt.Errorf("jobcheck: shard %s LSN %d replay DML SQL for %s: %w", st.shard, fr.LSN, jid, err)
 	}
@@ -930,8 +929,5 @@ func (dt *dmlTracker) replayAndCompareChunk(
 			dt.addViolation("JB-2", "shard %s LSN %d DML job %s mutated unexpected auxiliary key %x", st.shard, fr.LSN, jid, []byte(ek))
 		}
 	}
-
-	// Compare StreamAppend payloads from StagePublic ON DELETE hooks.
-	dt.compareStreamEmits(st, fr.LSN, jid, kt, res.Emits, actualStreams)
 	return nil
 }

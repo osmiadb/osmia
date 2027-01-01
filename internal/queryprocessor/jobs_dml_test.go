@@ -148,46 +148,7 @@ func TestDMLJobRegistrationLimitsSlotsAndStatementLeakProtection(t *testing.T) {
 		step("CREATE TABLE gitems (id INT64, note STRING, PRIMARY KEY (id))"),
 		step("CREATE TABLE other (id INT64, note STRING, PRIMARY KEY (id))"),
 		step("CREATE TABLE shared_ref (id INT64, note STRING, PRIMARY KEY (id)) SHARED"),
-		step("CREATE TABLE src_hook (id INT64, note STRING, PRIMARY KEY (id))"),
-		step("CREATE QUEUE dst_hook (type STRING, payload BYTES)"),
 	)
-	hookTblID := tableIDOf(t, l, "src_hook")
-	hookQID := func() ids.ObjectID {
-		v, gerr := l.storage.View()
-		if gerr != nil {
-			t.Fatal(gerr)
-		}
-		defer func() { _ = v.Close() }()
-		tgt, ok, gerr := catalog.Get(v.Get).Name(catalog.PublicID, "dst_hook")
-		if gerr != nil || !ok {
-			t.Fatalf("lookup dst_hook: (%+v, %t, %v)", tgt, ok, gerr)
-		}
-		return tgt.ID
-	}()
-	func() {
-		v, gerr := l.storage.View()
-		if gerr != nil {
-			t.Fatal(gerr)
-		}
-		defer func() { _ = v.Close() }()
-		d, ok, gerr := catalog.Get(v.Get).Descriptor(hookTblID)
-		if gerr != nil || !ok {
-			t.Fatalf("load src_hook: (%v, %t, %v)", d, ok, gerr)
-		}
-		tbl := d.(*catalog.Table).Clone()
-		tbl.MaxDeleteHookID = 1
-		tbl.OnDeleteEmits = []catalog.OnDeleteEmit{{
-			ID:     1,
-			Name:   "h1",
-			Target: catalog.QueueTarget{ID: hookQID},
-			Stage:  catalog.StagePublic,
-		}}
-		raw, eerr := catalog.EncodeDescriptor(tbl)
-		if eerr != nil {
-			t.Fatal(eerr)
-		}
-		commitDirectKV(t, l, logentry.TablePut{Key: keyspace.DescriptorKey(hookTblID), Value: raw})
-	}()
 	tn, err := tkString(l, "a")
 	if err != nil {
 		t.Fatal(err)

@@ -75,12 +75,6 @@ type ValidateLinkTarget struct {
 	LinkID ids.LinkID
 }
 
-// ValidateOnDeleteTarget validates a StageWriteOnly ON DELETE EMIT INTO hook
-// across all live rows without rewriting row bytes.
-type ValidateOnDeleteTarget struct {
-	HookID ids.DeleteHookID
-}
-
 func (BackfillIndexTarget) pendingDDLTarget()            {}
 func (BackfillUniqueTarget) pendingDDLTarget()           {}
 func (ValidateCheckTarget) pendingDDLTarget()            {}
@@ -88,7 +82,6 @@ func (ValidateNotNullTarget) pendingDDLTarget()          {}
 func (ValidateColumnTenantTypeTarget) pendingDDLTarget() {}
 func (BackfillColumnTarget) pendingDDLTarget()           {}
 func (ValidateLinkTarget) pendingDDLTarget()             {}
-func (ValidateOnDeleteTarget) pendingDDLTarget()         {}
 
 // PendingDDLTask describes one runnable StageWriteOnly DDL backfill job owned
 // by a specific Data Shard.
@@ -342,9 +335,6 @@ func (c *JobCoordinator) ListShardPendingDDL(ctx context.Context, shardID ids.Sh
 				AddLink: func(op catalog.PendingAddLink) matchedTarget {
 					return matchedTarget{target: ValidateLinkTarget{LinkID: op.LinkID}, ok: true}
 				},
-				AddOnDelete: func(op catalog.PendingAddOnDelete) matchedTarget {
-					return matchedTarget{target: ValidateOnDeleteTarget{HookID: op.HookID}, ok: true}
-				},
 				SetNotNull: func(op catalog.PendingSetNotNull) matchedTarget {
 					return matchedTarget{target: ValidateNotNullTarget{ColumnID: op.ColumnID}, ok: true}
 				},
@@ -469,9 +459,9 @@ func (c *JobCoordinator) ReadShardProgress(_ context.Context, shardID ids.ShardI
 }
 
 // CheckDDLJobPrivilege verifies that owner still holds ALTER on spec's schema
-// (and, for PendingAddLink, ALTER on the target table's schema; for
-// PendingAddOnDelete, EMIT on the target Stream or Queue) against the live
-// Meta AuthSnapshot, checking RoleRecord.RoleID for every user-defined role.
+// (and, for PendingAddLink, ALTER on the target table's schema) against the
+// live Meta AuthSnapshot, checking RoleRecord.RoleID for every user-defined
+// role.
 func (c *JobCoordinator) CheckDDLJobPrivilege(ctx context.Context, jobID ids.JobID, spec jobfmt.DDLJobSpec, owner jobfmt.JobOwner) (allowed bool, retErr error) {
 	s, err := c.meta.sharedRefs.TenantSnapshot(ctx, tenant.Key{}, 0)
 	if err != nil {
@@ -531,32 +521,6 @@ func (c *JobCoordinator) CheckDDLJobPrivilege(ctx context.Context, jobID ids.Job
 							if !authSnap.HasRolesPrivilege(roles, tReq) {
 								return false, nil
 							}
-						}
-					case catalog.PendingAddOnDelete:
-						if op.Header.JobID != jobID {
-							continue
-						}
-						hi := slices.IndexFunc(tbl.OnDeleteEmits, func(h catalog.OnDeleteEmit) bool { return h.ID == op.HookID })
-						if hi < 0 {
-							return false, nil
-						}
-						kind, targetID, ok := catalog.OnDeleteEmitTargetID(tbl.OnDeleteEmits[hi].Target)
-						if !ok {
-							return false, nil
-						}
-						_, tSchema, tObj, foundLoc, lerr := catalog.Scan(s.Scan).ObjectLocationByID(kind, targetID)
-						if lerr != nil {
-							return false, lerr
-						}
-						if !foundLoc {
-							return false, nil
-						}
-						tTarget := authz.StreamTarget(tSchema, tObj)
-						if kind == catalog.KindQueue {
-							tTarget = authz.QueueTarget(tSchema, tObj)
-						}
-						if !authSnap.HasRolesPrivilege(roles, authz.RequiredPrivilege{Privilege: authz.PrivEmit, Target: tTarget}) {
-							return false, nil
 						}
 					}
 				}

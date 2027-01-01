@@ -88,6 +88,7 @@ var registry = []Entry{
 	{Name: JobChunkCommitHold, GoIdent: "JobChunkCommitHold", Kind: PortDiskFault, Description: "Holds ExecuteDDLChunk immediately before submitting a non-alone chunk commit to the Adjudicator"},
 	{Name: JobFinalizeHold, GoIdent: "JobFinalizeHold", Kind: PortDiskFault, Description: "Holds the Meta DDL stage driver immediately before calling FinalizeDDLJob so KILL JOB deterministically races finalization"},
 	{Name: DMLJobRegisterHold, GoIdent: "DMLJobRegisterHold", Kind: PortDiskFault, Description: "Holds single-partition DML job registration after acquiring table_job_lease and before committing active_dml_job so DROP TABLE deterministically races registration"},
+	{Name: DMLChunkHold, GoIdent: "DMLChunkHold", Kind: PortDiskFault, Description: "Holds a cross-tenant DML chunk worker immediately after committing and applying a non-final CursorAfterRow chunk"},
 	{Name: BackupDestinationUnreachable, GoIdent: "BackupDestinationUnreachable", Kind: PortNetworkFault, Description: "Makes backup object store operations fail as if the backup destination cannot be reached"},
 	{Name: BackupDestinationConflict409, GoIdent: "BackupDestinationConflict409", Kind: PortNetworkFault, Description: "Makes backup object store conditional creates fail with HTTP 409 conflict semantics"},
 	{Name: BackupBaseUploadHold, GoIdent: "BackupBaseUploadHold", Kind: PortNetworkFault, Description: "Pauses a backup base checkpoint upload before writing manifest.pb while the fault is on"},

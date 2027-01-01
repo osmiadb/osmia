@@ -6,8 +6,18 @@ import (
 	"testing"
 	"time"
 
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/testkit/procrunner"
 )
+
+func queryOK(t *testing.T, cl *client, sql string) *osmiav1.QueryResponse {
+	t.Helper()
+	got, res := cl.query(t, &osmiav1.QueryRequest{Sql: sql})
+	if got.code != 0 {
+		t.Fatalf("Query %q = %v, want OK", sql, got)
+	}
+	return res
+}
 
 func startTTLControlled(t *testing.T, base time.Time) (*osmiaServer, *process, func(string), *client) {
 	t.Helper()

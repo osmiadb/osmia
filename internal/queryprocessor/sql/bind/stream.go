@@ -714,15 +714,15 @@ func (b binder) asyncTarget(name *syntax.ObjectName, notFoundType string, kinds 
 	return Stream{StreamRef: ref, Schema: nsName, Object: name.Name.Name, SchemaIdent: schemaIdent(name.Schema), ObjectIdent: dberr.IdentOf(name.Name), As: name.Name.Name, AsIdent: dberr.IdentOf(name.Name), Reads: newColumnSet(len(events.Columns))}, nil
 }
 
-// canOmitColumn reports whether a column of s can be left out by an EMIT or
-// delete hook that does not name it: it is generated, has a DEFAULT, allows
-// NULL, or is the TENANT KEY column.
+// canOmitColumn reports whether a column of s can be left out by an EMIT that
+// does not name it: it is generated, has a DEFAULT, allows NULL, or is the
+// TENANT KEY column.
 func canOmitColumn(s *catalog.ColumnSchema, c catalog.Column) bool {
 	return c.Generated != nil || c.Default != nil || c.Type.Nullable() || (s.HasTenant() && c.ID == s.TenantColumn)
 }
 
 // firstRequiredColumn returns the first column of s that cannot be left out by
-// an EMIT or delete hook without a column list, if any.
+// an EMIT without a column list, if any.
 func firstRequiredColumn(s *catalog.ColumnSchema) (catalog.Column, bool) {
 	for _, c := range s.Columns {
 		if !canOmitColumn(s, c) {

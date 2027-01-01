@@ -39,7 +39,7 @@ OsmiaDB は、外部ミドルウェアの乱立と、単一プライマリのデ
 | ふだん保守している配管 | OsmiaDB に最初から入っているもの |
 | --- | --- |
 | Outbox テーブル、CDC / Debezium、別立てブローカー、DLQ 管理基盤 | 同一トランザクション内の `EMIT`・`ACK`、テナント横断の `EMIT ASYNC INTO`、リトライ、順序キー、SQL で扱える DLQ |
-| 別立ての cron、遅延ジョブキュー、期限切れ削除バッチ | `SCHEDULE`（手動 `TRIGGER` 付き）、`VISIBLE AFTER`、行・列の `TTL`、DB の外の後始末のための `ON DELETE EMIT INTO` |
+| 別立ての cron、遅延ジョブキュー、期限切れ削除バッチ | `SCHEDULE`（手動 `TRIGGER` 付き）、`VISIBLE AFTER`、行・列の `TTL` |
 | 全クエリへの `WHERE tenant_id = $tenant_id`、イベントの公平スケジューリング、手動シャーディング | `TENANT KEY` 隔離、テナント単位の公平配信と Stream・Queue の上限、自動シャーディング（未実装） |
 | アプリ内ダッシュボード・監査ログ用の別立て分析 DB | 範囲集計を速くする列指向の投影を DB が自動で保つ、ふつうのテーブル |
 | 遅い `OFFSET` クエリと自前のカーソルページネーション | すべてのクエリで使える前後ネイティブのカーソルページネーション |
@@ -52,7 +52,7 @@ OsmiaDB では、SQL の名前空間（`SCHEMA`）の中に 5 つの第一級オ
 
 | オブジェクト | 役割 | 使いどころ |
 | --- | --- | --- |
-| **Table**（`CREATE TABLE`） | 状態と記録 | 主キー、`LINK` リンク、制約、`SHARED` 共有テーブル、行・列の `TTL`、`ON DELETE EMIT INTO` フックを持つ、アプリデータ・活動履歴・監査ログ・利用明細。大きく育ったテーブルには、範囲集計を速くする列指向の投影が自動で付く |
+| **Table**（`CREATE TABLE`） | 状態と記録 | 主キー、`LINK` リンク、制約、`SHARED` 共有テーブル、行・列の `TTL` を持つ、アプリデータ・活動履歴・監査ログ・利用明細。大きく育ったテーブルには、範囲集計を速くする列指向の投影が自動で付く |
 | **Stream**（`CREATE STREAM`） | 出来事の配信ログ | ドメインイベントや複数購読・リプレイ向けの 1 対多の永続イベントログ（`EMIT`、`VISIBLE AFTER` / `AT`） |
 | **Queue**（`CREATE QUEUE`） | 仕事の競合キュー | 単一オブジェクトでリトライ、`ORDERING KEY`、テナント間公平配信、内蔵 DLQ、`ACK` 時の即時破棄を備える 1 対 1 ジョブキュー |
 | **Consumer**（`CREATE CONSUMER`） | Stream の購読窓口 | Stream を独立に購読（`START AT`）し、リトライ、公平配信、専用 DLQ を管理 |
@@ -188,7 +188,7 @@ OsmiaDB は時間駆動の処理を用途ごとに 3 つへ分けており、迷
 
 | やりたいこと | 使う仕組み | 向いている理由 |
 | --- | --- | --- |
-| 期限切れの行を消す、個人情報列だけ消去する、古い履歴を自動削除する | 行・列の `TTL`。DB の外の後始末には `ON DELETE EMIT INTO` | 期限切れの処理はワーカーなしで DB 側だけで完結する（セッション期限切れ削除、出荷 90 日後に注文行を残したまま `address` だけ消去、テナントのプランが許す期間だけの履歴保持など）。削除や期限切れで消えた行は、S3 の実体の遅延削除（`--backup-retention` 以上待ってから消す）を同じトランザクションで依頼できる |
+| 期限切れの行を消す、個人情報列だけ消去する、古い履歴を自動削除する | 行・列の `TTL` | 期限切れの処理はワーカーなしで DB 側だけで完結する（セッション期限切れ削除、出荷 90 日後に注文行を残したまま `address` だけ消去、テナントのプランが許す期間だけの履歴保持など）。外部ファイルを持つ行は、同じトランザクションで `DELETE` と `EMIT` を実行する |
 | ユーザーごと・レコードごとの期限やリマインダーを予約する | `EMIT ... VISIBLE AFTER` / `VISIBLE AT` | テナントのデータ更新と同じトランザクションで予約でき、不要なら `CANCEL` で取り消せる |
 | システム全体の定期バッチ（日次ダイジェスト・外部 API のポーリングなど）を動かす | `CREATE SCHEDULE` | 外部 cron や分散ロックなしで、ワーカーがティックを直接受け取る。前回の実行が続いている間は次の回を積み増さずに飛ばし、メンテナンス中は `PAUSE` / `RESUME` できる |
 
@@ -199,12 +199,12 @@ TRIGGER SCHEDULE daily_digest;
 TRIGGER SCHEDULE daily_digest AT TIMESTAMP '2026-03-31 09:00:00Z';
 ```
 
-保持期間はリンクをたどって決められるため、料金プランの 1 行を更新するだけで、そのプランの全テナントの行の保持期間が変わります。DB の外の後始末は、手動の `DELETE` でも期限切れでも同じように働きます。
+保持期間はリンクをたどって決められるため、料金プランの 1 行を更新するだけで、そのプランの全テナントの行の保持期間が変わります（行の `TTL` は外部ファイルを持たない行に使います）。
 
 ```sql
 CREATE TABLE plans (
-  id        STRING,
-  files_for INTERVAL,
+  id          STRING,
+  history_for INTERVAL,
   PRIMARY KEY (id)
 ) SHARED;
 
@@ -216,28 +216,18 @@ CREATE TABLE workspaces (
   LINK plan (plan_id) TO plans
 ) TENANT KEY (tenant_id);
 
-CREATE QUEUE delete_blob (
+CREATE TABLE usage_records (
   tenant_id  workspace_id,
-  object_key STRING
-) TENANT KEY (tenant_id);
-
-CREATE TABLE attachments (
-  tenant_id    workspace_id,
-  id           UUID DEFAULT uuidv7(),
-  object_key   STRING,
-  created_at   TIMESTAMP DEFAULT NOW(),
-  confirmed_at Nullable(TIMESTAMP),
+  id         UUID DEFAULT uuidv7(),
+  created_at TIMESTAMP DEFAULT NOW(),
+  endpoint   STRING,
   PRIMARY KEY (id),
-  LINK workspace (tenant_id) TO workspaces,
-  ON DELETE EMIT INTO delete_blob (object_key) VALUES (object_key)  -- テナント Queue。グローバル Queue へ転送し、--backup-retention 後に削除
+  LINK workspace (tenant_id) TO workspaces
 ) TENANT KEY (tenant_id)
-  SET ttl = CASE
-    WHEN confirmed_at IS NULL THEN created_at + 1h
-    ELSE confirmed_at + workspace.plan.files_for  -- 保持期間はテナントのプランに従う
-  END;
+  SET ttl = created_at + workspace.plan.history_for;  -- 保持期間はテナントのプランに従う
 ```
 
-アップロード前に行を予約しておけば、完了しなかったアップロードは期限切れで後始末に回ります。データベースのコピーを開発環境へ持ち込んでも本番バケットを指さないよう、バケット名は行に持ちません。復元時にファイルを失わないよう、S3 の実体はすぐには消しません。削除の仕事をグローバル Queue へ転送し、`VISIBLE AFTER` で `--backup-retention` 以上待ってから実体を消します（手順の全体は [`ON DELETE EMIT INTO`](docs/design/tables.ja.md#行の削除で発行するイベントon-delete-emit-into) を参照してください）。
+外部ファイル（S3 のオブジェクトなど）を持つ行では、行にバケット名を持たせず、プランに応じて寿命が変わる確定済みの行に行の `TTL` を付けません。未確定のアップロードでは、行の予約と同じトランザクションで遅延削除イベント（`VISIBLE AFTER 1h NAMED <オブジェクトキー>`）を発行し、確定のトランザクションで `UPDATE` と `CANCEL ON delete_blob NAMED <オブジェクトキー>` を実行します（両方とも 1 件変わった場合だけコミットし、そうでなければロールバックします）。テナントの Queue に未処理の予約が残っている間、`FORCE` なしの `PURGE TENANT` は拒否されます。外部ファイルを持つ確定済みの行は、アプリの定期ジョブから同じトランザクションで `DELETE` と `EMIT` を実行し、削除の仕事をグローバル Queue へ転送して `VISIBLE AFTER` で `--backup-retention` 以上待ってから実体を消します（手順の全体は[外部ストレージの実体を持つ行の扱い](docs/design/tables.ja.md#外部ストレージの実体を持つ行の扱い)を参照してください）。
 
 ## 日々の開発と運用を楽にする設計
 
@@ -327,7 +317,7 @@ kill "$OSMIA_PID"
 | `JOIN` と統計ベースの最適化 | データ量や値の偏りによって、本番の特定テナントや特定条件で実行計画が切り替わり急激に遅くなるのを防ぐため | 宣言済みの `LINK` リンク（`t.project.(id, name)`）とネストした `(SELECT ...)` / `ARRAY(SELECT ...)` |
 | `OFFSET` ページング | 深いオフセットは大量の行を読んで捨てるため | 前後ネイティブのカーソルページネーション（`page_size`、`page_token`） |
 | 弱い分離レベルと行ロック | 分離レベルが増えるほど並行実行のバグを見落とすため | すべて Serializable に統一し、ジョブの配分は Queue と Stream で行う |
-| トリガーとストアドプロシージャ | ロジックがアプリと DB に分散するとテストや調査が難しくなるため | Stream、Queue、Schedule で駆動するアプリ側のワーカー。テーブルの `ON DELETE EMIT INTO` はイベントを発行するだけで、仕事はワーカーが行う |
+| トリガーとストアドプロシージャ | ロジックがアプリと DB に分散するとテストや調査が難しくなるため | Stream、Queue、Schedule で駆動するアプリ側のワーカー |
 | ペタバイト級の全社 BI | 大規模 OLAP クエリが OLTP の予測可能性を損なうため | テナント向けダッシュボードは大きなテーブルの自動の列指向の投影、全社分析は Stream で外部へ投影 |
 
 設計の根拠は[設計原則](docs/principles.ja.md)と[目指さないもの](docs/non-goals.ja.md)にあります。

@@ -311,14 +311,13 @@ func TestShardJobListersUnreadableCatalogBoundaries(t *testing.T) {
 		t.Run("ListShardPendingDDL/close_err_clears_candidate_tasks", func(t *testing.T) {
 			l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
 			batch(t, l,
-				step("CREATE QUEUE close_q (id INT64, body STRING)"),
 				step("CREATE TABLE close_pd (id INT64, body STRING, PRIMARY KEY (id))"),
 			)
 			if _, _, err := l.StartJob(t.Context(), StartJobRequest{
-				SQL: "START JOB ALTER TABLE close_pd ADD ON DELETE h_close EMIT INTO close_q (id, body) VALUES (id, body)",
+				SQL: "START JOB ALTER TABLE close_pd ADD CONSTRAINT chk_close CHECK (id >= 0)",
 				Cap: internalcap.MintLoopbackJob(),
 			}, nil); err != nil {
-				t.Fatalf("StartJob ADD ON DELETE: %v", err)
+				t.Fatalf("StartJob ADD CHECK: %v", err)
 			}
 			c := NewJobCoordinator(l)
 			warmTasks, err := c.ListShardPendingDDL(t.Context(), shardmap.GlobalID)

@@ -526,8 +526,7 @@ func TestAuthJWTScopeMatrixStreamsConsumeExtendAndJobs(t *testing.T) {
 	parallel(t)
 	e := newJWTMatrixEnv(t)
 	if err := execCatalogErr(t, e.admin,
-		"CREATE QUEUE job_q (tn tk_string, id INT64) TENANT KEY (tn)",
-		"CREATE TABLE job_tbl (tn tk_string, id INT64, PRIMARY KEY (tn, id), ON DELETE EMIT INTO job_q (id) VALUES (id)) TENANT KEY (tn)",
+		"CREATE TABLE job_tbl (tn tk_string, id INT64, PRIMARY KEY (tn, id)) TENANT KEY (tn)",
 		"CREATE TABLE job_src (tn tk_string, id INT64, PRIMARY KEY (tn, id)) TENANT KEY (tn)",
 		"CREATE STREAM s_ten (tn tk_string, kind STRING) TENANT KEY (tn)",
 		"CREATE CONSUMER c_ten ON s_ten",

@@ -17,34 +17,17 @@ func NewTxLoadWithTTL(seed uint64, layout sqlmodel.TenantLayout) (TxLoad, *Plann
 	return l, p
 }
 
-// Fixed table, stream, and tenant names used by the table TTL workload.
+// Fixed table and tenant names used by the table TTL workload.
 const (
 	TTLRowTable     = "ttl_row"
 	TTLColTable     = "ttl_col"
 	TTLTenantTable  = "ttl_tn"
-	TTLHookStream   = "ev_ttl_del"
 	TTLFencedTenant = "ttl-fenced-0"
 
 	ttlLargeBytes = 700
 	ttlPastTS     = "2020-01-01T00:00:00Z"
 	ttlFutureTS   = "2099-01-01T00:00:00Z"
 )
-
-// TTLHookStreamShape defines the event schema emitted by TTLRowTable's
-// ON DELETE EMIT INTO hook.
-var TTLHookStreamShape = EventShape{
-	Cols:  "(type STRING, payload BYTES)",
-	Names: []string{"type", "payload"},
-}
-
-// TTLStreams registers TTLHookStream so StreamSpecOf resolves it during
-// CREATE STREAM validation without exposing it to random streamload mutations.
-var TTLStreams = []StreamSpec{{
-	Name:     TTLHookStream,
-	Shape:    TTLHookStreamShape,
-	Settings: "max_bytes = 16MiB",
-	MaxSize:  16 << 20,
-}}
 
 // TTLOpKind identifies a table TTL workload operation specification built by
 // free functions (keeping *workload.Planner's method count unchanged).
@@ -81,14 +64,13 @@ func TTLBigString(ch string) history.Value {
 	return history.StringValue(strings.Repeat(ch, ttlLargeBytes))
 }
 
-// TTLCreateSteps returns the DDL statements creating the TTL workload stream
-// and tables (Row TTL with ON DELETE hook, Column TTL with replacement,
-// GENERATED column, index, unique constraint, and external >512 B columns, and
-// a tenanted mixed Row/Column TTL table).
+// TTLCreateSteps returns the DDL statements creating the TTL workload tables
+// (Row TTL, Column TTL with replacement, GENERATED column, index, unique
+// constraint, and external >512 B columns, and a tenanted mixed Row/Column
+// TTL table).
 func TTLCreateSteps() []history.Step {
 	return []history.Step{
-		{SQL: "CREATE STREAM " + TTLHookStream + " " + TTLHookStreamShape.Cols + " SET " + TTLStreams[0].Settings},
-		{SQL: "CREATE TABLE " + TTLRowTable + " (id INT64, exp TIMESTAMP, kind STRING, big BYTES, PRIMARY KEY (id), INDEX (kind), ON DELETE EMIT INTO " + TTLHookStream + " (type, payload) VALUES (kind, big) WHERE (kind = 'emit')) SET ttl = exp"},
+		{SQL: "CREATE TABLE " + TTLRowTable + " (id INT64, exp TIMESTAMP, kind STRING, big BYTES, PRIMARY KEY (id), INDEX (kind)) SET ttl = exp"},
 		{SQL: "CREATE TABLE " + TTLColTable + " (id INT64, exp TIMESTAMP, big BYTES TTL (exp) SET X'0102', tag STRING TTL (exp) SET 'expired', gen_tag STRING AS (tag || '_g') STORED, keep_big STRING, uq Nullable(STRING) TTL (exp) SET NULL, PRIMARY KEY (id), INDEX (tag), UNIQUE (uq))"},
 		{SQL: "CREATE TABLE " + TTLTenantTable + " (g h_tenant, id INT64, row_exp Nullable(TIMESTAMP), col_exp Nullable(TIMESTAMP), note STRING TTL (col_exp) SET '', big BYTES, PRIMARY KEY (id), INDEX (note)) TENANT KEY (g) SET ttl = row_exp"},
 	}
@@ -155,8 +137,7 @@ func PlanTTLOp(kind TTLOpKind, tenant string, id int64, rowTS, colTS string) TTL
 }
 
 // TTLPlan returns a fixed sequential workload inserting expired and future rows
-// across TTLRowTable (including ON DELETE hook emit and WHERE-false rows with
-// >512 B payloads), TTLColTable (including >512 B replacement, GENERATED
+// across TTLRowTable (with >512 B payloads), TTLColTable (including >512 B replacement, GENERATED
 // recomputation, index and unique updates, untouched >512 B cell preservation,
 // and an idempotent no-op row), and TTLTenantTable (Row TTL precedence over
 // Column TTL and Column TTL with NULL row deadline). It is a free function so

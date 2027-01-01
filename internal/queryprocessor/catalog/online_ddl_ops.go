@@ -21,7 +21,6 @@ type onlineDDLStartVisitor interface {
 	addUnique(StartAddUnique)
 	addCheck(StartAddCheck)
 	addLink(StartAddLink)
-	addOnDelete(StartAddOnDelete)
 	setNotNull(StartSetNotNull)
 	setColumnTenantType(StartSetColumnTenantType)
 	backfillColumn(StartBackfillColumn)
@@ -53,12 +52,6 @@ type StartAddLink struct {
 	Link Link
 }
 
-// StartAddOnDelete starts an online ADD ON DELETE EMIT INTO hook. Hook.ID and
-// Hook.Stage are assigned by BeginOnlineDDL.
-type StartAddOnDelete struct {
-	Hook OnDeleteEmit
-}
-
 // StartSetNotNull starts an online ALTER COLUMN ... SET NOT NULL.
 type StartSetNotNull struct {
 	Column ColumnID
@@ -87,12 +80,11 @@ type StartRebuildKey struct {
 	KeyVersion KeyVersion
 }
 
-func (s StartAddIndex) acceptOnlineDDLStart(v onlineDDLStartVisitor)    { v.addIndex(s) }
-func (s StartAddUnique) acceptOnlineDDLStart(v onlineDDLStartVisitor)   { v.addUnique(s) }
-func (s StartAddCheck) acceptOnlineDDLStart(v onlineDDLStartVisitor)    { v.addCheck(s) }
-func (s StartAddLink) acceptOnlineDDLStart(v onlineDDLStartVisitor)     { v.addLink(s) }
-func (s StartAddOnDelete) acceptOnlineDDLStart(v onlineDDLStartVisitor) { v.addOnDelete(s) }
-func (s StartSetNotNull) acceptOnlineDDLStart(v onlineDDLStartVisitor)  { v.setNotNull(s) }
+func (s StartAddIndex) acceptOnlineDDLStart(v onlineDDLStartVisitor)   { v.addIndex(s) }
+func (s StartAddUnique) acceptOnlineDDLStart(v onlineDDLStartVisitor)  { v.addUnique(s) }
+func (s StartAddCheck) acceptOnlineDDLStart(v onlineDDLStartVisitor)   { v.addCheck(s) }
+func (s StartAddLink) acceptOnlineDDLStart(v onlineDDLStartVisitor)    { v.addLink(s) }
+func (s StartSetNotNull) acceptOnlineDDLStart(v onlineDDLStartVisitor) { v.setNotNull(s) }
 func (s StartSetColumnTenantType) acceptOnlineDDLStart(v onlineDDLStartVisitor) {
 	v.setColumnTenantType(s)
 }
@@ -116,9 +108,6 @@ func (v *onlineDDLStartErrVisitor) addCheck(s StartAddCheck) {
 }
 func (v *onlineDDLStartErrVisitor) addLink(s StartAddLink) {
 	v.err = beginAddLink(v.out, v.jid, s)
-}
-func (v *onlineDDLStartErrVisitor) addOnDelete(s StartAddOnDelete) {
-	v.err = beginAddOnDelete(v.out, v.jid, s)
 }
 func (v *onlineDDLStartErrVisitor) setNotNull(s StartSetNotNull) {
 	v.err = beginSetNotNull(v.out, v.jid, s)
@@ -265,26 +254,6 @@ func beginAddLink(out *Table, jobID ids.JobID, s StartAddLink) error {
 	out.PendingDDL = append(out.PendingDDL, PendingAddLink{
 		Header: PendingDDLHeader{JobID: jobID, Stage: StageWriteOnly},
 		LinkID: l.ID,
-	})
-	return nil
-}
-
-func beginAddOnDelete(out *Table, jobID ids.JobID, s StartAddOnDelete) error {
-	if err := checkTableDDLSlotFree(out); err != nil {
-		return err
-	}
-	h := s.Hook
-	h.TargetColumnIDs = slices.Clone(h.TargetColumnIDs)
-	h.Values = slices.Clone(h.Values)
-	h.ReferencedColumnIDs = slices.Clone(h.ReferencedColumnIDs)
-	h.Stage = StageWriteOnly
-	id, err := AddOnDeleteEmit(out, h)
-	if err != nil {
-		return err
-	}
-	out.PendingDDL = append(out.PendingDDL, PendingAddOnDelete{
-		Header: PendingDDLHeader{JobID: jobID, Stage: StageWriteOnly},
-		HookID: id,
 	})
 	return nil
 }
@@ -484,9 +453,6 @@ func PromoteToWriteOnly(t *Table, jobID ids.JobID) (*Table, error) {
 		AddLink: func(PendingAddLink) error {
 			return fmt.Errorf("pending add_link cannot promote from DELETE_ONLY")
 		},
-		AddOnDelete: func(PendingAddOnDelete) error {
-			return fmt.Errorf("pending add_on_delete cannot promote from DELETE_ONLY")
-		},
 		SetNotNull: func(PendingSetNotNull) error {
 			return fmt.Errorf("pending set_not_null cannot promote from DELETE_ONLY")
 		},
@@ -605,31 +571,6 @@ func FinalizeOnlineDDL(t *Table, jobID ids.JobID, peers []Descriptor) (*Table, [
 				return err
 			}
 			cp.IncomingTableLinks[ii].Stage = StagePublic
-			updatedPeers = append(updatedPeers, cp)
-			return nil
-		},
-		AddOnDelete: func(op PendingAddOnDelete) error {
-			i := slices.IndexFunc(out.OnDeleteEmits, func(h OnDeleteEmit) bool { return h.ID == op.HookID })
-			if i < 0 {
-				return fmt.Errorf("delete hook %d not found on table %d", op.HookID, out.ID)
-			}
-			h := out.OnDeleteEmits[i]
-			out.OnDeleteEmits[i].Stage = StagePublic
-			kind, targetID, ok := OnDeleteEmitTargetID(h.Target)
-			if !ok {
-				return fmt.Errorf("delete hook %d on table %d has unsupported target %T", op.HookID, out.ID, h.Target)
-			}
-			peer, ok := peerByID[targetID]
-			if !ok {
-				return fmt.Errorf("target %s peer %d not found for delete hook %d", kind, targetID, op.HookID)
-			}
-			if peer.Object().Kind != kind {
-				return fmt.Errorf("target peer %d for delete hook %d is %s, want %s", targetID, op.HookID, peer.Object().Kind, kind)
-			}
-			cp, err := SetIncomingDeleteHookStage(peer, out.ID, op.HookID, StageWriteOnly, StagePublic)
-			if err != nil {
-				return err
-			}
 			updatedPeers = append(updatedPeers, cp)
 			return nil
 		},
@@ -832,31 +773,6 @@ func AbortOnlineDDL(t *Table, jobID ids.JobID, peers []Descriptor) (*Table, []De
 			updatedPeers = append(updatedPeers, cp)
 			return nil
 		},
-		AddOnDelete: func(op PendingAddOnDelete) error {
-			i := slices.IndexFunc(out.OnDeleteEmits, func(h OnDeleteEmit) bool { return h.ID == op.HookID })
-			if i < 0 {
-				return fmt.Errorf("delete hook %d not found on table %d", op.HookID, out.ID)
-			}
-			h := out.OnDeleteEmits[i]
-			out.OnDeleteEmits = slices.Delete(out.OnDeleteEmits, i, i+1)
-			kind, targetID, ok := OnDeleteEmitTargetID(h.Target)
-			if !ok {
-				return fmt.Errorf("delete hook %d on table %d has unsupported target %T", op.HookID, out.ID, h.Target)
-			}
-			peer, ok := peerByID[targetID]
-			if !ok {
-				return fmt.Errorf("target %s peer %d not found for delete hook %d", kind, targetID, op.HookID)
-			}
-			if peer.Object().Kind != kind {
-				return fmt.Errorf("target peer %d for delete hook %d is %s, want %s", targetID, op.HookID, peer.Object().Kind, kind)
-			}
-			cp, removed := RemoveIncomingDeleteHook(peer, out.ID, op.HookID)
-			if !removed {
-				return fmt.Errorf("incoming delete hook (%d, %d) not found on %s %d", out.ID, op.HookID, kind, targetID)
-			}
-			updatedPeers = append(updatedPeers, cp)
-			return nil
-		},
 		SetNotNull:          func(PendingSetNotNull) error { return nil },
 		SetColumnTenantType: func(PendingSetColumnTenantType) error { return nil },
 		BackfillColumn: func(op PendingBackfillColumn) error {
@@ -908,11 +824,10 @@ func WriteColumnType(t *Table, colID ColumnID) (types.Type, error) {
 		}
 		var err error
 		typ = MatchPendingDDL(p, PendingDDLCases[types.Type]{
-			AddIndex:    func(PendingAddIndex) types.Type { return typ },
-			AddUnique:   func(PendingAddUnique) types.Type { return typ },
-			AddCheck:    func(PendingAddCheck) types.Type { return typ },
-			AddLink:     func(PendingAddLink) types.Type { return typ },
-			AddOnDelete: func(PendingAddOnDelete) types.Type { return typ },
+			AddIndex:  func(PendingAddIndex) types.Type { return typ },
+			AddUnique: func(PendingAddUnique) types.Type { return typ },
+			AddCheck:  func(PendingAddCheck) types.Type { return typ },
+			AddLink:   func(PendingAddLink) types.Type { return typ },
 			SetNotNull: func(op PendingSetNotNull) types.Type {
 				if op.ColumnID == colID {
 					return typ.NonNull()
@@ -995,18 +910,6 @@ func OnlineDDLPeerIDs(t *Table, jobID ids.JobID) ([]ObjectID, error) {
 				return fmt.Errorf("link %d on table %d has zero target table", op.LinkID, t.ID)
 			}
 			addPeer(target)
-			return nil
-		},
-		AddOnDelete: func(op PendingAddOnDelete) error {
-			i := slices.IndexFunc(t.OnDeleteEmits, func(h OnDeleteEmit) bool { return h.ID == op.HookID })
-			if i < 0 {
-				return fmt.Errorf("delete hook %d not found on table %d", op.HookID, t.ID)
-			}
-			_, targetID, ok := OnDeleteEmitTargetID(t.OnDeleteEmits[i].Target)
-			if !ok || targetID == 0 {
-				return fmt.Errorf("delete hook %d on table %d has invalid target %T", op.HookID, t.ID, t.OnDeleteEmits[i].Target)
-			}
-			addPeer(targetID)
 			return nil
 		},
 		RebuildKey: func(op PendingRebuildKey) error {

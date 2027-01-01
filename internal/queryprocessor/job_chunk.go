@@ -252,7 +252,7 @@ func (c *JobCoordinator) ExecuteDDLChunk(ctx context.Context, shardID ids.ShardI
 	if !hasName {
 		tableNameStr = "table"
 	}
-	backfill, err := prepareBackfillTarget(catReader, s.Scan, tbl, tableNameStr, tableName, task.Target)
+	backfill, err := prepareBackfillTarget(catReader, tbl, tableNameStr, task.Target)
 	if err != nil {
 		return nil, errors.Join(wrapCatalogErr(shardID, err), s.Close())
 	}

@@ -51,8 +51,6 @@ func TestCrossTenantDMLJobLifecycleAndRules(t *testing.T) {
 				sqlStep("CREATE TABLE ct_t (tn tk_string, id INT64, note STRING, flag INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),
 				sqlStep("CREATE TABLE ct_ref (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),
 				sqlStep("CREATE TABLE ct_sh (id INT64, label STRING, PRIMARY KEY (id)) SHARED"),
-				sqlStep("CREATE QUEUE ct_del_q (tn tk_string, id INT64) TENANT KEY (tn)"),
-				sqlStep("CREATE TABLE ct_hook (tn tk_string, id INT64, PRIMARY KEY (id), ON DELETE EMIT INTO ct_del_q (id) VALUES (id)) TENANT KEY (tn)"),
 			)
 			cl.batch(t, sqlStep("INSERT INTO ct_sh (id, label) VALUES (1, 'shared-hit')"))
 			for _, tn := range []string{"t1", "t2", "t3"} {

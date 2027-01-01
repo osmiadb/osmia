@@ -10,7 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
-func TestTableTTLHooksAndReservationRoundTrip(t *testing.T) {
+func TestTableTTLAndReservationRoundTrip(t *testing.T) {
 	jid, err := ids.ParseJobID("019512ef-0000-7000-8000-0000000000aa")
 	if err != nil {
 		t.Fatal(err)
@@ -30,36 +30,6 @@ func TestTableTTLHooksAndReservationRoundTrip(t *testing.T) {
 		ReferencedColumnIDs: []ColumnID{1, 2},
 		LinkedRefs:          nil,
 	})
-	tbl.MaxDeleteHookID = 2
-	tbl.OnDeleteEmits = []OnDeleteEmit{
-		{
-			ID:                  1,
-			Name:                "emit_del",
-			SystemNamed:         false,
-			Target:              StreamTarget{ID: 70},
-			TargetColumnIDs:     []ColumnID{1},
-			Values:              []Expression{{SQL: "id"}},
-			OrderingKey:         opt.Some(Expression{SQL: "id"}),
-			Headers:             opt.Some(Expression{SQL: "map('k', 'v')"}),
-			Where:               opt.Some(Expression{SQL: "id > 0"}),
-			ReferencedColumnIDs: []ColumnID{1},
-			Stage:               StageWriteOnly,
-		},
-		{
-			ID:                  2,
-			Name:                "emit_q",
-			SystemNamed:         false,
-			Target:              QueueTarget{ID: 71},
-			TargetColumnIDs:     []ColumnID{1},
-			Values:              []Expression{{SQL: "id"}},
-			ReferencedColumnIDs: []ColumnID{1},
-			Stage:               StagePublic,
-		},
-	}
-	tbl.PendingDDL = []PendingDDL{PendingAddOnDelete{
-		Header: PendingDDLHeader{JobID: jid, Stage: StageWriteOnly},
-		HookID: 1,
-	}}
 	tbl.DMLReservation = opt.Some(DMLSlotReservation{JobID: jid, StopSeq: 5, Paused: true})
 
 	enc, err := EncodeDescriptor(tbl)
@@ -74,7 +44,7 @@ func TestTableTTLHooksAndReservationRoundTrip(t *testing.T) {
 		t.Fatalf("table round-trip mismatch:\ngot:  %#v\nwant: %#v", dec, tbl)
 	}
 
-	// Clone isolates slices inside RowTTL, Column.TTL, and OnDeleteEmits.
+	// Clone isolates slices inside RowTTL and Column.TTL.
 	cp := tbl.Clone()
 	rowTTL, _ := cp.RowTTL.Get()
 	rowTTL.ReferencedColumnIDs[0] = 99
@@ -85,10 +55,6 @@ func TestTableTTLHooksAndReservationRoundTrip(t *testing.T) {
 	colTTL.ReferencedColumnIDs[0] = 99
 	if orig, _ := tbl.Columns[1].TTL.Get(); orig.ReferencedColumnIDs[0] == 99 {
 		t.Error("Table.Clone shared Column.TTL.ReferencedColumnIDs")
-	}
-	cp.OnDeleteEmits[0].TargetColumnIDs[0] = 99
-	if tbl.OnDeleteEmits[0].TargetColumnIDs[0] == 99 {
-		t.Error("Table.Clone shared OnDeleteEmits.TargetColumnIDs")
 	}
 
 	// Rejections on table passive codec invariants.
@@ -118,11 +84,6 @@ func TestTableTTLHooksAndReservationRoundTrip(t *testing.T) {
 				},
 			})
 		}},
-		{"delete hook nil target", func(x *Table) { x.OnDeleteEmits[0].Target = nil }},
-		{"delete hook zero stream target ID", func(x *Table) { x.OnDeleteEmits[0].Target = StreamTarget{ID: 0} }},
-		{"delete hook zero queue target ID", func(x *Table) { x.OnDeleteEmits[0].Target = QueueTarget{ID: 0} }},
-		{"delete hook column/value length mismatch", func(x *Table) { x.OnDeleteEmits[0].Values = nil }},
-		{"delete hook duplicate ID", func(x *Table) { x.OnDeleteEmits = append(x.OnDeleteEmits, x.OnDeleteEmits[0]) }},
 		{"DML reservation zero job ID", func(x *Table) { x.DMLReservation = opt.Some(DMLSlotReservation{}) }},
 	}
 	for _, tc := range badCases {
@@ -135,10 +96,9 @@ func TestTableTTLHooksAndReservationRoundTrip(t *testing.T) {
 		})
 	}
 
-	// Proto decode rejects present target_column_id == 0 on linked refs and
-	// unspecified/unknown delete hook target kinds. Each case starts from a valid
-	// base table descriptor and includes a positive control with the single
-	// tested defect corrected.
+	// Proto decode rejects present target_column_id == 0 on linked refs. Each
+	// case starts from a valid base table descriptor and includes a positive
+	// control with the single tested defect corrected.
 	baseTableMsg := func(t *testing.T) *internalv1.TableDescriptor {
 		t.Helper()
 		m, err := tableMessage(accounts(t, 50))
@@ -188,38 +148,6 @@ func TestTableTTLHooksAndReservationRoundTrip(t *testing.T) {
 			},
 			wantErr: "linked ref 0 has target column ID 0",
 		},
-		{
-			name: "delete hook unspecified target kind",
-			build: func(t *testing.T) *internalv1.TableDescriptor {
-				m := baseTableMsg(t)
-				m.MaxDeleteHookId = 1
-				m.OnDeleteEmits = []*internalv1.OnDeleteEmitDescriptor{{
-					HookId: 1, Name: "h", TargetKind: internalv1.EmitTargetKind_EMIT_TARGET_KIND_UNSPECIFIED,
-					TargetId: 70, Stage: internalv1.SchemaStage_SCHEMA_STAGE_PUBLIC,
-				}}
-				return m
-			},
-			fix: func(m *internalv1.TableDescriptor) {
-				m.OnDeleteEmits[0].TargetKind = internalv1.EmitTargetKind_EMIT_TARGET_KIND_STREAM
-			},
-			wantErr: "has unspecified target kind",
-		},
-		{
-			name: "delete hook unknown target kind",
-			build: func(t *testing.T) *internalv1.TableDescriptor {
-				m := baseTableMsg(t)
-				m.MaxDeleteHookId = 1
-				m.OnDeleteEmits = []*internalv1.OnDeleteEmitDescriptor{{
-					HookId: 1, Name: "h", TargetKind: internalv1.EmitTargetKind(99),
-					TargetId: 70, Stage: internalv1.SchemaStage_SCHEMA_STAGE_PUBLIC,
-				}}
-				return m
-			},
-			fix: func(m *internalv1.TableDescriptor) {
-				m.OnDeleteEmits[0].TargetKind = internalv1.EmitTargetKind_EMIT_TARGET_KIND_STREAM
-			},
-			wantErr: "has unknown target kind 99",
-		},
 	} {
 		t.Run("decode/"+tc.name, func(t *testing.T) {
 			msg := tc.build(t)
@@ -239,90 +167,6 @@ func TestTableTTLHooksAndReservationRoundTrip(t *testing.T) {
 				t.Fatalf("DecodeDescriptor control for %s failed: %v", tc.name, err)
 			}
 		})
-	}
-
-	// PendingAddOnDelete round-trips when paired with a matching StageWriteOnly
-	// hook and is rejected when missing or mismatched.
-	woHookTbl := tbl.Clone()
-	woHookTbl.OnDeleteEmits = nil
-	woHookTbl.PendingDDL = nil
-	woHookID, err := AddOnDeleteEmit(woHookTbl, OnDeleteEmit{
-		Name:            "h_wo",
-		Target:          StreamTarget{ID: 70},
-		TargetColumnIDs: []ColumnID{1},
-		Values:          []Expression{{SQL: "id"}},
-		Stage:           StageWriteOnly,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	woHookTbl.PendingDDL = []PendingDDL{PendingAddOnDelete{
-		Header: PendingDDLHeader{JobID: jid, Stage: StageWriteOnly},
-		HookID: woHookID,
-	}}
-	rawPending, err := EncodeDescriptor(woHookTbl)
-	if err != nil {
-		t.Fatalf("EncodeDescriptor PendingAddOnDelete: %v", err)
-	}
-	decPending, err := DecodeDescriptor(woHookTbl.ID, rawPending)
-	if err != nil {
-		t.Fatalf("DecodeDescriptor PendingAddOnDelete: %v", err)
-	}
-	if !reflect.DeepEqual(decPending.(*Table).PendingDDL, woHookTbl.PendingDDL) {
-		t.Fatalf("PendingAddOnDelete round-trip mismatch: got %#v want %#v", decPending.(*Table).PendingDDL, woHookTbl.PendingDDL)
-	}
-	badPending := woHookTbl.Clone()
-	badPending.OnDeleteEmits[0].Stage = StagePublic
-	if _, err := EncodeDescriptor(badPending); err == nil {
-		t.Error("EncodeDescriptor accepted PendingAddOnDelete referencing StagePublic hook")
-	}
-	missingPending := tbl.Clone()
-	missingPending.OnDeleteEmits = nil
-	missingPending.PendingDDL = []PendingDDL{PendingAddOnDelete{
-		Header: PendingDDLHeader{JobID: jid, Stage: StageWriteOnly},
-		HookID: 1,
-	}}
-	if _, err := EncodeDescriptor(missingPending); err == nil {
-		t.Error("EncodeDescriptor accepted PendingAddOnDelete referencing missing hook")
-	}
-}
-
-func TestStreamAndQueueIncomingDeleteHooksRoundTrip(t *testing.T) {
-	hooks := []IncomingDeleteHook{
-		{Table: 10, Hook: 1, Stage: StagePublic},
-		{Table: 10, Hook: 2, Stage: StageWriteOnly},
-		{Table: 12, Hook: 1, Stage: StagePublic},
-	}
-	s := NewStream(70)
-	s.IncomingDeleteHooks = hooks
-	encS, err := EncodeDescriptor(s)
-	if err != nil {
-		t.Fatal(err)
-	}
-	decS, err := DecodeDescriptor(s.ID, encS)
-	if err != nil || !reflect.DeepEqual(decS.(*Stream).IncomingDeleteHooks, hooks) {
-		t.Fatalf("Stream IncomingDeleteHooks round-trip failed: %v %#v", err, decS)
-	}
-	badS := s.Clone()
-	badS.IncomingDeleteHooks = []IncomingDeleteHook{{Table: 12, Hook: 1}, {Table: 10, Hook: 1}}
-	if _, err := EncodeDescriptor(badS); err == nil {
-		t.Error("EncodeDescriptor accepted unsorted Stream IncomingDeleteHooks")
-	}
-
-	q := newQueue(71)
-	q.IncomingDeleteHooks = hooks
-	encQ, err := EncodeDescriptor(q)
-	if err != nil {
-		t.Fatal(err)
-	}
-	decQ, err := DecodeDescriptor(q.ID, encQ)
-	if err != nil || !reflect.DeepEqual(decQ.(*Queue).IncomingDeleteHooks, hooks) {
-		t.Fatalf("Queue IncomingDeleteHooks round-trip failed: %v %#v", err, decQ)
-	}
-	badQ := q.Clone()
-	badQ.IncomingDeleteHooks = []IncomingDeleteHook{{Table: 0, Hook: 1}}
-	if _, err := EncodeDescriptor(badQ); err == nil {
-		t.Error("EncodeDescriptor accepted zero Table in Queue IncomingDeleteHooks")
 	}
 }
 

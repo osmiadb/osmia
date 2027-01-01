@@ -84,8 +84,7 @@ func TestJobsM33JoinTagQueriesStatsAndKillIsolation(t *testing.T) {
 		"CREATE TABLE jm.iso (id INT64, k INT64, PRIMARY KEY (id))",
 		"CREATE TABLE jm.killjob (id INT64, k INT64, PRIMARY KEY (id))",
 		"CREATE TABLE jm.param (id INT64, k INT64, PRIMARY KEY (id))",
-		"CREATE QUEUE jm.hq (id INT64)",
-		"CREATE TABLE jm.hook (id INT64, k INT64, PRIMARY KEY (id), ON DELETE EMIT INTO jm.hq (id) VALUES (id))",
+		"CREATE TABLE jm.hook (id INT64, k INT64, PRIMARY KEY (id))",
 	))
 	seedIntRows(t, admin, "jm.items", 1100)
 	seedIntRows(t, admin, "jm.iso", 1100)

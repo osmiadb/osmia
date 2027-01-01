@@ -59,7 +59,7 @@ EMIT INTO billing.order_paid (order_id, amount)
 ```
 
 * `EVENT` への `EMIT INTO` はテーブルへの `INSERT INTO` と同じ形をとる。入力には `VALUES (<式>, ...), ...` または `<クエリ>`（`SELECT` 文。`WITH` から始めてもよい）を書け、`<クエリ>` の発行順序は `ORDER BY` で決める。
-* `EVENT` への `EMIT` は、同一区画のトランザクション（`ExecuteTx` または対話型 `Transaction`）からの同期 `EMIT INTO` だけを受け付ける。`EMIT ASYNC INTO <event>`、`ORDERING KEY` 句、専用の `HEADERS` 句、`VISIBLE AT` / `VISIBLE AFTER` / `NAMED` 句、`VALUES (...) FROM ...` 構文、および `CANCEL ON <event>` は持たない（`EVENT` では処理の順序をイベント側ではなく購読する `TASK` 側で宣言する）。
+* `EVENT` への `EMIT` は、同一区画のトランザクション（`ExecuteTx` または対話型 `Transaction`）からの同期 `EMIT INTO` だけを受け付ける。`EMIT ASYNC INTO <event>`、`ORDERING KEY` 句、専用の `HEADERS` 句、`VISIBLE AT` / `VISIBLE AFTER` / `NAMED` 句、`VALUES (...) FROM ...` 構文、および `CANCEL ON <event>` は持たない（`EVENT` では処理の順序をイベント側ではなく購読する [`TASK`](tasks.ja.md#配り方と親の不在確認) 側で宣言する）。
 * **ヘッダ（`_headers`）：** ヘッダは専用の句ではなく、書き込み可能なシステム列 `_headers`（型は `Map(STRING, STRING)`）として列の並びに書く。省略した場合は空のマップ `MAP[]` が入る。キーと値の文字種・個数・合計サイズの上限（合計 `16 KiB`、`64` 個まで、キーは `64` バイト以内）は[大きさと時間の上限](limits.ja.md#大きさと時間の上限)および[名前の規則](limits.ja.md#名前の規則)に従う。`_headers` 以外のシステム列を `EMIT INTO` の書き込み対象列に書いた場合は `INVALID_REQUEST` とする。
 * `TENANT KEY (<列>)` を宣言した `EVENT` への `EMIT INTO` では、テーブルへの `INSERT` と同じく `TENANT KEY` の列を省略でき、リクエストの `tenant.id` が自動で補われる（明示した値が `tenant.id` と異なる場合は `TENANT_MISMATCH`）。`0` 列の `EVENT`（またはすべての列を省略できる `EVENT`）では列の並びと `VALUES` を省いて `EMIT INTO <event>` と書ける。
 * Row-Indexed な形（`VALUES` または句なしの単独 `FROM unnest($<名前>)`）の `EMIT INTO <event>` には [`ON ROW ERROR SKIP`](sql.ja.md#行単位エラーの捕捉とスキップon-row-error-skip) を付けられる（一般の `<クエリ>` には付けられず `INVALID_REQUEST` とする）。
@@ -70,7 +70,7 @@ EMIT INTO billing.order_paid (order_id, amount)
 | `_seq` | `UINT64` | 同じ `EVENT` の同じ区画の中で一意な番号。コミットの順に増える |
 | `_emitted_at` | `TIMESTAMP` | コミット時刻（OS の時計。[時刻](transactions.ja.md#時刻)の規則 2） |
 | `_headers` | `Map(STRING, STRING)` | 利用者のヘッダ。`EMIT INTO` で書け、省略時は `MAP[]` |
-| `_caused_by` | `Array(UUID)` | 同じトランザクションの中で決着した `TASK` の重複のない `_task_id` の並び（決着順、決着がなければ `ARRAY[]`） |
+| `_caused_by` | `Array(UUID)` | 同じトランザクションの中で決着した [`TASK`](tasks.ja.md) の重複のない `_task_id` の並び（決着順、決着がなければ `ARRAY[]`） |
 
 * `EVENT` は `_visible_at`、`_ordering_key`、`_name`、`_receipt` を持たない。
 * **`RETURNING`：** `_event_id`、`_headers`、および定義列（生成列を含む）は一括トランザクション（`ExecuteTx`）と対話型トランザクション（`Transaction`）のどちらでも返せる。コミットの時点で決まる `_seq`、`_emitted_at`、`_caused_by`（およびそれらを含む `RETURNING *`）は一括の `ExecuteTx`（`dry_run = false`）でのみ返せ、対話型 `Transaction`・`ExecuteTx(dry_run = true)`・および `SqlStep.step_params` からの参照では `INVALID_REQUEST` とする（[一括トランザクションの結果](transactions.ja.md#一括トランザクションの結果)、[対話型トランザクションの結果](transactions.ja.md#対話型トランザクションの結果)）。
@@ -108,7 +108,7 @@ ORDER BY e._seq;
 
 * **`ALTER EVENT`：** `SET` の 3 項目（`max_age`、`max_bytes`、`max_bytes_per_tenant`）と、物理書き換えを伴わない列・リンク・`CHECK` 制約の即時オンライン変更（[変更できるもの](schema-changes.ja.md#変更できるもの)の Stream と同じ範囲）を `ExecuteCatalogTx` で即座に行える。`TENANT KEY` は作成後に変更できない。
 * **`TASK` からの依存保護（`DEPENDENTS_EXIST`）：** いずれかの `TASK` が `ON EVENT` で写している列の `DROP COLUMN`・`RENAME COLUMN`・型の変更、およびいずれかの `TASK` が購読している `EVENT` の `DROP EVENT` は、`DEPENDENTS_EXIST` で拒否する。`RENAME COLUMN` も拒否するのは、`TASK` が写す列を名前で対応付けており、改名を許すと `osmia schema inspect` の出力から同じ `TASK` を再現できなくなるためである。`CREATE CONSUMER ... ON <event>` は作れない（`INVALID_REQUEST`）。
-* **`TRUNCATE EVENT` と `PURGE TENANT`：** `TRUNCATE EVENT <event>` はそのトランザクションの区画のイベントをすべて範囲削除する。`TASK` がまだ写していないイベントも消え、購読している `TASK` は欠けを記録して残っている最初のイベントから写しを続ける。`PURGE TENANT [FORCE]` はそのテナントの全 `EVENT` のデータを消す（[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)）。
+* **`TRUNCATE EVENT` と `PURGE TENANT`：** `TRUNCATE EVENT <event>` はそのトランザクションの区画のイベントをすべて範囲削除する。`TASK` がまだ写していないイベントも消え、購読している `TASK` は欠けを記録して残っている最初のイベントから写しを続ける（[`ON EVENT` の写し方](tasks.ja.md#create-task)）。`PURGE TENANT [FORCE]` はそのテナントの全 `EVENT` のデータを消す（[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)）。
 * **ディスク空き不足（`DISK_FULL`）と静止（`PAUSE BACKGROUND`）：** 担当シャードが [`DISK_FULL`](operations.ja.md#ディスクの空きと書き込みの失敗) の間は `EMIT INTO <event>` を `DISK_FULL` で断り、容量を空ける `TRUNCATE EVENT`・`DROP EVENT`・`PURGE TENANT` および期限到来済みの背景 `max_age` 削除は受け付ける。[`PAUSE BACKGROUND`](operations.ja.md#バックグラウンドの静止と複製)（`background_paused = TRUE`）の間は背景の `max_age` 削除を止める。
 * **権限：** `EVENT` に対するオブジェクト権限は、`EMIT`（`EMIT INTO <event>`）、`SELECT`（`FROM <event>` の `Query`・トランザクション読み取り・`Watch`）、`TRUNCATE`（`TRUNCATE EVENT <event>`）、および `SUBSCRIBE`（その `EVENT` を `CREATE TASK ... ON EVENT` の上流に指定する。`TASK` を置く名前空間の `CREATE` も必要）の 4 つである（[権限](security.ja.md#権限)）。作成・変更・削除には名前空間の `CREATE`・`ALTER`・`DROP` が要る。
 * **観測：** 定義と設定は [`system.events`](system-views.ja.md#systemevents)、全体稼働集計は [`system.event_stats`](system-views.ja.md#systemevent_stats)、テナント別稼働集計は [`system.event_tenants`](system-views.ja.md#systemevent_tenants) で確認できる。容量と発行数の監視指標は、既存の `osmia_buffer_events`・`osmia_buffer_size_bytes`・`osmia_buffer_max_size_bytes` および `osmia_emitted_events_total` の `object_type` ラベルに `'EVENT'` を加える（[監視指標](operations.ja.md#監視指標)）。

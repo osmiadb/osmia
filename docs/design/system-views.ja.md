@@ -136,6 +136,24 @@ Meta Shard のカタログに定義された [`EVENT`](events.ja.md) ごとに 1
 
 * 列は、`schema_name`（`STRING`）、`event_name`（`STRING`）、`tenant_type`（`STRING`、`<schema>.<type>`）、`tenant`（`STRING`）、`event_count`（`UINT64`）、`size_bytes`（`UINT64`）、`utilization_pct`（`Nullable(FLOAT64)`：`max_bytes_per_tenant` に対する使用率で、上限なしなら `NULL`）である。
 
+### `system.tasks`
+
+Meta Shard のカタログに定義された [`TASK`](tasks.ja.md) ごとに 1 行を返す（データシャードへの問い合わせを行わない静的な定義ビューである。一時停止状態、各枠の稼働集計、写しや発火の進行状況は [`system.task_stats`](#systemtask_stats) および [`system.task_tenants`](#systemtask_tenants) で返し、実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
+
+* `schema_name`、`task_name`、`scope`（`'TENANT'` または `'GLOBAL'`）、`tenant_type`、`tenant_key_column`、投入経路と上流対象・配り方（`ON EVENT`・`ON TABLE ... SCHEDULE`・`ON SCHEDULE`・`DELIVER AT`・`ORDERING KEY`・`DELIVERING KEY`・`CANCEL IF ABSENT`）、および [`CREATE TASK`](tasks.ja.md#create-task) の `SET` 設定項目と 1 対 1 に対応する設定列を持つ（作成時専用の `START AT` は列を持たない）。
+
+### `system.task_stats`
+
+[`TASK`](tasks.ja.md) ごとの一時停止状態と全体稼働集計を 1 行ずつ返す（クラスタ・全体稼働ビュー。個別の行の明細は対象の `SELECT` 権限で守られた `FROM <task>` で参照し、列の定義は実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
+
+* 一時停止状態（`'ACTIVE'` / `'PAUSED'`、`paused_at`）、各 `_state` および貸出中（元の期限切れ待ち件数を含む）の件数、稼働枠・失敗保護枠・終結履歴枠の保持バイト数と使用率（失敗保護枠は `100%` 超を含む）、進行停止理由 `blocked_reason`（`'FAILED_FULL'`・`'BUFFER_FULL'`・`'DISK_FULL'` 等）、最も古い待機・`'FAILED'`・`'DEAD'` の経過時間、止まっている `ORDERING KEY` の数、探り配信中の範囲の数、定期発火・写しの `skipped_count` と直近のスキップ理由（`'MISSED'`・`'STILL_RUNNING'`・`'TOO_LARGE'`）、`ON EVENT` 写しの遅れと理由別欠け件数・範囲、および `ON SCHEDULE` の次回予定時刻 `next_at` を返す。
+
+### `system.task_tenants`
+
+`TENANT KEY` を宣言した [`TASK`](tasks.ja.md) とテナントの組ごとに 1 行を返す（テナント別パーティションビュー：モード ① の `tenant = (T, id)` 指定、またはモード ③ の `CROSS TENANT <query>` で読む。グローバル `TASK` の全体集計は [`system.task_stats`](#systemtask_stats) で返すため `tenant IS NULL` の行は持たず、実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
+
+* `schema_name`、`task_name`、`tenant_type`、`tenant` ごとに、状態別件数、元の期限切れ待ち件数、稼働枠・失敗保護枠のテナント別保持バイト数と使用率、`blocked_reason`、最も古い待機・`'FAILED'`・`'DEAD'` の経過時間、止まっている `ORDERING KEY` の数、探り配信中の範囲の数、`skipped_count`、および `ON EVENT` 写しの遅れと理由別（`max_age` 期限切れと `TRUNCATE EVENT`）の欠け件数・`_seq` 範囲を返す（[設定と容量](tasks.ja.md#設定と容量)、[`ON EVENT` の写し方](tasks.ja.md#create-task)）。
+
 ### `system.streams`
 
 Meta Shard のカタログに定義された Stream ごとに 1 行を返す（データシャードへの問い合わせを行わない静的な定義ビューである。稼働集計は [`system.stream_stats`](#systemstream_stats) で返し、実装する Milestone で旧 `retention`・`cron*`・`event_count`・`size_bytes`・`utilization_pct`・`unmatched_*`・`scheduled_event_count`・`next_scheduled_at` を [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) から除く）。

@@ -2,7 +2,7 @@
 
 `TASK` は、これから実行する仕事と、その結果を 1 行 1 仕事として持つ台帳のオブジェクトである。仕事が必要になれば `TASK` に行を入れる。DB がその行をアプリケーションのワーカーに貸し出し、失敗すれば再試行し、結果を同じ行に残す。待っている仕事、失敗した仕事、完了した仕事は、すべて同じ `TASK` を `SELECT` すれば見える。
 
-* **`TASK` の終結した行は期限で消える作業記録である：** 支払いの識別子、確定した金額、返金の義務のように、後から業務の根拠になる事実は [`TABLE`](tables.ja.md) に保存する。
+* **`TASK` の終結した行は期限で消える作業記録である：** 支払いの識別子、確定した金額、返金の義務のように、後から業務の根拠になる事実は [`TABLE`](tables.ja.md) に保存する（[外部の課金と補償](#外部の課金と補償)）。
 * **カタログ上の独立種別と配置：** `TASK` はカタログの中で `TABLE` とも [`EVENT`](events.ja.md) とも異なる独立したオブジェクト種別として持ち、名前は同じ名前空間の中で一意とする（[名前の一意性](objects.ja.md#名前の一意性)）。宣言したテナントの担当 Tenant Shard（`TENANT KEY` を宣言しない場合は Global Shard）に置かれ、`PURGE TENANT`・背景処理・列指向投影の対象判定はこの種別で行う。`TASK` は Columnar Store（`.cpart`）の投影対象にしない（[列投影の対象](columnar-storage.ja.md#列投影の対象)）。
 * **`TASK` における用語：**
   * **区画：** 1 つのテナント（テナント型とテナント ID の組）、またはテナントなしの全体（Global Shard）。1 つの区画は必ず 1 つのシャードに属する。
@@ -437,7 +437,7 @@ DB は `TASK` と親テーブルの行の組ごと（`ON SCHEDULE` ではその 
   * 元の期限（同一リーダー中は最後の `Renew` 期限、リーダー交代・再起動時は貸出時の `ack_wait` の再計測、`PAUSE BACKGROUND` 中は停止）が過ぎたら通常の期限切れ規則に従って遷移し、このとき配信または補償の回数を **`1` だけ戻す**（同一貸出が複数回遮断されても戻すのは 1 回限り）。
 * **遮断して空にしてから `PURGE TENANT` で消す手順：**
   1. `FENCE TENANT` で通常の読み書き、新規貸出、`ON EVENT` の写し、定期発火を止める。
-  2. 残っている仕事を `TASK` ごとに片付ける。(a) 最後まで処理する場合は有効な `fence_token` を付けた保守の `Pull` / `Consume` で処理する（`ON EVENT` の `TASK` では保守受信中だけその区画の写しも進む）。(b) 引き継いで閉じる場合は残すべき義務を業務 `TABLE` から別区画へ引き継いだうえで `DISMISS TASK` で閉じ、不要なイベントは `TRUNCATE EVENT` で消す。
+  2. 残っている仕事を `TASK` ごとに片付ける。(a) 最後まで処理する場合は有効な `fence_token` を付けた保守の `Pull` / `Consume` で処理する（`ON EVENT` の `TASK` では保守受信中だけその区画の写しも進む）。(b) 引き継いで閉じる場合は残すべき義務を業務 `TABLE` から別区画へ引き継いだうえで `DISMISS TASK` で閉じ、不要なイベントは `TRUNCATE EVENT` で消す（[退会：Global で決め、引き継いでから消す](#退会global-で決め引き継いでから消す)）。
   3. `PURGE TENANT` で消す。`FORCE` なしでは未完了の `TASK`・未写しの `EVENT` が残っていれば `TENANT_NOT_DRAINED` で拒否し、`TASK` と `EVENT` に関する `pendingCategory` は **`'active'`（`'PENDING'`・`'CANCELLING'`・`'FAILED'`）→ `'dead'`（`'DEAD'`）→ `'unexpanded'`（`ON EVENT` でまだ写していないイベント）** の固定順で検査する（[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)）。`PURGE TENANT FORCE` は検査を行わず、`TASK` の行・控え・写し位置・発火カーソルおよび `EVENT` を一括消去する（`fence_epoch` は保持する）。
   4. `UNFENCE TENANT` で遮断を解く（3 と同じトランザクションに並べられる）。
 
@@ -445,3 +445,341 @@ DB は `TASK` と親テーブルの行の組ごと（`ON SCHEDULE` ではその 
 
 * [`osmia restore`](operations.ja.md#バックアップと復元) は既定で背景処理を静止した状態（`background_paused = TRUE`）のデータディレクトリを作成し（`osmia clone` と同じ）、状態確認後に `RESUME BACKGROUND` で再開する。[`osmia takeover`](operations.ja.md#引き継ぎ) は既定では静止起動にしない。
 * `osmia restore`・`osmia clone`・`osmia takeover` のいずれでも DB の歴史が切り替わるため、前の歴史の [`stamp`](transactions.ja.md#シャードを跨ぐ順序stamp-と-after_stamp) と **`TASK` の `receipt` はすべて無効になる**。切り口時点で貸出中だった `TASK` の行は、上の遮断時と同じ期限待ちとして扱い（起動時から貸出時の `ack_wait` を数え直し、配信・補償の回数を 1 回だけ `1` 戻す）、定期発火は再開コミットより後の予定から出す。切り口より後に外部システムで完了していた仕事は再実行されうる。
+
+## シャードを跨ぐ仕事
+
+### 基本原則（ワーカーが歩く）
+
+`TASK` と `EVENT` では、DB がシャードを跨いで仕事やイベントを転送することはせず、別のシャードは外部決済 API やオブジェクトストレージと同じ「区画の外の相手」として扱う。
+
+1. 仕事（`TASK` の行）は、その仕事を発生させたトランザクションと同じ区画に置き、業務 `TABLE` の更新と同一トランザクションで原子的に確定させる。
+2. ワーカーは仕事を受け取り、相手区画に対して通常のトランザクションを開いて書き込み、元の区画へ戻って `ACK` する。
+3. `ACK` の前にワーカーが停止すると同じ書き込みが再実行されるため、相手区画への書き込みは**主キー（`ON CONFLICT`）または版番号（`WHERE version < $version`）で必ず冪等にする**。
+
+* 相手区画が `TENANT_FENCED` や `DISK_FULL` で一時的に書き込めないときは `DEFER` で待機し、相手ごとに主キーを 1 つに設計すれば何度更新が重なっても 1 相手 1 行に合流する。
+* 自区画の `receipt`（`guards`）は別シャードでは照合できないため、公式 SDK は同一区画の `t.Tx` と別区画への `t.Remote(<テナント>)` / `t.RemoteGlobal()` をメソッド名で明確に区別し、両者の間で [`after_stamp`](transactions.ja.md#シャードを跨ぐ順序stamp-と-after_stamp) を自動伝播する（区画を跨げるのは相手テナント型の `ANY TENANT` と対象テーブル権限を持つワーカーのみであり、利用者向け JWT は引き続き単一テナントに縛られる）。
+
+### 退会：Global で決め、引き継いでから消す
+
+退会時に引き継ぐべき金銭等の義務は、課金前と返金待ちが混在する `TASK` の状態からではなく**業務 `TABLE` の状態**（例：`billing.orders` の `'CHARGING'`・`'VOIDING'`・`'REFUNDING'`）から決める。
+
+```sql
+-- すべて Global Shard：事実は TABLE、仕事は TASK に置く
+CREATE TABLE ops.workspaces (
+  workspace_id billing.workspace_id,
+  status       STRING,
+  PRIMARY KEY (workspace_id)
+);
+
+CREATE TABLE ops.closing_payments (
+  workspace_id billing.workspace_id,
+  order_id     INT64,
+  payment_id   STRING,
+  order_status STRING,
+  paid_amount  Nullable(DECIMAL(12, 2)),
+  result       Nullable(STRING),
+  PRIMARY KEY (workspace_id, order_id)
+);
+
+CREATE TASK ops.settle_payment (
+  workspace_id billing.workspace_id,
+  order_id     INT64,
+  PRIMARY KEY (workspace_id, order_id)
+);
+
+CREATE TASK ops.close_workspace (
+  workspace_id billing.workspace_id,
+  PRIMARY KEY (workspace_id)
+) SET max_defer = 1000;
+
+CREATE TASK ops.erase_files (
+  workspace_id billing.workspace_id,
+  purged_at    TIMESTAMP,
+  PRIMARY KEY (workspace_id)
+) SET max_defer = 1000;
+
+-- 退会受付（1 トランザクション、1 文目に assert: matched_eq = 1）
+UPDATE ops.workspaces SET status = 'CLOSED' WHERE workspace_id = $w AND status = 'ACTIVE';
+INSERT INTO ops.close_workspace (workspace_id) VALUES ($w);
+
+-- (1) 遮断中のテナントから未決着の支払い義務を 500 件ずつ読む
+SELECT order_id, payment_id, status, paid_amount
+FROM billing.orders
+WHERE status IN ('CHARGING', 'VOIDING', 'REFUNDING')
+  AND payment_id IS NOT NULL
+  AND order_id > $after
+ORDER BY order_id
+LIMIT 500;
+
+-- (2) Global Shard に事実と精算の仕事を 1 トランザクションで写す
+INSERT INTO ops.closing_payments (workspace_id, order_id, payment_id, order_status, paid_amount)
+  SELECT $w, u.order_id, u.payment_id, u.status, u.paid_amount
+  FROM unnest($page) AS u(order_id INT64, payment_id STRING, status STRING, paid_amount Nullable(DECIMAL(12, 2)))
+  ON CONFLICT (workspace_id, order_id) DO NOTHING;
+INSERT INTO ops.settle_payment (workspace_id, order_id)
+  SELECT p.workspace_id, p.order_id
+  FROM ops.closing_payments AS p
+  WHERE p.workspace_id = $w AND p.result IS NULL AND has($ids, p.order_id)
+  ON CONFLICT (workspace_id, order_id) DO NOTHING;
+
+-- (3) テナントの TASK を読んだ世代（_task_id）だけ 500 件ずつ閉じる（2 文目に assert: matched_eq = 読んだ件数）
+SELECT _task_id FROM billing.charge_order WHERE _settled_at IS NULL ORDER BY order_id LIMIT 500;
+DISMISS TASK billing.charge_order
+  WHERE _settled_at IS NULL AND has($task_ids, _task_id)
+  ORDER BY order_id
+  LIMIT 500;
+```
+
+```go
+osmia.NewTaskWorker(db, "ops.close_workspace", func(ctx context.Context, t *osmia.Task[CloseWorkspace]) error {
+	// 遮断のトークンは、秘密鍵と ID から毎回同じ値を作る。再配信でも自分の遮断を続けられる
+	ws := t.Remote(osmia.Tenant("billing.workspace_id", t.Row.WorkspaceID)).WithFence(fenceToken(t.Row.WorkspaceID))
+	err := ws.Exec(ctx, `FENCE TENANT`, nil)
+	if osmia.HasReason(err, "TENANT_FENCED") {
+		return t.Defer(ctx, 30*time.Minute)
+	}
+	if err != nil {
+		return err
+	}
+	if err := handOverPayments(ctx, t, ws); err != nil {
+		return err
+	}
+	if err := ws.Exec(ctx, `TRUNCATE EVENT billing.order_paid`, nil); err != nil {
+		return err
+	}
+	for _, task := range tenantTasks {
+		err := closeTask(ctx, ws, task)
+		if osmia.HasReason(err, "INVALID_STATE") {
+			return t.Defer(ctx, time.Minute)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := ws.Tx(ctx, osmia.Step(`PURGE TENANT`, nil), osmia.Step(`UNFENCE TENANT`, nil)); err != nil {
+		return err
+	}
+	return t.AckTx(ctx, osmia.Step(`INSERT INTO ops.erase_files (workspace_id, purged_at) VALUES ($w, NOW())
+		ON CONFLICT (workspace_id) DO NOTHING`, osmia.Params{"w": t.Row.WorkspaceID}))
+})
+```
+
+* `_task_id` で読んだ世代だけを `DISMISS TASK` して確定後に再読取するため、待っていた次世代が始まっても次の周回で閉じられ、遮断中は新規依頼が入らないため必ず有限回で収束する（次が待つ間 `_gen` はすでに次世代番号を指すため照合には `_task_id` を使う）。
+* **途中で落ちても、最初から行えばよい：** 引き継ぎは主キーで 1 回になり、済んだ支払いは `result` が入っているため仕事を作り直さない。`500` 件ずつ小分けにするのは、応答と書き込みの上限（`64 MiB`）および読んだ範囲の上限（`4 MiB`）を超えないためである。
+* **支払いの結果は `payment_id` で外部決済先に問い合わせて決める：** `ops.settle_payment` ワーカーは、`order_status` が `'CHARGING'` なら外部で確定済みかを照会して売上確定または取消にし、`'VOIDING'` と `'REFUNDING'` なら `payment_id` から導出した外部冪等キーで取消または返金を行う（テナント側の古いワーカーが同時に動いていても 1 回に収束し、結果が確定しない間は `result` を `NULL` のまま残して運用者に見せる）。
+* 外部ストレージ上のテナント実体を消す `ops.erase_files` ワーカーは、固定日数の遅延ではなく [`system.server`](system-views.ja.md#systemserver) の `backup_restorable_from` が `purged_at` より後になるまで 1 日ずつ `DEFER` してから削除する（退会処理自体の遅延で保持期間内のバックアップが実体を失う事故を防ぐ）。
+
+### 顧客から店舗への反映（合流）
+
+```sql
+CREATE TENANT TYPE account.customer_id AS UUID;
+CREATE TENANT TYPE shop.shop_id AS UUID;
+
+CREATE TABLE account.profiles (
+  customer_id account.customer_id,
+  one         INT64 DEFAULT 1,
+  name        STRING,
+  version     INT64,
+  PRIMARY KEY (one),
+  CHECK (one = 1)
+) TENANT KEY (customer_id);
+
+CREATE TABLE shop.card_holders (
+  customer_id account.customer_id,
+  shop_id     shop.shop_id,
+  PRIMARY KEY (shop_id)
+) TENANT KEY (customer_id);
+
+CREATE TASK shop.sync_card (
+  customer_id account.customer_id,
+  shop_id     shop.shop_id,
+  version     INT64,
+  PRIMARY KEY (shop_id),
+  LINK holder (shop_id) TO shop.card_holders
+) TENANT KEY (customer_id)
+  CANCEL IF ABSENT (holder)
+  SET max_defer = 1000;
+
+CREATE TABLE shop.customers (
+  shop_id     shop.shop_id,
+  customer_id account.customer_id,
+  name        Nullable(STRING),
+  version     INT64 DEFAULT 0,
+  PRIMARY KEY (customer_id)
+) TENANT KEY (shop_id);
+
+-- 顧客の名前変更（顧客区画の 1 トランザクション）
+UPDATE account.profiles SET name = $name, version = version + 1 WHERE one = 1;
+INSERT INTO shop.sync_card (shop_id, version)
+  SELECT h.shop_id, (SELECT p.version FROM account.profiles AS p WHERE p.one = 1)
+  FROM shop.card_holders AS h
+  ON CONFLICT (shop_id) DO UPDATE SET version = excluded.version;
+```
+
+```go
+osmia.NewTaskWorker(db, "shop.sync_card", func(ctx context.Context, t *osmia.Task[SyncCard]) error {
+	p, err := osmia.QueryOne[Profile](ctx, t, `SELECT name, version FROM account.profiles WHERE one = 1`, nil)
+	if err != nil {
+		return err
+	}
+	err = t.Remote(osmia.Tenant("shop.shop_id", t.Row.ShopID)).Exec(ctx, `UPDATE shop.customers
+		SET name = $name, version = $version WHERE customer_id = $customer AND version < $version`,
+		osmia.Params{"name": p.Name, "version": p.Version, "customer": t.Tenant().ID})
+	if osmia.HasReason(err, "TENANT_FENCED", "DISK_FULL") {
+		return t.Defer(ctx, 30*time.Minute)
+	}
+	return err
+})
+```
+
+* ハンドラ実行時に最新の `account.profiles` を読み、相手側では `version < $version` で古い上書きを防ぎ、処理中に次の更新が来ても `ACK` 後に次世代が 1 回だけ配信される（写しを無効化する際は行を `DELETE` せず最大の版番号を付けてトゥームストーン化する）。
+
+### 全テナントの集計
+
+```sql
+-- すべて Global Shard
+CREATE TABLE finance.daily_sales (
+  day          DATE,
+  workspace_id billing.workspace_id,
+  amount       DECIMAL(18, 2),
+  PRIMARY KEY (day, workspace_id)
+);
+
+CREATE TASK finance.start_day
+  ON SCHEDULE
+  SET schedule = cron('0 2 * * *', 'UTC');
+
+CREATE TASK finance.collect_day (
+  day          DATE,
+  workspace_id billing.workspace_id,
+  PRIMARY KEY (day, workspace_id)
+) SET max_defer = 1000;
+
+-- start_day ワーカー：対象テナントごとに 1 行へ展開して同一トランザクションで ACK する（$day は、受け取った _scheduled_at から作る）
+INSERT INTO finance.collect_day (day, workspace_id)
+  SELECT $day, w.workspace_id
+  FROM ops.workspaces AS w
+  WHERE w.status = 'ACTIVE'
+  ON CONFLICT (day, workspace_id) DO NOTHING;
+
+-- collect_day ワーカー：(a) t.Remote(テナント) で集計値を読む
+SELECT coalesce(sum(amount), 0) AS amount FROM billing.orders WHERE paid_day = $day;
+
+-- (b) t.AckTx（Global Shard）で合計値を冪等に上書きし ACK と同時確定する
+INSERT INTO finance.daily_sales (day, workspace_id, amount)
+  SELECT $day, w.workspace_id, $amount
+  FROM ops.workspaces AS w
+  WHERE w.workspace_id = $w AND w.status = 'ACTIVE'
+  ON CONFLICT (day, workspace_id) DO UPDATE SET amount = excluded.amount;
+```
+
+### 全件が終わるのを待つ（同一区画内の合流）
+
+```sql
+CREATE TASK report.part (
+  workspace_id billing.workspace_id,
+  batch_id     UUID,
+  part_no      INT64,
+  PRIMARY KEY (batch_id, part_no)
+) TENANT KEY (workspace_id);
+
+CREATE TASK report.finish (
+  workspace_id billing.workspace_id,
+  batch_id     UUID,
+  parts        INT64,
+  PRIMARY KEY (batch_id)
+) TENANT KEY (workspace_id)
+  SET max_defer = 1000;
+
+-- 子タスクの t.AckTx 内（1 文で条件付き起床と ACK をまとめる）：未終結の兄弟が 0 件のときだけ親タスクを即時起床させる（count(*) 全件走査は使わない）
+INSERT INTO report.finish (batch_id, parts)
+  SELECT $batch, $parts
+  WHERE NOT EXISTS (
+    SELECT 1 FROM report.part
+    WHERE batch_id = $batch AND part_no != $me AND _settled_at IS NULL
+  )
+  ON CONFLICT (batch_id) DO UPDATE SET parts = excluded.parts;
+```
+
+* 親タスク（`report.finish`）は子タスク（`report.part`）と同じ最初のトランザクションで先に挿入しておく。親のワーカーも上と同じ `SELECT ... WHERE batch_id = $batch AND _settled_at IS NULL LIMIT 1` を実行し、未終結の子が 1 件でも残っていれば `DEFER` で `5 分` 後に確かめ直す（子の起床通知は遅延を減らすための合図にすぎず、正しさはすべて親ワーカーが担う）。`'DEAD'` の子がいる間も `_settled_at IS NULL` のため親は待ち続け、運用者が `REDRIVE TASK` または `DISMISS TASK` で子を片付けると進む。
+
+### 外部の課金と補償
+
+決済番号、確定金額、および返金義務は注文テーブル `billing.orders` に保持する（`'CHARGING'` → `'PAID'` → `'REFUNDING'` → `'REFUNDED'`；課金途中の取消は決済番号未発行なら `'CANCELLED'`、発行済みなら `'VOIDING'` → `'CANCELLED'`；課金断念時は `'FAILED'`）。
+
+```sql
+CREATE TASK billing.refund_order (
+  workspace_id billing.workspace_id,
+  order_id     INT64,
+  payment_id   STRING,
+  amount       DECIMAL(12, 2),
+  PRIMARY KEY (order_id)
+) TENANT KEY (workspace_id)
+  SET max_deliver = 100;
+
+-- 注文の受付（1 トランザクション）
+INSERT INTO billing.orders (order_id, status, amount) VALUES ($id, 'CHARGING', $amount);
+INSERT INTO billing.charge_order (order_id, amount) VALUES ($id, $amount);
+
+-- 注文の取消（1 トランザクション、1 文目に assert: matched_eq = 1；3 文目の <対象の注文 ID> は 1 文目の $id と同じ値）
+UPDATE billing.orders
+  SET status = CASE
+    WHEN status = 'PAID' THEN 'REFUNDING'
+    WHEN payment_id IS NULL THEN 'CANCELLED'
+    ELSE 'VOIDING'
+  END
+  WHERE order_id = $id AND status IN ('CHARGING', 'PAID');
+INSERT INTO billing.refund_order (order_id, payment_id, amount)
+  SELECT o.order_id, non_null(o.payment_id), non_null(o.paid_amount)
+  FROM billing.orders AS o
+  WHERE o.order_id = $id AND o.status = 'REFUNDING';
+CANCEL TASK billing.charge_order WHERE order_id = <対象の注文 ID>;
+```
+
+```go
+osmia.NewTaskWorker(db, "billing.charge_order", func(ctx context.Context, t *osmia.Task[ChargeOrder]) error {
+	pi, err := stripe.CreateIntent(ctx, t.Row.Amount, t.ID().String())
+	if err != nil {
+		return err
+	}
+	if err := t.Tx(ctx, osmia.Step(`UPDATE billing.orders SET payment_id = $pi WHERE order_id = $id AND status = 'CHARGING'`,
+		osmia.Params{"pi": pi, "id": t.Row.OrderID}).AssertMatchedEq(1)); err != nil {
+		return err
+	}
+	// 再試行で 2 回呼ばれる。確定済みの pi は成功として返すように書く
+	if err := stripe.Confirm(ctx, pi); err != nil {
+		return err
+	}
+	return t.AckTx(ctx, osmia.Step(`UPDATE billing.orders SET status = 'PAID', paid_amount = $amount, paid_day = $day
+		WHERE order_id = $id AND status = 'CHARGING'`, paid(t.Row)).AssertMatchedEq(1))
+})
+
+osmia.NewFailedTaskWorker(db, "billing.charge_order", func(ctx context.Context, f *osmia.FailedTask[ChargeOrder]) error {
+	o, err := osmia.QueryOne[Order](ctx, f, `SELECT payment_id FROM billing.orders WHERE order_id = $id`, osmia.Params{"id": f.Row.OrderID})
+	if err != nil {
+		return err
+	}
+	if o.PaymentID != nil {
+		if err := stripe.CancelOrRefund(ctx, *o.PaymentID); err != nil {
+			return err
+		}
+	}
+	return f.CompensateTx(ctx, osmia.Step(`UPDATE billing.orders
+		SET status = CASE WHEN status = 'VOIDING' THEN 'CANCELLED' ELSE 'FAILED' END
+		WHERE order_id = $id AND status IN ('CHARGING', 'VOIDING')`, osmia.Params{"id": f.Row.OrderID}))
+})
+```
+
+* 注文の取消トランザクションと `charge_order` の `AckTx` は同じ `billing.orders` 行を更新するため Serializable OCC で必ず直列化され、先に `'PAID'` になっていれば `refund_order` が、そうでなければ `charge_order` の補償ワーカー（`NewFailedTaskWorker`）が排他的に後始末を担う。
+* `billing.refund_order` のワーカーは、`_task_id` ではなく `payment_id` から作った冪等キーで返金し、`t.AckTx` で注文を `'REFUNDED'` にする（`ops.settle_payment` と同じキーなので、両方が動いても返金は 1 回になる）。
+
+## 設計上の限界と運用上の注意
+
+* **外部副作用の最後の 1 回：** 期限切れや遮断の直前に外部 API を呼び始めたワーカーは外部で完了しうるため、外部決済前に識別子を `t.Tx` で業務 `TABLE` に記録し、補償時は外部へ照会して決める。
+* **シャード横断の少なくとも 1 回実行と `after_stamp`：** 相手区画の更新に `version < $version` 等を付け忘れると遅延ワーカーが新しい値を上書きしうる。また `after_stamp` を伝播しない独自クライアントでは PITR 復元時に限りシャード間の因果逆転が生じうる。
+* **PITR 復元と `_task_id`：** `ON EVENT` の写しや定期発火より前の時点へ復元すると、同じイベントや予定から異なる `_task_id` の行が作られる。外部で復元を跨いで永久に 1 回にする場合は元イベントの `_event_id` または業務 `TABLE` の決済番号を外部冪等キーに使う。
+* **取消・遮断の完了待ち：** `CANCEL TASK` と `FENCE TENANT` は進行中貸出の期限満了（リーダー交代時は再計測）を待つため即座には完了せず、コンテキストのキャンセルを無視して動き続けるワーカープロセス自体は DB からは強制停止できない。
+* **合流による中間値の省略と継続依頼・デバウンス：** 同一主キーへの `DO UPDATE` 合流では最新値で 1 回だけ実行され中間値は届かない（各回が独立に必要なら主キーに回番号を含めるが、相手が長く止まると行が増えて容量上限に当たる）。また依頼が連続すると試行回数が `0` にリセットされ再試行待機も飛ばすため `'DEAD'` に到達せず、`DELIVER AT` によるデバウンスも新しい依頼で未来へ延長され続ける限り発火しない。`DO UPDATE` は同値でも仕事を起動するため、値の訂正のみには `UPDATE` を使う。
+* **控えに残る値と明示破棄：** `UPDATE` で個人情報を伏せても進行中世代の控えは世代終結まで変わらない。また `DISMISS TASK`・`dead_max_age`・`DROP TASK`・`TRUNCATE TASK FORCE` は未完の補償を破棄する明示操作・設定である。
+* **時計の進みと `PURGE TENANT` 後のログの穴：** OS の時計が未来へ進むと `DELIVER AT` と定期発火は早く動き、進んでいた間に書かれた `EVENT` は時計を戻した後も長く残って同じ区画の後続イベントの `max_age` 削除を待たせる。また大量のイベントを持つテナントを `PURGE TENANT` で消すと、それより前の他テナントのイベントが消えるまでログの穴の記録が残り、以後の `EMIT` がわずかに遅くなりうる（`max_age` がなければ残る）。
+* **退会後の遅延書き込み・大規模合流と Global 定期集中・補償ワーカー不在：** 退会（`PURGE TENANT`）後にアプリの遅延書き込みが届くとテナントデータが再作成されうるため、退会済みテナント ID は再利用せず `ops.workspaces` と照合する。大きなバッチの子が一斉完了する合流では末尾数件の OCC 再試行が増え、また全テナントを対象とする `ON SCHEDULE` の定期タスクは Global Shard に集まる（その速度上限は未計測である）。`max_compensate > 0` の `TASK` で補償ワーカーを起動していないと `'FAILED'` のまま滞留して後続依頼や同一 `ORDERING KEY` も待つため、[`system.task_stats`](system-views.ja.md#systemtask_stats) の最古 `'FAILED'` 経過時間にアラートを設定する。

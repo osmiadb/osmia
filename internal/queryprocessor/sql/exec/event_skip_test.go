@@ -351,7 +351,7 @@ func TestTheCommitCompletesTheRowsOfTheEventsThatItTook(t *testing.T) {
 		emits = append(emits, commitrequest.AssignedEmit{Seq: ids.StreamSeq(100 + seq), EmittedAt: at, VisibleAt: at})
 	}
 	cause := [][16]byte{{0x0a, 15: 0x01}, {0x0b, 15: 0x02}}
-	if err := res.Complete(emits, cause); err != nil {
+	if _, err := res.Complete(t.Context(), emits, cause); err != nil {
 		t.Fatal(err)
 	}
 	var got []string

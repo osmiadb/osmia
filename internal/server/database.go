@@ -164,32 +164,29 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 			return nil, err
 		}
 	}
-	var preCommitEvaluated bool
+	var preCommitOnce func() error
+	if !skipBoundary && s.boundary != nil {
+		preCommitOnce = func() error {
+			return s.boundary.MatchPreCommit(boundary.TxBatch, matchedTenants, tag)
+		}
+	}
 	var wm string
 	fit := func(rs []queryprocessor.Result) error {
 		res = &osmiav1.ExecuteTxResponse{Results: stepResults(rs), Watermark: wm}
-		if err := fitResponse(res); err != nil {
-			return err
-		}
-		if !skipBoundary && s.boundary != nil && !preCommitEvaluated {
-			preCommitEvaluated = true
-			if err := s.boundary.MatchPreCommit(boundary.TxBatch, matchedTenants, tag); err != nil {
-				return err
-			}
-		}
-		return nil
+		return fitResponse(res)
 	}
 	_, meta, err := l.ExecuteBatch(ctx, queryprocessor.Batch{
-		Tenant:       tn,
-		Steps:        steps,
-		Fit:          fit,
-		Key:          key,
-		ReadOnly:     req.GetReadOnly(),
-		DryRun:       req.GetDryRun(),
-		Fence:        fence,
-		MinWatermark: req.GetMinWatermark(),
-		SetWatermark: func(w string) { wm = w },
-		Auth:         queryprocessor.DataBatch(dc),
+		Tenant:        tn,
+		Steps:         steps,
+		Fit:           fit,
+		PreCommitOnce: preCommitOnce,
+		Key:           key,
+		ReadOnly:      req.GetReadOnly(),
+		DryRun:        req.GetDryRun(),
+		Fence:         fence,
+		MinWatermark:  req.GetMinWatermark(),
+		SetWatermark:  func(w string) { wm = w },
+		Auth:          queryprocessor.DataBatch(dc),
 	})
 	if err != nil {
 		return nil, s.recordIfAuthFailure(err)

@@ -152,10 +152,15 @@ type Batch struct {
 	Tenant tenant.Key
 	Steps  []Step
 	// Fit, when it is not nil, checks the results after the last statement
-	// and before the commit. When the batch emits events, the commit
-	// completes the results with the values that it gives the events, and
-	// calls Fit again with them. When Fit fails, the batch commits nothing.
+	// and before the commit. When the batch has surviving deferred RETURNING
+	// rows, the commit completes those results with the values assigned to the
+	// events and calls Fit again with them. When Fit fails, the batch commits
+	// nothing.
 	Fit func([]exec.Result) error
+	// PreCommitOnce, when it is not nil, runs at most once per ExecuteBatch
+	// RPC after Fit succeeds and before commit across concurrent and serial
+	// retry attempts. It is never called inside EmitCompletion.
+	PreCommitOnce func() error
 	// Key is the idempotency key of the batch, or nil.
 	Key *Idempotency
 	// ReadOnly is true for a batch that only reads one snapshot: each of
@@ -250,7 +255,7 @@ func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) ([]exec.Result, T
 		target = p.router.Global()
 	}
 	br := &batchRun{
-		parsed: parsed, pages: pages, steps: steps, fit: fit, hasDDL: hasDDL,
+		parsed: parsed, pages: pages, steps: steps, fit: fit, preCommitOnce: b.PreCommitOnce, hasDDL: hasDDL,
 		readOnly: b.ReadOnly, dryRun: b.DryRun, fence: b.Fence, fenceCaller: fenceCaller,
 		minWatermark: b.MinWatermark, setWatermark: b.SetWatermark,
 		auth: b.Auth,
@@ -280,9 +285,11 @@ func (p *Processor) executeTxLocal(ctx context.Context, tn tenant.Key, b *batchR
 		return nil, TxMeta{}, err
 	}
 	if !hasDDL {
-		if _, err := requireDatabaseID(p.router); err != nil {
+		dh, err := requireDatabaseID(p.router)
+		if err != nil {
 			return nil, TxMeta{}, err
 		}
+		b.dbHist = dh
 	}
 	b.req = newRequest(ctx, tn)
 	b.plans = p.plans
@@ -339,11 +346,14 @@ func (p *Processor) executeTxLocal(ctx context.Context, tn tenant.Key, b *batchR
 // the first read that conflicted belongs to the first statement that met a
 // conflict.
 type batchRun struct {
-	req    *account.Request
-	parsed []*syntax.Parsed
-	pages  []exec.PageRequest
-	steps  []Step
-	fit    func([]exec.Result) error
+	req           *account.Request
+	parsed        []*syntax.Parsed
+	pages         []exec.PageRequest
+	steps         []Step
+	fit           func([]exec.Result) error
+	preCommitOnce func() error
+	preCommitDone bool
+	dbHist        ids.DatabaseHistory
 	// plans is the cache of plans of the Processor that runs the batch,
 	// and reuse holds the plan of each step in the last run, which a run
 	// on the same catalog version takes again.
@@ -858,26 +868,16 @@ func newStepBinder(steps []Step) *stepbind.Resolver {
 }
 
 // run runs the steps of the batch b in tx, with the leader lead, and
-// returns the result of each step, as runSteps does. When the batch emits
-// events, the commit of tx completes the results, as complete does. first
-// is the result of the first step when it ran before, or nil.
+// returns the result of each step, as runSteps does. When any step has
+// surviving deferred RETURNING rows, the commit of tx completes those results
+// via tx.CompleteEmits. first is the result of the first step when it ran
+// before, or nil.
 func run(ctx context.Context, az authorizer, router ShardRouter, tx *txn.Tx, b *batchRun, lead exec.Leader, first *exec.Result, firstAuth firstStepAuth, full bool, ss stmtStats) ([]exec.Result, error) {
 	results, err := runSteps(ctx, az, router, tx, b, lead, nil, first, firstAuth, full, ss)
 	if err != nil {
 		return nil, err
 	}
-	tx.Finish(func(f commitrequest.Finalized, causedBy [][16]byte) error {
-		if !b.hasDDL {
-			wm, werr := encodeCommitPos(router, tx.Tenant(), f.CommitPos)
-			if werr != nil {
-				return werr
-			}
-			if b.setWatermark != nil {
-				b.setWatermark(wm)
-			}
-		}
-		return complete(results, f, causedBy, b.fit)
-	})
+	var completed func() ([]byte, error)
 	if b.key != nil {
 		privBytes, err := idempotency.EncodePrivileges(b.privs)
 		if err != nil {
@@ -890,13 +890,28 @@ func run(ctx context.Context, az authorizer, router ShardRouter, tx *txn.Tx, b *
 		}
 		txAcct := tx.Account()
 		accounted := len(b.key.privBytes) + len(response)
-		completed := func() ([]byte, error) {
+		completed = func() ([]byte, error) {
 			return idempotency.FinalizeResponse(txAcct, b.key.record, b.key.fence, b.key.privBytes, &accounted, &b.key.size, b.key.Response)
 		}
-		if err := tx.Record(idempotency.RecordMark(b.key.record, b.key.kind, b.key.fence, b.key.Hash, b.key.TTL, b.key.privBytes, response), completed); err != nil {
+		if err := tx.Record(idempotency.RecordMark(b.key.record, b.key.kind, b.key.fence, b.key.Hash, b.key.TTL, b.key.privBytes, response)); err != nil {
 			return nil, err
 		}
 		b.key.size = idempotency.RecordSize(b.key.record, response, b.key.fence, b.key.privBytes)
+	}
+	if slices.ContainsFunc(results, func(r exec.Result) bool { return r.Complete != nil && len(r.Rows) > 0 }) {
+		dbHist := b.dbHist
+		tx.CompleteEmits(func(commitCtx context.Context, ae commitrequest.AssignedEmits, causedBy [][16]byte) error {
+			if !b.hasDDL {
+				wm, werr := encodeCommitPosFromHistory(dbHist, tx.Tenant(), ae.CommitPos)
+				if werr != nil {
+					return werr
+				}
+				if b.setWatermark != nil {
+					b.setWatermark(wm)
+				}
+			}
+			return complete(commitCtx, results, ae.Emits, causedBy, b.fit)
+		}, completed)
 	}
 	return results, nil
 }
@@ -1009,18 +1024,24 @@ func runSteps(ctx context.Context, az authorizer, router ShardRouter, tx *txn.Tx
 			return nil, err
 		}
 	}
+	if b.preCommitOnce != nil && !b.preCommitDone {
+		b.preCommitDone = true
+		if err := b.preCommitOnce(); err != nil {
+			return nil, err
+		}
+	}
 	return results, nil
 }
 
 // complete completes the results out of a batch with what the commit gave
-// the events of its transaction, in f: the rows of each statement that
+// the events of its transaction, in emits: the rows of each statement that
 // returned values that the commit gives, and the error of a statement has
 // the index of the statement in out. Then it checks the results with fit,
 // when fit is not nil.
-func complete(out []exec.Result, f commitrequest.Finalized, causedBy [][16]byte, fit func([]exec.Result) error) error {
+func complete(ctx context.Context, out []exec.Result, emits []commitrequest.AssignedEmit, causedBy [][16]byte, fit func([]exec.Result) error) error {
 	for i, r := range out {
 		if r.Complete != nil {
-			if err := r.Complete(f.Emits, causedBy); err != nil {
+			if _, err := r.Complete(ctx, emits, causedBy); err != nil {
 				return AtStep(i, err)
 			}
 		}

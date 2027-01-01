@@ -1,6 +1,7 @@
 package txn
 
 import (
+	"context"
 	"errors"
 	"maps"
 	"math"
@@ -160,10 +161,10 @@ func TestCausedByOrderIndependenceActionFilterAndDedup(t *testing.T) {
 			t.Fatal(err)
 		}
 		var finCausedBy [][16]byte
-		tx.Finish(func(_ commitrequest.Finalized, cb [][16]byte) error {
+		tx.CompleteEmits(func(_ context.Context, _ commitrequest.AssignedEmits, cb [][16]byte) error {
 			finCausedBy = cb
 			return nil
-		})
+		}, nil)
 		ops, derived, err := tx.buildStreamOps(tx.snaps.PostStep(), cat, 0, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -171,11 +172,25 @@ func TestCausedByOrderIndependenceActionFilterAndDedup(t *testing.T) {
 		if !reflect.DeepEqual(derived, want) {
 			t.Fatalf("derived caused_by = %x, want %x", derived, want)
 		}
-		if _, err := tx.finalize(derived)(commitrequest.Finalized{Emits: []commitrequest.AssignedEmit{{Seq: 1}, {Seq: 2}, {Seq: 3}, {Seq: 4}}}); err != nil {
-			t.Fatal(err)
+		req := commitrequest.Request{StreamOps: ops}
+		tx.addRecord(&req, derived)
+		ec, hasEC := req.EmitCompletion.Get()
+		if !hasEC {
+			t.Fatal("addRecord did not set EmitCompletion for CompleteEmits with emitting ops")
+		}
+		callErr, matched := ec.Match(commitrequest.EmitCompletionCases[error]{
+			Results: func(fn func(context.Context, commitrequest.AssignedEmits) error) error {
+				return fn(t.Context(), commitrequest.AssignedEmits{CommitPos: commitrequest.CommitPos{}, Emits: []commitrequest.AssignedEmit{{Seq: 1}, {Seq: 2}, {Seq: 3}, {Seq: 4}}})
+			},
+			Record: func(commitrequest.Mark, func(context.Context, commitrequest.AssignedEmits) ([]byte, error)) error {
+				return errors.New("unexpected CompleteEmitRecord variant")
+			},
+		})
+		if !matched || callErr != nil {
+			t.Fatalf("EmitCompletion = (matched=%v, err=%v), want (true, nil)", matched, callErr)
 		}
 		if &finCausedBy[0] != &derived[0] {
-			t.Fatalf("Finish callback received a different caused_by backing array than buildStreamOps")
+			t.Fatalf("CompleteEmits callback received a different caused_by backing array than buildStreamOps")
 		}
 		if got := tx.Account().Writes() - tx.events.bytes; got != int64(len(want)*4*causedByWireBytes) {
 			t.Fatalf("caused_by delta = %d, want %d (events.bytes must hold base bytes only)", got, len(want)*4*causedByWireBytes)

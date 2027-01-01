@@ -176,11 +176,9 @@ type Columnar interface {
 	Projected(tableID ids.ObjectID) (bool, error)
 }
 
-// idempotencyRecord holds the mark and response callback of a transaction's
-// idempotency key record.
+// idempotencyRecord holds the mark of a transaction's idempotency key record.
 type idempotencyRecord struct {
-	mark     opt.Val[commitrequest.Mark]
-	response func() ([]byte, error)
+	mark opt.Val[commitrequest.Mark]
 }
 
 // Tx is one transaction: a snapshot, and the writes of its statements over
@@ -393,17 +391,18 @@ func (t *Tx) WroteNothing() bool {
 }
 
 // Record makes the commit of t write the record of an idempotency key: the
-// mark m of the value LeaderTime, which the Adjudicator fills with the commit
-// time. The account counts the record as a write of the key of m with the
-// value that m fills. When the writes of t would grow over their limit, t
-// fails with TX_TOO_LARGE, and Record returns the failure. A transaction has
-// one record, so a second Record fails.
+// mark m of the value LeaderTime or MarkCommitPos, which the Adjudicator fills
+// with the commit time and, for MarkCommitPos, the commit position. The account
+// counts the record as a write of the key of m with the value that m fills.
+// When the writes of t would grow over their limit, t fails with TX_TOO_LARGE,
+// and Record returns the failure. A transaction has one record, so a second
+// Record fails.
 //
-// When t emits events, the commit completes the results of t, and the
-// response of the record is the response that response gives then, in place
-// of the Suffix of m. response can be nil when the Suffix of m is the
-// response in each case.
-func (t *Tx) Record(m commitrequest.Mark, response func() ([]byte, error)) error {
+// When t attaches a commit-time event completion via CompleteEmits, the commit
+// writes the record through EmitCompletion using the response returned by
+// CompleteEmits (or m.Suffix when that response callback is nil). Otherwise
+// the request declares m in Marks directly.
+func (t *Tx) Record(m commitrequest.Mark) error {
 	_, hasRecord := t.idem.mark.Get()
 	switch {
 	case m.Value != commitrequest.LeaderTime && m.Value != commitrequest.MarkCommitPos:
@@ -414,7 +413,7 @@ func (t *Tx) Record(m commitrequest.Mark, response func() ([]byte, error)) error
 	if err := t.acct.WriteOfSize(m.Key, m.EncodedLen()); err != nil {
 		return err
 	}
-	t.idem.mark, t.idem.response = opt.Some(m), response
+	t.idem.mark = opt.Some(m)
 	return nil
 }
 

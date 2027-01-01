@@ -1,6 +1,7 @@
 package txn
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"reflect"
@@ -215,22 +216,166 @@ func TestTheCancelsOfATransaction(t *testing.T) {
 	}
 }
 
-// The transaction decides the names of its events, and emits only events
-// whose names it found free. The Finalize of its request fails when the
-// Adjudicator ignored one of them, so the commit never disagrees with the
-// results of the transaction.
-func TestTheCommitFailsWhenTheAdjudicatorIgnoresAnEvent(t *testing.T) {
-	tx := New(newSnapshot(7), &counter{}, request(t))
-	if _, err := tx.Emit(1, catalog.KindStream, "public.s", qualifiedIdent("public.s"), logentry.StreamEvent{HasName: true, Name: logentry.NewEventText("n")}, scheduled(1, true), 10); err != nil {
+// The transaction owns the scheduled-event name conflict decision, so
+// buildStreamOps translates NameConflictIgnore on named events to
+// NameConflictInvariant before any request reaches the Adjudicator.
+func TestBuildStreamOpsTranslatesNameConflictIgnoreToInvariant(t *testing.T) {
+	st := catalog.NewStream(1)
+	raw, err := catalog.EncodeDescriptor(st)
+	if err != nil {
 		t.Fatal(err)
 	}
-	finalize := tx.finalize(nil)
-	if _, err := finalize(commitrequest.Finalized{Emits: []commitrequest.AssignedEmit{{EventID: [16]byte{1}, Seq: 1}}}); err != nil {
-		t.Errorf("a Finalize of the emitted event = %v, want nil", err)
+	tx := New(newSnapshot(7, string(catalog.DescriptorKey(1)), string(raw)), &counter{}, request(t))
+	if _, err := tx.Emit(1, catalog.KindStream, "public.s", qualifiedIdent("public.s"), logentry.StreamEvent{EventID: [16]byte{1}, HasName: true, Name: logentry.NewEventText("ignored-ok")}, scheduled(1, true), 10); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := finalize(commitrequest.Finalized{Emits: []commitrequest.AssignedEmit{{Ignored: true}}}); err == nil {
-		t.Error("a Finalize of an ignored event did not fail")
+	if _, err := tx.Emit(1, catalog.KindStream, "public.s", qualifiedIdent("public.s"), logentry.StreamEvent{EventID: [16]byte{2}, HasName: true, Name: logentry.NewEventText("fail-ok")}, scheduled(2, false), 10); err != nil {
+		t.Fatal(err)
 	}
+	if _, err := tx.Emit(1, catalog.KindStream, "public.s", qualifiedIdent("public.s"), logentry.StreamEvent{EventID: [16]byte{3}}, scheduled(3, true), 10); err != nil {
+		t.Fatal(err)
+	}
+	req, failure, err := tx.Request()
+	if err != nil || failure != nil {
+		t.Fatalf("Request = (%v, %v)", failure, err)
+	}
+	if len(req.StreamOps) != 3 {
+		t.Fatalf("StreamOps len = %d, want 3", len(req.StreamOps))
+	}
+	wantConflicts := []commitrequest.NameConflict{
+		commitrequest.NameConflictInvariant,
+		commitrequest.NameConflictFail,
+		commitrequest.NameConflictIgnore,
+	}
+	for i, want := range wantConflicts {
+		em, ok := req.StreamOps[i].(commitrequest.StreamEmit)
+		if !ok {
+			t.Fatalf("StreamOps[%d] = %T, want StreamEmit", i, req.StreamOps[i])
+		}
+		if em.Schedule.NameConflict != want {
+			t.Errorf("StreamOps[%d].Schedule.NameConflict = %d, want %d", i, em.Schedule.NameConflict, want)
+		}
+	}
+	if req.EmitCompletion.IsSome() || req.Finalize != nil {
+		t.Fatalf("plain EMIT without CompleteEmits set EmitCompletion=%v Finalize=%v, want none", req.EmitCompletion.IsSome(), req.Finalize != nil)
+	}
+	again, err := tx.BuildAgain(req, newSnapshot(8, string(catalog.DescriptorKey(1)), string(raw)), catalog.NewVersions().Take(2), noopEventBuilder{})
+	if err != nil {
+		t.Fatalf("BuildAgain: %v", err)
+	}
+	em0, ok := again.StreamOps[0].(commitrequest.StreamEmit)
+	if !ok || em0.Schedule.NameConflict != commitrequest.NameConflictInvariant {
+		t.Fatalf("BuildAgain StreamOps[0] = %#v, want NameConflictInvariant", again.StreamOps[0])
+	}
+}
+
+type noopEventBuilder struct{ Builder }
+
+func TestEmitCompletionAttachmentRules(t *testing.T) {
+	st := catalog.NewStream(1)
+	raw, err := catalog.EncodeDescriptor(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recMark := commitrequest.Mark{Key: []byte("\x05\x00k"), Value: commitrequest.MarkCommitPos, Suffix: []byte("pre")}
+
+	t.Run("keyed_emit_without_CompleteEmits_uses_Marks", func(t *testing.T) {
+		tx := New(newSnapshot(7, string(catalog.DescriptorKey(1)), string(raw)), &counter{}, request(t))
+		if _, err := tx.Emit(1, catalog.KindStream, "public.s", qualifiedIdent("public.s"), logentry.StreamEvent{EventID: [16]byte{1}}, commitrequest.Schedule{}, 10); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Record(recMark); err != nil {
+			t.Fatal(err)
+		}
+		req, failure, err := tx.Request()
+		if err != nil || failure != nil {
+			t.Fatalf("Request = (%v, %v)", failure, err)
+		}
+		if req.EmitCompletion.IsSome() || req.Finalize != nil {
+			t.Fatalf("EmitCompletion=%v Finalize=%v, want none", req.EmitCompletion.IsSome(), req.Finalize != nil)
+		}
+		if len(req.Marks) != 1 || string(req.Marks[0].Key) != string(recMark.Key) {
+			t.Fatalf("Marks = %+v, want [%+v]", req.Marks, recMark)
+		}
+		if len(req.Writes) != 1 || string(req.Writes[0].Lower) != string(recMark.Key) {
+			t.Fatalf("Writes = %+v, want point(%q)", req.Writes, recMark.Key)
+		}
+	})
+
+	t.Run("unkeyed_emit_with_CompleteEmits_uses_CompleteEmitResults", func(t *testing.T) {
+		tx := New(newSnapshot(7, string(catalog.DescriptorKey(1)), string(raw)), &counter{}, request(t))
+		if _, err := tx.Emit(1, catalog.KindStream, "public.s", qualifiedIdent("public.s"), logentry.StreamEvent{EventID: [16]byte{1}}, commitrequest.Schedule{}, 10); err != nil {
+			t.Fatal(err)
+		}
+		var called bool
+		tx.CompleteEmits(func(context.Context, commitrequest.AssignedEmits, [][16]byte) error {
+			called = true
+			return nil
+		}, nil)
+		req, failure, err := tx.Request()
+		if err != nil || failure != nil {
+			t.Fatalf("Request = (%v, %v)", failure, err)
+		}
+		ec, ok := req.EmitCompletion.Get()
+		if !ok {
+			t.Fatal("EmitCompletion = None, want CompleteEmitResults")
+		}
+		callErr, matched := ec.Match(commitrequest.EmitCompletionCases[error]{
+			Results: func(fn func(context.Context, commitrequest.AssignedEmits) error) error {
+				return fn(t.Context(), commitrequest.AssignedEmits{CommitPos: commitrequest.CommitPos{}, Emits: nil})
+			},
+			Record: func(commitrequest.Mark, func(context.Context, commitrequest.AssignedEmits) ([]byte, error)) error {
+				return errors.New("unexpected CompleteEmitRecord")
+			},
+		})
+		if !matched || callErr != nil || !called {
+			t.Fatalf("matched=%v err=%v called=%v, want true/nil/true", matched, callErr, called)
+		}
+	})
+
+	t.Run("keyed_emit_with_CompleteEmits_uses_CompleteEmitRecord", func(t *testing.T) {
+		tx := New(newSnapshot(7, string(catalog.DescriptorKey(1)), string(raw)), &counter{}, request(t))
+		if _, err := tx.Emit(1, catalog.KindStream, "public.s", qualifiedIdent("public.s"), logentry.StreamEvent{EventID: [16]byte{1}}, commitrequest.Schedule{}, 10); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Record(recMark); err != nil {
+			t.Fatal(err)
+		}
+		var called bool
+		tx.CompleteEmits(func(context.Context, commitrequest.AssignedEmits, [][16]byte) error {
+			called = true
+			return nil
+		}, func() ([]byte, error) {
+			return []byte("post"), nil
+		})
+		req, failure, err := tx.Request()
+		if err != nil || failure != nil {
+			t.Fatalf("Request = (%v, %v)", failure, err)
+		}
+		if len(req.Marks) != 0 {
+			t.Fatalf("Marks = %+v, want empty when CompleteEmitRecord is used", req.Marks)
+		}
+		if len(req.Writes) != 1 || string(req.Writes[0].Lower) != string(recMark.Key) {
+			t.Fatalf("Writes = %+v, want point(%q)", req.Writes, recMark.Key)
+		}
+		ec, ok := req.EmitCompletion.Get()
+		if !ok {
+			t.Fatal("EmitCompletion = None, want CompleteEmitRecord")
+		}
+		got, matched := ec.Match(commitrequest.EmitCompletionCases[string]{
+			Results: func(func(context.Context, commitrequest.AssignedEmits) error) string { return "results" },
+			Record: func(m commitrequest.Mark, fn func(context.Context, commitrequest.AssignedEmits) ([]byte, error)) string {
+				b, rerr := fn(t.Context(), commitrequest.AssignedEmits{CommitPos: commitrequest.CommitPos{}, Emits: nil})
+				if rerr != nil || string(m.Key) != string(recMark.Key) {
+					return fmt.Sprintf("err=%v key=%q", rerr, m.Key)
+				}
+				return string(b)
+			},
+		})
+		if !matched || !called || got != "post" {
+			t.Fatalf("matched=%v called=%v got=%q, want true/true/post", matched, called, got)
+		}
+	})
 }
 
 // An event of the transaction holds its name only when it can still be

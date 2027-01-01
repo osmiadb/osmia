@@ -455,7 +455,7 @@ func TestACommitOfATransactionThatWroteOnlyItsRecordFollowsNoChange(t *testing.T
 		}
 		tx.UseTable(7, "public", "t", qualifiedIdent("public.t"))
 		tx.UseColumns(def, "public", "t", qualifiedIdent("public.t"), ColumnUse{Read: []catalog.ColumnID{4}})
-		if err := tx.Record(commitrequest.Mark{Key: []byte("\x05\x00k"), Value: commitrequest.LeaderTime}, nil); err != nil {
+		if err := tx.Record(commitrequest.Mark{Key: []byte("\x05\x00k"), Value: commitrequest.LeaderTime}); err != nil {
 			t.Fatal(err)
 		}
 		req, _, err := tx.Request()

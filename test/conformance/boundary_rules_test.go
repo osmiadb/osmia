@@ -453,8 +453,8 @@ func TestBoundaryRulesTxConflictAndCommitUnknown(t *testing.T) {
 			}
 			cl.checkQueryIn(t, "", "SELECT id, v FROM items WHERE id = 2", []*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "v", Type: "STRING"}}, []*osmiav1.Row{values(int64Value(2), stringValue("after"))}, true)
 
-			// A batch with EMIT calls fit more than once; preCommitEvaluated
-			// ensures a skip=1 rule consumes only one match for the RPC.
+			// A batch with EMIT verifies PreCommitOnce ensures a skip=1 rule
+			// consumes only one match for the RPC across retries.
 			if _, err := cl.test.ClearBoundaryRules(t.Context(), &osmiav1.ClearBoundaryRulesRequest{}); err != nil {
 				t.Fatalf("ClearBoundaryRules: %v", err)
 			}

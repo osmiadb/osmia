@@ -1,6 +1,7 @@
 package txn
 
 import (
+	"context"
 	"errors"
 	"iter"
 	"slices"
@@ -266,19 +267,38 @@ func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version, 
 	return req, nil
 }
 
-// addRecord adds to req the mark of the record of the idempotency key of t,
-// and the key of the record to the writes of req, when t has a record. When
-// the operations of req on the Streams have events, req has the Finalize of
-// t in place of the mark: it completes the results of t, and writes the
-// record with them.
+// addRecord adds to req the idempotency record of t and any commit-time event
+// completion registered via CompleteEmits. When req carries an emitting stream
+// operation and t has a completion hook, req.EmitCompletion is set (wrapping
+// the idempotency record with CompleteEmitRecord when present, else
+// CompleteEmitResults). Otherwise req.EmitCompletion stays None and any
+// idempotency record is appended directly to req.Marks. Whenever t has a
+// record, its key is appended to req.Writes.
 func (t *Tx) addRecord(req *commitrequest.Request, causedBy [][16]byte) {
-	rec, ok := t.idem.mark.Get()
-	if hasEmit(req.StreamOps) {
-		req.Finalize = t.finalize(causedBy)
-	} else if ok {
-		req.Marks = append(req.Marks, rec)
+	rec, hasRec := t.idem.mark.Get()
+	if hook, hasHook := t.events.complete.Get(); hasHook && hasEmit(req.StreamOps) {
+		if hasRec {
+			req.EmitCompletion = opt.Some(commitrequest.CompleteEmitRecord(rec, func(ctx context.Context, ae commitrequest.AssignedEmits) ([]byte, error) {
+				if err := hook.complete(ctx, ae, causedBy); err != nil {
+					return nil, err
+				}
+				if hook.response != nil {
+					return hook.response()
+				}
+				return rec.Suffix, nil
+			}))
+		} else {
+			req.EmitCompletion = opt.Some(commitrequest.CompleteEmitResults(func(ctx context.Context, ae commitrequest.AssignedEmits) error {
+				return hook.complete(ctx, ae, causedBy)
+			}))
+		}
+	} else {
+		req.EmitCompletion = opt.None[commitrequest.EmitCompletion]()
+		if hasRec {
+			req.Marks = append(req.Marks, rec)
+		}
 	}
-	if ok {
+	if hasRec {
 		req.Writes = append(req.Writes, commitrequest.Point(rec.Key))
 	}
 }

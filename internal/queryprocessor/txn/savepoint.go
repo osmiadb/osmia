@@ -70,7 +70,7 @@ type Savepoint struct {
 	eventsOpsLen   int
 	eventsEmits    int
 	eventsBytes    int64
-	eventsFinish   func(commitrequest.Finalized, [][16]byte) error
+	eventsComplete opt.Val[emitCompletionHook]
 	outbox         map[string]outboxUndo
 	named          map[string]namedUndo
 	addedCanceled  []string
@@ -145,7 +145,7 @@ func (t *Tx) Savepoint() (*Savepoint, error) {
 		eventsOpsLen:     len(t.events.ops),
 		eventsEmits:      t.events.emits,
 		eventsBytes:      t.events.bytes,
-		eventsFinish:     t.events.finish,
+		eventsComplete:   t.events.complete,
 		counterOrderLen:  len(t.alloc.counterOrder),
 	}
 	t.sp = s
@@ -369,7 +369,7 @@ func (s *Savepoint) rollbackEvents(t *Tx) {
 	ev.ops = ev.ops[:s.eventsOpsLen]
 	ev.emits = s.eventsEmits
 	ev.bytes = s.eventsBytes
-	ev.finish = s.eventsFinish
+	ev.complete = s.eventsComplete
 	for k, u := range s.outbox {
 		if u.existed {
 			ev.outbox[k] = u.val

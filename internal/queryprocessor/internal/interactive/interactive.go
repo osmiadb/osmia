@@ -859,12 +859,7 @@ func (it *Session[S]) writeRecord(privBytes []byte) error {
 	if err != nil {
 		return err
 	}
-	txAcct := it.tx.Account()
-	accounted := len(k.privBytes) + len(response)
-	completed := func() ([]byte, error) {
-		return idempotency.FinalizeResponse(txAcct, k.record, k.fence, k.privBytes, &accounted, &k.size, k.Response)
-	}
-	if err := it.tx.Record(idempotency.RecordMark(k.record, idempotency.RecordOfTransaction, k.fence, k.Hash, k.TTL, k.privBytes, response), completed); err != nil {
+	if err := it.tx.Record(idempotency.RecordMark(k.record, idempotency.RecordOfTransaction, k.fence, k.Hash, k.TTL, k.privBytes, response)); err != nil {
 		return err
 	}
 	k.size = idempotency.RecordSize(k.record, response, k.fence, k.privBytes)

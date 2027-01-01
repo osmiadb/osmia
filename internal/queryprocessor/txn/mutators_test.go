@@ -86,7 +86,7 @@ func TestEveryTxMutatorReturnsTxTooLargeImmediately(t *testing.T) {
 		{"SetBitmapBit", func(_ *testing.T, tx *Tx) error { return tx.SetBitmapBit(chunkKey, 1) }},
 		{"ClearBitmapBit", func(_ *testing.T, tx *Tx) error { return tx.ClearBitmapBit(chunkKey, 1) }},
 		{"Record", func(_ *testing.T, tx *Tx) error {
-			return tx.Record(commitrequest.Mark{Key: []byte("\x05\x00k"), Value: commitrequest.LeaderTime}, nil)
+			return tx.Record(commitrequest.Mark{Key: []byte("\x05\x00k"), Value: commitrequest.LeaderTime})
 		}},
 		{"TakeNumber", func(_ *testing.T, tx *Tx) error {
 			_, err := tx.TakeNumber(autoMark, 100)

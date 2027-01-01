@@ -302,11 +302,12 @@ type Result struct {
 	PrevPageToken string
 	// Complete, when it is not nil, completes Rows with the values that the
 	// commit gives the events of the statement, such as their seq and
-	// caused_by. The commit calls it with what the Adjudicator gave each
-	// event of the transaction, in the order of the events, and the
+	// caused_by. The commit calls it with the commit context, what the
+	// Adjudicator gave each event of the transaction in event order, and the
 	// deduplicated settled event IDs in first-settlement order, before the
-	// result returns.
-	Complete func(emits []commitrequest.AssignedEmit, causedBy [][16]byte) error
+	// result returns. It returns the work units counted during completion,
+	// including when it returns an error.
+	Complete func(ctx context.Context, emits []commitrequest.AssignedEmit, causedBy [][16]byte) (lateUnits int, err error)
 	// RowErrors holds the failure of each input row that the statement
 	// skipped with ON ROW ERROR SKIP, in the order of the rows.
 	RowErrors []dberr.RowError

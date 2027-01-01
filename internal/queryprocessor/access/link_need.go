@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/cells"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
@@ -227,7 +228,18 @@ func ScanReverseKV(tx source.ScanSource, acct *account.Statement, t codec.Table,
 func ScanBitmapKV(tx source.ScanSource, acct *account.Statement, t codec.Table, need codec.Need, opts BitmapScanOptions, fn func(row codec.KVRow, size int) (bool, error)) error {
 	opts.Columns = nil
 	opts.Columnar = nil
-	return scanBitmap(tx, acct, t, need, opts, kvRowSink{fn: fn})
+	return scanBitmap(tx, acct, t, need, opts, pkOrderOpts{}, kvRowSink{fn: fn})
+}
+
+// ScanBitmapKVByPK reads table_row KV entries matching opts in ascending
+// primary-key order, skipping rows with PK <= afterPK when set. For small
+// bitmap matches on a full primary-key range without lazy links, it resolves
+// and sorts PKs via row_id_map so reads scale with the matches rather than
+// total table size.
+func ScanBitmapKVByPK(tx source.ScanSource, acct *account.Statement, t codec.Table, need codec.Need, opts BitmapScanOptions, afterPK opt.Val[[]byte], fn func(row codec.KVRow, size int) (bool, error)) error {
+	opts.Columns = nil
+	opts.Columnar = nil
+	return scanBitmap(tx, acct, t, need, opts, pkOrderOpts{sortSmall: true, afterPK: afterPK}, kvRowSink{fn: fn})
 }
 
 // ScanBitmapPageKV reads table_row KV entries in bitmap index order and passes

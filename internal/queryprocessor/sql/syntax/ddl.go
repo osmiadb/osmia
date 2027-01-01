@@ -98,7 +98,7 @@ func (p *parser) constraint(at int, name *Ident) *Constraint {
 }
 
 // columnDef parses <column> <type> [DEFAULT <expression> | AUTO_INCREMENT |
-// AS (<expression>) STORED] [TTL (<expression>) SET <expression>].
+// AS (<expression>) STORED].
 func (p *parser) columnDef() *ColumnDef {
 	c := &ColumnDef{Name: p.ident("the name of a column or a constraint")}
 	c.Type = p.typ()
@@ -115,7 +115,6 @@ func (p *parser) columnDef() *ColumnDef {
 		p.expect(tRParen)
 		p.expectKeyword("STORED")
 	}
-	parseColumnTTL(p, c)
 	return c
 }
 

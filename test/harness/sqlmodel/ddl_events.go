@@ -416,7 +416,7 @@ func (e *EventBatch) Alter(
 	case syntax.AlterAddColumn, syntax.AlterDropColumn, syntax.AlterRenameColumn,
 		syntax.AlterSetDefault, syntax.AlterDropDefault, syntax.AlterSetDataType,
 		syntax.AlterDropExpression, syntax.AlterAddField, syntax.AlterRenameField,
-		syntax.AlterDropField, syntax.AlterSetColumnTTL, syntax.AlterDropColumnTTL,
+		syntax.AlterDropField,
 		syntax.AlterAddIndex, syntax.AlterDropIndex, syntax.AlterRebuildIndex,
 		syntax.AlterDropConstraint, syntax.AlterRebuildConstraint,
 		syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterAddLink, syntax.AlterDropLink:

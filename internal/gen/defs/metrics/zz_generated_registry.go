@@ -84,7 +84,7 @@ func (c labeledFuncCollector) Collect(ch chan<- prometheus.Metric) {
 
 // Items returns the items of the list, in the order of the list.
 func Items() []Item {
-	return []Item{OsmiaBuildInfo, OsmiaLogWriteFailuresTotal, OsmiaDiskFreeBytes, OsmiaDiskWriteStopBytes, OsmiaDiskSpaceLow, OsmiaBackupPendingWalBytes, OsmiaBackupLagSeconds, OsmiaBackupHalted, OsmiaBackupUnrestorable, OsmiaClusterNodeHealthy, OsmiaShards, OsmiaShardEpoch, OsmiaShardSplitInProgress, OsmiaCatalogVersion, OsmiaCatalogSyncLagVersions, OsmiaCommitlogFsyncDurationSeconds, OsmiaCommitlogGroupSize, OsmiaRpcRequestsTotal, OsmiaRpcRequestDurationSeconds, OsmiaTxCommitsTotal, OsmiaTxConflictsTotal, OsmiaTxCommitDurationSeconds, OsmiaTxHistoryBytes, OsmiaTxHistoryLimitConflictsTotal, OsmiaQueriesActive, OsmiaHeavyStatementSeats, OsmiaHeavyStatementsRunning, OsmiaHeavyStatementsWaiting, OsmiaHeavyStatementWaitSeconds, OsmiaStatementStatsPeriodPairs, OsmiaStatementStatsBytes, OsmiaTenantStatsPeriodTenants, OsmiaTenantStatsBytes, OsmiaSnapshotOldestAgeSeconds, OsmiaCatalogVersions, OsmiaCatalogBytes, OsmiaIdempotencyRecords, OsmiaIdempotencyRecordBytes, OsmiaJobs, OsmiaJobRecordsBytes, OsmiaFencedTenants, OsmiaOutboxPaused, OsmiaBackgroundPaused, OsmiaOutboxPendingEvents, OsmiaOutboxPendingBytes, OsmiaOutboxOldestAgeSeconds, OsmiaOutboxDeliveredEventsTotal, OsmiaOutboxDiscardedEventsTotal, OsmiaTableRows, OsmiaTableSizeBytes, OsmiaTableTtlDeletedRowsTotal, OsmiaTableTtlClearedColumnsTotal, OsmiaTableTtlSkippedRowsTotal, OsmiaTableTtlOldestOverdueSeconds, OsmiaBufferEvents, OsmiaBufferSizeBytes, OsmiaBufferMaxSizeBytes, OsmiaEmittedEventsTotal, OsmiaScheduleOverdueSeconds, OsmiaScheduleSkippedTotal, OsmiaDeliveryWorkers, OsmiaDeliveryPendingEvents, OsmiaDeliveryInflightEvents, OsmiaDeliveryOldestPendingAgeSeconds, OsmiaDeliveryBlockedOrderingKeys, OsmiaDeliveryPaused, OsmiaDeliveredEventsTotal, OsmiaSettledEventsTotal, OsmiaWatchesActive, OsmiaWatchReadRecordBytes, OsmiaWatchEventsTotal, OsmiaConsumeStreamsActive, OsmiaCloneStreamsActive, OsmiaExpiredDeliveriesTotal, OsmiaConsumerDroppedUnconsumedEventsTotal, OsmiaDeadLetteredEventsTotal, OsmiaDeadLetterEvents, OsmiaDeadLetterSizeBytes, OsmiaDeadLetterDroppedEventsTotal, OsmiaRedrivenEventsTotal, OsmiaMemoryLimitBytes, OsmiaMemoryBytes, OsmiaCheckpointPendingWalBytes, OsmiaAuthFailuresTotal, OsmiaTlsCertificateExpiryTimestampSeconds, ProcessStartTimeSeconds, ProcessCpuSecondsTotal, ProcessResidentMemoryBytes, ProcessOpenFds, ProcessMaxFds, OsmiaStorageWriteBufferBytes, OsmiaStorageWriteStallSecondsTotal, OsmiaStorageWriteBufferRangeDeletions, OsmiaStorageLevel0Runs, OsmiaStorageMergePendingBytes, OsmiaStorageExtraSlices, OsmiaStorageManifestBytes, OsmiaStorageStepBytesTotal, OsmiaStoragePinnedBytes, OsmiaStorageCacheBytes, OsmiaStorageOpenFiles, OsmiaStorageDeletedDataOldestAgeSeconds, OsmiaStorageDeletedDataFiles, OsmiaStorageValueGarbageBytes, OsmiaStorageFiles, OsmiaColumnarSizeBytes, OsmiaColumnarParts, OsmiaColumnarPinnedBytes, OsmiaColumnarCacheBytes, OsmiaColumnarStepBytesTotal, OsmiaColumnarDeletedDataParts, OsmiaColumnarDeletedDataOldestAgeSeconds, OsmiaStorageUnverifiedOldestAgeSeconds, OsmiaTestBoundaryRules}
+	return []Item{OsmiaBuildInfo, OsmiaLogWriteFailuresTotal, OsmiaDiskFreeBytes, OsmiaDiskWriteStopBytes, OsmiaDiskSpaceLow, OsmiaBackupPendingWalBytes, OsmiaBackupLagSeconds, OsmiaBackupHalted, OsmiaBackupUnrestorable, OsmiaClusterNodeHealthy, OsmiaShards, OsmiaShardEpoch, OsmiaShardSplitInProgress, OsmiaCatalogVersion, OsmiaCatalogSyncLagVersions, OsmiaCommitlogFsyncDurationSeconds, OsmiaCommitlogGroupSize, OsmiaRpcRequestsTotal, OsmiaRpcRequestDurationSeconds, OsmiaTxCommitsTotal, OsmiaTxConflictsTotal, OsmiaTxCommitDurationSeconds, OsmiaTxHistoryBytes, OsmiaTxHistoryLimitConflictsTotal, OsmiaQueriesActive, OsmiaHeavyStatementSeats, OsmiaHeavyStatementsRunning, OsmiaHeavyStatementsWaiting, OsmiaHeavyStatementWaitSeconds, OsmiaStatementStatsPeriodPairs, OsmiaStatementStatsBytes, OsmiaTenantStatsPeriodTenants, OsmiaTenantStatsBytes, OsmiaSnapshotOldestAgeSeconds, OsmiaCatalogVersions, OsmiaCatalogBytes, OsmiaIdempotencyRecords, OsmiaIdempotencyRecordBytes, OsmiaJobs, OsmiaJobRecordsBytes, OsmiaFencedTenants, OsmiaOutboxPaused, OsmiaBackgroundPaused, OsmiaOutboxPendingEvents, OsmiaOutboxPendingBytes, OsmiaOutboxOldestAgeSeconds, OsmiaOutboxDeliveredEventsTotal, OsmiaOutboxDiscardedEventsTotal, OsmiaTableRows, OsmiaTableSizeBytes, OsmiaTableTtlDeletedRowsTotal, OsmiaTableTtlSkippedRowsTotal, OsmiaTableTtlOldestOverdueSeconds, OsmiaBufferEvents, OsmiaBufferSizeBytes, OsmiaBufferMaxSizeBytes, OsmiaEmittedEventsTotal, OsmiaScheduleOverdueSeconds, OsmiaScheduleSkippedTotal, OsmiaDeliveryWorkers, OsmiaDeliveryPendingEvents, OsmiaDeliveryInflightEvents, OsmiaDeliveryOldestPendingAgeSeconds, OsmiaDeliveryBlockedOrderingKeys, OsmiaDeliveryPaused, OsmiaDeliveredEventsTotal, OsmiaSettledEventsTotal, OsmiaWatchesActive, OsmiaWatchReadRecordBytes, OsmiaWatchEventsTotal, OsmiaConsumeStreamsActive, OsmiaCloneStreamsActive, OsmiaExpiredDeliveriesTotal, OsmiaConsumerDroppedUnconsumedEventsTotal, OsmiaDeadLetteredEventsTotal, OsmiaDeadLetterEvents, OsmiaDeadLetterSizeBytes, OsmiaDeadLetterDroppedEventsTotal, OsmiaRedrivenEventsTotal, OsmiaMemoryLimitBytes, OsmiaMemoryBytes, OsmiaCheckpointPendingWalBytes, OsmiaAuthFailuresTotal, OsmiaTlsCertificateExpiryTimestampSeconds, ProcessStartTimeSeconds, ProcessCpuSecondsTotal, ProcessResidentMemoryBytes, ProcessOpenFds, ProcessMaxFds, OsmiaStorageWriteBufferBytes, OsmiaStorageWriteStallSecondsTotal, OsmiaStorageWriteBufferRangeDeletions, OsmiaStorageLevel0Runs, OsmiaStorageMergePendingBytes, OsmiaStorageExtraSlices, OsmiaStorageManifestBytes, OsmiaStorageStepBytesTotal, OsmiaStoragePinnedBytes, OsmiaStorageCacheBytes, OsmiaStorageOpenFiles, OsmiaStorageDeletedDataOldestAgeSeconds, OsmiaStorageDeletedDataFiles, OsmiaStorageValueGarbageBytes, OsmiaStorageFiles, OsmiaColumnarSizeBytes, OsmiaColumnarParts, OsmiaColumnarPinnedBytes, OsmiaColumnarCacheBytes, OsmiaColumnarStepBytesTotal, OsmiaColumnarDeletedDataParts, OsmiaColumnarDeletedDataOldestAgeSeconds, OsmiaStorageUnverifiedOldestAgeSeconds, OsmiaTestBoundaryRules}
 }
 
 // OsmiaBuildInfoMetric is the gauge osmia_build_info in a Registry.
@@ -1530,44 +1530,6 @@ func (r *Registry) RegisterOsmiaTableTtlDeletedRowsTotalFunc(f func(add func(sha
 	}})
 }
 
-// OsmiaTableTtlClearedColumnsTotalMetric is the counter osmia_table_ttl_cleared_columns_total in a Registry.
-type OsmiaTableTtlClearedColumnsTotalMetric struct {
-	v *prometheus.CounterVec
-}
-
-// RegisterOsmiaTableTtlClearedColumnsTotal registers the counter osmia_table_ttl_cleared_columns_total in r.
-// It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaTableTtlClearedColumnsTotal() (*OsmiaTableTtlClearedColumnsTotalMetric, error) {
-	v := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "osmia_table_ttl_cleared_columns_total", Help: "The number of column values replaced by table column TTL"}, []string{"shard_id", "schema_name", "table_name", "column_name"})
-	if err := r.reg.Register(v); err != nil {
-		return nil, err
-	}
-	return &OsmiaTableTtlClearedColumnsTotalMetric{v: v}, nil
-}
-
-// Inc adds 1 to the series with the labels.
-func (m *OsmiaTableTtlClearedColumnsTotalMetric) Inc(shardID, schemaName, tableName, columnName string) {
-	m.v.WithLabelValues(shardID, schemaName, tableName, columnName).Inc()
-}
-
-// Add adds n to the series with the labels. n must not be negative.
-func (m *OsmiaTableTtlClearedColumnsTotalMetric) Add(shardID, schemaName, tableName, columnName string, n float64) {
-	m.v.WithLabelValues(shardID, schemaName, tableName, columnName).Add(n)
-}
-
-// RegisterOsmiaTableTtlClearedColumnsTotalFunc registers the counter osmia_table_ttl_cleared_columns_total in r.
-// Each time r collects the metric, f calls add once for each series, with the
-// labels and the value, which must never decrease.
-// When f fails, r cannot collect the metric.
-// It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaTableTtlClearedColumnsTotalFunc(f func(add func(shardID, schemaName, tableName, columnName string, n float64)) error) error {
-	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_table_ttl_cleared_columns_total", "The number of column values replaced by table column TTL", []string{"shard_id", "schema_name", "table_name", "column_name"}, nil), typ: prometheus.CounterValue, f: func(add func(float64, ...string)) error {
-		return f(func(shardID, schemaName, tableName, columnName string, n float64) {
-			add(n, shardID, schemaName, tableName, columnName)
-		})
-	}})
-}
-
 // OsmiaTableTtlSkippedRowsTotalMetric is the counter osmia_table_ttl_skipped_rows_total in a Registry.
 type OsmiaTableTtlSkippedRowsTotalMetric struct {
 	v *prometheus.CounterVec
@@ -1576,7 +1538,7 @@ type OsmiaTableTtlSkippedRowsTotalMetric struct {
 // RegisterOsmiaTableTtlSkippedRowsTotal registers the counter osmia_table_ttl_skipped_rows_total in r.
 // It fails when r has the metric already.
 func (r *Registry) RegisterOsmiaTableTtlSkippedRowsTotal() (*OsmiaTableTtlSkippedRowsTotalMetric, error) {
-	v := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "osmia_table_ttl_skipped_rows_total", Help: "The number of rows skipped by table TTL. `reason` is `value_out_of_range`, `check_violation`, `unique_violation`, `not_null_violation`, `size_limit_exceeded`, `shared_data_size`, `buffer_full`, `division_by_zero`, `invalid_value`, or `dependents_exist`"}, []string{"shard_id", "schema_name", "table_name", "reason"})
+	v := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "osmia_table_ttl_skipped_rows_total", Help: "The number of rows skipped by table TTL. `reason` is `value_out_of_range`, `not_null_violation`, `size_limit_exceeded`, `division_by_zero`, or `invalid_value`"}, []string{"shard_id", "schema_name", "table_name", "reason"})
 	if err := r.reg.Register(v); err != nil {
 		return nil, err
 	}
@@ -1599,7 +1561,7 @@ func (m *OsmiaTableTtlSkippedRowsTotalMetric) Add(shardID, schemaName, tableName
 // When f fails, r cannot collect the metric.
 // It fails when r has the metric already.
 func (r *Registry) RegisterOsmiaTableTtlSkippedRowsTotalFunc(f func(add func(shardID, schemaName, tableName, reason string, n float64)) error) error {
-	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_table_ttl_skipped_rows_total", "The number of rows skipped by table TTL. `reason` is `value_out_of_range`, `check_violation`, `unique_violation`, `not_null_violation`, `size_limit_exceeded`, `shared_data_size`, `buffer_full`, `division_by_zero`, `invalid_value`, or `dependents_exist`", []string{"shard_id", "schema_name", "table_name", "reason"}, nil), typ: prometheus.CounterValue, f: func(add func(float64, ...string)) error {
+	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_table_ttl_skipped_rows_total", "The number of rows skipped by table TTL. `reason` is `value_out_of_range`, `not_null_violation`, `size_limit_exceeded`, `division_by_zero`, or `invalid_value`", []string{"shard_id", "schema_name", "table_name", "reason"}, nil), typ: prometheus.CounterValue, f: func(add func(float64, ...string)) error {
 		return f(func(shardID, schemaName, tableName, reason string, n float64) {
 			add(n, shardID, schemaName, tableName, reason)
 		})
@@ -1614,7 +1576,7 @@ type OsmiaTableTtlOldestOverdueSecondsMetric struct {
 // RegisterOsmiaTableTtlOldestOverdueSeconds registers the gauge osmia_table_ttl_oldest_overdue_seconds in r.
 // It fails when r has the metric already.
 func (r *Registry) RegisterOsmiaTableTtlOldestOverdueSeconds() (*OsmiaTableTtlOldestOverdueSecondsMetric, error) {
-	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_table_ttl_oldest_overdue_seconds", Help: "The age of the oldest overdue row or column TTL deadline not yet applied. 0 when none is overdue"}, []string{"shard_id", "schema_name", "table_name"})
+	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_table_ttl_oldest_overdue_seconds", Help: "The age of the oldest overdue row TTL deadline not yet applied. 0 when none is overdue"}, []string{"shard_id", "schema_name", "table_name"})
 	if err := r.reg.Register(v); err != nil {
 		return nil, err
 	}
@@ -1632,7 +1594,7 @@ func (m *OsmiaTableTtlOldestOverdueSecondsMetric) Set(shardID, schemaName, table
 // When f fails, r cannot collect the metric.
 // It fails when r has the metric already.
 func (r *Registry) RegisterOsmiaTableTtlOldestOverdueSecondsFunc(f func(add func(shardID, schemaName, tableName string, n float64)) error) error {
-	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_table_ttl_oldest_overdue_seconds", "The age of the oldest overdue row or column TTL deadline not yet applied. 0 when none is overdue", []string{"shard_id", "schema_name", "table_name"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
+	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_table_ttl_oldest_overdue_seconds", "The age of the oldest overdue row TTL deadline not yet applied. 0 when none is overdue", []string{"shard_id", "schema_name", "table_name"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
 		return f(func(shardID, schemaName, tableName string, n float64) { add(n, shardID, schemaName, tableName) })
 	}})
 }

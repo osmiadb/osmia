@@ -8,7 +8,6 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -309,48 +308,6 @@ func uniqueKeys(tbl *catalog.Table, typed []types.Value) (map[string]catalog.Sch
 	}
 	for i, k := range ks {
 		out[string(k)] = tbl.Uniques[i].Stage
-	}
-	return out, nil
-}
-
-// logicalUniqueKeys returns one key per StagePublic UNIQUE constraint whose
-// constrained columns are all non-NULL, omitting the row primary key so
-// distinct rows carrying the same tuple collide.
-func logicalUniqueKeys(tbl *catalog.Table, kt keyspace.Tenant, typed []types.Value) ([]string, error) {
-	if typed == nil || len(tbl.Uniques) == 0 {
-		return nil, nil
-	}
-	var out []string
-	for _, u := range tbl.Uniques {
-		if u.Stage != catalog.StagePublic {
-			continue
-		}
-		vals := make([]tablekey.EntryValue, len(u.Columns))
-		hasNull := false
-		for i, cid := range u.Columns {
-			col, err := codec.EntryColumnOf(tbl, cid)
-			if err != nil {
-				return nil, fmt.Errorf("unique constraint %q of table %d: %w", u.Name, tbl.ID, err)
-			}
-			v := typed[col.Pos]
-			if v.IsNull() {
-				hasNull = true
-				break
-			}
-			kv, err := codec.KeyValue(col.Typ, v)
-			if err != nil {
-				return nil, fmt.Errorf("unique constraint %q of table %d: %w", u.Name, tbl.ID, err)
-			}
-			vals[i] = tablekey.EntryOf(kv, false)
-		}
-		if hasNull {
-			continue
-		}
-		k, err := tablekey.UniqueEntryKey(tbl.ID, u.ID, kt, vals, nil)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, string(k))
 	}
 	return out, nil
 }

@@ -61,13 +61,10 @@ func TestRunFaultsTableTTLExpireBeforeDeadline(t *testing.T) {
 			lives:      []serverLife{{load: true, bootClock: clockAt{at: t0}, control: true}},
 			includeTTL: true,
 			script: func(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
-				rowSpec := workload.PlanTTLOp(workload.TTLOpRowDelete, "", 101, future, "")
-				colSpec := workload.PlanTTLOp(workload.TTLOpColumnUpdate, "", 102, "", future)
+				rowSpec := workload.PlanTTLOp(workload.TTLOpRowDelete, "", 101, future)
 				rowOp := workload.ExecuteTxOp("", p.Marked([]history.Step{{SQL: rowSpec.SQL, Params: rowSpec.Params}})...)
 				rowOp.MinLatestCatalog = true
-				colOp := workload.ExecuteTxOp("", p.Marked([]history.Step{{SQL: colSpec.SQL, Params: colSpec.Params}})...)
-				colOp.MinLatestCatalog = true
-				return []workload.TxOp{rowOp, colOp}
+				return []workload.TxOp{rowOp}
 			},
 			drive: func(ctx context.Context, srv scriptServer) error {
 				client, err := newServerClient(srv.addr, history.EntryGRPC, srv.auth)
@@ -136,7 +133,7 @@ func TestRunFaultsTableTTLSkipFenceCheck(t *testing.T) {
 					msg, _ := end.Error.Get()
 					return fmt.Errorf("FENCE TENANT failed: outcome=%s reason=%s error=%s", end.Outcome, reason, msg)
 				}
-				insSpec := workload.PlanTTLOp(workload.TTLOpFenceInsert, tn, 201, past, past)
+				insSpec := workload.PlanTTLOp(workload.TTLOpFenceInsert, tn, 201, past)
 				insOp := workload.ExecuteTxOp(tn, history.Step{SQL: insSpec.SQL, Params: insSpec.Params}, workload.MarkerStepIn(tn, nextMark))
 				insOp.FenceToken = tok
 				insOp.MinLatestCatalog = true

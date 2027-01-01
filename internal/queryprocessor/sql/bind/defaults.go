@@ -55,7 +55,7 @@ type exprRule struct {
 	// the row that the expression reads.
 	reads *ColumnSet
 	// allowLinks is true when the expression may traverse declared LINKs
-	// (row and column TTL expiration expressions).
+	// (row TTL expiration expressions).
 	allowLinks bool
 	// onLinkStep records a traversed LINK hop target when allowLinks is true.
 	onLinkStep func(schema, object string, target *catalog.Table, pathIdent dberr.Ident) error

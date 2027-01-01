@@ -21,7 +21,7 @@ CREATE TOKEN ISSUER <発行元> FOR <issuer文字列リテラル> SET <項目> =
 ALTER TOKEN ISSUER <発行元> SET <項目> = <値>, ...;
 ```
 
-* DDL は 3 層構造に従う。(1) `(...)` 内の構造要素（列、`ADD` / `DROP` / `RENAME` / `ALTER COLUMN`、列の `TTL (<式>) SET <値>`、制約、リンク、索引）、(2) 閉じ括弧の後のスコープ・対象句（`ON <stream>`、`START AT ...`、`FOR '<issuer>'`、`TENANT KEY (<列>)`、`SHARED`）、(3) 括弧なしの `SET <列> = <式>, ...`（`CREATE` と `ALTER` の両方で使い、`system.*` の設定列と 1 対 1 に対応する。`WITH` は CTE の `WITH name AS (...)` 専用とする）。
+* DDL は 3 層構造に従う。(1) `(...)` 内の構造要素（列、`ADD` / `DROP` / `RENAME` / `ALTER COLUMN`、制約、リンク、索引）、(2) 閉じ括弧の後のスコープ・対象句（`ON <stream>`、`START AT ...`、`FOR '<issuer>'`、`TENANT KEY (<列>)`、`SHARED`）、(3) 括弧なしの `SET <列> = <式>, ...`（`CREATE` と `ALTER` の両方で使い、`system.*` の設定列と 1 対 1 に対応する。`WITH` は CTE の `WITH name AS (...)` 専用とする）。
 * 作成する文でも変更する文でも、括弧なしの `SET <項目> = <値>, ...` を書く（空の `SET` と `SET <項目> = DEFAULT` は `SQL_SYNTAX` とする）。`WITH (...)` や括弧付きの `SET (...)` も `SQL_SYNTAX` とする。作成時に書かなかった項目は、既定値になる。項目を 1 つも書かない場合は、`SET` ごと省く（必須項目を持たないテーブル、Stream、Queue、Consumer に限る。必須項目を持つ Schedule、トークン、トークン発行元では `SET` を必須とする）。
 * 変更する文では、Meta Shard の `ExecuteCatalogTx` で即座に完了し、`START JOB` は付けられない（`ALTER ... SET` に `START JOB` を付けた場合は `INVALID_REQUEST`）。書かなかった項目は、変わらない。引用符なしの設定名は小文字に畳み込んで照合し、二重引用符付き `"..."` は大文字・小文字を区別して照合する。
 * 知らない項目、適用できない項目、または同じ項目の重複を書いた場合は、エラー（`INVALID_REQUEST`）とする。
@@ -67,7 +67,7 @@ ALTER QUEUE <queue> <操作>;
 | `<操作>` | 内容 |
 | --- | --- |
 | `ADD COLUMN <列の定義>` | 列を足す。`<列の定義>` はそれぞれの `CREATE` 文と同じ |
-| `DROP COLUMN <列>` | 列を消す（テーブルでは、その列自身に設定された単一列索引と列の `TTL` も一緒に消す） |
+| `DROP COLUMN <列>` | 列を消す（テーブルでは、その列自身に設定された単一列索引も一緒に消す） |
 | `RENAME TO <名前>` | テーブル、Stream、または Queue の名前を変える |
 | `RENAME COLUMN <列> TO <名前>` | 列の名前を変える |
 | `ALTER COLUMN <列> SET DEFAULT <式>` | 既定値を変える |
@@ -81,15 +81,13 @@ ALTER QUEUE <queue> <操作>;
 | `DROP INDEX (<列>)` | 単一列の索引を消す（`ALTER TABLE` のみ。非主キー前方一致の `LINK ... ENFORCED` が必要としている列では `DEPENDENTS_EXIST`。[リンクと索引](tables.ja.md#リンクと索引)） |
 | `REBUILD INDEX (<列>)` | 単一列の索引を、最新のキーの符号化の版で作り直す（`ALTER TABLE` のみ） |
 | `ADD LINK <リンク名> (<列>, ...) TO <テーブル> [(<列>, ...)] [ENFORCED]` | リンクを足す（既定の `LINK` はテーブル・Stream・Queue 共通、`ENFORCED` は同一書き込みシャードのテーブル間のみ。[リンク](tables.ja.md#リンク)） |
-| `DROP LINK <リンク名>` | リンクを消す（テーブル・Stream・Queue 共通。行または列の `TTL` の式がたどるリンクでは `DEPENDENTS_EXIST`） |
+| `DROP LINK <リンク名>` | リンクを消す（テーブル・Stream・Queue 共通。行の `TTL` の式がたどるリンクでは `DEPENDENTS_EXIST`） |
 | `ADD [CONSTRAINT <名前>] UNIQUE (<列>, ...)` | ユニーク制約を足す（`ALTER TABLE` のみ） |
 | `ADD [CONSTRAINT <名前>] CHECK (<条件>)` | `CHECK` 制約を足す |
 | `DROP CONSTRAINT <名前>` | 制約（テーブルではユニーク制約または `CHECK` 制約、Stream・Queue では `CHECK` 制約）を消す（リンクが指すユニーク制約では `DEPENDENTS_EXIST`。`objectType` は `"LINK"`、`objectName` は `<名前空間>.<テーブル>.<リンク名>`） |
 | `REBUILD CONSTRAINT <名前>` | ユニーク制約を、最新のキーの符号化の版で作り直す（`ALTER TABLE` のみ） |
-| `SET ttl = <timestamp式>` | テーブルの行の TTL を設定または変更する（`ALTER TABLE` のみ。強制リンクの対象のテーブルでは `DEPENDENTS_EXIST`。[行の TTL と列の TTL](tables.ja.md#行の-ttl-と列の-ttl)） |
+| `SET ttl = <timestamp式>` | テーブルの行の TTL を設定または変更する（`ALTER TABLE` のみ。強制リンクの対象のテーブルでは `DEPENDENTS_EXIST`。[行の TTL](tables.ja.md#行の-ttl)） |
 | `SET ttl = NULL` | テーブルの行の TTL を解除して無期限にする（`ALTER TABLE` のみ） |
-| `ALTER COLUMN <列> SET TTL (<timestamp式>) SET <式>` | テーブルの列の TTL を設定または変更する（`ALTER TABLE` のみ。[行の TTL と列の TTL](tables.ja.md#行の-ttl-と列の-ttl)） |
-| `ALTER COLUMN <列> DROP TTL` | テーブルの列の TTL を解除する（`ALTER TABLE` のみ） |
 
 * 1 つの `ALTER TABLE`、`ALTER STREAM`、または `ALTER QUEUE` に書ける操作は 1 つとする（`ALTER { STREAM | QUEUE } ... SET <項目> = <値>, ...` では設定項目を複数まとめて書ける）。
 * **Stream と Queue の変更（すべて物理書き換えなしの即時操作）：** Stream・Queue と DLQ のイベントは不変でありバックグラウンド書き換えジョブ（`START JOB ALTER ...`）を持たないため、`ALTER STREAM` および `ALTER QUEUE` では `.seg` や DLQ の書き換えを伴わずに即座に完了する操作だけを許可する（`START JOB` を付けた場合や対象外の操作を指定した場合は `INVALID_REQUEST`）。
@@ -111,7 +109,7 @@ ALTER QUEUE <queue> <操作>;
 | | 名目型と、その基底スカラー型の間の、`NULL` の可否を変えない変更（`B` ⇔ `M`、`Nullable(B)` ⇔ `Nullable(M)`。ただし `TENANT KEY` 列と、`STRING` ⇔ `STRING` 基底のテナント型のうち文字種制約が加わる向きを除く） | 行・イベントと索引を書き直さない。物理表現と順序が基底型と同一であるためである（[名目型](types.ja.md#名目型)）。`LINK` の構成列と対象主キー列の型の一致検査は、`ExecuteCatalogTx` の終わりで行う（[参照されている列](#参照されている列)） |
 | | 既定のリンクの追加（`ENFORCED` なしの `ADD LINK`） | 既存行・イベントの検査を行わず、テーブル・Stream・Queue のすべてで即座に終わる（`START JOB` は付けられない。なお、同じ `ExecuteCatalogTx` 内で新規作成した空のテーブルへの `ADD LINK ... ENFORCED` も、必要な構成列の `INDEX (<列>)` がそろっていれば即座に終わる） |
 | | リンクの削除（`DROP LINK`） | カタログからリンク定義を即座に消す（強制リンク `LINK ... ENFORCED` では参照検査も止まる。構成列の `INDEX (<列>)` は自動では消さない。[リンクと索引](tables.ja.md#リンクと索引)） |
-| | テーブル・Stream・Queue・列の名前の変更、既定値の変更、索引の削除、制約（`UNIQUE`・`CHECK`）の削除、テーブルの行と列の `TTL` の設定・変更・解除 | `TTL` の設定・変更は、既存の行をその場で書き換えず、バックグラウンドの期限切れ処理に任せる |
+| | テーブル・Stream・Queue・列の名前の変更、既定値の変更、索引の削除、制約（`UNIQUE`・`CHECK`）の削除、テーブルの行の `TTL` の設定・変更・解除 | `TTL` の設定・変更は、既存の行をその場で書き換えず、バックグラウンドの期限切れ処理に任せる |
 | | `NULL` を許すように変える（`STRING` を `Nullable(STRING)` にする。列に使えない `Nullable(Array(T))` と `Nullable(Map(K, V))` を除く。[`NULL`](types.ja.md#null)） | |
 | | `DECIMAL` の桁を広げる（`DECIMAL(12, 2)` を `DECIMAL(18, 2)` にする） | 小数点以下の桁数は変えられない。行・イベントと索引を書き直さないための符号化の規則は、[値の符号化](architecture.ja.md#値の符号化)にある |
 | | 生成列を普通の列に変える | 保存済みの値は、そのまま残る。以後の書き込みでは、式を適用しない。列に、値を直接書き込めるようになる |
@@ -142,22 +140,21 @@ ALTER QUEUE <queue> <操作>;
 
 ### 参照されている列
 
-列は、主キー、`TENANT KEY`、索引、リンク（`LINK`、`ENFORCED` を含む）、ユニーク制約、`CHECK` 制約、生成列の式、および行・列の `TTL` の式（リンクの先のテーブルの列を含む）から参照される（Stream と Queue の列は `LINK`、`CHECK` 制約、および生成列の式から参照される）。参照されている列への操作は、次のとおりとする。
+列は、主キー、`TENANT KEY`、索引、リンク（`LINK`、`ENFORCED` を含む）、ユニーク制約、`CHECK` 制約、生成列の式、および行の `TTL` の式（リンクの先のテーブルの列を含む）から参照される（Stream と Queue の列は `LINK`、`CHECK` 制約、および生成列の式から参照される）。参照されている列への操作は、次のとおりとする。
 
-| 操作 | 主キーの列、`TENANT KEY` の列 | リンク（`LINK`）、ユニーク制約、`CHECK` 制約、生成列、または他の列・テーブルの `TTL` の式が参照する列 |
+| 操作 | 主キーの列、`TENANT KEY` の列 | リンク（`LINK`）、ユニーク制約、`CHECK` 制約、生成列、またはテーブルの `TTL` の式が参照する列 |
 | --- | --- | --- |
 | `DROP COLUMN` | できない | エラー（`DEPENDENTS_EXIST`）とする。参照しているものを、先に削除する |
 | `RENAME COLUMN` | できる | できる。参照しているものは、名前を変えた列を参照し続ける |
-| 型の変更 | `TENANT KEY` の列は変えられない。それ以外は `NULL` を許すようには変えられない | 変更の後で、索引、リンク（対象の主キー列との型の一致。名目型とその基底スカラー型の間の `NULL` 可否を変えない切替は同じ DDL トランザクションの終わりで判定する）、生成列、`CHECK` 制約、または `TTL` の式・置換値が型の規則に合わなくなる場合は、エラー（`DEPENDENTS_EXIST`）とする |
+| 型の変更 | `TENANT KEY` の列は変えられない。それ以外は `NULL` を許すようには変えられない | 変更の後で、索引、リンク（対象の主キー列との型の一致。名目型とその基底スカラー型の間の `NULL` 可否を変えない切替は同じ DDL トランザクションの終わりで判定する）、生成列、`CHECK` 制約、または `TTL` の式が型の規則に合わなくなる場合は、エラー（`DEPENDENTS_EXIST`）とする |
 
-* 列を削除するときに、その列を参照しているリンク、制約、生成列、または他の列やテーブルの `TTL` を、自動では削除しない。複数の列にまたがるリンクやユニーク制約から、その列だけを外すこともしない。ただし、削除する列自身に設定された単一列索引および列の `TTL` は、列と一緒に削除する。
+* 列を削除するときに、その列を参照しているリンク、制約、生成列、またはテーブルの `TTL` を、自動では削除しない。複数の列にまたがるリンクやユニーク制約から、その列だけを外すこともしない。ただし、削除する列自身に設定された単一列索引は、列と一緒に削除する。
 * 参照しているものの削除と、列の削除は、同じトランザクションに書けば、同時に確定できる（[DDL とトランザクション](#ddl-とトランザクション)）。
 * `AUTO_INCREMENT` を宣言した列も、`NULL` を許すようには変えられない。
-* `SET NULL` を持つ列の `TTL` が設定された列を `NULL` を許さないように変える操作、および `UNIQUE` 制約の追加によって列の `TTL` の規則（[宣言の規則](tables.ja.md#宣言の規則)）に反することになる操作は、エラー（`DEPENDENTS_EXIST`）とする。
 * `DROP FIELD` と `RENAME FIELD` にも、`DROP COLUMN` と `RENAME COLUMN` の規則を適用する。フィールドを参照する `CHECK` 制約、生成列、または `TTL` の式がある場合、`DROP FIELD` はエラー（`DEPENDENTS_EXIST`）とする。`RENAME FIELD` の後も、それらは、名前を変えたフィールドを参照し続ける。
 * 他のテーブル・Stream・Queue のリンク（`ENFORCED` の有無を問わない）が指すキー（主キーまたはユニーク制約）の列の型の変更は、エラー（`DEPENDENTS_EXIST`）とする。ただし、名目型 `M` とその基底スカラー型 `B` の間の `NULL` の可否を変えない型変更については、1 つの `ExecuteCatalogTx` の中でキーの列とそれを指すすべての `LINK` 構成列を一緒に揃えられ、トランザクションが終わる時点で型が一致していなければエラー（`DEPENDENTS_EXIST`）とする。リンクの対象のテーブルと、そのキーの列の名前を変えても、リンクは、そのテーブルを指し続ける。
-* **`TTL` の式がたどるもの：** 行または列の `TTL` の式がたどるリンク、リンクの先のテーブル、およびリンクの先の列は、`ENFORCED` の有無にかかわらず、その `TTL` から参照される。それらの削除（`DROP LINK`、`DROP TABLE`、`DROP COLUMN`）と、式が型の規則に合わなくなる型の変更は、エラー（`DEPENDENTS_EXIST`、`objectType` は `"TABLE"`、`objectName` は `TTL` を持つテーブル）とする。先に行の `TTL` を `SET ttl = NULL`（列の `TTL` は `ALTER COLUMN ... DROP TTL`）するか変更すれば、同じ `ExecuteCatalogTx` で削除できる（[宣言の規則](tables.ja.md#宣言の規則)）。
-* **行の `TTL` と強制リンク：** 強制リンク（`LINK ... ENFORCED`）の対象のテーブルへの `SET ttl = <timestamp式>` はエラー（`DEPENDENTS_EXIST`、`objectType` は `"LINK"`、`objectName` は親を指している強制リンク）とし、行の `TTL` を持つテーブルを対象とする `ADD LINK ... ENFORCED` はエラー（`INVALID_REQUEST`）とする。列の `TTL` には、この制限はない。理由は [宣言の規則](tables.ja.md#宣言の規則)にある。
+* **`TTL` の式がたどるもの：** 行の `TTL` の式がたどるリンク、リンクの先のテーブル、およびリンクの先の列は、`ENFORCED` の有無にかかわらず、その `TTL` から参照される。それらの削除（`DROP LINK`、`DROP TABLE`、`DROP COLUMN`）と、式が型の規則に合わなくなる型の変更は、エラー（`DEPENDENTS_EXIST`、`objectType` は `"TABLE"`、`objectName` は `TTL` を持つテーブル）とする。先に行の `TTL` を `SET ttl = NULL` するか変更すれば、同じ `ExecuteCatalogTx` で削除できる（[宣言の規則](tables.ja.md#宣言の規則)）。
+* **行の `TTL` と強制リンク：** 強制リンク（`LINK ... ENFORCED`）の対象のテーブルへの `SET ttl = <timestamp式>` はエラー（`DEPENDENTS_EXIST`、`objectType` は `"LINK"`、`objectName` は親を指している強制リンク）とし、行の `TTL` を持つテーブルを対象とする `ADD LINK ... ENFORCED` はエラー（`INVALID_REQUEST`）とする。理由は [宣言の規則](tables.ja.md#宣言の規則)にある。
 
 ### 列の値を変換する
 

@@ -459,15 +459,7 @@ func eventTargetIn(events []eventTargetEntry, obj *syntax.ObjectName) (authz.Pri
 }
 
 func createTableHasTTL(s *syntax.CreateTable) bool {
-	if s.RowTTL.IsSome() {
-		return true
-	}
-	for _, c := range s.Columns {
-		if c != nil && (c.TTL != nil || c.TTLSet != nil) {
-			return true
-		}
-	}
-	return false
+	return s.RowTTL.IsSome()
 }
 
 func alterHasTTL(a *syntax.SchemaAlteration) bool {
@@ -475,14 +467,12 @@ func alterHasTTL(a *syntax.SchemaAlteration) bool {
 		return false
 	}
 	switch a.Action {
-	case syntax.AlterSetTTL, syntax.AlterSetColumnTTL:
+	case syntax.AlterSetTTL:
 		return true
-	case syntax.AlterAddColumn:
-		return a.ColumnDef != nil && (a.ColumnDef.TTL != nil || a.ColumnDef.TTLSet != nil)
-	case syntax.AlterDropColumn, syntax.AlterRenameTable, syntax.AlterRenameColumn,
+	case syntax.AlterAddColumn, syntax.AlterDropColumn, syntax.AlterRenameTable, syntax.AlterRenameColumn,
 		syntax.AlterSetDefault, syntax.AlterDropDefault, syntax.AlterSetDataType,
 		syntax.AlterDropExpression, syntax.AlterAddField, syntax.AlterRenameField,
-		syntax.AlterDropField, syntax.AlterDropColumnTTL, syntax.AlterAddIndex,
+		syntax.AlterDropField, syntax.AlterAddIndex,
 		syntax.AlterDropIndex, syntax.AlterRebuildIndex, syntax.AlterAddConstraint,
 		syntax.AlterDropConstraint, syntax.AlterRebuildConstraint, syntax.AlterDropTTL,
 		syntax.AlterAddLink, syntax.AlterDropLink:

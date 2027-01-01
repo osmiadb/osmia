@@ -282,11 +282,6 @@ func readColumns(c *Context, yield func(row systemviews.ColumnsRow[types.Value])
 				continue
 			}
 			ordinal++
-			ttlExpr, ttlSetExpr := types.Null(), types.Null()
-			if spec, ok := col.TTL.Get(); ok {
-				ttlExpr = types.StringValue(spec.Expr.SQL)
-				ttlSetExpr = types.StringValue(spec.SetExpr.SQL)
-			}
 			err := yield(systemviews.ColumnsRow[types.Value]{
 				SchemaName:      types.StringValue(schema),
 				ObjectType:      types.StringValue(kind.ObjectType()),
@@ -298,8 +293,6 @@ func readColumns(c *Context, yield func(row systemviews.ColumnsRow[types.Value])
 				DefaultExpr:     expression(col.Default),
 				GeneratedExpr:   expression(col.Generated),
 				AutoIncrement:   types.BoolValue(col.AutoIncrement),
-				TtlExpr:         ttlExpr,
-				TtlSetExpr:      ttlSetExpr,
 			})
 			if err != nil {
 				return err

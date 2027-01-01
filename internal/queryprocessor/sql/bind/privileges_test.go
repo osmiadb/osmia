@@ -661,12 +661,6 @@ func TestTTLLinkSelectRecordedOnBind(t *testing.T) {
 			wantErr: reasons.TypeMismatch,
 		},
 		{
-			name:    "CREATE TABLE column TTL",
-			sql:     "CREATE TABLE public.ttl_col (id INT64, pid INT64, memo STRING TTL (p.label) SET '', LINK p (pid) TO other.parent, PRIMARY KEY (id))",
-			want:    authz.PrivCreate,
-			wantErr: reasons.TypeMismatch,
-		},
-		{
 			name:    "ALTER TABLE SET ttl",
 			sql:     "ALTER TABLE public.child SET ttl = p.label",
 			want:    authz.PrivAlter,
@@ -681,18 +675,6 @@ func TestTTLLinkSelectRecordedOnBind(t *testing.T) {
 		{
 			name:    "ALTER TABLE SET ttl schema.table qualifier",
 			sql:     "ALTER TABLE public.child SET ttl = public.child.p.label",
-			want:    authz.PrivAlter,
-			wantErr: reasons.TypeMismatch,
-		},
-		{
-			name:    "ALTER TABLE ALTER COLUMN SET TTL",
-			sql:     "ALTER TABLE public.child ALTER COLUMN note SET TTL (p.label) SET ''",
-			want:    authz.PrivAlter,
-			wantErr: reasons.TypeMismatch,
-		},
-		{
-			name:    "ALTER TABLE ADD COLUMN TTL",
-			sql:     "ALTER TABLE public.child ADD COLUMN memo Nullable(STRING) TTL (p.label) SET ''",
 			want:    authz.PrivAlter,
 			wantErr: reasons.TypeMismatch,
 		},

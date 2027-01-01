@@ -202,7 +202,7 @@ func tenantKey(t *catalog.Table, s *syntax.CreateTable, full string) error {
 
 // checkTenantKeyColumnDef fails with INVALID_REQUEST when the column key of
 // TENANT KEY, among the columns cols of a statement, has DEFAULT,
-// AUTO_INCREMENT, a generated expression, or a TTL: each would give the
+// AUTO_INCREMENT, or a generated expression: each would give the
 // column a value that the statement that writes the row does not name, and
 // the column decides the tenant of the row. key is nil for a statement
 // without TENANT KEY. full is the name of the object with its namespace.
@@ -214,8 +214,8 @@ func checkTenantKeyColumnDef(cols []*syntax.ColumnDef, key *syntax.Ident, full s
 		if c.Name.Name != key.Name {
 			continue
 		}
-		if c.Default != nil || c.AutoIncrement || c.Generated != nil || c.TTL != nil {
-			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column %s of TENANT KEY of the table %s has DEFAULT, AUTO_INCREMENT, a generated expression, or a TTL; the column of TENANT KEY has none of them", dberr.IdentOf(c.Name), qualifiedIdent(full)))
+		if c.Default != nil || c.AutoIncrement || c.Generated != nil {
+			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column %s of TENANT KEY of the table %s has DEFAULT, AUTO_INCREMENT, or a generated expression; the column of TENANT KEY has none of them", dberr.IdentOf(c.Name), qualifiedIdent(full)))
 		}
 	}
 	return nil

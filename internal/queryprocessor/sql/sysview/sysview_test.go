@@ -426,15 +426,15 @@ func TestTheViewsOfTheDefinitionsListTheCatalog(t *testing.T) {
 			"'public' | 'empty' | 'GLOBAL' | NULL | NULL | NULL",
 		}},
 		{systemviews.Columns, []string{
-			"'billing' | 'TABLE' | 'invoices' | 'id' | 1 | 'INT64' | FALSE | NULL | NULL | FALSE | NULL | NULL",
-			"'billing' | 'TABLE' | 'invoices' | 'total' | 2 | 'Nullable(DECIMAL(12, 2))' | TRUE | NULL | NULL | FALSE | NULL | NULL",
-			"'billing' | 'TABLE' | 'invoices' | 'tags' | 3 | 'Array(STRING)' | FALSE | NULL | NULL | FALSE | NULL | NULL",
-			"'billing' | 'TABLE' | 'invoices' | 'doubled' | 4 | 'INT64' | FALSE | NULL | 'id * 2' | FALSE | NULL | NULL",
-			"'public' | 'TABLE' | 'accounts' | 'tn' | 1 | 'public.tk_string' | FALSE | NULL | NULL | FALSE | NULL | NULL",
-			"'public' | 'TABLE' | 'accounts' | 'id' | 2 | 'INT64' | FALSE | NULL | NULL | FALSE | NULL | NULL",
-			"'public' | 'TABLE' | 'accounts' | 'note' | 3 | 'Nullable(STRING)' | TRUE | '''x''' | NULL | FALSE | NULL | NULL",
-			"'public' | 'TABLE' | 'accounts' | 'n' | 4 | 'INT64' | FALSE | NULL | NULL | TRUE | NULL | NULL",
-			"'public' | 'TABLE' | 'empty' | 'id' | 1 | 'INT64' | FALSE | NULL | NULL | FALSE | NULL | NULL",
+			"'billing' | 'TABLE' | 'invoices' | 'id' | 1 | 'INT64' | FALSE | NULL | NULL | FALSE",
+			"'billing' | 'TABLE' | 'invoices' | 'total' | 2 | 'Nullable(DECIMAL(12, 2))' | TRUE | NULL | NULL | FALSE",
+			"'billing' | 'TABLE' | 'invoices' | 'tags' | 3 | 'Array(STRING)' | FALSE | NULL | NULL | FALSE",
+			"'billing' | 'TABLE' | 'invoices' | 'doubled' | 4 | 'INT64' | FALSE | NULL | 'id * 2' | FALSE",
+			"'public' | 'TABLE' | 'accounts' | 'tn' | 1 | 'public.tk_string' | FALSE | NULL | NULL | FALSE",
+			"'public' | 'TABLE' | 'accounts' | 'id' | 2 | 'INT64' | FALSE | NULL | NULL | FALSE",
+			"'public' | 'TABLE' | 'accounts' | 'note' | 3 | 'Nullable(STRING)' | TRUE | '''x''' | NULL | FALSE",
+			"'public' | 'TABLE' | 'accounts' | 'n' | 4 | 'INT64' | FALSE | NULL | NULL | TRUE",
+			"'public' | 'TABLE' | 'empty' | 'id' | 1 | 'INT64' | FALSE | NULL | NULL | FALSE",
 		}},
 		{systemviews.Indexes, []string{
 			"'billing' | 'TABLE' | 'invoices' | 'tags' | TRUE | 1",
@@ -829,21 +829,11 @@ func TestSystemViewsProjectTTLExpressions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	memo, err := tbl.AddColumn("memo", nullable(t, types.Of(types.String)))
-	if err != nil {
-		t.Fatal(err)
-	}
 	if err := tbl.SetPrimaryKey("_pkey", []catalog.ColumnID{id}); err != nil {
 		t.Fatal(err)
 	}
 	tbl.RowTTL = opt.Some(catalog.TableTTLSpec{
 		Expr:                catalog.Expression{SQL: "expires_at + 1d"},
-		ReferencedColumnIDs: []catalog.ColumnID{exp},
-	})
-	memoPos, _ := tbl.ColumnIndex(memo)
-	tbl.Columns[memoPos].TTL = opt.Some(catalog.ColumnTTLSpec{
-		Expr:                catalog.Expression{SQL: "expires_at"},
-		SetExpr:             catalog.Expression{SQL: "NULL"},
 		ReferencedColumnIDs: []catalog.ColumnID{exp},
 	})
 	s.object(t, catalog.PublicID, "sessions", tbl)
@@ -854,9 +844,8 @@ func TestSystemViewsProjectTTLExpressions(t *testing.T) {
 		t.Errorf("system.tables =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(wantTables, "\n"))
 	}
 	wantCols := []string{
-		"'public' | 'TABLE' | 'sessions' | 'id' | 1 | 'INT64' | FALSE | NULL | NULL | FALSE | NULL | NULL",
-		"'public' | 'TABLE' | 'sessions' | 'expires_at' | 2 | 'TIMESTAMP' | FALSE | NULL | NULL | FALSE | NULL | NULL",
-		"'public' | 'TABLE' | 'sessions' | 'memo' | 3 | 'Nullable(STRING)' | TRUE | NULL | NULL | FALSE | 'expires_at' | 'NULL'",
+		"'public' | 'TABLE' | 'sessions' | 'id' | 1 | 'INT64' | FALSE | NULL | NULL | FALSE",
+		"'public' | 'TABLE' | 'sessions' | 'expires_at' | 2 | 'TIMESTAMP' | FALSE | NULL | NULL | FALSE",
 	}
 	if got := read(t, systemviews.Columns, c); !slices.Equal(got, wantCols) {
 		t.Errorf("system.columns =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(wantCols, "\n"))
@@ -934,11 +923,11 @@ func TestNominalTypesLinksSharedAndIndexesInSystemViews(t *testing.T) {
 			"'public' | 'plans' | 'SHARED' | NULL | NULL | NULL",
 		}},
 		{systemviews.Columns, []string{
-			"'billing' | 'TABLE' | 'orders' | 'id' | 1 | 'public.task_id' | FALSE | NULL | NULL | FALSE | NULL | NULL",
-			"'billing' | 'TABLE' | 'orders' | 'plan' | 2 | 'public.plan_id' | FALSE | NULL | NULL | FALSE | NULL | NULL",
-			"'billing' | 'TABLE' | 'orders' | 'backup_plan' | 3 | 'public.plan_id' | FALSE | NULL | NULL | FALSE | NULL | NULL",
-			"'billing' | 'TABLE' | 'orders' | 'total' | 4 | 'billing.amount' | FALSE | NULL | NULL | FALSE | NULL | NULL",
-			"'public' | 'TABLE' | 'plans' | 'id' | 1 | 'public.plan_id' | FALSE | NULL | NULL | FALSE | NULL | NULL",
+			"'billing' | 'TABLE' | 'orders' | 'id' | 1 | 'public.task_id' | FALSE | NULL | NULL | FALSE",
+			"'billing' | 'TABLE' | 'orders' | 'plan' | 2 | 'public.plan_id' | FALSE | NULL | NULL | FALSE",
+			"'billing' | 'TABLE' | 'orders' | 'backup_plan' | 3 | 'public.plan_id' | FALSE | NULL | NULL | FALSE",
+			"'billing' | 'TABLE' | 'orders' | 'total' | 4 | 'billing.amount' | FALSE | NULL | NULL | FALSE",
+			"'public' | 'TABLE' | 'plans' | 'id' | 1 | 'public.plan_id' | FALSE | NULL | NULL | FALSE",
 		}},
 		{systemviews.Indexes, []string{
 			"'billing' | 'TABLE' | 'orders' | 'backup_plan' | FALSE | 1",

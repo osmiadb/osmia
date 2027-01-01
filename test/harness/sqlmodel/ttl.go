@@ -16,37 +16,27 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
-// TTLOptions configures optional behavior during BoundTTL.EvalRow.
-type TTLOptions struct {
-	// SkipUniqueCheck disables checking UNIQUE constraints against other rows in
-	// the pre-chunk snapshot when evaluating column TTL updates.
-	SkipUniqueCheck bool
-}
-
 // TTLIndexDelta records the logical entry changes for one single-column
-// secondary index caused by a row deletion or column TTL update. For a scalar
-// index, NULL produces a single entry; for an Array column index, NULL produces
-// one entry, an empty array produces zero entries, and a non-empty array
-// produces one entry per distinct element.
+// secondary index caused by a row deletion. For a scalar index, NULL produces
+// a single entry; for an Array column index, NULL produces one entry, an empty
+// array produces zero entries, and a non-empty array produces one entry per
+// distinct element.
 type TTLIndexDelta struct {
 	IndexID ids.IndexID
 	Column  catalog.ColumnID
 	Removed []Value
-	Added   []Value
 }
 
 // TTLUniqueDelta records the logical key-tuple changes for one UNIQUE
-// constraint caused by a row deletion or column TTL update. Tuples containing
-// any NULL are omitted.
+// constraint caused by a row deletion. Tuples containing any NULL are omitted.
 type TTLUniqueDelta struct {
 	ConstraintID ids.ConstraintID
 	Name         string
 	Removed      [][]Value
-	Added        [][]Value
 }
 
-// TTLRowResult is the sealed outcome of evaluating row and column TTL rules on
-// one pre-chunk row.
+// TTLRowResult is the sealed outcome of evaluating row TTL rules on one
+// pre-chunk row.
 type TTLRowResult interface {
 	acceptTTL(ttlResultVisitor)
 }
@@ -57,14 +47,12 @@ type TTLRowResult interface {
 type TTLRowCases[R any] struct {
 	NoChange func(TTLNoChange) R
 	Delete   func(TTLDelete) R
-	Update   func(TTLUpdate) R
 	Skip     func(TTLSkip) R
 }
 
 type ttlResultVisitor interface {
 	noChange(TTLNoChange)
 	del(TTLDelete)
-	update(TTLUpdate)
 	skip(TTLSkip)
 }
 
@@ -75,7 +63,6 @@ type ttlResultMatcher[R any] struct {
 
 func (m *ttlResultMatcher[R]) noChange(r TTLNoChange) { m.out = m.cases.NoChange(r) }
 func (m *ttlResultMatcher[R]) del(r TTLDelete)        { m.out = m.cases.Delete(r) }
-func (m *ttlResultMatcher[R]) update(r TTLUpdate)     { m.out = m.cases.Update(r) }
 func (m *ttlResultMatcher[R]) skip(r TTLSkip)         { m.out = m.cases.Skip(r) }
 
 // MatchTTLResult dispatches r exhaustively over c.
@@ -86,19 +73,15 @@ func MatchTTLResult[R any](r TTLRowResult, c TTLRowCases[R]) R {
 }
 
 // TTLSkipReason is a value from the closed set of modeled reason labels
-// emitted by osmia_table_ttl_skipped_rows_total. The runtime-only reasons
-// size_limit_exceeded, shared_data_size, and buffer_full are outside pure
-// row-level sqlmodel evaluation.
+// emitted by osmia_table_ttl_skipped_rows_total. The runtime-only reason
+// size_limit_exceeded is outside pure row-level sqlmodel evaluation.
 type TTLSkipReason string
 
 const (
 	TTLSkipValueOutOfRange  TTLSkipReason = "value_out_of_range"
-	TTLSkipCheckViolation   TTLSkipReason = "check_violation"
-	TTLSkipUniqueViolation  TTLSkipReason = "unique_violation"
 	TTLSkipNotNullViolation TTLSkipReason = "not_null_violation"
 	TTLSkipDivisionByZero   TTLSkipReason = "division_by_zero"
 	TTLSkipInvalidValue     TTLSkipReason = "invalid_value"
-	TTLSkipDependentsExist  TTLSkipReason = "dependents_exist"
 )
 
 var ttlSkipReasons = [...]struct {
@@ -106,12 +89,9 @@ var ttlSkipReasons = [...]struct {
 	reason TTLSkipReason
 }{
 	{FailRange, TTLSkipValueOutOfRange},
-	{FailCheck, TTLSkipCheckViolation},
-	{FailUnique, TTLSkipUniqueViolation},
 	{FailNotNull, TTLSkipNotNullViolation},
 	{FailZero, TTLSkipDivisionByZero},
 	{FailInvalid, TTLSkipInvalidValue},
-	{FailDependents, TTLSkipDependentsExist},
 }
 
 // Valid reports whether r is one of the modeled TTLSkipReason values.
@@ -133,9 +113,8 @@ func AllTTLSkipReasons() []TTLSkipReason {
 	return out
 }
 
-// TTLNoChange reports that neither row TTL nor any column TTL mutated the row.
-// MayFail holds possible evaluation failures when an expression could either
-// succeed or fail.
+// TTLNoChange reports that row TTL did not delete the row. MayFail holds
+// possible evaluation failures when an expression could either succeed or fail.
 type TTLNoChange struct {
 	RowKey  string
 	MayFail Failures
@@ -144,9 +123,8 @@ type TTLNoChange struct {
 func (r TTLNoChange) acceptTTL(v ttlResultVisitor) { v.noChange(r) }
 
 // TTLDelete reports that the row TTL deadline expired (<= leaderTime) and the
-// row should be deleted along with its index removals. Row expiry always
-// supersedes column TTL expiry. MayFail holds possible evaluation failures when
-// an expression could either succeed or fail.
+// row should be deleted along with its index removals. MayFail holds possible
+// evaluation failures when an expression could either succeed or fail.
 type TTLDelete struct {
 	RowKey       string
 	OldRow       []Value
@@ -158,30 +136,12 @@ type TTLDelete struct {
 
 func (r TTLDelete) acceptTTL(v ttlResultVisitor) { v.del(r) }
 
-// TTLUpdate reports that the row did not expire while one or more column TTL
-// deadlines expired and produced a changed row after replacement and GENERATED
-// column recomputation. MayFail holds possible evaluation failures when an
-// expression could either succeed or fail.
-type TTLUpdate struct {
-	RowKey            string
-	OldRow            []Value
-	NewRow            []Value
-	ExpiredColumns    []catalog.ColumnID
-	RecomputedColumns []catalog.ColumnID
-	IndexDeltas       []TTLIndexDelta
-	UniqueDeltas      []TTLUniqueDelta
-	MayFail           Failures
-}
-
-func (r TTLUpdate) acceptTTL(v ttlResultVisitor) { v.update(r) }
-
-// TTLSkip reports that TTL evaluation or validation failed for the row, so the
-// row must remain unchanged and be skipped with a reason from the closed
-// TTLSkipReason set.
+// TTLSkip reports that TTL evaluation failed for the row, so the row must
+// remain unchanged and be skipped with a reason from the closed TTLSkipReason
+// set.
 type TTLSkip struct {
 	RowKey string
 	Fails  Failures
-	Column opt.Val[catalog.ColumnID]
 }
 
 func (r TTLSkip) acceptTTL(v ttlResultVisitor) { v.skip(r) }
@@ -217,31 +177,19 @@ func (r TTLSkip) SkipReason() (TTLSkipReason, error) {
 	return rs[0], nil
 }
 
-type boundColTTL struct {
-	pos     int
-	col     catalog.Column
-	expr    syntax.Expr
-	setExpr syntax.Expr
-}
-
-// BoundTTL holds pre-bound row TTL, column TTL, and table rule expressions for
-// one table descriptor at one catalog version.
+// BoundTTL holds the pre-bound row TTL expression for one table descriptor at
+// one catalog version.
 type BoundTTL struct {
-	b       *Bound
-	cat     *Catalog
-	table   *catalog.Table
-	rules   *tableRules
-	rowTTL  syntax.Expr
-	colTTLs []boundColTTL
+	b      *Bound
+	cat    *Catalog
+	table  *catalog.Table
+	rowTTL syntax.Expr
 }
 
-// BindTTL parses and binds tableID's row TTL, column TTLs, and
-// generated/CHECK/UNIQUE rules against cat.
+// BindTTL parses and binds tableID's row TTL expression against cat.
 //
-// Pure row-level evaluation models the row/expression skip reasons in
-// TTLSkipReason. Runtime limits outside row-level sqlmodel state
-// (size_limit_exceeded, shared_data_size, and buffer_full) are not modeled
-// here.
+// Pure row-level evaluation models the expression skip reasons in
+// TTLSkipReason. The runtime size_limit_exceeded limit is not modeled here.
 func BindTTL(cat *Catalog, tableID catalog.ObjectID) (*BoundTTL, error) {
 	if cat == nil {
 		return nil, errors.New("BindTTL: catalog is nil")
@@ -252,16 +200,11 @@ func BindTTL(cat *Catalog, tableID catalog.ObjectID) (*BoundTTL, error) {
 	}
 	bd := newBinder(cat, nil, nil)
 	rowScope := &scope{items: []scopeItem{{def: t}}}
-	rules, err := bd.rulesOf(t)
-	if err != nil {
-		return nil, err
-	}
 
 	out := &BoundTTL{
 		b:     bd.b,
 		cat:   cat,
 		table: t,
-		rules: rules,
 	}
 	if spec, has := t.RowTTL.Get(); has {
 		expr, perr := syntax.ParseExpression(spec.Expr.SQL)
@@ -273,53 +216,23 @@ func BindTTL(cat *Catalog, tableID catalog.ObjectID) (*BoundTTL, error) {
 		}
 		out.rowTTL = expr
 	}
-	for pos, col := range t.Columns {
-		if col.Stage == catalog.StageDeleteOnly {
-			continue
-		}
-		spec, has := col.TTL.Get()
-		if !has {
-			continue
-		}
-		expr, perr := syntax.ParseExpression(spec.Expr.SQL)
-		if perr != nil {
-			return nil, fmt.Errorf("parse column %q TTL on table %d: %w", col.Name, t.ID, perr)
-		}
-		if berr := bd.bindExpr(expr, rowScope); berr != nil {
-			return nil, fmt.Errorf("bind column %q TTL on table %d: %w", col.Name, t.ID, berr)
-		}
-		setExpr, perr := syntax.ParseExpression(spec.SetExpr.SQL)
-		if perr != nil {
-			return nil, fmt.Errorf("parse column %q TTL SET on table %d: %w", col.Name, t.ID, perr)
-		}
-		if berr := bd.bindExpr(setExpr, nil); berr != nil {
-			return nil, fmt.Errorf("bind column %q TTL SET on table %d: %w", col.Name, t.ID, berr)
-		}
-		out.colTTLs = append(out.colTTLs, boundColTTL{
-			pos:     pos,
-			col:     col,
-			expr:    expr,
-			setExpr: setExpr,
-		})
-	}
 	return out, nil
 }
 
-// EvalTTLRow binds and evaluates tableID's row and column TTL rules for row
-// against the pre-chunk snapshot src at leaderTime.
-func EvalTTLRow(cat *Catalog, src Tables, tableID catalog.ObjectID, row []Value, leaderTime time.Time, opts TTLOptions) (TTLRowResult, error) {
+// EvalTTLRow binds and evaluates tableID's row TTL rule for row against the
+// pre-chunk snapshot src at leaderTime.
+func EvalTTLRow(cat *Catalog, src Tables, tableID catalog.ObjectID, row []Value, leaderTime time.Time) (TTLRowResult, error) {
 	bt, err := BindTTL(cat, tableID)
 	if err != nil {
 		return nil, err
 	}
-	return bt.EvalRow(src, row, leaderTime, opts)
+	return bt.EvalRow(src, row, leaderTime)
 }
 
-// EvalRow evaluates b's row TTL, column TTLs, replacement expressions,
-// generated columns, CHECK/UNIQUE/ENFORCED-dependent rules, and logical
-// index/unique deltas against the pre-chunk snapshot src at leaderTime. A
-// missing ENFORCED link target returns an error rather than TTLSkip.
-func (b *BoundTTL) EvalRow(src Tables, row []Value, leaderTime time.Time, opts TTLOptions) (TTLRowResult, error) {
+// EvalRow evaluates b's row TTL and logical index/unique removal deltas
+// against the pre-chunk snapshot src at leaderTime. A missing ENFORCED link
+// target returns an error rather than TTLSkip.
+func (b *BoundTTL) EvalRow(src Tables, row []Value, leaderTime time.Time) (TTLRowResult, error) {
 	if src == nil {
 		return nil, errors.New("BoundTTL.EvalRow: snapshot state is nil")
 	}
@@ -335,7 +248,6 @@ func (b *BoundTTL) EvalRow(src Tables, row []Value, leaderTime time.Time, opts T
 	ev := qr.evaluator((*frame)(nil).one(b.table, row))
 	var mayFail Failures
 
-	// Evaluate row TTL first against the unchanged pre-chunk row.
 	if b.rowTTL != nil {
 		dlOpt, expired, fails, mf, derr := evalTTLDeadline(ev, b.rowTTL, leaderTime)
 		if derr != nil {
@@ -350,7 +262,7 @@ func (b *BoundTTL) EvalRow(src Tables, row []Value, leaderTime time.Time, opts T
 		mayFail |= mf
 		if expired {
 			dl, _ := dlOpt.Get()
-			idxDeltas, uqDeltas, derr := computeTTLDeltas(b.table, row, nil)
+			idxDeltas, uqDeltas, derr := computeTTLDeltas(b.table, row)
 			if derr != nil {
 				return nil, derr
 			}
@@ -364,122 +276,7 @@ func (b *BoundTTL) EvalRow(src Tables, row []Value, leaderTime time.Time, opts T
 			}, nil
 		}
 	}
-
-	// Row is not expired; evaluate every column TTL against the unchanged row.
-	next := slices.Clone(row)
-	var expiredCols []catalog.ColumnID
-	for _, ct := range b.colTTLs {
-		_, expired, fails, mf, derr := evalTTLDeadline(ev, ct.expr, leaderTime)
-		if derr != nil {
-			return nil, fmt.Errorf("evaluate column %q TTL on table %d: %w", ct.col.Name, b.table.ID, derr)
-		}
-		if err := checkNoMissingEnforcedLink(b.table.ID, rk, fails|mf); err != nil {
-			return nil, err
-		}
-		if fails != 0 {
-			return TTLSkip{RowKey: rk, Fails: mayFail | fails, Column: opt.Some(ct.col.ID)}, nil
-		}
-		mayFail |= mf
-		if !expired {
-			continue
-		}
-		replEV := evaluator{b: b.b, ids: AnyVolatile{}}
-		o, rerr := replEV.eval(ct.setExpr, ct.col.Type)
-		if rerr != nil {
-			return nil, fmt.Errorf("evaluate column %q TTL SET on table %d: %w", ct.col.Name, b.table.ID, rerr)
-		}
-		if err := checkNoMissingEnforcedLink(b.table.ID, rk, o.fails); err != nil {
-			return nil, err
-		}
-		if !o.ok {
-			return TTLSkip{RowKey: rk, Fails: mayFail | o.fails, Column: opt.Some(ct.col.ID)}, nil
-		}
-		mayFail |= o.fails
-		v, serr := StoreValue(o.v, ct.col.Type)
-		if se, ok := errors.AsType[*storeError](serr); ok {
-			return TTLSkip{RowKey: rk, Fails: mayFail | se.fail, Column: opt.Some(ct.col.ID)}, nil
-		}
-		if serr != nil {
-			return nil, fmt.Errorf("store column %q TTL replacement on table %d: %w", ct.col.Name, b.table.ID, serr)
-		}
-		next[ct.pos] = v
-		expiredCols = append(expiredCols, ct.col.ID)
-	}
-	if len(expiredCols) == 0 {
-		return TTLNoChange{RowKey: rk, MayFail: mayFail}, nil
-	}
-
-	// Recompute GENERATED columns from the updated row values.
-	genBefore := slices.Clone(next)
-	genFails, genFailed, err := b.rules.generate(b.b, next)
-	if err != nil {
-		return nil, err
-	}
-	if err := checkNoMissingEnforcedLink(b.table.ID, rk, genFails); err != nil {
-		return nil, err
-	}
-	mayFail |= genFails
-	if genFailed {
-		return TTLSkip{RowKey: rk, Fails: mayFail}, nil
-	}
-	var recomputed []catalog.ColumnID
-	for _, pos := range slices.Sorted(maps.Keys(b.rules.generated)) {
-		if !SameStoredValues(genBefore[pos:pos+1], next[pos:pos+1]) {
-			recomputed = append(recomputed, b.table.Columns[pos].ID)
-		}
-	}
-
-	// Skip rewrites when every column (including generated columns) is unchanged.
-	if SameStoredValues(row, next) {
-		return TTLNoChange{RowKey: rk, MayFail: mayFail}, nil
-	}
-
-	checkFails, checkFailed, err := b.rules.check(b.b, next)
-	if err != nil {
-		return nil, err
-	}
-	if err := checkNoMissingEnforcedLink(b.table.ID, rk, checkFails); err != nil {
-		return nil, err
-	}
-	mayFail |= checkFails
-	if checkFailed {
-		return TTLSkip{RowKey: rk, Fails: mayFail}, nil
-	}
-
-	if !opts.SkipUniqueCheck {
-		dup, uerr := b.hasUniqueCollision(src, tn, rk, next)
-		if uerr != nil {
-			return nil, uerr
-		}
-		if dup {
-			return TTLSkip{RowKey: rk, Fails: mayFail | FailUnique}, nil
-		}
-	}
-
-	// Reject clearing or changing a UNIQUE key referenced by an ENFORCED link.
-	tx := &Tx{src: src, layout: b.cat.Layout()}
-	depFails, derr := tx.dependents(b.b, b.table, row, next, true)
-	if derr != nil {
-		return nil, derr
-	}
-	if depFails != 0 {
-		return TTLSkip{RowKey: rk, Fails: mayFail | depFails}, nil
-	}
-
-	idxDeltas, uqDeltas, err := computeTTLDeltas(b.table, row, next)
-	if err != nil {
-		return nil, err
-	}
-	return TTLUpdate{
-		RowKey:            rk,
-		OldRow:            slices.Clone(row),
-		NewRow:            next,
-		ExpiredColumns:    expiredCols,
-		RecomputedColumns: recomputed,
-		IndexDeltas:       idxDeltas,
-		UniqueDeltas:      uqDeltas,
-		MayFail:           mayFail,
-	}, nil
+	return TTLNoChange{RowKey: rk, MayFail: mayFail}, nil
 }
 
 func checkNoMissingEnforcedLink(tableID catalog.ObjectID, rk string, fails Failures) error {
@@ -489,75 +286,36 @@ func checkNoMissingEnforcedLink(tableID catalog.ObjectID, rk string, fails Failu
 	return nil
 }
 
-// Deadlines evaluates b's row TTL deadline (if present and non-NULL) and all
-// non-NULL column TTL deadlines for row against src without comparing them to
-// a leader time. Deadlines whose expressions fail are omitted because EvalRow
-// reports those failures independently of leader time.
-func (b *BoundTTL) Deadlines(src Tables, row []Value) (rowDL opt.Val[time.Time], colDLs []time.Time, err error) {
+// Deadlines evaluates b's row TTL deadline (if present and non-NULL) for row
+// against src without comparing it to a leader time. A deadline whose
+// expression fails is omitted because EvalRow reports that failure
+// independently of leader time.
+func (b *BoundTTL) Deadlines(src Tables, row []Value) (opt.Val[time.Time], error) {
 	if src == nil {
-		return opt.None[time.Time](), nil, errors.New("BoundTTL.Deadlines: snapshot state is nil")
+		return opt.None[time.Time](), errors.New("BoundTTL.Deadlines: snapshot state is nil")
 	}
 	if len(row) != len(b.table.Columns) {
-		return opt.None[time.Time](), nil, fmt.Errorf("BoundTTL.Deadlines: row has %d values, table %d has %d columns", len(row), b.table.ID, len(b.table.Columns))
+		return opt.None[time.Time](), fmt.Errorf("BoundTTL.Deadlines: row has %d values, table %d has %d columns", len(row), b.table.ID, len(b.table.Columns))
+	}
+	if b.rowTTL == nil {
+		return opt.None[time.Time](), nil
 	}
 	tn, _ := b.cat.Layout().RowTenant(b.table, row)
 	qr := newQueryRun(b.b, src, tn, evaluator{b: b.b, ids: AnyVolatile{}})
 	ev := qr.evaluator((*frame)(nil).one(b.table, row))
-	toTime := func(ts timeval.Timestamp) time.Time {
-		sec, nsec := ts.Unix()
-		return time.Unix(sec, int64(nsec)).UTC()
+	dlOpt, _, fails, mf, derr := evalTTLDeadline(ev, b.rowTTL, time.Time{})
+	if derr != nil {
+		return opt.None[time.Time](), fmt.Errorf("evaluate row TTL on table %d: %w", b.table.ID, derr)
 	}
-	if b.rowTTL != nil {
-		dlOpt, _, fails, mf, derr := evalTTLDeadline(ev, b.rowTTL, time.Time{})
-		if derr != nil {
-			return opt.None[time.Time](), nil, fmt.Errorf("evaluate row TTL on table %d: %w", b.table.ID, derr)
-		}
-		if fails == 0 && (mf&FailReference == 0) {
-			if dl, has := dlOpt.Get(); has {
-				rowDL = opt.Some(toTime(dl))
-			}
-		}
+	if fails != 0 || (mf&FailReference != 0) {
+		return opt.None[time.Time](), nil
 	}
-	for _, ct := range b.colTTLs {
-		dlOpt, _, fails, mf, derr := evalTTLDeadline(ev, ct.expr, time.Time{})
-		if derr != nil {
-			return opt.None[time.Time](), nil, fmt.Errorf("evaluate column %q TTL on table %d: %w", ct.col.Name, b.table.ID, derr)
-		}
-		if fails == 0 && (mf&FailReference == 0) {
-			if dl, has := dlOpt.Get(); has {
-				colDLs = append(colDLs, toTime(dl))
-			}
-		}
+	dl, has := dlOpt.Get()
+	if !has {
+		return opt.None[time.Time](), nil
 	}
-	return rowDL, colDLs, nil
-}
-
-// ColumnDeadlines evaluates every non-NULL column TTL deadline on row keyed by
-// column ID without comparing against a leader time.
-func (b *BoundTTL) ColumnDeadlines(src Tables, row []Value) (map[catalog.ColumnID]time.Time, error) {
-	if src == nil {
-		return nil, errors.New("BoundTTL.ColumnDeadlines: snapshot state is nil")
-	}
-	if len(row) != len(b.table.Columns) {
-		return nil, fmt.Errorf("BoundTTL.ColumnDeadlines: row has %d values, table %d has %d columns", len(row), b.table.ID, len(b.table.Columns))
-	}
-	tn, _ := b.cat.Layout().RowTenant(b.table, row)
-	qr := newQueryRun(b.b, src, tn, evaluator{b: b.b, ids: AnyVolatile{}})
-	ev := qr.evaluator((*frame)(nil).one(b.table, row))
-	out := make(map[catalog.ColumnID]time.Time, len(b.colTTLs))
-	for _, ct := range b.colTTLs {
-		dlOpt, _, fails, mf, derr := evalTTLDeadline(ev, ct.expr, time.Time{})
-		if derr != nil {
-			return nil, fmt.Errorf("evaluate column %q TTL on table %d: %w", ct.col.Name, b.table.ID, derr)
-		}
-		if fails == 0 && (mf&FailReference == 0) {
-			if dl, has := dlOpt.Get(); has {
-				sec, nsec := dl.Unix()
-				out[ct.col.ID] = time.Unix(sec, int64(nsec)).UTC()
-			}
-		}
-	}
-	return out, nil
+	sec, nsec := dl.Unix()
+	return opt.Some(time.Unix(sec, int64(nsec)).UTC()), nil
 }
 
 func evalTTLDeadline(ev evaluator, expr syntax.Expr, leaderTime time.Time) (dl opt.Val[timeval.Timestamp], expired bool, fails, mayFail Failures, err error) {
@@ -583,45 +341,7 @@ func evalTTLDeadline(ev evaluator, expr syntax.Expr, leaderTime time.Time) (dl o
 	return opt.Some(ts), !tsTime.After(leaderTime), 0, o.fails, nil
 }
 
-func (b *BoundTTL) hasUniqueCollision(src Tables, tn, selfKey string, candidate []Value) (bool, error) {
-	if len(b.table.Uniques) == 0 {
-		return false, nil
-	}
-	scopeRows, err := src.Rows(b.table.ID, tn)
-	if err != nil {
-		return false, err
-	}
-	atDef, ok := src.Def(b.table.ID)
-	if !ok {
-		return false, fmt.Errorf("%w: table %d", ErrNoTable, b.table.ID)
-	}
-	for _, u := range b.table.Uniques {
-		if u.Stage == catalog.StageDeleteOnly {
-			continue
-		}
-		pos, perr := positions(b.table, u.Columns, "unique constraint "+u.Name)
-		if perr != nil {
-			return false, perr
-		}
-		newTuple, hasNew := nonNullTuple(candidate, pos)
-		if !hasNew {
-			continue
-		}
-		for _, other := range scopeRows {
-			if other.Key == selfKey {
-				continue
-			}
-			otherRow := ProjectRow(other.Values, atDef, b.table)
-			otherTuple, hasOther := nonNullTuple(otherRow, pos)
-			if hasOther && SameStoredValues(newTuple, otherTuple) {
-				return true, nil
-			}
-		}
-	}
-	return false, nil
-}
-
-func computeTTLDeltas(t *catalog.Table, oldRow, newRow []Value) ([]TTLIndexDelta, []TTLUniqueDelta, error) {
+func computeTTLDeltas(t *catalog.Table, oldRow []Value) ([]TTLIndexDelta, []TTLUniqueDelta, error) {
 	var idxDeltas []TTLIndexDelta
 	for _, ix := range t.Indexes {
 		pos, ok := t.ColumnIndex(ix.Column)
@@ -633,32 +353,15 @@ func computeTTLDeltas(t *catalog.Table, oldRow, newRow []Value) ([]TTLIndexDelta
 		if err != nil {
 			return nil, nil, err
 		}
-		// StageDeleteOnly indexes never write new entries; DELETE and UPDATE
-		// both clear every old entry.
-		var newEntries map[string]Value
-		if newRow != nil && ix.Stage != catalog.StageDeleteOnly {
-			newEntries, err = logicalIndexEntries(newRow[pos], isArray)
-			if err != nil {
-				return nil, nil, err
-			}
-		}
-		var removed, added []Value
+		var removed []Value
 		for _, k := range slices.Sorted(maps.Keys(oldEntries)) {
-			if _, still := newEntries[k]; !still {
-				removed = append(removed, oldEntries[k])
-			}
+			removed = append(removed, oldEntries[k])
 		}
-		for _, k := range slices.Sorted(maps.Keys(newEntries)) {
-			if _, had := oldEntries[k]; !had {
-				added = append(added, newEntries[k])
-			}
-		}
-		if len(removed) > 0 || len(added) > 0 {
+		if len(removed) > 0 {
 			idxDeltas = append(idxDeltas, TTLIndexDelta{
 				IndexID: ix.ID,
 				Column:  ix.Column,
 				Removed: removed,
-				Added:   added,
 			})
 		}
 	}
@@ -670,26 +373,14 @@ func computeTTLDeltas(t *catalog.Table, oldRow, newRow []Value) ([]TTLIndexDelta
 			return nil, nil, perr
 		}
 		oldTuple, hasOld := nonNullTuple(oldRow, pos)
-		var newTuple []Value
-		var hasNew bool
-		// StageDeleteOnly UNIQUE constraints never write new entries; DELETE
-		// and UPDATE both clear any non-NULL old tuple.
-		if newRow != nil && u.Stage != catalog.StageDeleteOnly {
-			newTuple, hasNew = nonNullTuple(newRow, pos)
-		}
-		if hasOld == hasNew && (!hasOld || SameStoredValues(oldTuple, newTuple)) {
+		if !hasOld {
 			continue
 		}
-		var d TTLUniqueDelta
-		d.ConstraintID = u.ID
-		d.Name = u.Name
-		if hasOld {
-			d.Removed = [][]Value{oldTuple}
-		}
-		if hasNew {
-			d.Added = [][]Value{newTuple}
-		}
-		uqDeltas = append(uqDeltas, d)
+		uqDeltas = append(uqDeltas, TTLUniqueDelta{
+			ConstraintID: u.ID,
+			Name:         u.Name,
+			Removed:      [][]Value{oldTuple},
+		})
 	}
 	return idxDeltas, uqDeltas, nil
 }

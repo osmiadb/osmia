@@ -333,34 +333,17 @@ func (e *jobEnv) execTTLPlan(ctx context.Context, tn0 string, now time.Time) err
 	if err := e.execTxSteps(ctx, rowSteps); err != nil {
 		return err
 	}
-	colSteps := []history.Step{
-		{
-			SQL:    "INSERT INTO " + workload.TTLColTable + " (id, exp, big, tag, keep_big, uq) VALUES ($p1, TIMESTAMP '" + pastTS + "', $p2, $p3, $p4, $p5)",
-			Params: []history.Value{history.Int64Value(1), workload.TTLBigBytes('b'), history.StringValue("active"), workload.TTLBigString("k"), history.StringValue("u1")},
-		},
-		{
-			SQL:    "INSERT INTO " + workload.TTLColTable + " (id, exp, big, tag, keep_big, uq) VALUES ($p1, TIMESTAMP '" + pastTS + "', $p2, $p3, $p4, $p5)",
-			Params: []history.Value{history.Int64Value(2), history.BytesValue([]byte{0x01, 0x02}), history.StringValue("expired"), history.StringValue("stay"), history.NullValue()},
-		},
-		{
-			SQL:    "INSERT INTO " + workload.TTLColTable + " (id, exp, big, tag, keep_big, uq) VALUES ($p1, TIMESTAMP '" + futureTS + "', $p2, $p3, $p4, $p5)",
-			Params: []history.Value{history.Int64Value(3), workload.TTLBigBytes('z'), history.StringValue("future"), workload.TTLBigString("q"), history.StringValue("u3")},
-		},
-	}
-	if err := e.execTxSteps(ctx, colSteps); err != nil {
-		return err
-	}
 	tnSteps := []history.Step{
 		{
-			SQL:    "INSERT INTO " + workload.TTLTenantTable + " (g, id, row_exp, col_exp, note, big) VALUES ('" + tn0 + "', $p1, TIMESTAMP '" + pastTS + "', TIMESTAMP '" + pastTS + "', $p2, $p3)",
-			Params: []history.Value{history.Int64Value(1), history.StringValue("both"), workload.TTLBigBytes('m')},
+			SQL:    "INSERT INTO " + workload.TTLTenantTable + " (g, id, row_exp, note, big) VALUES ('" + tn0 + "', $p1, TIMESTAMP '" + pastTS + "', $p2, $p3)",
+			Params: []history.Value{history.Int64Value(1), history.StringValue("expired"), workload.TTLBigBytes('m')},
 		},
 		{
-			SQL:    "INSERT INTO " + workload.TTLTenantTable + " (g, id, row_exp, col_exp, note, big) VALUES ('" + tn0 + "', $p1, $p2, TIMESTAMP '" + pastTS + "', $p3, $p4)",
-			Params: []history.Value{history.Int64Value(2), history.NullValue(), history.StringValue("clear"), workload.TTLBigBytes('n')},
+			SQL:    "INSERT INTO " + workload.TTLTenantTable + " (g, id, row_exp, note, big) VALUES ('" + tn0 + "', $p1, $p2, $p3, $p4)",
+			Params: []history.Value{history.Int64Value(2), history.NullValue(), history.StringValue("keep"), workload.TTLBigBytes('n')},
 		},
 		{
-			SQL:    "INSERT INTO " + workload.TTLTenantTable + " (g, id, row_exp, col_exp, note, big) VALUES ('" + tn0 + "', $p1, TIMESTAMP '" + futureTS + "', TIMESTAMP '" + futureTS + "', $p2, $p3)",
+			SQL:    "INSERT INTO " + workload.TTLTenantTable + " (g, id, row_exp, note, big) VALUES ('" + tn0 + "', $p1, TIMESTAMP '" + futureTS + "', $p2, $p3)",
 			Params: []history.Value{history.Int64Value(3), history.StringValue("future"), workload.TTLBigBytes('p')},
 		},
 	}
@@ -368,12 +351,6 @@ func (e *jobEnv) execTTLPlan(ctx context.Context, tn0 string, now time.Time) err
 		return err
 	}
 	if err := e.waitInt64Until(ctx, "", "SELECT count(*) FROM "+workload.TTLRowTable, "<= 1", func(n int64) bool { return n <= 1 }); err != nil {
-		return err
-	}
-	if err := e.waitInt64Until(ctx, "", "SELECT count(*) FROM "+workload.TTLColTable+" WHERE tag = 'expired'", ">= 2", func(n int64) bool { return n >= 2 }); err != nil {
-		return err
-	}
-	if err := e.waitInt64Until(ctx, tn0, "SELECT count(*) FROM "+workload.TTLTenantTable+" WHERE note = ''", ">= 1", func(n int64) bool { return n >= 1 }); err != nil {
 		return err
 	}
 	return e.waitInt64Until(ctx, tn0, "SELECT count(*) FROM "+workload.TTLTenantTable, "<= 2", func(n int64) bool { return n <= 2 })

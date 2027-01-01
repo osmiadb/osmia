@@ -143,8 +143,8 @@ type Request struct {
 	BaseCatalogVersion ids.CatalogVersion
 	// CatalogChange, when Some, marks that the mutations change the catalog.
 	CatalogChange opt.Val[CatalogChange]
-	// TTLOrigin reports whether the entry holds row or column deletions
-	// produced by table TTL.
+	// TTLOrigin reports whether the entry holds row deletions produced by
+	// table TTL.
 	TTLOrigin bool
 	// MinCommitTime is the earliest stamp of another shard that the entry of
 	// the request must follow. When Some, the Adjudicator chooses a stamp

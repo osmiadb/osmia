@@ -101,7 +101,7 @@ func TransactionsOnShards(ops []history.Op, commits []history.Commit, shardOf ma
 	return CheckRunTransactions(ops, commits, shardOf, nil, nil, nil, sqlmodel.DefaultTenantLayout(), opt.None[int](), nil, nil, nil, nil)
 }
 
-// TTLDeletions returns the verified row and column TTL expiry deadlines
+// TTLDeletions returns the verified row TTL expiry deadlines
 // observed by c for clockcheck validation.
 func (c *TxChecker) TTLDeletions() []clockcheck.TTLDeletion {
 	if c.ttl == nil {
@@ -766,8 +766,6 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit, localOf map[logentry.LSN]loge
 		return err
 	}
 	if isTableTTL {
-		from, ok := c.wallClockMovedFromLife.Get()
-		c.ttl.SetWallClockMoved(ok && c.ttlLife >= from)
 		if err := c.ttl.CheckAndApply(&c.findings, dataShard, cm.LSN, ttlEntry); err != nil {
 			return err
 		}

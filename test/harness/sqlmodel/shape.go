@@ -467,7 +467,7 @@ func (sh *TableShape) Alter(s *syntax.SchemaAlteration, origin func(*syntax.Colu
 			return fmt.Errorf("the table has no constraint %s", name)
 		}
 		return nil
-	case syntax.AlterSetColumnTTL, syntax.AlterDropColumnTTL, syntax.AlterAddIndex, syntax.AlterRebuildIndex,
+	case syntax.AlterAddIndex, syntax.AlterRebuildIndex,
 		syntax.AlterAddConstraint, syntax.AlterRebuildConstraint, syntax.AlterSetTTL, syntax.AlterDropTTL:
 	}
 	return NotRunForm("ALTER TABLE ... %s", s.Action)
@@ -521,7 +521,7 @@ func (sh *TableShape) alterField(s *syntax.SchemaAlteration, resolveType TypeRes
 		st.fields = slices.Delete(st.fields, at, at+1)
 	case syntax.AlterAddColumn, syntax.AlterDropColumn, syntax.AlterRenameTable, syntax.AlterRenameColumn,
 		syntax.AlterSetDefault, syntax.AlterDropDefault, syntax.AlterSetDataType, syntax.AlterDropExpression,
-		syntax.AlterSetColumnTTL, syntax.AlterDropColumnTTL, syntax.AlterAddIndex, syntax.AlterDropIndex,
+		syntax.AlterAddIndex, syntax.AlterDropIndex,
 		syntax.AlterRebuildIndex, syntax.AlterAddConstraint, syntax.AlterDropConstraint, syntax.AlterRebuildConstraint,
 		syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterAddLink, syntax.AlterDropLink:
 		return fmt.Errorf("the action %s changes no field", s.Action)

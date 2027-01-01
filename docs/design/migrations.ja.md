@@ -158,7 +158,7 @@ osmia migrate diff drop_legacy_code --drop invoices.legacy_code
 | --- | --- |
 | 宣言にだけある、名前空間、名目型、テーブル、Stream、Queue、Consumer、Schedule、ロール、権限 | 作る文を書く |
 | 宣言にだけある列 | `ADD COLUMN` を書く。既存のテーブルでジョブになる種類の列は `START JOB ALTER TABLE ... ADD COLUMN ...` を書き、既存の Stream・Queue に即時追加できない列（`uuidv7()` / `uuidv4()` の既定値や生成列、または非 `Nullable` で定数・`NOW()` の既定値を持たない列）は止まる |
-| 既定値の違い。`NULL` を許すようにする変更。名目型と基底スカラー型の間の変更（`STRING` から `STRING` 基底のテナント型への変更は既存のテーブルでは `START JOB ALTER TABLE ...` を書き、Stream・Queue では止まる）。`DECIMAL` の桁を広げる変更。生成列を普通の列にする変更。テーブルの行と列の `TTL` の違い | 変える文を書く |
+| 既定値の違い。`NULL` を許すようにする変更。名目型と基底スカラー型の間の変更（`STRING` から `STRING` 基底のテナント型への変更は既存のテーブルでは `START JOB ALTER TABLE ...` を書き、Stream・Queue では止まる）。`DECIMAL` の桁を広げる変更。生成列を普通の列にする変更。テーブルの行の `TTL` の違い | 変える文を書く |
 | `NULL` を許さないようにする変更 | 既存のテーブルでは `START JOB ALTER TABLE ...` を書く。Stream・Queue では変える文がないため止まる |
 | 宣言にだけある、索引、リンク（`LINK`）、ユニーク制約、`CHECK` 制約 | 既定の非強制リンク（`ENFORCED` なしの `LINK`）は即座に終わる `ALTER { TABLE \| STREAM \| QUEUE } ... ADD LINK ...` を書く。既存のテーブルへの索引と既存列を参照する `CHECK` 制約、および既存テーブルへの強制リンク `LINK ... ENFORCED`・ユニーク制約は `START JOB ALTER TABLE ... ADD ...` を書く（既存のテーブルで同じ `diff` で追加する列だけを参照してその追加時の既定値で満たされる `CHECK` 制約、および既存の Stream・Queue でその条件を満たす `CHECK` 制約は即座に終わる `ALTER ... ADD CHECK` を書き、既存の Stream・Queue で既存列を参照する `CHECK` 制約は止まる。既存のテーブルに構成列の索引と `LINK ... ENFORCED` の両方を足す場合は、[リンクと索引](tables.ja.md#リンクと索引)の前提条件を満たすため `START JOB ALTER TABLE ... ADD INDEX (<列>)` のファイルを `START JOB ALTER TABLE ... ADD LINK ... ENFORCED` のファイルより先に出す） |
 | Table、Stream、Queue、Consumer、Schedule の `SET` 設定項目の違い | `ALTER ... SET` を書く。`120s` と `2m`、`1.5GiB` と `1536MiB` のように意味的に等価な値は差とみなさない。宣言から外した項目には、`= DEFAULT` ではなく解決済みの既定値リテラルを書く |
@@ -241,7 +241,7 @@ osmia migrate diff drop_balance --drop accounts.balance    # リリース 2
 
 | 注意 | 対象の文 |
 | --- | --- |
-| `data_loss`（データが消える） | `DROP TABLE`、`DROP COLUMN`、`DROP STREAM`、`DROP QUEUE`、`DROP CONSUMER`、`DROP SCHEDULE`、`TRUNCATE`、`DELETE`、`PURGE TENANT`、テーブルの行・列の `TTL` の新規設定または変更、Stream・Queue・Schedule・DLQ の保持期間や容量上限を短くする変更（無期限 `NULL` から上限ありへの変更を含む） |
+| `data_loss`（データが消える） | `DROP TABLE`、`DROP COLUMN`、`DROP STREAM`、`DROP QUEUE`、`DROP CONSUMER`、`DROP SCHEDULE`、`TRUNCATE`、`DELETE`、`PURGE TENANT`、テーブルの行の `TTL` の新規設定または変更、Stream・Queue・Schedule・DLQ の保持期間や容量上限を短くする変更（無期限 `NULL` から上限ありへの変更を含む） |
 | `data_dependent`（既存の行によって失敗する） | 強制リンク（`LINK ... ENFORCED`）・ユニーク制約・`CHECK` 制約の追加、`NULL` を許さないようにする変更、`STRING` から `STRING` 基底のテナント型への変更、DML のジョブ |
 | `incompatible`（古い版のアプリの文が失敗する） | `DROP`、`RENAME`、リンクと制約の追加、`REVOKE`、`DROP EXPRESSION` |
 

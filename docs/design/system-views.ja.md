@@ -88,7 +88,7 @@ Meta Shard のカタログに定義されたテーブルごとに 1 行を返す
 
 テーブル・Stream・Queue に宣言された列ごとに 1 行を返す（Stream と Queue の `_` で始まるイベントシステム列は含めない）。
 
-* 列は、`schema_name`（`STRING`）、`object_type`（`STRING`：`'TABLE'`、`'STREAM'`、または `'QUEUE'`）、`object_name`（`STRING`）、`column_name`（`STRING`）、`ordinal_position`（`UINT64`、定義順で `1` から始まる番号）、`data_type`（`STRING`。名目型を使う列では `<schema>.<type>`、`Nullable(<schema>.<type>)`、`Array(<schema>.<type>)` などの形で返す。[名目型](types.ja.md#名目型)）、`is_nullable`（`BOOL`）、`default_expr`（`Nullable(STRING)`）、`generated_expr`（`Nullable(STRING)`）、`auto_increment`（`BOOL`：テーブルの `AUTO_INCREMENT` 列のみ `TRUE`、それ以外は `FALSE`）、`ttl_expr`（`Nullable(STRING)`：列の `TTL` の期限の式。設定がなければ `NULL`）、`ttl_set_expr`（`Nullable(STRING)`：列の `TTL` の置換値の式。設定がなければ `NULL`）である（旧 `table_name` の廃止と `object_type`・`object_name`・`is_nullable`・`ttl_expr`・`ttl_set_expr` の追加は、実装する各 Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に反映する）。
+* 列は、`schema_name`（`STRING`）、`object_type`（`STRING`：`'TABLE'`、`'STREAM'`、または `'QUEUE'`）、`object_name`（`STRING`）、`column_name`（`STRING`）、`ordinal_position`（`UINT64`、定義順で `1` から始まる番号）、`data_type`（`STRING`。名目型を使う列では `<schema>.<type>`、`Nullable(<schema>.<type>)`、`Array(<schema>.<type>)` などの形で返す。[名目型](types.ja.md#名目型)）、`is_nullable`（`BOOL`）、`default_expr`（`Nullable(STRING)`）、`generated_expr`（`Nullable(STRING)`）、`auto_increment`（`BOOL`：テーブルの `AUTO_INCREMENT` 列のみ `TRUE`、それ以外は `FALSE`）である（旧 `table_name` の廃止と `object_type`・`object_name`・`is_nullable` の追加は、実装する各 Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に反映する）。
 
 ### `system.auto_increments`
 

@@ -23,8 +23,6 @@ var alterActions = []string{
 	"ALTER TABLE t ALTER COLUMN name ADD FIELD a Nullable(INT64)",
 	"ALTER TABLE t ALTER COLUMN name RENAME FIELD a TO b",
 	"ALTER TABLE t ALTER COLUMN name DROP FIELD a",
-	"ALTER TABLE t ALTER COLUMN name SET TTL (NOW()) SET ''",
-	"ALTER TABLE t ALTER COLUMN name DROP TTL",
 	"START JOB ALTER TABLE t ADD INDEX (name)",
 	"ALTER TABLE t DROP INDEX (name)",
 	"START JOB ALTER TABLE t REBUILD INDEX (name)",
@@ -63,8 +61,8 @@ func TestAlterTableOfATableThatDoesNotExistFails(t *testing.T) {
 	}
 }
 
-// ALTER TABLE of the TTL of a standard table and of its columns binds and
-// validates TTL expressions.
+// ALTER TABLE of the row TTL of a standard table binds and validates TTL
+// expressions.
 func TestAlterTableOfTheTTLOfAStandardTable(t *testing.T) {
 	tbl := items(t)
 	var uses, reads, snap int
@@ -74,8 +72,6 @@ func TestAlterTableOfTheTTLOfAStandardTable(t *testing.T) {
 	}{
 		{"ALTER TABLE t SET ttl = NOW()", reasons.InvalidRequest},
 		{"ALTER TABLE t SET ttl = NULL", reasons.Error{}},
-		{"ALTER TABLE t ALTER COLUMN name SET TTL (NOW()) SET ''", reasons.InvalidRequest},
-		{"ALTER TABLE t ALTER COLUMN name DROP TTL", reasons.Error{}},
 	} {
 		_, err := bindAlter(t, tc.sql, oneTable{t: tbl, reads: &uses}, oneTable{t: tbl, reads: &reads}, oneTable{t: tbl, reads: &snap})
 		if reasonOf(err) != tc.want {

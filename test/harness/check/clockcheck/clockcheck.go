@@ -85,7 +85,7 @@ const maxGainRate = 25
 // un-flushed ClockAdvance).
 const uptimeSaveInterval = time.Minute
 
-// TTLDeletion records one verified row or column TTL expiry deadline produced
+// TTLDeletion records one verified row TTL expiry deadline produced
 // by ttlcheck for a committed entry.
 type TTLDeletion struct {
 	Shard    ids.ShardID

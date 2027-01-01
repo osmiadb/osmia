@@ -771,9 +771,6 @@ func dumpColumn(c *ColumnDef) string {
 	case c.Generated != nil:
 		s += " (stored " + dump(c.Generated) + ")"
 	}
-	if c.TTL != nil {
-		s += " (ttl " + dump(c.TTL) + " " + dump(c.TTLSet) + ")"
-	}
 	return s + ")"
 }
 
@@ -824,10 +821,6 @@ func dumpAlter(n *SchemaAlteration) string {
 		s = "(rename-field " + dump(n.Column) + " " + path() + " " + dump(n.NewName) + ")"
 	case AlterDropField:
 		s = "(drop-field " + dump(n.Column) + " " + path() + ")"
-	case AlterSetColumnTTL:
-		s = "(set-column-ttl " + dump(n.Column) + " " + dump(n.TTL) + " " + dump(n.TTLSet) + ")"
-	case AlterDropColumnTTL:
-		s = "(drop-column-ttl " + dump(n.Column) + ")"
 	case AlterAddIndex:
 		s = "(add-index " + dump(n.Column) + ")"
 	case AlterDropIndex:

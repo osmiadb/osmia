@@ -139,10 +139,9 @@ func queryCountInt64(t *testing.T, cl *client, tn, sql string) int64 {
 	return res.GetRows()[0].GetValues()[0].GetInt64Value()
 }
 
-func seedLargeScaleRows(t *testing.T, cl *client, table, tn string, total int, colExp, rowExp time.Time, padPrefix string) {
+func seedLargeScaleRows(t *testing.T, cl *client, table, tn string, total int, rowExp time.Time, padPrefix string) {
 	t.Helper()
 	basePad := strings.Repeat(padPrefix, scaleDMLPadBytes)
-	colExpStr := colExp.UTC().Format(time.RFC3339)
 	rowExpStr := rowExp.UTC().Format(time.RFC3339)
 	for start := 1; start <= total; start += scaleInsertBatch {
 		end := min(start+scaleInsertBatch-1, total)
@@ -150,10 +149,10 @@ func seedLargeScaleRows(t *testing.T, cl *client, table, tn string, total int, c
 		for id := start; id <= end; id++ {
 			pad := fmt.Sprintf("%s-%04d-%s", padPrefix, id, basePad[:scaleDMLPadBytes-len(padPrefix)-6])
 			sql := fmt.Sprintf(
-				"INSERT INTO %s (id, note, secret, col_exp, row_exp, pad) VALUES ($p1, 'init', $p2, TIMESTAMP '%s', TIMESTAMP '%s', $p3)",
-				table, colExpStr, rowExpStr,
+				"INSERT INTO %s (id, note, row_exp, pad) VALUES ($p1, 'init', TIMESTAMP '%s', $p2)",
+				table, rowExpStr,
 			)
-			steps = append(steps, sqlStep(sql, int64Value(int64(id)), stringValue(fmt.Sprintf("sec-%d", id)), stringValue(pad)))
+			steps = append(steps, sqlStep(sql, int64Value(int64(id)), stringValue(pad)))
 		}
 		if tn != "" {
 			cl.batchIn(t, tn, steps...)
@@ -178,23 +177,21 @@ func TestDMLAndTTLMultiChunkScaleMatrix(t *testing.T) {
 
 			cl.execDDL(t,
 				sqlStep(createTKString),
-				sqlStep("CREATE TABLE sc_g (id INT64, note STRING, secret STRING TTL (col_exp) SET 'CLEARED', col_exp TIMESTAMP, row_exp TIMESTAMP, pad STRING, PRIMARY KEY (id), INDEX (col_exp), INDEX (row_exp)) SET ttl = row_exp"),
+				sqlStep("CREATE TABLE sc_g (id INT64, note STRING, row_exp TIMESTAMP, pad STRING, PRIMARY KEY (id), INDEX (row_exp)) SET ttl = row_exp"),
 				sqlStep("CREATE TABLE sc_g_dst (id INT64, note STRING, pad STRING, PRIMARY KEY (id))"),
-				sqlStep("CREATE TABLE sc_t (tn tk_string, id INT64, note STRING, secret STRING TTL (col_exp) SET 'CLEARED', col_exp TIMESTAMP, row_exp TIMESTAMP, pad STRING, PRIMARY KEY (id), INDEX (col_exp), INDEX (row_exp)) TENANT KEY (tn) SET ttl = row_exp"),
+				sqlStep("CREATE TABLE sc_t (tn tk_string, id INT64, note STRING, row_exp TIMESTAMP, pad STRING, PRIMARY KEY (id), INDEX (row_exp)) TENANT KEY (tn) SET ttl = row_exp"),
 				sqlStep("CREATE TABLE sc_t_dst (tn tk_string, id INT64, note STRING, pad STRING, PRIMARY KEY (id)) TENANT KEY (tn)"),
 			)
 
 			tnA, shardA, tnB, shardB := findTwoDistinctShardTenants(t, cl, s, "sc")
 			t.Logf("scale matrix shards: meta, global, %s (%s), %s (%s)", shardA, tnA, shardB, tnB)
 
-			gColExp := base.Add(1 * time.Hour)
 			gRowExp := base.Add(2 * time.Hour)
-			tColExp := base.Add(3 * time.Hour)
 			tRowExp := base.Add(4 * time.Hour)
 
-			seedLargeScaleRows(t, cl, "sc_g", "", scaleGlobalRows, gColExp, gRowExp, "g")
-			seedLargeScaleRows(t, cl, "sc_t", tnA, scaleTenantRowsEach, tColExp, tRowExp, "a")
-			seedLargeScaleRows(t, cl, "sc_t", tnB, scaleTenantRowsEach, tColExp, tRowExp, "b")
+			seedLargeScaleRows(t, cl, "sc_g", "", scaleGlobalRows, gRowExp, "g")
+			seedLargeScaleRows(t, cl, "sc_t", tnA, scaleTenantRowsEach, tRowExp, "a")
+			seedLargeScaleRows(t, cl, "sc_t", tnB, scaleTenantRowsEach, tRowExp, "b")
 
 			// Global >64 MiB UPDATE spans multiple 4 MiB read chunks.
 			commitsBefore := tenantlessCommits(t, cl)
@@ -322,25 +319,7 @@ func TestDMLAndTTLMultiChunkScaleMatrix(t *testing.T) {
 				t.Fatalf("osmia_jobs{shard_id=meta,state=SUCCEEDED} = %v, want >= 3", got)
 			}
 
-			// Global >64 MiB Column TTL then Row TTL, each spanning multiple 4 MiB read chunks.
-			commitsBefore = commitlogEntriesSum(t, s)
-			ss.clk.stepToward(2*time.Hour, gColExp.Add(5*time.Minute))
-			if !procrunner.Until(consumePatience, func() bool {
-				return ttlShardMetric(t, s, "osmia_table_ttl_cleared_columns_total", "global", "sc_g", map[string]string{"column_name": "secret"}) == scaleGlobalRows
-			}) {
-				t.Fatalf("sc_g column TTL cleared = %v, want %d",
-					ttlShardMetric(t, s, "osmia_table_ttl_cleared_columns_total", "global", "sc_g", map[string]string{"column_name": "secret"}),
-					scaleGlobalRows)
-			}
-			if delta := commitlogEntriesSum(t, s) - commitsBefore; delta < 17 {
-				t.Fatalf("sc_g column TTL commitlog entry delta = %d, want >= 17 chunks for 70 MiB dataset", delta)
-			} else {
-				t.Logf("sc_g column TTL commitlog entry delta = %d", delta)
-			}
-			if got := queryCountInt64(t, cl, "", "SELECT count(*) FROM sc_g WHERE secret = 'CLEARED'"); got != scaleGlobalRows {
-				t.Fatalf("sc_g cleared rows = %d, want %d", got, scaleGlobalRows)
-			}
-
+			// Global >64 MiB row TTL spanning multiple 4 MiB read chunks.
 			commitsBefore = commitlogEntriesSum(t, s)
 			ss.clk.stepToward(2*time.Hour, gRowExp.Add(5*time.Minute))
 			if !procrunner.Until(consumePatience, func() bool {
@@ -359,25 +338,7 @@ func TestDMLAndTTLMultiChunkScaleMatrix(t *testing.T) {
 				t.Fatalf("sc_g remaining rows after row TTL = %d, want 0", got)
 			}
 
-			// Cross-shard >64 MiB Column TTL then Row TTL across shardA and shardB.
-			commitsBefore = commitlogEntriesSum(t, s)
-			ss.clk.stepToward(2*time.Hour, tColExp.Add(5*time.Minute))
-			if !procrunner.Until(consumePatience, func() bool {
-				a := ttlShardMetric(t, s, "osmia_table_ttl_cleared_columns_total", shardA, "sc_t", map[string]string{"column_name": "secret"})
-				b := ttlShardMetric(t, s, "osmia_table_ttl_cleared_columns_total", shardB, "sc_t", map[string]string{"column_name": "secret"})
-				return a == scaleTenantRowsEach && b == scaleTenantRowsEach
-			}) {
-				t.Fatalf("sc_t column TTL cleared = (%s:%v, %s:%v), want (%d, %d)",
-					shardA, ttlShardMetric(t, s, "osmia_table_ttl_cleared_columns_total", shardA, "sc_t", map[string]string{"column_name": "secret"}),
-					shardB, ttlShardMetric(t, s, "osmia_table_ttl_cleared_columns_total", shardB, "sc_t", map[string]string{"column_name": "secret"}),
-					scaleTenantRowsEach, scaleTenantRowsEach)
-			}
-			if delta := commitlogEntriesSum(t, s) - commitsBefore; delta < 10 {
-				t.Fatalf("sc_t column TTL commitlog entry delta = %d, want >= 10 chunks across shards", delta)
-			} else {
-				t.Logf("sc_t column TTL commitlog entry delta = %d", delta)
-			}
-
+			// Cross-shard >64 MiB row TTL across shardA and shardB.
 			commitsBefore = commitlogEntriesSum(t, s)
 			ss.clk.stepToward(2*time.Hour, tRowExp.Add(5*time.Minute))
 			if !procrunner.Until(consumePatience, func() bool {

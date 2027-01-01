@@ -44,8 +44,8 @@ func TestCreateTenantTypeTakesFourBaseTypes(t *testing.T) {
 	}
 }
 
-// The column of TENANT KEY has no DEFAULT, AUTO_INCREMENT, generated
-// expression, or TTL, and the statement fails with INVALID_REQUEST. Another
+// The column of TENANT KEY has no DEFAULT, AUTO_INCREMENT, or generated
+// expression, and the statement fails with INVALID_REQUEST. Another
 // column of the table can have them.
 func TestTheColumnOfTenantKeyHasNoComputedValue(t *testing.T) {
 	cat := tables{}
@@ -53,7 +53,6 @@ func TestTheColumnOfTenantKeyHasNoComputedValue(t *testing.T) {
 		"tn tk_string DEFAULT 'a'",
 		"tn tk_int64 AUTO_INCREMENT",
 		"tn tk_string AS (name) STORED",
-		"tn tk_string TTL (NOW()) SET 'a'",
 	} {
 		sql := "CREATE TABLE t (" + def + ", name STRING, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"
 		if _, err := bindIn(t, sql, cat, cat); reasonOf(err) != reasons.InvalidRequest {

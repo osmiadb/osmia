@@ -88,7 +88,7 @@ func (b ddlBinder) eventSchema(d *syntax.EventDef, full string, kind catalog.Obj
 // refuseEventElements fails with INVALID_REQUEST when d, the definition of
 // the events of the object full of the kind kind, has an element that
 // events do not have: a primary key, a unique constraint, an index, an
-// AUTO_INCREMENT column, an ENFORCED link, or a TTL.
+// AUTO_INCREMENT column, or an ENFORCED link.
 func refuseEventElements(d *syntax.EventDef, full string, kind catalog.ObjectKind) error {
 	var what dberr.Msg
 	switch {
@@ -102,8 +102,6 @@ func refuseEventElements(d *syntax.EventDef, full string, kind catalog.ObjectKin
 		what = dberr.Sprintf("an AUTO_INCREMENT column")
 	case slices.ContainsFunc(d.Links, func(l *syntax.LinkDef) bool { return l.Enforced }):
 		what = dberr.Sprintf("an ENFORCED link")
-	case slices.ContainsFunc(d.Columns, func(c *syntax.ColumnDef) bool { return c.TTL != nil }):
-		what = dberr.Sprintf("a TTL")
 	default:
 		return nil
 	}
@@ -225,11 +223,8 @@ func (b ddlBinder) bindAlterEvents(kind catalog.ObjectKind, s *syntax.AlterEvent
 	a := &alteration{name: s.Name, full: full, kind: kind, old: eventsDef{id: id, e: oldEvents}, def: eventsDef{id: id, e: events}, object: def}
 	switch s.Alter.Action {
 	case syntax.AlterAddColumn:
-		switch {
-		case s.Alter.ColumnDef.AutoIncrement:
+		if s.Alter.ColumnDef.AutoIncrement {
 			return nil, refuseEvent(s.Alter, full, kind, dberr.Sprintf("AUTO_INCREMENT column"))
-		case s.Alter.ColumnDef.TTL != nil:
-			return nil, refuseEvent(s.Alter, full, kind, dberr.Sprintf("TTL"))
 		}
 		_, err = b.addColumn(s.Alter, a)
 	case syntax.AlterDropColumn:
@@ -274,7 +269,7 @@ func (b ddlBinder) bindAlterEvents(kind catalog.ObjectKind, s *syntax.AlterEvent
 		return nil, refuseEvent(s.Alter, full, kind, dberr.Sprintf("INDEX"))
 	case syntax.AlterRebuildConstraint:
 		return nil, refuseEvent(s.Alter, full, kind, dberr.Sprintf("unique constraint"))
-	case syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterSetColumnTTL, syntax.AlterDropColumnTTL:
+	case syntax.AlterSetTTL, syntax.AlterDropTTL:
 		return nil, refuseEvent(s.Alter, full, kind, dberr.Sprintf("TTL"))
 	}
 	if err != nil {

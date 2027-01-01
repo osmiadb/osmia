@@ -635,13 +635,11 @@ type ColumnsRow[V any] struct {
 	DefaultExpr     V // default_expr Nullable(STRING)
 	GeneratedExpr   V // generated_expr Nullable(STRING)
 	AutoIncrement   V // auto_increment BOOL
-	TtlExpr         V // ttl_expr Nullable(STRING)
-	TtlSetExpr      V // ttl_set_expr Nullable(STRING)
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r ColumnsRow[V]) Values() []V {
-	return []V{r.SchemaName, r.ObjectType, r.ObjectName, r.ColumnName, r.OrdinalPosition, r.DataType, r.IsNullable, r.DefaultExpr, r.GeneratedExpr, r.AutoIncrement, r.TtlExpr, r.TtlSetExpr}
+	return []V{r.SchemaName, r.ObjectType, r.ObjectName, r.ColumnName, r.OrdinalPosition, r.DataType, r.IsNullable, r.DefaultExpr, r.GeneratedExpr, r.AutoIncrement}
 }
 
 // AutoIncrementsRow is a row of system.auto_increments, with one field for each column. The linter
@@ -1498,8 +1496,6 @@ var viewTable = [...]viewEntry{
 		{name: "default_expr", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The `DEFAULT` expression. `NULL` when none is given"},
 		{name: "generated_expr", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The expression of a generated column. `NULL` for an ordinary column"},
 		{name: "auto_increment", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether `AUTO_INCREMENT` is declared"},
-		{name: "ttl_expr", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The column `TTL` expiration expression. `NULL` when no column `TTL` is declared"},
-		{name: "ttl_set_expr", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The column `TTL` replacement expression. `NULL` when no column `TTL` is declared"},
 	}},
 	{name: "auto_increments", columns: []Column{
 		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},

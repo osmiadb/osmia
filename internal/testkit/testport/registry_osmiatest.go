@@ -225,7 +225,7 @@ var registry = []Entry{
 	{Name: DefectDMLChunkSkipCursorAdvance, GoIdent: "DefectDMLChunkSkipCursorAdvance", Kind: PortDefect, Description: "Commits a DML job chunk without advancing the stored row cursor past the processed range"},
 	{Name: DefectDMLChunkCrossTenantBleed, GoIdent: "DefectDMLChunkCrossTenantBleed", Kind: PortDefect, Description: "Allows a DML job chunk to mutate rows belonging to more than one tenant in a single commit"},
 	{Name: DefectDropCascadeSkipPausedDMLKill, GoIdent: "DefectDropCascadeSkipPausedDMLKill", Kind: PortDefect, Description: "Skips killing paused active DML jobs when DROP TABLE CASCADE commits"},
-	{Name: DefectTableTTLExpireBeforeDeadline, GoIdent: "DefectTableTTLExpireBeforeDeadline", Kind: PortDefect, Description: "Expires rows or columns via table TTL before their evaluated deadline reaches leader time"},
+	{Name: DefectTableTTLExpireBeforeDeadline, GoIdent: "DefectTableTTLExpireBeforeDeadline", Kind: PortDefect, Description: "Expires rows via table TTL before their evaluated deadline reaches leader time"},
 	{Name: DefectTableTTLSkipFenceCheck, GoIdent: "DefectTableTTLSkipFenceCheck", Kind: PortDefect, Description: "Runs table TTL expiration commits for a fenced tenant without waiting for unfence"},
 	{Name: DefectTableTTLIgnoreBackgroundPaused, GoIdent: "DefectTableTTLIgnoreBackgroundPaused", Kind: PortDefect, Description: "Runs table TTL expiration commits while background_paused is true"},
 	{Name: DefectHistoryDropSkipsLimited, GoIdent: "DefectHistoryDropSkipsLimited", Kind: PortDefect, Description: "Drops applied and pending CommitHistory segments by age or node cap without raising limited"},

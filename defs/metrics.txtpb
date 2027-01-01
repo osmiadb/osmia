@@ -346,23 +346,13 @@ metrics {
   nodes: METRIC_NODES_LEADER
 }
 metrics {
-  name: "osmia_table_ttl_cleared_columns_total"
-  type: METRIC_TYPE_COUNTER
-  labels: "shard_id"
-  labels: "schema_name"
-  labels: "table_name"
-  labels: "column_name"
-  description: "The number of column values replaced by table column TTL"
-  nodes: METRIC_NODES_LEADER
-}
-metrics {
   name: "osmia_table_ttl_skipped_rows_total"
   type: METRIC_TYPE_COUNTER
   labels: "shard_id"
   labels: "schema_name"
   labels: "table_name"
   labels: "reason"
-  description: "The number of rows skipped by table TTL. `reason` is `value_out_of_range`, `check_violation`, `unique_violation`, `not_null_violation`, `size_limit_exceeded`, `shared_data_size`, `buffer_full`, `division_by_zero`, `invalid_value`, or `dependents_exist`"
+  description: "The number of rows skipped by table TTL. `reason` is `value_out_of_range`, `not_null_violation`, `size_limit_exceeded`, `division_by_zero`, or `invalid_value`"
   nodes: METRIC_NODES_LEADER
 }
 metrics {
@@ -371,7 +361,7 @@ metrics {
   labels: "shard_id"
   labels: "schema_name"
   labels: "table_name"
-  description: "The age of the oldest overdue row or column TTL deadline not yet applied. 0 when none is overdue"
+  description: "The age of the oldest overdue row TTL deadline not yet applied. 0 when none is overdue"
   nodes: METRIC_NODES_LEADER
 }
 metrics {
@@ -837,3 +827,4 @@ retired: "osmia_stream_cron_skipped_total"
 retired: "osmia_jobs_active"
 retired: "osmia_completed_events"
 retired: "osmia_completed_size_bytes"
+retired: "osmia_table_ttl_cleared_columns_total"

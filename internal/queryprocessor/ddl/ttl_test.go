@@ -90,30 +90,12 @@ func rowTTL(child *catalog.Table, spec catalog.TableTTLSpec) {
 	child.RowTTL = opt.Some(spec)
 }
 
-// columnOnlyTTL declares spec as the TTL of a column of child, which has no row
-// TTL.
-func columnOnlyTTL(child *catalog.Table, spec catalog.TableTTLSpec) {
-	memo, _ := child.AddColumn("memo", types.Of(types.String))
-	pos, _ := child.ColumnIndex(memo)
-	child.Columns[pos].TTL = opt.Some(catalog.ColumnTTLSpec{
-		Expr:                spec.Expr,
-		SetExpr:             catalog.Expression{SQL: "''"},
-		ReferencedColumnIDs: spec.ReferencedColumnIDs,
-		LinkedRefs:          spec.LinkedRefs,
-	})
-}
-
 func TestDropTableRejectsTTLTargetDependents(t *testing.T) {
-	t.Run("row TTL", func(t *testing.T) { testDropTableRejectsTTLTargetDependents(t, rowTTL) })
-	t.Run("column TTL only", func(t *testing.T) { testDropTableRejectsTTLTargetDependents(t, columnOnlyTTL) })
-}
-
-func testDropTableRejectsTTLTargetDependents(t *testing.T, place func(*catalog.Table, catalog.TableTTLSpec)) {
 	tx := newMemTxn()
 	if err := CreateNamespace(tx, "public", &catalog.Namespace{ID: catalog.PublicID}); err != nil {
 		t.Fatal(err)
 	}
-	grandID, parentID, childID := makeTTLChain(t, tx, catalog.PublicID, catalog.PublicID, catalog.PublicID, "public", "public", "public", place)
+	grandID, parentID, childID := makeTTLChain(t, tx, catalog.PublicID, catalog.PublicID, catalog.PublicID, "public", "public", "public", rowTTL)
 
 	_, err := DropTable(tx, catalog.PublicID, "parent", "public.parent", parentID, false)
 	wantDDLError(t, "DROP TABLE parent", err, reasons.DependentsExist, map[string]string{

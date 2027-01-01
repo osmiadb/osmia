@@ -144,8 +144,8 @@ func (b ddlBinder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 		err = b.dropLink(act, a)
 	case syntax.AlterDropConstraint:
 		err = dropConstraint(act, a)
-	case syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterSetColumnTTL, syntax.AlterDropColumnTTL:
-		if err = recordAlterTableTTLSelects(b.s.out, b.s.cfg.catalog.Uses, t, nsName, s.Name.Name.Name, act.TTL, act.TTLSet); err == nil {
+	case syntax.AlterSetTTL, syntax.AlterDropTTL:
+		if err = recordAlterTableTTLSelects(b.s.out, b.s.cfg.catalog.Uses, t, nsName, s.Name.Name.Name, act.TTL); err == nil {
 			err = bindAlterTTL(b, act, a)
 		}
 	case syntax.AlterSetDataType:

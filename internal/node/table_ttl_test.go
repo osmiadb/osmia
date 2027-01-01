@@ -3,13 +3,10 @@ package node
 import (
 	"context"
 	"fmt"
-	"path/filepath"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -41,7 +38,7 @@ func installSpyTableTTL(t *testing.T, n *Node) (listCalls, chunkCalls *atomic.In
 	}
 	r := tablettl.New(n.o.Executor, dataIDs, n.stopOnFailure)
 	n.tableTTL = r
-	tbl := queryprocessor.TTLTableTarget{TableID: 999, SchemaName: "public", TableName: "spy", HasRowTTL: true}
+	tbl := queryprocessor.TTLTableTarget{TableID: 999, SchemaName: "public", TableName: "spy"}
 	r.Start(tablettl.Config{
 		Now:                     func() ids.EpochMicros { return n.o.Clock.WallNow().EpochMicros() },
 		WaitFor:                 n.uptime.WaitFor,
@@ -122,33 +119,6 @@ func TestWakeTableTTLForApply(t *testing.T) {
 		n.o.Executor.RunUntilQuiet()
 		if got := chunkCalls.Load() - baseChunk; got != 0 {
 			t.Fatalf("delete-only TTLOrigin woke %d shards, want 0", got)
-		}
-
-		// Update TTLOrigin (TablePut) on Global wakes all data shards.
-		_, chunkCalls = installSpyTableTTL(t, n)
-		baseChunk = chunkCalls.Load()
-		wakeTableTTLForApply(n, n.global, logentry.Entry{
-			TTLOrigin: true,
-			Mutations: []logentry.Mutation{logentry.TablePut{Key: tableRowKeyTagOnly()}},
-		}, false)
-		n.o.Executor.RunUntilQuiet()
-		if got := chunkCalls.Load() - baseChunk; got != wantShards {
-			t.Fatalf("update TTLOrigin on Global woke %d shards, want %d", got, wantShards)
-		}
-
-		// Update TTLOrigin (TablePut) on a non-Global data shard wakes that shard.
-		if len(n.dataShards) < 2 || n.dataShards[1].id == shardmap.GlobalID {
-			t.Fatalf("expected non-Global data shard at index 1, got %v", n.dataShards[1].id)
-		}
-		_, chunkCalls = installSpyTableTTL(t, n)
-		baseChunk = chunkCalls.Load()
-		wakeTableTTLForApply(n, n.dataShards[1], logentry.Entry{
-			TTLOrigin: true,
-			Mutations: []logentry.Mutation{logentry.TablePut{Key: tableRowKeyTagOnly()}},
-		}, false)
-		n.o.Executor.RunUntilQuiet()
-		if got := chunkCalls.Load() - baseChunk; got != 1 {
-			t.Fatalf("update TTLOrigin on %s woke %d shards, want 1", n.dataShards[1].id, got)
 		}
 
 		// Tenant fence mutation wakes the shard.
@@ -320,61 +290,6 @@ func TestSnapshotInstallWakesTableTTLAfterPublish(t *testing.T) {
 			}
 		})
 	})
-}
-
-func TestTableTTLSharedDataSizeEndToEnd(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "data")
-	n, p := openRefNode(t, dir, 0)
-	base := clock.Real{}.WallNow().Time().UTC().Truncate(time.Microsecond)
-	mustRun(t, p, tenant.Key{},
-		"CREATE TABLE shared_ttl (id INT64, exp TIMESTAMP, body STRING TTL (exp) SET '"+strings.Repeat("g", 2048)+"', PRIMARY KEY (id)) SHARED",
-		fmt.Sprintf("INSERT INTO shared_ttl (id, exp, body) VALUES (1, TIMESTAMP '%s', 'a')", base.Add(time.Hour).Format(time.RFC3339Nano)),
-	)
-	size := n.ref.Root().Bytes
-	if err := n.Close(t.Context(), true); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-
-	clk := clock.NewVirtual(clock.Real{})
-	if _, err := clk.Advance(2 * time.Hour); err != nil {
-		t.Fatal(err)
-	}
-	h, _, codes := testHalter()
-	n, err := Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: clk, Stop: h.Stop, MaxSharedDataBytes: size + 16}))
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	defer func() {
-		if cerr := n.Close(t.Context(), true); cerr != nil {
-			t.Errorf("Close: %v", cerr)
-		}
-		if len(*codes) != 0 {
-			t.Errorf("unexpected halt codes: %v", *codes)
-		}
-	}()
-	if _, err := n.Lead(t.Context()); err != nil {
-		t.Fatalf("Lead: %v", err)
-	}
-	// Let D catch up at 25x after the 2-hour downtime between close and reopen.
-	for range 3 {
-		if _, err := clk.Advance(time.Minute); err != nil {
-			t.Fatal(err)
-		}
-		n.o.Executor.RunUntilQuiet()
-	}
-	n.tableTTL.WakeAll()
-	n.o.Executor.RunUntilQuiet()
-
-	ms := n.tableTTL.Metrics()
-	var gotSkip uint64
-	for _, m := range ms {
-		if m.TableName == "shared_ttl" {
-			gotSkip += m.SkippedRows[metrics.TableTTLSkipSharedDataSize]
-		}
-	}
-	if gotSkip < 1 {
-		t.Fatalf("shared_ttl metrics = %+v, want shared_data_size skip >= 1", ms)
-	}
 }
 
 func TestTermStartWakesTableTTL(t *testing.T) {

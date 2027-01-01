@@ -52,7 +52,7 @@ func (r *exprRule) columnNames(parts []*syntax.Ident, x *Expr) {
 
 // keptText is the sealed set of expressions of a definition that read names:
 // the expression of a generated column, the condition of a CHECK constraint,
-// the row TTL expression, or a column TTL expiration expression.
+// or the row TTL expression.
 type keptText interface {
 	sql(d schemaDef) string
 	set(d schemaDef, text string)
@@ -61,7 +61,6 @@ type keptText interface {
 type keptGenerated struct{ col int }
 type keptCheck struct{ check int }
 type keptRowTTL struct{}
-type keptColumnTTL struct{ col int }
 
 func (k keptGenerated) sql(d schemaDef) string {
 	return d.columns().Columns[k.col].Generated.SQL
@@ -94,19 +93,6 @@ func (keptRowTTL) set(d schemaDef, text string) {
 			spec.Expr = catalog.Expression{SQL: text}
 			t.RowTTL = opt.Some(spec)
 		}
-	}
-}
-
-func (k keptColumnTTL) sql(d schemaDef) string {
-	spec, _ := d.columns().Columns[k.col].TTL.Get()
-	return spec.Expr.SQL
-}
-
-func (k keptColumnTTL) set(d schemaDef, text string) {
-	def := d.columns()
-	if spec, ok := def.Columns[k.col].TTL.Get(); ok {
-		spec.Expr = catalog.Expression{SQL: text}
-		def.Columns[k.col].TTL = opt.Some(spec)
 	}
 }
 
@@ -171,23 +157,6 @@ func (b ddlBinder) keptNames(d schemaDef, full string, f func(k keptText, names 
 				return err
 			}
 			if err := f(keptRowTTL{}, names); err != nil {
-				return err
-			}
-		}
-		for i, c := range t.Columns {
-			spec, ok := c.TTL.Get()
-			if !ok {
-				continue
-			}
-			e, err := parseKept(d, spec.Expr.SQL)
-			if err != nil {
-				return err
-			}
-			names = nil
-			if _, _, err := bindTTLExpr(cb.ddl(), t, full, e, dberr.Sprintf("the TTL of the column %s of the table %s", dberr.IdentOf(c), qualifiedIdent(full)), nil, record); err != nil {
-				return err
-			}
-			if err := f(keptColumnTTL{col: i}, names); err != nil {
 				return err
 			}
 		}

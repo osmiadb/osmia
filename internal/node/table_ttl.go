@@ -59,24 +59,14 @@ func skipReasonMsg(r metrics.TableTTLSkipReason) dberr.Msg {
 	switch r {
 	case metrics.TableTTLSkipValueOutOfRange:
 		return dberr.Sprintf("value_out_of_range")
-	case metrics.TableTTLSkipCheckViolation:
-		return dberr.Sprintf("check_violation")
-	case metrics.TableTTLSkipUniqueViolation:
-		return dberr.Sprintf("unique_violation")
 	case metrics.TableTTLSkipNotNullViolation:
 		return dberr.Sprintf("not_null_violation")
 	case metrics.TableTTLSkipSizeLimit:
 		return dberr.Sprintf("size_limit_exceeded")
-	case metrics.TableTTLSkipSharedDataSize:
-		return dberr.Sprintf("shared_data_size")
-	case metrics.TableTTLSkipBufferFull:
-		return dberr.Sprintf("buffer_full")
 	case metrics.TableTTLSkipDivisionByZero:
 		return dberr.Sprintf("division_by_zero")
 	case metrics.TableTTLSkipInvalidValue:
 		return dberr.Sprintf("invalid_value")
-	case metrics.TableTTLSkipDependentsExist:
-		return dberr.Sprintf("dependents_exist")
 	default:
 		return dberr.Sprintf("unknown")
 	}
@@ -132,11 +122,6 @@ func touchesTableTTLData(m logentry.Mutation) bool {
 	}
 }
 
-func touchesTableTTLUpdate(m logentry.Mutation) bool {
-	put, ok := m.(logentry.TablePut)
-	return ok && bytes.HasPrefix(put.Key, keys.TableRow.Tag())
-}
-
 func wakeTableTTLForApply(n *Node, sh *shardUnit, e logentry.Entry, catalogChanged bool) {
 	if sh.id == shardmap.MetaID {
 		if slices.ContainsFunc(e.Mutations, touchesControlState) {
@@ -145,16 +130,6 @@ func wakeTableTTLForApply(n *Node, sh *shardUnit, e logentry.Entry, catalogChang
 		return
 	}
 	if e.TTLOrigin {
-		// Delete-only TTL commits cannot introduce or shorten a deadline, but
-		// column TTL replacements can alter columns read by the same row or by
-		// dependent tables (including tenant tables referencing a SHARED row).
-		if slices.ContainsFunc(e.Mutations, touchesTableTTLUpdate) {
-			if sh.id == shardmap.GlobalID {
-				n.tableTTL.WakeAllData(true)
-				return
-			}
-			n.tableTTL.WakeShard(sh.id, false)
-		}
 		return
 	}
 	if catalogChanged || slices.ContainsFunc(e.Mutations, touchesTableTTLData) {

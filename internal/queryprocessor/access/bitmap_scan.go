@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/rowvalue"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
@@ -86,6 +87,17 @@ func compareEncodedBitmapValues(a, b []byte, desc, nullsFirst bool) int {
 	return c
 }
 
+// pkOrderOpts controls small-match PK-sorted bitmap execution in scanBitmap.
+type pkOrderOpts struct {
+	sortSmall bool
+	afterPK   opt.Val[[]byte]
+}
+
+// pkOrderBitmapSortLimit bounds the bitmap cardinality for which
+// scanBitmapSortedPK resolves and sorts primary keys directly from row_id_map
+// instead of streaming table_row in PK order.
+const pkOrderBitmapSortLimit uint64 = 4096
+
 // ScanBitmap evaluates opts.Where via EvalBitmap, and maps the candidate row
 // IDs row_id -> pk -> table_row via row_id_map, in the order of the row IDs,
 // or of the primary key for OrderByKey. A scan in the order of bitmap
@@ -93,10 +105,10 @@ func compareEncodedBitmapValues(a, b []byte, desc, nullsFirst bool) int {
 // of the scan hold every column of opts.Columns, it gives each row from them
 // instead, and fn gets the bytes of the keys that the scan read for the row.
 func ScanBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, need codec.Need, opts BitmapScanOptions, fn func(row codec.Row, size int) (bool, error)) error {
-	return scanBitmap(tx, acct, t, need, opts, anyRowSink{fn: fn})
+	return scanBitmap(tx, acct, t, need, opts, pkOrderOpts{}, anyRowSink{fn: fn})
 }
 
-func scanBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, need codec.Need, opts BitmapScanOptions, out rowSink) error {
+func scanBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, need codec.Need, opts BitmapScanOptions, pkOpts pkOrderOpts, out rowSink) error {
 	if opts.Where == nil && len(opts.LazyLinks) == 0 && !opts.OrderByKey {
 		return fmt.Errorf("bitmap scan on table %d: Where expression is nil", t.Def.ID)
 	}
@@ -134,6 +146,14 @@ func scanBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, ne
 		keyRange := opts.KeyRange
 		if keyRange == nil {
 			keyRange = Range{Key: catalog.PKKey()}
+		}
+		if pkOpts.sortSmall && opts.Where != nil && len(opts.LazyLinks) == 0 && !opts.OrderPKDesc {
+			if rng, isRange := keyRange.(Range); isRange && rng.selectionKey().Kind() == catalog.PrimaryKeyKind && len(rng.Columns) == 0 {
+				done, err := scanBitmapSortedPK(tx, acct, t, need, opts, pkOpts.afterPK, out)
+				if err != nil || done {
+					return err
+				}
+			}
 		}
 		_, err := scanPage(tx, acct, t, keyRange, need, src, PageScanOptions{
 			Reverse:    opts.OrderPKDesc,
@@ -277,6 +297,121 @@ func scanBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, ne
 		return more
 	})
 	return loopErr
+}
+
+// scanBitmapSortedPK resolves and sorts up to pkOrderBitmapSortLimit matching
+// primary keys directly from row_id_map so indexed PK-ordered scans touch only
+// matching rows instead of scanning every table_row entry. It returns done=false
+// when the match count exceeds the limit or remaining statement memory so the
+// caller falls back to streaming scanPage.
+func scanBitmapSortedPK(
+	tx source.ScanSource,
+	acct *account.Statement,
+	t codec.Table,
+	need codec.Need,
+	opts BitmapScanOptions,
+	afterPKOpt opt.Val[[]byte],
+	out rowSink,
+) (done bool, err error) {
+	adaptScope := acct.Scope()
+	defer adaptScope.Release()
+	var adaptBytes int64
+	defer func() {
+		acct.AddScanBytes(uint64(adaptBytes))
+	}()
+	st, err := prepareAdaptiveLinks(tx, acct, adaptScope, t, opts.Where, nil, &adaptBytes)
+	if err != nil {
+		return false, err
+	}
+	defer st.release()
+	if st.empty {
+		return true, nil
+	}
+	if st.localBM == nil || st.localBM.Cardinality() > pkOrderBitmapSortLimit {
+		return false, nil
+	}
+	card := st.localBM.Cardinality()
+	if card == 0 {
+		return true, nil
+	}
+	kt, err := codec.KeyTenant(t.Def, t.Tenant)
+	if err != nil {
+		return false, err
+	}
+	tableID := t.Def.ID
+	rowPrefix, err := tablekey.TableRowPrefix(tableID, kt)
+	if err != nil {
+		return false, err
+	}
+	rowSource := opts.RowSource
+	if rowSource == nil {
+		rowSource = opts.KeySource
+	}
+	afterPK, hasAfter := afterPKOpt.Get()
+	pks := make([][]byte, 0, card)
+	var (
+		loopErr  error
+		overflow bool
+	)
+	st.localBM.ForEach(func(raw uint64) bool {
+		rowID := ids.RowID(raw)
+		mapKey, merr := tablekey.RowIdMapKey(tableID, kt, rowID)
+		if merr != nil {
+			loopErr = merr
+			return false
+		}
+		pkBytes, found, gerr := tx.Get(rowSource, mapKey)
+		if gerr != nil {
+			loopErr = gerr
+			return false
+		}
+		if !found {
+			loopErr = fmt.Errorf("bitmap scan on table %d: row ID %d missing from row_id_map", tableID, rowID)
+			return false
+		}
+		adaptBytes += int64(len(mapKey) + len(pkBytes))
+		if hasAfter && bytes.Compare(pkBytes, afterPK) <= 0 {
+			return true
+		}
+		if int64(len(pkBytes)) > adaptScope.Available() {
+			overflow = true
+			return false
+		}
+		if herr := adaptScope.Hold(len(pkBytes)); herr != nil {
+			loopErr = herr
+			return false
+		}
+		pks = append(pks, bytes.Clone(pkBytes))
+		return true
+	})
+	if loopErr != nil {
+		return false, loopErr
+	}
+	if overflow {
+		return false, nil
+	}
+	slices.SortFunc(pks, bytes.Compare)
+	reader := cells.New(tx, acct)
+	for _, pkBytes := range pks {
+		rowKey := slices.Concat(rowPrefix, pkBytes)
+		rowVal, found, gerr := tx.Get(rowSource, rowKey)
+		if gerr != nil {
+			return true, gerr
+		}
+		if !found {
+			return true, fmt.Errorf("bitmap scan on table %d: missing table_row %x", tableID, rowKey)
+		}
+		if perr := acct.Pass(len(rowKey) + len(rowVal)); perr != nil {
+			return true, perr
+		}
+		size := int(rowvalue.CountedSize(rowKey, rowVal))
+		acct.AddScanBytes(uint64(size))
+		more, derr := decodeSendRow(out, reader, t, rowKey, rowVal, need, size, nil)
+		if derr != nil || !more {
+			return true, derr
+		}
+	}
+	return true, nil
 }
 
 // streamLazyLinkOrigin streams candidate rows of table t directly from the

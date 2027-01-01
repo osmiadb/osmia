@@ -41,7 +41,6 @@ func actionClass(s *syntax.SchemaAlteration) (alterClass, bool) {
 	case syntax.AlterDropColumn, syntax.AlterRenameTable, syntax.AlterRenameColumn,
 		syntax.AlterSetDefault, syntax.AlterDropDefault, syntax.AlterDropExpression,
 		syntax.AlterAddField, syntax.AlterRenameField, syntax.AlterDropField,
-		syntax.AlterSetColumnTTL, syntax.AlterDropColumnTTL,
 		syntax.AlterDropIndex, syntax.AlterDropConstraint,
 		syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterDropLink:
 		return immediate, true

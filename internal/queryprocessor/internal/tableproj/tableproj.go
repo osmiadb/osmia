@@ -165,7 +165,6 @@ func joinCloseErr(err, closeErr error) error {
 type TTLTableSummary struct {
 	HasTenant    bool
 	TenantTypeID ids.TenantTypeID
-	HasRowTTL    bool
 	IsShared     bool
 }
 
@@ -195,7 +194,6 @@ type TTLTableCandidate struct {
 	TableIdent   dberr.Ident
 	HasTenant    bool
 	TenantTypeID ids.TenantTypeID
-	HasRowTTL    bool
 	IsShared     bool
 }
 
@@ -216,17 +214,6 @@ type CrossTenantDMLCandidate struct {
 	Reservation  catalog.DMLSlotReservation
 }
 
-// TableHasTTL reports whether t declares a row TTL or at least one public
-// column TTL.
-func TableHasTTL(t *catalog.Table) bool {
-	if t.RowTTL.IsSome() {
-		return true
-	}
-	return slices.ContainsFunc(t.Columns, func(c catalog.Column) bool {
-		return c.Stage == catalog.StagePublic && c.TTL.IsSome()
-	})
-}
-
 type tableClassification struct {
 	ttl        opt.Val[TTLTableSummary]
 	pendingDDL opt.Val[PendingDDLTableSummary]
@@ -235,11 +222,10 @@ type tableClassification struct {
 
 func classifyTable(t *catalog.Table) tableClassification {
 	var out tableClassification
-	if TableHasTTL(t) {
+	if t.RowTTL.IsSome() {
 		out.ttl = opt.Some(TTLTableSummary{
 			HasTenant:    t.HasTenant(),
 			TenantTypeID: t.TenantTypeID(),
-			HasRowTTL:    t.RowTTL.IsSome(),
 			IsShared:     t.Shared,
 		})
 	}
@@ -528,7 +514,6 @@ func (s *projState) listTTLCandidates(owns func(hasTenant bool) bool) []TTLTable
 			TableIdent:   tblEntry.ident,
 			HasTenant:    sum.HasTenant,
 			TenantTypeID: sum.TenantTypeID,
-			HasRowTTL:    sum.HasRowTTL,
 			IsShared:     sum.IsShared,
 		})
 	}

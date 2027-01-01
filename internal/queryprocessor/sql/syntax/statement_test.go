@@ -83,7 +83,7 @@ func TestStatements(t *testing.T) {
 		{"CREATE TABLE t (id INT64, plan_id INT64, PRIMARY KEY (id), LINK plan (plan_id) TO plans ENFORCED)", "(create-table t (column id INT64) (column plan_id INT64) (primary-key (id)) (link plan (plan_id) plans enforced))"},
 		{"CREATE TABLE t (tenant_id workspace_id, id UUID, PRIMARY KEY (id)) TENANT KEY (tenant_id)", "(create-table t (column tenant_id (named workspace_id)) (column id UUID) (primary-key (id)) (tenant-key tenant_id))"},
 		{"CREATE TABLE plans (id plan_id, PRIMARY KEY (id)) SHARED", "(create-table plans (column id (named plan_id)) (primary-key (id)) shared)"},
-		{"CREATE TABLE sessions (tenant_id workspace_id, id UUID, expires_at TIMESTAMP, memo Nullable(STRING) TTL (expires_at + 30d) SET NULL, PRIMARY KEY (id)) TENANT KEY (tenant_id) SET ttl = expires_at", "(create-table sessions (column tenant_id (named workspace_id)) (column id UUID) (column expires_at TIMESTAMP) (column memo (NULLABLE STRING) (ttl (+ expires_at 30d) NULL)) (primary-key (id)) (tenant-key tenant_id) (ttl expires_at))"},
+		{"CREATE TABLE sessions (tenant_id workspace_id, id UUID, expires_at TIMESTAMP, PRIMARY KEY (id)) TENANT KEY (tenant_id) SET ttl = expires_at", "(create-table sessions (column tenant_id (named workspace_id)) (column id UUID) (column expires_at TIMESTAMP) (primary-key (id)) (tenant-key tenant_id) (ttl expires_at))"},
 		{"CREATE TABLE trail (trail STRING, PRIMARY KEY (trail))", "(create-table trail (column trail STRING) (primary-key (trail)))"},
 		{"CROSS TENANT SELECT * FROM invoices", "(query cross-tenant (select [*] (from invoices)))"},
 		{"CROSS TENANT EXCLUDING FENCED SELECT * FROM invoices", "(query cross-tenant excluding-fenced (select [*] (from invoices)))"},

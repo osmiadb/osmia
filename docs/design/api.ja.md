@@ -180,7 +180,7 @@ gRPC の標準のステータスコードに `google.rpc.ErrorInfo` を添えて
 * `WATERMARK_INVALID`：[`Watch` とウォーターマーク](#watch-とウォーターマーク)、[自動やり直しと冪等性](sdk.ja.md#自動やり直しと冪等性)
 * `IDEMPOTENCY_KEY_REUSED`：[冪等キー](transactions.ja.md#冪等キーidempotency_key)
 * `REFERENCE_VIOLATION`：[リンクの検査](tables.ja.md#リンクの検査)、[リンクとテナント](tenants.ja.md#リンクとテナント)
-* `DEPENDENTS_EXIST`：[削除](schema-changes.ja.md#削除)、[参照されている列](schema-changes.ja.md#参照されている列)、[リンクの検査](tables.ja.md#リンクの検査)、[行の TTL と列の TTL](tables.ja.md#行の-ttl-と列の-ttl)、[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)、[認証情報の管理](security.ja.md#認証情報の管理)
+* `DEPENDENTS_EXIST`：[削除](schema-changes.ja.md#削除)、[参照されている列](schema-changes.ja.md#参照されている列)、[リンクの検査](tables.ja.md#リンクの検査)、[行の TTL](tables.ja.md#行の-ttl)、[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)、[認証情報の管理](security.ja.md#認証情報の管理)
 * `JOB_IN_PROGRESS`：[枠](jobs.ja.md#枠)
 * `TENANT_FENCED`：[`FENCE TENANT` と `UNFENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant)（`FAILED_PRECONDITION`、公式 SDK は自動でやり直さない。現在有効な遮断により拒否された場合は `metadata` に `tenantType`・`tenant`・現在の公開 `fenceId` を付け、未遮断テナントに対する空でない `fence_token` や `FENCE TENANT REPLACE` の不一致では `fenceId` を付けない。実装する PR で [`defs/reasons.txtpb`](../../defs/reasons.txtpb) に加える）
 * `TENANT_NOT_DRAINED`：[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)（`FAILED_PRECONDITION`、公式 SDK は自動でやり直さない。当該テナントに未完了イベントが残っている状態での `FORCE` なしの `PURGE TENANT` で返し、`metadata` の `pendingCategory`（`'pending'`、`'dlq'`、`'scheduled'`、`'outbox'` のいずれか）と `pendingCount` で最初に見つかった未完了分類と件数を伝える。実装する Milestone で [`defs/reasons.txtpb`](../../defs/reasons.txtpb) に加える）

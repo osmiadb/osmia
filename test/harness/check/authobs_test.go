@@ -642,7 +642,6 @@ func TestBuildAuthObsNotModelledSuppressesTX6(t *testing.T) {
 		{name: "alter_stream_add_link", sql: "ALTER STREAM public.s ADD LINK p (pid) TO public.parent"},
 		{name: "alter_queue_add_link", sql: "ALTER QUEUE public.q ADD LINK p (pid) TO public.parent"},
 		{name: "alter_table_set_ttl", sql: "ALTER TABLE public.t SET ttl = p.ttl"},
-		{name: "alter_table_add_column_ttl", sql: "ALTER TABLE public.t ADD COLUMN memo STRING TTL (at + 1d) SET ''"},
 		{name: "reuse_probe_not_modelled", sql: "PURGE TENANT", probe: opt.Some(history.KeyReuseExecuteTxProbe())},
 	}
 

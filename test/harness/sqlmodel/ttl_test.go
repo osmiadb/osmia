@@ -88,7 +88,7 @@ func TestTTLMultiHopLinksPrecedenceGeneratedDeltas(t *testing.T) {
 		},
 	}
 	// usage table with ENFORCED link to workspaces (2-hop to SHARED plans),
-	// row TTL, column TTL, GENERATED column, scalar index, array index, and UNIQUE.
+	// row TTL, scalar index, array index, and UNIQUE.
 	usage := &catalog.Table{
 		ID: idUsage, KeyVersion: catalog.KeyVersion1, MaxColumnID: 7, MaxConstraintID: 2, MaxIndexID: 2, MaxLinkID: 1,
 		TenantColumn: 1, TenantType: wsTenantType,
@@ -96,13 +96,7 @@ func TestTTLMultiHopLinksPrecedenceGeneratedDeltas(t *testing.T) {
 			{ID: 1, Name: "workspace_id", Type: wsType},
 			{ID: 2, Name: "charge_id", Type: types.Of(types.Int64)},
 			{ID: 3, Name: "received_at", Type: types.Of(types.Timestamp)},
-			{
-				ID: 4, Name: "secret", Type: mustNullable(t, types.Of(types.String)),
-				TTL: opt.Some(catalog.ColumnTTLSpec{
-					Expr:    catalog.Expression{SQL: "received_at + 1h"},
-					SetExpr: catalog.Expression{SQL: "NULL"},
-				}),
-			},
+			{ID: 4, Name: "secret", Type: mustNullable(t, types.Of(types.String))},
 			{
 				ID: 5, Name: "secret_len", Type: mustNullable(t, types.Of(types.Int64)),
 				Generated: &catalog.Expression{SQL: "byte_length(secret)"},
@@ -145,13 +139,13 @@ func TestTTLMultiHopLinksPrecedenceGeneratedDeltas(t *testing.T) {
 		t.Fatalf("BindTTL: %v", err)
 	}
 
-	// 1. Row expired (multi-hop ws -> SHARED plan = 2h) WINS over column TTL (1h).
+	// 1. Row expired (multi-hop ws -> SHARED plan = 2h).
 	rowExpire := []Value{
 		history.StringValue("ws1"), history.Int64Value(1), tsVal(base),
 		history.StringValue("abc"), history.Int64Value(3), history.StringValue("emit"),
 		history.ArrayValue(history.StringValue("a"), history.StringValue("a"), history.StringValue("b")),
 	}
-	res, err := bt.EvalRow(st, rowExpire, base.Add(2*time.Hour), TTLOptions{})
+	res, err := bt.EvalRow(st, rowExpire, base.Add(2*time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +166,7 @@ func TestTTLMultiHopLinksPrecedenceGeneratedDeltas(t *testing.T) {
 		history.StringValue("xyz"), history.Int64Value(3), history.StringValue("skip"),
 		history.ArrayValue(),
 	}
-	res, err = bt.EvalRow(st, rowNoEmit, base.Add(2*time.Hour), TTLOptions{})
+	res, err = bt.EvalRow(st, rowNoEmit, base.Add(2*time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,50 +174,27 @@ func TestTTLMultiHopLinksPrecedenceGeneratedDeltas(t *testing.T) {
 		t.Fatalf("row expire empty array = %T (%+v), want TTLDelete with 1 index delta (empty array skipped)", res, res)
 	}
 
-	// 3. Before deadline (2h - 1us): row NOT deleted, column TTL (1h) expires,
-	// GENERATED secret_len recomputed to NULL, index + unique updated.
-	rowColExpire := []Value{
+	// 3. Before deadline (2h - 1us): row is unchanged.
+	rowBefore := []Value{
 		history.StringValue("ws1"), history.Int64Value(3), tsVal(base),
 		history.StringValue("mask"), history.Int64Value(4), history.StringValue("emit"),
 		history.ArrayValue(history.StringValue("z")),
 	}
-	res, err = bt.EvalRow(st, rowColExpire, base.Add(2*time.Hour-time.Microsecond), TTLOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	upd, ok := res.(TTLUpdate)
-	if !ok {
-		t.Fatalf("col expire result = %T (%+v), want TTLUpdate", res, res)
-	}
-	if !upd.NewRow[3].IsNull() || !upd.NewRow[4].IsNull() {
-		t.Fatalf("NewRow secret/secret_len = (%v, %v), want (NULL, NULL)", upd.NewRow[3], upd.NewRow[4])
-	}
-	if len(upd.ExpiredColumns) != 1 || upd.ExpiredColumns[0] != 4 || len(upd.RecomputedColumns) != 1 || upd.RecomputedColumns[0] != 5 {
-		t.Fatalf("Expired/Recomputed = (%v, %v), want ([4], [5])", upd.ExpiredColumns, upd.RecomputedColumns)
-	}
-	if len(upd.IndexDeltas) != 1 || len(upd.IndexDeltas[0].Removed) != 1 || len(upd.IndexDeltas[0].Added) != 1 || !upd.IndexDeltas[0].Added[0].IsNull() {
-		t.Fatalf("update IndexDeltas = %+v, want removed 'mask' + added NULL", upd.IndexDeltas)
-	}
-	if len(upd.UniqueDeltas) != 1 || len(upd.UniqueDeltas[0].Removed) != 1 || len(upd.UniqueDeltas[0].Added) != 0 {
-		t.Fatalf("update UniqueDeltas = %+v, want removed unique tuple only", upd.UniqueDeltas)
-	}
-
-	// 4. Already masked to replacement value (and generated column matches) -> TTLNoChange.
-	res, err = bt.EvalRow(st, upd.NewRow, base.Add(90*time.Minute), TTLOptions{})
+	res, err = bt.EvalRow(st, rowBefore, base.Add(2*time.Hour-time.Microsecond))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := res.(TTLNoChange); !ok {
-		t.Fatalf("already-replaced row = %T (%+v), want TTLNoChange", res, res)
+		t.Fatalf("before deadline result = %T (%+v), want TTLNoChange", res, res)
 	}
 
-	// 5. Missing non-enforced link target & NULL deadline -> never expires row!
+	// 4. Missing non-enforced link target & NULL deadline -> never expires row!
 	for _, wsID := range []string{"ws_missing_plan", "ws_null_plan"} {
 		row := []Value{
 			history.StringValue(wsID), history.Int64Value(4), tsVal(base),
 			history.NullValue(), history.NullValue(), history.NullValue(), history.ArrayValue(),
 		}
-		res, err = bt.EvalRow(st, row, base.Add(24*365*time.Hour), TTLOptions{})
+		res, err = bt.EvalRow(st, row, base.Add(24*365*time.Hour))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -232,12 +203,12 @@ func TestTTLMultiHopLinksPrecedenceGeneratedDeltas(t *testing.T) {
 		}
 	}
 
-	// 6. Evaluation error (TIMESTAMP + huge INTERVAL overflow) -> TTLSkip with typed reason!
+	// 5. Evaluation error (TIMESTAMP + huge INTERVAL overflow) -> TTLSkip with typed reason!
 	rowOverflow := []Value{
 		history.StringValue("ws_overflow"), history.Int64Value(5), tsVal(base),
 		history.StringValue("keep"), history.Int64Value(4), history.NullValue(), history.ArrayValue(),
 	}
-	res, err = bt.EvalRow(st, rowOverflow, base.Add(24*time.Hour), TTLOptions{})
+	res, err = bt.EvalRow(st, rowOverflow, base.Add(24*time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,54 +220,21 @@ func TestTTLMultiHopLinksPrecedenceGeneratedDeltas(t *testing.T) {
 		t.Fatalf("overflow SkipReason = (%q, %v), want %q", sr, serr, TTLSkipValueOutOfRange)
 	}
 
-	// 7. Missing ENFORCED link target returns an error instead of TTLSkip.
+	// 6. Missing ENFORCED link target returns an error instead of TTLSkip.
 	rowMissingEnforced := []Value{
 		history.StringValue("ws_nonexistent"), history.Int64Value(6), tsVal(base),
 		history.StringValue("keep"), history.Int64Value(4), history.NullValue(), history.ArrayValue(),
 	}
-	if res, err = bt.EvalRow(st, rowMissingEnforced, base.Add(24*time.Hour), TTLOptions{}); err == nil {
+	if res, err = bt.EvalRow(st, rowMissingEnforced, base.Add(24*time.Hour)); err == nil {
 		t.Fatalf("missing enforced link = %T (%+v), want error", res, res)
 	}
 
-	// 8. Column TTL replacement violating UNIQUE constraint -> TTLSkip FailUnique.
-	const idDupTbl ids.ObjectID = 9
-	dupTbl := &catalog.Table{
-		ID: idDupTbl, Shared: true, KeyVersion: catalog.KeyVersion1, MaxColumnID: 3, MaxConstraintID: 2,
-		Columns: []catalog.Column{
-			{ID: 1, Name: "id", Type: types.Of(types.Int64)},
-			{ID: 2, Name: "received_at", Type: types.Of(types.Timestamp)},
-			{
-				ID: 3, Name: "tok", Type: types.Of(types.String),
-				TTL: opt.Some(catalog.ColumnTTLSpec{
-					Expr:    catalog.Expression{SQL: "received_at + 1h"},
-					SetExpr: catalog.Expression{SQL: "'redacted'"},
-				}),
-			},
-		},
-		PrimaryKey: catalog.PrimaryKey{ID: 1, Name: "pk_dup", Columns: []catalog.ColumnID{1}},
-		Uniques:    []catalog.Unique{{ID: 2, Name: "uq_tok", Columns: []catalog.ColumnID{3}, KeyVersion: catalog.NewEntryKeyVersion}},
-	}
-	if err := cat.PutTable("dup", dupTbl); err != nil {
-		t.Fatal(err)
-	}
-	mustPut(t, st, idDupTbl, []Value{history.Int64Value(1), tsVal(base), history.StringValue("redacted")})
-	mustPut(t, st, idDupTbl, []Value{history.Int64Value(2), tsVal(base), history.StringValue("live")})
-	res, err = EvalTTLRow(cat, st, idDupTbl, []Value{history.Int64Value(2), tsVal(base), history.StringValue("live")}, base.Add(2*time.Hour), TTLOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if s, ok := res.(TTLSkip); !ok {
-		t.Fatalf("unique collision = %T (%+v), want TTLSkip", res, res)
-	} else if sr, serr := s.SkipReason(); serr != nil || sr != TTLSkipUniqueViolation {
-		t.Fatalf("unique collision SkipReason = (%q, %v), want %q", sr, serr, TTLSkipUniqueViolation)
-	}
-
-	// 9. Exact microsecond boundary: leaderTime with sub-microsecond nanos does not expire next microsecond.
+	// 7. Exact microsecond boundary: leaderTime with sub-microsecond nanos does not expire next microsecond.
 	subMicroRow := []Value{
 		history.StringValue("ws1"), history.Int64Value(7), tsVal(base.Add(time.Microsecond)),
 		history.NullValue(), history.NullValue(), history.NullValue(), history.ArrayValue(),
 	}
-	res, err = bt.EvalRow(st, subMicroRow, base.Add(2*time.Hour+999*time.Nanosecond), TTLOptions{})
+	res, err = bt.EvalRow(st, subMicroRow, base.Add(2*time.Hour+999*time.Nanosecond))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -307,10 +245,7 @@ func TestTTLMultiHopLinksPrecedenceGeneratedDeltas(t *testing.T) {
 
 func TestTTLDependentsEitherDeleteOnlyAndBranches(t *testing.T) {
 	base := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
-	const (
-		tblID   ids.ObjectID = 40
-		childID ids.ObjectID = 42
-	)
+	const tblID ids.ObjectID = 40
 	newEnv := func(t *testing.T, editTbl func(*catalog.Table)) (*Catalog, *State) {
 		t.Helper()
 		tbl := &catalog.Table{
@@ -334,12 +269,6 @@ func TestTTLDependentsEitherDeleteOnlyAndBranches(t *testing.T) {
 	stdRow := func() []Value {
 		return []Value{history.Int64Value(1), tsVal(base), history.StringValue("x")}
 	}
-	colTTLNull := func(tbl *catalog.Table) {
-		tbl.Columns[2].TTL = opt.Some(catalog.ColumnTTLSpec{
-			Expr:    catalog.Expression{SQL: "at + 1h"},
-			SetExpr: catalog.Expression{SQL: "NULL"},
-		})
-	}
 	rowTTLExpired := func(tbl *catalog.Table) {
 		tbl.RowTTL = opt.Some(catalog.TableTTLSpec{Expr: catalog.Expression{SQL: "at"}})
 	}
@@ -356,32 +285,6 @@ func TestTTLDependentsEitherDeleteOnlyAndBranches(t *testing.T) {
 		return s
 	}
 
-	t.Run("column_ttl_dependents_exist", func(t *testing.T) {
-		cat, st := newEnv(t, func(tbl *catalog.Table) {
-			colTTLNull(tbl)
-			tbl.Uniques = []catalog.Unique{{ID: 2, Name: "uq", Columns: []catalog.ColumnID{3}, KeyVersion: catalog.NewEntryKeyVersion, Stage: catalog.StagePublic}}
-		})
-		child := &catalog.Table{
-			ID: childID, Shared: true, KeyVersion: catalog.KeyVersion1, MaxColumnID: 2, MaxConstraintID: 1, MaxLinkID: 1,
-			Columns: []catalog.Column{
-				{ID: 1, Name: "id", Type: types.Of(types.Int64)},
-				{ID: 2, Name: "ptok", Type: types.Of(types.String)},
-			},
-			PrimaryKey: catalog.PrimaryKey{ID: 1, Name: "cpk", Columns: []catalog.ColumnID{1}},
-			Links:      []catalog.Link{{ID: 1, Name: "par", Columns: []catalog.ColumnID{2}, TargetTable: tblID, TargetSchema: "public", TargetName: "t", TargetUnique: 2, Enforced: true}},
-		}
-		if err := cat.PutTable("c", child); err != nil {
-			t.Fatal(err)
-		}
-		mustPut(t, st, tblID, stdRow())
-		mustPut(t, st, childID, []Value{history.Int64Value(7), history.StringValue("x")})
-		res, err := EvalTTLRow(cat, st, tblID, stdRow(), base.Add(2*time.Hour), TTLOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		requireSkip(t, res, TTLSkipDependentsExist)
-	})
-
 	t.Run("either_outcome_preserves_may_fail", func(t *testing.T) {
 		cat, st := newEnv(t, func(tbl *catalog.Table) {
 			tbl.RowTTL = opt.Some(catalog.TableTTLSpec{
@@ -389,7 +292,7 @@ func TestTTLDependentsEitherDeleteOnlyAndBranches(t *testing.T) {
 			})
 		})
 		mustPut(t, st, tblID, stdRow())
-		res, err := EvalTTLRow(cat, st, tblID, stdRow(), base.Add(time.Hour), TTLOptions{})
+		res, err := EvalTTLRow(cat, st, tblID, stdRow(), base.Add(time.Hour))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -398,52 +301,13 @@ func TestTTLDependentsEitherDeleteOnlyAndBranches(t *testing.T) {
 			t.Fatalf("either delete = %T (%+v), want TTLDelete with MayFail FailZero", res, res)
 		}
 		// Future deadline with possible division_by_zero keeps MayFail on TTLNoChange.
-		res, err = EvalTTLRow(cat, st, tblID, stdRow(), base.Add(-time.Hour), TTLOptions{})
+		res, err = EvalTTLRow(cat, st, tblID, stdRow(), base.Add(-time.Hour))
 		if err != nil {
 			t.Fatal(err)
 		}
 		nc, ok := res.(TTLNoChange)
 		if !ok || nc.MayFail&FailZero == 0 {
 			t.Fatalf("either no-change = %T (%+v), want TTLNoChange with MayFail FailZero", res, res)
-		}
-
-		// Column TTL deadline and column TTL SET preserve MayFail on TTLUpdate.
-		updateCases := []struct {
-			name    string
-			editTbl func(*catalog.Table)
-		}{
-			{
-				name: "column_ttl_deadline",
-				editTbl: func(tbl *catalog.Table) {
-					tbl.Columns[2].TTL = opt.Some(catalog.ColumnTTLSpec{
-						Expr:    catalog.Expression{SQL: "CASE WHEN id IN (1, 1 / (id - 1)) THEN at + 1h ELSE NULL END"},
-						SetExpr: catalog.Expression{SQL: "'masked'"},
-					})
-				},
-			},
-			{
-				name: "column_ttl_set_expr",
-				editTbl: func(tbl *catalog.Table) {
-					tbl.Columns[2].TTL = opt.Some(catalog.ColumnTTLSpec{
-						Expr:    catalog.Expression{SQL: "at + 1h"},
-						SetExpr: catalog.Expression{SQL: "CASE WHEN 1 IN (1, 1 / 0) THEN 'masked' ELSE 'other' END"},
-					})
-				},
-			},
-		}
-		for _, tc := range updateCases {
-			t.Run(tc.name, func(t *testing.T) {
-				uCat, uSt := newEnv(t, tc.editTbl)
-				mustPut(t, uSt, tblID, stdRow())
-				got, uerr := EvalTTLRow(uCat, uSt, tblID, stdRow(), base.Add(2*time.Hour), TTLOptions{})
-				if uerr != nil {
-					t.Fatalf("EvalTTLRow: %v", uerr)
-				}
-				u, ok := got.(TTLUpdate)
-				if !ok || u.MayFail&FailZero == 0 {
-					t.Fatalf("%s = %T (%+v), want TTLUpdate with MayFail FailZero", tc.name, got, got)
-				}
-			})
 		}
 	})
 
@@ -454,117 +318,55 @@ func TestTTLDependentsEitherDeleteOnlyAndBranches(t *testing.T) {
 			tbl.Uniques = []catalog.Unique{{ID: 2, Name: "uq", Columns: []catalog.ColumnID{3}, KeyVersion: catalog.NewEntryKeyVersion, Stage: catalog.StageDeleteOnly}}
 		})
 		mustPut(t, st, tblID, stdRow())
-		res, err := EvalTTLRow(cat, st, tblID, stdRow(), base.Add(time.Hour), TTLOptions{})
+		res, err := EvalTTLRow(cat, st, tblID, stdRow(), base.Add(time.Hour))
 		if err != nil {
 			t.Fatal(err)
 		}
 		d, ok := res.(TTLDelete)
-		if !ok || len(d.IndexDeltas) != 1 || len(d.IndexDeltas[0].Removed) != 1 || len(d.IndexDeltas[0].Added) != 0 {
-			t.Fatalf("delete-only TTLDelete IndexDeltas = %+v, want 1 removal and 0 additions", res)
+		if !ok || len(d.IndexDeltas) != 1 || len(d.IndexDeltas[0].Removed) != 1 {
+			t.Fatalf("delete-only TTLDelete IndexDeltas = %+v, want 1 removal", res)
 		}
-		if len(d.UniqueDeltas) != 1 || len(d.UniqueDeltas[0].Removed) != 1 || len(d.UniqueDeltas[0].Added) != 0 {
-			t.Fatalf("delete-only TTLDelete UniqueDeltas = %+v, want 1 removal and 0 additions", res)
-		}
-
-		catUpd, stUpd := newEnv(t, func(tbl *catalog.Table) {
-			tbl.Columns[2].TTL = opt.Some(catalog.ColumnTTLSpec{
-				Expr:    catalog.Expression{SQL: "at + 1h"},
-				SetExpr: catalog.Expression{SQL: "'masked'"},
-			})
-			tbl.Indexes = []catalog.Index{{ID: 1, Column: 3, KeyVersion: catalog.NewEntryKeyVersion, Stage: catalog.StageDeleteOnly}}
-			tbl.Uniques = []catalog.Unique{{ID: 2, Name: "uq", Columns: []catalog.ColumnID{3}, KeyVersion: catalog.NewEntryKeyVersion, Stage: catalog.StageDeleteOnly}}
-		})
-		mustPut(t, stUpd, tblID, stdRow())
-		res, err = EvalTTLRow(catUpd, stUpd, tblID, stdRow(), base.Add(2*time.Hour), TTLOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		u, ok := res.(TTLUpdate)
-		if !ok || len(u.IndexDeltas) != 1 || len(u.IndexDeltas[0].Removed) != 1 || len(u.IndexDeltas[0].Added) != 0 {
-			t.Fatalf("delete-only TTLUpdate IndexDeltas = %+v, want 1 removal and 0 additions", res)
-		}
-		if len(u.UniqueDeltas) != 1 || len(u.UniqueDeltas[0].Removed) != 1 || len(u.UniqueDeltas[0].Added) != 0 {
-			t.Fatalf("delete-only TTLUpdate UniqueDeltas = %+v, want 1 removal and 0 additions", res)
+		if len(d.UniqueDeltas) != 1 || len(d.UniqueDeltas[0].Removed) != 1 {
+			t.Fatalf("delete-only TTLDelete UniqueDeltas = %+v, want 1 removal", res)
 		}
 	})
 
-	t.Run("table_rule_skips", func(t *testing.T) {
+	t.Run("row_ttl_skips", func(t *testing.T) {
 		cases := []struct {
-			name    string
-			editTbl func(*catalog.Table)
-			evalAt  time.Time
-			want    TTLSkipReason
+			name   string
+			expr   string
+			evalAt time.Time
+			want   TTLSkipReason
 		}{
 			{
-				name: "table_generated_div_zero", evalAt: base.Add(2 * time.Hour), want: TTLSkipDivisionByZero,
-				editTbl: func(tbl *catalog.Table) {
-					colTTLNull(tbl)
-					tbl.MaxColumnID = 4
-					tbl.Columns = append(tbl.Columns, catalog.Column{ID: 4, Name: "g", Type: mustNullable(t, types.Of(types.Int64)), Generated: &catalog.Expression{SQL: "1 / (id - 1)"}})
-				},
+				name:   "row_ttl_div_zero",
+				expr:   "CASE WHEN 1 / (id - 1) = 0 THEN at ELSE at END",
+				evalAt: base.Add(2 * time.Hour),
+				want:   TTLSkipDivisionByZero,
 			},
 			{
-				name: "table_check_violation", evalAt: base.Add(2 * time.Hour), want: TTLSkipCheckViolation,
-				editTbl: func(tbl *catalog.Table) {
-					colTTLNull(tbl)
-					tbl.Checks = []catalog.Check{{ID: 2, Name: "ck", Condition: catalog.Expression{SQL: "tok IS NOT NULL OR id <> 1"}}}
-				},
+				name:   "row_ttl_not_null",
+				expr:   "non_null(opt_at)",
+				evalAt: base.Add(2 * time.Hour),
+				want:   TTLSkipNotNullViolation,
 			},
 			{
-				name: "column_ttl_deadline_div_zero", evalAt: base.Add(2 * time.Hour), want: TTLSkipDivisionByZero,
-				editTbl: func(tbl *catalog.Table) {
-					tbl.Columns[2].TTL = opt.Some(catalog.ColumnTTLSpec{
-						Expr:    catalog.Expression{SQL: "CASE WHEN 1 / (id - 1) = 0 THEN at ELSE at END"},
-						SetExpr: catalog.Expression{SQL: "NULL"},
-					})
-				},
-			},
-			{
-				name: "column_ttl_set_expr_div_zero", evalAt: base.Add(2 * time.Hour), want: TTLSkipDivisionByZero,
-				editTbl: func(tbl *catalog.Table) {
-					tbl.Columns[2].TTL = opt.Some(catalog.ColumnTTLSpec{
-						Expr:    catalog.Expression{SQL: "at + 1h"},
-						SetExpr: catalog.Expression{SQL: "CASE WHEN 1 / 0 = 0 THEN 'a' ELSE 'b' END"},
-					})
-				},
-			},
-			{
-				name: "column_ttl_set_expr_not_null", evalAt: base.Add(2 * time.Hour), want: TTLSkipNotNullViolation,
-				editTbl: func(tbl *catalog.Table) {
-					tbl.Columns[2].Type = types.Of(types.String)
-					tbl.Columns[2].TTL = opt.Some(catalog.ColumnTTLSpec{
-						Expr:    catalog.Expression{SQL: "at + 1h"},
-						SetExpr: catalog.Expression{SQL: "NULL"},
-					})
-				},
-			},
-			{
-				name: "self_link_enforced_dependents_exist", evalAt: base.Add(2 * time.Hour), want: TTLSkipDependentsExist,
-				editTbl: func(tbl *catalog.Table) {
-					colTTLNull(tbl)
-					tbl.MaxColumnID = 4
-					tbl.Columns = append(tbl.Columns, catalog.Column{ID: 4, Name: "ref", Type: mustNullable(t, types.Of(types.String))})
-					tbl.Uniques = []catalog.Unique{{ID: 2, Name: "uq", Columns: []catalog.ColumnID{3}, KeyVersion: catalog.NewEntryKeyVersion, Stage: catalog.StagePublic}}
-					tbl.Links = []catalog.Link{{ID: 1, Name: "self", Columns: []catalog.ColumnID{4}, TargetTable: tblID, TargetSchema: "public", TargetName: "t", TargetUnique: 2, Enforced: true}}
-				},
+				name:   "row_ttl_invalid_value",
+				expr:   "CASE WHEN CAST('bad' AS INT64) = 0 THEN at ELSE at END",
+				evalAt: base.Add(2 * time.Hour),
+				want:   TTLSkipInvalidValue,
 			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				cat, st := newEnv(t, tc.editTbl)
-				tbl, _, _ := cat.TableByID(tblID)
-				row := stdRow()
-				if len(tbl.Columns) == 4 {
-					if tbl.Columns[3].Name == "ref" {
-						// Separate child row referencing row 1 via the ENFORCED self-link.
-						row = append(row, history.NullValue())
-						mustPut(t, st, tblID, []Value{history.Int64Value(2), tsVal(base), history.StringValue("other"), history.StringValue("x")})
-					} else {
-						row = append(row, history.NullValue())
-					}
-				}
+				cat, st := newEnv(t, func(tbl *catalog.Table) {
+					tbl.MaxColumnID = 4
+					tbl.Columns = append(tbl.Columns, catalog.Column{ID: 4, Name: "opt_at", Type: mustNullable(t, types.Of(types.Timestamp))})
+					tbl.RowTTL = opt.Some(catalog.TableTTLSpec{Expr: catalog.Expression{SQL: tc.expr}})
+				})
+				row := append(stdRow(), history.NullValue())
 				mustPut(t, st, tblID, row)
-				res, err := EvalTTLRow(cat, st, tblID, row, tc.evalAt, TTLOptions{})
+				res, err := EvalTTLRow(cat, st, tblID, row, tc.evalAt)
 				if err != nil {
 					t.Fatalf("EvalTTLRow: %v", err)
 				}
@@ -579,10 +381,12 @@ func TestTTLDependentsEitherDeleteOnlyAndBranches(t *testing.T) {
 				t.Errorf("%q should be Valid()", r)
 			}
 		}
-		if TTLSkipReason("reference_violation").Valid() {
-			t.Error("reference_violation must not be in closed TTLSkipReason set")
+		for _, removed := range []TTLSkipReason{"reference_violation", "check_violation", "unique_violation", "dependents_exist", "shared_data_size", "buffer_full"} {
+			if removed.Valid() {
+				t.Errorf("%q must not be in closed TTLSkipReason set", removed)
+			}
 		}
-		for _, bad := range []Failures{0, FailReference, FailType, FailSize, FailRange | FailReference} {
+		for _, bad := range []Failures{0, FailReference, FailCheck, FailUnique, FailDependents, FailType, FailSize, FailRange | FailReference} {
 			if got, err := (TTLSkip{Fails: bad}).SkipReason(); err == nil {
 				t.Errorf("SkipReason(%s) = %q, want error", bad, got)
 			}

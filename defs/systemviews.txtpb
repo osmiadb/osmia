@@ -115,8 +115,6 @@ views {
   columns { name: "default_expr" type: "STRING" nullable: true description: "The `DEFAULT` expression. `NULL` when none is given" }
   columns { name: "generated_expr" type: "STRING" nullable: true description: "The expression of a generated column. `NULL` for an ordinary column" }
   columns { name: "auto_increment" type: "BOOL" description: "Whether `AUTO_INCREMENT` is declared" }
-  columns { name: "ttl_expr" type: "STRING" nullable: true description: "The column `TTL` expiration expression. `NULL` when no column `TTL` is declared" }
-  columns { name: "ttl_set_expr" type: "STRING" nullable: true description: "The column `TTL` replacement expression. `NULL` when no column `TTL` is declared" }
 }
 views {
   name: "auto_increments"
@@ -613,3 +611,5 @@ retired: "schedules.completed_max_bytes"
 retired: "schedule_stats.completed_count"
 retired: "schedule_stats.completed_size_bytes"
 retired: "on_delete_emits"
+retired: "columns.ttl_expr"
+retired: "columns.ttl_set_expr"

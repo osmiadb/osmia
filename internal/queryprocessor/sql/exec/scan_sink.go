@@ -1,6 +1,7 @@
 package exec
 
 import (
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
@@ -32,8 +33,10 @@ type readExecSink struct {
 }
 
 type kvExecSink struct {
-	need codec.Need
-	fn   func(row codec.KVRow, size int) (bool, error)
+	need            codec.Need
+	sortMatchesByPK bool
+	afterPK         opt.Val[[]byte]
+	fn              func(row codec.KVRow, size int) (bool, error)
 }
 
 // passed calls the delivery of a row and, when the scan goes on, counts pass
@@ -128,8 +131,12 @@ func (k kvExecSink) scanOrdered(sc *tableScanner, tx source.ScanSource, tbl code
 }
 
 func (k kvExecSink) scanBitmap(sc *tableScanner, tx source.ScanSource, scanAcct *account.Statement, tbl codec.Table, _ *plan.Scan, _ *bind.Env, opts access.BitmapScanOptions) error {
-	return access.ScanBitmapKV(tx, scanAcct, tbl, k.need, opts, func(row codec.KVRow, size int) (bool, error) {
+	fn := func(row codec.KVRow, size int) (bool, error) {
 		more, err := k.fn(row, size)
 		return sc.passed(more, err, 0)
-	})
+	}
+	if k.sortMatchesByPK {
+		return access.ScanBitmapKVByPK(tx, scanAcct, tbl, k.need, opts, k.afterPK, fn)
+	}
+	return access.ScanBitmapKV(tx, scanAcct, tbl, k.need, opts, fn)
 }

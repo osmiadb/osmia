@@ -61,7 +61,7 @@ type Entry struct {
 	// the KV and Stream layers, because the State Machine never alters state
 	// from ref_lsn.
 	RefLsn *uint64 `protobuf:"varint,5,opt,name=ref_lsn,json=refLsn,proto3,oneof" json:"ref_lsn,omitempty"`
-	// Whether this entry holds row or column deletions performed by table TTL.
+	// Whether this entry holds row deletions performed by table TTL.
 	//
 	// Skip: an old binary that skips this field applies the same mutations to
 	// the KV and Stream layers, because the State Machine never alters state

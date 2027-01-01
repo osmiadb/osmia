@@ -147,7 +147,7 @@ message TableDescriptor {
 }
 
 // LinkedTableColumnRef records a link hop and optional target column ID
-// referenced by a row or column TTL expression.
+// referenced by a row TTL expression.
 message LinkedTableColumnRef {
   // Object ID of the table that owns link_id.
   //
@@ -174,16 +174,6 @@ message TableTtlSpec {
   // Skip: new message unread by old binaries.
   repeated uint32 referenced_column_ids = 2;
   repeated LinkedTableColumnRef linked_refs = 3;
-}
-
-// ColumnTtlSpec defines column-level TTL expiration and replacement on a
-// table column.
-message ColumnTtlSpec {
-  Expression expr = 1;
-  Expression set_expr = 2;
-  // Skip: new message unread by old binaries.
-  repeated uint32 referenced_column_ids = 3;
-  repeated LinkedTableColumnRef linked_refs = 4;
 }
 
 // DmlSlotReservation records an active Meta-owned DML job slot reservation on
@@ -665,10 +655,8 @@ message ColumnDescriptor {
   //
   // Skip: as max_field_id.
   SchemaStage stage = 10;
-  // Column TTL specification, when declared.
-  //
-  // Skip: as max_field_id.
-  optional ColumnTtlSpec ttl = 11;
+  reserved 11;
+  reserved "ttl";
 }
 
 // Expression is an expression of the definition of a table: a DEFAULT, the

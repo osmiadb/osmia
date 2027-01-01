@@ -538,8 +538,6 @@ func (w *walker) columnDef(c *ColumnDef) {
 	w.typ(c.Type)
 	w.expr(c.Default)
 	w.expr(c.Generated)
-	w.expr(c.TTL)
-	w.expr(c.TTLSet)
 }
 
 func (w *walker) schemaAlteration(a *SchemaAlteration) {
@@ -553,7 +551,6 @@ func (w *walker) schemaAlteration(a *SchemaAlteration) {
 	w.typ(a.Type)
 	w.expr(a.Default)
 	w.expr(a.TTL)
-	w.expr(a.TTLSet)
 }
 
 func (w *walker) eventDef(d EventDef) {

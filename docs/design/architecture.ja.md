@@ -301,6 +301,14 @@ KV Store のキーの種類の一覧は [`defs/keys.txtpb`](../../defs/keys.txtp
 * **因果順序（厳密単調 HLC）と重複排除：** 送信元で確定した `_event_id`、`_emitted_at`、およびそのエントリの論理時刻 $T_1$ をそのまま運び、宛先シャードの Adjudicator は（`PAUSE OUTBOX` や `PAUSE BACKGROUND` 中は一時拒否して送信元に留め）自シャードの論理時計を $\max(\text{local clock}, T_1 + 1\,\mu\text{s})$ 以上に進めた論理時刻 $T_3$（$T_1 < T_3$）で格納エントリを確定して、そのコミット時刻の `_visible_at` と宛先の `_seq` を決め、送信元シャードが宛先の格納確定 ACK を受けて `outbox_meta` を削除するエントリの論理時刻 $T_4$ も $\max(\text{local clock}, T_3 + 1\,\mu\text{s})$ 以上に進めて $T_1 < T_3 < T_4$ を保つ（さらにデータシャードが Meta Shard のカタログ版・`ShardMap` や Global Shard の `RefKV` を参照して確定するエントリも、それぞれの確定の論理時刻より後に HLC を進める）。宛先シャードは送信元テナント ID を含まない `inbox_dedup(dest_tenant_type_id, bucket_id, dest_tenant_id, _event_id)`（グローバル宛先ではテナント部なし）に未退役の重複排除記録を保持し、送信元での `T_4` 削除確認を受けた後にのみ退役時間帯付きの `retired_dedup(retire_epoch_hour, dest_tenant_type_id, bucket_id, dest_tenant_id, _event_id)` へ移すことで、20 時間超の長期遅延後の再送・時刻 $T \in [T_3, T_4)$ への PITR・シャード分割・`PIN` / `UNPIN` による経路変更を挟んでも二重格納を防ぐ（`EV-11`）。
 * **24 時間以内の物理消去（`SE-8` の維持、コピー退避ワーカーなし）：** 全エントリの配送が完了した過去の `outbox_payload` 時間バケットと、送信元削除確認から 2 時間経過した `retired_dedup` 時間バケットは、それぞれ 1 時間単位の範囲の削除（`TableDeleteRange`）で一括回収する。`PURGE TENANT [FORCE]` や `DROP OUTBOX` で特定テナント・対象のペイロードを消す場合、および一部だけ配送完了した古い `outbox_payload` 時間バケットに別宛先の長期滞留ペイロードが 20 時間を超えて同居している場合も、他テナントの未配送データを別バケットへコピー退避せず、現存バケット内の消去対象範囲（または完了済みキー区間）に元の消去起点時刻を引き継いだ `TableDeleteRange` を直接発行して KV Store 標準の範囲削除書き直しに委ねる（宛先の `PURGE TENANT` や `PIN` / `UNPIN` でも `inbox_dedup` の 1 範囲と現存する高々数時間分の `(H, dest_tenant)` `retired_dedup` 範囲を直接範囲削除・移送する）。また `UNPIN TENANT` で専用シャードを共有シャードへ戻す際は、Stream Store のセグメント番号 `segment_id` を移動先の最大値より先から採番し、移動先シャードの単調 `UINT64` 論理 `LSN` を $\max(\text{dest\_lsn}, \text{source\_cut\_lsn}) + 1$ へ引き上げることで、`.cpart` の `_lsn` と Tombstone `commit_lsn` の前後関係を 64 ビットのまま無衝突に保つ。
 
+### `EVENT` と `TASK` のドメイン分離と 3 層 KV
+
+位置づけ：参考
+
+* **Adjudicator 核からのドメイン分離：** Adjudicator の核パッケージは単一 `LSN` の直列区間、OCC の読取・書込履歴照合、および決定論的バッチ確定だけを担い、[`EVENT`](events.ja.md) と [`TASK`](tasks.ja.md) の業務規則・状態機械・キー符号化は核の外の独立したドメインパッケージに置く（核から両ドメインへの依存、および `EVENT` ドメインと `TASK` ドメインの相互直接依存は `tools/archcheck` で禁止する）。
+* **`TASK` の 3 層 KV 分離と貸出の履歴 0 バイト：** `TASK` の状態は ① **台帳**（`table_row`・`row_id_map`・ビットマップ索引・一意制約）、② **節目**（`task_state`・未終結状態索引 `task_unsettled`）、③ **貸出**（`task_lease`・待ち順・枠数・初回貸出時の値の控え）の 3 層に分ける。ワーカーへの貸出・期限切れ・`NAK`・`DEFER` は節目の列が変わらない限り ③ だけを更新して `CommitHistory` へ 0 バイトを積み（待っていた次の依頼で新世代へ進む場合のみ `task_state` も更新して履歴に積む）、`Renew` はリーダーのインメモリ期限のみを延長して WAL に書かない。`CANCEL IF ABSENT` の親確認と初回貸出の控え作成は、直列区間で `table_row`（および大値セル）を主キー 1 点読み取りして無関係なテーブル書き込みとの競合を避ける（[物理キーの分け方と競合](tasks.ja.md#物理キーの分け方と競合)）。
+* **遮断世代 `fence_epoch` と `stamp` 署名鍵：** `FENCE TENANT` が進める単調増加の `fence_epoch` は `tenant_fence` とは独立したキー空間に置いて `UNFENCE TENANT`・`PURGE TENANT` 後も保持し、`TASK` の `receipt` に歴史・行・世代・貸出番号とともに入れることで $O(1)$ の失効と元の期限までの待機を実現する。シャード横断順序の `stamp` を署名する鍵は Meta Shard の専用キーに保持し、`restore`・`clone`・`takeover` で歴史が変わるときにだけ再生成する。
+
 ## バックアップ・復旧・チェックポイント統一
 
 位置づけ：規範

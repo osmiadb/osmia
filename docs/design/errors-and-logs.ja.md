@@ -193,6 +193,7 @@ message:  unique constraint "users_email_key" on table "public.users" is violate
 * `disk_space_low` と `writes_rejected` の条件は、[ディスクの空きと書き込みの失敗](operations.ja.md#ディスクの空きと書き込みの失敗)にある。
 * 最初の `admin` のトークンを登録する手順は、[最初の管理者](security.ja.md#最初の管理者)にある。
 * `outbox_event_discarded`（レベル `warn`）は、宛先 Stream または Queue の削除（`cause = 'target_dropped'`）によって [`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) の未配送イベントを破棄したときに `shard_id`、`target_type`（`'STREAM'` または `'QUEUE'`）、`target_schema`、`target_name`、`cause` を記録する（実装する Milestone で [`defs/events.txtpb`](../../defs/events.txtpb) に加える）。
+* **[`TASK`](tasks.ja.md) で加わる警告ログ（実装する Milestone で [`defs/events.txtpb`](../../defs/events.txtpb) に加える）：** `ON EVENT` の背景写しが上流 `EVENT` の背景 `max_age` 削除または `TRUNCATE EVENT` に追い越されて未写しイベントの欠けが生じたとき（シャード・対象 `TASK`・理由・欠けた件数と `_seq` 範囲を記録）、および `ON TABLE ... SCHEDULE` の定期自動発火で写す列が `1 MiB` 行上限または `4 KiB` キー上限を超えてスキップ（`'TOO_LARGE'`）したときに、データの値や秘密（[`stamp`](transactions.ja.md#シャードを跨ぐ順序stamp-と-after_stamp)・`receipt`・主キー値・列値）を含めないレベル `warn` のログ行を出す（[`ON EVENT` の写し方](tasks.ja.md#on-event-の写し方)、[定期の自動発火](tasks.ja.md#定期の自動発火on-schedule-と-on-table--schedule)）。
 * `audit` のフィールドの内容は、[監査](#監査)にある。
 
 ### 監査

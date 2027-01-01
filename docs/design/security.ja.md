@@ -210,16 +210,18 @@ REVOKE CONSUME ON CONSUMER shipping.billing_listener FROM shipping_worker;
 | Queue | `EMIT`（同一パーティションへの同期 `EMIT INTO`、およびまだ見えていないイベントの `CANCEL` と `EXTEND`）、`EMIT ASYNC`（非同期 `EMIT ASYNC INTO`。規則は Stream と同じ）、`CONSUME`（`Consume` で購読し、配信されたイベントの `ACK` / `NAK` / `DEFER` / `TERM` / `EXTEND` を行う。トランザクション内の決着もこの権限で判断する）、`SELECT`（`unsettled_events(<queue>)`、`scheduled_events(<queue>)`、`dead_letters(<queue>)` で読む）、`INSERT`（`INSERT INTO dead_letters(<queue>)` で DLQ へイベントを直接格納する）、`REDRIVE`（`REDRIVE FROM dead_letters(<queue>)` で再投入する。`WHERE` と `RETURNING` の DLQ 読み取りもこの権限で判断する）、`DELETE`（`DELETE FROM dead_letters(<queue>)` で DLQ イベントを消す）、`TRUNCATE`（`TRUNCATE QUEUE`）、`PAUSE`（`PAUSE QUEUE` と `RESUME QUEUE`） |
 | Consumer | `CONSUME`（`Consume` で購読し、配信されたイベントの `ACK` / `NAK` / `DEFER` / `TERM` / `EXTEND` を行う。トランザクション内の決着もこの権限で判断する）、`SELECT`（`unsettled_events(<consumer>)`、`dead_letters(<consumer>)` で未決着イベント・DLQ を読む）、`INSERT`（`INSERT INTO dead_letters(<consumer>)` で DLQ へイベントを直接格納する）、`REDRIVE`（`REDRIVE FROM dead_letters(<consumer>)` で再投入する。`WHERE` と `RETURNING` の DLQ 読み取りもこの権限で判断する）、`DELETE`（`DELETE FROM dead_letters(<consumer>)` で DLQ のイベントを消す）、`PAUSE`（`PAUSE CONSUMER` と `RESUME CONSUMER` で、配信を止め、再開する） |
 | Schedule | `CONSUME`（`Consume` で購読し、配信されたティックの `ACK` / `NAK` / `DEFER` / `TERM` / `EXTEND` を行う。トランザクション内の決着もこの権限で判断する）、`SELECT`（`unsettled_events(<schedule>)`、`dead_letters(<schedule>)` で読む）、`REDRIVE`（`REDRIVE FROM dead_letters(<schedule>)` で再投入する。`WHERE` と `RETURNING` の DLQ 読み取りもこの権限で判断する）、`DELETE`（`DELETE FROM dead_letters(<schedule>)` で DLQ のティックを消す）、`TRIGGER`（`TRIGGER SCHEDULE` で手動発火する）、`PAUSE`（`PAUSE SCHEDULE` と `RESUME SCHEDULE` で自動発火を止め、再開する） |
+| [`EVENT`](events.ja.md#変更削除権限観測) | `EMIT`（`EMIT INTO <event>`。`<クエリ>` 付きでは読む元の `SELECT` も要る）、`SELECT`（`FROM <event>` の `Query`・トランザクション内読み取り・`Watch`）、`TRUNCATE`（`TRUNCATE EVENT`）、`SUBSCRIBE`（その `EVENT` を `ON EVENT` に指定する `CREATE TASK` に、作成先名前空間の `CREATE` とあわせて要る）。付与は `GRANT <権限>, ... ON EVENT <event> TO <ロール>` で行う |
+| [`TASK`](tasks.ja.md#利用者の文) | `SELECT`（`FROM <task>` の読み取り・`Watch`）、`INSERT`（`INSERT INTO <task>`。`ON CONFLICT DO UPDATE` では `UPDATE` も要る）、`UPDATE`（定義列の `UPDATE <task>`）、`DELETE`（終結済み行の `DELETE FROM <task>`）、`CANCEL`（`CANCEL TASK`）、`REDRIVE`（`REDRIVE TASK`）、`DISMISS`（`DISMISS TASK`）、`CONSUME`（`Pull`・`Consume`・`Renew`・`guards`・および `TASK` の決着 `ACK` / `NAK` / `DEFER` / `TERM`）、`TRUNCATE`（`TRUNCATE TASK [FORCE]`）、`PAUSE`（`PAUSE TASK` と `RESUME TASK`）、`JOB`（`TASK` を対象とするバックグラウンド DML ジョブ `START JOB` に各文の権限とあわせて要る）。なお `CREATE TASK` に要る権限（作成先名前空間の `CREATE`、リンクを張る場合の参照先テーブル名前空間の `ALTER`、`ON EVENT` での上流 `EVENT` の `SUBSCRIBE`、`ON TABLE <table> SCHEDULE` での親テーブルの `SELECT`）は[利用者の文](tasks.ja.md#利用者の文)にある。付与は `GRANT <権限>, ... ON TASK <task> TO <ロール>` で行う |
 
 | テナント型（`ON TENANT TYPE <型名>`）に対する権限 | 意味 |
 | --- | --- |
-| `ANY TENANT` | テナントに縛られていない認証情報が、そのテナント型の任意のテナント ID を `tenant` に指定してテーブル・Stream・Queue・システムビューに対するトランザクション、`Query`、`Watch`、`Extend`、ならびに単一テナントの `StartJob`・`ControlJob`・`Consume` を実行できる。`StartJob` の `START JOB CROSS TENANT ...` でそのテナント型を `TENANT KEY` に持つテーブルへの全テナント横断 DML ジョブを登録し、`ControlJob` でそれを操作できる。`SubscribeInit.tenant` を省略した共通 `Consume` でそのテナント型を `TENANT KEY` に持つ Stream 上の Consumer および `TENANT KEY` Queue を全テナント横断購読できる（単一テナント `(T_0, id_0)` に縛られた JWT は、自身の `(T_0, id_0)` に閉じる単一テナント操作では `ANY TENANT` を要さず、それ以外のテナントや非テナント・横断操作には `ANY TENANT` の有無にかかわらず到達できない） |
-| `CROSS TENANT SELECT` | テナントに縛られていない認証情報が、テナントを指定せずに、読み取り専用の `Query` RPC の `CROSS TENANT [EXCLUDING FENCED] <query>` でそのテナント型を `TENANT KEY` に持つテーブル・Stream・Queue・Consumer（`unsettled_events()`・`scheduled_events()`・`dead_letters()` を含む）を横断して読める |
+| `ANY TENANT` | テナントに縛られていない認証情報が、そのテナント型の任意のテナント ID を `tenant` に指定してテーブル・Stream・Queue・システムビュー（ならびに実装する各 Milestone 以降の [`EVENT`](events.ja.md)・[`TASK`](tasks.ja.md)）に対するトランザクション、`Query`、`Watch`、`Extend`、単一テナントの `StartJob`・`ControlJob`・`Consume`、ならびに `TASK` の `Pull`・`Renew` を実行できる。`StartJob` の `START JOB CROSS TENANT ...` でそのテナント型を `TENANT KEY` に持つテーブル（および実装する Milestone 以降の `TASK`）への全テナント横断 DML ジョブを登録し、`ControlJob` でそれを操作できる。`tenant` を省略した共通 `Consume`（および実装する Milestone 以降の `TASK` の `Pull` / `Consume`）でそのテナント型を `TENANT KEY` に持つ Stream 上の Consumer、`TENANT KEY` Queue、および `TENANT KEY` `TASK` を全テナント横断購読・取得できる（単一テナント `(T_0, id_0)` に縛られた JWT は、自身の `(T_0, id_0)` に閉じる単一テナント操作では `ANY TENANT` を要さず、それ以外のテナントや非テナント・横断操作には `ANY TENANT` の有無にかかわらず到達できない） |
+| `CROSS TENANT SELECT` | テナントに縛られていない認証情報が、テナントを指定せずに、読み取り専用の `Query` RPC の `CROSS TENANT [EXCLUDING FENCED] <query>` でそのテナント型を `TENANT KEY` に持つテーブル・Stream・Queue・Consumer（`unsettled_events()`・`scheduled_events()`・`dead_letters()` を含む）および実装する各 Milestone 以降の `EVENT`・`TASK` を横断して読める |
 | `FENCE` | 対象テナントへの到達スコープ（テナント非束縛、または `(T_0, id_0)` に縛られた JWT）の範囲内で、対象テナントを指定したトランザクションによりそのテナント型のテナントに対して `FENCE TENANT`（`REPLACE` / `FORCE` を含む）および `UNFENCE TENANT`（`FORCE` を含む）を実行できる（非束縛認証情報でも同じテナント型の `ANY TENANT` は要らない） |
 | `PURGE` | 対象テナントへの到達スコープ（テナント非束縛、または `(T_0, id_0)` に縛られた JWT）の範囲内で、対象テナントを指定したトランザクションによりそのテナント型のテナントに対して `PURGE TENANT`（`FORCE` を含む）を実行できる（非束縛認証情報でも同じテナント型の `ANY TENANT` は要らない。またテナント非束縛認証情報が同じテナント型の `ANY TENANT` と `PURGE` の両方を持つ場合は、`Control` の `DROP OUTBOX { FROM \| TO } TENANT <型名> <式>` も実行できる） |
 
 * `ON TENANT TYPE <型名>` のうち、`ANY TENANT` と `CROSS TENANT SELECT` は複数パーティションへの到達・横断を開く権限であるためテナント非束縛の認証情報でのみ有効となり、`FENCE` と `PURGE` は複数スキーマにまたがる単一テナントのライフサイクル操作権限として認証情報のスコープとの積集合（`Scope ∩ Role`）で働く（エンドユーザー向け `TOKEN ISSUER` の `roles` には `FENCE`・`PURGE`・`JOB` を含めないことで遮断しつつ、テナント単位に隔離したバックエンド／保守ワーカー用 JWT には最小権限で付与できる）。テナント型に対する権限がどの場面で要るかは、[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)にある。テナントを指定したリクエスト（テナントに縛られた JWT を含む）から `SHARED` を宣言した共有テーブルを読むときは、そのテーブルの `SELECT` 権限が要り、`CROSS TENANT SELECT` は要らない（[読み書きできる範囲](tenants.ja.md#読み書きできる範囲)）。
-* `UPDATE`、`DELETE`、および `INSERT ... ON CONFLICT DO UPDATE` では、`WHERE`、`SET` の右辺式、`ORDER BY`、`RETURNING`、相関副問い合わせの外側参照、および `LINK` の起点列に対象テーブルの列への参照が1つでもあれば、対象テーブルの `SELECT` 権限が要る。定数や `EXCLUDED.*` だけを参照する `SET` や `RETURNING` には、対象テーブルの `SELECT` 権限は要らない。
+* `UPDATE`、`DELETE`、`INSERT ... ON CONFLICT DO UPDATE`、および [`TASK`](tasks.ja.md#利用者の文) の `CANCEL TASK`・`REDRIVE TASK`・`DISMISS TASK` では、`WHERE`、`SET` の右辺式、`ORDER BY`、`RETURNING`、相関副問い合わせの外側参照、および `LINK` の起点列に対象オブジェクトの列への参照が1つでもあれば、対象オブジェクトの `SELECT` 権限が要る。定数や `EXCLUDED.*` だけを参照する `SET` や `RETURNING` には、対象テーブルの `SELECT` 権限は要らない。
 
 ### リンクと権限
 
@@ -245,7 +247,7 @@ REVOKE CONSUME ON CONSUMER shipping.billing_listener FROM shipping_worker;
 | 変更・失効 | 効くタイミング |
 | --- | --- |
 | `REVOKE` | 次の文から効く（[冪等キー](transactions.ja.md#冪等キーidempotency_key)による記録済み応答の再送でも、元の操作が要した権限が失われていれば `PERMISSION_DENIED` で断る）。実行中のトランザクションは、コミットのときにもう一度確かめ、権限がなくなっていればアボートする（`PERMISSION_DENIED`） |
-| Consumer、Queue、または Schedule の `CONSUME`（および `TENANT KEY` 付き対象の `ANY TENANT`）の `REVOKE` | 該当する認証情報で購読している `Consume` ストリームを `PERMISSION_DENIED` で切る |
+| Consumer、Queue、Schedule、または（実装する Milestone 以降の）[`TASK`](tasks.ja.md) の `CONSUME`（および `TENANT KEY` 付き対象の `ANY TENANT`）の `REVOKE` | 該当する認証情報で購読している `Consume` ストリームを `PERMISSION_DENIED` で切る |
 | `Watch` が参照するオブジェクトの `SELECT`（およびテナント非束縛認証情報での対象テナント型の `ANY TENANT`）の `REVOKE` | 該当する認証情報で待機している `Watch` ストリームを `PERMISSION_DENIED` で切る |
 | `DROP TOKEN` / `ALTER TOKEN` / `DROP TOKEN ISSUER` / `ALTER TOKEN ISSUER` | 該当するトークンまたは発行元名で張られている接続（待機中の `Watch` ストリームを含む）を、すぐに切る |
 | トークンの有効期限切れ（`expires_at` / JWT の `exp`） | 期限を迎えた時点で既存のストリーム（`Transaction`・`Consume`・`Watch`）を `UNAUTHENTICATED` で切断し、次の操作も拒否する |
@@ -257,7 +259,7 @@ REVOKE CONSUME ON CONSUMER shipping.billing_listener FROM shipping_worker;
 | ロール | 持つ権限 |
 | --- | --- |
 | `admin` | すべての権限 |
-| `read_all` | 全ユーザーテーブル・全 Stream・全 Queue・全 Consumer・全 Schedule の `SELECT`、全テナント型に対する `CROSS TENANT SELECT`、およびスキーマカタログ定義 12 ビュー（[システムビューの閲覧範囲](#システムビューの閲覧範囲)）の `SELECT` |
+| `read_all` | 全ユーザーテーブル・全 Stream・全 Queue・全 Consumer・全 Schedule（ならびに実装する各 Milestone 以降の全 [`EVENT`](events.ja.md)・全 [`TASK`](tasks.ja.md)）の `SELECT`、全テナント型に対する `CROSS TENANT SELECT`、およびスキーマカタログ定義ビュー（[システムビューの閲覧範囲](#システムビューの閲覧範囲)）の `SELECT` |
 | `monitor` | 全 `system.*` システムビューの `SELECT`、`system.*` に対する `CROSS TENANT` 横断読み取り、および `/metrics` の取得（ユーザーオブジェクトの読み書き権限や `ANY TENANT` は持たない） |
 
 * 組み込みのロールは、削除も、権限の変更もできない。
@@ -278,6 +280,8 @@ REVOKE CONSUME ON CONSUMER shipping.billing_listener FROM shipping_worker;
 
 * **多軸スキーマ拡張に対する横断権限の単調性：** `system.*` のテナント関連ビューはインスタンス内のすべてのテナント型の行を含むため、モード ③（`CROSS TENANT`）での参照は個別の `ON TENANT TYPE` 権限の積ではなくインスタンス全体の観測ロールである `monitor`（または `admin`）で判定する。これにより、別サービスの名前空間に新しい `CREATE TENANT TYPE` が追加されても既存のロールや [`osmia query check`](cli.ja.md#osmia-query-check) の権限証明が壊れることはなく、特定のテナント軸のデータやイベントだけを横断参照するサービスロールは型付きのユーザーテーブル・Stream・Queue・`dead_letters()` 等に対する `CROSS TENANT` クエリを使う。
 * **テナントに縛られた JWT の二重ロック：** テナントに縛られた JWT はリクエストの `tenant` を省略できず（入口で `PERMISSION_DENIED`）、`tenant = (T, id)` を指定した状態では区分 1A・1B・2・3B の全ビューおよび `CROSS TENANT` が誰であっても `INVALID_REQUEST` で拒否される。したがって、万一テナントに縛られた JWT のロールに `monitor` や非テナントビューの `SELECT` を誤って付与しても、他のテナントの存在・全体のデータ規模・クラスタ構成・認証情報が漏れる経路は構造上生じない（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。
+
+* **[`EVENT`](events.ja.md) と [`TASK`](tasks.ja.md) のシステムビュー区分（実装する各 Milestone で反映する）：** `system.events` と `system.tasks` は **1A. スキーマカタログ定義ビュー**（`read_all` の対象を含む）に、`system.event_stats` と `system.task_stats` は **2. クラスタ・全体稼働ビュー**に、`system.event_tenants` と `system.task_tenants` は **3A. テナント別パーティションビュー**にそれぞれ属する。
 
 ## 監査
 

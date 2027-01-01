@@ -1,9 +1,11 @@
 package adjudicator
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -101,6 +103,129 @@ func checkMarks(marks []commitrequest.Mark) error {
 		}
 	}
 	return nil
+}
+
+type keyCollector struct {
+	keys map[string]struct{}
+}
+
+func (k *keyCollector) VisitTablePut(m logentry.TablePut)             { k.keys[string(m.Key)] = struct{}{} }
+func (k *keyCollector) VisitTableDelete(m logentry.TableDelete)       { k.keys[string(m.Key)] = struct{}{} }
+func (*keyCollector) VisitTableDeleteRange(logentry.TableDeleteRange) {}
+func (*keyCollector) VisitStreamAppend(logentry.StreamAppend)         {}
+func (*keyCollector) VisitStreamDelete(logentry.StreamDelete)         {}
+
+type keyMatcher struct {
+	target []byte
+	found  bool
+}
+
+func (m *keyMatcher) VisitTablePut(p logentry.TablePut) {
+	if bytes.Equal(p.Key, m.target) {
+		m.found = true
+	}
+}
+
+func (m *keyMatcher) VisitTableDelete(d logentry.TableDelete) {
+	if bytes.Equal(d.Key, m.target) {
+		m.found = true
+	}
+}
+
+func (*keyMatcher) VisitTableDeleteRange(logentry.TableDeleteRange) {}
+func (*keyMatcher) VisitStreamAppend(logentry.StreamAppend)         {}
+func (*keyMatcher) VisitStreamDelete(logentry.StreamDelete)         {}
+
+// checkCommitFills fails when any CommitFill has an empty key, an invalid
+// template, duplicates another CommitFill key, or collides with a Mark key, a
+// BitmapEdit key, or a TablePut/TableDelete key in req.Mutations.
+func checkCommitFills(req commitrequest.Request) error {
+	if len(req.CommitFills) == 0 {
+		return nil
+	}
+	taken := keyCollector{keys: make(map[string]struct{}, len(req.Marks)+len(req.BitmapEdits)+len(req.Mutations))}
+	for _, m := range req.Marks {
+		taken.keys[string(m.Key)] = struct{}{}
+	}
+	for _, e := range req.BitmapEdits {
+		taken.keys[string(e.Key)] = struct{}{}
+	}
+	for _, m := range req.Mutations {
+		m.AcceptMutation(&taken)
+	}
+	seen := make(map[string]struct{}, len(req.CommitFills))
+	for i, cf := range req.CommitFills {
+		if len(cf.Key) == 0 {
+			return fmt.Errorf("commit fill %d has an empty key", i)
+		}
+		if !cf.Template.Valid() {
+			return fmt.Errorf("commit fill %d has an invalid template", i)
+		}
+		k := string(cf.Key)
+		if _, dup := seen[k]; dup {
+			return fmt.Errorf("commit fill %d duplicates an earlier commit fill key", i)
+		}
+		if _, hit := taken.keys[k]; hit {
+			return fmt.Errorf("commit fill %d collides with a mark, bitmap edit, or mutation key", i)
+		}
+		seen[k] = struct{}{}
+	}
+	return nil
+}
+
+// checkEmitCompletion validates req.EmitCompletion and enforces the
+// single-put-per-key rule for CompleteEmitRecord against Stream state keys,
+// Marks, CommitFills, BitmapEdits, and TablePut/TableDelete keys in
+// req.Mutations. Callers must run checkStreamOps first so req.StreamOps
+// contains no nil element.
+func checkEmitCompletion(req commitrequest.Request) error {
+	ec, ok := req.EmitCompletion.Get()
+	if !ok {
+		return nil
+	}
+	if !ec.Valid() {
+		return errors.New("commit request has an invalid emit completion")
+	}
+	if !slices.ContainsFunc(req.StreamOps, commitrequest.StreamOp.AssignsEmit) {
+		return errors.New("commit request has an emit completion without any stream operation that assigns an emit")
+	}
+	err, matched := ec.Match(commitrequest.EmitCompletionCases[error]{
+		Results: func(func(context.Context, commitrequest.AssignedEmits) error) error {
+			return nil
+		},
+		Record: func(record commitrequest.Mark, _ func(context.Context, commitrequest.AssignedEmits) ([]byte, error)) error {
+			if touchesStreams(logentry.TablePut{Key: record.Key}) {
+				return errors.New("emit completion record key writes the state of the streams")
+			}
+			for _, m := range req.Marks {
+				if bytes.Equal(record.Key, m.Key) {
+					return errors.New("emit completion record key collides with a mark key")
+				}
+			}
+			for _, cf := range req.CommitFills {
+				if bytes.Equal(record.Key, cf.Key) {
+					return errors.New("emit completion record key collides with a commit fill key")
+				}
+			}
+			for _, e := range req.BitmapEdits {
+				if bytes.Equal(record.Key, e.Key) {
+					return errors.New("emit completion record key collides with a bitmap edit key")
+				}
+			}
+			matcher := keyMatcher{target: record.Key}
+			for _, m := range req.Mutations {
+				m.AcceptMutation(&matcher)
+				if matcher.found {
+					return errors.New("emit completion record key collides with a mutation key")
+				}
+			}
+			return nil
+		},
+	})
+	if !matched {
+		return errors.New("commit request has an uninitialized emit completion")
+	}
+	return err
 }
 
 func (a *Adjudicator) currentEpoch() ids.ShardMapEpoch {

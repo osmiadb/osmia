@@ -81,7 +81,11 @@ func TestAReadOfTheEventsOfAStreamNamesTheStream(t *testing.T) {
 // the commit, with the token token, which ignores a conflict of its name
 // when ignore is true.
 func scheduled(token uint64, ignore bool) commitrequest.Schedule {
-	return commitrequest.Schedule{Kind: commitrequest.ScheduleAfter, AfterMicros: 1, Token: token, IgnoreConflict: ignore}
+	conflict := commitrequest.NameConflictFail
+	if ignore {
+		conflict = commitrequest.NameConflictIgnore
+	}
+	return commitrequest.Schedule{Kind: commitrequest.ScheduleAfter, AfterMicros: 1, Token: token, NameConflict: conflict}
 }
 
 // An EMIT finds a name taken when the scheduled event of the snapshot with

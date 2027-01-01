@@ -1,6 +1,7 @@
 package adjudicator
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -113,6 +114,47 @@ func TestIsPureStreamOpRejectsFinalizeAndCatalogChange(t *testing.T) {
 	}
 	if _, err := e.a.Commit(t.Context(), withCatalog); err == nil || !strings.Contains(err.Error(), "unset disk full policy") {
 		t.Fatalf("unstamped StreamOp request with CatalogChange = %v, want unset disk full policy error", err)
+	}
+}
+
+func TestIsPureStreamOpAndTransitionOnlyRejectCommitFillsAndEmitCompletion(t *testing.T) {
+	e := newStreamEnv(0)
+	e.a.appender.disk.strict = true
+	e.a.appender.disk.isDiskFull = func() bool { return false }
+	tmpl := mustTemplate(t, make([]byte, 8), commitrequest.FillSpan{Offset: 0, Len: 8, Value: commitrequest.FillCommitTimeMicrosLE64})
+	trunc := commitrequest.StreamTruncate{Stream: 1, Tenant: keyspace.ForTenant(testTenantType, "a")}
+	emit := e.emit(1, "a", 10, commitrequest.StreamLimits{})
+	expire := commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: 1000}
+	ec := opt.Some(commitrequest.CompleteEmitResults(func(context.Context, commitrequest.AssignedEmits) error { return nil }))
+
+	withFill := Request{
+		Snapshot:    0,
+		StreamOps:   []commitrequest.StreamOp{trunc},
+		CommitFills: []commitrequest.CommitFill{{Key: []byte("cf"), Template: tmpl}},
+	}
+	if _, err := e.a.Commit(t.Context(), withFill); err == nil || !strings.Contains(err.Error(), "unset disk full policy") {
+		t.Fatalf("unstamped StreamOp request with CommitFills = %v, want unset disk full policy error", err)
+	}
+	if transitionOnly(Request{StreamOps: []commitrequest.StreamOp{expire}, CommitFills: withFill.CommitFills}) {
+		t.Fatal("transitionOnly returned true with CommitFills")
+	}
+	if isPureStreamOp(withFill, false) {
+		t.Fatal("isPureStreamOp returned true with CommitFills")
+	}
+
+	withEC := Request{
+		Snapshot:       0,
+		StreamOps:      []commitrequest.StreamOp{emit},
+		EmitCompletion: ec,
+	}
+	if _, err := e.a.Commit(t.Context(), withEC); err == nil || !strings.Contains(err.Error(), "unset disk full policy") {
+		t.Fatalf("unstamped StreamOp request with EmitCompletion = %v, want unset disk full policy error", err)
+	}
+	if transitionOnly(Request{StreamOps: []commitrequest.StreamOp{expire}, EmitCompletion: ec}) {
+		t.Fatal("transitionOnly returned true with EmitCompletion")
+	}
+	if isPureStreamOp(withEC, false) {
+		t.Fatal("isPureStreamOp returned true with EmitCompletion")
 	}
 }
 

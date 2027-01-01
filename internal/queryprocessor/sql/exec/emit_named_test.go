@@ -39,12 +39,12 @@ type namedEmit struct {
 }
 
 func (n *namedEmits) Emit(_ catalog.ObjectID, _ catalog.ObjectKind, _ string, _ dberr.Ident, e logentry.StreamEvent, sch commitrequest.Schedule, _ int) (txn.Emitted, error) {
-	if sch.IgnoreConflict && !e.HasName {
+	if sch.NameConflict != commitrequest.NameConflictFail && !e.HasName {
 		return txn.Emitted{}, errors.New("an event that ignores a conflict of names and has no name")
 	}
 	n.got = append(n.got, namedEmit{event: e, schedule: sch})
 	if e.HasName && n.taken[e.Name.Raw()] {
-		if sch.IgnoreConflict {
+		if sch.NameConflict == commitrequest.NameConflictIgnore {
 			return txn.Emitted{Ignored: true}, nil
 		}
 		return txn.Emitted{}, dberr.New(reasons.NamedEventExists, "the name is taken")
@@ -59,7 +59,7 @@ func (e namedEmit) String() string {
 	if e.event.HasName {
 		name = e.event.Name.Raw()
 	}
-	if e.schedule.IgnoreConflict {
+	if e.schedule.NameConflict == commitrequest.NameConflictIgnore {
 		return name + " ignore"
 	}
 	return name

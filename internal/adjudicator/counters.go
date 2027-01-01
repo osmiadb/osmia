@@ -266,7 +266,10 @@ func (r *Alone) held(ctx context.Context) flusher {
 func (a *Adjudicator) flush(ctx context.Context, marks []commitrequest.Mark) error {
 	stamp, date := a.clock.Next(opt.None[ids.Stamp]())
 	entryCatalog, pos := a.entryMeta(false, false, 0, opt.None[logentry.LSN]())
-	mutations, filled, _ := a.fill(nil, marks, date.Time(), pos, nil, nil)
+	mutations, _, filled, _, err := a.fill(nil, marks, nil, date.Time(), date, pos, nil, nil)
+	if err != nil {
+		return err
+	}
 	if len(mutations) == 0 {
 		return nil
 	}
@@ -516,7 +519,11 @@ func (a *Adjudicator) SaveNumbers(ctx context.Context, saves []commitrequest.Sav
 		}
 		stamp, date := a.clock.Next(opt.None[ids.Stamp]())
 		entryCatalog, pos := a.entryMeta(false, false, 0, opt.None[logentry.LSN]())
-		mutations, filled, _ := a.fill(nil, marks, date.Time(), pos, nil, nil)
+		mutations, _, filled, _, err := a.fill(nil, marks, nil, date.Time(), date, pos, nil, nil)
+		if err != nil {
+			a.unlock()
+			return err
+		}
 		if len(mutations) == 0 {
 			own = false
 			wait = laterTicket(wait, a.counters.floorTicketOf())

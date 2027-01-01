@@ -110,7 +110,9 @@ func referencedStreams(req commitrequest.Request) []logentry.StreamID {
 // event or a tenant has a tenant ID that a key cannot hold, two events of
 // one stream have different limits, a limit is not more than 0, an event has
 // a name with no Schedule or an empty name, a Schedule has a kind with no
-// meaning, or a mutation of the request also writes the state of the
+// meaning, an operation that runs alone shares its request with other
+// operations, mutations, marks, commit fills, or EmitCompletion, or a
+// mutation or commit fill of the request also writes the state of the
 // Streams.
 func checkStreamOps(req commitrequest.Request, read commitrequest.ReadState) ([]logentry.StreamID, error) {
 	if i := slices.Index(req.StreamOps, nil); i >= 0 {
@@ -130,6 +132,11 @@ func checkStreamOps(req commitrequest.Request, read commitrequest.ReadState) ([]
 	for i, m := range req.Mutations {
 		if touchesStreams(m) && (!liquidations || !req.CatalogChange.IsSome()) {
 			return nil, fmt.Errorf("commit request has %d stream operations, and its mutation %d writes the state of the streams too", len(req.StreamOps), i)
+		}
+	}
+	for i, cf := range req.CommitFills {
+		if touchesStreams(logentry.TablePut{Key: cf.Key}) {
+			return nil, fmt.Errorf("commit request has %d stream operations, and its commit fill %d writes the state of the streams too", len(req.StreamOps), i)
 		}
 	}
 	c := &opCheck{req: req, n: len(req.StreamOps)}
@@ -179,7 +186,7 @@ func (c *opCheck) onStream(op commitrequest.StreamOp, tenant keyspace.Tenant) er
 
 // alone fails when op runs alone and its request has more.
 func (c *opCheck) alone(op commitrequest.StreamOp) error {
-	if op.RunsAlone() && (c.n > 1 || len(c.req.Mutations) > 0 || len(c.req.Marks) > 0) {
+	if op.RunsAlone() && (c.n > 1 || len(c.req.Mutations) > 0 || len(c.req.Marks) > 0 || len(c.req.CommitFills) > 0 || c.req.EmitCompletion.IsSome()) {
 		return fmt.Errorf("stream operation %d of %d is a %T, which runs alone in its request", c.i, c.n, op)
 	}
 	return nil
@@ -376,8 +383,10 @@ func checkEmit(e commitrequest.StreamEmit) error {
 		return errors.New("an event with a name and no schedule")
 	case e.Event.HasName && e.Event.Name.IsEmpty():
 		return errors.New("an event with an empty name")
-	case s.IgnoreConflict && !e.Event.HasName:
-		return errors.New("an event that ignores a conflict of names and has no name")
+	case s.NameConflict > commitrequest.NameConflictInvariant:
+		return fmt.Errorf("an event with a name conflict policy %d, which has no meaning", s.NameConflict)
+	case s.NameConflict != commitrequest.NameConflictFail && !e.Event.HasName:
+		return errors.New("an event with a name conflict policy and no name")
 	}
 	return nil
 }

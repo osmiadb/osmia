@@ -493,7 +493,7 @@ func (t *Tx) Emit(id catalog.ObjectID, kind catalog.ObjectKind, name string, nam
 		switch {
 		case err != nil:
 			return Emitted{}, err
-		case taken && sch.IgnoreConflict:
+		case taken && sch.NameConflict == commitrequest.NameConflictIgnore:
 			return Emitted{Ignored: true}, nil
 		case taken:
 			fields := []dberr.FieldValue{dberr.FieldIdent(reasons.MetadataObjectName, nameIdent)}

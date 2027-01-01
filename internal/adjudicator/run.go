@@ -106,8 +106,8 @@ type TransitionSchedule struct {
 // ScheduleFire, or an operation of EMIT ASYNC INTO that runs alone. Its
 // entry is empty when nothing changes, and then it makes no entry.
 func transitionOnly(req commitrequest.Request) bool {
-	if len(req.StreamOps) == 0 || len(req.Mutations) > 0 || len(req.Marks) > 0 || len(req.BitmapEdits) > 0 ||
-		req.Finalize != nil || req.CatalogChange.IsSome() {
+	if len(req.StreamOps) == 0 || len(req.Mutations) > 0 || len(req.Marks) > 0 || len(req.CommitFills) > 0 ||
+		len(req.BitmapEdits) > 0 || req.EmitCompletion.IsSome() || req.Finalize != nil || req.CatalogChange.IsSome() {
 		return false
 	}
 	for _, op := range req.StreamOps {

@@ -51,7 +51,7 @@ func (s *stagedEvents) Emit(_ catalog.ObjectID, _ catalog.ObjectKind, _ string, 
 	if e.HasName {
 		s.nameReads++
 		if s.taken[e.Name.Raw()] {
-			if sch.IgnoreConflict {
+			if sch.NameConflict == commitrequest.NameConflictIgnore {
 				return txn.Emitted{Ignored: true}, nil
 			}
 			return txn.Emitted{}, dberr.New(reasons.NamedEventExists, "the name is taken")

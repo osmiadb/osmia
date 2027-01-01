@@ -31,30 +31,21 @@ func wantTxConflict(t *testing.T, what string, err error) {
 
 func assertZeroOrphans(t *testing.T, l *Processor, tn tenant.Key, childTbl, parentTbl string) {
 	t.Helper()
-	var q queryRows
-	sql := "SELECT c.id FROM " + childTbl + " AS c LEFT JOIN " + parentTbl + " AS p ON c.pid = p.id WHERE p.id IS NULL"
-	if err := l.Query(t.Context(), tn, sql, nil, &q); err != nil {
-		// Fallback query if LEFT JOIN syntax differs: load both sets directly.
-		var cq, pq queryRows
-		if cerr := l.Query(t.Context(), tn, "SELECT pid FROM "+childTbl, nil, &cq); cerr != nil {
-			t.Fatalf("query children: %v", cerr)
-		}
-		if perr := l.Query(t.Context(), tn, "SELECT id FROM "+parentTbl, nil, &pq); perr != nil {
-			t.Fatalf("query parents: %v", perr)
-		}
-		parents := make(map[int64]bool, len(pq.Rows))
-		for _, r := range pq.Rows {
-			parents[r[0].AsInt64()] = true
-		}
-		for _, r := range cq.Rows {
-			if !parents[r[0].AsInt64()] {
-				t.Fatalf("orphan child row referencing missing parent id=%d in %s -> %s", r[0].AsInt64(), childTbl, parentTbl)
-			}
-		}
-		return
+	var cq, pq queryRows
+	if err := l.Query(t.Context(), tn, "SELECT pid FROM "+childTbl, nil, &cq); err != nil {
+		t.Fatalf("query children: %v", err)
 	}
-	if len(q.Rows) != 0 {
-		t.Fatalf("found %d orphan child rows in %s -> %s", len(q.Rows), childTbl, parentTbl)
+	if err := l.Query(t.Context(), tn, "SELECT id FROM "+parentTbl, nil, &pq); err != nil {
+		t.Fatalf("query parents: %v", err)
+	}
+	parents := make(map[int64]bool, len(pq.Rows))
+	for _, r := range pq.Rows {
+		parents[r[0].AsInt64()] = true
+	}
+	for _, r := range cq.Rows {
+		if !parents[r[0].AsInt64()] {
+			t.Fatalf("orphan child row referencing missing parent id=%d in %s -> %s", r[0].AsInt64(), childTbl, parentTbl)
+		}
 	}
 }
 

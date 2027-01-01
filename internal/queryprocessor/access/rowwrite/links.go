@@ -33,24 +33,27 @@ import (
 //
 //   - A row that a statement writes with all constituent columns of a link
 //     non-NULL, and that changed relative to the old row, needs the target row.
-//     The check reads each distinct target key once per statement: for a
-//     primary key, checkTargetsNow and Checks.Finish look up the target's
-//     table_row (0x01) without recording a read and record a point read on its
-//     row_id_map (0x19) key when catalog.HasRowIDs(target.Def) and the row
-//     carries a non-zero row ID prefix (so concurrent non-key parent UPDATEs
-//     do not conflict, while DELETE—which always emits row_id_map delete
-//     history while catalog.HasRowIDs(target.Def) is true, even if the on-disk
-//     entry is absent—same-primary-key DELETE+INSERT, TRUNCATE TABLE, DROP
-//     TABLE, and PURGE TENANT conflict). Otherwise (a missing parent row, an
-//     index-less SHARED parent where catalog.HasRowIDs is false, or a SHARED
-//     row with rowID == 0 awaiting ADD INDEX backfill) they record a point
-//     read on the parent's table_row (0x01) key. In both cases the read
+//     Checks (Apply + Finish) deduplicates via tableNamed and reads each
+//     distinct target key once per statement; ApplyRow (checkTargetsNow)
+//     checks each changed row immediately without cross-row deduplication.
+//     In both paths, for a primary key, targetKey.findTarget looks up the
+//     target's table_row (0x01) without recording a read and records a point
+//     read on its row_id_map (0x19) key when catalog.HasRowIDs(target.Def) and
+//     the row carries a non-zero row ID prefix (so concurrent non-key parent
+//     UPDATEs do not conflict, while DELETE—which always emits row_id_map
+//     delete history while catalog.HasRowIDs(target.Def) is true, even if the
+//     on-disk entry is absent—same-primary-key DELETE+INSERT, TRUNCATE TABLE,
+//     DROP TABLE, and PURGE TENANT conflict). Otherwise (a missing parent row,
+//     an index-less SHARED parent where catalog.HasRowIDs is false, or a
+//     SHARED row with rowID == 0 awaiting ADD INDEX backfill) it records a
+//     point read on the parent's table_row (0x01) key. In both cases the read
 //     keeps target as its ReadSource so conflict metadata and EXPLAIN report
-//     PRIMARY_KEY. For a UNIQUE constraint, the check scans the span of
-//     unique_entry (0x03) entries matching the tuple. Commit-time ADD LINK
-//     rebuild probes (Builder.probeNewOutgoingLinks) and checkTaken's
-//     self-replacement check read table_row (0x01) via Get. When the target
-//     holds no row, the statement fails with REFERENCE_VIOLATION.
+//     PRIMARY_KEY. For a UNIQUE constraint, targetKey.findTarget scans the
+//     span of unique_entry (0x03) entries matching the tuple. Commit-time
+//     ADD LINK rebuild probes (Builder.probeNewOutgoingLinks) and checkTaken's
+//     self-replacement check read table_row (0x01) via Get (and scan
+//     unique_entry (0x03) for a UNIQUE constraint). When the target holds no
+//     row, the statement fails with REFERENCE_VIOLATION.
 //   - A row of a target that a statement removes, or whose key it changes,
 //     takes its key away: the primary key of a row that it removes or moves,
 //     and the tuple of a UNIQUE constraint with no NULL that it removes or
@@ -62,8 +65,9 @@ import (
 //     takes nothing away.
 //
 // ApplyRow checks the row at once instead, before it writes the row, on the
-// state with the rows that the statement wrote before: a row of a statement
-// with ON ROW ERROR SKIP that fails leaves no write and no check behind.
+// state with the rows that the statement wrote before, without cross-row
+// deduplication: a row of a statement with ON ROW ERROR SKIP that fails
+// leaves no write and no check behind.
 //
 // The reads are reads of the transaction, so concurrent conflicting writes
 // abort and retry. Each read of the rows that point to a key has a source of
@@ -109,6 +113,9 @@ type targetKey interface {
 	// catalog.HasRowIDs(target.Def) && rowID != 0 and falling back to
 	// table_row (0x01) otherwise. It passes the read bytes through acct.
 	findTarget(tx TableWriter, acct *account.Statement, target *catalog.TableTarget) (bool, error)
+	// ownsTuple reports whether row, a row of def, is the row named by this
+	// key with constituent tuple values vals.
+	ownsTuple(def *catalog.Table, row *codec.Row, vals []types.Value) bool
 }
 
 type pkTargetKey struct {
@@ -165,8 +172,13 @@ func (k pkTargetKey) findTarget(tx TableWriter, acct *account.Statement, target 
 	return found, nil
 }
 
+func (k pkTargetKey) ownsTuple(_ *catalog.Table, row *codec.Row, _ []types.Value) bool {
+	return bytes.Equal(k.rowKey, row.Key())
+}
+
 type uniqueTargetKey struct {
-	span keyspace.Span
+	unique catalog.ConstraintID
+	span   keyspace.Span
 }
 
 func (uniqueTargetKey) isTargetKey()       {}
@@ -179,6 +191,19 @@ func (k uniqueTargetKey) findRaw(tx TableWriter, acct *account.Statement, src ca
 
 func (k uniqueTargetKey) findTarget(tx TableWriter, acct *account.Statement, target *catalog.TableTarget) (bool, error) {
 	return scanUniqueSpan(tx, acct, target, k.span)
+}
+
+func (k uniqueTargetKey) ownsTuple(def *catalog.Table, row *codec.Row, vals []types.Value) bool {
+	key, found := def.KeyPositions(k.unique)
+	if !found {
+		return false
+	}
+	for i, pos := range key {
+		if v := row.Values[pos]; v.IsNull() || !types.Equal(v, vals[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 func scanUniqueSpan(tx TableWriter, acct *account.Statement, src catalog.ReadSource, span keyspace.Span) (bool, error) {
@@ -324,9 +349,9 @@ func takenKeys(t codec.Table, ch Change) ([]removedKey, error) {
 			if err != nil {
 				return nil, err
 			}
-			key = uniqueTargetKey{span: span}
+			key = uniqueTargetKey{unique: unique, span: span}
 		} else {
-			kt, err := pkKeyTenant(t.Def, id)
+			kt, err := codec.KeyTenant(t.Def, id)
 			if err != nil {
 				return nil, err
 			}
@@ -470,7 +495,7 @@ func checkTargetsNow(tx TableWriter, acct *account.Statement, t codec.Table, ch 
 		return err
 	}
 	for _, o := range targets {
-		if o.target.Def.ID == t.Def.ID && ownsTuple(t.Def, o.target.Link.TargetUnique, ch.New, o) {
+		if o.target.Def.ID == t.Def.ID && o.key.ownsTuple(t.Def, ch.New, o.vals) {
 			continue
 		}
 		found, err := o.key.findTarget(tx, acct, o.target)
@@ -484,36 +509,6 @@ func checkTargetsNow(tx TableWriter, acct *account.Statement, t codec.Table, ch 
 	return nil
 }
 
-// ownsTuple reports whether row, a row of def, is the row that o names in
-// def: its key is the key of o for the primary key, and the values of the
-// columns of the UNIQUE constraint unique are the values of o otherwise.
-func ownsTuple(def *catalog.Table, unique catalog.ConstraintID, row *codec.Row, o ownedTarget) bool {
-	switch k := o.key.(type) {
-	case pkTargetKey:
-		return bytes.Equal(k.rowKey, row.Key())
-	case uniqueTargetKey:
-		key, found := def.KeyPositions(unique)
-		if !found {
-			return false
-		}
-		for i, pos := range key {
-			if v := row.Values[pos]; v.IsNull() || !types.Equal(v, o.vals[i]) {
-				return false
-			}
-		}
-		return true
-	default:
-		return false
-	}
-}
-
-func pkKeyTenant(def *catalog.Table, id tenant.Key) (keyspace.Tenant, error) {
-	if !def.HasTenant() {
-		return keyspace.NoTenant(), nil
-	}
-	return codec.KeyTenant(def, id)
-}
-
 // tableTargetKey returns where the target of a table-level LINK holds the row
 // that the non-NULL values vals of its constituent columns name, in tenant
 // id.
@@ -523,9 +518,9 @@ func tableTargetKey(target catalog.TableTarget, id tenant.Key, vals []types.Valu
 		if err != nil {
 			return nil, err
 		}
-		return uniqueTargetKey{span: span}, nil
+		return uniqueTargetKey{unique: target.Link.TargetUnique, span: span}, nil
 	}
-	kt, err := pkKeyTenant(target.Def, id)
+	kt, err := codec.KeyTenant(target.Def, id)
 	if err != nil {
 		return nil, err
 	}

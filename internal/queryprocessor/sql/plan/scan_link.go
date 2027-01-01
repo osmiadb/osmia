@@ -47,6 +47,8 @@ type CrossLinkOrderBy struct {
 }
 
 // crossLinkOrderPlan is the sealed plan for a 1-hop cross-link ORDER BY.
+//
+//sumtype:decl
 type crossLinkOrderPlan interface {
 	crossLinkOrderPlan()
 	accept(v crossLinkOrderPlanVisitor)
@@ -296,6 +298,8 @@ const (
 // resolvedLinkChain is the sealed result of resolving a bind.LinkColumn into
 // either a 1-hop local primary-key shortcut or a remote chain of hops ending
 // at target.
+//
+//sumtype:decl
 type resolvedLinkChain interface {
 	resolvedLinkChain()
 	accept(v resolvedLinkChainVisitor)

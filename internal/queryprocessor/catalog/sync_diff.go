@@ -192,6 +192,7 @@ func deletedKeys(key, value []byte) (muts []logentry.Mutation, streamID ObjectID
 		}
 	case *Consumer:
 		streamID, hasStream = desc.Stream, true
+	case *Namespace, *NominalType, *Stream, *Queue, *Schedule:
 	}
 	return append(out, DropMutations(d)...), streamID, hasStream, nil
 }

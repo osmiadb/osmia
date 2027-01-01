@@ -51,6 +51,8 @@ const (
 
 // ConsumerStart is where a Consumer starts to receive the events of its
 // Stream. The set is closed: StartEarliest, StartLatest, or StartTime.
+//
+//sumtype:decl
 type ConsumerStart interface {
 	consumerStart()
 	acceptConsumerStart(v consumerStartVisitor)

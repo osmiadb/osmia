@@ -83,6 +83,8 @@ func (h *groupHeader) mark(w *GroupOrderWalker) error {
 // groupLookahead is a sealed sum selecting how GroupOrderWalker executes
 // PageLookahead: either per 0x00 chunk as entries arrive, or by buffering each
 // full value group and dispatching it to processGroup.
+//
+//sumtype:decl
 type groupLookahead interface {
 	groupLookahead()
 }

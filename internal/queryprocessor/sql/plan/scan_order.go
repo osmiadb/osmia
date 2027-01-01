@@ -45,6 +45,8 @@ type orderRequest struct {
 
 // bitmapOrderChoice is the sealed result of selecting an ORDER BY emission
 // strategy for a BitmapPlan.
+//
+//sumtype:decl
 type bitmapOrderChoice interface {
 	bitmapOrderChoice()
 	accept(v bitmapOrderChoiceVisitor)

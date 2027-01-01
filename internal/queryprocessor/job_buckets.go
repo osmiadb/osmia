@@ -205,6 +205,7 @@ func summarizeShardProgress(owned []uint16, entries []bucketProgressEntry) (tota
 	return totalProcessed, allDone, firstIncomplete, anyFound
 }
 
+//sumtype:decl
 type bucketWork interface {
 	bucketWork()
 }

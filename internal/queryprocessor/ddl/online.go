@@ -51,6 +51,8 @@ func StageOnline(tx Txn, id catalog.ObjectID, full string, jobID ids.JobID, spec
 			if err := addPendingIncomingLink(tx, def, id, full, op.LinkID); err != nil {
 				return err
 			}
+		case catalog.PendingAddIndex, catalog.PendingAddUnique, catalog.PendingAddCheck,
+			catalog.PendingSetNotNull, catalog.PendingBackfillColumn, catalog.PendingRebuildKey:
 		}
 	}
 	return nil

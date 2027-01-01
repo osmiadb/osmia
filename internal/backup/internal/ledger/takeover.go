@@ -14,6 +14,8 @@ import (
 )
 
 // TakeoverCutState is the sealed cut outcome of a takeover plan.
+//
+//sumtype:decl
 type TakeoverCutState interface {
 	isTakeoverCutState()
 }

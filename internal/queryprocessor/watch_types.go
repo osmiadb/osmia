@@ -35,6 +35,8 @@ type WatchPos struct {
 }
 
 // WatchOutcome is the sealed reason a Watch entry woke from the registry.
+//
+//sumtype:decl
 type WatchOutcome interface {
 	watchOutcome()
 }
@@ -79,6 +81,8 @@ type WatchWakeEvent struct {
 
 // WatchWaitResult is the sealed result of waiting for a Watch wake event, a
 // heartbeat timer tick, or context cancellation.
+//
+//sumtype:decl
 type WatchWaitResult interface {
 	watchWaitResult()
 }

@@ -12,6 +12,8 @@ import (
 )
 
 // OnlineDDLStart is the closed set of operation specs accepted by BeginOnlineDDL.
+//
+//sumtype:decl
 type OnlineDDLStart interface {
 	acceptOnlineDDLStart(onlineDDLStartVisitor)
 }

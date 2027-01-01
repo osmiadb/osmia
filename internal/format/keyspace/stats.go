@@ -39,6 +39,8 @@ const (
 // StatementStatsRow identifies which row within a period a StatementStatsKey
 // selects: either StatementStatsShape or StatementStatsOther. A tag without a
 // fingerprint cannot be represented.
+//
+//sumtype:decl
 type StatementStatsRow interface {
 	statementStatsRow()
 }
@@ -375,6 +377,8 @@ func DecodeStatementStatsValue(value []byte) (StatementStatsValue, error) {
 
 // TenantStatsRow is the closed set of tenant_stats (0x25) row keys:
 // TenantStatsTenantRow, TenantStatsTenantlessRow, or TenantStatsOtherRow.
+//
+//sumtype:decl
 type TenantStatsRow interface {
 	tenantStatsRow()
 }

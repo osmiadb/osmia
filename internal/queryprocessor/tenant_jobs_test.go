@@ -79,6 +79,8 @@ func (r *recordingBarrierRouter) takeSplit(t *testing.T) (tenants []keyspace.Ten
 			tenants = append(tenants, tgt.Tenant)
 		case StopOneJob:
 			jobs = append(jobs, tgt)
+		case StopAllJobs:
+			t.Fatalf("unexpected stop barrier target %T", c.target)
 		default:
 			t.Fatalf("unexpected stop barrier target %T", c.target)
 		}

@@ -41,6 +41,8 @@ const (
 var errBackfillChunkDone = errors.New("backfill chunk limit reached")
 
 // ChunkOutcome is the sealed outcome of executing one online DDL backfill chunk.
+//
+//sumtype:decl
 type ChunkOutcome interface {
 	chunkOutcome()
 }
@@ -570,6 +572,7 @@ func (c *JobCoordinator) executeTenantDDLChunk(
 				return nil, kerr
 			}
 			commitCursorKey = curKey
+		case bucketWorkAllDone, bucketWorkEmptySpan:
 		}
 
 		if nextCursor == nil {

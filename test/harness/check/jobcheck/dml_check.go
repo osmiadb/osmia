@@ -587,6 +587,7 @@ func (dt *dmlTracker) applyDataFrame(st *dmlShardState, fr RawFrame) error {
 					st.streams[oid] = v
 				case *catalog.Queue:
 					st.queues[oid] = v
+				case *catalog.Namespace, *catalog.Consumer, *catalog.Schedule:
 				}
 			case bytes.HasPrefix(mm.Key, keys.Name.Tag()):
 				ns, name, err := keyspace.DecodeNameKey(mm.Key)

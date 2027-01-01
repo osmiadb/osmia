@@ -124,6 +124,8 @@ const (
 // BlockCache chooses how a Reader reads blocks below the root.
 // It is a sealed set of FillCache, PeekCache, MeteredPeekCache, and
 // LocalCache.
+//
+//sumtype:decl
 type BlockCache interface {
 	blockCache()
 }

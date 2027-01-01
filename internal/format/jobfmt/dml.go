@@ -41,6 +41,8 @@ const (
 
 // DMLScope is the sealed set of partition ownership scopes carried by a
 // DMLJobSpec.
+//
+//sumtype:decl
 type DMLScope interface {
 	dmlScope()
 }
@@ -77,6 +79,8 @@ func (DMLCrossTenant) dmlScope() {}
 
 // DMLStatement is the sealed set of SQL statement shapes executed by a DML
 // job.
+//
+//sumtype:decl
 type DMLStatement interface {
 	dmlStatement()
 }
@@ -107,6 +111,8 @@ func (DMLInsertSelect) dmlStatement() {}
 
 // DMLRegistrationScope is the sealed set of fence-binding states recorded on
 // a DMLSingleTenant scope.
+//
+//sumtype:decl
 type DMLRegistrationScope interface {
 	dmlRegistrationScope()
 }

@@ -117,6 +117,9 @@ func (b binder) eventTarget(name *syntax.ObjectName, stmt dberr.Msg, notFoundTyp
 	if err != nil {
 		return EventTarget{}, err
 	}
+	if !found {
+		return EventTarget{}, fmt.Errorf("the name of the object %d names no definition of a consumer, a queue, a stream, or a schedule", target.ID)
+	}
 	var schema *catalog.EventSchema
 	switch d := d.(type) {
 	case *catalog.Consumer:
@@ -133,8 +136,9 @@ func (b binder) eventTarget(name *syntax.ObjectName, stmt dberr.Msg, notFoundTyp
 		schema = &d.Schema
 	case *catalog.Schedule:
 		schema = d.Events()
+	case *catalog.Namespace, *catalog.NominalType, *catalog.Table:
 	}
-	if !found || schema == nil {
+	if schema == nil {
 		return EventTarget{}, fmt.Errorf("the name of the object %d names no definition of a consumer, a queue, a stream, or a schedule", target.ID)
 	}
 	typeID, has := b.s.cfg.scope.TenantType.Get()

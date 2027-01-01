@@ -117,6 +117,7 @@ func (dt *dmlTracker) checkCrossTenantChunk(
 			}
 			allowCrossCursorPut = true
 		}
+	case jobfmt.CursorNotStarted, jobfmt.CursorBucketDone:
 	}
 	dt.checkDMLChunkKeyAllowlist(st, fr, jid, true, false, false, allowCrossCursorPut, nil, nil, wantCursorKey, progKey)
 
@@ -182,6 +183,7 @@ func (dt *dmlTracker) checkCrossTenantChunk(
 						dt.addViolation("JB-2", "shard %s LSN %d cross-tenant DML job %s abandoned live tenant %q (0x2b cursor still exists) at CursorBucketDone", st.shard, fr.LSN, jid, aID)
 					}
 				}
+			case jobfmt.CursorNotStarted, jobfmt.CursorAfterTenant:
 			}
 		}
 		gapStart, err := crossBucketGapStart(srcTableID, tt, bucket, prior)

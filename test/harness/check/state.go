@@ -177,6 +177,7 @@ func RuleViolationsWithProgress(m history.Model, layout sqlmodel.TenantLayout, p
 				streams[id] = &catalog.Stream{ID: d.ID}
 			case *catalog.NominalType:
 				nomTypes[id] = d
+			case *catalog.Namespace, *catalog.Consumer:
 			}
 		}
 	}
@@ -929,6 +930,7 @@ func decodeStateWithProgress(m history.Model, layout sqlmodel.TenantLayout, prog
 			case *catalog.Stream, *catalog.Queue, *catalog.Schedule:
 				streams[id] = value
 				continue
+			case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Consumer:
 			}
 		case bytes.HasPrefix(k, keys.Name.Tag()):
 			ns, name, err := catalog.DecodeNameKey(k)

@@ -1068,6 +1068,8 @@ func deliveryPaused(d catalog.Descriptor) (paused, ok bool) {
 		return d.PausedAt.IsSome(), true
 	case *catalog.Schedule:
 		return false, true
+	case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Stream:
+		return false, false
 	}
 	return false, false
 }

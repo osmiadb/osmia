@@ -48,6 +48,8 @@ type ActiveDMLTask struct {
 
 // DMLChunkOutcome is the sealed outcome of executing one single-partition DML
 // job chunk.
+//
+//sumtype:decl
 type DMLChunkOutcome interface {
 	dmlChunkOutcome()
 }
@@ -767,6 +769,7 @@ var dmlChunkErrClasses = reasons.NewTable(reasons.Cases[dmlChunkReasonClass]{
 	Internal:              dmlChunkErrPermanent,
 })
 
+//sumtype:decl
 type classifiedDMLErr interface {
 	classifiedDMLErr()
 }

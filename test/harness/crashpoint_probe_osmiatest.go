@@ -341,6 +341,7 @@ func checkDroppedObjectAbsent(v *statemachine.View, sid ids.ShardID, d catalog.D
 		} else if has {
 			vs = append(vs, check.ShardViolation("SH-3", "shard %q still holds state for dropped consumer %d after node.Lead", sid, obj.ID))
 		}
+	case *catalog.Namespace, *catalog.NominalType, *catalog.Queue, *catalog.Schedule:
 	}
 	return vs
 }

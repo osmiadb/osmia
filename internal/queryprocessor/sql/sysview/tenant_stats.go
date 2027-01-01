@@ -56,6 +56,8 @@ func noTenantKeyOf(k keyspace.TenantStatsRow) (isOther bool, period int64, ok bo
 		return false, int64(r.PeriodStart), true
 	case keyspace.TenantStatsOtherRow:
 		return true, int64(r.PeriodStart), true
+	case keyspace.TenantStatsTenantRow:
+		return false, 0, false
 	default:
 		return false, 0, false
 	}

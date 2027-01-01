@@ -719,6 +719,8 @@ func TestTransitionMatrix(t *testing.T) {
 								if st.FinishedAt != testCommitTime {
 									t.Fatalf("filled Killed.FinishedAt = %d, want %d", st.FinishedAt, testCommitTime)
 								}
+							case jobfmt.StatusRunning, jobfmt.StatusPaused:
+								t.Fatalf("unexpected filled status %T", filled.Status)
 							default:
 								t.Fatalf("unexpected filled status %T", filled.Status)
 							}

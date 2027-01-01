@@ -134,6 +134,7 @@ func ResolveQueryRefs(sqlText string, tl *RawTimeline, sid ids.ShardID, atLSN lo
 			}
 		case *catalog.Consumer:
 			refs.ObjectIDs[desc.Stream] = true
+		case *catalog.Namespace, *catalog.NominalType, *catalog.Stream, *catalog.Queue, *catalog.Schedule:
 		}
 		return nt, true
 	}

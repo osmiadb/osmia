@@ -152,6 +152,8 @@ type resumeDisallowed struct{}
 func (resumeDisallowed) cand(ids.StreamSeq) (ids.StreamSeq, bool) { return 0, false }
 
 // queueStepResult is the sealed result of one scanQueueTenantStep call.
+//
+//sumtype:decl
 type queueStepResult interface {
 	isQueueStepResult()
 }

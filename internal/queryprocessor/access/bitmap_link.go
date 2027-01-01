@@ -22,6 +22,8 @@ import (
 
 // LinkTarget is a sealed sum interface describing the predicate evaluated on
 // the final target table of a BitmapLinkExpr.
+//
+//sumtype:decl
 type LinkTarget interface {
 	linkTarget()
 	acceptLinkTarget(v linkTargetVisitor)

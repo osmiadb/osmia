@@ -23,6 +23,8 @@ const (
 
 // ProgressCursor is the sealed set of progress positions stored in a
 // job_progress key (0x27).
+//
+//sumtype:decl
 type ProgressCursor interface {
 	progressCursor()
 }

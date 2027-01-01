@@ -25,6 +25,8 @@ const spanStructBytes uint64 = 48
 
 // Selection is what a key scan reads: sealed, implemented by Range and
 // SpanRange.
+//
+//sumtype:decl
 type Selection interface {
 	isSelection()
 	selectionKey() catalog.Key

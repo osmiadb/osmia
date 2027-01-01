@@ -297,6 +297,7 @@ func snapshotDrain(r Reader, c catalog.Reader, tn tenant.Key, now ids.EpochMicro
 			queues = append(queues, desc)
 		case *catalog.Consumer:
 			consumers = append(consumers, desc)
+		case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Schedule:
 		}
 	}
 	typeID, kt := tn.TypeID(), txn.KeyTenant(tn)

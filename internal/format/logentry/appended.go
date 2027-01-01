@@ -1,6 +1,8 @@
 package logentry
 
 // Appended is the sealed result of a Journal append when no error occurred.
+//
+//sumtype:decl
 type Appended interface {
 	isAppended()
 }

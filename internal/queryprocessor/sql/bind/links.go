@@ -364,6 +364,8 @@ func checkPendingLinkColumnDDL(t *catalog.Table, full string, colID catalog.Colu
 			if op.ColumnID == colID {
 				return jobInProgressErr(op.Header.JobID, full, what)
 			}
+		case catalog.PendingAddIndex, catalog.PendingAddUnique, catalog.PendingAddCheck,
+			catalog.PendingAddLink, catalog.PendingBackfillColumn, catalog.PendingRebuildKey:
 		}
 	}
 	return nil

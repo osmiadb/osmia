@@ -22,6 +22,8 @@ import (
 const cloneName = "osmia clone"
 
 // CloneTarget is the sealed source of a CloneRequest.
+//
+//sumtype:decl
 type CloneTarget interface {
 	isCloneTarget()
 }

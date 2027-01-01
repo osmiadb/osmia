@@ -96,6 +96,8 @@ func (t *cursorOverlay) idle() { t.busy = false }
 
 // CursorKey names a cursor in the cursors of a statement: the cursor of a
 // scan, scanCursor, or of a path, pathCursor. Each is a comparable value.
+//
+//sumtype:decl
 type CursorKey interface{ cursorKey() }
 
 // scanCursor is the key of the cursor of the scan s.

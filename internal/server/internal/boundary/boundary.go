@@ -144,6 +144,8 @@ func (k ExtendKind) valid() bool {
 }
 
 // CountPolicy controls how many times a rule fires after its skip count.
+//
+//sumtype:decl
 type CountPolicy interface {
 	countPolicy()
 }
@@ -161,6 +163,8 @@ type UnlimitedCount struct{}
 func (UnlimitedCount) countPolicy() {}
 
 // Effect selects the Layer-1 failure injected when a rule fires.
+//
+//sumtype:decl
 type Effect interface {
 	effect()
 }

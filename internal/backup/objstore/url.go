@@ -12,6 +12,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 )
 
+//sumtype:decl
 type destSpec interface {
 	isDestSpec()
 }

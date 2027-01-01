@@ -156,6 +156,7 @@ type Scope struct {
 	impl scopeKind
 }
 
+//sumtype:decl
 type scopeKind interface {
 	acceptScope(scopeVisitor)
 }
@@ -238,6 +239,7 @@ type Credential struct {
 	impl credentialKind
 }
 
+//sumtype:decl
 type credentialKind interface {
 	acceptCredential(credentialVisitor)
 }
@@ -513,6 +515,7 @@ type PrivilegeTarget struct {
 	impl privilegeTargetKind
 }
 
+//sumtype:decl
 type privilegeTargetKind interface {
 	acceptPrivilegeTarget(privilegeTargetVisitor)
 }
@@ -869,6 +872,7 @@ type SysviewMode struct {
 	impl sysviewModeKind
 }
 
+//sumtype:decl
 type sysviewModeKind interface {
 	acceptSysviewMode(sysviewModeVisitor)
 }

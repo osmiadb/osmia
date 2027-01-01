@@ -622,6 +622,8 @@ func (h *History) Search(ctx context.Context, t backupfmt.UnixNanos) (At, bool, 
 }
 
 // DateMatch is the sealed result of History.SearchDate.
+//
+//sumtype:decl
 type DateMatch interface {
 	isDateMatch()
 }

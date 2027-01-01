@@ -190,6 +190,8 @@ type crossLinkChunk struct {
 // originTie is a sealed origin row candidate produced for one target value
 // group, either via row_id_map (when origin has bitmap indexes) or directly
 // from a PK-prefix table_row span (when origin has no bitmap indexes).
+//
+//sumtype:decl
 type originTie interface {
 	originTie()
 	pk() []byte
@@ -221,6 +223,7 @@ type crossLinkGroup struct {
 	chunks []crossLinkChunk
 }
 
+//sumtype:decl
 type columnarOriginState interface {
 	columnarOriginState()
 }

@@ -13,6 +13,8 @@ import (
 
 // TimelineMode selects how the engine interprets, re-bases, and persists
 // erasure timestamps (RangeDeleted, Verified, and newest).
+//
+//sumtype:decl
 type TimelineMode interface {
 	timelineMode()
 }

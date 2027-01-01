@@ -13,6 +13,7 @@ import (
 	"syscall"
 )
 
+//sumtype:decl
 type spaceOverride interface {
 	isSpaceOverride()
 }

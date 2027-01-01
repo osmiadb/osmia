@@ -951,6 +951,7 @@ func removeAllRoot(root vfs.Root, name string) error {
 	return nil
 }
 
+//sumtype:decl
 type markState interface{ isMarkState() }
 
 type markEmpty struct{}

@@ -66,6 +66,8 @@ const (
 
 // TakeoverParent is the sealed parent of the new history: TakeoverParentCut or
 // TakeoverNoParent.
+//
+//sumtype:decl
 type TakeoverParent interface {
 	isTakeoverParent()
 }

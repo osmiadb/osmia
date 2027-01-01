@@ -34,6 +34,8 @@ const (
 // restored or cloned staging directory before seeding its fresh CommitLog.
 // Clearing authentication credentials without pausing background work is
 // unrepresentable at compile time.
+//
+//sumtype:decl
 type FixupMode interface {
 	fixupMode()
 }
@@ -614,9 +616,9 @@ func activeDMLSpecAndEpoch(spec jobfmt.JobSpec, tn keyspace.Tenant, isGlobal boo
 			return jobfmt.DMLJobSpec{}, 0, errors.New("global DML job has zero lease epoch")
 		}
 		return dml, sc.LeaseEpoch, nil
-	default:
-		return jobfmt.DMLJobSpec{}, 0, fmt.Errorf("unsupported active DML scope %T", dml.Scope)
+	case jobfmt.DMLCrossTenant, nil:
 	}
+	return jobfmt.DMLJobSpec{}, 0, fmt.Errorf("unsupported active DML scope %T", dml.Scope)
 }
 
 func buildQuiescedControlPut(meta *statemachine.Machine, pausedAt ids.EpochMicros) (logentry.TablePut, error) {

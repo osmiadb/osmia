@@ -17,6 +17,8 @@ import (
 // rowSink is a sealed sum of a general codec.Row sink (which may receive
 // covering-index or .cpart rows) and a KV-only codec.KVRow sink. Only
 // anyRowSink offers sendRow, so non-KV branches cannot target a kvRowSink.
+//
+//sumtype:decl
 type rowSink interface {
 	rowSink()
 	pageSink() pageRowSink
@@ -52,6 +54,8 @@ func (s kvRowSink) pageSink() pageRowSink {
 
 // pageRowSink is a sealed sum of a general paginated codec.Row sink and a
 // KV-only paginated codec.KVRow sink.
+//
+//sumtype:decl
 type pageRowSink interface {
 	pageRowSink()
 }

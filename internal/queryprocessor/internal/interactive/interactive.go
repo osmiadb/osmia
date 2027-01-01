@@ -78,6 +78,7 @@ type AuditEntry struct {
 	JobID      opt.Val[ids.JobID]
 }
 
+//sumtype:decl
 type admissionState interface{ admissionState() }
 
 type admitOwn struct{}
@@ -130,6 +131,8 @@ type FenceReader interface {
 // FenceCheck describes whether the fence transition of the current statement
 // has already been verified, is statically known and ready to verify, or is
 // deferred until statement execution evaluates it.
+//
+//sumtype:decl
 type FenceCheck interface {
 	fenceCheck()
 }

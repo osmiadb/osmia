@@ -87,6 +87,7 @@ type tenantDeltaItem struct {
 	val    keyspace.TenantStatsValue
 }
 
+//sumtype:decl
 type tenantChunkState interface{ tenantChunkState() }
 
 type tenantChunkIdle struct{}

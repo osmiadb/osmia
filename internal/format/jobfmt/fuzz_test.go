@@ -220,6 +220,7 @@ func FuzzDecodeJobRecordSummary(f *testing.F) {
 				wantFin = opt.Some(st.FinishedAt)
 			case jobfmt.StatusFailed:
 				wantFin = st.FinishedAt
+			case jobfmt.StatusRunning, jobfmt.StatusPaused:
 			}
 			if sum.FinishedAt != wantFin {
 				t.Fatalf("summary FinishedAt = %v, want %v", sum.FinishedAt, wantFin)

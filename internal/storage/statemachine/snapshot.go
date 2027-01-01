@@ -172,6 +172,8 @@ func (s *Snapshot) Open(path string) (*io.SectionReader, error) {
 }
 
 // snapshotState is the sealed lifecycle state of a Snapshot under Snapshot.mu.
+//
+//sumtype:decl
 type snapshotState interface {
 	isSnapshotState()
 }
@@ -312,6 +314,8 @@ func (s *Snapshot) Close() error {
 }
 
 // HoldAttempt is the sealed result of Machine.BeginHold.
+//
+//sumtype:decl
 type HoldAttempt interface {
 	isHoldAttempt()
 }
@@ -328,6 +332,8 @@ type FlushBusy struct {
 func (FlushBusy) isHoldAttempt() {}
 
 // FlushBusyResult is the sealed result of FlushBusy.Wait.
+//
+//sumtype:decl
 type FlushBusyResult interface {
 	isFlushBusyResult()
 }

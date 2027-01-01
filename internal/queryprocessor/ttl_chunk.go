@@ -57,6 +57,8 @@ type TTLChunkRequest struct {
 }
 
 // TTLChunkOutcome is the sealed outcome of running one table TTL chunk.
+//
+//sumtype:decl
 type TTLChunkOutcome interface {
 	ttlChunkOutcome()
 }

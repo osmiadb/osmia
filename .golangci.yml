@@ -10,9 +10,13 @@ linters:
     - exhaustive
     - exhaustruct_v5
     - forbidigo
+    - gochecksumtype
   settings:
     exhaustive:
       default-signifies-exhaustive: false
+    gochecksumtype:
+      default-signifies-exhaustive: false
+      include-shared-interfaces: false
     # A literal must set every field only of the types whose declaration has
     # the directive //exhaustruct:enforce, such as the rows of the generated
     # list of the system views: a column that the list adds must get a value

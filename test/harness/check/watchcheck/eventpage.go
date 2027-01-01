@@ -549,6 +549,8 @@ func evalEventQuery(
 		case *catalog.Queue:
 			sourceStreamID = d.ID
 			eventCols = d.Schema.Columns
+		case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Consumer, *catalog.Schedule:
+			return evalResult{}, fmt.Errorf("watchcheck: unsupported stream descriptor %T for object %d", desc, nt.ID)
 		default:
 			return evalResult{}, fmt.Errorf("watchcheck: unsupported stream descriptor %T for object %d", desc, nt.ID)
 		}
@@ -574,6 +576,8 @@ func evalEventQuery(
 		case *catalog.Queue:
 			sourceStreamID = d.ID
 			eventCols = d.Schema.Columns
+		case *catalog.Namespace, *catalog.NominalType, *catalog.Table, *catalog.Stream, *catalog.Schedule:
+			return evalResult{}, fmt.Errorf("watchcheck: unsupported dead_letters descriptor %T for object %d", desc, nt.ID)
 		default:
 			return evalResult{}, fmt.Errorf("watchcheck: unsupported dead_letters descriptor %T for object %d", desc, nt.ID)
 		}

@@ -14,6 +14,8 @@ import (
 // *Table, a *Stream, a *Queue, a *Consumer, or a *Schedule. The set is
 // closed: only these types implement it, and MatchDescriptor takes a case for
 // each of them.
+//
+//sumtype:decl
 type Descriptor interface {
 	// Object returns the kind and the ID of the object.
 	Object() NameTarget

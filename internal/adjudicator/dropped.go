@@ -20,6 +20,7 @@ const (
 	droppedStream
 )
 
+//sumtype:decl
 type droppedTarget interface {
 	droppedTarget()
 }

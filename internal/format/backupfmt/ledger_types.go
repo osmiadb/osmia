@@ -298,6 +298,8 @@ func (c Cut) Validate() error {
 
 // Item is a sealed decision stored in a destination log: StartItem or
 // CloseItem.
+//
+//sumtype:decl
 type Item interface {
 	isItem()
 	ItemVersion() uint32
@@ -381,6 +383,8 @@ type ShardEnd struct {
 }
 
 // WalPayload is a sealed WAL payload: InlineWAL or ObjectWAL.
+//
+//sumtype:decl
 type WalPayload interface {
 	isWalPayload()
 }
@@ -424,6 +428,8 @@ type BaseState struct {
 
 // CommitBases is a sealed description of the base state at a commit:
 // NoBases, NewBases, or BasesAt.
+//
+//sumtype:decl
 type CommitBases interface {
 	isCommitBases()
 }
@@ -502,6 +508,8 @@ type BackupSource struct {
 
 // LocalHistoryState is a sealed description of what a data directory knows
 // about one destination: KnownLog or OpenStart.
+//
+//sumtype:decl
 type LocalHistoryState interface {
 	isLocalHistoryState()
 }
@@ -613,6 +621,8 @@ func (r TakeoverNoCutReason) Validate() error {
 
 // TakeoverParent is the sealed parent of a takeover's new history:
 // TakeoverParentCut or TakeoverNoParent.
+//
+//sumtype:decl
 type TakeoverParent interface {
 	isTakeoverParent()
 }

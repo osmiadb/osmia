@@ -222,11 +222,13 @@ func startDDLJobOnce(p *Processor, ctx context.Context, req StartJobRequest, par
 	if err != nil {
 		return StartJobResult{}, TxMeta{}, dberr.Internal(err)
 	}
+	rawRec, tmplOpt, err := joblease.EncodeJobRecordCommitFill(rec, eff.CommitTimeFill)
+	if err != nil {
+		return StartJobResult{}, TxMeta{}, dberr.Internal(err)
+	}
 	jobKey := keyspace.JobKey(jobID)
-	if err := putJobRecord(tx, jobKey, rec, eff.CommitTimeFill); err != nil {
-		if !isInternalErr(err) {
-			recordOutcome(err, tx.Account())
-		}
+	if err := putEncodedJobRecord(tx, jobKey, rawRec, tmplOpt); err != nil {
+		recordOutcome(err, tx.Account())
 		return StartJobResult{}, TxMeta{}, err
 	}
 
@@ -364,9 +366,13 @@ func buildJobOwner(p *Processor, tx *txn.Tx, s *snapshots.Handle, principal auth
 	}, nil
 }
 
-func isInternalErr(err error) bool {
-	de, ok := errors.AsType[*dberr.Error](err)
-	return ok && de.Reason() == reasons.Internal
+// putEncodedJobRecord stages a pre-encoded job record (with optional
+// commit-time template) in tx. Its error is strictly a transaction staging error.
+func putEncodedJobRecord(tx *txn.Tx, key, raw []byte, tmplOpt opt.Val[commitrequest.ValueTemplate]) error {
+	if tmpl, ok := tmplOpt.Get(); ok {
+		return tx.PutOnCommit(key, tmpl)
+	}
+	return tx.Put(key, raw)
 }
 
 func putJobRecord(tx *txn.Tx, key []byte, rec jobfmt.JobRecord, fill jobfmt.CommitTimeFill) error {
@@ -374,8 +380,5 @@ func putJobRecord(tx *txn.Tx, key []byte, rec jobfmt.JobRecord, fill jobfmt.Comm
 	if err != nil {
 		return dberr.Internal(err)
 	}
-	if tmpl, ok := tmplOpt.Get(); ok {
-		return tx.PutOnCommit(key, tmpl)
-	}
-	return tx.Put(key, raw)
+	return putEncodedJobRecord(tx, key, raw, tmplOpt)
 }

@@ -88,3 +88,49 @@ func TestRangeFieldsOffsetWalkSkipsDecoyPlaceholderBytesInStringFields(t *testin
 		}
 	}
 }
+
+func TestOffsetWalkRejections(t *testing.T) {
+	fixed := func(num protowire.Number, v uint64) []byte {
+		return protowire.AppendFixed64(protowire.AppendTag(nil, num, protowire.Fixed64Type), v)
+	}
+	spec := func(body []byte) []byte {
+		return protowire.AppendBytes(protowire.AppendTag(nil, jobDMLSpecField, protowire.BytesType), body)
+	}
+	ph := uint64(PlaceholderCommitTime)
+	started, frozen := fixed(jobStartedAtField, ph), spec(fixed(dmlFrozenNowField, ph))
+	for _, tc := range []struct {
+		name  string
+		parts [][]byte
+	}{
+		{"frozen before started", [][]byte{frozen, started}},
+		{"duplicate started", [][]byte{started, started, frozen}},
+		{"duplicate dml_spec", [][]byte{started, frozen, frozen}},
+		{"missing started", [][]byte{frozen}},
+		{"missing dml_spec", [][]byte{started}},
+		{"wrong started value", [][]byte{fixed(jobStartedAtField, 1), frozen}},
+		{"missing frozen_now", [][]byte{started, spec(nil)}},
+		{"duplicate frozen_now", [][]byte{started, spec(bytes.Repeat(fixed(dmlFrozenNowField, ph), 2))}},
+		{"wrong frozen_now value", [][]byte{started, spec(fixed(dmlFrozenNowField, 1))}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if a, b, err := findStartedAndFrozenOffsets(bytes.Join(tc.parts, nil)); err == nil {
+				t.Fatalf("offsets = (%d, %d), want an error", a, b)
+			}
+		})
+	}
+	finished := fixed(jobFinishedAtField, ph)
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"missing finished_at", nil},
+		{"duplicate finished_at", bytes.Repeat(finished, 2)},
+		{"wrong finished_at value", fixed(jobFinishedAtField, 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if off, err := findFixed64FieldOffset(tc.data, jobFinishedAtField, "finished_at_micros"); err == nil {
+				t.Fatalf("offset = %d, want an error", off)
+			}
+		})
+	}
+}

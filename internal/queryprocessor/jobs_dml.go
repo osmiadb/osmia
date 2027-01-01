@@ -444,10 +444,12 @@ func startDMLJobOnce(
 	if err != nil {
 		return StartJobResult{}, TxMeta{}, dberr.Internal(err)
 	}
-	if err := putJobRecord(tx, activeKey, rec, eff.CommitTimeFill); err != nil {
-		if !isInternalErr(err) {
-			recordOutcome(err, tx.Account())
-		}
+	rawRec, tmplOpt, err := joblease.EncodeJobRecordCommitFill(rec, eff.CommitTimeFill)
+	if err != nil {
+		return StartJobResult{}, TxMeta{}, dberr.Internal(err)
+	}
+	if err := putEncodedJobRecord(tx, activeKey, rawRec, tmplOpt); err != nil {
+		recordOutcome(err, tx.Account())
 		return StartJobResult{}, TxMeta{}, err
 	}
 	if err := tx.Put(payloadKey, payloadBytes); err != nil {

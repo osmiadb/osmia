@@ -171,8 +171,8 @@ func TestEncodeJobRecordWithCommitTimeOffsetsRejections(t *testing.T) {
 func TestEncodeJobRecordWithCommitTimeOffsetsIgnoresDecoyPayloadBytes(t *testing.T) {
 	// PlaceholderCommitTime (math.MaxInt64) encodes in little-endian as
 	// [ff ff ff ff ff ff ff 7f], which is invalid UTF-8 and invalid in tenant
-	// IDs, so Embed it directly in the 32-byte fence token digest alongside
-	// wire tags for fields 5, 6, 12, and 14, and fill statement, tenant ID,
+	// IDs, so embed it directly in the 32-byte fence token digest alongside
+	// wire tags for fields 5, 6, and 14, and fill statement, tenant ID,
 	// JWT subject, and failure message with maximal/tagged ASCII decoys.
 	var digest [32]byte
 	var pos int

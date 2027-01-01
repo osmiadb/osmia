@@ -25,6 +25,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/joblease"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -495,10 +496,11 @@ func (c *JobCoordinator) ExecuteDMLChunk(ctx context.Context, shardID ids.ShardI
 		if evErr != nil {
 			return nil, evErr
 		}
-		if err := putJobRecord(tx, termKey, finishRec, finishEff.CommitTimeFill); err != nil {
-			if isInternalErr(err) {
-				return nil, err
-			}
+		rawFinish, finishTmpl, eerr := joblease.EncodeJobRecordCommitFill(finishRec, finishEff.CommitTimeFill)
+		if eerr != nil {
+			return nil, dberr.Internal(eerr)
+		}
+		if err := putEncodedJobRecord(tx, termKey, rawFinish, finishTmpl); err != nil {
 			return failErr(err)
 		}
 	} else {

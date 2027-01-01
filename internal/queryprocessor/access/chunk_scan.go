@@ -275,6 +275,8 @@ func ScanChunk(cfg ScanChunkConfig, visit func(old codec.KVRow, pkBytes []byte, 
 					return errChunkScanDone
 				case nil:
 					return dberr.Internal(errors.New("chunk scan: visitor returned nil result"))
+				default:
+					return dberr.Internal(fmt.Errorf("chunk scan: visitor returned unsupported result %T", vr))
 				}
 			}
 			if !batchFull {

@@ -405,8 +405,9 @@ func ExecuteTTLChunk(
 				return false, nil
 			case nil:
 				return false, dberr.Internal(errors.New("TTL chunk: evalCandidate returned nil result"))
+			default:
+				return false, dberr.Internal(errors.New("TTL chunk: evalCandidate returned unsupported result"))
 			}
-			return false, nil
 		})
 		if err != nil {
 			return scanErrResult(err)

@@ -1265,7 +1265,7 @@ func TestExecuteDMLChunkPlanFlipsAndDynamicINOracle(t *testing.T) {
 	})
 }
 
-func TestScanKeySetRowsSuffixAllocsFlat(t *testing.T) {
+func TestScanChunkSuffixAllocsFlat(t *testing.T) {
 	sizes := workmeter.Sizes{Small: 100, Large: 10000}
 	def := catalog.NewTable(951)
 	if _, err := def.AddColumn("id", types.Of(types.Int64)); err != nil {

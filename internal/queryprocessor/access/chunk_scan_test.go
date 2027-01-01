@@ -290,96 +290,244 @@ func TestScanChunkBoundaries(t *testing.T) {
 	ks := makeRowKeySet(t, tbl, opt.None[[]int64]())
 
 	t.Run("max_read_bytes", func(t *testing.T) {
-		// Row 0 is always visited even when MaxReadBytes is smaller than row 0.
-		cfg := baseChunkConfig(tx, acct, tbl, ks)
-		cfg.MaxReadBytes = 10
-		res, err := ScanChunk(cfg, func(codec.KVRow, []byte, int) (ScanChunkVisitResult, error) {
-			return ScanChunkAccept{WriteBytes: 0, HeldBytes: 0}, nil
+		var rowSize int64
+		fullRes, err := ScanChunk(baseChunkConfig(tx, acct, tbl, ks), func(_ codec.KVRow, _ []byte, size int) (ScanChunkVisitResult, error) {
+			if rowSize == 0 {
+				rowSize = int64(size)
+			} else if int64(size) != rowSize {
+				t.Fatalf("row size = %d, want uniform %d", size, rowSize)
+			}
+			return ScanChunkAccept{}, nil
 		})
-		if err != nil || res.VisitedRows != 1 || res.ReachedEnd {
-			t.Fatalf("tiny MaxReadBytes = (%+v, %v), want VisitedRows=1 ReachedEnd=false", res, err)
+		if err != nil || !fullRes.ReachedEnd || fullRes.VisitedRows != len(ids) || rowSize <= 0 {
+			t.Fatalf("size probe = (%+v, %v, rowSize=%d), want %d rows with rowSize > 0", fullRes, err, rowSize, len(ids))
 		}
 
-		// Resume across all rows with a cap fitting ~2 rows per chunk.
-		var got []int64
-		var afterPK opt.Val[[]byte]
-		for {
-			ccfg := baseChunkConfig(tx, acct, tbl, mustResumeKeySet(t, tbl, ks, afterPK))
-			ccfg.MaxReadBytes = 600
-			cRes, cerr := ScanChunk(ccfg, func(old codec.KVRow, _ []byte, _ int) (ScanChunkVisitResult, error) {
-				got = append(got, old.Values()[0].AsInt64())
-				return ScanChunkAccept{WriteBytes: 0, HeldBytes: 0}, nil
+		for _, tc := range []struct {
+			name        string
+			maxRead     int64
+			wantVisited []int
+			wantEntries []uint64
+		}{
+			{
+				name:        "tiny_visits_row0",
+				maxRead:     10,
+				wantVisited: []int{1, 1, 1, 1, 1, 1},
+				// Each non-final chunk reads batch + lookahead row, then one probe row after batchFull.
+				wantEntries: []uint64{3, 3, 3, 3, 3, 1},
+			},
+			{
+				name:        "exact_two_rows",
+				maxRead:     2 * rowSize,
+				wantVisited: []int{2, 2, 2},
+				wantEntries: []uint64{4, 4, 2},
+			},
+			{
+				name:        "one_byte_under_two_rows",
+				maxRead:     2*rowSize - 1,
+				wantVisited: []int{1, 1, 1, 1, 1, 1},
+				wantEntries: []uint64{3, 3, 3, 3, 3, 1},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var got []int64
+				var afterPK opt.Val[[]byte]
+				for i, wantVisited := range tc.wantVisited {
+					tx.resetCounts()
+					ccfg := baseChunkConfig(tx, acct, tbl, mustResumeKeySet(t, tbl, ks, afterPK))
+					ccfg.MaxReadBytes = tc.maxRead
+					cRes, cerr := ScanChunk(ccfg, func(old codec.KVRow, _ []byte, _ int) (ScanChunkVisitResult, error) {
+						got = append(got, old.Values()[0].AsInt64())
+						return ScanChunkAccept{}, nil
+					})
+					if cerr != nil {
+						t.Fatalf("chunk %d error: %v", i, cerr)
+					}
+					wantEnd := i == len(tc.wantVisited)-1
+					if cRes.VisitedRows != wantVisited || cRes.ReachedEnd != wantEnd {
+						t.Fatalf("chunk %d: res=%+v, want VisitedRows=%d ReachedEnd=%t", i, cRes, wantVisited, wantEnd)
+					}
+					if tx.lookupEntries != tc.wantEntries[i] {
+						t.Fatalf("chunk %d: lookupEntries=%d, want %d", i, tx.lookupEntries, tc.wantEntries[i])
+					}
+					afterPK = cRes.LastPK
+				}
+				if !slices.Equal(got, ids) {
+					t.Fatalf("parity = %v, want %v", got, ids)
+				}
 			})
-			if cerr != nil {
-				t.Fatalf("MaxReadBytes chunk error: %v", cerr)
-			}
-			afterPK = cRes.LastPK
-			if cRes.ReachedEnd {
-				break
-			}
+		}
+	})
+
+	t.Run("sub_batch_cap", func(t *testing.T) {
+		tx.resetCounts()
+		cfg := baseChunkConfig(tx, acct, tbl, ks)
+		cfg.SubBatchCap = opt.Some(2)
+		cfg.MaxReadBytes = 64 << 20
+		var got []int64
+		res, err := ScanChunk(cfg, func(old codec.KVRow, _ []byte, _ int) (ScanChunkVisitResult, error) {
+			got = append(got, old.Values()[0].AsInt64())
+			return ScanChunkAccept{}, nil
+		})
+		if err != nil || res.VisitedRows != len(ids) || !res.ReachedEnd {
+			t.Fatalf("SubBatchCap = (%+v, %v), want VisitedRows=%d ReachedEnd=true", res, err, len(ids))
 		}
 		if !slices.Equal(got, ids) {
-			t.Fatalf("MaxReadBytes parity = %v, want %v", got, ids)
+			t.Fatalf("SubBatchCap parity = %v, want %v", got, ids)
+		}
+		if tx.lookupCalls != 3 || tx.lookupEntries != 8 {
+			t.Fatalf("SubBatchCap lookupCalls=%d lookupEntries=%d, want 3 and 8", tx.lookupCalls, tx.lookupEntries)
 		}
 	})
 
 	t.Run("max_write_bytes", func(t *testing.T) {
-		cfg := baseChunkConfig(tx, acct, tbl, ks)
-		cfg.MaxWriteBytes = 50
-		res, err := ScanChunk(cfg, func(codec.KVRow, []byte, int) (ScanChunkVisitResult, error) {
-			return ScanChunkAccept{WriteBytes: 60, HeldBytes: 0}, nil
-		})
-		if err != nil || res.VisitedRows != 1 || res.ReachedEnd {
-			t.Fatalf("MaxWriteBytes = (%+v, %v), want VisitedRows=1 ReachedEnd=false", res, err)
+		for _, tc := range []struct {
+			name        string
+			maxWrite    int64
+			wantVisited []int
+		}{
+			{name: "below_single_row", maxWrite: 40, wantVisited: []int{1, 1, 1, 1, 1, 1}},
+			{name: "exact_two_rows", maxWrite: 100, wantVisited: []int{2, 2, 2}},
+			{name: "one_byte_over_two_rows", maxWrite: 101, wantVisited: []int{3, 3}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var got []int64
+				var afterPK opt.Val[[]byte]
+				for i, wantVisited := range tc.wantVisited {
+					cfg := baseChunkConfig(tx, acct, tbl, mustResumeKeySet(t, tbl, ks, afterPK))
+					cfg.MaxWriteBytes = tc.maxWrite
+					res, err := ScanChunk(cfg, func(old codec.KVRow, _ []byte, _ int) (ScanChunkVisitResult, error) {
+						got = append(got, old.Values()[0].AsInt64())
+						return ScanChunkAccept{WriteBytes: 50, HeldBytes: 0}, nil
+					})
+					if err != nil {
+						t.Fatalf("chunk %d error: %v", i, err)
+					}
+					wantEnd := i == len(tc.wantVisited)-1
+					if res.VisitedRows != wantVisited || res.ReachedEnd != wantEnd {
+						t.Fatalf("chunk %d: res=%+v, want VisitedRows=%d ReachedEnd=%t", i, res, wantVisited, wantEnd)
+					}
+					afterPK = res.LastPK
+				}
+				if !slices.Equal(got, ids) {
+					t.Fatalf("parity = %v, want %v", got, ids)
+				}
+			})
 		}
 	})
 
 	t.Run("max_held_bytes", func(t *testing.T) {
-		cfg := baseChunkConfig(tx, acct, tbl, ks)
-		cfg.MaxHeldBytes = opt.Some[int64](100)
-		res, err := ScanChunk(cfg, func(codec.KVRow, []byte, int) (ScanChunkVisitResult, error) {
-			return ScanChunkAccept{WriteBytes: 0, HeldBytes: 60}, nil
-		})
-		if err != nil || res.VisitedRows != 2 || res.ReachedEnd {
-			t.Fatalf("MaxHeldBytes = (%+v, %v), want VisitedRows=2 ReachedEnd=false", res, err)
+		for _, tc := range []struct {
+			name        string
+			maxHeld     int64
+			wantVisited []int
+		}{
+			{name: "below_single_row", maxHeld: 40, wantVisited: []int{1, 1, 1, 1, 1, 1}},
+			{name: "exact_two_rows", maxHeld: 100, wantVisited: []int{2, 2, 2}},
+			{name: "one_byte_over_two_rows", maxHeld: 101, wantVisited: []int{3, 3}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var got []int64
+				var afterPK opt.Val[[]byte]
+				for i, wantVisited := range tc.wantVisited {
+					cfg := baseChunkConfig(tx, acct, tbl, mustResumeKeySet(t, tbl, ks, afterPK))
+					cfg.MaxHeldBytes = opt.Some(tc.maxHeld)
+					res, err := ScanChunk(cfg, func(old codec.KVRow, _ []byte, _ int) (ScanChunkVisitResult, error) {
+						got = append(got, old.Values()[0].AsInt64())
+						return ScanChunkAccept{WriteBytes: 0, HeldBytes: 50}, nil
+					})
+					if err != nil {
+						t.Fatalf("chunk %d error: %v", i, err)
+					}
+					wantEnd := i == len(tc.wantVisited)-1
+					if res.VisitedRows != wantVisited || res.ReachedEnd != wantEnd {
+						t.Fatalf("chunk %d: res=%+v, want VisitedRows=%d ReachedEnd=%t", i, res, wantVisited, wantEnd)
+					}
+					afterPK = res.LastPK
+				}
+				if !slices.Equal(got, ids) {
+					t.Fatalf("parity = %v, want %v", got, ids)
+				}
+			})
 		}
 	})
 
 	t.Run("min_statement_memory", func(t *testing.T) {
-		mAcct := statementAccount(t)
-		cfg := baseChunkConfig(tx, mAcct, tbl, ks)
-		cfg.MinStatementMemory = opt.Some(mAcct.Available() - 10)
-		calls := 0
-		res, err := ScanChunk(cfg, func(codec.KVRow, []byte, int) (ScanChunkVisitResult, error) {
-			calls++
-			if calls == 1 {
-				if herr := mAcct.Hold(20); herr != nil {
-					return nil, herr
+		for _, tc := range []struct {
+			name        string
+			headroom    int64
+			wantVisited []int
+		}{
+			{name: "exact_two_rows", headroom: 20, wantVisited: []int{2, 2, 2}},
+			{name: "one_byte_over_two_rows", headroom: 21, wantVisited: []int{3, 3}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var got []int64
+				var afterPK opt.Val[[]byte]
+				for i, wantVisited := range tc.wantVisited {
+					mAcct := statementAccount(t)
+					cfg := baseChunkConfig(tx, mAcct, tbl, mustResumeKeySet(t, tbl, ks, afterPK))
+					cfg.MaxHeldBytes = opt.None[int64]()
+					cfg.MinStatementMemory = opt.Some(mAcct.Available() - tc.headroom)
+					res, err := ScanChunk(cfg, func(old codec.KVRow, _ []byte, _ int) (ScanChunkVisitResult, error) {
+						if herr := mAcct.Hold(10); herr != nil {
+							return nil, herr
+						}
+						got = append(got, old.Values()[0].AsInt64())
+						return ScanChunkAccept{}, nil
+					})
+					if err != nil {
+						t.Fatalf("chunk %d error: %v", i, err)
+					}
+					wantEnd := i == len(tc.wantVisited)-1
+					if res.VisitedRows != wantVisited || res.ReachedEnd != wantEnd {
+						t.Fatalf("chunk %d: res=%+v, want VisitedRows=%d ReachedEnd=%t", i, res, wantVisited, wantEnd)
+					}
+					afterPK = res.LastPK
 				}
-			}
-			return ScanChunkAccept{WriteBytes: 0, HeldBytes: 0}, nil
-		})
-		if err != nil || res.VisitedRows != 1 || res.ReachedEnd {
-			t.Fatalf("MinStatementMemory = (%+v, %v), want VisitedRows=1 ReachedEnd=false", res, err)
+				if !slices.Equal(got, ids) {
+					t.Fatalf("parity = %v, want %v", got, ids)
+				}
+			})
 		}
 	})
 
 	t.Run("read_record_reserve", func(t *testing.T) {
-		rtx := newChunkScanTxn()
-		rtx.pageMemTxn = tx.pageMemTxn
-		rtx.remainingReadRecord = 100
-		cfg := baseChunkConfig(rtx, acct, tbl, ks)
-		cfg.ReadRecordReserve = opt.Some[int64](50)
-		calls := 0
-		res, err := ScanChunk(cfg, func(codec.KVRow, []byte, int) (ScanChunkVisitResult, error) {
-			calls++
-			if calls == 2 {
-				rtx.remainingReadRecord = 50
-			}
-			return ScanChunkAccept{WriteBytes: 0, HeldBytes: 0}, nil
-		})
-		if err != nil || res.VisitedRows != 2 || res.ReachedEnd {
-			t.Fatalf("ReadRecordReserve = (%+v, %v), want VisitedRows=2 ReachedEnd=false", res, err)
+		for _, tc := range []struct {
+			name        string
+			reserve     int64
+			wantVisited []int
+		}{
+			{name: "exact_two_rows", reserve: 50, wantVisited: []int{2, 2, 2}},
+			{name: "one_byte_below_reserve", reserve: 49, wantVisited: []int{3, 3}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var got []int64
+				var afterPK opt.Val[[]byte]
+				for i, wantVisited := range tc.wantVisited {
+					rtx := newChunkScanTxn()
+					rtx.pageMemTxn = tx.pageMemTxn
+					rtx.remainingReadRecord = 100
+					cfg := baseChunkConfig(rtx, acct, tbl, mustResumeKeySet(t, tbl, ks, afterPK))
+					cfg.ReadRecordReserve = opt.Some(tc.reserve)
+					res, err := ScanChunk(cfg, func(old codec.KVRow, _ []byte, _ int) (ScanChunkVisitResult, error) {
+						rtx.remainingReadRecord -= 25
+						got = append(got, old.Values()[0].AsInt64())
+						return ScanChunkAccept{}, nil
+					})
+					if err != nil {
+						t.Fatalf("chunk %d error: %v", i, err)
+					}
+					wantEnd := i == len(tc.wantVisited)-1
+					if res.VisitedRows != wantVisited || res.ReachedEnd != wantEnd {
+						t.Fatalf("chunk %d: res=%+v, want VisitedRows=%d ReachedEnd=%t", i, res, wantVisited, wantEnd)
+					}
+					afterPK = res.LastPK
+				}
+				if !slices.Equal(got, ids) {
+					t.Fatalf("parity = %v, want %v", got, ids)
+				}
+			})
 		}
 	})
 
@@ -419,16 +567,32 @@ func TestScanChunkBoundaries(t *testing.T) {
 		}
 	})
 
-	t.Run("stop_before_first_row_and_nil_result_fail_internal", func(t *testing.T) {
-		_, err := ScanChunk(baseChunkConfig(tx, acct, tbl, ks), func(codec.KVRow, []byte, int) (ScanChunkVisitResult, error) {
-			return ScanChunkStopBefore{}, nil
-		})
-		wantReason(t, "stop before row 0", err, reasons.Internal)
-
-		_, err = ScanChunk(baseChunkConfig(tx, acct, tbl, ks), func(codec.KVRow, []byte, int) (ScanChunkVisitResult, error) {
-			return nil, nil
-		})
-		wantReason(t, "nil visit result", err, reasons.Internal)
+	t.Run("stop_before_first_row_and_invalid_results_fail_internal", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			result ScanChunkVisitResult
+		}{
+			{name: "stop_before_row0", result: ScanChunkStopBefore{}},
+			{name: "nil_result", result: nil},
+			{name: "ptr_accept", result: &ScanChunkAccept{}},
+			{name: "ptr_stop_before", result: &ScanChunkStopBefore{}},
+			{name: "typed_nil_accept", result: (*ScanChunkAccept)(nil)},
+			{name: "typed_nil_stop_before", result: (*ScanChunkStopBefore)(nil)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := baseChunkConfig(tx, acct, tbl, ks)
+				cfg.MaxRows = opt.Some(1)
+				calls := 0
+				res, err := ScanChunk(cfg, func(codec.KVRow, []byte, int) (ScanChunkVisitResult, error) {
+					calls++
+					return tc.result, nil
+				})
+				wantReason(t, tc.name, err, reasons.Internal)
+				if calls != 1 || res.VisitedRows != 0 || res.ReachedEnd || res.LastPK.IsSome() {
+					t.Fatalf("%s: calls=%d res=%+v, want calls=1 VisitedRows=0 ReachedEnd=false LastPK=None", tc.name, calls, res)
+				}
+			})
+		}
 	})
 
 	t.Run("count_scan_bytes_toggle", func(t *testing.T) {
@@ -522,7 +686,7 @@ func TestScanChunkPhantomAbsentAndFailedPK(t *testing.T) {
 		}
 		cfg := baseChunkConfig(tx, acct, tbl, makeRowKeySet(t, tbl, opt.None[[]int64]()))
 		cfg.SubBatchCap = opt.Some(2)
-		cfg.MaxReadBytes = 500
+		cfg.MaxReadBytes = 64 << 20
 		var got []int64
 		res, err := ScanChunk(cfg, func(old codec.KVRow, _ []byte, _ int) (ScanChunkVisitResult, error) {
 			got = append(got, old.Values()[0].AsInt64())

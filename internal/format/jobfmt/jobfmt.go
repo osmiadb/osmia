@@ -499,6 +499,8 @@ func EncodeJobRecord(rec JobRecord) ([]byte, error) {
 		msg.Spec = &internalv1.JobRecord_DmlSpec{DmlSpec: pbDML}
 	case nil:
 		return nil, errors.New("encode job record: spec is nil")
+	default:
+		return nil, fmt.Errorf("encode job record: unsupported spec %T", rec.Spec)
 	}
 
 	b, err := (proto.MarshalOptions{Deterministic: true}).Marshal(msg)

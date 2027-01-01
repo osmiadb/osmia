@@ -53,6 +53,8 @@ func (r *exprRule) columnNames(parts []*syntax.Ident, x *Expr) {
 // keptText is the sealed set of expressions of a definition that read names:
 // the expression of a generated column, the condition of a CHECK constraint,
 // or the row TTL expression.
+//
+//sumtype:decl
 type keptText interface {
 	sql(d schemaDef) string
 	set(d schemaDef, text string)

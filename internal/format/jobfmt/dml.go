@@ -303,6 +303,8 @@ func dmlSpecToProto(sp DMLJobSpec) (*internalv1.DMLJobSpec, error) {
 		pbReg = internalv1.DMLRegistrationScope_DML_REGISTRATION_SCOPE_UNBOUND
 	case nil:
 		return nil, errors.New("DML job scope is nil")
+	default:
+		return nil, fmt.Errorf("unsupported DML job scope %T", sp.Scope)
 	}
 
 	return &internalv1.DMLJobSpec{

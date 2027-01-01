@@ -12,6 +12,8 @@ type TimelineID = base.TimelineID
 
 // TimelineMode selects how an EngineStore interprets, re-bases, and persists
 // erasure timestamps (RangeDeleted, Verified, and newest).
+//
+//sumtype:decl
 type TimelineMode interface {
 	engineMode() engine.TimelineMode
 }

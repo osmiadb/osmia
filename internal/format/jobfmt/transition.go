@@ -785,6 +785,8 @@ func applyFailDML(rec JobRecord, cmd FailDML) (JobRecord, Effects, error) {
 		return JobRecord{}, Effects{}, errors.New("FailDML does not apply to cross-tenant DML jobs")
 	case nil:
 		return JobRecord{}, Effects{}, fmt.Errorf("unsupported DML job scope %T", dml.Scope)
+	default:
+		return JobRecord{}, Effects{}, fmt.Errorf("unsupported DML job scope %T", dml.Scope)
 	}
 	switch rec.Status.(type) {
 	case StatusRunning:
@@ -912,6 +914,8 @@ func applyRestorePause(rec JobRecord) (JobRecord, Effects, error) {
 		}
 	case nil:
 		return JobRecord{}, Effects{}, fmt.Errorf("job %s: unsupported job spec %T", rec.ID, rec.Spec)
+	default:
+		return JobRecord{}, Effects{}, fmt.Errorf("job %s: unsupported job spec %T", rec.ID, rec.Spec)
 	}
 	return finishWrite(out, Effects{
 		WriteRecord:       true,
@@ -1017,6 +1021,8 @@ func terminalDMLEffects(spec JobSpec) (ReservationEffect, bool, error) {
 		case DMLSingleTenant, DMLGlobal:
 			return NoReservationEffect{}, true, nil
 		case nil:
+			return nil, false, fmt.Errorf("unsupported DML job scope %T", sp.Scope)
+		default:
 			return nil, false, fmt.Errorf("unsupported DML job scope %T", sp.Scope)
 		}
 	case nil:

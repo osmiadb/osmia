@@ -291,7 +291,7 @@ func cloneWithoutCells(c Change, probeCols []bool) Change {
 			// are never read by unique or link probes.
 			vals[i] = types.HoleValue(0)
 		}
-		out.New = opt.Some(CheckedRow{row: codec.NewCoverRow(vals, next.Key(), next.RowID())})
+		out.New = opt.Some(CheckedRow{row: codec.NewCoverRow(vals, next.Key(), next.RowID()), valid: true})
 	}
 	return out
 }

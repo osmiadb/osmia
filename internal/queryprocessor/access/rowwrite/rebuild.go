@@ -989,14 +989,14 @@ func (Builder) Counter(def *catalog.Table, key []byte) (bool, error) {
 	return counterKeyChecks.Get(kind)(def, key)
 }
 
-// rebuilt checks the new row of the change c, which keeps its row ID, as
+// rebuilt checks the new row next of the change c, which keeps its row ID, as
 // sized does, and writes what c gives it.
-func (cw *changeWriter) rebuilt(c Change, pc preparedChange, written [][]writtenEntry) error {
+func (cw *changeWriter) rebuilt(c Change, next CheckedRow, pc preparedChange, written [][]writtenEntry) error {
 	held := cw.scope()
 	defer held.release()
 	ec, err := cw.sized(c, pc, dberr.Sprintf(rebuiltRow), held)
 	if err != nil {
 		return err
 	}
-	return cw.add(c, pc, ec, written)
+	return cw.add(c, next, pc, ec, written)
 }

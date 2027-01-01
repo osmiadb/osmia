@@ -152,6 +152,9 @@ func WriteBackfillIndexRow(tx TableWriter, get func([]byte) ([]byte, bool, error
 // changeWriter so out-of-line row_cell entries stay paired with table_row.
 // It returns the counted write bytes charged toward BackfillTargetWriteBytes.
 func WriteBackfillColumnRow(tx TableWriter, ct *codec.Table, old codec.KVRow, next CheckedRow) (int, error) {
+	if !next.valid {
+		return 0, dberr.Internal(errors.New("write backfill column row with unvalidated checked row"))
+	}
 	cw, err := newChangeWriter(tx, nil, ct, nil)
 	if err != nil {
 		return 0, err

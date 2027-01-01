@@ -111,7 +111,7 @@ func TestUniqueAndLinkChecksAccountScannedBytes(t *testing.T) {
 	m := &memTxn{keys: map[string][]byte{}}
 	r1 := encoded(t, plain, []types.Value{types.Int64Value(1), str("a"), types.Int64Value(1), types.ArrayValue(nil)})
 	uAcct1 := statement(t)
-	if err := Apply(m, uAcct1, &plain, "VALUES", Change{New: opt.Some(CheckedRow{row: *r1})}); err != nil {
+	if err := Apply(m, uAcct1, &plain, "VALUES", Change{New: opt.Some(CheckedRow{row: *r1, valid: true})}); err != nil {
 		t.Fatal(err)
 	}
 	e, err := plain.EntryKeysOf(catalog.UniqueKey(uid))
@@ -135,7 +135,7 @@ func TestUniqueAndLinkChecksAccountScannedBytes(t *testing.T) {
 
 	rDup := encoded(t, plain, []types.Value{types.Int64Value(2), str("a"), types.Int64Value(1), types.ArrayValue(nil)})
 	uAcctDup := statement(t)
-	if err := Apply(m, uAcctDup, &plain, "VALUES", Change{New: opt.Some(CheckedRow{row: *rDup})}); err == nil {
+	if err := Apply(m, uAcctDup, &plain, "VALUES", Change{New: opt.Some(CheckedRow{row: *rDup, valid: true})}); err == nil {
 		t.Fatal("expected unique violation")
 	}
 	if uAcctDup.ScannedBytes() != entryLen {
@@ -144,7 +144,7 @@ func TestUniqueAndLinkChecksAccountScannedBytes(t *testing.T) {
 
 	rNull := encoded(t, plain, []types.Value{types.Int64Value(3), types.Null(), types.Int64Value(1), types.ArrayValue(nil)})
 	uAcctNull := statement(t)
-	if err := Apply(m, uAcctNull, &plain, "VALUES", Change{New: opt.Some(CheckedRow{row: *rNull})}); err != nil {
+	if err := Apply(m, uAcctNull, &plain, "VALUES", Change{New: opt.Some(CheckedRow{row: *rNull, valid: true})}); err != nil {
 		t.Fatal(err)
 	}
 	if uAcctNull.ScannedBytes() != 0 {
@@ -155,7 +155,7 @@ func TestUniqueAndLinkChecksAccountScannedBytes(t *testing.T) {
 	pk := r1.Key()
 	rDupPK := encoded(t, plain, []types.Value{types.Int64Value(1), str("b"), types.Int64Value(1), types.ArrayValue(nil)})
 	uAcctDupPK := statement(t)
-	wantReason(t, "insert of a duplicate primary key", Apply(m, uAcctDupPK, &plain, "VALUES", Change{New: opt.Some(CheckedRow{row: *rDupPK})}), reasons.UniqueViolation)
+	wantReason(t, "insert of a duplicate primary key", Apply(m, uAcctDupPK, &plain, "VALUES", Change{New: opt.Some(CheckedRow{row: *rDupPK, valid: true})}), reasons.UniqueViolation)
 	if want := uint64(len(pk) + len(m.keys[string(pk)])); uAcctDupPK.ScannedBytes() != want {
 		t.Errorf("duplicate primary key insert ScannedBytes() = %d, want %d", uAcctDupPK.ScannedBytes(), want)
 	}
@@ -165,7 +165,7 @@ func TestUniqueAndLinkChecksAccountScannedBytes(t *testing.T) {
 		lm := newBitmapMemTxn()
 		parent, child := linkedPair(t, unique)
 		pRow := encoded(t, parent, []types.Value{types.Int64Value(1), str("A")})
-		if err := Apply(lm, statement(t), &parent, "VALUES", Change{New: opt.Some(CheckedRow{row: *pRow})}); err != nil {
+		if err := Apply(lm, statement(t), &parent, "VALUES", Change{New: opt.Some(CheckedRow{row: *pRow, valid: true})}); err != nil {
 			t.Fatal(err)
 		}
 		var cVals []types.Value
@@ -176,7 +176,7 @@ func TestUniqueAndLinkChecksAccountScannedBytes(t *testing.T) {
 		}
 		cRow := encoded(t, child, cVals)
 		tgtAcct := statement(t)
-		if err := Apply(lm, tgtAcct, &child, "VALUES", Change{New: opt.Some(CheckedRow{row: *cRow})}); err != nil {
+		if err := Apply(lm, tgtAcct, &child, "VALUES", Change{New: opt.Some(CheckedRow{row: *cRow, valid: true})}); err != nil {
 			t.Fatal(err)
 		}
 		var wantTgt uint64
@@ -268,10 +268,10 @@ func TestUniqueAndLinkChecksAccountScannedBytes(t *testing.T) {
 		}}}
 		pRow := encoded(t, parent, []types.Value{types.Int64Value(1)})
 		cRow := encoded(t, child, []types.Value{types.Int64Value(1), types.Int64Value(10)})
-		if err := Apply(lm, statement(t), &parent, "VALUES", Change{New: opt.Some(CheckedRow{row: *pRow})}); err != nil {
+		if err := Apply(lm, statement(t), &parent, "VALUES", Change{New: opt.Some(CheckedRow{row: *pRow, valid: true})}); err != nil {
 			t.Fatal(err)
 		}
-		if err := Apply(lm, statement(t), &child, "VALUES", Change{New: opt.Some(CheckedRow{row: *cRow})}); err != nil {
+		if err := Apply(lm, statement(t), &child, "VALUES", Change{New: opt.Some(CheckedRow{row: *cRow, valid: true})}); err != nil {
 			t.Fatal(err)
 		}
 		delAcct := statement(t)
@@ -317,10 +317,10 @@ func TestUniqueAndLinkChecksAccountScannedBytes(t *testing.T) {
 		}}}
 		pRow := encoded(t, parent, []types.Value{types.Int64Value(1), types.Int64Value(2)})
 		cRow := encoded(t, child, []types.Value{types.Int64Value(2), types.Int64Value(1)})
-		if err := Apply(lm, statement(t), &parent, "VALUES", Change{New: opt.Some(CheckedRow{row: *pRow})}); err != nil {
+		if err := Apply(lm, statement(t), &parent, "VALUES", Change{New: opt.Some(CheckedRow{row: *pRow, valid: true})}); err != nil {
 			t.Fatal(err)
 		}
-		if err := Apply(lm, statement(t), &child, "VALUES", Change{New: opt.Some(CheckedRow{row: *cRow})}); err != nil {
+		if err := Apply(lm, statement(t), &child, "VALUES", Change{New: opt.Some(CheckedRow{row: *cRow, valid: true})}); err != nil {
 			t.Fatal(err)
 		}
 		delAcct := statement(t)
@@ -374,10 +374,10 @@ func TestUniqueAndLinkChecksAccountScannedBytes(t *testing.T) {
 		}}}
 		pRow := encoded(t, parent, []types.Value{types.Int64Value(1), types.Int64Value(2)})
 		cRow := encoded(t, child, []types.Value{types.Int64Value(10), types.Int64Value(1), types.Int64Value(2)})
-		if err := Apply(lm, statement(t), &parent, "VALUES", Change{New: opt.Some(CheckedRow{row: *pRow})}); err != nil {
+		if err := Apply(lm, statement(t), &parent, "VALUES", Change{New: opt.Some(CheckedRow{row: *pRow, valid: true})}); err != nil {
 			t.Fatal(err)
 		}
-		if err := Apply(lm, statement(t), &child, "VALUES", Change{New: opt.Some(CheckedRow{row: *cRow})}); err != nil {
+		if err := Apply(lm, statement(t), &child, "VALUES", Change{New: opt.Some(CheckedRow{row: *cRow, valid: true})}); err != nil {
 			t.Fatal(err)
 		}
 		delAcct := statement(t)

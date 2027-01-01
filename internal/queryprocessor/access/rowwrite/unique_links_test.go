@@ -76,7 +76,7 @@ func TestTheChecksOfOneStatementShareTheSourcesOfTheirReads(t *testing.T) {
 			olds := make([]Change, n)
 			for i := range n {
 				row := encoded(t, parent, []types.Value{types.Int64Value(int64(i)), types.StringValue(fmt.Sprintf("c%d", i))})
-				if err := Apply(m, statement(t), &parent, "VALUES", Change{New: opt.Some(CheckedRow{row: *row})}); err != nil {
+				if err := Apply(m, statement(t), &parent, "VALUES", Change{New: opt.Some(CheckedRow{row: *row, valid: true})}); err != nil {
 					t.Fatal(err)
 				}
 				olds[i] = Change{Old: opt.Some(storedRow(t, m, parent, row.Values)), N: i}
@@ -113,22 +113,22 @@ func TestTheChecksOfALinkToAUniqueConstraintSeeTheEndOfTheStatement(t *testing.T
 		return encoded(t, child, []types.Value{types.Int64Value(id), types.Null(), code})
 	}
 	a, b, n := prow(1, types.StringValue("A")), prow(2, types.StringValue("B")), prow(3, types.Null())
-	if err := Apply(m, statement(t), &parent, "VALUES", Change{New: opt.Some(CheckedRow{row: *a})}, Change{New: opt.Some(CheckedRow{row: *b}), N: 1}, Change{New: opt.Some(CheckedRow{row: *n}), N: 2}); err != nil {
+	if err := Apply(m, statement(t), &parent, "VALUES", Change{New: opt.Some(CheckedRow{row: *a, valid: true})}, Change{New: opt.Some(CheckedRow{row: *b, valid: true}), N: 1}, Change{New: opt.Some(CheckedRow{row: *n, valid: true}), N: 2}); err != nil {
 		t.Fatal(err)
 	}
 	oldA, oldB, oldN := storedRow(t, m, parent, a.Values), storedRow(t, m, parent, b.Values), storedRow(t, m, parent, n.Values)
-	if err := Apply(m, statement(t), &child, "VALUES", Change{New: opt.Some(CheckedRow{row: *crow(10, types.StringValue("A"))})}, Change{New: opt.Some(CheckedRow{row: *crow(11, types.StringValue("B"))}), N: 1}); err != nil {
+	if err := Apply(m, statement(t), &child, "VALUES", Change{New: opt.Some(CheckedRow{row: *crow(10, types.StringValue("A")), valid: true})}, Change{New: opt.Some(CheckedRow{row: *crow(11, types.StringValue("B")), valid: true}), N: 1}); err != nil {
 		t.Fatalf("INSERT of rows that name the tuples of rows: %v", err)
 	}
-	err := Apply(m, statement(t), &child, "VALUES", Change{New: opt.Some(CheckedRow{row: *crow(12, types.StringValue("Z"))})})
+	err := Apply(m, statement(t), &child, "VALUES", Change{New: opt.Some(CheckedRow{row: *crow(12, types.StringValue("Z")), valid: true})})
 	wantReason(t, "INSERT of a row that names no tuple", err, reasons.ReferenceViolation)
 
-	err = Apply(m, statement(t), &parent, "UPDATE", Change{Old: opt.Some(oldA), New: opt.Some(CheckedRow{row: *prow(1, types.StringValue("Q"))})})
+	err = Apply(m, statement(t), &parent, "UPDATE", Change{Old: opt.Some(oldA), New: opt.Some(CheckedRow{row: *prow(1, types.StringValue("Q")), valid: true})})
 	wantReason(t, "UPDATE of a tuple that a row names", err, reasons.DependentsExist)
 	err = Apply(m, statement(t), &parent, "DELETE", Change{Old: opt.Some(oldB)})
 	wantReason(t, "DELETE of a row whose tuple a row names", err, reasons.DependentsExist)
 	a2, b2 := prow(1, types.StringValue("B")), prow(2, types.StringValue("A"))
-	if err := Apply(m, statement(t), &parent, "UPDATE", Change{Old: opt.Some(oldA), New: opt.Some(CheckedRow{row: *a2})}, Change{Old: opt.Some(oldB), New: opt.Some(CheckedRow{row: *b2}), N: 1}); err != nil {
+	if err := Apply(m, statement(t), &parent, "UPDATE", Change{Old: opt.Some(oldA), New: opt.Some(CheckedRow{row: *a2, valid: true})}, Change{Old: opt.Some(oldB), New: opt.Some(CheckedRow{row: *b2, valid: true}), N: 1}); err != nil {
 		t.Fatalf("UPDATE that swaps the tuples of two rows: %v", err)
 	}
 
@@ -178,17 +178,17 @@ func TestApplyRowChecksTheTupleThatAChangeTakesAway(t *testing.T) {
 	}
 	self, root, kid := row(1, "self", types.StringValue("self")), row(2, "root", types.Null()), row(3, "kid", types.StringValue("root"))
 	for i, r := range []*codec.Row{self, root, kid} {
-		if err := ApplyRow(m, statement(t), &cats, "VALUES", Change{New: opt.Some(CheckedRow{row: *r}), N: i}); err != nil {
+		if err := ApplyRow(m, statement(t), &cats, "VALUES", Change{New: opt.Some(CheckedRow{row: *r, valid: true}), N: i}); err != nil {
 			t.Fatalf("ApplyRow of the row %d: %v", i, err)
 		}
 	}
 	me := row(1, "me", types.StringValue("me"))
-	if err := ApplyRow(m, statement(t), &cats, "VALUES", Change{Old: opt.Some(storedRow(t, m, cats, self.Values)), New: opt.Some(CheckedRow{row: *me})}); err != nil {
+	if err := ApplyRow(m, statement(t), &cats, "VALUES", Change{Old: opt.Some(storedRow(t, m, cats, self.Values)), New: opt.Some(CheckedRow{row: *me, valid: true})}); err != nil {
 		t.Fatalf("ApplyRow of a row that names its own tuple and changes both: %v", err)
 	}
-	err = ApplyRow(m, statement(t), &cats, "VALUES", Change{Old: opt.Some(storedRow(t, m, cats, root.Values)), New: opt.Some(CheckedRow{row: *row(2, "top", types.Null())})})
+	err = ApplyRow(m, statement(t), &cats, "VALUES", Change{Old: opt.Some(storedRow(t, m, cats, root.Values)), New: opt.Some(CheckedRow{row: *row(2, "top", types.Null()), valid: true})})
 	wantReason(t, "ApplyRow of a tuple that another row names", err, reasons.DependentsExist)
-	err = ApplyRow(m, statement(t), &cats, "VALUES", Change{Old: opt.Some(storedRow(t, m, cats, me.Values)), New: opt.Some(CheckedRow{row: *row(1, "new", types.StringValue("me"))})})
+	err = ApplyRow(m, statement(t), &cats, "VALUES", Change{Old: opt.Some(storedRow(t, m, cats, me.Values)), New: opt.Some(CheckedRow{row: *row(1, "new", types.StringValue("me")), valid: true})})
 	wantReason(t, "ApplyRow of a row that keeps naming the tuple that it gives up", err, reasons.DependentsExist)
 }
 
@@ -205,7 +205,7 @@ func TestTheChecksOfApplyRowShareOneSourceForEachReadOfALink(t *testing.T) {
 	var old []*codec.Row
 	for i, code := range codes {
 		r := prow(int64(i+1), code)
-		if err := ApplyRow(m, statement(t), &parent, "VALUES", Change{New: opt.Some(CheckedRow{row: *r}), N: i}); err != nil {
+		if err := ApplyRow(m, statement(t), &parent, "VALUES", Change{New: opt.Some(CheckedRow{row: *r, valid: true}), N: i}); err != nil {
 			t.Fatal(err)
 		}
 		old = append(old, r)
@@ -213,7 +213,7 @@ func TestTheChecksOfApplyRowShareOneSourceForEachReadOfALink(t *testing.T) {
 	m.resetCounters()
 	acct := statement(t)
 	for i, r := range old {
-		if err := ApplyRow(m, acct, &parent, "UPDATE", Change{Old: opt.Some(storedRow(t, m, parent, r.Values)), New: opt.Some(CheckedRow{row: *prow(int64(i+1), codes[i]+"2")}), N: i}); err != nil {
+		if err := ApplyRow(m, acct, &parent, "UPDATE", Change{Old: opt.Some(storedRow(t, m, parent, r.Values)), New: opt.Some(CheckedRow{row: *prow(int64(i+1), codes[i]+"2"), valid: true}), N: i}); err != nil {
 			t.Fatal(err)
 		}
 	}

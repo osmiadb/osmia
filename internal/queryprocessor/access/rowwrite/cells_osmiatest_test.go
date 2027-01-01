@@ -134,7 +134,7 @@ func TestCellWriterTransitionsAndNoOpAndMoves(t *testing.T) {
 	if len(rBigA.Cells()) != 1 {
 		t.Fatalf("bigA row emitted %d cells, want 1", len(rBigA.Cells()))
 	}
-	ops, err := cw.cells(Change{Old: opt.Some(old1), New: opt.Some(CheckedRow{row: rBigA})}, &countingCellLookup{data: w.puts}, nil, nil)
+	ops, err := cw.cells(Change{Old: opt.Some(old1), New: opt.Some(CheckedRow{row: rBigA, valid: true})}, &countingCellLookup{data: w.puts}, nil, nil)
 	if err != nil || len(ops.puts) != 1 || len(ops.deletes) != 0 {
 		t.Fatalf("inline->cell ops = (puts:%d dels:%d, %v), want (1, 0, nil)", len(ops.puts), len(ops.deletes), err)
 	}
@@ -149,7 +149,7 @@ func TestCellWriterTransitionsAndNoOpAndMoves(t *testing.T) {
 	oldBigA := decodeKV(w, rBigA.Key())
 	rBigASame := encode(1, types.BytesValue(string(bigA)), 3)
 	look := &countingCellLookup{data: w.puts}
-	ops, err = cw.cells(Change{Old: opt.Some(oldBigA), New: opt.Some(CheckedRow{row: rBigASame})}, look, nil, nil)
+	ops, err = cw.cells(Change{Old: opt.Some(oldBigA), New: opt.Some(CheckedRow{row: rBigASame, valid: true})}, look, nil, nil)
 	if err != nil || len(ops.puts) != 0 || len(ops.deletes) != 0 || look.reads != 0 {
 		t.Fatalf("cell->same cell ops = (puts:%d dels:%d reads:%d, %v), want (0, 0, 0, nil)", len(ops.puts), len(ops.deletes), look.reads, err)
 	}
@@ -161,7 +161,7 @@ func TestCellWriterTransitionsAndNoOpAndMoves(t *testing.T) {
 	// 4. Cell -> changed cell (1 put, 0 deletes).
 	rBigB := encode(1, types.BytesValue(string(bigB)), 4)
 	look.reads = 0
-	ops, err = cw.cells(Change{Old: opt.Some(oldBigA), New: opt.Some(CheckedRow{row: rBigB})}, look, nil, nil)
+	ops, err = cw.cells(Change{Old: opt.Some(oldBigA), New: opt.Some(CheckedRow{row: rBigB, valid: true})}, look, nil, nil)
 	if err != nil || len(ops.puts) != 1 || len(ops.deletes) != 0 {
 		t.Fatalf("cell->changed ops = (puts:%d dels:%d, %v), want (1, 0, nil)", len(ops.puts), len(ops.deletes), err)
 	}
@@ -182,7 +182,7 @@ func TestCellWriterTransitionsAndNoOpAndMoves(t *testing.T) {
 		{"null", types.Null()},
 	} {
 		next := encode(1, tc.val, 5)
-		ops, err = cw.cells(Change{Old: opt.Some(oldBigB), New: opt.Some(CheckedRow{row: next})}, look, nil, nil)
+		ops, err = cw.cells(Change{Old: opt.Some(oldBigB), New: opt.Some(CheckedRow{row: next, valid: true})}, look, nil, nil)
 		if err != nil || len(ops.puts) != 0 || len(ops.deletes) != 1 {
 			t.Fatalf("cell->%s ops = (puts:%d dels:%d, %v), want (0, 1, nil)", tc.name, len(ops.puts), len(ops.deletes), err)
 		}
@@ -222,8 +222,8 @@ func TestCellWriterTransitionsAndNoOpAndMoves(t *testing.T) {
 	new2 := encode(1, types.BytesValue(string(bigB)), 20).WithRowID(2)
 	swapLook := &countingCellLookup{data: swapStore.puts}
 	swapChanges := []Change{
-		{Old: opt.Some(kv1), New: opt.Some(CheckedRow{row: new1}), N: 0},
-		{Old: opt.Some(kv2), New: opt.Some(CheckedRow{row: new2}), N: 1},
+		{Old: opt.Some(kv1), New: opt.Some(CheckedRow{row: new1, valid: true}), N: 0},
+		{Old: opt.Some(kv2), New: opt.Some(CheckedRow{row: new2, valid: true}), N: 1},
 	}
 	prep, err := cwSwap.prepare(swapChanges, swapLook, heldScope{acct: acct})
 	if err != nil {
@@ -235,7 +235,8 @@ func TestCellWriterTransitionsAndNoOpAndMoves(t *testing.T) {
 		}
 	}
 	for i, ch := range swapChanges {
-		if err := cwSwap.add(ch, prep[i], nil, nil); err != nil {
+		next, _ := ch.New.Get()
+		if err := cwSwap.add(ch, next, prep[i], nil, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -305,7 +306,7 @@ func TestCellWriterTransitionsAndNoOpAndMoves(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tCh := Change{Old: opt.Some(kvTA.WithoutRaw()), New: opt.Some(CheckedRow{row: tbRow}), N: 0}
+	tCh := Change{Old: opt.Some(kvTA.WithoutRaw()), New: opt.Some(CheckedRow{row: tbRow, valid: true}), N: 0}
 	tPrep, err := cwTen.prepare([]Change{tCh}, &countingCellLookup{data: tStore.puts}, heldScope{acct: acct})
 	if err != nil {
 		t.Fatal(err)
@@ -316,7 +317,8 @@ func TestCellWriterTransitionsAndNoOpAndMoves(t *testing.T) {
 	if err := cwTen.remove(tCh, tPrep[0]); err != nil {
 		t.Fatal(err)
 	}
-	if err := cwTen.add(tCh, tPrep[0], nil, nil); err != nil {
+	tNext, _ := tCh.New.Get()
+	if err := cwTen.add(tCh, tNext, tPrep[0], nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, still := tStore.puts[string(oldCK)]; still {
@@ -766,7 +768,7 @@ func TestPrepareChargesMovedCellMemory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cw.prepare([]Change{{Old: opt.Some(kv1), New: opt.Some(CheckedRow{row: next})}}, tableWriterLookup{w: w, acct: acct}, heldScope{acct: scope}); err != nil {
+	if _, err := cw.prepare([]Change{{Old: opt.Some(kv1), New: opt.Some(CheckedRow{row: next, valid: true})}}, tableWriterLookup{w: w, acct: acct}, heldScope{acct: scope}); err != nil {
 		t.Fatalf("prepare: %v", err)
 	}
 	if scope.Memory() != int64(len(payload)) {
@@ -849,7 +851,7 @@ func TestBuildAgainMoveOntoADeletedRowPreservesUniqueAndCells(t *testing.T) {
 	r2 = r2.WithRowID(2)
 	seed := &memTxn{keys: map[string][]byte{}}
 	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-	if err := Apply(seed, acct, &tblOld, "VALUES", Change{New: opt.Some(CheckedRow{row: r1})}, Change{New: opt.Some(CheckedRow{row: r2})}); err != nil {
+	if err := Apply(seed, acct, &tblOld, "VALUES", Change{New: opt.Some(CheckedRow{row: r1, valid: true})}, Change{New: opt.Some(CheckedRow{row: r2, valid: true})}); err != nil {
 		t.Fatal(err)
 	}
 	beforeKV := seed.keys
@@ -944,7 +946,7 @@ func TestBuildAgainOfAPrimaryKeySwapKeepsTheCells(t *testing.T) {
 	}
 	w := &run{tbl: tbl, base: map[string][]byte{}, lead: &accessTestLeader{counters: map[string]uint64{}}}
 	w.begin(t)
-	w.statement(t, Change{New: opt.Some(CheckedRow{row: *row(1)})}, Change{New: opt.Some(CheckedRow{row: *row(2)}), N: 1})
+	w.statement(t, Change{New: opt.Some(CheckedRow{row: *row(1), valid: true})}, Change{New: opt.Some(CheckedRow{row: *row(2), valid: true}), N: 1})
 	req, failure, err := w.tx.Request()
 	if err != nil || failure != nil {
 		t.Fatalf("Request: %v, %v", failure, err)

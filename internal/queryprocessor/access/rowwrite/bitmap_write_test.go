@@ -125,7 +125,7 @@ func TestAnUnindexedSharedTableWritesNoRowIDKey(t *testing.T) {
 		types.BoolValue(true),
 		types.Null(),
 	})
-	if err := Apply(m, statement(t), &tbl, "VALUES", Change{New: opt.Some(CheckedRow{row: *row})}); err != nil {
+	if err := Apply(m, statement(t), &tbl, "VALUES", Change{New: opt.Some(CheckedRow{row: *row, valid: true})}); err != nil {
 		t.Fatalf("Apply: %v", err)
 	}
 	if len(m.keys) != 1 {
@@ -324,7 +324,7 @@ func TestBitmapRowIDPrefixAnd32MiBLimit(t *testing.T) {
 	if got := rowvalue.CountedValueSize(maxRow.Value()); got != rowMaxBytes {
 		t.Fatalf("maxRow counted user value = %d bytes, want %d", got, rowMaxBytes)
 	}
-	if err := Apply(m, statement(t), &tbl, "VALUES", Change{New: opt.Some(CheckedRow{row: *maxRow})}); err != nil {
+	if err := Apply(m, statement(t), &tbl, "VALUES", Change{New: opt.Some(CheckedRow{row: *maxRow, valid: true})}); err != nil {
 		t.Fatalf("Apply at exact 32 MiB user row: %v", err)
 	}
 	stored := m.keys[string(maxRow.Key())]
@@ -371,7 +371,7 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 	// 1. INSERT with duplicate array elements and ARRAY[] row.
 	r1 := encoded(t, tbl, makeItemValues(true, "t1", 10, types.StringValue("open"), types.Int64Value(100), strArray("b", "a", "b"), types.Int64Value(500), types.StringValue("n1")))
 	r2 := encoded(t, tbl, makeItemValues(true, "t1", 20, types.Null(), types.Null(), strArray(), types.Null(), types.Null()))
-	if err := Apply(m, statement(t), &tbl, "VALUES", Change{New: opt.Some(CheckedRow{row: *r1}), N: 0}, Change{New: opt.Some(CheckedRow{row: *r2}), N: 1}); err != nil {
+	if err := Apply(m, statement(t), &tbl, "VALUES", Change{New: opt.Some(CheckedRow{row: *r1, valid: true}), N: 0}, Change{New: opt.Some(CheckedRow{row: *r2, valid: true}), N: 1}); err != nil {
 		t.Fatalf("INSERT: %v", err)
 	}
 	kv1 := storedRow(t, m, tbl, r1.Values)
@@ -406,7 +406,7 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 	// status (1), score (2), parent (4), and row_id_map must NOT be written at all!
 	m.resetCounters()
 	r1Upd := encoded(t, tbl, makeItemValues(true, "t1", 10, types.StringValue("open"), types.Int64Value(100), strArray("b", "c"), types.Int64Value(500), types.StringValue("n1-updated")))
-	if err := Apply(m, statement(t), &tbl, "UPDATE", Change{Old: opt.Some(kv1), New: opt.Some(CheckedRow{row: *r1Upd}), N: 0}); err != nil {
+	if err := Apply(m, statement(t), &tbl, "UPDATE", Change{Old: opt.Some(kv1), New: opt.Some(CheckedRow{row: *r1Upd, valid: true}), N: 0}); err != nil {
 		t.Fatalf("UPDATE same PK: %v", err)
 	}
 	kv1Upd := storedRow(t, m, tbl, r1Upd.Values)
@@ -441,7 +441,7 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 	// 3. UPDATE changing primary key preserves rowID and rewrites row_id_map.
 	m.resetCounters()
 	r1Moved := encoded(t, tbl, makeItemValues(true, "t1", 11, types.StringValue("open"), types.Int64Value(100), strArray("b", "c"), types.Int64Value(500), types.StringValue("n1-updated")))
-	if err := Apply(m, statement(t), &tbl, "UPDATE", Change{Old: opt.Some(kv1Upd), New: opt.Some(CheckedRow{row: *r1Moved}), N: 0}); err != nil {
+	if err := Apply(m, statement(t), &tbl, "UPDATE", Change{Old: opt.Some(kv1Upd), New: opt.Some(CheckedRow{row: *r1Moved, valid: true}), N: 0}); err != nil {
 		t.Fatalf("UPDATE PK move: %v", err)
 	}
 	kv1Moved := storedRow(t, m, tbl, r1Moved.Values)
@@ -478,7 +478,7 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 		},
 	}, Tenant: tenantID(t, "t1")}
 	pRow := encoded(t, parentTbl, []types.Value{types.StringValue("t1"), types.Int64Value(500)})
-	if err := Apply(m, statement(t), &parentTbl, "VALUES", Change{New: opt.Some(CheckedRow{row: *pRow})}); err != nil {
+	if err := Apply(m, statement(t), &parentTbl, "VALUES", Change{New: opt.Some(CheckedRow{row: *pRow, valid: true})}); err != nil {
 		t.Fatal(err)
 	}
 	pKV := storedRow(t, m, parentTbl, pRow.Values)
@@ -505,7 +505,7 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 		t.Fatalf("truncateTenant: %v", err)
 	}
 	r3 := encoded(t, tbl, makeItemValues(true, "t1", 30, types.StringValue("new"), types.Int64Value(1), strArray("z"), types.Null(), types.Null()))
-	if err := Apply(m, statement(t), &tbl, "VALUES", Change{New: opt.Some(CheckedRow{row: *r3})}); err != nil {
+	if err := Apply(m, statement(t), &tbl, "VALUES", Change{New: opt.Some(CheckedRow{row: *r3, valid: true})}); err != nil {
 		t.Fatalf("post-TRUNCATE INSERT: %v", err)
 	}
 	kv3 := storedRow(t, m, tbl, r3.Values)
@@ -518,11 +518,11 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 	probeFwd, _ := tablekey.BitmapForwardKey(22, 1, kt, tablekey.BitmapOf(tablekey.String("")), lastBitmapChunk)
 	maxStrLen := codec.KeyMaxBytes - len(probeFwd)
 	rFit := encoded(t, tbl, makeItemValues(true, "t1", 40, types.StringValue(strings.Repeat("a", maxStrLen)), types.Int64Value(1), strArray(), types.Null(), types.Null()))
-	if err := Apply(m, statement(t), &tbl, "VALUES", Change{New: opt.Some(CheckedRow{row: *rFit})}); err != nil {
+	if err := Apply(m, statement(t), &tbl, "VALUES", Change{New: opt.Some(CheckedRow{row: *rFit, valid: true})}); err != nil {
 		t.Fatalf("4 KiB exact index key failed: %v", err)
 	}
 	rOver := encoded(t, tbl, makeItemValues(true, "t1", 41, types.StringValue(strings.Repeat("a", maxStrLen+1)), types.Int64Value(1), strArray(), types.Null(), types.Null()))
-	err = Apply(m, statement(t), &tbl, "VALUES", Change{New: opt.Some(CheckedRow{row: *rOver})})
+	err = Apply(m, statement(t), &tbl, "VALUES", Change{New: opt.Some(CheckedRow{row: *rOver, valid: true})})
 	wantReason(t, "4 KiB + 1 index key", err, reasons.InvalidValue)
 
 	// 8. entry_kept_on_update defect leaves stale 0x00 bit when enabled (osmiatest build).
@@ -530,7 +530,7 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 		testport.SetDefect(defectEntryKeptOnUpdate, true)
 		defer testport.SetDefect(defectEntryKeptOnUpdate, false)
 		r3Upd := encoded(t, tbl, makeItemValues(true, "t1", 30, types.StringValue("changed"), types.Int64Value(1), strArray("z"), types.Null(), types.Null()))
-		if err := Apply(m, statement(t), &tbl, "UPDATE", Change{Old: opt.Some(kv3), New: opt.Some(CheckedRow{row: *r3Upd})}); err != nil {
+		if err := Apply(m, statement(t), &tbl, "UPDATE", Change{Old: opt.Some(kv3), New: opt.Some(CheckedRow{row: *r3Upd, valid: true})}); err != nil {
 			t.Fatal(err)
 		}
 		staleKey, _ := tablekey.BitmapForwardKey(22, 1, kt, tablekey.BitmapOf(tablekey.String("new")), tablekey.BitmapChunkID(kv3.RowID()))
@@ -595,7 +595,7 @@ func TestDeleteOnlyIndexUpdateAndDeleteMaintenance(t *testing.T) {
 	// because DELETE_ONLY skips setBits and key-size checks), change score to 11.
 	oversized := strings.Repeat("x", codec.KeyMaxBytes+100)
 	new1 := encoded(t, tbl, makeItemValues(false, "", 1, types.StringValue(oversized), types.Int64Value(11), strArray(), types.Null(), types.Null()))
-	if err := Apply(m, statement(t), &tbl, "UPDATE", Change{Old: opt.Some(kvOf(t, tbl, *old1)), New: opt.Some(CheckedRow{row: *new1})}); err != nil {
+	if err := Apply(m, statement(t), &tbl, "UPDATE", Change{Old: opt.Some(kvOf(t, tbl, *old1)), New: opt.Some(CheckedRow{row: *new1, valid: true})}); err != nil {
 		t.Fatalf("UPDATE with DELETE_ONLY index failed: %v", err)
 	}
 	old1Fwd, _ := tablekey.BitmapForwardKey(tbl.Def.ID, 1, kt, tablekey.BitmapOf(tablekey.String("old1")), tablekey.BitmapChunkID(1))

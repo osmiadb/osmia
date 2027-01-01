@@ -94,13 +94,18 @@ func TestCheckedRowConstructorsOrderAndAccessors(t *testing.T) {
 
 	t.Run("check_receives_stored_values_and_blocks_invalid_rows", func(t *testing.T) {
 		var seen []types.Value
+		calls := 0
 		checkErr := dberrCheckViolation()
 		_, err := NewCheckedRow(tbl, vals, []catalog.ColumnID{5}, func(stored []types.Value) error {
+			calls++
 			seen = stored
 			return checkErr
 		})
 		if !errors.Is(err, checkErr) {
 			t.Fatalf("NewCheckedRow check error = %v, want %v", err, checkErr)
+		}
+		if calls != 1 {
+			t.Fatalf("NewCheckedRow(err) check calls = %d, want 1", calls)
 		}
 		if len(seen) != len(vals) || seen[2].AsInt64() != 42 || seen[1].AsString() != "alice" {
 			t.Fatalf("NewCheckedRow check saw %v, want stored values %v", seen, vals)
@@ -114,9 +119,16 @@ func TestCheckedRowConstructorsOrderAndAccessors(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		cr, err := NewCheckedRow(tblOmit, vals, []catalog.ColumnID{5}, allowAllCheck)
+		calls = 0
+		cr, err := NewCheckedRow(tblOmit, vals, []catalog.ColumnID{5}, func([]types.Value) error {
+			calls++
+			return nil
+		})
 		if err != nil {
 			t.Fatal(err)
+		}
+		if calls != 1 {
+			t.Fatalf("NewCheckedRow(ok) check calls = %d, want 1", calls)
 		}
 		if !bytes.Equal(cr.Key(), raw.Key()) || !bytes.Equal(cr.Value(), raw.Value()) || cr.Size() != raw.Size() || cr.RowID() != raw.RowID() {
 			t.Fatalf("CheckedRow accessors disagree with codec.EncodeOmit result")
@@ -142,15 +154,30 @@ func TestCheckedRowConstructorsOrderAndAccessors(t *testing.T) {
 			types.Null(),
 		}
 		seen = nil
+		calls = 0
 		_, err = NewCheckedRowFrom(tblOmit, oldKV, updatedVals, []bool{false, false, true, true, false}, nil, nil, func(stored []types.Value) error {
+			calls++
 			seen = stored
 			return checkErr
 		})
 		if !errors.Is(err, checkErr) {
 			t.Fatalf("NewCheckedRowFrom check error = %v, want %v", err, checkErr)
 		}
+		if calls != 1 {
+			t.Fatalf("NewCheckedRowFrom(err) check calls = %d, want 1", calls)
+		}
 		if seen[1].AsString() != "alice" || seen[2].AsInt64() != 99 || seen[3].AsBool() != false {
 			t.Fatalf("NewCheckedRowFrom check saw %v, want preserved owner=alice and updated balance=99 active=false", seen)
+		}
+		calls = 0
+		if _, err := NewCheckedRowFrom(tblOmit, oldKV, updatedVals, []bool{false, false, true, true, false}, nil, nil, func([]types.Value) error {
+			calls++
+			return nil
+		}); err != nil {
+			t.Fatalf("NewCheckedRowFrom(ok): %v", err)
+		}
+		if calls != 1 {
+			t.Fatalf("NewCheckedRowFrom(ok) check calls = %d, want 1", calls)
 		}
 
 		// NewBackfillCheckedRowFrom encodes without a CHECK callback.

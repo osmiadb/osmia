@@ -505,7 +505,7 @@ func (b Builder) rebuildOneRow(
 	if err := b.checkRowNewChecks(def, name, nameIdent, newChecks, next.Values, ch.Step); err != nil {
 		return Change{}, err
 	}
-	checked := CheckedRow{row: next}
+	checked := CheckedRow{row: next, valid: true}
 	c := Change{New: opt.Some(checked), N: -1}
 	if claim != rowClaimNone {
 		prevRow, ok := prev.Get()
@@ -537,7 +537,7 @@ func (b Builder) rebuildOneRow(
 			if defectOn(testport.DefectCellLostByBuildAgain) {
 				rowLook.dropBufferedPuts(&pc.cells)
 			}
-			if err := cw.rebuilt(c, pc, written); err != nil {
+			if err := cw.rebuilt(c, checked, pc, written); err != nil {
 				return Change{}, withStepIndex(err, ch.Step)
 			}
 			return cloneWithoutCells(c, probeMask), nil
@@ -566,7 +566,7 @@ func (b Builder) rebuildOneRow(
 	if defectOn(testport.DefectCellLostByBuildAgain) {
 		rowLook.dropBufferedPuts(&pc.cells)
 	}
-	if err := cw.rebuilt(c, pc, written); err != nil {
+	if err := cw.rebuilt(c, checked, pc, written); err != nil {
 		return Change{}, withStepIndex(err, ch.Step)
 	}
 	return cloneWithoutCells(c, probeMask), nil

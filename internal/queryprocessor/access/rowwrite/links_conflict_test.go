@@ -485,12 +485,12 @@ func TestEnforcedPKLinkCheckNarrowingAndFallback(t *testing.T) {
 		tx := newLinkProbeTxn(parent.Def.ID)
 		acct := statementAccount(t)
 		pRow := encoded(t, parent, []types.Value{types.Int64Value(1), types.BytesValue("x"), types.StringValue("a")})
-		if err := Apply(tx, acct, &parent, "VALUES", Change{New: opt.Some(CheckedRow{row: *pRow})}); err != nil {
+		if err := Apply(tx, acct, &parent, "VALUES", Change{New: opt.Some(CheckedRow{row: *pRow, valid: true})}); err != nil {
 			t.Fatal(err)
 		}
 		tx.resetCounters()
 		cRow := encoded(t, child, []types.Value{types.Int64Value(10), types.Int64Value(1)})
-		if err := ApplyRow(tx, acct, &child, "VALUES", Change{New: opt.Some(CheckedRow{row: *cRow})}); err != nil {
+		if err := ApplyRow(tx, acct, &child, "VALUES", Change{New: opt.Some(CheckedRow{row: *cRow, valid: true})}); err != nil {
 			t.Fatal(err)
 		}
 		wantMap, err := tablekey.RowIdMapKey(parent.Def.ID, keyspace.NoTenant(), ids.RowID(1))

@@ -1067,7 +1067,7 @@ func TestBuildAgainOfAMoveToAnotherTenantAndBack(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			w := &run{tbl: tblA, base: map[string][]byte{}, lead: &accessTestLeader{counters: map[string]uint64{}}}
 			w.begin(t)
-			w.statement(t, Change{New: opt.Some(CheckedRow{row: *row(tblA, "a")})})
+			w.statement(t, Change{New: opt.Some(CheckedRow{row: *row(tblA, "a"), valid: true})})
 			req, failure, err := w.tx.Request()
 			if err != nil || failure != nil {
 				t.Fatalf("Request: %v, %v", failure, err)
@@ -1093,10 +1093,10 @@ func TestBuildAgainOfAMoveToAnotherTenantAndBack(t *testing.T) {
 			}
 			a, b := row(tblA, "a"), row(tblB, "b")
 			w.tbl = tblB
-			w.statement(t, Change{Old: opt.Some(current(tblA, a.Key())), New: opt.Some(CheckedRow{row: *b})})
+			w.statement(t, Change{Old: opt.Some(current(tblA, a.Key())), New: opt.Some(CheckedRow{row: *b, valid: true})})
 			if c.back {
 				w.tbl = tblA
-				w.statement(t, Change{Old: opt.Some(current(tblB, b.Key())), New: opt.Some(CheckedRow{row: *row(tblA, "a")})})
+				w.statement(t, Change{Old: opt.Some(current(tblB, b.Key())), New: opt.Some(CheckedRow{row: *row(tblA, "a"), valid: true})})
 			}
 			w.wantSameState(t, renamed)
 		})

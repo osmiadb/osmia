@@ -400,8 +400,6 @@ func (c *Checker) buildCatalog() (*sqlmodel.Catalog, error) {
 type parsedTTLEntry struct {
 	rowPuts       map[string][]byte
 	rowDels       map[string]bool
-	cellPuts      map[string][]byte
-	cellDels      map[string]bool
 	entryPuts     map[string][]byte
 	entryDels     map[string]bool
 	streamAppends []logentry.StreamAppend
@@ -412,8 +410,6 @@ func (c *Checker) parseEntry(f *checkcore.Findings, shard ids.ShardID, lsn logen
 	pe := parsedTTLEntry{
 		rowPuts:   map[string][]byte{},
 		rowDels:   map[string]bool{},
-		cellPuts:  map[string][]byte{},
-		cellDels:  map[string]bool{},
 		entryPuts: map[string][]byte{},
 		entryDels: map[string]bool{},
 	}
@@ -428,21 +424,11 @@ func (c *Checker) parseEntry(f *checkcore.Findings, shard ids.ShardID, lsn logen
 		case bytes.HasPrefix(k, keys.TableRow.Tag()):
 			if isPut {
 				pe.rowPuts[ks] = val
-				delete(pe.rowDels, ks)
 			} else {
 				pe.rowDels[ks] = true
-				delete(pe.rowPuts, ks)
 			}
 		case bytes.HasPrefix(k, keys.RowCell.Tag()):
-			// External cell mutations are validated by txmodel.CheckCells;
-			// ttlcheck keeps them only to decode post-commit rows.
-			if isPut {
-				pe.cellPuts[ks] = val
-				delete(pe.cellDels, ks)
-			} else {
-				pe.cellDels[ks] = true
-				delete(pe.cellPuts, ks)
-			}
+			// External cell mutations are validated by txmodel.CheckCells.
 		case bytes.HasPrefix(k, keys.IndexEntry.Tag()), bytes.HasPrefix(k, keys.UniqueEntry.Tag()), bytes.HasPrefix(k, keys.RowIdMap.Tag()):
 			if isPut {
 				pe.entryPuts[ks] = val
@@ -673,7 +659,7 @@ func (c *Checker) CheckAndApply(f *checkcore.Findings, shard ids.ShardID, lsn lo
 				dels = append(dels, TTLDeletion{Shard: shard, LSN: lsn, Deadline: ids.EpochMicrosOf(dl)})
 			}
 			sf.RecordScene(SceneTTLRowDeleted, 1)
-			if err := deltas.addRowDelta(tbl, []byte(r.rk), r.oldVals, r.oldRowID, nil, 0); err != nil {
+			if err := deltas.addRowDelete(tbl, []byte(r.rk), r.oldVals, r.oldRowID); err != nil {
 				return checkcore.Findings{}, nil, err
 			}
 		}

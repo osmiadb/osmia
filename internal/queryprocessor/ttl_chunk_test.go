@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -17,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -24,6 +27,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
+	"github.com/osmiadb/osmia/internal/queryprocessor/seats"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -1420,4 +1424,407 @@ func (c *ttlWrapCursor) LookupRange(lower, upper []byte, fn func(key, value []by
 		return c.lookupRangeFn(lower, upper, fn)
 	}
 	return c.ReadCursor.LookupRange(lower, upper, fn)
+}
+
+type ttlKeyReadStorage struct {
+	Storage
+	tableRowReads   atomic.Uint64
+	indexEntryReads atomic.Uint64
+	rowIDMapReads   atomic.Uint64
+	onGet           func(key []byte)
+	onTableRowKey   func(key []byte)
+}
+
+func (s *ttlKeyReadStorage) reset() {
+	s.tableRowReads.Store(0)
+	s.indexEntryReads.Store(0)
+	s.rowIDMapReads.Store(0)
+}
+
+func (s *ttlKeyReadStorage) record(key []byte) {
+	switch {
+	case bytes.HasPrefix(key, keys.TableRow.Tag()):
+		s.tableRowReads.Add(1)
+		if s.onTableRowKey != nil {
+			s.onTableRowKey(key)
+		}
+	case bytes.HasPrefix(key, keys.IndexEntry.Tag()):
+		s.indexEntryReads.Add(1)
+	case bytes.HasPrefix(key, keys.RowIdMap.Tag()):
+		s.rowIDMapReads.Add(1)
+	}
+}
+
+func (s *ttlKeyReadStorage) View() (View, error) {
+	v, err := s.Storage.View()
+	if err != nil {
+		return nil, err
+	}
+	return ttlKeyReadView{View: v, s: s}, nil
+}
+
+type ttlKeyReadView struct {
+	View
+	s *ttlKeyReadStorage
+}
+
+func (v ttlKeyReadView) Get(key []byte) ([]byte, bool, error) {
+	v.s.record(key)
+	if v.s.onGet != nil {
+		v.s.onGet(key)
+	}
+	return v.View.Get(key)
+}
+
+func (v ttlKeyReadView) wrapScan(scan func(lower, upper []byte, fn func(key, value []byte) error) error, lower, upper []byte, fn func(key, value []byte) error) error {
+	return scan(lower, upper, func(key, value []byte) error {
+		v.s.record(key)
+		return fn(key, value)
+	})
+}
+
+func (v ttlKeyReadView) Scan(lower, upper []byte, fn func(key, value []byte) error) error {
+	return v.wrapScan(v.View.Scan, lower, upper, fn)
+}
+
+func (v ttlKeyReadView) ScanReverse(lower, upper []byte, fn func(key, value []byte) error) error {
+	return v.wrapScan(v.View.ScanReverse, lower, upper, fn)
+}
+
+func (v ttlKeyReadView) Cursor() (cursor.RangeCursor, error) {
+	c, err := v.View.Cursor()
+	if err != nil {
+		return nil, err
+	}
+	return ttlKeyReadCursor{RangeCursor: c, v: v}, nil
+}
+
+type ttlKeyReadCursor struct {
+	cursor.RangeCursor
+	v ttlKeyReadView
+}
+
+func (c ttlKeyReadCursor) Scan(lower, upper []byte, fn func(key, value []byte) error) error {
+	return c.v.wrapScan(c.RangeCursor.Scan, lower, upper, fn)
+}
+
+func (c ttlKeyReadCursor) ScanReverse(lower, upper []byte, fn func(key, value []byte) error) error {
+	return c.v.wrapScan(c.RangeCursor.ScanReverse, lower, upper, fn)
+}
+
+func TestScanBitmapKVByPKFallbackAfterPKAndSingleEval(t *testing.T) {
+	t.Run("backlog_skips_low_pk_future_rows", func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		l := newEnv(t, true).start(t, clk)
+		base := clk.WallNow().Time().Truncate(time.Microsecond)
+		batch(t, l, step("CREATE TABLE bl (id INT64, e TIMESTAMP, PRIMARY KEY (id), INDEX (e)) SET ttl = e"))
+		const (
+			futureRows  = 1000
+			expiredRows = 6000
+			chunkRows   = 500
+		)
+		ttlBulkInsert(t, l, "bl (id, e)", futureRows, func(i int) string {
+			return fmt.Sprintf("(%d, %s)", i+1, ttlTS(base.Add(time.Duration(i+1)*time.Hour)))
+		})
+		ttlBulkInsert(t, l, "bl (id, e)", expiredRows, func(i int) string {
+			return fmt.Sprintf("(%d, %s)", 1000000+i, ttlTS(base.Add(-time.Hour)))
+		})
+		tid := tableIDOf(t, l, "bl")
+		rs := &ttlKeyReadStorage{Storage: l.storage}
+		l.storage = rs
+
+		var (
+			after   opt.Val[[]byte]
+			prevPK  []byte
+			deleted int
+		)
+		for chunk := range 20 {
+			rs.reset()
+			afterBytes, hasAfter := after.Get()
+			sawPriorPK := false
+			rs.onTableRowKey = func(key []byte) {
+				if !hasAfter {
+					return
+				}
+				_, _, pk, err := tablekey.DecodeTableRowPrefix(key, 0)
+				if err != nil {
+					t.Errorf("chunk %d: decode row key %x: %v", chunk, key, err)
+					return
+				}
+				if bytes.Compare(pk, afterBytes) <= 0 {
+					sawPriorPK = true
+				}
+			}
+			out, err := NewJobCoordinator(l).ExecuteTTLChunk(t.Context(), shardmap.GlobalID, TTLChunkRequest{
+				TableID:     tid,
+				AfterPK:     after,
+				MaxScanRows: opt.Some(chunkRows),
+			})
+			rs.onTableRowKey = nil
+			if err != nil {
+				t.Fatalf("chunk %d: %v", chunk, err)
+			}
+			cm, ok := out.(TTLChunkCommitted)
+			if !ok {
+				t.Fatalf("chunk %d: outcome = %T, want TTLChunkCommitted", chunk, out)
+			}
+			if sawPriorPK {
+				t.Fatalf("chunk %d: fallback scanned table_row key with PK <= afterPK (%x)", chunk, afterBytes)
+			}
+			for _, a := range cm.Applied {
+				if hasAfter && bytes.Compare(a.PK, afterBytes) <= 0 {
+					t.Fatalf("chunk %d: delivered PK %x <= afterPK %x", chunk, a.PK, afterBytes)
+				}
+				if prevPK != nil && bytes.Compare(a.PK, prevPK) <= 0 {
+					t.Fatalf("chunk %d: PK %x out of order after %x", chunk, a.PK, prevPK)
+				}
+				prevPK = a.PK
+			}
+			rowReads := rs.tableRowReads.Load()
+			// Chunks 1..3 remain > 4096 expired rows and must clip past futureRows.
+			if chunk >= 1 && chunk <= 3 && rowReads >= futureRows {
+				t.Fatalf("chunk %d: table_row reads = %d, want < %d (afterPK did not skip low-PK future rows)", chunk, rowReads, futureRows)
+			}
+			deleted += len(cm.Applied)
+			if cm.ReachedEnd {
+				break
+			}
+			after = cm.LastPK
+		}
+		if deleted != expiredRows {
+			t.Fatalf("deleted = %d, want %d", deleted, expiredRows)
+		}
+	})
+
+	t.Run("distinct_deadlines_single_bitmap_eval", func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		l := newEnv(t, true).start(t, clk)
+		base := clk.WallNow().Time().Truncate(time.Microsecond)
+		batch(t, l, step("CREATE TABLE db (id INT64, e TIMESTAMP, PRIMARY KEY (id), INDEX (e)) SET ttl = e"))
+		const rows = 5000
+		ttlBulkInsert(t, l, "db (id, e)", rows, func(i int) string {
+			return fmt.Sprintf("(%d, %s)", i+1, ttlTS(base.Add(-time.Duration(i+1)*time.Second)))
+		})
+		rs := &ttlKeyReadStorage{Storage: l.storage}
+		l.storage = rs
+		rs.reset()
+
+		out, err := NewJobCoordinator(l).ExecuteTTLChunk(t.Context(), shardmap.GlobalID, TTLChunkRequest{
+			TableID:     tableIDOf(t, l, "db"),
+			MaxScanRows: opt.Some(1),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cm, ok := out.(TTLChunkCommitted)
+		if !ok || len(cm.Applied) != 1 || cm.ReachedEnd {
+			t.Fatalf("outcome = %#v, want 1 applied and ReachedEnd=false", out)
+		}
+		idxReads := rs.indexEntryReads.Load()
+		if idxReads > rows+100 {
+			t.Fatalf("index_entry reads = %d for %d distinct deadlines, want ~1x (no double bitmap eval)", idxReads, rows)
+		}
+	})
+}
+
+func TestScanBitmapKVByPKMapLoopAccountingAndCancel(t *testing.T) {
+	setup := func(t *testing.T, ctx context.Context, onGet func(key []byte)) (*Processor, *ttlKeyReadStorage, *txn.Tx, *account.Statement, *plan.Select, exec.TTLChunkOptions) {
+		t.Helper()
+		clk := clock.NewVirtual(clock.Real{})
+		l := newEnv(t, true).start(t, clk)
+		base := clk.WallNow().Time().Truncate(time.Microsecond)
+		batch(t, l, step("CREATE TABLE mp (id INT64, e TIMESTAMP, PRIMARY KEY (id), INDEX (e)) SET ttl = e"))
+		ttlBulkInsert(t, l, "mp (id, e)", 4000, func(i int) string {
+			return fmt.Sprintf("(%d, %s)", i+1, ttlTS(base.Add(-time.Hour)))
+		})
+		rs := &ttlKeyReadStorage{Storage: l.storage, onGet: onGet}
+		l.storage = rs
+		tid := tableIDOf(t, l, "mp")
+		s, err := l.sharedRefs.TenantSnapshot(t.Context(), tenant.Key{}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx := l.newTxWithShared(s, nil, newRequest(ctx, tenant.Key{}))
+		tx.Account().EnableSeats(seats.NewPool(clk, 1), seats.NewStatement())
+		t.Cleanup(func() { _ = tx.Close() })
+		d, _, err := tx.Catalog().Descriptor(tid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sel, opts, err := buildTTLPlans(tx, s.Scan, d.(*catalog.Table), "public", "mp", tenant.Key{}, base, base, TTLChunkRequest{
+			TableID: tid,
+			AfterPK: opt.Some(bytes.Repeat([]byte{0xff}, 16)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l, rs, tx, tx.Account().Statement(), sel, opts
+	}
+
+	t.Run("work_units_scale_with_map_reads", func(t *testing.T) {
+		l, rs, tx, acct, sel, opts := setup(t, t.Context(), nil)
+		rs.reset()
+		res, err := exec.ExecuteTTLChunk(tx, acct, sel, nil, l.lead, opts)
+		if err != nil {
+			t.Fatalf("ExecuteTTLChunk: %v", err)
+		}
+		if !res.ReachedEnd || len(res.Applied) != 0 {
+			t.Fatalf("res = %+v, want 0 applied and ReachedEnd=true", res)
+		}
+		if got := rs.rowIDMapReads.Load(); got != 4000 {
+			t.Fatalf("row_id_map reads = %d, want 4000", got)
+		}
+		if got := tx.Account().WorkUnits(); got < 4000 {
+			t.Fatalf("WorkUnits = %d, want >= 4000", got)
+		}
+		if got := acct.ActiveScopes(); got != 0 {
+			t.Fatalf("ActiveScopes = %d, want 0", got)
+		}
+	})
+
+	t.Run("cancel_stops_map_loop", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var mapGets atomic.Uint64
+		l, rs, tx, acct, sel, opts := setup(t, ctx, func(key []byte) {
+			if bytes.HasPrefix(key, keys.RowIdMap.Tag()) {
+				mapGets.Add(1)
+				cancel()
+			}
+		})
+		rs.reset()
+		_, err := exec.ExecuteTTLChunk(tx, acct, sel, nil, l.lead, opts)
+		if err == nil {
+			t.Fatal("expected cancellation error from row_id_map loop")
+		}
+		if got := mapGets.Load(); got != 1 {
+			t.Fatalf("row_id_map gets after cancel = %d, want 1", got)
+		}
+		if got := acct.ActiveScopes(); got != 0 {
+			t.Fatalf("ActiveScopes = %d, want 0", got)
+		}
+	})
+}
+
+func TestScanBitmapKVByPKAfterPKAndMemoryAccounting(t *testing.T) {
+	t.Run("sorted_path_after_pk_and_hold_release", func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		l := newEnv(t, true).start(t, clk)
+		base := clk.WallNow().Time().Truncate(time.Microsecond)
+		batch(t, l, step("CREATE TABLE sm (id INT64, e TIMESTAMP, PRIMARY KEY (id), INDEX (e)) SET ttl = e"))
+		const total = 500
+		const skip = 50
+		ttlBulkInsert(t, l, "sm (id, e)", total, func(i int) string {
+			return fmt.Sprintf("(%d, %s)", i+1, ttlTS(base.Add(-time.Hour)))
+		})
+		tid := tableIDOf(t, l, "sm")
+		rs := &ttlKeyReadStorage{Storage: l.storage}
+		l.storage = rs
+		s, err := l.sharedRefs.TenantSnapshot(t.Context(), tenant.Key{}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx := l.newTxWithShared(s, nil, newRequest(t.Context(), tenant.Key{}))
+		defer func() { _ = tx.Close() }()
+		d, _, err := tx.Catalog().Descriptor(tid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tbl := d.(*catalog.Table)
+		span, err := tablekey.TableRowSpan(tid, keyspace.NoTenant().Scope())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var pk50 []byte
+		idx := 0
+		if err := tx.LookupRange(span.Start, span.End, func(k, _ []byte) error {
+			idx++
+			if idx == skip {
+				_, _, pk, derr := tablekey.DecodeTableRowPrefix(k, tbl.TenantTypeID())
+				if derr != nil {
+					return derr
+				}
+				pk50 = bytes.Clone(pk)
+				return errors.New("stop")
+			}
+			return nil
+		}); err == nil || pk50 == nil {
+			t.Fatalf("expected pk50, err=%v", err)
+		}
+		sel, opts, err := buildTTLPlans(tx, s.Scan, tbl, "public", "sm", tenant.Key{}, base, base, TTLChunkRequest{
+			TableID:     tid,
+			AfterPK:     opt.Some(pk50),
+			MaxScanRows: opt.Some(1),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		acct := tx.Account().Statement()
+		preMem := acct.Memory()
+		var memAtFirstRow int64
+		var capturedMem bool
+		rs.onGet = func(key []byte) {
+			if !capturedMem && bytes.HasPrefix(key, keys.TableRow.Tag()) {
+				capturedMem = true
+				memAtFirstRow = acct.Memory()
+			}
+		}
+		res, err := exec.ExecuteTTLChunk(tx, acct, sel, nil, l.lead, opts)
+		if err != nil {
+			t.Fatalf("ExecuteTTLChunk: %v", err)
+		}
+		if len(res.Applied) != 1 || res.ReachedEnd {
+			t.Fatalf("res = %+v, want 1 applied and ReachedEnd=false", res)
+		}
+		if bytes.Compare(res.Applied[0].PK, pk50) <= 0 {
+			t.Fatalf("applied PK %x <= afterPK %x", res.Applied[0].PK, pk50)
+		}
+		wantHeld := int64((total - skip) * len(pk50))
+		if !capturedMem || memAtFirstRow-preMem < wantHeld {
+			t.Fatalf("memAtFirstRow=%d preMem=%d captured=%v, want delta >= %d (PKs must be held in scope)", memAtFirstRow, preMem, capturedMem, wantHeld)
+		}
+		if acct.Memory() >= memAtFirstRow {
+			t.Fatalf("after return memory=%d >= memAtFirstRow=%d, want PK scope released", acct.Memory(), memAtFirstRow)
+		}
+		if got := acct.ActiveScopes(); got != 0 {
+			t.Fatalf("ActiveScopes = %d, want 0", got)
+		}
+	})
+
+	t.Run("overflow_falls_back_without_false_end", func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		l := newEnv(t, true).start(t, clk)
+		base := clk.WallNow().Time().Truncate(time.Microsecond)
+		batch(t, l, step("CREATE TABLE ov (id INT64, e TIMESTAMP, PRIMARY KEY (id), INDEX (e)) SET ttl = e"))
+		const rows = 3000
+		ttlBulkInsert(t, l, "ov (id, e)", rows, func(i int) string {
+			return fmt.Sprintf("(%d, %s)", i+1, ttlTS(base.Add(-time.Hour)))
+		})
+		tid := tableIDOf(t, l, "ov")
+		s, err := l.sharedRefs.TenantSnapshot(t.Context(), tenant.Key{}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx := l.newTxWithShared(s, nil, newRequest(t.Context(), tenant.Key{}))
+		defer func() { _ = tx.Close() }()
+		d, _, err := tx.Catalog().Descriptor(tid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sel, opts, err := buildTTLPlans(tx, s.Scan, d.(*catalog.Table), "public", "ov", tenant.Key{}, base, base, TTLChunkRequest{TableID: tid})
+		if err != nil {
+			t.Fatal(err)
+		}
+		acct := tx.Account().Statement()
+		if err := acct.Hold(account.MemoryMax - 12<<10); err != nil {
+			t.Fatal(err)
+		}
+		res, err := exec.ExecuteTTLChunk(tx, acct, sel, nil, l.lead, opts)
+		if err == nil && res.ReachedEnd && len(res.Applied) < rows {
+			t.Fatalf("applied=%d end=%v: expired rows were skipped while reporting ReachedEnd=true", len(res.Applied), res.ReachedEnd)
+		}
+		if got := acct.ActiveScopes(); got != 0 {
+			t.Fatalf("ActiveScopes = %d, want 0", got)
+		}
+	})
 }

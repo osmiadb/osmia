@@ -1630,7 +1630,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 
 **前提と並行実行**
 
-* **開始の前提：** [Milestone 29](#milestone-29ディスクの空き)（`DISK_FULL` 中の行・列 TTL 待機）、[Milestone 30](#milestone-30バックアップと復元)（復元・複製した DB での未完了ジョブの一時停止）、[Milestone 35](#milestone-35ジョブとバックグラウンドの-ddl)（ジョブ基盤）の完了。
+* **開始の前提：** [Milestone 29](#milestone-29ディスクの空き)（`DISK_FULL` 中の行 TTL 待機）、[Milestone 30](#milestone-30バックアップと復元)（復元・複製した DB での未完了ジョブの一時停止）、[Milestone 35](#milestone-35ジョブとバックグラウンドの-ddl)（ジョブ基盤）の完了。
 * **並行できる Milestone：** [Milestone 32](#milestone-32外部の-jwt)〜[Milestone 34](#milestone-34watch-クエリ)、[Milestone 39](#milestone-39公式-sdk)（前提完了後）、[Milestone 45](#milestone-45osmia-sql-の対話シェル)。
 
 **作るもの**

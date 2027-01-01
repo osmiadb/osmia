@@ -56,8 +56,8 @@ type TTLAppliedRow struct {
 	Deadline opt.Val[time.Time]
 }
 
-// TTLSkippedRow describes one row left untouched because TTL evaluation,
-// constraint validation, or row write failed with a skippable reason.
+// TTLSkippedRow describes one row left untouched because TTL evaluation
+// or row write failed with a skippable reason.
 type TTLSkippedRow struct {
 	PK       []byte
 	Reason   metrics.TableTTLSkipReason

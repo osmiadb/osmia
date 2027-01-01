@@ -232,10 +232,14 @@ func ScanBitmapKV(tx source.ScanSource, acct *account.Statement, t codec.Table, 
 }
 
 // ScanBitmapKVByPK reads table_row KV entries matching opts in ascending
-// primary-key order, skipping rows with PK <= afterPK when set. For small
-// bitmap matches on a full primary-key range without lazy links, it resolves
-// and sorts PKs via row_id_map so reads scale with the matches rather than
-// total table size.
+// primary-key order (ignoring opts.Columns and opts.Columnar), skipping rows
+// with PK <= afterPK when set. For a full primary-key range without lazy
+// links, it evaluates the bitmap predicate once; when at most 4096 row IDs
+// match and the resolved primary keys fit in remaining statement memory, it
+// resolves and sorts PKs via row_id_map so reads scale with the matches rather
+// than total table size. When more than 4096 row IDs match or remaining
+// statement memory is insufficient, it falls back to streaming table_row
+// starting strictly after afterPK while reusing the evaluated bitmap.
 func ScanBitmapKVByPK(tx source.ScanSource, acct *account.Statement, t codec.Table, need codec.Need, opts BitmapScanOptions, afterPK opt.Val[[]byte], fn func(row codec.KVRow, size int) (bool, error)) error {
 	opts.Columns = nil
 	opts.Columnar = nil

@@ -7,6 +7,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/colscan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/trackedbm"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -98,6 +99,24 @@ type pkOrderOpts struct {
 // instead of streaming table_row in PK order.
 const pkOrderBitmapSortLimit uint64 = 4096
 
+// afterPKClipLower returns the exclusive KV lower bound strictly past afterPK
+// for an ascending primary-key scan, or nil when no clipping applies.
+func afterPKClipLower(t codec.Table, keyRange Selection, reverse bool, afterPKOpt opt.Val[[]byte]) ([]byte, error) {
+	afterPK, hasAfter := afterPKOpt.Get()
+	if !hasAfter || reverse || keyRange.selectionKey().Kind() != catalog.PrimaryKeyKind {
+		return nil, nil
+	}
+	kt, err := codec.KeyTenant(t.Def, t.Tenant)
+	if err != nil {
+		return nil, err
+	}
+	lastKey, err := codec.TableRowKeyFromPK(t.Def.ID, kt, afterPK)
+	if err != nil {
+		return nil, err
+	}
+	return codec.KeyAfter(lastKey), nil
+}
+
 // ScanBitmap evaluates opts.Where via EvalBitmap, and maps the candidate row
 // IDs row_id -> pk -> table_row via row_id_map, in the order of the row IDs,
 // or of the primary key for OrderByKey. A scan in the order of bitmap
@@ -128,12 +147,16 @@ func scanBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, ne
 			if keyRange == nil {
 				keyRange = Range{Key: catalog.PKKey()}
 			}
-			_, err := scanPage(tx, acct, t, keyRange, need, src, PageScanOptions{
+			clipLower, err := afterPKClipLower(t, keyRange, opts.OrderPKDesc, pkOpts.afterPK)
+			if err != nil {
+				return err
+			}
+			_, err = scanPage(tx, acct, t, keyRange, need, src, PageScanOptions{
 				Reverse:    opts.OrderPKDesc,
 				LazyLinks:  opts.LazyLinks,
 				ScanLimit:  UnlimitedPageScan(),
 				NonNullKey: keyRange.selectionKey().Kind() == catalog.UniqueKeyKind,
-			}, out.pageSink())
+			}, pageInternalOpts{clipLower: clipLower}, out.pageSink())
 			return err
 		}
 		return scanNoBitmapCrossLink(tx, acct, t, need, opts, out)
@@ -147,21 +170,45 @@ func scanBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, ne
 		if keyRange == nil {
 			keyRange = Range{Key: catalog.PKKey()}
 		}
+		clipLower, err := afterPKClipLower(t, keyRange, opts.OrderPKDesc, pkOpts.afterPK)
+		if err != nil {
+			return err
+		}
+		internal := pageInternalOpts{clipLower: clipLower}
 		if pkOpts.sortSmall && opts.Where != nil && len(opts.LazyLinks) == 0 && !opts.OrderPKDesc {
 			if rng, isRange := keyRange.(Range); isRange && rng.selectionKey().Kind() == catalog.PrimaryKeyKind && len(rng.Columns) == 0 {
-				done, err := scanBitmapSortedPK(tx, acct, t, need, opts, pkOpts.afterPK, out)
-				if err != nil || done {
+				adaptScope := acct.Scope()
+				defer adaptScope.Release()
+				var adaptBytes int64
+				defer func() {
+					acct.AddScanBytes(uint64(adaptBytes))
+				}()
+				st, err := prepareAdaptiveLinks(tx, acct, adaptScope, t, opts.Where, nil, &adaptBytes)
+				if err != nil {
 					return err
+				}
+				defer st.release()
+				if st.empty {
+					return nil
+				}
+				if st.localBM != nil && st.localBM.Cardinality() <= pkOrderBitmapSortLimit {
+					done, err := scanBitmapSortedPK(tx, acct, t, need, opts, st.localBM, pkOpts.afterPK, out)
+					if err != nil || done {
+						return err
+					}
+				}
+				if st.localBM != nil {
+					internal.whereBM = st.localBM
 				}
 			}
 		}
-		_, err := scanPage(tx, acct, t, keyRange, need, src, PageScanOptions{
+		_, err = scanPage(tx, acct, t, keyRange, need, src, PageScanOptions{
 			Reverse:    opts.OrderPKDesc,
 			Where:      opts.Where,
 			LazyLinks:  opts.LazyLinks,
 			ScanLimit:  UnlimitedPageScan(),
 			NonNullKey: keyRange.selectionKey().Kind() == catalog.UniqueKeyKind,
-		}, out.pageSink())
+		}, internal, out.pageSink())
 		return err
 	}
 
@@ -301,39 +348,29 @@ func scanBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, ne
 
 // scanBitmapSortedPK resolves and sorts up to pkOrderBitmapSortLimit matching
 // primary keys directly from row_id_map so indexed PK-ordered scans touch only
-// matching rows instead of scanning every table_row entry. It returns done=false
-// when the match count exceeds the limit or remaining statement memory so the
-// caller falls back to streaming scanPage.
+// matching rows instead of scanning every table_row entry. It releases its PK
+// scope and returns done=false if remaining statement memory is insufficient,
+// letting the caller fall back to streaming scanPage with the same bitmap.
 func scanBitmapSortedPK(
 	tx source.ScanSource,
 	acct *account.Statement,
 	t codec.Table,
 	need codec.Need,
 	opts BitmapScanOptions,
+	bm *trackedbm.Bitmap,
 	afterPKOpt opt.Val[[]byte],
 	out rowSink,
 ) (done bool, err error) {
-	adaptScope := acct.Scope()
-	defer adaptScope.Release()
-	var adaptBytes int64
-	defer func() {
-		acct.AddScanBytes(uint64(adaptBytes))
-	}()
-	st, err := prepareAdaptiveLinks(tx, acct, adaptScope, t, opts.Where, nil, &adaptBytes)
-	if err != nil {
-		return false, err
-	}
-	defer st.release()
-	if st.empty {
-		return true, nil
-	}
-	if st.localBM == nil || st.localBM.Cardinality() > pkOrderBitmapSortLimit {
-		return false, nil
-	}
-	card := st.localBM.Cardinality()
+	card := bm.Cardinality()
 	if card == 0 {
 		return true, nil
 	}
+	pkScope := acct.Scope()
+	defer pkScope.Release()
+	var mapBytes int64
+	defer func() {
+		acct.AddScanBytes(uint64(mapBytes))
+	}()
 	kt, err := codec.KeyTenant(t.Def, t.Tenant)
 	if err != nil {
 		return false, err
@@ -353,7 +390,7 @@ func scanBitmapSortedPK(
 		loopErr  error
 		overflow bool
 	)
-	st.localBM.ForEach(func(raw uint64) bool {
+	bm.ForEach(func(raw uint64) bool {
 		rowID := ids.RowID(raw)
 		mapKey, merr := tablekey.RowIdMapKey(tableID, kt, rowID)
 		if merr != nil {
@@ -369,15 +406,20 @@ func scanBitmapSortedPK(
 			loopErr = fmt.Errorf("bitmap scan on table %d: row ID %d missing from row_id_map", tableID, rowID)
 			return false
 		}
-		adaptBytes += int64(len(mapKey) + len(pkBytes))
+		n := len(mapKey) + len(pkBytes)
+		mapBytes += int64(n)
+		if perr := acct.Pass(n); perr != nil {
+			loopErr = perr
+			return false
+		}
 		if hasAfter && bytes.Compare(pkBytes, afterPK) <= 0 {
 			return true
 		}
-		if int64(len(pkBytes)) > adaptScope.Available() {
+		if int64(len(pkBytes)) > pkScope.Available() {
 			overflow = true
 			return false
 		}
-		if herr := adaptScope.Hold(len(pkBytes)); herr != nil {
+		if herr := pkScope.Hold(len(pkBytes)); herr != nil {
 			loopErr = herr
 			return false
 		}

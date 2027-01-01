@@ -23,39 +23,20 @@ import (
 )
 
 type bitmapDelta struct {
-	set   []uint16
 	clear []uint16
 }
 
-func (d *bitmapDelta) edit(off uint16, set bool) {
-	insert := func(s []uint16, v uint16) []uint16 {
-		i, found := slices.BinarySearch(s, v)
-		if found {
-			return s
-		}
-		return slices.Insert(s, i, v)
+func (d *bitmapDelta) clearOff(off uint16) {
+	i, found := slices.BinarySearch(d.clear, off)
+	if found {
+		return
 	}
-	remove := func(s []uint16, v uint16) []uint16 {
-		i, found := slices.BinarySearch(s, v)
-		if !found {
-			return s
-		}
-		return slices.Delete(s, i, i+1)
-	}
-	if set {
-		d.clear = remove(d.clear, off)
-		d.set = insert(d.set, off)
-	} else {
-		d.set = remove(d.set, off)
-		d.clear = insert(d.clear, off)
-	}
+	d.clear = slices.Insert(d.clear, i, off)
 }
 
 type entryDeltaAccum struct {
-	uniquePuts map[string]bool
 	uniqueDels map[string]bool
 	rowIDDels  map[string]bool
-	revPuts    map[string][]byte
 	revDels    map[string]bool
 	fwdDeltas  map[string]*bitmapDelta
 	touched    bool
@@ -63,79 +44,50 @@ type entryDeltaAccum struct {
 
 func newEntryDeltaAccum() *entryDeltaAccum {
 	return &entryDeltaAccum{
-		uniquePuts: map[string]bool{},
 		uniqueDels: map[string]bool{},
 		rowIDDels:  map[string]bool{},
-		revPuts:    map[string][]byte{},
 		revDels:    map[string]bool{},
 		fwdDeltas:  map[string]*bitmapDelta{},
 	}
 }
 
-func (a *entryDeltaAccum) recordFwd(key string, off uint16, set bool) {
+func (a *entryDeltaAccum) recordFwdClear(key string, off uint16) {
 	d := a.fwdDeltas[key]
 	if d == nil {
 		d = &bitmapDelta{}
 		a.fwdDeltas[key] = d
 	}
-	d.edit(off, set)
+	d.clearOff(off)
 	a.touched = true
 }
 
-func (a *entryDeltaAccum) addRowDelta(tbl *catalog.Table, rawKey []byte, oldVals []history.Value, oldRowID ids.RowID, newVals []history.Value, newRowID ids.RowID) error {
-	var oldTyped, newTyped []types.Value
-	var err error
-	if oldVals != nil {
-		oldTyped, err = typedRowForEntries(tbl, oldVals)
-		if err != nil {
-			return err
-		}
-	}
-	if newVals != nil {
-		newTyped, err = typedRowForEntries(tbl, newVals)
-		if err != nil {
-			return err
-		}
-	}
-
-	oldU, err := uniqueKeys(tbl, oldTyped)
+func (a *entryDeltaAccum) addRowDelete(tbl *catalog.Table, rawKey []byte, oldVals []history.Value, oldRowID ids.RowID) error {
+	oldTyped, err := typedRowForEntries(tbl, oldVals)
 	if err != nil {
 		return err
 	}
-	newU, err := uniqueKeys(tbl, newTyped)
+	oldU, err := codec.Table{Def: tbl}.UniqueKeys(oldTyped)
 	if err != nil {
 		return err
 	}
-	for _, k := range slices.Sorted(maps.Keys(oldU)) {
-		if _, kept := newU[k]; !kept {
-			a.uniqueDels[k] = true
-			delete(a.uniquePuts, k)
-			a.touched = true
-		}
-	}
-	for _, k := range slices.Sorted(maps.Keys(newU)) {
-		if _, had := oldU[k]; !had && newU[k] != catalog.StageDeleteOnly {
-			a.uniquePuts[k] = true
-			delete(a.uniqueDels, k)
-			a.touched = true
-		}
+	for _, k := range oldU {
+		a.uniqueDels[string(k)] = true
+		a.touched = true
 	}
 
-	if !catalog.HasRowIDs(tbl) {
+	if !catalog.HasRowIDs(tbl) || oldRowID == 0 {
 		return nil
 	}
 	_, kt, _, err := tablekey.DecodeTableRowPrefix(rawKey, tbl.TenantTypeID())
 	if err != nil {
 		return err
 	}
-	if oldVals != nil && newVals == nil && oldRowID != 0 {
-		mk, merr := tablekey.RowIdMapKey(tbl.ID, kt, oldRowID)
-		if merr != nil {
-			return merr
-		}
-		a.rowIDDels[string(mk)] = true
-		a.touched = true
+	mk, err := tablekey.RowIdMapKey(tbl.ID, kt, oldRowID)
+	if err != nil {
+		return err
 	}
+	a.rowIDDels[string(mk)] = true
+	a.touched = true
 	if !catalog.HasMaintenanceBitmapIndexes(tbl) {
 		return nil
 	}
@@ -145,72 +97,23 @@ func (a *entryDeltaAccum) addRowDelta(tbl *catalog.Table, rawKey []byte, oldVals
 	}
 	oldOff := tablekey.BitmapChunkOffset(oldRowID)
 	oldChunk := tablekey.BitmapChunkID(oldRowID)
-	newOff := tablekey.BitmapChunkOffset(newRowID)
-	newChunk := tablekey.BitmapChunkID(newRowID)
 	for _, spec := range specs {
-		oldFwd := map[string]bool{}
-		var oldRevKey []byte
-		var oldRevVal []byte
-		if oldVals != nil && oldRowID != 0 {
-			enc, eerr := spec.Encode(oldTyped)
-			if eerr != nil {
-				return eerr
-			}
-			oldRevKey, err = tablekey.BitmapReverseKey(tbl.ID, spec.ID, kt, oldRowID)
-			if err != nil {
-				return err
-			}
-			oldRevVal = enc.RevVal
-			for _, fv := range enc.FwdVals {
-				fk, ferr := tablekey.BitmapForwardKeyEncoded(tbl.ID, spec.ID, kt, fv, oldChunk)
-				if ferr != nil {
-					return ferr
-				}
-				oldFwd[string(fk)] = true
-			}
+		enc, eerr := spec.Encode(oldTyped)
+		if eerr != nil {
+			return eerr
 		}
-		newFwd := map[string]bool{}
-		var newRevKey []byte
-		var newRevVal []byte
-		if newVals != nil && newRowID != 0 && spec.Stage != catalog.StageDeleteOnly {
-			enc, eerr := spec.Encode(newTyped)
-			if eerr != nil {
-				return eerr
-			}
-			newRevKey, err = tablekey.BitmapReverseKey(tbl.ID, spec.ID, kt, newRowID)
-			if err != nil {
-				return err
-			}
-			newRevVal = enc.RevVal
-			for _, fv := range enc.FwdVals {
-				fk, ferr := tablekey.BitmapForwardKeyEncoded(tbl.ID, spec.ID, kt, fv, newChunk)
-				if ferr != nil {
-					return ferr
-				}
-				newFwd[string(fk)] = true
-			}
+		oldRevKey, rerr := tablekey.BitmapReverseKey(tbl.ID, spec.ID, kt, oldRowID)
+		if rerr != nil {
+			return rerr
 		}
-		switch {
-		case oldRevKey != nil && newRevKey == nil:
-			rk := string(oldRevKey)
-			a.revDels[rk] = true
-			delete(a.revPuts, rk)
-			a.touched = true
-		case newRevKey != nil && (oldRevKey == nil || !bytes.Equal(oldRevVal, newRevVal)):
-			rk := string(newRevKey)
-			a.revPuts[rk] = bytes.Clone(newRevVal)
-			delete(a.revDels, rk)
-			a.touched = true
-		}
-		for _, fk := range slices.Sorted(maps.Keys(oldFwd)) {
-			if !newFwd[fk] {
-				a.recordFwd(fk, oldOff, false)
+		a.revDels[string(oldRevKey)] = true
+		a.touched = true
+		for _, fv := range enc.FwdVals {
+			fk, ferr := tablekey.BitmapForwardKeyEncoded(tbl.ID, spec.ID, kt, fv, oldChunk)
+			if ferr != nil {
+				return ferr
 			}
-		}
-		for _, fk := range slices.Sorted(maps.Keys(newFwd)) {
-			if !oldFwd[fk] {
-				a.recordFwd(fk, newOff, true)
-			}
+			a.recordFwdClear(string(fk), oldOff)
 		}
 	}
 	return nil
@@ -219,19 +122,12 @@ func (a *entryDeltaAccum) addRowDelta(tbl *catalog.Table, rawKey []byte, oldVals
 func (c *Checker) checkEntryDeltas(f *checkcore.Findings, shard ids.ShardID, lsn logentry.LSN, st *shardKV, pe parsedTTLEntry, deltas *entryDeltaAccum) error {
 	wantPuts := map[string][]byte{}
 	wantDels := map[string]bool{}
-	wantUniquePuts := map[string]bool{}
 
-	for _, k := range slices.Sorted(maps.Keys(deltas.uniquePuts)) {
-		wantUniquePuts[k] = true
-	}
 	for _, k := range slices.Sorted(maps.Keys(deltas.uniqueDels)) {
 		wantDels[k] = true
 	}
 	for _, k := range slices.Sorted(maps.Keys(deltas.rowIDDels)) {
 		wantDels[k] = true
-	}
-	for _, k := range slices.Sorted(maps.Keys(deltas.revPuts)) {
-		wantPuts[k] = deltas.revPuts[k]
 	}
 	for _, k := range slices.Sorted(maps.Keys(deltas.revDels)) {
 		wantDels[k] = true
@@ -239,7 +135,7 @@ func (c *Checker) checkEntryDeltas(f *checkcore.Findings, shard ids.ShardID, lsn
 	for _, k := range slices.Sorted(maps.Keys(deltas.fwdDeltas)) {
 		d := deltas.fwdDeltas[k]
 		base := st.fwdChunks[k]
-		next, err := bitmap.ApplyChunk(base, d.set, d.clear)
+		next, err := bitmap.ApplyChunk(base, nil, d.clear)
 		if err != nil {
 			return fmt.Errorf("ttlcheck: apply bitmap chunk %x: %w", k, err)
 		}
@@ -259,11 +155,6 @@ func (c *Checker) checkEntryDeltas(f *checkcore.Findings, shard ids.ShardID, lsn
 			f.AddViolation("JB-5", "shard %s LSN %d TableTTLChunk "+format, append([]any{shard, lsn}, args...)...)
 		}
 	}
-	for _, k := range slices.Sorted(maps.Keys(wantUniquePuts)) {
-		if _, ok := pe.entryPuts[k]; !ok {
-			addJB5("is missing unique_entry put %x", k)
-		}
-	}
 	for _, k := range slices.Sorted(maps.Keys(wantPuts)) {
 		got, ok := pe.entryPuts[k]
 		if !ok {
@@ -275,9 +166,7 @@ func (c *Checker) checkEntryDeltas(f *checkcore.Findings, shard ids.ShardID, lsn
 		}
 	}
 	for _, k := range slices.Sorted(maps.Keys(pe.entryPuts)) {
-		_, u := wantUniquePuts[k]
-		_, p := wantPuts[k]
-		if !u && !p {
+		if _, p := wantPuts[k]; !p {
 			addJB5("writes unexpected entry put %x", k)
 		}
 	}
@@ -295,21 +184,6 @@ func (c *Checker) checkEntryDeltas(f *checkcore.Findings, shard ids.ShardID, lsn
 		f.RecordScene(SceneTTLIndexDeltaChecked, 1)
 	}
 	return nil
-}
-
-func uniqueKeys(tbl *catalog.Table, typed []types.Value) (map[string]catalog.SchemaStage, error) {
-	out := map[string]catalog.SchemaStage{}
-	if typed == nil {
-		return out, nil
-	}
-	ks, err := codec.Table{Def: tbl}.UniqueKeys(typed)
-	if err != nil {
-		return nil, err
-	}
-	for i, k := range ks {
-		out[string(k)] = tbl.Uniques[i].Stage
-	}
-	return out, nil
 }
 
 func typedRowForEntries(tbl *catalog.Table, row []history.Value) ([]types.Value, error) {

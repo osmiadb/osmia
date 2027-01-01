@@ -608,15 +608,19 @@ func TestTTLPhysicalErasure168h(t *testing.T) {
 		}
 	}
 
-	// Advance 30m so the periodic checkpoint flushes memtables, truncates WAL,
-	// and persists colbuild's MarkedAt stamps before restart.
-	s2.clk.step(30 * time.Minute)
+	// Pace s2's clock up to < 1h past expiration deletion so periodic
+	// checkpoints flush memtables, truncate WAL, and persist colbuild's
+	// MarkedAt stamps before restart.
 	allGoneBytes := toByteSlices(cs.allGone)
-	if !procrunner.Until(processLimit, func() bool {
-		return len(scanStorageRoots(t, dir, true, allGoneBytes, ".wal").hitFiles(rootWAL)) == 0
-	}) {
-		t.Fatalf("wal/ still holds expired canaries after checkpoint: %v", scanStorageRoots(t, dir, true, allGoneBytes, ".wal").hitFiles(rootWAL))
-	}
+	walDeadline := s2.clk.now.Add(time.Hour)
+	s2.clk.paceUntil(t, "s2 wal/ erasure < 1h", 5*time.Minute, walDeadline.Add(-5*time.Minute), walDeadline.Add(-time.Second), walDeadline,
+		func() bool {
+			return len(scanStorageRoots(t, dir, true, allGoneBytes, ".wal").hitFiles(rootWAL)) == 0
+		},
+		func() string {
+			return fmt.Sprintf("walHits=%v", scanStorageRoots(t, dir, true, allGoneBytes, ".wal").hitFiles(rootWAL))
+		},
+	)
 	uptime += s2.clk.offset()
 	s2StopAt := s2.clk.now
 	s2.stopped(t)

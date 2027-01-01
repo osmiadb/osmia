@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -21,6 +22,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 func installSpyTableTTL(t *testing.T, n *Node) (listCalls, chunkCalls *atomic.Int32) {
@@ -326,5 +328,94 @@ func TestTermStartWakesTableTTL(t *testing.T) {
 		if got := listCalls.Load() - before; got != 1 {
 			t.Fatalf("term start woke global TTL catalog scan %d times, want 1", got)
 		}
+	})
+}
+
+func TestTermTransitionsResetTableTTLBackoff(t *testing.T) {
+	setup := func(t *testing.T) (*Node, *clock.Virtual, *atomic.Int64) {
+		t.Helper()
+		clk := clock.NewVirtual(clock.Real{})
+		h, _, codes := testHalter()
+		ex := backgroundtest.New(t, clk)
+		n, err := Open(Options{FS: vfs.NewMem(), Dir: "mem", Clock: clk, Executor: ex, Stop: h.Stop})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if len(*codes) != 0 {
+				t.Errorf("unexpected halt codes: %v", *codes)
+			}
+		})
+		p, err := n.Lead(t.Context())
+		if err != nil {
+			_ = n.Close(context.Background(), false)
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if err := n.tableTTL.Close(); err != nil {
+			t.Fatal(err)
+		}
+		var failList atomic.Bool
+		failList.Store(true)
+		var listCalls atomic.Int64
+		cfg := tableTTLConfig(n, p)
+		cfg.ListShardTTLTables = func(_ context.Context, sid ids.ShardID) ([]queryprocessor.TTLTableTarget, error) {
+			if sid != shardmap.GlobalID {
+				return nil, nil
+			}
+			listCalls.Add(1)
+			if failList.Load() {
+				return nil, queryprocessorErrorBusy()
+			}
+			return nil, nil
+		}
+		n.tableTTL = newTableTTLShell(n)
+		n.tableTTL.Start(cfg)
+		// Drive exponential backoff past 10s (100ms, 200ms, ..., 12.8s).
+		backgroundtest.RunFor(t, ex, clk, 20*time.Second)
+		failList.Store(false)
+		before := listCalls.Load()
+		n.tableTTL.WakeShard(shardmap.GlobalID, true)
+		backgroundtest.RunFor(t, ex, clk, 100*time.Millisecond)
+		if got := listCalls.Load(); got != before {
+			t.Fatalf("backoff was not armed before term change: calls before=%d after 100ms=%d", before, got)
+		}
+		return n, clk, &listCalls
+	}
+
+	t.Run("endTerm_resets_backoff", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			n, clk, listCalls := setup(t)
+			defer func() { _ = n.Close(context.Background(), false) }()
+			before := listCalls.Load()
+			saved := n.global.state.Load()
+			n.endTerm(n.global)
+			// Restore state directly so only endTerm's ResetTerm is exercised.
+			n.global.state.Store(saved)
+			n.tableTTL.WakeShard(shardmap.GlobalID, true)
+			backgroundtest.RunFor(t, n.o.Executor, clk, 100*time.Millisecond)
+			if listCalls.Load() == before {
+				t.Fatalf("endTerm did not call n.tableTTL.ResetTerm: ListShardTTLTables stayed blocked at %d", before)
+			}
+		})
+	})
+
+	t.Run("startTerm_resets_backoff", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			n, clk, listCalls := setup(t)
+			defer func() { _ = n.Close(context.Background(), false) }()
+			before := listCalls.Load()
+			st, _ := n.global.log.LeaderState()
+			// Clear state directly so only startTerm's ResetTerm is exercised.
+			n.global.state.Store(nil)
+			if err := n.startTerm(n.global, st); err != nil {
+				t.Fatal(err)
+			}
+			n.tableTTL.WakeShard(shardmap.GlobalID, true)
+			backgroundtest.RunFor(t, n.o.Executor, clk, 100*time.Millisecond)
+			if listCalls.Load() == before {
+				t.Fatalf("startTerm did not call n.tableTTL.ResetTerm: ListShardTTLTables stayed blocked at %d", before)
+			}
+		})
 	})
 }

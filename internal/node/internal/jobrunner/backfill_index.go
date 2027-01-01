@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/node/internal/chunkrunner"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -19,27 +20,18 @@ import (
 func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next, error) {
 	now := r.executor.Elapsed()
 	cfg := r.cfg.Load()
-	if cfg == nil || !cfg.ShardLeading(w.shardID) {
+	if cfg == nil {
 		return background.Idle(), nil
 	}
 	gen := w.scope.gen()
-	if !w.scope.due(pauseBackoff{}, now) {
-		return w.scope.nextIdle(now), nil
-	}
-	paused, err := cfg.IsBackgroundPaused(ctx)
-	if err == nil && !paused {
-		paused, err = cfg.IsShardBackgroundPaused(ctx, w.shardID)
-	}
-	if err != nil {
-		_, action, next, stopErr := w.scope.handleErr(ctx, cfg, gen, pauseBackoff{}, "IsBackgroundPaused", opt.None[ids.JobID](), err, false, true)
-		if action == errStop {
-			return next, stopErr
-		}
-		return w.scope.nextIdle(now), nil
-	}
-	w.scope.clear(gen, pauseBackoff{})
-	if paused && (!testport.Enabled || !testport.Defect(testport.DefectJobRunsWhileBackgroundPaused)) {
-		return background.Idle(), nil
+	proceed, holdNext, stopErr := w.scope.checkYieldGate(ctx, cfg, gen, now, chunkrunner.NewYieldGate(
+		func() bool { return cfg.ShardLeading(w.shardID) },
+		cfg.IsBackgroundPaused,
+	).WithShardPause(func(ctx context.Context) (bool, error) {
+		return cfg.IsShardBackgroundPaused(ctx, w.shardID)
+	}).WithIgnorePause(testport.Enabled && testport.Defect(testport.DefectJobRunsWhileBackgroundPaused)))
+	if !proceed {
+		return holdNext, stopErr
 	}
 
 	if w.scope.due(settlementBackoff{}, now) {
@@ -94,7 +86,10 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 		return next, stopErr
 	}
 
-	var dmlTasks []queryprocessor.ActiveDMLTask
+	var (
+		err      error
+		dmlTasks []queryprocessor.ActiveDMLTask
+	)
 	if w.scope.due(listBackoff{kind: listShardActiveDML}, now) {
 		dmlTasks, err = cfg.ListShardActiveDMLJobs(ctx, w.shardID)
 		if err != nil {
@@ -109,8 +104,7 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 			}
 			w.scope.pruneJobs(gen, listShardActiveDML, keep)
 			w.mu.Lock()
-			pruneJobMap(w.dmlChunkSizes, keep)
-			pruneJobMap(w.dmlSingleConflicts, keep)
+			pruneJobMap(w.dmlBudgets, keep)
 			w.mu.Unlock()
 		}
 	}
@@ -130,8 +124,7 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 			}
 			w.scope.pruneJobs(gen, listShardCrossDML, keep)
 			w.mu.Lock()
-			pruneJobMap(w.crossDMLChunkSizes, keep)
-			pruneJobMap(w.crossDMLSingleConflicts, keep)
+			pruneJobMap(w.crossDMLBudgets, keep)
 			w.mu.Unlock()
 		}
 	}
@@ -142,12 +135,12 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 	)
 	w.scope.mu.Lock()
 	for _, t := range dmlTasks {
-		if w.scope.backoff.due(jobBackoff{kind: listShardActiveDML, ID: t.JobID}, now) {
+		if w.scope.backoff.Due(jobBackoff{kind: listShardActiveDML, ID: t.JobID}, now) {
 			eligDML = append(eligDML, t)
 		}
 	}
 	for _, t := range crossTasks {
-		if w.scope.backoff.due(jobBackoff{kind: listShardCrossDML, ID: t.JobID}, now) {
+		if w.scope.backoff.Due(jobBackoff{kind: listShardCrossDML, ID: t.JobID}, now) {
 			eligCross = append(eligCross, t)
 		}
 	}
@@ -172,8 +165,8 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 
 	var tasks []queryprocessor.PendingDDLTask
 	w.scope.mu.Lock()
-	ddlListDue := w.scope.backoff.due(listBackoff{kind: listShardPendingDDL}, now)
-	metaDDLListDue := w.scope.backoff.due(listBackoff{kind: listMetaDDL}, now)
+	ddlListDue := w.scope.backoff.Due(listBackoff{kind: listShardPendingDDL}, now)
+	metaDDLListDue := w.scope.backoff.Due(listBackoff{kind: listMetaDDL}, now)
 	w.scope.mu.Unlock()
 	if ddlListDue {
 		tasks, err = cfg.ListShardPendingDDL(ctx, w.shardID)
@@ -189,8 +182,7 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 			}
 			w.scope.pruneJobs(gen, listShardPendingDDL, keep)
 			w.mu.Lock()
-			pruneJobMap(w.chunkSizes, keep)
-			pruneJobMap(w.singleConflicts, keep)
+			pruneJobMap(w.ddlBudgets, keep)
 			w.mu.Unlock()
 		}
 	}
@@ -199,7 +191,7 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 	if metaDDLListDue {
 		w.scope.mu.Lock()
 		for _, t := range tasks {
-			if w.scope.backoff.due(jobBackoff{kind: listShardPendingDDL, ID: t.JobID}, now) {
+			if w.scope.backoff.Due(jobBackoff{kind: listShardPendingDDL, ID: t.JobID}, now) {
 				eligDDL = append(eligDDL, t)
 			}
 		}
@@ -250,11 +242,9 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 		return r.runCrossTenantDMLTask(ctx, cfg, w, gen, crossTask, totalOther > 0, now)
 	}
 	task := pickRoundRobin(eligDDL, w.last)
-	maxRows := w.chunkSizes[task.JobID]
-	if maxRows <= 0 {
-		maxRows = queryprocessor.BackfillMaxRows
-	}
-	useAlone := w.singleConflicts[task.JobID] >= aloneConflictThreshold
+	budget := w.ddlBudgets[task.JobID]
+	maxRows := budget.MaxRows(queryprocessor.BackfillMaxRows)
+	useAlone := budget.SingleConflicts() >= aloneConflictThreshold
 	w.mu.Unlock()
 
 	jb := jobBackoff{kind: listShardPendingDDL, ID: task.JobID}
@@ -312,12 +302,7 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 	case queryprocessor.ChunkAdvanced:
 		w.mu.Lock()
 		w.last = taskCursor{tableID: task.TableID, jobID: task.JobID}
-		w.chunkSizes[task.JobID] = queryprocessor.BackfillMaxRows
-		w.singleConflicts[task.JobID] = 0
-		if out.Done {
-			delete(w.chunkSizes, task.JobID)
-			delete(w.singleConflicts, task.JobID)
-		}
+		delete(w.ddlBudgets, task.JobID)
 		w.mu.Unlock()
 		w.scope.clear(gen, jb)
 		if out.Done {
@@ -331,13 +316,9 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 		var escalate bool
 		w.mu.Lock()
 		w.last = taskCursor{tableID: task.TableID, jobID: task.JobID}
-		if maxRows > 1 {
-			w.chunkSizes[task.JobID] = max(1, maxRows/2)
-			w.singleConflicts[task.JobID] = 0
-		} else {
-			w.singleConflicts[task.JobID]++
-			escalate = w.singleConflicts[task.JobID] > aloneConflictThreshold
-		}
+		b := w.ddlBudgets[task.JobID]
+		escalate = b.OnConflict(queryprocessor.BackfillMaxRows, aloneConflictThreshold)
+		w.ddlBudgets[task.JobID] = b
 		w.mu.Unlock()
 		if escalate {
 			if !w.scope.recordExp(ctx, cfg, gen, jb, "ChunkConflict", jidOpt, nil, false) {
@@ -423,8 +404,7 @@ func (w *shardWorker) advance(task queryprocessor.PendingDDLTask) {
 
 func (w *shardWorker) clearJobSizing(jobID ids.JobID) {
 	w.mu.Lock()
-	delete(w.chunkSizes, jobID)
-	delete(w.singleConflicts, jobID)
+	delete(w.ddlBudgets, jobID)
 	w.mu.Unlock()
 }
 

@@ -3,7 +3,6 @@ package jobrunner
 import (
 	"context"
 	"errors"
-	"maps"
 	"sync"
 	"time"
 
@@ -12,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/node/internal/chunkrunner"
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
@@ -50,121 +50,6 @@ func (catSyncBackoff) backoffKey()    {}
 func (settlementBackoff) backoffKey() {}
 func (jobBackoff) backoffKey()        {}
 
-type backoffEntry struct {
-	streak    int
-	notBefore time.Duration
-}
-
-type backoffState struct {
-	gen               uint64
-	entries           map[backoffKey]backoffEntry
-	pendingCatSyncVer logentry.LSN
-}
-
-func newBackoffState() backoffState {
-	return backoffState{
-		entries: map[backoffKey]backoffEntry{},
-	}
-}
-
-func backoffDelay(streak int) time.Duration {
-	delay := backoffBase
-	for i := 1; i < streak && delay < backoffMax; i++ {
-		delay *= 2
-	}
-	return min(delay, backoffMax)
-}
-
-func (b *backoffState) due(key backoffKey, now time.Duration) bool {
-	e, ok := b.entries[key]
-	if !ok {
-		return true
-	}
-	return now >= e.notBefore
-}
-
-func (b *backoffState) recordExp(gen uint64, key backoffKey, at time.Duration) (delay time.Duration, applied bool) {
-	if b.gen != gen {
-		return 0, false
-	}
-	e := b.entries[key]
-	e.streak++
-	delay = backoffDelay(e.streak)
-	e.notBefore = at + delay
-	b.entries[key] = e
-	return delay, true
-}
-
-func (b *backoffState) recordFixed(gen uint64, key backoffKey, at, delay time.Duration) bool {
-	if b.gen != gen {
-		return false
-	}
-	e := b.entries[key]
-	e.streak = 0
-	e.notBefore = at + delay
-	b.entries[key] = e
-	return true
-}
-
-func (b *backoffState) clear(gen uint64, key backoffKey) {
-	if b.gen != gen {
-		return
-	}
-	delete(b.entries, key)
-}
-
-func (b *backoffState) pruneJobs(gen uint64, kind listKind, keep map[ids.JobID]struct{}) {
-	if b.gen != gen {
-		return
-	}
-	maps.DeleteFunc(b.entries, func(k backoffKey, _ backoffEntry) bool {
-		jb, ok := k.(jobBackoff)
-		if !ok || jb.kind != kind {
-			return false
-		}
-		_, found := keep[jb.ID]
-		return !found
-	})
-}
-
-func (b *backoffState) raiseCatSync(ver logentry.LSN) logentry.LSN {
-	b.pendingCatSyncVer = max(b.pendingCatSyncVer, ver)
-	return b.pendingCatSyncVer
-}
-
-func (b *backoffState) clearCatSyncIfReached(gen uint64, synced logentry.LSN) {
-	if b.pendingCatSyncVer <= synced {
-		b.pendingCatSyncVer = 0
-	}
-	if b.gen == gen {
-		delete(b.entries, catSyncBackoff{})
-	}
-}
-
-func (b *backoffState) resetTerm() {
-	b.gen++
-	clear(b.entries)
-	// Keep pendingCatSyncVer: it is a committed Meta LSN and the only trigger
-	// left to sync the catalog after a terminal job leaves active lists.
-}
-
-func (b *backoffState) earliestAfter(now time.Duration) (time.Duration, bool) {
-	var (
-		minAt time.Duration
-		found bool
-	)
-	for _, e := range b.entries {
-		if e.notBefore <= now {
-			continue
-		}
-		if !found || e.notBefore < minAt {
-			minAt = e.notBefore
-			found = true
-		}
-	}
-	return minAt, found
-}
-
 type chunkErrAction uint8
 
 const (
@@ -182,22 +67,24 @@ const (
 	errRetry
 )
 
-// retryScope owns the backoff state, term generation fence, and mutex for
-// either the Meta coordinator or one Data Shard worker, so error handling and
-// catalog-sync pacing follow a single contract across all drivers.
+// retryScope owns the backoff state, term generation fence, pending catalog
+// sync version, and mutex for either the Meta coordinator or one Data Shard
+// worker, so error handling and catalog-sync pacing follow a single contract
+// across all drivers.
 type retryScope struct {
 	shardID  ids.ShardID
 	executor *background.Executor
 
-	mu      sync.Mutex
-	backoff backoffState
+	mu                sync.Mutex
+	backoff           chunkrunner.KeyedBackoff[backoffKey]
+	pendingCatSyncVer logentry.LSN
 }
 
 func newRetryScope(shardID ids.ShardID, executor *background.Executor) retryScope {
 	return retryScope{
 		shardID:  shardID,
 		executor: executor,
-		backoff:  newBackoffState(),
+		backoff:  chunkrunner.NewKeyedBackoff[backoffKey](backoffBase, backoffMax),
 	}
 }
 
@@ -211,60 +98,105 @@ func (s *retryScope) isLeading(cfg *Config) bool {
 func (s *retryScope) gen() uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.backoff.gen
+	return s.backoff.Gen()
 }
 
 func (s *retryScope) due(key backoffKey, now time.Duration) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.backoff.due(key, now)
+	return s.backoff.Due(key, now)
 }
 
 func (s *retryScope) clear(gen uint64, key backoffKey) {
 	s.mu.Lock()
-	s.backoff.clear(gen, key)
+	s.backoff.Clear(gen, key)
 	s.mu.Unlock()
 }
 
 func (s *retryScope) pruneJobs(gen uint64, kind listKind, keep map[ids.JobID]struct{}) {
 	s.mu.Lock()
-	s.backoff.clear(gen, listBackoff{kind: kind})
-	s.backoff.pruneJobs(gen, kind, keep)
+	s.backoff.Clear(gen, listBackoff{kind: kind})
+	s.backoff.DeleteFunc(gen, func(k backoffKey) bool {
+		switch k := k.(type) {
+		case pauseBackoff, listBackoff, sweepBackoff, catSyncBackoff, settlementBackoff:
+			return false
+		case jobBackoff:
+			if k.kind != kind {
+				return false
+			}
+			_, found := keep[k.ID]
+			return !found
+		default:
+			return false
+		}
+	})
 	s.mu.Unlock()
 }
 
 func (s *retryScope) resetTerm() uint64 {
 	s.mu.Lock()
-	s.backoff.resetTerm()
-	gen := s.backoff.gen
+	gen := s.backoff.ResetTerm()
+	// Keep pendingCatSyncVer: it is a committed Meta LSN and the only trigger
+	// left to sync the catalog after a terminal job leaves active lists.
 	s.mu.Unlock()
 	return gen
 }
 
 func (s *retryScope) raiseCatSyncIfGen(gen uint64, ver logentry.LSN) {
 	s.mu.Lock()
-	if s.backoff.gen == gen {
-		s.backoff.raiseCatSync(ver)
+	if s.backoff.Gen() == gen {
+		s.pendingCatSyncVer = max(s.pendingCatSyncVer, ver)
 	}
 	s.mu.Unlock()
 }
 
 func (s *retryScope) nextAfter(d, now time.Duration) background.Next {
+	curElapsed := s.executor.Elapsed()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if at, ok := s.backoff.earliestAfter(now); ok && at-s.executor.Elapsed() < d {
-		return background.Until(at)
-	}
-	return background.After(d)
+	return s.backoff.NextAfter(d, now, curElapsed)
 }
 
 func (s *retryScope) nextIdle(now time.Duration) background.Next {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if at, ok := s.backoff.earliestAfter(now); ok {
-		return background.Until(at)
+	return s.backoff.NextIdle(now)
+}
+
+func (s *retryScope) checkYieldGate(
+	ctx context.Context,
+	cfg *Config,
+	gen uint64,
+	now time.Duration,
+	gate chunkrunner.YieldGate,
+) (proceed bool, next background.Next, stopErr error) {
+	out := gate.Check(ctx, chunkrunner.PauseGate{
+		Due: func() (bool, background.Next) {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if !s.backoff.Due(pauseBackoff{}, now) {
+				return false, s.backoff.NextIdle(now)
+			}
+			return true, background.Next{}
+		},
+		Clear: func() {
+			s.clear(gen, pauseBackoff{})
+		},
+	})
+	switch out := out.(type) {
+	case chunkrunner.YieldProceed:
+		return true, background.Next{}, nil
+	case chunkrunner.YieldHold:
+		return false, out.Next, nil
+	case chunkrunner.YieldPauseError:
+		_, action, holdNext, sErr := s.handleErr(ctx, cfg, gen, pauseBackoff{}, "IsBackgroundPaused", opt.None[ids.JobID](), out.Err, false, true)
+		if action == errStop {
+			return false, holdNext, sErr
+		}
+		return false, s.nextIdle(now), nil
+	default:
+		return false, background.Idle(), nil
 	}
-	return background.Idle()
 }
 
 func (s *retryScope) recordExp(
@@ -279,7 +211,7 @@ func (s *retryScope) recordExp(
 ) bool {
 	at := s.executor.Elapsed()
 	s.mu.Lock()
-	delay, applied := s.backoff.recordExp(gen, key, at)
+	delay, applied := s.backoff.RecordExp(gen, key, at)
 	s.mu.Unlock()
 	if !applied {
 		return false
@@ -297,7 +229,7 @@ func (s *retryScope) recordExp(
 func (s *retryScope) recordFixed(gen uint64, key backoffKey, delay time.Duration) bool {
 	at := s.executor.Elapsed()
 	s.mu.Lock()
-	applied := s.backoff.recordFixed(gen, key, at, delay)
+	applied := s.backoff.RecordFixed(gen, key, at, delay)
 	s.mu.Unlock()
 	return applied
 }
@@ -385,11 +317,11 @@ func (s *retryScope) syncCat(
 	}
 	s.mu.Lock()
 	if ver > 0 {
-		s.backoff.raiseCatSync(ver)
+		s.pendingCatSyncVer = max(s.pendingCatSyncVer, ver)
 	}
-	target := s.backoff.pendingCatSyncVer
-	stale := s.backoff.gen != gen
-	due := s.backoff.due(catSyncBackoff{}, now)
+	target := s.pendingCatSyncVer
+	stale := s.backoff.Gen() != gen
+	due := s.backoff.Due(catSyncBackoff{}, now)
 	s.mu.Unlock()
 	if stale {
 		return false, background.Now(), nil, true
@@ -409,7 +341,10 @@ func (s *retryScope) syncCat(
 		return false, background.Next{}, nil, false
 	}
 	s.mu.Lock()
-	s.backoff.clearCatSyncIfReached(gen, target)
+	if s.pendingCatSyncVer <= target {
+		s.pendingCatSyncVer = 0
+	}
+	s.backoff.Clear(gen, catSyncBackoff{})
 	s.mu.Unlock()
 	*stepSyncedVer = max(*stepSyncedVer, target)
 	return true, background.Next{}, nil, false

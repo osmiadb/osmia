@@ -21,10 +21,7 @@ func (r *Runner) runDMLTask(
 	now time.Duration,
 ) (background.Next, error) {
 	w.mu.Lock()
-	maxRows := w.dmlChunkSizes[task.JobID]
-	if maxRows <= 0 {
-		maxRows = queryprocessor.DMLChunkMaxRows
-	}
+	maxRows := w.dmlBudgets[task.JobID].MaxRows(queryprocessor.DMLChunkMaxRows)
 	w.mu.Unlock()
 
 	jb := jobBackoff{kind: listShardActiveDML, ID: task.JobID}
@@ -59,11 +56,12 @@ func (r *Runner) runDMLTask(
 	case queryprocessor.DMLChunkAdvanced:
 		w.mu.Lock()
 		w.lastDML = taskCursor{tableID: task.TableID, jobID: task.JobID}
-		delete(w.dmlSingleConflicts, task.JobID)
 		if out.Done {
-			delete(w.dmlChunkSizes, task.JobID)
+			delete(w.dmlBudgets, task.JobID)
 		} else {
-			w.dmlChunkSizes[task.JobID] = min(queryprocessor.DMLChunkMaxRows, max(maxRows+1, maxRows+min(maxRows/2, 512)))
+			b := w.dmlBudgets[task.JobID]
+			b.Grow(queryprocessor.DMLChunkMaxRows, queryprocessor.DMLChunkMaxRows, 512)
+			w.dmlBudgets[task.JobID] = b
 		}
 		w.mu.Unlock()
 		w.scope.clear(gen, jb)
@@ -75,13 +73,9 @@ func (r *Runner) runDMLTask(
 		var escalate bool
 		w.mu.Lock()
 		w.lastDML = taskCursor{tableID: task.TableID, jobID: task.JobID}
-		if maxRows > 1 {
-			w.dmlChunkSizes[task.JobID] = max(1, maxRows/2)
-			w.dmlSingleConflicts[task.JobID] = 0
-		} else {
-			w.dmlSingleConflicts[task.JobID]++
-			escalate = w.dmlSingleConflicts[task.JobID] > aloneConflictThreshold
-		}
+		b := w.dmlBudgets[task.JobID]
+		escalate = b.OnConflict(queryprocessor.DMLChunkMaxRows, aloneConflictThreshold)
+		w.dmlBudgets[task.JobID] = b
 		w.mu.Unlock()
 		if escalate {
 			if !w.scope.recordExp(ctx, cfg, gen, jb, "DMLChunkConflict", jidOpt, nil, false) {
@@ -94,8 +88,9 @@ func (r *Runner) runDMLTask(
 	case queryprocessor.DMLChunkTooLarge:
 		w.mu.Lock()
 		w.lastDML = taskCursor{tableID: task.TableID, jobID: task.JobID}
-		w.dmlChunkSizes[task.JobID] = max(1, maxRows/2)
-		w.dmlSingleConflicts[task.JobID] = 0
+		b := w.dmlBudgets[task.JobID]
+		b.OnTooLarge(queryprocessor.DMLChunkMaxRows)
+		w.dmlBudgets[task.JobID] = b
 		w.mu.Unlock()
 		return background.Now(), nil
 	case queryprocessor.DMLChunkStopped, queryprocessor.DMLChunkFailed:
@@ -130,8 +125,7 @@ func (w *shardWorker) advanceDML(task queryprocessor.ActiveDMLTask) {
 
 func (w *shardWorker) clearDMLJob(gen uint64, jobID ids.JobID) {
 	w.mu.Lock()
-	delete(w.dmlChunkSizes, jobID)
-	delete(w.dmlSingleConflicts, jobID)
+	delete(w.dmlBudgets, jobID)
 	w.mu.Unlock()
 	w.scope.clear(gen, jobBackoff{kind: listShardActiveDML, ID: jobID})
 }

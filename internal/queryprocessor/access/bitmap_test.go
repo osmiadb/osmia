@@ -1936,3 +1936,244 @@ func (rangeCursor) Close() error { return nil }
 func (m *bitmapMemTxn) Cursor() (txn.ReadCursor, error) { return rangeCursor{m}, nil }
 
 func (*bitmapMemTxn) RemainingReadRecord() int64 { return account.ReadRecordMax }
+
+// TestInvalidPredicateVariantsFailClosed verifies that nil and unexpected
+// dynamic variants (such as pointer variants of value-receiver sum types) fail
+// closed with explicit errors across bitmap evaluation, link evaluation,
+// unique evaluation, and keyset extraction.
+func TestInvalidPredicateVariantsFailClosed(t *testing.T) {
+	tbl := uniqueTable(t)
+	uqKey := uniqueKey(t, tbl, "uq_u")
+	if _, err := tbl.Def.AddIndex(2); err != nil {
+		t.Fatal(err)
+	}
+	idxOnU := catalog.IndexKey(tbl.Def.Indexes[len(tbl.Def.Indexes)-1].ID)
+
+	acct := statementAccount(t)
+	scope := acct.Scope()
+	defer scope.Release()
+	tx := source.TransactionalScan(newBitmapMemTxn(), newBitmapMemTxn())
+	ev := &bitmapEvaluator{
+		tx:    tx,
+		acct:  acct,
+		scope: scope,
+		t:     tbl,
+	}
+	hops := []scanplan.LinkHop[codec.Table, catalog.ReadSource]{{Origin: tbl, Target: tbl}}
+
+	cases := []struct {
+		name string
+		call func() error
+		want string
+	}{
+		{
+			name: "EvalBitmap/nil",
+			call: func() error {
+				_, err := EvalBitmap(tx, acct, tbl, nil)
+				return err
+			},
+			want: "expression is nil",
+		},
+		{
+			name: "evalBitmapPairOnTable/nil",
+			call: func() error {
+				_, err := evalBitmapPairOnTable(tx, acct, scope, tbl, nil, true, true, nil)
+				return err
+			},
+			want: "expression is nil",
+		},
+		{
+			name: "eval/nil",
+			call: func() error {
+				_, err := ev.eval(nil, false, false)
+				return err
+			},
+			want: "nil child expression",
+		},
+		{
+			name: "eval/ptr_EqPred",
+			call: func() error {
+				_, err := ev.eval(&EqPred{}, false, false)
+				return err
+			},
+			want: "unexpected predicate",
+		},
+		{
+			name: "eval/ptr_PKPred",
+			call: func() error {
+				_, err := ev.eval(&PKPred{}, false, false)
+				return err
+			},
+			want: "unexpected predicate",
+		},
+		{
+			name: "evalPK/nil_match",
+			call: func() error {
+				_, err := ev.eval(PKPred{}, false, false)
+				return err
+			},
+			want: "unexpected KeyMatch",
+		},
+		{
+			name: "evalPK/ptr_match",
+			call: func() error {
+				_, err := ev.eval(PKPred{Match: &KeyMatchEmptyFalse{}}, false, false)
+				return err
+			},
+			want: "unexpected KeyMatch",
+		},
+		{
+			name: "evalUnique/nil_match",
+			call: func() error {
+				_, err := ev.eval(UniquePred{Key: uqKey}, false, false)
+				return err
+			},
+			want: "unexpected KeyMatch",
+		},
+		{
+			name: "evalUnique/ptr_match",
+			call: func() error {
+				_, err := ev.eval(UniquePred{Key: uqKey, Match: &KeyMatchEmptyFalse{}}, false, false)
+				return err
+			},
+			want: "unexpected KeyMatch",
+		},
+		{
+			name: "evalLink/nil_target",
+			call: func() error {
+				_, err := ev.eval(LinkPred{Link: BitmapLinkExpr{Hops: hops}}, false, false)
+				return err
+			},
+			want: "unexpected LinkTarget",
+		},
+		{
+			name: "evalLink/ptr_BitmapTargetPred",
+			call: func() error {
+				_, err := ev.eval(LinkPred{Link: BitmapLinkExpr{Hops: hops, Target: &BitmapTargetPred{}}}, false, false)
+				return err
+			},
+			want: "unexpected LinkTarget",
+		},
+		{
+			name: "evalLink/ptr_UniqueTargetPred",
+			call: func() error {
+				_, err := ev.eval(LinkPred{Link: BitmapLinkExpr{Hops: hops, Target: &UniqueTargetPred{}}}, false, false)
+				return err
+			},
+			want: "unexpected LinkTarget",
+		},
+		{
+			name: "evalUniqueTargetPKs/nil_match",
+			call: func() error {
+				_, _, err := evalUniqueTargetPKs(tx, acct, scope, tbl, UniqueTargetPred{Key: uqKey}, true, true, nil)
+				return err
+			},
+			want: "unexpected KeyMatch",
+		},
+		{
+			name: "evalUniqueTargetPKs/ptr_match",
+			call: func() error {
+				_, _, err := evalUniqueTargetPKs(tx, acct, scope, tbl, UniqueTargetPred{Key: uqKey, Match: &KeyMatchEmptyFalse{}}, true, true, nil)
+				return err
+			},
+			want: "unexpected KeyMatch",
+		},
+		{
+			name: "evalHopChainTarget/nil_target",
+			call: func() error {
+				_, err := evalHopChainTarget(tx, acct, scope, AdaptiveLinkPred{Link: BitmapLinkExpr{Hops: hops}}, false, nil)
+				return err
+			},
+			want: "unexpected LinkTarget",
+		},
+		{
+			name: "evalHopChainTarget/ptr_BitmapTargetPred",
+			call: func() error {
+				_, err := evalHopChainTarget(tx, acct, scope, AdaptiveLinkPred{Link: BitmapLinkExpr{Hops: hops, Target: &BitmapTargetPred{}}}, false, nil)
+				return err
+			},
+			want: "unexpected LinkTarget",
+		},
+		{
+			name: "evalHopChainTarget/ptr_UniqueTargetPred",
+			call: func() error {
+				_, err := evalHopChainTarget(tx, acct, scope, AdaptiveLinkPred{Link: BitmapLinkExpr{Hops: hops, Target: &UniqueTargetPred{}}}, false, nil)
+				return err
+			},
+			want: "unexpected LinkTarget",
+		},
+		{
+			name: "TakeKeys/pk_ptr_EqPred",
+			call: func() error {
+				_, _, err := TakeKeys(tbl, acct, catalog.PKKey(), &EqPred{})
+				return err
+			},
+			want: "unexpected predicate",
+		},
+		{
+			name: "TakeKeys/pk_and_ptr_EqPred",
+			call: func() error {
+				_, _, err := TakeKeys(tbl, acct, catalog.PKKey(), AndPred{Children: []BitmapPredicate{&EqPred{}}})
+				return err
+			},
+			want: "unexpected predicate",
+		},
+		{
+			name: "TakeKeys/pk_nil_match",
+			call: func() error {
+				_, _, err := TakeKeys(tbl, acct, catalog.PKKey(), PKPred{})
+				return err
+			},
+			want: "unexpected KeyMatch",
+		},
+		{
+			name: "TakeKeys/pk_ptr_match",
+			call: func() error {
+				_, _, err := TakeKeys(tbl, acct, catalog.PKKey(), PKPred{Match: &KeyMatchEmptyFalse{}})
+				return err
+			},
+			want: "unexpected KeyMatch",
+		},
+		{
+			name: "TakeKeys/unique_ptr_match",
+			call: func() error {
+				_, _, err := TakeKeys(tbl, acct, uqKey, UniquePred{Key: uqKey, Match: &KeyMatchEmptyFalse{}})
+				return err
+			},
+			want: "unexpected KeyMatch",
+		},
+		{
+			name: "TakeKeys/index_ptr_EqPred",
+			call: func() error {
+				_, _, err := TakeKeys(tbl, acct, idxOnU, &EqPred{})
+				return err
+			},
+			want: "unexpected predicate",
+		},
+		{
+			name: "TakeKeys/index_nil_match",
+			call: func() error {
+				_, _, err := TakeKeys(tbl, acct, idxOnU, UniquePred{Key: uqKey})
+				return err
+			},
+			want: "unexpected KeyMatch",
+		},
+		{
+			name: "TakeKeys/index_ptr_match",
+			call: func() error {
+				_, _, err := TakeKeys(tbl, acct, idxOnU, UniquePred{Key: uqKey, Match: &KeyMatchEmptyFalse{}})
+				return err
+			},
+			want: "unexpected KeyMatch",
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			err := c.call()
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("got err=%v, want error containing %q", err, c.want)
+			}
+		})
+	}
+}

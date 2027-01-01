@@ -311,6 +311,8 @@ func (sc *tableScanner) evalBitmapExprMode(e plan.BitmapPredicate, left []types.
 			return nil, fmt.Errorf("lower LinkPred: neither TargetWhere nor TargetUnique is set")
 		}
 		out = access.LinkPred{Link: le}
+	default:
+		return nil, fmt.Errorf("evaluate bitmap expression: unexpected predicate %T", e)
 	}
 	return out, err
 }

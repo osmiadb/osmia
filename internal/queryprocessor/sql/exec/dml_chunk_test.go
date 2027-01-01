@@ -688,16 +688,28 @@ func TestExecuteDMLChunkNarrowedEdgeCases(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
 		acct := account.NewRequest(ctx, tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
-		pl := planSQL(t, tx, "UPDATE t SET v = 1", nil, false)
-		r, env := newRun(Transactional(tx), tx, acct, pl, bind.Values(), &pageTestLeader{})
-		defer func() { _ = r.cursors.close() }()
-		d := newTableDML(tx, r)
 		ct := codec.Prepare(catalog.TableRef{Def: main, Name: "public.t"})
-		_, _, err = d.scanKeySetRows(Transactional(tx).scanSource(), tx.LookupRange, ct, ks, codec.Every(), opt.None[bind.EvalExpr](), env, defaultOpts(opt.None[[]byte](), 10), 1, func(codec.KVRow, int) (int64, int64, error) {
-			return 0, 0, nil
+		_, err = access.ScanChunk(access.ScanChunkConfig{
+			Source:             Transactional(tx).scanSource(),
+			LookupRange:        tx.LookupRange,
+			Get:                tx.Get,
+			Account:            acct,
+			Table:              ct,
+			KeySet:             ks,
+			Need:               codec.Every(),
+			MaxRows:            opt.Some(10),
+			SubBatchCap:        opt.None[int](),
+			MaxReadBytes:       64 << 20,
+			MaxWriteBytes:      64 << 20,
+			MaxHeldBytes:       opt.Some[int64](account.MemoryMax / 2),
+			MinStatementMemory: opt.None[int64](),
+			ReadRecordReserve:  opt.None[int64](),
+			CountScanBytes:     true,
+		}, func(codec.KVRow, []byte, int) (access.ScanChunkVisitResult, error) {
+			return access.ScanChunkAccept{WriteBytes: 0, HeldBytes: 0}, nil
 		})
 		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("scanKeySetRows over 1100 empty spans with canceled ctx err = %v, want context.Canceled", err)
+			t.Fatalf("ScanChunk over 1100 empty spans with canceled ctx err = %v, want context.Canceled", err)
 		}
 	})
 
@@ -1312,7 +1324,7 @@ func TestScanKeySetRowsSuffixAllocsFlat(t *testing.T) {
 	}
 
 	visits := map[int]uint64{}
-	workmeter.Check(t, "resolveChunkKeySet+scanKeySetRows suffix allocs", sizes, workmeter.Flat{Slack: 2}, func(n int) uint64 {
+	workmeter.Check(t, "resolveChunkKeySet+ScanChunk suffix allocs", sizes, workmeter.Flat{Slack: 2}, func(n int) uint64 {
 		tx, ks, d, env, ct, pk2 := buildFixture(n)
 		opts := DMLChunkOptions{
 			AfterPK:       opt.Some(pk2),
@@ -1334,18 +1346,34 @@ func TestScanKeySetRowsSuffixAllocsFlat(t *testing.T) {
 				lastVisits++
 				return tx.LookupRange(lower, upper, fn)
 			}
-			_, reached, err := d.scanKeySetRows(Transactional(tx).scanSource(), lookup, ct, resolved, codec.Every(), opt.None[bind.EvalExpr](), env, opts, 1, func(codec.KVRow, int) (int64, int64, error) {
-				return 0, 0, nil
+			res, err := access.ScanChunk(access.ScanChunkConfig{
+				Source:             Transactional(tx).scanSource(),
+				LookupRange:        lookup,
+				Get:                d.tx.Get,
+				Account:            d.acct,
+				Table:              ct,
+				KeySet:             resolved,
+				Need:               codec.Every(),
+				MaxRows:            opt.Some(opts.MaxRows),
+				SubBatchCap:        opt.None[int](),
+				MaxReadBytes:       opts.MaxReadBytes,
+				MaxWriteBytes:      opts.MaxWriteBytes,
+				MaxHeldBytes:       opt.Some[int64](account.MemoryMax / 2),
+				MinStatementMemory: opt.None[int64](),
+				ReadRecordReserve:  opt.None[int64](),
+				CountScanBytes:     true,
+			}, func(codec.KVRow, []byte, int) (access.ScanChunkVisitResult, error) {
+				return access.ScanChunkAccept{WriteBytes: 0, HeldBytes: 0}, nil
 			})
-			if err != nil || reached {
-				t.Fatalf("n=%d: scanKeySetRows = (reached=%t, err=%v), want (false, nil)", n, reached, err)
+			if err != nil || res.ReachedEnd {
+				t.Fatalf("n=%d: ScanChunk = (reached=%t, err=%v), want (false, nil)", n, res.ReachedEnd, err)
 			}
 		})
 		visits[n] = lastVisits
 		return uint64(allocs)
 	})
 	if visits[sizes.Small] != 1 || visits[sizes.Large] != 1 {
-		t.Fatalf("scanKeySetRows suffix visits: small=%d large=%d, want 1 and 1", visits[sizes.Small], visits[sizes.Large])
+		t.Fatalf("ScanChunk suffix visits: small=%d large=%d, want 1 and 1", visits[sizes.Small], visits[sizes.Large])
 	}
-	t.Logf("scanKeySetRows suffix visits: n=%d -> %d, n=%d -> %d", sizes.Small, visits[sizes.Small], sizes.Large, visits[sizes.Large])
+	t.Logf("ScanChunk suffix visits: n=%d -> %d, n=%d -> %d", sizes.Small, visits[sizes.Small], sizes.Large, visits[sizes.Large])
 }

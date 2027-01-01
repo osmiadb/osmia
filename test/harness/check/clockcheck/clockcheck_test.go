@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"math"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1135,7 +1136,7 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 
 	t.Run("ACK bytes do not excuse premature DLQ deletion", func(t *testing.T) {
 		const streamID, consumerID = ids.ObjectID(15), ids.ObjectID(16)
-		dead, acked, small := [16]byte{0x31}, [16]byte{0x33}, [16]byte{0x34}
+		dead, acked, small, older := [16]byte{0x31}, [16]byte{0x33}, [16]byte{0x34}, [16]byte{0x35}
 		at := ids.EpochMicrosOf(baseTime)
 		ev := func(pos ids.StreamPos, sz uint32) consumerkey.ConsumerEvent {
 			return consumerkey.ConsumerEvent{StreamEventRef: streamkey.StreamEventRef{Pos: pos, Size: sz}, Seq: ids.StreamSeq(pos), Stamp: ids.StampOf(baseTime), EmittedAt: at, VisibleAt: at}
@@ -1156,7 +1157,31 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		ackedDLQKey, err := consumerkey.ConsumerDLQKey(consumerID, keyspace.NoTenant(), at, acked)
+		if err != nil {
+			t.Fatal(err)
+		}
+		otherTenantDLQKey, err := consumerkey.ConsumerDLQKey(consumerID, keyspace.ForTenant(ids.TenantTypeID(1), "t"), at, acked)
+		if err != nil {
+			t.Fatal(err)
+		}
+		olderInfKey, err := consumerkey.ConsumerInflightKey(consumerID, keyspace.NoTenant(), older)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Dead-lettered long enough ago that deleting it by age is allowed.
+		olderDLQKey, err := consumerkey.ConsumerDLQKey(consumerID, keyspace.NoTenant(), ids.EpochMicrosOf(baseTime.Add(-100*time.Hour)), older)
+		if err != nil {
+			t.Fatal(err)
+		}
+		olderAbsentDLQKey, err := consumerkey.ConsumerDLQKey(consumerID, keyspace.NoTenant(), at, older)
+		if err != nil {
+			t.Fatal(err)
+		}
 		metaKey := consumerkey.ConsumerShardMetaKey(consumerID)
+		metaPut := func(dropped uint64) logentry.TablePut {
+			return logentry.TablePut{Key: metaKey, Value: consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{DLQDroppedCount: dropped})}
+		}
 		cs := mustNewConsumer(streamID, consumerID)
 		cs.DeadLetterMaxAge = opt.Some(ids.DurationMicros((2 * time.Hour).Microseconds()))
 		cs.DeadLetterMaxSize = opt.Some(uint64(1 << 20))
@@ -1181,6 +1206,7 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 					mustStreamEventSized(t, dead, 1, at, 600<<10),
 					mustStreamEventSized(t, acked, 2, at, 600<<10),
 					mustStreamEventSized(t, small, 3, at, 100<<10),
+					mustStreamEventSized(t, older, 4, at, 300<<10),
 				}},
 				logentry.TablePut{Key: dlqKey, Value: consumerkey.EncodeConsumerDeadLetter(consumerkey.ConsumerDeadLetter{Event: ev(1, 600<<10), Reason: consumerkey.DeadLetterTerm})},
 				logentry.TablePut{Key: infKey, Value: consumerkey.EncodeConsumerInflight(consumerkey.ConsumerInflight{Event: ev(2, 600<<10), State: consumerkey.StateDelivering, DueAt: at, DeliveredAt: at, AckWaitMicros: 30_000_000, Token: 1, DeliverCount: 1})},
@@ -1202,6 +1228,36 @@ func TestDeletionBoundedByDModel(t *testing.T) {
 		}
 		// Plain ACK of 600 KiB + premature delete of 600 KiB dead letter with 1 MiB limit.
 		requireViolation(t, runAck(nil, nil), "EV-2", "consumer 16")
+		// An absent DLQ key deletion without a DLQDroppedCount increase is not a size eviction.
+		requireViolation(t, runAck(nil, []logentry.Mutation{logentry.TableDelete{Key: ackedDLQKey}}), "EV-2", "consumer 16")
+		requireViolation(t, runAck(nil, []logentry.Mutation{logentry.TableDelete{Key: ackedDLQKey}, metaPut(0)}), "EV-2", "consumer 16")
+		// A DLQ key covered by a range delete, or of another tenant, is not this event's size eviction.
+		requireViolation(t, runAck(nil, []logentry.Mutation{
+			logentry.TableDelete{Key: ackedDLQKey},
+			logentry.TableDeleteRange{Lower: ackedDLQKey, Upper: append(slices.Clone(ackedDLQKey), 0)},
+			metaPut(1),
+		}), "EV-2", "consumer 16")
+		requireViolation(t, runAck(nil, []logentry.Mutation{logentry.TableDelete{Key: otherTenantDLQKey}, metaPut(1)}), "EV-2", "consumer 16")
+		// Deleting a dead letter that already existed is not a same-commit dead-lettering.
+		requireViolation(t, runAck(
+			[]logentry.Mutation{
+				logentry.TablePut{Key: olderInfKey, Value: consumerkey.EncodeConsumerInflight(consumerkey.ConsumerInflight{Event: ev(4, 300<<10), State: consumerkey.StateDelivering, DueAt: at, DeliveredAt: at, AckWaitMicros: 30_000_000, Token: 3, DeliverCount: 1})},
+				logentry.TablePut{Key: olderDLQKey, Value: consumerkey.EncodeConsumerDeadLetter(consumerkey.ConsumerDeadLetter{Event: ev(4, 300<<10), Reason: consumerkey.DeadLetterTerm})},
+			},
+			[]logentry.Mutation{logentry.TableDelete{Key: olderInfKey}, logentry.TableDelete{Key: olderDLQKey}, metaPut(1)},
+		), "EV-2", "consumer 16")
+		// An event that this commit keeps in the DLQ was not evicted from it.
+		requireViolation(t, runAck(
+			[]logentry.Mutation{
+				logentry.TablePut{Key: olderInfKey, Value: consumerkey.EncodeConsumerInflight(consumerkey.ConsumerInflight{Event: ev(4, 300<<10), State: consumerkey.StateDelivering, DueAt: at, DeliveredAt: at, AckWaitMicros: 30_000_000, Token: 3, DeliverCount: 1})},
+			},
+			[]logentry.Mutation{
+				logentry.TableDelete{Key: olderInfKey},
+				logentry.TablePut{Key: olderDLQKey, Value: consumerkey.EncodeConsumerDeadLetter(consumerkey.ConsumerDeadLetter{Event: ev(4, 300<<10), Reason: consumerkey.DeadLetterTerm})},
+				logentry.TableDelete{Key: olderAbsentDLQKey},
+				metaPut(1),
+			},
+		), "EV-2", "consumer 16")
 		// ACK + DLQDroppedCount bump from an age eviction still cannot excuse deletion.
 		requireViolation(t, runAck(nil, []logentry.Mutation{
 			logentry.TablePut{Key: metaKey, Value: consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{DLQDroppedCount: 1})},
